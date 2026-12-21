@@ -270,6 +270,10 @@ The cache holds at most 1024 partition tables per thread. GC, symbol-domain open
 
 A partition may hold fewer columns than the first one, as long as the columns it has come first in the same order with the same names and types; a column it lacks is a NULL segment for that partition. Such a ragged table reads as the flat table with typed nulls in the missing rows, wherever its rows are read: a select over it (projections, `where:`, `asc:`/`desc:`, `take:`, `by:` and aggregates), `(at table 'col)`, the standalone `take` verb, `xasc`/`xdesc`, printing and `show`, and `ser`, whose bytes equal those of the equivalent flat table. The partition-key column's row counts give the missing rows; `BOOL` and `U8`, which have no null, read as `false` and `0`. A parted column met away from its table (through `get` on a column value rather than a query) still contributes no rows for a partition that lacks it.
 
+A partition written with fewer columns holds no file for the ones it lacks. The first partition is the reference: each partition with fewer columns is compared with the first one's columns, not with the other partitions. If such a partition's `.d` names fewer columns than the first partition, but its directory (the generation `.current` names, or the table directory without one) still holds a regular file named after a missing column, the `.d` lost columns: `.db.parted.get` refuses the root with a `corrupt` error naming the partition and the column, rather than mounting that partition with fewer rows or with nulls in place of the data. Nothing on disk is changed. The check cannot detect a root whose partitions were all narrowed the same way (every `.d` naming the same columns while each directory still holds the rest), because no partition is left to compare with.
+
+A missing column's file is looked up by a path built in full, within the platform's path limit. Whether rows were lost cannot be told when that path does not fit, when the partition's generation or a column name or the `.d` cannot be read, or when the file cannot be examined (a link loop, an I/O error); each of these is an `io` error. An absent name or a dangling link is not that: it is a column not written. Only partitions with fewer columns are checked, so the lock file, metadata and unrelated files never count, and a partition with every column costs nothing extra. A later partition written without columns, a partition with zero rows and the whole schema, and a written prefix of the columns still mount as before, and a first partition without columns is still refused.
+
 !!! warning "`update` over a partitioned table materializes in memory"
     `update` on a partitioned table flattens the whole table into memory first — the parted/`MAPCOMMON` columns cannot be mutated in place — so the result is an ordinary in-memory table. It is **not** written back to the store: re-reading the root returns the original values, and the returned table loses its parted / memory-mapped identity.
 
@@ -544,6 +548,15 @@ For every table present in **any** partition, ensures **every** partition has it
 (count (.db.parted.get "db" 'news))     ; unchanged
 ```
 
+### `.db.parted.append` — Append Rows to a Partition on Disk
+
+Appends a table's rows to the partition of a given key: the last partition grows (a new generation of it, published by its `.current`), a strictly later key makes a new partition (built in a dot directory of the root and renamed into place, with an empty copy of the last partition's other tables), and an earlier key is refused before anything is written, as a parted `insert` refuses it. The root's partition-key type and its directory spelling are kept, symbols go to the root's `.sym`, and appends to one root are serialized by the root's `.parted.lock`. A table already mounted keeps its rows; mount it again to see the new ones. See [`.db.parted.append`](../namespaces/db.md#db-parted-append).
+
+```lisp
+(.db.parted.append "db" 'trades 2024.01.16 (table [sym price qty] (list ['AAPL] [151.0] [10])))
+(count (.db.parted.get "db" 'trades))   ; the rows on disk, the new ones included
+```
+
 ## Symbol Table Management
 
 Symbol tables are persisted automatically when you use `.db.splayed.set`. A `.sym` file is written into the table directory containing all interned symbol strings. When loading with `.db.splayed.get` or `.db.parted.get`, the symbol table is loaded first so that symbol columns decode correctly.
@@ -615,6 +628,43 @@ generation-2 storage, or save the column without its index
 (`.idx.drop`). Hash indexes on other column types, including one an
 append extended, keep the format older readers read. Existing column
 tags and format generations retain their meanings.
+
+## Compressed GUID columns
+
+`{compress: true}` stores each 1024-row vector of a GUID column in one of
+three encodings, which `.idx.info` reports under `enc`:
+
+- `const`: every row holds the same value, or every row is null.
+- `guid_dict`: a table of the vector's distinct GUIDs, in the order they
+  first occur, and a code per row into it ([#2207](https://github.com/RayforceDB/rayforce/issues/2207)).
+  The null GUID is an entry like any other value. The codes are stored
+  raw, bit-packed or as runs, whichever is smallest. A vector uses this
+  encoding when it is at most 7/8 of `raw` (the gain every encoding needs)
+  and has at least 64 rows; a shorter vector, only ever a column's last,
+  stays `raw` or `const`.
+- `raw`: 16 bytes a row.
+
+A column of ids that repeat, such as order ids on the rows of each order,
+therefore shrinks with its repeats: 102 400 rows with 10 rows per id take
+about a seventh of the plain column in runs of 10, and about a quarter
+interleaved. Random, unique GUIDs stay `raw` and vectors of one value stay
+`const`, at the same size as before.
+
+The format of a column file says which readers can read it. A GUID column
+with at least one `guid_dict` vector is written with header version 2.
+Every other compressed column is written with version 1, byte for byte as
+before. This build reads both versions. Readers built before `guid_dict`
+read only version 1. They refuse a table with a version-2 column with
+`version`, naming the column (`column 'g' failed to load: generation-2
+header version 2`), instead of returning wrong GUIDs. An append encodes
+the column again, so appending repeated GUIDs to a version-1 column can
+make it version 2. Upgrade readers before writing such columns to shared
+storage, or save the table with `{compress: false}`.
+
+A GUID vector stored with an encoding other than these three, or with a
+body shorter than its encoding needs, fails with `corrupt`, naming the
+column, and returns no data. The same applies to a `guid_dict` vector in a
+version-1 file.
 
 ## Float infinity compatibility
 

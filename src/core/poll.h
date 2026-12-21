@@ -190,7 +190,10 @@ struct ray_selector {
      * upgrade_send and ray_ipc_try_send_frame. */
     bool             tx_cut;
     bool             peer_gone;        /* a write on its socket found the peer gone: the loop gets the hangup */
-    bool             by_us;            /* closed by this side's own choice, not over what the peer did */
+    /* Closed by ray_ipc_close or ray_poll_empty.  Every other close leaves it
+     * false: the peer's doing, and local failures (a sync deadline, a refused
+     * cancel, a failed write, a malformed frame) alike. */
+    bool             by_us;
     bool             rx_cut;           /* its last turn ended before its input did */
     uint64_t         round;            /* poll->round when it was registered */
     uint64_t         serial;           /* this selector's alone, 1.. : its id and its memory are used again */
@@ -259,6 +262,8 @@ struct ray_poll {
     uint32_t         n_xport;          /* connections on a transport right now */
     uint64_t         round;            /* waits for events returned so far */
     bool             hooks_off;        /* ray_poll_empty: no close hook runs any more */
+    bool             emptying;         /* ray_poll_empty runs: every connection is being
+                                        * closed by this side, those not reached yet too */
 };
 
 /* ===== API ===== */
@@ -335,8 +340,9 @@ int             ray_poll_xport_attach(ray_poll_t* poll, ray_selector_t* sel,
  * errno EAGAIN), -1 with errno (EAGAIN when nothing is there yet). */
 int64_t         ray_poll_sel_recv(ray_selector_t* sel, uint8_t* buf, int64_t len);
 int64_t         ray_poll_sel_send(ray_selector_t* sel, const uint8_t* buf, int64_t len);
-/* Connections take turns: one is read this many times (two to a message,
- * header and body) before the others are looked at.  The rest waits in its
+/* Connections take turns: one gets this many receive phases (a message is
+ * two, its header and its body) before the others are looked at.  A phase
+ * is counted per completed read_fn, not per recv call.  The rest waits in its
  * socket, whose event is raised again (no backend is edge-triggered), or in
  * its ring, which the loop looks into before it waits. */
 #define RAY_POLL_RX_TURN 128

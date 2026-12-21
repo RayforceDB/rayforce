@@ -380,7 +380,7 @@ static test_result_t test_table_wide(void) {
 
 /* ---- table_add_col error paths ------------------------------------------ */
 
-/* NULL/error table is returned as-is (table.c:104). */
+/* NULL/error table is returned as-is, not as a wrong tag. */
 static test_result_t test_table_add_col_null_tbl(void) {
     int64_t v = 1;
     ray_t* col = ray_vec_from_raw(RAY_I64, &v, 1);
@@ -392,7 +392,9 @@ static test_result_t test_table_add_col_null_tbl(void) {
     ray_t* err = ray_error("test", NULL);
     r = ray_table_add_col(err, id, col);
     TEST_ASSERT_TRUE(RAY_IS_ERR(r));
-    ray_error_free(err);
+    TEST_ASSERT_TRUE(r == err);                /* the same error, not a "type" one */
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "test");
+    ray_error_free(err);                       /* freed once */
 
     ray_release(col);
     PASS();

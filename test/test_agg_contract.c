@@ -19,6 +19,7 @@
 #include "lang/internal.h"
 #include "lang/env.h"
 #include "table/sym.h"
+#include "table/domain.h"   /* ray_sym_domain_compress: a compressed symfile */
 #include "store/enccol.h"   /* ray_enccol_of: decoded bytes of a generation-2 column */
 #include "store/col.h"      /* ray_col_save_gen */
 #include <math.h>
@@ -40,6 +41,8 @@ static void contract_teardown(void) {
     ray_agg_radix_wave_bytes = 0;
     ray_agg_radix_spill = 0;
     ray_select_if_coded_off_for_test(false);
+    ray_str_code_off_for_test(false);
+    ray_str_code_round_ranks_set_for_test(0);
     ray_runtime_destroy(contract_runtime);
     if (ray_pool_total_workers(ray_pool_get()) != contract_cores) {
         ray_pool_destroy();
@@ -1159,6 +1162,104 @@ static test_result_t test_text_projection_add_col_fails(void) {
  * text arm, a numeric condition, a condition reading a global, a then arm
  * that is an if, a parted table.  Each answer against the materialized
  * inner select, exactly. */
+/* A BOOL or I64 value of one SYM column's string, evaluated once per code
+ * the rows use (ray_str_code_exec): each value, as a projection, under a
+ * where:, as a by-dict key and as an aggregate's input, is the value the
+ * row-wise operators give over the same SYM column (the path off), byte for
+ * byte — over the global table's symbols, a FILE domain and a compressed
+ * (FSST) one; values a byte, two bytes or eight a code, negatives, and a
+ * plan of shared nodes (30 nested lets, 30 nested calls of a helper: once
+ * an entry each, not 2^30 times).  The path ran (str-code-runs) where it
+ * is to, and not for a bare like or comparison of the column, nor for a
+ * value of two columns.  With a cap of 4096 codes a round a value over the
+ * 5455 codes the rows use takes two rounds, the values the same. */
+static test_result_t test_str_code_route(void) {
+    static const char* const setup =
+        "(set N 30000) (set i (til N)) (set j (% (* 7 i) 6000)) "
+        "(set qt (fn [k] (if (== 0 (% k 11)) \"\" (concat (format \"%://Host%.Org/P%\" (if (== 0 (% k 3)) \"HTTPS\" \"http\") (% k 13) k) "
+        "(at [\".HTML\" \".php\" \"/\" \".Asp?x=1\" \"?a=1&b=2\" \"?a=1&b=2&c=3&d\"] (% k 6)))))) "
+        "(set T0 (table [u w v] (list (as 'SYM (map qt j)) (% i 5) i))) "
+        "(set dbl (fn [x] (+ x x))) "
+        "(.sys.exec \"rm -rf /tmp/rf_test_strcode_c\") "
+        "(.db.splayed.set \"/tmp/rf_test_strcode_c/f/\" T0 \"/tmp/rf_test_strcode_c/f.sym\") "
+        "(.db.splayed.set \"/tmp/rf_test_strcode_c/z/\" T0 \"/tmp/rf_test_strcode_c/z.sym\") 0";
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(ray_sym_domain_compress("/tmp/rf_test_strcode_c/z.sym"), RAY_OK);
+    r = ray_eval_str("(do (set TF (.db.splayed.get \"/tmp/rf_test_strcode_c/f/\" \"/tmp/rf_test_strcode_c/f.sym\")) "
+                     "(set TZ (.db.splayed.get \"/tmp/rf_test_strcode_c/z/\" \"/tmp/rf_test_strcode_c/z.sym\")) 0)");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    /* the shared plans: a0 = strlen, a(i+1) = a(i) + a(i), thirty deep */
+    static char lets[2048], calls[1024];
+    {
+        int l = snprintf(lets, sizeof lets, "(select {from: T n: (let a0 (strlen u) ");
+        for (int k = 1; k < 30; k++) l += snprintf(lets + l, sizeof lets - (size_t)l, "(let a%d (+ a%d a%d) ", k, k - 1, k - 1);
+        l += snprintf(lets + l, sizeof lets - (size_t)l, "(+ a29 a29)");
+        for (int k = 0; k < 30; k++) l += snprintf(lets + l, sizeof lets - (size_t)l, ")");
+        snprintf(lets + l, sizeof lets - (size_t)l, "})");
+        int o = snprintf(calls, sizeof calls, "(select {from: T n: ");
+        for (int k = 0; k < 30; k++) o += snprintf(calls + o, sizeof calls - (size_t)o, "(dbl ");
+        o += snprintf(calls + o, sizeof calls - (size_t)o, "(strlen u)");
+        for (int k = 0; k < 30; k++) o += snprintf(calls + o, sizeof calls - (size_t)o, ")");
+        snprintf(calls + o, sizeof calls - (size_t)o, "})");
+    }
+    /* runs: the count expected (over the FILE domains; the global table's
+     * may hold more than 64 symbols a row by now, its count not asserted),
+     * -1: at least one, -2: not asserted */
+    const struct { const char* q; int runs; } cases[] = {
+        { "(select {from: T n: (strlen u)})", 1 },
+        { "(select {from: T f: (str-find u \"?\") b: (not (nil? (str-find u \"?\")))})", 2 },
+        { "(select {from: T b: (>= (str-find u \"&\") 20) c: (< (str-find u \"?\") (strlen u))})", 2 },
+        { "(select {from: T np: (+ (- (strlen u) (strlen (replace u \"&\" \"\"))) 1) v: v where: (not (nil? (str-find u \"?\")))})", -1 },
+        { "(select {from: T b: (like (lower u) \"*.html\") c: (if (like (upper u) \"*/P1*\") 1 0) v: v where: (> v 9000)})", 2 },
+        { "(select {from: T x: (if (>= (strlen u) 30) 10 (div (strlen u) 5)) y: (* 3 (strlen (trim u))) v: v})", -1 },
+        { "(select {from: T a: (* (strlen u) 1000) b: (* (strlen u) 1000000000) c: (- 0 (strlen u))})", 3 },
+        { "(select {from: T e: (== (lower u) \"http://host1.org/p1.php\") t: (strlen (trim u)) r: (strlen (replace u \"&\" \"<amp>\"))})", 3 },
+        { "(select {from: T by: {k: (if (== u \"\") 1 (like u \"*=*\") 3 (like (lower u) \"https://*\") 4 2) w: w} c: (count v) asc: [k w]})", 1 },
+        { "(select {from: T by: {k: (if (nil? (str-find u \"?\")) 0 1)} n: (count v) a: (avg (strlen u)) h: (sum (if (like (lower u) \"*.html*\") 1 0)) where: (!= u \"\") asc: k})", -1 },
+        { "(select {from: T m: (like u \"*.php\") e: (== u \"\") ne: (!= u \"\")})", 0 },
+        { "(select {from: T m: (if (like u \"*.php\") w 0)})", 0 },
+        { lets, 1 },
+        { calls, -2 },
+    };
+    static const char* const tables[] = { "T0", "TF", "TZ" };
+    char q[4096];
+    for (int tb = 0; tb < 3; tb++) {
+        snprintf(q, sizeof q, "(do (set T %s) 0)", tables[tb]);
+        r = ray_eval_str(q);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        for (int capped = 0; capped < 2; capped++) {
+            ray_str_code_round_ranks_set_for_test(capped ? 4096 : 0);
+            for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
+                ray_str_code_off_for_test(true);
+                snprintf(q, sizeof q, "(set O %s)", cases[c].q);
+                r = ray_eval_str(q);
+                ray_str_code_off_for_test(false);
+                TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+                int64_t runs0 = ray_string_str_code_runs(), rounds0 = ray_string_str_code_rounds();
+                snprintf(q, sizeof q, "(set R %s)", cases[c].q);
+                r = ray_eval_str(q);
+                TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+                int64_t runs = ray_string_str_code_runs() - runs0, rounds = ray_string_str_code_rounds() - rounds0;
+                if (tb > 0 && cases[c].runs >= 0)
+                    TEST_ASSERT_FMT(runs == cases[c].runs, "%s over %s: %lld runs", cases[c].q, tables[tb], (long long)runs);
+                else if (tb > 0 && cases[c].runs == -1)
+                    TEST_ASSERT_FMT(runs >= 1, "%s over %s: %lld runs", cases[c].q, tables[tb], (long long)runs);
+                if (capped && runs > 0 && cases[c].runs != 0)
+                    TEST_ASSERT_FMT(rounds > runs, "%s over %s: %lld rounds of %lld runs", cases[c].q, tables[tb], (long long)rounds, (long long)runs);
+                r = ray_eval_str("(and (all (== (cols R) (cols O))) (all (map (fn [c] (and (== (type (at R c)) (type (at O c))) (all (== (at R c) (at O c))))) (cols R))))");
+                TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+                TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s over %s (capped %d): the row-wise values", cases[c].q, tables[tb], capped);
+                ray_release(r);
+            }
+        }
+    }
+    ray_str_code_round_ranks_set_for_test(0);
+    r = ray_eval_str("(do (set T 0) (set TF 0) (set TZ 0) (set R 0) (set O 0) (.sys.exec \"rm -rf /tmp/rf_test_strcode_c\"))");
+    if (r) ray_release(r);
+    PASS();
+}
+
 static test_result_t test_if_coded_route(void) {
     static const char* const setup =
         "(set N 72000) (set i (til N)) "
@@ -1372,13 +1473,17 @@ static test_result_t test_sym_distinct_cancel_at_dispatch(void) {
 
 /* A grouping on integer or SYM keys whose aggregates are all COUNTs, over
  * keys held in runs of equal values, collapses each run into one record
- * (the runs route).  The same query with a SUM beside the counts takes the
+ * (the runs route).  The same query with a float SUM beside the counts takes the
  * radix route: its key and count columns must be the runs route's, in the
  * same order (first-seen for the whole group, count then first row for the
  * top N), over runs of 5 that cross the 1024-row vectors and the tasks,
  * keys seen again in later runs, nulls among the keys, one to three keys
  * (a SYM one, a computed one), each read in place and by range from a
- * compressed file.  Keys without runs keep the radix route. */
+ * compressed file.  Integer sums, means and extrema ride in the runs as
+ * states.  Keys without runs keep the radix route.  Under a
+ * where: the runs are those of the selected rows (u < 950000000 keeps
+ * rows at random, never splitting a run but shortening it): the counts sum
+ * to the selected rows (groups -1 below). */
 #define CRUN_DIR "/tmp/rayforce_test_count_runs/t/"
 static test_result_t test_count_runs_route(void) {
     ray_pool_destroy();
@@ -1388,14 +1493,16 @@ static test_result_t test_count_runs_route(void) {
      * few keys in 3); k sparse 64-bit, h the same as I32, z zeros for the
      * radix twin, n a key with nulls, s a SYM of the key (the null symbol
      * among its 13 values), t a key of its own (3 values in runs of 7, so
-     * a run of k holds two of t and a k meets every t), u keys without runs */
+     * a run of k holds two of t and a k meets every t), u keys without runs,
+     * dt (DATE), sh (I16) and ub (U8) inputs of their own on every row */
     ray_t* r = ray_eval_str(ray_test_tmp(
         "(set ci (til 1200000))"
         "(set cg (% (div ci 5) 60011))"
         "(set cy (as 'SYMBOL (map (fn [j] (if (== j 4) \"\" (format \"y%\" j))) (til 13))))"
-        "(set CR (table [k h z n s t u] (list (* cg 7919000003) (as 'I32 (* cg 35771))"
+        "(set CR (table [k h z n s t u f dt sh ub] (list (* cg 7919000003) (as 'I32 (* cg 35771))"
         " (* ci 0) (+ (* cg 7919000003) (at [0 0 0 0Nl 0 0 0] (% cg 7))) (at cy (% cg 13))"
-        " (% (div ci 7) 3) (% (* ci 2654435761) 1000000007))))"
+        " (% (div ci 7) 3) (% (* ci 2654435761) 1000000007) (as 'F64 (* ci 0))"
+        " (as 'DATE (% ci 10007)) (as 'I16 (% ci 30011)) (as 'U8 (% ci 251)))))"
         "(.db.splayed.set \"" CRUN_DIR "\" CR {compress: true})"
         "(set CM (.db.splayed.get \"" CRUN_DIR "\"))"));
     TEST_ASSERT_NOT_NULL(r);
@@ -1404,32 +1511,65 @@ static test_result_t test_count_runs_route(void) {
     /* groups: the whole group's count (0: a top N) */
     static const struct { const char* runs; const char* radix; agg_route_t route; int64_t groups; } cases[] = {
         { "(select {from:X by:k c:(count k)})",
-          "(select {from:X by:k c:(count k) zz:(sum z)})", AGG_ROUTE_V2_RUNS, 60011 },
+          "(select {from:X by:k c:(count k) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 60011 },
         { "(select {from:X by:k c:(count k) desc:c take:10})",
-          "(select {from:X by:k c:(count k) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:k c:(count k) zz:(sum f) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:k c:(count k) asc:c take:7})",
-          "(select {from:X by:k c:(count k) zz:(sum z) asc:c take:7})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:k c:(count k) zz:(sum f) asc:c take:7})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:h c:(count h) d:(count z) desc:c take:10})",
-          "(select {from:X by:h c:(count h) d:(count z) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:h c:(count h) d:(count z) zz:(sum f) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:n c:(count n) desc:c take:10})",
-          "(select {from:X by:n c:(count n) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:n c:(count n) zz:(sum f) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:[k s] c:(count k)})",
-          "(select {from:X by:[k s] c:(count k) zz:(sum z)})", AGG_ROUTE_V2_RUNS, 60011 },
+          "(select {from:X by:[k s] c:(count k) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 60011 },
         { "(select {from:X by:[k t] c:(count k)})",
-          "(select {from:X by:[k t] c:(count k) zz:(sum z)})", AGG_ROUTE_V2_RUNS, 180033 },
+          "(select {from:X by:[k t] c:(count k) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 180033 },
         { "(select {from:X by:[t k] c:(count t) desc:c take:10})",
-          "(select {from:X by:[t k] c:(count t) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:[t k] c:(count t) zz:(sum f) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:[s n] c:(count s) desc:c take:10})",
-          "(select {from:X by:[s n] c:(count s) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:[s n] c:(count s) zz:(sum f) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:{h: h s: s m: (div k 3)} c:(count h) asc:c take:6})",
-          "(select {from:X by:{h: h s: s m: (div k 3)} c:(count h) zz:(sum z) asc:c take:6})", AGG_ROUTE_V2_RUNS, 0 },
+          "(select {from:X by:{h: h s: s m: (div k 3)} c:(count h) zz:(sum f) asc:c take:6})", AGG_ROUTE_V2_RUNS, 0 },
         { "(select {from:X by:u c:(count u) desc:c take:10})",
-          "(select {from:X by:u c:(count u) zz:(sum z) desc:c take:10})", AGG_ROUTE_V2_RADIX, 0 },
+          "(select {from:X by:u c:(count u) zz:(sum f) desc:c take:10})", AGG_ROUTE_V2_RADIX, 0 },
+        { "(select {from:X by:k c:(count k) where:(< u 950000000)})",
+          "(select {from:X by:k c:(count k) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:[k s] c:(count k) where:(< u 950000000)})",
+          "(select {from:X by:[k s] c:(count k) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:n c:(count n) where:(< u 950000000) desc:c take:10})",
+          "(select {from:X by:n c:(count n) zz:(sum f) where:(< u 950000000) desc:c take:10})", AGG_ROUTE_V2_RUNS, 0 },
+        { "(select {from:X by:u c:(count u) where:(< u 950000000) desc:c take:10})",
+          "(select {from:X by:u c:(count u) zz:(sum f) where:(< u 950000000) desc:c take:10})", AGG_ROUTE_V2_RADIX, 0 },
+        /* runs carrying states: integer sums, extrema (n's nulls), means */
+        { "(select {from:X by:k c:(count k) hs:(sum h) nx:(max n) nm:(min n)})",
+          "(select {from:X by:k c:(count k) hs:(sum h) nx:(max n) nm:(min n) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 60011 },
+        { "(select {from:X by:[k s] c:(count k) ta:(avg t) tl:(min t) th:(max t)})",
+          "(select {from:X by:[k s] c:(count k) ta:(avg t) tl:(min t) th:(max t) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 60011 },
+        { "(select {from:X by:k c:(count k) ts:(sum t) us:(sum u) where:(< u 950000000)})",
+          "(select {from:X by:k c:(count k) ts:(sum t) us:(sum u) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:h c:(count h) hs:(sum h) desc:hs take:10})",
+          "(select {from:X by:h c:(count h) hs:(sum h) zz:(sum f) desc:hs take:10})", AGG_ROUTE_V2_RUNS, 0 },
+        /* inputs of mixed widths (8, 4, 2 and 1 bytes), both orders, with
+         * and without a where: (its gathered inputs one area each) */
+        { "(select {from:X by:k c:(count k) hs:(sum k) hh:(min h) where:(< u 950000000)})",
+          "(select {from:X by:k c:(count k) hs:(sum k) hh:(min h) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:k c:(count k) hh:(min h) hs:(sum k) where:(< u 950000000)})",
+          "(select {from:X by:k c:(count k) hh:(min h) hs:(sum k) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:k c:(count k) us:(sum u) dl:(min dt) dh:(max dt) ss:(sum sh) bs:(sum ub) where:(< u 950000000)})",
+          "(select {from:X by:k c:(count k) us:(sum u) dl:(min dt) dh:(max dt) ss:(sum sh) bs:(sum ub) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:k c:(count k) bs:(sum ub) ss:(sum sh) dh:(max dt) dl:(min dt) us:(sum u) where:(< u 950000000)})",
+          "(select {from:X by:k c:(count k) bs:(sum ub) ss:(sum sh) dh:(max dt) dl:(min dt) us:(sum u) zz:(sum f) where:(< u 950000000)})", AGG_ROUTE_V2_RUNS, -1 },
+        { "(select {from:X by:k c:(count k) us:(sum u) dl:(min dt) dh:(max dt) ss:(sum sh) bs:(sum ub) hh:(min h)})",
+          "(select {from:X by:k c:(count k) us:(sum u) dl:(min dt) dh:(max dt) ss:(sum sh) bs:(sum ub) hh:(min h) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 60011 },
+        { "(select {from:X by:k c:(count k) hh:(min h) bs:(sum ub) ss:(sum sh) dh:(max dt) dl:(min dt) us:(sum u)})",
+          "(select {from:X by:k c:(count k) hh:(min h) bs:(sum ub) ss:(sum sh) dh:(max dt) dl:(min dt) us:(sum u) zz:(sum f)})", AGG_ROUTE_V2_RUNS, 60011 },
     };
+    int64_t kept = 0;              /* the rows u < 950000000 keeps */
+    for (int64_t i = 0; i < 1200000; i++) kept += (i * 2654435761LL) % 1000000007LL < 950000000LL;
     for (int src = 0; src < 2; src++)
         for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
             const char* tn = src ? "CM" : "CR";
-            char qa[512], qb[512], qc[1400];
+            char qa[512], qb[512], qc[1600];
             const char* x = strstr(cases[c].runs, "X");
             snprintf(qa, sizeof qa, "%.*s%s%s", (int)(x - cases[c].runs), cases[c].runs, tn, x + 1);
             x = strstr(cases[c].radix, "X");
@@ -1452,9 +1592,10 @@ static test_result_t test_count_runs_route(void) {
                 " (sum (as 'I64 (list (and (== (count (key rb)) (+ 1 (count (key ra)))) (all (== (key ra) (take (key rb) (count (key ra))))))"
                 "    (all (map (fn [x] (all (== (at ra x) (at rb x)))) (key ra)))"
                 "    (all (== (at ra 'c) (at rb 'c)))"
-                "    (or (== %lld 0) (== (sum (at ra 'c)) 1200000))"
-                "    (or (== %lld 0) (== (count ra) %lld))))))", qa, qb,
-                (long long)cases[c].groups, (long long)cases[c].groups, (long long)cases[c].groups);
+                "    (or (== %lld 0) (== (sum (at ra 'c)) %lld))"
+                "    (or (<= %lld 0) (== (count ra) %lld))))))", qa, qb,
+                (long long)cases[c].groups, (long long)(cases[c].groups < 0 ? kept : 1200000),
+                (long long)cases[c].groups, (long long)cases[c].groups);
             ray_t* chk = ray_eval_str(qc);
             TEST_ASSERT_NOT_NULL(chk); TEST_ASSERT_FALSE(RAY_IS_ERR(chk));
             TEST_ASSERT_FMT(chk->type == -RAY_I64 && chk->i64 == 5, "%s case %zu: %lld of 5 checks hold", tn, c,
@@ -1464,6 +1605,212 @@ static test_result_t test_count_runs_route(void) {
     r = ray_eval_str("(set CM 0)");
     if (r) ray_release(r);
     (void)ray_test_rm_rf(ray_test_tmp("/tmp/rayforce_test_count_runs"));
+    PASS();
+}
+
+/* A full grouping emits its groups in first-seen order: the partitions'
+ * groups, each list built in first-row order, are merged straight into the
+ * output columns, or (fewer groups than a parallel emit wants) into an
+ * order array that the emit reads (a list out of first-row order, the table
+ * stack's, is placed through the map of every input position:
+ * tablestack_routes).  Over 1.2M rows whose first
+ * 300007 rows hold every key once (each key's first row; later rows repeat
+ * keys at random), the keys come back as those rows, in that order, with
+ * the counts and sums a C oracle gives; the runs route over a where: gives
+ * its keys in row order. */
+static test_result_t test_first_seen_merge_order(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    enum { N = 1200000, G = 300007, Q = 40009 };
+    ray_t* r = ray_eval_str(
+        "(set fi (concat (til 300007) (% (* (+ 300007 (til 899993)) 2654435761) 300007)))"
+        "(set FS (table [k q v w r] (list (* (% (* fi 7919) 300007) 7919000003) (* (% fi 40009) 7919000003)"
+        " (% fi 1000) (% (til 1200000) 12) (* (div (til 1200000) 4) 7919000003))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    ray_t* hdr = NULL;
+    int64_t* cnt = (int64_t*)scratch_calloc(&hdr, ((size_t)G + Q) * sizeof(int64_t));
+    TEST_ASSERT_NOT_NULL(cnt);
+    int64_t* cq = cnt + G;
+    /* the oracle: rows per key index (key index i: row i, then the repeats) */
+    for (int64_t i = 0; i < N; i++) cnt[i < G ? i : (i * 2654435761LL) % G]++;
+    for (int64_t i = 0; i < G; i++) cq[i % Q] += cnt[i];
+    static const struct { const char* q; agg_route_t route; int order; int64_t groups; } cases[] = {
+        { "(select {from:FS by:k c:(count k) s:(sum v)})", AGG_ROUTE_V2_RADIX,
+          AGG_ORDER_MERGE_EMIT, G },
+        { "(select {from:FS by:q c:(count q)})", AGG_ROUTE_V2_RADIX, AGG_ORDER_MERGE, Q },
+        { "(select {from:FS by:r c:(count r) where:(!= w 1)})", AGG_ROUTE_V2_RUNS,
+          AGG_ORDER_MERGE_EMIT, N / 4 },
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        agg_route_reset();
+        ray_t* got = ray_eval_str(cases[c].q);
+        agg_route_stats_t st = agg_route_stats();
+        TEST_ASSERT_NOT_NULL(got); TEST_ASSERT_FALSE(RAY_IS_ERR(got));
+        TEST_ASSERT_FMT(st.routes[cases[c].route] == 1 &&
+                        st.emit_order == cases[c].order,
+                        "case %zu: route %d order %d", c, (int)st.routes[cases[c].route], (int)st.emit_order);
+        int64_t gn = cases[c].groups;
+        TEST_ASSERT_FMT(ray_table_nrows(got) == gn, "case %zu: %lld groups", c, (long long)ray_table_nrows(got));
+        const int64_t* gk = ray_data(ray_table_get_col_idx(got, 0));
+        const int64_t* gc = ray_data(ray_table_get_col_idx(got, 1));
+        const int64_t* gs = ray_table_ncols(got) > 2 ? ray_data(ray_table_get_col_idx(got, 2)) : NULL;
+        for (int64_t g = 0; g < gn; g++) {
+            int64_t want_k, want_c;
+            if (c == 2) {              /* r: a key every 4 rows, w drops rows i % 12 == 1 */
+                want_k = g * 7919000003LL; want_c = 0;
+                for (int64_t i = 4 * g; i < 4 * g + 4; i++) want_c += i % 12 != 1;
+            } else if (gn == Q) {
+                want_k = g * 7919000003LL; want_c = cq[g];
+            } else {
+                want_k = ((g * 7919) % G) * 7919000003LL; want_c = cnt[g];
+            }
+            TEST_ASSERT_FMT(gk[g] == want_k && gc[g] == want_c,
+                            "case %zu group %lld: key %lld count %lld (want %lld %lld)", c, (long long)g,
+                            (long long)gk[g], (long long)gc[g], (long long)want_k, (long long)want_c);
+            if (gs) TEST_ASSERT_FMT(gs[g] == want_c * (g % 1000), "case %zu group %lld: sum %lld",
+                                    c, (long long)g, (long long)gs[g]);
+        }
+        ray_release(got);
+    }
+    scratch_free(hdr);
+    r = ray_eval_str("(set FS 0) (set fi 0)");
+    if (r) ray_release(r);
+    PASS();
+}
+
+/* A float key without a -0.0 or a NaN among its values groups by its bits on
+ * the integer strategies (the radix route here: 50021 keys, no runs) and
+ * gives the groups, counts and first-seen order a C oracle gives; one -0.0
+ * (grouped with 0.0) or one NaN keeps the key on the hash strategy (the
+ * indexed route), which groups them as before (release builds compile with
+ * -fno-signed-zeros: the scan reads the bits, and make test-release runs
+ * this too).  From a compressed splayed table the encoded float key takes
+ * the hash strategy, which decodes it whole; the next grouping reads that
+ * decode in place while the still encoded input stages its chunks: the
+ * compact fused pass reads the key as a 64-bit field (before, the key's
+ * field broke the compact layout and the record staging wrote it as 0),
+ * and under a where: the fused pass stages each selected row's bits.  Twelve workers: on two to eight a
+ * float key leaves the parallel engine (agg_v2_parallel_wide). */
+#define F64K_DIR "/tmp/rayforce_test_f64_key_bits/t/"
+static test_result_t test_f64_key_bits_route(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(12), RAY_OK);
+    enum { N = 1200000, G = 50021 };
+    ray_t* r = ray_eval_str(
+        "(set fk (/ (as 'F64 (% (* (til 1200000) 7919) 50021)) 8.0))"
+        "(set FK (table [k v] (list fk (% (til 1200000) 3))))"
+        "(set FZ (table [k] (list (concat [-0.0] (take fk 1199999)))))"
+        "(set FN (table [k] (list (concat [0Nf] (take fk 1199999)))))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    ray_t* hdr = NULL;
+    int64_t* cnt = (int64_t*)scratch_calloc(&hdr, (size_t)G * 2 * sizeof(int64_t));
+    TEST_ASSERT_NOT_NULL(cnt);
+    int64_t* order = cnt + G;          /* key indices in first-seen order */
+    int64_t ng = 0;
+    for (int64_t i = 0; i < N; i++) {
+        int64_t j = (i * 7919) % G;
+        if (!cnt[j]++) order[ng++] = j;
+    }
+    agg_route_reset();
+    ray_t* got = ray_eval_str("(select {from:FK by:k c:(count k) s:(sum v)})");
+    agg_route_stats_t st = agg_route_stats();
+    TEST_ASSERT_NOT_NULL(got); TEST_ASSERT_FALSE(RAY_IS_ERR(got));
+    TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_RADIX] == 1 && st.routes[AGG_ROUTE_V2_INDEXED] == 0,
+                    "radix %d indexed %d", (int)st.routes[AGG_ROUTE_V2_RADIX], (int)st.routes[AGG_ROUTE_V2_INDEXED]);
+    TEST_ASSERT_FMT(ray_table_nrows(got) == ng, "%lld groups", (long long)ray_table_nrows(got));
+    ray_t* kcol = ray_table_get_col_idx(got, 0);
+    TEST_ASSERT_EQ_I(kcol->type, RAY_F64);
+    const double* gk = ray_data(kcol);
+    const int64_t* gc = ray_data(ray_table_get_col_idx(got, 1));
+    for (int64_t g = 0; g < ng; g++)
+        TEST_ASSERT_FMT(gk[g] == (double)order[g] / 8.0 && gc[g] == cnt[order[g]],
+                        "group %lld: key %g count %lld (want %g %lld)", (long long)g, gk[g], (long long)gc[g],
+                        (double)order[g] / 8.0, (long long)cnt[order[g]]);
+    ray_release(got);
+    /* -0.0 at row 0 joins the 0.0 group; a NaN at row 0 is the null group */
+    for (int t = 0; t < 2; t++) {
+        agg_route_reset();
+        got = ray_eval_str(t ? "(select {from:FN by:k c:(count k)})" : "(select {from:FZ by:k c:(count k)})");
+        st = agg_route_stats();
+        TEST_ASSERT_NOT_NULL(got); TEST_ASSERT_FALSE(RAY_IS_ERR(got));
+        TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_RADIX] == 0 && st.routes[AGG_ROUTE_V2_INDEXED] == 1,
+                        "case %d: radix %d indexed %d", t, (int)st.routes[AGG_ROUTE_V2_RADIX],
+                        (int)st.routes[AGG_ROUTE_V2_INDEXED]);
+        /* row 0 replaces the last row (key index (N-1)*7919 % G) */
+        int64_t last = ((int64_t)(N - 1) * 7919) % G;
+        int64_t want_groups = ng + (t ? 1 : 0) - (cnt[last] == 1 ? 1 : 0);
+        TEST_ASSERT_FMT(ray_table_nrows(got) == want_groups, "case %d: %lld groups, want %lld", t,
+                        (long long)ray_table_nrows(got), (long long)want_groups);
+        const double* zk = ray_data(ray_table_get_col_idx(got, 0));
+        const int64_t* zc = ray_data(ray_table_get_col_idx(got, 1));
+        if (t == 0) {          /* the first group: -0.0, and every 0.0 */
+            TEST_ASSERT_FMT(zk[0] == 0 && zc[0] == cnt[0] + 1 - (last == 0),
+                            "zero group: key %g count %lld", zk[0], (long long)zc[0]);
+        } else {
+            TEST_ASSERT_FMT(zk[0] != zk[0] && zc[0] == 1, "null group: key %g count %lld", zk[0], (long long)zc[0]);
+        }
+        ray_release(got);
+    }
+    scratch_free(hdr);
+    r = ray_eval_str("(set FK 0) (set FZ 0) (set FN 0) (set fk 0)");
+    if (r) ray_release(r);
+
+    /* the compressed splayed table: 1M near-distinct float keys, an
+     * integer input of 1000 values */
+    enum { M = 1000003 };
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rayforce_test_f64_key_bits"));
+    r = ray_eval_str(ray_test_tmp(
+        "(set fi (% (* (til 1200000) 2654435761) 1000003))"
+        "(.db.splayed.set \"" F64K_DIR "\" (table [k v] (list (/ (as 'F64 fi) 7.0) (% (til 1200000) 1000))) {compress: true})"
+        "(set FC (.db.splayed.get \"" F64K_DIR "\"))"));
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    ray_t* mh = NULL;
+    int64_t* mc = (int64_t*)scratch_calloc(&mh, (size_t)M * 3 * sizeof(int64_t));
+    TEST_ASSERT_NOT_NULL(mc);
+    int64_t* ms = mc + M, *mo = mc + 2 * (size_t)M;
+    /* the first grouping reads the key alone: v stays encoded */
+    agg_route_reset();
+    got = ray_eval_str("(select {from:FC by:k c:(count k)})");
+    st = agg_route_stats();
+    TEST_ASSERT_NOT_NULL(got); TEST_ASSERT_FALSE(RAY_IS_ERR(got));
+    TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_INDEXED] == 1, "first run: indexed %d", (int)st.routes[AGG_ROUTE_V2_INDEXED]);
+    ray_release(got);
+    /* the compact fused pass (the key a plain 64-bit field) and, under a
+     * where:, the fused pass staging the selected rows' records */
+    static const struct { const char* q; int lim; uint8_t p1; } fcases[] = {
+        { "(select {from:FC by:k s:(sum v) c:(count v)})", 1000, AGG_RADIX_P1_FUSED_COMPACT },
+        { "(select {from:FC by:k s:(sum v) c:(count v) where:(< v 500)})", 500, AGG_RADIX_P1_FUSED_RECORDS },
+    };
+    for (size_t fc = 0; fc < 2; fc++) {
+        memset(mc, 0, (size_t)M * 3 * sizeof(int64_t));
+        int64_t mn = 0;
+        for (int64_t i = 0; i < N; i++) {
+            if (i % 1000 >= fcases[fc].lim) continue;
+            int64_t j = (i * 2654435761LL) % M;
+            if (!mc[j]++) mo[mn++] = j;
+            ms[j] += i % 1000;
+        }
+        agg_route_reset();
+        got = ray_eval_str(fcases[fc].q);
+        st = agg_route_stats();
+        TEST_ASSERT_NOT_NULL(got); TEST_ASSERT_FALSE(RAY_IS_ERR(got));
+        TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_RADIX] == 1 && st.radix_phase1 == fcases[fc].p1,
+                        "case %zu: radix %d phase1 %d", fc, (int)st.routes[AGG_ROUTE_V2_RADIX], (int)st.radix_phase1);
+        TEST_ASSERT_FMT(ray_table_nrows(got) == mn, "case %zu: %lld groups, want %lld", fc,
+                        (long long)ray_table_nrows(got), (long long)mn);
+        const double* ck = ray_data(ray_table_get_col_idx(got, 0));
+        const int64_t* cs = ray_data(ray_table_get_col_idx(got, 1));
+        const int64_t* cc = ray_data(ray_table_get_col_idx(got, 2));
+        for (int64_t g = 0; g < mn; g++)
+            TEST_ASSERT_FMT(ck[g] == (double)mo[g] / 7.0 && cs[g] == ms[mo[g]] && cc[g] == mc[mo[g]],
+                            "case %zu group %lld: key %g sum %lld count %lld", fc, (long long)g, ck[g],
+                            (long long)cs[g], (long long)cc[g]);
+        ray_release(got);
+    }
+    scratch_free(mh);
+    r = ray_eval_str("(set FC 0) (set fi 0)");
+    if (r) ray_release(r);
+    (void)ray_test_rm_rf(ray_test_tmp("/tmp/rayforce_test_f64_key_bits"));
     PASS();
 }
 
@@ -1479,7 +1826,7 @@ static test_result_t test_count_runs_route(void) {
 static test_result_t test_count_runs_cancel_at_dispatch(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
-    ray_t* r = ray_eval_str("(set CC (table [k] (list (* (% (div (til 1200000) 5) 60011) 7919000003))))"
+    ray_t* r = ray_eval_str("(set CC (table [k f] (list (* (% (div (til 1200000) 5) 60011) 7919000003) (as 'F64 (til 1200000)))))"
                             "(set CS (table [k z] (list (* (div (til 300000) 5) 7919000003) (til 300000))))");
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
     /* the top 3 (counts 20 at the first keys), the whole group (60011 keys,
@@ -1487,6 +1834,9 @@ static test_result_t test_count_runs_cancel_at_dispatch(void) {
     static const struct { const char* q; int64_t want; } cases[] = {
         { "(do (set cr (select {from:CC by:k c:(count k) desc:c take:3})) (+ (sum (at cr 'c)) (first (at cr 'k))))", 60 },
         { "(do (set cr (select {from:CC by:k c:(count k)})) (+ (+ (sum (at cr 'c)) (count cr)) (at (at cr 'k) 7)))", 1260011 + 7 * 7919000003LL },
+        { "(do (set cr (select {from:CC by:k c:(count k) s:(sum f) desc:c take:3})) (+ (sum (at cr 'c)) (first (at cr 'k))))", 60 },
+        { "(do (set cr (select {from:CC by:k c:(count k) s:(sum f)})) (+ (+ (sum (at cr 'c)) (count cr)) (at (at cr 'k) 7)))", 1260011 + 7 * 7919000003LL },
+        /* runs carrying states (an integer sum) */
         { "(do (set cr (select {from:CC by:k c:(count k) s:(sum k) desc:c take:3})) (+ (sum (at cr 'c)) (first (at cr 'k))))", 60 },
         { "(do (set cr (select {from:CC by:k c:(count k) s:(sum k)})) (+ (+ (sum (at cr 'c)) (count cr)) (at (at cr 'k) 7)))", 1260011 + 7 * 7919000003LL },
         /* below the parallel order's floor: the first-seen map is filled on
@@ -3932,8 +4282,9 @@ static test_result_t test_tablestack_routes(void) {
         { "(select {from:tsk_ph by:[g p] c:(count v) where:(!= p 'q0)})", 73815, AGG_ROUTE_V2_RADIX, 0, 0, { "g", "p", "c" } },
         /* A key that repeats only in RUNS of consecutive rows (sorted
          * input): a sample of neighbouring rows would see repeats and
-         * admit 200k groups; single scattered rows see none and decline. */
-        { "(select {from:tsk_run by:k s:(sum v) c:(count v)})", 209716, AGG_ROUTE_V2_RADIX, 0, 0, { "k", "s", "c" } },
+         * admit 200k groups; single scattered rows see none and decline
+         * (the runs route then takes the runs). */
+        { "(select {from:tsk_run by:k s:(sum v) c:(count v)})", 209716, AGG_ROUTE_V2_RUNS, 0, 0, { "k", "s", "c" } },
         { "(select {from:tsk_run by:k s:(sum v) c:(count v) where:(< (% v 10) 3)})", 104858, AGG_ROUTE_V2_RADIX, 0, 0, { "k", "s", "c" } },
         /* 8 tasks of 131072 rows; the last one holds ~2010 keys in its
          * first half, grows to 32768 slots over the distinct second half,
@@ -3961,6 +4312,10 @@ static test_result_t test_tablestack_routes(void) {
                             "case %zu scatter tasks %u", c, stats.ts_scatter_tasks);
             TEST_ASSERT_FMT(stats.ts_tables == stats.ts_tasks + (uint64_t)cases[c].extra_tables,
                             "case %zu tables %llu", c, (unsigned long long)stats.ts_tables);
+            /* the table stack's partitions are not in first-row order: past
+             * the groups a sort orders, the map orders them */
+            if (cases[c].groups > 16384)
+                TEST_ASSERT_FMT(stats.emit_order == AGG_ORDER_MAP, "case %zu order %d", c, (int)stats.emit_order);
         } else {
             TEST_ASSERT_EQ_I(stats.routes[AGG_ROUTE_V2_TABLESTACK], 0);
         }
@@ -3969,7 +4324,8 @@ static test_result_t test_tablestack_routes(void) {
         agg_route_reset();
         r = ray_eval_str(cases[c].q);
         TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
-        TEST_ASSERT_EQ_I(agg_route_stats().routes[AGG_ROUTE_V2_RADIX], 1);
+        TEST_ASSERT_EQ_I(agg_route_stats().routes[cases[c].route == AGG_ROUTE_V2_TABLESTACK
+                                                  ? AGG_ROUTE_V2_RADIX : cases[c].route], 1);
         ray_env_set(ray_sym_intern("tsk_b", 5), r); ray_release(r);
         ray_agg_tablestack = true;
         /* Same groups in the same (first-seen) order with the same values. */
@@ -6665,6 +7021,109 @@ static test_result_t test_cd_group_map_parted_value(void) {
     PASS();
 }
 
+/* A group key that reads its one SYM column only through strlen is
+ * evaluated row by row, each length from the column's domain, where the
+ * rows are not coded by value first (the derived key's per-value route,
+ * its tick "values grouped"): the bare length always, arithmetic over it
+ * when no row it reads is empty (an empty cell's length is null).  Over
+ * empty cells the arithmetic key keeps the per-value route, as does a key
+ * reading the strings themselves.  An encoded column's directory says
+ * whether a cell is empty.  Either way the groups are those of the key
+ * projected first. */
+static test_result_t test_len_key_rowwise(void) {
+    ray_t* setup = ray_eval_str(
+        "(do (set i (til 20000))"
+        " (set W (concat [\"\"] (map (fn [k] (format \"w%-%\" k (* k (* k k)))) (til 36))))"
+        " (set TL (table [s v] (list (as 'SYM (at W (% (* i 7) 37))) (% i 11)))) 0)");
+    TEST_ASSERT_FMT(setup && !RAY_IS_ERR(setup), "setup: %s", ray_error_msg());
+    ray_release(setup);
+    static const struct { const char* q; const char* o; bool per_value; } cs[] = {
+        /* arithmetic over the lengths, the empty rows filtered out */
+        { "(set R (select {from: TL by: {b: (* (floor (/ (strlen s) 5.0)) 5)} c: (count v) sv: (sum v)"
+          " where: (!= s \"\") asc: b}))",
+          "(set O (select {from: (select {from: TL b: (* (floor (/ (strlen s) 5.0)) 5) v: v where: (!= s \"\")})"
+          " by: b c: (count v) sv: (sum v) asc: b}))", false },
+        /* the bare length, empty rows included */
+        { "(set R (select {from: TL by: {b: (strlen s)} c: (count v) sv: (sum v) asc: b}))",
+          "(set O (select {from: (select {from: TL b: (strlen s) v: v}) by: b c: (count v) sv: (sum v) asc: b}))",
+          false },
+        /* arithmetic over the lengths, empty rows included */
+        { "(set R (select {from: TL by: {b: (- (strlen s) (% (strlen s) 3))} c: (count v) sv: (sum v) asc: b}))",
+          "(set O (select {from: (select {from: TL b: (- (strlen s) (% (strlen s) 3)) v: v})"
+          " by: b c: (count v) sv: (sum v) asc: b}))", true },
+    };
+    for (size_t q = 0; q < sizeof(cs) / sizeof(cs[0]); q++) {
+        g_ray_profile.n = 0;
+        g_ray_profile.active = true;
+        ray_t* got = ray_eval_str(cs[q].q);
+        int dk = cdb_ticks("derived key: values grouped");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        TEST_ASSERT_FMT(got && !RAY_IS_ERR(got), "query %zu", q);
+        ray_release(got);
+        TEST_ASSERT_FMT(cs[q].per_value ? dk == 1 : dk == 0, "query %zu: %d per-value groupings", q, dk);
+        ray_t* want = ray_eval_str(cs[q].o);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want), "oracle %zu", q);
+        ray_release(want);
+        ray_t* same = ray_eval_str("(and (> (count R) 1) (== (count R) (count O)) (all (== (at R 'b) (at O 'b)))"
+                                   " (all (== (at R 'c) (at O 'c))) (all (== (at R 'sv) (at O 'sv))))");
+        TEST_ASSERT_FMT(same && same->type == -RAY_BOOL && same->b8, "query %zu: groups differ", q);
+        ray_release(same);
+    }
+    /* the strings themselves: coded by value */
+    g_ray_profile.n = 0;
+    g_ray_profile.active = true;
+    ray_t* sub = ray_eval_str("(count (select {from: TL by: {p: (substr s 0 3)} c: (count v)}))");
+    int dk = cdb_ticks("derived key: values grouped");
+    g_ray_profile.active = false;
+    g_ray_profile.n = 0;
+    TEST_ASSERT_TRUE(sub && !RAY_IS_ERR(sub));
+    ray_release(sub);
+    TEST_ASSERT_EQ_I(dk, 1);
+    /* an encoded column: its directory tells whether a cell is empty (the
+     * count of its null ids, the empty string's), the column is not read for it */
+    ray_t* sv = ray_eval_str(ray_test_tmp(
+        "(do (.sys.exec \"rm -rf /tmp/rayforce_test_lenkey\")"
+        " (.db.splayed.set \"/tmp/rayforce_test_lenkey/\" (table [s f v] (list (at TL 's)"
+        " (as 'SYM (at (drop W 1) (% (* i 5) 36))) (at TL 'v))) {compress: true})"
+        " (set TE (.db.splayed.get \"/tmp/rayforce_test_lenkey/\")) 0)"));
+    TEST_ASSERT_FMT(sv && !RAY_IS_ERR(sv), "save: %s", ray_error_msg());
+    ray_release(sv);
+    static const struct { const char* q; const char* o; int dk, dir; } es[] = {
+        /* no empty cell (f): row-wise, by the directory */
+        { "(set R (select {from: TE by: {b: (- (strlen f) (% (strlen f) 3))} c: (count v) sv: (sum v) asc: b}))",
+          "(set O (select {from: (select {from: TE b: (- (strlen f) (% (strlen f) 3)) v: v})"
+          " by: b c: (count v) sv: (sum v) asc: b}))", 0, 1 },
+        /* empty cells (s): per value */
+        { "(set R (select {from: TE by: {b: (- (strlen s) (% (strlen s) 3))} c: (count v) sv: (sum v) asc: b}))",
+          "(set O (select {from: (select {from: TE b: (- (strlen s) (% (strlen s) 3)) v: v})"
+          " by: b c: (count v) sv: (sum v) asc: b}))", 1, 0 },
+    };
+    for (size_t q = 0; q < sizeof(es) / sizeof(es[0]); q++) {
+        g_ray_profile.n = 0;
+        g_ray_profile.active = true;
+        ray_t* got = ray_eval_str(es[q].q);
+        int pv = cdb_ticks("derived key: values grouped");
+        int dir = cdb_ticks("derived key: lengths row-wise, no empty cell by the directory");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        TEST_ASSERT_FMT(got && !RAY_IS_ERR(got), "encoded query %zu", q);
+        ray_release(got);
+        TEST_ASSERT_FMT(pv == es[q].dk && dir == es[q].dir, "encoded query %zu: %d per value, %d by the directory",
+                        q, pv, dir);
+        ray_t* want = ray_eval_str(es[q].o);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want), "encoded oracle %zu", q);
+        ray_release(want);
+        ray_t* same = ray_eval_str("(and (> (count R) 1) (== (count R) (count O)) (all (== (at R 'b) (at O 'b)))"
+                                   " (all (== (at R 'c) (at O 'c))) (all (== (at R 'sv) (at O 'sv))))");
+        TEST_ASSERT_FMT(same && same->type == -RAY_BOOL && same->b8, "encoded query %zu: groups differ", q);
+        ray_release(same);
+    }
+    ray_release(ray_eval_str(ray_test_tmp("(do (set TE 0) (.sys.exec \"rm -rf /tmp/rayforce_test_lenkey\"))")));
+    ray_release(ray_eval_str("(do (set TL 0) (set R 0) (set O 0) (set W 0) (set i 0))"));
+    PASS();
+}
+
 /* (div (til n) m) as an I64 vector filled directly: the sorted 10 M-row
  * keys below, which the integer `div` over 10 M rows made in half a second
  * each.  cdr_same checks a fill against its Rayfall form over the first
@@ -8653,6 +9112,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_group_map_routes", test_cd_group_map_routes, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_lone_chunks", test_cd_group_map_lone_chunks, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_parted_value", test_cd_group_map_parted_value, contract_setup, contract_teardown },
+    { "agg_contract/len_key_rowwise", test_len_key_rowwise, contract_setup, contract_teardown },
     { "agg_contract/empty_inference_errors", test_empty_inference_errors, contract_setup, contract_teardown },
     { "agg_contract/empty_group_restricted_probe", test_empty_group_restricted_probe, contract_setup, contract_teardown },
     { "agg_contract/nth_bounds", test_nth_bounds, contract_setup, contract_teardown },
@@ -8672,6 +9132,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/text_projection_typed_rowwise", test_text_projection_typed_rowwise, contract_setup, contract_teardown },
     { "agg_contract/text_projection_group_order", test_text_projection_group_order, contract_setup, contract_teardown },
     { "agg_contract/if_coded_route", test_if_coded_route, contract_setup, contract_teardown },
+    { "agg_contract/str_code_route", test_str_code_route, contract_setup, contract_teardown },
     { "agg_contract/text_projection_add_col_fails", test_text_projection_add_col_fails, contract_setup, contract_teardown },
     { "agg_contract/derived_key_per_str_value_route", test_derived_key_per_str_value_route, contract_setup, contract_teardown },
     { "agg_contract/derived_key_cancel_at_dispatch", test_derived_key_cancel_at_dispatch, contract_setup, contract_teardown },
@@ -8679,6 +9140,8 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/sym_distinct_cancel_at_dispatch", test_sym_distinct_cancel_at_dispatch, contract_setup, contract_teardown },
     { "agg_contract/count_runs_route", test_count_runs_route, contract_setup, contract_teardown },
     { "agg_contract/count_runs_cancel_at_dispatch", test_count_runs_cancel_at_dispatch, contract_setup, contract_teardown },
+    { "agg_contract/first_seen_merge_order", test_first_seen_merge_order, contract_setup, contract_teardown },
+    { "agg_contract/f64_key_bits_route", test_f64_key_bits_route, contract_setup, contract_teardown },
     { "agg_contract/narrow_extrema_limits", test_narrow_extrema_limits, contract_setup, contract_teardown },
     { "agg_contract/dense_partition_order", test_dense_partition_order, contract_setup, contract_teardown },
     { "agg_contract/dense_strategies", test_dense_strategies, contract_setup, contract_teardown },

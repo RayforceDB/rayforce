@@ -55,6 +55,30 @@ The thread pool reads these once, when it is created (process start, or the firs
 | `RAY_POOL_STEAL` | `1` | How workers claim tasks. `1`: each worker owns a contiguous slice of the table and steals halves of other workers' remaining slices once its own is done — sequential access and a stable row-to-worker mapping. `0`: every worker claims the next task from one shared cursor. Results are identical; set `0` only to A/B the two schedulers. |
 | `RAY_POOL_TRACE` | unset | `1` prints a per-worker histogram to stderr when the pool is destroyed (at exit): tasks each worker ran from its own slice versus stolen ones, and the number of steals. Use it to see how evenly work splits across workers on a given machine. |
 
+[`load`](functions.md) and [`require`](functions.md) read these at every call, when a relative path is not found in the working directory:
+
+| Variable | Default | Description |
+|---|---|---|
+| `RAYFORCE_HOME` | unset | One directory, taken literally (a `:` in it is part of its name), searched after the working directory. |
+| `RAYFORCE_PATH` | unset | Directories searched in order after `RAYFORCE_HOME`, separated by `:` (`;` on Windows). Empty entries are skipped and a trailing slash is accepted. The first file that exists is evaluated and is what `(.sys.args)` reports as `source`; a failure other than a missing file (a directory, no permission, an entry that is not a directory) stops the search and names that path. When the file is found nowhere, the `io` error names the paths tried, in order, as many as its 255 bytes hold whole, and counts the rest (`and 2 more`). The count is always whole: a `load` argument too long to leave room for it is cut, at a character boundary, and ends in `...` inside its quotes. Likewise the reason a path could not be opened or read (`Not a directory`, `File name too long`, `is a directory`) is always whole: a path too long to leave room for it is cut the same way. Absolute paths never consult either variable. |
+
+### Shared libraries { #shared-libraries }
+
+Rayforce has no built-in library directory: a relative path is looked for in the working directory, `RAYFORCE_HOME` and `RAYFORCE_PATH`, and nowhere else. By convention, a package of Rayfall libraries installs its `.rfl` files into `<prefix>/lib/rayfall` (`/usr/lib/rayfall` for a distribution package, `/usr/local/lib/rayfall` for a local install), one subdirectory per package if it likes, and a service that uses them adds that directory to `RAYFORCE_PATH`:
+
+```sh
+export RAYFORCE_PATH=/usr/local/lib/rayfall:$HOME/rayfall
+```
+
+A file of the same name in the working directory or in `RAYFORCE_HOME` is found first, so give library files distinctive names (or a package subdirectory, `(require "mypkg/conn.rfl")`).
+
+Load a library with [`require`](functions.md) rather than `load`: `require` evaluates a file once per process, however many scripts ask for it and by whatever name (relative, absolute or through a symlink: one real path is one file), and answers every later call with the value the first evaluation gave, so a library that holds state (a connection, a cache) is set up once. A `require` that fails (a missing file, a parse error, a `raise`) is not kept, and the next one evaluates the file again; a library that requires itself while it is being evaluated, directly or through another file, is a `domain` error `require: circular` naming its real path. `load` evaluates the file at every call.
+
+```lisp
+(require "conn.rfl")   ; evaluates conn.rfl, answers its last value
+(require "conn.rfl")   ; the same value, conn.rfl is not evaluated again
+```
+
 ## REPL Commands
 
 All commands start with `:` and are handled before expression evaluation.

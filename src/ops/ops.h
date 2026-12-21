@@ -877,6 +877,10 @@ typedef struct ray_graph {
     uint32_t        cexpr_shared;  /* shared forms met */
     ray_t*          cexpr_root;    /* the outermost expression being compiled */
     int8_t          cexpr_plain;   /* may its forms share nodes (compile_text_plain): 1, 0, or -1 not asked */
+    /* The rows an update without a where: plans over, or 0: a text whose
+     * column meets a global vector of another length where every reader
+     * runs it shares its forms too (compile_class_join, #2729) */
+    int64_t         cexpr_rows;
     bool            count_args_run;   /* exec_group ran the arguments of its counts (#2250) */
 
     /* Output aliases of the select being compiled (src/ops/query.c):
@@ -1147,6 +1151,30 @@ ray_graph_t* ray_graph_new(ray_t* tbl);
  * once: at most 4,096 nodes, in a block of the heap. */
 ray_graph_t* ray_graph_new_small(ray_t* tbl);
 void        ray_graph_free(ray_graph_t* g);
+#ifdef DEBUG
+/* Test seam: the most nodes a graph of the calling thread held when an
+ * expression compile_expr_dag was given whole was compiled, since the test
+ * last set it to 0 (#2729). */
+extern _Thread_local uint32_t ray_graph_nodes_peak_for_test;
+/* Test seam: the forms the filtered update's walk for vectors read as rows
+ * (row_globals_walk) visited, and the if arms it typed, since the test last
+ * set them to 0 (#2729). */
+extern _Thread_local uint64_t ray_row_globals_visits_for_test;
+extern _Thread_local uint64_t ray_row_globals_arm_types_for_test;
+/* Test seam: the visits of the purity walk while a grouped update judges
+ * an output's if conditions (update_cond_whole), the names among them, and
+ * the forms it noted pure; with notes_off it takes no note (the walk as
+ * before), with notes_fail none is kept, as when there is no room (#2729). */
+extern _Thread_local uint64_t ray_key_pure_cond_visits_for_test;
+extern _Thread_local uint64_t ray_key_pure_cond_names_for_test;
+extern _Thread_local uint64_t ray_key_pure_cond_notes_for_test;
+extern _Thread_local bool ray_key_pure_notes_off_for_test;
+extern _Thread_local bool ray_key_pure_notes_fail_for_test;
+/* Test seam: the purity of each of `n` expressions in turn, as the query's
+ * text (text[i]) or as an expression, under one condition's notes, taken
+ * as for a text with FORM_READS calls written in place. */
+void ray_key_pure_noted_for_test(ray_t* const* es, const bool* text, int n, bool* pure);
+#endif
 
 /* Source ops */
 ray_op_t* ray_scan(ray_graph_t* g, const char* col_name);

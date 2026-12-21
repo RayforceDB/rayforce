@@ -12,7 +12,7 @@
 (.sys.gc 0) -- 0
 (.sys.gc 0 0) !- arity
 (count (.sys.info)) -- 6
-(count (.sys.mem)) -- 26
+(count (.sys.mem)) -- 28
 (count (.sys.build)) -- 2
 ;; The namespace roots themselves are real dicts — typing just
 ;; `.sys` at the REPL returns a dict with every `.sys.*` entry
@@ -46,13 +46,14 @@
 (type .db.parted) -- 'DICT
 (count .db) -- 2          ;; splayed, parted
 (count .db.splayed) -- 3  ;; set, append, get
-(count .db.parted) -- 3   ;; get, tables, fill
+(count .db.parted) -- 4   ;; get, tables, fill, append
 (nil? (resolve '.db.splayed.set))    -- false
 (nil? (resolve '.db.splayed.append)) -- false
 (nil? (resolve '.db.splayed.get))    -- false
 (nil? (resolve '.db.parted.get))     -- false
 (nil? (resolve '.db.parted.tables))  -- false
 (nil? (resolve '.db.parted.fill))    -- false
+(nil? (resolve '.db.parted.append))  -- false
 ;; REPL completion + syntax highlighting go through
 ;; ray_env_lookup_prefix scanning flat g_env keys.  The namespace
 ;; dicts alone don't satisfy that path, so every reserved builtin

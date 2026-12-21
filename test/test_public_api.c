@@ -808,6 +808,78 @@ static test_result_t test_public_raise_render(void) {
     PASS();
 }
 
+static test_result_t test_public_null_writes(void) {
+    int64_t values[] = {10, 20};
+    int64_t missing = NULL_I64;
+    for (int slice = 0; slice <= 1; ++slice) {
+        ray_t* numbers = ray_vec_from_raw(RAY_I64, values, 2);
+        ray_t* strings = ray_vec_new(RAY_STR, 2);
+        strings = ray_str_vec_append_take(strings, "a", 1);
+        strings = ray_str_vec_append_take(strings, "b", 1);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(numbers));
+        TEST_ASSERT_FALSE(RAY_IS_ERR(strings));
+
+        ray_t* v = numbers;
+        ray_t* s = strings;
+        if (slice) {
+            v = ray_vec_slice(numbers, 1, 1);
+            s = ray_vec_slice(strings, 1, 1);
+        } else {
+            ray_retain(v);
+            ray_retain(s);
+        }
+        int64_t i = slice ? 0 : 1;
+        ray_t* next = ray_vec_set(v, i + 1, &missing);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(next));
+        TEST_ASSERT_STR_EQ(ray_err_code(next), "range");
+        ray_error_free(next);
+        TEST_ASSERT_EQ_I(*(int64_t*)ray_vec_get(v, i), 20);
+
+        next = ray_vec_set(v, i, &missing);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(next));
+        v = next;
+        TEST_ASSERT_TRUE(ray_vec_is_null(v, i));
+        TEST_ASSERT_EQ_I(*(int64_t*)ray_vec_get(numbers, 1), 20);
+
+        next = ray_vec_set(s, i, &missing);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(next));
+        TEST_ASSERT_STR_EQ(ray_err_code(next), "type");
+        ray_error_free(next);
+        next = ray_str_vec_set(s, i + 1, "", 0);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(next));
+        TEST_ASSERT_STR_EQ(ray_err_code(next), "range");
+        ray_error_free(next);
+        size_t len;
+        const char* str = ray_str_vec_get(s, i, &len);
+        TEST_ASSERT_TRUE(len == 1 && str[0] == 'b');
+
+        next = ray_str_vec_set(s, i, "", 0);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(next));
+        s = next;
+        TEST_ASSERT_TRUE(ray_vec_is_null(s, i));
+        str = ray_str_vec_get(strings, 1, &len);
+        TEST_ASSERT_TRUE(len == 1 && str[0] == 'b');
+        ray_release(s);
+        ray_release(v);
+        ray_release(strings);
+        ray_release(numbers);
+    }
+
+    int8_t types[] = {RAY_BOOL, RAY_U8};
+    for (int i = 0; i < 2; ++i) {
+        uint8_t one = 1, zero = 0;
+        ray_t* v = ray_vec_from_raw(types[i], &one, 1);
+        TEST_ASSERT_EQ_I(ray_vec_set_null_checked(v, 0, true), RAY_ERR_TYPE);
+        ray_t* next = ray_vec_set(v, 0, &zero);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(next));
+        v = next;
+        TEST_ASSERT_EQ_I(*(uint8_t*)ray_vec_get(v, 0), 0);
+        TEST_ASSERT_FALSE(ray_vec_is_null(v, 0));
+        ray_release(v);
+    }
+    PASS();
+}
+
 static test_result_t test_public_nullability_matrix(void) {
     ray_t* ordinary[] = {
         ray_sym(0),
@@ -891,6 +963,7 @@ const test_entry_t public_api_entries[] = {
     { "public/get_error_trace_populated",      test_public_get_error_trace_populated,      public_api_setup, public_api_teardown },
     { "public/get_error_trace_cleared_on_eval",test_public_get_error_trace_cleared_on_eval,public_api_setup, public_api_teardown },
     { "public/raise_render",                   test_public_raise_render,                   public_api_setup, public_api_teardown },
+    { "public/null_writes",                    test_public_null_writes,                    public_api_setup, public_api_teardown },
     { "public/nullability_matrix",             test_public_nullability_matrix,             public_api_setup, public_api_teardown },
 
     { NULL, NULL, NULL, NULL },

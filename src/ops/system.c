@@ -479,6 +479,69 @@ ray_t* ray_fill_parted_fn(ray_t** args, int64_t n) {
     return ray_parted_fill(root);
 }
 
+/* (.db.parted.append "root" 'table key rows), (... opts): rows appended to
+ * the partition `key` of a parted table on disk (#2797).  opts: index and
+ * durable, as .db.splayed.append takes them. */
+ray_t* ray_append_parted_fn(ray_t** args, int64_t n) {
+    if (n < 4 || n > 5)
+        return ray_error("domain", ".db.parted.append expects 4 or 5 arguments, got %lld", (long long)n);
+
+    char root[1024];
+    if (!str_to_cpath(args[0], root, sizeof(root)))
+        return path_arg_error(".db.parted.append", "a string db root path", args[0]);
+
+    if (!args[1] || args[1]->type != -RAY_SYM)
+        return ray_error("type", ".db.parted.append expects a sym table name, got %s",
+                         args[1] ? ray_type_name(args[1]->type) : "null");
+    ray_t* name_atom = ray_sym_str(args[1]->i64);
+    if (!name_atom) return ray_error("name", ".db.parted.append: the table name symbol has no text");
+    char name[256];
+    size_t nlen = ray_str_len(name_atom);
+    if (nlen == 0 || nlen >= sizeof(name))
+        return ray_error("domain", ".db.parted.append table name length out of range, got %lld", (long long)nlen);
+    memcpy(name, ray_str_ptr(name_atom), nlen);
+    name[nlen] = '\0';
+
+    ray_t* rows = args[3];
+    if (!rows || rows->type != RAY_TABLE)
+        return ray_error("type", ".db.parted.append expects a table of rows, got %s",
+                         rows ? ray_type_name(rows->type) : "null");
+
+    ray_t* opts = NULL;
+    if (n == 5) {
+        if (!args[4] || args[4]->type != RAY_DICT)
+            return ray_error("type", ".db.parted.append: argument 5 must be an options dict, got %s",
+                             args[4] ? ray_type_name(args[4]->type) : "null");
+        opts = args[4];
+    }
+    ray_t* okeys = opts ? ray_dict_keys(opts) : NULL;
+    /* Options are named by symbols; a nonempty dict keyed otherwise (e.g.
+     * (dict [1] [2])) names no option and is refused before any write.  An
+     * empty dict means no options, whatever its key type. */
+    if (okeys && okeys->type != RAY_SYM && okeys->len > 0)
+        return ray_error("domain", ".db.parted.append: option keys must be symbols (index and durable are accepted), got %s",
+                         ray_type_name(okeys->type));
+    for (int64_t i = 0; okeys && okeys->type == RAY_SYM && i < okeys->len; i++) {
+        ray_t* k = ray_sym_vec_cell(okeys, i);
+        bool known = k && ((ray_str_len(k) == 5 && memcmp(ray_str_ptr(k), "index", 5) == 0) ||
+                           (ray_str_len(k) == 7 && memcmp(ray_str_ptr(k), "durable", 7) == 0));
+        if (!known)
+            return ray_error("domain", "unknown option '%.*s' (index and durable are accepted)",
+                             k ? (int)ray_str_len(k) : 1, k ? ray_str_ptr(k) : "?");
+    }
+    ray_index_opt_t index;
+    ray_t* oerr = ray_splay_index_opt_parse(opts, &index);
+    if (oerr) return oerr;
+    bool durable;
+    oerr = ray_splay_durable_opt_parse(opts, &durable);
+    if (oerr) return oerr;
+
+    ray_t* err = ray_parted_append(root, name, args[2], rows, index, durable);
+    if (err) return err;
+    ray_retain(rows);
+    return rows;
+}
+
 /* stat/dirent used by the .fs.* filesystem metadata builtins below. */
 #include <sys/stat.h>
 #include <dirent.h>
@@ -1597,6 +1660,10 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
         { "sym-map-runs",        12, ray_string_sym_map_runs() },
         { "sym-map-row-runs",    16, ray_string_sym_map_row_runs() },
         { "sym-map-same-runs",   17, ray_string_sym_map_same_runs() },
+        /* the per-code evaluations of a string value of one SYM column and
+         * their rounds of codes (ops/string.c) */
+        { "str-code-runs",       13, ray_string_str_code_runs() },
+        { "str-code-rounds",     15, ray_string_str_code_rounds() },
         /* the global symbol table: entries and the bytes of their strings,
          * so a test can assert that a query leaves it where it found it */
         { "sym-count",        9, (int64_t)ray_sym_count()       },
@@ -2316,10 +2383,13 @@ ray_t* ray_hclose_fn(ray_t* x) {
 
 /* (.ipc.send handle msg [timeout-ms]) → result
  *
- * The optional timeout bounds the whole round trip (#589).  On expiry the
- * connection is closed — a late reply would otherwise answer the next
- * send — and an `io` error is returned.  0N means no deadline, as if the
- * argument were absent. */
+ * The optional timeout bounds writing the request and waiting for the
+ * reply (#589); it does not interrupt a message from the peer evaluated
+ * during the wait, so the call can return later than the timeout, and a
+ * peer that keeps every receive turn at its bound is not bounded by it.  On
+ * expiry the connection is closed — a late reply would otherwise answer
+ * the next send — and an `io` error is returned.  0N means no deadline,
+ * as if the argument were absent. */
 ray_t* ray_hsend_fn(ray_t** args, int64_t n) {
     if (n < 2 || n > 3)
         return ray_error("rank", ".ipc.send expects 2 or 3 arguments: handle msg [timeout-ms]");
@@ -2358,7 +2428,12 @@ ray_t* ray_hsend_fn(ray_t** args, int64_t n) {
 /* (.ipc.post handle msg) → null on local send, error on failure.
  * Async fire-and-forget counterpart to (.ipc.send ...): the server runs
  * the message through `.ipc.on.async` (or default eval) and sends NO
- * response, so only a LOCAL send failure is observable here. */
+ * response, so only a LOCAL send failure is observable here.  It has no
+ * deadline: it blocks while the peer's socket does not take the message
+ * (see the `.ipc.post` reference), except in the close hook of a connection
+ * closed by anything other than `.ipc.close` or shutdown (the peer, a full
+ * queue, or a local failure such as an expired deadline), where it raises
+ * `io` instead. */
 ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg) {
     if (!ray_is_atom(handle) || (handle->type != -RAY_I64 && handle->type != -RAY_I32))
         return ray_error("type", ".ipc.post expects an i64 or i32 handle, got %s", ray_type_name(handle->type));

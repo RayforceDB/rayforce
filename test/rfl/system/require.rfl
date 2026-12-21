@@ -1,0 +1,130 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; require.rfl — `require` is `load` once per real path in a process (#2089).
+;;
+;; Layout under /tmp/rfl_req:
+;;   lib.rfl        counts its evaluations in req_n and answers [req_n 7]
+;;   link.rfl       a symlink to lib.rfl
+;;   sub/           an empty directory, for a path through `..`
+;;   copy.rfl       a different file with the same text as lib.rfl
+;;   other.rfl      counts its own evaluations in other_n
+(.sys.exec "rm -rf /tmp/rfl_req && mkdir -p /tmp/rfl_req/sub /tmp/rfl_req/empty /tmp/rfl_req/pkg")
+(.sys.exec "printf '%s\n' '(set req_n (+ 1 (if (nil? (resolve (quote req_n))) 0 req_n)))' '(list req_n 7)' > /tmp/rfl_req/lib.rfl")
+(.sys.exec "ln -s lib.rfl /tmp/rfl_req/link.rfl && cp /tmp/rfl_req/lib.rfl /tmp/rfl_req/copy.rfl")
+(.sys.exec "printf '%s\n' '(set other_n (+ 1 (if (nil? (resolve (quote other_n))) 0 other_n)))' 'other_n' > /tmp/rfl_req/other.rfl")
+
+;; called twice: evaluated once, the second call answers the first's value
+(require "/tmp/rfl_req/lib.rfl") -- (list 1 7)
+(require "/tmp/rfl_req/lib.rfl") -- (list 1 7)
+req_n -- 1
+;; the same file by other names: still not evaluated again
+(require "/tmp/rfl_req/./lib.rfl") -- (list 1 7)
+(require "/tmp/rfl_req/sub/../lib.rfl") -- (list 1 7)
+(require "/tmp/rfl_req/link.rfl") -- (list 1 7)
+req_n -- 1
+
+;; distinct files are independent, even with the same text
+(require "/tmp/rfl_req/other.rfl") -- 1
+(require "/tmp/rfl_req/other.rfl") -- 1
+(require "/tmp/rfl_req/copy.rfl") -- (list 2 7)
+req_n -- 2
+(require "/tmp/rfl_req/lib.rfl") -- (list 1 7)
+other_n -- 1
+
+;; load is unchanged: it evaluates the file at every call, required or not
+(load "/tmp/rfl_req/lib.rfl") -- (list 3 7)
+(load "/tmp/rfl_req/lib.rfl") -- (list 4 7)
+(require "/tmp/rfl_req/lib.rfl") -- (list 1 7)
+req_n -- 4
+
+;; arguments as load's
+(require 'lib) !- type
+(require "") !- io
+
+;; a failed require is not kept: a missing file ...
+(require "/tmp/rfl_req/late.rfl") !- io
+(.sys.exec "printf '%s\n' '(set late_n (+ 1 (if (nil? (resolve (quote late_n))) 0 late_n)))' 'late_n' > /tmp/rfl_req/late.rfl") -- 0
+(require "/tmp/rfl_req/late.rfl") -- 1
+(require "/tmp/rfl_req/late.rfl") -- 1
+;; ... a parse error ...
+(.sys.exec "printf '%s\n' '(set bad_n 1' > /tmp/rfl_req/bad.rfl") -- 0
+(require "/tmp/rfl_req/bad.rfl") !- parse
+(require "/tmp/rfl_req/bad.rfl") !- parse
+(.sys.exec "printf '%s\n' '(set bad_n 5)' 'bad_n' > /tmp/rfl_req/bad.rfl") -- 0
+(require "/tmp/rfl_req/bad.rfl") -- 5
+;; ... and a raise: evaluated again, until it succeeds, and then no more
+(.sys.exec "printf '%s\n' '(set try_n (+ 1 (if (nil? (resolve (quote try_n))) 0 try_n)))' '(if (< try_n 3) (raise \"notyet\") try_n)' > /tmp/rfl_req/flaky.rfl") -- 0
+(require "/tmp/rfl_req/flaky.rfl") !- domain
+(require "/tmp/rfl_req/flaky.rfl") !- domain
+(require "/tmp/rfl_req/flaky.rfl") -- 3
+(require "/tmp/rfl_req/flaky.rfl") -- 3
+try_n -- 3
+;; a require whose nested require failed and was caught still succeeds and
+;; is kept; the failed nested file is not
+(.sys.exec "printf '%s\n' '(set outer_n (+ 1 (if (nil? (resolve (quote outer_n))) 0 outer_n)))' '(try (require \"/tmp/rfl_req/missing.rfl\") (fn [e] 0))' 'outer_n' > /tmp/rfl_req/outer.rfl") -- 0
+(require "/tmp/rfl_req/outer.rfl") -- 1
+(require "/tmp/rfl_req/outer.rfl") -- 1
+(require "/tmp/rfl_req/missing.rfl") !- io
+
+;; a file that requires itself while it loads: domain `require: circular`,
+;; not a runaway recursion, and nothing is left behind
+(.sys.exec "printf '%s\n' '(require \"/tmp/rfl_req/self.rfl\")' > /tmp/rfl_req/self.rfl") -- 0
+(require "/tmp/rfl_req/self.rfl") !- domain
+(require "/tmp/rfl_req/self.rfl") !- domain
+(.sys.exec "printf '%s\n' '11' > /tmp/rfl_req/self.rfl") -- 0
+(require "/tmp/rfl_req/self.rfl") -- 11
+;; ... and through another file, by another name
+(.sys.exec "printf '%s\n' '(require \"/tmp/rfl_req/cb.rfl\")' > /tmp/rfl_req/ca.rfl && printf '%s\n' '(require \"/tmp/rfl_req/sub/../ca.rfl\")' > /tmp/rfl_req/cb.rfl") -- 0
+(require "/tmp/rfl_req/ca.rfl") !- domain
+(require "/tmp/rfl_req/cb.rfl") !- domain
+(.sys.exec "printf '%s\n' '22' > /tmp/rfl_req/cb.rfl") -- 0
+(require "/tmp/rfl_req/ca.rfl") -- 22
+(require "/tmp/rfl_req/cb.rfl") -- 22
+;; the message names the file required again, by its real path
+;; (the real path, as the shell's `pwd -P` spells it: the scratch directory
+;; may itself be below a symlink, as macOS's /var/folders is below /private)
+(.sys.exec "printf '%s\n' '(require \"/tmp/rfl_req/self2.rfl\")' > /tmp/rfl_req/self2.rfl && cd /tmp/rfl_req && printf 'error: domain: require: circular \"%s/self2.rfl\"\n' \"$(pwd -P)\" > want && $OLDPWD/rayforce self2.rfl </dev/null 2>&1 | grep -qxFf want") -- 0
+;; (the script run is not itself required: cx.rfl requires cy.rfl, which
+;; requires cx.rfl, which requires cy.rfl again through x/.. while it loads)
+(.sys.exec "printf '%s\n' '(require \"x/../cy.rfl\")' > /tmp/rfl_req/cx.rfl && printf '%s\n' '(require \"cx.rfl\")' > /tmp/rfl_req/cy.rfl && mkdir -p /tmp/rfl_req/x && cd /tmp/rfl_req && printf 'error: domain: require: circular \"%s/cy.rfl\"\n' \"$(pwd -P)\" > want && $OLDPWD/rayforce cx.rfl </dev/null 2>&1 | grep -qxFf want") -- 0
+;; through a symlinked directory the message names the target's path, not
+;; the link's, and the check matches the whole message: not the link's name
+(.sys.exec "mkdir -p /tmp/rfl_req/rd && ln -s rd /tmp/rfl_req/ld && printf '%s\n' '(require \"/tmp/rfl_req/ld/self3.rfl\")' > /tmp/rfl_req/rd/self3.rfl") -- 0
+(.sys.exec "cd /tmp/rfl_req/ld && printf 'error: domain: require: circular \"%s/self3.rfl\"\n' \"$(cd ../rd && pwd -P)\" > ../want && $OLDPWD/rayforce self3.rfl </dev/null 2>&1 | grep -qxFf ../want") -- 0
+(.sys.exec "cd /tmp/rfl_req/ld && printf 'error: domain: require: circular \"%s/self3.rfl\"\n' \"$(pwd -L)\" > ../want && $OLDPWD/rayforce self3.rfl </dev/null 2>&1 | grep -qxFf ../want") -- 1
+(.sys.exec "cd /tmp/rfl_req/ld && printf 'error: domain: require: circular \"%s/self4.rfl\"\n' \"$(cd ../rd && pwd -P)\" > ../want && $OLDPWD/rayforce self3.rfl </dev/null 2>&1 | grep -qxFf ../want") -- 1
+
+;; relative paths are found as load finds them, and a relative, an
+;; absolute and a symlinked name are one file: from the directory itself ...
+(.sys.exec "printf '%s\n' '(require \"lib.rfl\")' '(require \"./lib.rfl\")' '(require \"/tmp/rfl_req/lib.rfl\")' '(set v (require \"link.rfl\"))' '(println (str-join (list (as (quote str) req_n) (as (quote str) (first v))) \"|\"))' > /tmp/rfl_req/main.rfl") -- 0
+(.sys.exec "unset RAYFORCE_HOME RAYFORCE_PATH; cd /tmp/rfl_req && $OLDPWD/rayforce main.rfl </dev/null 2>&1 | grep -qxF '1|1'") -- 0
+;; ... below RAYFORCE_HOME ...
+(.sys.exec "unset RAYFORCE_PATH; cd /tmp/rfl_req/empty && RAYFORCE_HOME=.. $OLDPWD/rayforce ../main.rfl </dev/null 2>&1 | grep -qxF '1|1'") -- 0
+;; ... and below a RAYFORCE_PATH entry: the name found there and the
+;; absolute name of the same file are one entry
+(.sys.exec "cp /tmp/rfl_req/lib.rfl /tmp/rfl_req/pkg/plib.rfl && printf '%s\n' '(require \"plib.rfl\")' '(require \"./plib.rfl\")' '(require \"/tmp/rfl_req/pkg/plib.rfl\")' '(println req_n)' > /tmp/rfl_req/pmain.rfl") -- 0
+(.sys.exec "unset RAYFORCE_HOME; cd /tmp/rfl_req/empty && RAYFORCE_PATH=../x:../pkg $OLDPWD/rayforce ../pmain.rfl </dev/null 2>&1 | grep -qxF 1") -- 0
+;; precedence as load's: the working directory, the home, then the entries
+(.sys.exec "printf '%s\n' '(set pkg_from \"pkg\")' 'pkg_from' > /tmp/rfl_req/pkg/lib.rfl && printf '%s\n' '(set pkg_from \"home\")' 'pkg_from' > /tmp/rfl_req/sub/lib.rfl") -- 0
+(.sys.exec "printf '%s\n' '(println (require \"lib.rfl\"))' > /tmp/rfl_req/which.rfl") -- 0
+(.sys.exec "unset RAYFORCE_HOME; cd /tmp/rfl_req/empty && RAYFORCE_PATH=../x:../pkg $OLDPWD/rayforce ../which.rfl </dev/null 2>&1 | grep -qx pkg") -- 0
+(.sys.exec "cd /tmp/rfl_req/empty && RAYFORCE_HOME=../sub RAYFORCE_PATH=../pkg $OLDPWD/rayforce ../which.rfl </dev/null 2>&1 | grep -qx home") -- 0
+(.sys.exec "cd /tmp/rfl_req/pkg && RAYFORCE_HOME=../sub RAYFORCE_PATH=../pkg $OLDPWD/rayforce ../which.rfl </dev/null 2>&1 | grep -qx pkg") -- 0
+;; a missing file is load's io error, naming the paths tried
+(.sys.exec "printf '%s\n' '(require \"zz.rfl\")' > /tmp/rfl_req/miss.rfl") -- 0
+(.sys.exec "cd /tmp/rfl_req/empty && RAYFORCE_HOME=../sub RAYFORCE_PATH=../x:../pkg $OLDPWD/rayforce ../miss.rfl </dev/null 2>&1 | grep -qxF 'error: io: load \"zz.rfl\": No such file or directory (also tried \"../sub/zz.rfl\", \"../x/zz.rfl\", \"../pkg/zz.rfl\")'") -- 0
+(.sys.exec "unset RAYFORCE_HOME RAYFORCE_PATH; cd /tmp/rfl_req/empty && $OLDPWD/rayforce ../miss.rfl </dev/null 2>&1 | grep -qxF 'error: io: load \"zz.rfl\": No such file or directory'") -- 0
+;; while it runs, (.sys.args) reports the path found as `source`, as for load
+(.sys.exec "printf '%s\n' '(set src (at (.sys.args) (quote source)))' 'src' > /tmp/rfl_req/pkg/src.rfl && printf '%s\n' '(println (require \"src.rfl\"))' > /tmp/rfl_req/src_main.rfl") -- 0
+(.sys.exec "unset RAYFORCE_HOME; cd /tmp/rfl_req/empty && RAYFORCE_PATH=../pkg $OLDPWD/rayforce ../src_main.rfl </dev/null 2>&1 | grep -qxF '../pkg/src.rfl'") -- 0
+
+;; a restricted (-U) client is refused, as for load
+(.sys.exec "mkdir -p /tmp/rfl_req/srv && printf '%s\n' '1' > /tmp/rfl_req/srv/boot.rfl") -- 0
+(.sys.exec "test/serve.sh --listen /tmp/rfl_req/srv/s -U pw /tmp/rfl_req/srv/boot.rfl") -- 0
+(set req_h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rfl_req/srv/s/port")) ":u:pw"))))
+(set req_ask (fn [src] (try (.ipc.send req_h src) (fn [e] (get e 'code)))))
+(req_ask "(require \"/tmp/rfl_req/lib.rfl\")") -- 'access
+(req_ask "(load \"/tmp/rfl_req/lib.rfl\")") -- 'access
+(.ipc.close req_h)
+(.sys.exec "test/serve.sh --stop /tmp/rfl_req/srv/s") -- 0
+
+(.sys.exec "rm -rf /tmp/rfl_req; true") -- 0

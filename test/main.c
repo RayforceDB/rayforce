@@ -40,6 +40,8 @@
 #include "mem/heap.h"          /* ray_alloc_fail_set_for_test */
 #include "test_rfl.h"
 
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -204,6 +206,7 @@ extern const test_entry_t encstr_entries[];
 extern const test_entry_t enconce_entries[];
 extern const test_entry_t enccol_entries[];
 extern const test_entry_t large_entries[];
+extern const test_entry_t large_standin_entries[];
 extern const test_entry_t colrange_entries[];
 extern const test_entry_t scanrange_entries[];
 extern const test_entry_t aware_entries[];
@@ -263,7 +266,7 @@ static const test_entry_t* const compiled_groups[] = {
     repl_entries,     rowsel_entries,   runtime_entries,  sel_entries, select_merge_entries,
     sort_entries,     splay_entries,    srccheck_entries, builtin_names_entries, store_entries,    enc_entries,
     encfmt_entries,   encidx_entries,   encfloat_entries, encstr_entries, enconce_entries,   enccol_entries,
-    large_entries,
+    large_entries,    large_standin_entries,
     colrange_entries,
     scanrange_entries,
     aware_entries,
@@ -1224,15 +1227,22 @@ static void job_add_rfl(test_entry_t e, int slot) {
     g_jobs[g_njobs - 1].rfl = slot;
 }
 
-static void collect_jobs(const char* filter, bool quick) {
+/* allow_large (--allow-large, only with --replay) lists the large/ tests
+ * too, for replay_select to keep the named ones: it runs nothing by itself. */
+static void collect_jobs(const char* filter, bool quick, bool allow_large) {
     /* Compiled-in groups */
     for (int gi = 0; compiled_groups[gi]; gi++) {
         const test_entry_t* g = compiled_groups[gi];
         for (int i = 0; g[i].name; i++) {
             if (!name_matches_filter(g[i].name, filter)) continue;
             /* large/ tests need several GiB of RAM and disk: only on request */
-            if (strncmp(g[i].name, "large/", 6) == 0 &&
+            if (strncmp(g[i].name, "large/", 6) == 0 && !allow_large &&
                 !(filter && strncmp(filter, "large/", 6) == 0)) continue;
+            /* large/standin_ tests cost nothing: doubles of large/ for the
+             * runner's own checks (srccheck/replay_allow_large), which set
+             * RAY_TEST_LARGE_STANDIN */
+            if (strncmp(g[i].name, "large/standin_", 14) == 0 &&
+                !getenv("RAY_TEST_LARGE_STANDIN")) continue;
             /* hang/ tests never return: only for the child runs that
              * check --timeout (pool/watchdog_*), which set RAY_TEST_HANG */
             if (strncmp(g[i].name, "hang/", 5) == 0 && !getenv("RAY_TEST_HANG")) continue;
@@ -1278,30 +1288,94 @@ static void collect_jobs(const char* filter, bool quick) {
     }
 }
 
-/* Keep only the jobs named in `path`, in the file's order. */
-static int replay_select(const char* path) {
-    FILE* f = fopen(path, "r");
+/* Keep only the jobs named in `path`, in the file's order.  Returns how many
+ * of its names match no test (each is printed), or -1.  Without allow_large
+ * the list has no large/ test: a name of one gets a hint. */
+static int replay_select(const char* path, bool allow_large) {
+    /* binary: the same bytes on every platform, CRs handled below */
+    FILE* f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "cannot open %s\n", path); return -1; }
     /* the selection, then every job behind it (past g_njobs): the full
      * list stays reachable, it owns the equiv/ names (tmp_strdup) */
-    test_job_t* out = (test_job_t*)malloc((size_t)(g_njobs > 0 ? 2 * g_njobs : 1) * sizeof *out);
-    if (!out) { fclose(f); return -1; }
-    int n = 0;
-    char line[700];
-    while (fgets(line, sizeof line, f) && n < g_njobs) {
-        line[strcspn(line, "\r\n")] = '\0';
+    const size_t total = (size_t)g_njobs;
+    size_t limit = SIZE_MAX / sizeof(test_job_t);
+    if (limit > INT_MAX) limit = INT_MAX;
+    test_job_t* out = NULL;
+    size_t n = 0, cap = 0;
+    int missing = 0;
+    /* a name is at most 699 bytes; one more for the CR of a CRLF */
+    char line[699 + 2];
+    for (unsigned long lineno = 1;; lineno++) {
+        /* one whole line, LF or CRLF ended or the last one unended: a
+         * line too long for a name, or holding a NUL or any other CR (one
+         * before EOF included), is one malformed entry, never a name, so
+         * no part of it selects a test */
+        size_t len = 0;
+        bool bad = false;
+        int c;
+        while ((c = getc(f)) != EOF && c != '\n') {
+            if (len == sizeof line - 1 || c == '\0') bad = true;
+            else line[len++] = (char)c;
+        }
+        if (c == EOF && ferror(f)) break;
+        if (c == EOF && len == 0 && !bad) break;
+        if (c == '\n' && len && line[len - 1] == '\r') len--;
+        line[len] = '\0';
+        if (len > sizeof line - 2 || memchr(line, '\r', len)) bad = true;
+        if (bad) {
+            fprintf(stderr, "replay: malformed entry on line %lu of %s"
+                            " (too long, or a NUL or CR in it)\n", lineno, path);
+            if (missing == INT_MAX) goto too_many;
+            missing++;
+            continue;
+        }
         if (!*line) continue;
         int i = 0;
         while (i < g_njobs && strcmp(g_jobs[i].e.name, line) != 0) i++;
-        if (i == g_njobs) { fprintf(stderr, "replay: no test named %s\n", line); continue; }
+        if (i == g_njobs) {
+            fprintf(stderr, "replay: no test named %s\n", line);
+            if (!allow_large && strncmp(line, "large/", 6) == 0)
+                fprintf(stderr, "replay: large/ tests need several GiB of RAM and disk;"
+                                " add --allow-large to run them\n");
+            if (missing == INT_MAX) goto too_many;
+            missing++;
+            continue;
+        }
+        if (n == cap) {
+            if (total >= limit || cap == limit - total) goto too_many;
+            size_t max_cap = limit - total;
+            size_t next = cap ? cap : 32;
+            next = next > max_cap / 2 ? max_cap : next * 2;
+            test_job_t* grown = realloc(out, (next + total) * sizeof *out);
+            if (!grown) {
+                fprintf(stderr, "replay: cannot allocate jobs for %s\n", path);
+                goto fail;
+            }
+            out = grown;
+            cap = next;
+        }
         out[n++] = g_jobs[i];
     }
+    if (ferror(f)) {
+        fprintf(stderr, "cannot read %s\n", path);
+        goto fail;
+    }
     fclose(f);
-    memcpy(out + n, g_jobs, (size_t)g_njobs * sizeof *out);
-    int total = g_njobs;
-    free(g_jobs);
-    g_jobs = out; g_njobs = n; g_jobs_cap = n + total;
-    return 0;
+    if (out) {
+        memcpy(out + n, g_jobs, total * sizeof *out);
+        free(g_jobs);
+        g_jobs = out;
+        g_jobs_cap = (int)(cap + total);
+    }
+    g_njobs = (int)n;
+    return missing;
+
+too_many:
+    fprintf(stderr, "replay: too many entries in %s\n", path);
+fail:
+    free(out);
+    fclose(f);
+    return -1;
 }
 
 /* Runs one job in this process; returns its status. */
@@ -1702,6 +1776,7 @@ int jrn_child_open_stage(int argc, char** argv);
 int pq_child_sk_huge_raw(int argc, char** argv);
 int pool_child_spawn_fails(int argc, char** argv);
 int heap_child_dfd_churn(int argc, char** argv);
+int store_child_builtin_registry_oom(int argc, char** argv);
 static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "store/col_close_failure",         store_child_col_close_failure },
     { "store/col_append_index_rollback", store_child_col_append_index_rollback },
@@ -1715,6 +1790,7 @@ static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "parquet/sk_huge_raw",             pq_child_sk_huge_raw },
     { "pool/spawn_fails",                pool_child_spawn_fails },
     { "heap/dfd_churn",                  heap_child_dfd_churn },
+    { "store/builtin_registry_oom",      store_child_builtin_registry_oom },
 };
 
 int test_child_spawn(const char* name, const char* const* args) {
@@ -1758,15 +1834,18 @@ static void replay_note(const worker_t* me, int job) {
     snprintf(path, sizeof path, "/tmp/rayforce_replay.%ld.%d", (long)getpid(), ++seq);
     FILE* f = fopen(path, "w");
     if (!f) return;
+    bool large = false;   /* replay lists large/ tests only with --allow-large */
     for (int i = 0; i < me->nhist; i++) {
-        fprintf(f, "%s\n", g_jobs[me->hist[i]].e.name);
+        const char* name = g_jobs[me->hist[i]].e.name;
+        fprintf(f, "%s\n", name);
+        if (strncmp(name, "large/", 6) == 0) large = true;
         if (me->hist[i] == job) break;
     }
     fclose(f);
     int before = me->nhist - 1;
     printf("        to reproduce (after the %d test%s that ran before it in this worker, in one process):\n"
-           "          %s --replay %s\n",
-           before, before == 1 ? "" : "s", g_argv0, path);
+           "          %s%s --replay %s\n",
+           before, before == 1 ? "" : "s", g_argv0, large ? " --allow-large" : "", path);
 }
 
 static double g_test_timeout_ms = 600e3;   /* --timeout: per test */
@@ -1950,6 +2029,7 @@ int main(int argc, char** argv) {
     const char* filter = NULL;
     int  jobs  = 1;
     bool quick = false;
+    bool allow_large = false;
     const char* replay = NULL;
     for (int i = 1; i < argc; i++) {
         if ((strcmp(argv[i], "--filter") == 0 || strcmp(argv[i], "-f") == 0)
@@ -1974,6 +2054,8 @@ int main(int argc, char** argv) {
             i++;
         } else if (strcmp(argv[i], "--replay") == 0 && i + 1 < argc) {
             replay = argv[++i];
+        } else if (strcmp(argv[i], "--allow-large") == 0) {
+            allow_large = true;
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             printf("Usage: %s [-f SUBSTR] [-j N] [--quick] [--census PATH]\n", argv[0]);
             printf("  -f, --filter SUBSTR   Only run tests whose name contains SUBSTR.\n");
@@ -1984,12 +2066,20 @@ int main(int argc, char** argv) {
             printf("                        listed in quick_skip (test/main.c).\n");
             printf("  --replay FILE         Run the tests named in FILE (one a line), in that order,\n");
             printf("                        in one process: what -j prints for a failure.\n");
+            printf("                        Status 2 if a name matches no test and none failed.\n");
+            printf("  --allow-large         With --replay: also run the large/ tests FILE names.\n");
+            printf("                        They need several GiB of RAM and disk; -j prints it\n");
+            printf("                        when a failing worker ran one.\n");
             printf("  --census PATH         Record .rfl lines whose grouping ran on the legacy ladder.\n");
             return 0;
         } else {
             fprintf(stderr, "unknown argument: %s\n", argv[i]);
             return 2;
         }
+    }
+    if (allow_large && !replay) {
+        fprintf(stderr, "--allow-large only goes with --replay (use -f large/ to run them all)\n");
+        return 2;
     }
     /* the census file is one stream written test by test: keep it serial */
     if (g_census) jobs = 1;
@@ -2001,10 +2091,17 @@ int main(int argc, char** argv) {
     if (tmp_root_init() != 0) return 2;
     const char* rfl_root = getenv("RFL_ROOT");
     if (!rfl_root || !*rfl_root) rfl_root = "test/rfl";
-    if (rfl_scan(rfl_root) < 0) return 2;
+    if (rfl_scan(rfl_root) < 0) {
+        (void)ray_test_rm_rf(g_tmp_root);
+        return 2;
+    }
 
-    collect_jobs(replay ? NULL : filter, replay ? false : quick);
-    if (replay && replay_select(replay) != 0) return 2;
+    collect_jobs(replay ? NULL : filter, replay ? false : quick, allow_large);
+    int missing = replay ? replay_select(replay, allow_large) : 0;
+    if (missing < 0) {
+        (void)ray_test_rm_rf(g_tmp_root);
+        return 2;
+    }
     if (replay) jobs = 1;
 
     int pass = 0, fail = 0, skip = 0, total = g_njobs;
@@ -2049,8 +2146,14 @@ int main(int argc, char** argv) {
     (void)ray_test_rm_rf(g_tmp_root);
 
     printf("\n%s=== %d of %d passed (%d skipped, %d failed) in %.1f s ===%s\n",
-           fail ? C_RED : (skip ? C_YELLOW : C_GREEN),
+           fail ? C_RED : (skip || missing ? C_YELLOW : C_GREEN),
            pass, total, skip, fail, (now_wall_ms() - t0) / 1e3, C_RESET);
 
-    return fail ? 1 : 0;
+    if (missing) {
+        fflush(stdout);   /* the summary first when both go to one file */
+        fprintf(stderr, "replay: incomplete, %d name%s in %s matched no test\n",
+                missing, missing == 1 ? "" : "s", replay);
+    }
+
+    return fail ? 1 : missing ? 2 : 0;
 }

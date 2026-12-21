@@ -112,7 +112,7 @@ ray_sym_domain_t* ray_sym_domain_open_or_create(const char* path);
  * writeback; durable: cut and sync) and release only.  Not cached by path.
  * NULL where unsupported or on failure; the caller then uses
  * ray_sym_domain_open_or_create. */
-ray_sym_domain_t* ray_sym_domain_create_import(const char* path);
+ray_sym_domain_t* ray_sym_domain_create_import(const char* path, int64_t bytes);   /* bytes: ray_symimp_create */
 /* Such a domain's interning counts (RAY_CSV_TRACE), as ray_symimp_stats
  * gives them (table/symimp.h).  False for any other domain. */
 struct ray_symimp_stats_s;
@@ -238,16 +238,24 @@ static inline const char* ray_sym_domain_raw_str(const ray_sym_domain_raw_t* r,
     *len = l;
     return (const char*)p + 4;
 }
+/* The length of a compressed file's entry `pos` of 65535 bytes or longer
+ * (below r->count): summed over its coded record's symbols, which are
+ * read, not decoded. */
+int64_t ray_sym_domain_raw_len_z(const ray_sym_domain_raw_t* r, int64_t pos);
 /* The length of entry `pos`'s string (-1 where ray_sym_domain_raw_str would
  * give NULL): from its length (2 bytes in the index), without reading the
- * record, unless the string is 65535 bytes or longer (the escape) — then
- * its record header (4 bytes).  For a function of a string's length per
- * symbol (strlen per code), so that a vocabulary's lengths are read and
- * not its strings. */
+ * record, unless the string is 65535 bytes or longer (the escape).  Then a
+ * plain file's record header says (4 bytes), and a compressed file's coded
+ * record is read through, its symbols' lengths summed
+ * (ray_sym_domain_raw_len_z): nothing is decoded, but that record is read
+ * whole, so a caller that asks for one such entry over many rows keeps its
+ * length.  For a function of a string's length per symbol (strlen per
+ * code), so that a vocabulary's lengths are read and not its strings. */
 static inline int64_t ray_sym_domain_raw_len(const ray_sym_domain_raw_t* r, int64_t pos) {
     if (pos < 0 || pos >= r->count || !r->ib) return -1;
     const uint16_t e = r->ib[pos / RAY_SYM_INDEX_STRIDE].len[pos % RAY_SYM_INDEX_STRIDE];
     if (e < 65535) return e;
+    if (r->z) return ray_sym_domain_raw_len_z(r, pos);
     size_t l = 0;
     (void)ray_sym_domain_raw_str(r, pos, &l);
     return (int64_t)l;
@@ -299,6 +307,9 @@ void ray_sym_domain_index_remove(const char* path);
 /* Position of `str` in the domain, or -1 if absent.
  * FILE: builds the reverse index on first call (O(|vocabulary|)). */
 int64_t ray_sym_domain_find(ray_sym_domain_t* dom, const char* str, size_t len);
+/* Whether a find costs one probe now: the runtime domain, or a FILE
+ * domain whose reverse index is built (its first find builds it). */
+bool ray_sym_domain_find_ready(ray_sym_domain_t* dom);
 
 /* Positions of n strings in the domain (-1 for an absent one), for a
  * caller that resolves a few literals.  A FILE domain without its reverse
@@ -401,6 +412,13 @@ int64_t ray_sym_domain_runtime_id(ray_sym_domain_t* dom, int64_t pos);
  * on out of memory (`out` then incomplete). */
 bool ray_sym_domain_runtime_ids(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
                                 int64_t n, int64_t* out, int64_t* bad);
+/* The same for the cells of a few rows (the join's: at most
+ * RAY_SYM_LUT_SMALL of both sides together): never through a LUT not yet
+ * built, and not counted towards building one, so only the strings the
+ * cells name are read and interned, never the vocabulary.  Each cell is
+ * an intern; a memo of 256 recent positions skips some repeats. */
+bool ray_sym_domain_runtime_ids_rows(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
+                                     int64_t n, int64_t* out);
 
 /* Find-or-append.  RUNTIME: delegates to ray_sym_intern.  FILE:
  * append-only in-memory tail over the mmapped base; an empty domain is
@@ -508,7 +526,9 @@ ray_err_t ray_sym_domain_flush_append(ray_sym_domain_t* dom, bool durable);
  * (ray_sym_domain_raw_str), and the file and the memory it takes when read
  * shrink.  No domain may have the file open (RAY_ERR_DOMAIN).  A file with
  * no entries, one already compressed or one no table helps stays as it is
- * (RAY_OK). */
+ * (RAY_OK).  No writer codes symfiles now (the Parquet import writes them
+ * plain): this builds the coded files that earlier imports wrote, which
+ * still open and append, for the tests of those paths. */
 ray_err_t ray_sym_domain_compress(const char* path);
 
 /* RAY_SYM_AUDIT=1 support (cached at ray_sym_init): when set,

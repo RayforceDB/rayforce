@@ -48,6 +48,7 @@
 #include "core/platform.h"
 #include "core/pool.h"
 #include "core/errpath.h"      /* ray_err_path: a path as a message shows it */
+#include "store/stream.h"
 #include <math.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -112,12 +113,16 @@ static test_result_t test_open_returns_enccol(void) {
 }
 
 /* A header version this build does not read: `version` (the version
- * selects the reader). */
+ * selects the reader).  Version 2 (GUID_DICT, #2207) is read; the next one
+ * is not. */
 static test_result_t test_load_version(void) {
     const char* p = ray_test_tmp(ENCCOL_TMP "/r");
-    uint8_t two = 2;
+    uint8_t next = RAY_ENC_HDR_VERSION_MAX + 1, zero = 0;
     TEST_ASSERT_EQ_I(save_i32_rows(p, 3000), RAY_OK);
-    patch(p, 32 + 4, &two, 1);
+    patch(p, 32 + 4, &zero, 1);
+    TEST_ASSERT_NULL(mmap_expect_err(p, "version"));
+    TEST_ASSERT_EQ_I(save_i32_rows(p, 3000), RAY_OK);
+    patch(p, 32 + 4, &next, 1);
     TEST_ASSERT_NULL(mmap_expect_err(p, "version"));
     PASS();
 }
@@ -171,7 +176,7 @@ static test_result_t test_load_gen2_plain(void) {
  * read), leave no mapping. */
 static test_result_t test_no_mapping_leak(void) {
     const char* p = ray_test_tmp(ENCCOL_TMP "/lk");
-    uint8_t two = 2;
+    uint8_t bad = RAY_ENC_HDR_VERSION_MAX + 1;
     ray_mem_stats_t m0, m1; ray_mem_stats(&m0);
     TEST_ASSERT_EQ_I(save_i32_rows(p, 3000), RAY_OK);
     ray_t* c = ray_col_mmap(p);
@@ -179,7 +184,7 @@ static test_result_t test_no_mapping_leak(void) {
     ray_release(c);
     {
         TEST_ASSERT_EQ_I(save_i32_rows(p, 3000), RAY_OK);
-        patch(p, 32 + 4, &two, 1);                         /* version */
+        patch(p, 32 + 4, &bad, 1);                         /* version */
         ray_t* r = ray_col_mmap(p);
         TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
         ray_error_free(r);
@@ -187,6 +192,178 @@ static test_result_t test_no_mapping_leak(void) {
     ray_mem_stats(&m1);
     TEST_ASSERT_EQ_U(m1.sys_mapped, m0.sys_mapped);
     PASS();
+}
+
+/* ray_col_warm (the splayed open's read-ahead of its column files) takes
+ * any file, missing, empty, short, of either generation, or with a header
+ * whose length or side table points past the file, without a descriptor
+ * or mapping left behind; the opens after it read what they read without
+ * it. */
+static test_result_t test_col_warm_any_file(void) {
+    const char* p = ray_test_tmp(ENCCOL_TMP "/wm");
+    ray_mem_stats_t m0, m1; ray_mem_stats(&m0);
+    int fd0 = open("/dev/null", O_RDONLY);
+    TEST_ASSERT_TRUE(fd0 >= 0);
+    close(fd0);
+    unlink(p);
+    ray_col_warm(p);                                   /* missing */
+    ray_col_warm(NULL);
+    FILE* f = fopen(p, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    fclose(f);
+    ray_col_warm(p);                                   /* empty */
+    TEST_ASSERT_EQ_I(save_i32_rows(p, 70000), RAY_OK);
+    ray_col_warm(p);                                   /* generation 2, two chunks */
+    ray_t* c = ray_col_mmap(p);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == 70000);
+    ray_release(c);
+    int64_t big = INT64_MAX;
+    uint64_t far = UINT64_MAX - 7;
+    patch(p, (long)offsetof(ray_t, len), &big, 8);     /* the length: a directory past the end */
+    patch(p, 32 + 16, &far, 8);                        /* the side table past the end */
+    ray_col_warm(p);
+    ray_t* r = ray_col_mmap(p);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "corrupt");
+    ray_error_free(r);
+    ray_t* v = ray_vec_new(RAY_I64, 5); v->len = 5;
+    for (int64_t i = 0; i < 5; i++) ((int64_t*)ray_data(v))[i] = i * 3;
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 0), RAY_OK);   /* generation 0 */
+    ray_release(v);
+    ray_col_warm(p);
+    c = ray_col_mmap(p);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == 5 && ((int64_t*)ray_data(c))[4] == 12);
+    ray_release(c);
+    TEST_ASSERT_EQ_I(truncate(p, 20), 0);
+    ray_col_warm(p);                                   /* shorter than a header */
+    int fd1 = open("/dev/null", O_RDONLY);
+    TEST_ASSERT_EQ_I(fd1, fd0);                        /* no descriptor left open */
+    close(fd1);
+    ray_mem_stats(&m1);
+    TEST_ASSERT_EQ_U(m1.sys_mapped, m0.sys_mapped);
+    PASS();
+}
+
+#if defined(RAY_OS_LINUX)
+static void count_cold(void* ctx) { (*(int*)ctx)++; }
+#endif
+
+/* The warm brings a column's header page into the page cache and reads
+ * no further than it asks (no readahead window past it): after the file's
+ * pages are dropped, the header page is resident and the page after next
+ * is not (the smallest window a read of the first page brings is four
+ * pages).  The open that starts a splayed table's warm-up
+ * (ray_col_mmap_splayed_cold) calls its hook for a file so dropped, not
+ * for one just opened.  Skipped where the pages cannot be dropped (a tmpfs
+ * keeps them). */
+static test_result_t test_col_warm_reads_header(void) {
+#if defined(RAY_OS_LINUX)
+    const char* p = ray_test_tmp(ENCCOL_TMP "/wr");
+    enum { N = 200000 };
+    ray_t* v = ray_vec_new(RAY_I64, N); v->len = N;
+    for (int64_t i = 0; i < N; i++) {   /* no run, delta or dictionary to code them by */
+        uint64_t x = (uint64_t)i * 0x9E3779B97F4A7C15ull;
+        x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
+        ((int64_t*)ray_data(v))[i] = (int64_t)x;
+    }
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, p, 2), RAY_OK);
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    int fd = open(p, O_RDONLY);
+    TEST_ASSERT_TRUE(fd >= 0);
+    TEST_ASSERT_EQ_I(fsync(fd), 0);
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    size_t sz = 0;
+    uint8_t* m = ray_vm_map_file(p, &sz);
+    TEST_ASSERT_TRUE(m && sz >= 256 * 1024);
+    if (ray_vm_resident(m, pg) || ray_vm_resident(m + 2 * pg, pg)) {
+        ray_vm_unmap_file(m, sz);
+        close(fd);
+        ray_release(v);
+        SKIP("the file's pages stay cached here");
+    }
+    ray_col_warm(p);
+    bool head = ray_vm_resident(m, pg), past = ray_vm_resident(m + 2 * pg, pg);
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    bool dropped = !ray_vm_resident(m, pg);
+    ray_vm_unmap_file(m, sz);
+    close(fd);
+    TEST_ASSERT(head, "the header page was not read");
+    TEST_ASSERT(!past, "the warm read past what the open reads");
+    int colds = 0;
+    ray_t* c = ray_col_mmap_splayed_cold(p, NULL, count_cold, &colds);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == N);
+    ray_release(c);
+    TEST_ASSERT(!dropped || colds == 1, "the open of a dropped file did not call its hook");
+    ray_release(v);
+    colds = 0;
+    c = ray_col_mmap_splayed_cold(p, NULL, count_cold, &colds);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->len == N);
+    ray_release(c);
+    TEST_ASSERT_EQ_I(colds, 0);                        /* just opened: cached */
+    PASS();
+#else
+    SKIP("Linux only");
+#endif
+}
+
+/* A splayed open whose first columns' headers are cached asks the last
+ * column's too (a scan keeps the first columns' first pages, which hold
+ * data, cached while the other headers leave): that one dropped, the
+ * columns not yet opened are warmed, so the last one's header page alone
+ * is read (ray_col_warm) where its open's page fault would have read a
+ * readahead window around it, and the question asked of it before
+ * (ray_col_file_cold) reads no further either.  Skipped where the pages
+ * cannot be dropped, where the filesystem cannot answer the question
+ * (ray_col_file_cold of the other dropped column says cached), or where
+ * there is no pool to warm over. */
+static test_result_t test_col_warm_last_column(void) {
+#if defined(RAY_OS_LINUX)
+    if (!ray_pool_par_dispatch_ok(ray_pool_get(), 2, 2)) SKIP("no pool to warm over");
+    const char* d = ray_test_tmp(ENCCOL_TMP "/wl");
+    enum { NC = 6, N = 100000 };
+    ray_t* t = ray_table_new(NC);
+    for (int k = 0; k < NC; k++) {
+        ray_t* v = ray_vec_new(RAY_I64, N); v->len = N;
+        for (int64_t i = 0; i < N; i++) ((int64_t*)ray_data(v))[i] = i * (k + 1);
+        char nm[4] = { 'c', (char)('0' + k), 0, 0 };
+        t = ray_table_add_col(t, ray_sym_intern(nm, 2), v);
+        ray_release(v);
+    }
+    TEST_ASSERT_EQ_I(ray_splay_save(t, d, NULL), RAY_OK);   /* generation 0 */
+    ray_release(t);
+    char p[1024], q[1024];
+    snprintf(p, sizeof p, "%s/c%d", d, NC - 1);
+    snprintf(q, sizeof q, "%s/c%d", d, NC - 2);
+    size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+    for (int k = 0; k < 2; k++) {      /* the last two dropped: the one before asks the filesystem */
+        int fd = open(k ? q : p, O_RDONLY);
+        TEST_ASSERT_TRUE(fd >= 0);
+        TEST_ASSERT_EQ_I(fsync(fd), 0);
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        close(fd);
+    }
+    size_t sz = 0;
+    uint8_t* m = ray_vm_map_file(p, &sz);
+    TEST_ASSERT_TRUE(m && sz >= 4 * pg);
+    if (ray_vm_resident(m, pg) || ray_vm_resident(m + 2 * pg, pg)) {
+        ray_vm_unmap_file(m, sz);
+        SKIP("the file's pages stay cached here");
+    }
+    if (!ray_col_file_cold(q)) {
+        ray_vm_unmap_file(m, sz);
+        SKIP("the filesystem cannot say what is cached without a read (RWF_NOWAIT)");
+    }
+    ray_t* r = ray_read_splayed(d, NULL);
+    bool head = ray_vm_resident(m, pg), past = ray_vm_resident(m + 2 * pg, pg);
+    ray_vm_unmap_file(m, sz);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && ray_table_ncols(r) == NC);
+    ray_release(r);
+    TEST_ASSERT(head, "the last column's header was not read");
+    TEST_ASSERT(!past, "the last column's open read it cold: it was not warmed");
+    PASS();
+#else
+    SKIP("Linux only");
+#endif
 }
 
 /* A truncated file (a partial copy, a full disk elsewhere) fails whole at
@@ -518,6 +695,7 @@ static test_result_t test_golden_decode(void) {
     static const char* names[] = { "i32_for", "i64_const", "i64_delta", "i64_dict_codes_rle", "i64_dict",
                                    "i32_nulls", "i16_all_null", "u8_raw", "bool_rle", "f64_trailer",
                                    "f64_const", "f32_zeros", "guid_mixed", "str_mixed", "str_const",
+                                   "guid_const", "guid_dict_rle", "guid_dict_nulls", "guid_dict_len1023", "guid_all_unique",
                                    "i64_empty", "i32_two_chunks", "str_inline", "str_pooled", "str_repeated",
                                    "i16_delta_wT", "i32_delta_wT", "i64_delta_wT", "i64_dict_const_child",
                                    "i64_rle_values_for", "i64_rle_ends_delta" };
@@ -2757,6 +2935,251 @@ static test_result_t test_gather_span_bounded_read_window(void) {
     PASS();
 }
 
+/* ---- GUID_DICT (#2207) ---- */
+
+/* GUID `id`: 0 the null GUID; any other id fills all 16 bytes. */
+static void tg_guid(uint8_t* g, uint32_t id) {
+    memset(g, 0, 16);
+    if (!id) return;
+    uint64_t a = 0x9E3779B97F4A7C15ull * id, b = (0xC2B2AE3D27D4EB4Full * id) ^ id;
+    memcpy(g, &a, 8); memcpy(g + 8, &b, 8);
+}
+
+/* Row i's GUID id in shape `mode`: 0 interleaved over p values, 1 runs of
+ * p, 2 interleaved over p values with every third row null, 3 all null,
+ * 4 one value, 5 distinct from row base + i (unique). */
+static uint32_t tg_id(int mode, int64_t i, uint32_t p, int64_t base) {
+    switch (mode) {
+    case 0:  return 1 + (uint32_t)(i % p);
+    case 1:  return 1 + (uint32_t)(i / p);
+    case 2:  return i % 3 == 0 ? 0 : 1 + (uint32_t)(i % p);
+    case 3:  return 0;
+    case 4:  return 5;
+    default: return 1000000 + (uint32_t)(base + i);
+    }
+}
+
+static ray_t* tg_vec(int64_t n, int mode, uint32_t p) {
+    ray_t* v = ray_vec_new(RAY_GUID, n); v->len = n;
+    for (int64_t i = 0; i < n; i++) tg_guid((uint8_t*)ray_data(v) + i * 16, tg_id(mode, i, p, 0));
+    return v;
+}
+
+/* Vector `vec`'s encoding in a mapped generation-2 column. */
+static int tg_enc(ray_enccol_t* e, int64_t vec) {
+    return ray_enccol_descs(e, vec / RAY_ENC_VECS_PER_CHUNK)[vec % RAY_ENC_VECS_PER_CHUNK].encoding;
+}
+
+/* ray_col_load (the materialized column) holds v's bytes. */
+static test_result_t tg_load_equal(ray_t* v, const char* path) {
+    ray_t* r = ray_col_load(path);
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "load %s: %s", path, r ? ray_err_code(r) : "null");
+    TEST_ASSERT_EQ_I(r->type, RAY_GUID);
+    TEST_ASSERT_EQ_I(r->len, v->len);
+    TEST_ASSERT_TRUE(memcmp(ray_data(r), ray_data(v), (size_t)v->len * 16) == 0);
+    ray_release(r);
+    PASS();
+}
+
+/* Selection: a vector is GUID_DICT when its body is at most 7/8 of RAW's
+ * and it has at least RAY_ENCW_GUID_DICT_MIN_ROWS rows; RAW and CONST stay
+ * as before.  A full vector of k interleaved values has a FOR_BP code
+ * child of width 10 from k = 513: 8 + 16k + 1296 <= 14336 holds up to
+ * k = 814.  header_version is 2 exactly when a vector is GUID_DICT. */
+static test_result_t test_guid_dict_select(void) {
+    static const struct { int64_t n; int mode; uint32_t p; int want; } c[] = {
+        { 1024, 0, 2,    RAY_ENC_GUID_DICT }, { 1024, 0, 814, RAY_ENC_GUID_DICT },
+        { 1024, 0, 815,  RAY_ENC_RAW },       { 1024, 0, 1024, RAY_ENC_RAW },
+        { 1024, 1, 10,   RAY_ENC_GUID_DICT }, { 1024, 1, 1,   RAY_ENC_RAW },
+        { 1024, 2, 50,   RAY_ENC_GUID_DICT }, { 1024, 2, 1024, RAY_ENC_GUID_DICT },   /* 683 entries with the null */
+        { 1024, 3, 0,    RAY_ENC_CONST },     { 1024, 4, 0,   RAY_ENC_CONST },
+        { RAY_ENCW_GUID_DICT_MIN_ROWS - 1, 0, 2, RAY_ENC_RAW },
+        { RAY_ENCW_GUID_DICT_MIN_ROWS,     0, 2, RAY_ENC_GUID_DICT },
+        { 1, 0, 1, RAY_ENC_RAW },             { 6, 2, 1, RAY_ENC_RAW },
+        { 3000, 5, 0, RAY_ENC_RAW },
+    };
+    const char* path = ray_test_tmp(ENCCOL_TMP "/gsel");
+    for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
+        ray_t* v = tg_vec(c[i].n, c[i].mode, c[i].p);
+        TEST_ASSERT_EQ_I(ray_col_save_gen(v, path, 2), RAY_OK);
+        ray_t* col = ray_col_mmap(path);
+        TEST_ASSERT_TRUE(col && !RAY_IS_ERR(col));
+        ray_enccol_t* e = ray_enccol_of(col);
+        bool any = false;
+        for (int64_t vec = 0; vec < ray_enc_nvecs(c[i].n); vec++) {
+            if (vec == 0) TEST_ASSERT_FMT(tg_enc(e, 0) == c[i].want, "case %zu: encoding %d, want %d", i, tg_enc(e, 0), c[i].want);
+            any |= tg_enc(e, vec) == RAY_ENC_GUID_DICT;
+        }
+        TEST_ASSERT_FMT(e->hdr.header_version == (any ? 2 : 1), "case %zu: header_version %u", i, e->hdr.header_version);
+        /* a RAW-only column keeps the RAW layout: 16 bytes a row */
+        if (c[i].want == RAY_ENC_RAW && c[i].n <= RAY_ENC_VEC)
+            TEST_ASSERT_EQ_U(ray_enccol_descs(e, 0)[0].payload_bytes, (uint64_t)c[i].n * 16);
+        ray_release(col);
+        test_result_t r = check_decode(v, path);
+        if (r.status == TEST_PASS) r = tg_load_equal(v, path);
+        ray_release(v);
+        if (r.status != TEST_PASS) return r;
+    }
+    PASS();
+}
+
+/* Two chunks whose vectors mix RAW (unique), GUID_DICT (runs; interleaved
+ * with nulls) and CONST (all null), with a short last vector: every row,
+ * and every null, reads back through the vector decode and the
+ * materialization; the column writer, chunk-parallel where it can be, and
+ * the stream writer write the same bytes. */
+static test_result_t test_guid_dict_columns(void) {
+    const int64_t n = RAY_ENC_CHUNK + 1500;
+    ray_t* v = ray_vec_new(RAY_GUID, n); v->len = n;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t vec = i / RAY_ENC_VEC, r = i % RAY_ENC_VEC;
+        int mode = vec % 4 == 0 ? 5 : vec % 4 == 1 ? 1 : vec % 4 == 2 ? 2 : 3;
+        tg_guid((uint8_t*)ray_data(v) + i * 16, tg_id(mode, r, mode == 1 ? 10 : 97, i));
+    }
+    const char* path = ray_test_tmp(ENCCOL_TMP "/gcol");
+    TEST_ASSERT_EQ_I(ray_col_save_gen(v, path, 2), RAY_OK);
+    ray_t* col = ray_col_mmap(path);
+    TEST_ASSERT_TRUE(col && !RAY_IS_ERR(col));
+    ray_enccol_t* e = ray_enccol_of(col);
+    TEST_ASSERT_EQ_I(e->hdr.header_version, 2);
+    for (int64_t vec = 0; vec < ray_enc_nvecs(n); vec++) {
+        static const int want[4] = { RAY_ENC_RAW, RAY_ENC_GUID_DICT, RAY_ENC_GUID_DICT, RAY_ENC_CONST };
+        TEST_ASSERT_FMT(tg_enc(e, vec) == want[vec % 4], "vector %lld: encoding %d", (long long)vec, tg_enc(e, vec));
+    }
+    TEST_ASSERT_EQ_I(ray_enc_vec_len(n, ray_enc_nvecs(n) - 1), 1500 - RAY_ENC_VEC);   /* the short last vector, GUID_DICT */
+    ray_release(col);
+    test_result_t r = check_decode(v, path);
+    if (r.status == TEST_PASS) r = tg_load_equal(v, path);
+    if (r.status != TEST_PASS) { ray_release(v); return r; }
+    ray_col_stream_t w;
+    const char* dir = ray_test_tmp(ENCCOL_TMP "/gstream");
+    (void)ray_test_mkdir_p(dir);
+    TEST_ASSERT_EQ_I(ray_col_stream_open(&w, dir, ray_sym_intern("g", 1), RAY_GUID, NULL, 2), RAY_OK);
+    ray_err_t se = ray_col_stream_append(&w, v);
+    if (se == RAY_OK) se = ray_col_stream_close(&w, false);
+    ray_col_stream_abort(&w);
+    ray_release(v);
+    TEST_ASSERT_EQ_I(se, RAY_OK);
+    char sp[1024]; TEST_PATHF(sp, "%s/g", dir);
+    FILE* fa = fopen(path, "rb"); FILE* fb = fopen(sp, "rb");
+    TEST_ASSERT_TRUE(fa && fb);
+    bool same = true; int ca, cb;
+    do { ca = fgetc(fa); cb = fgetc(fb); if (ca != cb) same = false; } while (same && ca != EOF);
+    fclose(fa); fclose(fb);
+    TEST_ASSERT_FMT(same, "the stream writer's file differs from the column writer's");
+    PASS();
+}
+
+/* The forced-encoding hook: GUID_DICT applies to any vector with a
+ * non-null row, whatever its length; all-null vectors stay CONST; an
+ * encoding GUID has not fails the save. */
+static test_result_t test_guid_dict_forced(void) {
+    const char* path = ray_test_tmp(ENCCOL_TMP "/gforce");
+    ray_t* v = tg_vec(3, 5, 0);
+    ray_encw_test_force(RAY_ENC_GUID_DICT);
+    ray_err_t se = ray_col_save_gen(v, path, 2);
+    ray_encw_test_force(-1);
+    TEST_ASSERT_EQ_I(se, RAY_OK);
+    ray_t* col = ray_col_mmap(path);
+    TEST_ASSERT_TRUE(col && !RAY_IS_ERR(col));
+    TEST_ASSERT_EQ_I(tg_enc(ray_enccol_of(col), 0), RAY_ENC_GUID_DICT);
+    ray_release(col);
+    test_result_t r = check_decode(v, path);
+    ray_release(v);
+    if (r.status != TEST_PASS) return r;
+    v = tg_vec(100, 3, 0);
+    ray_encw_test_force(RAY_ENC_GUID_DICT);
+    se = ray_col_save_gen(v, path, 2);
+    ray_encw_test_force(-1);
+    TEST_ASSERT_EQ_I(se, RAY_OK);
+    col = ray_col_mmap(path);
+    TEST_ASSERT_TRUE(col && !RAY_IS_ERR(col));
+    TEST_ASSERT_EQ_I(tg_enc(ray_enccol_of(col), 0), RAY_ENC_CONST);
+    TEST_ASSERT_EQ_I(ray_enccol_of(col)->hdr.header_version, 1);
+    ray_release(col);
+    ray_release(v);
+    v = tg_vec(1024, 0, 4);
+    ray_encw_test_force(RAY_ENC_FOR_BP);
+    se = ray_col_save_gen(v, path, 2);
+    ray_encw_test_force(-1);
+    ray_release(v);
+    TEST_ASSERT_TRUE(se != RAY_OK);
+    PASS();
+}
+
+/* Decoding vector 0 of `path` fails `corrupt`, naming the column; the
+ * materialization fails too. */
+static test_result_t tg_expect_corrupt(const char* path, const char* what) {
+    char pe[RAY_ERR_PATH_MAX + 1];
+    const char* pm = ray_err_path(path, pe);
+    ray_t* col = ray_col_mmap(path);
+    TEST_ASSERT_FMT(col && !RAY_IS_ERR(col), "%s: open %s", what, col ? ray_err_code(col) : "null");
+    uint8_t out[RAY_ENC_VEC * 16];
+    memset(out, 0x5A, sizeof out);
+    ray_t* err = ray_enccol_decode_vec(ray_enccol_of(col), 0, out, NULL, 0);
+    TEST_ASSERT_FMT(err && RAY_IS_ERR(err), "%s: decoded", what);
+    TEST_ASSERT_FMT(strcmp(ray_err_code(err), "corrupt") == 0, "%s: %s", what, ray_err_code(err));
+    TEST_ASSERT_FMT(ray_error_msg() && strstr(ray_error_msg(), pm), "%s: message %s", what, ray_error_msg() ? ray_error_msg() : "");
+    ray_error_free(err);
+    bool untouched = true;
+    for (size_t i = 0; i < sizeof out; i++) if (out[i] != 0x5A) untouched = false;
+    TEST_ASSERT_FMT(untouched, "%s: rows written", what);
+    ray_release(col);
+    ray_t* r = ray_col_load(path);
+    TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "%s: loaded", what);
+    TEST_ASSERT_FMT(strcmp(ray_err_code(r), "corrupt") == 0, "%s: load %s", what, ray_err_code(r));
+    ray_error_free(r);
+    PASS();
+}
+
+/* A GUID vector with an unknown encoding, a GUID_DICT vector in a
+ * version-1 file, or a body shorter or otherwise other than its encoding
+ * needs fails `corrupt`, naming the column, and returns no data; a version
+ * past what this build reads fails `version`. */
+static test_result_t test_guid_dict_corrupt(void) {
+    const char* path = ray_test_tmp(ENCCOL_TMP "/gbad");
+    ray_t* v = tg_vec(1024, 1, 100);                       /* 11 entries, codes RLE */
+    ray_t* vf = tg_vec(1024, 0, 40);                       /* 40 entries, codes FOR_BP */
+    ray_t* vr = tg_vec(1024, 5, 0);                        /* RAW */
+    const long d0 = 96 + 64;                               /* chunk 0's first descriptor */
+    ray_enc_desc_t d;
+    test_result_t res = { TEST_PASS, NULL };
+    for (int k = 0; k < 12 && res.status == TEST_PASS; k++) {
+        ray_t* src = k == 11 ? vr : (k >= 8 ? vf : v);
+        TEST_ASSERT_EQ_I(ray_col_save_gen(src, path, 2), RAY_OK);
+        FILE* f = fopen(path, "rb"); TEST_ASSERT_TRUE(f != NULL);
+        fseek(f, d0, SEEK_SET); TEST_ASSERT_EQ_U(fread(&d, 1, sizeof d, f), sizeof d); fclose(f);
+        TEST_ASSERT_EQ_I(d.encoding, src == vr ? RAY_ENC_RAW : RAY_ENC_GUID_DICT);
+        const long body = d0 + (long)d.payload_off;
+        uint32_t u32; uint64_t u64; uint8_t u8; uint16_t u16;
+        const char* what = "";
+        switch (k) {
+        case 0: u8 = RAY_ENC_N_CODES; patch(path, d0, &u8, 1); what = "unknown encoding"; break;
+        case 1: u8 = RAY_ENC_DICT; patch(path, d0, &u8, 1); what = "integer DICT"; break;
+        case 2: u16 = 1; patch(path, 32 + 4, &u16, 2); what = "GUID_DICT at version 1"; break;
+        case 3: u64 = d.payload_bytes - 8; patch(path, d0 + 16, &u64, 8); what = "short body"; break;
+        case 4: u64 = 8; patch(path, d0 + 16, &u64, 8); what = "header only"; break;
+        case 5: u32 = 0; patch(path, body, &u32, 4); what = "no entries"; break;
+        case 6: u32 = 2000; patch(path, body, &u32, 4); what = "entries past the body"; break;
+        case 7: u32 = 0x7FFFFFF0u; patch(path, body + 8 + 16 * 11 + 4, &u32, 4); what = "codes child past the body"; break;
+        case 8: u8 = RAY_ENC_CONST; patch(path, body + 8 + 16 * 40, &u8, 1); what = "codes child CONST"; break;
+        case 9: u8 = 33; patch(path, body + 8 + 16 * 40 + 1, &u8, 1); what = "codes width 33"; break;
+        case 10: u64 = 1000; patch(path, body + 8 + 16 * 40 + 8, &u64, 8); what = "a code past the table"; break;   /* the FOR_BP base */
+        default: u64 = d.payload_bytes - 16; patch(path, d0 + 16, &u64, 8); what = "short RAW body"; break;
+        }
+        res = tg_expect_corrupt(path, what);
+    }
+    if (res.status == TEST_PASS) {
+        TEST_ASSERT_EQ_I(ray_col_save_gen(vf, path, 2), RAY_OK);
+        uint16_t next = RAY_ENC_HDR_VERSION_MAX + 1;
+        patch(path, 32 + 4, &next, 2);
+        res.status = mmap_expect_err(path, "version") == NULL ? TEST_PASS : TEST_FAIL;
+        if (res.status != TEST_PASS) res.msg = "version 3 opened";
+    }
+    ray_release(v); ray_release(vf); ray_release(vr);
+    return res;
+}
+
 const test_entry_t enccol_entries[] = {
     { "enccol/take_show_read_window", test_take_show_read_window, enccol_setup, enccol_teardown },
     { "enccol/decode_kept_budget",    test_decode_kept_budget,    enccol_setup, enccol_teardown },
@@ -2781,6 +3204,10 @@ const test_entry_t enccol_entries[] = {
     { "enccol/roundtrip_types_shapes", test_roundtrip_types_shapes, enccol_setup, enccol_teardown },
     { "enccol/roundtrip_lengths",      test_roundtrip_lengths,      enccol_setup, enccol_teardown },
     { "enccol/roundtrip_edges",        test_roundtrip_edges,        enccol_setup, enccol_teardown },
+    { "enccol/guid_dict_select",       test_guid_dict_select,       enccol_setup, enccol_teardown },
+    { "enccol/guid_dict_columns",      test_guid_dict_columns,      enccol_setup, enccol_teardown },
+    { "enccol/guid_dict_forced",       test_guid_dict_forced,       enccol_setup, enccol_teardown },
+    { "enccol/guid_dict_corrupt",      test_guid_dict_corrupt,      enccol_setup, enccol_teardown },
     { "enccol/golden_decode",          test_golden_decode,          enccol_setup, enccol_teardown },
     { "enccol/dict_once_concurrent",   test_dict_once_concurrent,   enccol_setup, enccol_teardown },
     { "enccol/fast_kernel_equal",      test_fast_kernel_equal,      enccol_setup, enccol_teardown },
@@ -2813,6 +3240,9 @@ const test_entry_t enccol_entries[] = {
     { "enccol/unique_flag",           test_unique_flag,           enccol_setup, enccol_teardown },
     { "enccol/attach_refused",        test_attach_refused,        enccol_setup, enccol_teardown },
     { "enccol/synth_matches_gen0",    test_synth_matches_gen0,    enccol_setup, enccol_teardown },
+    { "enccol/col_warm_any_file",     test_col_warm_any_file,     enccol_setup, enccol_teardown },
+    { "enccol/col_warm_reads_header", test_col_warm_reads_header, enccol_setup, enccol_teardown },
+    { "enccol/col_warm_last_column",  test_col_warm_last_column,  enccol_setup, enccol_teardown },
     { "enccol/table_core",            test_table_core_enccol,     enccol_setup, enccol_teardown },
     { "enccol/table_col_nrows_shapes", test_table_col_nrows_shapes, enccol_setup, enccol_teardown },
     { "enccol/parted_mixed_load",             test_parted_mixed_load,             enccol_setup, enccol_teardown },

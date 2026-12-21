@@ -98,7 +98,9 @@
 (set he (fn [x] (if (> (max x) 3) x (count (do (set n (+ n 1)) (til 3))))))
 (at (select {r: (he x) from: t}) 'r) -- [3 3 3 4]
 n -- 3
+;; an arm of no row column: the helper with a parameter is called once, as
+;; the direct call, and the arm with the effect, not taken, is not run (#2342)
 (set n 0)
 (set he7 (fn [x] (if (> (max x) 3) 7 (count (do (set n (+ n 1)) (til 3))))))
-(at (select {r: (he7 x) from: t}) 'r) -- [3 3 3 7]
-n -- 3
+(at (select {r: (he7 x) from: t}) 'r) -- [7]
+n -- 0

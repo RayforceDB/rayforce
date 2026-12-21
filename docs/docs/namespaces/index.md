@@ -20,7 +20,7 @@ Rayfall's builtins are organised under dotted namespaces. Names beginning with `
 | [`.mc.*`](../storage/ipc.md#multicast) | Multicast topics: subscribe, unsubscribe, publish, stats. |
 | [`.mem.*`](mem.md) | Value sizing and scoped time/allocation measurement. |
 | [`.os.*`](os.md) | Process environment: `getenv`, `setenv`. |
-| [`.parquet.*`](parquet.md) | Parquet metadata, reads, lazy queries, callbacks, and native imports. |
+| [`.parquet.*`](parquet.md) | Parquet metadata, reads, lazy queries, callbacks, native imports, and flat writes. |
 | [`.repl.*`](repl.md) | Interactive REPL control — attach the local REPL to a remote server. |
 | [`.sys.*`](sys.md) | System info and shell-style commands: build, info, mem, prof, profile, querylog, gc, exec, listen, timeit, env, cmd. |
 | [`.time.*`](time.md) | Monotonic clock, timer scheduler and sleep. |
@@ -30,12 +30,12 @@ Rayfall's builtins are organised under dotted namespaces. Names beginning with `
 When the server is started with `-U <password>`, the following dotted builtins are blocked (return an `access` error) for IPC peers — see [IPC restricted mode](../storage/ipc.md). Page-level admonitions on each namespace flag the exact builtins that carry the `RAY_FN_RESTRICTED` attribute.
 
 - `.csv.read`, `.csv.write`, `.csv.splayed`, `.csv.parted`
-- `.db.splayed.set`, `.db.splayed.append`, `.db.parted.fill`
+- `.db.splayed.set`, `.db.splayed.append`, `.db.parted.fill`, `.db.parted.append`
 - `.ipc.open`, `.ipc.close`, `.ipc.send`, `.ipc.post`, `.ipc.txlimit`, `.ipc.transport`, `.ipc.rxtime`
 - `.log.open`, `.log.posts`, `.log.replay`, `.log.roll`, `.log.snapshot`, `.log.close`, `.log.purge`
 - `.mc.pub`
 - `.os.getenv`, `.os.setenv`
-- `.parquet.meta`, `.parquet.read`, `.parquet.scan`, `.parquet.each`, `.parquet.splayed`, `.parquet.parted`
+- `.parquet.meta`, `.parquet.read`, `.parquet.scan`, `.parquet.each`, `.parquet.splayed`, `.parquet.parted`, `.parquet.write`
 - `.repl.connect`, `.repl.disconnect`, `.repl.definition`
 - `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.listeners`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset`, `.sys.trust`
 - `.time.timer.set`, `.time.timer.del`, `.time.sleep`

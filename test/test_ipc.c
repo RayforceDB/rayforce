@@ -3600,9 +3600,33 @@ typedef struct {
     ray_thread_t tid;
 } silent_peer_t;
 
+/* Accept the one client of a test peer within 5 s overall: a test whose
+ * client never connected, and whose wake-up connect failed as well, still
+ * joins the peer instead of hanging in a blocking accept.  The listener is
+ * made non-blocking, so a stale readiness (a pending connection aborted
+ * between poll and accept) sends the loop back to poll with what is left
+ * of the 5 s instead of blocking in accept.  The accepted socket is made
+ * blocking by the caller. */
+static ray_sock_t test_peer_accept(ray_sock_t lfd) {
+    if (ray_sock_set_nonblocking(lfd) != RAY_OK) return RAY_INVALID_SOCK;
+    int64_t deadline = ray_time_now_ms() + 5000;
+    for (;;) {
+        int64_t left = deadline - ray_time_now_ms();
+        if (left <= 0) return RAY_INVALID_SOCK;
+        struct pollfd pfd = { .fd = (int)lfd, .events = POLLIN, .revents = 0 };
+        int rc = poll(&pfd, 1, (int)left);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) return RAY_INVALID_SOCK;
+        ray_sock_t c = ray_sock_accept(lfd);
+        if (c != RAY_INVALID_SOCK) return c;
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ECONNABORTED)
+            return RAY_INVALID_SOCK;
+    }
+}
+
 static void silent_peer_thread(void* arg) {
     silent_peer_t* p = (silent_peer_t*)arg;
-    ray_sock_t c = ray_sock_accept(p->lfd);
+    ray_sock_t c = test_peer_accept(p->lfd);
     if (c == RAY_INVALID_SOCK) return;
     ray_sock_set_blocking(c);
     struct timeval tv = { 5, 0 };
@@ -3634,93 +3658,714 @@ static int silent_peer_start(silent_peer_t* p, bool drain) {
     p->lfd = ray_sock_listen(0);
     if (p->lfd == RAY_INVALID_SOCK) return -1;
     p->port = ray_test_listen_port(p->lfd);
-    ray_thread_create(&p->tid, silent_peer_thread, p);
+    if (ray_thread_create(&p->tid, silent_peer_thread, p) != RAY_OK) {
+        ray_sock_close(p->lfd);
+        return -1;
+    }
     return 0;
 }
 
-static void silent_peer_stop(silent_peer_t* p) {
+/* Tear the peer down on every exit of a test, before anything is asserted,
+ * so a failing assertion never returns with the peer thread still running
+ * on a dead stack frame.  Bounded: the peer stops waiting on gave_up, the
+ * client end is closed (by serial, so a handle the failed send already
+ * closed and the runtime reused is left alone), and a peer still in accept
+ * because the client never connected is woken by a throwaway connect.  The
+ * peer's accept and reads are bounded (test_peer_accept, SO_RCVTIMEO), so
+ * the join returns even if that wake-up connect fails. */
+static void silent_peer_stop(silent_peer_t* p, int64_t h, uint64_t serial) {
+    atomic_store_explicit(&p->gave_up, 1, memory_order_release);
+    if (h >= 0) {
+        ray_ipc_close_serial(h, serial);
+    } else {
+        ray_sock_t s = ray_sock_connect("127.0.0.1", p->port, 2000);
+        if (s != RAY_INVALID_SOCK) ray_sock_close(s);
+    }
     ray_thread_join(p->tid);
     ray_sock_close(p->lfd);
 }
 
 /* No reply within the deadline: io error, the connection is closed (so a
- * late reply can never answer a later send), and on.close fires. */
+ * late reply can never answer a later send), and on.close fires.  Results
+ * are captured, the peer is joined, and only then asserted on. */
 static test_result_t test_ipc_send_deadline_expires(void) {
     silent_peer_t peer;
     TEST_ASSERT_EQ_I(silent_peer_start(&peer, true), 0);
 
     int64_t h = ray_ipc_connect("127.0.0.1", peer.port, NULL, NULL, 2000);
+    uint64_t serial = h >= 0 ? ray_ipc_handle_serial(h) : 0;
+    bool hooked = false, first_err = false, later_err = false;
+    ray_err_t code = RAY_OK;
+    int64_t took = -1, fired = -1;
+
+    if (h >= 0) {
+        ray_t* r = ray_eval_str(
+            "(do (set _dl_fired 0)"
+            "    (set .ipc.on.close (fn [x] (set _dl_fired (+ _dl_fired 1)))) null)");
+        hooked = r && !RAY_IS_ERR(r);
+        if (r) ray_release(r);
+    }
+    if (hooked) {
+        ray_t* msg = ray_i64(42);
+        int64_t t0 = ray_time_now_ms();
+        ray_t* r = ray_ipc_send_timeout(h, msg, 200);
+        took = ray_time_now_ms() - t0;
+        first_err = r && RAY_IS_ERR(r);
+        if (first_err) { code = ray_err_from_obj(r); ray_error_free(r); }
+        else if (r) ray_release(r);
+
+        /* The handle is gone: a later send cannot pick up a stale reply. */
+        r = ray_ipc_send(h, msg);
+        later_err = r && RAY_IS_ERR(r);
+        if (later_err) ray_error_free(r); else if (r) ray_release(r);
+        ray_release(msg);
+
+        r = ray_eval_str("_dl_fired");
+        if (r && !RAY_IS_ERR(r)) fired = r->i64;
+        if (r) ray_release(r);
+    }
+    ray_t* r = ray_eval_str("(set .ipc.on.close null)");
+    if (r) ray_release(r);
+
+    silent_peer_stop(&peer, h, serial);
+    int saw_eof = atomic_load_explicit(&peer.saw_eof, memory_order_acquire);
+
     TEST_ASSERT((h) >= (0), "connect");
-
-    ray_t* r = ray_eval_str(
-        "(do (set _dl_fired 0)"
-        "    (set .ipc.on.close (fn [x] (set _dl_fired (+ _dl_fired 1)))) null)");
-    TEST_ASSERT(r && !RAY_IS_ERR(r), "install hook");
-    ray_release(r);
-
-    ray_t* msg = ray_i64(42);
-    int64_t t0 = ray_time_now_ms();
-    r = ray_ipc_send_timeout(h, msg, 200);
-    int64_t took = ray_time_now_ms() - t0;
-    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
-    TEST_ASSERT_EQ_I(ray_err_from_obj(r), RAY_ERR_IO);
-    ray_error_free(r);
+    TEST_ASSERT(hooked, "install hook");
+    TEST_ASSERT_TRUE(first_err);
+    TEST_ASSERT_EQ_I(code, RAY_ERR_IO);
     TEST_ASSERT(took >= 200 && took < 2000, "expired on its deadline");
+    TEST_ASSERT_TRUE(later_err);
+    TEST_ASSERT_EQ_I(fired, 1);
+    TEST_ASSERT_EQ_I(saw_eof, 1);  /* our end really closed */
+    PASS();
+}
 
-    /* The handle is gone: a later send cannot pick up a stale reply. */
-    r = ray_ipc_send(h, msg);
-    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
-    ray_error_free(r);
-    ray_release(msg);
+/* A peer that reads the client's request, pushes a fixed number of ASYNC
+ * frames at once, each taking a bounded time to dispatch, and then goes
+ * quiet without ever replying.  It drains until the client closes;
+ * SO_RCVTIMEO bounds it, so a client that never closes fails the test
+ * instead of hanging it.
+ *
+ * Its wait for the client is bounded too.  The listener is nonblocking, and
+ * the peer polls it in slices under one deadline (BURST_ACCEPT_MS from the
+ * start of the thread), so a client that never arrives (a refused connect)
+ * ends the wait.  The main thread sets `abandon` when its connect fails, so
+ * the join returns within one slice rather than at the deadline. */
+#define BURST_ACCEPT_MS 5000   /* the peer's whole wait for its client */
+#define BURST_SLICE_MS    20   /* poll slice: how soon `abandon` is seen */
 
-    r = ray_eval_str("_dl_fired");
-    TEST_ASSERT(r && !RAY_IS_ERR(r), "read counter");
-    TEST_ASSERT_EQ_I(r->i64, 1);
-    ray_release(r);
+typedef struct {
+    ray_sock_t   lfd;
+    uint16_t     port;
+    uint8_t*     frames;      /* the ASYNC frames, back to back */
+    size_t       frames_len;
+    _Atomic int  got_request; /* read the client's SYNC request in full */
+    _Atomic int  saw_eof;
+    _Atomic int64_t eof_ms;
+    _Atomic int  abandon;     /* the main thread gave up on the connect */
+    ray_thread_t tid;
+} burst_peer_t;
+
+/* The worker publishes its first completed poll slice. The parent reads
+ * the exit reason only after joining it. */
+typedef struct {
+    _Atomic int waiting;
+    bool abandoned;
+} accept_progress_t;
+
+/* Accept one connection on the nonblocking listener lfd, giving up at
+ * deadline_ms (ray_time_now_ms clock) or once *abandon is set: then
+ * RAY_INVALID_SOCK.  Every round draws on the same deadline.  A poll that
+ * wakes to a connection another accepter took (accept: EAGAIN, stale
+ * readiness) and an EINTR both go round again without a fresh budget. */
+static ray_sock_t burst_accept_by(ray_sock_t lfd, int64_t deadline_ms,
+                                  const _Atomic int* abandon, accept_progress_t* progress) {
+    for (;;) {
+        if (atomic_load_explicit(abandon, memory_order_acquire)) {
+            if (progress) progress->abandoned = true;
+            return RAY_INVALID_SOCK;
+        }
+        int64_t left = deadline_ms - ray_time_now_ms();
+        if (left <= 0) return RAY_INVALID_SOCK;
+        struct pollfd pfd = { .fd = (int)lfd, .events = POLLIN };
+        int slice = left < BURST_SLICE_MS ? (int)left : BURST_SLICE_MS;
+        int rc = poll(&pfd, 1, slice);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return RAY_INVALID_SOCK;
+        }
+        if (rc == 0) {
+            if (progress) atomic_store_explicit(&progress->waiting, 1, memory_order_release);
+            continue;
+        }
+        /* ray_sock_accept retries EINTR internally. Keep retries here so
+         * each one checks abandonment and the original deadline. */
+        ray_sock_t c = accept(lfd, NULL, NULL);
+        if (c != RAY_INVALID_SOCK) {
+            int yes = 1;
+            setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof yes);
+            return c;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
+            return RAY_INVALID_SOCK;
+    }
+}
+
+static void burst_peer_thread(void* arg) {
+    burst_peer_t* p = (burst_peer_t*)arg;
+    ray_sock_t c = burst_accept_by(p->lfd, ray_time_now_ms() + BURST_ACCEPT_MS,
+                                   &p->abandon, NULL);
+    if (c == RAY_INVALID_SOCK) return;
+    ray_sock_set_blocking(c);
+    struct timeval tv = { 5, 0 };
+    setsockopt((int)c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t hs[2];
+    ray_ipc_header_t hdr;
+    if (recv((int)c, hs, 2, MSG_WAITALL) == 2) {
+        uint8_t resp[2] = { RAY_SERDE_WIRE_VERSION, 0x00 };
+        send((int)c, resp, 2, 0);
+        uint8_t body[256];
+        if (recv((int)c, &hdr, sizeof hdr, MSG_WAITALL) == (ssize_t)sizeof hdr &&
+            hdr.msgtype == RAY_IPC_MSG_SYNC && hdr.size > 0 &&
+            hdr.size <= (int64_t)sizeof body &&
+            recv((int)c, body, (size_t)hdr.size, MSG_WAITALL) == (ssize_t)hdr.size) {
+            atomic_store_explicit(&p->got_request, 1, memory_order_release);
+            if (send((int)c, p->frames, p->frames_len, 0) == (ssize_t)p->frames_len) {
+                /* quiet from here on: never a reply */
+                uint8_t buf[4096];
+                for (;;) {
+                    ssize_t n = recv((int)c, buf, sizeof(buf), 0);
+                    if (n == 0 || (n < 0 && errno == ECONNRESET)) {
+                        atomic_store_explicit(&p->eof_ms, ray_time_now_ms(), memory_order_release);
+                        atomic_store_explicit(&p->saw_eof, 1, memory_order_release);
+                        break;
+                    }
+                    if (n < 0 && errno != EINTR) break;   /* SO_RCVTIMEO: never closed */
+                }
+            }
+        }
+    }
+    ray_sock_close(c);
+}
+
+/* n ASYNC frames whose text sleeps `each_ms` and counts itself in _dd_n. */
+static uint8_t* burst_frames(int n, int each_ms, size_t* len) {
+    char q[128];
+    snprintf(q, sizeof q, "(do (.time.sleep %d) (set _dd_n (+ _dd_n 1)))", each_ms);
+    ray_t* s = ray_str(q, strlen(q));
+    if (!s) return NULL;
+    int64_t body = ray_serde_size(s);
+    size_t one = sizeof(ray_ipc_header_t) + (size_t)body;
+    uint8_t* buf = body > 0 ? (uint8_t*)malloc(one * (size_t)n) : NULL;
+    if (buf) {
+        ray_ipc_header_t hdr = {
+            .prefix = RAY_SERDE_PREFIX, .version = RAY_SERDE_WIRE_VERSION, .flags = 0,
+            .endian = RAY_SERDE_ENDIAN, .msgtype = RAY_IPC_MSG_ASYNC, .size = body,
+        };
+        memcpy(buf, &hdr, sizeof hdr);
+        ray_ser_raw(buf + sizeof hdr, s);
+        for (int i = 1; i < n; i++) memcpy(buf + one * (size_t)i, buf, one);
+        *len = one * (size_t)n;
+    }
+    ray_release(s);
+    return buf;
+}
+
+/* How a burst run went; burst_run fills it in and the tests judge it. */
+typedef struct {
+    bool     setup;        /* frames built and the listener up */
+    bool     started;      /* the peer thread started, so it is joined */
+    int64_t  h;            /* the client handle; < 0: the connect failed */
+    bool     hook;         /* the close hook is installed */
+    char     got[192];     /* what the send returned */
+    bool     timed_out;    /* the send ended in its timeout */
+    int64_t  took;         /* the send's wall time, ms */
+    bool     closed_after; /* a later send on the handle fails */
+    int64_t  dispatched;   /* ASYNC frames dispatched; -1 when unknown */
+    int64_t  closes;       /* on.close firings */
+    int      got_request;  /* the peer read the SYNC request in full */
+    int      saw_eof;      /* the peer saw the client close */
+    int64_t  eof_after;    /* the peer's EOF, ms after the send returned */
+    int64_t  joined_in;    /* how long the join waited, ms */
+} burst_out_t;
+
+/* Starts the peer thread: ray_thread_create, or a stub that refuses. */
+typedef ray_err_t (*burst_start_fn)(ray_thread_t* t, ray_thread_fn fn, void* arg);
+
+/* Run one burst: a peer with n frames of each_ms dispatch each, started by
+ * start, and one send with a timeout_ms deadline to it.  The client connects
+ * to connect_to, or to the peer's own port when that is 0; a port nothing
+ * listens on makes the connect fail.  The peer's state is released on every
+ * path, and the thread is joined only once it has started. */
+static void burst_run(burst_out_t* o, int n, int each_ms, int64_t timeout_ms,
+                      uint16_t connect_to, burst_start_fn start) {
+    memset(o, 0, sizeof *o);
+    o->h = -1;
+    o->took = -1;
+    o->dispatched = -1;
+    o->closes = -1;
+    snprintf(o->got, sizeof o->got, "not sent");
+
+    burst_peer_t* p = (burst_peer_t*)calloc(1, sizeof *p);
+    if (!p) return;
+    p->frames = burst_frames(n, each_ms, &p->frames_len);
+    p->lfd = p->frames ? ray_sock_listen(0) : RAY_INVALID_SOCK;
+    if (p->lfd == RAY_INVALID_SOCK || ray_sock_set_nonblocking(p->lfd) != RAY_OK) {
+        if (p->lfd != RAY_INVALID_SOCK) ray_sock_close(p->lfd);
+        free(p->frames);
+        free(p);
+        return;
+    }
+    p->port = ray_test_listen_port(p->lfd);
+    o->setup = true;
+    if (start(&p->tid, burst_peer_thread, p) != RAY_OK) {
+        /* Never started: there is no thread to join, and nothing else
+         * refers to p, so release it here. */
+        ray_sock_close(p->lfd);
+        free(p->frames);
+        free(p);
+        return;
+    }
+    o->started = true;
+
+    int64_t h = ray_ipc_connect("127.0.0.1", connect_to ? connect_to : p->port,
+                                NULL, NULL, 2000);
+    o->h = h;
+    /* No client is coming if the connect failed: let the peer stop now. */
+    if (h < 0) atomic_store_explicit(&p->abandon, 1, memory_order_release);
+    ray_t* r = ray_eval_str(
+        "(do (set _dd_n 0) (set _dd_closed 0)"
+        "    (set .ipc.on.close (fn [x] (set _dd_closed (+ _dd_closed 1)))) null)");
+    o->hook = r && !RAY_IS_ERR(r);
+    if (r) ray_release(r);
+
+    int64_t done_ms = 0;
+    if (h >= 0 && o->hook) {
+        ray_t* msg = ray_i64(42);
+        int64_t t0 = ray_time_now_ms();
+        r = ray_ipc_send_timeout(h, msg, timeout_ms);
+        done_ms = ray_time_now_ms();
+        o->took = done_ms - t0;
+        char want[96];
+        snprintf(want, sizeof want, "timed out after %lld ms", (long long)timeout_ms);
+        if (!r) snprintf(o->got, sizeof o->got, "no result");
+        else if (RAY_IS_ERR(r)) {
+            snprintf(o->got, sizeof o->got, "error %s: %s", ray_err_code(r), ray_err_msg(r));
+            o->timed_out = ray_err_from_obj(r) == RAY_ERR_IO && strstr(ray_err_msg(r), want) != NULL;
+        } else snprintf(o->got, sizeof o->got, "a value of type %d", (int)r->type);
+        if (r && RAY_IS_ERR(r)) ray_error_free(r);
+        else if (r) ray_release(r);
+        /* The handle is gone: a later send cannot pick up a stale reply. */
+        r = ray_ipc_send(h, msg);
+        o->closed_after = r && RAY_IS_ERR(r);
+        if (r && RAY_IS_ERR(r)) ray_error_free(r);
+        else if (r) ray_release(r);
+        ray_release(msg);
+    }
+    if (h >= 0 && !o->timed_out) ray_ipc_close(h);   /* never leave the peer hanging */
+
+    r = ray_eval_str("_dd_n");
+    if (r && !RAY_IS_ERR(r)) o->dispatched = r->i64;
+    if (r) ray_release(r);
+    r = ray_eval_str("_dd_closed");
+    if (r && !RAY_IS_ERR(r)) o->closes = r->i64;
+    if (r) ray_release(r);
     r = ray_eval_str("(set .ipc.on.close null)");
     if (r) ray_release(r);
 
-    silent_peer_stop(&peer);
-    TEST_ASSERT_EQ_I(atomic_load_explicit(&peer.saw_eof, memory_order_acquire), 1);  /* our end really closed */
+    int64_t j0 = ray_time_now_ms();
+    ray_thread_join(p->tid);
+    o->joined_in = ray_time_now_ms() - j0;
+    ray_sock_close(p->lfd);
+    o->got_request = atomic_load_explicit(&p->got_request, memory_order_acquire);
+    o->saw_eof = atomic_load_explicit(&p->saw_eof, memory_order_acquire);
+    o->eof_after = atomic_load_explicit(&p->eof_ms, memory_order_acquire) - done_ms;
+    free(p->frames);
+    free(p);
+}
+
+/* Send with a timeout_ms deadline to a peer that pushes n frames of each_ms
+ * dispatch each and then never replies.  The wait must dispatch all n, end
+ * in the timeout (not a hang, not a reply), measure the deadline from the
+ * start of the send (no fresh budget once dispatch is over), close the
+ * connection with on.close firing once, and let the peer see EOF promptly. */
+static test_result_t send_deadline_burst_run(int n, int each_ms, int64_t timeout_ms) {
+    burst_out_t o;
+    burst_run(&o, n, each_ms, timeout_ms, 0, ray_thread_create);
+    TEST_ASSERT(o.setup && o.started, "frames built, listening, and the peer started");
+    TEST_ASSERT(o.h >= 0 && o.hook, "connect and install the close hook");
+    TEST_ASSERT_EQ_I(o.got_request, 1);
+    TEST_ASSERT_FMT(o.timed_out, "the send ends in its timeout: got %s after %lld ms",
+                    o.got, (long long)o.took);
+    /* Every frame that came was dispatched before the deadline was looked
+     * at, even those dispatched after it passed.  Precondition: the peer
+     * writes the whole burst in one send(), and on loopback that arrives
+     * well inside the deadline.  Delayed or partial delivery (a frame split
+     * across the deadline) legitimately dispatches fewer; this test does not
+     * model that, so it is not a failure of the wait. */
+    TEST_ASSERT_FMT(o.dispatched == n, "dispatched %lld of %d frames",
+                    (long long)o.dispatched, n);
+    int64_t busy = (int64_t)n * each_ms;
+    int64_t floor_ms = busy > timeout_ms ? busy : timeout_ms;
+    TEST_ASSERT_FMT(o.took >= floor_ms, "returned after %lld ms, before %lld ms",
+                    (long long)o.took, (long long)floor_ms);
+    /* No fresh budget: a deadline restarted once dispatch went quiet would
+     * return no earlier than busy + timeout_ms. */
+    TEST_ASSERT_FMT(o.took < busy + timeout_ms,
+                    "returned after %lld ms: the deadline was restarted after %lld ms of dispatch",
+                    (long long)o.took, (long long)busy);
+    TEST_ASSERT_TRUE(o.closed_after);
+    TEST_ASSERT_EQ_I(o.closes, 1);
+    TEST_ASSERT_EQ_I(o.saw_eof, 1);
+    TEST_ASSERT_FMT(o.eof_after < 2000 && o.joined_in < 2000,
+                    "peer saw EOF %lld ms after the send returned, joined in %lld ms",
+                    (long long)o.eof_after, (long long)o.joined_in);
+    PASS();
+}
+
+/* The margins are wide on purpose: the bound that catches a restarted
+ * deadline is 1 s above the expected return in both tests, so a loaded
+ * machine (a stall of a few hundred ms) does not fail them, and the frames
+ * are few and small.
+ *
+ * The dispatch crosses the deadline (4 x 300 ms against 1000 ms), then the
+ * peer is quiet: the send times out as soon as the wait finds nothing more
+ * to read, about 1200 ms in, not another timeout_ms later. */
+static test_result_t test_ipc_send_deadline_dispatch_crosses(void) {
+    return send_deadline_burst_run(4, 300, 1000);
+}
+
+/* Control: the frames finish well inside the deadline (2 x 500 ms against
+ * 1500 ms); the send waits out the rest of the deadline measured from its
+ * start, about 1500 ms in, neither returning early nor restarting it. */
+static test_result_t test_ipc_send_deadline_dispatch_within(void) {
+    return send_deadline_burst_run(2, 500, 1500);
+}
+
+/* A listener's accept, bounded: used by the accept tests below. */
+typedef struct {
+    ray_sock_t   lfd;
+    int64_t      deadline;
+    _Atomic int  abandon;
+    ray_sock_t   got;
+    accept_progress_t progress;
+    int64_t      done_ms;
+    ray_thread_t tid;
+} accept_wait_t;
+
+static void accept_wait_thread(void* arg) {
+    accept_wait_t* w = (accept_wait_t*)arg;
+    w->got = burst_accept_by(w->lfd, w->deadline, &w->abandon, &w->progress);
+    w->done_ms = ray_time_now_ms();
+}
+
+/* A raw loopback client, connected to port; -1 on failure. */
+static int burst_connect_raw(uint16_t port) {
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(s, (struct sockaddr*)&a, sizeof a) != 0) {
+        ray_sock_close((ray_sock_t)s);
+        return -1;
+    }
+    return s;
+}
+
+/* The accept wait ends at its deadline when no client comes (not early,
+ * not restarted by a wakeup), ends at once for a queued client, and ends
+ * within a poll slice of an abandon while it waits.  Everything is measured
+ * first and the sockets are released before the assertions judge it, so a
+ * failed assertion does not leak the listener. */
+static test_result_t test_ipc_send_deadline_accept_bounded(void) {
+    ray_sock_t lfd = ray_sock_listen(0);
+    TEST_ASSERT(lfd != RAY_INVALID_SOCK, "listen on a loopback port");
+    if (ray_sock_set_nonblocking(lfd) != RAY_OK) {
+        ray_sock_close(lfd);
+        TEST_ASSERT(false, "the listener is nonblocking");
+    }
+    uint16_t port = ray_test_listen_port(lfd);
+
+    /* 1: no client, so the wait runs to its deadline. */
+    _Atomic int no_abandon = 0;
+    int64_t d = ray_time_now_ms() + 300;
+    ray_sock_t none = burst_accept_by(lfd, d, &no_abandon, NULL);
+    int64_t t_none = ray_time_now_ms();
+
+    /* 2: a client already queued is accepted at once. */
+    int cl = burst_connect_raw(port);
+    /* Neither an expired nor a cancelled wait may consume the client. */
+    _Atomic int cancelled = 1;
+    ray_sock_t expired = burst_accept_by(lfd, ray_time_now_ms(), &no_abandon, NULL);
+    ray_sock_t stopped = burst_accept_by(lfd, ray_time_now_ms() + 5000, &cancelled, NULL);
+    int64_t t0 = ray_time_now_ms();
+    ray_sock_t queued = cl >= 0 ? burst_accept_by(lfd, t0 + 5000, &no_abandon, NULL)
+                                : RAY_INVALID_SOCK;
+    int64_t took = ray_time_now_ms() - t0;
+
+    /* 3: abandoned while waiting: the wait ends within a poll slice. */
+    accept_wait_t w;
+    memset(&w, 0, sizeof w);
+    w.lfd = lfd;
+    w.deadline = ray_time_now_ms() + 5000;
+    w.got = RAY_INVALID_SOCK;
+    bool wstarted = ray_thread_create(&w.tid, accept_wait_thread, &w) == RAY_OK;
+    int64_t left = -1;
+    bool waiting = false;
+    if (wstarted) {
+        while (!(waiting = atomic_load_explicit(&w.progress.waiting, memory_order_acquire))
+               && ray_time_now_ms() < w.deadline)
+            ray_test_sleep_ms(1);
+        int64_t ab = ray_time_now_ms();
+        atomic_store_explicit(&w.abandon, 1, memory_order_release);
+        ray_thread_join(w.tid);
+        left = w.done_ms - ab;
+    }
+
+    if (none != RAY_INVALID_SOCK) ray_sock_close(none);
+    if (expired != RAY_INVALID_SOCK) ray_sock_close(expired);
+    if (stopped != RAY_INVALID_SOCK) ray_sock_close(stopped);
+    if (w.got != RAY_INVALID_SOCK) ray_sock_close(w.got);
+    if (queued != RAY_INVALID_SOCK) ray_sock_close(queued);
+    if (cl >= 0) ray_sock_close((ray_sock_t)cl);
+    ray_sock_close(lfd);
+
+    TEST_ASSERT(none == RAY_INVALID_SOCK, "no client: no socket is returned");
+    TEST_ASSERT_FMT(t_none >= d && t_none < d + 1000,
+                    "no client: the wait ended %lld ms after its deadline",
+                    (long long)(t_none - d));
+    TEST_ASSERT(cl >= 0, "a loopback client connects to the listener");
+    TEST_ASSERT(expired == RAY_INVALID_SOCK, "expired wait leaves the client queued");
+    TEST_ASSERT(stopped == RAY_INVALID_SOCK, "cancelled wait leaves the client queued");
+    TEST_ASSERT(queued != RAY_INVALID_SOCK, "a queued client is accepted");
+    TEST_ASSERT_FMT(took >= 0 && took < 1000, "a queued client took %lld ms to accept", (long long)took);
+    TEST_ASSERT(wstarted, "the accept wait thread starts");
+    TEST_ASSERT(waiting, "the worker waited through a poll slice before cancellation");
+    TEST_ASSERT(w.progress.abandoned, "the worker exited because it observed abandonment");
+    TEST_ASSERT(w.got == RAY_INVALID_SOCK, "abandoned: no socket is returned");
+    TEST_ASSERT_FMT(left >= 0 && left < 1000,
+                    "abandoned: the wait ended %lld ms later, not at its 5 s deadline",
+                    (long long)left);
+    PASS();
+}
+
+/* Two accepters on one listener and one client: one takes the connection,
+ * and the other (whose poll may wake to a connection already taken, which
+ * accept reports as EAGAIN) must not return before its deadline and not
+ * much after it.  Which accepter wins is up to the kernel, so the test
+ * checks the outcome, not the path. */
+static test_result_t test_ipc_send_deadline_accept_race(void) {
+    ray_sock_t lfd = ray_sock_listen(0);
+    TEST_ASSERT(lfd != RAY_INVALID_SOCK, "listen on a loopback port");
+    if (ray_sock_set_nonblocking(lfd) != RAY_OK) {
+        ray_sock_close(lfd);
+        TEST_ASSERT(false, "the listener is nonblocking");
+    }
+    uint16_t port = ray_test_listen_port(lfd);
+
+    accept_wait_t w[2];
+    bool started[2] = { false, false };
+    int64_t deadline = ray_time_now_ms() + 1000;
+    for (int k = 0; k < 2; k++) {
+        memset(&w[k], 0, sizeof w[k]);
+        w[k].lfd = lfd;
+        w[k].deadline = deadline;
+        w[k].got = RAY_INVALID_SOCK;
+        started[k] = ray_thread_create(&w[k].tid, accept_wait_thread, &w[k]) == RAY_OK;
+    }
+    int cl = burst_connect_raw(port);
+    /* Join only the threads that started; each ends by its deadline at
+     * the latest, so these joins are bounded even with one client. */
+    for (int k = 0; k < 2; k++)
+        if (started[k]) ray_thread_join(w[k].tid);
+    if (cl >= 0) ray_sock_close((ray_sock_t)cl);
+    ray_sock_close(lfd);
+
+    int taken = 0;
+    int64_t late = -1;   /* the worst accepter that got nothing, ms past its deadline */
+    for (int k = 0; k < 2; k++) {
+        if (!started[k]) continue;
+        if (w[k].got != RAY_INVALID_SOCK) {
+            taken++;
+            ray_sock_close(w[k].got);
+        } else if (w[k].done_ms - deadline > late) {
+            late = w[k].done_ms - deadline;
+        }
+    }
+    TEST_ASSERT(started[0] && started[1], "both accepters start");
+    TEST_ASSERT(cl >= 0, "a loopback client connects to the listener");
+    TEST_ASSERT_FMT(taken == 1, "%d accepters took the one client", taken);
+    /* The accepter that got nothing ended at its deadline: not before it,
+     * and not a fresh budget later. */
+    TEST_ASSERT_FMT(late >= 0 && late < 1500,
+                    "an accepter ended %lld ms after the deadline", (long long)late);
+    PASS();
+}
+
+/* The socket that holds refused_connect's port until just before the
+ * connect; -1 once released. */
+static int burst_reserved = -1;
+
+/* Starts the peer, then releases the reserved port.  burst_run calls it
+ * after its own listener holds a port (so that listener cannot take the
+ * reserved one) and right before the client connects. */
+static ray_err_t burst_start_release(ray_thread_t* t, ray_thread_fn fn, void* arg) {
+    ray_err_t err = ray_thread_create(t, fn, arg);
+    if (burst_reserved >= 0) {
+        ray_sock_close((ray_sock_t)burst_reserved);
+        burst_reserved = -1;
+    }
+    return err;
+}
+
+/* Negative control: the connect is refused (nothing listens on the port the
+ * client dials).  The peer must not wait out its accept deadline: the join
+ * returns at once, and the whole burst ends well inside a second. */
+static test_result_t test_ipc_send_deadline_refused_connect(void) {
+    /* Hold the port without listening, so the burst's own listener cannot
+     * claim it between selection and connect.  The hold is released before
+     * the connect: a SYN to a port bound but not listening is refused on
+     * Linux, but macOS (BSD) drops it, so the connect would run to its
+     * timeout instead of being refused. */
+    int reserved = socket(AF_INET, SOCK_STREAM, 0);
+    TEST_ASSERT(reserved >= 0, "create a reservation socket");
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    uint16_t dead = bind(reserved, (struct sockaddr*)&addr, sizeof addr) == 0
+                    ? ray_test_listen_port(reserved) : 0;
+    if (!dead) ray_sock_close(reserved);
+    TEST_ASSERT(dead != 0, "reserve a loopback port");
+    burst_reserved = reserved;
+    burst_out_t o;
+    int64_t t0 = ray_time_now_ms();
+    burst_run(&o, 2, 100, 1000, dead, burst_start_release);
+    int64_t took = ray_time_now_ms() - t0;
+    /* Still held only when burst_run stopped before starting the peer. */
+    if (burst_reserved >= 0) ray_sock_close((ray_sock_t)burst_reserved);
+    burst_reserved = -1;
+    TEST_ASSERT(o.setup && o.started, "frames built, listening, and the peer started");
+    TEST_ASSERT_FMT(o.h < 0, "the connect to the reserved port succeeded (handle %lld)",
+                    (long long)o.h);
+    TEST_ASSERT_FMT(o.joined_in >= 0 && o.joined_in < 1000,
+                    "the join waited %lld ms: the peer was not told the client is not coming",
+                    (long long)o.joined_in);
+    TEST_ASSERT_FMT(took >= 0 && took < 1500, "the refused burst took %lld ms", (long long)took);
+    PASS();
+}
+
+/* Negative control: the peer thread cannot start.  Nothing may be joined
+ * (the thread does not exist), nothing may connect, and the peer's state is
+ * released, all promptly. */
+static ray_err_t burst_start_refuses(ray_thread_t* t, ray_thread_fn fn, void* arg) {
+    (void)t; (void)fn; (void)arg;
+    return RAY_ERR_OOM;
+}
+
+static test_result_t test_ipc_send_deadline_thread_start_fails(void) {
+    burst_out_t o;
+    int64_t t0 = ray_time_now_ms();
+    burst_run(&o, 2, 100, 1000, 0, burst_start_refuses);
+    int64_t took = ray_time_now_ms() - t0;
+    TEST_ASSERT(o.setup, "frames built and listening");
+    TEST_ASSERT(!o.started, "a peer thread that did not start is not reported as started");
+    TEST_ASSERT(o.h < 0, "no client connects to a peer that never started");
+    TEST_ASSERT_FMT(took < 1000, "the failed start took %lld ms", (long long)took);
     PASS();
 }
 
 /* The deadline covers the write too: a peer that never reads fills the
- * socket buffers, and the send must not block past its deadline there. */
-static test_result_t test_ipc_send_deadline_covers_write(void) {
+ * socket buffers, and the send must not block past its deadline there.
+ * Results are captured, the peer is joined, and only then asserted on.
+ *
+ * fail_alloc (DEBUG only) makes the 64 MB allocation fail.  ray_vec_new then
+ * returns an owned error object: it is released once with ray_error_free,
+ * a payload once with ray_release, and the heap is back where it was. */
+static test_result_t send_deadline_covers_write(bool fail_alloc) {
     silent_peer_t peer;
     TEST_ASSERT_EQ_I(silent_peer_start(&peer, false), 0);
 
     int64_t h = ray_ipc_connect("127.0.0.1", peer.port, NULL, NULL, 2000);
-    TEST_ASSERT((h) >= (0), "connect");
+    uint64_t serial = h >= 0 ? ray_ipc_handle_serial(h) : 0;
+    bool built = false, first_err = false, later_err = false, closed = false;
+    ray_err_t code = RAY_OK, alloc_code = RAY_OK;
+    int64_t took = -1;
 
     /* 64 MB: far past loopback socket buffering. */
     int64_t n = 8 * 1024 * 1024;
-    ray_t* big = ray_vec_new(RAY_I64, n);
-    TEST_ASSERT_NOT_NULL(big);
-    big->len = n;
-    memset(ray_data(big), 0x5a, (size_t)n * sizeof(int64_t));
+    ray_mem_stats_t ms;
+    ray_mem_stats(&ms);
+    size_t heap_before = ms.bytes_allocated;
+#ifdef DEBUG
+    if (fail_alloc) ray_alloc_fail_set_for_test(1, 1);   /* the next one: the payload's */
+#endif
+    ray_t* big = h >= 0 ? ray_vec_new(RAY_I64, n) : NULL;
+#ifdef DEBUG
+    if (fail_alloc) ray_alloc_fail_set_for_test(0, 0);
+#endif
+    if (big && RAY_IS_ERR(big)) {
+        alloc_code = ray_err_from_obj(big);
+    } else if (big) {
+        built = true;
+        big->len = n;
+        memset(ray_data(big), 0x5a, (size_t)n * sizeof(int64_t));
 
-    int64_t t0 = ray_time_now_ms();
-    ray_t* r = ray_ipc_send_timeout(h, big, 300);
-    int64_t took = ray_time_now_ms() - t0;
-    atomic_store_explicit(&peer.gave_up, 1, memory_order_release);
-    ray_release(big);
-    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
-    TEST_ASSERT_EQ_I(ray_err_from_obj(r), RAY_ERR_IO);
-    ray_error_free(r);
+        int64_t t0 = ray_time_now_ms();
+        ray_t* r = ray_ipc_send_timeout(h, big, 300);
+        took = ray_time_now_ms() - t0;
+        atomic_store_explicit(&peer.gave_up, 1, memory_order_release);
+        first_err = r && RAY_IS_ERR(r);
+        if (first_err) { code = ray_err_from_obj(r); ray_error_free(r); }
+        else if (r) ray_release(r);
+        /* Closed by the expiry itself: looked at before the next send,
+         * whose own failure could close it too. */
+        closed = ray_ipc_handle_serial(h) != serial;
+
+        ray_t* msg = ray_i64(1);
+        r = ray_ipc_send(h, msg);                /* handle closed */
+        later_err = r && RAY_IS_ERR(r);
+        if (later_err) ray_error_free(r); else if (r) ray_release(r);
+        ray_release(msg);
+    }
+    /* Owned exactly once: an error object by ray_error_free (a no-op on the
+     * OOM sentinel), a payload by ray_release. */
+    if (big) { if (RAY_IS_ERR(big)) ray_error_free(big); else ray_release(big); }
+    ray_mem_stats(&ms);
+    size_t heap_after = ms.bytes_allocated;
+
+    silent_peer_stop(&peer, h, serial);
+    int saw_eof = atomic_load_explicit(&peer.saw_eof, memory_order_acquire);
+
+    TEST_ASSERT((h) >= (0), "connect");
+    if (fail_alloc) {
+        TEST_ASSERT_EQ_I(alloc_code, RAY_ERR_OOM);
+        TEST_ASSERT_FMT(heap_after == heap_before, "error object leaked: heap %zu, then %zu",
+                        heap_before, heap_after);
+        TEST_ASSERT_EQ_I(saw_eof, 1);
+        PASS();
+    }
+    TEST_ASSERT(built, "allocate the 64 MB payload");
+    TEST_ASSERT_TRUE(first_err);
+    TEST_ASSERT_EQ_I(code, RAY_ERR_IO);
     TEST_ASSERT(took >= 300 && took < 1400, "write gave up on its deadline");
-
-    ray_t* msg = ray_i64(1);
-    r = ray_ipc_send(h, msg);                    /* handle closed */
-    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
-    ray_error_free(r);
-    ray_release(msg);
-
-    silent_peer_stop(&peer);
-    TEST_ASSERT_EQ_I(atomic_load_explicit(&peer.saw_eof, memory_order_acquire), 1);
+    TEST_ASSERT(closed, "the write timeout closed the connection");
+    TEST_ASSERT_TRUE(later_err);
+    TEST_ASSERT_EQ_I(saw_eof, 1);
     PASS();
 }
+
+static test_result_t test_ipc_send_deadline_covers_write(void) {
+    return send_deadline_covers_write(false);
+}
+
+#ifdef DEBUG
+/* covers_write with its 64 MB allocation failing: the negative path. */
+static test_result_t test_ipc_send_deadline_covers_write_alloc_fail(void) {
+    return send_deadline_covers_write(true);
+}
+#endif
 
 /* A peer that completes the handshake and records the bytes it is sent until
  * the client closes, so a test can read the client's frame as it left. */
@@ -3784,6 +4429,189 @@ static test_result_t test_ipc_error_list_own_messages(void) {
     TEST_ASSERT_FALSE(compressed);
     TEST_ASSERT_FMT(bad == -1, "error record %d of the IPC frame is not its own", bad);
     PASS();
+}
+
+/* A peer that answers the client's sync request with a fixed byte script:
+ * it reads the whole SYNC frame, then writes `out` (frames built by the
+ * test thread) in ONE send, and drains until the client closes.  One small
+ * send on loopback lands in the client's receive queue at once, so the
+ * order of the frames, and that all of them are there when the client
+ * first reads, depends on no timing.  SO_RCVTIMEO bounds every read. */
+typedef struct {
+    ray_sock_t   lfd;
+    uint16_t     port;
+    uint8_t      out[512];
+    size_t       out_len;
+    _Atomic int  got_sync;  /* the request it read was a SYNC frame */
+    _Atomic int  sent;      /* the script went out whole */
+    _Atomic int  saw_eof;
+    ray_thread_t tid;
+} script_peer_t;
+
+static void script_peer_thread(void* arg) {
+    script_peer_t* p = (script_peer_t*)arg;
+    ray_sock_t c = test_peer_accept(p->lfd);
+    if (c == RAY_INVALID_SOCK) return;
+    ray_sock_set_blocking(c);
+    struct timeval tv = { 5, 0 };
+    setsockopt((int)c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint8_t hs[2];
+    ray_ipc_header_t h;
+    uint8_t req[4096];
+    if (recv((int)c, hs, 2, MSG_WAITALL) == 2) {
+        uint8_t resp[2] = { RAY_SERDE_WIRE_VERSION, 0x00 };
+        send((int)c, resp, 2, 0);
+        if (recv((int)c, &h, sizeof h, MSG_WAITALL) == (ssize_t)sizeof h &&
+            h.size > 0 && h.size <= (int64_t)sizeof req &&
+            recv((int)c, req, (size_t)h.size, MSG_WAITALL) == (ssize_t)h.size) {
+            atomic_store_explicit(&p->got_sync, h.msgtype == RAY_IPC_MSG_SYNC, memory_order_release);
+            if (send((int)c, p->out, p->out_len, 0) == (ssize_t)p->out_len)
+                atomic_store_explicit(&p->sent, 1, memory_order_release);
+            for (;;) {
+                ssize_t n = recv((int)c, req, sizeof req, 0);
+                if (n == 0 || (n < 0 && errno == ECONNRESET)) {
+                    atomic_store_explicit(&p->saw_eof, 1, memory_order_release);
+                    break;
+                }
+                if (n < 0) break;
+            }
+        }
+    }
+    ray_sock_close(c);
+}
+
+/* Append one uncompressed frame of `obj` to the script; 0 on success. */
+static int script_peer_add(script_peer_t* p, uint8_t msgtype, ray_t* obj) {
+    int64_t n = ray_serde_size(obj);
+    if (n <= 0 || p->out_len + sizeof(ray_ipc_header_t) + (size_t)n > sizeof p->out) return -1;
+    ray_ipc_header_t hdr = {
+        .prefix  = RAY_SERDE_PREFIX,
+        .version = RAY_SERDE_WIRE_VERSION,
+        .flags   = 0,
+        .endian  = RAY_SERDE_ENDIAN,
+        .msgtype = msgtype,
+        .size    = n,
+    };
+    memcpy(p->out + p->out_len, &hdr, sizeof hdr);
+    if (ray_ser_raw(p->out + p->out_len + sizeof hdr, obj) != n) return -1;
+    p->out_len += sizeof hdr + (size_t)n;
+    return 0;
+}
+
+/* The peer answers a sync send with timeout 200 ms by first posting the
+ * client a message whose evaluation takes 1000 ms, then (with `reply`) the
+ * reply 42.  The client evaluates the post while it waits (nothing preempts
+ * it), so the deadline passes inside that evaluation.
+ *
+ * reply: the reply is behind the post, already read, and wins over the
+ * deadline (#2334): it is returned, not the io error of a silent peer
+ * (ipc/send_deadline/expires), and the connection stays open.
+ *
+ * !reply: nothing follows the post, so once its evaluation ends the expired
+ * deadline is an io error, the connection is closed and on.close fires once,
+ * as for a silent peer; the send still waited out the post. */
+static test_result_t send_deadline_long_dispatch(bool reply) {
+    script_peer_t* peer = (script_peer_t*)calloc(1, sizeof(script_peer_t));
+    TEST_ASSERT_NOT_NULL(peer);
+    const char* post = "(do (.time.sleep 1000) (set _dl_post_ran 1))";
+    ray_t* pmsg = ray_str(post, strlen(post));
+    ray_t* ans  = ray_i64(42);
+    int built = script_peer_add(peer, RAY_IPC_MSG_ASYNC, pmsg) == 0 &&
+                (!reply || script_peer_add(peer, RAY_IPC_MSG_RESP, ans) == 0);
+    ray_release(pmsg);
+    ray_release(ans);
+    if (!built) { free(peer); FAIL("script frames"); }
+    peer->lfd = ray_sock_listen(0);
+    if (peer->lfd == RAY_INVALID_SOCK) { free(peer); FAIL("listen"); }
+    peer->port = ray_test_listen_port(peer->lfd);
+    /* Checked before any hook is installed or any join: without the peer
+     * thread there is nothing to join, and nothing to wake either. */
+    if (ray_thread_create(&peer->tid, script_peer_thread, peer) != RAY_OK) {
+        ray_sock_close(peer->lfd);
+        free(peer);
+        FAIL("peer thread");
+    }
+
+    ray_t* r = ray_eval_str(
+        "(do (set _dl_post_ran 0) (set _dl_fired 0)"
+        "    (set .ipc.on.close (fn [x] (set _dl_fired (+ _dl_fired 1)))) null)");
+    bool hooked = r && !RAY_IS_ERR(r);
+    if (r) ray_release(r);
+
+    int64_t h = ray_ipc_connect("127.0.0.1", peer->port, NULL, NULL, 2000);
+    int64_t took = -1, ran = -1, fired_open = -1, fired_closed = -1;
+    ray_t* res = NULL;
+    if (h >= 0) {
+        ray_t* msg = ray_str("(f 1)", 5);
+        int64_t t0 = ray_time_now_ms();
+        res = ray_ipc_send_timeout(h, msg, 200);
+        took = ray_time_now_ms() - t0;
+        ray_release(msg);
+        r = ray_eval_str("_dl_post_ran");
+        if (r && !RAY_IS_ERR(r)) ran = r->i64;
+        if (r) ray_release(r);
+        r = ray_eval_str("_dl_fired");          /* a reply does not close it */
+        if (r && !RAY_IS_ERR(r)) fired_open = r->i64;
+        if (r) ray_release(r);
+        if (reply) ray_ipc_close(h);            /* an expiry already did */
+        r = ray_eval_str("_dl_fired");
+        if (r && !RAY_IS_ERR(r)) fired_closed = r->i64;
+        if (r) ray_release(r);
+    } else {
+        /* unblock the peer's accept so the join below returns */
+        ray_sock_t s = ray_sock_connect("127.0.0.1", peer->port, 2000);
+        if (s != RAY_INVALID_SOCK) ray_sock_close(s);
+    }
+    r = ray_eval_str("(set .ipc.on.close null)");
+    if (r) ray_release(r);
+    ray_thread_join(peer->tid);
+    ray_sock_close(peer->lfd);
+    int got_sync = atomic_load_explicit(&peer->got_sync, memory_order_acquire);
+    int sent     = atomic_load_explicit(&peer->sent, memory_order_acquire);
+    int saw_eof  = atomic_load_explicit(&peer->saw_eof, memory_order_acquire);
+    free(peer);
+
+    bool is_err = res && RAY_IS_ERR(res);
+    ray_err_t code = is_err ? ray_err_from_obj(res) : RAY_OK;
+    int8_t type = res && !is_err ? res->type : 0;
+    int64_t val = type == -RAY_I64 ? res->i64 : -1;
+    if (res) { if (is_err) ray_error_free(res); else ray_release(res); }
+
+    TEST_ASSERT(hooked, "install hook");
+    TEST_ASSERT((h) >= (0), "connect");
+    TEST_ASSERT(got_sync && sent, "the peer read a SYNC request and wrote its script");
+    if (!reply) {
+        TEST_ASSERT_FMT(is_err, "no reply was sent, yet the send returned type %d", (int)type);
+        TEST_ASSERT_EQ_I(code, RAY_ERR_IO);
+        TEST_ASSERT_EQ_I(ran, 1);
+        TEST_ASSERT_FMT(took >= 1000 && took < 3000,
+                        "returned after %lld ms, not when the post's evaluation ended",
+                        (long long)took);
+        TEST_ASSERT_EQ_I(fired_open, 1);        /* closed by the expiry */
+        TEST_ASSERT_EQ_I(fired_closed, 1);
+        TEST_ASSERT_EQ_I(saw_eof, 1);           /* our end really closed */
+        PASS();
+    }
+    TEST_ASSERT_FMT(!is_err, "reply lost to the deadline: error %d after %lld ms",
+                    (int)code, (long long)took);
+    TEST_ASSERT_EQ_I(type, -RAY_I64);
+    TEST_ASSERT_EQ_I(val, 42);
+    /* the post ran, and ran past the 200 ms deadline before the reply */
+    TEST_ASSERT_EQ_I(ran, 1);
+    TEST_ASSERT_FMT(took >= 1000, "returned after %lld ms, before the post's evaluation ended",
+                    (long long)took);
+    TEST_ASSERT_EQ_I(fired_open, 0);
+    TEST_ASSERT_EQ_I(fired_closed, 1);
+    TEST_ASSERT_EQ_I(saw_eof, 1);
+    PASS();
+}
+
+static test_result_t test_ipc_send_deadline_reply_after_long_dispatch(void) {
+    return send_deadline_long_dispatch(true);
+}
+
+static test_result_t test_ipc_send_deadline_expires_during_dispatch(void) {
+    return send_deadline_long_dispatch(false);
 }
 #endif
 
@@ -6589,16 +7417,18 @@ static test_result_t close_in_hook_client(uint16_t port) {
     ray_ipc_close(a);
     TEST_ASSERT_EQ_I(HK_EVAL("C"), 2);
     TEST_ASSERT_TRUE(hk_closed(a) && hk_closed(b));
-    /* while the hook runs the handle still sends, posts and answers (.ipc.handle h),
-     * on the transport the connection has moved to as on TCP */
+    /* while the hook runs the handle still sends with a time limit, posts and
+     * answers (.ipc.handle h), on the transport the connection has moved to as
+     * on TCP; a send without a limit is refused with io, nothing written (#3000) */
     for (int tcp = 0; tcp < 2; tcp++) {
     ray_ipc_xport_policy_set(tcp ? RAY_IPC_XPORT_TCP : RAY_IPC_XPORT_AUTO);
     TEST_ASSERT_EQ_I(HK_EVAL("(do (set C 0) (set .ipc.on.close (fn [h] (.ipc.close h) (.ipc.post h \"(set P 5)\")"
-                             " (set C (+ (at (.ipc.handle h) 'handle) (* 100 (.ipc.send h \"P\")))))) 1)"), 1);
+                             " (set E (try (.ipc.send h \"(set P 9)\") (fn [e] (if (== (at e 'code) 'io) 7 8))))"
+                             " (set C (+ (* 10000 E) (+ (at (.ipc.handle h) 'handle) (* 100 (.ipc.send h \"P\" 5000))))))) 1)"), 1);
     a = connect_retry(port);
     TEST_ASSERT_EQ_I(HK_SEND(a, "(set P 0)"), 0);
     ray_ipc_close(a);
-    TEST_ASSERT_EQ_I(HK_EVAL("C"), 500 + a);
+    TEST_ASSERT_EQ_I(HK_EVAL("C"), 70000 + 500 + a);
     }
     /* on a handle closed here, a message larger than the peer's buffers waits for it */
     for (int tcp = 0; tcp < 2; tcp++) {
@@ -6827,6 +7657,130 @@ static test_result_t send_in_hook(uint16_t port) {
         TEST_ASSERT_EQ_I(HK_EVAL("C"), 1);
         TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
     }
+    PASS();
+}
+
+/* A peer that completes the handshake, then reads every byte and answers
+ * none, for 3 s at most (or hangs up at once with `hangup`). */
+typedef struct { ray_sock_t ls; int hangup; int64_t got; pthread_t tid; } mute_peer_t;
+static void* mute_peer_fn(void* arg) {
+    mute_peer_t* s = (mute_peer_t*)arg;
+    ray_sock_t c = ray_sock_accept(s->ls);
+    if (c == RAY_INVALID_SOCK) return NULL;
+    uint8_t hello[2] = { RAY_SERDE_WIRE_VERSION, 0 }, buf[4096];
+    if (ray_sock_recv(c, buf, 2) != 2 ||
+        ray_sock_send(c, hello, 2) != 2 || s->hangup) {
+        ray_sock_close(c);
+        return NULL;
+    }
+    int64_t end = ray_time_now_ms() + 3000, left;
+    while ((left = end - ray_time_now_ms()) > 0) {
+        struct pollfd pf = { .fd = (int)c, .events = POLLIN };
+        if (poll(&pf, 1, (int)left) <= 0) continue;
+        int64_t n = ray_sock_recv(c, buf, sizeof buf);
+        if (n <= 0) break;   /* closed by the client */
+        s->got += n;
+    }
+    ray_sock_close(c);
+    return NULL;
+}
+
+/* A close hook that sends without a time limit while this side closes the
+ * connection (#3000), the peer silent: the send is refused with io at once
+ * and nothing written, for .ipc.close and as the poll is destroyed.  One
+ * with a limit is still sent and waits up to it; a peer that hung up still
+ * gives `connection closed`; a hook that does not send closes at once. */
+static test_result_t send_in_hook_silent_peer(void) {
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
+    static const char* hooks[] = {
+        "(.ipc.send h \"1\")", "(.ipc.send h \"1\")", "(.ipc.send h \"1\" 200)", "(.ipc.send h \"1\")", "1",
+    };
+    static const char* want[] = {
+        "connection closing", "connection closing", "ipc send timed out after 200 ms; connection closed",
+        "connection closed", "sent",
+    };
+    for (int k = 0; k < 5; k++) {
+        /* 0: .ipc.close; 1: the poll destroyed; 2: .ipc.close, with a
+         * limit; 3: the peer hung up; 4: the hook does not send */
+        mute_peer_t s = { .ls = ray_sock_listen(0), .hangup = k == 3 };
+        TEST_ASSERT_TRUE(s.ls != RAY_INVALID_SOCK);
+        pthread_create(&s.tid, NULL, mute_peer_fn, &s);
+        int64_t h = ray_ipc_connect("127.0.0.1", get_listen_port(s.ls), NULL, NULL, 1000);
+        TEST_ASSERT_TRUE(h >= 0);
+        char src[512];
+        snprintf(src, sizeof src, "(do (set C 0) (set R \"\") (set .ipc.on.close (fn [h] (set C (+ C 1))"
+                 " (set R (try (do %s \"sent\") (fn [e] (at e 'msg)))))) 1)", hooks[k]);
+        TEST_ASSERT_EQ_I(HK_EVAL(src), 1);
+        ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
+        int64_t t0 = ray_time_now_ms();
+        if (k == 1) {
+            ray_poll_destroy(p);
+            ray_runtime_set_poll(ray_poll_create());
+        } else if (k == 3) {
+            for (int i = 0; i < 300 && HK_EVAL("C") == 0; i++) ray_poll_run_for(p, 10);
+        } else {
+            ray_ipc_close(h);
+        }
+        int64_t took = ray_time_now_ms() - t0;
+        pthread_join(s.tid, NULL);
+        ray_sock_close(s.ls);
+        TEST_ASSERT_FMT(took < (k == 2 ? 1500 : k == 3 ? 3000 : 1000), "case %d: the close took %lld ms",
+                        k, (long long)took);
+        TEST_ASSERT_EQ_I(HK_EVAL("C"), 1);
+        ray_t* r = ray_eval_str("R");
+        bool same = r && r->type == -RAY_STR && ray_str_len(r) == strlen(want[k]) &&
+                    memcmp(ray_str_ptr(r), want[k], strlen(want[k])) == 0;
+        if (!same) fprintf(stderr, "case %d: R = %.*s\n", k, r && r->type == -RAY_STR ? (int)ray_str_len(r) : 0,
+                           r && r->type == -RAY_STR ? ray_str_ptr(r) : "");
+        drop(r);
+        TEST_ASSERT_FMT(same, "case %d: the hook's send gave another result", k);
+        /* nothing on the wire but the handshake, unless the send had a limit */
+        TEST_ASSERT_FMT(k == 2 ? s.got > 0 : s.got == 0, "case %d: the peer read %lld bytes", k, (long long)s.got);
+        TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+    }
+    /* As the poll is destroyed, a close hook sends on another connection the
+     * teardown has not reached yet: without a limit it is refused too, with a
+     * limit it is sent and waits up to it.  Each hook sends on the other
+     * handle; the first finds it still open, the second finds it gone. */
+    for (int timed = 0; timed < 2; timed++) {
+        mute_peer_t s1 = { .ls = ray_sock_listen(0) }, s2 = { .ls = ray_sock_listen(0) };
+        TEST_ASSERT_TRUE(s1.ls != RAY_INVALID_SOCK && s2.ls != RAY_INVALID_SOCK);
+        pthread_create(&s1.tid, NULL, mute_peer_fn, &s1);
+        pthread_create(&s2.tid, NULL, mute_peer_fn, &s2);
+        int64_t h1 = ray_ipc_connect("127.0.0.1", get_listen_port(s1.ls), NULL, NULL, 1000);
+        int64_t h2 = ray_ipc_connect("127.0.0.1", get_listen_port(s2.ls), NULL, NULL, 1000);
+        TEST_ASSERT_TRUE(h1 >= 0 && h2 >= 0);
+        char src[512];
+        snprintf(src, sizeof src, "(do (set C 0) (set R \"\") (set H1 %lld) (set H2 %lld)"
+                 " (set .ipc.on.close (fn [h] (set C (+ C 1)) (if (== R \"\") (set R (try (do (.ipc.send"
+                 " (if (== h H1) H2 H1) \"1\"%s) \"sent\") (fn [e] (at e 'msg))))))) 1)",
+                 (long long)h1, (long long)h2, timed ? " 200" : "");
+        TEST_ASSERT_EQ_I(HK_EVAL(src), 1);
+        int64_t t0 = ray_time_now_ms();
+        ray_poll_destroy((ray_poll_t*)ray_runtime_get_poll());
+        ray_runtime_set_poll(ray_poll_create());
+        int64_t took = ray_time_now_ms() - t0;
+        pthread_join(s1.tid, NULL);
+        pthread_join(s2.tid, NULL);
+        ray_sock_close(s1.ls);
+        ray_sock_close(s2.ls);
+        TEST_ASSERT_FMT(took < (timed ? 1500 : 1000), "other handle, timed %d: the teardown took %lld ms",
+                        timed, (long long)took);
+        TEST_ASSERT_EQ_I(HK_EVAL("C"), 2);
+        const char* w = timed ? "ipc send timed out after 200 ms; connection closed" : "connection closing";
+        ray_t* r = ray_eval_str("R");
+        bool same = r && r->type == -RAY_STR && ray_str_len(r) == strlen(w) &&
+                    memcmp(ray_str_ptr(r), w, strlen(w)) == 0;
+        if (!same) fprintf(stderr, "other handle, timed %d: R = %.*s\n", timed,
+                           r && r->type == -RAY_STR ? (int)ray_str_len(r) : 0,
+                           r && r->type == -RAY_STR ? ray_str_ptr(r) : "");
+        drop(r);
+        TEST_ASSERT_FMT(same, "other handle, timed %d: the hook's send gave another result", timed);
+        TEST_ASSERT_FMT(timed ? s1.got + s2.got > 0 : s1.got + s2.got == 0,
+                        "other handle, timed %d: the peers read %lld bytes", timed, (long long)(s1.got + s2.got));
+        TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] 0)) 1)"), 1);
+    }
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_AUTO);
     PASS();
 }
 
@@ -7108,6 +8062,7 @@ static test_result_t test_ipc_callbacks_close_open(void) {
         if (r.status == TEST_PASS) r = kept_handles(port, peer);
         if (r.status == TEST_PASS) r = send_after_expiry(port);
         if (r.status == TEST_PASS) r = send_in_hook(port);
+        if (r.status == TEST_PASS) r = send_in_hook_silent_peer();
         if (r.status == TEST_PASS) r = serve_rx_replaced();
         if (r.status == TEST_PASS) r = close_on_rings(port);
         if (r.status == TEST_PASS) r = reopen_at_destroy(port);
@@ -7969,6 +8924,17 @@ const test_entry_t ipc_entries[] = {
 #ifndef RAY_OS_WINDOWS
     { "ipc/send_deadline/expires",         test_ipc_send_deadline_expires,          ipc_setup, ipc_teardown },
     { "ipc/send_deadline/covers_write",    test_ipc_send_deadline_covers_write,     ipc_setup, ipc_teardown },
+    { "ipc/send_deadline/dispatch_crosses", test_ipc_send_deadline_dispatch_crosses, ipc_setup, ipc_teardown },
+    { "ipc/send_deadline/dispatch_within", test_ipc_send_deadline_dispatch_within,  ipc_setup, ipc_teardown },
+    { "ipc/send_deadline/accept_bounded",  test_ipc_send_deadline_accept_bounded,   ipc_setup, ipc_teardown },
+    { "ipc/send_deadline/accept_race",     test_ipc_send_deadline_accept_race,      ipc_setup, ipc_teardown },
+    { "ipc/send_deadline/refused_connect", test_ipc_send_deadline_refused_connect,  ipc_setup, ipc_teardown },
+    { "ipc/send_deadline/thread_start_fails", test_ipc_send_deadline_thread_start_fails, ipc_setup, ipc_teardown },
+#ifdef DEBUG
+    { "ipc/send_deadline/covers_write_alloc_fail", test_ipc_send_deadline_covers_write_alloc_fail, ipc_setup, ipc_teardown },
+#endif
+    { "ipc/send_deadline/reply_after_long_dispatch", test_ipc_send_deadline_reply_after_long_dispatch, ipc_setup, ipc_teardown },
+    { "ipc/send_deadline/expires_during_dispatch",   test_ipc_send_deadline_expires_during_dispatch,   ipc_setup, ipc_teardown },
     { "ipc/error_list_own_messages",       test_ipc_error_list_own_messages,        ipc_setup, ipc_teardown },
 #endif
     { "ipc/send_deadline/met",             test_ipc_send_deadline_met,              ipc_setup, ipc_teardown },

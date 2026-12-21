@@ -907,6 +907,248 @@ static test_result_t test_jp_sym_domains_restart(void) {
     PASS();
 }
 
+/* Two symfiles reopened from disk, their reverse indexes not built (two
+ * string columns of one table, each with its own symbol file), joined.
+ * Both sides small against the vocabularies: both are re-expressed as
+ * runtime ids, interning the strings the rows name and nothing else, and
+ * neither file gets its index (which reads the whole file).  Then with
+ * one side's index built by a find: the other side is translated into
+ * it, and the side without one stays without.  Every result equals the
+ * same join over runtime tables of the same strings, row for row. */
+#define JRT_NV 20000     /* each vocabulary: past RAY_SYM_LUT_SMALL, and past 2 x JRC_N */
+#define JRC_N  4100      /* rows past JOIN_SYM_RT_ROWS (RAY_SYM_LUT_SMALL) with 30 more */
+static int64_t jrt_pos[JRT_NV];
+/* d4 holds jrt0..jrt19999 at 1..20000; d5 jrt3000..jrt22999 */
+static int64_t jrt_at(int dom5, int64_t s) { return s < 0 ? 0 : dom5 ? s - 2999 : s + 1; }
+static ray_sym_domain_t* jrt_make(const char* path, int64_t lo) {
+    ray_sym_domain_t* d = ray_sym_domain_open_or_create(path);
+    if (!d) return NULL;
+    char buf[32];
+    for (int64_t i = 0; i < JRT_NV; i++) {
+        int n = snprintf(buf, sizeof buf, "jrt%lld", (long long)(lo + i));
+        if (ray_sym_domain_intern(d, buf, (size_t)n) != i + 1) { ray_sym_domain_release(d); return NULL; }
+    }
+    if (ray_sym_domain_flush(d, true) != RAY_OK) { ray_sym_domain_release(d); return NULL; }
+    ray_sym_domain_release(d);
+    return ray_sym_domain_open(path);   /* afresh: no reverse index */
+}
+/* `name` bound to [k val] over dom (rows' strings jrt<str[r]>, -1 the
+ * null), and `oname` to the same over the runtime table. */
+static bool jrt_bind(const char* name, const char* oname, ray_sym_domain_t* dom, int dom5,
+                     const int64_t* str, int64_t n, const char* val) {
+    for (int64_t r = 0; r < n; r++) jrt_pos[r] = jrt_at(dom5, str[r]);
+    jp_bind(name, jsd_table(dom, jrt_pos, n, val));
+    if (!oname) return true;
+    static char src[4096];
+    int o = snprintf(src, sizeof src, "(set %s (table [k %s] (list (as 'SYM [", oname, val);
+    for (int64_t r = 0; r < n; r++) {
+        if (str[r] < 0) o += snprintf(src + o, sizeof src - (size_t)o, " \"\"");
+        else o += snprintf(src + o, sizeof src - (size_t)o, " \"jrt%lld\"", (long long)str[r]);
+    }
+    snprintf(src + o, sizeof src - (size_t)o, "]) (til %lld))))", (long long)n);
+    ray_t* e = ray_eval_str(src);
+    bool ok = e && !RAY_IS_ERR(e);
+    if (e) ray_release(e);
+    return ok;
+}
+static test_result_t jrt_same(const char* q, const char* oq, int64_t rows) {
+    ray_t* a = ray_eval_str(q);
+    ray_t* b = ray_eval_str(oq);
+    test_result_t r = jp_tables_equal(a, b);
+    if (r.status == TEST_PASS && ray_table_nrows(a) != rows) {
+        snprintf(ray_test_fail_buf, sizeof ray_test_fail_buf, "%s: %lld rows, want %lld", q,
+                 (long long)ray_table_nrows(a), (long long)rows);
+        r = (test_result_t){ TEST_FAIL, ray_test_fail_buf };
+    }
+    if (a) ray_release(a);
+    if (b) ray_release(b);
+    return r;
+}
+static test_result_t test_jp_sym_domains_runtime(void) {
+    ray_sym_domain_t* d4 = jrt_make(ray_test_tmp(JP_TMP "/d4.sym"), 0);
+    ray_sym_domain_t* d5 = jrt_make(ray_test_tmp(JP_TMP "/d5.sym"), 3000);
+    TEST_ASSERT(d4 && d5 && d4 != d5, "two symfiles reopened");
+    TEST_ASSERT(!ray_sym_domain_find_ready(d4) && !ray_sym_domain_find_ready(d5), "no index yet");
+    TEST_ASSERT_EQ_I(ray_sym_find("jrt3000", 7), -1);
+    /* L: jrt2985..jrt3009, then jrt2985..jrt2988 again and the null;
+     * R: jrt3000..jrt3019, then jrt3000..jrt3008 again and the null:
+     * 35 distinct strings, none in the runtime table */
+    int64_t ls[30], rs[30], r2[40];
+    for (int64_t j = 0; j < 30; j++) {
+        ls[j] = j == 29 ? -1 : 2985 + j % 25;
+        rs[j] = j == 29 ? -1 : 3000 + j % 20;
+    }
+    for (int64_t j = 0; j < 40; j++) r2[j] = 3000 + j;
+    TEST_ASSERT(jrt_bind("JL", NULL, d4, 0, ls, 30, "u"), "JL");
+    TEST_ASSERT(jrt_bind("JR", NULL, d5, 1, rs, 30, "v"), "JR");
+    TEST_ASSERT(jrt_bind("JR2", NULL, d5, 1, r2, 40, "w"), "JR2");
+    uint32_t c0 = ray_sym_count();
+    uint64_t finds0 = ray_join_test_sym_finds();
+    int64_t rows = 0;
+    /* jrt3000..3008 twice in R, jrt3009 once, null == null */
+    ray_t* t = jsd_eval_rows("(inner-join [k] JL JR)", &rows);
+    TEST_ASSERT_EQ_I(rows, 9 * 2 + 1 + 1);
+    ray_t* xk = ray_table_col(t, ray_sym_intern("k", 1));
+    TEST_ASSERT(xk && ray_sym_vec_domain(xk) == d4, "result keys are the left cells, in d4");
+    ray_release(t);
+    t = jsd_eval_rows("(left-join [k] JL JR)", &rows);
+    TEST_ASSERT_EQ_I(rows, 20 + 19);
+    ray_release(t);
+    TEST_ASSERT_EQ_I(ray_sym_count(), c0 + 35);    /* the rows' strings only */
+    TEST_ASSERT_EQ_I(ray_join_test_sym_finds() - finds0, 0);
+    TEST_ASSERT(!ray_sym_domain_find_ready(d4) && !ray_sym_domain_find_ready(d5),
+                "neither symfile indexed");
+    TEST_ASSERT_EQ_I(ray_sym_find("jrt2984", 7), -1);
+    TEST_ASSERT_EQ_I(ray_sym_find("jrt3020", 7), -1);
+    /* the same rows as the runtime tables' join (the oracle's strings now
+     * interned, the same path again: still no index) */
+    TEST_ASSERT(jrt_bind("JL", "OL", d4, 0, ls, 30, "u"), "OL");
+    TEST_ASSERT(jrt_bind("JR", "OR", d5, 1, rs, 30, "v"), "OR");
+    test_result_t r = jrt_same("(inner-join [k] JL JR)", "(inner-join [k] OL OR)", 20);
+    if (r.status == TEST_PASS) r = jrt_same("(left-join [k] JL JR)", "(left-join [k] OL OR)", 39);
+    if (r.status != TEST_PASS) return r;
+    TEST_ASSERT(!ray_sym_domain_find_ready(d4) && !ray_sym_domain_find_ready(d5),
+                "neither symfile indexed");
+
+    /* More rows than the runtime table takes for a join (JOIN_SYM_RT_ROWS,
+     * both sides together): JC, R's 30 rows over d5, against JB, 4100 rows
+     * over d4 (jrt3000..jrt7099), neither indexed.  By the costs alone
+     * both would go into the runtime table (4130 x 2 < 30 x 2 + 20001);
+     * over the cap JC is translated into d4 instead, its 20 distinct ids
+     * found once, building d4's index, and nothing is interned.  JC's
+     * 29 non-null rows match one JB row each. */
+    static int64_t jb[JRC_N];
+    for (int64_t j = 0; j < JRC_N; j++) jb[j] = 3000 + j;
+    TEST_ASSERT(jrt_bind("JC", NULL, d5, 1, rs, 30, "v"), "JC");
+    TEST_ASSERT(jrt_bind("JB", NULL, d4, 0, jb, JRC_N, "y"), "JB");
+    uint32_t cc = ray_sym_count();
+    finds0 = ray_join_test_sym_finds();
+    t = jsd_eval_rows("(inner-join [k] JC JB)", &rows);
+    TEST_ASSERT_EQ_I(rows, 29);
+    ray_release(t);
+    t = jsd_eval_rows("(left-join [k] JC JB)", &rows);
+    TEST_ASSERT_EQ_I(rows, 30);
+    ray_release(t);
+    TEST_ASSERT_EQ_I(ray_join_test_sym_finds() - finds0, 20);
+    TEST_ASSERT_EQ_I(ray_sym_count(), cc);
+    TEST_ASSERT_EQ_I(ray_sym_find("jrt7099", 7), -1);
+    jp_bind("JC", ray_table_new(0));
+    jp_bind("JB", ray_table_new(0));
+
+    /* d4 indexed (JC's translation built it; a find reads it): JR2 (40
+     * rows over d5) is translated into d4, its ids past the 20 the pair
+     * found for JC found once; d5 stays without its index, and nothing is
+     * interned.  L rows jrt3000..jrt3009 match one JR2 row each. */
+    TEST_ASSERT_EQ_I(ray_sym_domain_find(d4, "jrt1", 4), 2);
+    TEST_ASSERT(ray_sym_domain_find_ready(d4) && !ray_sym_domain_find_ready(d5), "d4 indexed");
+    uint32_t c1 = ray_sym_count();
+    finds0 = ray_join_test_sym_finds();
+    t = jsd_eval_rows("(inner-join [k] JL JR2)", &rows);
+    TEST_ASSERT_EQ_I(rows, 10);
+    ray_release(t);
+    TEST_ASSERT_EQ_I(ray_join_test_sym_finds() - finds0, 40 - 20);
+    TEST_ASSERT(!ray_sym_domain_find_ready(d5), "d5 still without its index");
+    TEST_ASSERT_EQ_I(ray_sym_count(), c1);
+
+    TEST_ASSERT(jrt_bind("JR2", "OR2", d5, 1, r2, 40, "w"), "OR2");
+    r = jrt_same("(inner-join [k] JL JR2)", "(inner-join [k] OL OR2)", 10);
+    if (r.status == TEST_PASS) r = jrt_same("(left-join [k] JL JR2)", "(left-join [k] OL OR2)", 30);
+    ray_sym_domain_release(d4);
+    ray_sym_domain_release(d5);
+    return r;
+}
+
+/* The radix path (right side past RAY_PARALLEL_THRESHOLD rows) lists its
+ * rows partition by partition, by the hashes of the ids the keys are
+ * compared in, so the side translated decides the row order: it is chosen
+ * there by row and entry counts only, as it always was, whatever the
+ * domains hold now.  Two symbol files of 150,000 entries reopened from
+ * disk, the same strings in opposite position orders.  The oracle is the
+ * side the counts choose, rebuilt directly over the other side's file at
+ * the positions the translation gives: a same-domain join hashing the
+ * same ids, so its rows are the expected rows in the expected order.
+ * B: neither file indexed -- both sides into the runtime table would be
+ * cheaper by the counts; A: the right side's target indexed -- translating
+ * the right side would be cheaper.  Neither is taken. */
+#define JRB_NV  150000
+#define JRB_BIG 70000
+static ray_sym_domain_t* jrb_make(const char* path, bool reversed) {
+    ray_sym_domain_t* d = ray_sym_domain_open_or_create(path);
+    if (!d) return NULL;
+    char buf[32];
+    for (int64_t i = 0; i < JRB_NV; i++) {
+        int64_t s = reversed ? JRB_NV - 1 - i : i;
+        int n = snprintf(buf, sizeof buf, "jrb%lld", (long long)s);
+        if (ray_sym_domain_intern(d, buf, (size_t)n) != i + 1) { ray_sym_domain_release(d); return NULL; }
+    }
+    if (ray_sym_domain_flush(d, true) != RAY_OK) { ray_sym_domain_release(d); return NULL; }
+    ray_sym_domain_release(d);
+    return ray_sym_domain_open(path);   /* afresh: no reverse index */
+}
+/* jrb<s>'s position in a file made by jrb_make */
+static int64_t jrb_at(bool reversed, int64_t s) { return reversed ? JRB_NV - s : s + 1; }
+/* `name` bound to [k val] over dom: row r names jrb<str[r]> */
+static void jrb_bind(const char* name, ray_sym_domain_t* dom, bool reversed,
+                     const int64_t* str, int64_t n, const char* val) {
+    ray_t* ids = ray_vec_new(RAY_I64, n);
+    ray_t* v = ray_vec_new(RAY_I64, n);
+    if (!ids || RAY_IS_ERR(ids) || !v || RAY_IS_ERR(v)) return;
+    ids->len = v->len = n;
+    for (int64_t r = 0; r < n; r++) {
+        ((int64_t*)ray_data(ids))[r] = jrb_at(reversed, str[r]);
+        ((int64_t*)ray_data(v))[r] = r;
+    }
+    ray_t* k = jp_sym_vec(RAY_SYM_W32, (const int64_t*)ray_data(ids), n);
+    ray_release(ids);
+    if (!k || RAY_IS_ERR(k)) { ray_release(v); return; }
+    ray_sym_domain_retain(dom);
+    k->sym_domain = dom;
+    ray_t* t = ray_table_new(2);
+    t = jp_add(t, "k", k);
+    t = jp_add(t, val, v);
+    jp_bind(name, t);
+}
+static test_result_t test_jp_sym_domains_radix(void) {
+    _Static_assert(JRB_BIG > RAY_PARALLEL_THRESHOLD, "the right side must take the radix path");
+    ray_sym_domain_t* da = jrb_make(ray_test_tmp(JP_TMP "/da.sym"), false);
+    ray_sym_domain_t* db = jrb_make(ray_test_tmp(JP_TMP "/db.sym"), true);
+    TEST_ASSERT(da && db && da != db, "two symfiles reopened");
+    TEST_ASSERT(!ray_sym_domain_find_ready(da) && !ray_sym_domain_find_ready(db), "no index yet");
+    /* small: jrb1000, jrb1007, ..., jrb1203; big: jrb1000..jrb1999, 70 rows each */
+    static int64_t small[30], big[JRB_BIG];
+    for (int64_t j = 0; j < 30; j++) small[j] = 1000 + 7 * j;
+    for (int64_t r = 0; r < JRB_BIG; r++) big[r] = 1000 + r % 1000;
+    test_result_t r;
+
+    /* B: S over da, BB over db, neither indexed: S is translated into db
+     * (the counts), its oracle SO is S over db */
+    jrb_bind("S", da, false, small, 30, "u");
+    jrb_bind("BB", db, true, big, JRB_BIG, "v");
+    jrb_bind("SO", db, true, small, 30, "u");
+    r = jrt_same("(left-join [k] S BB)", "(left-join [k] SO BB)", 30 * 70);
+    if (r.status != TEST_PASS) return r;
+    r = jrt_same("(inner-join [k] S BB)", "(inner-join [k] SO BB)", 30 * 70);
+    if (r.status != TEST_PASS) return r;
+
+    /* A: db is indexed now (S was translated into it), da is not.  S2
+     * over db, BA over da: translating BA into db would cost its lookups
+     * only; S2 is translated into da (the counts), its oracle S2O is S2
+     * over da. */
+    TEST_ASSERT(ray_sym_domain_find_ready(db) && !ray_sym_domain_find_ready(da), "db indexed");
+    jrb_bind("S2", db, true, small, 30, "u");
+    jrb_bind("BA", da, false, big, JRB_BIG, "v");
+    jrb_bind("S2O", da, false, small, 30, "u");
+    r = jrt_same("(left-join [k] S2 BA)", "(left-join [k] S2O BA)", 30 * 70);
+    if (r.status != TEST_PASS) return r;
+    r = jrt_same("(inner-join [k] S2 BA)", "(inner-join [k] S2O BA)", 30 * 70);
+    if (r.status != TEST_PASS) return r;
+    jp_bind("S", ray_table_new(0)); jp_bind("BB", ray_table_new(0)); jp_bind("SO", ray_table_new(0));
+    jp_bind("S2", ray_table_new(0)); jp_bind("BA", ray_table_new(0)); jp_bind("S2O", ray_table_new(0));
+    ray_sym_domain_release(da);
+    ray_sym_domain_release(db);
+    PASS();
+}
+
 const test_entry_t join_prefilter_entries[] = {
     { "join_prefilter/two_key_mixed_widths", test_jp_two_key_mixed_widths, jp_setup, jp_teardown },
     { "join_prefilter/three_key",            test_jp_three_key,            jp_setup, jp_teardown },
@@ -921,5 +1163,7 @@ const test_entry_t join_prefilter_entries[] = {
     { "join_prefilter/par_min",              test_jp_par_min,              jp_setup, jp_teardown },
     { "join_prefilter/sym_domains",          test_jp_sym_domains,          jp_setup, jp_teardown },
     { "join_prefilter/sym_domains_restart",  test_jp_sym_domains_restart,  jp_setup, jp_teardown },
+    { "join_prefilter/sym_domains_runtime",  test_jp_sym_domains_runtime,  jp_setup, jp_teardown },
+    { "join_prefilter/sym_domains_radix",    test_jp_sym_domains_radix,    jp_setup, jp_teardown },
     { NULL, NULL, NULL, NULL },
 };

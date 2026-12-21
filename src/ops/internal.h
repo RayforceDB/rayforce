@@ -96,6 +96,17 @@ extern int64_t ray_in_by_where_rows_for_test;   /* the rows those masks read */
 /* Test seam (query.c): the if conditions a keyless select asked over its
  * rows, a run each, to find the arm a helper's if takes (#2342). */
 extern _Thread_local int64_t ray_if_twin_probes_for_test;
+/* Test seam (query.c, graph.c): the next graph an update output compiles
+ * (update_eval_on_impl) fails the allocation of its next integer zero
+ * literal (ray_const_i64), once; fired says whether it was reached.  The
+ * graph is g_zero_lit_fail_graph while it compiles. */
+void ray_update_zero_lit_fail_for_test(bool on);
+bool ray_update_zero_lit_fail_fired_for_test(void);
+extern _Thread_local const ray_graph_t* g_zero_lit_fail_graph;
+extern _Thread_local bool g_zero_lit_fail_fired;
+/* Test seam (query.c): the update outputs whose plan did not compile and
+ * went to the evaluator (update_eval_on_impl). */
+extern _Thread_local int64_t ray_update_compile_declines_for_test;
 #endif
 
 /* Test seam (DEBUG): a holistic aggregate's per-group buffers fail their
@@ -375,7 +386,8 @@ static inline void write_col_i64(void* data, int64_t row, int64_t val,
     case RAY_F32: {
         uint32_t u = (uint32_t)val; memcpy((float*)data + row, &u, 4); return;
     }
-    default: /* RAY_BOOL, RAY_U8 */
+    default: /* RAY_BOOL, RAY_U8; a float key's bits (agg_f64_key_bits) */
+        if (type == RAY_F64) { memcpy((double*)data + row, &val, 8); return; }
         ((uint8_t*)data)[row] = (uint8_t)val; return;
     }
 }
@@ -2175,6 +2187,31 @@ int64_t ray_string_sym_map_runs(void);
  * the result): (.sys.mem)'s sym-map-row-runs and sym-map-same-runs. */
 int64_t ray_string_sym_map_row_runs(void);
 int64_t ray_string_sym_map_same_runs(void);
+/* A BOOL or I64 value of one SYM column's string evaluated once per code
+ * the rows use (ops/string.c): the plan hook (NULL: not such a value, its
+ * operators run), the same check with nothing run, and an if chain's
+ * conditions over the used codes of select_if_coded (1 served, 0 not, -1
+ * cancelled).  Runs that served and their rounds of codes: (.sys.mem)'s
+ * str-code-runs and str-code-rounds. */
+ray_t*  ray_str_code_exec(ray_graph_t* g, ray_op_t* op);
+bool    ray_str_code_ok(ray_graph_t* g, ray_op_t* op);
+int     ray_str_code_chain(ray_graph_t* g, ray_op_t* const* conds, int k, int64_t col_sym, ray_t* col,
+                           int64_t dn, const uint64_t* bits, const uint32_t* prefix, int64_t used,
+                           const uint8_t* map, uint8_t* out);
+int64_t ray_string_str_code_runs(void);
+int64_t ray_string_str_code_rounds(void);
+/* The opcodes a value of ray_str_code_exec can have at its root. */
+static inline bool ray_str_code_root(uint16_t opc) {
+    switch (opc) {
+    case OP_LIKE: case OP_STRLEN: case OP_STR_FIND: case OP_ISNULL: case OP_NOT:
+    case OP_AND: case OP_OR: case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
+    case OP_GT: case OP_GE: case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+    case OP_IDIV: case OP_MIN2: case OP_MAX2: case OP_IF:
+        return true;
+    default:
+        return false;
+    }
+}
 /* Serial grouping invocations that used exact boxed-I64 hashing. */
 int64_t ray_group_boxed_i64_runs(void);
 /* Monotonic count of exec_group_per_partition runs that returned their
@@ -2323,6 +2360,8 @@ void ray_dict_cd_clear(void);
 /* Runtime teardown, before the heap goes: frees this thread's stash and
  * makes every other thread's stale (dropped, never freed: #865). */
 void ray_dict_cd_runtime_gone(void);
+/* Release what `require` kept (ops/builtins.c): its values and paths. */
+void ray_require_runtime_end(void);
 
 /* ── collection.c ── */
 ray_t* distinct_vec_eager(ray_t* x);
@@ -2909,6 +2948,8 @@ ray_t* exec_ilike(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_string_unary(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_strlen(ray_graph_t* g, ray_op_t* op);
 void ray_sym_strlen_into(ray_t* input, ray_t* result);   /* string.c */
+/* The same into dst[0, input->len): whether a cell was null. */
+bool ray_sym_strlen_to(ray_t* input, int64_t* dst);   /* string.c */
 ray_t* exec_substr(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_replace(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_concat(ray_graph_t* g, ray_op_t* op);

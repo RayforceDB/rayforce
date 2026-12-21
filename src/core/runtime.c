@@ -186,6 +186,24 @@ static ray_t* error_obj(const char* code, size_t msg_len) {
     return err;
 }
 
+/* The length of `s[0..len)` without a UTF-8 character that the cut at `len`
+ * left incomplete (#3002): when the last bytes are a lead byte followed by
+ * fewer continuation bytes than it announces, the cut moves back to that
+ * lead byte.  Anything else is kept as it is: a complete character, ASCII,
+ * and bytes that were not valid UTF-8 to begin with (a stray continuation
+ * byte, a lead byte with too many continuations) are not repaired here. */
+static size_t utf8_cut_len(const char* s, size_t len) {
+    const unsigned char* u = (const unsigned char*)s;
+    size_t i = len, cont = 0;
+    while (i > 0 && cont < 3 && (u[i - 1] & 0xC0) == 0x80) { i--; cont++; }
+    if (i == 0) return len;
+    unsigned char lead = u[i - 1];
+    size_t need = (lead & 0xE0) == 0xC0 ? 1
+                : (lead & 0xF0) == 0xE0 ? 2
+                : (lead & 0xF8) == 0xF0 ? 3 : 0;
+    return need > cont ? i - 1 : len;
+}
+
 static ray_t* ray_verror(const char* code, const char* fmt, va_list ap) {
     /* Format into the thread's buffer first: it is the thread's last message
      * (ray_error_msg) even when no object can be made below, and the object
@@ -193,7 +211,12 @@ static ray_t* ray_verror(const char* code, const char* fmt, va_list ap) {
     ray_last_err_usage = NULL;
     int n = vsnprintf(ray_last_err_msg, sizeof(ray_last_err_msg), fmt, ap);
     size_t len = n < 0 ? 0 : (size_t)n;
-    if (len >= sizeof(ray_last_err_msg)) len = sizeof(ray_last_err_msg) - 1;
+    if (len >= sizeof(ray_last_err_msg)) {
+        /* Cut at the cap, then not inside a character: both accessors
+         * answer from this buffer, so both stay valid UTF-8. */
+        len = utf8_cut_len(ray_last_err_msg, sizeof(ray_last_err_msg) - 1);
+        ray_last_err_msg[len] = '\0';
+    }
     if (n < 0) ray_last_err_msg[0] = '\0';
     return error_obj(code, len);
 }
@@ -590,6 +613,9 @@ void ray_runtime_destroy(ray_runtime_t* rt) {
     ray_clear_interrupt();
     ray_repl_runtime_end();
     ray_idx_uses_reset();
+    /* The values `require` kept are heap objects: released before the
+     * globals and the heap go. */
+    ray_require_runtime_end();
 
     /* The lazy hash cache holds column references: release them while the
      * heap and the globals that share those columns are still alive. */

@@ -1,6 +1,6 @@
 # Data Persistence Guide
 
-Rayforce provides multiple storage layers, from simple CSV for interchange to high-performance columnar files for production workloads. CSV I/O, splayed tables (`.db.splayed.set`/`.db.splayed.get`), and partitioned tables (`.db.parted.get`/`.db.parted.tables`/`.db.parted.fill`) are all available directly from Rayfall. Only raw single-column persistence (`ray_col_*`) is C-API-only.
+Rayforce provides multiple storage layers, from simple CSV for interchange to high-performance columnar files for production workloads. CSV I/O, splayed tables (`.db.splayed.set`/`.db.splayed.get`), and partitioned tables (`.db.parted.get`/`.db.parted.tables`/`.db.parted.fill`/`.db.parted.append`) are all available directly from Rayfall. Only raw single-column persistence (`ray_col_*`) is C-API-only.
 
 ## 1. CSV I/O { #csv-io }
 
@@ -489,6 +489,15 @@ after the final shared dictionary flush. Failed staging directories are kept
 and rejected on retry. Imports into an existing CSV root retain the existing
 per-partition update behavior. CSV bulk writes require an external file and
 directory sync before they can be considered durable.
+
+### Parquet output
+
+`.parquet.write table path` writes an `I64`/`F64`/`STR` table as a flat,
+uncompressed Parquet file (`INT64`, `DOUBLE`, `BYTE_ARRAY` labelled `STRING`
+only when every cell is valid UTF-8), with the same null semantics as above
+in the other direction: `0Nl`, NaN and empty strings are written as Parquet
+nulls. Other column types are refused, naming the column. See
+[`.parquet.write`](../namespaces/parquet.md#parquet-write).
 
 ### ClickBench development checks
 

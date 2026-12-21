@@ -2578,7 +2578,7 @@ static void expr_load_f64(double* dst, const void* data, int8_t col_type,
  *                  b==-1 && a==INT64_MIN → NULL_I64 (overflow guard → 0 → zero-divisor pass marks null)
  *   MIN2/MAX2 i64: null(a) || null(b)  → NULL_I64  (op_propagates_null=true for MIN2/MAX2)
  *   NEG/ABS i64:   null(a)             → NULL_I64
- *                  result==INT64_MIN   → NULL_I64  (overflow, handled by mark_i64_overflow_as_null)
+ *                  (a result of INT64_MIN comes only from an INT64_MIN input: the null)
  *
  * F64 MIN2/MAX2 null truth table (null = NaN, IEEE min/max does NOT propagate NaN):
  *   null(a) || null(b) → NaN (propagate_nulls_binary fires after the loop)
@@ -2894,8 +2894,8 @@ static void expr_exec_binary(uint8_t opcode, uint8_t null_aware, uint8_t u8_mod_
  * null_aware: when true, kernels check for the type-correct null sentinel
  * and propagate it.  For CAST: maps type-specific sentinels across the type
  * boundary (NULL_I32/NULL_I16 → NULL_I64, NULL_I64 → NULL_F64, etc.).
- * For I64 NEG/ABS: null(a) → NULL_I64; non-null overflow still handled by
- * the mark_i64_overflow_as_null post-pass (INT64_MIN result → null). */
+ * For I64 NEG/ABS: null(a) → NULL_I64; a result of INT64_MIN comes only
+ * from an INT64_MIN input, which is the null. */
 static void expr_exec_unary(uint8_t opcode, uint8_t null_aware, int8_t dt, void* dp,
                              int8_t t1, const void* ap, int64_t n) {
     /* A CAST to DATE / TIME / TIMESTAMP (xbar, temporal %) leaves a
@@ -2960,8 +2960,8 @@ static void expr_exec_unary(uint8_t opcode, uint8_t null_aware, int8_t dt, void*
         int64_t* d = (int64_t*)dp;
         if (t1 == RAY_I64) {
             const int64_t* a = (const int64_t*)ap;
-            /* Null-aware NEG/ABS: null(a) → NULL_I64.  Overflow (result==INT64_MIN)
-             * is handled by the mark_i64_overflow_as_null post-pass in expr_eval_full. */
+            /* Null-aware NEG/ABS: null(a) → NULL_I64.  A result of INT64_MIN
+             * comes only from an INT64_MIN input, which is the null. */
             if (null_aware) {
                 #define I64_ISN(x) ((x) == NULL_I64)
                 switch (opcode) {
@@ -3059,7 +3059,8 @@ static void expr_exec_unary(uint8_t opcode, uint8_t null_aware, int8_t dt, void*
                 for (int64_t j = 0; j < n; j++) d[j] = (a[j] == NULL_I64) ? 1 : 0;
             }
         } else if (opcode == OP_CAST) {
-            /* BOOL has no null; only numeric zero converts to false. */
+            /* BOOL has no null: zero and a null sentinel (NaN, or the
+             * lane's integer minimum) convert to false (#3029). */
             if (t1 == RAY_F64) {
                 const double* a = (const double*)ap;
                 for (int64_t j = 0; j < n; j++)
@@ -3067,18 +3068,18 @@ static void expr_exec_unary(uint8_t opcode, uint8_t null_aware, int8_t dt, void*
             } else if (t1 == RAY_I32) {
                 const int32_t* a = (const int32_t*)ap;
                 for (int64_t j = 0; j < n; j++)
-                    d[j] = a[j] != 0 ? 1 : 0;
+                    d[j] = (a[j] != 0 && a[j] != NULL_I32) ? 1 : 0;
             } else if (t1 == RAY_I16) {
                 const int16_t* a = (const int16_t*)ap;
                 for (int64_t j = 0; j < n; j++)
-                    d[j] = a[j] != 0 ? 1 : 0;
+                    d[j] = (a[j] != 0 && a[j] != NULL_I16) ? 1 : 0;
             } else if (t1 == RAY_BOOL || t1 == RAY_U8) {
                 const uint8_t* a = (const uint8_t*)ap;
                 for (int64_t j = 0; j < n; j++) d[j] = a[j] ? 1 : 0;
             } else {
                 const int64_t* a = (const int64_t*)ap;
                 for (int64_t j = 0; j < n; j++)
-                    d[j] = a[j] != 0 ? 1 : 0;
+                    d[j] = (a[j] != 0 && a[j] != NULL_I64) ? 1 : 0;
             }
         } else if (opcode == OP_NOT) {
             /* The source lane keeps its producer's width: a REG_SCAN of a
@@ -4927,6 +4928,189 @@ static bool ew_unary_math_type_admitted(uint16_t opcode, int8_t t) {
            t == RAY_I32 || t == RAY_I64 || t == RAY_F32 || t == RAY_F64;
 }
 
+/* Rows [start, end) of a vector a morsel at a time, as ray_morsel_next hands
+ * them out, without the per-morsel null bitmap it builds (one
+ * ray_vec_is_null call per row), which no typed kernel here reads. */
+typedef struct {
+    const uint8_t* base;
+    int64_t offset, end, morsel_len;
+    void* morsel_ptr;
+    uint8_t esz;
+} ew_morsel_t;
+
+static inline void ew_morsel_init(ew_morsel_t* m, ray_t* v, int64_t start, int64_t end) {
+    m->base = (const uint8_t*)ray_data(v);
+    m->esz = ray_sym_elem_size(v->type, v->attrs);
+    m->offset = start;
+    m->end = end;
+    m->morsel_len = 0;
+    m->morsel_ptr = NULL;
+}
+
+static inline bool ew_morsel_next(ew_morsel_t* m) {
+    m->offset += m->morsel_len;
+    if (m->offset >= m->end) return false;
+    int64_t rest = m->end - m->offset;
+    m->morsel_len = rest < RAY_MORSEL_ELEMS ? rest : RAY_MORSEL_ELEMS;
+    m->morsel_ptr = (void*)(m->base + (size_t)m->offset * m->esz);
+    return true;
+}
+
+/* ---- Null sentinels a block at a time ----
+ * The element-wise kernels compute null rows as ordinary values; these
+ * passes then put the null on them, as propagate_nulls,
+ * fix_null_comparisons and the zero-divisor pass do with one
+ * ray_vec_is_null / ray_vec_set_null call per row.  Here each pool task
+ * runs them over the rows it has just computed, through typed loops on a
+ * per-block byte mask.  The answers are those passes' own: the type's
+ * sentinel on every null row, HAS_NULLS when one was written. */
+#define EW_NB RAY_MORSEL_ELEMS
+
+/* The vector types whose null is an in-band numeric sentinel. */
+static inline bool ew_null_lane(int8_t t) {
+    switch (t) {
+        case RAY_F64: case RAY_F32:
+        case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
+        case RAY_I32: case RAY_DATE: case RAY_TIME:
+        case RAY_I16:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* m[i] |= row off+i of p (an ew_null_lane type t) is null; true if any is. */
+static bool ew_null_mask(int8_t t, const void* p, int64_t off, int64_t n, uint8_t* m) {
+    unsigned any = 0;
+#define EW_MASK(T, ISNULL) do { const T* s = (const T*)p + off;                 \
+        for (int64_t i = 0; i < n; i++) {                                       \
+            uint8_t b = (uint8_t)(ISNULL); m[i] |= b; any |= b; } } while (0)
+    switch (t) {
+        case RAY_F64: EW_MASK(double, s[i] != s[i]); break;
+        case RAY_F32: EW_MASK(float, s[i] != s[i]); break;
+        case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
+            EW_MASK(int64_t, s[i] == NULL_I64); break;
+        case RAY_I32: case RAY_DATE: case RAY_TIME:
+            EW_MASK(int32_t, s[i] == NULL_I32); break;
+        case RAY_I16: EW_MASK(int16_t, s[i] == NULL_I16); break;
+        default: break;
+    }
+#undef EW_MASK
+    return any != 0;
+}
+
+/* m[i] |= row off+i of the divisor p is zero, read as the zero-divisor
+ * pass of exec_elementwise_binary reads it (EW_ZDIV_*). */
+enum { EW_ZDIV_NONE, EW_ZDIV_I64, EW_ZDIV_I32, EW_ZDIV_I16, EW_ZDIV_U8, EW_ZDIV_F64, EW_ZDIV_F32 };
+static bool ew_zero_mask(uint8_t kind, const void* p, int64_t off, int64_t n, uint8_t* m) {
+    unsigned any = 0;
+#define EW_ZERO(T, Z) do { const T* s = (const T*)p + off;                     \
+        for (int64_t i = 0; i < n; i++) {                                       \
+            uint8_t b = (uint8_t)(s[i] == (Z)); m[i] |= b; any |= b; } } while (0)
+    switch (kind) {
+        case EW_ZDIV_I64: EW_ZERO(int64_t, 0); break;
+        case EW_ZDIV_I32: EW_ZERO(int32_t, 0); break;
+        case EW_ZDIV_I16: EW_ZERO(int16_t, 0); break;
+        case EW_ZDIV_U8:  EW_ZERO(uint8_t, 0); break;
+        case EW_ZDIV_F64: EW_ZERO(double, 0.0); break;
+        case EW_ZDIV_F32: EW_ZERO(float, 0.0f); break;
+        default: break;
+    }
+#undef EW_ZERO
+    return any != 0;
+}
+
+/* The null sentinel of type t (an ew_null_lane type) on rows off+i of p
+ * where m[i]. */
+static void ew_null_store(int8_t t, void* p, int64_t off, int64_t n, const uint8_t* m) {
+#define EW_STORE(T, NIL) do { T* d = (T*)p + off;                              \
+        for (int64_t i = 0; i < n; i++) d[i] = m[i] ? (T)(NIL) : d[i]; } while (0)
+    switch (t) {
+        case RAY_F64: EW_STORE(double, NULL_F64); break;
+        case RAY_F32: EW_STORE(float, NULL_F32); break;
+        case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP:
+            EW_STORE(int64_t, NULL_I64); break;
+        case RAY_I32: case RAY_DATE: case RAY_TIME:
+            EW_STORE(int32_t, NULL_I32); break;
+        case RAY_I16: EW_STORE(int16_t, NULL_I16); break;
+        default: break;
+    }
+#undef EW_STORE
+}
+
+/* What a binary op's null pass does, settled once before the kernel runs. */
+enum { EW_NP_NONE, EW_NP_PROP, EW_NP_CMP };
+typedef struct {
+    uint8_t     mode;          /* EW_NP_*: nothing, sentinel per null row, comparison answer */
+    uint8_t     zdiv;          /* EW_ZDIV_*: rows of a zero vector divisor become null */
+    bool        l, r;          /* which vector operand holds nulls */
+    int8_t      lt, rt, dt;
+    const void* lp;
+    const void* rp;
+    uint8_t     fl, fr, fb;    /* comparison answer: left null, right null, both */
+} ew_nullpass_t;
+
+/* The null pass over rows [start, end) the kernel has written to dp.  True
+ * when it wrote a null sentinel (the caller raises HAS_NULLS). */
+static bool ew_nullpass_range(const ew_nullpass_t* np, void* dp, int64_t start, int64_t end) {
+    uint8_t lm[EW_NB], rm[EW_NB];
+    bool wrote = false;
+    for (int64_t b = start; b < end; b += EW_NB) {
+        int64_t n = end - b < EW_NB ? end - b : EW_NB;
+        if (np->mode == EW_NP_CMP) {
+            bool la = false, ra = false;
+            if (np->l) { memset(lm, 0, (size_t)n); la = ew_null_mask(np->lt, np->lp, b, n, lm); }
+            if (np->r) { memset(rm, 0, (size_t)n); ra = ew_null_mask(np->rt, np->rp, b, n, rm); }
+            uint8_t* o = (uint8_t*)dp + b;
+            uint8_t fl = np->fl, fr = np->fr, fb = np->fb;
+            if (la && ra)
+                for (int64_t i = 0; i < n; i++)
+                    o[i] = lm[i] ? (rm[i] ? fb : fl) : (rm[i] ? fr : o[i]);
+            else if (la)
+                for (int64_t i = 0; i < n; i++) o[i] = lm[i] ? fl : o[i];
+            else if (ra)
+                for (int64_t i = 0; i < n; i++) o[i] = rm[i] ? fr : o[i];
+            continue;
+        }
+        bool any = false;
+        memset(lm, 0, (size_t)n);
+        if (np->mode == EW_NP_PROP) {
+            if (np->l) any |= ew_null_mask(np->lt, np->lp, b, n, lm);
+            if (np->r) any |= ew_null_mask(np->rt, np->rp, b, n, lm);
+        }
+        if (np->zdiv) any |= ew_zero_mask(np->zdiv, np->rp, b, n, lm);
+        if (any) { ew_null_store(np->dt, dp, b, n, lm); wrote = true; }
+    }
+    return wrote;
+}
+
+/* A unary op's tasks: the kernel over their rows, then the null pass. */
+typedef struct {
+    uint16_t      opc;
+    int8_t        in_type, out_type;
+    ray_t*        input;
+    ray_t*        result;
+    void*         rdata;   /* ray_data(result), resolved once by the dispatcher */
+    ew_nullpass_t np;      /* EW_NP_PROP: the input's nulls onto the result */
+    int           nulls;   /* a task wrote a null: HAS_NULLS */
+} par_unary_ctx_t;
+
+/* ew_unary_range's answer: the kernel ran, or why none could. */
+enum { EW_UNARY_OK, EW_UNARY_NONE, EW_UNARY_CAST_F32, EW_UNARY_NOT };
+static int ew_unary_range(uint16_t opc, int8_t in_type, int8_t out_type,
+                          ray_t* input, ray_t* result, int64_t start, int64_t end);
+
+static void par_unary_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)worker_id;
+    par_unary_ctx_t* c = (par_unary_ctx_t*)ctx;
+    for (int64_t b = start; b < end; b += EW_NB) {
+        int64_t e = end - b < EW_NB ? end : b + EW_NB;
+        ew_unary_range(c->opc, c->in_type, c->out_type, c->input, c->result, b, e);
+        if (c->np.mode == EW_NP_PROP && ew_nullpass_range(&c->np, c->rdata, b, e))
+            __atomic_store_n(&c->nulls, 1, __ATOMIC_RELAXED);
+    }
+}
+
 ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     if (input && !RAY_IS_ERR(input) && (ray_has_timespan(input) || op->out_type == RAY_TIMESPAN)) {
         /* The CAST of a lowered TIMESTAMP - TIMESTAMP (dag_temporal_diff,
@@ -5027,511 +5211,54 @@ ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
         return result;
     }
 
-    /* Hoist in_type, out_type, and opcode dispatch entirely outside the
-     * morsel loop so each inner loop is a tight, single-type kernel.
-     * This allows autovectorisation and eliminates per-element branch predict slots. */
-    ray_morsel_t m;
-    ray_morsel_init(&m, input);
-    int64_t out_off = 0;
     uint16_t opc = op->opcode;
-
-    if (opc == OP_CAST && out_type == RAY_F32) {
-        /* The query compiler admits `(as 'F32 expr)` for every numeric input.
-         * Keep that surface complete in the typed fallback.  Null propagation
-         * below rewrites source sentinels to NULL_F32 after conversion. */
-        if (in_type != RAY_F64 && in_type != RAY_F32 &&
-            in_type != RAY_I64 && in_type != RAY_TIMESTAMP &&
-            in_type != RAY_I32 && in_type != RAY_DATE && in_type != RAY_TIME &&
-            in_type != RAY_I16 && in_type != RAY_U8 && in_type != RAY_BOOL) {
+    switch (ew_unary_range(opc, in_type, out_type, input, result, 0, 0)) {
+        case EW_UNARY_OK: break;
+        case EW_UNARY_CAST_F32:
             ray_release(result);
             return ray_error("type", "cast: cannot convert %s to F32",
                              ray_type_name(in_type));
-        }
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            float* dst = (float*)ray_data(result) + out_off;
-            if (in_type == RAY_F64) {
-                /* Saturate past the F32 range, as the `as` builtin does. */
-                const double* src = (const double*)m.morsel_ptr;
-                for (int64_t i = 0; i < n; i++) dst[i] = ray_cast_f64_to_f32_null(src[i]);
-            } else if (in_type == RAY_F32) {
-                memcpy(dst, m.morsel_ptr, (size_t)n * sizeof(float));
-            } else if (in_type == RAY_I64 || in_type == RAY_TIMESTAMP) {
-                const int64_t* src = (const int64_t*)m.morsel_ptr;
-                for (int64_t i = 0; i < n; i++) dst[i] = (float)src[i];
-            } else if (in_type == RAY_I32 || in_type == RAY_DATE || in_type == RAY_TIME) {
-                const int32_t* src = (const int32_t*)m.morsel_ptr;
-                for (int64_t i = 0; i < n; i++) dst[i] = (float)src[i];
-            } else if (in_type == RAY_I16) {
-                const int16_t* src = (const int16_t*)m.morsel_ptr;
-                for (int64_t i = 0; i < n; i++) dst[i] = (float)src[i];
-            } else {
-                const uint8_t* src = (const uint8_t*)m.morsel_ptr;
-                for (int64_t i = 0; i < n; i++) dst[i] = (float)src[i];
-            }
-            out_off += n;
-        }
-    } else if (in_type == RAY_F32 && out_type == RAY_F32) {
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            float* src = (float*)m.morsel_ptr;
-            float* dst = (float*)ray_data(result) + out_off;
-            switch (opc) {
-                case OP_NEG:   for (int64_t i=0;i<n;i++) dst[i] = -src[i]; break;
-                case OP_ABS:   for (int64_t i=0;i<n;i++) dst[i] = fabsf(src[i]); break;
-                case OP_CEIL:  for (int64_t i=0;i<n;i++) dst[i] = ceilf(src[i]); break;
-                case OP_FLOOR: for (int64_t i=0;i<n;i++) dst[i] = floorf(src[i]); break;
-                case OP_ROUND: for (int64_t i=0;i<n;i++) dst[i] = roundf(src[i]); break;
-                default:       for (int64_t i=0;i<n;i++) dst[i] = src[i]; break;
-            }
-            out_off += n;
-        }
-    } else if (in_type == RAY_F32 && out_type == RAY_F64) {
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            float* src = (float*)m.morsel_ptr;
-            double* dst = (double*)ray_data(result) + out_off;
-            switch (opc) {
-                case OP_SQRT:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(sqrt((double)src[i])); break;
-                case OP_LOG:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(log((double)src[i])); break;
-                case OP_EXP:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(exp((double)src[i])); break;
-                case OP_SIN:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(sin((double)src[i])); break;
-                case OP_ASIN:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(asin((double)src[i])); break;
-                case OP_COS:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(cos((double)src[i])); break;
-                case OP_ACOS:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(acos((double)src[i])); break;
-                case OP_TAN:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(tan((double)src[i])); break;
-                case OP_ATAN:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(atan((double)src[i])); break;
-                case OP_RECIPROCAL:
-                    for (int64_t i=0;i<n;i++) dst[i] = src[i] != 0.0f ? ray_f64_fin(1.0 / (double)src[i]) : NULL_F64;
-                    break;
-                default:       for (int64_t i=0;i<n;i++) dst[i] = (double)src[i]; break;
-            }
-            out_off += n;
-        }
-    } else if (in_type == RAY_F32 && out_type == RAY_I64) {
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            float* src = (float*)m.morsel_ptr;
-            int64_t* dst = (int64_t*)ray_data(result) + out_off;
-            if (opc == OP_SIGNUM)
-                for (int64_t i=0;i<n;i++) dst[i] = (src[i] > 0.0f) - (src[i] < 0.0f);
-            else
-                /* A float null, ±inf or an out-of-range value has no int64_t:
-                 * a raw cast is undefined (#1343). */
-                for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null((double)src[i]);
-            out_off += n;
-        }
-    } else if (in_type == RAY_F64 && out_type == RAY_F64) {
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            double* src = (double*)m.morsel_ptr;
-            double* dst = (double*)ray_data(result) + out_off;
-            switch (opc) {
-                /* Single-null float model: SQRT/LOG/EXP can map finite→non-finite
-                 * → canonicalize to NULL_F64 (HAS_NULLS via post-scan below).
-                 * NEG/ABS/CEIL/FLOOR/ROUND of finite stay finite. */
-                case OP_NEG:   for (int64_t i=0;i<n;i++) dst[i] = -src[i]; break;
-                case OP_ABS:   for (int64_t i=0;i<n;i++) dst[i] = fabs(src[i]); break;
-                case OP_SQRT:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(sqrt(src[i])); break;
-                case OP_LOG:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(log(src[i])); break;
-                case OP_EXP:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(exp(src[i])); break;
-                case OP_SIN:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(sin(src[i])); break;
-                case OP_ASIN:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(asin(src[i])); break;
-                case OP_COS:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(cos(src[i])); break;
-                case OP_ACOS:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(acos(src[i])); break;
-                case OP_TAN:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(tan(src[i])); break;
-                case OP_ATAN:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(atan(src[i])); break;
-                case OP_RECIPROCAL:
-                    for (int64_t i=0;i<n;i++) dst[i] = src[i] != 0.0 ? ray_f64_fin(1.0 / src[i]) : NULL_F64;
-                    break;
-                case OP_CEIL:  for (int64_t i=0;i<n;i++) dst[i] = ceil(src[i]); break;
-                case OP_FLOOR: for (int64_t i=0;i<n;i++) dst[i] = floor(src[i]); break;
-                case OP_ROUND: for (int64_t i=0;i<n;i++) dst[i] = round(src[i]); break;
-                default:       for (int64_t i=0;i<n;i++) dst[i] = src[i]; break;
-            }
-            out_off += n;
-        }
-    } else if (in_type == RAY_F64 && out_type == RAY_I64) {
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            double* src = (double*)m.morsel_ptr;
-            int64_t* dst = (int64_t*)((char*)ray_data(result) + out_off * sizeof(int64_t));
-            switch (opc) {
-                /* Through ray_cast_f64_to_i64_null: a raw cast of a null,
-                 * ±inf or out-of-range result is undefined (#1343). */
-                case OP_NEG:   for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(-src[i]); break;
-                case OP_ABS:   for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(fabs(src[i])); break;
-                case OP_SQRT:  for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(sqrt(src[i])); break;
-                case OP_LOG:   for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(log(src[i])); break;
-                case OP_EXP:   for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(exp(src[i])); break;
-                case OP_SIGNUM:for (int64_t i=0;i<n;i++) dst[i] = (src[i] > 0.0) - (src[i] < 0.0); break;
-                case OP_CEIL:  for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(ceil(src[i])); break;
-                case OP_FLOOR: for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(floor(src[i])); break;
-                case OP_ROUND: for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(round(src[i])); break;
-                default:       for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(src[i]); break;
-            }
-            out_off += n;
-        }
-    } else if (in_type == RAY_I64 && out_type == RAY_I64) {
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            int64_t* src = (int64_t*)m.morsel_ptr;
-            int64_t* dst = (int64_t*)((char*)ray_data(result) + out_off * sizeof(int64_t));
-            switch (opc) {
-                /* Unsigned arithmetic avoids UB on INT64_MIN */
-                case OP_NEG: for (int64_t i=0;i<n;i++) dst[i]=(int64_t)(-(uint64_t)src[i]); break;
-                case OP_ABS: for (int64_t i=0;i<n;i++) dst[i]=src[i]<0?(int64_t)(-(uint64_t)src[i]):src[i]; break;
-                case OP_SIGNUM: for (int64_t i=0;i<n;i++) dst[i]=(src[i]>0)-(src[i]<0); break;
-                default:     for (int64_t i=0;i<n;i++) dst[i]=src[i]; break;
-            }
-            out_off += n;
-        }
-    } else if (in_type == RAY_I64 && out_type == RAY_F64) {
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            int64_t* src = (int64_t*)m.morsel_ptr;
-            double* dst = (double*)ray_data(result) + out_off;
-            switch (opc) {
-                case OP_NEG:  for (int64_t i=0;i<n;i++) dst[i]=-(double)src[i]; break;
-                case OP_SQRT: for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(sqrt((double)src[i])); break;
-                case OP_LOG:  for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(log((double)src[i])); break;
-                case OP_EXP:  for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(exp((double)src[i])); break;
-                case OP_SIN:  for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(sin((double)src[i])); break;
-                case OP_ASIN: for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(asin((double)src[i])); break;
-                case OP_COS:  for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(cos((double)src[i])); break;
-                case OP_ACOS: for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(acos((double)src[i])); break;
-                case OP_TAN:  for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(tan((double)src[i])); break;
-                case OP_ATAN: for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(atan((double)src[i])); break;
-                case OP_RECIPROCAL:
-                    for (int64_t i=0;i<n;i++) dst[i]=src[i] != 0 ? ray_f64_fin(1.0 / (double)src[i]) : NULL_F64;
-                    break;
-                default:      for (int64_t i=0;i<n;i++) dst[i]=(double)src[i]; break;
-            }
-            out_off += n;
-        }
-    } else if (out_type == RAY_F64 && (in_type == RAY_I32 || in_type == RAY_I16 ||
-                                       in_type == RAY_U8 || in_type == RAY_BOOL)) {
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            double* dst = (double*)ray_data(result) + out_off;
-            #define SRC_NARROW_D(i) \
-                (in_type == RAY_I32 ? (double)((int32_t*)m.morsel_ptr)[i] : \
-                 in_type == RAY_I16 ? (double)((int16_t*)m.morsel_ptr)[i] : \
-                                      (double)((uint8_t*)m.morsel_ptr)[i])
-            switch (opc) {
-                case OP_SQRT:  for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(sqrt(v)); } break;
-                case OP_LOG:   for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(log(v)); } break;
-                case OP_EXP:   for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(exp(v)); } break;
-                case OP_SIN:   for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(sin(v)); } break;
-                case OP_ASIN:  for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(asin(v)); } break;
-                case OP_COS:   for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(cos(v)); } break;
-                case OP_ACOS:  for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(acos(v)); } break;
-                case OP_TAN:   for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(tan(v)); } break;
-                case OP_ATAN:  for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(atan(v)); } break;
-                case OP_RECIPROCAL:
-                    for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=v != 0.0 ? ray_f64_fin(1.0 / v) : NULL_F64; }
-                    break;
-                default:
-                    for (int64_t i=0;i<n;i++) dst[i]=SRC_NARROW_D(i);
-                    break;
-            }
-            #undef SRC_NARROW_D
-            out_off += n;
-        }
-    } else if (opc == OP_SIGNUM && out_type == RAY_I64 &&
-               (in_type == RAY_I32 || in_type == RAY_I16 ||
-                in_type == RAY_U8 || in_type == RAY_BOOL)) {
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            int64_t* dst = (int64_t*)((char*)ray_data(result) + out_off * sizeof(int64_t));
-            if (in_type == RAY_I32) {
-                int32_t* src = (int32_t*)m.morsel_ptr;
-                for (int64_t i=0;i<n;i++) dst[i]=(src[i]>0)-(src[i]<0);
-            } else if (in_type == RAY_I16) {
-                int16_t* src = (int16_t*)m.morsel_ptr;
-                for (int64_t i=0;i<n;i++) dst[i]=(src[i]>0)-(src[i]<0);
-            } else {
-                uint8_t* src = (uint8_t*)m.morsel_ptr;
-                for (int64_t i=0;i<n;i++) dst[i]=src[i] ? 1 : 0;
-            }
-            out_off += n;
-        }
-    } else if (in_type == RAY_I64 && out_type == RAY_BOOL && opc == OP_CAST) {
-        {
-            /* BOOL has no null; its integer null sentinel is non-zero. */
-            while (ray_morsel_next(&m)) {
-                int64_t n = m.morsel_len;
-                int64_t* src = (int64_t*)m.morsel_ptr;
-                uint8_t* dst = (uint8_t*)((char*)ray_data(result) + out_off);
-                for (int64_t i = 0; i < n; i++)
-                    dst[i] = src[i] != 0 ? 1 : 0;
-                out_off += n;
-            }
-        }
-    } else if (opc == OP_NOT) {
-        /* `not` is true for zero, and for a null as in the eval path (a null
-         * is not true).  Every numeric source width: BOOL / U8 bytes, I16,
-         * I32 and the DATE / TIME lanes, I64 and TIMESTAMP, F32, F64. */
-        int8_t it = expr_cast_lane_type(in_type);
-        if (it != RAY_F64 && it != RAY_F32 && it != RAY_I64 && it != RAY_I32 &&
-            it != RAY_I16 && it != RAY_U8 && it != RAY_BOOL) {
+        case EW_UNARY_NOT:
             ray_release(result);
             return ray_error("type", "not: expects a numeric argument, got %s",
                              ray_type_name(in_type));
-        }
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            uint8_t* dst = (uint8_t*)((char*)ray_data(result) + out_off);
-            if (it == RAY_F64) {
-                const double* src = (const double*)m.morsel_ptr;
-                for (int64_t i = 0; i < n; i++) dst[i] = !(src[i] != 0.0 && src[i] == src[i]);
-            } else if (it == RAY_F32) {
-                const float* src = (const float*)m.morsel_ptr;
-                for (int64_t i = 0; i < n; i++) dst[i] = !(src[i] != 0.0f && src[i] == src[i]);
-            } else if (it == RAY_I64) {
-                const int64_t* src = (const int64_t*)m.morsel_ptr;
-                for (int64_t i = 0; i < n; i++) dst[i] = src[i] == 0 || src[i] == NULL_I64;
-            } else if (it == RAY_I32) {
-                const int32_t* src = (const int32_t*)m.morsel_ptr;
-                for (int64_t i = 0; i < n; i++) dst[i] = src[i] == 0 || src[i] == NULL_I32;
-            } else if (it == RAY_I16) {
-                const int16_t* src = (const int16_t*)m.morsel_ptr;
-                for (int64_t i = 0; i < n; i++) dst[i] = src[i] == 0 || src[i] == NULL_I16;
-            } else {
-                const uint8_t* src = (const uint8_t*)m.morsel_ptr;
-                for (int64_t i = 0; i < n; i++) dst[i] = !src[i];
-            }
-            out_off += n;
-        }
-    } else if ((opc == OP_NEG || opc == OP_ABS) && in_type == out_type &&
-               (in_type == RAY_I32 || in_type == RAY_I16)) {
-        /* neg / abs over a narrow integer keeps its width and wraps there,
-         * as the builtins do.  Without this arm the result was allocated
-         * and never written (a query that fell back here, e.g. once the
-         * fused program ran out of registers, read garbage). */
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            if (in_type == RAY_I32) {
-                const int32_t* src = (const int32_t*)m.morsel_ptr;
-                int32_t* dst = (int32_t*)ray_data(result) + out_off;
-                if (opc == OP_NEG) for (int64_t i = 0; i < n; i++) dst[i] = (int32_t)(0u - (uint32_t)src[i]);
-                else for (int64_t i = 0; i < n; i++) dst[i] = src[i] < 0 ? (int32_t)(0u - (uint32_t)src[i]) : src[i];
-            } else {
-                const int16_t* src = (const int16_t*)m.morsel_ptr;
-                int16_t* dst = (int16_t*)ray_data(result) + out_off;
-                if (opc == OP_NEG) for (int64_t i = 0; i < n; i++) dst[i] = (int16_t)(uint16_t)(0u - (uint16_t)src[i]);
-                else for (int64_t i = 0; i < n; i++) dst[i] = src[i] < 0 ? (int16_t)(uint16_t)(0u - (uint16_t)src[i]) : src[i];
-            }
-            out_off += n;
-        }
-    } else if (opc == OP_CAST && in_type == RAY_F32 &&
-               (out_type == RAY_I32 || out_type == RAY_I16 ||
-                out_type == RAY_U8 || out_type == RAY_BOOL)) {
-        /* F32 to a narrow type: as the F64 arm below, through double. */
-        size_t osz = ray_elem_size(out_type);
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            const float* src = (const float*)m.morsel_ptr;
-            char* dst = (char*)ray_data(result) + (size_t)out_off * osz;
-            for (int64_t i = 0; i < n; i++) {
-                double v = (double)src[i];
-                if (out_type == RAY_I32)      ((int32_t*)dst)[i] = ray_cast_f64_to_i32_null(v);
-                else if (out_type == RAY_I16) ((int16_t*)dst)[i] = ray_cast_f64_to_i16_null(v);
-                else if (out_type == RAY_U8)  ((uint8_t*)dst)[i] = ray_cast_f64_to_u8_null(v);
-                else                          ((uint8_t*)dst)[i] = ray_cast_f64_to_bool_null(v);
-            }
-            out_off += n;
-        }
-    } else if (opc == OP_CAST && (out_type == RAY_I32 || out_type == RAY_I16 ||
-                                  out_type == RAY_U8 || out_type == RAY_BOOL) &&
-               (expr_cast_lane_type(in_type) == RAY_I32 || in_type == RAY_I16 ||
-                in_type == RAY_U8 || in_type == RAY_BOOL) &&
-               expr_cast_lane_type(in_type) != expr_cast_lane_type(out_type)) {
-        /* Narrow to narrow: the arms below widen a narrow source to I64 or
-         * F64 only, and wrote 8-byte doubles into these narrower targets. */
-        int8_t it = expr_cast_lane_type(in_type);
-        size_t osz = ray_elem_size(out_type);
-        while (ray_morsel_next(&m)) {
-            int64_t n = m.morsel_len;
-            char* dst = (char*)ray_data(result) + (size_t)out_off * osz;
-            for (int64_t i = 0; i < n; i++) {
-                int64_t v = it == RAY_I32 ? (int64_t)((const int32_t*)m.morsel_ptr)[i]
-                          : it == RAY_I16 ? (int64_t)((const int16_t*)m.morsel_ptr)[i]
-                          :                 (int64_t)((const uint8_t*)m.morsel_ptr)[i];
-                if (out_type == RAY_I32)      ((int32_t*)dst)[i] = (int32_t)v;
-                else if (out_type == RAY_I16) ((int16_t*)dst)[i] = (int16_t)v;
-                else if (out_type == RAY_U8)  ((uint8_t*)dst)[i] = (uint8_t)v;
-                else /* BOOL: a non-zero null sentinel also becomes true. */
-                    ((uint8_t*)dst)[i] = v != 0;
-            }
-            out_off += n;
-        }
-    } else if (opc == OP_CAST) {
-        /* A temporal target or source is its lane type (TIMESTAMP ≡ I64,
-         * DATE / TIME ≡ I32); an equal-lane cast is a retag copy. */
-        int8_t it = expr_cast_lane_type(in_type);
-        int8_t ot = expr_cast_lane_type(out_type);
-        if (it == ot) {
-            size_t esz = ray_elem_size(ot);
-            while (ray_morsel_next(&m)) {
-                int64_t n = m.morsel_len;
-                memcpy((char*)ray_data(result) + (size_t)out_off * esz,
-                       m.morsel_ptr, (size_t)n * esz);
-                out_off += n;
-            }
-        } else
-        /* CAST from narrow integer types (I32/I16/U8/BOOL) to I64/F64.
-         * The lane types are loop-invariant; select the typed read outside
-         * the loop. */
-        if (it == RAY_I32) {
-            if (ot == RAY_I64) {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    int32_t* src = (int32_t*)m.morsel_ptr;
-                    int64_t* dst = (int64_t*)((char*)ray_data(result) + out_off * sizeof(int64_t));
-                    for (int64_t i = 0; i < n; i++) dst[i] = (int64_t)src[i];
-                    out_off += n;
-                }
-            } else {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    int32_t* src = (int32_t*)m.morsel_ptr;
-                    double* dst = (double*)ray_data(result) + out_off;
-                    for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
-                    out_off += n;
-                }
-            }
-        } else if (it == RAY_I16) {
-            if (ot == RAY_I64) {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    int16_t* src = (int16_t*)m.morsel_ptr;
-                    int64_t* dst = (int64_t*)((char*)ray_data(result) + out_off * sizeof(int64_t));
-                    for (int64_t i = 0; i < n; i++) dst[i] = (int64_t)src[i];
-                    out_off += n;
-                }
-            } else {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    int16_t* src = (int16_t*)m.morsel_ptr;
-                    double* dst = (double*)ray_data(result) + out_off;
-                    for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
-                    out_off += n;
-                }
-            }
-        } else if (it == RAY_U8 || it == RAY_BOOL) {
-            if (ot == RAY_I64) {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    uint8_t* src = (uint8_t*)m.morsel_ptr;
-                    int64_t* dst = (int64_t*)((char*)ray_data(result) + out_off * sizeof(int64_t));
-                    for (int64_t i = 0; i < n; i++) dst[i] = (int64_t)src[i];
-                    out_off += n;
-                }
-            } else {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    uint8_t* src = (uint8_t*)m.morsel_ptr;
-                    double* dst = (double*)ray_data(result) + out_off;
-                    for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
-                    out_off += n;
-                }
-            }
-        } else if (it == RAY_I64) {
-            /* Narrowing I64 → I32/I16/U8/BOOL: truncate.  An I64 input to F64
-             * took the branch above, but a TIMESTAMP one arrives here; with no
-             * F64 arm it left the result unwritten (#1573). */
-            if (ot == RAY_F64) {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    int64_t* src = (int64_t*)m.morsel_ptr;
-                    double* dst = (double*)ray_data(result) + out_off;
-                    for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
-                    out_off += n;
-                }
-            } else if (ot == RAY_I32) {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    int64_t* src = (int64_t*)m.morsel_ptr;
-                    int32_t* dst = (int32_t*)((char*)ray_data(result) + out_off * sizeof(int32_t));
-                    for (int64_t i = 0; i < n; i++) dst[i] = (int32_t)src[i];
-                    out_off += n;
-                }
-            } else if (ot == RAY_I16) {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    int64_t* src = (int64_t*)m.morsel_ptr;
-                    int16_t* dst = (int16_t*)((char*)ray_data(result) + out_off * sizeof(int16_t));
-                    for (int64_t i = 0; i < n; i++) dst[i] = (int16_t)src[i];
-                    out_off += n;
-                }
-            } else if (ot == RAY_U8 || ot == RAY_BOOL) {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    int64_t* src = (int64_t*)m.morsel_ptr;
-                    uint8_t* dst = (uint8_t*)((char*)ray_data(result) + out_off);
-                    /* BOOL: collapse non-zero to 1; U8: low byte. */
-                    if (ot == RAY_BOOL)
-                        for (int64_t i = 0; i < n; i++) dst[i] = src[i] ? 1 : 0;
-                    else
-                        for (int64_t i = 0; i < n; i++) dst[i] = (uint8_t)src[i];
-                    out_off += n;
-                }
-            }
-        } else if (it == RAY_F64) {
-            /* Narrowing F64 → I32/I16/U8/BOOL: float truncation. */
-            if (ot == RAY_I32) {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    double* src = (double*)m.morsel_ptr;
-                    int32_t* dst = (int32_t*)((char*)ray_data(result) + out_off * sizeof(int32_t));
-                    for (int64_t i = 0; i < n; i++) dst[i] = ray_cast_f64_to_i32_null(src[i]);
-                    out_off += n;
-                }
-            } else if (ot == RAY_I16) {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    double* src = (double*)m.morsel_ptr;
-                    int16_t* dst = (int16_t*)((char*)ray_data(result) + out_off * sizeof(int16_t));
-                    for (int64_t i = 0; i < n; i++) dst[i] = ray_cast_f64_to_i16_null(src[i]);
-                    out_off += n;
-                }
-            } else if (ot == RAY_U8 || ot == RAY_BOOL) {
-                while (ray_morsel_next(&m)) {
-                    int64_t n = m.morsel_len;
-                    double* src = (double*)m.morsel_ptr;
-                    uint8_t* dst = (uint8_t*)((char*)ray_data(result) + out_off);
-                    if (ot == RAY_BOOL)
-                        /* Non-zero values, including NaN, become true. */
-                        for (int64_t i = 0; i < n; i++)
-                            dst[i] = ray_cast_f64_to_bool_null(src[i]);
-                    else
-                        for (int64_t i = 0; i < n; i++) dst[i] = ray_cast_f64_to_u8_null(src[i]);
-                    out_off += n;
-                }
-            }
-        }
-    } else {
-        /* No kernel for this input: the result was never written.  A value
-         * of a type the node was not planned for (a text column where a
-         * number was planned) raises as the builtin does. */
-        ray_release(result);
-        return ray_error("type", "%s: expects a numeric argument, got %s",
-                         ray_opcode_name(op->opcode), ray_type_name(input->type));
+        default:
+            /* No kernel for this input: the result was never written.  A
+             * value of a type the node was not planned for (a text column
+             * where a number was planned) raises as the builtin does. */
+            ray_release(result);
+            return ray_error("type", "%s: expects a numeric argument, got %s",
+                             ray_opcode_name(op->opcode), ray_type_name(input->type));
     }
 
-    /* Propagate null bitmap from input to result.  OP_ISNULL never reaches
-     * here — it is handled and returned before the typed dispatch above. */
-    if (vec_may_have_nulls(input) &&
-        !(opc == OP_CAST && (out_type == RAY_BOOL || out_type == RAY_U8)))
-        propagate_nulls(input, result, len);
+    /* Null rows: the input's nulls carry to the result (OP_ISNULL never
+     * reaches here — it is handled and returned above).  NEG / ABS land
+     * on a type's minimum, its null, only from that minimum, which is
+     * already a null of the input.  A numeric-sentinel input and result
+     * take this in the kernel's own tasks; any other keeps the per-row
+     * pass below. */
+    bool prop = vec_may_have_nulls(input) &&
+                !(opc == OP_CAST && (out_type == RAY_BOOL || out_type == RAY_U8));
+    bool prop_task = prop && ew_null_lane(in_type) &&
+                     (ew_null_lane(out_type) || out_type == RAY_BOOL || out_type == RAY_U8);
+    par_unary_ctx_t uc = {
+        .opc = opc, .in_type = in_type, .out_type = out_type,
+        .input = input, .result = result, .rdata = ray_data(result),
+        .np = { .mode = (prop_task && ew_null_lane(out_type)) ? EW_NP_PROP : EW_NP_NONE,
+                .l = true, .lt = in_type, .lp = ray_data(input), .dt = out_type },
+        .nulls = 0,
+    };
+    if (input->mmod == 1)
+        ray_vm_advise_seq(ray_data(input), (size_t)len * ray_sym_elem_size(in_type, input->attrs));
+    ray_pool_t* pool = ray_pool_get();
+    if (pool && len >= RAY_PARALLEL_THRESHOLD)
+        ray_pool_dispatch(pool, par_unary_fn, &uc, len);
+    else
+        par_unary_fn(&uc, 0, 0, len);
+    if (uc.nulls) result->attrs |= RAY_ATTR_HAS_NULLS;
 
-    /* OP_NEG/OP_ABS over i64: |INT64_MIN| and -INT64_MIN don't fit — surface
-     * as typed null (by convention).  Loop above used unsigned wrap, so
-     * overflow positions land as INT64_MIN in data; convert them to null. */
-    if (out_type == RAY_I64 && in_type == RAY_I64 &&
-        (op->opcode == OP_NEG || op->opcode == OP_ABS))
-        mark_i64_overflow_as_null(result, 0, len);
+    if (prop && !prop_task)
+        propagate_nulls(input, result, len);
 
     /* Single-null float model: math ops can map a finite input to a
      * non-finite result, canonicalized to NULL_F64 in-buffer.  Flip HAS_NULLS
@@ -5566,6 +5293,499 @@ ray_t* exec_elementwise_unary(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     }
 
     return result;
+}
+
+/* The typed unary kernels over rows [start, end) of `input`, written to the
+ * same rows of `result`.  The arm is chosen by (opc, in_type, out_type)
+ * alone, so an empty range answers whether one exists.  Several tasks run
+ * disjoint ranges at once: nothing here writes result->attrs. */
+static int ew_unary_range(uint16_t opc, int8_t in_type, int8_t out_type,
+                          ray_t* input, ray_t* result, int64_t start, int64_t end) {
+    ew_morsel_t m;
+    ew_morsel_init(&m, input, start, end);
+    int64_t out_off = start;
+
+    if (opc == OP_CAST && out_type == RAY_F32) {
+        /* The query compiler admits `(as 'F32 expr)` for every numeric input.
+         * Keep that surface complete in the typed fallback.  Null propagation
+         * below rewrites source sentinels to NULL_F32 after conversion. */
+        if (in_type != RAY_F64 && in_type != RAY_F32 &&
+            in_type != RAY_I64 && in_type != RAY_TIMESTAMP &&
+            in_type != RAY_I32 && in_type != RAY_DATE && in_type != RAY_TIME &&
+            in_type != RAY_I16 && in_type != RAY_U8 && in_type != RAY_BOOL) {
+            return EW_UNARY_CAST_F32;
+        }
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            float* dst = (float*)ray_data(result) + out_off;
+            if (in_type == RAY_F64) {
+                /* Saturate past the F32 range, as the `as` builtin does. */
+                const double* src = (const double*)m.morsel_ptr;
+                for (int64_t i = 0; i < n; i++) dst[i] = ray_cast_f64_to_f32_null(src[i]);
+            } else if (in_type == RAY_F32) {
+                memcpy(dst, m.morsel_ptr, (size_t)n * sizeof(float));
+            } else if (in_type == RAY_I64 || in_type == RAY_TIMESTAMP) {
+                const int64_t* src = (const int64_t*)m.morsel_ptr;
+                for (int64_t i = 0; i < n; i++) dst[i] = (float)src[i];
+            } else if (in_type == RAY_I32 || in_type == RAY_DATE || in_type == RAY_TIME) {
+                const int32_t* src = (const int32_t*)m.morsel_ptr;
+                for (int64_t i = 0; i < n; i++) dst[i] = (float)src[i];
+            } else if (in_type == RAY_I16) {
+                const int16_t* src = (const int16_t*)m.morsel_ptr;
+                for (int64_t i = 0; i < n; i++) dst[i] = (float)src[i];
+            } else {
+                const uint8_t* src = (const uint8_t*)m.morsel_ptr;
+                for (int64_t i = 0; i < n; i++) dst[i] = (float)src[i];
+            }
+            out_off += n;
+        }
+    } else if (in_type == RAY_F32 && out_type == RAY_F32) {
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            float* src = (float*)m.morsel_ptr;
+            float* dst = (float*)ray_data(result) + out_off;
+            switch (opc) {
+                case OP_NEG:   for (int64_t i=0;i<n;i++) dst[i] = -src[i]; break;
+                case OP_ABS:   for (int64_t i=0;i<n;i++) dst[i] = fabsf(src[i]); break;
+                case OP_CEIL:  for (int64_t i=0;i<n;i++) dst[i] = ceilf(src[i]); break;
+                case OP_FLOOR: for (int64_t i=0;i<n;i++) dst[i] = floorf(src[i]); break;
+                case OP_ROUND: for (int64_t i=0;i<n;i++) dst[i] = roundf(src[i]); break;
+                default:       for (int64_t i=0;i<n;i++) dst[i] = src[i]; break;
+            }
+            out_off += n;
+        }
+    } else if (in_type == RAY_F32 && out_type == RAY_F64) {
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            float* src = (float*)m.morsel_ptr;
+            double* dst = (double*)ray_data(result) + out_off;
+            switch (opc) {
+                case OP_SQRT:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(sqrt((double)src[i])); break;
+                case OP_LOG:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(log((double)src[i])); break;
+                case OP_EXP:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(exp((double)src[i])); break;
+                case OP_SIN:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(sin((double)src[i])); break;
+                case OP_ASIN:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(asin((double)src[i])); break;
+                case OP_COS:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(cos((double)src[i])); break;
+                case OP_ACOS:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(acos((double)src[i])); break;
+                case OP_TAN:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(tan((double)src[i])); break;
+                case OP_ATAN:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(atan((double)src[i])); break;
+                case OP_RECIPROCAL:
+                    for (int64_t i=0;i<n;i++) dst[i] = src[i] != 0.0f ? ray_f64_fin(1.0 / (double)src[i]) : NULL_F64;
+                    break;
+                default:       for (int64_t i=0;i<n;i++) dst[i] = (double)src[i]; break;
+            }
+            out_off += n;
+        }
+    } else if (in_type == RAY_F32 && out_type == RAY_I64) {
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            float* src = (float*)m.morsel_ptr;
+            int64_t* dst = (int64_t*)ray_data(result) + out_off;
+            if (opc == OP_SIGNUM)
+                for (int64_t i=0;i<n;i++) dst[i] = (src[i] > 0.0f) - (src[i] < 0.0f);
+            else
+                /* A float null, ±inf or an out-of-range value has no int64_t:
+                 * a raw cast is undefined (#1343). */
+                for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null((double)src[i]);
+            out_off += n;
+        }
+    } else if (in_type == RAY_F64 && out_type == RAY_F64) {
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            double* src = (double*)m.morsel_ptr;
+            double* dst = (double*)ray_data(result) + out_off;
+            switch (opc) {
+                /* Single-null float model: SQRT/LOG/EXP can map finite→non-finite
+                 * → canonicalize to NULL_F64 (HAS_NULLS via post-scan below).
+                 * NEG/ABS/CEIL/FLOOR/ROUND of finite stay finite. */
+                case OP_NEG:   for (int64_t i=0;i<n;i++) dst[i] = -src[i]; break;
+                case OP_ABS:   for (int64_t i=0;i<n;i++) dst[i] = fabs(src[i]); break;
+                case OP_SQRT:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(sqrt(src[i])); break;
+                case OP_LOG:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(log(src[i])); break;
+                case OP_EXP:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(exp(src[i])); break;
+                case OP_SIN:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(sin(src[i])); break;
+                case OP_ASIN:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(asin(src[i])); break;
+                case OP_COS:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(cos(src[i])); break;
+                case OP_ACOS:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(acos(src[i])); break;
+                case OP_TAN:   for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(tan(src[i])); break;
+                case OP_ATAN:  for (int64_t i=0;i<n;i++) dst[i] = ray_f64_fin(atan(src[i])); break;
+                case OP_RECIPROCAL:
+                    for (int64_t i=0;i<n;i++) dst[i] = src[i] != 0.0 ? ray_f64_fin(1.0 / src[i]) : NULL_F64;
+                    break;
+                case OP_CEIL:  for (int64_t i=0;i<n;i++) dst[i] = ceil(src[i]); break;
+                case OP_FLOOR: for (int64_t i=0;i<n;i++) dst[i] = floor(src[i]); break;
+                case OP_ROUND: for (int64_t i=0;i<n;i++) dst[i] = round(src[i]); break;
+                default:       for (int64_t i=0;i<n;i++) dst[i] = src[i]; break;
+            }
+            out_off += n;
+        }
+    } else if (in_type == RAY_F64 && out_type == RAY_I64) {
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            double* src = (double*)m.morsel_ptr;
+            int64_t* dst = (int64_t*)((char*)ray_data(result) + out_off * sizeof(int64_t));
+            switch (opc) {
+                /* Through ray_cast_f64_to_i64_null: a raw cast of a null,
+                 * ±inf or out-of-range result is undefined (#1343). */
+                case OP_NEG:   for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(-src[i]); break;
+                case OP_ABS:   for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(fabs(src[i])); break;
+                case OP_SQRT:  for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(sqrt(src[i])); break;
+                case OP_LOG:   for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(log(src[i])); break;
+                case OP_EXP:   for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(exp(src[i])); break;
+                case OP_SIGNUM:for (int64_t i=0;i<n;i++) dst[i] = (src[i] > 0.0) - (src[i] < 0.0); break;
+                case OP_CEIL:  for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(ceil(src[i])); break;
+                case OP_FLOOR: for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(floor(src[i])); break;
+                case OP_ROUND: for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(round(src[i])); break;
+                default:       for (int64_t i=0;i<n;i++) dst[i] = ray_cast_f64_to_i64_null(src[i]); break;
+            }
+            out_off += n;
+        }
+    } else if (in_type == RAY_I64 && out_type == RAY_I64) {
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            int64_t* src = (int64_t*)m.morsel_ptr;
+            int64_t* dst = (int64_t*)((char*)ray_data(result) + out_off * sizeof(int64_t));
+            switch (opc) {
+                /* Unsigned arithmetic avoids UB on INT64_MIN */
+                case OP_NEG: for (int64_t i=0;i<n;i++) dst[i]=(int64_t)(-(uint64_t)src[i]); break;
+                case OP_ABS: for (int64_t i=0;i<n;i++) dst[i]=src[i]<0?(int64_t)(-(uint64_t)src[i]):src[i]; break;
+                case OP_SIGNUM: for (int64_t i=0;i<n;i++) dst[i]=(src[i]>0)-(src[i]<0); break;
+                default:     for (int64_t i=0;i<n;i++) dst[i]=src[i]; break;
+            }
+            out_off += n;
+        }
+    } else if (in_type == RAY_I64 && out_type == RAY_F64) {
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            int64_t* src = (int64_t*)m.morsel_ptr;
+            double* dst = (double*)ray_data(result) + out_off;
+            switch (opc) {
+                case OP_NEG:  for (int64_t i=0;i<n;i++) dst[i]=-(double)src[i]; break;
+                case OP_SQRT: for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(sqrt((double)src[i])); break;
+                case OP_LOG:  for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(log((double)src[i])); break;
+                case OP_EXP:  for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(exp((double)src[i])); break;
+                case OP_SIN:  for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(sin((double)src[i])); break;
+                case OP_ASIN: for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(asin((double)src[i])); break;
+                case OP_COS:  for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(cos((double)src[i])); break;
+                case OP_ACOS: for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(acos((double)src[i])); break;
+                case OP_TAN:  for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(tan((double)src[i])); break;
+                case OP_ATAN: for (int64_t i=0;i<n;i++) dst[i]=ray_f64_fin(atan((double)src[i])); break;
+                case OP_RECIPROCAL:
+                    for (int64_t i=0;i<n;i++) dst[i]=src[i] != 0 ? ray_f64_fin(1.0 / (double)src[i]) : NULL_F64;
+                    break;
+                default:      for (int64_t i=0;i<n;i++) dst[i]=(double)src[i]; break;
+            }
+            out_off += n;
+        }
+    } else if (out_type == RAY_F64 && (in_type == RAY_I32 || in_type == RAY_I16 ||
+                                       in_type == RAY_U8 || in_type == RAY_BOOL)) {
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            double* dst = (double*)ray_data(result) + out_off;
+            #define SRC_NARROW_D(i) \
+                (in_type == RAY_I32 ? (double)((int32_t*)m.morsel_ptr)[i] : \
+                 in_type == RAY_I16 ? (double)((int16_t*)m.morsel_ptr)[i] : \
+                                      (double)((uint8_t*)m.morsel_ptr)[i])
+            switch (opc) {
+                case OP_SQRT:  for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(sqrt(v)); } break;
+                case OP_LOG:   for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(log(v)); } break;
+                case OP_EXP:   for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(exp(v)); } break;
+                case OP_SIN:   for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(sin(v)); } break;
+                case OP_ASIN:  for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(asin(v)); } break;
+                case OP_COS:   for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(cos(v)); } break;
+                case OP_ACOS:  for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(acos(v)); } break;
+                case OP_TAN:   for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(tan(v)); } break;
+                case OP_ATAN:  for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=ray_f64_fin(atan(v)); } break;
+                case OP_RECIPROCAL:
+                    for (int64_t i=0;i<n;i++){ double v=SRC_NARROW_D(i); dst[i]=v != 0.0 ? ray_f64_fin(1.0 / v) : NULL_F64; }
+                    break;
+                default:
+                    for (int64_t i=0;i<n;i++) dst[i]=SRC_NARROW_D(i);
+                    break;
+            }
+            #undef SRC_NARROW_D
+            out_off += n;
+        }
+    } else if (opc == OP_SIGNUM && out_type == RAY_I64 &&
+               (in_type == RAY_I32 || in_type == RAY_I16 ||
+                in_type == RAY_U8 || in_type == RAY_BOOL)) {
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            int64_t* dst = (int64_t*)((char*)ray_data(result) + out_off * sizeof(int64_t));
+            if (in_type == RAY_I32) {
+                int32_t* src = (int32_t*)m.morsel_ptr;
+                for (int64_t i=0;i<n;i++) dst[i]=(src[i]>0)-(src[i]<0);
+            } else if (in_type == RAY_I16) {
+                int16_t* src = (int16_t*)m.morsel_ptr;
+                for (int64_t i=0;i<n;i++) dst[i]=(src[i]>0)-(src[i]<0);
+            } else {
+                uint8_t* src = (uint8_t*)m.morsel_ptr;
+                for (int64_t i=0;i<n;i++) dst[i]=src[i] ? 1 : 0;
+            }
+            out_off += n;
+        }
+    } else if (in_type == RAY_I64 && out_type == RAY_BOOL && opc == OP_CAST) {
+        {
+            /* BOOL has no null: NULL_I64 is not true (#3029). */
+            while (ew_morsel_next(&m)) {
+                int64_t n = m.morsel_len;
+                int64_t* src = (int64_t*)m.morsel_ptr;
+                uint8_t* dst = (uint8_t*)((char*)ray_data(result) + out_off);
+                for (int64_t i = 0; i < n; i++)
+                    dst[i] = (src[i] != 0 && src[i] != NULL_I64) ? 1 : 0;
+                out_off += n;
+            }
+        }
+    } else if (opc == OP_NOT) {
+        /* `not` is true for zero, and for a null as in the eval path (a null
+         * is not true).  Every numeric source width: BOOL / U8 bytes, I16,
+         * I32 and the DATE / TIME lanes, I64 and TIMESTAMP, F32, F64. */
+        int8_t it = expr_cast_lane_type(in_type);
+        if (it != RAY_F64 && it != RAY_F32 && it != RAY_I64 && it != RAY_I32 &&
+            it != RAY_I16 && it != RAY_U8 && it != RAY_BOOL) {
+            return EW_UNARY_NOT;
+        }
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            uint8_t* dst = (uint8_t*)((char*)ray_data(result) + out_off);
+            if (it == RAY_F64) {
+                const double* src = (const double*)m.morsel_ptr;
+                for (int64_t i = 0; i < n; i++) dst[i] = !(src[i] != 0.0 && src[i] == src[i]);
+            } else if (it == RAY_F32) {
+                const float* src = (const float*)m.morsel_ptr;
+                for (int64_t i = 0; i < n; i++) dst[i] = !(src[i] != 0.0f && src[i] == src[i]);
+            } else if (it == RAY_I64) {
+                const int64_t* src = (const int64_t*)m.morsel_ptr;
+                for (int64_t i = 0; i < n; i++) dst[i] = src[i] == 0 || src[i] == NULL_I64;
+            } else if (it == RAY_I32) {
+                const int32_t* src = (const int32_t*)m.morsel_ptr;
+                for (int64_t i = 0; i < n; i++) dst[i] = src[i] == 0 || src[i] == NULL_I32;
+            } else if (it == RAY_I16) {
+                const int16_t* src = (const int16_t*)m.morsel_ptr;
+                for (int64_t i = 0; i < n; i++) dst[i] = src[i] == 0 || src[i] == NULL_I16;
+            } else {
+                const uint8_t* src = (const uint8_t*)m.morsel_ptr;
+                for (int64_t i = 0; i < n; i++) dst[i] = !src[i];
+            }
+            out_off += n;
+        }
+    } else if ((opc == OP_NEG || opc == OP_ABS) && in_type == out_type &&
+               (in_type == RAY_I32 || in_type == RAY_I16)) {
+        /* neg / abs over a narrow integer keeps its width and wraps there,
+         * as the builtins do.  Without this arm the result was allocated
+         * and never written (a query that fell back here, e.g. once the
+         * fused program ran out of registers, read garbage). */
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            if (in_type == RAY_I32) {
+                const int32_t* src = (const int32_t*)m.morsel_ptr;
+                int32_t* dst = (int32_t*)ray_data(result) + out_off;
+                if (opc == OP_NEG) for (int64_t i = 0; i < n; i++) dst[i] = (int32_t)(0u - (uint32_t)src[i]);
+                else for (int64_t i = 0; i < n; i++) dst[i] = src[i] < 0 ? (int32_t)(0u - (uint32_t)src[i]) : src[i];
+            } else {
+                const int16_t* src = (const int16_t*)m.morsel_ptr;
+                int16_t* dst = (int16_t*)ray_data(result) + out_off;
+                if (opc == OP_NEG) for (int64_t i = 0; i < n; i++) dst[i] = (int16_t)(uint16_t)(0u - (uint16_t)src[i]);
+                else for (int64_t i = 0; i < n; i++) dst[i] = src[i] < 0 ? (int16_t)(uint16_t)(0u - (uint16_t)src[i]) : src[i];
+            }
+            out_off += n;
+        }
+    } else if (opc == OP_CAST && in_type == RAY_F32 &&
+               (out_type == RAY_I32 || out_type == RAY_I16 ||
+                out_type == RAY_U8 || out_type == RAY_BOOL)) {
+        /* F32 to a narrow type: as the F64 arm below, through double. */
+        size_t osz = ray_elem_size(out_type);
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            const float* src = (const float*)m.morsel_ptr;
+            char* dst = (char*)ray_data(result) + (size_t)out_off * osz;
+            for (int64_t i = 0; i < n; i++) {
+                double v = (double)src[i];
+                if (out_type == RAY_I32)      ((int32_t*)dst)[i] = ray_cast_f64_to_i32_null(v);
+                else if (out_type == RAY_I16) ((int16_t*)dst)[i] = ray_cast_f64_to_i16_null(v);
+                else if (out_type == RAY_U8)  ((uint8_t*)dst)[i] = ray_cast_f64_to_u8_null(v);
+                else                          ((uint8_t*)dst)[i] = ray_cast_f64_to_bool_null(v);
+            }
+            out_off += n;
+        }
+    } else if (opc == OP_CAST && (out_type == RAY_I32 || out_type == RAY_I16 ||
+                                  out_type == RAY_U8 || out_type == RAY_BOOL) &&
+               (expr_cast_lane_type(in_type) == RAY_I32 || in_type == RAY_I16 ||
+                in_type == RAY_U8 || in_type == RAY_BOOL) &&
+               expr_cast_lane_type(in_type) != expr_cast_lane_type(out_type)) {
+        /* Narrow to narrow: the arms below widen a narrow source to I64 or
+         * F64 only, and wrote 8-byte doubles into these narrower targets. */
+        int8_t it = expr_cast_lane_type(in_type);
+        size_t osz = ray_elem_size(out_type);
+        while (ew_morsel_next(&m)) {
+            int64_t n = m.morsel_len;
+            char* dst = (char*)ray_data(result) + (size_t)out_off * osz;
+            for (int64_t i = 0; i < n; i++) {
+                int64_t v = it == RAY_I32 ? (int64_t)((const int32_t*)m.morsel_ptr)[i]
+                          : it == RAY_I16 ? (int64_t)((const int16_t*)m.morsel_ptr)[i]
+                          :                 (int64_t)((const uint8_t*)m.morsel_ptr)[i];
+                if (out_type == RAY_I32)      ((int32_t*)dst)[i] = (int32_t)v;
+                else if (out_type == RAY_I16) ((int16_t*)dst)[i] = (int16_t)v;
+                else if (out_type == RAY_U8)  ((uint8_t*)dst)[i] = (uint8_t)v;
+                else /* BOOL: a null sentinel is not true (#3029). */
+                    ((uint8_t*)dst)[i] = v != 0 && !(it == RAY_I32 && v == NULL_I32) &&
+                                         !(it == RAY_I16 && v == NULL_I16);
+            }
+            out_off += n;
+        }
+    } else if (opc == OP_CAST) {
+        /* A temporal target or source is its lane type (TIMESTAMP ≡ I64,
+         * DATE / TIME ≡ I32); an equal-lane cast is a retag copy. */
+        int8_t it = expr_cast_lane_type(in_type);
+        int8_t ot = expr_cast_lane_type(out_type);
+        if (it == ot) {
+            size_t esz = ray_elem_size(ot);
+            while (ew_morsel_next(&m)) {
+                int64_t n = m.morsel_len;
+                memcpy((char*)ray_data(result) + (size_t)out_off * esz,
+                       m.morsel_ptr, (size_t)n * esz);
+                out_off += n;
+            }
+        } else
+        /* CAST from narrow integer types (I32/I16/U8/BOOL) to I64/F64.
+         * The lane types are loop-invariant; select the typed read outside
+         * the loop. */
+        if (it == RAY_I32) {
+            if (ot == RAY_I64) {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    int32_t* src = (int32_t*)m.morsel_ptr;
+                    int64_t* dst = (int64_t*)((char*)ray_data(result) + out_off * sizeof(int64_t));
+                    for (int64_t i = 0; i < n; i++) dst[i] = (int64_t)src[i];
+                    out_off += n;
+                }
+            } else {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    int32_t* src = (int32_t*)m.morsel_ptr;
+                    double* dst = (double*)ray_data(result) + out_off;
+                    for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
+                    out_off += n;
+                }
+            }
+        } else if (it == RAY_I16) {
+            if (ot == RAY_I64) {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    int16_t* src = (int16_t*)m.morsel_ptr;
+                    int64_t* dst = (int64_t*)((char*)ray_data(result) + out_off * sizeof(int64_t));
+                    for (int64_t i = 0; i < n; i++) dst[i] = (int64_t)src[i];
+                    out_off += n;
+                }
+            } else {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    int16_t* src = (int16_t*)m.morsel_ptr;
+                    double* dst = (double*)ray_data(result) + out_off;
+                    for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
+                    out_off += n;
+                }
+            }
+        } else if (it == RAY_U8 || it == RAY_BOOL) {
+            if (ot == RAY_I64) {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    uint8_t* src = (uint8_t*)m.morsel_ptr;
+                    int64_t* dst = (int64_t*)((char*)ray_data(result) + out_off * sizeof(int64_t));
+                    for (int64_t i = 0; i < n; i++) dst[i] = (int64_t)src[i];
+                    out_off += n;
+                }
+            } else {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    uint8_t* src = (uint8_t*)m.morsel_ptr;
+                    double* dst = (double*)ray_data(result) + out_off;
+                    for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
+                    out_off += n;
+                }
+            }
+        } else if (it == RAY_I64) {
+            /* Narrowing I64 → I32/I16/U8/BOOL: truncate.  An I64 input to F64
+             * took the branch above, but a TIMESTAMP one arrives here; with no
+             * F64 arm it left the result unwritten (#1573). */
+            if (ot == RAY_F64) {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    int64_t* src = (int64_t*)m.morsel_ptr;
+                    double* dst = (double*)ray_data(result) + out_off;
+                    for (int64_t i = 0; i < n; i++) dst[i] = (double)src[i];
+                    out_off += n;
+                }
+            } else if (ot == RAY_I32) {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    int64_t* src = (int64_t*)m.morsel_ptr;
+                    int32_t* dst = (int32_t*)((char*)ray_data(result) + out_off * sizeof(int32_t));
+                    for (int64_t i = 0; i < n; i++) dst[i] = (int32_t)src[i];
+                    out_off += n;
+                }
+            } else if (ot == RAY_I16) {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    int64_t* src = (int64_t*)m.morsel_ptr;
+                    int16_t* dst = (int16_t*)((char*)ray_data(result) + out_off * sizeof(int16_t));
+                    for (int64_t i = 0; i < n; i++) dst[i] = (int16_t)src[i];
+                    out_off += n;
+                }
+            } else if (ot == RAY_U8 || ot == RAY_BOOL) {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    int64_t* src = (int64_t*)m.morsel_ptr;
+                    uint8_t* dst = (uint8_t*)((char*)ray_data(result) + out_off);
+                    /* BOOL: collapse non-zero to 1, NULL_I64 is not true
+                     * (#3029); U8: low byte. */
+                    if (ot == RAY_BOOL)
+                        for (int64_t i = 0; i < n; i++) dst[i] = (src[i] != 0 && src[i] != NULL_I64) ? 1 : 0;
+                    else
+                        for (int64_t i = 0; i < n; i++) dst[i] = (uint8_t)src[i];
+                    out_off += n;
+                }
+            }
+        } else if (it == RAY_F64) {
+            /* Narrowing F64 → I32/I16/U8/BOOL: float truncation. */
+            if (ot == RAY_I32) {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    double* src = (double*)m.morsel_ptr;
+                    int32_t* dst = (int32_t*)((char*)ray_data(result) + out_off * sizeof(int32_t));
+                    for (int64_t i = 0; i < n; i++) dst[i] = ray_cast_f64_to_i32_null(src[i]);
+                    out_off += n;
+                }
+            } else if (ot == RAY_I16) {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    double* src = (double*)m.morsel_ptr;
+                    int16_t* dst = (int16_t*)((char*)ray_data(result) + out_off * sizeof(int16_t));
+                    for (int64_t i = 0; i < n; i++) dst[i] = ray_cast_f64_to_i16_null(src[i]);
+                    out_off += n;
+                }
+            } else if (ot == RAY_U8 || ot == RAY_BOOL) {
+                while (ew_morsel_next(&m)) {
+                    int64_t n = m.morsel_len;
+                    double* src = (double*)m.morsel_ptr;
+                    uint8_t* dst = (uint8_t*)((char*)ray_data(result) + out_off);
+                    if (ot == RAY_BOOL)
+                        /* Non-zero values become true; NaN (null) false. */
+                        for (int64_t i = 0; i < n; i++)
+                            dst[i] = ray_cast_f64_to_bool_null(src[i]);
+                    else
+                        for (int64_t i = 0; i < n; i++) dst[i] = ray_cast_f64_to_u8_null(src[i]);
+                    out_off += n;
+                }
+            }
+        }
+    } else {
+        /* No kernel for this input: the result was never written.  A value
+         * of a type the node was not planned for (a text column where a
+         * number was planned) raises as the builtin does. */
+        return EW_UNARY_NONE;
+    }
+    return EW_UNARY_OK;
 }
 
 /* Inner loop for binary element-wise string comparison over [start, end) */
@@ -6269,18 +6489,23 @@ static void binary_range(ray_op_t* op, int8_t out_type,
                 } else if (idiv_i64_inline_gate) {
                     /* Gate rides inside the divide loop: each element is read
                      * once, range-checked in-register, and divided by the
-                     * vectorizable double kernel.  If any element (or a null,
-                     * which is INT64_MIN and therefore out of range) failed the
-                     * check, the whole range is recomputed by the exact int64
-                     * kernel — the same all-or-nothing decision the pre-pass
-                     * gate makes, without the extra streaming pass. */
+                     * vectorizable double kernel.  If any non-null element
+                     * fails the check, the whole range is recomputed by the
+                     * exact int64 kernel — the same all-or-nothing decision
+                     * the pre-pass gate makes, without the extra streaming
+                     * pass.  A null row of an operand that holds nulls passes
+                     * the gate: whatever lands on it, the caller's null pass
+                     * puts the null there (lx / rx: the sentinel, else 0,
+                     * which is in range anyway). */
                     int bad = 0;
+                    const int64_t lx = vec_may_have_nulls(lhs) ? NULL_I64 : 0;
                     if (rp_i64) {
                         const int64_t* lv = lp_i64; const int64_t* rv = rp_i64;
+                        const int64_t rx = vec_may_have_nulls(rhs) ? NULL_I64 : 0;
                         for (int64_t i=0;i<n;i++) {
                             int64_t li=lv[i], ri=rv[i];
-                            bad |= !i64_dbl_exact(li);
-                            bad |= !i64_dbl_exact(ri);
+                            bad |= !i64_dbl_exact(li) & (li != lx);
+                            bad |= !i64_dbl_exact(ri) & (ri != rx);
                             odst[i] = ri!=0 ? ray_cast_f64_to_i64_null(floor((double)li/(double)ri)) : 0;
                         }
                     } else {
@@ -6288,7 +6513,7 @@ static void binary_range(ray_op_t* op, int8_t out_type,
                         const int64_t* lv = lp_i64; double rd = (double)r_i64;
                         for (int64_t i=0;i<n;i++) {
                             int64_t li=lv[i];
-                            bad |= !i64_dbl_exact(li);
+                            bad |= !i64_dbl_exact(li) & (li != lx);
                             odst[i] = r_i64!=0 ? ray_cast_f64_to_i64_null(floor((double)li/rd)) : 0;
                         }
                     }
@@ -6482,6 +6707,11 @@ typedef struct {
      * sets xbad on a zero or null (xbar_range_bad). */
     bool            xbar_scan;
     int             xbad;
+    /* The null pass each task runs over the rows it computed (all of
+     * [start, end), selected or not, as the whole-vector passes did);
+     * nulls is set when one wrote a sentinel. */
+    ew_nullpass_t   np;
+    int             nulls;
 } par_binary_ctx_t;
 
 static void par_binary_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t end) {
@@ -6494,6 +6724,9 @@ static void par_binary_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t 
                      start, end);
         if (RAY_UNLIKELY(c->xbar_scan) && xbar_range_bad(c->rhs, start, end))
             __atomic_store_n(&c->xbad, 1, __ATOMIC_RELAXED);
+        if ((c->np.mode != EW_NP_NONE || c->np.zdiv) &&
+            ew_nullpass_range(&c->np, c->result_data, start, end))
+            __atomic_store_n(&c->nulls, 1, __ATOMIC_RELAXED);
         return;
     }
     /* Selection-aware: walk per-morsel and skip RAY_SEL_NONE segments.
@@ -6516,6 +6749,9 @@ static void par_binary_fn(void* ctx, uint32_t worker_id, int64_t start, int64_t 
         if (RAY_UNLIKELY(c->xbar_scan) && xbar_range_bad(c->rhs, s_lo, s_hi))
             __atomic_store_n(&c->xbad, 1, __ATOMIC_RELAXED);
     }
+    if ((c->np.mode != EW_NP_NONE || c->np.zdiv) &&
+        ew_nullpass_range(&c->np, c->result_data, start, end))
+        __atomic_store_n(&c->nulls, 1, __ATOMIC_RELAXED);
 }
 
 /* A vector operand of no numeric type: a symbol column is read for
@@ -6885,6 +7121,60 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
     }
     int xbad = 0;
 
+    /* The null step and the zero-divisor step below, run by the kernel's
+     * own tasks over the rows each computed (ew_nullpass_range) when the
+     * shape allows: no null scalar, and every operand that holds nulls, and
+     * the result, of a numeric-sentinel type.  A step left unsettled here
+     * runs as the per-row pass below. */
+    uint16_t opc = op->opcode;
+    ew_nullpass_t np = {
+        .mode = EW_NP_NONE, .zdiv = EW_ZDIV_NONE,
+        .lt = lhs->type, .rt = rhs->type, .dt = result->type,
+        .lp = l_scalar ? NULL : ray_data(lhs),
+        .rp = r_scalar ? NULL : ray_data(rhs),
+    };
+    bool nulls_done = str_resolved;
+    if (!str_resolved) {
+        bool ln_s = l_scalar && scalar_is_null(lhs);
+        bool rn_s = r_scalar && scalar_is_null(rhs);
+        np.l = !l_scalar && vec_may_have_nulls(lhs);
+        np.r = !r_scalar && vec_may_have_nulls(rhs);
+        if (!ln_s && !rn_s && !np.l && !np.r) {
+            nulls_done = true;   /* no null row anywhere */
+        } else if (!ln_s && !rn_s &&
+                   (!np.l || ew_null_lane(lhs->type)) && (!np.r || ew_null_lane(rhs->type))) {
+            if (op_propagates_null(opc)) {
+                if (ew_null_lane(result->type)) np.mode = EW_NP_PROP;
+                /* a BOOL / U8 result has no null to write */
+                nulls_done = np.mode == EW_NP_PROP ||
+                             result->type == RAY_BOOL || result->type == RAY_U8;
+            } else if (ray_elem_size(result->type) == 1) {
+                /* null as the minimum, as fix_null_comparisons answers */
+                np.mode = EW_NP_CMP;
+                np.fl = opc == OP_LT || opc == OP_LE || opc == OP_NE;
+                np.fr = opc == OP_GT || opc == OP_GE || opc == OP_NE;
+                np.fb = opc == OP_EQ || opc == OP_LE || opc == OP_GE;
+                nulls_done = true;
+            }
+        }
+    }
+    bool zdiv_done = false;
+    if ((opc == OP_DIV || opc == OP_IDIV || opc == OP_MOD) && !(op->flags & OP_FLAG_XBAR) &&
+        !r_scalar) {
+        int8_t rt = rhs->type;
+        uint8_t k = EW_ZDIV_NONE;
+        if (rt == RAY_I64 || rt == RAY_TIMESTAMP) k = EW_ZDIV_I64;
+        else if (rt == RAY_I32 || rt == RAY_DATE || rt == RAY_TIME) k = EW_ZDIV_I32;
+        else if (rt == RAY_I16 && !(opc == OP_IDIV &&
+                 (result->type == RAY_I64 || result->type == RAY_TIMESTAMP))) k = EW_ZDIV_I16;
+        else if ((rt == RAY_U8 && opc != OP_MOD) || rt == RAY_BOOL) k = EW_ZDIV_U8;
+        else if (rt == RAY_F64 && result->type != RAY_F64) k = EW_ZDIV_F64;
+        else if (rt == RAY_F32 && result->type != RAY_F32 && result->type != RAY_F64) k = EW_ZDIV_F32;
+        if (ew_null_lane(result->type)) np.zdiv = k;
+        zdiv_done = k == EW_ZDIV_NONE || ew_null_lane(result->type) ||
+                    result->type == RAY_BOOL || result->type == RAY_U8;
+    }
+
     ray_pool_t* pool = ray_pool_get();
     if (pool && len >= RAY_PARALLEL_THRESHOLD) {
         par_binary_ctx_t ctx = {
@@ -6900,6 +7190,8 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
             .sel_n_segs = 0,
             .xbar_scan  = xbar && !r_scalar,
             .xbad       = 0,
+            .np         = np,
+            .nulls      = 0,
         };
         if (g && g->selection) {
             ray_rowsel_t* sm = ray_rowsel_meta(g->selection);
@@ -6912,12 +7204,16 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
         }
         ray_pool_dispatch(pool, par_binary_fn, &ctx, len);
         xbad = ctx.xbad;
+        if (ctx.nulls) result->attrs |= RAY_ATTR_HAS_NULLS;
     } else {
-        binary_range(op, out_type, lhs, rhs, result, ray_data(result),
+        void* rdata = ray_data(result);
+        binary_range(op, out_type, lhs, rhs, result, rdata,
                      l_scalar, r_scalar,
                      l_f64_val, r_f64_val, l_i64_val, r_i64_val,
                      0, len);
         xbad = xbar && !r_scalar && xbar_range_bad(rhs, 0, len);
+        if ((np.mode != EW_NP_NONE || np.zdiv) && ew_nullpass_range(&np, rdata, 0, len))
+            result->attrs |= RAY_ATTR_HAS_NULLS;
     }
     if (RAY_UNLIKELY(xbad) &&
         (!xdom || xbar_bad_on_kept(xdom, 0, len, rhs->type, ray_data(rhs)))) {
@@ -6935,7 +7231,7 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
      * null-comparison fill: `!= col ""` passing every row and `== col ""`
      * matching none, instead of selecting the empty-string rows by value
      * (which silently drops a `(!= symcol "")` WHERE predicate). */
-    if (!str_resolved) {
+    if (!nulls_done) {
         if (op_propagates_null(op->opcode))
             propagate_nulls_binary(lhs, rhs, result, l_scalar, r_scalar, len);
         else
@@ -6944,11 +7240,12 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
 
     /* Div/mod: mark zero-divisor positions as null.
      * The morsel loop writes 0 for b==0 but can't set bitmap nulls. */
-    uint16_t opc = op->opcode;
     if ((opc == OP_DIV || opc == OP_IDIV || opc == OP_MOD) && !(op->flags & OP_FLAG_XBAR)) {
         if (!r_scalar) {
             int8_t rt = rhs->type;
-            if (rt == RAY_I64 || rt == RAY_TIMESTAMP) {
+            if (zdiv_done) {
+                /* marked by the kernel's tasks (np.zdiv), or no null to mark */
+            } else if (rt == RAY_I64 || rt == RAY_TIMESTAMP) {
                 const int64_t* b = (const int64_t*)ray_data(rhs);
                 for (int64_t i = 0; i < len; i++)
                     if (b[i] == 0) ray_vec_set_null(result, i, true);

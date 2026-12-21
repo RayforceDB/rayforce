@@ -802,6 +802,14 @@ static uint64_t golden_rng(void) { uint64_t x = g_rng; x ^= x << 13; x ^= x >> 7
  * (-1 = selection) and the top-level encoding vector 0 must have, pinned by
  * hand against ray_enc_choose (sizes in the comments).  NULL past the last. */
 static int g_kid[4];   /* pinned child-slot encodings of vector 0 (-1 = unpinned); see golden_kids */
+/* GUID value `id` of the golden cases: 0 is the null GUID; any other id
+ * fills all 16 bytes, so no two ids share a half. */
+static void golden_guid(uint8_t* g, uint32_t id) {
+    memset(g, 0, 16);
+    if (!id) return;
+    uint64_t a = 0x9E3779B97F4A7C15ull * id, b = 0xC2B2AE3D27D4EB4Full * id ^ id;
+    memcpy(g, &a, 8); memcpy(g + 8, &b, 8);
+}
 static ray_t* golden_vec(int i, const char** name, int* force, int* want) {
     for (int j = 0; j < 4; j++) g_kid[j] = -1;
     g_rng = 0x9E3779B97F4A7C15ull + (uint64_t)i;
@@ -931,6 +939,31 @@ static ray_t* golden_vec(int i, const char** name, int* force, int* want) {
                for (int k = 0; k < 1024; k++) { char b[96]; int n = snprintf(b, sizeof b, "https://www.example.com/p/%d?q=%d", k % 97, (k * 31) % 1000);
                                                  v = ray_str_vec_append(v, b, (size_t)n); }
                break; }
+    /* GUID (#2207): by selection.  CONST and RAW as before GUID_DICT; a
+     * GUID_DICT vector makes the file header_version 2 (golden_guid_version). */
+    case 38: { *name = "guid_const"; *want = RAY_ENC_CONST;           /* 16 B */
+               v = ray_vec_new(RAY_GUID, 1024); v->len = 1024;
+               for (int k = 0; k < 1024; k++) golden_guid((uint8_t*)ray_data(v) + k * 16, 7);
+               break; }
+    case 39: { g_kid[1] = RAY_ENC_RLE;
+               *name = "guid_dict_rle"; *want = RAY_ENC_GUID_DICT;     /* 103 entries, runs of 10: codes RLE */
+               v = ray_vec_new(RAY_GUID, 1024); v->len = 1024;
+               for (int k = 0; k < 1024; k++) golden_guid((uint8_t*)ray_data(v) + k * 16, 1 + k / 10);
+               break; }
+    case 40: { g_kid[1] = RAY_ENC_FOR_BP;
+               *name = "guid_dict_nulls"; *want = RAY_ENC_GUID_DICT;   /* 37 values and the null, interleaved: codes FOR_BP w=6 */
+               v = ray_vec_new(RAY_GUID, 1000); v->len = 1000;
+               for (int k = 0; k < 1000; k++) golden_guid((uint8_t*)ray_data(v) + k * 16, k % 5 == 0 ? 0 : 1 + (uint32_t)((uint32_t)k * 2654435761u) % 37);
+               break; }
+    case 41: { g_kid[1] = RAY_ENC_FOR_BP;
+               *name = "guid_dict_len1023"; *want = RAY_ENC_GUID_DICT; /* two values alternating: codes FOR_BP w=1 */
+               v = ray_vec_new(RAY_GUID, 1023); v->len = 1023;
+               for (int k = 0; k < 1023; k++) golden_guid((uint8_t*)ray_data(v) + k * 16, 1 + (k & 1));
+               break; }
+    case 42: { *name = "guid_all_unique"; *want = RAY_ENC_RAW;        /* 1024 entries: RAW */
+               v = ray_vec_new(RAY_GUID, 1024); v->len = 1024;
+               for (int k = 0; k < 1024; k++) golden_guid((uint8_t*)ray_data(v) + k * 16, 1 + (uint32_t)k);
+               break; }
     default: return NULL;
     }
     return v;
@@ -981,6 +1014,9 @@ static void golden_kids(const char* path, int kid[4]) {
             kid[1] = p[8];
             memcpy(&bb, p + 12, 4);
             if (p + 16 + bb < end) kid[2] = p[16 + bb];
+        } else if (d.encoding == RAY_ENC_GUID_DICT && p + 8 <= end) {
+            uint32_t ne; memcpy(&ne, p, 4);                 /* codes after the entries */
+            if (p + 8 + 16ull * ne + 8 <= end) kid[1] = p[8 + 16 * ne];
         } else if (d.encoding == RAY_ENC_DICT && p + 8 <= end) {
             kid[1] = p[0];
             if (p[0] == RAY_ENC_RLE && p + 32 <= end) {
@@ -1041,7 +1077,8 @@ static const char* const g_golden_names[] = {
     "i16_delta_wT", "i32_delta_wT", "i64_delta_wT", "i64_dict_const_child", "i64_rle_values_for",
     "i64_rle_ends_delta", "i64_rle_ends_for", "i64_dict_codes_raw", "sym_w8_for", "sym_w32_rle",
     "f64_alp", "f64_alprd_len1", "f64_alprd_len1023", "f64_dict_signed", "f64_rle", "f32_alp", "f64_alp_trailer",
-    "str_dict", "str_dict_codes_rle", "str_fsst", NULL,
+    "str_dict", "str_dict_codes_rle", "str_fsst", "guid_const", "guid_dict_rle", "guid_dict_nulls",
+    "guid_dict_len1023", "guid_all_unique", NULL,
 };
 
 static test_result_t test_golden_emit(void) {
@@ -1064,6 +1101,25 @@ static test_result_t test_golden_match(void) {
         free(pa); free(pb);
         TEST_ASSERT_FMT(have_fixture, "missing fixture %s", a);
         TEST_ASSERT_FMT(ok, "%s differs from its fixture", names[i]);
+    }
+    PASS();
+}
+
+/* The GUID fixtures' header versions (#2207): 2 exactly where a vector is
+ * GUID_DICT, so RAW / CONST GUID columns stay readable by version-1 readers. */
+static test_result_t test_golden_guid_version(void) {
+    static const struct { const char* name; uint16_t version; } c[] = {
+        { "guid_mixed", 1 }, { "guid_const", 1 }, { "guid_all_unique", 1 },
+        { "guid_dict_rle", 2 }, { "guid_dict_nulls", 2 }, { "guid_dict_len1023", 2 },
+    };
+    for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
+        char p[256]; snprintf(p, sizeof p, "%s/%s.bin", ENC_GOLDEN_DIR, c[i].name);
+        size_t n; uint8_t* b = read_file(p, &n);
+        TEST_ASSERT_FMT(b && n >= 96, "missing fixture %s", p);
+        ray_enc_hdr_t eh; memcpy(&eh, b + 32, 64);
+        free(b);
+        TEST_ASSERT_FMT(eh.header_version == c[i].version, "%s: header_version %u, want %u",
+                        c[i].name, eh.header_version, c[i].version);
     }
     PASS();
 }
@@ -1622,6 +1678,7 @@ const test_entry_t encfmt_entries[] = {
     { "encfmt/golden_emit",               test_golden_emit,               encfmt_setup, encfmt_teardown },
     { "encfmt/golden_match",              test_golden_match,              encfmt_setup, encfmt_teardown },
     { "encfmt/golden_stream", test_golden_stream, encfmt_setup, encfmt_teardown },
+    { "encfmt/golden_guid_version", test_golden_guid_version, encfmt_setup, encfmt_teardown },
     { "encfmt/chunks_core_count",         test_chunks_core_count,         encfmt_setup, encfmt_teardown },
     { "encfmt/chunks_cancelled",          test_chunks_cancelled,          encfmt_setup, encfmt_teardown },
     { NULL, NULL, NULL, NULL },

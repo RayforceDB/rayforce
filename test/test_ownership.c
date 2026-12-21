@@ -320,11 +320,12 @@ static test_result_t test_own_vec_set_takes(void) {
 static test_result_t test_own_error_arguments(void) {
     ray_heap_gc();
     TEST_ASSERT_TRUE(ray_mem_trace_begin());
-    ray_t* e = ray_error("type", "in");
+    ray_t* e = ray_error("domain", "in");
     ray_t* r = ray_table_validate_rectangular(e, "ctx");
     TEST_ASSERT_TRUE(RAY_IS_ERR(r));
     TEST_ASSERT_TRUE(r != e);
-    TEST_ASSERT_TRUE(strcmp(ray_err_code(r), "type") == 0);
+    TEST_ASSERT_TRUE(strcmp(ray_err_code(r), "domain") == 0);   /* e's code, not "type" */
+    TEST_ASSERT_TRUE(strcmp(ray_err_code(e), "domain") == 0);
     ray_error_free(r);
     ray_t* s = ray_fmt(e, 0);                  /* formatted: a string */
     TEST_ASSERT_FALSE(RAY_IS_ERR(s));
@@ -335,6 +336,45 @@ static test_result_t test_own_error_arguments(void) {
     TEST_ASSERT_TRUE(s != e);
     ray_error_free(s);
     ray_error_free(e);                         /* the caller's, freed once */
+    ray_heap_gc();
+    ray_mem_trace_t tr; ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.net_bytes, 0);
+    PASS();
+}
+
+/* NULL and an error given as tbl are not wrong tags to the table writes
+ * (include/rayforce.h, Table API): ray_table_add_col answers the same
+ * pointer, the set writers are no-ops answering RAY_OK and leave the error
+ * as it was, and ray_table_validate_rectangular answers a "type" error for
+ * NULL.  The caller's error is freed once, nothing is left behind. */
+static test_result_t test_own_table_null_and_error_tbl(void) {
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    int64_t id = ray_sym_intern("x", 1);
+    int64_t raw = 1;
+    ray_t* col = ray_vec_from_raw(RAY_I64, &raw, 1);
+
+    ray_t* r = ray_table_validate_rectangular(NULL, "ctx");
+    TEST_ASSERT_TRUE(RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(strcmp(ray_err_code(r), "type") == 0);
+    TEST_ASSERT_TRUE(strncmp(ray_err_msg(r), "ctx", 3) == 0);
+    ray_error_free(r);
+
+    TEST_ASSERT_NULL(ray_table_add_col(NULL, id, col));
+    TEST_ASSERT_EQ_I(ray_table_set_col_name(NULL, 0, id), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_table_set_col_idx(NULL, 0, col), RAY_OK);
+
+    ray_t* e = ray_error("domain", "in");
+    TEST_ASSERT_TRUE(ray_table_add_col(e, id, col) == e);
+    TEST_ASSERT_EQ_I(ray_table_set_col_name(e, 0, id), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_table_set_col_idx(e, 0, col), RAY_OK);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_TRUE(strcmp(ray_err_code(e), "domain") == 0);
+    TEST_ASSERT_TRUE(strcmp(ray_err_msg(e), "in") == 0);
+    ray_error_free(e);                         /* the caller's, freed once */
+
+    TEST_ASSERT_EQ_I(col->rc, 1);              /* not retained by a no-op */
+    ray_release(col);
     ray_heap_gc();
     ray_mem_trace_t tr; ray_mem_trace_end(&tr);
     TEST_ASSERT_EQ_I(tr.net_bytes, 0);
@@ -413,6 +453,7 @@ const test_entry_t ownership_entries[] = {
     { "ownership/select",          test_own_select,         own_setup,     own_teardown },
     { "ownership/vec_set_takes",   test_own_vec_set_takes,  own_setup,     own_teardown },
     { "ownership/error_arguments", test_own_error_arguments, own_setup,    own_teardown },
+    { "ownership/table_null_and_error_tbl", test_own_table_null_and_error_tbl, own_setup, own_teardown },
     { "ownership/ipc_send",        test_own_ipc_send,       own_ipc_setup, own_ipc_teardown },
     { NULL, NULL, NULL, NULL },
 };
