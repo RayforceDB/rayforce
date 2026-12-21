@@ -1858,6 +1858,211 @@ static test_result_t test_repl_help_name(void) {
     PASS();
 }
 
+/* `:ns` — list namespaces and their members (#3075).  Bare `:ns` lists
+ * all namespaces with descriptions; `:ns .csv` lists members with FQN,
+ * args, and summaries.  Also exercises the long-name guard in
+ * print_ns_flat (buffer overflow fix). */
+static test_result_t test_repl_ns(void) {
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    char path[256];
+    char buf[65536];
+
+    /* Bare :ns — lists namespaces */
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch("ns", strlen("ns"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, ".csv") != NULL, "no .csv in :ns output");
+    TEST_ASSERT_FMT(strstr(buf, ".sys") != NULL, "no .sys in :ns output");
+    TEST_ASSERT_FMT(strstr(buf, "namespaces") != NULL, "no count in :ns output");
+
+    /* :ns .csv — lists members */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("ns .csv", strlen("ns .csv"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, ".csv.read") != NULL, "no .csv.read in :ns .csv output");
+    TEST_ASSERT_FMT(strstr(buf, ".csv.write") != NULL, "no .csv.write in :ns .csv output");
+
+    /* :ns on a dict with a key > 512 chars — exercises the print_ns_flat
+     * truncation guard.  The long key must print "(name too long)" and the
+     * short key must still appear.  Without the guard this overflows. */
+    {
+        char eval_buf[700];
+        char long_key[600];
+        memset(long_key, 'a', sizeof long_key - 1);
+        long_key[sizeof long_key - 1] = '\0';
+        snprintf(eval_buf, sizeof eval_buf,
+                 "(set zz_nstest (dict [%s b] [1 2]))", long_key);
+        ray_t* eval_r = ray_eval_str(eval_buf);
+        TEST_ASSERT_FMT(eval_r && !RAY_IS_ERR(eval_r), "dict setup failed");
+        if (eval_r) ray_release(eval_r);
+
+        saved = cap_begin(path, sizeof path);
+        r = ray_syscmd_dispatch("ns zz_nstest", strlen("ns zz_nstest"), &ctx, false);
+        if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+        cap_end(saved, path, buf, sizeof buf);
+        TEST_ASSERT_FMT(strstr(buf, "(name too long)") != NULL,
+                        "guard did not fire for long key, output:\n%.1000s", buf);
+        TEST_ASSERT_FMT(strstr(buf, "zz_nstest.b") != NULL,
+                        "short key missing after long key, output:\n%.1000s", buf);
+
+        /* cleanup */
+        ray_t* del_r = ray_eval_str("(set zz_nstest null)");
+        if (del_r) ray_release(del_r);
+    }
+
+    /* :ns nonexistent — clean error */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("ns .nonexistent", strlen("ns .nonexistent"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "not a namespace") != NULL || strstr(buf, "not found") != NULL,
+                    "no error for nonexistent namespace");
+
+    ray_repl_destroy(repl);
+    PASS();
+}
+
+/* `:example` — usage examples for builtins (#3075). */
+static test_result_t test_repl_example(void) {
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    char path[256];
+    char buf[8192];
+
+    /* :example select — shows examples */
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch("example select", strlen("example select"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "select") != NULL, "no select in :example select output");
+    TEST_ASSERT_FMT(strstr(buf, "from:") != NULL, "no from: in :example select output");
+
+    /* :example with no arg — lists available */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("example", strlen("example"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "Available:") != NULL, "no Available: in bare :example output");
+
+    /* :example nonexistent — clean error */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("example zznope", strlen("example zznope"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "no examples") != NULL, "no error for unknown example");
+
+    ray_repl_destroy(repl);
+    PASS();
+}
+
+/* `:syntax` — syntax reference topics (#3075). */
+static test_result_t test_repl_syntax(void) {
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    char path[256];
+    char buf[8192];
+
+    /* Bare :syntax — overview */
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch("syntax", strlen("syntax"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "Lisp-like") != NULL, "no overview in bare :syntax");
+
+    /* :syntax select — query DSL */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("syntax select", strlen("syntax select"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "from:") != NULL, "no from: in :syntax select");
+    TEST_ASSERT_FMT(strstr(buf, "where:") != NULL, "no where: in :syntax select");
+
+    /* :syntax types — data type literals */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("syntax types", strlen("syntax types"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "Vector:") != NULL, "no Vector: in :syntax types");
+    TEST_ASSERT_FMT(strstr(buf, "Dict:") != NULL, "no Dict: in :syntax types");
+
+    /* :syntax unknown — lists available topics */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("syntax zznope", strlen("syntax zznope"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "unknown topic") != NULL, "no error for unknown syntax topic");
+
+    ray_repl_destroy(repl);
+    PASS();
+}
+
+/* `:howto` — task-oriented recipes (#3075). */
+static test_result_t test_repl_howto(void) {
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    char path[256];
+    char buf[8192];
+
+    /* Bare :howto — lists topics */
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch("howto", strlen("howto"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "join") != NULL, "no join in :howto topic list");
+    TEST_ASSERT_FMT(strstr(buf, "csv") != NULL, "no csv in :howto topic list");
+
+    /* :howto join — runnable example with expected output */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("howto join", strlen("howto join"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "inner-join") != NULL, "no inner-join in :howto join");
+    TEST_ASSERT_FMT(strstr(buf, "Expected output") != NULL, "no Expected output in :howto join");
+
+    /* :howto unknown — lists available */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("howto zznope", strlen("howto zznope"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "unknown topic") != NULL, "no error for unknown howto topic");
+
+    ray_repl_destroy(repl);
+    PASS();
+}
+
+/* `:tutorial` and `:related` — smoke tests (#3075). */
+static test_result_t test_repl_tutorial_related(void) {
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    char path[256];
+    char buf[8192];
+
+    /* :tutorial — guided tour */
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch("tutorial", strlen("tutorial"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "Step 1") != NULL, "no Step 1 in :tutorial");
+
+    /* :related sum — related functions */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("related sum", strlen("related sum"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "avg") != NULL, "no avg in :related sum");
+
+    ray_repl_destroy(repl);
+    PASS();
+}
+
 /* .repl.inspect options whose values are a typed STR vector (as a dict
  * built in C or received over IPC can hold them, unlike a {…} literal's
  * list): the prefix is a fresh atom read out of the vector, and must stay
@@ -3968,6 +4173,11 @@ const test_entry_t repl_entries[] = {
     { "repl/run/piped/help",            test_repl_run_piped_help,                repl_setup, repl_teardown },
     { "repl/run/piped/help_full",       test_repl_run_piped_help_full,           repl_setup, repl_teardown },
     { "repl/help/name",                 test_repl_help_name,                     repl_setup, repl_teardown },
+    { "repl/ns",                        test_repl_ns,                            repl_setup, repl_teardown },
+    { "repl/example",                   test_repl_example,                       repl_setup, repl_teardown },
+    { "repl/syntax",                    test_repl_syntax,                        repl_setup, repl_teardown },
+    { "repl/howto",                     test_repl_howto,                         repl_setup, repl_teardown },
+    { "repl/tutorial_related",          test_repl_tutorial_related,              repl_setup, repl_teardown },
     { "repl/inspect/str_vector_opts",   test_repl_inspect_str_vector_opts,       repl_setup, repl_teardown },
     { "repl/run/piped/clear",           test_repl_run_piped_clear,               repl_setup, repl_teardown },
     { "repl/run/piped/listen_no_arg",   test_repl_run_piped_listen_no_arg,       repl_setup, repl_teardown },
