@@ -36,6 +36,15 @@ const char* ray_sig_usage(const char* name);
  * elements".  NULL for a name without an entry. */
 const char* ray_sig_summary(const char* name);
 
+/* The builtins an undefined `name` of `len` bytes was probably meant to be:
+ * up to RAY_SIG_HINT_N names in out[], and their count (#3084).  A few names
+ * other tools use have a fixed answer; any other gets the one builtin whose
+ * name is a single typo away, and nothing when several are.  Only builtins
+ * their own global still holds are answered.  It reads the static tables
+ * alone, never the globals' names. */
+#define RAY_SIG_HINT_N 2
+int ray_sig_name_hints(const char* name, size_t len, const char* out[RAY_SIG_HINT_N]);
+
 /* An error a builtin returned for a bad call gets the builtin's usage line in the
  * thread's error usage (ray_error_usage), a field of its own next to the message:
  * the caller sees which arguments are expected, of which types and in which order, and

@@ -3941,6 +3941,114 @@ static test_result_t check_pty_comment_only(const char* variant) {
     PASS();
 }
 
+/* What the REPL prints for an undefined bare name, its hint included. */
+#define NAME_ERR(name) "\033[1;31merror: name: '" name "' undefined\033[0m\r\n"
+#define NAME_HINT(text) "\033[90mhint: did you mean " text "\033[0m\r\n"
+
+/* The error of an undefined name is followed by the builtin probably meant,
+ * and by nothing when that is not clear (#3084). */
+static test_result_t check_pty_name_hint(const char* variant) {
+    static const struct { const char* line; const char* reply; } exact[] = {
+        /* the names other tools use */
+        { "cor",   NAME_ERR("cor")   NAME_HINT("'pearson_corr'?") PTY_PROMPT },
+        { "mean",  NAME_ERR("mean")  NAME_HINT("'avg'?") PTY_PROMPT },
+        { "shift", NAME_ERR("shift") NAME_HINT("'lag'?") PTY_PROMPT },
+        { "keys",  NAME_ERR("keys")  NAME_HINT("'key'?") PTY_PROMPT },
+        { "join",  NAME_ERR("join")  NAME_HINT("one of these?\r\n"
+            "  left-join: Left join \xe2\x80\x94 all left rows, unmatched filled with null\r\n"
+            "  inner-join: Inner join \xe2\x80\x94 only matching rows from both sides") PTY_PROMPT },
+        { "index", NAME_ERR("index") NAME_HINT("one of these?\r\n"
+            "  at: Index a collection\r\n"
+            "  find: Find index of first occurrence") PTY_PROMPT },
+        /* one typo: a byte dropped, added, replaced, two swapped */
+        { "coun",    NAME_ERR("coun")    NAME_HINT("'count'?") PTY_PROMPT },
+        { "distiinct", NAME_ERR("distiinct") NAME_HINT("'distinct'?") PTY_PROMPT },
+        { "revarse", NAME_ERR("revarse") NAME_HINT("'reverse'?") PTY_PROMPT },
+        { "evla",    NAME_ERR("evla")    NAME_HINT("'eval'?") PTY_PROMPT },
+        { ".sys.gcc", NAME_ERR(".sys.gcc") NAME_HINT("'.sys.gc'?") PTY_PROMPT },
+        /* several builtins as near: avg and avgs, sect and select */
+        { "avgg",    NAME_ERR("avgg")  PTY_PROMPT },
+        { "slect",   NAME_ERR("slect") PTY_PROMPT },
+        /* none near, two typos, too short, too long */
+        { "zorbit",  NAME_ERR("zorbit") PTY_PROMPT },
+        { "distnt",  NAME_ERR("distnt") PTY_PROMPT },
+        { "tt",      NAME_ERR("tt") PTY_PROMPT },
+        { "countcountcountcountcountcountcountcount",
+          NAME_ERR("countcountcountcountcountcountcountcount") PTY_PROMPT },
+        /* a user's own name is never told, bound or near */
+        { "(set zorbit 1)", "1\r\n" PTY_PROMPT },
+        { "zorbt",   NAME_ERR("zorbt") PTY_PROMPT },
+        /* nor a builtin's name that holds a user's value */
+        { "(set avg 1)", "1\r\n" PTY_PROMPT },
+        { "mean",    NAME_ERR("mean") PTY_PROMPT },
+        { "(set left-join 1)", "1\r\n" PTY_PROMPT },
+        { "join",    NAME_ERR("join") NAME_HINT("'inner-join'?") PTY_PROMPT },
+        { "(set count 1)", "1\r\n" PTY_PROMPT },
+        { "coun",    NAME_ERR("coun") PTY_PROMPT },
+        /* the error a handler gets, and one a user raises, are as before */
+        { "(try (evla 1) (fn [e] (at e 'msg)))", "\"'evla' undefined\"\r\n" PTY_PROMPT },
+        { "(raise \"'evla' undefined\")",
+          "\033[1;31merror: domain: 'evla' undefined\033[0m\r\n" PTY_PROMPT },
+        { "(.repl.complete \"cor\")", "[]\r\n" PTY_PROMPT },
+    };
+    char out[16384];
+    int fd = -1;
+    pid_t pid = pty_start_repl(variant, &fd, out, sizeof(out));
+    TEST_ASSERT_FMT(pid > 0, "%s: no prompt", variant);
+    for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++) {
+        const char* reply = pty_submit(fd, exact[i].line, out, sizeof(out));
+        if (!reply || strcmp(reply, exact[i].reply) != 0) {
+            pty_stop_repl(pid, fd);
+            FAILF("%s: `%s` printed: %s", variant, exact[i].line,
+                  reply ? reply : "(no prompt)");
+        }
+    }
+    /* Under a trace, the hint is the last thing printed. */
+    static const char last[] = "\r\n\r\n" NAME_HINT("'eval'?") PTY_PROMPT;
+    const char* reply = pty_submit(fd, "((fn [x] (evla x)) 1)", out, sizeof(out));
+    bool traced = reply && strstr(reply, "name: 'evla' undefined") &&
+                  strlen(reply) > sizeof(last) - 1 &&
+                  strcmp(reply + strlen(reply) - (sizeof(last) - 1), last) == 0;
+    pty_stop_repl(pid, fd);
+    TEST_ASSERT_FMT(traced, "%s: no hint under the trace", variant);
+    PASS();
+}
+
+/* A name undefined on a server gets no hint: neither as the error an
+ * .ipc.send answers nor in a remote session.  Local names get it again
+ * once the session ends. */
+static test_result_t check_pty_name_hint_remote(void) {
+    repl_server_t s;
+    if (repl_start_server(&s) != 0) FAIL("server start failed");
+    char out[16384], open_line[80], connect_line[80];
+    snprintf(open_line, sizeof(open_line), "(set h (.ipc.open \"127.0.0.1:%u\"))", (unsigned)s.port);
+    snprintf(connect_line, sizeof(connect_line), "(.repl.connect \"127.0.0.1:%u\")", (unsigned)s.port);
+    const struct { const char* line; const char* has; bool hint; } steps[] = {
+        { open_line, "", false },
+        { "(.ipc.send h \"mean\")", "'mean' undefined", false },
+        { "mean", "'mean' undefined", true },
+        { connect_line, "", false },
+        { "mean", "error: name", false },
+        { "(.repl.complet \"a\")", "undefined", false },
+        { "(.repl.disconnect)", "", false },
+        { "mean", "'mean' undefined", true },
+    };
+    int fd = -1;
+    pid_t pid = pty_start_repl("poll-rt", &fd, out, sizeof(out));
+    const char* bad = pid > 0 ? NULL : "(start)";
+    const char* reply = NULL;
+    for (size_t i = 0; !bad && i < sizeof(steps) / sizeof(steps[0]); i++) {
+        reply = pty_submit(fd, steps[i].line, out, sizeof(out));
+        if (!reply || !strstr(reply, steps[i].has) ||
+            (steps[i].has[0] == '\0' && strstr(reply, "rror")) ||
+            (strstr(reply, "hint:") != NULL) != steps[i].hint) bad = steps[i].line;
+    }
+    if (pid > 0) pty_stop_repl(pid, fd);
+    repl_stop_server(&s);
+    TEST_ASSERT_FMT(!bad, "`%s` printed: %s", bad, reply ? reply : "(no prompt)");
+    PASS();
+}
+
 /* A paste mixing comments and forms runs each form once, in order. */
 static test_result_t check_pty_comment_paste(const char* variant) {
     const char* paste =
@@ -4108,6 +4216,30 @@ static test_result_t test_repl_pty_ctrl_c_during_lazy_materialize(void) {
     TEST_ASSERT_FMT(rc == 0, "lazy materialize Ctrl-C failed: %d", rc);
 #endif
     PASS();
+}
+
+static test_result_t test_repl_pty_name_hint(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_name_hint("poll");
+#else
+    PASS();
+#endif
+}
+
+static test_result_t test_repl_pty_no_poll_name_hint(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_name_hint("nopoll");
+#else
+    PASS();
+#endif
+}
+
+static test_result_t test_repl_pty_name_hint_remote(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_name_hint_remote();
+#else
+    PASS();
+#endif
 }
 
 static test_result_t test_repl_pty_comment_only(void) {
@@ -4691,6 +4823,9 @@ const test_entry_t repl_entries[] = {
     { "repl/pty/no_poll_command",            test_repl_pty_no_poll_command,            repl_setup, repl_teardown },
     { "repl/pty/empty_line",                 test_repl_pty_empty_line,                 repl_setup, repl_teardown },
     { "repl/pty/command",                    test_repl_pty_command,                    repl_setup, repl_teardown },
+    { "repl/pty/name_hint",                  test_repl_pty_name_hint,                  repl_setup, repl_teardown },
+    { "repl/pty/no_poll_name_hint",          test_repl_pty_no_poll_name_hint,          repl_setup, repl_teardown },
+    { "repl/pty/name_hint_remote",           test_repl_pty_name_hint_remote,           repl_setup, repl_teardown },
     { "repl/pty/listen_ok",                  test_repl_pty_listen_ok,                  repl_setup, repl_teardown },
     { "repl/run/piped/timeit_lazy",          test_repl_run_piped_timeit_lazy,          repl_setup, repl_teardown },
     { "repl/run/piped/midline",              test_repl_run_piped_midline,              repl_setup, repl_teardown },

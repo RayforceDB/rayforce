@@ -23,6 +23,7 @@
 
 #include "lang/sig.h"
 #include "lang/env.h"
+#include "table/sym.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1044,6 +1045,63 @@ const char* ray_sig_usage(const char* name) {
 const char* ray_sig_summary(const char* name) {
     const ray_sig_entry_t* e = entry_by_full_name(name);
     return e ? e->summary : NULL;
+}
+
+/* Names other languages and tools give a builtin (#3084). */
+static const struct { const char* name; const char* to[RAY_SIG_HINT_N]; } sig_synonyms[] = {
+    {"cor",   {"pearson_corr", NULL}},
+    {"mean",  {"avg", NULL}},
+    {"shift", {"lag", NULL}},
+    {"keys",  {"key", NULL}},
+    {"join",  {"left-join", "inner-join"}},
+    {"index", {"at", "find"}},
+};
+
+/* The lengths a typo is looked for in.  One edit turns a third of all
+ * two-letter names into some builtin, so those say nothing; the upper one is
+ * past the longest builtin's name. */
+#define HINT_LEN_MIN 3
+#define HINT_LEN_MAX 32
+
+/* Is `b` one typo from `a`: a byte added, dropped or replaced, or two
+ * neighbours swapped? */
+static bool one_typo(const char* a, size_t an, const char* b, size_t bn) {
+    if (an > bn) {
+        const char* t = a; a = b; b = t;
+        size_t n = an; an = bn; bn = n;
+    }
+    if (bn - an > 1) return false;
+    size_t i = 0;
+    while (i < an && a[i] == b[i]) i++;
+    if (an != bn) return memcmp(a + i, b + i + 1, an - i) == 0;
+    if (i == an) return false;   /* the same name */
+    if (memcmp(a + i + 1, b + i + 1, an - i - 1) == 0) return true;
+    return i + 1 < an && a[i] == b[i + 1] && a[i + 1] == b[i] &&
+           memcmp(a + i + 2, b + i + 2, an - i - 2) == 0;
+}
+
+int ray_sig_name_hints(const char* name, size_t len, const char* out[RAY_SIG_HINT_N]) {
+    if (len < HINT_LEN_MIN || len > HINT_LEN_MAX) return 0;
+    int n = 0;
+    for (size_t i = 0; i < sizeof sig_synonyms / sizeof *sig_synonyms; i++) {
+        if (strlen(sig_synonyms[i].name) != len || memcmp(sig_synonyms[i].name, name, len)) continue;
+        for (int k = 0; k < RAY_SIG_HINT_N && sig_synonyms[i].to[k]; k++) {
+            const char* to = sig_synonyms[i].to[k];
+            if (ray_env_global_builtin(ray_sym_find(to, strlen(to)))) out[n++] = to;
+        }
+        return n;
+    }
+    const char* hit = NULL;
+    for (size_t i = 0; i < SIG_NITEMS; i++) {
+        size_t nsigs = sizeof sigs / sizeof *sigs;
+        const char* e = i < nsigs ? sigs[i].name : own_sigs[i - nsigs].name;
+        if (!one_typo(name, len, e, strlen(e))) continue;
+        if (hit) return 0;
+        hit = e;
+    }
+    if (!hit || !ray_env_global_builtin(ray_sym_find(hit, strlen(hit)))) return 0;
+    out[0] = hit;
+    return 1;
 }
 
 /* Does `msg` start with `cand` and then a colon, or "expects", "takes" or

@@ -41,10 +41,12 @@
 #include "lang/nfo.h"
 #include "core/termesc.h"   /* every error line and report is escaped (#1935) */
 #include "lang/parse.h"
+#include "lang/sig.h"
 #include "lang/syscmd.h"
 #include "mem/heap.h"
 #include "mem/sys.h"
 #include "ops/ops.h"
+#include "store/serde.h"
 #include "core/profile.h"
 #include "core/qlog.h"
 #include "table/sym.h"
@@ -963,6 +965,36 @@ static void eval_and_print_remote(const char* input) {
     ray_release(resp);
 }
 
+/* Under an undefined-name error, the builtins the name may stand for
+ * (#3084).  The name is read from the message undefined_name_error writes;
+ * the error itself is left as it is. */
+static void repl_print_name_hint(FILE* fp, ray_t* err, bool use_color) {
+    static const char tail[] = "' undefined";
+    const size_t tlen = sizeof(tail) - 1;
+    const char* msg = ray_err_msg(err);
+    size_t n = msg ? strlen(msg) : 0;
+    if (strcmp(ray_err_code(err), "name") != 0 || n <= tlen + 1 || msg[0] != '\'' ||
+        memcmp(msg + n - tlen, tail, tlen) != 0) return;
+
+    const char* to[RAY_SIG_HINT_N];
+    int k = ray_sig_name_hints(msg + 1, n - tlen - 1, to);
+    if (k == 0) return;
+    if (use_color) fprintf(fp, "\033[90m");
+    if (k == 1) {
+        fprintf(fp, "hint: did you mean '%s'?", to[0]);
+    } else {
+        /* Not interchangeable: each with what it does. */
+        fprintf(fp, "hint: did you mean one of these?");
+        for (int i = 0; i < k; i++) {
+            const char* what = ray_sig_summary(to[i]);
+            /* A summary's first clause tells them apart. */
+            fprintf(fp, "\n  %s: %.*s", to[i], what ? (int)strcspn(what, ";.") : 0, what ? what : "");
+        }
+    }
+    if (use_color) fprintf(fp, "\033[0m");
+    fprintf(fp, "\n");
+}
+
 static void eval_and_print(ray_term_t* term, const char* input,
                            bool use_color, bool timeit) {
     /* Remote-REPL redirect: when a session is active every input goes
@@ -1016,6 +1048,7 @@ static void eval_and_print(ray_term_t* term, const char* input,
     ray_t* nfo = ray_nfo_create(RAY_NFO_REPL_NAME, strlen(RAY_NFO_REPL_NAME), input, strlen(input));
     ray_clear_error_trace();
     ray_raise_clear();
+    uint64_t wire_errors = ray_serde_errors_read();
 
     ray_t* parsed = ray_parse_with_nfo(input, nfo);
     if (profiling) ray_profile_tick("parse");
@@ -1068,6 +1101,11 @@ static void eval_and_print(ray_term_t* term, const char* input,
     } else {
         if (result) {
             repl_print_result(stdout, result, use_color);
+            /* Local names, for a person at a terminal: not in a remote
+             * session, nor when a server's error came in meanwhile. */
+            if (RAY_IS_ERR(result) && term && isatty(STDOUT_FILENO) && g_remote_handle < 0 &&
+                ray_serde_errors_read() == wire_errors)
+                repl_print_name_hint(stdout, result, use_color);
             fflush(stdout);
             if (!RAY_IS_ERR(result)) ray_release(result);
         }

@@ -1565,6 +1565,8 @@ bool ray_serde_sym_scratch(uint64_t n, uint64_t limit, uint64_t* cap, uint64_t* 
 
 static _Thread_local int g_de_depth = 0;
 static _Thread_local uint8_t g_de_wire_version = RAY_SERDE_WIRE_VERSION;
+static _Thread_local uint64_t g_de_errors;   /* ray_serde_errors_read */
+uint64_t ray_serde_errors_read(void) { return g_de_errors; }
 
 static ray_t* de_raw_inner(uint8_t* buf, int64_t* len);
 
@@ -2170,6 +2172,7 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
             ? ray_error(code, "%.*s", (int)msg_len, (const char*)buf + 9)
             : ray_error(code, NULL);
         ray_err_set_trace(err, trace);   /* RAY_OOM_OBJ releases it */
+        g_de_errors++;
         *len = rest;
         return err;
     }
