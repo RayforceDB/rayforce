@@ -7124,39 +7124,57 @@ static test_result_t test_len_key_rowwise(void) {
     PASS();
 }
 
-/* A group of most of the rows with values enough is counted over the whole
- * pool (cd_big_group), the others one task per group: over 1.5 M rows in
- * 5001 groups, group 0 holds 1 M rows, more than twice a worker's share at
- * 4 workers.  The operands are expressions over the columns, which the
- * per-group slices count (a plain column with one dominant group goes to
- * the bounded kernel): wide values with nulls and a 0 (v is 0 at row
- * 600011), the same as F64 with a -0.0 beside the 0.0 (one value, as the
- * dedup's key folds them), and values of seven codes.  Each count equals
- * the distinct (k, value) rows counted per k; the wide operands took the
- * large-group route once, the seven codes kept a task (cd_big_wide, below
- * CD_BIG_WORKERS workers). */
+/* A group of most of the rows is counted over the whole pool, the others
+ * one task per group: over 1.5 M rows in 5001 groups, group 0 holds 1 M
+ * rows, more than twice a worker's share at 4 workers.  A sample of the
+ * group's values picks the form: thousands of values go to value buckets
+ * (cd_big_group), a few to per-task tables (cd_big_few).  The operands are
+ * expressions over the columns, which the per-group slices count (a plain
+ * column with one dominant group goes to the bounded kernel):
+ *   buckets: wide values with nulls and a 0 (v is 0 at row 600011); the
+ *     same as F64 with a -0.0 beside the 0.0 (one value, as the dedup's key
+ *     folds them); a SYM of 5000 symbols, whose domain is small enough that
+ *     the bucket tables are capped at twice it (sym_cap_bound);
+ *   few: seven codes; a SYM of seven symbols; a BOOL; a U8 with a 0.
+ * Each count equals the distinct (k, value) rows counted per k, and took
+ * its form once. */
 static test_result_t test_cd_large_group_pool(void) {
+    static const struct { const char* x; bool wide; } cs[] = {
+        { "(* v 2)", true }, { "(* f 2.0)", true }, { "(if (> w 3) s s2)", true },
+        { "(* w 3)", false }, { "(if (> w 3) a b)", false }, { "(> v 300000)", false },
+        { "(as 'U8 (* w 40))", false },
+    };
+    enum { NC = sizeof(cs) / sizeof(cs[0]) };
+    bool eq[NC] = { false };
+    int big[NC], few[NC];
+    for (int c = 0; c < NC; c++) big[c] = few[c] = -1;
     int64_t cores = ray_pool_get() ? (int64_t)ray_pool_total_workers(ray_pool_get()) : 1;
     ray_pool_destroy();
     bool pool_ok = ray_pool_init_total(4) == RAY_OK;
-    ray_t* r = pool_ok ? ray_eval_str("(do (set i (til 1500000)) "
-                                      "(set TB (table [k v w f] (list (if (< i 1000000) 0 (+ 1 (% i 5000))) "
-                                      "  (if (== (% i 89) 0) 0N (% (* i 7919) 600011)) (% i 7) "
-                                      "  (if (== (% i 1013) 0) -0.0 (as 'F64 (if (== (% i 89) 0) 0N (% (* i 7919) 600011))))))) (set i 0) 0)") : NULL;
+    ray_t* r = pool_ok ? ray_eval_str(
+        "(do (set i (til 1500000)) "
+        "(set W (map (fn [x] (format \"s%\" x)) (til 5000))) "
+        "(set TB (table [k v w f s s2 a b] (list (if (< i 1000000) 0 (+ 1 (% i 5000))) "
+        "  (if (== (% i 89) 0) 0N (% (* i 7919) 600011)) (% i 7) "
+        "  (if (== (% i 1013) 0) -0.0 (as 'F64 (if (== (% i 89) 0) 0N (% (* i 7919) 600011)))) "
+        "  (as 'SYM (at W (% (* i 7919) 5000))) (as 'SYM (at W (% (* i 104729) 5000))) "
+        "  (as 'SYM (at W (% i 7))) (as 'SYM (at W (+ 7 (% i 5))))))) (set i 0) (set W 0) 0)") : NULL;
     bool setup_ok = r && !RAY_IS_ERR(r);
     if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
-    static const char* cols[] = { "(* v 2)", "(* w 3)", "(* f 2.0)" };
-    static const int want_big[] = { 1, 0, 1 };
-    bool eq[3] = { false, false, false };
-    int big[3] = { -1, -1, -1 };
-    for (int c = 0; c < 3 && setup_ok; c++) {
+    /* the SYM operand's domain: small enough for the bucket tables' cap */
+    int64_t sym_dc = -1;
+    ray_t* sv = setup_ok ? ray_eval_str("(if (> (at TB 'w) 3) (at TB 's) (at TB 's2))") : NULL;
+    if (sv && !RAY_IS_ERR(sv) && RAY_IS_SYM(sv->type)) sym_dc = ray_sym_domain_count(ray_sym_vec_domain(sv));
+    if (sv && RAY_IS_ERR(sv)) ray_error_free(sv); else if (sv) ray_release(sv);
+    for (int c = 0; c < NC && setup_ok; c++) {
         char q[256];
-        snprintf(q, sizeof(q), "(at (xasc (select {from: (distinct (select {from: TB k: k x: %s})) by: k u: (count x)}) 'k) 'u)", cols[c]);
+        snprintf(q, sizeof(q), "(at (xasc (select {from: (distinct (select {from: TB k: k x: %s})) by: k u: (count x)}) 'k) 'u)", cs[c].x);
         ray_t* want = ray_eval_str(q);
-        snprintf(q, sizeof(q), "(at (xasc (select {from: TB by: k u: (count (distinct %s))}) 'k) 'u)", cols[c]);
+        snprintf(q, sizeof(q), "(at (xasc (select {from: TB by: k u: (count (distinct %s))}) 'k) 'u)", cs[c].x);
         g_ray_profile.active = true;
         ray_t* got = ray_eval_str(q);
         big[c] = cdb_ticks("count-distinct: large group over the pool");
+        few[c] = cdb_ticks("count-distinct: large group of few values over the pool");
         g_ray_profile.active = false;
         g_ray_profile.n = 0;
         eq[c] = want && !RAY_IS_ERR(want) && want->type == RAY_I64 && want->len == 5001 &&
@@ -7172,9 +7190,11 @@ static test_result_t test_cd_large_group_pool(void) {
     TEST_ASSERT_EQ_I(ray_pool_init_total((uint32_t)cores), RAY_OK);
     TEST_ASSERT_TRUE(pool_ok);
     TEST_ASSERT_TRUE(setup_ok);
-    for (int c = 0; c < 3; c++) {
-        TEST_ASSERT_FMT(big[c] == want_big[c], "%s: %d large-group counts", cols[c], big[c]);
-        TEST_ASSERT_FMT(eq[c], "%s: counts", cols[c]);
+    TEST_ASSERT_FMT(sym_dc >= 5000 && sym_dc <= 65536, "SYM operand domain %lld", (long long)sym_dc);
+    for (int c = 0; c < NC; c++) {
+        TEST_ASSERT_FMT(big[c] == (cs[c].wide ? 1 : 0) && few[c] == (cs[c].wide ? 0 : 1),
+                        "%s: %d bucket, %d per-task counts", cs[c].x, big[c], few[c]);
+        TEST_ASSERT_FMT(eq[c], "%s: counts", cs[c].x);
     }
     PASS();
 }
