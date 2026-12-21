@@ -1871,7 +1871,7 @@ static test_result_t test_repl_ns(void) {
 
     /* Bare :ns — lists namespaces */
     int saved = cap_begin(path, sizeof path);
-    ray_t* r = ray_syscmd_dispatch("ns", 2, &ctx, false);
+    ray_t* r = ray_syscmd_dispatch("ns", strlen("ns"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, ".csv") != NULL, "no .csv in :ns output");
@@ -1880,27 +1880,43 @@ static test_result_t test_repl_ns(void) {
 
     /* :ns .csv — lists members */
     saved = cap_begin(path, sizeof path);
-    r = ray_syscmd_dispatch("ns .csv", 7, &ctx, false);
+    r = ray_syscmd_dispatch("ns .csv", strlen("ns .csv"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, ".csv.read") != NULL, "no .csv.read in :ns .csv output");
     TEST_ASSERT_FMT(strstr(buf, ".csv.write") != NULL, "no .csv.write in :ns .csv output");
 
-    /* :ns with a very long name — must not crash (buffer overflow guard) */
-    char long_name[600];
-    memset(long_name, 'a', sizeof long_name - 1);
-    long_name[sizeof long_name - 1] = '\0';
-    char cmd[700];
-    snprintf(cmd, sizeof cmd, "ns %s", long_name);
-    saved = cap_begin(path, sizeof path);
-    r = ray_syscmd_dispatch(cmd, strlen(cmd), &ctx, false);
-    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
-    cap_end(saved, path, buf, sizeof buf);
-    /* Should print "not a namespace" or similar, not crash */
+    /* :ns on a dict with a key > 512 chars — exercises the print_ns_flat
+     * truncation guard.  The long key must print "(name too long)" and the
+     * short key must still appear.  Without the guard this overflows. */
+    {
+        char eval_buf[700];
+        char long_key[600];
+        memset(long_key, 'a', sizeof long_key - 1);
+        long_key[sizeof long_key - 1] = '\0';
+        snprintf(eval_buf, sizeof eval_buf,
+                 "(set zz_nstest (dict [%s b] [1 2]))", long_key);
+        ray_t* eval_r = ray_eval_str(eval_buf);
+        TEST_ASSERT_FMT(eval_r && !RAY_IS_ERR(eval_r), "dict setup failed");
+        if (eval_r) ray_release(eval_r);
+
+        saved = cap_begin(path, sizeof path);
+        r = ray_syscmd_dispatch("ns zz_nstest", strlen("ns zz_nstest"), &ctx, false);
+        if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+        cap_end(saved, path, buf, sizeof buf);
+        TEST_ASSERT_FMT(strstr(buf, "(name too long)") != NULL,
+                        "guard did not fire for long key, output:\n%.2000s", buf);
+        TEST_ASSERT_FMT(strstr(buf, "zz_nstest.b") != NULL,
+                        "short key missing after long key, output:\n%.2000s", buf);
+
+        /* cleanup */
+        ray_t* del_r = ray_eval_str("(set zz_nstest null)");
+        if (del_r) ray_release(del_r);
+    }
 
     /* :ns nonexistent — clean error */
     saved = cap_begin(path, sizeof path);
-    r = ray_syscmd_dispatch("ns .nonexistent", 14, &ctx, false);
+    r = ray_syscmd_dispatch("ns .nonexistent", strlen("ns .nonexistent"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "not a namespace") != NULL || strstr(buf, "not found") != NULL,
@@ -1920,7 +1936,7 @@ static test_result_t test_repl_example(void) {
 
     /* :example select — shows examples */
     int saved = cap_begin(path, sizeof path);
-    ray_t* r = ray_syscmd_dispatch("example select", 14, &ctx, false);
+    ray_t* r = ray_syscmd_dispatch("example select", strlen("example select"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "select") != NULL, "no select in :example select output");
@@ -1928,14 +1944,14 @@ static test_result_t test_repl_example(void) {
 
     /* :example with no arg — lists available */
     saved = cap_begin(path, sizeof path);
-    r = ray_syscmd_dispatch("example", 7, &ctx, false);
+    r = ray_syscmd_dispatch("example", strlen("example"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "Available:") != NULL, "no Available: in bare :example output");
 
     /* :example nonexistent — clean error */
     saved = cap_begin(path, sizeof path);
-    r = ray_syscmd_dispatch("example zznope", 12, &ctx, false);
+    r = ray_syscmd_dispatch("example zznope", strlen("example zznope"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "no examples") != NULL, "no error for unknown example");
@@ -1954,14 +1970,14 @@ static test_result_t test_repl_syntax(void) {
 
     /* Bare :syntax — overview */
     int saved = cap_begin(path, sizeof path);
-    ray_t* r = ray_syscmd_dispatch("syntax", 6, &ctx, false);
+    ray_t* r = ray_syscmd_dispatch("syntax", strlen("syntax"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "Lisp-like") != NULL, "no overview in bare :syntax");
 
     /* :syntax select — query DSL */
     saved = cap_begin(path, sizeof path);
-    r = ray_syscmd_dispatch("syntax select", 13, &ctx, false);
+    r = ray_syscmd_dispatch("syntax select", strlen("syntax select"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "from:") != NULL, "no from: in :syntax select");
@@ -1969,7 +1985,7 @@ static test_result_t test_repl_syntax(void) {
 
     /* :syntax types — data type literals */
     saved = cap_begin(path, sizeof path);
-    r = ray_syscmd_dispatch("syntax types", 12, &ctx, false);
+    r = ray_syscmd_dispatch("syntax types", strlen("syntax types"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "Vector:") != NULL, "no Vector: in :syntax types");
@@ -1977,7 +1993,7 @@ static test_result_t test_repl_syntax(void) {
 
     /* :syntax unknown — lists available topics */
     saved = cap_begin(path, sizeof path);
-    r = ray_syscmd_dispatch("syntax zznope", 12, &ctx, false);
+    r = ray_syscmd_dispatch("syntax zznope", strlen("syntax zznope"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "unknown topic") != NULL, "no error for unknown syntax topic");
@@ -1996,7 +2012,7 @@ static test_result_t test_repl_howto(void) {
 
     /* Bare :howto — lists topics */
     int saved = cap_begin(path, sizeof path);
-    ray_t* r = ray_syscmd_dispatch("howto", 5, &ctx, false);
+    ray_t* r = ray_syscmd_dispatch("howto", strlen("howto"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "join") != NULL, "no join in :howto topic list");
@@ -2004,7 +2020,7 @@ static test_result_t test_repl_howto(void) {
 
     /* :howto join — runnable example with expected output */
     saved = cap_begin(path, sizeof path);
-    r = ray_syscmd_dispatch("howto join", 10, &ctx, false);
+    r = ray_syscmd_dispatch("howto join", strlen("howto join"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "inner-join") != NULL, "no inner-join in :howto join");
@@ -2012,7 +2028,7 @@ static test_result_t test_repl_howto(void) {
 
     /* :howto unknown — lists available */
     saved = cap_begin(path, sizeof path);
-    r = ray_syscmd_dispatch("howto zznope", 11, &ctx, false);
+    r = ray_syscmd_dispatch("howto zznope", strlen("howto zznope"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "unknown topic") != NULL, "no error for unknown howto topic");
@@ -2031,14 +2047,14 @@ static test_result_t test_repl_tutorial_related(void) {
 
     /* :tutorial — guided tour */
     int saved = cap_begin(path, sizeof path);
-    ray_t* r = ray_syscmd_dispatch("tutorial", 8, &ctx, false);
+    ray_t* r = ray_syscmd_dispatch("tutorial", strlen("tutorial"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "Step 1") != NULL, "no Step 1 in :tutorial");
 
     /* :related sum — related functions */
     saved = cap_begin(path, sizeof path);
-    r = ray_syscmd_dispatch("related sum", 11, &ctx, false);
+    r = ray_syscmd_dispatch("related sum", strlen("related sum"), &ctx, false);
     if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
     cap_end(saved, path, buf, sizeof buf);
     TEST_ASSERT_FMT(strstr(buf, "avg") != NULL, "no avg in :related sum");
