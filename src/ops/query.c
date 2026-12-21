@@ -6708,8 +6708,12 @@ static bool query_inline_pure_in(ray_t* expr, ray_t* tbl, int depth) {
                                         : query_inline_pure_form(expr, tbl, depth);
 }
 static bool query_inline_pure(ray_t* expr, int depth) { return query_inline_pure_in(expr, NULL, depth); }
+/* Set when query_inline_pure_form refuses a form for its depth alone: the
+ * walk stops at the first refusal, so a set flag says that one was it. */
+static _Thread_local bool g_inline_pure_deep;
 static bool query_inline_pure_form(ray_t* expr, ray_t* tbl, int depth) {
-    if (!expr || depth > 24) return false;
+    if (!expr) return false;
+    if (depth > 24) { g_inline_pure_deep = true; return false; }
     if (expr->type == -RAY_SYM && !(expr->attrs & ATTR_QUOTED)) {
         /* A column of `tbl` no local of the caller has the name of is what
          * the name reads in the query: a value, whatever the global of its
@@ -9638,12 +9642,26 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
          * there too, its arguments pure (#2236) */
         bool was_lit = g_inline_lit_local;
         g_inline_lit_local = !named && !named_body;
+        bool was_deep = g_inline_pure_deep;
+        g_inline_pure_deep = false;
         bool pure = query_inline_pure_in(expanded, tbl, 0) ||
                     (g_inline_prior_if && query_prior_under_if(expanded, false, false, NULL, 0) && query_lead_arg_pure(expanded, 0));
         g_inline_lit_local = was_lit;
-        if (!pure) { ray_release(expanded); return out; }
-        for (int64_t i = 1; i < out->len; i++)
-            if (!query_inline_pure_in(dst[i], tbl, 0)) { ray_release(expanded); return out; }
+        for (int64_t i = 1; pure && i < out->len; i++)
+            pure = query_inline_pure_in(dst[i], tbl, 0);
+        /* Refused only for the depth of the text written in place: the
+         * expression is kept as written, as when the walk itself goes too
+         * deep, not this call left with its arguments expanded (#2729).
+         * Those read the arguments' columns row by row where the call
+         * written in the query reads them whole. */
+        bool deep = !pure && g_inline_pure_deep;
+        g_inline_pure_deep = was_deep;
+        if (!pure) {
+            ray_release(expanded);
+            if (!deep) return out;
+            ray_release(out);
+            return NULL;
+        }
         ray_release(out);
         return expanded;
     }

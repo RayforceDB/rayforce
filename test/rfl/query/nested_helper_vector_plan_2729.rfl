@@ -163,20 +163,25 @@ C -- 3
 ;; text reads as rows (row_globals_walk); it met the shared argument
 ;; 4^levels times and typed the arms of each if met there as often, 3 s
 ;; or more (#2729).  It now walks each shared form once.  The answers,
-;; and the effects counted, are dev's; h's arms have two types.
+;; and the effects counted, are dev's; h's arms have two types.  From 12
+;; levels dev's inliner refused the outer call for the depth of its text
+;; written in place and kept it a call over the inner ones written in place,
+;; which raised that length error; the text is kept as written now, and the
+;; answers are those of the helper called, as at 11 levels and as a closure
+;; the inliner never writes in place gives at every depth.
 (set h (fn [x] (if (> x 1) (+ x x) 0.5)))
 (try (at (update {r: (g (g (g (g (g (g (g (g (g (+ v N)))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nl 3584 4608]
 (try (at (update {r: (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nl 7168 9216]
 (try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nl 14336 18432]
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list (quote length) "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list (quote length) "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list (quote length) "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nl 28672 36864]
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nl 57344 73728]
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nl 114688 147456]
 (try (at (update {r: (h (h (h (h (h (h (h (h (h (+ v N)))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nf 3584.0 4608.0]
-(try (at (update {r: (h (h (h (h (h (h (h (h (h (h (h (h (+ v N))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list (quote length) "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (+ w N))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list (quote length) "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (h (h (h (h (h (h (h (h (h (h (h (h (+ v N))))))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nf 28672.0 36864.0]
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (+ w N))))))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nl 102400 147456]
 (try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list 'length "update: expression yields 3 values for 2 matched rows")
 (set C 0)
-(try (at (update {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))) from: u where: (> v 1)}) 'r) E) -- (list (quote length) "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))) from: u where: (> v 1)}) 'r) E) -- [0Nl 28672 36864]
 C -- 1
 
 ;; update by: and select by: over N at 13 levels.  The inliner writes the
@@ -248,8 +253,12 @@ C -- 0
 ;; the same test beside an arm of yet another length, (+ v Q), four values
 ;; beside the rows, in either arm: each copy of the if may raise that arm's
 ;; mismatch, so the text is not shared (an arm must join the test's class)
-;; and the answers stay dev's (e89f2f3d0), the call's usage with them, and
-;; the limit at 11 levels.  Grouped over u, keyless over five rows.
+;; and the answers stay dev's (e89f2f3d0), the call's usage with them.
+;; At 11 levels dev's inliner refused the outer call for the depth of its
+;; text written in place and kept it a call over the inner ones, whose plan
+;; went past its node limit; the text is kept as written now and raises the
+;; mismatch the shallower rows raise (#2729).  Grouped over u, keyless over
+;; five rows.
 (set u5k (table [v] (list [1 2 3 4 5])))
 (set UE (fn [e] (list (at e 'code) (at e 'msg) (at e 'usage))))
 (try (at (update {r: (if (> (+ v N) 1) (+ v Q) v) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
@@ -260,8 +269,8 @@ C -- 0
 (try (at (update {r: (if (> (+ v N) 1) v (+ v Q)) from: u5k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 5 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
 (try (at (update {r: (g (g (g (g (g (g (g (g (if (> (+ v N) 1) (+ v Q) v))))))))) from: u5k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 5 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
 (try (at (update {r: (g (g (g (g (g (g (g (g (if (> (+ v N) 1) v (+ v Q)))))))))) from: u5k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 5 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) (+ v Q) v)))))))))))) from: u by: k}) 'r) UE) -- (list 'limit "query plan holds more than 4194304 nodes" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) v (+ v Q))))))))))))) from: u by: k}) 'r) UE) -- (list 'limit "query plan holds more than 4194304 nodes" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) (+ v Q) v)))))))))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) v (+ v Q))))))))))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
 ;; an arm that joins the test (one value, the rows, N again) still shares,
 ;; with dev's error and no usage
 (try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) N 0)))))))))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" 0Nl)
@@ -278,3 +287,31 @@ C -- 0
 (try (at (update {r: (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))) from: u3 by: k}) 'r) UE) -- [5120 7168 9216]
 (try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))) from: u3 by: k}) 'r) UE) -- [10240 14336 18432]
 (try (at (update {r: (t (t (t (t (t (t (t (t (t (t (+ v N))))))))))) from: u3 by: k}) 'r) UE) -- [15 17 19]
+
+;; update over (+ v N) where the rows match N's three values, at 11 to 16
+;; levels, with and without by:.  From 12 levels the inliner refused the
+;; outer calls for the depth of the text written in place and left each a
+;; call over the inner ones written in place, which the per-row pass read as
+;; a row's arguments beside N whole: a 3x3 list under by: (#2729).  The text
+;; is kept as written now, as the walk keeps it when it goes too deep
+;; itself, and each answer is the direct call's, 2^levels times (+ v N).
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))) from: u3 by: k}) 'r) UE) -- (* 2048 (+ [1 2 3] N))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))) from: u3}) 'r) UE) -- (* 2048 (+ [1 2 3] N))
+(g (g (g (g (g (g (g (g (g (g (g (+ [1 2 3] N)))))))))))) -- (* 2048 (+ [1 2 3] N))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))) from: u3 by: k}) 'r) UE) -- (* 4096 (+ [1 2 3] N))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))) from: u3}) 'r) UE) -- (* 4096 (+ [1 2 3] N))
+(g (g (g (g (g (g (g (g (g (g (g (g (+ [1 2 3] N))))))))))))) -- (* 4096 (+ [1 2 3] N))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))))) from: u3 by: k}) 'r) UE) -- (* 8192 (+ [1 2 3] N))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))))) from: u3}) 'r) UE) -- (* 8192 (+ [1 2 3] N))
+(g (g (g (g (g (g (g (g (g (g (g (g (g (+ [1 2 3] N)))))))))))))) -- (* 8192 (+ [1 2 3] N))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))))) from: u3 by: k}) 'r) UE) -- (* 16384 (+ [1 2 3] N))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))))) from: u3}) 'r) UE) -- (* 16384 (+ [1 2 3] N))
+(g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ [1 2 3] N))))))))))))))) -- (* 16384 (+ [1 2 3] N))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))))))) from: u3 by: k}) 'r) UE) -- (* 32768 (+ [1 2 3] N))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))))))) from: u3}) 'r) UE) -- (* 32768 (+ [1 2 3] N))
+(g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ [1 2 3] N)))))))))))))))) -- (* 32768 (+ [1 2 3] N))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))))))) from: u3 by: k}) 'r) UE) -- (* 65536 (+ [1 2 3] N))
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))))))) from: u3}) 'r) UE) -- (* 65536 (+ [1 2 3] N))
+(g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ [1 2 3] N))))))))))))))))) -- (* 65536 (+ [1 2 3] N))
+(at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))) from: u3 by: k}) 'r) -- [20480 28672 36864]
+(at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))))) from: u3 by: k}) 'r) -- [40960 57344 73728]
