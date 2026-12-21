@@ -521,10 +521,15 @@ static void print_ns_flat(const char* ns_path, size_t ns_len,
         const char* kn = kstr ? ray_str_ptr(kstr) : "?";
         size_t knlen = kstr ? ray_str_len(kstr) : 1;
 
-        /* Build full dotted name */
+        /* Build full dotted name — guard against truncation */
         char full[512];
         int full_len = snprintf(full, sizeof(full), "%.*s.%.*s",
                                (int)ns_len, ns_path, (int)knlen, kn);
+        if (full_len < 0 || (size_t)full_len >= sizeof(full)) {
+            /* Name too long — skip this entry rather than overflow */
+            fprintf(stdout, "  %.*s... (name too long)\n", (int)(knlen > 40 ? 40 : knlen), kn);
+            continue;
+        }
 
         /* Check if this member is itself a dict (sub-namespace) */
         int64_t full_id = ray_sym_intern(full, (size_t)full_len);
@@ -769,8 +774,8 @@ typedef struct { const char* name; const char** examples; size_t n; } ray_exampl
 static const char* ex_select[] = {
     "(select {from: trades where: (> Price 100.0)})",
     "(select {from: trades by: Symbol total: (sum Qty)})",
-    "(select {from: t join: q on: `Symbol})",
-    "(select {from: trades where: (&& (> Price 100) (< Qty 500))})",
+    "(select {from: trades where: (and (> Price 100) (< Qty 500))})",
+    "(select {from: trades where: (== Symbol 'AAPL)})",
 };
 static const char* ex_table[] = {
     "(table [Symbol Price Qty] (list [AAPL GOOG] [150.0 280.0] [100 200]))",
@@ -778,49 +783,43 @@ static const char* ex_table[] = {
 };
 static const char* ex_sum[] = {
     "(sum [1 2 3 4 5])",
-    "(sum 10 20)",
-    "(select {from: t by: Sym total: (sum Qty)})",
+    "(select {from: trades by: Symbol total: (sum Qty)})",
 };
 static const char* ex_map[] = {
     "(map (fn [x] (* x 2)) [1 2 3 4 5])",
     "(map + [1 2 3] [10 20 30])",
 };
 static const char* ex_filter[] = {
-    "(filter (fn [x] (> x 2)) [1 2 3 4 5])",
-    "(select {from: t where: (> Price 100)})",
+    "(filter [1 2 3 4 5] (> [1 2 3 4 5] 2))",
+    "(select {from: trades where: (> Price 100)})",
 };
 static const char* ex_join[] = {
-    "(inner-join [Symbol] t1 t2)",
-    "(left-join [Symbol] t1 t2)",
-    "(asof-join [Symbol Time] trades quotes)",
+    "(inner-join [Symbol] trades quotes)",
+    "(left-join [Symbol] trades quotes)",
 };
 static const char* ex_inner_join[] = {
     "(inner-join [Symbol] trades quotes)",
-    "(inner-join [ID] orders customers)",
 };
 static const char* ex_left_join[] = {
     "(left-join [Symbol] trades quotes)",
-    "(left-join [ID Date] orders rates)",
 };
 static const char* ex_update[] = {
-    "(update {from: t where: (> Price 100) Price: 0.0})",
-    "(update {from: 't where: (== Symbol 'AAPL) Qty: 0})",
+    "(update {from: trades where: (> Price 100) Price: 0.0})",
+    "(update {from: 'trades where: (== Symbol 'AAPL) Qty: 0})",
 };
 static const char* ex_insert[] = {
-    "(insert 't (table [Symbol Price] (list [AAPL] [150.0])))",
-    "(insert t (table [Symbol Price Qty] (list [GOOG] [280.0] [200])))",
+    "(insert 'trades (table [Symbol Price Qty] (list [AAPL] [150.0] [100])))",
+    "(insert trades (table [Symbol Price Qty] (list [GOOG] [280.0] [200])))",
 };
 static const char* ex_csv_read[] = {
     "(.csv.read \"data.csv\")",
-    "(.csv.read {header: true} \"data.csv\")",
+    "(.csv.read {} [Symbol Price Qty] [SYM F64 I64] \"data.csv\")",
 };
 static const char* ex_csv_write[] = {
-    "(.csv.write t \"out.csv\")",
-    "(.csv.write result \"/tmp/output.csv\")",
+    "(.csv.write trades \"out.csv\")",
 };
 static const char* ex_pivot[] = {
-    "(pivot t 'Symbol 'Side 'Qty sum)",
-    "(pivot trades 'Date 'Symbol 'Price avg)",
+    "(pivot trades 'Symbol 'Side 'Qty sum)",
 };
 static const char* ex_fn[] = {
     "(fn [x] (* x x))",
@@ -836,38 +835,6 @@ static const char* ex_set[] = {
     "(set t (table [A B] (list [1 2] [3 4])))",
 };
 
-static const char* ex_graph_build[] = {
-    "(set edges (table [src dst] (list [0 0 1] [1 2 2])))",
-    "(set g (.graph.build edges 'src 'dst))",
-    "(.graph.info g)",
-};
-static const char* ex_graph_build_weighted[] = {
-    "(set edges (table [src dst weight] (list [0 0 1] [1 2 2] [1.0 0.5 0.8])))",
-    "(set g (.graph.build edges 'src 'dst 'weight))",
-};
-static const char* ex_graph_expand[] = {
-    "(.graph.expand g 0)          ; 1-hop neighbors of node 0",
-    "(.graph.expand g 0 'out)     ; outgoing edges only",
-    "(.graph.expand g 0 'in)      ; incoming edges only",
-};
-static const char* ex_graph_dfs[] = {
-    "(.graph.dfs g 0)             ; DFS from node 0",
-    "(.graph.dfs g 0 3)           ; DFS with max depth 3",
-};
-static const char* ex_graph_shortest_path[] = {
-    "(.graph.shortest-path g 0 3) ; BFS path from node 0 to node 3",
-};
-static const char* ex_graph_mst[] = {
-    "(.graph.mst g)               ; minimum spanning tree (Kruskal)",
-};
-static const char* ex_graph_pagerank[] = {
-    "(.graph.pagerank g)          ; PageRank scores",
-    "(.graph.pagerank g 20 0.85)  ; 20 iterations, 0.85 damping",
-};
-static const char* ex_graph_degree[] = {
-    "(.graph.degree g)            ; in/out/total degree per node",
-};
-
 static const ray_example_entry_t examples[] = {
     { "select",  ex_select,  sizeof(ex_select)  / sizeof(ex_select[0])  },
     { "table",   ex_table,   sizeof(ex_table)   / sizeof(ex_table[0])   },
@@ -879,20 +846,12 @@ static const ray_example_entry_t examples[] = {
     { "left-join",  ex_left_join,  sizeof(ex_left_join)  / sizeof(ex_left_join[0])  },
     { "update",   ex_update,  sizeof(ex_update)  / sizeof(ex_update[0])  },
     { "insert",   ex_insert,  sizeof(ex_insert)  / sizeof(ex_insert[0])  },
-    { "csv.read",  ex_csv_read,  sizeof(ex_csv_read)  / sizeof(ex_csv_read[0])  },
-    { "csv.write", ex_csv_write, sizeof(ex_csv_write) / sizeof(ex_csv_write[0]) },
+    { ".csv.read",  ex_csv_read,  sizeof(ex_csv_read)  / sizeof(ex_csv_read[0])  },
+    { ".csv.write", ex_csv_write, sizeof(ex_csv_write) / sizeof(ex_csv_write[0]) },
     { "pivot",    ex_pivot,   sizeof(ex_pivot)   / sizeof(ex_pivot[0])   },
     { "fn",      ex_fn,      sizeof(ex_fn)      / sizeof(ex_fn[0])      },
     { "if",      ex_if,      sizeof(ex_if)      / sizeof(ex_if[0])      },
     { "set",     ex_set,     sizeof(ex_set)     / sizeof(ex_set[0])     },
-    { ".graph.build",   ex_graph_build,         sizeof(ex_graph_build)         / sizeof(ex_graph_build[0]) },
-    { ".graph.build-weighted", ex_graph_build_weighted, sizeof(ex_graph_build_weighted) / sizeof(ex_graph_build_weighted[0]) },
-    { ".graph.expand",  ex_graph_expand,        sizeof(ex_graph_expand)        / sizeof(ex_graph_expand[0]) },
-    { ".graph.dfs",     ex_graph_dfs,           sizeof(ex_graph_dfs)           / sizeof(ex_graph_dfs[0]) },
-    { ".graph.shortest-path", ex_graph_shortest_path, sizeof(ex_graph_shortest_path) / sizeof(ex_graph_shortest_path[0]) },
-    { ".graph.mst",     ex_graph_mst,           sizeof(ex_graph_mst)           / sizeof(ex_graph_mst[0]) },
-    { ".graph.pagerank", ex_graph_pagerank,     sizeof(ex_graph_pagerank)      / sizeof(ex_graph_pagerank[0]) },
-    { ".graph.degree",  ex_graph_degree,        sizeof(ex_graph_degree)        / sizeof(ex_graph_degree[0]) },
 };
 static const size_t EXAMPLES_LEN = sizeof(examples) / sizeof(examples[0]);
 
@@ -946,9 +905,9 @@ static const char* rel_filter[] = { "map", "select", "where" };
 static const char* rel_select[] = { "update", "delete", "insert", "upsert", "pivot" };
 static const char* rel_join[] = { "inner-join", "left-join", "asof-join", "full-join", "union" };
 static const char* rel_table[] = { "select", "update", "insert", "cols", "meta" };
-static const char* rel_fn[] = { "lambda", "apply", "map", "fold" };
+static const char* rel_fn[] = { "fn", "apply", "map", "fold" };
 static const char* rel_avg[] = { "sum", "min", "max", "med", "dev" };
-static const char* rel_count[] = { "sum", "len", "count-distinct" };
+static const char* rel_count[] = { "sum", "distinct", "avg" };
 
 static const ray_related_entry_t related[] = {
     { "sum",     rel_sum,     sizeof(rel_sum)     / sizeof(rel_sum[0])     },
@@ -1058,7 +1017,7 @@ static const char* syn_overview[] = {
     "Operators are functions:",
     "  (+ 1 2)  (- 5 3)  (* 4 2)  (/ 10 2)",
     "  (> 5 3)  (< 2 8)  (== 1 1)  (!= 1 2)",
-    "  (&& true false)  (|| true false)  (not true)",
+    "  (and true false)  (or true false)  (not true)",
     "",
     "Comments:  ; this is a comment",
     "",
@@ -1084,7 +1043,7 @@ static const char* syn_fn[] = {
     "",
     "  (fn [x] (* x x))             ; square function",
     "  (fn [a b] (+ a b))           ; add two args",
-    "  (fn [x] (if (> x 0) x (- x))) ; absolute value",
+    "  (fn [x] (if (> x 0) x (- 0 x))) ; absolute value",
     "",
     "Bind a lambda to a name:",
     "  (set square (fn [x] (* x x)))",
@@ -1134,7 +1093,7 @@ static const char* syn_types[] = {
     "",
     "  Vector:     [1 2 3]  [AAPL GOOG MSFT]  [1.0 2.5 3.7]",
     "  List:       (list 1 \"two\" 'three)  ; mixed types",
-    "  Dict:       (dict 'a 1 'b 2)",
+    "  Dict:       (dict [a b] [1 2])  ; keys vector, values vector",
     "",
     "  Table:      (table [col1 col2] (list [val1 val2] [val3 val4]))",
     "",
@@ -1204,7 +1163,7 @@ static const char* syn_query[] = {
     "  update  — modify rows:      (update {from: t where: ... col: expr})",
     "  delete  — remove rows:      (delete {from: t where: ...})",
     "  insert  — add rows:         (insert 't rows-or-dict)",
-    "  upsert  — insert or update: (upsert {from: 't ...})",
+    "  upsert  — insert or update: (upsert t 'Symbol (dict [Symbol Price] (list 'AAPL 155.0)))",
     "  pivot   — cross-tab:        (pivot t 'index 'pivot 'value agg)",
     "",
     "Joins are standalone functions:",
@@ -1235,8 +1194,9 @@ static const char* syn_update[] = {
     "  (insert 't (table [col1 col2] (list [v1] [v2])))",
     "  (insert t (table [col1 col2] (list ['val1] [42])))",
     "",
-    "UPSERT — insert or update:",
-    "  (upsert {from: 't where: (== Symbol 'AAPL) Price: 155.0})",
+    "UPSERT — insert or update by key:",
+    "  (upsert t 'Symbol (dict [Symbol Price Qty] (list 'AAPL 155.0 100)))",
+    "  ; t: target table, 'Symbol: key column, dict: row values",
     "",
     "Note: 't (quoted) modifies in place; t (unquoted) returns a new table.",
 };
@@ -1355,30 +1315,19 @@ static const char* howto_csv[] = {
     "Read CSV into a table (path is the last argument):",
     "  (set t (.csv.read \"data.csv\"))",
     "",
-    "Read with options (options dict comes first):",
-    "  (set t (.csv.read {header: true} \"data.csv\"))",
-    "",
     "Write a table to CSV (table first, then path):",
     "  (.csv.write t \"out.csv\")",
     "",
-    "── Type Inference Gotcha ──",
-    "",
-    "CSV write may lose float formatting for whole-number F64 values:",
-    "  150.0 is written as '150' → read back as I64, not F64.",
-    "",
-    "This happens when ALL values in a column are whole-number floats.",
-    "If any value has a decimal point (e.g., 280.5), the whole column",
-    "is correctly inferred as F64.",
-    "",
-    "Workaround — specify types explicitly on read:",
-    "  (set t (.csv.read {} ['Price] ['F64] \"data.csv\"))",
+    "Read with explicit column names and types:",
     "  (set t (.csv.read {} [Symbol Price Qty] [SYM F64 I64] \"data.csv\"))",
     "",
     "Arguments: (options-dict names-vector types-vector path)",
-    "  options: {} for defaults, or {header: true} etc.",
-    "  names:   column names as symbol vector ['Price 'Qty]",
-    "  types:   column types as symbol vector ['F64 'I64]",
+    "  options: {} for defaults",
+    "  names:   column names as symbol vector [Symbol Price Qty]",
+    "  types:   column types as symbol vector [SYM F64 I64]",
     "  path:    file path (always last)",
+    "",
+    "Note: names and types vectors must match the CSV column count.",
     "",
     "Try :ns .csv for all CSV functions.",
 };
@@ -1390,10 +1339,10 @@ static const char* howto_filter[] = {
     "  (select {from: trades where: (> Price 100)})",
     "",
     "Multiple conditions (AND):",
-    "  (select {from: trades where: (&& (> Price 100) (< Qty 500))})",
+    "  (select {from: trades where: (and (> Price 100) (< Qty 500))})",
     "",
     "Multiple conditions (OR):",
-    "  (select {from: trades where: (|| (== Symbol 'AAPL) (== Symbol 'GOOG))})",
+    "  (select {from: trades where: (or (== Symbol 'AAPL) (== Symbol 'GOOG))})",
     "",
     "Symbol comparison:",
     "  (select {from: trades where: (== Symbol 'AAPL)})",
@@ -1448,16 +1397,13 @@ static const char* howto_files[] = {
     "  (.fs.list \"/path/to/dir\")",
     "",
     "Read a text file:",
-    "  (.fs.read \"file.txt\")",
+    "  (read \"file.txt\")",
     "",
     "Write a text file:",
-    "  (.fs.write \"file.txt\" \"content\")",
+    "  (write \"file.txt\" \"content\")",
     "",
-    "Check if file exists:",
-    "  (.fs.exists \"file.txt\")",
-    "",
-    "Get file info:",
-    "  (.fs.stat \"file.txt\")",
+    "Get file size:",
+    "  (.fs.size \"file.txt\")",
     "",
     "Try :ns .fs for all filesystem functions.",
 };
@@ -1472,10 +1418,10 @@ static const char* howto_temporal[] = {
     "Create dates:",
     "  2024.01.15                   ; date literal",
     "  10:30:00                     ; time literal",
-    "  2024.01.15T10:30:00.000      ; timestamp literal",
+    "  2024.01.15D10:30:00.000000000 ; timestamp literal",
     "",
     "Extract components:",
-    "  (.time.year d)  (.time.month d)  (.time.day d)",
+    "  (yyyy d)  (mm d)  (dd d)     ; year, month, day",
     "",
     "Arithmetic:",
     "  (+ 2024.01.15 5)             ; add 5 days",
@@ -1521,66 +1467,11 @@ static const char* howto_dml[] = {
     "Delete rows:",
     "  (delete {from: t where: (< Qty 10)})",
     "",
-    "Upsert (insert or update):",
-    "  (upsert {from: 't where: (== Symbol 'AAPL) Price: 155.0})",
+    "Upsert (insert or update by key):",
+    "  (upsert t 'Symbol (dict [Symbol Price Qty] (list 'AAPL 155.0 100)))",
     "",
     "Try :h update, :h insert, :h delete, :h upsert for signatures.",
 };
-
-static const char* howto_graph[] = {
-    "How to build and query graphs:",
-    "",
-    "IMPORTANT: Node IDs are the RAW VALUES from src/dst columns.",
-    "Use compact 0-based integer IDs (0, 1, 2, ...) to avoid sparse graphs.",
-    "Using values like 100, 200, 300 creates 301 nodes (mostly empty).",
-    "Symbol values are interned to large integers — also creates sparse graphs.",
-    "",
-    "Step 1: Create a mapping table (concept name → integer ID):",
-    "  (set concepts (table [id name]",
-    "    (list [0 1 2 3]",
-    "          ['select 'where 'sum 'inner-join]))",
-    "",
-    "Step 2: Create an edge table with integer IDs:",
-    "  (set edges (table [src dst weight]",
-    "    (list [0 0 1 2]    ; select→where, select→sum, where→inner-join, sum→inner-join",
-    "          [1 2 3 3]",
-    "          [1.0 0.8 0.9 0.7])))",
-    "",
-    "Step 3: Build the graph:",
-    "  (set g (.graph.build edges 'src 'dst 'weight))",
-    "",
-    "Step 4: Query the graph:",
-    "  (.graph.info g)              ; n_nodes, n_edges, has_weights",
-    "  (.graph.expand g 0)          ; 1-hop neighbors of node 0 (select)",
-    "  (.graph.dfs g 0)             ; depth-first from node 0",
-    "  (.graph.shortest-path g 0 3) ; path from select to inner-join",
-    "  (.graph.mst g)               ; minimum spanning tree",
-    "  (.graph.pagerank g)          ; importance scores",
-    "  (.graph.degree g)            ; in/out/total degree per node",
-    "",
-    "Step 5: Map results back to names:",
-    "  ; Graph results use _node (integer ID). Rename to match concepts.id:",
-    "  (set result (.graph.pagerank g))",
-    "  (set named (select {from: result id: _node rank: _rank}))",
-    "  (inner-join [id] named concepts)",
-    "",
-    "Output column reference:",
-    "  _node       — node ID (integer, matches your src/dst values)",
-    "  _src/_dst   — edge endpoints (for expand, mst)",
-    "  _depth      — distance from seed (for dfs, shortest-path)",
-    "  _parent     — parent node in traversal (for dfs)",
-    "  _weight     — edge weight (for mst)",
-    "  _rank       — PageRank score (for pagerank)",
-    "  _in_degree  — incoming edge count (for degree)",
-    "  _out_degree — outgoing edge count (for degree)",
-    "  _degree     — total degree (for degree)",
-    "",
-    "Weight semantics: lower weight = shorter/cheaper path (for dijkstra, shortest-path).",
-    "For MST, lower weight edges are preferred.",
-    "",
-    "Try :ns .graph for all 19 graph functions.",
-};
-
 static const ray_howto_entry_t howto_topics[] = {
     { "join",      howto_join,      sizeof(howto_join)/sizeof(howto_join[0])         },
     { "csv",       howto_csv,       sizeof(howto_csv)/sizeof(howto_csv[0])           },
@@ -1591,7 +1482,6 @@ static const ray_howto_entry_t howto_topics[] = {
     { "function",  howto_function,  sizeof(howto_function)/sizeof(howto_function[0]) },
     { "files",     howto_files,     sizeof(howto_files)/sizeof(howto_files[0])       },
     { "temporal",  howto_temporal,  sizeof(howto_temporal)/sizeof(howto_temporal[0]) },
-    { "graph",     howto_graph,     sizeof(howto_graph)/sizeof(howto_graph[0])       },
 };
 static const size_t HOWTO_LEN = sizeof(howto_topics)/sizeof(howto_topics[0]);
 
