@@ -3552,7 +3552,8 @@ static test_result_t test_domain_preload_named_room(void) {
  * the row numbers g; saved with `mode` (under RAY_COMPRESS_ON, opened
  * mapped: s encoded).  A like over s in a where: reads s's entries,
  * about half the file: their pages (EV_NAMED), not the whole file, nor
- * t's last entry; run again, finds them resident and reads nothing. */
+ * t's last entry; run again, finds them resident and reads nothing.  (The
+ * where: of a top-k reads none ahead: preload_named_fused.) */
 #if defined(__linux__)
 static ray_err_t dom_named_save2(const char* dir, const char* sym, int n, ray_compress_t mode) {
     ray_t* v = ray_sym_vec_new(RAY_SYM_W32, n);
@@ -3598,14 +3599,15 @@ static test_result_t dom_named_shared(ray_compress_t mode) {
     TEST_ASSERT_TRUE(last != NULL && sl > 3 && memcmp(last, "tb-", 3) == 0);
     TEST_ASSERT_TRUE(dom_preload_evict(t, sym));
     g_preload_ev = 0; g_named_ev = 0;
-    /* the rows whose i has a 7 (sa-<i>-...), first five by g: 7 17 27 37 47 */
-    TEST_ASSERT_TRUE(dom_named_count("(sum (at (select {from: pns_t where: (like s \"sa-*7*-*\") asc: g take: 5}) 'g))", 135));
+    /* the rows whose i (sa-<i>-...) has a 7: 150000 less the 9^5 + 5*9^4
+     * without one */
+    TEST_ASSERT_TRUE(dom_named_count("(count (select {from: pns_t where: (like s \"sa-*7*-*\")}))", 58146));
     TEST_ASSERT_EQ_I(g_named_ev, 1);
     TEST_ASSERT_EQ_I(g_preload_ev, 0);
     TEST_ASSERT_FALSE(ray_vm_resident(last, 1));
     /* again: s's entries are resident, though half the file is not --
      * nothing is read */
-    TEST_ASSERT_TRUE(dom_named_count("(sum (at (select {from: pns_t where: (like s \"sa-*7*-*\") asc: g take: 5}) 'g))", 135));
+    TEST_ASSERT_TRUE(dom_named_count("(count (select {from: pns_t where: (like s \"sa-*7*-*\")}))", 58146));
     TEST_ASSERT_EQ_I(g_named_ev, 1);
     TEST_ASSERT_EQ_I(g_preload_ev, 0);
     TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));   /* the file as a whole: cold */
@@ -3632,10 +3634,10 @@ static test_result_t test_domain_preload_named_shared(void) {
 }
 
 /* The fused like of a top-k's where: over an encoded SYM column (a table
- * saved compressed and opened mapped, s generation 2 and not decoded): the
- * codes its rows name, decoded on the pool (fused_pred.c, fp_mark_fn), name
- * the pages read -- s's half of the file the two columns share, not t's,
- * not the whole file. */
+ * saved compressed and opened mapped, s generation 2 and not decoded)
+ * reads no entries ahead: the top-k evaluates it on the rows its pruning
+ * leaves (here the first ones by g), whose entries it faults; the cold
+ * file stays cold. */
 static test_result_t test_domain_preload_named_fused(void) {
 #if defined(__linux__)
     setenv("RAY_SYM_PRELOAD", "1", 1);
@@ -3675,9 +3677,10 @@ static test_result_t test_domain_preload_named_fused(void) {
     g_preload_ev = 0; g_named_ev = 0;
     /* i with a 7 (sa-<i>-x), first five by g: 7 17 27 37 47 */
     TEST_ASSERT_TRUE(dom_named_count("(sum (at (select {from: pnf_t where: (like s \"sa-*7*-*\") asc: g take: 5}) 'g))", 135));
-    TEST_ASSERT_EQ_I(g_named_ev, 1);
+    TEST_ASSERT_EQ_I(g_named_ev, 0);
     TEST_ASSERT_EQ_I(g_preload_ev, 0);
     TEST_ASSERT_FALSE(ray_vm_resident(last, 1));
+    TEST_ASSERT_TRUE(ray_sym_domain_raw_cold(&raw));
     r = ray_eval_str("(not (at (.idx.info pnf_t 's) 'materialized))");   /* still read by range */
     TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8);
     ray_release(r);
@@ -3760,9 +3763,11 @@ static test_result_t test_domain_preload_readers(void) {
     if (r.status == TEST_PASS)
         r = dom_preload_query("find", "pfd_t",
                               "(sum (at (select {from: pfd_t f: (str-find s \"-7\")}) 'f))", 1, 70000);
+    /* a top-k's where: evaluated on the rows its pruning leaves, often a
+     * few: nothing read whole (preload_named_fused) */
     if (r.status == TEST_PASS)
         r = dom_preload_query("fpred", "pfp_t",
-                              "(count (select {from: pfp_t where: (like s \"*-7*\") asc: g take: 10}))", 1, 70000);
+                              "(count (select {from: pfp_t where: (like s \"*-7*\") asc: g take: 10}))", 0, 70000);
     /* the lengths of the index only: nothing read whole */
     if (r.status == TEST_PASS)
         r = dom_preload_query("slen", "psl_t",
