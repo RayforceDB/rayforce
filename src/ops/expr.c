@@ -7139,8 +7139,17 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
         bool rn_s = r_scalar && scalar_is_null(rhs);
         np.l = !l_scalar && vec_may_have_nulls(lhs);
         np.r = !r_scalar && vec_may_have_nulls(rhs);
+        bool l_symv = lhs->type == RAY_SYM || lhs->type == -RAY_SYM;
+        bool r_symv = rhs->type == RAY_SYM || rhs->type == -RAY_SYM;
         if (!ln_s && !rn_s && !np.l && !np.r) {
             nulls_done = true;   /* no null row anywhere */
+        } else if (!ln_s && !rn_s && (opc == OP_EQ || opc == OP_NE) && l_symv && r_symv) {
+            /* SYM against SYM, neither a null scalar: a SYM null is id 0,
+             * the "" every domain holds at position 0 (and the id a
+             * cross-domain cell translates to), and no other value has id
+             * 0, so the kernel's id compare already answers null == null
+             * and null != x.  No null pass to run. */
+            nulls_done = true;
         } else if (!ln_s && !rn_s &&
                    (!np.l || ew_null_lane(lhs->type)) && (!np.r || ew_null_lane(rhs->type))) {
             if (op_propagates_null(opc)) {
@@ -7223,9 +7232,9 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
 
     /* Null propagation from inputs.  Skipped when str_resolved: we resolved
      * a string constant to an integer sym id and compared it by value against
-     * a SYM column.  SYM columns carry no nulls (id 0 / the interned empty
-     * string is a real value — see ray_sym_init / ray_vec_is_null), and the
-     * resolved string atom must NOT be treated as null here.  Otherwise the
+     * a SYM column.  A SYM null is id 0, the empty string, so that id
+     * compare already matches null cells by value (see ray_vec_is_null), and
+     * the resolved string atom must NOT be treated as null here.  Otherwise the
      * empty-string literal "" — for which RAY_ATOM_IS_NULL is true (slen==0,
      * obj==NULL) yet which resolves to the valid sym id 0 — would take the
      * null-comparison fill: `!= col ""` passing every row and `== col ""`
