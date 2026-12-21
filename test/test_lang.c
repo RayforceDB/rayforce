@@ -3895,12 +3895,15 @@ static bool cdpg_counts_by_k(ray_t* r, const char* col, int64_t* u, int64_t n) {
  * slot table.  Fail the first, then the last, partition's table: the query
  * answers "oom", never a table whose counts are short.  Disarmed, it answers
  * the counts of the two-pass form.  A where: keeps the select off the fused
- * single-key kernel, and the route is forced to the slices. */
+ * single-key kernel, and the route is forced to the slices; an F32 value,
+ * which the bounded kernel does not read, keeps it off the group map
+ * (cd_scatter_by_map), on the row map and this kernel (below, a literal
+ * output beside the count does: the map takes only counts). */
 static test_result_t test_eval_cd_group_partition_oom(void) {
     if (!ray_pool_get() || ray_pool_total_workers(ray_pool_get()) < 2)
         SKIP("no pool to dispatch to");
     enum { NG = 100000 };   /* above the 50000 groups the per-group slices take */
-    ray_t* t = ray_eval_str("(set _ct (table [k x] (list (% (til 300000) 100000) (% (* (til 300000) 7919) 1000003))))");
+    ray_t* t = ray_eval_str("(set _ct (table [k x] (list (% (til 300000) 100000) (as 'F32 (% (* (til 300000) 7919) 1000003)))))");
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
     ray_release(t);
     static int64_t want[NG], got[NG];
@@ -3953,7 +3956,7 @@ static test_result_t test_eval_cd_group_partition_oom(void) {
     long long pv_bad = 0;
     for (long long nth = 1; nth <= 128 && pv_ok; nth++) {
         ray_cdpg_test_fail_slots(nth);
-        ray_t* r = ray_eval_str("(select {from: _cg by: g u: (count (distinct v)) m: (max b)})");
+        ray_t* r = ray_eval_str("(select {from: _cg by: g u: (count (distinct v)) m: (max b) one: 1})");
         ray_cdpg_test_fail_slots(0);
         bool is_oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
         if (r && RAY_IS_ERR(r)) ray_error_free(r);

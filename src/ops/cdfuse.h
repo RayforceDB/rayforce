@@ -100,6 +100,38 @@ ray_t* ray_cd_bounded(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
                       const int64_t* row_gid, int64_t n_groups,
                       ray_t* val_col, ray_t* sel, int64_t nrows);
 
+/* ray_cd_bounded with each row's group id from `gid_fn` (the caller's map
+ * from its own key columns to the n_groups result groups): called by the
+ * kernel's tasks, concurrently, once per vector of rows, it writes to
+ * out[j] the group of row r0 + (idx ? idx[j] : j) for j < n, or -1 when the
+ * row is in no group.  No row map is built.  `keys` are the nkeys flat
+ * columns the map reads, asked for ahead of the scan as the value column
+ * is.  `sel`, `val_col`, `nrows` and the result are ray_cd_bounded's. */
+typedef void (*ray_cd_gid_fn)(const void* ctx, int64_t r0, const uint16_t* idx,
+                              int64_t n, int64_t* out);
+ray_t* ray_cd_bounded_gid(ray_t* tbl, ray_cd_gid_fn gid_fn, const void* gid_ctx,
+                          ray_t* const* keys, int nkeys,
+                          int64_t n_groups, ray_t* val_col, ray_t* sel, int64_t nrows);
+
+/* For a lone key of more than 50 000 groups, whose rows the caller can map
+ * to groups (ray_cd_bounded_gid): whether that beats the row map and its
+ * kernel (ray_count_distinct_per_group) when both fit.  The row map is
+ * cheaper below CDB_MAP_ROWS kept rows; from there the map wins at
+ * CDB_MAP_GROUP_ROWS rows a group and up, and else where the sampled
+ * (key, value) pairs dedup to half the rows or fewer (the map's records
+ * shrink, the row map's do not; by UserID over the hits rows the sample
+ * estimates 28 M pairs over 100 M rows, over 10 rows a group of distinct
+ * values all of them) or a column is not in memory as values.  The sample
+ * runs from CDB_MAP_ROWS: 5-8 ms, against 32 M rows of 4 M groups whose
+ * pairs dedup to a quarter, 419 ms on the row map and 262 on the map. */
+bool ray_cd_map_preferred(ray_t* key, ray_t* val, ray_t* sel, int64_t nrows, int64_t n_groups);
+
+/* Whether the per-group slices (n_groups <= 50 000) or the row map and its
+ * kernel (more groups) fit in memory beside the flat copies they make of a
+ * parted or encoded key and value column (the slots as stored): the memory
+ * clause of ray_cd_bounded_preferred. */
+bool ray_cd_slices_fit(ray_t* key, ray_t* val, int64_t nrows, int64_t n_groups);
+
 /* The count of distinct values of val_col's first nrows rows, in bounded
  * memory: ray_cd_bounded over one group (every row in it).  An I64 atom, an
  * error, or NULL when the column is not served. */
