@@ -424,7 +424,8 @@ static void print_banner(bool use_color) {
         "  Build: debug (ASan + UBSan, -O0)\n"
 #endif
         "  Documentation: https://rayforcedb.com/\n"
-        "  Github: https://github.com/RayforceDB/rayforce\n",
+        "  Github: https://github.com/RayforceDB/rayforce\n"
+        "  Type :? for the command list, :h NAME for how a builtin is called.\n",
         ray_version_string(), RAYFORCE_BUILD_DATE,
         cpu, mem_mb, ncores,
         pool_workers);

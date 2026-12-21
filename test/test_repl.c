@@ -4359,6 +4359,17 @@ static int pty_sess_end(pty_sess_t* s) {
     return got == s->pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+/* The banner's last lines: the pointer to the `:` commands (#3096) ends it. */
+#define BANNER_HINT "  Type :? for the command list, :h NAME for how a builtin is called.\r\n"
+#define BANNER_END  "  Github: https://github.com/RayforceDB/rayforce\r\n" BANNER_HINT
+
+/* The session printed the pointer once, and no prompt before it. */
+static bool pty_sess_one_hint(const pty_sess_t* s) {
+    const char* hint = strstr(s->out, BANNER_HINT);
+    const char* prompt = strstr(s->out, "\xe2\x80\xa3");
+    return hint && prompt && hint < prompt && !strstr(hint + 1, BANNER_HINT);
+}
+
 /* Type each step and wait for its reply, then check that the REPL ended by
  * itself with status 0 and printed no escape, banner included. */
 typedef struct { const char* type; const char* reply; } pty_step_t;
@@ -4368,7 +4379,7 @@ static test_result_t check_pty_plain(const char* variant, const char* term,
     static pty_sess_t s;
     const char* name = term ? term : "(unset)";
     TEST_ASSERT_FMT(pty_sess_start(&s, variant, term), "no pty");
-    bool ok = pty_sess_expect(&s, "Github: https://github.com/RayforceDB/rayforce\r\n" PLAIN_PROMPT);
+    bool ok = pty_sess_expect(&s, BANNER_END PLAIN_PROMPT);
     size_t i = 0;
     for (; ok && i < n; i++)
         ok = pty_sess_type(&s, steps[i].type) && pty_sess_expect(&s, steps[i].reply);
@@ -4377,6 +4388,8 @@ static test_result_t check_pty_plain(const char* variant, const char* term,
     TEST_ASSERT_FMT(ok, "%s, TERM=%s: step %zu got: %.1500s", variant, name, i, s.out + s.mark);
     TEST_ASSERT_FMT(rc == 0, "%s, TERM=%s: exit status %d", variant, name, rc);
     TEST_ASSERT_FMT(!memchr(s.out, '\x1b', s.len), "%s, TERM=%s printed an escape: %.1500s",
+                    variant, name, s.out);
+    TEST_ASSERT_FMT(pty_sess_one_hint(&s), "%s, TERM=%s: not one hint before the prompt: %.1500s",
                     variant, name, s.out);
     PASS();
 }
@@ -4402,6 +4415,8 @@ static test_result_t test_repl_pty_plain_session(void) {
         { ":h sum\n",      ":h sum\r\n" },
         { "",              "sum" },
         { "",              "\r\n" PLAIN_PROMPT },
+        { "help\n",        "help\r\nerror: name: 'help' undefined\r\n" PLAIN_PROMPT },
+        { "?\n",           "?\r\nerror: name: '?' undefined\r\n" PLAIN_PROMPT },
         { ":zz\n",         ":zz\r\n. Unknown command: :zz.\r\nType :? for help.\r\n" PLAIN_PROMPT },
         { PTY_LONG_QUERY,  "\r\n100\r\n" PLAIN_PROMPT },
         { ":clear\n",      ":clear\r\n" PLAIN_PROMPT },
@@ -4528,6 +4543,33 @@ static test_result_t test_repl_pty_plain_stdout_pipe(void) {
                     "replies missing: %.1500s", out);
     TEST_ASSERT_FMT(!memchr(out, '\x1b', len), "an escape in the pipe: %.1500s", out);
     TEST_ASSERT_FMT(!memchr(tty, '\x1b', tlen), "an escape on the terminal");
+#endif
+    PASS();
+}
+
+/* On a capable terminal the pointer to the `:` commands is the banner's last
+ * line too, right before the first prompt (#3096).  Only the end of the
+ * banner's bold may come between them: stdio buffers it, the prompt is
+ * written past stdio. */
+static test_result_t test_repl_pty_banner_hint(void) {
+#ifndef RAY_OS_WINDOWS
+    static const char* const variants[] = { "poll", "nopoll" };
+    static pty_sess_t s;
+    for (size_t i = 0; i < 2; i++) {
+        TEST_ASSERT_FMT(pty_sess_start(&s, variants[i], "xterm-256color"), "no pty");
+        bool ok = pty_sess_expect(&s, BANNER_END);
+        size_t end = s.mark;
+        ok = ok && pty_sess_expect(&s, PTY_PROMPT);
+        size_t gap = ok ? s.mark - strlen(PTY_PROMPT) - end : 0;
+        ok = ok && (gap == 0 || (gap == 4 && memcmp(s.out + end, "\033[0m", 4) == 0)) &&
+             pty_sess_type(&s, ":q\r");
+        if (!ok) kill(s.pid, SIGKILL);
+        int rc = pty_sess_end(&s);
+        TEST_ASSERT_FMT(ok, "%s: banner: %.1500s", variants[i], s.out);
+        TEST_ASSERT_FMT(rc == 0, "%s: exit status %d", variants[i], rc);
+        TEST_ASSERT_FMT(pty_sess_one_hint(&s), "%s: not one hint before the prompt: %.1500s",
+                        variants[i], s.out);
+    }
 #endif
     PASS();
 }
@@ -4845,6 +4887,7 @@ const test_entry_t repl_entries[] = {
     { "repl/pty/plain_interrupt_eval",       test_repl_pty_plain_interrupt_eval,      repl_setup, repl_teardown },
     { "repl/pty/plain_long_input",           test_repl_pty_plain_long_input,          repl_setup, repl_teardown },
     { "repl/pty/plain_stdout_pipe",          test_repl_pty_plain_stdout_pipe,         repl_setup, repl_teardown },
+    { "repl/pty/banner_hint",                test_repl_pty_banner_hint,               repl_setup, repl_teardown },
     { "repl/pty/capable_term",               test_repl_pty_capable_term,              repl_setup, repl_teardown },
     { "repl/run/piped/with_poll_listen",    test_repl_run_piped_with_poll_listen,    repl_setup, repl_teardown },
     { "repl/help_restricted_named",          test_repl_help_restricted_named,          repl_setup, repl_teardown },
