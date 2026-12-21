@@ -1226,6 +1226,19 @@ static ray_t* repl_read(ray_poll_t* poll, ray_selector_t* sel)
     return line;
 }
 
+/* Whether a submission holds only whitespace and `;` comments, by the
+ * parser's rules (skip_ws_and_comments): nothing to evaluate. */
+static bool repl_input_blank(const char* s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == ';') {
+            while (i < len && s[i] != '\n') i++;
+        } else if (s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r') {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* repl_on_data callback: receives a complete line string.
  * Handles commands, evals, and prints. */
 static ray_t* repl_on_data(ray_poll_t* poll, ray_selector_t* sel, void* data)
@@ -1237,7 +1250,7 @@ static ray_t* repl_on_data(ray_poll_t* poll, ray_selector_t* sel, void* data)
     const char* str = ray_str_ptr(line);
     size_t len = ray_str_len(line);
 
-    if (len == 0) {
+    if (repl_input_blank(str, len)) {
         ray_release(line);
         ray_term_begin(repl->term);
         return NULL;
@@ -1322,7 +1335,7 @@ static void run_interactive(ray_repl_t* repl) {
             const char* str = ray_str_ptr(line);
             size_t len = ray_str_len(line);
 
-            if (len == 0) {
+            if (repl_input_blank(str, len)) {
                 ray_release(line);
                 ray_term_begin(term);
                 continue;
