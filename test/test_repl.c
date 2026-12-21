@@ -59,6 +59,7 @@
 #include "mem/heap.h"       /* ray_alloc_fail_set_for_test: frame building out of memory */
 #include "store/serde.h"   /* RAY_SERDE_WIRE_VERSION: the listen probe */
 #include "mem/sys.h"
+#include "core/timer.h"   /* ray_time_now_ms */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -809,10 +810,24 @@ static int run_piped_with_input(const char* script) {
 #ifndef RAY_OS_WINDOWS
 const char* test_self_exe(void);   /* test/main.c */
 
-static void repl_exec_child(const char* variant) {
+/* Run in the child: what TERM names decides between the line editor and the
+ * plain cooked prompt, so no test leaves it to the environment.  NULL unsets
+ * it. */
+static void pty_child_term(const char* term) {
+    if (term) setenv("TERM", term, 1);
+    else unsetenv("TERM");
+}
+
+static void repl_exec_child_term(const char* variant, const char* term) {
+    pty_child_term(term);
     const char* exe = test_self_exe();
     execl(exe, exe, "--repl-child", variant, (char*)NULL);
     _exit(127);
+}
+
+/* A REPL child whose terminal, if it has one, is a capable one. */
+static void repl_exec_child(const char* variant) {
+    repl_exec_child_term(variant, "xterm-256color");
 }
 #endif
 
@@ -3818,6 +3833,7 @@ static int run_pty_ctrl_c_during_lazy_materialize(void) {
 
     if (pid == 0) {
         setenv("RAYFORCE_CORES", "2", 1);
+        pty_child_term("xterm-256color");
         execl("./rayforce", "./rayforce", "-i", (char*)NULL);
         _exit(127);
     }
@@ -3974,6 +3990,295 @@ static test_result_t test_repl_pty_no_poll_comment_paste(void) {
 #else
     PASS();
 #endif
+}
+
+#ifndef RAY_OS_WINDOWS
+/* ─── TERM: the plain prompt of a dumb terminal (#3083) ───────────── */
+
+#define PLAIN_PROMPT "\xe2\x80\xa3 "
+#define PLAIN_CONT   "\xe2\x80\xa6 "
+
+/* A query long enough to draw a progress bar where there is one. */
+#define PTY_LONG_QUERY \
+    "(do (set t (table ['id 'cat 'val] (list (% (til 2000000) 100) " \
+    "(% (til 2000000) 10) (til 2000000)))) (count (pivot t 'id 'cat 'val sum)))\n"
+
+/* A REPL under a pty with `term` as TERM (NULL: unset) and no history file. */
+typedef struct {
+    pid_t  pid;
+    int    fd;
+    char   out[65536];   /* all it printed, NUL-terminated */
+    size_t len;
+    size_t mark;         /* where pty_sess_expect searches from */
+} pty_sess_t;
+
+static bool pty_sess_start(pty_sess_t* s, const char* variant, const char* term) {
+    s->len = s->mark = 0;
+    s->out[0] = '\0';
+    s->pid = forkpty(&s->fd, NULL, NULL, NULL);
+    if (s->pid < 0) return false;
+    if (s->pid == 0) {
+        setenv("HOME", "/nonexistent", 1);
+        setenv("RAY_PROGRESS_MIN_MS", "1", 1);   /* any query of a few ms has a bar */
+        repl_exec_child_term(variant, term);
+    }
+    int flags = fcntl(s->fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(s->fd, F_SETFL, flags | O_NONBLOCK);
+    return true;
+}
+
+/* Read what there is; false once the child's side is closed. */
+static bool pty_sess_read(pty_sess_t* s) {
+    ssize_t n = read(s->fd, s->out + s->len, sizeof(s->out) - 1 - s->len);
+    if (n > 0) {
+        s->len += (size_t)n;
+        s->out[s->len] = '\0';
+        return true;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+        usleep(5 * 1000);
+        return true;
+    }
+    return false;
+}
+
+/* Wait (10 s at most) for `text` after the last match, and move past it. */
+static bool pty_sess_expect(pty_sess_t* s, const char* text) {
+    for (int64_t end = ray_time_now_ms() + 10000; ; ) {
+        char* at = strstr(s->out + s->mark, text);
+        if (at) {
+            s->mark = (size_t)(at - s->out) + strlen(text);
+            return true;
+        }
+        if (ray_time_now_ms() > end || !pty_sess_read(s)) return false;
+    }
+}
+
+static bool pty_sess_type(pty_sess_t* s, const char* text) {
+    return pty_write_all(s->fd, text, strlen(text), 5000);
+}
+
+/* Reap the child (10 s at most): its exit status, or -1. */
+static int pty_sess_end(pty_sess_t* s) {
+    int status = 0;
+    pid_t got = 0;
+    for (int64_t end = ray_time_now_ms() + 10000; ray_time_now_ms() < end; ) {
+        bool open = pty_sess_read(s);
+        got = waitpid(s->pid, &status, WNOHANG);
+        if (got == s->pid) break;
+        if (!open) usleep(5 * 1000);
+    }
+    if (got != s->pid) {
+        kill(s->pid, SIGKILL);
+        waitpid(s->pid, &status, 0);
+    }
+    for (int i = 0; i < 8 && s->len + 1 < sizeof(s->out) && pty_sess_read(s); i++) {}
+    close(s->fd);
+    return got == s->pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* Type each step and wait for its reply, then check that the REPL ended by
+ * itself with status 0 and printed no escape, banner included. */
+typedef struct { const char* type; const char* reply; } pty_step_t;
+
+static test_result_t check_pty_plain(const char* variant, const char* term,
+                                     const pty_step_t* steps, size_t n) {
+    static pty_sess_t s;
+    const char* name = term ? term : "(unset)";
+    TEST_ASSERT_FMT(pty_sess_start(&s, variant, term), "no pty");
+    bool ok = pty_sess_expect(&s, "Github: https://github.com/RayforceDB/rayforce\r\n" PLAIN_PROMPT);
+    size_t i = 0;
+    for (; ok && i < n; i++)
+        ok = pty_sess_type(&s, steps[i].type) && pty_sess_expect(&s, steps[i].reply);
+    if (!ok) kill(s.pid, SIGKILL);
+    int rc = pty_sess_end(&s);
+    TEST_ASSERT_FMT(ok, "%s, TERM=%s: step %zu got: %.1500s", variant, name, i, s.out + s.mark);
+    TEST_ASSERT_FMT(rc == 0, "%s, TERM=%s: exit status %d", variant, name, rc);
+    TEST_ASSERT_FMT(!memchr(s.out, '\x1b', s.len), "%s, TERM=%s printed an escape: %.1500s",
+                    variant, name, s.out);
+    PASS();
+}
+#define CHECK_PLAIN(variant, term, steps) do { \
+    test_result_t r_ = check_pty_plain(variant, term, steps, sizeof(steps) / sizeof(steps[0])); \
+    if (r_.status != TEST_PASS) return r_; \
+} while (0)
+#endif
+
+/* The session of the issue, for each TERM that names no capable terminal and
+ * for both input loops.  The replies are exact up to the next prompt where
+ * they are short, so a redraw or a second echo would fail them too. */
+static test_result_t test_repl_pty_plain_session(void) {
+#ifndef RAY_OS_WINDOWS
+    static const pty_step_t steps[] = {
+        { "1\n",           "1\r\n1\r\n" PLAIN_PROMPT },
+        { "; c\n",         "; c\r\n" PLAIN_PROMPT },
+        { "(+ 1\n",        "(+ 1\r\n" PLAIN_CONT },
+        { "; middle\n",    "; middle\r\n" PLAIN_CONT },
+        { "2)\n",          "2)\r\n3\r\n" PLAIN_PROMPT },
+        { "(+ 1 `a)\n",    "Error: parse\r\n" },
+        { "",              "\r\n" PLAIN_PROMPT },
+        { ":h sum\n",      ":h sum\r\n" },
+        { "",              "sum" },
+        { "",              "\r\n" PLAIN_PROMPT },
+        { ":zz\n",         ":zz\r\n. Unknown command: :zz.\r\nType :? for help.\r\n" PLAIN_PROMPT },
+        { PTY_LONG_QUERY,  "\r\n100\r\n" PLAIN_PROMPT },
+        { ":clear\n",      ":clear\r\n" PLAIN_PROMPT },
+        { ":q\n",          ":q\r\n" },
+    };
+    static const char* const terms[] = { "dumb", "", NULL };
+    for (size_t i = 0; i < 3; i++) CHECK_PLAIN("poll", terms[i], steps);
+    CHECK_PLAIN("nopoll", "dumb", steps);
+#endif
+    PASS();
+}
+
+/* Ctrl-C drops the typed line, and an open expression, and prompts again;
+ * Ctrl-D after text does not exit, on an empty line it does. */
+static test_result_t test_repl_pty_plain_keys(void) {
+#ifndef RAY_OS_WINDOWS
+    static const pty_step_t steps[] = {
+        { "(garbage",      "(garbage" },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { "(+ 1\n",        PLAIN_CONT },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { "(+ 1 2)\n",     "\r\n3\r\n" PLAIN_PROMPT },
+        { "(+ 2",          "(+ 2" },
+        { "\x04",          "" },
+        { " 3)\n",         " 3)\r\n5\r\n" PLAIN_PROMPT },
+        { "\x04",          "\r\n" },
+    };
+    CHECK_PLAIN("poll", "dumb", steps);
+    CHECK_PLAIN("nopoll", "dumb", steps);
+#endif
+    PASS();
+}
+
+/* A Ctrl-C during an evaluation ends it, not the REPL. */
+static test_result_t test_repl_pty_plain_interrupt_eval(void) {
+#ifndef RAY_OS_WINDOWS
+    static const pty_step_t steps[] = {
+        { "(do (println (+ 41 1)) (.time.sleep 60000))\n", "\r\n42\r\n" },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { "(+ 1 2)\n",     "\r\n3\r\n" PLAIN_PROMPT },
+        { ":q\n",          "" },
+    };
+    CHECK_PLAIN("poll", "dumb", steps);
+    CHECK_PLAIN("nopoll", "dumb", steps);
+#endif
+    PASS();
+}
+
+/* A submission past the limit is refused whole, never run cut short, and the
+ * next one runs.  Lines stay under 1024 bytes, the most macOS takes in a
+ * cooked line; only Linux is given one line that is too long by itself. */
+static test_result_t test_repl_pty_plain_long_input(void) {
+#ifndef RAY_OS_WINDOWS
+    static char part[902], fits[902], line[6002];
+    memset(part, ' ', 900);
+    memcpy(part, "(+ 1", 4);
+    part[900] = '\n';
+    memset(fits, ' ', 900);
+    memcpy(fits, "(+ 40 2)", 8);
+    fits[900] = '\n';
+    memset(line, ' ', 6000);
+    memcpy(line, "(+ 40 2)", 8);
+    line[6000] = '\n';
+    const pty_step_t steps[] = {
+        { fits,            "\r\n42\r\n" PLAIN_PROMPT },
+        { part,            PLAIN_CONT },
+        { part,            PLAIN_CONT },
+        { part,            PLAIN_CONT },
+        { part,            PLAIN_CONT },
+        { part,            "input too long (max 4094 bytes)\r\n" PLAIN_PROMPT },
+        { "(+ 1 2)\n",     "\r\n3\r\n" PLAIN_PROMPT },
+#if defined(__linux__)
+        { line,            "input too long (max 4094 bytes)\r\n" PLAIN_PROMPT },
+        { "(+ 2 3)\n",     "\r\n5\r\n" PLAIN_PROMPT },
+#endif
+        { ":q\n",          "" },
+    };
+    CHECK_PLAIN("poll", "dumb", steps);
+#endif
+    PASS();
+}
+
+/* Typed at a dumb terminal with stdout in a pipe: the pipe gets no escape,
+ * nor does the terminal, which stderr still names. */
+static test_result_t test_repl_pty_plain_stdout_pipe(void) {
+#ifndef RAY_OS_WINDOWS
+    static char out[16384], tty[16384];
+    size_t len = 0, tlen = 0;
+    int fd = -1, p[2];
+    TEST_ASSERT_FMT(pipe(p) == 0, "no pipe");
+    pid_t pid = forkpty(&fd, NULL, NULL, NULL);
+    if (pid == 0) {
+        dup2(p[1], STDOUT_FILENO);
+        close(p[0]);
+        close(p[1]);
+        setenv("HOME", "/nonexistent", 1);
+        setenv("RAY_PROGRESS_MIN_MS", "1", 1);
+        repl_exec_child_term("poll", "dumb");
+    }
+    close(p[1]);
+    if (pid < 0) { close(p[0]); FAIL("no pty"); }
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    const char* input = "(+ 40 2)\n(+ 1 `a)\n:zz\n" PTY_LONG_QUERY ":q\n";
+    bool sent = pty_write_all(fd, input, strlen(input), 5000), eof = false;
+    for (int64_t end = ray_time_now_ms() + 10000; sent && !eof && ray_time_now_ms() < end; ) {
+        ssize_t n = read(p[0], out + len, sizeof(out) - 1 - len);
+        if (n > 0) len += (size_t)n;
+        ssize_t t = read(fd, tty + tlen, sizeof(tty) - 1 - tlen);
+        if (t > 0) tlen += (size_t)t;
+        eof = n == 0;
+        if (n < 0) usleep(5 * 1000);
+    }
+    out[len] = '\0';
+    if (!eof) kill(pid, SIGKILL);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    close(p[0]);
+    close(fd);
+    TEST_ASSERT_FMT(eof && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                    "did not quit: %.1500s", out);
+    TEST_ASSERT_FMT(strstr(out, "42\n") && strstr(out, "Error: parse\n") &&
+                    strstr(out, ". Unknown command: :zz.\n") && strstr(out, "100\n"),
+                    "replies missing: %.1500s", out);
+    TEST_ASSERT_FMT(!memchr(out, '\x1b', len), "an escape in the pipe: %.1500s", out);
+    TEST_ASSERT_FMT(!memchr(tty, '\x1b', tlen), "an escape on the terminal");
+#endif
+    PASS();
+}
+
+/* The control: a capable terminal keeps the editor, its colours, its ghost
+ * text, its redraws and its progress bar. */
+static test_result_t test_repl_pty_capable_term(void) {
+#ifndef RAY_OS_WINDOWS
+    static const pty_step_t steps[] = {
+        { "(su",           "\033[?25l\r\033[J" PTY_PROMPT },    /* redraw */
+        { "",              "\033[1;38;5;8m" },                  /* ghost text */
+        { "\x03",          "^C\r\n" PTY_PROMPT },
+        { "(+ 1 `a)\r",    "\033[1;31m  \xc3\x97 Error: parse\033[0m" },
+        { "",              PTY_PROMPT },
+        { ":zz\r",         "\033[1;33m. Unknown command: :zz.\033[0m" },
+        { "",              PTY_PROMPT },
+        { PTY_LONG_QUERY,  "\033[2K\033[0G\033[2m" },           /* progress bar */
+        { "",              "\033[2K\033[0G" },
+        { "",              PTY_PROMPT },
+        { ":q\r",          "" },
+    };
+    static pty_sess_t s;
+    TEST_ASSERT_FMT(pty_sess_start(&s, "poll", "xterm-256color"), "no pty");
+    bool ok = pty_sess_expect(&s, "\033[1m  RayforceDB: ") && pty_sess_expect(&s, PTY_PROMPT);
+    size_t i = 0;
+    for (; ok && i < sizeof(steps) / sizeof(steps[0]); i++)
+        ok = pty_sess_type(&s, steps[i].type) && pty_sess_expect(&s, steps[i].reply);
+    if (!ok) kill(s.pid, SIGKILL);
+    int rc = pty_sess_end(&s);
+    TEST_ASSERT_FMT(ok, "step %zu got: %.1500s", i, s.out + s.mark);
+    TEST_ASSERT_FMT(rc == 0, "exit status %d", rc);
+#endif
+    PASS();
 }
 
 #if defined(__linux__)
@@ -4248,6 +4553,12 @@ const test_entry_t repl_entries[] = {
     { "repl/pty/no_poll_comment_only",       test_repl_pty_no_poll_comment_only,      repl_setup, repl_teardown },
     { "repl/pty/comment_paste",              test_repl_pty_comment_paste,             repl_setup, repl_teardown },
     { "repl/pty/no_poll_comment_paste",      test_repl_pty_no_poll_comment_paste,     repl_setup, repl_teardown },
+    { "repl/pty/plain_session",              test_repl_pty_plain_session,             repl_setup, repl_teardown },
+    { "repl/pty/plain_keys",                 test_repl_pty_plain_keys,                repl_setup, repl_teardown },
+    { "repl/pty/plain_interrupt_eval",       test_repl_pty_plain_interrupt_eval,      repl_setup, repl_teardown },
+    { "repl/pty/plain_long_input",           test_repl_pty_plain_long_input,          repl_setup, repl_teardown },
+    { "repl/pty/plain_stdout_pipe",          test_repl_pty_plain_stdout_pipe,         repl_setup, repl_teardown },
+    { "repl/pty/capable_term",               test_repl_pty_capable_term,              repl_setup, repl_teardown },
     { "repl/run/piped/with_poll_listen",    test_repl_run_piped_with_poll_listen,    repl_setup, repl_teardown },
     { "repl/help_restricted_named",          test_repl_help_restricted_named,          repl_setup, repl_teardown },
 
