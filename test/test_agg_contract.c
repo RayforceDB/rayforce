@@ -7124,6 +7124,58 @@ static test_result_t test_len_key_rowwise(void) {
     PASS();
 }
 
+/* Cell-by-cell maps of long vectors run over the pool: fill (I64 and I32)
+ * and min against an atom.  At 4 workers (the pool is pinned, so a host of
+ * one cpu dispatches too), over 300 000 rows with nulls, each equals its
+ * cell-wise form and took the pool once. */
+static bool pool_vec_same(ray_t* a, ray_t* b) {
+    if (!a || !b || RAY_IS_ERR(a) || RAY_IS_ERR(b) || a->type != b->type || a->len != b->len) return false;
+    size_t esz = ray_sym_elem_size(a->type, a->attrs);
+    return esz && memcmp(ray_data(a), ray_data(b), (size_t)a->len * esz) == 0;
+}
+
+static test_result_t test_pool_elementwise_routes(void) {
+    static const struct { const char* got; const char* want; } cs[] = {
+        { "(fill 5 fw)", "(if (nil? fw) 5 fw)" },
+        { "(fill (as 'I32 5) (as 'I32 fw))", "(as 'I32 (if (nil? fw) 5 fw))" },
+        { "(min fw 5)", "(if (nil? fw) 0Nl (if (< fw 5) fw 5))" },
+    };
+    enum { NC = sizeof(cs) / sizeof(cs[0]) };
+    bool same[NC] = { false };
+    int ticks[NC] = { 0 };
+    int64_t cores = ray_pool_get() ? (int64_t)ray_pool_total_workers(ray_pool_get()) : 1;
+    ray_pool_destroy();
+    bool pool_ok = ray_pool_init_total(4) == RAY_OK;
+    ray_t* r = pool_ok ? ray_eval_str("(do (set fw (if (== 0 (% (til 300000) 7)) 0Nl (til 300000))) 0)") : NULL;
+    bool setup_ok = r && !RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    for (int i = 0; i < NC && setup_ok; i++) {
+        /* the operands first, so only the call under test is timed */
+        ray_t* want = ray_eval_str(cs[i].want);
+        g_ray_profile.active = true;
+        g_ray_profile.n = 0;
+        ray_t* got = ray_eval_str(cs[i].got);
+        ticks[i] = cdb_ticks("eval: fill / min / max over the pool");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        same[i] = pool_vec_same(got, want);
+        if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+        if (want && RAY_IS_ERR(want)) ray_error_free(want); else if (want) ray_release(want);
+    }
+    r = ray_eval_str("(set fw 0)");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_error_clear();
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total((uint32_t)cores), RAY_OK);
+    TEST_ASSERT_TRUE(pool_ok);
+    TEST_ASSERT_TRUE(setup_ok);
+    for (int i = 0; i < NC; i++) {
+        TEST_ASSERT_FMT(same[i], "%s: values", cs[i].got);
+        TEST_ASSERT_FMT(ticks[i] == 1, "%s: %d pooled maps", cs[i].got, ticks[i]);
+    }
+    PASS();
+}
+
 /* (div (til n) m) as an I64 vector filled directly: the sorted 10 M-row
  * keys below, which the integer `div` over 10 M rows made in half a second
  * each.  cdr_same checks a fill against its Rayfall form over the first
@@ -9113,6 +9165,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_group_map_lone_chunks", test_cd_group_map_lone_chunks, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_parted_value", test_cd_group_map_parted_value, contract_setup, contract_teardown },
     { "agg_contract/len_key_rowwise", test_len_key_rowwise, contract_setup, contract_teardown },
+    { "agg_contract/pool_elementwise_routes", test_pool_elementwise_routes, contract_setup, contract_teardown },
     { "agg_contract/empty_inference_errors", test_empty_inference_errors, contract_setup, contract_teardown },
     { "agg_contract/empty_group_restricted_probe", test_empty_group_restricted_probe, contract_setup, contract_teardown },
     { "agg_contract/nth_bounds", test_nth_bounds, contract_setup, contract_teardown },
