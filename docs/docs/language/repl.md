@@ -24,6 +24,10 @@ Interactive mode is detected automatically when stdin is a terminal. On startup 
 
 Under a cgroup CPU quota (`docker --cpus`, systemd `CPUQuota=`) the default pool has one thread per CPU of the quota, rounded up. A `-c` larger than the allowed CPUs prints a warning. See [Running Several Instances](../guides/instances.md) for choosing CPUs per instance.
 
+### Plain Terminals
+
+On Linux and macOS, when `TERM` is `dumb`, empty or unset, the interactive REPL prints no colours, cursor movement or progress bar, so its output is readable without a terminal emulator (CI logs, tools that allocate a pty, screen readers). It is still interactive: the banner, the `‣` prompt, `:` commands, multi-line input and comments work as usual. The terminal itself echoes and edits the line, so highlighting, completion and history keys are not available; Ctrl-C drops the line and Ctrl-D on an empty line exits. One submission holds at most 4094 bytes, and the terminal may allow less per line (1024 bytes on macOS). Set `TERM` to your terminal's name, such as `xterm-256color`, to get the line editor.
+
 ### Pool Size
 
 With no `-c`, or `-c 0`, and no `RAYFORCE_CORES` in the environment, the pool has one thread for every logical CPU the process may use, the main thread included. On Linux that is the CPUs of its affinity mask (every online CPU unless `taskset`, a cpuset or `docker --cpuset-cpus` narrowed it), and no more than its cgroup CPU quota, rounded up; elsewhere it is every online CPU. Both hardware threads of an SMT core count. A non-empty `RAYFORCE_CORES` (see [Environment Variables](#environment-variables)) replaces this size, with or without `-c 0`; only a positive `-c N` overrides it. The default suits large scans, grouping, sorts and joins, which keep every thread busy. It costs CPU time in two cases:

@@ -395,7 +395,7 @@ static int64_t get_total_mem_mb(void) {
 #endif
 }
 
-static void print_banner(void) {
+static void print_banner(bool use_color) {
     char cpu[256];
     get_cpu_name(cpu, sizeof(cpu));
     int64_t mem_mb = get_total_mem_mb();
@@ -413,8 +413,8 @@ static void print_banner(void) {
     if (pool_workers == 0)
         pool_workers = (uint32_t)ncores;
 
+    if (use_color) fprintf(stdout, "\033[1m");
     fprintf(stdout,
-        "\033[1m"
         "  RayforceDB: %s %s\n"
         "  %s %"PRId64"(MB) %d logical CPU(s)\n"
         "  Using %u worker(s)\n"
@@ -422,11 +422,11 @@ static void print_banner(void) {
         "  Build: debug (ASan + UBSan, -O0)\n"
 #endif
         "  Documentation: https://rayforcedb.com/\n"
-        "  Github: https://github.com/RayforceDB/rayforce\n"
-        "\033[0m",
+        "  Github: https://github.com/RayforceDB/rayforce\n",
         ray_version_string(), RAYFORCE_BUILD_DATE,
         cpu, mem_mb, ncores,
         pool_workers);
+    if (use_color) fprintf(stdout, "\033[0m");
 }
 
 #define PIPE_BUF_SIZE 4096
@@ -713,6 +713,11 @@ static void repl_print_result(FILE* fp, ray_t* val, bool use_color) {
     fprintf(fp, "\n");
 }
 
+/* Whether the REPL may print escape sequences: on a terminal that has them. */
+static bool repl_use_color(const ray_repl_t* repl) {
+    return repl->term && !repl->term->plain;
+}
+
 ray_repl_t* ray_repl_create(ray_poll_t* poll) {
     ray_t* block = ray_alloc(sizeof(ray_repl_t));
     if (!block) return NULL;
@@ -730,11 +735,12 @@ ray_repl_t* ray_repl_create(ray_poll_t* poll) {
         if (repl->term)
             ray_term_install_signals(repl->term);
         /* Wire the Unicode progress bar for long-running queries —
-         * only on a tty so piped / scripted runs stay clean. Default
+         * only on a tty so piped / scripted runs stay clean, and not on
+         * a plain one, which cannot redraw a line. Default
          * show-after is 500 ms (rayforce's
          * interactive feel wants the bar on sub-second queries too).
          * Override via RAY_PROGRESS_MIN_MS env var. */
-        if (isatty(STDERR_FILENO)) {
+        if (isatty(STDERR_FILENO) && !(repl->term && repl->term->plain)) {
             uint64_t min_ms = 500;
             const char* s = getenv("RAY_PROGRESS_MIN_MS");
             if (s && *s) {
@@ -1089,7 +1095,7 @@ static void eval_and_print(ray_term_t* term, const char* input,
 static bool handle_command(ray_repl_t* repl, const char* str, size_t len) {
     if (len == 0 || str[0] != ':') return false;
 
-    bool color = (repl->term != NULL);
+    bool color = repl_use_color(repl);
 
     /* Strip the leading `:`; the rest is "name args" — same shape the
      * `.sys.cmd` builtin parses.  Route through the shared registry so
@@ -1148,7 +1154,9 @@ static void repl_clear_line(ray_term_t* term) {
     term->buf_pos = 0;
     term->multiline_len = 0;
 #if !defined(RAY_OS_WINDOWS)
-    { ssize_t r_ = write(STDOUT_FILENO, "^C\n", 3); (void)r_; }
+    /* A cooked tty has echoed the ^C itself. */
+    { ssize_t r_ = term->plain ? write(STDOUT_FILENO, "\n", 1)
+                               : write(STDOUT_FILENO, "^C\n", 3); (void)r_; }
 #endif
     ray_term_prompt(term);
     fflush(stdout);
@@ -1280,7 +1288,7 @@ static ray_t* repl_on_data(ray_poll_t* poll, ray_selector_t* sel, void* data)
         return NULL;
     }
 
-    eval_and_print(repl->term, str, true, repl->timeit);
+    eval_and_print(repl->term, str, repl_use_color(repl), repl->timeit);
     ray_release(line);
     ray_term_begin(repl->term);
     return NULL;
@@ -1288,7 +1296,7 @@ static ray_t* repl_on_data(ray_poll_t* poll, ray_selector_t* sel, void* data)
 
 static void run_interactive(ray_repl_t* repl) {
     ray_term_t* term = repl->term;
-    print_banner();
+    print_banner(repl_use_color(repl));
 
     if (repl->poll) {
         /* Register stdin in poll */
@@ -1361,7 +1369,7 @@ static void run_interactive(ray_repl_t* repl) {
                 continue;
             }
 
-            eval_and_print(repl->term, str, true, repl->timeit);
+            eval_and_print(repl->term, str, repl_use_color(repl), repl->timeit);
             ray_release(line);
             ray_term_begin(term);
         }
