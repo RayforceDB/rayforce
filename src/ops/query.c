@@ -3981,8 +3981,9 @@ typedef struct do_bound_s do_bound_t;
  * first group (update_eval_group) while upd_do is -1; upd_fx, whether that
  * output is one update_by_fx_if takes, decided there too, and upd_fxe its
  * two forms (update_by_fx_rewrite: without the effect, the effects), made
- * there once for its groups (#2563) */
-typedef struct { int by; uint32_t left; ray_t* upd_out; int8_t upd_rows; int8_t upd_do; int8_t upd_fx; int rowarm; do_bound_t* upd_db; ray_t* upd_fxe[2]; } if_mix_state_t;
+ * there once for its groups (#2563); by_rows, the rows of the table that
+ * update groups, 0 for one with no `by:` (#3080) */
+typedef struct { int by; int64_t by_rows; uint32_t left; ray_t* upd_out; int8_t upd_rows; int8_t upd_do; int8_t upd_fx; int rowarm; do_bound_t* upd_db; ray_t* upd_fxe[2]; } if_mix_state_t;
 /* Does `e` read a local, no column of `tbl`, bound from the rows of a
  * table (ray_env_binding_rows): a query's `do` binds its `let`s so, from
  * the whole table before the groups (hoist_do_expr), where a group's direct
@@ -25459,7 +25460,8 @@ static int collect_quoted_col_refs(ray_t* expr, ray_t* tbl, int64_t* out_syms, i
  * over a group's rows binds the group's own cells, as the pure update does
  * for a vector of the group's length; other by: routes are unchanged.)
  * A name a column, a lexical local, a string or symbol vector, or one read
- * whole by any other call (count, sum, reverse, ...) keeps its whole value. */
+ * whole by any other call (count, sum, reverse, ...) keeps its whole value.
+ * A call of a pure global helper is read through its body (#3080). */
 
 /* a builtin read elementwise by its operands: `if` and `do` pass the cells
  * of their arms through, and the clo_row_ops calls take each row's cell */
@@ -25474,15 +25476,500 @@ static bool upd_gv_elementwise_head(ray_t* h) {
     return false;
 }
 
-typedef struct { int64_t id; bool ok; } upd_gv_scan_t;
+/* While an update with where: evaluates an output over the kept rows
+ * (update_eval_kept_once): the table of those rows, the rows kept and the
+ * table's row count; NULL, NULL, -1 otherwise.  Read only for `sub` itself,
+ * so an update the output runs on another table reads its own rows. */
+typedef struct { ray_t* sub; ray_t* kept; int64_t rows; } upd_where_t;
+static _Thread_local upd_where_t g_upd_where = { NULL, NULL, -1 };
+
+/* The pass of an update with an effect now running (#3080): its expression,
+ * or NULL, and what upd_gv_call_reads and upd_gv_helper found in it, so an
+ * update with many helper calls is looked through once per vector and per
+ * helper, not once per call. */
+#define UPD_GV_HEADS 8
+typedef struct {
+    ray_t*  expr;
+    bool    vec_known, vec_ok;           /* `vec` is read per row in expr */
+    int64_t vec;
+    int     nheads;
+    int64_t heads[UPD_GV_HEADS];         /* helpers expr calls by name */
+    bool    head_ok[UPD_GV_HEADS];       /* ... that may be read through */
+} upd_gv_pass_t;
+static _Thread_local upd_gv_pass_t g_upd_gv_pass;
+
+/* `budget`: the helper calls left to read through (#3080); past it a call
+ * reads its arguments whole, so nested helpers cost a bounded walk */
+typedef struct { int64_t id; bool ok; ray_t* tbl; ray_t* expr; int budget; } upd_gv_scan_t;
+
+/* ---- Reading through a pure elementwise helper (#3080) ----
+ * A helper the pass calls by its global name, (h (+ v N)), is read as its
+ * body written in place: a parameter given a value that reads the vector,
+ * and a local its body binds from one by a `let` statement of its own,
+ * (let y (+ x x)), are read elementwise there or the call reads its
+ * arguments whole, as before.  A `let` that binds such a name again to a
+ * value that reads none of them shadows it.  Only a helper that has no
+ * effect, is no closure, is called with all its parameters, none of which,
+ * nor a local of its own, is named as the vector, and whose name nothing in
+ * the update binds or may bind (a set, a let, a call with an effect) is
+ * read through, at most UPD_GV_DEPTH helpers deep and never into itself;
+ * UPD_GV_CALLS bounds the calls read through, not the builtins beside
+ * them.  A helper whose body, or a helper it calls, reads the global
+ * itself or any other global that is not a single value is not read
+ * through (upd_gv_vet_fn): the body would mix the row's cell of one with
+ * the whole other, which neither the helper called per row nor its body
+ * written in place gives, so the call reads its arguments whole, as
+ * before.  A let written in the update itself is still read
+ * whole. */
+#define UPD_GV_NAMES 32
+#define UPD_GV_DEPTH 8
+#define UPD_GV_CALLS 256
+typedef struct upd_gv_frame {
+    const struct upd_gv_frame* up;   /* the caller's frame; NULL for the update's text */
+    ray_t*  fn;                      /* the helper whose body is read; NULL for the text */
+    int64_t names[UPD_GV_NAMES];     /* in a body, the names that read the vector */
+    int     n;
+    int64_t cols[UPD_GV_NAMES];      /* in a body, the names whose value reads a column
+                                      * (upd_gv_cols) */
+    int     nc;
+    int     depth;
+} upd_gv_frame_t;
+
+static bool upd_gv_tracked(const upd_gv_frame_t* f, int64_t id, const upd_gv_scan_t* s) {
+    if (!f->fn) return id == s->id;
+    for (int i = 0; i < f->n; i++) if (f->names[i] == id) return true;
+    return false;
+}
+
+/* Does `e` read a name of `f` that reads the vector (a quoted form not)? */
+static bool upd_gv_mentions(ray_t* e, const upd_gv_frame_t* f, const upd_gv_scan_t* s, int depth) {
+    if (!e || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->type == -RAY_SYM) return upd_gv_tracked(f, e->i64, s);
+    if (e->type != RAY_LIST) return false;
+    if (depth > 64 || ray_stack_short()) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++) if (upd_gv_mentions(es[i], f, s, depth + 1)) return true;
+    return false;
+}
+
+/* Is `h` the head of let or set, by the function object? */
+static bool upd_gv_binder(ray_t* h) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    return f == (const void*)ray_let_fn || f == (const void*)ray_set_fn;
+}
+
+/* A builtin whose only effect is output (println, print, show): it binds
+ * nothing and calls nothing. */
+static bool upd_gv_output_builtin(ray_t* fn) {
+    static const char* const out[] = { "println", "print", "show" };
+    if (fn->attrs & (RAY_FN_RESTRICTED | RAY_FN_SPECIAL_FORM)) return false;
+    int64_t own = ray_fn_own_sym(fn);
+    for (size_t i = 0; own >= 0 && i < sizeof out / sizeof *out; i++)
+        if (own == ray_sym_intern(out[i], strlen(out[i]))) return true;
+    return false;
+}
+
+/* The name whose binding `id` reads: a dotted name's first segment. */
+static int64_t upd_gv_root(int64_t id) {
+    const int64_t* segs;
+    return ray_sym_is_dotted(id) && ray_sym_segs(id, &segs) >= 1 ? segs[0] : id;
+}
+
+/* May evaluating `e` bind one of the `n` names `ids` anew?  A let or set
+ * of one, or of a name not written out, does; so may any call with an
+ * effect other than a let or set of another name: a lambda's, a computed
+ * head's, a callback's a higher-order builtin or a try's handler runs, or
+ * a builtin with an effect of its own (eval, ...).  Only `if`, `do`,
+ * output builtins and builtins with no effect and no callback are looked
+ * into.  A let is no effect to query_expr_effect_free, so an expression
+ * without one is still looked through for the lets it holds, wherever they
+ * stand: (do (let g sum) (g x)), (if 1 (let g sum) 0).
+ * The analysis reads what the names hold before the pass; a value
+ * replaced during it is not.  A dotted name is bound anew with any name
+ * under its root: (set ns ...) replaces ns.h. */
+static bool upd_gv_rebinds(ray_t* e, const int64_t* ids, int n, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (depth > 64 || ray_stack_short()) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (upd_gv_binder(es[0])) {
+        if (e->len < 2 || !es[1] || es[1]->type != -RAY_SYM) return true;
+        for (int k = 0; k < n; k++) if (upd_gv_root(es[1]->i64) == upd_gv_root(ids[k])) return true;
+        for (int64_t i = 2; i < e->len; i++) if (upd_gv_rebinds(es[i], ids, n, depth + 1)) return true;
+        return false;
+    }
+    if (!query_expr_effect_free(e)) {
+        ray_t* h = es[0];
+        ray_t* fn = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) ? ray_env_get_head(h->i64) : NULL;
+        if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return true;
+        const void* f = (const void*)(uintptr_t)fn->i64;
+        if (!ray_is_cond_fn(f) && f != (const void*)ray_do_fn && !upd_gv_output_builtin(fn) &&
+            (key_impure_builtin(fn, h->i64) || key_hof_builtin(fn)))
+            return true;
+    }
+    for (int64_t i = 0; i < e->len; i++) if (upd_gv_rebinds(es[i], ids, n, depth + 1)) return true;
+    return false;
+}
+
+/* Does the helper `fn` bind `id` itself: a parameter, or a let anywhere in
+ * its body? */
+static bool upd_gv_lets(ray_t* e, int64_t id, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
+    if (depth > 64 || ray_stack_short()) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (upd_gv_binder(es[0]) && e->len >= 2 && es[1] && es[1]->type == -RAY_SYM && es[1]->i64 == id) return true;
+    for (int64_t i = 0; i < e->len; i++) if (upd_gv_lets(es[i], id, depth + 1)) return true;
+    return false;
+}
+static bool upd_gv_binds(ray_t* fn, int64_t id) {
+    ray_t* ps = LAMBDA_PARAMS(fn);
+    for (int64_t i = 0; ps && ps->type == RAY_SYM && i < ps->len; i++)
+        if (sym_cell_runtime_id(ps, i) == id) return true;
+    ray_t* body = LAMBDA_BODY(fn);
+    for (int64_t i = 0; body && body->type == RAY_LIST && i < body->len; i++)
+        if (upd_gv_lets(((ray_t**)ray_data(body))[i], id, 0)) return true;
+    return false;
+}
+
+/* The free names of a helper read through, and of the helpers it calls,
+ * each looked up in its own function's lexical scope (#3080): only a
+ * builtin, a global that holds a single value, or a global helper called
+ * by name that is vetted the same way in turn, may be free there.  A name
+ * bound later than it is read is free where it is read, and so is one only
+ * a caller binds.  Any other free name (a vector, a list, a column, a
+ * value under a dotted name) leaves the call read whole, as before: the
+ * body would mix it with the row's cell.
+ * The names are collected so that the update is checked once to bind none
+ * of them (upd_gv_rebinds).  UPD_GV_NODES bounds the walk. */
+#define UPD_GV_FREE  64
+#define UPD_GV_NODES 4096
+typedef struct {
+    int64_t names[UPD_GV_FREE];          /* the free names seen */
+    int     n;
+    int     nodes;                       /* the nodes left to look at */
+    ray_t*  tbl;
+    ray_t*  fns[UPD_GV_DEPTH + 1];       /* the helpers being vetted */
+    int     nfns;
+} upd_gv_vet_t;
+typedef struct { int64_t ids[UPD_GV_NAMES]; int n; } upd_gv_scope_t;
+
+static bool upd_gv_vet_fn(ray_t* fn, upd_gv_vet_t* v);
+static bool upd_gv_vet_body(ray_t* body, upd_gv_scope_t* sc, upd_gv_vet_t* v, int depth);
+
+static bool upd_gv_vet_free(int64_t id, bool head, upd_gv_vet_t* v) {
+    bool seen = false;
+    for (int k = 0; k < v->n; k++) if (v->names[k] == id) seen = true;
+    if (!seen) {
+        if (v->n == UPD_GV_FREE) return false;
+        v->names[v->n++] = id;
+    }
+    int64_t root = upd_gv_root(id);
+    if (ray_env_has_lexical_local(root)) return false;
+    ray_t* x = head ? ray_env_get_head(id) : ray_env_get(id);
+    if (!x || RAY_IS_ERR(x)) return false;
+    if (head && x->type >= RAY_UNARY && x->type <= RAY_VARY) return true;
+    if (tbl_has_col(v->tbl, root)) return false;   /* a body sees the columns */
+    if (x->type >= RAY_UNARY && x->type <= RAY_VARY) return true;
+    if (!head && x->type < 0) return root == id;
+    if (!head || x->type != RAY_LAMBDA || LAMBDA_CLOSURE(x)) return false;
+    return upd_gv_vet_fn(x, v);
+}
+
+static bool upd_gv_vet_expr(ray_t* e, upd_gv_scope_t* sc, upd_gv_vet_t* v, bool head, int depth) {
+    if (!e || (e->attrs & ATTR_QUOTED)) return true;
+    if (--v->nodes < 0 || depth > 64 || ray_stack_short()) return false;
+    if (e->type == -RAY_SYM) {
+        int64_t root = upd_gv_root(e->i64);
+        for (int k = sc->n - 1; k >= 0; k--) if (sc->ids[k] == root) return root == e->i64;
+        return upd_gv_vet_free(e->i64, head, v);
+    }
+    if (e->type == RAY_LAMBDA) {
+        /* a lambda written in the body: its parameters only are its own */
+        if (LAMBDA_CLOSURE(e)) return false;
+        ray_t* ps = LAMBDA_PARAMS(e);
+        upd_gv_scope_t in = { .n = 0 };
+        for (int64_t i = 0; ps && ps->type == RAY_SYM && i < ps->len; i++) {
+            if (in.n == UPD_GV_NAMES) return false;
+            in.ids[in.n++] = sym_cell_runtime_id(ps, i);
+        }
+        return upd_gv_vet_body(LAMBDA_BODY(e), &in, v, depth + 1);
+    }
+    if (e->type != RAY_LIST || e->len == 0) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    /* a `do` runs its statements in a scope of its own */
+    if (walk_head_form(es[0]) == (const void*)ray_do_fn) {
+        upd_gv_scope_t in = *sc;
+        return upd_gv_vet_body(e, &in, v, depth + 1);
+    }
+    /* a let or set not a statement of a body: where it binds is not known
+     * here */
+    if (upd_gv_binder(es[0])) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (!upd_gv_vet_expr(es[i], sc, v, i == 0, depth + 1)) return false;
+    return true;
+}
+
+/* A body's statements in order: (let y val) reads val, then binds y. */
+static bool upd_gv_vet_body(ray_t* body, upd_gv_scope_t* sc, upd_gv_vet_t* v, int depth) {
+    if (!body || body->type != RAY_LIST) return upd_gv_vet_expr(body, sc, v, false, depth);
+    ray_t** bs = (ray_t**)ray_data(body);
+    for (int64_t i = 0; i < body->len; i++) {
+        ray_t* st = bs[i];
+        ray_t** ss = st && st->type == RAY_LIST && !(st->attrs & ATTR_QUOTED) && st->len > 0
+                         ? (ray_t**)ray_data(st) : NULL;
+        if (ss && st->len == 3 && walk_head_form(ss[0]) == (const void*)ray_let_fn &&
+            ss[1] && ss[1]->type == -RAY_SYM && !(ss[1]->attrs & ATTR_QUOTED)) {
+            if (!upd_gv_vet_free(ss[0]->i64, true, v)) return false;
+            if (!upd_gv_vet_expr(ss[2], sc, v, false, depth + 1)) return false;
+            if (sc->n == UPD_GV_NAMES) return false;
+            sc->ids[sc->n++] = ss[1]->i64;
+            continue;
+        }
+        if (!upd_gv_vet_expr(st, sc, v, false, depth + 1)) return false;
+    }
+    return true;
+}
+
+/* Vets the helper `fn`: never into itself, at most UPD_GV_DEPTH deep. */
+static bool upd_gv_vet_fn(ray_t* fn, upd_gv_vet_t* v) {
+    for (int k = 0; k < v->nfns; k++) if (v->fns[k] == fn) return false;
+    if (v->nfns > UPD_GV_DEPTH) return false;
+    ray_t* ps = LAMBDA_PARAMS(fn);
+    ray_t* body = LAMBDA_BODY(fn);
+    if (!ps || ps->type != RAY_SYM || !body || body->type != RAY_LIST) return false;
+    upd_gv_scope_t sc = { .n = 0 };
+    for (int64_t i = 0; i < ps->len; i++) {
+        if (sc.n == UPD_GV_NAMES) return false;
+        sc.ids[sc.n++] = sym_cell_runtime_id(ps, i);
+    }
+    v->fns[v->nfns++] = fn;
+    bool ok = upd_gv_vet_body(body, &sc, v, 0);
+    v->nfns--;
+    return ok;
+}
+
+static ray_t* upd_gv_walk_in(ray_t* e, upd_gv_scan_t* s, const upd_gv_frame_t* f, bool elem);
+
+/* The helper the call `e` reads through, or NULL: its arguments are then
+ * read whole. */
+static ray_t* upd_gv_helper(ray_t* e, upd_gv_scan_t* s, const upd_gv_frame_t* f) {
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || f->depth >= UPD_GV_DEPTH) return NULL;
+    if (s->budget <= 0) return NULL;
+    /* over the rows a where: keeps alone (an output with an aggregate), a
+     * vector's length says nothing about the table's rows: as before */
+    if (g_upd_where.sub == s->tbl) return NULL;
+    int64_t id = h->i64;
+    int64_t root = upd_gv_root(id);
+    if (id == s->id || tbl_has_col(s->tbl, root) || ray_env_has_lexical_local(root)) return NULL;
+    for (const upd_gv_frame_t* u = f; u && u->fn; u = u->up)
+        if (upd_gv_binds(u->fn, root)) return NULL;
+    ray_t* fn = ray_env_get_head(id);
+    if (!fn || fn->type != RAY_LAMBDA || LAMBDA_CLOSURE(fn)) return NULL;
+    for (const upd_gv_frame_t* u = f; u; u = u->up) if (u->fn == fn) return NULL;
+    ray_t* ps = LAMBDA_PARAMS(fn);
+    ray_t* body = LAMBDA_BODY(fn);
+    if (!ps || ps->type != RAY_SYM || ps->len != e->len - 1 || ps->len > UPD_GV_NAMES ||
+        !body || body->type != RAY_LIST || body->len < 1) return NULL;
+    if (upd_gv_binds(fn, s->id) || !query_expr_effect_free(e)) return NULL;
+    /* its free names, and the helper's own, resolved where it was defined
+     * and bound by nothing the update runs */
+    upd_gv_pass_t* p = !f->fn && s->expr == g_upd_gv_pass.expr ? &g_upd_gv_pass : NULL;
+    int k = 0;
+    while (p && k < p->nheads && p->heads[k] != id) k++;
+    bool ok;
+    if (p && k < p->nheads) ok = p->head_ok[k];
+    else {
+        upd_gv_vet_t v = { .n = 1, .nodes = UPD_GV_NODES, .tbl = s->tbl, .nfns = 0 };
+        v.names[0] = id;
+        for (const upd_gv_frame_t* u = f; u && u->fn; u = u->up) v.fns[v.nfns++] = u->fn;
+        ok = upd_gv_vet_fn(fn, &v) && !upd_gv_rebinds(s->expr, v.names, v.n, 0);
+        if (p && k < UPD_GV_HEADS) { p->heads[k] = id; p->head_ok[k] = ok; p->nheads++; }
+    }
+    if (!ok) return NULL;
+    s->budget--;   /* charged for a helper read through only */
+    return fn;
+}
+
+static ray_t* upd_gv_body(ray_t* body, upd_gv_scan_t* s, upd_gv_frame_t* f);
+/* Reads the call `e` of the helper `fn` through: its arguments where they
+ * stand, its body's statements in order, its value elementwise. */
+static ray_t* upd_gv_through(ray_t* e, ray_t* fn, upd_gv_scan_t* s, const upd_gv_frame_t* f, int64_t argi) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* ps = LAMBDA_PARAMS(fn);
+    ray_t* body = LAMBDA_BODY(fn);
+    upd_gv_frame_t in = { .up = f, .fn = fn, .n = 0, .depth = f->depth + 1 };
+    for (int64_t i = 1; i < e->len && s->ok; i++) {
+        ray_t* err = upd_gv_walk_in(es[i], s, f, true);
+        if (err) return err;
+        if (i == argi || upd_gv_mentions(es[i], f, s, 0)) in.names[in.n++] = sym_cell_runtime_id(ps, i - 1);
+    }
+    return s->ok ? upd_gv_body(body, s, &in) : NULL;
+}
+
+/* The elements of the statement `st` when it is a (let y val), or NULL. */
+static ray_t** upd_gv_let(ray_t* st) {
+    if (!st || st->type != RAY_LIST || (st->attrs & ATTR_QUOTED) || st->len != 3) return NULL;
+    ray_t** ss = (ray_t**)ray_data(st);
+    return walk_head_form(ss[0]) == (const void*)ray_let_fn && ss[1] && ss[1]->type == -RAY_SYM &&
+           !(ss[1]->attrs & ATTR_QUOTED) ? ss : NULL;
+}
+/* Adds `id` to the `*n` names `ids` or takes it out; false with no room. */
+static bool upd_gv_set(int64_t* ids, int* n, int64_t id, bool in) {
+    int at = 0;
+    while (at < *n && ids[at] != id) at++;
+    if (in && at == *n) {
+        if (*n == UPD_GV_NAMES) return false;
+        ids[(*n)++] = id;
+    } else if (!in && at < *n) {
+        ids[at] = ids[--*n];
+    }
+    return true;
+}
+/* Adds `id` to the names of `f` or takes it out; false with no room. */
+static bool upd_gv_name(upd_gv_frame_t* f, int64_t id, bool reads) {
+    return upd_gv_set(f->names, &f->n, id, reads);
+}
+
+/* The statements of a helper's body in order, its value elementwise: a
+ * (let y val) statement makes y read the vector when val does, and stop
+ * reading it when val does not. */
+static ray_t* upd_gv_body(ray_t* body, upd_gv_scan_t* s, upd_gv_frame_t* f) {
+    upd_gv_frame_t in = *f;
+    ray_t** bs = (ray_t**)ray_data(body);
+    for (int64_t i = 0; i < body->len && s->ok; i++) {
+        ray_t** ss = upd_gv_let(bs[i]);
+        ray_t* err = upd_gv_walk_in(ss ? ss[2] : bs[i], s, &in, true);
+        if (err) return err;
+        if (ss && !upd_gv_name(&in, ss[1]->i64, upd_gv_mentions(ss[2], &in, s, 0))) s->ok = false;
+    }
+    return NULL;
+}
+
+/* Does the value of `e` read a column of the table, as the helpers it
+ * calls are read through (#3080)?  An argument a helper drops does not
+ * make its call's value read one: written in place, the call is its body.
+ * In the update's text a name reads one as expr_refs_row_column reads it;
+ * in a helper's body, a name of f->cols, its parameters given such a
+ * value and the locals it binds from one.  A call not read through reads
+ * a column when an argument does. */
+static bool upd_gv_cols_call(ray_t* e, ray_t* fn, upd_gv_scan_t* s, const upd_gv_frame_t* f, int depth);
+static bool upd_gv_cols(ray_t* e, upd_gv_scan_t* s, const upd_gv_frame_t* f, int depth) {
+    if (!e || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->type == -RAY_SYM) {
+        if (!f->fn) return expr_refs_row_column(e, s->tbl) != 0;
+        for (int i = 0; i < f->nc; i++) if (f->cols[i] == e->i64) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST || e->len == 0) return false;
+    if (depth > 64 || ray_stack_short()) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* fn = upd_gv_helper(e, s, f);
+    if (fn) return upd_gv_cols_call(e, fn, s, f, depth);
+    /* an aggregate, a call of a lambda written in place: as the text */
+    if (!f->fn && (is_agg_expr(e) || edge_skip_call(e) || (es[0] && es[0]->type == RAY_LIST)))
+        return expr_refs_row_column(e, s->tbl) != 0;
+    for (int64_t i = 1; i < e->len; i++) if (upd_gv_cols(es[i], s, f, depth + 1)) return true;
+    return false;
+}
+/* upd_gv_cols of the call `e` of the helper `fn`: its body's value, the
+ * statements in order, as upd_gv_sure_call reads them. */
+static bool upd_gv_cols_call(ray_t* e, ray_t* fn, upd_gv_scan_t* s, const upd_gv_frame_t* f, int depth) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* ps = LAMBDA_PARAMS(fn);
+    ray_t* body = LAMBDA_BODY(fn);
+    upd_gv_frame_t in = { .up = f, .fn = fn, .n = 0, .nc = 0, .depth = f->depth + 1 };
+    for (int64_t i = 1; i < e->len; i++)
+        if (upd_gv_cols(es[i], s, f, depth + 1)) in.cols[in.nc++] = sym_cell_runtime_id(ps, i - 1);
+    ray_t** bs = (ray_t**)ray_data(body);
+    bool cols = false;
+    for (int64_t i = 0; i < body->len; i++) {
+        ray_t** ss = upd_gv_let(bs[i]);
+        if (!ss && i + 1 < body->len) continue;   /* a statement dropped */
+        cols = upd_gv_cols(ss ? ss[2] : bs[i], s, &in, depth + 1);
+        if (ss && !upd_gv_set(in.cols, &in.nc, ss[1]->i64, cols)) return true;
+    }
+    return cols;
+}
+/* upd_gv_cols of `e` in the update's text, over `tbl` (#3080): a test of
+ * an `if` that reads a column only by an argument a helper drops is not
+ * per row, as the test written in place is not. */
+static bool upd_gv_expr_cols(ray_t* e, ray_t* tbl) {
+    upd_gv_scan_t s = { -1, true, tbl, g_upd_gv_pass.expr, UPD_GV_CALLS };
+    upd_gv_frame_t top = { .up = NULL, .fn = NULL, .n = 0, .nc = 0, .depth = 0 };
+    return upd_gv_cols(e, &s, &top, 0);
+}
+
+/* Does every evaluation of `e` give a value read elementwise from the
+ * vector, as the arithmetic written in place would raise over a vector of
+ * another length?  The names of `f` are here those whose own value is one.
+ * An argument a helper drops, or reads in one arm of an `if` only, is not:
+ * whether a row reads it is not known before it runs.  An `if` is one when
+ * its first test is, which every row runs, and the test's own value reads
+ * a column too (upd_gv_cols): written in place, a test over the vector
+ * alone is not per row and raises nothing, whatever the other arguments
+ * of the call read. */
+static bool upd_gv_sure_call(ray_t* e, ray_t* fn, upd_gv_scan_t* s, const upd_gv_frame_t* f, int64_t argi);
+static bool upd_gv_sure(ray_t* e, upd_gv_scan_t* s, const upd_gv_frame_t* f) {
+    if (!e || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->type == -RAY_SYM) return upd_gv_tracked(f, e->i64, s);
+    if (e->type != RAY_LIST || e->len < 2 || ray_stack_short()) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* fn = upd_gv_helper(e, s, f);
+    if (fn) return upd_gv_sure_call(e, fn, s, f, -1);
+    if (!upd_gv_elementwise_head(es[0])) return false;
+    const void* h = (const void*)(uintptr_t)ray_env_get_head(es[0]->i64)->i64;
+    if (h == (const void*)ray_do_fn) return upd_gv_sure(es[e->len - 1], s, f);
+    if (ray_is_cond_fn(h)) {
+        upd_gv_scan_t t = *s;
+        return upd_gv_cols(es[1], &t, f, 0) && upd_gv_sure(es[1], s, f);
+    }
+    for (int64_t i = 1; i < e->len; i++) if (upd_gv_sure(es[i], s, f)) return true;
+    return false;
+}
+/* upd_gv_sure of the call `e` of the helper `fn`; argument `argi` is one. */
+static bool upd_gv_sure_call(ray_t* e, ray_t* fn, upd_gv_scan_t* s, const upd_gv_frame_t* f, int64_t argi) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* ps = LAMBDA_PARAMS(fn);
+    ray_t* body = LAMBDA_BODY(fn);
+    upd_gv_frame_t in = { .up = f, .fn = fn, .n = 0, .nc = 0, .depth = f->depth + 1 };
+    for (int64_t i = 1; i < e->len; i++) {
+        if (i == argi || upd_gv_sure(es[i], s, f)) in.names[in.n++] = sym_cell_runtime_id(ps, i - 1);
+        upd_gv_scan_t t = *s;
+        if (upd_gv_cols(es[i], &t, f, 0)) in.cols[in.nc++] = sym_cell_runtime_id(ps, i - 1);
+    }
+    ray_t** bs = (ray_t**)ray_data(body);
+    bool sure = false;
+    for (int64_t i = 0; i < body->len; i++) {
+        ray_t** ss = upd_gv_let(bs[i]);
+        if (!ss && i + 1 < body->len) continue;   /* a statement dropped */
+        sure = upd_gv_sure(ss ? ss[2] : bs[i], s, &in);
+        if (ss && !upd_gv_name(&in, ss[1]->i64, sure)) return false;
+        upd_gv_scan_t t = *s;
+        if (ss && !upd_gv_set(in.cols, &in.nc, ss[1]->i64, upd_gv_cols(ss[2], &t, &in, 0))) return false;
+    }
+    return sure;
+}
+/* Is `tbl` one group's rows, fewer than the table's, of an update by:? */
+static bool upd_gv_group(ray_t* tbl) {
+    return g_if_mix.by_rows > 0 && ray_table_nrows(tbl) != g_if_mix.by_rows;
+}
 
 /* Clears `s->ok` at a read of `s->id` outside an elementwise position, in a
  * table, a dict or a lambda (not walked). Check stack room here too:
- * the name scan runs with different frames and cannot vouch for this walk. */
-static ray_t* upd_gv_walk(ray_t* e, upd_gv_scan_t* s, bool elem) {
+ * the name scan runs with different frames and cannot vouch for this walk.
+ * In a helper's body (`f->fn`) the names read are the ones that hold the
+ * vector's cells there. */
+static ray_t* upd_gv_walk_in(ray_t* e, upd_gv_scan_t* s, const upd_gv_frame_t* f, bool elem) {
     if (!e) return NULL;
     if (e->type == -RAY_SYM) {
-        if (!(e->attrs & ATTR_QUOTED) && e->i64 == s->id && !elem) s->ok = false;
+        /* a body reads the global itself whole: the per-row binding is
+         * the update's, not the helper's (its own name for it is rejected,
+         * upd_gv_helper) */
+        if (!(e->attrs & ATTR_QUOTED) && ((f->fn && e->i64 == s->id) || (!elem && upd_gv_tracked(f, e->i64, s))))
+            s->ok = false;
         return NULL;
     }
     if (e->type == RAY_DICT || e->type == RAY_TABLE || e->type == RAY_LAMBDA) {
@@ -25492,14 +25979,63 @@ static ray_t* upd_gv_walk(ray_t* e, upd_gv_scan_t* s, bool elem) {
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return NULL;
     if (ray_stack_short()) return query_stack_error("update");
     ray_t** es = (ray_t**)ray_data(e);
+    /* a known pure helper in an elementwise position: its body decides */
+    ray_t* fn = elem ? upd_gv_helper(e, s, f) : NULL;
+    if (fn) {
+        /* a group as long as the vector by chance, where the length error
+         * of the next group's read is not certain: whole in every group */
+        if (!f->fn && upd_gv_group(s->tbl) && upd_gv_mentions(e, f, s, 0)) {
+            upd_gv_scan_t t = *s;
+            if (!upd_gv_sure_call(e, fn, &t, f, -1)) { s->ok = false; return NULL; }
+        }
+        return upd_gv_through(e, fn, s, f, -1);
+    }
     /* Every enclosing call must pass cells through. In particular, an
-     * arithmetic subexpression under reverse, set or let stays whole. */
+     * arithmetic subexpression under reverse, set or let stays whole.  In
+     * a helper's body a head it binds itself is no builtin. */
     bool args = elem && upd_gv_elementwise_head(es[0]);
+    for (const upd_gv_frame_t* u = f; args && u && u->fn; u = u->up)
+        if (es[0]->type == -RAY_SYM && upd_gv_binds(u->fn, es[0]->i64)) args = false;
     for (int64_t i = 0; i < e->len && s->ok; i++) {
-        ray_t* err = upd_gv_walk(es[i], s, i != 0 && args);
+        ray_t* err = upd_gv_walk_in(es[i], s, f, i != 0 && args);
         if (err) return err;
     }
     return NULL;
+}
+
+static ray_t* upd_gv_walk(ray_t* e, upd_gv_scan_t* s, bool elem) {
+    upd_gv_frame_t top = { .up = NULL, .fn = NULL, .n = 0, .depth = 0 };
+    return upd_gv_walk_in(e, s, &top, elem);
+}
+
+/* Is the vector `id` its argument `argi` reads (id -1: a
+ * written literal) certain to be read elementwise by the call `e` of a
+ * helper the running pass reads through (g_upd_gv_pass)?  Its length error
+ * is then the call's, as an elementwise builtin's is (rowif_bad_len).  Not
+ * so when the helper may drop the argument (upd_gv_sure), or when the
+ * update reads the vector whole elsewhere, so every read of it is whole:
+ * the call then reads its arguments whole, as before. */
+static bool upd_gv_call_reads(ray_t* e, ray_t* tbl, int64_t id, int64_t argi) {
+    upd_gv_pass_t* p = &g_upd_gv_pass;
+    if (!p->expr || !e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
+    upd_gv_scan_t s = { id, true, tbl, p->expr, UPD_GV_CALLS };
+    upd_gv_frame_t top = { .up = NULL, .fn = NULL, .n = 0, .depth = 0 };
+    ray_t* fn = upd_gv_helper(e, &s, &top);
+    if (!fn || !upd_gv_sure_call(e, fn, &s, &top, argi)) return false;
+    s.budget = UPD_GV_CALLS;
+    ray_t* err = upd_gv_through(e, fn, &s, &top, argi);
+    if (!err && s.ok && id >= 0) {
+        if (!p->vec_known || p->vec != id) {
+            s.budget = UPD_GV_CALLS;
+            err = upd_gv_walk(p->expr, &s, true);
+            p->vec = id;
+            p->vec_ok = !err && s.ok;
+            p->vec_known = true;
+        }
+        s.ok = p->vec_ok;
+    }
+    if (err) { ray_error_free(err); return false; }
+    return s.ok;
 }
 
 /* Count potential names before allocating, then collect distinct names in
@@ -25536,7 +26072,7 @@ static ray_t* upd_gv_rows(ray_t* e, ray_t* tbl, int64_t nrows, int64_t* syms, si
         ray_t* v = ray_env_get(id);
         if (!v || RAY_IS_ERR(v) || !ray_is_vec(v) || v->type == RAY_STR || v->type == RAY_SYM ||
             v->len != nrows) continue;
-        upd_gv_scan_t s = { id, true };
+        upd_gv_scan_t s = { id, true, tbl, e, UPD_GV_CALLS };
         ray_t* err = upd_gv_walk(e, &s, true);
         if (err) return err;
         if (s.ok) syms[n++] = id;
@@ -25899,26 +26435,59 @@ static bool rowif_len_ok(int64_t len, int64_t nrows) {
  * row each cell read the vector whole and gave a list (#2729), or in the
  * last form of a `do`, its value.  An `if` in it is not looked into: it
  * runs its own arms, and is registered by itself (rowif_collect). */
-static int64_t rowif_bad_len(ray_t* e, ray_t* tbl, int64_t nrows, bool reads, int depth) {
+/* rowif_bad_len, also giving the vector found: *vid its name, or -1 for a
+ * written literal, and *via whether the read went through a helper call
+ * the effectful update reads through for that vector (#3080) */
+static int64_t rowif_bad_len_at(ray_t* e, ray_t* tbl, int64_t nrows, bool reads, int depth,
+                                int64_t* vid, bool* via) {
     ray_t* v = rowif_written_vec(e, tbl);
-    if (v) return rowif_len_ok(v->len, nrows) ? -1 : v->len;
+    if (v) {
+        if (rowif_len_ok(v->len, nrows)) return -1;
+        *vid = e->type == -RAY_SYM ? e->i64 : -1;
+        *via = false;
+        return v->len;
+    }
     if (!reads || !e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32)
         return -1;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return -1;
     ray_t* fn = ray_env_get_head(h->i64);
+    if (fn && fn->type == RAY_LAMBDA) {
+        /* a helper certain to read the vector an argument reads (#3080) */
+        if (!g_upd_gv_pass.expr) return -1;
+        for (int64_t i = 1; i < e->len; i++) {
+            int64_t l = rowif_bad_len_at(es[i], tbl, nrows, reads, depth + 1, vid, via);
+            if (l >= 0 && upd_gv_call_reads(e, tbl, *vid, i)) { *via = true; return l; }
+        }
+        return -1;
+    }
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return -1;
     const void* f = (const void*)(uintptr_t)fn->i64;
-    if (f == (const void*)ray_do_fn) return rowif_bad_len(es[e->len - 1], tbl, nrows, reads, depth + 1);
+    if (f == (const void*)ray_do_fn) return rowif_bad_len_at(es[e->len - 1], tbl, nrows, reads, depth + 1, vid, via);
     size_t k = 0;
     while (k < sizeof clo_row_ops / sizeof *clo_row_ops && clo_row_ops[k].fn != f) k++;
     if (k == sizeof clo_row_ops / sizeof *clo_row_ops || e->len - 1 != clo_row_ops[k].na) return -1;
     for (int64_t i = 1; i < e->len; i++) {
-        int64_t l = rowif_bad_len(es[i], tbl, nrows, reads, depth + 1);
+        int64_t l = rowif_bad_len_at(es[i], tbl, nrows, reads, depth + 1, vid, via);
         if (l >= 0) return l;
     }
     return -1;
+}
+static int64_t rowif_bad_len(ray_t* e, ray_t* tbl, int64_t nrows, bool reads, int depth) {
+    int64_t vid;
+    bool via;
+    return rowif_bad_len_at(e, tbl, nrows, reads, depth, &vid, &via);
+}
+
+/* Is `fn`, called with len - 1 operands, an elementwise builtin
+ * (clo_row_ops)? */
+static bool rowif_row_op(ray_t* fn, int64_t len) {
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    for (size_t k = 0; k < sizeof clo_row_ops / sizeof *clo_row_ops; k++)
+        if (clo_row_ops[k].fn == f) return len - 1 == clo_row_ops[k].na;
+    return false;
 }
 
 /* The read in `e`, an arm or a condition rowif_bad_len found reading such
@@ -25948,6 +26517,36 @@ static ray_t* rowif_read_at(ray_t* e, ray_t* tbl) {
         ray_t** es = (ray_t**)ray_data(e);
         ray_t* h = es[0];
         ray_t* fn = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) ? ray_env_get_head(h->i64) : NULL;
+        /* a pure helper read through (#3080), or an elementwise builtin
+         * reading one: the argument whose read goes through it, which the
+         * call evaluates first, as the expanded arithmetic raises there */
+        int64_t vid;
+        bool via = false;
+        if (fn && fn->type == RAY_LAMBDA) {
+            ray_t* at = NULL;
+            for (int64_t i = 1; i < e->len && !at; i++) {
+                int64_t l = rowif_bad_len_at(es[i], tbl, g_rowif_rows, true, 0, &vid, &via);
+                if (l >= 0 && upd_gv_call_reads(e, tbl, vid, i)) at = es[i];
+            }
+            if (!at) return NULL;
+            /* an argument that reads no column raises nothing over the
+             * rows: the body does, where it meets one, as the call over
+             * them raises it */
+            if (!expr_refs_row_column(at, tbl)) return e;
+            e = at;
+            continue;
+        }
+        if (rowif_row_op(fn, e->len) && !rowif_plain_read(e, &(int){ 256 }, 0)) {
+            ray_t* at = NULL;
+            for (int64_t i = 1; i < e->len; i++)
+                if (rowif_bad_len_at(es[i], tbl, g_rowif_rows, true, 0, &vid, &via) >= 0) {
+                    if (via) at = es[i];
+                    break;
+                }
+            if (!at) break;
+            e = at;
+            continue;
+        }
         if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY ||
             (const void*)(uintptr_t)fn->i64 != (const void*)ray_do_fn)
             break;
@@ -26058,6 +26657,14 @@ static ray_t* rowif_mix_err(ray_t* e, ray_t* tbl, bool filtered, int depth) {
     return (e->len & 1) ? NULL : rowif_mix_err(es[e->len - 1], tbl, filtered, depth + 1);
 }
 
+/* Does a test of the `if` `es` (len elements) read a column by its value,
+ * as the helpers the running pass reads through are read (#3080)? */
+static bool rowif_tests_cols(ray_t** es, int64_t len, ray_t* tbl) {
+    for (int64_t i = 1; i + 1 < len; i += 2)
+        if (upd_gv_expr_cols(es[i], tbl)) return true;
+    return false;
+}
+
 /* A form the text shares is walked once at each depth (form_once): met
  * again at that depth it registers nothing the first walk did not, so a
  * text of helpers written in place is not walked once per read of their
@@ -26095,6 +26702,17 @@ static int64_t rowif_collect_walk(ray_t* e, int64_t at, void* arg) {
             uint64_t bad = 0;
             for (int64_t i = reads ? 1 : 2; i < e->len; i++) {
                 if ((i & 1) && i != 1 && i != e->len - 1) continue;
+                if (i == 1 && g_upd_gv_pass.expr && !rowif_tests_cols(es, e->len, tbl)) {
+                    /* the tests read a column only by an argument a helper
+                     * drops (#3080): written in place no test is per row,
+                     * so the first one raises only what it raised before
+                     * helpers were read through */
+                    upd_gv_pass_t p = g_upd_gv_pass;
+                    g_upd_gv_pass.expr = NULL;
+                    if (rowif_bad_len(es[i], tbl, nrows, reads, 0) >= 0) bad |= 1;
+                    g_upd_gv_pass = p;
+                    continue;
+                }
                 if (rowif_bad_len(es[i], tbl, nrows, reads, 0) >= 0) bad |= (uint64_t)1 << (i - 1);
             }
             if (bad) {
@@ -26359,10 +26977,14 @@ static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, boo
     }
     rowif_bad_t found[ROWIF_MAX];
     int nf = 0;
+    upd_gv_pass_t saved_pass = g_upd_gv_pass;
+    g_upd_gv_pass = (upd_gv_pass_t){ .expr = update && nrows > 0 && tbl && tbl->type == RAY_TABLE &&
+                                             !query_expr_effect_free(expr) ? expr : NULL };
     if (tbl && tbl->type == RAY_TABLE) rowif_collect(expr, tbl, nrows, update, found, &nf, 0);
     /* over no row nothing runs the `if`, so nothing reads the arm */
     if (nf == 0 || nrows == 0) {
         ray_t* r = eval_expr_per_row_core(expr, tbl, nrows, update);
+        g_upd_gv_pass = saved_pass;
         ray_iter_views_drop();
         return r;
     }
@@ -26404,6 +27026,7 @@ static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, boo
     memcpy(g_rowif_bad, saved, sizeof saved);
     g_rowif_n = saved_n; g_rowif_mode = saved_mode; g_rowif_rows = saved_rows;
     g_rowif_tbl = saved_tbl; ray_rowif_active = saved_active;
+    g_upd_gv_pass = saved_pass;
     ray_iter_views_drop();
     return r;
 }
@@ -72037,13 +72660,6 @@ ray_t* update_eval_cell_again(ray_t* sub, ray_t* expr, bool expand, update_decl_
     return r;
 }
 
-/* While an update with where: evaluates an output over the kept rows
- * (update_eval_kept_once): the table of those rows, the rows kept and the
- * table's row count; NULL, NULL, -1 otherwise.  Read only for `sub` itself,
- * so an update the output runs on another table reads its own rows. */
-typedef struct { ray_t* sub; ray_t* kept; int64_t rows; } upd_where_t;
-static _Thread_local upd_where_t g_upd_where = { NULL, NULL, -1 };
-
 /* The arm an if on the way to the value of an update_edge_if_one if takes,
  * by its tests, each in order, while no effect has run (#2571): the index
  * of the arm in the if, 0 when it takes none (its value 0), -1 when a test
@@ -74172,7 +74788,9 @@ static void update_by_fx_drop(void) {
 __attribute__((noinline, cold)) static ray_t* ray_update_on_by(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
     ray_t* prev_out = g_if_mix.upd_out;   /* set per output (ray_update_on) */
     int8_t prev_rows = g_if_mix.upd_rows;
+    int64_t prev_by_rows = g_if_mix.by_rows;
     g_if_mix.by++;
+    g_if_mix.by_rows = ray_table_nrows(tbl);
     do_bound_t* prev_db = g_if_mix.upd_db;
     int8_t prev_do = g_if_mix.upd_do;
     int8_t prev_fx = g_if_mix.upd_fx;
@@ -74181,6 +74799,7 @@ __attribute__((noinline, cold)) static ray_t* ray_update_on_by(ray_t* dict, ray_
     g_if_mix.upd_db = NULL;
     ray_t* r = ray_update_on(dict, tbl, inplace_sym);
     g_if_mix.by--;
+    g_if_mix.by_rows = prev_by_rows;
     g_if_mix.upd_out = prev_out;
     g_if_mix.upd_rows = prev_rows;
     do_bound_drop(&g_if_mix.upd_db);
