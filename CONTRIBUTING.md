@@ -187,6 +187,14 @@ that every builtin has one from the running engine as well.
   regardless of `CC`.
 - Debug builds enable AddressSanitizer + UndefinedBehaviorSanitizer; warnings are
   errors (`-Werror -Wall -Wextra`). A warning will fail CI, so fix them locally.
+- Clang sanitizer builds (`make`, `make debug`, `make test-full`, the fuzz
+  targets) on Debian and Ubuntu need the `libclang-rt-<N>-dev` package for
+  your clang version (`libclang-rt-19-dev` for clang 19): it ships the
+  ASan/UBSan runtimes and compiler-rt's builtins archive. On Linux the
+  Makefile adds that builtins archive, when clang has it, to the end of the
+  sanitizer link lines: UBSan's 128-bit multiply check calls `__muloti4`,
+  which the libgcc that clang links by default lacks on some targets (arm64).
+  gcc builds and the non-sanitizer flavours are unaffected.
 - The version reported by a local build is derived from git tags (`0.0.0` on an
   untagged checkout) — never hand-edit a version literal in source.
 
