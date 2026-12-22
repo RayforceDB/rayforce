@@ -60,9 +60,12 @@ ray_stream_sink_t* ray_stream_sink_open(int nk, const int64_t* key_names, int na
  * and answers another way; -1 with *err an owned error (oom, cancel, io:
  * no spill file). */
 int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err);
-/* Groups so far; bytes the sink holds (map, states, count distinct sets). */
+/* Groups so far; bytes the sink holds (map, states, count distinct sets);
+ * of them, those that cannot spill (all but the count distincts' sets: the
+ * map, the states, the keys' strings, a count distinct's own strings). */
 int64_t ray_stream_sink_groups(const ray_stream_sink_t* s);
 int64_t ray_stream_sink_bytes(const ray_stream_sink_t* s);
+int64_t ray_stream_sink_fixed_bytes(const ray_stream_sink_t* s);
 /* The groups as a table: the key columns named out_names[0, nk), then one
  * column for each aggregate named out_names[nk + i], a row a group in the
  * order the groups were first seen.  An owned table or error. */

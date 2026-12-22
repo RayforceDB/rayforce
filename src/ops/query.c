@@ -44178,10 +44178,11 @@ static ray_t* select_sort_take_pushdown(ray_t* dict, int depth, bool* plain) {
  * no outer where: or nearest:.  The chunk is sized from the room under the
  * memory watermark; only a source whose inner result would take more than
  * a quarter of that room streams.  The sink keeps within half the room,
- * spilling its count distincts' sets to a file past it, so the size of the
- * state never sends a query back.  Any chunk the sink cannot take (a type
+ * spilling its count distincts' sets to a file past it, so the pairs they
+ * hold never send a query back.  Any chunk the sink cannot take (a type
  * that changed between chunks, a SYM column of another id space, too many
- * groups), an inner error, or no rows at all: the query runs as written. */
+ * groups, more of what cannot spill than the room), an inner error, or no
+ * rows at all: the query runs as written. */
 
 #define SG_MAX_OUTS   64
 #define SG_MAX_COLS   128
@@ -44674,9 +44675,11 @@ static ray_t* select_stream_group(ray_t* dict) {
                 else { ray_error_free(err); decline = true; }
             } else if (rc == 0) decline = true;
             else {
-                /* many groups from the first rows: run as written now
-                 * rather than after the pass */
+                /* many groups from the first rows, or more of what cannot
+                 * spill (groups, states, strings) than the room: run as
+                 * written now rather than after the pass */
                 if (!pushed && ray_stream_sink_groups(sink) > SG_FIRST_GROUPS) decline = true;
+                if (ray_stream_sink_fixed_bytes(sink) > sink_room) decline = true;
                 pushed = true;
             }
         }

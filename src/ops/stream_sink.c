@@ -320,6 +320,12 @@ int64_t ray_stream_sink_bytes(const ray_stream_sink_t* s) {
     return b;
 }
 
+int64_t ray_stream_sink_fixed_bytes(const ray_stream_sink_t* s) {
+    int64_t b = ray_stream_sink_bytes(s);
+    for (int i = 0; i < s->na; i++) if (s->aggs[i].cd) b -= ray_cd_stream_bytes(s->aggs[i].cd);
+    return b;
+}
+
 /* Room for `want` groups: key cells, hashes and every aggregate's states
  * (the new ones initialised). */
 static bool ss_reserve(ray_stream_sink_t* s, int64_t want) {
