@@ -2230,6 +2230,198 @@ static test_result_t test_repl_howto(void) {
     PASS();
 }
 
+/* The recipes of :syntax, :howto and :example, pasted as printed (#3075).
+ * Each topic is rendered, and its indented lines go UNCHANGED through the
+ * piped REPL of a runtime of its own, so a recipe can lean only on what its
+ * topic defines. */
+static void render_cmd(const char* cmd, char* out, size_t cap) {
+    char path[256];
+    ray_repl_t* repl = ray_repl_create(NULL);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch(cmd, strlen(cmd), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, out, (int32_t)cap);
+    ray_repl_destroy(repl);
+}
+
+static void paste_fresh(const char* input, char* out, size_t cap) {
+    char path[256];
+    repl_teardown();
+    repl_setup();
+    int saved = cap_begin(path, sizeof path);
+    run_piped_impl(input, false);
+    cap_end(saved, path, out, (int32_t)cap);
+}
+
+/* The indented lines of a rendered topic.  With `stated`, only those of the
+ * paragraphs that state a result: the others may be call shapes, or read
+ * tables and files the topic leaves to the reader. */
+static void topic_lines(const char* topic, bool stated, char* out, size_t cap) {
+    size_t n = 0;
+    out[0] = '\0';
+    for (const char* p = topic; *p; ) {
+        const char* end = p;
+        while (strncmp(end, "  ", 2) == 0) {
+            const char* nl = strchr(end, '\n');
+            end = nl ? nl + 1 : end + strlen(end);
+        }
+        if (end == p) {
+            const char* nl = strchr(p, '\n');
+            p = nl ? nl + 1 : p + strlen(p);
+            continue;
+        }
+        const char* mark = strstr(p, "→");
+        if ((!stated || (mark && mark < end)) && n + (size_t)(end - p) < cap) {
+            memcpy(out + n, p, (size_t)(end - p));
+            n += (size_t)(end - p);
+            out[n] = '\0';
+        }
+        p = end;
+    }
+}
+
+/* Every topic: a result is stated in a comment, "; → X", and the pasted
+ * lines print the stated results in the stated order. */
+static test_result_t test_repl_help_results_paste(void) {
+    static char list[2048], topic[16384], input[16384], out[16384];
+    const char* cmds[] = { "syntax", "howto" };
+    int results = 0;
+    for (size_t c = 0; c < 2; c++) {
+        char cmd[128];
+        snprintf(cmd, sizeof cmd, "%s zznope", cmds[c]);
+        render_cmd(cmd, list, sizeof list);
+        char* name = strstr(list, "Available: ");
+        TEST_ASSERT_FMT(name != NULL, "no topic list in:\n%s", list);
+        name += strlen("Available: ");
+        name[strcspn(name, "\n")] = '\0';
+        while (*name) {
+            size_t len = strcspn(name, ", ");
+            snprintf(cmd, sizeof cmd, "%s %.*s", cmds[c], (int)len, name);
+            name += len;
+            name += strspn(name, ", ");
+            render_cmd(cmd, topic, sizeof topic);
+            for (const char* p = topic; (p = strstr(p, "→")); p += strlen("→"))
+                TEST_ASSERT_FMT(p - topic >= 2 && memcmp(p - 2, "; ", 2) == 0,
+                                ":%s: a result outside a comment: %.40s", cmd, p);
+            topic_lines(topic, true, input, sizeof input);
+            if (!input[0]) continue;
+            paste_fresh(input, out, sizeof out);
+            const char* at = out;
+            for (const char* p = input; (p = strstr(p, "; → ")); ) {
+                p += strlen("; → ");
+                char want[128];
+                int w = snprintf(want, sizeof want, "%.*s\n", (int)strcspn(p, "\n"), p);
+                TEST_ASSERT_FMT(w > 1 && (size_t)w < sizeof want, ":%s: bad result", cmd);
+                /* a whole printed line */
+                const char* hit = strstr(at, want);
+                while (hit && hit != out && hit[-1] != '\n') hit = strstr(hit + 1, want);
+                TEST_ASSERT_FMT(hit != NULL, ":%s does not print %sbut:\n%.1500s", cmd, want, out);
+                at = hit + w;
+                results++;
+            }
+        }
+    }
+    TEST_ASSERT_FMT(results >= 50, "only %d stated results", results);
+    PASS();
+}
+
+/* The recipes that define their own tables, whole, and the rows they print. */
+static test_result_t test_repl_help_tables_paste(void) {
+    static char topic[8192], input[8192], out[16384];
+    const struct { const char* cmd; const char* want[10]; } t[] = {
+        { "example pivot", {
+            "│ Symbol │ buy │         sell         │\n",
+            "│ AAPL   │ 100 │ 50                   │\n",
+            "│ GOOG   │ 200 │ 75                   │\n" } },
+        { "howto aggregate", {
+            "│ Symbol │           total            │\n", "│ AAPL   │ 180                        │\n",
+            "│ GOOG   │ 275                        │\n",
+            "│ AAPL   │ 180   │ 152.33    │ 3      │\n", "│ GOOG   │ 275   │ 282.5     │ 2      │\n",
+            "│ AAPL   │ buy  │ 130                 │\n", "│ GOOG   │ buy  │ 200                 │\n",
+            "│ AAPL   │ sell │ 50                  │\n", "│ GOOG   │ sell │ 75                  │\n" } },
+    };
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        render_cmd(t[i].cmd, topic, sizeof topic);
+        topic_lines(topic, false, input, sizeof input);
+        paste_fresh(input, out, sizeof out);
+        const char* at = out;
+        for (size_t j = 0; j < 10 && t[i].want[j]; j++) {
+            const char* hit = strstr(at, t[i].want[j]);
+            TEST_ASSERT_FMT(hit != NULL, ":%s does not print %sbut:\n%.3000s", t[i].cmd, t[i].want[j], out);
+            at = hit + strlen(t[i].want[j]);
+        }
+    }
+
+    /* :howto join draws its two results: header, types and rows as printed */
+    render_cmd("howto join", topic, sizeof topic);
+    char* keys = strstr(topic, "Key points:");
+    TEST_ASSERT_NOT_NULL(keys);
+    *keys = '\0';
+    static char drawn[4096];
+    size_t n = 0, rows = 0;
+    input[0] = drawn[0] = '\0';
+    for (char* line = strtok(topic, "\n"); line; line = strtok(NULL, "\n")) {
+        if (strncmp(line, "  │", strlen("  │")) == 0) {
+            n += (size_t)snprintf(drawn + n, sizeof drawn - n, "%s\n", line + 2);
+            rows++;
+        } else if (strncmp(line, "  (", 3) == 0 || strncmp(line, "   ", 3) == 0) {
+            strcat(strcat(input, line), "\n");
+        }
+    }
+    TEST_ASSERT_EQ_I((int)rows, 11);
+    paste_fresh(input, out, sizeof out);
+    const char* at = out;
+    for (char* line = strtok(drawn, "\n"); line; line = strtok(NULL, "\n")) {
+        const char* hit = strstr(at, line);
+        TEST_ASSERT_FMT(hit != NULL, ":howto join does not print %s but:\n%.3000s", line, out);
+        at = hit + strlen(line);
+    }
+    PASS();
+}
+
+/* What :ns says of a namespace names only what it holds, and a builtin with
+ * two call forms prints each on its own line, its parentheses balanced
+ * (#3075). */
+static test_result_t test_repl_ns_text(void) {
+    static char buf[65536];
+    render_cmd("ns", buf, sizeof buf);
+    const char* want[] = {
+        "  .graph     Graph algorithms: shortest path, DFS, Dijkstra, PageRank\n",
+        "  .fs        Filesystem: list a directory, file size\n",
+        "  .os        Operating system: get and set environment variables\n",
+        "  .mem       Memory: object size, time and allocations of an expression\n",
+        "  .db        Database: splayed and parted tables on disk\n",
+        "  .time      Time: clocks, sleep, timers\n",
+        "  .idx       Indexes: attach, inspect, count uses, drop\n",
+        "  .col       Column links: link, target, unlink\n",
+    };
+    for (size_t i = 0; i < sizeof want / sizeof want[0]; i++)
+        TEST_ASSERT_FMT(strstr(buf, want[i]) != NULL, "no \"%s\" in:\n%.3000s", want[i], buf);
+
+    const struct { const char* cmd; const char* want; } forms[] = {
+        { "ns .idx", "\n  .idx.info <col: vector>\n  .idx.info <t: table> <column: sym>\n      Dict " },
+        { "ns .ipc", "\n  .ipc.txlimit [<bytes: int> [<frames: int>]]\n"
+                     "  .ipc.txlimit <handle: int> <bytes: int> <frames: int>\n      " },
+        { "ns .fs", "\n  .fs.list <path: str>\n      Sorted sym vector of directory entries\n"
+                    "  .fs.size <path: str>\n      File size in bytes\n(2 names)\n" },
+        /* no argument: the name alone */
+        { "ns .time", "\n  .time.utc\n" },
+    };
+    for (size_t i = 0; i < sizeof forms / sizeof forms[0]; i++) {
+        render_cmd(forms[i].cmd, buf, sizeof buf);
+        TEST_ASSERT_FMT(strstr(buf, forms[i].want) != NULL, "no \"%s\" in:\n%.3000s", forms[i].want, buf);
+        TEST_ASSERT_FMT(strstr(buf, ") or (") == NULL, ":%s joins two forms", forms[i].cmd);
+    }
+
+    /* the pointers at the end of the recipes */
+    render_cmd("howto files", buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "Try :ns .fs for .fs.list and .fs.size, :h read and :h write ") != NULL, "%s", buf);
+    render_cmd("howto temporal", buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "Try :ns .time for clocks and timers, :h yyyy, :h mm and :h dd ") != NULL, "%s", buf);
+    PASS();
+}
+
 /* `:tutorial` and `:related` — smoke tests (#3075). */
 static test_result_t test_repl_tutorial_related(void) {
     ray_repl_t* repl = ray_repl_create(NULL);
@@ -4866,6 +5058,9 @@ const test_entry_t repl_entries[] = {
     { "repl/syntax_semantics_eval",     test_repl_syntax_semantics_eval,         repl_setup, repl_teardown },
     { "repl/syntax_semantics_paste",    test_repl_syntax_semantics_paste,        repl_setup, repl_teardown },
     { "repl/howto",                     test_repl_howto,                         repl_setup, repl_teardown },
+    { "repl/help_results_paste",        test_repl_help_results_paste,            repl_setup, repl_teardown },
+    { "repl/help_tables_paste",         test_repl_help_tables_paste,             repl_setup, repl_teardown },
+    { "repl/ns_text",                   test_repl_ns_text,                       repl_setup, repl_teardown },
     { "repl/tutorial_related",          test_repl_tutorial_related,              repl_setup, repl_teardown },
     { "repl/inspect/str_vector_opts",   test_repl_inspect_str_vector_opts,       repl_setup, repl_teardown },
     { "repl/run/piped/clear",           test_repl_run_piped_clear,               repl_setup, repl_teardown },
