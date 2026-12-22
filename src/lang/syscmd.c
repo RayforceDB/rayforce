@@ -471,19 +471,19 @@ static const ray_ns_desc_t ns_descriptions[] = {
     { ".sys",     "System: info, profiling, GC, exec, listeners" },
     { ".ipc",     "Inter-process communication: open, send, close" },
     { ".emb",     "Embeddings & vector search: encode, HNSW, kNN" },
-    { ".graph",   "Graph algorithms: BFS, DFS, Dijkstra, PageRank" },
-    { ".fs",      "Filesystem: list, read, write, stat" },
-    { ".os",      "Operating system: env vars, cwd, hostname" },
-    { ".mem",     "Memory: usage, stats, arenas" },
+    { ".graph",   "Graph algorithms: shortest path, DFS, Dijkstra, PageRank" },
+    { ".fs",      "Filesystem: list a directory, file size" },
+    { ".os",      "Operating system: get and set environment variables" },
+    { ".mem",     "Memory: object size, time and allocations of an expression" },
     { ".csv",     "CSV import/export" },
     { ".json",    "JSON parse/serialize" },
     { ".parquet", "Parquet read/write" },
-    { ".db",      "Database: tables, persistence, journals" },
+    { ".db",      "Database: splayed and parted tables on disk" },
     { ".log",     "Write-ahead logging and replay" },
-    { ".time",    "Temporal: dates, times, timestamps" },
-    { ".idx",     "Indexes: create, drop, list" },
+    { ".time",    "Time: clocks, sleep, timers" },
+    { ".idx",     "Indexes: attach, inspect, count uses, drop" },
     { ".attr",    "Vector attributes: get, set, drop" },
-    { ".col",     "Column operations: links, metadata" },
+    { ".col",     "Column links: link, target, unlink" },
     { ".mc",      "Multicast: pub/sub messaging" },
     { ".repl",    "REPL introspection: signature, inspect, complete" },
     /* Sub-namespaces */
@@ -492,11 +492,6 @@ static const ray_ns_desc_t ns_descriptions[] = {
     { ".time.timer",     "Timer scheduling: set, del" },
     { ".sys.join",       "Join configuration" },
     { ".sys.join.par",   "Parallel join settings" },
-    { ".sys.profile",    "Per-call-site profiling" },
-    { ".sys.querylog",   "Per-query statistics ring" },
-    { ".ipc.handles",    "IPC connection handle management" },
-    { ".db.journal",     "Journal management" },
-    { ".graph.algo",     "Graph algorithm implementations" },
 };
 static const size_t NS_DESC_LEN = sizeof(ns_descriptions) / sizeof(ns_descriptions[0]);
 
@@ -586,29 +581,26 @@ static int64_t print_ns_flat(const char* ns_path, size_t ns_len,
                 summary = ray_str_ptr(s);
         }
 
-        /* Print FQN as primary text */
-        fprintf(stdout, "  ");
-        if (color) fprintf(stdout, "\033[1;36m");
-        fprintf(stdout, "%.*s", full_len, full);
-        if (color) fprintf(stdout, "\033[0m");
-
-        /* Extract args from usage: "(.time.timer.del <id: i64>)" -> " <id: i64>" */
-        if (usage) {
-            const char* lp = strchr(usage, '(');
-            if (lp) {
-                const char* sp = strchr(lp, ' ');
-                if (sp) {
-                    sp++;
-                    const char* rp = strrchr(sp, ')');
-                    if (rp && rp > sp) {
-                        if (color) fprintf(stdout, "\033[90m");
-                        fprintf(stdout, " %.*s", (int)(rp - sp), sp);
-                        if (color) fprintf(stdout, "\033[0m");
-                    }
-                }
+        /* The FQN with the arguments of its call form:
+         * "(.time.timer.del <id: i64>)" -> " <id: i64>".  The usage table
+         * joins a builtin's forms with ") or (": one line for each. */
+        const char* form = usage;
+        do {
+            const char* next = form ? strstr(form, ") or (") : NULL;
+            const char* rp = next ? next : form ? strrchr(form, ')') : NULL;
+            const char* sp = form ? strchr(form, ' ') : NULL;
+            fprintf(stdout, "  ");
+            if (color) fprintf(stdout, "\033[1;36m");
+            fprintf(stdout, "%.*s", full_len, full);
+            if (color) fprintf(stdout, "\033[0m");
+            if (sp && rp && rp > sp) {
+                if (color) fprintf(stdout, "\033[90m");
+                fprintf(stdout, "%.*s", (int)(rp - sp), sp);
+                if (color) fprintf(stdout, "\033[0m");
             }
-        }
-        fprintf(stdout, "\n");
+            fprintf(stdout, "\n");
+            form = next ? next + 5 : NULL;   /* at the next form's '(' */
+        } while (form);
 
         /* Print summary on its own aligned line */
         if (summary) {
@@ -824,6 +816,7 @@ static const char* ex_csv_write[] = {
     "(.csv.write trades \"out.csv\")",
 };
 static const char* ex_pivot[] = {
+    "(set trades (table [Symbol Side Qty] (list [AAPL GOOG AAPL GOOG] [buy buy sell sell] [100 200 50 75])))",
     "(pivot trades 'Symbol 'Side 'Qty sum)",
 };
 static const char* ex_fn[] = {
@@ -1016,8 +1009,8 @@ static const char* syn_overview[] = {
     "Rayfall is a Lisp-like language. Everything is an expression.",
     "",
     "Function call:  (fn arg1 arg2 ...)",
-    "  (+ 1 2)              → 3",
-    "  (sum [1 2 3])        → 6",
+    "  (+ 1 2)            ; → 3",
+    "  (sum [1 2 3])      ; → 6",
     "",
     "Operators are functions:",
     "  (+ 1 2)  (- 5 3)  (* 4 2)  (/ 10 2)",
@@ -1038,7 +1031,7 @@ static const char* syn_set[] = {
     "  (set t (table [...] ...))     ; bind t to a table",
     "",
     "set returns the value, so you can chain:",
-    "  (+ (set x 10) (set y 20))    → 30",
+    "  (+ (set x 10) (set y 20))  ; → 30",
 };
 
 static const char* syn_fn[] = {
@@ -1052,7 +1045,7 @@ static const char* syn_fn[] = {
     "",
     "Bind a lambda to a name:",
     "  (set square (fn [x] (* x x)))",
-    "  (square 5)                   → 25",
+    "  (square 5)                 ; → 25",
     "",
     "Multi-expression body — let is lexically scoped (set would bind a global):",
     "  (fn [x]",
@@ -1072,7 +1065,7 @@ static const char* syn_if[] = {
     "              \"low\")",
     "",
     "Works element-wise on vectors:",
-    "  (if (> [1 5 10] 3) [1 1 1] [0 0 0])  → [0 1 1]",
+    "  (if (> [1 5 10] 3) [1 1 1] [0 0 0])  ; → [0 1 1]",
 };
 
 static const char* syn_do[] = {
@@ -1084,7 +1077,7 @@ static const char* syn_do[] = {
     "  (do",
     "    (set x 10)",
     "    (set y 20)",
-    "    (+ x y))                   → 30",
+    "    (+ x y))                 ; → 30",
 };
 
 static const char* syn_types[] = {
@@ -1412,14 +1405,15 @@ static const char* howto_join[] = {
     "  (left-join [Symbol] trades2 quotes)",
     "",
     "Expected output (TSLA row has 0Nf for Bid/Ask — null float):",
-    "  ┌────────┬───────┬─────┬──────┬──────┐",
-    "  │ Symbol │ Price │ Qty │ Bid  │ Ask  │",
-    "  ├────────┼───────┼─────┼──────┼──────┤",
-    "  │ AAPL   │ 150.0 │ 100 │ 149.5│ 150.5│",
-    "  │ GOOG   │ 280.0 │ 200 │ 279.5│ 280.5│",
-    "  │ MSFT   │ 420.0 │ 50  │ 419.0│ 421.0│",
-    "  │ TSLA   │ 800.0 │ 10  │ 0Nf  │ 0Nf  │",
-    "  └────────┴───────┴─────┴──────┴──────┘",
+    "  ┌────────┬───────┬─────┬───────┬───────┐",
+    "  │ Symbol │ Price │ Qty │  Bid  │  Ask  │",
+    "  │  SYM   │  F64  │ I64 │  F64  │  F64  │",
+    "  ├────────┼───────┼─────┼───────┼───────┤",
+    "  │ AAPL   │ 150.0 │ 100 │ 149.5 │ 150.5 │",
+    "  │ GOOG   │ 280.0 │ 200 │ 279.5 │ 280.5 │",
+    "  │ MSFT   │ 420.0 │ 50  │ 419.0 │ 421.0 │",
+    "  │ TSLA   │ 800.0 │ 10  │ 0Nf   │ 0Nf   │",
+    "  └────────┴───────┴─────┴───────┴───────┘",
     "",
     "Key points:",
     "  - Joins are standalone functions, not select clauses",
@@ -1476,7 +1470,12 @@ static const char* howto_filter[] = {
 };
 
 static const char* howto_aggregate[] = {
-    "How to group and aggregate:",
+    "How to group and aggregate (runnable example):",
+    "",
+    "Create an input table:",
+    "  (set trades (table [Symbol Side Price Qty]",
+    "    (list [AAPL GOOG AAPL GOOG AAPL] [buy buy sell sell buy]",
+    "          [150.0 280.0 155.0 285.0 152.0] [100 200 50 75 30])))",
     "",
     "Group by one column:",
     "  (select {from: trades by: Symbol total: (sum Qty)})",
@@ -1498,20 +1497,20 @@ static const char* howto_function[] = {
     "",
     "Define a named function:",
     "  (set square (fn [x] (* x x)))",
-    "  (square 5)                   → 25",
+    "  (square 5)                 ; → 25",
     "",
     "Multi-argument:",
     "  (set add (fn [a b] (+ a b)))",
-    "  (add 3 4)                    → 7",
+    "  (add 3 4)                  ; → 7",
     "",
     "Use with map:",
-    "  (map square [1 2 3 4 5])     → [1 4 9 16 25]",
+    "  (map square [1 2 3 4 5])   ; → [1 4 9 16 25]",
     "",
-    "Use with filter:",
-    "  (filter (fn [x] (> x 2)) [1 2 3 4 5])  → [3 4 5]",
+    "Use with filter (map the function to get the mask):",
+    "  (filter [1 2 3 4 5] (map (fn [x] (> x 2)) [1 2 3 4 5]))  ; → [3 4 5]",
     "",
     "Use with fold (reduce):",
-    "  (fold + 0 [1 2 3 4 5])       → 15",
+    "  (fold + 0 [1 2 3 4 5])     ; → 15",
 };
 
 static const char* howto_files[] = {
@@ -1529,7 +1528,7 @@ static const char* howto_files[] = {
     "Get file size:",
     "  (.fs.size \"file.txt\")",
     "",
-    "Try :ns .fs for all filesystem functions.",
+    "Try :ns .fs for .fs.list and .fs.size, :h read and :h write for signatures.",
 };
 
 static const char* howto_temporal[] = {
@@ -1551,7 +1550,7 @@ static const char* howto_temporal[] = {
     "  (+ 2024.01.15 5)             ; add 5 days",
     "  (- 2024.01.20 2024.01.15)    ; difference in days",
     "",
-    "Try :ns .time for all temporal functions.",
+    "Try :ns .time for clocks and timers, :h yyyy, :h mm and :h dd for signatures.",
 };
 
 static const char* howto_persist[] = {
