@@ -2292,7 +2292,7 @@ static test_result_t test_repl_help_results_paste(void) {
         snprintf(cmd, sizeof cmd, "%s zznope", cmds[c]);
         render_cmd(cmd, list, sizeof list);
         char* name = strstr(list, "Available: ");
-        TEST_ASSERT_FMT(name != NULL, "no topic list in:\n%s", list);
+        TEST_ASSERT_FMT(name != NULL, "no topic list in:\n%.1500s", list);
         name += strlen("Available: ");
         name[strcspn(name, "\n")] = '\0';
         while (*name) {
@@ -2348,7 +2348,7 @@ static test_result_t test_repl_help_tables_paste(void) {
         const char* at = out;
         for (size_t j = 0; j < 10 && t[i].want[j]; j++) {
             const char* hit = strstr(at, t[i].want[j]);
-            TEST_ASSERT_FMT(hit != NULL, ":%s does not print %sbut:\n%.3000s", t[i].cmd, t[i].want[j], out);
+            TEST_ASSERT_FMT(hit != NULL, ":%.100s does not print %.200sbut:\n%.1500s", t[i].cmd, t[i].want[j], out);
             at = hit + strlen(t[i].want[j]);
         }
     }
@@ -2374,7 +2374,7 @@ static test_result_t test_repl_help_tables_paste(void) {
     const char* at = out;
     for (char* line = strtok(drawn, "\n"); line; line = strtok(NULL, "\n")) {
         const char* hit = strstr(at, line);
-        TEST_ASSERT_FMT(hit != NULL, ":howto join does not print %s but:\n%.3000s", line, out);
+        TEST_ASSERT_FMT(hit != NULL, ":howto join does not print %.200s but:\n%.1500s", line, out);
         at = hit + strlen(line);
     }
     PASS();
@@ -2397,7 +2397,7 @@ static test_result_t test_repl_ns_text(void) {
         "  .col       Column links: link, target, unlink\n",
     };
     for (size_t i = 0; i < sizeof want / sizeof want[0]; i++)
-        TEST_ASSERT_FMT(strstr(buf, want[i]) != NULL, "no \"%s\" in:\n%.3000s", want[i], buf);
+        TEST_ASSERT_FMT(strstr(buf, want[i]) != NULL, "no \"%.200s\" in:\n%.1500s", want[i], buf);
 
     const struct { const char* cmd; const char* want; } forms[] = {
         { "ns .idx", "\n  .idx.info <col: vector>\n  .idx.info <t: table> <column: sym>\n      Dict " },
@@ -2410,15 +2410,15 @@ static test_result_t test_repl_ns_text(void) {
     };
     for (size_t i = 0; i < sizeof forms / sizeof forms[0]; i++) {
         render_cmd(forms[i].cmd, buf, sizeof buf);
-        TEST_ASSERT_FMT(strstr(buf, forms[i].want) != NULL, "no \"%s\" in:\n%.3000s", forms[i].want, buf);
+        TEST_ASSERT_FMT(strstr(buf, forms[i].want) != NULL, "no \"%.200s\" in:\n%.1500s", forms[i].want, buf);
         TEST_ASSERT_FMT(strstr(buf, ") or (") == NULL, ":%s joins two forms", forms[i].cmd);
     }
 
     /* the pointers at the end of the recipes */
     render_cmd("howto files", buf, sizeof buf);
-    TEST_ASSERT_FMT(strstr(buf, "Try :ns .fs for .fs.list and .fs.size, :h read and :h write ") != NULL, "%s", buf);
+    TEST_ASSERT_FMT(strstr(buf, "Try :ns .fs for .fs.list and .fs.size, :h read and :h write ") != NULL, "%.1500s", buf);
     render_cmd("howto temporal", buf, sizeof buf);
-    TEST_ASSERT_FMT(strstr(buf, "Try :ns .time for clocks and timers, :h yyyy, :h mm and :h dd ") != NULL, "%s", buf);
+    TEST_ASSERT_FMT(strstr(buf, "Try :ns .time for clocks and timers, :h yyyy, :h mm and :h dd ") != NULL, "%.1500s", buf);
     PASS();
 }
 
