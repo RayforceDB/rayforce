@@ -6892,10 +6892,16 @@ static test_result_t test_ipc_cancel_scoped_client_ctrl_c(void) {
  *     sees the hang-up: a compiled lambda's self recursion, a lambda made
  *     in a query (tree-walked) recursing, `times` over a builtin call, a
  *     compiled lambda's `while` over builtin calls (its backward jump), and
- *     two compiled lambdas calling each other. */
+ *     two compiled lambdas calling each other;
+ *   - GRAPH: a graph operation (clustering coefficients over a 1500-node
+ *     clique: 3.4 billion steps, seconds in any build) whose own per-node
+ *     and per-edge polls are the only ones it makes: the next client is
+ *     answered well before it could have ended, and what the request
+ *     would do after it is not done. */
 #if !defined(RAY_OS_WINDOWS)
 enum { HANGUP_LOOP, HANGUP_POOL, HANGUP_ASYNC, HANGUP_STAYS, HANGUP_JOURNAL,
-       HANGUP_SELF, HANGUP_QLAMBDA, HANGUP_TIMES, HANGUP_CLOOP, HANGUP_CCALL };
+       HANGUP_SELF, HANGUP_QLAMBDA, HANGUP_TIMES, HANGUP_CLOOP, HANGUP_CCALL,
+       HANGUP_GRAPH };
 
 static bool hangup_pure(ray_t* fn) { (void)fn; return true; }
 
@@ -6926,6 +6932,7 @@ static test_result_t hangup_run(int mode) {
     }
     const char* jbase = ray_test_tmp("/tmp/rayforce_test_ipc_hangup_journal");
     bool journaled = mode == HANGUP_JOURNAL;
+    bool marked = mode == HANGUP_ASYNC || journaled || mode == HANGUP_GRAPH;
     if (journaled) {
         ipc_rm_journal(jbase);
         TEST_ASSERT_EQ_I(ray_journal_open(jbase, RAY_JOURNAL_ASYNC), RAY_OK);
@@ -6945,9 +6952,13 @@ static test_result_t hangup_run(int mode) {
     char code[64] = "none";
     int64_t val = -1;
     /* the request's mark, cleared first: it is set when it ran whole */
-    if (up && (mode == HANGUP_ASYNC || journaled))
-        up = hangup_send(b, "(set hangupasync 0)", true) &&
-             strcmp(wire_reply_code(b, 10000, code, sizeof code, &val), "value") == 0;
+    if (up && marked)
+        up = hangup_send(b, mode == HANGUP_GRAPH
+                         ? "(do (set hangupasync 0) (set hangupn 1500)"
+                           " (set hanguph (.graph.build (table [src dst] (list (div (til (* hangupn hangupn)) hangupn)"
+                           " (% (til (* hangupn hangupn)) hangupn))) 'src 'dst)) 0)"
+                         : "(set hangupasync 0)", true) &&
+             strcmp(wire_reply_code(b, 30000, code, sizeof code, &val), "value") == 0;
     long long bound = (long long)ray_time_now_ms() +
                       (mode == HANGUP_LOOP || mode == HANGUP_POOL || mode == HANGUP_SELF ||
                        mode == HANGUP_QLAMBDA || mode == HANGUP_CLOOP || mode == HANGUP_CCALL ||
@@ -7003,6 +7014,10 @@ static test_result_t hangup_run(int mode) {
                  "(do (write \"%s\" \"1\")"
                  " (times 1000000000000 (if (> (.time.mono) %lld) (raise \"bound\") 0)) 7)", run, bound);
         break;
+    case HANGUP_GRAPH:
+        snprintf(q, sizeof q,
+                 "(do (write \"%s\" \"1\") (.graph.cluster hanguph) (set hangupasync 1))", run);
+        break;
     case HANGUP_ASYNC:
     case HANGUP_JOURNAL:
         snprintf(q, sizeof q,
@@ -7030,7 +7045,7 @@ static test_result_t hangup_run(int mode) {
     } else if (up) {
         ray_sock_close(a);
         a = RAY_INVALID_SOCK;
-        const char* next = mode == HANGUP_ASYNC || journaled ? "hangupasync"
+        const char* next = marked ? "hangupasync"
                          : mode == HANGUP_POOL  ? HANGUP_PMAP_SHORT : "(+ 1 2)";
         if (hangup_send(b, next, true)) wire_reply_code(b, 20000, code, sizeof code, &val);
     }
@@ -7068,6 +7083,11 @@ static test_result_t hangup_run(int mode) {
         TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 1,
                         "a journaled sync request runs to its end when its client hangs up: got %s %lld",
                         code, (long long)val);
+        break;
+    case HANGUP_GRAPH:
+        TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 0 && took < 1500,
+                        "a graph operation stops at its own polls once its client hangs up:"
+                        " got %s %lld after %lld ms", code, (long long)val, (long long)took);
         break;
     default:
         TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 79800,
@@ -7217,6 +7237,60 @@ static test_result_t test_ipc_hangup_journaled_runs(void) {
     return hangup_run(HANGUP_JOURNAL);
 #else
     SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+static test_result_t test_ipc_hangup_cancels_graph(void) {
+#if !defined(RAY_OS_WINDOWS)
+    return hangup_run(HANGUP_GRAPH);
+#else
+    SKIP("the wire helpers are POSIX-only");
+#endif
+}
+
+/* A sync request's client is watched from every checkpoint that asks
+ * ray_interrupted(), and each ask reads the clock.  A loop over graph
+ * nodes and edges asks at every RAY_ITEM_POLL-th of them only: a topsort
+ * over a 200001-node chain and a depth-first walk over a 200000-leaf star
+ * (400000 units each) read it a few thousand times, not once a unit. */
+static test_result_t test_ipc_hangup_item_polls_thin(void) {
+#if !defined(RAY_OS_WINDOWS) && defined(DEBUG)
+    ray_poll_t* poll; ray_vm_t* vm; uint16_t port; ray_thread_t tid;
+    test_result_t sr = wire_start_server(&poll, &port, &vm, &tid);
+    if (sr.status != TEST_PASS) return sr;
+    ray_sock_t b = wire_connect(port);
+    char code[64] = "none", code1[64] = "none", code2[64] = "none";
+    int64_t val = -1, v1 = -1, v2 = -1;
+    uint64_t r0 = 0, r1 = 0, r2 = 0;
+    bool up = b != RAY_INVALID_SOCK &&
+              hangup_send(b, "(do (set hangupc (.graph.build (table [src dst] (list (til 200000)"
+                             " (+ 1 (til 200000)))) 'src 'dst))"
+                             " (set hangups (.graph.build (table [src dst] (list (* 0 (til 200000))"
+                             " (+ 1 (til 200000)))) 'src 'dst)) 0)", true) &&
+              strcmp(wire_reply_code(b, 30000, code, sizeof code, &val), "value") == 0;
+    if (up) {
+        r0 = ray_test_peer_clock_reads();
+        if (hangup_send(b, "(count (.graph.topsort hangupc))", true))
+            wire_reply_code(b, 30000, code1, sizeof code1, &v1);
+        r1 = ray_test_peer_clock_reads();
+        if (hangup_send(b, "(count (.graph.dfs hangups 0))", true))
+            wire_reply_code(b, 30000, code2, sizeof code2, &v2);
+        r2 = ray_test_peer_clock_reads();
+    }
+    if (b != RAY_INVALID_SOCK) ray_sock_close(b);
+    wire_stop_server(poll, port, vm, tid);
+    TEST_ASSERT(up, "the server built the graphs");
+    TEST_ASSERT_FMT(strcmp(code1, "value") == 0 && v1 == 200001 &&
+                    strcmp(code2, "value") == 0 && v2 == 200001,
+                    "both walks answer whole: got %s %lld, %s %lld",
+                    code1, (long long)v1, code2, (long long)v2);
+    TEST_ASSERT_FMT(r1 - r0 < 400000 / 16 && r2 - r1 < 400000 / 16,
+                    "a graph walk reads the clock once per RAY_ITEM_POLL nodes and edges:"
+                    " topsort %llu, dfs %llu reads for 400000 units each",
+                    (unsigned long long)(r1 - r0), (unsigned long long)(r2 - r1));
+    PASS();
+#else
+    SKIP("the wire helpers are POSIX-only, the clock-read counter DEBUG-only");
 #endif
 }
 
@@ -9246,6 +9320,8 @@ const test_entry_t ipc_entries[] = {
     { "ipc/hangup/cancels_times",         test_ipc_hangup_cancels_times,           ipc_setup, ipc_teardown },
     { "ipc/hangup/cancels_compiled_loop", test_ipc_hangup_cancels_compiled_loop,   ipc_setup, ipc_teardown },
     { "ipc/hangup/cancels_compiled_calls", test_ipc_hangup_cancels_compiled_calls, ipc_setup, ipc_teardown },
+    { "ipc/hangup/cancels_graph",         test_ipc_hangup_cancels_graph,           ipc_setup, ipc_teardown },
+    { "ipc/hangup/item_polls_thin",       test_ipc_hangup_item_polls_thin,         ipc_setup, ipc_teardown },
     { "ipc/hangup/nested_send",           test_ipc_hangup_nested_send,             ipc_setup, ipc_teardown },
     { "ipc/cancel_scoped_client_ctrl_c",  test_ipc_cancel_scoped_client_ctrl_c,  ipc_setup, ipc_teardown },
     { "ipc/sigurg_keeps_errno",         test_ipc_sigurg_keeps_errno,             ipc_setup, ipc_teardown },
