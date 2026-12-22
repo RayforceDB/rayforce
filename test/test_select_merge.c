@@ -491,10 +491,12 @@ static test_result_t test_select_stream_spill(void) {
         "{from: (select {from: G g: (% i 997) i: i u: u}) by: g di: (count (distinct i)) du: (count (distinct u)) mn: (min u) asc: g take: 50}",
         /* one group: every pair of a value in it */
         "{from: (select {from: G one: (* k 0) i: i}) by: one di: (count (distinct i)) c: (count i) asc: one}",
+        /* a SYM value of each chunk's own vocabulary: the sink's own strings */
+        "{from: (select {from: G k: k ut: (upper t)}) by: k n: (count (distinct ut)) asc: k}",
     };
     ray_stream_test_chunk_rows(4096);
-    /* no room at all: every growth writes the sets out first */
-    ray_stream_test_sink_room(1);
+    /* next to no room for the sets: every growth writes them out first */
+    ray_stream_test_sink_room(INT64_C(1) << 17);
     test_result_t res = spill_cases(queries, sizeof(queries) / sizeof(queries[0]));
     if (res.status != TEST_PASS) return res;
     /* some room: some partitions written, the rest counted in memory */
@@ -519,7 +521,7 @@ static test_result_t test_select_stream_spill(void) {
         res = spill_cases(large, sizeof(large) / sizeof(large[0]));
         if (res.status != TEST_PASS) return res;
     }
-    ray_stream_test_sink_room(1);
+    ray_stream_test_sink_room(INT64_C(1) << 17);
     {
         static const char* const large0[] = {
             "{from: (select {from: B k: k j: j u: u}) by: k dj: (count (distinct j)) du: (count (distinct u)) asc: k}",
@@ -542,7 +544,13 @@ static test_result_t test_select_stream_spill(void) {
 #if defined(__linux__)
         int fds0 = open_fds();
 #endif
-        int cancelled = 0, spilled_cancels = 0;
+        /* the bytes a whole run writes: a cancel after all of them lands in
+         * the finish, most of it the read-back */
+        int64_t sp_all = ray_cd_stream_test_spill_bytes();
+        ray_t* full = ray_eval_str(q);
+        sp_all = ray_cd_stream_test_spill_bytes() - sp_all;
+        drop(full);
+        int cancelled = 0, spilled_cancels = 0, finish_cancels = 0;
         for (uint32_t k = 1; k <= 3000; k += 3) {
             uint64_t skips = ray_pool_skips(ray_pool_get());
             int64_t sp0 = ray_cd_stream_test_spill_bytes();
@@ -562,6 +570,7 @@ static test_result_t test_select_stream_spill(void) {
                 TEST_ASSERT_FMT(is_cancel, "cancel at dispatch %u: an error other than cancel", k);
                 cancelled++;
                 spilled_cancels += ray_cd_stream_test_spill_bytes() > sp0;
+                finish_cancels += ray_cd_stream_test_spill_bytes() - sp0 == sp_all;
                 continue;
             }
             ray_t* gb = ray_ser(got);
@@ -573,8 +582,21 @@ static test_result_t test_select_stream_spill(void) {
             if (!ray_pool_skipped(ray_pool_get(), skips)) break;
         }
         drop(wb);
-        TEST_ASSERT_FMT(cancelled > 0 && spilled_cancels > 0, "cancels %d, after a spill %d", cancelled, spilled_cancels);
+        TEST_ASSERT_FMT(cancelled > 0 && spilled_cancels > 0 && finish_cancels > 0 && sp_all > 0,
+                        "cancels %d, after a spill %d, in the finish %d", cancelled, spilled_cancels, finish_cancels);
     }
+    /* more groups, states and strings than the room (which they cannot
+     * spill): run as written */
+    ray_stream_test_sink_room(INT64_C(1) << 14);
+    {
+        static const char* const fixed[] = {
+            "{from: (select {from: G g: (% i 997) u: u}) by: g c: (count u) mn: (min u) d: (count (distinct u)) asc: g}",
+        };
+        static const bool no[] = { false };
+        res = stream_cases(fixed, no, 1);
+        if (res.status != TEST_PASS) return res;
+    }
+    ray_stream_test_sink_room(INT64_C(1) << 17);
 #if !defined(_WIN32)
     /* no spill file to be had: the query runs as written */
     {
