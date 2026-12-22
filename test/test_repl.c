@@ -76,6 +76,7 @@
 #  include <signal.h>
 #  include <errno.h>
 #  include <sys/ioctl.h>
+#  include <pthread.h>
 #  if defined(__APPLE__)
 #    include <util.h>
 #  else
@@ -835,14 +836,41 @@ static void repl_exec_child(const char* variant) {
 }
 #endif
 
+#ifndef RAY_OS_WINDOWS
+/* The thread of a "-sigthread" REPL child that takes its SIGINTs. */
+static void* repl_child_sigint_thread(void* arg) {
+    (void)arg;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+    for (;;) pause();
+    return NULL;
+}
+#endif
+
 int repl_child_main(const char* variant) {
 #ifdef RAY_OS_WINDOWS
     (void)variant;
     return 2;
 #else
+    bool sigthread = strcmp(variant, "poll-sigthread") == 0 ||
+                     strcmp(variant, "nopoll-sigthread") == 0;
+    if (sigthread) variant = variant[0] == 'p' ? "poll" : "nopoll";
     bool rt_poll  = strcmp(variant, "poll-rt") == 0 || strcmp(variant, "piped-listen") == 0;
     bool use_poll = rt_poll || strcmp(variant, "poll") == 0;
     if (!use_poll && strcmp(variant, "nopoll") != 0) return 2;
+    if (sigthread) {
+        /* Blocked here, before the runtime starts its workers, which inherit
+         * the mask: only the thread below takes SIGINT. */
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGINT);
+        pthread_sigmask(SIG_BLOCK, &set, NULL);
+        pthread_t t;
+        if (pthread_create(&t, NULL, repl_child_sigint_thread, NULL) != 0) return 1;
+        pthread_detach(t);
+    }
     ray_runtime_create(0, NULL);
     ray_poll_t* poll = use_poll ? ray_poll_create() : NULL;
     if (use_poll && !poll) { ray_runtime_destroy(__RUNTIME); return 1; }
@@ -4450,6 +4478,36 @@ static test_result_t test_repl_pty_plain_keys(void) {
     PASS();
 }
 
+/* A Ctrl-C that interrupts no read() of stdin still drops the open
+ * expression and prompts again at once (#3108): " 2)" after it is a line of
+ * its own, not the end of (+ 1.  The "-sigthread" child has every SIGINT
+ * handled by another thread, the state a Ctrl-C between the continuation
+ * prompt and the read leaves; the tty has discarded the input either way.  A
+ * Ctrl-C an evaluation answered leaves the next line alone. */
+static test_result_t test_repl_pty_plain_interrupt_unread(void) {
+#ifndef RAY_OS_WINDOWS
+    static const pty_step_t steps[] = {
+        { "(+ 1\n",        PLAIN_CONT },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { " 2)\n",         " 2)\r\n" },
+        { "",              "Error: parse" },
+        { "",              "unexpected ')' with no list open" },
+        { "",              PLAIN_PROMPT },
+        { "(+ 1\n",        PLAIN_CONT },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { "(+ 1 2)\n",     "\r\n3\r\n" PLAIN_PROMPT },
+        { "(do (println (+ 41 1)) (.time.sleep 60000))\n", "\r\n42\r\n" },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { "(+ 2 3)\n",     "\r\n5\r\n" PLAIN_PROMPT },
+        { "\x04",          "\r\n" },
+    };
+    CHECK_PLAIN("nopoll-sigthread", "dumb", steps);
+    CHECK_PLAIN("poll-sigthread", "dumb", steps);
+#endif
+    PASS();
+}
+
 /* A Ctrl-C during an evaluation ends it, not the REPL. */
 static test_result_t test_repl_pty_plain_interrupt_eval(void) {
 #ifndef RAY_OS_WINDOWS
@@ -4885,6 +4943,7 @@ const test_entry_t repl_entries[] = {
     { "repl/pty/plain_session",              test_repl_pty_plain_session,             repl_setup, repl_teardown },
     { "repl/pty/plain_keys",                 test_repl_pty_plain_keys,                repl_setup, repl_teardown },
     { "repl/pty/plain_interrupt_eval",       test_repl_pty_plain_interrupt_eval,      repl_setup, repl_teardown },
+    { "repl/pty/plain_interrupt_unread",     test_repl_pty_plain_interrupt_unread,    repl_setup, repl_teardown },
     { "repl/pty/plain_long_input",           test_repl_pty_plain_long_input,          repl_setup, repl_teardown },
     { "repl/pty/plain_stdout_pipe",          test_repl_pty_plain_stdout_pipe,         repl_setup, repl_teardown },
     { "repl/pty/banner_hint",                test_repl_pty_banner_hint,               repl_setup, repl_teardown },

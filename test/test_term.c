@@ -41,11 +41,12 @@
  *   6. ray_term_collect_completions — pulls names from the global env
  *      (under a real runtime), keywords, history words, and table
  *      column names.
+ *   7. ray_term_getc against SIGINT, with stdin a pipe (#3108).
  *
  * Skipped (genuinely interactive / TTY-dependent and not worth a fragile
  * harness):
  *   - ray_term_create / _destroy (calls tcgetattr/tcsetattr on stdin)
- *   - ray_term_getc, ray_term_feed, ray_term_begin
+ *   - ray_term_getc on a tty, ray_term_feed, ray_term_begin
  *   - ray_term_prompt, ray_term_redraw, search-mode redraw
  *   - signal handlers, atexit handler, eval_begin/end (termios mutation)
  *
@@ -64,6 +65,8 @@
 #include "table/sym.h"
 #include "lang/env.h"
 #include "app/term.h"
+#include "lang/eval.h"     /* ray_eval_clear_interrupt */
+#include "core/timer.h"    /* ray_time_now_ms */
 
 #include <stdio.h>
 #include <string.h>
@@ -71,6 +74,11 @@
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#ifndef RAY_OS_WINDOWS
+#include <signal.h>
+#include <pthread.h>
+#include <time.h>
+#endif
 
 /* __RUNTIME is internal test plumbing; runtime API declarations come from
  * <rayforce.h>. */
@@ -1269,6 +1277,201 @@ static test_result_t test_term_interrupt_flag(void) {
     PASS();
 }
 
+/* ─── ray_term_getc and SIGINT (#3108) ────────────────────────────── */
+
+#ifndef RAY_OS_WINDOWS
+/* stdin is a pipe that holds no input; `w` writes to it.  The REPL's SIGINT
+ * handler is installed, the one before is restored by getc_sig_end. */
+typedef struct {
+    ray_t*           block;
+    ray_term_t*      term;
+    int              saved_stdin;
+    int              w;
+    struct sigaction old[3];
+} getc_sig_t;
+
+/* A thread that, `ms` after it starts, raises SIGINT in itself (`sig`), in
+ * `target` (`kill_target`), or writes `byte` to `fd`; `cancel` before then
+ * stops it. */
+typedef struct {
+    pthread_t         self;
+    int               ms;
+    int               sig;
+    int               kill_target;
+    pthread_t         target;
+    int               fd;
+    char              byte;
+    volatile int      cancel;
+} getc_later_t;
+
+static void* getc_later_run(void* arg) {
+    getc_later_t* l = (getc_later_t*)arg;
+    for (int waited = 0; waited < l->ms && !l->cancel; waited += 5) {
+        struct timespec ts = { 0, 5 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    if (l->cancel) return NULL;
+    if (l->sig) raise(SIGINT);   /* in this thread, not in the reader */
+    else if (l->kill_target) pthread_kill(l->target, SIGINT);
+    else { ssize_t r = write(l->fd, &l->byte, 1); (void)r; }
+    return NULL;
+}
+
+static bool getc_later_start(getc_later_t* l) {
+    return pthread_create(&l->self, NULL, getc_later_run, l) == 0;
+}
+
+static void getc_later_stop(getc_later_t* l) {
+    l->cancel = 1;
+    pthread_join(l->self, NULL);
+}
+
+static bool getc_sig_begin(getc_sig_t* g) {
+    memset(g, 0, sizeof(*g));
+    int p[2];
+    if (pipe(p) != 0) return false;
+    g->saved_stdin = dup(STDIN_FILENO);
+    if (g->saved_stdin < 0 || dup2(p[0], STDIN_FILENO) < 0) {
+        close(p[0]); close(p[1]);
+        return false;
+    }
+    close(p[0]);
+    g->w = p[1];
+    g->block = ray_alloc(sizeof(ray_term_t));
+    if (!g->block) return false;
+    g->term = (ray_term_t*)ray_data(g->block);
+    memset(g->term, 0, sizeof(*g->term));
+    g->term->_block = g->block;
+    sigaction(SIGINT,  NULL, &g->old[0]);
+    sigaction(SIGTERM, NULL, &g->old[1]);
+    sigaction(SIGQUIT, NULL, &g->old[2]);
+    ray_term_install_signals(g->term);
+    ray_term_clear_interrupt();
+    ray_eval_clear_interrupt();
+    ray_term_sigint_drain();
+    return true;
+}
+
+static void getc_sig_end(getc_sig_t* g) {
+    ray_term_install_signals(NULL);   /* no term to restore on exit */
+    sigaction(SIGINT,  &g->old[0], NULL);
+    sigaction(SIGTERM, &g->old[1], NULL);
+    sigaction(SIGQUIT, &g->old[2], NULL);
+    ray_term_clear_interrupt();
+    ray_eval_clear_interrupt();
+    ray_term_sigint_drain();
+    if (g->saved_stdin >= 0) {
+        dup2(g->saved_stdin, STDIN_FILENO);
+        close(g->saved_stdin);
+    }
+    if (g->w >= 0) close(g->w);
+    if (g->block) ray_free(g->block);
+}
+
+/* What the REPL does with a -2: the interrupt is answered. */
+static void getc_sig_answer(void) {
+    ray_term_clear_interrupt();
+    ray_eval_clear_interrupt();
+}
+
+/* ray_term_getc, with a byte `guard_ms` later so it never hangs: its result,
+ * and how long it took. */
+static int64_t getc_guarded(getc_sig_t* g, int guard_ms, int64_t* ms) {
+    getc_later_t guard = { .ms = guard_ms, .fd = g->w, .byte = 'G' };
+    bool armed = getc_later_start(&guard);
+    int64_t t0 = ray_time_now_ms();
+    int64_t sz = ray_term_getc(g->term);
+    *ms = ray_time_now_ms() - t0;
+    if (armed) getc_later_stop(&guard);
+    return sz;
+}
+
+#define GETC_SIG_ASSERT(cond, ...) do { \
+    if (!(cond)) { getc_sig_end(&g); FAILF(__VA_ARGS__); } \
+} while (0)
+#endif
+
+/* A SIGINT handled before ray_term_getc waits — after the prompt was written,
+ * before the read — ends the wait at once: no read() is blocked to fail with
+ * EINTR, and a cooked tty has discarded the input queued before it (#3108).
+ * Once answered, the next byte is read as typed, and no second -2 comes. */
+static test_result_t test_term_getc_sigint_before_wait(void) {
+#ifndef RAY_OS_WINDOWS
+    getc_sig_t g;
+    if (!getc_sig_begin(&g)) { getc_sig_end(&g); FAIL("setup failed"); }
+    raise(SIGINT);
+    GETC_SIG_ASSERT(ray_term_interrupted(), "the handler did not run");
+    int64_t ms = 0;
+    int64_t sz = getc_guarded(&g, 3000, &ms);
+    GETC_SIG_ASSERT(sz == -2, "getc gave %lld ('%c') after %lld ms, not -2",
+                    (long long)sz, g.term->input[0], (long long)ms);
+    GETC_SIG_ASSERT(ms < 1000, "-2 only after %lld ms", (long long)ms);
+    getc_sig_answer();
+
+    /* Fresh input afterwards: the byte typed next, not another -2. */
+    ssize_t r = write(g.w, "a", 1);
+    (void)r;
+    sz = getc_guarded(&g, 3000, &ms);
+    GETC_SIG_ASSERT(sz == 1 && g.term->input[0] == 'a',
+                    "after the interrupt getc gave %lld ('%c')",
+                    (long long)sz, g.term->input[0]);
+    getc_sig_end(&g);
+#endif
+    PASS();
+}
+
+/* A SIGINT that comes while ray_term_getc waits ends the wait, whichever
+ * thread handles it: one in another thread interrupts no read() of stdin. */
+static test_result_t test_term_getc_sigint_during_wait(void) {
+#ifndef RAY_OS_WINDOWS
+    for (int other = 0; other < 2; other++) {
+        getc_sig_t g;
+        if (!getc_sig_begin(&g)) { getc_sig_end(&g); FAIL("setup failed"); }
+        getc_later_t sig = { .ms = 50, .sig = other, .kill_target = !other,
+                             .target = pthread_self() };
+        GETC_SIG_ASSERT(getc_later_start(&sig), "no thread");
+        int64_t ms = 0;
+        int64_t sz = getc_guarded(&g, 3000, &ms);
+        getc_later_stop(&sig);
+        GETC_SIG_ASSERT(sz == -2, "%s thread: getc gave %lld ('%c') after %lld ms, not -2",
+                        other ? "another" : "the reading", (long long)sz,
+                        g.term->input[0], (long long)ms);
+        GETC_SIG_ASSERT(ms < 1000, "-2 only after %lld ms", (long long)ms);
+        getc_sig_answer();
+        ssize_t r = write(g.w, "b", 1);
+        (void)r;
+        sz = getc_guarded(&g, 3000, &ms);
+        GETC_SIG_ASSERT(sz == 1 && g.term->input[0] == 'b',
+                        "after the interrupt getc gave %lld ('%c')",
+                        (long long)sz, g.term->input[0]);
+        getc_sig_end(&g);
+    }
+#endif
+    PASS();
+}
+
+/* A SIGINT an evaluation already answered (it clears the flag) does not end
+ * the next wait: the byte typed next is read, with none queued yet or one. */
+static test_result_t test_term_getc_sigint_answered(void) {
+#ifndef RAY_OS_WINDOWS
+    for (int queued = 0; queued < 2; queued++) {
+        getc_sig_t g;
+        if (!getc_sig_begin(&g)) { getc_sig_end(&g); FAIL("setup failed"); }
+        raise(SIGINT);
+        getc_sig_answer();
+        if (queued) { ssize_t r = write(g.w, "c", 1); (void)r; }
+        int64_t ms = 0;
+        /* none queued: the guard's byte, 100 ms later, is the one typed */
+        int64_t sz = getc_guarded(&g, queued ? 3000 : 100, &ms);
+        GETC_SIG_ASSERT(sz == 1 && g.term->input[0] == (queued ? 'c' : 'G'),
+                        "queued %d: getc gave %lld ('%c')", queued,
+                        (long long)sz, g.term->input[0]);
+        getc_sig_end(&g);
+    }
+#endif
+    PASS();
+}
+
 /* ─── ray_term_begin ──────────────────────────────────────────────── */
 
 static test_result_t test_term_begin_resets_state(void) {
@@ -2458,6 +2661,12 @@ const test_entry_t term_entries[] = {
     /* Interrupt flag */
     { "term/interrupt_flag",            test_term_interrupt_flag,
       heap_setup, heap_teardown },
+    { "term/getc_sigint_before_wait",   test_term_getc_sigint_before_wait,
+      runtime_setup, runtime_teardown },
+    { "term/getc_sigint_during_wait",   test_term_getc_sigint_during_wait,
+      runtime_setup, runtime_teardown },
+    { "term/getc_sigint_answered",      test_term_getc_sigint_answered,
+      runtime_setup, runtime_teardown },
 
     /* Event-driven line editor — keystroke state machine.  Many of these
      * trigger ray_term_redraw which highlights words via ray_env_has_name,
