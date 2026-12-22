@@ -1,4 +1,5 @@
 /* Nested select composition: admission and serialized differential checks. */
+#define _POSIX_C_SOURCE 200809L  /* setenv / unsetenv */
 #include "test.h"
 #include "lang/eval.h"
 #include "lang/env.h"
@@ -6,6 +7,12 @@
 #include "store/serde.h"
 #include "core/runtime.h"
 #include "ops/stream_sink.h"
+#include "ops/cdfuse.h"
+#include "core/pool.h"
+#include <stdlib.h>
+#if defined(__linux__)
+#include <dirent.h>
+#endif
 
 extern ray_runtime_t* __RUNTIME;
 static void setup(void) { ray_runtime_create(0, NULL); }
@@ -428,17 +435,171 @@ static test_result_t test_select_stream_group(void) {
     }
     ray_stream_test_max_groups(0);
     if (res.status != TEST_PASS) return res;
-    /* refused when the sink would hold more than its room */
+    PASS();
+}
+
+/* Each query streamed with its count distincts spilling (the spill file
+ * written to), its answer the materialised one. */
+static test_result_t spill_cases(const char* const* queries, size_t n) {
+    static const bool yes[] = { true };
+    for (size_t i = 0; i < n; i++) {
+        int64_t sp0 = ray_cd_stream_test_spill_bytes();
+        test_result_t res = stream_cases(&queries[i], yes, 1);
+        if (res.status != TEST_PASS) return res;
+        TEST_ASSERT_FMT(ray_cd_stream_test_spill_bytes() > sp0, "spilled, case %zu: %s", i, queries[i]);
+    }
+    PASS();
+}
+
+#if defined(__linux__)
+/* The descriptors the process holds open. */
+static int open_fds(void) {
+    DIR* d = opendir("/proc/self/fd");
+    if (!d) return -1;
+    int n = 0;
+    while (readdir(d)) n++;
+    closedir(d);
+    return n;
+}
+#endif
+
+/* A sink past its room streams all the same: its count distincts write
+ * partitions of their sets to a spill file and count them back at the end,
+ * the answer the materialised one; a cancel anywhere leaves no file open;
+ * with no spill file to be had, the query runs as written. */
+static test_result_t test_select_stream_spill(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set i (til 20000))"
+        " (set G (table [i k h s s2 u v w t d]"
+        "  (list i (% i 5) (as 'I16 (% i 3))"
+        "   (as 'SYM (take [\"p\" \"\" \"Q\" \"r\" \"P\" \"q\" \"x\"] 20000))"
+        "   (as 'SYM (take [\"P\" \"q\" \"\" \"R\" \"p\" \"x\" \"Q\" \"y\" \"r\"] 20000))"
+        "   (map (fn [j] (if (== 0 (% j 11)) 0Nl (% (* j 31) 1009))) i)"
+        "   (as 'I32 (map (fn [j] (if (== 0 (% j 13)) 0N (% j 97))) i))"
+        "   (as 'I16 (map (fn [j] (if (== 0 (% j 17)) 0N (% (* j 7) 23))) i))"
+        "   (as 'SYMBOL (map (fn [j] (format \"Ab%\" (% (* j 7919) 600))) i))"
+        "   (as 'DATE (% i 30))))) 0)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "spill fixture"); drop(r);
+    static const char* const queries[] = {
+        /* count distincts of I64, I32 and I16 values with nulls, a SYM
+         * value and a STR one, beside counts, sums, means and extremes */
+        "{from: (select {from: G m: (if (== (lower s) (lower s2)) 1 0) h: h u: u us: (upper s2) where: (and (!= s \"\") (!= s2 \"\"))}) by: [m h] c: (count u) users: (count (distinct u)) cs: (count (distinct us)) asc: [m h]}",
+        "{from: (select {from: G k: k i: i u: u v: v w: w}) by: k di: (count (distinct i)) du: (count (distinct u)) dv: (count (distinct v)) dw: (count (distinct w)) su: (sum u) av: (avg v) mn: (min w) mx: (max u) c: (count v) asc: k}",
+        /* SYM keys with a null, a SYM value, a DATE one */
+        "{from: (select {from: G s: s s2: s2 t: t d: d i: i}) by: [s s2] dt: (count (distinct t)) dd: (count (distinct d)) di: (count (distinct i)) c: (count t) desc: [s2 s]}",
+        /* a computed key, many groups of few pairs, and a take */
+        "{from: (select {from: G g: (% i 997) i: i u: u}) by: g di: (count (distinct i)) du: (count (distinct u)) mn: (min u) asc: g take: 50}",
+        /* one group: every pair of a value in it */
+        "{from: (select {from: G one: (* k 0) i: i}) by: one di: (count (distinct i)) c: (count i) asc: one}",
+    };
+    ray_stream_test_chunk_rows(4096);
+    /* no room at all: every growth writes the sets out first */
+    ray_stream_test_sink_room(1);
+    test_result_t res = spill_cases(queries, sizeof(queries) / sizeof(queries[0]));
+    if (res.status != TEST_PASS) return res;
+    /* some room: some partitions written, the rest counted in memory */
+    ray_stream_test_sink_room(INT64_C(3) << 19);
+    {
+        static const char* const some[] = {
+            "{from: (select {from: G k: k i: i u: u}) by: k di: (count (distinct i)) du: (count (distinct u)) c: (count i) asc: k}",
+        };
+        res = spill_cases(some, 1);
+        if (res.status != TEST_PASS) return res;
+    }
+    /* chunks of many tasks: the dumps and the rebuild on the pool */
+    r = ray_eval_str("(do (set j (til 300000)) (set B (table [j k u] (list j (% j 7) (% (* j 13) 50021)))) 0)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "large spill fixture"); drop(r);
+    ray_stream_test_chunk_rows(140000);
+    ray_stream_test_sink_room(INT64_C(4) << 20);
+    {
+        static const char* const large[] = {
+            "{from: (select {from: B k: k j: j u: u}) by: k dj: (count (distinct j)) du: (count (distinct u)) s: (sum u) asc: k}",
+            "{from: (select {from: B k: (% j 3) j: j}) by: k dj: (count (distinct j)) asc: k}",
+        };
+        res = spill_cases(large, sizeof(large) / sizeof(large[0]));
+        if (res.status != TEST_PASS) return res;
+    }
     ray_stream_test_sink_room(1);
     {
-        static const char* const roomy[] = {
-            "{from: (select {from: G k: (+ k 0) u: u}) by: k c: (count u) d: (count (distinct u)) asc: k}",
+        static const char* const large0[] = {
+            "{from: (select {from: B k: k j: j u: u}) by: k dj: (count (distinct j)) du: (count (distinct u)) asc: k}",
         };
-        res = stream_cases(roomy, refused_streams, 1);
+        res = spill_cases(large0, 1);
+        if (res.status != TEST_PASS) return res;
     }
-    ray_stream_test_sink_room(0);
-    if (res.status != TEST_PASS) return res;
+    /* a cancel before each dispatch in turn: a cancel error or the answer,
+     * and never a spill file left open (some room: the partitions are read
+     * back in a few batches, not one a dispatch) */
+    ray_stream_test_chunk_rows(4096);
+    ray_stream_test_sink_room(INT64_C(3) << 19);
+    {
+        const char* q = "(select {from: (select {from: G k: k i: i u: u}) by: k di: (count (distinct i)) du: (count (distinct u)) asc: k})";
+        ray_t* want = ray_eval_str("(select {from: (do (select {from: G k: k i: i u: u})) by: k di: (count (distinct i)) du: (count (distinct u)) asc: k})");
+        TEST_ASSERT(want && !RAY_IS_ERR(want), "cancel reference");
+        ray_t* wb = ray_ser(want);
+        drop(want);
+        TEST_ASSERT(wb && !RAY_IS_ERR(wb), "cancel reference serialized");
+#if defined(__linux__)
+        int fds0 = open_fds();
+#endif
+        int cancelled = 0, spilled_cancels = 0;
+        for (uint32_t k = 1; k <= 2000; k++) {
+            uint64_t skips = ray_pool_skips(ray_pool_get());
+            int64_t sp0 = ray_cd_stream_test_spill_bytes();
+            ray_pool_test_cancel_at(k, false);
+            ray_t* got = ray_eval_str(q);
+            ray_pool_test_cancel_at(0, false);
+            ray_clear_interrupt();
+#if defined(__linux__)
+            int fds = open_fds();
+            if (fds != fds0) { drop(got); drop(wb); }
+            TEST_ASSERT_FMT(fds == fds0, "cancel at dispatch %u: %d descriptors open, %d before", k, fds, fds0);
+#endif
+            if (!got || RAY_IS_ERR(got)) {
+                bool is_cancel = got && strcmp(ray_err_code(got), "cancel") == 0;
+                drop(got);
+                if (!is_cancel) drop(wb);
+                TEST_ASSERT_FMT(is_cancel, "cancel at dispatch %u: an error other than cancel", k);
+                cancelled++;
+                spilled_cancels += ray_cd_stream_test_spill_bytes() > sp0;
+                continue;
+            }
+            ray_t* gb = ray_ser(got);
+            drop(got);
+            bool same = gb && !RAY_IS_ERR(gb) && gb->len == wb->len && !memcmp(ray_data(gb), ray_data(wb), wb->len);
+            drop(gb);
+            if (!same) drop(wb);
+            TEST_ASSERT_FMT(same, "cancel at dispatch %u: not the answer", k);
+            if (!ray_pool_skipped(ray_pool_get(), skips)) break;
+        }
+        drop(wb);
+        TEST_ASSERT_FMT(cancelled > 0 && spilled_cancels > 0, "cancels %d, after a spill %d", cancelled, spilled_cancels);
+    }
+#if !defined(_WIN32)
+    /* no spill file to be had: the query runs as written */
+    {
+        const char* prev = getenv("RAY_HEAP_SWAP");
+        char saved[512] = {0};
+        bool had = prev != NULL;
+        if (had) snprintf(saved, sizeof saved, "%s", prev);
+        setenv("RAY_HEAP_SWAP", "/nonexistent/rf_test_stream_spill", 1);
+        static const char* const nofile[] = {
+            "{from: (select {from: G k: k i: i u: u}) by: k di: (count (distinct i)) du: (count (distinct u)) asc: k}",
+        };
+        static const bool no[] = { false };
+        res = stream_cases(nofile, no, 1);
+        if (had) setenv("RAY_HEAP_SWAP", saved, 1);
+        else unsetenv("RAY_HEAP_SWAP");
+        if (res.status != TEST_PASS) return res;
+    }
+#endif
     PASS();
+}
+
+static void stream_spill_teardown(void) {
+    ray_pool_test_cancel_at(0, false);
+    ray_clear_interrupt();
+    stream_teardown();
 }
 
 const test_entry_t select_merge_entries[] = {
@@ -446,5 +607,6 @@ const test_entry_t select_merge_entries[] = {
     {"select_merge/scopes", test_select_merge_scopes, setup, teardown},
     {"select_merge/review", test_select_merge_review, setup, teardown},
     {"select_merge/stream_group", test_select_stream_group, setup, stream_teardown},
+    {"select_merge/stream_spill", test_select_stream_spill, setup, stream_spill_teardown},
     {NULL, NULL, NULL, NULL},
 };
