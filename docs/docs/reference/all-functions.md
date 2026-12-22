@@ -312,7 +312,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.graph.random-walk` | Uniform random walk from a seed node |
 | `.graph.shortest-path` | BFS shortest path between two nodes |
 | `.graph.topsort` | Topological sort (Kahn) |
-| `.graph.var-expand` | BFS variable-depth expansion with optional path tracking |
+| `.graph.var-expand` | BFS variable-depth expansion; one (start, end, depth) row per node reached |
 | `.idx.info` | Dict describing the attached index, or a table column's format |
 | `.ipc.arrived` | When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known |
 | `.ipc.auto_journal_eval` | `true` while evaluating inside an auto-journaled IPC request (the request itself is the journal entry and `.log.write` refuses), `false` otherwise |
@@ -416,7 +416,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `return` | Early return from the enclosing lambda; with no argument it returns null |
 | `rule` | Define a Datalog rule (head + body clauses) |
 | `scan` | Running fold (all intermediate results) |
-| `scan-eav` | Query EAV by attribute, returns (e, v) table |
+| `scan-eav` | Query EAV by attribute, returns (e, v) table; with an entity before the attribute, returns that entity's value |
 | `scan-left` | Left-to-right running fold |
 | `scan-right` | Right-to-left running fold (returns a list) |
 | `select` | Query table with optional filter, projection, grouping, and aggregation |
@@ -1253,7 +1253,7 @@ Built-in Entity-Attribute-Value store. The EAV table has three columns: `e` (ent
 | `datoms` | variadic | — | Create an empty EAV table | `(datoms)` |
 | `assert-fact` | variadic | — | Append a triple (e, a, v) to the EAV table | `(assert-fact db 1 'name 100)` |
 | `retract-fact` | variadic | — | Remove a triple from the EAV table | `(retract-fact db 1 'name 100)` |
-| `scan-eav` | variadic | — | Query EAV by attribute, returns (e, v) table | `(scan-eav db 'name)` |
+| `scan-eav` | variadic | — | Query EAV by attribute, returns (e, v) table; with an entity before the attribute, returns that entity's value | `(scan-eav db 'name)` |
 | `pull` | variadic | — | Entity-centric retrieval — returns all attributes as dict | `(pull db 1)` → `{name:100 age:30}` |
 
 ```lisp
