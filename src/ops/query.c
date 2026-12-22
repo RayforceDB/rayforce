@@ -44177,7 +44177,9 @@ static ray_t* select_sort_take_pushdown(ray_t* dict, int depth, bool* plain) {
  * the sort names), so the groups' order is the sort's and not a strategy's;
  * no outer where: or nearest:.  The chunk is sized from the room under the
  * memory watermark; only a source whose inner result would take more than
- * a quarter of that room streams.  Any chunk the sink cannot take (a type
+ * a quarter of that room streams.  The sink keeps within half the room,
+ * spilling its count distincts' sets to a file past it, so the size of the
+ * state never sends a query back.  Any chunk the sink cannot take (a type
  * that changed between chunks, a SYM column of another id space, too many
  * groups), an inner error, or no rows at all: the query runs as written. */
 
@@ -44622,14 +44624,10 @@ static ray_t* select_stream_group(ray_t* dict) {
         if (nrows - chunk < SG_TAIL_MIN) return NULL;
     }
 
-    /* the sink within half the room: its count distincts' buffers share it,
-     * and its whole holding is checked after each chunk */
-    int ncd = 0;
-    for (int i = 0; i < nout; i++) ncd += ops[i] == RAY_STREAM_CD;
+    /* the sink within half the room (its count distincts spill past it) */
     int64_t sink_room = ray_stream_test_sink_room_get() > 0 ? ray_stream_test_sink_room_get() : room / 2;
     int64_t max_groups = ray_stream_test_max_groups_get() > 0 ? ray_stream_test_max_groups_get() : SG_MAX_GROUPS;
-    ray_stream_sink_t* sink = ray_stream_sink_open(nk, key_in, nout, ops, agg_in, max_groups,
-                                                   sink_room / (ncd > 0 ? ncd : 1));
+    ray_stream_sink_t* sink = ray_stream_sink_open(nk, key_in, nout, ops, agg_in, max_groups, sink_room);
     if (!sink) return NULL;
     /* a run that gives up leaves no trace of the errors it dropped: the
      * thread's last error and the VM's trace and pending raise go back */
@@ -44676,14 +44674,9 @@ static ray_t* select_stream_group(ray_t* dict) {
                 else { ray_error_free(err); decline = true; }
             } else if (rc == 0) decline = true;
             else {
-                /* many groups from the first rows, or a sink heading past
-                 * its room (from a quarter of the rows on, at the rate so
-                 * far): run as written now rather than after the pass */
-                int64_t bytes = ray_stream_sink_bytes(sink);
+                /* many groups from the first rows: run as written now
+                 * rather than after the pass */
                 if (!pushed && ray_stream_sink_groups(sink) > SG_FIRST_GROUPS) decline = true;
-                if (bytes > sink_room) decline = true;
-                if (hi >= nrows / 4 && (double)bytes * ((double)nrows / (double)hi) > (double)sink_room)
-                    decline = true;
                 pushed = true;
             }
         }
