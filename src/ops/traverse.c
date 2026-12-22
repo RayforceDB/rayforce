@@ -1030,8 +1030,9 @@ ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
     int64_t* fwd_tgt = (int64_t*)ray_data(rel->fwd.targets);
     int64_t* fwd_row = (int64_t*)ray_data(rel->fwd.rowmap);
 
+    uint32_t tick = 0;   /* the poll's counter: pops and edges (ray_interrupted_item) */
     while (heap_size > 0) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
+        if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
         dijk_entry_t top = dijk_heap_pop(heap, &heap_size);
         int64_t u = top.node;
         if (visited[u]) continue;
@@ -1045,6 +1046,7 @@ ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
         if (depth[u] >= max_depth) continue;
 
         for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++) {
+            if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
             int64_t v = fwd_tgt[j];
             int64_t edge_row = fwd_row[j];
             double w = weights[edge_row];
@@ -1480,14 +1482,16 @@ ray_t* exec_topsort(ray_graph_t* g, ray_op_t* op) {
 
     /* BFS — decrement in-degrees, enqueue new zeros */
     int64_t count = 0;
+    uint32_t tick = 0;   /* the poll's counter: nodes and edges (ray_interrupted_item) */
     while (head < tail) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
+        if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
         int64_t v = queue[head++];
         order[v] = count++;
 
         int64_t start = fwd_off[v];
         int64_t end   = fwd_off[v + 1];
         for (int64_t j = start; j < end; j++) {
+            if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
             int64_t u = fwd_tgt[j];
             if (--in_deg[u] == 0) queue[tail++] = u;
         }
@@ -1579,13 +1583,17 @@ ray_t* exec_cluster_coeff(ray_graph_t* g, ray_op_t* op) {
     int64_t* ndata = (int64_t*)ray_data(node_vec);
     double*  ldata = (double*)ray_data(lcc_vec);
 
+    /* the poll's counter: nodes, their edges and their neighbours' edges
+     * (ray_interrupted_item); a node with many neighbours is long alone */
+    uint32_t tick = 0;
     for (int64_t v = 0; v < n; v++) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); ray_release(node_vec); ray_release(lcc_vec); return ray_error("cancel", NULL); }
+        if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); ray_release(node_vec); ray_release(lcc_vec); return ray_error("cancel", NULL); }
         ndata[v] = v;
 
         /* Merge forward and reverse neighbors into deduplicated list */
         int64_t deg = 0;
         for (int64_t j = fwd_off[v]; j < fwd_off[v + 1]; j++) {
+            if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); ray_release(node_vec); ray_release(lcc_vec); return ray_error("cancel", NULL); }
             int64_t u = fwd_tgt[j];
             if (u >= 0 && u < n && !in_nbr[u]) {
                 in_nbr[u] = 1;
@@ -1593,6 +1601,7 @@ ray_t* exec_cluster_coeff(ray_graph_t* g, ray_op_t* op) {
             }
         }
         for (int64_t j = rev_off[v]; j < rev_off[v + 1]; j++) {
+            if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); ray_release(node_vec); ray_release(lcc_vec); return ray_error("cancel", NULL); }
             int64_t u = rev_tgt[j];
             if (u >= 0 && u < n && !in_nbr[u]) {
                 in_nbr[u] = 1;
@@ -1609,6 +1618,7 @@ ray_t* exec_cluster_coeff(ray_graph_t* g, ray_op_t* op) {
                 int64_t u = nbrs[i];
                 /* Check fwd edges of u against neighbor set */
                 for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++) {
+                    if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); ray_release(node_vec); ray_release(lcc_vec); return ray_error("cancel", NULL); }
                     if (in_nbr[fwd_tgt[j]]) triangles++;
                 }
             }
@@ -2013,9 +2023,11 @@ ray_t* exec_mst(ray_graph_t* g, ray_op_t* op) {
 
     /* Fill edge array from forward CSR */
     int64_t ei = 0;
+    uint32_t tick = 0;   /* the poll's counter: nodes and edges (ray_interrupted_item) */
     for (int64_t u = 0; u < n; u++) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
+        if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
         for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++) {
+            if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
             edges_arr[ei].src = u;
             edges_arr[ei].dst = fwd_tgt[j];
             edges_arr[ei].w   = weights[fwd_row[j]];
@@ -2206,9 +2218,10 @@ ray_t* exec_dfs(ray_graph_t* g, ray_op_t* op, ray_t* src_val) {
     sp++;
 
     int64_t count = 0;
+    uint32_t tick = 0;   /* the poll's counter: pops and pushes (ray_interrupted_item) */
 
     while (sp > 0) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
+        if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
         sp--;
         int64_t v = stack_node[sp];
         int64_t d = stack_depth[sp];
@@ -2227,6 +2240,7 @@ ray_t* exec_dfs(ray_graph_t* g, ray_op_t* op, ray_t* src_val) {
             int64_t start = fwd_off[v];
             int64_t end   = fwd_off[v + 1];
             for (int64_t j = end - 1; j >= start; j--) {
+                if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
                 int64_t u = fwd_tgt[j];
                 if (!visited[u]) {
                     stack_node[sp]   = u;
@@ -2345,8 +2359,9 @@ ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
     int64_t* fwd_tgt = (int64_t*)ray_data(rel->fwd.targets);
     int64_t* fwd_row = (int64_t*)ray_data(rel->fwd.rowmap);
 
+    uint32_t tick = 0;   /* the poll's counter: pops and edges (ray_interrupted_item) */
     while (heap_size > 0) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
+        if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
         dijk_entry_t top = dijk_heap_pop(heap, &heap_size);
         int64_t u = top.node;
         if (visited[u]) continue;
@@ -2358,6 +2373,7 @@ ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
         if (depth_a[u] >= max_depth) continue;
 
         for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++) {
+            if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
             int64_t v = fwd_tgt[j];
             int64_t edge_row = fwd_row[j];
             double w = weights_arr[edge_row];

@@ -111,6 +111,7 @@ typedef struct lftj_enum_ctx {
     ray_t*           buf_hdrs[LFTJ_MAX_VARS]; /* scratch headers for realloc */
     bool            oom;         /* set on allocation failure */
     bool            cancelled;   /* set when enumeration is interrupted (Ctrl-C) */
+    uint32_t        tick;        /* the poll's counter (ray_interrupted_item) */
 } lftj_enum_ctx_t;
 
 /* Build binding plan from relationship array.

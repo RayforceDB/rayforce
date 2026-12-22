@@ -251,8 +251,9 @@ static _Atomic int64_t      g_qt_elapsed_ns   = 0;
  * every few nanoseconds: they read the clock at every QT_SPARSE-th visit
  * only (the #2505 benchmark: about 0.3 ns a call, against about 11 ns for
  * a read at each).  Row-block and worker checkpoints (ray_interrupted)
- * read it at each visit; per-item polls (ray_interrupted_item: a pmap
- * element, a leapfrog match) at every PEER_RD_TICKS-th. */
+ * read it at each visit; a loop over cheap units (ray_interrupted_item,
+ * ops/ops.h: a graph node, an edge, a pmap element) asks at every
+ * RAY_ITEM_POLL-th unit only. */
 #define QT_SPARSE 64u
 static _Thread_local uint32_t t_qt_skip;
 
@@ -298,12 +299,21 @@ static bool query_time_due(unsigned w, bool sparse) {
 #define PEER_POLL_NS (10 * 1000 * 1000)
 static _Thread_local int64_t  t_peer_next_ns;
 static _Thread_local uint32_t t_peer_skip;
+#ifdef DEBUG
+static _Atomic(uint64_t) g_peer_clock_reads;
+uint64_t ray_test_peer_clock_reads(void) {
+    return atomic_load_explicit(&g_peer_clock_reads, memory_order_relaxed);
+}
+#endif
 
 static bool peer_gone_due(unsigned w, bool sparse) {
     if (!(w & CANCEL_PEER) ||
         atomic_load_explicit(&g_cancel_req_thread, memory_order_acquire) != CANCEL_SELF())
         return false;
     if (sparse && (t_peer_skip++ % QT_SPARSE) != 0) return false;
+#ifdef DEBUG
+    atomic_fetch_add_explicit(&g_peer_clock_reads, 1, memory_order_relaxed);
+#endif
     int64_t now = ray_time_now_ns();
     if (now < t_peer_next_ns) return false;
     t_peer_next_ns = now + PEER_POLL_NS;
@@ -395,18 +405,6 @@ void ray_clear_interrupt(void) {
 bool ray_interrupted(void) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
     return w && cancel_applies(w);
-}
-/* ray_interrupted for a caller that polls per item (a leapfrog match, a
- * pmap element) rather than per block: a watched client or an armed
- * deadline alone, which only make the look read the clock, is looked at
- * from every PEER_RD_TICKS-th call only. */
-#define PEER_RD_TICKS 64u
-static _Thread_local uint32_t t_peer_rd;
-bool ray_interrupted_item(void) {
-    unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
-    if (!w) return false;
-    if (!(w & ~CANCEL_WATCH) && (++t_peer_rd % PEER_RD_TICKS) != 0) return false;
-    return cancel_applies(w);
 }
 #ifdef DEBUG
 /* The block poll of serial row loops (ops/internal.h) with its test seam:

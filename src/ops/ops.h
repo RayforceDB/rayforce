@@ -132,9 +132,23 @@ bool     ray_query_time_expired(void);
  * hung up, for a wait no checkpoint bounds. */
 void     ray_cancel_peer_unwatch(void);
 bool     ray_cancel_peer_gone(void);
-/* ray_interrupted for a per-item poll: a watched client or an armed
- * deadline alone is looked at from every 64th call only. */
-bool     ray_interrupted_item(void);
+/* The poll of a loop over cheap units of work (a graph node popped, an
+ * edge followed, a pmap element, a leapfrog match): `tick` is the loop's
+ * own counter, 0 before its first unit.  The first unit and every
+ * RAY_ITEM_POLL-th after it ask ray_interrupted(); the others cost an
+ * increment.  ray_interrupted() reads the clock while a deadline is armed
+ * or a sync request's client is watched (every sync request), so a poll
+ * per unit would read it per unit.  A cancel, a passed deadline or a
+ * client gone is seen within RAY_ITEM_POLL units: a unit that holds a loop
+ * of its own (a node's edges) counts that loop's steps on the same tick. */
+#define RAY_ITEM_POLL 64u
+static inline bool ray_interrupted_item(uint32_t* tick) {
+    return (*tick)++ % RAY_ITEM_POLL == 0 && ray_interrupted();
+}
+#ifdef DEBUG
+/* Test seam: the clock reads made so far to look at watched clients. */
+uint64_t ray_test_peer_clock_reads(void);
+#endif
 /* The calling thread is one of the pool's workers (src/core/pool.c). */
 bool     ray_pool_on_worker(void);
 /* Pool windows that woke a worker while counting was armed (a counter),
