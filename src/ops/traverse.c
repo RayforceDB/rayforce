@@ -1541,6 +1541,8 @@ ray_t* exec_topsort(ray_graph_t* g, ray_op_t* op) {
  * exec_cluster_coeff: clustering coefficient via triangle counting. O(n*d^2).
  * For each node v, count triangles among undirected neighbors using bitset.
  * -------------------------------------------------------------------------- */
+/* the edges a neighbour's check runs between two ticks of its poll */
+#define LCC_EDGE_BLOCK 1024
 ray_t* exec_cluster_coeff(ray_graph_t* g, ray_op_t* op) {
     ray_op_ext_t* ext = find_ext(g, op->id);
     if (!ext) return ray_error("nyi", "clustering coefficient: the plan node has no graph extension");
@@ -1583,8 +1585,9 @@ ray_t* exec_cluster_coeff(ray_graph_t* g, ray_op_t* op) {
     int64_t* ndata = (int64_t*)ray_data(node_vec);
     double*  ldata = (double*)ray_data(lcc_vec);
 
-    /* the poll's counter: nodes, their edges and their neighbours' edges
-     * (ray_interrupted_item); a node with many neighbours is long alone */
+    /* the poll's counter: nodes, their edges, and blocks of their
+     * neighbours' edges (ray_interrupted_item); a node with many neighbours
+     * is long alone */
     uint32_t tick = 0;
     for (int64_t v = 0; v < n; v++) {
         if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); ray_release(node_vec); ray_release(lcc_vec); return ray_error("cancel", NULL); }
@@ -1616,10 +1619,14 @@ ray_t* exec_cluster_coeff(ray_graph_t* g, ray_op_t* op) {
             int64_t triangles = 0;
             for (int64_t i = 0; i < deg; i++) {
                 int64_t u = nbrs[i];
-                /* Check fwd edges of u against neighbor set */
-                for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++) {
+                /* Check fwd edges of u against neighbor set, a block of
+                 * LCC_EDGE_BLOCK at a time: one tick a block, so the
+                 * count itself runs without a poll per edge */
+                for (int64_t j = fwd_off[u], je = fwd_off[u + 1]; j < je; ) {
                     if (ray_interrupted_item(&tick)) { ray_scratch_arena_reset(&arena); ray_release(node_vec); ray_release(lcc_vec); return ray_error("cancel", NULL); }
-                    if (in_nbr[fwd_tgt[j]]) triangles++;
+                    int64_t jb = je - j > LCC_EDGE_BLOCK ? j + LCC_EDGE_BLOCK : je;
+                    for (; j < jb; j++)
+                        if (in_nbr[fwd_tgt[j]]) triangles++;
                 }
             }
             ldata[v] = (double)triangles / ((double)deg * (double)(deg - 1));

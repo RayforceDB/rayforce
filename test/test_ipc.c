@@ -6893,11 +6893,12 @@ static test_result_t test_ipc_cancel_scoped_client_ctrl_c(void) {
  *     in a query (tree-walked) recursing, `times` over a builtin call, a
  *     compiled lambda's `while` over builtin calls (its backward jump), and
  *     two compiled lambdas calling each other;
- *   - GRAPH: a graph operation (clustering coefficients over a 1500-node
- *     clique: 3.4 billion steps, seconds in any build) whose own per-node
- *     and per-edge polls are the only ones it makes: the next client is
- *     answered well before it could have ended, and what the request
- *     would do after it is not done. */
+ *   - GRAPH: a graph operation (clustering coefficients over a 1200-node
+ *     clique, 1.7 billion steps) whose own polls are the only ones it
+ *     makes while it runs: timed whole first, then hung up on, the next
+ *     client is answered in under half that time, and what the request
+ *     would do after it is not done.  (The mark alone would not show it:
+ *     a checkpoint after the operation also sees the hang-up.) */
 #if !defined(RAY_OS_WINDOWS)
 enum { HANGUP_LOOP, HANGUP_POOL, HANGUP_ASYNC, HANGUP_STAYS, HANGUP_JOURNAL,
        HANGUP_SELF, HANGUP_QLAMBDA, HANGUP_TIMES, HANGUP_CLOOP, HANGUP_CCALL,
@@ -6954,11 +6955,19 @@ static test_result_t hangup_run(int mode) {
     /* the request's mark, cleared first: it is set when it ran whole */
     if (up && marked)
         up = hangup_send(b, mode == HANGUP_GRAPH
-                         ? "(do (set hangupasync 0) (set hangupn 1500)"
+                         ? "(do (set hangupasync 0) (set hangupn 1200)"
                            " (set hanguph (.graph.build (table [src dst] (list (div (til (* hangupn hangupn)) hangupn)"
                            " (% (til (* hangupn hangupn)) hangupn))) 'src 'dst)) 0)"
                          : "(set hangupasync 0)", true) &&
              strcmp(wire_reply_code(b, 30000, code, sizeof code, &val), "value") == 0;
+    /* the operation's whole run, timed on this machine and build */
+    int64_t whole = -1;
+    if (up && mode == HANGUP_GRAPH) {
+        int64_t w0 = ray_time_now_ms();
+        up = hangup_send(b, "(count (.graph.cluster hanguph))", true) &&
+             strcmp(wire_reply_code(b, 120000, code, sizeof code, &val), "value") == 0 && val == 1200;
+        whole = ray_time_now_ms() - w0;
+    }
     long long bound = (long long)ray_time_now_ms() +
                       (mode == HANGUP_LOOP || mode == HANGUP_POOL || mode == HANGUP_SELF ||
                        mode == HANGUP_QLAMBDA || mode == HANGUP_CLOOP || mode == HANGUP_CCALL ||
@@ -7085,9 +7094,10 @@ static test_result_t hangup_run(int mode) {
                         code, (long long)val);
         break;
     case HANGUP_GRAPH:
-        TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 0 && took < 1500,
+        TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 0 && took < whole / 2,
                         "a graph operation stops at its own polls once its client hangs up:"
-                        " got %s %lld after %lld ms", code, (long long)val, (long long)took);
+                        " got %s %lld after %lld ms, the whole run %lld ms",
+                        code, (long long)val, (long long)took, (long long)whole);
         break;
     default:
         TEST_ASSERT_FMT(strcmp(code, "value") == 0 && val == 79800,
