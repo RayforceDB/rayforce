@@ -47,19 +47,25 @@
 typedef struct ray_stream_sink_s ray_stream_sink_t;
 
 /* Keys key_names[0, nk) and aggregates ops[i] of the columns in_names[i];
- * at most max_groups groups (a push past them declines); `budget`: the
- * bytes each count distinct may plan its buffers for.  NULL when memory
- * ran out. */
+ * at most max_groups groups (a push past them declines); `room`: the bytes
+ * the sink may hold.  Its count distincts' sets take what the groups and
+ * the other aggregates leave of it, and past that write partitions to a
+ * spill file (ray_cd_stream_*), so the sink holds no more however many
+ * pairs the rows bring.  NULL when memory ran out. */
 ray_stream_sink_t* ray_stream_sink_open(int nk, const int64_t* key_names, int na, const uint16_t* ops,
-                                        const int64_t* in_names, int64_t max_groups, int64_t budget);
+                                        const int64_t* in_names, int64_t max_groups, int64_t room);
 /* Add the rows of `tbl`.  1 when added; 0 when the sink cannot take them
  * (a type or SYM id space that changed from an earlier push, a type an
  * aggregate does not read, too many groups): the caller drops the sink
- * and answers another way; -1 with *err an owned error (oom, cancel). */
+ * and answers another way; -1 with *err an owned error (oom, cancel, io:
+ * no spill file). */
 int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err);
-/* Groups so far; bytes the sink holds (map, states, count distinct sets). */
+/* Groups so far; bytes the sink holds (map, states, count distinct sets);
+ * of them, those that cannot spill (all but the count distincts' sets: the
+ * map, the states, the keys' strings, a count distinct's own strings). */
 int64_t ray_stream_sink_groups(const ray_stream_sink_t* s);
 int64_t ray_stream_sink_bytes(const ray_stream_sink_t* s);
+int64_t ray_stream_sink_fixed_bytes(const ray_stream_sink_t* s);
 /* The groups as a table: the key columns named out_names[0, nk), then one
  * column for each aggregate named out_names[nk + i], a row a group in the
  * order the groups were first seen.  An owned table or error. */
@@ -76,8 +82,8 @@ int64_t ray_stream_test_chunk_rows_get(void);
  * written (0: the default). */
 void ray_stream_test_max_groups(int64_t groups);
 int64_t ray_stream_test_max_groups_get(void);
-/* Test hook: the bytes the sink of a streamed select may hold before the
- * select runs as written (0: half the room under the watermark). */
+/* Test hook: the bytes the sink of a streamed select may hold before its
+ * count distincts spill (0: half the room under the watermark). */
 void ray_stream_test_sink_room(int64_t bytes);
 int64_t ray_stream_test_sink_room_get(void);
 /* Test hook: the selects that streamed so far (counted at success). */

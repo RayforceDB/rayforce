@@ -31,7 +31,8 @@
  * the local ids into group ids.  The aggregates then update per-worker
  * state slabs over the rows (agg_vtable_t.update_batch), merged into the
  * sink's states; a count distinct adds the (group, value) pairs to its
- * resumable sets. */
+ * resumable sets, within the room the rest of the sink leaves it (past it
+ * the sets spill partitions to a file: cdfuse.c). */
 
 #include <stdatomic.h>
 #include <string.h>
@@ -110,7 +111,8 @@ struct ray_stream_sink_s {
     uint64_t* kh;              /* [cap_g] each group's tuple hash */
     uint32_t* slot;            /* [mcap] group + 1 */
     uint64_t  mcap;
-    int64_t   G, cap_g, max_groups, budget;
+    int64_t   G, cap_g, max_groups, room;
+    int       ncd;
 };
 
 static inline uint64_t ss_mix(uint64_t h) {
@@ -265,16 +267,20 @@ static ray_t* ss_cd_translate(ss_agg_t* a, ray_t* col, int* rc) {
 }
 
 ray_stream_sink_t* ray_stream_sink_open(int nk, const int64_t* key_names, int na, const uint16_t* ops,
-                                        const int64_t* in_names, int64_t max_groups, int64_t budget) {
+                                        const int64_t* in_names, int64_t max_groups, int64_t room) {
     if (nk < 1 || nk > RAY_STREAM_MAX_KEYS || na < 0 || na > RAY_STREAM_MAX_AGGS) return NULL;
     ray_stream_sink_t* s = (ray_stream_sink_t*)ray_calloc_raw(sizeof(*s));
     if (!s) return NULL;
     s->nk = nk;
     s->na = na;
     for (int j = 0; j < nk; j++) s->keys[j].name = key_names[j];
-    for (int i = 0; i < na; i++) { s->aggs[i].op = ops[i]; s->aggs[i].name = in_names[i]; }
+    for (int i = 0; i < na; i++) {
+        s->aggs[i].op = ops[i];
+        s->aggs[i].name = in_names[i];
+        s->ncd += ops[i] == RAY_STREAM_CD;
+    }
     s->max_groups = max_groups;
-    s->budget = budget;
+    s->room = room;
     s->mcap = 64;
     s->slot = (uint32_t*)ray_calloc_raw(s->mcap * sizeof(uint32_t));
     if (!s->slot) { ray_stream_sink_free(s); return NULL; }
@@ -311,6 +317,12 @@ int64_t ray_stream_sink_bytes(const ray_stream_sink_t* s) {
         if (a->cd) b += ray_cd_stream_bytes(a->cd);
         b += (int64_t)a->extra.bcap + a->extra.cap * 20 + (int64_t)a->extra.mcap * 4;
     }
+    return b;
+}
+
+int64_t ray_stream_sink_fixed_bytes(const ray_stream_sink_t* s) {
+    int64_t b = ray_stream_sink_bytes(s);
+    for (int i = 0; i < s->na; i++) if (s->aggs[i].cd) b -= ray_cd_stream_bytes(s->aggs[i].cd);
     return b;
 }
 
@@ -616,7 +628,7 @@ int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err) {
         if (!a->type) {
             if (a->op == RAY_STREAM_CD) {
                 if (!ss_key_type_ok(col->type)) goto out;
-                a->cd = ray_cd_stream_open(col->type, s->budget);
+                a->cd = ray_cd_stream_open(col->type, s->room / s->ncd);
                 if (!a->cd) { *err = ray_error("oom", NULL); rc = -1; goto out; }
             } else {
                 /* floats: the merge order would change the sums; min/max
@@ -725,6 +737,8 @@ int ray_stream_sink_push(ray_stream_sink_t* s, ray_t* tbl, ray_t** err) {
     for (int i = 0; i < na; i++) {
         ss_agg_t* a = &s->aggs[i];
         if (a->op != RAY_STREAM_CD) continue;
+        /* the room the rest of the sink leaves it, the other sets included */
+        ray_cd_stream_set_room(a->cd, s->room - (ray_stream_sink_bytes(s) - ray_cd_stream_bytes(a->cd)));
         ray_t* e = ray_cd_stream_push(a->cd, c.gid64, s->G, cdv[i]);
         if (e) { *err = e; rc = -1; goto done; }
     }
@@ -809,6 +823,7 @@ ray_t* ray_stream_sink_finish(ray_stream_sink_t* s, const int64_t* out_names) {
         ss_agg_t* a = &s->aggs[i];
         ray_t* v;
         if (a->op == RAY_STREAM_CD) {
+            ray_cd_stream_set_room(a->cd, s->room - (ray_stream_sink_bytes(s) - ray_cd_stream_bytes(a->cd)));
             v = ray_cd_stream_finish(a->cd, G);
         } else {
             v = ray_vec_new(a->vt->out_type, G);
