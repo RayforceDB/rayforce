@@ -702,6 +702,43 @@ effect is refused so: one whose text or helpers write (an `insert`, a
 run, and a helper's body read past the depth keeps its per-row call
 ([#2858](https://github.com/RayforceDB/rayforce/issues/2858)).
 
+An `if` whose condition holds such a verb below its head, `(if (> (reverse
+n) 1) a b)`, reads the condition once over the whole column (the rows
+`where:` keeps, each group's rows under `by:`), as the direct call does, and
+chooses per element of that value. An effect in one of its arms runs once,
+not once per row, and only when a row the query keeps takes the arm. An arm
+no kept row takes is not run, its effect included, and over no rows neither
+arm is: the column is then typed by an arm without an effect. With `T` a
+table with `n` `[1 2 3]` and `k` `[1 1 2]`, `(update {r: (+ n (if (> (reverse
+n) 1) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: T})` gives `[2 3
+3]` and adds 1 to `c` and to `d`, as `select` and the direct call do, where
+it read the `if` row by row and gave `[1 3 4]`. With `(> (reverse n) 0)` no
+row takes the else arm, so `d` is unchanged, where the `select` ran it once.
+Under `by: k` each group that takes an arm runs it once: `[11 2 13]` with the
+arms giving `10` and `0`, `c` up 2 and `d` up 1. An `update` under `where:`
+reads the verb over the whole table, as without the effect, and runs only
+an arm a row it keeps takes. An `if` inside such an arm chooses among the
+rows that take that arm, whether its own condition reads each row's cell or
+the whole column, and runs its arm once when one of them takes it: `(if (>
+(reverse n) 1) (if (> n 1) (do (set c (+ c 1)) 1) 0) 5)` gives `[0 1 5]` and
+adds 1 to `c` in both verbs, where the `update` gave `[5 1 1]` and added 2.
+With `(> n 2)` as the inner condition only the third row would take the
+inner arm, and the outer `if` sends that row to its else arm, so `c` is
+unchanged. Under a call that moves or combines rows the inner `if` is read
+for all rows, since a row that takes the arm may show another row's value:
+`(if (> (reverse n) 1) (reverse (if (> n 2) (do (set c (+ c 1)) 1) 0)) 5)`
+gives `[1 0 5]` and adds 1 to `c`. An effect in the inner condition keeps the
+reading it had. A call that raises `length` over such an `if` has run its
+effect once. Over an empty table, or a `where:` that keeps no row, neither
+arm runs, also when the condition is one value, `(> (reverse V) 1)` with `V`
+`[3]`, and
+`(update {r: (if (> (reverse n) 1) (do (set c 1) (* f 3.0)) (+ f 1.0)) from:
+E})` is an empty `F64` column. When every arm has an effect and no row takes
+either, nothing gives the value a type: it is a null `I64`, written to no row.
+The direct call evaluates both arms over a vector condition, so outside a
+query their effects happen whatever the condition holds
+([control flow](../language/control-flow.md)).
+
 A lookup of the rows counts as such a verb. In the body, an `in` or a
 `not-in` whose needle and set both hold the rows the helper is given
 (through `let`s and calls, as above) or a source column it reads by name,
@@ -1888,7 +1925,9 @@ the whole column too, as the direct call reads both arms over a vector
 condition: over a `SYM` column `s`, `(update {r: (if (> v 100) (sums s) 0)
 from: t})` raises `type`, as the `select` and the direct call do, where it
 gave `[0 0 0 0 0]`; an arm a literal condition never takes, `(if false
-(sums s) 0)`, is not read.
+(sums s) 0)`, is not read. An arm with an effect is not read so: no row
+takes it, so it is not run, `(if (> v 100) (do (set c 1) (sums s)) 0)` leaving
+`c` unchanged.
 Not yet covered
 ([#2153](https://github.com/RayforceDB/rayforce/issues/2153)): in an
 `update` under `where:`, a helper or a lambda written in place whose body
