@@ -51,6 +51,7 @@ typedef struct _stat hist_stat_t;
 #else
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #define hist_open(p, f, m)  open((p), (f), (m))
@@ -426,9 +427,35 @@ void ray_term_destroy(ray_term_t* term) {
 }
 
 int64_t ray_term_getc(ray_term_t* term) {
-    /* Simple blocking read — only called when poll confirms data ready,
-     * or in fallback mode where VMIN=1 provides blocking behavior. */
+    /* A blocking read of one byte, which a SIGINT ends with -2.  A signal
+     * fails a read() with EINTR only if it lands while that read is
+     * blocked: one handled earlier (after the prompt was written but before
+     * the read began) or in another thread leaves the read waiting, and a
+     * cooked tty has discarded what was queued when it sent the signal.  So
+     * the wait is on stdin and SIGINT's pipe together, after a look at the
+     * flag: the handler sets the flag before it writes the pipe, so a
+     * signal before the look is seen by it and one after it wakes the wait
+     * (#3108).  A byte of the pipe whose signal an evaluation answered (it
+     * clears the flag) is drained and the wait goes on. */
+    int sfd = ray_term_sigint_fd();
     for (;;) {
+        if (g_interrupted) {
+            ray_term_sigint_drain();
+            return -2;
+        }
+        if (sfd >= 0 && sfd < FD_SETSIZE) {
+            fd_set rd;
+            FD_ZERO(&rd);
+            FD_SET(STDIN_FILENO, &rd);
+            FD_SET(sfd, &rd);
+            int n = select((sfd > STDIN_FILENO ? sfd : STDIN_FILENO) + 1, &rd, NULL, NULL, NULL);
+            if (n < 0 && errno == EINTR) continue;
+            if (n > 0 && FD_ISSET(sfd, &rd)) {
+                ray_term_sigint_drain();
+                continue;
+            }
+            /* stdin is ready, or select failed: the read reports it */
+        }
         int64_t sz = (int64_t)read(STDIN_FILENO, term->input, 1);
         if (sz > 0) return sz;
         if (sz < 0 && errno == EINTR) {

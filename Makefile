@@ -140,6 +140,20 @@ else ifeq ($(UNAME_S),Linux)
   RELEASE_LDFLAGS = -Wl,--gc-sections -Wl,--as-needed
   SHARED_LIB      = lib$(TARGET).so
   SHARED_LDFLAGS  = -shared -Wl,-soname,$(SHARED_LIB) -Wl,--as-needed
+  # Clang sanitizer links: UBSan's overflow check on a 128-bit multiply
+  # calls __muloti4, which lives in compiler-rt's builtins archive, but
+  # Linux clang links libgcc by default, and libgcc has no __muloti4 on
+  # some targets (aarch64).  When $(1) is clang (a wrapper such as
+  # `ccache clang` included) and the archive is installed (Debian:
+  # libclang-rt-<N>-dev), name it on the link line after everything else,
+  # so only the members still missing are taken from it and libgcc stays
+  # the runtime library.  gcc, or a clang without the archive, gets nothing.
+  san_rt_builtins = $(shell case "`$(1) --version 2>/dev/null`" in (*clang*) \
+    f=`$(1) --rtlib=compiler-rt -print-libgcc-file-name 2>/dev/null` && \
+    [ -f "$$f" ] && echo " $$f";; esac)
+  # Probed once per make run, and only when a sanitizer link expands it.
+  SAN_RT_BUILTINS = $(eval SAN_RT_BUILTINS := $$(call san_rt_builtins,$$(CC)))$(SAN_RT_BUILTINS)
+  FUZZ_RT_BUILTINS = $(eval FUZZ_RT_BUILTINS := $$(call san_rt_builtins,$$(CLANGXX)))$(FUZZ_RT_BUILTINS)
   # The remote-memory transport (src/core/rdma.c) needs the verbs headers
   # to build; without them it compiles to "never available" and every
   # connection stays on TCP or shared memory.  VERBS_INC points at an
@@ -159,7 +173,7 @@ else
   SHARED_LDFLAGS  = -dynamiclib -install_name @rpath/$(SHARED_LIB)
 endif
 
-DEBUG_LDFLAGS   = -fsanitize=address,undefined
+DEBUG_LDFLAGS   = -fsanitize=address,undefined$(SAN_RT_BUILTINS)
 
 # Extra build flavours.  Each non-debug flavour gets its OWN object suffix
 # because mixing optimized, address-sanitized, thread-sanitized, or hardened
@@ -604,7 +618,7 @@ build_fuzz/fuzz_%: fuzz/fuzz_%.c $(FUZZ_LIB_OBJ)
 	$(CLANG) -c $(FUZZ_CFLAGS) -fsanitize=fuzzer $(DEFS) $(INCLUDES) -Ifuzz \
 	  -o build_fuzz/$*.o $<
 	$(CLANGXX) -fsanitize=fuzzer,address,undefined $(FUZZ_LDEXTRA) \
-	  -o $@ build_fuzz/$*.o $(FUZZ_LIB_OBJ) $(LIBS)
+	  -o $@ build_fuzz/$*.o $(FUZZ_LIB_OBJ) $(LIBS)$(FUZZ_RT_BUILTINS)
 
 # Reuse instrumented objects across fuzz targets and linker retries.
 .SECONDARY: $(FUZZ_LIB_OBJ)

@@ -7124,6 +7124,139 @@ static test_result_t test_len_key_rowwise(void) {
     PASS();
 }
 
+/* A group of most of the rows is counted over the whole pool, the others
+ * one task per group: over 1.5 M rows in 5001 groups, group 0 holds 1 M
+ * rows, more than twice a worker's share at 4 workers.  A sample of the
+ * group's values picks the form: thousands of values go to value buckets
+ * (cd_big_group), a few to per-worker tables (cd_big_few).  The operands are
+ * expressions over the columns, which the per-group slices count (a plain
+ * column with one dominant group goes to the bounded kernel):
+ *   buckets: wide values with nulls and a 0 (v is 0 at row 600011); the
+ *     same as F64 with a -0.0 beside the 0.0 (one value, as the dedup's key
+ *     folds them); a SYM of 5000 symbols, whose domain is small enough that
+ *     the bucket tables are capped at twice it (sym_cap_bound);
+ *   few: seven codes; a SYM of seven symbols; a BOOL; a U8 with a 0;
+ *   few, then buckets: 30000 values in the group's first rows, 0 after —
+ *     the sample sees a few hundred, a worker's table fills and the group
+ *     goes to the buckets.
+ * Each count equals the distinct (k, value) rows counted per k, and took
+ * its forms once. */
+static test_result_t test_cd_large_group_pool(void) {
+    /* the ticks of each form: buckets, per-worker tables, per-worker tables
+     * passed to buckets */
+    static const struct { const char* x; int big, few, fb; } cs[] = {
+        { "(* v 2)", 1, 0, 0 }, { "(* f 2.0)", 1, 0, 0 }, { "(if (> w 3) s s2)", 1, 0, 0 },
+        { "(* w 3)", 0, 1, 0 }, { "(if (> w 3) a b)", 0, 1, 0 }, { "(> v 300000)", 0, 1, 0 },
+        { "(as 'U8 (* w 40))", 0, 1, 0 }, { "(if (< r 30000) r 0)", 1, 0, 1 },
+    };
+    enum { NC = sizeof(cs) / sizeof(cs[0]) };
+    bool eq[NC] = { false };
+    int big[NC], few[NC], fb[NC];
+    for (int c = 0; c < NC; c++) big[c] = few[c] = fb[c] = -1;
+    int64_t cores = ray_pool_get() ? (int64_t)ray_pool_total_workers(ray_pool_get()) : 1;
+    ray_pool_destroy();
+    bool pool_ok = ray_pool_init_total(4) == RAY_OK;
+    ray_t* r = pool_ok ? ray_eval_str(
+        "(do (set i (til 1500000)) "
+        "(set W (map (fn [x] (format \"s%\" x)) (til 5000))) "
+        "(set TB (table [k v w f s s2 a b r] (list (if (< i 1000000) 0 (+ 1 (% i 5000))) "
+        "  (if (== (% i 89) 0) 0N (% (* i 7919) 600011)) (% i 7) "
+        "  (if (== (% i 1013) 0) -0.0 (as 'F64 (if (== (% i 89) 0) 0N (% (* i 7919) 600011)))) "
+        "  (as 'SYM (at W (% (* i 7919) 5000))) (as 'SYM (at W (% (* i 104729) 5000))) "
+        "  (as 'SYM (at W (% i 7))) (as 'SYM (at W (+ 7 (% i 5)))) i))) (set i 0) (set W 0) 0)") : NULL;
+    bool setup_ok = r && !RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    /* the SYM operand's domain: small enough for the bucket tables' cap */
+    int64_t sym_dc = -1;
+    ray_t* sv = setup_ok ? ray_eval_str("(if (> (at TB 'w) 3) (at TB 's) (at TB 's2))") : NULL;
+    if (sv && !RAY_IS_ERR(sv) && RAY_IS_SYM(sv->type)) sym_dc = ray_sym_domain_count(ray_sym_vec_domain(sv));
+    if (sv && RAY_IS_ERR(sv)) ray_error_free(sv); else if (sv) ray_release(sv);
+    for (int c = 0; c < NC && setup_ok; c++) {
+        char q[256];
+        snprintf(q, sizeof(q), "(at (xasc (select {from: (distinct (select {from: TB k: k x: %s})) by: k u: (count x)}) 'k) 'u)", cs[c].x);
+        ray_t* want = ray_eval_str(q);
+        snprintf(q, sizeof(q), "(at (xasc (select {from: TB by: k u: (count (distinct %s))}) 'k) 'u)", cs[c].x);
+        g_ray_profile.active = true;
+        ray_t* got = ray_eval_str(q);
+        big[c] = cdb_ticks("count-distinct: large group over the pool");
+        few[c] = cdb_ticks("count-distinct: large group of few values over the pool");
+        fb[c] = cdb_ticks("count-distinct: large group of few values passed to buckets");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        eq[c] = want && !RAY_IS_ERR(want) && want->type == RAY_I64 && want->len == 5001 &&
+                got && !RAY_IS_ERR(got) && got->type == RAY_I64 && got->len == want->len &&
+                memcmp(ray_data(got), ray_data(want), (size_t)got->len * sizeof(int64_t)) == 0;
+        if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+        if (want && RAY_IS_ERR(want)) ray_error_free(want); else if (want) ray_release(want);
+    }
+    r = ray_eval_str("(set TB 0)");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_error_clear();
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total((uint32_t)cores), RAY_OK);
+    TEST_ASSERT_TRUE(pool_ok);
+    TEST_ASSERT_TRUE(setup_ok);
+    TEST_ASSERT_FMT(sym_dc >= 5000 && sym_dc <= 65536, "SYM operand domain %lld", (long long)sym_dc);
+    for (int c = 0; c < NC; c++) {
+        TEST_ASSERT_FMT(big[c] == cs[c].big && few[c] == cs[c].few && fb[c] == cs[c].fb,
+                        "%s: %d bucket, %d per-worker, %d passed-on counts", cs[c].x, big[c], few[c], fb[c]);
+        TEST_ASSERT_FMT(eq[c], "%s: counts", cs[c].x);
+    }
+    PASS();
+}
+
+/* Cell-by-cell maps of long vectors run over the pool: fill (I64 and I32)
+ * and min against an atom.  At 4 workers (the pool is pinned, so a host of
+ * one cpu dispatches too), over 300 000 rows with nulls, each equals its
+ * cell-wise form and took the pool once. */
+static bool pool_vec_same(ray_t* a, ray_t* b) {
+    if (!a || !b || RAY_IS_ERR(a) || RAY_IS_ERR(b) || a->type != b->type || a->len != b->len) return false;
+    size_t esz = ray_sym_elem_size(a->type, a->attrs);
+    return esz && memcmp(ray_data(a), ray_data(b), (size_t)a->len * esz) == 0;
+}
+
+static test_result_t test_pool_elementwise_routes(void) {
+    static const struct { const char* got; const char* want; } cs[] = {
+        { "(fill 5 fw)", "(if (nil? fw) 5 fw)" },
+        { "(fill (as 'I32 5) (as 'I32 fw))", "(as 'I32 (if (nil? fw) 5 fw))" },
+        { "(min fw 5)", "(if (nil? fw) 0Nl (if (< fw 5) fw 5))" },
+    };
+    enum { NC = sizeof(cs) / sizeof(cs[0]) };
+    bool same[NC] = { false };
+    int ticks[NC] = { 0 };
+    int64_t cores = ray_pool_get() ? (int64_t)ray_pool_total_workers(ray_pool_get()) : 1;
+    ray_pool_destroy();
+    bool pool_ok = ray_pool_init_total(4) == RAY_OK;
+    ray_t* r = pool_ok ? ray_eval_str("(do (set fw (if (== 0 (% (til 300000) 7)) 0Nl (til 300000))) 0)") : NULL;
+    bool setup_ok = r && !RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    for (int i = 0; i < NC && setup_ok; i++) {
+        /* the operands first, so only the call under test is timed */
+        ray_t* want = ray_eval_str(cs[i].want);
+        g_ray_profile.active = true;
+        g_ray_profile.n = 0;
+        ray_t* got = ray_eval_str(cs[i].got);
+        ticks[i] = cdb_ticks("eval: fill / min / max over the pool");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        same[i] = pool_vec_same(got, want);
+        if (got && RAY_IS_ERR(got)) ray_error_free(got); else if (got) ray_release(got);
+        if (want && RAY_IS_ERR(want)) ray_error_free(want); else if (want) ray_release(want);
+    }
+    r = ray_eval_str("(set fw 0)");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_error_clear();
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total((uint32_t)cores), RAY_OK);
+    TEST_ASSERT_TRUE(pool_ok);
+    TEST_ASSERT_TRUE(setup_ok);
+    for (int i = 0; i < NC; i++) {
+        TEST_ASSERT_FMT(same[i], "%s: values", cs[i].got);
+        TEST_ASSERT_FMT(ticks[i] == 1, "%s: %d pooled maps", cs[i].got, ticks[i]);
+    }
+    PASS();
+}
+
 /* (div (til n) m) as an I64 vector filled directly: the sorted 10 M-row
  * keys below, which the integer `div` over 10 M rows made in half a second
  * each.  cdr_same checks a fill against its Rayfall form over the first
@@ -9113,6 +9246,8 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_group_map_lone_chunks", test_cd_group_map_lone_chunks, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_parted_value", test_cd_group_map_parted_value, contract_setup, contract_teardown },
     { "agg_contract/len_key_rowwise", test_len_key_rowwise, contract_setup, contract_teardown },
+    { "agg_contract/cd_large_group_pool", test_cd_large_group_pool, contract_setup, contract_teardown },
+    { "agg_contract/pool_elementwise_routes", test_pool_elementwise_routes, contract_setup, contract_teardown },
     { "agg_contract/empty_inference_errors", test_empty_inference_errors, contract_setup, contract_teardown },
     { "agg_contract/empty_group_restricted_probe", test_empty_group_restricted_probe, contract_setup, contract_teardown },
     { "agg_contract/nth_bounds", test_nth_bounds, contract_setup, contract_teardown },

@@ -53,7 +53,7 @@ The reader:
 └─────────────────────────────────────┘
 ```
 
-**Note:** Float values without a fractional part (e.g., 150.0) will be read back as integers. The CSV reader always infers the narrowest matching type.
+**Note:** `.csv.write` writes whole float values with a `.0` (`150.0`), so they are read back as floats. A file written by an older version or another tool may have `150`, which is inferred as an integer; pass the column types to read it as floats. See [`.csv.write`](../namespaces/csv.md#csv-write) before reading such cells with an explicit `I64` type.
 
 ## 2. Symbol Table Persistence { #symbol-table }
 

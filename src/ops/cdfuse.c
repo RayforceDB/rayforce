@@ -44,6 +44,11 @@
  * bits (the agg_engine hash-bit-overlap lesson); the k table indexes on an
  * independent hash of k alone, which takes no part in partition selection. */
 
+#if defined(__APPLE__)
+#  define _DARWIN_C_SOURCE
+#elif !defined(_WIN32)
+#  define _GNU_SOURCE       /* pread, pwrite, O_CLOEXEC: a streamed count distinct's spill file */
+#endif
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -61,6 +66,18 @@
 #include "store/colrange.h" /* an encoded column read by range */
 #include "ops/rowsel.h"    /* ray_rowsel_* — the bounded kernel's selection */
 #include "core/platform.h" /* ray_vm_advise_willneed */
+
+/* A streamed count distinct's spill file is POSIX pread/pwrite; Windows
+ * has none, so there a stream that outgrows its room fails its push. */
+#if defined(RAY_OS_WINDOWS)
+#  define CDS_FILE_SPILL 0
+#else
+#  define CDS_FILE_SPILL 1
+#  include <errno.h>
+#  include <fcntl.h>
+#  include <stdio.h>
+#  include <unistd.h>
+#endif
 
 /* Peak-footprint estimate used by the admission gate below: 24B/row for
  * phase 1's records plus up to 24B per (partition, key) pair in phase 2,
@@ -1158,6 +1175,7 @@ typedef struct {
     int64_t*        cnt;        /* [W * n_groups], or [n_groups] when shared */
     bool            cnt_shared;
     bool            one_group;  /* no key: every row is group 0 */
+    const uint8_t*  spilled;    /* [P] partitions a stream wrote to its file: counted apart */
     ray_scan_fail_t fail;       /* a range read's failure (encoded columns) */
     _Atomic(int64_t) done;
 } cdb_ctx_t;
@@ -1706,8 +1724,9 @@ static void cdb_count_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
     cdb_ctx_t* c = (cdb_ctx_t*)vctx;
     int64_t* cnt = c->cnt_shared ? c->cnt : c->cnt + (size_t)wid * (size_t)c->n_groups;
     for (int64_t i = start; i < end; i++) {
-        const cdb_set_t* s = &c->sets[c->lo + (uint32_t)i];
-        if (s->blk) cdb_count(c->var, s, cnt, c->cnt_shared);
+        uint32_t p = c->lo + (uint32_t)i;
+        const cdb_set_t* s = &c->sets[p];
+        if (s->blk && !(c->spilled && c->spilled[p])) cdb_count(c->var, s, cnt, c->cnt_shared);
         atomic_fetch_add_explicit(&c->done, 1, memory_order_relaxed);
     }
 }
@@ -2337,20 +2356,91 @@ done:
  * and grow as cdb_bounded_run grows them.  Finish counts each set's pairs
  * per group.  The value cells are read as the kernel reads them, so every
  * piece must give the same value in the same cell (the caller keeps one SYM
- * id space). */
+ * id space).
+ *
+ * The sets hold at most `room` bytes (ray_cd_stream_set_room).  When
+ * growing the sets that filled would pass it, phase B first writes whole
+ * partitions to a spill file — the largest sets, the full ones first, until
+ * the sets and their growth fit in half the room — and empties them; they
+ * fill again from there.  A partition is a disjoint slice of the (group,
+ * value) pairs, so the count of one that was written is that of the union
+ * of its writes and its last set: finish counts the partitions never
+ * written as before and frees them, then rebuilds the written ones a batch
+ * at a time within the room (each one's set and every write of it into one
+ * set sized for them all) and counts them.  The file is unlinked as soon
+ * as it is made, in the heap's spill directory (RAY_HEAP_SWAP, else TMPDIR,
+ * else /tmp); it takes large pwrites at one shared tail, is read back once
+ * and is closed with the stream, so no exit leaves it on disk.  A write is
+ * an extent of at most CDS_PIECE pairs of one partition: their values, then
+ * their tags (group + 1).  The workers' buffers for a dump or a rebuild
+ * live as long as it does, counted in the sets' bytes. */
+
+#define CDS_PIECE (INT64_C(1) << 13)   /* pairs an extent at most: a worker's dump and read buffers */
+
+typedef struct { int64_t off; uint32_t n; uint32_t p; } cds_ext_t;
+
+static _Atomic(int64_t) g_cds_spill_bytes;
+
+int64_t ray_cd_stream_test_spill_bytes(void) {
+    return atomic_load_explicit(&g_cds_spill_bytes, memory_order_relaxed);
+}
+
+/* ray_cd_stream_test_counts: at the finishes that read back, the partitions
+ * written and those never written that had pairs; read-backs cancelled. */
+static _Atomic(int64_t) g_cds_parts_spilled, g_cds_parts_kept, g_cds_rebuild_cancels;
+
+void ray_cd_stream_test_counts(int64_t out[3]) {
+    out[0] = atomic_load_explicit(&g_cds_parts_spilled, memory_order_relaxed);
+    out[1] = atomic_load_explicit(&g_cds_parts_kept, memory_order_relaxed);
+    out[2] = atomic_load_explicit(&g_cds_rebuild_cancels, memory_order_relaxed);
+}
+
 struct ray_cd_stream_s {
-    cdb_ctx_t   c;
+    cdb_ctx_t   c;        /* first: the stream is its pool tasks' context */
     ray_pool_t* pool;
     uint32_t    W;
     size_t      sb;       /* bytes a slot */
-    int64_t     live;     /* bytes of the sets' blocks */
+    size_t      vs;       /* bytes a value */
+    int64_t     live;     /* bytes of the sets' blocks (and of buf while it lives) */
     int64_t     chunk_rows;
     bool        narrow;
+    int64_t     room;     /* bytes the sets may hold */
+    int         fd;       /* the spill file; -1 before the first spill */
+    uint8_t*    spilled;  /* [P] partitions with pairs in the file; NULL before */
+    uint32_t*   dlist;    /* [P] the partitions a dump or a rebuild takes */
+    cds_ext_t*  ext;      /* [ecap] the file's extents */
+    int64_t     ecap;
+    int64_t*    eoff;     /* finish: partition p's extents are ext[eidx[eoff[p], eoff[p + 1])] */
+    int64_t*    eidx;
+    char*       buf;      /* [W] a worker's values, tags and records of an extent; a dump's or a rebuild's */
+    _Atomic(int64_t) tail;   /* bytes written */
+    _Atomic(int64_t) next;   /* extents taken */
+    _Atomic(int)     ioerr;  /* a write or read failed */
 };
+
+static size_t cds_buf_stride(const ray_cd_stream_t* s) {
+    return (size_t)CDS_PIECE * (s->vs + sizeof(uint32_t) + sizeof(cdb_rec_t));
+}
+static int64_t cds_buf_bytes(const ray_cd_stream_t* s) {
+    return (int64_t)s->W * (int64_t)cds_buf_stride(s);
+}
+static bool cds_buf_take(ray_cd_stream_t* s) {
+    if (!(s->buf = (char*)ray_alloc_raw((size_t)cds_buf_bytes(s)))) return false;
+    s->live += cds_buf_bytes(s);
+    return true;
+}
+static void cds_buf_drop(ray_cd_stream_t* s) {
+    if (!s->buf) return;
+    ray_free_raw(s->buf);
+    s->buf = NULL;
+    s->live -= cds_buf_bytes(s);
+}
 
 ray_cd_stream_t* ray_cd_stream_open(int8_t val_type, int64_t budget) {
     ray_cd_stream_t* s = (ray_cd_stream_t*)ray_calloc_raw(sizeof(ray_cd_stream_t));
     if (!s) return NULL;
+    s->fd = -1;
+    s->room = INT64_MAX;
     cdb_ctx_t* c = &s->c;
     s->pool = ray_pool_get();
     s->W = s->pool ? ray_pool_total_workers(s->pool) : 1;
@@ -2375,14 +2465,16 @@ ray_cd_stream_t* ray_cd_stream_open(int8_t val_type, int64_t budget) {
     c->S = S;
     c->vmask = s->narrow ? UINT32_MAX : UINT64_MAX;
     c->var = s->narrow ? 2 : 0;          /* 4-byte tags: the groups grow */
-    s->sb = (s->narrow ? 4 : 8) + 4;
+    s->vs = s->narrow ? 4 : 8;
+    s->sb = s->vs + 4;
     c->recs  = (cdb_rec_t*)ray_alloc_raw((size_t)s->chunk_rows * sizeof(cdb_rec_t));
     c->stage = (cdb_rec_t*)ray_alloc_raw((size_t)W * (size_t)S * sizeof(cdb_rec_t));
     c->spart = (uint16_t*)ray_alloc_raw((size_t)W * (size_t)S * sizeof(uint16_t));
     c->toff  = (int64_t*)ray_alloc_raw((size_t)T * (P + 1) * sizeof(int64_t));
     c->sets  = (cdb_set_t*)ray_calloc_raw((size_t)P * sizeof(cdb_set_t));
     c->plist = (const uint32_t*)ray_alloc_raw((size_t)P * sizeof(uint32_t));
-    if (!c->recs || !c->stage || !c->spart || !c->toff || !c->sets || !c->plist) {
+    s->dlist = (uint32_t*)ray_alloc_raw((size_t)P * sizeof(uint32_t));
+    if (!c->recs || !c->stage || !c->spart || !c->toff || !c->sets || !c->plist || !s->dlist) {
         ray_cd_stream_close(s);
         return NULL;
     }
@@ -2401,11 +2493,225 @@ void ray_cd_stream_close(ray_cd_stream_t* s) {
     ray_free_raw((void*)c->plist);
     ray_free_raw(c->cnt);
     cdb_col_close(&c->val);
+#if CDS_FILE_SPILL
+    if (s->fd >= 0) close(s->fd);
+#endif
+    ray_free_raw(s->spilled);
+    ray_free_raw(s->dlist);
+    ray_free_raw(s->ext);
+    ray_free_raw(s->eoff);
+    ray_free_raw(s->eidx);
+    ray_free_raw(s->buf);
     ray_free_raw(s);
 }
 
 int64_t ray_cd_stream_bytes(const ray_cd_stream_t* s) {
     return s ? s->live : 0;
+}
+
+void ray_cd_stream_set_room(ray_cd_stream_t* s, int64_t bytes) {
+    if (s) s->room = bytes > 0 ? bytes : 0;
+}
+
+/* ---- the spill file ---- */
+
+#if CDS_FILE_SPILL
+static int cds_file_open(void) {
+    static _Atomic(uint64_t) ctr = 0;
+    const char* d = getenv("RAY_HEAP_SWAP");
+    if (!(d && *d)) d = getenv("TMPDIR");
+    if (!(d && *d) || strlen(d) > 400) d = "/tmp";
+    size_t dl = strlen(d);
+    char path[512];
+    snprintf(path, sizeof path, "%s%sraycd_%d_%llu.dat", d, d[dl - 1] == '/' ? "" : "/", (int)getpid(),
+             (unsigned long long)atomic_fetch_add_explicit(&ctr, 1, memory_order_relaxed));
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd >= 0) unlink(path);
+    return fd;
+}
+
+static bool cds_pwrite(int fd, const char* p, size_t n, int64_t off) {
+    while (n) {
+        ssize_t w = pwrite(fd, p, n, (off_t)off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        p += w; off += w; n -= (size_t)w;
+    }
+    return true;
+}
+
+static bool cds_pread(int fd, char* p, size_t n, int64_t off) {
+    while (n) {
+        ssize_t r = pread(fd, p, n, (off_t)off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        p += r; off += r; n -= (size_t)r;
+    }
+    return true;
+}
+#endif
+
+/* An extent of partition p: n values at vals, then their n tags. */
+static void cds_put(ray_cd_stream_t* s, const char* vals, const uint32_t* tags, int64_t n, uint32_t p) {
+#if CDS_FILE_SPILL
+    size_t vb = (size_t)n * s->vs, tb = (size_t)n * sizeof(uint32_t);
+    int64_t e = atomic_fetch_add_explicit(&s->next, 1, memory_order_relaxed);
+    int64_t off = atomic_fetch_add_explicit(&s->tail, (int64_t)(vb + tb), memory_order_relaxed);
+    if (!cds_pwrite(s->fd, vals, vb, off) || !cds_pwrite(s->fd, (const char*)tags, tb, off + (int64_t)vb))
+        atomic_store_explicit(&s->ioerr, 1, memory_order_relaxed);
+    else
+        s->ext[e] = (cds_ext_t){ off, (uint32_t)n, p };
+#else
+    (void)vals; (void)tags; (void)n; (void)p;
+    atomic_store_explicit(&s->ioerr, 1, memory_order_relaxed);
+#endif
+}
+
+/* Read an extent's values and tags into a worker's buffer. */
+static bool cds_get(ray_cd_stream_t* s, const cds_ext_t* e, char* buf) {
+#if CDS_FILE_SPILL
+    size_t vb = (size_t)e->n * s->vs;
+    return cds_pread(s->fd, buf, vb, e->off) &&
+           cds_pread(s->fd, buf + (size_t)CDS_PIECE * s->vs, (size_t)e->n * sizeof(uint32_t), e->off + (int64_t)vb);
+#else
+    (void)s; (void)e; (void)buf;
+    return false;
+#endif
+}
+
+/* Dump: a set's pairs to the file, an extent per CDS_PIECE of them.
+ * Load: an extent read back into the set (sized for it). */
+#define CDS_SLOT_FNS(SFX, VT)                                                  \
+static void cds_dump_##SFX(ray_cd_stream_t* s, const cdb_set_t* st, uint32_t p, char* buf) { \
+    VT* vals = (VT*)buf;                                                       \
+    uint32_t* tags = (uint32_t*)(buf + (size_t)CDS_PIECE * sizeof(VT));        \
+    const VT* xs = (const VT*)st->blk;                                         \
+    const uint32_t* gs = (const uint32_t*)((const char*)st->blk + st->cap * sizeof(VT)); \
+    int64_t k = 0;                                                             \
+    for (uint64_t i = 0; i < st->cap; i++) {                                   \
+        if (!gs[i]) continue;                                                  \
+        vals[k] = xs[i];                                                       \
+        tags[k] = gs[i];                                                       \
+        if (++k == CDS_PIECE) { cds_put(s, (const char*)vals, tags, k, p); k = 0; } \
+    }                                                                          \
+    if (k) cds_put(s, (const char*)vals, tags, k, p);                          \
+}                                                                              \
+static void cds_load_##SFX(ray_cd_stream_t* s, cdb_set_t* st, int64_t n, char* buf) { \
+    const VT* vals = (const VT*)buf;                                           \
+    const uint32_t* tags = (const uint32_t*)(buf + (size_t)CDS_PIECE * sizeof(VT)); \
+    cdb_rec_t* recs = (cdb_rec_t*)(buf + (size_t)CDS_PIECE * (sizeof(VT) + sizeof(uint32_t))); \
+    for (int64_t j = 0; j < n; j++) {                                          \
+        int64_t x = (int64_t)vals[j];                                          \
+        recs[j].x = x;                                                         \
+        recs[j].g = tags[j];                                                   \
+        recs[j].h = (uint32_t)cdb_hash(x, tags[j]);                            \
+    }                                                                          \
+    (void)cdb_insert(s->c.var, st, recs, n);   /* sized for them all */         \
+}
+
+CDS_SLOT_FNS(i8, int64_t)
+CDS_SLOT_FNS(u4, uint32_t)
+#undef CDS_SLOT_FNS
+
+static void cds_dump_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    ray_cd_stream_t* s = (ray_cd_stream_t*)vctx;
+    char* buf = s->buf + (size_t)wid * cds_buf_stride(s);
+    for (int64_t i = start; i < end; i++) {
+        uint32_t p = s->dlist[i];
+        const cdb_set_t* st = &s->c.sets[p];
+        if (!atomic_load_explicit(&s->ioerr, memory_order_relaxed)) {
+            if (s->narrow) cds_dump_u4(s, st, p, buf);
+            else           cds_dump_i8(s, st, p, buf);
+        }
+        atomic_fetch_add_explicit(&s->c.done, 1, memory_order_relaxed);
+    }
+}
+
+/* The pairs to size the block of a full set for (cdb_want_pairs); for one
+ * a dump emptied in the middle of a chunk, the share of its records so far
+ * that were new over the records it has left. */
+static uint64_t cds_want_empty(const cdb_set_t* st) {
+    if (st->seen == 0) return 0;
+    double rate = (double)(st->added + 1) / (double)(st->seen + 1);
+    return (uint64_t)(rate * (double)(st->inc - st->seen) * 1.25) + 16;
+}
+static uint64_t cds_want(const cdb_set_t* st) {
+    return st->blk ? cdb_want_pairs(st, 0) : cds_want_empty(st);
+}
+
+/* Before phase B grows the full sets of plist[0, np): when the sets and
+ * that growth would pass the room, write the largest sets (the full ones
+ * first among equals) to the file and empty them, until what is left and
+ * the growth fit in half the room.  A set with records of this chunk still
+ * to take is full afterwards (it is given a block again).  NULL, or an
+ * owned error (no spill file, a failed write, a cancel). */
+static ray_t* cds_spill(ray_cd_stream_t* s, const uint32_t* plist, uint32_t np) {
+    cdb_ctx_t* c = &s->c;
+    const uint32_t P = c->P;
+    int64_t need = 0;
+    for (uint32_t i = 0; i < np; i++) {
+        const cdb_set_t* st = &c->sets[plist[i]];
+        if (st->full) need += (int64_t)cdb_block_for(st->bytes, cds_want(st), s->sb);
+    }
+    if (s->live + need <= s->room) return NULL;
+    need += cds_buf_bytes(s);   /* the dump's buffers */
+    int64_t target = s->room / 2, live = s->live, exts = 0;
+    uint32_t nd = 0;
+    for (int b = 63; b >= 0 && live + need > target; b--)
+        for (int pass = 0; pass < 2 && live + need > target; pass++)
+            for (uint32_t p = 0; p < P && live + need > target; p++) {
+                const cdb_set_t* st = &c->sets[p];
+                if (!st->blk || st->n == 0 || 63 - __builtin_clzll(st->bytes) != b || st->full != (pass == 0))
+                    continue;
+                live -= (int64_t)st->bytes;
+                if (st->full) need -= (int64_t)cdb_block_for(st->bytes, cds_want(st), s->sb);
+                if (st->inc > 0 && st->rt < c->T_c) need += (int64_t)cdb_block_for(0, cds_want_empty(st), s->sb);
+                exts += (st->n + CDS_PIECE - 1) / CDS_PIECE;
+                s->dlist[nd++] = p;
+            }
+    if (nd == 0) return NULL;
+#if CDS_FILE_SPILL
+    if (s->fd < 0 && (s->fd = cds_file_open()) < 0)
+        return ray_error("io", "count distinct: no spill file");
+#else
+    return ray_error("io", "count distinct: no spill file");
+#endif
+    if (!s->spilled && !(s->spilled = (uint8_t*)ray_calloc_raw(P))) return ray_error("oom", NULL);
+    int64_t have = atomic_load_explicit(&s->next, memory_order_relaxed);
+    if (have + exts > s->ecap) {
+        int64_t cap = s->ecap ? s->ecap : 1024;
+        while (cap < have + exts) cap *= 2;
+        cds_ext_t* ne = (cds_ext_t*)ray_alloc_raw((size_t)cap * sizeof(cds_ext_t));
+        if (!ne) return ray_error("oom", NULL);
+        if (have) memcpy(ne, s->ext, (size_t)have * sizeof(cds_ext_t));
+        ray_free_raw(s->ext);
+        s->ext = ne;
+        s->ecap = cap;
+    }
+    if (!cds_buf_take(s)) return ray_error("oom", NULL);
+    int64_t tail0 = atomic_load_explicit(&s->tail, memory_order_relaxed);
+    bool par = ray_pool_par_dispatch_ok(s->pool, nd, 2);
+    bool ok = cdb_run(s->pool, par, cds_dump_fn, c, nd);
+    cds_buf_drop(s);
+    atomic_fetch_add_explicit(&g_cds_spill_bytes, atomic_load_explicit(&s->tail, memory_order_relaxed) - tail0,
+                              memory_order_relaxed);
+    if (!ok) return ray_error("cancel", "interrupted");
+    if (atomic_load_explicit(&s->ioerr, memory_order_relaxed)) return ray_error("io", "count distinct: spill write");
+    for (uint32_t i = 0; i < nd; i++) {
+        uint32_t p = s->dlist[i];
+        cdb_set_t* st = &c->sets[p];
+        ray_free_raw(st->blk);
+        s->live -= (int64_t)st->bytes;
+        st->blk = NULL;
+        st->cap = 0;
+        st->bytes = 0;
+        st->n = 0;
+        st->fresh = false;
+        st->full = st->inc > 0 && st->rt < c->T_c;
+        s->spilled[p] = 1;
+    }
+    ray_profile_tick("count distinct: spilled");
+    return NULL;
 }
 
 ray_t* ray_cd_stream_push(ray_cd_stream_t* s, const int64_t* row_gid, int64_t n_groups, ray_t* val_col) {
@@ -2443,12 +2749,14 @@ ray_t* ray_cd_stream_push(ray_cd_stream_t* s, const int64_t* row_gid, int64_t n_
             if (inc > 0) plist[np++] = p;
         }
         /* phase B; a set that fills grows (twice its block at least, to
-         * the pairs its records so far promise) and goes on */
+         * the pairs its records so far promise) and goes on, the room
+         * made first by writing sets out */
         while (np > 0 && !err) {
+            if ((err = cds_spill(s, plist, np)) != NULL) break;
             for (uint32_t i = 0; i < np; i++) {
                 cdb_set_t* st = &c->sets[plist[i]];
                 if (!st->full) continue;
-                uint64_t nb = cdb_block_for(st->bytes, cdb_want_pairs(st, 0), s->sb);
+                uint64_t nb = cdb_block_for(st->bytes, cds_want(st), s->sb);
                 uint64_t nc = (nb - 32) / s->sb;
                 void* blk = nc <= UINT32_MAX ? ray_alloc_raw((size_t)(nb - 32)) : NULL;
                 if (!blk) { err = ray_error("oom", NULL); break; }
@@ -2479,6 +2787,100 @@ ray_t* ray_cd_stream_push(ray_cd_stream_t* s, const int64_t* row_gid, int64_t n_
     return err;
 }
 
+/* Finish: rebuild the written partitions, a batch within the room at a
+ * time — each set's block sized for its pairs and those of its extents —
+ * and count each into its worker's (or the shared) counts. */
+static void cds_rebuild_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    ray_cd_stream_t* s = (ray_cd_stream_t*)vctx;
+    cdb_ctx_t* c = &s->c;
+    char* buf = s->buf + (size_t)wid * cds_buf_stride(s);
+    int64_t* cnt = c->cnt_shared ? c->cnt : c->cnt + (size_t)wid * (size_t)c->n_groups;
+    for (int64_t i = start; i < end; i++) {
+        uint32_t p = s->dlist[i];
+        cdb_set_t* st = &c->sets[p];
+        if (st->fresh) { cdb_rehash(c->var, st); st->fresh = false; }
+        bool ok = true;
+        for (int64_t k = s->eoff[p]; ok && k < s->eoff[p + 1]; k++) {
+            const cds_ext_t* e = &s->ext[s->eidx[k]];
+            ok = !atomic_load_explicit(&s->ioerr, memory_order_relaxed) && cds_get(s, e, buf);
+            if (!ok) break;
+            if (s->narrow) cds_load_u4(s, st, e->n, buf);
+            else           cds_load_i8(s, st, e->n, buf);
+        }
+        if (ok) cdb_count(c->var, st, cnt, c->cnt_shared);
+        else atomic_store_explicit(&s->ioerr, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&c->done, 1, memory_order_relaxed);
+    }
+}
+
+static ray_t* cds_rebuild_run(ray_cd_stream_t* s, bool par);
+static ray_t* cds_rebuild(ray_cd_stream_t* s, bool par) {
+    ray_t* err = cds_rebuild_run(s, par);
+    cds_buf_drop(s);
+    return err;
+}
+static ray_t* cds_rebuild_run(ray_cd_stream_t* s, bool par) {
+    cdb_ctx_t* c = &s->c;
+    const uint32_t P = c->P;
+    /* the partitions never written are counted: their sets go */
+    for (uint32_t p = 0; p < P; p++) {
+        cdb_set_t* st = &c->sets[p];
+        if (s->spilled[p]) atomic_fetch_add_explicit(&g_cds_parts_spilled, 1, memory_order_relaxed);
+        if (s->spilled[p] || !st->blk) continue;
+        if (st->n) atomic_fetch_add_explicit(&g_cds_parts_kept, 1, memory_order_relaxed);
+        s->live -= (int64_t)st->bytes;
+        cdb_free_set(st);
+    }
+    int64_t E = atomic_load_explicit(&s->next, memory_order_relaxed);
+    s->eoff = (int64_t*)ray_calloc_raw((size_t)(P + 1) * sizeof(int64_t));
+    s->eidx = (int64_t*)ray_alloc_raw((size_t)(E > 0 ? E : 1) * sizeof(int64_t));
+    if (!s->eoff || !s->eidx) return ray_error("oom", NULL);
+    for (int64_t e = 0; e < E; e++) s->eoff[s->ext[e].p + 1]++;
+    for (uint32_t p = 0; p < P; p++) s->eoff[p + 1] += s->eoff[p];
+    {
+        int64_t* at = (int64_t*)ray_alloc_raw((size_t)P * sizeof(int64_t));
+        if (!at) return ray_error("oom", NULL);
+        memcpy(at, s->eoff, (size_t)P * sizeof(int64_t));
+        for (int64_t e = 0; e < E; e++) s->eidx[at[s->ext[e].p]++] = e;
+        ray_free_raw(at);
+    }
+    if (!cds_buf_take(s)) return ray_error("oom", NULL);
+    for (uint32_t p = 0; p < P;) {
+        uint32_t nb = 0;
+        int64_t bytes = 0;
+        for (; p < P; p++) {
+            if (!s->spilled[p]) continue;
+            cdb_set_t* st = &c->sets[p];
+            uint64_t pairs = (uint64_t)st->n;
+            for (int64_t k = s->eoff[p]; k < s->eoff[p + 1]; k++) pairs += s->ext[s->eidx[k]].n;
+            uint64_t blk_bytes = cdb_block_for(0, pairs, s->sb);
+            if (nb > 0 && s->live + bytes + (int64_t)blk_bytes > s->room) break;
+            uint64_t nc = (blk_bytes - 32) / s->sb;
+            void* blk = nc <= UINT32_MAX ? ray_alloc_raw((size_t)(blk_bytes - 32)) : NULL;
+            if (!blk) return ray_error("oom", NULL);
+            st->old = st->blk; st->ocap = st->cap; st->obytes = st->bytes;
+            st->blk = blk; st->cap = nc; st->bytes = blk_bytes;
+            st->fresh = true;
+            bytes += (int64_t)blk_bytes;
+            s->dlist[nb++] = p;
+        }
+        if (nb == 0) break;
+        s->live += bytes;
+        bool ok = cdb_run(s->pool, par, cds_rebuild_fn, c, nb);
+        for (uint32_t i = 0; i < nb; i++) {
+            cdb_set_t* st = &c->sets[s->dlist[i]];
+            s->live -= (int64_t)(st->bytes + st->obytes);
+            cdb_free_set(st);
+        }
+        if (!ok) {
+            atomic_fetch_add_explicit(&g_cds_rebuild_cancels, 1, memory_order_relaxed);
+            return ray_error("cancel", "interrupted");
+        }
+        if (atomic_load_explicit(&s->ioerr, memory_order_relaxed)) return ray_error("io", "count distinct: spill read");
+    }
+    return NULL;
+}
+
 ray_t* ray_cd_stream_finish(ray_cd_stream_t* s, int64_t n_groups) {
     cdb_ctx_t* c = &s->c;
     ray_t* out = ray_vec_new(RAY_I64, n_groups);
@@ -2496,9 +2898,14 @@ ray_t* ray_cd_stream_finish(ray_cd_stream_t* s, int64_t n_groups) {
     c->cnt_shared = shared;
     c->n_groups = n_groups;
     c->lo = 0;
+    c->spilled = s->spilled;
     if (!cdb_run(pool, par, cdb_count_fn, c, c->P)) {
         ray_release(out);
         return ray_error("cancel", "interrupted");
+    }
+    if (s->spilled) {
+        ray_t* err = cds_rebuild(s, par);
+        if (err) { ray_release(out); return err; }
     }
     if (shared) {
         memcpy(odata, c->cnt, (size_t)n_groups * sizeof(int64_t));

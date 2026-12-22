@@ -702,6 +702,43 @@ effect is refused so: one whose text or helpers write (an `insert`, a
 run, and a helper's body read past the depth keeps its per-row call
 ([#2858](https://github.com/RayforceDB/rayforce/issues/2858)).
 
+An `if` whose condition holds such a verb below its head, `(if (> (reverse
+n) 1) a b)`, reads the condition once over the whole column (the rows
+`where:` keeps, each group's rows under `by:`), as the direct call does, and
+chooses per element of that value. An effect in one of its arms runs once,
+not once per row, and only when a row the query keeps takes the arm. An arm
+no kept row takes is not run, its effect included, and over no rows neither
+arm is: the column is then typed by an arm without an effect. With `T` a
+table with `n` `[1 2 3]` and `k` `[1 1 2]`, `(update {r: (+ n (if (> (reverse
+n) 1) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: T})` gives `[2 3
+3]` and adds 1 to `c` and to `d`, as `select` and the direct call do, where
+it read the `if` row by row and gave `[1 3 4]`. With `(> (reverse n) 0)` no
+row takes the else arm, so `d` is unchanged, where the `select` ran it once.
+Under `by: k` each group that takes an arm runs it once: `[11 2 13]` with the
+arms giving `10` and `0`, `c` up 2 and `d` up 1. An `update` under `where:`
+reads the verb over the whole table, as without the effect, and runs only
+an arm a row it keeps takes. An `if` inside such an arm chooses among the
+rows that take that arm, whether its own condition reads each row's cell or
+the whole column, and runs its arm once when one of them takes it: `(if (>
+(reverse n) 1) (if (> n 1) (do (set c (+ c 1)) 1) 0) 5)` gives `[0 1 5]` and
+adds 1 to `c` in both verbs, where the `update` gave `[5 1 1]` and added 2.
+With `(> n 2)` as the inner condition only the third row would take the
+inner arm, and the outer `if` sends that row to its else arm, so `c` is
+unchanged. Under a call that moves or combines rows the inner `if` is read
+for all rows, since a row that takes the arm may show another row's value:
+`(if (> (reverse n) 1) (reverse (if (> n 2) (do (set c (+ c 1)) 1) 0)) 5)`
+gives `[1 0 5]` and adds 1 to `c`. An effect in the inner condition keeps the
+reading it had. A call that raises `length` over such an `if` has run its
+effect once. Over an empty table, or a `where:` that keeps no row, neither
+arm runs, also when the condition is one value, `(> (reverse V) 1)` with `V`
+`[3]`, and
+`(update {r: (if (> (reverse n) 1) (do (set c 1) (* f 3.0)) (+ f 1.0)) from:
+E})` is an empty `F64` column. When every arm has an effect and no row takes
+either, nothing gives the value a type: it is a null `I64`, written to no row.
+The direct call evaluates both arms over a vector condition, so outside a
+query their effects happen whatever the condition holds
+([control flow](../language/control-flow.md)).
+
 A lookup of the rows counts as such a verb. In the body, an `in` or a
 `not-in` whose needle and set both hold the rows the helper is given
 (through `let`s and calls, as above) or a source column it reads by name,
@@ -796,6 +833,47 @@ or each group's, as `(A (+ v N))` does, and an arm no row takes is not run. An
 `update` with an effect, or with an arm that is itself a whole vector in each
 row, `(reverse N)`, the helper is still called per row
 ([#3079](https://github.com/RayforceDB/rayforce/issues/3079)).
+
+In such an `update` with an effect, a global vector as long as the table that
+the expression reads only elementwise is each row's own value of it, and a
+call of a known pure global helper that reads its argument only elementwise
+is read as its body written in place: with `h` bound to
+`(fn [x] (let y (+ x x)) (if (> y 1) y x))`,
+`(if (> v 0) (do (set c (+ c 1)) (h (+ v N))) 0)` over `v` = `[1 2 3]` and
+`N` = `[4 5 6]` gives `[10 14 18]`, as `(+ (+ v N) (+ v N))` does, with `c`
+counting 3; under `where: (> v 1)` it gives `[0N 14 18]`, still counting 3.
+Each row read the whole `N` and the `update` answered a list of vectors, or a
+`type` error under `where:`. A helper in the test now gives each row's
+verdict, so an arm runs only for the rows that take it, and under `by:` a
+group not as long as `N` raises the `length` error the arithmetic written in
+place raises. So does a global vector or a literal of any other length than
+the table, `(h (+ v [4 5]))` over three rows, which answered a vector per row.
+A helper raises it only when each call is certain to read the argument. One
+it drops, `(fn [x] 7)`, or reads only in the arms of an `if` whose test reads
+no column, `(fn [x lo] (if (> lo 1) x 0))` called as `(cl (+ v N) N)`, as
+`(if (> N 1) (+ v N) 0)` written in place reads none, is passed whole, as
+before: over a table not as long as `N`, and under `by:` in every group, even
+one as long as `N`. So is every argument when only the rows a `where:` keeps
+are evaluated, as for an output with an aggregate. Likewise a test of the
+`update`'s own `if` is per row only when its value reads a column: with `f`
+bound to `(fn [x y] (let z y) x)`, `(> (f (* N 2) (+ v 1)) 6)` reads none,
+as `(> (* N 2) 6)` reads none, and raises nothing.
+Any other call still receives the whole vector, as before: a helper whose
+body reads its argument whole (`sum`, `count`, `reverse`, `map`) or binds it
+by a `let` in a nested `do`, `(fn [x] (do (let y (+ x x)) y))`, or reads,
+itself or in a helper it calls, `N` or any other global that is not a single
+value (so no row mixes its own value of `N` with the whole of the other), has
+an effect, calls itself, names a parameter `N` or is bound by the `update`
+itself, a computed head, and every helper when something else in the
+`update` may bind it, or a global it reads, again (a `set` or `let` of the
+name, also in a nested `do` or `if`, a lambda with an effect, a callback,
+`eval`), or something else in it reads `N` whole. So does a call past what
+is looked into: helpers nested more than 8 deep, more than 256 helper calls,
+or more than 32 names bound in one helper. A `let` written in the `update`
+is read whole too. To keep the old answer, a vector
+per row, bind the argument with a `let` in the `update` first:
+`(let w (+ v N)) (h w)`
+([#3080](https://github.com/RayforceDB/rayforce/issues/3080)).
 
 ```lisp
 (set t (table [g h] (list [0 1 0 1 0 1] [0N 2 3 0N 5 6])))
@@ -1847,7 +1925,9 @@ the whole column too, as the direct call reads both arms over a vector
 condition: over a `SYM` column `s`, `(update {r: (if (> v 100) (sums s) 0)
 from: t})` raises `type`, as the `select` and the direct call do, where it
 gave `[0 0 0 0 0]`; an arm a literal condition never takes, `(if false
-(sums s) 0)`, is not read.
+(sums s) 0)`, is not read. An arm with an effect is not read so: no row
+takes it, so it is not run, `(if (> v 100) (do (set c 1) (sums s)) 0)` leaving
+`c` unchanged.
 Not yet covered
 ([#2153](https://github.com/RayforceDB/rayforce/issues/2153)): in an
 `update` under `where:`, a helper or a lambda written in place whose body
