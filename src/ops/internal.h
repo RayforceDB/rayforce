@@ -2200,6 +2200,25 @@ int     ray_str_code_chain(ray_graph_t* g, ray_op_t* const* conds, int k, int64_
                            const uint8_t* map, uint8_t* out);
 int64_t ray_string_str_code_runs(void);
 int64_t ray_string_str_code_rounds(void);
+/* A select's values of one SYM column swept together (ops/string.c): the
+ * select opens a scope (the token restores the enclosing one at close),
+ * names its values' plans to the build — those that read the bytes of the
+ * column most of them read are evaluated in one sweep of its dictionary —
+ * and each value's own run takes its values from there.  Runs served so:
+ * (.sys.mem)'s str-code-batch-hits. */
+void*   ray_str_code_batch_open(void);
+void    ray_str_code_batch_close(void* tok);
+void    ray_str_code_batch_build(ray_graph_t* const* gs, ray_op_t* const* ops, int n);
+bool    ray_str_code_batch_candidate(ray_graph_t* g, ray_op_t* op);
+int64_t ray_string_str_code_batch_hits(void);
+/* The value `op` (NULL: none) is taken as a U8 by its caller when it is
+ * such a value of constants within a byte, an `if` of 0 and 1 (the caller
+ * reads the values, never the type: a grouping's key it gives back as I64,
+ * a sum or a mean); ray_str_code_narrowed: whether it was. */
+void    ray_str_code_narrow_set(const ray_op_t* op);
+bool    ray_str_code_narrowed(void);
+/* the values made so, over all queries: (.sys.mem)'s str-code-narrowed */
+int64_t ray_string_str_code_narrowed(void);
 /* The opcodes a value of ray_str_code_exec can have at its root. */
 static inline bool ray_str_code_root(uint16_t opc) {
     switch (opc) {
