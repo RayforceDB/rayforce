@@ -663,8 +663,11 @@ static test_result_t test_select_stream_memo(void) {
         "{from: (select {from: M l: (strlen (replace u \"&\" \"\")) v: v where: (== 0 (% i 97))}) by: l c: (count v) asc: l}",
         /* values past an I32 (evaluated again in each chunk) beside small ones */
         "{from: (select {from: M w: (if (nil? (str-find u \"?\")) (strlen u) (* (strlen u) 4000000000)) v: v}) by: w c: (count v) asc: w}",
+        /* values an I16 holds and values it does not (the memo widened to
+         * I32 after the first chunk), nulls among them */
+        "{from: (select {from: M w: (* (str-find u \"&\") 1500) v: v}) by: w c: (count v) sv: (sum v) asc: w}",
     };
-    static const bool streams[] = { true, true, true, true, true, true };
+    static const bool streams[] = { true, true, true, true, true, true, true };
     _Static_assert(sizeof(queries) / sizeof(queries[0]) == sizeof(streams) / sizeof(streams[0]), "cases");
     test_result_t res = stream_cases(queries, streams, sizeof(queries) / sizeof(queries[0]));
     if (res.status != TEST_PASS) return res;

@@ -2922,10 +2922,14 @@ typedef struct {
     struct sc_bslot_s* bs;
     /* a streamed select's memo of the program (ray_str_code_memo_open):
      * its value of each code [0, mdn) some chunk evaluated (mdone), a byte
-     * as vals keeps it or an I64 as an I32 (SC_MEMO_NULL its null) */
+     * as vals keeps it or an I64 as an I16 or I32 (mw bytes, the type's
+     * least value its null); a value an I16 cannot hold that an I32 can
+     * asks for the wider form (mwide) */
     uint64_t*      mdone;
     void*          mvals;
     int64_t        mdn;
+    int            mw;
+    _Atomic(int)   mwide;
 } sc_run_t;
 
 /* One program of a batch sweep: its root in the joined nodes, how its value
@@ -2983,7 +2987,11 @@ static void sc_mark_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
 }
 
 #define SC_BATCH_MAX 16
-#define SC_MEMO_NULL INT32_MIN   /* an I64 value's null in a streamed select's memo */
+/* An I64 value v as a streamed select's memo keeps it in mw (2 or 4)
+ * bytes, the type's least value its null: whether it can. */
+static inline bool sc_memo_fits(int64_t v, int mw) {
+    return v == NULL_I64 || (mw == 2 ? v > INT16_MIN && v <= INT16_MAX : v > INT32_MIN && v <= INT32_MAX);
+}
 
 /* the entries evaluated (a program's value of one code), and the values a
  * streamed select's memo gave instead */
@@ -3098,8 +3106,9 @@ static void sc_sweep_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
             if (held >> b & 1) {
                 hits++;
                 if (c->vw == 1) { ((uint8_t*)c->vals)[k] = ((const uint8_t*)c->mvals)[e->code]; continue; }
-                int32_t x = ((const int32_t*)c->mvals)[e->code];
-                int64_t v = x == SC_MEMO_NULL ? NULL_I64 : x;
+                int64_t v;
+                if (c->mw == 2) { int16_t x = ((const int16_t*)c->mvals)[e->code]; v = x == INT16_MIN ? NULL_I64 : x; }
+                else            { int32_t x = ((const int32_t*)c->mvals)[e->code]; v = x == INT32_MIN ? NULL_I64 : x; }
                 ((int64_t*)c->vals)[k] = v;
                 if (v == NULL_I64) any_null = true;
                 else { if (v < mn) mn = v; if (v > mx) mx = v; }
@@ -3129,11 +3138,16 @@ static void sc_sweep_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
                 ((int64_t*)c->vals)[k] = v;
                 if (v == NULL_I64) any_null = true;
                 else { if (v < mn) mn = v; if (v > mx) mx = v; }
-                /* a value past an I32 is evaluated again in each chunk */
-                if (c->mdone && e->code < c->mdn && !e->oom &&
-                    (v == NULL_I64 || (v > SC_MEMO_NULL && v <= INT32_MAX))) {
-                    ((int32_t*)c->mvals)[e->code] = v == NULL_I64 ? SC_MEMO_NULL : (int32_t)v;
-                    c->mdone[w] |= (uint64_t)1 << b;
+                /* a value the memo's form cannot hold is evaluated again
+                 * in each chunk (one an I32 holds: until it is widened) */
+                if (c->mdone && e->code < c->mdn && !e->oom) {
+                    if (sc_memo_fits(v, c->mw)) {
+                        if (c->mw == 2) ((int16_t*)c->mvals)[e->code] = v == NULL_I64 ? INT16_MIN : (int16_t)v;
+                        else            ((int32_t*)c->mvals)[e->code] = v == NULL_I64 ? INT32_MIN : (int32_t)v;
+                        c->mdone[w] |= (uint64_t)1 << b;
+                    } else if (c->mw == 2 && sc_memo_fits(v, 4)) {
+                        atomic_store_explicit(&c->mwide, 1, memory_order_relaxed);
+                    }
                 }
             }
         }
@@ -3593,9 +3607,11 @@ out:
  * rest take their values from the memo, the rows as before.  A value
  * depends on its code's string alone, so it is kept by the program and the
  * domain, whatever column or plan named them.  At most the room the
- * stream gives (a program's entry: a byte a code of its domain, four for
- * an I64 value kept as an I32, and the bits; a value past an I32 is not
- * kept); a program past it runs chunk by chunk as before.
+ * stream gives (a program's entry: a byte a code of its domain, or for an
+ * I64 value two, an I16, widened to an I32 once a value needs it and the
+ * room allows; a value its form cannot hold is evaluated again in each
+ * chunk), and a bit a code; a program past it runs chunk by chunk as
+ * before.
  * Only within the stream: the close frees it, nothing outlives the query. */
 #define SC_MEMO_MAX 16
 
@@ -3605,7 +3621,8 @@ typedef struct {
     ray_t*    key_hdr;
     struct ray_sym_domain_s* dom;   /* retained */
     int64_t   dn;              /* the codes it covers, [0, dn) */
-    uint8_t   vw;              /* the program's value: 1 (a byte) or 8 (an I64, kept as an I32) */
+    uint8_t   vw;              /* the program's value: 1 (a byte) or 8 (an I64) */
+    uint8_t   mw;              /* its form here: a byte, or an I64 as an I16 (2) or I32 (4) */
     uint64_t* done;            /* [(dn + 63) / 64] the codes evaluated */
     ray_t*    d_hdr;
     void*     vals;            /* [dn] their values */
@@ -3677,7 +3694,7 @@ static sc_ment_t* sc_memo_entry(const sc_prog_t* p, int8_t out_type, int vw, str
         sc_ment_t* m = &M->e[i];
         if (m->dom == dom && m->vw == vw && m->key_len == kl && memcmp(m->key, kb, (size_t)kl) == 0) return m;
     }
-    int64_t words = (dn + 63) >> 6, mw = vw == 1 ? 1 : 4;
+    int64_t words = (dn + 63) >> 6, mw = vw == 1 ? 1 : 2;
     int64_t bytes = words * 8 + dn * mw + kl;
     if (M->ne >= SC_MEMO_MAX || bytes > M->room - M->used) return NULL;
     sc_ment_t* m = &M->e[M->ne];
@@ -3691,11 +3708,36 @@ static sc_ment_t* sc_memo_entry(const sc_prog_t* p, int8_t out_type, int vw, str
     m->dom = dom;
     m->dn = dn;
     m->vw = (uint8_t)vw;
+    m->mw = (uint8_t)mw;
     m->bytes = bytes;
     M->used += bytes;
     M->ne++;
     atomic_fetch_add_explicit(&ray_string_str_code_memo_bytes_ctr, bytes, memory_order_relaxed);
     return m;
+}
+
+/* Entry m's I64 values as I32s, within the open memo's room (a value an
+ * I16 could not hold asked for it): the values kept so far carried over.
+ * As they were when there is no room. */
+static void sc_memo_widen(sc_ment_t* m) {
+    sc_memo_t* M = g_sc_memo;
+    if (!M || m->mw != 2 || m->dn * 2 > M->room - M->used) return;
+    ray_t* hdr = NULL;
+    int32_t* v = (int32_t*)scratch_alloc(&hdr, (size_t)(m->dn * 4));
+    if (!v) return;
+    const int16_t* o = (const int16_t*)m->vals;
+    for (int64_t w = 0, words = (m->dn + 63) >> 6; w < words; w++)
+        for (uint64_t bits = m->done[w]; bits; bits &= bits - 1) {
+            int64_t i = w * 64 + __builtin_ctzll(bits);
+            v[i] = o[i] == INT16_MIN ? INT32_MIN : o[i];
+        }
+    scratch_free(m->v_hdr);
+    m->v_hdr = hdr;
+    m->vals = v;
+    m->mw = 4;
+    m->bytes += m->dn * 2;
+    M->used += m->dn * 2;
+    atomic_fetch_add_explicit(&ray_string_str_code_memo_bytes_ctr, m->dn * 2, memory_order_relaxed);
 }
 
 /* Program p over the column it reads: the codes the rows name marked and
@@ -3766,7 +3808,8 @@ static ray_t* sc_run(ray_graph_t* g, const sc_prog_t* p, int8_t out_type) {
     res->len = n;
     c.out = ray_data(res);
     c.out_type = out_type;
-    if (memo) { c.mdone = memo->done; c.mvals = memo->vals; c.mdn = memo->dn; }
+    if (memo) { c.mdone = memo->done; c.mvals = memo->vals; c.mdn = memo->dn; c.mw = memo->mw; }
+    atomic_init(&c.mwide, 0);
     if (dom == ray_sym_runtime_domain()) ray_sym_strings_borrow(&c.rt, &c.rt_n);
     if (!c.rt) c.dom = dom;
     c.raw_ok = !hit && c.dom && dom != ray_sym_runtime_domain() ? ray_sym_domain_raw_pin(c.dom, &c.raw) : false;
@@ -3837,6 +3880,8 @@ static ray_t* sc_run(ray_graph_t* g, const sc_prog_t* p, int8_t out_type) {
         w0 = w1;
     }
     if (any_null) res->attrs |= RAY_ATTR_HAS_NULLS;
+    /* values an I16 could not hold: the later chunks keep them as I32s */
+    if (memo && atomic_load_explicit(&c.mwide, memory_order_relaxed)) sc_memo_widen(memo);
     atomic_fetch_add_explicit(&ray_string_str_code_runs_ctr, 1, memory_order_relaxed);
 out:
     if (c.raw_ok) ray_sym_domain_raw_unpin(c.dom);
