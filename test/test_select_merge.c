@@ -468,6 +468,10 @@ static int open_fds(void) {
  * the answer the materialised one; a cancel anywhere leaves no file open;
  * with no spill file to be had, the query runs as written. */
 static test_result_t test_select_stream_spill(void) {
+    /* four workers: the dumps' and read-backs' buffers (counted in the
+     * room) the same on every box */
+    ray_pool_destroy();
+    TEST_ASSERT(ray_pool_init_total(4) == RAY_OK, "a pool of four");
     ray_t* r = ray_eval_str(
         "(do (set i (til 20000))"
         " (set G (table [i k h s s2 u v w t d]"
@@ -499,15 +503,6 @@ static test_result_t test_select_stream_spill(void) {
     ray_stream_test_sink_room(INT64_C(1) << 17);
     test_result_t res = spill_cases(queries, sizeof(queries) / sizeof(queries[0]));
     if (res.status != TEST_PASS) return res;
-    /* some room: some partitions written, the rest counted in memory */
-    ray_stream_test_sink_room(INT64_C(3) << 19);
-    {
-        static const char* const some[] = {
-            "{from: (select {from: G k: k i: i u: u}) by: k di: (count (distinct i)) du: (count (distinct u)) c: (count i) asc: k}",
-        };
-        res = spill_cases(some, 1);
-        if (res.status != TEST_PASS) return res;
-    }
     /* chunks of many tasks: the dumps and the rebuild on the pool */
     r = ray_eval_str("(do (set j (til 300000)) (set B (table [j k u] (list j (% j 7) (% (* j 13) 50021)))) 0)");
     TEST_ASSERT(r && !RAY_IS_ERR(r), "large spill fixture"); drop(r);
@@ -521,6 +516,21 @@ static test_result_t test_select_stream_spill(void) {
         res = spill_cases(large, sizeof(large) / sizeof(large[0]));
         if (res.status != TEST_PASS) return res;
     }
+    /* room for the sets' last doubling but a part: those partitions are
+     * written once, the rest counted in memory */
+    ray_stream_test_sink_room(INT64_C(6) << 20);
+    {
+        static const char* const mix[] = {
+            "{from: (select {from: B k: (% j 3) j: j}) by: k dj: (count (distinct j)) asc: k}",
+        };
+        int64_t c0[3], c1[3];
+        ray_cd_stream_test_counts(c0);
+        res = spill_cases(mix, 1);
+        if (res.status != TEST_PASS) return res;
+        ray_cd_stream_test_counts(c1);
+        TEST_ASSERT_FMT(c1[0] > c0[0] && c1[1] > c0[1], "partitions written %lld, kept in memory %lld",
+                        (long long)(c1[0] - c0[0]), (long long)(c1[1] - c0[1]));
+    }
     ray_stream_test_sink_room(INT64_C(1) << 17);
     {
         static const char* const large0[] = {
@@ -530,8 +540,10 @@ static test_result_t test_select_stream_spill(void) {
         if (res.status != TEST_PASS) return res;
     }
     /* a cancel before every third dispatch: a cancel error or the answer,
-     * and never a spill file left open (half a set's least footprint of
-     * room: partitions written each chunk, read back in a few batches) */
+     * and never a spill file left open; some cancels after a spill, some
+     * stopping the read-back (a room below the sets' least footprint and
+     * the workers' buffers: every set written each chunk, read back a
+     * partition a dispatch) */
     ray_stream_test_chunk_rows(4096);
     ray_stream_test_sink_room(INT64_C(1) << 19);
     {
@@ -544,13 +556,9 @@ static test_result_t test_select_stream_spill(void) {
 #if defined(__linux__)
         int fds0 = open_fds();
 #endif
-        /* the bytes a whole run writes: a cancel after all of them lands in
-         * the finish, most of it the read-back */
-        int64_t sp_all = ray_cd_stream_test_spill_bytes();
-        ray_t* full = ray_eval_str(q);
-        sp_all = ray_cd_stream_test_spill_bytes() - sp_all;
-        drop(full);
-        int cancelled = 0, spilled_cancels = 0, finish_cancels = 0;
+        int64_t c0[3];
+        ray_cd_stream_test_counts(c0);
+        int cancelled = 0, spilled_cancels = 0;
         for (uint32_t k = 1; k <= 3000; k += 3) {
             uint64_t skips = ray_pool_skips(ray_pool_get());
             int64_t sp0 = ray_cd_stream_test_spill_bytes();
@@ -570,7 +578,6 @@ static test_result_t test_select_stream_spill(void) {
                 TEST_ASSERT_FMT(is_cancel, "cancel at dispatch %u: an error other than cancel", k);
                 cancelled++;
                 spilled_cancels += ray_cd_stream_test_spill_bytes() > sp0;
-                finish_cancels += ray_cd_stream_test_spill_bytes() - sp0 == sp_all;
                 continue;
             }
             ray_t* gb = ray_ser(got);
@@ -582,8 +589,11 @@ static test_result_t test_select_stream_spill(void) {
             if (!ray_pool_skipped(ray_pool_get(), skips)) break;
         }
         drop(wb);
-        TEST_ASSERT_FMT(cancelled > 0 && spilled_cancels > 0 && finish_cancels > 0 && sp_all > 0,
-                        "cancels %d, after a spill %d, in the finish %d", cancelled, spilled_cancels, finish_cancels);
+        int64_t c1[3];
+        ray_cd_stream_test_counts(c1);
+        TEST_ASSERT_FMT(cancelled > 0 && spilled_cancels > 0 && c1[2] > c0[2],
+                        "cancels %d, after a spill %d, in the read-back %lld", cancelled, spilled_cancels,
+                        (long long)(c1[2] - c0[2]));
     }
     /* more groups, states and strings than the room (which they cannot
      * spill): run as written */
@@ -621,6 +631,8 @@ static test_result_t test_select_stream_spill(void) {
 static void stream_spill_teardown(void) {
     ray_pool_test_cancel_at(0, false);
     ray_clear_interrupt();
+    ray_pool_destroy();
+    (void)ray_pool_init_total(0);
     stream_teardown();
 }
 

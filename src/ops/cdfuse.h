@@ -170,7 +170,9 @@ bool ray_cd_bounded_preferred(ray_t* tbl, ray_t* key, ray_t* val, ray_t* sel,
  * finish reads them back a batch within the room at a time (an "io" error
  * when no file can be made or written).  close frees all and closes the
  * file, which is unlinked from the start.  test_spill_bytes: the bytes
- * every stream so far wrote to its spill file. */
+ * every stream so far wrote to its spill file; test_counts: at finishes
+ * that read back, the partitions written [0] and the partitions with pairs
+ * never written [1], and the read-backs a cancel stopped [2]. */
 typedef struct ray_cd_stream_s ray_cd_stream_t;
 ray_cd_stream_t* ray_cd_stream_open(int8_t val_type, int64_t budget);
 ray_t*  ray_cd_stream_push(ray_cd_stream_t* s, const int64_t* row_gid, int64_t n_groups, ray_t* val_col);
@@ -178,6 +180,7 @@ ray_t*  ray_cd_stream_finish(ray_cd_stream_t* s, int64_t n_groups);
 int64_t ray_cd_stream_bytes(const ray_cd_stream_t* s);
 void    ray_cd_stream_set_room(ray_cd_stream_t* s, int64_t bytes);
 int64_t ray_cd_stream_test_spill_bytes(void);
+void    ray_cd_stream_test_counts(int64_t out[3]);
 void    ray_cd_stream_close(ray_cd_stream_t* s);
 
 #endif /* RAY_OPS_CDFUSE_H */

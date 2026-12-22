@@ -2385,6 +2385,16 @@ int64_t ray_cd_stream_test_spill_bytes(void) {
     return atomic_load_explicit(&g_cds_spill_bytes, memory_order_relaxed);
 }
 
+/* ray_cd_stream_test_counts: at the finishes that read back, the partitions
+ * written and those never written that had pairs; read-backs cancelled. */
+static _Atomic(int64_t) g_cds_parts_spilled, g_cds_parts_kept, g_cds_rebuild_cancels;
+
+void ray_cd_stream_test_counts(int64_t out[3]) {
+    out[0] = atomic_load_explicit(&g_cds_parts_spilled, memory_order_relaxed);
+    out[1] = atomic_load_explicit(&g_cds_parts_kept, memory_order_relaxed);
+    out[2] = atomic_load_explicit(&g_cds_rebuild_cancels, memory_order_relaxed);
+}
+
 struct ray_cd_stream_s {
     cdb_ctx_t   c;        /* first: the stream is its pool tasks' context */
     ray_pool_t* pool;
@@ -2815,7 +2825,9 @@ static ray_t* cds_rebuild_run(ray_cd_stream_t* s, bool par) {
     /* the partitions never written are counted: their sets go */
     for (uint32_t p = 0; p < P; p++) {
         cdb_set_t* st = &c->sets[p];
+        if (s->spilled[p]) atomic_fetch_add_explicit(&g_cds_parts_spilled, 1, memory_order_relaxed);
         if (s->spilled[p] || !st->blk) continue;
+        if (st->n) atomic_fetch_add_explicit(&g_cds_parts_kept, 1, memory_order_relaxed);
         s->live -= (int64_t)st->bytes;
         cdb_free_set(st);
     }
@@ -2860,7 +2872,10 @@ static ray_t* cds_rebuild_run(ray_cd_stream_t* s, bool par) {
             s->live -= (int64_t)(st->bytes + st->obytes);
             cdb_free_set(st);
         }
-        if (!ok) return ray_error("cancel", "interrupted");
+        if (!ok) {
+            atomic_fetch_add_explicit(&g_cds_rebuild_cancels, 1, memory_order_relaxed);
+            return ray_error("cancel", "interrupted");
+        }
         if (atomic_load_explicit(&s->ioerr, memory_order_relaxed)) return ray_error("io", "count distinct: spill read");
     }
     return NULL;
