@@ -87,6 +87,20 @@ The reader memory-maps the input, splits it into chunks, parses chunks in parall
 
 Signature: `(.csv.write tbl "path")`. Writes `tbl` with a header row and comma delimiter. Returns `0` on success.
 
+`F64` cells are written with 17 significant digits (`%.17g`, with a `.` as the decimal mark whatever the locale), so a schema-less `.csv.read` gives back the same values; `F32` cells are widened to `F64` first. A whole value gets a `.0`, so that a column of whole values reads back as `F64` and not `I64`: `150.0` is written `150.0`, `-0.0` is written `-0.0`, 2^53 is written `9007199254740992.0`. A value that prints with a fraction (`0.10000000000000001`) or an exponent (`1e+17`, `1e-300`) is written as it prints, and a null as an empty cell. Earlier versions wrote whole values without the `.0` (`150`, `-0`), so a column of only whole values read back as `I64`; to read such a file as floats, pass the types, as in `(.csv.read [F64] "path")`.
+
+An explicit `I64` type no longer reads these cells: `(.csv.read [I64] "path")` of a file now written with `150.0` gives a null (`0Nl`) in that cell with no error, and with `{strict: true}` the read fails with `"150.0" is not an I64`. To get integers, read the column as `F64` with `{strict: true}`, so that a cell that is not a finite number (`nan`, `inf`, `1e309`) is an error and not a null; refuse empty cells, which are nulls in both modes; and cast with `(as 'I64 col)` only when every value is whole and its magnitude is below 2^63 (`9223372036854775808.0`, exact in `F64`), since `as` drops a fraction (`2.5` gives `2`) and clamps a value past the range (`1e300` gives `9223372036854775807`), and -2^63 is the `I64` null. The bound is exact, not conservative: the largest whole `F64` below it, 2^63-1024, converts. This converts the float values the file holds, not the integer text: a cell is rounded to the nearest `F64` when read, so an integer past 2^53 written as text (`9007199254740993`) may come back as a neighbour (`9007199254740992`). Or cast the column to `I64` before `.csv.write`, so its cells are written without `.0`. Files written by earlier versions still have `150` cells, which an `[I64]` read takes as before.
+
+The example below is one `do` form, so a failed read or check stops it before the cast, whether it runs in a script or is pasted into the REPL; `px` is local and never holds an earlier file's values. Do not split it into separate lines: the REPL goes on to the next line after an error.
+
+```lisp
+(do
+  (let px (at (.csv.read {strict: true} [F64] "/tmp/rayforce-prices.csv") 'Price))  ;; parse error on nan, inf, 1e309
+  (if (any (nil? px)) (raise "Price has an empty cell"))
+  (if (not (all (and (== px (floor px)) (< (abs px) 9223372036854775808.0)))) (raise "Price has a fraction or is past the I64 range"))
+  (as 'I64 px))  ;; [150 200 300] for cells 150.0 200.0 300.0
+```
+
 Errors: `type` (tbl isn't a table, path isn't a string), `domain` (empty path), `io` on write failure.
 
 ```lisp
