@@ -22553,6 +22553,7 @@ static ray_t* edge_skip_walk_form(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk) 
  * fallback, not the builtin's first cell (#1674).  Over `expr` as given,
  * helpers already inlined; returns the value, owned, or an error. */
 static ray_t* eval_expr_whole_column_impl(ray_t* expr, ray_t* tbl);
+static bool rw_arm_fx_only(ray_t* e, ray_t* tbl);
 static ray_t* edge_if_one_whole(ray_t* e, ray_t* tbl, bool tests);
 static bool if_arm_values(ray_t* a, ray_t* whole, ray_t* tbl, int64_t nrows, bool* off, int depth);
 static bool if_arms_values(ray_t* a, ray_t* tbl, int64_t nrows, bool* off, int depth);
@@ -23135,6 +23136,16 @@ static bool empty_probe_is_call(ray_t* e) {
 
 static void empty_probe_err_drop(ray_t* err);
 
+/* `expr` over the rows `idx` of `tbl`, as a table of their own: an `if`
+ * in it chooses per row as over the whole table (query_eval_bound). */
+static __attribute__((noinline, cold)) ray_t* group_rows_eval(ray_t* expr, ray_t* tbl, ray_t* idx) {
+    ray_t* sub = ray_at_fn(tbl, idx);
+    if (!sub || RAY_IS_ERR(sub)) return sub ? sub : ray_error("oom", NULL);
+    ray_t* v = eval_expr_whole_column_impl(expr, sub);
+    ray_release(sub);
+    return v;
+}
+
 static ray_t* nonagg_eval_per_group_impl(ray_t* expr, ray_t* tbl,
                                          idx_feeder_fn feeder, void* fstate,
                                          int64_t n_groups) {
@@ -23172,6 +23183,11 @@ static ray_t* nonagg_eval_per_group_impl(ray_t* expr, ray_t* tbl,
     ray_t* result = NULL;       /* typed vec OR list col */
     int direct_typed = 0;       /* non-zero → result is a typed vec */
     int8_t typed_t = 0;         /* atom type sentinel for the typed path */
+    /* an effect only in an arm of an `if` whose condition reads a
+     * whole-column verb: each group's rows read as a table of their own,
+     * the arm run once when a row takes it, never over no rows, as in
+     * the select without by: (rw_arm_fx, #2858) */
+    bool arm_fx = rw_arm_fx_only(expr, tbl);
     if (n_groups == 0) {
         /* No group to walk, but the column must still exist.  Probe the
          * expression once over an EMPTY slice of every referenced column so
@@ -23194,7 +23210,7 @@ static ray_t* nonagg_eval_per_group_impl(ray_t* expr, ray_t* tbl,
                 g_active_query_group_idx = empty_idx;
                 g_active_query_group_tbl = tbl;
                 g_active_query_group_depth = ray_env_scope_depth();   /* just above our own frame */
-                ray_t* cell = ray_eval(expr);
+                ray_t* cell = arm_fx ? group_rows_eval(expr, tbl, empty_idx) : ray_eval(expr);
                 g_active_query_group_idx = prev_group_idx;
                 g_active_query_group_tbl = prev_group_tbl;
                 g_active_query_group_depth = prev_group_depth;
@@ -23243,7 +23259,7 @@ static ray_t* nonagg_eval_per_group_impl(ray_t* expr, ray_t* tbl,
         g_active_query_group_tbl = tbl;
         g_active_query_group_depth = ray_env_scope_depth();   /* just above our own frame */
         ray_eval_share_t* share = eval_share_open(expr, tbl, pure);
-        ray_t* cell = ray_eval(expr);
+        ray_t* cell = arm_fx ? group_rows_eval(expr, tbl, idx_list) : ray_eval(expr);
         ray_eval_share_end(share);
         g_active_query_group_idx = prev_group_idx;
         g_active_query_group_tbl = prev_group_tbl;
@@ -26557,6 +26573,10 @@ typedef struct {
     ray_t*  tbl;
     int64_t nrows;
     int64_t next;           /* the next hidden name (rw_eval_call) */
+    bool    fx;             /* an arm may have an effect (rw_arm_fx) */
+    const uint8_t* reach;   /* under fx: the rows whose value of the piece
+                             * being read counts, NULL for all (rw_arm,
+                             * rw_arg_reach) */
 } rw_ctx_t;
 
 static ray_t* rw_value(ray_t* e, rw_ctx_t* c, int depth);
@@ -26808,6 +26828,37 @@ static __attribute__((noinline, cold)) ray_t* rw_if_text_other(ray_t* e, ray_t* 
     return cv;
 }
 
+/* The arm `x` of an `if`, read by rw_value with `rows` the rows that take
+ * it, so an `if` in it under fx chooses among those rows alone. */
+static ray_t* rw_arm(ray_t* x, const uint8_t* rows, rw_ctx_t* c, int depth) {
+    const uint8_t* sv = c->reach;
+    c->reach = rows;
+    ray_t* v = rw_value(x, c, depth + 1);
+    c->reach = sv;
+    return v;
+}
+
+/* Under fx: does no row reach the `if` being read, there being none or
+ * `reach` marking none? */
+static bool rw_unreached(const uint8_t* reach, const rw_ctx_t* c) {
+    for (int64_t r = 0; r < c->nrows; r++) if (!reach || reach[r]) return false;
+    return true;
+}
+
+/* Which arms of the `if` chain `e`, no row reaching its pair `i`, may type
+ * the value: the pair's (*t) or the rest (*f), each only without an effect.
+ * NULL when one may; with none, a null of I64 that no kept row reads, as a
+ * value no arm gives (its type unknown without running an effect). */
+static ray_t* rw_unreached_arms(ray_t* e, int64_t i, rw_ctx_t* c, int depth, bool* t, bool* f) {
+    ray_t** es = (ray_t**)ray_data(e);
+    *t = rw_pure(es[i + 1], c->tbl, depth + 1);
+    *f = true;
+    for (int64_t k = i + 2; k < e->len && *f; k++) *f = rw_pure(es[k], c->tbl, depth + 1);
+    if (*t || *f) return NULL;
+    ray_t* z = ray_typed_null(-RAY_I64);
+    return z ? z : ray_error("oom", NULL);
+}
+
 /* The `if` chain `e` from its pair `i` on, over the rows `reach` marks (the
  * rows no earlier condition took; NULL for all).  A condition that is one
  * value (an atom, or one cell over several rows) chooses its arm, as the
@@ -26820,7 +26871,11 @@ static __attribute__((noinline, cold)) ray_t* rw_if_text_other(ray_t* e, ray_t* 
 static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     int64_t n = e->len;
-    if (i == n - 1) return rw_value(es[n - 1], c, depth + 1);
+    /* an `if` in an arm of one with an effect (rw_arm_fx) is reached by the
+     * rows that take that arm: an arm of its own that only other rows take
+     * is not run (rw_arm) */
+    if (RAY_UNLIKELY(c->fx) && !reach) reach = c->reach;
+    if (i == n - 1) return rw_arm(es[n - 1], reach, c, depth);
     ray_t* pe = es[i];
     ray_t* be = es[i + 1];
     int64_t next = i + 2;
@@ -26844,7 +26899,14 @@ static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, i
         bool t = cc && !RAY_IS_ERR(cc) && is_truthy(cc);
         if (ca) ray_release(cc);
         ray_release(cv);
-        ray_t* v = t ? rw_value(be, c, depth + 1) : rw_chain(e, next, reach, c, depth);
+        /* no row reaches it: the arm it takes is not run for an effect */
+        if (RAY_UNLIKELY(c->fx) && rw_unreached(reach, c)) {
+            bool pt, pf;
+            ray_t* z = rw_unreached_arms(e, i, c, depth, &pt, &pf);
+            if (z) return z;
+            if (t ? !pt : !pf) t = !t;
+        }
+        ray_t* v = t ? rw_arm(be, reach, c, depth) : rw_chain(e, next, reach, c, depth);
         /* An `if` whose arms have no common type, left to the evaluator:
          * its one value stands for every row, as OP_IF spreads it beside a
          * column arm when the arms have one (#2104) */
@@ -26860,15 +26922,34 @@ static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, i
     if (!t) { ray_release(cv); return ray_error("oom", NULL); }
     if (!rw_truth(cv, nr, t)) { scratch_free(thdr); ray_release(cv); return ray_error("oom", NULL); }
     bool sel_t = nr == 0, sel_f = nr == 0;
-    /* its arms blend per row: a one-value `if` in one keeps its refusal
-     * under an update by: (compile_if_mix) */
-    g_if_mix.rowarm++;
+    /* under fx, the rows that take the then arm (rw_arm) */
+    ray_t* tkhdr = NULL;
+    uint8_t* tk = NULL;
+    if (RAY_UNLIKELY(c->fx)) {
+        tk = (uint8_t*)scratch_alloc(&tkhdr, (size_t)(nr > 0 ? nr : 1));
+        if (!tk) { scratch_free(thdr); ray_release(cv); return ray_error("oom", NULL); }
+    }
     for (int64_t r = 0; r < nr; r++) {
         bool in = !reach || reach[r];
         sel_t |= in && t[r];
         sel_f |= in && !t[r];
+        if (tk) tk[r] = in && t[r];
         t[r] = in && !t[r];                     /* now: the rows the rest reaches */
     }
+    /* no row reaches the `if`: an arm with an effect is not run, the
+     * value typed by the arms without one */
+    if (RAY_UNLIKELY(c->fx) && (nr == 0 || (!sel_t && !sel_f))) {
+        ray_t* z = rw_unreached_arms(e, i, c, depth, &sel_t, &sel_f);
+        if (z) {
+            scratch_free(tkhdr);
+            scratch_free(thdr);
+            ray_release(cv);
+            return z;
+        }
+    }
+    /* its arms blend per row: a one-value `if` in one keeps its refusal
+     * under an update by: (compile_if_mix) */
+    g_if_mix.rowarm++;
     ray_t* out;
     if (!sel_t) {
         /* the rest alone; an atom or another shape takes the rows through
@@ -26881,7 +26962,7 @@ static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, i
             out = rw_blend(cv, ev, ev, fe ? fe : be, fe, c);
         }
     } else {
-        ray_t* tv = rw_value(be, c, depth + 1);
+        ray_t* tv = rw_arm(be, tk, c, depth);
         if (RAY_IS_ERR(tv)) { ray_release(cv); out = tv; }
         else if (!sel_f) {
             /* the then arm alone; an atom or an arm of another shape takes
@@ -26897,6 +26978,7 @@ static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, i
         }
     }
     g_if_mix.rowarm--;
+    scratch_free(tkhdr);
     scratch_free(thdr);
     if (RAY_UNLIKELY(n == 4 && (!sel_t || !sel_f)) && out && !RAY_IS_ERR(out))
         out = rw_if_text_other(e, out, sel_t ? es[3] : es[2], c, depth);
@@ -26904,6 +26986,77 @@ static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, i
 }
 
 static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, int depth);
+
+static bool hoist_fn_elementwise(ray_t* fn);
+/* Does the builtin `fn` give row r of its value from row r of its argument
+ * `i`, and from no other row of it?  An element-wise builtin; or the tested
+ * or text argument of one that reads the others whole.  Not one that moves
+ * or combines rows (reverse, sums, first), nor any other: unknown. */
+static bool rw_arg_keeps_rows(ray_t* fn, int64_t i) {
+    if (hoist_fn_elementwise(fn) || (fn->attrs & RAY_FN_ROWWISE)) return true;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    static const void* const one[] = {
+        (const void*)ray_upper_fn, (const void*)ray_lower_fn, (const void*)ray_trim_fn, (const void*)ray_strlen_fn,
+        (const void*)ray_extract_yyyy_fn, (const void*)ray_extract_mm_fn, (const void*)ray_extract_dd_fn,
+        (const void*)ray_extract_hh_fn, (const void*)ray_extract_minute_fn, (const void*)ray_extract_ss_fn,
+        (const void*)ray_extract_dow_fn, (const void*)ray_extract_doy_fn,
+        (const void*)ray_in_eval_fn, (const void*)ray_not_in_fn, (const void*)ray_within_fn,
+        (const void*)ray_like_fn, (const void*)ray_substr_fn, (const void*)ray_replace_fn, (const void*)ray_str_find_fn,
+    };
+    for (size_t k = 0; i == 1 && k < sizeof one / sizeof *one; k++) if (one[k] == f) return true;
+    return false;
+}
+
+/* The rows whose value of the argument `i` of the builtin call `e` counts
+ * (c->reach), those of the call counting where c->reach marks: the same
+ * where the call keeps the rows, else all of them when any row counts, as
+ * (reverse x) gives the first row x's last. */
+static const uint8_t* rw_arg_reach(ray_t* e, int64_t i, const rw_ctx_t* c) {
+    if (!c->fx || !c->reach || rw_arg_keeps_rows(ray_env_get_head(((ray_t**)ray_data(e))[0]->i64), i) ||
+        rw_unreached(c->reach, c)) return c->reach;
+    return NULL;
+}
+
+/* rw_eval_call_taken under fx, where no argument is evaluated again: the
+ * arm the planned `if` `a`, free of effects, takes for its one element,
+ * read before a later argument's effect may change what it reads, and
+ * appended with its hidden name `hid` to `*arms`.  NULL, or the oom error. */
+static __attribute__((noinline, cold)) ray_t* rw_arm_note(ray_t* a, ray_t* hid, ray_t** arms, rw_ctx_t* c, int depth) {
+    ray_t* v = rw_chain(a, 1, NULL, c, depth + 1);
+    if (RAY_IS_ERR(v)) {
+        if (strcmp(ray_err_code(v), "oom") == 0) return v;
+        rw_swallow(v);   /* the planned value stands */
+        return NULL;
+    }
+    ray_t* l = *arms ? *arms : ray_list_new(2);
+    *arms = NULL;
+    if (l && !RAY_IS_ERR(l)) {
+        ray_t* nx = ray_list_append(l, hid);
+        if (!nx || RAY_IS_ERR(nx)) { ray_release(l); l = nx; }
+        else l = nx;
+    }
+    if (l && !RAY_IS_ERR(l)) {
+        ray_t* nx = ray_list_append(l, v);
+        if (!nx || RAY_IS_ERR(nx)) { ray_release(l); l = nx; }
+        else l = nx;
+    }
+    ray_release(v);
+    if (!l || RAY_IS_ERR(l)) return l ? l : ray_error("oom", NULL);
+    *arms = l;
+    return NULL;
+}
+
+/* rw_eval_call's call `x` again, after it raised length (`err`), over the
+ * arms rw_arm_note noted. */
+static __attribute__((noinline, cold)) ray_t* rw_eval_call_noted(ray_t* x, ray_t* err, ray_t* arms) {
+    ray_t** as = (ray_t**)ray_data(arms);
+    rw_swallow(err);   /* the first error is not the answer */
+    for (int64_t i = 0; i + 1 < arms->len; i += 2) {
+        ray_err_t berr = ray_env_set_local_rows(as[i]->i64, as[i + 1], 1);
+        if (berr != RAY_OK) return ray_error(ray_err_code_str(berr), "row-wise: cannot bind a local (%s)", ray_err_code_str(berr));
+    }
+    return rw_force(ray_eval(x));
+}
 
 /* rw_eval_call's call `x` of `e` again, after it raised length (`err`),
  * each hidden name of an argument `if` the planner gave as a one-element
@@ -26943,48 +27096,59 @@ static __attribute__((noinline, cold)) ray_t* rw_eval_call_taken(ray_t* e, ray_t
  * after a `let` in a later argument had rebound it: `(== a (let a (if c x
  * y)))` compared the new `a` with itself and kept every row (#1603).
  * Literals, and the arguments after the last such one, are left for the
- * call, which reaches them in the same order.  The hidden names, and what a
+ * call, which reaches them in the same order; one of those with an effect
+ * (in an arm, rw_arm_fx) is evaluated here too, so the call made again
+ * after a length error never runs it twice.  The hidden names, and what a
  * `let` in an argument binds, go to the innermost scope, as a `let` there
  * binds (query_eval_rowwise_if pushes one for the expression). */
 static ray_t* rw_eval_call(ray_t* e, rw_ctx_t* c, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     int64_t last = 0;
     for (int64_t i = 1; i < e->len; i++)
-        if (rw_has_if(es[i], c->tbl, depth + 1)) last = i;
+        if (rw_has_if(es[i], c->tbl, depth + 1) || (RAY_UNLIKELY(c->fx) && !query_expr_effect_free(es[i]))) last = i;
     ray_t* x = ray_list_new((int32_t)e->len);
     if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
     ray_t* out = NULL;
+    ray_t* arms = NULL;   /* rw_arm_note */
     bool one = false;   /* an `if` argument of one value over several rows */
     for (int64_t i = 0; i < e->len && !out; i++) {
         ray_t* a = es[i];
         ray_t* hid = NULL;
         bool has_if = i > 0 && i <= last && rw_has_if(a, c->tbl, depth + 1);
-        bool reads = i > 0 && i < last && !(a->attrs & ATTR_QUOTED) &&
+        bool reads = i > 0 && i <= last && !has_if && !(a->attrs & ATTR_QUOTED) &&
                      (a->type == -RAY_SYM || a->type == RAY_LIST);
         if (has_if || reads) {
             uint8_t rows = 1;
             ray_t* v;
-            if (has_if) v = rw_value(a, c, depth + 1);
-            else {
+            const uint8_t* reach = c->reach;
+            if (has_if) {
+                c->reach = rw_arg_reach(e, i, c);
+                v = rw_value(a, c, depth + 1);
+            } else {
                 v = ray_eval(a);
                 rows = ray_eval_last_rows();
                 v = rw_force(v);
             }
-            if (RAY_IS_ERR(v)) { out = v; break; }
+            if (RAY_IS_ERR(v)) { c->reach = reach; out = v; break; }
             char nm[32];
             int ln = snprintf(nm, sizeof nm, "#if%lld", (long long)c->next++);
             int64_t s = plan_name_intern(nm, ln);
-            if (s < 0) { ray_release(v); out = ray_error("oom", NULL); break; }
+            if (s < 0) { c->reach = reach; ray_release(v); out = ray_error("oom", NULL); break; }
             /* one value, as the planner gives an `if` of a one-value
              * condition: read as the arm it takes if the call raises
              * length (below), over one row too, where (til 4) beside it
              * is longer than the rows */
-            one |= has_if && ray_is_vec(v) && v->len == 1;
+            bool one_v = has_if && ray_is_vec(v) && v->len == 1;
+            one |= one_v;
             ray_err_t berr = ray_env_set_local_rows(s, v, rows);
             ray_release(v);
-            if (berr != RAY_OK) { out = ray_error(ray_err_code_str(berr), "row-wise: cannot bind a local (%s)", ray_err_code_str(berr)); break; }
+            if (berr != RAY_OK) { c->reach = reach; out = ray_error(ray_err_code_str(berr), "row-wise: cannot bind a local (%s)", ray_err_code_str(berr)); break; }
             hid = ray_sym(s);
-            if (!hid || RAY_IS_ERR(hid)) { out = hid ? hid : ray_error("oom", NULL); break; }
+            if (!hid || RAY_IS_ERR(hid)) { c->reach = reach; out = hid ? hid : ray_error("oom", NULL); break; }
+            if (RAY_UNLIKELY(c->fx) && one_v && rw_if_kind(a, c->tbl) && query_expr_effect_free(a))
+                out = rw_arm_note(a, hid, &arms, c, depth);
+            c->reach = reach;
+            if (RAY_UNLIKELY(out != NULL)) { ray_release(hid); break; }
             a = hid;
         }
         ray_t* nx = ray_list_append(x, a);
@@ -27001,8 +27165,10 @@ static ray_t* rw_eval_call(ray_t* e, rw_ctx_t* c, int depth) {
          * call reads the arm the `if` takes, an atom 1 (#2131).  Read so
          * once more. */
         if (RAY_UNLIKELY(one) && RAY_IS_ERR(out) && strcmp(ray_err_code(out), "length") == 0)
-            out = rw_eval_call_taken(e, x, out, c, depth);
+            out = !c->fx ? rw_eval_call_taken(e, x, out, c, depth)
+                : arms && query_expr_effect_free(x) ? rw_eval_call_noted(x, out, arms) : out;
     }
+    if (arms) ray_release(arms);
     ray_release(x);
     return out;
 }
@@ -27076,7 +27242,11 @@ static ray_t* rw_eval_try(ray_t* e, rw_ctx_t* c, int depth) {
  * rows as every query local is (ray_env_set_query_local). */
 static ray_t* rw_eval_let(ray_t* e, rw_ctx_t* c, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
+    /* what reads the name may read any row of it (rw_arg_reach) */
+    const uint8_t* reach = c->reach;
+    if (RAY_UNLIKELY(reach != NULL) && !rw_unreached(reach, c)) c->reach = NULL;
     ray_t* v = rw_eval_arg(es[2], c, depth);
+    c->reach = reach;
     if (RAY_IS_ERR(v)) return v;
     ray_err_t err = ray_env_set_local_rows(es[1]->i64, v, 1);
     if (err != RAY_OK) {
@@ -27140,7 +27310,9 @@ static ray_t* rw_value(ray_t* e, rw_ctx_t* c, int depth) {
     uint32_t sv = ray_if_cell_decline;
     ray_if_cell_decline = 0;
     g->if_cell_catch = true;
-    ray_op_t* op = compile_expr_dag(g, e);
+    /* a piece with an effect is never planned: the walk below reaches
+     * its `if`s, and runs an arm only when a row takes it (rw_arm_fx) */
+    ray_op_t* op = RAY_UNLIKELY(c->fx) && !query_expr_effect_free(e) ? NULL : compile_expr_dag(g, e);
     ray_t* out = NULL;
     if (op) {
         op = ray_optimize(g, op);
@@ -27186,9 +27358,11 @@ static ray_t* rw_value(ray_t* e, rw_ctx_t* c, int depth) {
     return rw_force(ray_eval(e));
 }
 
-/* Is `e` free of effects?  An `if` is when its parts are; a builtin call
- * with one in an argument when the call and that argument are. */
-static bool rw_pure(ray_t* e, ray_t* tbl, int depth) {
+/* rw_pure, and rw_arm_fx's walk.  `fx`: 0, `e` free of effects; 1, an
+ * effect only in an arm of an `if` whose conditions, free of effects,
+ * read a whole-column verb (wv_if_conds_whole); 2, `e` is in such an arm,
+ * so any effect it has is the arm's own. */
+static bool rw_judge(ray_t* e, ray_t* tbl, int depth, int fx) {
     int kind = depth > 32 ? 0 : rw_if_kind(e, tbl);
     if (!kind && depth <= 32 && rw_has_if(e, tbl, depth)) {
         /* a builtin call: the call with each such argument read as a
@@ -27203,28 +27377,59 @@ static bool rw_pure(ray_t* e, ray_t* tbl, int depth) {
         if (!ok) g_plan_oom = true;
         for (int64_t i = 0; i < e->len && ok; i++) {
             bool sub = i > 0 && rw_has_if(es[i], tbl, depth + 1);
-            if (sub && !rw_pure(es[i], tbl, depth + 1)) { ok = false; break; }
+            if (sub && !rw_judge(es[i], tbl, depth + 1, fx)) { ok = false; break; }
             ray_t* nx = ray_list_append(x, sub ? zero : es[i]);
             if (!nx || RAY_IS_ERR(nx)) { ray_error_free(nx); g_plan_oom = true; ok = false; break; }
             x = nx;
         }
-        if (ok) { x->attrs = e->attrs; ok = query_expr_effect_free(x); }
+        if (ok && fx < 2) { x->attrs = e->attrs; ok = query_expr_effect_free(x); }
         if (zero) { if (RAY_IS_ERR(zero)) ray_error_free(zero); else ray_release(zero); }
         if (x) { if (RAY_IS_ERR(x)) ray_error_free(x); else ray_release(x); }
         return ok;
     }
-    if (!kind) return edge_skip_effect_free(e);
+    if (!kind) return fx == 2 || edge_skip_effect_free(e);
     ray_t** es = (ray_t**)ray_data(e);
-    for (int64_t i = 1; i < e->len; i++)
-        if (!rw_pure(es[i], tbl, depth + 1)) return false;
-    return true;
+    bool fx_arm = false;
+    for (int64_t i = 1; i < e->len; i++) {
+        if (rw_judge(es[i], tbl, depth + 1, 0)) continue;
+        bool cond = (i & 1) && i + 1 < e->len;
+        if (!fx || cond || !rw_judge(es[i], tbl, depth + 1, 2)) return false;
+        fx_arm = true;
+    }
+    /* an `if` in such an arm (fx 2) chooses among the rows that take the
+     * arm, its conditions per row or whole: its arm runs once when one of
+     * those rows takes it (rw_chain) */
+    return !fx_arm || fx == 2 || wv_if_conds_whole(e, tbl, 0, true);
+}
+
+/* Is `e` free of effects?  An `if` is when its parts are; a builtin call
+ * with one in an argument when the call and that argument are. */
+static bool rw_pure(ray_t* e, ray_t* tbl, int depth) {
+    return rw_judge(e, tbl, depth, 0);
+}
+
+/* Does `e` have an effect only in an arm of an `if` whose conditions read
+ * a whole-column verb, (if (> (reverse n) 1) (do (set c ..) 1) 0)?  The
+ * condition is read once over the rows, as the direct call reads it, and
+ * an arm runs, once, only when a row takes it: an arm no row takes is not
+ * evaluated, its effect included, and over no rows neither arm is
+ * (#2858).  An effect anywhere else, or in an arm of an `if` that chooses
+ * row by row, keeps the reading it had. */
+static bool rw_arm_fx(ray_t* e, ray_t* tbl) {
+    return rw_judge(e, tbl, 0, 1);
+}
+
+/* Is `e` such an expression with such an effect (rw_arm_fx), not one free
+ * of them? */
+static bool rw_arm_fx_only(ray_t* e, ray_t* tbl) {
+    return rw_has_if(e, tbl, 0) && !rw_pure(e, tbl, 0) && rw_arm_fx(e, tbl);
 }
 
 /* The value of `e` over `tbl`'s rows with each `if` in it choosing per row,
  * the caller's query scope binding the columns: a value, or the query's
  * error (a piece's, or OP_IF's refusal, as the keyless select reports).
  * NULL only when the blend must not run: no such `if`, or an effect in
- * `e` (evaluated as before, once). */
+ * `e` (evaluated as before, once) other than in an arm rw_arm_fx admits. */
 static ray_t* query_eval_rowwise_if(ray_t* e, ray_t* tbl) {
     if (!tbl || tbl->type != RAY_TABLE || !rw_has_if(e, tbl, 0)) return NULL;
     /* rw_pure not read for lack of memory: oom, never `e` evaluated as
@@ -27235,8 +27440,21 @@ static ray_t* query_eval_rowwise_if(ray_t* e, ray_t* tbl) {
     bool oom = g_plan_oom;
     g_plan_oom = was || oom;
     if (RAY_UNLIKELY(oom)) return ray_error("oom", NULL);
-    if (!pure) return NULL;
-    rw_ctx_t c = { .tbl = tbl, .nrows = ray_table_nrows(tbl) };
+    bool fx = false;
+    if (!pure) {
+        g_plan_oom = false;
+        fx = rw_arm_fx(e, tbl);
+        oom = g_plan_oom;
+        g_plan_oom = was || oom;
+        if (RAY_UNLIKELY(oom)) return ray_error("oom", NULL);
+        if (!fx) return NULL;
+    }
+    rw_ctx_t c = { .tbl = tbl, .nrows = ray_table_nrows(tbl), .fx = fx };
+    /* an arm with an effect runs when a row the query keeps takes it: an
+     * update's where: reads the whole table, and the values of the rows it
+     * drops (g_rw_kept) do not count */
+    if (RAY_UNLIKELY(fx) && g_rw_kept && g_rw_kept_tbl == tbl && g_rw_kept->type == RAY_BOOL &&
+        g_rw_kept->len == c.nrows) c.reach = (const uint8_t*)ray_data(g_rw_kept);
     /* the scope of the hidden names and of a `let` in `e` (rw_eval_call) */
     if (ray_env_push_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* v = rw_value(e, &c, 0);
@@ -70222,6 +70440,7 @@ static bool update_if_cond_whole(ray_t* e, ray_t* tbl, int depth) {
  * (query_text_effect_free): a condition nested past rw_pure's bound is read
  * as a shallow one is, as the select reads it.  One that calls a helper
  * keeps rw_pure alone (a helper inlined in part, past its limit, #2176).
+ * An effect only in an arm of such an `if` (rw_arm_fx) reads it whole too.
  * Under by: the purity walks of this one condition note the shared forms
  * they found pure (g_key_pure_notes), dropped when it is answered (#2729). */
 static bool update_cond_whole(ray_t* expr, ray_t* tbl) {
@@ -70229,7 +70448,8 @@ static bool update_cond_whole(ray_t* expr, ray_t* tbl) {
     form_notes_t* up = g_key_pure_notes;
     if (g_if_mix.by) g_key_pure_notes = &notes;
     bool whole = update_if_cond_whole(expr, tbl, 0) &&
-                 (rw_pure(expr, tbl, 0) || (!query_expr_has_helper(expr) && query_text_effect_free(expr)));
+                 (rw_pure(expr, tbl, 0) || (!query_expr_has_helper(expr) && query_text_effect_free(expr)) ||
+                  rw_arm_fx(expr, tbl));
     g_key_pure_notes = up;
     form_notes_free(&notes);
     return whole;
@@ -70764,7 +70984,9 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
          * column, as written alone: the if then chooses per row over its
          * arms' whole values (query_eval_rowwise_if), as in a select (#2118) */
         if (per_row && query_count_running(expr, sub, false, 0) > 0) per_row = 0;
-        /* so does a whole-column verb in an if's condition (#2858) */
+        /* so does a whole-column verb in an if's condition (#2858); an
+         * effect in an arm of such an `if` runs once, only when a row
+         * takes the arm (rw_arm_fx), as in a select */
         if (per_row && update_cond_whole(expr, sub)) per_row = 0;
         /* str-join of a column in an arm joins the rows, as in a select;
          * row by row it joined each row's own cell (#2168) */

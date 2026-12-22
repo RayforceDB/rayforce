@@ -2028,6 +2028,49 @@ static test_result_t test_compile_nested_helper_cond_walk_noted(void) {
 #endif
 }
 
+/* An effect only in an arm of such an `if` (rw_arm_fx, #2858): the update
+ * judges the condition in the same noted walk (update_cond_whole) and reads
+ * it whole, the arm run once, when a row takes it, never when none does;
+ * row by row it ran once per row.  The notes change no answer and no count
+ * of runs, and the same `if` without the effect still takes them.  At 8
+ * levels nvG gives [1280 1792 2304] over (+ v nvN). */
+static test_result_t test_compile_nested_helper_cond_walk_arm_fx(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU3 (table [v w k] (list [1 2 3] [10 20 30] [0 0 0])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
+    static const char* const qs[] = {
+        "(update {r: (if (> (reverse %s) 1500) (do (set nvC (+ nvC 1)) 1) 0) from: nvU3 by: k})",
+        "(update {r: (if (> (reverse %s) 9999) (do (set nvC (+ nvC 1)) 1) 0) from: nvU3 by: k})",
+        "(update {r: (if (> (reverse %s) 1500) 1 0) from: nvU3 by: k})",
+    };
+    static const char* const want[] = { "[1 1 0]", "[0 0 0]", "[1 1 0]" };
+    static const int64_t runs[] = { 1, 0, 0 };
+    for (int i = 0; i < 3; i++) {
+        EVAL_OK("(set nvC 0)");
+        cond_walk_t on = nested_cond_walk(qs[i], "nvG", "(+ v nvN)", 8, true);
+        ray_t* c_on = ray_eval_str("nvC");
+        EVAL_OK("(set nvC 0)");
+        cond_walk_t off = nested_cond_walk(qs[i], "nvG", "(+ v nvN)", 8, false);
+        ray_t* c_off = ray_eval_str("nvC");
+        TEST_ASSERT_FMT(on.r && !strcmp(ray_str_ptr(on.r), want[i]) && cond_walk_same(&on, &off),
+                        "query %d: %s, without notes %s", i, on.r ? ray_str_ptr(on.r) : "?", off.r ? ray_str_ptr(off.r) : "?");
+        TEST_ASSERT_FMT(c_on && c_on->type == -RAY_I64 && c_on->i64 == runs[i] && c_off && c_off->type == -RAY_I64 &&
+                        c_off->i64 == runs[i], "query %d: the arm ran %lld, %lld times", i,
+                        c_on ? (long long)c_on->i64 : -1LL, c_off ? (long long)c_off->i64 : -1LL);
+        TEST_ASSERT_FMT(on.visits > 0 && on.visits <= off.visits && (i < 2 || (on.notes > 0 && on.visits * 4 < off.visits)),
+                        "query %d: %llu visits, %llu notes with notes; %llu visits without", i,
+                        (unsigned long long)on.visits, (unsigned long long)on.notes, (unsigned long long)off.visits);
+        if (c_on) ray_release(c_on);
+        if (c_off) ray_release(c_off);
+        cond_walk_free(&on); cond_walk_free(&off);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
 /* The same walk with each allocation of the query failed in turn: the
  * answer is the length error or oom, never another, and the notes are
  * dropped on every path (the sanitizer build sees a leak). */
@@ -2741,6 +2784,7 @@ const test_entry_t compile_entries[] = {
     { "compile/nested_helper_where_walk_linear", test_compile_nested_helper_where_walk_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_mixed_vector_linear", test_compile_nested_helper_mixed_vector_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_cond_walk_noted", test_compile_nested_helper_cond_walk_noted, compile_setup, compile_teardown },
+    { "compile/nested_helper_cond_walk_arm_fx", test_compile_nested_helper_cond_walk_arm_fx, compile_setup, compile_teardown },
     { "compile/nested_helper_cond_walk_oom", test_compile_nested_helper_cond_walk_oom, compile_setup, compile_teardown },
     { "compile/window_scan_small_stack", test_compile_window_scan_small_stack, compile_setup, compile_teardown },
     { "compile/window_spill_alloc_fail", test_compile_window_spill_alloc_fail, compile_setup, compile_teardown },
