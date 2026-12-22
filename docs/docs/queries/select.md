@@ -797,6 +797,47 @@ or each group's, as `(A (+ v N))` does, and an arm no row takes is not run. An
 row, `(reverse N)`, the helper is still called per row
 ([#3079](https://github.com/RayforceDB/rayforce/issues/3079)).
 
+In such an `update` with an effect, a global vector as long as the table that
+the expression reads only elementwise is each row's own value of it, and a
+call of a known pure global helper that reads its argument only elementwise
+is read as its body written in place: with `h` bound to
+`(fn [x] (let y (+ x x)) (if (> y 1) y x))`,
+`(if (> v 0) (do (set c (+ c 1)) (h (+ v N))) 0)` over `v` = `[1 2 3]` and
+`N` = `[4 5 6]` gives `[10 14 18]`, as `(+ (+ v N) (+ v N))` does, with `c`
+counting 3; under `where: (> v 1)` it gives `[0N 14 18]`, still counting 3.
+Each row read the whole `N` and the `update` answered a list of vectors, or a
+`type` error under `where:`. A helper in the test now gives each row's
+verdict, so an arm runs only for the rows that take it, and under `by:` a
+group not as long as `N` raises the `length` error the arithmetic written in
+place raises. So does a global vector or a literal of any other length than
+the table, `(h (+ v [4 5]))` over three rows, which answered a vector per row.
+A helper raises it only when each call is certain to read the argument. One
+it drops, `(fn [x] 7)`, or reads only in the arms of an `if` whose test reads
+no column, `(fn [x lo] (if (> lo 1) x 0))` called as `(cl (+ v N) N)`, as
+`(if (> N 1) (+ v N) 0)` written in place reads none, is passed whole, as
+before: over a table not as long as `N`, and under `by:` in every group, even
+one as long as `N`. So is every argument when only the rows a `where:` keeps
+are evaluated, as for an output with an aggregate. Likewise a test of the
+`update`'s own `if` is per row only when its value reads a column: with `f`
+bound to `(fn [x y] (let z y) x)`, `(> (f (* N 2) (+ v 1)) 6)` reads none,
+as `(> (* N 2) 6)` reads none, and raises nothing.
+Any other call still receives the whole vector, as before: a helper whose
+body reads its argument whole (`sum`, `count`, `reverse`, `map`) or binds it
+by a `let` in a nested `do`, `(fn [x] (do (let y (+ x x)) y))`, or reads,
+itself or in a helper it calls, `N` or any other global that is not a single
+value (so no row mixes its own value of `N` with the whole of the other), has
+an effect, calls itself, names a parameter `N` or is bound by the `update`
+itself, a computed head, and every helper when something else in the
+`update` may bind it, or a global it reads, again (a `set` or `let` of the
+name, also in a nested `do` or `if`, a lambda with an effect, a callback,
+`eval`), or something else in it reads `N` whole. So does a call past what
+is looked into: helpers nested more than 8 deep, more than 256 helper calls,
+or more than 32 names bound in one helper. A `let` written in the `update`
+is read whole too. To keep the old answer, a vector
+per row, bind the argument with a `let` in the `update` first:
+`(let w (+ v N)) (h w)`
+([#3080](https://github.com/RayforceDB/rayforce/issues/3080)).
+
 ```lisp
 (set t (table [g h] (list [0 1 0 1 0 1] [0N 2 3 0N 5 6])))
 (set H (fn [x] (let q 1) (first x)))
