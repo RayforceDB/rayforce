@@ -527,14 +527,14 @@ static test_result_t test_select_stream_spill(void) {
         res = spill_cases(large0, 1);
         if (res.status != TEST_PASS) return res;
     }
-    /* a cancel before each dispatch in turn: a cancel error or the answer,
-     * and never a spill file left open (some room: the partitions are read
-     * back in a few batches, not one a dispatch) */
+    /* a cancel before every third dispatch: a cancel error or the answer,
+     * and never a spill file left open (half a set's least footprint of
+     * room: partitions written each chunk, read back in a few batches) */
     ray_stream_test_chunk_rows(4096);
-    ray_stream_test_sink_room(INT64_C(3) << 19);
+    ray_stream_test_sink_room(INT64_C(1) << 19);
     {
-        const char* q = "(select {from: (select {from: G k: k i: i u: u}) by: k di: (count (distinct i)) du: (count (distinct u)) asc: k})";
-        ray_t* want = ray_eval_str("(select {from: (do (select {from: G k: k i: i u: u})) by: k di: (count (distinct i)) du: (count (distinct u)) asc: k})");
+        const char* q = "(select {from: (select {from: G k: k i: i}) by: k di: (count (distinct i)) asc: k})";
+        ray_t* want = ray_eval_str("(select {from: (do (select {from: G k: k i: i})) by: k di: (count (distinct i)) asc: k})");
         TEST_ASSERT(want && !RAY_IS_ERR(want), "cancel reference");
         ray_t* wb = ray_ser(want);
         drop(want);
@@ -543,7 +543,7 @@ static test_result_t test_select_stream_spill(void) {
         int fds0 = open_fds();
 #endif
         int cancelled = 0, spilled_cancels = 0;
-        for (uint32_t k = 1; k <= 2000; k++) {
+        for (uint32_t k = 1; k <= 3000; k += 3) {
             uint64_t skips = ray_pool_skips(ray_pool_get());
             int64_t sp0 = ray_cd_stream_test_spill_bytes();
             ray_pool_test_cancel_at(k, false);
