@@ -1591,7 +1591,7 @@ static char* piped_fgets(pipe_rd_t* rd, char* line, size_t size) {
 
 static void run_piped(ray_repl_t* repl) {
     char line[PIPE_BUF_SIZE];
-    char accum[PIPE_BUF_SIZE];
+    char accum[PIPE_BUF_SIZE] = {0};
     size_t accum_len = 0;
     bool mid_line = false;
 
