@@ -227,9 +227,9 @@ one `.sym` of `'shared` and of `.parquet.parted` by column within a row group;
 under `'column` each `.<column>.sym` its own column's, the same whenever that
 column's chunks are all dictionaries), and each partition's `SYM` columns
 record the symbol count one worker leaves after the partition's row groups.
-Only each symbol file's index (`.sym.ix`, `.<column>.sym.ix`) and hash sidecar
-(`.sym.ixh`, `.<column>.sym.ixh`) differ between two such imports: they record
-the identity of the symbol file they were written for. A chunk with strings outside
+Only each symbol file's index (`.sym.ix`, `.<column>.sym.ix`) differs between
+two such imports: it records the identity of the symbol file it was written
+for. A chunk with strings outside
 its dictionary page (a writer's fallback to plain pages once a dictionary grows
 large, or a column written without one) takes its strings in the order the
 workers reach them, unless the import passes `reproducible: true`.

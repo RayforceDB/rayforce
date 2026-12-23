@@ -5981,38 +5981,6 @@ static void pq_remove_symcol(const char* dir, const char** columns, int n) {
         for (int k = 0; k < 4; k++) { snprintf(path, sizeof(path), "%s/.%s.sym%s", dir, columns[i], sfx[k]); unlink(path); }
     pq_remove_native(dir, columns, n);
 }
-/* A file's bytes (ray_sys_free), NULL if it cannot be read. */
-static uint8_t* pq_file_bytes(const char* path, size_t* len) {
-    FILE* f = fopen(path, "rb");
-    struct stat st;
-    uint8_t* b = f && fstat(fileno(f), &st) == 0 && st.st_size > 0 ? (uint8_t*)ray_sys_alloc((size_t)st.st_size) : NULL;
-    *len = 0;
-    if (b && fread(b, 1, (size_t)st.st_size, f) == (size_t)st.st_size) *len = (size_t)st.st_size;
-    if (f) fclose(f);
-    if (b && !*len) { ray_sys_free(b); b = NULL; }
-    return b;
-}
-/* Whether the hash sidecar an import wrote for `sym` (from the hashes its
- * writers took as they wrote the records) is the one an open derives from
- * the file's records: the sidecar is removed, the open hashes the image
- * once and writes it anew, and the two are the same bytes. */
-static bool pq_ixh_is_images(const char* sym) {
-    char hp[560];
-    snprintf(hp, sizeof(hp), "%s.ixh", sym);
-    size_t la = 0, lb = 0;
-    uint8_t* a = pq_file_bytes(hp, &la);
-    if (!a) return false;
-    unlink(hp);
-    int64_t h0 = ray_sym_domain_test_ixh_hashed();
-    ray_sym_domain_t* d = ray_sym_domain_open(sym);
-    bool ok = d && ray_sym_domain_test_ixh_hashed() == h0 + 1;
-    if (d) ray_sym_domain_release(d);
-    uint8_t* b = pq_file_bytes(hp, &lb);
-    ok = ok && b && la == lb && memcmp(a, b, la) == 0;
-    ray_sys_free(a);
-    ray_sys_free(b);
-    return ok;
-}
 /* {types: [...] symfile: 'column}, with compress: true when asked. */
 static ray_t* pq_symcol_opts(ray_t* types, const char* layout, bool compress) {
     int64_t keys[3] = {ray_sym_intern("types",5), ray_sym_intern("symfile",7), ray_sym_intern("compress",8)};
@@ -6135,9 +6103,8 @@ static test_result_t test_pq_sym_prefix_bounds(void) {
  * readable as the import wrote them), (debug builds) mixed: s direct from
  * its seeded dictionaries, t grouped, and with no symfile option: 'column is
  * the default.  'shared writes the one `.sym`; any other value is refused,
- * and so is 'column for .parquet.parted.  Every symbol file's hash sidecar
- * (written for files this small under RAY_SYM_INDEX_MIN 0) holds the hashes
- * of the file's records the import wrote. */
+ * and so is 'column for .parquet.parted.  (RAY_SYM_INDEX_MIN 0: the symbol
+ * files' indexes are written too.) */
 static test_result_t pq_symfile_column_run(void) {
     pq_sym_env_clear();
     setenv("RAY_SYM_INDEX_MIN", "0", 1);
@@ -6227,7 +6194,6 @@ static test_result_t pq_symfile_column_run(void) {
             }
             for (int c = 1; c < 3; c++) {
                 snprintf(path, sizeof(path), "%s/.%s.sym", dir, names[c]);
-                if (!pq_ixh_is_images(path)) { fprintf(stderr, "  %d/%d: %s: sidecar hashes differ\n", data, run, names[c]); bad++; }
                 if (!pq_symfile_plain(path)) { fprintf(stderr, "  %d/%d: %s: not a plain symbol file\n", data, run, names[c]); bad++; }
             }
             if (!pq_synth_check(dir, rows, fn)) { fprintf(stderr, "  %d/%d: rows differ\n", data, run); bad++; }
@@ -6262,8 +6228,6 @@ static test_result_t pq_symfile_column_run(void) {
     ray_t* res = pq_splayed(src, dir, opts);
     ray_release(opts);
     TEST_ASSERT_FALSE(!res || RAY_IS_ERR(res)); ray_release(res);
-    snprintf(path, sizeof(path), "%s/.sym", dir);
-    TEST_ASSERT_TRUE(pq_ixh_is_images(path));
     unsetenv("RAY_SYM_INDEX_MIN");
     TEST_ASSERT_TRUE(pq_sym_count(dir) > 1);
     snprintf(path, sizeof(path), "%s/.s.sym", dir);
