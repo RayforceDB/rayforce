@@ -99,6 +99,7 @@ const char* ray_parquet_test_write_fail_site(void);
 /* Returns NULL for a non-Parquet source; otherwise an owned table/error.
  * complete=true means a streaming aggregate already answered the query. */
 ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete);
+ray_t* ray_parquet_source_table(ray_t* source);
 ray_t* ray_parquet_scan_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_read_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_metadata_fn(ray_t* path);

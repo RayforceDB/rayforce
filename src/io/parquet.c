@@ -6764,12 +6764,15 @@ done:
     ray_free_raw(aggs); ray_free_raw(gids);
     return result;
 }
-ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
-    *complete = false;
+/* The path a .parquet.scan descriptor names: NULL when source is no
+ * descriptor, an error when the lookup itself failed. */
+static ray_t* pq_source_path(ray_t* source) {
     if (!source || source->type != RAY_DICT || ray_dict_len(source) < 1 || ray_dict_len(source) > 2) return NULL;
-    ray_t* path = pq_option(source,".parquet.source");
-    if (!path) return NULL;
-    if (RAY_IS_ERR(path)) return path;   /* the lookup itself failed: its error */
+    return pq_option(source,".parquet.source");
+}
+/* The descriptor's file opened with its options applied; consumes path. */
+static ray_t* pq_open_source(ray_t* source, ray_t* path, ray_parquet_t** out) {
+    *out = NULL;
     if (ray_eval_get_restricted()) { ray_release(path); return ray_error("access","restricted"); }
     const char* p = pq_path_arg(path);
     if (!p) { ray_release(path); return pq_error("invalid lazy source path"); }
@@ -6787,6 +6790,27 @@ ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
         ray_release(options);
         if (err) { ray_parquet_close(r); return err; }
     }
+    *out = r; return NULL;
+}
+/* The table a .parquet.scan descriptor stands for, read whole: what a verb
+ * that selects rows (take, drop, at, first, last) applies to, as it would
+ * to .parquet.read of the file.  NULL for any other value. */
+ray_t* ray_parquet_source_table(ray_t* source) {
+    ray_t* path = pq_source_path(source);
+    if (!path || RAY_IS_ERR(path)) return path;
+    ray_parquet_t* r = NULL;
+    ray_t* err = pq_open_source(source,path,&r);
+    if (!err) err = pq_check_selected(r);
+    if (err) { if (r) ray_parquet_close(r); return err; }
+    return pq_materialize(r);
+}
+ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
+    *complete = false;
+    ray_t* path = pq_source_path(source);
+    if (!path || RAY_IS_ERR(path)) return path;   /* no descriptor, or the lookup's error */
+    ray_parquet_t* r = NULL;
+    ray_t* err = pq_open_source(source,path,&r);
+    if (err) return err;
     uint8_t* keep = ray_calloc_raw((size_t)r->ncols);
     if (!keep) { ray_parquet_close(r); return ray_error("oom",NULL); }
     ray_t* keys = ray_dict_keys(query); ray_t* vals = ray_dict_vals(query);
