@@ -798,6 +798,28 @@ static int run_piped_with_input(const char* script) {
     return run_piped_impl(script, true);
 }
 
+static int cap_err_begin(char* path, int32_t cap_path);
+static int32_t cap_err_end(int saved_fd, const char* path,
+                           char* out, int32_t cap);
+
+/* Run `script` through run_piped with stdout and stderr captured into
+ * out and err, so tests can compare what a user would see. */
+static int run_piped_capture(const char* script, char* out, int32_t out_cap,
+                             char* err, int32_t err_cap) {
+    char path[256], epath[256];
+    int so = cap_begin(path, sizeof path);
+    int se = cap_err_begin(epath, sizeof epath);
+    int rc = run_piped_impl(script, false);
+    cap_err_end(se, epath, err, err_cap);
+    cap_end(so, path, out, out_cap);
+    return rc;
+}
+
+/* Exact comparison of a captured stream.  The failure message shows at
+ * most 1500 bytes of it, so it fits the test failure buffer. */
+#define PIPED_EQ(got, want) TEST_ASSERT_FMT(strcmp((got), (want)) == 0,  \
+    "%s: \"%.1500s\", want \"%.200s\"", #got, (got), (want))
+
 /* ─── REPL children: a fresh process, never a forked copy ─────────── */
 
 /* A test that drives the REPL from a forked child execs this binary with
@@ -1205,14 +1227,139 @@ static test_result_t test_repl_run_piped_empty(void) {
 /* Blank lines and `;;` comments between expressions — both must be
  * tolerated by the piped accumulator without confusing bracket state. */
 static test_result_t test_repl_run_piped_comments_blank(void) {
-    TEST_ASSERT_EQ_I(run_piped_with_input(
+    char out[4096], err[4096];
+    TEST_ASSERT_EQ_I(run_piped_capture(
         ";; first\n"
         "\n"
         "(+ 1 2)\n"
         "\n"
-        ";; trailing\n"), 0);
+        ";; trailing\n", out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "3\n");
+    PIPED_EQ(err, "");
     PASS();
 }
+
+/* A submission of only whitespace and `;` comments is nothing to
+ * evaluate (#3114): no "no expression" diagnostic, whether it comes at
+ * the start, between forms, or last, with or without a newline. */
+static test_result_t test_repl_run_piped_comment_only(void) {
+    static const struct { const char* in; const char* out; } cases[] = {
+        { "; hello\n(+ 1 2)\n",           "3\n" },
+        { ";a\n;b\n",                      ""    },
+        { "; Filter rows\n",               ""    },
+        { "; no newline",                  ""    },
+        { "(+ 1 2)\n; trailing",           "3\n" },
+        { "   \n\t\n(+ 1 2)\n \t \n",      "3\n" },
+        { "  ",                            ""    },
+        { "(+ 1 2)\n  ; c\n(+ 3 4)\n",     "3\n7\n" },
+        { "  ; indented ;; and more\r\n1\n", "1\n" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char out[4096], err[4096];
+        TEST_ASSERT_EQ_I(run_piped_capture(cases[i].in, out, sizeof out,
+                                           err, sizeof err), 0);
+        TEST_ASSERT_FMT(strcmp(out, cases[i].out) == 0,
+                        "case %zu: stdout \"%.1500s\", want \"%.200s\"",
+                        i, out, cases[i].out);
+        TEST_ASSERT_FMT(err[0] == '\0', "case %zu: stderr \"%.1500s\"", i, err);
+    }
+    PASS();
+}
+
+/* Comments inside a form, and `;` inside a string, are not blank lines:
+ * they stay part of the expression. */
+static test_result_t test_repl_run_piped_comment_in_form(void) {
+    char out[4096], err[4096];
+    TEST_ASSERT_EQ_I(run_piped_capture("(+ 3\n; middle\n4)\n",
+                                       out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "7\n");
+    TEST_ASSERT_EQ_I(run_piped_capture("(+ 3\n; middle\n4)",
+                                       out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "7\n");
+    TEST_ASSERT_EQ_I(run_piped_capture("\";hello\"\n",
+                                       out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "\";hello\"\n");
+    TEST_ASSERT_EQ_I(run_piped_capture("(+ 1 2) ; inline\n",
+                                       out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "3\n");
+    PASS();
+}
+
+/* Genuine syntax errors are still reported, blank-line skipping aside. */
+static test_result_t test_repl_run_piped_syntax_errors(void) {
+    char out[4096], err[4096];
+    TEST_ASSERT_EQ_I(run_piped_capture("; c\n)\n(+ 1 2)\n",
+                                       out, sizeof out, err, sizeof err), 0);
+    TEST_ASSERT_FMT(strstr(out, "unexpected ')' with no list open") != NULL,
+                    "stdout \"%.1500s\"", out);
+    TEST_ASSERT_FMT(strstr(out, "no expression") == NULL, "stdout \"%.1500s\"", out);
+    TEST_ASSERT_FMT(strlen(out) >= 2 && strcmp(out + strlen(out) - 2, "3\n") == 0,
+                    "stdout \"%.1500s\"", out);
+
+    TEST_ASSERT_EQ_I(run_piped_capture("(+ 1 2",
+                                       out, sizeof out, err, sizeof err), 0);
+    TEST_ASSERT_FMT(strstr(out, "unterminated list") != NULL, "stdout \"%.1500s\"", out);
+
+    TEST_ASSERT_EQ_I(run_piped_capture("(+ 1 2\n; open\n",
+                                       out, sizeof out, err, sizeof err), 0);
+    TEST_ASSERT_FMT(strstr(out, "unterminated list") != NULL, "stdout \"%.1500s\"", out);
+    PASS();
+}
+
+#ifndef RAY_OS_WINDOWS
+/* The writer hands the comment and the form over in pieces, with pauses,
+ * so lines reach the reader across several reads. */
+typedef struct { int fd; const char* const* chunks; } piped_chunks_t;
+
+static void* piped_chunk_writer(void* arg) {
+    piped_chunks_t* c = (piped_chunks_t*)arg;
+    for (size_t i = 0; c->chunks[i]; i++) {
+        if (write(c->fd, c->chunks[i], strlen(c->chunks[i])) < 0) break;
+        usleep(20 * 1000);
+    }
+    close(c->fd);
+    return NULL;
+}
+
+static test_result_t test_repl_run_piped_comment_partial_reads(void) {
+    static const char* const chunks[] = {
+        "; hel", "lo\n", "  ", "\n(+ 1", " 2)\n", "; tail", NULL
+    };
+    int p[2];
+    TEST_ASSERT_FMT(pipe(p) == 0, "no pipe");
+    piped_chunks_t c = { p[1], chunks };
+
+    fflush(stdin);
+    int saved_in = dup(fileno(stdin));
+    TEST_ASSERT_FMT(saved_in >= 0, "no dup");
+    dup2(p[0], fileno(stdin));
+    close(p[0]);
+    clearerr(stdin);
+
+    pthread_t t;
+    TEST_ASSERT_FMT(pthread_create(&t, NULL, piped_chunk_writer, &c) == 0,
+                    "no writer thread");
+
+    char path[256], epath[256], out[4096], err[4096];
+    int so = cap_begin(path, sizeof path);
+    int se = cap_err_begin(epath, sizeof epath);
+    ray_repl_t* repl = ray_repl_create(NULL);
+    if (repl) { ray_repl_run(repl); ray_repl_destroy(repl); }
+    cap_err_end(se, epath, err, sizeof err);
+    cap_end(so, path, out, sizeof out);
+    pthread_join(t, NULL);
+
+    fflush(stdin);
+    dup2(saved_in, fileno(stdin));
+    close(saved_in);
+    clearerr(stdin);
+
+    TEST_ASSERT_NOT_NULL(repl);
+    PIPED_EQ(out, "3\n");
+    PIPED_EQ(err, "");
+    PASS();
+}
+#endif
 
 /* Exit command `\\` terminates the loop immediately. */
 static test_result_t test_repl_run_piped_exit_backslash(void) {
@@ -5021,6 +5168,12 @@ const test_entry_t repl_entries[] = {
     { "repl/run/piped/multi_form",      test_repl_run_piped_multi_form,          repl_setup, repl_teardown },
     { "repl/run/piped/empty",           test_repl_run_piped_empty,               repl_setup, repl_teardown },
     { "repl/run/piped/comments_blank",  test_repl_run_piped_comments_blank,      repl_setup, repl_teardown },
+    { "repl/run/piped/comment_only",    test_repl_run_piped_comment_only,        repl_setup, repl_teardown },
+    { "repl/run/piped/comment_in_form", test_repl_run_piped_comment_in_form,     repl_setup, repl_teardown },
+    { "repl/run/piped/syntax_errors",   test_repl_run_piped_syntax_errors,       repl_setup, repl_teardown },
+#ifndef RAY_OS_WINDOWS
+    { "repl/run/piped/comment_partial_reads", test_repl_run_piped_comment_partial_reads, repl_setup, repl_teardown },
+#endif
     { "repl/run/piped/exit_backslash",  test_repl_run_piped_exit_backslash,      repl_setup, repl_teardown },
     { "repl/run/piped/exit_word",       test_repl_run_piped_exit_word,           repl_setup, repl_teardown },
     { "repl/run/piped/colon_quit",      test_repl_run_piped_colon_quit,          repl_setup, repl_teardown },

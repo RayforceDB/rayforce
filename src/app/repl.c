@@ -1646,12 +1646,15 @@ static void run_piped(ray_repl_t* repl) {
         mid_line = false;
 
         if (count_unmatched(accum, accum_len) == 0) {
-            eval_and_print(NULL, accum, false, repl->timeit);
+            /* A submission of only whitespace and comments has nothing
+             * to evaluate: skip it, as the interactive prompt does. */
+            if (!repl_input_blank(accum, accum_len))
+                eval_and_print(NULL, accum, false, repl->timeit);
             accum_len = 0;
         }
     }
 
-    if (accum_len > 0) {
+    if (accum_len > 0 && !repl_input_blank(accum, accum_len)) {
         accum[accum_len] = '\0';
         eval_and_print(NULL, accum, false, repl->timeit);
     }

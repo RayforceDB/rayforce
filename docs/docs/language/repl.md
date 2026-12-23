@@ -218,7 +218,7 @@ The REPL auto-detects incomplete expressions by tracking unmatched brackets `( [
 
 The parser is aware of string literals and `;` comments, so brackets inside strings or comments do not affect the count.
 
-At the interactive prompt, a line holding only whitespace or a `;` comment is skipped like an empty line, so examples can be pasted with their comments.
+At the interactive prompt and in piped input, a line holding only whitespace or a `;` comment is skipped like an empty line, so examples can be pasted with their comments. A comment inside an unfinished expression stays part of it.
 
 ## Keyboard Shortcuts
 
