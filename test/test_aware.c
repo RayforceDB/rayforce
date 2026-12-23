@@ -6330,6 +6330,18 @@ static test_result_t test_topk_range_keys(void) {
     PASS();
 }
 
+/* The worker count test_topk_like_rounds set aside; its teardown puts it
+ * back whatever the test returned. */
+static uint32_t g_tl_cores;
+static void aw_tl_teardown(void) {
+    if (g_tl_cores) {
+        ray_pool_destroy();
+        (void)ray_pool_init_total(g_tl_cores);
+        g_tl_cores = 0;
+    }
+    aw_teardown();
+}
+
 /* A like under a top-k by an integer or temporal first key reads only the
  * rows whose key can still enter it, and a query evaluates the same rows on
  * every run: the scan goes in rounds, each pruned by the bound the rounds
@@ -6337,49 +6349,81 @@ static test_result_t test_topk_range_keys(void) {
  * the next reads.  t spreads over every vector (a permutation, a null every
  * 5003 rows), so no vector is pruned by its range: what the like reads is
  * what the key lets it.  One "g.google.<i>" string every 101 rows; v ties
- * (313 i mod 1000 over the matching rows). */
+ * (313 i mod 1000 over the matching rows); n is t with the first 39
+ * matching rows null instead (one task's rows: nulls that lead take
+ * places of the k best in that worker's heap alone); u is t without
+ * nulls. */
 static test_result_t test_topk_like_rounds(void) {
     aw_eval_ok("(set LV (as 'SYMBOL (concat (map (fn [j] (format \"u%\" j)) (til 5000)) "
                "(map (fn [j] (format \"g.google.%\" j)) (til 5941)))))");
-    aw_save("tl", "(table [t s v] (list "
+    aw_save("tl", "(table [t s v n u] (list "
                   "(as 'TIMESTAMP (+ (* (% (* (til 600000) 7919) 600011) 1000000000) (at [0 0N] (+ 0 (== 0 (% (til 600000) 5003)))))) "
                   "(at LV (+ (% (til 600000) 5000) (* (+ 0 (== 0 (% (til 600000) 101))) "
                   "(- (+ 5000 (div (til 600000) 101)) (% (til 600000) 5000))))) "
-                  "(% (* (til 600000) 13) 1000)))", -1);
+                  "(% (* (til 600000) 13) 1000) "
+                  "(as 'TIMESTAMP (+ (* (% (* (til 600000) 7919) 600011) 1000000000) "
+                  "(at [0 0N] (+ 0 (and (== 0 (% (til 600000) 101)) (< (til 600000) 3939)))))) "
+                  "(% (* (til 600000) 7919) 600011)))", -1);
     AW_RULE("(at W 's)", "(as 'SYMBOL (map (fn [j] (if (== 0 (% j 101)) (format \"g.google.%\" (div j 101)) "
             "(format \"u%\" (% j 5000)))) AWR))", "[0 1 101 5000 5050 505303 599999]");
     AW_RULE("(at W 't)", "(as 'TIMESTAMP (map (fn [j] (if (== 0 (% j 5003)) 0N (* (% (* j 7919) 600011) 1000000000))) AWR))",
             "[0 1 5003 505303 599999]");
+    AW_RULE("(at W 'n)", "(as 'TIMESTAMP (map (fn [j] (if (and (== 0 (% j 101)) (< j 3939)) 0N (* (% (* j 7919) 600011) 1000000000))) AWR))",
+            "[0 1 101 3838 3939 5003 599999]");
     static const char* const q[] = {
+        "(select {n: n s: s from: T where: (like s \"*google*\") asc: n take: 40})",    /* 39 nulls lead */
+        "(select {u: u s: s from: T where: (like s \"*google*\") desc: u take: 10})",   /* no nulls */
         "(select {t: t s: s from: T where: (like s \"*google*\") asc: t take: 10})",    /* two nulls lead */
         "(select {t: t s: s from: T where: (like s \"*google*\") desc: t take: 10})",
         "(select {t: t v: v from: T where: (and (like s \"*google*\") (> v 100)) asc: t take: 10})",
         "(select {t: t v: v from: T where: (like s \"*google*\") asc: [t v] take: 25})",
         "(select {v: v t: t from: T where: (like s \"*google*\") asc: v take: 12})",    /* ties at the bound */
         "(select {v: v t: t from: T where: (like s \"*google*\") desc: v take: 12})",
+        "(select {n: n from: T where: (like s \"*google*\") asc: n take: 39})",         /* all null */
         "(select {t: t from: T where: (like s \"*nomatch*\") desc: t take: 5})",
         NULL,
     };
     for (int i = 0; q[i]; i++) AW_SAME("tl", q[i], 0);
-    /* four workers, as the suite's own runs would have: three runs read the
-     * same rows, and the like a small part of them */
-    uint32_t cores = ray_pool_total_workers(ray_pool_get());
+    /* four workers, as the suite's own runs would have: five runs of each
+     * of the first two queries evaluate the same rows and let the like
+     * read the same ones, a small part of them */
+    g_tl_cores = ray_pool_total_workers(ray_pool_get());
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
     aw_eval_ok("(set T (.db.splayed.get \"" AW_TMP "/tl2/\"))");
-    uint64_t ev[3] = { 0 }, lr[3] = { 0 };
-    for (int i = 0; i < 3; i++) {
-        aw_eval_ok(q[0]);
-        ray_fused_topk_test_rows(&ev[i], &lr[i]);
+    for (int qi = 0; qi < 2; qi++) {
+        uint64_t ev[5] = { 0 }, lr[5] = { 0 }, hs[5] = { 0 };
+        for (int i = 0; i < 5; i++) {
+            aw_eval_ok(q[qi]);
+            ray_fused_topk_test_rows(&ev[i], &lr[i], &hs[i]);
+        }
+        TEST_ASSERT_FMT(ev[0] > 0 && lr[0] * 4 < ev[0], "%s: like read %llu of %llu rows", q[qi],
+                        (unsigned long long)lr[0], (unsigned long long)ev[0]);
+        for (int i = 1; i < 5; i++)
+            TEST_ASSERT_FMT(ev[i] == ev[0] && lr[i] == lr[0] && hs[i] == hs[0],
+                            "%s run %d: %llu / %llu rows (hash %llx), run 0: %llu / %llu (hash %llx)", q[qi], i,
+                            (unsigned long long)ev[i], (unsigned long long)lr[i], (unsigned long long)hs[i],
+                            (unsigned long long)ev[0], (unsigned long long)lr[0], (unsigned long long)hs[0]);
     }
-    ray_pool_destroy();
-    TEST_ASSERT_EQ_I(ray_pool_init_total(cores), RAY_OK);
-    TEST_ASSERT_FMT(ev[0] > 0 && lr[0] * 4 < ev[0], "like read %llu of %llu rows",
-                    (unsigned long long)lr[0], (unsigned long long)ev[0]);
-    for (int i = 1; i < 3; i++)
-        TEST_ASSERT_FMT(ev[i] == ev[0] && lr[i] == lr[0], "run %d: %llu / %llu rows, run 0: %llu / %llu", i,
-                        (unsigned long long)ev[i], (unsigned long long)lr[i],
-                        (unsigned long long)ev[0], (unsigned long long)lr[0]);
+    /* the rounds end with the k-th best row's key as the bound, read off
+     * the rows read whichever worker holds them: the 39 leading nulls take
+     * their places, so it is the one non-null row's (the last), and the
+     * tenth row's descending */
+    static const char* const lastq[] = {
+        "(as 'I64 (at (at (select {n: n from: T where: (like s \"*google*\") asc: n take: 40}) 'n) 39))",
+        "(at (at (select {u: u from: T where: (like s \"*google*\") desc: u take: 10}) 'u) 9)",
+    };
+    for (int qi = 0; qi < 2; qi++) {
+        ray_t* want = aw_eval(lastq[qi]);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want) && want->type == -RAY_I64, "%s: %s", lastq[qi],
+                        want && RAY_IS_ERR(want) ? ray_error_msg() : "not an I64 atom");
+        int64_t b = 0;
+        bool set = ray_fused_topk_test_bound(&b);
+        int64_t w = want->i64;
+        ray_release(want);
+        TEST_ASSERT_FMT(set && b == w, "%s: bound %lld (set %d), want %lld", lastq[qi], (long long)b, (int)set,
+                        (long long)w);
+    }
     PASS();
 }
 
@@ -8046,7 +8090,7 @@ const test_entry_t aware_entries[] = {
     { "aware/topk_prune_cases",    test_topk_prune_cases,    aw_setup, aw_teardown },
     { "aware/topk_sym_prefix_prune", test_topk_sym_prefix_prune, aw_setup, aw_teardown },
     { "aware/topk_range_keys",     test_topk_range_keys,     aw_setup, aw_teardown },
-    { "aware/topk_like_rounds",    test_topk_like_rounds,    aw_setup, aw_teardown },
+    { "aware/topk_like_rounds",    test_topk_like_rounds,    aw_setup, aw_tl_teardown },
     { "aware/group_topn_ties",     test_group_topn_ties,     aw_setup, aw_teardown },
     { "aware/group_topn_nulls",    test_group_topn_nulls,    aw_setup, aw_teardown },
     { "aware/group_topn_affine",   test_group_topn_affine,   aw_setup, aw_teardown },
