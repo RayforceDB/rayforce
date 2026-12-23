@@ -10314,6 +10314,15 @@ int32_t ray_group_first_seen_set(int32_t depth) {
 bool ray_group_first_seen_active(void) {
     return tl_group_first_seen >= 0 && (!__VM || __VM->eval_depth == tl_group_first_seen);
 }
+static _Thread_local int32_t tl_group_slots_off = -1;
+int32_t ray_group_slot_order_off_set(int32_t depth) {
+    int32_t prev = tl_group_slots_off;
+    tl_group_slots_off = depth;
+    return prev;
+}
+bool ray_group_slot_order_off_active(void) {
+    return tl_group_slots_off >= 0 && (!__VM || __VM->eval_depth == tl_group_slots_off);
+}
 ray_group_emit_filter_t ray_group_emit_filter_active(void) {
     ray_group_emit_filter_t f = ray_group_emit_filter_get();
     if (!f.enabled) return f;
@@ -19843,7 +19852,8 @@ da_path:;
          * agg).  Wider agg lists route to the hash (HT) path instead, which
          * carries per-agg arrays rather than a fixed-width bitmask. */
         bool da_eligible = (n_scan > 0 && n_keys > 0 && n_keys <= 8 &&
-                             n_aggs <= 64) && g_group_test_route < 2;
+                             n_aggs <= 64) && g_group_test_route < 2 &&
+                           !ray_group_slot_order_off_active();
         /* Selection-sparse gate (restored from the pre-#326 routing): with a
          * bitmap rowsel and no flattened match_idx, both DA scans (min/max
          * prescan and accumulate) visit every input row and test the bitmap

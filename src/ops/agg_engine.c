@@ -55,6 +55,7 @@ agg_route_stats_t agg_route_stats(void) { return route_stats; }
 void agg_route_note_key_domain(void) { route_stats.key_domain_evals++; }
 void agg_route_note_key_text(void) { route_stats.key_text_syms++; }
 void agg_route_note_key_if_coded(void) { route_stats.key_if_coded++; }
+void agg_route_note_key_if_sym_codes(void) { route_stats.key_if_sym_codes++; }
 void agg_route_note_key_slot_tasks(uint32_t tasks) { route_stats.key_slot_tasks = tasks; }
 void agg_route_note_key_where_deferred(void) { route_stats.key_where_deferred++; }
 void agg_route_note_vocab_order(void) { route_stats.key_vocab_order++; }
@@ -12457,7 +12458,7 @@ static ray_t* agg_indexed_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     ray_op_ext_t* ext = find_ext(g, op->id);
     agg_groups_t groups = {0};
     dense_plan_t dp;
-    bool dense = agg_dense_plan(keys, ext->n_keys, NULL, 0, nrows, &dp);
+    bool dense = agg_dense_plan(keys, ext->n_keys, NULL, 0, nrows, &dp) && !ray_group_slot_order_off_active();
     route_stats.dense_plan_available = dense;
     int rc = dense ? agg_group_keys_dense(keys, nrows, &dp, &groups)
                    : agg_group_keys_mode(keys, ext->n_keys, nrows,
@@ -14043,6 +14044,8 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     bool dense = sel ? agg_dense_plan_sel(key_cols, &ks->rr, ext->n_keys, n_sel, sel, sel_prefix, &dp, &plan_err)
                      : agg_dense_plan_src(key_cols, &ks->rr, ext->n_keys, true, nrows, &dp, &plan_err);
     if (plan_err) { agg_vo_free(&vo); agg_dense_plan_free(&dp); return plan_err; }
+    /* keys in no first-seen order: no dense slot route */
+    if (dense && ray_group_slot_order_off_active()) { agg_dense_plan_free(&dp); dp.ok = false; dense = false; }
 
     /* Compact-fallback helper for the non-chunked shapes (hash-fallback keys,
      * and the serial path): gather selected rows into a compact table once and
