@@ -1153,9 +1153,6 @@ static const char* const quick_skip[] = {
     "stress/",          /* randomized soak against a shadow model */
     "stress_eval/",
     "large/",
-    /* Ctrl-C has to land while ./rayforce is still computing: an unsanitized
-     * build finishes first on a fast core.  Runs in make test-full (ASan). */
-    "repl/pty/ctrl_c_during_lazy_materialize",
     NULL,
 };
 #if !defined(_WIN32)   /* -j only: the parallel runner is POSIX-only */
