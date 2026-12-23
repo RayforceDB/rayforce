@@ -5911,6 +5911,7 @@ static test_result_t test_relieve_make_room_workers(void) {
     uint32_t prev_total = ray_pool_live() ? ray_pool_size() : 0;
     ray_pool_destroy();
     ray_pool_init(RELIEVE_PIN_WORKERS);
+    (void)ray_test_pool_settle(ray_pool_live());   /* its workers up, their heaps taken */
     static relieve_workers_t w;
     memset(&w, 0, sizeof w);
     w.empty = 2;
@@ -7553,6 +7554,7 @@ static test_result_t test_alloc_zeroed_sizes(void) {
 static test_result_t test_alloc_zeroed_under_cancel(void) {
     ray_pool_t* pool = ray_pool_get();
     TEST_ASSERT_NOT_NULL(pool);
+    TEST_ASSERT_TRUE(ray_test_pool_settle(pool));   /* no worker heap still starting */
     const size_t n = (size_t)40 << 20;
     ray_heap_direct_cache_drain();
     int64_t previous = ray_heap_anon_watermark();

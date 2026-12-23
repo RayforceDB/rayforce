@@ -312,6 +312,19 @@ typedef struct ray_dispatch  ray_dispatch_t;
 void     ray_heap_init(void);
 void     ray_heap_destroy(void);
 
+/* What a heap's start takes from the environment (the slab budget,
+ * RAY_SLAB_BUDGET; the spill directory, RAY_HEAP_SWAP / TMPDIR), read once
+ * by ray_heap_env_read.  A thread pool reads it as it is made and starts
+ * each worker's heap from it (ray_heap_init_env), so a worker coming up
+ * after the pool is handed out calls no getenv a caller's setenv could
+ * race.  ray_heap_init() is the two in one. */
+typedef struct {
+    size_t slab_budget;
+    char   swap_path[256];
+} ray_heap_env_t;
+void     ray_heap_env_read(ray_heap_env_t* env);
+void     ray_heap_init_env(const ray_heap_env_t* env);
+
 /* Detach the calling thread from its heap WITHOUT tearing the heap down:
  * the heap stays registered and is handed to the next thread that calls
  * ray_heap_init().  It keeps the pools that hold a live block; its empty

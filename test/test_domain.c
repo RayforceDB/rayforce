@@ -3947,6 +3947,7 @@ static test_result_t test_domain_compress_cancel(void) {
     g_zc_saved = true;
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(2), RAY_OK);
+    (void)ray_test_pool_settle(ray_pool_live());   /* its workers up, their heaps taken */
     char buf[64];
     ray_sym_domain_t* d = ray_sym_domain_open_or_create(p);
     TEST_ASSERT_NOT_NULL(d);
@@ -4209,6 +4210,7 @@ static test_result_t import_dict_run(int64_t bytes) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
     ray_pool_t* pool = ray_pool_get();
+    (void)ray_test_pool_settle(pool);   /* its workers up, their heaps taken */
     ray_sym_domain_t* dom = ray_sym_domain_create_import(p, bytes);
     if (!dom) { ray_pool_destroy(); SKIP("import dictionary unsupported here"); }
     TEST_ASSERT_EQ_I(ray_sym_domain_count(dom), 1);

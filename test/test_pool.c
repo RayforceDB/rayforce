@@ -885,32 +885,43 @@ static test_result_t test_pool_init_total(void) {
 }
 
 /* --------------------------------------------------------------------------
- * Test: a new pool's workers are all started when it is handed out.
+ * Test: a new pool's workers read nothing from the environment as they start.
  *
- * A worker reads the environment as it starts (ray_heap_init's getenv); a
- * caller's setenv right after the pool is made must not race those reads
- * (glibc may free the environment array under a getenv).  So every worker
- * has published its heap by the time ray_pool_init_total returns, pool
- * after pool.
+ * The pool is handed out before its workers are up.  A worker reading the
+ * environment then (a heap's start reads its spill directory and slab
+ * budget) could race a caller's setenv — glibc may free the environment
+ * array under a getenv.  So each worker's heap starts from what the creator
+ * read: a setenv right after the pool is made reaches no worker, pool after
+ * pool, fresh heaps and adopted ones alike.
  * -------------------------------------------------------------------------- */
 
 static test_result_t test_pool_workers_started(void) {
-    int missing = 0;
+#if defined(__linux__) || defined(__APPLE__)
+    int wrong = 0, missing = 0;
     for (int round = 0; round < 20; round++) {
         ray_pool_destroy();
-        TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+        setenv("RAY_HEAP_SWAP", "/tmp/rf_pool_env_a", 1);
+        ray_err_t err = ray_pool_init_total(8);
+        setenv("RAY_HEAP_SWAP", "/tmp/rf_pool_env_b", 1);
+        TEST_ASSERT_EQ_I(err, RAY_OK);
         ray_pool_t* pool = ray_pool_get();
         TEST_ASSERT_NOT_NULL(pool);
-        for (uint32_t i = 0; i < pool->n_workers; i++)
-            if (!atomic_load_explicit(&pool->worker_heaps[i], memory_order_acquire)) missing++;
-#if defined(__linux__) || defined(__APPLE__)
-        setenv("RAY_TEST_POOL_STARTED", round & 1 ? "1" : "0", 1);
-        unsetenv("RAY_TEST_POOL_STARTED");
-#endif
+        int64_t until = ray_profile_now_ns() + (int64_t)30 * 1000000000;
+        for (uint32_t i = 0; i < pool->n_workers; i++) {
+            ray_heap_t* h;
+            while (!(h = atomic_load_explicit(&pool->worker_heaps[i], memory_order_acquire))
+                   && ray_profile_now_ns() < until)
+                RAY_CPU_RELAX();
+            if (!h) missing++;
+            else if (strcmp(h->swap_path, "/tmp/rf_pool_env_a/") != 0) wrong++;
+        }
     }
+    unsetenv("RAY_HEAP_SWAP");
     TEST_ASSERT_EQ_I(missing, 0);
+    TEST_ASSERT_EQ_I(wrong, 0);
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init(0), RAY_OK);
+#endif
     PASS();
 }
 
@@ -1965,8 +1976,8 @@ static int pool_task_ids(int* tids, int cap) {
     return n;
 }
 /* A pool's workers start spread (ray_thread_start_at) but unpinned: each
- * has the creator's affinity mask once the pool is up, here a mask
- * narrowed to two CPUs. */
+ * has the creator's affinity mask once it is up, here a mask narrowed to
+ * two CPUs — the workers that start others included. */
 static test_result_t test_workers_keep_creator_mask(void) {
     cpu_set_t before, two, got;
     CPU_ZERO(&before);
@@ -1981,6 +1992,7 @@ static test_result_t test_workers_keep_creator_mask(void) {
     int set_rc = sched_setaffinity(0, sizeof(two), &two);
     ray_pool_t local;
     ray_err_t rc = set_rc == 0 ? ray_pool_create(&local, 4) : RAY_ERR_IO;
+    bool up = rc == RAY_OK && ray_test_pool_settle(&local);   /* workers start after it returns */
     int npost = rc == RAY_OK ? pool_task_ids(post, 4096) : -1;
     int fresh = 0, same = 0;
     for (int i = 0; i < npost; i++) {
@@ -1994,6 +2006,7 @@ static test_result_t test_workers_keep_creator_mask(void) {
     (void)sched_setaffinity(0, sizeof(before), &before);
     TEST_ASSERT_EQ_I(set_rc, 0);
     TEST_ASSERT_EQ_I(rc, RAY_OK);
+    TEST_ASSERT_TRUE(up);
     TEST_ASSERT_TRUE(npre > 0);
     TEST_ASSERT_EQ_I(fresh, 4);
     TEST_ASSERT_EQ_I(same, 4);

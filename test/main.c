@@ -37,6 +37,7 @@
 #include "ops/agg_engine.h"   /* --census: agg_route_stats */
 #include "core/pool.h"         /* ray_pool_test_ring_fail */
 #include "core/platform.h"     /* ray_file_writeback_test_hold */
+#include "core/profile.h"      /* ray_profile_now_ns: ray_test_pool_settle */
 #include "mem/heap.h"          /* ray_alloc_fail_set_for_test */
 #include "test_rfl.h"
 
@@ -851,6 +852,9 @@ static int run_one(const test_entry_t* e, int* pass, int* fail, int* skip) {
 
     char** env = env_snapshot();
     if (e->setup) e->setup();
+    /* the workers of a pool made by an earlier test or by the setup start
+     * after it is handed out: none still starting under this test */
+    ray_test_pool_settle(ray_pool_live());
 
     clock_t t0 = clock();
     test_result_t r = run_guarded(e);
@@ -871,6 +875,17 @@ static int run_one(const test_entry_t* e, int* pass, int* fail, int* skip) {
 static int name_matches_filter(const char* name, const char* filter) {
     if (!filter || !*filter) return 1;
     return strstr(name, filter) != NULL;
+}
+
+bool ray_test_pool_settle(ray_pool_t* pool) {
+    if (!pool) return true;
+    int64_t until = ray_profile_now_ns() + (int64_t)30 * 1000000000;
+    for (uint32_t i = 0; i < pool->n_workers; i++)
+        while (!atomic_load_explicit(&pool->worker_heaps[i], memory_order_acquire)) {
+            if (ray_profile_now_ns() > until) return false;
+            RAY_CPU_RELAX();
+        }
+    return true;
 }
 
 /* ---- Shell-free filesystem helpers (declared in test.h) ---- */

@@ -3452,7 +3452,27 @@ static void heap_adopt_forget(ray_heap_t* h);
 static void heap_adopt_carry(ray_heap_t* dst, ray_heap_t* src);
 static bool heap_destroy_hand_on(ray_heap_t* h);
 
+void ray_heap_env_read(ray_heap_env_t* env) {
+    env->slab_budget = RAY_SLAB_BUDGET;
+    const char* b = getenv("RAY_SLAB_BUDGET");
+    if (b && *b) {
+        char* end = NULL;
+        unsigned long long bv = strtoull(b, &end, 10);
+        if (end && *end == '\0' && bv > 0) env->slab_budget = (size_t)bv;
+    }
+    _Static_assert(sizeof(env->swap_path) == sizeof(((ray_heap_t*)0)->swap_path),
+                   "the snapshot holds a heap's swap path");
+    heap_swap_dir(env->swap_path, sizeof(env->swap_path));
+}
+
 void ray_heap_init(void) {
+    if (ray_tl_heap) return;
+    ray_heap_env_t env;
+    ray_heap_env_read(&env);
+    ray_heap_init_env(&env);
+}
+
+void ray_heap_init_env(const ray_heap_env_t* env) {
     if (ray_tl_heap) return;
 
     /* Adopt an abandoned heap before mapping a new one: a heap that is never
@@ -3466,7 +3486,7 @@ void ray_heap_init(void) {
     if (reuse) {
         reuse->idle_next = NULL;
         /* Environment belongs to the adopting thread, not the old owner. */
-        heap_swap_dir(reuse->swap_path, sizeof(reuse->swap_path));
+        memcpy(reuse->swap_path, env->swap_path, sizeof(reuse->swap_path));
         ray_heap_set_tl(reuse);
         /* Blocks of this heap freed by other threads while it was idle sat
          * on its foreign list, which only an owner drains: take them back
@@ -3516,13 +3536,7 @@ void ray_heap_init(void) {
      * cap[o] = clamp(budget / 2^o, 1, RAY_SLAB_CACHE_SIZE): large orders
      * keep fewer entries, giving a predictable per-thread RSS ceiling. */
     {
-        size_t budget = RAY_SLAB_BUDGET;
-        const char* b = getenv("RAY_SLAB_BUDGET");
-        if (b && *b) {
-            char* end = NULL;
-            unsigned long long bv = strtoull(b, &end, 10);
-            if (end && *end == '\0' && bv > 0) budget = (size_t)bv;
-        }
+        size_t budget = env->slab_budget;
         for (int i = 0; i < RAY_SLAB_ORDERS; i++) {
             size_t bsize = BSIZEOF(RAY_SLAB_MIN + i);
             size_t cap = budget / bsize;
@@ -3539,8 +3553,8 @@ void ray_heap_init(void) {
      * swap files carry the pid so they never collide.  A trailing slash is
      * always ensured so heap_add_pool can concatenate `<swap_path><filename>`
      * unconditionally.  An empty / over-long value is rejected in favour of
-     * the next option. */
-    heap_swap_dir(h->swap_path, sizeof(h->swap_path));
+     * the next option (heap_swap_dir, via ray_heap_env_read). */
+    memcpy(h->swap_path, env->swap_path, sizeof(h->swap_path));
 
     ray_heap_set_tl(h);
 }

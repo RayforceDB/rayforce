@@ -27,13 +27,15 @@
 /*
  * pool.h -- Persistent thread pool for parallel morsel dispatch.
  *
- * Workers sleep on a semaphore and wake when ray_pool_dispatch() submits tasks.
+ * Workers wait on a word the dispatcher bumps when ray_pool_dispatch() submits
+ * tasks (see pool_wait in pool.c).
  * The main thread participates as worker 0 (no thread spawned for it).
  * Each worker initializes its own thread-local heap via ray_heap_init().
  */
 
 #include "core/platform.h"
 #include "ops/ops.h"
+#include "mem/heap.h"    /* ray_heap_env_t */
 
 /* Callback: process elements [start, end) with the given worker_id */
 typedef void (*ray_pool_fn)(void* ctx, uint32_t worker_id, int64_t start, int64_t end);
@@ -89,6 +91,8 @@ typedef struct {
 /* Thread pool */
 struct ray_pool {
     ray_thread_t*       threads;       /* worker thread handles [n_workers] */
+    void*              wctx;          /* each worker's start context [n_workers] (pool.c) */
+    _Atomic(uint32_t)  spawned;       /* workers whose start has settled (pool_spawn) */
     uint32_t           n_workers;     /* number of background threads (nproc - 1) */
     _Atomic(uint32_t)  shutdown;
 
@@ -96,7 +100,7 @@ struct ray_pool {
      * the worker once ray_heap_init has run and cleared before it exits.
      * The dispatcher reads them at the end of every parallel region to hand
      * each worker the blocks other threads freed to it (ray_heap_reclaim_
-     * worker).  Only these heaps: a worker parked on the semaphore is the
+     * worker).  Only these heaps: a worker waiting for a window is the
      * one thread known to touch nothing of its own until the next dispatch,
      * which is what makes draining its list from here sound.  NULL until
      * the worker is up. */
@@ -150,8 +154,23 @@ struct ray_pool {
 
     /* Barrier */
     _Atomic(uint32_t)  pending;       /* decremented by each task completion */
-    ray_sem_t           work_ready;    /* workers sleep here */
-    ray_sem_t           started;       /* a signal from each worker once its heap is up */
+
+    /* Waking (pool.c, pool_wake / pool_wait).  wake_seq is bumped once per
+     * window that wants helpers; a worker sleeps on it once a window has
+     * drained (counted in `sleepers`) — on the
+     * word itself where the platform can (RAY_HAVE_WORD_WAIT), else on
+     * work_ready.  The dispatcher wakes only as many sleepers as the
+     * window wants helpers beyond the workers still awake, and at most
+     * `fanout` of them itself: each woken worker wakes up to `fanout` more
+     * out of wake_left before it runs.  join_left: helpers the window
+     * still takes, POOL_JOIN_ALL when it takes every worker. */
+    _Atomic(uint32_t)  wake_seq;
+    _Atomic(uint32_t)  sleepers;
+    _Atomic(int32_t)   wake_left;
+    _Atomic(int32_t)   join_left;
+    uint32_t           fanout;        /* RAY_POOL_FANOUT */
+    ray_sem_t           work_ready;    /* sleepers without RAY_HAVE_WORD_WAIT */
+    ray_heap_env_t      heap_env;      /* the creator's environment, for worker heaps */
 
     /* Query cancellation — set by ray_cancel(), checked per-morsel */
     _Atomic(uint32_t)  cancelled;
