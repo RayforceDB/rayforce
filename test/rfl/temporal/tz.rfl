@@ -51,7 +51,10 @@
 ;; zone can end with: those changes have to be in the data, one by one
 (.time.tz.offset 'Asia/Gaza 2073.09.05D12:00:00.000000000) -- 0D02:00:00
 (.time.tz.offset 'Asia/Hebron 2073.09.05D12:00:00.000000000) -- 0D02:00:00
-(.time.tz.offset 'Asia/Gaza 2086.06.01D12:00:00.000000000) -- 0D03:00:00
+(.time.tz.offset 'Asia/Gaza 2086.05.01D12:00:00.000000000) -- 0D02:00:00
+;; the clock goes back at 02:00 on 2073.09.02, so 01:30 that night happens twice
+(.time.tz.utc 'Asia/Gaza 'earlier 2073.09.02D01:30:00.000000000) -- 2073.09.01D22:30:00.000000000
+(.time.tz.utc 'Asia/Gaza 'later 2073.09.02D01:30:00.000000000) -- 2073.09.01D23:30:00.000000000
 
 ;; ── vectors and nulls ────────────────────────────────────────────────
 (set V [2024.01.01D12:00:00.000000000 2024.07.01D12:00:00.000000000 2024.11.03D06:30:00.000000000])

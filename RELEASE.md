@@ -17,13 +17,17 @@ truth for the version** — no version literal is ever hand-edited in source.
 
 Before step 1, check whether IANA has published a newer
 [time zone database](https://www.iana.org/time-zones) than the one built in
-(`(.time.tz.version)`). If it has, download `tzdataYYYYx.tar.gz`, check it
-against its published signature, and land a normal PR on `dev` with the result
-of:
+(`(.time.tz.version)`). If it has, download `tzdataYYYYx.tar.gz` and
+`tzcodeYYYYx.tar.gz` of the same release, check both against their published
+signatures, build that tzcode's `zic` (`make zic` in it), and land a normal PR
+on `dev` with the result of:
 
 ```sh
-make tzdata TZDATA=path/to/tzdataYYYYx.tar.gz   # needs python3 and a recent zic
+make tzdata TZDATA=path/to/tzdataYYYYx.tar.gz ZIC=path/to/tzcodeYYYYx/zic
 ```
+
+Only tzcode's own `zic` of the same release will do; the script refuses any
+other. The `zic` a system ships may drop changes past a zone's last rule.
 
 That rewrites `src/core/tzdata.c`; `make test` then parses every zone in it.
 

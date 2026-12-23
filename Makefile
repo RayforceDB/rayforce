@@ -688,8 +688,8 @@ cppcheck:
 # The built-in time zone database, regenerated once a release from the newest
 # IANA archive (needs python3 and zic):  make tzdata TZDATA=tzdata2026f.tar.gz
 tzdata:
-	@test -n "$(TZDATA)" || { echo "usage: make tzdata TZDATA=path/to/tzdataYYYYx.tar.gz"; exit 2; }
-	python3 scripts/gen-tzdata.py $(TZDATA) -o src/core/tzdata.c
+	@test -n "$(TZDATA)" || { echo "usage: make tzdata TZDATA=path/to/tzdataYYYYx.tar.gz ZIC=path/to/tzcodeYYYYx/zic"; exit 2; }
+	python3 scripts/gen-tzdata.py $(TZDATA) --zic "$(or $(ZIC),zic)" -o src/core/tzdata.c
 
 # Every registered builtin is listed in the reference with its summary, and
 # the generated parts of the reference pages match src/lang/sig.c.
