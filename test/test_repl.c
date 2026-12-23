@@ -5178,11 +5178,11 @@ static int run_cli_task_count(const char* cores, long* out_count, bool* warned) 
     char command[512], output[1024];
     int status;
     /* The pool's workers start after it is handed out: the probe counts
-     * until the threads -c asks for are there (bounded), then once more. */
+     * until the threads -c asks for are there (30 s at most), then once more. */
     long want = strtol(cores, NULL, 10);
     snprintf(command, sizeof(command),
-             "printf '(do (set i 0) (while (and (< (count (.fs.list \"/proc/self/task\")) %ld) (< i 100000))"
-             " (set i (+ i 1))) (count (.fs.list \"/proc/self/task\")))\\n'"
+             "printf '(do (set t0 (.time.mono)) (while (and (< (count (.fs.list \"/proc/self/task\")) %ld)"
+             " (< (- (.time.mono) t0) 30000)) 0) (count (.fs.list \"/proc/self/task\")))\\n'"
              " | ./rayforce -c %s -i 2>&1", want, cores);
     if (run_cli_capture(command, output, sizeof(output), &status) != 0 ||
         !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||

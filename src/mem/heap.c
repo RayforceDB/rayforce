@@ -3469,32 +3469,46 @@ void ray_heap_init(void) {
     if (ray_tl_heap) return;
     ray_heap_env_t env;
     ray_heap_env_read(&env);
-    ray_heap_init_env(&env);
+    ray_heap_init_env(&env, ray_heap_take_idle(&env));
 }
 
-void ray_heap_init_env(const ray_heap_env_t* env) {
-    if (ray_tl_heap) return;
-
-    /* Adopt an abandoned heap before mapping a new one: a heap that is never
-     * destroyed can be looked up on the lock-free cross-thread free path
-     * without racing a munmap.  It comes with only the pools that still hold
-     * a live block (heap_abandon_pools). */
+/* Adopt an abandoned heap before mapping a new one: a heap that is never
+ * destroyed can be looked up on the lock-free cross-thread free path
+ * without racing a munmap.  It comes with only the pools that still hold a
+ * live block (heap_abandon_pools).  Made ready here, on the taker's thread,
+ * whichever thread binds it after: its walk of the old owner's blocks must
+ * not overlap work that frees into them on the taker's side (a pool's
+ * workers are handed theirs by the pool's creator for that reason). */
+ray_heap_t* ray_heap_take_idle(const ray_heap_env_t* env) {
     ray_registry_lock();
     ray_heap_t* reuse = g_heap_idle;
     if (reuse) g_heap_idle = reuse->idle_next;
     ray_registry_unlock();
-    if (reuse) {
-        reuse->idle_next = NULL;
-        /* Environment belongs to the adopting thread, not the old owner. */
-        memcpy(reuse->swap_path, env->swap_path, sizeof(reuse->swap_path));
-        ray_heap_set_tl(reuse);
-        /* Blocks of this heap freed by other threads while it was idle sat
-         * on its foreign list, which only an owner drains: take them back
-         * now, as its thread did when it left, so the adopter starts with
-         * that memory on its freelists rather than queued (and with nothing
-         * of the old owner's pending, for code that reads the list). */
-        heap_drain_foreign(reuse);
-        heap_adopt_record(reuse);
+    if (!reuse) return NULL;
+    reuse->idle_next = NULL;
+    /* Environment belongs to the adopting thread, not the old owner. */
+    memcpy(reuse->swap_path, env->swap_path, sizeof(reuse->swap_path));
+    /* Blocks of this heap freed by other threads while it was idle sat on
+     * its foreign list, which only an owner drains: take them back now, as
+     * its thread did when it left, so the adopter starts with that memory
+     * on its freelists rather than queued (and with nothing of the old
+     * owner's pending, for code that reads the list). */
+    heap_drain_foreign(reuse);
+    heap_adopt_record(reuse);
+    return reuse;
+}
+
+void ray_heap_give_back(ray_heap_t* h) {
+    ray_registry_lock();
+    h->idle_next = g_heap_idle;
+    g_heap_idle = h;
+    ray_registry_unlock();
+}
+
+void ray_heap_init_env(const ray_heap_env_t* env, ray_heap_t* taken) {
+    if (ray_tl_heap) return;
+    if (taken) {
+        ray_heap_set_tl(taken);
         return;
     }
 

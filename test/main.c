@@ -854,10 +854,11 @@ static int run_one(const test_entry_t* e, int* pass, int* fail, int* skip) {
     if (e->setup) e->setup();
     /* the workers of a pool made by an earlier test or by the setup start
      * after it is handed out: none still starting under this test */
-    ray_test_pool_settle(ray_pool_live());
+    bool settled = ray_test_pool_settle(ray_pool_live());
 
     clock_t t0 = clock();
-    test_result_t r = run_guarded(e);
+    test_result_t r = settled ? run_guarded(e)
+        : (test_result_t){ TEST_FAIL, "a pool worker never came up (no heap published in 30 s)" };
 
     double ms = (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC;
 

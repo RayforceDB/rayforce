@@ -160,14 +160,16 @@ struct ray_pool {
      * drained (counted in `sleepers`) — on the
      * word itself where the platform can (RAY_HAVE_WORD_WAIT), else on
      * work_ready.  The dispatcher wakes only as many sleepers as the
-     * window wants helpers beyond the workers still awake, and at most
-     * `fanout` of them itself: each woken worker wakes up to `fanout` more
-     * out of wake_left before it runs.  join_left: helpers the window
-     * still takes, POOL_JOIN_ALL when it takes every worker. */
+     * window wants helpers beyond the workers up (n_up) and awake, and at
+     * most `fanout` of them itself: each woken worker wakes up to `fanout`
+     * more out of wake_tok before it runs.  join_tok: helpers the window
+     * still takes, POOL_JOIN_ALL when it takes every worker.  Both tokens
+     * carry the window's number (seq:32 | count:32). */
     _Atomic(uint32_t)  wake_seq;
     _Atomic(uint32_t)  sleepers;
-    _Atomic(int32_t)   wake_left;
-    _Atomic(int32_t)   join_left;
+    _Atomic(uint32_t)  n_up;          /* workers whose heap is published */
+    _Atomic(uint64_t)  wake_tok;
+    _Atomic(uint64_t)  join_tok;
     uint32_t           fanout;        /* RAY_POOL_FANOUT */
     ray_sem_t           work_ready;    /* sleepers without RAY_HAVE_WORD_WAIT */
     ray_heap_env_t      heap_env;      /* the creator's environment, for worker heaps */

@@ -925,6 +925,58 @@ static test_result_t test_pool_workers_started(void) {
     PASS();
 }
 
+/* --------------------------------------------------------------------------
+ * Test: an abandoned heap a new pool's worker takes is readied before the
+ * pool is handed out.
+ *
+ * A pool's workers start after it is returned, and a worker adopting an
+ * abandoned heap walks that heap's blocks (their counts and orders).  The
+ * heaps an earlier pool's workers left hold blocks the caller still owns:
+ * here 32768 small vectors allocated on the workers, released by the caller
+ * right after the new pool is made, for longer than a worker takes to
+ * start.  Were the walk on the worker it would overlap those releases
+ * (ThreadSanitizer reports it); the creator does it first.
+ * -------------------------------------------------------------------------- */
+
+#define POOL_ADOPT_PER 512
+typedef struct { ray_t* v[64][POOL_ADOPT_PER]; uint32_t owner[64]; } pool_adopt_ctx_t;
+static void pool_adopt_alloc_fn(void* raw, uint32_t worker_id, int64_t start, int64_t end) {
+    pool_adopt_ctx_t* c = raw;
+    for (int64_t i = start; i < end && i < 64; i++) {
+        for (int k = 0; k < POOL_ADOPT_PER; k++) c->v[i][k] = ray_vec_new(RAY_I64, 16);
+        c->owner[i] = worker_id;
+    }
+}
+
+static test_result_t test_pool_start_adopts_before_handout(void) {
+    ray_heap_init();
+    uint32_t prev = ray_pool_live() ? ray_pool_size() : 0;
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(5), RAY_OK);
+    TEST_ASSERT_TRUE(ray_test_pool_settle(ray_pool_get()));
+    static pool_adopt_ctx_t c;
+    memset(&c, 0, sizeof c);
+    ray_pool_dispatch_n(ray_pool_get(), pool_adopt_alloc_fn, &c, 64);
+    int on_workers = 0, made = 0;
+    for (int i = 0; i < 64; i++) {
+        for (int k = 0; k < POOL_ADOPT_PER; k++) made += c.v[i][k] && !RAY_IS_ERR(c.v[i][k]);
+        on_workers += c.owner[i] != 0;
+    }
+    ray_pool_destroy();                       /* the workers' heaps go idle, blocks live */
+    ray_err_t err = ray_pool_init_total(5);   /* its workers take those heaps */
+    for (int i = 0; i < 64; i++)              /* released while they start */
+        for (int k = 0; k < POOL_ADOPT_PER; k++)
+            if (c.v[i][k] && !RAY_IS_ERR(c.v[i][k])) ray_release(c.v[i][k]);
+    bool up = err == RAY_OK && ray_test_pool_settle(ray_pool_get());
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(prev ? ray_pool_init_total(prev) : ray_pool_init(0), RAY_OK);
+    TEST_ASSERT_EQ_I(err, RAY_OK);
+    TEST_ASSERT_EQ_I(made, 64 * POOL_ADOPT_PER);
+    TEST_ASSERT(on_workers > 0, "some vectors were allocated on workers");
+    TEST_ASSERT_TRUE(up);
+    PASS();
+}
+
 #if defined(__linux__)
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -2889,6 +2941,7 @@ const test_entry_t pool_entries[] = {
     { "pool/total_workers",         test_pool_total_workers,    NULL, NULL },
     { "pool/init_total",            test_pool_init_total,       NULL, NULL },
     { "pool/workers_started",       test_pool_workers_started,  NULL, NULL },
+    { "pool/start_adopts_before_handout", test_pool_start_adopts_before_handout, NULL, NULL },
 #if defined(__linux__)
     { "pool/sk_spawn_fails",        test_pool_sk_spawn_fails,   NULL, NULL },
 #endif

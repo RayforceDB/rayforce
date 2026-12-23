@@ -317,13 +317,19 @@ void     ray_heap_destroy(void);
  * by ray_heap_env_read.  A thread pool reads it as it is made and starts
  * each worker's heap from it (ray_heap_init_env), so a worker coming up
  * after the pool is handed out calls no getenv a caller's setenv could
- * race.  ray_heap_init() is the two in one. */
+ * race.  ray_heap_take_idle pops an abandoned heap and makes it ready for
+ * adoption (on the calling thread); ray_heap_init_env binds it to the
+ * calling thread, or maps a fresh heap when `taken` is NULL;
+ * ray_heap_give_back returns a taken heap nobody bound.  ray_heap_init()
+ * is all of it for the calling thread. */
 typedef struct {
     size_t slab_budget;
     char   swap_path[256];
 } ray_heap_env_t;
 void     ray_heap_env_read(ray_heap_env_t* env);
-void     ray_heap_init_env(const ray_heap_env_t* env);
+ray_heap_t* ray_heap_take_idle(const ray_heap_env_t* env);
+void     ray_heap_init_env(const ray_heap_env_t* env, ray_heap_t* taken);
+void     ray_heap_give_back(ray_heap_t* h);
 
 /* Detach the calling thread from its heap WITHOUT tearing the heap down:
  * the heap stays registered and is handed to the next thread that calls
