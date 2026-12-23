@@ -22499,39 +22499,58 @@ static ray_t* select_if_sym_codes(ray_t* v, ray_t* tbl) {
 
 /* The texts of a SYM column's codes as a STR column: read from the runtime
  * table's strings or the symbol file's records (a compressed one decoded
- * into a buffer of the texts), nothing interned and no atom made. */
+ * into a buffer of the texts), nothing interned and no atom made; a domain
+ * built in memory (a Parquet read's), or entries appended past the mapped
+ * file, from the domain's atoms, on one thread. */
 typedef struct {
     const void*                 cd;
     uint8_t                     cattrs;
     ray_t**                     rt;       /* the runtime table's strings, or NULL */
     uint32_t                    rt_count;
-    const ray_sym_domain_raw_t* raw;
+    const ray_sym_domain_raw_t* raw;      /* the file's records, or NULL */
+    struct ray_sym_domain_s*    dom;      /* ...the domain's atoms past them */
     const char**                ptrs;
     uint32_t*                   lens;
     const uint64_t*             off;      /* pass 2: each text's place in buf */
     char*                       buf;
-    _Atomic(bool)               miss;
+    _Atomic(int)                fail;     /* 1: a code no text stands for, 2: out of memory */
 } sst_ctx_t;
 
-static bool sst_text(const sst_ctx_t* t, int64_t r, const char** p, size_t* l) {
+/* Text (pass 2) or, with p NULL, length (pass 1) of row r's code: 0, or
+ * the failure. */
+static int sst_text(const sst_ctx_t* t, int64_t r, const char** p, size_t* l) {
     int64_t id = ray_read_sym(t->cd, r, RAY_SYM, t->cattrs);
+    if (id < 0) return 1;
     if (t->rt) {
-        if (id < 0 || id >= (int64_t)t->rt_count || !t->rt[id]) return false;
-        *p = ray_str_ptr(t->rt[id]); *l = ray_str_len(t->rt[id]);
-        return true;
+        if (id >= (int64_t)t->rt_count || !t->rt[id]) return 1;
+        if (p) *p = ray_str_ptr(t->rt[id]);
+        *l = ray_str_len(t->rt[id]);
+        return 0;
     }
-    if (id < 0 || id >= t->raw->count) return false;
-    *p = ray_sym_domain_raw_str(t->raw, id, l);
-    if (!*p) { *p = ""; *l = 0; }
-    return true;
+    if (t->raw && id < t->raw->count) {
+        if (!p) {
+            int64_t n = ray_sym_domain_raw_len(t->raw, id);
+            if (n < 0) return 1;
+            *l = (size_t)n;
+            return 0;
+        }
+        *p = ray_sym_domain_raw_str(t->raw, id, l);
+        return *p ? 0 : 2;   /* a compressed entry's decode buffer not had */
+    }
+    ray_t* s = ray_sym_domain_str(t->dom, id);
+    if (!s) return 1;
+    if (p) *p = ray_str_ptr(s);
+    *l = ray_str_len(s);
+    return 0;
 }
 static void sst_len_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
     (void)wid;
     sst_ctx_t* t = (sst_ctx_t*)vctx;
     for (int64_t r = start; r < end; r++) {
-        const char* p; size_t l = 0;
-        if (!sst_text(t, r, &p, &l) || l > UINT32_MAX) {
-            atomic_store_explicit(&t->miss, true, memory_order_relaxed);
+        size_t l = 0;
+        int e = sst_text(t, r, NULL, &l);
+        if (e || l > UINT32_MAX) {
+            atomic_store_explicit(&t->fail, e ? e : 1, memory_order_relaxed);
             return;
         }
         t->lens[r] = (uint32_t)l;
@@ -22541,9 +22560,10 @@ static void sst_copy_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
     (void)wid;
     sst_ctx_t* t = (sst_ctx_t*)vctx;
     for (int64_t r = start; r < end; r++) {
-        const char* p; size_t l = 0;
-        if (!sst_text(t, r, &p, &l) || l != t->lens[r]) {
-            atomic_store_explicit(&t->miss, true, memory_order_relaxed);
+        const char* p = NULL; size_t l = 0;
+        int e = sst_text(t, r, &p, &l);
+        if (e || l != t->lens[r]) {
+            atomic_store_explicit(&t->fail, e ? e : 1, memory_order_relaxed);
             return;
         }
         char* d = t->buf + t->off[r];
@@ -22551,23 +22571,30 @@ static void sst_copy_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
         t->ptrs[r] = d;
     }
 }
+static ray_t* sst_failed(const sst_ctx_t* t) {
+    return atomic_load_explicit(&t->fail, memory_order_relaxed) == 2
+         ? ray_error("oom", NULL) : ray_error("domain", "a key's symbols cannot be read");
+}
 static ray_t* sym_col_to_str(ray_t* col) {
     int64_t n = col->len;
     struct ray_sym_domain_s* dom = ray_sym_vec_domain(col);
     sst_ctx_t t;
     memset(&t, 0, sizeof t);
-    t.cd = ray_data(col); t.cattrs = col->attrs;
-    atomic_init(&t.miss, false);
+    t.cd = ray_data(col); t.cattrs = col->attrs; t.dom = dom;
+    atomic_init(&t.fail, 0);
     ray_sym_domain_raw_t raw = { 0 };
-    bool pinned = false;
+    bool pinned = false, par_ok = true;
     if (dom == ray_sym_runtime_domain()) {
         ray_sym_strings_borrow(&t.rt, &t.rt_count);
         if (!t.rt) return ray_error("domain", "a key's symbols cannot be read");
     } else {
-        if (!ray_sym_domain_raw_pin(dom, &raw)) return ray_error("domain", "a key's symbols cannot be read");
-        pinned = true;
-        t.raw = &raw;
-        ray_sym_domain_raw_want_vec(&raw, col);   /* the entries the groups name, when cold */
+        pinned = ray_sym_domain_raw_pin(dom, &raw);
+        if (pinned) {
+            t.raw = &raw;
+            ray_sym_domain_raw_want_vec(&raw, col);   /* the entries the groups name, when cold */
+        }
+        /* an entry not in the records is read from its atom: on this thread */
+        par_ok = pinned && raw.count >= ray_sym_domain_count(dom);
     }
     ray_t *hdr = NULL, *buf_hdr = NULL;
     ray_t* out = NULL;
@@ -22578,11 +22605,11 @@ static ray_t* sym_col_to_str(ray_t* col) {
     t.lens = (uint32_t*)(off + n);
     t.off = off;
     ray_pool_t* pool = ray_pool_get();
-    bool par = ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD);
+    bool par = par_ok && ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD);
     if (par) ray_pool_dispatch(pool, sst_len_fn, &t, n);
     else     sst_len_fn(&t, 0, 0, n);
     if (pool_cancelled(pool)) { out = ray_error("cancel", NULL); goto done; }
-    if (atomic_load_explicit(&t.miss, memory_order_relaxed)) { out = ray_error("domain", "a key's symbols cannot be read"); goto done; }
+    if (atomic_load_explicit(&t.fail, memory_order_relaxed)) { out = sst_failed(&t); goto done; }
     uint64_t run = 0;
     for (int64_t r = 0; r < n; r++) { off[r] = run; run += t.lens[r]; }
     t.buf = (char*)scratch_alloc(&buf_hdr, (size_t)(run > 0 ? run : 1));
@@ -22590,7 +22617,7 @@ static ray_t* sym_col_to_str(ray_t* col) {
     if (par) ray_pool_dispatch(pool, sst_copy_fn, &t, n);
     else     sst_copy_fn(&t, 0, 0, n);
     if (pool_cancelled(pool)) { out = ray_error("cancel", NULL); goto done; }
-    if (atomic_load_explicit(&t.miss, memory_order_relaxed)) { out = ray_error("domain", "a key's symbols cannot be read"); goto done; }
+    if (atomic_load_explicit(&t.fail, memory_order_relaxed)) { out = sst_failed(&t); goto done; }
     out = ray_str_vec_from_parts(t.ptrs, t.lens, NULL, n);
     if (!out) out = ray_error("oom", NULL);
 done:

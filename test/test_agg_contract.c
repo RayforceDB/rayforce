@@ -1379,7 +1379,8 @@ static test_result_t test_if_coded_route(void) {
  * column, as the select types it — that only the grouping reads is the
  * column's codes (key_if_sym_codes): each answer is the row-wise one (the
  * path off), byte for byte, its key STR, over the global table's symbols, a
- * FILE domain and a compressed (FSST) one; the literal in either arm, ""
+ * FILE domain, a compressed (FSST) one and a Parquet file's read whole and
+ * scanned (a domain built in memory); the literal in either arm, ""
  * first seen and not, cells that are "" (the null symbol) beside it, under
  * a where:, a sort and take on an output, a table below the parallel
  * threshold, keys of few values each (which group by dense slots
@@ -1409,7 +1410,7 @@ static test_result_t test_if_sym_codes_route(void) {
         { "(select {from: T by: {k: (if c r \"\")} n: (count u)})", 0 },
         { "(select {from: T by: {k: (if (== c 0) r \"\")}})", 0 },
     };
-    const char* const tables[] = { "T0", "TF", "TZ" };
+    const char* const tables[] = { "T0", "TF", "TZ", "TP", "TS" };
 #ifndef RAY_OS_WINDOWS
     r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_ifs\") "
                                   "(.db.splayed.set \"/tmp/rf_agg_contract_ifs/f/\" T0 \"/tmp/rf_agg_contract_ifs/f.sym\") "
@@ -1419,7 +1420,13 @@ static test_result_t test_if_sym_codes_route(void) {
     r = ray_eval_str(ray_test_tmp("(do (set TF (.db.splayed.get \"/tmp/rf_agg_contract_ifs/f/\" \"/tmp/rf_agg_contract_ifs/f.sym\")) "
                                   "(set TZ (.db.splayed.get \"/tmp/rf_agg_contract_ifs/z/\" \"/tmp/rf_agg_contract_ifs/z.sym\")) 0)"));
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
-    const size_t n_tables = 3;
+    /* a Parquet file's text columns read as SYM, read whole and scanned:
+     * their symbols in a domain built in memory, read from its atoms */
+    r = ray_eval_str(ray_test_tmp("(do (.parquet.write (select {from: T0 r: (as 'STR r) rr: (as 'STR rr) c: c v: v u: (as 'STR u)}) \"/tmp/rf_agg_contract_ifs/t.parquet\") "
+                                  "(set TP (.parquet.read {types: ['SYM 'SYM 'I64 'I64 'SYM]} \"/tmp/rf_agg_contract_ifs/t.parquet\")) "
+                                  "(set TS (.parquet.scan {types: ['SYM 'SYM 'I64 'I64 'SYM]} \"/tmp/rf_agg_contract_ifs/t.parquet\")) 0)"));
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    const size_t n_tables = 5;
 #else
     const size_t n_tables = 1;
 #endif
@@ -1433,7 +1440,22 @@ static test_result_t test_if_sym_codes_route(void) {
             snprintf(src, sizeof src, "(set O %s)", cases[c].q);
             r = ray_eval_str(src);
             ray_select_if_sym_codes_off_for_test(false);
-            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+            TEST_ASSERT_NOT_NULL(r);
+            if (RAY_IS_ERR(r)) {
+                /* (take T 100) of the scanned file raises on either path
+                 * (take of a Parquet scan): the same error */
+                char code[64];
+                snprintf(code, sizeof code, "%s", ray_err_code(r));
+                ray_error_free(r);
+                snprintf(src, sizeof src, "(set R %s)", cases[c].q);
+                r = ray_eval_str(src);
+                TEST_ASSERT_NOT_NULL(r);
+                TEST_ASSERT_FMT(RAY_IS_ERR(r) && strcmp(ray_err_code(r), code) == 0,
+                                "%s over %s: the row-wise error %s", cases[c].q, tables[t], code);
+                ray_error_free(r);
+                continue;
+            }
+            ray_release(r);
             agg_route_reset();
             snprintf(src, sizeof src, "(set R %s)", cases[c].q);
             r = ray_eval_str(src);
@@ -1464,7 +1486,7 @@ static test_result_t test_if_sym_codes_route(void) {
     TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the first row's text first, \"\" second with 51000 rows");
     ray_release(r);
 #ifndef RAY_OS_WINDOWS
-    r = ray_eval_str("(do (set T 0) (set TF 0) (set TZ 0) 0)");
+    r = ray_eval_str("(do (set T 0) (set TF 0) (set TZ 0) (set TP 0) (set TS 0) 0)");
     if (r) ray_release(r);
     r = ray_eval_str(ray_test_tmp("(.sys.exec \"rm -rf /tmp/rf_agg_contract_ifs\")"));
     if (r) ray_release(r);
