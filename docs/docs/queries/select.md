@@ -3423,7 +3423,7 @@ over the new rows.
 
 ## Upsert
 
-The `upsert` function inserts new rows or updates existing ones based on a composite key formed from the table's leading columns. The second argument is the **key count** — the number of leading columns used as the match key. It must be in the range `1..min(ncols, 16)`; passing `0` is an error.
+The `upsert` function inserts new rows or updates existing ones based on a composite key formed from the table's leading columns. The second argument is the **key count** — the number of leading columns used as the match key. It must be in the range `1..ncols`; a count outside it (`0`, a negative count, or more than the table's columns) is a `domain` error. The key may also be a column-name symbol, `(upsert t 'Name row)`, which matches on that one column.
 
 ### Insert New Rows
 
