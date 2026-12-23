@@ -47,6 +47,11 @@
 (.time.tz.local 'America/New_York 2100.03.14D06:59:59.999999999) -- 2100.03.14D01:59:59.999999999
 (.time.tz.local 'America/New_York 2100.03.14D07:00:00.000000000) -- 2100.03.14D03:00:00.000000000
 (.time.tz.offset 'America/New_York 2250.07.01D12:00:00.000000000) -- -0D04:00:00
+;; Gaza and Hebron set the clock back for Ramadan as far as 2086, past any rule a
+;; zone can end with: those changes have to be in the data, one by one
+(.time.tz.offset 'Asia/Gaza 2073.09.05D12:00:00.000000000) -- 0D02:00:00
+(.time.tz.offset 'Asia/Hebron 2073.09.05D12:00:00.000000000) -- 0D02:00:00
+(.time.tz.offset 'Asia/Gaza 2086.06.01D12:00:00.000000000) -- 0D03:00:00
 
 ;; ── vectors and nulls ────────────────────────────────────────────────
 (set V [2024.01.01D12:00:00.000000000 2024.07.01D12:00:00.000000000 2024.11.03D06:30:00.000000000])
