@@ -6330,6 +6330,59 @@ static test_result_t test_topk_range_keys(void) {
     PASS();
 }
 
+/* A like under a top-k by an integer or temporal first key reads only the
+ * rows whose key can still enter it, and a query evaluates the same rows on
+ * every run: the scan goes in rounds, each pruned by the bound the rounds
+ * before it left, so the dictionary entries one run faulted in are the ones
+ * the next reads.  t spreads over every vector (a permutation, a null every
+ * 5003 rows), so no vector is pruned by its range: what the like reads is
+ * what the key lets it.  One "g.google.<i>" string every 101 rows; v ties
+ * (313 i mod 1000 over the matching rows). */
+static test_result_t test_topk_like_rounds(void) {
+    aw_eval_ok("(set LV (as 'SYMBOL (concat (map (fn [j] (format \"u%\" j)) (til 5000)) "
+               "(map (fn [j] (format \"g.google.%\" j)) (til 5941)))))");
+    aw_save("tl", "(table [t s v] (list "
+                  "(as 'TIMESTAMP (+ (* (% (* (til 600000) 7919) 600011) 1000000000) (at [0 0N] (+ 0 (== 0 (% (til 600000) 5003)))))) "
+                  "(at LV (+ (% (til 600000) 5000) (* (+ 0 (== 0 (% (til 600000) 101))) "
+                  "(- (+ 5000 (div (til 600000) 101)) (% (til 600000) 5000))))) "
+                  "(% (* (til 600000) 13) 1000)))", -1);
+    AW_RULE("(at W 's)", "(as 'SYMBOL (map (fn [j] (if (== 0 (% j 101)) (format \"g.google.%\" (div j 101)) "
+            "(format \"u%\" (% j 5000)))) AWR))", "[0 1 101 5000 5050 505303 599999]");
+    AW_RULE("(at W 't)", "(as 'TIMESTAMP (map (fn [j] (if (== 0 (% j 5003)) 0N (* (% (* j 7919) 600011) 1000000000))) AWR))",
+            "[0 1 5003 505303 599999]");
+    static const char* const q[] = {
+        "(select {t: t s: s from: T where: (like s \"*google*\") asc: t take: 10})",    /* two nulls lead */
+        "(select {t: t s: s from: T where: (like s \"*google*\") desc: t take: 10})",
+        "(select {t: t v: v from: T where: (and (like s \"*google*\") (> v 100)) asc: t take: 10})",
+        "(select {t: t v: v from: T where: (like s \"*google*\") asc: [t v] take: 25})",
+        "(select {v: v t: t from: T where: (like s \"*google*\") asc: v take: 12})",    /* ties at the bound */
+        "(select {v: v t: t from: T where: (like s \"*google*\") desc: v take: 12})",
+        "(select {t: t from: T where: (like s \"*nomatch*\") desc: t take: 5})",
+        NULL,
+    };
+    for (int i = 0; q[i]; i++) AW_SAME("tl", q[i], 0);
+    /* four workers, as the suite's own runs would have: three runs read the
+     * same rows, and the like a small part of them */
+    uint32_t cores = ray_pool_total_workers(ray_pool_get());
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    aw_eval_ok("(set T (.db.splayed.get \"" AW_TMP "/tl2/\"))");
+    uint64_t ev[3] = { 0 }, lr[3] = { 0 };
+    for (int i = 0; i < 3; i++) {
+        aw_eval_ok(q[0]);
+        ray_fused_topk_test_rows(&ev[i], &lr[i]);
+    }
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(cores), RAY_OK);
+    TEST_ASSERT_FMT(ev[0] > 0 && lr[0] * 4 < ev[0], "like read %llu of %llu rows",
+                    (unsigned long long)lr[0], (unsigned long long)ev[0]);
+    for (int i = 1; i < 3; i++)
+        TEST_ASSERT_FMT(ev[i] == ev[0] && lr[i] == lr[0], "run %d: %llu / %llu rows, run 0: %llu / %llu", i,
+                        (unsigned long long)ev[i], (unsigned long long)lr[i],
+                        (unsigned long long)ev[0], (unsigned long long)lr[0]);
+    PASS();
+}
+
 /* One cut of test_group_topn_ties: `shape` at take n over the parted P
  * equals ref (the stable full sort's first n rows) and the splayed copy's
  * answer, on every iteration and on the radix ladder. */
@@ -7993,6 +8046,7 @@ const test_entry_t aware_entries[] = {
     { "aware/topk_prune_cases",    test_topk_prune_cases,    aw_setup, aw_teardown },
     { "aware/topk_sym_prefix_prune", test_topk_sym_prefix_prune, aw_setup, aw_teardown },
     { "aware/topk_range_keys",     test_topk_range_keys,     aw_setup, aw_teardown },
+    { "aware/topk_like_rounds",    test_topk_like_rounds,    aw_setup, aw_teardown },
     { "aware/group_topn_ties",     test_group_topn_ties,     aw_setup, aw_teardown },
     { "aware/group_topn_nulls",    test_group_topn_nulls,    aw_setup, aw_teardown },
     { "aware/group_topn_affine",   test_group_topn_affine,   aw_setup, aw_teardown },

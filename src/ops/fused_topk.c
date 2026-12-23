@@ -95,6 +95,13 @@ void ray_fused_topk_test_pruned(uint64_t* chunks, uint64_t* vectors) {
     *vectors = atomic_load(&g_fpk_pruned_vecs);
 }
 uint64_t ray_fused_topk_test_seeded(void) { return atomic_load(&g_fpk_seeded); }
+/* Test hook: rows of the last ray_fused_topk_select whose predicate was
+ * evaluated, and those of them its key let a like read (fpk_key_want). */
+static _Atomic uint64_t g_fpk_eval_rows, g_fpk_like_rows;
+void ray_fused_topk_test_rows(uint64_t* evaluated, uint64_t* like_read) {
+    *evaluated = atomic_load(&g_fpk_eval_rows);
+    *like_read = atomic_load(&g_fpk_like_rows);
+}
 
 /* Per-range statistics class of a generation-2 first key. */
 enum { FPK_STATS = 0, FPK_ALL_NULL = 1, FPK_NO_STATS = 2 };
@@ -233,6 +240,14 @@ typedef struct {
     /* Range-read keys (fpk_rk_t), NULL when every key is read in place:
      * last, so the fields above keep their offsets. */
     const struct fpk_rk_s* rk;
+    /* The predicate has a like and the first key is an integer or temporal
+     * pruned by value: once a bound is set, a morsel's like reads only the
+     * rows whose key can beat it (fpk_key_want).  Last, as rk. */
+    bool           want_key;
+    /* Rounds (fpk_round_bound): this dispatch covers the virtual rows
+     * [vbase, vbase + its total), and no worker publishes a bound. */
+    bool           rounds;
+    int64_t        vbase;
 } fpk_par_ctx_t;
 
 /* ---- Range-read sort keys ----
@@ -288,14 +303,8 @@ static int64_t fpk_sym_pfx(const fpk_keyspec_t* ks, uint32_t code) {
     return (int64_t)x;
 }
 
-static void fpk_publish_bound(fpk_par_ctx_t* c, int64_t worst_row) {
-    if (!c->zmin) return;
-    const fpk_keyspec_t* ks = &c->keys[0];
-    if (ks->has_nulls && ray_vec_is_null(ks->col, worst_row)) return;
-    int64_t v = c->zdir && c->zdir->sym
-        ? fpk_sym_pfx(ks, (uint32_t)read_by_esz(ks->base, worst_row, ks->esz))
-        : fpk_key_i64(ks, worst_row);
-    if (v < 0 && c->zdir && c->zdir->sym) return;
+/* v, a first key's bound value, as the bound when it beats the current one. */
+static void fpk_offer_bound(fpk_par_ctx_t* c, int64_t v) {
     int64_t cur = atomic_load_explicit(&c->bound, memory_order_relaxed);
     bool set = atomic_load_explicit(&c->bound_set, memory_order_relaxed);
     for (;;) {
@@ -308,6 +317,60 @@ static void fpk_publish_bound(fpk_par_ctx_t* c, int64_t worst_row) {
         }
         set = true;
     }
+}
+
+/* Row `row`'s first key as a bound value: false for a null key or a SYM
+ * code with no prefix. */
+static bool fpk_row_bound_value(const fpk_par_ctx_t* c, int64_t row, int64_t* out) {
+    const fpk_keyspec_t* ks = &c->keys[0];
+    if (ks->has_nulls && ray_vec_is_null(ks->col, row)) return false;
+    int64_t v = c->zdir && c->zdir->sym
+        ? fpk_sym_pfx(ks, (uint32_t)read_by_esz(ks->base, row, ks->esz))
+        : fpk_key_i64(ks, row);
+    if (v < 0 && c->zdir && c->zdir->sym) return false;
+    *out = v;
+    return true;
+}
+
+static void fpk_publish_bound(fpk_par_ctx_t* c, int64_t worst_row) {
+    if (!c->zmin) return;
+    int64_t v;
+    if (fpk_row_bound_value(c, worst_row, &v)) fpk_offer_bound(c, v);
+}
+
+/* Bound value a is worse than b (it sorts after b). */
+static inline bool fpk_bv_worse(const fpk_par_ctx_t* c, int64_t a, int64_t b) {
+    return c->zdesc ? a < b : a > b;
+}
+
+/* v into h, the k best bound values seen (*n of them), a heap with the
+ * worst at the root. */
+static void fpk_kbest_add(const fpk_par_ctx_t* c, int64_t* h, int32_t* n, int64_t v) {
+    const int32_t k = (int32_t)c->k;
+    int32_t i;
+    if (*n < k) {                                    /* sift up */
+        i = (*n)++;
+        while (i > 0) {
+            int32_t pa = (i - 1) / 2;
+            if (!fpk_bv_worse(c, v, h[pa])) break;
+            h[i] = h[pa];
+            i = pa;
+        }
+        h[i] = v;
+        return;
+    }
+    if (!fpk_bv_worse(c, h[0], v)) return;          /* no better than the worst */
+    i = 0;                                           /* sift down */
+    for (;;) {
+        int32_t l = 2 * i + 1, r = l + 1, w = i;
+        int64_t wv = v;
+        if (l < k && fpk_bv_worse(c, h[l], wv)) { w = l; wv = h[l]; }
+        if (r < k && fpk_bv_worse(c, h[r], wv)) w = r;
+        if (w == i) break;
+        h[i] = h[w];
+        i = w;
+    }
+    h[i] = v;
 }
 
 /* Chunk `g` cannot hold a row that beats the bound. */
@@ -707,26 +770,22 @@ static void fpk_rk_heapify(const fpk_par_ctx_t* c, int64_t* heap, int32_t n) {
         fpk_rk_sift_down(c, heap, n, i);
 }
 
+/* Entry e's stored first key as a bound value (fpk_row_bound_value). */
+static bool fpk_rk_bound_value(const fpk_par_ctx_t* c, int64_t e, int64_t* out) {
+    const uint32_t nk = c->n_keys;
+    if (c->rk->kn[e * nk]) return false;
+    int64_t v = c->zdir && c->zdir->sym ? fpk_sym_pfx(&c->keys[0], (uint32_t)c->rk->kv[e * nk])
+                                        : c->rk->kv[e * nk];
+    if (v < 0 && c->zdir && c->zdir->sym) return false;
+    *out = v;
+    return true;
+}
+
 /* fpk_publish_bound from entry e's stored first key. */
 static void fpk_rk_publish_bound(fpk_par_ctx_t* c, int64_t e) {
     if (!c->zmin) return;
-    const uint32_t nk = c->n_keys;
-    if (c->rk->kn[e * nk]) return;
-    int64_t v = c->zdir && c->zdir->sym ? fpk_sym_pfx(&c->keys[0], (uint32_t)c->rk->kv[e * nk])
-                                        : c->rk->kv[e * nk];
-    if (v < 0 && c->zdir && c->zdir->sym) return;
-    int64_t cur = atomic_load_explicit(&c->bound, memory_order_relaxed);
-    bool set = atomic_load_explicit(&c->bound_set, memory_order_relaxed);
-    for (;;) {
-        bool better = !set || (c->zdesc ? v > cur : v < cur);
-        if (!better) return;
-        if (atomic_compare_exchange_weak_explicit(&c->bound, &cur, v,
-                memory_order_relaxed, memory_order_relaxed)) {
-            atomic_store_explicit(&c->bound_set, 1, memory_order_release);
-            return;
-        }
-        set = true;
-    }
+    int64_t v;
+    if (fpk_rk_bound_value(c, e, &v)) fpk_offer_bound(c, v);
 }
 
 /* The passing rows of one morsel into the task's heap (entries ebase +
@@ -756,6 +815,54 @@ static ray_t* fpk_rk_insert(fpk_par_ctx_t* c, fpk_rk_task_t* t, int64_t* hidx, i
     return err;
 }
 
+/* Rows [row, row + n) whose first key can beat the bound: want[r] set for
+ * a key no worse than it (a tie may still enter by its row) or a null
+ * (nulls are left to the heap), *nwant of them.  The key is read in place,
+ * or through the task's first key cursor for range-read keys (`t`).  NULL
+ * or an owned error of the read. */
+static ray_t* fpk_key_want(const fpk_par_ctx_t* c, fpk_rk_task_t* t, int64_t row, int64_t n,
+                           uint8_t* want, int64_t* nwant) {
+    const fpk_keyspec_t* ks = &c->keys[0];
+    const int64_t b = atomic_load_explicit(&c->bound, memory_order_relaxed);
+    const bool desc = c->zdesc;
+    int64_t cnt = 0;
+    if (!t) {
+        for (int64_t r = 0; r < n; r++) {
+            int64_t x = fpk_key_i64(ks, row + r);
+            bool w = (ks->has_nulls && ray_vec_is_null(ks->col, row + r)) || (desc ? x >= b : x <= b);
+            want[r] = (uint8_t)w;
+            cnt += w;
+        }
+        *nwant = cnt;
+        return NULL;
+    }
+    for (int64_t r = 0; r < n;) {
+        const ray_col_range_t* v = NULL;
+        ray_t* err = ray_col_cursor_at(&t->cur[0], row + r, &v);
+        if (err) return err;
+        int64_t i0 = row + r - v->start;
+        int64_t m = v->n - i0;
+        if (m > n - r) m = n - r;
+        if (m <= 0) return ray_error("range", "fused top-k: key view does not cover its row");
+        for (int64_t j = 0; j < m; j++) {
+            int64_t x;
+            switch (ks->type) {
+            case RAY_I16: x = ((const int16_t*)v->data)[i0 + j]; break;
+            case RAY_I32: case RAY_DATE: case RAY_TIME: x = ((const int32_t*)v->data)[i0 + j]; break;
+            default:      x = ((const int64_t*)v->data)[i0 + j]; break;   /* I64, TIMESTAMP */
+            }
+            bool w = (ks->has_nulls && ray_raw_is_null(ks->type, v->attrs, v->data, i0 + j)) ||
+                     (desc ? x >= b : x <= b);
+            want[r + j] = (uint8_t)w;
+            cnt += w;
+        }
+        r += m;
+    }
+    t->have = 0;
+    *nwant = cnt;
+    return NULL;
+}
+
 /* Scan physical rows [row, end): eval predicate per morsel, heap-insert
  * the passing rows.  `*hnp` is the worker's heap fill on entry and exit.
  * `chunk` >= 0 is the zone chunk the rows belong to: the bound may tighten
@@ -770,10 +877,12 @@ static ray_t* fpk_rk_insert(fpk_par_ctx_t* c, fpk_rk_task_t* t, int64_t* hidx, i
  * `zv` (constant per instance, with `rs`): the zone arrays are a
  * generation-2 first key's directory; each morsel is first tested on the
  * descriptors of the key vectors it touches and skipped, predicate unread,
- * when it cannot beat the bound (counted in *npv). */
+ * when it cannot beat the bound (counted in *npv).  nrows[0] counts the
+ * rows evaluated, nrows[1] those a like read (ray_fused_topk_test_rows). */
 RAY_INLINE void fpk_scan_rows(fpk_par_ctx_t* c, fp_scratch_t* fs, int64_t* hidx, int32_t* hnp,
                               int32_t k, int64_t row, int64_t end, int64_t chunk, const bool rs,
-                              const bool zv, uint64_t* npv, fpk_rk_task_t* rt, int64_t ebase) {
+                              const bool zv, uint64_t* npv, uint64_t* nrows, fpk_rk_task_t* rt,
+                              int64_t ebase) {
     int32_t hn = *hnp;
     while (row < end) {
         if (zv) {
@@ -786,8 +895,26 @@ RAY_INLINE void fpk_scan_rows(fpk_par_ctx_t* c, fp_scratch_t* fs, int64_t* hidx,
         if (mend > end) mend = end;
         if (zv && fpk_vec_pruned(c, row, mend)) { (*npv)++; row = mend; continue; }
         int64_t mlen = mend - row;
+        /* the rows whose first key can beat the bound: the like reads no
+         * other row's string */
+        uint8_t wbuf[RAY_MORSEL_ELEMS];
+        const uint8_t* want = NULL;
+        if (c->want_key && atomic_load_explicit(&c->bound_set, memory_order_acquire)) {
+            int64_t nwant = 0;
+            ray_t* ke = fpk_key_want(c, rt, row, mlen, wbuf, &nwant);
+            if (ke) { ray_scan_fail_note(c->fail, row, ke); break; }
+            if (nwant == 0) { row = mend; continue; }  /* no row can enter */
+            if (nwant < mlen) want = wbuf;
+            nrows[1] += (uint64_t)nwant;
+        } else {
+            nrows[1] += (uint64_t)mlen;
+        }
+        nrows[0] += (uint64_t)mlen;
         uint8_t bits[RAY_MORSEL_ELEMS];
-        if (rs) {
+        if (want) {
+            ray_t* pe = fp_eval_pred_want(&c->pred, row, mend, bits, want, rs ? fs : NULL);
+            if (pe) { ray_scan_fail_note(c->fail, row, pe); break; }
+        } else if (rs) {
             ray_t* pe = fp_eval_pred_rs(&c->pred, row, mend, bits, fs);
             if (pe) { ray_scan_fail_note(c->fail, row, pe); break; }
         } else {
@@ -797,7 +924,7 @@ RAY_INLINE void fpk_scan_rows(fpk_par_ctx_t* c, fp_scratch_t* fs, int64_t* hidx,
         if (rt) {                                      /* range-read keys (rs is set) */
             ray_t* ke = fpk_rk_insert(c, rt, hidx, &hn, k, ebase, row, mlen, bits);
             if (ke) { ray_scan_fail_note(c->fail, row, ke); break; }
-            if (hn == k) fpk_rk_publish_bound(c, hidx[0]);
+            if (hn == k && !c->rounds) fpk_rk_publish_bound(c, hidx[0]);
             row = mend;
             continue;
         }
@@ -816,7 +943,7 @@ RAY_INLINE void fpk_scan_rows(fpk_par_ctx_t* c, fp_scratch_t* fs, int64_t* hidx,
         }
         /* Once per morsel: publishing on every heap replacement contends
          * on the bound when the rows arrive in the order being sought. */
-        if (hn == k) fpk_publish_bound(c, hidx[0]);
+        if (hn == k && !c->rounds) fpk_publish_bound(c, hidx[0]);
         row = mend;
     }
     *hnp = hn;
@@ -832,6 +959,8 @@ RAY_INLINE void fpk_par_body(void* raw, uint32_t worker_id, int64_t start, int64
                              const bool rs, const bool zv, const bool rk) {
     fpk_par_ctx_t* c = (fpk_par_ctx_t*)raw;
     if (atomic_load_explicit(&c->oom, memory_order_relaxed)) return;
+    start += c->vbase;
+    end += c->vbase;
     int32_t  k    = (int32_t)c->k;
     int64_t* hidx = &c->heap_idx[(size_t)worker_id * (size_t)k];
     int32_t  hn   = c->heap_n[worker_id];
@@ -847,10 +976,10 @@ RAY_INLINE void fpk_par_body(void* raw, uint32_t worker_id, int64_t start, int64
     /* pruned here (zv), added once per task: npc counts chunk-slot prunes
      * (a chunk split across tasks counts once per task; one abandoned
      * mid-scan is not counted), npv pruned morsels */
-    uint64_t npc = 0, npv = 0;
+    uint64_t npc = 0, npv = 0, nrows[2] = { 0, 0 };
 
     if (!c->zmin) {
-        fpk_scan_rows(c, &fs, hidx, &hn, k, start, end, -1, rs, zv, &npv, rt, ebase);
+        fpk_scan_rows(c, &fs, hidx, &hn, k, start, end, -1, rs, zv, &npv, nrows, rt, ebase);
     } else {
         int64_t span = (int64_t)1 << c->zlog2;
         int64_t v = start;
@@ -864,7 +993,7 @@ RAY_INLINE void fpk_par_body(void* raw, uint32_t worker_id, int64_t start, int64
                 int64_t p0 = (g << c->zlog2) + (v - sbeg);
                 int64_t p1 = (g << c->zlog2) + (send - sbeg);
                 if (p1 > c->nrows) p1 = c->nrows;
-                if (p0 < p1) fpk_scan_rows(c, &fs, hidx, &hn, k, p0, p1, g, rs, zv, &npv, rt, ebase);
+                if (p0 < p1) fpk_scan_rows(c, &fs, hidx, &hn, k, p0, p1, g, rs, zv, &npv, nrows, rt, ebase);
             } else if (zv) {
                 npc++;
             }
@@ -873,6 +1002,8 @@ RAY_INLINE void fpk_par_body(void* raw, uint32_t worker_id, int64_t start, int64
     }
     if (rs) fp_scratch_free(&fs);
     if (rk) for (uint32_t j = 0; j < c->n_keys; j++) ray_col_cursor_free(&rkt.cur[j]);
+    atomic_fetch_add_explicit(&g_fpk_eval_rows, nrows[0], memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_fpk_like_rows, nrows[1], memory_order_relaxed);
     if (zv && (npc | npv)) {
         atomic_fetch_add_explicit(&g_fpk_pruned_chunks, npc, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_fpk_pruned_vecs, npv, memory_order_relaxed);
@@ -902,6 +1033,32 @@ static void fpk_par_fn_rk(void* raw, uint32_t worker_id, int64_t start, int64_t 
 }
 static void fpk_par_fn_rk_dir(void* raw, uint32_t worker_id, int64_t start, int64_t end) {
     fpk_par_body(raw, worker_id, start, end, true, true, true);
+}
+
+/* Between rounds: the bound is the k-th best first key the workers' heaps
+ * hold (their union holds the k best rows read so far), once they hold k
+ * keys.  `h` has room for k values. */
+static void fpk_round_bound(fpk_par_ctx_t* c, uint32_t nw, int64_t* h) {
+    const int32_t k = (int32_t)c->k;
+    int32_t n = 0;
+    for (uint32_t w = 0; w < nw; w++) {
+        const int64_t* hidx = &c->heap_idx[(size_t)w * (size_t)k];
+        for (int32_t i = 0; i < c->heap_n[w]; i++) {
+            int64_t v;
+            if (c->rk ? fpk_rk_bound_value(c, hidx[i], &v) : fpk_row_bound_value(c, hidx[i], &v))
+                fpk_kbest_add(c, h, &n, v);
+        }
+    }
+    if (n == k) fpk_offer_bound(c, h[0]);
+}
+
+/* Some chunk slot at or past virtual row v is not pruned. */
+static bool fpk_slots_left(const fpk_par_ctx_t* c, int64_t v) {
+    for (int64_t s = v >> c->zlog2; s < (int64_t)c->zn; s++) {
+        int64_t g = c->zorder ? (int64_t)c->zorder[s] : s;
+        if (!(c->zdir ? fpk_dir_chunk_pruned(c, g) : fpk_chunk_pruned(c, g))) return true;
+    }
+    return false;
 }
 
 /* Insertion sort over K entries so output rows match full-sort + take order. */
@@ -979,6 +1136,8 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
     atomic_store(&g_fpk_pruned_chunks, 0);
     atomic_store(&g_fpk_pruned_vecs, 0);
     atomic_store(&g_fpk_seeded, 0);
+    atomic_store(&g_fpk_eval_rows, 0);
+    atomic_store(&g_fpk_like_rows, 0);
     int64_t nrows = ray_table_nrows(tbl);
     if (nrows <= 0 || k >= nrows) return NULL;
 
@@ -1216,13 +1375,49 @@ ray_t* ray_fused_topk_select(ray_t* tbl,
             ctx.zorder = ord;
         }
     }
+    /* A like reads a string per row it evaluates, a dictionary's entries
+     * faulted by the rows it reads: it is evaluated in rounds and, by an
+     * integer or temporal key, on the rows that can enter only. */
+    bool like = false;
+    for (uint8_t i = 0; i < ctx.pred.n_children; i++) like |= ctx.pred.children[i].op == FP_LIKE;
+    ctx.want_key = ctx.zmin && like && fpk_prunable_type(ctx.keys[0].type) && !(ctx.zdir && ctx.zdir->sym);
+    ray_t* rh_hdr = NULL;
+    int64_t* rh = ctx.zmin && like && pool && nw > 1
+                ? (int64_t*)scratch_alloc(&rh_hdr, (size_t)k * sizeof(int64_t)) : NULL;
+    ctx.rounds = rh != NULL;   /* on OOM, one dispatch */
     bool rs = false;
     for (uint8_t i = 0; i < ctx.pred.n_children; i++) rs |= ctx.pred.children[i].enc;
     void (*par_fn)(void*, uint32_t, int64_t, int64_t) =
         use_rk ? (ctx.zdir ? fpk_par_fn_rk_dir : fpk_par_fn_rk) :
         ctx.zdir ? fpk_par_fn_dir : rs ? fpk_par_fn : fpk_par_fn_plain;
-    if (pool) ray_pool_dispatch(pool, par_fn, &ctx, span_rows);
-    else      par_fn(&ctx, 0, 0, span_rows);
+    if (ctx.rounds) {
+        /* Rounds of doubling size over the virtual rows, best chunks first,
+         * each pruned by the bound the rounds before it left, not by one its
+         * workers publish meanwhile: the rows a query evaluates are the same
+         * on every run, whatever the order its workers take them in.  A
+         * query that faults its dictionary entries in (the like) reads them
+         * on the first run, and a later run finds them in the page cache; a
+         * bound published mid-scan made each run read rows, and fault
+         * entries, that the runs before it had not. */
+        int64_t step = (int64_t)nw * RAY_DISPATCH_MORSELS * RAY_MORSEL_ELEMS;
+        for (int64_t done = 0; done < span_rows; step *= 2) {
+            int64_t n = span_rows - done < step ? span_rows - done : step;
+            ctx.vbase = done;
+            ray_pool_dispatch(pool, par_fn, &ctx, n);
+            done += n;
+            if (atomic_load_explicit(&ctx.oom, memory_order_relaxed) || ray_interrupted() ||
+                atomic_load_explicit(&pool->cancelled, memory_order_acquire)) break;
+            fpk_round_bound(&ctx, nw, rh);
+            if (done < span_rows && atomic_load_explicit(&ctx.bound_set, memory_order_relaxed) &&
+                !fpk_slots_left(&ctx, done)) break;
+        }
+        ctx.vbase = 0;
+    } else if (pool) {
+        ray_pool_dispatch(pool, par_fn, &ctx, span_rows);
+    } else {
+        par_fn(&ctx, 0, 0, span_rows);
+    }
+    if (rh_hdr) scratch_free(rh_hdr);
     if (zord_hdr) { scratch_free(zord_hdr); ctx.zorder = NULL; }
     if (zmin_hdr)  scratch_free(zmin_hdr);
     if (zmax_hdr)  scratch_free(zmax_hdr);
