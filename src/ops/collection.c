@@ -2414,6 +2414,12 @@ ray_t* ray_scan_fn(ray_t** args, int64_t n) {
 ray_t* ray_filter_fn(ray_t* vec, ray_t* mask) {
     if (ray_is_lazy(vec)) vec = ray_lazy_materialize(vec);
     if (ray_is_lazy(mask)) mask = ray_lazy_materialize(mask);
+    /* A .parquet.scan source is the table it reads (see ray_take_fn). */
+    ray_t* scan = ray_parquet_source_table(vec);
+    if (scan) {
+        if (RAY_IS_ERR(scan)) return scan;
+        ray_t* r = ray_filter_fn(scan, mask); ray_release(scan); return r;
+    }
 
     /* Table filter: apply mask to each column */
     if (vec->type == RAY_TABLE && ray_is_vec(mask) && mask->type == RAY_BOOL) {
@@ -4107,6 +4113,12 @@ ray_t* ray_distinct_fn(ray_t* x) {
     /* Extend an existing lazy chain — must come before the lazy-materialise
      * guard so the chain is preserved rather than collapsed. */
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_DISTINCT);
+    /* A .parquet.scan source is the table it reads (see ray_take_fn). */
+    ray_t* scan = ray_parquet_source_table(x);
+    if (scan) {
+        if (RAY_IS_ERR(scan)) return scan;
+        ray_t* r = ray_distinct_fn(scan); ray_release(scan); return r;
+    }
 
     /* Table distinct: dispatch to table-specific implementation */
     if (x->type == RAY_TABLE)
@@ -6499,11 +6511,16 @@ static __attribute__((noinline)) ray_t* at_str_keys(ray_t* vec, const char* s, s
 
 ray_t* ray_at_fn(ray_t* vec, ray_t* idx) {
     if (ray_is_lazy(vec)) vec = ray_lazy_materialize(vec);
-    /* A .parquet.scan source is the table it reads (see ray_take_fn). */
-    ray_t* scan = ray_parquet_source_table(vec);
-    if (scan) {
-        if (RAY_IS_ERR(scan)) return scan;
-        ray_t* r = ray_at_fn(scan, idx); ray_release(scan); return r;
+    /* A .parquet.scan source indexed by position is the table it reads (see
+     * ray_take_fn); by symbol it is the descriptor dict, its keys and values. */
+    if (vec && vec->type == RAY_DICT && idx &&
+        (idx->type == -RAY_I64 || idx->type == -RAY_I32 || idx->type == -RAY_I16 || idx->type == -RAY_U8 ||
+         idx->type == RAY_I64 || idx->type == RAY_I32 || idx->type == RAY_I16 || idx->type == RAY_U8)) {
+        ray_t* scan = ray_parquet_source_table(vec);
+        if (scan) {
+            if (RAY_IS_ERR(scan)) return scan;
+            ray_t* r = ray_at_fn(scan, idx); ray_release(scan); return r;
+        }
     }
     /* Table column access by symbol key — return the typed vector directly.
      * A column loaded from a splayed/parted table (.db.parted.get) is still in
@@ -9498,6 +9515,12 @@ ray_t* ray_reverse_fn(ray_t* x) {
 
     /* Extend an existing lazy chain. */
     if (ray_is_lazy(x)) return ray_lazy_append(x, OP_REVERSE);
+    /* A .parquet.scan source is the table it reads (see ray_take_fn). */
+    ray_t* scan = ray_parquet_source_table(x);
+    if (scan) {
+        if (RAY_IS_ERR(scan)) return scan;
+        ray_t* r = ray_reverse_fn(scan); ray_release(scan); return r;
+    }
 
     if (ray_is_atom(x)) { ray_retain(x); return x; }
 

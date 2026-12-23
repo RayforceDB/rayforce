@@ -6792,9 +6792,22 @@ static ray_t* pq_open_source(ray_t* source, ray_t* path, ray_parquet_t** out) {
     }
     *out = r; return NULL;
 }
+/* The number of rows a .parquet.scan descriptor stands for, from the
+ * file's footer: count of a scan.  NULL for any other value. */
+ray_t* ray_parquet_source_rows(ray_t* source) {
+    ray_t* path = pq_source_path(source);
+    if (!path || RAY_IS_ERR(path)) return path;
+    ray_parquet_t* r = NULL;
+    ray_t* err = pq_open_source(source,path,&r);
+    if (err) return err;
+    int64_t rows = r->rows;
+    ray_parquet_close(r);
+    return ray_i64(rows);
+}
 /* The table a .parquet.scan descriptor stands for, read whole: what a verb
- * that selects rows (take, drop, at, first, last) applies to, as it would
- * to .parquet.read of the file.  NULL for any other value. */
+ * over its rows (take, drop, at by position, first, last, filter, reverse,
+ * distinct, xasc, xdesc) applies to, as it would to .parquet.read of the
+ * file.  NULL for any other value. */
 ray_t* ray_parquet_source_table(ray_t* source) {
     ray_t* path = pq_source_path(source);
     if (!path || RAY_IS_ERR(path)) return path;

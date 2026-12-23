@@ -113,6 +113,17 @@ the query itself. Creation does not read or validate the file.
 Simple global aggregates can stream. Grouping, distinct and ordering currently
 materialize candidate rows and selected columns before ordinary query execution.
 
+Outside `select`, a verb over rows reads the descriptor as the table it stands
+for, as over `.parquet.read` of the file: `take`, `drop`, `at` by position,
+`first`, `last`, `filter`, `reverse`, `distinct`, `xasc` and `xdesc` read the
+whole file, and `count` answers the row count from the footer. By symbol (`at`,
+`key`, `value`) the descriptor is the dict it is.
+
+The descriptor is the dict `{.parquet.source: path}`, with `.parquet.options`
+when options are given. These keys belong to the reserved `.parquet` namespace:
+any dict holding a `.parquet.source` key is a scan descriptor, so user dicts
+must not use `.parquet.*` keys.
+
 A call is recognised by the function its head holds, as evaluation resolves
 it, never by its spelling: an alias of a builtin (`(set total sum)`) streams,
 prunes and projects like the builtin, a parameter or global spelled like a

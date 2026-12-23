@@ -165,9 +165,20 @@
 (drop pqs 15) -- (drop pq 15)
 (drop pqs -15) -- (drop pq -15)
 (at pqs [0 3 17]) -- (at pq [0 3 17])
-(at pqs 'name) -- (at pq 'name)
 (first pqs) -- (first pq)
 (last pqs) -- (last pq)
+(count pqs) -- 18
+(count pq-groups) -- 44009
+(filter pqs (> (at pq 'x) 4)) -- (filter pq (> (at pq 'x) 4))
+(reverse pqs) -- (reverse pq)
+(distinct pqs) -- (distinct pq)
+(xasc pqs 'x) -- (xasc pq 'x)
+(xdesc pqs 'x) -- (xdesc pq 'x)
+;; By symbol the descriptor is still the dict it is.
+(at pqs '.parquet.source) -- "test/data/parquet/flat-1-v2.parquet"
+(type (key pqs)) -- 'SYM
+;; A descriptor written out by hand is a source as the scan's own is.
+(count {.parquet.source: "test/data/parquet/flat-1-v2.parquet" .parquet.options: {strict: true}}) -- 18
 (select {from: pqs take: 5}) -- (select {from: pq take: 5})
 (select {from: pqs where: (> x 4) take: -2}) -- (select {from: pq where: (> x 4) take: -2})
 (take pq-groups 3) -- (take pq-groups-eager 3)

@@ -1173,6 +1173,9 @@ ray_t* ray_timespan_of_f64_vec(ray_t* col) {
 ray_t* ray_count_fn(ray_t* x) {
     if (ray_is_lazy(x)) AGG_LAZY(x, OP_COUNT);
     if (x->type == RAY_TABLE) return make_i64(ray_table_nrows(x));
+    /* A .parquet.scan source counts the rows it reads, from the footer. */
+    ray_t* scan = ray_parquet_source_rows(x);
+    if (scan) return scan;
     if (x->type == RAY_DICT)  return make_i64(ray_dict_len(x));
     /* String atom: count = string length */
     if (ray_is_atom(x) && (-x->type) == RAY_STR)

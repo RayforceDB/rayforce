@@ -99,7 +99,11 @@ const char* ray_parquet_test_write_fail_site(void);
 /* Returns NULL for a non-Parquet source; otherwise an owned table/error.
  * complete=true means a streaming aggregate already answered the query. */
 ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete);
+/* A .parquet.scan descriptor (a dict holding .parquet.source) as the
+ * table it reads, or its row count from the footer: an owned table, atom or
+ * error; NULL for any other value. */
 ray_t* ray_parquet_source_table(ray_t* source);
+ray_t* ray_parquet_source_rows(ray_t* source);
 ray_t* ray_parquet_scan_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_read_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_metadata_fn(ray_t* path);
