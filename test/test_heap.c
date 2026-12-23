@@ -3638,10 +3638,41 @@ static bool relieve_spill_elsewhere(relieve_env_t* e) {
     return spilled;
 }
 
-/* Start from a known room: no cached direct blocks, and no empty pool left
- * in a worker heap beyond its last (a relief that finds one hands it back
- * here, so later room comes only from what the test builds).  The
- * watermark is unbounded until the test sets one. */
+/* Settle the abandoned heaps: take each off the idle list, which takes back
+ * the blocks other threads freed to it since its thread left, and leave it
+ * again, which unmaps the pools those frees emptied.  Until then such a pool
+ * stays mapped, committed and locked, and a test that parks its heap reads it
+ * in its baseline but not after relieve_env_end has abandoned the heap
+ * (#3121).  Every heap at once: one left for later would be settled between
+ * two readings.  The list keeps its order. */
+static void relieve_settle_idle(void) {
+    static ray_heap_t* idle[RAY_HEAP_REGISTRY_SIZE];
+    ray_heap_t* cur = ray_tl_heap;
+    ray_heap_set_tl(NULL);
+    ray_heap_init();                       /* the first, or a new heap if none */
+    ray_heap_t* first = ray_tl_heap;
+    if (first) {
+        ray_heap_abandon();                /* back in front, linked to the rest */
+        int n = 0, taken = 0;
+        for (ray_heap_t* h = first; h && n < RAY_HEAP_REGISTRY_SIZE; h = h->idle_next) n++;
+        while (taken < n) {
+            ray_heap_set_tl(NULL);
+            ray_heap_init();
+            if (!ray_tl_heap) break;
+            idle[taken++] = ray_tl_heap;
+        }
+        while (taken-- > 0) {
+            ray_heap_set_tl(idle[taken]);
+            ray_heap_abandon();
+        }
+    }
+    ray_heap_set_tl(cur);
+}
+
+/* Start from a known room: no cached direct blocks, no empty pool left in an
+ * abandoned heap, nor in a worker heap beyond its last (a relief that finds
+ * one hands it back here, so later room comes only from what the test
+ * builds).  The watermark is unbounded until the test sets one. */
 static void relieve_env_begin(relieve_env_t* e) {
     e->base = ray_tl_heap;
     e->n = 0;
@@ -3652,6 +3683,7 @@ static void relieve_env_begin(relieve_env_t* e) {
     if (!__RUNTIME) __RUNTIME = &bare;
     e->saved = *__RUNTIME;
     snprintf(e->cg, sizeof(e->cg), "/tmp/rayforce_relieve_%d", (int)getpid());
+    relieve_settle_idle();
     ray_heap_direct_cache_drain();
     ray_heap_set_anon_watermark(ray_heap_anon_committed());
     relieve_spill_elsewhere(e);
@@ -6546,6 +6578,65 @@ static test_result_t test_lock_pool_under_watermark(void) {
 #endif
 }
 
+#if defined(RAY_OS_LINUX)
+/* A thread that leaves a block live in a pool of its own, in a heap it
+ * abandons, under an empty heap: the one the next heap made takes first. */
+static void lock_thread_leaves_block(void* arg) {
+    relieve_env_t e;
+    e.n = 0;
+    ray_heap_t* top = relieve_heap_new(&e);
+    ray_heap_t* h = top ? relieve_heap_new(&e) : NULL;
+    if (h) *(ray_t**)arg = ray_alloc(RELIEVE_HALF);
+    for (int i = e.n; i-- > 0; ) { ray_heap_set_tl(e.parked[i]); ray_heap_abandon(); }
+    if (h) { ray_heap_set_tl(h); ray_heap_abandon(); }
+    if (top) { ray_heap_set_tl(top); ray_heap_abandon(); }
+}
+
+/* Leave an abandoned heap a locked pool that a free from this thread, after
+ * the heap's own left it, has emptied.  False if the block is unavailable. */
+static bool lock_leave_emptied_pool(void) {
+    ray_t* b = NULL;
+    ray_thread_t tid;
+    if (ray_thread_create(&tid, lock_thread_leaves_block, &b) != RAY_OK) return false;
+    ray_thread_join(tid);
+    if (b) ray_free(b);
+    return b != NULL;
+}
+#endif
+
+/* The state ipc/auth_clears_credentials and repl/remote/eval_after_server_stop
+ * left for lock_pool_under_watermark (#3121): a worker abandoned its heap with
+ * a block live, and the block was freed after.  The control: the emptied pool
+ * is still locked, and comes off both counts only as its heap is taken and
+ * left again, so a baseline read before that is one pool too high.  Then the
+ * test itself over the same state, which its set-up settles. */
+static test_result_t test_lock_pool_after_foreign_free(void) {
+#if !defined(RAY_OS_LINUX)
+    SKIP("the heap locks against swap on Linux only");
+#else
+    if (!lock_room(2 * RELIEVE_POOL)) SKIP("RLIMIT_MEMLOCK leaves no room for two pools");
+    relieve_env_t e;
+    lock_env_begin(&e);
+    lock_mark_t m0 = lock_mark();
+    bool left = lock_leave_emptied_pool();
+    lock_mark_t m1 = lock_mark();
+    relieve_settle_idle();
+    lock_mark_t m2 = lock_mark();
+    bool again = left && lock_leave_emptied_pool();
+    lock_mark_t m3 = lock_mark();
+    lock_env_end(&e, NULL);
+    lock_mark_t m4 = lock_mark();
+    if (!again) SKIP("no thread, or its block unavailable");
+    TEST_ASSERT_EQ_I(m1.locked - m0.locked, RELIEVE_POOL);
+    TEST_ASSERT_EQ_I(m1.vmlck - m0.vmlck, RELIEVE_POOL);
+    TEST_ASSERT_EQ_I(m2.locked, m0.locked);
+    TEST_ASSERT_EQ_I(m2.vmlck, m0.vmlck);
+    TEST_ASSERT_EQ_I(m3.locked - m2.locked, RELIEVE_POOL);
+    TEST_ASSERT_EQ_I(m4.locked, m3.locked);      /* left for the test below */
+    return test_lock_pool_under_watermark();
+#endif
+}
+
 /* Only what fits under the watermark is locked: past it, a pool or a direct
  * block over a spill file, and a pool, a direct block or a large sys block
  * taken from RAM because no spill file can be made, are all left unlocked.
@@ -7801,6 +7892,7 @@ const test_entry_t heap_entries[] = {
     { "heap/anon_watermark_spill",     test_anon_watermark_spill,              heap_setup, heap_teardown },
     { "heap/anon_watermark_spill_after_empty_pools", test_anon_watermark_spill_after_empty_pools, heap_setup, heap_teardown },
     { "heap/lock_pool_under_watermark", test_lock_pool_under_watermark, heap_setup, heap_teardown },
+    { "heap/lock_pool_after_foreign_free", test_lock_pool_after_foreign_free, heap_setup, heap_teardown },
     { "heap/lock_not_past_watermark",  test_lock_not_past_watermark,      heap_setup, heap_teardown },
     { "heap/lock_release_pages",       test_lock_release_pages,           heap_setup, heap_teardown },
     { "heap/lock_bound",               test_lock_bound,                   heap_setup, heap_teardown },
