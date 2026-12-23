@@ -3829,8 +3829,14 @@ static test_result_t test_domain_preload_readers(void) {
                               "(count (distinct (at (select {from: pis_t r: (if (> g 5) s 'zz)}) 'r)))", 1, 70000);
     if (r.status == TEST_PASS)
         r = dom_preload_query("iftxt", "pit_t",
-                              "(count (select {from: pit_t by: {kk: k src: (if (== k 0) s \"\")} c: (count g)}))",
-                              1, 70000);
+                              "(count (distinct (at (select {from: pit_t r: (if (== k 0) s \"\")}) 'r)))", 1, 70000);
+    /* the text if as a key only the grouping reads: the column's codes,
+     * the texts of its few thousand groups read at the answer, not the
+     * whole */
+    if (r.status == TEST_PASS)
+        r = dom_preload_query("ifcode", "pic_t",
+                              "(count (select {from: pic_t by: {kk: k src: (if (== k 0) s \"\")} c: (count g)}))",
+                              0, 70000);
     /* a grouped min over the cold column: read whole, or with the read
      * refused the entries the rows name ranked in position order; the
      * answer is the strings' own either way */

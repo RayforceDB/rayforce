@@ -22567,6 +22567,7 @@ static ray_t* sym_col_to_str(ray_t* col) {
         if (!ray_sym_domain_raw_pin(dom, &raw)) return ray_error("domain", "a key's symbols cannot be read");
         pinned = true;
         t.raw = &raw;
+        ray_sym_domain_raw_want_vec(&raw, col);   /* the entries the groups name, when cold */
     }
     ray_t *hdr = NULL, *buf_hdr = NULL;
     ray_t* out = NULL;
