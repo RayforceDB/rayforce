@@ -815,6 +815,11 @@ static int run_piped_capture(const char* script, char* out, int32_t out_cap,
     return rc;
 }
 
+/* Exact comparison of a captured stream.  The failure message shows at
+ * most 1500 bytes of it, so it fits the test failure buffer. */
+#define PIPED_EQ(got, want) TEST_ASSERT_FMT(strcmp((got), (want)) == 0,  \
+    "%s: \"%.1500s\", want \"%.200s\"", #got, (got), (want))
+
 /* ─── REPL children: a fresh process, never a forked copy ─────────── */
 
 /* A test that drives the REPL from a forked child execs this binary with
@@ -1229,8 +1234,8 @@ static test_result_t test_repl_run_piped_comments_blank(void) {
         "(+ 1 2)\n"
         "\n"
         ";; trailing\n", out, sizeof out, err, sizeof err), 0);
-    TEST_ASSERT_STR_EQ(out, "3\n");
-    TEST_ASSERT_STR_EQ(err, "");
+    PIPED_EQ(out, "3\n");
+    PIPED_EQ(err, "");
     PASS();
 }
 
@@ -1254,9 +1259,9 @@ static test_result_t test_repl_run_piped_comment_only(void) {
         TEST_ASSERT_EQ_I(run_piped_capture(cases[i].in, out, sizeof out,
                                            err, sizeof err), 0);
         TEST_ASSERT_FMT(strcmp(out, cases[i].out) == 0,
-                        "case %zu: stdout \"%s\", want \"%s\"",
+                        "case %zu: stdout \"%.1500s\", want \"%.200s\"",
                         i, out, cases[i].out);
-        TEST_ASSERT_FMT(err[0] == '\0', "case %zu: stderr \"%s\"", i, err);
+        TEST_ASSERT_FMT(err[0] == '\0', "case %zu: stderr \"%.1500s\"", i, err);
     }
     PASS();
 }
@@ -1267,16 +1272,16 @@ static test_result_t test_repl_run_piped_comment_in_form(void) {
     char out[4096], err[4096];
     TEST_ASSERT_EQ_I(run_piped_capture("(+ 3\n; middle\n4)\n",
                                        out, sizeof out, err, sizeof err), 0);
-    TEST_ASSERT_STR_EQ(out, "7\n");
+    PIPED_EQ(out, "7\n");
     TEST_ASSERT_EQ_I(run_piped_capture("(+ 3\n; middle\n4)",
                                        out, sizeof out, err, sizeof err), 0);
-    TEST_ASSERT_STR_EQ(out, "7\n");
+    PIPED_EQ(out, "7\n");
     TEST_ASSERT_EQ_I(run_piped_capture("\";hello\"\n",
                                        out, sizeof out, err, sizeof err), 0);
-    TEST_ASSERT_STR_EQ(out, "\";hello\"\n");
+    PIPED_EQ(out, "\";hello\"\n");
     TEST_ASSERT_EQ_I(run_piped_capture("(+ 1 2) ; inline\n",
                                        out, sizeof out, err, sizeof err), 0);
-    TEST_ASSERT_STR_EQ(out, "3\n");
+    PIPED_EQ(out, "3\n");
     PASS();
 }
 
@@ -1286,18 +1291,18 @@ static test_result_t test_repl_run_piped_syntax_errors(void) {
     TEST_ASSERT_EQ_I(run_piped_capture("; c\n)\n(+ 1 2)\n",
                                        out, sizeof out, err, sizeof err), 0);
     TEST_ASSERT_FMT(strstr(out, "unexpected ')' with no list open") != NULL,
-                    "stdout \"%s\"", out);
-    TEST_ASSERT_FMT(strstr(out, "no expression") == NULL, "stdout \"%s\"", out);
+                    "stdout \"%.1500s\"", out);
+    TEST_ASSERT_FMT(strstr(out, "no expression") == NULL, "stdout \"%.1500s\"", out);
     TEST_ASSERT_FMT(strlen(out) >= 2 && strcmp(out + strlen(out) - 2, "3\n") == 0,
-                    "stdout \"%s\"", out);
+                    "stdout \"%.1500s\"", out);
 
     TEST_ASSERT_EQ_I(run_piped_capture("(+ 1 2",
                                        out, sizeof out, err, sizeof err), 0);
-    TEST_ASSERT_FMT(strstr(out, "unterminated list") != NULL, "stdout \"%s\"", out);
+    TEST_ASSERT_FMT(strstr(out, "unterminated list") != NULL, "stdout \"%.1500s\"", out);
 
     TEST_ASSERT_EQ_I(run_piped_capture("(+ 1 2\n; open\n",
                                        out, sizeof out, err, sizeof err), 0);
-    TEST_ASSERT_FMT(strstr(out, "unterminated list") != NULL, "stdout \"%s\"", out);
+    TEST_ASSERT_FMT(strstr(out, "unterminated list") != NULL, "stdout \"%.1500s\"", out);
     PASS();
 }
 
@@ -1350,8 +1355,8 @@ static test_result_t test_repl_run_piped_comment_partial_reads(void) {
     clearerr(stdin);
 
     TEST_ASSERT_NOT_NULL(repl);
-    TEST_ASSERT_STR_EQ(out, "3\n");
-    TEST_ASSERT_STR_EQ(err, "");
+    PIPED_EQ(out, "3\n");
+    PIPED_EQ(err, "");
     PASS();
 }
 #endif
