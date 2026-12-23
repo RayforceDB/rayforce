@@ -19,7 +19,8 @@ Before step 1, check whether IANA has published a newer
 [time zone database](https://www.iana.org/time-zones) than the one built in
 (`(.time.tz.version)`). If it has, download `tzdataYYYYx.tar.gz` and
 `tzcodeYYYYx.tar.gz` of the same release, check both against their published
-signatures, build that tzcode's `zic` (`make zic` in it), and land a normal PR
+signatures, unpack both into one directory, run `make zic` there (tzcode's
+Makefile needs the tzdata files beside it), and land a normal PR
 on `dev` with the result of:
 
 ```sh

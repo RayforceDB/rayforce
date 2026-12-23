@@ -7,8 +7,8 @@ the tzcode archive of the same release against their published signatures:
 
     make tzdata TZDATA=path/to/tzdata2026f.tar.gz ZIC=path/to/tzcode2026f/zic
 
-The zic must be tzcode's own, of the archive's release (`make zic` in the
-unpacked tzcode). Another zic, such as the one glibc ships, may stop listing
+The zic must be tzcode's own, of the archive's release: unpack the tzcode and
+tzdata archives into one directory and run `make zic` there. Another zic, such as the one glibc ships, may stop listing
 changes where a zone's last rule takes over and lose the ones past it that no
 rule can say: Asia/Gaza's and Asia/Hebron's for Ramadan, up to 2086. The script
 refuses any other zic and writes the one it used into the output.
@@ -37,7 +37,8 @@ def zic_version(zic: str, version: str) -> str:
         sys.exit(f"{zic}: cannot run it: {e}")
     if out != f"zic (tzcode) {version}":
         sys.exit(f"{zic} says {out!r}; this needs the zic of tzcode {version}, "
-                 f"built from tzcode{version}.tar.gz (`make zic`)")
+                 f"built with `make zic` in one directory holding both tzcode{version}.tar.gz "
+                 f"and tzdata{version}.tar.gz unpacked")
     return out
 
 def compile_zones(archive: Path, work: Path, zic: str) -> tuple[str, str, dict[str, bytes]]:
