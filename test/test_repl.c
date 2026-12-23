@@ -4590,10 +4590,10 @@ static test_result_t check_pty_comment_paste(const char* variant) {
 /* A literal Ctrl-C keypress must interrupt lazy/DAG materialization, not sit
  * in raw input until after the result prints. */
 static int run_pty_ctrl_c_during_lazy_materialize(void) {
-    enum { N = 20000000 };
+    enum { N = 4000000, STEPS = 24 };
     const char* marker = "__RF_LAZY_SIGINT__";
     const char* marker_line = "\r\n__RF_LAZY_SIGINT__\r\n";
-    const char* expected_result = "[0Nl";
+    const char* expected_result = "[0Nf";   /* mdev answers floats */
 
     int master_fd = -1;
     pid_t pid = forkpty(&master_fd, NULL, NULL, NULL);
@@ -4635,10 +4635,20 @@ static int run_pty_ctrl_c_during_lazy_materialize(void) {
         return -10;
     }
 
+    /* Everything after the marker is one lazy chain, so the Ctrl-C can only
+     * land in its materialization: an eager step there, like (+ l 1), would
+     * take it instead and hide an interrupt switched off too early.  The
+     * chain takes a second or more when left alone, against the 10 ms or so
+     * the marker takes to be noticed. */
     pos = 0;
-    char expr[256];
-    snprintf(expr, sizeof(expr),
-             "(do (println \"%s\") (deltas (+ l 1)))\n", marker);
+    char expr[512];
+    int elen = snprintf(expr, sizeof(expr), "(do (println \"%s\") (deltas ", marker);
+    for (int i = 0; i < STEPS; i++)
+        elen += snprintf(expr + elen, sizeof(expr) - (size_t)elen, "(mdev 1000 ");
+    elen += snprintf(expr + elen, sizeof(expr) - (size_t)elen, "l");
+    for (int i = 0; i < STEPS + 2; i++)
+        elen += snprintf(expr + elen, sizeof(expr) - (size_t)elen, ")");
+    snprintf(expr + elen, sizeof(expr) - (size_t)elen, "\n");
     if (!pty_write_all(master_fd, expr, strlen(expr), 1000)) {
         kill(pid, SIGKILL);
         int s; waitpid(pid, &s, 0);
@@ -4702,21 +4712,25 @@ static int run_pty_ctrl_c_during_lazy_materialize(void) {
         usleep(10 * 1000);
     }
 
+    /* The next command must still work: `:q` ends the REPL, cleanly.  Its
+     * output is read meanwhile: on macOS an exit waits for the tty to drain. */
     if (write(master_fd, ":q\n", 3) != 3) { /* the wait below then times out */ }
     int status = 0;
-    for (int i = 0; i < 30; i++) {
-        pid_t r = waitpid(pid, &status, WNOHANG);
-        if (r == pid) break;
-        usleep(100 * 1000);
+    bool exited = false;
+    for (int i = 0; i < 100 && !exited; i++) {
+        char buf[4096]; ssize_t n = read(master_fd, buf, sizeof(buf)); (void)n;
+        exited = waitpid(pid, &status, WNOHANG) == pid;
+        if (!exited) usleep(100 * 1000);
     }
-    if (waitpid(pid, &status, WNOHANG) == 0) {
+    if (!exited) {
         kill(pid, SIGKILL);
         waitpid(pid, &status, 0);
     }
     close(master_fd);
 
     if (result_before_ctrl_c) return -3;
-    return saw_ctrl_c ? 0 : -2;
+    if (!saw_ctrl_c) return -2;
+    return exited && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -4;
 }
 #endif
 
