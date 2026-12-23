@@ -286,6 +286,8 @@ The file does not have to be a regular file: a pipe, a FIFO or process substitut
 
 When the REPL starts (see [Starting the REPL](#starting-the-repl)) and stdin is not a terminal, it reads stdin line by line. Each time the brackets balance at the end of a line, the lines read since the last result are evaluated as one submission and its one result, the value of its last expression, is printed: `(+ 1 2) (+ 3 4)` on one line prints only `7`, while the same forms on two lines print `3` and `7`.
 
+- A string literal left open at the end of a line also continues the submission: the lines up to its closing `"` are part of the string, kept as they are, blank lines, `;`, escaped quotes and lines such as `exit` or `:q` included. At EOF an unclosed string is reported once as `unterminated string`. A char literal such as `'"'` or `';'` opens no string or comment.
+- A submission holds at most 4095 bytes. A longer one prints `error: input too large` to stderr once and is skipped up to its real end (the line where its brackets balance and any string it opened is closed), without running any of it; reading resumes with the next line.
 - State is kept between submissions, and results are printed without a prompt.
 - Colon commands (`:h NAME`, `:t`, ...) work as in the interactive REPL; `:q`, `:quit`, `exit` and `\\` stop reading.
 - An error is printed to **stdout**, in line with the values, and reading goes on; it does not change the exit code.

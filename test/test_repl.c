@@ -1285,6 +1285,80 @@ static test_result_t test_repl_run_piped_comment_in_form(void) {
     PASS();
 }
 
+/* A top-level string may span lines (#3119): the pipe holds the whole
+ * literal through its closing quote, as the file runner reads it, so a
+ * line inside it -- blank, a `;`, an escaped quote, `exit` -- is part of
+ * the string and never input of its own. */
+static test_result_t test_repl_run_piped_multiline_string(void) {
+    static const struct { const char* in; const char* out; } cases[] = {
+        { "\"a\n;b\"\n",                    "\"a\n;b\"\n" },
+        { "\"a\n\n;b\"\n",                  "\"a\n\n;b\"\n" },
+        { "\"a\\\"\n;b\"\n",                "\"a\"\n;b\"\n" },
+        { "\"a\n;b\"\n(+ 1 2)\n",           "\"a\n;b\"\n3\n" },
+        { "; c\n\"a\n;b\"\n; d\n",          "\"a\n;b\"\n" },
+        { "\"a\nexit\n\"\n1\n",             "\"a\nexit\n\"\n1\n" },
+        { "\"a\n:q\n\\\\\\\\\n\"\n1\n",     "\"a\n:q\n\\\\\n\"\n1\n" },
+        { "\"a\\\n;b\"\n2\n",               "\"a\\\n;b\"\n2\n" },
+        { "(count \"a\n;b\")\n",            "4\n" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char out[4096], err[4096];
+        TEST_ASSERT_EQ_I(run_piped_capture(cases[i].in, out, sizeof out,
+                                           err, sizeof err), 0);
+        TEST_ASSERT_FMT(strcmp(out, cases[i].out) == 0,
+                        "case %zu: stdout \"%.1500s\", want \"%.200s\"",
+                        i, out, cases[i].out);
+        TEST_ASSERT_FMT(err[0] == '\0', "case %zu: stderr \"%.1500s\"", i, err);
+    }
+    PASS();
+}
+
+/* A string still open at EOF is one submission and one diagnostic. */
+static test_result_t test_repl_run_piped_multiline_string_eof(void) {
+    char out[4096], err[4096];
+    TEST_ASSERT_EQ_I(run_piped_capture("\"a\n;b", out, sizeof out,
+                                       err, sizeof err), 0);
+    PIPED_EQ(out,
+        "\n  \xc3\x97 Error: parse\n\n"
+        "   \xe2\x95\xad\xe2\x94\x80[repl:1:1]\n"
+        " 1 \xe2\x94\x82 \"a\n"
+        "   \xe2\x94\x82 \xe2\x96\xb2\n"
+        "   \xe2\x94\x82 \xe2\x95\xb0\xe2\x94\x80 parse: parse: unterminated string "
+        "(opened at byte 0): expected a closing '\"' at byte 5\n"
+        "   \xe2\x95\xb0\xe2\x94\x80 in parse\n\n");
+    PIPED_EQ(err, "");
+    PASS();
+}
+
+/* A char literal holds any byte, a quote, a `;` or a bracket included
+ * ('"', '\"', ';', '(', '\042'): it opens no string, comment or form, so
+ * each line stays a submission of its own and `exit` still stops.  A
+ * quoted symbol ('AAPL) is not a char literal. */
+static test_result_t test_repl_run_piped_char_literal(void) {
+    static const struct { const char* in; const char* out; } cases[] = {
+        { "'\"'\n(+ 1 2)\nexit\n5\n",          "\"\"\"\n3\n" },
+        { "'\\\"'\n(+ 1 2)\nexit\n5\n",        "\"\"\"\n3\n" },
+        { "(count '\"')\n9\n",                 "1\n9\n" },
+        { "';'\n(+ 1 2)\n",                    "\";\"\n3\n" },
+        { "'('\n(+ 1 2)\n",                    "\"(\"\n3\n" },
+        { "'\\042'\n(+ 1 2)\nexit\n5\n",       "\"\"\"\n3\n" },
+        { "'\\''\n(+ 1 2)\n",                  "\"'\"\n3\n" },
+        { "'AAPL\n(+ 1 2)\n",                  "AAPL\n3\n" },
+        { "(list 'AAPL '\"' \"x;y\")\n(+ 1 2)\n", "(AAPL \"\"\" \"x;y\")\n3\n" },
+        { "'\"abc\"\n(+ 1 2)\n",               "\"abc\"\n3\n" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char out[4096], err[4096];
+        TEST_ASSERT_EQ_I(run_piped_capture(cases[i].in, out, sizeof out,
+                                           err, sizeof err), 0);
+        TEST_ASSERT_FMT(strcmp(out, cases[i].out) == 0,
+                        "case %zu: stdout \"%.1500s\", want \"%.200s\"",
+                        i, out, cases[i].out);
+        TEST_ASSERT_FMT(err[0] == '\0', "case %zu: stderr \"%.1500s\"", i, err);
+    }
+    PASS();
+}
+
 /* Genuine syntax errors are still reported, blank-line skipping aside. */
 static test_result_t test_repl_run_piped_syntax_errors(void) {
     char out[4096], err[4096];
@@ -2973,6 +3047,75 @@ static test_result_t test_repl_run_piped_overflow(void) {
 
     int rc = run_piped_with_input(script);
     TEST_ASSERT_EQ_I(rc, 0);
+    PASS();
+}
+
+/* An oversized submission is refused once and discarded through its
+ * real end -- here the closing quote of a multiline string, or the paren
+ * that closes a form after a comment split across reads -- so nothing in
+ * the discarded tail runs (#3119); the next expression does. */
+static test_result_t test_repl_run_piped_overflow_string(void) {
+    static char script[16384];
+    char out[4096], err[4096];
+    const char* want_err = "error: input too large (max 4095 bytes)\n";
+
+    /* Many short lines inside one string, holding command-like text. */
+    int n = snprintf(script, sizeof script, "\"open\n");
+    for (int i = 0; i < 60; i++)
+        n += snprintf(script + n, sizeof script - n,
+                      "(+ 1 2) ; exit line %02d aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", i);
+    n += snprintf(script + n, sizeof script - n, "exit\n(+ 1 2)\n\"\n(+ 3 4)\n");
+    TEST_ASSERT_EQ_I(run_piped_capture(script, out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "7\n");
+    PIPED_EQ(err, want_err);
+
+    /* One long line read in 4095-byte pieces: an escaped quote whose
+     * backslash ends a piece -- the first (still accumulated) or the
+     * second (already being discarded) -- does not close the string. */
+    static const size_t splits[] = { 4094, 8189 };
+    for (size_t k = 0; k < sizeof splits / sizeof splits[0]; k++) {
+        size_t at = splits[k];
+        memset(script, 'x', at);
+        script[0] = '"';
+        script[at] = '\\';
+        script[at + 1] = '"';
+        snprintf(script + at + 2, sizeof script - at - 2,
+                 "yy\n(+ 1 2)\nexit\n\"\n(+ 3 4)\n");
+        TEST_ASSERT_EQ_I(run_piped_capture(script, out, sizeof out, err, sizeof err), 0);
+        TEST_ASSERT_FMT(strcmp(out, "7\n") == 0,
+                        "split %zu: stdout \"%.1500s\"", at, out);
+        TEST_ASSERT_FMT(strcmp(err, want_err) == 0,
+                        "split %zu: stderr \"%.1500s\"", at, err);
+    }
+
+    /* A char literal '"' or '\"' read across a piece boundary opens no
+     * string: the oversized form still closes on its next line. */
+    static const char* lits[] = { "'\"'", "'\\\"'" };
+    static const size_t ticks[] = { 4092, 4093, 4094, 8187, 8188, 8189 };
+    for (size_t l = 0; l < sizeof lits / sizeof lits[0]; l++)
+    for (size_t k = 0; k < sizeof ticks / sizeof ticks[0]; k++) {
+        size_t at = ticks[k], ll = strlen(lits[l]);
+        memset(script, 'x', 8200);
+        script[0] = '(';
+        memcpy(script + at, lits[l], ll);
+        snprintf(script + 8200, sizeof script - 8200,
+                 "\n)\n(+ 3 4)\n");
+        TEST_ASSERT_EQ_I(run_piped_capture(script, out, sizeof out, err, sizeof err), 0);
+        TEST_ASSERT_FMT(strcmp(out, "7\n") == 0,
+                        "%s at %zu: stdout \"%.1500s\"", lits[l], at, out);
+        TEST_ASSERT_FMT(strcmp(err, want_err) == 0,
+                        "%s at %zu: stderr \"%.1500s\"", lits[l], at, err);
+    }
+
+    /* A comment that starts in the second piece and runs into the third
+     * still hides the `)` there: the form closes on the next line. */
+    memset(script, 'x', 8190);
+    script[0] = '(';
+    script[8000] = ';';
+    snprintf(script + 8190, sizeof script - 8190, " ) ) )\n)\n(+ 3 4)\n");
+    TEST_ASSERT_EQ_I(run_piped_capture(script, out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "7\n");
+    PIPED_EQ(err, want_err);
     PASS();
 }
 
@@ -5170,6 +5313,10 @@ const test_entry_t repl_entries[] = {
     { "repl/run/piped/comments_blank",  test_repl_run_piped_comments_blank,      repl_setup, repl_teardown },
     { "repl/run/piped/comment_only",    test_repl_run_piped_comment_only,        repl_setup, repl_teardown },
     { "repl/run/piped/comment_in_form", test_repl_run_piped_comment_in_form,     repl_setup, repl_teardown },
+    { "repl/run/piped/multiline_string", test_repl_run_piped_multiline_string,   repl_setup, repl_teardown },
+    { "repl/run/piped/multiline_string_eof", test_repl_run_piped_multiline_string_eof, repl_setup, repl_teardown },
+    { "repl/run/piped/overflow_string", test_repl_run_piped_overflow_string,     repl_setup, repl_teardown },
+    { "repl/run/piped/char_literal",    test_repl_run_piped_char_literal,        repl_setup, repl_teardown },
     { "repl/run/piped/syntax_errors",   test_repl_run_piped_syntax_errors,       repl_setup, repl_teardown },
 #ifndef RAY_OS_WINDOWS
     { "repl/run/piped/comment_partial_reads", test_repl_run_piped_comment_partial_reads, repl_setup, repl_teardown },

@@ -1421,46 +1421,87 @@ static void run_interactive(ray_repl_t* repl) {
 typedef struct {
     int in_string;
     int in_comment;
+    int in_escape;   /* a string's '\\' ended the last chunk */
+    int in_char;     /* how far into a possible char literal: CH_* */
+    char held;       /* the X of 'X or '\X, read on its own if no ' follows */
 } bracket_state_t;
 
+/* A quote may open a char literal, 'X' or '\X' or '\OOO' (parse_symbol),
+ * whose X can be any byte -- '"', ';' and '(' included -- or else a symbol
+ * ('AAPL, '), whose bytes after the quote are read as usual. */
+enum { CH_NONE, CH_TICK, CH_ONE, CH_ESC, CH_ESC1, CH_OCT1, CH_OCT2, CH_OCT3 };
+
+static void bracket_feed(bracket_state_t* st, char c, int32_t* depth) {
+    if (st->in_comment) {
+        if (c == '\n') st->in_comment = 0;
+        return;
+    }
+    if (st->in_escape) { st->in_escape = 0; return; }
+    if (st->in_string) {
+        /* A backslash escapes the next byte, a newline included, as
+         * parse_string reads it. */
+        if (c == '\\') st->in_escape = 1;
+        else if (c == '"') st->in_string = 0;
+        return;
+    }
+    switch (st->in_char) {
+    case CH_TICK:                     /* ' */
+        if (c == '\0' || c == ' ' || c == '\t' || c == '\n' ||
+            c == ')' || c == ']' || c == '}') {
+            st->in_char = CH_NONE;    /* a bare ', then c as usual */
+            break;
+        }
+        if (c == '\\') { st->in_char = CH_ESC; return; }
+        st->in_char = CH_ONE;
+        st->held = c;
+        return;
+    case CH_ESC:                      /* '\ */
+        if (c >= '0' && c <= '7') { st->in_char = CH_OCT1; return; }
+        if (c == '\0') { st->in_char = CH_NONE; break; }
+        st->in_char = CH_ESC1;
+        st->held = c;
+        return;
+    case CH_ONE:                      /* 'X */
+    case CH_ESC1:                     /* '\X */
+        st->in_char = CH_NONE;
+        if (c == '\'') return;        /* the char literal is complete */
+        bracket_feed(st, st->held, depth);
+        bracket_feed(st, c, depth);
+        return;
+    case CH_OCT1:                     /* '\O, '\OO: up to three digits */
+    case CH_OCT2:
+        if (c >= '0' && c <= '7') { st->in_char++; return; }
+        /* fall through */
+    case CH_OCT3:
+        st->in_char = CH_NONE;
+        if (c == '\'') return;
+        break;                        /* digits are plain; c as usual */
+    default:
+        break;
+    }
+    if (c == '"') { st->in_string = 1; return; }
+    if (c == '\'') { st->in_char = CH_TICK; return; }
+    if (c == ';') { st->in_comment = 1; return; }
+    if (c == '(' || c == '[' || c == '{') (*depth)++;
+    else if (c == ')' || c == ']' || c == '}') (*depth)--;
+}
+
 static int32_t bracket_delta_s(const char* s, size_t len,
-                               bracket_state_t* state) {
+                               bracket_state_t* st) {
     int32_t depth = 0;
-    int in_string  = state ? state->in_string  : 0;
-    int in_comment = state ? state->in_comment : 0;
-    for (size_t i = 0; i < len; i++) {
-        char c = s[i];
-        if (in_comment) {
-            if (c == '\n') in_comment = 0;
-            continue;
-        }
-        if (in_string) {
-            if (c == '\\' && i + 1 < len) { i++; continue; }
-            if (c == '"') in_string = 0;
-            continue;
-        }
-        if (c == '"') { in_string = 1; continue; }
-        if (c == ';') {
-            in_comment = 1;
-            continue;
-        }
-        if (c == '(' || c == '[' || c == '{') depth++;
-        else if (c == ')' || c == ']' || c == '}') depth--;
-    }
-    if (state) {
-        state->in_string  = in_string;
-        state->in_comment = in_comment;
-    }
+    for (size_t i = 0; i < len; i++) bracket_feed(st, s[i], &depth);
     return depth;
 }
 
-static int32_t bracket_delta(const char* s, size_t len) {
-    return bracket_delta_s(s, len, NULL);
-}
-
+/* What still has to close before `s` is a whole submission: unmatched
+ * brackets, plus one for a string left open (#3119) -- a top-level string
+ * may span lines, so a zero bracket depth alone does not end it. */
 static int32_t count_unmatched(const char* s, size_t len) {
-    int32_t d = bracket_delta(s, len);
-    return d > 0 ? d : 0;
+    bracket_state_t bs = {0};
+    int32_t d = bracket_delta_s(s, len, &bs);
+    d += bracket_delta_s("", 1, &bs);   /* the end decides a pending 'X */
+    if (d < 0) d = 0;
+    return bs.in_string ? d + 1 : d;
 }
 
 /* ── Piped stdin, read through the poll loop ──────────────────────────
@@ -1600,41 +1641,23 @@ static void run_piped(ray_repl_t* repl) {
         } else {
             fprintf(stderr, "error: input too large (max %d bytes)\n",
                     PIPE_BUF_SIZE - 1);
-            bracket_state_t bs = {0, 0};
+            /* Discard the rest of this submission unread: through the end
+             * of the line, and on while a bracket or a string is still open.
+             * The raw bytes go through the scanner, newlines included, so a
+             * comment, a string or an escape split across chunks keeps its
+             * state, and nothing in the tail is run as its own input. */
+            bracket_state_t bs = {0};
             int32_t depth = bracket_delta_s(accum, accum_len, &bs);
-            if (accum_len > 0 && !mid_line) bs.in_comment = 0;
+            if (accum_len > 0 && !mid_line) depth += bracket_delta_s("\n", 1, &bs);
             depth += bracket_delta_s(line, len, &bs);
+            if (had_newline) depth += bracket_delta_s("\n", 1, &bs);
             accum_len = 0;
             mid_line = false;
-            while (!had_newline) {
+            while (!had_newline || depth > 0 || bs.in_string) {
                 if (!piped_fgets(&rd, line, PIPE_BUF_SIZE)) break;
                 len = strlen(line);
                 had_newline = (len > 0 && line[len - 1] == '\n');
-                if (had_newline) {
-                    line[--len] = '\0';
-                    bs.in_comment = 0;
-                }
                 depth += bracket_delta_s(line, len, &bs);
-            }
-            while (depth > 0) {
-                if (!piped_fgets(&rd, line, PIPE_BUF_SIZE)) break;
-                len = strlen(line);
-                had_newline = (len > 0 && line[len - 1] == '\n');
-                if (had_newline) {
-                    line[--len] = '\0';
-                    bs.in_comment = 0;
-                }
-                depth += bracket_delta_s(line, len, &bs);
-                while (!had_newline) {
-                    if (!piped_fgets(&rd, line, PIPE_BUF_SIZE)) break;
-                    len = strlen(line);
-                    had_newline = (len > 0 && line[len - 1] == '\n');
-                    if (had_newline) {
-                        line[--len] = '\0';
-                        bs.in_comment = 0;
-                    }
-                    depth += bracket_delta_s(line, len, &bs);
-                }
             }
             continue;
         }
