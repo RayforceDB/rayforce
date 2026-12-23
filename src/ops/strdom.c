@@ -220,6 +220,7 @@ static int sd_view(sd_build_t* b, int64_t v, int64_t vrows, ray_t** err) {
     if (b->vv_at == v) return b->vv_codes;
     b->vv_at = -1;
     const ray_enc_desc_t* d = ray_enccol_descs(b->se, v / RAY_ENC_VECS_PER_CHUNK);
+    if (!d) { *err = ray_enccol_chunk_corrupt(b->se, v / RAY_ENC_VECS_PER_CHUNK); return -1; }
     int got = 0;
     if (d[v % RAY_ENC_VECS_PER_CHUNK].encoding == RAY_ENC_STR_DICT) {
         got = ray_enccol_vview(b->se, v, b->vv, err);

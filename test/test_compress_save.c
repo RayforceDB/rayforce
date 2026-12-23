@@ -97,10 +97,10 @@ static test_result_t test_meta_without_decode(void) {
     TEST_ASSERT_EQ_I(m.type, RAY_I64);
     TEST_ASSERT_EQ_I(m.len, 3000);
     TEST_ASSERT_TRUE(m.enc != NULL);
-    TEST_ASSERT_EQ_I(m.null_count, 0);
+    TEST_ASSERT_EQ_I(ray_col_meta_nulls(&m), 0);
     TEST_ASSERT_TRUE(ray_table_col_meta(t, ray_sym_intern("b", 1), &m));
     TEST_ASSERT_TRUE(m.enc == NULL);
-    TEST_ASSERT_EQ_I(m.null_count, -1);
+    TEST_ASSERT_EQ_I(ray_col_meta_nulls(&m), -1);
     TEST_ASSERT_FALSE(ray_table_col_meta(t, ray_sym_intern("zz", 2), &m));
     ray_t* ix = (ray_t*)1;
     TEST_ASSERT_NULL(ray_table_col_index(t, ray_sym_intern("a", 1), &ix));

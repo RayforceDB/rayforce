@@ -15954,9 +15954,10 @@ static void dk_empty_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
  * (dk_has_empty). */
 static int dk_no_empty_enc(ray_t* tbl, int64_t sym) {
     ray_col_meta_t m;
-    if (!ray_table_col_meta(tbl, sym, &m) || m.type != RAY_SYM || !m.enc || m.null_count < 0)
-        return -1;
-    return m.null_count == 0 ? 1 : 0;
+    if (!ray_table_col_meta(tbl, sym, &m) || m.type != RAY_SYM || !m.enc) return -1;
+    int64_t nc = ray_col_meta_nulls(&m);
+    if (nc < 0) return -1;
+    return nc == 0 ? 1 : 0;
 }
 static bool dk_has_empty(ray_t* C) {
     dk_empty_ctx_t c = { .type = C->type, .attrs = C->attrs };

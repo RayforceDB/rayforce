@@ -1796,7 +1796,8 @@ static bool idx_lazy_meta_ok(const ray_col_meta_t* m) {
     if (m->index_kind != RAY_IDX_CHUNK_ZONE) return false;
     /* the lazy cost test admits 8-byte columns only */
     if (m->type != RAY_I64 && m->type != RAY_TIMESTAMP) return false;
-    return m->null_count >= 0 ? m->null_count == 0 : !(m->attrs & RAY_ATTR_HAS_NULLS);
+    int64_t nc = ray_col_meta_nulls(m);
+    return nc >= 0 ? nc == 0 : !(m->attrs & RAY_ATTR_HAS_NULLS);
 }
 
 /* The (kind, op, type) pairs the generation-0 single-compare block consults
@@ -1968,6 +1969,7 @@ static bool str_seg_fill(const str_sel_ctx_t* x, str_seg_sel_t* s, ray_col_scrat
             if (decided) { memset(o, miss, (size_t)piece); at += piece; continue; }
             if (s->code >= -1) {
                 const ray_enc_desc_t* d = ray_enccol_descs(s->e, c);
+                if (!d) { ray_scan_fail_note(x->fail, key, ray_enccol_chunk_corrupt(s->e, c)); return false; }
                 if (d[j].encoding == RAY_ENC_STR_DICT) {
                     ray_enc_vview_t vv;                 /* on this task's stack */
                     int vr = ray_enccol_vview(s->e, v, &vv, &err);
@@ -2202,7 +2204,7 @@ static int64_t idx_conj_sym(ray_graph_t* g, ray_op_t* pred) {
  * table: reading it decodes nothing). */
 static bool idx_conj_may_null(ray_graph_t* g, const ray_col_meta_t* m, int64_t sym) {
     if (m->type == RAY_SYM || m->type == RAY_STR) return true;
-    if (m->enc) return m->null_count != 0;
+    if (m->enc) return ray_col_meta_nulls(m) != 0;
     ray_t* c = g->table ? idx_decode_col(g->table, sym) : NULL;
     return !c || ray_vec_may_have_nulls(c);
 }
@@ -2245,7 +2247,7 @@ static bool idx_eqrange_meta_ok(ray_graph_t* g, ray_op_t** conj, int ncj) {
  * 1: every row passes; 2: *sel is the selection; 0: undecided (the fused
  * scan answers, by range); -1: *err owned.  Mirrors the generation-0 steps
  * of the OP_FILTER arm: the same counters in the same order, the same null
- * and float conditions (m->null_count is exact for generation 2). */
+ * and float conditions (ray_col_meta_nulls is exact for generation 2). */
 static int idx_filter_enc_consult(ray_t* enc, const ray_col_meta_t* m, uint16_t cmp_op,
                                   int64_t key_i, double key_f, int is_float,
                                   int64_t nrows, ray_t** sel, ray_t** err) {
@@ -2263,7 +2265,7 @@ static int idx_filter_enc_consult(ray_t* enc, const ray_col_meta_t* m, uint16_t 
         return *sel ? 2 : 0;
     default: break;
     }
-    if (cmp_op != OP_EQ || is_float || m->type == RAY_SYM || m->null_count != 0) return 0;
+    if (cmp_op != OP_EQ || is_float || m->type == RAY_SYM || ray_col_meta_nulls(m) != 0) return 0;
     if (ray_enc_zone_excludes(enc, key_i)) {
         ray_idx_consults[IDX_SITE_FILTER_ZONE]++;
         *sel = ray_index_empty_rowsel(nrows);
@@ -2285,7 +2287,7 @@ static int idx_filter_enc_consult(ray_t* enc, const ray_col_meta_t* m, uint16_t 
 static int idx_filter_enc_in_consult(ray_t* enc, const ray_col_meta_t* m, ray_t* set,
                                      int64_t nrows, ray_t** sel, ray_t** err) {
     *sel = NULL; *err = NULL;
-    if (m->type == RAY_F32 || m->type == RAY_F64 || m->null_count != 0) return 0;
+    if (m->type == RAY_F32 || m->type == RAY_F64 || ray_col_meta_nulls(m) != 0) return 0;
     if (ray_enc_zone_excludes_set(enc, set)) {
         ray_idx_consults[IDX_SITE_FILTER_ZONE]++;
         *sel = ray_index_empty_rowsel(nrows);
