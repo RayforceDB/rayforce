@@ -86,6 +86,11 @@ int64_t ray_stream_test_max_groups_get(void);
  * count distincts spill (0: half the room under the watermark). */
 void ray_stream_test_sink_room(int64_t bytes);
 int64_t ray_stream_test_sink_room_get(void);
+/* Test hook: the bytes a streamed select's per-code string values may take
+ * across its chunks (ray_str_code_memo_open; 0: a quarter of the room under
+ * the watermark). */
+void ray_stream_test_memo_room(int64_t bytes);
+int64_t ray_stream_test_memo_room_get(void);
 /* Test hook: the selects that streamed so far (counted at success). */
 uint64_t ray_stream_test_runs(void);
 void ray_stream_test_note_run(void);

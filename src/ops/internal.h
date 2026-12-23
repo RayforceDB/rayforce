@@ -2211,6 +2211,17 @@ void    ray_str_code_batch_close(void* tok);
 void    ray_str_code_batch_build(ray_graph_t* const* gs, ray_op_t* const* ops, int n);
 bool    ray_str_code_batch_candidate(ray_graph_t* g, ray_op_t* op);
 int64_t ray_string_str_code_batch_hits(void);
+/* A streamed select's values per code across its chunks (ops/string.c):
+ * the stream opens a memo of at most `room` bytes before its first chunk
+ * (the token restores the enclosing one at close, which frees it); each
+ * value's run then evaluates only the codes no earlier chunk did.  The
+ * entries evaluated and those a memo served, over all queries, and the
+ * bytes the open memos hold. */
+void*   ray_str_code_memo_open(int64_t room);
+void    ray_str_code_memo_close(void* tok);
+int64_t ray_string_str_code_evals(void);
+int64_t ray_string_str_code_memo_hits(void);
+int64_t ray_string_str_code_memo_bytes(void);
 /* The value `op` (NULL: none) is taken as a U8 by its caller when it is
  * such a value of constants within a byte, an `if` of 0 and 1 (the caller
  * reads the values, never the type: a grouping's key it gives back as I64,

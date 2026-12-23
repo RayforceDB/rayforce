@@ -45515,6 +45515,10 @@ static ray_t* select_stream_group(ray_t* dict) {
     if (raise0) ray_retain(raise0);
     ray_t* result = NULL;
     bool decline = false, pushed = false;
+    /* the chunks' string values per code, kept across them within a
+     * quarter of the room (ray_str_code_memo_open) */
+    void* memo = ray_str_code_memo_open(ray_stream_test_memo_room_get() > 0 ? ray_stream_test_memo_room_get()
+                                                                           : room / 4);
     for (int64_t lo = 0, hi = 0; lo < nrows && !decline && !result; lo = hi) {
         hi = nrows - (lo + chunk) < SG_TAIL_MIN ? nrows : lo + chunk;
         if (ray_interrupted()) { result = ray_error("cancel", "interrupted"); break; }
@@ -45561,6 +45565,7 @@ static ray_t* select_stream_group(ray_t* dict) {
         ray_release(r);
         ray_profile_tick("select: streamed chunk");
     }
+    ray_str_code_memo_close(memo);
     if (!result && !decline && ray_stream_sink_groups(sink) > 0) {
         int64_t names[RAY_STREAM_MAX_KEYS + RAY_STREAM_MAX_AGGS];
         for (int j = 0; j < nk; j++) names[j] = key_out[j];
