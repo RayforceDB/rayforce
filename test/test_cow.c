@@ -33,6 +33,7 @@
 #include "lang/eval.h"
 #include "core/runtime.h"
 #include "ops/internal.h"
+#include "lang/format.h"   /* ray_type_name */
 
 /* ---- Setup / Teardown -------------------------------------------------- */
 
@@ -1098,8 +1099,8 @@ static test_result_t test_cow_insert_undo_frees_delta(void) {
 
 /* A helper whose if a select may write in place (#2203), with a function
  * under an aggregate (#2328), or an aggregate of what reads no column in
- * an arm (#2335): a failed allocation anywhere answers the answer or `oom`
- * and keeps nothing. */
+ * an arm (#2335), or whose arm not taken raises (#2342): a failed
+ * allocation anywhere answers the answer or `oom` and keeps nothing. */
 static test_result_t test_cow_if_twin_fail(void) {
     static const char* const setup[] = {
         "(set Tw (table [x] (list [11 23 32 45])))",
@@ -1108,7 +1109,9 @@ static test_result_t test_cow_if_twin_fail(void) {
         "(set w3 (fn [x] (if (== 1 (count (at fw 0))) x 0)))",
         "(set w4 (fn [x] (if (> (max x) 3) (+ x 1) (count gw))))",
         "(set w5 (fn [x] (if (> (max x) 3) x (sum (til 64)))))",
-        "(w3 [1 2])", "(w4 [1 2])", "(w5 [1 2])",
+        "(set Tr (table [x s] (list [3 1 4 1] ['p 'q 'p 'q])))",
+        "(set w6 (fn [x s] (if (> (sum x) 50) (+ (sum s) (sum (til 3))) (> (sum x) 5) 7 0)))",
+        "(w3 [1 2])", "(w4 [1 2])", "(w5 [1 2])", "(w6 [3 1 4 1] ['p 'q 'p 'q])",
     };
     for (size_t i = 0; i < sizeof setup / sizeof *setup; i++) {
         ray_t* r = ray_eval_str(setup[i]);
@@ -1120,10 +1123,12 @@ static test_result_t test_cow_if_twin_fail(void) {
         "(select {r: (w4 x) from: Tw})",
         "(select {r: (w5 x) from: Tw})",
         "(select {r: (w5 x) from: Tw where: (> x 20)})",
+        "(select {r: (w6 x s) from: Tr})",
+        "(select {r: (+ 1 (w6 x s)) from: Tr where: (> x 1)})",
     };
     int bad = 0;
     for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) if (take_sweep_one(qs[i], false) <= 0) bad++;
-    ray_t* z = ray_eval_str("(do (set Tw 0) (set gw 0) (set fw 0) (set w3 0) (set w4 0) (set w5 0))");
+    ray_t* z = ray_eval_str("(do (set Tw 0) (set gw 0) (set fw 0) (set w3 0) (set w4 0) (set w5 0) (set Tr 0) (set w6 0))");
     if (z && !RAY_IS_ERR(z)) ray_release(z);
     TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
     PASS();
@@ -1903,6 +1908,97 @@ static test_result_t test_cow_sole_writes_fail(void) {
     if (z && !RAY_IS_ERR(z)) ray_release(z);
     PASS();
 }
+
+/* One run of the parsed update `q`, its output column `r` read: the
+ * column, or the query's error, owned.  With `fail`, the next zero literal
+ * the update's own plan compiles fails to allocate (internal.h); *fired
+ * says whether it did, *declined how many outputs went to the evaluator
+ * for a plan that did not compile. */
+static ray_t* cow_update_zero_lit_run(ray_t* parsed, bool fail, bool* fired, int64_t* declined) {
+    ray_heap_gc();
+    ray_clear_error_trace();
+    ray_raise_clear();
+    int64_t d0 = ray_update_compile_declines_for_test;
+    ray_update_zero_lit_fail_for_test(fail);
+    ray_t* got = ray_eval(parsed);
+    ray_eval_request_end();
+    *fired = ray_update_zero_lit_fail_fired_for_test();
+    ray_update_zero_lit_fail_for_test(false);
+    *declined = ray_update_compile_declines_for_test - d0;
+    ray_clear_error_trace();
+    return got;
+}
+
+static bool cow_i64_col_is(ray_t* v, const int64_t* want, int64_t n) {
+    if (!v || RAY_IS_ERR(v) || v->type != RAY_I64 || v->len != n) return false;
+    const int64_t* d = (const int64_t*)ray_data(v);
+    for (int64_t i = 0; i < n; i++)
+        if (d[i] != want[i]) return false;
+    return true;
+}
+
+/* An update by: whose output's plan fails to allocate a literal while it
+ * compiles (#3063): the plan recorded `oom`, which the update read as the
+ * planner declining, so it cached the decline and evaluated the output
+ * row by row, each row's scalar plus the whole [10 20], a LIST of pairs
+ * where the plan gives one I64 per row.  The failure is the answer now,
+ * with nothing kept; the same query answers again after it, and an output
+ * the planner does not take still goes to the evaluator. */
+static test_result_t test_cow_update_zero_lit_fail(void) {
+    ray_t* s = ray_eval_str("(set T63 (table [v k] (list [1 2 3 4] [0 1 0 1])))");
+    TEST_ASSERT(s && !RAY_IS_ERR(s), "setup");
+    ray_release(s);
+    static const int64_t want[] = { 11, 12, 23, 24 }, rev[] = { 3, 4, 1, 2 };
+    ray_t* q = ray_parse("(at (update {r: (+ (if (> v 0) v 0) [10 20]) from: T63 by: k}) 'r)");
+    ray_t* u = ray_parse("(at (update {r: (reverse v) from: T63 by: k}) 'r)");
+    TEST_ASSERT(q && !RAY_IS_ERR(q) && u && !RAY_IS_ERR(u), "parse");
+    bool fired;
+    int64_t declined;
+    /* the reference, which also warms what a run caches */
+    ray_t* r = cow_update_zero_lit_run(q, false, &fired, &declined);
+    TEST_ASSERT_FMT(cow_i64_col_is(r, want, 4), "no failure: not I64 [11 12 23 24] (%s)",
+                    r && RAY_IS_ERR(r) ? ray_err_code(r) : r ? ray_type_name(r->type) : "NULL");
+    TEST_ASSERT_FMT(declined == 0, "no failure: %lld outputs declined", (long long)declined);
+    ray_release(r);
+    /* the zero literal fails: oom, no decline recorded, nothing kept */
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    r = cow_update_zero_lit_run(q, true, &fired, &declined);
+    bool oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
+    const char* what = r && RAY_IS_ERR(r) ? ray_err_code(r) : r ? ray_type_name(r->type) : "NULL";
+    char got[32];
+    snprintf(got, sizeof got, "%s", what);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_clear_error_trace();
+    ray_heap_gc();
+    ray_mem_trace_t tr = {0};
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT(fired, "the zero literal's allocation was not reached");
+    TEST_ASSERT_FMT(oom, "the zero literal fails: %s, not oom", got);
+    TEST_ASSERT_FMT(declined == 0, "the zero literal fails: read as %lld planner declines", (long long)declined);
+    TEST_ASSERT_FMT(tr.net_bytes == 0, "the zero literal fails: %lld bytes kept", (long long)tr.net_bytes);
+    TEST_ASSERT_FALSE(ray_query_test_plan_oom());
+    /* the same query again, nothing failing */
+    r = cow_update_zero_lit_run(q, false, &fired, &declined);
+    TEST_ASSERT(!fired, "a failure fired unarmed");
+    TEST_ASSERT(cow_i64_col_is(r, want, 4), "after the failure: not I64 [11 12 23 24]");
+    TEST_ASSERT_FMT(declined == 0, "after the failure: %lld outputs declined", (long long)declined);
+    ray_release(r);
+    /* an output the planner does not take: the evaluator's answer, the
+     * decline recorded once and the later group skipping the plan, the
+     * seam armed and never reached */
+    r = cow_update_zero_lit_run(u, true, &fired, &declined);
+    TEST_ASSERT(!fired, "reverse: a zero literal compiled");
+    TEST_ASSERT_FMT(cow_i64_col_is(r, rev, 4), "reverse: not I64 [3 4 1 2] (%s)",
+                    r && RAY_IS_ERR(r) ? ray_err_code(r) : r ? ray_type_name(r->type) : "NULL");
+    TEST_ASSERT_FMT(declined == 1, "reverse: %lld planner declines, not 1", (long long)declined);
+    ray_release(r);
+    ray_release(q);
+    ray_release(u);
+    ray_t* z = ray_eval_str("(set T63 0)");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    PASS();
+}
 #endif
 
 const test_entry_t cow_entries[] = {
@@ -1929,6 +2025,7 @@ const test_entry_t cow_entries[] = {
     { "cow/plan_fail", test_cow_plan_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/closure_fail", test_cow_closure_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/plan_fail_write", test_cow_plan_fail_write, cow_rt_setup, cow_rt_teardown },
+    { "cow/update_zero_lit_fail", test_cow_update_zero_lit_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/write_fail", test_cow_write_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/insert_delta_bounded", test_cow_insert_delta_bounded, cow_rt_setup, cow_rt_teardown },
     { "cow/insert_undo_frees_delta", test_cow_insert_undo_frees_delta, cow_rt_setup, cow_rt_teardown },

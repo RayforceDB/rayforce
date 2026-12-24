@@ -169,12 +169,12 @@ For dynamic queries, substitute runtime values into the expression:
 
 ## 5. Async Fire-and-Forget
 
-`.ipc.send` blocks until the server replies. When you don't need a reply — firing a write, pushing an update, kicking off background work — use `.ipc.post` instead. It sends the message and returns immediately.
+`.ipc.send` blocks until the server replies. When you don't need a reply — firing a write, pushing an update, kicking off background work — use `.ipc.post` instead. It returns once the message is written, without waiting for the server to evaluate it. Writing can still wait: when the server is not reading and the connection's buffer is full, `.ipc.post` blocks until the server makes room (see the [`.ipc.post` reference](../namespaces/ipc.md#ipc-post)).
 
 ```text
 (set h (.ipc.open "127.0.0.1:5000"))
 
-;; Fire-and-forget: returns the null object as soon as the send completes
+;; Fire-and-forget: returns the null object once the message is written
 (.ipc.post h "(set last-update 42)")
 
 (.ipc.close h)

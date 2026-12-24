@@ -1438,6 +1438,70 @@ static void nest_insert_check(int* wrong) {
         if (c && !RAY_IS_ERR(c)) ray_release(c);
     }
 }
+/* A deep `if` whose condition reads a column whole, beside a sibling clause
+ * hoisted with an insert, as a `select` and an `update`: on a short stack
+ * the condition walks reach their bound or the stack's end only after the
+ * insert ran.  The query then keeps its answer, the insert run once; a
+ * limit is raised only by a query that ran none of it (#2858). */
+static void nest_sibling_check(int* wrong) {
+    static const char* const heads[][2] = {
+        { "(select {a: (do (insert 'pdI (list 9 9)) 1) r: ", " from: pdI})" },
+        { "(update {a: (do (insert 'pdI (list 9 9)) 1) r: ", " from: pdI})" },
+    };
+    static const char wrap[] = "(+ 0 ", in[] = "(if (> (reverse n) 2) 1 0)";
+    static const int depths[] = { 5, 60, 61, 62, 63, 64, 66, 100, 150, 250 };
+    for (size_t h = 0; h < sizeof heads / sizeof *heads; h++)
+        for (size_t d = 0; d < sizeof depths / sizeof *depths; d++) {
+            int n = depths[d];
+            ray_t* s = ray_eval_str("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
+            if (s && !RAY_IS_ERR(s)) ray_release(s);
+            char* text = malloc(160 + (size_t)n * (sizeof wrap + 1));
+            if (!text) { *wrong = -1; return; }
+            char* p = text + snprintf(text, 80, "%s", heads[h][0]);
+            for (int i = 0; i < n; i++, p += sizeof wrap - 1) memcpy(p, wrap, sizeof wrap - 1);
+            p += snprintf(p, 40, "%s", in);
+            for (int i = 0; i < n; i++, p++) *p = ')';
+            snprintf(p, 40, "%s", heads[h][1]);
+            ray_t* r = ray_eval_str(text);
+            free(text);
+            bool limit = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "limit") == 0, answer = r && !RAY_IS_ERR(r);
+            if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
+            ray_t* c = ray_eval_str("(count pdI)");
+            if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3) || (answer && c->i64 != 4))) ++*wrong;
+            if (c && !RAY_IS_ERR(c)) ray_release(c);
+        }
+}
+/* The same with an effect the query does not hoist: an output that
+ * inserts, read before the deep sibling is planned.  A short stack refuses
+ * the query before the insert, or it answers with the insert run once. */
+static void nest_effect_check(int* wrong) {
+    static const char* const heads[][2] = {
+        { "(select {a: (count (insert 'pdI (list 9 9))) r: ", " from: pdI})" },
+        { "(update {a: (count (insert 'pdI (list 9 9))) r: ", " from: pdI})" },
+    };
+    static const char wrap[] = "(+ 0 ";
+    static const int depths[] = { 5, 40, 50, 55, 60, 100 };
+    for (size_t h = 0; h < sizeof heads / sizeof *heads; h++)
+        for (size_t d = 0; d < sizeof depths / sizeof *depths; d++) {
+            int n = depths[d];
+            ray_t* s = ray_eval_str("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
+            if (s && !RAY_IS_ERR(s)) ray_release(s);
+            char* text = malloc(160 + (size_t)n * (sizeof wrap + 1));
+            if (!text) { *wrong = -1; return; }
+            char* p = text + snprintf(text, 80, "%s", heads[h][0]);
+            for (int i = 0; i < n; i++, p += sizeof wrap - 1) memcpy(p, wrap, sizeof wrap - 1);
+            *p++ = 'n';
+            for (int i = 0; i < n; i++, p++) *p = ')';
+            snprintf(p, 40, "%s", heads[h][1]);
+            ray_t* r = ray_eval_str(text);
+            free(text);
+            bool limit = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "limit") == 0, answer = r && !RAY_IS_ERR(r);
+            if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
+            ray_t* c = ray_eval_str("(count pdI)");
+            if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3) || (answer && c->i64 != 4))) ++*wrong;
+            if (c && !RAY_IS_ERR(c)) ray_release(c);
+        }
+}
 static void* nest_walks_worker(void* out) {
     int* wrong = out;
     ray_vm_t* vm = malloc(sizeof *vm);
@@ -1463,6 +1527,8 @@ static void* nest_walks_worker(void* out) {
                 if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
             }
     nest_insert_check(wrong);
+    nest_sibling_check(wrong);
+    nest_effect_check(wrong);
     for (int n = 4; n < 1000; n += n < 160 ? 1 : 60) {
         static const char* const ends[] = { "pdR", "pdRt", "pdRf" };
         char q[64];
@@ -1585,6 +1651,470 @@ static test_result_t test_compile_plan_depth_helpers(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
+ * 29a. nested calls of a helper that reads its parameter several times,
+ *     over a free vector (#2729): the planner shares the argument the
+ *     inlined calls hold when every vector in the text is a global one of
+ *     one length, so a level adds a few nodes, not four times the plan
+ *     below it (6 levels over N held 9,556 nodes).  A column beside the vector,
+ *     (+ v N), is still copied: what it answers is not settled.
+ * ════════════════════════════════════════════════════════════════════ */
+#ifdef DEBUG
+/* The most nodes a plan of the query held; the query's answer is ignored. */
+static uint32_t nested_vec_plan_nodes(const char* query, const char* arg, int levels) {
+    char e[512], q[1024];
+    int n = 0;
+    for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, "(nvG ");
+    n += snprintf(e + n, sizeof e - (size_t)n, "%s", arg);
+    for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, ")");
+    snprintf(q, sizeof q, query, e);
+    ray_graph_nodes_peak_for_test = 0;
+    ray_t* r = ray_eval_str(q);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return ray_graph_nodes_peak_for_test;
+}
+#endif
+static test_result_t test_compile_nested_helper_vector_plan_linear(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
+    static const char* const qs[] = {
+        "(update {r: %s from: nvU by: k})",
+        "(select {r: (sum %s) from: nvU by: k})",
+    };
+    for (size_t k = 0; k < sizeof qs / sizeof *qs; k++) {
+        uint32_t c[15] = {0};
+        for (int l = 5; l <= 14; l++) c[l] = nested_vec_plan_nodes(qs[k], "nvN", l);
+        /* a level adds a few nodes at most: dev 17bf53d6c held 2,388 at 5
+         * levels and four times as many each level on, 2,446,676 at 10
+         * (the update); the grouped select's plans hold about 1,300 to 1,650
+         * at 5 to 12 levels.  At 13 the inliner writes the inner 12 in place
+         * and leaves the outer call (its depth bound), and the plan, which
+         * did not share a text with a helper call in it, went past its
+         * 4,194,304-node limit; from 14 it writes none in place. */
+        TEST_ASSERT_FMT(c[5] > 0 && c[5] < 2000, "query %zu: %u nodes at 5 levels", k, c[5]);
+        for (int l = 6; l <= 14; l++) {
+            TEST_ASSERT_FMT(c[l] < 4096, "query %zu: %u nodes at %d levels", k, c[l], l);
+            if (l <= 13)
+                TEST_ASSERT_FMT(c[l] <= c[l - 1] + 256, "query %zu: %u nodes at %d levels, %u at %d", k, c[l], l, c[l - 1], l - 1);
+        }
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG plan-size seam");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29a'. the same text where the update evaluates it for each group
+ *     (#2729): at 12 levels over N the update's length check sends it to
+ *     the select's per-group pass, which read the inlined text as a tree,
+ *     a helper's argument once per read at every level.  Its forms are
+ *     now evaluated once a group, and no form is reused across groups.
+ * ════════════════════════════════════════════════════════════════════ */
+static test_result_t test_compile_nested_helper_group_eval_linear(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
+    /* at 13 levels the outer call is left a call (the inliner's depth
+     * bound) over the 12 written in place, and the pass read the text as a
+     * tree: a text with a helper call in it was not given its shares */
+    for (int levels = 12; levels <= 13; levels++) {
+        char e[512];
+        int n = 0;
+        for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, "(nvG ");
+        n += snprintf(e + n, sizeof e - (size_t)n, "nvN");
+        for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, ")");
+        char q[1024];
+        snprintf(q, sizeof q, "(update {r: %s from: nvU by: k})", e);
+        ray_eval_lists_for_test = 0;
+        ray_t* r = ray_eval_str(q);
+        uint64_t lists = ray_eval_lists_for_test;
+        TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+        TEST_ASSERT_STR_EQ(ray_err_code(r), "length");
+        ray_error_free(r);
+        /* read as a tree, each group evaluated 4^levels calls */
+        TEST_ASSERT_FMT(lists < 100000, "%llu lists evaluated at %d levels", (unsigned long long)lists, levels);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG evaluation counter");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29a''. the same text under where: (#2729): from 12 levels over (+ v N)
+ *     the kept rows fail the length check, and the update looks for the
+ *     vectors the text reads as rows (row_globals_walk).  It met the shared
+ *     argument once per read at every level and typed the arms of each if
+ *     met there as often (each a compile and a run): about 18 million
+ *     visits and 2.8 million arms at 12 to 14 levels, 3 s.  It walks each
+ *     shared form once now, a few more visits a level.
+ * ════════════════════════════════════════════════════════════════════ */
+#ifdef DEBUG
+/* The visits of row_globals_walk and the arms it typed in the update
+ * `query` of nvG nested `levels` deep over `arg`; its code into `code`. */
+static void nested_where_walk(const char* query, const char* arg, int levels,
+                              uint64_t* visits, uint64_t* arms, const char** code) {
+    char e[512], q[1024];
+    int n = 0;
+    for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, "(nvG ");
+    n += snprintf(e + n, sizeof e - (size_t)n, "%s", arg);
+    for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, ")");
+    snprintf(q, sizeof q, query, e);
+    ray_row_globals_visits_for_test = ray_row_globals_arm_types_for_test = 0;
+    ray_t* r = ray_eval_str(q);
+    *visits = ray_row_globals_visits_for_test;
+    *arms = ray_row_globals_arm_types_for_test;
+    *code = r && RAY_IS_ERR(r) && ray_err_code(r) && !strcmp(ray_err_code(r), "length") ? "length" : "other";
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+}
+#endif
+static test_result_t test_compile_nested_helper_where_walk_linear(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
+    /* a call the inliner leaves: the walk runs at every depth */
+    EVAL_OK("(set nvQ (fn [x] (first (enlist x))))");
+    uint64_t visits[15] = {0}, arms[15] = {0};
+    const char* code;
+    /* dev c49f7dfcb: 4,438 visits and 682 arms at 5 levels, four times as
+     * many each level on, 283,990 and 43,690 at 8 (and 4,543,830 and
+     * 699,050 at 10) */
+    for (int l = 5; l <= 8; l++) {
+        nested_where_walk("(update {r: (nvQ %s) from: nvU where: (> v 1)})", "(+ v nvN)", l,
+                          &visits[l], &arms[l], &code);
+        TEST_ASSERT_STR_EQ(code, "length");
+        TEST_ASSERT_FMT(visits[l] > 0, "no visit at %d levels", l);
+        if (l == 5) continue;
+        TEST_ASSERT_FMT(visits[l] <= visits[l - 1] + 256, "%llu visits at %d levels, %llu at %d",
+                        (unsigned long long)visits[l], l, (unsigned long long)visits[l - 1], l - 1);
+        TEST_ASSERT_FMT(arms[l] <= arms[l - 1] + 64, "%llu arms typed at %d levels, %llu at %d",
+                        (unsigned long long)arms[l], l, (unsigned long long)arms[l - 1], l - 1);
+    }
+    /* the issue's query: the walk ran from 12 levels, where dev made
+     * 18,175,317 visits and typed 2,796,202 arms (3 s), the same at 13 and
+     * 14 (the inliner wrote 12 levels in place).  The text is kept as
+     * written there now and answers as the helper called (#2729). */
+    for (int l = 10; l <= 14; l++) {
+        nested_where_walk("(update {r: %s from: nvU where: (> v 1)})", "(+ v nvN)", l,
+                          &visits[l], &arms[l], &code);
+        if (l >= 12) TEST_ASSERT_STR_EQ(code, "other");
+        TEST_ASSERT_FMT(visits[l] < 4096 && arms[l] < 1024, "%llu visits, %llu arms typed at %d levels",
+                        (unsigned long long)visits[l], (unsigned long long)arms[l], l);
+        if (l >= 13)
+            TEST_ASSERT_FMT(visits[l] <= visits[l - 1] + 256 && arms[l] <= arms[l - 1] + 64,
+                            "%llu visits at %d levels, %llu at %d", (unsigned long long)visits[l], l,
+                            (unsigned long long)visits[l - 1], l - 1);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29a'''. update by: over (+ v N), a group's two rows beside three values
+ *     (#2729): every reader runs (+ v N), the test of the innermost if,
+ *     which raises length before an arm does.  The plan copied the text,
+ *     four times the nodes a level (4,436 at 5 levels), and the per-row
+ *     pass read the inlined text as a tree on each row before it raised the
+ *     same error: 0.8 s at 8 levels, 15 s or more at 11 to 14.  The plan
+ *     shares it now, and its error stands without the pass.
+ * ════════════════════════════════════════════════════════════════════ */
+static test_result_t test_compile_nested_helper_mixed_vector_linear(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
+    uint32_t c[15] = {0};
+    for (int l = 5; l <= 14; l++) {
+        ray_eval_lists_for_test = 0;
+        c[l] = nested_vec_plan_nodes("(update {r: %s from: nvU by: k})", "(+ v nvN)", l);
+        uint64_t lists = ray_eval_lists_for_test;
+        TEST_ASSERT_FMT(c[l] > 0 && c[l] < 4096, "%u nodes at %d levels", c[l], l);
+        if (l > 5 && l <= 13)
+            TEST_ASSERT_FMT(c[l] <= c[l - 1] + 256, "%u nodes at %d levels, %u at %d", c[l], l, c[l - 1], l - 1);
+        /* the pass evaluated 3^levels forms a row */
+        TEST_ASSERT_FMT(lists < 4096, "%llu lists evaluated at %d levels", (unsigned long long)lists, l);
+    }
+    /* an arm that joins the test, the rows or nvN again, in either arm,
+     * shares as well; an arm of yet another length (nvQ, four values) does
+     * not: its copies may raise that arm's mismatch (the if's usage with
+     * it), so the plan copies the text as dev did, four times a level */
+    EVAL_OK("(set nvQ [7 8 9 10])");
+    static const char* const joins[] = { "(if (> (+ v nvN) 1) v (+ v nvN))", "(if (> (+ v nvN) 1) (+ v nvN) v)" };
+    static const char* const others[] = { "(if (> (+ v nvN) 1) v (+ v nvQ))", "(if (> (+ v nvN) 1) (+ v nvQ) v)" };
+    for (int k = 0; k < 2; k++) {
+        uint32_t j[11] = {0};
+        for (int l = 5; l <= 10; l++) {
+            j[l] = nested_vec_plan_nodes("(update {r: %s from: nvU by: k})", joins[k], l);
+            TEST_ASSERT_FMT(j[l] > 0 && j[l] < 4096, "%u nodes at %d levels", j[l], l);
+            if (l > 5) TEST_ASSERT_FMT(j[l] <= j[l - 1] + 256, "%u nodes at %d levels, %u at %d", j[l], l, j[l - 1], l - 1);
+        }
+        uint32_t o5 = nested_vec_plan_nodes("(update {r: %s from: nvU by: k})", others[k], 5);
+        uint32_t o6 = nested_vec_plan_nodes("(update {r: %s from: nvU by: k})", others[k], 6);
+        TEST_ASSERT_FMT(o5 > 1024 && o6 >= 3 * o5, "%u nodes at 5 levels, %u at 6, arm of another length", o5, o6);
+    }
+    /* the error, as before */
+    ray_t* r = ray_eval_str("(update {r: (nvG (nvG (nvG (nvG (nvG (nvG (nvG (nvG (+ v nvN))))))))) from: nvU by: k})");
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "length");
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "operand lengths must match, got 2 and 3"));
+    ray_error_free(r);
+    PASS();
+#else
+    SKIP("requires the DEBUG plan-size seam");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29a''''. update by: over (+ v N) where a group's rows match N's three
+ *     values (#2729): the update asks whether an if's condition reads a
+ *     whole-column verb (update_cond_whole), and the purity walk of that
+ *     condition met the shared argument once per read at every level.
+ * ════════════════════════════════════════════════════════════════════ */
+#ifdef DEBUG
+typedef struct { uint64_t visits, names, notes; ray_t* r; } cond_walk_t;
+/* The purity walk of the update `query` of `helper` nested `levels` deep
+ * over `arg`, with the notes on or off; its answer formatted, owned. */
+static cond_walk_t nested_cond_walk(const char* query, const char* helper, const char* arg, int levels, bool notes) {
+    char e[1024], t[1536], q[2048];
+    int n = 0;
+    for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, "(%s ", helper);
+    n += snprintf(e + n, sizeof e - (size_t)n, "%s", arg);
+    for (int i = 0; i < levels; i++) n += snprintf(e + n, sizeof e - (size_t)n, ")");
+    snprintf(t, sizeof t, query, e);
+    snprintf(q, sizeof q, "(try (at %s 'r) (fn [e] (list (at e 'code) (at e 'msg) (at e 'usage))))", t);
+    ray_key_pure_cond_visits_for_test = ray_key_pure_cond_names_for_test = ray_key_pure_cond_notes_for_test = 0;
+    ray_key_pure_notes_off_for_test = !notes;
+    ray_t* r = ray_eval_str(q);
+    ray_key_pure_notes_off_for_test = false;
+    cond_walk_t w = { ray_key_pure_cond_visits_for_test, ray_key_pure_cond_names_for_test,
+                      ray_key_pure_cond_notes_for_test, NULL };
+    w.r = r && !RAY_IS_ERR(r) ? ray_fmt(r, 1) : NULL;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return w;
+}
+static bool cond_walk_same(const cond_walk_t* a, const cond_walk_t* b) {
+    return a->r && b->r && ray_str_len(a->r) == ray_str_len(b->r) &&
+           !memcmp(ray_str_ptr(a->r), ray_str_ptr(b->r), ray_str_len(a->r));
+}
+static void cond_walk_free(cond_walk_t* w) { if (w->r) ray_release(w->r); w->r = NULL; }
+#endif
+static test_result_t test_compile_nested_helper_cond_walk_noted(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    EVAL_OK("(set nvU3 (table [v w k] (list [1 2 3] [10 20 30] [0 0 0])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
+    EVAL_OK("(set nvT (fn [x] (if (> x 1) (+ x 1) x)))");
+    /* the fixture: nvT reads its parameter three times, 8 levels.  Without
+     * notes the walk met the leaves of (+ v nvN) 3^8 - 1 times, 6,560
+     * names in 18,036 visits; with them a few a level */
+    cond_walk_t on = nested_cond_walk("(update {r: %s from: nvU by: k})", "nvT", "(+ v nvN)", 8, true);
+    cond_walk_t off = nested_cond_walk("(update {r: %s from: nvU by: k})", "nvT", "(+ v nvN)", 8, false);
+    TEST_ASSERT_FMT(off.names == 6560, "%llu names met without notes", (unsigned long long)off.names);
+    TEST_ASSERT_FMT(on.names <= 4 * 8 && on.visits * 16 < off.visits && on.notes > 0,
+                    "%llu names, %llu visits, %llu notes with notes; %llu visits without",
+                    (unsigned long long)on.names, (unsigned long long)on.visits, (unsigned long long)on.notes,
+                    (unsigned long long)off.visits);
+    TEST_ASSERT_TRUE(cond_walk_same(&on, &off));
+    TEST_ASSERT_STR_EQ(ray_str_ptr(on.r), "(length \"expr eval: binary op operand lengths must match, got 2 and 3\" 0Nl)");
+    cond_walk_free(&on); cond_walk_free(&off);
+    /* no note kept (no room for them): the walk as without notes */
+    ray_key_pure_notes_fail_for_test = true;
+    on = nested_cond_walk("(update {r: %s from: nvU by: k})", "nvT", "(+ v nvN)", 8, true);
+    ray_key_pure_notes_fail_for_test = false;
+    TEST_ASSERT_FMT(on.names == 6560 && on.notes == 0, "%llu names, %llu notes kept", (unsigned long long)on.names,
+                    (unsigned long long)on.notes);
+    TEST_ASSERT_STR_EQ(ray_str_ptr(on.r), "(length \"expr eval: binary op operand lengths must match, got 2 and 3\" 0Nl)");
+    cond_walk_free(&on);
+    /* from 2 to 10 levels, both helpers, the same answers as the walk
+     * without notes.  A text with fewer than 16 calls written in place
+     * (FORM_READS: nvT to 5 levels, nvG to 3) takes no note and is walked
+     * as before; from there a level adds four names.  Over nvU3 the
+     * group's three rows match nvN: the update reaches the walk from 10
+     * levels */
+    static const char* const hs[] = { "nvT", "nvG" };
+    for (int h = 0; h < 2; h++) {
+        int from = h ? 4 : 6;
+        for (int l = 2; l <= 10; l++) {
+            on = nested_cond_walk("(update {r: %s from: nvU by: k})", hs[h], "(+ v nvN)", l, true);
+            off = nested_cond_walk("(update {r: %s from: nvU by: k})", hs[h], "(+ v nvN)", l, false);
+            TEST_ASSERT_FMT(cond_walk_same(&on, &off), "%s at %d levels: %s, without notes %s", hs[h], l,
+                            on.r ? ray_str_ptr(on.r) : "?", off.r ? ray_str_ptr(off.r) : "?");
+            if (l < from)
+                TEST_ASSERT_FMT(on.notes == 0 && on.visits == off.visits && on.names == off.names,
+                                "%s at %d levels: %llu notes, %llu visits, %llu without notes", hs[h], l,
+                                (unsigned long long)on.notes, (unsigned long long)on.visits, (unsigned long long)off.visits);
+            else
+                TEST_ASSERT_FMT(on.notes > 0 && on.names <= 4 * (uint64_t)l && on.visits < 1024,
+                                "%s: %llu names, %llu visits, %llu notes at %d levels", hs[h], (unsigned long long)on.names,
+                                (unsigned long long)on.visits, (unsigned long long)on.notes, l);
+            cond_walk_free(&on); cond_walk_free(&off);
+        }
+        for (int l = 10; h == 1 && l <= 11; l++) {
+            on = nested_cond_walk("(update {r: %s from: nvU3 by: k})", hs[h], "(+ v nvN)", l, true);
+            off = nested_cond_walk("(update {r: %s from: nvU3 by: k})", hs[h], "(+ v nvN)", l, false);
+            TEST_ASSERT_FMT(cond_walk_same(&on, &off) && on.r && ray_str_ptr(on.r)[0] == '[',
+                            "%s at %d levels over matching rows: %s, without notes %s", hs[h], l,
+                            on.r ? ray_str_ptr(on.r) : "?", off.r ? ray_str_ptr(off.r) : "?");
+            TEST_ASSERT_FMT(off.names >= 59048 && on.names <= 4 * (uint64_t)l, "%s at %d levels: %llu names, %llu without notes",
+                            hs[h], l, (unsigned long long)on.names, (unsigned long long)off.names);
+            cond_walk_free(&on); cond_walk_free(&off);
+        }
+    }
+    /* What a note may not cover.  A plain form 15 deep is pure read from
+     * depth 0, but not two levels further down, where its leaves pass the
+     * walk's bound of 16: met again there, it is walked again.  Nor is a
+     * form met after a `let` bound a name: (+ v 1) after
+     * (let + (fn [a b] (println a))) calls println.  Nor are forms holding
+     * try, a vector literal or an effect noted; each answer is that of the
+     * walk without notes. */
+    char deep[256];
+    int n = 0;
+    for (int i = 0; i < 14; i++) n += snprintf(deep + n, sizeof deep - (size_t)n, "(+ ");
+    n += snprintf(deep + n, sizeof deep - (size_t)n, "v");
+    for (int i = 0; i < 14; i++) n += snprintf(deep + n, sizeof deep - (size_t)n, " 1)");
+    ray_t* d = ray_parse(deep);
+    ray_t* s = ray_parse("(+ v 1)");
+    ray_t* plus = ray_parse("+");
+    ray_t* dosym = ray_parse("do");
+    ray_t* let = ray_parse("(let + (fn [a b] (println a)))");
+    TEST_ASSERT_TRUE(d && !RAY_IS_ERR(d) && s && !RAY_IS_ERR(s) && plus && plus->type == -RAY_SYM &&
+                     dosym && dosym->type == -RAY_SYM && let && !RAY_IS_ERR(let));
+    ray_t* one = ray_i64(1);
+    ray_t* d1 = ray_list_append_take(ray_list_append_take(ray_list_append_take(ray_list_new(3), plus), d), one);
+    ray_t* d2 = ray_list_append_take(ray_list_append_take(ray_list_append_take(ray_list_new(3), plus), d1), one);
+    ray_t* d3 = ray_list_append_take(ray_list_append_take(ray_list_append_take(ray_list_new(3), plus), d2), one);
+    ray_t* bound = ray_list_new(4);
+    ray_t* parts[] = { dosym, s, let, s };
+    for (int i = 0; i < 4; i++) bound = ray_list_append_take(bound, parts[i]);
+    ray_t* trys = ray_parse("(+ (try (+ v 1) 0) (try (+ v 1) 0))");
+    ray_t* lits = ray_parse("(+ (+ v [7 8 9]) (+ v [7 8 9]))");
+    ray_t* fx = ray_parse("(+ (+ v (println 1)) (+ v (println 1)))");
+    TEST_ASSERT_TRUE(!RAY_IS_ERR(d3) && !RAY_IS_ERR(bound) && trys && !RAY_IS_ERR(trys) && lits && !RAY_IS_ERR(lits) &&
+                     fx && !RAY_IS_ERR(fx));
+    /* walked as an expression: d1 (d at 1, its leaves at 15), then d3 (d
+     * at 3, its leaves at 17) */
+    ray_t* es[] = { d1, d3, s, bound, trys, lits, fx };
+    bool text[] = { false, false, false, false, false, false, false };
+    bool want[] = { true, false, true, false, true, true, false };
+    bool pure[7], plain[7];
+    ray_key_pure_notes_off_for_test = true;
+    ray_key_pure_noted_for_test(es, text, 7, plain);
+    ray_key_pure_notes_off_for_test = false;
+    for (int i = 0; i < 7; i++) TEST_ASSERT_FMT(plain[i] == want[i], "expression %d without notes: %d", i, plain[i]);
+    ray_key_pure_cond_notes_for_test = 0;
+    ray_key_pure_noted_for_test(es, text, 7, pure);
+    for (int i = 0; i < 7; i++) TEST_ASSERT_FMT(pure[i] == want[i], "expression %d with notes: %d", i, pure[i]);
+    TEST_ASSERT_TRUE(ray_key_pure_cond_notes_for_test > 0);
+    /* each alone: a try is not noted, nor the form over it (only the plain
+     * (+ v 1) in each body is), nor a form over a literal vector or an
+     * effect */
+    static const uint64_t want_notes[] = { 2, 0, 0 };
+    for (int i = 4; i < 7; i++) {
+        ray_key_pure_cond_notes_for_test = 0;
+        ray_key_pure_noted_for_test(&es[i], &text[i], 1, &pure[i]);
+        TEST_ASSERT_FMT(pure[i] == want[i] && ray_key_pure_cond_notes_for_test == want_notes[i - 4],
+                        "expression %d: %d, %llu notes", i, pure[i], (unsigned long long)ray_key_pure_cond_notes_for_test);
+    }
+    ray_release(d3); ray_release(bound); ray_release(trys); ray_release(lits); ray_release(fx);
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
+/* An effect only in an arm of such an `if` (rw_arm_fx, #2858): the update
+ * judges the condition in the same noted walk (update_cond_whole) and reads
+ * it whole, the arm run once, when a row takes it, never when none does;
+ * row by row it ran once per row.  The notes change no answer and no count
+ * of runs, and the same `if` without the effect still takes them.  At 8
+ * levels nvG gives [1280 1792 2304] over (+ v nvN). */
+static test_result_t test_compile_nested_helper_cond_walk_arm_fx(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU3 (table [v w k] (list [1 2 3] [10 20 30] [0 0 0])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
+    static const char* const qs[] = {
+        "(update {r: (if (> (reverse %s) 1500) (do (set nvC (+ nvC 1)) 1) 0) from: nvU3 by: k})",
+        "(update {r: (if (> (reverse %s) 9999) (do (set nvC (+ nvC 1)) 1) 0) from: nvU3 by: k})",
+        "(update {r: (if (> (reverse %s) 1500) 1 0) from: nvU3 by: k})",
+    };
+    static const char* const want[] = { "[1 1 0]", "[0 0 0]", "[1 1 0]" };
+    static const int64_t runs[] = { 1, 0, 0 };
+    for (int i = 0; i < 3; i++) {
+        EVAL_OK("(set nvC 0)");
+        cond_walk_t on = nested_cond_walk(qs[i], "nvG", "(+ v nvN)", 8, true);
+        ray_t* c_on = ray_eval_str("nvC");
+        EVAL_OK("(set nvC 0)");
+        cond_walk_t off = nested_cond_walk(qs[i], "nvG", "(+ v nvN)", 8, false);
+        ray_t* c_off = ray_eval_str("nvC");
+        TEST_ASSERT_FMT(on.r && !strcmp(ray_str_ptr(on.r), want[i]) && cond_walk_same(&on, &off),
+                        "query %d: %s, without notes %s", i, on.r ? ray_str_ptr(on.r) : "?", off.r ? ray_str_ptr(off.r) : "?");
+        TEST_ASSERT_FMT(c_on && c_on->type == -RAY_I64 && c_on->i64 == runs[i] && c_off && c_off->type == -RAY_I64 &&
+                        c_off->i64 == runs[i], "query %d: the arm ran %lld, %lld times", i,
+                        c_on ? (long long)c_on->i64 : -1LL, c_off ? (long long)c_off->i64 : -1LL);
+        TEST_ASSERT_FMT(on.visits > 0 && on.visits <= off.visits && (i < 2 || (on.notes > 0 && on.visits * 4 < off.visits)),
+                        "query %d: %llu visits, %llu notes with notes; %llu visits without", i,
+                        (unsigned long long)on.visits, (unsigned long long)on.notes, (unsigned long long)off.visits);
+        if (c_on) ray_release(c_on);
+        if (c_off) ray_release(c_off);
+        cond_walk_free(&on); cond_walk_free(&off);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
+/* The same walk with each allocation of the query failed in turn: the
+ * answer is the length error or oom, never another, and the notes are
+ * dropped on every path (the sanitizer build sees a leak). */
+static test_result_t test_compile_nested_helper_cond_walk_oom(void) {
+#ifdef DEBUG
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    EVAL_OK("(set nvN [4 5 6])");
+    EVAL_OK("(set nvT (fn [x] (if (> x 1) (+ x 1) x)))");
+    const char* src = "(update {r: (nvT (nvT (nvT (nvT (nvT (nvT (+ v nvN))))))) from: nvU by: k})";
+    const char* msg = "expr eval: binary op operand lengths must match, got 2 and 3";
+    ray_mem_trace_t tr;
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_key_pure_cond_notes_for_test = 0;
+    ray_t* r = ray_eval_str(src);
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "length") && !strcmp(ray_err_msg(r), msg));
+    ray_error_free(r);
+    TEST_ASSERT_TRUE(ray_key_pure_cond_notes_for_test > 32);   /* the notes grew their table */
+    int64_t failed = 0;
+    for (int64_t nth = 1; nth <= (int64_t)tr.alloc_count + 4; nth++) {
+        ray_alloc_fail_set_for_test(nth, 1);
+        r = ray_eval_str(src);
+        ray_alloc_fail_set_for_test(0, 0);
+        TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "allocation %lld: no error", (long long)nth);
+        const char* code = ray_err_code(r);
+        if (!strcmp(code, "oom")) failed++;
+        /* the length error, its message too unless its own allocation failed */
+        else TEST_ASSERT_FMT(!strcmp(code, "length") && (!ray_err_msg(r) || !strcmp(ray_err_msg(r), msg)), "allocation %lld: %s %s",
+                             (long long)nth, code, ray_err_msg(r) ? ray_err_msg(r) : "");
+        ray_error_free(r);
+        ray_error_clear();
+    }
+    TEST_ASSERT_TRUE(failed > 0);
+    r = ray_eval_str(src);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "length") && !strcmp(ray_err_msg(r), msg));
+    ray_error_free(r);
+    PASS();
+#else
+    SKIP("requires the allocation test seam (DEBUG)");
+#endif
+}
+
+/* ════════════════════════════════════════════════════════════════════
  * 29b. the scan for a window that may bind a name (#2081) holds the guard
  *     too: it walks the body before any of it compiles, through the forms
  *     in tail position and then into each, so on a 128 KB thread the
@@ -1619,7 +2149,14 @@ static test_result_t test_compile_window_scan_small_stack(void) {
               "(enlist (concat (take (parse \"(if false 0)\") 2) (list deepS (parse \"x\")))))))");
     pthread_attr_t attr; pthread_t worker; int64_t got = -2;
     TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
-    int rc = pthread_attr_setstacksize(&attr, 128 * 1024);
+#if defined(RAY_OS_LINUX) && defined(RAY_STACK_SANITIZED)
+    /* Linux thread-local storage and sanitizer frames leave too little
+     * of 128 KiB for evaluation. At 256 KiB the scan still hits the guard. */
+    const size_t stack_kb = 256;
+#else
+    const size_t stack_kb = 128;
+#endif
+    int rc = pthread_attr_setstacksize(&attr, stack_kb * 1024);
     if (!rc) rc = pthread_create(&worker, &attr, scan_small_stack_worker, &got);
     pthread_attr_destroy(&attr);
     TEST_ASSERT_EQ_I(rc, 0);
@@ -2243,6 +2780,13 @@ const test_entry_t compile_entries[] = {
     { "compile/plan_depth_small_stack", test_compile_plan_depth_small_stack, compile_setup, compile_teardown },
     { "compile/nest_walks_small_stack", test_compile_nest_walks_small_stack, compile_setup, compile_teardown },
     { "compile/plan_depth_helpers", test_compile_plan_depth_helpers, compile_setup, compile_teardown },
+    { "compile/nested_helper_vector_plan_linear", test_compile_nested_helper_vector_plan_linear, compile_setup, compile_teardown },
+    { "compile/nested_helper_group_eval_linear", test_compile_nested_helper_group_eval_linear, compile_setup, compile_teardown },
+    { "compile/nested_helper_where_walk_linear", test_compile_nested_helper_where_walk_linear, compile_setup, compile_teardown },
+    { "compile/nested_helper_mixed_vector_linear", test_compile_nested_helper_mixed_vector_linear, compile_setup, compile_teardown },
+    { "compile/nested_helper_cond_walk_noted", test_compile_nested_helper_cond_walk_noted, compile_setup, compile_teardown },
+    { "compile/nested_helper_cond_walk_arm_fx", test_compile_nested_helper_cond_walk_arm_fx, compile_setup, compile_teardown },
+    { "compile/nested_helper_cond_walk_oom", test_compile_nested_helper_cond_walk_oom, compile_setup, compile_teardown },
     { "compile/window_scan_small_stack", test_compile_window_scan_small_stack, compile_setup, compile_teardown },
     { "compile/window_spill_alloc_fail", test_compile_window_spill_alloc_fail, compile_setup, compile_teardown },
     { "compile/rebind_other_thread", test_compile_rebind_other_thread, compile_setup, compile_teardown },

@@ -350,6 +350,10 @@ void ray_stack_unkeep(size_t was);
 /* Are `bytes` left to the end of the stack, the reserve included?  For a
  * function whose own tables are on the stack. */
 bool ray_stack_has(size_t bytes);
+/* The bytes left above the reserve (and what ray_stack_keep keeps) here:
+ * what a recursion checking ray_stack_short may still take.  0 when the
+ * stack is short already, SIZE_MAX when the platform gives no bound. */
+size_t ray_stack_left(void);
 /* Is the reserve itself 384 KB or more, as on an 8 MB stack?  It then holds
  * what the engine's functions and the bounded walks take. */
 extern RAY_TLS bool ray_stack_ample_tl;        /* false until the floor is read */

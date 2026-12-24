@@ -404,12 +404,11 @@ bool ray_env_query_scope_above(int32_t depth) {
 int32_t ray_env_global_count(void) { return g_env.count; }
 
 /* Reverse-map a builtin function object to the symbol it is bound under in the
- * global environment.  Builtins inline only the first 13 bytes of their name
- * (see fn_set_name / ray_fn_name), so serialization — which must round-trip the
- * full name — cannot read it off the object.  Every builtin, dotted reserved
- * names included, is also bound flat in g_env (see reg_bind's ray_env_bind_flat
- * call), so a pointer scan recovers the full name.  Returns the sym_id, or -1
- * if `fn` is not a registered global builtin. */
+ * global environment: the first global holding it.  Every builtin, dotted
+ * reserved names included, is also bound flat in g_env (see reg_bind's
+ * ray_env_bind_flat call), so a pointer scan finds a full name.  Returns the
+ * sym_id, or -1 if no global holds `fn`.  Serialization does not use it: the
+ * first global holding a builtin may be a user's alias (#3043). */
 int64_t ray_env_builtin_sym(const ray_t* fn) {
     if (!fn) return -1;
     for (int32_t i = 0; i < g_env.count; i++)
@@ -421,6 +420,108 @@ int64_t ray_env_builtin_own_sym(const ray_t* fn) {
     if (!fn || (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY))
         return -1;
     return ray_fn_own_sym(fn);
+}
+
+/* ---- Registered builtins (#3043) ----
+ *
+ * Each builtin registration bound under its own registered name, by that
+ * name's symbol id, holding a reference: the object a serialized builtin
+ * names, whatever any global of that name holds now.  Registration binds
+ * every builtin through env_bind_global_impl with the user flag clear,
+ * which records it here the first time a name is bound to the object
+ * whose own name it is (ray_fn_own_sym); a later binding of the name never
+ * replaces it, so a user's (set max min) changes what the text `max`
+ * means but not which function a serialized `max` is.  Written while the
+ * builtins are registered, read-only afterwards; emptied by
+ * ray_env_destroy, as the symbol ids it is indexed by end there too. */
+static ray_t** g_env_reg;
+static int64_t g_env_reg_cap;
+
+#ifdef DEBUG
+static int g_env_reg_fail_test;
+void ray_env_reg_fail_for_test(bool on) { g_env_reg_fail_test = on; }
+#endif
+
+/* Records a builtin registration; RAY_ERR_OOM when the registry cannot
+ * grow to hold it, before anything is bound, so builtin registration's
+ * reg_check stops the runtime instead of leaving a builtin out: an
+ * unrecorded builtin would go out under the first global holding it,
+ * which is the bug this registry fixes. */
+static ray_err_t env_reg_note(int64_t sym_id, ray_t* val) {
+    if (!val || (val->type != RAY_UNARY && val->type != RAY_BINARY && val->type != RAY_VARY))
+        return RAY_OK;
+    if (sym_id < 0 || sym_id > INT32_MAX || ray_fn_own_sym(val) != sym_id) return RAY_OK;
+    if (sym_id >= g_env_reg_cap) {
+#ifdef DEBUG
+        if (g_env_reg_fail_test) return RAY_ERR_OOM;
+#endif
+        int64_t cap = g_env_reg_cap ? g_env_reg_cap : 1024;
+        while (cap <= sym_id) cap *= 2;
+        ray_t** grown = (ray_t**)ray_sys_realloc(g_env_reg, (size_t)cap * sizeof(ray_t*));
+        if (!grown) return RAY_ERR_OOM;
+        memset(grown + g_env_reg_cap, 0, (size_t)(cap - g_env_reg_cap) * sizeof(ray_t*));
+        g_env_reg = grown;
+        g_env_reg_cap = cap;
+    }
+    if (g_env_reg[sym_id]) return RAY_OK;
+    ray_retain(val);
+    g_env_reg[sym_id] = val;
+    return RAY_OK;
+}
+
+/* A name a receiver can read back: the wire carries a NUL-terminated
+ * name, so a stored symbol with an embedded NUL byte would arrive cut
+ * short (ray_sym_intern_stored admits such legacy names). */
+static bool env_sym_wire_ok(int64_t sym_id) {
+    ray_t* s = ray_sym_str(sym_id);
+    if (!s || RAY_IS_ERR(s)) return false;
+    const char* p = ray_str_ptr(s);
+    size_t n = ray_str_len(s);
+    return p && memchr(p, 0, n) == NULL;
+}
+
+static void env_reg_reset(void) {
+    for (int64_t i = 0; i < g_env_reg_cap; i++)
+        if (g_env_reg[i]) ray_release(g_env_reg[i]);
+    ray_sys_free(g_env_reg);
+    g_env_reg = NULL;
+    g_env_reg_cap = 0;
+}
+
+ray_t* ray_env_registered_builtin(int64_t sym_id) {
+    return sym_id >= 0 && sym_id < g_env_reg_cap ? g_env_reg[sym_id] : NULL;
+}
+
+int64_t ray_env_fn_wire_sym(ray_t* fn) {
+    if (!fn || (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY))
+        return -1;
+    /* A builtin, or a copy the core made of one (the same function): its
+     * registered name. */
+    int64_t own = ray_fn_own_sym(fn);
+    ray_t* reg = ray_env_registered_builtin(own);
+    if (reg && (reg == fn || (reg->type == fn->type && reg->i64 == fn->i64)))
+        return own;
+    /* An object the core made for its own use, labelled as a builtin whose
+     * function it does not have: no name, not even a global alias holding
+     * it, as it would arrive as whatever the receiver binds there. */
+    if (reg) return -1;
+    /* Anything else (an embedder's native, which has no own name, or a core
+     * object of a name no builtin has) goes by a global holding it whose
+     * name is no builtin's: the receiver resolves such a name among its own
+     * globals, and a builtin's name would resolve to the builtin. */
+    for (int32_t i = 0; i < g_env.count; i++)
+        if (g_env.vals[i] == fn && !ray_env_registered_builtin(g_env.keys[i]) &&
+            env_sym_wire_ok(g_env.keys[i]))
+            return g_env.keys[i];
+    /* or by the name it carries, when that reaches it (a native bound at a
+     * dotted path such as `ns.g`, which no flat global holds).  Globals
+     * only, as the receiver resolves it: a local binding is not on the
+     * wire, and a local shadowing the name does not stand for it. */
+    const char* label = ray_fn_name(fn);
+    const char* end = memchr(label, 0, RAY_FN_NAME_INLINE);
+    int64_t sym = ray_sym_find(label, end ? (size_t)(end - label) : RAY_FN_NAME_INLINE);
+    if (sym >= 0 && !ray_env_registered_builtin(sym) && ray_env_global_path(sym) == fn) return sym;
+    return -1;
 }
 
 static ray_t* fn_core_own(ray_t* obj, const char* name) {
@@ -992,6 +1093,7 @@ void ray_env_destroy(void) {
     env_member_reset();
     memset(&g_env, 0, sizeof(g_env));
     env_use_inline();
+    env_reg_reset();
     for (int32_t i = 0; i < g_query_only_n; i++) ray_release(g_query_only[i].fn);
     memset(g_query_only, 0, sizeof(g_query_only));
     g_query_only_n = 0;
@@ -1065,7 +1167,7 @@ static inline ray_t* env_global_lookup(int64_t sym_id) {
  * is made by compiled code, whose own names are slots, so an `eval`
  * window on the stack belongs to a caller; the tree walker gets there
  * once it passes a lambda call's frame (`lexical`). */
-static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
+static ray_t* env_lookup_flat_from(int64_t sym_id, uint8_t* rows, bool in_callee, int32_t skip) {
     /* FFI/embedding callers reach this on threads that never bound a VM
      * (cf. ray_env_get_local, already guarded). Such a thread has no
      * local scopes; global bindings must still resolve. */
@@ -1074,7 +1176,7 @@ static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee
          * that query's frame belongs to an outer context and is plain data
          * for the inner one. */
         bool outer = false;
-        for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
+        for (int32_t d = __VM->scope_depth - 1 - skip; d >= __VM->scope_base; d--) {
             ray_scope_frame_t* f = &__VM->scope_stack[d];
             if (f->lexical) in_callee = true;
             if (f->eval_window && in_callee) continue;
@@ -1097,7 +1199,13 @@ static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee
     return env_global_lookup(sym_id);
 }
 
+static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
+    return env_lookup_flat_from(sym_id, rows, in_callee, 0);
+}
 
+ray_t* ray_env_get_before_query(int64_t sym_id) {
+    return env_lookup_flat_from(sym_id, NULL, false, 1);
+}
 
 ray_t* ray_env_get_local(int64_t sym_id) {
     if (!__VM) return NULL;
@@ -1705,6 +1813,10 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
          * the old one's release may end the new one, when the binding holds
          * the only reference to it (the same value bound again) or to a value
          * that holds it.  The same value is a no-op. */
+        if (!is_user && env_reg_note(sym_id, val) != RAY_OK) {
+            env_unlock();
+            return RAY_ERR_OOM;
+        }
         ray_t* old = g_env.vals[i];
         if (old != val) {
             bool form = env_member_move(sym_id, old, val);
@@ -1731,6 +1843,10 @@ static ray_err_t env_bind_global_impl(int64_t sym_id, ray_t* val, int is_user) {
         return RAY_OK;
     }
     if (g_env.count >= g_env.cap && env_grow() != RAY_OK) {
+        env_unlock();
+        return RAY_ERR_OOM;
+    }
+    if (!is_user && env_reg_note(sym_id, val) != RAY_OK) {
         env_unlock();
         return RAY_ERR_OOM;
     }

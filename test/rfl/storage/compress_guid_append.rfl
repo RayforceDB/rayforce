@@ -1,0 +1,74 @@
+;; @requires: posix  (fixtures built and removed through .sys.exec)
+;; A compressed (generation 2) splayed GUID column appended to with
+;; .db.splayed.append and remounted reads back every value and every null
+;; in place, across the 1024-row vector boundaries (#2207).  The writer
+;; stores each 1024-row GUID vector as CONST (all values equal, or all
+;; null) or RAW; this pins the round trip of both, with nulls on either
+;; side of the append boundary, before any other GUID encoding is added.
+;; Values are compared after the remount, never file sizes or host bytes.
+(.sys.exec "rm -rf /tmp/rf_guid_append") -- 0
+(set A "/tmp/rf_guid_append/t")
+
+;; Deterministic GUIDs: K and B repeated, U the distinct ones.
+(set N (as 'GUID 0N))
+(set K (as 'GUID "0000000a-1111-2222-3333-444455556666"))
+(set B (as 'GUID "fedcba98-7654-3210-0123-456789abcdef"))
+(set U (as 'GUID (map (fn [j] (format "%-0000-0000-0000-00000000c0de" (+ 10000000 j))) (til 4096))))
+(set mixed (fn [lo n] (map (fn [j] (if (== 0 (% j 7)) N (at U j))) (+ lo (til n)))))
+
+;; Saved: rows 0..1023 all K (CONST); rows 1024..1499 distinct with nulls,
+;; the last saved row (1499) null.
+(set g1 (concat (take K 1024) (concat (as 'GUID (mixed 1024 475)) N)))
+;; Appended: rows 1500..2047 complete vector 1 (the first appended row null,
+;; RAW), 2048..3071 all null (CONST), 3072..4095 all B (CONST), then a tail
+;; 4096..4101 of K and nulls (RAW).
+(set g2 (concat N (concat (as 'GUID (mixed 1501 547)) (concat (take N 1024) (concat (take B 1024) (concat K (concat N (concat K (concat N (concat K N))))))))))
+(count g1) -- 1500
+(count g2) -- 2602
+(set t1 (table [i g] (list (til 1500) g1)))
+(set t2 (table [i g] (list (+ 1500 (til 2602)) g2)))
+(set want (concat g1 g2))
+(set nulls (where (nil? want)))
+
+;; the fixture holds nulls on both sides of the append and of each boundary
+(at (nil? want) [1023 1024 1499 1500 2047 2048 3071 3072 4095 4096]) -- [false false true true false true true false false false]
+
+(.db.splayed.set A t1 {compress: true})
+(.db.splayed.append A t2) -- t2
+(set R (.db.splayed.get A))
+(at (.idx.info R 'g) 'gen) -- 2
+;; both existing encodings are exercised: vectors 0, 2, 3 CONST; 1, 4 RAW
+(at (.idx.info R 'g) 'enc) -- {raw:2 const:3}
+
+;; Exact values and validity after the remount.
+(count R) -- 4102
+(identical (get R 'g) want) -- true
+(get R 'i) -- (til 4102)
+(where (nil? (get R 'g))) -- nulls
+(at (get R 'g) [0 1023 3072 4095 4096 4097 4098]) -- (concat (take K 2) (concat (take B 2) (concat K (concat N K))))
+(at (get R 'g) [1024 1025 1500 1501 2047]) -- (concat (at U [1024 1025]) (concat N (at U [1501 2047])))
+(as 'STR (at (get R 'g) [0 3072 1025])) -- (list "0000000a-1111-2222-3333-444455556666" "fedcba98-7654-3210-0123-456789abcdef" "10001025-0000-0000-0000-00000000c0de")
+(count (select {from: R where: (== g K)})) -- 1027
+(count (select {from: R where: (== g B)})) -- 1024
+(count (select {from: R where: (nil? g)})) -- (count nulls)
+
+;; Wrong-order controls: the comparisons above tell order and nulls apart.
+(identical (get R 'g) (concat g2 g1)) -- false
+(identical (get R 'g) (concat (take g1 1499) (concat (at U 1499) g2))) -- false
+(identical (where (nil? (get R 'g))) (where (nil? (concat g2 g1)))) -- false
+
+;; Released and remounted again, then appended a second time across the
+;; next boundary (4095/4096 is RAW; 4102 rows grow to 5126): still exact.
+(set R 0)
+(set t3 (table [i g] (list (+ 4102 (til 1024)) (concat (take B 1018) (take N 6)))))
+(.db.splayed.append A t3) -- t3
+(set R (.db.splayed.get A))
+(identical (get R 'g) (concat want (get t3 'g))) -- true
+(where (nil? (get R 'g))) -- (concat nulls (+ 5120 (til 6)))
+;; vector 4 (6 rows of K and nulls, then 1018 of B) holds three distinct
+;; values: it is GUID_DICT (#2207, test/rfl/storage/compress_guid_v2.rfl)
+(at (.idx.info R 'g) 'enc) -- {raw:1 const:4 guid_dict:1}
+(identical (get R 'g) (concat (get t3 'g) want)) -- false
+(set R 0)
+
+(.sys.exec "rm -rf /tmp/rf_guid_append") -- 0

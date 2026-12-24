@@ -116,7 +116,12 @@ enum {
     OP_LOADSELF,      /* push the running lambda (bare `self` as a value) */
     OP_MKCLOSURE,     /* pop slots (I64), names (SYM), template (LAMBDA):
                        * push a closure sharing the template's bytecode,
-                       * capturing the current frame's named slots */
+                       * capturing the current frame's named slots.  The
+                       * template may be a LIST [template, every name,
+                       * every slot, heads, the template binding every
+                       * name, made on first use]: when a head holds eval or
+                       * resolve, every local is captured (#2785; heads
+                       * as RAY_CLO_HEAD_* describes) */
     OP_LOADENVG,      /* push local slot (1 byte) or, when the slot is still
                        * empty (a `let` that has not run), the global named
                        * by cpool[2-byte index], as the tree walker would */
@@ -240,6 +245,11 @@ enum { PATHGETB_MAX = 16 };
 #define LAMBDA_SLOT_TRUSTED   10
 
 #define RAY_FN_COMPILED  0x40   /* lambda has been compiled to bytecode */
+/* A closure that keeps every local it could see where it was made, not only
+ * those its body names: a name its body calls held eval or resolve then
+ * (#2785).  Its compiled body binds every capture, as a body that calls
+ * eval by its own name does. */
+#define RAY_FN_CAPALL    0x01
 
 #define LAMBDA_PARAMS(lam)    (((ray_t**)ray_data(lam))[0])
 #define LAMBDA_BODY(lam)      (((ray_t**)ray_data(lam))[1])   /* not-a-table */
@@ -345,6 +355,16 @@ bool ray_compile_definition(ray_t* lambda, ray_t** deps);
  * mentions; all of them under eval/resolve), as a SYM vector or NULL. */
 ray_t* ray_closure_capture_names(ray_t* lambda);
 ray_t* ray_closure_mentioned_syms(ray_t* body, bool* dynamic, int64_t* weight);
+ray_t* ray_closure_mentioned_heads(ray_t* body, bool* dynamic, int64_t* weight, ray_t** heads);
+/* A closure's call heads (#2785) are kept as I64 tables [g_builtin_epoch,
+ * count, (slot or -1, name, flags)...]: flags mark a dotted name, and a
+ * plain name whose global was a builtin other than eval or resolve
+ * (ray_closure_head_stable) when the table was made, which need not be
+ * looked at again while the epoch stands; count is how many heads are not
+ * so marked alone. */
+#define RAY_CLO_HEAD_DOTTED 1
+#define RAY_CLO_HEAD_STABLE 2
+bool   ray_closure_head_stable(int64_t sym);
 ray_t* ray_closure_names_from(ray_t* closure, ray_t* mentioned, bool dynamic);
 /* The closure dict shape the compiled capture binding assumes: NULL, or SYM
  * keys with a LIST of values of the same length. */
@@ -387,12 +407,40 @@ int  ray_eval_depth(void);
  * what is left of it. */
 void ray_eval_refuse(bool on);
 
+/* One evaluation of a text whose forms are shared (#2729): a helper written
+ * in place holds its argument at every read of its parameter, one form, so
+ * nested helpers evaluated it once per read, at every level.  Between
+ * ray_eval_share_begin and ray_eval_share_end the forms given to
+ * ray_eval_share_form are evaluated once each: a second read answers the
+ * value, and the row provenance, of the first.  The caller gives only forms
+ * whose value hangs on nothing that may change under the evaluation (no
+ * effect is in the text it evaluates, and no name is bound again in it).
+ * A form is answered from the first read only at the scope depth of the
+ * begin, and only while no profiler counts calls; an error and a lazy value
+ * are not kept.  The values are released at the end. */
+typedef struct ray_eval_share_s ray_eval_share_t;
+ray_eval_share_t* ray_eval_share_begin(void);
+/* True when the form was not given before (and is now kept). */
+bool ray_eval_share_form(ray_eval_share_t* s, ray_t* form);
+void ray_eval_share_end(ray_eval_share_t* s);
+#ifdef DEBUG
+/* Test seam: the lists ray_eval evaluated on this thread since the test
+ * last set it to 0; a form a share answers is not counted (#2729). */
+extern _Thread_local uint64_t ray_eval_lists_for_test;
+#endif
+
 /* Return the current eval context's nfo (source location) object, or NULL. */
 /* A top-level request has ended and released its parsed text: sweep the
  * closure templates its literals made (a no-op inside an evaluation, or
  * when the request made none).  Every entry point that parses and
  * evaluates text, or evaluates a received object, calls it. */
 void   ray_eval_request_end(void);
+/* The top-level forms of a script file: `list`, when it is the `do` the
+ * parser wraps them in, has the decode cache trimmed between its forms as
+ * a REPL line has after each (ray_enccol_cache_trim_form); NULL clears it.
+ * A file is otherwise one statement, so the kept decodes and the text
+ * keys' budget (ray_enccol_take_text_keys) would span all of it. */
+void   ray_eval_statement_forms(ray_t* list);
 /* End a request's --query-mem scope (ray_query_mem_begin).  When the request
  * crossed the limit, the interrupt that stopped it is cleared and its result,
  * whatever it is, is released and a limit error returned; else `result`. */

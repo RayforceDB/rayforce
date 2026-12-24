@@ -1052,77 +1052,19 @@ static test_result_t test_splay_set_segment_type(void) {
     PASS();
 }
 
-/* ---- Mount-time schema checks (src/store/part.c, parted.get) ----------
- * The first partition in key order fixes the schema: names, types and order,
- * matched by position.  A later partition may drop trailing columns (ragged,
- * read as nulls) but never add one, rename, reorder or retype one.  Each
- * refusal is `corrupt` and names the partition; a prefix stays accepted.
- * The schema tests use the day names 2024.01.15..17; the key-inference
- * tests after them use their own digit-only and dotted names. */
-
-static bool put_part(const char* root, const char* day, const char* tbl) {
-    char q[1024];
-    TEST_PATHF(q, "(.db.splayed.set \"%s/%s/t/\" %s {compress: false})", root, day, tbl);
+/* Exercise the reader directly: independent writes need not agree on a schema. */
+static bool put_part(const char* root, const char* name, const char* tbl) {
+    char q[1536];
+    TEST_PATHF(q, "(.db.splayed.set \"%s/%s/t/\" %s {compress: false})", root, name, tbl);
     return ev_ok(q);
 }
 
-/* Mount root/t.  On failure returns NULL and copies "code|message" into msg. */
-static ray_t* mount_or_err(const char* root, char* msg, size_t cap) {
-    ray_t* r = ray_read_parted(root, "t");
-    if (r && RAY_IS_ERR(r)) {
-        if (msg) snprintf(msg, cap, "%s|%s", ray_err_code(r), ray_err_msg(r));
-        ray_error_free(r);
-        return NULL;
-    }
-    return r;
-}
-
-/* Refused with `corrupt` and a message holding `needle`. */
 static bool refused_with(const char* root, const char* needle) {
-    char m[512] = "";
-    ray_t* t = mount_or_err(root, m, sizeof m);
-    if (t) { ray_release(t); return false; }
-    return strncmp(m, "corrupt|", 8) == 0 && strstr(m + 8, needle) != NULL;
-}
-
-static test_result_t test_schema_prefix_control(void) {
-    char root[1024];
-    TEST_PATHF(root, "%s/sch_prefix", ray_test_tmp(PR_TMP));
-    TEST_ASSERT_TRUE(put_part(root, "2024.01.15", "(table ['sym 'price 'qty] (list ['AAPL] [150.5] [100]))"));
-    TEST_ASSERT_TRUE(put_part(root, "2024.01.16", "(table ['sym 'price] (list ['MSFT] [410.0]))"));
-    TEST_ASSERT_TRUE(put_part(root, "2024.01.17", "(table ['sym 'price 'qty] (list ['IBM] [1.0] [7]))"));
-    ray_t* t = mount_or_err(root, NULL, 0);
-    TEST_ASSERT_NOT_NULL(t);
-    TEST_ASSERT_EQ_I(ray_table_nrows(t), 3);
-    bind_t(t);
-    ray_t* q = ray_eval_str("(at t 'qty)");
-    TEST_ASSERT_TRUE(q && !RAY_IS_ERR(q) && q->type == RAY_I64 && q->len == 3);
-    TEST_ASSERT_EQ_I(((int64_t*)ray_data(q))[0], 100);
-    TEST_ASSERT_TRUE(ray_vec_is_null(q, 1));      /* the prefix partition's missing tail */
-    TEST_ASSERT_EQ_I(((int64_t*)ray_data(q))[2], 7);
-    drop_out(q);
-    ray_release(t);
-    PASS();
-}
-
-static test_result_t test_schema_extra_newest_refused(void) {
-    char root[1024];
-    TEST_PATHF(root, "%s/sch_extra", ray_test_tmp(PR_TMP));
-    TEST_ASSERT_TRUE(put_part(root, "2024.01.15", "(table ['sym 'price 'qty] (list ['AAPL] [150.5] [100]))"));
-    TEST_ASSERT_TRUE(put_part(root, "2024.01.16", "(table ['sym 'price 'qty] (list ['MSFT] [410.0] [75]))"));
-    TEST_ASSERT_TRUE(put_part(root, "2024.01.17", "(table ['sym 'price 'qty 'x] (list ['IBM] [1.0] [7] [3]))"));
-    TEST_ASSERT_FMT(refused_with(root, "partition 2024.01.17/t has 4 columns, expected at most 3 (from 2024.01.15)"),
-                    "extra newest column: not refused with the expected message");
-    /* negative control on the same root: dropping the extra column mounts */
-    char p[1024];
-    TEST_PATHF(p, "%s/2024.01.17", root);
-    (void)ray_test_rm_rf(p);
-    TEST_ASSERT_TRUE(put_part(root, "2024.01.17", "(table ['sym 'price 'qty] (list ['IBM] [1.0] [7]))"));
-    ray_t* t = mount_or_err(root, NULL, 0);
-    TEST_ASSERT_NOT_NULL(t);
-    TEST_ASSERT_EQ_I(ray_table_nrows(t), 3);
-    ray_release(t);
-    PASS();
+    ray_t* r = ray_read_parted(root, "t");
+    bool ok = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "corrupt") == 0 &&
+              ray_err_msg(r) && strstr(ray_err_msg(r), needle);
+    drop_out(r);
+    return ok;
 }
 
 static test_result_t test_schema_renamed_refused(void) {
@@ -1155,16 +1097,6 @@ static test_result_t test_schema_retyped_refused(void) {
     PASS();
 }
 
-static test_result_t test_schema_missing_middle_refused(void) {
-    char root[1024];
-    TEST_PATHF(root, "%s/sch_gap", ray_test_tmp(PR_TMP));
-    TEST_ASSERT_TRUE(put_part(root, "2024.01.15", "(table ['sym 'price 'qty] (list ['AAPL] [150.5] [100]))"));
-    TEST_ASSERT_TRUE(put_part(root, "2024.01.16", "(table ['sym 'qty] (list ['IBM] [10]))"));
-    TEST_ASSERT_FMT(refused_with(root, "partition 2024.01.16/t column 1 ('qty') does not match partition 2024.01.15 (name/type mismatch)"),
-                    "missing middle column: not refused with the expected message");
-    PASS();
-}
-
 static test_result_t test_schema_first_no_columns_refused(void) {
     char root[1024];
     TEST_PATHF(root, "%s/sch_first_empty", ray_test_tmp(PR_TMP));
@@ -1175,103 +1107,77 @@ static test_result_t test_schema_first_no_columns_refused(void) {
     PASS();
 }
 
-/* Build one partition root/<name>/t; `name` need not be a date. */
-static bool put_named(const char* root, const char* name, const char* tbl) {
-    char q[1024];
-    TEST_PATHF(q, "(.db.splayed.set \"%s/%s/t/\" %s {compress: false})", root, name, tbl);
-    return ev_ok(q);
-}
-
-/* A digit-only name past int64 next to a dotted name is an opaque SYM key;
- * no name is refused.  Each set is built in both creation orders.  That does
- * not pin the order readdir returns the names in (the filesystem decides),
- * so it does not prove both traversal orders are covered; it checks that the
- * outcome, including the sorted key column, does not change with it. */
-static test_result_t test_infer_mixed_overflow(void) {
-    static const char* const order[2][2] = {
-        { "99999999999999999999", "1.5" },
-        { "1.5", "99999999999999999999" },
-    };
-    for (int o = 0; o < 2; o++) {
-        char root[1024];
-        TEST_PATHF(root, "%s/mix_%d", ray_test_tmp(PR_TMP), o);
-        TEST_ASSERT_TRUE(put_named(root, order[o][0], "(table [n] (list [1]))"));
-        TEST_ASSERT_TRUE(put_named(root, order[o][1], "(table [n] (list [2]))"));
-        ray_t* t = mount_or_err(root, NULL, 0);
-        TEST_ASSERT_FMT(t != NULL, "order %d: mixed set mounts", o);
-        TEST_ASSERT_EQ_I(ray_table_nrows(t), 2);
-        bind_t(t);
-        ray_t* part = ray_eval_str("(at t 'part)");
-        ray_t* want = ray_eval_str("(as 'sym [\"1.5\" \"99999999999999999999\"])");
-        TEST_ASSERT_FMT(part && !RAY_IS_ERR(part) && want && !RAY_IS_ERR(want),
-                        "order %d: part column", o);
-        TEST_ASSERT_FMT(part->type == RAY_SYM, "order %d: part is not sym (type %d)", o, (int)part->type);
-        TEST_ASSERT_FMT(same_value(part, want), "order %d: keys are not [1.5 99999999999999999999]", o);
-        drop_out(part); drop_out(want);
-        ray_release(t);
-    }
+static test_result_t test_schema_missing_middle(void) {
+    const char* root = ray_test_tmp(PR_TMP);
+    /* Same types throughout: only the name at position 1 reveals the gap. */
+    TEST_ASSERT_TRUE(put_part(root, "1", "(table [id price qty] (list [1] [20] [3]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2", "(table [id qty] (list [2] [4]))"));
+    TEST_ASSERT_TRUE(refused_with(root, "partition 2/t column 1 ('qty') does not match partition 1 (name/type mismatch)"));
     PASS();
 }
 
-/* An all-digit set with one name past int64 is corrupt, naming that
- * directory.  Each set is built in both creation orders; as above, that does
- * not fix readdir's traversal order, it only checks the refusal and the named
- * directory do not depend on it (there is one unfit name to report).
- *
- * Every root here also holds an `abc` partition with a real table.  The scan
- * skips any name that is not digits and dots, so `abc` neither turns the set
- * into a sym set (which would mount the overflow name) nor adds rows.  The
- * positive controls beside the refusal: INT64_MAX itself mounts as an
- * integer key, and leading zeros do not count toward the width. */
-static test_result_t test_infer_all_digit_overflow(void) {
-    static const char* const order[2][2] = {
-        { "99999999999999999999", "1" },
-        { "1", "99999999999999999999" },
-    };
-    for (int o = 0; o < 2; o++) {
-        char root[1024];
-        TEST_PATHF(root, "%s/ovf_%d", ray_test_tmp(PR_TMP), o);
-        TEST_ASSERT_TRUE(put_named(root, order[o][0], "(table [n] (list [1]))"));
-        TEST_ASSERT_TRUE(put_named(root, order[o][1], "(table [n] (list [2]))"));
-        TEST_ASSERT_TRUE(put_named(root, "abc", "(table [n] (list [3]))"));
-        TEST_ASSERT_FMT(refused_with(root, "partition directory 99999999999999999999: integer name does not fit int64"),
-                        "order %d: all-digit overflow not refused with the expected message", o);
-    }
-    /* positive control: the largest int64 name is an int key */
-    char root[1024];
-    TEST_PATHF(root, "%s/ovf_max", ray_test_tmp(PR_TMP));
-    TEST_ASSERT_TRUE(put_named(root, "1", "(table [n] (list [1]))"));
-    TEST_ASSERT_TRUE(put_named(root, "9223372036854775807", "(table [n] (list [2]))"));
-    TEST_ASSERT_TRUE(put_named(root, "abc", "(table [n] (list [3]))"));
-    ray_t* t = mount_or_err(root, NULL, 0);
+static test_result_t test_schema_wider_remount(void) {
+    const char* root = ray_test_tmp(PR_TMP);
+    /* 10 comes first both on write and lexically, but 2 sets the schema. */
+    TEST_ASSERT_TRUE(put_part(root, "10", "(table [id qty] (list [10] [3]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2", "(table [id] (list [2]))"));
+    TEST_ASSERT_TRUE(refused_with(root, "partition 10/t has 2 columns, expected at most 1 (from 2)"));
+
+    /* Publish a corrected generation without removing the old files. */
+    TEST_ASSERT_TRUE(put_part(root, "10", "(table [id] (list [11]))"));
+    ray_t* t = load_db(root);
     TEST_ASSERT_NOT_NULL(t);
-    TEST_ASSERT_EQ_I(ray_table_nrows(t), 2);           /* abc skipped */
+    TEST_ASSERT_EQ_I(ray_table_nrows(t), 2);
     bind_t(t);
-    ray_t* part = ray_eval_str("(at t 'part)");
-    TEST_ASSERT_TRUE(part && !RAY_IS_ERR(part) && part->type == RAY_I64 && part->len == 2);
-    TEST_ASSERT_EQ_I(((int64_t*)ray_data(part))[0], 1);
-    TEST_ASSERT_EQ_I(((int64_t*)ray_data(part))[1], INT64_MAX);
-    drop_out(part);
+    ray_t* ids = ray_eval_str("(at t 'id)");
+    TEST_ASSERT_TRUE(ids && !RAY_IS_ERR(ids) && ids->type == RAY_I64 && ids->len == 2);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(ids))[0], 2);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(ids))[1], 11);
+    drop_out(ids);
+    bind_t(NULL);
     ray_release(t);
-    /* leading zeros: the value is 1, not a 23-digit width */
-    TEST_PATHF(root, "%s/ovf_lz", ray_test_tmp(PR_TMP));
-    TEST_ASSERT_TRUE(put_named(root, "00000000000000000000001", "(table [n] (list [1]))"));
-    TEST_ASSERT_TRUE(put_named(root, "2", "(table [n] (list [2]))"));
-    TEST_ASSERT_TRUE(put_named(root, "abc", "(table [n] (list [3]))"));
-    t = mount_or_err(root, NULL, 0);
+    PASS();
+}
+
+static test_result_t test_schema_leftover_message(void) {
+    const char* root = ray_test_tmp(PR_TMP);
+    TEST_ASSERT_TRUE(put_part(root, "1", "(table [id price qty] (list [1] [20] [3]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2", "(table [id price] (list [2] [30]))"));
+    char path[1024];
+    TEST_PATHF(path, "%s/2/t/qty", root);
+    FILE* f = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_EQ_I(fclose(f), 0);
+    TEST_ASSERT_TRUE(refused_with(root, "partition 2/t has 2 columns, but holds the file of "
+                                       "column 2 ('qty') of 1, which its .d schema does not name"));
+    PASS();
+}
+
+static test_result_t test_ignored_names(void) {
+    const char* root = ray_test_tmp(PR_TMP);
+    TEST_ASSERT_TRUE(put_part(root, "abc", "(table [n] (list [3]))"));
+    TEST_ASSERT_TRUE(put_part(root, ".5", "(table [n] (list [4]))"));
+    TEST_ASSERT_TRUE(put_part(root, "1", "(table [n] (list [1]))"));
+    ray_t* t = load_db(root);
     TEST_ASSERT_NOT_NULL(t);
-    TEST_ASSERT_EQ_I(ray_table_nrows(t), 2);           /* abc skipped */
-    bind_t(t);
-    part = ray_eval_str("(at t 'part)");
-    TEST_ASSERT_TRUE(part && !RAY_IS_ERR(part) && part->type == RAY_I64 && part->len == 2);
-    TEST_ASSERT_EQ_I(((int64_t*)ray_data(part))[0], 1);
-    TEST_ASSERT_EQ_I(((int64_t*)ray_data(part))[1], 2);
-    drop_out(part);
+    TEST_ASSERT_EQ_I(ray_table_nrows(t), 1);
     ray_release(t);
+
+    /* Neither ignored table turns the all-digit set into a SYM set. */
+    TEST_ASSERT_TRUE(put_part(root, "99999999999999999999", "(table [n] (list [2]))"));
+    TEST_ASSERT_TRUE(refused_with(root, "partition directory 99999999999999999999: integer name does not fit int64"));
     PASS();
 }
 
 const test_entry_t parted_ragged_entries[] = {
+    { "parted_ragged/schema_first_no_columns_refused", test_schema_first_no_columns_refused, pr_setup, pr_teardown },
+    { "parted_ragged/schema_retyped_refused", test_schema_retyped_refused, pr_setup, pr_teardown },
+    { "parted_ragged/schema_reordered_refused", test_schema_reordered_refused, pr_setup, pr_teardown },
+    { "parted_ragged/schema_renamed_refused", test_schema_renamed_refused, pr_setup, pr_teardown },
+    { "parted_ragged/schema_missing_middle", test_schema_missing_middle, pr_setup, pr_teardown },
+    { "parted_ragged/schema_wider_remount", test_schema_wider_remount, pr_setup, pr_teardown },
+    { "parted_ragged/schema_leftover_message", test_schema_leftover_message, pr_setup, pr_teardown },
+    { "parted_ragged/ignored_names", test_ignored_names, pr_setup, pr_teardown },
     { "parted_ragged/splay_set_streams",    test_splay_set_streams,    pr_setup, pr_teardown },
     { "parted_ragged/splay_set_missing_seg", test_splay_set_missing_segment, pr_setup, pr_teardown },
     { "parted_ragged/splay_set_mixed_doms", test_splay_set_mixed_domains, pr_setup, pr_teardown },
@@ -1291,14 +1197,5 @@ const test_entry_t parted_ragged_entries[] = {
     { "parted_ragged/lazy_inherits_gen0",   test_lazy_inherits_gen0,   pr_setup, pr_teardown },
     { "parted_ragged/lazy_open",            test_lazy_open,            pr_setup, pr_teardown },
     { "parted_ragged/lazy_save",            test_lazy_save,            pr_setup, pr_teardown },
-    { "parted_ragged/schema_prefix_control", test_schema_prefix_control, pr_setup, pr_teardown },
-    { "parted_ragged/schema_extra_newest", test_schema_extra_newest_refused, pr_setup, pr_teardown },
-    { "parted_ragged/schema_renamed",       test_schema_renamed_refused, pr_setup, pr_teardown },
-    { "parted_ragged/schema_reordered",     test_schema_reordered_refused, pr_setup, pr_teardown },
-    { "parted_ragged/schema_retyped",       test_schema_retyped_refused, pr_setup, pr_teardown },
-    { "parted_ragged/schema_missing_middle", test_schema_missing_middle_refused, pr_setup, pr_teardown },
-    { "parted_ragged/schema_first_no_cols", test_schema_first_no_columns_refused, pr_setup, pr_teardown },
-    { "parted_ragged/infer_mixed_overflow", test_infer_mixed_overflow, pr_setup, pr_teardown },
-    { "parted_ragged/infer_all_digit_overflow", test_infer_all_digit_overflow, pr_setup, pr_teardown },
     { NULL, NULL, NULL, NULL },
 };

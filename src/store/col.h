@@ -228,6 +228,22 @@ ray_err_t ray_col_save_sym_encoded(ray_t* vec, const char* path,
  * resolvable symfile must never resolve against incidental state. */
 ray_t*    ray_col_load_dom(const char* path, struct ray_sym_domain_s* dom);
 ray_t*    ray_col_mmap_splayed_dom(const char* path, struct ray_sym_domain_s* dom);
+/* As ray_col_mmap_splayed_dom, and `cold(ctx)` called before the open
+ * reads its header page when that page is not in the page cache, asked of
+ * the mapping: where a splayed open starts its warm-up (ray_col_warm) of
+ * the files left. */
+ray_t*    ray_col_mmap_splayed_cold(const char* path, struct ray_sym_domain_s* dom,
+                                    void (*cold)(void*), void* ctx);
+/* Whether that open of the file at `path` would call `cold`, asked with
+ * reads that do not wait on the device (a newer kernel may still read the
+ * one page asked about); false for a file that cannot be opened, is
+ * empty, or (Linux) is on a filesystem that cannot answer such a read. */
+bool      ray_col_file_cold(const char* path);
+/* Bring what ray_col_mmap_splayed_dom reads of the file at `path` (its
+ * header, a generation-2 file's directory and side table) into the page
+ * cache, its reads requested without waiting for them past the header's.
+ * Best effort, no error: for many files at once, ahead of their opens. */
+void      ray_col_warm(const char* path);
 
 /* Scattered reads of a mapped column.  A sampler or a gather that reads
  * scattered rows of a column mapped from a file and not cached waits on one

@@ -2063,6 +2063,184 @@ static test_result_t test_str_vec_set_slice(void) {
     PASS();
 }
 
+/* Zero offset, a short (inline) replacement over a pooled slot, a nested
+ * view, the consuming _take form, and the reference counts of the parent
+ * and of a shared view on every answer: a success takes one reference to
+ * the view (dropping the parent's when it was the last), a failure leaves
+ * both counts as they were, and the _take form releases the view on a
+ * failure (#2628, after #2871). */
+static bool svs_inline_at(ray_t* v, int64_t i) {
+    return ray_str_is_inline(&((const ray_str_t*)ray_data(v))[i]);
+}
+
+static test_result_t test_str_vec_set_slice_counts(void) {
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    ray_t* p = svs_parent();                           /* [a0, P1, b2, P3] */
+    TEST_ASSERT_FALSE(RAY_IS_ERR(p));
+    TEST_ASSERT_EQ_I(p->rc, 1);
+
+    /* zero offset: short inline value over a pooled slot */
+    ray_t* s = ray_vec_slice(p, 0, 2);                 /* [a0, P1] */
+    TEST_ASSERT_FALSE(RAY_IS_ERR(s));
+    TEST_ASSERT_EQ_I(s->slice_offset, 0);
+    TEST_ASSERT_EQ_I(p->rc, 2);
+    ray_t* r = ray_str_vec_set(s, 1, "short", 5);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(r != s && r != p);
+    TEST_ASSERT_FALSE(r->attrs & RAY_ATTR_SLICE);
+    TEST_ASSERT_EQ_I(r->len, 2);
+    TEST_ASSERT_TRUE(svs_eq(r, 0, "a0") && svs_eq(r, 1, "short"));
+    TEST_ASSERT_TRUE(svs_inline_at(r, 1));
+    TEST_ASSERT_EQ_I(r->rc, 1);
+    TEST_ASSERT_EQ_I(p->rc, 1);                        /* the view went with the take */
+    TEST_ASSERT_TRUE(svs_parent_intact(p));
+    ray_release(r);
+
+    /* zero offset: pooled value over an inline slot at index 0 */
+    s = ray_vec_slice(p, 0, 4);
+    r = ray_str_vec_set(s, 0, SVS_NEW, strlen(SVS_NEW));
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(svs_eq(r, 0, SVS_NEW) && svs_eq(r, 1, SVS_P1) &&
+                     svs_eq(r, 2, "b2") && svs_eq(r, 3, SVS_P3));
+    TEST_ASSERT_FALSE(svs_inline_at(r, 0));
+    TEST_ASSERT_EQ_I(p->rc, 1);
+    TEST_ASSERT_TRUE(svs_parent_intact(p));
+    ray_release(r);
+
+    /* nested view: a slice of a slice resolves to the parent, offsets summed */
+    ray_t* outer = ray_vec_slice(p, 1, 3);             /* [P1, b2, P3] */
+    ray_t* inner = ray_vec_slice(outer, 1, 2);         /* [b2, P3] */
+    TEST_ASSERT_FALSE(RAY_IS_ERR(outer) || RAY_IS_ERR(inner));
+    TEST_ASSERT_EQ_PTR(inner->slice_parent, p);
+    TEST_ASSERT_EQ_I(inner->slice_offset, 2);
+    TEST_ASSERT_EQ_I(p->rc, 3);
+    TEST_ASSERT_EQ_I(outer->rc, 1);
+    r = ray_str_vec_set(inner, 1, "z", 1);             /* inline over pooled */
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->len, 2);
+    TEST_ASSERT_TRUE(svs_eq(r, 0, "b2") && svs_eq(r, 1, "z"));
+    TEST_ASSERT_TRUE(svs_inline_at(r, 1));
+    TEST_ASSERT_EQ_I(p->rc, 2);
+    TEST_ASSERT_EQ_I(outer->rc, 1);
+    TEST_ASSERT_TRUE(svs_eq(outer, 0, SVS_P1) && svs_eq(outer, 1, "b2") &&
+                     svs_eq(outer, 2, SVS_P3));
+    TEST_ASSERT_TRUE(svs_parent_intact(p));
+    ray_release(r);
+    inner = ray_vec_slice(outer, 1, 2);
+    r = ray_str_vec_set(inner, 0, SVS_NEW, strlen(SVS_NEW));
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(svs_eq(r, 0, SVS_NEW) && svs_eq(r, 1, SVS_P3));
+    TEST_ASSERT_EQ_I(p->rc, 2);
+    TEST_ASSERT_TRUE(svs_parent_intact(p));
+    ray_release(r);
+    ray_release(outer);
+    TEST_ASSERT_EQ_I(p->rc, 1);
+
+    /* shared view: failures keep both counts, a success takes one */
+    s = ray_vec_slice(p, 0, 4);
+    ray_retain(s);
+    TEST_ASSERT_EQ_I(s->rc, 2);
+    TEST_ASSERT_EQ_I(p->rc, 2);
+    ray_t* e = ray_str_vec_set(s, 4, "x", 1);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "range");
+    ray_error_free(e);
+    e = ray_str_vec_set(s, -1, "x", 1);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "range");
+    ray_error_free(e);
+    e = ray_str_vec_set(s, 0, "x", (size_t)UINT32_MAX + 1);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "range");
+    ray_error_free(e);
+    TEST_ASSERT_EQ_I(s->rc, 2);
+    TEST_ASSERT_EQ_I(p->rc, 2);
+    TEST_ASSERT_TRUE(s->attrs & RAY_ATTR_SLICE);
+    r = ray_str_vec_set(s, 2, "q", 1);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(r != s);
+    TEST_ASSERT_TRUE(svs_eq(r, 2, "q") && svs_eq(r, 1, SVS_P1));
+    TEST_ASSERT_EQ_I(r->rc, 1);
+    TEST_ASSERT_EQ_I(s->rc, 1);
+    TEST_ASSERT_EQ_I(p->rc, 2);                        /* the other holder keeps it */
+    TEST_ASSERT_TRUE(svs_eq(s, 2, "b2"));
+    ray_release(r);
+
+    /* _take, success: the last view reference is taken, the parent's goes */
+    r = ray_str_vec_set_take(s, 0, "t", 1);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_TRUE(svs_eq(r, 0, "t") && svs_eq(r, 3, SVS_P3));
+    TEST_ASSERT_EQ_I(p->rc, 1);
+    ray_release(r);
+
+    /* _take, failure on a shared view: one reference released, the copy unmade */
+    s = ray_vec_slice(p, 2, 2);                        /* [b2, P3] */
+    ray_retain(s);
+    e = ray_str_vec_set_take(s, 2, "x", 1);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "range");
+    ray_error_free(e);
+    TEST_ASSERT_EQ_I(s->rc, 1);
+    TEST_ASSERT_EQ_I(p->rc, 2);
+    TEST_ASSERT_TRUE(svs_eq(s, 0, "b2") && svs_eq(s, 1, SVS_P3));
+    /* _take, failure on the last view reference: the view and its parent ref go */
+    e = ray_str_vec_set_take(s, -1, "x", 1);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    ray_error_free(e);
+    TEST_ASSERT_EQ_I(p->rc, 1);
+
+#ifdef DEBUG
+    /* an allocation failure inside the copy: counts as they were */
+    s = ray_vec_slice(p, 1, 2);                        /* [P1, b2] */
+    ray_retain(s);
+    bool succeeded = false;
+    for (int64_t n = 1; n <= 16; n++) {
+        ray_alloc_fail_set_for_test(n, 1);
+        r = ray_str_vec_set(s, 1, "inl", 3);
+        bool fired = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+        TEST_ASSERT_NOT_NULL(r);
+        if (RAY_IS_ERR(r)) {
+            TEST_ASSERT_STR_EQ(ray_err_code(r), "oom");
+            ray_error_free(r);
+            TEST_ASSERT_EQ_I(s->rc, 2);
+            TEST_ASSERT_EQ_I(p->rc, 2);
+            TEST_ASSERT_TRUE(svs_eq(s, 0, SVS_P1) && svs_eq(s, 1, "b2"));
+            continue;
+        }
+        TEST_ASSERT_FALSE(fired);
+        TEST_ASSERT_TRUE(svs_eq(r, 0, SVS_P1) && svs_eq(r, 1, "inl"));
+        TEST_ASSERT_EQ_I(s->rc, 1);
+        TEST_ASSERT_EQ_I(p->rc, 2);
+        ray_release(r);
+        succeeded = true;
+        break;
+    }
+    TEST_ASSERT_TRUE(succeeded);
+    /* the same failure through _take on a shared view: one reference goes */
+    ray_retain(s);
+    ray_alloc_fail_set_for_test(1, 1);
+    e = ray_str_vec_set_take(s, 0, SVS_NEW, strlen(SVS_NEW));
+    ray_alloc_fail_set_for_test(0, 0);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(e));
+    TEST_ASSERT_STR_EQ(ray_err_code(e), "oom");
+    ray_error_free(e);
+    TEST_ASSERT_EQ_I(s->rc, 1);
+    TEST_ASSERT_EQ_I(p->rc, 2);
+    ray_release(s);
+    TEST_ASSERT_EQ_I(p->rc, 1);
+#endif
+
+    TEST_ASSERT_TRUE(svs_parent_intact(p));
+    ray_release(p);
+    ray_heap_gc();
+    ray_mem_trace_t tr;
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.net_bytes, 0);
+    PASS();
+}
+
 /* ---- str_vec_get/append: error and slice guards ------------------------ */
 
 static test_result_t test_str_vec_guards(void) {
@@ -4213,6 +4391,7 @@ const test_entry_t vec_entries[] = {
     { "vec/str_append_pool_grow", test_str_vec_append_pool_grow, vec_setup, vec_teardown },
     { "vec/str_set_paths", test_str_vec_set_paths, vec_setup, vec_teardown },
     { "vec/str_set_slice", test_str_vec_set_slice, vec_setup, vec_teardown },
+    { "vec/str_set_slice_counts", test_str_vec_set_slice_counts, vec_setup, vec_teardown },
     { "vec/str_guards", test_str_vec_guards, vec_setup, vec_teardown },
     { "vec/str_insert_at_paths", test_str_vec_insert_at_paths, vec_setup, vec_teardown },
     { "vec/str_insert_at_takes", test_str_vec_insert_at_takes, vec_setup, vec_teardown },

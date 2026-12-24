@@ -130,6 +130,11 @@ void   fp_scratch_free(fp_scratch_t* s);
  * range reads for encoded children.  NULL or an owned error. */
 ray_t* fp_eval_pred_rs(const fp_pred_t* p, int64_t start, int64_t end,
                        uint8_t* bits, fp_scratch_t* s);
+/* fp_eval_pred_rs where only the rows with want[r] set may pass: a like
+ * reads no string for the others (a top-k's rows whose sort key cannot
+ * enter it).  s may be NULL when no child is encoded. */
+ray_t* fp_eval_pred_want(const fp_pred_t* p, int64_t start, int64_t end,
+                         uint8_t* bits, const uint8_t* want, fp_scratch_t* s);
 
 /* Walk an OP_AND tree of leaf comparisons and populate fp_pred_t.
  * Returns 0 on success; -1 with *err NULL when a leaf is not supported

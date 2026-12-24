@@ -36,3 +36,23 @@
 (set ik_tr (table [ck reg] (list (as 'TIMESTAMP (* 3 (til 5000))) (% (til 5000) 16))))
 (count (inner-join [ck] (table [id ck] (list (til ik_n) (as 'TIMESTAMP (at ik_l 'ck)))) ik_tr)) -- (count ik_m)
 (count (inner-join [ck] ik_l (table [ck reg] (list (as 'I32 (* 3 (til 5000))) (% (til 5000) 16))))) -- (count ik_m)
+;; a join of more pairs than one thread copies: the partitions' pairs are
+;; consolidated over the pool, at their offsets, whichever side builds
+(set big_n 1500000)
+(set big_r (table [ck reg] (list (til 16000) (% (til 16000) 16))))
+(set big_l (table [id ck] (list (til big_n) (% (* (til big_n) 7) 16000))))
+(set big_j (inner-join [ck] big_l big_r))
+(count big_j) -- big_n
+(== (asc (at big_j 'id)) (til big_n)) -- (take [true] big_n)
+(all (== (at big_j 'ck) (% (* (at big_j 'id) 7) 16000))) -- true
+(all (== (at big_j 'reg) (% (at big_j 'ck) 16))) -- true
+(set big_j (inner-join [ck] big_r big_l))
+(count big_j) -- big_n
+(== (asc (at big_j 'id)) (til big_n)) -- (take [true] big_n)
+(all (== (at big_j 'ck) (% (* (at big_j 'id) 7) 16000))) -- true
+(all (== (at big_j 'reg) (% (at big_j 'ck) 16))) -- true
+(set big_lj (left-join [ck] big_l (table [ck reg] (list (* 2 (til 8000)) (til 8000)))))
+(count big_lj) -- big_n
+(== (asc (at big_lj 'id)) (til big_n)) -- (take [true] big_n)
+(sum (nil? (at big_lj 'reg))) -- (sum (== 1 (% (at big_l 'ck) 2)))
+(all (or (nil? (at big_lj 'reg)) (== (* 2 (at big_lj 'reg)) (at big_lj 'ck)))) -- true

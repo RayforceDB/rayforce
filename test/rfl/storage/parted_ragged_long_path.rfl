@@ -1,0 +1,167 @@
+;; @requires: posix  (fixtures are built and checked through a POSIX shell via .sys.exec)
+;; The ragged check of .db.parted.get on a long path: a partition whose .d
+;; lost a column that its directory still holds is refused as corrupt even
+;; when that column's file path is longer than 1100 bytes.  The check once
+;; cut such a path short, read the cut file as absent, and mounted the
+;; partition with nulls in place of the data.
+;;
+;; Fixture: the root is 655 bytes, the later partition's directory 255 bytes,
+;; the column 200 bytes, so the stale file's path (root/dir/t/column) is 1114
+;; bytes.  The first partition's paths are short enough to load.  The writer
+;; caps a table path near 818 bytes, so the partitions are written under short
+;; names and moved into place before the first mount.
+;;
+;; Also here: a short control (refused the same way, on every POSIX host); a
+;; genuine missing trailing column on the long path still pads (absent, not
+;; refused); a link loop on the long path's column name is io, not absent;
+;; and a refusal changes nothing on disk.
+;;
+;; Portability of the long-path part.  The part needs, on the mount the
+;; fixture is built on: a PATH_MAX over 1114 (the 1114-byte path with its NUL),
+;; a NAME_MAX of 255 (the 255-byte directory component), and a TMPDIR short
+;; enough for the 655-byte root.  None of that is assumed from the OS name: a
+;; probe (shell only, no product code) runs on the scratch mount itself, reads
+;; its limits with getconf, and builds the 1114-byte path.  Three outcomes,
+;; kept apart:
+;;   0  capable: the long-path part runs, and each product call must return
+;;      exactly the kind asserted, so an unexpected product error still fails;
+;;   3  a known limit of the mount (PATH_MAX or NAME_MAX below what the fixture
+;;      needs), or a TMPDIR too long for the root: the long-path part is not
+;;      run, and the run prints why.  The short control still runs;
+;;   1  an unexpected setup failure (a limit that allows the path, yet it cannot
+;;      be built; getconf that gives no number): the file fails.
+;; Every path inside a shell string is single-quoted, so a TMPDIR with spaces or
+;; quotes is safe.  The runner moves every "/tmp" path under TMPDIR/rayforce_t.<pid>,
+;; so the probe measures that scratch tree, never /.
+
+;; Every path a shell line names is single-quoted: a quote inside it is
+;; closed, escaped and reopened.
+(set Q (fn [p] (concat "'" (concat (replace p "'" "'\\''") "'"))))
+
+;; Short control first, independent of the long-path probe: the same refusal
+;; and recovery on short paths.
+(.sys.exec (format "rm -rf % %" (Q "/tmp/rfl_parted_ragged_short") (Q "/tmp/rfl_parted_ragged_short_narrow"))) -- 0
+(set SHORT "/tmp/rfl_parted_ragged_short")
+(set SS (format "%/.sym" SHORT))
+(.db.splayed.set (format "%/1/t" SHORT) (table [sym price x] (list (as 'sym ["a" "b"]) [1.0 2.0] [1 2])) SS)
+(.db.splayed.set (format "%/2/t" SHORT) (table [sym price x] (list (as 'sym ["c" "d"]) [3.0 4.0] [3 4])) SS)
+(.db.splayed.set (format "%/3/t" SHORT) (table [sym price x] (list (as 'sym ["e" "f"]) [5.0 6.0] [5 6])) SS)
+(.db.splayed.set "/tmp/rfl_parted_ragged_short_narrow/t" (table [sym price] (list (as 'sym ["x"]) [9.0])) SS)
+(.sys.exec (format "cp % %" (Q "/tmp/rfl_parted_ragged_short_narrow/t/.d") (Q (format "%/2/t/.d" SHORT)))) -- 0
+(.sys.exec (format "test -f %" (Q (format "%/2/t/x" SHORT)))) -- 0
+(.db.parted.get SHORT 't) !- corrupt
+(.db.splayed.set (format "%/2/t" SHORT) (table [sym price x] (list (as 'sym ["c" "d"]) [3.0 4.0] [3 4])) SS)
+(count (.db.parted.get SHORT 't)) -- 6
+(.sys.exec (format "rm -rf % %" (Q "/tmp/rfl_parted_ragged_short") (Q "/tmp/rfl_parted_ragged_short_narrow"))) -- 0
+
+;; The long-path fixture's names.
+(.sys.exec (format "rm -rf % % % % %" (Q "/tmp/rfl_parted_ragged_long") (Q "/tmp/rfl_parted_ragged_long_stage") (Q "/tmp/rfl_parted_ragged_long_narrow") (Q "/tmp/rfl_parted_ragged_long_saved.d") (Q "/tmp/rfl_parted_ragged_long_snap"))) -- 0
+(set BASE "/tmp/rfl_parted_ragged_long")
+(set A (take "a" 200))
+(set B (take "b" 200))
+;; The last root component is sized from the base's real length (TMPDIR
+;; dependent), so root = 655 bytes whenever the base leaves room for it.
+(set FITS (< (count BASE) 252))
+(set C (take "c" (if FITS (- 252 (count BASE)) 1)))
+(set ROOT (format "%/%/%/%" BASE A B C))
+(set L (as 'sym (take "q" 200)))
+(set LS (as 'str L))
+(set P2 (format "2%" (take ".1" 254)))
+(count P2) -- 255
+(set ROOTP2 (format "%/%" ROOT P2))
+(set P2T (format "%/t" ROOTP2))
+(set LF (format "%/%" P2T LS))
+(set DF (format "%/.d" P2T))
+(if FITS (count ROOT) 655) -- 655
+(if FITS (count LF) 1114) -- 1114
+
+;; The probe, shell only, run on the scratch mount: BASE is made there and
+;; removed by the probe on success.  Exit 0: the limits allow the 1114-byte
+;; path and it was built and found.  Exit 3: a known limit of the mount (PATH_MAX
+;; not over 1114, or NAME_MAX under 255).  Exit 1: an unexpected setup failure
+;; (getconf gives no number, or the limits allow the path yet it cannot be built).
+(set PROBE "d=%; mkdir -p \"$d\" || exit 1; pm=$(getconf PATH_MAX \"$d\") && nm=$(getconf NAME_MAX \"$d\") || exit 1; case \"$pm\" in ''|*[!0-9]*) echo \"PATH_MAX of the scratch mount is not a number: $pm\"; exit 1;; esac; case \"$nm\" in ''|*[!0-9]*) echo \"NAME_MAX of the scratch mount is not a number: $nm\"; exit 1;; esac; if [ \"$pm\" -le 1114 ] || [ \"$nm\" -lt 255 ]; then echo \"the scratch mount has PATH_MAX $pm and NAME_MAX $nm; the long-path part needs PATH_MAX over 1114 and NAME_MAX of at least 255\"; exit 3; fi; mkdir -p % && mkdir -p % && touch % && test -f % || { echo \"the 1114-byte path cannot be built on a mount whose limits allow it (PATH_MAX $pm, NAME_MAX $nm)\"; exit 1; }; rm -rf \"$d\"; echo \"capable: PATH_MAX $pm, NAME_MAX $nm\"")
+;; The probe's classification, checked on fixed fake tools, so it does not
+;; depend on this host: a fake getconf reports the limits named in its
+;; environment, and a fake mkdir refuses every name as a mount would.  Each
+;; case below is decided before the probe builds anything, so none depends on
+;; the real mount: a known limit gives 3, an unexpected setup failure gives 1.
+;; A capable mount (0) is the real probe's own case, further down.
+(set FB "/tmp/rfl_parted_ragged_probe_bin")
+(.sys.exec (format "rm -rf % && mkdir -p %" (Q FB) (Q FB))) -- 0
+(write (format "%/getconf" FB) "#!/bin/sh\ncase \"$1\" in\nPATH_MAX) [ -n \"$FAKE_PATH_MAX\" ] && { echo \"$FAKE_PATH_MAX\"; exit 0; } ;;\nNAME_MAX) [ -n \"$FAKE_NAME_MAX\" ] && { echo \"$FAKE_NAME_MAX\"; exit 0; } ;;\nesac\nexec /usr/bin/getconf \"$@\"\n")
+(write (format "%/mkdir" FB) "#!/bin/sh\n[ -n \"$FAKE_MKDIR_FAIL\" ] && { echo \"mkdir: File name too long\" >&2; exit 1; }\nexec /bin/mkdir \"$@\"\n")
+(.sys.exec (format "chmod +x % %" (Q (format "%/getconf" FB)) (Q (format "%/mkdir" FB)))) -- 0
+;; the probe, run with the fake tools first on PATH; its BASE is removed after
+(set PRUN (fn [env] (do (let r (.sys.exec (format "env % PATH=%:\"$PATH\" sh -c % 2>/dev/null" env (Q FB) (Q (format PROBE (Q BASE) (Q ROOT) (Q P2T) (Q LF) (Q LF)))) 'out)) (.sys.exec (format "rm -rf %" (Q BASE))) (get r 'code))))
+(if FITS (PRUN "FAKE_PATH_MAX=1024 FAKE_NAME_MAX=255") 3) -- 3
+(if FITS (PRUN "FAKE_PATH_MAX=4096 FAKE_NAME_MAX=143") 3) -- 3
+(if FITS (PRUN "FAKE_PATH_MAX=undefined FAKE_NAME_MAX=255") 1) -- 1
+(if FITS (PRUN "FAKE_PATH_MAX=4096 FAKE_NAME_MAX=255 FAKE_MKDIR_FAIL=1") 1) -- 1
+(.sys.exec (format "rm -rf %" (Q FB))) -- 0
+
+;; TMPDIR too long for the root: the probe is not run, and that is a known limit.
+(set PR (if FITS (.sys.exec (format PROBE (Q BASE) (Q ROOT) (Q P2T) (Q LF) (Q LF)) 'out) {code: 3 out: "TMPDIR is too long for the 655-byte root"}))
+(.sys.exec (format "rm -rf %" (Q BASE))) -- 0
+(set CODE (get PR 'code))
+(set WHY (trim (get PR 'out)))
+;; An unexpected setup failure (or any other exit) fails the file; only a
+;; capable mount (0) or a known limit (3) lets it continue.
+(if (or (== CODE 0) (== CODE 3)) 0 (format "long-path probe failed on the scratch mount (exit %): %" CODE WHY)) -- 0
+(set LONG (== CODE 0))
+;; A known limit: the long-path part is not run, and the run says why.
+(if LONG 0 (println (format "rfl_parted_ragged_long_path: long-path part not run, a known limit of this mount: %" WHY)))
+
+;; The kind of a mount's error, 'ok when it mounts.  Only reached when LONG.
+(set KIND (fn [r] (try (do (.db.parted.get r 't) 'ok) (fn [e] (get e 'code)))))
+(set STAGE "/tmp/rfl_parted_ragged_long_stage/root")
+(set S (format "%/.sym" STAGE))
+(set NARROW "/tmp/rfl_parted_ragged_long_narrow/t")
+(set NARROWD (format "%/.d" NARROW))
+(set SAVED "/tmp/rfl_parted_ragged_long_saved.d")
+(set SNAP "/tmp/rfl_parted_ragged_long_snap")
+
+(if LONG (do (.db.splayed.set (format "%/1/t" STAGE) (table (list 'sym 'price L) (list (as 'sym ["a" "b"]) [1.0 2.0] [1 2])) S) 0) 0) -- 0
+(if LONG (do (.db.splayed.set (format "%/2/t" STAGE) (table (list 'sym 'price L) (list (as 'sym ["c" "d"]) [3.0 4.0] [3 4])) S) 0) 0) -- 0
+(if LONG (do (.db.splayed.set (format "%/3/t" STAGE) (table (list 'sym 'price L) (list (as 'sym ["e" "f"]) [5.0 6.0] [5 6])) S) 0) 0) -- 0
+(if LONG (do (.db.splayed.set NARROW (table [sym price] (list (as 'sym ["x"]) [9.0])) S) 0) 0) -- 0
+(if LONG (.sys.exec (format "mkdir -p %" (Q (format "%/%/%" BASE A B)))) 0) -- 0
+(if LONG (.sys.exec (format "mv % % && mv % %" (Q STAGE) (Q ROOT) (Q (format "%/2" ROOT)) (Q ROOTP2))) 0) -- 0
+(if LONG (.sys.exec (format "test -f % && cp % %" (Q LF) (Q DF) (Q SAVED))) 0) -- 0
+
+;; The later partition's .d replaced by the narrow one: its column file is
+;; still there, at 1114 bytes.  Refused as corrupt, and the refusal is
+;; repeatable.
+(if LONG (.sys.exec (format "cp % %" (Q NARROWD) (Q DF))) 0) -- 0
+(if LONG (KIND ROOT) 'corrupt) -- 'corrupt
+(if LONG (KIND ROOT) 'corrupt) -- 'corrupt
+
+;; Nothing on disk changed by the refusal: same names, sizes and times, and
+;; the narrow .d is still the one in place.
+(if LONG (.sys.exec (format "find % -exec ls -ld {} + | sort > %" (Q ROOT) (Q SNAP))) 0) -- 0
+(if LONG (KIND ROOT) 'corrupt) -- 'corrupt
+(if LONG (.sys.exec (format "find % -exec ls -ld {} + | sort | cmp -s - %" (Q ROOT) (Q SNAP))) 0) -- 0
+(if LONG (.sys.exec (format "cmp -s % %" (Q NARROWD) (Q DF))) 0) -- 0
+
+;; A link loop on the column's name (the file cannot be examined) is io, not
+;; absent.  The file is moved aside for it and put back after.
+(if LONG (.sys.exec (format "mv % % && ln -s % %" (Q LF) (Q (format "%/lsave" BASE)) (Q LS) (Q LF))) 0) -- 0
+(if LONG (KIND ROOT) 'io) -- 'io
+(if LONG (.sys.exec (format "rm %" (Q LF))) 0) -- 0
+
+;; The genuine missing trailing column: the file is absent, the partition
+;; mounts with two rows of nulls in that column.
+(if LONG (.sys.exec (format "test ! -e %" (Q LF))) 0) -- 0
+(if LONG (KIND ROOT) 'ok) -- 'ok
+(set T (if LONG (.db.parted.get ROOT 't) 0))
+(if LONG (count T) 6) -- 6
+(if LONG (sum (get T 'price)) 21.0) -- 21.0
+(if LONG (sum (nil? (get T L))) 2) -- 2
+
+;; The file back and the full .d restored.  The full schema is not mounted at
+;; this path: its column file is past the loader's own 1024-byte column path
+;; (a limit of the store, unchanged here), so the mount is refused as range.
+(if LONG (.sys.exec (format "mv % % && cp % %" (Q (format "%/lsave" BASE)) (Q LF) (Q SAVED) (Q DF))) 0) -- 0
+(if LONG (KIND ROOT) 'range) -- 'range
+
+(.sys.exec (format "rm -rf % % % % %" (Q "/tmp/rfl_parted_ragged_long") (Q "/tmp/rfl_parted_ragged_long_stage") (Q "/tmp/rfl_parted_ragged_long_narrow") (Q "/tmp/rfl_parted_ragged_long_saved.d") (Q "/tmp/rfl_parted_ragged_long_snap"))) -- 0

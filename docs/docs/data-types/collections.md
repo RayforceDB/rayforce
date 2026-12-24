@@ -122,7 +122,7 @@ A list can hold a list, a dict can hold a dict, a table can hold a table in a li
 - **Exact at any depth:** comparing and hashing nested values as keys, through lists, dicts and tables alike (`distinct`, `group`, `find`, `except`, `union`, and `in` against a list of such values), on any thread. Building and freeing a deep value are not limited either.
 - **May stop with a `limit` error:** operations that walk a value level by level stop once the running thread's stack is nearly used up. These are formatting (`format`, `show`, `repr`, the REPL), element-wise arithmetic and comparison (`==`, `+`, `neg`, `not`...), `identical`, `in` over a list's cells, and `as`. `println` has no error to give, so it prints `...` for the part nested too deep. How deep they reach first depends on the build and on the thread's stack: tens of thousands of levels in an optimized build on the main thread.
 - **Fixed limit of 512 levels:** serialisation (`ser`, an IPC message or reply, the journal) and saving a list column refuse a value nested deeper than 512 levels with `limit`. That is the depth `de` reads, so whatever `ser` writes, `de` reads back.
-- **Queries:** a query whose expressions nest deeper than 1024 levels (built at run time and passed to `select`, `window`, `update` or `delete` through `eval`) is refused with `limit`. That is the deepest text the parser reads.
+- **Queries:** a query whose expressions nest deeper than 1024 levels (built at run time and passed to `select`, `window`, `update` or `delete` through `eval`) is refused with `limit`. That is the deepest text the parser reads. A `select` output with no effect that could read a column whole (a whole-column verb such as `reverse`, a helper call, or an `if` whose condition holds one) more than 64 levels down is refused with `limit` too, and so is such an `if` in an `update`, rather than read row by row ([select](../queries/select.md)). On a thread with a small stack, a query with an effect can be refused earlier than one without, before the effect runs. A query that a helper runs is not covered by that early check ([nesting depth](../language/syntax.md#lists)).
 
 ### Values that repeat their parts
 
@@ -143,12 +143,16 @@ ray> (set t (table [sym price qty] (list [AAPL GOOG MSFT] [150.0 140.0 380.0] [1
 ray> (select {from:t where: (> price 145.0)})
 ```
 
-Column names are distinct and none is the empty symbol. `table`, `xcol`,
+Rayfall tables require distinct, nonempty column names and equal row counts. `table`, `xcol`,
 `xcols`, `xkey`, a `select`'s result, a CSV header, a splayed table read from
 disk and a table decoded with `de` or over IPC each refuse a repeated name or
 an empty one with a `domain` error that names it:
 
 ```lisp
+ray> (count (table [a b] (list [1] [2])))
+1
+ray> (table [a b] (list [1] [2 3]))
+error: domain: table: all columns must have 1 rows, got 2
 ray> (table [a a] (list [1] [2]))
 error: domain: table: duplicate column name `a`
 ```
@@ -184,17 +188,33 @@ A table is a `ray_t` with `type = RAY_TABLE` (98). Internally it contains:
 - **Columns** — a list of typed vectors, one per column
 
 ```c
-// C API: table construction
-ray_t* tbl = ray_table_new(3);               // 3 columns
-ray_table_add_col(tbl, sym_id, col_vec);      // add named column
+// C API: add a column to a new table
+ray_t* col_vec = ray_vec_new(RAY_I64, 3);      // owned by the caller
+if (!col_vec || RAY_IS_ERR(col_vec)) return col_vec; // propagate before use
+// ... fill col_vec ...
+ray_t* tbl = ray_table_new(3);                 // capacity for 3 columns
+tbl = ray_table_add_col(tbl, sym_id, col_vec); // consumes tbl; never consumes col_vec
+ray_release(col_vec);                          // drop the caller's ref on every path
+if (!tbl || RAY_IS_ERR(tbl)) return tbl;       // propagate failure to the caller
 
 // Access
-ray_t* col = ray_table_get_col(tbl, sym_id); // by name (symbol ID)
-ray_t* col = ray_table_get_col_idx(tbl, 0);  // by position
-int64_t nr = ray_table_nrows(tbl);           // row count
-int64_t nc = ray_table_ncols(tbl);           // column count
-ray_t* sch = ray_table_schema(tbl);          // I64 vec of col name IDs
+ray_t* col  = ray_table_get_col(tbl, sym_id); // by name (symbol ID)
+ray_t* col0 = ray_table_get_col_idx(tbl, 0);  // by position
+int64_t nr  = ray_table_nrows(tbl);           // row count
+int64_t nc  = ray_table_ncols(tbl);           // column count
+ray_t* sch  = ray_table_schema(tbl);          // I64 vec of col name IDs
 ```
+
+`ray_table_add_col` consumes `tbl` on success and on error: use only the
+returned value afterwards. It never consumes `col_vec`. On success the table
+holds its own reference to the column; on error it holds none. Either way the
+caller still owns its reference, so release `col_vec` right after the call,
+before any early return.
+
+Rayfall's `table` rejects columns of unequal length. In C, `ray_table_add_col`
+checks that the column is list/vector-like but does not compare row counts
+or check for duplicate or empty names. `ray_table_nrows` reads the first
+column, so it cannot tell you whether the others match.
 
 ### Column Name Management
 
@@ -203,6 +223,15 @@ ray_t* sch = ray_table_schema(tbl);          // I64 vec of col name IDs
 | `ray_table_col_name(tbl, idx)` | Get symbol ID of column at index |
 | `ray_table_set_col_name(tbl, idx, id)` | Rename column at index |
 | `ray_table_schema(tbl)` | Get the full schema as an I64 vector |
+
+`ray_table_set_col_name` also allows duplicate and empty names. For
+example, swapping two names can temporarily give both columns the same name.
+Hold the only reference to the table and use a valid index (an out-of-range
+index is a no-op returning `RAY_OK`). Check for `RAY_ERR_OOM`, which leaves the
+table unchanged. Keep intermediate states private. Before querying, sharing
+or serializing the table, ensure that every name is distinct and nonempty
+and all columns have the same row count. Serialization can succeed even
+when `de` or the IPC receiver will reject the table with a `domain` error.
 
 ## Dictionaries
 
@@ -215,32 +244,67 @@ Supported *keys* shapes:
 
 Supported *vals* shapes:
 
-- A typed vector when every value shares one atom type (the form `group` emits — its index columns happen to all be `RAY_I64` vectors held inside a `RAY_LIST`; see below).
-- A `RAY_LIST` when values are heterogeneous, are themselves containers (vectors / dicts / tables / functions), or need to stay unevaluated.  Dict literals always use this shape because the parser leaves expression values unevaluated until probed.
+- A typed vector when every value shares one atom type.  `ray_dict_new` keeps a typed vals vector it is given, `(read-limits)` returns its `I64` limits this way, and `ser` / `de` keep the shape.  Upserting a key, or removing a key that is present, stores the vals as a `RAY_LIST`; removing a missing key leaves the dict unchanged.
+
+  ```lisp
+  ray> (type (value (read-limits)))
+  I64
+  ray> (type (value (de (ser (read-limits)))))
+  I64
+  ray> (type (value (remove (read-limits) 'alloc)))
+  LIST
+  ```
+- A `RAY_LIST` when values are heterogeneous, are themselves containers (vectors / dicts / tables / functions), or need to stay unevaluated.  Dict literals always use this shape because the parser leaves expression values unevaluated until probed.  `(dict keys vals)` also always stores a `RAY_LIST`, even for a typed `vals` vector.  `group` returns this shape too: a `RAY_LIST` whose items are `RAY_I64` index vectors, one per distinct key.
+
+The outer values of a `group` result are a `LIST`; each item is an `I64` vector.  A numeric function that wants one vector of numbers rejects the outer list, so apply it to each item:
+
+```lisp
+ray> (group [1 1 2])
+{1:[0 1] 2:[2]}
+ray> (type (value (group [1 1 2])))
+LIST
+ray> (type (at (value (group [1 1 2])) 0))
+I64
+ray> (map count (value (group [1 1 2])))
+[2 1]
+ray> (sum (value (group [1 1 2])))
+error: type: sum: list elements must be numeric, got I64; usage: (sum <x: num, atom, vector or list>)
+ray> (type (value (dict ['a 'b] [1 2])))
+LIST
+```
 
 The `{…}` literal is the convenient surface but is narrower than the API.  The parser only emits two key shapes:
 
 - Bareword keys → `RAY_SYM` vec.  Identifier characters (letters, digits, `_`, `-`) are *all* interned as symbols — so `{1: "a"}` looks like an integer-keyed dict but actually stores the symbol named `"1"`, and `(at d 1)` with an `i64` atom will *miss*.
 - Quoted-string keys → `RAY_STR` vec.  A mix of bareword and quoted keys in the same literal falls back to a `RAY_LIST` of boxed atoms.
 
-Keys are distinct. `dict`, the `{…}` literal and a dict decoded with `de` or
+Rayfall dictionaries require distinct keys. `dict`, the `{…}` literal and a dict decoded with `de` or
 over IPC refuse a key equal to an earlier one, equal as a lookup compares them
 (a null equals a null, `-0.0` equals `0.0`), and the empty symbol, with a
 `domain` error that names the key:
 
 ```lisp
+ray> (dict [1 2] [10 20])
+{1:10 2:20}
 ray> {a: 1 a: 2}
 error: domain: dict: duplicate key `a`
 ray> (dict [1 2 1] [10 20 30])
 error: domain: dict: duplicate key 1
 ```
 
+In C, `ray_dict_new` consumes both inputs even on failure. It checks that
+both are lists or vectors with equal counts, but leaves key validation to
+the caller. Exclude the empty symbol and ensure keys are distinct under
+lookup equality. For example, `[1 2]` and `[10 20]` form a valid dictionary,
+but replacing the keys with `[1 1]` can produce a dictionary that serializes
+successfully and fails with `domain` on decode (`de` or IPC).
+
 To build a dict whose keys are real `RAY_I64` / `RAY_GUID` / temporal values — i.e. ones a numeric or temporal lookup atom will actually match, a number of another width included — use `(dict keys vals)` with an explicitly typed keys vector or call `ray_dict_new` from C.  `==` of two dicts whose keys differ in type matches their keys as `atom_eq` does.
 
 ```lisp
 ; Dictionary literal (curly braces)
 ray> {name: "Alice" age: 30 active: true}
-{name: "Alice" age: 30 active: true}
+{name:"Alice" age:30 active:true}
 
 ; Access by key
 ray> (set d {x: 10 y: 20})

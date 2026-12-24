@@ -70,9 +70,16 @@ every projection after it:
 ;   840 841
 ```
 
-Inside an aggregate, `my.X` can read a dictionary produced by an earlier
-projection. The aggregate sees the member itself, not the global `my.X`
-and not a slice of the member indexed by the group's source rows:
+That applies to arithmetic on the alias, as `p2` above shows. Inside an
+aggregate in a select without `by:`, which of the two an alias that shadows
+a source column reads depends on the other outputs of the select, so do not
+rely on it; give the alias a name that is no source column. The next
+section has the examples.
+
+Inside an aggregate, `my.X` can read the `X` member of a dictionary produced
+by an earlier projection ([#2793](https://github.com/RayforceDB/rayforce/issues/2793)).
+The aggregate sees the entire member, even when the group has fewer rows
+or the global `my.X` holds a different vector.
 
 ```lisp
 (set t (table [v g] (list [1 2 3 4] [0 0 0 1])))
@@ -87,6 +94,115 @@ select, a visible `let` binding of `my` or `my.X` can also hide the alias. Witho
 reads that column rather than looking up `X` in the alias. As with other
 [column aggregates](../language/math.md#first-last-nulls), it skips nulls:
 `[0Nl 22 33 0Nl]` gives `22` for `first` and `33` for `last`.
+
+Without `by:`, a later aggregate can read the single value of an earlier
+scalar aggregate such as `sum`, `count`, `min` or `avg` of a numeric column.
+Give the output a name that differs from every source column. In the
+first two queries, the plain name `my` reads the sum, even inside arithmetic.
+Avoid mixing the alias and a source column in the same aggregate argument.
+In the third query, `(+ my v)` uses the global `5` and the first value
+`300`, giving `305`.
+
+```lisp
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(set my 5)
+(at (select {my: (sum v) r: (first my) from: t}) 'r)       ; [2100]
+(at (select {my: (sum v) r: (count (+ my 0)) from: t}) 'r) ; [1]
+(at (select {my: (sum v) r: (first (+ my v)) from: t}) 'r) ; [305]
+```
+
+If `where:` keeps no rows or the source is empty, the sum is still one
+value. In this example `(first my)` then gives `0` and `(count my)` gives `1`.
+
+In tests, `(first (+ my 0))` still returns the sum after 64 nested
+additions of zero. The available stack varies by build and thread, so
+no stack size or nesting depth is guaranteed. The parser separately
+limits nesting to 1024 levels. On platforms that
+report thread stack bounds, if the binding walk detects too little stack
+space, `select` raises `limit` with the message
+`select: expression nested too deep for this thread's stack`.
+
+The planner sizes its output arrays to the select. Tests cover up to 130
+outputs, with `my: (sum v)` followed by separately named `(first my)` and
+`(count my)` outputs. These direct outputs do not consume hidden aggregate
+slots. The scalar aggregate split still has a 64-slot limit for hidden
+aggregates in arithmetic. The vector binding case below sizes storage by
+the reductions in independent scalar arithmetic instead: `(+ (sum x) 1)`
+uses one slot, `(+ (sum x) (max x))` two. Even 33 such pairs leave the
+vector in one cell, with or without a `where:` keeping rows.
+
+When `first` or `last` selects a vector from a list column, a later aggregate
+can read the vector itself. Independent scalar aggregate arithmetic keeps
+that vector in one cell; arithmetic on the vector can produce rows instead.
+
+```lisp
+(set tl (table [l] (list (list [1 2 3] [4 5]))))
+(at (select {a: (first l) r: (count a) from: tl}) 'a) ; (list [1 2 3])
+(at (select {a: (first l) r: (count a) from: tl}) 'r) ; [3]
+(at (select {a: (first l) r: (first a) from: tl}) 'r) ; [1]
+(at (select {a: (last l) r: (count a) from: tl}) 'r)  ; [2]
+```
+
+The deep arithmetic example above is specific to scalar aliases. A vector
+alias more than 32 levels inside an aggregate argument raises a `name`
+error, as can a scalar alias under non-elementwise calls such as `reverse`.
+
+The scalar aggregate rule does not cover an intermediate expression
+such as `k: (+ a 1)`. Its shape matters, as these examples with `t` show.
+
+```lisp
+(at (select {a: (sum v) k: (+ a 1) r: (first k) from: t}) 'r)       ; [2101]
+(at (select {a: (sum v) k: (+ a 1) r: (count k) from: t}) 'r)       ; [1]
+(at (select {a: (sum v) k: (+ a [1 2 3]) r: (count k) from: t}) 'r) ; [3 3 3]
+```
+
+When the output reuses the name of a source column, as `v: (sum v)` does,
+arithmetic on `v` in a later output reads the sum:
+
+```lisp
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(at (select {v: (sum v) r: (+ v 1) from: t}) 'r)   ; [2101]
+```
+
+What an aggregate of `v` reads in that select is not settled, and is not a
+guarantee. The current behaviour, recorded only to describe it: with
+`{v: (sum v) r: (count v) from: t}`, where every output is an aggregate,
+`r` is `[6]`, the source rows. Adding `s: v`, `s: 7` or
+`s: (+ (sum g) 1)` changes `r` to `[1]`, the sum; adding another aggregate
+such as `s: (sum g)` does not. Either reading may change. Do not rely on
+either one in a select without `by:`; give the output a name that is no
+source column. With `w: (sum v)`, `(count v)` reads the source column and
+`(+ w 1)` reads the sum, beside the other outputs tested here:
+
+```lisp
+(at (select {w: (sum v) r: (count v) from: t}) 'r)                  ; [6]
+(at (select {w: (sum v) r: (count v) s: (+ (sum g) 1) from: t}) 'r) ; [6]
+(at (select {w: (sum v) r: (count v) s: (+ w 1) from: t}) 's)       ; [2101]
+```
+
+Only the plain, unquoted name binds this way:
+
+- `(count 'my)` is a quoted symbol, not the output, and still counts the
+  source rows.
+- A function parameter named `my` takes precedence over the output, and a
+  `let` of `my` written inside the argument reads its own value.
+- An output written after the aggregate does not bind the name, so the
+  aggregate reads the global `my`.
+- Under `by:` the same reference is the `domain` error of an aggregate of an
+  alias, as the rules below describe.
+
+```lisp
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(set my (dict ['X 'Y] (list [10 20 30] 7)))
+(at (select {my: (sum v) r: (count my) from: t}) 'r)    ; [1]
+(at (select {my: (sum v) r: (first my) from: t}) 'r)    ; [2100]
+(at (select {my: (sum v) r: (count (+ my 0)) from: t}) 'r) ; [1]
+(at (select {my: (sum v) r: (first my) from: t where: (> v 9999)}) 'r) ; [0]
+(at (select {my: (sum v) r: (count 'my) from: t}) 'r)   ; [6]
+(at (select {r: (count my) my: (sum v) from: t}) 'r)    ; [2]
+((fn [my] (at (select {my: (sum v) r: (count my) from: t}) 'r)) [1 2 3]) ; [3]
+(at (select {my: (sum v) r: (count (do (let my [1 2 3]) my)) from: t}) 'r) ; [3]
+```
 
 Only projections see aliases. `where:` and `by:` are evaluated against the
 source table, so `where: (> notional 100000)` raises `schema` — filter on
@@ -566,6 +682,63 @@ through `eval`, and a lambda bound by a `let` in the
 projection and then called, `(do (let h (fn [x] (let y 1) (reverse x))) (h b))`
 ([#1654](https://github.com/RayforceDB/rayforce/issues/1654)).
 
+The query reads an output for such a verb, or an `if` whose condition holds
+one, 64 levels deep. Past that, a `select` whose output could read a column
+whole there (a whole-column verb, a lookup, `take`, `drop`, `substr`, a
+helper call, a `let`, a lambda run by `map` and its kin) raises
+`limit: select: expression nested too deep to plan (more than 64 levels)`,
+not an answer row by row; an `update`, which reads the whole columns
+otherwise, raises it for such an `if`, grouped by `by:` too. Under 63
+wrappers, `(+ 0 (+ 0 .. (if (> (reverse n) 2) 1 0)))` is refused, where 62
+answer as the direct call. Under `by:`, a `select` reads each group whole
+past that depth as well. An output past that depth that reads no column
+whole (elementwise calls, the query's own aggregates, an `if` whose
+condition reads only each row's own cell, an arm of an `if`) keeps its
+answer, however wide, up to 65,536 forms past that depth; more than that
+raises the same `limit`. A limit the evaluator raises on the way, such as
+`scopes: nested deeper than 64`, stays the answer. Only a query with no
+effect is refused so: one whose text or helpers write (an `insert`, a
+`set`, ...) keeps the reading it had, since a `do` in it may already have
+run, and a helper's body read past the depth keeps its per-row call
+([#2858](https://github.com/RayforceDB/rayforce/issues/2858)).
+
+An `if` whose condition holds such a verb below its head, `(if (> (reverse
+n) 1) a b)`, reads the condition once over the whole column (the rows
+`where:` keeps, each group's rows under `by:`), as the direct call does, and
+chooses per element of that value. An effect in one of its arms runs once,
+not once per row, and only when a row the query keeps takes the arm. An arm
+no kept row takes is not run, its effect included, and over no rows neither
+arm is: the column is then typed by an arm without an effect. With `T` a
+table with `n` `[1 2 3]` and `k` `[1 1 2]`, `(update {r: (+ n (if (> (reverse
+n) 1) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: T})` gives `[2 3
+3]` and adds 1 to `c` and to `d`, as `select` and the direct call do, where
+it read the `if` row by row and gave `[1 3 4]`. With `(> (reverse n) 0)` no
+row takes the else arm, so `d` is unchanged, where the `select` ran it once.
+Under `by: k` each group that takes an arm runs it once: `[11 2 13]` with the
+arms giving `10` and `0`, `c` up 2 and `d` up 1. An `update` under `where:`
+reads the verb over the whole table, as without the effect, and runs only
+an arm a row it keeps takes. An `if` inside such an arm chooses among the
+rows that take that arm, whether its own condition reads each row's cell or
+the whole column, and runs its arm once when one of them takes it: `(if (>
+(reverse n) 1) (if (> n 1) (do (set c (+ c 1)) 1) 0) 5)` gives `[0 1 5]` and
+adds 1 to `c` in both verbs, where the `update` gave `[5 1 1]` and added 2.
+With `(> n 2)` as the inner condition only the third row would take the
+inner arm, and the outer `if` sends that row to its else arm, so `c` is
+unchanged. Under a call that moves or combines rows the inner `if` is read
+for all rows, since a row that takes the arm may show another row's value:
+`(if (> (reverse n) 1) (reverse (if (> n 2) (do (set c (+ c 1)) 1) 0)) 5)`
+gives `[1 0 5]` and adds 1 to `c`. An effect in the inner condition keeps the
+reading it had. A call that raises `length` over such an `if` has run its
+effect once. Over an empty table, or a `where:` that keeps no row, neither
+arm runs, also when the condition is one value, `(> (reverse V) 1)` with `V`
+`[3]`, and
+`(update {r: (if (> (reverse n) 1) (do (set c 1) (* f 3.0)) (+ f 1.0)) from:
+E})` is an empty `F64` column. When every arm has an effect and no row takes
+either, nothing gives the value a type: it is a null `I64`, written to no row.
+The direct call evaluates both arms over a vector condition, so outside a
+query their effects happen whatever the condition holds
+([control flow](../language/control-flow.md)).
+
 A lookup of the rows counts as such a verb. In the body, an `in` or a
 `not-in` whose needle and set both hold the rows the helper is given
 (through `let`s and calls, as above) or a source column it reads by name,
@@ -650,6 +823,57 @@ aggregate reached only through an `if` arm whose test reads a
 row, one applied to a constant or a global, or passed in as an argument, and
 one nested more than 64 forms deep in the body keep the per-row call
 ([#1673](https://github.com/RayforceDB/rayforce/issues/1673)).
+
+An `if` over the rows given to such a helper is one value per row before the
+helper is called, in a `select` and an `update` alike: with `N` a global vector
+as long as the table and `A` bound to `(fn [x] (let y (+ x x)) (sum y))`,
+`(A (if (> v 1) (+ v N) 0))` sums the values the rows take, those `where:` keeps
+or each group's, as `(A (+ v N))` does, and an arm no row takes is not run. An
+`update` called the helper once per row, reading `N` whole in each. In an
+`update` with an effect, or with an arm that is itself a whole vector in each
+row, `(reverse N)`, the helper is still called per row
+([#3079](https://github.com/RayforceDB/rayforce/issues/3079)).
+
+In such an `update` with an effect, a global vector as long as the table that
+the expression reads only elementwise is each row's own value of it, and a
+call of a known pure global helper that reads its argument only elementwise
+is read as its body written in place: with `h` bound to
+`(fn [x] (let y (+ x x)) (if (> y 1) y x))`,
+`(if (> v 0) (do (set c (+ c 1)) (h (+ v N))) 0)` over `v` = `[1 2 3]` and
+`N` = `[4 5 6]` gives `[10 14 18]`, as `(+ (+ v N) (+ v N))` does, with `c`
+counting 3; under `where: (> v 1)` it gives `[0N 14 18]`, still counting 3.
+Each row read the whole `N` and the `update` answered a list of vectors, or a
+`type` error under `where:`. A helper in the test now gives each row's
+verdict, so an arm runs only for the rows that take it, and under `by:` a
+group not as long as `N` raises the `length` error the arithmetic written in
+place raises. So does a global vector or a literal of any other length than
+the table, `(h (+ v [4 5]))` over three rows, which answered a vector per row.
+A helper raises it only when each call is certain to read the argument. One
+it drops, `(fn [x] 7)`, or reads only in the arms of an `if` whose test reads
+no column, `(fn [x lo] (if (> lo 1) x 0))` called as `(cl (+ v N) N)`, as
+`(if (> N 1) (+ v N) 0)` written in place reads none, is passed whole, as
+before: over a table not as long as `N`, and under `by:` in every group, even
+one as long as `N`. So is every argument when only the rows a `where:` keeps
+are evaluated, as for an output with an aggregate. Likewise a test of the
+`update`'s own `if` is per row only when its value reads a column: with `f`
+bound to `(fn [x y] (let z y) x)`, `(> (f (* N 2) (+ v 1)) 6)` reads none,
+as `(> (* N 2) 6)` reads none, and raises nothing.
+Any other call still receives the whole vector, as before: a helper whose
+body reads its argument whole (`sum`, `count`, `reverse`, `map`) or binds it
+by a `let` in a nested `do`, `(fn [x] (do (let y (+ x x)) y))`, or reads,
+itself or in a helper it calls, `N` or any other global that is not a single
+value (so no row mixes its own value of `N` with the whole of the other), has
+an effect, calls itself, names a parameter `N` or is bound by the `update`
+itself, a computed head, and every helper when something else in the
+`update` may bind it, or a global it reads, again (a `set` or `let` of the
+name, also in a nested `do` or `if`, a lambda with an effect, a callback,
+`eval`), or something else in it reads `N` whole. So does a call past what
+is looked into: helpers nested more than 8 deep, more than 256 helper calls,
+or more than 32 names bound in one helper. A `let` written in the `update`
+is read whole too. To keep the old answer, a vector
+per row, bind the argument with a `let` in the `update` first:
+`(let w (+ v N)) (h w)`
+([#3080](https://github.com/RayforceDB/rayforce/issues/3080)).
 
 ```lisp
 (set t (table [g h] (list [0 1 0 1 0 1] [0N 2 3 0N 5 6])))
@@ -883,6 +1107,19 @@ beside another such helper that answers, as both written in the query do:
 `{a: (g) r: (h)}` with `h` the helper raising `type` raises `type`, where
 it gave `g`'s value and `h`'s rows
 ([#2481](https://github.com/RayforceDB/rayforce/issues/2481)). A helper
+with parameters, each handed a column or an atom, answers so too when its
+`if` has a condition of aggregates that reads no row column and arms that
+read no row column and are no literal vector: `((fn [i s] (if (> (sum i) 8)
+(+ (sum s) 1) 7)) i s)` raises `type`, as its direct call does, where it gave
+`[7 7 7 7]`; `(fn [i] (if (> (sum i) 5) (raise "mid") 0))` raises `mid`; and
+`(fn [i] (if (> (sum i) 5) (do (set n (+ n 1)) 7) 0))` is `[7]` with `n`
+counted once, where it gave `[0 0 0 0]`. Over no rows, as with a `where:`
+that keeps none, such a helper keeps its route and answers as it did:
+`(fn [o] (if (> (sum i) 5) (sum i) (sum s)))` called as `(g1 i)` gives
+no rows, where the same `if` with no parameter raises `type`. A helper handed
+a call, or whose arm reads the rows, keeps its route, and is still called
+cell by cell
+([#2342](https://github.com/RayforceDB/rayforce/issues/2342)). A helper
 written in place reads the names its caller binds, as its direct call does,
 so a builtin it calls through a `let` or a parameter of that caller is that
 builtin there too: with `G` a `let` of `.sys.exec`, the taken arm
@@ -1688,7 +1925,9 @@ the whole column too, as the direct call reads both arms over a vector
 condition: over a `SYM` column `s`, `(update {r: (if (> v 100) (sums s) 0)
 from: t})` raises `type`, as the `select` and the direct call do, where it
 gave `[0 0 0 0 0]`; an arm a literal condition never takes, `(if false
-(sums s) 0)`, is not read.
+(sums s) 0)`, is not read. An arm with an effect is not read so: no row
+takes it, so it is not run, `(if (> v 100) (do (set c 1) (sums s)) 0)` leaving
+`c` unchanged.
 Not yet covered
 ([#2153](https://github.com/RayforceDB/rayforce/issues/2153)): in an
 `update` under `where:`, a helper or a lambda written in place whose body
@@ -1757,7 +1996,7 @@ a column of indexes), and an aggregate inside a call such as
   The dotted name is that `at` for the helper's value too, so its column is
   placed as the column beside any other output, one with an effect such as
   `(set n 1)` among them ([#2591](https://github.com/RayforceDB/rayforce/issues/2591)).
-  The walk of a dotted name reads the container's member first and calls
+  A dotted name reads the container's member first and calls
   a function of that name only when there is no such member, so `P.count`
   over a table with a `count` column is that column.  Such a helper is
   called once too: `(fn [x] (+ x P.count))`, and one whose member is
@@ -1975,11 +2214,14 @@ the result would otherwise have two columns of that name, and only the key
 could be reached by it. Give the output another name. A key computed without a
 name (`by: (+ a 1)`) does not clash: when an output takes the name it would get,
 the key is called `key`.
+A by-dict that names a key twice (`by: {g: a g: b}`) is a `domain` error that
+names the key, ``select: duplicate by: key `g` ``.
 
 ```lisp
 (select {from: trades by: sym sym: (count qty)})            ; error: domain, output `sym`
 (select {from: trades by: [sym side] side: (sum qty)})      ; error: domain, output `side`
 (select {from: trades by: {k: sym} k: (sum qty)})           ; error: domain, output `k`
+(select {from: trades by: {k: sym k: side} n: (count qty)}) ; error: domain, by: key `k`
 (select {from: trades by: sym n: (count qty)})              ; columns sym n
 ```
 
@@ -2134,7 +2376,26 @@ inside arithmetic or an `if` too, and beside outputs that read the rows
 bound to `2` over three rows, `(* (sum c) 2)` is one row, `12` (`0` over no
 row), as an aggregate of the rows inside arithmetic is; `{a: (sum c) r: (* a
 2)}` is `6` and `12`; `(+ (sum c) n)` adds `6` to each row's `n`, and under
-a `where:` keeping two rows adds `4`. Beside outputs that read the rows, an
+a `where:` keeping two rows adds `4`. For outputs that also read rows,
+each of 65 outputs `(+ (sum c) n)`, or of 33
+outputs `(+ (+ (sum c) (prod c)) n)`, answers as it does alone
+([#2984](https://github.com/RayforceDB/rayforce/issues/2984)). An aggregate
+an `if` reaches only past its first test, in an arm or a later test, raises
+only when the `if` gets to it, as in the direct call: with `i` = `[3 1 4 1]`
+and `s` a SYM column, `(if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1))`
+is `[2 3]`, with or without a `where:`, and with the test `(> (sum i) 8)` it
+raises `type`; before, the select without a `where:` raised `type` either
+way ([#2971](https://github.com/RayforceDB/rayforce/issues/2971)). The rest
+of a chain, or an `if` in the arm taken, whose test is one value is decided
+the same way, so the scalar arm it reaches stays one value: `(if (> (sum i)
+50) (+ (sum s) 1) (> (sum i) 5) (+ [1 2] 1) 0)` with `where: (< i 2)` is
+`[0]`; a test that reads a row is still read per row. A select
+that answers answers as before, the arms' types together: `(if (> (sum i)
+5) 7 (avg [1 2]))` is `[7.0]`. A select whose outputs or `where:` have an
+effect still computes every such aggregate, so that no effect runs twice.
+This holds for an `if` written in the output itself; an `if` inside a named
+helper the output calls is still read with every aggregate computed first
+(#2971 remains open for that case). Beside outputs that read the rows, an
 output holding such an aggregate keeps the shape any output holding an
 aggregate has ([#2045](https://github.com/RayforceDB/rayforce/issues/2045)):
 when the evaluator assembles it, a vector as long as the kept rows is its
@@ -2176,7 +2437,7 @@ as a row output a vector of another length than the table is the
 through a table's column, an accessor (`d.dd`) or a call (`gp.read`), and
 a dict read by key (`(at my 'U)`), read as before. An earlier output named
 like the path's first segment hides the global, under `by:` as without it:
-the path walks the output's value, its member when the output is a dict
+the path reads the output's value, its member when the output is a dict
 (`(+ (sum v) my.X)` beside `my: (dict ['X] (list 5))` is each group's sum
 plus 5, as `(at my 'X)` reads it). If `my: (sum v)` supplies a number
 instead, `(count my.X)` raises `domain` with `by:` and `name` without it
@@ -2987,7 +3248,9 @@ tab
 
 An update output named twice is a `domain` error when the table holds no
 column of that name, since it would add two columns of one name; when the
-table holds the column, the first writes it.
+table holds the column, the first writes it. A grouped update (`by:`) refuses
+any output named twice, ``update: duplicate column name `a` ``, the table's
+columns included.
 
 ### Conditional Update
 
@@ -3008,6 +3271,13 @@ Set a column to a constant for matching rows:
 ```lisp
 (update {price: 0 from: 'tab where: (== volume 901)})
 ```
+
+If an update calls a closure that captured a native function supplied by
+an embedder, the native can read any column of the matching rows through
+`ray_env_get`. A column takes precedence over a global of the same name,
+even after the global that held the native is rebound. When only some rows
+match, this can require gathering every column, including strings and lists,
+even if the native only uses its argument.
 
 An aggregate in an update with `where:` is computed over the rows the
 `where:` keeps, as in a `select` with the same `where:`, whether it stands
@@ -3153,7 +3423,7 @@ over the new rows.
 
 ## Upsert
 
-The `upsert` function inserts new rows or updates existing ones based on a composite key formed from the table's leading columns. The second argument is the **key count** — the number of leading columns used as the match key. It must be in the range `1..min(ncols, 16)`; passing `0` is an error.
+The `upsert` function inserts new rows or updates existing ones based on a composite key formed from the table's leading columns. The second argument is the **key count** — the number of leading columns used as the match key. It must be in the range `1..ncols`; a count outside it (`0`, a negative count, or more than the table's columns) is a `domain` error. The key may also be a column-name symbol, `(upsert t 'Name row)`, which matches on that one column.
 
 ### Insert New Rows
 

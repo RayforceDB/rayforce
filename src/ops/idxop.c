@@ -5414,8 +5414,8 @@ ray_t* ray_idx_info_fn(ray_t* v) {
     return ray_index_info(v);
 }
 
-static const char* const k_enc_names[10] = {
-    "raw", "const", "for_bp", "delta_bp", "rle", "dict", "alp", "alp_rd", "str_dict", "fsst"
+static const char* const k_enc_names[RAY_ENC_N_CODES] = {
+    "raw", "const", "for_bp", "delta_bp", "rle", "dict", "alp", "alp_rd", "str_dict", "fsst", "guid_dict"
 };
 
 /* (.idx.info col) | (.idx.info table 'col): the column's format.  Reads
@@ -5464,15 +5464,15 @@ ray_t* ray_idx_info_vary_fn(ray_t** args, int64_t n) {
     r = dict_append_sym_i64(&keys, &vals, "gen", gen2 ? 2 : 0);
     if (RAY_IS_ERR(r)) goto fail;
 
-    ray_t* ek = ray_sym_vec_new(RAY_SYM_W64, 10);
-    ray_t* ev = RAY_IS_ERR(ek) ? ek : ray_list_new(10);
+    ray_t* ek = ray_sym_vec_new(RAY_SYM_W64, RAY_ENC_N_CODES);
+    ray_t* ev = RAY_IS_ERR(ek) ? ek : ray_list_new(RAY_ENC_N_CODES);
     if (RAY_IS_ERR(ek) || RAY_IS_ERR(ev)) {
         r = RAY_IS_ERR(ek) ? ek : ev;
         if (!RAY_IS_ERR(ek)) ray_release(ek);
         goto fail;
     }
     if (gen2) {
-        for (int k = 0; k < 10; k++) {
+        for (int k = 0; k < RAY_ENC_N_CODES; k++) {
             if (!ci.vectors[k]) continue;
             r = dict_append_sym_i64(&ek, &ev, k_enc_names[k], ci.vectors[k]);
             if (RAY_IS_ERR(r)) { if (!RAY_IS_ERR(ek)) ray_release(ek); if (!RAY_IS_ERR(ev)) ray_release(ev); goto fail; }

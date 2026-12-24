@@ -232,17 +232,17 @@ Write any table to a CSV file with `.csv.write`:
 ```text
 ┌────────┬───────┬────────────────────┐
 │ Symbol │ Price │        Qty         │
-│  SYM   │  I64  │        I64         │
+│  SYM   │  F64  │        I64         │
 ├────────┼───────┼────────────────────┤
-│ AAPL   │ 150   │ 100                │
-│ GOOG   │ 280   │ 200                │
-│ MSFT   │ 420   │ 50                 │
+│ AAPL   │ 150.0 │ 100                │
+│ GOOG   │ 280.0 │ 200                │
+│ MSFT   │ 420.0 │ 50                 │
 ├────────┴───────┴────────────────────┤
 │ 3 rows (3 shown) 3 columns (3 shown)│
 └─────────────────────────────────────┘
 ```
 
-Note that `f64` values written to CSV are read back as `i64` when they have no fractional part (150.0 becomes 150). This is expected — the CSV reader infers the narrowest type that fits.
+Note that `.csv.write` writes whole `f64` values with a `.0` (`150.0`), so the `Price` column is read back as `f64`; `Qty` holds integers and stays `i64`. A CSV file written by an older version or another tool may have `150`, which is read as `i64`; pass the types (`(.csv.read [SYMBOL F64 I64] "/tmp/trades.csv")`) to read it as `f64`.
 
 ## Next Steps
 

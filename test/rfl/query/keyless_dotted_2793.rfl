@@ -58,6 +58,22 @@ hits -- 123
 ;; no output named my: the global dict
 (at (select {c: (count my.X) f: (first my.X) from: t}) 'c) -- [3]
 (at (select {c: (count my.X) f: (first my.X) from: t}) 'f) -- [10]
+;; Distinct dictionary fields beside the conflicting global my (X: [10 20 30]).
+;; A field of the output dict is read from the output: Y exists only there.
+;; Expected values are counted and first-ed by hand: [7 8 9] has 3 and 7,
+;; [9 8 7 6] has 4 and 9, [1 2] has 2.  The global has no Y, so a read of Y
+;; that reached the global would be a name error, not 3 and 7.
+(set gT (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(at (select {my: (dict ['X 'Y] (list [1 2] [7 8 9])) c: (count my.Y) from: gT}) 'c) -- [3]
+(at (select {my: (dict ['X 'Y] (list [1 2] [7 8 9])) f: (first my.Y) from: gT}) 'f) -- [7]
+(at (select {my: (dict ['X 'Y] (list [1 2] [7 8 9])) c: (count my.X) from: gT}) 'c) -- [2]
+(at (select {my: (dict ['X] (list [9 8 7 6])) c: (count my.X) f: (first my.X) from: gT}) 'c) -- [4]
+(at (select {my: (dict ['X] (list [9 8 7 6])) c: (count my.X) f: (first my.X) from: gT}) 'f) -- [9]
+(select {my: (dict ['Y] (list [1 2])) c: (count my.X) from: gT}) !- name
+(select {my: (dict ['Y] (list [1 2])) f: (first my.X) from: gT}) !- name
+(set gT 0)
+;; keyless at-spelling (at my 'X) raises type here, so it is no oracle for
+;; my.X in this file; the comparison is by:-only (dotted_reducer_by_2793.rfl).
 ;; a let or a parameter around the query is read before an output (#2790),
 ;; with or without an earlier output named my
 (set LD (dict ['X] (list [7 8 9 10])))

@@ -394,7 +394,7 @@ A non-empty functional insert returns a new logical table view and always copies
 A same-key insert through a quoted symbol appends to the active segment in place when the binding is the only holder of the table: the symbol keeps the same table, and the cost follows the rows appended, not the rows the partition already holds. It copies the active segment and rebinds the symbol instead when the table or one of its columns is held elsewhere (a snapshot bound to another name, a query still running over it), and on the first insert after `.db.parted.get`, whose active segment is still the mapped file. The copy belongs to the binding alone, so the next insert appends in place again. A later key materializes a new tail. A failed insert leaves the table with the rows it had.
 
 !!! warning "Live-tail insert is not persistence"
-    Parted `insert` changes memory only. It does not modify partition directories, column files, `.d`, or `.sym`; process exit loses an unpersisted tail. Persist the completed physical partition explicitly at rollover, then reload the parted table if it should return to a fully mmap-backed view. See [`.db.parted.get`](../namespaces/db.md#db-parted-get) for the production pattern.
+    Parted `insert` changes memory only. It does not modify partition directories, column files, `.d`, or `.sym`; process exit loses an unpersisted tail. Persist the completed physical partition explicitly at rollover, then reload the parted table if it should return to a fully mmap-backed view. [`.db.parted.append`](../namespaces/db.md#db-parted-append) writes rows to their partition on disk. See [`.db.parted.get`](../namespaces/db.md#db-parted-get) for the production pattern.
 
 `upsert` is not supported on parted tables. Materialize a flat table or use an application-level update strategy when key-based replacement is required.
 
@@ -599,7 +599,8 @@ not collide between two processes writing into the same table, use `guid`.
 | `read-bytes` | unary | Read file contents as a `U8` byte vector, to EOF | `(read-bytes "file.bin")` |
 | `write` | binary | Write a string to a file | `(write "file.txt" "content")` |
 | `write-bytes` | binary | Write a `U8` byte vector to a file | `(write-bytes "file.bin" bytes)` |
-| `load` | unary | Load and evaluate a Rayfall script file. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set; absolute paths are used as given; a failure names every path tried | `(load "lib.rfl")` |
+| `load` | unary | Load and evaluate a Rayfall script file and answer its last value. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set, then below each directory of `RAYFORCE_PATH` in order (`:`-separated, `;` on Windows; empty entries skipped); the first that exists is evaluated, and a failure other than a missing file stops the search; absolute paths are used as given; a failure names the paths tried, in order, counting those past the message's 255 bytes as `and N more` | `(load "lib.rfl")` |
+| `require` | unary | Load a Rayfall script once: the file is found as `load` finds it, evaluated the first time, and every later `require` of the same file (by its real path, so a relative or absolute name or a symlink is one file) answers the first call's value without evaluating it again; a failed evaluation is not kept, so the next call evaluates the file again; a file required again while it is being evaluated is a `domain` error `require: circular` naming it | `(require "lib.rfl")` |
 
 `read` and `read-bytes` read until EOF rather than to the size the file
 reports. That matters for anything whose reported size is not its content
@@ -681,6 +682,7 @@ spills exactly as it did before.
 | `.db.parted.get` | variadic | Load partitioned table from root directory | `(.db.parted.get "db" 'trades)` |
 | `.db.parted.tables` | variadic | List table names under a parted root (from the most recent partition) | `(.db.parted.tables "db")` |
 | `.db.parted.fill` | variadic | Backfill missing tables across a parted db's partitions | `(.db.parted.fill "db")` |
+| `.db.parted.append` | variadic | Append a table's rows to one partition of a parted table on disk; the key is the last partition's (it grows) or later (a new partition); `rows` has the physical columns, no virtual key; optional `{index: bool, durable: bool}`; a table already mounted keeps its rows until the next `.db.parted.get` | `(.db.parted.append "db" 'trades 2024.01.16 new_trades)` |
 
 ## EAV (Entity-Attribute-Value)
 
@@ -691,7 +693,7 @@ Built-in support for triple stores. The EAV table has three columns: `e` (entity
 | `datoms` | nullary | Create an empty EAV table | `(datoms)` |
 | `assert-fact` | variadic | Append a triple (e, a, v) to the EAV table | `(assert-fact db 1 'name 100)` |
 | `retract-fact` | variadic | Remove a triple from the EAV table | `(retract-fact db 1 'name 100)` |
-| `scan-eav` | binary | Query EAV by attribute, returns (e, v) table | `(scan-eav db 'name)` |
+| `scan-eav` | variadic (2 or 3 arguments) | Query EAV by attribute, returns (e, v) table; with an entity before the attribute, returns that entity's value | `(scan-eav db 'name)` |
 | `pull` | binary | Entity-centric retrieval — returns all attributes as dict | `(pull db 1)` → `{name:100 age:30}` |
 | `sym-name` | unary | Resolve integer sym IDs to symbols (passthrough for sym atoms) | `(sym-name 0)` |
 

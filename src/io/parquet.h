@@ -45,6 +45,20 @@ ray_t* ray_parquet_parted_files(const char* const* paths, size_t npaths, const c
 ray_t* ray_parquet_splayed(const char* path, const char* dir);
 ray_t* ray_parquet_parted(const char* path, const char* root, const char* table);
 
+/* Flat Parquet writer (src/io/parquet_write.c): writes an I64/F64/STR table
+ * to `path` as OPTIONAL INT64/DOUBLE/BYTE_ARRAY columns, uncompressed
+ * DATA_PAGE V1 pages with PLAIN values and RLE definition levels, row groups
+ * of at most group_rows rows and pages of at most page_rows rows. Borrows
+ * table; answers an owned row-count atom or error. The file is written to
+ * its own temp file `<path>.<pid>.<seq>.tmp` (created with O_EXCL) and
+ * published by rename: a failure leaves an existing path as it was and
+ * removes only that temp file. INT64_MIN, F64 NaN/infinity and empty STR cells
+ * are written as nulls. */
+ray_t* ray_parquet_write(ray_t* table, const char* path, int64_t group_rows, int64_t page_rows);
+ray_t* ray_parquet_write_fn(ray_t** args, int64_t n);
+/* Strict UTF-8 (no overlongs, surrogates, or code points above U+10FFFF). */
+bool ray_parquet_utf8_valid(const uint8_t* p, size_t n);
+
 /* Raw Snappy block (Parquet framing). Exact input/output lengths required.
  * Exposed internally for codec regression tests. */
 bool ray_parquet_snappy(const uint8_t* src, size_t len, uint8_t* dst, size_t size);
@@ -74,6 +88,12 @@ void    ray_parquet_test_unstage_keep(bool keep);
 /* Test seam: on, a publication fails its destination's directory sync after
  * the rename, so the import answers an error with its output in place. */
 void    ray_parquet_test_publish_sync_fail(bool fail);
+/* Test seam: the nth I/O step of the next .parquet.write (each write, then
+ * flush, close, sync re-open, fsync, rename) fails with EIO (0 = off); the
+ * seam disarms once it fires, and _site names the step it fired at
+ * ("write", "flush", "close", "open", "sync", "rename"; NULL if it did not). */
+void    ray_parquet_test_write_fail_after(int64_t nth);
+const char* ray_parquet_test_write_fail_site(void);
 #endif
 
 /* Returns NULL for a non-Parquet source; otherwise an owned table/error.

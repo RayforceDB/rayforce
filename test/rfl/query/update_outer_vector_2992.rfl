@@ -1,0 +1,20 @@
+;; An outer row's V is the vector for the inner update, whether a global
+;; V is absent, as long as T, or shorter (#2992).
+(set O (table [id V] (list [1 2] (list [1 2 3 4 5] [6 7 8 9 10]))))
+(set T (table [n] (list [1 2 3 4 5])))
+(set c 0)
+(at (update {r: (if (> id 0) (+ (at V 0) (at (update {q: (if (> n 2) (do (set c (+ c 1)) (+ V 0)) 0) from: T}) 'q)) 0) from: O}) 'r) -- (list [1 1 4 5 6] [6 6 14 15 16])
+c -- 6
+(set V [10 11 12 13 14])
+(at (update {r: (if (> id 0) (+ (at V 0) (at (update {q: (if (> n 2) (do (set c (+ c 1)) (+ V 0)) 0) from: T}) 'q)) 0) from: O}) 'r) -- (list [1 1 4 5 6] [6 6 14 15 16])
+c -- 12
+V -- [10 11 12 13 14]
+(set V [7 7])
+(at (update {r: (if (> id 0) (+ (at V 0) (at (update {q: (if (> n 2) (do (set c (+ c 1)) (+ V 0)) 0) from: T}) 'q)) 0) from: O}) 'r) -- (list [1 1 4 5 6] [6 6 14 15 16])
+c -- 18
+V -- [7 7]
+
+;; A real global still follows a rebinding between rows.
+(set V [10 11 12 13 14])
+(set replaceV (fn [] (set V [20 21 22 23 24])))
+(at (update {r: (if (> n 2) (do (replaceV) (+ V 0)) 0) from: T}) 'r) -- [0 0 12 23 24]

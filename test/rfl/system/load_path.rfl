@@ -1,0 +1,87 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; load_path.rfl — a relative `load` path is looked for in the working
+;; directory, then below RAYFORCE_HOME, then below each RAYFORCE_PATH entry
+;; in order (#2089).  ':' separates the entries here (';' on Windows).
+;;
+;; Layout under /tmp/rfl_lp (the runner's private scratch root):
+;;   proj/  home/  a/  b/   each holds lib.rfl, which sets lib_where to the
+;;                          directory's name and answers it
+;;   b/only.rfl             only in b: records its `source`, answers 42
+;;   empty/                 a working directory with nothing in it
+;;   c:d/lib.rfl            a home whose name holds ':'
+;;   notdir                 a file, named as a directory
+;; Every case runs a subprocess from proj/ or empty/ and names the home and
+;; the entries relative to it (../a), so neither the length of the scratch
+;; root nor a ':' in it changes what is split or what a message says.  Both
+;; variables are set or unset explicitly, so none inherits the runner's.
+(.sys.exec "rm -rf /tmp/rfl_lp && mkdir -p /tmp/rfl_lp/proj /tmp/rfl_lp/home /tmp/rfl_lp/a /tmp/rfl_lp/b /tmp/rfl_lp/empty /tmp/rfl_lp/c:d && : > /tmp/rfl_lp/notdir")
+(.sys.exec "for d in proj home a b c:d; do printf '(set lib_where \"%s\")\nlib_where\n' $d > /tmp/rfl_lp/$d/lib.rfl; done")
+(.sys.exec "printf '%s\n' '(set only_src (at (.sys.args) (quote source)))' '42' > /tmp/rfl_lp/b/only.rfl")
+(.sys.exec "printf '%s\n' '(set r (load \"only.rfl\"))' '(println (str-join (list only_src (as (quote str) r)) \"|\"))' > /tmp/rfl_lp/only.rfl")
+(.sys.exec "printf '%s\n' '(println (load \"lib.rfl\"))' > /tmp/rfl_lp/lib.rfl")
+(.sys.exec "printf '%s\n' '(load \"zz.rfl\")' > /tmp/rfl_lp/miss.rfl")
+
+;; the file only in the second entry: it is evaluated, `source` is its path,
+;; and load answers the script's last value
+(.sys.exec "unset RAYFORCE_HOME; cd /tmp/rfl_lp/empty && RAYFORCE_PATH=../a:../b $OLDPWD/rayforce ../only.rfl </dev/null 2>&1 | grep -qxF '../b/only.rfl|42'") -- 0
+;; the same with absolute entries, when the scratch root holds no ':'
+(.sys.exec "unset RAYFORCE_HOME; cd /tmp/rfl_lp/empty && D=$(cd .. && pwd) && case $D in *:*) exit 0;; esac; RAYFORCE_PATH=$D/a:$D/b $OLDPWD/rayforce ../only.rfl </dev/null 2>&1 | grep -qxF \"$D/b/only.rfl|42\"") -- 0
+
+;; precedence, one step at a time: the working directory, then the home,
+;; then the entries in order
+(.sys.exec "cd /tmp/rfl_lp/proj && RAYFORCE_HOME=../home RAYFORCE_PATH=../a:../b $OLDPWD/rayforce ../lib.rfl </dev/null 2>&1 | grep -qx proj") -- 0
+(.sys.exec "cd /tmp/rfl_lp/empty && RAYFORCE_HOME=../home RAYFORCE_PATH=../a:../b $OLDPWD/rayforce ../lib.rfl </dev/null 2>&1 | grep -qx home") -- 0
+(.sys.exec "unset RAYFORCE_HOME; cd /tmp/rfl_lp/empty && RAYFORCE_PATH=../a:../b $OLDPWD/rayforce ../lib.rfl </dev/null 2>&1 | grep -qx a") -- 0
+(.sys.exec "unset RAYFORCE_HOME; cd /tmp/rfl_lp/empty && RAYFORCE_PATH=../b:../a $OLDPWD/rayforce ../lib.rfl </dev/null 2>&1 | grep -qx b") -- 0
+
+;; empty entries (leading, doubled, trailing) are skipped and a trailing
+;; slash on an entry is accepted: `source` has no doubled slash
+(.sys.exec "unset RAYFORCE_HOME; cd /tmp/rfl_lp/empty && RAYFORCE_PATH=:../a::../b/: $OLDPWD/rayforce ../only.rfl </dev/null 2>&1 | grep -qxF '../b/only.rfl|42'") -- 0
+(.sys.exec "unset RAYFORCE_HOME; cd /tmp/rfl_lp/empty && RAYFORCE_PATH=::: $OLDPWD/rayforce ../miss.rfl </dev/null 2>&1 | grep -qxF 'error: io: load \"zz.rfl\": No such file or directory'") -- 0
+
+;; a home holding ':' is still one literal directory
+(.sys.exec "unset RAYFORCE_PATH; cd /tmp/rfl_lp/empty && RAYFORCE_HOME=../c:d $OLDPWD/rayforce ../lib.rfl </dev/null 2>&1 | grep -qx c:d") -- 0
+(.sys.exec "unset RAYFORCE_PATH; cd /tmp/rfl_lp/empty && RAYFORCE_HOME=../c:d $OLDPWD/rayforce ../miss.rfl </dev/null 2>&1 | grep -qxF 'error: io: load \"zz.rfl\": No such file or directory (also tried \"../c:d/zz.rfl\")'") -- 0
+
+;; missing everywhere: io, naming every path tried in order
+(.sys.exec "cd /tmp/rfl_lp/empty && RAYFORCE_HOME=../home RAYFORCE_PATH=../a:../b $OLDPWD/rayforce ../miss.rfl </dev/null 2>&1 | grep -qxF 'error: io: load \"zz.rfl\": No such file or directory (also tried \"../home/zz.rfl\", \"../a/zz.rfl\", \"../b/zz.rfl\")'") -- 0
+(.sys.exec "unset RAYFORCE_HOME; cd /tmp/rfl_lp/empty && RAYFORCE_PATH=../a $OLDPWD/rayforce ../miss.rfl </dev/null 2>&1 | grep -qxF 'error: io: load \"zz.rfl\": No such file or directory (also tried \"../a/zz.rfl\")'") -- 0
+;; the script that failed to load exits non-zero
+(.sys.exec "unset RAYFORCE_HOME; cd /tmp/rfl_lp/empty && RAYFORCE_PATH=../a $OLDPWD/rayforce ../miss.rfl </dev/null >/dev/null 2>&1; [ $? -ne 0 ]") -- 0
+
+;; more paths than the 255-byte message holds.  Each long entry is
+;; ../<40 digits>/<n>, so its candidate is 52 bytes.  The message names
+;; the first candidates whole, in order, and counts the rest, so the named
+;; ones and the count add up to all five candidates, the home included.
+(.sys.exec "cd /tmp/rfl_lp/empty && L=$(printf '%040d' 0) && RAYFORCE_HOME=../home RAYFORCE_PATH=../$L/1:../$L/2:../$L/3:../$L/4 $OLDPWD/rayforce ../miss.rfl </dev/null 2>&1 | grep -qxF \"error: io: load \\\"zz.rfl\\\": No such file or directory (also tried \\\"../home/zz.rfl\\\", \\\"../$L/1/zz.rfl\\\", \\\"../$L/2/zz.rfl\\\", \\\"../$L/3/zz.rfl\\\" and 1 more)\"") -- 0
+;; a first entry too long to name: only the home is named, three counted
+(.sys.exec "cd /tmp/rfl_lp/empty && L=$(printf '%040d' 0) && RAYFORCE_HOME=../home RAYFORCE_PATH=../$L/$L/$L/$L/$L:../a:../b $OLDPWD/rayforce ../miss.rfl </dev/null 2>&1 | grep -qxF 'error: io: load \"zz.rfl\": No such file or directory (also tried \"../home/zz.rfl\" and 3 more)'") -- 0
+;; a home too long to name: no path is cut, all three are counted
+(.sys.exec "cd /tmp/rfl_lp/empty && L=$(printf '%040d' 0) && RAYFORCE_HOME=../$L/$L/$L/$L/$L RAYFORCE_PATH=../a:../b $OLDPWD/rayforce ../miss.rfl </dev/null 2>&1 | grep -qxF 'error: io: load \"zz.rfl\": No such file or directory (also tried 3 paths)'") -- 0
+;; ... and with only the home set, that message is the one from before
+;; RAYFORCE_PATH: the home's path, cut at 255 bytes
+(.sys.exec "unset RAYFORCE_PATH; cd /tmp/rfl_lp/empty && L=$(printf '%040d' 0) && M=$(printf 'load \"zz.rfl\": No such file or directory (also tried \"../%s/%s/%s/%s/%s/zz.rfl\")' $L $L $L $L $L | head -c 255) && RAYFORCE_HOME=../$L/$L/$L/$L/$L $OLDPWD/rayforce ../miss.rfl </dev/null 2>&1 | grep -qxF \"error: io: $M\"") -- 0
+
+;; a load argument too long to leave room for the count: the argument is
+;; cut, marked "..." inside its quotes, so the complete count still fits.
+;; 200 z + .rfl (204 bytes), five missing entries: 197 bytes of it are kept
+(.sys.exec "Z=$(printf '%0200d' 0 | tr 0 z) && printf '(load \"%s.rfl\")\n' $Z > /tmp/rfl_lp/long1.rfl && K=$(printf '%0197d' 0 | tr 0 z) && unset RAYFORCE_HOME; cd /tmp/rfl_lp/empty && RAYFORCE_PATH=../a:../b:../c:../d:../e $OLDPWD/rayforce ../long1.rfl </dev/null 2>&1 | grep -qxF \"error: io: load \\\"$K...\\\": No such file or directory (also tried 5 paths)\"") -- 0
+;; ... and a longer one (x/<200 z>/<200 z>.rfl, 408 bytes, still a missing
+;; file): the whole count, two quotes, at most 255 bytes
+(.sys.exec "Z=$(printf '%0200d' 0 | tr 0 z) && printf '(load \"x/%s/%s.rfl\")\n' $Z $Z > /tmp/rfl_lp/long2.rfl && unset RAYFORCE_HOME; cd /tmp/rfl_lp/empty && M=$(RAYFORCE_PATH=../a:../b:../c:../d:../e $OLDPWD/rayforce ../long2.rfl </dev/null 2>&1); M=${M#error: io: } && case $M in 'load \"x/zzz'*'...\": No such file or directory (also tried 5 paths)') ;; *) exit 1;; esac && [ $(printf '%s' \"$M\" | tr -cd '\"' | wc -c) -eq 2 ] && [ $(printf '%s' \"$M\" | wc -c) -le 255 ]") -- 0
+
+;; an absolute path never consults the home or the entries
+(.sys.exec "printf '(load \"/tmp/rfl_lp/nowhere.rfl\")\n' > /tmp/rfl_lp/abs.rfl; cd /tmp/rfl_lp/empty && RAYFORCE_HOME=../home RAYFORCE_PATH=../a:../b $OLDPWD/rayforce ../abs.rfl </dev/null 2>&1 | grep -qxF 'error: io: load \"/tmp/rfl_lp/nowhere.rfl\": No such file or directory'") -- 0
+
+;; a failure other than "does not exist" on an earlier candidate stops the
+;; search and is what is reported: a directory in a ...
+(.sys.exec "mkdir -p /tmp/rfl_lp/a/only.rfl; unset RAYFORCE_HOME; cd /tmp/rfl_lp/empty && RAYFORCE_PATH=../a:../b $OLDPWD/rayforce ../only.rfl </dev/null 2>&1 | grep -qxF 'error: io: load \"../a/only.rfl\": is a directory'") -- 0
+(.sys.exec "rmdir /tmp/rfl_lp/a/only.rfl") -- 0
+;; ... an entry that is a file, not a directory, before one that holds
+;; the file ...
+(.sys.exec "unset RAYFORCE_HOME; cd /tmp/rfl_lp/empty && RAYFORCE_PATH=../notdir:../b $OLDPWD/rayforce ../only.rfl </dev/null 2>&1 | grep -qxF 'error: io: load \"../notdir/only.rfl\": Not a directory'") -- 0
+;; ... and an unreadable file in the home (root reads it anyway: skipped)
+(.sys.exec "printf '1\n' > /tmp/rfl_lp/home/only.rfl && chmod 000 /tmp/rfl_lp/home/only.rfl; [ \"$(id -u)\" = 0 ] || (cd /tmp/rfl_lp/empty && RAYFORCE_HOME=../home RAYFORCE_PATH=../b $OLDPWD/rayforce ../only.rfl </dev/null 2>&1 | grep -qxF 'error: io: load \"../home/only.rfl\": Permission denied')") -- 0
+(.sys.exec "rm -f /tmp/rfl_lp/home/only.rfl") -- 0
+
+(.sys.exec "rm -rf /tmp/rfl_lp")

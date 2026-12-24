@@ -2318,6 +2318,52 @@ static test_result_t test_impure_builtin_by_alias(void) {
     PASS();
 }
 
+/* A captured native can read a column absent from the query text (#3044). */
+static ray_t* captured_read_b(ray_t* x) {
+    (void)x;
+    ray_t* b = ray_env_get(ray_sym_intern("b", 1));
+    if (!b) return ray_error("name", "b");
+    ray_retain(b);
+    return b;
+}
+static ray_t* captured_identity(ray_t* x) { ray_retain(x); return x; }
+
+static test_result_t check_captured_update(ray_t* fn, const char* want, bool core) {
+    TEST_ASSERT_TRUE(fn && !RAY_IS_ERR(fn));
+    TEST_ASSERT_EQ_I(ray_env_bind(ray_sym_intern("probe", 5), fn), RAY_OK);
+    ray_release(fn);
+    char out[128];
+    own_answer("(do (set t (table [a b s] (list [1 2 3 4 5 6 7 8 9 10]"
+               " [10 20 30 40 50 60 70 80 90 100] [\"a\" \"bb\" \"c\" \"d\" \"e\" \"f\" \"g\" \"h\" \"i\" \"jj\"])))"
+               " (set f ((fn [h] (fn [x] (h x))) probe)) 0)", out, sizeof out);
+    TEST_ASSERT_STR_EQ(out, "0");
+    static const char* states[] = { "0", "(set probe 0)", "(set b [7 7])" };
+    for (int i = 0; i < 3; i++) {
+        own_answer(states[i], out, sizeof out);
+        TEST_ASSERT_STR_EQ(out, i == 2 ? "[7 7]" : "0");
+        /* The core probe deliberately violates its contract to detect a
+         * copy of b. Only the global, if present, should be visible. */
+        const char* expected = core ? (i == 2 ? "[7 7]" : "ERR name") : want;
+        own_answer("(at (at (update {from: t where: (> a 8) r: (f a)}) 'r) [8 9])", out, sizeof out);
+        TEST_ASSERT_FMT(strcmp(out, expected) == 0, "new column, state %d: %s", i, out);
+        own_answer("(at (at (update {from: t where: (> a 8) b: (f a)}) 'b) [8 9])", out, sizeof out);
+        TEST_ASSERT_FMT(strcmp(out, expected) == 0, "existing column, state %d: %s", i, out);
+    }
+    PASS();
+}
+static test_result_t test_captured_update_native(void) {
+    return check_captured_update(ray_fn_unary("probe", 0, captured_read_b), "[90 100]", false);
+}
+static test_result_t test_captured_update_special(void) {
+    return check_captured_update(ray_fn_unary("probe", RAY_FN_SPECIAL_FORM, captured_read_b), "[90 100]", false);
+}
+static test_result_t test_captured_update_identity(void) {
+    return check_captured_update(ray_fn_unary("probe", 0, captured_identity), "[9 10]", false);
+}
+static test_result_t test_captured_update_core(void) {
+    return check_captured_update(ray_fn_core_unary("probe", 0, captured_read_b), NULL, true);
+}
+
 /* A native the core did not make takes its arguments whole on every route
  * of a select (#2586), as the direct call and update give them: the
  * column once without by:, each group's rows under by:, the rows a where:
@@ -3719,6 +3765,70 @@ static test_result_t test_eval_distinct_guid_oom(void) {
     PASS();
 }
 
+/* ---- Test: the keyless bind's aggregates past 64, short of memory ----
+ * A keyless select binds every aggregate of one value its outputs hold
+ * (#2984); past the first 64 its arrays grow on the heap.  Fail each of
+ * the four growths 600 aggregates take: the select is the oom error,
+ * neither its where: nor an output with an effect has run, the heap
+ * it took is given back, and the same select then answers whole. */
+static int64_t bind_grow_i64(const char* src) {
+    ray_t* r = ray_eval_str(src);
+    int64_t v = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 ? r->i64 : INT64_MIN;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r);
+    else if (r) ray_release(r);
+    return v;
+}
+
+static test_result_t test_eval_scalar_agg_bind_grow_oom(void) {
+    enum { W = 600 };
+    ray_t* s = ray_eval_str("(do (set _bt (table [n] (list [1 2 3]))) (set _bc 2) (set _bk 0) "
+                            "(set _bump (fn [x] (do (set _bk (+ _bk 1)) x))) 0)");
+    TEST_ASSERT_TRUE(s && !RAY_IS_ERR(s));
+    ray_release(s);
+    size_t cap = 64 + (size_t)W * 32;
+    char* q = (char*)malloc(cap);
+    TEST_ASSERT_NOT_NULL(q);
+    size_t at = (size_t)snprintf(q, cap, "(set _br (select {from: _bt where: (_bump (> n 1)) z: (_bump n)");
+    for (int j = 0; j < W; j++) at += (size_t)snprintf(q + at, cap - at, " r%d: (+ (sum _bc) n)", j);
+    snprintf(q + at, cap - at, "}))");
+    /* the reference: how often the effects run, and the heap it leaves */
+    ray_t* r = ray_eval_str(q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    int64_t runs = bind_grow_i64("_bk");
+    TEST_ASSERT_TRUE(runs > 0);
+    TEST_ASSERT_EQ_I(bind_grow_i64("(count (key _br))"), W + 1);
+    TEST_ASSERT_EQ_I(bind_grow_i64("(sum (at _br 'r599))"), 13);
+    for (int64_t nth = 1; nth <= 4; nth++) {
+        ray_release(ray_eval_str("(do (set _bk 0) (set _br 0))"));
+        ray_mem_stats_t m0, m1;
+        ray_mem_stats(&m0);
+        ray_query_test_fail_bind_grow(nth);
+        r = ray_eval_str(q);
+        ray_query_test_fail_bind_grow(0);
+        ray_mem_stats(&m1);
+        bool oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
+        if (r && RAY_IS_ERR(r)) ray_error_free(r);
+        else if (r) ray_release(r);
+        TEST_ASSERT_FMT(oom, "nth %lld: not the oom error", (long long)nth);
+        TEST_ASSERT_FMT(bind_grow_i64("_bk") == 0, "nth %lld: an effect ran", (long long)nth);
+        TEST_ASSERT_FMT(bind_grow_i64("_br") == 0, "nth %lld: a partial answer", (long long)nth);
+        TEST_ASSERT_FMT(m1.sys_current <= m0.sys_current, "nth %lld: %lld bytes kept", (long long)nth,
+                        (long long)(m1.sys_current - m0.sys_current));
+        /* the same select, the hook disarmed, answers whole */
+        r = ray_eval_str(q);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        ray_release(r);
+        TEST_ASSERT_EQ_I(bind_grow_i64("_bk"), runs);
+        TEST_ASSERT_EQ_I(bind_grow_i64("(count (key _br))"), W + 1);
+        TEST_ASSERT_EQ_I(bind_grow_i64("(sum (at _br 'r64))"), 13);
+        TEST_ASSERT_EQ_I(bind_grow_i64("(sum (at _br 'r599))"), 13);
+        TEST_ASSERT_EQ_I(bind_grow_i64("(sum (at _br 'z))"), 5);
+    }
+    free(q);
+    PASS();
+}
+
 /* ---- Test: a cancelled guid distinct answers "cancel", never the hashset ----
  * The kernel declines to the hashset when it is short of memory, but not
  * when it is cancelled.  Cancel each of its three dispatches in turn (the
@@ -3785,12 +3895,15 @@ static bool cdpg_counts_by_k(ray_t* r, const char* col, int64_t* u, int64_t n) {
  * slot table.  Fail the first, then the last, partition's table: the query
  * answers "oom", never a table whose counts are short.  Disarmed, it answers
  * the counts of the two-pass form.  A where: keeps the select off the fused
- * single-key kernel, and the route is forced to the slices. */
+ * single-key kernel, and the route is forced to the slices; an F32 value,
+ * which the bounded kernel does not read, keeps it off the group map
+ * (cd_scatter_by_map), on the row map and this kernel (below, a literal
+ * output beside the count does: the map takes only counts). */
 static test_result_t test_eval_cd_group_partition_oom(void) {
     if (!ray_pool_get() || ray_pool_total_workers(ray_pool_get()) < 2)
         SKIP("no pool to dispatch to");
     enum { NG = 100000 };   /* above the 50000 groups the per-group slices take */
-    ray_t* t = ray_eval_str("(set _ct (table [k x] (list (% (til 300000) 100000) (% (* (til 300000) 7919) 1000003))))");
+    ray_t* t = ray_eval_str("(set _ct (table [k x] (list (% (til 300000) 100000) (as 'F32 (% (* (til 300000) 7919) 1000003)))))");
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
     ray_release(t);
     static int64_t want[NG], got[NG];
@@ -3843,7 +3956,7 @@ static test_result_t test_eval_cd_group_partition_oom(void) {
     long long pv_bad = 0;
     for (long long nth = 1; nth <= 128 && pv_ok; nth++) {
         ray_cdpg_test_fail_slots(nth);
-        ray_t* r = ray_eval_str("(select {from: _cg by: g u: (count (distinct v)) m: (max b)})");
+        ray_t* r = ray_eval_str("(select {from: _cg by: g u: (count (distinct v)) m: (max b) one: 1})");
         ray_cdpg_test_fail_slots(0);
         bool is_oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
         if (r && RAY_IS_ERR(r)) ray_error_free(r);
@@ -5344,6 +5457,59 @@ static test_result_t test_eval_in_by_where_runs(void) {
                         cases[i].q, (long long)runs, (long long)cases[i].runs);
     }
     ray_t* drop = ray_eval_str("(set _WT 0)");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
+/* A helper's if whose arm not taken raises is written into the keyless
+ * select with the arm taken in every arm once the written if raised
+ * (#2342): the conditions that found that arm are asked once, not again
+ * for the second writing.  Answers, errors and the grouped form (which
+ * asks none) are as before. */
+static test_result_t test_eval_if_twin_probes(void) {
+    ray_t* t = ray_eval_str("(do (set _IT (table [i s k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2]))) "
+                            "(set _Id (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 3))) (> (sum i) 5) 7 0))) "
+                            "(set _In (fn [i s] (if (> (sum i) 50) (+ (sum i) (sum (til 3))) (> (sum i) 5) 7 0))) "
+                            "(set _Iv (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 3))) (> (sum i) 5) [7 8] 0))) "
+                            "(set _If (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 3))) (> (sum i) 5) 7.5 0))) 0)");
+    TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
+    ray_release(t);
+    /* `q`: the select, `col` its output read, `want` that output, or `err`
+     * the select's error; `probes`: the conditions asked */
+    static const struct { const char* q; const char* col; const char* want; const char* err; int64_t probes; } cases[] = {
+        { "(select {r: (_Id i s) from: _IT})", "r", "[7]", NULL, 2 },
+        { "(select {r: (_Id i s) from: _IT where: (> i 1)})", "r", "[7]", NULL, 2 },
+        { "(select {r: (_Id i s) from: _IT where: (> i 100)})", "r", "[0]", NULL, 2 },
+        { "(select {r: (+ 1 (_Id i s)) from: _IT})", "r", "[8]", NULL, 2 },
+        { "(select {r: (_Id i s) total: (sum i) from: _IT})", "r", "[7]", NULL, 2 },
+        { "(select {r: (_Id i s) total: (sum i) from: _IT})", "total", "[9]", NULL, 2 },
+        { "(select {r: (_If i s) from: _IT})", "r", "[7.5]", NULL, 2 },
+        { "(select {r: (_In i s) from: _IT})", "r", "[7]", NULL, 2 },
+        { "(select {r: (_Iv i s) from: _IT})", "r", "[7 8]", NULL, 2 },
+        { "(select {r: (_Id i s) from: _IT by: k})", "r", "[7 0]", NULL, 0 },
+        { "(select {r: (_Id i s) a: (if (> (sum i) 5) (distinct [7 7 3]) i) b: i from: _IT})", NULL, NULL, "length", 2 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char q[512];
+        if (cases[i].err) snprintf(q, sizeof q, "%s", cases[i].q);
+        else snprintf(q, sizeof q, "(identical (at %s '%s) %s)", cases[i].q, cases[i].col, cases[i].want);
+        int64_t p0 = ray_if_twin_probes_for_test;
+        ray_t* r = ray_eval_str(q);
+        int64_t probes = ray_if_twin_probes_for_test - p0;
+        TEST_ASSERT_FMT(r != NULL, "%s: no value", q);
+        if (cases[i].err) {
+            bool ok = RAY_IS_ERR(r) && strcmp(ray_err_code(r), cases[i].err) == 0;
+            if (RAY_IS_ERR(r)) { ray_error_free(r); ray_error_clear(); } else ray_release(r);
+            TEST_ASSERT_FMT(ok, "%s: not %s", q, cases[i].err);
+        } else {
+            bool ok = !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+            if (RAY_IS_ERR(r)) { ray_error_free(r); ray_error_clear(); } else ray_release(r);
+            TEST_ASSERT_FMT(ok, "%s: not %s", q, cases[i].want);
+        }
+        TEST_ASSERT_FMT(probes == cases[i].probes, "%s: %lld conditions asked, not %lld",
+                        q, (long long)probes, (long long)cases[i].probes);
+    }
+    ray_t* drop = ray_eval_str("(do (set _IT 0) (set _Id 0) (set _In 0) (set _Iv 0) (set _If 0))");
     if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
     PASS();
 }
@@ -11772,6 +11938,104 @@ static test_result_t test_query_time_pool(void) {
     PASS();
 }
 
+/* The milliseconds and the limit a limit error names: true when its
+ * message reads "query time N ms exceeds --query-time L ms". */
+static bool qt_limit_msg(ray_t* err, long long* ms, long long* lim) {
+    if (!err || !RAY_IS_ERR(err) || strcmp(ray_err_code(err), "limit") != 0) return false;
+    const char* m = ray_err_msg(err);
+    const char* p = m ? strstr(m, "query time ") : NULL;
+    return p && sscanf(p, "query time %lld ms exceeds --query-time %lld ms", ms, lim) == 2;
+}
+
+/* A nested request returns the outer one to its own clock: its start, its
+ * absolute deadline, the time it had run when found past, and a first
+ * interpreter checkpoint back that reads the clock (the sparse ones read
+ * it every QT_SPARSE-th visit only).  The outer request runs 20 ms past a
+ * 1 ms limit before the inner one begins; the inner one runs interpreter
+ * checkpoints under a budget of its own, or none (journaled).  Back in the
+ * outer request, its first evaluation is cancelled, and its limit error
+ * names at least the 20 ms it ran before the inner request and its own
+ * limit.  Both with the outer deadline found past before the inner request
+ * began, and not yet looked at. */
+static test_result_t test_query_time_nested_outer_clock(void) {
+    for (int found = 0; found < 2; found++) {
+        for (int inner_limited = 0; inner_limited < 2; inner_limited++) {
+            ray_query_time_set_limit(1);
+            ray_query_time_save_t outer, inner;
+            ray_query_time_begin(&outer, true);
+            qt_spin_ms(20);
+            if (found) TEST_ASSERT_TRUE(ray_query_time_expired());
+            ray_query_time_set_limit(60000);
+            ray_query_time_begin(&inner, inner_limited);
+            for (int i = 0; i < 3; i++) {
+                ray_t* v = ray_eval_str("(+ 1 2)");
+                TEST_ASSERT_FMT(v && !RAY_IS_ERR(v) && v->i64 == 3,
+                                "the inner request was stopped (found %d, limited %d)",
+                                found, inner_limited);
+                ray_release(v);
+            }
+            ray_t* ir = ray_query_time_end(&inner, qt_ok());
+            TEST_ASSERT_FMT(ir && !RAY_IS_ERR(ir), "the inner request was refused");
+            ray_release(ir);
+            /* the first interpreter checkpoint back stops the outer request */
+            ray_t* c = ray_eval_str("(+ 1 2)");
+            TEST_ASSERT_FMT(c && RAY_IS_ERR(c),
+                            "the outer request evaluated past its deadline (found %d, limited %d)",
+                            found, inner_limited);
+            TEST_ASSERT_STR_EQ(ray_err_code(c), "cancel");
+            ray_t* r = ray_query_time_end(&outer, c);
+            long long ms = -1, lim = -1;
+            TEST_ASSERT_FMT(qt_limit_msg(r, &ms, &lim), "no limit error from the outer request");
+            ray_error_free(r);
+            TEST_ASSERT_FMT(lim == 1, "the outer request reports limit %lld, not its own 1", lim);
+            TEST_ASSERT_FMT(ms >= 20,
+                            "the outer request reports %lld ms run, under the 20 ms it ran "
+                            "before the inner one (found %d, limited %d)",
+                            ms, found, inner_limited);
+            TEST_ASSERT_FALSE(ray_interrupted());
+        }
+    }
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
+/* The request after one stopped at its limit starts clean: its first
+ * interpreter checkpoint reads the clock, and its limit error names its
+ * own limit and its own time run, not the 30 ms the stopped one ran. */
+static test_result_t test_query_time_next_after_limit(void) {
+    ray_query_time_set_limit(1);
+    ray_query_time_save_t s;
+    ray_query_time_begin(&s, true);
+    qt_spin_ms(30);
+    ray_t* c = ray_eval_str("(+ 1 2)");
+    TEST_ASSERT_FMT(c && RAY_IS_ERR(c), "evaluated past the deadline");
+    ray_t* r = ray_query_time_end(&s, c);
+    long long ms = -1, lim = -1;
+    TEST_ASSERT_FMT(qt_limit_msg(r, &ms, &lim), "no limit error from the first request");
+    ray_error_free(r);
+    TEST_ASSERT_FMT(ms >= 30 && lim == 1, "first request: %lld ms, limit %lld", ms, lim);
+
+    ray_query_time_set_limit(2);
+    int64_t t0 = ray_time_now_ns();
+    ray_query_time_begin(&s, true);
+    qt_spin_ms(4);
+    c = ray_eval_str("(+ 1 2)");
+    TEST_ASSERT_FMT(c && RAY_IS_ERR(c), "the next request's first checkpoint skipped the clock");
+    TEST_ASSERT_STR_EQ(ray_err_code(c), "cancel");
+    r = ray_query_time_end(&s, c);
+    int64_t ran_ms = (ray_time_now_ns() - t0) / 1000000;
+    ms = lim = -1;
+    TEST_ASSERT_FMT(qt_limit_msg(r, &ms, &lim), "no limit error from the next request");
+    ray_error_free(r);
+    TEST_ASSERT_FMT(lim == 2, "the next request reports limit %lld, not its own 2", lim);
+    TEST_ASSERT_FMT(ms >= 4 && ms <= ran_ms,
+                    "the next request reports %lld ms run; it ran %lld ms (4 ms or more)",
+                    ms, (long long)ran_ms);
+    TEST_ASSERT_FALSE(ray_interrupted());
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
 /* --- NFO get/set --- */
 static test_result_t test_eval_nfo_getset(void) {
     ray_t* old_nfo = ray_eval_get_nfo();
@@ -13073,6 +13337,8 @@ static test_result_t test_splayed_append_restricted(void) {
         "(.db.splayed.append \"/tmp/rf_append_restricted/t\" (table [a] (list [1])))")));
     TEST_ASSERT_TRUE(restricted_expr_returns_access(ray_test_tmp(
         "(.db.splayed.set \"/tmp/rf_append_restricted/t\" (table [a] (list [1])))")));
+    TEST_ASSERT_TRUE(restricted_expr_returns_access(ray_test_tmp(
+        "(.db.parted.append \"/tmp/rf_append_restricted\" 't 2024.01.15 (table [a] (list [1])))")));
     TEST_ASSERT_EQ_I(access(ray_test_tmp("/tmp/rf_append_restricted"), F_OK), -1);
     PASS();
 }
@@ -18285,7 +18551,7 @@ static const char* const k_rs_skip[] = {
     "xcols", "xgroup", "ungroup", "fkeys", "unify", "datoms", "assert-fact",
     "retract-fact", "scan-eav", "pull", "rule", "query", "dl-program", "dl-add-edb",
     "dl-stratify", "dl-eval", "dl-query", "dl-provenance", "dl-free", "println", "show",
-    "print", "read", "write", "read-bytes", "write-bytes", "load", "exit",
+    "print", "read", "write", "read-bytes", "write-bytes", "load", "require", "exit",
     "read-value", "read-limits", "eval", "parse", "resolve", "timeit",
     "env", "get", "del", "rc", "rand", "guid",
     ".emb.hnsw.build", ".emb.hnsw.free", ".emb.hnsw.set", ".emb.hnsw.get", ".emb.hnsw.info", ".emb.knn", ".emb.ann",
@@ -19747,6 +20013,10 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/pmap", test_eval_pmap, lang_setup, lang_teardown },
     { "lang/eval/builtin_by_own_object", test_builtin_by_own_object, lang_setup, lang_teardown },
     { "lang/eval/impure_builtin_by_alias", test_impure_builtin_by_alias, lang_setup, lang_teardown },
+    { "lang/eval/captured_update_native", test_captured_update_native, lang_setup, lang_teardown },
+    { "lang/eval/captured_update_special", test_captured_update_special, lang_setup, lang_teardown },
+    { "lang/eval/captured_update_identity", test_captured_update_identity, lang_setup, lang_teardown },
+    { "lang/eval/captured_update_core", test_captured_update_core, lang_setup, lang_teardown },
     { "lang/eval/native_takes_whole", test_native_takes_whole, lang_setup, lang_teardown },
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
     { "lang/eval/pmap_embedder_fn", test_pmap_embedder_fn, lang_setup, lang_teardown },
@@ -19770,6 +20040,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/distinct_guid_skewed", test_eval_distinct_guid_skewed, lang_setup, lang_teardown },
     { "lang/eval/distinct_guid_table_growth", test_eval_distinct_guid_table_growth, lang_setup, lang_teardown },
     { "lang/eval/distinct_guid_oom", test_eval_distinct_guid_oom, lang_setup, lang_teardown },
+    { "lang/eval/scalar_agg_bind_grow_oom", test_eval_scalar_agg_bind_grow_oom, lang_setup, lang_teardown },
     { "lang/eval/cd_group_partition_oom", test_eval_cd_group_partition_oom, lang_setup, lang_teardown },
     { "lang/eval/distinct_guid_cancel", test_eval_distinct_guid_cancel, lang_setup, lang_teardown },
     { "lang/eval/insert_upsert_rollback_index", test_eval_insert_upsert_rollback_index, lang_setup, lang_teardown },
@@ -19814,6 +20085,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/empty_vector_builtin_type_sweep", test_eval_empty_vector_builtin_type_sweep, lang_setup, lang_teardown },
     { "lang/eval/empty_update_builtin_sweep", test_eval_empty_update_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/in_by_where_runs", test_eval_in_by_where_runs, lang_setup, lang_teardown },
+    { "lang/eval/if_twin_probes", test_eval_if_twin_probes, lang_setup, lang_teardown },
     { "lang/eval/refold_deferred_cancel", test_eval_refold_deferred_cancel, lang_setup, lang_teardown },
     { "lang/eval/empty_count_delete_builtin_sweep", test_eval_empty_count_delete_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },
@@ -19986,6 +20258,8 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/query_time_with_cancels", test_query_time_with_cancels, lang_setup, qt_teardown },
     { "lang/eval/query_time_huge_limit", test_query_time_huge_limit, lang_setup, qt_teardown },
     { "lang/eval/query_time_pool", test_query_time_pool, lang_setup, qt_teardown },
+    { "lang/eval/query_time_nested_outer_clock", test_query_time_nested_outer_clock, lang_setup, qt_teardown },
+    { "lang/eval/query_time_next_after_limit", test_query_time_next_after_limit, lang_setup, qt_teardown },
     { "lang/eval/nfo_getset", test_eval_nfo_getset, lang_setup, lang_teardown },
     { "lang/eval/restricted_set_get", test_eval_restricted_set_get, lang_setup, lang_teardown },
     { "lang/eval/try_handler_error", test_eval_try_handler_error, lang_setup, lang_teardown },
