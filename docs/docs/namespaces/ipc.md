@@ -24,6 +24,7 @@ Connect to a Rayforce server (`./rayforce -p <port>`) and exchange messages. A c
 | [`.ipc.reply.err`](#deferred-sync-replies) | binary | restricted | Complete deferred request `token` with an error carrying `message`; returns `true`. If an earlier reply is pending, transmission and read resumption wait for it |
 | [`.ipc.deferred`](#deferred-sync-replies) | variadic | — | How many deferred sync requests are outstanding on the calling thread (its poll loop). Allowed under `-U` |
 | [`.ipc.rxtime`](#ipc-rxtime) | variadic | restricted | Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force |
+| [`.ipc.hangup`](#ipc-hangup) | variadic | restricted | Read or set whether a sync request whose client hung up (closed, reset or half-closed its connection) stops at its next checkpoint with a cancel error (off by default); returns the setting in force |
 | [`.ipc.arrived`](#ipc-arrived) | variadic | — | When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known |
 
 ## `.ipc.open` { #ipc-open }
@@ -307,6 +308,28 @@ With it off, the server reads every connection exactly as before. Restricted: it
 ```lisp
 (.ipc.rxtime 1)   ;; => 1 (0 where it is not built)
 (.ipc.rxtime)     ;; => 1
+```
+
+## `.ipc.hangup` { #ipc-hangup }
+
+Signature: `(.ipc.hangup)` reads whether a sync request whose client hung up is stopped; `(.ipc.hangup 1)` turns that on and `(.ipc.hangup 0)` off. Returns the setting in force, `0` or `1`. **Off by default**, and back to off in a new runtime. Embedders set it with [`ray_ipc_hangup_cancel_set`](../c-api/core.md#ray_ipc_hangup_cancel_set-ray_ipc_hangup_cancel).
+
+The server evaluates one request at a time. A sync request whose client has gone (killed, timed out, disconnected) still holds every other client until it ends, and nobody reads its answer. With the setting on:
+
+- **What stops:** a sync request (a string or an expression, its `.ipc.on.sync` hook included) whose client closed its connection, reset it, or **half-closed** it, stops at its next cancel checkpoint, as at a client's cancel, and answers `cancel` with the message `the client of this request hung up`. The query log records it with status `cancel`. A sync `.ipc.send` the request is waiting in forwards a cancel to its own server and waits for that server's answer, as for a client's Ctrl-C.
+- **Half-close:** a client that shuts down only its sending side (`shutdown(SHUT_WR)`, a `nc -N`-style client) after sending its request, and then waits to read the answer, **is taken as gone**: its request is cancelled and the answer it waits for is the cancel. The server cannot tell such a client from one that left. Do not turn the setting on for clients that half-close.
+- **What is never stopped by it:** an async request (no client waits for it), a REPL line, the startup script, timers, and a sync request written to the journal (`-l`/`-L` or `.log.open`: replay runs it to its end, so a stop live would leave a state recovery does not rebuild).
+- **Nested requests:** a request served while another waits in a sync send is watched for its own client only. When it returns, the outer request is watched again, and if the outer client left meanwhile the outer request stops at its first checkpoint back.
+- **How it looks:** only the thread evaluating the request looks, at most every 10 ms, at its checkpoints, with a peek that leaves any bytes the client sent behind its request in the socket. Pool workers never look; they stop as at a cancel. A client that sent more bytes and is still connected is not gone.
+- **Not a rollback:** what the request had already bound stays bound, as at a cancel.
+
+With it off, a sync request whose client hung up runs to its end, or to `--query-time`, as before. One exception holds in both settings: a sync request's `.time.sleep` ends when its client hangs up, with the same `cancel` error.
+
+Restricted: it changes how the server treats every client. A journaled call keeps the live setting during replay.
+
+```lisp
+(.ipc.hangup 1)   ;; => 1
+(.ipc.hangup)     ;; => 1
 ```
 
 ## `.ipc.arrived` { #ipc-arrived }

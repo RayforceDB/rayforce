@@ -126,6 +126,21 @@ typedef struct {
 void     ray_query_time_begin(ray_query_time_save_t* save, bool limited);
 ray_t*   ray_query_time_end(const ray_query_time_save_t* save, ray_t* result);
 bool     ray_query_time_expired(void);
+/* The hang-up watch (#2505; ray_ipc_hangup_cancel_set in rayforce.h).
+ * begin starts watching the request the calling thread evaluates with
+ * `probe` (NULL: not watched) and saves an outer request's watch; end
+ * gives it back, and the outer request's next checkpoint probes at once.
+ * stop ends the watch of the running request early (it was journaled).
+ * The checkpoints of the thread that began a watch, never a pool
+ * worker's, call the probe now and then and, when it answers true, raise
+ * the request cancel; fired answers whether that happened to the running
+ * request.  check probes now, for a wait no checkpoint bounds. */
+typedef struct { bool (*probe)(void); bool fired; } ray_hangup_save_t;
+void     ray_hangup_watch_begin(ray_hangup_save_t* save, bool (*probe)(void));
+void     ray_hangup_watch_stop(void);
+void     ray_hangup_watch_end(const ray_hangup_save_t* save);
+bool     ray_hangup_fired(void);
+bool     ray_hangup_check(void);
 /* The calling thread is one of the pool's workers (src/core/pool.c). */
 bool     ray_pool_on_worker(void);
 /* Pool windows that woke a worker while counting was armed (a counter),

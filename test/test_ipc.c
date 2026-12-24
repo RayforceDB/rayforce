@@ -7539,6 +7539,324 @@ static test_result_t test_ipc_cancel_outer_byte_at_nested_start(void) {
 #endif
 }
 
+/* ---- #2505: .ipc.hangup, stop a sync request whose client hung up ----
+ * The request is entered as the server enters one (ray_ipc_request_enter_
+ * for_test: a sync request on the server end of a socket pair) and run on
+ * this thread with ray_eval_str; its client is the other end.  Off, the
+ * default, nothing but .time.sleep looks at the client; on, the request's
+ * checkpoints do. */
+#if defined(DEBUG) && !defined(RAY_OS_WINDOWS)
+/* busy for 10 s on the clock unless stopped, then 1: a request not
+ * stopped fails the test instead of hanging it */
+#define HU_LOOP    "(do (set __hu_t (+ (.time.mono) 10000)) (while (< (.time.mono) __hu_t) 0) 1)"
+#define HU_PLOOP   "(do (set __hu_t (+ (.time.mono) 10000)) (while (< (.time.mono) __hu_t) (sum (til 1000000))) 1)"
+/* busy for 300 ms on the clock, on every build, then 5 */
+#define HU_BOUNDED "(do (set __hu_t (+ (.time.mono) 300)) (while (< (.time.mono) __hu_t) 0) 5)"
+#define HU_GONE    "the client of this request hung up"
+
+static int hu_unix_pair(int* client, int* server) {
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) return -1;
+    *client = fds[0]; *server = fds[1];
+    return 0;
+}
+
+/* How a client goes: an orderly close (FIN), a half-close (it shuts down
+ * its sending side and could still read) or a reset (RST). */
+enum { HU_CLOSE, HU_HALF, HU_RESET };
+static void hu_hang_up(int* c, int how) {
+    if (how == HU_HALF) { shutdown(*c, SHUT_WR); return; }
+    if (how == HU_RESET) {
+        struct linger lg = { .l_onoff = 1, .l_linger = 0 };
+        setsockopt(*c, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+    }
+    close(*c);
+    *c = -1;
+}
+
+typedef struct { int* c; int how; long after_ms; } hu_later_t;
+static void* hu_later_fn(void* arg) {
+    hu_later_t* l = (hu_later_t*)arg;
+    sleep_ms(l->after_ms);
+    hu_hang_up(l->c, l->how);
+    return NULL;
+}
+
+static bool hu_is(ray_t* r, const char* code, const char* msg) {
+    return r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), code) == 0 &&
+           (!msg || (ray_err_msg(r) && strcmp(ray_err_msg(r), msg) == 0));
+}
+static bool hu_is_i64(ray_t* r, int64_t v) {
+    return r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == v;
+}
+
+static void hu_reset(void) {
+    ray_ipc_hangup_cancel_set(false);
+    ray_ipc_cancel_state_reset_for_test();
+    ray_clear_interrupt();
+}
+#endif
+
+/* Off, the default: a busy request whose client closed or reset runs to
+ * its end, and .time.sleep still ends on the hang-up, as before. */
+static test_result_t test_ipc_hangup_off(void) {
+#if defined(DEBUG) && !defined(RAY_OS_WINDOWS)
+    hu_reset();
+    TEST_ASSERT_FALSE(ray_ipc_hangup_cancel());
+    bool ran[2] = { false, false }, slept_out = false, fired = true;
+    int64_t took = -1;
+    for (int how = 0; how < 2; how++) {
+        int c, s;
+        if (tcp_loop_pair(&c, &s) != 0) SKIP("no loopback TCP pair");
+        ray_ipc_request_enter_for_test(s, -1);
+        hu_hang_up(&c, how == 0 ? HU_CLOSE : HU_RESET);
+        sleep_ms(20);
+        ray_t* r = ray_eval_str(HU_BOUNDED);
+        ran[how] = hu_is_i64(r, 5);
+        drop(r);
+        if (how == 0) {
+            fired = ray_hangup_fired();
+            int64_t t0 = ray_time_now_ms();
+            r = ray_eval_str("(.time.sleep 10000)");
+            took = ray_time_now_ms() - t0;
+            slept_out = hu_is(r, "cancel", HU_GONE);
+            drop(r);
+        }
+        ray_ipc_request_leave_for_test();
+        close(s);
+    }
+    hu_reset();
+    TEST_ASSERT(ran[0], "off, a request whose client closed was stopped");
+    TEST_ASSERT(ran[1], "off, a request whose client reset was stopped");
+    TEST_ASSERT(!fired, "off, the watch fired");
+    TEST_ASSERT_FMT(slept_out && took < 5000,
+                    ".time.sleep no longer ends on a hang-up when off (%lld ms)", (long long)took);
+    PASS();
+#else
+    SKIP("needs the DEBUG request hooks and POSIX sockets");
+#endif
+}
+
+/* On: a busy request (an interpreter loop; a row-parallel query in a loop)
+ * whose client closes stops at a checkpoint and answers cancel; the next
+ * request on this thread starts clean. */
+static test_result_t hu_on_busy(bool parallel) {
+#if defined(DEBUG) && !defined(RAY_OS_WINDOWS)
+    const char* src = parallel ? HU_PLOOP : HU_LOOP;
+    hu_reset();
+    ray_ipc_hangup_cancel_set(true);
+    int c, s;
+    if (hu_unix_pair(&c, &s) != 0) { hu_reset(); SKIP("no socketpair"); }
+    ray_ipc_request_enter_for_test(s, -1);
+    hu_later_t l = { &c, HU_CLOSE, 150 };
+    pthread_t tid;
+    bool started = pthread_create(&tid, NULL, hu_later_fn, &l) == 0;
+    int64_t t0 = ray_time_now_ms();
+    ray_t* r = started ? ray_eval_str(src) : NULL;
+    int64_t took = ray_time_now_ms() - t0;
+    if (started) pthread_join(tid, NULL);
+    bool stopped = hu_is(r, "cancel", NULL);
+    drop(r);
+    bool fired = ray_hangup_fired();
+    ray_ipc_request_leave_for_test();
+    close(s);
+    /* cleanup: nothing of it is left for the next request */
+    bool after_clean = !ray_hangup_fired() && !ray_interrupted() && !ray_request_cancelled();
+    int c2, s2;
+    bool next_ok = false;
+    if (hu_unix_pair(&c2, &s2) == 0) {
+        ray_ipc_request_enter_for_test(s2, -1);
+        r = ray_eval_str(HU_BOUNDED);
+        next_ok = hu_is_i64(r, 5) && !ray_hangup_fired();
+        drop(r);
+        ray_ipc_request_leave_for_test();
+        close(c2); close(s2);
+    }
+    hu_reset();
+    TEST_ASSERT(started, "the hang-up thread started");
+    TEST_ASSERT(stopped, "on, the busy request was not stopped by its client's close");
+    TEST_ASSERT_FMT(took < 5000, "the stop took %lld ms", (long long)took);
+    TEST_ASSERT(fired, "the stop is not the hang-up watch's");
+    TEST_ASSERT(after_clean, "the request's watch or cancel outlived it");
+    TEST_ASSERT(next_ok, "the next request did not run to its end");
+    PASS();
+#else
+    (void)parallel;
+    SKIP("needs the DEBUG request hooks and POSIX sockets");
+#endif
+}
+static test_result_t test_ipc_hangup_on_loop(void)     { return hu_on_busy(false); }
+static test_result_t test_ipc_hangup_on_parallel(void) { return hu_on_busy(true); }
+
+/* On: an orderly close, a half-close and a reset all count as gone (a
+ * half-closed client that still reads is taken as gone: the documented
+ * cost).  A client that only sent more bytes is still there, and the
+ * check reads none of them: they wait for the server's next read. */
+static test_result_t test_ipc_hangup_fin_reset_pending(void) {
+#if defined(DEBUG) && !defined(RAY_OS_WINDOWS)
+    hu_reset();
+    ray_ipc_hangup_cancel_set(true);
+    static const char* const names[] = { "a close", "a half-close", "a reset" };
+    bool stopped[3] = { false, false, false };
+    for (int how = 0; how < 3; how++) {
+        int c, s;
+        if (tcp_loop_pair(&c, &s) != 0) { hu_reset(); SKIP("no loopback TCP pair"); }
+        ray_ipc_request_enter_for_test(s, -1);
+        hu_hang_up(&c, how);
+        ray_t* r = ray_eval_str(HU_LOOP);
+        stopped[how] = hu_is(r, "cancel", NULL) && ray_hangup_fired();
+        drop(r);
+        ray_ipc_request_leave_for_test();
+        if (c >= 0) close(c);
+        close(s);
+    }
+    /* pending input: bytes from a client still there do not stop it, and
+     * after a half-close behind them they are all still there to read */
+    int c, s;
+    if (tcp_loop_pair(&c, &s) != 0) { hu_reset(); SKIP("no loopback TCP pair"); }
+    bool sent = send(c, "abc", 3, 0) == 3;
+    sleep_ms(20);
+    ray_ipc_request_enter_for_test(s, -1);
+    ray_t* r = ray_eval_str(HU_BOUNDED);
+    bool ran = hu_is_i64(r, 5) && !ray_hangup_fired();
+    drop(r);
+    ray_ipc_request_leave_for_test();
+    ray_ipc_request_enter_for_test(s, -1);
+    hu_hang_up(&c, HU_HALF);
+    r = ray_eval_str(HU_LOOP);
+    bool half_stopped = hu_is(r, "cancel", NULL);
+    drop(r);
+    ray_ipc_request_leave_for_test();
+    char buf[8] = {0};
+    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    ssize_t n = recv(s, buf, sizeof buf, 0);
+    ssize_t eof = recv(s, buf + 4, 1, 0);
+    close(c); close(s);
+    hu_reset();
+    for (int how = 0; how < 3; how++)
+        TEST_ASSERT_FMT(stopped[how], "on, %s did not stop the request", names[how]);
+    TEST_ASSERT(sent, "the client sent its bytes");
+    TEST_ASSERT(ran, "a client that sent more bytes was taken as gone");
+    TEST_ASSERT(half_stopped, "a half-close behind pending bytes did not stop the request");
+    TEST_ASSERT_FMT(n == 3 && memcmp(buf, "abc", 3) == 0 && eof == 0,
+                    "the pending bytes were consumed: read %zd, then %zd", n, eof);
+    PASS();
+#else
+    SKIP("needs the DEBUG request hooks and POSIX sockets");
+#endif
+}
+
+/* A request served while an outer one waits in a sync send neither
+ * inherits nor clears the outer one's watch.  The outer client leaving
+ * during the nested request stops the outer one at its first checkpoint
+ * back; an outer request already stopped stays stopped after it. */
+static test_result_t test_ipc_hangup_nested(void) {
+#if defined(DEBUG) && !defined(RAY_OS_WINDOWS)
+    hu_reset();
+    ray_ipc_hangup_cancel_set(true);
+    int c1, s1, c2, s2;
+    if (hu_unix_pair(&c1, &s1) != 0) { hu_reset(); SKIP("no socketpair"); }
+    if (hu_unix_pair(&c2, &s2) != 0) { close(c1); close(s1); hu_reset(); SKIP("no socketpair"); }
+    /* the outer client leaves while the nested request runs */
+    ray_ipc_request_enter_for_test(s1, -1);
+    ray_ipc_request_enter_for_test(s2, -1);
+    hu_hang_up(&c1, HU_CLOSE);
+    sleep_ms(20);
+    ray_t* r = ray_eval_str(HU_BOUNDED);
+    bool nested_ran = hu_is_i64(r, 5) && !ray_hangup_fired();
+    drop(r);
+    ray_ipc_request_leave_for_test();
+    bool outer_first = ray_interrupted();   /* its first checkpoint back */
+    bool outer_fired = ray_hangup_fired();
+    ray_ipc_request_leave_for_test();
+    close(s1);
+    hu_reset();
+    ray_ipc_hangup_cancel_set(true);
+    /* the outer request is stopped first; a nested one runs all the same,
+     * and the outer one is still stopped after it */
+    if (hu_unix_pair(&c1, &s1) != 0) { close(c2); close(s2); hu_reset(); SKIP("no socketpair"); }
+    ray_ipc_request_enter_for_test(s1, -1);
+    hu_hang_up(&c1, HU_CLOSE);
+    r = ray_eval_str(HU_LOOP);
+    bool outer_stopped = hu_is(r, "cancel", NULL) && ray_hangup_fired();
+    drop(r);
+    ray_ipc_request_enter_for_test(s2, -1);
+    bool nested_clean = !ray_hangup_fired() && !ray_request_cancelled();
+    r = ray_eval_str("(+ 1 2)");
+    bool nested_ok = hu_is_i64(r, 3);
+    drop(r);
+    ray_ipc_request_leave_for_test();
+    bool outer_kept = ray_hangup_fired() && ray_request_cancelled();
+    ray_ipc_request_leave_for_test();
+    close(s1); close(c2); close(s2);
+    hu_reset();
+    TEST_ASSERT(nested_ran, "the nested request took the outer client's hang-up");
+    TEST_ASSERT(outer_first && outer_fired, "the outer request ran on past its first checkpoint back");
+    TEST_ASSERT(outer_stopped, "the outer request was not stopped");
+    TEST_ASSERT(nested_clean && nested_ok, "the nested request inherited the outer one's stop");
+    TEST_ASSERT(outer_kept, "the nested request cleared the outer one's stop");
+    PASS();
+#else
+    SKIP("needs the DEBUG request hooks and POSIX sockets");
+#endif
+}
+
+/* On: a request waiting in an outbound sync send whose own client hangs
+ * up forwards a cancel to its server, whose cancel reply ends the wait. */
+static test_result_t test_ipc_hangup_sync_send(void) {
+#if defined(DEBUG) && !defined(RAY_OS_WINDOWS)
+    if (access("./rayforce", X_OK) != 0) SKIP("needs the ./rayforce binary");
+    const char* dir = "/tmp/ipc_hangup_send";
+    uint16_t port = serve_server(dir);
+    if (!port) serve_stop(dir);
+    TEST_ASSERT(port, "server started");
+    int64_t h = connect_retry(port);
+    if (h < 0) serve_stop(dir);
+    TEST_ASSERT(h >= 0, "connected to the spawned server");
+    hu_reset();
+    ray_ipc_hangup_cancel_set(true);
+    int c, s;
+    if (hu_unix_pair(&c, &s) != 0) { ray_ipc_close(h); serve_stop(dir); hu_reset(); SKIP("no socketpair"); }
+    ray_ipc_request_enter_for_test(s, -1);
+    hu_later_t l = { &c, HU_CLOSE, 300 };
+    pthread_t tid;
+    bool started = pthread_create(&tid, NULL, hu_later_fn, &l) == 0;
+    int64_t t0 = ray_time_now_ms();
+    ray_t* r = started ? send_str(h, "(.time.sleep 60000)") : NULL;
+    int64_t took = ray_time_now_ms() - t0;
+    if (started) pthread_join(tid, NULL);
+    char got[160];
+    if (!r) snprintf(got, sizeof got, "no result");
+    else if (RAY_IS_ERR(r)) snprintf(got, sizeof got, "error %s: %s", ray_err_code(r), ray_err_msg(r));
+    else snprintf(got, sizeof got, "a value of type %d", (int)r->type);
+    bool cancelled = hu_is(r, "cancel", NULL);
+    drop(r);
+    bool fired = ray_hangup_fired();
+    ray_ipc_request_leave_for_test();
+    close(s);
+    hu_reset();
+    /* the server's request was cancelled, not left sleeping */
+    int64_t t1 = ray_time_now_ms();
+    ray_t* r2 = send_str(h, "(+ 1 2)");
+    int64_t took2 = ray_time_now_ms() - t1;
+    bool answered = hu_is_i64(r2, 3);
+    drop(r2);
+    ray_ipc_close(h);
+    serve_stop(dir);
+    TEST_ASSERT(started, "the hang-up thread started");
+    TEST_ASSERT_FMT(cancelled, "the sync send did not end with the server's cancel: got %s", got);
+    /* 300 ms to the hang-up, a wait slice (50 ms) to see it, and the
+     * server's reply; far under the 60 s sleep */
+    TEST_ASSERT_FMT(took < 3000, "the wait took %lld ms to end", (long long)took);
+    TEST_ASSERT(fired, "the stop is not the hang-up watch's");
+    TEST_ASSERT_FMT(answered && took2 < 3000, "the server's sleep was not cancelled (%lld ms)", (long long)took2);
+    PASS();
+#else
+    SKIP("needs the DEBUG request hooks and POSIX sockets");
+#endif
+}
+
 /* The same byte mid-query on a moved connection cancels that query (the
  * server's SIGURG takes it), and the link answers the next one.  The
  * server is its own process, as a client's would be: in one process the
@@ -10357,6 +10675,12 @@ const test_entry_t ipc_entries[] = {
     { "ipc/cancel_scoped_client_ctrl_c",  test_ipc_cancel_scoped_client_ctrl_c,  ipc_setup, ipc_teardown },
     { "ipc/sigurg_keeps_errno",         test_ipc_sigurg_keeps_errno,             ipc_setup, ipc_teardown },
     { "ipc/cancel_outer_byte_at_nested_start", test_ipc_cancel_outer_byte_at_nested_start, ipc_setup, ipc_teardown },
+    { "ipc/hangup_off",                 test_ipc_hangup_off,                     ipc_setup, ipc_teardown },
+    { "ipc/hangup_on_loop",             test_ipc_hangup_on_loop,                 ipc_setup, ipc_teardown },
+    { "ipc/hangup_on_parallel",         test_ipc_hangup_on_parallel,             ipc_setup, ipc_teardown },
+    { "ipc/hangup_fin_reset_pending",   test_ipc_hangup_fin_reset_pending,       ipc_setup, ipc_teardown },
+    { "ipc/hangup_nested",              test_ipc_hangup_nested,                  ipc_setup, ipc_teardown },
+    { "ipc/hangup_sync_send",           test_ipc_hangup_sync_send,               ipc_setup, ipc_teardown },
     { "ipc/listen_bind_addr",           test_ipc_listen_bind_addr,               ipc_setup, ipc_teardown },
     { "ipc/listener_port_close",        test_ipc_listener_port_close,            ipc_setup, ipc_teardown },
     { "ipc/listen_ipv6",                test_ipc_listen_ipv6,                    ipc_setup, ipc_teardown },

@@ -939,6 +939,8 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * stopping it live would leave the server in a state that recovery does
      * not rebuild.  Nor does --query-time, for the same reason. */
     if (!auto_journaled) ray_query_mem_begin();
+    /* Nor is it stopped when its client hangs up (.ipc.hangup). */
+    if (auto_journaled) ray_hangup_watch_stop();
     ray_query_time_save_t qtsave;
     ray_query_time_begin(&qtsave, !auto_journaled);
 
@@ -1048,6 +1050,15 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
      * memory limit is the one answered. */
     result = ray_query_time_end(&qtsave, result);
     result = ray_query_mem_result(result);
+    /* Stopped because its client hung up (.ipc.hangup): that is the answer,
+     * and what the query log records, whatever it returned on the way out
+     * (a request that met no checkpoint after the one that found the client
+     * gone finished, and is refused all the same, as at --query-time). */
+    if (ray_hangup_fired()) {
+        if (result && !RAY_IS_ERR(result)) ray_release(result);
+        else if (result && result != RAY_OOM_OBJ) ray_error_free(result);
+        result = ray_error("cancel", "the client of this request hung up");
+    }
     eval_error = result && RAY_IS_ERR(result);
 
     if (record_lifts) {
@@ -1316,6 +1327,9 @@ static void rdma_pending_forget(ray_ipc_conn_data_t* cd);
 static int g_xport_policy = RAY_IPC_XPORT_AUTO;
 /* Receive timing (.ipc.rxtime, #2810): see ipc_recv_ts_fn below. */
 static _Atomic(uint8_t) g_rxtime_on;
+/* Stop a sync request whose client hung up (.ipc.hangup, #2505): off by
+ * default.  See ipc_request_enter. */
+static _Atomic(uint8_t) g_hangup_cancel;
 
 int ray_ipc_xport_policy_get(void) { return g_xport_policy; }
 
@@ -1325,6 +1339,17 @@ void ray_ipc_settings_reset(void)
     g_tx_limit_frames = 0;
     g_xport_policy    = RAY_IPC_XPORT_AUTO;
     atomic_store_explicit(&g_rxtime_on, 0u, memory_order_relaxed);
+    atomic_store_explicit(&g_hangup_cancel, 0u, memory_order_relaxed);
+}
+
+void ray_ipc_hangup_cancel_set(bool on)
+{
+    atomic_store_explicit(&g_hangup_cancel, on ? 1u : 0u, memory_order_relaxed);
+}
+
+bool ray_ipc_hangup_cancel(void)
+{
+    return atomic_load_explicit(&g_hangup_cancel, memory_order_relaxed) != 0;
 }
 
 bool ray_ipc_xport_policy_set(int policy)
@@ -1775,6 +1800,7 @@ static void ipc_install_oob_cancel(void)
  * resumes. */
 typedef struct ipc_req_ctx {
     ray_cancel_save_t csave;
+    ray_hangup_save_t hsave;
     int prev_fd, prev_seq, prev_taken, prev_kind;
     /* Set by ipc_request_leave: the request's own cancel was raised by the
      * time it returned, whether or not its evaluation looked at it. */
@@ -1816,6 +1842,14 @@ static void ipc_request_enter(ipc_req_ctx_t* c, int fd, int seq, int kind)
     ray_cancel_request_begin(&c->csave);
     c->prev_kind = g_ipc_active_kind;
     g_ipc_active_kind = kind;
+    /* With .ipc.hangup on, a sync request is watched: its checkpoints on
+     * this thread look at whether its client has gone, through the fd
+     * published for it below (ray_ipc_request_peer_gone), and stop it if
+     * so.  An async request has no client waiting; a journaled one stops
+     * being watched once it is journaled (eval_payload_core). */
+    ray_hangup_watch_begin(&c->hsave,
+                           kind == RAY_IPC_MSG_SYNC && ray_ipc_hangup_cancel() &&
+                           !ray_journal_in_replay() ? ray_ipc_request_peer_gone : NULL);
     ipc_oob_cancel_unblock();
     atomic_store(&g_ipc_oob_taken, 0);
     ipc_publish(fd, seq);
@@ -1839,6 +1873,7 @@ static bool ipc_request_leave(ipc_req_ctx_t* c)
      * handlers waited out, nothing raises this request's cancel any more. */
     c->cancelled = ray_request_cancelled();
     ray_cancel_request_end(&c->csave);
+    ray_hangup_watch_end(&c->hsave);
     bool taken = atomic_load(&g_ipc_oob_taken) != 0;
     atomic_store(&g_ipc_oob_taken, c->prev_taken);
     ipc_publish(c->prev_fd, c->prev_seq);
@@ -4254,9 +4289,12 @@ static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
          * A request of this thread past its --query-time deadline is passed
          * on the same way (#2505): no checkpoint runs while it waits here,
          * so the clock is read at each look; its server's cancel reply ends
-         * the wait, and the request answers limit. */
+         * the wait, and the request answers limit.  So is one whose own
+         * client hung up with .ipc.hangup on: its socket is looked at
+         * before each wait, and the request answers cancel. */
         bool req_cancel = !req_cancel_sent &&
-                          (ray_request_cancelled() || ray_query_time_expired());
+                          (ray_request_cancelled() || ray_query_time_expired() ||
+                           ray_hangup_check());
         int w = (ray_interrupt_pending() || req_cancel) ? -2
                                                        : conn_wait_readable(sel, wait_ms);
         if (w == -3) {

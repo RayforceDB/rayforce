@@ -324,6 +324,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.ipc.deferred` | How many deferred sync requests are outstanding on the calling thread (its poll loop). Allowed under `-U` |
 | `.ipc.handle` | Current connection handle inside any `.ipc.on.*` hook, `-1` outside |
 | `.ipc.handles` | Every open IPC connection of this process as a table, one row per connection in handle order: the columns of `(.ipc.handle h)` and `opened`, when it was accepted or opened. Allowed under `-U` |
+| `.ipc.hangup` | Read or set whether a sync request whose client hung up (closed, reset or half-closed its connection) stops at its next checkpoint with a cancel error (off by default); returns the setting in force |
 | `.ipc.open` | Open a connection to host:port (optional connect timeout in ms, or an options dict with `timeout`, `compress`, `keepalive`, `transport`), returns handle |
 | `.ipc.rxtime` | Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force |
 | `.ipc.send` | Send a value over an IPC handle (sync request); optional third argument is a deadline in ms |
@@ -1237,6 +1238,7 @@ IPC for connecting to remote Rayforce instances. Uses binary serialization on th
 | `.ipc.reply.err` | binary | restricted | Complete deferred request `token` with an error carrying `message`; returns `true`. If an earlier reply is pending, transmission and read resumption wait for it | `(.ipc.reply.err tok "not ready")` |
 | `.ipc.deferred` | variadic | — | How many deferred sync requests are outstanding on the calling thread (its poll loop). Allowed under `-U` | `(.ipc.deferred)` |
 | `.ipc.rxtime` | variadic | restricted | Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force | `(.ipc.rxtime 1)` |
+| `.ipc.hangup` | variadic | restricted | Read or set whether a sync request whose client hung up (closed, reset or half-closed its connection) stops at its next checkpoint with a cancel error (off by default); returns the setting in force | `(.ipc.hangup 1)` |
 | `.ipc.arrived` | variadic | — | When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known | `(.ipc.arrived)` |
 | `.mc.sub` | variadic | — | Subscribe the calling connection to a multicast topic (symbol or string); the filter argument must be null. Returns the sequence number the next publication will carry. A non-null filter raises `nyi`. See [Multicast topics](../storage/ipc.md#multicast) | `(.ipc.send h (list '.mc.sub "depth" null))` |
 | `.mc.unsub` | unary | — | Remove the calling connection's subscription to a topic; null; an unknown topic is not an error | `(.mc.unsub "depth")` |
