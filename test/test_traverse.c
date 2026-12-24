@@ -6492,6 +6492,102 @@ static test_result_t test_k_shortest_weight_schema(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * #3155: Dijkstra checks the weight rows its kept edges read, by the check
+ * of k-shortest: one pass over the weights when no row was dropped, and none
+ * once either query has passed the column.  A column or a row map that
+ * cannot serve every kept edge is refused before a row is read.
+ * -------------------------------------------------------------------------- */
+static ray_t* djw_run(ray_rel_t* rel, ray_t* props, int64_t* read) {
+    if (props) ray_rel_set_props(rel, props);
+    ray_graph_t* g = ray_graph_new(NULL);
+    ray_op_t* op = ray_dijkstra(g, ray_const_i64(g, 0), ray_const_i64(g, 2), rel, "weight", 10);
+    memset(ray_kshort_work_for_test, 0, sizeof ray_kshort_work_for_test);
+    ray_t* res = ray_execute(g, op);
+    ray_graph_free(g);
+    if (read) *read = (int64_t)KSC_WORK(RAY_KSHORT_SETUP);
+    return res;
+}
+
+static test_result_t test_dijkstra_weight_rows(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    int64_t read = -1;
+
+    /* no row dropped: one pass over the n_edges weights, then none, also
+     * for the other query */
+    int64_t src0[] = {1, 0, 0};
+    int64_t dst0[] = {2, 1, 2};
+    double  wts0[] = {3.0, 2.0, 9.0};
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(src0, dst0, wts0, 3, 3, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(rel->fwd.n_edges, 3);
+    for (int i = 0; i < 2; i++) {
+        ray_t* res = djw_run(rel, NULL, &read);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+        ray_release(res);
+        TEST_ASSERT_EQ_I(read, i ? 0 : 3);
+    }
+    ray_rel_set_props(rel, edges);
+    ray_t* res = ksw_run(rel, NULL);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+    ray_release(res);
+    res = djw_run(rel, NULL, &read);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+    ray_release(res);
+    TEST_ASSERT_EQ_I(read, 0);
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    /* edge 0 (src 9) is dropped: the 2 edges kept are rows 1 and 2 */
+    int64_t src[] = {9, 0, 1};
+    int64_t dst[] = {0, 1, 2};
+    double  wts[] = {7.0, 2.0, 3.0};
+    rel = make_weighted_rel(src, dst, wts, 3, 3, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(rel->fwd.n_edges, 2);
+
+    /* F64 columns without row 2 */
+    double fw[] = {1.0, 2.0, 3.0};
+    for (int64_t len = 0; len <= 2; len++) {
+        ray_t* props = ksw_props(RAY_F64, fw, len);
+        res = djw_run(rel, props, NULL); ray_release(props);
+        TEST_ASSERT_FMT(RAY_IS_ERR(res), "%lld weights: no error", (long long)len);
+        TEST_ASSERT_STR_EQ(ray_err_code(res), "schema");
+        ray_error_free(res);
+    }
+
+    /* no row map, one of another type, one too short: before and after the
+     * weights have passed */
+    ray_t* props = ksw_props(RAY_F64, fw, 3);
+    ray_rel_set_props(rel, props); ray_release(props);
+    ray_t* rowmap = rel->fwd.rowmap;
+    ray_t* maps[3] = { NULL, ray_vec_from_raw(RAY_I32, (int32_t[]){1, 0, 2, 0}, 4),
+                       ray_vec_from_raw(RAY_I64, (int64_t[]){1}, 1) };
+    for (int checked = 0; checked < 2; checked++) {
+        for (int i = 0; i < 3; i++) {
+            rel->fwd.rowmap = maps[i];
+            res = djw_run(rel, NULL, NULL);
+            rel->fwd.rowmap = rowmap;
+            TEST_ASSERT_FMT(RAY_IS_ERR(res), "row map %d: no error", i);
+            TEST_ASSERT_STR_EQ(ray_err_code(res), "schema");
+            ray_error_free(res);
+        }
+        res = djw_run(rel, NULL, NULL);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+        ray_release(res);
+    }
+    ray_release(maps[1]);
+    ray_release(maps[2]);
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* --------------------------------------------------------------------------
  * #3140: the weight check is a pass over every edge, so a graph remembers
  * the column that passed it, and only that: other props, a column written
  * since, a check that failed and a loaded graph are all checked.  The check
@@ -6825,6 +6921,7 @@ const test_entry_t traverse_entries[] = {
     { "traverse/k_shortest_cancel_weight_rows", test_k_shortest_cancel_weight_rows, NULL, NULL },
     { "traverse/k_shortest_multigraph_oracle", test_k_shortest_multigraph_oracle,  NULL, NULL },
     { "traverse/k_shortest_weight_schema",    test_k_shortest_weight_schema,       NULL, NULL },
+    { "traverse/dijkstra_weight_rows",        test_dijkstra_weight_rows,           NULL, NULL },
     { "traverse/k_shortest_weights_checked_once", test_k_shortest_weights_checked_once, NULL, NULL },
     /* Review §2.9 fixes (June 2026). */
     { "traverse/nonsquare_rel_bounded_error", test_nonsquare_rel_bounded_error,    NULL, NULL },

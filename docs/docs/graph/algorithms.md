@@ -147,6 +147,11 @@ Dijkstra's algorithm for weighted shortest paths. Reads edge weights from a prop
 | Complexity | O((V + E) log V) with binary heap |
 | Use case | Weighted routing, cost-optimal paths, network flow |
 
+- An edge with a null weight (`0Nf`) is not used.
+- A negative weight on an edge the graph keeps, reachable or not, is a `domain` error that names the edge's row of the table (the lowest one when there are several). One on a row the build dropped (a source outside the graph) is ignored.
+- A weight column that is not F64, or has no row for one of the graph's edges, is a `schema` error, as is a missing, short or non-I64 edge row map.
+- The weights are checked as for OP_K_SHORTEST, once per attached column (see [Edge Properties](storage.md#edge-properties)).
+
 ```c
 ray_op_t* path = ray_dijkstra(g, src, dst, rel,
     "weight",  /* edge weight column name */
@@ -181,7 +186,7 @@ Finds the k shortest paths between two nodes using Yen's algorithm. Each success
 - Paths are told apart by their node sequence. Parallel edges between the same two nodes do not produce separate paths.
 - Each hop costs the cheapest of its parallel edges, as in Dijkstra, and `_dist` sums those costs. A path is returned while its cost is finite; Dijkstra takes a node at `1e308` or more as not reached.
 - An edge with a null weight (`0Nf`) is not used. Two nodes joined only by such edges have no hop between them.
-- A negative weight on an edge the graph keeps, reachable or not, is a `domain` error. One on a row the build dropped (a source outside the graph) is ignored. Dijkstra differs once rows were dropped: it tests the first `n_edges` rows of the weight column, whichever edges they belong to.
+- A negative weight on an edge the graph keeps, reachable or not, is a `domain` error. One on a row the build dropped (a source outside the graph) is ignored. Dijkstra checks the same edges.
 - A weight column that is not F64, or has no row for one of the graph's edges, is a `schema` error. So is a graph whose edge row map is missing, too short or not I64, as a damaged save can give.
 - The weights are checked by the first query that reads an attached column, in one pass over all of them. Later queries on the same graph and column skip it (see [Edge Properties](storage.md#edge-properties)).
 
