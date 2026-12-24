@@ -8722,8 +8722,15 @@ typedef struct {
      * that named a source column means its global binding, as it does
      * when the helper runs as bytecode. */
     bool globals_for_source;
+    /* A condition written beside effects (query_if_cond_written): a free
+     * global is written as its name, read when the condition runs. */
+    const struct if_cond_names* cond;
     int next;
 } query_inline_scope_t;
+/* What a free name `id` of a helper's body means there, `col` when it is a
+ * source column (#3166). */
+enum { IC_NAME, IC_VALUE, IC_PRIVATE, IC_NO };
+static int if_cond_name(const struct if_cond_names* c, int64_t id, bool col);
 
 /* The private name must be free in the evaluation table and the globals;
  * a lexical binding of the same spelling wins over a query column anyway. */
@@ -9450,6 +9457,10 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         else if (source_col && scope && scope->table && !RAY_IS_ERR(scope->table) &&
             source_col != ray_table_slot(scope->table, expr->i64))
             return query_inline_source_col(scope, source_col);
+        const int cond_as = RAY_UNLIKELY(named_body && scope && scope->cond)
+                          ? if_cond_name(scope->cond, expr->i64, source_col != NULL) : IC_VALUE;
+        if (cond_as == IC_NO) return NULL;
+        if (cond_as == IC_PRIVATE) return query_inline_source_col(scope, source_col);
         /* a column a helper reads, which a local of the caller would hide */
         if (lead_walk && source_col && query_local_hides(expr->i64)) return NULL;
         if (named_body && !source_col) {
@@ -9503,6 +9514,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                 return expr;
             }
             if (!value || !(ray_is_atom(value) || ray_is_vec(value))) return NULL;
+            if (cond_as == IC_NAME) { ray_retain(expr); return expr; }
             g_inline_quoted++;
             return query_quote_value(value);
         }
@@ -34797,6 +34809,7 @@ enum {
     SELECT_ROW_VECS_COLS       = 16384, /* the fallback's vectors read as rows made columns (#2443) */
     SELECT_PROJ_VECS_FOLDED    = 32768, /* computed vectors as long as the table written in place (#2643) */
     SELECT_MEMBERS_ALIGNED     = 65536, /* by: memberships of two columns made row-aligned columns (#2704) */
+    SELECT_IF_CONDS_WRITTEN    = 131072, /* helpers in the conditions of ifs with an effect written in place (#3166) */
 };
 /* Each flag is one bit of its own: as many disjoint flags as low bits they
  * fill.  A new flag is added to both sums. */
@@ -34805,15 +34818,15 @@ _Static_assert((SELECT_ALIASES_RESOLVED + SELECT_COLUMN_FREE_PLANNED + SELECT_RU
                 + SELECT_CAST_BOUNDS_FOLDED + SELECT_SCALAR_AGGS_SPLIT + SELECT_COUNT_ATOMS
                 + SELECT_IN_ATOMS + SELECT_AGG_ATOMS_FOLDED + SELECT_IN_BY + SELECT_IF_TWINS
                 + SELECT_NO_USER_FN + SELECT_ROW_VECS_COLS + SELECT_PROJ_VECS_FOLDED
-                + SELECT_MEMBERS_ALIGNED) ==
-               (1 << 17) - 1 &&
+                + SELECT_MEMBERS_ALIGNED + SELECT_IF_CONDS_WRITTEN) ==
+               (1 << 18) - 1 &&
                (SELECT_ALIASES_RESOLVED | SELECT_COLUMN_FREE_PLANNED | SELECT_RUNNING_PLANNED
                 | SELECT_FREE_VECS_PLANNED | SELECT_NO_PRUNE | SELECT_HEADS_NAMED
                 | SELECT_CAST_BOUNDS_FOLDED | SELECT_SCALAR_AGGS_SPLIT | SELECT_COUNT_ATOMS
                 | SELECT_IN_ATOMS | SELECT_AGG_ATOMS_FOLDED | SELECT_IN_BY | SELECT_IF_TWINS
                 | SELECT_NO_USER_FN | SELECT_ROW_VECS_COLS | SELECT_PROJ_VECS_FOLDED
-                | SELECT_MEMBERS_ALIGNED) ==
-               (1 << 17) - 1,
+                | SELECT_MEMBERS_ALIGNED | SELECT_IF_CONDS_WRITTEN) ==
+               (1 << 18) - 1,
                "select: two plan flags share a bit, or one is not a single bit");
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan);
 ray_t* ray_update(ray_t** args, int64_t n);
@@ -49563,6 +49576,188 @@ static ray_t* select_fold_proj_vectors(ray_t* dict, ray_t* tbl) {
     if (!engine) return NULL;
     engine = named_heads_upsert(engine, rid[0], tbl);
     return engine ? engine : ray_error("oom", NULL);
+}
+
+/* The names a condition of the output `cur` reads through its helpers
+ * (query_if_cond_written): `calls` the functions among them and the
+ * globals an earlier output's name hides, which no clause may set, `lets`
+ * what the output's own text binds. */
+struct if_cond_names {
+    ray_t* keys;
+    int64_t cur;
+    prior_if_bound_t lets;
+    fx_names_t calls;
+};
+
+/* Is `id` the name of an output before output `cur`? */
+static bool if_cond_output(const struct if_cond_names* c, int64_t id) {
+    for (int64_t j = 0; j < c->cur; j++)
+        if (sym_cell_runtime_id(c->keys, j) == id && !select_clause_key(select_clause_ids(), id)) return true;
+    return false;
+}
+
+static int if_cond_name(const struct if_cond_names* c, int64_t id, bool col) {
+    if (ray_sym_is_dotted(id) && !col) return IC_NO;
+    if (ray_env_has_lexical_local(id) || pib_has(&c->lets, id)) return IC_NO;
+    if (!if_cond_output(c, id)) return IC_NAME;
+    return col ? IC_PRIVATE : IC_VALUE;
+}
+
+/* The functions `e` reaches by name, at a head or as an argument, their
+ * bodies followed, into `seen` (`any` past its room).  With `out`, the
+ * names among them, and the globals an earlier output hides, into it.
+ * With `set`, whether what `e` runs may set one of those names: a set, or
+ * another builtin that writes by name, given it, a computed name, or text
+ * evaluated. */
+static bool if_cond_reach(ray_t* e, fx_names_t* seen, struct if_cond_names* out, const fx_names_t* set, int depth) {
+    if (!e || seen->any) return seen->any;
+    if (depth > 64) return seen->any = true;
+    if (e->type == RAY_DICT) return if_cond_reach(ray_dict_vals(e), seen, out, set, depth + 1);
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        ray_t* f = ray_env_get(e->i64);
+        bool fn = f && f->type == RAY_LAMBDA;
+        if (out && (fn || if_cond_output(out, e->i64))) fx_add(&out->calls, e->i64);
+        if (!fn) return false;
+        int k = seen->k;
+        fx_add(seen, e->i64);
+        if (seen->k == k) return seen->any;
+        return if_cond_reach(LAMBDA_BODY(f), seen, out, set, depth + 1);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* f = query_lead_head_fn(e);
+    if (query_lead_fn_is(f, (const void*)ray_quote_fn)) return false;
+    if (set && f && f->type >= RAY_UNARY && f->type <= RAY_VARY) {
+        const void* p = (const void*)(uintptr_t)f->i64;
+        if (p == (const void*)ray_eval_builtin_fn || p == (const void*)ray_load_file_fn ||
+            p == (const void*)ray_require_fn) return true;
+        if (p == (const void*)ray_set_fn && e->len > 1 && (!es[1] || es[1]->type != -RAY_SYM)) return true;
+        for (int64_t i = 1; (f->attrs & RAY_FN_RESTRICTED) && i < e->len; i++)
+            for (int j = 0; es[i] && es[i]->type == -RAY_SYM && j < set->k; j++)
+                if (es[i]->i64 == set->n[j]) return true;
+    }
+    for (int64_t i = 0; i < e->len; i++) if (if_cond_reach(es[i], seen, out, set, depth + 1)) return true;
+    return false;
+}
+
+typedef struct {
+    query_inline_scope_t sc;
+    struct if_cond_names names;
+    ray_t* vals;                 /* the select's clauses */
+    ray_t* tbl;                  /* the table it reads, no private column in it */
+    ray_t* out;                  /* the output read */
+    int budget;
+    int8_t effect;               /* has the output an effect: -1 until asked */
+} if_conds_t;
+
+/* The condition `c`, of an if in an output with an effect, its helpers
+ * written in place; NULL when it is left as written: it has an effect or
+ * calls no helper, one cannot be written whole, or a clause may rebind one
+ * before the condition last runs. */
+static __attribute__((noinline)) ray_t* query_if_cond_written(ray_t* c, if_conds_t* w) {
+    if (!query_expr_has_helper(c) || !w->sc.table || RAY_IS_ERR(w->sc.table)) return NULL;
+    if (w->effect < 0) w->effect = !query_expr_effect_free_over(w->out, w->tbl);
+    if (!w->effect || !query_expr_effect_free_over(c, w->tbl)) return NULL;
+    fx_names_t seen = { .k = 0 };
+    w->names.calls.k = 0;
+    w->names.calls.any = false;
+    if (if_cond_reach(c, &seen, &w->names, NULL, 0) || w->names.calls.any) return NULL;
+    for (int i = 0; i < w->names.calls.k; i++) if (pib_has(&w->names.lets, w->names.calls.n[i])) return NULL;
+    seen.k = 0;
+    const int64_t from = select_clause_ids()[0];   /* read before every clause */
+    for (int64_t i = 0; i < w->vals->len; i++)
+        if (sym_cell_runtime_id(w->names.keys, i) != from &&
+            if_cond_reach(((ray_t**)ray_data(w->vals))[i], &seen, NULL, &w->names.calls, 0)) return NULL;
+    bool was_alias = g_inline_alias, was_pi = g_inline_prior_if;
+    g_inline_alias = g_inline_prior_if = true;
+    form_reads_begin();
+    ray_t* x = query_inline_walk(c, w->tbl, NULL, 0, 0, &w->budget, false, &w->sc);
+    g_inline_prior_if = was_pi;
+    g_inline_alias = was_alias;
+    if (x && (x == c || query_expr_has_helper(x) || !query_expr_effect_free_over(x, w->sc.table))) {
+        ray_release(x);
+        x = NULL;
+    }
+    return x;
+}
+
+/* `e` with those conditions written, its arms and all else as they are;
+ * owned, NULL when none is (or, g_plan_oom set, out of memory). */
+static ray_t* query_if_conds_written(ray_t* e, if_conds_t* w, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > QUERY_MAX_NEST) return NULL;
+    if ((depth & 7) == 7 && walk_short()) return NULL;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* f = query_lead_head_fn(e);
+    if (query_lead_fn_is(f, (const void*)ray_fn) || query_lead_fn_is(f, (const void*)ray_quote_fn)) return NULL;
+    bool is_if = f && f->type == RAY_VARY && ray_is_cond_fn((const void*)(uintptr_t)f->i64) && e->len >= 3;
+    ray_t* out = NULL;
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* x = is_if && i == 1 ? query_if_cond_written(es[1], w) : NULL;
+        if (!x) x = query_if_conds_written(es[i], w, depth + 1);
+        if (!x) continue;
+        if (!out) {
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; out && !RAY_IS_ERR(out) && j < e->len; j++) out = ray_list_append(out, es[j]);
+            if (!out || RAY_IS_ERR(out)) {
+                if (out) ray_error_free(out);
+                ray_release(x);
+                g_plan_oom = true;
+                return NULL;
+            }
+            out->attrs = e->attrs;
+        }
+        ray_t** os = (ray_t**)ray_data(out);
+        ray_release(os[i]);
+        os[i] = x;
+    }
+    return out;
+}
+
+/* A keyless select whose output has an effect calls its helpers as written.
+ * Called row by row, one in an if's condition read one cell, so a
+ * condition of an aggregate, (fn [v] (> (count v) 1)), became a row test:
+ * the taken arm's effect ran once per row it kept, or never (#3166).  The
+ * select with those conditions written in place, from: `tbl`, so each is
+ * read as the one written in the query is: once where it is an aggregate,
+ * row by row where it is a row test.  The arms, and each condition with an
+ * effect, stay as written.  A source column an earlier output's name hides
+ * is given a private name.  NULL when there is none.  Out of line: its
+ * names are not in the frame of every select. */
+static __attribute__((noinline)) ray_t* select_write_if_conds(ray_t* dict, ray_t* tbl) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    const int64_t* rid = select_clause_ids();
+    ray_t* engine = NULL;
+    if_conds_t w = { .sc = { .table = tbl }, .vals = vals, .tbl = tbl };
+    w.sc.cond = &w.names;
+    w.names.keys = keys;
+    for (int64_t i = 0; i < vals->len; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        ray_t* e = ((ray_t**)ray_data(vals))[i];
+        if (select_clause_key(rid, kid) || !e || e->type != RAY_LIST || !query_expr_has_helper(e)) continue;
+        w.names.cur = i;
+        w.names.lets = (prior_if_bound_t){ .n = 0 };
+        pib_add_lets(&w.names.lets, e, 0);
+        w.out = e;
+        w.budget = 1024;
+        w.effect = -1;
+        ray_t* x = query_if_conds_written(e, &w, 0);
+        if (!x) continue;
+        if (!engine) { engine = dict; ray_retain(engine); }
+        engine = named_heads_upsert(engine, kid, x);   /* consumes engine */
+        ray_release(x);
+        if (!engine || RAY_IS_ERR(engine)) break;
+    }
+    if (!w.sc.table || RAY_IS_ERR(w.sc.table)) {   /* no room for a private column */
+        if (engine && !RAY_IS_ERR(engine)) ray_release(engine);
+        else if (engine) ray_error_free(engine);
+        return w.sc.table ? w.sc.table : ray_error("oom", NULL);
+    }
+    if (engine && !RAY_IS_ERR(engine)) engine = named_heads_upsert(engine, rid[0], w.sc.table);
+    if (w.sc.owned) ray_release(w.sc.table);
+    return engine;
 }
 
 /* Append name `kid` to the SYM vector `k` (sized for it) and `v`
@@ -64657,6 +64852,19 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
             ray_release(engine);
             return r;
         }
+    }
+    /* A helper in the condition of an if beside an effect, for every route
+     * below the condition written in place (#3166). */
+    if (!by_expr && RAY_UNLIKELY(!(plan & (SELECT_NO_USER_FN | SELECT_IF_CONDS_WRITTEN)))) {
+        ray_t* engine = select_write_if_conds(dict, tbl);
+        if (engine) {
+            ray_release(tbl);
+            if (RAY_IS_ERR(engine)) return engine;
+            ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_IF_CONDS_WRITTEN);
+            ray_release(engine);
+            return r;
+        }
+        plan |= SELECT_IF_CONDS_WRITTEN;
     }
     select_scan_register(args, dict, tbl, where_expr);
 
