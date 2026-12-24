@@ -59253,7 +59253,7 @@ static bool if_once_some_rows(if_once_rows_t* q) {
 /* The call `e` of a helper whose one statement `st` is an if, written as
  * that if with each argument in its parameter's place (if_once_write), or
  * NULL when it cannot be written so.  Owned. */
-static ray_t* if_once_write_if(ray_t* e, ray_t* st, ray_t* ps, ray_t* tbl, if_once_rows_t* q) {
+static ray_t* if_once_write_if(ray_t* e, ray_t* st, ray_t* ps, ray_t* tbl, int depth, if_once_rows_t* q) {
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* h = el[0];
     /* each parameter is handed a name or an atom, read where it is
@@ -59271,14 +59271,12 @@ static ray_t* if_once_write_if(ray_t* e, ray_t* st, ray_t* ps, ray_t* tbl, if_on
     ray_t* w = if_once_subst(st, np ? ps : NULL, np ? el + 1 : NULL, 0);
     /* the first condition, as written, reads an aggregate and no row
      * column: one value for the whole call.  With a parameter, each arm
-     * too, and each later condition, reads no row column, and no arm is a
-     * vector by its text: the if written so is one value, as the direct
-     * call's; an arm or a condition of the rows, (at x 0) or (> x 2), or a
-     * vector arm, [7 8], (+ [1 2] 1) or (addv [1 2] 1) (wv_arm_shape),
-     * keeps the route that gives the direct call's shape, its arm run once
-     * (#2198, #2335).  That route never takes an if that calls raise
-     * (wv_if_whole_cond): only a literal vector arm keeps such an if from
-     * here, and (+ [1 2] 1) is written so, one value, not read row by row */
+     * too, and each later condition, reads no row column.  A literal
+     * vector arm always keeps the direct call's route (#2198, #2335).
+     * For a helper that is the whole output, that route also handles
+     * computed vectors like (+ [1 2] 1), unless the if calls raise
+     * (wv_if_whole_cond).  Nested calls lack that route: write the if
+     * so its consumer sees the whole result, not a call per row (#3032). */
     ray_t** we = w ? (ray_t**)ray_data(w) : NULL;
     bool one = w && select_fallback_has_agg(we[1]) && !expr_refs_row_column(we[1], tbl);
     bool raises = one && np && if_once_raises(w, 0);
@@ -59287,7 +59285,7 @@ static ray_t* if_once_write_if(ray_t* e, ray_t* st, ray_t* ps, ray_t* tbl, if_on
     for (int64_t j = 2; one && np && j < w->len; j++)
         if (!we[j] || expr_refs_row_column(we[j], tbl) ||
             ((j == w->len - 1 || !(j & 1)) &&
-             (raises ? ray_is_vec(we[j]) : wv_arm_shape(we[j], &sc, NULL, NULL, 0) == WV_VECTOR))) one = false;
+             (raises || depth ? ray_is_vec(we[j]) : wv_arm_shape(we[j], &sc, NULL, NULL, 0) == WV_VECTOR))) one = false;
     /* over no rows a helper with parameters is not called: its column is
      * empty, as the rows it is handed are, where the if written so would
      * answer or raise as the direct call over empty columns (#2342) */
@@ -59319,7 +59317,7 @@ static ray_t* if_once_write(ray_t* e, ray_t* tbl, const if_twin_frames_t* fr, in
          * (#2223) */
         bool agg_if = select_fallback_has_agg(((ray_t**)ray_data(st))[1] /* not-a-table */) &&
                       !expr_refs_row_column(((ray_t**)ray_data(st))[1] /* not-a-table */, tbl);
-        ray_t* w = if_once_write_if(e, st, ps, tbl, q);
+        ray_t* w = if_once_write_if(e, st, ps, tbl, depth, q);
         if (w) { *any = true; return w; }
         if (agg_if) return NULL;
     }

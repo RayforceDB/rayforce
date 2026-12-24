@@ -1,0 +1,28 @@
+;; A helper nested in a keyless output tests the aggregate once, over the
+;; kept rows. The enclosing call gets the whole computed vector (#3032).
+(set T (table [i s] (list [3 1 4 1] ['p 'q 'p 'q])))
+(set m 0)
+(set F (fn [i] (if (> (sum i) 5) (+ [1 2 3 4] 1) (do (set m (+ m 1)) 0))))
+(at (select {r: (sum (F i)) from: T}) 'r) -- [14]
+m -- 0
+(at (select {r: (avg (F i)) from: T}) 'r) -- [3.5]
+(at (select {r: (count (F i)) from: T}) 'r) -- [4]
+(at (select {r: (sum (F i)) from: T where: (> i 0)}) 'r) -- [14]
+(value (select {r: (sum (F i)) a: (sum i) from: T})) -- (list [14] [9])
+m -- 0
+
+;; Errors in the taken arm and in its consumer must reach the select.
+(set H (fn [i s] (if (> (sum i) 8) (+ [1 2] (sum s)) 6)))
+(select {r: (+ 0 (H i s)) from: T}) !- type
+(select {r: (+ 0 (H i s)) from: T where: (> i 0)}) !- type
+(select {r: (+ 0 (H i s)) a: (sum i) from: T}) !- type
+(set h (fn [i] (if (> (sum i) 5) (+ [6 7] (+ 1 2)) 0)))
+(select {r: (+ i (h i)) from: T}) !- length
+
+;; Reading the earlier output must not repeat its effect.
+(set n 0)
+(set E (fn [i s] (if (> (sum i) 5) (do (set n (+ n 1)) [6 7]) 0)))
+(value (select {r: (list (E i s)) q: r from: T})) -- (list (list [6 7]) (list [6 7]))
+n -- 1
+(value (select {r: (enlist (E i s)) q: r from: T})) -- (list (enlist [6 7]) (enlist [6 7]))
+n -- 2

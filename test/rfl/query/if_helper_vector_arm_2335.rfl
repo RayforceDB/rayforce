@@ -30,10 +30,11 @@
 (value (select {a: i r: ((fn [i s] (if (> (sum i) 5) [7] (sum (til 4)))) i s) from: T})) -- (list [3 1 4 1] [7 7 7 7])
 
 ;; the arm not taken is never built: the same bytes whatever its size
+;; Rebind one name: distinct symbol IDs can change helper planning allocations.
 (set g16 (fn [i s] (if (> (sum i) 5) [7 8] (sum (til 16)))))
-(set g128 (fn [i s] (if (> (sum i) 5) [7 8] (sum (til 128)))))
 (set _a (.mem.ts (select {r: (g16 i s) from: T})))
-(set _b (.mem.ts (select {r: (g128 i s) from: T})))
+(set g16 (fn [i s] (if (> (sum i) 5) [7 8] (sum (til 128)))))
+(set _b (.mem.ts (select {r: (g16 i s) from: T})))
 (- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
 
 ;; the kept rows decide; the other arm taken, and by:, as before
@@ -62,9 +63,9 @@
 ;; the arm not taken, (+ (sum s) (sum (til n))), is never built: its
 ;; column-free aggregate costs the same bytes whatever n
 (set va16 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 16))) (> (sum i) 5) (+ [1 2] 1) 0)))
-(set va128 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0)))
 (set _a (.mem.ts (select {r: (va16 i s) from: T})))
-(set _b (.mem.ts (select {r: (va128 i s) from: T})))
+(set va16 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0)))
+(set _b (.mem.ts (select {r: (va16 i s) from: T})))
 (- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
 
 ;; controls, as before: an arm that does not raise in the written if, a call
@@ -103,8 +104,10 @@
 ;; a call that is not elementwise, (til 2), keeps its route
 (at (select {r: ((fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 1))) (> (sum i) 5) (til 2) 0)) i s) from: T where: (> i 1)}) 'r) -- [0 1]
 ;; nor is the arm not taken built under where:
+(set va16 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 16))) (> (sum i) 5) (+ [1 2] 1) 0)))
 (set _a (.mem.ts (select {r: (va16 i s) from: T where: (> i 1)})))
-(set _b (.mem.ts (select {r: (va128 i s) from: T where: (> i 1)})))
+(set va16 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0)))
+(set _b (.mem.ts (select {r: (va16 i s) from: T where: (> i 1)})))
 (- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
 ;; with where: dropping rows, an arm not taken that does not raise: the kept
 ;; rows decide, as the direct call on them
@@ -222,12 +225,14 @@ n -- 2
 (at (select {r: (vrow i s) from: T}) 'r) -- [1 0 1 0]
 ;; the arm not taken is never built: the same bytes whatever its size
 (set ve16 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 16))) (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
-(set ve128 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
 (set _a (.mem.ts (select {r: (ve16 i s) from: T})))
-(set _b (.mem.ts (select {r: (ve128 i s) from: T})))
+(set ve16 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
+(set _b (.mem.ts (select {r: (ve16 i s) from: T})))
 (- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(set ve16 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 16))) (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
 (set _a (.mem.ts (select {r: (ve16 i s) from: T where: (> i 1)})))
-(set _b (.mem.ts (select {r: (ve128 i s) from: T where: (> i 1)})))
+(set ve16 (fn [i s] (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
+(set _b (.mem.ts (select {r: (ve16 i s) from: T where: (> i 1)})))
 (- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
 
 ;; a non-vector arm wins for the whole column, (> (sum i) 1): the
@@ -441,11 +446,12 @@ n -- 0
 
 ;; an arm not taken that reads no column, (sum (til N)), is never run: vq
 ;; over the whole column costs the same bytes for N of 16 and 100000
-(set vq16 (fn [i s] (if (> (sum i) 50) (sum (til 16)) (> (sum i) 5) (+ [1 2] 1) 0)))
 (set vqB (fn [i s] (if (> (sum i) 50) (sum (til 100000)) (> (sum i) 5) (+ [1 2] 1) 0)))
 (at (select {r: (vqB i s) from: T}) 'r) -- [2 3]
+(set vq16 (fn [i s] (if (> (sum i) 50) (sum (til 16)) (> (sum i) 5) (+ [1 2] 1) 0)))
 (set _a (.mem.ts (select {r: (vq16 i s) from: T})))
-(set _b (.mem.ts (select {r: (vqB i s) from: T})))
+(set vq16 (fn [i s] (if (> (sum i) 50) (sum (til 100000)) (> (sum i) 5) (+ [1 2] 1) 0)))
+(set _b (.mem.ts (select {r: (vq16 i s) from: T})))
 (- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
 ;; kept rows that take the scalar arm beside a vector arm of three, or none
 ;; kept: that one value, not spread to the vector arm's length
