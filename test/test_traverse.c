@@ -31,6 +31,7 @@
 #include "mem/heap.h"
 #include "ops/ops.h"
 #include "ops/internal.h"
+#include "store/csr.h"   /* ray_rel_t: the MST reference reads the forward CSR */
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
@@ -5357,6 +5358,300 @@ static test_result_t test_mst_k4(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * Test: exec_mst polls for a cancel all through its work (#3130).  The edge
+ * sort was one qsort call and the union-find init and the Kruskal scan
+ * one loop each, so a cancel or a passed --query-time deadline raised in
+ * any of them waited for its end.  Over 140,000 edges (more than one
+ * 65,536-edge sort piece, so the sort merges and copies across pieces) the
+ * cancel is raised at every ray_cancel_poll in turn: each run answers
+ * `cancel`, leaves no block nor the sort buffer behind, and the polls are
+ * as many as bounded work needs (exactly so for equal weights and for
+ * weights descending in edge order, whose merges go one known way).  The run past the last poll, and an
+ * uncancelled run of every weight kind on a connected and a disconnected
+ * graph, give the edges qsort gave, in its order: on glibc dev's own
+ * qsort with its comparator (NaN weights too), elsewhere a stable sort.
+ * -------------------------------------------------------------------------- */
+#ifdef DEBUG
+void ray_test_cancel_at_poll(uint32_t nth);
+void ray_clear_interrupt(void);
+
+#define MST_T_ROWS ((int64_t)65536)
+
+typedef struct { double w; int64_t src; int64_t dst; } mst_t_edge_t;
+typedef struct { double w; int64_t src; int64_t dst; int64_t at; } mst_t_sedge_t;
+
+#ifdef __GLIBC__
+static int mst_t_cmp(const void* a, const void* b) {   /* dev's comparator */
+    double da = ((const mst_t_edge_t*)a)->w, db = ((const mst_t_edge_t*)b)->w;
+    return (da > db) - (da < db);
+}
+#endif
+static int mst_t_cmp_stable(const void* a, const void* b) {
+    const mst_t_sedge_t* x = a; const mst_t_sedge_t* y = b;
+    if (x->w != y->w) return x->w < y->w ? -1 : 1;
+    return (x->at > y->at) - (x->at < y->at);
+}
+static int64_t mst_t_find(int64_t* p, int64_t x) {
+    while (p[x] != x) { p[x] = p[p[x]]; x = p[x]; }
+    return x;
+}
+static uint64_t mst_t_rnd(uint64_t* s) {
+    *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; return *s;
+}
+
+/* Dev's Kruskal over the relation's forward CSR: the expected table rows. */
+static int64_t mst_t_reference(ray_rel_t* rel, bool has_nan, int64_t* rs,
+                               int64_t* rd, double* rw, int64_t* scanned) {
+    int64_t n = rel->fwd.n_nodes, m = rel->fwd.n_edges;
+    int64_t* off = (int64_t*)ray_data(rel->fwd.offsets);
+    int64_t* tgt = (int64_t*)ray_data(rel->fwd.targets);
+    int64_t* row = (int64_t*)ray_data(rel->fwd.rowmap);
+    double* w = (double*)ray_data(ray_table_col(rel->fwd.props, ray_sym_intern("weight", 6)));
+    mst_t_edge_t* e = malloc((size_t)m * sizeof *e);
+    int64_t* par = malloc((size_t)n * sizeof *par);
+    int64_t* rk = calloc((size_t)n, sizeof *rk);
+    if (!e || !par || !rk) { free(e); free(par); free(rk); return -1; }
+    for (int64_t u = 0, k = 0; u < n; u++)
+        for (int64_t j = off[u]; j < off[u + 1]; j++, k++)
+            e[k] = (mst_t_edge_t){ w[row[j]], u, tgt[j] };
+    /* Without NaN the stable order is the only one glibc's merge sort
+     * gives; qsort need not be stable elsewhere, so it is the reference
+     * there, and on glibc it must agree with qsort.  With NaN only glibc's
+     * qsort, the one dev ran, is a reference. */
+    mst_t_sedge_t* s = has_nan ? NULL : malloc((size_t)m * sizeof *s);
+    if (!has_nan && !s) { free(e); free(par); free(rk); return -1; }
+    if (s) {
+        for (int64_t i = 0; i < m; i++) s[i] = (mst_t_sedge_t){ e[i].w, e[i].src, e[i].dst, i };
+        qsort(s, (size_t)m, sizeof *s, mst_t_cmp_stable);
+    }
+#ifdef __GLIBC__
+    qsort(e, (size_t)m, sizeof *e, mst_t_cmp);   /* what dev ran */
+    for (int64_t i = 0; s && i < m; i++)
+        if (s[i].src != e[i].src || s[i].dst != e[i].dst || s[i].w != e[i].w) {
+            free(s); free(e); free(par); free(rk); return -3;
+        }
+#else
+    if (!s) { free(e); free(par); free(rk); return -2; }
+    for (int64_t i = 0; i < m; i++) e[i] = (mst_t_edge_t){ s[i].w, s[i].src, s[i].dst };
+#endif
+    free(s);
+    for (int64_t i = 0; i < n; i++) par[i] = i;
+    int64_t c = 0, i = 0;
+    for (; i < m && c < n - 1; i++) {
+        int64_t a = mst_t_find(par, e[i].src), b = mst_t_find(par, e[i].dst);
+        if (a == b) continue;
+        if (rk[a] < rk[b]) { int64_t t = a; a = b; b = t; }
+        par[b] = a;
+        if (rk[a] == rk[b]) rk[a]++;
+        rs[c] = e[i].src; rd[c] = e[i].dst; rw[c] = e[i].w; c++;
+    }
+    *scanned = i;
+    free(e); free(par); free(rk);
+    return c;
+}
+
+/* The polls of exec_mst's edge fill: one per RAY_CANCEL_ROWS nodes and
+ * edges, the first before node 0. */
+static int64_t mst_t_fill_polls(ray_rel_t* rel) {
+    int64_t* off = (int64_t*)ray_data(rel->fwd.offsets);
+    int64_t polls = 0, work = MST_T_ROWS;
+    for (int64_t u = 0; u < rel->fwd.n_nodes; u++) {
+        int64_t left = off[u + 1] - off[u];
+        for (;;) {
+            if (work >= MST_T_ROWS) { polls++; work = 0; }
+            int64_t k = left < MST_T_ROWS - work ? left : MST_T_ROWS - work;
+            left -= k; work += k;
+            if (!left) break;
+        }
+        work++;
+    }
+    return polls;
+}
+
+/* The fewest and the most polls of the sort of n edges: one per piece of
+ * at most RAY_CANCEL_ROWS edges; per merge above that, one per such
+ * stretch of the scan for the left edges that stay in place and of the
+ * copy of the rest, and from one to one per stretch of the merge (it stops
+ * when the left run is used up). */
+static void mst_t_sort_polls(int64_t n, int64_t* lo, int64_t* hi) {
+    if (n <= MST_T_ROWS) { *lo += 1; *hi += 1; return; }
+    int64_t n1 = n / 2;
+    mst_t_sort_polls(n1, lo, hi);
+    mst_t_sort_polls(n - n1, lo, hi);
+    *lo += 2;
+    *hi += 2 * ((n1 + MST_T_ROWS - 1) / MST_T_ROWS) + (n + MST_T_ROWS - 1) / MST_T_ROWS;
+}
+
+/* The exact polls of the sort of n edges of equal weights, or of weights
+ * descending in edge order.  Equal: per merge, the scan passes every left
+ * edge (one poll per stretch of them) and the merge stops at once (one).
+ * Descending: the scan stops at the first left edge (one poll), every left
+ * edge is copied (one per stretch) and the merge places all n (one per
+ * stretch). */
+static int64_t mst_t_sort_polls_exact(int64_t n, bool descending) {
+    if (n <= MST_T_ROWS) return 1;
+    int64_t n1 = n / 2;
+    int64_t left = (n1 + MST_T_ROWS - 1) / MST_T_ROWS;
+    return mst_t_sort_polls_exact(n1, descending) + mst_t_sort_polls_exact(n - n1, descending) +
+           (descending ? 1 + left + (n + MST_T_ROWS - 1) / MST_T_ROWS : left + 1);
+}
+
+static int64_t mst_t_sys_current(void) {
+    ray_mem_stats_t st;
+    ray_mem_stats(&st);
+    return (int64_t)st.sys_current;
+}
+static int64_t mst_t_live_blocks(void) {
+    ray_mem_stats_t st;
+    ray_mem_stats(&st);
+    return (int64_t)st.alloc_count - (int64_t)st.free_count;
+}
+
+/* A graph of n nodes and m edges: connected (a path through every node
+ * and random edges), or groups of 8 over the first half of the nodes, the
+ * second half isolated.  Weights: 0 random, 1 equal, 2 four values,
+ * 3 a fifth NaN, 4 descending in edge order on the path 0-1-...-n-1 alone
+ * (m = n - 1). */
+static ray_rel_t* mst_t_graph(int64_t n, int64_t m, bool connected, int kind,
+                              uint64_t seed, ray_t** edges) {
+    int64_t* s = malloc((size_t)m * sizeof *s);
+    int64_t* d = malloc((size_t)m * sizeof *d);
+    double* w = malloc((size_t)m * sizeof *w);
+    if (!s || !d || !w) { free(s); free(d); free(w); return NULL; }
+    for (int64_t i = 0; i < m; i++) {
+        if (kind == 4 || (connected && i < n - 1)) { s[i] = i; d[i] = i + 1; }
+        else if (connected) {
+            s[i] = (int64_t)(mst_t_rnd(&seed) % (uint64_t)n);
+            d[i] = (int64_t)(mst_t_rnd(&seed) % (uint64_t)n);
+        } else {
+            int64_t g8 = (int64_t)(mst_t_rnd(&seed) % (uint64_t)(n / 16));
+            s[i] = g8 * 8 + (int64_t)(mst_t_rnd(&seed) % 8);
+            d[i] = g8 * 8 + (int64_t)(mst_t_rnd(&seed) % 8);
+        }
+        uint64_t r = mst_t_rnd(&seed);
+        switch (kind) {
+        case 0:  w[i] = (double)(r % 1000000007u) / 7.0; break;
+        case 1:  w[i] = 1.0; break;
+        case 2:  w[i] = (double)(r % 4); break;
+        case 4:  w[i] = (double)(m - i); break;
+        default: w[i] = r % 5 == 0 ? NAN : (double)(r % 100); break;
+        }
+    }
+    ray_rel_t* rel = make_weighted_rel(s, d, w, m, n, edges);
+    free(s); free(d); free(w);
+    return rel;
+}
+
+/* The result table holds exactly c rows of rs/rd/rw (weights bit for bit). */
+static bool mst_t_same(ray_t* t, const int64_t* rs, const int64_t* rd,
+                       const double* rw, int64_t c) {
+    if (!t || RAY_IS_ERR(t) || t->type != RAY_TABLE || ray_table_nrows(t) != c) return false;
+    ray_t* cs = ray_table_get_col_idx(t, 0);
+    ray_t* cd = ray_table_get_col_idx(t, 1);
+    ray_t* cw = ray_table_get_col_idx(t, 2);
+    return cs && cd && cw && cs->len == c && cd->len == c && cw->len == c &&
+           memcmp(ray_data(cs), rs, (size_t)c * sizeof *rs) == 0 &&
+           memcmp(ray_data(cd), rd, (size_t)c * sizeof *rd) == 0 &&
+           memcmp(ray_data(cw), rw, (size_t)c * sizeof *rw) == 0;
+}
+#endif
+
+static test_result_t test_mst_cancel_bounded(void) {
+#ifndef DEBUG
+    SKIP("the cancel-at-poll seam is DEBUG only");
+#else
+    ray_heap_init();
+    (void)ray_sym_init();
+    const int64_t m = 140000;
+    static const char* kinds[] = { "random", "equal", "four-valued", "NaN", "descending" };
+    static int64_t rs[140000], rd[140000];   /* the expected rows */
+    static double rw[140000];
+    for (int conn = 1; conn >= 0; conn--)
+    for (int kind = 0; kind < 5; kind++) {
+        if (kind == 4 && !conn) continue;
+        const int64_t n = kind == 4 ? m + 1 : 70000;
+        ray_t* edges;
+        ray_rel_t* rel = mst_t_graph(n, m, conn, kind, 0x9E3779B97F4A7C15ull + (uint64_t)kind, &edges);
+        TEST_ASSERT_NOT_NULL(rel);
+        int64_t scanned = 0;
+        int64_t c = mst_t_reference(rel, kind == 3, rs, rd, rw, &scanned);
+        TEST_ASSERT_FMT(c != -1, "mst reference: out of memory");
+        TEST_ASSERT_FMT(c != -3, "%s %s: glibc's qsort is not the stable order",
+                        kinds[kind], conn ? "connected" : "forest");
+        TEST_ASSERT_FMT(c == -2 || (conn ? c == n - 1 : c < n / 2),
+                        "%s %s: %lld reference edges", kinds[kind],
+                        conn ? "connected" : "forest", (long long)c);
+        ray_graph_t* g = ray_graph_new(NULL);
+        ray_op_t* op = ray_mst(g, rel, "weight");
+        TEST_ASSERT_NOT_NULL(op);
+        ray_t* r0 = ray_execute(g, op);
+        if (c >= 0)
+            TEST_ASSERT_FMT(mst_t_same(r0, rs, rd, rw, c), "%s %s: not dev's edges in dev's order",
+                            kinds[kind], conn ? "connected" : "forest");
+        if (r0 && !RAY_IS_ERR(r0)) ray_release(r0); else if (r0) ray_error_free(r0);
+
+        /* Cancel at each poll in turn: distinct, equal and descending
+         * weights on the connected graph, four values on the forest (whose
+         * scan reads every edge).  Equal and descending weights take an
+         * exact number of polls, so a poll missing from any stretch of the
+         * sort (scan, copy or merge) shows. */
+        if ((conn && kind != 2 && kind != 3) || (!conn && kind == 2)) {
+            int64_t lo = mst_t_fill_polls(rel), hi = lo;
+            if (kind == 1 || kind == 4)
+                lo = hi = lo + mst_t_sort_polls_exact(m, kind == 4);
+            else
+                mst_t_sort_polls(m, &lo, &hi);
+            int64_t init = (n + MST_T_ROWS - 1) / MST_T_ROWS;
+            int64_t scan = (scanned + MST_T_ROWS - 1) / MST_T_ROWS;
+            lo += init + scan; hi += init + scan;
+            uint32_t k = 1;
+            for (;; k++) {
+                TEST_ASSERT_FMT(k <= (uint32_t)hi + 1, "%s %s: more than %lld polls",
+                                kinds[kind], conn ? "connected" : "forest", (long long)hi);
+                ray_heap_gc();
+                int64_t live0 = mst_t_live_blocks(), sys0 = mst_t_sys_current();
+                ray_test_cancel_at_poll(k);
+                ray_t* got = ray_execute(g, op);
+                ray_test_cancel_at_poll(0);
+                bool interrupted = ray_interrupted();
+                ray_clear_interrupt();
+                TEST_ASSERT_NOT_NULL(got);
+                if (!interrupted) {   /* past the last poll: the answer */
+                    bool same = c < 0 || mst_t_same(got, rs, rd, rw, c);
+                    if (RAY_IS_ERR(got)) ray_error_free(got); else ray_release(got);
+                    TEST_ASSERT_FMT(same, "%s %s: not dev's edges after %u cancelled runs",
+                                    kinds[kind], conn ? "connected" : "forest", k - 1);
+                    break;
+                }
+                bool is_cancel = RAY_IS_ERR(got) && strcmp(ray_err_code(got), "cancel") == 0;
+                if (RAY_IS_ERR(got)) ray_error_free(got); else ray_release(got);
+                TEST_ASSERT_FMT(is_cancel, "%s %s, cancel at poll %u: no cancel",
+                                kinds[kind], conn ? "connected" : "forest", k);
+                ray_heap_gc();
+                int64_t live = mst_t_live_blocks() - live0;
+                int64_t sys = mst_t_sys_current() - sys0;
+                TEST_ASSERT_FMT(live <= 0 && sys <= 0,
+                                "%s %s, cancel at poll %u: %lld blocks, %lld sys bytes left",
+                                kinds[kind], conn ? "connected" : "forest", k,
+                                (long long)live, (long long)sys);
+            }
+            /* k - 1 runs were cancelled: as many polls as bounded work needs */
+            TEST_ASSERT_FMT((int64_t)k - 1 >= lo, "%s %s: %u polls, fewer than %lld",
+                            kinds[kind], conn ? "connected" : "forest", k - 1, (long long)lo);
+            TEST_ASSERT_FMT(lo < hi || (int64_t)k - 1 == lo, "%s %s: %u polls, not %lld",
+                            kinds[kind], conn ? "connected" : "forest", k - 1, (long long)lo);
+        }
+        ray_graph_free(g);
+        ray_rel_free(rel);
+        ray_release(edges);
+    }
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+#endif
+}
+
+/* --------------------------------------------------------------------------
  * Test: exec_louvain with movement across multiple iterations.  Two-clique
  * graph: nodes {0,1,2} fully connected, {3,4,5} fully connected, plus a
  * weak bridge 2<->3.  Louvain should converge to 2 communities.
@@ -5977,6 +6272,7 @@ const test_entry_t traverse_entries[] = {
     { "traverse/random_walk_two_cycle",       test_random_walk_two_cycle,          NULL, NULL },
     { "traverse/pagerank_multi_dangling",     test_pagerank_multi_dangling,        NULL, NULL },
     { "traverse/mst_k4",                      test_mst_k4,                         NULL, NULL },
+    { "traverse/mst_cancel_bounded",          test_mst_cancel_bounded,             NULL, NULL },
     { "traverse/louvain_two_cliques",         test_louvain_two_cliques,            NULL, NULL },
     { "traverse/degree_cent_asym",            test_degree_cent_asym,               NULL, NULL },
     { "traverse/shortest_path_vec_chain",     test_shortest_path_vec_chain,        NULL, NULL },

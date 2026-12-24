@@ -24,6 +24,7 @@
 #include "ops/internal.h"
 #include "ops/rand.h"     /* the engine's random stream: random walk */
 #include "core/numparse.h"   /* ray_snprintf_c */
+#include "mem/sys.h"         /* ray_sys_alloc: the MST sort buffer */
 
 /* ============================================================================
  * Graph execution functions
@@ -2040,13 +2041,141 @@ ray_t* exec_closeness(ray_graph_t* g, ray_op_t* op) {
  * exec_mst: Minimum Spanning Tree / Forest via Kruskal's algorithm.
  * Collects weighted edges from forward CSR, sorts by weight, builds MST
  * using union-find with path compression and union by rank.
+ *
+ * Every stretch of the work polls for a cancel at least once per
+ * RAY_CANCEL_ROWS edges or nodes (#3130): the edge fill, the sort, the
+ * union-find init and the Kruskal scan.
  * -------------------------------------------------------------------------- */
 typedef struct { double w; int64_t src; int64_t dst; } mst_edge_t;
 
-static int mst_edge_cmp(const void* a, const void* b) {
-    double da = ((const mst_edge_t*)a)->w;
-    double db = ((const mst_edge_t*)b)->w;
-    return (da > db) - (da < db);
+/* The edge sort is a top-down merge sort with glibc's msort split (the
+ * first n/2 edges left, sorted before the rest) and its merge rule (the
+ * left edge goes first unless its weight is greater: ties keep CSR order,
+ * and a NaN weight orders as it did under qsort with the old comparator),
+ * so it gives the same edges in the same order as the qsort it replaces
+ * did on glibc.  A merge compares each left edge with the first right one
+ * until one is greater: those it passes stay where they are, and only the
+ * rest of the left run is copied to tmp and merged back in place, so tmp
+ * holds n/2 edges and sorted runs (equal weights) are not copied at all.
+ * A run of at most MST_SORT_PIECE edges is sorted whole between two polls;
+ * above that the merge's scan, copy and merge poll every MST_SORT_PIECE
+ * edges. */
+#define MST_SORT_PIECE RAY_CANCEL_ROWS
+#define MST_SORT_STACK 256   /* tmp edges on the stack: graphs of up to 513 edges */
+
+/* A merge takes its edges in blocks of MST_MERGE_BLOCK and picks the
+ * loop for each block.  Random weights send it to either side
+ * unpredictably, so there the side is a select, not a branch.  Few
+ * distinct weights, or runs already in order, take long stretches from
+ * one side, where a select makes each edge wait for the comparison before
+ * it and a branch is predicted: a block whose first MST_MERGE_RUN edges
+ * all come from one side (two comparisons tell, the runs being sorted)
+ * copies each side's stretch in a loop of its own.  Both loops place the
+ * same edges.  A merge with fewer than MST_MERGE_RUN edges left on a side
+ * ends in the select loop.
+ *
+ * The select: clang makes it a branch unless its condition is marked
+ * unpredictable; gcc, which has no such mark, makes it a branch in some
+ * loops, so there the side's address comes from arithmetic. */
+#define MST_MERGE_BLOCK 64
+#define MST_MERGE_RUN   8
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_unpredictable)
+#define MST_MERGE_SELECT() do {                                                 \
+        bool right = tmp[l].w > b[r].w;                                         \
+        b[o++] = *(__builtin_unpredictable(tmp[l].w > b[r].w) ? &b[r] : &tmp[l]); \
+        r += right; l += !right;                                                \
+    } while (0)
+#endif
+#endif
+#ifndef MST_MERGE_SELECT
+#define MST_MERGE_SELECT() do {                                                 \
+        uintptr_t pl = (uintptr_t)&tmp[l], pr = (uintptr_t)&b[r];               \
+        bool right = tmp[l].w > b[r].w;                                         \
+        b[o++] = *(const mst_edge_t*)(pl ^ ((pl ^ pr) & (0 - (uintptr_t)right))); \
+        r += right; l += !right;                                                \
+    } while (0)
+#endif
+
+/* Merge the nl left edges in tmp with the sorted right run b[r..n) into
+ * b[o..), up to b[stop) or the end; o, l (into tmp) and r move on. */
+RAY_INLINE void mst_merge_run(mst_edge_t* b, int64_t* io, const mst_edge_t* tmp,
+                              int64_t* il, int64_t nl, int64_t* ir, int64_t n,
+                              int64_t stop) {
+    int64_t o = *io, l = *il, r = *ir;
+    for (;;) {
+        /* k edges from here leave neither run used up */
+        int64_t k = stop - o;
+        if (nl - l < k) k = nl - l;
+        if (n - r < k) k = n - r;
+        if (k <= 0) break;
+        if (k < MST_MERGE_RUN) {   /* a small merge, or the end of one */
+            while (o < stop && l < nl && r < n) MST_MERGE_SELECT();
+            break;
+        }
+        if (k > MST_MERGE_BLOCK) k = MST_MERGE_BLOCK;
+        int64_t end = o + k;
+        if (!(tmp[l + MST_MERGE_RUN - 1].w > b[r].w) || tmp[l].w > b[r + MST_MERGE_RUN - 1].w) {
+            for (;;) {
+                while (o < end && !(tmp[l].w > b[r].w)) b[o++] = tmp[l++];
+                if (o == end) break;
+                while (o < end && tmp[l].w > b[r].w) b[o++] = b[r++];
+                if (o == end) break;
+            }
+        } else {
+            while (o < end) MST_MERGE_SELECT();
+        }
+    }
+    /* Right run used up: the rest of the left one goes last.  Left run used
+     * up: the rest of the right one is in place already. */
+    if (r == n) while (o < stop && l < nl) b[o++] = tmp[l++];
+    if (l == nl) o = r = n;
+    *io = o; *il = l; *ir = r;
+}
+
+static void mst_sort_piece(mst_edge_t* b, int64_t n, mst_edge_t* tmp) {
+    if (n <= 1) return;
+    int64_t n1 = n / 2;
+    mst_sort_piece(b, n1, tmp);
+    mst_sort_piece(b + n1, n - n1, tmp);
+    double w0 = b[n1].w;
+    int64_t p = 0;
+    while (p < n1 && !(b[p].w > w0)) p++;
+    memcpy(tmp, b + p, (size_t)(n1 - p) * sizeof(mst_edge_t));
+    int64_t o = p, l = 0, r = n1;
+    mst_merge_run(b, &o, tmp, &l, n1 - p, &r, n, n);
+}
+
+/* false when a cancel was seen. */
+static bool mst_sort(mst_edge_t* b, int64_t n, mst_edge_t* tmp) {
+    if (n <= MST_SORT_PIECE) {
+        if (ray_cancel_poll()) return false;
+        mst_sort_piece(b, n, tmp);
+        return true;
+    }
+    int64_t n1 = n / 2;
+    if (!mst_sort(b, n1, tmp) || !mst_sort(b + n1, n - n1, tmp)) return false;
+    double w0 = b[n1].w;
+    int64_t p = 0;
+    for (;;) {
+        if (ray_cancel_poll()) return false;
+        int64_t e = n1 - p < MST_SORT_PIECE ? n1 : p + MST_SORT_PIECE;
+        while (p < e && !(b[p].w > w0)) p++;
+        if (p < e || p == n1) break;
+    }
+    int64_t nl = n1 - p;
+    for (int64_t i = 0; i < nl; i += MST_SORT_PIECE) {
+        if (ray_cancel_poll()) return false;
+        int64_t k = nl - i < MST_SORT_PIECE ? nl - i : MST_SORT_PIECE;
+        memcpy(tmp + i, b + p + i, (size_t)k * sizeof(mst_edge_t));
+    }
+    int64_t o = p, l = 0, r = n1;
+    while (o < n) {
+        if (ray_cancel_poll()) return false;
+        int64_t stop = n - o < MST_SORT_PIECE ? n : o + MST_SORT_PIECE;
+        mst_merge_run(b, &o, tmp, &l, nl, &r, n, stop);
+    }
+    return true;
 }
 
 static int64_t uf_find(int64_t* parent, int64_t x) {
@@ -2095,23 +2224,51 @@ ray_t* exec_mst(ray_graph_t* g, ray_op_t* op) {
         return ray_error("oom", NULL);
     }
 
-    /* Fill edge array from forward CSR */
+    /* Fill edge array from forward CSR, polling once per RAY_CANCEL_ROWS
+     * nodes and edges together, so neither a run of empty nodes nor one
+     * node's many edges goes unpolled. */
     int64_t ei = 0;
+    int64_t work = RAY_CANCEL_ROWS;   /* polls before the first node */
     for (int64_t u = 0; u < n; u++) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
-        for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++) {
-            edges_arr[ei].src = u;
-            edges_arr[ei].dst = fwd_tgt[j];
-            edges_arr[ei].w   = weights[fwd_row[j]];
-            ei++;
+        int64_t j = fwd_off[u], je = fwd_off[u + 1];
+        for (;;) {
+            if (work >= RAY_CANCEL_ROWS) {
+                if (ray_cancel_poll()) goto cancelled;
+                work = 0;
+            }
+            int64_t k = je - j < RAY_CANCEL_ROWS - work ? je - j : RAY_CANCEL_ROWS - work;
+            for (int64_t e = j + k; j < e; j++) {
+                edges_arr[ei].src = u;
+                edges_arr[ei].dst = fwd_tgt[j];
+                edges_arr[ei].w   = weights[fwd_row[j]];
+                ei++;
+            }
+            work += k;
+            if (j == je) break;
         }
+        work++;
     }
 
-    /* Sort edges by weight */
-    qsort(edges_arr, (size_t)ei, sizeof(mst_edge_t), mst_edge_cmp);
+    /* Sort edges by weight.  tmp holds n/2 edges, half of qsort's buffer:
+     * on the stack for a small graph, as qsort's was, else off the heap
+     * (ray_sys_alloc), as qsort's malloc buffer was, so --query-mem counts
+     * the request as it did. */
+    if (ei > 1) {
+        mst_edge_t small[MST_SORT_STACK];
+        mst_edge_t* tmp = ei / 2 <= MST_SORT_STACK ? small
+                        : (mst_edge_t*)ray_sys_alloc((size_t)(ei / 2) * sizeof(mst_edge_t));
+        if (!tmp) { ray_scratch_arena_reset(&arena); return ray_error("oom", NULL); }
+        bool sorted = mst_sort(edges_arr, ei, tmp);
+        if (tmp != small) ray_sys_free(tmp);
+        if (!sorted) goto cancelled;
+    }
 
     /* Initialize union-find */
-    for (int64_t i = 0; i < n; i++) { uf_parent[i] = i; uf_rank[i] = 0; }
+    for (int64_t i0 = 0; i0 < n; i0 += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) goto cancelled;
+        int64_t i1 = n - i0 < RAY_CANCEL_ROWS ? n : i0 + RAY_CANCEL_ROWS;
+        for (int64_t i = i0; i < i1; i++) { uf_parent[i] = i; uf_rank[i] = 0; }
+    }
 
     /* Build MST */
     int64_t max_mst = n - 1;
@@ -2133,12 +2290,19 @@ ray_t* exec_mst(ray_graph_t* g, ray_op_t* op) {
     int64_t* ddata = (int64_t*)ray_data(dst_vec);
     double*  wdata = (double*)ray_data(wt_vec);
 
-    for (int64_t i = 0; i < ei && mst_count < max_mst; i++) {
-        if (uf_union(uf_parent, uf_rank, edges_arr[i].src, edges_arr[i].dst)) {
-            sdata[mst_count] = edges_arr[i].src;
-            ddata[mst_count] = edges_arr[i].dst;
-            wdata[mst_count] = edges_arr[i].w;
-            mst_count++;
+    for (int64_t i0 = 0; i0 < ei && mst_count < max_mst; i0 += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) {
+            ray_release(src_vec); ray_release(dst_vec); ray_release(wt_vec);
+            goto cancelled;
+        }
+        int64_t i1 = ei - i0 < RAY_CANCEL_ROWS ? ei : i0 + RAY_CANCEL_ROWS;
+        for (int64_t i = i0; i < i1 && mst_count < max_mst; i++) {
+            if (uf_union(uf_parent, uf_rank, edges_arr[i].src, edges_arr[i].dst)) {
+                sdata[mst_count] = edges_arr[i].src;
+                ddata[mst_count] = edges_arr[i].dst;
+                wdata[mst_count] = edges_arr[i].w;
+                mst_count++;
+            }
         }
     }
 
@@ -2160,6 +2324,10 @@ ray_t* exec_mst(ray_graph_t* g, ray_op_t* op) {
     result = ray_table_add_col(result, sym_intern_safe("_weight", 7), wt_vec);
     ray_release(wt_vec);
     return result;
+
+cancelled:
+    ray_scratch_arena_reset(&arena);
+    return ray_error("cancel", NULL);
 }
 
 /* --------------------------------------------------------------------------
