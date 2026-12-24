@@ -56,7 +56,12 @@ static inline int64_t agg_read_key_i64_raw(int8_t type, uint8_t attrs, const voi
         case RAY_I16: return ((const int16_t*)data)[i];
         case RAY_U8:  case RAY_BOOL: return ((const uint8_t*)data)[i];
         case RAY_SYM: return (int64_t)ray_read_sym(data, i, RAY_SYM, attrs);
-        default: return 0;  /* gate guarantees only the above reach here */
+        default:
+            /* a float key's bits, where no -0.0 or NaN is among them (the
+             * parallel strategies' gate, agg_f64_key_bits): equal bits are
+             * equal values.  Tested here, off the switch's table. */
+            if (type == RAY_F64) { int64_t b; memcpy(&b, (const double*)data + i, sizeof b); return b; }
+            return 0;  /* gate guarantees only the above reach here */
     }
 }
 /* Read element `row` of an integer/temporal/SYM column widened to int64. */
@@ -153,7 +158,13 @@ typedef struct {
     bool dense_count32;             /* last shared dense run: the slab held u32 counters (count only) */
     uint64_t dense_emit_slots;      /* last dense finish: slot entries its emit allocated */
     uint8_t radix_phase1;           /* last radix run's phase 1: AGG_RADIX_P1_* */
+    uint8_t emit_order;             /* last partition emit's first-seen order: AGG_ORDER_* */
 } agg_route_stats_t;
+/* How a partition emit (radix, runs, table stack) put its full result in
+ * first-seen order: no full order (a top-N or bounded emit), sorting few
+ * groups, the map of every input position, merging the partitions' lists
+ * into an order array, or merging them straight into the output columns. */
+enum { AGG_ORDER_NONE = 0, AGG_ORDER_SORT, AGG_ORDER_MAP, AGG_ORDER_MERGE, AGG_ORDER_MERGE_EMIT };
 /* Phase 1 of a radix run: plain or staged two passes, the fused pass
  * staging whole records (sel mode), or the fused pass staging only the
  * sources it decodes (plain columns read in place by its scatter). */

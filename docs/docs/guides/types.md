@@ -295,17 +295,46 @@ Strings can be parsed into numeric, temporal, and symbol types with `as`. Conver
 ## 5. Null Semantics in Casting { #null-semantics }
 
 Null values propagate through casts to nullable types. BOOL/B8 and U8 have
-no null value: a numeric or temporal null casts to `true` for BOOL/B8 and
+no null value: a numeric or temporal null casts to `false` for BOOL/B8 and
 `0x00` for U8. The result is an ordinary non-null value, consistently for
-atoms, vectors, lists, and query column casts. Empty strings cast to BOOL/B8
-as `false`. Invalid numeric string parses raise a domain error.
+atoms, vectors, lists, and query column casts, and under every name of the
+target (`'BOOL`, `'B8`, `'b8`, `'bool`). Empty strings cast to BOOL/B8 as
+`false`. Invalid numeric string parses raise a domain error.
 
 ```lisp
-(as 'B8 0Nl)             ; true
-(as 'B8 [0 0Nl 1])       ; [false true true]
+(as 'B8 0Nl)             ; false
+(as 'B8 [0 0Nl 1])       ; [false false true]
+(nil? (as 'B8 0Nl))      ; false
 (as 'U8 0Nl)             ; 0x00
 (nil? (as 'U8 0Nl))      ; false
 ```
+
+A cast to BOOL/B8 reads a null the way `if`, `not`, `and`, `or` and `where`
+do (see [truth values](../language/math.md#logic)): a null is not true. So
+`(not x)` and `(not (as 'B8 x))` agree for every `x`, and a cast mask handed
+to `where` leaves the null rows out:
+
+```lisp
+(not 0Ni)                       ; true
+(not (as 'B8 0Ni))              ; true
+(if (as 'B8 0Ni) 1 2)           ; 2
+(where (as 'B8 [0Ni 1i]))       ; [1]
+```
+
+In a query, `where: (as 'BOOL x)` keeps the rows where `x` is non-zero and
+not null, as `where: (and x true)` does.
+
+!!! warning "Changed after 3.6.0"
+    Up to and including 3.6.0 a numeric or temporal null cast to `true` for
+    BOOL/B8, so `(as 'B8 [0Ni 1i])` was `[true true]` and a cast mask kept the
+    null rows. Code that relied on that keeps the null rows by asking for them
+    with `nil?`:
+
+    ```lisp
+    (or (nil? [0Ni 1i 0i]) (as 'B8 [0Ni 1i 0i]))   ; [true true false]
+    ```
+
+    and in a query `where: (or (nil? x) (as 'BOOL x))`.
 
 A cast to I16, I32, DATE or TIME whose result is the target's minimum value
 gives that type's null, for an atom as for a vector, a list or a query column:

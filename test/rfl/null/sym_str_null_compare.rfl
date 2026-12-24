@@ -177,6 +177,23 @@
 (at FE_U 'n) -- [3145727 3145726 3145725 3145724 3145723]
 (count (select {from: FE_F where: (== z "")})) -- 5
 
+;; ── SYM column against SYM column: null == null, null != x ───────────────
+;; `t` repeats a 7-row block, so nulls fall on one side, the other or both.
+;; The answers are counted from the two patterns: 1048577 rows hold equal
+;; names (nulls included), 715243 of them past row 1000000; 1348169 rows of
+;; `t` are null.  The lowered pair is the same comparison over new symbols.
+(set ft (as 'SYM (at ["" "b" "" "c" "b" "" "a"] (% (til FN) 7))))
+(set FT2 (table [s t z n] (list fs ft fz fn_)))
+(count (select {from: FT2 where: (== s t)}))                         -- 1048577
+(count (select {from: FT2 where: (!= s t)}))                         -- 2097151
+(count (select {from: FT2 where: (and (> n 1000000) (== s t))}))     -- 715243
+(count (select {from: FT2 where: (and (> n 1000000) (!= s t))}))     -- 1430484
+(count (select {from: FT2 where: (== z t)}))                         -- 1348169
+(count (select {from: FT2 where: (!= t z)}))                         -- 1797559
+(sum (as 'I64 (at (select {e: (== s t) from: FT2}) 'e)))             -- 1048577
+(sum (as 'I64 (at (select {e: (== (lower s) (lower t)) from: FT2}) 'e))) -- 1048577
+(sum (as 'I64 (at (select {e: (!= (lower s) (lower t)) from: FT2}) 'e))) -- 2097151
+
 ;; ── STR twin ───────────────────────────────────────────────────────────────
 ;; A nullable STR column reaches the fused evaluator ONLY through its
 ;; RAY_IDX_DICT (fp_check_simple_cmp / fp_compile_cmp both require it: the

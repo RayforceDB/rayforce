@@ -32,6 +32,7 @@
 #include "core/runtime.h"   /* ray_error_msg */
 #include "lang/internal.h"
 #include "mem/sys.h"
+#include "store/enccol.h"  /* ray_enccol_cache_trim after each callback */
 #include "core/termesc.h"   /* the error line is escaped (#1935) */
 #include <stdio.h>
 #include <string.h>
@@ -249,6 +250,12 @@ uint32_t ray_timers_fire_expired(ray_timers_t* t) {
                 ray_release(result);
             }
         }
+        /* Each callback is a unit of work of its own, as a served request
+         * is: the decode cache's boundary after it, so the next one due in
+         * this pass starts with the kept decodes trimmed and a text-key
+         * budget of its own (ray_enccol_take_text_keys).  No-op inside an
+         * evaluation (a fire nested in a statement) or a parallel region. */
+        ray_enccol_cache_trim();
 
         /* Re-schedule or free.  Re-arm from the schedule, so the cadence
          * stays exact while callbacks are cheap, but never into the past:

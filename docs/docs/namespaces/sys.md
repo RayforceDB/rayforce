@@ -81,6 +81,8 @@ Signature: `(.sys.build)`. Returns a dict with `version` (string) and `build-dat
 ;; => {version: "0.3.1", build-date: "2026-05-27"}
 ```
 
+From a shell, `rayforce --version` prints the same `version` string and a newline, then exits 0 without evaluating anything, opening a listener or reading stdin. A packaged build's full version, such as `3.0.1.r1283.g8a6548a09`, is printed whole; the REPL banner shows only its first three numbers.
+
 ## `.sys.info` { #sys-info }
 
 Signature: `(.sys.info)`. Returns `{cores: i64, page-size: i64, total-mem: i64, workers: i64, pid: i64, hostname: str}` on every platform (on Windows from `GetSystemInfo` / `GlobalMemoryStatusEx`).
@@ -131,7 +133,7 @@ watermark, a few diagnostic counters and the symbol-table size, all `i64`:
 | `anon-committed` | **Anonymous RAM** the heap has committed: buddy pools, direct blocks and sys blocks (off-heap tables such as the symbol arenas). Spill-file mappings are not counted. The figure checked against `anon-watermark`. |
 | `anon-peak` | High-watermark of `anon-committed` since process start — the peak RAM the workload demanded, spill excluded. |
 | `anon-watermark` | **Spill threshold** in bytes: a new pool, direct or sys block that would push `anon-committed` past it is mapped over a disk spill file instead of anonymous RAM. Set by `-m SIZE` / `--mem SIZE`; by default the RAM limit (physical RAM, or the cgroup memory limit when smaller) less a quarter of it, at least 3 GiB and at most half, left to the page cache. |
-| `decode-cache-bytes` | Bytes held by the decoded copies of compressed table columns kept from one statement to the next — a string column's pool and a parted column's segments included. The cache is trimmed to a quarter of `anon-watermark` at statement boundaries (after each IPC request and each REPL line; a script trims at its end). |
+| `decode-cache-bytes` | Bytes held by the decoded copies of compressed table columns kept from one statement to the next — a string column's pool and a parted column's segments included. The cache is trimmed to an eighth of `anon-watermark` at statement boundaries (after each IPC request and each REPL line; a script trims at its end); a symbol column whose strings a computed `by:` key reads counts half its bytes. |
 | `locked-bytes` | Bytes of the heap's mappings locked against swap-out (Linux): the mapped size, which is what `RLIMIT_MEMLOCK` counts, not the resident pages — a page is locked when it is first touched. At most the smaller of `anon-watermark` and half the RAM limit. |
 | `lock-failed` | Times the kernel refused a lock, or a page release could not lock its range again, since start. |
 | `lock-skipped` | Bytes, summed since start, that the heap mapped under the watermark but left unlocked: past the bound, past `RLIMIT_MEMLOCK`, or refused. The heap works on, unlocked. |
@@ -144,6 +146,10 @@ watermark, a few diagnostic counters and the symbol-table size, all `i64`:
 | `sym-map-runs` | Diagnostic: calls of `upper` / `lower` / `trim`, `substr` at scalar bounds, `replace` with atom arguments or a `concat` of three or more operands with constants over a SYM column of 4096 rows or more that ran once per distinct symbol — one per call, not per symbol. |
 | `sym-map-row-runs` | Diagnostic: of those, the calls over a column whose dictionary has more than 64 entries per row (a few rows of a column over a large symbol table): the rows are transformed, no pass over the dictionary. |
 | `sym-map-same-runs` | Diagnostic: of those, the calls in which every symbol mapped to its own string (`trim` of trimmed text, `lower` of lowercase): the column is the result, nothing interned. |
+| `str-code-runs` | Diagnostic: BOOL or I64 values computed from one SYM column's string alone (`like` of a `lower`, `strlen`, `str-find`, `replace` inside `strlen`, an `if` chain of such predicates with integer arms, and arithmetic or comparisons of them with constants) that ran once per symbol the rows use, in dictionary order, with nothing interned — one per value, not per symbol. A bare `like`, `==` or `!=` of the column keeps its own per-symbol kernel and is not counted. |
+| `str-code-rounds` | Diagnostic: the rounds of symbols those runs evaluated: one per run, more when the values of the symbols used would take more than an eighth of the memory the query may plan for. |
+| `str-code-batch-hits` | Diagnostic: those runs that took their values from one sweep of the column's dictionary shared by a grouped select's keys and outputs that read the same column's strings, instead of a sweep of their own. |
+| `str-code-narrowed` | Diagnostic: those runs whose value, an `if` of integer constants within a byte, was made a byte a row because only its values are read: a grouped select's key that no other clause reads (answered as I64), or the input of a `sum` or `avg`. |
 | `sym-count` | Entries in the global symbol table. |
 | `sym-bytes` | Bytes held by the symbol table's string arena (every interned name). |
 
@@ -174,6 +180,8 @@ symbol table where it found it.
 ;;     sort-perpart-runs: 0,
 ;;     window-perpart-runs: 0, join-perpart-runs: 0,
 ;;     sym-map-runs: 0, sym-map-row-runs: 0, sym-map-same-runs: 0,
+;;     str-code-runs: 0, str-code-rounds: 0, str-code-batch-hits: 0,
+;;     str-code-narrowed: 0,
 ;;     sym-count: 424, sym-bytes: 30336}
 ```
 

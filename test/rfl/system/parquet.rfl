@@ -230,6 +230,30 @@
 (.parquet.splayed {types: [I32 I64 SYM]} "test/data/parquet/row-groups.parquet" "/tmp/rfl_pq_rep_d") -- 44009
 (all (== (as 'STR (at (.db.splayed.get "/tmp/rfl_pq_rep_c") 's)) (as 'STR (at (.db.splayed.get "/tmp/rfl_pq_rep_d") 's)))) -- true
 (.sys.exec "rm -rf /tmp/rfl_pq_rep_a /tmp/rfl_pq_rep_b /tmp/rfl_pq_rep_c /tmp/rfl_pq_rep_d") -- 0
+;; With no symfile option each SYM column gets a symbol file of its own,
+;; uncompressed under compress: true too.  An append and a live insert add
+;; their new strings through it; the rows already there keep theirs.
+(.sys.exec "rm -rf /tmp/rfl_pq_col /tmp/rfl_pq_col_s") -- 0
+(.parquet.splayed {types: [I32 I64 SYM] compress: true} "test/data/parquet/row-groups.parquet" "/tmp/rfl_pq_col") -- 44009
+(.sys.exec "cd /tmp/rfl_pq_col && test -f .s.sym && test ! -e .sym && [ $(head -c 4 .s.sym) = STRL ]") -- 0
+(set pq-col-src (at (.parquet.read "test/data/parquet/row-groups.parquet") 's))
+(all (== (as 'STR (at (.db.splayed.get "/tmp/rfl_pq_col") 's)) pq-col-src)) -- true
+(.db.splayed.append "/tmp/rfl_pq_col" (table [x y s] (list (as 'I32 [7 8]) [70 80] ['pq_new 'pq_new])))
+(set pqc (.db.splayed.get "/tmp/rfl_pq_col"))
+(count pqc) -- 44011
+(.sys.exec "test -z \"$(find /tmp/rfl_pq_col -name .sym)\"") -- 0
+(count (select {from: pqc where: (== s 'pq_new)})) -- 2
+(count (select {from: pqc where: (like s "pq_n*")})) -- 2
+(all (== (as 'STR (at (at pqc 's) (til 44009))) pq-col-src)) -- true
+(insert 'pqc (list (as 'I32 [9]) [90] ['pq_ins]))
+(count (select {from: pqc where: (like s "pq_*")})) -- 3
+(.db.splayed.set "/tmp/rfl_pq_col_s" pqc)
+(set pqs (.db.splayed.get "/tmp/rfl_pq_col_s"))
+(at (at pqs 's) [44009 44010 44011]) -- ['pq_new 'pq_new 'pq_ins]
+(all (== (as 'STR (at (at pqs 's) (til 44009))) pq-col-src)) -- true
+(set pqc 0)
+(set pqs 0)
+(.sys.exec "rm -rf /tmp/rfl_pq_col /tmp/rfl_pq_col_s") -- 0
 (.sys.exec "rm -rf /tmp/rfl_parquet_rows /tmp/rfl_parquet_strict /tmp/rfl_parquet_strict.parquet-partial")
 (.parquet.parted {rows: 3} "test/data/parquet/flat-1-v2.parquet" "/tmp/rfl_parquet_rows" 'hits) -- 18
 (count (.db.parted.get "/tmp/rfl_parquet_rows" 'hits)) -- 18

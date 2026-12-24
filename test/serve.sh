@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# serve.sh [--owner PID] [--listen] DIR [ARG...]
+# serve.sh [--owner PID] [--listen] [--diagnose] DIR [ARG...]
 #   Start `./rayforce -p 0 ARG...` in the background: it listens on a free
 #   port the kernel picks and names it on stderr ("listening on *:PORT").
 #   Once it has (and, without --listen, answers the IPC handshake), write PORT
@@ -7,6 +7,9 @@
 #   then, 1 when the server did not come up.  The server's stdout and stderr
 #   go to DIR/server.log.  --listen is for a server that refuses an anonymous
 #   handshake (-u/-U): it is ready once it listens.
+#   --diagnose uses python3 to preserve the child wait result for --report.
+# serve.sh --report DIR
+#   Report this start's state, recorded signals and a bounded log suffix.
 # serve.sh --stop DIR [SIG]
 #   Send SIG (default TERM) to the server DIR names, only if it is still the
 #   process that was started (its start time is unchanged), and wait until it
@@ -76,6 +79,84 @@ owner_of() {
     echo "$PPID"
 }
 
+# Keep the actual wait result: a shell's 137 alone cannot distinguish exit
+# 137 from SIGKILL. Only the pid travels over the startup pipe. Keep the
+# record open so a late exit cannot write into a subsequent run's file.
+supervise() {
+    python3 - "$dir" "$off" "$@" 2>/dev/null <<'PY' &
+import os, signal, subprocess, sys
+
+directory, offset = sys.argv[1:3]
+with open(directory + "/.serve-child", "x") as record, open(directory + "/server.log", "ab") as log:
+    child = subprocess.Popen(["./rayforce", "-p", "0"] + sys.argv[3:],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        print(child.pid, os.getpid(), int(offset), file=record, flush=True)
+        print(child.pid, flush=True)
+        os.close(1)
+        print(child.wait(), file=record)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+PY
+}
+
+# Record successful signal requests, not a conclusion about what killed
+# the child. In particular a TERM handler may exit normally.
+send_signal() {
+    local d=$1 p=$2 sig=$3 source=$4
+    if kill -"$sig" "$p" 2>/dev/null && [ -n "$d" ] && [ -f "$d/.serve-child" ]; then
+        echo "$p $source $sig" >> "$d/.serve-signals"
+    fi
+}
+
+report() {
+    local d=$1 p supervisor off rc s who sig sent= state=unknown size i
+    if [ ! -f "$d/.serve-child" ] || ! read -r p supervisor off < "$d/.serve-child" ||
+       ! [[ $p =~ ^[1-9][0-9]*$ && $off =~ ^[0-9]+$ ]]; then
+        echo "server: unknown"
+        return
+    fi
+    # The socket can close just before wait returns. Bound the grace period
+    # even if the supervisor died or the server is still answering.
+    for i in 0 1 2 3 4 5 6; do
+        [ "$i" = 0 ] || sleep 0.05
+        { read -r s _ && read -r rc; } 2>/dev/null < "$d/.serve-child" && break
+    done
+    if [ "$s" != "$p" ]; then
+        echo "server pid=$p: unknown"
+        return
+    fi
+    if [[ $rc =~ ^-?[0-9]+$ ]]; then
+        if [ "$rc" -lt 0 ]; then
+            state="signal $((-rc)) (status $((128 - rc)))"
+        else
+            state="exited $rc"
+        fi
+    elif [ "$(cat "$d/pid" 2>/dev/null)" = "$p" ] && same "$p" "$(cat "$d/start" 2>/dev/null)"; then
+        state="still running"
+    fi
+    while read -r s who sig; do
+        [ "$s" = "$p" ] && sent="$sent $who $sig"
+    done 2>/dev/null < "$d/.serve-signals"
+    echo "server pid=$p: $state; serve.sh signals sent:${sent:- none recorded}"
+    # Only the last line from this start, capped even for an unterminated
+    # line. Never copy terminal escapes or binary payloads to the worker.
+    if [ -f "$d/server.log" ]; then
+        size=$(wc -c < "$d/server.log")
+        size=$((size - off))
+        [ "$size" -le 256 ] || size=256
+        if [ "$size" -gt 0 ]; then
+            printf 'server.log tail: '
+            tail -c "$size" "$d/server.log" | tail -n 1 | LC_ALL=C tr -c '[:print:]' ' '
+            echo
+        fi
+    fi
+}
+
 # Stop pid $1, which started at $2, once owner $3 is gone, $1 is gone, or the
 # lifetime runs out; then remove the files in dir $4 (none for --tie), if they
 # are still this server's, DIR/watch last: --stop waits for that.  kill -0
@@ -98,12 +179,12 @@ watch() {
             t=$((t + 1))
         done
         if same "$pid" "$pstart"; then
-            kill -TERM "$pid" 2>/dev/null
+            send_signal "$d" "$pid" TERM watchdog
             for _ in 1 2 3 4 5 6 7 8 9 10; do
                 same "$pid" "$pstart" || break
                 sleep 0.2
             done
-            same "$pid" "$pstart" && kill -KILL "$pid" 2>/dev/null
+            same "$pid" "$pstart" && send_signal "$d" "$pid" KILL watchdog
         fi
         if [ -n "$d" ] && [ "$(cat "$d/pid")" = "$pid" ]; then
             rm -f "$d/port" "$d/start" "$d/pid" "$d/watch"
@@ -123,6 +204,12 @@ unwatched() {
     done
     return 1
 }
+
+if [ "$1" = --report ]; then
+    [ -n "$2" ] || exit 1
+    report "$2"
+    exit 0
+fi
 
 # Whether no socket uses TCP port $1 as its local port: listening, connected
 # or in TIME_WAIT (ss).  Without ss, whether nothing listens on it.
@@ -165,7 +252,7 @@ case "$1" in
         d=$2; sig=${3:-TERM}
         p=$(cat "$d/pid" 2>/dev/null); s=$(cat "$d/start" 2>/dev/null)
         if [ -n "$p" ] && same "$p" "$s"; then
-            kill -"$sig" "$p" 2>/dev/null
+            send_signal "$d" "$p" "$sig" --stop
             for _ in $(seq 200); do
                 same "$p" "$s" || break
                 sleep 0.05
@@ -182,9 +269,11 @@ esac
 
 owner=
 listen_only=
+diagnose=
 while :; do
     case "$1" in
         --owner) owner=$2; shift 2 ;;
+        --diagnose) diagnose=1; shift ;;
         --listen) listen_only=1; shift ;;
         *) break ;;
     esac
@@ -213,7 +302,7 @@ answers() {
 pid=
 cleanup() {
     if [ -n "$pid" ]; then
-        kill -KILL "$pid" 2>/dev/null
+        send_signal "$dir" "$pid" KILL startup
         wait "$pid" 2>/dev/null
     fi
 }
@@ -226,8 +315,16 @@ trap 'exit 143' TERM
 log=$dir/server.log
 : >> "$log" || exit 1
 off=$(wc -c < "$log")
-./rayforce -p 0 "$@" </dev/null >>"$log" 2>&1 &
-pid=$!
+if [ -f "$dir/.serve-child" ] || [ -f "$dir/.serve-signals" ]; then
+    rm -f "$dir/.serve-child" "$dir/.serve-signals" || exit 1
+fi
+if [ -n "$diagnose" ]; then
+    pid=$(supervise "$@")
+    [ -n "$pid" ] || exit 1
+else
+    ./rayforce -p 0 "$@" </dev/null >>"$log" 2>&1 &
+    pid=$!
+fi
 port=
 for _ in $(seq 400); do
     # complete lines only: the line is written in more than one piece

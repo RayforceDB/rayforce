@@ -62,11 +62,11 @@
 (type (at Gk 'kind)) -- 'STR
 (all (== (at Gk 'c) (at (select {from: G by: kind c: (sum c) asc: kind}) 'c))) -- true
 (sum (at Gk 'c)) -- 6000
-;; an alias the kept output reads through several arms is evaluated once,
-;; not once per arm: 20000 distinct URLs, five rows each, three arms
-;; reading lu — one run of (lower URL) (each arm sees 4096 symbols or
-;; more, so a run per arm would count), per symbol or row-wise (over 100000
-;; rows the projection is per symbol up to 5 workers, row-wise past them)
+;; an alias the kept output reads through several arms is not built at
+;; all: 20000 distinct URLs, five rows each, three arms reading lu — the
+;; arms are one program over the symbols the column uses, lu evaluated in
+;; it once per symbol into a buffer (str-code-runs), no run of (lower URL)
+;; (each arm sees 4096 symbols or more, so a run per arm would count)
 (set N2 100000)
 (set i2 (til N2))
 (set U2 (as 'SYM (map (fn [j] (format (if (== 0 (% j 3)) "http://www.%/p/%.html" (== 1 (% j 3)) "https://www.%/p/%.php" "https://img.%/p/%.jpg") (at hosts (% j 4)) j)) (% i2 20000))))
@@ -74,7 +74,7 @@
 (set T2 (table [URL v] (list U2 (% i2 7))))
 (set m0 (runs))
 (set G3 (select {from: (select {from: T2 lu: (lower URL) kind: (if (like lu "*.html") "html" (like lu "*.php") "php" (like lu "*.jpg") "jpg" "other") v: v}) by: [kind] c: (count v) d: (count (distinct v)) asc: kind}))
-(- (runs) m0) -- 1
+(- (runs) m0) -- 0
 (type (at G3 'kind)) -- 'STR
 (as 'STR (at G3 'kind)) -- ["html" "jpg" "php"]
 ;; by hand: of j = 0..19999, 6667 are 0 mod 3, 6667 are 1 mod 3, 6666 are 2
@@ -88,18 +88,19 @@
 (all (== (at G3 'd) (at O3 'd))) -- true
 ;; an output the outer select compares with a genuine STR column, or with
 ;; another output, is built row-wise (STR): the per-symbol positions have
-;; a domain of their own and compare with literals only
+;; a domain of their own and compare with literals only (its conditions,
+;; predicates of URL through lu, are evaluated per symbol: no run)
 (set s (at ["html" "php" "x"] (% i 3)))
 (set Ts (table [URL s v] (list U s (% (* 7919 i) 2003))))
 (set Ms (select {from: Ts lu: (lower URL) kind: (if (like lu "*.html") "html" "php") k2: (if (like lu "*.php") "php" "html") s: s v: v}))
 (set m0 (runs))
 (set Cs (select {from: (select {from: Ts lu: (lower URL) kind: (if (like lu "*.html") "html" "php") s: s v: v}) where: (== kind s) c: (count v)}))
-(- (runs) m0) -- 1
+(- (runs) m0) -- 0
 (at (at Cs 'c) 0) -- (at (at (select {from: Ms where: (== kind s) c: (count v)}) 'c) 0)
 (at (at Cs 'c) 0) -- (sum (== (at Ms 'kind) (at Ms 's)))
 (set m0 (runs))
 (set Ck (select {from: (select {from: Ts lu: (lower URL) kind: (if (like lu "*.html") "html" "php") k2: (if (like lu "*.php") "php" "html") v: v}) where: (== kind k2) c: (count v) m: (max k2)}))
-(- (runs) m0) -- 1
+(- (runs) m0) -- 0
 (at (at Ck 'c) 0) -- (at (at (select {from: Ms where: (== kind k2) c: (count v) m: (max k2)}) 'c) 0)
 (as 'STR (at (at Ck 'm) 0)) -- (max (at Ms 'k2))
 (at (at Ck 'c) 0) -- 6000
@@ -111,7 +112,9 @@
 (at (at Cl 'c) 0) -- 2000
 ;; an inner output named as an input column, or named twice, is read by the
 ;; later outputs as the row-wise select binds it: every projection stays
-;; row-wise, and the groups are the materialized inner select's
+;; row-wise, and the groups are the materialized inner select's (kind, a
+;; predicate of URL through the lowered output, is evaluated per symbol:
+;; no run)
 (set Ns 30000)
 (set is (til Ns))
 (set Us (as 'SYM (map (fn [k] (format "Http://X/%.Html" (% k 50))) is)))
@@ -120,7 +123,7 @@
 (set MSh (select {from: TSh URL: (lower URL) kind: (if (like URL "*7.html") "a" "b") v: v}))
 (set m0 (runs))
 (set GSh (select {from: (select {from: TSh URL: (lower URL) kind: (if (like URL "*7.html") "a" "b") v: v}) by: kind c: (count v)}))
-(- (runs) m0) -- 1
+(- (runs) m0) -- 0
 (count GSh) -- 2
 (all (== (FG GSh) (FG (select {from: MSh by: kind c: (count v)})))) -- true
 (at (select {from: GSh where: (== kind "a")}) 'c) -- [3000]

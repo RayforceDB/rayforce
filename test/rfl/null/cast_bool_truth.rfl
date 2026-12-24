@@ -1,0 +1,102 @@
+;; @also-unfused
+;; #3029: an explicit BOOL/B8 cast of a numeric or temporal null is false,
+;; as not/if/and/where read the same null.  BOOL has no null of its own, so
+;; the result is an ordinary false: nil? on it is false.
+(not 0Ni) -- true
+(not (as 'B8 0Ni)) -- true
+(if 0Ni 1 2) -- 2
+(if (as 'B8 0Ni) 1 2) -- 2
+(and true 0Ni) -- false
+(and true (as 'B8 0Ni)) -- false
+(or 0Ni false) -- false
+(not 0Nd) -- true
+(not (as 'B8 0Nd)) -- true
+
+;; Atoms: every null width, under every name of the target.
+(set nulls (list 0Nh 0Ni 0Nl 0Ne 0Nf 0Nd 0Nt 0Np (as 'TIMESPAN 0Nl)))
+(map (fn [x] (as 'BOOL x)) nulls) -- (take [false] 9)
+(map (fn [x] (as 'B8 x)) nulls) -- (take [false] 9)
+(map (fn [x] (as 'b8 x)) nulls) -- (take [false] 9)
+(map (fn [x] (as 'bool x)) nulls) -- (take [false] 9)
+(map (fn [x] (nil? (as 'bool x))) nulls) -- (take [false] 9)
+(map (fn [x] (type (as 'bool x))) nulls) -- (take ['b8] 9)
+(map (fn [x] (== (not x) (not (as 'bool x)))) nulls) -- (take [true] 9)
+(as 'bool 0Ni) -- false
+(as 'bool 0Nl) -- false
+(as 'bool 0Nh) -- false
+(as 'bool 0Nf) -- false
+(as 'bool 0Nd) -- false
+(as 'bool 0Nt) -- false
+(as 'bool 0Np) -- false
+;; Non-null values are unchanged: zero is false, anything else true.
+(as 'bool [0i 1i -1i]) -- [false true true]
+(as 'bool [0.0 -1.5 1e300]) -- [false true true]
+(as 'bool -0.0) -- false
+
+;; Vectors: each source type, a null among values.
+(as 'bool [0Ni 1i 0i]) -- [false true false]
+(as 'B8 [0Nh 1h 0h]) -- [false true false]
+(as 'B8 [0Nl 1 0]) -- [false true false]
+(as 'B8 [0Nf 1.0 0.0]) -- [false true false]
+(as 'B8 (as 'F32 [0Nf 1.0 0.0])) -- [false true false]
+(as 'B8 (as 'DATE [0Ni 1i 0i])) -- [false true false]
+(as 'B8 (as 'TIME [0Ni 1i 0i])) -- [false true false]
+(as 'B8 (as 'TIMESTAMP [0Nl 1 0])) -- [false true false]
+(as 'B8 (as 'TIMESPAN [0Nl 1 0])) -- [false true false]
+(nil? (as 'B8 [0Nl 1 0])) -- [false false false]
+;; Lists convert cell by cell.
+(as 'B8 (list 0Ni 1i 0Nf 2.0 0Nd 0Nh 0Np)) -- [false true false true false false false]
+(nil? (as 'B8 (list 0Nl 0Nf))) -- [false false]
+
+;; A cast mask handed to where keeps only the non-zero, non-null rows.
+(where (as 'B8 [0Ni 1i])) -- [1]
+(where (as 'bool [0Ni 1i])) -- [1]
+(where (and [0Ni 1i] true)) -- [1]
+
+;; The parallel conversion of a long vector, for each source width.
+(sum (as 'B8 (take [0Nl 1 0] 300000))) -- 100000
+(sum (as 'B8 (take [0Ni 1i 0i] 300000))) -- 100000
+(sum (as 'B8 (take [0Nh 1h 0h] 300000))) -- 100000
+(sum (as 'B8 (take [0Nf 1.0 0.0] 300000))) -- 100000
+(sum (as 'B8 (as 'F32 (take [0Nf 1.0 0.0] 300000)))) -- 100000
+(sum (as 'B8 (as 'DATE (take [0Ni 1i 0i] 300000)))) -- 100000
+(sum (as 'B8 (as 'TIMESTAMP (take [0Nl 1 0] 300000)))) -- 100000
+
+;; Query columns: the compiled kernel ('BOOL), the per-row cast (lowercase
+;; names) and the cast consumed by an aggregate or a predicate.
+(set T (table [l i h f r d t p] (list [0Nl 1 0] [0Ni 1i 0i] [0Nh 1h 0h] [0Nf 1.0 0.0] (as 'F32 [0Nf 1.0 0.0]) (as 'DATE [0Ni 1i 0i]) (as 'TIME [0Ni 1i 0i]) (as 'TIMESTAMP [0Nl 1 0]))))
+(at (select {from:T b:(as 'BOOL l)}) 'b) -- [false true false]
+(at (select {from:T b:(as 'BOOL i)}) 'b) -- [false true false]
+(at (select {from:T b:(as 'BOOL h)}) 'b) -- [false true false]
+(at (select {from:T b:(as 'BOOL f)}) 'b) -- [false true false]
+(at (select {from:T b:(as 'BOOL r)}) 'b) -- [false true false]
+(at (select {from:T b:(as 'BOOL d)}) 'b) -- [false true false]
+(at (select {from:T b:(as 'BOOL t)}) 'b) -- [false true false]
+(at (select {from:T b:(as 'BOOL p)}) 'b) -- [false true false]
+(at (select {from:T b:(as 'bool i)}) 'b) -- [false true false]
+(at (select {from:T b:(as 'B8 f)}) 'b) -- [false true false]
+(at (select {from:T b:(as 'b8 d)}) 'b) -- [false true false]
+(nil? (at (select {from:T b:(as 'BOOL i)}) 'b)) -- [false false false]
+(at (select {from:T s:(sum (as 'BOOL i))}) 's) -- [1]
+(at (select {from:T s:(sum (as 'BOOL f))}) 's) -- [1]
+(at (select {from:T b:(not (as 'BOOL i))}) 'b) -- [true false true]
+(count (select {from: T where: (as 'BOOL i)})) -- 1
+(count (select {from: T where: (as 'BOOL f)})) -- 1
+(count (select {from: T where: (as 'bool i)})) -- 1
+;; A cast of a narrowed column (the narrow-to-narrow kernel).
+(at (select {from:T b:(as 'BOOL (as 'I16 i))}) 'b) -- [false true false]
+;; A whole-column producer forces the typed fallback kernel.
+(set C (table [l h i f] (list [0Nl 0 -1] [0Nh 0h -1h] [0Ni 0i -1i] [0Nf 0.0 -1.0])))
+(as 'BOOL (fills (at C 'l))) -- [false false true]
+(at (select {from:C b:(as 'BOOL (fills l))}) 'b) -- [false false true]
+(at (select {from:C b:(as 'BOOL (fills h))}) 'b) -- [false false true]
+(at (select {from:C b:(as 'BOOL (fills i))}) 'b) -- [false false true]
+(at (select {from:C b:(as 'BOOL (fills f))}) 'b) -- [false false true]
+
+;; U8 is unchanged: a null still casts to 0x00.
+(as 'U8 0Ni) -- 0x00
+(as 'U8 [0Ni 1i]) -- [0x00 0x01]
+
+;; Migration: a caller that wants the null rows asks for them with nil?.
+(or (nil? [0Ni 1i 0i]) (as 'B8 [0Ni 1i 0i])) -- [true true false]
+(count (select {from: T where: (or (nil? i) (as 'BOOL i))})) -- 2

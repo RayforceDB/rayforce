@@ -693,7 +693,7 @@ Built-in support for triple stores. The EAV table has three columns: `e` (entity
 | `datoms` | nullary | Create an empty EAV table | `(datoms)` |
 | `assert-fact` | variadic | Append a triple (e, a, v) to the EAV table | `(assert-fact db 1 'name 100)` |
 | `retract-fact` | variadic | Remove a triple from the EAV table | `(retract-fact db 1 'name 100)` |
-| `scan-eav` | binary | Query EAV by attribute, returns (e, v) table | `(scan-eav db 'name)` |
+| `scan-eav` | variadic (2 or 3 arguments) | Query EAV by attribute, returns (e, v) table; with an entity before the attribute, returns that entity's value | `(scan-eav db 'name)` |
 | `pull` | binary | Entity-centric retrieval — returns all attributes as dict | `(pull db 1)` → `{name:100 age:30}` |
 | `sym-name` | unary | Resolve integer sym IDs to symbols (passthrough for sym atoms) | `(sym-name 0)` |
 

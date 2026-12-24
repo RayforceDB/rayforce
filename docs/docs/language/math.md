@@ -431,6 +431,12 @@ is not null. A query reads its operands the same way, so
 `(select {from: t where: (and qty (> price 100))})` keeps the rows where
 `qty` is non-zero and not null.
 
+An explicit cast to BOOL/B8 follows the same rule: `(as 'B8 x)` turns a
+numeric or temporal null into `false`, so `(not 0Ni)` and
+`(not (as 'B8 0Ni))` are both `true`, and `(where (as 'B8 [0Ni 1i]))` is
+`[1]`. Up to 3.6.0 the cast gave `true` instead; see
+[Null Semantics in Casting](../guides/types.md#null-semantics).
+
 ### `(or a b)` — atomic
 
 Logical OR, element by element on collections, as `and` is.

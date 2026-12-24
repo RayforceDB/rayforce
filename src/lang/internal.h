@@ -876,6 +876,11 @@ void ray_derived_key_hash_bits_set_for_test(int bits);
 void ray_derived_key_slot_budget_set_for_test(uint64_t bytes);
 void ray_derived_key_mem_budget_set_for_test(int64_t bytes);
 void ray_select_if_coded_off_for_test(bool off);
+/* The per-code evaluation of a string value of one SYM column (ops/string.c)
+ * off until reset, and a positive cap on the codes one round of it
+ * evaluates (0: the memory budget's). */
+void ray_str_code_off_for_test(bool off);
+void ray_str_code_round_ranks_set_for_test(int64_t ranks);
 /* The nth next ray_table_add_col (table/table.c) fails as an allocation in
  * it would; 0 disarms.  The count left reads back: 0 once it ran. */
 void ray_table_add_col_fail_for_test(int nth);

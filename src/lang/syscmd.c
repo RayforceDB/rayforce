@@ -461,6 +461,1199 @@ static ray_t* h_quit(ray_t* arg, ray_syscmd_ctx_t* ctx) {
 }
 
 /* ══════════════════════════════════════════
+ * :ns NAMESPACE — list members of a namespace
+ * ══════════════════════════════════════════ */
+
+/* Namespace descriptions for bare :ns */
+typedef struct { const char* name; const char* desc; } ray_ns_desc_t;
+
+static const ray_ns_desc_t ns_descriptions[] = {
+    { ".sys",     "System: info, profiling, GC, exec, listeners" },
+    { ".ipc",     "Inter-process communication: open, send, close" },
+    { ".emb",     "Embeddings & vector search: encode, HNSW, kNN" },
+    { ".graph",   "Graph algorithms: shortest path, DFS, Dijkstra, PageRank" },
+    { ".fs",      "Filesystem: list a directory, file size" },
+    { ".os",      "Operating system: get and set environment variables" },
+    { ".mem",     "Memory: object size, time and allocations of an expression" },
+    { ".csv",     "CSV import/export" },
+    { ".json",    "JSON parse/serialize" },
+    { ".parquet", "Parquet read/write" },
+    { ".db",      "Database: splayed and parted tables on disk" },
+    { ".log",     "Write-ahead logging and replay" },
+    { ".time",    "Time: clocks, sleep, timers" },
+    { ".idx",     "Indexes: attach, inspect, count uses, drop" },
+    { ".attr",    "Vector attributes: get, set, drop" },
+    { ".col",     "Column links: link, target, unlink" },
+    { ".mc",      "Multicast: pub/sub messaging" },
+    { ".repl",    "REPL introspection: signature, inspect, complete" },
+    /* Sub-namespaces */
+    { ".emb.hnsw",       "HNSW index lifecycle: build, free, get, info, set" },
+    { ".emb.model",      "Embedding model management: get, info" },
+    { ".time.timer",     "Timer scheduling: set, del" },
+    { ".sys.join",       "Join configuration" },
+    { ".sys.join.par",   "Parallel join settings" },
+};
+static const size_t NS_DESC_LEN = sizeof(ns_descriptions) / sizeof(ns_descriptions[0]);
+
+static const char* ns_desc(const char* name, size_t len) {
+    for (size_t i = 0; i < NS_DESC_LEN; i++) {
+        if (strlen(ns_descriptions[i].name) == len &&
+            memcmp(ns_descriptions[i].name, name, len) == 0)
+            return ns_descriptions[i].desc;
+    }
+    return NULL;
+}
+
+/* Print one level of a namespace: leaf functions with FQN + args + summary,
+ * sub-namespaces with a member count and drill-down hint. No recursion.
+ * Returns the number of entries actually printed (excludes skipped long names). */
+static int64_t print_ns_flat(const char* ns_path, size_t ns_len,
+                           ray_t* keys, bool color) {
+    if (!keys || RAY_IS_ERR(keys) || keys->type != RAY_SYM || keys->len == 0) return 0;
+
+    int64_t printed = 0;
+    for (int64_t i = 0; i < keys->len; i++) {
+        int64_t kid = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
+        ray_t* kstr = ray_sym_str(kid);
+        const char* kn = kstr ? ray_str_ptr(kstr) : "?";
+        size_t knlen = kstr ? ray_str_len(kstr) : 1;
+
+        /* Build full dotted name — guard against truncation */
+        char full[512];
+        int full_len = snprintf(full, sizeof(full), "%.*s.%.*s",
+                               (int)ns_len, ns_path, (int)knlen, kn);
+        if (full_len < 0 || (size_t)full_len >= sizeof(full)) {
+            /* Name too long — skip this entry rather than overflow */
+            fprintf(stdout, "  %.*s... (name too long)\n", (int)(knlen > 40 ? 40 : knlen), kn);
+            continue;
+        }
+
+        /* Check if this member is itself a dict (sub-namespace) */
+        int64_t full_id = ray_sym_intern(full, (size_t)full_len);
+        ray_t* val = ray_inspect_lookup(full_id);
+        bool is_subns = val && val->type == RAY_DICT;
+
+        if (is_subns) {
+            /* Sub-namespace: show name + description + member count + drill-down hint */
+            ray_t* sub_name = ray_sym(full_id);
+            int64_t sub_count = 0;
+            if (sub_name) {
+                ray_t* sub_args[1] = { sub_name };
+                ray_t* sub_d = ray_repl_inspect_fn(sub_args, 1);
+                ray_release(sub_name);
+                if (sub_d && !RAY_IS_ERR(sub_d)) {
+                    ray_t* sub_keys = sig_field(sub_d, "keys");
+                    if (sub_keys && !RAY_IS_ERR(sub_keys) && sub_keys->type == RAY_SYM)
+                        sub_count = sub_keys->len;
+                    if (sub_keys) { if (RAY_IS_ERR(sub_keys)) ray_error_free(sub_keys); else ray_release(sub_keys); }
+                    ray_release(sub_d);
+                }
+            }
+            const char* desc = ns_desc(full, (size_t)full_len);
+            fprintf(stdout, "  ");
+            if (color) fprintf(stdout, "\033[1;36m");
+            fprintf(stdout, "%.*s", full_len, full);
+            if (color) fprintf(stdout, "\033[0m");
+            if (color) fprintf(stdout, "\033[90m");
+            fprintf(stdout, " (%lld members — try :ns %.*s)\n", (long long)sub_count, full_len, full);
+            if (desc) fprintf(stdout, "      %s\n", desc);
+            if (color) fprintf(stdout, "\033[0m");
+            if (val) ray_release(val);
+            printed++;
+            continue;
+        }
+
+        /* Leaf function — get signature */
+        const char* usage = NULL;
+        const char* summary = NULL;
+        ray_t* sig = NULL;
+        ray_t* u = NULL;
+        ray_t* s = NULL;
+        ray_t* full_name = ray_sym(full_id);
+        sig = full_name ? ray_repl_signature_fn(full_name) : NULL;
+        if (full_name) ray_release(full_name);
+        if (sig && !RAY_IS_ERR(sig)) {
+            u = sig_field(sig, "usage");
+            s = sig_field(sig, "summary");
+            if (u && !RAY_IS_ERR(u) && u->type == -RAY_STR && ray_str_len(u) > 0)
+                usage = ray_str_ptr(u);
+            if (s && !RAY_IS_ERR(s) && s->type == -RAY_STR && ray_str_len(s) > 0)
+                summary = ray_str_ptr(s);
+        }
+
+        /* The FQN with the arguments of its call form:
+         * "(.time.timer.del <id: i64>)" -> " <id: i64>".  The usage table
+         * joins a builtin's forms with ") or (": one line for each. */
+        const char* form = usage;
+        do {
+            const char* next = form ? strstr(form, ") or (") : NULL;
+            const char* rp = next ? next : form ? strrchr(form, ')') : NULL;
+            const char* sp = form ? strchr(form, ' ') : NULL;
+            fprintf(stdout, "  ");
+            if (color) fprintf(stdout, "\033[1;36m");
+            fprintf(stdout, "%.*s", full_len, full);
+            if (color) fprintf(stdout, "\033[0m");
+            if (sp && rp && rp > sp) {
+                if (color) fprintf(stdout, "\033[90m");
+                fprintf(stdout, "%.*s", (int)(rp - sp), sp);
+                if (color) fprintf(stdout, "\033[0m");
+            }
+            fprintf(stdout, "\n");
+            form = next ? next + 5 : NULL;   /* at the next form's '(' */
+        } while (form);
+
+        /* Print summary on its own aligned line */
+        if (summary) {
+            if (color) fprintf(stdout, "\033[90m");
+            fprintf(stdout, "      %s\n", summary);
+            if (color) fprintf(stdout, "\033[0m");
+        }
+
+        /* Cleanup */
+        if (u) { if (RAY_IS_ERR(u)) ray_error_free(u); else ray_release(u); }
+        if (s) { if (RAY_IS_ERR(s)) ray_error_free(s); else ray_release(s); }
+        if (sig) { if (RAY_IS_ERR(sig)) ray_error_free(sig); else ray_release(sig); }
+        if (val) ray_release(val);
+        printed++;
+    }
+    return printed;
+}
+
+static ray_t* h_ns(ray_t* arg, ray_syscmd_ctx_t* ctx) {
+    if (!ctx || !ctx->repl) return RAY_NULL_OBJ;
+
+    /* Bare :ns — list all namespaces with descriptions */
+    if (arg_is_null(arg)) {
+        bool color = ctx->color;
+        int32_t cap = ray_env_global_count();
+        int64_t* sym_ids = cap > 0 ? (int64_t*)ray_sys_alloc((size_t)cap * sizeof(int64_t)) : NULL;
+        ray_t**  vals = cap > 0 ? (ray_t**)ray_sys_alloc((size_t)cap * sizeof(ray_t*)) : NULL;
+        if (cap > 0 && (!sym_ids || !vals)) {
+            if (sym_ids) ray_sys_free(sym_ids);
+            if (vals) ray_sys_free(vals);
+            return ray_error("oom", NULL);
+        }
+        int32_t n = cap > 0 ? ray_env_list(sym_ids, vals, cap) : 0;
+
+        if (color) fprintf(stdout, "\033[1;33m");
+        fprintf(stdout, ". Namespaces:");
+        if (color) fprintf(stdout, "\033[0m");
+        fprintf(stdout, "\n");
+
+        int32_t count = 0;
+        for (int32_t i = 0; i < n; i++) {
+            ray_t* s = ray_sym_str(sym_ids[i]);
+            if (!s) continue;
+            const char* name = ray_str_ptr(s);
+            size_t nlen = ray_str_len(s);
+            /* A namespace: starts with '.', no second '.', and holds a dict */
+            if (nlen < 2 || name[0] != '.') continue;
+            if (memchr(name + 1, '.', nlen - 1)) continue;
+            ray_t* v = vals[i];
+            if (!v || v->type != RAY_DICT) continue;
+            const char* desc = ns_desc(name, nlen);
+            if (color) fprintf(stdout, "\033[1;36m");
+            fprintf(stdout, "  %-10s", name);
+            if (color) fprintf(stdout, "\033[0m");
+            if (desc) {
+                if (color) fprintf(stdout, "\033[90m");
+                fprintf(stdout, " %s", desc);
+                if (color) fprintf(stdout, "\033[0m");
+            }
+            fprintf(stdout, "\n");
+            count++;
+        }
+        fprintf(stdout, "(%d namespaces)\n", count);
+        fprintf(stdout, "  (try :ns .sys to list members)\n\n");
+
+        if (sym_ids) ray_sys_free(sym_ids);
+        if (vals) ray_sys_free(vals);
+        return NULL;
+    }
+
+    if (arg->type != -RAY_STR) {
+        fprintf(stdout, ". :ns takes a namespace name, e.g. :ns .sys\n");
+        return NULL;
+    }
+    const char* p = ray_str_ptr(arg);
+    size_t len = ray_str_len(arg);
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r')) len--;
+    if (len == 0) {
+        fprintf(stdout, ". :ns takes a namespace name, e.g. :ns .sys\n");
+        return NULL;
+    }
+    /* Strip leading quote if present */
+    if (p[0] == '\'') { p++; len--; }
+
+    bool color = ctx->color;
+
+    /* If no leading dot, try prepending one to find a namespace */
+    char dotted[256];
+    const char* lookup = p;
+    size_t lookup_len = len;
+    if (p[0] != '.') {
+        if (len + 1 < sizeof(dotted)) {
+            dotted[0] = '.';
+            memcpy(dotted + 1, p, len);
+            lookup = dotted;
+            lookup_len = len + 1;
+        }
+    }
+
+    int64_t id = ray_sym_intern(lookup, lookup_len);
+    ray_t* name = ray_sym(id);
+    if (!name || RAY_IS_ERR(name)) return name ? name : ray_error("oom", NULL);
+
+    /* Check if this is a namespace (dict) */
+    ray_t* val = ray_inspect_lookup(id);
+    bool is_ns = val && val->type == RAY_DICT;
+    if (val) ray_release(val);
+
+    /* If not a namespace with the dot, try without the dot */
+    if (!is_ns && lookup != p) {
+        id = ray_sym_intern(p, len);
+        ray_release(name);
+        name = ray_sym(id);
+        if (!name || RAY_IS_ERR(name)) return name ? name : ray_error("oom", NULL);
+        val = ray_inspect_lookup(id);
+        is_ns = val && val->type == RAY_DICT;
+        if (val) ray_release(val);
+        if (is_ns) { lookup = p; lookup_len = len; }
+    }
+
+    if (!is_ns) {
+        fprintf(stdout, ". %.*s: not a namespace\n", (int)len, p);
+        fprintf(stdout, "  (try :ns to list all namespaces)\n");
+        ray_release(name);
+        return NULL;
+    }
+
+    /* Use .repl.inspect to list members */
+    ray_t* args[1] = { name };
+    ray_t* d = ray_repl_inspect_fn(args, 1);
+    ray_release(name);
+    if (!d || RAY_IS_ERR(d)) {
+        if (d && RAY_IS_ERR(d)) ray_error_free(d);
+        fprintf(stdout, ". %.*s: not a namespace or not found\n", (int)len, p);
+        return NULL;
+    }
+
+    ray_t* keys = sig_field(d, "keys");
+    ray_t* kind = sig_field(d, "kind");
+    ray_t* ks = kind && !RAY_IS_ERR(kind) && kind->type == -RAY_SYM ? ray_sym_str(kind->i64) : NULL;
+    const char* k = ks ? ray_str_ptr(ks) : "";
+
+    if (color) fprintf(stdout, "\033[1;33m");
+    ray_esc_write(stdout, lookup, lookup_len, false);
+    if (color) fprintf(stdout, "\033[0m");
+    fprintf(stdout, ": %s\n", k);
+
+    if (keys && !RAY_IS_ERR(keys) && keys->type == RAY_SYM && keys->len > 0) {
+        int64_t printed = print_ns_flat(lookup, lookup_len, keys, color);
+        fprintf(stdout, "(%lld names)\n", (long long)printed);
+    } else {
+        fprintf(stdout, "  (empty)\n");
+    }
+
+    ray_t* held[] = { keys, kind, d };
+    for (size_t i = 0; i < sizeof held / sizeof held[0]; i++)
+        if (held[i]) { if (RAY_IS_ERR(held[i])) ray_error_free(held[i]); else ray_release(held[i]); }
+    fprintf(stdout, "\n");
+    return NULL;
+}
+
+/* ══════════════════════════════════════════
+ * :example NAME — show usage examples
+ * ══════════════════════════════════════════ */
+
+typedef struct { const char* name; const char** examples; size_t n; } ray_example_entry_t;
+
+static const char* ex_select[] = {
+    "(select {from: trades where: (> Price 100.0)})",
+    "(select {from: trades by: Symbol total: (sum Qty)})",
+    "(select {from: trades where: (and (> Price 100) (< Qty 500))})",
+    "(select {from: trades where: (== Symbol 'AAPL)})",
+};
+static const char* ex_table[] = {
+    "(table [Symbol Price Qty] (list [AAPL GOOG] [150.0 280.0] [100 200]))",
+    "(set t (table [A B] (list [1 2 3] [4 5 6])))",
+};
+static const char* ex_sum[] = {
+    "(sum [1 2 3 4 5])",
+    "(select {from: trades by: Symbol total: (sum Qty)})",
+};
+static const char* ex_map[] = {
+    "(map (fn [x] (* x 2)) [1 2 3 4 5])",
+    "(map + [1 2 3] [10 20 30])",
+};
+static const char* ex_filter[] = {
+    "(filter [1 2 3 4 5] (> [1 2 3 4 5] 2))",
+    "(select {from: trades where: (> Price 100)})",
+};
+static const char* ex_join[] = {
+    "(inner-join [Symbol] trades quotes)",
+    "(left-join [Symbol] trades quotes)",
+};
+static const char* ex_inner_join[] = {
+    "(inner-join [Symbol] trades quotes)",
+};
+static const char* ex_left_join[] = {
+    "(left-join [Symbol] trades quotes)",
+};
+static const char* ex_update[] = {
+    "(update {from: trades where: (> Price 100) Price: 0.0})",
+    "(update {from: 'trades where: (== Symbol 'AAPL) Qty: 0})",
+};
+static const char* ex_insert[] = {
+    "(insert 'trades (table [Symbol Price Qty] (list [AAPL] [150.0] [100])))",
+    "(insert trades (table [Symbol Price Qty] (list [GOOG] [280.0] [200])))",
+};
+static const char* ex_csv_read[] = {
+    "(.csv.read \"data.csv\")",
+    "(.csv.read {} [Symbol Price Qty] [SYM F64 I64] \"data.csv\")",
+};
+static const char* ex_csv_write[] = {
+    "(.csv.write trades \"out.csv\")",
+};
+static const char* ex_pivot[] = {
+    "(set trades (table [Symbol Side Qty] (list [AAPL GOOG AAPL GOOG] [buy buy sell sell] [100 200 50 75])))",
+    "(pivot trades 'Symbol 'Side 'Qty sum)",
+};
+static const char* ex_fn[] = {
+    "(fn [x] (* x x))",
+    "(set square (fn [x] (* x x)))",
+    "(fn [a b] (+ a b))",
+};
+static const char* ex_if[] = {
+    "(if (> x 0) \"positive\" \"non-positive\")",
+    "(if c1 r1 c2 r2 else)",
+};
+static const char* ex_set[] = {
+    "(set x 42)",
+    "(set t (table [A B] (list [1 2] [3 4])))",
+};
+
+static const ray_example_entry_t examples[] = {
+    { "select",  ex_select,  sizeof(ex_select)  / sizeof(ex_select[0])  },
+    { "table",   ex_table,   sizeof(ex_table)   / sizeof(ex_table[0])   },
+    { "sum",     ex_sum,     sizeof(ex_sum)     / sizeof(ex_sum[0])     },
+    { "map",     ex_map,     sizeof(ex_map)     / sizeof(ex_map[0])     },
+    { "filter",  ex_filter,  sizeof(ex_filter)  / sizeof(ex_filter[0])  },
+    { "join",    ex_join,    sizeof(ex_join)    / sizeof(ex_join[0])    },
+    { "inner-join", ex_inner_join, sizeof(ex_inner_join) / sizeof(ex_inner_join[0]) },
+    { "left-join",  ex_left_join,  sizeof(ex_left_join)  / sizeof(ex_left_join[0])  },
+    { "update",   ex_update,  sizeof(ex_update)  / sizeof(ex_update[0])  },
+    { "insert",   ex_insert,  sizeof(ex_insert)  / sizeof(ex_insert[0])  },
+    { ".csv.read",  ex_csv_read,  sizeof(ex_csv_read)  / sizeof(ex_csv_read[0])  },
+    { ".csv.write", ex_csv_write, sizeof(ex_csv_write) / sizeof(ex_csv_write[0]) },
+    { "pivot",    ex_pivot,   sizeof(ex_pivot)   / sizeof(ex_pivot[0])   },
+    { "fn",      ex_fn,      sizeof(ex_fn)      / sizeof(ex_fn[0])      },
+    { "if",      ex_if,      sizeof(ex_if)      / sizeof(ex_if[0])      },
+    { "set",     ex_set,     sizeof(ex_set)     / sizeof(ex_set[0])     },
+};
+static const size_t EXAMPLES_LEN = sizeof(examples) / sizeof(examples[0]);
+
+static ray_t* h_example(ray_t* arg, ray_syscmd_ctx_t* ctx) {
+    if (!ctx || !ctx->repl) return RAY_NULL_OBJ;
+    if (arg_is_null(arg) || arg->type != -RAY_STR) {
+        fprintf(stdout, ". :example takes a name, e.g. :example select\n");
+        fprintf(stdout, "  Available: ");
+        for (size_t i = 0; i < EXAMPLES_LEN; i++)
+            fprintf(stdout, "%s%s", i ? ", " : "", examples[i].name);
+        fprintf(stdout, "\n");
+        return NULL;
+    }
+    const char* p = ray_str_ptr(arg);
+    size_t len = ray_str_len(arg);
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r')) len--;
+    if (p[0] == '\'') { p++; len--; }
+
+    bool color = ctx->color;
+    for (size_t i = 0; i < EXAMPLES_LEN; i++) {
+        if (strlen(examples[i].name) == len && memcmp(examples[i].name, p, len) == 0) {
+            if (color) fprintf(stdout, "\033[1;33m");
+            fprintf(stdout, "%s", examples[i].name);
+            if (color) fprintf(stdout, "\033[0m");
+            fprintf(stdout, ": examples\n");
+            if (color) fprintf(stdout, "\033[90m");
+            for (size_t j = 0; j < examples[i].n; j++)
+                fprintf(stdout, "  %s\n", examples[i].examples[j]);
+            if (color) fprintf(stdout, "\033[0m");
+            fprintf(stdout, "\n");
+            return NULL;
+        }
+    }
+    fprintf(stdout, ". no examples for '%.*s'\n", (int)len, p);
+    fprintf(stdout, "  Available: ");
+    for (size_t i = 0; i < EXAMPLES_LEN; i++)
+        fprintf(stdout, "%s%s", i ? ", " : "", examples[i].name);
+    fprintf(stdout, "\n");
+    return NULL;
+}
+
+/* ══════════════════════════════════════════
+ * :related NAME — show related functions
+ * ══════════════════════════════════════════ */
+
+typedef struct { const char* name; const char** related; size_t n; } ray_related_entry_t;
+
+static const char* rel_sum[] = { "avg", "min", "max", "count", "med" };
+static const char* rel_map[] = { "filter", "fold", "scan", "pmap", "apply" };
+static const char* rel_filter[] = { "map", "select", "where" };
+static const char* rel_select[] = { "update", "delete", "insert", "upsert", "pivot" };
+static const char* rel_join[] = { "inner-join", "left-join", "asof-join", "full-join", "union" };
+static const char* rel_table[] = { "select", "update", "insert", "cols", "meta" };
+static const char* rel_fn[] = { "fn", "apply", "map", "fold" };
+static const char* rel_avg[] = { "sum", "min", "max", "med", "dev" };
+static const char* rel_count[] = { "sum", "distinct", "avg" };
+
+static const ray_related_entry_t related[] = {
+    { "sum",     rel_sum,     sizeof(rel_sum)     / sizeof(rel_sum[0])     },
+    { "map",     rel_map,     sizeof(rel_map)     / sizeof(rel_map[0])     },
+    { "filter",  rel_filter,  sizeof(rel_filter)  / sizeof(rel_filter[0])  },
+    { "select",  rel_select,  sizeof(rel_select)  / sizeof(rel_select[0])  },
+    { "join",    rel_join,    sizeof(rel_join)    / sizeof(rel_join[0])    },
+    { "table",   rel_table,   sizeof(rel_table)   / sizeof(rel_table[0])   },
+    { "fn",      rel_fn,      sizeof(rel_fn)      / sizeof(rel_fn[0])      },
+    { "avg",     rel_avg,     sizeof(rel_avg)     / sizeof(rel_avg[0])     },
+    { "count",   rel_count,   sizeof(rel_count)   / sizeof(rel_count[0])   },
+};
+static const size_t RELATED_LEN = sizeof(related) / sizeof(related[0]);
+
+static ray_t* h_related(ray_t* arg, ray_syscmd_ctx_t* ctx) {
+    if (!ctx || !ctx->repl) return RAY_NULL_OBJ;
+    if (arg_is_null(arg) || arg->type != -RAY_STR) {
+        fprintf(stdout, ". :related takes a name, e.g. :related sum\n");
+        return NULL;
+    }
+    const char* p = ray_str_ptr(arg);
+    size_t len = ray_str_len(arg);
+    while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r')) len--;
+    if (p[0] == '\'') { p++; len--; }
+
+    bool color = ctx->color;
+    for (size_t i = 0; i < RELATED_LEN; i++) {
+        if (strlen(related[i].name) == len && memcmp(related[i].name, p, len) == 0) {
+            if (color) fprintf(stdout, "\033[1;33m");
+            fprintf(stdout, "%s", related[i].name);
+            if (color) fprintf(stdout, "\033[0m");
+            fprintf(stdout, ": related\n");
+            if (color) fprintf(stdout, "\033[90m");
+            fprintf(stdout, "  ");
+            for (size_t j = 0; j < related[i].n; j++)
+                fprintf(stdout, "%s%s", j ? ", " : "", related[i].related[j]);
+            fprintf(stdout, "\n");
+            if (color) fprintf(stdout, "\033[0m");
+            fprintf(stdout, "  (try :h on any of these)\n\n");
+            return NULL;
+        }
+    }
+    fprintf(stdout, ". no related entries for '%.*s'\n", (int)len, p);
+    return NULL;
+}
+
+/* ══════════════════════════════════════════
+ * :tutorial — interactive guided tour
+ * ══════════════════════════════════════════ */
+
+static const char* tutorial_steps[] = {
+    "Welcome to Rayfall! This tutorial will guide you through the basics.",
+    "",
+    "Step 1: Create a table",
+    "  Try: (set trades (table [Symbol Price Qty] (list [AAPL GOOG MSFT] [150.0 280.0 420.0] [100 200 50])))",
+    "",
+    "Step 2: Filter rows",
+    "  Try: (select {from: trades where: (> Price 200.0)})",
+    "",
+    "Step 3: Group and aggregate",
+    "  Try: (select {from: trades by: Symbol total: (sum Qty)})",
+    "",
+    "Step 4: Define a function",
+    "  Try: (set double (fn [x] (* x 2)))",
+    "  Then: (double 21)",
+    "",
+    "Step 5: Map over a vector",
+    "  Try: (map (fn [x] (* x x)) [1 2 3 4 5])",
+    "",
+    "Useful commands:",
+    "  :h NAME       - help for a builtin",
+    "  :example NAME - usage examples",
+    "  :ns .sys      - list namespace members",
+    "  :?            - all commands",
+    "",
+    "Happy hacking!",
+};
+static const size_t TUTORIAL_LEN = sizeof(tutorial_steps) / sizeof(tutorial_steps[0]);
+
+static ray_t* h_tutorial(ray_t* arg, ray_syscmd_ctx_t* ctx) {
+    (void)arg;
+    if (!ctx || !ctx->repl) return RAY_NULL_OBJ;
+    bool color = ctx->color;
+    for (size_t i = 0; i < TUTORIAL_LEN; i++) {
+        if (color && tutorial_steps[i][0] == 'S' && strncmp(tutorial_steps[i], "Step", 4) == 0)
+            fprintf(stdout, "\033[1;36m");
+        fprintf(stdout, "%s\n", tutorial_steps[i]);
+        if (color && tutorial_steps[i][0] == 'S' && strncmp(tutorial_steps[i], "Step", 4) == 0)
+            fprintf(stdout, "\033[0m");
+    }
+    return NULL;
+}
+
+/* ══════════════════════════════════════════
+ * :syntax [TOPIC] — Rayfall syntax reference
+ * ══════════════════════════════════════════ */
+
+typedef struct { const char* topic; const char** lines; size_t n; } ray_syntax_entry_t;
+
+static const char* syn_overview[] = {
+    "Rayfall is a Lisp-like language. Everything is an expression.",
+    "",
+    "Function call:  (fn arg1 arg2 ...)",
+    "  (+ 1 2)            ; → 3",
+    "  (sum [1 2 3])      ; → 6",
+    "",
+    "Operators are functions:",
+    "  (+ 1 2)  (- 5 3)  (* 4 2)  (/ 10 2)",
+    "  (> 5 3)  (< 2 8)  (== 1 1)  (!= 1 2)",
+    "  (and true false)  (or true false)  (not true)",
+    "",
+    "Comments:  ; this is a comment",
+    "",
+    "Try :syntax <topic> for details:",
+    "  set, fn, if, do, table, select, update, types, query, semantics",
+};
+
+static const char* syn_set[] = {
+    "Binding values to names:",
+    "",
+    "  (set x 42)                   ; bind x to 42",
+    "  (set name \"Alice\")           ; bind name to a string",
+    "  (set t (table [...] ...))     ; bind t to a table",
+    "",
+    "set returns the value, so you can chain:",
+    "  (+ (set x 10) (set y 20))  ; → 30",
+};
+
+static const char* syn_fn[] = {
+    "Lambda (anonymous function):",
+    "",
+    "  (fn [params] body)",
+    "",
+    "  (fn [x] (* x x))             ; square function",
+    "  (fn [a b] (+ a b))           ; add two args",
+    "  (fn [x] (if (> x 0) x (- 0 x))) ; absolute value",
+    "",
+    "Bind a lambda to a name:",
+    "  (set square (fn [x] (* x x)))",
+    "  (square 5)                 ; → 25",
+    "",
+    "Multi-expression body — let is lexically scoped (set would bind a global):",
+    "  (fn [x]",
+    "    (let y (* x 2))",
+    "    (+ y 1))",
+};
+
+static const char* syn_if[] = {
+    "Conditional:",
+    "",
+    "  (if cond then else)",
+    "  (if c1 r1 c2 r2 ... else)    ; multi-branch",
+    "",
+    "  (if (> x 0) \"positive\" \"non-positive\")",
+    "  (if (> x 100) \"high\"",
+    "      (> x 50)  \"medium\"",
+    "              \"low\")",
+    "",
+    "Works element-wise on vectors:",
+    "  (if (> [1 5 10] 3) [1 1 1] [0 0 0])  ; → [0 1 1]",
+};
+
+static const char* syn_do[] = {
+    "Sequence multiple expressions:",
+    "",
+    "  (do expr1 expr2 ... exprN)",
+    "",
+    "Returns the last expression's value:",
+    "  (do",
+    "    (set x 10)",
+    "    (set y 20)",
+    "    (+ x y))                 ; → 30",
+};
+
+static const char* syn_types[] = {
+    "Data type literals:",
+    "",
+    "  Numbers:    42  3.14  -5  1.5e10",
+    "  Strings:    \"hello\"  \"line1\\nline2\"",
+    "  Symbols:    'foo  'AAPL  (single-quote prefix)  or  (quote foo)",
+    "  Booleans:   true  false",
+    "  Null:       null",
+    "  Typed nulls: 0Nf (f64)  0Nl (i64)  0Ni (i32)  0Nd (date)",
+    "",
+    "  Vector:     [1 2 3]  [AAPL GOOG MSFT]  [1.0 2.5 3.7]",
+    "  List:       (list 1 \"two\" 'three)  ; mixed types",
+    "  Dict:       (dict [a b] [1 2])  ; keys vector, values vector",
+    "",
+    "  Table:      (table [col1 col2] (list [val1 val2] [val3 val4]))",
+    "",
+    "Temporal:",
+    "  Dates:      2024.01.15",
+    "  Times:      10:30:00",
+    "  Timestamps: 2024.01.15D10:30:00.000000000",
+};
+
+static const char* syn_table[] = {
+    "Creating tables:",
+    "",
+    "  (table [colnames] (list [col1data] [col2data] ...))",
+    "",
+    "  (set trades (table [Symbol Price Qty]",
+    "    (list",
+    "      [AAPL GOOG MSFT AAPL]",
+    "      [150.0 280.0 420.0 155.0]",
+    "      [100 200 50 300])))",
+    "",
+    "Column types are inferred from data:",
+    "  SYM for symbols, F64 for floats, I64 for integers",
+    "",
+    "Access columns:",
+    "  (cols trades)                ; list column names",
+    "  (at trades 'Symbol)          ; get Symbol column as vector",
+    "  (at trades 'Price)           ; get Price column as vector",
+};
+
+static const char* syn_select[] = {
+    "Query DSL — select:",
+    "",
+    "  (select {from: table ...clauses...})",
+    "",
+    "Clauses:",
+    "  from:  table name or value",
+    "  where: boolean filter expression",
+    "  by:    column(s) to group by",
+    "  col:   (expr)  computed columns",
+    "",
+    "Examples:",
+    "  ; Filter rows",
+    "  (select {from: trades where: (> Price 100)})",
+    "",
+    "  ; Group and aggregate",
+    "  (select {from: trades by: Symbol total: (sum Qty)})",
+    "",
+    "  ; Computed columns",
+    "  (select {from: trades value: (* Price Qty)})",
+    "",
+    "  ; Symbol comparison in where:",
+    "  (select {from: trades where: (== Symbol 'AAPL)})",
+    "",
+    "Joins are standalone functions, not select clauses:",
+    "  (inner-join [Symbol] t1 t2)",
+    "  (left-join [Symbol] t1 t2)",
+    "  (asof-join [Symbol Time] tt qq)  ; both tables need a Time column",
+    "",
+    "Related: update, delete, insert, upsert, pivot",
+    "Try :syntax update for DML syntax.",
+};
+
+static const char* syn_query[] = {
+    "Query DSL — all operations:",
+    "",
+    "  select  — read/query data:  (select {from: t where: ...})",
+    "  update  — modify rows:      (update {from: t where: ... col: expr})",
+    "  delete  — remove rows:      (delete {from: t where: ...})",
+    "  insert  — add rows:         (insert 't rows-or-dict)",
+    "  upsert  — insert or update: (upsert t 'Symbol (dict [Symbol Price] (list 'AAPL 155.0)))",
+    "  pivot   — cross-tab:        (pivot t 'index 'pivot 'value agg)",
+    "",
+    "Joins are standalone functions:",
+    "  (inner-join [keys] left right)",
+    "  (left-join [keys] left right)",
+    "  (asof-join [keys] left right)",
+    "",
+    "Try :syntax select, :syntax update for details.",
+};
+
+static const char* syn_update[] = {
+    "Query DSL — update, delete, insert, upsert:",
+    "",
+    "UPDATE — modify existing rows:",
+    "  (update {from: t where: cond col1: expr1 col2: expr2})",
+    "",
+    "  ; Returns a new table (original unchanged):",
+    "  (set t2 (update {from: t where: (> Price 100) Price: 0.0}))",
+    "",
+    "  ; Updates in place (quote the table name):",
+    "  (update {from: 't where: (== Symbol 'AAPL) Qty: 0})",
+    "",
+    "DELETE — remove rows:",
+    "  (delete {from: t where: cond})",
+    "  (delete {from: 't where: (< Qty 10)})",
+    "",
+    "INSERT — add new rows:",
+    "  (insert 't (table [col1 col2] (list [v1] [v2])))",
+    "  (insert t (table [col1 col2] (list ['val1] [42])))",
+    "",
+    "UPSERT — insert or update by key:",
+    "  (upsert t 'Symbol (dict [Symbol Price Qty] (list 'AAPL 155.0 100)))",
+    "  ; t: target table, 'Symbol: key column, dict: row values",
+    "",
+    "Note: 't (quoted) modifies in place; t (unquoted) returns a new table.",
+};
+
+static const char* syn_semantics[] = {
+    "Evaluation, scoping, nulls, types, output:",
+    "",
+    "Evaluation — a call (f a b) evaluates its arguments, but vector",
+    "literals [...] are literal: elements are NOT evaluated and bare",
+    "words inside [...] are symbols, so [(+ a 1)] is a parse error.",
+    "Build collections from values with calls instead:",
+    "",
+    "  (let a 5)                                        ; → 5",
+    "  [a]                                              ; → [a]",
+    "  (list a 1)                                       ; → (5 1)",
+    "  (list a (+ a 1))                                 ; → (5 6)",
+    "  (type (list a 1))                                ; → LIST",
+    "  (type (as 'I64 (list a 1)))                      ; → I64",
+    "",
+    "Lists print with parens, vectors with brackets. 'name (or (quote",
+    "name)) writes a symbol anywhere. Collection functions follow rules:",
+    "map answers a vector when the fn's results are uniformly typed atoms",
+    "and a LIST when they are mixed, include the generic null, or are",
+    "themselves vectors; filter keeps the input's kind; concat and raze",
+    "answer a vector only when all parts share one element type and a",
+    "LIST when types are mixed; til answers an I64 vector. When a value",
+    "must be a vector, convert it with (as 'F64 ...) where the elements",
+    "are numeric:",
+    "",
+    "  (type (map (fn [x] (> x 0)) [1 2]))              ; → B8",
+    "  (type (map (fn [v] v) (list 1 2)))               ; → I64",
+    "  (type (map (fn [v] (til 2)) [1 2]))              ; → LIST",
+    "  (type (map (fn [v] v) []))                       ; → LIST",
+    "  (type (filter (list 1 2) [true false]))          ; → LIST",
+    "  (type (concat (list 1 2) (list 3 4)))            ; → LIST",
+    "  (type (concat [1 2] [3.5]))                      ; → LIST",
+    "  (type (concat [1.0 2.0] [3.5]))                  ; → F64",
+    "  (type (raze (list [1 2] [3 4])))                 ; → I64",
+    "  (type (raze (list [1 2] [3.5 4])))               ; → LIST",
+    "  (type (raze (list [1.0 2.0] [3.5 4.0])))         ; → F64",
+    "",
+    "Scoping — (set name value) binds a global, even inside fn bodies",
+    "and even when a parameter shadows the name; (let name value) is a",
+    "two-argument statement, lexically scoped inside fn bodies (a global",
+    "at the top level); fn parameters shadow globals for reads:",
+    "",
+    "  (set y 7)                                        ; → 7",
+    "  (set g (fn [a] (let y 99) (+ a y)))              ; → lambda",
+    "  (g 1)                                            ; → 100",
+    "  y                                                ; → 7",
+    "  ((fn [y] (+ y 1)) 5)                             ; → 6",
+    "  y                                                ; → 7",
+    "  ((fn [y] (set y 9) y) 5)                         ; → 5",
+    "  y                                                ; → 9",
+    "",
+    "Reading the scoping block: let did not leak (y stayed 7); the",
+    "parameter shadowed the global for reads (6, y still 7); but set",
+    "inside the fn wrote the global — the body still read the parameter",
+    "(5) while y became 9.",
+    "",
+    "Nulls — typed null literals: 0Nf (f64), 0Nl (i64), 0Nd (date);",
+    "lag fills with the type's sentinel (false for booleans). There is",
+    "also a generic null. Ordering comparisons with the generic null",
+    "error — (>= null 2025.01.01) answers 'null operand not supported' —",
+    "while typed nulls rank lowest and equality accepts null:",
+    "",
+    "  (< 0Nf 1)                                        ; → true",
+    "  (>= 0Nl 1)                                       ; → false",
+    "  (== 1 null)                                      ; → false",
+    "  (== (lag [1.0 2.0]) null)                        ; → false",
+    "  (nil? (lag [1.0 2.0]))                           ; → [true false]",
+    "  (- [1 2 3] (lag [1 2 3]))                        ; → [0Nl 1 1]",
+    "",
+    "Reading the null block: typed nulls rank lowest; equality accepts",
+    "the generic null but == answers a scalar and does not vectorize;",
+    "nil? vectorizes; arithmetic propagates typed nulls.",
+    "",
+    "Vectors vs lists — (list ...) answers a LIST even with homogeneous",
+    "arguments, and batched dict lookups answer LIST too; aggregates",
+    "like pearson_corr refuse lists and demand numeric vectors. Vector",
+    "if keeps the type; a scalar if inside map with a generic null does not:",
+    "",
+    "  (type (if [true false] [1.0 2.0] null))               ; → F64",
+    "  (type (map (fn [v] (if (> v 1.0) v null)) [1.0 2.0])) ; → LIST",
+    "  (type (map (fn [v] (if (> v 1.0) v 0Nf)) [1.0 2.0]))  ; → F64",
+    "  (type (at (dict [a b] [1.5 2.5]) [a b]))              ; → LIST",
+    "  (at (dict [a b] [1.5 2.5]) 'c)                        ; → 0Nl",
+    "  (type (at (dict [a b] [1.5 2.5]) 'a))                 ; → f64",
+    "  (type (as 'F64 (at (dict [a b] [1.5 2.5]) [a b])))    ; → F64",
+    "  (type (if [true false] [1 2] [3.5 4.5]))              ; → F64",
+    "  (type (filter [1 2 3] [true false true]))             ; → I64",
+    "",
+    "Reading the vectors block: the mapped generic null turns the result",
+    "into a LIST while the typed 0Nf keeps F64; a batched lookup is a",
+    "LIST even with all keys present, a scalar missing key answers null",
+    "(0Nl), and (as 'F64 ...) converts the LIST back to a vector; mixed",
+    "if branches promote and filter preserves the input's type.",
+    "",
+    "Output — f64 has three print paths:",
+    "",
+    "  (/ 2.0 3.0)                                       ; → 0.67",
+    "  [0.3333333333333 2.5]                             ; → [0.33 2.5]",
+    "  (println (/ 2.0 3.0))                             ; prints 0.666667",
+    "  (println 1234567.12)                              ; prints 1.23457e+06",
+    "  (repr (/ 2.0 3.0))                                ; → \"0.6666666666666666\"",
+    "  (.json.format (/ 2.0 3.0))                        ; → \"0.6666666666666666\"",
+    "",
+    "Reading the output block: REPL answers round f64 atoms and vectors;",
+    "println rounds to six significant digits; repr and .json.format keep",
+    "full precision. println of a table prints only <table RxC>; read",
+    "columns with (at t 'col).",
+    "",
+    "Temporal — date literals 2025.01.15; date - date answers days as i32:",
+    "",
+    "  (- 2025.01.20 2025.01.15)                         ; → 5",
+    "  (type (- 2025.01.20 2025.01.15))                  ; → i32",
+};
+
+static const ray_syntax_entry_t syntax_topics[] = {
+    { "overview", syn_overview, sizeof(syn_overview)/sizeof(syn_overview[0]) },
+    { "set",      syn_set,      sizeof(syn_set)/sizeof(syn_set[0])         },
+    { "fn",       syn_fn,       sizeof(syn_fn)/sizeof(syn_fn[0])           },
+    { "if",       syn_if,       sizeof(syn_if)/sizeof(syn_if[0])           },
+    { "do",       syn_do,       sizeof(syn_do)/sizeof(syn_do[0])           },
+    { "types",    syn_types,    sizeof(syn_types)/sizeof(syn_types[0])     },
+    { "table",    syn_table,    sizeof(syn_table)/sizeof(syn_table[0])     },
+    { "select",   syn_select,   sizeof(syn_select)/sizeof(syn_select[0])   },
+    { "update",   syn_update,   sizeof(syn_update)/sizeof(syn_update[0])   },
+    { "query",    syn_query,    sizeof(syn_query)/sizeof(syn_query[0])     },
+    { "semantics", syn_semantics, sizeof(syn_semantics)/sizeof(syn_semantics[0]) },
+};
+static const size_t SYNTAX_LEN = sizeof(syntax_topics)/sizeof(syntax_topics[0]);
+
+static ray_t* h_syntax(ray_t* arg, ray_syscmd_ctx_t* ctx) {
+    if (!ctx || !ctx->repl) return RAY_NULL_OBJ;
+    bool color = ctx->color;
+
+    /* Bare :syntax — show overview */
+    if (arg_is_null(arg)) {
+        for (size_t i = 0; i < syntax_topics[0].n; i++)
+            fprintf(stdout, "%s\n", syntax_topics[0].lines[i]);
+        fprintf(stdout, "\n");
+        return NULL;
+    }
+
+    if (arg->type != -RAY_STR) {
+        fprintf(stdout, ". :syntax takes a topic, e.g. :syntax select\n");
+        return NULL;
+    }
+
+    const char* p = ray_str_ptr(arg);
+    size_t len = ray_str_len(arg);
+    while (len > 0 && (p[len-1] == ' ' || p[len-1] == '\t' || p[len-1] == '\r')) len--;
+
+    for (size_t i = 0; i < SYNTAX_LEN; i++) {
+        if (strlen(syntax_topics[i].topic) == len &&
+            memcmp(syntax_topics[i].topic, p, len) == 0) {
+            if (color) fprintf(stdout, "\033[1;36m");
+            fprintf(stdout, "── %s ──\n", syntax_topics[i].topic);
+            if (color) fprintf(stdout, "\033[0m");
+            for (size_t j = 0; j < syntax_topics[i].n; j++)
+                fprintf(stdout, "%s\n", syntax_topics[i].lines[j]);
+            fprintf(stdout, "\n");
+            return NULL;
+        }
+    }
+
+    fprintf(stdout, ". unknown topic '%.*s'\n", (int)len, p);
+    fprintf(stdout, "  Available: ");
+    for (size_t i = 0; i < SYNTAX_LEN; i++)
+        fprintf(stdout, "%s%s", i ? ", " : "", syntax_topics[i].topic);
+    fprintf(stdout, "\n");
+    return NULL;
+}
+
+/* ══════════════════════════════════════════
+ * :howto TOPIC — task-oriented help
+ * ══════════════════════════════════════════ */
+
+typedef struct { const char* topic; const char** lines; size_t n; } ray_howto_entry_t;
+
+static const char* howto_join[] = {
+    "How to join two tables (runnable example):",
+    "",
+    "Step 1: Create input tables",
+    "  (set trades (table [Symbol Price Qty]",
+    "    (list [AAPL GOOG MSFT] [150.0 280.0 420.0] [100 200 50])))",
+    "  (set quotes (table [Symbol Bid Ask]",
+    "    (list [AAPL GOOG MSFT] [149.5 279.5 419.0] [150.5 280.5 421.0])))",
+    "",
+    "Step 2: Inner join (only matching rows)",
+    "  (inner-join [Symbol] trades quotes)",
+    "",
+    "Expected output:",
+    "  ┌────────┬───────┬─────┬───────┬───────┐",
+    "  │ Symbol │ Price │ Qty │  Bid  │  Ask  │",
+    "  │  SYM   │  F64  │ I64 │  F64  │  F64  │",
+    "  ├────────┼───────┼─────┼───────┼───────┤",
+    "  │ AAPL   │ 150.0 │ 100 │ 149.5 │ 150.5 │",
+    "  │ GOOG   │ 280.0 │ 200 │ 279.5 │ 280.5 │",
+    "  │ MSFT   │ 420.0 │ 50  │ 419.0 │ 421.0 │",
+    "  └────────┴───────┴─────┴───────┴───────┘",
+    "",
+    "Step 3: Left join (all left rows, nulls for unmatched)",
+    "  ; First add a row to trades that has no matching quote:",
+    "  (set trades2 (insert trades (table [Symbol Price Qty] (list [TSLA] [800.0] [10]))))",
+    "  (left-join [Symbol] trades2 quotes)",
+    "",
+    "Expected output (TSLA row has 0Nf for Bid/Ask — null float):",
+    "  ┌────────┬───────┬─────┬───────┬───────┐",
+    "  │ Symbol │ Price │ Qty │  Bid  │  Ask  │",
+    "  │  SYM   │  F64  │ I64 │  F64  │  F64  │",
+    "  ├────────┼───────┼─────┼───────┼───────┤",
+    "  │ AAPL   │ 150.0 │ 100 │ 149.5 │ 150.5 │",
+    "  │ GOOG   │ 280.0 │ 200 │ 279.5 │ 280.5 │",
+    "  │ MSFT   │ 420.0 │ 50  │ 419.0 │ 421.0 │",
+    "  │ TSLA   │ 800.0 │ 10  │ 0Nf   │ 0Nf   │",
+    "  └────────┴───────┴─────┴───────┴───────┘",
+    "",
+    "Key points:",
+    "  - Joins are standalone functions, not select clauses",
+    "  - First arg: vector of key column names [Symbol]",
+    "  - Multi-column key: (inner-join [Symbol Date] t1 t2)",
+    "  - As-of join (needs Time column in both tables):",
+    "    (set tt (table [Symbol Time Price] (list ['AAPL 'AAPL 'GOOG] [09:30:00.000 09:30:05.000 09:30:02.000] [150.0 151.0 280.0])))",
+    "    (set qq (table [Symbol Time Bid] (list ['AAPL 'AAPL 'GOOG] [09:29:59.000 09:30:03.000 09:30:01.000] [149.5 150.5 279.5])))",
+    "    (asof-join [Symbol Time] tt qq)  ; matches most recent preceding quote",
+    "",
+    "Try :h inner-join, :h left-join, :h asof-join for signatures.",
+};
+
+static const char* howto_csv[] = {
+    "How to read and write CSV files:",
+    "",
+    "Read CSV into a table (path is the last argument):",
+    "  (set t (.csv.read \"data.csv\"))",
+    "",
+    "Write a table to CSV (table first, then path):",
+    "  (.csv.write t \"out.csv\")",
+    "",
+    "Read with explicit column names and types:",
+    "  (set t (.csv.read {} [Symbol Price Qty] [SYM F64 I64] \"data.csv\"))",
+    "",
+    "Arguments: (options-dict names-vector types-vector path)",
+    "  options: {} for defaults",
+    "  names:   column names as symbol vector [Symbol Price Qty]",
+    "  types:   column types as symbol vector [SYM F64 I64]",
+    "  path:    file path (always last)",
+    "",
+    "Note: names and types vectors must match the CSV column count.",
+    "",
+    "Try :ns .csv for all CSV functions.",
+};
+
+static const char* howto_filter[] = {
+    "How to filter rows:",
+    "",
+    "Single condition:",
+    "  (select {from: trades where: (> Price 100)})",
+    "",
+    "Multiple conditions (AND):",
+    "  (select {from: trades where: (and (> Price 100) (< Qty 500))})",
+    "",
+    "Multiple conditions (OR):",
+    "  (select {from: trades where: (or (== Symbol 'AAPL) (== Symbol 'GOOG))})",
+    "",
+    "Symbol comparison:",
+    "  (select {from: trades where: (== Symbol 'AAPL)})",
+    "",
+    "Null check:",
+    "  (select {from: trades where: (nil? Price)})",
+};
+
+static const char* howto_aggregate[] = {
+    "How to group and aggregate (runnable example):",
+    "",
+    "Create an input table:",
+    "  (set trades (table [Symbol Side Price Qty]",
+    "    (list [AAPL GOOG AAPL GOOG AAPL] [buy buy sell sell buy]",
+    "          [150.0 280.0 155.0 285.0 152.0] [100 200 50 75 30])))",
+    "",
+    "Group by one column:",
+    "  (select {from: trades by: Symbol total: (sum Qty)})",
+    "",
+    "Multiple aggregates:",
+    "  (select {from: trades by: Symbol",
+    "    total: (sum Qty)",
+    "    avg_price: (avg Price)",
+    "    count: (count Qty)})",
+    "",
+    "Group by multiple columns:",
+    "  (select {from: trades by: [Symbol Side] total: (sum Qty)})",
+    "",
+    "Common aggregates: sum, avg, min, max, count, med, dev",
+};
+
+static const char* howto_function[] = {
+    "How to define and use functions:",
+    "",
+    "Define a named function:",
+    "  (set square (fn [x] (* x x)))",
+    "  (square 5)                 ; → 25",
+    "",
+    "Multi-argument:",
+    "  (set add (fn [a b] (+ a b)))",
+    "  (add 3 4)                  ; → 7",
+    "",
+    "Use with map:",
+    "  (map square [1 2 3 4 5])   ; → [1 4 9 16 25]",
+    "",
+    "Use with filter (map the function to get the mask):",
+    "  (filter [1 2 3 4 5] (map (fn [x] (> x 2)) [1 2 3 4 5]))  ; → [3 4 5]",
+    "",
+    "Use with fold (reduce):",
+    "  (fold + 0 [1 2 3 4 5])     ; → 15",
+};
+
+static const char* howto_files[] = {
+    "How to work with files:",
+    "",
+    "List directory:",
+    "  (.fs.list \"/path/to/dir\")",
+    "",
+    "Read a text file:",
+    "  (read \"file.txt\")",
+    "",
+    "Write a text file:",
+    "  (write \"file.txt\" \"content\")",
+    "",
+    "Get file size:",
+    "  (.fs.size \"file.txt\")",
+    "",
+    "Try :ns .fs for .fs.list and .fs.size, :h read and :h write for signatures.",
+};
+
+static const char* howto_temporal[] = {
+    "How to work with dates and times:",
+    "",
+    "Current time:",
+    "  (.time.utc)                  ; UTC timestamp",
+    "  (.time.local)                ; local timestamp",
+    "",
+    "Create dates:",
+    "  2024.01.15                   ; date literal",
+    "  10:30:00                     ; time literal",
+    "  2024.01.15D10:30:00.000000000 ; timestamp literal",
+    "",
+    "Extract components:",
+    "  (yyyy d)  (mm d)  (dd d)     ; year, month, day",
+    "",
+    "Arithmetic:",
+    "  (+ 2024.01.15 5)             ; add 5 days",
+    "  (- 2024.01.20 2024.01.15)    ; difference in days",
+    "",
+    "Try :ns .time for clocks and timers, :h yyyy, :h mm and :h dd for signatures.",
+};
+
+static const char* howto_persist[] = {
+    "How to persist tables to disk:",
+    "",
+    "Save a table as splayed columns:",
+    "  (.db.splayed.set \"/path/to/db/trades\" trades)",
+    "",
+    "Load a splayed table:",
+    "  (set t (.db.splayed.get \"/path/to/db/trades\"))",
+    "",
+    "Append rows to a splayed table:",
+    "  (.db.splayed.append \"/path/to/db/trades\" new_rows)",
+    "",
+    "Partitioned tables (by date, etc.):",
+    "  (.db.parted.append \"/path/to/db\" 'trades 2024.01.15 rows)",
+    "  (set t (.db.parted.get \"/path/to/db\" 'trades))",
+    "",
+    "Try :ns .db.splayed and :ns .db.parted for all options.",
+};
+
+static const char* howto_dml[] = {
+    "How to modify data (update, insert, delete):",
+    "",
+    "Update rows (returns new table):",
+    "  (update {from: t where: (> Price 100) Price: 0.0})",
+    "",
+    "Update in place (quote the table name):",
+    "  (update {from: 't where: (== Symbol 'AAPL) Qty: 0})",
+    "",
+    "Insert rows (returns new table):",
+    "  (insert t (table [Symbol Price Qty] (list [GOOG] [280.0] [200])))",
+    "",
+    "Insert in place (quote the table name):",
+    "  (insert 't (table [Symbol Price Qty] (list [TSLA] [800.0] [10])))", 
+    "",
+    "Delete rows:",
+    "  (delete {from: t where: (< Qty 10)})",
+    "",
+    "Upsert (insert or update by key):",
+    "  (upsert t 'Symbol (dict [Symbol Price Qty] (list 'AAPL 155.0 100)))",
+    "",
+    "Try :h update, :h insert, :h delete, :h upsert for signatures.",
+};
+static const ray_howto_entry_t howto_topics[] = {
+    { "join",      howto_join,      sizeof(howto_join)/sizeof(howto_join[0])         },
+    { "csv",       howto_csv,       sizeof(howto_csv)/sizeof(howto_csv[0])           },
+    { "filter",    howto_filter,    sizeof(howto_filter)/sizeof(howto_filter[0])     },
+    { "persist",   howto_persist,   sizeof(howto_persist)/sizeof(howto_persist[0])   },
+    { "dml",       howto_dml,       sizeof(howto_dml)/sizeof(howto_dml[0])           },
+    { "aggregate", howto_aggregate, sizeof(howto_aggregate)/sizeof(howto_aggregate[0]) },
+    { "function",  howto_function,  sizeof(howto_function)/sizeof(howto_function[0]) },
+    { "files",     howto_files,     sizeof(howto_files)/sizeof(howto_files[0])       },
+    { "temporal",  howto_temporal,  sizeof(howto_temporal)/sizeof(howto_temporal[0]) },
+};
+static const size_t HOWTO_LEN = sizeof(howto_topics)/sizeof(howto_topics[0]);
+
+static ray_t* h_howto(ray_t* arg, ray_syscmd_ctx_t* ctx) {
+    if (!ctx || !ctx->repl) return RAY_NULL_OBJ;
+    bool color = ctx->color;
+
+    /* Bare :howto — list available topics */
+    if (arg_is_null(arg)) {
+        if (color) fprintf(stdout, "\033[1;33m");
+        fprintf(stdout, ". How-to topics:");
+        if (color) fprintf(stdout, "\033[0m");
+        fprintf(stdout, "\n");
+        if (color) fprintf(stdout, "\033[90m");
+        for (size_t i = 0; i < HOWTO_LEN; i++)
+            fprintf(stdout, "  :howto %-12s\n", howto_topics[i].topic);
+        if (color) fprintf(stdout, "\033[0m");
+        fprintf(stdout, "\n");
+        return NULL;
+    }
+
+    if (arg->type != -RAY_STR) {
+        fprintf(stdout, ". :howto takes a topic, e.g. :howto join\n");
+        return NULL;
+    }
+
+    const char* p = ray_str_ptr(arg);
+    size_t len = ray_str_len(arg);
+    while (len > 0 && (p[len-1] == ' ' || p[len-1] == '\t' || p[len-1] == '\r')) len--;
+
+    for (size_t i = 0; i < HOWTO_LEN; i++) {
+        if (strlen(howto_topics[i].topic) == len &&
+            memcmp(howto_topics[i].topic, p, len) == 0) {
+            for (size_t j = 0; j < howto_topics[i].n; j++)
+                fprintf(stdout, "%s\n", howto_topics[i].lines[j]);
+            fprintf(stdout, "\n");
+            return NULL;
+        }
+    }
+
+    fprintf(stdout, ". unknown topic '%.*s'\n", (int)len, p);
+    fprintf(stdout, "  Available: ");
+    for (size_t i = 0; i < HOWTO_LEN; i++)
+        fprintf(stdout, "%s%s", i ? ", " : "", howto_topics[i].topic);
+    fprintf(stdout, "\n");
+    return NULL;
+}
+
+/* ══════════════════════════════════════════
  * Registry
  * ══════════════════════════════════════════ */
 
@@ -473,6 +1666,12 @@ static const ray_syscmd_t TABLE[] = {
     { "listen", NULL, h_listen, RAY_SYSCMD_RESTRICTED,           "Start IPC listener on PORT, \"HOST:PORT\" or \"[V6]:PORT\" (0: a free port)." },
     { "q",      NULL, h_quit,   RAY_SYSCMD_REPL_ONLY,            "Exit the REPL."                           },
     { "quit",   NULL, h_quit,   RAY_SYSCMD_REPL_ONLY,            "Exit the REPL."                           },
+    { "ns",     NULL, h_ns,     RAY_SYSCMD_REPL_ONLY,            "List namespaces (:ns) or members (:ns .sys)" },
+    { "example",NULL, h_example,RAY_SYSCMD_REPL_ONLY,            "Show usage examples: :example select"     },
+    { "related",NULL, h_related,RAY_SYSCMD_REPL_ONLY,            "Show related functions: :related sum"     },
+    { "tutorial",NULL,h_tutorial,RAY_SYSCMD_REPL_ONLY,           "Interactive guided tour of Rayfall"       },
+    { "syntax",  NULL, h_syntax, RAY_SYSCMD_REPL_ONLY,           "Syntax reference: :syntax select"         },
+    { "howto",   NULL, h_howto,  RAY_SYSCMD_REPL_ONLY,           "Task-oriented help: :howto join"          },
 };
 static const size_t TABLE_LEN = sizeof(TABLE) / sizeof(TABLE[0]);
 

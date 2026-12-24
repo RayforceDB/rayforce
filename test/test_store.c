@@ -60,6 +60,7 @@
 #include "core/pool.h"
 #include "lang/eval.h"
 #include "lang/internal.h"
+#include "lang/env.h"        /* ray_env_registered_builtin, ray_fn_core_unary */
 #include "mem/sys.h"
 #include "table/sym.h"
 #include "table/domain.h"
@@ -4172,7 +4173,7 @@ static test_result_t test_stream_sym_from_str(void) {
     ray_sym_domain_t* dom[2] = {NULL, NULL};
     for (int k = 0; k < 2; k++) {
         snprintf(sp, sizeof(sp), "%s/.sym%d", dir, k);
-        dom[k] = k ? ray_sym_domain_create_import(sp) : ray_sym_domain_open_or_create(sp);
+        dom[k] = k ? ray_sym_domain_create_import(sp, 0) : ray_sym_domain_open_or_create(sp);
         if (!dom[k]) { TEST_ASSERT_EQ_I(k, 1); break; }   /* no import dictionary here */
         TEST_ASSERT_EQ_I(ray_sym_domain_intern(dom[k], "", 0), 0);
         ray_col_stream_t w;
@@ -7469,6 +7470,273 @@ static test_result_t test_serde_builtin_name_roundtrip(void) {
 
     ray_runtime_destroy(rt);
     PASS();
+}
+
+/* ---- test_serde_builtin_identity ---------------------------------------- */
+
+/* A builtin is serialized and resolved by its registered identity (#3043):
+ * the encoder wrote it under the first global holding it and the decoder
+ * returned whatever the receiver's global of that name held, so (set sum
+ * max) made `max` go out as `sum`, and a receiver's rebinding changed which
+ * function arrived.  A function that is no builtin goes by a global of a
+ * name no builtin has, and one with no such name is refused. */
+static ray_t* serde_ident_native(ray_t* x) { (void)x; return ray_i64(77); }
+
+/* The payload's name (after the header and the type byte) is `name`. */
+static bool serde_ident_wire_is(ray_t* wire, const char* name) {
+    size_t n = strlen(name);
+    if (!wire || RAY_IS_ERR(wire) ||
+        wire->len != (int64_t)(sizeof(ray_ipc_header_t) + 1 + n + 1)) return false;
+    const uint8_t* p = (const uint8_t*)ray_data(wire) + sizeof(ray_ipc_header_t);
+    return memcmp(p + 1, name, n) == 0 && p[1 + n] == 0;
+}
+
+/* ray_ser refuses `v` with a domain error naming `name`, and both
+ * ray_serde_size and ray_ser_raw answer a negative value. */
+static bool serde_ident_refused(ray_t* v, const char* name) {
+    ray_t* r = ray_ser(v);
+    bool ok = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "domain") == 0 &&
+              ray_error_msg() && strstr(ray_error_msg(), name) != NULL;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    ray_serde_fail_clear();
+    ok = ok && ray_serde_size(v) < 0;
+    ray_serde_fail_clear();
+    uint8_t buf[256];
+    ok = ok && ray_ser_raw(buf, v) < 0;
+    ray_serde_fail_clear();
+    return ok;
+}
+
+static bool serde_ident_refused_alone_and_nested(ray_t* v, const char* name) {
+    if (!serde_ident_refused(v, name)) return false;
+    ray_t* l = ray_list_new(2);
+    ray_t* one = ray_i64(1);
+    l = ray_list_append(l, one);
+    ray_release(one);
+    l = ray_list_append(l, v);
+    bool ok = serde_ident_refused(l, name);
+    ray_release(l);
+    return ok;
+}
+
+static test_result_t test_serde_builtin_identity(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    /* Twice, the second time in a runtime created after the first one was
+     * destroyed: the registry is emptied and filled again with it. */
+    for (int round = 0; round < 2; round++) {
+        if (round) {
+            ray_runtime_destroy(rt);
+            rt = ray_runtime_create(0, NULL);
+            TEST_ASSERT_NOT_NULL(rt);
+        }
+        int64_t max_s = ray_sym_intern("max", 3), sum_s = ray_sym_intern("sum", 3);
+        int64_t mine_s = ray_sym_intern("mine", 4);
+        ray_t* mx = ray_env_get(max_s);
+        TEST_ASSERT_NOT_NULL(mx);
+        ray_retain(mx);
+        TEST_ASSERT_EQ_PTR(ray_env_registered_builtin(max_s), mx);
+
+        /* unaliased: the registered name, the bytes as before */
+        ray_t* wire = ray_ser(mx);
+        TEST_ASSERT_TRUE(serde_ident_wire_is(wire, "max"));
+        /* aliased: (set sum max) still writes `max` */
+        TEST_ASSERT_EQ_I(ray_env_set(sum_s, mx), RAY_OK);
+        ray_t* w2 = ray_ser(mx);
+        TEST_ASSERT_TRUE(serde_ident_wire_is(w2, "max"));
+        ray_release(w2);
+        /* the name rebound to another builtin, a lambda, data: `de` still
+         * answers the registered object */
+        static const char* const rebind[] = {
+            "(set max min)", "(set max (fn [x] 42))", "(set max 7)",
+        };
+        for (size_t i = 0; i < sizeof rebind / sizeof rebind[0]; i++) {
+            ray_t* r = ray_eval_str(rebind[i]);
+            TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+            ray_release(r);
+            ray_t* back = ray_de(wire);
+            TEST_ASSERT_EQ_PTR(back, mx);
+            ray_release(back);
+        }
+        ray_release(wire);
+
+        /* a native bound under a builtin's name and under `mine`, in either
+         * order, goes out as `mine` and comes back as the receiver's `mine` */
+        ray_t* nat = ray_fn_unary(round ? "max" : "sum", RAY_FN_NONE, serde_ident_native);
+        TEST_ASSERT_TRUE(serde_ident_refused_alone_and_nested(nat, round ? "max" : "sum"));
+        if (round == 0) {
+            TEST_ASSERT_EQ_I(ray_env_set(sum_s, nat), RAY_OK);
+            TEST_ASSERT_TRUE(serde_ident_refused_alone_and_nested(nat, "sum"));
+            TEST_ASSERT_EQ_I(ray_env_set(mine_s, nat), RAY_OK);
+        } else {
+            TEST_ASSERT_EQ_I(ray_env_set(mine_s, nat), RAY_OK);
+            TEST_ASSERT_EQ_I(ray_env_set(max_s, nat), RAY_OK);
+        }
+        wire = ray_ser(nat);
+        TEST_ASSERT_TRUE(serde_ident_wire_is(wire, "mine"));
+        ray_t* back = ray_de(wire);
+        TEST_ASSERT_EQ_PTR(back, nat);
+        ray_release(back);
+        ray_release(wire);
+        ray_release(nat);
+
+        /* a native labelled and bound as `ns.g` still round-trips */
+        int64_t nsg_s = ray_sym_intern("ns.g", 4);
+        ray_t* g = ray_fn_unary("ns.g", RAY_FN_NONE, serde_ident_native);
+        TEST_ASSERT_EQ_I(ray_env_set(nsg_s, g), RAY_OK);
+        wire = ray_ser(g);
+        TEST_ASSERT_TRUE(serde_ident_wire_is(wire, "ns.g"));
+        back = ray_de(wire);
+        TEST_ASSERT_EQ_PTR(back, g);
+        ray_release(back);
+        ray_release(wire);
+        ray_release(g);
+
+        /* an object the core made for its own use, labelled as a builtin
+         * whose function it does not have, has no name a receiver resolves */
+        ray_t* pp = ray_fn_core_unary("first", RAY_FN_NONE, serde_ident_native);
+        TEST_ASSERT_TRUE(serde_ident_refused_alone_and_nested(pp, "first"));
+        /* nor does a global alias give it one: bound as `mine`, it is still
+         * refused, where it went out as `mine` and came back as whatever the
+         * receiver's `mine` held; an ordinary native under the same alias
+         * still round-trips */
+        TEST_ASSERT_EQ_I(ray_env_set(mine_s, pp), RAY_OK);
+        TEST_ASSERT_TRUE(serde_ident_refused_alone_and_nested(pp, "first"));
+        ray_t* nat2 = ray_fn_unary("first", RAY_FN_NONE, serde_ident_native);
+        TEST_ASSERT_EQ_I(ray_env_set(mine_s, nat2), RAY_OK);
+        wire = ray_ser(nat2);
+        TEST_ASSERT_TRUE(serde_ident_wire_is(wire, "mine"));
+        back = ray_de(wire);
+        TEST_ASSERT_EQ_PTR(back, nat2);
+        ray_release(back);
+        ray_release(wire);
+        ray_release(nat2);
+        ray_release(pp);
+
+        ray_release(mx);
+    }
+    ray_runtime_destroy(rt);
+    PASS();
+}
+
+/* Only globals name a function on the wire, as only globals resolve it on
+ * the receiver (#3043): a native bound only in a local scope is refused,
+ * and a local shadowing the global name a native goes by, flat or the head
+ * of a dotted path, neither stops it going out nor stands for it coming
+ * back.  The lookups once searched the scope stack too. */
+static test_result_t test_serde_builtin_identity_scopes(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    int64_t loc_s = ray_sym_intern("locnat", 6);
+    int64_t glo_s = ray_sym_intern("glonat", 6);
+    int64_t lns_s = ray_sym_intern("lns.k", 5);
+    int64_t gns_s = ray_sym_intern("gns.k", 5);
+    int64_t gns_head = ray_sym_intern("gns", 3);
+    ray_t* n1 = ray_fn_unary("locnat", RAY_FN_NONE, serde_ident_native);
+    ray_t* n2 = ray_fn_unary("glonat", RAY_FN_NONE, serde_ident_native);
+    ray_t* n3 = ray_fn_unary("lns.k", RAY_FN_NONE, serde_ident_native);
+    ray_t* n4 = ray_fn_unary("gns.k", RAY_FN_NONE, serde_ident_native);
+    ray_t* fortytwo = ray_i64(42);
+    TEST_ASSERT_EQ_I(ray_env_set(glo_s, n2), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set(gns_s, n4), RAY_OK);
+
+    TEST_ASSERT_EQ_I(ray_env_push_scope(), RAY_OK);
+    /* local-only, flat and dotted: refused, alone and nested */
+    TEST_ASSERT_EQ_I(ray_env_set_local(loc_s, n1), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set_local(lns_s, n3), RAY_OK);
+    TEST_ASSERT_TRUE(ray_env_get(loc_s) == n1);
+    TEST_ASSERT_TRUE(serde_ident_refused_alone_and_nested(n1, "locnat"));
+    TEST_ASSERT_TRUE(serde_ident_refused_alone_and_nested(n3, "lns.k"));
+    /* shadowed globals, flat and dotted: their global names, and back */
+    TEST_ASSERT_EQ_I(ray_env_set_local(glo_s, fortytwo), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set_local(gns_head, fortytwo), RAY_OK);
+    TEST_ASSERT_TRUE(ray_env_get(glo_s) == fortytwo);
+    ray_t* w = ray_ser(n2);
+    TEST_ASSERT_TRUE(serde_ident_wire_is(w, "glonat"));
+    ray_t* back = ray_de(w);
+    TEST_ASSERT_EQ_PTR(back, n2);
+    if (back && !RAY_IS_ERR(back)) ray_release(back);
+    ray_release(w);
+    w = ray_ser(n4);
+    TEST_ASSERT_TRUE(serde_ident_wire_is(w, "gns.k"));
+    back = ray_de(w);
+    TEST_ASSERT_EQ_PTR(back, n4);
+    if (back && !RAY_IS_ERR(back)) ray_release(back);
+    ray_release(w);
+    ray_env_pop_scope();
+
+    ray_release(fortytwo);
+    ray_release(n1); ray_release(n2); ray_release(n3); ray_release(n4);
+    ray_runtime_destroy(rt);
+    PASS();
+}
+
+/* The wire carries a NUL-terminated name, so a global whose stored symbol
+ * holds a NUL byte (ray_sym_intern_stored admits such legacy names) cannot
+ * name a function: another usable global is taken instead, and with none
+ * the native is refused (#3043).  It once went out under the cut-short
+ * name and failed to decode. */
+static test_result_t test_serde_builtin_identity_nul_name(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    int64_t nul_s = ray_sym_intern_stored("max\0abc", 7);
+    int64_t nul2_s = ray_sym_intern_stored("nn\0x", 4);
+    int64_t ok_s = ray_sym_intern("nulalias", 8);
+    TEST_ASSERT_TRUE(nul_s >= 0 && nul2_s >= 0);
+    ray_t* a = ray_fn_unary("nulnat", RAY_FN_NONE, serde_ident_native);
+    ray_t* b = ray_fn_unary("nn", RAY_FN_NONE, serde_ident_native);
+    /* without a usable alias: refused, alone and nested */
+    TEST_ASSERT_EQ_I(ray_env_set(nul_s, a), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set(nul2_s, b), RAY_OK);
+    TEST_ASSERT_TRUE(serde_ident_refused_alone_and_nested(a, "nulnat"));
+    TEST_ASSERT_TRUE(serde_ident_refused_alone_and_nested(b, "nn"));
+    /* with one, bound after the NUL name: the alias */
+    TEST_ASSERT_EQ_I(ray_env_set(ok_s, a), RAY_OK);
+    ray_t* w = ray_ser(a);
+    TEST_ASSERT_TRUE(serde_ident_wire_is(w, "nulalias"));
+    ray_t* back = ray_de(w);
+    TEST_ASSERT_EQ_PTR(back, a);
+    if (back && !RAY_IS_ERR(back)) ray_release(back);
+    ray_release(w);
+    ray_release(a);
+    ray_release(b);
+    ray_runtime_destroy(rt);
+    PASS();
+}
+
+/* A registry that cannot grow stops builtin registration (reg_check
+ * aborts) instead of starting a runtime with builtins missing from it,
+ * which would serialize them under whatever global holds them (#3043).
+ * In a child: argv[0] "fail" arms the seam, "ok" is the control. */
+#if !defined(_WIN32)
+int store_child_builtin_registry_oom(int argc, char** argv) {
+#ifdef DEBUG
+    if (argc > 0 && strcmp(argv[0], "fail") == 0) {
+        (void)!freopen("/dev/null", "w", stderr);   /* reg_check's expected report */
+        ray_env_reg_fail_for_test(true);
+    }
+#endif
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    if (!rt) return 3;
+    int64_t plus_s = ray_sym_intern("+", 1);
+    int rc = ray_env_registered_builtin(plus_s) == ray_env_get(plus_s) ? 0 : 4;
+    ray_runtime_destroy(rt);
+    return rc;
+}
+#endif
+
+static test_result_t test_serde_builtin_registry_oom(void) {
+#if defined(_WIN32) || !defined(DEBUG)
+    SKIP("the registry seam and the child runner are in POSIX debug builds");
+#else
+    const char* const ok[] = { "ok", NULL };
+    const char* const fail[] = { "fail", NULL };
+    TEST_ASSERT_EQ_I(test_child_run("store/builtin_registry_oom", ok), 0);
+    int st = test_child_run("store/builtin_registry_oom", fail);
+    TEST_ASSERT_FMT(st == 128 + SIGABRT,
+                    "a failed registry left a runtime running: status %d", st);
+    PASS();
+#endif
 }
 
 /* ---- serde coverage: ERROR object roundtrip ------------------------------ */
@@ -11318,6 +11586,10 @@ const test_entry_t store_entries[] = {
     { "store/serde_container_alloc_fail", test_serde_container_alloc_fail, store_setup, store_teardown },
     { "store/serde_function_types",       test_serde_function_types,       NULL,        NULL           },
     { "store/serde_builtin_name_roundtrip", test_serde_builtin_name_roundtrip, NULL,     NULL           },
+    { "store/serde_builtin_identity",      test_serde_builtin_identity,      NULL,     NULL           },
+    { "store/serde_builtin_identity_scopes", test_serde_builtin_identity_scopes, NULL,   NULL           },
+    { "store/serde_builtin_identity_nul_name", test_serde_builtin_identity_nul_name, NULL, NULL         },
+    { "store/serde_builtin_registry_oom",  test_serde_builtin_registry_oom,  NULL,     NULL           },
     { "store/serde_error_roundtrip",      test_serde_error_roundtrip,      store_setup, store_teardown },
     { "store/serde_error_msg_held",      test_serde_error_msg_held,      store_setup, store_teardown },
     { "store/serde_error_list_own_messages", test_serde_error_list_own_messages, store_setup, store_teardown },

@@ -140,6 +140,20 @@ else ifeq ($(UNAME_S),Linux)
   RELEASE_LDFLAGS = -Wl,--gc-sections -Wl,--as-needed
   SHARED_LIB      = lib$(TARGET).so
   SHARED_LDFLAGS  = -shared -Wl,-soname,$(SHARED_LIB) -Wl,--as-needed
+  # Clang sanitizer links: UBSan's overflow check on a 128-bit multiply
+  # calls __muloti4, which lives in compiler-rt's builtins archive, but
+  # Linux clang links libgcc by default, and libgcc has no __muloti4 on
+  # some targets (aarch64).  When $(1) is clang (a wrapper such as
+  # `ccache clang` included) and the archive is installed (Debian:
+  # libclang-rt-<N>-dev), name it on the link line after everything else,
+  # so only the members still missing are taken from it and libgcc stays
+  # the runtime library.  gcc, or a clang without the archive, gets nothing.
+  san_rt_builtins = $(shell case "`$(1) --version 2>/dev/null`" in (*clang*) \
+    f=`$(1) --rtlib=compiler-rt -print-libgcc-file-name 2>/dev/null` && \
+    [ -f "$$f" ] && echo " $$f";; esac)
+  # Probed once per make run, and only when a sanitizer link expands it.
+  SAN_RT_BUILTINS = $(eval SAN_RT_BUILTINS := $$(call san_rt_builtins,$$(CC)))$(SAN_RT_BUILTINS)
+  FUZZ_RT_BUILTINS = $(eval FUZZ_RT_BUILTINS := $$(call san_rt_builtins,$$(CLANGXX)))$(FUZZ_RT_BUILTINS)
   # The remote-memory transport (src/core/rdma.c) needs the verbs headers
   # to build; without them it compiles to "never available" and every
   # connection stays on TCP or shared memory.  VERBS_INC points at an
@@ -159,7 +173,7 @@ else
   SHARED_LDFLAGS  = -dynamiclib -install_name @rpath/$(SHARED_LIB)
 endif
 
-DEBUG_LDFLAGS   = -fsanitize=address,undefined
+DEBUG_LDFLAGS   = -fsanitize=address,undefined$(SAN_RT_BUILTINS)
 
 # Extra build flavours.  Each non-debug flavour gets its OWN object suffix
 # because mixing optimized, address-sanitized, thread-sanitized, or hardened
@@ -581,7 +595,7 @@ compdb:
 FUZZ_RUNTIME ?= 60
 FUZZ_CORPUS_ROOT ?= fuzz/corpus
 FUZZ_OPTS     = -rss_limit_mb=4096 -timeout=10 -max_len=65536 -print_final_stats=1
-FUZZ_TARGETS  = parse numparse de eval csv journal parquet select_merge read_value
+FUZZ_TARGETS  = parse numparse de eval csv journal parquet select_merge read_value tz
 # Escape hatch for hosts where clang auto-selects a gcc toolchain dir that
 # lacks libstdc++ (e.g. a partially-installed newer gcc shadowing the real
 # one).  Normally empty; set on such a box, e.g.
@@ -604,7 +618,7 @@ build_fuzz/fuzz_%: fuzz/fuzz_%.c $(FUZZ_LIB_OBJ)
 	$(CLANG) -c $(FUZZ_CFLAGS) -fsanitize=fuzzer $(DEFS) $(INCLUDES) -Ifuzz \
 	  -o build_fuzz/$*.o $<
 	$(CLANGXX) -fsanitize=fuzzer,address,undefined $(FUZZ_LDEXTRA) \
-	  -o $@ build_fuzz/$*.o $(FUZZ_LIB_OBJ) $(LIBS)
+	  -o $@ build_fuzz/$*.o $(FUZZ_LIB_OBJ) $(LIBS)$(FUZZ_RT_BUILTINS)
 
 # Reuse instrumented objects across fuzz targets and linker retries.
 .SECONDARY: $(FUZZ_LIB_OBJ)
@@ -685,6 +699,13 @@ cppcheck:
 
 .PHONY: tidy cppcheck
 
+# The built-in time zone database, regenerated once a release from the newest
+# IANA archive, with tzcode's zic of the same release (see RELEASE.md):
+#   make tzdata TZDATA=tzdata2026f.tar.gz ZIC=tz2026f/zic
+tzdata:
+	@test -n "$(TZDATA)" || { echo "usage: make tzdata TZDATA=path/to/tzdataYYYYx.tar.gz ZIC=path/to/tzcodeYYYYx/zic"; exit 2; }
+	python3 scripts/gen-tzdata.py $(TZDATA) --zic "$(or $(ZIC),zic)" -o src/core/tzdata.c
+
 # Every registered builtin is listed in the reference with its summary, and
 # the generated parts of the reference pages match src/lang/sig.c.
 docs-check:
@@ -717,7 +738,7 @@ clean:
 	-rm -f cov-*.profraw default.profraw coverage.profdata
 	-rm -rf coverage_html
 
-.PHONY: check-wasm32-layout default debug release lib shared dist install-headers test test-full test-full-bin test-ndebug test-release test-large coverage compdb tsan tsan-test hardened fuzz-smoke bench-keyless-agg tidy cppcheck clean
+.PHONY: check-wasm32-layout default debug release lib shared dist install-headers test test-full test-full-bin test-ndebug test-release test-large coverage compdb tsan tsan-test hardened fuzz-smoke bench-keyless-agg tidy cppcheck tzdata clean
 
 # Header dependencies last: .d fragments only add prerequisites to the
 # object targets above, and being last they can't hijack the default goal.

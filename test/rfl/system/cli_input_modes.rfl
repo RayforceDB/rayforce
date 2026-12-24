@@ -1,0 +1,56 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; cli_input_modes.rfl — the modes `rayforce --help` describes (#3082).
+;;
+;; Non-terminal stdin without a script is a line REPL (state kept, each
+;; value printed, colon commands, errors on stdout, exit 0 at EOF); a
+;; script, from a file or `-f -`, prints only its last value; server-only
+;; mode needs -p, no script, no -i and stdin and stdout not terminals, and
+;; then never reads stdin.  The help used to say non-terminal stdio alone
+;; skipped the REPL.
+(.sys.exec "rm -rf /tmp/rfl_cim; mkdir -p /tmp/rfl_cim") -- 0
+
+;; ---- the help states the real conditions.  The text is folded to one
+;; line and each condition checked on its own, so a reflow does not matter ----
+(.sys.exec "./rayforce --help >/tmp/rfl_cim/help 2>&1 || exit 90; tr -s ' \\n' '  ' </tmp/rfl_cim/help >/tmp/rfl_cim/h1; grep -q 'skips the REPL' /tmp/rfl_cim/h1 && exit 99; for s in 'Server-only mode' 'needs all of: -p, no script, no -i' 'stdin and stdout both not a terminal' 'depends on stdin alone' 'only its last value' 'reads no more of stdin' 'one result' 'Ctrl-D) exits, even with -p' '0, or 1 after a failed script' 'keeps serving'; do grep -qF \"$s\" /tmp/rfl_cim/h1 || exit 91; done") -- 0
+
+;; ---- piped stdin: a line REPL that keeps state and runs colon commands ----
+(.sys.exec "printf '(set x 5)\\nx\\n:h sum\\n' | ./rayforce >/tmp/rfl_cim/out 2>/tmp/rfl_cim/err; [ $? -eq 0 ] || exit 99; [ \"$(sed -n 1p /tmp/rfl_cim/out)\" = 5 ] || exit 98; [ \"$(sed -n 2p /tmp/rfl_cim/out)\" = 5 ] || exit 97; [ \"$(sed -n 3p /tmp/rfl_cim/out)\" = 'sum: builtin (unary), aggregate' ] || exit 96; grep -q 'Sum of all elements' /tmp/rfl_cim/out || exit 95; [ ! -s /tmp/rfl_cim/err ]") -- 0
+
+;; an error goes to stdout, reading goes on, and EOF still exits 0
+(.sys.exec "printf '(+ 1 `a)\\n7\\n' | ./rayforce >/tmp/rfl_cim/out 2>/dev/null; [ $? -eq 0 ] || exit 99; grep -q 'Error: parse' /tmp/rfl_cim/out || exit 98; [ \"$(tail -n 1 /tmp/rfl_cim/out)\" = 7 ]") -- 0
+
+;; ---- a script prints only its last value: -f -, -f FILE, positional ----
+(.sys.exec "out=$(printf '(+ 1 2)\\n(+ 3 4)\\n' | ./rayforce -f - 2>&1) || exit 99; [ \"$out\" = 7 ]") -- 0
+(.sys.exec "printf '(+ 1 2)\\n(+ 3 4)\\n' > /tmp/rfl_cim/s.rfl; out=$(./rayforce -f /tmp/rfl_cim/s.rfl </dev/null 2>&1) || exit 99; [ \"$out\" = 7 ] || exit 98; out=$(./rayforce /tmp/rfl_cim/s.rfl </dev/null 2>&1) || exit 97; [ \"$out\" = 7 ]") -- 0
+;; -f FILE ignores the rest of piped stdin
+(.sys.exec "out=$(printf '(+ 100 1)\\n' | ./rayforce -f /tmp/rfl_cim/s.rfl 2>&1) || exit 99; [ \"$out\" = 7 ]") -- 0
+;; one result per balanced submission: two forms on one line print only 7
+(.sys.exec "out=$(printf '(+ 1 2) (+ 3 4)\\n' | ./rayforce 2>&1) || exit 99; [ \"$out\" = 7 ]") -- 0
+;; neither prints the terminal banner or its pointer to the : commands
+;; (#3096): stdout is the results alone and stderr is empty
+(.sys.exec "printf '(+ 1 2)\\n(+ 3 4)\\n' | ./rayforce >/tmp/rfl_cim/out 2>/tmp/rfl_cim/err || exit 99; [ \"$(cat /tmp/rfl_cim/out)\" = \"$(printf '3\\n7')\" ] || exit 98; [ ! -s /tmp/rfl_cim/err ]") -- 0
+(.sys.exec "./rayforce /tmp/rfl_cim/s.rfl </dev/null >/tmp/rfl_cim/out 2>/tmp/rfl_cim/err || exit 99; [ \"$(cat /tmp/rfl_cim/out)\" = 7 ] || exit 98; [ ! -s /tmp/rfl_cim/err ]") -- 0
+;; a failing script exits 1, its error on stderr
+(.sys.exec "printf '(+ 1 `a)\\n7\\n' > /tmp/rfl_cim/e.rfl; ./rayforce /tmp/rfl_cim/e.rfl </dev/null >/tmp/rfl_cim/out 2>/tmp/rfl_cim/err; [ $? -eq 1 ] || exit 99; [ ! -s /tmp/rfl_cim/out ] || exit 98; grep -q 'Error: parse' /tmp/rfl_cim/err") -- 0
+
+;; with -i the REPL follows a failed script, reads piped stdin, and the
+;; process exits 1 at EOF: the status is the script's
+(.sys.exec "out=$(printf '(+ 40 2)\\n' | ./rayforce -i /tmp/rfl_cim/e.rfl 2>/dev/null); [ $? -eq 1 ] || exit 99; [ \"$out\" = 42 ]") -- 0
+
+;; ---- -p with piped stdin and stdout to a file: server-only, stdin unread.
+;; Stdin is all written before the server starts; once the server has
+;; answered an IPC request its poll loop has run, so a REPL reading stdin
+;; would have left the marker file.  The client runs as a script (-f -), which
+;; exits after its last value; a piped REPL would keep serving its open
+;; connection after EOF.  The server is then killed by its pid
+;; and must be gone ----
+(.sys.exec "printf '(.sys.exec \"touch /tmp/rfl_cim/evaluated\")\\n(+ 40 2)\\n' > /tmp/rfl_cim/in; ./rayforce -p 127.0.0.1:0 </tmp/rfl_cim/in >/tmp/rfl_cim/sout 2>/tmp/rfl_cim/serr & p=$!; for i in $(seq 100); do grep -q 'server-only mode' /tmp/rfl_cim/serr && grep -q 'listening on' /tmp/rfl_cim/serr && break; sleep 0.1; done; port=$(sed -n 's/^listening on 127.0.0.1:\\([0-9]*\\)$/\\1/p' /tmp/rfl_cim/serr); ans=$(printf '(.ipc.send (.ipc.open \"127.0.0.1:%s\") \"(+ 1 1)\")\\n' \"$port\" | ./rayforce -f - 2>&1); kill -0 $p 2>/dev/null; alive=$?; kill $p 2>/dev/null; wait $p 2>/dev/null; kill -0 $p 2>/dev/null && exit 95; grep -q 'no terminal — running in server-only mode' /tmp/rfl_cim/serr || exit 99; [ $alive -eq 0 ] || exit 98; [ \"$ans\" = 2 ] || exit 94; [ -e /tmp/rfl_cim/evaluated ] && exit 97; grep -qx 42 /tmp/rfl_cim/sout && exit 96; true") -- 0
+
+;; the same with -i is not server-only: stdin is evaluated, the listener stays
+(.sys.exec "printf '(+ 40 2)\\n' | ./rayforce -p 127.0.0.1:0 -i >/tmp/rfl_cim/iout 2>/tmp/rfl_cim/ierr & p=$!; for i in $(seq 100); do grep -qx 42 /tmp/rfl_cim/iout && break; sleep 0.1; done; kill $p 2>/dev/null; wait $p 2>/dev/null; kill -0 $p 2>/dev/null && exit 97; grep -q 'server-only' /tmp/rfl_cim/ierr && exit 98; grep -qx 42 /tmp/rfl_cim/iout") -- 0
+
+;; -p and a script that succeeded: the script's value, then piped stdin is
+;; evaluated, and at EOF the listener keeps the process up
+(.sys.exec "printf '(+ 100 1)\\n' | ./rayforce -p 127.0.0.1:0 /tmp/rfl_cim/s.rfl >/tmp/rfl_cim/cout 2>/tmp/rfl_cim/cerr & p=$!; for i in $(seq 100); do grep -qx 101 /tmp/rfl_cim/cout && break; sleep 0.1; done; kill -0 $p 2>/dev/null; alive=$?; kill $p 2>/dev/null; wait $p 2>/dev/null; kill -0 $p 2>/dev/null && exit 97; [ $alive -eq 0 ] || exit 98; [ \"$(cat /tmp/rfl_cim/cout)\" = \"$(printf '7\\n101')\" ]") -- 0
+
+(.sys.exec "rm -rf /tmp/rfl_cim; true")

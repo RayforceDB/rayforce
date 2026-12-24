@@ -348,7 +348,14 @@ static uint64_t hash_row_keys(ray_t** key_vecs, uint32_t n_keys, int64_t row,
  * more rows than the other side has rows plus the symfile has entries
  * (measured on 2M-row columns: translating the rows beat indexing the
  * vocabulary up to about 1:1).  A repeat of the same join is then a hash
- * lookup per distinct id and no string find. */
+ * lookup per distinct id and no string find.  Where the output does not
+ * depend on the ids (join_align_sym_keys' `any_ids`), a FILE target whose
+ * index a find already built costs its lookups only, and two FILE sides
+ * of JOIN_SYM_RT_ROWS rows together at most that are both small against
+ * their targets' vocabularies (two string columns of one table with
+ * per-column symbol files) are both re-expressed as runtime ids instead:
+ * each cell's string interned, the rows' strings only, so neither symbol
+ * file is read whole. */
 #define JOIN_KEYS_ARRAYS 4
 
 static inline ray_t** join_keys_orig(ray_t** key_vecs, size_t key_slots, int side) {
@@ -380,24 +387,59 @@ static ray_t* join_sym_xlat(ray_t* src, ray_t* dst) {
     return out;
 }
 
+/* Rows of both sides at most, for them to be re-expressed as runtime ids:
+ * the runtime table keeps what is interned for the life of the process,
+ * so a join adds at most this many strings to it, and its interns cost
+ * about what JOIN_SYM_XLAT_ROW lookups each do.  The same bound as
+ * RAY_SYM_LUT_SMALL, below which a dictionary's whole vocabulary is
+ * interned into the runtime table already (ray_sym_domain_runtime_id). */
+#define JOIN_SYM_RT_ROWS RAY_SYM_LUT_SMALL
+
+/* `src`'s cells as runtime ids (W64, the runtime domain): each cell's
+ * string interned, through the domain's LUT only when one is built
+ * (ray_sym_domain_runtime_ids_rows).  The null stays 0. */
+static ray_t* join_sym_runtime(ray_t* src) {
+    int64_t n = src->len;
+    ray_t* out = ray_sym_vec_new(RAY_SYM_W64, n);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = n;
+    if (!ray_sym_domain_runtime_ids_rows(ray_sym_vec_domain(src), ray_data(src), src->attrs, n,
+                                         (int64_t*)ray_data(out))) {
+        ray_release(out);
+        return ray_error("oom", NULL);
+    }
+    return out;
+}
+
 /* What translating `side` into `target`'s domain costs, in symfile
  * entries indexed: one lookup per row (memoized per distinct id) weighs
  * JOIN_SYM_XLAT_ROW of them, and a FILE target adds its entry count for
- * the reverse index the first find over it builds.  Measured on a 6M-entry
- * compressed symfile against 2M rows of distinct ids: the index 65 ns and
- * 130 B per entry, the lookups 150 ns per row. */
+ * the reverse index the first find over it builds -- unless `any_ids`
+ * and a find has built it already.  Measured on a 6M-entry compressed
+ * symfile against 2M rows of distinct ids: the index 65 ns and 130 B per
+ * entry, the lookups 150 ns per row. */
 #define JOIN_SYM_XLAT_ROW 2
-static int64_t join_sym_xlat_cost(ray_t* side, ray_t* target) {
+static int64_t join_sym_xlat_cost(ray_t* side, ray_t* target, bool any_ids) {
     struct ray_sym_domain_s* td = ray_sym_vec_domain(target);
-    return side->len * JOIN_SYM_XLAT_ROW +
-           (td == ray_sym_runtime_domain() ? 0 : ray_sym_domain_count(td));
+    bool built = td == ray_sym_runtime_domain() || (any_ids && ray_sym_domain_find_ready(td));
+    return side->len * JOIN_SYM_XLAT_ROW + (built ? 0 : ray_sym_domain_count(td));
 }
 
 /* Aligns every cross-domain SYM key pair (see above); on return each pair
  * the hash and compare read shares one domain.  Records the tables' own
  * columns in the orig arrays first, so join_keys_drop can tell a translated
- * copy from a borrowed column.  Returns an error atom on OOM, else NULL. */
-static ray_t* join_align_sym_keys(ray_t** key_vecs, size_t key_slots, uint32_t n_keys) {
+ * copy from a borrowed column.  Returns an error atom on OOM, else NULL.
+ *
+ * `any_ids`: the caller's output does not depend on the id space the keys
+ * are hashed in (a mask or anti-join keeps left rows in their order; the
+ * chained table lists each left row's matches in right row order, whatever
+ * the ids), so the two rules that choose by what a domain holds now -- an
+ * index already built, both sides into the runtime table -- may apply.
+ * The radix path's rows come out partition by partition, by the keys'
+ * hashes: for it the side is chosen as it always was, by row and entry
+ * counts only, and its rows keep their order. */
+static ray_t* join_align_sym_keys(ray_t** key_vecs, size_t key_slots, uint32_t n_keys,
+                                  bool any_ids) {
     ray_t** l = key_vecs;
     ray_t** r = key_vecs + key_slots;
     for (uint32_t k = 0; k < n_keys; k++) {
@@ -409,8 +451,27 @@ static ray_t* join_align_sym_keys(ray_t** key_vecs, size_t key_slots, uint32_t n
         ray_t* rc = r[k];
         if (!lc || !rc || lc->type != RAY_SYM || rc->type != RAY_SYM) continue;
         if (!ray_is_vec(lc) || !ray_is_vec(rc)) continue;
-        if (ray_sym_vec_domain(lc) == ray_sym_vec_domain(rc)) continue;
-        bool xl_left = join_sym_xlat_cost(lc, rc) <= join_sym_xlat_cost(rc, lc);
+        struct ray_sym_domain_s* ld = ray_sym_vec_domain(lc);
+        struct ray_sym_domain_s* rd = ray_sym_vec_domain(rc);
+        if (ld == rd) continue;
+        int64_t cl = join_sym_xlat_cost(lc, rc, any_ids), cr = join_sym_xlat_cost(rc, lc, any_ids);
+        /* neither side runtime and few rows: both rows into the runtime
+         * table, when that is cheaper than either side into the other's
+         * domain.  A row there is one intern (a small memo of recent
+         * positions skips some repeats, not every one), weighed as a
+         * lookup: within JOIN_SYM_RT_ROWS rows the difference is small. */
+        if (any_ids && ld != ray_sym_runtime_domain() && rd != ray_sym_runtime_domain() &&
+            lc->len + rc->len <= JOIN_SYM_RT_ROWS &&
+            (lc->len + rc->len) * JOIN_SYM_XLAT_ROW < (cl < cr ? cl : cr)) {
+            ray_t* xl = join_sym_runtime(lc);
+            if (RAY_IS_ERR(xl)) return xl;
+            ray_t* xr = join_sym_runtime(rc);
+            if (RAY_IS_ERR(xr)) { ray_release(xl); return xr; }
+            l[k] = xl;
+            r[k] = xr;
+            continue;
+        }
+        bool xl_left = cl <= cr;
         ray_t* x = xl_left ? join_sym_xlat(lc, rc) : join_sym_xlat(rc, lc);
         if (RAY_IS_ERR(x)) return x;
         if (xl_left) l[k] = x; else r[k] = x;
@@ -973,6 +1034,53 @@ static inline bool bp_grow_bufs(join_radix_bp_ctx_t* c, uint32_t p,
  * PROBE/BUILD roles, not logical left/right.  Under the build-side swap the
  * physical right becomes the build side and physical left the probe side.
  * Logical left/right is restored at the consolidation remap in exec_join. */
+/* The partitions' pairs into the contiguous l_idx / r_idx (int32 widened),
+ * one task a partition at its offset in the output: the copy of a large
+ * join was a serial pass over every pair. */
+typedef struct {
+    int32_t* const* pp_l;
+    int32_t* const* pp_r;
+    const int64_t*  part_counts;
+    const int64_t*  part_off;
+    int64_t*        l_idx;
+    int64_t*        r_idx;
+    bool            swap;
+} join_consolidate_ctx_t;
+
+static void join_consolidate_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    join_consolidate_ctx_t* c = raw;
+    for (int64_t p = start; p < end; p++) {
+        int64_t cnt = c->part_counts[p];
+        if (cnt <= 0 || !c->pp_l[p] || !c->pp_r[p]) continue;
+        const int32_t* pl = c->pp_l[p];   /* PROBE side rows */
+        const int32_t* pr = c->pp_r[p];   /* BUILD side rows */
+        int64_t* lo = c->l_idx + c->part_off[p];
+        int64_t* ro = c->r_idx + c->part_off[p];
+        if (c->swap) for (int64_t j = 0; j < cnt; j++) { lo[j] = pr[j]; ro[j] = pl[j]; }
+        else         for (int64_t j = 0; j < cnt; j++) { lo[j] = pl[j]; ro[j] = pr[j]; }
+    }
+}
+
+/* l_idx[i] == i for every i < n, chunk by chunk over the pool. */
+typedef struct {
+    const int64_t* l_idx;
+    int64_t        n;
+    int64_t        chunk;
+    _Atomic(int)   differs;
+} join_identity_ctx_t;
+
+static void join_identity_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    join_identity_ctx_t* c = raw;
+    for (int64_t ch = start; ch < end; ch++) {
+        if (atomic_load_explicit(&c->differs, memory_order_relaxed)) return;
+        int64_t lo = ch * c->chunk, hi = lo + c->chunk < c->n ? lo + c->chunk : c->n;
+        for (int64_t i = lo; i < hi; i++)
+            if (c->l_idx[i] != i) { atomic_store_explicit(&c->differs, 1, memory_order_relaxed); return; }
+    }
+}
+
 static void join_radix_build_probe_fn(void* raw, uint32_t wid, int64_t task_start, int64_t task_end) {
     (void)wid; (void)task_end;
     join_radix_bp_ctx_t* c = (join_radix_bp_ctx_t*)raw;
@@ -1958,9 +2066,11 @@ static ray_t* exec_join_flat(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ra
     }
 
     /* Cross-domain SYM keys are aligned here, sequentially, BEFORE any
-     * dispatch (see join_align_sym_keys). */
+     * dispatch (see join_align_sym_keys); a right side of at most
+     * RAY_PARALLEL_THRESHOLD rows takes the chained table below. */
     {
-        ray_t* e = join_align_sym_keys(key_vecs, key_slots, n_keys);
+        ray_t* e = join_align_sym_keys(key_vecs, key_slots, n_keys,
+                                       right_rows <= RAY_PARALLEL_THRESHOLD);
         if (e) { join_keys_drop(key_vecs_hdr, key_slots); return e; }
     }
 
@@ -2228,19 +2338,48 @@ static ray_t* exec_join_flat(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ra
                 return ray_error("oom", NULL);
             }
 
-            /* Copy per-partition results into contiguous arrays (int32→int64 widen) */
+            /* Copy per-partition results into contiguous arrays (int32→int64
+             * widen), each partition at its prefix offset; over the pool
+             * when it is a large copy. */
             int64_t off = 0;
-            for (uint32_t rp2 = 0; rp2 < n_rparts; rp2++) {
-                int64_t cnt = part_counts[rp2];
-                if (cnt > 0 && pp_l[rp2] && pp_r[rp2]) {
-                    for (int64_t j = 0; j < cnt; j++) {
-                        int32_t probe_row = pp_l[rp2][j];   /* PROBE side row */
-                        int32_t build_row = pp_r[rp2][j];   /* BUILD side row */
-                        l_idx[off + j] = (int64_t)(swap ? build_row : probe_row);
-                        r_idx[off + j] = (int64_t)(swap ? probe_row : build_row);
-                    }
-                    off += cnt;
+            ray_t* poff_hdr = NULL;
+            int64_t* poff = n_rparts > 1 && ray_pool_par_dispatch_ok(pool, pair_count, 1 << 20)
+                          ? (int64_t*)scratch_alloc(&poff_hdr, (size_t)n_rparts * sizeof(int64_t)) : NULL;
+            bool cancel = false;
+            if (poff) {
+                for (uint32_t rp2 = 0; rp2 < n_rparts; rp2++) {
+                    poff[rp2] = off;
+                    if (part_counts[rp2] > 0 && pp_l[rp2] && pp_r[rp2]) off += part_counts[rp2];
                 }
+                join_consolidate_ctx_t cc = { .pp_l = pp_l, .pp_r = pp_r, .part_counts = part_counts,
+                                              .part_off = poff, .l_idx = l_idx, .r_idx = r_idx, .swap = swap };
+                ray_pool_dispatch_n(pool, join_consolidate_fn, &cc, n_rparts);
+                ray_profile_tick("join: consolidated pairs over the pool");
+                scratch_free(poff_hdr);
+                cancel = pool_cancelled(pool);   /* a skipped partition's pairs are unwritten */
+            } else {
+                /* a small copy, or no room for the offsets: one pass here */
+                join_consolidate_ctx_t cc = { .pp_l = pp_l, .pp_r = pp_r, .part_counts = part_counts,
+                                              .part_off = &off, .l_idx = l_idx, .r_idx = r_idx, .swap = swap };
+                for (uint32_t rp2 = 0; rp2 < n_rparts; rp2++) {
+                    cc.pp_l = pp_l + rp2; cc.pp_r = pp_r + rp2; cc.part_counts = part_counts + rp2;
+                    join_consolidate_fn(&cc, 0, 0, 1);
+                    if (part_counts[rp2] > 0 && pp_l[rp2] && pp_r[rp2]) off += part_counts[rp2];
+                }
+            }
+            if (cancel) {
+                scratch_free(l_idx_hdr); scratch_free(r_idx_hdr);
+                l_idx_hdr = NULL; r_idx_hdr = NULL;
+                for (uint32_t rp2 = 0; rp2 < n_rparts; rp2++) {
+                    if (pp_l_hdr[rp2]) scratch_free(pp_l_hdr[rp2]);
+                    if (pp_r_hdr[rp2]) scratch_free(pp_r_hdr[rp2]);
+                }
+                scratch_free(pp_meta_hdr);
+                scratch_free(pcounts_hdr);
+                if (matched_right_hdr) scratch_free(matched_right_hdr);
+                matched_right_hdr = NULL;
+                join_keys_drop(key_vecs_hdr, key_slots);
+                return ray_error("cancel", NULL);
             }
 
             /* FULL OUTER: append unmatched right rows */
@@ -2519,8 +2658,25 @@ join_gather:;
      * do not rewrite metadata on these shared objects below. */
     bool left_identity = join_type == 1 && pair_count == left_rows;
     if (left_identity) {
-        for (int64_t i = 0; i < pair_count; i++) {
+        /* the first rows answer a reordered join at once; past them the
+         * rest is checked over the pool */
+        int64_t head = pair_count < 65536 ? pair_count : 65536;
+        for (int64_t i = 0; i < head; i++)
             if (l_idx[i] != i) { left_identity = false; break; }
+        if (left_identity && head < pair_count) {
+            join_identity_ctx_t ic = { .l_idx = l_idx, .n = pair_count, .differs = 0 };
+            ic.chunk = (pair_count + 1023) / 1024;
+            if (ic.chunk < 65536) ic.chunk = 65536;
+            int64_t chunks = (pair_count + ic.chunk - 1) / ic.chunk;
+            if (ray_pool_par_dispatch_ok(pool, pair_count, 1 << 20)) {
+                ray_pool_dispatch_n(pool, join_identity_fn, &ic, (uint32_t)chunks);
+                ray_profile_tick("join: left identity checked over the pool");
+                /* a skipped chunk is unchecked: not shared */
+                if (pool_cancelled(pool)) ic.differs = 1;
+                else if (atomic_load_explicit(&ic.differs, memory_order_relaxed))
+                    ray_profile_tick("join: left identity differs past its first rows");
+            } else join_identity_fn(&ic, 0, 0, chunks);
+            left_identity = !atomic_load_explicit(&ic.differs, memory_order_relaxed);
         }
     }
     result = ray_table_new(left_ncols + right_ncols);
@@ -3005,7 +3161,7 @@ static ray_t* exec_antijoin_flat(ray_graph_t* g, ray_op_t* op,
 
     /* Cross-domain SYM keys aligned sequentially, BEFORE the build dispatch. */
     {
-        ray_t* e = join_align_sym_keys(key_vecs, key_slots, n_keys);
+        ray_t* e = join_align_sym_keys(key_vecs, key_slots, n_keys, true);
         if (e) { join_keys_drop(key_vecs_hdr, key_slots); return e; }
     }
 
@@ -3328,7 +3484,7 @@ static ray_t* join_mask_flat(ray_t* left_table, ray_t* right_table,
     int64_t* cand = NULL;
     int64_t n_cand = -1;
 
-    if ((err = join_align_sym_keys(key_vecs, key_slots, n_keys)) != NULL) goto out;
+    if ((err = join_align_sym_keys(key_vecs, key_slots, n_keys, true)) != NULL) goto out;
     bool keys_nullfree = join_keys_nullfree(l_key_vecs, r_key_vecs, n_keys);
     uint8_t keys_kf = join_key_flags(l_key_vecs, r_key_vecs, n_keys, keys_nullfree);
     if (keys_nullfree) ray_join_nullfree_keys++;

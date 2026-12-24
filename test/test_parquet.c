@@ -869,6 +869,33 @@ static void pq_remove_native(const char* dir, const char** columns, int n) {
     for (int i = 0; i < 5; i++) { TEST_PATHF(path, "%s/%s",dir,special[i]); unlink(path); }
     rmdir(dir);
 }
+/* .parquet.splayed under the shared layout (one `.sym`), which the tests
+ * here read and remove: no options, a types vector, or an options dict
+ * without a symfile key are given symfile 'shared; anything else (an
+ * explicit symfile, a malformed argument) goes as it is. */
+static ray_t* pq_splayed(const char* src, const char* dir, ray_t* types) {
+    ray_t* key = ray_sym(ray_sym_intern("symfile",7));
+    ray_t* shared = ray_sym(ray_sym_intern("shared",6));
+    ray_t* opts = NULL;
+    if (!types || types->type == RAY_SYM) {
+        int64_t keys[2] = {key->i64, ray_sym_intern("types",5)};
+        int n = types ? 2 : 1;
+        ray_t* values = ray_list_new(n);
+        ray_retain(shared);
+        ((ray_t**)ray_data(values))[0] = shared;
+        if (types) { ray_retain(types); ((ray_t**)ray_data(values))[1] = types; }
+        values->len = n;
+        opts = ray_dict_new(ray_vec_from_raw(RAY_SYM,keys,n),values);
+    } else if (types->type == RAY_DICT && ray_dict_keys(types)->type == RAY_SYM) {
+        ray_t* had = ray_dict_get(types,key);
+        if (had) ray_release(had);
+        else { ray_retain(types); opts = ray_dict_upsert(types,key,shared); }
+    }
+    ray_release(key); ray_release(shared);
+    ray_t* res = ray_parquet_splayed_typed(src,dir,opts ? opts : types);
+    if (opts) ray_release(opts);
+    return res;
+}
 /* The direct import picks its pass layout from memory; RAY_PQ_PASS_COLS
  * forces it, so a test covers both: NULL = the default (one pass on any
  * test machine), "1" = column by column. */
@@ -1748,7 +1775,7 @@ static test_result_t test_pq_group_native(void) {
             pq_set_layout(sym >= 2 ? "1" : NULL);
             pq_set_symmode(run >= 4 ? "grouped" : NULL);
             char dir[160]; snprintf(dir,sizeof(dir),"/tmp/rayforce-pq-groups-%d-%d-%d",(int)getpid(),cores,run);
-            ray_t* result = ray_parquet_splayed_typed(FIX "row-groups.parquet",dir,sym & 1 ? types : NULL);
+            ray_t* result = pq_splayed(FIX "row-groups.parquet",dir,sym & 1 ? types : NULL);
             pq_set_layout(NULL); pq_set_symmode(NULL);
             TEST_ASSERT_FALSE(RAY_IS_ERR(result)); TEST_ASSERT_EQ_I(result->i64,44009); ray_release(result);
             char domain[200]; snprintf(domain,sizeof(domain),"%s/.sym",dir);
@@ -1780,7 +1807,7 @@ static test_result_t test_pq_group_native(void) {
     for (int grouped = 0; grouped < 2; grouped++) {
         char dir[160]; snprintf(dir,sizeof(dir),"/tmp/rayforce-pq-unix-%d-%d",(int)getpid(),grouped);
         pq_set_symmode(grouped ? "grouped" : NULL);
-        ray_t* result = ray_parquet_splayed_typed(FIX "unix.parquet",dir,types);
+        ray_t* result = pq_splayed(FIX "unix.parquet",dir,types);
         pq_set_symmode(NULL);
         TEST_ASSERT_FALSE(RAY_IS_ERR(result)); ray_release(result);
         char domain[200]; snprintf(domain,sizeof(domain),"%s/.sym",dir);
@@ -1814,7 +1841,7 @@ static test_result_t test_pq_native_dictionary(void) {
         char dir[160]; snprintf(dir,sizeof(dir),"/tmp/rayforce-pq-dict-%d-%d",(int)getpid(),run);
         pq_set_layout(run & 4 ? "1" : NULL);
         pq_set_symmode(run & 8 ? "grouped" : NULL);
-        ray_t* result = ray_parquet_splayed_typed(files[run & 1],dir,types);
+        ray_t* result = pq_splayed(files[run & 1],dir,types);
         pq_set_layout(NULL); pq_set_symmode(NULL);
         TEST_ASSERT_FALSE(RAY_IS_ERR(result)); TEST_ASSERT_EQ_I(result->i64,18); ray_release(result);
         char sym[200]; snprintf(sym,sizeof(sym),"%s/.sym",dir);
@@ -1856,12 +1883,12 @@ static test_result_t test_pq_writebehind_failed(void) {
     TEST_ASSERT_EQ_I(pq_pool(1), RAY_OK);
     pq_set_layout("1");
     ray_file_writeback_test_fail(true);
-    ray_t* failed = ray_parquet_splayed_typed(FIX "flat-0-v1.parquet",dir,types);
+    ray_t* failed = pq_splayed(FIX "flat-0-v1.parquet",dir,types);
     ray_file_writeback_test_fail(false);
     struct stat st;
     bool published = stat(dir,&st) == 0, staged = stat(partial,&st) == 0;
     (void)ray_test_rm_rf(partial);
-    ray_t* result = ray_parquet_splayed_typed(FIX "flat-0-v1.parquet",dir,types);
+    ray_t* result = pq_splayed(FIX "flat-0-v1.parquet",dir,types);
     pq_set_layout(NULL);
     bool ok = result && !RAY_IS_ERR(result) && result->i64 == 18;
     bool err = failed && RAY_IS_ERR(failed);
@@ -1919,7 +1946,7 @@ static ray_t* pq_afail_run(int shape, const char* dir, ray_t* types, ray_t* opts
     else if (shape == 3) { got = ray_parquet_read(FIX "flat-1-v2.parquet",opts); *rows = 14; }
     else {
         pq_set_symmode("grouped");
-        got = ray_parquet_splayed_typed(FIX "flat-1-v2.parquet",dir,types);
+        got = ray_parquet_splayed_typed(FIX "flat-1-v2.parquet",dir,types);   /* per-column symbol files */
         pq_set_symmode(NULL);
         return got;
     }
@@ -2041,7 +2068,7 @@ static test_result_t test_pq_native_edges(void) {
     for (int grouped = 0; grouped < 2; grouped++) {
         snprintf(dir,sizeof(dir),"/tmp/rayforce-pq-rle-%d-%d",(int)getpid(),grouped);
         pq_set_symmode(grouped ? "grouped" : NULL);
-        t = ray_parquet_splayed_typed(FIX "rle-runs.parquet",dir,types);
+        t = pq_splayed(FIX "rle-runs.parquet",dir,types);
         pq_set_symmode(NULL);
         TEST_ASSERT_FALSE(RAY_IS_ERR(t)); ray_release(t);
         snprintf(sym,sizeof(sym),"%s/.sym",dir);
@@ -2059,7 +2086,7 @@ static test_result_t test_pq_native_edges(void) {
     types = ray_vec_from_raw(RAY_SYM,empty_ids,7);
     snprintf(dir,sizeof(dir),"/tmp/rayforce-pq-empty-native-%d",(int)getpid());
     pq_set_symmode("grouped");   /* no row group: the grouped import's empty pass */
-    t = ray_parquet_splayed_typed(FIX "empty.parquet",dir,types);
+    t = pq_splayed(FIX "empty.parquet",dir,types);
     pq_set_symmode(NULL);
     TEST_ASSERT_FALSE(RAY_IS_ERR(t)); TEST_ASSERT_EQ_I(t->i64,0); ray_release(t);
     snprintf(sym,sizeof(sym),"%s/.sym",dir);
@@ -2070,7 +2097,7 @@ static test_result_t test_pq_native_edges(void) {
     char partial[200];
     for (int grouped = 0; grouped < 2; grouped++) {
         pq_set_symmode(grouped ? "grouped" : NULL);
-        t = ray_parquet_splayed_typed(FIX "projection.parquet",dir,types);
+        t = pq_splayed(FIX "projection.parquet",dir,types);
         pq_set_symmode(NULL);
         TEST_ASSERT_TRUE(RAY_IS_ERR(t)); ray_release(t); TEST_ASSERT_TRUE(access(dir,F_OK) != 0);
         snprintf(partial,sizeof(partial),"%s.parquet-partial",dir);
@@ -2175,7 +2202,7 @@ static test_result_t test_pq_splayed_inline_indexes(void) {
         TEST_ASSERT_EQ_I(pq_pool(cores), RAY_OK);
         char dir[160]; snprintf(dir,sizeof(dir),"/tmp/rayforce-pq-zones-%d-%d",(int)getpid(),run);
         pq_set_layout(run >= 2 ? "1" : NULL);
-        ray_t* result = ray_parquet_splayed_typed(FIX "zones.parquet",dir,NULL);
+        ray_t* result = pq_splayed(FIX "zones.parquet",dir,NULL);
         pq_set_layout(NULL);
         TEST_ASSERT_FALSE(RAY_IS_ERR(result)); TEST_ASSERT_EQ_I(result->i64,200000); ray_release(result);
         ray_t* table = ray_read_splayed(dir,NULL);
@@ -2274,7 +2301,7 @@ static test_result_t test_pq_chunk_flush_error(void) {
     void (*prev)(int) = signal(SIGXFSZ,SIG_IGN);
     pq_set_layout(NULL);
     TEST_ASSERT_EQ_I(setrlimit(RLIMIT_FSIZE,&lim),0);
-    ray_t* result = ray_parquet_splayed_typed(FIX "row-groups.parquet",dir,types);
+    ray_t* result = pq_splayed(FIX "row-groups.parquet",dir,types);
     setrlimit(RLIMIT_FSIZE,&old);
     signal(SIGXFSZ,prev);
     ray_release(types);
@@ -2450,7 +2477,7 @@ static ray_t* pq_sym_order_import_opt(int kind, const char* src, const char* des
     vals->len = n;
     ray_t* opts = ray_dict_new(ray_vec_from_raw(RAY_SYM,keys,n),vals);
     pq_rm_rf(dest);
-    ray_t* r = kind < 2 ? ray_parquet_parted_typed(src,dest,"t",opts) : ray_parquet_splayed_typed(src,dest,opts);
+    ray_t* r = kind < 2 ? ray_parquet_parted_typed(src,dest,"t",opts) : pq_splayed(src,dest,opts);
     ray_release(opts);
     snprintf(msg,cap,"%s",r && RAY_IS_ERR(r) ? ray_error_msg() : "");
     return r;
@@ -2621,7 +2648,7 @@ static ray_t* pq_traced_import(const char* src, const char* dir, ray_t* types, c
     bool redirected = saved >= 0 && fd >= 0 && dup2(fd, 2) >= 0;
     if (fd >= 0) close(fd);
     pq_set_env("RAY_CSV_TRACE", "1");
-    ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+    ray_t* res = pq_splayed(src, dir, types);
     pq_set_env("RAY_CSV_TRACE", NULL);
     fflush(stderr);
     if (redirected) dup2(saved, 2);
@@ -2696,7 +2723,7 @@ static test_result_t test_pq_sym_grouped(void) {
     TEST_ASSERT_TRUE(trace != NULL);
     snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-sg-direct-%d", (int)getpid());
     pq_set_symmode("direct");
-    ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+    ray_t* res = pq_splayed(src, dir, types);
     pq_set_symmode(NULL);
     TEST_ASSERT_FALSE(RAY_IS_ERR(res)); ray_release(res);
     TEST_ASSERT_TRUE(pq_synth_check(dir, rows, pq_synth_mixed));
@@ -2769,7 +2796,7 @@ static test_result_t test_pq_sym_grouped_collisions(void) {
     const char* names[] = {"x","s","t"};
     const char* orders[] = {"rows","shards","freq","rowsflat"};
     snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-coll-%d", (int)getpid());
-    ray_t* res = ray_parquet_splayed_typed(mix, dir, types);   /* direct */
+    ray_t* res = pq_splayed(mix, dir, types);   /* direct */
     TEST_ASSERT_FALSE(RAY_IS_ERR(res)); ray_release(res);
     int64_t words = pq_sym_count(dir);
     pq_remove_native(dir, names, 3);
@@ -2851,7 +2878,7 @@ static test_result_t test_pq_sym_grouped_layout(void) {
     int64_t tids[] = {ray_sym_intern("I32",3), ray_sym_intern("SYM",3), ray_sym_intern("SYM",3)};
     ray_t* types = ray_vec_from_raw(RAY_SYM, tids, 3);
     const char* names[] = {"x","s","t"};
-    ray_t* res = ray_parquet_splayed_typed(src, dir, types);   /* direct */
+    ray_t* res = pq_splayed(src, dir, types);   /* direct */
     TEST_ASSERT_FALSE(RAY_IS_ERR(res)); ray_release(res);
     int64_t words = pq_sym_count(dir);
     pq_remove_native(dir, names, 3);
@@ -3081,7 +3108,7 @@ static test_result_t test_pq_sym_grouped_failures(void) {
         pq_set_symmode("grouped");
         pq_set_env("RAY_PQ_SYM_INJECT", steps[i]);
         pq_set_env("RAY_PQ_SYM_WINDOW", "4096");   /* a window a row group: "reload" fails one */
-        ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+        ray_t* res = pq_splayed(src, dir, types);
         pq_set_env("RAY_PQ_SYM_INJECT", NULL); pq_set_env("RAY_PQ_SYM_WINDOW", NULL); pq_set_symmode(NULL);
         bool failed = res && RAY_IS_ERR(res);
         bool cancel = failed && !strcmp(ray_err_code(res), "cancel");
@@ -3102,7 +3129,7 @@ static test_result_t test_pq_sym_grouped_failures(void) {
         void (*prev)(int) = signal(SIGXFSZ, SIG_IGN);
         pq_set_symmode(grouped ? "grouped" : "direct");
         TEST_ASSERT_EQ_I(setrlimit(RLIMIT_FSIZE, &lim), 0);
-        ray_t* res = ray_parquet_splayed_typed(big, dir, types);
+        ray_t* res = pq_splayed(big, dir, types);
         setrlimit(RLIMIT_FSIZE, &old);
         signal(SIGXFSZ, prev);
         pq_set_symmode(NULL);
@@ -3169,7 +3196,7 @@ static test_result_t test_pq_cancel_dispatch(void) {
                     pq_set_symmode(grouped ? "grouped" : "direct");
                     uint64_t skips = ray_pool_skips(ray_pool_get());
                     ray_pool_test_cancel_at(k, mode == 1);
-                    ray_t* res = ray_parquet_splayed_typed(src[f], dir, f == 2 ? ropts : types);
+                    ray_t* res = pq_splayed(src[f], dir, f == 2 ? ropts : types);
                     ray_pool_test_cancel_at(0, false);
                     ray_clear_interrupt();
                     pq_set_symmode(NULL);
@@ -3301,7 +3328,7 @@ static test_result_t test_pq_chunked_cancel(void) {
     for (int i = 0; i < 3; i++) {
         pq_set_env("RAY_PQ_PASS_COLS", "1");   /* x's pass holds no other task to cancel */
         pq_set_env("RAY_PQ_SYM_INJECT", steps[i]);
-        ray_t* res = ray_parquet_splayed_typed(src, dir, opts);
+        ray_t* res = pq_splayed(src, dir, opts);
         pq_set_env("RAY_PQ_SYM_INJECT", NULL); pq_set_env("RAY_PQ_PASS_COLS", NULL);
         bool failed = res && RAY_IS_ERR(res);
         char code[32] = "";
@@ -3416,7 +3443,7 @@ static test_result_t test_pq_dict_page_size(void) {
         if (RAY_IS_ERR(t)) ray_error_free(t); else ray_release(t);
         for (int grouped = 0; grouped < 2; grouped++) {
             pq_set_symmode(grouped ? "grouped" : "direct");
-            t = ray_parquet_splayed_typed(src, dir, types);
+            t = pq_splayed(src, dir, types);
             pq_set_symmode(NULL);
             TEST_ASSERT_TRUE(t != NULL);
             TEST_ASSERT_TRUE(RAY_IS_ERR(t) != honest);
@@ -3443,7 +3470,7 @@ static test_result_t test_pq_import_no_growth(void) {
         for (int i = 0; i < 8; i++) {
             char dir[160]; snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-growth-%d-%d-%d", (int)getpid(), grouped, i);
             pq_set_symmode(grouped ? "grouped" : "direct");
-            ray_t* res = ray_parquet_splayed_typed(FIX "row-groups.parquet", dir, types);
+            ray_t* res = pq_splayed(FIX "row-groups.parquet", dir, types);
             pq_set_symmode(NULL);
             TEST_ASSERT_FALSE(RAY_IS_ERR(res)); ray_release(res);
             pq_remove_native(dir, names, 3);
@@ -3569,7 +3596,7 @@ static test_result_t test_pq_sym_grouped_edges(void) {
         snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-edge-%d", (int)getpid());
         TEST_ASSERT_EQ_I(pq_pool(4), RAY_OK);
         pq_set_symmode("direct");
-        ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+        ray_t* res = pq_splayed(src, dir, types);
         pq_set_symmode(NULL);
         if (!res || RAY_IS_ERR(res)) {
             fprintf(stderr, "  [%s direct] import failed: %s\n", S->name, res ? ray_err_code(res) : "null");
@@ -3604,7 +3631,7 @@ static test_result_t test_pq_sym_grouped_edges(void) {
                 pq_set_env("RAY_PQ_SYM_HASH_BITS", bits);
                 pq_set_env("RAY_PQ_SYM_ARENA", e_arena);
                 pq_set_env("RAY_PQ_SYM_GROUPS", e_groups);
-                res = ray_parquet_splayed_typed(src, out, types);
+                res = pq_splayed(src, out, types);
                 pq_sym_env_clear();
                 if (!res || RAY_IS_ERR(res)) {
                     fprintf(stderr, "  [%s] import failed: %s\n", what, res ? ray_err_code(res) : "null");
@@ -3728,7 +3755,7 @@ static test_result_t test_pq_sym_grouped_fail_leaks(void) {
             pq_set_env("RAY_PQ_SYM_WINDOW", "4096");
             pq_set_env("RAY_PQ_SYM_HASH_BITS", "6");
             pq_set_env("RAY_PQ_SYM_INJECT", steps[i]);
-            ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+            ray_t* res = pq_splayed(src, dir, types);
             pq_sym_env_clear();
             bool failed = res && RAY_IS_ERR(res);
             if (res) { if (failed) ray_error_free(res); else ray_release(res); }
@@ -3769,7 +3796,7 @@ static test_result_t test_pq_sym_grouped_cancel_code(void) {
     for (int grouped = 0; grouped < 2; grouped++) {
         pq_set_symmode(grouped ? "grouped" : "direct");
         ray_request_interrupt();
-        ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+        ray_t* res = pq_splayed(src, dir, types);
         ray_clear_interrupt();
         pq_set_symmode(NULL);
         snprintf(codes[grouped], sizeof(codes[grouped]), "%s", res && RAY_IS_ERR(res) ? ray_err_code(res) : "ok");
@@ -3813,7 +3840,7 @@ static test_result_t test_pq_sym_grouped_collision_determinism(void) {
             pq_set_env("RAY_PQ_SYM_ORDER", v == 2 ? "shards" : "rows");
             pq_set_env("RAY_PQ_SYM_WINDOW", v == 1 ? "1" : NULL);
             pq_set_env("RAY_PQ_SYM_HASH_BITS", "0");
-            ray_t* res = ray_parquet_splayed_typed(src, dir[d], types);
+            ray_t* res = pq_splayed(src, dir[d], types);
             pq_sym_env_clear();
             TEST_ASSERT_FALSE(!res || RAY_IS_ERR(res)); ray_release(res);
             TEST_ASSERT_TRUE(pq_synth_check(dir[d], 3000, pq_synth_mixed));
@@ -4561,7 +4588,7 @@ static test_result_t test_pq_hybrid_end_import(void) {
                 snprintf(name, sizeof(name), files[f], shapes[k]);
                 snprintf(path, sizeof(path), FIX "hybrid/%s", name);
                 pq_set_symmode(grouped ? "grouped" : "direct");
-                ray_t* res = ray_parquet_splayed_typed(path, dir, types);
+                ray_t* res = pq_splayed(path, dir, types);
                 pq_set_symmode(NULL);
                 bool failed = !res || RAY_IS_ERR(res);
                 if (failed != (k != 0)) {
@@ -4623,7 +4650,7 @@ static bool pq_unstage_failed(ray_t* res, const char* code, const char* names) {
 }
 static ray_t* pq_unstage_import(int k, const char* src, const char* dir, ray_t* types) {
     pq_set_symmode(k == 1 ? "grouped" : k == 0 ? "direct" : NULL);
-    ray_t* res = k < 2 ? ray_parquet_splayed_typed(src, dir, types)
+    ray_t* res = k < 2 ? pq_splayed(src, dir, types)
                        : ray_parquet_parted_typed(src, dir, "t", types);
     pq_set_symmode(NULL);
     return res;
@@ -4738,7 +4765,7 @@ static test_result_t test_pq_sym_grouped_empty(void) {
         for (int k = 0; k < 4; k++) {
             pq_set_symmode("grouped");
             pq_set_env("RAY_PQ_SYM_INJECT", steps[i]);
-            ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+            ray_t* res = pq_splayed(src, dir, types);
             pq_sym_env_clear();
             bool failed = !res || RAY_IS_ERR(res);
             bool published = access(dir, F_OK) == 0;
@@ -4815,7 +4842,7 @@ static test_result_t test_pq_symgrp_mixed_columns(void) {
     /* the direct import: the vocabulary's size and the null flags */
     TEST_ASSERT_EQ_I(pq_pool(1), RAY_OK);
     pq_set_symmode("direct");
-    ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+    ray_t* res = pq_splayed(src, dir, types);
     pq_sym_env_clear();
     TEST_ASSERT_FALSE(!res || RAY_IS_ERR(res)); ray_release(res);
     int dn[N] = {0}, gn[N] = {0};
@@ -4828,7 +4855,7 @@ static test_result_t test_pq_symgrp_mixed_columns(void) {
         for (int cores = 1; cores <= 4; cores += 3) {
             TEST_ASSERT_EQ_I(pq_pool(cores), RAY_OK);
             pq_set_symmode("direct");
-            res = ray_parquet_splayed_typed(src, cores == 1 ? ref : dir, types);
+            res = pq_splayed(src, cores == 1 ? ref : dir, types);
             pq_sym_env_clear();
             TEST_ASSERT_FALSE(!res || RAY_IS_ERR(res)); ray_release(res);
         }
@@ -4971,7 +4998,7 @@ static test_result_t test_pq_symgrp_mixed_columns(void) {
             pq_set_env("RAY_PQ_SYM_RAM", mixram[nmix - 1]);
             pq_set_env("RAY_PQ_SYM_WINDOW", "1");
             pq_set_env("RAY_PQ_SYM_INJECT", steps[i]);
-            res = ray_parquet_splayed_typed(src, dir, types);
+            res = pq_splayed(src, dir, types);
             pq_sym_env_clear();
             bool failed = !res || RAY_IS_ERR(res);
             bool cancel = failed && res && !strcmp(ray_err_code(res), "cancel");
@@ -5488,7 +5515,7 @@ int pq_child_sk_huge_raw(int argc, char** argv) {
     ray_t* types = ray_vec_from_raw(RAY_SYM, tids, 4);
     int run = atoi(argv[2]);
     if (run) pq_set_symmode("direct"); else pq_set_env("RAY_PQ_SYM_RAM", "1073741824");
-    ray_t* res = ray_parquet_splayed_typed(argv[0], argv[1], types);
+    ray_t* res = pq_splayed(argv[0], argv[1], types);
     bool ok = res && !RAY_IS_ERR(res);
     const char* msg = ray_error_msg();
     fprintf(stderr, "  sk huge raw (%s, child): %s%s%s\n", run ? "direct" : "auto, 1 GB", ok ? "imported" : "failed: ",
@@ -5795,7 +5822,7 @@ static test_result_t test_pq_sk4_grouped_message(void) {
         TEST_ASSERT_EQ_I(pq_pool(cores), RAY_OK);
         if (run < 3) pq_set_symmode(run ? "grouped" : "direct");
         ray_error_clear();
-        ray_t* res = run < 3 ? ray_parquet_splayed_typed(src, dir, types) : ray_parquet_parted_typed(src, dir, "t", types);
+        ray_t* res = run < 3 ? pq_splayed(src, dir, types) : ray_parquet_parted_typed(src, dir, "t", types);
         pq_sym_env_clear();
         bool failed = !res || RAY_IS_ERR(res);
         const char* msg = ray_error_msg();
@@ -5937,6 +5964,14 @@ static int64_t pq_symfile_count(const char* path) {
     if (f && fread(head, 1, 12, f) == 12) memcpy(&count, head + 4, 8);
     if (f) fclose(f);
     return count;
+}
+/* A symbol file written uncompressed ("STRL"), not FSST-coded ("STRZ"). */
+static bool pq_symfile_plain(const char* path) {
+    FILE* f = fopen(path, "rb");
+    char head[4];
+    bool plain = f && fread(head, 1, 4, f) == 4 && !memcmp(head, "STRL", 4);
+    if (f) fclose(f);
+    return plain;
 }
 /* An import under symfile 'column: its column symbol files too. */
 static void pq_remove_symcol(const char* dir, const char** columns, int n) {
@@ -6096,12 +6131,13 @@ static test_result_t test_pq_sym_prefix_bounds(void) {
  * s's: the shared file holds the common strings once, the column files once
  * each); in every way the import runs: direct in one pass and column by
  * column, grouped (a grouped import over each column's own dictionary), on
- * one worker and four, generation 2 too, and (debug builds) mixed: s direct
- * from its seeded dictionaries, t grouped.  'shared is the default's
- * layout; any other value is refused, and so is 'column for .parquet.parted.
- * Every symbol file's hash sidecar (written for files this small under
- * RAY_SYM_INDEX_MIN 0) holds the hashes of the file's records, whichever
- * writer took them: the import as it wrote the records, or the coder. */
+ * one worker and four, generation 2 too (the symbol files uncompressed,
+ * readable as the import wrote them), (debug builds) mixed: s direct from
+ * its seeded dictionaries, t grouped, and with no symfile option: 'column is
+ * the default.  'shared writes the one `.sym`; any other value is refused,
+ * and so is 'column for .parquet.parted.  Every symbol file's hash sidecar
+ * (written for files this small under RAY_SYM_INDEX_MIN 0) holds the hashes
+ * of the file's records the import wrote. */
 static test_result_t pq_symfile_column_run(void) {
     pq_sym_env_clear();
     setenv("RAY_SYM_INDEX_MIN", "0", 1);
@@ -6121,7 +6157,7 @@ static test_result_t pq_symfile_column_run(void) {
         int64_t rows = 20000;
         TEST_ASSERT_TRUE(pq_synth(src, rows, data ? 4 : 9, fn));
         TEST_ASSERT_EQ_I(pq_pool(1), RAY_OK);
-        ray_t* res = ray_parquet_splayed_typed(src, ref, types);   /* the shared layout */
+        ray_t* res = pq_splayed(src, ref, types);   /* the shared layout */
         TEST_ASSERT_FALSE(!res || RAY_IS_ERR(res)); ray_release(res);
         int64_t want_s = pq_col_distinct(ref, 1), want_t = pq_col_distinct(ref, 2);
         int64_t words = pq_sym_count(ref);
@@ -6144,9 +6180,10 @@ static test_result_t pq_symfile_column_run(void) {
             ray_sys_free(trace);
         }
 #endif
-        for (int run = 0; run < 6; run++) {
+        for (int run = 0; run < 7; run++) {
             /* 0 one pass, 1 column by column, 2 grouped, 3 grouped on four
-             * workers, 4 generation 2, 5 mixed (debug builds, data 1) */
+             * workers, 4 generation 2, 5 mixed (debug builds, data 1), 6 no
+             * symfile option */
             if (run == 5 && !ramv[0]) continue;
             TEST_ASSERT_EQ_I(pq_pool(run == 3 ? 4 : 1), RAY_OK);
             if (run == 1) pq_set_layout("1");
@@ -6156,7 +6193,8 @@ static test_result_t pq_symfile_column_run(void) {
             size_t cap = (size_t)1 << 16;
             char* trace = (char*)ray_sys_alloc(cap);
             TEST_ASSERT_TRUE(trace != NULL);
-            res = pq_traced_import(src, dir, opts, trace, cap);
+            res = run == 6 ? ray_parquet_splayed_typed(src, dir, types)
+                           : pq_traced_import(src, dir, opts, trace, cap);
             pq_sym_env_clear();
             ray_release(opts);
             if (!res || RAY_IS_ERR(res)) {
@@ -6190,6 +6228,7 @@ static test_result_t pq_symfile_column_run(void) {
             for (int c = 1; c < 3; c++) {
                 snprintf(path, sizeof(path), "%s/.%s.sym", dir, names[c]);
                 if (!pq_ixh_is_images(path)) { fprintf(stderr, "  %d/%d: %s: sidecar hashes differ\n", data, run, names[c]); bad++; }
+                if (!pq_symfile_plain(path)) { fprintf(stderr, "  %d/%d: %s: not a plain symbol file\n", data, run, names[c]); bad++; }
             }
             if (!pq_synth_check(dir, rows, fn)) { fprintf(stderr, "  %d/%d: rows differ\n", data, run); bad++; }
             /* the two columns over two domains, each its own file */
@@ -6202,16 +6241,25 @@ static test_result_t pq_symfile_column_run(void) {
                 if (!pa || !pb || !strstr(pa, "/.s.sym") || !strstr(pb, "/.t.sym")) bad++;
                 ray_release(t);
             } else { if (t) ray_error_free(t); bad++; }
+            /* data 1: every chunk of s a dictionary, so its own file is the
+             * same on one worker and on four (runs 2 and 3) */
+            char kept[200]; snprintf(kept, sizeof(kept), "%s-s.sym", dir);
+            snprintf(path, sizeof(path), "%s/.s.sym", dir);
+            if (data && run == 2 && rename(path, kept) != 0) bad++;
+            if (data && run == 3) {
+                if (!pq_same_file(path, kept)) { fprintf(stderr, "  %d/%d: s's file differs on four workers\n", data, run); bad++; }
+                unlink(kept);
+            }
             pq_remove_symcol(dir, names, 3);
         }
         pq_remove_native(ref, names, 3);
         unlink(src);
     }
     pq_synth_t = NULL; pq_synth_dict = 0;
-    /* 'shared: the default's single file */
+    /* 'shared: the single file */
     TEST_ASSERT_TRUE(pq_synth(src, 2000, 2, pq_synth_mixed));
     ray_t* opts = pq_symcol_opts(types, "shared", false);
-    ray_t* res = ray_parquet_splayed_typed(src, dir, opts);
+    ray_t* res = pq_splayed(src, dir, opts);
     ray_release(opts);
     TEST_ASSERT_FALSE(!res || RAY_IS_ERR(res)); ray_release(res);
     snprintf(path, sizeof(path), "%s/.sym", dir);
@@ -6224,7 +6272,7 @@ static test_result_t pq_symfile_column_run(void) {
     pq_remove_native(dir, names, 3);
     /* any other value, and 'column for a parted import */
     opts = pq_symcol_opts(types, "bogus", false);
-    res = ray_parquet_splayed_typed(src, dir, opts);
+    res = pq_splayed(src, dir, opts);
     ray_release(opts);
     TEST_ASSERT_TRUE(res && RAY_IS_ERR(res));
     TEST_ASSERT_STR_EQ(ray_err_code(res), "domain");
@@ -6384,7 +6432,7 @@ static test_result_t test_pq_stage_early_sym_count(void) {
         pq_set_layout("1");
         pq_set_symmode("direct");
         pq_set_env("RAY_PQ_STAGE", stage[k]);
-        ray_t* res = ray_parquet_splayed_typed(src, dir, opts);
+        ray_t* res = pq_splayed(src, dir, opts);
         pq_sym_env_clear();
         if (!res || RAY_IS_ERR(res)) {
             fprintf(stderr, "  %s: import failed: %s\n", stage[k], res ? ray_err_code(res) : "null");
@@ -7812,7 +7860,7 @@ static test_result_t test_pq_delta_symbol_import(void) {
         snprintf(dir, sizeof(dir), "/tmp/rayforce-pq-dsym-%d-%zu", (int)getpid(), i);
         snprintf(domain, sizeof(domain), "%s/.sym", dir);
         pq_set_symmode(runs[i].mode);
-        ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+        ray_t* res = pq_splayed(src, dir, types);
         pq_set_symmode(NULL);
         TEST_ASSERT_FALSE(RAY_IS_ERR(res));
         TEST_ASSERT_EQ_I(res->i64, runs[i].rows);
@@ -7891,7 +7939,7 @@ static bool pq_dba_import_refused(const char* src, const char* mode, const char*
     int64_t sym = ray_sym_intern("SYM",3);
     ray_t* types = ray_vec_from_raw(RAY_SYM,&sym,1);
     pq_set_symmode(mode);
-    ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+    ray_t* res = pq_splayed(src, dir, types);
     pq_set_symmode(NULL);
     bool ok = res && RAY_IS_ERR(res) &&
               ray_err_code(res) && !strcmp(ray_err_code(res), "parquet") &&
@@ -7958,7 +8006,7 @@ static test_result_t test_pq_delta_symbol_repeat(void) {
     int64_t sym = ray_sym_intern("SYM",3);
     ray_t* types = ray_vec_from_raw(RAY_SYM,&sym,1);
     ray_heap_set_anon_watermark(64 << 20);
-    ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+    ray_t* res = pq_splayed(src, dir, types);
     ray_heap_set_anon_watermark(0);
     bool loaded = res && !RAY_IS_ERR(res);
     if (!loaded && res && RAY_IS_ERR(res))
@@ -8003,7 +8051,7 @@ static test_result_t test_pq_delta_arena_bound(void) {
     int64_t sym = ray_sym_intern("SYM",3);
     ray_t* types = ray_vec_from_raw(RAY_SYM,&sym,1);
     ray_heap_set_anon_watermark(64 << 20);
-    ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+    ray_t* res = pq_splayed(src, dir, types);
     ray_heap_set_anon_watermark(0);
     bool refused = res && RAY_IS_ERR(res) &&
                    ray_err_code(res) && !strcmp(ray_err_code(res), "parquet") &&
@@ -8035,7 +8083,7 @@ static test_result_t test_pq_delta_arena_floor(void) {
     ray_t* types = ray_vec_from_raw(RAY_SYM,&sym,1);
     TEST_ASSERT_TRUE(pq_dba_synth(src, 512, 65540, false));
     ray_heap_set_anon_watermark(15);
-    ray_t* res = ray_parquet_splayed_typed(src, dir, types);
+    ray_t* res = pq_splayed(src, dir, types);
     ray_heap_set_anon_watermark(0);
     bool refused = res && RAY_IS_ERR(res) &&
                    ray_err_code(res) && !strcmp(ray_err_code(res), "parquet") &&
@@ -8049,7 +8097,7 @@ static test_result_t test_pq_delta_arena_floor(void) {
     TEST_ASSERT_FALSE(left);
     TEST_ASSERT_TRUE(pq_dba_synth(small, 8, 65540, false));
     ray_heap_set_anon_watermark(15);
-    res = ray_parquet_splayed_typed(small, dir, types);
+    res = pq_splayed(small, dir, types);
     ray_heap_set_anon_watermark(0);
     bool loaded = res && !RAY_IS_ERR(res);
     if (!loaded && res && RAY_IS_ERR(res))
@@ -8513,7 +8561,7 @@ static test_result_t test_pq_delta_symbol_mixed(void) {
     int64_t types2[2] = {sym, sym};
     ray_t* types = ray_vec_from_raw(RAY_SYM, types2, 2);
     pq_set_symmode(NULL);
-    ray_t* res = ray_parquet_splayed_typed(path, dir, types);
+    ray_t* res = pq_splayed(path, dir, types);
     pq_set_symmode(NULL);
     if (res && RAY_IS_ERR(res))
         fprintf(stderr, "  delta mixed import: %s / %s\n",

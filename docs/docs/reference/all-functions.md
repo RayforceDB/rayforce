@@ -200,6 +200,8 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.ipc.post` | Send a message asynchronously (fire-and-forget); return the null object |
 | `.mc.pub` | Publish a payload to every subscriber of a topic as an async `(upd topic seq payload)`; returns the sequence number, or `0` when the topic has no subscribers |
 | `.os.setenv` | Set environment variable |
+| `.time.tz.local` | A UTC timestamp on a time zone's wall clock, as a timestamp |
+| `.time.tz.offset` | A time zone's offset from UTC at a timestamp, as a timespan |
 | `/` | Float division (always returns f64) |
 | `<` | Less than |
 | `<=` | Less than or equal |
@@ -312,7 +314,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.graph.random-walk` | Uniform random walk from a seed node |
 | `.graph.shortest-path` | BFS shortest path between two nodes |
 | `.graph.topsort` | Topological sort (Kahn) |
-| `.graph.var-expand` | BFS variable-depth expansion with optional path tracking |
+| `.graph.var-expand` | BFS variable-depth expansion; one (start, end, depth) row per node reached |
 | `.idx.info` | Dict describing the attached index, or a table column's format |
 | `.ipc.arrived` | When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known |
 | `.ipc.auto_journal_eval` | `true` while evaluating inside an auto-journaled IPC request (the request itself is the journal entry and `.log.write` refuses), `false` otherwise |
@@ -340,7 +342,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.parquet.parted` | Import Parquet files into a partitioned table under a root; returns the row count; optional `{types: [...] rows: n strict: bool compress: bool reproducible: bool}` |
 | `.parquet.read` | Read a Parquet file into a table; optional projection or options before the path |
 | `.parquet.scan` | Reusable lazy `select` source over a Parquet file; optional options before the path |
-| `.parquet.splayed` | Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'shared/'column reproducible: bool}` |
+| `.parquet.splayed` | Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'column/'shared reproducible: bool}` |
 | `.parquet.write` | Write an I64/F64/STR table to an uncompressed Parquet file; returns the row count; optional `{rows: n page: n}` |
 | `.repl.disconnect` | Detach and close the active remote session |
 | `.repl.inspect` | Kind, type and length of a named global or member path, with its dict member or table column names and types, read from headers only |
@@ -365,6 +367,8 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.time.local` | Current wall-clock timestamp in local time (a timestamp carries no zone), at the system clock's full resolution |
 | `.time.mono` | Monotonic clock in milliseconds from a platform-defined epoch, for intervals and timer deadlines |
 | `.time.timer.set` | Schedule callback every `ms`, `num` times (0 = forever); returns id |
+| `.time.tz.utc` | The UTC timestamp at which a time zone's wall clock read `wall`; `'earlier` or `'later` picks between the two candidates of a repeated or skipped hour |
+| `.time.tz.version` | Release of the IANA time zone database built in |
 | `.time.utc` | Current wall-clock timestamp in UTC, at the system clock's full resolution (nanoseconds on Linux) |
 | `alter` | Amend a named local or global binding and return its name |
 | `and` | Logical AND; element-wise on vectors and lists, each element by its truthiness (zero, null and NaN are false), in a query too (lengths must match) |
@@ -416,7 +420,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `return` | Early return from the enclosing lambda; with no argument it returns null |
 | `rule` | Define a Datalog rule (head + body clauses) |
 | `scan` | Running fold (all intermediate results) |
-| `scan-eav` | Query EAV by attribute, returns (e, v) table |
+| `scan-eav` | Query EAV by attribute, returns (e, v) table; with an entity before the attribute, returns that entity's value |
 | `scan-left` | Left-to-right running fold |
 | `scan-right` | Right-to-left running fold (returns a list) |
 | `select` | Query table with optional filter, projection, grouping, and aggregation |
@@ -897,7 +901,7 @@ Special forms that bridge to the Rayforce DAG executor for high-performance colu
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
 | `select` | variadic | special | Query table with optional filter, projection, grouping, and aggregation. A `by:` key whose value is one atom, such as `(at [5 6] 0)`, `(if true 5 6)` or a name holding `5`, is the key of every row: the rows form one group, written bare or as a by-dict value ([#2149](https://github.com/RayforceDB/rayforce/issues/2149)) . Under `by:`, an output whose groups each give an atom of one type is a column of that type, decided from the values whatever expression gives them, `(+ 3 4)` or a name holding 7 as `7`; over no group a computed output stays an empty LIST ([#2163](https://github.com/RayforceDB/rayforce/issues/2163)) | `(select {from: t a: a})` |
-| `window` | variadic | special | Partitioned window query. `frame:` is `'whole`, `'running`, or a positive trailing row count. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window. `asc:` and `desc:` name the sort columns in the order written: `asc:` sorts ascending, `desc:` descending. `(lag col)` and `(lead col)` give the value one row back or ahead in the partition's order, `(lag col n)` and `(lead col n)` the value `n` rows away, in the value column's type and null where the partition has no such row; `n` is evaluated once, as the direct call's argument is, and a count that reads a column of the table is a `domain` error; `frame:` does not bear on them. The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is the key `0.0` ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)), every null or NaN float is one key, and two GUIDs are one key when their bytes are ([#2169](https://github.com/RayforceDB/rayforce/issues/2169)). `(rank col)` is the builtin `rank` over each partition's rows, read in the partition's order: a row's 0-based place in the ascending order of `col` within its partition; `frame:` does not bear on it | `(window {from: t part: [sym] asc: [time] frame: 5 funcs: {avg5: (avg price)}})` |
+| `window` | variadic | special | Partitioned window query. `frame:` is `'whole`, `'running`, or a positive trailing row count. The result keeps every input column and adds the `funcs:` outputs; an output named like an input column or another output is a `domain` error. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window. `asc:` and `desc:` name the sort columns in the order written: `asc:` sorts ascending, `desc:` descending. `(lag col)` and `(lead col)` give the value one row back or ahead in the partition's order, `(lag col n)` and `(lead col n)` the value `n` rows away, in the value column's type and null where the partition has no such row; `n` is evaluated once, as the direct call's argument is, and a count that reads a column of the table is a `domain` error; `frame:` does not bear on them. The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is the key `0.0` ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)), every null or NaN float is one key, and two GUIDs are one key when their bytes are ([#2169](https://github.com/RayforceDB/rayforce/issues/2169)). `(rank col)` is the builtin `rank` over each partition's rows, read in the partition's order: a row's 0-based place in the ascending order of `col` within its partition; `frame:` does not bear on it | `(window {from: t part: [sym] asc: [time] frame: 5 funcs: {avg5: (avg price)}})` |
 | `update` | variadic | special, restricted (named target) | Add or modify columns: `{from: 't …}` updates the named table in place, `{from: t …}` returns a new table | `(update {from: t b: (* a 2)})` |
 | `insert` | variadic | special, restricted (named target) | Append rows, or grow a parted table's in-memory live tail with an explicit partition key; every column of the payload adds the same number of rows (`length` otherwise, and a named table keeps its value); a quoted target names the innermost visible local or parameter before a global, through a literal `insert` head or a global alias of it | `(insert 't 2024.01.16 rows)` |
 | `upsert` | variadic | special, restricted (named target) | Insert or update flat-table rows by key match (target, key, row); a null key matches a null-keyed row for every key type, and a key value the key column cannot hold is a `domain` error | `(upsert t 'x {x: 10 y: 20})` |
@@ -1194,7 +1198,7 @@ Persistent columnar storage — splayed (one file per column) and partitioned ta
 | `.parquet.read` | variadic | restricted | Read a Parquet file into a table; optional projection or options before the path | `(.parquet.read "t.parquet")` |
 | `.parquet.scan` | variadic | restricted | Reusable lazy `select` source over a Parquet file; optional options before the path | `(select {from: (.parquet.scan "t.parquet") where: (> x 0)})` |
 | `.parquet.each` | variadic | restricted | Deliver a Parquet file to a callback in chunks; returns the number of rows delivered | `(.parquet.each "t.parquet" (fn [chunk] ...))` |
-| `.parquet.splayed` | variadic | restricted | Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'shared/'column reproducible: bool}` | `(.parquet.splayed "t.parquet" "db/t")` |
+| `.parquet.splayed` | variadic | restricted | Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'column/'shared reproducible: bool}` | `(.parquet.splayed "t.parquet" "db/t")` |
 | `.parquet.parted` | variadic | restricted | Import Parquet files into a partitioned table under a root; returns the row count; optional `{types: [...] rows: n strict: bool compress: bool reproducible: bool}` | `(.parquet.parted "t.parquet" "db" 'trades)` |
 | `.parquet.write` | variadic | restricted | Write an I64/F64/STR table to an uncompressed Parquet file; returns the row count; optional `{rows: n page: n}` | `(.parquet.write t "t.parquet")` |
 
@@ -1253,7 +1257,7 @@ Built-in Entity-Attribute-Value store. The EAV table has three columns: `e` (ent
 | `datoms` | variadic | — | Create an empty EAV table | `(datoms)` |
 | `assert-fact` | variadic | — | Append a triple (e, a, v) to the EAV table | `(assert-fact db 1 'name 100)` |
 | `retract-fact` | variadic | — | Remove a triple from the EAV table | `(retract-fact db 1 'name 100)` |
-| `scan-eav` | variadic | — | Query EAV by attribute, returns (e, v) table | `(scan-eav db 'name)` |
+| `scan-eav` | variadic | — | Query EAV by attribute, returns (e, v) table; with an entity before the attribute, returns that entity's value | `(scan-eav db 'name)` |
 | `pull` | variadic | — | Entity-centric retrieval — returns all attributes as dict | `(pull db 1)` → `{name:100 age:30}` |
 
 ```lisp

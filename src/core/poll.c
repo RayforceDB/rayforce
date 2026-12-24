@@ -287,6 +287,8 @@ void ray_poll_empty(ray_poll_t* poll)
     /* A close hook may open connections: the first pass closes what was
      * there, the second the rest, with the hooks off. */
     poll->round++;
+    bool was = poll->emptying;
+    poll->emptying = true;
     for (int pass = 0; pass < 2; pass++) {
         poll->hooks_off = pass > 0;
         uint32_t n = poll->n_sels;
@@ -297,6 +299,7 @@ void ray_poll_empty(ray_poll_t* poll)
             }
     }
     poll->hooks_off = false;
+    poll->emptying = was;
     ray_timers_destroy((ray_timers_t*)poll->timers);
     poll->timers = NULL;
     ray_mcast_destroy((ray_mcast_t*)poll->mcast);

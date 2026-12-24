@@ -92,6 +92,7 @@ static const char* const k_known_flags[] = {
     "-i", "--interactive", "-p", "--port", "-c", "--cores",
     "-t", "--timeit", "-Q", "--querylog", "-f", "--file",
     "-u", "-U", "-l", "-L", "--log-posts", "-m", "--mem", "--query-mem", "--query-time", "-h", "--help",
+    "--version",
     "--",   /* the app-args terminator is not a value either */
     NULL
 };
@@ -161,6 +162,7 @@ int main(int argc, char** argv) {
      *   -l BASE / -L BASE  journal (append / fsync per write)
      *   --log-posts N    journal async requests too (N != 0 turns on)
      *   -h               help
+     *   --version        print the build version (as in .sys.build), exit
      */
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-i") == 0 || strcmp(argv[i], "--interactive") == 0)
@@ -312,7 +314,9 @@ int main(int argc, char** argv) {
                 " [--query-time MS]"
                 " [file.rfl] [-- app args]\n"
                 "  -f, --file FILE     run script file (or pass as a positional arg);\n"
-                "                      FILE may be a pipe or FIFO, and - is stdin\n"
+                "                      FILE may be a pipe or FIFO, and - is stdin.\n"
+                "                      The whole script is one program: only its\n"
+                "                      last value is printed; an error exits 1\n"
                 "  -p, --port PORT     listen for IPC clients on PORT (all interfaces);\n"
                 "                      0 takes a free port, named on stderr:\n"
                 "                      \"listening on *:PORT\"\n"
@@ -326,7 +330,8 @@ int main(int argc, char** argv) {
                 "  -t, --timeit N      enable profiler at startup (N != 0)\n"
                 "  -Q, --querylog N    enable query logging at startup (N != 0);\n"
                 "                      read the ring with (.sys.querylog)\n"
-                "  -i, --interactive   start the REPL even after running a file\n"
+                "  -i, --interactive   start the REPL even after running a file, and\n"
+                "                      with -p never enter server-only mode\n"
                 "  -u PW               set plain auth password\n"
                 "  -U PW               set restricted auth password\n"
                 "  -l BASE             enable journal logging (BASE.log + BASE.qdb)\n"
@@ -346,22 +351,59 @@ int main(int argc, char** argv) {
                 "                      ends with a limit error.  The startup script and\n"
                 "                      journaled requests are not limited (default: none)\n"
                 "  -h, --help          show this message\n"
+                "      --version       print the build version, as (.sys.build)\n"
+                "                      reports it, and exit\n"
                 "  --                  pass following args to the app; read\n"
                 "                      them in Rayfall via (.sys.args)\n"
                 "\nFor a remote REPL, start rayforce locally and call\n"
                 "(.repl.connect \"host:port\") inside the REPL.\n"
+                "\nInput modes:\n"
+                "  A script (FILE, -f FILE, -f -) runs first, as one program:\n"
+                "  only its last value is printed.  Without -i or -p rayforce\n"
+                "  then exits (1 if the script failed) and reads no more of\n"
+                "  stdin:\n"
+                "    printf '(+ 1 2)\\n(+ 3 4)\\n' | rayforce -f -   prints 7\n"
+                "  With -i, or with -p and a script that succeeded, the REPL\n"
+                "  follows the script; with no script it starts at once.\n"
+                "  The REPL's exit status is 0, or 1 after a failed script\n"
+                "  (-i).  Which REPL depends on stdin alone:\n"
+                "  stdin a terminal: the interactive line editor.  EOF\n"
+                "  (Ctrl-D) exits, even with -p: the listener closes.\n"
+                "  stdin not a terminal: a line REPL.  Each time the brackets\n"
+                "  balance at the end of a line, the lines read so far are\n"
+                "  evaluated and one result, the last value, is printed\n"
+                "  ((+ 1 2) (+ 3 4) on one line prints 7).  State is kept;\n"
+                "  colon commands (:h NAME, :q, ...) work; errors are printed\n"
+                "  to stdout and do not change the exit status.  At EOF it\n"
+                "  exits, unless a listener or connection is open (with -p it\n"
+                "  keeps serving until stopped) or timers are pending (it\n"
+                "  waits for them).  Example:\n"
+                "    printf '(set x 5)\\nx\\n:h sum\\n' | rayforce\n"
                 "\nRunning as a service:\n"
-                "  When stdin and stdout are both not a terminal (systemd\n"
-                "  Type=simple, Docker, nohup &, etc.), rayforce skips the\n"
-                "  REPL and runs only the IPC poll loop.  Redirect stdout\n"
+                "  Server-only mode (the IPC poll loop, no REPL; stdin is not\n"
+                "  read) needs all of: -p, no script, no -i, and stdin and\n"
+                "  stdout both not a terminal.  It prints \"no terminal —\n"
+                "  running in server-only mode\" on stderr.  Only this check\n"
+                "  looks at stdout; otherwise the input modes above apply, so\n"
+                "  with -p and a terminal stdout, or -i, piped stdin is\n"
+                "  evaluated.  Server-only mode fits systemd Type=simple,\n"
+                "  Docker without -it, nohup &.  Redirect stdout\n"
                 "  and stderr to a file/journal — anything (println ...)\n"
-                "  prints from the server side goes there.  Example:\n"
+                "  prints from the server side goes there:\n"
                 "    nohup rayforce -p 5000 > rayforce.log 2>&1 &\n"
                 "    systemd:  StandardOutput=journal StandardError=journal\n"
                 "  With -p and a script, a script that fails to parse or\n"
                 "  evaluate is fatal: the listener closes and the process\n"
                 "  exits non-zero (with -i the REPL stays up instead).\n",
                 argv[0]);
+            ray_runtime_destroy(rt);
+            return 0;
+        }
+        else if (strcmp(argv[i], "--version") == 0) {
+            /* The version alone, for scripts and bug reports: nothing is
+             * evaluated, listened on or read from stdin.  Long form only;
+             * -v and -V stay unknown options. */
+            fprintf(stdout, "%s\n", ray_build_version());
             ray_runtime_destroy(rt);
             return 0;
         }

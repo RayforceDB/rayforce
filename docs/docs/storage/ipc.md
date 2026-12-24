@@ -27,7 +27,20 @@ Start Rayforce as an IPC server with the `-p` flag:
 ./rayforce -p 5000 -U mypassword
 ```
 
-The server runs in the same thread as the REPL. IPC connections are processed between REPL inputs. When piped input is exhausted, the server continues running until interrupted.
+The server runs in the same thread as the REPL. IPC connections are processed between REPL inputs. Which REPL runs, if any, depends on stdin and stdout (see [Starting the REPL](../language/repl.md#starting-the-repl)):
+
+| `-p` with | What happens to stdin |
+|---|---|
+| no script, no `-i`, stdin **and** stdout both not terminals | **Server-only mode.** Prints `no terminal — running in server-only mode` on stderr and runs only the IPC poll loop; stdin is never read or evaluated. This is the shape for systemd `Type=simple`, Docker without `-it`, or `nohup ... > log 2>&1 &`. |
+| stdin a terminal (after the script, if one succeeded or `-i` is given) | The interactive REPL, serving IPC between inputs. Ctrl-D exits the process and the listener closes with it. |
+| stdin not a terminal, and stdout a terminal, or `-i`, or a script that succeeded | The [pipe-mode](../language/repl.md#pipe-mode) line REPL: each balanced submission is evaluated and its one result printed, errors go to stdout. At EOF the server keeps running until stopped. |
+
+Stdin alone picks the interactive or the pipe-mode REPL; stdout is looked at only to choose server-only mode. Non-terminal stdio alone does not select server-only mode: without `-p` there is no listener, and piped stdin (with no script, or after one with `-i`) is read by the pipe-mode REPL, which exits 0 at EOF. A script run without `-p` or `-i` prints only its last value and exits, with code 1 if it fails, and ignores other piped stdin. With `-p` and a script but no `-i`, a script that fails to parse or evaluate is fatal: the listener closes and the process exits non-zero.
+
+```bash
+# Server-only: the notice on stderr, stdin not evaluated
+printf '(println "never")\n' | ./rayforce -p 5000 > server.log 2>&1 &
+```
 
 ## Handshake
 
@@ -222,7 +235,7 @@ The query is assembled as data: while the `(list ...)` is built, `(quote price)`
 
 ### .ipc.txlimit
 
-Every connection queues outbound bytes the socket cannot take immediately (asynchronous `.ipc.post` sends and multicast fan-out). The queue is bounded per connection: a frame that would push the backlog past the limit is refused, and for a multicast subscriber that means it is dropped from the topic and closed, so a lagging consumer learns of the loss explicitly instead of silently missing updates.
+Every connection queues outbound multicast bytes the socket cannot take immediately. `.ipc.post` does not use this queue: it writes its message directly, after whatever is already queued, and waits for the peer to make room when the socket cannot take it. The queue is bounded per connection: a frame that would push the backlog past the limit is refused, and for a multicast subscriber that means it is dropped from the topic and closed, so a lagging consumer learns of the loss explicitly instead of silently missing updates.
 
 ```lisp
 (.ipc.txlimit)                 ; {bytes:268435456 frames:0} — the process default
@@ -337,6 +350,58 @@ The `de` builtin reconstructs a value from its binary representation. Compose it
 (de (ser t))
 ;; => the same 3-row table with columns x (i64) and y (sym)
 ```
+
+### Functions { #functions }
+
+A builtin goes over the wire as its registered name, and comes back as the
+builtin registered under that name, whatever either side has since bound to
+that name. Rebinding a name changes what the text means, not which builtin a
+function value is. So after `(set sum max)` on the client, `(.ipc.send h (list
+max [1 2 3]))` and `(.ipc.send h (list sum [1 2 3]))` both answer `3`, even on
+a server that ran `(set max min)`, while the text request `"(max [1 2 3])"`
+runs the server's `max`, `min`, and answers `1`. `de` works the same way
+locally, and so does a [journal snapshot](../namespaces/log.md#log-snapshot):
+after `(set sum max)` and `(set max min)`, a restart gives `(sum [1 2 3])` =
+`3` and `(max [1 2 3])` = `1`. Restricted mode still applies to the builtin
+that arrives: a restricted builtin sent as a function value to a `-U` server
+is refused with `access`.
+
+The wire format is unchanged: a builtin's bytes are its type, its name and a
+terminating NUL, and an unaliased builtin is written exactly as before.
+
+A function that is no builtin, such as a native an embedder made with
+`ray_fn_unary`, `ray_fn_binary` or `ray_fn_vary`, goes by the name of a global
+holding it, and a builtin's name never counts as one. The receiver resolves
+that name among its own globals, so it must bind the same name. A native
+bound at a dotted path under the name it carries, such as `ns.g`, goes by
+that name. `ser` refuses, with a `domain` error that names the function, a
+function that has no such name, whether alone or inside a list:
+
+- a native bound to no global, or only to a local (a `let` or a lambda's
+  parameter): only globals name a function on the wire, and a local of the
+  same name never stands for it on either side;
+- a native bound only to globals whose names hold a NUL byte (stored
+  symbols from old data can), as the wire name ends at the first NUL;
+- a native bound only under a builtin's name (`(set sum mine)` and nothing
+  else). It used to be written as that builtin's name and decoded as the
+  receiver's builtin;
+- a function object the engine made for its own use, labelled as a builtin
+  whose function it does not have, even when a global such as `mine` holds
+  it.
+
+To send such a native, bind it to a global whose name no builtin has, on both
+sides, such as `(set mine f)`, or send the name as a symbol (`'mine`) and
+resolve it on the receiver. A journal snapshot that holds such a native in a
+global now fails to save, where it used to save a value that loaded as
+something else.
+
+Both ends need this release for the full guarantee. An older sender still
+writes a builtin under the first global holding it, so after `(set sum max)`
+it sends `max` as `sum`, and a new receiver then runs its `sum`. An older
+receiver still resolves a builtin's name among its globals, so its own
+rebinding of `max` still changes what a new sender's `max` runs. In a
+mixed-version deployment, upgrade the senders and the receivers, or send
+names as symbols and resolve them on the receiver until both are upgraded.
 
 ### A list holding an error value { #a-list-holding-an-error-value }
 

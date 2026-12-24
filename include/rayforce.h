@@ -861,9 +861,12 @@ ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem);   /* growin
 ray_t* ray_vec_insert_vec_at(ray_t* vec, int64_t idx, ray_t* src);
 ray_t* ray_vec_insert_many(ray_t* vec, ray_t* idxs, ray_t* vals);
 
-/* Null bitmap ops.  The setters write vec in place, without a copy: the
+/* Null operations.  The setters below write vec in place, without a copy: the
  * caller holds its only reference.  A slice is refused: the checked form
- * answers RAY_ERR_TYPE, the void form does nothing. */
+ * answers RAY_ERR_TYPE, the void form does nothing.
+ * For a shared vector or a slice, use ray_vec_set(v, i, &cell) with the
+ * vector type's null sentinel, or ray_str_vec_set(v, i, "", 0) for STR.
+ * Both follow the growing write ownership rules above. */
 void     ray_vec_set_null(ray_t* vec, int64_t idx, bool is_null);
 ray_err_t ray_vec_set_null_checked(ray_t* vec, int64_t idx, bool is_null);
 bool     ray_vec_is_null(ray_t* vec, int64_t idx);   /* borrows vec */
@@ -1030,11 +1033,17 @@ ray_err_t ray_env_set(int64_t sym_id, ray_t* val);
  *   ray_table_add_col                          -> typed "type" error
  *   ray_table_validate_rectangular             -> typed "type" error
  *
+ * except that NULL or an error given as tbl is not answered as a wrong tag by
+ * those two.  ray_table_add_col answers that same pointer: NULL, or the same
+ * error, freed once by the caller, so test its result for NULL as well as
+ * RAY_IS_ERR.  ray_table_validate_rectangular answers a "type" error for
+ * NULL, and for an error a new error carrying that error's code: free both.
+ *
  * ray_table_add_col consumes its `tbl` ref on every path, the error path
- * included, so a wrong tag releases the argument exactly as a bad column does,
- * and so does a failed copy: it is a consuming write, as the `_take` writes
- * are (#1864).  Its `col_vec` is retained: the caller keeps and releases its
- * own reference.
+ * included, so a wrong tag other than NULL or an error releases the argument
+ * exactly as a bad column does, and so does a failed copy: it is a consuming
+ * write, as the `_take` writes are (#1864).  Its `col_vec` is retained: the
+ * caller keeps and releases its own reference.
  *
  * ray_table_set_col_name and ray_table_set_col_idx write in place, without
  * copying the table: the caller holds its only reference.  set_col_idx
@@ -1049,9 +1058,13 @@ ray_err_t ray_env_set(int64_t sym_id, ray_t* val);
  */
 
 ray_t*       ray_table_new(int64_t ncols);   /* owned, no columns, or owned error */
-ray_t*       ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec);   /* consumes tbl; owned */
-/* Borrows tbl: NULL when it is a well-formed table, else a new owned error
- * whose message starts with `context`.  For an error given as tbl the
+ray_t*       ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec);   /* consumes tbl; owned, or tbl itself when it is NULL or an error */
+/* Borrows tbl: NULL when it is a well-formed table (every column list- or
+ * vector-like, as many names as columns, equal row counts), else a new owned
+ * error whose message starts with `context`.  It does not check column
+ * names: duplicate and empty names pass.  When memory runs short the error
+ * may be RAY_OOM_OBJ or an error with no message (ray_err_msg answers NULL;
+ * ray_err_code still answers its code).  For an error given as tbl the
  * answer is a new error with its code, not tbl: free both. */
 ray_t*       ray_table_validate_rectangular(ray_t* tbl, const char* context);
 /* Borrowed column (valid while the table lives and that column is not
@@ -1465,13 +1478,35 @@ void      ray_ipc_close(int64_t handle);
  * caller releases it after the call, whatever the answer.  An error given
  * as msg is sent or refused like any value, never answered: free it too.  The synchronous
  * sends answer an owned reply, or an owned error (a closed connection, a
- * timeout, or the server's error, its frames in ray_err_trace). */
+ * timeout, or the server's error, its frames in ray_err_trace).  In the
+ * close hook of a connection this side is closing (ray_ipc_close), and on
+ * any connection of a poll being torn down (ray_poll_destroy,
+ * ray_runtime_destroy), a send without a time limit answers an `io` error,
+ * `connection closing`, with nothing written: a peer that never answered
+ * would hold the close forever.  One with a limit still waits up to it. */
 ray_t*    ray_ipc_send(int64_t handle, ray_t* msg);
-/* As ray_ipc_send, bounded: timeout_ms > 0 caps the whole round trip.
- * On expiry the connection is closed (on.close fires) and an `io` error
- * is returned; timeout_ms <= 0 waits indefinitely, like ray_ipc_send. */
+/* As ray_ipc_send, with a deadline: timeout_ms > 0 bounds writing the
+ * request (after bytes already queued on the connection), cut off at the
+ * deadline, and waiting for the reply, checked only after a receive turn
+ * finds the connection empty.  A message from the peer being evaluated
+ * meanwhile is not interrupted, so the call can return later than timeout_ms
+ * (with the reply, if it arrived meanwhile); a peer that keeps every turn
+ * full, reaching the turn's bound each time, leaves no wall-clock bound at
+ * all.  On expiry the peer is sent a best-effort cancel, the connection is
+ * closed (on.close fires) and an `io` error is returned; timeout_ms <= 0
+ * waits indefinitely, like ray_ipc_send. */
 ray_t*    ray_ipc_send_timeout(int64_t handle, ray_t* msg, int64_t timeout_ms);
-ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);   /* borrows msg; nothing to free */
+/* Fire-and-forget: borrows msg, nothing to free.  RAY_ERR_IO when the handle
+ * names no open connection, the message cannot be framed, or the write fails
+ * (a lazy msg that fails to materialise answers its own code).  It has no
+ * deadline: after the bytes already queued on the connection, it blocks until
+ * the socket (or ring) takes the message, however long the peer takes to
+ * read.  Only in the close hook of a connection closed by anything other than
+ * ray_ipc_close or runtime shutdown (the peer, a full queue, or a local
+ * failure such as an expired deadline, a refused cancel or a failed write)
+ * does it return RAY_ERR_IO instead of waiting, when bytes are still queued
+ * or the message cannot go out at once. */
+ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);
 /* As ray_ipc_send; the owned reply is a two-element list: the text the
  * server's evaluation printed, and its result (an error object when the
  * evaluation failed).  A server out of memory for the list answers the bare
