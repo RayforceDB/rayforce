@@ -1,0 +1,83 @@
+(set T (table [i s] (list [3 1 4 1] ['p 'q 'p 'q])))
+(set D (fn [i s] (if (> (sum i) 50) (do 3) 6)))
+(set D4 (fn [i s] (if (> (sum i) 50) (do 3) [6 7])))
+(set V (fn [i s] (if (> (sum i) 5) [7] (sum (til 16)))))
+(set W (fn [i s] (if (> (sum i) 5) (+ [6] 1) (sum (til 16)))))
+
+;; Dropping the skipped sum must not turn a single value of the rows
+;; into a constant projection. Arithmetic and later aliases see one row.
+(at (select {r: (V i s) from: T}) 'r) -- [7]
+(at (select {r: (W i s) from: T}) 'r) -- [7]
+(at (select {r: (V i s) from: T where: (> i 1)}) 'r) -- [7]
+(at (select {r: (W i s) from: T where: (> i 1)}) 'r) -- [7]
+(at (select {r: (+ 1 (* 2 (V i s))) from: T}) 'r) -- [15]
+(at (select {r: (+ 1 (* 2 (W i s))) from: T where: (> i 1)}) 'r) -- [15]
+(value (select {r: (V i s) q: (+ r 1) from: T})) -- (list [7] [8])
+(value (select {r: (W i s) q: r from: T where: (> i 1)})) -- (list [7] [7])
+(at (select {r: (W i s) from: T by: s}) 'r) -- (list [7] 120)
+
+;; A row output supplies the length regardless of its position.
+(value (select {r: (V i s) q: (+ r 1) a: i from: T where: (> i 1)})) -- (list [7 7] [8 8] [3 4])
+(at (select {r: (V i s) a: i from: T}) 'r) -- [7 7 7 7]
+(at (select {a: i r: (V i s) from: T}) 'r) -- [7 7 7 7]
+(at (select {r: (W i s) a: i from: T}) 'r) -- [7 7 7 7]
+(at (select {a: i r: (W i s) from: T}) 'r) -- [7 7 7 7]
+(at (select {a: i r: (+ (W i s) 1) from: T where: (> i 1)}) 'r) -- [8 8]
+(at (select {r: (+ (W i s) 1) a: i from: T where: (> i 1)}) 'r) -- [8 8]
+
+;; list and enlist wrap a cell, not a column of length one. Compare
+;; the actual nested values, including the list around a vector.
+(set c (list 6))
+(set v (list [6 7]))
+(at (select {a: i r: (list (D i s)) from: T}) 'r) -- (list c c c c)
+(at (select {r: (list (D i s)) a: i from: T}) 'r) -- (list c c c c)
+(at (select {a: i r: (list (D i s)) from: T where: (> i 1)}) 'r) -- (list c c)
+(at (select {r: (list (D i s)) a: i from: T where: (> i 1)}) 'r) -- (list c c)
+(at (select {a: i r: (list (D4 i s)) from: T}) 'r) -- (list v v v v)
+(at (select {r: (list (D4 i s)) a: i from: T}) 'r) -- (list v v v v)
+(at (select {a: i r: (list (D4 i s)) from: T where: (> i 1)}) 'r) -- (list v v)
+(at (select {r: (list (D4 i s)) a: i from: T where: (> i 1)}) 'r) -- (list v v)
+(at (select {r: (enlist (D i s)) a: i from: T}) 'r) -- (list [6] [6] [6] [6])
+(at (select {a: i r: (enlist (D i s)) from: T}) 'r) -- (list [6] [6] [6] [6])
+
+;; No synthetic call to a possibly rebound first to extract a singleton.
+((fn [first] (at (select {r: (W i s) from: T}) 'r)) (fn [x] 999)) -- [7]
+
+;; A retained effectful helper inside a constructor sees the whole column.
+;; Its list is a one-row column, not a cell to repeat beside i.
+(set N 0)
+(set E (fn [i s] (if (> (sum i) 5) (do (set N (+ N 1)) [6 7]) 0)))
+(at (select {r: (list (E i s)) from: T}) 'r) -- (list [6 7])
+N -- 1
+(at (select {r: (enlist (E i s)) from: T}) 'r) -- (list [6 7])
+N -- 2
+(at (select {r: (list (+ 1 (* 2 (E i s)))) from: T where: (> i 1)}) 'r) -- (list [13 15])
+N -- 3
+(select {r: (list (E i s)) a: i from: T}) !- length
+(select {a: i r: (list (E i s)) from: T}) !- length
+(select {r: (enlist (E i s)) a: i from: T}) !- length
+(select {a: i r: (enlist (E i s)) from: T}) !- length
+N -- 7
+(at (select {r: (list (E i s)) from: T where: (< i 2)}) 'r) -- (list 0)
+N -- 7
+
+;; Literal scalar subexpressions do not hide the vector or force the
+;; skipped reduction, including under arithmetic on the kept rows.
+(set h16 (fn [i] (if (> (sum i) 5) (+ [6 7] (+ 1 2)) (sum (til 16)))))
+(set hB (fn [i] (if (> (sum i) 5) (+ [6 7] (+ 1 2)) (sum (til 65536)))))
+(at (select {r: (hB i) from: T}) 'r) -- [9 10]
+(set _a (.mem.ts (select {r: (h16 i) from: T})))
+(set _b (.mem.ts (select {r: (hB i) from: T})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(at (select {r: (hB i) from: T where: (> i 1)}) 'r) -- [9 10]
+(set _a (.mem.ts (select {r: (h16 i) from: T where: (> i 1)})))
+(set _b (.mem.ts (select {r: (hB i) from: T where: (> i 1)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(at (select {r: (+ 1 (* 2 (hB i))) from: T}) 'r) -- [19 21]
+(set _a (.mem.ts (select {r: (+ 1 (* 2 (h16 i))) from: T})))
+(set _b (.mem.ts (select {r: (+ 1 (* 2 (hB i))) from: T})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(at (select {r: (+ 1 (* 2 (hB i))) from: T where: (> i 1)}) 'r) -- [19 21]
+(set _a (.mem.ts (select {r: (+ 1 (* 2 (h16 i))) from: T where: (> i 1)})))
+(set _b (.mem.ts (select {r: (+ 1 (* 2 (hB i))) from: T where: (> i 1)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
