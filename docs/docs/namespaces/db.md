@@ -149,6 +149,8 @@ The scan skips entries starting with `.` and names containing anything other tha
 
 Errors: `domain` (arity != 2, `tbl_name` invalid, or the root empty or over 1023 bytes), `type` (root not a string or name not a sym), `name` (sym ID unknown), `corrupt` (integer overflow in an all-digit set, a [partition schema mismatch](#partitions-with-different-columns) or a [stale `.d`](#recovering-from-a-stale-d) with leftover column files), `io` (for example, the reader cannot examine the path of a missing column).
 
+An error that names the root as `parted <root>: <reason>` (from `.db.parted.get`, `.db.parted.tables` or `.db.parted.fill`) fits the 255 bytes an error holds, and the root gives way first, so a long root cannot hide the partition, the table, the column or the reason. The exception is a `.db.parted.fill` error that quotes a failure to load a table: that failure names the table's own path, and a long one can still cut it short. The root is shown whole when it is at most 120 bytes and the whole message fits; otherwise it is shown as `...` followed by as much of its end as fits.
+
 ### Partitions with different columns
 
 The first partition in **key order**, not write order, defines the schema and must have at least one column. At mount time the reader compares each later partition's columns by position. Names and types must match at each position. `SYM` index widths may differ: partitions written with different dictionary sizes can use different widths for the same type.
