@@ -40,9 +40,7 @@ That rewrites `src/core/tzdata.c`; `make test` then parses every zone in it.
      latest release.
 3. Once CI and Version Guard are green, **merge** the PR **with a merge
    commit** (`gh pr merge <n> --merge`, or **Create a merge commit**), never
-   squash or rebase. The `rayforce-audit`
-   check reports success on the release PR without auditing: every commit in
-   it was audited on its own pull request before it entered `dev`.
+   squash or rebase.
 4. On merge, the **Release** workflow automatically:
    - creates the tag `vX.Y.Z` at the merge commit,
    - builds the optimized binary for Linux and macOS with the version injected

@@ -90,15 +90,14 @@ merge queue batches landings, so there are no roll-up pull requests.
 
 ## How a pull request lands on dev
 
-`dev` is protected by a merge queue. The required checks are
-**`rayforce-audit`** and **`ci-success`**.
+`dev` is protected by a merge queue. Kinetic handles the audit; GitHub CI reports
+**`ci-success`**.
 
 1. **On the pull request**, CI runs the cheap tier: the Linux gcc debug build
    with `make test`, the Linux gcc release build with the static and shared
    libraries, the macOS clang debug build with `make test`, and the docs
    (`mkdocs build --strict`, `make docs-check`). A macOS-only failure shows
-   here, before the queue. The
-   `rayforce-audit` check reviews the diff. Each push re-runs both.
+   here, before the queue. Each push re-runs CI.
 2. The branch does **not** need to be up to date with `dev`: do not merge
    `dev` into it or rebase it only to catch up. The queue tests it against the
    `dev` it will land on.
@@ -117,8 +116,6 @@ merge queue batches landings, so there are no roll-up pull requests.
    queue tier: the cheap tier plus `clang-current`, gcc 12,
    ThreadSanitizer, a short fuzz smoke and the advisory cppcheck.
    `rayforce-audit` reports success there without auditing again, as it
-   does on the release pull request from `dev` to `master`.
-   GitHub's hosted macOS runners are sometimes all busy: when it gives the
    macOS debug leg no runner at all (it cancels the leg after about 15
    minutes without running a step and annotates it "The job was not
    acquired by Runner"), `ci-success` lets the pull request through without
