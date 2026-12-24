@@ -5073,10 +5073,10 @@ static ray_t* query_named_params(ray_t* fn, ray_t* tbl) {
 }
 
 /* The value a dotted name reads as a path of members into a global dict,
- * my.U or my.a.b, owned: its first segment a global holding a dict, no
- * column of `tbl`, no local and no output of the query being run; each
- * later segment a member, named by no
- * local; the value an atom or a vector, no function.  NULL otherwise: a
+ * my.U or my.a.b, owned: no column of `tbl` has the whole name (#3132);
+ * its first segment a global holding a dict, no column of `tbl`, no local
+ * and no output of the query being run; each later segment a member, named
+ * by no local; the value an atom or a vector, no function.  NULL otherwise: a
  * column's path (ts.ss), an accessor or a call (d.dd, gp.read), a table's
  * column and a local's path are walked by the evaluator.  Read so, the
  * name reads as a plain global holding that value does (#2786). */
@@ -5106,7 +5106,8 @@ static ray_t* dotted_dict_value(int64_t id, ray_t* tbl) {
     const int64_t* segs;
     int n = ray_sym_segs(id, &segs);
     if (n < 2) return NULL;
-    if ((tbl && tbl->type == RAY_TABLE && ray_table_has_col(tbl, segs[0])) || ray_env_has_lexical_local(segs[0]))
+    if ((tbl && tbl->type == RAY_TABLE && (ray_table_has_col(tbl, id) || ray_table_has_col(tbl, segs[0]))) ||
+        ray_env_has_lexical_local(segs[0]))
         return NULL;
     /* an output of the query being run named like the first segment hides
      * the global, as an output named U hides U */
@@ -5218,6 +5219,10 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                     if (cexpr_env_lookup(g, segs[i]) || (i == 0 && sel_alias_lookup(g, segs[0])) ||
                         (g->cexpr_helper_depth > 0 && ray_env_get_lexical_local_callee(segs[i])))
                         return NULL;
+                /* a column of the whole name, my.X, hides the global's
+                 * member, as a column hides a global (#3132) */
+                if (g->table && g->table->type == RAY_TABLE && ray_table_col_meta(g->table, expr->i64, &hm))
+                    return ray_scan_sym(g, expr->i64);
                 int64_t saved_reader = g_dotted_reader;
                 g_dotted_reader = -2;   /* an earlier output: sel_alias_lookup above */
                 ray_t* dv = dotted_dict_value(expr->i64, g->table);
@@ -5260,6 +5265,9 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                     if (!op) return NULL;
                     continue;
                 }
+                /* no accessor: a column of the whole name, my.X beside a
+                 * column my, is that column (#3132) */
+                if (ray_table_col_meta(g->table, expr->i64, &hm)) return ray_scan_sym(g, expr->i64);
                 return NULL;
             }
             return op;
