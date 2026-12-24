@@ -1,0 +1,117 @@
+;; #3132: a source column whose whole name is dotted, my.X, is read by that
+;; name in every reducer and bare, whatever a global `my` holds: as a column
+;; hides a plain global.  The grouped reducer and the same reducer over the
+;; column's identity (+ 0 my.X) agree.
+(set E (table [my.X v g] (list [11 22 33 44] [1 2 3 4] [0 0 0 1])))
+(set N (table [v g] (list [1 2 3 4] [0 0 0 1])))
+;; a column named like the first segment beside the exact column: my
+;; beside my.X, a date d beside d.foo (foo no accessor)
+(set M (table [my my.X g] (list [1 2 3 4] [11 22 33 44] [0 0 0 1])))
+(set F (table [d d.foo g] (list [2024.03.02 2024.03.05 2024.03.09 2024.04.11] [1 2 3 4] [0 0 0 1])))
+
+;; no global named my
+(at (select {r: (first my.X) from: E by: g}) 'r) -- [11 44]
+(at (select {r: (first (+ 0 my.X)) from: E by: g}) 'r) -- [11 44]
+(at (select {r: (count my.X) from: E by: g}) 'r) -- [3 1]
+(at (select {r: (+ 0 (first my.X)) from: E by: g}) 'r) -- [11 44]
+(at (select {r: (wavg v my.X) from: E by: g}) 'r) -- (at (select {r: (wavg v (+ 0 my.X)) from: E by: g}) 'r)
+(at (select {r: my.X from: E}) 'r) -- [11 22 33 44]
+(at (select {r: (first my.X) from: E}) 'r) -- [11]
+(at (select {c: (count v) from: E by: my.X}) 'my.X) -- [11 22 33 44]
+;; the same beside a column my, and d.foo beside a date column d
+(at (select {r: (first my.X) from: M by: g}) 'r) -- [11 44]
+(at (select {r: (first (+ 0 my.X)) from: M by: g}) 'r) -- [11 44]
+(at (select {r: (count my.X) from: M by: g}) 'r) -- [3 1]
+(at (select {r: my.X from: M}) 'r) -- [11 22 33 44]
+(at (select {r: (first my.X) from: M}) 'r) -- [11]
+(at (select {r: (first my) from: M by: g}) 'r) -- [1 4]
+(at (select {r: (first d.foo) from: F by: g}) 'r) -- [1 4]
+(at (select {r: (first (+ 0 d.foo)) from: F by: g}) 'r) -- [1 4]
+(at (select {r: (count d.foo) from: F by: g}) 'r) -- [3 1]
+(at (select {r: d.foo from: F}) 'r) -- [1 2 3 4]
+(at (select {r: (first d.foo) from: F}) 'r) -- [1]
+(at (select {r: (first d.dd) from: F by: g}) 'r) -- [2 11]
+(at (select {r: d.dd from: F}) 'r) -- [2 5 9 11]
+
+;; a global my that is no dict
+(set my 7)
+(at (select {r: (first my.X) from: E by: g}) 'r) -- [11 44]
+(at (select {r: (first (+ 0 my.X)) from: E by: g}) 'r) -- [11 44]
+(at (select {r: (count my.X) from: E by: g}) 'r) -- [3 1]
+(at (select {r: my.X from: E}) 'r) -- [11 22 33 44]
+(at (select {r: (first my.X) from: E}) 'r) -- [11]
+
+;; a global dict without the member; its other member stays readable
+(set my (dict ['Y] (list [50 60 70 80])))
+(at (select {r: (first my.X) from: E by: g}) 'r) -- [11 44]
+(at (select {r: (first (+ 0 my.X)) from: E by: g}) 'r) -- [11 44]
+(at (select {r: (count my.X) from: E by: g}) 'r) -- [3 1]
+(at (select {r: my.X from: E}) 'r) -- [11 22 33 44]
+(at (select {r: (first my.X) from: E}) 'r) -- [11]
+(at (select {r: (first my.Y) from: E by: g}) 'r) -- [50 80]
+(at (select {r: my.Y from: E}) 'r) -- [50 60 70 80]
+
+;; a global dict with the member: the column wins
+(set my (dict ['X 'Y] (list [10 20 30 40] [50 60 70 80])))
+(at (select {r: (first my.X) from: E by: g}) 'r) -- [11 44]
+(at (select {r: (first (+ 0 my.X)) from: E by: g}) 'r) -- [11 44]
+(at (select {r: (count my.X) from: E by: g}) 'r) -- [3 1]
+(at (select {r: (sum my.X) from: E by: g}) 'r) -- [66 44]
+(at (select {r: my.X from: E}) 'r) -- [11 22 33 44]
+(at (select {r: (first my.X) from: E}) 'r) -- [11]
+(at (select {r: (first (+ 0 my.X)) from: E}) 'r) -- [11]
+(at (update {r: (first my.X) from: E by: g}) 'r) -- [11 11 11 44]
+(at (update {my.X: (+ 1 my.X) from: E}) 'my.X) -- [12 23 34 45]
+;; its other members are read from the dict, beside the column too
+(at (select {r: (first my.Y) from: E by: g}) 'r) -- [50 80]
+(at (select {r: (first (+ my.X my.Y)) from: E by: g}) 'r) -- [61 124]
+(at (select {r: my.Y from: E}) 'r) -- [50 60 70 80]
+(at (select {r: (+ my.X my.Y) from: E}) 'r) -- [61 82 103 124]
+;; and beside a column my, also with a global dict d holding foo and dd
+(set d (dict ['foo 'dd] (list [7 8 9 6] [5 5 5 5])))
+(at (select {r: (first my.X) from: M by: g}) 'r) -- [11 44]
+(at (select {r: (first (+ 0 my.X)) from: M by: g}) 'r) -- [11 44]
+(at (select {r: (count my.X) from: M by: g}) 'r) -- [3 1]
+(at (select {r: my.X from: M}) 'r) -- [11 22 33 44]
+(at (select {r: (first my.X) from: M}) 'r) -- [11]
+(at (select {r: (first my) from: M by: g}) 'r) -- [1 4]
+(at (select {r: (first d.foo) from: F by: g}) 'r) -- [1 4]
+(at (select {r: (first (+ 0 d.foo)) from: F by: g}) 'r) -- [1 4]
+(at (select {r: (count d.foo) from: F by: g}) 'r) -- [3 1]
+(at (select {r: d.foo from: F}) 'r) -- [1 2 3 4]
+(at (select {r: (first d.foo) from: F}) 'r) -- [1]
+(at (select {r: (first d.dd) from: F by: g}) 'r) -- [2 11]
+(at (select {r: d.dd from: F}) 'r) -- [2 5 9 11]
+;; to read the dict's member, bind it to a name of its own before the query
+(set myX my.X)
+(at (select {r: (first myX) from: E by: g}) 'r) -- [10 40]
+(at (select {r: myX from: E}) 'r) -- [10 20 30 40]
+;; a parameter or a let named my does not hide the exact column, as the
+;; identity form and the keyless query read it
+((fn [my] (at (select {r: (first my.X) from: E by: g}) 'r)) {X: [7 8 9 6]}) -- [11 44]
+(do (let my {X: [7 8 9 6]}) (at (select {r: (first my.X) from: E by: g}) 'r)) -- [11 44]
+
+;; no such column: the path reads the global dict
+(at (select {r: (first my.X) from: N by: g}) 'r) -- [10 40]
+(at (select {r: (first (+ 0 my.X)) from: N by: g}) 'r) -- [10 40]
+(at (select {r: (count my.X) from: N by: g}) 'r) -- [3 1]
+(at (select {r: my.X from: N}) 'r) -- [10 20 30 40]
+
+;; an accessor of a date column d is read before a column named d.dd
+(set D (table [d g] (list [2024.03.02 2024.03.05 2024.03.09 2024.04.11] [0 0 0 1])))
+(set DD (table [d d.dd g] (list [2024.03.02 2024.03.05 2024.03.09 2024.04.11] [101 102 103 104] [0 0 0 1])))
+(at (select {r: (first d.dd) from: D by: g}) 'r) -- [2 11]
+(at (select {r: (first d.dd) from: DD by: g}) 'r) -- [2 11]
+(at (select {r: d.dd from: DD}) 'r) -- [2 5 9 11]
+;; with no column d, d.dd is that column
+(set DD (table [d.dd g] (list [101 102 103 104] [0 0 0 1])))
+(at (select {r: (first d.dd) from: DD by: g}) 'r) -- [101 104]
+(set E 0)
+(set N 0)
+(set D 0)
+(set DD 0)
+(set M 0)
+(set F 0)
+(set my 0)
+(set myX 0)
+(set d 0)
