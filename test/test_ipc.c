@@ -7553,6 +7553,8 @@ static test_result_t test_ipc_cancel_outer_byte_at_nested_start(void) {
 /* busy for 300 ms on the clock, on every build, then 5 */
 #define HU_BOUNDED "(do (set __hu_t (+ (.time.mono) 300)) (while (< (.time.mono) __hu_t) 0) 5)"
 #define HU_GONE    "the client of this request hung up"
+/* a few interpreter checkpoints, far fewer than QT_SPARSE, then 3 */
+#define HU_SHORT   "(+ 1 2)"
 
 static int hu_unix_pair(int* client, int* server) {
     int fds[2];
@@ -7796,6 +7798,76 @@ static test_result_t test_ipc_hangup_nested(void) {
     TEST_ASSERT(outer_stopped, "the outer request was not stopped");
     TEST_ASSERT(nested_clean && nested_ok, "the nested request inherited the outer one's stop");
     TEST_ASSERT(outer_kept, "the nested request cleared the outer one's stop");
+    PASS();
+#else
+    SKIP("needs the DEBUG request hooks and POSIX sockets");
+#endif
+}
+
+/* On, with no --query-time: the first interpreter checkpoint of a watched
+ * request probes its client, whatever count of checkpoints earlier
+ * requests on this thread left behind; so does the outer request's first
+ * checkpoint back after a nested one.  The request is short (fewer
+ * checkpoints than QT_SPARSE), so a probe that waits for the counter's
+ * next QT_SPARSE-th visit never comes and the request finishes. */
+static test_result_t test_ipc_hangup_first_checkpoint(void) {
+#if defined(DEBUG) && !defined(RAY_OS_WINDOWS)
+    hu_reset();
+    ray_ipc_hangup_cancel_set(true);
+    TEST_ASSERT_EQ_I(ray_query_time_limit(), 0);
+    static const uint32_t primes[] = { 0, 1, 37 };
+    bool stopped[3] = { false, false, false };
+    for (int i = 0; i < 3; i++) {
+        int c, s;
+        if (tcp_loop_pair(&c, &s) != 0) { hu_reset(); SKIP("no loopback TCP pair"); }
+        hu_hang_up(&c, HU_HALF);
+        sleep_ms(20);
+        ray_test_checkpoint_skip_set(primes[i]);   /* as earlier requests left it */
+        ray_ipc_request_enter_for_test(s, -1);
+        ray_t* r = ray_eval_str(HU_SHORT);
+        stopped[i] = hu_is(r, "cancel", NULL) && ray_hangup_fired();
+        drop(r);
+        ray_ipc_request_leave_for_test();
+        close(c); close(s);
+    }
+    /* nested: the outer client leaves while the nested request runs, and
+     * the nested request moves the counter off a QT_SPARSE-th visit */
+    int c1, s1, c2, s2;
+    if (hu_unix_pair(&c1, &s1) != 0) { hu_reset(); SKIP("no socketpair"); }
+    if (hu_unix_pair(&c2, &s2) != 0) { close(c1); close(s1); hu_reset(); SKIP("no socketpair"); }
+    ray_ipc_request_enter_for_test(s1, -1);
+    ray_ipc_request_enter_for_test(s2, -1);
+    hu_hang_up(&c1, HU_CLOSE);
+    sleep_ms(20);
+    ray_t* r = ray_eval_str(HU_SHORT);
+    bool nested_ran = hu_is_i64(r, 3) && !ray_hangup_fired();
+    drop(r);
+    ray_test_checkpoint_skip_set(1);
+    ray_ipc_request_leave_for_test();
+    r = ray_eval_str(HU_SHORT);
+    bool outer_stopped = hu_is(r, "cancel", NULL) && ray_hangup_fired();
+    drop(r);
+    ray_ipc_request_leave_for_test();
+    close(s1); close(c2); close(s2);
+    /* unwatched: the setting off, a short request runs to its end */
+    int c, s;
+    if (tcp_loop_pair(&c, &s) != 0) { hu_reset(); SKIP("no loopback TCP pair"); }
+    hu_hang_up(&c, HU_HALF);
+    ray_ipc_hangup_cancel_set(false);
+    ray_test_checkpoint_skip_set(1);
+    ray_ipc_request_enter_for_test(s, -1);
+    r = ray_eval_str(HU_SHORT);
+    bool off_ran = hu_is_i64(r, 3) && !ray_hangup_fired();
+    drop(r);
+    ray_ipc_request_leave_for_test();
+    close(c); close(s);
+    hu_reset();
+    for (int i = 0; i < 3; i++)
+        TEST_ASSERT_FMT(stopped[i], "a short request entered at checkpoint count %u ran past its first checkpoint",
+                        (unsigned)primes[i]);
+    TEST_ASSERT(nested_ran, "the nested request took the outer client's hang-up");
+    TEST_ASSERT(outer_stopped, "the outer request ran past its first checkpoint back");
+    TEST_ASSERT(off_ran, "off, a short request was stopped");
     PASS();
 #else
     SKIP("needs the DEBUG request hooks and POSIX sockets");
@@ -10680,6 +10752,7 @@ const test_entry_t ipc_entries[] = {
     { "ipc/hangup_on_parallel",         test_ipc_hangup_on_parallel,             ipc_setup, ipc_teardown },
     { "ipc/hangup_fin_reset_pending",   test_ipc_hangup_fin_reset_pending,       ipc_setup, ipc_teardown },
     { "ipc/hangup_nested",              test_ipc_hangup_nested,                  ipc_setup, ipc_teardown },
+    { "ipc/hangup_first_checkpoint",    test_ipc_hangup_first_checkpoint,        ipc_setup, ipc_teardown },
     { "ipc/hangup_sync_send",           test_ipc_hangup_sync_send,               ipc_setup, ipc_teardown },
     { "ipc/listen_bind_addr",           test_ipc_listen_bind_addr,               ipc_setup, ipc_teardown },
     { "ipc/listener_port_close",        test_ipc_listener_port_close,            ipc_setup, ipc_teardown },

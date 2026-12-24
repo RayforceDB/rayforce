@@ -380,6 +380,9 @@ static _Atomic(uint32_t) g_cancel_poll_at;
 void ray_test_cancel_at_poll(uint32_t nth) {
     atomic_store_explicit(&g_cancel_poll_at, nth, memory_order_relaxed);
 }
+/* Test seam (#2505): put the calling thread's interpreter-checkpoint
+ * counter at `n`, as earlier requests leave it. */
+void ray_test_checkpoint_skip_set(uint32_t n) { t_qt_skip = n; }
 bool ray_cancel_poll(void) {
     if (RAY_UNLIKELY(atomic_load_explicit(&g_cancel_poll_at, memory_order_relaxed)) &&
         atomic_fetch_sub_explicit(&g_cancel_poll_at, 1, memory_order_relaxed) == 1)
@@ -565,9 +568,13 @@ void ray_hangup_watch_begin(ray_hangup_save_t* save, bool (*probe)(void)) {
     t_hu_fired    = false;
     t_hu_next_ns  = 0;
     t_hu_skip     = 0;
-    if (probe)
+    /* The passive slow path picks its visits by t_qt_skip, which earlier
+     * requests left anywhere: realign it so the first interpreter
+     * checkpoint probes, with or without a deadline armed. */
+    if (probe) {
+        t_qt_skip = 0;
         atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_WATCH, memory_order_release);
-    else if (save->probe)
+    } else if (save->probe)
         atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_WATCH, memory_order_acq_rel);
 }
 
@@ -587,9 +594,10 @@ void ray_hangup_watch_end(const ray_hangup_save_t* save) {
     t_hu_fired   = save->fired;
     t_hu_next_ns = 0;
     t_hu_skip    = 0;
-    if (save->probe)
+    if (save->probe) {
+        t_qt_skip = 0;   /* as at begin: the first checkpoint back probes */
         atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_WATCH, memory_order_release);
-    else
+    } else
         atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_WATCH, memory_order_acq_rel);
 }
 

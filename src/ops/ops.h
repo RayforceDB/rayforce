@@ -141,6 +141,11 @@ void     ray_hangup_watch_stop(void);
 void     ray_hangup_watch_end(const ray_hangup_save_t* save);
 bool     ray_hangup_fired(void);
 bool     ray_hangup_check(void);
+#ifdef DEBUG
+/* Test seam: the calling thread's interpreter-checkpoint counter, which
+ * picks the QT_SPARSE-th visits of a passive checkpoint (src/lang/eval.c). */
+void     ray_test_checkpoint_skip_set(uint32_t n);
+#endif
 /* The calling thread is one of the pool's workers (src/core/pool.c). */
 bool     ray_pool_on_worker(void);
 /* Pool windows that woke a worker while counting was armed (a counter),
