@@ -1970,8 +1970,11 @@ static ray_t* splay_schema_load(const char* dir, bool trace) {
 
     if (schema->type != RAY_STR) {
         ray_release(schema);
+        /* Leave room for the enclosing table, partition and root in parted.fill. */
+        char dbuf[RAY_ERR_PATH_MAX + 1];
         return ray_error("corrupt",
-            "splayed %s: .d is not a string vector (pre-cleanup format?)", dir);
+            "splayed %s: .d is not a string vector (pre-cleanup format?)",
+            ray_err_path_n(dir, dbuf, 55));
     }
     return schema;
 }

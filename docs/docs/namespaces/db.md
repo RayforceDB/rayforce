@@ -105,6 +105,8 @@ Signatures:
 
 Returns a `table` with every column memory-mapped. Generation-0 columns are read in place — zero allocation per row; a compressed (generation-2) column decodes into heap memory the first time a query reads it.
 
+If `.d` is not a string vector, the reader reports `corrupt`. It shortens long directory names to show the end of the path and the full reason.
+
 ```lisp
 (set loaded (.db.splayed.get "/tmp/weather"))
 (select {from: loaded where: (> temp 20)})

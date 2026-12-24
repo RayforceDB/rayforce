@@ -1,0 +1,25 @@
+;; @requires: posix  (mktemp, mkdir and cp)
+;; Use a relative root so TMPDIR does not affect the diagnostic lengths.
+(set R (trim (at (.sys.exec "mktemp -d rf_d_XXXXXX" 'out) 'out)))
+(count R) -- 11
+(.sys.exec (format "mkdir -p %/1/t %/2" R R)) -- 0
+(.db.splayed.set (concat R "/src") (table [x] (list [1 2])) {compress: false})
+(.sys.exec (format "cp %/src/x %/1/t/.d" R R)) -- 0
+(set G (fn [r] (.db.splayed.get (concat r "/1/t"))))
+(set F (fn [r] (.db.parted.fill r)))
+(set M (fn [f r] (try (f r) (fn [e] (at e 'msg)))))
+(set why ".d is not a string vector (pre-cleanup format?)")
+(M G R) -- (format "splayed %/1/t: %" R why)
+(M F R) -- (format "parted %: fill failed: table t (partition 1): splayed %/1/t: %" R R why)
+
+;; Pad with ./ components without exceeding the filesystem component limit.
+(set L (concat (take "./" 490) R))
+(set P (concat (take "./" 86) (concat "/" R)))
+(count L) -- 501
+(count P) -- 98
+(G L) !- corrupt
+(F P) !- corrupt
+(set shortened (fn [r] (concat "..." (take (concat r "/1/t") -52))))
+(M G L) -- (format "splayed %: %" (shortened L) why)
+(M F P) -- (format "parted %: fill failed: table t (partition 1): splayed %: %" P (shortened P) why)
+(.sys.exec (format "rm -rf %" R)) -- 0
