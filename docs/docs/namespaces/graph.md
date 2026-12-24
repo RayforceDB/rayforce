@@ -125,7 +125,7 @@ Requires that the graph was built with a weight column — otherwise returns `sc
 
 ## `.graph.k-shortest` { #graph-k-shortest }
 
-Signature: `(.graph.k-shortest g src dst k)`. Yen's algorithm — finds up to `k` shortest weighted paths between `src` and `dst`. `k` must be in `[1, 65535]`. Requires a weight column.
+Signature: `(.graph.k-shortest g src dst k)`. Yen's algorithm — finds up to `k` shortest weighted paths between `src` and `dst`. `k` must be in `[1, 65535]`. Requires a weight column. Paths are distinct by node sequence; each hop costs its cheapest parallel edge, and edges with a null weight (`0Nf`) are not used. A negative weight on any edge of the graph, reachable or not, is a `domain` error; one on a row the build dropped (a null source) is ignored, where `.graph.dijkstra` may reject it. The first query on a graph checks all its weights; later ones do not repeat that.
 
 ## `.graph.pagerank` { #graph-pagerank }
 

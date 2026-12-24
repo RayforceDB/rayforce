@@ -42,6 +42,10 @@ typedef struct ray_csr {
     int64_t  n_nodes;
     int64_t  n_edges;
     bool     sorted;       /* targets sorted per adjacency list             */
+    int64_t  row_end;      /* the entries of rows_ok lie in [0, row_end), as
+                            * the build wrote them; 0: not known (loaded)    */
+    ray_t*   rows_ok;      /* see ray_csr_weights_ok; NULL: none             */
+    ray_t*   weights_ok;
 } ray_csr_t;
 
 /* Relationship: double-indexed CSR (forward + reverse).
@@ -75,6 +79,31 @@ static inline int64_t* ray_csr_neighbors(ray_csr_t* csr, int64_t node, int64_t* 
     *out_count = o[node + 1] - o[node];
     return &t[o[node]];
 }
+
+/* What k-shortest need not check again.  Its check, a pass over every edge,
+ * is that the edges kept read rows inside the weight column and no negative
+ * weight; weights_ok is the column and rows_ok the rowmap that passed it.
+ *
+ * The CSR holds a reference of its own to both, so while they are named here
+ * neither address can come to be another vector, and a write through the
+ * vector API copies the shared block: the copy is another vector, checked
+ * when it is attached.  Other writes break rules that hold without this:
+ * through ray_data() to a block others hold, or to a mapped file from
+ * outside the engine, which itself never writes a published one again.  Whoever
+ * does either attaches the props again.  A vector over memory the engine
+ * does not own (mmod 2, arena) proves nothing and is not remembered.
+ *
+ * Plain fields: one thread evaluates at a time (ray_runtime_create) and
+ * pmap runs no graph query on a worker.  Under shared counts nothing is
+ * remembered.  ray_rel_set_props and ray_rel_free drop weights_ok. */
+static inline bool ray_csr_weights_ok(const ray_csr_t* csr, const ray_t* col) {
+    return csr->weights_ok == col && csr->rows_ok == csr->rowmap;
+}
+/* The rows of the rowmap lie in [0, answer); 0: not known. */
+static inline int64_t ray_csr_row_end(const ray_csr_t* csr) {
+    return csr->rows_ok == csr->rowmap ? csr->row_end : 0;
+}
+void ray_csr_set_weights_ok(ray_csr_t* csr, ray_t* col);   /* col passed, with the rowmap */
 
 /* Edge count from which ray_rel_from_edges / ray_rel_build count and
  * scatter on the pool (csr.c); below it the build is serial.  Tests move
