@@ -59,6 +59,7 @@
 #include "mem/heap.h"       /* ray_alloc_fail_set_for_test: frame building out of memory */
 #include "store/serde.h"   /* RAY_SERDE_WIRE_VERSION: the listen probe */
 #include "mem/sys.h"
+#include "core/timer.h"   /* ray_time_now_ms */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,6 +76,7 @@
 #  include <signal.h>
 #  include <errno.h>
 #  include <sys/ioctl.h>
+#  include <pthread.h>
 #  if defined(__APPLE__)
 #    include <util.h>
 #  else
@@ -756,7 +758,7 @@ static test_result_t test_repl_create_inherits_profile(void) {
  * ray_repl_t* has term==NULL and ray_repl_run picks the run_piped
  * branch.  This is the only seam through which piped semantics are
  * unit-testable without a child process. */
-static int run_piped_with_input(const char* script) {
+static int run_piped_impl(const char* script, bool mute) {
     int p[2];
     if (pipe(p) != 0) return -1;
 
@@ -776,13 +778,13 @@ static int run_piped_with_input(const char* script) {
     clearerr(stdin);
 
     mute_state_t m;
-    begin_mute(&m);
+    if (mute) begin_mute(&m);
     ray_repl_t* repl = ray_repl_create(NULL);
     if (repl) {
         ray_repl_run(repl);
         ray_repl_destroy(repl);
     }
-    end_mute(&m);
+    if (mute) end_mute(&m);
 
     /* Restore stdin. */
     fflush(stdin);
@@ -791,6 +793,32 @@ static int run_piped_with_input(const char* script) {
     clearerr(stdin);
     return repl ? 0 : -1;
 }
+
+static int run_piped_with_input(const char* script) {
+    return run_piped_impl(script, true);
+}
+
+static int cap_err_begin(char* path, int32_t cap_path);
+static int32_t cap_err_end(int saved_fd, const char* path,
+                           char* out, int32_t cap);
+
+/* Run `script` through run_piped with stdout and stderr captured into
+ * out and err, so tests can compare what a user would see. */
+static int run_piped_capture(const char* script, char* out, int32_t out_cap,
+                             char* err, int32_t err_cap) {
+    char path[256], epath[256];
+    int so = cap_begin(path, sizeof path);
+    int se = cap_err_begin(epath, sizeof epath);
+    int rc = run_piped_impl(script, false);
+    cap_err_end(se, epath, err, err_cap);
+    cap_end(so, path, out, out_cap);
+    return rc;
+}
+
+/* Exact comparison of a captured stream.  The failure message shows at
+ * most 1500 bytes of it, so it fits the test failure buffer. */
+#define PIPED_EQ(got, want) TEST_ASSERT_FMT(strcmp((got), (want)) == 0,  \
+    "%s: \"%.1500s\", want \"%.200s\"", #got, (got), (want))
 
 /* ─── REPL children: a fresh process, never a forked copy ─────────── */
 
@@ -809,10 +837,37 @@ static int run_piped_with_input(const char* script) {
 #ifndef RAY_OS_WINDOWS
 const char* test_self_exe(void);   /* test/main.c */
 
-static void repl_exec_child(const char* variant) {
+/* Run in the child: what TERM names decides between the line editor and the
+ * plain cooked prompt, so no test leaves it to the environment.  NULL unsets
+ * it. */
+static void pty_child_term(const char* term) {
+    if (term) setenv("TERM", term, 1);
+    else unsetenv("TERM");
+}
+
+static void repl_exec_child_term(const char* variant, const char* term) {
+    pty_child_term(term);
     const char* exe = test_self_exe();
     execl(exe, exe, "--repl-child", variant, (char*)NULL);
     _exit(127);
+}
+
+/* A REPL child whose terminal, if it has one, is a capable one. */
+static void repl_exec_child(const char* variant) {
+    repl_exec_child_term(variant, "xterm-256color");
+}
+#endif
+
+#ifndef RAY_OS_WINDOWS
+/* The thread of a "-sigthread" REPL child that takes its SIGINTs. */
+static void* repl_child_sigint_thread(void* arg) {
+    (void)arg;
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+    for (;;) pause();
+    return NULL;
 }
 #endif
 
@@ -821,9 +876,23 @@ int repl_child_main(const char* variant) {
     (void)variant;
     return 2;
 #else
+    bool sigthread = strcmp(variant, "poll-sigthread") == 0 ||
+                     strcmp(variant, "nopoll-sigthread") == 0;
+    if (sigthread) variant = variant[0] == 'p' ? "poll" : "nopoll";
     bool rt_poll  = strcmp(variant, "poll-rt") == 0 || strcmp(variant, "piped-listen") == 0;
     bool use_poll = rt_poll || strcmp(variant, "poll") == 0;
     if (!use_poll && strcmp(variant, "nopoll") != 0) return 2;
+    if (sigthread) {
+        /* Blocked here, before the runtime starts its workers, which inherit
+         * the mask: only the thread below takes SIGINT. */
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGINT);
+        pthread_sigmask(SIG_BLOCK, &set, NULL);
+        pthread_t t;
+        if (pthread_create(&t, NULL, repl_child_sigint_thread, NULL) != 0) return 1;
+        pthread_detach(t);
+    }
     ray_runtime_create(0, NULL);
     ray_poll_t* poll = use_poll ? ray_poll_create() : NULL;
     if (use_poll && !poll) { ray_runtime_destroy(__RUNTIME); return 1; }
@@ -1158,14 +1227,213 @@ static test_result_t test_repl_run_piped_empty(void) {
 /* Blank lines and `;;` comments between expressions — both must be
  * tolerated by the piped accumulator without confusing bracket state. */
 static test_result_t test_repl_run_piped_comments_blank(void) {
-    TEST_ASSERT_EQ_I(run_piped_with_input(
+    char out[4096], err[4096];
+    TEST_ASSERT_EQ_I(run_piped_capture(
         ";; first\n"
         "\n"
         "(+ 1 2)\n"
         "\n"
-        ";; trailing\n"), 0);
+        ";; trailing\n", out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "3\n");
+    PIPED_EQ(err, "");
     PASS();
 }
+
+/* A submission of only whitespace and `;` comments is nothing to
+ * evaluate (#3114): no "no expression" diagnostic, whether it comes at
+ * the start, between forms, or last, with or without a newline. */
+static test_result_t test_repl_run_piped_comment_only(void) {
+    static const struct { const char* in; const char* out; } cases[] = {
+        { "; hello\n(+ 1 2)\n",           "3\n" },
+        { ";a\n;b\n",                      ""    },
+        { "; Filter rows\n",               ""    },
+        { "; no newline",                  ""    },
+        { "(+ 1 2)\n; trailing",           "3\n" },
+        { "   \n\t\n(+ 1 2)\n \t \n",      "3\n" },
+        { "  ",                            ""    },
+        { "(+ 1 2)\n  ; c\n(+ 3 4)\n",     "3\n7\n" },
+        { "  ; indented ;; and more\r\n1\n", "1\n" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char out[4096], err[4096];
+        TEST_ASSERT_EQ_I(run_piped_capture(cases[i].in, out, sizeof out,
+                                           err, sizeof err), 0);
+        TEST_ASSERT_FMT(strcmp(out, cases[i].out) == 0,
+                        "case %zu: stdout \"%.1500s\", want \"%.200s\"",
+                        i, out, cases[i].out);
+        TEST_ASSERT_FMT(err[0] == '\0', "case %zu: stderr \"%.1500s\"", i, err);
+    }
+    PASS();
+}
+
+/* Comments inside a form, and `;` inside a string, are not blank lines:
+ * they stay part of the expression. */
+static test_result_t test_repl_run_piped_comment_in_form(void) {
+    char out[4096], err[4096];
+    TEST_ASSERT_EQ_I(run_piped_capture("(+ 3\n; middle\n4)\n",
+                                       out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "7\n");
+    TEST_ASSERT_EQ_I(run_piped_capture("(+ 3\n; middle\n4)",
+                                       out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "7\n");
+    TEST_ASSERT_EQ_I(run_piped_capture("\";hello\"\n",
+                                       out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "\";hello\"\n");
+    TEST_ASSERT_EQ_I(run_piped_capture("(+ 1 2) ; inline\n",
+                                       out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "3\n");
+    PASS();
+}
+
+/* A top-level string may span lines (#3119): the pipe holds the whole
+ * literal through its closing quote, as the file runner reads it, so a
+ * line inside it -- blank, a `;`, an escaped quote, `exit` -- is part of
+ * the string and never input of its own. */
+static test_result_t test_repl_run_piped_multiline_string(void) {
+    static const struct { const char* in; const char* out; } cases[] = {
+        { "\"a\n;b\"\n",                    "\"a\n;b\"\n" },
+        { "\"a\n\n;b\"\n",                  "\"a\n\n;b\"\n" },
+        { "\"a\\\"\n;b\"\n",                "\"a\"\n;b\"\n" },
+        { "\"a\n;b\"\n(+ 1 2)\n",           "\"a\n;b\"\n3\n" },
+        { "; c\n\"a\n;b\"\n; d\n",          "\"a\n;b\"\n" },
+        { "\"a\nexit\n\"\n1\n",             "\"a\nexit\n\"\n1\n" },
+        { "\"a\n:q\n\\\\\\\\\n\"\n1\n",     "\"a\n:q\n\\\\\n\"\n1\n" },
+        { "\"a\\\n;b\"\n2\n",               "\"a\\\n;b\"\n2\n" },
+        { "(count \"a\n;b\")\n",            "4\n" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char out[4096], err[4096];
+        TEST_ASSERT_EQ_I(run_piped_capture(cases[i].in, out, sizeof out,
+                                           err, sizeof err), 0);
+        TEST_ASSERT_FMT(strcmp(out, cases[i].out) == 0,
+                        "case %zu: stdout \"%.1500s\", want \"%.200s\"",
+                        i, out, cases[i].out);
+        TEST_ASSERT_FMT(err[0] == '\0', "case %zu: stderr \"%.1500s\"", i, err);
+    }
+    PASS();
+}
+
+/* A string still open at EOF is one submission and one diagnostic. */
+static test_result_t test_repl_run_piped_multiline_string_eof(void) {
+    char out[4096], err[4096];
+    TEST_ASSERT_EQ_I(run_piped_capture("\"a\n;b", out, sizeof out,
+                                       err, sizeof err), 0);
+    PIPED_EQ(out,
+        "\n  \xc3\x97 Error: parse\n\n"
+        "   \xe2\x95\xad\xe2\x94\x80[repl:1:1]\n"
+        " 1 \xe2\x94\x82 \"a\n"
+        "   \xe2\x94\x82 \xe2\x96\xb2\n"
+        "   \xe2\x94\x82 \xe2\x95\xb0\xe2\x94\x80 parse: parse: unterminated string "
+        "(opened at byte 0): expected a closing '\"' at byte 5\n"
+        "   \xe2\x95\xb0\xe2\x94\x80 in parse\n\n");
+    PIPED_EQ(err, "");
+    PASS();
+}
+
+/* A char literal holds any byte, a quote, a `;` or a bracket included
+ * ('"', '\"', ';', '(', '\042'): it opens no string, comment or form, so
+ * each line stays a submission of its own and `exit` still stops.  A
+ * quoted symbol ('AAPL) is not a char literal. */
+static test_result_t test_repl_run_piped_char_literal(void) {
+    static const struct { const char* in; const char* out; } cases[] = {
+        { "'\"'\n(+ 1 2)\nexit\n5\n",          "\"\"\"\n3\n" },
+        { "'\\\"'\n(+ 1 2)\nexit\n5\n",        "\"\"\"\n3\n" },
+        { "(count '\"')\n9\n",                 "1\n9\n" },
+        { "';'\n(+ 1 2)\n",                    "\";\"\n3\n" },
+        { "'('\n(+ 1 2)\n",                    "\"(\"\n3\n" },
+        { "'\\042'\n(+ 1 2)\nexit\n5\n",       "\"\"\"\n3\n" },
+        { "'\\''\n(+ 1 2)\n",                  "\"'\"\n3\n" },
+        { "'AAPL\n(+ 1 2)\n",                  "AAPL\n3\n" },
+        { "(list 'AAPL '\"' \"x;y\")\n(+ 1 2)\n", "(AAPL \"\"\" \"x;y\")\n3\n" },
+        { "'\"abc\"\n(+ 1 2)\n",               "\"abc\"\n3\n" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char out[4096], err[4096];
+        TEST_ASSERT_EQ_I(run_piped_capture(cases[i].in, out, sizeof out,
+                                           err, sizeof err), 0);
+        TEST_ASSERT_FMT(strcmp(out, cases[i].out) == 0,
+                        "case %zu: stdout \"%.1500s\", want \"%.200s\"",
+                        i, out, cases[i].out);
+        TEST_ASSERT_FMT(err[0] == '\0', "case %zu: stderr \"%.1500s\"", i, err);
+    }
+    PASS();
+}
+
+/* Genuine syntax errors are still reported, blank-line skipping aside. */
+static test_result_t test_repl_run_piped_syntax_errors(void) {
+    char out[4096], err[4096];
+    TEST_ASSERT_EQ_I(run_piped_capture("; c\n)\n(+ 1 2)\n",
+                                       out, sizeof out, err, sizeof err), 0);
+    TEST_ASSERT_FMT(strstr(out, "unexpected ')' with no list open") != NULL,
+                    "stdout \"%.1500s\"", out);
+    TEST_ASSERT_FMT(strstr(out, "no expression") == NULL, "stdout \"%.1500s\"", out);
+    TEST_ASSERT_FMT(strlen(out) >= 2 && strcmp(out + strlen(out) - 2, "3\n") == 0,
+                    "stdout \"%.1500s\"", out);
+
+    TEST_ASSERT_EQ_I(run_piped_capture("(+ 1 2",
+                                       out, sizeof out, err, sizeof err), 0);
+    TEST_ASSERT_FMT(strstr(out, "unterminated list") != NULL, "stdout \"%.1500s\"", out);
+
+    TEST_ASSERT_EQ_I(run_piped_capture("(+ 1 2\n; open\n",
+                                       out, sizeof out, err, sizeof err), 0);
+    TEST_ASSERT_FMT(strstr(out, "unterminated list") != NULL, "stdout \"%.1500s\"", out);
+    PASS();
+}
+
+#ifndef RAY_OS_WINDOWS
+/* The writer hands the comment and the form over in pieces, with pauses,
+ * so lines reach the reader across several reads. */
+typedef struct { int fd; const char* const* chunks; } piped_chunks_t;
+
+static void* piped_chunk_writer(void* arg) {
+    piped_chunks_t* c = (piped_chunks_t*)arg;
+    for (size_t i = 0; c->chunks[i]; i++) {
+        if (write(c->fd, c->chunks[i], strlen(c->chunks[i])) < 0) break;
+        usleep(20 * 1000);
+    }
+    close(c->fd);
+    return NULL;
+}
+
+static test_result_t test_repl_run_piped_comment_partial_reads(void) {
+    static const char* const chunks[] = {
+        "; hel", "lo\n", "  ", "\n(+ 1", " 2)\n", "; tail", NULL
+    };
+    int p[2];
+    TEST_ASSERT_FMT(pipe(p) == 0, "no pipe");
+    piped_chunks_t c = { p[1], chunks };
+
+    fflush(stdin);
+    int saved_in = dup(fileno(stdin));
+    TEST_ASSERT_FMT(saved_in >= 0, "no dup");
+    dup2(p[0], fileno(stdin));
+    close(p[0]);
+    clearerr(stdin);
+
+    pthread_t t;
+    TEST_ASSERT_FMT(pthread_create(&t, NULL, piped_chunk_writer, &c) == 0,
+                    "no writer thread");
+
+    char path[256], epath[256], out[4096], err[4096];
+    int so = cap_begin(path, sizeof path);
+    int se = cap_err_begin(epath, sizeof epath);
+    ray_repl_t* repl = ray_repl_create(NULL);
+    if (repl) { ray_repl_run(repl); ray_repl_destroy(repl); }
+    cap_err_end(se, epath, err, sizeof err);
+    cap_end(so, path, out, sizeof out);
+    pthread_join(t, NULL);
+
+    fflush(stdin);
+    dup2(saved_in, fileno(stdin));
+    close(saved_in);
+    clearerr(stdin);
+
+    TEST_ASSERT_NOT_NULL(repl);
+    PIPED_EQ(out, "3\n");
+    PIPED_EQ(err, "");
+    PASS();
+}
+#endif
 
 /* Exit command `\\` terminates the loop immediately. */
 static test_result_t test_repl_run_piped_exit_backslash(void) {
@@ -1858,6 +2126,549 @@ static test_result_t test_repl_help_name(void) {
     PASS();
 }
 
+/* `:ns` — list namespaces and their members (#3075).  Bare `:ns` lists
+ * all namespaces with descriptions; `:ns .csv` lists members with FQN,
+ * args, and summaries.  Also exercises the long-name guard in
+ * print_ns_flat (buffer overflow fix). */
+static test_result_t test_repl_ns(void) {
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    char path[256];
+    char buf[65536];
+
+    /* Bare :ns — lists namespaces */
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch("ns", strlen("ns"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, ".csv") != NULL, "no .csv in :ns output");
+    TEST_ASSERT_FMT(strstr(buf, ".sys") != NULL, "no .sys in :ns output");
+    TEST_ASSERT_FMT(strstr(buf, "namespaces") != NULL, "no count in :ns output");
+
+    /* :ns .csv — lists members */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("ns .csv", strlen("ns .csv"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, ".csv.read") != NULL, "no .csv.read in :ns .csv output");
+    TEST_ASSERT_FMT(strstr(buf, ".csv.write") != NULL, "no .csv.write in :ns .csv output");
+
+    /* :ns on a dict with a key > 512 chars — exercises the print_ns_flat
+     * truncation guard.  The long key must print "(name too long)" and the
+     * short key must still appear.  Without the guard this overflows. */
+    {
+        char eval_buf[700];
+        char long_key[600];
+        memset(long_key, 'a', sizeof long_key - 1);
+        long_key[sizeof long_key - 1] = '\0';
+        snprintf(eval_buf, sizeof eval_buf,
+                 "(set zz_nstest (dict [%s b] [1 2]))", long_key);
+        ray_t* eval_r = ray_eval_str(eval_buf);
+        TEST_ASSERT_FMT(eval_r && !RAY_IS_ERR(eval_r), "dict setup failed");
+        if (eval_r) ray_release(eval_r);
+
+        saved = cap_begin(path, sizeof path);
+        r = ray_syscmd_dispatch("ns zz_nstest", strlen("ns zz_nstest"), &ctx, false);
+        if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+        cap_end(saved, path, buf, sizeof buf);
+        TEST_ASSERT_FMT(strstr(buf, "(name too long)") != NULL,
+                        "guard did not fire for long key, output:\n%.1000s", buf);
+        TEST_ASSERT_FMT(strstr(buf, "zz_nstest.b") != NULL,
+                        "short key missing after long key, output:\n%.1000s", buf);
+
+        /* cleanup */
+        ray_t* del_r = ray_eval_str("(set zz_nstest null)");
+        if (del_r) ray_release(del_r);
+    }
+
+    /* :ns nonexistent — clean error */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("ns .nonexistent", strlen("ns .nonexistent"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "not a namespace") != NULL || strstr(buf, "not found") != NULL,
+                    "no error for nonexistent namespace");
+
+    ray_repl_destroy(repl);
+    PASS();
+}
+
+/* `:example` — usage examples for builtins (#3075). */
+static test_result_t test_repl_example(void) {
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    char path[256];
+    char buf[8192];
+
+    /* :example select — shows examples */
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch("example select", strlen("example select"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "select") != NULL, "no select in :example select output");
+    TEST_ASSERT_FMT(strstr(buf, "from:") != NULL, "no from: in :example select output");
+
+    /* :example with no arg — lists available */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("example", strlen("example"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "Available:") != NULL, "no Available: in bare :example output");
+
+    /* :example nonexistent — clean error */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("example zznope", strlen("example zznope"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "no examples") != NULL, "no error for unknown example");
+
+    ray_repl_destroy(repl);
+    PASS();
+}
+
+/* `:syntax` — syntax reference topics (#3075). */
+static test_result_t test_repl_syntax(void) {
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    char path[256];
+    char buf[8192];
+
+    /* Bare :syntax — overview */
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch("syntax", strlen("syntax"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "Lisp-like") != NULL, "no overview in bare :syntax");
+    TEST_ASSERT_FMT(strstr(buf, "semantics") != NULL, "overview does not list the semantics topic");
+
+    /* :syntax fn — multi-expression example uses let, not set (#3086) */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("syntax fn", strlen("syntax fn"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "(let y (* x 2))") != NULL, "fn example does not use let");
+    TEST_ASSERT_FMT(strstr(buf, "(set y (* x 2))") == NULL, "fn example still uses set");
+
+    /* :syntax select — query DSL */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("syntax select", strlen("syntax select"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "from:") != NULL, "no from: in :syntax select");
+    TEST_ASSERT_FMT(strstr(buf, "where:") != NULL, "no where: in :syntax select");
+
+    /* :syntax types — data type literals */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("syntax types", strlen("syntax types"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "Vector:") != NULL, "no Vector: in :syntax types");
+    TEST_ASSERT_FMT(strstr(buf, "Dict:") != NULL, "no Dict: in :syntax types");
+
+    /* :syntax semantics — evaluation, scoping, nulls, output (#3086) */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("syntax semantics", strlen("syntax semantics"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "six significant digits") != NULL, "no println precision in :syntax semantics");
+    TEST_ASSERT_FMT(strstr(buf, "→ LIST") != NULL, "no vector/list contrast in :syntax semantics");
+    TEST_ASSERT_FMT(strstr(buf, "let did not leak") != NULL, "no let scoping demo in :syntax semantics");
+    TEST_ASSERT_FMT(strstr(buf, "→ i32") != NULL, "no temporal type in :syntax semantics");
+
+    /* :syntax unknown — lists available topics */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("syntax zznope", strlen("syntax zznope"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "unknown topic") != NULL, "no error for unknown syntax topic");
+
+    ray_repl_destroy(repl);
+    PASS();
+}
+
+/* `:syntax semantics` — behavioral coverage (#3086 review): the documented
+ * expressions evaluate to the documented results. Assertions are boolean
+ * evals, so they check values rather than wording. Global names are unique
+ * because tests share a worker process. */
+static bool sem_eval_true(const char* expr) {
+    ray_t* r = ray_eval_str(expr);
+    bool ok = r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return ok;
+}
+
+static test_result_t test_repl_syntax_semantics_eval(void) {
+    ray_t* r;
+
+    /* (list ...) answers a LIST; as converts it to a typed vector */
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (list 5 1)) 'LIST)"), "list is not LIST");
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (as 'I64 (list 5 1))) 'I64)"), "as I64 did not convert");
+
+    /* vector if keeps the type; a scalar if inside map with a generic null does not */
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (if [true false] [1.0 2.0] null)) 'F64)"), "vector if is not F64");
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (map (fn [v] (if (> v 1.0) v null)) [1.0 2.0])) 'LIST)"), "map null if is not LIST");
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (map (fn [v] (if (> v 1.0) v 0Nf)) [1.0 2.0])) 'F64)"), "map 0Nf if is not F64");
+
+    /* batched dict lookup answers LIST; as converts it; a scalar missing key is null */
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (at (dict [a b] [1.5 2.5]) [a b])) 'LIST)"), "batched lookup is not LIST");
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (as 'F64 (at (dict [a b] [1.5 2.5]) [a b]))) 'F64)"), "as on lookup is not F64");
+    TEST_ASSERT_FMT(sem_eval_true("(nil? (at (dict [a b] [1.5 2.5]) 'c))"), "missing key is not null");
+
+    /* nulls: typed nulls rank lowest, equality accepts the generic null,
+     * == does not vectorize, nil? does */
+    TEST_ASSERT_FMT(sem_eval_true("(< 0Nf 1)"), "typed null did not rank lowest");
+    TEST_ASSERT_FMT(sem_eval_true("(not (== 1 null))"), "equality with null gave true");
+    TEST_ASSERT_FMT(sem_eval_true("(not (== (lag [1.0 2.0]) null))"), "== vectorized");
+    TEST_ASSERT_FMT(sem_eval_true("(== (at (nil? (lag [1.0 2.0])) 0) true)"), "nil? did not vectorize");
+
+    /* date subtraction answers i32 days */
+    TEST_ASSERT_FMT(sem_eval_true("(== (type (- 2025.01.20 2025.01.15)) 'i32)"), "date diff is not i32");
+
+    /* scoping: let does not leak, parameters shadow, globals are preserved */
+    r = ray_eval_str("(set _sem_y 7)");
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "set _sem_y failed");
+    ray_release(r);
+    r = ray_eval_str("(set _sem_g (fn [a] (let _sem_y 99) (+ a _sem_y)))");
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "set _sem_g failed");
+    ray_release(r);
+    TEST_ASSERT_FMT(sem_eval_true("(== (_sem_g 1) 100)"), "let fn gave a wrong result");
+    TEST_ASSERT_FMT(sem_eval_true("(== _sem_y 7)"), "let leaked into the global");
+    TEST_ASSERT_FMT(sem_eval_true("(== ((fn [_sem_y] (+ _sem_y 1)) 5) 6)"), "parameter shadowing failed");
+    TEST_ASSERT_FMT(sem_eval_true("(== _sem_y 7)"), "parameter leaked into the global");
+
+    /* intentional errors, tested separately from the runnable examples */
+    r = ray_eval_str("(>= null 2025.01.01)");
+    TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "generic null ordering comparison did not error");
+    if (r) ray_error_free(r);
+    r = ray_eval_str("[(+ 1 2)]");
+    TEST_ASSERT_FMT(r && RAY_IS_ERR(r), "call inside a vector literal did not error");
+    if (r) ray_error_free(r);
+
+    PASS();
+}
+
+/* `:syntax semantics` paste regression (#3086 review, second round): render
+ * the topic, feed its indented lines UNCHANGED through the piped REPL, and
+ * compare the printed answers with the trailing "; → X" / "; prints X"
+ * annotations as one contiguous block. Dropping the ";" from an annotation
+ * breaks both the parse and this comparison; a runnable line without an
+ * annotation fails the extraction. Intentional errors live in prose, not in
+ * the pasted lines. */
+static test_result_t test_repl_syntax_semantics_paste(void) {
+    /* Render the topic. */
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    char path[256];
+    static char topic[8192];
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch("syntax semantics", strlen("syntax semantics"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, topic, sizeof topic);
+    ray_repl_destroy(repl);
+
+    /* Collect the runnable lines (indented, non-blank) unchanged, plus their
+     * annotated expectations; every runnable line must carry one. */
+    static char input[8192];
+    static char expected[64][128];
+    static char block[8192];
+    size_t in_len = 0, block_len = 0;
+    int n = 0;
+    for (char* p = topic; *p; ) {
+        char* nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        if (p[0] == ' ' && p[1] == ' ' && p[2] != '\0') {
+            char* mark = strstr(p, "; → ");
+            size_t mark_len = strlen("; → ");
+            if (!mark) { mark = strstr(p, "; prints "); mark_len = strlen("; prints "); }
+            TEST_ASSERT_FMT(mark != NULL, "runnable line without annotation: %.64s", p);
+            const char* exp = mark + mark_len;
+            TEST_ASSERT_FMT(n < 64 && strlen(exp) < 128, "too many or long annotations");
+            strcpy(expected[n], exp);
+            size_t el = strlen(expected[n]);
+            while (el > 0 && (expected[n][el-1] == ' ' || expected[n][el-1] == '\r' || expected[n][el-1] == '\t'))
+                expected[n][--el] = '\0';
+            int w = snprintf(input + in_len, sizeof input - in_len, "%s\n", p);
+            TEST_ASSERT_FMT(w > 0 && in_len + (size_t)w < sizeof input, "input overflow");
+            in_len += (size_t)w;
+            w = snprintf(block + block_len, sizeof block - block_len, "%s\n", expected[n]);
+            TEST_ASSERT_FMT(w > 0 && block_len + (size_t)w < sizeof block, "block overflow");
+            block_len += (size_t)w;
+            n++;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    TEST_ASSERT_FMT(n >= 40, "too few runnable lines extracted: %d", n);
+
+    /* Feed the lines unchanged through the piped REPL, capturing stdout. */
+    static char out[8192];
+    saved = cap_begin(path, sizeof path);
+    int rc = run_piped_impl(input, false);
+    cap_end(saved, path, out, sizeof out);
+    TEST_ASSERT_EQ_I(rc, 0);
+
+    /* The printed answers must appear as one contiguous block, in order. */
+    TEST_ASSERT_FMT(strstr(out, block) != NULL, "pasted output does not match the annotations");
+    PASS();
+}
+
+/* `:howto` — task-oriented recipes (#3075). */
+static test_result_t test_repl_howto(void) {
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    char path[256];
+    char buf[8192];
+
+    /* Bare :howto — lists topics */
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch("howto", strlen("howto"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "join") != NULL, "no join in :howto topic list");
+    TEST_ASSERT_FMT(strstr(buf, "csv") != NULL, "no csv in :howto topic list");
+
+    /* :howto join — runnable example with expected output */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("howto join", strlen("howto join"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "inner-join") != NULL, "no inner-join in :howto join");
+    TEST_ASSERT_FMT(strstr(buf, "Expected output") != NULL, "no Expected output in :howto join");
+
+    /* :howto unknown — lists available */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("howto zznope", strlen("howto zznope"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "unknown topic") != NULL, "no error for unknown howto topic");
+
+    ray_repl_destroy(repl);
+    PASS();
+}
+
+/* The recipes of :syntax, :howto and :example, pasted as printed (#3075).
+ * Each topic is rendered, and its indented lines go UNCHANGED through the
+ * piped REPL of a runtime of its own, so a recipe can lean only on what its
+ * topic defines. */
+static void render_cmd(const char* cmd, char* out, size_t cap) {
+    char path[256];
+    ray_repl_t* repl = ray_repl_create(NULL);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch(cmd, strlen(cmd), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, out, (int32_t)cap);
+    ray_repl_destroy(repl);
+}
+
+static void paste_fresh(const char* input, char* out, size_t cap) {
+    char path[256];
+    repl_teardown();
+    repl_setup();
+    int saved = cap_begin(path, sizeof path);
+    run_piped_impl(input, false);
+    cap_end(saved, path, out, (int32_t)cap);
+}
+
+/* The indented lines of a rendered topic.  With `stated`, only those of the
+ * paragraphs that state a result: the others may be call shapes, or read
+ * tables and files the topic leaves to the reader. */
+static void topic_lines(const char* topic, bool stated, char* out, size_t cap) {
+    size_t n = 0;
+    out[0] = '\0';
+    for (const char* p = topic; *p; ) {
+        const char* end = p;
+        while (strncmp(end, "  ", 2) == 0) {
+            const char* nl = strchr(end, '\n');
+            end = nl ? nl + 1 : end + strlen(end);
+        }
+        if (end == p) {
+            const char* nl = strchr(p, '\n');
+            p = nl ? nl + 1 : p + strlen(p);
+            continue;
+        }
+        const char* mark = strstr(p, "→");
+        if ((!stated || (mark && mark < end)) && n + (size_t)(end - p) < cap) {
+            memcpy(out + n, p, (size_t)(end - p));
+            n += (size_t)(end - p);
+            out[n] = '\0';
+        }
+        p = end;
+    }
+}
+
+/* Every topic: a result is stated in a comment, "; → X", and the pasted
+ * lines print the stated results in the stated order. */
+static test_result_t test_repl_help_results_paste(void) {
+    static char list[2048], topic[16384], input[16384], out[16384];
+    const char* cmds[] = { "syntax", "howto" };
+    int results = 0;
+    for (size_t c = 0; c < 2; c++) {
+        char cmd[128];
+        snprintf(cmd, sizeof cmd, "%s zznope", cmds[c]);
+        render_cmd(cmd, list, sizeof list);
+        char* name = strstr(list, "Available: ");
+        TEST_ASSERT_FMT(name != NULL, "no topic list in:\n%.1500s", list);
+        name += strlen("Available: ");
+        name[strcspn(name, "\n")] = '\0';
+        while (*name) {
+            size_t len = strcspn(name, ", ");
+            snprintf(cmd, sizeof cmd, "%s %.*s", cmds[c], (int)len, name);
+            name += len;
+            name += strspn(name, ", ");
+            render_cmd(cmd, topic, sizeof topic);
+            for (const char* p = topic; (p = strstr(p, "→")); p += strlen("→"))
+                TEST_ASSERT_FMT(p - topic >= 2 && memcmp(p - 2, "; ", 2) == 0,
+                                ":%s: a result outside a comment: %.40s", cmd, p);
+            topic_lines(topic, true, input, sizeof input);
+            if (!input[0]) continue;
+            paste_fresh(input, out, sizeof out);
+            const char* at = out;
+            for (const char* p = input; (p = strstr(p, "; → ")); ) {
+                p += strlen("; → ");
+                char want[128];
+                int w = snprintf(want, sizeof want, "%.*s\n", (int)strcspn(p, "\n"), p);
+                TEST_ASSERT_FMT(w > 1 && (size_t)w < sizeof want, ":%s: bad result", cmd);
+                /* a whole printed line */
+                const char* hit = strstr(at, want);
+                while (hit && hit != out && hit[-1] != '\n') hit = strstr(hit + 1, want);
+                TEST_ASSERT_FMT(hit != NULL, ":%s does not print %sbut:\n%.1500s", cmd, want, out);
+                at = hit + w;
+                results++;
+            }
+        }
+    }
+    TEST_ASSERT_FMT(results >= 50, "only %d stated results", results);
+    PASS();
+}
+
+/* The recipes that define their own tables, whole, and the rows they print. */
+static test_result_t test_repl_help_tables_paste(void) {
+    static char topic[8192], input[8192], out[16384];
+    const struct { const char* cmd; const char* want[10]; } t[] = {
+        { "example pivot", {
+            "│ Symbol │ buy │         sell         │\n",
+            "│ AAPL   │ 100 │ 50                   │\n",
+            "│ GOOG   │ 200 │ 75                   │\n" } },
+        { "howto aggregate", {
+            "│ Symbol │           total            │\n", "│ AAPL   │ 180                        │\n",
+            "│ GOOG   │ 275                        │\n",
+            "│ AAPL   │ 180   │ 152.33    │ 3      │\n", "│ GOOG   │ 275   │ 282.5     │ 2      │\n",
+            "│ AAPL   │ buy  │ 130                 │\n", "│ GOOG   │ buy  │ 200                 │\n",
+            "│ AAPL   │ sell │ 50                  │\n", "│ GOOG   │ sell │ 75                  │\n" } },
+    };
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) {
+        render_cmd(t[i].cmd, topic, sizeof topic);
+        topic_lines(topic, false, input, sizeof input);
+        paste_fresh(input, out, sizeof out);
+        const char* at = out;
+        for (size_t j = 0; j < 10 && t[i].want[j]; j++) {
+            const char* hit = strstr(at, t[i].want[j]);
+            TEST_ASSERT_FMT(hit != NULL, ":%.100s does not print %.200sbut:\n%.1500s", t[i].cmd, t[i].want[j], out);
+            at = hit + strlen(t[i].want[j]);
+        }
+    }
+
+    /* :howto join draws its two results: header, types and rows as printed */
+    render_cmd("howto join", topic, sizeof topic);
+    char* keys = strstr(topic, "Key points:");
+    TEST_ASSERT_NOT_NULL(keys);
+    *keys = '\0';
+    static char drawn[4096];
+    size_t n = 0, rows = 0;
+    input[0] = drawn[0] = '\0';
+    for (char* line = strtok(topic, "\n"); line; line = strtok(NULL, "\n")) {
+        if (strncmp(line, "  │", strlen("  │")) == 0) {
+            n += (size_t)snprintf(drawn + n, sizeof drawn - n, "%s\n", line + 2);
+            rows++;
+        } else if (strncmp(line, "  (", 3) == 0 || strncmp(line, "   ", 3) == 0) {
+            strcat(strcat(input, line), "\n");
+        }
+    }
+    TEST_ASSERT_EQ_I((int)rows, 11);
+    paste_fresh(input, out, sizeof out);
+    const char* at = out;
+    for (char* line = strtok(drawn, "\n"); line; line = strtok(NULL, "\n")) {
+        const char* hit = strstr(at, line);
+        TEST_ASSERT_FMT(hit != NULL, ":howto join does not print %.200s but:\n%.1500s", line, out);
+        at = hit + strlen(line);
+    }
+    PASS();
+}
+
+/* What :ns says of a namespace names only what it holds, and a builtin with
+ * two call forms prints each on its own line, its parentheses balanced
+ * (#3075). */
+static test_result_t test_repl_ns_text(void) {
+    static char buf[65536];
+    render_cmd("ns", buf, sizeof buf);
+    const char* want[] = {
+        "  .graph     Graph algorithms: shortest path, DFS, Dijkstra, PageRank\n",
+        "  .fs        Filesystem: list a directory, file size\n",
+        "  .os        Operating system: get and set environment variables\n",
+        "  .mem       Memory: object size, time and allocations of an expression\n",
+        "  .db        Database: splayed and parted tables on disk\n",
+        "  .time      Time: clocks, sleep, timers\n",
+        "  .idx       Indexes: attach, inspect, count uses, drop\n",
+        "  .col       Column links: link, target, unlink\n",
+    };
+    for (size_t i = 0; i < sizeof want / sizeof want[0]; i++)
+        TEST_ASSERT_FMT(strstr(buf, want[i]) != NULL, "no \"%.200s\" in:\n%.1500s", want[i], buf);
+
+    const struct { const char* cmd; const char* want; } forms[] = {
+        { "ns .idx", "\n  .idx.info <col: vector>\n  .idx.info <t: table> <column: sym>\n      Dict " },
+        { "ns .ipc", "\n  .ipc.txlimit [<bytes: int> [<frames: int>]]\n"
+                     "  .ipc.txlimit <handle: int> <bytes: int> <frames: int>\n      " },
+        { "ns .fs", "\n  .fs.list <path: str>\n      Sorted sym vector of directory entries\n"
+                    "  .fs.size <path: str>\n      File size in bytes\n(2 names)\n" },
+        /* no argument: the name alone */
+        { "ns .time", "\n  .time.utc\n" },
+    };
+    for (size_t i = 0; i < sizeof forms / sizeof forms[0]; i++) {
+        render_cmd(forms[i].cmd, buf, sizeof buf);
+        TEST_ASSERT_FMT(strstr(buf, forms[i].want) != NULL, "no \"%.200s\" in:\n%.1500s", forms[i].want, buf);
+        TEST_ASSERT_FMT(strstr(buf, ") or (") == NULL, ":%s joins two forms", forms[i].cmd);
+    }
+
+    /* the pointers at the end of the recipes */
+    render_cmd("howto files", buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "Try :ns .fs for .fs.list and .fs.size, :h read and :h write ") != NULL, "%.1500s", buf);
+    render_cmd("howto temporal", buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "Try :ns .time for clocks and timers, :h yyyy, :h mm and :h dd ") != NULL, "%.1500s", buf);
+    PASS();
+}
+
+/* `:tutorial` and `:related` — smoke tests (#3075). */
+static test_result_t test_repl_tutorial_related(void) {
+    ray_repl_t* repl = ray_repl_create(NULL);
+    TEST_ASSERT_NOT_NULL(repl);
+    ray_syscmd_ctx_t ctx = { repl, false };
+    char path[256];
+    char buf[8192];
+
+    /* :tutorial — guided tour */
+    int saved = cap_begin(path, sizeof path);
+    ray_t* r = ray_syscmd_dispatch("tutorial", strlen("tutorial"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "Step 1") != NULL, "no Step 1 in :tutorial");
+
+    /* :related sum — related functions */
+    saved = cap_begin(path, sizeof path);
+    r = ray_syscmd_dispatch("related sum", strlen("related sum"), &ctx, false);
+    if (r && r != RAY_NULL_OBJ) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    cap_end(saved, path, buf, sizeof buf);
+    TEST_ASSERT_FMT(strstr(buf, "avg") != NULL, "no avg in :related sum");
+
+    ray_repl_destroy(repl);
+    PASS();
+}
+
 /* .repl.inspect options whose values are a typed STR vector (as a dict
  * built in C or received over IPC can hold them, unlike a {…} literal's
  * list): the prefix is a fresh atom read out of the vector, and must stay
@@ -2236,6 +3047,75 @@ static test_result_t test_repl_run_piped_overflow(void) {
 
     int rc = run_piped_with_input(script);
     TEST_ASSERT_EQ_I(rc, 0);
+    PASS();
+}
+
+/* An oversized submission is refused once and discarded through its
+ * real end -- here the closing quote of a multiline string, or the paren
+ * that closes a form after a comment split across reads -- so nothing in
+ * the discarded tail runs (#3119); the next expression does. */
+static test_result_t test_repl_run_piped_overflow_string(void) {
+    static char script[16384];
+    char out[4096], err[4096];
+    const char* want_err = "error: input too large (max 4095 bytes)\n";
+
+    /* Many short lines inside one string, holding command-like text. */
+    int n = snprintf(script, sizeof script, "\"open\n");
+    for (int i = 0; i < 60; i++)
+        n += snprintf(script + n, sizeof script - n,
+                      "(+ 1 2) ; exit line %02d aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", i);
+    n += snprintf(script + n, sizeof script - n, "exit\n(+ 1 2)\n\"\n(+ 3 4)\n");
+    TEST_ASSERT_EQ_I(run_piped_capture(script, out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "7\n");
+    PIPED_EQ(err, want_err);
+
+    /* One long line read in 4095-byte pieces: an escaped quote whose
+     * backslash ends a piece -- the first (still accumulated) or the
+     * second (already being discarded) -- does not close the string. */
+    static const size_t splits[] = { 4094, 8189 };
+    for (size_t k = 0; k < sizeof splits / sizeof splits[0]; k++) {
+        size_t at = splits[k];
+        memset(script, 'x', at);
+        script[0] = '"';
+        script[at] = '\\';
+        script[at + 1] = '"';
+        snprintf(script + at + 2, sizeof script - at - 2,
+                 "yy\n(+ 1 2)\nexit\n\"\n(+ 3 4)\n");
+        TEST_ASSERT_EQ_I(run_piped_capture(script, out, sizeof out, err, sizeof err), 0);
+        TEST_ASSERT_FMT(strcmp(out, "7\n") == 0,
+                        "split %zu: stdout \"%.1500s\"", at, out);
+        TEST_ASSERT_FMT(strcmp(err, want_err) == 0,
+                        "split %zu: stderr \"%.1500s\"", at, err);
+    }
+
+    /* A char literal '"' or '\"' read across a piece boundary opens no
+     * string: the oversized form still closes on its next line. */
+    static const char* lits[] = { "'\"'", "'\\\"'" };
+    static const size_t ticks[] = { 4092, 4093, 4094, 8187, 8188, 8189 };
+    for (size_t l = 0; l < sizeof lits / sizeof lits[0]; l++)
+    for (size_t k = 0; k < sizeof ticks / sizeof ticks[0]; k++) {
+        size_t at = ticks[k], ll = strlen(lits[l]);
+        memset(script, 'x', 8200);
+        script[0] = '(';
+        memcpy(script + at, lits[l], ll);
+        snprintf(script + 8200, sizeof script - 8200,
+                 "\n)\n(+ 3 4)\n");
+        TEST_ASSERT_EQ_I(run_piped_capture(script, out, sizeof out, err, sizeof err), 0);
+        TEST_ASSERT_FMT(strcmp(out, "7\n") == 0,
+                        "%s at %zu: stdout \"%.1500s\"", lits[l], at, out);
+        TEST_ASSERT_FMT(strcmp(err, want_err) == 0,
+                        "%s at %zu: stderr \"%.1500s\"", lits[l], at, err);
+    }
+
+    /* A comment that starts in the second piece and runs into the third
+     * still hides the `)` there: the form closes on the next line. */
+    memset(script, 'x', 8190);
+    script[0] = '(';
+    script[8000] = ';';
+    snprintf(script + 8190, sizeof script - 8190, " ) ) )\n)\n(+ 3 4)\n");
+    TEST_ASSERT_EQ_I(run_piped_capture(script, out, sizeof out, err, sizeof err), 0);
+    PIPED_EQ(out, "7\n");
+    PIPED_EQ(err, want_err);
     PASS();
 }
 
@@ -3480,13 +4360,240 @@ static bool pty_write_all(int fd, const void* data, size_t len, int timeout_ms) 
     return true;
 }
 
+/* The editor's prompts, as term.c writes them on POSIX. */
+#define PTY_PROMPT "\033[32m\xe2\x80\xa3\033[0m "
+#define PTY_CONT   "\033[90m\xe2\x80\xa6\033[0m "
+
+/* Submit `line` and read (10 s at most) until the REPL prompts again.
+ * Returns what it printed after the Enter, that prompt included: the
+ * editor's echo of the line ends at the first CRLF.  NULL on a timeout. */
+static const char* pty_submit(int fd, const char* line, char* out, size_t cap) {
+    size_t pos = 0;
+    if (!pty_write_all(fd, line, strlen(line), 1000) ||
+        !pty_write_all(fd, "\r", 1, 1000)) return NULL;
+    for (int waited = 0; waited < 10000 && pos + 1 < cap; ) {
+        ssize_t n = read(fd, out + pos, cap - 1 - pos);
+        if (n <= 0) {
+            if (n < 0 && errno != EAGAIN && errno != EINTR) return NULL;
+            usleep(10 * 1000);
+            waited += 10;
+            continue;
+        }
+        pos += (size_t)n;
+        out[pos] = '\0';
+        const char* reply = strstr(out, "\r\n");
+        if (!reply) continue;
+        reply += 2;
+        size_t rlen = strlen(reply), plen = strlen(PTY_PROMPT);
+        if (rlen >= plen && (strcmp(reply + rlen - plen, PTY_PROMPT) == 0 ||
+                             strcmp(reply + rlen - plen, PTY_CONT) == 0))
+            return reply;
+    }
+    return NULL;
+}
+
+/* Fork a REPL on a pty and read its banner up to the first prompt. */
+static pid_t pty_start_repl(const char* variant, int* fd, char* out, size_t cap) {
+    pid_t pid = forkpty(fd, NULL, NULL, NULL);
+    if (pid < 0) return -1;
+    if (pid == 0) repl_exec_child(variant);
+    int flags = fcntl(*fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(*fd, F_SETFL, flags | O_NONBLOCK);
+    size_t pos = 0;
+    if (pty_read_until(*fd, PTY_PROMPT, 10000, out, cap, &pos)) return pid;
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    close(*fd);
+    return -1;
+}
+
+static void pty_stop_repl(pid_t pid, int fd) {
+    kill(pid, SIGKILL);
+    waitpid(pid, NULL, 0);
+    close(fd);
+}
+
+/* A submission of whitespace and comments only is an empty one: the next
+ * thing printed is the prompt (#3073).  Everything else still evaluates. */
+static test_result_t check_pty_comment_only(const char* variant) {
+    static const struct { const char* line; const char* reply; } exact[] = {
+        { "",                      PTY_PROMPT },
+        { "   ",                   PTY_PROMPT },
+        { ";",                     PTY_PROMPT },
+        { "; hello",               PTY_PROMPT },
+        { "  ; hello",             PTY_PROMPT },
+        { ";; (+ 1 \"open",        PTY_PROMPT },
+        { "(+ 1 2)",               "3\r\n" PTY_PROMPT },
+        { "(+ 2 3) ; tail",        "5\r\n" PTY_PROMPT },
+        { "(+ 3",                  PTY_CONT },
+        { "; middle",              PTY_CONT },
+        { "4)",                    "7\r\n" PTY_PROMPT },
+        { "\";hello\"",            "\";hello\"\r\n" PTY_PROMPT },
+    };
+    char out[16384];
+    int fd = -1;
+    pid_t pid = pty_start_repl(variant, &fd, out, sizeof(out));
+    TEST_ASSERT_FMT(pid > 0, "%s: no prompt", variant);
+
+    for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++) {
+        const char* reply = pty_submit(fd, exact[i].line, out, sizeof(out));
+        if (!reply || strcmp(reply, exact[i].reply) != 0) {
+            pty_stop_repl(pid, fd);
+            FAILF("%s: `%s` printed: %s", variant, exact[i].line,
+                  reply ? reply : "(no prompt)");
+        }
+    }
+    const char* reply = pty_submit(fd, ")", out, sizeof(out));
+    bool diagnosed = reply && strstr(reply, "Error: parse") &&
+                     strstr(reply, "unexpected ')' with no list open");
+    pty_stop_repl(pid, fd);
+    TEST_ASSERT_FMT(diagnosed, "%s: `)` was not diagnosed", variant);
+    PASS();
+}
+
+/* What the REPL prints for an undefined bare name, its hint included. */
+#define NAME_ERR(name) "\033[1;31merror: name: '" name "' undefined\033[0m\r\n"
+#define NAME_HINT(text) "\033[90mhint: did you mean " text "\033[0m\r\n"
+
+/* The error of an undefined name is followed by the builtin probably meant,
+ * and by nothing when that is not clear (#3084). */
+static test_result_t check_pty_name_hint(const char* variant) {
+    static const struct { const char* line; const char* reply; } exact[] = {
+        /* the names other tools use */
+        { "cor",   NAME_ERR("cor")   NAME_HINT("'pearson_corr'?") PTY_PROMPT },
+        { "mean",  NAME_ERR("mean")  NAME_HINT("'avg'?") PTY_PROMPT },
+        { "shift", NAME_ERR("shift") NAME_HINT("'lag'?") PTY_PROMPT },
+        { "keys",  NAME_ERR("keys")  NAME_HINT("'key'?") PTY_PROMPT },
+        { "join",  NAME_ERR("join")  NAME_HINT("one of these?\r\n"
+            "  left-join: Left join \xe2\x80\x94 all left rows, unmatched filled with null\r\n"
+            "  inner-join: Inner join \xe2\x80\x94 only matching rows from both sides") PTY_PROMPT },
+        { "index", NAME_ERR("index") NAME_HINT("one of these?\r\n"
+            "  at: Index a collection\r\n"
+            "  find: Find index of first occurrence") PTY_PROMPT },
+        /* one typo: a byte dropped, added, replaced, two swapped */
+        { "coun",    NAME_ERR("coun")    NAME_HINT("'count'?") PTY_PROMPT },
+        { "distiinct", NAME_ERR("distiinct") NAME_HINT("'distinct'?") PTY_PROMPT },
+        { "revarse", NAME_ERR("revarse") NAME_HINT("'reverse'?") PTY_PROMPT },
+        { "evla",    NAME_ERR("evla")    NAME_HINT("'eval'?") PTY_PROMPT },
+        { ".sys.gcc", NAME_ERR(".sys.gcc") NAME_HINT("'.sys.gc'?") PTY_PROMPT },
+        /* several builtins as near: avg and avgs, sect and select */
+        { "avgg",    NAME_ERR("avgg")  PTY_PROMPT },
+        { "slect",   NAME_ERR("slect") PTY_PROMPT },
+        /* none near, two typos, too short, too long */
+        { "zorbit",  NAME_ERR("zorbit") PTY_PROMPT },
+        { "distnt",  NAME_ERR("distnt") PTY_PROMPT },
+        { "tt",      NAME_ERR("tt") PTY_PROMPT },
+        { "countcountcountcountcountcountcountcount",
+          NAME_ERR("countcountcountcountcountcountcountcount") PTY_PROMPT },
+        /* a user's own name is never told, bound or near */
+        { "(set zorbit 1)", "1\r\n" PTY_PROMPT },
+        { "zorbt",   NAME_ERR("zorbt") PTY_PROMPT },
+        /* nor a builtin's name that holds a user's value */
+        { "(set avg 1)", "1\r\n" PTY_PROMPT },
+        { "mean",    NAME_ERR("mean") PTY_PROMPT },
+        { "(set left-join 1)", "1\r\n" PTY_PROMPT },
+        { "join",    NAME_ERR("join") NAME_HINT("'inner-join'?") PTY_PROMPT },
+        { "(set count 1)", "1\r\n" PTY_PROMPT },
+        { "coun",    NAME_ERR("coun") PTY_PROMPT },
+        /* the error a handler gets, and one a user raises, are as before */
+        { "(try (evla 1) (fn [e] (at e 'msg)))", "\"'evla' undefined\"\r\n" PTY_PROMPT },
+        { "(raise \"'evla' undefined\")",
+          "\033[1;31merror: domain: 'evla' undefined\033[0m\r\n" PTY_PROMPT },
+        { "(.repl.complete \"cor\")", "[]\r\n" PTY_PROMPT },
+    };
+    char out[16384];
+    int fd = -1;
+    pid_t pid = pty_start_repl(variant, &fd, out, sizeof(out));
+    TEST_ASSERT_FMT(pid > 0, "%s: no prompt", variant);
+    for (size_t i = 0; i < sizeof(exact) / sizeof(exact[0]); i++) {
+        const char* reply = pty_submit(fd, exact[i].line, out, sizeof(out));
+        if (!reply || strcmp(reply, exact[i].reply) != 0) {
+            pty_stop_repl(pid, fd);
+            FAILF("%s: `%s` printed: %s", variant, exact[i].line,
+                  reply ? reply : "(no prompt)");
+        }
+    }
+    /* Under a trace, the hint is the last thing printed. */
+    static const char last[] = "\r\n\r\n" NAME_HINT("'eval'?") PTY_PROMPT;
+    const char* reply = pty_submit(fd, "((fn [x] (evla x)) 1)", out, sizeof(out));
+    bool traced = reply && strstr(reply, "name: 'evla' undefined") &&
+                  strlen(reply) > sizeof(last) - 1 &&
+                  strcmp(reply + strlen(reply) - (sizeof(last) - 1), last) == 0;
+    pty_stop_repl(pid, fd);
+    TEST_ASSERT_FMT(traced, "%s: no hint under the trace", variant);
+    PASS();
+}
+
+/* A name undefined on a server gets no hint: neither as the error an
+ * .ipc.send answers nor in a remote session.  Local names get it again
+ * once the session ends. */
+static test_result_t check_pty_name_hint_remote(void) {
+    repl_server_t s;
+    if (repl_start_server(&s) != 0) FAIL("server start failed");
+    char out[16384], open_line[80], connect_line[80];
+    snprintf(open_line, sizeof(open_line), "(set h (.ipc.open \"127.0.0.1:%u\"))", (unsigned)s.port);
+    snprintf(connect_line, sizeof(connect_line), "(.repl.connect \"127.0.0.1:%u\")", (unsigned)s.port);
+    const struct { const char* line; const char* has; bool hint; } steps[] = {
+        { open_line, "", false },
+        { "(.ipc.send h \"mean\")", "'mean' undefined", false },
+        { "mean", "'mean' undefined", true },
+        { connect_line, "", false },
+        { "mean", "error: name", false },
+        { "(.repl.complet \"a\")", "undefined", false },
+        { "(.repl.disconnect)", "", false },
+        { "mean", "'mean' undefined", true },
+    };
+    int fd = -1;
+    pid_t pid = pty_start_repl("poll-rt", &fd, out, sizeof(out));
+    const char* bad = pid > 0 ? NULL : "(start)";
+    const char* reply = NULL;
+    for (size_t i = 0; !bad && i < sizeof(steps) / sizeof(steps[0]); i++) {
+        reply = pty_submit(fd, steps[i].line, out, sizeof(out));
+        if (!reply || !strstr(reply, steps[i].has) ||
+            (steps[i].has[0] == '\0' && strstr(reply, "rror")) ||
+            (strstr(reply, "hint:") != NULL) != steps[i].hint) bad = steps[i].line;
+    }
+    if (pid > 0) pty_stop_repl(pid, fd);
+    repl_stop_server(&s);
+    TEST_ASSERT_FMT(!bad, "`%s` printed: %s", bad, reply ? reply : "(no prompt)");
+    PASS();
+}
+
+/* A paste mixing comments and forms runs each form once, in order. */
+static test_result_t check_pty_comment_paste(const char* variant) {
+    const char* paste =
+        "\033[200~; first\r(+ 1 2)\r\r  ; second\r(+ 3\r; middle\r4)\r"
+        "(+ 5 6) ; tail\r; last\r\033[201~(+ 40 2)\r";
+    static const char* const values[] = { "\r\n3\r\n", "\r\n7\r\n", "\r\n11\r\n", "\r\n42\r\n" };
+    char out[32768];
+    int fd = -1;
+    pid_t pid = pty_start_repl(variant, &fd, out, sizeof(out));
+    TEST_ASSERT_FMT(pid > 0, "%s: no prompt", variant);
+
+    size_t pos = 0;
+    bool done = pty_write_all(fd, paste, strlen(paste), 1000) &&
+                pty_read_until(fd, "\r\n42\r\n", 10000, out, sizeof(out) - 1, &pos);
+    out[pos] = '\0';
+    pty_stop_repl(pid, fd);
+    TEST_ASSERT_FMT(done, "%s: the form after the paste did not run", variant);
+    TEST_ASSERT_FMT(!strstr(out, "Error"), "%s: the paste printed an error", variant);
+    const char* at = out;
+    for (size_t i = 0; i < sizeof(values) / sizeof(values[0]); i++) {
+        at = strstr(at, values[i]);
+        TEST_ASSERT_FMT(at, "%s: value %zu missing or out of order", variant, i);
+        at += strlen(values[i]);
+        TEST_ASSERT_FMT(!strstr(at, values[i]), "%s: value %zu printed twice", variant, i);
+    }
+    PASS();
+}
+
 /* A literal Ctrl-C keypress must interrupt lazy/DAG materialization, not sit
  * in raw input until after the result prints. */
 static int run_pty_ctrl_c_during_lazy_materialize(void) {
-    enum { N = 20000000 };
+    enum { N = 4000000, STEPS = 24 };
     const char* marker = "__RF_LAZY_SIGINT__";
     const char* marker_line = "\r\n__RF_LAZY_SIGINT__\r\n";
-    const char* expected_result = "[0Nl";
+    const char* expected_result = "[0Nf";   /* mdev answers floats */
 
     int master_fd = -1;
     pid_t pid = forkpty(&master_fd, NULL, NULL, NULL);
@@ -3494,6 +4601,7 @@ static int run_pty_ctrl_c_during_lazy_materialize(void) {
 
     if (pid == 0) {
         setenv("RAYFORCE_CORES", "2", 1);
+        pty_child_term("xterm-256color");
         execl("./rayforce", "./rayforce", "-i", (char*)NULL);
         _exit(127);
     }
@@ -3527,10 +4635,20 @@ static int run_pty_ctrl_c_during_lazy_materialize(void) {
         return -10;
     }
 
+    /* Everything after the marker is one lazy chain, so the Ctrl-C can only
+     * land in its materialization: an eager step there, like (+ l 1), would
+     * take it instead and hide an interrupt switched off too early.  The
+     * chain takes a second or more when left alone, against the 10 ms or so
+     * the marker takes to be noticed. */
     pos = 0;
-    char expr[256];
-    snprintf(expr, sizeof(expr),
-             "(do (println \"%s\") (deltas (+ l 1)))\n", marker);
+    char expr[512];
+    int elen = snprintf(expr, sizeof(expr), "(do (println \"%s\") (deltas ", marker);
+    for (int i = 0; i < STEPS; i++)
+        elen += snprintf(expr + elen, sizeof(expr) - (size_t)elen, "(mdev 1000 ");
+    elen += snprintf(expr + elen, sizeof(expr) - (size_t)elen, "l");
+    for (int i = 0; i < STEPS + 2; i++)
+        elen += snprintf(expr + elen, sizeof(expr) - (size_t)elen, ")");
+    snprintf(expr + elen, sizeof(expr) - (size_t)elen, "\n");
     if (!pty_write_all(master_fd, expr, strlen(expr), 1000)) {
         kill(pid, SIGKILL);
         int s; waitpid(pid, &s, 0);
@@ -3594,21 +4712,25 @@ static int run_pty_ctrl_c_during_lazy_materialize(void) {
         usleep(10 * 1000);
     }
 
+    /* The next command must still work: `:q` ends the REPL, cleanly.  Its
+     * output is read meanwhile: on macOS an exit waits for the tty to drain. */
     if (write(master_fd, ":q\n", 3) != 3) { /* the wait below then times out */ }
     int status = 0;
-    for (int i = 0; i < 30; i++) {
-        pid_t r = waitpid(pid, &status, WNOHANG);
-        if (r == pid) break;
-        usleep(100 * 1000);
+    bool exited = false;
+    for (int i = 0; i < 100 && !exited; i++) {
+        char buf[4096]; ssize_t n = read(master_fd, buf, sizeof(buf)); (void)n;
+        exited = waitpid(pid, &status, WNOHANG) == pid;
+        if (!exited) usleep(100 * 1000);
     }
-    if (waitpid(pid, &status, WNOHANG) == 0) {
+    if (!exited) {
         kill(pid, SIGKILL);
         waitpid(pid, &status, 0);
     }
     close(master_fd);
 
     if (result_before_ctrl_c) return -3;
-    return saw_ctrl_c ? 0 : -2;
+    if (!saw_ctrl_c) return -2;
+    return exited && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : -4;
 }
 #endif
 
@@ -3616,6 +4738,423 @@ static test_result_t test_repl_pty_ctrl_c_during_lazy_materialize(void) {
 #ifndef RAY_OS_WINDOWS
     int rc = run_pty_ctrl_c_during_lazy_materialize();
     TEST_ASSERT_FMT(rc == 0, "lazy materialize Ctrl-C failed: %d", rc);
+#endif
+    PASS();
+}
+
+static test_result_t test_repl_pty_name_hint(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_name_hint("poll");
+#else
+    PASS();
+#endif
+}
+
+static test_result_t test_repl_pty_no_poll_name_hint(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_name_hint("nopoll");
+#else
+    PASS();
+#endif
+}
+
+static test_result_t test_repl_pty_name_hint_remote(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_name_hint_remote();
+#else
+    PASS();
+#endif
+}
+
+static test_result_t test_repl_pty_comment_only(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_comment_only("poll");
+#else
+    PASS();
+#endif
+}
+
+static test_result_t test_repl_pty_no_poll_comment_only(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_comment_only("nopoll");
+#else
+    PASS();
+#endif
+}
+
+static test_result_t test_repl_pty_comment_paste(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_comment_paste("poll");
+#else
+    PASS();
+#endif
+}
+
+static test_result_t test_repl_pty_no_poll_comment_paste(void) {
+#ifndef RAY_OS_WINDOWS
+    return check_pty_comment_paste("nopoll");
+#else
+    PASS();
+#endif
+}
+
+#ifndef RAY_OS_WINDOWS
+/* ─── TERM: the plain prompt of a dumb terminal (#3083) ───────────── */
+
+#define PLAIN_PROMPT "\xe2\x80\xa3 "
+#define PLAIN_CONT   "\xe2\x80\xa6 "
+
+/* A query long enough to draw a progress bar where there is one. */
+#define PTY_LONG_QUERY \
+    "(do (set t (table ['id 'cat 'val] (list (% (til 2000000) 100) " \
+    "(% (til 2000000) 10) (til 2000000)))) (count (pivot t 'id 'cat 'val sum)))\n"
+
+/* A REPL under a pty with `term` as TERM (NULL: unset) and no history file. */
+typedef struct {
+    pid_t  pid;
+    int    fd;
+    char   out[65536];   /* all it printed, NUL-terminated */
+    size_t len;
+    size_t mark;         /* where pty_sess_expect searches from */
+} pty_sess_t;
+
+static bool pty_sess_start(pty_sess_t* s, const char* variant, const char* term) {
+    s->len = s->mark = 0;
+    s->out[0] = '\0';
+    s->pid = forkpty(&s->fd, NULL, NULL, NULL);
+    if (s->pid < 0) return false;
+    if (s->pid == 0) {
+        setenv("HOME", "/nonexistent", 1);
+        setenv("RAY_PROGRESS_MIN_MS", "1", 1);   /* any query of a few ms has a bar */
+        repl_exec_child_term(variant, term);
+    }
+    int flags = fcntl(s->fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(s->fd, F_SETFL, flags | O_NONBLOCK);
+    return true;
+}
+
+/* Read what there is; false once the child's side is closed. */
+static bool pty_sess_read(pty_sess_t* s) {
+    ssize_t n = read(s->fd, s->out + s->len, sizeof(s->out) - 1 - s->len);
+    if (n > 0) {
+        s->len += (size_t)n;
+        s->out[s->len] = '\0';
+        return true;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+        usleep(5 * 1000);
+        return true;
+    }
+    return false;
+}
+
+/* Wait (10 s at most) for `text` after the last match, and move past it. */
+static bool pty_sess_expect(pty_sess_t* s, const char* text) {
+    for (int64_t end = ray_time_now_ms() + 10000; ; ) {
+        char* at = strstr(s->out + s->mark, text);
+        if (at) {
+            s->mark = (size_t)(at - s->out) + strlen(text);
+            return true;
+        }
+        if (ray_time_now_ms() > end || !pty_sess_read(s)) return false;
+    }
+}
+
+static bool pty_sess_type(pty_sess_t* s, const char* text) {
+    return pty_write_all(s->fd, text, strlen(text), 5000);
+}
+
+/* Reap the child (10 s at most): its exit status, or -1. */
+static int pty_sess_end(pty_sess_t* s) {
+    int status = 0;
+    pid_t got = 0;
+    for (int64_t end = ray_time_now_ms() + 10000; ray_time_now_ms() < end; ) {
+        bool open = pty_sess_read(s);
+        got = waitpid(s->pid, &status, WNOHANG);
+        if (got == s->pid) break;
+        if (!open) usleep(5 * 1000);
+    }
+    if (got != s->pid) {
+        kill(s->pid, SIGKILL);
+        waitpid(s->pid, &status, 0);
+    }
+    for (int i = 0; i < 8 && s->len + 1 < sizeof(s->out) && pty_sess_read(s); i++) {}
+    close(s->fd);
+    return got == s->pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* The banner's last lines: the pointer to the `:` commands (#3096) ends it. */
+#define BANNER_HINT "  Type :? for the command list, :h NAME for how a builtin is called.\r\n"
+#define BANNER_END  "  Github: https://github.com/RayforceDB/rayforce\r\n" BANNER_HINT
+
+/* The session printed the pointer once, and no prompt before it. */
+static bool pty_sess_one_hint(const pty_sess_t* s) {
+    const char* hint = strstr(s->out, BANNER_HINT);
+    const char* prompt = strstr(s->out, "\xe2\x80\xa3");
+    return hint && prompt && hint < prompt && !strstr(hint + 1, BANNER_HINT);
+}
+
+/* Type each step and wait for its reply, then check that the REPL ended by
+ * itself with status 0 and printed no escape, banner included. */
+typedef struct { const char* type; const char* reply; } pty_step_t;
+
+static test_result_t check_pty_plain(const char* variant, const char* term,
+                                     const pty_step_t* steps, size_t n) {
+    static pty_sess_t s;
+    const char* name = term ? term : "(unset)";
+    TEST_ASSERT_FMT(pty_sess_start(&s, variant, term), "no pty");
+    bool ok = pty_sess_expect(&s, BANNER_END PLAIN_PROMPT);
+    size_t i = 0;
+    for (; ok && i < n; i++)
+        ok = pty_sess_type(&s, steps[i].type) && pty_sess_expect(&s, steps[i].reply);
+    if (!ok) kill(s.pid, SIGKILL);
+    int rc = pty_sess_end(&s);
+    TEST_ASSERT_FMT(ok, "%s, TERM=%s: step %zu got: %.1500s", variant, name, i, s.out + s.mark);
+    TEST_ASSERT_FMT(rc == 0, "%s, TERM=%s: exit status %d", variant, name, rc);
+    TEST_ASSERT_FMT(!memchr(s.out, '\x1b', s.len), "%s, TERM=%s printed an escape: %.1500s",
+                    variant, name, s.out);
+    TEST_ASSERT_FMT(pty_sess_one_hint(&s), "%s, TERM=%s: not one hint before the prompt: %.1500s",
+                    variant, name, s.out);
+    PASS();
+}
+#define CHECK_PLAIN(variant, term, steps) do { \
+    test_result_t r_ = check_pty_plain(variant, term, steps, sizeof(steps) / sizeof(steps[0])); \
+    if (r_.status != TEST_PASS) return r_; \
+} while (0)
+#endif
+
+/* The session of the issue, for each TERM that names no capable terminal and
+ * for both input loops.  The replies are exact up to the next prompt where
+ * they are short, so a redraw or a second echo would fail them too. */
+static test_result_t test_repl_pty_plain_session(void) {
+#ifndef RAY_OS_WINDOWS
+    static const pty_step_t steps[] = {
+        { "1\n",           "1\r\n1\r\n" PLAIN_PROMPT },
+        { "; c\n",         "; c\r\n" PLAIN_PROMPT },
+        { "(+ 1\n",        "(+ 1\r\n" PLAIN_CONT },
+        { "; middle\n",    "; middle\r\n" PLAIN_CONT },
+        { "2)\n",          "2)\r\n3\r\n" PLAIN_PROMPT },
+        { "(+ 1 `a)\n",    "Error: parse\r\n" },
+        { "",              "\r\n" PLAIN_PROMPT },
+        { ":h sum\n",      ":h sum\r\n" },
+        { "",              "sum" },
+        { "",              "\r\n" PLAIN_PROMPT },
+        { "help\n",        "help\r\nerror: name: 'help' undefined\r\n" PLAIN_PROMPT },
+        { "?\n",           "?\r\nerror: name: '?' undefined\r\n" PLAIN_PROMPT },
+        { ":zz\n",         ":zz\r\n. Unknown command: :zz.\r\nType :? for help.\r\n" PLAIN_PROMPT },
+        { PTY_LONG_QUERY,  "\r\n100\r\n" PLAIN_PROMPT },
+        { ":clear\n",      ":clear\r\n" PLAIN_PROMPT },
+        { ":q\n",          ":q\r\n" },
+    };
+    static const char* const terms[] = { "dumb", "", NULL };
+    for (size_t i = 0; i < 3; i++) CHECK_PLAIN("poll", terms[i], steps);
+    CHECK_PLAIN("nopoll", "dumb", steps);
+#endif
+    PASS();
+}
+
+/* Ctrl-C drops the typed line, and an open expression, and prompts again;
+ * Ctrl-D after text does not exit, on an empty line it does. */
+static test_result_t test_repl_pty_plain_keys(void) {
+#ifndef RAY_OS_WINDOWS
+    static const pty_step_t steps[] = {
+        { "(garbage",      "(garbage" },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { "(+ 1\n",        PLAIN_CONT },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { "(+ 1 2)\n",     "\r\n3\r\n" PLAIN_PROMPT },
+        { "(+ 2",          "(+ 2" },
+        { "\x04",          "" },
+        { " 3)\n",         " 3)\r\n5\r\n" PLAIN_PROMPT },
+        { "\x04",          "\r\n" },
+    };
+    CHECK_PLAIN("poll", "dumb", steps);
+    CHECK_PLAIN("nopoll", "dumb", steps);
+#endif
+    PASS();
+}
+
+/* A Ctrl-C that interrupts no read() of stdin still drops the open
+ * expression and prompts again at once (#3108): " 2)" after it is a line of
+ * its own, not the end of (+ 1.  The "-sigthread" child has every SIGINT
+ * handled by another thread, the state a Ctrl-C between the continuation
+ * prompt and the read leaves; the tty has discarded the input either way.  A
+ * Ctrl-C an evaluation answered leaves the next line alone. */
+static test_result_t test_repl_pty_plain_interrupt_unread(void) {
+#ifndef RAY_OS_WINDOWS
+    static const pty_step_t steps[] = {
+        { "(+ 1\n",        PLAIN_CONT },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { " 2)\n",         " 2)\r\n" },
+        { "",              "Error: parse" },
+        { "",              "unexpected ')' with no list open" },
+        { "",              PLAIN_PROMPT },
+        { "(+ 1\n",        PLAIN_CONT },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { "(+ 1 2)\n",     "\r\n3\r\n" PLAIN_PROMPT },
+        { "(do (println (+ 41 1)) (.time.sleep 60000))\n", "\r\n42\r\n" },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { "(+ 2 3)\n",     "\r\n5\r\n" PLAIN_PROMPT },
+        { "\x04",          "\r\n" },
+    };
+    CHECK_PLAIN("nopoll-sigthread", "dumb", steps);
+    CHECK_PLAIN("poll-sigthread", "dumb", steps);
+#endif
+    PASS();
+}
+
+/* A Ctrl-C during an evaluation ends it, not the REPL. */
+static test_result_t test_repl_pty_plain_interrupt_eval(void) {
+#ifndef RAY_OS_WINDOWS
+    static const pty_step_t steps[] = {
+        { "(do (println (+ 41 1)) (.time.sleep 60000))\n", "\r\n42\r\n" },
+        { "\x03",          "^C\r\n" PLAIN_PROMPT },
+        { "(+ 1 2)\n",     "\r\n3\r\n" PLAIN_PROMPT },
+        { ":q\n",          "" },
+    };
+    CHECK_PLAIN("poll", "dumb", steps);
+    CHECK_PLAIN("nopoll", "dumb", steps);
+#endif
+    PASS();
+}
+
+/* A submission past the limit is refused whole, never run cut short, and the
+ * next one runs.  Lines stay under 1024 bytes, the most macOS takes in a
+ * cooked line; only Linux is given one line that is too long by itself. */
+static test_result_t test_repl_pty_plain_long_input(void) {
+#ifndef RAY_OS_WINDOWS
+    static char part[902], fits[902], line[6002];
+    memset(part, ' ', 900);
+    memcpy(part, "(+ 1", 4);
+    part[900] = '\n';
+    memset(fits, ' ', 900);
+    memcpy(fits, "(+ 40 2)", 8);
+    fits[900] = '\n';
+    memset(line, ' ', 6000);
+    memcpy(line, "(+ 40 2)", 8);
+    line[6000] = '\n';
+    const pty_step_t steps[] = {
+        { fits,            "\r\n42\r\n" PLAIN_PROMPT },
+        { part,            PLAIN_CONT },
+        { part,            PLAIN_CONT },
+        { part,            PLAIN_CONT },
+        { part,            PLAIN_CONT },
+        { part,            "input too long (max 4094 bytes)\r\n" PLAIN_PROMPT },
+        { "(+ 1 2)\n",     "\r\n3\r\n" PLAIN_PROMPT },
+#if defined(__linux__)
+        { line,            "input too long (max 4094 bytes)\r\n" PLAIN_PROMPT },
+        { "(+ 2 3)\n",     "\r\n5\r\n" PLAIN_PROMPT },
+#endif
+        { ":q\n",          "" },
+    };
+    CHECK_PLAIN("poll", "dumb", steps);
+#endif
+    PASS();
+}
+
+/* Typed at a dumb terminal with stdout in a pipe: the pipe gets no escape,
+ * nor does the terminal, which stderr still names. */
+static test_result_t test_repl_pty_plain_stdout_pipe(void) {
+#ifndef RAY_OS_WINDOWS
+    static char out[16384], tty[16384];
+    size_t len = 0, tlen = 0;
+    int fd = -1, p[2];
+    TEST_ASSERT_FMT(pipe(p) == 0, "no pipe");
+    pid_t pid = forkpty(&fd, NULL, NULL, NULL);
+    if (pid == 0) {
+        dup2(p[1], STDOUT_FILENO);
+        close(p[0]);
+        close(p[1]);
+        setenv("HOME", "/nonexistent", 1);
+        setenv("RAY_PROGRESS_MIN_MS", "1", 1);
+        repl_exec_child_term("poll", "dumb");
+    }
+    close(p[1]);
+    if (pid < 0) { close(p[0]); FAIL("no pty"); }
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    const char* input = "(+ 40 2)\n(+ 1 `a)\n:zz\n" PTY_LONG_QUERY ":q\n";
+    bool sent = pty_write_all(fd, input, strlen(input), 5000), eof = false;
+    for (int64_t end = ray_time_now_ms() + 10000; sent && !eof && ray_time_now_ms() < end; ) {
+        ssize_t n = read(p[0], out + len, sizeof(out) - 1 - len);
+        if (n > 0) len += (size_t)n;
+        ssize_t t = read(fd, tty + tlen, sizeof(tty) - 1 - tlen);
+        if (t > 0) tlen += (size_t)t;
+        eof = n == 0;
+        if (n < 0) usleep(5 * 1000);
+    }
+    out[len] = '\0';
+    if (!eof) kill(pid, SIGKILL);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    close(p[0]);
+    close(fd);
+    TEST_ASSERT_FMT(eof && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                    "did not quit: %.1500s", out);
+    TEST_ASSERT_FMT(strstr(out, "42\n") && strstr(out, "Error: parse\n") &&
+                    strstr(out, ". Unknown command: :zz.\n") && strstr(out, "100\n"),
+                    "replies missing: %.1500s", out);
+    TEST_ASSERT_FMT(!memchr(out, '\x1b', len), "an escape in the pipe: %.1500s", out);
+    TEST_ASSERT_FMT(!memchr(tty, '\x1b', tlen), "an escape on the terminal");
+#endif
+    PASS();
+}
+
+/* On a capable terminal the pointer to the `:` commands is the banner's last
+ * line too, right before the first prompt (#3096).  Only the end of the
+ * banner's bold may come between them: stdio buffers it, the prompt is
+ * written past stdio. */
+static test_result_t test_repl_pty_banner_hint(void) {
+#ifndef RAY_OS_WINDOWS
+    static const char* const variants[] = { "poll", "nopoll" };
+    static pty_sess_t s;
+    for (size_t i = 0; i < 2; i++) {
+        TEST_ASSERT_FMT(pty_sess_start(&s, variants[i], "xterm-256color"), "no pty");
+        bool ok = pty_sess_expect(&s, BANNER_END);
+        size_t end = s.mark;
+        ok = ok && pty_sess_expect(&s, PTY_PROMPT);
+        size_t gap = ok ? s.mark - strlen(PTY_PROMPT) - end : 0;
+        ok = ok && (gap == 0 || (gap == 4 && memcmp(s.out + end, "\033[0m", 4) == 0)) &&
+             pty_sess_type(&s, ":q\r");
+        if (!ok) kill(s.pid, SIGKILL);
+        int rc = pty_sess_end(&s);
+        TEST_ASSERT_FMT(ok, "%s: banner: %.1500s", variants[i], s.out);
+        TEST_ASSERT_FMT(rc == 0, "%s: exit status %d", variants[i], rc);
+        TEST_ASSERT_FMT(pty_sess_one_hint(&s), "%s: not one hint before the prompt: %.1500s",
+                        variants[i], s.out);
+    }
+#endif
+    PASS();
+}
+
+/* The control: a capable terminal keeps the editor, its colours, its ghost
+ * text, its redraws and its progress bar. */
+static test_result_t test_repl_pty_capable_term(void) {
+#ifndef RAY_OS_WINDOWS
+    static const pty_step_t steps[] = {
+        { "(su",           "\033[?25l\r\033[J" PTY_PROMPT },    /* redraw */
+        { "",              "\033[1;38;5;8m" },                  /* ghost text */
+        { "\x03",          "^C\r\n" PTY_PROMPT },
+        { "(+ 1 `a)\r",    "\033[1;31m  \xc3\x97 Error: parse\033[0m" },
+        { "",              PTY_PROMPT },
+        { ":zz\r",         "\033[1;33m. Unknown command: :zz.\033[0m" },
+        { "",              PTY_PROMPT },
+        { PTY_LONG_QUERY,  "\033[2K\033[0G\033[2m" },           /* progress bar */
+        { "",              "\033[2K\033[0G" },
+        { "",              PTY_PROMPT },
+        { ":q\r",          "" },
+    };
+    static pty_sess_t s;
+    TEST_ASSERT_FMT(pty_sess_start(&s, "poll", "xterm-256color"), "no pty");
+    bool ok = pty_sess_expect(&s, "\033[1m  RayforceDB: ") && pty_sess_expect(&s, PTY_PROMPT);
+    size_t i = 0;
+    for (; ok && i < sizeof(steps) / sizeof(steps[0]); i++)
+        ok = pty_sess_type(&s, steps[i].type) && pty_sess_expect(&s, steps[i].reply);
+    if (!ok) kill(s.pid, SIGKILL);
+    int rc = pty_sess_end(&s);
+    TEST_ASSERT_FMT(ok, "step %zu got: %.1500s", i, s.out + s.mark);
+    TEST_ASSERT_FMT(rc == 0, "exit status %d", rc);
 #endif
     PASS();
 }
@@ -3786,6 +5325,16 @@ const test_entry_t repl_entries[] = {
     { "repl/run/piped/multi_form",      test_repl_run_piped_multi_form,          repl_setup, repl_teardown },
     { "repl/run/piped/empty",           test_repl_run_piped_empty,               repl_setup, repl_teardown },
     { "repl/run/piped/comments_blank",  test_repl_run_piped_comments_blank,      repl_setup, repl_teardown },
+    { "repl/run/piped/comment_only",    test_repl_run_piped_comment_only,        repl_setup, repl_teardown },
+    { "repl/run/piped/comment_in_form", test_repl_run_piped_comment_in_form,     repl_setup, repl_teardown },
+    { "repl/run/piped/multiline_string", test_repl_run_piped_multiline_string,   repl_setup, repl_teardown },
+    { "repl/run/piped/multiline_string_eof", test_repl_run_piped_multiline_string_eof, repl_setup, repl_teardown },
+    { "repl/run/piped/overflow_string", test_repl_run_piped_overflow_string,     repl_setup, repl_teardown },
+    { "repl/run/piped/char_literal",    test_repl_run_piped_char_literal,        repl_setup, repl_teardown },
+    { "repl/run/piped/syntax_errors",   test_repl_run_piped_syntax_errors,       repl_setup, repl_teardown },
+#ifndef RAY_OS_WINDOWS
+    { "repl/run/piped/comment_partial_reads", test_repl_run_piped_comment_partial_reads, repl_setup, repl_teardown },
+#endif
     { "repl/run/piped/exit_backslash",  test_repl_run_piped_exit_backslash,      repl_setup, repl_teardown },
     { "repl/run/piped/exit_word",       test_repl_run_piped_exit_word,           repl_setup, repl_teardown },
     { "repl/run/piped/colon_quit",      test_repl_run_piped_colon_quit,          repl_setup, repl_teardown },
@@ -3817,6 +5366,16 @@ const test_entry_t repl_entries[] = {
     { "repl/run/piped/help",            test_repl_run_piped_help,                repl_setup, repl_teardown },
     { "repl/run/piped/help_full",       test_repl_run_piped_help_full,           repl_setup, repl_teardown },
     { "repl/help/name",                 test_repl_help_name,                     repl_setup, repl_teardown },
+    { "repl/ns",                        test_repl_ns,                            repl_setup, repl_teardown },
+    { "repl/example",                   test_repl_example,                       repl_setup, repl_teardown },
+    { "repl/syntax",                    test_repl_syntax,                        repl_setup, repl_teardown },
+    { "repl/syntax_semantics_eval",     test_repl_syntax_semantics_eval,         repl_setup, repl_teardown },
+    { "repl/syntax_semantics_paste",    test_repl_syntax_semantics_paste,        repl_setup, repl_teardown },
+    { "repl/howto",                     test_repl_howto,                         repl_setup, repl_teardown },
+    { "repl/help_results_paste",        test_repl_help_results_paste,            repl_setup, repl_teardown },
+    { "repl/help_tables_paste",         test_repl_help_tables_paste,             repl_setup, repl_teardown },
+    { "repl/ns_text",                   test_repl_ns_text,                       repl_setup, repl_teardown },
+    { "repl/tutorial_related",          test_repl_tutorial_related,              repl_setup, repl_teardown },
     { "repl/inspect/str_vector_opts",   test_repl_inspect_str_vector_opts,       repl_setup, repl_teardown },
     { "repl/run/piped/clear",           test_repl_run_piped_clear,               repl_setup, repl_teardown },
     { "repl/run/piped/listen_no_arg",   test_repl_run_piped_listen_no_arg,       repl_setup, repl_teardown },
@@ -3873,6 +5432,9 @@ const test_entry_t repl_entries[] = {
     { "repl/pty/no_poll_command",            test_repl_pty_no_poll_command,            repl_setup, repl_teardown },
     { "repl/pty/empty_line",                 test_repl_pty_empty_line,                 repl_setup, repl_teardown },
     { "repl/pty/command",                    test_repl_pty_command,                    repl_setup, repl_teardown },
+    { "repl/pty/name_hint",                  test_repl_pty_name_hint,                  repl_setup, repl_teardown },
+    { "repl/pty/no_poll_name_hint",          test_repl_pty_no_poll_name_hint,          repl_setup, repl_teardown },
+    { "repl/pty/name_hint_remote",           test_repl_pty_name_hint_remote,           repl_setup, repl_teardown },
     { "repl/pty/listen_ok",                  test_repl_pty_listen_ok,                  repl_setup, repl_teardown },
     { "repl/run/piped/timeit_lazy",          test_repl_run_piped_timeit_lazy,          repl_setup, repl_teardown },
     { "repl/run/piped/midline",              test_repl_run_piped_midline,              repl_setup, repl_teardown },
@@ -3883,6 +5445,18 @@ const test_entry_t repl_entries[] = {
     { "repl/pty/nopoll_master_close",       test_repl_pty_nopoll_master_close,       repl_setup, repl_teardown },
     { "repl/pty/sigint_during_eval",        test_repl_pty_sigint_during_eval,        repl_setup, repl_teardown },
     { "repl/pty/ctrl_c_during_lazy_materialize", test_repl_pty_ctrl_c_during_lazy_materialize, repl_setup, repl_teardown },
+    { "repl/pty/comment_only",               test_repl_pty_comment_only,              repl_setup, repl_teardown },
+    { "repl/pty/no_poll_comment_only",       test_repl_pty_no_poll_comment_only,      repl_setup, repl_teardown },
+    { "repl/pty/comment_paste",              test_repl_pty_comment_paste,             repl_setup, repl_teardown },
+    { "repl/pty/no_poll_comment_paste",      test_repl_pty_no_poll_comment_paste,     repl_setup, repl_teardown },
+    { "repl/pty/plain_session",              test_repl_pty_plain_session,             repl_setup, repl_teardown },
+    { "repl/pty/plain_keys",                 test_repl_pty_plain_keys,                repl_setup, repl_teardown },
+    { "repl/pty/plain_interrupt_eval",       test_repl_pty_plain_interrupt_eval,      repl_setup, repl_teardown },
+    { "repl/pty/plain_interrupt_unread",     test_repl_pty_plain_interrupt_unread,    repl_setup, repl_teardown },
+    { "repl/pty/plain_long_input",           test_repl_pty_plain_long_input,          repl_setup, repl_teardown },
+    { "repl/pty/plain_stdout_pipe",          test_repl_pty_plain_stdout_pipe,         repl_setup, repl_teardown },
+    { "repl/pty/banner_hint",                test_repl_pty_banner_hint,               repl_setup, repl_teardown },
+    { "repl/pty/capable_term",               test_repl_pty_capable_term,              repl_setup, repl_teardown },
     { "repl/run/piped/with_poll_listen",    test_repl_run_piped_with_poll_listen,    repl_setup, repl_teardown },
     { "repl/help_restricted_named",          test_repl_help_restricted_named,          repl_setup, repl_teardown },
 

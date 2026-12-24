@@ -258,6 +258,7 @@ static inline bool ray_has_timespan(const ray_t* x) {
 #define OP_RECIPROCAL   143  /* unary: reciprocal -> F64 */
 #define OP_SIGNUM       144  /* unary: signum -> I64 */
 #define OP_STR_FIND     146  /* binary: string search pattern -> I64 */
+#define OP_TZ_SHIFT     150  /* unary: a UTC instant on a zone's wall clock, its offset, or a wall clock's instant */
 
 /* EXTRACT / DATE_TRUNC field identifiers */
 #define RAY_EXTRACT_YEAR    0
@@ -877,6 +878,10 @@ typedef struct ray_graph {
     uint32_t        cexpr_shared;  /* shared forms met */
     ray_t*          cexpr_root;    /* the outermost expression being compiled */
     int8_t          cexpr_plain;   /* may its forms share nodes (compile_text_plain): 1, 0, or -1 not asked */
+    /* The rows an update without a where: plans over, or 0: a text whose
+     * column meets a global vector of another length where every reader
+     * runs it shares its forms too (compile_class_join, #2729) */
+    int64_t         cexpr_rows;
     bool            count_args_run;   /* exec_group ran the arguments of its counts (#2250) */
 
     /* Output aliases of the select being compiled (src/ops/query.c):
@@ -1157,6 +1162,19 @@ extern _Thread_local uint32_t ray_graph_nodes_peak_for_test;
  * set them to 0 (#2729). */
 extern _Thread_local uint64_t ray_row_globals_visits_for_test;
 extern _Thread_local uint64_t ray_row_globals_arm_types_for_test;
+/* Test seam: the visits of the purity walk while a grouped update judges
+ * an output's if conditions (update_cond_whole), the names among them, and
+ * the forms it noted pure; with notes_off it takes no note (the walk as
+ * before), with notes_fail none is kept, as when there is no room (#2729). */
+extern _Thread_local uint64_t ray_key_pure_cond_visits_for_test;
+extern _Thread_local uint64_t ray_key_pure_cond_names_for_test;
+extern _Thread_local uint64_t ray_key_pure_cond_notes_for_test;
+extern _Thread_local bool ray_key_pure_notes_off_for_test;
+extern _Thread_local bool ray_key_pure_notes_fail_for_test;
+/* Test seam: the purity of each of `n` expressions in turn, as the query's
+ * text (text[i]) or as an expression, under one condition's notes, taken
+ * as for a text with FORM_READS calls written in place. */
+void ray_key_pure_noted_for_test(ray_t* const* es, const bool* text, int n, bool* pure);
 #endif
 
 /* Source ops */
@@ -1233,6 +1251,11 @@ ray_op_t* ray_str_find_op(ray_graph_t* g, ray_op_t* input, ray_op_t* pattern);
 /* Date/time extraction and truncation */
 ray_op_t* ray_extract(ray_graph_t* g, ray_op_t* col, int64_t field);
 ray_op_t* ray_date_trunc(ray_graph_t* g, ray_op_t* col, int64_t field);
+/* (.time.tz.local 'Zone col), (.time.tz.offset 'Zone col) or
+ * (.time.tz.utc 'Zone 'earlier|'later col), as `mode` says (RTE_TZ_*,
+ * temporal.h).  `zone` is the zone's index in the database, as
+ * ray_temporal_tz_index answered it. */
+ray_op_t* ray_tz_shift(ray_graph_t* g, ray_op_t* col, int32_t zone, int mode);
 
 /* Reduction ops */
 ray_op_t* ray_sum(ray_graph_t* g, ray_op_t* a);

@@ -2140,6 +2140,13 @@ typedef struct {
 
 static void dom_preload_cancel_for_test(void);   /* the RAY_SYM_DOMAIN_CANCEL_PRELOAD phase */
 
+/* RAY_SYM_PRELOAD: -1 (unset) by the memory left; 0 never; 1 always.  It
+ * steers the whole read (dom_preload) and the named one (dom_want_named). */
+static int dom_preload_mode(void) {
+    const char* e = getenv("RAY_SYM_PRELOAD");
+    return (e && *e) ? atoi(e) : -1;
+}
+
 static void dom_preload_fn(void* raw, uint32_t wid, int64_t c0, int64_t c1) {
     (void)wid;
     const dom_pl_ctx_t* x = (const dom_pl_ctx_t*)raw;
@@ -2176,8 +2183,7 @@ static int dom_preload(ray_sym_domain_t* d, int64_t headroom) {
     bool mapped = d->map != NULL;
     dom_unlock();
     if (done || !mapped || size < DOM_PL_MIN) return -1;
-    const char* e = getenv("RAY_SYM_PRELOAD");
-    int mode = (e && *e) ? atoi(e) : -1;   /* -1: by the memory left; 0 never; 1 always */
+    int mode = dom_preload_mode();
     if (mode == 0) return 0;
     bool trace = ray_env_flag("RAY_SYM_TRACE");
     int64_t lim = ray_sys_ram_limit();
@@ -2252,10 +2258,158 @@ void ray_sym_domain_preload_arm(ray_sym_domain_t* d, int64_t headroom) {
 
 /* The read an open left due, taken by the one caller that finds it so;
  * one refused for now stays due for the next broad reader. */
-static void dom_preload_due(ray_sym_domain_t* d) {
+static int dom_preload_due(ray_sym_domain_t* d) {
     int64_t want = atomic_exchange_explicit(&d->preload_due, 0, memory_order_relaxed);
-    if (want > 0 && dom_preload(d, want - 1) == 0)
-        ray_sym_domain_preload_arm(d, want - 1);
+    if (want <= 0) return -1;
+    int rc = dom_preload(d, want - 1);
+    if (rc == 0) ray_sym_domain_preload_arm(d, want - 1);
+    return rc;
+}
+
+/* ---- reading the named entries ----
+ * A reader that knows which entries it reads (a bitmap of their positions,
+ * ray_sym_domain_raw_want_marked) reads, of a cold file, the pages that
+ * hold them and no others: the blocks with a marked entry as byte runs,
+ * runs less than DOM_NR_GAP apart joined (a storage request costs as much
+ * time as that many bytes at the device's bandwidth, so reading the gap is
+ * cheaper than another request), cut into pieces of at most DOM_PL_CHUNK
+ * that the pool's workers read as they read a whole file.  The reader
+ * faults those pages in anyway, one at a time: read so, they take the time
+ * their bytes take, and the memory they take is the reader's own.  A piece
+ * already in the page cache is not read again. */
+#define DOM_NR_GAP ((uint64_t)64 << 10)
+#define DOM_NR_ASK ((uint64_t)128 << 10)   /* the kernel's default read-ahead */
+
+typedef struct {
+    uint64_t off, len;
+} dom_nr_piece_t;
+
+typedef struct {
+    int                   fd;
+    const unsigned char*  map;     /* the pinned mapping, for residency */
+    const dom_nr_piece_t* pc;
+    int64_t               np, nt;  /* pieces; tasks of a dispatch (dom_nr_task_fn) */
+    _Atomic(uint64_t)     bytes;   /* read, for RAY_SYM_TRACE */
+} dom_nr_ctx_t;
+
+static void dom_nr_fn(void* raw, uint32_t wid, int64_t c0, int64_t c1) {
+    (void)wid;
+    dom_nr_ctx_t* x = (dom_nr_ctx_t*)raw;
+    uint8_t* buf = NULL;
+    for (int64_t c = c0; c < c1; c++) {
+        if (ray_interrupted()) break;   /* a cancel: the reader faults the rest */
+        const dom_nr_piece_t* p = &x->pc[c];
+        if (ray_vm_resident(x->map + p->off, (size_t)p->len)) continue;
+        if (!buf && !(buf = (uint8_t*)ray_sys_alloc(DOM_PL_CHUNK))) return;   /* lazy */
+#if defined(__linux__)
+        /* the descriptor reads without read-ahead (dom_want_named): the
+         * piece's pages are asked for at once, DOM_NR_ASK a call (a call
+         * starts at most the device's read-ahead or request size), so its
+         * requests overlap as the read-ahead's would */
+        for (uint64_t o = 0; o < p->len; o += DOM_NR_ASK)
+            (void)posix_fadvise(x->fd, (off_t)(p->off + o),
+                                (off_t)(p->len - o < DOM_NR_ASK ? p->len - o : DOM_NR_ASK),
+                                POSIX_FADV_WILLNEED);
+#endif
+        uint64_t got = 0;
+        while (got < p->len) {
+            ssize_t r = pread(x->fd, buf + got, (size_t)(p->len - got), (off_t)(p->off + got));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (uint64_t)r;
+        }
+        atomic_fetch_add_explicit(&x->bytes, got, memory_order_relaxed);
+    }
+    if (buf) ray_sys_free(buf);
+}
+
+/* Task t of nt: its share of the pieces, in file order. */
+static void dom_nr_task_fn(void* raw, uint32_t wid, int64_t t0, int64_t t1) {
+    dom_nr_ctx_t* x = (dom_nr_ctx_t*)raw;
+    for (int64_t t = t0; t < t1; t++)
+        dom_nr_fn(raw, wid, t * x->np / x->nt, (t + 1) * x->np / x->nt);
+}
+
+/* The byte run of index block k of a plain file: its records, by the
+ * lengths in the index (a string of 65535 bytes or more counts its first
+ * 65535: the reader faults its tail).  A compressed file's records end at
+ * the next block's offset; its last block is left to the reader. */
+static inline bool dom_nr_block(const ray_sym_domain_raw_t* r, int64_t k, int64_t nb,
+                                uint64_t* a, uint64_t* b) {
+    *a = r->ib[k].off;
+    if (r->z) {
+        if (k + 1 >= nb) return false;
+        *b = r->ib[k + 1].off;
+        return true;
+    }
+    int64_t n = r->count - k * RAY_SYM_INDEX_STRIDE;
+    if (n > RAY_SYM_INDEX_STRIDE) n = RAY_SYM_INDEX_STRIDE;
+    uint64_t e = *a;
+    for (int64_t i = 0; i < n; i++) e += 4 + (uint64_t)r->ib[k].len[i];
+    *b = e;
+    return true;
+}
+
+/* The entries a reader names: a bit a position, or a byte a position that
+ * is `val` where named; `n` positions of each, the file's entries past them
+ * named by none (the caller's buffer may be sized by an older count). */
+typedef struct {
+    const uint64_t* bits;
+    const uint8_t*  lut;
+    uint8_t         val;
+    int64_t         n;
+} dom_nr_set_t;
+
+/* The first block from k on that holds a named entry; nb when none. */
+static int64_t dom_nr_next(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s, int64_t k, int64_t nb) {
+    const int64_t lim = s->n < r->count ? s->n : r->count;
+    int64_t pos = k * RAY_SYM_INDEX_STRIDE;
+    if (pos >= lim) return nb;
+    if (s->lut) {
+        const uint8_t* q = memchr(s->lut + pos, s->val, (size_t)(lim - pos));
+        return q ? (int64_t)(q - s->lut) / RAY_SYM_INDEX_STRIDE : nb;
+    }
+    const int64_t words = (lim + 63) >> 6;
+    int64_t w = pos >> 6;
+    uint64_t m = s->bits[w] & (~(uint64_t)0 << (pos & 63));
+    while (!m) {
+        if (++w >= words) return nb;
+        m = s->bits[w];
+    }
+    pos = (w << 6) + __builtin_ctzll(m);
+    return pos < lim ? pos / RAY_SYM_INDEX_STRIDE : nb;
+}
+
+/* The pieces of the runs of the blocks with a named entry into pc (when
+ * not NULL); their count, and their bytes in *bytes. */
+static int64_t dom_nr_pieces(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s,
+                             dom_nr_piece_t* pc, uint64_t* bytes) {
+    const uint64_t pg = (uint64_t)ray_vm_page_size();
+    const int64_t nb = (r->count - 1) / RAY_SYM_INDEX_STRIDE + 1;
+    int64_t np = 0;
+    uint64_t ra = 0, rb = 0, total = 0;
+    for (int64_t k = dom_nr_next(r, s, 0, nb);; k = dom_nr_next(r, s, k + 1, nb)) {
+        uint64_t a = 0, b = 0;
+        bool more = k < nb;
+        if (more) {
+            if (!dom_nr_block(r, k, nb, &a, &b) || b <= a) continue;
+            a -= a % pg;
+            b = (b + pg - 1) / pg * pg;
+            if (rb > ra && a <= rb + DOM_NR_GAP) {   /* joins the run */
+                if (b > rb) rb = b;
+                continue;
+            }
+        }
+        for (uint64_t o = ra; o < rb; o += DOM_PL_CHUNK) {   /* the run before */
+            if (pc) pc[np] = (dom_nr_piece_t){ o, rb - o < DOM_PL_CHUNK ? rb - o : DOM_PL_CHUNK };
+            np++;
+        }
+        total += rb - ra;
+        if (!more) break;
+        ra = a; rb = b;
+    }
+    *bytes = total;
+    return np;
 }
 
 static void dom_preload_release(ray_sym_domain_t* d) {
@@ -2647,7 +2801,235 @@ void ray_sym_domain_raw_want(const ray_sym_domain_raw_t* r, int64_t n) {
     const char* force = getenv("RAY_SYM_COLD");
     if (force && force[0] == '0') return;
 #endif
-    dom_preload_due(r->dom);
+    (void)dom_preload_due(r->dom);
+}
+
+/* The test override of residency (ray_sym_domain_raw_cold): 1 cold, 0
+ * resident, -1 none. */
+static int dom_cold_forced(void) {
+    const char* force = getenv("RAY_SYM_COLD");
+    if (force && force[0] == '1') return 1;
+    if (force && force[0] == '0') return 0;
+    return -1;
+}
+
+#if defined(__linux__)
+/* More than an eighth of the probed blocks' first pages not resident; no
+ * probed block counts as resident. */
+static bool dom_probe_cold(const ray_sym_domain_raw_t* r, const int64_t* blk, int n) {
+    int cold = 0;
+    for (int i = 0; i < n; i++)
+        if (!ray_vm_resident(r->map + r->ib[blk[i]].off, 1)) cold++;
+    return n > 0 && cold * 8 > n;
+}
+#endif
+
+/* Whether the named entries are mostly not in the page cache: the first
+ * named block of each of 64 equal spans of the positions. */
+static bool dom_nr_cold(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s) {
+    int f = dom_cold_forced();
+    if (f >= 0) return f == 1;
+#if defined(__linux__)
+    const int64_t nb = (r->count - 1) / RAY_SYM_INDEX_STRIDE + 1;
+    int64_t blk[64];
+    int n = 0;
+    for (int i = 0; i < 64; i++) {
+        int64_t k = dom_nr_next(r, s, (int64_t)i * nb / 64, nb);
+        if (k < nb && (n == 0 || blk[n - 1] != k)) blk[n++] = k;
+    }
+    // cppcheck-suppress uninitvar // the loop above fills every slot the count passed with it reads; with a zero count nothing is read
+    return dom_probe_cold(r, blk, n);
+#else
+    (void)r; (void)s;
+    return false;
+#endif
+}
+
+bool ray_sym_domain_raw_cold_rows(const ray_sym_domain_raw_t* r, const ray_t* v,
+                                  const int64_t* rows, int64_t nrows) {
+    int f = dom_cold_forced();
+    if (f >= 0) return f == 1 && r->ib != NULL;
+#if defined(__linux__)
+    if (!r->ib || !v || !RAY_IS_SYM(v->type) || nrows <= 0) return false;
+    const void* data = ray_data((ray_t*)v);
+    int64_t blk[64];
+    int n = 0;
+    for (int i = 0; i < 64; i++) {
+        int64_t j = nrows > 1 ? (int64_t)i * (nrows - 1) / 63 : 0;
+        int64_t c = ray_read_sym(data, rows ? rows[j] : j, v->type, v->attrs);
+        if ((uint64_t)c < (uint64_t)r->count) blk[n++] = c / RAY_SYM_INDEX_STRIDE;
+    }
+    // cppcheck-suppress uninitvar // the loop above fills every slot the count passed with it reads; with a zero count nothing is read
+    return dom_probe_cold(r, blk, n);
+#else
+    (void)v; (void)rows; (void)nrows;
+    return false;
+#endif
+}
+
+void ray_sym_domain_raw_want_blind(const ray_sym_domain_raw_t* r, int64_t n) {
+#if defined(__linux__)
+    (void)r; (void)n;   /* residency is asked: the named reads decide */
+#else
+    ray_sym_domain_raw_want(r, n);
+#endif
+}
+
+/* The entries s names. */
+static int64_t dom_nr_count(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s) {
+    int64_t used = 0;
+    for (int64_t i = 0; i < r->count && i < s->n; i++)
+        used += s->lut ? s->lut[i] == s->val : (int64_t)((s->bits[i >> 6] >> (i & 63)) & 1);
+    return used;
+}
+
+/* Reads the pages of the entries s names (domain.c, "reading the named
+ * entries"); the public entry points below. */
+static void dom_want_named(const ray_sym_domain_raw_t* r, const dom_nr_set_t* s) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    int mode = dom_preload_mode();
+    if (mode == 0) return;   /* RAY_SYM_PRELOAD=0: no read ahead, the reader faults them */
+    ray_sym_domain_t* d = r->dom;
+    dom_lock();   /* an append may remap the file */
+    size_t size = d->map_size;
+    dom_unlock();
+    /* the named entries mostly in the page cache already (a warm reader
+     * of one column of a file most of which is cold): nothing to read;
+     * where residency cannot be asked, a broad reader's whole read */
+    if (!dom_nr_cold(r, s)) {
+#if !defined(__linux__)
+        ray_sym_domain_raw_want_blind(r, dom_nr_count(r, s));
+#endif
+        return;
+    }
+    uint64_t bytes = 0;
+    int64_t np = dom_nr_pieces(r, s, NULL, &bytes);
+    if (np == 0) return;
+    /* most of the file: its whole read when due (and the memory rule lets
+     * it), which serves the later readers of its other entries too */
+    if (bytes / 3 >= size / 4 && dom_preload_due(d) == 1) return;
+    /* Read ahead, the pages must still be in the page cache when the
+     * reader gets to them: not past half the memory the heap leaves.  On a
+     * 2 GB box a like over a 2 GB dictionary otherwise read it twice (the
+     * pages read ahead evicted again before the sweep reached them): there
+     * the reader's own order and read-ahead take them.  The memory left is
+     * the RAM limit's, or the anonymous watermark's when that is less: an
+     * instance of several on one box (-m) has its share, not the box.
+     * RAY_SYM_PRELOAD=1 reads them whatever the memory left. */
+    int64_t lim = ray_sys_ram_limit();
+    if (mode < 0 && lim > 0) {
+        int64_t committed = ray_heap_anon_committed();
+        int64_t wm = ray_heap_anon_watermark();
+        int64_t room = lim - committed;
+        if (wm > 0 && wm - committed < room) room = wm - committed;
+        if ((int64_t)bytes > room / 2) return;
+    }
+    bool trace = ray_env_flag("RAY_SYM_TRACE");
+    int64_t t0 = trace ? ray_profile_now_ns() : 0;
+    dom_nr_piece_t* pc = (dom_nr_piece_t*)ray_sys_alloc((size_t)np * sizeof(*pc));
+    if (!pc) return;   /* the reader faults them */
+    (void)dom_nr_pieces(r, s, pc, &bytes);
+    int fd = open(d->path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { ray_sys_free(pc); return; }
+#if defined(__linux__)
+    /* the pieces are the pages wanted, read as they are: a piece longer
+     * than the device's read-ahead window otherwise starts a sequential
+     * read-ahead that runs up to a window past its end, into the entries
+     * the named read exists to leave cold (2 MB past it on a 2 MB window) */
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+    dom_event(RAY_SYM_DOMAIN_EV_NAMED, d->path);
+    dom_nr_ctx_t x = { .fd = fd, .map = r->map, .pc = pc };
+    atomic_init(&x.bytes, 0);
+    ray_pool_t* pool = ray_pool_get();
+    if (ray_pool_par_dispatch_ok(pool, np, 2)) {
+        /* consecutive pieces a task, a few tasks a worker */
+        int64_t nt = (int64_t)ray_pool_total_workers(pool) * 4;
+        if (nt > np) nt = np;
+        x.nt = nt; x.np = np;
+        ray_pool_dispatch_n(pool, dom_nr_task_fn, &x, (uint32_t)nt);
+    } else {
+        dom_nr_fn(&x, 0, 0, np);
+    }
+    close(fd);
+    ray_sys_free(pc);
+    if (trace) {
+        int64_t used = dom_nr_count(r, s);
+        ray_esc_fprintf(stderr, "sym read %s: %lld of %lld entries, %lld pieces, %llu B of %zu B, read %llu B in %.2f s\n",
+                d->path, (long long)used, (long long)r->count, (long long)np, (unsigned long long)bytes, size,
+                (unsigned long long)atomic_load_explicit(&x.bytes, memory_order_relaxed),
+                (double)(ray_profile_now_ns() - t0) / 1e9);
+    }
+#else
+    (void)r; (void)s;
+#endif
+}
+
+/* Whether a reader's named entries may be worth reading ahead: a FILE
+ * dictionary past the smallest file read whole (dom_want_named then asks
+ * whether they are in the page cache). */
+static bool dom_want_file(const ray_sym_domain_raw_t* r) {
+    ray_sym_domain_t* d = r->dom;
+    if (!r->ib || r->count <= 0 || !d || d->kind != DOM_FILE) return false;
+    dom_lock();
+    size_t size = d->map_size;
+    dom_unlock();
+    return size >= DOM_PL_MIN;
+}
+
+void ray_sym_domain_raw_want_marked(const ray_sym_domain_raw_t* r, const uint64_t* bits, int64_t n) {
+    if (!bits || n <= 0 || !dom_want_file(r)) return;
+    dom_nr_set_t s = { .bits = bits, .n = n };
+    dom_want_named(r, &s);
+}
+
+void ray_sym_domain_raw_want_lut(const ray_sym_domain_raw_t* r, const uint8_t* lut, uint8_t val,
+                                 int64_t n) {
+    if (!lut || n <= 0 || !dom_want_file(r)) return;
+    dom_nr_set_t s = { .lut = lut, .val = val, .n = n };
+    dom_want_named(r, &s);
+}
+
+typedef struct {
+    const void* data;
+    int8_t      type;
+    uint8_t     attrs;
+    int64_t     count;
+    uint64_t*   bits;
+} dom_mark_ctx_t;
+
+static void dom_mark_fn(void* raw, uint32_t wid, int64_t lo, int64_t hi) {
+    (void)wid;
+    const dom_mark_ctx_t* x = (const dom_mark_ctx_t*)raw;
+    for (int64_t i = lo; i < hi; i++) {
+        int64_t c = ray_read_sym(x->data, i, x->type, x->attrs);
+        if ((uint64_t)c >= (uint64_t)x->count) continue;   /* appended: not in the file */
+        uint64_t* w = &x->bits[c >> 6];
+        uint64_t b = (uint64_t)1 << (c & 63);
+        if (!(__atomic_load_n(w, __ATOMIC_RELAXED) & b)) __atomic_fetch_or(w, b, __ATOMIC_RELAXED);
+    }
+}
+
+void ray_sym_domain_raw_want_vec(const ray_sym_domain_raw_t* r, const ray_t* v) {
+    if (!v || !RAY_IS_SYM(v->type) || v->len < RAY_SYM_WANT_MIN || !dom_want_file(r)) return;
+    if (!ray_sym_domain_raw_cold_rows(r, v, NULL, v->len)) {
+        ray_sym_domain_raw_want_blind(r, v->len);   /* residency unknown off Linux */
+        return;
+    }
+    int64_t words = (r->count + 63) >> 6;
+    uint64_t* bits = (uint64_t*)ray_sys_alloc((size_t)words * sizeof(uint64_t));
+    if (!bits) return;
+    memset(bits, 0, (size_t)words * sizeof(uint64_t));
+    dom_mark_ctx_t x = { ray_data((ray_t*)v), v->type, v->attrs, r->count, bits };
+    ray_pool_t* pool = ray_pool_get();
+    if (ray_pool_par_dispatch_ok(pool, v->len, RAY_PARALLEL_THRESHOLD))
+        ray_pool_dispatch(pool, dom_mark_fn, &x, v->len);
+    else
+        dom_mark_fn(&x, 0, 0, v->len);
+    /* a cancel skipped some rows: their entries are left to the reader */
+    dom_nr_set_t s = { .bits = bits, .n = r->count };
+    dom_want_named(r, &s);
+    ray_sys_free(bits);
 }
 
 void ray_sym_domain_raw_unpin(ray_sym_domain_t* dom) {

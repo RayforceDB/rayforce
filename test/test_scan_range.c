@@ -28,6 +28,7 @@
 #include "table/sym.h"
 #include "table/domain.h"
 #include "table/table.h"
+#include "core/block.h"
 #include "core/runtime.h"
 #include "core/platform.h"
 #include "core/pool.h"
@@ -3967,6 +3968,98 @@ static test_result_t test_v2_sel_bounds(void) {
     PASS();
 }
 
+/* A computed key that reads the strings of an encoded SYM column whose
+ * decode is past the kept budget decodes it whole (key_range_plan) while
+ * the statement's text keys stay within twice that budget; the others,
+ * and a column the key reads for its codes only, are read by range.  The
+ * decode a text key took stays past the next boundary (it counts half its
+ * bytes in the trim).  Answers as generation 0. */
+static test_result_t test_v2_text_key_whole(void) {
+    const int64_t n = 140000;                       /* W16: 280000 bytes decoded a column */
+    const char* names[5] = { "a", "b", "c", "d", "e" };
+    for (int c = 0; c < 5; c++) {
+        ray_t* sv = ray_sym_vec_new(RAY_SYM_W64, n); sv->len = n;
+        for (int64_t i = 0; i < n; i++) {
+            char b[24]; int nb = c < 4 ? snprintf(b, sizeof b, "tk%lld", (long long)((i * (7 + 4 * c)) % 3000))
+                                       : snprintf(b, sizeof b, "te%lld", (long long)(i % 200));
+            ((int64_t*)ray_data(sv))[i] = ray_sym_intern(b, (size_t)nb);
+        }
+        char nm[8]; snprintf(nm, sizeof nm, "tkv%s", names[c]);
+        ray_env_set(ray_sym_intern(nm, strlen(nm)), sv); ray_release(sv);
+    }
+    sr_eval_ok("(set TK (table [a b c d e u] (list tkva tkvb tkvc tkvd tkve (til 140000))))");
+    sr_eval_ok("(.db.splayed.set \"" SR_TMP "/tk0/\" TK {compress: false})");
+    sr_eval_ok("(.db.splayed.set \"" SR_TMP "/tk2/\" TK {compress: true})");
+    const char* t0 = "(.db.splayed.get \"" SR_TMP "/tk0/\")";
+    const char* t2 = "(.db.splayed.get \"" SR_TMP "/tk2/\")";
+    sr_evalf_ok("(set T %s)", t2);
+    ray_t* T = sr_eval("T");
+    for (int c = 0; c < 5; c++) {
+        ray_col_meta_t m;
+        TEST_ASSERT_TRUE(T && ray_table_col_meta(T, ray_sym_intern(names[c], 1), &m) && m.enc &&
+                         (m.attrs & RAY_SYM_W_MASK) == RAY_SYM_W16);
+    }
+    sr_drop(T);
+    ray_enccol_test_kept_limit(200000);             /* each column past it, one within twice */
+    static const struct { const char* q; uint64_t mat; } qs[] = {
+        { "(select {from: T by: {k: (if (like a \"tk1*\") 1 2)} n: (count u)})", 1 },
+        /* four text keys: one decoded, three by range */
+        { "(select {from: T by: {ka: (if (like a \"tk1*\") 1 2) kb: (if (like b \"tk1*\") 1 2) "
+          "kc: (if (like c \"tk2*\") 1 2) kd: (if (like d \"*7\") 1 2)} n: (count u)})", 1 },
+    };
+    for (size_t i = 0; i < sizeof qs / sizeof qs[0]; i++) {
+        ray_enccol_cache_trim();                    /* a statement of its own */
+        test_result_t r = sr_same_on(t0, t2, qs[i].q, qs[i].mat);
+        if (r.status != TEST_PASS) return r;
+    }
+    /* b read for its codes, the strings read e's, decoded already: b is
+     * not decoded for them, and the key stays by range */
+    {
+        const char* q = "(select {from: T by: {k: (if (like e \"te1*\") 1 (== b \"tk7\") 2 3)} n: (count u)})";
+        ray_enccol_cache_trim();
+        sr_evalf_ok("(set T %s)", t0);
+        ray_t* r0 = sr_eval(q);
+        TEST_ASSERT_TRUE(r0 && !RAY_IS_ERR(r0));
+        sr_evalf_ok("(set T %s)", t2);
+        T = sr_eval("T");
+        ray_t* de = ray_table_col(T, ray_sym_intern("e", 1));   /* e decoded whole */
+        TEST_ASSERT_TRUE(de && !RAY_IS_ERR(de));
+        ray_t* ee = ray_table_get_col_enc(T, ray_sym_intern("e", 1));
+        TEST_ASSERT_TRUE(ee && ray_enccol_decoded_peek(ee) != NULL);
+        ray_enc_counters_reset();
+        ray_t* r2 = sr_eval(q);
+        TEST_ASSERT_TRUE(r2 && !RAY_IS_ERR(r2));
+        ray_enc_counters_t k; ray_enc_counters_get(&k);
+        TEST_ASSERT_EQ_U(k.materialized, 0);
+        ray_t* fa = ray_fmt(r0, 0); ray_t* fb = ray_fmt(r2, 0);
+        TEST_ASSERT_TRUE(ray_str_len(fa) == ray_str_len(fb) && memcmp(ray_str_ptr(fa), ray_str_ptr(fb), ray_str_len(fa)) == 0);
+        ray_release(fa); ray_release(fb); ray_release(r0); ray_release(r2);
+        sr_drop(T);
+    }
+    /* the decode the text key took stays past the next boundary, under an
+     * eighth of the watermark it is past but within twice */
+    ray_enccol_cache_trim();
+    sr_evalf_ok("(set T %s)", t2);
+    ray_t* r = sr_eval(qs[0].q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    T = sr_eval("T");
+    ray_t* ea = ray_table_get_col_enc(T, ray_sym_intern("a", 1));
+    TEST_ASSERT_NOT_NULL(ea);
+    ray_t* da = ray_enccol_decoded_peek(ea);
+    TEST_ASSERT_NOT_NULL(da);
+    int64_t one = (int64_t)ray_block_size(da);
+    TEST_ASSERT_TRUE(one >= n * 2);
+    int64_t prev = ray_heap_anon_watermark();
+    ray_heap_set_anon_watermark(8 * (one * 3 / 4));
+    ray_enccol_cache_trim();
+    ray_heap_set_anon_watermark(prev);
+    TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(ea), da);
+    sr_drop(T);
+    ray_enccol_test_kept_limit(0);
+    PASS();
+}
+
 /* Task 17b: a selection prescan over a mixed key set.  The SYM key is read
  * exactly first; the staged I64 key k then takes the directory path as a
  * key set of its own (chunk pruning as above: g has 3 values), or, when the
@@ -6704,6 +6797,7 @@ const test_entry_t scanrange_entries[] = {
     { "scanrange/v2_f64_bits",        test_v2_f64_bits,        srr_setup, srr_teardown },
     { "scanrange/v2_decode_once",     test_v2_decode_once,     srr_setup, srr_pool_teardown },
     { "scanrange/v2_sel_bounds",      test_v2_sel_bounds,      srr_setup, srr_teardown },
+    { "scanrange/v2_text_key_whole",  test_v2_text_key_whole,  sr_rt_setup, sr_rt_teardown },
     { "scanrange/v2_consumers", test_v2_consumers, srr_setup, srr_teardown },
     { "scanrange/v2_points",    test_v2_points,    srr_setup, srr_teardown },
     { "scanrange/v2_run_points", test_v2_run_points, srr_setup, srr_teardown },

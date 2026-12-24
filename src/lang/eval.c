@@ -52,6 +52,7 @@
 #include "table/sym.h"
 #include "table/domain.h"   /* ray_sym_domain_xlat: SYM compare across domains */
 #include "store/col.h"    /* ray_col_want_rows — gather read-ahead */
+#include "store/enccol.h" /* ray_enccol_cache_trim_form between a script's forms */
 #include "mem/heap.h"
 #include "core/pool.h"
 #include "mem/sys.h"
@@ -2300,52 +2301,77 @@ static inline void fastmap_write_i64(void* d, int8_t t, int64_t i, int64_t v, bo
     }
 }
 
+/* fill's cells [start, end): a null cell takes the atom.  A range task, so
+ * a long vector fills over the pool (fastmap_run). */
+typedef struct {
+    const void* src;
+    void*       dst;
+    int8_t      type;
+    int64_t     ri;     /* the atom (int family) */
+    double      rf;     /* the atom (F64) */
+} fastmap_fill_ctx_t;
+
+static void fastmap_fill_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    const fastmap_fill_ctx_t* c = raw;
+    switch (c->type) {
+    case RAY_I64: case RAY_TIMESTAMP: {
+        const int64_t* s = (const int64_t*)c->src; int64_t* d = (int64_t*)c->dst;
+        for (int64_t i = start; i < end; i++) d[i] = s[i] == NULL_I64 ? c->ri : s[i];
+        break;
+    }
+    case RAY_I32: case RAY_DATE: case RAY_TIME: {
+        const int32_t* s = (const int32_t*)c->src; int32_t* d = (int32_t*)c->dst;
+        int32_t r32 = (int32_t)c->ri;
+        for (int64_t i = start; i < end; i++) d[i] = s[i] == NULL_I32 ? r32 : s[i];
+        break;
+    }
+    case RAY_F64: {
+        const double* s = (const double*)c->src; double* d = (double*)c->dst;
+        for (int64_t i = start; i < end; i++) d[i] = s[i] != s[i] ? c->rf : s[i];
+        break;
+    }
+    default: {
+        const int16_t* s = (const int16_t*)c->src; int16_t* d = (int16_t*)c->dst;
+        int16_t r16 = (int16_t)c->ri;
+        for (int64_t i = start; i < end; i++) d[i] = s[i] == NULL_I16 ? r16 : s[i];
+        break;
+    }
+    }
+}
+
+/* fn over [0, n): over the pool from RAY_PARALLEL_THRESHOLD cells, else on
+ * this thread (and inside another dispatch, whose worker runs it whole).
+ * False when a cancel skipped a task (the output is short). */
+static bool fastmap_run(ray_pool_fn fn, void* ctx, int64_t n) {
+    ray_pool_t* pool = ray_pool_get();
+    if (ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD)) {
+        ray_pool_dispatch(pool, fn, ctx, n);
+        ray_profile_tick("eval: fill / min / max over the pool");
+        return !(ray_interrupted() || atomic_load_explicit(&pool->cancelled, memory_order_relaxed));
+    }
+    fn(ctx, 0, 0, n);
+    return true;
+}
+
 static ray_t* fastmap_fill(ray_t* r, ray_t* v) {
     if (!r || !v || r->type >= 0 || !ray_is_vec(v) || v->len == 0) return NULL;
     if (RAY_ATOM_IS_NULL(r)) return NULL;
     int8_t vt = v->type, rt = (int8_t)-r->type;
     /* another type is cast to the vector's first (fill_other_type) */
     if (rt != vt) return NULL;
+    if (!fastmap_int_type(vt) && vt != RAY_F64) return NULL;
     int64_t n = v->len;
-    const void* src = ray_data(v);
-    if (fastmap_int_type(vt)) {
-        int64_t rv = elem_as_i64(r);
-        ray_t* out = ray_vec_new(vt, n);
-        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
-        out->len = n;
-        void* dst = ray_data(out);
-        switch (vt) {
-        case RAY_I64: case RAY_TIMESTAMP: {
-            const int64_t* s = (const int64_t*)src; int64_t* d = (int64_t*)dst;
-            for (int64_t i = 0; i < n; i++) d[i] = s[i] == NULL_I64 ? rv : s[i];
-            break;
-        }
-        case RAY_I32: case RAY_DATE: case RAY_TIME: {
-            const int32_t* s = (const int32_t*)src; int32_t* d = (int32_t*)dst;
-            int32_t r32 = (int32_t)rv;
-            for (int64_t i = 0; i < n; i++) d[i] = s[i] == NULL_I32 ? r32 : s[i];
-            break;
-        }
-        default: {
-            const int16_t* s = (const int16_t*)src; int16_t* d = (int16_t*)dst;
-            int16_t r16 = (int16_t)rv;
-            for (int64_t i = 0; i < n; i++) d[i] = s[i] == NULL_I16 ? r16 : s[i];
-            break;
-        }
-        }
-        return out;
+    ray_t* out = ray_vec_new(vt, n);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = n;
+    fastmap_fill_ctx_t c = { .src = ray_data(v), .dst = ray_data(out), .type = vt,
+                             .ri = vt == RAY_F64 ? 0 : elem_as_i64(r), .rf = vt == RAY_F64 ? r->f64 : 0 };
+    if (!fastmap_run(fastmap_fill_fn, &c, n)) {
+        ray_release(out);
+        return ray_error("cancel", "interrupted");
     }
-    if (vt == RAY_F64) {
-        const double* s = (const double*)src;
-        double rv = r->f64;
-        ray_t* out = ray_vec_new(RAY_F64, n);
-        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
-        out->len = n;
-        double* d = (double*)ray_data(out);
-        for (int64_t i = 0; i < n; i++) d[i] = s[i] != s[i] ? rv : s[i];
-        return out;
-    }
-    return NULL;
+    return out;
 }
 
 /* one operand of min/max: a vector's cells or an atom broadcast */
@@ -2453,6 +2479,54 @@ static ray_t* minmax_temporal_mix(bool is_min, ray_t* a, ray_t* b) {
     return vec;
 }
 
+/* min / max of cells [start, end), the integer and the F64 forms; a task
+ * that writes a null raises any_null. */
+typedef struct {
+    const fastmap_side_t* sa;
+    const fastmap_side_t* sb;
+    void*        dst;
+    int8_t       ot;
+    bool         is_min;
+    _Atomic bool any_null;
+} fastmap_minmax_ctx_t;
+
+static void fastmap_minmax_int_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    fastmap_minmax_ctx_t* c = raw;
+    bool any_null = false;
+    for (int64_t i = start; i < end; i++) {
+        bool na, nb;
+        int64_t x = fastmap_side_i64(c->sa, i, &na);
+        int64_t y = fastmap_side_i64(c->sb, i, &nb);
+        /* null orders lowest */
+        int64_t key_x = na ? INT64_MIN : x;
+        int64_t key_y = nb ? INT64_MIN : y;
+        bool pick_a = c->is_min ? key_x <= key_y : key_x >= key_y;
+        bool nv = pick_a ? na : nb;
+        fastmap_write_i64(c->dst, c->ot, i, pick_a ? x : y, nv);
+        any_null |= nv;
+    }
+    if (any_null) atomic_store_explicit(&c->any_null, true, memory_order_relaxed);
+}
+
+static void fastmap_minmax_f64_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    fastmap_minmax_ctx_t* c = raw;
+    double* d = (double*)c->dst;
+    bool any_null = false;
+    for (int64_t i = start; i < end; i++) {
+        bool na, nb;
+        double x = fastmap_side_f64(c->sa, i, &na);
+        double y = fastmap_side_f64(c->sb, i, &nb);
+        bool pick_a, nv;
+        if (c->is_min) { pick_a = na || (!nb && x <= y); nv = na || nb; }
+        else           { pick_a = !na && (nb || x >= y); nv = na && nb; }
+        d[i] = nv ? NULL_F64 : pick_a ? x : y;
+        any_null |= nv;
+    }
+    if (any_null) atomic_store_explicit(&c->any_null, true, memory_order_relaxed);
+}
+
 static ray_t* fastmap_minmax(bool is_min, ray_t* a, ray_t* b) {
     fastmap_side_t sa, sb;
     /* a TIMESPAN is no fastmap side: its pairs with a TIME or a TIMESTAMP */
@@ -2461,7 +2535,6 @@ static ray_t* fastmap_minmax(bool is_min, ray_t* a, ray_t* b) {
     if (sa.data && sb.data && a->len != b->len) return NULL;
     int64_t n = sa.data ? a->len : b->len;
     if (n == 0) return NULL;
-    bool any_null = false;
     if (fastmap_int_type(sa.type) && fastmap_int_type(sb.type)) {
         int8_t ot = sa.type;
         if (sa.type != sb.type) {
@@ -2471,20 +2544,13 @@ static ray_t* fastmap_minmax(bool is_min, ray_t* a, ray_t* b) {
         ray_t* out = ray_vec_new(ot, n);
         if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
         out->len = n;
-        void* dst = ray_data(out);
-        for (int64_t i = 0; i < n; i++) {
-            bool na, nb;
-            int64_t x = fastmap_side_i64(&sa, i, &na);
-            int64_t y = fastmap_side_i64(&sb, i, &nb);
-            /* null orders lowest */
-            int64_t key_x = na ? INT64_MIN : x;
-            int64_t key_y = nb ? INT64_MIN : y;
-            bool pick_a = is_min ? key_x <= key_y : key_x >= key_y;
-            bool nv = pick_a ? na : nb;
-            fastmap_write_i64(dst, ot, i, pick_a ? x : y, nv);
-            any_null |= nv;
+        fastmap_minmax_ctx_t c = { .sa = &sa, .sb = &sb, .dst = ray_data(out), .ot = ot,
+                                   .is_min = is_min, .any_null = false };
+        if (!fastmap_run(fastmap_minmax_int_fn, &c, n)) {
+            ray_release(out);
+            return ray_error("cancel", "interrupted");
         }
-        if (any_null) out->attrs |= RAY_ATTR_HAS_NULLS;
+        if (atomic_load_explicit(&c.any_null, memory_order_relaxed)) out->attrs |= RAY_ATTR_HAS_NULLS;
         return out;
     }
     /* F64 against F64 or an integer (I64 I32 I16): an F64 result */
@@ -2494,18 +2560,13 @@ static ray_t* fastmap_minmax(bool is_min, ray_t* a, ray_t* b) {
     ray_t* out = ray_vec_new(RAY_F64, n);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     out->len = n;
-    double* d = (double*)ray_data(out);
-    for (int64_t i = 0; i < n; i++) {
-        bool na, nb;
-        double x = fastmap_side_f64(&sa, i, &na);
-        double y = fastmap_side_f64(&sb, i, &nb);
-        bool pick_a, nv;
-        if (is_min) { pick_a = na || (!nb && x <= y); nv = na || nb; }
-        else        { pick_a = !na && (nb || x >= y); nv = na && nb; }
-        d[i] = nv ? NULL_F64 : pick_a ? x : y;
-        any_null |= nv;
+    fastmap_minmax_ctx_t c = { .sa = &sa, .sb = &sb, .dst = ray_data(out), .ot = RAY_F64,
+                               .is_min = is_min, .any_null = false };
+    if (!fastmap_run(fastmap_minmax_f64_fn, &c, n)) {
+        ray_release(out);
+        return ray_error("cancel", "interrupted");
     }
-    if (any_null) out->attrs |= RAY_ATTR_HAS_NULLS;
+    if (atomic_load_explicit(&c.any_null, memory_order_relaxed)) out->attrs |= RAY_ATTR_HAS_NULLS;
     return out;
 }
 
@@ -5651,6 +5712,18 @@ void ray_cond_rowif_hook(bool on) {
     __atomic_store_n(&g_cond_hook_lock, 0, __ATOMIC_RELEASE);
 }
 
+/* The forms of a script file's `do` (ray_eval_statement_forms); main
+ * thread only, as a script runs there. */
+static ray_t** g_stmt_forms;
+
+void ray_eval_statement_forms(ray_t* list) {
+    g_stmt_forms = NULL;
+    if (!list || list->type != RAY_LIST || ray_len(list) < 3) return;
+    ray_t* head = ((ray_t**)ray_data(list))[0];
+    if (head && head->type == -RAY_SYM && head->i64 == ray_sym_intern("do", 2))
+        g_stmt_forms = (ray_t**)ray_data(list) + 1;
+}
+
 /* (do expr1 expr2 ...) — evaluate in sequence, return last. Pushes local scope. */
 ray_t* ray_do_fn(ray_t** args, int64_t n) {
     if (n == 0) return make_i64(0);
@@ -5669,6 +5742,13 @@ ray_t* ray_do_fn(ray_t** args, int64_t n) {
             g_tw_dos -= tw;
             ray_env_pop_scope();
             return result;
+        }
+        if (RAY_UNLIKELY(args == g_stmt_forms) && i + 1 < n) {
+            /* the inputs the affine sums kept for this form's root, which
+             * a REPL line's next root would release, before the trim: a
+             * decoded column among them is then the cache's alone */
+            affine_sum_cache_clear();
+            ray_enccol_cache_trim_form();
         }
     }
     g_tw_dos -= tw;
@@ -9576,6 +9656,11 @@ static void ray_register_builtins(void) {
     /* Restricted: a sleep stops the whole single-threaded server, and a
      * restricted peer may not occupy it at will (as with .sys.exec). */
     register_unary(".time.sleep",     RAY_FN_RESTRICTED, ray_time_sleep_fn);
+    /* .time.tz.* — a UTC instant on a zone's wall clock */
+    register_binary(".time.tz.local",   RAY_FN_NONE, ray_tz_local_fn);
+    register_binary(".time.tz.offset",  RAY_FN_NONE, ray_tz_offset_fn);
+    register_vary  (".time.tz.utc",     RAY_FN_NONE, ray_tz_utc_fn);
+    register_vary  (".time.tz.version", RAY_FN_NONE, ray_tz_version_fn);
 
     /* env — list all global environment bindings */
     register_unary("env",        RAY_FN_NONE, ray_env_fn);
@@ -9732,6 +9817,7 @@ void ray_lang_destroy(void) {
     closure_tmpl_reset();
     tw_cache_clear();
     ray_callprof_destroy();
+    ray_temporal_tz_reset();
     /* Reset global Datalog rule storage */
     ray_dl_reset_rules();
     if (g_at_builtin) { ray_release(g_at_builtin); g_at_builtin = NULL; }

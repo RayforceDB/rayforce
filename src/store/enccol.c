@@ -144,6 +144,19 @@ static int64_t dec_total_locked(void) {
     return total;
 }
 
+/* What a decode counts against the kept budget: half its bytes for a
+ * column a key reads the strings of (ray_enccol_take_text_keys). */
+static int64_t dec_weight(const ray_enccol_t* e) {
+    int64_t b = dec_bytes(e);
+    return atomic_load_explicit(&e->text_key, memory_order_relaxed) ? b / 2 : b;
+}
+
+static int64_t dec_weight_total_locked(void) {
+    int64_t total = 0;
+    for (ray_enccol_t* e = g_dec_head; e; e = e->dec_next) total += dec_weight(e);
+    return total;
+}
+
 int64_t ray_enccol_cache_bytes(void) {
     dec_lock();
     int64_t total = dec_total_locked();
@@ -151,20 +164,36 @@ int64_t ray_enccol_cache_bytes(void) {
     return total;
 }
 
-void ray_enccol_cache_trim(void) {
+/* The decodes kept from one statement to the next: an eighth of the
+ * anonymous watermark.  A quarter kept 6.2 GB of a 32 GB box's 24 GB
+ * watermark after a replay of analytical requests, beside the live data
+ * and the pages of the tables' files the next query reads; an eighth
+ * (3.1 GB) ran the replay and the 43 standard queries, hot and cold, as
+ * fast. */
+#define ENC_DEC_KEEP_DIV 8
+
+/* The trims that ran past their checks (a statement boundary with nothing
+ * on the stack), and the whole decodes the text keys took since the last
+ * (ray_enccol_take_text_keys), in bytes; under the decode list's lock. */
+static uint64_t g_dec_boundary;
+static uint64_t g_text_stmt;
+static double   g_text_sum;
+
+static void enc_cache_trim(bool form) {
     uint64_t stmt = atomic_fetch_add_explicit(&g_dec_stmt, 1, memory_order_relaxed);
     int64_t wm = ray_heap_anon_watermark();
     if (wm <= 0) return;
-    if (ray_eval_depth() > 0) return;     /* a statement is still on the stack */
+    if (!form && ray_eval_depth() > 0) return;   /* a statement is still on the stack */
     if (atomic_load_explicit(&ray_parallel_flag, memory_order_acquire) != 0) return;
-    int64_t cap = wm / 4;
+    int64_t cap = wm / ENC_DEC_KEEP_DIV;
     dec_lock();
-    int64_t total = dec_total_locked();
+    g_dec_boundary++;                     /* a new budget for the text keys */
+    int64_t total = dec_weight_total_locked();
     while (total > cap) {
         ray_enccol_t* v = NULL;
         uint64_t vu = 0; int64_t vb = 0;
         for (ray_enccol_t* e = g_dec_head; e; e = e->dec_next) {
-            int64_t  b = dec_bytes(e);
+            int64_t  b = dec_weight(e);
             if (b == 0) continue;
             uint64_t u = atomic_load_explicit(&e->dec_used, memory_order_relaxed);
             if (!v || u < vu || (u == vu && b > vb)) { v = e; vu = u; vb = b; }
@@ -184,10 +213,18 @@ void ray_enccol_cache_trim(void) {
         if (h) ray_release(h);
         /* Releasing a parted decode moves its segments' bytes to their own
          * entries: sum again then; otherwise the drop's bytes come off. */
-        total = parted ? dec_total_locked() : total - vb;
+        total = parted ? dec_weight_total_locked() : total - vb;
     }
     dec_unlock();
     (void)stmt;
+}
+
+void ray_enccol_cache_trim(void) {
+    enc_cache_trim(false);
+}
+
+void ray_enccol_cache_trim_form(void) {
+    enc_cache_trim(true);
 }
 
 void ray_enccol_test_cache_drop_all(void) {
@@ -2906,7 +2943,7 @@ ray_t* ray_enccol_materialize(ray_t* encv) {
     return r;
 }
 
-static _Atomic(int64_t) g_kept_limit_test;   /* test hook: the budget, 0 = a quarter of the watermark */
+static _Atomic(int64_t) g_kept_limit_test;   /* test hook: the budget, 0 = ray_enccol_cache_trim's */
 void ray_enccol_test_kept_limit(int64_t bytes) {
     atomic_store_explicit(&g_kept_limit_test, bytes > 0 ? bytes : 0, memory_order_relaxed);
 }
@@ -2967,16 +3004,48 @@ bool ray_enccol_head_fits(ray_t* encv, int64_t n) {
     return enc_head_bytes(encv, n) + 64.0 <= (double)RAY_ENCCOL_HEAD_BYTES;
 }
 
+/* The budget of the kept decodes: the test budget, or an eighth of the
+ * watermark; -1 without a watermark (everything is kept). */
+static int64_t enc_kept_cap(void) {
+    int64_t cap = atomic_load_explicit(&g_kept_limit_test, memory_order_relaxed);
+    if (cap > 0) return cap;
+    int64_t wm = ray_heap_anon_watermark();
+    return wm > 0 ? wm / ENC_DEC_KEEP_DIV : -1;   /* ray_enccol_cache_trim's budget */
+}
+
 bool ray_enccol_decode_kept(ray_t* encv) {
     ray_enccol_t* e = ray_enccol_of(encv);
     if (!e) return true;
-    int64_t cap = atomic_load_explicit(&g_kept_limit_test, memory_order_relaxed);
-    if (cap <= 0) {
-        int64_t wm = ray_heap_anon_watermark();
-        if (wm <= 0) return true;             /* no watermark keeps everything */
-        cap = wm / 4;                         /* ray_enccol_cache_trim's budget */
-    }
+    int64_t cap = enc_kept_cap();
+    if (cap < 0) return true;                 /* no watermark keeps everything */
     return enc_decode_bytes(encv) <= (double)cap;
+}
+
+
+bool ray_enccol_take_text_keys(ray_t* const* encs, int n) {
+    int64_t cap = enc_kept_cap();
+    if (cap < 0) return true;
+    dec_lock();
+    uint64_t stmt = g_dec_boundary + 1;       /* 0: never taken */
+    if (g_text_stmt != stmt) { g_text_stmt = stmt; g_text_sum = 0; }
+    double add = 0;
+    bool ok = true;
+    for (int i = 0; i < n && ok; i++) {
+        ray_enccol_t* e = ray_enccol_of(encs[i]);
+        if (!e || e->type != RAY_SYM || e->kind == RAY_ENCCOL_PARTED) ok = false;
+        else if (e->text_stmt != stmt) add += enc_decode_bytes(encs[i]);   /* not taken yet */
+    }
+    ok = ok && g_text_sum + add <= 2.0 * (double)cap;
+    if (ok) {
+        g_text_sum += add;
+        for (int i = 0; i < n; i++) {
+            ray_enccol_t* e = ray_enccol_of(encs[i]);
+            e->text_stmt = stmt;
+            atomic_store_explicit(&e->text_key, true, memory_order_relaxed);
+        }
+    }
+    dec_unlock();
+    return ok;
 }
 
 void ray_enccol_adopt_domain(ray_t* out, ray_t* encv) {

@@ -41,10 +41,12 @@
 #include "lang/nfo.h"
 #include "core/termesc.h"   /* every error line and report is escaped (#1935) */
 #include "lang/parse.h"
+#include "lang/sig.h"
 #include "lang/syscmd.h"
 #include "mem/heap.h"
 #include "mem/sys.h"
 #include "ops/ops.h"
+#include "store/serde.h"
 #include "core/profile.h"
 #include "core/qlog.h"
 #include "table/sym.h"
@@ -395,7 +397,7 @@ static int64_t get_total_mem_mb(void) {
 #endif
 }
 
-static void print_banner(void) {
+static void print_banner(bool use_color) {
     char cpu[256];
     get_cpu_name(cpu, sizeof(cpu));
     int64_t mem_mb = get_total_mem_mb();
@@ -413,8 +415,8 @@ static void print_banner(void) {
     if (pool_workers == 0)
         pool_workers = (uint32_t)ncores;
 
+    if (use_color) fprintf(stdout, "\033[1m");
     fprintf(stdout,
-        "\033[1m"
         "  RayforceDB: %s %s\n"
         "  %s %"PRId64"(MB) %d logical CPU(s)\n"
         "  Using %u worker(s)\n"
@@ -423,10 +425,11 @@ static void print_banner(void) {
 #endif
         "  Documentation: https://rayforcedb.com/\n"
         "  Github: https://github.com/RayforceDB/rayforce\n"
-        "\033[0m",
+        "  Type :? for the command list, :h NAME for how a builtin is called.\n",
         ray_version_string(), RAYFORCE_BUILD_DATE,
         cpu, mem_mb, ncores,
         pool_workers);
+    if (use_color) fprintf(stdout, "\033[0m");
 }
 
 #define PIPE_BUF_SIZE 4096
@@ -713,6 +716,11 @@ static void repl_print_result(FILE* fp, ray_t* val, bool use_color) {
     fprintf(fp, "\n");
 }
 
+/* Whether the REPL may print escape sequences: on a terminal that has them. */
+static bool repl_use_color(const ray_repl_t* repl) {
+    return repl->term && !repl->term->plain;
+}
+
 ray_repl_t* ray_repl_create(ray_poll_t* poll) {
     ray_t* block = ray_alloc(sizeof(ray_repl_t));
     if (!block) return NULL;
@@ -730,11 +738,12 @@ ray_repl_t* ray_repl_create(ray_poll_t* poll) {
         if (repl->term)
             ray_term_install_signals(repl->term);
         /* Wire the Unicode progress bar for long-running queries —
-         * only on a tty so piped / scripted runs stay clean. Default
+         * only on a tty so piped / scripted runs stay clean, and not on
+         * a plain one, which cannot redraw a line. Default
          * show-after is 500 ms (rayforce's
          * interactive feel wants the bar on sub-second queries too).
          * Override via RAY_PROGRESS_MIN_MS env var. */
-        if (isatty(STDERR_FILENO)) {
+        if (isatty(STDERR_FILENO) && !(repl->term && repl->term->plain)) {
             uint64_t min_ms = 500;
             const char* s = getenv("RAY_PROGRESS_MIN_MS");
             if (s && *s) {
@@ -957,6 +966,36 @@ static void eval_and_print_remote(const char* input) {
     ray_release(resp);
 }
 
+/* Under an undefined-name error, the builtins the name may stand for
+ * (#3084).  The name is read from the message undefined_name_error writes;
+ * the error itself is left as it is. */
+static void repl_print_name_hint(FILE* fp, ray_t* err, bool use_color) {
+    static const char tail[] = "' undefined";
+    const size_t tlen = sizeof(tail) - 1;
+    const char* msg = ray_err_msg(err);
+    size_t n = msg ? strlen(msg) : 0;
+    if (strcmp(ray_err_code(err), "name") != 0 || n <= tlen + 1 || msg[0] != '\'' ||
+        memcmp(msg + n - tlen, tail, tlen) != 0) return;
+
+    const char* to[RAY_SIG_HINT_N];
+    int k = ray_sig_name_hints(msg + 1, n - tlen - 1, to);
+    if (k == 0) return;
+    if (use_color) fprintf(fp, "\033[90m");
+    if (k == 1) {
+        fprintf(fp, "hint: did you mean '%s'?", to[0]);
+    } else {
+        /* Not interchangeable: each with what it does. */
+        fprintf(fp, "hint: did you mean one of these?");
+        for (int i = 0; i < k; i++) {
+            const char* what = ray_sig_summary(to[i]);
+            /* A summary's first clause tells them apart. */
+            fprintf(fp, "\n  %s: %.*s", to[i], what ? (int)strcspn(what, ";.") : 0, what ? what : "");
+        }
+    }
+    if (use_color) fprintf(fp, "\033[0m");
+    fprintf(fp, "\n");
+}
+
 static void eval_and_print(ray_term_t* term, const char* input,
                            bool use_color, bool timeit) {
     /* Remote-REPL redirect: when a session is active every input goes
@@ -1010,6 +1049,7 @@ static void eval_and_print(ray_term_t* term, const char* input,
     ray_t* nfo = ray_nfo_create(RAY_NFO_REPL_NAME, strlen(RAY_NFO_REPL_NAME), input, strlen(input));
     ray_clear_error_trace();
     ray_raise_clear();
+    uint64_t wire_errors = ray_serde_errors_read();
 
     ray_t* parsed = ray_parse_with_nfo(input, nfo);
     if (profiling) ray_profile_tick("parse");
@@ -1062,6 +1102,11 @@ static void eval_and_print(ray_term_t* term, const char* input,
     } else {
         if (result) {
             repl_print_result(stdout, result, use_color);
+            /* Local names, for a person at a terminal: not in a remote
+             * session, nor when a server's error came in meanwhile. */
+            if (RAY_IS_ERR(result) && term && isatty(STDOUT_FILENO) && g_remote_handle < 0 &&
+                ray_serde_errors_read() == wire_errors)
+                repl_print_name_hint(stdout, result, use_color);
             fflush(stdout);
             if (!RAY_IS_ERR(result)) ray_release(result);
         }
@@ -1089,7 +1134,7 @@ static void eval_and_print(ray_term_t* term, const char* input,
 static bool handle_command(ray_repl_t* repl, const char* str, size_t len) {
     if (len == 0 || str[0] != ':') return false;
 
-    bool color = (repl->term != NULL);
+    bool color = repl_use_color(repl);
 
     /* Strip the leading `:`; the rest is "name args" — same shape the
      * `.sys.cmd` builtin parses.  Route through the shared registry so
@@ -1148,7 +1193,9 @@ static void repl_clear_line(ray_term_t* term) {
     term->buf_pos = 0;
     term->multiline_len = 0;
 #if !defined(RAY_OS_WINDOWS)
-    { ssize_t r_ = write(STDOUT_FILENO, "^C\n", 3); (void)r_; }
+    /* A cooked tty has echoed the ^C itself. */
+    { ssize_t r_ = term->plain ? write(STDOUT_FILENO, "\n", 1)
+                               : write(STDOUT_FILENO, "^C\n", 3); (void)r_; }
 #endif
     ray_term_prompt(term);
     fflush(stdout);
@@ -1226,6 +1273,19 @@ static ray_t* repl_read(ray_poll_t* poll, ray_selector_t* sel)
     return line;
 }
 
+/* Whether a submission holds only whitespace and `;` comments, by the
+ * parser's rules (skip_ws_and_comments): nothing to evaluate. */
+static bool repl_input_blank(const char* s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == ';') {
+            while (i < len && s[i] != '\n') i++;
+        } else if (s[i] != ' ' && s[i] != '\t' && s[i] != '\n' && s[i] != '\r') {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* repl_on_data callback: receives a complete line string.
  * Handles commands, evals, and prints. */
 static ray_t* repl_on_data(ray_poll_t* poll, ray_selector_t* sel, void* data)
@@ -1237,7 +1297,7 @@ static ray_t* repl_on_data(ray_poll_t* poll, ray_selector_t* sel, void* data)
     const char* str = ray_str_ptr(line);
     size_t len = ray_str_len(line);
 
-    if (len == 0) {
+    if (repl_input_blank(str, len)) {
         ray_release(line);
         ray_term_begin(repl->term);
         return NULL;
@@ -1267,7 +1327,7 @@ static ray_t* repl_on_data(ray_poll_t* poll, ray_selector_t* sel, void* data)
         return NULL;
     }
 
-    eval_and_print(repl->term, str, true, repl->timeit);
+    eval_and_print(repl->term, str, repl_use_color(repl), repl->timeit);
     ray_release(line);
     ray_term_begin(repl->term);
     return NULL;
@@ -1275,7 +1335,7 @@ static ray_t* repl_on_data(ray_poll_t* poll, ray_selector_t* sel, void* data)
 
 static void run_interactive(ray_repl_t* repl) {
     ray_term_t* term = repl->term;
-    print_banner();
+    print_banner(repl_use_color(repl));
 
     if (repl->poll) {
         /* Register stdin in poll */
@@ -1322,7 +1382,7 @@ static void run_interactive(ray_repl_t* repl) {
             const char* str = ray_str_ptr(line);
             size_t len = ray_str_len(line);
 
-            if (len == 0) {
+            if (repl_input_blank(str, len)) {
                 ray_release(line);
                 ray_term_begin(term);
                 continue;
@@ -1348,7 +1408,7 @@ static void run_interactive(ray_repl_t* repl) {
                 continue;
             }
 
-            eval_and_print(repl->term, str, true, repl->timeit);
+            eval_and_print(repl->term, str, repl_use_color(repl), repl->timeit);
             ray_release(line);
             ray_term_begin(term);
         }
@@ -1361,46 +1421,87 @@ static void run_interactive(ray_repl_t* repl) {
 typedef struct {
     int in_string;
     int in_comment;
+    int in_escape;   /* a string's '\\' ended the last chunk */
+    int in_char;     /* how far into a possible char literal: CH_* */
+    char held;       /* the X of 'X or '\X, read on its own if no ' follows */
 } bracket_state_t;
 
+/* A quote may open a char literal, 'X' or '\X' or '\OOO' (parse_symbol),
+ * whose X can be any byte -- '"', ';' and '(' included -- or else a symbol
+ * ('AAPL, '), whose bytes after the quote are read as usual. */
+enum { CH_NONE, CH_TICK, CH_ONE, CH_ESC, CH_ESC1, CH_OCT1, CH_OCT2, CH_OCT3 };
+
+static void bracket_feed(bracket_state_t* st, char c, int32_t* depth) {
+    if (st->in_comment) {
+        if (c == '\n') st->in_comment = 0;
+        return;
+    }
+    if (st->in_escape) { st->in_escape = 0; return; }
+    if (st->in_string) {
+        /* A backslash escapes the next byte, a newline included, as
+         * parse_string reads it. */
+        if (c == '\\') st->in_escape = 1;
+        else if (c == '"') st->in_string = 0;
+        return;
+    }
+    switch (st->in_char) {
+    case CH_TICK:                     /* ' */
+        if (c == '\0' || c == ' ' || c == '\t' || c == '\n' ||
+            c == ')' || c == ']' || c == '}') {
+            st->in_char = CH_NONE;    /* a bare ', then c as usual */
+            break;
+        }
+        if (c == '\\') { st->in_char = CH_ESC; return; }
+        st->in_char = CH_ONE;
+        st->held = c;
+        return;
+    case CH_ESC:                      /* '\ */
+        if (c >= '0' && c <= '7') { st->in_char = CH_OCT1; return; }
+        if (c == '\0') { st->in_char = CH_NONE; break; }
+        st->in_char = CH_ESC1;
+        st->held = c;
+        return;
+    case CH_ONE:                      /* 'X */
+    case CH_ESC1:                     /* '\X */
+        st->in_char = CH_NONE;
+        if (c == '\'') return;        /* the char literal is complete */
+        bracket_feed(st, st->held, depth);
+        bracket_feed(st, c, depth);
+        return;
+    case CH_OCT1:                     /* '\O, '\OO: up to three digits */
+    case CH_OCT2:
+        if (c >= '0' && c <= '7') { st->in_char++; return; }
+        /* fall through */
+    case CH_OCT3:
+        st->in_char = CH_NONE;
+        if (c == '\'') return;
+        break;                        /* digits are plain; c as usual */
+    default:
+        break;
+    }
+    if (c == '"') { st->in_string = 1; return; }
+    if (c == '\'') { st->in_char = CH_TICK; return; }
+    if (c == ';') { st->in_comment = 1; return; }
+    if (c == '(' || c == '[' || c == '{') (*depth)++;
+    else if (c == ')' || c == ']' || c == '}') (*depth)--;
+}
+
 static int32_t bracket_delta_s(const char* s, size_t len,
-                               bracket_state_t* state) {
+                               bracket_state_t* st) {
     int32_t depth = 0;
-    int in_string  = state ? state->in_string  : 0;
-    int in_comment = state ? state->in_comment : 0;
-    for (size_t i = 0; i < len; i++) {
-        char c = s[i];
-        if (in_comment) {
-            if (c == '\n') in_comment = 0;
-            continue;
-        }
-        if (in_string) {
-            if (c == '\\' && i + 1 < len) { i++; continue; }
-            if (c == '"') in_string = 0;
-            continue;
-        }
-        if (c == '"') { in_string = 1; continue; }
-        if (c == ';') {
-            in_comment = 1;
-            continue;
-        }
-        if (c == '(' || c == '[' || c == '{') depth++;
-        else if (c == ')' || c == ']' || c == '}') depth--;
-    }
-    if (state) {
-        state->in_string  = in_string;
-        state->in_comment = in_comment;
-    }
+    for (size_t i = 0; i < len; i++) bracket_feed(st, s[i], &depth);
     return depth;
 }
 
-static int32_t bracket_delta(const char* s, size_t len) {
-    return bracket_delta_s(s, len, NULL);
-}
-
+/* What still has to close before `s` is a whole submission: unmatched
+ * brackets, plus one for a string left open (#3119) -- a top-level string
+ * may span lines, so a zero bracket depth alone does not end it. */
 static int32_t count_unmatched(const char* s, size_t len) {
-    int32_t d = bracket_delta(s, len);
-    return d > 0 ? d : 0;
+    bracket_state_t bs = {0};
+    int32_t d = bracket_delta_s(s, len, &bs);
+    d += bracket_delta_s("", 1, &bs);   /* the end decides a pending 'X */
+    if (d < 0) d = 0;
+    return bs.in_string ? d + 1 : d;
 }
 
 /* ── Piped stdin, read through the poll loop ──────────────────────────
@@ -1490,7 +1591,7 @@ static char* piped_fgets(pipe_rd_t* rd, char* line, size_t size) {
 
 static void run_piped(ray_repl_t* repl) {
     char line[PIPE_BUF_SIZE];
-    char accum[PIPE_BUF_SIZE];
+    char accum[PIPE_BUF_SIZE] = {0};
     size_t accum_len = 0;
     bool mid_line = false;
 
@@ -1540,41 +1641,23 @@ static void run_piped(ray_repl_t* repl) {
         } else {
             fprintf(stderr, "error: input too large (max %d bytes)\n",
                     PIPE_BUF_SIZE - 1);
-            bracket_state_t bs = {0, 0};
+            /* Discard the rest of this submission unread: through the end
+             * of the line, and on while a bracket or a string is still open.
+             * The raw bytes go through the scanner, newlines included, so a
+             * comment, a string or an escape split across chunks keeps its
+             * state, and nothing in the tail is run as its own input. */
+            bracket_state_t bs = {0};
             int32_t depth = bracket_delta_s(accum, accum_len, &bs);
-            if (accum_len > 0 && !mid_line) bs.in_comment = 0;
+            if (accum_len > 0 && !mid_line) depth += bracket_delta_s("\n", 1, &bs);
             depth += bracket_delta_s(line, len, &bs);
+            if (had_newline) depth += bracket_delta_s("\n", 1, &bs);
             accum_len = 0;
             mid_line = false;
-            while (!had_newline) {
+            while (!had_newline || depth > 0 || bs.in_string) {
                 if (!piped_fgets(&rd, line, PIPE_BUF_SIZE)) break;
                 len = strlen(line);
                 had_newline = (len > 0 && line[len - 1] == '\n');
-                if (had_newline) {
-                    line[--len] = '\0';
-                    bs.in_comment = 0;
-                }
                 depth += bracket_delta_s(line, len, &bs);
-            }
-            while (depth > 0) {
-                if (!piped_fgets(&rd, line, PIPE_BUF_SIZE)) break;
-                len = strlen(line);
-                had_newline = (len > 0 && line[len - 1] == '\n');
-                if (had_newline) {
-                    line[--len] = '\0';
-                    bs.in_comment = 0;
-                }
-                depth += bracket_delta_s(line, len, &bs);
-                while (!had_newline) {
-                    if (!piped_fgets(&rd, line, PIPE_BUF_SIZE)) break;
-                    len = strlen(line);
-                    had_newline = (len > 0 && line[len - 1] == '\n');
-                    if (had_newline) {
-                        line[--len] = '\0';
-                        bs.in_comment = 0;
-                    }
-                    depth += bracket_delta_s(line, len, &bs);
-                }
             }
             continue;
         }
@@ -1586,12 +1669,15 @@ static void run_piped(ray_repl_t* repl) {
         mid_line = false;
 
         if (count_unmatched(accum, accum_len) == 0) {
-            eval_and_print(NULL, accum, false, repl->timeit);
+            /* A submission of only whitespace and comments has nothing
+             * to evaluate: skip it, as the interactive prompt does. */
+            if (!repl_input_blank(accum, accum_len))
+                eval_and_print(NULL, accum, false, repl->timeit);
             accum_len = 0;
         }
     }
 
-    if (accum_len > 0) {
+    if (accum_len > 0 && !repl_input_blank(accum, accum_len)) {
         accum[accum_len] = '\0';
         eval_and_print(NULL, accum, false, repl->timeit);
     }
@@ -1752,7 +1838,9 @@ int ray_repl_run_file(const char* path) {
     } else {
         ray_t* prev_nfo = ray_eval_get_nfo();
         ray_eval_set_nfo(nfo);
+        ray_eval_statement_forms(parsed);   /* a boundary between its forms */
         result = ray_eval(parsed);
+        ray_eval_statement_forms(NULL);
         ray_eval_set_nfo(prev_nfo);
         if (profiling) ray_profile_tick("eval");
         ray_release(parsed);

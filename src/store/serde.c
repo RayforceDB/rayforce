@@ -191,24 +191,34 @@ static int64_t ser_schema_names(uint8_t* buf, ray_t* schema) {
     return c;
 }
 
-/* Builtins inline only the first 13 bytes of their name (ray_fn_name), so a
- * longer registered name cannot be read off the object.  Recover the full name
- * from the global-env binding; the returned pointer is borrowed from the sym
- * table (stable through the read-only serialization phase — no release).  Sets
- * *nlen to the byte length and returns the bytes.  Falls back to the object's
- * inline name for anything not found as a registered global builtin. */
+/* The name a function object is serialized under (ray_env_fn_wire_sym): a
+ * builtin's registered name, whatever globals hold it, so after (set sum
+ * max) `max` still goes out as `max` (#3043); any other function the name
+ * of a global holding it that is no builtin's.  Builtins inline only the
+ * first 13 bytes of their name (ray_fn_name), so the full name comes from
+ * the sym table; the returned pointer is borrowed from it (stable through
+ * the read-only serialization phase — no release).  Sets *nlen to the byte
+ * length and returns the bytes, or NULL for a function with no name the
+ * receiver resolves to it: an unbound native, one bound only under a
+ * builtin's name, or an object the core made for its own use. */
 static const char* serde_builtin_name(ray_t* obj, size_t* nlen) {
-    int64_t sym = ray_env_builtin_sym(obj);
-    if (sym >= 0) {
-        ray_t* s = ray_sym_str(sym);
-        if (s && !RAY_IS_ERR(s)) {
-            *nlen = ray_str_len(s);
-            return ray_str_ptr(s);
-        }
-    }
-    const char* name = ray_fn_name(obj);
-    *nlen = strlen(name);
-    return name;
+    int64_t sym = ray_env_fn_wire_sym(obj);
+    if (sym < 0) return NULL;
+    ray_t* s = ray_sym_str(sym);
+    if (!s || RAY_IS_ERR(s)) return NULL;
+    *nlen = ray_str_len(s);
+    return ray_str_ptr(s);
+}
+
+/* The size pass's refusal of such a function: a domain error naming it by
+ * the name it carries. */
+static __attribute__((noinline, cold)) int64_t ser_fn_unnamed(ray_t* obj) {
+    const char* label = ray_fn_name(obj);
+    const char* end = memchr(label, 0, RAY_FN_NAME_INLINE);
+    int n = end ? (int)(end - label) : RAY_FN_NAME_INLINE;
+    return ser_note_col_failure(ray_error("domain",
+        "serialize: function '%.*s' is neither a builtin nor bound to a global "
+        "of a name no builtin has, so a receiver cannot resolve it", n, label));
 }
 
 
@@ -1244,12 +1254,12 @@ static int64_t serde_size_impl(ray_t* obj) {
     case RAY_UNARY:
     case RAY_BINARY:
     case RAY_VARY: {
-        /* Serialize by name: type + full NUL-terminated name.  The name comes
-         * from the env binding (serde_builtin_name), not the object's 13-byte
-         * inline copy, so a long builtin name round-trips instead of resolving
-         * to a truncated, non-existent name on decode. */
+        /* Serialize by name: type + full NUL-terminated name.  The name is
+         * the registered one, or a global's (serde_builtin_name), not the
+         * object's 13-byte inline copy, so a long builtin name round-trips
+         * instead of resolving to a truncated, non-existent name on decode. */
         size_t nlen;
-        (void)serde_builtin_name(obj, &nlen);
+        if (!serde_builtin_name(obj, &nlen)) return ser_fn_unnamed(obj);
         return 1 + (int64_t)nlen + 1; /* type + name + null terminator */
     }
     case RAY_ERROR:
@@ -1507,12 +1517,13 @@ static int64_t ser_raw_impl(uint8_t* buf, ray_t* obj) {
     case RAY_UNARY:
     case RAY_BINARY:
     case RAY_VARY: {
-        /* Serialize builtin by its full NUL-terminated name, recovered from the
-         * env binding (the object only inlines 13 bytes).  ray_serde_size
-         * reserves 1 + nlen + 1 the same way; the decoder resolves the name in
-         * the global environment. */
+        /* Serialize builtin by its full NUL-terminated name (the object only
+         * inlines 13 bytes).  ray_serde_size reserves 1 + nlen + 1 the same
+         * way, and refuses a function with no such name; the decoder
+         * resolves a builtin's name to the registered builtin. */
         size_t nlen;
         const char* name = serde_builtin_name(obj, &nlen);
+        if (!name) return -1;
         memcpy(buf, name, nlen);
         buf[nlen] = 0;
         return 1 + (int64_t)nlen + 1;
@@ -1554,6 +1565,8 @@ bool ray_serde_sym_scratch(uint64_t n, uint64_t limit, uint64_t* cap, uint64_t* 
 
 static _Thread_local int g_de_depth = 0;
 static _Thread_local uint8_t g_de_wire_version = RAY_SERDE_WIRE_VERSION;
+static _Thread_local uint64_t g_de_errors;   /* ray_serde_errors_read */
+uint64_t ray_serde_errors_read(void) { return g_de_errors; }
 
 static ray_t* de_raw_inner(uint8_t* buf, int64_t* len);
 
@@ -2108,12 +2121,16 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
     case RAY_UNARY:
     case RAY_BINARY:
     case RAY_VARY: {
-        /* Deserialize builtin by name: read null-terminated string,
-         * look up in the global environment. */
+        /* Deserialize builtin by name: read null-terminated string.  A
+         * builtin's registered name is that builtin, however the receiver
+         * has rebound it (#3043); any other name is looked up among the
+         * globals only, as the sender chose it (a local of the same name
+         * does not stand for it). */
         size_t nlen = safe_strlen(buf, *len);
         if ((int64_t)nlen >= *len) return ray_error("domain", "deserialize builtin: unterminated name, no NUL within %lld bytes", (long long)*len);
         int64_t sym = ray_sym_intern((const char*)buf, nlen);
-        ray_t* fn = ray_env_get(sym);
+        ray_t* fn = ray_env_registered_builtin(sym);
+        if (!fn) fn = ray_env_global_path(sym);
         if (!fn) return ray_error("name", "deserialize builtin: '%s' not in global environment", (const char*)buf);
         *len -= (int64_t)nlen + 1;
         ray_retain(fn);
@@ -2155,6 +2172,7 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
             ? ray_error(code, "%.*s", (int)msg_len, (const char*)buf + 9)
             : ray_error(code, NULL);
         ray_err_set_trace(err, trace);   /* RAY_OOM_OBJ releases it */
+        g_de_errors++;
         *len = rest;
         return err;
     }

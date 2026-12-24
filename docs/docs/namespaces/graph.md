@@ -12,7 +12,7 @@ All algorithm wrappers follow the same template: validate the handle, fold posit
 | [`.graph.free`](#graph-free) | unary | — | Release a graph handle (idempotent) |
 | [`.graph.info`](#graph-info) | unary | — | Dict of n_nodes / n_edges / sorted / has_weights |
 | [`.graph.expand`](#graph-expand) | variadic | — | 1-hop neighbour expansion from a seed node |
-| [`.graph.var-expand`](#graph-var-expand) | variadic | — | BFS variable-depth expansion with optional path tracking |
+| [`.graph.var-expand`](#graph-var-expand) | variadic | — | BFS variable-depth expansion; one (start, end, depth) row per node reached |
 | [`.graph.dfs`](#graph-dfs) | variadic | — | Depth-first traversal from a seed node |
 | [`.graph.random-walk`](#graph-random-walk) | variadic | — | Uniform random walk from a seed node |
 | [`.graph.shortest-path`](#graph-shortest-path) | variadic | — | BFS shortest path between two nodes |

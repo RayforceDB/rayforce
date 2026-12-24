@@ -69,6 +69,22 @@ merge queue batches landings, so there are no roll-up pull requests.
    ./rayforce.test.fast --replay /tmp/rayforce_replay.<pid>.<n>
    ```
 
+   Replay runs every known name in file order, including repetitions. An empty
+   file succeeds. Each line is one name (LF or CRLF ended); a name longer
+   than 699 bytes (the line ending not counted), or holding a NUL or a CR
+   that does not end the line, is reported as malformed and skipped whole,
+   like a missing name. Missing names are reported and give
+   exit status 2 unless a test fails, in which case the status is 1. If the
+   runner cannot open or read the file or allocate the selection, it exits 2
+   before running any test.
+
+   Tests under `large/` need several GiB of RAM and disk, so they run only
+   when asked for: `-f large/...`, or `--allow-large --replay FILE`, which
+   adds the `large/` tests the file names (and no others). The reproduce
+   line includes `--allow-large` only when the failing worker ran one; check
+   the machine has the room before running it. A plain `--replay` reports a
+   `large/` name as missing.
+
 4. Open the PR against **`dev`**. It lands through the merge queue; see
    [How a pull request lands on dev](#how-a-pull-request-lands-on-dev).
 
@@ -171,6 +187,14 @@ that every builtin has one from the running engine as well.
   regardless of `CC`.
 - Debug builds enable AddressSanitizer + UndefinedBehaviorSanitizer; warnings are
   errors (`-Werror -Wall -Wextra`). A warning will fail CI, so fix them locally.
+- Clang sanitizer builds (`make`, `make debug`, `make test-full`, the fuzz
+  targets) on Debian and Ubuntu need the `libclang-rt-<N>-dev` package for
+  your clang version (`libclang-rt-19-dev` for clang 19): it ships the
+  ASan/UBSan runtimes and compiler-rt's builtins archive. On Linux the
+  Makefile adds that builtins archive, when clang has it, to the end of the
+  sanitizer link lines: UBSan's 128-bit multiply check calls `__muloti4`,
+  which the libgcc that clang links by default lacks on some targets (arm64).
+  gcc builds and the non-sanitizer flavours are unaffected.
 - The version reported by a local build is derived from git tags (`0.0.0` on an
   untagged checkout) — never hand-edit a version literal in source.
 

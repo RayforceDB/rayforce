@@ -254,6 +254,10 @@ void   ray_runtime_set_sys_args(void* dict);
 void*  ray_runtime_get_sys_args(void);
 ray_t* ray_build_sys_args(int argc, char** argv);
 
+/* The full build version string, as (.sys.build) reports it and
+ * `rayforce --version` prints it (packaged suffix included). */
+const char* ray_build_version(void);
+
 /* Persistent-consumer lifecycle: load the sym table from `sym_path` (if
  * present) before builtins register, so user-interned IDs keep the same
  * slots across process restarts.  The _err variant surfaces the load

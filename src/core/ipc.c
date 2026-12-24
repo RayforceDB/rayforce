@@ -2666,6 +2666,16 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
      * one between two requests.  Stamping on frame arrival instead would
      * make the measured gap the request's own duration. */
     ray_heap_note_activity();
+    /* The heap's statement boundary, as after a REPL statement: among the
+     * rest, free blocks that stayed unused for a few requests give their
+     * pages back (pass 5).  Without it a server never ages them and keeps
+     * its largest working set, which pushes the tables' pages out of the
+     * page cache.  Only after a request that took a big block
+     * (ray_heap_boundary_due): pings and small writes between two heavy
+     * queries do not age the first one's scratch.  Not inside an
+     * evaluation (a request served while a statement waits on its own
+     * connection): that is no boundary. */
+    if (ray_eval_depth() == 0 && ray_heap_boundary_due()) ray_heap_gc();
     ray_enccol_cache_trim();
     ray_heap_relieve();
 

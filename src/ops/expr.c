@@ -3059,7 +3059,8 @@ static void expr_exec_unary(uint8_t opcode, uint8_t null_aware, int8_t dt, void*
                 for (int64_t j = 0; j < n; j++) d[j] = (a[j] == NULL_I64) ? 1 : 0;
             }
         } else if (opcode == OP_CAST) {
-            /* BOOL has no null; only numeric zero converts to false. */
+            /* BOOL has no null: zero and a null sentinel (NaN, or the
+             * lane's integer minimum) convert to false (#3029). */
             if (t1 == RAY_F64) {
                 const double* a = (const double*)ap;
                 for (int64_t j = 0; j < n; j++)
@@ -3067,18 +3068,18 @@ static void expr_exec_unary(uint8_t opcode, uint8_t null_aware, int8_t dt, void*
             } else if (t1 == RAY_I32) {
                 const int32_t* a = (const int32_t*)ap;
                 for (int64_t j = 0; j < n; j++)
-                    d[j] = a[j] != 0 ? 1 : 0;
+                    d[j] = (a[j] != 0 && a[j] != NULL_I32) ? 1 : 0;
             } else if (t1 == RAY_I16) {
                 const int16_t* a = (const int16_t*)ap;
                 for (int64_t j = 0; j < n; j++)
-                    d[j] = a[j] != 0 ? 1 : 0;
+                    d[j] = (a[j] != 0 && a[j] != NULL_I16) ? 1 : 0;
             } else if (t1 == RAY_BOOL || t1 == RAY_U8) {
                 const uint8_t* a = (const uint8_t*)ap;
                 for (int64_t j = 0; j < n; j++) d[j] = a[j] ? 1 : 0;
             } else {
                 const int64_t* a = (const int64_t*)ap;
                 for (int64_t j = 0; j < n; j++)
-                    d[j] = a[j] != 0 ? 1 : 0;
+                    d[j] = (a[j] != 0 && a[j] != NULL_I64) ? 1 : 0;
             }
         } else if (opcode == OP_NOT) {
             /* The source lane keeps its producer's width: a REG_SCAN of a
@@ -5525,13 +5526,13 @@ static int ew_unary_range(uint16_t opc, int8_t in_type, int8_t out_type,
         }
     } else if (in_type == RAY_I64 && out_type == RAY_BOOL && opc == OP_CAST) {
         {
-            /* BOOL has no null; its integer null sentinel is non-zero. */
+            /* BOOL has no null: NULL_I64 is not true (#3029). */
             while (ew_morsel_next(&m)) {
                 int64_t n = m.morsel_len;
                 int64_t* src = (int64_t*)m.morsel_ptr;
                 uint8_t* dst = (uint8_t*)((char*)ray_data(result) + out_off);
                 for (int64_t i = 0; i < n; i++)
-                    dst[i] = src[i] != 0 ? 1 : 0;
+                    dst[i] = (src[i] != 0 && src[i] != NULL_I64) ? 1 : 0;
                 out_off += n;
             }
         }
@@ -5626,8 +5627,9 @@ static int ew_unary_range(uint16_t opc, int8_t in_type, int8_t out_type,
                 if (out_type == RAY_I32)      ((int32_t*)dst)[i] = (int32_t)v;
                 else if (out_type == RAY_I16) ((int16_t*)dst)[i] = (int16_t)v;
                 else if (out_type == RAY_U8)  ((uint8_t*)dst)[i] = (uint8_t)v;
-                else /* BOOL: a non-zero null sentinel also becomes true. */
-                    ((uint8_t*)dst)[i] = v != 0;
+                else /* BOOL: a null sentinel is not true (#3029). */
+                    ((uint8_t*)dst)[i] = v != 0 && !(it == RAY_I32 && v == NULL_I32) &&
+                                         !(it == RAY_I16 && v == NULL_I16);
             }
             out_off += n;
         }
@@ -5735,9 +5737,10 @@ static int ew_unary_range(uint16_t opc, int8_t in_type, int8_t out_type,
                     int64_t n = m.morsel_len;
                     int64_t* src = (int64_t*)m.morsel_ptr;
                     uint8_t* dst = (uint8_t*)((char*)ray_data(result) + out_off);
-                    /* BOOL: collapse non-zero to 1; U8: low byte. */
+                    /* BOOL: collapse non-zero to 1, NULL_I64 is not true
+                     * (#3029); U8: low byte. */
                     if (ot == RAY_BOOL)
-                        for (int64_t i = 0; i < n; i++) dst[i] = src[i] ? 1 : 0;
+                        for (int64_t i = 0; i < n; i++) dst[i] = (src[i] != 0 && src[i] != NULL_I64) ? 1 : 0;
                     else
                         for (int64_t i = 0; i < n; i++) dst[i] = (uint8_t)src[i];
                     out_off += n;
@@ -5767,7 +5770,7 @@ static int ew_unary_range(uint16_t opc, int8_t in_type, int8_t out_type,
                     double* src = (double*)m.morsel_ptr;
                     uint8_t* dst = (uint8_t*)((char*)ray_data(result) + out_off);
                     if (ot == RAY_BOOL)
-                        /* Non-zero values, including NaN, become true. */
+                        /* Non-zero values become true; NaN (null) false. */
                         for (int64_t i = 0; i < n; i++)
                             dst[i] = ray_cast_f64_to_bool_null(src[i]);
                     else
@@ -7136,8 +7139,17 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
         bool rn_s = r_scalar && scalar_is_null(rhs);
         np.l = !l_scalar && vec_may_have_nulls(lhs);
         np.r = !r_scalar && vec_may_have_nulls(rhs);
+        bool l_symv = lhs->type == RAY_SYM || lhs->type == -RAY_SYM;
+        bool r_symv = rhs->type == RAY_SYM || rhs->type == -RAY_SYM;
         if (!ln_s && !rn_s && !np.l && !np.r) {
             nulls_done = true;   /* no null row anywhere */
+        } else if (!ln_s && !rn_s && (opc == OP_EQ || opc == OP_NE) && l_symv && r_symv) {
+            /* SYM against SYM, neither a null scalar: a SYM null is id 0,
+             * the "" every domain holds at position 0 (and the id a
+             * cross-domain cell translates to), and no other value has id
+             * 0, so the kernel's id compare already answers null == null
+             * and null != x.  No null pass to run. */
+            nulls_done = true;
         } else if (!ln_s && !rn_s &&
                    (!np.l || ew_null_lane(lhs->type)) && (!np.r || ew_null_lane(rhs->type))) {
             if (op_propagates_null(opc)) {
@@ -7220,9 +7232,9 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
 
     /* Null propagation from inputs.  Skipped when str_resolved: we resolved
      * a string constant to an integer sym id and compared it by value against
-     * a SYM column.  SYM columns carry no nulls (id 0 / the interned empty
-     * string is a real value — see ray_sym_init / ray_vec_is_null), and the
-     * resolved string atom must NOT be treated as null here.  Otherwise the
+     * a SYM column.  A SYM null is id 0, the empty string, so that id
+     * compare already matches null cells by value (see ray_vec_is_null), and
+     * the resolved string atom must NOT be treated as null here.  Otherwise the
      * empty-string literal "" — for which RAY_ATOM_IS_NULL is true (slen==0,
      * obj==NULL) yet which resolves to the valid sym id 0 — would take the
      * null-comparison fill: `!= col ""` passing every row and `== col ""`

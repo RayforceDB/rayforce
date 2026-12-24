@@ -2318,6 +2318,52 @@ static test_result_t test_impure_builtin_by_alias(void) {
     PASS();
 }
 
+/* A captured native can read a column absent from the query text (#3044). */
+static ray_t* captured_read_b(ray_t* x) {
+    (void)x;
+    ray_t* b = ray_env_get(ray_sym_intern("b", 1));
+    if (!b) return ray_error("name", "b");
+    ray_retain(b);
+    return b;
+}
+static ray_t* captured_identity(ray_t* x) { ray_retain(x); return x; }
+
+static test_result_t check_captured_update(ray_t* fn, const char* want, bool core) {
+    TEST_ASSERT_TRUE(fn && !RAY_IS_ERR(fn));
+    TEST_ASSERT_EQ_I(ray_env_bind(ray_sym_intern("probe", 5), fn), RAY_OK);
+    ray_release(fn);
+    char out[128];
+    own_answer("(do (set t (table [a b s] (list [1 2 3 4 5 6 7 8 9 10]"
+               " [10 20 30 40 50 60 70 80 90 100] [\"a\" \"bb\" \"c\" \"d\" \"e\" \"f\" \"g\" \"h\" \"i\" \"jj\"])))"
+               " (set f ((fn [h] (fn [x] (h x))) probe)) 0)", out, sizeof out);
+    TEST_ASSERT_STR_EQ(out, "0");
+    static const char* states[] = { "0", "(set probe 0)", "(set b [7 7])" };
+    for (int i = 0; i < 3; i++) {
+        own_answer(states[i], out, sizeof out);
+        TEST_ASSERT_STR_EQ(out, i == 2 ? "[7 7]" : "0");
+        /* The core probe deliberately violates its contract to detect a
+         * copy of b. Only the global, if present, should be visible. */
+        const char* expected = core ? (i == 2 ? "[7 7]" : "ERR name") : want;
+        own_answer("(at (at (update {from: t where: (> a 8) r: (f a)}) 'r) [8 9])", out, sizeof out);
+        TEST_ASSERT_FMT(strcmp(out, expected) == 0, "new column, state %d: %s", i, out);
+        own_answer("(at (at (update {from: t where: (> a 8) b: (f a)}) 'b) [8 9])", out, sizeof out);
+        TEST_ASSERT_FMT(strcmp(out, expected) == 0, "existing column, state %d: %s", i, out);
+    }
+    PASS();
+}
+static test_result_t test_captured_update_native(void) {
+    return check_captured_update(ray_fn_unary("probe", 0, captured_read_b), "[90 100]", false);
+}
+static test_result_t test_captured_update_special(void) {
+    return check_captured_update(ray_fn_unary("probe", RAY_FN_SPECIAL_FORM, captured_read_b), "[90 100]", false);
+}
+static test_result_t test_captured_update_identity(void) {
+    return check_captured_update(ray_fn_unary("probe", 0, captured_identity), "[9 10]", false);
+}
+static test_result_t test_captured_update_core(void) {
+    return check_captured_update(ray_fn_core_unary("probe", 0, captured_read_b), NULL, true);
+}
+
 /* A native the core did not make takes its arguments whole on every route
  * of a select (#2586), as the direct call and update give them: the
  * column once without by:, each group's rows under by:, the rows a where:
@@ -3849,12 +3895,15 @@ static bool cdpg_counts_by_k(ray_t* r, const char* col, int64_t* u, int64_t n) {
  * slot table.  Fail the first, then the last, partition's table: the query
  * answers "oom", never a table whose counts are short.  Disarmed, it answers
  * the counts of the two-pass form.  A where: keeps the select off the fused
- * single-key kernel, and the route is forced to the slices. */
+ * single-key kernel, and the route is forced to the slices; an F32 value,
+ * which the bounded kernel does not read, keeps it off the group map
+ * (cd_scatter_by_map), on the row map and this kernel (below, a literal
+ * output beside the count does: the map takes only counts). */
 static test_result_t test_eval_cd_group_partition_oom(void) {
     if (!ray_pool_get() || ray_pool_total_workers(ray_pool_get()) < 2)
         SKIP("no pool to dispatch to");
     enum { NG = 100000 };   /* above the 50000 groups the per-group slices take */
-    ray_t* t = ray_eval_str("(set _ct (table [k x] (list (% (til 300000) 100000) (% (* (til 300000) 7919) 1000003))))");
+    ray_t* t = ray_eval_str("(set _ct (table [k x] (list (% (til 300000) 100000) (as 'F32 (% (* (til 300000) 7919) 1000003)))))");
     TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
     ray_release(t);
     static int64_t want[NG], got[NG];
@@ -3907,7 +3956,7 @@ static test_result_t test_eval_cd_group_partition_oom(void) {
     long long pv_bad = 0;
     for (long long nth = 1; nth <= 128 && pv_ok; nth++) {
         ray_cdpg_test_fail_slots(nth);
-        ray_t* r = ray_eval_str("(select {from: _cg by: g u: (count (distinct v)) m: (max b)})");
+        ray_t* r = ray_eval_str("(select {from: _cg by: g u: (count (distinct v)) m: (max b) one: 1})");
         ray_cdpg_test_fail_slots(0);
         bool is_oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
         if (r && RAY_IS_ERR(r)) ray_error_free(r);
@@ -19964,6 +20013,10 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/pmap", test_eval_pmap, lang_setup, lang_teardown },
     { "lang/eval/builtin_by_own_object", test_builtin_by_own_object, lang_setup, lang_teardown },
     { "lang/eval/impure_builtin_by_alias", test_impure_builtin_by_alias, lang_setup, lang_teardown },
+    { "lang/eval/captured_update_native", test_captured_update_native, lang_setup, lang_teardown },
+    { "lang/eval/captured_update_special", test_captured_update_special, lang_setup, lang_teardown },
+    { "lang/eval/captured_update_identity", test_captured_update_identity, lang_setup, lang_teardown },
+    { "lang/eval/captured_update_core", test_captured_update_core, lang_setup, lang_teardown },
     { "lang/eval/native_takes_whole", test_native_takes_whole, lang_setup, lang_teardown },
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
     { "lang/eval/pmap_embedder_fn", test_pmap_embedder_fn, lang_setup, lang_teardown },

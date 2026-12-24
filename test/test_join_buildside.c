@@ -27,6 +27,7 @@
 #include "rayforce.h"
 #include "ops/ops.h"
 #include "ops/internal.h"
+#include "core/profile.h"
 #include "mem/heap.h"
 #include "table/sym.h"
 #include <stdlib.h>
@@ -1251,6 +1252,161 @@ static test_result_t test_jb_nf_differential(void) {
     return result;
 }
 
+/* A radix join of more than 1M pairs copies its partitions' pairs into
+ * the output over the pool, each partition at its offset; a left join whose
+ * mapping is the identity past its first 65536 rows checks the rest over
+ * the pool.  1.5M left rows: against 100000 unique right keys (the radix
+ * path) the inner join's rows equal the forced-chained oracle's, and
+ * against 8000 even keys (the chained path, every left row once, in order)
+ * the left join's equal the oracle with the null checks forced.  Each
+ * pooled step ran once. */
+static int jb_profile_ticks(const char* msg) {
+    int n = 0;
+    for (int32_t i = 0; i < g_ray_profile.n; i++)
+        if (g_ray_profile.spans[i].msg && !strcmp(g_ray_profile.spans[i].msg, msg)) n++;
+    return n;
+}
+
+/* The pooled steps run at 4 workers whatever the host's cpus (a host of
+ * one would not dispatch): jb_pool_pin swaps the pool for one of 4 and
+ * returns the size to restore, 0 when it could not; jb_pool_restore puts
+ * that size back. */
+static uint32_t jb_pool_pin(void) {
+    ray_pool_t* p = ray_pool_get();
+    uint32_t cores = p ? ray_pool_total_workers(p) : 1;
+    ray_pool_destroy();
+    if (ray_pool_init_total(4) == RAY_OK) return cores;
+    (void)ray_pool_init_total(cores);
+    return 0;
+}
+
+static bool jb_pool_restore(uint32_t cores) {
+    ray_pool_destroy();
+    return ray_pool_init_total(cores) == RAY_OK;
+}
+
+static test_result_t test_jb_pool_consolidate_identity(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    uint32_t cores = jb_pool_pin();
+    if (!cores) {
+        ray_sym_destroy();
+        ray_heap_destroy();
+        return (test_result_t){ TEST_FAIL, "no pool of 4 workers" };
+    }
+    const int64_t n = 1500000;
+    ray_t* lh = ray_alloc((size_t)n * sizeof(int64_t));
+    ray_t* rh = ray_alloc((size_t)100000 * sizeof(int64_t));
+    int64_t* lv = (int64_t*)ray_data(lh);
+    int64_t* rv = (int64_t*)ray_data(rh);
+    for (int64_t i = 0; i < n; i++) lv[i] = (i * 7) % 100000;
+    for (int64_t i = 0; i < 100000; i++) rv[i] = i;
+    ray_t* lt = jb_table1("lk", lv, n);
+    ray_t* rt = jb_table1("rk", rv, 100000);
+    for (int64_t i = 0; i < 8000; i++) rv[i] = 2 * i;
+    ray_t* rt2 = jb_table1("rk", rv, 8000);
+
+    g_ray_profile.active = true;
+    g_ray_profile.n = 0;
+    ray_t* fast = jb_join(lt, "lk", rt, "rk", 0);
+    int consolidated = jb_profile_ticks("join: consolidated pairs over the pool");
+    g_ray_profile.n = 0;
+    ray_t* left = jb_join(lt, "lk", rt2, "rk", 1);
+    int identity = jb_profile_ticks("join: left identity checked over the pool");
+    g_ray_profile.active = false;
+    g_ray_profile.n = 0;
+
+    ray_join_force_dup_fallback = true;
+    ray_t* oracle = jb_join(lt, "lk", rt, "rk", 0);
+    ray_join_force_dup_fallback = false;
+    ray_join_force_null_checks = true;
+    ray_t* left_oracle = jb_join(lt, "lk", rt2, "rk", 1);
+    ray_join_force_null_checks = false;
+
+    test_result_t result = (test_result_t){ TEST_PASS, NULL };
+    if (!fast || RAY_IS_ERR(fast) || !oracle || RAY_IS_ERR(oracle) ||
+        !left || RAY_IS_ERR(left) || !left_oracle || RAY_IS_ERR(left_oracle))
+        result = (test_result_t){ TEST_FAIL, "join execution" };
+    else if (consolidated != 1 || identity != 1)
+        result = (test_result_t){ TEST_FAIL, "a pooled join step did not run once" };
+    else if (ray_table_nrows(fast) != n || ray_table_nrows(left) != n)
+        result = (test_result_t){ TEST_FAIL, "join row count" };
+    else {
+        result = jb_results_equal(fast, oracle);
+        if (result.status == TEST_PASS) result = jb_results_equal(left, left_oracle);
+    }
+    if (fast && !RAY_IS_ERR(fast)) ray_release(fast);
+    if (oracle && !RAY_IS_ERR(oracle)) ray_release(oracle);
+    if (left && !RAY_IS_ERR(left)) ray_release(left);
+    if (left_oracle && !RAY_IS_ERR(left_oracle)) ray_release(left_oracle);
+    ray_release(lt); ray_release(rt); ray_release(rt2);
+    ray_free(lh); ray_free(rh);
+    if (!jb_pool_restore(cores) && result.status == TEST_PASS)
+        result = (test_result_t){ TEST_FAIL, "pool restore" };
+    ray_sym_destroy();
+    ray_heap_destroy();
+    return result;
+}
+
+/* The radix join keeps row order within a partition, so a left join whose
+ * left rows come in blocks of one key each lists the block of the lowest
+ * partition first: the identity over the first 65536 rows when that is the
+ * first block, and past them a different order when the later blocks'
+ * partitions are not in their row order.  Three blocks of 400000 rows
+ * against 100000 unique right keys, over key triples until both outcomes of
+ * the pooled check have been seen: each join's rows equal the forced-
+ * chained oracle's. */
+static test_result_t test_jb_pool_identity_differs(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    uint32_t cores = jb_pool_pin();
+    if (!cores) {
+        ray_sym_destroy();
+        ray_heap_destroy();
+        return (test_result_t){ TEST_FAIL, "no pool of 4 workers" };
+    }
+    const int64_t n = 1200000, blk = 400000;
+    ray_t* lh = ray_alloc((size_t)n * sizeof(int64_t));
+    ray_t* rh = ray_alloc((size_t)100000 * sizeof(int64_t));
+    int64_t* lv = (int64_t*)ray_data(lh);
+    int64_t* rv = (int64_t*)ray_data(rh);
+    for (int64_t i = 0; i < 100000; i++) rv[i] = i;
+    ray_t* rt = jb_table1("rk", rv, 100000);
+    int same = 0, differs = 0;
+    test_result_t result = (test_result_t){ TEST_PASS, NULL };
+    for (int64_t t = 0; t < 48 && result.status == TEST_PASS && !(same && differs); t++) {
+        for (int64_t i = 0; i < n; i++) lv[i] = (t * 7919 + (i / blk) * 104729) % 100000;
+        ray_t* lt = jb_table1("lk", lv, n);
+        g_ray_profile.active = true;
+        g_ray_profile.n = 0;
+        ray_t* got = jb_join(lt, "lk", rt, "rk", 1);
+        int checked = jb_profile_ticks("join: left identity checked over the pool");
+        int diff = jb_profile_ticks("join: left identity differs past its first rows");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        ray_join_force_dup_fallback = true;
+        ray_t* oracle = jb_join(lt, "lk", rt, "rk", 1);
+        ray_join_force_dup_fallback = false;
+        if (!got || RAY_IS_ERR(got) || !oracle || RAY_IS_ERR(oracle))
+            result = (test_result_t){ TEST_FAIL, "join execution" };
+        else
+            result = jb_results_equal(got, oracle);
+        if (checked) { if (diff) differs++; else same++; }
+        if (got && !RAY_IS_ERR(got)) ray_release(got);
+        if (oracle && !RAY_IS_ERR(oracle)) ray_release(oracle);
+        ray_release(lt);
+    }
+    if (result.status == TEST_PASS && !(same && differs))
+        result = (test_result_t){ TEST_FAIL, "the pooled identity check did not see both outcomes" };
+    ray_release(rt);
+    ray_free(lh); ray_free(rh);
+    if (!jb_pool_restore(cores) && result.status == TEST_PASS)
+        result = (test_result_t){ TEST_FAIL, "pool restore" };
+    ray_sym_destroy();
+    ray_heap_destroy();
+    return result;
+}
+
 /* Identity LEFT gathers must retain ownership and fall back on expansion. */
 static test_result_t test_jb_left_identity(void) {
     ray_heap_init();
@@ -1454,5 +1610,7 @@ const test_entry_t join_buildside_entries[] = {
     { "join_buildside/nf_sym_null_blocks", test_jb_nf_sym_null_blocks, NULL, NULL },
     { "join_buildside/nf_i64_flag_decides", test_jb_nf_i64_flag_decides, NULL, NULL },
     { "join_buildside/nf_differential", test_jb_nf_differential, NULL, NULL },
+    { "join_buildside/pool_consolidate_identity", test_jb_pool_consolidate_identity, NULL, NULL },
+    { "join_buildside/pool_identity_differs", test_jb_pool_identity_differs, NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };

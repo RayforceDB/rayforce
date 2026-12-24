@@ -435,6 +435,67 @@ static test_result_t test_ipc_hangup_spared(void) {
     PASS();
 }
 
+/* ---- a request is a heap statement boundary ------------------------------ */
+/* The server ages the free blocks a request leaves (ray_heap_gc after a
+ * request, as after a REPL statement): a block no later request takes again
+ * gives its pages back a few requests on.  Only requests that take a big
+ * block count (ray_heap_boundary_due): pings in between age nothing.  One
+ * request builds and drops twelve 8 MB vectors (pool blocks); four tiny
+ * requests later the process holds them still, four requests that each
+ * take a 1.6 MB vector later it holds at least 64 MB less anonymous
+ * memory.  The server keeps its heap after it has replied, so each reading
+ * follows one more ping: served in turn, it finds the request before done.
+ * The same big request runs first, once: its boundary takes what an
+ * earlier test left due (a spill's relief would hand back its blocks), and
+ * the measured one reuses its blocks. */
+#if defined(__linux__)
+static int64_t ipc_rss_anon_kb(void) {
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    int64_t kb = -1;
+    while (fgets(line, sizeof line, f))
+        if (sscanf(line, "RssAnon: %lld kB", (long long*)&kb) == 1) break;
+    fclose(f);
+    return kb;
+}
+static bool ipc_send_ok(int64_t h, const char* expr) {
+    ray_t* msg = ray_str(expr, strlen(expr));
+    ray_t* r = ray_ipc_send(h, msg);
+    ray_release(msg);
+    bool ok = r && !RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return ok;
+}
+#endif
+static test_result_t test_ipc_request_ages_free(void) {
+#if defined(__linux__)
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START(srv);
+    int64_t h = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 0);
+    TEST_ASSERT(h >= 0, "h >= 0");
+    const char* big = "(do (set big (map (fn [i] (+ i (til 1000000))) (til 12))) (set big 0) 0)";
+    TEST_ASSERT_TRUE(ipc_send_ok(h, big));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, big));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    int64_t before = ipc_rss_anon_kb();
+    for (int i = 0; i < 4; i++) TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    int64_t pinged = ipc_rss_anon_kb();
+    for (int i = 0; i < 4; i++) TEST_ASSERT_TRUE(ipc_send_ok(h, "(count (til 200000))"));
+    TEST_ASSERT_TRUE(ipc_send_ok(h, "(+ 1 2)"));
+    int64_t after = ipc_rss_anon_kb();
+    TEST_ASSERT_TRUE(before > 0 && pinged > 0 && after > 0);
+    TEST_ASSERT_FMT(before - pinged < 16 * 1024, "pings released: anon %lld kB -> %lld kB",
+                    (long long)before, (long long)pinged);
+    TEST_ASSERT_FMT(pinged - after >= 64 * 1024, "anon %lld kB -> %lld kB", (long long)pinged, (long long)after);
+    ray_ipc_close(h);
+    ray_test_server_stop(&srv);
+#endif
+    PASS();
+}
+
 /* ---- test_ipc_send_verbose ----------------------------------------------- */
 /*
  * Exercise ray_ipc_send_verbose — covers the entire function (lines 1212-1274)
@@ -8587,6 +8648,15 @@ static bool dq_pump(const char* q, int64_t want) {
     }
     return HK_EVAL(q) == want;
 }
+/* This process is also the server. A poll turn that served one client
+ * need not have seen the other's request. Keep dispatching until that
+ * client can read, without consuming any part of the frame under test. */
+static bool dq_pump_readable(const dq_client_t* c) {
+    ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
+    struct pollfd pf = { (int)c->s, POLLIN, 0 };
+    for (int i = 0; i < 400 && poll(&pf, 1, 0) == 0; i++) ray_poll_run_for(p, 10);
+    return poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN) != 0;
+}
 /* The listener, and the hooks: "slow" defers for DMS ms, its token in TOK.
  * H is the handle opened last, C how many close hooks ran. */
 static int64_t dq_listen(void) {
@@ -8793,7 +8863,11 @@ static test_result_t test_ipc_defer_behind_response(void) {
     TEST_ASSERT(defer_fifo_frame(a.s, fr, sizeof fr) && strcmp(fr, "S:back") == 0, "the callback");
     TEST_ASSERT(defer_fifo_frame(a.s, fr, sizeof fr) && strcmp(fr, "R:err:domain") == 0, "the outer hook's defer is refused");
     TEST_ASSERT(dq_ask(&b, "(+ 1 2)"), "another client asks");
+    TEST_ASSERT(dq_pump_readable(&b), "the other client makes progress while reads are paused");
+    /* The pipelined input must not keep waking an otherwise idle poll. */
+    int64_t start = ray_time_now_ms();
     for (int i = 0; i < 20; i++) ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 10);
+    TEST_ASSERT(ray_time_now_ms() - start >= 50, "paused input does not spin the poll loop");
     TEST_ASSERT(defer_fifo_frame(b.s, fr, sizeof fr) && strcmp(fr, "R:3") == 0, "and is served");
     TEST_ASSERT_EQ_I(HK_EVAL("Z"), 0);
     TEST_ASSERT(dq_quiet(&a), "reads are paused");
@@ -9030,8 +9104,10 @@ static test_result_t dq_order_case(int64_t l, const dq_order_t* k, int round) {
                 dq_ask(&a, "(set Z (+ Z 5))") && dq_ask(&b, "(+ 1 2)"), "all of it waits unread");
     ray_query_mem_set_limit(k->mem);
     bool resumed = dq_pump("Z", 5);
+    bool answered = resumed && dq_pump_readable(&b);
     ray_query_mem_set_limit(0);
     TEST_ASSERT(resumed, "reads resumed");
+    TEST_ASSERT(answered, "the other client's reply became readable");
     const char* want[] = { "S:back", k->outer, k->deferred, "R:5" };
     for (size_t i = 0; i < sizeof want / sizeof *want; i++) {
         bool got = defer_fifo_frame(a.s, fr, sizeof fr);
@@ -9043,7 +9119,10 @@ static test_result_t dq_order_case(int64_t l, const dq_order_t* k, int round) {
     TEST_ASSERT_EQ_I(HK_EVAL("(+ (* 100 (ENDED TOK)) (.ipc.deferred))"), 7700);
     TEST_ASSERT_EQ_I(neg_timers(), timers);
     /* the connection is as it was: it defers again */
+    int64_t old = HK_EVAL("TOK");
     TEST_ASSERT(dq_slow(&a, 1), "a later request defers");
+    TEST_ASSERT(a.tok != old, "a new token on the same connection");
+    TEST_ASSERT_EQ_I(dq_eval2("(+ (* 100 (ENDED %lld)) (.ipc.deferred))", old, 0), 7701);
     TEST_ASSERT(dq_quiet(&a) && HK_EVAL("(if (.ipc.reply TOK 6) 1 0)") == 1, "and is answered");
     TEST_ASSERT(defer_fifo_frame(a.s, fr, sizeof fr) && strcmp(fr, "R:6") == 0, "at once");
     ray_ipc_close(a.h);
@@ -10216,6 +10295,7 @@ static test_result_t test_ipc_qlog_reuse_after_failure(void) {
 
 const test_entry_t ipc_entries[] = {
     { "ipc/turns",                       test_ipc_turns,                          ipc_setup, ipc_teardown },
+    { "ipc/request_ages_free",           test_ipc_request_ages_free,              ipc_setup, ipc_teardown },
     { "ipc/callbacks_close_open",        test_ipc_callbacks_close_open,           ipc_setup, ipc_teardown },
     { "ipc/read_before_close",           test_ipc_read_before_close,              ipc_setup, ipc_teardown },
     { "ipc/timer_fills_table",           test_ipc_timer_fills_table,              ipc_setup, ipc_teardown },

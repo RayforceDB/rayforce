@@ -1,0 +1,283 @@
+;; An effect in an arm of an `if` whose condition reads a whole-column verb,
+;; (if (> (reverse n) 1) (do (set c ..) 1) 0): the select and the update read
+;; the condition once over the rows, as the direct call does, and run an arm
+;; once when a row the query keeps takes it.  An arm no kept row takes is not
+;; evaluated, its effect included, and over no rows neither arm is (#2858).
+;; The update read such an `if` row by row: [1 3 4], the effect run per row.
+
+(set T (table [n k] (list [1 2 3] [1 1 2])))
+(set E (table [n k] (list (take [1] 0) (take [1] 0))))
+(set EF (table [n f] (list (take [1] 0) (take [1.5] 0))))
+
+;; the direct call: both arms evaluated, once each
+(set c 0)
+(+ (at T 'n) (if (> (reverse (at T 'n)) 1) (do (set c (+ c 1)) 1) 0)) -- [2 3 3]
+c -- 1
+
+;; the select and the update answer it, the effect run once
+(set c 0)
+(at (select {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 1) 0)) from: T}) 'r) -- [2 3 3]
+c -- 1
+(set c 0)
+(at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 1) 0)) from: T}) 'r) -- [2 3 3]
+c -- 1
+
+;; both arms taken: each runs once
+(set c 0)
+(set d 0)
+(at (select {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: T}) 'r) -- [2 3 3]
+(list c d) -- (list 1 1)
+(set c 0)
+(set d 0)
+(at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: T}) 'r) -- [2 3 3]
+(list c d) -- (list 1 1)
+
+;; an arm no row takes is not run: the else arm, then the then arm
+(set c 0)
+(set d 0)
+(at (select {r: (+ n (if (> (reverse n) 0) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: T}) 'r) -- [2 3 4]
+(list c d) -- (list 1 0)
+(set c 0)
+(set d 0)
+(at (update {r: (+ n (if (> (reverse n) 0) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: T}) 'r) -- [2 3 4]
+(list c d) -- (list 1 0)
+(set c 0)
+(set d 0)
+(at (select {r: (+ n (if (> (reverse n) 9) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: T}) 'r) -- [1 2 3]
+(list c d) -- (list 0 1)
+(set c 0)
+(set d 0)
+(at (update {r: (+ n (if (> (reverse n) 9) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: T}) 'r) -- [1 2 3]
+(list c d) -- (list 0 1)
+;; nor raises
+(set c 0)
+(at (update {r: (+ n (if (> (reverse n) 9) (do (set c 1) (+ n +)) 0)) from: T}) 'r) -- [1 2 3]
+c -- 0
+
+;; by: each group's rows: an arm runs once per group that takes it
+(at (select {r: (+ n (if (> (reverse n) 1) 10 0)) from: T by: k}) 'r) -- (list [11 2] [13])
+(at (update {r: (+ n (if (> (reverse n) 1) 10 0)) from: T by: k}) 'r) -- [11 2 13]
+(set c 0)
+(set d 0)
+(at (select {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 10) (do (set d (+ d 1)) 0))) from: T by: k}) 'r) -- (list [11 2] [13])
+(list c d) -- (list 2 1)
+(set c 0)
+(set d 0)
+(at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 10) (do (set d (+ d 1)) 0))) from: T by: k}) 'r) -- [11 2 13]
+(list c d) -- (list 2 1)
+
+;; where: the select reads the kept rows; the update reads the verb over
+;; the whole table, as without the effect, and runs only the arm a kept row
+;; takes
+(set c 0)
+(at (select {r: (+ n (if (> (reverse n) 2) (do (set c (+ c 1)) 1) 0)) from: T where: (> n 1)}) 'r) -- [3 3]
+c -- 1
+(at (update {r: (+ n (if (> (reverse n) 2) 1 0)) from: T where: (> n 1)}) 'r) -- [0Nl 2 3]
+(set c 0)
+(at (update {r: (+ n (if (> (reverse n) 2) (do (set c (+ c 1)) 1) 0)) from: T where: (> n 1)}) 'r) -- [0Nl 2 3]
+c -- 0
+(set c 0)
+(at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 1) 0)) from: T where: (> n 1)}) 'r) -- [0Nl 3 3]
+c -- 1
+;; a where: that keeps no row runs neither arm
+(set c 0)
+(set d 0)
+(at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: T where: (> n 9)}) 'r) -- [0Nl 0Nl 0Nl]
+(list c d) -- (list 0 0)
+(set c 0)
+(set d 0)
+(count (select {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: T where: (> n 9)})) -- 0
+(list c d) -- (list 0 0)
+
+;; no rows: neither arm runs; the column is typed by the arm without an effect
+(set c 0)
+(type (at (select {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 1) 0)) from: E}) 'r)) -- 'I64
+(type (at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 1) 0)) from: E}) 'r)) -- 'I64
+(type (at (select {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 1) 0)) from: E by: k}) 'r)) -- 'I64
+(type (at (select {r: (if (> (reverse n) 1) (do (set c (+ c 1)) (* f 3.0)) (+ f 1.0)) from: EF}) 'r)) -- 'F64
+(type (at (update {r: (if (> (reverse n) 1) (do (set c (+ c 1)) (* f 3.0)) (+ f 1.0)) from: EF}) 'r)) -- 'F64
+(type (at (update {f: (if (> (reverse n) 1) (do (set c (+ c 1)) (* f 3.0)) (+ f 1.0)) from: EF}) 'f)) -- 'F64
+c -- 0
+(set c 0)
+(set d 0)
+(count (at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: E}) 'r)) -- 0
+(count (at (select {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) 1) (do (set d (+ d 1)) 0))) from: E}) 'r)) -- 0
+(list c d) -- (list 0 0)
+
+;; a condition per row keeps the per-row reading: the arm runs per row
+(set c 0)
+(at (select {r: (+ n (if (> n 1) (do (set c (+ c 1)) 1) 0)) from: T}) 'r) -- [1 3 4]
+c -- 2
+(set c 0)
+(at (update {r: (+ n (if (> n 1) (do (set c (+ c 1)) 1) 0)) from: T}) 'r) -- [1 3 4]
+c -- 2
+
+;; a verb that is itself the condition keeps the rows' reading (#2052)
+(at (try (select {r: (if (distinct n) (do (set c 5) 1) 0) from: T}) (fn [e] e)) 'msg) -- "distinct: argument must be a list, got i64"
+(at (try (update {r: (if (distinct n) (do (set c 5) 1) 0) from: T}) (fn [e] e)) 'msg) -- "distinct: argument must be a list, got i64"
+
+;; an `if` per row inside such an arm chooses among the rows that take the
+;; arm: its effect runs once, and only when one of those rows takes it.  The
+;; update read the outer `if` row by row: [5 1 1], the effect run twice
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) (if (> n 1) (do (set c (+ c 1)) 1) 0) 5) from: T}) 'r) -- [0 1 5]
+c -- 1
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) (if (> n 1) (do (set c (+ c 1)) 1) 0) 5) from: T}) 'r) -- [0 1 5]
+c -- 1
+(at (update {r: (if (> (reverse n) 1) (if (> n 1) 1 0) 5) from: T}) 'r) -- [0 1 5]
+;; in the else arm, and under a call in the arm
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) 5 (if (> n 1) (do (set c (+ c 1)) 1) 0)) from: T}) 'r) -- [5 5 1]
+c -- 1
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) 5 (if (> n 1) (do (set c (+ c 1)) 1) 0)) from: T}) 'r) -- [5 5 1]
+c -- 1
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) (+ n (if (> n 1) (do (set c (+ c 1)) 1) 0)) 5) from: T}) 'r) -- [1 3 5]
+c -- 1
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) (+ n (if (> n 1) (do (set c (+ c 1)) 1) 0)) 5) from: T}) 'r) -- [1 3 5]
+c -- 1
+;; the inner arm only a row outside the outer arm takes is not run
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) (if (> n 2) (do (set c (+ c 1)) 1) 0) 5) from: T}) 'r) -- [0 0 5]
+c -- 0
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) (if (> n 2) (do (set c (+ c 1)) 1) 0) 5) from: T}) 'r) -- [0 0 5]
+c -- 0
+;; an outer arm no row takes runs nothing in it
+(set c 0)
+(set d 0)
+(at (select {r: (if (> (reverse n) 9) (if (> n 1) (do (set c (+ c 1)) 1) 0) (do (set d (+ d 1)) 5)) from: T}) 'r) -- [5 5 5]
+(list c d) -- (list 0 1)
+(set c 0)
+(set d 0)
+(at (update {r: (if (> (reverse n) 9) (if (> n 1) (do (set c (+ c 1)) 1) 0) (do (set d (+ d 1)) 5)) from: T}) 'r) -- [5 5 5]
+(list c d) -- (list 0 1)
+;; no rows: nothing runs
+(set c 0)
+(set d 0)
+(count (at (select {r: (if (> (reverse n) 1) (if (> n 1) (do (set c (+ c 1)) 1) 0) (do (set d (+ d 1)) 5)) from: E}) 'r)) -- 0
+(count (at (update {r: (if (> (reverse n) 1) (if (> n 1) (do (set c (+ c 1)) 1) 0) (do (set d (+ d 1)) 5)) from: E}) 'r)) -- 0
+(type (at (select {r: (if (> (reverse n) 1) (if (> n 1) (do (set c (+ c 1)) 1) 0) 5) from: E}) 'r)) -- 'I64
+(type (at (update {r: (if (> (reverse n) 1) (if (> n 1) (do (set c (+ c 1)) 1) 0) 5) from: E}) 'r)) -- 'I64
+(list c d) -- (list 0 0)
+;; by: each group's rows; where: the rows kept, an inner arm only a dropped
+;; row takes not run
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) (if (> n 1) (do (set c (+ c 1)) 1) 0) 5) from: T by: k}) 'r) -- (list [0 5] [1])
+c -- 1
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) (if (> n 1) (do (set c (+ c 1)) 1) 0) 5) from: T by: k}) 'r) -- [0 5 1]
+c -- 1
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) (if (> n 1) (do (set c (+ c 1)) 1) 0) 5) from: T where: (> n 1)}) 'r) -- [0Nl 1 5]
+c -- 1
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) (if (< n 2) (do (set c (+ c 1)) 1) 0) 5) from: T where: (> n 1)}) 'r) -- [0Nl 0 5]
+c -- 0
+;; a root that chooses per row keeps the per-row reading, an `if` in its arm
+;; too
+(set c 0)
+(at (update {r: (if (> n 1) (if (> (reverse n) 1) (do (set c (+ c 1)) 1) 0) 5) from: T}) 'r) -- [5 1 1]
+c -- 2
+(set c 0)
+(at (select {r: (if (> n 1) (if (> (reverse n) 1) (do (set c (+ c 1)) 1) 0) 5) from: T}) 'r) -- [5 1 1]
+c -- 2
+
+;; the length an update by: enforces: an arm with an effect that a group's
+;; rows take raises the length its direct call raises, after its effect; one
+;; no row takes is not run, its mismatch neither.  An error met before it
+;; wins, the arm not run: the condition's own, a sibling read first, or the
+;; arm's own before the mismatch.  Row by row the arm ran per row
+(set Q [4 5 6])
+(set UE (fn [e] (list (at e 'code) (at e 'msg))))
+(set c 0)
+(try (at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) (+ n Q)) 0)) from: T by: k}) 'r) UE) -- (list 'length "ADD: operand lengths must match, got 2 and 3")
+c -- 1
+(set c 0)
+(try (at (select {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) (+ n Q)) 0)) from: T by: k}) 'r) UE) -- (list 'length "ADD: operand lengths must match, got 2 and 3")
+c -- 1
+(set c 0)
+(at (update {r: (+ n (if (> (reverse n) 9) (do (set c (+ c 1)) (+ n Q)) 0)) from: T by: k}) 'r) -- [1 2 3]
+c -- 0
+(set c 0)
+(at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) (+ n Q)) 0)) from: T}) 'r) -- [6 9 3]
+c -- 1
+(set c 0)
+(try (at (update {r: (+ n (if (> (reverse n) Q) (do (set c (+ c 1)) 1) 0)) from: T by: k}) 'r) UE) -- (list 'length "GT: operand lengths must match, got 2 and 3")
+c -- 0
+(set c 0)
+(try (at (update {r: (+ (+ n Q) (if (> (reverse n) 1) (do (set c (+ c 1)) 1) 0)) from: T by: k}) 'r) UE) -- (list 'length "ADD: operand lengths must match, got 2 and 3")
+c -- 0
+(set c 0)
+(try (at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) (raise 'boom) (+ n Q)) 0)) from: T by: k}) 'r) (fn [e] e)) -- 'boom
+c -- 1
+
+;; a call that moves or combines rows inside such an arm reads its argument
+;; for all rows: the first row shows the third's value, so the third row's arm
+;; runs though that row takes the outer else.  It answered [0 0 5], c 0
+(at (select {r: (if (> (reverse n) 1) (reverse (if (> n 2) 1 0)) 5) from: T}) 'r) -- [1 0 5]
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) (reverse (if (> n 2) (do (set c (+ c 1)) 1) 0)) 5) from: T}) 'r) -- [1 0 5]
+c -- 1
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) (reverse (if (> n 2) (do (set c (+ c 1)) 1) 0)) 5) from: T}) 'r) -- [1 0 5]
+c -- 1
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) (sum (if (> n 2) (do (set c (+ c 1)) 1) 0)) 5) from: T}) 'r) -- [1 1 5]
+c -- 1
+;; through a name, which may be read in any order
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) (do (let a (if (> n 2) (do (set c (+ c 1)) 1) 0)) (reverse a)) 5) from: T}) 'r) -- [1 0 5]
+c -- 1
+;; the rows an update's where: drops likewise: the kept third row shows the
+;; first row's value
+(set c 0)
+(at (update {r: (reverse (if (> (reverse n) 2) (do (set c (+ c 1)) 7) 0)) from: T where: (> n 2)}) 'r) -- [0Nl 0Nl 7]
+c -- 1
+;; a call that keeps the rows still skips an arm only other rows take
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) (as 'F64 (if (> n 2) (do (set c (+ c 1)) 1) 0)) 5.0) from: T}) 'r) -- [0.0 0.0 5.0]
+(at (update {r: (if (> (reverse n) 1) (in (if (> n 2) (do (set c (+ c 1)) 1) 0) [1 7]) false) from: T}) 'r) -- [false false false]
+c -- 0
+;; an outer arm no row takes: nothing in it runs, under such a call too
+(at (select {r: (if (> (reverse n) 9) (reverse (if (> n 2) (do (set c (+ c 1)) 1) 0)) 5) from: T}) 'r) -- [5 5 5]
+(at (update {r: (reverse (if (> (reverse n) 2) (do (set c (+ c 1)) 7) 0)) from: T where: (> n 9)}) 'r) -- [0Nl 0Nl 0Nl]
+c -- 0
+
+;; a length error over the arm's value: the effect ran once, not again for
+;; the error.  It left c 2
+(set S (table [n] (list [1])))
+(set c 0)
+(try (at (select {r: (+ (if (> (reverse n) 0) (do (set c (+ c 1)) 1) 0) [1 2]) from: S}) 'r) UE) -- (list 'length "ADD: operand lengths must match, got 1 and 2")
+c -- 1
+(set c 0)
+(try (at (update {r: (+ (if (> (reverse n) 0) (do (set c (+ c 1)) 1) 0) [1 2]) from: S}) 'r) UE) -- (list 'length "ADD: operand lengths must match, got 1 and 2")
+c -- 1
+;; nor is an argument with an effect beside an `if` of one value, whose arm is
+;; the one it took before that effect
+(set c 0)
+(at (select {r: (if (> (reverse n) 0) (+ (if (== c 0) 1 2) (do (set c (+ c 1)) [10 20 30])) 0) from: T}) 'r) -- [11 21 31]
+c -- 1
+(set c 0)
+(at (update {r: (if (> (reverse n) 0) (+ (if (== c 0) 1 2) (do (set c (+ c 1)) [10 20 30])) 0) from: T}) 'r) -- [11 21 31]
+c -- 1
+
+;; a condition of one element over no rows runs no arm, whichever it chooses,
+;; and the arm without an effect types the column.  It left c 1
+(set V [3])
+(set c 0)
+(at (select {r: (+ n (if (> (reverse V) 1) (do (set c (+ c 1)) 1) 0)) from: E}) 'r) -- (take [1] 0)
+(at (update {r: (+ n (if (> (reverse V) 1) (do (set c (+ c 1)) 1) 0)) from: E}) 'r) -- (take [1] 0)
+(at (select {r: (+ n (if (> (reverse V) 9) 0 (do (set c (+ c 1)) 1))) from: E}) 'r) -- (take [1] 0)
+(at (update {r: (+ n (if (> (reverse V) 9) 0 (do (set c (+ c 1)) 1))) from: E}) 'r) -- (take [1] 0)
+(count (at (update {r: (+ n (if (> (reverse V) 1) (do (set c (+ c 1)) 1) (do (set c (+ c 1)) 0))) from: E}) 'r)) -- 0
+(type (at (update {r: (if (> (reverse V) 1) (do (set c (+ c 1)) (* f 3.0)) (+ f 1.0)) from: EF}) 'r)) -- 'F64
+(count (select {r: (+ n (if (> (reverse V) 1) (do (set c (+ c 1)) 1) 0)) from: T where: (> n 9)})) -- 0
+(at (update {r: (+ n (if (> (reverse V) 1) (do (set c (+ c 1)) 1) 0)) from: T where: (> n 9)}) 'r) -- [0Nl 0Nl 0Nl]
+c -- 0
+;; over rows it runs the one it chooses, once
+(at (update {r: (+ n (if (> (reverse V) 1) (do (set c (+ c 1)) 1) 0)) from: T where: (> n 1)}) 'r) -- [0Nl 3 4]
+c -- 1

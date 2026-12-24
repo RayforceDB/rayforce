@@ -1,0 +1,36 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; cli_version.rfl — `rayforce --version` (#3085).
+;;
+;; It prints the `version` that (.sys.build) reports, a newline and nothing
+;; else, exits 0, and evaluates nothing: no script, no listener, no REPL,
+;; no read of stdin.  Long form only.  As a value or after `--` it is an
+;; ordinary token.  (.sys.exec returns the raw wait status, so each case
+;; folds to 0 or a distinct exit code.)
+(.sys.exec "rm -rf /tmp/rfl_cver; mkdir -p /tmp/rfl_cver; printf '(println (get (.sys.build) (quote version)))\n' > /tmp/rfl_cver/build.rfl; printf '(.sys.exec \"touch /tmp/rfl_cver/ran\")\n(println \"script ran\")\n(println (key (at (.sys.args) (quote user))))\n' > /tmp/rfl_cver/s.rfl")
+
+;; ---- exactly the (.sys.build) version and a newline, no stderr, exit 0 ----
+(.sys.exec "./rayforce --version </dev/null >/tmp/rfl_cver/out 2>/tmp/rfl_cver/err; rc=$?; [ $rc -eq 0 ] || exit 90; [ -s /tmp/rfl_cver/err ] && exit 91; ./rayforce /tmp/rfl_cver/build.rfl </dev/null >/tmp/rfl_cver/want 2>/dev/null || exit 92; [ -s /tmp/rfl_cver/want ] || exit 93; cmp -s /tmp/rfl_cver/out /tmp/rfl_cver/want || exit 94; [ $(wc -l < /tmp/rfl_cver/out) -eq 1 ]") -- 0
+
+;; ---- stdin is not read: an open pipe nobody writes does not hold it ----
+(.sys.exec "rm -f /tmp/rfl_cver/in; mkfifo /tmp/rfl_cver/in || exit 89; (sleep 20 > /tmp/rfl_cver/in) & s=$!; ./rayforce --version </tmp/rfl_cver/in >/tmp/rfl_cver/out2 2>&1 & p=$!; for i in $(seq 50); do kill -0 $p 2>/dev/null || break; sleep 0.1; done; if kill -0 $p 2>/dev/null; then kill $p $s 2>/dev/null; exit 90; fi; wait $p; rc=$?; kill $s 2>/dev/null; [ $rc -eq 0 ] || exit 91; cmp -s /tmp/rfl_cver/out2 /tmp/rfl_cver/want") -- 0
+
+;; ---- with a script, -p and -i: none of them runs, only the version ----
+(.sys.exec "rm -f /tmp/rfl_cver/ran; ./rayforce -i -p 0 --version /tmp/rfl_cver/s.rfl </dev/null >/tmp/rfl_cver/out 2>/tmp/rfl_cver/err; rc=$?; [ $rc -eq 0 ] || exit 90; [ -e /tmp/rfl_cver/ran ] && exit 91; [ -s /tmp/rfl_cver/err ] && exit 92; cmp -s /tmp/rfl_cver/out /tmp/rfl_cver/want") -- 0
+(.sys.exec "rm -f /tmp/rfl_cver/ran; ./rayforce /tmp/rfl_cver/s.rfl --version </dev/null >/tmp/rfl_cver/out 2>/tmp/rfl_cver/err; rc=$?; [ $rc -eq 0 ] || exit 90; [ -e /tmp/rfl_cver/ran ] && exit 91; cmp -s /tmp/rfl_cver/out /tmp/rfl_cver/want") -- 0
+
+;; ---- an ordinary invocation still runs the script ----
+(.sys.exec "rm -f /tmp/rfl_cver/ran; ./rayforce /tmp/rfl_cver/s.rfl </dev/null >/tmp/rfl_cver/out 2>&1 || exit 90; [ -e /tmp/rfl_cver/ran ] || exit 91; grep -qx 'script ran' /tmp/rfl_cver/out") -- 0
+
+;; ---- it is a flag, so not a value for one ----
+(.sys.exec "./rayforce -f --version </dev/null >/tmp/rfl_cver/out 2>&1; rc=$?; [ $rc -eq 2 ] || exit 90; grep -qF \"error: -f expects a value, got flag '--version'\" /tmp/rfl_cver/out") -- 0
+
+;; ---- after `--` it belongs to the app: the script runs and sees it ----
+(.sys.exec "rm -f /tmp/rfl_cver/ran; ./rayforce /tmp/rfl_cver/s.rfl -- --version </dev/null >/tmp/rfl_cver/out 2>&1 || exit 90; [ -e /tmp/rfl_cver/ran ] || exit 91; grep -qx 'script ran' /tmp/rfl_cver/out || exit 92; grep -qxF '[version]' /tmp/rfl_cver/out") -- 0
+
+;; ---- no short form: -v and -V stay unknown options ----
+(.sys.exec "for opt in -v -V; do ./rayforce $opt </dev/null >/tmp/rfl_cver/out 2>&1; rc=$?; [ $rc -eq 2 ] || exit 90; grep -qF \"error: unknown option '$opt'\" /tmp/rfl_cver/out || exit 91; done") -- 0
+
+;; ---- --help lists it ----
+(.sys.exec "./rayforce --help 2>&1 | grep -q -- '--version  *print the build version'") -- 0
+
+(.sys.exec "rm -rf /tmp/rfl_cver; true")
