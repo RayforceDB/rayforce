@@ -910,7 +910,16 @@ its `if`, `(fn [x] (set n 1) (if ...))`, answers as its body written in the
 query: its statement runs once and an arm not taken with an effect does
 not run, but an arm not taken with no effect that aggregates what reads no
 column, `(sum (til n))`, is still reduced first, as in an `if` written in
-the query. An arm taken that is a written vector, `[7 8]`, or an
+the query. There, `sum`, `count`, `min`, `max`, `first` or `last` of
+`(til n)` with `n` a written integer from 0 to 2^32 is read from its text,
+with the same value and type, so the range is not made and the select's
+memory does not grow with `n`, in the arm taken or not, beside the rows or
+over no row, and an aggregate of a literal or global vector beside it reads
+as it would without it. `avg`, a range of a name or of a call,
+`(sum (* 2 (til n)))`, an aggregate under a `do`, `(do (sum (til n)))`, an
+earlier output named `til`, an output that is the aggregate alone,
+`{r: (sum (til n))}`, and `by:` still make it
+([#3143](https://github.com/RayforceDB/rayforce/issues/3143)). An arm taken that is a written vector, `[7 8]`, or an
 elementwise builtin's call of written values, including nested scalar
 arithmetic such as `(+ [1 2] (+ 1 2))`, is that whole
 vector. A literal or computed vector of length one gives one row on its

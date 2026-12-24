@@ -10766,6 +10766,101 @@ static bool head_calls_user_fn(ray_t* h) {
  * alone reads it as one value spread over the rows.  A call whose value
  * is not known here counts as text, so it too keeps its route. */
 static bool count_arg_pure(ray_t* e, int depth);
+
+/* Largest literal range a hidden slot reads without making it
+ * (scalar_agg_range_value): its sum, n(n-1)/2, still fits an i64. */
+#define RANGE_LIT_MAX ((int64_t)1 << 32)
+
+/* Is `a` (til n), the til builtin where the query runs (not a column, a
+ * parameter, a let or a global rebound to something else) of an i64
+ * literal 0 <= n <= RANGE_LIT_MAX?  Its value is then known from its text
+ * alone, an i64 vector of n, without making it (#3143).  `tbl` NULL reads
+ * the head as the evaluator does, ignoring columns. */
+static bool range_lit_arg(ray_t* a, ray_t* tbl, int64_t* n) {
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len != 2) return false;
+    ray_t** el = (ray_t**)ray_data(a);
+    ray_t* x = el[1];
+    if (!x || x->type != -RAY_I64 || (x->attrs & ATTR_QUOTED) || x->i64 < 0 || x->i64 > RANGE_LIT_MAX) return false;
+    ray_t* fn = fv_head_builtin(a, tbl);
+    if (!fn || fn->type != RAY_UNARY || (ray_unary_fn)(uintptr_t)fn->i64 != ray_til_fn) return false;
+    *n = x->i64;
+    return true;
+}
+
+/* The value of the bound aggregate `e` when it is sum, count, min, max,
+ * first or last (the builtin where the query runs) of a literal range,
+ * (sum (til 10000000)) (range_lit_arg), from its text alone: what the
+ * select of the aggregates alone reads, an i64 atom, a typed null for
+ * min, max, first and last of (til 0), without making the range (#3143).
+ * Over no row, or none the where: keeps, that select reads it the same.
+ * NULL when `e` is no such aggregate; an error on oom. */
+static ray_t* scalar_agg_range_value(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return NULL;
+    ray_t** el = (ray_t**)ray_data(e);
+    int64_t n;
+    if (!el[0] || el[0]->type != -RAY_SYM || (el[0]->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(el[0]->i64) ||
+        !range_lit_arg(el[1], tbl, &n)) return NULL;
+    ray_t* fn = fv_head_builtin(e, tbl);
+    if (!fn || fn->type != RAY_UNARY) return NULL;
+    ray_unary_fn f = (ray_unary_fn)(uintptr_t)fn->i64;
+    ray_t* v;
+    if (f == ray_count_fn) v = ray_i64(n);
+    else if (f == ray_sum_fn) v = ray_i64((n & 1) ? n * ((n - 1) / 2) : (n / 2) * (n - 1));
+    else if (f == ray_min_fn || f == ray_first_fn) v = n ? ray_i64(0) : ray_typed_null(-RAY_I64);
+    else if (f == ray_max_fn || f == ray_last_fn) v = n ? ray_i64(n - 1) : ray_typed_null(-RAY_I64);
+    else return NULL;
+    return v ? v : ray_error("oom", NULL);
+}
+
+/* `e`, an aggregate scalar_agg_range_value knows, with its range one
+ * long, (sum (til 1)), its heads as written; NULL on oom. */
+static ray_t* scalar_agg_range_stub(ray_t* e) {
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* src = ray_list_new(2);
+    ray_t* one = ray_i64(1);
+    if (src && !RAY_IS_ERR(src)) src = ray_list_append(src, ((ray_t**)ray_data(el[1]))[0]);
+    if (src && !RAY_IS_ERR(src) && one) src = ray_list_append(src, one);
+    if (one) ray_release(one);
+    if (!src || RAY_IS_ERR(src) || src->len != 2) { if (src && RAY_IS_ERR(src)) ray_error_free(src); else if (src) ray_release(src); return NULL; }
+    ray_t* out = ray_list_new(2);
+    if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, el[0]);
+    if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, src);
+    ray_release(src);
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    return out;
+}
+
+/* The column `name` of the select's answer `one` replaced by the i64
+ * atom `v` in each of its rows.  False on oom; true, as it was, when
+ * `one` holds no such column. */
+static bool scalar_agg_range_set(ray_t* one, int64_t name, ray_t* v) {
+    int64_t nc = ray_table_ncols(one), c = 0;
+    while (c < nc && ray_table_col_name(one, c) != name) c++;
+    if (c >= nc) return true;
+    ray_t* col = ray_table_col_idx(one, c);
+    if (!col || RAY_IS_ERR(col)) return false;
+    int64_t n = ray_len(col);
+    ray_t* nv = ray_vec_new(RAY_I64, n);
+    if (!nv || RAY_IS_ERR(nv)) { if (nv) ray_error_free(nv); return false; }
+    nv->len = n;
+    bool null = RAY_ATOM_IS_NULL(v);
+    for (int64_t i = 0; i < n; i++) {
+        ((int64_t*)ray_data(nv))[i] = v->i64;
+        if (null) ray_vec_set_null(nv, i, true);
+    }
+    bool ok = ray_table_set_col_idx(one, c, nv) == RAY_OK;
+    ray_release(nv);
+    return ok;
+}
+
+/* The values `rv` (in the scratch block `hdr`) of n slots, released. */
+static void scalar_agg_range_free(ray_t* hdr, ray_t** rv, int n) {
+    if (!rv) return;
+    for (int h = 0; h < n; h++)
+        if (rv[h]) ray_release(rv[h]);
+    scratch_free(hdr);
+}
+
 static bool agg_arg_is_text(ray_t* a) {
     if (!a) return false;
     if (a->type == -RAY_STR) return true;
@@ -10777,6 +10872,9 @@ static bool agg_arg_is_text(ray_t* a) {
     /* a global alias of a pure builtin is judged as its own name
      * (count_arg_pure, #2545): (GA 'F64 7) as (as 'F64 7) (#2781) */
     if (!count_arg_pure(a, 0) || query_literal_whole_call(a, NULL, NULL, NULL)) return true;
+    /* a literal range is a vector, known without making it (#3143) */
+    int64_t n;
+    if (range_lit_arg(a, NULL, &n)) return false;
     ray_t* v = query_spec_eval(a);
     bool text = !v || v->type == -RAY_STR;
     if (v) ray_release(v);
@@ -46434,6 +46532,11 @@ static bool norows_if_parts_quiet_runs(ray_t* dict, ray_t* v, ray_t* tbl, int64_
     for (int64_t j = 2; j < v->len; j++) {
         ray_t* a = es[j];
         if (!empty_probe_is_call(a)) continue;
+        /* an aggregate of a literal range raises nothing: its run would
+         * only make the range (scalar_agg_range_value, #3143) */
+        ray_t* known = scalar_agg_range_value(a, tbl);
+        if (known && !RAY_IS_ERR(known)) { ray_release(known); continue; }
+        if (known) empty_probe_err_drop(known);
         bool rl = false;
         if (!norows_clause_probeable(a, tbl, &rl)) return false;
         /* the query's clauses and this part as the output */
@@ -50224,8 +50327,26 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
                 if (nm && !RAY_IS_ERR(nm)) ray_release(nm); else if (nm) ray_error_free(nm);
             }
         }
-        for (int h = 0; good && h < n_hidden; h++)
-            good = split_push(ik, &iv, &n_inner, hnames[h], hexprs[h]);
+        /* an aggregate of a literal range is known from its text
+         * (scalar_agg_range_value): its slot reads a range of one, whose
+         * column the value then replaces, so the select of the aggregates
+         * alone reads the rows as it would, without making the range */
+        ray_t* hv_hdr = NULL;
+        ray_t** hval = NULL;   /* each slot's value, made when one is known */
+        for (int h = 0; h < n_hidden; h++) {
+            ray_t* x = good ? scalar_agg_range_value(hexprs[h], tbl) : NULL;
+            if (x && !RAY_IS_ERR(x) && !hval) {
+                hval = (ray_t**)scratch_alloc(&hv_hdr, (size_t)n_hidden * sizeof(ray_t*));
+                if (hval) memset(hval, 0, (size_t)n_hidden * sizeof(ray_t*));
+                else { ray_release(x); x = ray_error("oom", NULL); }
+            }
+            ray_t* stub = x && !RAY_IS_ERR(x) ? scalar_agg_range_stub(hexprs[h]) : NULL;
+            if (x && !RAY_IS_ERR(x) && !stub) { ray_release(x); x = ray_error("oom", NULL); }
+            if (x && RAY_IS_ERR(x)) { ray_error_free(x); x = NULL; good = false; }
+            if (x) hval[h] = x;
+            if (good) good = split_push(ik, &iv, &n_inner, hnames[h], stub ? stub : hexprs[h]);
+            if (stub) ray_release(stub);
+        }
         /* no aggregate left once an if is decided, (if (> (sum c) 9) (sum
          * c) 5) giving 5: the one row, of no column the outputs read */
         bool none = true;
@@ -50256,6 +50377,11 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
             if (one && !RAY_IS_ERR(one) && ray_is_lazy(one)) one = ray_lazy_materialize(one);
             if (!one || RAY_IS_ERR(one)) { result = one; one = NULL; good = false; }
         }
+        for (int h = 0; hval && h < n_hidden; h++) {
+            if (good && one && hval[h] && !scalar_agg_range_set(one, hnames[h], hval[h])) good = false;
+            if (hval[h]) ray_release(hval[h]);
+        }
+        if (hv_hdr) scratch_free(hv_hdr);
         /* the arithmetic over that one row, in the outputs' order */
         if (good) good = split_push(ok, &ov, &n_outer, rid[0], one);
         if (one) ray_release(one);
@@ -50542,6 +50668,9 @@ static ray_t* query_spec_eval(ray_t* arg) {
  * value is no atom.  A string atom is its characters, as the direct call
  * counts them: *text is set, and the answer is its length. */
 static int64_t count_atom_value(ray_t* arg, bool* text) {
+    /* a literal range is no atom, known without making it (#3143) */
+    int64_t n;
+    if (range_lit_arg(arg, NULL, &n)) { *text = false; return -1; }
     ray_t* v = query_spec_eval(arg);
     if (!v) return -1;
     *text = v->type == -RAY_STR;
@@ -53813,6 +53942,33 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
             ns[i] = r;
         }
     }
+    /* an aggregate of a literal range is known from its text
+     * (scalar_agg_range_value): it takes no slot in the select of the
+     * aggregates alone, which would make the range (#3143) */
+    ray_t* rv_hdr = NULL;
+    ray_t** rv = NULL;   /* each slot's value, made when one is known */
+    int nleft = b->n;
+    ray_t* rerr = NULL;
+    for (int h = 0; h < b->n && !rerr; h++) {
+        ray_t* x = scalar_agg_range_value(b->hx[h], tbl);
+        if (!x) continue;
+        if (RAY_IS_ERR(x)) { rerr = x; break; }
+        if (!rv) {
+            rv = (ray_t**)scratch_alloc(&rv_hdr, (size_t)b->n * sizeof(ray_t*));
+            if (!rv) { ray_release(x); rerr = ray_error("oom", NULL); break; }
+            memset(rv, 0, (size_t)b->n * sizeof(ray_t*));
+        }
+        rv[h] = x;
+        nleft--;
+    }
+    if (rerr) {
+        scalar_agg_range_free(rv_hdr, rv, b->n);
+        ray_release(nv);
+        if (work) ray_release(work);
+        if (wsym) ray_release(wsym);
+        if (ksrc) ray_release(ksrc);
+        return rerr;
+    }
     /* the aggregates alone: from: and where: read the rows */
     ray_t* ik = ray_sym_vec_new(RAY_SYM_W64, b->n + 2);
     ray_t* iv = ray_list_new(b->n + 2);
@@ -53832,9 +53988,18 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
     if (good) good = split_push(ik, &iv, &ni, rid[0], ksrc ? ksrc : msrc ? msrc : src);
     if (msrc) ray_release(msrc);
     if (good && where) good = split_push(ik, &iv, &ni, rid[1], wsym);
-    for (int h = 0; good && h < b->n; h++) good = split_push(ik, &iv, &ni, b->hn[h], b->hx[h]);
+    /* beside a slot still run, a known one reads a range of one, (sum
+     * (til 1)), as split_run does: the select of the aggregates alone then
+     * reads the other slots' literal and global vectors as it would */
+    for (int h = 0; good && h < b->n; h++) {
+        if (!rv || !rv[h]) { good = split_push(ik, &iv, &ni, b->hn[h], b->hx[h]); continue; }
+        if (!nleft) continue;
+        ray_t* stub = scalar_agg_range_stub(b->hx[h]);
+        good = stub && split_push(ik, &iv, &ni, b->hn[h], stub);
+        if (stub) ray_release(stub);
+    }
     ray_t* one = NULL;
-    if (good) {
+    if (good && nleft) {
         ray_t* inner = ray_dict_new(ik, iv);
         ik = iv = NULL;
         one = inner && !RAY_IS_ERR(inner) ? ray_select_impl(&inner, 1, plan | SELECT_SCALAR_AGGS_SPLIT) : inner;
@@ -53844,7 +54009,8 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
     if (ik && !RAY_IS_ERR(ik)) ray_release(ik);
     if (iv && !RAY_IS_ERR(iv)) ray_release(iv);
     if (ksrc) ray_release(ksrc);   /* the count is taken: free its rows first */
-    if (!one || RAY_IS_ERR(one) || one->type != RAY_TABLE) {
+    if (!good || (nleft && (!one || RAY_IS_ERR(one) || one->type != RAY_TABLE))) {
+        scalar_agg_range_free(rv_hdr, rv, b->n);
         ray_release(nv);
         if (work) ray_release(work);
         if (wsym) ray_release(wsym);
@@ -53854,12 +54020,18 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
     /* each aggregate a value of the frame the select runs in */
     ray_t* result = NULL;
     if (ray_env_push_scope() != RAY_OK) {
-        ray_release(one); ray_release(nv);
+        scalar_agg_range_free(rv_hdr, rv, b->n);
+        if (one) ray_release(one);
+        ray_release(nv);
         if (work) ray_release(work);
         if (wsym) ray_release(wsym);
         return ray_env_scope_limit();
     }
     for (int h = 0; h < b->n && !result; h++) {
+        if (rv && rv[h]) {
+            if (ray_env_set_local(b->hn[h], rv[h]) != RAY_OK) result = ray_error("oom", NULL);
+            continue;
+        }
         ray_t* col = ray_table_col(one, b->hn[h]);
         int alloc = 0;
         ray_t* a = col && !RAY_IS_ERR(col) && ray_len(col) > 0 ? collection_elem(col, 0, &alloc) : NULL;
@@ -53867,7 +54039,8 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
         if (ray_env_set_local(b->hn[h], a) != RAY_OK) result = ray_error("oom", NULL);
         if (alloc) ray_release(a);
     }
-    ray_release(one);
+    scalar_agg_range_free(rv_hdr, rv, b->n);
+    if (one) ray_release(one);
     if (!result) {
         /* the outer select: the query over the working table, its where:
          * left out when the kept rows already hold it */
