@@ -913,8 +913,71 @@ static dijk_entry_t dijk_heap_pop(dijk_entry_t* heap, int64_t* size) {
     return top;
 }
 
-/* Reusable Dijkstra with optional node/edge masks (for Yen's k-shortest) */
-static double dijkstra_masked(
+#ifdef DEBUG
+/* Test seam of k-shortest (ops/internal.h). */
+_Thread_local int64_t ray_kshort_work_for_test[RAY_KSHORT_NWORK];
+_Thread_local int64_t ray_kshort_cancel_at_for_test[RAY_KSHORT_NWORK];
+static void kshort_count(int kind, int64_t units) {
+    int64_t was = ray_kshort_work_for_test[kind];
+    int64_t at  = ray_kshort_cancel_at_for_test[kind];
+    ray_kshort_work_for_test[kind] = was + units;
+    if (was < at && was + units >= at) ray_request_interrupt();
+}
+#define KSHORT_COUNT(kind, units) kshort_count((kind), (units))
+#else
+#define KSHORT_COUNT(kind, units) ((void)0)
+#endif
+
+/* k-shortest polls for a cancel by the work done, not per pop or per edge:
+ * an array element or an edge costs 1, a heap pop
+ * KSHORT_POP_COST, and a poll comes once RAY_CANCEL_ROWS are spent, so a
+ * search pops at most 64 entries between two.  Elements and edges are paid
+ * for before a run of at most RAY_CANCEL_ROWS of them.  True: cancelled. */
+#define KSHORT_POP_COST (RAY_CANCEL_ROWS / 64)
+static inline bool kshort_spend(int64_t* budget, int64_t cost) {
+    *budget -= cost;
+    if (RAY_LIKELY(*budget > 0)) return false;
+    *budget = RAY_CANCEL_ROWS;
+    return ray_cancel_poll();
+}
+
+/* The end of the run of at most RAY_CANCEL_ROWS that starts at lo. */
+static inline int64_t kshort_run_end(int64_t lo, int64_t end) {
+    return end - lo > RAY_CANCEL_ROWS ? lo + RAY_CANCEL_ROWS : end;
+}
+
+/* Clear a mask.  False: cancelled. */
+static bool kshort_mask_clear(bool* mask, int64_t len, int64_t* budget) {
+    for (int64_t lo = 0, hi; lo < len; lo = hi) {
+        hi = kshort_run_end(lo, len);
+        if (kshort_spend(budget, hi - lo)) return false;
+        KSHORT_COUNT(RAY_KSHORT_SETUP, hi - lo);
+        memset(mask + lo, 0, (size_t)(hi - lo) * sizeof(bool));
+    }
+    return true;
+}
+
+/* *edge: the first edge from -> to, -1 if there is none.  False: cancelled. */
+static bool kshort_find_edge(const int64_t* fwd_off, const int64_t* fwd_tgt,
+                             int64_t from, int64_t to,
+                             int64_t* budget, int64_t* edge) {
+    int64_t end = fwd_off[from + 1];
+    *edge = -1;
+    for (int64_t e = fwd_off[from], hi; e < end; e = hi) {
+        hi = kshort_run_end(e, end);
+        if (kshort_spend(budget, hi - e)) return false;
+        KSHORT_COUNT(RAY_KSHORT_EDGES, hi - e);
+        for (int64_t j = e; j < hi; j++) {
+            if (fwd_tgt[j] == to) { *edge = j; return true; }
+        }
+    }
+    return true;
+}
+
+/* Reusable Dijkstra with optional node/edge masks (for Yen's k-shortest).
+ * False: cancelled, the arrays hold a partial search.  True: dist[dst_id]
+ * is the distance, 1e308 when dst is not reachable. */
+static bool dijkstra_masked(
     int64_t* fwd_off, int64_t* fwd_tgt, int64_t* fwd_row,
     double* weights, int64_t n,
     int64_t src_id, int64_t dst_id,
@@ -925,10 +988,17 @@ static double dijkstra_masked(
     dijk_entry_t* heap, /* pre-allocated */
     bool* visited)      /* pre-allocated bool[n] */
 {
-    for (int64_t i = 0; i < n; i++) {
-        dist[i] = 1e308;
-        parent[i] = -1;
-        visited[i] = false;
+    int64_t budget = RAY_CANCEL_ROWS;   /* work left before the next cancel poll */
+    KSHORT_COUNT(RAY_KSHORT_SEARCHES, 1);
+    for (int64_t lo = 0, hi; lo < n; lo = hi) {
+        hi = kshort_run_end(lo, n);
+        if (kshort_spend(&budget, hi - lo)) return false;
+        KSHORT_COUNT(RAY_KSHORT_SETUP, hi - lo);
+        for (int64_t i = lo; i < hi; i++) {
+            dist[i] = 1e308;
+            parent[i] = -1;
+            visited[i] = false;
+        }
     }
 
     dist[src_id] = 0.0;
@@ -936,29 +1006,43 @@ static double dijkstra_masked(
     dijk_heap_push(heap, &heap_size, 0.0, src_id);
 
     while (heap_size > 0) {
+        KSHORT_COUNT(RAY_KSHORT_POPS, 1);
         dijk_entry_t top = dijk_heap_pop(heap, &heap_size);
         int64_t u = top.node;
-        if (visited[u]) continue;
+        if (visited[u]) {
+            if (kshort_spend(&budget, KSHORT_POP_COST)) return false;
+            continue;
+        }
         visited[u] = true;
 
         if (u == dst_id) break;
 
-        for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++) {
-            if (edge_mask && edge_mask[j]) continue;
-            int64_t v = fwd_tgt[j];
-            if (node_mask && node_mask[v]) continue;
-            int64_t edge_row = fwd_row[j];
-            double w = weights[edge_row];
-            double new_dist = dist[u] + w;
-            if (new_dist < dist[v]) {
-                dist[v] = new_dist;
-                parent[v] = u;
-                dijk_heap_push(heap, &heap_size, new_dist, v);
+        int64_t lo = fwd_off[u], hi, end = fwd_off[u + 1];
+        int64_t pop_cost = KSHORT_POP_COST;   /* paid with the first run */
+        do {
+            hi = kshort_run_end(lo, end);
+            if (kshort_spend(&budget, pop_cost + hi - lo)) return false;
+            pop_cost = 0;
+            KSHORT_COUNT(RAY_KSHORT_EDGES, hi - lo);
+            for (int64_t j = lo; j < hi; j++) {
+                int64_t v = fwd_tgt[j];
+                int64_t edge_row = fwd_row[j];
+                double w = weights[edge_row];
+                double new_dist = dist[u] + w;
+                if (new_dist < dist[v]) {
+                    /* the masks last: tested first, gcc 14 ran the loop 10% slower */
+                    if (edge_mask && edge_mask[j]) continue;
+                    if (node_mask && node_mask[v]) continue;
+                    dist[v] = new_dist;
+                    parent[v] = u;
+                    dijk_heap_push(heap, &heap_size, new_dist, v);
+                }
             }
-        }
+            lo = hi;
+        } while (lo < end);
     }
 
-    return dist[dst_id];
+    return true;
 }
 
 ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
@@ -2494,11 +2578,13 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
 
     int64_t num_found = 0;
     int64_t num_cand  = 0;
+    int64_t budget    = RAY_CANCEL_ROWS;   /* work left before the next cancel poll */
 
     /* Step 1: Find shortest path P[0] */
-    double d = dijkstra_masked(fwd_off, fwd_tgt, fwd_row, weights_k, n,
-                                src_id, dst_id, NULL, NULL,
-                                dist_arr, parent, heap, vis);
+    if (!dijkstra_masked(fwd_off, fwd_tgt, fwd_row, weights_k, n,
+                         src_id, dst_id, NULL, NULL,
+                         dist_arr, parent, heap, vis)) goto cancelled;
+    double d = dist_arr[dst_id];
 
     if (d >= 1e308) {
         ray_scratch_arena_reset(&arena);
@@ -2531,29 +2617,25 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
 
     /* Step 2: Iteratively find paths P[1]..P[K-1] */
     for (uint16_t k = 1; k < K; k++) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
         int64_t* prev_path = &paths_data[(int64_t)(k - 1) * n];
         int64_t prev_len = path_lens[k - 1];
+        double root_cost = 0.0;   /* cost of prev_path[0..i] */
 
         for (int64_t i = 0; i < prev_len - 1; i++) {
+            if (ray_cancel_poll()) goto cancelled;
             int64_t spur_node = prev_path[i];
+            int64_t e;
 
-            /* Compute root path cost */
-            double root_cost = 0.0;
-            for (int64_t r = 0; r < i; r++) {
-                int64_t from = prev_path[r];
-                int64_t to   = prev_path[r + 1];
-                for (int64_t e = fwd_off[from]; e < fwd_off[from + 1]; e++) {
-                    if (fwd_tgt[e] == to) {
-                        root_cost += weights_k[fwd_row[e]];
-                        break;
-                    }
-                }
+            /* The root path grew by one edge since the last spur node */
+            if (i > 0) {
+                if (!kshort_find_edge(fwd_off, fwd_tgt, prev_path[i - 1], spur_node, &budget, &e))
+                    goto cancelled;
+                if (e >= 0) root_cost += weights_k[fwd_row[e]];
             }
 
             /* Mask edges used by found paths sharing the root prefix */
-            memset(edge_mask, 0, (size_t)m * sizeof(bool));
-            memset(node_mask, 0, (size_t)n * sizeof(bool));
+            if (!kshort_mask_clear(edge_mask, m, &budget) ||
+                !kshort_mask_clear(node_mask, n, &budget)) goto cancelled;
 
             for (int64_t j = 0; j < num_found; j++) {
                 int64_t* pj = &paths_data[j * n];
@@ -2566,11 +2648,9 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
                 }
                 if (!same_prefix) continue;
 
-                int64_t from = pj[i];
-                int64_t to   = pj[i + 1];
-                for (int64_t e = fwd_off[from]; e < fwd_off[from + 1]; e++) {
-                    if (fwd_tgt[e] == to) { edge_mask[e] = true; break; }
-                }
+                if (!kshort_find_edge(fwd_off, fwd_tgt, pj[i], pj[i + 1], &budget, &e))
+                    goto cancelled;
+                if (e >= 0) edge_mask[e] = true;
             }
 
             /* Mask root path nodes except spur node */
@@ -2579,9 +2659,10 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
             }
 
             /* Dijkstra from spur to dst with masks */
-            double spur_dist = dijkstra_masked(fwd_off, fwd_tgt, fwd_row, weights_k, n,
-                                                spur_node, dst_id, node_mask, edge_mask,
-                                                dist_arr, parent, heap, vis);
+            if (!dijkstra_masked(fwd_off, fwd_tgt, fwd_row, weights_k, n,
+                                 spur_node, dst_id, node_mask, edge_mask,
+                                 dist_arr, parent, heap, vis)) goto cancelled;
+            double spur_dist = dist_arr[dst_id];
             if (spur_dist >= 1e308) continue;
 
             /* Reconstruct spur path */
@@ -2724,4 +2805,8 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
     result = ray_table_add_col(result, sym_intern_safe("_dist", 5), dist_vec);
     ray_release(dist_vec);
     return result;
+
+cancelled:
+    ray_scratch_arena_reset(&arena);
+    return ray_error("cancel", NULL);
 }
