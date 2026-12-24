@@ -5368,8 +5368,9 @@ static test_result_t test_mst_k4(void) {
  * as many as bounded work needs (exactly so for equal weights and for
  * weights descending in edge order, whose merges go one known way).  The run past the last poll, and an
  * uncancelled run of every weight kind on a connected and a disconnected
- * graph, give the edges qsort gave, in its order: on glibc dev's own
- * qsort with its comparator (NaN weights too), elsewhere a stable sort.
+ * graph, give the edges qsort gave, in its order: a stable sort's, which
+ * on glibc must be qsort's own.  Null (NaN) edges are left out (#3136), but
+ * the fill polls over them as over any other, even when all are null.
  * -------------------------------------------------------------------------- */
 #ifdef DEBUG
 void ray_test_cancel_at_poll(uint32_t nth);
@@ -5399,9 +5400,10 @@ static uint64_t mst_t_rnd(uint64_t* s) {
     *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; return *s;
 }
 
-/* Dev's Kruskal over the relation's forward CSR: the expected table rows. */
-static int64_t mst_t_reference(ray_rel_t* rel, bool has_nan, int64_t* rs,
-                               int64_t* rd, double* rw, int64_t* scanned) {
+/* Dev's Kruskal over the relation's forward CSR without its NaN edges: the
+ * expected table rows.  kept: the edges sorted; scanned: those read after. */
+static int64_t mst_t_reference(ray_rel_t* rel, int64_t* rs, int64_t* rd,
+                               double* rw, int64_t* kept, int64_t* scanned) {
     int64_t n = rel->fwd.n_nodes, m = rel->fwd.n_edges;
     int64_t* off = (int64_t*)ray_data(rel->fwd.offsets);
     int64_t* tgt = (int64_t*)ray_data(rel->fwd.targets);
@@ -5411,27 +5413,25 @@ static int64_t mst_t_reference(ray_rel_t* rel, bool has_nan, int64_t* rs,
     int64_t* par = malloc((size_t)n * sizeof *par);
     int64_t* rk = calloc((size_t)n, sizeof *rk);
     if (!e || !par || !rk) { free(e); free(par); free(rk); return -1; }
-    for (int64_t u = 0, k = 0; u < n; u++)
-        for (int64_t j = off[u]; j < off[u + 1]; j++, k++)
-            e[k] = (mst_t_edge_t){ w[row[j]], u, tgt[j] };
-    /* Without NaN the stable order is the only one glibc's merge sort
-     * gives; qsort need not be stable elsewhere, so it is the reference
-     * there, and on glibc it must agree with qsort.  With NaN only glibc's
-     * qsort, the one dev ran, is a reference. */
-    mst_t_sedge_t* s = has_nan ? NULL : malloc((size_t)m * sizeof *s);
-    if (!has_nan && !s) { free(e); free(par); free(rk); return -1; }
-    if (s) {
-        for (int64_t i = 0; i < m; i++) s[i] = (mst_t_sedge_t){ e[i].w, e[i].src, e[i].dst, i };
-        qsort(s, (size_t)m, sizeof *s, mst_t_cmp_stable);
-    }
+    mst_t_sedge_t* s = malloc((size_t)m * sizeof *s);
+    if (!s) { free(e); free(par); free(rk); return -1; }
+    int64_t k = 0;
+    for (int64_t u = 0; u < n; u++)
+        for (int64_t j = off[u]; j < off[u + 1]; j++)
+            if (!isnan(w[row[j]])) e[k++] = (mst_t_edge_t){ w[row[j]], u, tgt[j] };
+    *kept = m = k;
+    /* The stable order is the only one glibc's merge sort gives; qsort need
+     * not be stable elsewhere, so it is the reference there, and on glibc
+     * it must agree with qsort. */
+    for (int64_t i = 0; i < m; i++) s[i] = (mst_t_sedge_t){ e[i].w, e[i].src, e[i].dst, i };
+    qsort(s, (size_t)m, sizeof *s, mst_t_cmp_stable);
 #ifdef __GLIBC__
     qsort(e, (size_t)m, sizeof *e, mst_t_cmp);   /* what dev ran */
-    for (int64_t i = 0; s && i < m; i++)
+    for (int64_t i = 0; i < m; i++)
         if (s[i].src != e[i].src || s[i].dst != e[i].dst || s[i].w != e[i].w) {
             free(s); free(e); free(par); free(rk); return -3;
         }
 #else
-    if (!s) { free(e); free(par); free(rk); return -2; }
     for (int64_t i = 0; i < m; i++) e[i] = (mst_t_edge_t){ s[i].w, s[i].src, s[i].dst };
 #endif
     free(s);
@@ -5511,7 +5511,7 @@ static int64_t mst_t_live_blocks(void) {
  * and random edges), or groups of 8 over the first half of the nodes, the
  * second half isolated.  Weights: 0 random, 1 equal, 2 four values,
  * 3 a fifth NaN, 4 descending in edge order on the path 0-1-...-n-1 alone
- * (m = n - 1). */
+ * (m = n - 1), 5 all NaN. */
 static ray_rel_t* mst_t_graph(int64_t n, int64_t m, bool connected, int kind,
                               uint64_t seed, ray_t** edges) {
     int64_t* s = malloc((size_t)m * sizeof *s);
@@ -5534,6 +5534,7 @@ static ray_rel_t* mst_t_graph(int64_t n, int64_t m, bool connected, int kind,
         case 1:  w[i] = 1.0; break;
         case 2:  w[i] = (double)(r % 4); break;
         case 4:  w[i] = (double)(m - i); break;
+        case 5:  w[i] = NAN; break;
         default: w[i] = r % 5 == 0 ? NAN : (double)(r % 100); break;
         }
     }
@@ -5563,43 +5564,46 @@ static test_result_t test_mst_cancel_bounded(void) {
     ray_heap_init();
     (void)ray_sym_init();
     const int64_t m = 140000;
-    static const char* kinds[] = { "random", "equal", "four-valued", "NaN", "descending" };
+    static const char* kinds[] = { "random", "equal", "four-valued", "NaN", "descending", "all NaN" };
     static int64_t rs[140000], rd[140000];   /* the expected rows */
     static double rw[140000];
     for (int conn = 1; conn >= 0; conn--)
-    for (int kind = 0; kind < 5; kind++) {
-        if (kind == 4 && !conn) continue;
+    for (int kind = 0; kind < 6; kind++) {
+        if (kind >= 4 && !conn) continue;
         const int64_t n = kind == 4 ? m + 1 : 70000;
         ray_t* edges;
         ray_rel_t* rel = mst_t_graph(n, m, conn, kind, 0x9E3779B97F4A7C15ull + (uint64_t)kind, &edges);
         TEST_ASSERT_NOT_NULL(rel);
-        int64_t scanned = 0;
-        int64_t c = mst_t_reference(rel, kind == 3, rs, rd, rw, &scanned);
+        int64_t kept = 0, scanned = 0;
+        int64_t c = mst_t_reference(rel, rs, rd, rw, &kept, &scanned);
         TEST_ASSERT_FMT(c != -1, "mst reference: out of memory");
         TEST_ASSERT_FMT(c != -3, "%s %s: glibc's qsort is not the stable order",
                         kinds[kind], conn ? "connected" : "forest");
-        TEST_ASSERT_FMT(c == -2 || (conn ? c == n - 1 : c < n / 2),
+        TEST_ASSERT_FMT(kind == 5 ? c == 0 && kept == 0
+                        : kind == 3 ? c > 0 && c < n - 1 && kept < m
+                        : conn ? c == n - 1 : c < n / 2,
                         "%s %s: %lld reference edges", kinds[kind],
                         conn ? "connected" : "forest", (long long)c);
         ray_graph_t* g = ray_graph_new(NULL);
         ray_op_t* op = ray_mst(g, rel, "weight");
         TEST_ASSERT_NOT_NULL(op);
         ray_t* r0 = ray_execute(g, op);
-        if (c >= 0)
-            TEST_ASSERT_FMT(mst_t_same(r0, rs, rd, rw, c), "%s %s: not dev's edges in dev's order",
-                            kinds[kind], conn ? "connected" : "forest");
+        TEST_ASSERT_FMT(mst_t_same(r0, rs, rd, rw, c), "%s %s: not dev's edges in dev's order",
+                        kinds[kind], conn ? "connected" : "forest");
         if (r0 && !RAY_IS_ERR(r0)) ray_release(r0); else if (r0) ray_error_free(r0);
 
         /* Cancel at each poll in turn: distinct, equal and descending
          * weights on the connected graph, four values on the forest (whose
          * scan reads every edge).  Equal and descending weights take an
          * exact number of polls, so a poll missing from any stretch of the
-         * sort (scan, copy or merge) shows. */
+         * sort (scan, copy or merge) shows.  So do all-null weights, which
+         * leave nothing to sort: a fill that did not count the edges it
+         * skips would poll less. */
         if ((conn && kind != 2 && kind != 3) || (!conn && kind == 2)) {
             int64_t lo = mst_t_fill_polls(rel), hi = lo;
             if (kind == 1 || kind == 4)
                 lo = hi = lo + mst_t_sort_polls_exact(m, kind == 4);
-            else
+            else if (kept > 1)
                 mst_t_sort_polls(m, &lo, &hi);
             int64_t init = (n + MST_T_ROWS - 1) / MST_T_ROWS;
             int64_t scan = (scanned + MST_T_ROWS - 1) / MST_T_ROWS;
@@ -5617,7 +5621,7 @@ static test_result_t test_mst_cancel_bounded(void) {
                 ray_clear_interrupt();
                 TEST_ASSERT_NOT_NULL(got);
                 if (!interrupted) {   /* past the last poll: the answer */
-                    bool same = c < 0 || mst_t_same(got, rs, rd, rw, c);
+                    bool same = mst_t_same(got, rs, rd, rw, c);
                     if (RAY_IS_ERR(got)) ray_error_free(got); else ray_release(got);
                     TEST_ASSERT_FMT(same, "%s %s: not dev's edges after %u cancelled runs",
                                     kinds[kind], conn ? "connected" : "forest", k - 1);

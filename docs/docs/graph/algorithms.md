@@ -329,7 +329,7 @@ ray_op_t* triangles = ray_wco_join(g,
 
 ### OP_MST — Minimum Spanning Tree (Kruskal)
 
-Computes the minimum spanning forest using Kruskal's algorithm with union-find. Returns the MST edges as a table.
+Computes the minimum spanning forest using Kruskal's algorithm with union-find. Returns the MST edges as a table. An edge with a null weight is ignored, so components joined only by null edges stay separate.
 
 | Property | Value |
 |---|---|
