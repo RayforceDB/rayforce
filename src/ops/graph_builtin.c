@@ -267,6 +267,14 @@ ray_t* ray_graph_build_fn(ray_t** args, int64_t n) {
                     break;
                 default: break;
             }
+            /* An integer null went through the cast as a large negative
+             * number: write 0Nf over it, as (as 'F64 w) does.  Only a column
+             * that may have nulls is read again; an F32 null is NaN already. */
+            if (w_col->type != RAY_F32 && ray_vec_copy_nulls(w_f64, w_col) != RAY_OK) {
+                ray_release(w_f64);
+                ray_rel_free(rel); ray_release(edges);
+                return ray_error("oom", NULL);
+            }
         }
 
         /* Wrap as a one-column "weight" props table — the algorithms read
