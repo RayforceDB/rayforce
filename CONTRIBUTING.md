@@ -110,12 +110,12 @@ merge queue batches landings, so there are no roll-up pull requests.
    Everything that must reach `dev` goes in the commit message: the
    explanation, and the trailers in its last paragraph (`Fixes #n`,
    `BREAKING CHANGE: ...`). The description mirrors the commit message.
-4. **Queue it** once `rayforce-audit` and `ci-success` are green:
+4. **Queue it** after Kinetic review and a green `ci-success`:
    `gh pr merge <n> --squash`, or the **Merge when ready** button.
 5. The queue builds it on top of the pull requests ahead of it and runs the
    queue tier: the cheap tier plus `clang-current`, gcc 12,
    ThreadSanitizer, a short fuzz smoke and the advisory cppcheck.
-   `rayforce-audit` reports success there without auditing again, as it
+   GitHub's hosted macOS runners are sometimes all busy: when it gives the
    macOS debug leg no runner at all (it cancels the leg after about 15
    minutes without running a step and annotates it "The job was not
    acquired by Runner"), `ci-success` lets the pull request through without
