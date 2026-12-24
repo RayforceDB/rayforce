@@ -30,10 +30,11 @@
 (value (select {a: i r: ((fn [i s] (if (> (sum i) 5) [7] (sum (til 4)))) i s) from: T})) -- (list [3 1 4 1] [7 7 7 7])
 
 ;; the arm not taken is never built: the same bytes whatever its size
+;; Rebind one name: distinct symbol IDs can change helper planning allocations.
 (set g16 (fn [i s] (if (> (sum i) 5) [7 8] (sum (til 16)))))
-(set g128 (fn [i s] (if (> (sum i) 5) [7 8] (sum (til 128)))))
 (set _a (.mem.ts (select {r: (g16 i s) from: T})))
-(set _b (.mem.ts (select {r: (g128 i s) from: T})))
+(set g16 (fn [i s] (if (> (sum i) 5) [7 8] (sum (til 128)))))
+(set _b (.mem.ts (select {r: (g16 i s) from: T})))
 (- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
 
 ;; the kept rows decide; the other arm taken, and by:, as before

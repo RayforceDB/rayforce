@@ -2524,6 +2524,49 @@ ray_t* ray_ipc_handle_fn(ray_t** args, int64_t n) {
     return make_i64(ray_ipc_current_handle());
 }
 
+/* (.ipc.defer [timeout-ms]) -> token (#2334).  Inside `.ipc.on.sync`, defer
+ * the reply of the sync request it handles: the hook's value is not sent,
+ * reads on the connection pause, and the reply goes out on (.ipc.reply token
+ * v), (.ipc.reply.err token msg), or a `limit` error at the timeout (default
+ * RAY_IPC_DEFER_DEFAULT_MS).  See core/ipc.c, "Deferred sync replies". */
+ray_t* ray_ipc_defer_fn(ray_t** args, int64_t n) {
+    if (n > 1) return ray_error("rank", ".ipc.defer expects 0 or 1 arguments: [timeout-ms], got %lld", (long long)n);
+    int64_t ms = RAY_IPC_DEFER_DEFAULT_MS;
+    if (n == 1 && !ipc_arg_i64(args[0], &ms))
+        return ray_error("type", ".ipc.defer expects an i64 or i32 timeout in ms, got %s", ray_type_name(args[0]->type));
+    return ray_ipc_defer(ms);
+}
+
+/* (.ipc.reply token value) -> true: send `value` as the reply of the deferred
+ * request `token` names, and resume reading its connection. */
+ray_t* ray_ipc_reply_fn(ray_t* token, ray_t* val) {
+    int64_t t;
+    if (!ipc_arg_i64(token, &t))
+        return ray_error("type", ".ipc.reply expects an i64 token from .ipc.defer, got %s", ray_type_name(token->type));
+    return ray_ipc_defer_reply(t, val);
+}
+
+/* (.ipc.reply.err token message) -> true: answer the deferred request with an
+ * error, the one (raise message) in the hook would have sent. */
+ray_t* ray_ipc_reply_err_fn(ray_t* token, ray_t* msg) {
+    int64_t t;
+    if (!ipc_arg_i64(token, &t))
+        return ray_error("type", ".ipc.reply.err expects an i64 token from .ipc.defer, got %s", ray_type_name(token->type));
+    if (!msg || msg->type != -RAY_STR)
+        return ray_error("type", ".ipc.reply.err expects a string message, got %s", msg ? ray_type_name(msg->type) : "null");
+    ray_t* err = ray_error("domain", "%.*s", (int)ray_str_len(msg), ray_str_ptr(msg));
+    ray_t* r = ray_ipc_defer_reply(t, err);
+    if (err && RAY_IS_ERR(err)) ray_error_free(err);
+    return r;
+}
+
+/* (.ipc.deferred) -> how many deferred sync requests are outstanding. */
+ray_t* ray_ipc_deferred_fn(ray_t** args, int64_t n) {
+    (void)args;
+    if (n != 0) return ray_error("rank", ".ipc.deferred takes no arguments, got %lld", (long long)n);
+    return make_i64(ray_ipc_deferred_count());
+}
+
 /* (.ipc.handles) -> a table, one row per open IPC connection of the active
  * poll, inbound and outbound, in handle order (#1158): the keys of
  * (.ipc.handle h) as columns, and `opened`, when the connection was

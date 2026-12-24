@@ -192,6 +192,13 @@ void ray_poll_tx_cancel(ray_poll_t* poll, ray_selector_t* sel)
     (void)poll; (void)sel;
 }
 
+/* Read interest is derived from sel->rx_paused when the wait set is built. */
+void ray_poll_rx_pause(ray_poll_t* poll, ray_selector_t* sel, bool paused)
+{
+    (void)poll;
+    if (sel) sel->rx_paused = paused;
+}
+
 void ray_poll_deregister(ray_poll_t* poll, int64_t id)
 {
     ray_selector_t* sel = ray_poll_close_begin(poll, id);
@@ -216,6 +223,7 @@ static void poll_dispatch(ray_poll_t* poll, uint64_t eid, int events)
          * arriving in a single wakeup. */
         sel->rx_cut = false;
         for (int turn = 0;; turn++) {
+            if (sel->rx_paused) break;   /* ray_poll_rx_pause */
             if (turn >= RAY_POLL_RX_TURN) { sel->rx_cut = true; return; }   /* more to read before a write or a hangup */
             if (sel->rx.recv_fn && sel->rx.buf) {
                 while (sel->rx.buf->offset < sel->rx.buf->size) {
@@ -361,7 +369,7 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
                 continue;
             }
             pfds[nfds].fd      = (SOCKET)sel->fd;
-            pfds[nfds].events  = POLLRDNORM | (sel->tx.buf ? POLLWRNORM : 0);
+            pfds[nfds].events  = (short)((sel->rx_paused ? 0 : POLLRDNORM) | (sel->tx.buf ? POLLWRNORM : 0));
             pfds[nfds].revents = 0;
             pids[nfds] = i;
             nfds++;
