@@ -6921,6 +6921,7 @@ static void defer_fifo_value(uint8_t* p, int64_t* len, char* out, size_t cap) {
 /* One frame as text: "S:<value>" for a request, "R:<value>" for a reply, a
  * verbose one's "[<captured>|<value>]".  Its two cells are read one by one:
  * a list that holds an error deserializes to that error alone. */
+enum { DEFER_FRAME_CAP = 2 * 63 + sizeof("R:[|]") };
 static void defer_fifo_text(const ray_ipc_header_t* hdr, uint8_t* p, char* out, size_t cap) {
     enum { LIST_HEAD = 10 };   /* type, attributes, the i64 count */
     char a[64], b[64];
@@ -7009,7 +7010,7 @@ static test_result_t test_ipc_defer_fifo_callback(void) {
     bool second = first && defer_fifo_until(hc, "fn_d", 2) &&
                   send_i64(hc, "(.ipc.reply fn_tok 98)") == 1;
 
-    char got[256] = "", fr[64];
+    char got[256] = "", fr[DEFER_FRAME_CAP];
     for (int i = 0; i < 5 && defer_fifo_frame(s, fr, sizeof fr); i++) {
         if (got[0]) strncat(got, " ", sizeof got - strlen(got) - 1);
         strncat(got, fr, sizeof got - strlen(got) - 1);
@@ -7065,7 +7066,7 @@ static bool defer_wait_resp(ray_sock_t s, int64_t n) {
     return ok;
 }
 static bool defer_wait_got(ray_sock_t s, const char* want) {
-    char fr[96];
+    char fr[DEFER_FRAME_CAP];
     return defer_fifo_frame(s, fr, sizeof fr) && strcmp(fr, want) == 0;
 }
 static bool defer_wait_ask(ray_sock_t s, const char* q, const char* want) {
@@ -8781,7 +8782,7 @@ static test_result_t test_ipc_defer_shutdown(void) {
     TEST_ASSERT_EQ_I(HK_EVAL("(.ipc.deferred)"), 0);
     TEST_ASSERT_EQ_I(dq_eval2("(+ (* 100 (ENDED %lld)) (ENDED %lld))", a.tok, b.tok), 7777);
     TEST_ASSERT_FMT(took < 1400, "the poll ended in %lld ms", (long long)took);
-    char fr[64];
+    char fr[DEFER_FRAME_CAP];
     TEST_ASSERT(defer_fifo_frame(a.s, fr, sizeof fr) && strcmp(fr, "S:timed") == 0,
                 "the first client got the timed send and nothing before it");
     TEST_ASSERT(dq_eof(&a) && dq_eof(&b), "no reply was sent to either");
@@ -8809,7 +8810,7 @@ static test_result_t test_ipc_defer_close_pipelined(void) {
     TEST_ASSERT_EQ_I(HK_EVAL("Z"), 0);
     TEST_ASSERT_EQ_I(HK_EVAL("(.ipc.deferred)"), 0);
     TEST_ASSERT_EQ_I(HK_EVAL("TOK"), c.tok);
-    char fr[64];
+    char fr[DEFER_FRAME_CAP];
     TEST_ASSERT(defer_fifo_frame(c.s, fr, sizeof fr) && strcmp(fr, "S:timed") == 0, "the timed send came first");
     TEST_ASSERT(dq_eof(&c), "no reply was sent");
     ray_sock_close(c.s);
@@ -8859,7 +8860,7 @@ static test_result_t test_ipc_defer_behind_response(void) {
                 dq_ask(&a, "(set Z 5)"), "all of it waits unread");
     TEST_ASSERT(dq_pump("(.ipc.deferred)", 1), "the request behind the response deferred");
     TEST_ASSERT_EQ_I(HK_EVAL("R"), 42);
-    char fr[64];
+    char fr[DEFER_FRAME_CAP];
     TEST_ASSERT(defer_fifo_frame(a.s, fr, sizeof fr) && strcmp(fr, "S:back") == 0, "the callback");
     TEST_ASSERT(defer_fifo_frame(a.s, fr, sizeof fr) && strcmp(fr, "R:err:domain") == 0, "the outer hook's defer is refused");
     TEST_ASSERT(dq_ask(&b, "(+ 1 2)"), "another client asks");
@@ -8916,7 +8917,7 @@ static test_result_t test_ipc_defer_token_after_reuse(void) {
         TEST_ASSERT_EQ_I(HK_EVAL("(+ (* 10 C) (.ipc.deferred))"), 11);
         TEST_ASSERT(dq_quiet(&b), "nothing sent to the second client yet");
         TEST_ASSERT_EQ_I(dq_eval2("(if (.ipc.reply %lld %lld) 1 0)", b.tok, 99), 1);
-        char fr[64];
+        char fr[DEFER_FRAME_CAP];
         TEST_ASSERT(defer_fifo_frame(b.s, fr, sizeof fr) && strcmp(fr, "R:99") == 0, "its own reply");
         TEST_ASSERT(dq_ask(&b, "(set Z (+ Z 7))") && dq_pump("Z", 7 * (how + 1)), "its next request is served");
         char want[16];
@@ -8938,7 +8939,7 @@ static test_result_t test_ipc_defer_callback_guard(void) {
     int64_t l = dq_listen();
     dq_client_t a, b;
     TEST_ASSERT(l >= 0 && dq_connect(l, &a) && dq_connect(l, &b) && dq_slow(&a, 1), "a request deferred");
-    char src[256], fr[64];
+    char src[256], fr[DEFER_FRAME_CAP];
     for (int limit = 0; limit < 2; limit++) {
         snprintf(src, sizeof src, "(if (== (try (.ipc.send %lld \"back\"%s) (fn [e] (get e 'msg)))"
                  " \"sync send on handle with deferred reply\") 1 0)", (long long)a.h, limit ? " 700" : "");
@@ -9086,7 +9087,7 @@ typedef struct {
 } dq_order_t;
 static test_result_t dq_order_case(int64_t l, const dq_order_t* k, int round) {
     dq_client_t a, b;
-    char src[1536], fr[64];
+    char src[1536], fr[DEFER_FRAME_CAP];
     int64_t timers = neg_timers();
     TEST_ASSERT(dq_connect(l, &a) && dq_connect(l, &b), "two clients");
     snprintf(src, sizeof src,
@@ -9209,7 +9210,7 @@ static void dq_wait_paths(const char* stem, char* in, char* go, size_t cap, char
     snprintf(sh, sh_cap, "touch %s; i=0; while [ ! -f %s ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; true", in, go);
 }
 static test_result_t test_ipc_defer_order_cancel(void) {
-    char in[256], go[256], sh[700], src[2048], fr[64];
+    char in[256], go[256], sh[700], src[2048], fr[DEFER_FRAME_CAP];
     dq_wait_paths("/tmp/ipc_dordc", in, go, sizeof in, sh, sizeof sh);
     int64_t l = dq_listen();
     TEST_ASSERT(l >= 0, "listening");
@@ -9307,7 +9308,7 @@ static test_result_t test_ipc_defer_order_cancel_moved(void) {
         for (int i = 0; ran && i < 4; i++) {
             ray_ipc_header_t hdr;
             uint8_t p[512];
-            char fr[64];
+            char fr[DEFER_FRAME_CAP];
             if (!dq_ring_get(x, &hdr, sizeof hdr) || hdr.size <= 0 || hdr.size > (int64_t)sizeof p ||
                 !dq_ring_get(x, p, hdr.size)) break;
             defer_fifo_text(&hdr, p, fr, sizeof fr);
@@ -9340,7 +9341,7 @@ static test_result_t test_ipc_defer_order_cancel_moved(void) { SKIP("moved conne
  * completed still goes out behind the outer one. */
 static void* dq_other_fn(void* arg) {
     dq_client_t* b = (dq_client_t*)arg;
-    char fr[64];
+    char fr[DEFER_FRAME_CAP];
     bool ok = defer_fifo_frame(b->s, fr, sizeof fr) && strcmp(fr, "S:go") == 0 &&
               dq_ask(b, "(if (.ipc.reply TOK 99) 1 0)") &&
               defer_fifo_frame(b->s, fr, sizeof fr) && strcmp(fr, "R:1") == 0 &&
@@ -9350,7 +9351,7 @@ static void* dq_other_fn(void* arg) {
 static test_result_t test_ipc_defer_order_other(void) {
     int64_t l = dq_listen();
     dq_client_t a, b;
-    char src[512], fr[64];
+    char src[512], fr[DEFER_FRAME_CAP];
     TEST_ASSERT(l >= 0 && dq_connect(l, &a) && dq_connect(l, &b), "two clients");
     snprintf(src, sizeof src, "(do (set SYNC .ipc.on.sync) (set .ipc.on.sync (fn [m] (if (== m \"call\")"
              " (do (.ipc.send (.ipc.handle) \"back\" 1500) (+ 1 (.ipc.send %lld \"go\" 3000))) (SYNC m)))) 1)", (long long)b.h);
@@ -9384,7 +9385,7 @@ static test_result_t test_ipc_defer_order_close(void) {
     TEST_ASSERT(l >= 0, "listening");
     for (int how = 0; how < 6; how++) {
         dq_client_t a, b;
-        char src[640], fr[64];
+        char src[640], fr[DEFER_FRAME_CAP];
         int64_t timers = neg_timers();
         TEST_ASSERT(dq_connect(l, &a), "a client");
         /* closed by the outer hook, or (odd) gone before its reply is written */
@@ -9442,7 +9443,7 @@ static test_result_t neg_defer_after(int64_t h, int64_t ctl) {
 }
 
 static test_result_t neg_case(int mode, uint16_t up, int64_t ctl, dq_client_t* b) {
-    char src[256], fr[64], why[160];
+    char src[256], fr[DEFER_FRAME_CAP], why[160];
     snprintf(src, sizeof src, "(do (.ipc.close (.ipc.handle)) (set N (.ipc.open \"127.0.0.1:%u\")) 1)", (unsigned)up);
     HK_EVAL("(do (set N -1) (set TOK 0) (set C 0) 1)");
     int64_t timers = neg_timers();
@@ -9516,7 +9517,7 @@ static test_result_t neg_run(uint16_t up, bool relayed) {
             res = neg_case(modes[i], up, ctl, &b);
     } else {
         /* nothing staged: the upstream's own open hook asks "slow" back */
-        char fr[64];
+        char fr[DEFER_FRAME_CAP];
         TEST_ASSERT_EQ_I(HK_SEND(ctl, "(do (set BACK 0) (set .ipc.on.open (fn [h] (set BACK"
                                       " (try (.ipc.send h \"slow\" 8000) (fn [e] (if (== (get e 'code) 'io) 1 2)))))) 1)"), 1);
         int64_t timers = neg_timers();
