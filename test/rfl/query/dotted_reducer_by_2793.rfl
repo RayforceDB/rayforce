@@ -26,3 +26,103 @@
 (at (select {my: (dict ['X] (list [1 3])) r: (wavg w my.X) from: t by: g}) 'r) -- [2.0 2.0]
 (at (select {my: (dict ['X] (list [1 3])) r: (wsum w my.X) from: t by: g}) 'r) -- [4.0 4.0]
 (at (select {r: (wavg w my.X) my: (dict ['X] (list [1 3])) from: t by: g}) 'r) -- [15.0 35.0]
+;; Over no group, an empty table or a where: that keeps no row, the column
+;; of an aggregate of the path has the type a group gives it, as the at
+;; spelling's has, not an empty LIST.
+(set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
+(set E2793 (table [v g] (list (as 'I64 []) (as 'I64 []))))
+(set my (dict ['X] (list [1.5 2.5 3.5])))
+(type (at (select {my: (dict ['X] (list [1 2])) r: (count my.X) from: E2793 by: g}) 'r)) -- 'I64
+(type (at (select {my: (dict ['X] (list [1 2])) r: (count (at my 'X)) from: E2793 by: g}) 'r)) -- 'I64
+(type (at (select {my: (dict ['X] (list [1 2])) r: (first my.X) from: E2793 by: g}) 'r)) -- 'I64
+(type (at (select {my: (dict ['X] (list [1 2])) r: (first (at my 'X)) from: E2793 by: g}) 'r)) -- 'I64
+(type (at (select {my: (dict ['X] (list [1 2])) r: (count my.X) from: t by: g where: (> v 1000)}) 'r)) -- 'I64
+(type (at (select {my: (dict ['X] (list [1 2])) r: (first my.X) from: t by: g where: (> v 1000)}) 'r)) -- 'I64
+(type (at (select {my: (dict ['X] (list [1 2])) r: (count my.X) from: t by: [g v] where: (> v 1000)}) 'r)) -- 'I64
+(type (at (select {from: E2793 by: g my: (dict ['X] (list [1 2])) r: (first my.X)}) 'r)) -- 'I64
+(count (select {my: (dict ['X] (list [1 2])) r: (count my.X) from: E2793 by: g})) -- 0
+;; the member's own type, not one the aggregate is assumed to give
+(type (at (select {my: (dict ['X] (list [1.5 2.0])) r: (first my.X) from: E2793 by: g}) 'r)) -- 'F64
+(type (at (select {my: (dict ['X] (list [1 2])) r: (avg my.X) from: E2793 by: g}) 'r)) -- 'F64
+(type (at (select {my: (dict ['X] (list ['a 'b])) r: (first my.X) from: E2793 by: g}) 'r)) -- 'SYM
+(type (at (select {my: (dict ['X] (list ['a 'b])) r: (count my.X) from: E2793 by: g}) 'r)) -- 'I64
+(type (at (select {my: (dict ['X] (list (as 'I64 []))) r: (first my.X) from: E2793 by: g}) 'r)) -- 'I64
+(type (at (select {my: (dict ['X] (list (dict ['Y] (list [1.5])))) r: (first my.X.Y) from: E2793 by: g}) 'r)) -- 'F64
+;; the path inside the argument, on either side of a concat
+(type (at (select {my: (dict ['X] (list [1 2])) r: (count (concat my.X [3])) from: E2793 by: g}) 'r)) -- 'I64
+(type (at (select {my: (dict ['X] (list [1 2])) r: (count (concat [3] my.X)) from: E2793 by: g}) 'r)) -- 'I64
+(type (at (select {my: (dict ['X] (list [1 2])) r: (first (concat my.X [3])) from: t by: g where: (> v 1000)}) 'r)) -- 'I64
+(type (at (select {my: (dict ['X] (list [1 2])) r: (first (concat [3] my.X)) from: t by: g where: (> v 1000)}) 'r)) -- 'I64
+;; with rows, the values are as before
+(at (select {my: (dict ['X] (list [1.5 2.0])) r: (first my.X) from: t by: g}) 'r) -- [1.5 1.5 1.5]
+(at (select {my: (dict ['X] (list ['a 'b])) r: (first my.X) from: t by: g}) 'r) -- [a a a]
+(at (select {my: (dict ['X] (list [1 2])) r: (count (concat [3] my.X)) from: t by: g}) 'r) -- [3 3 3]
+(at (select {my: (dict ['X] (list [1 2])) r: (first (concat [3] my.X)) from: t by: g}) 'r) -- [3 3 3]
+;; the global my, an F64 member, is read only by a reducer before the output
+(type (at (select {r: (first my.X) my: (dict ['X] (list [1 2])) from: E2793 by: g}) 'r)) -- 'F64
+(type (at (select {r: (first my.X) from: E2793 by: g}) 'r)) -- 'F64
+;; an output with an effect is not run for the type: an empty LIST, as before
+(set n2793 0)
+(set f2793 (fn [] (do (set n2793 (+ n2793 1)) [1 2])))
+(type (at (select {my: (dict ['X] (list (f2793))) r: (count my.X) from: E2793 by: g}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list (f2793))) r: (first my.X) from: t by: g where: (> v 1000)}) 'r)) -- 'LIST
+n2793 -- 0
+;; a member whose aggregate is no atom has no typed column either
+(type (at (select {my: (dict ['X] (list (list [1 2] [3]))) r: (first my.X) from: E2793 by: g}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list (list [1 2] [3]))) r: (first (at my 'X)) from: E2793 by: g}) 'r)) -- 'LIST
+;; errors are the at spelling's
+(select {my: (dict ['X] (list (dict ['a] (list 1)))) r: (first my.X) from: E2793 by: g}) !- type
+(select {my: (sum v) r: (count my.X) from: E2793 by: g}) !- domain
+(select {my: (dict ['X] (list [1 2])) r: (count my.Z) from: E2793 by: g}) !- name
+;; without by:, as before
+(at (select {my: (dict ['X] (list [1 2])) r: (count my.X) from: E2793}) 'r) -- [2]
+(at (select {my: (dict ['X] (list [1 2])) r: (first my.X) from: E2793}) 'r) -- [1]
+(at (select {my: (dict ['X] (list [1 2])) r: (first my.X) from: t where: (> v 1000)}) 'r) -- [1]
+;; arithmetic around the aggregate, and an aggregate of two arguments,
+;; keep the empty LIST column over no group, as the at spelling does
+(type (at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count my.X)) from: E2793 by: g}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count (at my 'X))) from: E2793 by: g}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count my.X)) from: t by: g where: (> v 1000)}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count (at my 'X))) from: t by: g where: (> v 1000)}) 'r)) -- 'LIST
+(at (select {my: (dict ['X] (list [1 2])) r: (+ 1 (count my.X)) from: t by: g}) 'r) -- [3 3 3]
+(set EW2793 (table [g w] (list (as 'I64 []) (as 'I64 []))))
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wavg w my.X) from: EW2793 by: g}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wavg w (at my 'X)) from: EW2793 by: g}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wsum w my.X) from: EW2793 by: g}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wsum w (at my 'X)) from: EW2793 by: g}) 'r)) -- 'LIST
+(set tw2793 (table [g w v] (list [0 0] [1 1] [100 200])))
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wavg w my.X) from: tw2793 by: g where: (> v 1000)}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wavg w (at my 'X)) from: tw2793 by: g where: (> v 1000)}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wsum w my.X) from: tw2793 by: g where: (> v 1000)}) 'r)) -- 'LIST
+(type (at (select {my: (dict ['X] (list [1 3])) r: (wsum w (at my 'X)) from: tw2793 by: g where: (> v 1000)}) 'r)) -- 'LIST
+(set tw2793 0)
+;; an output derived from rows is not read for a type, and the global my,
+;; an F64 member, does not stand in for it: the path raises as with rows
+(set mk2793 (fn [x] (dict ['X] (list x))))
+(select {my: (map mk2793 v) r: (first my.X) from: E2793 by: g}) !- name
+(select {my: (map mk2793 v) r: (first my.X) from: t by: g where: (> v 1000)}) !- name
+(select {my: (map mk2793 v) r: (first my.X) from: t by: g}) !- name
+(set E2793 0)
+(set EW2793 0)
+(set mk2793 0)
+(set n2793 0)
+(set f2793 0)
+;; Without by:, an alias reduced beside another reduction is the same
+;; inline and named, whatever globals of the alias names hold (asked in the
+;; #2848 review; not part of the grouped fix above).
+(set t (table [v k] (list [1 2 3 4 5] [10 20 15 20 25])))
+(set W [100 200])
+(set s 7)
+(at (select {W: (* v 2) r: (+ (sum W) (sum k)) from: t}) 'r) -- [120 120 120 120 120]
+(at (select {W: (* v 2) s: (sum W) r: (+ s (sum k)) from: t}) 'r) -- [120 120 120 120 120]
+(at (select {W: (* v 2) r: (+ (sum W) (sum k)) from: t where: (> v 2)}) 'r) -- [84 84 84]
+(at (select {W: (* v 2) s: (sum W) r: (+ s (sum k)) from: t where: (> v 2)}) 'r) -- [84 84 84]
+(count (select {W: (* v 2) r: (+ (sum W) (sum k)) from: t where: (> v 100)})) -- 0
+(count (select {W: (* v 2) s: (sum W) r: (+ s (sum k)) from: t where: (> v 100)})) -- 0
+(type (at (select {W: (* v 2) r: (+ (sum W) (sum k)) from: t where: (> v 100)}) 'r)) -- 'I64
+(type (at (select {W: (* v 2) s: (sum W) r: (+ s (sum k)) from: t where: (> v 100)}) 'r)) -- 'I64
+(set W 0)
+(set s 0)
+(set t 0)
+(set u 0)
+(set my 0)
