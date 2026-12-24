@@ -30,6 +30,7 @@
 #include <rayforce.h>
 #include "mem/heap.h"
 #include "ops/ops.h"
+#include "ops/internal.h"
 #include "store/csr.h"   /* ray_rel_t: the MST reference reads the forward CSR */
 #include <string.h>
 #include <math.h>
@@ -5936,6 +5937,221 @@ static test_result_t test_k_shortest_only_one_path(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * #3131: k-shortest observes a cancel in the middle of its work.  The seam
+ * (ray_kshort_cancel_at_for_test) raises the cancel when the counted work
+ * reaches a given amount, whether or not the code polls there, and the
+ * counts show how much was still done after it: the error code alone does
+ * not tell, as the executor answers `cancel` after a finished run too.
+ * -------------------------------------------------------------------------- */
+#define KSC_N     512                    /* nodes of the chain */
+#define KSC_POPS  64                     /* pops between two polls, at most */
+#define KSC_HUB   (6 * RAY_CANCEL_ROWS)  /* parallel edges of the hub */
+/* Edges or array elements after a cancel, at most: the run it lands in, what
+ * was left of the budget, and the run that spends it. */
+#define KSC_RUNS  (3 * RAY_CANCEL_ROWS)
+
+/* One run; a cancel is raised when work `kind` reaches `at` (0: never). */
+static ray_t* ksc_run(ray_rel_t* rel, int64_t src, int64_t dst, uint16_t k, int kind, int64_t at) {
+    ray_graph_t* g = ray_graph_new(NULL);
+    ray_op_t* op = ray_k_shortest(g, ray_const_i64(g, src), ray_const_i64(g, dst), rel, "weight", k);
+    memset(ray_kshort_work_for_test, 0, sizeof ray_kshort_work_for_test);
+    ray_kshort_cancel_at_for_test[kind] = at;
+    ray_t* res = ray_execute(g, op);
+    ray_kshort_cancel_at_for_test[kind] = 0;
+    ray_clear_interrupt();
+    ray_graph_free(g);
+    return res;
+}
+
+static int64_t ksc_live_blocks(void) {
+    ray_mem_stats_t st;
+    ray_heap_gc();
+    ray_mem_stats(&st);
+    return (int64_t)st.alloc_count - (int64_t)st.free_count;
+}
+
+/* A run cancelled at `at`: it answers `cancel`, keeps no block, and its work
+ * is left in ray_kshort_work_for_test. */
+static test_result_t ksc_cancelled(ray_rel_t* rel, int64_t src, int64_t dst, uint16_t k,
+                                   int kind, int64_t at) {
+    int64_t live0 = ksc_live_blocks();
+    ray_t* res = ksc_run(rel, src, dst, k, kind, at);
+    TEST_ASSERT_NOT_NULL(res);
+    bool cancel = RAY_IS_ERR(res) && strcmp(ray_err_code(res), "cancel") == 0;
+    if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res);
+    TEST_ASSERT_FMT(cancel, "k %d, kind %d at %lld: not cancel", k, kind, (long long)at);
+    TEST_ASSERT_FMT(ray_kshort_work_for_test[kind] >= at, "k %d, kind %d: %lld never reached",
+                    k, kind, (long long)at);
+    int64_t live = ksc_live_blocks() - live0;
+    TEST_ASSERT_FMT(live <= 0, "k %d, kind %d at %lld: %lld blocks left", k, kind,
+                    (long long)at, (long long)live);
+    PASS();
+}
+
+#define KSC_WORK(kind) ((long long)ray_kshort_work_for_test[kind])
+#define KSC_CANCELLED(...) do {                         \
+    test_result_t r_ = ksc_cancelled(__VA_ARGS__);      \
+    if (r_.status != TEST_PASS) return r_;              \
+} while (0)
+
+/* The chain 0 -> 1 -> ... -> KSC_N-1, edge i weighing i % 7 + 1, and node
+ * KSC_N, which no edge reaches. */
+static ray_rel_t* ksc_chain(ray_t** edges) {
+    int64_t src[KSC_N - 1], dst[KSC_N - 1];
+    double  wts[KSC_N - 1];
+    for (int64_t i = 0; i < KSC_N - 1; i++) {
+        src[i] = i;
+        dst[i] = i + 1;
+        wts[i] = (double)(i % 7 + 1);
+    }
+    return make_weighted_rel(src, dst, wts, KSC_N - 1, KSC_N + 1, edges);
+}
+
+/* An uncancelled run over the chain: its one path, KSC_N rows. */
+static test_result_t ksc_chain_answer(ray_rel_t* rel, uint16_t k) {
+    ray_t* res = ksc_run(rel, 0, KSC_N - 1, k, RAY_KSHORT_POPS, 0);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+    TEST_ASSERT_EQ_I(ray_table_nrows(res), KSC_N);
+    int64_t* pid  = (int64_t*)ray_data(ray_table_get_col_idx(res, 0));
+    int64_t* node = (int64_t*)ray_data(ray_table_get_col_idx(res, 1));
+    double*  dist = (double*)ray_data(ray_table_get_col_idx(res, 2));
+    double d = 0.0;
+    for (int64_t i = 0; i < KSC_N; i++) {
+        if (i > 0) d += (double)((i - 1) % 7 + 1);
+        TEST_ASSERT_FMT(pid[i] == 0 && node[i] == i && dist[i] == d, "k %d: row %lld", k, (long long)i);
+    }
+    ray_release(res);
+    /* the first search, and for k = 2 one from each node of the path but the last */
+    TEST_ASSERT_EQ_I(ray_kshort_work_for_test[RAY_KSHORT_SEARCHES], k == 1 ? 1 : KSC_N);
+    PASS();
+}
+
+/* A cancel in the first search stops it within KSC_POPS pops, before any
+ * spur search; one among the spur searches lets no further one start. */
+static test_result_t test_k_shortest_cancel_chain(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    ray_t* edges;
+    ray_rel_t* rel = ksc_chain(&edges);
+    TEST_ASSERT_NOT_NULL(rel);
+
+    static const int64_t pops[] = { 1, 63, 64, 65, 100, 300 };
+    static const int64_t searches[] = { 2, 3, 100, KSC_N - 1 };
+    for (uint16_t k = 1; k <= 2; k++) {
+        test_result_t r = ksc_chain_answer(rel, k);
+        if (r.status != TEST_PASS) return r;
+        for (size_t i = 0; i < sizeof pops / sizeof *pops; i++) {
+            KSC_CANCELLED(rel, 0, KSC_N - 1, k, RAY_KSHORT_POPS, pops[i]);
+            TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_POPS) <= pops[i] + KSC_POPS,
+                            "k %d, cancel at pop %lld: %lld pops", k, (long long)pops[i],
+                            KSC_WORK(RAY_KSHORT_POPS));
+            TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), 1);
+        }
+        for (size_t i = 0; k == 2 && i < sizeof searches / sizeof *searches; i++) {
+            KSC_CANCELLED(rel, 0, KSC_N - 1, k, RAY_KSHORT_SEARCHES, searches[i]);
+            TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), searches[i]);
+        }
+        /* and the next run answers in full */
+        r = ksc_chain_answer(rel, k);
+        if (r.status != TEST_PASS) return r;
+    }
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* No path is an empty table; a cancel on the way to finding that out is
+ * `cancel`, not "no path". */
+static test_result_t test_k_shortest_cancel_unreachable(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    ray_t* edges;
+    ray_rel_t* rel = ksc_chain(&edges);
+    TEST_ASSERT_NOT_NULL(rel);
+
+    for (uint16_t k = 1; k <= 2; k++) {
+        KSC_CANCELLED(rel, 0, KSC_N, k, RAY_KSHORT_POPS, 100);
+        TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_POPS) <= 100 + KSC_POPS, "k %d: %lld pops", k,
+                        KSC_WORK(RAY_KSHORT_POPS));
+        ray_t* res = ksc_run(rel, 0, KSC_N, k, RAY_KSHORT_POPS, 0);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+        TEST_ASSERT_EQ_I(ray_table_ncols(res), 3);
+        TEST_ASSERT_EQ_I(ray_table_nrows(res), 0);
+        ray_release(res);
+        TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_POPS), KSC_N);
+        TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), 1);
+    }
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* Few nodes and many edges: a cancel lands in the scan of one node's edges,
+ * in the reset of the edge mask, or in the lookup of a path's edge, and each
+ * stops part way.  KSC_HUB edges 0 -> 1, then 0 -> 2, 2 -> 3 (the shortest
+ * path) and 1 -> 3 (the second). */
+static test_result_t test_k_shortest_cancel_hub(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    int64_t ne = KSC_HUB + 3;
+    int64_t* src = (int64_t*)malloc((size_t)ne * sizeof *src);
+    int64_t* dst = (int64_t*)malloc((size_t)ne * sizeof *dst);
+    double*  wts = (double*)malloc((size_t)ne * sizeof *wts);
+    TEST_ASSERT_TRUE(src && dst && wts);
+    for (int64_t i = 0; i < KSC_HUB; i++) { src[i] = 0; dst[i] = 1; wts[i] = 1.0; }
+    src[ne - 3] = 0; dst[ne - 3] = 2; wts[ne - 3] = 0.5;
+    src[ne - 2] = 2; dst[ne - 2] = 3; wts[ne - 2] = 0.25;
+    src[ne - 1] = 1; dst[ne - 1] = 3; wts[ne - 1] = 1.0;
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(src, dst, wts, ne, 4, &edges);
+    free(src); free(dst); free(wts);
+    TEST_ASSERT_NOT_NULL(rel);
+
+    for (uint16_t k = 1; k <= 2; k++) {
+        KSC_CANCELLED(rel, 0, 3, k, RAY_KSHORT_EDGES, 1);
+        TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_EDGES) <= KSC_RUNS, "k %d, first scan: %lld edges", k,
+                        KSC_WORK(RAY_KSHORT_EDGES));
+        TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), 1);
+    }
+
+    /* the first search resets 4 nodes; the reset of the edge mask follows */
+    KSC_CANCELLED(rel, 0, 3, 2, RAY_KSHORT_SETUP, 5);
+    TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_SETUP) <= 5 + KSC_RUNS, "mask reset: %lld elements",
+                    KSC_WORK(RAY_KSHORT_SETUP));
+    TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), 1);
+
+    /* the first search scans the edges of 0 and 2 (KSC_HUB + 2); the lookup
+     * of 0 -> 2, the last edge of 0, follows */
+    KSC_CANCELLED(rel, 0, 3, 2, RAY_KSHORT_EDGES, KSC_HUB + 3);
+    TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_EDGES) <= KSC_HUB + 3 + KSC_RUNS, "edge lookup: %lld edges",
+                    KSC_WORK(RAY_KSHORT_EDGES));
+    TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), 1);
+
+    ray_t* res = ksc_run(rel, 0, 3, 2, RAY_KSHORT_EDGES, 0);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+    TEST_ASSERT_EQ_I(ray_table_nrows(res), 6);
+    static const int64_t want_node[] = { 0, 2, 3, 0, 1, 3 };
+    static const double  want_dist[] = { 0.0, 0.5, 0.75, 0.0, 1.0, 2.0 };
+    int64_t* node = (int64_t*)ray_data(ray_table_get_col_idx(res, 1));
+    double*  dist = (double*)ray_data(ray_table_get_col_idx(res, 2));
+    for (int i = 0; i < 6; i++)
+        TEST_ASSERT_FMT(node[i] == want_node[i] && dist[i] == want_dist[i], "row %d", i);
+    ray_release(res);
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* --------------------------------------------------------------------------
  * Suite
  * -------------------------------------------------------------------------- */
 
@@ -6061,6 +6277,9 @@ const test_entry_t traverse_entries[] = {
     { "traverse/degree_cent_asym",            test_degree_cent_asym,               NULL, NULL },
     { "traverse/shortest_path_vec_chain",     test_shortest_path_vec_chain,        NULL, NULL },
     { "traverse/k_shortest_only_one_path",    test_k_shortest_only_one_path,       NULL, NULL },
+    { "traverse/k_shortest_cancel_chain",     test_k_shortest_cancel_chain,        NULL, NULL },
+    { "traverse/k_shortest_cancel_unreachable", test_k_shortest_cancel_unreachable, NULL, NULL },
+    { "traverse/k_shortest_cancel_hub",       test_k_shortest_cancel_hub,          NULL, NULL },
     /* Review §2.9 fixes (June 2026). */
     { "traverse/nonsquare_rel_bounded_error", test_nonsquare_rel_bounded_error,    NULL, NULL },
     { "traverse/dijkstra_max_depth_honored",  test_dijkstra_max_depth_honored,     NULL, NULL },

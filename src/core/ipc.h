@@ -157,6 +157,35 @@ int64_t ray_ipc_current_handle(void);
 /* Whether the connection ray_ipc_current_handle names is still open: a
  * request may have closed its own. */
 bool ray_ipc_current_open(void);
+
+/* Deferred sync replies (#2334).  ray_ipc_defer, called while
+ * `.ipc.on.sync` handles a sync request, defers that request's reply: the
+ * hook's value is not sent and the connection's reads pause until
+ * ray_ipc_defer_reply sends the reply for the token it answered (an i64
+ * atom), the timeout passes (a `limit` error is sent), or the connection
+ * closes (nothing is sent).  Errors otherwise: outside such a hook, a second
+ * defer of the same request, a timeout out of 1..RAY_IPC_DEFER_MAX_MS, a
+ * sync send still waiting for its response on the same connection (`io`), or
+ * an open still negotiating that connection's transport (`io`).
+ * ray_ipc_defer_reply borrows `val` (an error object is sent as the error
+ * reply) and answers true, or an error when the token names no outstanding
+ * deferral.  A request read inside an earlier request's hook on the same
+ * connection that ends first has its reply held, with reads paused, until the
+ * earlier one is answered; it is not outstanding any more.  Both act on this
+ * thread's connections only.  ray_ipc_deferred_count is how many
+ * are outstanding on this thread. */
+#define RAY_IPC_DEFER_DEFAULT_MS 30000
+#define RAY_IPC_DEFER_MAX_MS     (24LL * 60 * 60 * 1000)
+ray_t*  ray_ipc_defer(int64_t timeout_ms);
+ray_t*  ray_ipc_defer_reply(int64_t token, ray_t* val);
+int64_t ray_ipc_deferred_count(void);
+#ifdef DEBUG
+/* Test hook: let a sync send through on a handle with a deferred reply
+ * outstanding, which .ipc.send refuses, to show what the refusal prevents.
+ * Use it only with a send timeout: without one the send never returns. */
+void    ray_ipc_defer_send_guard_off_for_test(bool off);
+#endif
+
 ray_poll_t* ray_ipc_active_poll(void);
 ray_poll_t* ray_ipc_context_poll(void);
 bool ray_ipc_auto_journal_eval(void);

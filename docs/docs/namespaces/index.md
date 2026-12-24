@@ -31,7 +31,7 @@ When the server is started with `-U <password>`, the following dotted builtins a
 
 - `.csv.read`, `.csv.write`, `.csv.splayed`, `.csv.parted`
 - `.db.splayed.set`, `.db.splayed.append`, `.db.parted.fill`, `.db.parted.append`
-- `.ipc.open`, `.ipc.close`, `.ipc.send`, `.ipc.post`, `.ipc.txlimit`, `.ipc.transport`, `.ipc.rxtime`
+- `.ipc.open`, `.ipc.close`, `.ipc.send`, `.ipc.post`, `.ipc.txlimit`, `.ipc.transport`, `.ipc.defer`, `.ipc.reply`, `.ipc.reply.err`, `.ipc.rxtime`
 - `.log.open`, `.log.posts`, `.log.replay`, `.log.roll`, `.log.snapshot`, `.log.close`, `.log.purge`
 - `.mc.pub`
 - `.os.getenv`, `.os.setenv`

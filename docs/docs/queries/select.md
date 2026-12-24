@@ -883,6 +883,52 @@ per row, bind the argument with a `let` in the `update` first:
 (at (update {v: (H h) from: t}) 'v)         ; [2 2 2 2 2 2]
 ```
 
+A helper whose `if` has a first condition that aggregates its argument,
+`(> (sum i) 5)`, and that the planner leaves as written, because an arm of
+the `if` has an effect or its frame binds a builtin's name or calls a
+parameter (`(let + f)`, `(fn [i +] ...)`, `(f x)`), is called once in a
+select without `by:`, as the direct call, over the whole columns or the
+rows `where:` keeps: the condition is read over those rows, the arm it
+takes runs once and an arm it does not take never runs. This rule does not cover a helper
+directly inside an aggregate, such as `(sum (h x))`: the helper may still
+run per row and take a different arm ([#2335](https://github.com/RayforceDB/rayforce/issues/2335)).
+For an explicit call per row use `(map h x)`.
+
+For the once-per-column call, the result is placed
+as an `if` written in the query places it: one value is one row, spread
+over the rows when an arm reads them; a vector of one is in every row
+beside a row output; a column as long as the rows stands
+beside them; a vector of another length is the output alone, and beside a
+row output raises `length`. An effect-free outer `list` or `enlist` keeps its usual
+per-row cells instead. When it wraps an effectful helper of this kind,
+the helper still runs once. Wrapping its vector with `list` or `enlist`
+gives a one-row list column, so a sibling column of four rows raises
+`length` in either order. A later condition of the rows is read over the
+column too, and an error is raised once, as the direct call raises it. A
+helper written in place, such as one whose effect is a statement before
+its `if`, `(fn [x] (set n 1) (if ...))`, answers as its body written in the
+query: its statement runs once and an arm not taken with an effect does
+not run, but an arm not taken with no effect that aggregates what reads no
+column, `(sum (til n))`, is still reduced first, as in an `if` written in
+the query. An arm taken that is a written vector, `[7 8]`, or an
+elementwise builtin's call of written values, including nested scalar
+arithmetic such as `(+ [1 2] (+ 1 2))`, is that whole
+vector. A literal or computed vector of length one gives one row on its
+own, and spreads beside a row output in either order. An arm taken that raises, `(+ (sum s) 1)` over a symbol column,
+raises in the select as in the direct call. Under `by:` each group's call
+is the direct call on its rows, and a first condition that reads the rows
+but no aggregate of them, `(> i 2)`, keeps the per-row call
+([#2335](https://github.com/RayforceDB/rayforce/issues/2335)).
+
+```lisp
+(set T (table [i s] (list [3 1 4 1] ['p 'q 'p 'q])))
+(set n 0)
+(set ve (fn [i s] (if (> (sum i) 5) (+ [1 2] (do (set n (+ n 1)) 1)) 0)))
+(at (select {r: (ve i s) from: T}) 'r)                  ; [2 3], n is 1
+(at (select {r: (ve i s) from: T where: (> i 1)}) 'r)   ; [2 3], the call on [3 4]
+(at (select {r: (ve i s) from: T where: (< i 2)}) 'r)   ; [0], no effect
+```
+
 A call of a helper whose body has statements before its value, named or a
 lambda written in place, is written in place in a `select` or an `update`
 before the query runs, as `(do <the statements> <the value>)` with the
@@ -1077,6 +1123,23 @@ i)` is each group's `i` less that group's sum, as the helper by its name gives
 ([#2478](https://github.com/RayforceDB/rayforce/issues/2478),
 [#2449](https://github.com/RayforceDB/rayforce/issues/2449)).
 
+A helper with no effect, written in place, whose body is one `if` with
+an aggregate condition, `(> (sum i) 8)`, and an arm that is a vector by
+its text, `(+ [1 2] 1)`, is called once too, as the direct call, over the
+whole columns or the rows `where:` keeps: an arm the direct call takes and
+that raises, a `sum` of a symbol column, raises in the select, rather than
+each row's cell reading the condition alone and taking another arm. Under
+`by:` each group makes its own choice, and a first condition of the cell,
+`(> i 2)`, still chooses an arm for each row
+([#2335](https://github.com/RayforceDB/rayforce/issues/2335)).
+
+```lisp
+(set T (table [i s] (list [3 1 4 1] ['p 'q 'p 'q])))
+(set va8 (fn [i s] (if (> (sum i) 8) (+ (sum s) 1) (> (sum i) 5) (+ [1 2] 1) 0)))
+(select {r: (va8 i s) from: T})                       ; type, as (va8 [3 1 4 1] ['p 'q 'p 'q])
+(at (select {r: (va8 i s) from: T where: (> i 1)}) 'r) ; [2 3], the call on [3 4]
+```
+
 A helper with no parameters, `(fn [] (count i))`, is written in place as one
 with parameters is: written in place, `((fn [] (count i)))` over four rows is
 `[4]`, as `(count i)` is, under `where:` the count of the kept rows, and
@@ -1119,7 +1182,16 @@ that keeps none, such a helper keeps its route and answers as it did:
 no rows, where the same `if` with no parameter raises `type`. A helper handed
 a call, or whose arm reads the rows, keeps its route, and is still called
 cell by cell
-([#2342](https://github.com/RayforceDB/rayforce/issues/2342)). A helper
+([#2342](https://github.com/RayforceDB/rayforce/issues/2342)). So does one
+whose later condition reads the rows, `(> i 2)`, or whose arm is a vector by
+its text, `(+ [1 2] 1)` or `(addv [1 2] 1)`: it is called once over the
+whole (kept) columns, as its direct call is, and its taken arm runs
+once ([#2335](https://github.com/RayforceDB/rayforce/issues/2335)). One whose
+`if` calls `raise` is still written as its `if`, a computed vector arm too:
+`(fn [i s] (if (> (sum i) 50) (raise "mid") (+ [1 2] 1)))` is `[2 3]` once,
+and under `where:` such a vector arm beside an output `[2 3]`, `(+ [1 2] 1)`
+or an `if` written in the query is the helper's value over the kept rows,
+each output as over those rows selected first, not a copy per row. A helper
 written in place reads the names its caller binds, as its direct call does,
 so a builtin it calls through a `let` or a parameter of that caller is that
 builtin there too: with `G` a `let` of `.sys.exec`, the taken arm
@@ -1950,7 +2022,12 @@ was evaluated row by row, where the `prior` saw one cell: `[false false
 false false false]` and `type`. An atom it gives is spread over the rows.
 Under `where:`, where the form written in place reads the whole table and
 the direct call the kept rows, such a call keeps its route and is evaluated
-row by row; in an `update` and under `by:` it answers as the direct call.
+row by row, unless the planner leaves it as written (as a statement with
+an effect makes it) and its `if`'s first condition aggregates
+its argument, `(> (count x) 2)`: then it is the direct call over the kept
+rows, called once
+([#2335](https://github.com/RayforceDB/rayforce/issues/2335)); in an
+`update` and under `by:` it answers as the direct call.
 
 The [whole-column verbs](#whole-column-projections) (`distinct`, `asc`,
 `desc`, `reverse`, `iasc`, `idesc`, `rank`, `xrank`, `rotate`, `take`, `drop`,
@@ -2435,7 +2512,9 @@ as a row output a vector of another length than the table is the
 `length` error, where it was evaluated whole on every row
 ([#2786](https://github.com/RayforceDB/rayforce/issues/2786)). A path
 through a table's column, an accessor (`d.dd`) or a call (`gp.read`), and
-a dict read by key (`(at my 'U)`), read as before. An earlier output named
+a dict read by key (`(at my 'U)`), read as before. A column named `my.U` in
+full hides the dict's member
+([#3132](https://github.com/RayforceDB/rayforce/issues/3132)). An earlier output named
 like the path's first segment hides the global, under `by:` as without it:
 the path reads the output's value, its member when the output is a dict
 (`(+ (sum v) my.X)` beside `my: (dict ['X] (list 5))` is each group's sum
@@ -3074,8 +3153,11 @@ more spellings of such an `if` answer the same way
   for each argument: the helper is called once, as the direct call calls
   it, so `((fn [x] (if (> (count x) 99) (at x "zq9") (do (set n 1) 1.5))) i)`
   is `[1.5]` and its effect runs once. A helper whose condition is read
-  row by row still reads no row, and so does a named helper whose body
-  reads a free name that is also a column of the table.
+  row by row still reads no row. A named helper whose body reads a free
+  name that is also a column of the table is called once too when its
+  condition aggregates its argument, as `(count x)`, and the name reads
+  the column, empty here, as such a helper's body reads it over the column
+  ([#2335](https://github.com/RayforceDB/rayforce/issues/2335)).
 
 The same holds at any depth: such an `if`, or such a helper, as an
 argument of an elementwise builtin that is itself an argument of one,
@@ -3086,7 +3168,10 @@ is evaluated once with the call around it, so
 `[2.5]`, its effect run once
 ([#2242](https://github.com/RayforceDB/rayforce/issues/2242)). An effect in
 another argument runs once, as one call down. A call with more than one
-such argument answers as before.
+such argument answers as before, unless such a helper is one of them: it is
+called once and the call around it gives the direct call's value,
+`(+ (H2 i) (neg (if (> (count i) 99) (at i "zq9") 1.5)))` being `[0.0]`
+([#2335](https://github.com/RayforceDB/rayforce/issues/2335)).
 
 A lone `select` output that is a non-element-wise call the planner leaves to
 the evaluator — `within`, `like`, `in`, `nil?`, `as`, `xbar`, or an `if`
