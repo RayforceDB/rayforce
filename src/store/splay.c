@@ -2031,9 +2031,12 @@ ray_t* ray_splay_append_ex(ray_t* tbl, const char* dir, const char* sym_path, bo
     struct stat st;
     if (sym_path && stat(sym_path, &st) == 0) {
         dom = ray_sym_domain_open(sym_path);
-        if (!dom)
+        if (!dom) {
+            char sbuf[RAY_ERR_PATH_MAX + 1];
             return splay_append_err(&write, RAY_ERR_CORRUPT,
-                ray_error("corrupt", "symfile %s: unreadable or not a symfile", sym_path));
+                ray_error("corrupt", "symfile %s: unreadable or not a symfile",
+                          ray_err_path(sym_path, sbuf)));
+        }
     }
     ray_t* old = splay_load_dom_impl(write.cur, dom, true, true);
     if (dom) ray_sym_domain_release(dom);
@@ -2352,34 +2355,42 @@ static ray_t* splay_load_dom_impl(const char* dir, ray_sym_domain_t* dom,
         {
             char spath[1100];
             struct stat sst;
+            /* A failure shows at most 72 bytes of a path, so the column
+             * name, the reason and parted.fill's context fit with it. */
             if (!ray_splay_col_sym_path(spath, sizeof(spath), dir, name, name_len)) {
+                char pbuf[RAY_ERR_PATH_MAX + 1];
                 ray_release(schema);
                 ray_release(tbl);
                 return ray_error("range", "splayed %s: symfile path for column '%.*s' is too long",
-                                 dir, (int)name_len, name);
+                                 ray_err_path_n(dir, pbuf, 72), (int)name_len, name);
             }
             if (stat(spath, &sst) == 0 && !col_syms) {
+                char pbuf[RAY_ERR_PATH_MAX + 1];
                 ray_release(schema);
                 ray_release(tbl);
                 return ray_error("nyi", "splayed %s: column '%.*s' has a symfile of its own "
                                  "(symfile 'column), which a partition does not take",
-                                 dir, (int)name_len, name);
+                                 ray_err_path_n(dir, pbuf, 72), (int)name_len, name);
             }
             if (stat(spath, &sst) == 0) {
                 cdom = ray_sym_domain_open(spath);
                 if (!cdom) {
+                    char pbuf[RAY_ERR_PATH_MAX + 1];
                     ray_release(schema);
                     ray_release(tbl);
                     return ray_error("corrupt",
                         "symfile %s: unreadable or invalid (bad magic, torn "
-                        "record, or missing \"\" at position 0)", spath);
+                        "record, or missing \"\" at position 0)",
+                        ray_err_path_n(spath, pbuf, 72));
                 }
             } else if (errno != ENOENT && errno != ENAMETOOLONG) {
                 /* a path longer than the system takes names no file: a save
                  * leaves no symfile there (macOS takes 1023 bytes) */
+                char pbuf[RAY_ERR_PATH_MAX + 1];
                 ray_release(schema);
                 ray_release(tbl);
-                return ray_error("io", "symfile %s: cannot stat", spath);
+                return ray_error("io", "symfile %s: cannot stat",
+                                 ray_err_path_n(spath, pbuf, 72));
             }
         }
         ray_sym_domain_t* udom = cdom ? cdom : dom;
@@ -2514,9 +2525,12 @@ static ray_t* splay_load_once(const char* dir, const char* sym_path,
             /* The previous attempt's domain stays open until here, so a
              * retry extends it instead of reading the symfile again. */
             if (*held) { ray_sym_domain_release(*held); *held = NULL; }
-            if (!dom)
+            if (!dom) {
+                char sbuf[RAY_ERR_PATH_MAX + 1];
                 return ray_error("corrupt",
-                    "symfile %s: unreadable or not a symfile", sym_path);
+                    "symfile %s: unreadable or not a symfile",
+                    ray_err_path(sym_path, sbuf));
+            }
         }
     }
     /* An earlier attempt's domain not replaced above (no symfile this

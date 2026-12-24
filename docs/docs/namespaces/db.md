@@ -107,6 +107,8 @@ Returns a `table` with every column memory-mapped. Generation-0 columns are read
 
 If `.d` is not a string vector, the reader reports `corrupt`. It shortens long directory names to show the end of the path and the full reason.
 
+If the symbol file (`sym_path`, or a column's own `.<column>.sym`) cannot be read as one, the reader reports `corrupt`, and `io` when a column's own file cannot be examined. The message shows a `sym_path` longer than 120 bytes, or a column's file path longer than 72, as `...` and the end of the path, so the reason is always whole. `.db.splayed.append` and `.db.parted.fill` report a bad `sym_path` the same way.
+
 ```lisp
 (set loaded (.db.splayed.get "/tmp/weather"))
 (select {from: loaded where: (> temp 20)})
