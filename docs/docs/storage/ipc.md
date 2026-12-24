@@ -172,6 +172,12 @@ The format is `"host:port"` for unauthenticated connections, or `"host:port:user
 
 An optional third argument sets a deadline in milliseconds: `(.ipc.send h "(+ 1 2)" 5000)`. If the reply has not arrived by then, the connection is closed and an `io` error is returned. See [`.ipc.send`](../namespaces/ipc.md#ipc-send).
 
+#### A client that hangs up
+
+A client that gives up on a sync request by closing its connection, for instance a process killed while it waits, leaves nobody to read the answer. The server looks at the connection from the query's checkpoints, at most every 10 ms, and once it finds it closed stops the query as a cancel would: the query ends with `cancel`, its memory and temporary files are released, and the server goes on to the next request. A parallel phase (the workers finishing their share, a sort or join merging) may run on to its end before the cancel takes; it is delayed, never missed. A request that is waiting in a sync send of its own to another server passes the cancel on to that server, as for a Ctrl-C.
+
+A sync client must keep the sending side of its connection open until the reply has arrived. A half-close (`shutdown` of the write side) reads the same as a hang-up and cancels the request; `.time.sleep` in a sync request already ended early on it. An async message is never cancelled this way, since there is no reply to wait for, and neither is a request on a server that journals it (`-l`, `-L`): its frame is in the log before it runs and replay runs it to its end, so it runs to its end live too, except that a `.time.sleep` in it still ends when its client hangs up (#1489).
+
 #### String queries
 
 ```text

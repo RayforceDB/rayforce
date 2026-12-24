@@ -26,6 +26,8 @@
 #include "core/runtime.h"
 #include "core/platform.h"   /* ray_stack_short: the depth guard */
 #include "core/timer.h"      /* ray_time_now_ns: the --query-time deadline */
+#include "core/ipc.h"        /* ray_ipc_request_peer_gone: a sync client hanging up */
+#include <errno.h>
 #include "lang/internal.h"
 #include "app/repl.h"
 #include "lang/env.h"
@@ -188,12 +190,22 @@ static void affine_sum_cache_clear(void) {
  * has passed.  Both are for the thread evaluating that request and the
  * pool workers running its dispatch.  With no limit set neither bit is
  * ever set, so a checkpoint reads no clock; with one, the checkpoints take
- * the slow path, which reads the monotonic clock (see query_time_due). */
+ * the slow path, which reads the monotonic clock (see query_time_due).
+ *
+ * And PEER while a SYNC request runs: its client may hang up, and then
+ * nobody is left to read the answer.  The request's own thread looks at
+ * the socket now and then from its checkpoints (see peer_gone_due) and
+ * raises the request cancel when the client is gone; the pool workers
+ * running its dispatch see that cancel as any other. */
 #define CANCEL_PROCESS 1u
 #define CANCEL_REQUEST 2u
 #define CANCEL_ARMED   4u
 #define CANCEL_LIMIT   8u
+#define CANCEL_PEER    16u
 #define CANCEL_DEADLINE (CANCEL_ARMED | CANCEL_LIMIT)
+/* Bits that are no cancel by themselves: they only make the checkpoints
+ * look at a clock. */
+#define CANCEL_WATCH   (CANCEL_ARMED | CANCEL_PEER)
 static _Atomic unsigned g_eval_interrupted = 0;
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2,
                "the interrupt flag is set from signal handlers: it must be lock-free");
@@ -239,7 +251,9 @@ static _Atomic int64_t      g_qt_elapsed_ns   = 0;
  * every few nanoseconds: they read the clock at every QT_SPARSE-th visit
  * only (the #2505 benchmark: about 0.3 ns a call, against about 11 ns for
  * a read at each).  Row-block and worker checkpoints (ray_interrupted)
- * read it at each visit. */
+ * read it at each visit; a loop over cheap units (ray_interrupted_item,
+ * ops/ops.h: a graph node, an edge, a pmap element) asks at every
+ * RAY_ITEM_POLL-th unit only. */
 #define QT_SPARSE 64u
 static _Thread_local uint32_t t_qt_skip;
 
@@ -273,6 +287,44 @@ static bool query_time_due(unsigned w, bool sparse) {
     return true;
 }
 
+/* ── The client of a sync request hanging up ──
+ * The look at its socket is a poll(2), about a microsecond: the request's
+ * thread makes it at most once every PEER_POLL_NS, at a checkpoint that
+ * finds the monotonic clock past t_peer_next_ns (interpreter checkpoints
+ * read the clock at every QT_SPARSE-th visit only, as for the deadline).
+ * Only that thread looks: the connection is its own, and it is also worker
+ * 0 of every dispatch it makes, so it keeps looking while the pool runs.
+ * The first checkpoint of a request looks at once: a client that gave up
+ * while its request waited in line is found before any work is done. */
+#define PEER_POLL_NS (10 * 1000 * 1000)
+static _Thread_local int64_t  t_peer_next_ns;
+static _Thread_local uint32_t t_peer_skip;
+#ifdef DEBUG
+static _Atomic(uint64_t) g_peer_clock_reads;
+uint64_t ray_test_peer_clock_reads(void) {
+    return atomic_load_explicit(&g_peer_clock_reads, memory_order_relaxed);
+}
+#endif
+
+static bool peer_gone_due(unsigned w, bool sparse) {
+    if (!(w & CANCEL_PEER) ||
+        atomic_load_explicit(&g_cancel_req_thread, memory_order_acquire) != CANCEL_SELF())
+        return false;
+    if (sparse && (t_peer_skip++ % QT_SPARSE) != 0) return false;
+#ifdef DEBUG
+    atomic_fetch_add_explicit(&g_peer_clock_reads, 1, memory_order_relaxed);
+#endif
+    int64_t now = ray_time_now_ns();
+    if (now < t_peer_next_ns) return false;
+    t_peer_next_ns = now + PEER_POLL_NS;
+    int saved_errno = errno;   /* a checkpoint may sit between a failed call and its errno read */
+    bool gone = ray_ipc_request_peer_gone();
+    errno = saved_errno;
+    if (!gone) return false;
+    ray_cancel_request();
+    return true;
+}
+
 /* Whether the cancels pending in `w` are addressed to the calling thread.
  * `sparse`: an interpreter checkpoint, which reads the clock less often. */
 static bool cancel_applies_at(unsigned w, bool sparse) {
@@ -281,23 +333,50 @@ static bool cancel_applies_at(unsigned w, bool sparse) {
     if ((w & CANCEL_PROCESS) &&
         !(req && atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) > 0))
         return true;
-    return query_time_due(w, sparse);
+    return query_time_due(w, sparse) || peer_gone_due(w, sparse);
 }
 static bool cancel_applies(unsigned w) { return cancel_applies_at(w, false); }
 
-/* The checkpoint's slow path, taken only while some cancel is pending or a
- * deadline is armed. */
+/* The checkpoint's slow path, taken only while some cancel is pending, a
+ * deadline is armed or a sync request's client is watched. */
 __attribute__((noinline, cold)) static bool cancel_applies_now(void) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
-    /* An armed deadline and nothing else, the case of every checkpoint of a
-     * limited request: only every QT_SPARSE-th visit looks further. */
-    if (w == CANCEL_ARMED && (t_qt_skip++ % QT_SPARSE) != 0) return false;
-    return cancel_applies_at(w, w != CANCEL_ARMED);
+    /* An armed deadline (and maybe a watched client) and nothing else, the
+     * case of every checkpoint of a limited request: only every
+     * QT_SPARSE-th visit looks further.  A watched client alone comes here
+     * already thinned (EVAL_INTERRUPTED_TICK) or from a sparse checkpoint. */
+    bool watch_only = !(w & ~CANCEL_WATCH);
+    if (watch_only && (w & CANCEL_ARMED) && (t_qt_skip++ % QT_SPARSE) != 0) return false;
+    return cancel_applies_at(w, !watch_only);
 }
 
 /* The hot-path read: a plain load on every target, ordering nothing; a
- * checkpoint only needs to see the flag eventually. */
+ * checkpoint only needs to see the flag eventually.  It is blind to a
+ * watched client: this checkpoint is in every eval, a few per operation of
+ * an interpreted loop, and the slow path's call alone cost such a loop 7%.
+ * The client is looked at from the loop and call checkpoints below. */
 #define EVAL_INTERRUPTED() \
+    (RAY_UNLIKELY((atomic_load_explicit(&g_eval_interrupted, memory_order_relaxed) & ~CANCEL_PEER) != 0) && \
+     cancel_applies_now())
+
+/* The checkpoint of an interpreted loop's iteration (while, times, a
+ * backward jump) and of a call (compiled, self-recursive, tree-walked): as
+ * EVAL_INTERRUPTED, and a watched client alone takes the slow path at every
+ * PEER_TICKS-th visit only, so it costs a thread-local increment.  The
+ * stride is small, so an iteration or call that is itself long still gets
+ * there soon; the slow path reads the clock and polls at most every
+ * PEER_POLL_NS. */
+#define PEER_TICKS 256u
+static _Thread_local uint32_t t_peer_tick;
+static inline bool eval_interrupted_tick(void) {
+    unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_relaxed);
+    if (RAY_LIKELY(w == 0)) return false;
+    if (w == CANCEL_PEER && (++t_peer_tick % PEER_TICKS) != 0) return false;
+    return cancel_applies_now();
+}
+#define EVAL_INTERRUPTED_TICK() eval_interrupted_tick()
+/* A checkpoint visited every 64K elements: it sees every bit at each visit. */
+#define EVAL_INTERRUPTED_SPARSE() \
     (RAY_UNLIKELY(atomic_load_explicit(&g_eval_interrupted, memory_order_relaxed) != 0) && \
      cancel_applies_now())
 
@@ -377,22 +456,33 @@ bool ray_request_cancelled(void) {
  * starts clear (a stale one would fail it spuriously), and so does the
  * pool's flag.  The process cancel is cleared too, as before, but only
  * while no sync send waits: a waiting client's Ctrl-C is not this
- * request's to erase.  *save keeps the cancel of an outer request this one
- * runs nested in. */
-void ray_cancel_request_begin(ray_cancel_save_t* save) {
+ * request's to erase.  watch_peer: its client is watched (a sync
+ * request), and a hang-up cancels it.  *save keeps the cancel of an outer
+ * request this one runs nested in, and whether its client was watched. */
+void ray_cancel_request_begin(ray_cancel_save_t* save, bool watch_peer) {
     save->thread = atomic_load_explicit(&g_cancel_req_thread, memory_order_acquire);
-    unsigned old = atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_REQUEST,
+    unsigned old = atomic_fetch_and_explicit(&g_eval_interrupted, ~(CANCEL_REQUEST | CANCEL_PEER),
                                              memory_order_acq_rel);
     save->cancelled = (old & CANCEL_REQUEST) != 0;
+    save->peer = (old & CANCEL_PEER) != 0;
     atomic_store_explicit(&g_cancel_req_thread, CANCEL_SELF(), memory_order_release);
     if (atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) == 0)
         atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PROCESS, memory_order_acq_rel);
     ray_cancel_reset();
+    t_peer_next_ns = 0;
+    t_peer_tick = PEER_TICKS - 1;   /* the first tick looks: a client may have left in line */
+    if (watch_peer)
+        atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_PEER, memory_order_release);
 }
 /* The request has returned: its cancel ends with it, and an outer
  * request's comes back.  A pool flag the request cancel set is reset unless
  * a process cancel is pending, which may want it. */
 void ray_cancel_request_end(const ray_cancel_save_t* save) {
+    if (save->peer)
+        atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_PEER, memory_order_release);
+    else
+        atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PEER, memory_order_release);
+    t_peer_next_ns = 0;   /* the outer request's first checkpoint back looks */
     unsigned old;
     if (save->cancelled)
         old = atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_REQUEST, memory_order_acq_rel);
@@ -421,7 +511,25 @@ void ray_cancel_dispatch(bool open) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
     if (!w) return;
     if (cancel_applies(w)) ray_cancel();
-    else if (w & ~CANCEL_ARMED) ray_cancel_reset();   /* an armed deadline alone is no cancel */
+    else if (w & ~CANCEL_WATCH) ray_cancel_reset();   /* an armed deadline or a watched client alone is no cancel */
+}
+
+/* The calling thread's request is journaled: its frame is in the log before
+ * it runs and replay runs it to its end, so stopping it live would leave a
+ * state recovery does not rebuild (as --query-time and --query-mem spare
+ * it).  Its client is no longer watched; the request's end gives the outer
+ * request's watch back. */
+void ray_cancel_peer_unwatch(void) {
+    atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PEER, memory_order_release);
+}
+
+/* The client of the calling thread's sync request has hung up, the socket
+ * looked at now (at most once every PEER_POLL_NS), and the request cancel
+ * is raised: for a wait no checkpoint bounds, as a sync send's for its
+ * reply. */
+bool ray_cancel_peer_gone(void) {
+    unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
+    return (w & CANCEL_PEER) && peer_gone_due(w, false);
 }
 
 /* ── --query-time (#2505) ── */
@@ -512,7 +620,7 @@ void ray_cancel_state_reset_for_test(void) {
     atomic_store_explicit(&g_cancel_dispatcher, NULL, memory_order_release);
     atomic_store_explicit(&g_cancel_waiters, 0, memory_order_release);
     atomic_store_explicit(&g_qt_thread, NULL, memory_order_release);
-    atomic_fetch_and_explicit(&g_eval_interrupted, ~(CANCEL_REQUEST | CANCEL_DEADLINE),
+    atomic_fetch_and_explicit(&g_eval_interrupted, ~(CANCEL_REQUEST | CANCEL_DEADLINE | CANCEL_PEER),
                               memory_order_acq_rel);
 }
 
@@ -2447,7 +2555,7 @@ static ray_t* minmax_temporal_mix(bool is_min, ray_t* a, ray_t* b) {
     int8_t t = 0;
     bool one = true;
     for (int64_t i = 0; i < n; i++) {
-        if ((i & 0xFFFF) == 0xFFFF && EVAL_INTERRUPTED()) {
+        if ((i & 0xFFFF) == 0xFFFF && EVAL_INTERRUPTED_SPARSE()) {
             ray_release(list);
             return ray_error("cancel", "interrupted");
         }
@@ -4096,7 +4204,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         store_typed_elem(vec, 0, e0);
 
         for (int64_t i = 1; i < len; i++) {
-            if ((i & 0xFFFF) == 0 && EVAL_INTERRUPTED()) { ray_release(vec); ray_release(e0); return ray_error("cancel", "interrupted"); }
+            if ((i & 0xFFFF) == 0 && EVAL_INTERRUPTED_SPARSE()) { ray_release(vec); ray_release(e0); return ray_error("cancel", "interrupted"); }
             int la = 0, ra = 0;
             ray_t* a = left_coll  ? collection_elem(left, i, &la)  : left;
             ray_t* b = right_coll ? collection_elem(right, i, &ra) : right;
@@ -4162,7 +4270,7 @@ boxed_cells:;
     out[0] = e0;  /* first element already computed */
 
     for (int64_t i = 1; i < len; i++) {
-        if ((i & 0xFFFF) == 0 && EVAL_INTERRUPTED()) {
+        if ((i & 0xFFFF) == 0 && EVAL_INTERRUPTED_SPARSE()) {
             result->len = i;                 /* the filled prefix only */
             ray_release(result);
             return ray_error("cancel", "interrupted");
@@ -5778,6 +5886,7 @@ ray_t* ray_do_fn(ray_t** args, int64_t n) {
 ray_t* ray_while_fn(ray_t** args, int64_t n) {
     if (n < 1) return ray_error("domain", "while: expected at least 1 arg (cond), got %lld", (long long)n);
     for (;;) {
+        if (EVAL_INTERRUPTED_TICK()) return ray_error("cancel", "interrupted");
         ray_t* cond = ray_eval(args[0]);
         if (RAY_IS_ERR(cond)) return cond;
         /* Materialize lazy handles before testing truthiness — the
@@ -5901,6 +6010,7 @@ ray_t* ray_times_fn(ray_t** args, int64_t n) {
     ray_release(cnt);
     if (bad) return err;
     for (int64_t r = 0; r < reps; r++) {
+        if (EVAL_INTERRUPTED_TICK()) return ray_error("cancel", "interrupted");
         if (name >= 0) {
             ray_t* idx = make_i64(r);
             if (RAY_IS_ERR(idx)) return idx;
@@ -6844,7 +6954,10 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
         return result;
     }
 
-    /* Fallback: tree-walking interpreter */
+    /* Fallback: tree-walking interpreter.  A call's checkpoint, as a
+     * compiled call has: a lambda made in a query never compiles, and its
+     * recursion meets no other that sees a watched client. */
+    if (EVAL_INTERRUPTED_TICK()) return ray_error("cancel", "interrupted");
     ray_t* params_list = LAMBDA_PARAMS(lambda);
     ray_t* body = LAMBDA_BODY(lambda);
 
@@ -7785,7 +7898,7 @@ op_jmp: {
     int16_t offset = (int16_t)((code[ip] << 8) | code[ip + 1]);
     ip += 2;
     ip += offset;
-    if (offset < 0 && EVAL_INTERRUPTED()) goto vm_error_cancel;
+    if (offset < 0 && EVAL_INTERRUPTED_TICK()) goto vm_error_cancel;
     DISPATCH();
 }
 
@@ -8221,7 +8334,7 @@ op_callf_n: {
                 ray_release(fn_args[i]);  /* excess args */
 
             /* Check for Ctrl-C interrupt on each compiled call */
-            if (EVAL_INTERRUPTED()) goto vm_error_cancel;
+            if (EVAL_INTERRUPTED_TICK()) goto vm_error_cancel;
 
             /* Switch to callee bytecode */
             code = (uint8_t *)ray_data(LAMBDA_BC(fn_obj));
@@ -8425,6 +8538,13 @@ op_calls: {
         vm.rows[vm.sp] = 0;
         vm.ps[vm.sp++] = NULL;
     }
+
+    /* A cancel's checkpoint: a self-recursive body may make no other (no
+     * loop, no call but to itself).  Taken at every 8th level of depth
+     * only, which a recursion that runs long passes over and over: this
+     * call is the VM's leanest, and a check at each one cost a
+     * self-recursive fib about 1%. */
+    if (RAY_UNLIKELY((vm.rp & 7) == 0) && EVAL_INTERRUPTED_TICK()) goto vm_error_cancel;
 
     ip = 0;
     DISPATCH();

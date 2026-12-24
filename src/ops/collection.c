@@ -1914,6 +1914,7 @@ static void pmap_task(void* raw, uint32_t wid, int64_t t0, int64_t t1) {
         __VM = own;
     }
     int64_t done = 0, win_ns = 0, win_calls = 0;
+    uint32_t tick = 0;   /* the poll's counter: this task's first element polls */
     /* the trace and error state a failed call leaves are put back to these */
     int64_t n0 = __VM->trace ? __VM->trace->len : 0;
     ray_error_state_t st0;
@@ -1926,7 +1927,7 @@ static void pmap_task(void* raw, uint32_t wid, int64_t t0, int64_t t1) {
         int64_t hi = lo + c->chunk < c->len ? lo + c->chunk : c->len;
         bool stop = false;
         for (int64_t i = lo; i < hi; i++) {
-            if (i > atomic_load_explicit(&c->stop, memory_order_relaxed) || ray_interrupted()) {
+            if (i > atomic_load_explicit(&c->stop, memory_order_relaxed) || ray_interrupted_item(&tick)) {
                 stop = true;
                 break;
             }

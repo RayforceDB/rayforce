@@ -100,10 +100,10 @@ bool     ray_interrupt_pending(void);
 /* The IPC request cancel (src/lang/eval.c, #1623): a client's cancel byte
  * for the request a server evaluates is honoured only on the thread
  * evaluating it, never consumed or cleared by a client thread. */
-typedef struct { const void* thread; bool cancelled; } ray_cancel_save_t;
+typedef struct { const void* thread; bool cancelled, peer; } ray_cancel_save_t;
 void     ray_cancel_request(void);            /* async-signal-safe */
 bool     ray_request_cancelled(void);         /* for the calling thread */
-void     ray_cancel_request_begin(ray_cancel_save_t* save);
+void     ray_cancel_request_begin(ray_cancel_save_t* save, bool watch_peer);
 void     ray_cancel_request_end(const ray_cancel_save_t* save);
 void     ray_cancel_waiter(int delta);        /* a sync send waits (+1) or is done (-1) */
 void     ray_cancel_dispatch(bool open);      /* the calling thread's pool dispatch */
@@ -126,6 +126,29 @@ typedef struct {
 void     ray_query_time_begin(ray_query_time_save_t* save, bool limited);
 ray_t*   ray_query_time_end(const ray_query_time_save_t* save, ray_t* result);
 bool     ray_query_time_expired(void);
+/* The client of a sync request (watched from its checkpoints, see
+ * ray_cancel_request_begin): unwatch stops watching it for a journaled
+ * request; gone looks at it now and raises the request cancel when it has
+ * hung up, for a wait no checkpoint bounds. */
+void     ray_cancel_peer_unwatch(void);
+bool     ray_cancel_peer_gone(void);
+/* The poll of a loop over cheap units of work (a graph node popped, an
+ * edge followed, a pmap element, a leapfrog match): `tick` is the loop's
+ * own counter, 0 before its first unit.  The first unit and every
+ * RAY_ITEM_POLL-th after it ask ray_interrupted(); the others cost an
+ * increment.  ray_interrupted() reads the clock while a deadline is armed
+ * or a sync request's client is watched (every sync request), so a poll
+ * per unit would read it per unit.  A cancel, a passed deadline or a
+ * client gone is seen within RAY_ITEM_POLL units: a unit that holds a loop
+ * of its own (a node's edges) counts that loop's steps on the same tick. */
+#define RAY_ITEM_POLL 64u
+static inline bool ray_interrupted_item(uint32_t* tick) {
+    return (*tick)++ % RAY_ITEM_POLL == 0 && ray_interrupted();
+}
+#ifdef DEBUG
+/* Test seam: the clock reads made so far to look at watched clients. */
+uint64_t ray_test_peer_clock_reads(void);
+#endif
 /* The calling thread is one of the pool's workers (src/core/pool.c). */
 bool     ray_pool_on_worker(void);
 /* Pool windows that woke a worker while counting was armed (a counter),
