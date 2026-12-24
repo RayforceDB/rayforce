@@ -767,6 +767,8 @@ static const ray_sig_entry_t own_sigs[] = {
      "The query-statistics ring's counters: `next` seq, rows `dropped` by the wrap, `capacity`"},
     {".sys.querylog.timing", "(.sys.querylog.timing [<from: i64, a seq>])",
      "Receive timing of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `arrived` (timestamp) and `queued-ms` (wait before the server took the request up), null where not known (see `.ipc.rxtime`)"},
+    {".sys.querylog.refusals", "(.sys.querylog.refusals [<from: i64, a seq>])",
+     "Refusals of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `refused`, the `access` errors the request made while restricted (`-U`), counted whether or not a `try` caught them, 0 for none"},
     {".graph.build", "(.graph.build <edges: table> <src: sym> <dst: sym> [<weight: sym>])",
      "Build a graph handle from an edge table"},
     {".graph.pagerank", "(.graph.pagerank <graph: graph handle> [<iterations: int>] [<damping: f64>])",

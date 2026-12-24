@@ -1004,9 +1004,12 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
              * would never see the hook misbehaving. */
             if (result && RAY_IS_ERR(result) &&
                 hdr->msgtype == RAY_IPC_MSG_ASYNC) {
-                fprintf(stderr, "ipc: .ipc.on.async hook raised an error\n");
                 dropped_code = ray_err_code(result);
                 if (!dropped_code) dropped_code = "error";
+                /* The code and connection, as the open/close hooks' line
+                 * names its handle; not the request text (#1962). */
+                fprintf(stderr, "ipc: .ipc.on.async hook raised an error (handle=%lld, code=%s)\n",
+                        (long long)ipc_ctx_handle(), dropped_code);
                 ray_error_free(result);   /* an error object is not reference counted */
                 result = NULL;
             }

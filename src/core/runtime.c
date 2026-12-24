@@ -158,11 +158,20 @@ ray_err_t ray_err_from_obj(ray_t* err) {
 
 /* ===== Error API ===== */
 
+/* A refusal: an `access` error made while the thread runs a restricted
+ * request.  Counted on the VM for the request's query-log row and
+ * ray_eval_refused (#1962), whether or not a `try` catches it later. */
+static inline void ray_count_refusal(const char* code) {
+    if (code && __VM && __VM->restricted && strcmp(code, "access") == 0)
+        __VM->refused++;
+}
+
 /* Make the error object: `code` (at most 7 bytes) in sdata and, when
  * msg_len > 0, a copy of ray_last_err_msg in its own block.  A block too big
  * for the heap falls back to an error without a message, and that one to
  * the static sentinel. */
 static ray_t* error_obj(const char* code, size_t msg_len) {
+    ray_count_refusal(code);   /* also when only the sentinel can be had */
     ray_t* err = msg_len ? ray_alloc((int64_t)msg_len + 1) : NULL;
     if (err) {
         memcpy(err->data, ray_last_err_msg, msg_len);

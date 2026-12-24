@@ -1409,6 +1409,16 @@ void* ray_runtime_get_poll(void);
  * value with ray_release, free an error with ray_error_free. */
 ray_t* ray_eval_str(const char* source);
 
+/* The refusals of the IPC request being served on this thread (#1962): the
+ * `access` errors made while it ran restricted (-U), counted when each is
+ * made, so one a `try` caught counts as one that escaped.  Zeroed as each
+ * request begins and written to its query-log row (.sys.querylog.refusals);
+ * a hook that evaluates the request itself reads it inside the hook, after
+ * its evaluation: leaving the request restores the enclosing count (0 at top
+ * level), so a read after the request ends no longer sees this one's.
+ * 0 outside a request, and on a thread with no runtime. */
+int64_t ray_eval_refused(void);
+
 /* The special forms behind Rayfall's select, update, insert, upsert and
  * delete, for a live runtime: args are the call's n unevaluated forms (for
  * select, a query dict such as `(quote {s: (sum x) from: t})` evaluates to),

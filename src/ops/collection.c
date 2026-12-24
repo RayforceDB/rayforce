@@ -1813,6 +1813,7 @@ typedef struct {
     ray_t*            err;
     ray_t*            frames;  /* a list of frames, NULL: none */
     ray_error_state_t st;
+    int64_t           refused; /* the task VM's refusals (#1962), summed by the caller when restricted */
 } pmap_fail_t;
 
 typedef struct {
@@ -1958,6 +1959,7 @@ static void pmap_task(void* raw, uint32_t wid, int64_t t0, int64_t t1) {
     }
     atomic_fetch_add_explicit(&g_pmap_par_elems, done, memory_order_relaxed);
     if (own) {
+        c->fail[t0].refused = own->refused;   /* this task's slot: no other writes it */
         if (own->raise_val) ray_release(own->raise_val);
         if (own->return_val) ray_release(own->return_val);
         if (own->trace) ray_release(own->trace);
@@ -2075,6 +2077,9 @@ static __attribute__((noinline)) ray_t* pmap_run(ray_t** args, int64_t n) {
                            .cheap_ns = low / 8 < PMAP_MIN_CALL_NS ? low / 8 : PMAP_MIN_CALL_NS,
                            .next = i, .stop = INT64_MAX };
         ray_pool_dispatch_n(pool, pmap_task, &ctx, workers);
+        /* the task VMs' refusals (#1962), counted only when restricted */
+        if (ctx.restricted)
+            for (uint32_t w = 0; w < workers; w++) __VM->refused += fail[w].refused;
         ray_pool_windows_arm(true);   /* balanced by the disarm below */
         break;
     }

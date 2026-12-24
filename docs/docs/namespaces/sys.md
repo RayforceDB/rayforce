@@ -3,7 +3,7 @@
 Process-level introspection (build, memory, host info) and command-style operations (shell-out, profiler toggle, IPC listener bind, env dump, GC trigger). The dotted `.sys.<name>` builtins are the typed entry points; `.sys.cmd` parses a colon-style command string and dispatches to the same handlers — used by the REPL's `:listen 5000` style commands.
 
 !!! note "Restricted under `-U`"
-    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.listeners`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change or read the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.querylog.timing`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
+    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.listeners`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change or read the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.querylog.timing`, `.sys.querylog.refusals`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
 
 ## Reference
 
@@ -20,6 +20,7 @@ Process-level introspection (build, memory, host info) and command-style operati
 | [`.sys.querylog`](#sys-querylog) | variadic (0–1) | — | Ambient per-query statistics ring as a table (opt-in via `-Q` / `.sys.querylog.enable`); a `seq` column numbers every logged query from 1, and `(.sys.querylog n)` answers only the rows with `seq >= n` |
 | [`.sys.querylog.stats`](#sys-querylog-stats) | nullary | — | The query-statistics ring's counters: `next` seq, rows `dropped` by the wrap, `capacity` |
 | [`.sys.querylog.timing`](#sys-querylog-timing) | variadic (0–1) | — | Receive timing of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `arrived` (timestamp) and `queued-ms` (wait before the server took the request up), null where not known (see `.ipc.rxtime`) |
+| [`.sys.querylog.refusals`](#sys-querylog-refusals) | variadic (0–1) | — | Refusals of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `refused`, the `access` errors the request made while restricted (`-U`), counted whether or not a `try` caught them, 0 for none |
 | [`.sys.querylog.enable`](#sys-querylog-enable) | variadic | restricted | Toggle query-statistics logging; returns new state |
 | [`.sys.join.par.min`](#sys-join-par-min) | variadic (0–1) | restricted | Read or set the probe-side rows from which a hash join's probe goes parallel; returns the value in effect |
 | [`.sys.gc`](#sys-gc) | variadic (0–1) | — | Trigger GC / heap flush, returns `0`; mode `1` also releases free pages now, best effort |
@@ -385,7 +386,9 @@ and the difference is the number of rows lost.
 
 A row's `status` is the outcome of the request: the code of the error it
 ended in, or `ok` when it ended in a value. It is not a history of the errors
-raised while the request ran, and the ring has no column that counts them.
+raised while the request ran. The refusals among them, caught or not, are
+counted in a view of their own, `.sys.querylog.refusals` (see
+[Refusals a request made](#sys-querylog-refusals-status) below).
 
 - **An error caught by `try` is not recorded.** If `try` inside the request
   catches an error and the request then returns a value, the row is `ok`.
@@ -397,8 +400,9 @@ raised while the request ran, and the ring has no column that counts them.
   `access` or `type`.
 - **An `.ipc.on.async` hook that raises an error.** The server drops the error
   (an async request has no reply) and prints
-  `ipc: .ipc.on.async hook raised an error` to stderr, without the request
-  text or the code. The row still gets that error's code, as if the request
+  `ipc: .ipc.on.async hook raised an error (handle=3, code=access)` to
+  stderr, naming the connection and the error's code but not the request
+  text. The row still gets that error's code, as if the request
   had run with no hook, and `result-rows` is 0. A hook that catches the error
   itself, or returns a value, gives an `ok` row.
 - **An `.ipc.on.sync` hook that raises an error** sends it to the client as
@@ -420,6 +424,55 @@ nowhere.
 (.ipc.send h "(+ 2 2)")     ;; => 4
 (at (.ipc.send h (format "(.sys.querylog %)" s0)) 'status)
 ;; => [access ok type access ok]
+```
+
+### Refusals a request made { #sys-querylog-refusals-status }
+
+`status` cannot tell a request that never touched a restricted form from one
+whose refusal a `try` caught: both end `ok`. `.sys.querylog.refusals` keeps,
+for each row, `refused`: how many `access` errors the request made while it
+ran restricted (`-U`), counted when each was made, so a refusal a `try`
+caught counts as one that escaped. A row with `status` `ok` and `refused`
+above 0 is a request that was refused something and carried on. It counts
+for sync and async requests alike, with or without an `.ipc.on.sync` or
+`.ipc.on.async` hook, and starts from 0 for each request: what an earlier
+request on the same connection was refused is not in it, nor is what the
+request it is nested in was refused (a request a peer pushes back during a
+sync `.ipc.send`, a trusted lambda's included, has its own row and count,
+and the outer request's count goes on once the send returns). A request stopped
+part way (`limit` at `--query-time`, `cancel` when `.ipc.hangup` finds its
+client gone) keeps the refusals it made before the stop. On an unrestricted
+connection nothing is a refusal, and `refused` is 0 even for a row whose
+`status` is `access` (an `access` error relayed from another server, for
+one). Only the count is kept, not the refused form or the error's message.
+In a parallel `pmap`, refusals made by elements the workers had already
+started when another element failed are counted too, though a sequential
+`map` would have stopped before them.
+An embedder's hook that evaluates the request itself reads the same count
+with `ray_eval_refused()` (`rayforce.h`) after its evaluation.
+
+What the count costs: nothing per row of a result, and with logging off the
+query log's path is still one branch, since the count is read only for a row
+that is written. A refusal is counted where the error is made, so making
+an error adds a test of the restricted flag (and a compare of its code
+while restricted). Without `-U`, starting and ending a request add three
+flag tests and a test that the count is 0 between them, and leave the count alone. On a `-U` connection,
+each request saves, zeroes and restores one 8-byte count. A parallel `pmap`
+task stores its count in its own slot and the caller sums the slots once
+they end, only when restricted; no atomic operation is added. The count takes 8 bytes of
+each ring row that `status` never used (an error's code is at most 7
+bytes), so the ring is no larger than without it.
+
+```lisp
+;; server: rayforce -p 5000 -U pw -Q 1
+(set h (.ipc.open "127.0.0.1:5000:u:pw"))
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+(.ipc.send h "(try (set x 1) 0)")   ;; => 0
+(.ipc.send h "(+ 2 2)")             ;; => 4
+(.ipc.send h "(set x 1)")           ;; error: access
+(set QR (.ipc.send h (format "(list (.sys.querylog %) (.sys.querylog.refusals %))" s0 s0)))
+(at (at QR 0) 'status)    ;; => [ok ok access]
+(at (at QR 1) 'refused)   ;; => [1 0 1]
 ```
 
 ## `.sys.querylog.stats` { #sys-querylog-stats }
@@ -455,6 +508,36 @@ stamp (see `.ipc.rxtime`). `.sys.querylog` keeps its columns; join the two on
 (.ipc.rxtime 1)
 (select {seq: seq queued-ms: queued-ms from: (.sys.querylog.timing) where: (> queued-ms 10.0)})
 ```
+
+## `.sys.querylog.refusals` { #sys-querylog-refusals }
+
+Signature: `(.sys.querylog.refusals)` or `(.sys.querylog.refusals n)`. The
+refusals of the rows `(.sys.querylog n)` answers, in the same order, as a
+table keyed by `seq`, a row with none included:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `seq` | i64 | The row's `seq` in `.sys.querylog`. |
+| `refused` | i64 | The `access` errors the request made while it ran restricted (`-U`), caught by a `try` or not; 0 for none. |
+
+`n` is read as by `.sys.querylog`: past the next `seq` the table is empty
+with the same columns, a negative `n` is a `domain` error and anything but
+an `i64` a `type` error. `.sys.querylog` keeps its columns; join the two on
+`seq` to read them together. See [Refusals a request made](#sys-querylog-refusals-status)
+for what is counted. Unrestricted, like `.sys.querylog`.
+
+```lisp
+;; the requests that were refused something and still ended ok
+(do (let S (at (select {seq: seq from: (.sys.querylog.refusals) where: (> refused 0)}) 'seq))
+    (select {seq: seq query: query from: (.sys.querylog) where: (and (== status 'ok) (in seq S))}))
+```
+
+Match the two views on `seq`, not by row position. Each read takes the ring
+as it is at that moment, so rows logged in between (a separate request's own
+row, another thread's) shift the window: two reads can hold different rows
+even when their lengths match. The filter above returns only the rows whose
+`seq` is in both reads, so it can miss a row that rolled out in between but
+never pairs a count with another request's row.
 
 ## `.sys.querylog.enable` { #sys-querylog-enable }
 
