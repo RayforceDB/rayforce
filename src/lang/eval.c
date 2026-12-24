@@ -704,22 +704,40 @@ bool ray_raise_render(char* buf, size_t cap) {
 void ray_eval_set_restricted(bool on) { if (__VM) __VM->restricted = on; }
 bool ray_eval_get_restricted(void)    { return __VM && __VM->restricted; }
 
+/* The refusals of the request being served (#1962), see rayforce.h. */
+int64_t ray_eval_refused(void) { return __VM ? __VM->refused : 0; }
+
 /* A request is evaluated in the restriction of the connection it came on.
  * It may arrive while server code is inside a frame (a request a peer
  * pushes back during a sync send), so the frames already open are recorded
  * as not the request's own: env.c refuses a restricted binding into them
- * as it does into the global frame.  Restores both on leave. */
+ * as it does into the global frame.  Its refusals (#1962) are counted
+ * from 0, apart from those of the request it may be nested in, and none
+ * of an earlier request carries over.  Restores all three on leave.
+ *
+ * A refusal is counted only while restricted (runtime.c), so where neither
+ * the request nor what it is nested in is restricted the count is already
+ * 0 (it is at top level, and in any request entered from a restricted one)
+ * and stays so: nothing is saved, zeroed or restored there, and a server
+ * with no -U never touches the count. */
 void ray_eval_restrict_enter(bool on, ray_restrict_save_t* s) {
     s->restricted = __VM && __VM->restricted;
     s->base = __VM ? __VM->restricted_base : 0;
+    s->counted = false;
     if (!__VM) return;
     __VM->restricted = on;
     __VM->restricted_base = __VM->scope_depth;
+    if (on || s->restricted) {
+        s->counted = true;
+        s->refused = __VM->refused;
+        __VM->refused = 0;
+    }
 }
 void ray_eval_restrict_leave(const ray_restrict_save_t* s) {
     if (!__VM) return;
     __VM->restricted = s->restricted;
     __VM->restricted_base = s->base;
+    if (s->counted) __VM->refused = s->refused;
 }
 
 /* The lift log of the request in progress on this thread (see eval.h),
@@ -9797,6 +9815,7 @@ static void ray_register_builtins(void) {
     register_vary(".sys.querylog",        RAY_FN_NONE,       ray_qlog_fn);
     register_vary(".sys.querylog.stats",  RAY_FN_NONE,       ray_qlog_stats_fn);
     register_vary(".sys.querylog.timing", RAY_FN_NONE,       ray_qlog_timing_fn);
+    register_vary(".sys.querylog.refusals", RAY_FN_NONE,     ray_qlog_refusals_fn);
     register_vary(".sys.querylog.enable", RAY_FN_RESTRICTED, ray_qlog_enable_fn);
     register_vary(".sys.join.par.min",    RAY_FN_RESTRICTED, ray_join_par_min_fn);
     register_vary(".sys.profile",         RAY_FN_NONE,       ray_callprof_fn);

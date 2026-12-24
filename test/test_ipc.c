@@ -89,6 +89,8 @@
 #include "lang/parse.h"
 #include "lang/eval.h"
 #include "ops/ops.h"
+#include "mem/heap.h"
+#include "table/sym.h"
 
 /* `.ipc.post` C wrapper — declared in src/lang/internal.h; forward-
  * declare just the one symbol the guard tests call instead of pulling
@@ -10684,8 +10686,255 @@ static test_result_t test_ipc_qlog_reuse_after_failure(void) {
     PASS();
 }
 
+/* #1962: a reused slot has its own refusal count, never the old row's, and
+ * the refusals view answers the rows of the log in its order, by seq. */
+static void qrf_log(int64_t refused) {
+    ray_qlog_ctx_t qc;
+    ray_qlog_begin(&qc);
+    int64_t was = __VM->refused;   /* ray_qlog_end reads the thread's count */
+    __VM->refused = refused;
+    ray_qlog_end(&qc, "q", 1, RAY_NULL_OBJ, NULL);
+    __VM->refused = was;
+}
+
+static test_result_t test_ipc_qlog_refusals_ring_wrap(void) {
+    ray_qlog_reset();
+    ray_qlog_set_enabled(true);
+    qrf_log(3);                                                   /* seq 1 */
+    qrf_log(2);                                                   /* seq 2 */
+    for (uint32_t i = 0; i < RAY_QLOG_CAP - 1; i++) qrf_log(0);  /* seq 3 .. CAP+1 */
+    qrf_log(0);                                     /* seq CAP+2, in seq 2's slot */
+    ray_t* r = ray_qlog_refusals_table(1);
+    ray_t* l = ray_qlog_table(1);
+    ray_t* tail = ray_qlog_refusals_table((int64_t)RAY_QLOG_CAP + 2);
+    bool ok = r && !RAY_IS_ERR(r) && l && !RAY_IS_ERR(l) && tail && !RAY_IS_ERR(tail) &&
+              ray_table_ncols(r) == 2 && ray_table_nrows(r) == (int64_t)RAY_QLOG_CAP &&
+              ray_table_nrows(l) == ray_table_nrows(r) && ray_table_nrows(tail) == 1;
+    bool same_seq = ok;
+    int64_t total = -1, last = -1;
+    if (ok) {
+        int64_t* rs = (int64_t*)ray_data(ray_table_get_col_idx(r, 0));
+        int64_t* ls = (int64_t*)ray_data(ray_table_get_col_idx(l, 0));
+        int64_t* rf = (int64_t*)ray_data(ray_table_get_col_idx(r, 1));
+        total = 0;
+        for (int64_t i = 0; i < ray_table_nrows(r); i++) {
+            if (rs[i] != ls[i]) same_seq = false;
+            total += rf[i];
+        }
+        last = ((int64_t*)ray_data(ray_table_get_col_idx(tail, 1)))[0];
+    }
+    if (r && !RAY_IS_ERR(r)) ray_release(r); else drop(r);
+    if (l && !RAY_IS_ERR(l)) ray_release(l); else drop(l);
+    if (tail && !RAY_IS_ERR(tail)) ray_release(tail); else drop(tail);
+    ray_qlog_reset();
+    TEST_ASSERT(ok, "both views answer the kept rows");
+    TEST_ASSERT(same_seq, "the refusals view and the query log agree on seq");
+    TEST_ASSERT_EQ_I(total, 0);   /* seq 1 and 2 are gone, seq 2's slot was reused */
+    TEST_ASSERT_EQ_I(last, 0);
+    PASS();
+}
+
+/* #1962: ray_eval_refused, read by a hook that evaluates the request itself
+ * (as an embedder's guard does): after its evaluation it is the request's
+ * refusals, caught ones included, zeroed as each request begins; the row
+ * the server logs for the request has the same count and status ok.  What
+ * the guard sees on the server thread comes back in its reply, [before
+ * after]; the count on the server's VM outside any request, read by its
+ * `.ipc.on.close` hook after a refused request, is read here only after
+ * the server thread is joined. */
+static int64_t qrf_closed = -1;   /* written on the server thread, read after the join */
+static ray_t* qrf_guard(ray_t* p) {
+    if (!p || p->type != -RAY_STR) return ray_error("type", "qrf_guard: a string");
+    size_t n = ray_str_len(p);
+    char* src = (char*)malloc(n + 1);
+    if (!src) return ray_error("oom", NULL);
+    memcpy(src, ray_str_ptr(p), n);
+    src[n] = '\0';
+    int64_t before = ray_eval_refused();
+    ray_t* r = ray_eval_str(src);
+    free(src);
+    int64_t after = ray_eval_refused();
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_t* v = ray_vec_new(RAY_I64, 2);
+    if (!v || RAY_IS_ERR(v)) return v;
+    ((int64_t*)ray_data(v))[0] = before;
+    ((int64_t*)ray_data(v))[1] = after;
+    v->len = 2;
+    return v;
+}
+static ray_t* qrf_on_close(ray_t* h) {
+    (void)h;
+    __atomic_store_n(&qrf_closed, ray_eval_refused(), __ATOMIC_RELEASE);
+    return ray_i64(0);
+}
+
+/* the guard's [before after] for request q, -1 each when not answered */
+static void qrf_ask(int64_t h, const char* q, int64_t* before, int64_t* after) {
+    ray_t* s = ray_str(q, strlen(q));
+    ray_t* r = ray_ipc_send_timeout(h, s, 2000);
+    ray_release(s);
+    bool ok = r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 2;
+    *before = ok ? ((int64_t*)ray_data(r))[0] : -1;
+    *after  = ok ? ((int64_t*)ray_data(r))[1] : -1;
+    drop(r);
+}
+
+static test_result_t test_ipc_qlog_refused_accessor(void) {
+    ray_t* g = ray_fn_unary("qrf_guard", 0, qrf_guard);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(g));
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("qrf_guard", 9), g), RAY_OK);
+    ray_release(g);
+    ray_t* c = ray_fn_unary("qrf_on_close", 0, qrf_on_close);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(c));
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("qrf_on_close", 12), c), RAY_OK);
+    ray_release(c);
+    drop(ray_eval_str("(set .ipc.on.sync (fn [p] (qrf_guard p)))"));
+    drop(ray_eval_str("(set .ipc.on.close (fn [h] (qrf_on_close h)))"));
+    ray_qlog_reset();
+    ray_qlog_set_enabled(true);
+    qrf_closed = -1;
+
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START_OPTS(srv, "pw", true);
+    int64_t h = ray_ipc_connect("127.0.0.1", srv.port, "u", "pw", 2000);
+    int64_t b[4] = { -1, -1, -1, -1 }, a[4] = { -1, -1, -1, -1 };
+    if (h >= 0) {
+        qrf_ask(h, "(try (set x 1) 0)", &b[0], &a[0]);
+        qrf_ask(h, "(+ 2 2)", &b[1], &a[1]);
+        qrf_ask(h, "(+ (try (set x 1) 1) (try (set y 2) 2))", &b[2], &a[2]);
+        qrf_ask(h, "(set x 1)", &b[3], &a[3]);   /* uncaught: the guard still answers */
+        ray_ipc_close(h);
+        /* the close hook runs on the server thread once it reads the
+         * hangup: wait up to 2 s for it, so the server is not stopped
+         * first (its teardown would run the hook on this thread) */
+        for (int i = 0; i < 200 && __atomic_load_n(&qrf_closed, __ATOMIC_ACQUIRE) < 0; i++)
+            ray_test_sleep_ms(10);
+    }
+    ray_test_server_stop(&srv);   /* joins the server thread */
+    int64_t closed = qrf_closed;   /* the join orders the hook's write before this */
+
+    ray_t* r = ray_qlog_refusals_table(1);
+    ray_t* l = ray_qlog_table(1);
+    bool rows = r && !RAY_IS_ERR(r) && ray_table_nrows(r) == 4 &&
+                l && !RAY_IS_ERR(l) && ray_table_nrows(l) == 4;
+    int64_t rf[4] = { -1, -1, -1, -1 };
+    bool all_ok = rows;
+    if (rows) {
+        int64_t* cn = (int64_t*)ray_data(ray_table_get_col_idx(r, 1));
+        int64_t* st = (int64_t*)ray_data(ray_table_get_col_idx(l, 7));
+        for (int i = 0; i < 4; i++) {
+            rf[i] = cn[i];
+            ray_t* sy = ray_sym_str(st[i]);
+            if (!sy || ray_str_len(sy) != 2 || memcmp(ray_str_ptr(sy), "ok", 2) != 0) all_ok = false;
+        }
+    }
+    if (r && !RAY_IS_ERR(r)) ray_release(r); else drop(r);
+    if (l && !RAY_IS_ERR(l)) ray_release(l); else drop(l);
+    ray_qlog_reset();
+    drop(ray_eval_str("(set .ipc.on.sync null)"));
+    drop(ray_eval_str("(set .ipc.on.close null)"));
+
+    TEST_ASSERT(h >= 0, "connected to the restricted server");
+    for (int i = 0; i < 4; i++) TEST_ASSERT_EQ_I(b[i], 0);   /* zeroed as each request begins */
+    TEST_ASSERT_EQ_I(a[0], 1);
+    TEST_ASSERT_EQ_I(a[1], 0);
+    TEST_ASSERT_EQ_I(a[2], 2);
+    TEST_ASSERT_EQ_I(a[3], 1);
+    TEST_ASSERT_EQ_I(closed, 0);   /* the server VM's count, restored after the refused request */
+    TEST_ASSERT(rows, "one logged row per request");
+    TEST_ASSERT(all_ok, "the guard answered every request: each row is ok");
+    TEST_ASSERT_EQ_I(rf[0], 1);
+    TEST_ASSERT_EQ_I(rf[1], 0);
+    TEST_ASSERT_EQ_I(rf[2], 2);
+    TEST_ASSERT_EQ_I(rf[3], 1);
+    PASS();
+}
+
+#ifdef DEBUG
+/* #1962: the refusals view under an allocation failure, for every
+ * allocation it makes (each column, the table, the columns added): an
+ * `oom` error or the whole view, and nothing kept either way, the error a
+ * failed column allocation made included. */
+static test_result_t test_ipc_qlog_refusals_alloc_fail(void) {
+    ray_qlog_reset();
+    ray_qlog_set_enabled(true);
+    qrf_log(0);
+    qrf_log(0);
+    int64_t fails = 0, bad_at = 0, kept_at = 0, kept = 0;
+    for (int64_t n = 1; n <= 64; n++) {
+        ray_heap_gc();
+        bool traced = ray_mem_trace_begin();
+        ray_alloc_fail_set_for_test(n, 1);
+        ray_t* t = ray_qlog_refusals_table(1);
+        bool fired = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+        if (t && RAY_IS_ERR(t)) {
+            if (strcmp(ray_err_code(t), "oom") != 0 && !bad_at) bad_at = n;
+            ray_error_free(t);
+            fails++;
+        } else {
+            if ((!t || ray_table_ncols(t) != 2 || ray_table_nrows(t) != 2) && !bad_at) bad_at = n;
+            if (t) ray_release(t);
+        }
+        ray_clear_error_trace();
+        ray_heap_gc();
+        ray_mem_trace_t tr = {0};
+        if (traced) ray_mem_trace_end(&tr);
+        if (tr.net_bytes != 0 && !kept_at) { kept_at = n; kept = tr.net_bytes; }
+        if (!fired) break;
+    }
+    ray_qlog_reset();
+    TEST_ASSERT_EQ_I(bad_at, 0);    /* the allocation whose failure gave no oom, or a short table */
+    TEST_ASSERT_EQ_I(kept_at, 0);   /* the allocation whose failure kept bytes */
+    TEST_ASSERT_EQ_I(kept, 0);
+    TEST_ASSERT(fails >= 2, "both column allocations were failed");
+    PASS();
+}
+
+/* #1962: a column name that cannot be interned (interning frozen, as when
+ * out of memory) fails the view the refusals view is built by, whichever
+ * column it names: an `oom` error, never a table with a column named -1,
+ * and neither column nor anything else kept.  The other name is one the
+ * table holds, so only the frozen one fails. */
+static int64_t qrf_view_name_fail(int bad) {
+    static const char* const fresh[] = { "qlog-1962-unheld-seq", "qlog-1962-unheld-refused" };
+    const char* names[2] = { "seq", "refused" };
+    (void)ray_sym_intern(names[1 - bad], strlen(names[1 - bad]));
+    names[bad] = fresh[bad];
+    ray_heap_gc();
+    bool traced = ray_mem_trace_begin();
+    ray_t* cols[2] = { ray_vec_new(RAY_I64, 1), ray_vec_new(RAY_I64, 1) };
+    for (int i = 0; i < 2; i++)
+        if (cols[i] && !RAY_IS_ERR(cols[i])) { ((int64_t*)ray_data(cols[i]))[0] = i; cols[i]->len = 1; }
+    bool was = ray_sym_freeze(true);
+    ray_t* t = ray_qlog_view(2, cols, names, "test");
+    ray_sym_freeze(was);
+    int64_t got = 0;   /* 0: an oom error; 1: another error; 2: a table */
+    if (t && RAY_IS_ERR(t)) {
+        if (strcmp(ray_err_code(t), "oom") != 0) got = 1;
+        ray_error_free(t);
+    } else {
+        got = 2;
+        if (t) ray_release(t);
+    }
+    ray_clear_error_trace();
+    ray_heap_gc();
+    ray_mem_trace_t tr = {0};
+    if (traced) ray_mem_trace_end(&tr);
+    if (got == 0 && tr.net_bytes != 0) got = 3;          /* 3: bytes kept */
+    if (got == 0 && ray_sym_find(fresh[bad], strlen(fresh[bad])) >= 0) got = 4;   /* 4: interned */
+    return got;
+}
+
+static test_result_t test_ipc_qlog_refusals_name_fail(void) {
+    TEST_ASSERT_EQ_I(qrf_view_name_fail(0), 0);   /* the first column's name */
+    TEST_ASSERT_EQ_I(qrf_view_name_fail(1), 0);   /* the second column's name */
+    PASS();
+}
+#endif
+
 const test_entry_t ipc_entries[] = {
-    { "ipc/turns",                       test_ipc_turns,                          ipc_setup, ipc_teardown },
+    { "ipc/turns",                      test_ipc_turns,                          ipc_setup, ipc_teardown },
     { "ipc/request_ages_free",           test_ipc_request_ages_free,              ipc_setup, ipc_teardown },
     { "ipc/callbacks_close_open",        test_ipc_callbacks_close_open,           ipc_setup, ipc_teardown },
     { "ipc/read_before_close",           test_ipc_read_before_close,              ipc_setup, ipc_teardown },
@@ -10900,6 +11149,12 @@ const test_entry_t ipc_entries[] = {
     { "ipc/rxtime/off_fallback",           test_ipc_rxtime_off_fallback,            ipc_setup, ipc_teardown },
     { "ipc/rxtime/ring_wrap",              test_ipc_rxtime_ring_wrap,               ipc_setup, ipc_teardown },
     { "ipc/qlog/reuse_after_failure",      test_ipc_qlog_reuse_after_failure,       ipc_setup, ipc_teardown },
+    { "ipc/qlog/refusals_ring_wrap",       test_ipc_qlog_refusals_ring_wrap,        ipc_setup, ipc_teardown },
+    { "ipc/qlog/refused_accessor",         test_ipc_qlog_refused_accessor,          ipc_setup, ipc_teardown },
+#ifdef DEBUG
+    { "ipc/qlog/refusals_alloc_fail",      test_ipc_qlog_refusals_alloc_fail,       ipc_setup, ipc_teardown },
+    { "ipc/qlog/refusals_name_fail",       test_ipc_qlog_refusals_name_fail,        ipc_setup, ipc_teardown },
+#endif
 
     { NULL, NULL, NULL, NULL },
 };

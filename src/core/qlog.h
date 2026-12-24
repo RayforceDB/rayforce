@@ -38,7 +38,8 @@
  * fixed static with no per-row allocation. */
 #define RAY_QLOG_CAP        4096u
 #define RAY_QLOG_QUERY_MAX  256u   /* source text, longer is truncated       */
-#define RAY_QLOG_STATUS_MAX 16u    /* "ok" or an error kind ("type", "limit")*/
+#define RAY_QLOG_STATUS_MAX 8u     /* "ok", "error" or an error's code, which
+                                    * is at most 7 bytes (runtime.c)        */
 
 /* One completed query's summary.  POD, fixed size — written by value into the
  * ring, so no ownership or lifetime concerns. */
@@ -56,6 +57,11 @@ typedef struct {
      * queued_ns is from then to the server taking the request up. */
     int64_t  arrived_ns;
     int64_t  queued_ns;
+    /* `access` errors made while the request ran restricted, caught or not
+     * (#1962); written for every row, 0 for none.  It takes the 8 bytes
+     * `status` never used (a code is at most 7), so a row is no larger
+     * than it was without it (qlog.c checks). */
+    int64_t  refused;
     int32_t  workers;      /* qstats distinct workers                       */
     uint16_t query_len;
     uint8_t  status_len;
@@ -108,7 +114,8 @@ static inline void ray_qlog_begin(ray_qlog_ctx_t* c) {
  * is the final, materialized result (an error object sets a non-ok status).
  * `dropped` is the code of an error the caller freed rather than return (an
  * `.ipc.on.async` hook's, #1962), NULL for none; it sets the status as
- * `result` would have. */
+ * `result` would have.  The row's refusal count is read here, after the
+ * check above, from the thread's VM (ray_eval_refused, #1962). */
 void ray_qlog_end(ray_qlog_ctx_t* c, const char* src, size_t src_len,
                   ray_t* result, const char* dropped);
 
@@ -121,6 +128,16 @@ ray_t* ray_qlog_table(int64_t from);
  * one's receive timing (#2810), null where it is not known.  A view of its
  * own, joined to the one above on seq, so that table keeps its columns. */
 ray_t* ray_qlog_timing_table(int64_t from);
+/* The same kept rows with seq >= from, as {seq refused}: the `access`
+ * errors each request made while restricted, caught or not, 0 for none
+ * (#1962).  A view of its own for the same reason as the one above. */
+ray_t* ray_qlog_refusals_table(int64_t from);
+/* A table of n columns named `names`, taking `cols` over whatever they are:
+ * a vector, an error a failed ray_vec_new answered, or NULL.  Any but a
+ * vector, a name that cannot be interned or an allocation that fails gives
+ * an error, with every column released (the first column error is the one
+ * answered); `what` names the view in the errors it makes. */
+ray_t* ray_qlog_view(int n, ray_t** cols, const char* const* names, const char* what);
 ray_t* ray_qlog_stats(void);
 
 #endif /* RAY_QLOG_H */

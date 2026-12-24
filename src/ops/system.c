@@ -1872,6 +1872,19 @@ ray_t* ray_qlog_fn(ray_t** args, int64_t n) {
     return ray_qlog_table(args[0]->i64);
 }
 
+/* (.sys.querylog.refusals [from]) — {seq refused} for the rows
+ * (.sys.querylog from) answers, in its order (#1962): the `access` errors
+ * each request made while restricted, caught or not, 0 for none. */
+ray_t* ray_qlog_refusals_fn(ray_t** args, int64_t n) {
+    if (n == 0) return ray_qlog_refusals_table(1);
+    if (n != 1) return ray_error("domain", ".sys.querylog.refusals takes 0 or 1 arguments");
+    if (args[0]->type != -RAY_I64)
+        return ray_error("type", ".sys.querylog.refusals: from must be i64, got %s", ray_type_name(args[0]->type));
+    if (args[0]->i64 < 0)
+        return ray_error("domain", ".sys.querylog.refusals: from must be >= 0, got %lld", (long long)args[0]->i64);
+    return ray_qlog_refusals_table(args[0]->i64);
+}
+
 /* (.sys.querylog.timing [from]) — {seq arrived queued-ms} for the rows
  * (.sys.querylog from) answers, in its order (#2810): when each request
  * arrived and how long it waited for the server, null where not known. */

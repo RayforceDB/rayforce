@@ -475,7 +475,9 @@ void ray_eval_set_restricted(bool on);
  * names a binding; the value spelling runs (#1878). */
 bool ray_fn_restricted_named(const ray_t* fn);
 bool ray_eval_get_restricted(void);
-typedef struct { bool restricted; int32_t base; } ray_restrict_save_t;
+/* counted: enter saved and zeroed the refusal count (#1962), so leave
+ * restores `refused`; neither side restricted leaves it alone. */
+typedef struct { bool restricted; bool counted; int32_t base; int64_t refused; } ray_restrict_save_t;
 void ray_eval_restrict_enter(bool on, ray_restrict_save_t* s);
 void ray_eval_restrict_leave(const ray_restrict_save_t* s);
 

@@ -2702,6 +2702,61 @@ static test_result_t test_pmap_error_once(void) {
     PASS();
 }
 
+/* #1962: a refusal made on a pool worker, under pmap, counts for the
+ * request as one made on the calling thread does.  An embedder native the
+ * seam takes as pure makes and drops one `access` error per element (a
+ * refusal its caller caught); run restricted, the request's count is the
+ * element count, wherever the elements ran, and none unrestricted.  The
+ * restriction's scope counts from 0 and gives the enclosing count back. */
+#define EMB_REF_N 2000
+static ray_t* g_emb_ref_fn;
+static bool emb_ref_pure(ray_t* fn) { return fn == g_emb_ref_fn || ray_pmap_fn_pure(fn); }
+static ray_t* emb_ref(ray_t* x) {
+    struct timespec t0, t;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    do clock_gettime(CLOCK_MONOTONIC, &t);
+    while ((t.tv_sec - t0.tv_sec) * 1000000000L + (t.tv_nsec - t0.tv_nsec) < 20000);
+    ray_error_free(ray_error("access", "restricted"));
+    return ray_i64(x && x->type == -RAY_I64 ? x->i64 : -1);
+}
+static test_result_t test_pmap_refusals_counted(void) {
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool || pool->n_workers == 0) SKIP("no pool workers");
+    int64_t sym = ray_sym_intern("embref", 6);
+    ray_t* f = ray_fn_unary("embref", RAY_FN_NONE, emb_ref);
+    TEST_ASSERT_TRUE(ray_env_bind(sym, f) == RAY_OK);
+    g_emb_ref_fn = f;
+    ray_release(f);
+    ray_pmap_test_pure(emb_ref_pure);
+    int64_t c = ray_pmap_test_parallel_elems();
+    int64_t saved = ray_eval_refused();
+    __VM->refused = 5;   /* an enclosing request's: apart, and back on leave */
+    ray_restrict_save_t rs;
+    ray_eval_restrict_enter(true, &rs);
+    int64_t entered = ray_eval_refused();
+    ray_t* r = pm_eval("(sum (pmap embref (til 2000)))");
+    int64_t restricted = ray_eval_refused();
+    ray_eval_restrict_leave(&rs);
+    int64_t left = ray_eval_refused();
+    bool ran = ray_pmap_test_parallel_elems() > c;
+    bool sum_ok = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == 1999000;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    __VM->refused = 0;
+    r = pm_eval("(sum (pmap embref (til 2000)))");
+    int64_t unrestricted = ray_eval_refused();
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    __VM->refused = saved;
+    ray_pmap_test_pure(NULL);
+    g_emb_ref_fn = NULL;
+    TEST_ASSERT_TRUE(sum_ok);
+    TEST_ASSERT_TRUE(ran);
+    TEST_ASSERT_EQ_I(entered, 0);
+    TEST_ASSERT_EQ_I(restricted, EMB_REF_N);
+    TEST_ASSERT_EQ_I(left, 5);
+    TEST_ASSERT_EQ_I(unrestricted, 0);
+    PASS();
+}
+
 /* An in-place write into a value its binding alone holds makes its answer
  * (the name) before it writes: with each allocation failing in turn, a
  * write answers oom and leaves the binding as it was, or answers the
@@ -20056,6 +20111,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/pmap_parallel", test_pmap_parallel, lang_setup, lang_teardown },
     { "lang/eval/pmap_embedder_fn", test_pmap_embedder_fn, lang_setup, lang_teardown },
     { "lang/eval/pmap_error_once", test_pmap_error_once, lang_setup, lang_teardown },
+    { "lang/eval/pmap_refusals_counted", test_pmap_refusals_counted, lang_setup, lang_teardown },
     { "lang/eval/inplace_write_fail", test_inplace_write_fail, lang_setup, lang_teardown },
     { "lang/sym/narrow_write_fail", test_sym_narrow_write_fail, lang_setup, lang_teardown },
     { "lang/eval/pmap_proof_identity", test_pmap_proof_identity, lang_setup, lang_teardown },

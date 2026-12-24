@@ -1,0 +1,223 @@
+;; @requires: posix  (servers are started through a POSIX shell via .sys.exec)
+;; #1962: with an `.ipc.on.async` hook that evaluates the request, on a -U
+;; server with several clients connected, each async request's own row keeps
+;; its outcome and its refusals (.sys.querylog.refusals): `ok` when the hook
+;; ran it, `access` when it was refused, `domain` when the hook itself raised
+;; an error for it, and `ok` with a refusal counted when the hook caught the
+;; refusal itself (the final outcome, as for a caught `try` in
+;; querylog_try_status_1962).  The hook answers the valid payloads "(+ 1 1)"
+;; and "(+ 8 8)" with a domain error instead of evaluating them, so their rows
+;; end `domain` only when the hook ran for that connection; without it they
+;; end `ok`.  Every client posts one, so a hook lost for any one connection is
+;; seen.  The error is dropped (an async request has no reply) and its row
+;; keeps the original query text.
+;;
+;; Two registration orders: on server a the hook is in the boot script,
+;; before any client connects; on server b the open hook installs it when the
+;; third connection opens, after h and k are connected, so h's posts are
+;; logged first without the hook, then with it.  Server b also bounds each
+;; request with --query-time: a request stopped there ends `limit` with its
+;; refusals counted, whether the hook or a sync request ran it, and whether
+;; the hook caught the stop or not.  A restricted request cannot defer
+;; (.ipc.defer is a refusal like any other), so no deferral is left behind.
+;; A client that posts and hangs up at once still has its posts run through
+;; the hook and logged, and its close hook runs.  On server c, with
+;; .ipc.hangup on, a sync request its hook runs is cancelled when its client
+;; is killed: its row ends `cancel` and keeps the refusal it caught before.
+;;
+;; A sync request on the same connection is the barrier: the server reads one
+;; connection's frames in order, so its answer means the posts before it were
+;; handled.  Each client's requests finish (up to its barrier) before the next
+;; client sends, so the rows are checked by seq, query text and status in that
+;; order across clients.  The refused mutations did not take effect; every
+;; connection answers again after a refused post, and a new connection opened
+;; after another one closed gets rows of its own, logged the same way.
+;; Fixtures use the rf_test_qlm1962 prefix.
+(.sys.exec "rm -rf rf_test_qlm1962; mkdir -p rf_test_qlm1962") -- 0
+;; The hook evaluates every payload except the two it refuses with a domain
+;; error (`.sys.querylog -1`, as in querylog_sync_hook_1962) and "(set t 5)",
+;; which it evaluates inside its own `try` so that the refusal is caught.
+(set hook "(fn [p] (if (== p \"(+ 1 1)\") (.sys.querylog -1) (if (== p \"(+ 8 8)\") (.sys.querylog -1) (if (== p \"(set t 5)\") (try (eval (parse p)) (fn [e] 0)) (eval (parse p))))))")
+(write "rf_test_qlm1962/boot.rfl" (format "(set .ipc.on.async %)\n" hook))
+;; Server b: no async hook at start; the open hook installs it at the third
+;; open and counts the closes.  Its sync hook evaluates every request except
+;; "dfr", which makes a caught refusal and then asks to defer its reply.
+(write "rf_test_qlm1962/late.rfl" (format "(set opens 0)\n(set closes 0)\n(set HOOK %)\n(set .ipc.on.open (fn [x] (do (set opens (+ opens 1)) (if (== opens 3) (set .ipc.on.async HOOK) 0))))\n(set .ipc.on.close (fn [x] (set closes (+ closes 1))))\n(set .ipc.on.sync (fn [m] (if (== m \"dfr\") (do (try (set z 1) 0) (.ipc.defer 5000) 0) (eval (parse m)))))\n" hook))
+
+;; ── a: the hook is installed before any client connects ─────────────
+(.sys.exec "test/serve.sh --listen rf_test_qlm1962/a -U pw -Q 1 rf_test_qlm1962/boot.rfl") -- 0
+(set addr (concat "127.0.0.1:" (concat (trim (read "rf_test_qlm1962/a/port")) ":u:pw")))
+;; three clients: h and g post, k stays connected and reads the log
+(set h (.ipc.open addr))
+(set g (.ipc.open addr))
+(set k (.ipc.open addr))
+;; the stats query is logged under the seq it answers; the rows after it
+(set s0 (+ 1 (at (.ipc.send k "(.sys.querylog.stats)") 'next)))
+
+;; h: hook-refused, refused, then its own sync barrier
+(.ipc.post h "(+ 1 1)")
+(.ipc.post h "(set y 2)")
+(.ipc.send h "(+ 2 2)") -- 4
+;; g: a sync request, refused, hook-refused and accepted posts, its barrier
+(.ipc.send g "(+ 5 5)") -- 10
+(.ipc.post g "(set w 3)")
+(.ipc.post g "(+ 1 1)")
+(.ipc.post g "(+ 6 6)")
+(.ipc.send g "(+ 7 7)") -- 14
+;; h again after its refusal: the same connection is logged the same way
+(.ipc.post h "(set v 1)")
+(.ipc.send h "(+ 3 3)") -- 6
+
+;; both views read in one request, so they see the same rows
+(set QR (.ipc.send k (format "(list (.sys.querylog %) (.sys.querylog.refusals %))" s0 s0)))
+(set Q (at QR 0))
+(set R (at QR 1))
+(at Q 'seq) -- (+ s0 (til 10))
+(at R 'seq) -- (at Q 'seq)
+(at Q 'query) -- (list "(+ 1 1)" "(set y 2)" "(+ 2 2)" "(+ 5 5)" "(set w 3)" "(+ 1 1)" "(+ 6 6)" "(+ 7 7)" "(set v 1)" "(+ 3 3)")
+;; the hook's domain error for "(+ 1 1)" is its row's status, on h and on g;
+;; "(+ 6 6)", which the hook evaluates, is ok
+(at Q 'status) -- ['domain 'access 'ok 'ok 'access 'domain 'ok 'ok 'access 'ok]
+;; only the refused requests count a refusal; the hook's own error is none
+(at R 'refused) -- [0 1 0 0 1 0 0 0 1 0]
+;; a refused or dropped row counts no result rows
+(at (at Q 'result-rows) 0) -- 0
+(at (at Q 'result-rows) 1) -- 0
+(at (at Q 'result-rows) 4) -- 0
+(at (at Q 'result-rows) 5) -- 0
+(at (at Q 'result-rows) 8) -- 0
+
+;; the refusals were refusals: none of the bindings was made
+(.ipc.send h "(try y (fn [e] 'unset))") -- 'unset
+(.ipc.send g "(try w (fn [e] 'unset))") -- 'unset
+(.ipc.send k "(try v (fn [e] 'unset))") -- 'unset
+
+;; g goes away; a new connection opened after it is logged the same way,
+;; while h and k stay connected
+(.ipc.close g)
+(set g2 (.ipc.open addr))
+(set s1 (+ 1 (at (.ipc.send k "(.sys.querylog.stats)") 'next)))
+(.ipc.post g2 "(set u 4)")
+(.ipc.post g2 "(+ 8 8)")
+(.ipc.send g2 "(+ 9 9)") -- 18
+;; h: the hook catches this refusal itself, so the request ends ok
+(.ipc.post h "(set t 5)")
+(.ipc.post h "(+ 4 4)")
+(.ipc.send h "(+ 1 2)") -- 3
+(set QR (.ipc.send k (format "(list (.sys.querylog %) (.sys.querylog.refusals %))" s1 s1)))
+(set Q (at QR 0))
+(set R (at QR 1))
+(at Q 'seq) -- (+ s1 (til 6))
+(at R 'seq) -- (at Q 'seq)
+(at Q 'query) -- (list "(set u 4)" "(+ 8 8)" "(+ 9 9)" "(set t 5)" "(+ 4 4)" "(+ 1 2)")
+;; after the reconnect the hook still answers for the connection: "(+ 8 8)"
+;; is its domain error, and the valid posts around it are ok; the refusal
+;; the hook caught ends ok, like a caught `try` in a sync request, and is
+;; still counted
+(at Q 'status) -- ['access 'domain 'ok 'ok 'ok 'ok]
+(at R 'refused) -- [1 0 0 1 0 0]
+(at (at Q 'result-rows) 1) -- 0
+(.ipc.send g2 "(try u (fn [e] 'unset))") -- 'unset
+;; the caught refusal was still a refusal: t was not bound
+(.ipc.send h "(try t (fn [e] 'unset))") -- 'unset
+
+(.ipc.close g2)
+(.ipc.close h)
+(.ipc.close k)
+
+;; ── b: the hook is installed after clients connected ────────────────
+(.sys.exec "test/serve.sh --listen rf_test_qlm1962/b -U pw -Q 1 --query-time 300 rf_test_qlm1962/late.rfl") -- 0
+(set addr (concat "127.0.0.1:" (concat (trim (read "rf_test_qlm1962/b/port")) ":u:pw")))
+(set h (.ipc.open addr))
+(set k (.ipc.open addr))
+(set s0 (+ 1 (at (.ipc.send k "(.sys.querylog.stats)") 'next)))
+;; no async hook yet: the sentinel is evaluated, the refusal escapes
+(.ipc.post h "(+ 1 1)")
+(.ipc.post h "(set t 5)")
+(.ipc.send h "(+ 2 2)") -- 4
+;; the third open installs the hook; h, opened before it, now goes through it
+(set g (.ipc.open addr))
+(.ipc.post h "(+ 1 1)")
+(.ipc.post h "(set t 5)")
+(.ipc.send h "(+ 3 3)") -- 6
+;; stopped at --query-time inside the hook, after a caught refusal: limit,
+;; also when the hook's own `try` catches the stop
+(.ipc.post h "(do (try (set q 1) 0) (while 1 0))")
+(.ipc.post h "(try (do (try (set q 1) 0) (while 1 0)) (fn [e] 7))")
+(.ipc.send h "(+ 4 4)") -- 8
+;; the same stop in a sync request, answered to the client
+(try (.ipc.send h "(do (try (set q 1) 0) (while 1 0))") (fn [e] (get e 'code))) -- 'limit
+;; the next request has a fresh budget
+(.ipc.send h "(+ 5 5)") -- 10
+;; a restricted request cannot defer: refused, counted, nothing deferred
+(try (.ipc.send h "dfr") (fn [e] (get e 'code))) -- 'access
+(.ipc.send k "(.ipc.deferred)") -- 0
+(set QR (.ipc.send k (format "(list (.sys.querylog %) (.sys.querylog.refusals %))" s0 s0)))
+(set Q (at QR 0))
+(set R (at QR 1))
+(at Q 'seq) -- (+ s0 (til 13))
+(at R 'seq) -- (at Q 'seq)
+(at Q 'query) -- (list "(+ 1 1)" "(set t 5)" "(+ 2 2)" "(+ 1 1)" "(set t 5)" "(+ 3 3)" "(do (try (set q 1) 0) (while 1 0))" "(try (do (try (set q 1) 0) (while 1 0)) (fn [e] 7))" "(+ 4 4)" "(do (try (set q 1) 0) (while 1 0))" "(+ 5 5)" "dfr" "(.ipc.deferred)")
+(at Q 'status) -- ['ok 'access 'ok 'domain 'ok 'ok 'limit 'limit 'ok 'limit 'ok 'access 'ok]
+;; "dfr" made two: the caught `set` and the refused `.ipc.defer`
+(at R 'refused) -- [0 1 0 0 1 0 1 1 0 1 0 2 0]
+(.ipc.send k "(try t (fn [e] 'unset))") -- 'unset
+(.ipc.send k "(try q (fn [e] 'unset))") -- 'unset
+
+;; g posts and hangs up at once: its posts still go through the hook and
+;; are logged, and the close hook runs for it
+(set s1 (+ 1 (at (.ipc.send k "(.sys.querylog.stats)") 'next)))
+(.ipc.post g "(try (set d 1) 0)")
+(.ipc.post g "(+ 1 1)")
+(.ipc.close g)
+(set w 0)
+(while (and (< w 200) (!= 1 (.ipc.send k "closes"))) (do (.sys.exec "sleep 0.05") (set w (+ w 1))))
+(.ipc.send k "closes") -- 1
+(set QR (.ipc.send k (format "(list (.sys.querylog %) (.sys.querylog.refusals %))" s1 s1)))
+(set Q (at QR 0))
+(set R (at QR 1))
+(set mine (where (not (like (at Q 'query) "closes"))))
+(at (at Q 'query) mine) -- (list "(try (set d 1) 0)" "(+ 1 1)")
+(at (at Q 'status) mine) -- ['ok 'domain]
+(at (at R 'refused) mine) -- [1 0]
+;; a connection opened after it still goes through the hook
+(set g2 (.ipc.open addr))
+(set s2 (+ 1 (at (.ipc.send k "(.sys.querylog.stats)") 'next)))
+(.ipc.post g2 "(+ 1 1)")
+(.ipc.send g2 "(+ 9 9)") -- 18
+(at (.ipc.send k (format "(.sys.querylog %)" s2)) 'status) -- ['domain 'ok]
+(.ipc.send k "(try d (fn [e] 'unset))") -- 'unset
+
+(.ipc.close g2)
+(.ipc.close h)
+(.ipc.close k)
+;; ── c: a sync request cancelled when its client hangs up ────────────
+;; .ipc.hangup is on and a sync hook runs every request.  The client is a
+;; ./rayforce process that writes _sent just before its sync send; the
+;; request catches a refusal, then loops for 10 s at most.  The client is
+;; killed 1 s after _sent, while the server still runs it (exit 137: its
+;; send had not been answered).
+(write "rf_test_qlm1962/hup.rfl" "(.ipc.hangup 1)\n(set .ipc.on.sync (fn [m] (eval (parse m))))\n")
+(.sys.exec "test/serve.sh --listen rf_test_qlm1962/c -U pw -Q 1 rf_test_qlm1962/hup.rfl") -- 0
+(set addr (concat "127.0.0.1:" (concat (trim (read "rf_test_qlm1962/c/port")) ":u:pw")))
+(set k (.ipc.open addr))
+(set s0 (+ 1 (at (.ipc.send k "(.sys.querylog.stats)") 'next)))
+(set req "(do (try (set q 1) 0) ((fn [t] (do (while (< (.time.mono) t) 0) 1)) (+ (.time.mono) 10000)))")
+(write "rf_test_qlm1962/hupc.rfl" (format "(set h (.ipc.open \"%\"))\n(write \"rf_test_qlm1962/_sent\" \"1\")\n(.ipc.send h \"%\")\n" addr req))
+(.sys.exec "./rayforce rf_test_qlm1962/hupc.rfl </dev/null >/dev/null 2>&1 & p=$!; for i in $(seq 200); do [ -f rf_test_qlm1962/_sent ] && break; sleep 0.05; done; sleep 1; kill -9 $p 2>/dev/null; wait $p 2>/dev/null; [ $? = 137 ]") -- 0
+;; the server answers k at once, so the request stopped well before its 10 s
+(set t0 (.time.mono))
+(set QR (.ipc.send k (format "(list (.sys.querylog %) (.sys.querylog.refusals %))" s0 s0) 5000))
+(< (- (.time.mono) t0) 5000) -- true
+(set Q (at QR 0))
+(set R (at QR 1))
+(at Q 'query) -- (list req)
+(at Q 'status) -- ['cancel]
+(at R 'refused) -- [1]
+(.ipc.send k "(try q (fn [e] 'unset))") -- 'unset
+(.ipc.close k)
+
+(.sys.exec "test/serve.sh --stop rf_test_qlm1962/a") -- 0
+(.sys.exec "test/serve.sh --stop rf_test_qlm1962/b") -- 0
+(.sys.exec "test/serve.sh --stop rf_test_qlm1962/c") -- 0
+(.sys.exec "rm -rf rf_test_qlm1962; true") -- 0
