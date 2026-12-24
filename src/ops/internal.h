@@ -2891,7 +2891,8 @@ enum {
     RAY_KSHORT_SEARCHES,   /* Dijkstra searches started */
     RAY_KSHORT_POPS,       /* heap pops */
     RAY_KSHORT_EDGES,      /* edges, counted as a run of them starts */
-    RAY_KSHORT_SETUP,      /* array and mask elements reset, likewise */
+    RAY_KSHORT_SETUP,      /* array and mask elements reset and weights
+                            * checked, likewise */
     RAY_KSHORT_NWORK
 };
 extern _Thread_local int64_t ray_kshort_work_for_test[RAY_KSHORT_NWORK];

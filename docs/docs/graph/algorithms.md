@@ -176,7 +176,14 @@ ray_op_t* path = ray_astar(g, src, dst, rel,
 
 ### OP_K_SHORTEST — Yen's k-Shortest Paths
 
-Finds the k shortest paths between two nodes using Yen's algorithm. Each successive path is the shortest path that differs from all previously found paths.
+Finds the k shortest paths between two nodes using Yen's algorithm. Each successive path is the shortest loopless path that differs from all previously found paths.
+
+- Paths are told apart by their node sequence. Parallel edges between the same two nodes do not produce separate paths.
+- Each hop costs the cheapest of its parallel edges, as in Dijkstra, and `_dist` sums those costs. A path is returned while its cost is finite; Dijkstra takes a node at `1e308` or more as not reached.
+- An edge with a null weight (`0Nf`) is not used. Two nodes joined only by such edges have no hop between them.
+- A negative weight on an edge the graph keeps, reachable or not, is a `domain` error. One on a row the build dropped (a source outside the graph) is ignored. Dijkstra differs once rows were dropped: it tests the first `n_edges` rows of the weight column, whichever edges they belong to.
+- A weight column that is not F64, or has no row for one of the graph's edges, is a `schema` error. So is a graph whose edge row map is missing, too short or not I64, as a damaged save can give.
+- The weights are checked by the first query that reads an attached column, in one pass over all of them. Later queries on the same graph and column skip it (see [Edge Properties](storage.md#edge-properties)).
 
 | Property | Value |
 |---|---|
