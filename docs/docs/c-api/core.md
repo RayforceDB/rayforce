@@ -984,6 +984,23 @@ if (RAY_IS_ERR(r)) { ray_error_free(r); return; }
 ray_release(r);
 ```
 
+### ray_ipc_handle_serial / ray_ipc_close_serial
+
+A handle is a slot number. Once its connection is closed, by either side or by an expired deadline, the next connection opened or accepted may take the same number. A handle kept for later, in a table of subscribers for example, is told from that newer connection by its serial.
+
+`ray_ipc_handle_serial` answers the serial of the open IPC connection at `handle`, inbound or outbound. The handle is looked up in the same poll as for `ray_ipc_send`: the poll of the hook or request running on this thread, otherwise the poll attached to the runtime. A connection's serial is never 0. It stays the same for the connection's whole life, and no other connection in the process gets it. The call answers 0 when `handle` names no open IPC connection there: a closed or unused handle, a listener, or no poll attached. A serial is a plain number. There is nothing to free, and keeping it does not keep the connection open.
+
+`ray_ipc_close_serial` closes `handle` as `ray_ipc_close` does, and the close hook runs. It does so only when `ray_ipc_handle_serial(handle)` equals `serial` at the time of the call. Otherwise it does nothing, and it always does nothing for serial 0. So a serial kept from a closed connection never closes a newer connection on the same handle. Call both functions on the thread that runs the handle's poll, as for `ray_ipc_close`.
+
+```c
+uint64_t ray_ipc_handle_serial(int64_t handle);
+void     ray_ipc_close_serial(int64_t handle, uint64_t serial);
+
+uint64_t s = ray_ipc_handle_serial(h);       /* while h is open; 0 if not */
+/* ... h may close, and a new connection may take its number ... */
+ray_ipc_close_serial(h, s);                  /* closes h only if it is still s */
+```
+
 ### RAY_IS_ERR(p)
 
 Macro. Tests whether a `ray_t*` is an error object. Safe to call on `NULL`. Returns `true` if `p` is non-null and has `type == RAY_ERROR`.

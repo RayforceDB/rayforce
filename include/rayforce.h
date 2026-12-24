@@ -1494,6 +1494,31 @@ int64_t   ray_ipc_connect(const char* host, uint16_t port,
                           const char* user, const char* password,
                           int timeout_ms);
 void      ray_ipc_close(int64_t handle);
+/* A handle is a slot number: once its connection is closed, by either side
+ * or by an expired deadline, the next connection opened or accepted may take
+ * the same number.  A handle kept for later is told from that newer
+ * connection by its serial:
+ *
+ *     uint64_t s = ray_ipc_handle_serial(h);   // while h is open
+ *     ...
+ *     ray_ipc_close_serial(h, s);              // closes h only if still s
+ *
+ * ray_ipc_handle_serial answers the serial of the open IPC connection at
+ * handle, inbound or outbound, looked up in the same poll as ray_ipc_send
+ * (the hook's or request's poll on this thread, otherwise the runtime's
+ * attached poll).  It is never 0 for a connection, stays the same for the
+ * connection's whole life and is not given to another connection in this
+ * process.  It answers 0 when handle names no open IPC connection there: a
+ * closed or unused handle, a listener, no poll attached.  A serial is a plain
+ * number: nothing to free, and keeping it does not keep the connection open.
+ *
+ * ray_ipc_close_serial closes handle as ray_ipc_close does (the close hook
+ * runs), but only when ray_ipc_handle_serial(handle) is serial at the time of
+ * the call.  Otherwise, and always for serial 0, it does nothing: a serial
+ * kept from a closed connection never closes a newer one on the same handle.
+ * Call both on the thread that runs the handle's poll, as ray_ipc_close. */
+uint64_t  ray_ipc_handle_serial(int64_t handle);
+void      ray_ipc_close_serial(int64_t handle, uint64_t serial);
 /* Every send borrows msg (a lazy value is materialised on a copy): the
  * caller releases it after the call, whatever the answer.  An error given
  * as msg is sent or refused like any value, never answered: free it too.  The synchronous
