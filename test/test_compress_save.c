@@ -582,10 +582,17 @@ static uint8_t file_gen(const char* path) {
     return g < 0 ? 254 : (uint8_t)g;
 }
 
+/* NULL with *n == 0 when the file is missing or cannot be read whole: callers
+ * must check it, that is a failure and not an empty file.  An empty file is a
+ * non-NULL buffer with *n == 0. */
 static uint8_t* slurp(const char* path, size_t* n) {
+    *n = 0;
     FILE* f = fopen(path, "rb"); if (!f) return NULL;
-    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    uint8_t* b = malloc((size_t)sz + 1); *n = fread(b, 1, (size_t)sz, f); fclose(f);
+    long sz = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    uint8_t* b = sz >= 0 && fseek(f, 0, SEEK_SET) == 0 ? malloc((size_t)sz + 1) : NULL;
+    if (b && fread(b, 1, (size_t)sz, f) != (size_t)sz) { free(b); b = NULL; }
+    fclose(f);
+    if (b) *n = (size_t)sz;
     return b;
 }
 
@@ -605,7 +612,7 @@ static test_result_t test_matrix_flat(void) {
     TEST_ASSERT_EQ_I(save_ctx(v, ray_test_tmp(CS_TMP "/p0"), 0, NULL), RAY_OK);
     TEST_ASSERT_EQ_I(ray_col_save_bulk(v, ray_test_tmp(CS_TMP "/ref0")), RAY_OK);
     size_t na, nb; uint8_t* a = slurp(ray_test_tmp(CS_TMP "/p0"), &na); uint8_t* b = slurp(ray_test_tmp(CS_TMP "/ref0"), &nb);
-    TEST_ASSERT_TRUE(na == nb && memcmp(a, b, na) == 0); free(a); free(b);
+    TEST_ASSERT_TRUE(a && b && na == nb && memcmp(a, b, na) == 0); free(a); free(b);
     /* plain -> 2 */
     TEST_ASSERT_EQ_I(save_ctx(v, ray_test_tmp(CS_TMP "/p2"), 2, NULL), RAY_OK);
     TEST_ASSERT_EQ_I(file_gen(ray_test_tmp(CS_TMP "/p2")), 2);
@@ -616,14 +623,14 @@ static test_result_t test_matrix_flat(void) {
     ray_enc_counters_t k; ray_enc_counters_get(&k);
     TEST_ASSERT_EQ_U(k.materialized, 0);
     a = slurp(ray_test_tmp(CS_TMP "/p2"), &na); b = slurp(ray_test_tmp(CS_TMP "/e2"), &nb);
-    TEST_ASSERT_TRUE(na == nb && memcmp(a, b, na) == 0); free(a); free(b);
+    TEST_ASSERT_TRUE(a && b && na == nb && memcmp(a, b, na) == 0); free(a); free(b);
     /* encoded -> 0: materializes once, then today's writer */
     TEST_ASSERT_EQ_I(save_ctx(enc, ray_test_tmp(CS_TMP "/e0"), 0, NULL), RAY_OK);
     ray_enc_counters_get(&k);
     TEST_ASSERT_EQ_U(k.materialized, 1);
     TEST_ASSERT_EQ_I(file_gen(ray_test_tmp(CS_TMP "/e0")), 0);
     a = slurp(ray_test_tmp(CS_TMP "/e0"), &na); b = slurp(ray_test_tmp(CS_TMP "/ref0"), &nb);
-    TEST_ASSERT_TRUE(na == nb && memcmp(a, b, na) == 0); free(a); free(b);
+    TEST_ASSERT_TRUE(a && b && na == nb && memcmp(a, b, na) == 0); free(a); free(b);
     ray_release(enc); ray_release(v);
     PASS();
 }
