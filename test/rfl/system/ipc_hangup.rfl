@@ -1,0 +1,111 @@
+;; @requires: posix  (servers and clients run as processes through a POSIX shell via .sys.exec)
+;; (.ipc.hangup) (#2505): opt-in, off by default.  On, a sync request whose
+;; client hung up stops at its next cancel checkpoint and answers cancel,
+;; "the client of this request hung up", which the query log records as
+;; cancel.  Off, such a request runs to its end, as before.  Never stopped
+;; by it: an async request, a REPL line, a journaled sync request.  A request
+;; waiting in a sync send on another server forwards a cancel there.
+;;
+;; Clients are ./rayforce scripts, killed with -9 while the server runs
+;; their request.  Marker files the server writes tell that it does: _run
+;; when the request has begun, _end when it has ended.  A request that would
+;; end by itself first holds until _go, written once the client is dead, so no
+;; delay of the test (under 10 s) lets it end before the kill.  A busy request
+;; is an interpreter loop that watches the clock, so it runs as long on every
+;; build.  Every wait is bounded.
+
+(.sys.exec "rm -rf /tmp/rfl_ihu* /tmp/rftest_ihu*")
+(.sys.exec "test/serve.sh /tmp/rfl_ihu/s -Q 1") -- 0
+(set port (trim (read "/tmp/rfl_ihu/s/port")))
+(set h (.ipc.open (format "127.0.0.1:%" port)))
+
+;; what the requests call on a server: `begin` and `finish` write the markers,
+;; `hold` begins and then loops (no sleep: a hangup ends one) until _go, 10 s
+;; at most
+(set marks "(do (set begin (fn [] (write \"/tmp/rfl_ihu_run\" \"1\"))) (set finish (fn [] (write \"/tmp/rfl_ihu_end\" \"1\"))) (set hold (fn [] (do (begin) (set t (+ (.time.mono) 10000)) (while (and (< (.time.mono) t) (== 0 (try (do (.fs.size \"/tmp/rfl_ihu_go\") 1) (fn [e] 0)))) 0)))) 0)")
+;; run the sync request `req`, which calls `begin` or `hold`, from a client
+;; process that is killed after the shell command `pause`: 0 when the server
+;; was still running it once the client was dead, 1 when it never began, 2 when
+;; it had ended or the client was gone before the kill
+(set client_after (fn [pause req] (do (write "/tmp/rfl_ihu_c.rfl" (format "(set h (.ipc.open \"127.0.0.1:%\"))\n(.ipc.send h \"(do % (finish))\")\n" port req)) (.sys.exec (format "rm -f /tmp/rfl_ihu_run /tmp/rfl_ihu_end /tmp/rfl_ihu_go; ./rayforce /tmp/rfl_ihu_c.rfl </dev/null >/dev/null 2>&1 & p=$!; for i in $(seq 200); do [ -f /tmp/rfl_ihu_run ] && break; sleep 0.05; done; %; kill -9 $p 2>/dev/null; wait $p 2>/dev/null; [ $? = 137 ] && [ ! -f /tmp/rfl_ihu_end ]; s=$(($? * 2)); [ -f /tmp/rfl_ihu_run ] || s=1; echo 1 > /tmp/rfl_ihu_go; exit $s" pause)))))
+;; the same, 0.3 s into the request
+(set client (fn [req] (client_after "sleep 0.3" req)))
+;; run `src` as a client script that ends by itself
+(set run_client (fn [src] (do (write "/tmp/rfl_ihu_c.rfl" (format "(set h (.ipc.open \"127.0.0.1:%\"))\n%\n(exit 0)\n" port src)) (.sys.exec "./rayforce /tmp/rfl_ihu_c.rfl </dev/null >/dev/null 2>&1"))))
+;; another client is answered promptly: the request of the killed one stopped
+(set answered_soon (fn [] (do (set t0 (.time.mono)) (set r (.ipc.send h "(+ 1 2)" 3000)) (and (== r 3) (< (- (.time.mono) t0) 2500)))))
+;; wait, up to about 5 s, until the server has bound global `name`
+(set bound_soon (fn [name] (do (set k 0) (while (and (< k 100) (== 0 (.ipc.send h (format "(try (do % 1) (fn [e] 0))" name) 3000))) (do (.time.sleep 50) (set k (+ k 1)))) (< k 100))))
+;; the statuses of the logged requests from seq `s0` whose text has `pat`
+(set statuses (fn [s0 pat] (do (set ql (.ipc.send h (format "(.sys.querylog %)" s0) 5000)) (at (select {from: ql where: (like query pat)}) 'status))))
+
+;; ---- off, the default: the request whose client died runs to its end ----
+(.ipc.send h "(.ipc.hangup)") -- 0
+(.ipc.send h "(do (set busy (fn [ms] (do (set t (+ (.time.mono) ms)) (while (< (.time.mono) t) 0) ms))) 0)") -- 0
+(.ipc.send h marks) -- 0
+;; the fixture tells a request that has ended before the kill
+(client_after "for i in $(seq 200); do [ -f /tmp/rfl_ihu_end ] && break; sleep 0.05; done" "(begin)") -- 2
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+;; a kill later than the 1500 ms still finds the request running
+(client_after "sleep 2" "(hold) (set ihu_off (busy 1500))") -- 0
+(.ipc.send h "ihu_off" 5000) -- 1500
+(statuses s0 "*ihu_off (busy*") -- ['ok]
+
+;; ---- on: an interpreter loop, and a row-parallel query in a loop, stop
+;; at a checkpoint once their client is gone; the log says cancel ----
+(.ipc.send h "(.ipc.hangup 1)") -- 1
+(.ipc.send h "(.ipc.hangup)") -- 1
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+(client "(begin) (do (set ihu_i 0) (while 1 (set ihu_i (+ ihu_i 1))))") -- 0
+(answered_soon) -- true
+(client "(begin) (do (set ihu_p 0) (while 1 (set ihu_p (+ ihu_p (sum (til 1000000))))))") -- 0
+(answered_soon) -- true
+(statuses s0 "*while 1*") -- ['cancel 'cancel]
+
+;; ---- on: an async request runs to its end after its sender has gone ----
+(run_client "(.ipc.post h \"(set ihu_async (busy 1000))\")") -- 0
+(bound_soon "ihu_async") -- true
+(.ipc.send h "ihu_async" 3000) -- 1000
+
+;; ---- on: a request waiting in a sync send on another server forwards a
+;; cancel there when its own client hangs up; both servers answer at once ----
+(.sys.exec "test/serve.sh /tmp/rfl_ihu/slow") -- 0
+(set slowport (trim (read "/tmp/rfl_ihu/slow/port")))
+(set q (.ipc.open (format "127.0.0.1:%" slowport)))
+;; the other server writes _run, so the forward has reached it by the kill
+(.ipc.send q marks) -- 0
+(.ipc.send h (format "(do (set fwd (fn [] (.ipc.send (.ipc.open \"127.0.0.1:%\") \"(do (begin) (.time.sleep 60000))\"))) 0)" slowport)) -- 0
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+(client "(fwd)") -- 0
+(answered_soon) -- true
+(set t0 (.time.mono))
+(.ipc.send q "(+ 1 2)" 5000) -- 3
+(< (- (.time.mono) t0) 2500) -- true
+(.ipc.close q)
+(statuses s0 "*fwd*") -- ['cancel]
+(.sys.exec "test/serve.sh --stop /tmp/rfl_ihu/slow") -- 0
+
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rfl_ihu/s") -- 0
+
+;; ---- on: a journaled sync request is not stopped (replay would run it to
+;; its end), and replaying a journaled toggle leaves the setting alone ----
+(.sys.exec "test/serve.sh /tmp/rfl_ihu/j -l /tmp/rftest_ihu") -- 0
+(set port (trim (read "/tmp/rfl_ihu/j/port")))
+(set h (.ipc.open (format "127.0.0.1:%" port)))
+(.ipc.send h "(.ipc.hangup 1)") -- 1
+(.ipc.send h "(do (set busy (fn [ms] (do (set t (+ (.time.mono) ms)) (while (< (.time.mono) t) 0) ms))) 0)") -- 0
+(.ipc.send h marks) -- 0
+(client_after "sleep 2" "(hold) (set ihu_j (busy 1500))") -- 0
+(.ipc.send h "ihu_j" 5000) -- 1500
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rfl_ihu/j") -- 0
+(.ipc.hangup) -- 0
+(.log.replay "/tmp/rftest_ihu.log")
+(.ipc.hangup) -- 0
+ihu_j -- 1500
+
+;; ---- on: a REPL line is no request of a client: it runs to its end ----
+(.sys.exec "printf '(.ipc.hangup 1)\\n(do (set t (+ (.time.mono) 300)) (while (< (.time.mono) t) 0) 77)\\n' | ./rayforce 2>&1 | grep -qx 77") -- 0
+
+(.sys.exec "rm -rf /tmp/rfl_ihu* /tmp/rftest_ihu*")

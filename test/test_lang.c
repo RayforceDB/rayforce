@@ -13322,6 +13322,41 @@ static test_result_t test_interrupt_flag_threads(void) {
     PASS();
 }
 
+/* .ipc.hangup (#2505): off by default; reads and sets the setting the C
+ * API reads and sets; restricted, as .ipc.rxtime is. */
+static test_result_t test_ipc_hangup_toggle(void) {
+    TEST_ASSERT_FALSE(ray_ipc_hangup_cancel());
+    ray_t* r = ray_eval_str("(.ipc.hangup)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == 0);
+    ray_release(r);
+    r = ray_eval_str("(.ipc.hangup 1)");
+    bool on = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == 1 && ray_ipc_hangup_cancel();
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_ipc_hangup_cancel_set(false);
+    r = ray_eval_str("(.ipc.hangup)");
+    bool off = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == 0;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_ipc_hangup_cancel_set(true);
+    r = ray_eval_str("(.ipc.hangup 0)");
+    bool off2 = r && !RAY_IS_ERR(r) && r->i64 == 0 && !ray_ipc_hangup_cancel();
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_t* te = ray_eval_str("(.ipc.hangup \"on\")");
+    bool type_err = te && RAY_IS_ERR(te) && strcmp(ray_err_code(te), "type") == 0;
+    if (te && RAY_IS_ERR(te)) ray_error_free(te); else if (te) ray_release(te);
+    ray_t* re = ray_eval_str("(.ipc.hangup 1 1)");
+    bool rank_err = re && RAY_IS_ERR(re) && strcmp(ray_err_code(re), "rank") == 0;
+    if (re && RAY_IS_ERR(re)) ray_error_free(re); else if (re) ray_release(re);
+    ray_ipc_hangup_cancel_set(false);
+    TEST_ASSERT_TRUE(on);
+    TEST_ASSERT_TRUE(off);
+    TEST_ASSERT_TRUE(off2);
+    TEST_ASSERT_TRUE(type_err);
+    TEST_ASSERT_TRUE(rank_err);
+    TEST_ASSERT_TRUE(restricted_expr_returns_access("(.ipc.hangup 1)"));
+    TEST_ASSERT_FALSE(ray_ipc_hangup_cancel());
+    PASS();
+}
+
 /* Under -U a sleep is refused: it would stop the single-threaded server
  * for every connection, as .sys.exec "sleep" would, and that is restricted. */
 static test_result_t test_time_sleep_restricted(void) {
@@ -20340,6 +20375,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/restricted_let_global", test_eval_restricted_let_global, lang_setup, lang_teardown },
     { "lang/time_sleep_cancel", test_time_sleep_cancel, lang_setup, lang_teardown },
     { "lang/time_sleep_restricted", test_time_sleep_restricted, lang_setup, lang_teardown },
+    { "lang/ipc_hangup_toggle", test_ipc_hangup_toggle, lang_setup, lang_teardown },
 
     { "lang/splayed_append_restricted", test_splayed_append_restricted, lang_setup, lang_teardown },
     { "lang/interrupt_take", test_interrupt_take, lang_setup, lang_teardown },
