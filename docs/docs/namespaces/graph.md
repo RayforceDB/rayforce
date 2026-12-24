@@ -37,6 +37,8 @@ Signatures:
 
 `src`/`dst` columns can be `I64`/`I32`/`I16`/`U8`/`SYM` — non-`I64` columns are widened to `I64` into a scratch vector. The node universe is `max(max(src), max(dst)) + 1`.
 
+A null weight of any type (`0Nl`, `0Ni`, `0Ne`, `0Nf`) becomes `0Nf`. The weighted algorithms (`.graph.dijkstra`, `.graph.k-shortest`, `.graph.mst`, and A* in the C API) treat such an edge as missing. It stays in the graph: `.graph.info` counts it, and the algorithms that do not read weights follow it.
+
 Returns: an opaque graph handle. Free with `.graph.free` when done — leaking it keeps the CSR alive (it may be tens of MB for large graphs).
 
 ```lisp
@@ -160,7 +162,7 @@ Signature: `(.graph.cluster g)`. Local clustering coefficient per node — the f
 
 ## `.graph.mst` { #graph-mst }
 
-Signature: `(.graph.mst g)`. Kruskal's minimum spanning forest. Requires a weight column. Returns `{_src, _dst, _weight}` — one row per MST edge. The rows come in the order Kruskal takes the edges: by ascending weight, equal weights in the graph's edge order (by source node), on every platform. An edge with a null weight (`0Nf`) is ignored, as if it were not in the graph: a connection made only of null edges leaves the components separate, a node reached only through null edges is in no row, and a graph whose weights are all null gives an empty table. Negative weights are valid. `.graph.build` does not keep the nulls of an `I64`/`I32` weight column: cast it first, `(as 'F64 w)`, to have them ignored. A cancel or a [`--query-time`](../language/repl.md) limit stops it within 65,536 edges or nodes of work, the sort included.
+Signature: `(.graph.mst g)`. Kruskal's minimum spanning forest. Requires a weight column. Returns `{_src, _dst, _weight}` — one row per MST edge. The rows come in the order Kruskal takes the edges: by ascending weight, equal weights in the graph's edge order (by source node), on every platform. An edge with a null weight (of any type) is ignored, as if it were not in the graph: a connection made only of null edges leaves the components separate, a node reached only through null edges is in no row, and a graph whose weights are all null gives an empty table. Negative weights are valid. A cancel or a [`--query-time`](../language/repl.md) limit stops it within 65,536 edges or nodes of work, the sort included.
 
 ## `.graph.topsort` { #graph-topsort }
 

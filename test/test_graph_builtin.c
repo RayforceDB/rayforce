@@ -912,6 +912,81 @@ static test_result_t test_graph_build_weight_i32_f32(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * 16b. null integer weights (#3138): graph.build writes 0Nf for them, so A*,
+ * which has no Rayfall builtin, takes the edge as missing, as it does for an
+ * F64 null.  Finite weights keep the value of the plain cast.
+ * -------------------------------------------------------------------------- */
+
+static test_result_t test_graph_build_null_weights(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+
+    int64_t src_data[] = {0, 0, 1};
+    int64_t dst_data[] = {1, 2, 2};
+    int64_t w_i64[]    = {3, NULL_I64, 1};
+    int32_t w_i32[]    = {3, NULL_I32, 1};
+    double  w_f64[]    = {3.0, NULL_F64, 1.0};
+    double  zeros[]    = {0.0, 0.0, 0.0};
+    int8_t  types[]    = {RAY_F64, RAY_I64, RAY_I32};
+    void*   weights[]  = {w_f64, w_i64, w_i32};
+
+    int64_t lat = ray_sym_intern("lat", 3), lon = ray_sym_intern("lon", 3);
+    ray_t* coord = ray_vec_from_raw(RAY_F64, zeros, 3);
+    ray_t* np = ray_table_new(2);
+    np = ray_table_add_col(np, lat, coord);
+    np = ray_table_add_col(np, lon, coord);
+    ray_release(coord);
+
+    for (int t = 0; t < 3; t++) {
+        ray_t* sv = ray_vec_from_raw(RAY_I64, src_data, 3);
+        ray_t* dv = ray_vec_from_raw(RAY_I64, dst_data, 3);
+        ray_t* wv = ray_vec_from_raw(types[t], weights[t], 3);
+        ray_t* sym_src = ray_sym(ray_sym_intern("src", 3));
+        ray_t* sym_dst = ray_sym(ray_sym_intern("dst", 3));
+        ray_t* sym_w   = ray_sym(ray_sym_intern("weight", 6));
+        ray_t* tbl = ray_table_new(3);
+        tbl = ray_table_add_col(tbl, sym_src->i64, sv); ray_release(sv);
+        tbl = ray_table_add_col(tbl, sym_dst->i64, dv); ray_release(dv);
+        tbl = ray_table_add_col(tbl, sym_w->i64, wv);   ray_release(wv);
+        ray_t* args[4] = { tbl, sym_src, sym_dst, sym_w };
+        ray_t* h = ray_graph_build_fn(args, 4);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(h));
+
+        ray_rel_t* rel = (ray_rel_t*)(uintptr_t)h->i64;
+        TEST_ASSERT_EQ_I(rel->fwd.n_edges, 3);
+        ray_t* w = ray_table_get_col(rel->fwd.props, sym_w->i64);
+        TEST_ASSERT_EQ_I(w->type, RAY_F64);
+        double* wd = (double*)ray_data(w);
+        TEST_ASSERT_EQ_F(wd[0], 3.0, 0.0);
+        TEST_ASSERT_TRUE(wd[1] != wd[1]);
+        TEST_ASSERT_EQ_F(wd[2], 1.0, 0.0);
+        TEST_ASSERT_TRUE(ray_vec_is_null(w, 1));
+
+        ray_graph_t* g = ray_graph_new(tbl);
+        ray_op_t* as = ray_astar(g, ray_const_i64(g, 0), ray_const_i64(g, 2),
+                                 rel, "weight", "lat", "lon", np, 255);
+        ray_t* r = ray_execute(g, as);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_EQ_I(ray_table_nrows(r), 3);
+        double* dist = (double*)ray_data(ray_table_get_col(r, ray_sym_intern("_dist", 5)));
+        TEST_ASSERT_EQ_F(dist[0], 0.0, 0.0);
+        TEST_ASSERT_EQ_F(dist[1], 3.0, 0.0);
+        TEST_ASSERT_EQ_F(dist[2], 4.0, 0.0);   /* 0-1-2: the null edge 0-2 is not taken */
+        ray_release(r);
+        ray_graph_free(g);
+
+        ray_release(h);
+        ray_release(sym_src); ray_release(sym_dst); ray_release(sym_w);
+        ray_release(tbl);
+    }
+
+    ray_release(np);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* --------------------------------------------------------------------------
  * 17. ray_graph_build_fn — misc validation error paths
  * -------------------------------------------------------------------------- */
 
@@ -2656,6 +2731,7 @@ const test_entry_t graph_builtin_entries[] = {
     { "graph_builtin/cluster_direct",       test_graph_cluster_direct,       NULL, NULL },
     { "graph_builtin/build_weight_errors",  test_graph_build_weight_errors,  NULL, NULL },
     { "graph_builtin/build_weight_i32_f32", test_graph_build_weight_i32_f32, NULL, NULL },
+    { "graph_builtin/build_null_weights",   test_graph_build_null_weights,   NULL, NULL },
     { "graph_builtin/build_validation",     test_graph_build_validation_errors, NULL, NULL },
     { "graph_builtin/dijkstra_direct",      test_graph_dijkstra_direct,      NULL, NULL },
     { "graph_builtin/shortest_path_direct", test_graph_shortest_path_direct, NULL, NULL },
