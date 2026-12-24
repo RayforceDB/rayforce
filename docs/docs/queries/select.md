@@ -760,6 +760,22 @@ The direct call evaluates both arms over a vector condition, so outside a
 query their effects happen whatever the condition holds
 ([control flow](../language/control-flow.md)).
 
+In a `select` without `by:`, a helper in an `if`'s condition reads what the
+condition written in its place reads, also when an arm has an effect. With
+`f` bound to `(fn [v] (> (count v) 1))` and `x` `[1 2 3 4]`, `(if (f x) (do
+(set n (+ n 1)) x) 0)` gives `[1 2 3 4]` and adds 1 to `n`, as `(if (> (count
+x) 1) ...)` does, and `[1 3 4]` under `where: (!= x 2)`; an arm the condition
+does not take is not run. A condition that tests each row, `(fn [v] (> v (avg
+v)))`, still does, and runs the arm once per row that takes it. Before, the
+helper was called with each row's cell: an aggregate in it saw one value, so
+such an output came back `[0 0 0 0]` with the arm not run, or ran an untaken
+arm once per row. A query that relied on the test of each cell writes it
+without the aggregate, `(> v 3)` for `(> (max v) 3)`. A condition that has an
+effect itself, one whose helper has statements before its value, and one
+whose helper a clause of the query may rebind (a `set` of its name, or an
+`eval`) keep the call as written
+([#3166](https://github.com/RayforceDB/rayforce/issues/3166)).
+
 A lookup of the rows counts as such a verb. In the body, an `in` or a
 `not-in` whose needle and set both hold the rows the helper is given
 (through `let`s and calls, as above) or a source column it reads by name,
