@@ -716,10 +716,13 @@ int64_t ray_eval_refused(void) { return __VM ? __VM->refused : 0; }
  * of an earlier request carries over.  Restores all three on leave.
  *
  * A refusal is counted only while restricted (runtime.c), so where neither
- * the request nor what it is nested in is restricted the count is already
- * 0 (it is at top level, and in any request entered from a restricted one)
- * and stays so: nothing is saved, zeroed or restored there, and a server
- * with no -U never touches the count. */
+ * the request nor what it is nested in is restricted the count stays as it
+ * is entered.  That is 0 at top level and in any request entered from a
+ * restricted one, and then nothing is saved, zeroed or restored: a server
+ * with no -U never touches the count.  It is not 0 in a request a peer
+ * pushes back while a trusted lambda, lifted out of a restricted request
+ * that already refused, waits on a sync send: that count is the outer
+ * request's, so it is saved and zeroed there too. */
 void ray_eval_restrict_enter(bool on, ray_restrict_save_t* s) {
     s->restricted = __VM && __VM->restricted;
     s->base = __VM ? __VM->restricted_base : 0;
@@ -727,7 +730,7 @@ void ray_eval_restrict_enter(bool on, ray_restrict_save_t* s) {
     if (!__VM) return;
     __VM->restricted = on;
     __VM->restricted_base = __VM->scope_depth;
-    if (on || s->restricted) {
+    if (on || s->restricted || __VM->refused) {
         s->counted = true;
         s->refused = __VM->refused;
         __VM->refused = 0;

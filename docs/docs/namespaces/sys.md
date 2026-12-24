@@ -436,7 +436,10 @@ caught counts as one that escaped. A row with `status` `ok` and `refused`
 above 0 is a request that was refused something and carried on. It counts
 for sync and async requests alike, with or without an `.ipc.on.sync` or
 `.ipc.on.async` hook, and starts from 0 for each request: what an earlier
-request on the same connection was refused is not in it. A request stopped
+request on the same connection was refused is not in it, nor is what the
+request it is nested in was refused (a request a peer pushes back during a
+sync `.ipc.send`, a trusted lambda's included, has its own row and count,
+and the outer request's count goes on once the send returns). A request stopped
 part way (`limit` at `--query-time`, `cancel` when `.ipc.hangup` finds its
 client gone) keeps the refusals it made before the stop. On an unrestricted
 connection nothing is a refusal, and `refused` is 0 even for a row whose
@@ -453,7 +456,7 @@ query log's path is still one branch, since the count is read only for a row
 that is written. A refusal is counted where the error is made, so making
 an error adds a test of the restricted flag (and a compare of its code
 while restricted). Without `-U`, starting and ending a request add three
-flag tests between them and leave the count alone. On a `-U` connection,
+flag tests and a test that the count is 0 between them, and leave the count alone. On a `-U` connection,
 each request saves, zeroes and restores one 8-byte count. A parallel `pmap`
 task stores its count in its own slot and the caller sums the slots once
 they end, only when restricted; no atomic operation is added. The count takes 8 bytes of
