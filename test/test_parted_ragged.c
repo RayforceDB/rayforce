@@ -27,6 +27,9 @@
  * same table written with explicit nulls in the missing rows. */
 
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE   /* mkdtemp, as in test_store.c */
+#endif
 #include "test.h"
 #include <rayforce.h>
 #include "mem/heap.h"
@@ -43,6 +46,7 @@
 #include "store/col.h"
 #include "store/stream.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 #include <string.h>
 
@@ -1052,7 +1056,155 @@ static test_result_t test_splay_set_segment_type(void) {
     PASS();
 }
 
+/* The reader prefixes its bounded error message with the database path.
+ * Keep the full reason visible even under a long TMPDIR. POSIX workers
+ * have a private cwd; mkdtemp also isolates runs sharing a cwd on Windows. */
+#define SCHEMA_TEMPLATE "rf_schema_XXXXXX"
+static char schema_dir[sizeof SCHEMA_TEMPLATE];
+static const char* schema_root;
+
+static void schema_setup(void) {
+    ray_runtime_create(0, NULL);
+    memcpy(schema_dir, SCHEMA_TEMPLATE, sizeof schema_dir);
+    schema_root = mkdtemp(schema_dir);
+}
+
+static void schema_teardown(void) {
+    ray_test_hooks_off();
+    ray_runtime_destroy(__RUNTIME);
+    if (schema_root) (void)ray_test_rm_rf(schema_root);
+}
+
+/* Exercise the reader directly: independent writes need not agree on a schema. */
+static bool put_part(const char* root, const char* name, const char* tbl) {
+    char q[1536];
+    TEST_PATHF(q, "(.db.splayed.set \"%s/%s/t/\" %s {compress: false})", root, name, tbl);
+    return ev_ok(q);
+}
+
+static bool refused_with(const char* root, const char* needle) {
+    ray_t* r = ray_read_parted(root, "t");
+    bool ok = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "corrupt") == 0 &&
+              ray_err_msg(r) && strstr(ray_err_msg(r), needle);
+    drop_out(r);
+    return ok;
+}
+
+static test_result_t test_schema_renamed_refused(void) {
+    const char* root = schema_root;
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.15", "(table ['sym 'price 'qty] (list ['AAPL] [150.5] [100]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.16", "(table ['sym 'price 'qtx] (list ['MSFT] [410.0] [75]))"));
+    TEST_ASSERT_FMT(refused_with(root, "partition 2024.01.16/t column 2 ('qtx') does not match partition 2024.01.15 (name/type mismatch)"),
+                    "renamed column: not refused with the expected message");
+    PASS();
+}
+
+static test_result_t test_schema_reordered_refused(void) {
+    const char* root = schema_root;
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.15", "(table ['sym 'price 'qty] (list ['AAPL] [150.5] [100]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.16", "(table ['sym 'qty 'price] (list ['MSFT] [75] [410.0]))"));
+    TEST_ASSERT_FMT(refused_with(root, "partition 2024.01.16/t column 1 ('qty') does not match partition 2024.01.15 (name/type mismatch)"),
+                    "reordered columns: not refused with the expected message");
+    PASS();
+}
+
+static test_result_t test_schema_retyped_refused(void) {
+    const char* root = schema_root;
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.15", "(table ['sym 'price 'qty] (list ['AAPL] [150.5] [100]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.16", "(table ['sym 'price 'qty] (list ['MSFT] [410.0] [75.0]))"));
+    TEST_ASSERT_FMT(refused_with(root, "partition 2024.01.16/t column 2 ('qty') does not match partition 2024.01.15 (name/type mismatch)"),
+                    "retyped column: not refused with the expected message");
+    PASS();
+}
+
+static test_result_t test_schema_first_no_columns_refused(void) {
+    const char* root = schema_root;
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.15", "(table [] (list))"));
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.16", "(table ['a] (list [1]))"));
+    TEST_ASSERT_FMT(refused_with(root, "first partition 2024.01.15/t has no columns"),
+                    "first partition without columns: not refused with the expected message");
+    PASS();
+}
+
+static test_result_t test_schema_missing_middle(void) {
+    const char* root = schema_root;
+    TEST_ASSERT_NOT_NULL(root);
+    /* Same types throughout: only the name at position 1 reveals the gap. */
+    TEST_ASSERT_TRUE(put_part(root, "1", "(table [id price qty] (list [1] [20] [3]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2", "(table [id qty] (list [2] [4]))"));
+    TEST_ASSERT_TRUE(refused_with(root, "partition 2/t column 1 ('qty') does not match partition 1 (name/type mismatch)"));
+    PASS();
+}
+
+static test_result_t test_schema_wider_remount(void) {
+    const char* root = schema_root;
+    TEST_ASSERT_NOT_NULL(root);
+    /* 10 comes first both on write and lexically, but 2 sets the schema. */
+    TEST_ASSERT_TRUE(put_part(root, "10", "(table [id qty] (list [10] [3]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2", "(table [id] (list [2]))"));
+    TEST_ASSERT_TRUE(refused_with(root, "partition 10/t has 2 columns, expected at most 1 (from 2)"));
+
+    /* Publish a corrected generation without removing the old files. */
+    TEST_ASSERT_TRUE(put_part(root, "10", "(table [id] (list [11]))"));
+    ray_t* t = load_db(root);
+    TEST_ASSERT_NOT_NULL(t);
+    TEST_ASSERT_EQ_I(ray_table_nrows(t), 2);
+    bind_t(t);
+    ray_t* ids = ray_eval_str("(at t 'id)");
+    TEST_ASSERT_TRUE(ids && !RAY_IS_ERR(ids) && ids->type == RAY_I64 && ids->len == 2);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(ids))[0], 2);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(ids))[1], 11);
+    drop_out(ids);
+    bind_t(NULL);
+    ray_release(t);
+    PASS();
+}
+
+static test_result_t test_schema_leftover_message(void) {
+    const char* root = schema_root;
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_TRUE(put_part(root, "1", "(table [id price qty] (list [1] [20] [3]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2", "(table [id price] (list [2] [30]))"));
+    char path[1024];
+    TEST_PATHF(path, "%s/2/t/qty", root);
+    FILE* f = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_EQ_I(fclose(f), 0);
+    TEST_ASSERT_TRUE(refused_with(root, "partition 2/t has 2 columns, but holds the file of "
+                                       "column 2 ('qty') of 1, which its .d schema does not name"));
+    PASS();
+}
+
+static test_result_t test_ignored_names(void) {
+    const char* root = schema_root;
+    TEST_ASSERT_NOT_NULL(root);
+    TEST_ASSERT_TRUE(put_part(root, "abc", "(table [n] (list [3]))"));
+    TEST_ASSERT_TRUE(put_part(root, ".5", "(table [n] (list [4]))"));
+    TEST_ASSERT_TRUE(put_part(root, "1", "(table [n] (list [1]))"));
+    ray_t* t = load_db(root);
+    TEST_ASSERT_NOT_NULL(t);
+    TEST_ASSERT_EQ_I(ray_table_nrows(t), 1);
+    ray_release(t);
+
+    /* Neither ignored table turns the all-digit set into a SYM set. */
+    TEST_ASSERT_TRUE(put_part(root, "99999999999999999999", "(table [n] (list [2]))"));
+    TEST_ASSERT_TRUE(refused_with(root, "partition directory 99999999999999999999: integer name does not fit int64"));
+    PASS();
+}
+
 const test_entry_t parted_ragged_entries[] = {
+    { "parted_ragged/schema_first_no_columns_refused", test_schema_first_no_columns_refused, schema_setup, schema_teardown },
+    { "parted_ragged/schema_retyped_refused", test_schema_retyped_refused, schema_setup, schema_teardown },
+    { "parted_ragged/schema_reordered_refused", test_schema_reordered_refused, schema_setup, schema_teardown },
+    { "parted_ragged/schema_renamed_refused", test_schema_renamed_refused, schema_setup, schema_teardown },
+    { "parted_ragged/schema_missing_middle", test_schema_missing_middle, schema_setup, schema_teardown },
+    { "parted_ragged/schema_wider_remount", test_schema_wider_remount, schema_setup, schema_teardown },
+    { "parted_ragged/schema_leftover_message", test_schema_leftover_message, schema_setup, schema_teardown },
+    { "parted_ragged/ignored_names", test_ignored_names, schema_setup, schema_teardown },
     { "parted_ragged/splay_set_streams",    test_splay_set_streams,    pr_setup, pr_teardown },
     { "parted_ragged/splay_set_missing_seg", test_splay_set_missing_segment, pr_setup, pr_teardown },
     { "parted_ragged/splay_set_mixed_doms", test_splay_set_mixed_domains, pr_setup, pr_teardown },
