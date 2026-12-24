@@ -2042,6 +2042,9 @@ ray_t* exec_closeness(ray_graph_t* g, ray_op_t* op) {
  * Collects weighted edges from forward CSR, sorts by weight, builds MST
  * using union-find with path compression and union by rank.
  *
+ * A null (NaN) weight means the edge is missing: the fill leaves it out, so
+ * the sort sees no NaN, and components joined only by null edges stay apart.
+ *
  * Every stretch of the work polls for a cancel at least once per
  * RAY_CANCEL_ROWS edges or nodes (#3130): the edge fill, the sort, the
  * union-find init and the Kruskal scan.
@@ -2050,8 +2053,7 @@ typedef struct { double w; int64_t src; int64_t dst; } mst_edge_t;
 
 /* The edge sort is a top-down merge sort with glibc's msort split (the
  * first n/2 edges left, sorted before the rest) and its merge rule (the
- * left edge goes first unless its weight is greater: ties keep CSR order,
- * and a NaN weight orders as it did under qsort with the old comparator),
+ * left edge goes first unless its weight is greater: ties keep CSR order),
  * so it gives the same edges in the same order as the qsort it replaces
  * did on glibc.  A merge compares each left edge with the first right one
  * until one is greater: those it passes stay where they are, and only the
@@ -2226,7 +2228,8 @@ ray_t* exec_mst(ray_graph_t* g, ray_op_t* op) {
 
     /* Fill edge array from forward CSR, polling once per RAY_CANCEL_ROWS
      * nodes and edges together, so neither a run of empty nodes nor one
-     * node's many edges goes unpolled. */
+     * node's many edges goes unpolled.  A null edge is skipped, but counts
+     * as work too. */
     int64_t ei = 0;
     int64_t work = RAY_CANCEL_ROWS;   /* polls before the first node */
     for (int64_t u = 0; u < n; u++) {
@@ -2238,9 +2241,11 @@ ray_t* exec_mst(ray_graph_t* g, ray_op_t* op) {
             }
             int64_t k = je - j < RAY_CANCEL_ROWS - work ? je - j : RAY_CANCEL_ROWS - work;
             for (int64_t e = j + k; j < e; j++) {
+                double w = weights[fwd_row[j]];
+                if (w != w) continue;   /* a null edge is no edge */
                 edges_arr[ei].src = u;
                 edges_arr[ei].dst = fwd_tgt[j];
-                edges_arr[ei].w   = weights[fwd_row[j]];
+                edges_arr[ei].w   = w;
                 ei++;
             }
             work += k;
