@@ -49,6 +49,10 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <string.h>
+#include <errno.h>
+#ifndef _WIN32
+#include <unistd.h>   /* symlink: a link loop */
+#endif
 
 #define PR_TMP "/tmp/rayforce_parted_ragged"
 
@@ -1196,6 +1200,215 @@ static test_result_t test_ignored_names(void) {
     PASS();
 }
 
+/* Long roots (#3137).  A message holds 255 bytes; the reader names the root
+ * ahead of the reason, so a long root could leave no room for the partition,
+ * the column and the reason.  These roots are relative to the private
+ * directory, so their length does not depend on the host's TMPDIR. */
+static char long_buf[640];
+
+/* A root of at least `len` bytes under schema_root, distinct per `tag`:
+ * `nested` makes real directories of names of up to 60 bytes (exactly `len`
+ * bytes), otherwise "/." steps spell the short directory schema_root/f<tag>. */
+static const char* long_root(size_t len, bool nested, char tag) {
+    size_t n = (size_t)snprintf(long_buf, sizeof long_buf, "%s", schema_root ? schema_root : "");
+    if (nested) {
+        while (n + 1 < len && n + 62 < sizeof long_buf) {
+            size_t k = len - n - 1;
+            if (k > 60) k = 60;
+            long_buf[n++] = '/';
+            memset(long_buf + n, tag, k);
+            n += k;
+        }
+    } else {
+        while (n + 3 < len && n + 6 < sizeof long_buf) { memcpy(long_buf + n, "/.", 2); n += 2; }
+        long_buf[n++] = '/'; long_buf[n++] = 'f'; long_buf[n++] = tag;
+    }
+    long_buf[n] = '\0';
+    return long_buf;
+}
+
+static bool put_part_t(const char* root, const char* name, const char* table, const char* tbl) {
+    char q[1536];
+    TEST_PATHF(q, "(.db.splayed.set \"%s/%s/%s/\" %s {compress: false})", root, name, table, tbl);
+    return ev_ok(q);
+}
+
+/* Reading `table` under `root` fails with `code` and the message
+ * "parted <root>: <reason>", the reason whole: the root whole when `whole`,
+ * else "..." and a tail of the root. */
+static test_result_t error_whole(ray_t* r, const char* root, const char* code,
+                                 const char* reason, bool whole) {
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
+    const char* got = ray_err_code(r);
+    const char* m = ray_err_msg(r);
+    char msg[256];
+    snprintf(msg, sizeof msg, "%s", m ? m : "");
+    bool code_ok = got && strcmp(got, code) == 0;
+    drop_out(r);
+    TEST_ASSERT_FMT(code_ok, "code %s, expected %s", got ? got : "(none)", code);
+    size_t ml = strlen(msg), rl = strlen(reason), rootl = strlen(root);
+    bool ok = ml >= rl + 9 && memcmp(msg, "parted ", 7) == 0 &&
+              memcmp(msg + ml - rl - 2, ": ", 2) == 0 && strcmp(msg + ml - rl, reason) == 0;
+    size_t shown = ok ? ml - rl - 9 : 0;   /* bytes between "parted " and ": " */
+    if (ok && whole)
+        ok = shown == rootl && memcmp(msg + 7, root, rootl) == 0;
+    else if (ok)
+        ok = shown > 3 && shown - 3 < rootl && memcmp(msg + 7, "...", 3) == 0 &&
+             memcmp(msg + 10, root + rootl - (shown - 3), shown - 3) == 0;
+    TEST_ASSERT_FMT(ok, "root of %zu bytes %s: got \"%.255s\", expected the reason \"%.255s\"",
+                    rootl, whole ? "whole" : "by its tail", msg, reason);
+    PASS();
+}
+
+static test_result_t refused_whole(const char* root, const char* table, const char* code,
+                                   const char* reason, bool whole) {
+    return error_whole(ray_read_parted(root, table), root, code, reason, whole);
+}
+
+/* The five refusals of the reader, each under its own root of at least `len`
+ * bytes, and a valid table that still mounts under one. */
+static test_result_t long_root_refusals(size_t len, bool nested) {
+    TEST_ASSERT_NOT_NULL(schema_root);
+    test_result_t tr;
+    const char* root = long_root(len, nested, 'a');
+    TEST_ASSERT_TRUE(strlen(root) >= len);
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.15", "(table ['sym 'price 'qty] (list ['AAPL] [150.5] [100]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.16", "(table ['sym 'price 'qtx] (list ['MSFT] [410.0] [75]))"));
+    tr = refused_whole(root, "t", "corrupt",
+                       "partition 2024.01.16/t column 2 ('qtx') does not match partition 2024.01.15 (name/type mismatch)", false);
+    if (tr.status != TEST_PASS) return tr;
+
+    root = long_root(len, nested, 'b');
+    TEST_ASSERT_TRUE(put_part(root, "10", "(table [id qty] (list [10] [3]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2", "(table [id] (list [2]))"));
+    tr = refused_whole(root, "t", "corrupt", "partition 10/t has 2 columns, expected at most 1 (from 2)", false);
+    if (tr.status != TEST_PASS) return tr;
+
+    root = long_root(len, nested, 'c');
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.15", "(table [] (list))"));
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.16", "(table ['a] (list [1]))"));
+    tr = refused_whole(root, "t", "corrupt", "first partition 2024.01.15/t has no columns", false);
+    if (tr.status != TEST_PASS) return tr;
+
+    char path[1024];
+    root = long_root(len, nested, 'd');
+    TEST_ASSERT_TRUE(put_part(root, "1", "(table [id price qty] (list [1] [20] [3]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2", "(table [id price] (list [2] [30]))"));
+    TEST_PATHF(path, "%s/2/t/qty", root);
+    FILE* f = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_EQ_I(fclose(f), 0);
+    tr = refused_whole(root, "t", "corrupt", "partition 2/t has 2 columns, but holds the file of "
+                       "column 2 ('qty') of 1, which its .d schema does not name", false);
+    if (tr.status != TEST_PASS) return tr;
+
+#ifndef _WIN32
+    root = long_root(len, nested, 'e');
+    TEST_ASSERT_TRUE(put_part(root, "1", "(table [id price qty] (list [1] [20] [3]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2", "(table [id price] (list [2] [30]))"));
+    TEST_PATHF(path, "%s/2/t/qty", root);
+    TEST_ASSERT_EQ_I(symlink("qty", path), 0);   /* a link to itself */
+    char reason[256];
+    snprintf(reason, sizeof reason, "partition 2/t lacks column 2 ('qty') of 1, and its file "
+             "there cannot be examined: %s", strerror(ELOOP));
+    tr = refused_whole(root, "t", "io", reason, false);
+    if (tr.status != TEST_PASS) return tr;
+#endif
+
+    /* A valid table under the same long root still mounts. */
+    root = long_root(len, nested, 'g');
+    TEST_ASSERT_TRUE(put_part(root, "1", "(table [id price] (list [1] [20]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2", "(table [id price] (list [2 3] [30 40]))"));
+    ray_t* t = load_db(root);
+    TEST_ASSERT_NOT_NULL(t);
+    TEST_ASSERT_EQ_I(ray_table_nrows(t), 3);
+    ray_release(t);
+    PASS();
+}
+
+#ifdef _WIN32
+/* A 440-byte real path may exceed the default Windows path limit. */
+static test_result_t test_schema_long_root_nested(void) { SKIP("long nested paths"); }
+#else
+static test_result_t test_schema_long_root_nested(void) { return long_root_refusals(440, true); }
+#endif
+static test_result_t test_schema_long_root_dotted(void) { return long_root_refusals(420, false); }
+
+/* Long names under a root of 100 bytes: shown whole, the root would push the
+ * reason past the message. */
+static test_result_t test_schema_long_names(void) {
+    TEST_ASSERT_NOT_NULL(schema_root);
+    static const char tbl[] = "trades_by_venue_2024";                       /* 20 bytes */
+    static const char col[] = "bid_ask_spread_basis_points_at_close_utc";   /* 40 bytes */
+    TEST_ASSERT_EQ_I(strlen(tbl), 20);
+    TEST_ASSERT_EQ_I(strlen(col), 40);
+    char q[512], reason[256];
+    const char* root = long_root(100, true, 'h');
+    TEST_ASSERT_EQ_I(strlen(root), 100);
+    TEST_ASSERT_TRUE(put_part_t(root, "2024.01.15.09.30.00", tbl, "(table ['sym 'price 'qty] (list ['AAPL] [150.5] [100]))"));
+    TEST_PATHF(q, "(table ['sym 'price '%s] (list ['MSFT] [410.0] [75]))", col);
+    TEST_ASSERT_TRUE(put_part_t(root, "2024.01.15.16.00.00", tbl, q));
+    snprintf(reason, sizeof reason, "partition 2024.01.15.16.00.00/%s column 2 ('%s') does not match "
+             "partition 2024.01.15.09.30.00 (name/type mismatch)", tbl, col);
+    test_result_t tr = refused_whole(root, tbl, "corrupt", reason, false);
+    if (tr.status != TEST_PASS) return tr;
+
+    root = long_root(100, true, 'i');
+    TEST_PATHF(q, "(table ['id 'price '%s] (list [1] [20] [3]))", col);
+    TEST_ASSERT_TRUE(put_part_t(root, "2024.01.15.09.30.00", tbl, q));
+    TEST_ASSERT_TRUE(put_part_t(root, "2024.01.15.16.00.00", tbl, "(table ['id 'price] (list [2] [30]))"));
+    char path[1024];
+    TEST_PATHF(path, "%s/2024.01.15.16.00.00/%s/%s", root, tbl, col);
+    FILE* f = fopen(path, "wb");
+    TEST_ASSERT_NOT_NULL(f);
+    TEST_ASSERT_EQ_I(fclose(f), 0);
+    snprintf(reason, sizeof reason, "partition 2024.01.15.16.00.00/%s has 2 columns, but holds the file "
+             "of column 2 ('%s') of 2024.01.15.09.30.00, which its .d schema does not name", tbl, col);
+    return refused_whole(root, tbl, "corrupt", reason, false);
+}
+
+/* A root of 120 bytes is shown whole when the whole message fits. */
+static test_result_t test_schema_root_whole(void) {
+    TEST_ASSERT_NOT_NULL(schema_root);
+    const char* root = long_root(120, true, 'j');
+    TEST_ASSERT_EQ_I(strlen(root), 120);
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.15", "(table ['sym 'price 'qty] (list ['AAPL] [150.5] [100]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2024.01.16", "(table ['sym 'price 'qtx] (list ['MSFT] [410.0] [75]))"));
+    return refused_whole(root, "t", "corrupt",
+                         "partition 2024.01.16/t column 2 ('qtx') does not match partition 2024.01.15 (name/type mismatch)", true);
+}
+
+/* .db.parted.tables and .db.parted.fill name the root the same way: an
+ * unreadable last partition, and a partition that cannot take the table. */
+static test_result_t test_schema_long_root_tables_fill(void) {
+    TEST_ASSERT_NOT_NULL(schema_root);
+#ifdef _WIN32
+    SKIP("POSIX permissions");
+#else
+    if (geteuid() == 0) SKIP("permissions do not bind root");
+    char path[1024];
+    const char* root = long_root(420, false, 'k');
+    TEST_ASSERT_TRUE(put_part(root, "1", "(table [id] (list [1]))"));
+    TEST_ASSERT_TRUE(put_part(root, "2", "(table [id] (list [2]))"));
+    TEST_PATHF(path, "%s/2", root);
+    TEST_ASSERT_EQ_I(chmod(path, 0), 0);
+    ray_t* r = ray_parted_tables(root);
+    (void)chmod(path, 0755);
+    test_result_t tr = error_whole(r, root, "io", "cannot read partition 2", false);
+    if (tr.status != TEST_PASS) return tr;
+
+    root = long_root(420, false, 'l');
+    TEST_ASSERT_TRUE(put_part(root, "1", "(table [id] (list [1]))"));
+    TEST_PATHF(path, "(.db.splayed.set \"%s/2/u/\" (table [id] (list [2])) {compress: false})", root);
+    TEST_ASSERT_TRUE(ev_ok(path));
+    TEST_PATHF(path, "%s/2", root);
+    TEST_ASSERT_EQ_I(chmod(path, 0555), 0);
+    r = ray_parted_fill(root);
+    (void)chmod(path, 0755);
+    return error_whole(r, root, "io", "fill failed: table t (partition 2): save failed", false);
+#endif
+}
+
 const test_entry_t parted_ragged_entries[] = {
     { "parted_ragged/schema_first_no_columns_refused", test_schema_first_no_columns_refused, schema_setup, schema_teardown },
     { "parted_ragged/schema_retyped_refused", test_schema_retyped_refused, schema_setup, schema_teardown },
@@ -1204,6 +1417,11 @@ const test_entry_t parted_ragged_entries[] = {
     { "parted_ragged/schema_missing_middle", test_schema_missing_middle, schema_setup, schema_teardown },
     { "parted_ragged/schema_wider_remount", test_schema_wider_remount, schema_setup, schema_teardown },
     { "parted_ragged/schema_leftover_message", test_schema_leftover_message, schema_setup, schema_teardown },
+    { "parted_ragged/schema_long_root_nested", test_schema_long_root_nested, schema_setup, schema_teardown },
+    { "parted_ragged/schema_long_root_dotted", test_schema_long_root_dotted, schema_setup, schema_teardown },
+    { "parted_ragged/schema_long_names", test_schema_long_names, schema_setup, schema_teardown },
+    { "parted_ragged/schema_root_whole", test_schema_root_whole, schema_setup, schema_teardown },
+    { "parted_ragged/schema_long_root_tables_fill", test_schema_long_root_tables_fill, schema_setup, schema_teardown },
     { "parted_ragged/ignored_names", test_ignored_names, schema_setup, schema_teardown },
     { "parted_ragged/splay_set_streams",    test_splay_set_streams,    pr_setup, pr_teardown },
     { "parted_ragged/splay_set_missing_seg", test_splay_set_missing_segment, pr_setup, pr_teardown },
