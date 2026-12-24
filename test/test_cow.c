@@ -1134,6 +1134,29 @@ static test_result_t test_cow_if_twin_fail(void) {
     PASS();
 }
 
+/* An if written in a select with an aggregate of a literal range, (sum
+ * (til 16)), that the select reads from its text (#3143): on the split
+ * (a scalar arm, an arithmetic output) and over a where:, a failed
+ * allocation anywhere answers the answer or `oom` and keeps nothing.  The
+ * bind (a column arm) is left out: a failure there keeps 128 bytes before
+ * the range is read. */
+static test_result_t test_cow_if_range_fail(void) {
+    ray_t* r = ray_eval_str("(set Ti (table [x] (list [1 2 3 4])))");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+    ray_release(r);
+    static const char* const qs[] = {
+        "(select {r: (if (> (max x) 3) 7 (sum (til 16))) from: Ti})",
+        "(select {r: (+ 1 (sum (til 16))) from: Ti})",
+        "(select {r: (if (> (max x) 3) (min (til 0)) 7) from: Ti where: (> x 2)})",
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof qs / sizeof *qs; i++) if (take_sweep_one(qs[i], false) <= 0) bad++;
+    ray_t* z = ray_eval_str("(set Ti 0)");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    TEST_ASSERT_FMT(bad == 0, "%d queries answered other than the answer or oom keeping nothing", bad);
+    PASS();
+}
+
 /* An insert, upsert or delete of a named table that raises oom has written
  * nothing, and one that answers has written the table exactly once: in
  * memory, splayed on disk and parted, a value at each column type the
@@ -2017,6 +2040,7 @@ const test_entry_t cow_entries[] = {
     { "cow/by_compound_fail", test_cow_by_compound_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/in_by_fail", test_cow_in_by_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/if_twin_fail", test_cow_if_twin_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/if_range_fail", test_cow_if_range_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/fold_fail", test_cow_fold_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/by_verb_fail", test_cow_by_verb_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/asof_join_fail", test_cow_asof_join_fail, cow_rt_setup, cow_rt_teardown },
