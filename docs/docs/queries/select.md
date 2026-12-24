@@ -133,7 +133,25 @@ vector in one cell, with or without a `where:` keeping rows.
 
 When `first` or `last` selects a vector from a list column, a later aggregate
 can read the vector itself. Independent scalar aggregate arithmetic keeps
-that vector in one cell; arithmetic on the vector can produce rows instead.
+that vector in one cell, and so does arithmetic around a reduction of the
+vector, inline as `(+ (sum a) 1)` or `(+ (count a) (sum x))` or named as
+`s: (sum a) r: (+ s 1)`: one
+row, as a bare `(sum a)` gives, with or without `where:`
+([#2793](https://github.com/RayforceDB/rayforce/issues/2793)). Arithmetic
+on the vector itself, `(+ a 1)`, or with another vector, `(+ (sum a) [1 2 3])`,
+can produce rows instead. So can a head that is not elementwise arithmetic,
+as in `(if (> (sum a) 3) 1 0)` or `(as 'F64 (sum a))`, and a select with a
+constant output such as `k: 5` beside the vector; under a `where:` such a
+select also reads `a` as the kept row's vector spread over its items. A
+parameter or a `let` holding an atom, `z` in `(+ (count a) z)`, is one
+value as the literal `3` is; one holding a vector gives rows. Inside a
+function, an output named like a parameter or a `let`, `r: (+ (sum a) 1)`
+in `(fn [r] …)`, is the output's value, not the local's. A later output
+naming an earlier arithmetic output, `r: (+ b 1)` after `b: (+ (sum x) 1)`,
+reads that output's value, never a global `b`; so does `r: (+ b (sum x))`
+after `b: (+ (sum a) 1)`, which gives what `s: (sum x) r: (+ b s)` gives. To repeat the one value once
+per item of the vector, as earlier versions did, take from the result:
+`(take (at R 'r) (count (first (at R 'a))))` with `R` the select's table.
 
 ```lisp
 (set tl (table [l] (list (list [1 2 3] [4 5]))))
@@ -141,6 +159,9 @@ that vector in one cell; arithmetic on the vector can produce rows instead.
 (at (select {a: (first l) r: (count a) from: tl}) 'r) ; [3]
 (at (select {a: (first l) r: (first a) from: tl}) 'r) ; [1]
 (at (select {a: (last l) r: (count a) from: tl}) 'r)  ; [2]
+(at (select {a: (first l) r: (+ (sum a) 1) from: tl}) 'r)        ; [7]
+(at (select {a: (first l) s: (sum a) r: (+ s 1) from: tl}) 'r)    ; [7]
+(at (select {a: (first l) r: (+ (count a) 1) from: tl}) 'r)      ; [4]
 ```
 
 The deep arithmetic example above is specific to scalar aliases. A vector
@@ -2315,7 +2336,19 @@ the path reads the output's value, its member when the output is a dict
 (`(+ (sum v) my.X)` beside `my: (dict ['X] (list 5))` is each group's sum
 plus 5, as `(at my 'X)` reads it). If `my: (sum v)` supplies a number
 instead, `(count my.X)` raises `domain` with `by:` and `name` without it
-([#2790](https://github.com/RayforceDB/rayforce/issues/2790)).
+([#2790](https://github.com/RayforceDB/rayforce/issues/2790)). Over no
+group (an empty table, or a `where:` that keeps no row), an aggregate of
+such a path, alone or inside its argument as in `(count (concat [3] my.X))`,
+is the empty column of the type each group would give it, as for
+`(count (at my 'X))`: `I64` for `(count my.X)` and `(first my.X)` beside
+`my: (dict ['X] (list [1 2]))`, `F64` for `(first my.X)` over an `F64`
+member. The argument is evaluated once for that type only when it reads no
+column and has no effect; otherwise the column stays an empty LIST, and an
+output with an effect is not run
+([#2793](https://github.com/RayforceDB/rayforce/issues/2793)). Arithmetic
+around the aggregate, as in `(+ 1 (count my.X))`, and an aggregate of two
+arguments such as `(wavg w my.X)` or `(wsum w my.X)` keep the empty LIST
+column, as their `at` spellings do.
 With or without `by:`, an output named like the first segment and written after
 the one reading the path is not computed yet: the path reads the global
 dict, as a plain name does, so `(+ v my.U)` beside a later `my:` is a

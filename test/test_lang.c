@@ -563,6 +563,89 @@ static test_result_t test_query_cd_group_expr_oom(void) {
 #endif
 
 #ifdef DEBUG
+/* #2793: the walks of a grouped aggregate's argument over no group,
+ * (concat [3] (L E)) with L (fn [my] my.X), are read as their outputs E.
+ * With each of the rewrite's allocations failed in turn, once and twice
+ * running, it gives the rewrite or its owned oom error, never the NULL of
+ * an argument it does not take (a LIST column), and leaves nothing
+ * behind; past the depth a query nests it still gives NULL, no error. */
+ray_t* ray_query_dotted_walks_unwrapped_for_test(ray_t* e, bool* walks);
+/* (concat [3] E): E copied, a list, with the same items */
+static bool dotted_unwrapped_is(ray_t* r, ray_t* out) {
+    if (r->type != RAY_LIST || r->len != 3) return false;
+    ray_t* e = ((ray_t**)ray_data(r))[2];
+    if (!e || e->type != RAY_LIST || e->len != out->len) return false;
+    for (int64_t i = 0; i < out->len; i++) {
+        ray_t* a = ((ray_t**)ray_data(e))[i];
+        ray_t* b = ((ray_t**)ray_data(out))[i];
+        if (a != b && !(a && b && a->type == RAY_LIST && b->type == RAY_LIST && a->len == b->len)) return false;
+    }
+    return true;
+}
+static test_result_t test_query_dotted_walks_unwrapped_oom(void) {
+    /* the lambda as the planner makes it (select_alias_dotted_walk) */
+    ray_t* fnx = ray_parse("(fn [my] my.X)");
+    TEST_ASSERT(fnx && !RAY_IS_ERR(fnx) && fnx->type == RAY_LIST && fnx->len == 3, "parse fn");
+    ray_t* lam = ray_fn((ray_t**)ray_data(fnx) + 1, 2);
+    ray_release(fnx);
+    TEST_ASSERT(lam && !RAY_IS_ERR(lam) && lam->type == RAY_LAMBDA, "the walk's lambda");
+    ray_t* out = ray_parse("(dict ['X] (list [1 2]))");
+    ray_t* arg = ray_parse("(concat [3] 0)");
+    TEST_ASSERT(out && !RAY_IS_ERR(out) && arg && !RAY_IS_ERR(arg) && arg->len == 3, "parse");
+    ray_t* walk = ray_list_new(2);
+    walk = ray_list_append(walk, lam);
+    walk = ray_list_append(walk, out);
+    TEST_ASSERT(walk && !RAY_IS_ERR(walk) && walk->len == 2, "(L E)");
+    ray_release(((ray_t**)ray_data(arg))[2]);
+    ((ray_t**)ray_data(arg))[2] = walk;   /* arg takes the walk */
+    ray_release(lam);
+    bool walks = false;
+    ray_t* want = ray_query_dotted_walks_unwrapped_for_test(arg, &walks);
+    TEST_ASSERT(want && !RAY_IS_ERR(want) && walks && dotted_unwrapped_is(want, out), "(concat [3] E)");
+    ray_release(want);
+    for (int64_t nth = 1; nth <= 8; nth++) {
+        for (int64_t count = 1; count <= 2; count++) {
+            ray_heap_gc();
+            TEST_ASSERT_TRUE(ray_mem_trace_begin());
+            walks = false;
+            ray_alloc_fail_set_for_test(nth, count);
+            ray_t* r = ray_query_dotted_walks_unwrapped_for_test(arg, &walks);
+            ray_alloc_fail_set_for_test(0, 0);
+            bool ok = r && (RAY_IS_ERR(r) ? strcmp(ray_err_code(r), "oom") == 0
+                                          : walks && dotted_unwrapped_is(r, out));
+            if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+            ray_error_clear();
+            ray_heap_gc();
+            ray_mem_trace_t tr;
+            ray_mem_trace_end(&tr);
+            if (!ok || tr.net_bytes != 0)
+                fprintf(stderr, "  allocation %lld failed x%lld: %s, %lld bytes left\n", (long long)nth,
+                        (long long)count, ok ? "ok" : "wrong", (long long)tr.net_bytes);
+            TEST_ASSERT(ok, "the rewrite or oom");
+            TEST_ASSERT(tr.net_bytes == 0, "nothing left behind");
+        }
+    }
+    /* past the depth: NULL, no error, the argument is not taken */
+    ray_retain(arg);
+    ray_t* top = arg;
+    for (int i = 0; i < 1100; i++) {
+        ray_t* l = ray_list_new(1);
+        l = ray_list_append(l, top);
+        ray_release(top);
+        TEST_ASSERT(l && !RAY_IS_ERR(l), "nest");
+        top = l;
+    }
+    walks = false;
+    ray_t* r = ray_query_dotted_walks_unwrapped_for_test(top, &walks);
+    TEST_ASSERT(r == NULL, "past the depth: not taken, no error");
+    ray_release(top);
+    ray_release(out);
+    ray_release(arg);
+    PASS();
+}
+#endif
+
+#ifdef DEBUG
 /* #1815: a keyless select writes a computed call head as the builtin's
  * name or the lambda's text it gives.  With each allocation of that
  * rewrite failed in turn, once and twice running, it gives the rewritten
@@ -19894,6 +19977,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/binary_map_oom", test_eval_binary_map_oom, lang_setup, lang_teardown },
     { "lang/eval/typed_map_oom", test_eval_typed_map_oom, lang_setup, lang_teardown },
     { "lang/query/cd_group_expr_oom", test_query_cd_group_expr_oom, lang_setup, lang_teardown },
+    { "lang/query/dotted_walks_unwrapped_oom", test_query_dotted_walks_unwrapped_oom, lang_setup, lang_teardown },
     { "lang/query/name_computed_heads_oom", test_query_name_computed_heads_oom, lang_setup, lang_teardown },
     { "lang/eval/narrow_left_route", test_eval_narrow_left_route, lang_setup, lang_teardown },
     { "lang/eval/narrow_bounded_route", test_eval_narrow_bounded_route, lang_setup, lang_teardown },
