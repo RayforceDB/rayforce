@@ -40,10 +40,16 @@
 ;; a later output does not bind the name: the global is read
 (at (select {r: (first my) my: (sum v) from: t}) 'r) -- [5]
 (at (select {r: (first (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ my 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0)) my: (sum v) from: t}) 'r) -- [5]
-;; a parameter named my wins inside the aggregate
-((fn [my] (at (select {my: (sum v) r: (count (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ my 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0)) from: t}) 'r)) [1 2 3]) -- [3]
-;; ... and is read as the vector it is, as it is shallow
-((fn [my] (at (select {my: (sum v) r: (first (+ my 0)) from: t}) 'r)) [1 2 3]) !- length
+;; a parameter named my wins inside the aggregate: it answers as the same
+;; select with the parameter renamed (zz) does (#3153).  This deep, a free
+;; vector of 3 values over 6 rows is a length error with no collision at
+;; all, where the shallow one below is read whole: a limit of the planner's
+;; walk, not a contract.  When that is lifted both lines give [3]
+((fn [my] (at (select {my: (sum v) r: (count (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ my 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0)) from: t}) 'r)) [1 2 3]) !- length
+((fn [zz] (at (select {my: (sum v) r: (count (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ zz 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0)) from: t}) 'r)) [1 2 3]) !- length
+;; ... shallow, it is read as the vector it is
+((fn [my] (at (select {my: (sum v) r: (first (+ my 0)) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [zz] (at (select {my: (sum v) r: (first (+ zz 0)) from: t}) 'r)) [1 2 3]) -- [1]
 ((fn [my] (at (select {my: (sum v) r: (first (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ my 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0)) from: t}) 'r)) [1 2 3]) !- length
 ;; a quoted name is no output
 (at (select {my: (sum v) r: (count (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list (first (list 'my))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: t}) 'r) -- [6]

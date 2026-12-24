@@ -205,12 +205,24 @@ Only the plain, unquoted name binds this way:
 
 - `(count 'my)` is a quoted symbol, not the output, and still counts the
   source rows.
-- A function parameter named `my` takes precedence over the output, and a
-  `let` of `my` written inside the argument reads its own value.
+- A function parameter, a `let` or a captured local named `my` takes
+  precedence over an aggregate output `my: (sum v)` inside a later
+  aggregate's argument, and a `let` of `my` written inside the argument
+  reads its own value. The aggregate answers as it would with the local
+  under a name no output has, and no other output, such as `n: 7`, changes
+  that ([#3153](https://github.com/RayforceDB/rayforce/issues/3153)). An
+  output that is not itself an aggregate call, `my: (* v 2)` or
+  `my: (+ (sum v) 1)`, is read rather than the local.
+- Outside an aggregate's argument, a later aggregate that names `my` changes
+  nothing. With a local of the name, `r: my`, `(+ my 1)` and a helper's
+  `(f my)` read the output `my: (sum v)`; a builtin that takes its argument
+  whole, as in `(at my 0)` or `(reverse my)`, reads the local. To read one
+  of the two for certain, give the local another name.
 - An output written after the aggregate does not bind the name, so the
   aggregate reads the global `my`.
 - Under `by:` the same reference is the `domain` error of an aggregate of an
-  alias, as the rules below describe.
+  alias, as the rules below describe, unless a local has the name: the
+  aggregate then reads the local.
 
 ```lisp
 (set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
@@ -222,6 +234,10 @@ Only the plain, unquoted name binds this way:
 (at (select {my: (sum v) r: (count 'my) from: t}) 'r)   ; [6]
 (at (select {r: (count my) my: (sum v) from: t}) 'r)    ; [2]
 ((fn [my] (at (select {my: (sum v) r: (count my) from: t}) 'r)) [1 2 3]) ; [3]
+((fn [my] (at (select {my: (sum v) n: 7 r: (count my) from: t}) 'r)) [1 2 3]) ; [3]
+((fn [my] (at (select {my: (sum v) r: (first my) from: t}) 'r)) [7 8 9]) ; [7]
+((fn [my] (at (select {my: (sum v) r: (+ my 1) s: (count my) from: t}) 'r)) [1 2 3]) ; [2101]
+((fn [my] (at (select {my: (sum v) r: (at my 0) s: (count my) from: t}) 'r)) [1 2 3]) ; [1]
 (at (select {my: (sum v) r: (count (do (let my [1 2 3]) my)) from: t}) 'r) ; [3]
 ```
 
