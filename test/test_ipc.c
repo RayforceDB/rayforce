@@ -67,6 +67,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #ifdef __APPLE__
 #include <sys/event.h>
 #endif
@@ -9029,7 +9030,7 @@ static test_result_t reopen_at_destroy(uint16_t port) {
  * The server is this process's own poll, run only while dq_pump waits, and
  * the clients are raw sockets: the state of a deferral is read between any
  * two steps, and a client that reads nothing is under the test's control. */
-typedef struct { ray_sock_t s; int64_t h; int64_t tok; } dq_client_t;
+typedef struct { ray_sock_t s; int64_t h; int64_t tok; size_t sent; } dq_client_t;
 
 static bool dq_pump(const char* q, int64_t want) {
     ray_poll_t* p = (ray_poll_t*)ray_runtime_get_poll();
@@ -9038,6 +9039,25 @@ static bool dq_pump(const char* q, int64_t want) {
         ray_poll_run_for(p, 10);
     }
     return HK_EVAL(q) == want;
+}
+/* Wait until every byte the client sent since `from` is in the server's
+ * socket, unread, so that the next poll turn, or a close hook's send, finds
+ * it all at once, as the test means.  The client's writes reach the server
+ * when the kernel delivers them, which need not be before the server reads
+ * (#3147).  The server reads nothing meanwhile.  Bounded as dq_pump is. */
+static bool dq_arrived(const dq_client_t* c, size_t from) {
+    ray_selector_t* sel = ray_poll_get((ray_poll_t*)ray_runtime_get_poll(), c->h);
+    if (!sel || c->sent < from) return false;
+    int fd = (int)sel->fd, n = 0;
+    int64_t t0 = ray_time_now_ms();
+    while (ioctl(fd, FIONREAD, &n) == 0 && n >= 0 && (size_t)n < c->sent - from) {
+        int64_t left = 4000 - (ray_time_now_ms() - t0);
+        struct pollfd pf = { fd, POLLIN, 0 };
+        if (left <= 0) return false;
+        /* nothing yet: until the first byte; some: in steps until the rest */
+        if (poll(n ? NULL : &pf, n ? 0 : 1, n ? 1 : (int)left) < 0 && errno != EINTR) return false;
+    }
+    return n >= 0 && (size_t)n >= c->sent - from;
 }
 /* This process is also the server. A poll turn that served one client
  * need not have seen the other's request. Keep dispatching until that
@@ -9070,6 +9090,7 @@ static bool dq_connect(int64_t l, dq_client_t* c) {
     HK_EVAL("(set H -1)");
     c->tok = 0;
     c->h = -1;
+    c->sent = 0;
     c->s = ray_sock_connect("127.0.0.1", get_listen_port((ray_sock_t)ray_poll_get(p, l)->fd), 1000);
     if (c->s == RAY_INVALID_SOCK) return false;
     struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
@@ -9081,6 +9102,7 @@ static bool dq_connect(int64_t l, dq_client_t* c) {
 }
 static bool dq_send(dq_client_t* c, uint8_t type, ray_t* v) {
     bool ok = v && wire_send(c->s, type, v) == 0;
+    if (ok) c->sent += sizeof(ray_ipc_header_t) + (size_t)ray_serde_size(v);
     drop(v);
     return ok;
 }
@@ -9105,7 +9127,9 @@ static bool dq_ask_flags(dq_client_t* c, const char* q, uint8_t flags) {
     size_t n = 0;
     if (!dq_frame_add(f, sizeof f, &n, RAY_IPC_MSG_SYNC, ray_str(q, strlen(q)))) return false;
     f[offsetof(ray_ipc_header_t, flags)] = flags;
-    return ray_sock_send(c->s, f, n) == (int64_t)n;
+    if (ray_sock_send(c->s, f, n) != (int64_t)n) return false;
+    c->sent += n;
+    return true;
 }
 /* Ask "slow" and wait until it is the n-th outstanding deferral. */
 static bool dq_slow(dq_client_t* c, int64_t n) {
@@ -9188,9 +9212,11 @@ static test_result_t test_ipc_defer_shutdown(void) {
  * defers would leave a deferral on a freed connection. */
 static test_result_t test_ipc_defer_close_pipelined(void) {
     int64_t l = dq_listen();
-    dq_client_t c;
-    bool up = l >= 0 && dq_connect(l, &c) && dq_slow(&c, 1) && dq_ask(&c, "(set Z 5)") &&
-              dq_ask(&c, "slow") && dq_send(&c, RAY_IPC_MSG_RESP, ray_i64(42));
+    dq_client_t c = { 0 };
+    bool up = l >= 0 && dq_connect(l, &c) && dq_slow(&c, 1);
+    size_t from = c.sent;
+    up = up && dq_ask(&c, "(set Z 5)") && dq_ask(&c, "slow") && dq_send(&c, RAY_IPC_MSG_RESP, ray_i64(42)) &&
+         dq_arrived(&c, from);
     TEST_ASSERT(up, "a request deferred, with two more behind it");
     TEST_ASSERT_EQ_I(HK_EVAL("(do (set .ipc.on.close (fn [h] (set C (+ C 1))"
                              " (set TIMED (try (.ipc.send h \"timed\" 1500) (fn [e] -1))))) 1)"), 1);
@@ -9207,7 +9233,7 @@ static test_result_t test_ipc_defer_close_pipelined(void) {
 
     /* Nothing deferred before the close: a request the hook's send reads is
      * served, but cannot defer while that send waits for its response. */
-    TEST_ASSERT(dq_connect(l, &c) && dq_ask(&c, "slow"), "a request waits unread");
+    TEST_ASSERT(dq_connect(l, &c) && dq_ask(&c, "slow") && dq_arrived(&c, 0), "a request waits unread");
     TEST_ASSERT_EQ_I(HK_EVAL("(do (set C 0) (set TOK 0) (set MSG \"\") (set SYNC .ipc.on.sync)"
                              " (set .ipc.on.sync (fn [m] (try (SYNC m) (fn [e] (do (set MSG (get e 'msg)) 8)))))"
                              " (set .ipc.on.close (fn [h] (set C (+ C 1))"
@@ -9224,8 +9250,8 @@ static test_result_t test_ipc_defer_close_pipelined(void) {
 
     /* Behind the response the request does defer, the send waiting no more:
      * that deferral ends with the connection. */
-    TEST_ASSERT(dq_connect(l, &c) && dq_send(&c, RAY_IPC_MSG_RESP, ray_i64(43)) && dq_ask(&c, "slow"),
-                "a response and a request wait unread");
+    TEST_ASSERT(dq_connect(l, &c) && dq_send(&c, RAY_IPC_MSG_RESP, ray_i64(43)) && dq_ask(&c, "slow") &&
+                dq_arrived(&c, 0), "a response and a request wait unread");
     TEST_ASSERT_EQ_I(HK_EVAL("(do (set C 0) 1)"), 1);
     ray_ipc_close(c.h);
     TEST_ASSERT_EQ_I(HK_EVAL("C"), 1);
@@ -9247,7 +9273,7 @@ static test_result_t test_ipc_defer_behind_response(void) {
     TEST_ASSERT_EQ_I(HK_EVAL("(do (set SYNC .ipc.on.sync) (set R 0) (set .ipc.on.sync (fn [m] (if (== m \"call\")"
                              " (do (set R (.ipc.send (.ipc.handle) \"back\" 1500)) (.ipc.defer 8000)) (SYNC m)))) 1)"), 1);
     TEST_ASSERT(dq_ask(&a, "call") && dq_send(&a, RAY_IPC_MSG_RESP, ray_i64(42)) && dq_ask(&a, "slow") &&
-                dq_ask(&a, "(set Z 5)"), "all of it waits unread");
+                dq_ask(&a, "(set Z 5)") && dq_arrived(&a, 0), "all of it waits unread");
     TEST_ASSERT(dq_pump("(.ipc.deferred)", 1), "the request behind the response deferred");
     TEST_ASSERT_EQ_I(HK_EVAL("R"), 42);
     char fr[DEFER_FRAME_CAP];
@@ -9493,6 +9519,7 @@ static test_result_t dq_order_case(int64_t l, const dq_order_t* k, int round) {
     TEST_ASSERT(dq_ask(&a, "call") && dq_send(&a, RAY_IPC_MSG_RESP, ray_i64(42)) &&
                 dq_ask_flags(&a, k->nested, k->verbose ? RAY_IPC_FLAG_VERBOSE : 0) &&
                 dq_ask(&a, "(set Z (+ Z 5))") && dq_ask(&b, "(+ 1 2)"), "all of it waits unread");
+    TEST_ASSERT(dq_arrived(&a, 0) && dq_arrived(&b, 0), "all of it reached the server");
     ray_query_mem_set_limit(k->mem);
     bool resumed = dq_pump("Z", 5);
     bool answered = resumed && dq_pump_readable(&b);
@@ -9620,7 +9647,7 @@ static test_result_t test_ipc_defer_order_cancel(void) {
         unlink(in);
         unlink(go);
         TEST_ASSERT(dq_ask(&a, "call") && dq_send(&a, RAY_IPC_MSG_RESP, ray_i64(42)) && dq_ask(&a, "fail") &&
-                    dq_ask(&a, "(set Z (+ Z 5))"), "all of it waits unread");
+                    dq_ask(&a, "(set Z (+ Z 5))") && dq_arrived(&a, 0), "all of it waits unread");
         defer_cancel_t c = { .in = in, .go = go, .fd = (int)a.s, .byte = '!' };
         pthread_t tid;
         TEST_ASSERT(pthread_create(&tid, NULL, defer_cancel_fn, &c) == 0, "the canceller runs");
@@ -9747,7 +9774,7 @@ static test_result_t test_ipc_defer_order_other(void) {
              " (do (.ipc.send (.ipc.handle) \"back\" 1500) (+ 1 (.ipc.send %lld \"go\" 3000))) (SYNC m)))) 1)", (long long)b.h);
     TEST_ASSERT_EQ_I(HK_EVAL(src), 1);
     TEST_ASSERT(dq_ask(&a, "call") && dq_send(&a, RAY_IPC_MSG_RESP, ray_i64(42)) && dq_ask(&a, "slow") &&
-                dq_ask(&a, "(set Z 5)"), "all of it waits unread");
+                dq_ask(&a, "(set Z 5)") && dq_arrived(&a, 0), "all of it waits unread");
     pthread_t tid;
     void* ok = NULL;
     TEST_ASSERT(pthread_create(&tid, NULL, dq_other_fn, &b) == 0, "the other client runs");
@@ -9786,8 +9813,8 @@ static test_result_t test_ipc_defer_order_close(void) {
                  how < 2 ? "(.ipc.reply TOK 99)" : "0", how & 1 ? "0" : "(.ipc.close (.ipc.handle))",
                  how < 2 ? "0" : how < 4 ? "(.ipc.reply TOK 99)" : "(raise \"no\")");
         TEST_ASSERT_EQ_I(HK_EVAL(src), 1);
-        TEST_ASSERT(dq_ask(&a, "call") && dq_send(&a, RAY_IPC_MSG_RESP, ray_i64(42)) && dq_ask(&a, "slow"),
-                    "all of it waits unread");
+        TEST_ASSERT(dq_ask(&a, "call") && dq_send(&a, RAY_IPC_MSG_RESP, ray_i64(42)) && dq_ask(&a, "slow") &&
+                    dq_arrived(&a, 0), "all of it waits unread");
         if (how & 1) {
             /* gone already: what it sent is still read, the replies go nowhere */
             ray_sock_close(a.s);
