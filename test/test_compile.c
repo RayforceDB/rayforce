@@ -1502,8 +1502,38 @@ static void nest_effect_check(int* wrong) {
             if (c && !RAY_IS_ERR(c)) ray_release(c);
         }
 }
+/* A helper per level inside one select: each level plans a whole select of
+ * its own, so on a 256 KB stack five of them may meet the reserve and raise
+ * limit, which docs/docs/language/syntax.md allows ("too deep for the stack
+ * that is left").  There, and only there, depth five answers [true true true]
+ * or raises limit with pdT as it was, and the same query one level deep
+ * answers after it.  Every other walk and stack answers five levels. */
+static const char NEST_IN_WRAP[] = "((fn [z] (in 1 z)) ";
+typedef struct { int wrong; int kb; } nest_walks_arg_t;
+/* 1 the answer [true true true] in a table's r, 0 limit, -1 anything else */
+static int nest_in_result(ray_t* r) {
+    if (r && RAY_IS_ERR(r)) return strcmp(ray_err_code(r), "limit") == 0 ? 0 : -1;
+    if (!r || r->type != RAY_TABLE || ray_table_nrows(r) != 3) return -1;
+    ray_t* c = ray_table_get_col(r, ray_sym_intern("r", 1));
+    if (!c || c->type != RAY_BOOL || c->len != 3) return -1;
+    const uint8_t* b = ray_data(c);
+    return b[0] == 1 && b[1] == 1 && b[2] == 1 ? 1 : -1;
+}
+/* pdT still holds n [1 2 3] and k [1 1 2] */
+static bool nest_pdt_kept(void) {
+    static const int64_t want[2][3] = { { 1, 2, 3 }, { 1, 1, 2 } };
+    ray_t* t = ray_eval_str("pdT");
+    bool ok = t && !RAY_IS_ERR(t) && t->type == RAY_TABLE && ray_table_ncols(t) == 2 && ray_table_nrows(t) == 3;
+    for (int i = 0; ok && i < 2; i++) {
+        ray_t* c = ray_table_get_col(t, ray_sym_intern(i ? "k" : "n", 1));
+        ok = c && c->type == RAY_I64 && c->len == 3 && memcmp(ray_data(c), want[i], sizeof want[i]) == 0;
+    }
+    if (t && RAY_IS_ERR(t)) { ray_error_free(t); ray_clear_error_trace(); } else if (t) ray_release(t);
+    return ok;
+}
 static void* nest_walks_worker(void* out) {
-    int* wrong = out;
+    nest_walks_arg_t* arg = out;
+    int* wrong = &arg->wrong;
     ray_vm_t* vm = malloc(sizeof *vm);
     if (!vm) { *wrong = -1; return NULL; }
     ray_vm_init(vm, -1);
@@ -1522,9 +1552,19 @@ static void* nest_walks_worker(void* out) {
                 snprintf(p, 40, "%s", nest_heads[h][1]);
                 ray_t* r = ray_eval_str(text);
                 free(text);
-                /* five levels are too deep for no build but a sanitizer's */
-                if (r && RAY_IS_ERR(r) && depths[d] == 5 && !NEST_SANITIZED && strcmp(ray_err_code(r), "limit") == 0) ++*wrong;
+                bool in_select = h == 0 && strcmp(nest_walks[w].wrap, NEST_IN_WRAP) == 0;
+                if (depths[d] == 5 && !NEST_SANITIZED && in_select) {
+                    int got = nest_in_result(r);
+                    if (got < 0 || (got == 0 && (arg->kb > 256 || !nest_pdt_kept()))) ++*wrong;
+                } else if (r && RAY_IS_ERR(r) && depths[d] == 5 && !NEST_SANITIZED && strcmp(ray_err_code(r), "limit") == 0) ++*wrong;
                 if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
+                if (depths[d] == 5 && !NEST_SANITIZED && in_select && arg->kb == 256) {
+                    char shallow[96];
+                    snprintf(shallow, sizeof shallow, "%s%s%s%s%s", nest_heads[0][0], nest_walks[w].wrap, nest_walks[w].in, nest_walks[w].end, nest_heads[0][1]);
+                    ray_t* s = ray_eval_str(shallow);
+                    if (nest_in_result(s) != 1) ++*wrong;
+                    if (s && RAY_IS_ERR(s)) { ray_error_free(s); ray_clear_error_trace(); } else if (s) ray_release(s);
+                }
             }
     nest_insert_check(wrong);
     nest_sibling_check(wrong);
@@ -1560,14 +1600,14 @@ static test_result_t test_compile_nest_walks_small_stack(void) {
 #if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
         if (kb[i] < 1024) continue;   /* one level of the evaluator takes most of it */
 #endif
-        pthread_attr_t attr; pthread_t worker; int wrong = 0;
+        pthread_attr_t attr; pthread_t worker; nest_walks_arg_t arg = { 0, (int)kb[i] };
         TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
         int rc = pthread_attr_setstacksize(&attr, kb[i] * 1024);
-        if (!rc) rc = pthread_create(&worker, &attr, nest_walks_worker, &wrong);
+        if (!rc) rc = pthread_create(&worker, &attr, nest_walks_worker, &arg);
         pthread_attr_destroy(&attr);
         TEST_ASSERT_EQ_I(rc, 0);
         TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
-        TEST_ASSERT_FMT(wrong == 0, "%d wrong on a stack of %d KB", wrong, (int)kb[i]);
+        TEST_ASSERT_FMT(arg.wrong == 0, "%d wrong on a stack of %d KB", arg.wrong, (int)kb[i]);
     }
     /* what a query kept of the stack it gave back */
     EVAL_I64("(count (select {r: (+ n 1) from: pdT}))", 3);

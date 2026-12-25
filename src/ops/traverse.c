@@ -1041,6 +1041,54 @@ static bool dijkstra_masked(
     return true;
 }
 
+static bool kshort_check_weights(const double* w, int64_t nw, const int64_t* rows,
+                                 int64_t m, int64_t row_end, int64_t* budget,
+                                 int64_t* at, bool* neg);
+
+/* The first of the m weights w[0..m) that is negative, into *at (-1: none).
+ * Paid for and polled by the run of at most RAY_CANCEL_ROWS; read by a flag
+ * per DIJK_FLAG_ROWS, so that the loop vectorizes and a negative weight near
+ * the start ends the scan there.  False: cancelled. */
+#define DIJK_FLAG_ROWS 1024
+static bool dijk_first_negative(const double* w, int64_t m, int64_t* budget, int64_t* at) {
+    *at = -1;
+    for (int64_t lo = 0, hi; lo < m; lo = hi) {
+        hi = kshort_run_end(lo, m);
+        if (kshort_spend(budget, hi - lo)) return false;
+        KSHORT_COUNT(RAY_KSHORT_SETUP, hi - lo);
+        for (int64_t c = lo, ce; c < hi; c = ce) {
+            ce = hi - c > DIJK_FLAG_ROWS ? c + DIJK_FLAG_ROWS : hi;
+            uint64_t bad = 0;
+            for (int64_t i = c; i < ce; i++) bad |= (uint64_t)(w[i] < 0.0);
+            if (RAY_UNLIKELY(bad)) {
+                for (int64_t i = c; i < ce; i++)
+                    if (w[i] < 0.0) { *at = i; return true; }
+            }
+        }
+    }
+    return true;
+}
+
+/* *row is the row of a kept edge whose weight is negative, and the edges
+ * before `from` read rows that hold no negative weight: lowers *row to the
+ * lowest negative row that the edges from..m-1 read.  Stops at row 0, below
+ * which there is none.  False: cancelled. */
+static bool dijk_lowest_negative(const double* w, int64_t nw, const int64_t* rows,
+                                 int64_t from, int64_t m, int64_t* budget, int64_t* row) {
+    for (int64_t lo = from, hi; lo < m && *row > 0; lo = hi) {
+        hi = kshort_run_end(lo, m);
+        if (kshort_spend(budget, hi - lo)) return false;
+        KSHORT_COUNT(RAY_KSHORT_SETUP, hi - lo);
+        int64_t low = *row;
+        for (int64_t i = lo; i < hi; i++) {
+            int64_t r = rows[i];
+            if (r < low && (uint64_t)r < (uint64_t)nw && w[r] < 0.0) low = r;
+        }
+        *row = low;
+    }
+    return true;
+}
+
 ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
                              ray_t* src_val, ray_t* dst_val) {
     ray_op_ext_t* ext = find_ext(g, op->id);
@@ -1067,14 +1115,45 @@ ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
     if (!weight_vec) return ray_error("schema", "dijkstra: the edge properties have no weight column");
     if (weight_vec->type != RAY_F64) return ray_error("schema", "dijkstra: the weight column must be F64");
     double* weights = (double*)ray_data(weight_vec);
+    int64_t n_weights = weight_vec->len;
 
-    /* Dijkstra requires non-negative edge weights */
-    for (int64_t i = 0; i < m; i++) {
-        if (weights[i] < 0.0) {
-            char t[32];
-            ray_snprintf_c(t, sizeof t, "%g", weights[i]);
-            return ray_error("domain", "graph.dijkstra: edge weights must be non-negative, got %s at edge %lld", t, (long long)i);
+    /* a saved CSR may come back without its rowmap (src/store/csr.c) */
+    if (!rel->fwd.rowmap || rel->fwd.rowmap->type != RAY_I64 || rel->fwd.rowmap->len < m)
+        return ray_error("schema", "dijkstra: the graph has no I64 edge row map for its %lld edges", (long long)m);
+    int64_t* fwd_row = (int64_t*)ray_data(rel->fwd.rowmap);
+
+    /* Dijkstra requires non-negative edge weights: those of the edges the
+     * graph kept, which read the weight rows the rowmap names, not the
+     * first m rows once the build dropped some.  A negative one is named by
+     * its row of the table, the lowest when there are several.  Once per
+     * column that passes, remembered with k-shortest's (csr.h). */
+    if (!ray_csr_weights_ok(&rel->fwd, weight_vec)) {
+        int64_t budget = RAY_CANCEL_ROWS, bad = -1, row = -1;
+        bool neg = false;
+        if (m > 0 && ray_csr_row_end(&rel->fwd) == m && m <= n_weights) {
+            /* the build kept all of its m rows, each once (csr.c): the
+             * edges read rows 0..m-1, and the first negative is the lowest */
+            if (!dijk_first_negative(weights, m, &budget, &row))
+                return ray_error("cancel", NULL);
+        } else {
+            if (!kshort_check_weights(weights, n_weights, fwd_row, m, ray_csr_row_end(&rel->fwd),
+                                      &budget, &bad, &neg))
+                return ray_error("cancel", NULL);
+            if (bad >= 0 && !neg)
+                return ray_error("schema", "dijkstra: edge %lld reads weight row %lld, the column has %lld rows",
+                                 (long long)bad, (long long)fwd_row[bad], (long long)n_weights);
+            /* bad is the first edge, in storage order, of a negative weight:
+             * the ones before it read none */
+            row = bad >= 0 ? fwd_row[bad] : -1;
+            if (row > 0 && !dijk_lowest_negative(weights, n_weights, fwd_row, bad + 1, m, &budget, &row))
+                return ray_error("cancel", NULL);
         }
+        if (row >= 0) {
+            char t[32];
+            ray_snprintf_c(t, sizeof t, "%g", weights[row]);
+            return ray_error("domain", "graph.dijkstra: edge weights must be non-negative, got %s at edge %lld", t, (long long)row);
+        }
+        ray_csr_set_weights_ok(&rel->fwd, weight_vec);
     }
 
     /* Allocate working arrays.
@@ -1108,7 +1187,6 @@ ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
 
     int64_t* fwd_off = (int64_t*)ray_data(rel->fwd.offsets);
     int64_t* fwd_tgt = (int64_t*)ray_data(rel->fwd.targets);
-    int64_t* fwd_row = (int64_t*)ray_data(rel->fwd.rowmap);
 
     while (heap_size > 0) {
         if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
