@@ -10875,6 +10875,206 @@ static void scalar_agg_range_free(ray_t* hdr, ray_t** rv, int n) {
     scratch_free(hdr);
 }
 
+/* ---- a pure range in an arm not taken (#3161) ----
+ * scalar_agg_range_value knows a few aggregates of a literal range from
+ * their text.  Others of a range, (avg (til 100000)), (sum (til K)) of a
+ * global K, (sum (* 2 (til n))), are run by the select of the aggregates
+ * alone, and were run, the range made, though the if they are in never
+ * takes them.  Such a range is known to be a vector from its text
+ * (range_form_arg), so no probe makes it to ask whether it is text; and a
+ * slot of the keyless split (split_run) of an aggregate of one, read
+ * only past an if's first test (range_slots_sure), is left out of the
+ * select of the aggregates: once that select has run, the tests, of the
+ * other slots' values, decide whether an output reaches it
+ * (range_slots_reached).  Reached, it is run, once, over its range; not
+ * reached, its column holds its aggregate of the atom 0 (range_form_stub),
+ * of the same type and made without a reduction over a vector, so the
+ * arithmetic over the slots reads them as before, its types the arms'
+ * together (a skipped avg makes 7 the F64 7.0). */
+
+/* Is the name `s` a global holding a numeric atom, not a column of `tbl`,
+ * a local, a dotted or a private name?  `i64`: an i64 one of 0 or more,
+ * a range's length. */
+static bool range_form_name(ray_t* s, ray_t* tbl, bool i64) {
+    if (!s || s->type != -RAY_SYM || (s->attrs & ATTR_QUOTED)) return false;
+    int64_t id = s->i64;
+    if ((tbl && tbl_has_col(tbl, id)) || ray_env_has_lexical_local(id) || ray_sym_is_dotted(id) ||
+        ray_sym_is_private(id)) return false;
+    ray_t* v = ray_env_get(id);
+    if (!v || RAY_IS_ERR(v) || ray_is_lazy(v) || !ray_is_atom(v) || RAY_ATOM_IS_NULL(v)) return false;
+    if (i64) return v->type == -RAY_I64 && v->i64 >= 0;
+    return v->type == -RAY_I64 || v->type == -RAY_F64;
+}
+
+/* `x`, or the number it holds when written as the planner's value
+ * (query_value_atom) or quoted, as a helper's inlining writes a global's,
+ * (quote 100000).  NULL when such a form holds no i64 or f64 atom: a
+ * quoted name, (quote K), is the symbol K, data, not the global K. */
+static ray_t* range_form_const(ray_t* x) {
+    ray_t* v = query_value_atom(x);
+    if (v != x) return v && (v->type == -RAY_I64 || v->type == -RAY_F64) ? v : NULL;
+    if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || x->len != 2) return x;
+    ray_t** el = (ray_t**)ray_data(x);
+    if (walk_head_form(el[0]) != (const void*)ray_quote_fn) return x;
+    return el[1] && (el[1]->type == -RAY_I64 || el[1]->type == -RAY_F64) ? el[1] : NULL;
+}
+
+/* Is `a` (til n), the til builtin where the query runs, of an i64 written
+ * (or as a value, range_form_const) or held by a global
+ * (range_form_name), 0 or more, or +, - or * of such a range and a number,
+ * i64 or f64, written or held so?  Its value is a
+ * vector, i64 or f64 by the number's type whatever n, known without
+ * making it.  `tbl` NULL reads the names as the evaluator does, ignoring
+ * columns. */
+static bool range_form_arg(ray_t* a, ray_t* tbl, int depth) {
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || depth > 8) return false;
+    ray_t** el = (ray_t**)ray_data(a);
+    ray_t* fn = a->len == 2 || a->len == 3 ? fv_head_builtin(a, tbl) : NULL;
+    if (!fn) return false;
+    if (a->len == 2) {
+        ray_t* x = range_form_const(el[1]);
+        if (fn->type != RAY_UNARY || (ray_unary_fn)(uintptr_t)fn->i64 != ray_til_fn || !x) return false;
+        if (x->type == -RAY_I64) return !(x->attrs & ATTR_QUOTED) && x->i64 >= 0;
+        return range_form_name(x, tbl, true);
+    }
+    if (fn->type != RAY_BINARY) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (f != (const void*)ray_add_fn && f != (const void*)ray_sub_fn && f != (const void*)ray_mul_fn) return false;
+    for (int i = 1; i <= 2; i++) {
+        ray_t* s = range_form_const(el[3 - i]);
+        bool num = s && !(s->attrs & ATTR_QUOTED) &&
+                   ((s->type == -RAY_I64 || s->type == -RAY_F64) ? !RAY_ATOM_IS_NULL(s) : range_form_name(s, tbl, false));
+        if (num && range_form_arg(el[i], tbl, depth + 1)) return true;
+    }
+    return false;
+}
+
+/* Is the bound aggregate `e` sum, avg, prod, min, max, count, first or
+ * last (the builtin where the query runs) of such a range?  Asked of one
+ * scalar_agg_range_value does not know. */
+static bool range_slot_agg(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (!el[0] || el[0]->type != -RAY_SYM || (el[0]->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(el[0]->i64))
+        return false;
+    ray_t* fn = fv_head_builtin(e, tbl);
+    if (!fn || fn->type != RAY_UNARY) return false;
+    ray_unary_fn f = (ray_unary_fn)(uintptr_t)fn->i64;
+    if (f != ray_sum_fn && f != ray_avg_fn && f != ray_prod_fn && f != ray_min_fn && f != ray_max_fn &&
+        f != ray_count_fn && f != ray_first_fn && f != ray_last_fn) return false;
+    return range_form_arg(el[1], tbl, 0);
+}
+
+/* `e`, such an aggregate or range, with each (til n) in it the i64 atom
+ * 0, its heads as written: run, it gives without a reduction over any
+ * vector a value of the type the aggregate gives over (til n), (avg 0)
+ * an f64, (sum (* F 0)) of an f64 F an f64.  NULL on oom. */
+static ray_t* range_form_stub(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 10) { if (e) ray_retain(e); return e; }
+    ray_t** el = (ray_t**)ray_data(e);
+    /* a number written as a value stays (range_form_const); a range of two is a til */
+    if (depth > 0 && range_form_const(e) != e) { ray_retain(e); return e; }
+    if (depth > 0 && e->len == 2) return ray_i64(0);
+    ray_t* out = ray_list_new((int32_t)e->len);
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* x = i > 0 ? range_form_stub(el[i], depth + 1) : (ray_retain(el[0]), el[0]);
+        if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); ray_release(out); return NULL; }
+        ray_t* grown = ray_list_append(out, x);
+        ray_release(x);
+        if (!grown || RAY_IS_ERR(grown)) { if (grown) ray_error_free(grown); ray_release(out); return NULL; }
+        out = grown;
+    }
+    return out;
+}
+
+/* Mark in `sure` each hidden name of `ids` that `e`, an output the slots
+ * are bound in, reads where it runs whatever the ifs choose: not only past
+ * an if's first test.  Each slot is written once (agg_arith_rewrite,
+ * scalar_agg_bind_walk).  One walk of each output marks every slot; past
+ * depth 64 each counts as read. */
+static void range_slots_sure(ray_t* e, const int64_t* ids, bool* sure, int n, int depth) {
+    if (!e) return;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return;
+        for (int i = 0; i < n; i++)
+            if (ids[i] == e->i64) sure[i] = true;
+        return;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return;
+    if (depth > 64) {
+        for (int i = 0; i < n; i++) sure[i] = true;
+        return;
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    bool cond = e->len > 2 && ray_is_cond_fn(walk_head_form(el[0]));
+    for (int64_t i = 0; i < (cond ? 2 : e->len); i++) range_slots_sure(el[i], ids, sure, n, depth + 1);
+}
+
+/* Is the if test `t` known from the hidden names alone: atoms written and
+ * names of `ids` not stubbed (stub[i] false), under atomic builtins?  Its
+ * value is then what the select reads, one value. */
+static bool range_test_known(ray_t* t, ray_t* tbl, const int64_t* ids, const bool* stub, int n, int depth) {
+    if (!t || depth > 16) return false;
+    if (t->type == -RAY_SYM) {
+        if (t->attrs & ATTR_QUOTED) return false;
+        for (int i = 0; i < n; i++)
+            if (ids[i] == t->i64) return !stub[i];
+        return false;
+    }
+    if (t->type < 0) return true;
+    if (t->type != RAY_LIST || (t->attrs & ATTR_QUOTED) || t->len < 2) return false;
+    ray_t* fn = fv_head_builtin(t, tbl);
+    if (!fn || (fn->attrs & RAY_FN_SPECIAL_FORM) || !(fn->attrs & RAY_FN_ATOMIC)) return false;
+    ray_t** el = (ray_t**)ray_data(t);
+    for (int64_t i = 1; i < t->len; i++)
+        if (!range_test_known(el[i], tbl, ids, stub, n, depth + 1)) return false;
+    return true;
+}
+
+/* Mark in `reached` each stubbed name of `ids` (stub[i]) that `e` reads as
+ * the evaluator runs it, with the names of `ids` not stubbed bound to
+ * their values in the scope it runs in.  An if whose tests are known
+ * (range_test_known) reaches only the arm they take; any other form, or a
+ * test not known, reaches all its parts; past depth 64 every stub counts
+ * as reached.  One walk marks every slot, each test run at most once, so
+ * a select's outputs cost one run per test they hold, however many slots
+ * are stubbed.  `bools`: a test is known only when its value is a boolean,
+ * as over a one-row table, where the select reads it as a row's choice. */
+static void range_slots_reached(ray_t* e, ray_t* tbl, const int64_t* ids, const bool* stub, bool* reached, int n,
+                                bool bools, int depth) {
+    if (!e) return;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return;
+        for (int i = 0; i < n; i++)
+            if (stub[i] && ids[i] == e->i64) reached[i] = true;
+        return;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return;
+    if (depth > 64) {
+        for (int i = 0; i < n; i++) reached[i] |= stub[i];
+        return;
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    int64_t from = 0;
+    if (e->len > 2 && ray_is_cond_fn(walk_head_form(el[0]))) {
+        int64_t j = 1;
+        for (; j + 1 < e->len; j += 2) {
+            range_slots_reached(el[j], tbl, ids, stub, reached, n, bools, depth + 1);
+            ray_t* v = range_test_known(el[j], tbl, ids, stub, n, 0) ? query_spec_eval(el[j]) : NULL;
+            if (!v || !ray_is_atom(v) || (bools && v->type != -RAY_BOOL)) {
+                if (v) ray_release(v);
+                break;   /* not known: every part past it */
+            }
+            bool truthy = is_truthy(v);
+            ray_release(v);
+            if (truthy) { range_slots_reached(el[j + 1], tbl, ids, stub, reached, n, bools, depth + 1); return; }
+        }
+        from = j + 1 < e->len ? j + 1 : j;
+    }
+    for (int64_t i = from; i < e->len; i++) range_slots_reached(el[i], tbl, ids, stub, reached, n, bools, depth + 1);
+}
+
 static bool agg_arg_is_text(ray_t* a) {
     if (!a) return false;
     if (a->type == -RAY_STR) return true;
@@ -10886,9 +11086,10 @@ static bool agg_arg_is_text(ray_t* a) {
     /* a global alias of a pure builtin is judged as its own name
      * (count_arg_pure, #2545): (GA 'F64 7) as (as 'F64 7) (#2781) */
     if (!count_arg_pure(a, 0) || query_literal_whole_call(a, NULL, NULL, NULL)) return true;
-    /* a literal range is a vector, known without making it (#3143) */
+    /* a literal range is a vector, known without making it (#3143); so is
+     * one of a global's length or scaled (#3161) */
     int64_t n;
-    if (range_lit_arg(a, NULL, &n)) return false;
+    if (range_lit_arg(a, NULL, &n) || range_form_arg(a, NULL, 0)) return false;
     ray_t* v = query_spec_eval(a);
     bool text = !v || v->type == -RAY_STR;
     if (v) ray_release(v);
@@ -51588,6 +51789,64 @@ static ray_t* select_plan_scalar_agg_split(ray_t* dict, ray_t* tbl, unsigned pla
     return split_run(dict, tbl, plan, false);
 }
 
+/* The column `name`, the atom `v` in each row, added to `*one`, the
+ * select's answer.  An error on oom; NULL when done. */
+static ray_t* split_range_add(ray_t** one, int64_t name, ray_t* v) {
+    ray_t* nv = atom_broadcast_vec(v, ray_table_nrows(*one));
+    if (!nv || RAY_IS_ERR(nv)) return nv ? nv : ray_error("oom", NULL);
+    ray_t* grown = ray_table_add_col(*one, name, nv);   /* consumes *one */
+    ray_release(nv);
+    *one = grown && !RAY_IS_ERR(grown) ? grown : NULL;
+    return *one ? NULL : grown ? grown : ray_error("oom", NULL);
+}
+
+/* The slots stub[h] left out of `*one`, the split's row of its other
+ * aggregates (range_slots_sure), each added to it as a column: when an
+ * output of `rws` reaches it once each if's tests read the other slots'
+ * values (range_slots_reached), its value, run as written over its range;
+ * when none does, its aggregate of the atom 0 (range_form_stub), of its
+ * type, made without a reduction over a vector.  An error the run raised,
+ * or oom, `*one` then NULL; NULL when done (#3161). */
+static __attribute__((noinline)) ray_t*
+split_range_slots(ray_t** one, ray_t** rws, int n_rw, ray_t** hexprs, const int64_t* hnames, const bool* stub,
+                  int n_hidden, ray_t* tbl) {
+    if (ray_env_push_scope() != RAY_OK) return ray_env_scope_limit();
+    ray_t* err = NULL;
+    for (int h = 0; h < n_hidden && !err; h++) {
+        if (stub[h]) continue;
+        ray_t* col = ray_table_col(*one, hnames[h]);
+        if (!col || RAY_IS_ERR(col) || ray_len(col) < 1) continue;   /* not known: its tests reach every arm */
+        int alloc = 0;
+        ray_t* a = collection_elem(col, 0, &alloc);
+        if (!a || RAY_IS_ERR(a)) { err = a ? a : ray_error("oom", NULL); break; }
+        if (ray_env_set_local(hnames[h], a) != RAY_OK) err = ray_error("oom", NULL);
+        if (alloc) ray_release(a);
+    }
+    bool reached[64] = { false };
+    int n_stub = 0, n_reached = 0;
+    for (int h = 0; h < n_hidden; h++) n_stub += stub[h];
+    /* each output walked once for all its slots, its tests run once each */
+    for (int r = 0; r < n_rw && !err && n_reached < n_stub; r++) {
+        range_slots_reached(rws[r], tbl, hnames, stub, reached, n_hidden, true, 0);
+        n_reached = 0;
+        for (int h = 0; h < n_hidden; h++) n_reached += reached[h];
+    }
+    ray_env_pop_scope();
+    for (int h = 0; h < n_hidden && !err; h++) {
+        if (!stub[h]) continue;
+        ray_t* x = reached[h] ? hexprs[h] : range_form_stub(hexprs[h], 0);
+        if (!x) { err = ray_error("oom", NULL); break; }
+        ray_t* v = ray_eval(x);
+        if (!reached[h]) ray_release(x);
+        if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+        if (!v || RAY_IS_ERR(v)) { err = v ? v : ray_error("oom", NULL); break; }
+        err = split_range_add(one, hnames[h], v);
+        ray_release(v);
+    }
+    if (err && *one) { ray_release(*one); *one = NULL; }
+    return err;
+}
+
 /* `decided`: an if of the select was decided (split_decide_if), which so
  * reads its aggregates from the one row, as the select as written did. */
 static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
@@ -51774,6 +52033,12 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
          * alone reads the rows as it would, without making the range */
         ray_t* hv_hdr = NULL;
         ray_t** hval = NULL;   /* each slot's value, made when one is known */
+        /* an aggregate of another pure range read only past an if's first
+         * test is left out until the tests reach it (#3161) */
+        bool rstub[CAP] = { false };
+        bool sure[CAP] = { false };
+        bool sure_known = false;
+        int n_rstub = 0;
         for (int h = 0; h < n_hidden; h++) {
             ray_t* x = good ? scalar_agg_range_value(hexprs[h], tbl) : NULL;
             if (x && !RAY_IS_ERR(x) && !hval) {
@@ -51781,11 +52046,28 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
                 if (hval) memset(hval, 0, (size_t)n_hidden * sizeof(ray_t*));
                 else { ray_release(x); x = ray_error("oom", NULL); }
             }
-            ray_t* stub = x && !RAY_IS_ERR(x) ? scalar_agg_range_stub(hexprs[h]) : NULL;
-            if (x && !RAY_IS_ERR(x) && !stub) { ray_release(x); x = ray_error("oom", NULL); }
             if (x && RAY_IS_ERR(x)) { ray_error_free(x); x = NULL; good = false; }
             if (x) hval[h] = x;
-            if (good) good = split_push(ik, &iv, &n_inner, hnames[h], stub ? stub : hexprs[h]);
+            if (good && !x && range_slot_agg(hexprs[h], tbl)) {
+                /* each output walked once for every slot */
+                for (int k = 0; k < n_rw && !sure_known; k++) range_slots_sure(rws[k], hnames, sure, n_hidden, 0);
+                sure_known = true;
+                if (!sure[h]) { rstub[h] = true; n_rstub++; }
+            }
+        }
+        /* with no other aggregate the select of them would not run, nor
+         * its where:; such slots are then run in it as written */
+        int n_other = n_hidden - n_rstub;
+        for (int64_t j = 0; good && n_rstub && !n_other && j < n_inner; j++) {
+            int64_t id = ((int64_t*)ray_data(ik))[j];
+            n_other += id != rid[0] && id != rid[1];
+        }
+        if (!n_other) { memset(rstub, 0, sizeof rstub); n_rstub = 0; }
+        for (int h = 0; good && h < n_hidden; h++) {
+            if (rstub[h]) continue;
+            ray_t* stub = hval && hval[h] ? scalar_agg_range_stub(hexprs[h]) : NULL;
+            if (hval && hval[h] && !stub) { good = false; break; }
+            good = split_push(ik, &iv, &n_inner, hnames[h], stub ? stub : hexprs[h]);
             if (stub) ray_release(stub);
         }
         /* no aggregate left once an if is decided, (if (> (sum c) 9) (sum
@@ -51823,6 +52105,11 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
             if (hval[h]) ray_release(hval[h]);
         }
         if (hv_hdr) scratch_free(hv_hdr);
+        /* a range slot the tests reach: its own value (#3161) */
+        if (RAY_UNLIKELY(n_rstub > 0) && good && one) {
+            ray_t* e = split_range_slots(&one, rws, n_rw, hexprs, hnames, rstub, n_hidden, tbl);
+            if (e) { result = e; good = false; }
+        }
         /* the arithmetic over that one row, in the outputs' order */
         if (good) good = split_push(ok, &ov, &n_outer, rid[0], one);
         if (one) ray_release(one);
@@ -52285,9 +52572,10 @@ static ray_t* query_spec_eval(ray_t* arg) {
  * value is no atom.  A string atom is its characters, as the direct call
  * counts them: *text is set, and the answer is its length. */
 static int64_t count_atom_value(ray_t* arg, bool* text) {
-    /* a literal range is no atom, known without making it (#3143) */
+    /* a literal range is no atom, known without making it (#3143); nor
+     * is one of a global's length or scaled (#3161) */
     int64_t n;
-    if (range_lit_arg(arg, NULL, &n)) { *text = false; return -1; }
+    if (range_lit_arg(arg, NULL, &n) || range_form_arg(arg, NULL, 0)) { *text = false; return -1; }
     ray_t* v = query_spec_eval(arg);
     if (!v) return -1;
     *text = v->type == -RAY_STR;

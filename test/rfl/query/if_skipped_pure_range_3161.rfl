@@ -1,0 +1,169 @@
+;; An if in a keyless select whose arm, past its first test, aggregates a
+;; pure range other than a literal one #3143 knows, (sum (til K)) of a
+;; global K, (sum (* 2 (til n))), (avg (til n)), (prod (til n)), does not
+;; make the range when its tests, of one value, never take that arm, when
+;; the select reads its aggregates from one row (the keyless split): the
+;; slot runs over a range of one, of the same type, so the answer is typed
+;; as before (7.0 beside an avg).  Nor does the planner make such a range
+;; to ask whether it is text (#3161).  Taken arms, tests, other outputs and
+;; their types are as before.  An output read per row (the bind: an arm of
+;; the rows, x) still runs such a slot.
+(set t (table [x] (list [1 2 3 4])))
+(set t0 (table [x] (list (take [1] 0))))
+(set bytes (fn [m] (at m 'allocated-bytes)))
+(set A 16)
+(set B 100000)
+(set F 2.5)
+
+;; the arm not taken: as many bytes for n = 16 as for 100000
+(at (select {r: (if (> (max x) 3) 7 (sum (til B))) from: t}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (sum (til A))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (sum (til B))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) 7 (sum (til B))) from: t where: (> x 2)}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (sum (til A))) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (sum (til B))) from: t where: (> x 2)}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) 7 (sum (* 2 (til 100000)))) from: t}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (sum (* 2 (til 16)))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (sum (* 2 (til 100000)))) from: t}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (sum (* 2 (til 16)))) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (sum (* 2 (til 100000)))) from: t where: (> x 2)}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) 7 (avg (til 100000))) from: t}) 'r) -- [7.0]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (avg (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (avg (til 100000))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) 7 (avg (til 100000))) from: t where: (> x 2)}) 'r) -- [7.0]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (avg (til 16))) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (avg (til 100000))) from: t where: (> x 2)}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) 7 (prod (til 100000))) from: t}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (prod (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (prod (til 100000))) from: t}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (prod (til 16))) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (prod (til 100000))) from: t where: (> x 2)}))) _a) -- 0
+
+;; through a helper: one alone, and one with a statement before its if
+(set a1 (fn [x] (if (> (max x) 3) 7 (avg (til 16)))))
+(set a2 (fn [x] (if (> (max x) 3) 7 (avg (til 100000)))))
+(at (select {r: (a2 x) from: t}) 'r) -- [7.0]
+(set _a (bytes (.mem.ts (select {r: (a1 x) from: t}))))
+(- (bytes (.mem.ts (select {r: (a2 x) from: t}))) _a) -- 0
+(set s1 (fn [x] (let z 1) (if (> (max x) 3) 7 (sum (* 2 (til A))))))
+(set s2 (fn [x] (let z 1) (if (> (max x) 3) 7 (sum (* 2 (til B))))))
+(at (select {r: (s2 x) from: t where: (> x 2)}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (s1 x) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (s2 x) from: t where: (> x 2)}))) _a) -- 0
+(set p1 (fn [x] (let z 1) (if (> (max x) 3) 7 (avg (til 16)))))
+(set p2 (fn [x] (let z 1) (if (> (max x) 3) 7 (avg (til 100000)))))
+(at (select {r: (p2 x) from: t}) 'r) -- [7.0]
+(set _a (bytes (.mem.ts (select {r: (p1 x) from: t}))))
+(- (bytes (.mem.ts (select {r: (p2 x) from: t}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (p1 x) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (p2 x) from: t where: (> x 2)}))) _a) -- 0
+
+;; the arm taken: the aggregate's value and type
+(at (select {r: (if (> (max x) 4) 7 (sum (til A))) from: t}) 'r) -- [120]
+(at (select {r: (if (> (max x) 4) 7 (sum (til B))) from: t}) 'r) -- [4999950000]
+(at (select {r: (if (> (max x) 4) 7 (sum (* 2 (til 16)))) from: t where: (> x 2)}) 'r) -- [240]
+(at (select {r: (if (> (max x) 4) 7 (sum (* 2 (til 100000)))) from: t}) 'r) -- [9999900000]
+(at (select {r: (if (> (max x) 4) 7 (avg (til 16))) from: t}) 'r) -- [7.5]
+(at (select {r: (if (> (max x) 4) 7 (avg (til 100000))) from: t where: (> x 2)}) 'r) -- [49999.5]
+(at (select {r: (if (> (max x) 4) 7 (prod (til 16))) from: t}) 'r) -- [0]
+(at (select {r: (if (> (max x) 4) 7 (sum (* F (til A)))) from: t}) 'r) -- [300.0]
+(at (select {r: (if (> (max x) 4) 7 (max (- 5 (til A)))) from: t}) 'r) -- [5]
+(at (select {r: (s2 x) from: t}) 'r) -- [7]
+(at (select {r: ((fn [x] (let z 1) (if (> (max x) 4) 7 (sum (* 2 (til B))))) x) from: t}) 'r) -- [9999900000]
+(at (select {r: ((fn [x] (if (> (max x) 4) 7 (avg (til 16)))) x) from: t}) 'r) -- [7.5]
+
+;; the types of the arms together, skipped or not
+(type (at (select {r: (if (> (max x) 3) 7 (sum (* F (til A)))) from: t}) 'r)) -- 'F64
+(type (at (select {r: (if (> (max x) 3) 7 (sum (til A))) from: t}) 'r)) -- 'I64
+(at (select {r: (if (> (max x) 3) 7 (avg (til 0))) from: t}) 'r) -- [7.0]
+
+;; a chain, a nested if and arithmetic around them
+(at (select {r: (if (< (max x) 0) 1 (> (max x) 3) 7 (avg (til B))) from: t}) 'r) -- [7.0]
+(at (select {r: (if (< (max x) 0) 1 (> (max x) 4) 7 (avg (til A))) from: t}) 'r) -- [7.5]
+(at (select {r: (if (> (max x) 3) 7 (if (> (min x) 0) (sum (til B)) 0)) from: t}) 'r) -- [7]
+(at (select {r: (if (> (max x) 4) 7 (if (> (min x) 0) (sum (til A)) 0)) from: t}) 'r) -- [120]
+(at (select {r: (* 2 (if (> (max x) 3) 7 (+ 1 (sum (til B))))) from: t}) 'r) -- [14]
+(at (select {r: (* 2 (if (> (max x) 4) 7 (+ 1 (sum (til A))))) from: t}) 'r) -- [242]
+
+;; the range in the test, beside the if, and in another output: computed
+(at (select {r: (if (> (sum (til A)) 3) 7 (sum (til A))) from: t}) 'r) -- [7]
+(at (select {r: (if (> (sum (til A)) 300) 7 (sum (til A))) from: t}) 'r) -- [120]
+(select {r: (if (> (max x) 3) 7 (sum (til A))) s: (sum (til A)) u: (+ (sum (til A)) 1) from: t where: (> x 2)}) -- (table [r s u] (list [7] [120] [121]))
+(select {r: (if (> (max x) 3) 7 (sum (til A))) s: (if (> (max x) 3) (sum (til A)) 7) from: t}) -- (table [r s] (list [7] [120]))
+
+;; many outputs and many slots: each output's tests decided once, for all
+;; its slots; skipped slots stay small, a reached or shared one is computed
+(set _a (bytes (.mem.ts (select {r0: (if (> (max x) 3) 7 (sum (til A))) r1: (if (> (max x) 3) 7 (avg (til A))) r2: (if (> (max x) 3) 7 (prod (* 2 (til A)))) r3: (if (> (max x) 2) 7 (sum (til A))) from: t}))))
+(- (bytes (.mem.ts (select {r0: (if (> (max x) 3) 7 (sum (til B))) r1: (if (> (max x) 3) 7 (avg (til B))) r2: (if (> (max x) 3) 7 (prod (* 2 (til B)))) r3: (if (> (max x) 2) 7 (sum (til B))) from: t}))) _a) -- 0
+(select {r0: (if (> (max x) 3) 7 (sum (til A))) r1: (if (> (max x) 3) 7 (avg (til A))) r2: (if (> (max x) 3) 7 (prod (* 2 (til A)))) r3: (if (> (max x) 3) 7 (sum (til A))) from: t}) -- (table [r0 r1 r2 r3] (list [7] [7.0] [7] [7]))
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (+ (sum (til A)) (avg (* 2 (til A))))) from: t where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (+ (sum (til B)) (avg (* 2 (til B))))) from: t where: (> x 1)}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) 7 (+ (sum (til A)) (avg (* 2 (til A))))) from: t}) 'r) -- [7]
+(at (select {r: (if (> (max x) 4) 7 (+ (sum (til A)) (avg (* 2 (til A))))) from: t}) 'r) -- [135.0]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 9) (sum (til A)) (> (max x) 3) 7 (avg (til A))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 9) (sum (til B)) (> (max x) 3) 7 (avg (til B))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 4) (sum (til A)) (> (max x) 3) (avg (til A)) (prod (til A))) from: t}) 'r) -- [7.5]
+(at (select {r: (if (> (max x) 9) (sum (til A)) (> (max x) 8) (avg (til A)) (prod (* 2 (til A)))) from: t}) 'r) -- [0.0]
+(select {r0: (if (> (max x) 3) 7 (sum (til A))) r1: (if (> (max x) 4) 7 (avg (til A))) r2: (if (> (max x) 3) (prod (til A)) 0) s: (sum (* 2 (til A))) from: t where: (> x 1)}) -- (table [r0 r1 r2 s] (list [7] [7.5] [0] [240]))
+(select {r0: (if (> (max x) 3) 7 (sum (til A))) r1: (if (> (max x) 4) 7 (sum (til A))) from: t}) -- (table [r0 r1] (list [7] [120]))
+(select {r0: (if (> (sum (til A)) 3) 7 (sum (til A))) r1: (if (> (max x) 3) 8 (sum (til A))) from: t}) -- (table [r0 r1] (list [7] [8]))
+
+;; over no rows, and a where: that keeps none: as before
+(at (select {r: (if (> (max x) 3) 7 (avg (til A))) from: t0}) 'r) -- [7.5]
+(at (select {r: (if (< (max x) 3) 7 (avg (til A))) from: t0}) 'r) -- [7.0]
+(at (select {r: (if (> (max x) 3) 7 (sum (til B))) from: t where: (> x 9)}) 'r) -- [4999950000]
+
+;; a name a parameter or a let binds is read as bound, a column by its
+;; name is no global
+(set f1 (fn [A] (at (select {r: (if (> (max x) 4) 7 (sum (til A))) from: t}) 'r)))
+(f1 4) -- [6]
+(set f2 (fn [B] (at (select {r: (if (> (max x) 3) 7 (sum (til B))) from: t}) 'r)))
+(f2 4) -- [7]
+(set tk (table [x A] (list [1 2 3 4] [1 1 1 1])))
+(try (select {r: (if (> (max x) 4) 7 (sum (til A))) from: tk}) (fn [e] (at e 'code))) -- 'type
+(at (select {r: (if (> (max x) 3) 7 (sum (til A))) from: tk}) 'r) -- [7]
+
+;; a range that is no such form keeps its route and its error
+(try (select {r: (if (> (max x) 4) 7 (sum (til F))) from: t}) (fn [e] (at e 'code))) -- (try (til F) (fn [e] (at e 'code)))
+(set M -1)
+(try (select {r: (if (> (max x) 4) 7 (sum (til M))) from: t}) (fn [e] (at e 'code))) -- (try (sum (til M)) (fn [e] (at e 'code)))
+(at (select {r: (if (> (max x) 3) 7 (sum (til M))) from: t}) 'r) -- [7]
+
+;; a quoted name is the symbol, data, not the global it names: the arm
+;; taken keeps its own type and value, as (til 'K) does; a quoted number,
+;; and the global unquoted, are a range's length
+(set K 16)
+(set r (at (select {r: (if (> (max x) 3) 9007199254740993 (avg (til (quote K)))) from: t}) 'r))
+(type r) -- 'I64
+r -- [9007199254740993]
+(at (select {r: (if (> (max x) 3) 9007199254740993 (avg (til (quote K)))) from: t where: (> x 2)}) 'r) -- [9007199254740993]
+(at (select {r: (if (> (max x) 3) 9007199254740993 (avg (til 'K))) from: t}) 'r) -- [9007199254740993]
+(at (select {r: (if (> (max x) 3) 7 (avg (til (quote K)))) from: t}) 'r) -- [7]
+(at (select {r: (if (> (max x) 3) 7 (avg (til 'K))) from: t where: (> x 2)}) 'r) -- [7]
+(at (select {r: (if (> (max x) 3) 7 (sum (* 2 (til (quote K))))) from: t}) 'r) -- [7]
+(at (select {r: (if (> (max x) 3) 7 (avg (* (quote K) (til 3)))) from: t}) 'r) -- [7]
+(try (select {r: (if (> (max x) 4) 7 (avg (til (quote K)))) from: t}) (fn [e] (at e 'code))) -- 'type
+(try (select {r: (if (> (max x) 4) 7 (avg (til 'K))) from: t where: (> x 2)}) (fn [e] (at e 'code))) -- 'type
+(at (select {r: (if (> (max x) 3) 7 (avg (til K))) from: t}) 'r) -- [7.0]
+(at (select {r: (if (> (max x) 3) 7 (avg (til K))) from: t where: (> x 2)}) 'r) -- [7.0]
+(at (select {r: (if (> (max x) 4) 7 (avg (til K))) from: t}) 'r) -- [7.5]
+(at (select {r: (if (> (max x) 3) 7 (avg (til (quote 16)))) from: t}) 'r) -- [7.0]
+(at (select {r: (if (> (max x) 4) 7 (avg (til (quote 16)))) from: t where: (> x 2)}) 'r) -- [7.5]
+
+;; a slot the tests reach is reduced once, over its range, with no
+;; reduction over a range of one before it: it costs less than the same
+;; aggregate beside (max x) in arithmetic, which the select reduces as one
+(set _a (bytes (.mem.ts (select {r: (+ (max x) (avg (til A))) from: t}))))
+(< (bytes (.mem.ts (select {r: (if (> (max x) 4) 7 (avg (til A))) from: t}))) _a) -- true
+(set _a (bytes (.mem.ts (select {r: (+ (max x) (avg (til A))) s: (+ (max x) (avg (* 2 (til A)))) from: t}))))
+(< (bytes (.mem.ts (select {r: (if (> (max x) 4) 7 (avg (til A))) s: (if (> (max x) 4) 8 (avg (* 2 (til A)))) from: t}))) _a) -- true
+(select {r: (if (> (max x) 4) 7 (avg (til A))) s: (if (> (max x) 4) 8 (avg (* 2 (til A)))) from: t}) -- (table [r s] (list [7.5] [15.0]))
+
+;; a test of no other aggregate: the select of the aggregates and its
+;; where: run as written
+(at (select {r: (if (> 1 2) 7 (avg (til A))) from: t}) 'r) -- [7.5]
+(try (select {r: (if (> 1 2) 7 (avg (til A))) from: t where: (> x 'a)}) (fn [e] (at e 'code))) -- (try (select {r: (avg x) from: t where: (> x 'a)}) (fn [e] (at e 'code)))
+
+(set t 0)
+(set t0 0)
+(set tk 0)
