@@ -2684,11 +2684,58 @@ lambda, `0x00` for U8, and `0Nl` for `first` or `last` of a LIST column, as
 of a LIST column, is one cell: `(first l)` over `(list (list 1) …)` is
 `(list (list 1))`. `fold` and `at` of a column read the kept rows, as
 [Running functions under `where:`](#running-functions-under-where) says:
-`(sum (at c [3 2 1 0]))` is the sum of the kept rows at those indexes. A scalar the argument gives stands for every row on
-every keyless route, as `1` does in `(sum 1)`: `(sum (count v))` over four rows
-is `16` whether or not another output is declined, and over a `where:` that
-keeps no row `(max (count v))` is `0Nl`, the empty column's. That holds
-inside arithmetic or an `if` too, and beside outputs that read the rows
+`(sum (at c [3 2 1 0]))` is the sum of the kept rows at those indexes.
+
+In a keyless select, a directly nested aggregate that forms the whole
+output can spread the inner atom over the kept rows
+([#3179](https://github.com/RayforceDB/rayforce/issues/3179)).
+When the inner call is a one-argument aggregate over a column or vector,
+the outer `sum`, `prod`, `count`, `var`, `var_pop`, `stddev` or `dev` sees
+one copy per kept row, even beside a scalar or a column. The exception
+for `count` of a pure atom that reads no column (see below) takes priority:
+with global `B` = `[7 8 9]`, `(count (sum B))` stays `1`, whereas
+`(count (sum v))` counts the kept rows of column `v`. This spreading
+rule applies to atoms. For example, without a filter, if the first cell
+of `l` is `[1 2]`, `(sum (first l))` gives `3`. With a filter, a vector
+cell whose length matches the original row count can itself be filtered
+again on some execution paths.
+
+With `v` = `[1 2 3 4]` and a separate vector `B` = `[7 8 9]`,
+`(sum (sum v))`, `(sum (count v))` and `(sum (count B))` give `40`, `16`
+and `12`. With `where: (> v 2)` they give `14`, `4` and `6`. Beside
+`k: 7` the result has one row, with all three sums zero if no rows pass.
+Beside `w: v` each kept row gets the same answers. Over all four rows,
+`(count (sum v))` gives `4` and `(prod (count v))` gives `256`.
+For the previous mixed projection values (`10`, `4`, `3`, `1` and `4`),
+write `(sum v)`, `(count v)`, `(count B)`, `(count 7)` and `(count v)`, respectively.
+
+The outer `count` also spreads nonnumeric atoms. For a symbol, date or
+GUID column `s`, `(count (first s))` beside `k: 7` now gives `4` on four
+rows and `0` on an empty table or empty filter, instead of `1` in each
+case. Use `(count 7)` for a single value of `1`.
+
+To reduce the inner value only once, you can also select it alone and
+apply the outer function to the resulting one-element column.
+
+This rule does not extend to nested calls inside arithmetic, an `if`
+or a helper. For example, `(+ 1 (sum (sum v)))` gives `11` over those
+four rows. With `(set tot (fn [x] (sum x)))` and a sibling `k: 7`,
+`(sum (tot [2 3]))` and `(tot (sum [2 3]))` both give `5`, while
+`(sum (sum [2 3]))` gives `20`.
+
+For floating-point results, a mixed projection can multiply the inner
+value by the row count for `sum` or raise it to that power for `prod`.
+Rounding can differ from repeated addition or multiplication. Near
+overflow, one calculation can return null while the other stays finite.
+
+The rule for nested sums does not extend to every outer aggregate.
+When no rows pass, `(max (count v))` alone gives `0Nl`, but beside
+`k: 7` it gives `0`. Likewise, `avg` and `first` of that count give
+`0.0` and `0` beside the scalar instead of their empty-column nulls.
+
+A scalar argument such as `1` in `(sum 1)` stands for every kept row.
+Such a plain scalar still spreads inside arithmetic or an `if` and beside
+outputs that read the rows
 ([#2005](https://github.com/RayforceDB/rayforce/issues/2005)): with `c`
 bound to `2` over three rows, `(* (sum c) 2)` is one row, `12` (`0` over no
 row), as an aggregate of the rows inside arithmetic is; `{a: (sum c) r: (* a
