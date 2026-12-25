@@ -34,6 +34,7 @@
 #include "core/pool.h"
 #include "lang/eval.h"
 #include "lang/env.h"
+#include "lang/internal.h"
 #include "lang/format.h"
 #include "lang/parse.h"
 #include "store/col.h"
@@ -47,6 +48,7 @@
 #include "vec/vec.h"
 #include "ops/internal.h"
 #include "ops/rowsel.h"
+#include "ops/colgather.h"
 #include "ops/idxop.h"
 #include "ops/fused_pred.h"
 #include "ops/fused_topk.h"
@@ -5564,6 +5566,209 @@ static test_result_t test_no_materialization_parted(void) {
     return r;
 }
 
+static void sr_wide_fixture(void) {
+    sr_eval_ok("(set i (til 8192))");
+    sr_eval_ok("(set mk (fn [n] (table "
+               "(concat (concat [g keep] (as 'SYMBOL (map (fn [j] (format \"c%\" j)) (til n)))) ['v]) "
+               "(concat (concat (list (% i 128) (< i 4096)) (map (fn [j] (+ j i)) (til n))) (list (% i 8))))))");
+}
+
+#ifdef DEBUG
+/* The index and output table take four allocations. Fail the first
+ * column, then the second with the first already owned by the table. */
+static test_result_t test_wide_filter_head_errors(void) {
+    sr_wide_fixture();
+    ray_t* pred = sr_eval("(< (% i 128) 64)");
+    TEST_ASSERT_TRUE(pred && pred->type == RAY_BOOL);
+    int failures = 0;
+    for (int width = 256; width <= 257; width++) {
+        ray_t* t = sr_eval(width == 256 ? "(mk 253)" : "(mk 254)");
+        TEST_ASSERT_TRUE(t && t->type == RAY_TABLE && ray_table_ncols(t) == width);
+        for (int nth = 5; nth <= 6; nth++) {
+            ray_alloc_fail_set_for_test(nth, 1);
+            ray_t* r = exec_filter_head(t, pred, 2);
+            ray_alloc_fail_set_for_test(0, 0);
+            if (!r || !RAY_IS_ERR(r) || strcmp(ray_err_code(r), "oom")) failures++;
+            sr_drop(r);
+        }
+        ray_table_add_col_fail_for_test(2);
+        ray_t* failed = exec_filter_head(t, pred, 2);
+        ray_table_add_col_fail_for_test(0);
+        TEST_ASSERT_TRUE(failed && RAY_IS_ERR(failed) && !strcmp(ray_err_code(failed), "oom"));
+        sr_drop(failed);
+        ray_t* r = exec_filter_head(t, pred, 2);
+        TEST_ASSERT_TRUE(r && r->type == RAY_TABLE);
+        TEST_ASSERT_EQ_I(ray_table_ncols(r), width);
+        TEST_ASSERT_EQ_I(ray_table_nrows(r), 2);
+        sr_drop(r);
+        sr_drop(t);
+    }
+    sr_drop(pred);
+    TEST_ASSERT_EQ_I(failures, 0);
+    PASS();
+}
+
+static test_result_t test_wide_filter_list_errors(void) {
+    ray_t* t = sr_eval("(table [a b] (list (list [1 2] [3 4]) (list [5 6] [7 8])))");
+    ray_t* pred = sr_eval("[true true]");
+    TEST_ASSERT_TRUE(t && t->type == RAY_TABLE && ray_table_col_idx(t, 0)->type == RAY_LIST);
+    TEST_ASSERT_TRUE(pred && pred->type == RAY_BOOL);
+    ray_test_cancel_at_poll(2);
+    ray_t* r = exec_filter_head(t, pred, 2);
+    ray_test_cancel_at_poll(0);
+    ray_clear_interrupt();
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "cancel"));
+    sr_drop(r);
+    ray_alloc_fail_set_for_test(6, 1);
+    r = exec_filter_head(t, pred, 2);
+    ray_alloc_fail_set_for_test(0, 0);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "oom"));
+    sr_drop(r);
+    ray_table_add_col_fail_for_test(2);
+    r = exec_filter_head(t, pred, 2);
+    ray_table_add_col_fail_for_test(0);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "oom"));
+    sr_drop(r);
+    sr_drop(pred);
+    sr_drop(t);
+    PASS();
+}
+#endif
+
+/* Sparse matches in 68 morsels trigger parallel gathering by column.
+ * Reuse three encoded sources to keep the wide fixture small. */
+static test_result_t test_wide_filter_parallel(void) {
+    sr_eval_ok("(set i (til 69632))");
+    sr_eval_ok("(.db.splayed.set \"" SR_TMP "/par/\" "
+               "(table [a b c] (list i (+ i 1) (+ i 2))) {compress: true})");
+    ray_t* src = sr_eval("(.db.splayed.get \"" SR_TMP "/par/\")");
+    TEST_ASSERT_TRUE(src && src->type == RAY_TABLE);
+    ray_t* t = ray_table_new(304);
+    for (int c = 0; c < 304; c++) {
+        char name[16];
+        int len = snprintf(name, sizeof name, "c%d", c);
+        t = ray_table_add_col(t, ray_sym_intern(name, len), ray_table_get_col_enc_idx(src, c % 3));
+        TEST_ASSERT_TRUE(t && t->type == RAY_TABLE);
+    }
+    ray_t* pred = sr_eval("(== (% i 128) 0)");
+    TEST_ASSERT_TRUE(pred && pred->type == RAY_BOOL);
+    ray_t* sel = ray_rowsel_from_pred(pred);
+    TEST_ASSERT_NOT_NULL(sel);
+    int idx[] = { 0, 256, 302 };
+    int64_t keep[3];
+    for (int k = 0; k < 3; k++) keep[k] = ray_table_col_name(t, idx[k]);
+    for (int narrow = 0; narrow <= 1; narrow++) {
+        uint64_t before = ray_col_test_gather_par();
+        ray_t* r = sel_compact(NULL, t, sel, narrow ? keep : NULL, narrow ? 3 : 0);
+        TEST_ASSERT_TRUE(r && r->type == RAY_TABLE);
+        if (ray_pool_par_dispatch_ok(ray_pool_get(), 544, 64))
+            TEST_ASSERT_EQ_U(ray_col_test_gather_par(), before + 1);
+        TEST_ASSERT_EQ_I(ray_table_ncols(r), narrow ? 3 : 304);
+        for (int c = 0; c < ray_table_ncols(r); c++) {
+            int source = narrow ? idx[c] : c;
+            TEST_ASSERT_EQ_I(ray_table_col_name(r, c), ray_table_col_name(t, source));
+            ray_t* col = ray_table_col_idx(r, c);
+            TEST_ASSERT_TRUE(col && col->type == RAY_I64 && col->len == 544);
+            for (int j = 0; j < 544; j++)
+                TEST_ASSERT_EQ_I(((int64_t*)ray_data(col))[j], j * 128 + source % 3);
+        }
+        sr_drop(r);
+    }
+    ray_rowsel_release(sel);
+    sr_drop(pred); sr_drop(t); sr_drop(src);
+    PASS();
+}
+
+/* #3205: the last column is the value, across the old 256-column boundary.
+ * Segment counters are cumulative, so finish the cold-column checks
+ * before running any fallback that intentionally gathers every column. */
+static test_result_t test_parted_wide_filter(void) {
+    sr_wide_fixture();
+    static const int widths[] = { 256, 257, 304 };
+    static const char* const pred[] = { "(< g 64)", "(>= g 0)", "(< g 0)" };
+    static const int want[] = { 28672, 57344, 0 };
+    static const struct { const char* expr; int fallback_sum; bool capture; } cases[] = {
+        { "(sum v)", 0, false }, { "((fn [] (sum v)))", 0, false }, { "((fn [x] (sum x)) v)", 0, false },
+        { "((fn [c0] (sum c0)) v)", 0, false }, { "((fn [c0] (sum (+ v c0))) 0)", 0, false },
+        { "((fn [] (sum (+ c0 v))))", 0, true },
+        { "((fn [x] (sum (+ x v))) c0)", 0, true },
+        { "((fn [x] (sum (+ x v))) (+ c0 0))", 0, true },
+        /* Unknown reads keep everything. A parameter can hide a builtin
+         * and a named helper reads v without the output mentioning it. */
+        { "((fn [sum] (sum v)) max)", 448, false }, { "((fn [] (eval 7)))", 896, false },
+        { "((fn [] (helper)))", 28672, false }, { "((fn [] (count (quote v))))", 128, false },
+    };
+    sr_eval_ok("(set helper (fn [] (sum v)))");
+    sr_eval_ok("(set v 999)");   /* a free v still reads the group's rows */
+    for (int w = 0; w < 3; w++) {
+        int width = widths[w];
+        for (int p = 1; p <= 2; p++)
+            sr_evalf_ok("(.db.splayed.set \"" SR_TMP "/w%d/2024.01.0%d/t/\" (mk %d) {compress: true})",
+                        width, p, width - 4);
+        sr_evalf_ok("(set T (.db.parted.get \"" SR_TMP "/w%d\" 't))", width);
+        for (size_t e = 0; e < sizeof cases / sizeof *cases; e++) for (int f = 0; f < 3; f++) {
+            int fallback = cases[e].fallback_sum;
+            if (fallback && (width != 257 || f != 0)) continue;
+            /* Reopen for each capture so a previous read cannot warm c0. */
+            if (cases[e].capture) {
+                ray_parted_cache_clear();
+                sr_evalf_ok("(set T (.db.parted.get \"" SR_TMP "/w%d\" 't))", width);
+            }
+            char q[160];
+            snprintf(q, sizeof q, "%s(sum (at (select {r: %s from: T where: %s by: [g keep]}) 'r))%s",
+                     cases[e].capture ? "((fn [c0] " : "", cases[e].expr, pred[f], cases[e].capture ? ") 0)" : "");
+#ifdef DEBUG
+            uint64_t before = ray_filter_test_cols_gathered();
+#endif
+            ray_t* r = sr_eval(q);
+            int expected = fallback ? fallback : want[f];
+            TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == expected,
+                            "width %d, %.150s expected %d", width, q, expected);
+            sr_drop(r);
+#ifdef DEBUG
+            uint64_t gathered = ray_filter_test_cols_gathered() - before;
+            TEST_ASSERT_FMT(f != 0 || gathered == (uint64_t)(fallback ? width : 3),
+                            "width %d, %.150s gathered %llu columns", width, q, (unsigned long long)gathered);
+#endif
+            if (fallback) continue;
+            for (int j = 0; j < width - 4; j++) {
+                char name[16];
+                snprintf(name, sizeof name, "c%d", j);
+                uint64_t full;
+                uint64_t dec = sr_col_dec_any(name, &full);
+                TEST_ASSERT_FMT(full && !dec, "width %d, %.150s decoded %llu bytes of %.15s",
+                                width, q, (unsigned long long)dec, name);
+            }
+        }
+        for (int limited = 0; limited < 2; limited++) {
+            ray_t* r = sr_eval(limited ? "(select {from: T where: (< g 64) take: 2})"
+                                       : "(select {from: T where: (< g 64)})");
+            TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_TABLE);
+            TEST_ASSERT_EQ_I(ray_table_ncols(r), width);
+            TEST_ASSERT_EQ_I(ray_table_nrows(r), limited ? 2 : 8192);
+            ray_t* t = sr_eval("T");
+            ray_t* dates = sr_eval("[2024.01.01 2024.01.02]");
+            TEST_ASSERT_TRUE(dates && dates->type == RAY_DATE && dates->len == 2);
+            for (int c = 0; c < width; c++) {
+                int64_t name = ray_table_col_name(t, c);
+                TEST_ASSERT_EQ_I(ray_table_col_name(r, c), name);
+                ray_t* col = ray_table_get_col(r, name);
+                TEST_ASSERT_TRUE(col && !RAY_IS_ERR(col));
+                TEST_ASSERT_EQ_I(col->len, ray_table_nrows(r));
+                TEST_ASSERT_EQ_I(col->type, c == 0 ? RAY_DATE : c == 2 ? RAY_BOOL : RAY_I64);
+                for (int j = 0; j < col->len; j++) {
+                    int i = j % 4096 / 64 * 128 + j % 64;
+                    if (c == 0) TEST_ASSERT_EQ_I(((int32_t*)ray_data(col))[j], ((int32_t*)ray_data(dates))[j / 4096]);
+                    else if (c == 2) TEST_ASSERT_EQ_I(((uint8_t*)ray_data(col))[j], i < 4096);
+                    else TEST_ASSERT_EQ_I(((int64_t*)ray_data(col))[j], c == 1 ? i % 128 : c == width - 1 ? i % 8 : i + c - 3);
+                }
+            }
+            sr_drop(dates); sr_drop(t); sr_drop(r);
+        }
+    }
+    PASS();
+}
+
 /* Task 17e (#769): a parted select that groups after a where: gathers the
  * selected rows of the columns its by: and outputs read, not of every
  * column.  The ClickBench q11, q14 and q23 shapes (a count(distinct)
@@ -6812,6 +7017,12 @@ const test_entry_t scanrange_entries[] = {
     { "scanrange/idx_info_report",    test_idx_info_report,    srr_setup, srr_teardown },
     { "scanrange/no_materialization", test_no_materialization, srr_setup, srr_teardown },
     { "scanrange/no_materialization_parted", test_no_materialization_parted, srr_setup, srr_teardown },
+#ifdef DEBUG
+    { "scanrange/wide_filter_head_errors", test_wide_filter_head_errors, sr_rt_setup, sr_rt_teardown },
+    { "scanrange/wide_filter_list_errors", test_wide_filter_list_errors, sr_rt_setup, sr_rt_teardown },
+#endif
+    { "scanrange/wide_filter_parallel", test_wide_filter_parallel, sr_rt_setup, sr_rt_teardown },
+    { "scanrange/parted_wide_filter", test_parted_wide_filter, sr_rt_setup, sr_rt_teardown },
     { "scanrange/parted_eval_group_keep", test_parted_eval_group_keep, srr_setup, srr_teardown },
     { "scanrange/count_and",          test_count_and,          srr_setup, srr_teardown },
     { "scanrange/parted_nullable_stats", test_parted_nullable_stats, srr_setup, srr_teardown },

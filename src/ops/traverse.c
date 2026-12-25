@@ -2766,15 +2766,48 @@ static inline int64_t kshort_node(const int64_t* fwd_tgt, const int64_t* p, int6
     return j ? fwd_tgt[p[j]] : p[0];
 }
 
-/* True: the paths a and b, from the same source, visit the same len nodes.
- * Paths are told apart by their nodes, not by which parallel edge they
- * take. */
-static bool kshort_same_nodes(const int64_t* fwd_tgt, const int64_t* a,
-                              const int64_t* b, int64_t len) {
-    for (int64_t r = 1; r < len; r++)
+/* True: the paths a and b, from the same source, visit the same nodes
+ * from..to-1.  Paths are told apart by their nodes, not by which parallel
+ * edge they take. */
+static inline bool kshort_same_nodes(const int64_t* fwd_tgt, const int64_t* a,
+                                     const int64_t* b, int64_t from, int64_t to) {
+    for (int64_t r = from; r < to; r++)
         if (a[r] != b[r] && fwd_tgt[a[r]] != fwd_tgt[b[r]]) return false;
     return true;
 }
+
+/* Scans of found and pending paths are paid for from the cancel budget: a
+ * path looked at costs 1, and its nodes compared their number.  When a path
+ * and its nodes cost at most RAY_CANCEL_ROWS, a run of whole paths is paid
+ * for before it is compared (kshort_scan_step paths, all at the full price);
+ * a longer path is compared by kshort_same_paid, which pays for a run of at
+ * most RAY_CANCEL_ROWS nodes before it compares them, so that no comparison
+ * holds off a cancel. */
+static inline int64_t kshort_scan_step(int64_t len) {
+    return len < RAY_CANCEL_ROWS ? RAY_CANCEL_ROWS / (1 + len) : 1;
+}
+
+/* 1: the paths a and b, from the same source, visit the same len nodes, 0:
+ * not, -1: cancelled.  Counted as RAY_KSHORT_PREFIX for the root path of a
+ * spur, else as RAY_KSHORT_POOL. */
+static int kshort_same_paid(const int64_t* fwd_tgt, const int64_t* a, const int64_t* b,
+                            int64_t len, bool prefix, int64_t* budget) {
+    (void)prefix;
+    for (int64_t lo = 0, hi; lo < len; lo = hi) {
+        hi = kshort_run_end(lo, len);
+        if (kshort_spend(budget, hi - lo)) return -1;
+        KSHORT_COUNT(prefix ? RAY_KSHORT_PREFIX : RAY_KSHORT_POOL, hi - lo);
+        if (!kshort_same_nodes(fwd_tgt, a, b, lo ? lo : 1, hi)) return 0;
+    }
+    return 1;
+}
+
+#ifdef DEBUG
+int ray_kshort_same_for_test(const int64_t* fwd_tgt, const int64_t* a, const int64_t* b,
+                             int64_t len, int64_t* budget) {
+    return kshort_same_paid(fwd_tgt, a, b, len, false, budget);
+}
+#endif
 
 /* The edges of a search's path from `from` to dst, in order, into out[0..cap);
  * returns their count, -1 when more than cap (parent links that cycle). */
@@ -2841,6 +2874,63 @@ static __attribute__((noinline)) bool kshort_check_weights(const double* w, int6
     return true;
 }
 
+/* The pool of k-shortest: K rows of n, found paths and pending candidates
+ * together.  Rows [0, found) hold the found paths, in order, and rows
+ * [found, found+pending) the pending ones; a row's nodes, length and cost
+ * are indexed by the row, so they move together.  Its scans are paid for
+ * as above kshort_scan_step. */
+
+/* 1: the path p of len nodes visits the same nodes as one of the paths in
+ * rows [from, to), 0: none, -1: cancelled. */
+static int kshort_pool_has(const int64_t* fwd_tgt, const int64_t* rows, int64_t n,
+                           const int64_t* lens, int64_t from, int64_t to,
+                           const int64_t* p, int64_t len, int64_t* budget) {
+    bool whole = len < RAY_CANCEL_ROWS;   /* paths paid for with their nodes */
+    int64_t per = whole ? 1 + len : 1, step = kshort_scan_step(len);
+    for (int64_t lo = from, hi; lo < to; lo = hi) {
+        hi = to - lo > step ? lo + step : to;
+        if (kshort_spend(budget, (hi - lo) * per)) return -1;
+        KSHORT_COUNT(RAY_KSHORT_POOL, (hi - lo) * per);
+        for (int64_t c = lo; c < hi; c++) {
+            if (lens[c] != len) continue;
+            const int64_t* q = &rows[c * n];
+            if (whole) {
+                if (kshort_same_nodes(fwd_tgt, q, p, 1, len)) return 1;
+            } else {
+                int same = kshort_same_paid(fwd_tgt, q, p, len, false, budget);
+                if (same) return same;
+            }
+        }
+    }
+    return 0;
+}
+
+/* The row in [from, to) (not empty) of the cheapest path (dearest false) or
+ * the dearest (true), into *at; of equal costs, any.  False: cancelled. */
+static bool kshort_pool_pick(const double* costs, int64_t from, int64_t to,
+                             bool dearest, int64_t* budget, int64_t* at) {
+    int64_t best = from;
+    for (int64_t lo = from, hi; lo < to; lo = hi) {
+        hi = kshort_run_end(lo, to);
+        if (kshort_spend(budget, hi - lo)) return false;
+        KSHORT_COUNT(RAY_KSHORT_POOL, hi - lo);
+        for (int64_t c = lo; c < hi; c++)
+            if (dearest ? costs[c] > costs[best] : costs[c] < costs[best]) best = c;
+    }
+    *at = best;
+    return true;
+}
+
+/* Swaps rows a and b of the pool, through tmp (n nodes). */
+static void kshort_pool_swap(int64_t* rows, int64_t n, int64_t* lens, double* costs,
+                             int64_t a, int64_t b, int64_t* tmp) {
+    memcpy(tmp, &rows[a * n], (size_t)lens[a] * sizeof(int64_t));
+    memcpy(&rows[a * n], &rows[b * n], (size_t)lens[b] * sizeof(int64_t));
+    memcpy(&rows[b * n], tmp, (size_t)lens[a] * sizeof(int64_t));
+    int64_t l = lens[a]; lens[a] = lens[b]; lens[b] = l;
+    double c = costs[a]; costs[a] = costs[b]; costs[b] = c;
+}
+
 /* exec_k_shortest: Yen's k-shortest paths via iterative masked Dijkstra */
 ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
                                ray_t* src_val, ray_t* dst_val) {
@@ -2895,31 +2985,30 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
      * found path */
     int64_t*      next_set  = (int64_t*)ray_scratch_arena_push(&arena, (size_t)K * sizeof(int64_t));
 
-    /* Path storage: K paths, each up to n nodes (as kshort_node() reads them) */
+    /* The pool (above kshort_pool_has): K rows of up to n nodes (as
+     * kshort_node() reads them), for the found paths and the pending
+     * candidates, never more than K together.  With k paths found only K-k
+     * more are returned, so a candidate that costs at least as much as K-k
+     * pending ones is never needed: once the pool is full, a new candidate
+     * takes the row of the dearest pending one if it is cheaper, and is
+     * dropped if not.  Which of equal-cost paths is kept is unspecified. */
     int64_t* paths_data = (int64_t*)ray_scratch_arena_push(&arena, (size_t)K * (size_t)n * sizeof(int64_t));
     int64_t* path_lens  = (int64_t*)ray_scratch_arena_push(&arena, (size_t)K * sizeof(int64_t));
     double*  path_costs = (double*)ray_scratch_arena_push(&arena, (size_t)K * sizeof(double));
-
-    /* Candidate storage */
-    int64_t max_cand = (int64_t)K * n;
-    if (max_cand > 4096) max_cand = 4096;
-    int64_t* cand_data  = (int64_t*)ray_scratch_arena_push(&arena, (size_t)max_cand * (size_t)n * sizeof(int64_t));
-    int64_t* cand_lens  = (int64_t*)ray_scratch_arena_push(&arena, (size_t)max_cand * sizeof(int64_t));
-    double*  cand_costs = (double*)ray_scratch_arena_push(&arena, (size_t)max_cand * sizeof(double));
 
     /* Temp buffer for path reconstruction */
     int64_t* tmp_path = (int64_t*)ray_scratch_arena_push(&arena, (size_t)n * sizeof(int64_t));
 
     if (!dist_arr || !parent || !par_edge || !vis || !heap || !node_mask ||
         !next_set ||
-        !paths_data || !path_lens || !path_costs ||
-        !cand_data || !cand_lens || !cand_costs || !tmp_path) {
+        !paths_data || !path_lens || !path_costs || !tmp_path) {
         ray_scratch_arena_reset(&arena);
         return ray_error("oom", NULL);
     }
 
     int64_t num_found = 0;
     int64_t num_cand  = 0;
+    int64_t dearest   = -1;   /* the row of the dearest pending path, -1: not known */
     int64_t budget    = RAY_CANCEL_ROWS;   /* work left before the next cancel poll */
 
     /* Every kept edge, reached or not, must have a weight row; like
@@ -2996,11 +3085,27 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
              * path: every parallel edge to it, so the search cannot find
              * the same nodes again over another of them */
             int64_t n_next = 0;
-            for (int64_t j = 0; j < num_found; j++) {
-                int64_t* pj = &paths_data[j * n];
-                if (path_lens[j] <= i + 1) continue;
-                if (pj != prev_path && !kshort_same_nodes(fwd_tgt, pj, prev_path, i + 1)) continue;
-                next_set[n_next++] = fwd_tgt[pj[i + 1]];
+            bool whole = i + 1 < RAY_CANCEL_ROWS;   /* as in kshort_pool_has */
+            int64_t per = whole ? i + 2 : 1, step = kshort_scan_step(i + 1);
+            for (int64_t lo = 0, hi; lo < num_found; lo = hi) {
+                hi = num_found - lo > step ? lo + step : num_found;
+                if (kshort_spend(&budget, (hi - lo) * per)) goto cancelled;
+                KSHORT_COUNT(RAY_KSHORT_PREFIX, (hi - lo) * per);
+                for (int64_t j = lo; j < hi; j++) {
+                    int64_t* pj = &paths_data[j * n];
+                    if (path_lens[j] <= i + 1) continue;
+                    if (pj != prev_path) {
+                        if (whole) {
+                            if (!kshort_same_nodes(fwd_tgt, pj, prev_path, 1, i + 1)) continue;
+                        } else {
+                            int same = kshort_same_paid(fwd_tgt, pj, prev_path, i + 1, true,
+                                                        &budget);
+                            if (same < 0) goto cancelled;
+                            if (!same) continue;
+                        }
+                    }
+                    next_set[n_next++] = fwd_tgt[pj[i + 1]];
+                }
             }
 
             /* Dijkstra from spur to dst with masks, from the root path's
@@ -3011,7 +3116,16 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
             double total_cost = dist_arr[dst_id];
             if (total_cost == INFINITY) continue;
 
-            if (num_cand >= max_cand) continue;
+            /* The row it goes to: a free one, else the dearest pending
+             * one's, if it costs more */
+            int64_t at = num_found + num_cand;
+            if (at == K) {
+                if (dearest < 0 &&
+                    !kshort_pool_pick(path_costs, num_found, K, true, &budget, &dearest))
+                    goto cancelled;
+                if (!(total_cost < path_costs[dearest])) continue;
+                at = dearest;
+            }
 
             /* Candidate: root path prev_path[0..i], then the spur path */
             memcpy(tmp_path, prev_path, (size_t)(i + 1) * sizeof(int64_t));
@@ -3020,48 +3134,31 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
             if (spur_hops < 0) continue;
             int64_t total_len = i + 1 + spur_hops;
 
-            /* Check for duplicate candidates */
-            bool dup = false;
-            for (int64_t c = 0; c < num_cand && !dup; c++) {
-                if (cand_lens[c] == total_len &&
-                    kshort_same_nodes(fwd_tgt, &cand_data[c * n], tmp_path, total_len))
-                    dup = true;
-            }
-            /* Check against already-found paths */
-            for (int64_t f = 0; f < num_found && !dup; f++) {
-                if (path_lens[f] == total_len &&
-                    kshort_same_nodes(fwd_tgt, &paths_data[f * n], tmp_path, total_len))
-                    dup = true;
-            }
+            /* Not a pending or found path again */
+            int dup = kshort_pool_has(fwd_tgt, paths_data, n, path_lens, 0,
+                                      num_found + num_cand, tmp_path, total_len, &budget);
+            if (dup < 0) goto cancelled;
             if (dup) continue;
 
-            memcpy(&cand_data[num_cand * n], tmp_path, (size_t)total_len * sizeof(int64_t));
-            cand_lens[num_cand] = total_len;
-            cand_costs[num_cand] = total_cost;
-            num_cand++;
+            memcpy(&paths_data[at * n], tmp_path, (size_t)total_len * sizeof(int64_t));
+            path_lens[at] = total_len;
+            path_costs[at] = total_cost;
+            if (at == num_found + num_cand) num_cand++;
+            else dearest = -1;
         }
 
         if (num_cand == 0) break;
 
-        /* Pick cheapest candidate */
-        int64_t best = 0;
-        for (int64_t c = 1; c < num_cand; c++) {
-            if (cand_costs[c] < cand_costs[best]) best = c;
-        }
-
-        memcpy(&paths_data[(int64_t)k * n], &cand_data[best * n],
-               (size_t)cand_lens[best] * sizeof(int64_t));
-        path_lens[k] = cand_lens[best];
-        path_costs[k] = cand_costs[best];
+        /* The cheapest pending path is path k: it trades rows with the
+         * pending path in row k */
+        int64_t best;
+        if (!kshort_pool_pick(path_costs, num_found, num_found + num_cand, false,
+                              &budget, &best))
+            goto cancelled;
+        if (best != num_found)
+            kshort_pool_swap(paths_data, n, path_lens, path_costs, best, num_found, tmp_path);
+        dearest = -1;
         num_found++;
-
-        /* Remove used candidate (swap with last) */
-        if (best < num_cand - 1) {
-            memcpy(&cand_data[best * n], &cand_data[(num_cand - 1) * n],
-                   (size_t)cand_lens[num_cand - 1] * sizeof(int64_t));
-            cand_lens[best] = cand_lens[num_cand - 1];
-            cand_costs[best] = cand_costs[num_cand - 1];
-        }
         num_cand--;
     }
 

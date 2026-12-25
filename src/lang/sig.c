@@ -410,6 +410,9 @@ static const ray_sig_entry_t sigs[] = {
     {".repl.complete", "(.repl.complete <prefix: str>)",
      "Sorted names (builtins, keywords, session bindings) that start with a prefix"},
     /* docs: . See [`.repl.complete`](../namespaces/repl.md#repl-complete) */
+    {".repl.search", "(.repl.search <text: str>)",
+     "Find public builtins by name, summary or usage"},
+    /* docs: . See [`.repl.search`](../namespaces/repl.md#repl-search) */
     {".repl.signature", "(.repl.signature <name: sym>)",
      "How a named global is called: kind, calling convention, special form, lambda parameters, documented usage; calls nothing"},
     /* docs: . See [`.repl.signature`](../namespaces/repl.md#repl-signature) */
@@ -698,7 +701,7 @@ static const ray_sig_entry_t own_sigs[] = {
     {".ipc.open", "(.ipc.open <address: str, \"host:port[:user:password]\"> [<timeout-ms: int, or options: dict of timeout, compress, keepalive, transport>])",
      "Open a connection to host:port (optional connect timeout in ms, or an options dict with `timeout`, `compress`, `keepalive`, `transport`), returns handle"},
     {".ipc.handle", "(.ipc.handle [<handle: i32 or i64>])",
-     "Current connection handle inside any `.ipc.on.*` hook, `-1` outside"},
+     "Current connection handle inside any `.ipc.on.*` hook or `.ipc.send.cb` callback, `-1` outside"},
     /* docs: ; given a live connection handle, that connection's view (`inbound`, `transport`, `limit_bytes`, `limit_frames`, `queued_bytes`, `queued_frames`, `hwm_bytes`) */
     {".ipc.handles", "(.ipc.handles)",
      "Every open IPC connection of this process as a table, one row per connection in handle order: the columns of `(.ipc.handle h)` and `opened`, when it was accepted or opened. Allowed under `-U`"},
@@ -880,6 +883,8 @@ static const ray_sig_entry_t own_sigs[] = {
      "Evaluate an expression and return the elapsed time in milliseconds"},
     {".ipc.send", "(.ipc.send <handle: i32 or i64> <message: any serializable value> [<timeout-ms: int, > 0 or 0N>])",
      "Send a value over an IPC handle (sync request); optional third argument is a deadline in ms"},
+    {".ipc.send.cb", "(.ipc.send.cb <handle: i32 or i64> <message: any serializable value> <fn: lambda of one argument> [<timeout-ms: int, > 0 or 0N>])",
+     "Send a sync request without waiting: returns null at once, and fn gets the reply later from the poll loop (an error as the dict try gives), or an io error at the deadline or when the connection closes first"},
     {"do", "(do <expr>...)",
      "Sequential execution, returns last value"},
     /* docs: . Inside a query the earlier forms run once per query, over the selected rows, and the last form is planned as if alone, seeing their `let`s; under `by:` a `do` holding a `let` of a group's value (an aggregate of the rows) answers as the direct call over each group's rows ([`do` inside a query](../language/control-flow.md#do-inside-a-query)) */
@@ -965,6 +970,72 @@ typedef struct { char key[SIG_KEY_LEN]; const ray_sig_entry_t* e; bool own; } si
 static sig_item_t sig_items[SIG_NITEMS];
 static uint16_t sig_slots[SIG_IDX_SIZE];     /* item index + 1; 0 is empty */
 static _Atomic int sig_idx_state;            /* 0 not built, 1 building, 2 ready */
+
+static char search_fold(char c) {
+    return c >= 'A' && c <= 'Z' ? (char)(c + 'a' - 'A') : c;
+}
+
+static const char* search_find(const char* field, const char* query, size_t len) {
+    for (; *field; field++) {
+        size_t i = 0;
+        while (i < len && search_fold(field[i]) == query[i]) i++;
+        if (i == len) return field;
+    }
+    return NULL;
+}
+
+int ray_sig_search(const char* text, size_t len, ray_search_hit_t out[RAY_SEARCH_LIMIT]) {
+    if (!len || len > RAY_SEARCH_MAX_BYTES || memchr(text, 0, len)) return -1;
+    char query[RAY_SEARCH_MAX_BYTES];
+    bool blank = true;
+    for (size_t i = 0; i < len; i++) {
+        query[i] = search_fold(text[i]);
+        if (!strchr(" \t\r\n\v\f", text[i])) blank = false;
+    }
+    if (blank) return -1;
+
+    int total = 0;
+    const size_t nsigs = sizeof sigs / sizeof *sigs;
+    for (size_t i = 0; i < SIG_NITEMS; i++) {
+        const ray_sig_entry_t* e = i < nsigs ? &sigs[i] : &own_sigs[i - nsigs];
+        const char* match = search_find(e->name, query, len);
+        int rank;
+        if (match == e->name) rank = e->name[len] ? 1 : 0;
+        else if (match) rank = 2;
+        else if (search_find(e->summary, query, len)) rank = 3;
+        else if (search_find(e->usage, query, len)) rank = 4;
+        else continue;
+
+        int64_t sym = ray_sym_find(e->name, strlen(e->name));
+        if (!ray_env_global_builtin(sym)) continue;
+
+        /* Keep only the best hits in order, even for a one-byte query. */
+        int j = total < RAY_SEARCH_LIMIT ? total : RAY_SEARCH_LIMIT;
+        total++;
+        while (j > 0 && (out[j - 1].rank > rank ||
+               (out[j - 1].rank == rank && strcmp(out[j - 1].name, e->name) > 0))) {
+            if (j < RAY_SEARCH_LIMIT) out[j] = out[j - 1];
+            j--;
+        }
+        if (j < RAY_SEARCH_LIMIT) out[j] = (ray_search_hit_t){e->name, e->summary, sym, rank};
+    }
+    return total;
+}
+
+ray_t* ray_repl_search_fn(ray_t* text) {
+    if (text->type != -RAY_STR) return ray_error("type", ".repl.search expects a string");
+    ray_search_hit_t hits[RAY_SEARCH_LIMIT];
+    int n = ray_sig_search(ray_str_ptr(text), ray_str_len(text), hits);
+    if (n < 0) return ray_error("domain", ".repl.search expects nonblank text of 1 to %d bytes without NUL",
+                                RAY_SEARCH_MAX_BYTES);
+    if (n > RAY_SEARCH_LIMIT) n = RAY_SEARCH_LIMIT;
+    ray_t* out = ray_vec_new(RAY_SYM, n);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = n;
+    int64_t* ids = ray_data(out);
+    for (int i = 0; i < n; i++) ids[i] = hits[i].sym;
+    return out;
+}
 
 static void sig_key(const char* name, char out[SIG_KEY_LEN]) {
     size_t n = strlen(name);

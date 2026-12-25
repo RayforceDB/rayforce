@@ -5796,6 +5796,101 @@ static uint64_t aw_parted_col_decoded(const char* tbl, const char* col) {
     return b;
 }
 
+/* A balanced sum of 256 leaves, u0 .. u(n-1) padded with v. */
+static char* aw_wide_sum(char* p, int start, int len, int n) {
+    if (len == 1) {
+        if (start < n) return p + snprintf(p, 5, "u%d", start);
+        *p++ = 'v';
+        return p;
+    }
+    p += snprintf(p, 4, "(+ ");
+    p = aw_wide_sum(p, start, len / 2, n);
+    *p++ = ' ';
+    p = aw_wide_sum(p, start + len / 2, len / 2, n);
+    *p++ = ')';
+    return p;
+}
+
+/* Segment counters are cumulative, including across cache drops. */
+static test_result_t aw_wide_query(const char* q, int width, int n, int64_t want, bool repeat) {
+    uint64_t before[256];
+    for (int j = 0; j < width - 4; j++) {
+        char name[16]; snprintf(name, sizeof name, "u%d", j);
+        before[j] = aw_parted_col_decoded("T", name);
+    }
+    if (!repeat) ray_enccol_test_cache_drop_all();
+    ray_enc_counters_reset();
+    ray_t* r = aw_eval(q);
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "width %d %.80s: %.120s", width, q, ray_error_msg());
+    ray_enc_counters_t k; ray_enc_counters_get(&k);
+    TEST_ASSERT_EQ_I(ray_table_nrows(r), 256);
+    ray_env_set(ray_sym_intern("R", 1), r);
+    ray_t* sum = aw_eval(width == 260 ? "(sum (at R 'r))" : "(sum (raze (at R 'r)))");
+    TEST_ASSERT_TRUE(sum && !RAY_IS_ERR(sum));
+    TEST_ASSERT_EQ_I(sum->i64, want);
+    ray_release(sum);
+    ray_release(r);
+    if (!n) TEST_ASSERT_EQ_U(k.decoded_bytes, repeat ? 0 : 278528);
+    for (int j = 0; j < width - 4; j++) {
+        char name[16]; snprintf(name, sizeof name, "u%d", j);
+        uint64_t bytes = aw_parted_col_decoded("T", name) - before[j];
+        TEST_ASSERT_FMT(bytes == (j < n ? 16384 * 8 : 0), "width %d %.80s u%d decoded %llu",
+                        width, q, j, (unsigned long long)bytes);
+    }
+    PASS();
+}
+
+static test_result_t test_grouped_parted_wide(void) {
+    /* Width includes the virtual date. Put v last, past the old cutoff. */
+    aw_eval_ok("(set I (til 8192))");
+    const int widths[] = {256, 257, 260};
+    for (int w = 0; w < 3; w++) {
+        int width = widths[w];
+        char q[4096];   /* at most 4 bytes per leaf and 5 per addition */
+        snprintf(q, sizeof q, "(set J (til %d))", width - 4);
+        aw_eval_ok(q);
+        aw_eval_ok("(set W (table (concat (concat [g keep] (as 'sym (map (fn [j] (format \"u%\" j)) J))) [v]) "
+                   "(concat (concat (list (% I 128) (< I 4096)) (map (fn [j] (+ I j)) J)) (list (% I 8)))))");
+        for (int part = 1; part <= 2; part++) {
+            snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/w%d/2024.01.0%d/t/\" W {compress: true})", width, part);
+            aw_eval_ok(q);
+        }
+        snprintf(q, sizeof q, "(set T (.db.parted.get \"" AW_TMP "/w%d\" 't))", width);
+        aw_eval_ok(q);
+        ray_t* t = aw_eval("T");
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        TEST_ASSERT_EQ_I(ray_table_ncols(t), width);
+        ray_release(t);
+        if (width == 260) {
+            /* g, keep and v plus 253..255 distinct u columns. */
+            const int64_t sums[] = {17498931200LL, 17570119680LL, 17641324544LL};
+            for (int n = 253; n <= 255; n++) {
+                char* p = q + snprintf(q, sizeof q, "(select {r: (sum ");
+                p = aw_wide_sum(p, 0, 256, n);
+                snprintf(p, sizeof q - (p - q), ") s: v from: T by: [g keep]})");
+                test_result_t r = aw_wide_query(q, width, n, sums[n - 253], false);
+                if (r.status != TEST_PASS) return r;
+            }
+            continue;
+        }
+        const char* queries[] = {
+            "(select {r: v from: T by: [g keep]})",
+            "(select {r: v s: (+ v v) from: T by: [g keep]})",
+            "(select {r: v from: T by: {kk: keep gg: g}})",
+            "(select {r: v from: T by: {keep: keep g: g}})",
+            "(select {r: (eval (quote v)) from: T by: [g keep]})",
+        };
+        for (int i = 0; i < 5; i++) {
+            /* Only dynamic lookup requires all the u columns. */
+            test_result_t r = aw_wide_query(queries[i], width, i == 4 ? width - 4 : 0, 57344, false);
+            if (r.status != TEST_PASS) return r;
+            if (i == 0) r = aw_wide_query(queries[i], width, 0, 57344, true);
+            if (r.status != TEST_PASS) return r;
+        }
+    }
+    PASS();
+}
+
 /* Parted, every partition generation 2 (each runs the route on its own
  * rows): whole chunks under the selection answer from the directory and
  * whole vectors from their statistics, so the aggregate input decodes
@@ -7992,6 +8087,29 @@ static test_result_t test_cell_box_alloc_fail(void) {
     PASS();
 }
 
+/* A grouped prod the evaluator runs, under a LIST key beside (reverse v):
+ * each group's all-null operand is a typed null.  With the nth allocation
+ * of the evaluation failed, one of them the first or last wrapper the
+ * per-group rewrite builds before it swaps prod, the run answers the
+ * nulls or `oom`, keeping nothing: never the original prod's identity,
+ * [-1.0 -1.0 -1.0] (#3194). */
+static test_result_t test_group_prod_null_alloc_fail(void) {
+    aw_eval_ok("(set TQ (table [l v f j] (list (list [1] [1] [2] [3]) [1 2 3 4] [0Nf 0Nf 0Nf 0Nf] [0Nl 0Nl 0Nl 0Nl])))");
+    static const char* const qs[] = {
+        "(at (select {from: TQ by: l p: (neg (prod f)) r: (reverse v)}) 'p)",
+        "(at (select {from: TQ by: l p: (+ 0 (prod j)) r: (reverse v)}) 'p)",
+    };
+    static const char* const cs[] = {
+        "(and (== (type Q) 'F64) (all (nil? Q)) (== (count Q) 3))",
+        "(and (== (type Q) 'I64) (all (nil? Q)) (== (count Q) 3))",
+    };
+    int failed = aw_sweep_eval(qs, cs, sizeof qs / sizeof *qs);
+    TEST_ASSERT_FMT(failed >= 0, "a failed allocation answered other than the nulls or oom keeping nothing");
+    TEST_ASSERT_FMT(failed > 0, "no allocation failure answered oom");
+    aw_eval_ok("(set TQ 0)"); aw_eval_ok("(set R0 0)"); aw_eval_ok("(set Q 0)");
+    PASS();
+}
+
 const test_entry_t aware_entries[] = {
     { "aware/vview_encodings", test_vview_encodings, aw_setup, aw_teardown },
     { "aware/vview_near_top",  test_vview_near_top,  aw_setup, aw_teardown },
@@ -8080,6 +8198,7 @@ const test_entry_t aware_entries[] = {
     { "aware/scalar_route_stats",  test_scalar_route_stats,  aw_setup, aw_teardown },
     { "aware/scalar_route_mixed",  test_scalar_route_mixed,  aw_setup, aw_teardown },
     { "aware/scalar_route_parted", test_scalar_route_parted, aw_setup, aw_teardown },
+    { "aware/grouped_parted_wide", test_grouped_parted_wide, aw_setup, aw_teardown },
     { "aware/scalar_route_parted_stats", test_scalar_route_parted_stats, aw_setup, aw_teardown },
     { "aware/scalar_route_time",   test_scalar_route_time,   aw_setup, aw_teardown },
     { "aware/scalar_route_float_inf", test_scalar_route_float_inf, aw_setup, aw_teardown },
@@ -8117,5 +8236,6 @@ const test_entry_t aware_entries[] = {
     { "aware/plan_alloc_fail", test_plan_alloc_fail, aw_setup, aw_teardown },
     { "aware/filter_alloc_fail", test_filter_alloc_fail, aw_setup, aw_teardown },
     { "aware/cell_box_alloc_fail", test_cell_box_alloc_fail, aw_setup, aw_teardown },
+    { "aware/group_prod_null_alloc_fail", test_group_prod_null_alloc_fail, aw_setup, aw_teardown },
     { NULL, NULL, NULL, NULL },
 };

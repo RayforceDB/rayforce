@@ -645,7 +645,7 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
             if ((NEEDS) & RED_NEED_LAST) { \
                 (acc)->last_i = v; (acc)->has_first = true; /* a value seen */ \
             } \
-            if ((NEEDS) & RED_NEED_COUNT) (acc)->cnt++; \
+            if ((NEEDS) & RED_NEED_COUNT || ((HAS_NULLS) && ((NEEDS) & RED_NEED_PROD))) (acc)->cnt++; \
         } \
     } while (0)
 
@@ -724,7 +724,7 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
             if ((NEEDS) & RED_NEED_LAST) { \
                 (acc)->last_f = v; (acc)->has_first = true; /* a value seen */ \
             } \
-            if ((NEEDS) & RED_NEED_COUNT) cn_++; \
+            if ((NEEDS) & RED_NEED_COUNT || ((HAS_NULLS) && ((NEEDS) & RED_NEED_PROD))) cn_++; \
         } \
         (acc)->sum_c = sc_; (acc)->sum_sq_c = sq_; (acc)->cnt = cn_; \
     } while (0)
@@ -1010,6 +1010,7 @@ static void reduce_merge(reduce_acc_t* dst, const reduce_acc_t* src, int8_t in_t
         else dst->sum_i = (int64_t)((uint64_t)dst->sum_i + (uint64_t)src->sum_i);
         break;
     case OP_PROD:
+        dst->cnt += src->cnt;
         if (fp) dst->prod_f *= src->prod_f;
         else dst->prod_i = (int64_t)((uint64_t)dst->prod_i * (uint64_t)src->prod_i);
         break;
@@ -5133,7 +5134,7 @@ static ray_t* reduce_result(uint16_t opcode, int8_t op_out_type, int8_t in_type,
     bool fp = in_type == RAY_F64 || in_type == RAY_F32;
     ray_t* sym_src = in_type == RAY_SYM ? input : NULL;
     switch (opcode) {
-        case OP_SUM:   return fp ? ray_f64(ray_f64_fin(m->sum_f)) : (in_type == RAY_TIME ? ray_time(m->sum_i) : ray_i64(m->sum_i));
+        case OP_SUM:   return fp ? ray_f64(ray_f64_fin(m->sum_f)) : reduction_i64_result(m->sum_i, sum_int_out_type(in_type), NULL);
         case OP_PROD:  return fp ? ray_f64(ray_f64_fin(m->prod_f)) : ray_i64(m->prod_i);
         case OP_ALL:   return ray_bool(m->zero_count == 0);
         case OP_ANY:   return ray_bool(m->cnt > m->zero_count);
@@ -5142,7 +5143,12 @@ static ray_t* reduce_result(uint16_t opcode, int8_t op_out_type, int8_t in_type,
         /* COUNT returns total length including nulls — matches ray_count_fn's
          * "count all elements" semantics, not SQL's COUNT(col) non-null count. */
         case OP_COUNT: return ray_i64(scan_n);
-        case OP_AVG:   return m->cnt > 0 ? ray_f64(ray_f64_fin(fp ? m->sum_f / m->cnt : ray_i128_to_f64(m->sum_hi, (uint64_t)m->sum_i) / m->cnt)) : ray_typed_null(-RAY_F64);
+        /* the mean of durations is a duration, rounded to the nanosecond
+         * from the exact total as ray_avg_fn answers */
+        case OP_AVG:   if (in_type == RAY_TIMESPAN)
+                           return m->cnt > 0 ? ray_timespan(ray_i128_div_round(m->sum_hi, (uint64_t)m->sum_i, m->cnt))
+                                             : ray_typed_null(-RAY_TIMESPAN);
+                       return m->cnt > 0 ? ray_f64(ray_f64_fin(fp ? m->sum_f / m->cnt : ray_i128_to_f64(m->sum_hi, (uint64_t)m->sum_i) / m->cnt)) : ray_typed_null(-RAY_F64);
         case OP_FIRST: return m->has_first ? (group_fp_type(in_type) ? ray_f64(m->first_f) : reduction_i64_result(m->first_i, in_type, sym_src)) : ray_typed_null(-(op_out_type ? op_out_type : in_type));
         case OP_LAST:  return m->has_first ? (group_fp_type(in_type) ? ray_f64(m->last_f) : reduction_i64_result(m->last_i, in_type, sym_src)) : ray_typed_null(-(op_out_type ? op_out_type : in_type));
         case OP_VAR: case OP_VAR_POP:
@@ -5163,15 +5169,47 @@ static ray_t* reduce_result(uint16_t opcode, int8_t op_out_type, int8_t in_type,
     }
 }
 
-ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
-    if (input && input->type == RAY_TIMESPAN) {
+/* Borrow the selection for this reduction only. Feed each passing morsel
+ * directly to the integer kernels so siblings need neither a compacted
+ * column nor a fresh array of global row indices. */
+static ray_t* reduce_selected_timespan(ray_t* input, ray_t* sel, uint16_t opcode) {
+    const ray_rowsel_t* sm = ray_rowsel_meta(sel);
+    const uint8_t* flags = ray_rowsel_flags(sel);
+    const uint32_t* off = ray_rowsel_offsets(sel);
+    const uint16_t* ids = ray_rowsel_idx(sel);
+    const int64_t* data = ray_data(input);
+    bool has_nulls = ray_vec_may_have_nulls(input);
+    reduce_acc_t acc;
+    reduce_acc_init(&acc);
+    for (uint32_t seg = 0; seg < sm->n_segs && sm->total_pass; seg++) {
+        if (flags[seg] == RAY_SEL_NONE) continue;
+        int64_t start = (int64_t)seg * RAY_MORSEL_ELEMS;
+        int64_t n = sm->nrows - start;
+        if (n > RAY_MORSEL_ELEMS) n = RAY_MORSEL_ELEMS;
+        const uint16_t* idx = NULL;
+        if (flags[seg] == RAY_SEL_MIX) {
+            idx = ids + off[seg];
+            n = off[seg + 1] - off[seg];
+        }
+        DISPATCH_I_OPCODE(int64_t, NULL_I64, data + start, 0, n, &acc, has_nulls, idx, opcode);
+    }
+    return reduce_result(opcode, RAY_TIMESPAN, RAY_TIMESPAN, &acc, sm->total_pass, input);
+}
+
+static ray_t* exec_reduction_impl(ray_graph_t* g, ray_op_t* op, ray_t* input, bool grouped_prod) {
+    if (!input || RAY_IS_ERR(input)) return input;
+    if (input->type == RAY_TIMESPAN) {
+        if (g && g->selection && (op->opcode == OP_SUM || op->opcode == OP_AVG ||
+                                  op->opcode == OP_MIN || op->opcode == OP_MAX)) {
+            const ray_rowsel_t* sm = ray_rowsel_meta(g->selection);
+            if (sm->nrows == input->len && sm->total_pass < sm->nrows)
+                return reduce_selected_timespan(input, g->selection, op->opcode);
+        }
         if (op->opcode == OP_SUM) return ray_sum_fn(input);
         if (op->opcode == OP_AVG) return ray_avg_fn(input);
         if (op->opcode == OP_MIN) return ray_min_fn(input);
         if (op->opcode == OP_MAX) return ray_max_fn(input);
     }
-
-    if (!input || RAY_IS_ERR(input)) return input;
 
     /* TABLE input: COUNT returns row count, others need a column */
     if (input->type == RAY_TABLE) {
@@ -5338,7 +5376,22 @@ ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     }
     if (sel_idx_block) ray_release(sel_idx_block);
 
+    /* Nullable product loops count valid factors in the same pass. Only
+     * by: distinguishes a nonempty all-null slice from the empty product. */
+    if (grouped_prod && has_nulls && scan_n && !acc.cnt)
+        return ray_typed_null(in_type == RAY_F32 || in_type == RAY_F64 ? -RAY_F64 : -RAY_I64);
     return reduce_result(op->opcode, op->out_type, in_type, &acc, scan_n, input);
+}
+
+ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
+    return exec_reduction_impl(g, op, input, false);
+}
+
+ray_t* ray_group_prod(ray_t* input) {
+    if (input->type < RAY_I16 || input->type > RAY_F64)
+        return ray_prod_fn(input);
+    ray_op_t op = { .opcode = OP_PROD };
+    return exec_reduction_impl(NULL, &op, input, true);
 }
 
 /* ---- Reductions over a bound encoded source (P2) ----

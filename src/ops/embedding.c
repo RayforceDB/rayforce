@@ -664,6 +664,10 @@ ray_t* ray_ann_fn(ray_t** args, int64_t n) {
                          (long long)dim, (long long)args[1]->len);
     int64_t k = atom_to_i64(args[2]);
     if (k <= 0) return ray_error("domain", ".emb.ann: k must be positive, got %lld", (long long)k);
+    /* There cannot be more hits than indexed rows. Bound both the
+     * result buffers and the search width before converting k to int32. */
+    if (k > idx->n_nodes) k = idx->n_nodes;
+    if (k > INT32_MAX) return ray_error("limit", ".emb.ann: result count exceeds search width");
 
     int32_t ef = (int32_t)k;
     if (ef < HNSW_DEFAULT_EF_S) ef = HNSW_DEFAULT_EF_S;

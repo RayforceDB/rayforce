@@ -194,6 +194,9 @@ static void env_use_inline(void) {
  * ray_env_resolve_compiled caches its answers under the pair. */
 _Thread_local uint64_t g_frame_epoch = 1;
 _Atomic uint64_t g_global_epoch = 1;
+_Atomic uint64_t g_inplace_epoch = 1;
+_Thread_local uint64_t g_let_epoch = 1;
+_Thread_local int g_let_watch;
 _Thread_local ray_resolve_cache_t g_resolve_cache[1 << RAY_RESOLVE_CACHE_BITS];
 static inline void env_frames_moved(void) { g_frame_epoch++; }
 static inline void env_globals_moved(void) { atomic_fetch_add_explicit(&g_global_epoch, 1, memory_order_relaxed); }
@@ -295,6 +298,21 @@ static ray_t* env_global_own_builtin(int64_t sym_id) {
     return ray_env_builtin_own_sym(v) == sym_id ? v : NULL;
 }
 
+#ifdef DEBUG
+/* Comparisons a binding makes against the frame's keys and the names its
+ * `let`s hide, and the bulk column binds (ray_env_query_bind_begin):
+ * what the test of #3200 counts to see binding a wide table stay linear. */
+static _Thread_local ray_env_bind_stats_t g_env_bind_stats;
+_Thread_local bool ray_env_query_keys_fail_for_test;
+void ray_env_bind_stats_for_test(ray_env_bind_stats_t* out) {
+    if (out) *out = g_env_bind_stats;
+    memset(&g_env_bind_stats, 0, sizeof(g_env_bind_stats));
+}
+#define ENV_BIND_COUNT(field, n) (g_env_bind_stats.field += (uint64_t)(n))
+#else
+#define ENV_BIND_COUNT(field, n) ((void)0)
+#endif
+
 /* `head` is one of the names frame `f`'s `let`s hide, until it is popped. */
 static void env_frame_note(ray_scope_frame_t* f, int64_t head) {
     if (RAY_UNLIKELY(f->n_shadows == f->shadows_cap)) {
@@ -322,8 +340,10 @@ static void env_note_let(int64_t sym) {
     if (!__VM || __VM->scope_depth <= __VM->scope_base) return;   /* a global write */
     ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
     int64_t head = shadow_head(sym);
-    for (int32_t i = 0; i < f->n_shadows; i++)   /* already recorded */
+    for (int32_t i = 0; i < f->n_shadows; i++) {   /* already recorded */
+        ENV_BIND_COUNT(shadow_cmps, 1);
         if (f->shadows[i] == sym || f->shadows[i] == head) return;
+    }
     env_frame_note(f, head);
 }
 
@@ -760,7 +780,7 @@ ray_t* ray_env_capture_locals_rows(ray_t** flags_out, uint32_t* serial_out) {
             uint8_t r = outer ? 0 : f->rows[i];
             /* a column of the innermost query (#2072): marked on a flag
              * already set, so a closure keeps its flags as before */
-            if (r == 1 && (f->kind == RAY_SCOPE_QUERY ||
+            if ((r & (uint8_t)~RAY_ROWS_MARKS) == 1 && (f->kind == RAY_SCOPE_QUERY ||
                            (f->kind == RAY_SCOPE_CALL && f->table && i >= f->table_from) ||
                            (i < 64 && ((f->colcap >> i) & 1))))
                 r |= RAY_CAP_COLUMN;
@@ -1182,7 +1202,7 @@ static ray_t* env_lookup_flat_from(int64_t sym_id, uint8_t* rows, bool in_callee
             if (f->eval_window && in_callee) continue;
             for (int32_t i = 0; i < f->count; i++) {
                 if (f->keys[i] != sym_id) continue;
-                if (rows) *rows = outer ? 0 : f->rows[i];
+                if (rows) *rows = outer ? RAY_ROWS_OUTER : f->rows[i];
                 return f->vals[i];
             }
             /* The text's own window is the one nearest it; a window below
@@ -1191,7 +1211,7 @@ static ray_t* env_lookup_flat_from(int64_t sym_id, uint8_t* rows, bool in_callee
             if (f->kind == RAY_SCOPE_QUERY) outer = true;
             if (f->kind == RAY_SCOPE_CALL) {
                 ray_t* v = env_call_frame_value(f, sym_id);
-                if (v) { if (rows) *rows = outer ? 0 : 1; return v; }
+                if (v) { if (rows) *rows = outer ? RAY_ROWS_OUTER : 1; return v; }
                 break;
             }
         }
@@ -1311,11 +1331,12 @@ ray_t* ray_env_resolve_compiled(int64_t sym_id, uint8_t* rows) {
             if (f->eval_window) continue;
             for (int32_t i = 0; i < f->count; i++) {
                 if (f->keys[i] != sym_id) continue;
-                if (rows) *rows = f->rows[i];
+                uint8_t r = f->rows[i] & (uint8_t)~RAY_ROWS_MARKS;
+                if (rows) *rows = r;
                 if (f->vals[i]) {
                     ray_retain(f->vals[i]);
                     rc[h].sym = sym_id; rc[h].fe = g_frame_epoch; rc[h].ge = ge;
-                    rc[h].val = f->vals[i]; rc[h].rows = f->rows[i];
+                    rc[h].val = f->vals[i]; rc[h].rows = r;
                 }
                 return f->vals[i];
             }
@@ -1330,11 +1351,15 @@ ray_t* ray_env_resolve_compiled(int64_t sym_id, uint8_t* rows) {
             }
         }
     }
-    return env_resolve_impl(sym_id, rows, true);
+    ray_t* v = env_resolve_impl(sym_id, rows, true);
+    if (rows) *rows &= (uint8_t)~RAY_ROWS_MARKS;
+    return v;
 }
 
 static ray_t* env_resolve_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
-    if (rows) *rows = 0;
+    /* A global unless the flat binding (or a dotted path's root) says
+     * otherwise. Compiled lookups discard the marks as usual. */
+    if (rows) *rows = RAY_ROWS_OUTER;
     /* Flat lookup first — short-circuits dotted reserved builtins
      * (`.sys.gc`, `.os.getenv`, …) that are additionally bound flat
      * alongside their namespace dict.  Non-dotted names take the
@@ -1553,11 +1578,13 @@ ray_t* ray_env_path_get_if(ray_t* head, int64_t sym_id, bool (*admit)(ray_t*)) {
 ray_t* ray_env_resolve_bound(int64_t sym_id, uint8_t* rows, const int64_t* bidx, ray_t* const* bval, int nb) {
     if (rows) *rows = 0;
     ray_t* flat = env_lookup_flat_impl(sym_id, rows, true);
+    if (rows) *rows &= (uint8_t)~RAY_ROWS_MARKS;
     if (flat) { ray_retain(flat); return flat; }
     const int64_t* segs;
     int n = ray_sym_segs(sym_id, &segs);
     if (n < 2) return NULL;
     ray_t* root = env_lookup_flat_impl(segs[0], rows, true);
+    if (rows) *rows &= (uint8_t)~RAY_ROWS_MARKS;
     if (__builtin_expect(root && ray_is_lazy(root), 0)) {
         root = env_force_binding(segs[0], root);
         if (RAY_IS_ERR(root)) return root;
@@ -1888,63 +1915,76 @@ static inline void mark_query_user_let(ray_scope_frame_t* f, int32_t i, bool use
     } else f->rows[f->cap + i - 64] = user_let;
 }
 
-/* `*at`, when given, is set to the key's index (-1 when it was removed). */
-static inline __attribute__((always_inline))
-ray_err_t env_frame_bind_at(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, uint8_t rows, int32_t* at) {
+/* Room for `need` bindings in frame `f`: its arrays, doubled until they
+ * hold that many (a query frame's rows carry the user-let bytes past 64). */
+static ray_err_t env_frame_reserve(ray_scope_frame_t* f, int64_t need) {
+    if (need <= f->cap) return RAY_OK;
+    if (need > INT32_MAX / 2) return RAY_ERR_OOM;
+    int32_t new_cap = f->cap;
+    while (new_cap < need) new_cap *= 2;
+    int64_t* nk;
+#ifdef DEBUG
+    if (f->kind == RAY_SCOPE_QUERY && ray_env_query_keys_fail_for_test) {
+        ray_env_query_keys_fail_for_test = false;
+        nk = NULL;
+    } else
+#endif
+    nk = (int64_t*)ray_sys_alloc(sizeof(int64_t) * (size_t)new_cap);
+    ray_t**  nv = (ray_t**)ray_sys_alloc(sizeof(ray_t*)  * (size_t)new_cap);
+    uint8_t* nr = (uint8_t*)ray_sys_alloc((size_t)new_cap * (f->kind == RAY_SCOPE_QUERY ? 2 : 1));
+    if (!nk || !nv || !nr) {
+        if (nk) ray_sys_free(nk);
+        if (nv) ray_sys_free(nv);
+        if (nr) ray_sys_free(nr);
+        return RAY_ERR_OOM;
+    }
+    memcpy(nk, f->keys, sizeof(int64_t) * (size_t)f->count);
+    memcpy(nv, f->vals, sizeof(ray_t*)  * (size_t)f->count);
+    memcpy(nr, f->rows, (size_t)f->count);
+    if (f->kind == RAY_SCOPE_QUERY && f->count > 64)
+        memcpy(nr + new_cap, f->rows + f->cap, (size_t)f->count - 64);
+    if (f->keys != f->keys_inline) ray_sys_free(f->keys);
+    if (f->vals != f->vals_inline) ray_sys_free(f->vals);
+    if (f->rows != f->rows_inline) ray_sys_free(f->rows);
+    f->keys = nk;
+    f->vals = nv;
+    f->rows = nr;
+    f->cap = new_cap;
+    return RAY_OK;
+}
+
+/* Bind at a known position (f->count to append). */
+static inline ray_err_t env_frame_put(ray_scope_frame_t* f, int64_t sym_id, ray_t* val,
+                                      uint8_t rows, int32_t* at, int32_t i) {
     env_frames_moved();
-    for (int32_t i = 0; i < f->count; i++) {
-        if (f->keys[i] == sym_id) {
-            if (at) *at = val ? i : -1;
-            if (val == NULL) {
-                f->noted = 0;   /* the keys after it shift */
-                f->colcap = 0;
-                if (f->vals[i]) ray_release(f->vals[i]);
-                for (int32_t j = i; j + 1 < f->count; j++) {
-                    f->keys[j] = f->keys[j + 1];
-                    f->vals[j] = f->vals[j + 1];
-                    f->rows[j] = f->rows[j + 1];
-                    if (f->kind == RAY_SCOPE_QUERY) mark_query_user_let(f, j, query_user_let(f, j + 1));
-                }
-                f->count--;
-                return RAY_OK;
+    if (i < f->count) {
+        if (at) *at = val ? i : -1;
+        if (val == NULL) {
+            f->noted = 0;   /* the keys after it shift */
+            f->colcap = 0;
+            if (f->vals[i]) ray_release(f->vals[i]);
+            for (int32_t j = i; j + 1 < f->count; j++) {
+                f->keys[j] = f->keys[j + 1];
+                f->vals[j] = f->vals[j + 1];
+                f->rows[j] = f->rows[j + 1];
+                if (f->kind == RAY_SCOPE_QUERY) mark_query_user_let(f, j, query_user_let(f, j + 1));
             }
-            /* Retain before release, as the global binder (#1946). */
-            ray_t* old = f->vals[i];
-            if (old != val) {
-                f->vals[i] = val;
-                ray_retain(val);
-                if (old) ray_release(old);
-            }
-            if (f->kind == RAY_SCOPE_QUERY) mark_query_user_let(f, i, false);
-            f->rows[i] = rows;
+            f->count--;
             return RAY_OK;
         }
+        /* Retain before release, as the global binder (#1946). */
+        ray_t* old = f->vals[i];
+        if (old != val) {
+            f->vals[i] = val;
+            ray_retain(val);
+            if (old) ray_release(old);
+        }
+        if (f->kind == RAY_SCOPE_QUERY) mark_query_user_let(f, i, false);
+        f->rows[i] = rows;
+        return RAY_OK;
     }
     if (val == NULL) return RAY_OK;
-    if (f->count >= f->cap) {
-        int32_t new_cap = f->cap * 2;
-        int64_t* nk = (int64_t*)ray_sys_alloc(sizeof(int64_t) * (size_t)new_cap);
-        ray_t**  nv = (ray_t**)ray_sys_alloc(sizeof(ray_t*)  * (size_t)new_cap);
-        uint8_t* nr = (uint8_t*)ray_sys_alloc((size_t)new_cap * (f->kind == RAY_SCOPE_QUERY ? 2 : 1));
-        if (!nk || !nv || !nr) {
-            if (nk) ray_sys_free(nk);
-            if (nv) ray_sys_free(nv);
-            if (nr) ray_sys_free(nr);
-            return RAY_ERR_OOM;
-        }
-        memcpy(nk, f->keys, sizeof(int64_t) * (size_t)f->count);
-        memcpy(nv, f->vals, sizeof(ray_t*)  * (size_t)f->count);
-        memcpy(nr, f->rows, (size_t)f->count);
-        if (f->kind == RAY_SCOPE_QUERY && f->count > 64)
-            memcpy(nr + new_cap, f->rows + f->cap, (size_t)f->count - 64);
-        if (f->keys != f->keys_inline) ray_sys_free(f->keys);
-        if (f->vals != f->vals_inline) ray_sys_free(f->vals);
-        if (f->rows != f->rows_inline) ray_sys_free(f->rows);
-        f->keys = nk;
-        f->vals = nv;
-        f->rows = nr;
-        f->cap = new_cap;
-    }
+    if (f->count >= f->cap && env_frame_reserve(f, f->count + 1) != RAY_OK) return RAY_ERR_OOM;
     if (at) *at = f->count;
     f->names |= UINT64_C(1) << ((uint64_t)sym_id & 63);
     f->keys[f->count] = sym_id;
@@ -1954,6 +1994,17 @@ ray_err_t env_frame_bind_at(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, ui
     f->rows[f->count] = rows;
     f->count++;
     return RAY_OK;
+}
+
+/* `*at`, when given, is set to the key's index (-1 when it was removed). */
+static inline __attribute__((always_inline))
+ray_err_t env_frame_bind_at(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, uint8_t rows, int32_t* at) {
+    int32_t i = 0;
+    for (; i < f->count; i++) {
+        ENV_BIND_COUNT(key_cmps, 1);
+        if (f->keys[i] == sym_id) break;
+    }
+    return env_frame_put(f, sym_id, val, rows, at, i);
 }
 
 static ray_err_t env_frame_bind_rows(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, uint8_t rows) {
@@ -2033,7 +2084,7 @@ int ray_env_binding_rows(int64_t sym_id) {
     for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
         ray_scope_frame_t* f = &__VM->scope_stack[d];
         for (int32_t i = 0; i < f->count; i++)
-            if (f->keys[i] == sym_id) return outer ? 0 : f->rows[i];
+            if (f->keys[i] == sym_id) return outer ? 0 : f->rows[i] & ~RAY_ROWS_MARKS;
         if (f->kind == RAY_SCOPE_QUERY) outer = true;
         if (f->kind == RAY_SCOPE_CALL) break;
     }
@@ -2074,11 +2125,12 @@ static bool env_global_is_builtin_registration(int64_t sym_id) {
  * the scope we are writing to (global or local frame), or NULL.  bind_fn
  * rebinds the new top-level dict in that same scope.  Walks the existing
  * chain (if any) for intermediate dicts, then COW-rebuilds bottom-up using
- * dict_upsert.  Auto-creates missing intermediates as empty dicts. */
+ * dict_upsert. Auto-creates missing intermediates as empty dicts. For a
+ * frame, known is the head position (count to append), or -1 to search. */
 static ray_err_t env_set_dotted(int64_t sym_id, ray_t* val,
                                 ray_t* (*base_lookup)(int64_t),
                                 ray_err_t (*bind_fn)(int64_t, ray_t*),
-                                int32_t scope) {
+                                int32_t scope, int32_t known) {
     const int64_t* segs;
     int n = ray_sym_segs(sym_id, &segs);
     if (n < 2) return RAY_ERR_TYPE;   /* dotted flag without segments */
@@ -2090,8 +2142,11 @@ static ray_err_t env_set_dotted(int64_t sym_id, ray_t* val,
     parents[0] = NULL;
     if (scope >= 0) {
         ray_scope_frame_t* f = &__VM->scope_stack[scope];
-        for (int32_t i = 0; i < f->count; i++)
-            if (f->keys[i] == segs[0]) { parents[0] = f->vals[i]; break; }
+        if (known < 0) {
+            for (known = 0; known < f->count; known++)
+                if (f->keys[known] == segs[0]) break;
+        }
+        if (known < f->count) parents[0] = f->vals[known];
     } else {
         parents[0] = base_lookup(segs[0]);
         /* A builtin registration is not a value the user bound: a plain
@@ -2175,7 +2230,7 @@ static ray_err_t env_set_dotted(int64_t sym_id, ray_t* val,
             /* The head binds again as itself: no copy, and a user write
              * marks a global binding user-defined as the rebuild did. */
             return scope >= 0
-                ? env_frame_bind(&__VM->scope_stack[scope], segs[0], parents[0])
+                ? env_frame_put(&__VM->scope_stack[scope], segs[0], parents[0], 0, NULL, known)
                 : bind_fn(segs[0], parents[0]);
         }
         ray_retain(val);
@@ -2230,11 +2285,93 @@ static ray_err_t env_set_dotted(int64_t sym_id, ray_t* val,
         to_bind = NULL;
     }
     ray_err_t err = scope >= 0
-        ? env_frame_bind(&__VM->scope_stack[scope], segs[0], to_bind)
+        ? env_frame_put(&__VM->scope_stack[scope], segs[0], to_bind, 0, NULL, known)
         : bind_fn(segs[0], to_bind);
     if (scope >= 0) env_names_raise(scope, segs[0]);
     if (cur) ray_release(cur);
     return err;
+}
+
+/* One pass over a query's columns only adds or replaces bindings. Index
+ * both growing searches (#3200) by position + 1 (zero is empty), so moving
+ * the arrays cannot invalidate an entry. Neither index survives the pass. */
+static int32_t* env_bind_slot(ray_query_bind_t* ix, const int64_t* names, int64_t sym, bool shadow) {
+    int32_t* slots = (int32_t*)ray_data(ix->storage) + (shadow ? ix->mask + 1 : 0);
+    uint32_t h = (uint32_t)(((uint64_t)sym * UINT64_C(0x9E3779B97F4A7C15)) >> ix->shift);
+    for (;; h = (h + 1) & ix->mask) {
+        if (shadow) ENV_BIND_COUNT(shadow_cmps, 1);
+        else ENV_BIND_COUNT(key_cmps, 1);
+        if (!slots[h] || names[slots[h] - 1] == sym) return slots + h;
+    }
+}
+
+ray_query_bind_t ray_env_query_bind_begin(void) {
+    ENV_BIND_COUNT(binds, 1);
+    bool enabled = __VM && __VM->scope_depth > __VM->scope_base &&
+                   (!__VM->restricted || __VM->scope_depth > __VM->restricted_base) &&
+                   __VM->scope_stack[__VM->scope_depth - 1].kind == RAY_SCOPE_QUERY;
+    return (ray_query_bind_t){ .enabled = enabled, .lexical = enabled && ray_env_any_lexical_local() };
+}
+
+/* Allow one new key and shadow at half load. Rebuild from the frame, never
+ * the schema: unreferenced encoded columns may vastly outnumber bindings. */
+static bool env_bind_grow(ray_query_bind_t* ix, ray_scope_frame_t* f, int32_t used) {
+    if (used >= INT32_MAX / 16) return false;
+    int bits = 1;
+    while ((1 << bits) <= 2 * used) bits++;
+    size_t bytes = ((size_t)2 << bits) * sizeof(int32_t);
+    ray_t* storage = ray_alloc(bytes);
+    if (!storage || RAY_IS_ERR(storage)) return false;
+    memset(ray_data(storage), 0, bytes);
+    if (ix->storage) ray_free(ix->storage);
+    ix->storage = storage;
+    ix->mask = (1u << bits) - 1;
+    ix->shift = 64 - bits;
+    for (int32_t i = 0; i < f->count; i++) {
+        int32_t* key = env_bind_slot(ix, f->keys, f->keys[i], false);
+        if (!*key) *key = i + 1;
+    }
+    for (int32_t i = 0; i < f->n_shadows; i++)
+        *env_bind_slot(ix, f->shadows, f->shadows[i], true) = i + 1;
+    return true;
+}
+
+ray_err_t ray_env_query_bind_column(ray_query_bind_t* ix, int64_t sym, ray_t* val) {
+    if (!ix->enabled) return ray_env_set_query_local(sym, val);
+    if (ix->lexical && ray_env_has_lexical_local(sym)) return RAY_OK;
+    if (ray_sym_is_reserved(sym) && !ray_sym_is_ipc_hook(sym)) return RAY_OK;
+    ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
+    int32_t used = f->count > f->n_shadows ? f->count : f->n_shadows;
+    if (used < 32) return env_let_rows(sym, val, 1, true);
+    if ((uint32_t)used > ix->mask / 2 && !env_bind_grow(ix, f, used)) {
+        /* After an unindexed write the old slots can no longer be used. */
+        ix->enabled = false;
+        return ray_env_set_query_local(sym, val);
+    }
+    bool dotted = ray_sym_is_dotted(sym);
+    int64_t head = dotted ? shadow_head(sym) : sym;
+    int32_t* key = env_bind_slot(ix, f->keys, head, false);
+    int32_t at = *key ? *key - 1 : f->count;
+    ray_err_t err = dotted ? env_set_dotted(sym, val, NULL, NULL, __VM->scope_depth - 1, at)
+                           : env_frame_put(f, sym, val, 1, NULL, at);
+    if (err != RAY_OK) return err;
+    *key = at + 1;
+    /* Match env_let_rows: plain keys below 64 use the noted bit, while
+     * dotted keys always check their head in the shadow list. */
+    int32_t* shadow = env_bind_slot(ix, f->shadows, head, true);
+    if (!dotted && at < 64) {
+        uint64_t bit = UINT64_C(1) << at;
+        if (f->noted & bit) return RAY_OK;
+        f->noted |= bit;
+    } else if (*shadow) return RAY_OK;
+    int32_t before = f->n_shadows;
+    env_frame_note(f, head);
+    if (f->n_shadows > before) *shadow = before + 1;
+    return RAY_OK;
+}
+
+void ray_env_query_bind_end(ray_query_bind_t* ix) {
+    if (ix->storage) ray_free(ix->storage);
 }
 
 /* Scope-specific base lookups used by env_set_dotted. */
@@ -2307,7 +2444,7 @@ bool ray_sym_is_reserved(int64_t sym_id) {
 
 ray_err_t ray_env_bind(int64_t sym_id, ray_t* val) {
     if (ray_sym_is_dotted(sym_id)) {
-        return env_set_dotted(sym_id, val, ray_env_get_global, env_bind_global, -1);
+        return env_set_dotted(sym_id, val, ray_env_get_global, env_bind_global, -1, -1);
     }
     return env_bind_global(sym_id, val);
 }
@@ -2327,7 +2464,7 @@ ray_err_t ray_env_set(int64_t sym_id, ray_t* val) {
      * flip, env_bind_global would also be reached via ray_env_bind below
      * and the slot would carry user=0 — leaving it out of <base>.qdb. */
     if (ray_sym_is_dotted(sym_id))
-        return env_set_dotted(sym_id, val, ray_env_get_global, env_bind_global_user, -1);
+        return env_set_dotted(sym_id, val, ray_env_get_global, env_bind_global_user, -1, -1);
     return env_bind_global_user(sym_id, val);
 }
 
@@ -2502,7 +2639,7 @@ ray_err_t ray_env_target_set(const ray_env_target_t* target, ray_t* value) {
     if (target->scope < 0) return ray_env_set(target->name, value);
     if (!__VM || target->scope >= __VM->scope_depth) return RAY_ERR_NAME;
     ray_err_t err = target->dotted
-        ? env_set_dotted(target->name, value, NULL, NULL, target->scope)
+        ? env_set_dotted(target->name, value, NULL, NULL, target->scope, -1)
         : env_frame_bind(&__VM->scope_stack[target->scope], target->root, value);
     if (err != RAY_OK) return err;
     if (!target->dotted) env_names_raise(target->scope, target->root);
@@ -2535,8 +2672,12 @@ bool ray_env_target_sole(const ray_env_target_t* target, ray_t* value,
                           uint32_t refs) {
     ray_t* root = target_root(target);
     uint32_t mirror = target_mirror(target, root) >= 0 ? 1 : 0;
-    if (!target->dotted)
-        return root == value && target_writable(value, 1 + mirror + refs);
+    if (!target->dotted) {
+        bool sole = root == value && target_writable(value, 1 + mirror + refs);
+        /* the caller may now write the value where it lies */
+        if (sole) atomic_fetch_add_explicit(&g_inplace_epoch, 1, memory_order_relaxed);
+        return sole;
+    }
     const int64_t* segs;
     int n = ray_sym_segs(target->name, &segs);
     ray_t* v = root;
@@ -2547,7 +2688,9 @@ bool ray_env_target_sole(const ray_env_target_t* target, ray_t* value,
         if (!vals || vals->type != RAY_LIST || !target_writable(vals, 1)) return false;
         v = ray_dict_probe_sym_borrowed(v, segs[i]);
     }
-    return v == value && target_writable(value, 1 + refs);
+    bool sole = v == value && target_writable(value, 1 + refs);
+    if (sole) atomic_fetch_add_explicit(&g_inplace_epoch, 1, memory_order_relaxed);
+    return sole;
 }
 
 /* The error a scope push that fails answers: the scopes are full, memory
@@ -3159,7 +3302,7 @@ int ray_env_spill_get(ray_t* rec, int64_t name, ray_t** out, uint8_t* rows) {
     if (RAY_IS_ERR(v)) { *out = v; return -1; }
     ray_retain(v);
     *out = v;
-    *rows = f->rows[k];
+    *rows = f->rows[k] & (uint8_t)~RAY_ROWS_MARKS;
     return 1;
 }
 
@@ -3273,7 +3416,7 @@ ray_err_t ray_env_set_local(int64_t sym_id, ray_t* val) {
         return RAY_ERR_ACCESS;
     if (__VM->scope_depth <= __VM->scope_base) return ray_env_set(sym_id, val);
     if (ray_sym_is_dotted(sym_id)) {
-        return env_set_dotted(sym_id, val, lookup_top_frame, env_bind_local, -1);
+        return env_set_dotted(sym_id, val, lookup_top_frame, env_bind_local, -1, -1);
     }
     return env_bind_local(sym_id, val);
 }

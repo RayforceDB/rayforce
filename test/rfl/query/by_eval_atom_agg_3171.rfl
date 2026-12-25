@@ -1,0 +1,108 @@
+;; Under by:, an aggregate of an atom `eval` gives reads it spread over each
+;; group's rows, as a keyless select does; it is no column to index by the
+;; group's rows, where it raised `type: at: cannot index sym` (#3171).
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(at (select {r: (count (eval 'zz)) from: t by: v}) 'r) -- [1 1 1 1]
+(at (select {r: (count (eval 'zz)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (quote zz)) from: t by: w}) 'r) -- [2 1 1]
+;; filtered groups: each kept group's rows; none kept, an empty I64 column
+(at (select {r: (count (eval 'zz)) from: t by: w where: (> v 1)}) 'r) -- [1 1 1]
+(at (select {r: (count (eval 'zz)) from: t by: w where: (> v 10)}) 'r) -- (as 'I64 [])
+(type (at (select {r: (count (eval 'zz)) from: t by: w where: (> v 10)}) 'r)) -- 'I64
+(type (at (select {r: (sum (eval 5)) from: t by: w where: (> v 10)}) 'r)) -- 'I64
+(type (at (select {r: (count (eval "zz")) from: t by: w where: (> v 10)}) 'r)) -- 'I64
+(type (at (select {r: (min (eval 'zz)) from: t by: w where: (> v 10)}) 'r)) -- 'SYM
+;; several keys, a computed key, a name bound to a vector
+(at (select {r: (count (eval 'zz)) from: t by: [w v]}) 'r) -- [1 1 1 1]
+(at (select {r: (count (eval 'zz)) from: t by: {k: (+ w 1)}}) 'r) -- [2 1 1]
+(set b [7 8 9])
+(at (select {r: (count (eval 'b)) from: t by: w}) 'r) -- [2 1 1]
+;; another aggregate reads the atom spread: (sum 5) over two rows is 10
+(at (select {r: (sum (eval 5)) from: t by: w}) 'r) -- [10 5 5]
+(at (select {r: (avg (eval 5)) from: t by: w}) 'r) -- [5.0 5.0 5.0]
+(at (select {r: (med (eval 5)) from: t by: w}) 'r) -- [5.0 5.0 5.0]
+(at (select {r: (min (eval 'zz)) from: t by: w}) 'r) -- [zz zz zz]
+;; beside an aggregate that reads no column
+(at (select {r: (sum (eval 5)) m: (count (til 3)) from: t by: w}) 'r) -- [10 5 5]
+(at (select {r: (sum (eval 5)) m: (count (til 3)) from: t by: w}) 'm) -- [3 3 3]
+;; a string atom is one value: its characters in each group
+(at (select {r: (count (eval "zz")) from: t by: w}) 'r) -- [2 2 2]
+;; a string as long as the rows was indexed by them, [2 1 1] by w and
+;; [1 1 1 1] by [w v]; a shorter one raised domain
+(at (select {r: (count (eval "abcd")) from: t by: w}) 'r) -- [4 4 4]
+(at (select {r: (count (eval "abcd")) from: t by: [w v]}) 'r) -- [4 4 4 4]
+(at (select {r: (count (eval "abc")) from: t by: w}) 'r) -- [3 3 3]
+;; an aggregate that does not admit the atom's type refuses it, also over no
+;; rows, as it refuses such a column
+(select {r: (sum (eval 'zz)) from: t by: w}) !- type
+(select {r: (sum (eval 'zz)) from: t by: w where: (> v 10)}) !- type
+;; unchanged
+(at (select {r: (count 5) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval 'v)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (sum (eval 'v)) from: t by: w}) 'r) -- [3 3 4]
+(at (select {r: (first (eval 'zz)) from: t by: w}) 'r) -- [zz zz zz]
+(at (select {r: (count (eval 'zz)) from: t}) 'r) -- [4]
+(set B [7 8 9 10])
+(at (select {r: (count B) from: t by: w}) 'r) -- [2 1 1]
+(select {r: (count null) from: t by: w}) !- type
+;; a vector or a list `eval` gives is sliced by the group's rows as before:
+;; computed over the kept rows, it is not filtered again, also when it is as
+;; long as the table
+(set Q (parse "(concat v v)"))
+(at (select {r: (sum (eval Q)) from: t by: w where: (== (% v 2) 0)}) 'r) -- [2 4]
+(at (select {r: (med (eval Q)) from: t by: w where: (== (% v 2) 0)}) 'r) -- [2.0 4.0]
+(at (select {r: (count (eval Q)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (sum (eval Q)) from: t by: w}) 'r) -- [3 3 4]
+(set Q5 (parse "(til 3)"))
+(at (select {r: (count (eval Q5)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (eval (quote (list 1 2 3)))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (eval (quote (list "abc" "de" "f")))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (eval [1 2 3])) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (sum (eval [7])) from: t by: w}) 'r) -- [7 0 0]
+(set W [10 20 30 40])
+(at (select {r: (sum (eval W)) from: t by: w where: (> v 1)}) 'r) -- [10 20 30]
+(at (select {r: (count (enlist v)) from: t by: w}) 'r) -- [2 1 1]
+;; the argument's effect runs once, for every aggregate and value
+(set hits 0)
+(set bump (fn [x] (set hits (+ hits 1)) x))
+(at (select {r: (count (eval (quote (bump 5)))) from: t by: w}) 'r) -- [2 1 1]
+hits -- 1
+(at (select {r: (med (eval (quote (bump 5)))) from: t by: w}) 'r) -- [5.0 5.0 5.0]
+hits -- 2
+(at (select {r: (sum (eval (quote (bump 5)))) from: t by: w}) 'r) -- [10 5 5]
+hits -- 3
+(at (select {r: (count (eval (quote (bump 5)))) from: t by: w where: (> v 10)}) 'r) -- (as 'I64 [])
+hits -- 4
+(at (select {r: (count (eval (quote (bump [1 2 3])))) from: t by: w}) 'r) -- [2 1 1]
+hits -- 5
+(at (select {r: (med (eval (quote (bump W)))) from: t by: w}) 'r) -- [15.0 30.0 40.0]
+hits -- 6
+;; groups the evaluator makes: a LIST or GUID key beside an output it reads,
+;; one key (k, g) and several ([k v])
+(set l (table [v k g] (list [1 2 3 4] (list [1] [1] [2 3] [4]) (at (guid 3) [0 0 1 2]))))
+(at (select {q: (reverse v) r: (count (eval 'zz)) from: l by: k}) 'r) -- [2 1 1]
+(at (select {q: (reverse v) r: (sum (eval 5)) from: l by: g}) 'r) -- [10 5 5]
+(at (select {q: (reverse v) r: (count (eval "zz")) from: l by: g}) 'r) -- [2 2 2]
+(at (select {q: (reverse v) r: (count (eval 'zz)) from: l by: [k v]}) 'r) -- [1 1 1 1]
+(at (select {q: (reverse v) r: (sum (eval 5)) from: l by: k take: 2}) 'r) -- [10 5]
+(at (select {q: (reverse v) r: (count (eval (quote (bump 5)))) from: l by: k}) 'r) -- [2 1 1]
+hits -- 7
+(at (select {q: (reverse v) r: (count (eval 'zz)) from: l by: k where: (> v 10)}) 'r) -- (as 'I64 [])
+(at (select {q: (reverse v) r: (count (eval 'zz)) from: l by: [k v] where: (> v 10)}) 'r) -- (as 'I64 [])
+(select {q: (reverse v) r: (sum (eval 'zz)) from: l by: k}) !- type
+(select {q: (reverse v) r: (sum (eval 'zz)) from: l by: k where: (> v 9)}) !- type
+(select {q: (reverse v) r: (sum (eval 'zz)) from: l by: [k v] where: (> v 9)}) !- type
+;; several ordinary keys on the evaluator route, over no rows (an empty
+;; list before)
+(select {q: (reverse v) r: (sum (eval 'zz)) from: t by: [w v] where: (> v 9)}) !- type
+;; a string beside (reverse v) by a LIST key is the whole string (base: "")
+(at (select {q: (reverse v) r: (max (eval "abcd")) from: l by: k}) 'r) -- (list "abcd" "abcd" "abcd")
+(at (select {q: (reverse v) r: (sum (eval Q)) from: l by: k where: (== (% v 2) 0)}) 'r) -- [2 4]
+(at (select {q: (reverse v) r: (med (eval Q)) from: l by: g where: (== (% v 2) 0)}) 'r) -- [2.0 4.0]
+(at (select {q: (reverse v) r: (sum (eval Q)) from: l by: [k v] where: (== (% v 2) 0)}) 'r) -- [2 4]
+(at (select {q: (reverse v) r: (count (eval Q5)) from: l by: k}) 'r) -- [2 1 1]
+;; many rows and groups, the where: over several morsels
+(set n 20000)
+(set big (table [i m] (list (til n) (% (til n) 7))))
+(sum (at (select {r: (count (eval 'zz)) from: big by: m where: (> i 4999)}) 'r)) -- 15000
+(at (select {r: (sum (eval 5)) from: big by: m}) 'r) -- (* 5 (at (select {r: (count i) from: big by: m}) 'r))

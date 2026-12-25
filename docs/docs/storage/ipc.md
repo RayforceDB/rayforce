@@ -237,6 +237,8 @@ The query is assembled as data: while the `(list ...)` is built, `(quote price)`
 
 Every connection queues outbound multicast bytes the socket cannot take immediately. `.ipc.post` does not use this queue: it writes its message directly, after whatever is already queued, and waits for the peer to make room when the socket cannot take it. The queue is bounded per connection: a frame that would push the backlog past the limit is refused, and for a multicast subscriber that means it is dropped from the topic and closed, so a lagging consumer learns of the loss explicitly instead of silently missing updates.
 
+Requests sent with [`.ipc.send.cb`](../namespaces/ipc.md#ipc-send-cb) use the same queue. A request that does not fit whole is refused, with nothing written. The requests waiting their turn on a connection count towards its limit, for later requests and for multicast frames alike. What a peer does not take at once of a reply this side owes on such a connection is queued even past the limit, since dropping it would break the stream. Instead the connection is no longer read while its queue, the requests waiting their turn counted, is past the limit, so the queue exceeds the limit by at most one reply.
+
 ```lisp
 (.ipc.txlimit)                 ; {bytes:268435456 frames:0} — the process default
 (.ipc.txlimit 8388608)         ; 8 MiB per connection, frames unlimited
@@ -576,15 +578,7 @@ All core Rayforce types serialize and deserialize faithfully:
 
 ## C API
 
-The serialization functions are declared in `src/store/serde.h`:
-
-| Function | Description |
-|---|---|
-| `ray_ser(obj)` | Serialize `obj` to a `U8` vector with IPC header |
-| `ray_de(bytes)` | Deserialize from a `U8` vector, validates IPC header |
-| `ray_serde_size(obj)` | Calculate serialized size (excluding header) |
-| `ray_ser_raw(buf, obj)` | Serialize into a caller-provided buffer (no header) |
-| `ray_de_raw(buf, len)` | Deserialize from raw buffer, updates `len` with bytes consumed |
+Include `<rayforce.h>` to use [`ray_ser(obj)`](../c-api/core.md#ray_ser). It borrows the input and returns an owned `U8` vector containing the complete `ser` frame, or an owned error. Release the vector with `ray_release` or free the error with `ray_error_free`. The other serialization and deserialization helpers in `src/store/serde.h` are internal.
 
 ## Use Cases
 
