@@ -501,6 +501,10 @@ ray_t* call_fn1(ray_t* fn, ray_t* arg);
 bool   ray_fn_refused(ray_t* fn);
 void   ray_lambda_ready(ray_t* lambda);
 ray_t* ray_try_handle(ray_t* handler, ray_t* err_val);
+/* What a `try` handler receives for the error object `err` (borrowed): the
+ * {code msg} dict, with `remote` when it came from a server; null when it
+ * cannot be built.  The callback of `.ipc.send.cb` gets an error so. */
+ray_t* ray_error_value(ray_t* err);
 ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b);
 ray_t* gather_by_idx(ray_t* vec, int64_t* idx, int64_t n);
 ray_t* ray_sort(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
@@ -771,6 +775,7 @@ ray_t* ray_de_fn(ray_t* val);
 ray_t* ray_hopen_fn(ray_t** args, int64_t n);
 ray_t* ray_hclose_fn(ray_t* x);
 ray_t* ray_hsend_fn(ray_t** args, int64_t n);
+ray_t* ray_hsend_cb_fn(ray_t** args, int64_t n);
 ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg);
 ray_t* ray_ipc_handle_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_handles_fn(ray_t** args, int64_t n);

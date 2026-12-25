@@ -2192,10 +2192,11 @@ static ray_t* scan_typed_arith(ray_t* fn, ray_t* vec) {
                 CT x = v[i];                                                  \
                 if (acc == (SENT) || x == (SENT)) acc = (SENT);               \
                 else acc = is_add                                             \
-                    ? (CT)((int64_t)acc + (int64_t)x)                         \
-                    : (CT)((int64_t)acc * (int64_t)x);                        \
+                    ? (CT)((uint64_t)acc + (uint64_t)x)                       \
+                    : (CT)((uint64_t)acc * (uint64_t)x);                      \
                 o[i] = acc;                                                   \
             }                                                                 \
+            if (acc == (SENT)) out->attrs |= RAY_ATTR_HAS_NULLS;              \
         } while (0)
     if (t == RAY_I64)      SCAN_INT_LOOP(int64_t, NULL_I64);
     else if (t == RAY_I32) SCAN_INT_LOOP(int32_t, NULL_I32);

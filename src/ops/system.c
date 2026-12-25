@@ -1504,7 +1504,8 @@ ray_t* ray_time_timer_del_fn(ray_t* id) {
     if (!id || id->type != -RAY_I64) return ray_error("type", "id must be i64");
     ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
     if (!poll || !poll->timers) return RAY_NULL_OBJ;
-    ray_timers_del((ray_timers_t*)poll->timers, id->i64);
+    /* not a timer the runtime keeps for itself (an .ipc.send.cb deadline) */
+    ray_timers_del_user((ray_timers_t*)poll->timers, id->i64);
     return RAY_NULL_OBJ;
 }
 
@@ -2460,6 +2461,45 @@ ray_t* ray_hsend_fn(ray_t** args, int64_t n) {
         return e ? e : ray_error("type", "message not serializable");
     }
     return ray_ipc_send_timeout(h, msg, timeout_ms);
+}
+
+/* (.ipc.send.cb handle msg fn [timeout-ms]) → null (#3167)
+ *
+ * Sends `msg` as a sync request and returns once it is written or queued;
+ * `fn`, a lambda of one argument, gets the reply later from the poll loop
+ * (an error as the dict `try` gives), or an `io` error at the timeout or
+ * when the connection closes first.  See ray_ipc_send_cb (core/ipc.h). */
+ray_t* ray_hsend_cb_fn(ray_t** args, int64_t n) {
+    if (n < 3 || n > 4)
+        return ray_error("rank", ".ipc.send.cb expects 3 or 4 arguments: handle msg fn [timeout-ms]");
+    ray_t* handle = args[0];
+    ray_t* msg    = args[1];
+    ray_t* fn     = args[2];
+    if (!ray_is_atom(handle) || (handle->type != -RAY_I64 && handle->type != -RAY_I32))
+        return ray_error("type", ".ipc.send.cb expects an i64 or i32 handle, got %s", ray_type_name(handle->type));
+    int64_t h = (handle->type == -RAY_I64) ? handle->i64 : handle->i32;
+    if (!fn || fn->type != RAY_LAMBDA)
+        return ray_error("type", ".ipc.send.cb expects a lambda of one argument as its callback, got %s",
+                         fn ? ray_type_name(fn->type) : "nothing");
+    ray_t* params = LAMBDA_PARAMS(fn);
+    if (!params || ray_len(params) != 1)
+        return ray_error("domain", ".ipc.send.cb: the callback must take exactly 1 argument");
+
+    int64_t timeout_ms = 0;
+    if (n == 4) {
+        ray_t* t = args[3];
+        if (!ray_is_atom(t) || (t->type != -RAY_I64 && t->type != -RAY_I32))
+            return ray_error("type", ".ipc.send.cb timeout must be an integer (ms), got %s", ray_type_name(t->type));
+        int64_t tv = (t->type == -RAY_I64) ? t->i64
+                   : (t->i32 == NULL_I32 ? NULL_I64 : (int64_t)t->i32);
+        if (tv != NULL_I64) {
+            if (tv <= 0)
+                return ray_error("domain", ".ipc.send.cb timeout must be > 0 or 0N (none), got %lld", (long long)tv);
+            timeout_ms = tv;
+        }
+    }
+
+    return ray_ipc_send_cb(h, msg, fn, timeout_ms);
 }
 
 /* (.ipc.post handle msg) → null on local send, error on failure.

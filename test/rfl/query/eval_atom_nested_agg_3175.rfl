@@ -1,0 +1,433 @@
+;; #3175: arithmetic, an `if` or another call around count or sum of an atom
+;; `eval` gives, in an output the evaluator reads.  The atom stands for every
+;; row the aggregate reads, each group's under by:, as alone and in update;
+;; it counted as 1.  An `eval` that reads no row runs once a select.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set K 7)
+(set V [1 2 3])
+(set n 0)
+(set E (quote (do (set n (+ n 1)) 'zz)))
+(set E7 (quote (do (set n (+ n 1)) 7)))
+
+;; each group's rows
+(at (select {r: (+ 1 (count (eval 'zz))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (count (eval (quote zz)))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (count (quote zz))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (* 10 (count (eval 'zz))) from: t by: w}) 'r) -- [20 10 10]
+(at (select {r: (- (count v) (count (eval 'zz))) from: t by: w}) 'r) -- [0 0 0]
+(at (select {r: (* 1.5 (count (eval 'zz))) from: t by: w}) 'r) -- [3.0 1.5 1.5]
+(at (select {r: (+ 1 (sum (eval 7))) from: t by: w}) 'r) -- [15 8 8]
+(at (select {r: (+ 1 (prod (eval 7))) from: t by: w}) 'r) -- [50 8 8]
+(at (select {r: (+ 1 (sum (eval 0Nl))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 1 (count (at (eval V) 0))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ v (count (eval 'zz))) from: t by: w}) 'r) -- (list [3 4] [4] [5])
+(at (select {r: (max (+ v (count (eval 'zz)))) from: t by: w}) 'r) -- [4 4 5]
+(at (select {r: (+ 1 (prod (eval -3))) from: t by: w}) 'r) -- [10 -2 -2]
+(at (select {r: (+ 1 (sum (eval 7i))) from: t by: w}) 'r) -- [15 8 8]
+(at (select {r: (+ 1 (sum (eval 7.5))) from: t by: w}) 'r) -- [16.0 8.5 8.5]
+(at (select {r: (+ 0 (sum (eval 4611686018427387904))) from: t by: w}) 'r) -- [0Nl 4611686018427387904 4611686018427387904]
+(at (select {r: (+ 0.0 (var (eval 7))) from: t by: w}) 'r) -- [0.0 0Nf 0Nf]
+(at (select {r: (+ 0.0 (dev (eval 7))) from: t by: w}) 'r) -- [0.0 0.0 0.0]
+(at (select {r: (+ 1 (prod (eval 0Nl))) from: t by: w}) 'r) -- [0Nl 0Nl 0Nl]
+;; in a condition, a written quoted symbol too
+(at (select {r: (if (> (count (eval 'zz)) 1) 1 0) from: t by: w}) 'r) -- [1 0 0]
+(at (select {r: (if (> (count 'zz) 1) 1 0) from: t by: w}) 'r) -- [1 0 0]
+(at (select {r: (if (> (count (quote zz)) 1) 1 0) from: t by: w}) 'r) -- [1 0 0]
+(at (select {r: (if (> (count v) 1) (count 'zz) 0) from: t by: w}) 'r) -- [2 0 0]
+(at (select {r: (if (> (count 'zz) 1) 1 0) from: t}) 'r) -- [1]
+;; a quoted symbol naming a column is the column
+(at (select {r: (if (> (count 'v) 1) 1 0) from: t by: w}) 'r) -- [1 0 0]
+;; where:, several keys, and beside other outputs
+(at (select {r: (+ 1 (count (eval 'zz))) from: t by: w where: (< v 4)}) 'r) -- [3 2]
+(at (select {r: (+ 1 (count (eval 'zz))) from: t by: [w v]}) 'r) -- [2 2 2 2]
+(at (select {r: (+ 1 (count (eval 'zz))) s: (sum v) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (count (eval 'zz))) s: (med v) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (count (eval 'zz))) s: (reverse v) from: t by: w}) 'r) -- [3 2 2]
+;; a name that holds eval, a parameter
+(set ev3175 eval)
+(at (select {r: (+ 1 (count (ev3175 'zz))) from: t by: w}) 'r) -- [3 2 2]
+((fn [q] (at (select {r: (+ 1 (count (eval 'q))) from: t by: w}) 'r)) [7 8 9]) -- [3 2 2]
+((fn [q] (at (select {r: (+ 1 (count (eval q))) from: t by: w}) 'r)) [7 8 9]) -- [4 4 4]
+
+;; without by:, the kept rows
+(at (select {r: (+ 1 (count (eval 'zz))) from: t}) 'r) -- [5]
+(at (select {r: (+ 1 (sum (eval 7))) from: t}) 'r) -- [29]
+(at (select {r: (+ 1 (prod (eval -3))) from: t}) 'r) -- [82]
+(at (select {r: (+ 1 (sum (eval 0Nl))) from: t}) 'r) -- [1]
+(at (select {r: (+ 1 (prod (eval 0Nl))) from: t}) 'r) -- [2]
+(at (select {r: (+ 0 (sum (eval 9223372036854775807))) from: t}) 'r) -- [-4]
+(at (select {r: (+ 1 (sum (eval 7.5))) from: t}) 'r) -- [31.0]
+(at (select {r: (+ 1 (count (eval 'zz))) from: t where: (> v 2)}) 'r) -- [3]
+(at (select {r: (+ 1 (count (eval 'zz))) from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (if (> (count (eval 'zz)) 1) 1 0) from: t}) 'r) -- [1]
+(at (select {r: (+ v (count (eval 'zz))) from: t}) 'r) -- [5 6 7 8]
+(at (select {r: (+ (reverse v) (count (eval 'zz))) from: t}) 'r) -- [8 7 6 5]
+(at (select {r: (+ 1 (count (eval 'zz))) s: (sum v) from: t}) 'r) -- [5]
+(at (select {r: (+ 1 (count (eval 'zz))) s: v from: t}) 'r) -- [5 5 5 5]
+(at (select {r: (max (+ v (count (eval 'zz)))) from: t}) 'r) -- [8]
+(at (select {r: (first (+ v (count (eval 'zz)))) from: t}) 'r) -- [5]
+(at (select {r: (sum (+ 1 (count (eval 'zz)))) from: t}) 'r) -- [20]
+;; a select without by: run for each group reads its own table's rows
+(at (select {r: (+ (count v) (at (at (select {q: (+ 1 (count (eval 'zz))) from: t}) 'q) 0)) from: t by: w}) 'r) -- [7 6 6]
+
+;; over no group a count types the column, and nothing is run for it
+(type (at (select {r: (+ 1 (count (eval 'zz))) from: t by: w where: (> v 9)}) 'r)) -- 'I64
+(count (at (select {r: (+ 1 (count (eval 'zz))) from: t by: w where: (> v 9)}) 'r)) -- 0
+(type (at (select {r: (if (> (count (eval 'zz)) 1) 1 0) from: t by: w where: (> v 9)}) 'r)) -- 'I64
+(type (at (select {r: (* 1.5 (count (eval 'zz))) s: (med v) from: t by: [w v] where: (> v 9)}) 'r)) -- 'F64
+(type (at (select {r: (+ 1 (sum (eval 7))) from: t by: w where: (> v 9)}) 'r)) -- 'I64
+(type (at (select {r: (+ 1 (count (eval E))) from: t by: w where: (> v 9)}) 'r)) -- 'I64
+(type (at (select {r: (+ 1 (count (eval (quote (sum v))))) from: t by: w where: (> v 9)}) 'r)) -- 'I64
+(type (at (select {r: (+ 1 (sum (eval E7))) from: t by: w where: (> v 9)}) 'r)) -- 'LIST
+(count (select {r: (+ 1 (sum (eval E7))) s: (med v) from: t by: [w v] where: (> v 9)})) -- 0
+n -- 0
+
+;; the effect runs once a select
+(at (select {r: (+ 1 (count (eval E))) from: t by: w}) 'r) -- [3 2 2]
+n -- 1
+(set n 0)
+(at (select {r: (+ 1 (count (eval E))) from: t}) 'r) -- [5]
+n -- 1
+(set n 0)
+(at (select {r: (+ (count (eval E)) (sum (eval E7))) from: t by: w}) 'r) -- [16 8 8]
+n -- 2
+(set n 0)
+(at (select {r: (+ 1 (sum (+ v (eval E7)))) from: t by: w}) 'r) -- [18 11 12]
+n -- 1
+(set n 0)
+;; q is unbound when group 1 keeps the value and bound to it after, so group
+;; 2 runs E again (its run may have read q under a try); group 3 keeps it
+(at (select {r: (+ 1 (count (let q (eval E)))) from: t by: w}) 'r) -- [3 2 2]
+n -- 2
+(set n 0)
+(at (select {r: (max (+ v (count (eval E)))) from: t}) 'r) -- [8]
+n -- 1
+;; beside an output that reads no row, and beside a write no group makes
+(set n 0)
+(at (select {r: (+ (count (eval E)) (count 7)) from: t by: w}) 'r) -- [3 2 2]
+n -- 1
+(set n 0)
+(at (select {r: (+ (count 7) (count (eval E))) from: t by: w}) 'r) -- [3 2 2]
+n -- 1
+(set n 0)
+(at (select {r: (+ (count (eval E)) (if false (set x3175 42) 1)) from: t by: w}) 'r) -- [3 2 2]
+n -- 1
+(set n 0)
+(type (at (select {r: (+ (count (eval E)) (count 7)) from: t by: w where: (> v 9)}) 'r)) -- 'I64
+n -- 0
+;; a write each group makes, in a helper: what the `eval` reads is read
+;; again, in each group; one in an arm no group takes keeps it once
+(set n 0)
+(set hw3175 (fn [x] (set x3175 (count x)) 0))
+(at (select {r: (+ (count (eval E)) (hw3175 v)) from: t by: w}) 'r) -- [2 1 1]
+n -- 3
+(set m3175 1)
+(set hm3175 (fn [x] (set m3175 (count x)) 0))
+(set EM (quote (+ m3175 0)))
+(at (select {r: (+ (sum (eval EM)) (hm3175 v)) from: t by: w}) 'r) -- [2 2 1]
+(set m3175 1)
+(at (select {r: (+ (sum (eval EM)) (if (> (count v) 5) (hm3175 v) 0)) from: t by: w}) 'r) -- [2 1 1]
+;; two kept: one that writes runs once; one that reads what it wrote reads
+;; it again, either order
+(set g3175 0)
+(set GR (quote (+ g3175 0)))
+(set GW (quote (do (set g3175 (+ g3175 1)) 'zz)))
+(at (select {r: (+ (sum (eval GR)) (count (eval GW))) from: t by: w}) 'r) -- [2 2 2]
+g3175 -- 1
+(set g3175 0)
+(at (select {r: (+ (count (eval GW)) (sum (eval GR))) from: t by: w}) 'r) -- [4 2 2]
+g3175 -- 1
+;; taken: run once, its error raised; not taken: not run
+(set n 0)
+(at (select {r: (if (> (count v) 1) (count (eval E)) 0) from: t by: w}) 'r) -- [2 0 0]
+n -- 1
+(set n 0)
+(at (select {r: (if (> (count v) 5) (count (eval E)) 0) from: t by: w}) 'r) -- [0 0 0]
+(at (select {r: (if (> (count v) 5) (sum (eval E7)) 0) from: t}) 'r) -- [0]
+n -- 0
+(select {r: (if (> (count v) 1) (count (eval (quote (raise "eval3175")))) 0) from: t by: w}) !- domain
+(at (select {r: (if (> (count v) 5) (count (eval (quote (raise "eval3175")))) 0) from: t by: w}) 'r) -- [0 0 0]
+
+;; an `eval` that reads the rows is each group's
+(at (select {r: (+ 1 (sum (eval (quote (+ v 1))))) from: t by: w}) 'r) -- [6 5 6]
+(at (select {r: (+ 1 (count (eval 'v))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ (count v) (eval (quote (sum v)))) from: t by: w}) 'r) -- [5 4 5]
+(set n 0)
+(set hf3175 (fn [] (set n (+ n 1)) 7))
+(at (select {r: (+ (count v) (eval (quote (hf3175)))) from: t by: w}) 'r) -- [9 8 8]
+n -- 1
+(at (select {r: (+ (count v) (eval (quote (do (count v) (hf3175))))) from: t by: w}) 'r) -- [9 8 8]
+n -- 4
+;; and one that reads what another set from them too
+(at (select {r: (+ (eval (quote (set m3175 (sum v)))) (eval (quote (+ m3175 1)))) from: t by: w}) 'r) -- [7 7 9]
+
+;; in a helper's body the count is as written, also beside one of the output's
+(set hc3175 (fn [x] (count (eval 'zz))))
+(at (select {r: (+ 1 (hc3175 v)) from: t by: w}) 'r) -- [2 2 2]
+(at (select {r: (+ (hc3175 v) (count (eval 'zz))) from: t by: w}) 'r) -- [3 2 2]
+
+;; unchanged: atoms the query knows, strings, vectors, update
+(at (select {r: (+ 1 (count 7)) from: t by: w}) 'r) -- [2 2 2]
+(at (select {r: (count K) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 1 (count (do 1 7))) from: t by: w}) 'r) -- [2 2 2]
+(at (select {r: (+ 1 (count (do 7))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (count "abc")) from: t by: w}) 'r) -- [4 4 4]
+(at (select {r: (+ 1 (count (eval "abc"))) from: t by: w}) 'r) -- [4 4 4]
+(at (select {r: (+ 1 (count (eval "abc"))) from: t where: (> v 9)}) 'r) -- [4]
+(at (select {r: (+ 1 (count V)) from: t by: w}) 'r) -- [4 4 4]
+(at (select {r: (+ 1 (count (eval V))) from: t by: w}) 'r) -- [4 4 4]
+(at (select {r: (+ 1 (sum (eval V))) from: t by: w}) 'r) -- [7 7 7]
+(at (select {r: (+ 1 (count (eval V))) from: t}) 'r) -- [4]
+
+;; code whose value is deferred, a sum of a column, gives an atom too; a
+;; deferred collection is counted as it stands
+(at (select {r: (+ 1 (count (eval (quote (sum v))))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (count (eval (quote (sum (+ v 0)))))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (count (eval (quote (sum v))))) from: t by: w where: (< v 4)}) 'r) -- [3 2]
+(at (select {r: (+ 1 (count (eval (quote (sum (+ v 0)))))) from: t by: w where: (< v 4)}) 'r) -- [3 2]
+(at (select {r: (+ 1 (count (eval (quote (sum v))))) from: t}) 'r) -- [5]
+(at (select {r: (+ 1 (count (eval (quote (sum (+ v 0)))))) from: t}) 'r) -- [5]
+(at (select {r: (+ 1 (count (eval (quote (sum v))))) from: t where: (< v 4)}) 'r) -- [4]
+(at (select {r: (+ 1 (count (eval (quote (sum (+ v 0)))))) from: t where: (< v 4)}) 'r) -- [4]
+(at (select {r: (+ 1 (sum (eval (quote (sum v))))) from: t by: w}) 'r) -- [7 4 5]
+(at (select {r: (+ 1 (count (eval (quote (distinct w))))) from: t}) 'r) -- [4]
+(at (select {r: (+ 1 (count (eval (quote (reverse v))))) from: t by: w}) 'r) -- [3 2 2]
+
+;; an atom an arm gives that no `eval` gave is counted as written, either
+;; order of the arms; the `eval` of an arm not taken does not run
+(set n 0)
+(at (select {r: (+ 1 (count (if true 7 (eval E)))) from: t by: w}) 'r) -- [2 2 2]
+(at (select {r: (+ 1 (count (if false (eval E) 7))) from: t by: w}) 'r) -- [2 2 2]
+(at (select {r: (+ 1 (count (if true 7 (eval E)))) from: t}) 'r) -- [2]
+(at (select {r: (+ 1 (count (if false (eval E) 7))) from: t}) 'r) -- [2]
+n -- 0
+(at (select {r: (+ 1 (count (if false 7 (eval E)))) from: t by: w}) 'r) -- [3 2 2]
+n -- 1
+(at (select {r: (+ 1 (count (if true (eval E) 7))) from: t}) 'r) -- [5]
+n -- 2
+;; a value written in place (insert, upsert, update, delete, alter) by a
+;; helper in each group is read again by the `eval`, as before
+(set lg (table [a] (list [0])))
+(set hins3175 (fn [x] (insert 'lg (list (count x))) 0))
+(at (select {r: (+ (hins3175 v) (eval (quote (count lg)))) from: t by: w}) 'r) -- [2 3 4]
+(set lg (table [a] (list [0])))
+(set hup3175 (fn [x] (upsert 'lg 1 (list (count x))) 0))
+(at (select {r: (+ (hup3175 v) (eval (quote (count lg)))) from: t by: w}) 'r) -- [2 3 3]
+(set lg (table [a] (list [0])))
+(set hus3175 (fn [x] (upsert 'lg 1 (list (sum x))) 0))
+(at (select {r: (+ (hus3175 v) (eval (quote (count lg)))) from: t by: w}) 'r) -- [2 2 3]
+(set lg (table [a] (list [0 1 2 3 4 5])))
+(set hupd3175 (fn [x] (update {a: (+ a 1) from: 'lg where: (> a -1)}) 0))
+(at (select {r: (+ (hupd3175 v) (eval (quote (sum (at lg 'a))))) from: t by: w}) 'r) -- [21 27 33]
+(set lg (table [a] (list [0 1 2 3 4 5])))
+(set hdel3175 (fn [x] (delete {from: 'lg where: (== a (count x))}) 0))
+(at (select {r: (+ (hdel3175 v) (eval (quote (count lg)))) from: t by: w}) 'r) -- [5 4 4]
+(set LV3175 [0])
+(set hiv3175 (fn [x] (insert 'LV3175 (count x)) 0))
+(at (select {r: (+ (hiv3175 v) (eval (quote (count LV3175)))) from: t by: w}) 'r) -- [2 3 4]
+(set D3175 (dict ['a] (list 0)))
+(set hd3175 (fn [x] (alter 'D3175 set 'a (count x)) 0))
+(at (select {r: (+ (hd3175 v) (eval (quote (at D3175 'a)))) from: t by: w}) 'r) -- [2 1 1]
+;; a function kept in a dict or a list that reads the rows is each group's
+(set FD3175 (dict ['a] (list (fn [] (sum v)))))
+(at (select {r: (+ (count v) (eval (quote ((at FD3175 'a))))) from: t by: w}) 'r) -- [5 4 5]
+(set FL3175 (list (fn [] (sum v))))
+(at (select {r: (+ (count v) (eval (quote ((at FL3175 0))))) from: t by: w}) 'r) -- [5 4 5]
+
+;; the generic null is refused, as the direct call refuses it
+(select {r: (+ 1 (count (eval (quote (println ""))))) from: t by: w}) !- type
+(select {r: (+ 1 (count (eval (quote (println ""))))) from: t}) !- type
+(select {r: (+ 1 (sum (eval (quote (println ""))))) from: t by: w}) !- type
+
+;; an `eval` in an `if`'s condition ran, so the arm's atom stands for the rows
+(at (select {r: (+ 1 (count (if (eval true) 7 8))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (count (if (eval true) 7 8))) from: t}) 'r) -- [5]
+;; in sum and prod a written atom stands for the rows, whatever arm gave it
+(at (select {r: (+ 1 (sum (if true 7 (eval 8)))) from: t by: w}) 'r) -- [15 8 8]
+(at (select {r: (+ 1 (sum (if true 7 (eval 8)))) from: t}) 'r) -- [29]
+(at (select {r: (+ 1 (sum (if false (eval 8) 7))) from: t by: w}) 'r) -- [15 8 8]
+(at (select {r: (+ 1 (prod (if true 2 (eval 8)))) from: t by: w}) 'r) -- [5 3 3]
+(at (select {r: (+ 1 (prod (if true 2 (eval 8)))) from: t}) 'r) -- [17]
+;; a boolean or a float, as the builtin sums its column
+(at (select {r: (+ 1 (sum (eval true))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (prod (eval false))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 1 (sum (eval true))) from: t}) 'r) -- [5]
+(at (select {r: (+ 0 (sum (eval 0.1))) from: t by: w}) 'r) -- [0.2 0.1 0.1]
+(at (select {r: (+ 0 (sum (eval 0.1))) from: t}) 'r) -- (enlist (+ 0 (sum [0.1 0.1 0.1 0.1])))
+(at (select {r: (+ 0 (prod (eval 1.1))) from: t}) 'r) -- (enlist (+ 0 (prod [1.1 1.1 1.1 1.1])))
+
+;; an atom a random draw gives stands for the rows too, as in update: beside
+;; a written atom, in either order, and beside an `eval`; one an arm not taken
+;; would draw does not, and a vector is counted whole
+(at (select {r: (+ 1 (count (at (rand 1 10) 0))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (count (at (rand 1 10) 0))) from: t}) 'r) -- [5]
+(at (select {r: (+ 1 (count (at (guid 1) 0))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (count (at (guid 1) 0))) from: t}) 'r) -- [5]
+(at (select {r: (+ 1 (count (at (rand 1 10) 0))) from: t where: (> v 9)}) 'r) -- [1]
+(type (at (select {r: (+ 1 (count (at (rand 1 10) 0))) from: t by: w where: (> v 9)}) 'r)) -- 'I64
+(at (select {r: (+ (count (at (rand 1 10) 0)) (count 7)) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ (count 7) (count (at (rand 1 10) 0))) from: t by: w}) 'r) -- [3 2 2]
+(set n 0)
+(at (select {r: (+ (count (eval E)) (count (at (rand 1 10) 0))) from: t by: w}) 'r) -- [4 2 2]
+(at (select {r: (+ (count (at (rand 1 10) 0)) (count (eval E))) from: t by: w}) 'r) -- [4 2 2]
+n -- 2
+(at (select {r: (if (> (count (at (rand 1 10) 0)) 1) 1 0) from: t by: w}) 'r) -- [1 0 0]
+(at (select {r: (max (+ v (count (at (rand 1 10) 0)))) from: t by: w}) 'r) -- [4 4 5]
+(at (select {r: (max (+ v (count (at (rand 1 10) 0)))) from: t}) 'r) -- [8]
+(at (select {r: (+ 1 (count (if true 7 (at (rand 1 10) 0)))) from: t by: w}) 'r) -- [2 2 2]
+(at (select {r: (+ 1 (count (if false 7 (at (rand 1 10) 0)))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (sum (+ 7 (at (rand 1 1) 0)))) from: t by: w}) 'r) -- [15 8 8]
+(at (select {r: (+ 1 (sum (+ 7 (at (rand 1 1) 0)))) from: t}) 'r) -- [29]
+(at (select {r: (+ 1 (count (rand 3 10))) from: t by: w}) 'r) -- [4 4 4]
+(at (select {r: (+ 1 (count (rand 3 10))) from: t}) 'r) -- [4]
+(at (update {r: (+ 1 (count (at (rand 1 10) 0))) from: t by: w}) 'r) -- [3 3 2 2]
+
+;; GUID and LIST keys group as an integer key does, the effect once
+(set tg3175 (table [v w] (list [1 2 3 4] (at (guid 3) [0 0 1 2]))))
+(set tl3175 (table [v w] (list [1 2 3 4] (list [1 2] [1 2] "b" 'c))))
+(set n 0)
+(at (select {r: (+ 1 (count (eval E))) from: tg3175 by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (count (eval E))) from: tl3175 by: w}) 'r) -- [3 2 2]
+n -- 2
+(at (select {r: (+ (count (eval E)) (sum (eval E7))) from: tg3175 by: [w v]}) 'r) -- [8 8 8 8]
+(at (select {r: (+ (count (eval E)) (sum (eval E7))) from: tl3175 by: [w v]}) 'r) -- [8 8 8 8]
+n -- 6
+;; prod under by: is the grouped product (#3194): an atom eval gives stands
+;; for each group's rows over every key type, where: kept rows too, and an
+;; all-null one is the group's null; without by: an all-null one is 1
+(at (select {r: (+ 1 (prod (eval 2))) from: t by: w}) 'r) -- [5 3 3]
+(at (select {r: (+ 1 (prod (eval 2))) from: tg3175 by: w}) 'r) -- [5 3 3]
+(at (select {r: (+ 1 (prod (eval 2))) from: tl3175 by: w}) 'r) -- [5 3 3]
+(at (select {r: (+ 1 (prod (eval 2))) from: t by: [w v]}) 'r) -- [3 3 3 3]
+(at (select {r: (+ 1 (prod (eval 2))) s: (reverse v) from: t by: w}) 'r) -- [5 3 3]
+(at (select {r: (+ 1 (prod (eval 2))) from: t by: w where: (< v 4)}) 'r) -- [5 3]
+(at (select {r: (+ 1 (prod (eval -3))) from: tg3175 by: w}) 'r) -- [10 -2 -2]
+(at (select {r: (+ 1 (prod (eval E7))) from: tg3175 by: w}) 'r) -- [50 8 8]
+(at (select {r: (+ 1 (prod (eval 0Nl))) from: tg3175 by: w}) 'r) -- [0Nl 0Nl 0Nl]
+(at (select {r: (+ 1.0 (prod (eval 0Nf))) from: t by: w}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {r: (+ 1.0 (prod (eval 0Nf))) from: t}) 'r) -- [2.0]
+
+;; `let`s nested deep are read in one walk
+(at (select {r: (+ 1 (let a19 (let a18 (let a17 (let a16 (let a15 (let a14 (let a13 (let a12 (let a11 (let a10 (let a9 (let a8 (let a7 (let a6 (let a5 (let a4 (let a3 (let a2 (let a1 (let a0 (count v)))))))))))))))))))))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (let a19 (let a18 (let a17 (let a16 (let a15 (let a14 (let a13 (let a12 (let a11 (let a10 (let a9 (let a8 (let a7 (let a6 (let a5 (let a4 (let a3 (let a2 (let a1 (let a0 (count v)))))))))))))))))))))) from: t}) 'r) -- [5]
+(at (select {r: (+ 1 (let b19 (let b18 (let b17 (let b16 (let b15 (let b14 (let b13 (let b12 (let b11 (let b10 (let b9 (let b8 (let b7 (let b6 (let b5 (let b4 (let b3 (let b2 (let b1 (let b0 (count (eval 'zz))))))))))))))))))))))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (let b19 (let b18 (let b17 (let b16 (let b15 (let b14 (let b13 (let b12 (let b11 (let b10 (let b9 (let b8 (let b7 (let b6 (let b5 (let b4 (let b3 (let b2 (let b1 (let b0 (count (eval 'zz))))))))))))))))))))))) from: t}) 'r) -- [5]
+
+;; a `let` the output binds again in each group, its binding lasting into
+;; the next, is read anew: c is 1, 2 and 3 over groups of 2, 1 and 1 rows
+(set c 0)
+(at (select {r: (+ (let c (+ c 1)) (sum (eval (quote (+ c 0))))) from: t by: w}) 'r) -- [3 4 6]
+(at (select {r: (+ (let c (+ c 1)) (prod (eval (quote (+ c 0))))) from: t by: w}) 'r) -- [2 4 6]
+(at (select {r: (+ (let c (+ c 1)) (count (eval (quote (+ c 0))))) from: t by: w}) 'r) -- [3 3 4]
+(at (select {r: (+ (sum (eval (quote (+ c 0)))) (let c (+ c 1))) from: t by: w}) 'r) -- [1 3 5]
+(at (select {r: (+ (+ (let a c) (let c (+ a 1))) (sum (eval (quote (+ c 0))))) from: t by: w}) 'r) -- [3 5 8]
+(at (select {r: (+ (let c (+ c 1.5)) (sum (eval (quote (+ c 0.0))))) from: t by: w}) 'r) -- [4.5 6.0 9.0]
+(at (select {r: (+ (let c (eval (quote (+ c 1)))) (sum (eval (quote (+ c 0))))) from: t by: w}) 'r) -- [3 4 6]
+(at (select {r: (+ (let c (+ c 1)) (sum (eval (quote (+ c 0))))) from: t}) 'r) -- [5]
+(set CODE3175 (quote (+ c 0)))
+(at (select {r: (+ (let c (+ c 1)) (sum (eval CODE3175))) from: t by: w}) 'r) -- [3 4 6]
+(set lc3175 (fn [c] (at (select {r: (+ (let c (+ c 1)) (sum (eval (quote (+ c 0))))) from: t by: w}) 'r)))
+(lc3175 0) -- [3 4 6]
+c -- 0
+;; a name unbound when the value was kept, its failed read caught, is read
+;; anew once a `let` binds it: cq is unbound, then 1 and 2
+(at (select {r: (+ (sum (eval (quote (try (+ cq 0) (fn [e] 100))))) (let cq (+ 1 (try cq (fn [e] 0))))) from: t by: w}) 'r) -- [201 3 5]
+(at (select {r: (list (sum (eval (quote (try (+ cq 0) (fn [e] 100))))) (let cq (+ 1 (try cq (fn [e] 0))))) from: t by: w}) 'r) -- (list [200 1] [1 2] [2 3])
+(at (select {r: (+ (prod (eval (quote (try (+ cq 0) (fn [e] 2))))) (let cq (+ 1 (try cq (fn [e] 0))))) from: t by: w where: (< v 4)}) 'r) -- [5 3]
+(at (select {r: (list (prod (eval (quote (try (+ cq 0) (fn [e] 2))))) (let cq (+ 1 (try cq (fn [e] 0))))) from: t by: w}) 'r) -- (list [4 1] [1 2] [2 3])
+;; a lambda reads the global, not the query's binding
+(set gc3175 (fn [] c))
+(at (select {r: (+ (let c (+ c 1)) (sum (eval (quote (gc3175))))) from: t by: w}) 'r) -- [1 2 3]
+;; a `let` of the same value in each group keeps the `eval`: its effect once
+(set n 0)
+(at (select {r: (+ (let k 5) (count (eval E))) from: t by: w}) 'r) -- [7 6 6]
+n -- 1
+(set n 0)
+(at (select {r: (+ (count (let q [1 2 3])) (count (eval E))) from: t by: w}) 'r) -- [5 4 4]
+n -- 1
+;; one bound to another value in each group runs it in each, as a write does
+(set n 0)
+(at (select {r: (+ (let c (+ c 1)) (count (eval E))) from: t by: w}) 'r) -- [3 3 4]
+n -- 3
+
+;; a `let` that binds an aggregate's or eval's name, in this group or an
+;; earlier one, is the function called, as written
+(set f3175 (fn [x] 42))
+(at (select {r: (+ (count (let sum f3175)) (sum (eval 7))) from: t by: w}) 'r) -- [43 43 43]
+(at (select {r: (if (> (count v) 1) (count (let sum f3175)) (sum (eval 7))) from: t by: w}) 'r) -- [1 42 42]
+(at (select {r: (if (> (count v) 1) (count (let sum f3175)) (sum 7)) from: t by: w}) 'r) -- [1 42 42]
+(at (select {r: (+ (count (let sum f3175)) (sum (eval 7))) from: t}) 'r) -- [43]
+(at (select {r: (if (> (count v) 1) (count (let prod f3175)) (+ 1 (prod (eval 7)))) from: t by: w}) 'r) -- [1 43 43]
+(at (select {r: (if (> (count v) 1) (count (let count f3175)) (+ 1 (count (eval 'zz)))) from: t by: w}) 'r) -- (at (select {r: (if (> (count v) 1) (count (let count f3175)) (+ 1 (count 7))) from: t by: w}) 'r)
+(set n 0)
+(set fe3175 (fn [x] (set n (+ n 1)) x))
+(at (select {r: (+ (count (let eval fe3175)) (count (eval 7))) from: t by: w}) 'r) -- [2 2 2]
+n -- 3
+;; groups of 1, 2 and 1 rows: the first binds the name, the second calls it
+(set t2 (table [v w] (list [1 2 3 4] [1 2 2 3])))
+(set f2 (fn [x y] [5 6]))
+(at (select {r: (if (< (count v) 2) (count (let eval f3175)) (+ 1 (count (eval 'zz)))) from: t2 by: w}) 'r) -- [1 2 1]
+(at (select {r: (if (< (count v) 2) (count (let rand f2)) (+ 1 (count (at (rand 1 10) 0)))) from: t2 by: w}) 'r) -- [1 2 1]
+(at (select {r: (if (< (count v) 2) 1 (+ 1 (count (eval 'zz)))) from: t2 by: w}) 'r) -- [1 3 1]
+;; a `let` in the code `eval` runs is read again in the next group
+(set c 0)
+(at (select {r: (+ (count v) (eval (quote (let c (+ c 1))))) from: t by: w}) 'r) -- [3 3 4]
+c -- 0
+;; a `let` of the same scalar in each group, as below, as many as
+;; written, or in an arm no group takes, keeps the `eval`: its effect once
+(set n 0)
+(at (select {r: (+ (let k (+ 2i 3i)) (count (eval E))) from: t by: w}) 'r) -- [7 6 6]
+n -- 1
+(set n 0)
+(at (select {r: (+ (count (let k (== 1 1))) (count (eval E))) from: t by: w}) 'r) -- [3 2 2]
+n -- 1
+(set n 0)
+(at (select {r: (+ (if false (let c (count v)) 1) (count (eval E))) from: t by: w}) 'r) -- [3 2 2]
+n -- 1
+(set n 0)
+(at (select {r: (+ (count (list (let a1 1) (let a2 2) (let a3 3) (let a4 4) (let a5 5) (let a6 6) (let a7 7) (let a8 8) (let a9 9) (let a10 10) (let a11 11) (let a12 12) (let a13 13) (let a14 14) (let a15 15) (let a16 16) (let a17 17))) (count (eval E))) from: t by: w}) 'r) -- [19 18 18]
+n -- 1
+;; prod of a collection eval gives is aggregated as the bare call aggregates
+;; it: an all-null one as the evaluator's grouped prod reads it
+(set t0 (table [v w] (list [0Nl 0Nl 0Nl 0Nl] [1 1 2 3])))
+(set V0 [0Nl 0Nl 0Nl])
+(at (select {r: (+ 1 (prod (eval (quote (+ v 0))))) from: t0 by: w}) 'r) -- (+ 1 (at (select {r: (prod (eval (quote (+ v 0)))) from: t0 by: w}) 'r))
+(at (select {r: (+ 1 (prod (eval V0))) from: t0 by: w}) 'r) -- (+ 1 (at (select {r: (prod (eval V0)) from: t0 by: w}) 'r))
+(at (select {r: (+ 1 (prod (eval 0Nl))) from: t0 by: w}) 'r) -- [0Nl 0Nl 0Nl]
+(at (select {r: (+ 1 (prod (eval (quote (+ v 0))))) from: t0}) 'r) -- [2]
+
+(at (update {r: (+ 1 (count (eval 'zz))) from: t by: w}) 'r) -- [3 3 2 2]
+(at (update {r: (+ 1 (sum (eval 7))) from: t}) 'r) -- [29 29 29 29]
+
+;; a plain aggregate of eval of quoted code runs the quoted aggregate inside
+;; the eval and reads no row count: as on dev, by inline code and beside
+;; another output, kept rows or none
+(at (select {r: (sum (eval (quote (sum v)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (max v)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (count v)))) from: t}) 'r) -- [4]
+(at (select {r: (sum (eval (quote (count v)))) from: t where: (> v 1)}) 'r) -- [3]
+(at (select {r: (prod (eval (quote (sum v)))) from: t}) 'r) -- [24]
+(at (select {r: (avg (eval (quote (sum v)))) from: t}) 'r) -- [2.5]
+(at (select {r: (max (eval (quote (sum v)))) from: t}) 'r) -- [4]
+(at (select {r: (count (eval (quote (sum v)))) from: t}) 'r) -- [4]
+(at (select {r: (sum (first (eval (quote (sum v))))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (sum v)))) s: (sum (eval (quote (max v)))) from: t}) 's) -- [10]
+(at (select {r: (sum (eval (quote (sum v)))) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (eval (quote (max v)))) from: t where: (> v 9)}) 'r) -- [0]
+;; nested arithmetic, inside the quoted code or around the eval
+(at (select {r: (sum (eval (quote (+ 1 (sum v))))) from: t}) 'r) -- [14]
+(at (select {r: (sum (eval (quote (+ (max v) (count v))))) from: t}) 'r) -- [14]
+(at (select {r: (sum (+ 1 (eval (quote (sum v))))) from: t}) 'r) -- [14]
+(at (select {r: (sum (eval (quote (sum (+ 1 (count (eval 'zz))))))) from: t}) 'r) -- [8]
+;; an aggregate of eval below the output's aggregate reads the rows
+(at (select {r: (sum (count (eval 'zz))) from: t}) 'r) -- [16]
+(at (select {r: (+ 1 (sum (eval (quote (sum v))))) from: t}) 'r) -- [41]
+(at (select {r: (+ 0 (sum (eval (quote (sum v))))) from: t by: w}) 'r) -- [6 3 4]
+;; a count of eval beside it reads the rows and leaves the quoted sum as it is
+(at (select {r: (+ 1 (count (eval 'zz))) s: (sum (eval (quote (sum v)))) from: t}) 's) -- [10]
+(at (select {r: (+ 1 (count (eval 'zz))) s: (sum (eval (quote (sum v)))) from: t}) 'r) -- [5]
+(at (select {r: (sum (count (eval 'zz))) s: (sum (eval (quote (max v)))) from: t}) 's) -- [10]
+(at (select {r: (+ 1 (count (eval 'zz))) s: (+ 1 (sum (eval (quote (sum v))))) from: t by: w}) 's) -- [7 4 5]
+(at (select {r: (+ 1 (count (eval 'zz))) s: (+ 1 (sum (eval (quote (sum v))))) from: t by: w}) 'r) -- [3 2 2]
+(at (select {r: (+ 1 (count 7)) s: (sum (eval (quote (sum v)))) from: t}) 's) -- [10]
+(at (select {r: (+ 1 (count (eval 'zz))) s: (sum (eval (quote (sum v)))) from: t where: (> v 1)}) 's) -- [9]

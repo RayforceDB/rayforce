@@ -958,11 +958,15 @@ per row, bind the argument with a `let` in the `update` first:
 
 A helper whose `if` has a first condition that aggregates its argument,
 `(> (sum i) 5)`, and that the planner leaves as written, because an arm of
-the `if` has an effect or its frame binds a builtin's name or calls a
-parameter (`(let + f)`, `(fn [i +] ...)`, `(f x)`), is called once in a
+the `if` has an effect or calls `raise`, or its frame binds a builtin's name
+or calls a parameter (`(let + f)`, `(fn [i +] ...)`, `(f x)`), is called once in a
 select without `by:`, as the direct call, over the whole columns or the
 rows `where:` keeps: the condition is read over those rows, the arm it
-takes runs once and an arm it does not take never runs. This rule does not cover a helper
+takes runs once and an arm it does not take never runs, its `raise` included:
+`(fn [x] (if (> (max x) 3) x (raise "low")))` over `[1 2 3 4]` is the column.
+Until 2026-12 a helper with a `raise` beside an arm of the rows or a written
+vector was called per row, its aggregate read over one cell
+([#3157](https://github.com/RayforceDB/rayforce/issues/3157)). This rule does not cover a helper
 directly inside an aggregate, such as `(sum (h x))`: the helper may still
 run per row and take a different arm ([#2335](https://github.com/RayforceDB/rayforce/issues/2335)).
 For an explicit call per row use `(map h x)`.
@@ -988,11 +992,83 @@ the query. There, `sum`, `count`, `min`, `max`, `first` or `last` of
 with the same value and type, so the range is not made and the select's
 memory does not grow with `n`, in the arm taken or not, beside the rows or
 over no row, and an aggregate of a literal or global vector beside it reads
-as it would without it. `avg`, a range of a name or of a call,
+as it would without it. An aggregate with an effect in its argument,
+`(count (do (set n 1) (til 4)))`, does not run in an arm not taken, and raises
+nothing, `oom` included, when the conditions up to the arm taken each give one value, not one
+per row: an aggregate, `(> (max x) 3)`, the call of a helper that gives one,
+`(f x)`, or a global. A statement of a `do` or a `let` in the arm taken runs
+before a condition or an aggregate written after it that reads what it sets;
+one beside an `if` whose condition is per row,
+`(do (set n (+ n 1)) (if (> x 2) x 0))`, may run once per row. Under a call the type stays the one the
+arms give together: `(+ 1 (if (> (max x) 3) x (avg (do (set n 1) x))))` is F64, and so is
+`(max (map outer x))` or `(max (o3 x))` where `outer`, or `o3` through `outer`,
+calls a helper that halves its argument
+([#3157](https://github.com/RayforceDB/rayforce/issues/3157)). That type is read
+from a copy of the arm without its effects, each helper's body in place, which
+never runs the arm. Names bind there as in the evaluator: a `let` or a
+parameter to the end of its `do` or lambda, ahead of a column or a global of
+its name, and a helper's body sees none of its caller's names; a builtin in
+head position ahead of a column of its name. An `if` in the copy whose
+condition reads a parameter or a `let` is read by what that holds, never by a
+global or a column of the same name: with
+`(set g (fn [q] (if (> (max q) 3) (do (set n 1) (* q 0.5)) q)))`,
+`(+ 1 (if (> (max x) 3) x (max (g x))))` is F64 whatever the global `q` is, or
+a column `q`, and `g` does not run. A condition is read over the whole
+columns, its ranges and vectors as written. Where what a name holds is not
+known, as an argument that calls a helper or has an effect, or one put in
+for more than 512 forms in all, as when each of a chain of helpers passes
+`(+ q q)` to the next, the type is that of the arm the condition guards. A
+global table, dictionary or list the copy reads is typed by what it holds:
+`(max (do (set n 1) (at t2 'p)))` over a float column `p` is F64. Where the
+copy cannot be read safely, as with a closure or a local holding a
+function, a function held in a list, dictionary or table, a list of more
+than 64 items, a table of more than 256 columns, lists, dictionaries and
+tables nested more than two deep, a nested `select`, a name a `set` in the
+arm rebinds, a loop, a helper that calls itself, or a chain of more than 30
+helpers each calling the next or about 4096 forms in all (helpers that each
+call the next twice, 9 deep), the aggregate gives the type it gives of
+numbers instead: I64 for `max`, F64 for `avg`; so does a copy that runs out
+of memory over its one row, `(max (do (set n 1) (take x 100000000000000)))`:
+the arm raises no `oom`. One that fits is built once, as the arm would build
+it: `(take x 10000000)` there allocates its 80 MB, and a global or a
+helper's result is read as the arm would read it. Over a per-row `if` in
+the arm the type is that of the first arm.
+When the arms have an effect, a condition in an arm not taken, in the value
+of a `let` or the body of a lambda there too, is not read either, so the arm
+taken is read over the whole column: with `rng` giving `(- (max v) (min v))`
+and `u` setting a global,
+`(if (> (max x) 3) (rng x) (do (let w (if (> (max x) 1) (u x) x)) (+ w 1)))`
+over `[1 2 3 4]` is `3` on every row. Without an effect such a condition is
+still read, and one that names a column has the arm taken read per row. An arm not taken with an effect but no
+aggregate written in the query, `(if (h x) x (u x))` where `h` aggregates and
+`u` sets a global, is not covered: `u` may still run per row.
+With a condition per row, `(> x 2)`, or one that names an earlier output of one
+value, the aggregate runs once, whichever arm is taken. A condition of a
+global, `(if yes x (count (do (set n 1) x)))`, decides over no rows too: the
+output is empty and the arm not taken does not run. An `if` with no effect
+whose condition is a global, `(if (> n 0) x (count (raise "low")))`, still
+reduces both arms, so its `raise` is the select's. `avg`, a range of a name or of a call,
 `(sum (* 2 (til n)))`, an aggregate under a `do`, `(do (sum (til n)))`, an
 earlier output named `til`, an output that is the aggregate alone,
 `{r: (sum (til n))}`, and `by:` still make it
-([#3143](https://github.com/RayforceDB/rayforce/issues/3143)). An arm taken that is a written vector, `[7 8]`, or an
+([#3143](https://github.com/RayforceDB/rayforce/issues/3143)), except
+in the case that follows. In an output that is one value,
+`(if (> (max x) 3) 7 (avg (til n)))`, an arm that the `if`'s tests before
+it never take does not make such a range: `sum`, `avg`, `prod`, `count`,
+`min`, `max`, `first` or `last` of `(til n)`, with `n` a written integer
+or a global holding one, 0 or more, or of `+`, `-` or `*` of such a range
+and a number, `(sum (* 2 (til K)))`, is left out of the reduction of the
+other aggregates. The tests are then decided, once per output, from those
+aggregates' values. An aggregate no test reaches is the same aggregate of
+`0`, of the same type, so the answer is typed as before (`7.0` beside an
+`avg`) and the select's memory does not grow with `n`. One a test reaches
+is reduced once, over its range, as before. A test those values cannot
+decide, such as one that reads a global, counts its arms as reached, and
+they are made. A quoted name, `(til (quote K))` or `(til 'K)`, is the
+symbol, not the global `K`, and is run as written. A select with no
+other aggregate, a select over a table with no rows, and an output read row by row, such as an arm `x` beside
+the aggregate or a helper with a statement before its `if` that returns
+`x`, still make the range ([#3161](https://github.com/RayforceDB/rayforce/issues/3161)). An arm taken that is a written vector, `[7 8]`, or an
 elementwise builtin's call of written values, including nested scalar
 arithmetic such as `(+ [1 2] (+ 1 2))`, is that whole
 vector. A literal or computed vector of length one gives one row on its
@@ -2621,6 +2697,27 @@ rows (see [Queries over no rows](#queries-over-no-rows)):
 (select {s: (sum v) by: g from: e})                     ; no row
 ```
 
+In a keyless select, `(avg (first d))` and `(med (first d))` give the
+numeric value of the first non-null `d` kept by `where:` when `d` is a DATE,
+TIME or TIMESTAMP column. The result is F64 in days since 2000.01.01,
+milliseconds since midnight or nanoseconds since 2000.01.01, respectively.
+If no value remains, the aggregate is `0Nf`. As with other aggregates, a
+sibling that produces rows repeats the result beside those rows.
+
+```lisp
+(set t (table [d] (list [2024.01.01 2024.01.02])))
+(select {r: (avg (first d)) from: t})        ; r [8766.0]
+(select {r: (med (first d)) n: 7 from: t})   ; r [8766.0], n [7]
+```
+
+Previously, another output could make `avg` return the temporal value
+or make `med` raise a type error. The conversion now rounds once to F64.
+For a large TIMESTAMP, this can change the low bits of an average that
+previously summed repeated copies of the value. Use `(first d)` directly
+to keep the temporal type and exact nanoseconds. Remove any workaround
+for the former `med` error. Calls on temporal atoms outside a query are
+unchanged.
+
 A keyless select gives every aggregate the argument `by:` gives its one
 group, whichever route evaluates it: builtin calls over the columns, such as
 `(first (at s (til 4)))`, `(sum (at c (til 4)))` or `(count (except s 'b))`,
@@ -2840,6 +2937,75 @@ is, a symbol column that `sum` refuses, a `type` error
 symbol that names a column still sums the column, and a symbol column, a
 symbol vector, or a symbol an `if`, a lambda or a helper gives is still
 refused, as before.
+
+Inside arithmetic, an `if` or its condition, what `eval` gives an aggregate
+shows only when it runs, so its value decides. In `count`, an atom the argument
+gives when an `eval` ran while it was evaluated (in an `if`'s condition too)
+stands for every row the aggregate reads, a string is one value, and a vector
+is counted whole; in `sum`, `prod`, `var` and `dev` a collection is
+aggregated as `(prod (eval (quote (+ v 0))))` alone aggregates it, an
+all-null one under `by:` included. Code whose value is computed when read,
+`(eval (quote (sum v)))`, gives an atom too. Only an aggregate the output
+runs around the `eval` reads so, not one in the quoted code: the plain
+`(sum (eval (quote (sum v))))` over `v` 1 to 4 is still `10`, as before,
+beside any other output too. But `(+ 1 (sum (eval (quote (sum v)))))` gives
+`41`, not `11`: the outer sum in arithmetic counts the evaluated `10` once
+per row. To add one to the column sum, use `(+ 1 (sum v))`, which gives `11`.
+An atom an `if` gives from an arm when no `eval` ran,
+as in `(+ 1 (count (if true 7 (eval E))))`, keeps the rule above and counts as
+`1`; in `(+ 1 (count (if (eval true) 7 8)))` it is the row count. In `sum`,
+`prod`, `var` and `dev` over such an argument every atom that is no string or
+symbol stands for every row, whichever arm gave it, as a written atom does: `(+
+1 (sum (if true 7 (eval 8))))` is `1` plus `7` times the rows. With `by: w`
+over groups of 2, 1 and 1 rows `(+ 1 (count (eval 'zz)))` is `[3 2 2]`, `(+ 1
+(sum (eval 7)))` is `[15 8 8]` and `(if (> (count 'zz) 1) 1 0)` is `[1 0 0]`;
+without `by:` over 4 rows `(+ 1 (count (eval 'zz)))` is `5`. A float is summed
+as the builtin sums a column of it, so the rounding is the same. The generic
+null there raises `type`, as the direct call does. An atom a call of `rand` or
+`guid` gives in the argument follows the same rule, each group drawing its own:
+`(+ 1 (count (at (rand 1 10) 0)))` is `[3 2 2]`, and `5` without `by:`.
+
+In `select` under `by:` an `eval` in such an output that reads no row, inside an
+aggregate or not, runs in the first group, and the next groups reuse its
+value while nothing it may depend on changes: with no such change it runs
+once a query, not once a group. A write by another kept `eval` invalidates
+a computed result too. A named writer ending its `do` with a literal can
+keep that result across another kept write while its code stays the same.
+A column reference in the evaluated code or a directly named helper can
+force evaluation in every group, even in an untaken arm. For a helper
+looked up through a list or dictionary, an actual row read prevents reuse;
+a skipped read alone does not. The engine does not scan collections for
+possible dependencies.
+
+A write elsewhere in the output also invalidates the result. This includes
+setting a global or modifying a named value with `insert`, `upsert`,
+`update`, `delete` or `alter`. A named `update` can invalidate the result
+even when no rows match, whether or not another name shares the table.
+An unmatched `delete` leaves the result reusable. The result also expires when
+a `let` in the output or evaluated code changes a binding. Rebinding the
+same object does not count as a change. Numeric, temporal, boolean and
+symbol atoms also match by type, attributes and scalar representation.
+Strings and collections are not compared by contents: binding `"ab"`
+repeatedly can reuse the result, while rebuilding it with
+`(concat "a" "b")` in each group forces reevaluation. An `eval` that itself
+changes a local binding runs again in the next group. Reuse resumes
+once bindings stabilize. A `let` that binds the name of the
+aggregate or of `eval` itself, in that group or an earlier one, makes the
+call the one written: `(sum (eval 7))` after `(let sum f)` is `(f 7)`.
+With `c` 0, `(+ (let c (+ c 1)) (sum (eval (quote (+ c 0)))))` is `[3 4 6]`, `c` being 1, 2 and 3, and the `eval` runs
+in each group. In `(+ 1 (count (let q (eval E))))` over 3 groups `E` runs
+twice, even when it never reads `q`: in the first group, where `q` is still
+unbound, and in the second, where `q` is bound for the first time; the third
+reuses that value, `q` holding the same. One in an arm no group takes
+does not run. State outside the session is not watched: an `eval` that reads a file
+a helper writes in each group reads it once. For code to run in each group,
+let it read the group's rows, `(eval (quote (do (count v) (f))))`. Over no
+group nothing is run: the column of such a `count` is typed as over the rows
+(`I64` for `(+ 1 (count (eval E)))`), and one whose type only the value would
+show, `(+ 1 (sum (eval E)))`, is an empty list. Until 2026-12 the atom counted
+as `1` there, and as one value in `sum`, and over no group the column of such
+a `count` was an empty list too
+([#3175](https://github.com/RayforceDB/rayforce/issues/3175)).
 
 #### An aggregate of a string atom
 

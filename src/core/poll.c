@@ -307,6 +307,7 @@ void ray_poll_empty(ray_poll_t* poll)
     poll->emptying = was;
     ray_timers_destroy((ray_timers_t*)poll->timers);
     poll->timers = NULL;
+    poll->cb_timer = 0;   /* its id went with the heap */
     ray_mcast_destroy((ray_mcast_t*)poll->mcast);
     poll->mcast = NULL;
 }
@@ -319,8 +320,10 @@ void ray_poll_detach(const ray_poll_t* poll)
 void ray_poll_drain_timers(ray_poll_t* poll)
 {
     if (!poll) return;
-    while (poll->code < 0 && poll->timers &&
-           ray_timers_next_deadline_ms((ray_timers_t*)poll->timers) != INT64_MAX) {
+    while (poll->code < 0 &&
+           (poll->cb_pending > 0 ||
+            (poll->timers &&
+             ray_timers_next_deadline_ms((ray_timers_t*)poll->timers) != INT64_MAX))) {
         /* One bounded pass: wakes for the next deadline (the loop trims
          * the wait to it) or for any selector event, fires what is due. */
         if (ray_poll_run_for(poll, 1000) < 0) break;
@@ -339,6 +342,11 @@ ray_poll_buf_t* ray_poll_buf_new(int64_t size)
     buf->data   = buf->storage;
     buf->frame  = NULL;
     return buf;
+}
+
+bool ray_poll_tx_expired(const ray_selector_t* sel, const ray_poll_buf_t* buf)
+{
+    return buf == sel->tx.timed && ray_time_now_ms() >= sel->tx.timed_until;
 }
 
 void ray_poll_buf_free(ray_poll_buf_t* buf)
@@ -436,7 +444,18 @@ static void sel_fail(ray_poll_t* poll, ray_selector_t* sel)
     else ray_poll_deregister(poll, sel->id);
 }
 
-int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
+/* The receive phases `sel` has had in this pass of the loop. */
+static int64_t rx_used_now(ray_poll_t* poll, ray_selector_t* sel)
+{
+    if (sel->rx_round != poll->round) {
+        sel->rx_round = poll->round;
+        sel->rx_used  = 0;
+    }
+    return sel->rx_used;
+}
+
+/* ray_poll_serve_rx with a turn of `limit` phases. */
+static int serve_rx(ray_poll_t* poll, int64_t id, int64_t limit)
 {
     /* Loop: read data → call read_fn → if state advanced, read more.
      * Handles multi-phase protocols (handshake → header → payload)
@@ -444,12 +463,16 @@ int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
     ray_selector_t* sel = ray_poll_get(poll, id);
     if (!sel) return -1;
     const uint64_t serial = sel->serial;
+    (void)rx_used_now(poll, sel);
     sel->rx_cut = false;
-    for (int turn = 0;; turn++) {
+    for (int64_t turn = 0;; turn++) {
         /* Paused (a deferred reply is outstanding, ray_poll_rx_pause): its
          * next frame waits in the socket until the owner resumes it. */
         if (sel->rx_paused) return 0;
-        if (turn >= RAY_POLL_RX_TURN) { sel->rx_cut = true; return 1; }
+        if (turn >= limit) {
+            sel->rx_cut = true;
+            return 1;
+        }
         if (sel->rx.buf && (sel->rx.recv_fn || sel->xport)) {
             while (sel->rx.buf->offset < sel->rx.buf->size) {
                 int64_t nr = ray_poll_sel_recv(sel,
@@ -473,6 +496,7 @@ int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
 
         /* Call read_fn — may advance state and request a new buffer */
         if (!sel->rx.read_fn) return 0;
+        sel->rx_used++;   /* rx_round is this pass: set above, and a pass ends in no read_fn */
         ray_t* obj = sel->rx.read_fn(poll, sel);
 
         /* Re-validate: read_fn may have deregistered this selector */
@@ -491,6 +515,23 @@ int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
         /* The buffer already holds enough for the next phase: loop; else
          * try reading more (may EAGAIN → done for now). */
     }
+}
+
+int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
+{
+    return serve_rx(poll, id, RAY_POLL_RX_TURN);
+}
+
+int ray_poll_serve_rx_left(ray_poll_t* poll, int64_t id)
+{
+    ray_selector_t* sel = ray_poll_get(poll, id);
+    if (!sel) return -1;
+    int64_t left = RAY_POLL_RX_TURN - rx_used_now(poll, sel);
+    if (left <= 0) {
+        sel->rx_cut = true;
+        return 1;
+    }
+    return serve_rx(poll, id, left);
 }
 
 void ray_poll_finish_turns(ray_poll_t* poll)
@@ -566,27 +607,38 @@ int ray_poll_tx_flush(ray_poll_t* poll, ray_selector_t* sel)
 {
     if (!poll || !sel || (!sel->tx.send_fn && !sel->xport)) return -1;
 
+    const int64_t before = sel->tx.queued_bytes;
     while (sel->tx.buf) {
         ray_poll_buf_t* buf = sel->tx.buf;
+        /* a frame past its deadline is where the queue stops, as at a full
+         * socket, before it or between two short writes of it: its owner's
+         * timer, due too, ends the connection */
+        bool stop = false;
         while (buf->offset < buf->size) {
+            if (ray_poll_tx_expired(sel, buf)) { stop = true; break; }
             int64_t nw = ray_poll_sel_send(sel,
                 buf->data + buf->offset,
                 buf->size - buf->offset);
             if (nw < 0) {
                 if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
-                    return 0;
-                return -1;
+                if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+                stop = true;
+                break;
             }
             if (nw == 0) return -1;
             buf->offset += nw;
             sel->tx.queued_bytes -= nw;
+        }
+        if (stop) {
+            if (sel->tx_room_fn && sel->tx.queued_bytes < before) sel->tx_room_fn(poll, sel);
+            return 0;
         }
 
         ray_poll_tx_pop(sel);
     }
 
     ray_poll_tx_cancel(poll, sel);
+    if (sel->tx_room_fn) sel->tx_room_fn(poll, sel);
     return 1;
 }
 
@@ -594,6 +646,7 @@ void ray_poll_tx_pop(ray_selector_t* sel)
 {
     ray_poll_buf_t* buf = sel->tx.buf;
     sel->tx.buf = buf->next;
+    if (buf == sel->tx.timed) sel->tx.timed = NULL;
     sel->tx.queued_bytes -= buf->size - buf->offset;
     sel->tx.queued_frames--;
     buf->next = NULL;

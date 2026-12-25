@@ -36,12 +36,12 @@ n -- 2
 (at (select {r: (+ (sum w) (eval EV)) from: t by: w asc: w}) 'r) -- [11 109]
 
 ;; Controls for the separate evaluated-atom count rule.
-(at (select {r: (+ 1 (count (eval EV))) from: u}) 'r) -- [2]
+(at (select {r: (+ 1 (count (eval EV))) from: u}) 'r) -- [4]
 (at (update {r: (+ 1 (count (eval EV))) from: u by: w}) 'r) -- [3 2 3]
 
 ;; A literal column name is still shorthand, whereas quote returns data.
 (at (select {r: (+ (sum w) (eval (parse "(sum 'v)"))) from: t where: (== keep 1) by: w asc: w}) 'r) -- [11 7]
-(at (select {r: (+ (sum w) (count (eval (parse "(quote v)")))) from: t where: (== keep 1) by: w asc: w}) 'r) -- [3 3]
+(at (select {r: (+ (sum w) (count (eval (parse "(quote v)")))) from: t where: (== keep 1) by: w asc: w}) 'r) -- [4 3]
 (at (select {r: (+ 1 (count (eval (parse "v")))) from: t where: (== keep 1) by: [w keep] asc: w}) 'r) -- [3 2]
 
 ;; Each arm runs only for its own groups, with no discovery pass.

@@ -1,0 +1,192 @@
+;; @requires: posix
+;; Outbound sync requests with a callback (#3167): `(.ipc.send.cb h msg fn
+;; [timeout-ms])` writes a sync request and returns null at once; `fn` gets
+;; the reply later from the poll loop, which serves every other connection
+;; and timer meanwhile.  Each accepted request ends exactly once: its reply,
+;; a deadline (the connection is closed, as a blocking send's timeout closes
+;; it), or the connection closing (every request still queued is taken off,
+;; then each callback gets `io`, before `.ipc.on.close`).  A refused call
+;; writes nothing and calls nothing.
+;;
+;; The gateway is a server of its own (test/serve.sh), so its loop runs while
+;; this process asks it things; its upstreams are two more.  An upstream
+;; holds a symbol request (`.ipc.defer`) until this test answers it, and
+;; evaluates text.  The gateway's hook answers "fan" by deferring and sending
+;; fq1 to its first upstream and fq2 to its second with .ipc.send.cb; the
+;; second callback to run replies [fa fb ms], ms the gateway's own clock.
+;; The client that sends "fan" is a background process (a sync send from
+;; this one would hold this process), which writes its result to files.
+;; Every "/tmp" path here moves under this test's scratch root.
+
+;; ── refused before anything is written: arguments ──────────────────────
+(.ipc.send.cb) !- rank
+(.ipc.send.cb 0 1) !- rank
+(.ipc.send.cb 'a 1 (fn [r] r)) !- type
+(.ipc.send.cb 999 1 5) !- type
+(.ipc.send.cb 999 1 (fn [a b] a)) !- domain
+(.ipc.send.cb 999 1 (fn [r] r) 0) !- domain
+(.ipc.send.cb 999 1 (fn [r] r) "x") !- type
+(.ipc.send.cb 999 1 (fn [r] r)) !- io
+(.ipc.send.cb 999 1 (fn [r] r) 0N) !- io
+
+(.sys.exec "rm -rf /tmp/rftest_scb_u1 /tmp/rftest_scb_u2 /tmp/rftest_scb_g /tmp/rftest_scb_r /tmp/rftest_scb && mkdir -p /tmp/rftest_scb")
+(.sys.exec "test/serve.sh /tmp/rftest_scb_u1") -- 0
+(.sys.exec "test/serve.sh /tmp/rftest_scb_u2") -- 0
+(.sys.exec "test/serve.sh /tmp/rftest_scb_g") -- 0
+(set scb_addr (fn [d] (format "127.0.0.1:%" (trim (read (format "/tmp/rftest_scb_%/port" d))))))
+(set u1 (.ipc.open (scb_addr "u1")))
+(set u2 (.ipc.open (scb_addr "u2")))
+(set gw (.ipc.open (scb_addr "g")))
+(set scb_up "(set .ipc.on.sync (fn [m] (if (== (type m) 'sym) (do (set tok (.ipc.defer 20000)) 0) (eval (parse m)))))")
+(.ipc.send u1 scb_up 3000)
+(.ipc.send u2 scb_up 3000)
+
+;; Waits (bounded) until request q on handle h answers n, then answers it.
+(set scb_wait (fn [h q n] (do (set scb_i 0) (while (and (< scb_i 200) (!= (.ipc.send h q 3000) n)) (do (.sys.exec "sleep 0.05") (set scb_i (+ scb_i 1)))) (.ipc.send h q 3000))))
+;; Waits (bounded) until the file at path p is non-empty.
+(set scb_file (fn [p] (.sys.exec (format "for i in $(seq 200); do [ -s % ] && exit 0; sleep 0.05; done; exit 1" p))))
+
+;; The gateway: its upstream links (TCP first), its hook and callbacks.
+(.ipc.send gw (format "(do (set a1 \"%\") (set a2 \"%\") (set clog (list)) null)" (scb_addr "u1") (scb_addr "u2")) 3000)
+(.ipc.send gw "(do (set g1 (.ipc.open a1 (dict ['transport] ['tcp]))) (set g2 (.ipc.open a2 (dict ['transport] ['tcp]))) (list (get (.ipc.handle g1) 'transport) (get (.ipc.handle g2) 'transport)))" 5000) -- (list 'tcp 'tcp)
+(.ipc.send gw "(set log1 (fn [r] (set clog (concat clog (list r)))))" 3000)
+(.ipc.send gw "(set fan_end (fn [x] (if (== fleft 0) (.ipc.reply ftok (list fa fb (- (.time.mono) ft0))) 0)))" 3000)
+(.ipc.send gw "(set cb1 (fn [r] (do (set fa r) (set fleft (- fleft 1)) (fan_end 0))))" 3000)
+(.ipc.send gw "(set cb2 (fn [r] (do (set fb r) (set fleft (- fleft 1)) (fan_end 0))))" 3000)
+(.ipc.send gw "(set .ipc.on.sync (fn [m] (if (== m \"fan\") (do (set ftok (.ipc.defer 20000)) (set ft0 (.time.mono)) (set fleft 2) (.ipc.send.cb g1 fq1 cb1) (.ipc.send.cb g2 fq2 cb2) 0) (eval (parse m)))))" 3000)
+
+;; The fan client: $SCB_OUT.res is [fa fb], $SCB_OUT.ms its own wait,
+;; $SCB_OUT.gw the gateway's.
+(write "/tmp/rftest_scb/a.rfl" "(set h (.ipc.open (format \"127.0.0.1:%\" (trim (read \"/tmp/rftest_scb_g/port\"))))) (set t0 (.time.mono)) (set r (.ipc.send h \"fan\" 15000)) (set ms (- (.time.mono) t0)) (write (format \"%.gw\" (.os.getenv \"SCB_OUT\")) (format \"%\" (at r 2))) (write (format \"%.ms\" (.os.getenv \"SCB_OUT\")) (format \"%\" ms)) (write (format \"%.res\" (.os.getenv \"SCB_OUT\")) (format \"%\" (take r 2))) (.ipc.close h)")
+
+;; ── both upstreams work at once; other clients are served meanwhile ──
+;; Each upstream holds its request until answered here, so the order below
+;; is fixed: with a blocking send the gateway would wait on the first
+;; upstream alone, and answer nothing else.
+(.ipc.send gw "(do (set fq1 'hold) (set fq2 'hold) null)" 3000)
+(.sys.exec "SCB_OUT=/tmp/rftest_scb/o1 ./rayforce -f /tmp/rftest_scb/a.rfl >/dev/null 2>&1 &")
+(scb_wait gw "(.ipc.deferred)" 1) -- 1
+(scb_wait u1 "(.ipc.deferred)" 1) -- 1
+(scb_wait u2 "(.ipc.deferred)" 1) -- 1
+;; the connected client and a new one are answered while both wait
+(.ipc.send gw "(+ 1 2)" 3000) -- 3
+(set scb_b (.ipc.open (scb_addr "g") 3000))
+(.ipc.send scb_b "(+ 2 3)" 3000) -- 5
+(.ipc.close scb_b)
+;; the second upstream answers first; the fan waits for the other
+(.ipc.send u2 "(.ipc.reply tok 'two)" 3000) -- true
+(scb_wait gw "fleft" 1) -- 1
+(.ipc.send gw "(.ipc.deferred)" 3000) -- 1
+(.ipc.send u1 "(.ipc.reply tok 'one)" 3000) -- true
+(scb_file "/tmp/rftest_scb/o1.res") -- 0
+(read "/tmp/rftest_scb/o1.res") -- "[one two]"
+(.ipc.send gw "(.ipc.deferred)" 3000) -- 0
+
+;; ── timing: two 800 ms upstreams take about one, not their sum ────────
+;; A 10 ms timer on the gateway keeps firing, and a connected client and a
+;; new one are answered in far less than an upstream's 800 ms.  Run over
+;; TCP, then over the transport .ipc.open picks (shared memory on Linux).
+(set scb_timed (fn [out] (do (.ipc.send gw "(do (set fq1 \"(do (.time.sleep 800) 1)\") (set fq2 \"(do (.time.sleep 800) 2)\") (set ticks 0) (set tid (.time.timer.set 10 0 (fn [t] (set ticks (+ ticks 1))))) null)" 3000) (.sys.exec (format "SCB_OUT=% ./rayforce -f /tmp/rftest_scb/a.rfl >/dev/null 2>&1 &" out)) (scb_wait gw "(.ipc.deferred)" 1) (set t0 (.time.mono)) (set scb_pong (.ipc.send gw "(+ 1 2)" 3000)) (set scb_ping (- (.time.mono) t0)) (set t0 (.time.mono)) (set scb_c (.ipc.open (scb_addr "g") 3000)) (set scb_pong2 (.ipc.send scb_c "(+ 2 3)" 3000)) (set scb_open (- (.time.mono) t0)) (.ipc.close scb_c) (scb_file (format "%.res" out)) (set scb_ticks (.ipc.send gw "(do (.time.timer.del tid) ticks)" 3000)) (list scb_pong scb_pong2 (read (format "%.res" out)) (< scb_ping 400) (< scb_open 400) (< (as 'I64 (read (format "%.gw" out))) 1400) (> scb_ticks 20)))))
+(scb_timed "/tmp/rftest_scb/o2") -- (list 3 5 "[1 2]" true true true true)
+(.ipc.send gw "(do (.ipc.close g1) (.ipc.close g2) (set g1 (.ipc.open a1)) (set g2 (.ipc.open a2)) null)" 5000)
+(scb_timed "/tmp/rftest_scb/o3") -- (list 3 5 "[1 2]" true true true true)
+
+;; ── replies in request order; an error reply as the dict try gives ────
+(.ipc.send gw "(do (set clog (list)) (.ipc.send.cb g1 \"(do (.time.sleep 100) 1)\" log1) (.ipc.send.cb g1 \"(+ 1 1)\" log1) (.ipc.send.cb g1 \"(raise \\\"up\\\")\" log1) (.ipc.send.cb g1 \"3\" log1) null)" 3000)
+(scb_wait gw "(count clog)" 4) -- 4
+(.ipc.send gw "(list (at clog 0) (at clog 1) (at (at clog 2) 'msg) (at clog 3))" 3000) -- (list 1 2 "up" 3)
+
+;; ── a callback captures the locals where it was written (ipc.md) ──────
+;; Two calls of one function leave two callbacks, each with its own k.
+(.ipc.send gw "(do (set clog (list)) (set ask (fn [k q] (.ipc.send.cb g1 q (fn [r] (set clog (concat clog (list (list k r)))))))) (ask 11 \"1\") (ask 22 \"2\") null)" 3000)
+(scb_wait gw "(count clog)" 2) -- 2
+(.ipc.send gw "clog" 3000) -- (list [11 1] [22 2])
+
+;; ── a post does not wait its turn behind requests (ipc.md) ───────────
+;; A is on the wire; B waits for A's reply unwritten; post P goes out at
+;; once, behind A but ahead of B: the upstream runs A, P, B.
+(.ipc.send u1 "(set po 1)" 3000) -- 1
+(.ipc.send gw "(do (set clog (list)) (.ipc.send.cb g1 \"(do (.time.sleep 100) po)\" log1) (.ipc.send.cb g1 \"po\" log1) (.ipc.post g1 \"(set po 2)\") null)" 3000)
+(scb_wait gw "(count clog)" 2) -- 2
+(.ipc.send gw "clog" 3000) -- (list 1 2)
+
+;; ── a callback that raises is logged; the loop goes on ────────────────
+(.ipc.send gw "(do (set clog (list)) (.ipc.send.cb g1 \"1\" (fn [r] (raise \"cb boom\"))) (.ipc.send.cb g1 \"(+ 2 2)\" log1) null)" 3000)
+(scb_wait gw "(count clog)" 1) -- 1
+(.ipc.send gw "(first clog)" 3000) -- 4
+(.sys.exec "grep -q 'ipc: .ipc.send.cb callback raised an error' /tmp/rftest_scb_g/server.log") -- 0
+
+;; ── a timeout closes the connection; every request on it fails once ───
+;; The late reply goes to a closed socket: no callback sees it, and a
+;; request on a new connection gets its own.
+(.ipc.send gw "(do (set clog (list)) (.ipc.send.cb g1 \"(do (.time.sleep 600) 'late)\" log1 200) (.ipc.send.cb g1 \"(+ 1 1)\" log1) null)" 3000)
+(scb_wait gw "(count clog)" 2) -- 2
+(.ipc.send gw "(list (at (at clog 0) 'code) (at (at clog 0) 'msg) (at (at clog 1) 'code) (at (at clog 1) 'msg))" 3000) -- (list 'io "ipc send timed out after 200 ms; connection closed" 'io "connection closed: another request on it timed out")
+(.ipc.send gw "(try (.ipc.send g1 1 500) (fn [e] (get e 'msg)))" 3000) -- "connection closed"
+(.sys.exec "sleep 0.7") -- 0
+(.ipc.send gw "(do (set g1 (.ipc.open a1)) (.ipc.send.cb g1 \"(+ 3 4)\" log1) null)" 5000)
+(scb_wait gw "(count clog)" 3) -- 3
+(.ipc.send gw "(at clog 2)" 3000) -- 7
+
+;; ── closing with requests queued: each callback once, before on.close ──
+;; The first request is held upstream; the second waits behind it.
+(.ipc.send gw "(do (set clog (list)) (set at_close -1) (set .ipc.on.close (fn [h] (set at_close (count clog)))) (.ipc.send.cb g1 'hold log1) (.ipc.send.cb g1 \"(+ 1 1)\" log1) null)" 3000)
+(scb_wait u1 "(.ipc.deferred)" 1) -- 1
+(.ipc.send gw "(do (.ipc.close g1) (list (count clog) at_close (at (at clog 0) 'code) (at (at clog 0) 'msg) (at (at clog 1) 'msg)))" 3000) -- (list 2 2 'io "connection closed" "connection closed")
+(.sys.exec "sleep 0.2") -- 0
+(.ipc.send gw "(count clog)" 3000) -- 2
+;; the upstream keeps a deferral past a FIN until its reply (ipc.md): answer it
+(.ipc.send u1 "(.ipc.reply tok 0)" 3000) -- true
+(.ipc.send u1 "(.ipc.deferred)" 3000) -- 0
+
+;; ── a callback that closes its own connection: the rest fail once ─────
+(.ipc.send gw "(do (set .ipc.on.close 0) (set g1 (.ipc.open a1)) (set clog (list)) (set closer (fn [r] (do (set clog (concat clog (list r))) (.ipc.close g1)))) (.ipc.send.cb g1 \"(+ 1 1)\" closer) (.ipc.send.cb g1 \"(+ 2 2)\" log1) (.ipc.send.cb g1 \"(+ 3 3)\" log1) null)" 5000)
+(scb_wait gw "(count clog)" 3) -- 3
+(.sys.exec "sleep 0.2") -- 0
+(.ipc.send gw "(list (count clog) (at clog 0) (at (at clog 1) 'code) (at (at clog 2) 'code))" 3000) -- (list 3 2 'io 'io)
+(.ipc.send gw "(do (set g1 (.ipc.open a1)) null)" 5000)
+
+;; ── refused, with nothing written and no callback ─────────────────────
+;; On a handle with a deferred reply (here, inside the hook that deferred).
+(.ipc.send gw "(do (set dt (.ipc.defer 5000)) (.ipc.reply dt (try (.ipc.send.cb (.ipc.handle) 1 log1) (fn [e] (get e 'msg)))) 0)" 3000) -- ".ipc.send.cb: the connection has a deferred reply outstanding"
+;; Inside a blocking .ipc.send on that handle: this process answers the
+;; gateway's request with a post that tries it while the send waits.
+(.ipc.send gw "(do (set inb 0) (.ipc.send (.ipc.handle) \"(do (.ipc.post gw \\\"(set inb (try (.ipc.send.cb (.ipc.handle) 1 log1) (fn [e] (get e 'msg))))\\\") 1)\" 3000) inb)" 5000) -- ".ipc.send.cb: a sync send is waiting on this connection"
+;; .ipc.defer and a blocking send on a handle with requests pending (sent
+;; to this process, which answers them during these very sends).
+(.ipc.send gw "(do (set clog (list)) (.ipc.send.cb (.ipc.handle) \"(+ 1 1)\" log1) (try (.ipc.defer 1000) (fn [e] (get e 'msg))))" 3000) -- ".ipc.defer: requests sent with .ipc.send.cb are pending on this connection"
+(.ipc.send gw "(do (.ipc.send.cb (.ipc.handle) \"(+ 2 2)\" log1) (try (.ipc.send (.ipc.handle) \"1\" 1000) (fn [e] (get e 'msg))))" 3000) -- "sync send on handle with .ipc.send.cb requests pending"
+(scb_wait gw "(count clog)" 2) -- 2
+(.ipc.send gw "clog" 3000) -- (list 2 4)
+;; The transmit backlog cannot take the frame whole: nothing of it goes,
+;; and the next request's reply is its own.
+(.ipc.send gw "(do (set clog (list)) (.ipc.txlimit g1 4096 0) (set bp (try (.ipc.send.cb g1 (til 10000) log1) (fn [e] (get e 'msg)))) (.ipc.send.cb g1 \"(+ 1 1)\" log1) bp)" 3000) -- ".ipc.send.cb: the connection's transmit backlog is full (.ipc.txlimit)"
+(scb_wait gw "(count clog)" 1) -- 1
+(.ipc.send gw "clog" 3000) -- (list 2)
+;; While .ipc.open negotiates a transport (shared memory, on Linux): the
+;; server posts the call to the new client as it opens, which runs it while
+;; it waits for the server's answers.  Elsewhere nothing is negotiated, and
+;; the post runs in the next wait on that handle, a blocking send's.
+(.ipc.send gw "(set .ipc.on.open (fn [h] (.ipc.post h \"(set negr (try (.ipc.send.cb (.ipc.handle) 1 (fn [r] r)) (fn [e] (get e 'msg))))\")))" 3000)
+(set negr "none")
+(set scb_n (.ipc.open (scb_addr "g") 3000))
+(.ipc.send scb_n "(set .ipc.on.open 0)" 3000)
+(set scb_tr (get (.ipc.handle scb_n) 'transport))
+(if (== scb_tr 'shm) negr "n/a") -- (if (== scb_tr 'shm) ".ipc.send.cb: .ipc.open is still negotiating this connection" "n/a")
+(.ipc.close scb_n)
+
+;; ── restricted under -U, like .ipc.send ───────────────────────────────
+(.sys.exec "test/serve.sh --listen /tmp/rftest_scb_r -U pw") -- 0
+(set scb_rh (.ipc.open (concat (scb_addr "r") ":u:pw")))
+(try (.ipc.send scb_rh "(.ipc.send.cb 0 1 (fn [r] r))" 3000) (fn [e] (get e 'code))) -- 'access
+(try (.ipc.send scb_rh "(.ipc.send 0 1)" 3000) (fn [e] (get e 'code))) -- 'access
+(.ipc.close scb_rh)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_scb_r") -- 0
+
+(.ipc.close u1)
+(.ipc.close u2)
+(.ipc.close gw)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_scb_g") -- 0
+(.sys.exec "test/serve.sh --stop /tmp/rftest_scb_u1") -- 0
+(.sys.exec "test/serve.sh --stop /tmp/rftest_scb_u2") -- 0
+(.sys.exec "rm -rf /tmp/rftest_scb; true") -- 0

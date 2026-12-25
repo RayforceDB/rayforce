@@ -348,14 +348,19 @@ static bool hangup_due(unsigned w, bool sparse) {
     return true;
 }
 
-/* Whether the cancels pending in `w` are addressed to the calling thread.
- * `sparse`: an interpreter checkpoint, which reads the clock less often. */
-static bool cancel_applies_at(unsigned w, bool sparse) {
+/* Whether a pending request or process cancel is for the calling thread. */
+static bool cancel_pending_for_thread(unsigned w) {
     bool req = cancel_on_request_thread();
     if ((w & CANCEL_REQUEST) && req) return true;
     if ((w & CANCEL_PROCESS) &&
         !(req && atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) > 0))
         return true;
+    return false;
+}
+
+/* `sparse`: an interpreter checkpoint, which reads the clock less often. */
+static bool cancel_applies_at(unsigned w, bool sparse) {
+    if (cancel_pending_for_thread(w)) return true;
     if (query_time_due(w, sparse)) return true;
     return hangup_due(w, sparse);
 }
@@ -466,8 +471,9 @@ void ray_cancel_request_begin(ray_cancel_save_t* save) {
                                              memory_order_acq_rel);
     save->cancelled = (old & CANCEL_REQUEST) != 0;
     atomic_store_explicit(&g_cancel_req_thread, CANCEL_SELF(), memory_order_release);
-    if (atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) == 0)
-        atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PROCESS, memory_order_acq_rel);
+    save->process = atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) == 0 &&
+                    (atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PROCESS,
+                                               memory_order_acq_rel) & CANCEL_PROCESS) != 0;
     ray_cancel_reset();
 }
 /* The request has returned: its cancel ends with it, and an outer
@@ -554,6 +560,13 @@ void ray_query_time_begin(ray_query_time_save_t* save, bool limited) {
 ray_t* ray_query_time_end(const ray_query_time_save_t* save, ray_t* result) {
     if (!save->thread && !atomic_load_explicit(&g_qt_thread, memory_order_relaxed))
         return result;
+    /* The last builtin may have run past the deadline without a poll.
+     * Check before restoring the outer deadline. Only a cancel error
+     * from this request's own cancellation takes precedence (#3070). */
+    unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
+    bool cancelled = (w & (CANCEL_PROCESS | CANCEL_REQUEST)) && RAY_IS_ERR(result) &&
+                     cancel_pending_for_thread(w) && strcmp(ray_err_code(result), "cancel") == 0;
+    if (!cancelled) (void)query_time_due(w, false);
     unsigned old = atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_DEADLINE,
                                              memory_order_acq_rel);
     int64_t elapsed = atomic_load_explicit(&g_qt_elapsed_ns, memory_order_relaxed);
@@ -572,8 +585,6 @@ ray_t* ray_query_time_end(const ray_query_time_save_t* save, ray_t* result) {
     if (!(old & CANCEL_LIMIT)) return result;
     if (!(old & (CANCEL_PROCESS | CANCEL_REQUEST)) && !(save->bits & CANCEL_LIMIT))
         ray_cancel_reset();
-    /* Whatever it answered: a request that met no checkpoint after the one
-     * that found the deadline past finished, and is refused all the same. */
     if (result && !RAY_IS_ERR(result)) ray_release(result);
     else if (result && result != RAY_OOM_OBJ) ray_error_free(result);
     return ray_error("limit", "query time %lld ms exceeds --query-time %lld ms",
@@ -2113,6 +2124,11 @@ ray_t* ray_try_error_value_for_test(const char* code, const char* msg) {
     return try_error_value(code, msg, NULL, NULL, NULL);
 }
 #endif
+
+ray_t* ray_error_value(ray_t* err) {
+    if (!err || !RAY_IS_ERR(err)) return RAY_NULL_OBJ;
+    return try_error_value(ray_err_code(err), ray_err_msg(err), NULL, NULL, ray_err_trace(err));
+}
 
 /* True when a `try` handler expression is a plain value: not a name or a
  * symbol (either can resolve to a function), not a call, not a function.
@@ -5423,6 +5439,30 @@ ray_t* ray_set_fn(ray_t* name_obj, ray_t* val_expr) {
     return val;  /* set returns the value */
 }
 
+/* Is `b` what `a` is, for g_let_epoch: the same object, or an atom of the
+ * same type, attributes and bits.  Anything else counts as another value. */
+static bool let_same_value(const ray_t* a, const ray_t* b) {
+    if (a == b) return true;
+    if (!a || !b || a->type != b->type || a->attrs != b->attrs) return false;
+    switch (a->type) {
+    case -RAY_I64: case -RAY_SYM: case -RAY_TIMESTAMP: case -RAY_TIMESPAN: return a->i64 == b->i64;
+    case -RAY_F64: return memcmp(&a->f64, &b->f64, sizeof a->f64) == 0;
+    case -RAY_I32: case -RAY_DATE: case -RAY_TIME: return a->i32 == b->i32;
+    case -RAY_I16: return a->i16 == b->i16;
+    case -RAY_U8: return a->u8 == b->u8;
+    case -RAY_BOOL: return (a->b8 != 0) == (b->b8 != 0);
+    default: return false;
+    }
+}
+/* A `let` (or a `times` index) is about to bind `name` to `val`: while a
+ * query keeps what an `eval` gave, g_let_epoch moves if that is another
+ * value than the name holds (#3175). */
+static inline void let_note(int64_t name, const ray_t* val) {
+    if (RAY_LIKELY(!g_let_watch)) return;
+    ray_t* was = ray_env_get(name);
+    if (!let_same_value(was && !RAY_IS_ERR(was) ? was : NULL, val)) g_let_epoch++;
+}
+
 /* (let name value) — bind in local scope. Receives unevaluated args. */
 ray_t* ray_let_fn(ray_t* name_obj, ray_t* val_expr) {
     if (name_obj->type != -RAY_SYM)
@@ -5435,6 +5475,7 @@ ray_t* ray_let_fn(ray_t* name_obj, ray_t* val_expr) {
     if (ray_is_lazy(val))
         val = ray_lazy_materialize(val);
     if (RAY_IS_ERR(val)) return val;
+    let_note(name_obj->i64, val);
     ray_err_t err = ray_env_let_local_rows(name_obj->i64, val, rows);
     if (err != RAY_OK) {
         ray_release(val);
@@ -6098,6 +6139,7 @@ ray_t* ray_times_fn(ray_t** args, int64_t n) {
         if (name >= 0) {
             ray_t* idx = make_i64(r);
             if (RAY_IS_ERR(idx)) return idx;
+            let_note(name, idx);
             ray_err_t e = ray_env_let_local_rows(name, idx, 0);
             ray_release(idx);
             if (e == RAY_ERR_ACCESS) return ray_error("access", "restricted");
@@ -9759,8 +9801,12 @@ static void ray_register_builtins(void) {
     register_vary(  ".ipc.open",  RAY_FN_RESTRICTED,  ray_hopen_fn);
     register_unary( ".ipc.close", RAY_FN_RESTRICTED,  ray_hclose_fn);
     register_vary(  ".ipc.send",  RAY_FN_RESTRICTED,  ray_hsend_fn);
+    /* A sync request whose reply goes to a callback from the poll loop
+     * (#3167): restricted, as .ipc.send is. */
+    register_vary(  ".ipc.send.cb", RAY_FN_RESTRICTED, ray_hsend_cb_fn);
     register_binary(".ipc.post",  RAY_FN_RESTRICTED,  ray_hpost_fn);
-    /* Current connection handle inside any `.ipc.on.*` hook, -1 otherwise.
+    /* Current connection handle inside any `.ipc.on.*` hook or .ipc.send.cb
+     * callback, -1 otherwise.
      * Variadic for the `(.ipc.handle)` / `(.ipc.handle 0)` convention. */
     register_vary(  ".ipc.handle", RAY_FN_NONE,       ray_ipc_handle_fn);
     /* Every open connection as a table: read-only, so allowed under -U. */
@@ -9801,6 +9847,7 @@ static void ray_register_builtins(void) {
      * src/app/repl_remote.c for the state model. */
     register_unary(".repl.connect",    RAY_FN_RESTRICTED, ray_repl_connect_fn);
     register_vary( ".repl.disconnect", RAY_FN_RESTRICTED, ray_repl_disconnect_fn);
+    register_unary(".repl.search",     RAY_FN_NONE,       ray_repl_search_fn);
     /* Read-only namespace completion (issue #441): builtins + keywords +
      * user bindings whose name begins with the given prefix.  RAY_FN_NONE
      * so remote editor clients can query it over IPC. */
