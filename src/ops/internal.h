@@ -2893,9 +2893,19 @@ enum {
     RAY_KSHORT_EDGES,      /* edges, counted as a run of them starts */
     RAY_KSHORT_SETUP,      /* array and mask elements reset and weights
                             * checked, likewise */
+    RAY_KSHORT_POOL,       /* found and pending paths scanned for a
+                            * duplicate or the cheapest or dearest, and
+                            * their nodes compared */
+    RAY_KSHORT_PREFIX,     /* found paths scanned for the root path of a
+                            * spur, and their nodes compared */
     RAY_KSHORT_NWORK
 };
 extern _Thread_local int64_t ray_kshort_work_for_test[RAY_KSHORT_NWORK];
+/* kshort_same_paid (traverse.c), counted as RAY_KSHORT_POOL: 1 when the
+ * paths a and b visit the same len nodes, 0 when not, -1 when cancelled.
+ * *budget is the work left before the next cancel poll. */
+int ray_kshort_same_for_test(const int64_t* fwd_tgt, const int64_t* a, const int64_t* b,
+                             int64_t len, int64_t* budget);
 extern _Thread_local int64_t ray_kshort_cancel_at_for_test[RAY_KSHORT_NWORK];
 #endif
 
