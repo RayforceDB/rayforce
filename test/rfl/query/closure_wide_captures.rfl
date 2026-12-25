@@ -1,0 +1,48 @@
+;; closure_wide_captures.rfl — a closure made in a query's evaluated text
+;; captures every column, and each call binds them again (#3204).  The
+;; answers are the same on both sides of a scope frame's 64 inline slots: b
+;; is the first column, s (text) the last.
+(set mkw (fn [n] (table (as 'SYM (concat (concat ["b"] (map (fn [i] (concat "c" (as 'STR i))) (+ 1 (til (- n 2))))) ["s"])) (concat (map (fn [i] (til 10)) (til (- n 1))) (list ["a" "b" "c" "d" "e" "f" "g" "h" "i" "j"])))))
+(set W63 (mkw 63))
+(set W64 (mkw 64))
+(set W65 (mkw 65))
+(set W66 (mkw 66))
+(set W200 (mkw 200))
+(map (fn [w] (count (key w))) (list W63 W64 W65 W66 W200)) -- [63 64 65 66 200]
+
+;; one closure, called once and four times, beside another output
+(set one (fn [w] (at (select {r: (sum (eval (parse "((fn [x] (+ x (sum b))) 1)"))) n: 7 from: w}) 'r)))
+(map one (list W63 W64 W65 W66 W200)) -- (list [46] [46] [46] [46] [46])
+(set four (fn [w] (select {r: (sum (eval (parse "(do (let fun (fn [x] (+ x (sum b)))) (fun 1) (fun 1) (fun 1) (fun 1))"))) n: 7 from: w})))
+(map (fn [w] (at (four w) 'r)) (list W63 W64 W65 W66 W200)) -- (list [46] [46] [46] [46] [46])
+(map (fn [w] (at (four w) 'n)) (list W63 W64 W65 W66 W200)) -- (list [7] [7] [7] [7] [7])
+
+;; the value captured stays after the name is bound again; the local hides
+;; the column, a parameter hides both, and self is the closure
+(set kept (fn [w] (at (select {r: (sum (eval (parse "(do (let b 31) (let fun (fn [x] (+ x b))) (let b 99) (fun 1))"))) n: 7 from: w}) 'r)))
+(map kept (list W63 W64 W65 W66 W200)) -- (list [32] [32] [32] [32] [32])
+(set param (fn [w] (at (select {r: (sum (eval (parse "(do (let b 31) (let fun (fn [b] (+ 1 b))) (fun 8))"))) n: 7 from: w}) 'r)))
+(map param (list W63 W64 W65 W66 W200)) -- (list [9] [9] [9] [9] [9])
+(set inner (fn [w] (at (select {r: (sum (eval (parse "(do (let b 1) (do (let b 2) (let fun (fn [x] (+ x b))) (let b 3) (fun 10)))"))) n: 7 from: w}) 'r)))
+(map inner (list W63 W64 W65 W66 W200)) -- (list [12] [12] [12] [12] [12])
+(set selfs (fn [w] (at (select {r: (sum (eval (parse "((fn [x] (if (< x 1) (sum b) (+ 1 (self (- x 1))))) 3)"))) n: 7 from: w}) 'r)))
+(map selfs (list W63 W64 W65 W66 W200)) -- (list [48] [48] [48] [48] [48])
+
+;; a nested query's columns come before the outer one's
+(set nest (fn [w] (at (select {r: (sum (eval (parse "(sum (at (select {q: (sum (eval (parse \"((fn [x] (+ x (+ (sum b) (count s)))) 1)\"))) m: 1 from: W65 where: (> b 7)}) 'q))"))) n: 7 from: w}) 'r)))
+(map nest (list W63 W64 W65 W66 W200)) -- (list [20] [20] [20] [20] [20])
+
+;; a filter's rows, then the closure that escaped with them: its captures
+;; are data outside a query and in another one
+(set esc 0)
+(set out (fn [w] (at (select {r: (count (eval (parse "(do (set esc (fn [x] (+ x (sum b)))) (esc 1))"))) n: 7 from: w where: (> b 5)}) 'n)))
+(set after (fn [w] (do (out w) (list (esc 1) (at (at (select {r: (sum (eval (parse "(esc 1)"))) n: 7 from: w where: (< b 3)}) 'r) 0)))))
+(map after (list W63 W64 W65 W66 W200)) -- (list [31 31] [31 31] [31 31] [31 31] [31 31])
+
+;; the captured text column is the query's rows, joined row by row, in the
+;; query the closure was made in; outside it and in another query it is a
+;; vector like any other, joined end to end
+(set text (fn [w] (at (select {r: (count (eval (parse "(do (set esc (fn [x] (concat s s))) (esc 1))"))) n: 7 from: w where: (> b 7)}) 'r)))
+(map text (list W63 W64 W65 W66 W200)) -- (list [2] [2] [2] [2] [2])
+(set data (fn [w] (do (text w) (list (esc 1) (at (select {r: (count (eval (parse "(esc 1)"))) n: 7 from: w where: (< b 5)}) 'r)))))
+(map data (list W63 W64 W65 W66 W200)) -- (list (list ["i" "j" "i" "j"] [4]) (list ["i" "j" "i" "j"] [4]) (list ["i" "j" "i" "j"] [4]) (list ["i" "j" "i" "j"] [4]) (list ["i" "j" "i" "j"] [4]))

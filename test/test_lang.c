@@ -36,6 +36,7 @@
 #include "store/col.h"
 #include "store/enccol.h"
 #include "store/encfmt.h"
+#include "table/dict.h"
 #include "table/domain.h"
 #include "io/csv.h"
 #include "table/sym.h"
@@ -19561,6 +19562,515 @@ static test_result_t test_capture_skips_private(void) {
     PASS();
 }
 
+/* ---- #3204: captures and replays search in linear time ---- */
+
+static int64_t closure_name(const char* pre, int64_t i) {
+    char nm[32];
+    int n = snprintf(nm, sizeof nm, "%s%lld", pre, (long long)i);
+    return ray_sym_intern(nm, (size_t)n);
+}
+
+/* A closure's capture of `sym`, borrowed, or NULL; *at its index. */
+static ray_t* closure_captured(ray_t* cap, int64_t sym, int64_t* at) {
+    ray_t* keys = ray_dict_keys(cap);
+    ray_t* found = NULL;
+    for (int64_t i = 0; i < keys->len; i++) {
+        if (ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs) != sym) continue;
+        if (found) return NULL;   /* a name captured twice */
+        found = ((ray_t**)ray_data(ray_dict_vals(cap)))[i];
+        if (at) *at = i;
+    }
+    return found;
+}
+
+/* The issue's query over `width` columns: one row, r = 46 and n = 7. */
+static bool closure_wide_query(int width, const char* text) {
+    char src[512];
+    snprintf(src, sizeof src,
+             "(do (set clow (table (as 'SYM (concat [\"b\"] (map (fn [i] (concat \"c\" (as 'STR i))) (+ 1 (til %d)))))"
+             " (map (fn [i] (til 10)) (til %d))))"
+             " (set clor (select {r: (sum (eval (parse \"%s\"))) n: 7 from: clow}))"
+             " (list (at clor 'r) (at clor 'n)))", width - 1, width, text);
+    ray_t* r = ray_eval_str(src);
+    bool ok = r && !RAY_IS_ERR(r);
+    ray_t* s = ok ? ray_fmt(r, 0) : NULL;
+    ok = s && ray_str_len(s) == 15 && memcmp(ray_str_ptr(s), "(list [46] [7])", 15) == 0;
+    if (s && !ok) fprintf(stderr, "  width %d: %.*s\n", width, (int)ray_str_len(s), ray_str_ptr(s));
+    if (s) ray_release(s);
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return ok;
+}
+
+static test_result_t test_closure_wide_query(void) {
+    static const char* const control = "(do (let fun 1) (+ 1 (sum b)) (+ 1 (sum b)) (+ 1 (sum b)) (+ 1 (sum b)))";
+    static const char* const made = "(do (let fun (fn [x] (+ x (sum b)))) (+ 1 (sum b)))";
+    static const char* const called = "(do (let fun (fn [x] (+ x (sum b)))) (fun 1) (fun 1) (fun 1) (fun 1))";
+    static const int widths[] = { 10, 64, 65, 1024, 4096 };
+    /* the capture's and a call's probes at 1,024 and 4,096 columns */
+    uint64_t cap[2] = { 0, 0 }, call[2] = { 0, 0 };
+    for (size_t i = 0; i < sizeof widths / sizeof *widths; i++) {
+        uint64_t w = (uint64_t)widths[i];
+        (void)w; (void)cap; (void)call;
+#ifdef DEBUG
+        ray_env_closure_stats_t* st = &ray_env_closure_stats_for_test;
+        memset(st, 0, sizeof *st);
+#endif
+        TEST_ASSERT_TRUE(closure_wide_query(widths[i], control));
+#ifdef DEBUG
+        /* what the fixture's own table and query do without a closure */
+        ray_env_closure_stats_t none = *st;
+        TEST_ASSERT_EQ_U(none.capture_probes, 0);
+        TEST_ASSERT_EQ_U(none.replay_probes, 0);
+        memset(st, 0, sizeof *st);
+#endif
+        TEST_ASSERT_TRUE(closure_wide_query(widths[i], made));
+#ifdef DEBUG
+        TEST_ASSERT_EQ_U(st->captures - none.captures, 1);
+        TEST_ASSERT_EQ_U(st->replays - none.replays, 0);
+        TEST_ASSERT_TRUE(st->capture_probes <= 4 * w);
+        memset(st, 0, sizeof *st);
+#endif
+        TEST_ASSERT_TRUE(closure_wide_query(widths[i], called));
+#ifdef DEBUG
+        TEST_ASSERT_EQ_U(st->captures - none.captures, 1);
+        TEST_ASSERT_EQ_U(st->replays - none.replays, 4);
+        TEST_ASSERT_TRUE(st->capture_probes <= 4 * w);
+        TEST_ASSERT_TRUE(st->replay_probes <= 4 * 4 * w);
+        /* a replay's frame grows once, to its size, past 64 names */
+        TEST_ASSERT_EQ_U(st->frame_grows - none.frame_grows, w > 64 ? 4 : 0);
+        if (w == 1024 || w == 4096) {
+            cap[w == 4096] = st->capture_probes;
+            call[w == 4096] = st->replay_probes / 4;
+        }
+#endif
+    }
+#ifdef DEBUG
+    /* four times the columns: at most five times the probes of each (a
+     * replay into its fresh frame compares no key, so 0 at both widths) */
+    TEST_ASSERT_FMT(cap[1] <= 5 * cap[0] && call[1] <= 5 * call[0],
+                    "capture probes %llu -> %llu, per call %llu -> %llu",
+                    (unsigned long long)cap[0], (unsigned long long)cap[1],
+                    (unsigned long long)call[0], (unsigned long long)call[1]);
+#endif
+    PASS();
+}
+
+/* Two frames of `w` names, half of them in both: the nearer binding of
+ * each is captured, in order, and replayed. */
+static test_result_t closure_overlap(int64_t w, uint64_t* probes) {
+    static int64_t syms[2 * 4096];
+    for (int64_t i = 0; i < w * 2; i++) syms[i] = closure_name("clo", i);
+    TEST_ASSERT_EQ_I(ray_env_push_scope(), RAY_OK);
+    for (int64_t i = 0; i < w; i++) {
+        ray_t* v = ray_i64(1000000 + i);
+        TEST_ASSERT_EQ_I(ray_env_set_local(syms[i], v), RAY_OK);
+        ray_release(v);
+    }
+    TEST_ASSERT_EQ_I(ray_env_push_scope(), RAY_OK);
+    for (int64_t i = w / 2; i < w / 2 + w; i++) {
+        ray_t* v = ray_i64(i);
+        TEST_ASSERT_EQ_I(ray_env_set_local(syms[i], v), RAY_OK);
+        ray_release(v);
+    }
+#ifdef DEBUG
+    ray_env_closure_stats_t* st = &ray_env_closure_stats_for_test;
+    memset(st, 0, sizeof *st);
+#endif
+    ray_t* cap = ray_env_capture_locals();
+#ifdef DEBUG
+    *probes = st->capture_probes;
+    TEST_ASSERT_EQ_U(st->index_allocs, w > 64 ? 1 : 0);
+#else
+    *probes = 0;
+#endif
+    ray_env_pop_scope();
+    ray_env_pop_scope();
+    TEST_ASSERT_TRUE(cap && !RAY_IS_ERR(cap) && cap->type == RAY_DICT);
+    ray_t* keys = ray_dict_keys(cap);
+    TEST_ASSERT_EQ_I(keys->len, w + w / 2);
+    ray_t** vals = (ray_t**)ray_data(ray_dict_vals(cap));
+    int64_t bad = 0;
+    for (int64_t k = 0; k < keys->len; k++) {
+        int64_t i = k < w ? w / 2 + k : k - w;
+        bad += ray_read_sym(ray_data(keys), k, RAY_SYM, keys->attrs) != syms[i] ||
+               vals[k]->i64 != (k < w ? i : 1000000 + i);
+    }
+    TEST_ASSERT_EQ_I(bad, 0);
+#ifdef DEBUG
+    memset(st, 0, sizeof *st);
+#endif
+    TEST_ASSERT_EQ_I(ray_env_push_capture(cap, NULL, 0), RAY_OK);
+#ifdef DEBUG
+    TEST_ASSERT_EQ_U(st->replay_probes, 0);
+    TEST_ASSERT_EQ_U(st->frame_grows, keys->len > 64 ? 1 : 0);
+#endif
+    int32_t d = ray_env_scope_depth() - 1;
+    for (int64_t k = 0; k < keys->len; k += 1 + keys->len / 97) {
+        int64_t i = k < w ? w / 2 + k : k - w;
+        bad += ray_env_frame_value(d, syms[i]) != vals[k] || ray_env_get(syms[i]) != vals[k];
+    }
+    /* a rebinding changes the frame, not the closure */
+    ray_t* v = ray_i64(-1);
+    TEST_ASSERT_EQ_I(ray_env_set_local(syms[w / 2], v), RAY_OK);
+    TEST_ASSERT_TRUE(ray_env_get(syms[w / 2]) == v && vals[0]->i64 == w / 2);
+    ray_release(v);
+    ray_env_pop_scope();
+    TEST_ASSERT_EQ_I(bad, 0);
+    ray_release(cap);
+    PASS();
+}
+
+static test_result_t test_closure_capture_nearest(void) {
+    static const int64_t widths[] = { 2, 8, 42, 64, 65, 66, 128, 1024 };
+    uint64_t p1024 = 0, p4096 = 0;
+    for (size_t i = 0; i < sizeof widths / sizeof *widths; i++) {
+        test_result_t r = closure_overlap(widths[i], &p1024);
+        if (r.status != TEST_PASS) return r;
+    }
+    test_result_t r = closure_overlap(4096, &p4096);
+    if (r.status != TEST_PASS) return r;
+#ifdef DEBUG
+    TEST_ASSERT_TRUE(p1024 > 0);
+    TEST_ASSERT_FMT(p4096 <= 5 * p1024, "probes %llu at 4096, %llu at 1024",
+                    (unsigned long long)p4096, (unsigned long long)p1024);
+#endif
+    PASS();
+}
+
+/* An inner frame of `k` names over an outer one of `m`, whose first m / 2
+ * are named as the inner's are: just past 64 names, when the outer frame's
+ * lookups cost little to scan, a capture scans as base did and takes no
+ * table (each table was a mapping per closure, #3204); a larger one takes
+ * one.  The nearer binding of each name is captured. */
+static test_result_t closure_two_frames(int64_t k, int64_t m, uint64_t tables, int64_t fail_nth, bool* refused) {
+    TEST_ASSERT_EQ_I(ray_env_push_scope(), RAY_OK);
+    for (int64_t i = 0; i < m; i++) {
+        ray_t* v = ray_i64(-1 - i);
+        TEST_ASSERT_EQ_I(ray_env_set_local(closure_name(i < m / 2 ? "mid" : "out", i), v), RAY_OK);
+        ray_release(v);
+    }
+    TEST_ASSERT_EQ_I(ray_env_push_scope(), RAY_OK);
+    for (int64_t i = 0; i < k; i++) {
+        ray_t* v = ray_i64(i);
+        TEST_ASSERT_EQ_I(ray_env_set_local(closure_name("mid", i), v), RAY_OK);
+        ray_release(v);
+    }
+#ifdef DEBUG
+    ray_env_closure_stats_t* st = &ray_env_closure_stats_for_test;
+    memset(st, 0, sizeof *st);
+#endif
+    *refused = false;
+#ifdef DEBUG
+    if (fail_nth) ray_alloc_fail_set_for_test(fail_nth, 1);
+#else
+    (void)fail_nth;
+#endif
+    ray_t* cap = ray_env_capture_locals();
+#ifdef DEBUG
+    if (fail_nth) {
+        *refused = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+    }
+    uint64_t index_allocs = st->index_allocs;
+#endif
+    ray_env_pop_scope();
+    ray_env_pop_scope();
+    if (*refused && (!cap || RAY_IS_ERR(cap))) {   /* a key or value, not the table, refused */
+        if (cap) ray_release(cap);
+        *refused = false;
+        PASS();
+    }
+#ifdef DEBUG
+    TEST_ASSERT_FMT(index_allocs == tables, "%lld over %lld names: %llu tables",
+                    (long long)k, (long long)m, (unsigned long long)index_allocs);
+#endif
+    TEST_ASSERT_TRUE(cap && !RAY_IS_ERR(cap) && cap->type == RAY_DICT);
+    TEST_ASSERT_EQ_I(ray_dict_keys(cap)->len, k + m - (k < m / 2 ? k : m / 2));
+    /* each inner name with its value, then each outer one the inner
+     * frame does not shadow, the "out" names among them */
+    int64_t bad = 0;
+    for (int64_t i = 0; i < k; i++) {
+        ray_t* v = closure_captured(cap, closure_name("mid", i), NULL);
+        bad += !v || v->i64 != i;
+    }
+    for (int64_t i = 0; i < m; i++) {
+        if (i < m / 2 && i < k) continue;
+        ray_t* v = closure_captured(cap, closure_name(i < m / 2 ? "mid" : "out", i), NULL);
+        bad += !v || v->i64 != -1 - i;
+    }
+    ray_release(cap);
+    TEST_ASSERT_EQ_I(bad, 0);
+    PASS();
+}
+
+static test_result_t test_closure_capture_two_frames(void) {
+    static const struct { int64_t k, m; uint64_t tables; } cases[] = {
+        { 65, 9, 0 }, { 70, 16, 0 }, { 65, 40, 0 }, { 100, 20, 0 }, { 200, 20, 0 },
+        { 64, 4096, 0 }, { 70, 70, 1 }, { 200, 50, 1 }, { 1000, 1000, 1 },
+    };
+    bool refused;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        test_result_t r = closure_two_frames(cases[i].k, cases[i].m, cases[i].tables, 0, &refused);
+        if (r.status != TEST_PASS) return r;
+    }
+#ifdef DEBUG
+    /* The table is a pooled block (ray_alloc), not a mapping of its own:
+     * refusing each of the capture's ray_alloc calls in turn refuses it
+     * once, and the capture then scans, as complete. */
+    int64_t tables_refused = 0;
+    for (int64_t nth = 1; nth <= 16; nth++) {
+        test_result_t r = closure_two_frames(70, 70, 1, nth, &refused);
+        if (r.status != TEST_PASS) return r;
+        tables_refused += refused;
+    }
+    TEST_ASSERT_EQ_I(tables_refused, 1);
+    /* a capture of at most 64 names takes no table: a refusal fails it,
+     * or comes after it, complete */
+    for (int64_t nth = 1; nth <= 8; nth++) {
+        test_result_t r = closure_two_frames(3, 4, 0, nth, &refused);
+        if (r.status != TEST_PASS) return r;
+        TEST_ASSERT_FALSE(refused);
+    }
+#endif
+    PASS();
+}
+
+/* Names no closure captures, and a lazy value, met with more than 64 names
+ * captured before them, and a frame of few names under a wide one. */
+static test_result_t test_closure_capture_exclusions(void) {
+    enum { W = 80 };
+    int64_t self = ray_sym_intern("self", 4), lz = ray_sym_intern("clolazy", 7), far = ray_sym_intern("clofar", 6);
+    ray_t* nearer = ray_i64(1), *other = ray_i64(2);
+    TEST_ASSERT_EQ_I(ray_env_push_scope(), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set_local(closure_name("clo", 3), other), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set_local(far, other), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
+    int32_t mid = ray_env_scope_depth() - 1;
+    TEST_ASSERT_EQ_I(ray_env_let_local_rows(self, other, 1), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_let_local_rows(ray_sym_private(0), other, 1), RAY_OK);
+    ray_t* ten = ray_eval_str("(til 10)");
+    ray_graph_t* g = ray_graph_new(NULL);
+    TEST_ASSERT_TRUE(ten && !RAY_IS_ERR(ten) && g);
+    ray_t* lazy = ray_lazy_wrap(g, ray_sum(g, ray_graph_input_vec(g, ten)));
+    TEST_ASSERT_TRUE(lazy && ray_is_lazy(lazy));
+    TEST_ASSERT_EQ_I(ray_env_let_local_rows(lz, lazy, 0), RAY_OK);
+    ray_release(lazy);
+    for (int64_t i = 0; i < W; i += 2)
+        TEST_ASSERT_EQ_I(ray_env_let_local_rows(closure_name("clo", i), other, 1), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_push_scope(), RAY_OK);
+    for (int64_t i = 0; i < W; i++)
+        TEST_ASSERT_EQ_I(ray_env_set_local(closure_name("clo", i), nearer), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set_local(self, other), RAY_OK);
+    ray_t* flags = NULL;
+    uint32_t serial = 0;
+    ray_t* cap = ray_env_capture_locals_rows(&flags, &serial);
+    TEST_ASSERT_TRUE(cap && !RAY_IS_ERR(cap));
+    TEST_ASSERT_EQ_I(ray_dict_keys(cap)->len, W + 2);
+    TEST_ASSERT_NULL(flags);   /* no captured name was the query's */
+    TEST_ASSERT_NULL(closure_captured(cap, self, NULL));
+    TEST_ASSERT_NULL(closure_captured(cap, ray_sym_private(0), NULL));
+    TEST_ASSERT_EQ_PTR(closure_captured(cap, far, NULL), other);
+    for (int64_t i = 0; i < W; i++)
+        TEST_ASSERT_EQ_PTR(closure_captured(cap, closure_name("clo", i), NULL), nearer);
+    /* the lazy value is forced once, for the frame and the closure */
+    ray_t* v = closure_captured(cap, lz, NULL);
+    TEST_ASSERT_TRUE(v && !ray_is_lazy(v) && v->type == -RAY_I64 && v->i64 == 45);
+    TEST_ASSERT_EQ_PTR(ray_env_frame_value(mid, lz), v);
+    ray_release(ten);
+    for (int i = 0; i < 3; i++) ray_env_pop_scope();
+    ray_release(cap);
+    ray_release(nearer);
+    ray_release(other);
+    PASS();
+}
+
+/* A query frame of private columns and one name a closure can read, at
+ * either end or between them: that name alone is captured, with its row
+ * flag, with no name compared and no table made. */
+static test_result_t test_closure_capture_sparse(void) {
+    static const int widths[] = { 64, 4096 };
+    int64_t vis = ray_sym_intern("clovis", 6);
+    ray_t* col = ray_eval_str("(til 10)");
+    TEST_ASSERT_TRUE(col && !RAY_IS_ERR(col));
+    for (size_t t = 0; t < sizeof widths / sizeof *widths; t++) {
+        int w = widths[t];
+        const int ats[] = { 0, w / 2, w - 1 };
+        for (size_t a = 0; a < 3; a++) {
+            int at = ats[a];
+            TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
+            uint32_t q = ray_env_query_serial();
+            for (int i = 0; i < w; i++)
+                TEST_ASSERT_EQ_I(ray_env_let_local_rows(i == at ? vis : ray_sym_private(i), col, 1), RAY_OK);
+#ifdef DEBUG
+            ray_env_closure_stats_t* st = &ray_env_closure_stats_for_test;
+            memset(st, 0, sizeof *st);
+#endif
+            ray_t* flags = NULL;
+            uint32_t serial = 0;
+            ray_t* cap = ray_env_capture_locals_rows(&flags, &serial);
+#ifdef DEBUG
+            TEST_ASSERT_EQ_U(st->captures, 1);
+            TEST_ASSERT_EQ_U(st->capture_probes, 0);
+            TEST_ASSERT_EQ_U(st->index_allocs, 0);
+#endif
+            TEST_ASSERT_TRUE(cap && !RAY_IS_ERR(cap));
+            TEST_ASSERT_FMT(ray_dict_keys(cap)->len == 1, "width %d, at %d: %lld captured",
+                            w, at, (long long)ray_dict_keys(cap)->len);
+            TEST_ASSERT_EQ_PTR(closure_captured(cap, vis, NULL), col);
+            TEST_ASSERT_TRUE(flags && flags->len == 1 && (((uint8_t*)ray_data(flags))[0] & 1));
+            TEST_ASSERT_EQ_U(serial, q);
+            /* its rows under the query, plain data under the next one */
+            TEST_ASSERT_EQ_I(ray_env_push_capture(cap, flags, serial), RAY_OK);
+            TEST_ASSERT_EQ_I(ray_env_binding_rows(vis), 1);
+            ray_env_pop_scope();
+            TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
+            TEST_ASSERT_EQ_I(ray_env_push_capture(cap, flags, serial), RAY_OK);
+            TEST_ASSERT_EQ_I(ray_env_binding_rows(vis), 0);
+            TEST_ASSERT_EQ_PTR(ray_env_get(vis), col);
+            ray_env_pop_scope();
+            ray_env_pop_scope();
+            ray_env_pop_scope();
+            ray_release(cap);
+            ray_release(flags);
+        }
+    }
+    ray_release(col);
+    PASS();
+}
+
+/* A query's columns captured and bound again: their row flags hold under
+ * the query the closure was made in and no other, on both sides of the
+ * frame's 64 inline slots, which up to 64 names never leave. */
+static test_result_t test_closure_replay_rows(void) {
+    static const int widths[] = { 1, 8, 63, 64, 65, 66, 130 };
+    int64_t cnt = ray_sym_intern("count", 5);
+    ray_t* col = ray_eval_str("(til 10)");
+    TEST_ASSERT_TRUE(col && !RAY_IS_ERR(col));
+    for (size_t t = 0; t < sizeof widths / sizeof *widths; t++) {
+        int w = widths[t];
+        TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
+        /* odd names are columns, even ones locals of the query that hold
+         * no rows; the first is `count`, a builtin's name */
+        for (int i = 0; i < w; i++)
+            TEST_ASSERT_EQ_I(i % 2 ? ray_env_let_local_rows(closure_name("clo", i), col, 1)
+                                   : ray_env_let_local_rows(i ? closure_name("clo", i) : cnt, col, i == 0), RAY_OK);
+#ifdef DEBUG
+        ray_env_closure_stats_t* st = &ray_env_closure_stats_for_test;
+        memset(st, 0, sizeof *st);
+#endif
+        ray_t* flags = NULL;
+        uint32_t serial = 0;
+        ray_t* cap = ray_env_capture_locals_rows(&flags, &serial);
+        TEST_ASSERT_TRUE(cap && !RAY_IS_ERR(cap) && flags && flags->len == w);
+        TEST_ASSERT_EQ_U(serial, ray_env_query_serial());
+        /* 0: the query itself, 1: a query in it, 2: no query, 3: a later one */
+        for (int when = 0; when < 4; when++) {
+            if (when == 1 || when == 3) TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
+            if (when == 3) TEST_ASSERT_TRUE(ray_env_query_serial() != serial);
+            TEST_ASSERT_EQ_I(ray_env_push_capture(cap, flags, serial), RAY_OK);
+            int bad = 0;
+            for (int i = 0; i < w; i++) {
+                int64_t s = i ? closure_name("clo", i) : cnt;
+                bad += ray_env_binding_rows(s) != (when == 0 && (i % 2 || i == 0));
+                bad += ray_env_get(s) != col;
+            }
+            TEST_ASSERT_FMT(bad == 0, "width %d, case %d: %d wrong", w, when, bad);
+            /* a query's column gives way to the builtin of its name */
+            ray_t* fn = ray_env_head_builtin(cnt, false);
+            if (fn) ray_release(fn);
+            TEST_ASSERT_TRUE((fn != NULL) == (when == 0));
+            ray_env_pop_scope();
+            if (when == 1 || when == 3) ray_env_pop_scope();
+            if (when == 1) ray_env_pop_scope();   /* the query ends */
+        }
+#ifdef DEBUG
+        TEST_ASSERT_EQ_U(st->captures, 1);
+        TEST_ASSERT_EQ_U(st->replays, 4);
+        TEST_ASSERT_EQ_U(st->capture_probes, 0);
+        TEST_ASSERT_EQ_U(st->replay_probes, 0);
+        TEST_ASSERT_EQ_U(st->index_allocs, 0);
+        TEST_ASSERT_EQ_U(st->frame_grows, w > 64 ? 4 : 0);
+#endif
+        ray_release(cap);
+        ray_release(flags);
+    }
+    ray_release(col);
+    PASS();
+}
+
+/* A received closure's keys may be names no frame binds: a dotted one goes
+ * to its root, which another key may name too, before it or after. */
+static test_result_t test_closure_replay_odd_names(void) {
+    int64_t root = ray_sym_intern("cloq", 4), leaf = ray_sym_intern("z", 1), dot = ray_sym_intern("cloq.z", 6);
+    int64_t res = ray_sym_intern(".sys.gc", 7), hook = ray_sym_intern(".ipc.on.open", 12), x = ray_sym_intern("clox", 4);
+    ray_t* v5 = ray_i64(5), *d = ray_eval_str("{y: 1}");
+    TEST_ASSERT_TRUE(d && !RAY_IS_ERR(d));
+    struct { int64_t k[3]; ray_t* v[3]; ray_err_t err; } c[] = {
+        { { x, dot, root }, { v5, v5, d }, RAY_OK },          /* the later root replaces it */
+        { { root, dot, x }, { d, v5, v5 }, RAY_OK },          /* the leaf goes into the root */
+        { { x, res, root }, { v5, v5, d }, RAY_ERR_RESERVED },
+        { { x, hook, root }, { v5, v5, d }, RAY_OK },         /* a hook's name may be bound */
+    };
+    TEST_ASSERT_TRUE(ray_sym_is_ipc_hook(hook));
+    int depth = ray_env_scope_depth();
+    for (int t = 0; t < 4; t++) {
+        ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 3), *vals = ray_list_new(3);
+        for (int i = 0; i < 3; i++) {
+            ((int64_t*)ray_data(keys))[i] = c[t].k[i];
+            vals = ray_list_append(vals, c[t].v[i]);
+        }
+        keys->len = 3;
+        ray_t* cap = ray_dict_new(keys, vals);
+        TEST_ASSERT_TRUE(cap && !RAY_IS_ERR(cap));
+        TEST_ASSERT_EQ_I(ray_env_push_capture(cap, NULL, 0), c[t].err);
+        TEST_ASSERT_EQ_I(ray_env_scope_depth(), depth + (c[t].err == RAY_OK));
+        if (c[t].err == RAY_OK) {
+            ray_t* r = ray_env_frame_value(depth, root);
+            TEST_ASSERT_TRUE(r && r->type == RAY_DICT && ray_dict_len(r) == (t == 1 ? 2 : 1));
+            ray_t* z = ray_dict_probe_sym_borrowed(r, leaf);
+            TEST_ASSERT_TRUE(t == 1 ? z && z->i64 == 5 : z == NULL);
+            TEST_ASSERT_EQ_PTR(ray_env_frame_value(depth, x), v5);
+            if (t == 3) TEST_ASSERT_EQ_PTR(ray_env_get(hook), v5);
+            ray_env_pop_scope();
+        }
+        ray_release(cap);
+    }
+    ray_release(v5);
+    ray_release(d);
+    PASS();
+}
+
+/* Names two `do`s' windows kept in spill frames (#2081), more than 64 in
+ * each: the closure made in the inner one captures its bindings first. */
+static test_result_t test_closure_capture_spills(void) {
+    enum { N = 90 };
+    char src[8192];
+    size_t at = (size_t)snprintf(src, sizeof src, "((fn [p] (eval (parse \"(list");
+    for (int i = 0; i < N; i++) at += (size_t)snprintf(src + at, sizeof src - at, " (let clo%d %d)", i, 1000 + i);
+    at += (size_t)snprintf(src + at, sizeof src - at, ")\")) (let r (do (eval (parse \"(list");
+    for (int i = 10; i < N + 5; i++) at += (size_t)snprintf(src + at, sizeof src - at, " (let clo%d %d)", i, i);
+    at += (size_t)snprintf(src + at, sizeof src - at,
+                           ")\")) (let f (eval (parse \"(fn [q] (list q p (eval (parse \\\"clo9\\\")) clo10 clo%d clo%d self))\")))"
+                           " (eval (parse \"(let clo10 -1)\")) (take (f 7) 6))) (list r clo10)) 3)", N - 1, N + 4);
+    TEST_ASSERT_TRUE(at < sizeof src);
+#ifdef DEBUG
+    memset(&ray_env_closure_stats_for_test, 0, sizeof ray_env_closure_stats_for_test);
+#endif
+    ray_t* r = ray_eval_str(src);
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "failed: %s", r ? ray_err_code(r) : "null");
+    ray_t* s = ray_fmt(r, 0);
+    ray_release(r);
+    TEST_ASSERT_NOT_NULL(s);
+    char got[128];
+    snprintf(got, sizeof got, "%.*s", (int)ray_str_len(s), ray_str_ptr(s));
+    ray_release(s);
+    TEST_ASSERT_STR_EQ(got, "(list [7 3 1009 10 89 94] 1010)");
+#ifdef DEBUG
+    TEST_ASSERT_TRUE(ray_env_closure_stats_for_test.index_allocs > 0);
+#endif
+    PASS();
+}
+
 /* Row shape has no position limit: and / or map every operand however
  * many, an atomic builtin every operand of its arity. */
 static test_result_t test_row_arg_any_position(void) {
@@ -21131,6 +21641,14 @@ const test_entry_t lang_entries[] = {
     { "lang/col_private_sym_cell", test_col_private_sym_cell, lang_setup, lang_teardown },
     { "lang/query_let_origin", test_query_let_origin, lang_setup, lang_teardown },
     { "lang/capture_skips_private", test_capture_skips_private, lang_setup, lang_teardown },
+    { "lang/closure/wide_query", test_closure_wide_query, lang_setup, lang_teardown },
+    { "lang/closure/capture_nearest", test_closure_capture_nearest, lang_setup, lang_teardown },
+    { "lang/closure/capture_two_frames", test_closure_capture_two_frames, lang_setup, lang_teardown },
+    { "lang/closure/capture_exclusions", test_closure_capture_exclusions, lang_setup, lang_teardown },
+    { "lang/closure/capture_sparse", test_closure_capture_sparse, lang_setup, lang_teardown },
+    { "lang/closure/replay_rows", test_closure_replay_rows, lang_setup, lang_teardown },
+    { "lang/closure/replay_odd_names", test_closure_replay_odd_names, lang_setup, lang_teardown },
+    { "lang/closure/capture_spills", test_closure_capture_spills, lang_setup, lang_teardown },
     { "lang/row_arg_any_position", test_row_arg_any_position, lang_setup, lang_teardown },
 #ifdef DEBUG
     { "lang/group_indices_alloc_fail", test_group_indices_alloc_fail, lang_setup, lang_teardown },

@@ -474,6 +474,16 @@ ray_t*    ray_env_capture_locals(void);
 #define RAY_CAP_COLUMN 0x80
 ray_t*    ray_env_capture_locals_rows(ray_t** flags, uint32_t* serial);
 ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial);
+#ifdef DEBUG
+/* Test seam: this thread's closure captures and replays, the names each
+ * compared to find a repeated one, the tables captures allocated for that,
+ * and the growths of any scope frame past its inline slots (#3204). */
+typedef struct {
+    uint64_t captures, capture_probes, index_allocs;
+    uint64_t replays, replay_probes, frame_grows;
+} ray_env_closure_stats_t;
+extern _Thread_local ray_env_closure_stats_t ray_env_closure_stats_for_test;
+#endif
 /* Serial of the innermost query frame, 0 outside queries. */
 uint32_t  ray_env_query_serial(void);
 
