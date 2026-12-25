@@ -645,7 +645,7 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
             if ((NEEDS) & RED_NEED_LAST) { \
                 (acc)->last_i = v; (acc)->has_first = true; /* a value seen */ \
             } \
-            if ((NEEDS) & RED_NEED_COUNT) (acc)->cnt++; \
+            if ((NEEDS) & RED_NEED_COUNT || ((HAS_NULLS) && ((NEEDS) & RED_NEED_PROD))) (acc)->cnt++; \
         } \
     } while (0)
 
@@ -724,7 +724,7 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
             if ((NEEDS) & RED_NEED_LAST) { \
                 (acc)->last_f = v; (acc)->has_first = true; /* a value seen */ \
             } \
-            if ((NEEDS) & RED_NEED_COUNT) cn_++; \
+            if ((NEEDS) & RED_NEED_COUNT || ((HAS_NULLS) && ((NEEDS) & RED_NEED_PROD))) cn_++; \
         } \
         (acc)->sum_c = sc_; (acc)->sum_sq_c = sq_; (acc)->cnt = cn_; \
     } while (0)
@@ -1010,6 +1010,7 @@ static void reduce_merge(reduce_acc_t* dst, const reduce_acc_t* src, int8_t in_t
         else dst->sum_i = (int64_t)((uint64_t)dst->sum_i + (uint64_t)src->sum_i);
         break;
     case OP_PROD:
+        dst->cnt += src->cnt;
         if (fp) dst->prod_f *= src->prod_f;
         else dst->prod_i = (int64_t)((uint64_t)dst->prod_i * (uint64_t)src->prod_i);
         break;
@@ -5195,7 +5196,7 @@ static ray_t* reduce_selected_timespan(ray_t* input, ray_t* sel, uint16_t opcode
     return reduce_result(opcode, RAY_TIMESPAN, RAY_TIMESPAN, &acc, sm->total_pass, input);
 }
 
-ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
+static ray_t* exec_reduction_impl(ray_graph_t* g, ray_op_t* op, ray_t* input, bool grouped_prod) {
     if (!input || RAY_IS_ERR(input)) return input;
     if (input->type == RAY_TIMESPAN) {
         if (g && g->selection && (op->opcode == OP_SUM || op->opcode == OP_AVG ||
@@ -5375,7 +5376,22 @@ ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     }
     if (sel_idx_block) ray_release(sel_idx_block);
 
+    /* Nullable product loops count valid factors in the same pass. Only
+     * by: distinguishes a nonempty all-null slice from the empty product. */
+    if (grouped_prod && has_nulls && scan_n && !acc.cnt)
+        return ray_typed_null(in_type == RAY_F32 || in_type == RAY_F64 ? -RAY_F64 : -RAY_I64);
     return reduce_result(op->opcode, op->out_type, in_type, &acc, scan_n, input);
+}
+
+ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
+    return exec_reduction_impl(g, op, input, false);
+}
+
+ray_t* ray_group_prod(ray_t* input) {
+    if (input->type < RAY_I16 || input->type > RAY_F64)
+        return ray_prod_fn(input);
+    ray_op_t op = { .opcode = OP_PROD };
+    return exec_reduction_impl(NULL, &op, input, true);
 }
 
 /* ---- Reductions over a bound encoded source (P2) ----
