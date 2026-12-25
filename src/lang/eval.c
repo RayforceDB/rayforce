@@ -348,14 +348,19 @@ static bool hangup_due(unsigned w, bool sparse) {
     return true;
 }
 
-/* Whether the cancels pending in `w` are addressed to the calling thread.
- * `sparse`: an interpreter checkpoint, which reads the clock less often. */
-static bool cancel_applies_at(unsigned w, bool sparse) {
+/* Whether a pending request or process cancel is for the calling thread. */
+static bool cancel_pending_for_thread(unsigned w) {
     bool req = cancel_on_request_thread();
     if ((w & CANCEL_REQUEST) && req) return true;
     if ((w & CANCEL_PROCESS) &&
         !(req && atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) > 0))
         return true;
+    return false;
+}
+
+/* `sparse`: an interpreter checkpoint, which reads the clock less often. */
+static bool cancel_applies_at(unsigned w, bool sparse) {
+    if (cancel_pending_for_thread(w)) return true;
     if (query_time_due(w, sparse)) return true;
     return hangup_due(w, sparse);
 }
@@ -554,6 +559,13 @@ void ray_query_time_begin(ray_query_time_save_t* save, bool limited) {
 ray_t* ray_query_time_end(const ray_query_time_save_t* save, ray_t* result) {
     if (!save->thread && !atomic_load_explicit(&g_qt_thread, memory_order_relaxed))
         return result;
+    /* The last builtin may have run past the deadline without a poll.
+     * Check before restoring the outer deadline. Only a cancel error
+     * from this request's own cancellation takes precedence (#3070). */
+    unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
+    bool cancelled = (w & (CANCEL_PROCESS | CANCEL_REQUEST)) && RAY_IS_ERR(result) &&
+                     cancel_pending_for_thread(w) && strcmp(ray_err_code(result), "cancel") == 0;
+    if (!cancelled) (void)query_time_due(w, false);
     unsigned old = atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_DEADLINE,
                                              memory_order_acq_rel);
     int64_t elapsed = atomic_load_explicit(&g_qt_elapsed_ns, memory_order_relaxed);
@@ -572,8 +584,6 @@ ray_t* ray_query_time_end(const ray_query_time_save_t* save, ray_t* result) {
     if (!(old & CANCEL_LIMIT)) return result;
     if (!(old & (CANCEL_PROCESS | CANCEL_REQUEST)) && !(save->bits & CANCEL_LIMIT))
         ray_cancel_reset();
-    /* Whatever it answered: a request that met no checkpoint after the one
-     * that found the deadline past finished, and is refused all the same. */
     if (result && !RAY_IS_ERR(result)) ray_release(result);
     else if (result && result != RAY_OOM_OBJ) ray_error_free(result);
     return ray_error("limit", "query time %lld ms exceeds --query-time %lld ms",
