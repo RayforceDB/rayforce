@@ -1051,7 +1051,24 @@ reduces both arms, so its `raise` is the select's. `avg`, a range of a name or o
 `(sum (* 2 (til n)))`, an aggregate under a `do`, `(do (sum (til n)))`, an
 earlier output named `til`, an output that is the aggregate alone,
 `{r: (sum (til n))}`, and `by:` still make it
-([#3143](https://github.com/RayforceDB/rayforce/issues/3143)). An arm taken that is a written vector, `[7 8]`, or an
+([#3143](https://github.com/RayforceDB/rayforce/issues/3143)), except
+in the case that follows. In an output that is one value,
+`(if (> (max x) 3) 7 (avg (til n)))`, an arm that the `if`'s tests before
+it never take does not make such a range: `sum`, `avg`, `prod`, `count`,
+`min`, `max`, `first` or `last` of `(til n)`, with `n` a written integer
+or a global holding one, 0 or more, or of `+`, `-` or `*` of such a range
+and a number, `(sum (* 2 (til K)))`, is left out of the reduction of the
+other aggregates. The tests are then decided, once per output, from those
+aggregates' values. An aggregate no test reaches is the same aggregate of
+`0`, of the same type, so the answer is typed as before (`7.0` beside an
+`avg`) and the select's memory does not grow with `n`. One a test reaches
+is reduced once, over its range, as before. A test those values cannot
+decide, such as one that reads a global, counts its arms as reached, and
+they are made. A quoted name, `(til (quote K))` or `(til 'K)`, is the
+symbol, not the global `K`, and is run as written. A select with no
+other aggregate, a select over a table with no rows, and an output read row by row, such as an arm `x` beside
+the aggregate or a helper with a statement before its `if` that returns
+`x`, still make the range ([#3161](https://github.com/RayforceDB/rayforce/issues/3161)). An arm taken that is a written vector, `[7 8]`, or an
 elementwise builtin's call of written values, including nested scalar
 arithmetic such as `(+ [1 2] (+ 1 2))`, is that whole
 vector. A literal or computed vector of length one gives one row on its
