@@ -47904,6 +47904,36 @@ static int64_t key_unknown_name(ray_t* e, ray_t* tbl) {
 static bool parted_clauses_plain(ray_t* dict, ray_t* tbl);
 static bool query_may_run(ray_t* e, ray_t* tbl, int depth);
 
+/* Every entry is a distinct column of the working table, including
+ * any group aliases already evaluated into it. */
+static int parted_read_refs(ray_t* dict, ray_t* tbl, ray_t* also, int64_t* refs, int cap) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    int64_t id_from = ray_sym_intern("from", 4);
+    int nref = 0;
+    int64_t id_by = ray_sym_intern("by", 2);
+    int64_t nalso = also && also->type == -RAY_SYM ? 1 : (also && also->type == RAY_SYM ? also->len : 0);
+    bool also_cols = nalso > 0;
+    for (int64_t j = 0; j < nalso; j++) {
+        int64_t s = also->type == -RAY_SYM ? also->i64 : sym_cell_runtime_id(also, j);
+        if (!tbl_has_col(tbl, s)) { also_cols = false; continue; }
+        nref = col_refs_add(refs, cap, nref, s);
+    }
+    for (int64_t i = 0; i < ray_dict_len(dict); i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid == id_from) continue;
+        ray_t* v = ((ray_t**)ray_data(vals))[i];
+        if (kid == id_by && also_cols && v && v->type == RAY_DICT) continue;
+        int64_t nsym = v && v->type == -RAY_SYM ? 1 : (v && v->type == RAY_SYM ? v->len : 0);
+        for (int64_t j = 0; j < nsym; j++) {   /* a sort key, quoted or not */
+            int64_t s = v->type == -RAY_SYM ? v->i64 : sym_cell_runtime_id(v, j);
+            if (tbl_has_col(tbl, s)) nref = col_refs_add(refs, cap, nref, s);
+        }
+        if (nsym == 0) nref = collect_col_refs_set(v, tbl, refs, cap, nref);
+    }
+    return nref;
+}
+
 /* The columns of a parted table a select reads, flattened: every column a
  * clause names, in the table's order; the whole table when a clause runs
  * code whose column reads it does not show.  When the clauses name no
@@ -47917,42 +47947,28 @@ static bool query_may_run(ray_t* e, ray_t* tbl, int depth);
 static ray_t* parted_flatten_read_cols(ray_t* dict, ray_t* tbl, bool keep_unread,
                                        ray_t* also) {
     int64_t nc = ray_table_ncols(tbl);
-    ray_t* keys = ray_dict_keys(dict);
-    ray_t* vals = ray_dict_vals(dict);
-    if (nc <= 0 || nc > 256 || !keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST ||
+    enum { LOCAL_REFS = 256 };
+    /* Only grouped callers supply also. A filter may already have been
+     * consumed, so check the original clauses for where:. */
+    if (nc <= 0 || (nc > LOCAL_REFS && (!also || dict_key_id(dict, "where") >= 0)) ||
         !parted_clauses_plain(dict, tbl))
         return query_materialize_parted_table(tbl);
-    int64_t id_from = ray_sym_intern("from", 4);
-    int64_t refs[256];
-    int nref = 0;
-    int64_t id_by = ray_sym_intern("by", 2);
-    int64_t nalso = also && also->type == -RAY_SYM ? 1 : (also && also->type == RAY_SYM ? also->len : 0);
-    bool also_cols = nalso > 0;
-    for (int64_t j = 0; j < nalso; j++) {
-        int64_t s = also->type == -RAY_SYM ? also->i64 : sym_cell_runtime_id(also, j);
-        bool seen = false;
-        for (int r = 0; r < nref; r++) seen |= refs[r] == s;
-        if (!tbl_has_col(tbl, s)) { also_cols = false; continue; }
-        if (!seen && nref < 256) refs[nref++] = s;
-    }
-    for (int64_t i = 0; i < ray_dict_len(dict); i++) {
-        int64_t kid = sym_cell_runtime_id(keys, i);
-        if (kid == id_from) continue;
-        ray_t* v = ((ray_t**)ray_data(vals))[i];
-        if (kid == id_by && also_cols && v && v->type == RAY_DICT) continue;
-        int64_t nsym = v && v->type == -RAY_SYM ? 1 : (v && v->type == RAY_SYM ? v->len : 0);
-        for (int64_t j = 0; j < nsym; j++) {   /* a sort key, quoted or not */
-            int64_t s = v->type == -RAY_SYM ? v->i64 : sym_cell_runtime_id(v, j);
-            bool seen = false;
-            for (int r = 0; r < nref; r++) seen |= refs[r] == s;
-            if (!seen && nref < 256 && tbl_has_col(tbl, s)) refs[nref++] = s;
-        }
-        if (nsym == 0) nref = collect_col_refs_set(v, tbl, refs, 256, nref);
-    }
+    int64_t local[LOCAL_REFS], *refs = local;
+    ray_t* refs_hdr = NULL;
+    int nref = parted_read_refs(dict, tbl, also, refs, LOCAL_REFS);
     if (nref == 0) {
         if (!keep_unread) return query_materialize_parted_table(tbl);
         ray_retain(tbl);
         return tbl;
+    }
+    /* The walker stops at capacity. A full set may have missed later
+     * reads, so collect again with room for every working column. */
+    if (nref == LOCAL_REFS && nc > LOCAL_REFS) {
+        if (nc > INT32_MAX || (uint64_t)nc > SIZE_MAX / sizeof(*refs))
+            return query_materialize_parted_table(tbl);
+        refs = (int64_t*)scratch_alloc(&refs_hdr, (size_t)nc * sizeof(*refs));
+        if (!refs) return ray_error("oom", NULL);
+        nref = parted_read_refs(dict, tbl, also, refs, (int)nc);
     }
     ray_t* out = ray_table_new(nref);
     for (int64_t c = 0; c < nc && out && !RAY_IS_ERR(out); c++) {
@@ -47962,10 +47978,15 @@ static ray_t* parted_flatten_read_cols(ray_t* dict, ray_t* tbl, bool keep_unread
         if (!want) continue;
         ray_t* v = ray_table_col_idx(tbl, c);
         if (v && !RAY_IS_ERR(v)) v = query_materialize_parted_col(v, tbl);
-        if (!v || RAY_IS_ERR(v)) { ray_release(out); return v ? v : ray_error("oom", NULL); }
+        if (!v || RAY_IS_ERR(v)) {
+            ray_release(out);
+            out = v;
+            break;
+        }
         out = ray_table_add_col(out, cn, v);
         ray_release(v);
     }
+    scratch_free(refs_hdr);
     return out ? out : ray_error("oom", NULL);
 }
 
