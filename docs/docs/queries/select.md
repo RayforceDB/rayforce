@@ -459,7 +459,40 @@ arm (a literal or a name holding a vector) as long as neither one row nor the
 rows raises `length` when a row takes it, so
 `(select {n: (if (> v 1) [1 2] 0) from: T})` over a five-row `T` raises
 rather than returning two rows, while an arm no row takes plays no part
-([conditionals](../language/control-flow.md#conditionals-if)). Inside a nested select, a column of its own table, and
+([conditionals](../language/control-flow.md#conditionals-if)). When the
+condition is one value and the arm it takes is one value, an arm it does
+not take plays no part either if that arm is built only from literals,
+globals and elementwise builtins over them, written in the query or in a
+helper, such as `[10 20 30]`, a name holding a vector or
+`(+ [10 20 30] 1)`: the `if` is the one value whatever that vector's
+length. Without a `where:`, over two rows
+`(if (== (sum i) 99) [10 20 30] 0)` is `[0]`, as with `10` in place of the
+vector, standing alone or through a helper; beside `a: i` the `0` is on
+every row, beside `s: (sum i)` the select stays one row, and `update` puts
+the `0` on every row. Under a `where:` the output standing alone is still
+the one value, `[0]`, whatever rows the `where:` keeps, while beside a
+column it is on each row the `where:` keeps, `[0]` beside the kept `a`
+`[3]` under `(> i 1)`, and an `update` with `where:` writes it to the kept
+rows only, `[0Nl 0]` for a new column. Before, the untaken vector's length
+set the number of results (`[0 0 0]`), beside a column it was the ragged
+error and under a `where:` or in `update` the `length` error. An arm too
+large to read through, more than 256 plan nodes, such as `[10 20 30]`
+inside 128 nested `(+ 1 ...)` calls, keeps that old shape everywhere:
+`[0 0 0]` standing alone, the ragged error beside a column and the
+`length` error under a `where:` (127 nested calls give `[0]`). An arm with
+a reduction in it, such as `(+ (sum [1 2]) [1 2 3])`, is not covered by
+this rule either, and its shape depends on where it is written. Standing
+alone without a `where:` it is still `[0 0 0]`, and in `update`, with or
+without a `where:`, still the `length` error. Written in the query, beside
+a column or under a `where:` it is now the one value too, `[0 0]` beside
+`a: i`, `[0]` under `(> i 1)` and `[0]` beside the kept `a` `[3]`, where
+each was an error before; written in a helper, named, a lambda written in
+place or one of no parameter, it still raises there, the ragged error
+beside a column, with or without a `where:`, and the `length` error
+standing alone under a `where:`. An arm not taken
+that reads a column, such as `i` or `(+ i 1)`, still gives one value per
+row, and a taken vector is the answer as before
+([#3163](https://github.com/RayforceDB/rayforce/issues/3163)). Inside a nested select, a column of its own table, and
 within its outputs its own outputs, are its own, even when the outer table
 has a column of that name (its table given by name, as a parameter or a
 `let`, or as an expression of builtins): in `(count (at (select {from: u by: k x: (sum v)}) 'x))` over a table
@@ -2531,9 +2564,13 @@ aggregate's value: a vector as long as the table is read as its rows and
 one of another length is the ragged `domain` error. Under a `where:`
 keeping two of three rows, `(+ [1 2 3] (count t))` is `[5 6]`, the kept
 rows `[2 3]` plus `3`, and `(if (> (count t) 1) [1 2 3] [4 5 6])` is `[2
-3]`; `(+ [1 2] (count t))` is the ragged error. Over three rows `(if (>
-(count t) 5) [1 2] 0)` beside `a` is the ragged error too, though its
-vector arm is not taken. `(+ [1 2 3] (count v3))`, with `v3` a global of
+3]`; `(+ [1 2] (count t))` is the ragged error. A vector arm such an `if`
+does not take, built only from literals, globals and elementwise builtins
+over them, plays no part: over three rows `(if (> (count t) 5) [1 2] 0)`
+beside `a` is `[0 0 0]`, the `0` on every row, as with an atom in place of
+`[1 2]`; before, it was the ragged error. An arm over 256 plan nodes, or
+one with a reduction in it, follows the limits given earlier on this page
+([#3163](https://github.com/RayforceDB/rayforce/issues/3163)). `(+ [1 2 3] (count v3))`, with `v3` a global of
 three values, is `[4 5]`: `v3` is read as the table's rows, so its count is
 the kept rows', `2`, added to `[2 3]`. Before this rule these forms
 answered by how the aggregate was spelled: `(+ [1 2 3] (count t))` was the
