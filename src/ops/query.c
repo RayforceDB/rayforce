@@ -27462,6 +27462,12 @@ static ray_t* closure_out_eval(ray_t* e, ray_t* tbl, ray_t* ones, const uint32_t
     return v ? v : ray_error("type", "query: an output's expression answered no value");
 }
 
+/* A literal output such as n: 7 reads neither source columns nor aliases. */
+static bool query_literal_output(ray_t* expr) {
+    return expr && expr->type != -RAY_SYM && expr->type != RAY_SYM &&
+           ray_is_vector_type((int8_t)(expr->type < 0 ? -expr->type : expr->type));
+}
+
 /* Evaluate a whole-column projection (is_whole_column_projection) ONCE against
  * the full table: every column is bound as a complete vector (via
  * bind_referenced_query, exactly as the DAG path does) and the expression is
@@ -27476,7 +27482,9 @@ static ray_t* closure_out_eval(ray_t* e, ray_t* tbl, ray_t* ones, const uint32_t
 static ray_t* eval_expr_whole_column_impl(ray_t* expr, ray_t* tbl) {
     if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* bind_err_ = NULL;
-    ray_t* _aqt = bind_referenced_query(tbl, &expr, 1, &bind_err_);   /* decodes what expr reads */
+    ray_t* _aqt = g_active_query_table;
+    if (query_literal_output(expr)) g_active_query_table = tbl;
+    else _aqt = bind_referenced_query(tbl, &expr, 1, &bind_err_);   /* decodes what expr reads */
     /* Whole columns here, even when a per-row evaluation of an outer select
      * is in progress (a nested select inside one of its outputs). */
     int64_t _aqr = g_active_query_row;
@@ -36752,10 +36760,18 @@ static bool clause_has_foreign_quote(ray_t* e, ray_t* tbl, int depth) {
         if (clause_has_foreign_quote(el[i], tbl, depth + 1)) return true;
     return false;
 }
+#ifdef DEBUG
+_Thread_local int ray_query_refs_fail_for_test;
+#endif
+
 static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n) {
     int64_t nc = ray_table_ncols(tbl);
+    if (nc <= 0) return NULL;
+    ray_query_bind_t index = ray_env_query_bind_begin();
+    ray_t* err = NULL;
     ray_t* refs_hdr = NULL;
-    int64_t* refs = NULL;
+    int64_t local_refs[16 + 1];
+    int64_t* refs = local_refs;
     int n_refs = -1;                          /* collected on the first encoded slot */
     bool narrow = true;
     bool lits = false;                        /* judged with the symbol literals as data */
@@ -36783,24 +36799,47 @@ static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n
                  * column binds none, so only those that do are kept, and
                  * a where: with many distinct inline symbols is not
                  * quadratic (#2274) */
-                refs = (int64_t*)scratch_alloc(&refs_hdr, (size_t)nc * sizeof(int64_t));
-                if (!refs) return ray_error("oom", NULL);
-                n_refs = 0;
-                for (int64_t e = 0; e < n; e++)
-                    n_refs = collect_col_refs_set(exprs[e], tbl, refs, (int)nc, n_refs);
-                for (int64_t e = 0; lits && e < n; e++)
-                    n_refs = collect_sym_lit_cols(exprs[e], tbl, refs, (int)nc, n_refs);
+                /* One overflow slot distinguishes a full set from a
+                 * truncated one. Retry the bounded walk only when another
+                 * distinct column was found, doubling up to the schema. */
+                int cap = (int)(sizeof local_refs / sizeof local_refs[0]);
+                for (;;) {
+                    n_refs = 0;
+                    for (int64_t e = 0; e < n && n_refs < cap; e++)
+                        n_refs = collect_col_refs_set(exprs[e], tbl, refs, cap, n_refs);
+                    for (int64_t e = 0; lits && e < n && n_refs < cap; e++)
+                        n_refs = collect_sym_lit_cols(exprs[e], tbl, refs, cap, n_refs);
+                    if (n_refs < cap || cap >= nc) break;
+                    int64_t next = 2LL * cap - 1;
+                    if (next > nc) next = nc;
+                    if (next > INT32_MAX) { err = ray_error("oom", NULL); break; }
+                    cap = (int)next;
+                    scratch_free(refs_hdr);
+#ifdef DEBUG
+                    if (ray_query_refs_fail_for_test > 0 && --ray_query_refs_fail_for_test == 0)
+                        ray_alloc_fail_set_for_test(1, 1);
+#endif
+                    refs = (int64_t*)scratch_alloc(&refs_hdr, (size_t)cap * sizeof(int64_t));
+                    if (!refs) { err = ray_error("oom", NULL); break; }
+                }
+                if (err) break;
             }
             bool named = !narrow;
             for (int i = 0; i < n_refs && !named; i++) named = refs[i] == cn;
             if (!named) continue;
         }
         ray_t* cv = ray_table_col_idx(tbl, c);
-        if (cv && RAY_IS_ERR(cv)) { scratch_free(refs_hdr); return cv; }
-        if (cv) ray_env_set_query_local(cn, cv);
+        if (cv && RAY_IS_ERR(cv)) { err = cv; break; }
+        /* Preserve skipped names (e.g. reserved or conflicting dotted
+         * heads), but never evaluate with a missing binding after OOM. */
+        if (cv && ray_env_query_bind_column(&index, cn, cv) == RAY_ERR_OOM) {
+            err = ray_error("oom", NULL);
+            break;
+        }
     }
+    ray_env_query_bind_end(&index);
     scratch_free(refs_hdr);
-    return NULL;
+    return err;
 }
 
 /* Mount the columns exprs[0..n) read (bind_referenced_columns) AND publish
@@ -70620,6 +70659,7 @@ by_dict_done:
                 uint64_t by_rows_mask = 0;      /* ... an if with an arm of the rows (g_rowproj_by_value) */
                 /* the masks hold the first 64 outputs: one past them is not
                  * placed by value, and keeps the per-row placement it had */
+                int64_t last_alias_reader = -1;
                 int64_t first_row_i = -1;       /* the first output that keeps the rows */
                 for (int64_t i = 0; i + 1 < dict_n && !any_row_proj; i += 2) {
                     int64_t kid = dict_elems[i]->i64;
@@ -70627,6 +70667,7 @@ by_dict_done:
                         kid == take_id || kid == asc_id || kid == desc_id ||
                         kid == nearest_id) continue;
                     ray_t* e = dict_elems[i + 1];
+                    if (!query_literal_output(e)) last_alias_reader = i;
                     if (RAY_UNLIKELY(closures) && unsettled[i / 2]) {
                         /* One value or rows is known at its turn.  One value
                          * makes the select one row, as an aggregate does,
@@ -71240,7 +71281,12 @@ by_dict_done:
                      * table and stays unbound.  In an all-aggregate select
                      * the one-row value is what a later projection reads
                      * (`{m: (max ts) y: (+ m 1)}`), and nothing scatters it. */
-                    if (scalar_col || col_len == bcast_len) {
+                    /* For one-row projections the scan above saw every
+                     * output. Avoid copying a wide table just to publish
+                     * aliases to trailing literals (#3200). Keep the bound
+                     * table for sorting and row broadcasts as before. */
+                    bool publish = any_row_proj || has_sort || i < last_alias_reader;
+                    if (publish && (scalar_col || col_len == bcast_len)) {
                         ray_t* alias_col = col;
                         ray_retain(alias_col);
                         if (scalar_col) alias_col = select_fallback_broadcast(alias_col, bcast_len);
@@ -71257,7 +71303,7 @@ by_dict_done:
                             scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return bound ? bound : ray_error("oom", NULL);
                         }
                         tbl = bound;
-                    } else if (RAY_UNLIKELY(marked != NULL)) {
+                    } else if (publish && RAY_UNLIKELY(marked != NULL)) {
                         unread[n_unread++] = kid;
                     }
                     result = ray_table_add_col(result, kid, col);
