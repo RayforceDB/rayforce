@@ -362,6 +362,16 @@ ray_t*    ray_env_resolve_compiled(int64_t sym_id, uint8_t* rows);
 typedef struct { int64_t sym; uint64_t fe, ge; ray_t* val; uint8_t rows; } ray_resolve_cache_t;
 extern _Thread_local uint64_t g_frame_epoch;
 extern _Atomic uint64_t g_global_epoch;
+/* Moves when a writer may change a bound value where it lies (insert,
+ * alter and a dotted write once ray_env_target_sole says so; upsert, update
+ * and delete of a named table by their own check), which moves no epoch
+ * above: what a query kept from an `eval` that read it is stale (#3175). */
+extern _Atomic uint64_t g_inplace_epoch;
+/* Moves when a `let` binds a name, while g_let_watch is set, to a value
+ * other than the one the name held (unbound before included): what a
+ * query kept from an `eval` that may read the name is stale (#3175). */
+extern _Thread_local uint64_t g_let_epoch;
+extern _Thread_local int g_let_watch;
 /* Moves when a global that held a builtin (or a dictionary that may hold
  * one) is rebound or deleted: a compiled call site that loads the builtin
  * its name held when the body compiled (OP_LOADB) checks the name again. */

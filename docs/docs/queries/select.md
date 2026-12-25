@@ -2654,6 +2654,61 @@ symbol that names a column still sums the column, and a symbol column, a
 symbol vector, or a symbol an `if`, a lambda or a helper gives is still
 refused, as before.
 
+Inside arithmetic, an `if` or its condition, what `eval` gives an aggregate
+shows only when it runs, so its value decides. In `count`, an atom the argument
+gives when an `eval` ran while it was evaluated (in an `if`'s condition too)
+stands for every row the aggregate reads, a string is one value, and a vector
+is counted whole; in `sum`, `prod`, `var` and `dev` a collection is
+aggregated as `(prod (eval (quote (+ v 0))))` alone aggregates it, an
+all-null one under `by:` included. Code whose value is computed when read,
+`(eval (quote (sum v)))`, gives an atom too. Only an aggregate the output
+runs around the `eval` reads so, not one in the quoted code: the plain
+`(sum (eval (quote (sum v))))` over `v` 1 to 4 is still `10`, as before,
+beside any other output too. An atom an `if` gives from an arm when no `eval` ran,
+as in `(+ 1 (count (if true 7 (eval E))))`, keeps the rule above and counts as
+`1`; in `(+ 1 (count (if (eval true) 7 8)))` it is the row count. In `sum`,
+`prod`, `var` and `dev` over such an argument every atom that is no string or
+symbol stands for every row, whichever arm gave it, as a written atom does: `(+
+1 (sum (if true 7 (eval 8))))` is `1` plus `7` times the rows. With `by: w`
+over groups of 2, 1 and 1 rows `(+ 1 (count (eval 'zz)))` is `[3 2 2]`, `(+ 1
+(sum (eval 7)))` is `[15 8 8]` and `(if (> (count 'zz) 1) 1 0)` is `[1 0 0]`;
+without `by:` over 4 rows `(+ 1 (count (eval 'zz)))` is `5`. A float is summed
+as the builtin sums a column of it, so the rounding is the same. The generic
+null there raises `type`, as the direct call does. An atom a call of `rand` or
+`guid` gives in the argument follows the same rule, each group drawing its own:
+`(+ 1 (count (at (rand 1 10) 0)))` is `[3 2 2]`, and `5` without `by:`.
+
+Under `by:` an `eval` in such an output that reads no row, inside an
+aggregate or not, runs in the first group, and the next groups reuse its
+value while nothing it may depend on changes: with no such change it runs
+once a query, not once a group. It runs again, as before, in each group
+where it may read the group's rows (its code names a column, through a
+function it calls too, one kept in a dictionary or a list included, even in
+an arm it does not take), where anything else the output runs has written a
+global or a value where it lies since (`set`, or `insert`, `upsert`,
+`update`, `delete` or `alter` of a named value, in a helper, say), or where
+a `let`, of the output or of the code an `eval` runs, has bound a name to
+another value than it held since, a name that was unbound included; a `let`
+that binds the value a name already holds changes nothing. One whose own run
+so binds a name runs in each group. The value it gives there is then reused
+while nothing of these changes. A `let` that binds the name of the
+aggregate or of `eval` itself, in that group or an earlier one, makes the
+call the one written: `(sum (eval 7))` after `(let sum f)` is `(f 7)`.
+With `c` 0, `(+ (let c (+ c 1)) (sum (eval (quote (+ c 0)))))` is `[3 4 6]`, `c` being 1, 2 and 3, and the `eval` runs
+in each group. In `(+ 1 (count (let q (eval E))))` over 3 groups `E` runs
+twice, even when it never reads `q`: in the first group, where `q` is still
+unbound, and in the second, where `q` is bound for the first time; the third
+reuses that value, `q` holding the same. One in an arm no group takes
+does not run. State outside the session is not watched: an `eval` that reads a file
+a helper writes in each group reads it once. For code to run in each group,
+let it read the group's rows, `(eval (quote (do (count v) (f))))`. Over no
+group nothing is run: the column of such a `count` is typed as over the rows
+(`I64` for `(+ 1 (count (eval E)))`), and one whose type only the value would
+show, `(+ 1 (sum (eval E)))`, is an empty list. Until 2026-12 the atom counted
+as `1` there, and as one value in `sum`, and over no group the column of such
+a `count` was an empty list too
+([#3175](https://github.com/RayforceDB/rayforce/issues/3175)).
+
 #### An aggregate of a string atom
 
 `count`, `first`, `last`, `min`, `max` and `mode` of a string atom that

@@ -5386,6 +5386,30 @@ ray_t* ray_set_fn(ray_t* name_obj, ray_t* val_expr) {
     return val;  /* set returns the value */
 }
 
+/* Is `b` what `a` is, for g_let_epoch: the same object, or an atom of the
+ * same type, attributes and bits.  Anything else counts as another value. */
+static bool let_same_value(const ray_t* a, const ray_t* b) {
+    if (a == b) return true;
+    if (!a || !b || a->type != b->type || a->attrs != b->attrs) return false;
+    switch (a->type) {
+    case -RAY_I64: case -RAY_SYM: case -RAY_TIMESTAMP: case -RAY_TIMESPAN: return a->i64 == b->i64;
+    case -RAY_F64: return memcmp(&a->f64, &b->f64, sizeof a->f64) == 0;
+    case -RAY_I32: case -RAY_DATE: case -RAY_TIME: return a->i32 == b->i32;
+    case -RAY_I16: return a->i16 == b->i16;
+    case -RAY_U8: return a->u8 == b->u8;
+    case -RAY_BOOL: return (a->b8 != 0) == (b->b8 != 0);
+    default: return false;
+    }
+}
+/* A `let` (or a `times` index) is about to bind `name` to `val`: while a
+ * query keeps what an `eval` gave, g_let_epoch moves if that is another
+ * value than the name holds (#3175). */
+static inline void let_note(int64_t name, const ray_t* val) {
+    if (RAY_LIKELY(!g_let_watch)) return;
+    ray_t* was = ray_env_get(name);
+    if (!let_same_value(was && !RAY_IS_ERR(was) ? was : NULL, val)) g_let_epoch++;
+}
+
 /* (let name value) — bind in local scope. Receives unevaluated args. */
 ray_t* ray_let_fn(ray_t* name_obj, ray_t* val_expr) {
     if (name_obj->type != -RAY_SYM)
@@ -5397,6 +5421,7 @@ ray_t* ray_let_fn(ray_t* name_obj, ray_t* val_expr) {
     if (ray_is_lazy(val))
         val = ray_lazy_materialize(val);
     if (RAY_IS_ERR(val)) return val;
+    let_note(name_obj->i64, val);
     ray_err_t err = ray_env_let_local_rows(name_obj->i64, val, rows);
     if (err != RAY_OK) {
         ray_release(val);
@@ -6039,6 +6064,7 @@ ray_t* ray_times_fn(ray_t** args, int64_t n) {
         if (name >= 0) {
             ray_t* idx = make_i64(r);
             if (RAY_IS_ERR(idx)) return idx;
+            let_note(name, idx);
             ray_err_t e = ray_env_let_local_rows(name, idx, 0);
             ray_release(idx);
             if (e == RAY_ERR_ACCESS) return ray_error("access", "restricted");

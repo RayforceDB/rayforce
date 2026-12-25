@@ -194,6 +194,9 @@ static void env_use_inline(void) {
  * ray_env_resolve_compiled caches its answers under the pair. */
 _Thread_local uint64_t g_frame_epoch = 1;
 _Atomic uint64_t g_global_epoch = 1;
+_Atomic uint64_t g_inplace_epoch = 1;
+_Thread_local uint64_t g_let_epoch = 1;
+_Thread_local int g_let_watch;
 _Thread_local ray_resolve_cache_t g_resolve_cache[1 << RAY_RESOLVE_CACHE_BITS];
 static inline void env_frames_moved(void) { g_frame_epoch++; }
 static inline void env_globals_moved(void) { atomic_fetch_add_explicit(&g_global_epoch, 1, memory_order_relaxed); }
@@ -2535,8 +2538,12 @@ bool ray_env_target_sole(const ray_env_target_t* target, ray_t* value,
                           uint32_t refs) {
     ray_t* root = target_root(target);
     uint32_t mirror = target_mirror(target, root) >= 0 ? 1 : 0;
-    if (!target->dotted)
-        return root == value && target_writable(value, 1 + mirror + refs);
+    if (!target->dotted) {
+        bool sole = root == value && target_writable(value, 1 + mirror + refs);
+        /* the caller may now write the value where it lies */
+        if (sole) atomic_fetch_add_explicit(&g_inplace_epoch, 1, memory_order_relaxed);
+        return sole;
+    }
     const int64_t* segs;
     int n = ray_sym_segs(target->name, &segs);
     ray_t* v = root;
@@ -2547,7 +2554,9 @@ bool ray_env_target_sole(const ray_env_target_t* target, ray_t* value,
         if (!vals || vals->type != RAY_LIST || !target_writable(vals, 1)) return false;
         v = ray_dict_probe_sym_borrowed(v, segs[i]);
     }
-    return v == value && target_writable(value, 1 + refs);
+    bool sole = v == value && target_writable(value, 1 + refs);
+    if (sole) atomic_fetch_add_explicit(&g_inplace_epoch, 1, memory_order_relaxed);
+    return sole;
 }
 
 /* The error a scope push that fails answers: the scopes are full, memory
