@@ -12190,6 +12190,95 @@ static test_result_t test_query_time_result_refused(void) {
     PASS();
 }
 
+/* No checkpoint between begin and end (#3070).  A pending client cancel
+ * keeps a cancel error, but does not excuse a late value. */
+static test_result_t test_query_time_final_check(void) {
+    ray_query_time_set_limit(1);
+    static const struct {
+        bool cancel;
+        const char* error;
+        const char* expected;
+    } cases[] = {
+        { false, NULL,     "limit" },
+        { false, "domain", "limit" },
+        { true,  NULL,     "limit" },
+        { true,  "cancel", "cancel" },
+        { true,  "domain", "limit" },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ray_cancel_save_t cs;
+        ray_query_time_save_t s;
+        ray_cancel_request_begin(&cs);
+        ray_query_time_begin(&s, true);
+        qt_spin_ms(3);
+        if (cases[i].cancel) ray_cancel_request();
+        ray_t* result = cases[i].error ? ray_error(cases[i].error, NULL) : ray_i64(7);
+        ray_t* r = ray_query_time_end(&s, result);
+        ray_cancel_request_end(&cs);
+        TEST_ASSERT_FMT(RAY_IS_ERR(r) && strcmp(ray_err_code(r), cases[i].expected) == 0,
+                        "wrong final result in case %zu", i);
+        ray_error_free(r);
+    }
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
+/* A process interrupt belongs to a waiting sync send, even if the server
+ * independently returns an error named cancel. */
+static test_result_t test_query_time_final_waiter(void) {
+    ray_query_time_set_limit(1);
+    const char* errors[] = { "domain", "cancel" };
+    for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+        ray_cancel_save_t cs;
+        ray_query_time_save_t s;
+        ray_cancel_waiter(1);
+        ray_cancel_request_begin(&cs);
+        ray_query_time_begin(&s, true);
+        qt_spin_ms(3);
+        ray_request_interrupt();
+        ray_t* r = ray_query_time_end(&s, ray_error(errors[i], NULL));
+        ray_cancel_request_end(&cs);
+        bool pending = ray_take_interrupt();
+        ray_cancel_waiter(-1);
+        TEST_ASSERT_TRUE(pending);
+        TEST_ASSERT_FMT(RAY_IS_ERR(r) && strcmp(ray_err_code(r), "limit") == 0,
+                        "waiter masked deadline in case %zu", i);
+        ray_error_free(r);
+    }
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
+/* End both requests without polling.  Only the late one loses its value,
+ * even when a journaled inner request temporarily disarms the deadline. */
+static test_result_t test_query_time_final_nested(void) {
+    static const struct {
+        int64_t outer_ms, inner_ms;
+        bool exempt;
+    } cases[] = { { 60000, 1, false }, { 1, 60000, false }, { 1, 1, true } };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ray_query_time_save_t outer, inner;
+        ray_query_time_set_limit(cases[i].outer_ms);
+        ray_query_time_begin(&outer, true);
+        ray_query_time_set_limit(cases[i].inner_ms);
+        ray_query_time_begin(&inner, !cases[i].exempt);
+        qt_spin_ms(3);
+        ray_t* inner_result = ray_query_time_end(&inner, ray_i64(7));
+        ray_t* outer_result = ray_query_time_end(&outer, ray_i64(9));
+        bool late_inner = cases[i].outer_ms != 1;
+        ray_t* late = late_inner ? inner_result : outer_result;
+        ray_t* ok = late_inner ? outer_result : inner_result;
+        TEST_ASSERT_FMT(late && RAY_IS_ERR(late) && strcmp(ray_err_code(late), "limit") == 0,
+                        "missed deadline in case %zu", i);
+        ray_error_free(late);
+        TEST_ASSERT_FMT(ok && !RAY_IS_ERR(ok) && ok->i64 == (late_inner ? 9 : 7),
+                        "lost value in case %zu", i);
+        ray_release(ok);
+    }
+    ray_query_time_set_limit(0);
+    PASS();
+}
+
 /* A journaled request (limited false) gets no budget with a limit set. */
 static test_result_t test_query_time_unlimited_request(void) {
     ray_query_time_set_limit(1);
@@ -20766,6 +20855,9 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/query_time_disabled", test_query_time_disabled, lang_setup, qt_teardown },
     { "lang/eval/query_time_expiry", test_query_time_expiry, lang_setup, qt_teardown },
     { "lang/eval/query_time_result_refused", test_query_time_result_refused, lang_setup, qt_teardown },
+    { "lang/eval/query_time_final_check", test_query_time_final_check, lang_setup, qt_teardown },
+    { "lang/eval/query_time_final_waiter", test_query_time_final_waiter, lang_setup, qt_teardown },
+    { "lang/eval/query_time_final_nested", test_query_time_final_nested, lang_setup, qt_teardown },
     { "lang/eval/query_time_unlimited_request", test_query_time_unlimited_request, lang_setup, qt_teardown },
     { "lang/eval/query_time_nested", test_query_time_nested, lang_setup, qt_teardown },
     { "lang/eval/query_time_with_cancels", test_query_time_with_cancels, lang_setup, qt_teardown },
