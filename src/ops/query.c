@@ -34948,10 +34948,55 @@ static bool expr_is_free_fn_literal(ray_t* e, ray_t* tbl) {
            !expr_refs_row_column(e, tbl) && !expr_helper_arg_reads_column(e, tbl, 0);
 }
 
+/* Resolve aliases of the builtin too. A builtin in head position wins
+ * over a column or earlier output of its name, a user alias does not. */
+static uint16_t keyless_unary_agg(ray_graph_t* g, ray_t* prior, ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return 0;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(g->table, h->i64) ||
+        ((sel_alias_lookup(g, h->i64) || (prior && tbl_has_col(prior, h->i64))) &&
+         !ray_env_global_builtin(h->i64))) return 0;
+    return resolve_agg_opcode(h->i64);
+}
+
+/* Both reducers of a temporal first give its numeric value. Keep first
+ * on the query's normal route for selection and null skipping, then cast
+ * the single cell. Repeating it over the rows costs a vector and can
+ * round a large timestamp twice (#3196). */
+static ray_t* keyless_temporal_first(ray_graph_t* g, ray_t* prior, ray_t* e) {
+    if (!e || e->type != RAY_LIST || e->len != 2) return NULL;
+    ray_t* arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    if (!arg || arg->type != RAY_LIST) return NULL;
+    uint16_t op = keyless_unary_agg(g, prior, e);
+    if ((op != OP_AVG && op != OP_MEDIAN) || keyless_unary_agg(g, prior, arg) != OP_FIRST) return NULL;
+    ray_t* col = ((ray_t**)ray_data(arg))[1];   /* not-a-table */
+    if (!col || col->type != -RAY_SYM || (col->attrs & ATTR_QUOTED) ||
+        ray_env_has_lexical_local(col->i64) || sel_alias_lookup(g, col->i64) ||
+        (prior && tbl_has_col(prior, col->i64))) return NULL;
+    int8_t t = tbl_col_base_type(g->table, col->i64);
+    return t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP ? arg : NULL;
+}
+
+static ray_t* temporal_first_f64(ray_t* value) {
+    ray_t* type = ray_sym(ray_sym_intern("F64", 3));
+    if (!type || RAY_IS_ERR(type)) return type ? type : ray_error("oom", NULL);
+    ray_t* r = ray_cast_fn(type, value);
+    ray_release(type);
+    return r ? r : ray_error("oom", NULL);
+}
+
+static ray_t* eval_temporal_first(ray_t* first_arg, ray_t* tbl) {
+    ray_t* v = eval_whole_edge_skip(first_arg, tbl);
+    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+    ray_t* r = temporal_first_f64(v);
+    ray_release(v);
+    return r;
+}
+
 /* `tbl` holds the rows where: keeps; `src_tbl` and `sel`, when where: ran
  * over a flat table, the rows before it and the selection that keeps them
  * (NULL otherwise). */
-static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
+static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_t dict_n,
                                       ray_t* tbl, ray_t* src_tbl, ray_t* sel,
                                       int64_t from_id, int64_t where_id,
                                       int64_t by_id, int64_t take_id,
@@ -34987,6 +35032,13 @@ static ray_t* eval_scalar_agg_outputs(ray_t** dict_elems, int64_t dict_n,
                 ray_release(result);
                 return agg_value ? agg_value : ray_error("domain", "select: scalar aggregate evaluation failed");
             }
+            goto emit;
+        }
+
+        ray_t* first_arg = keyless_temporal_first(g, NULL, val_expr);
+        if (first_arg) {
+            agg_value = eval_temporal_first(first_arg, tbl);
+            if (RAY_IS_ERR(agg_value)) { ray_release(result); return agg_value; }
             goto emit;
         }
 
@@ -66285,6 +66337,7 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
      * name and were left unbuilt (select_output_droppable): the rename
      * below skips them */
     bool proj_pruned = false;
+    uint16_t* first_f64 = NULL;   /* keyless group slots to cast after reduction */
     uint64_t proj_dropped[4] = { 0 };   /* by output ordinal, the first 256: left unbuilt */
     for (int64_t i = 0; i + 1 < dict_n; i += 2) {
         int64_t kid = dict_elems[i]->i64;
@@ -71220,6 +71273,16 @@ by_dict_done:
                         }
                     }
                 }
+                /* Keep the one-row GROUP and its sort validation. Its own
+                 * op array leaves the outer collector free for cast flags. */
+                ray_t* first_arg = (op == OP_AVG || op == OP_MEDIAN)
+                    ? keyless_temporal_first(g, NULL, val_expr) : NULL;
+                agg_ops[s_n_aggs] = first_arg != NULL;
+                if (first_arg) {
+                    first_f64 = agg_ops;
+                    op = OP_FIRST;
+                    agg_elems = (ray_t**)ray_data(first_arg);
+                }
                 s_agg_ops[s_n_aggs] = op;
                 s_agg_ins[s_n_aggs] = compile_agg_arg_dag(g, agg_elems[1]);
                 s_agg_ins2[s_n_aggs] = NULL;
@@ -71349,7 +71412,7 @@ by_dict_done:
                     }
                     release_eval_tbl = 1;
                 }
-                ray_t* result = eval_scalar_agg_outputs(dict_elems, dict_n, eval_tbl,
+                ray_t* result = eval_scalar_agg_outputs(g, dict_elems, dict_n, eval_tbl,
                                                         g->selection && !table_has_parted_columns(tbl) ? tbl : NULL,
                                                         g->selection,
                                                         from_id, where_id, by_id,
@@ -71462,8 +71525,11 @@ by_dict_done:
                     use_eval_fallback = 1;
                     break;
                 }
+                ray_t* first_arg = has_agg && !is_text_proj
+                    ? keyless_temporal_first(g, NULL, dict_elems[i + 1]) : NULL;
                 ray_op_t* cop = is_text_proj ? ray_scan_sym(g, kid)   /* evaluated per symbol above */
-                                             : compile_expr_dag(g, dict_elems[i + 1]);
+                                             : compile_expr_dag(g, first_arg ? first_arg : dict_elems[i + 1]);
+                if (first_arg && cop) cop = ray_cast(g, cop, RAY_F64);
                 /* A sort key that names an output, not a source column, is
                  * sorted by the evaluator alone: a lowered temporal +/-
                  * integer (#1302) keeps the evaluator, as before it lowered. */
@@ -72138,7 +72204,10 @@ by_dict_done:
                                  * column `(til m)` saw `[6]`, not 6 (#698). */
                                 int at_row0 = one_value && !whole_verb &&
                                               (dict_alias || !ray_is_atom(expr)) && !expr_agg;
+                                ray_t* first_arg = one_value && expr_agg && !whole_verb
+                                    ? keyless_temporal_first(g, result, expr) : NULL;
                                 col = helper_if ? eval_helper_if(expr, eval_tbl, NULL, &empty_one, empty_lone)
+                                    : first_arg ? eval_temporal_first(first_arg, eval_tbl)
                                     : at_row0 ? eval_expr_per_row_impl(expr, eval_tbl, 1)
                                     : (one_value && !whole_verb && expr_agg) || helper_agg
                                     ? (RAY_UNLIKELY(one_value && expr_agg) && (col = agg_call_if_one_whole(expr, eval_tbl, nrows))
@@ -72865,6 +72934,16 @@ by_dict_done:
                     int64_t ord = n_outs++;
                     if (proj_pruned && ord < 256 &&
                         (proj_dropped[ord >> 6] >> (ord & 63) & 1)) continue;   /* not emitted */
+                    if (first_f64 && j < ncols && first_f64[j]) {
+                        ray_t* v = temporal_first_f64(ray_table_slot_idx(result, j));
+                        if (RAY_IS_ERR(v) || ray_table_set_col_idx(result, j, v) != RAY_OK) {
+                            ray_release(result);
+                            if (!RAY_IS_ERR(v)) { ray_release(v); v = ray_error("oom", NULL); }
+                            result = v;
+                            break;
+                        }
+                        ray_release(v);
+                    }
                     if (n_key_cols + j < ncols)
                         query_rename_col(&result, n_key_cols + j, kid);
                     j++;
