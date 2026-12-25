@@ -37897,6 +37897,59 @@ static bool eval_group_keep_ok(ray_t* e, ray_t* tbl) {
     return eval_group_keep_ok_at(e, tbl, RN_CALLS);
 }
 
+/* A parameter is safe as data, never as a callee, even when its name
+ * also names a global builtin. Decline higher-order calls for the same
+ * reason, and quotes because collect_col_refs_set skips their contents. */
+static int group_literal_refs(ray_t* e, ray_t* tbl, ray_t* params,
+                              int64_t* out, int max, int n) {
+    if (!e || (e->attrs & ATTR_QUOTED)) return -1;
+    if (e->type == -RAY_SYM) {
+        if (whole_verb_is_param(params, e->i64)) return n;
+        /* Lexical values shadow columns, globals do not. A captured
+         * callable can read columns that the literal does not name. */
+        ray_t* lex = ray_env_get_lexical_local(e->i64);
+        if (lex) return val_holds_no_callable(lex) ? n : -1;
+    }
+    if (e->type != RAY_LIST) {
+        if (!expr_reads_named_columns_only_at(e, tbl, RN_CALLS)) return -1;
+        return collect_col_refs_set(e, tbl, out, max, n);
+    }
+    if (!e->len || form_shared(e)) return -1;
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* h = el[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
+        whole_verb_is_param(params, h->i64) || query_head_col_hides(tbl, h->i64)) return -1;
+    /* The collector skips (quote x) by name even if quote was rebound. */
+    if (e->len == 2 && h->i64 == ray_sym_intern("quote", 5)) return -1;
+    ray_t* fn = lit_named_builtin(h);
+    if (!fn || lit_call_declines(fn) || lit_call_hof_args(fn) ||
+        (const void*)(uintptr_t)fn->i64 == (const void*)ray_quote_fn) return -1;
+    for (int64_t i = 1; i < e->len && n >= 0; i++)
+        n = group_literal_refs(el[i], tbl, params, out, max, n);
+    return n;
+}
+
+/* Only an immediate literal call introduces a scope here. Collect its
+ * arguments in the enclosing scope and skip formals only in the body.
+ * Return -1 for unknown reads, so the caller keeps the whole table. */
+static int group_output_refs(ray_t* e, ray_t* tbl, int64_t* out, int max, int n) {
+    ray_t *params, *body;
+    if (!e || e->type != RAY_LIST || !e->len || (e->attrs & ATTR_QUOTED) ||
+        !in_lambda_parts(((ray_t**)ray_data(e))[0], &params, &body)) {
+        if (!eval_group_keep_ok(e, tbl)) return -1;
+        return collect_col_refs_set(e, tbl, out, max, n);
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* h = ((ray_t**)ray_data(el[0]))[0];
+    if (h->i64 != in_lambda_fn_name() || !lit_named_builtin(h) || query_head_col_hides(tbl, h->i64) ||
+        ray_len(params) != e->len - 1) return -1;
+    for (int64_t i = 1; i < e->len; i++) {
+        n = group_literal_refs(el[i], tbl, NULL, out, max, n);
+        if (n < 0) return -1;
+    }
+    return group_literal_refs(body, tbl, params, out, max, n);
+}
+
 /* Filter-compaction keep-set for a grouped select whose where: runs as its
  * own filter before the group (#769): every eval-level group but the one
  * filt_compact_keep serves, and the DAG group's materialize path (a
@@ -37906,7 +37959,7 @@ static bool eval_group_keep_ok(ray_t* e, ray_t* tbl) {
  * keys and the outputs — so the filter need only gather the columns those
  * expressions name: the by-keys and the column refs of every output
  * expression (collect_col_refs_set).  An output whose reads cannot be
- * named (a lambda, a local, a quoted name, eval —
+ * named (a named helper, a local, a quoted name, eval —
  * expr_reads_named_columns_only) keeps every column.
  *
  * The implicit-all group (no outputs) emits the first of every column, so
@@ -37956,8 +38009,8 @@ static int eval_group_keep(ray_t* dict, ray_t* by_expr, ray_t* tbl, int64_t n_ou
         int64_t kid = pv[i]->i64;
         if (kid == from_id || kid == where_id || kid == by_id ||
             kid == take_id || kid == asc_id || kid == desc_id) continue;
-        if (!eval_group_keep_ok(pv[i + 1], tbl)) { DICT_VIEW_CLOSE(pv); return 0; }
-        n = collect_col_refs_set(pv[i + 1], tbl, out, max, n);
+        n = group_output_refs(pv[i + 1], tbl, out, max, n);
+        if (n < 0) { DICT_VIEW_CLOSE(pv); return 0; }
     }
     DICT_VIEW_CLOSE(pv);  /* pv dead past the clause scan */
     for (int j = 0; hint && j < vm->proj_keep_n && n < max; j++) {
@@ -48129,6 +48182,23 @@ static int64_t key_unknown_name(ray_t* e, ray_t* tbl) {
 static bool parted_clauses_plain(ray_t* dict, ray_t* tbl);
 static bool query_may_run(ray_t* e, ray_t* tbl, int depth);
 
+static ray_t* parted_flatten_refs(ray_t* tbl, const int64_t* refs, int nref) {
+    int64_t nc = ray_table_ncols(tbl);
+    ray_t* out = ray_table_new(nref);
+    for (int64_t c = 0; c < nc && out && !RAY_IS_ERR(out); c++) {
+        int64_t cn = ray_table_col_name(tbl, c);
+        bool want = false;
+        for (int r = 0; r < nref; r++) want |= refs[r] == cn;
+        if (!want) continue;
+        ray_t* v = ray_table_col_idx(tbl, c);
+        if (v && !RAY_IS_ERR(v)) v = query_materialize_parted_col(v, tbl);
+        if (!v || RAY_IS_ERR(v)) { ray_release(out); return v ? v : ray_error("oom", NULL); }
+        out = ray_table_add_col(out, cn, v);
+        ray_release(v);
+    }
+    return out ? out : ray_error("oom", NULL);
+}
+
 /* Every entry is a distinct column of the working table, including
  * any group aliases already evaluated into it. */
 static int parted_read_refs(ray_t* dict, ray_t* tbl, ray_t* also, int64_t* refs, int cap) {
@@ -48195,24 +48265,9 @@ static ray_t* parted_flatten_read_cols(ray_t* dict, ray_t* tbl, bool keep_unread
         if (!refs) return ray_error("oom", NULL);
         nref = parted_read_refs(dict, tbl, also, refs, (int)nc);
     }
-    ray_t* out = ray_table_new(nref);
-    for (int64_t c = 0; c < nc && out && !RAY_IS_ERR(out); c++) {
-        int64_t cn = ray_table_col_name(tbl, c);
-        bool want = false;
-        for (int r = 0; r < nref; r++) want |= refs[r] == cn;
-        if (!want) continue;
-        ray_t* v = ray_table_col_idx(tbl, c);
-        if (v && !RAY_IS_ERR(v)) v = query_materialize_parted_col(v, tbl);
-        if (!v || RAY_IS_ERR(v)) {
-            ray_release(out);
-            out = v;
-            break;
-        }
-        out = ray_table_add_col(out, cn, v);
-        ray_release(v);
-    }
+    ray_t* out = parted_flatten_refs(tbl, refs, nref);
     scratch_free(refs_hdr);
-    return out ? out : ray_error("oom", NULL);
+    return out;
 }
 
 /* ---- Free vectors read by aggregates (#1462, #1471) ----
@@ -68219,6 +68274,7 @@ by_dict_done:
                 ray_vm_t* fvm = __VM;
                 ray_t*   filt_hdr = NULL;
                 int64_t* filt_buf = NULL;
+                int fk_n = 0;
                 const int64_t* sv_fk = fvm ? fvm->filt_keep   : NULL;
                 int            sv_fn = fvm ? fvm->filt_keep_n : 0;
                 int32_t        sv_fd = fvm ? fvm->filt_depth  : 0;
@@ -68229,9 +68285,9 @@ by_dict_done:
                     if (by_key_carried) filt_cap++;
                     filt_buf = (int64_t*)scratch_alloc(&filt_hdr, (size_t)filt_cap * sizeof(int64_t));
                     if (filt_buf) {
-                        int fk_n = filt_compact_keep(dict, by_expr, tbl,
-                                                     from_id, where_id, by_id,
-                                                     filt_buf, (int)filt_cap);
+                        fk_n = filt_compact_keep(dict, by_expr, tbl,
+                                                 from_id, where_id, by_id,
+                                                 filt_buf, (int)filt_cap);
                         /* every other eval-level group: the columns its by:
                          * and outputs name (#769) */
                         if (fk_n == 0)
@@ -68254,7 +68310,13 @@ by_dict_done:
                 ray_t* fres = ray_execute(g, root);
                 if (fvm) { fvm->filt_keep = sv_fk; fvm->filt_keep_n = sv_fn;
                            fvm->filt_depth = sv_fd; }
-                scratch_free(filt_hdr);   /* filt_buf dead past the restore */
+                /* An all-pass filter returns the parted input unchanged.
+                 * Flatten the very same columns a selective filter gathers. */
+                if (fres == tbl && n_out > 0 && fk_n > 0 && table_has_parted_columns(tbl)) {
+                    ray_release(fres);
+                    fres = parted_flatten_refs(tbl, filt_buf, fk_n);
+                }
+                scratch_free(filt_hdr);
                 ray_graph_free(g); g = NULL;
                 if (!fres || RAY_IS_ERR(fres)) { ray_release(tbl); scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return fres ? fres : ray_error("domain", "select: `where:` filter produced no result"); }
                 if (ray_is_lazy(fres)) fres = ray_lazy_materialize(fres);
