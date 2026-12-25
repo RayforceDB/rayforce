@@ -9385,6 +9385,16 @@ static inline bool query_head_bound(int64_t id) {
     for (int i = 0; i < g_do_bound_n; i++) if (g_do_bound[i] == id) return true;
     return false;
 }
+/* Private to a planned count call (RAY_LIST). Hoisting a helper or
+ * folding a column-free argument can expose a literal that still stands
+ * for each row. Keep the mark on the fresh call, never on a shared value. */
+#define QUERY_COUNT_ROWS 0x02
+
+static const void* walk_head_form(ray_t* h);
+static ray_t* query_lead_arg(ray_t* expr, ray_t* tbl, query_inline_binding_t* bindings, int nb,
+                             int depth, int* budget, bool named_body, query_inline_scope_t* scope,
+                             bool* helper_value);
+
 /* Source schema and evaluation schema differ after aliases/group outputs.
  * Free names use the former; actual arguments keep their calling scope. */
 static ray_t* query_inline_walk(ray_t* expr, ray_t* tbl,
@@ -9409,7 +9419,7 @@ static inline __attribute__((always_inline))
 ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                        query_inline_binding_t* bindings, int nb,
                        int depth, int* budget, bool named_body, query_inline_scope_t* scope,
-                       const bool lead_walk) {
+                       const bool lead_walk, bool* helper_value) {
     if (!expr || depth > 24 || --*budget < 0) return NULL;
     if ((depth & 3) == 3 && walk_short()) return NULL;
     /* A literal symbol in a named helper's body is the symbol, as in
@@ -9592,6 +9602,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         g_plan_oom = true;
         return NULL;
     }
+    bool from_helper = false;
     ray_t** dst = ray_data(out);
     out->len = 0;
     for (int64_t i = 0; i < expr->len; i++) {
@@ -9604,11 +9615,26 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
          * query text and keeps the query's column rule (#2155) */
         else if (named && g_inline_arg_syms && es[i] && es[i]->type == -RAY_SYM && (es[i]->attrs & ATTR_QUOTED))
             dst[i] = query_quote_value(es[i]);
-        else dst[i] = (lead_walk ? query_lead_walk : query_inline_walk)(es[i], tbl, bindings, nb, depth + 1, budget, named_body, scope);
+        else if (lead_walk) {
+            bool arg_helper = false;
+            dst[i] = query_lead_arg(es[i], tbl, bindings, nb, depth + 1, budget, named_body, scope, &arg_helper);
+            /* Builtins use their arguments' values. Only the last form of
+             * do supplies its value. Leave if and other special forms to
+             * their own rules, even if a branch calls a helper. */
+            if (arg_helper) {
+                const void* form = walk_head_form(es[0]);
+                if (!form || (form == (const void*)ray_do_fn && i == expr->len - 1))
+                    from_helper = true;
+            }
+        } else dst[i] = query_inline_walk(es[i], tbl, bindings, nb, depth + 1, budget, named_body, scope);
         if (!dst[i]) { ray_release(out); return NULL; }
         out->len++;
     }
     out->attrs = expr->attrs;
+    if (helper_value) *helper_value = from_helper;
+    if (from_helper && expr->len == 2 && es[0]->type == -RAY_SYM &&
+        !(es[0]->attrs & ATTR_QUOTED) && resolve_agg_opcode(es[0]->i64) == OP_COUNT)
+        out->attrs |= QUERY_COUNT_ROWS;
     if (!params || params->type != RAY_SYM || params->len != expr->len - 1 ||
         params->len > 64 ||
         expr_contains_call_id2(body, lf[LF_LET], fn_id)) return out;
@@ -9879,6 +9905,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         ray_release(out);
         query_watch(es[0], -1, 0);
         g_inline_wrote_leads = true;
+        if (helper_value) *helper_value = true;
         g_inline_lead_calls++;
         if (lead_fx && g_inline_lead_fx == 2) {
             g_inline_lead_fx_calls++;
@@ -9899,19 +9926,26 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
     }
     ray_release(out);
     query_watch(es[0], -1, 0);
+    if (helper_value) *helper_value = true;
     return expanded;
 }
 
 static ray_t* query_inline_walk(ray_t* expr, ray_t* tbl,
                                query_inline_binding_t* bindings, int nb,
                                int depth, int* budget, bool named_body, query_inline_scope_t* scope) {
-    return query_walk_impl(expr, tbl, bindings, nb, depth, budget, named_body, scope, false);
+    return query_walk_impl(expr, tbl, bindings, nb, depth, budget, named_body, scope, false, NULL);
+}
+
+static ray_t* query_lead_arg(ray_t* expr, ray_t* tbl, query_inline_binding_t* bindings, int nb,
+                             int depth, int* budget, bool named_body, query_inline_scope_t* scope,
+                             bool* helper_value) {
+    return query_walk_impl(expr, tbl, bindings, nb, depth, budget, named_body, scope, true, helper_value);
 }
 
 static ray_t* query_lead_walk(ray_t* expr, ray_t* tbl,
                              query_inline_binding_t* bindings, int nb,
                              int depth, int* budget, bool named_body, query_inline_scope_t* scope) {
-    return query_walk_impl(expr, tbl, bindings, nb, depth, budget, named_body, scope, true);
+    return query_lead_arg(expr, tbl, bindings, nb, depth, budget, named_body, scope, NULL);
 }
 
 static bool query_expr_has_helper_form(ray_t* expr);
@@ -10743,7 +10777,6 @@ static int64_t split_hidden_id(ray_t* tbl, int kind, int64_t k) {
     return split_hidden_id_step(tbl, kind, k, 64);
 }
 
-static const void* walk_head_form(ray_t* h);
 static ray_t* query_spec_eval(ray_t* arg);
 
 /* Does the call headed `h` run user code: a name holding a lambda, or a
@@ -50972,8 +51005,9 @@ static ray_t* query_spec_eval(ray_t* arg) {
 /* The count builtin's answer for `arg`, a pure expression that reads no
  * column, when that answer is of an atom (query_spec_eval); -1 when the
  * value is no atom.  A string atom is its characters, as the direct call
- * counts them: *text is set, and the answer is its length. */
-static int64_t count_atom_value(ray_t* arg, bool* text) {
+ * counts them: *text is set, and the answer is its length. When requested,
+ * return the owned non-string atom in *atom. */
+static int64_t count_atom_value(ray_t* arg, bool* text, ray_t** atom) {
     /* a literal range is no atom, known without making it (#3143) */
     int64_t n;
     if (range_lit_arg(arg, NULL, &n)) { *text = false; return -1; }
@@ -50982,7 +51016,8 @@ static int64_t count_atom_value(ray_t* arg, bool* text) {
     *text = v->type == -RAY_STR;
     int64_t r = *text ? (int64_t)ray_str_len(v)
               : v->type < 0 && !(v->type <= -RAY_LAMBDA && v->type >= -RAY_VARY) ? 1 : -1;
-    ray_release(v);
+    if (atom && r == 1 && !*text) *atom = v;
+    else ray_release(v);
     return r;
 }
 
@@ -51491,10 +51526,27 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int64_t before,
               walk_head_form(((ray_t**)ray_data(a))[0]) == (const void*)ray_quote_fn) &&
             !(a->type > 0) && count_arg_pure(a, 0) && expr_reads_no_column(a, tbl) &&
             !expr_names_output(a, outs, 0)) {
+            bool marked = e->attrs & QUERY_COUNT_ROWS;
             bool text = false;
-            bool local_head = ray_env_has_lexical_local(id);
-            int64_t c = local_head && !expr_may_give_str(a, 0) ? -1 : count_atom_value(a, &text);
-            if (local_head && !text) c = -1;
+            bool fold = marked && a->type == RAY_LIST;
+            bool text_only = !fold && (marked || ray_env_has_lexical_local(id));
+            ray_t* atom = NULL;
+            int64_t c = text_only && !expr_may_give_str(a, 0) ? -1
+                      : count_atom_value(a, &text, fold ? &atom : NULL);
+            /* Keep a hoisted helper's computed atom as a row value.
+             * This also keeps (first V) of a constant out of the group
+             * plan, where it would be a nested aggregate (#3178). */
+            if (atom) {
+                ray_t* q = query_quote_value(atom);
+                ray_release(atom);
+                ray_t* out = q ? builtin_call1(h, q) : NULL;
+                if (q) ray_release(q);
+                if (!out) return ray_error("oom", NULL);
+                out->attrs = e->attrs;
+                (*n)++;
+                return out;
+            }
+            if (text_only && !text) c = -1;
             /* a string atom: its length, one value whatever the rows */
             if (c >= 0 && text) {
                 ray_t* ci = ray_i64(c);
@@ -60208,6 +60260,12 @@ static ray_t* select_plan_column_free_aggs(ray_t* dict, ray_t* tbl) {
             if (pg) ray_graph_free(pg);
         }
         if (!take) { ray_release(src); continue; }
+        /* count_atom_walk already handled written and pure constants.
+         * A computed atom stands for each row even after this fold hides
+         * its source. A one-value if keeps its selected arm's literal
+         * semantics (#2555, #2572), unless it came from a marked helper. */
+        bool count_rows = resolve_agg_opcode(el[0]->i64) == OP_COUNT &&
+                          ((v->attrs & QUERY_COUNT_ROWS) || !ifc_is_if(src));
         ray_t* val = eval_expr_whole_column_impl(src, tbl);
         /* a concat of operands that read no row is the direct call's one
          * value: its text is aggregated whole, as without by:, not spread
@@ -60225,6 +60283,7 @@ static ray_t* select_plan_column_free_aggs(ray_t* dict, ray_t* tbl) {
             out = lit && !RAY_IS_ERR(lit) ? ray_list_new(2) : lit;
             if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, el[0]);
             if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, lit);
+            if (count_rows && out && !RAY_IS_ERR(out)) out->attrs |= QUERY_COUNT_ROWS;
             if (lit && !RAY_IS_ERR(lit)) ray_release(lit);
         } else {
             ray_t* agg = ray_sig_note(ray_fn_name(fn_obj), ((ray_unary_fn)(uintptr_t)fn_obj->i64)(val));
