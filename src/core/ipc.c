@@ -570,42 +570,58 @@ static int conn_wait_readable(ray_selector_t* sel, int wait_ms)
 #endif
 }
 
-/* Write all of `buf` to the connection, wherever its bytes go, giving up
- * at the deadline (ETIMEDOUT) as ray_sock_send_until does.  On a
- * transport, a full ring waits for the peer to read; the socket is
- * watched meanwhile so a peer that died with the ring full is noticed. */
+#ifdef RAY_IPC_XPORT
+/* The transport side of ray_send_until (core/sock.h): a full ring waits for
+ * the peer to read, the socket watched meanwhile so a peer that died with
+ * the ring full is noticed. */
+static int64_t xport_io_write(void* ctx, const uint8_t* buf, size_t len)
+{
+    ray_selector_t* sel = (ray_selector_t*)ctx;
+    int64_t n = sel->xport->ops->write(sel->xport, buf, (int64_t)len, false);
+    if (n < 0) errno = EPIPE;
+    return n;
+}
+
+static int xport_io_wait(void* ctx, int wait_ms)
+{
+    ray_selector_t* sel = (ray_selector_t*)ctx;
+    ray_xport_t* x = sel->xport;
+    /* A transport may not ring for returned room: look again soon. */
+    if (wait_ms < 0 || wait_ms > 100) wait_ms = 100;
+    /* Room is all that is waited for: inbound bytes nobody is reading
+     * right now must not keep the writer awake.  A socket still read
+     * (rx_on_sock) may hold the peer's frames: only its hangup counts. */
+    if (x->ops->prepare_sleep(x, false, true)) {
+        short sev = sel->rx_on_sock ? POLLRDHUP : POLLIN;
+        struct pollfd p[2] = { { x->event_fd, POLLIN, 0 }, { (int)sel->fd, sev, 0 } };
+        poll(p, 2, wait_ms);
+        x->ops->woke(x);
+        if (p[1].revents && (sel->rx_on_sock || conn_sock_gone(sel) < 0)) {
+            errno = EPIPE;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int64_t xport_io_now(void* ctx)
+{
+    (void)ctx;
+    return ray_time_now_ms();
+}
+#endif
+
+/* Write all of `buf` to the connection, wherever its bytes go, bounded by
+ * the deadline as ray_sock_send_until is (core/sock.h): no write starts once
+ * it is reached, after a wait for room included. */
 static int64_t conn_send_all_raw(ray_selector_t* sel, const uint8_t* buf, size_t len,
                                  int64_t deadline_ms)
 {
     ray_xport_t* x = sel->xport;
     if (!x) return ray_sock_send_until((ray_sock_t)sel->fd, buf, len, deadline_ms);
 #ifdef RAY_IPC_XPORT
-    size_t at = 0;
-    while (at < len) {
-        int64_t n = x->ops->write(x, buf + at, (int64_t)(len - at), false);
-        if (n < 0) { errno = EPIPE; return -1; }
-        if (n > 0) { at += (size_t)n; continue; }
-        int wait_ms = 100;
-        if (deadline_ms >= 0) {
-            int64_t left = deadline_ms - ray_time_now_ms();
-            if (left <= 0) { errno = ETIMEDOUT; return -1; }
-            if (left < wait_ms) wait_ms = (int)left;
-        }
-        /* Room is all that is waited for: inbound bytes nobody is reading
-         * right now must not keep the writer awake.  A socket still read
-         * (rx_on_sock) may hold the peer's frames: only its hangup counts. */
-        if (x->ops->prepare_sleep(x, false, true)) {
-            short sev = sel->rx_on_sock ? POLLRDHUP : POLLIN;
-            struct pollfd p[2] = { { x->event_fd, POLLIN, 0 }, { (int)sel->fd, sev, 0 } };
-            poll(p, 2, wait_ms);
-            x->ops->woke(x);
-            if (p[1].revents && (sel->rx_on_sock || conn_sock_gone(sel) < 0)) {
-                errno = EPIPE;
-                return -1;
-            }
-        }
-    }
-    return (int64_t)len;
+    const ray_send_io_t io = { xport_io_write, xport_io_wait, xport_io_now, sel };
+    return ray_send_until(&io, buf, len, deadline_ms);
 #else
     errno = EPIPE;
     return -1;
@@ -633,14 +649,31 @@ static int conn_tx_drain_blocking(ray_poll_t* poll, ray_selector_t* sel,
     while (sel->tx.buf) {
         ray_poll_buf_t* buf = sel->tx.buf;
         int64_t rem = buf->size - buf->offset;
+        if (ray_poll_tx_expired(sel, buf)) { errno = ETIMEDOUT; return -1; }   /* as ray_poll_tx_flush */
+        /* A frame with a deadline of its own (.ipc.send.cb) is written
+         * until the earlier of the two only.  The write starts no byte once
+         * that is reached (core/sock.h): not when this frame comes up after
+         * the ones before it, not after a short write, and not when room
+         * appears after a wait (the write fails, cutting the stream). */
+        int64_t until = deadline_ms;
+        if (buf == sel->tx.timed && (until < 0 || sel->tx.timed_until < until))
+            until = sel->tx.timed_until;
         if (rem > 0 &&
             conn_send_all(sel, buf->data + buf->offset, (size_t)rem,
-                          deadline_ms) < 0)
+                          until) < 0)
             return -1;
         ray_poll_tx_pop(sel);
     }
     ray_poll_tx_cancel(poll, sel);
+    /* as ray_poll_tx_flush: reads held for the backlog resume */
+    if (sel->tx_room_fn) sel->tx_room_fn(poll, sel);
     return 0;
+}
+
+/* Test hook (ipc.h): the blocking drain of connection `id` on `poll`. */
+int ray_ipc_tx_drain_for_test(ray_poll_t* poll, int64_t id, int64_t deadline_ms)
+{
+    return conn_tx_drain_blocking(poll, ray_poll_get(poll, id), deadline_ms);
 }
 
 /* A RESP frame built and not written yet: its payload (ray_alloc_raw), NULL
@@ -786,6 +819,21 @@ static ray_t* deser_frame(uint8_t* payload, size_t payload_len, uint8_t flags)
     ray_t*  msg    = ray_de_raw(payload, &de_len);
     if (decompressed) ray_free_raw(decompressed);
     return msg;
+}
+
+/* What a request sent with a callback (.ipc.send.cb) is answered with, from
+ * its reply as deser_frame gave it: a payload that cannot be decoded (NULL)
+ * is an `io` error, as a blocking send returns for it, never the null
+ * object, which only a reply that holds a null gives. */
+static ray_t* cb_reply_of(ray_t* decoded)
+{
+    return decoded ? decoded : ray_error("io", "ipc bad response");
+}
+
+/* Test hook (ipc.h): cb_reply_of of a RESP payload. */
+ray_t* ray_ipc_cb_reply_for_test(uint8_t* payload, size_t len, uint8_t flags)
+{
+    return cb_reply_of(deser_frame(payload, len, flags));
 }
 
 /* Journal the note of a restricted request whose trusted calls ran lifted:
@@ -1226,7 +1274,7 @@ static ray_t* eval_payload(uint8_t* payload, size_t payload_len,
  * directions: inbound conns accepted by a listener and outbound conns
  * registered by ray_ipc_connect — the selector id is the one handle
  * namespace either side of the wire works with. */
-typedef struct {
+typedef struct ray_ipc_conn_data_s {
     ray_ipc_header_t hdr;
     uint8_t          phase;
     int64_t          listener_id;  /* id of the listener selector; -1 = outbound */
@@ -1299,6 +1347,33 @@ typedef struct {
      * connection's current header was complete.  A payload whose last read
      * moved it on was read by a timed receive. */
     uint64_t         rx_stamp_gen;
+    /* Requests sent on this connection with `.ipc.send.cb` (#3167) and not
+     * ended yet, oldest first: only the head can be on the wire (`cb_sent`),
+     * the others wait with their frames built (`cb_qbytes` of them).  `cb_n`
+     * of them, `cb_timed` with a deadline; `cb_owed` the replies owed to
+     * them (see the section in this file).  `cb_used`: one was sent here,
+     * so what the peer does not take at once of a reply this side writes is
+     * queued, not waited for.  `cb_why` says why the connection closes them.  While any
+     * is queued the connection is on its poll's list of such connections
+     * (poll->cb_conns), as `cb_poll`, `cb_id` and `cb_serial`, which that
+     * poll's deadline timer walks.  `rx_held`: reads paused because
+     * replies queued here (reply_queue) took the transmit queue past its
+     * backlog limit (.ipc.txlimit), until the peer reads it back under. */
+    struct ipc_cb_req* cb_head;
+    struct ipc_cb_req* cb_tail;
+    int64_t          cb_n;
+    int64_t          cb_timed;
+    int64_t          cb_owed;
+    int64_t          cb_qbytes;
+    bool             cb_sent;
+    bool             cb_used;
+    uint8_t          cb_why;
+    ray_poll_t*      cb_poll;
+    int64_t          cb_id;
+    uint64_t         cb_serial;
+    bool             rx_held;
+    struct ray_ipc_conn_data_s* cb_prev;
+    struct ray_ipc_conn_data_s* cb_next;
 } ray_ipc_conn_data_t;
 
 /* The frame of `result` as a reply on `sel`.  An error goes with the frames
@@ -1432,6 +1507,9 @@ static ray_t* ipc_read_creds(ray_poll_t* poll, ray_selector_t* sel);
 static ray_t* ipc_read_header(ray_poll_t* poll, ray_selector_t* sel);
 static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel);
 static void   ipc_on_close(ray_poll_t* poll, ray_selector_t* sel);
+static void   cb_complete(ray_poll_t* poll, ray_selector_t* sel, ray_ipc_conn_data_t* cd, ray_t* obj);
+static void   cb_fail_conn(ray_poll_t* poll, int64_t id, ray_ipc_conn_data_t* cd);
+static int    reply_queue(ray_poll_t* poll, ray_selector_t* sel, ray_t* result, int taken);
 static void   serve_upgrade(ray_poll_t* poll, int64_t id, ray_ipc_conn_data_t* cd,
                             ray_poll_buf_t* payload);
 static int    client_upgrade(ray_poll_t* poll, int64_t id, int want, int64_t deadline);
@@ -2029,7 +2107,9 @@ static void defer_resume(ipc_defer_t* d)
 {
     if (!d->paused) return;
     ray_selector_t* sel = ray_poll_still(d->poll, d->id, d->serial);
-    if (sel) ray_poll_rx_pause(d->poll, sel, false);
+    /* still held for the transmit backlog: resumed as that drains */
+    if (sel && !((ray_ipc_conn_data_t*)sel->data)->rx_held)
+        ray_poll_rx_pause(d->poll, sel, false);
 }
 
 /* The frame that answers `d` with `reply` (borrowed). */
@@ -2187,6 +2267,10 @@ ray_t* ray_ipc_defer(int64_t timeout_ms)
          * refuses the opposite order.  With the response already read, the
          * send returns as soon as the hook does: no reason to refuse. */
         return ray_error("io", ".ipc.defer: a sync send is waiting on this connection");
+    if (cd->cb_owed)
+        /* Requests sent here with .ipc.send.cb wait for their replies:
+         * paused reads would never bring them. */
+        return ray_error("io", ".ipc.defer: requests sent with .ipc.send.cb are pending on this connection");
     if (cd->negotiating)
         /* This request was read by `.ipc.open`, which has more upgrade
          * frames to read here: paused, they would never be, and the open
@@ -2518,8 +2602,10 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
     }
 
     /* Response frame: deposit it for the sync send waiting on this
-     * conn instead of evaluating it.  A response nobody waits for has
-     * no defined meaning — log and drop. */
+     * conn instead of evaluating it, or hand it to the oldest request
+     * sent with a callback (.ipc.send.cb; the two never share a
+     * connection).  A response nobody waits for has no defined meaning —
+     * log and drop. */
     if (hdr.msgtype == RAY_IPC_MSG_RESP) {
         if (hdr.flags & RAY_IPC_FLAG_CANCEL_SEEN) cd->cancel_unconfirmed = false;
         ray_t* obj = deser_frame(payload->data, (size_t)payload->offset,
@@ -2528,6 +2614,10 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
         if (cd->sync_waiting && !cd->sync_ready) {
             cd->sync_resp  = obj;
             cd->sync_ready = true;
+        } else if (cd->cb_owed && (cd->cb_sent || cd->cb_owed > cd->cb_n)) {
+            obj = cb_reply_of(obj);
+            cb_complete(poll, sel, cd, obj);   /* `cd` may be gone after */
+            ipc_drop(obj);
         } else {
             fprintf(stderr, "ipc: dropping unexpected response frame "
                             "(handle=%lld)\n", (long long)id);
@@ -2678,7 +2768,17 @@ static ray_t* ipc_read_payload(ray_poll_t* poll, ray_selector_t* sel)
          * so the reply lands on a frame boundary instead of splicing into a
          * half-sent push.  A drain error means the peer is gone — skip the
          * write and let the poll/pump layer deregister it. */
-        if (cur &&
+        ray_ipc_conn_data_t* qcd = cur ? (ray_ipc_conn_data_t*)cur->data : NULL;
+        if (cur && qcd && qcd->cb_used && !qcd->sync_waiting) {
+            /* A connection used for .ipc.send.cb: what the peer does not
+             * take now is queued, written as it reads, so the loop is not
+             * held on a peer that does not read.  Not inside a blocking
+             * send's wait on it, which writes nothing queued.  A reply
+             * that cannot go closes the connection (reply_queue): `cur` is
+             * this id's selector still, as nothing ran since it was looked
+             * up, and its requests end with `io`, once. */
+            if (reply_queue(poll, cur, result, taken) < 0) ray_poll_deregister(poll, id);
+        } else if (cur &&
             conn_tx_drain_blocking(poll, cur, -1) == 0)
             {
                 ray_ipc_conn_data_t* rcd = (ray_ipc_conn_data_t*)cur->data;
@@ -2740,6 +2840,11 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
      * so one handler can tell the direction. */
     if (sel->data) {
         ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+        /* Requests sent with a callback end first, each with an `io` error
+         * (.ipc.send.cb): taken off the queue together, before any callback
+         * runs, so one that closes or sends again finds none of them; and
+         * before the close hook, which then finds the handle with none. */
+        cb_fail_conn(poll, sel->id, cd);
         /* A login that stops partway (a short or broken read, the peer
          * gone, the server stopped) leaves the credentials it sent in the
          * receive buffer, which is freed next: clear them first (#2589). */
@@ -2749,6 +2854,13 @@ static void ipc_on_close(ray_poll_t* poll, ray_selector_t* sel)
          * close hook runs: a `.ipc.reply` with its token, there or later,
          * is refused rather than written to a connection going away. */
         defer_drop_conn(sel, cd);
+        /* Reads held for the backlog end too, as the deferral's pause does:
+         * a send with a time limit in the close hook reads its reply. */
+        if (cd->rx_held) {
+            cd->rx_held = false;
+            sel->tx_room_fn = NULL;
+            sel->rx_paused = false;
+        }
         if (cd->phase == RAY_IPC_PHASE_HEADER ||
             cd->phase == RAY_IPC_PHASE_PAYLOAD) {
             hook_call_lifecycle(poll, IPC_HOOK_CLOSE, sel->id);
@@ -4160,6 +4272,13 @@ static ray_t* sync_send_wait(int64_t handle, ray_t* msg, uint8_t extra_flags,
         if (owned) ray_release(msg);
         return ray_error("io", "nested sync send on busy handle");
     }
+    if (cd->cb_owed) {
+        /* Requests sent with .ipc.send.cb wait for their replies here (or
+         * one that ended with the connection still has its reply due): the
+         * next reply is theirs, not this send's. */
+        if (owned) ray_release(msg);
+        return ray_error("io", "sync send on handle with .ipc.send.cb requests pending");
+    }
     bool deferred = cd->defer != NULL;
 #ifdef DEBUG
     if (g_defer_send_guard_off_for_test) deferred = false;
@@ -4403,19 +4522,45 @@ static int64_t conn_tx_pending(ray_selector_t* sel, int64_t* frames_out)
     return sel ? sel->tx.queued_bytes : 0;
 }
 
+/* The same with the requests sent with .ipc.send.cb that wait their turn on
+ * the connection (one on the wire is in the queue, or written): they were
+ * admitted, and go on the queue later.  What .ipc.txlimit bounds. */
+static int64_t conn_tx_backlog(ray_selector_t* sel, int64_t* frames_out)
+{
+    int64_t pending = conn_tx_pending(sel, frames_out);
+    const ray_ipc_conn_data_t* cd = (const ray_ipc_conn_data_t*)sel->data;
+    if (!cd || !cd->cb_n) return pending;
+    *frames_out += cd->cb_n - (cd->cb_sent ? 1 : 0);
+    return pending + cd->cb_qbytes;
+}
+
+/* Whether `add` more bytes in one frame fit the configured backlog. */
+static bool conn_tx_fits(ray_selector_t* sel, int64_t add)
+{
+    int64_t limit_bytes, limit_frames, frames = 0;
+    conn_tx_limits(sel, &limit_bytes, &limit_frames);
+    int64_t pending = conn_tx_backlog(sel, &frames);
+    return pending <= limit_bytes - add && (limit_frames <= 0 || frames + 1 <= limit_frames);
+}
+
+static void conn_tx_link(ray_poll_t* poll, ray_selector_t* sel, ray_poll_buf_t* frame);
+
 /* Admit `frame` to the queue if the configured backlog allows it. */
 static int conn_tx_append(ray_poll_t* poll, ray_selector_t* sel, ray_poll_buf_t* frame)
 {
     if (!sel || !frame || frame->offset > frame->size) return -1;
+    if (!conn_tx_fits(sel, frame->size - frame->offset)) return -1;
+    conn_tx_link(poll, sel, frame);
+    return 0;
+}
 
+/* Put `frame` at the end of the queue, past the configured backlog if need
+ * be: for a frame admitted earlier (.ipc.send.cb), or a reply. */
+static void conn_tx_link(ray_poll_t* poll, ray_selector_t* sel, ray_poll_buf_t* frame)
+{
     int64_t add = frame->size - frame->offset;
-    int64_t limit_bytes, limit_frames;
-    conn_tx_limits(sel, &limit_bytes, &limit_frames);
     int64_t frames = 0;
     int64_t pending = conn_tx_pending(sel, &frames);
-    if (pending > limit_bytes - add) return -1;
-    if (limit_frames > 0 && frames + 1 > limit_frames) return -1;
-
     frame->next = NULL;
     if (sel->tx.buf) sel->tx.tail->next = frame;
     else             sel->tx.buf = frame;
@@ -4426,12 +4571,16 @@ static int conn_tx_append(ray_poll_t* poll, ray_selector_t* sel, ray_poll_buf_t*
     sel->tx.queued_bytes = now;
     if (now > sel->tx.hwm_bytes) sel->tx.hwm_bytes = now;
     if (poll && now > poll->tx_hwm_bytes) poll->tx_hwm_bytes = now;
-    return 0;
 }
 
+/* Write what the stream takes of `frame` now: 0 all of it, 1 some is left
+ * (the stream is full, or the frame's deadline, tx.timed_until, has passed
+ * between two short writes: the rest stays for its owner to end), -1 the
+ * write failed. */
 static int conn_try_send_frame(ray_selector_t* sel, ray_poll_buf_t* frame)
 {
     while (frame->offset < frame->size) {
+        if (ray_poll_tx_expired(sel, frame)) return 1;
         int64_t nw = ray_poll_sel_send(sel,
             frame->data + frame->offset,
             frame->size - frame->offset);
@@ -4622,6 +4771,663 @@ ray_err_t ray_ipc_try_send_async(int64_t handle, ray_t* msg)
 ray_t* ray_ipc_send_verbose(int64_t handle, ray_t* msg)
 {
     return sync_send(handle, msg, RAY_IPC_FLAG_VERBOSE, 0);
+}
+
+/* ===== Outbound requests with a callback (.ipc.send.cb, #3167) =====
+ *
+ * `(.ipc.send.cb h msg fn [timeout-ms])` sends a sync request (an ordinary
+ * SYNC frame) and returns at once; the reply is handed to `fn` later, from
+ * the poll loop, which goes on serving every other connection and timer
+ * meanwhile.  Requests to several connections are in flight together: a
+ * gateway's upstreams then work concurrently, on one thread, with no
+ * evaluation in parallel.
+ *
+ * Nothing changes on the wire.  A reply carries no request id, and a peer
+ * need not answer two requests in the order they came (a Rayforce server
+ * evaluating one that sends back to this side serves the next one from
+ * inside that send).  So one connection has at most one of these requests
+ * on the wire: the rest wait in its queue, oldest first, frames built, and
+ * the next is written when the reply to the one before it has been read.
+ * A RESP frame no blocking send waits for is the reply to that one.
+ *
+ * Each accepted request ends exactly once, by the first of:
+ *   - its reply: it is taken off the queue, then `fn` gets the value (an
+ *     error reply as the {code msg} dict `try` gives, with `remote`), then
+ *     the next request is written;
+ *   - a deadline passing (its own, or another request's on the connection),
+ *     counted from the call, the wait in the queue included (one that passes
+ *     there is never written): the connection
+ *     is closed, as a blocking send's timeout closes it, since a late reply
+ *     would be taken for the next request's;
+ *   - the connection closing, for any reason (the peer, `.ipc.close`,
+ *     a write that failed, a callback closing it): every request still
+ *     queued is taken off first, then each `fn` gets an `io` error, before
+ *     `.ipc.on.close` runs.  In the second pass of a poll's shutdown, where
+ *     no hook runs any more, they are dropped without a call.
+ * A refused call writes nothing and calls nothing.
+ *
+ * `cb_owed` counts the replies the connection owes these requests: the
+ * queued ones, and after a close the one that was on the wire, whose reply
+ * no other request may take (a blocking send from `.ipc.on.close` is
+ * refused).  A connection that never had one pays one test of it per RESP
+ * frame no sync send waits for, and one per blocking send.
+ *
+ * The deadlines share one internal timer per poll (one `.time.timer.del`
+ * cannot delete), armed for the earliest one and re-armed when it fires; it
+ * walks only that poll's connections that have requests queued (cb_conns). */
+
+typedef struct ipc_cb_req {
+    ray_t*             fn;           /* the callback, retained */
+    ray_poll_buf_t*    node;         /* its frame, until written */
+    int64_t            deadline_ms;  /* monotonic ms, -1: none */
+    int64_t            timeout_ms;
+    struct ipc_cb_req* next;
+} ipc_cb_req_t;
+
+enum { CB_WHY_CLOSED = 0, CB_WHY_TIMEOUT = 1, CB_WHY_NO_TIMER = 2 };
+
+/* The connections of `poll` with requests queued (poll->cb_conns). */
+static ray_ipc_conn_data_t* cb_conns(const ray_poll_t* poll)
+{
+    return (ray_ipc_conn_data_t*)poll->cb_conns;
+}
+
+static void cb_list_join(ray_poll_t* poll, ray_selector_t* sel, ray_ipc_conn_data_t* cd)
+{
+    cd->cb_poll   = poll;
+    cd->cb_id     = sel->id;
+    cd->cb_serial = sel->serial;
+    cd->cb_prev   = NULL;
+    cd->cb_next   = cb_conns(poll);
+    if (cd->cb_next) cd->cb_next->cb_prev = cd;
+    poll->cb_conns = cd;
+}
+
+static void cb_list_leave(ray_ipc_conn_data_t* cd)
+{
+    ray_poll_t* poll = cd->cb_poll;
+    if (cd->cb_prev) cd->cb_prev->cb_next = cd->cb_next;
+    else if (poll && poll->cb_conns == cd) poll->cb_conns = cd->cb_next;
+    if (cd->cb_next) cd->cb_next->cb_prev = cd->cb_prev;
+    cd->cb_prev = cd->cb_next = NULL;
+}
+
+static void cb_req_free(ipc_cb_req_t* r)
+{
+    ray_release(r->fn);
+    ray_poll_buf_free(r->node);
+    ray_free_raw(r);
+}
+
+/* The poll's deadline timer goes: no request with a deadline is left. */
+static void cb_timer_drop(ray_poll_t* poll)
+{
+    if (poll->cb_timer && poll->timers)
+        ray_timers_del((ray_timers_t*)poll->timers, poll->cb_timer - 1);
+    poll->cb_timer = 0;
+}
+
+/* `r` leaves (dir -1) or joins (+1) the poll's counts. */
+static void cb_count(ray_poll_t* poll, const ipc_cb_req_t* r, int dir)
+{
+    poll->cb_pending += dir;
+    if (r->deadline_ms >= 0) poll->cb_timed += dir;
+    if (poll->cb_timed <= 0) {
+        poll->cb_timed = 0;
+        cb_timer_drop(poll);
+    }
+}
+
+static ray_t* cb_expire_fn(ray_t* now_arg);
+
+/* The poll's timer fires by `at`: armed for it, unless it fires earlier
+ * already.  False when it could not be (out of memory). */
+static bool cb_timer_arm(ray_poll_t* poll, int64_t at)
+{
+    if (poll->cb_timer && poll->cb_timer_at <= at) return true;
+    if (!poll->timers) poll->timers = ray_timers_create(16);
+    if (!poll->timers) return false;
+    ray_t* fn = ray_fn_core_unary(".ipc.send.cb", RAY_FN_NONE, cb_expire_fn);
+    if (!fn || RAY_IS_ERR(fn)) return false;
+    int64_t ms = at - ray_time_now_ms();
+    /* the poll as its ctx: the callback ends what is this poll's alone */
+    int64_t id = ray_timers_add_internal((ray_timers_t*)poll->timers, ms > 0 ? ms : 0, 1, fn, poll);
+    ray_release(fn);
+    if (id < 0) return false;
+    cb_timer_drop(poll);
+    poll->cb_timer    = id + 1;
+    poll->cb_timer_at = at;
+    return true;
+}
+
+/* What a callback run inside a request (one that closed the connection) must
+ * not see of it, nor end: its cancel, hang-up watch, --query-time deadline
+ * and --query-mem count, and its being journaled.  All come back as they
+ * were: a cancel pending is still pending, the deadline ran on meanwhile,
+ * and what the callback allocated is not the request's. */
+typedef struct {
+    ipc_req_ctx_t         req;
+    ray_query_time_save_t time;
+    ray_query_mem_save_t  mem;
+    bool                  journaled;
+} cb_outer_t;
+
+static void cb_outer_leave(cb_outer_t* o)
+{
+    ray_query_mem_suspend(&o->mem);
+    ipc_request_enter(&o->req, -1, CANCEL_NONE, -1);
+    ray_query_time_begin(&o->time, false);
+    o->journaled = ray_ipc_set_auto_journal_eval(false);
+}
+
+static void cb_outer_return(cb_outer_t* o)
+{
+    ray_ipc_set_auto_journal_eval(o->journaled);
+    (void)ray_query_time_end(&o->time, NULL);
+    (void)ipc_request_leave(&o->req);
+    if (o->req.csave.process) ray_request_interrupt();
+    ray_query_mem_resume(&o->mem);
+}
+
+/* Run `fn` on `res` (borrowed: the reply, or an error) for a request of the
+ * connection `handle` of `poll`.  Outside any request, as a timer callback:
+ * unrestricted (only unrestricted code can send one), no query log row, no
+ * limit, no request's arrival or deferral in view; `.ipc.handle` names the
+ * connection.  An error it raises is logged and dropped. */
+static void cb_call(ray_poll_t* poll, int64_t handle, ray_t* fn, ray_t* res)
+{
+    hook_vm_t hv;
+    if (!hook_vm_bind(&hv)) return;
+    const bool inside = ray_eval_depth() > 0 || g_req_ctx;
+    cb_outer_t outer;
+    if (inside) cb_outer_leave(&outer);
+    ray_t* arg = !res ? RAY_NULL_OBJ : RAY_IS_ERR(res) ? ray_error_value(res) : res;
+    int64_t prev_arrived = g_req_arrived_ns, prev_started = g_req_started_ns;
+    g_req_arrived_ns = g_req_started_ns = 0;
+    ipc_defer_slot_t* prev_slot = g_defer_slot;
+    g_defer_slot = NULL;
+    ray_t* saved_raise = __VM->raise_val;
+    __VM->raise_val = NULL;
+    ray_restrict_save_t rs;
+    ray_eval_restrict_enter(false, &rs);
+    ipc_ctx_t prev = ipc_ctx_enter(handle, poll);
+    ray_t* r = call_fn1(fn, arg);
+    ipc_ctx_restore(prev);
+    ray_eval_restrict_leave(&rs);
+    if (r && RAY_IS_ERR(r)) {
+        const char* code = ray_err_code(r);
+        fprintf(stderr, "ipc: .ipc.send.cb callback raised an error (handle=%lld, code=%s)\n",
+                (long long)handle, code ? code : "error");
+    }
+    ipc_drop(r);
+    ray_raise_clear();
+    __VM->raise_val = saved_raise;
+    g_defer_slot = prev_slot;
+    g_req_arrived_ns = prev_arrived;
+    g_req_started_ns = prev_started;
+    if (arg != res && arg != RAY_NULL_OBJ) ray_release(arg);
+    if (inside) cb_outer_return(&outer);
+    hook_vm_unbind(&hv);
+}
+
+/* Whether the transmit queue of `sel` is past its backlog (.ipc.txlimit),
+ * the requests waiting their turn counted, as when they were admitted: they
+ * go on the queue later (cb_advance).  Never with the queue empty: nothing
+ * would drain to end it (a limit lowered under what waits already). */
+static bool reply_over(ray_selector_t* sel)
+{
+    if (!sel->tx.buf) return false;
+    int64_t limit_bytes, limit_frames, frames = 0;
+    conn_tx_limits(sel, &limit_bytes, &limit_frames);
+    int64_t pending = conn_tx_backlog(sel, &frames);
+    return pending > limit_bytes || (limit_frames > 0 && frames > limit_frames);
+}
+
+/* Some of the queue of `sel`, whose reads were held for its backlog, was
+ * written, by the loop or by a write that drains it first: once it is back
+ * within the limit, reads resume (unless a deferred reply keeps them
+ * paused: that resumes them when sent). */
+static void reply_room(ray_poll_t* poll, ray_selector_t* sel)
+{
+    ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+    if (!cd || !cd->rx_held) {
+        sel->tx_room_fn = NULL;
+        return;
+    }
+    if (reply_over(sel)) return;
+    cd->rx_held = false;
+    sel->tx_room_fn = NULL;
+    if (!cd->defer) ray_poll_rx_pause(poll, sel, false);
+}
+
+#ifdef DEBUG
+/* Test seam (ipc.h): the next reply_queue finds its reply unbuildable (1)
+ * or gets no queue node for it (2). */
+static int g_reply_fault;
+void ray_ipc_reply_fault_for_test(int fault) { g_reply_fault = fault; }
+#endif
+
+/* Write the reply `result` on `sel` without waiting for the peer (a
+ * connection used for .ipc.send.cb): what the stream takes now, unless bytes
+ * are queued already, the rest queued for the loop to write as the peer
+ * reads.  `taken`: a cancel byte was taken while it ran, which the reply
+ * confirms.  Never waits on the peer: 0, or -1 when the reply cannot go out
+ * — it could not be framed or queued, or the stream failed or was cut
+ * already — and the caller closes the connection, which ends its requests
+ * with `io` (a blocking fallback would hold the loop on a peer that does not
+ * read, and a reply left out would pair the peer's next one with it).
+ *
+ * The reply is queued even past the backlog limit (.ipc.txlimit): it is
+ * owed, and dropping it would break the stream.  But a peer that sends
+ * requests without reading their replies would then grow the queue without
+ * bound, so while the queue is past the limit the connection's reads are
+ * paused: no further request is read from it until the peer has read the
+ * queue back under the limit (reply_room).  So the queue, with the requests
+ * waiting their turn, never exceeds the limit by more than one reply.  The
+ * other connections are served all the while; a request sent with a
+ * callback on this one is bounded by its deadline. */
+static int reply_queue(ray_poll_t* poll, ray_selector_t* sel, ray_t* result, int taken)
+{
+    ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+    if (sel->tx_cut) return -1;   /* the stream is lost: nothing more goes on it */
+    uint8_t ack = 0;
+    if (sel->xport && (taken || cd->cancel_ack_owed)) {
+        ack = RAY_IPC_FLAG_CANCEL_SEEN;
+        cd->cancel_ack_owed = false;
+    }
+    ipc_resp_t r = response_for(sel, result, cd->compress_threshold);
+#ifdef DEBUG
+    int fault = g_reply_fault;
+    g_reply_fault = 0;
+    if (fault == 1 && r.buf) { ray_free_raw(r.buf); r.buf = NULL; }
+#endif
+    if (!r.buf) return -1;
+    ray_ipc_header_t hdr = {
+        .prefix  = RAY_SERDE_PREFIX,
+        .version = RAY_SERDE_WIRE_VERSION,
+        .flags   = (uint8_t)(r.flags | ack),
+        .endian  = RAY_SERDE_ENDIAN,
+        .msgtype = RAY_IPC_MSG_RESP,
+        .size    = (int64_t)r.len,
+    };
+    ray_poll_buf_t* node = ray_poll_buf_new((int64_t)(sizeof hdr + r.len));
+#ifdef DEBUG
+    if (fault == 2 && node) { ray_poll_buf_free(node); node = NULL; }
+#endif
+    if (!node) {
+        ray_free_raw(r.buf);
+        return -1;
+    }
+    memcpy(node->data, &hdr, sizeof hdr);
+    memcpy(node->data + sizeof hdr, r.buf, r.len);
+    ray_free_raw(r.buf);
+    if (!sel->tx.buf) {
+        int rc = conn_try_send_frame(sel, node);
+        if (rc < 0) {                    /* as a write that fails in conn_send_all */
+            if (!sel->xport && (errno == EPIPE || errno == ECONNRESET)) sel->peer_gone = true;
+            sel->tx_cut = true;
+        }
+        if (rc <= 0) {
+            ray_poll_buf_free(node);
+            return rc;
+        }
+        sel->tx.retry_gap = sel->tx.retry_skip = 0;
+    }
+    conn_tx_link(poll, sel, node);
+    ray_poll_tx_request(poll, sel);
+    if (!cd->rx_held && reply_over(sel)) {
+        cd->rx_held = true;
+        sel->tx_room_fn = reply_room;
+        ray_poll_rx_pause(poll, sel, true);
+    }
+    return 0;
+}
+
+/* Write the oldest queued request of `sel`, if none is on the wire: what the
+ * stream takes now, the rest queued for the loop to write as the peer reads
+ * (never waited for here).  One whose deadline has passed is not written: it
+ * stays queued, with those behind it, until the deadline timer, due too,
+ * ends it; and what is queued of one is written until its deadline only
+ * (tx.timed).  0, or -1 when the connection must close: a
+ * write failed, or the request would take the number of a cancel byte never
+ * confirmed (as a blocking send is refused then). */
+static int cb_advance(ray_poll_t* poll, ray_selector_t* sel)
+{
+    ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+    if (cd->cb_sent || !cd->cb_head) return 0;
+    if (sel->tx_cut) return -1;
+    if (sel->xport && cd->cancel_unconfirmed &&
+        (uint8_t)(cd->tx_sync_seq + 1) == cd->cancel_tag)
+        return -1;
+    ipc_cb_req_t* r = cd->cb_head;
+    if (r->deadline_ms >= 0 && r->deadline_ms <= ray_time_now_ms()) return 0;
+    /* What is queued before it goes first; then its deadline is looked at
+     * again, as writing that may have taken the time it had. */
+    if (sel->tx.buf && conn_tx_retry(poll, sel) < 0) return -1;
+    if (r->deadline_ms >= 0 && r->deadline_ms <= ray_time_now_ms()) return 0;
+    ray_poll_buf_t* node = r->node;
+    if (r->deadline_ms >= 0) {
+        sel->tx.timed = node;
+        sel->tx.timed_until = r->deadline_ms;
+    }
+    r->node = NULL;
+    cd->cb_qbytes -= node->size;
+    cd->cb_sent = true;
+    cd->tx_sync_seq++;
+    int rc = sel->tx.buf ? 1 : conn_try_send_frame(sel, node);
+    if (rc <= 0) {
+        if (sel->tx.timed == node) sel->tx.timed = NULL;
+        ray_poll_buf_free(node);
+        return rc;
+    }
+    if (!sel->tx.buf) sel->tx.retry_gap = sel->tx.retry_skip = 0;
+    /* past the backlog limit only by what was admitted with it */
+    conn_tx_link(poll, sel, node);
+    ray_poll_tx_request(poll, sel);
+    return 0;
+}
+
+/* A RESP frame no sync send waits for, on a connection that owes replies
+ * to requests sent with a callback.  With one on the wire it is its reply:
+ * taken off the queue, then its callback runs (which may send again, close
+ * the connection, or run the loop), then the next request is written.  Else
+ * it is the late reply of one that ended with the connection: dropped. */
+static void cb_complete(ray_poll_t* poll, ray_selector_t* sel, ray_ipc_conn_data_t* cd, ray_t* obj)
+{
+    cd->cb_owed--;
+    if (!cd->cb_sent) return;   /* the late one: cb_owed > cb_n */
+    const int64_t id = sel->id;
+    const uint64_t serial = sel->serial;
+    ipc_cb_req_t* r = cd->cb_head;
+    cd->cb_sent = false;
+    cd->cb_head = r->next;
+    if (!cd->cb_head) cd->cb_tail = NULL;
+    cd->cb_n--;
+    if (r->deadline_ms >= 0) cd->cb_timed--;
+    if (!cd->cb_head) cb_list_leave(cd);
+    cb_count(poll, r, -1);
+    sel->tx.timed = NULL;   /* answered before all of it was written: the rest goes out */
+    cb_call(poll, id, r->fn, obj);
+    cb_req_free(r);
+    ray_selector_t* cur = ray_poll_still(poll, id, serial);
+    if (cur && !cur->closing && cb_advance(poll, cur) < 0)
+        ray_poll_deregister(poll, id);
+}
+
+/* The connection closes: every request still queued is taken off, then
+ * each callback gets an `io` error, once.  None is called in the second
+ * pass of a poll's shutdown (hooks_off), as no close hook is.  The reply of
+ * the one on the wire stays owed: nothing else on the connection takes it. */
+static void cb_fail_conn(ray_poll_t* poll, int64_t id, ray_ipc_conn_data_t* cd)
+{
+    ipc_cb_req_t* r = cd->cb_head;
+    if (!r) return;
+    uint8_t why = cd->cb_why;
+    cd->cb_owed = cd->cb_sent ? 1 : 0;
+    cd->cb_head = cd->cb_tail = NULL;
+    cd->cb_n = cd->cb_timed = cd->cb_qbytes = 0;
+    cd->cb_sent = false;
+    cb_list_leave(cd);
+    for (ipc_cb_req_t* q = r; q; q = q->next) cb_count(poll, q, -1);
+    int64_t now = ray_time_now_ms();
+    while (r) {
+        ipc_cb_req_t* next = r->next;
+        if (!poll->hooks_off) {
+            ray_t* err;
+            if (why == CB_WHY_TIMEOUT && r->deadline_ms >= 0 && r->deadline_ms <= now)
+                err = ray_error("io", "ipc send timed out after %lld ms; connection closed",
+                                (long long)r->timeout_ms);
+            else if (why == CB_WHY_TIMEOUT)
+                err = ray_error("io", "connection closed: another request on it timed out");
+            else if (why == CB_WHY_NO_TIMER)
+                err = ray_error("io", "connection closed: its deadline timer could not be armed");
+            else
+                err = ray_error("io", "connection closed");
+            cb_call(poll, id, r->fn, err);
+            ray_error_free(err);
+        }
+        cb_req_free(r);
+        r = next;
+    }
+}
+
+/* The earliest deadline of a request queued on `cd`, -1 for none.  Whether
+ * one has passed is whether it is <= now. */
+static int64_t cb_earliest(const ray_ipc_conn_data_t* cd)
+{
+    int64_t at = -1;
+    if (cd->cb_timed <= 0) return -1;
+    for (const ipc_cb_req_t* r = cd->cb_head; r; r = r->next)
+        if (r->deadline_ms >= 0 && (at < 0 || r->deadline_ms < at)) at = r->deadline_ms;
+    return at;
+}
+
+/* Whether the timer firing on `poll`'s heap is its deadline timer. */
+static bool cb_timer_firing(ray_poll_t* poll)
+{
+    ray_timers_t* t = (ray_timers_t*)poll->timers;
+    return t && t->firing && poll->cb_timer && t->firing->timer->id == poll->cb_timer - 1;
+}
+
+/* Close the connection of `cd` for `why`, which fails all its requests and
+ * takes it off the list.  One being closed already further up the stack
+ * leaves the list now: its close fails them. */
+static void cb_close(ray_ipc_conn_data_t* cd, uint8_t why)
+{
+    ray_poll_t* poll = cd->cb_poll;
+    ray_selector_t* sel = ray_poll_still(poll, cd->cb_id, cd->cb_serial);
+    if (!sel || sel->closing) {
+        cb_list_leave(cd);
+        return;
+    }
+    cd->cb_why = why;
+    if (cd->cb_sent) (void)send_cancel(sel);   /* best effort: closing either way */
+    ray_poll_deregister(poll, sel->id);
+}
+
+/* Whether `cd`'s connection, with a reply to look for, has had all of its
+ * turn in this pass of the loop and more input is waiting (RAY_POLL_RX_TURN
+ * phases, rx_used: the loop's ordinary dispatch and the timer's own read
+ * share the turn, a partial one of either counted), so it is not read again
+ * before the next pass.  What an earlier pass used counts for nothing: the
+ * loop reads what is left when it is reported again, and if it is not, the
+ * timer reads it.  A paused connection is not read anyway. */
+static bool cb_turn_spent(ray_ipc_conn_data_t* cd)
+{
+    ray_selector_t* sel = ray_poll_still(cd->cb_poll, cd->cb_id, cd->cb_serial);
+    return sel && cd->cb_sent && sel->rx_cut && sel->rx_round == cd->cb_poll->round &&
+           sel->rx_used >= RAY_POLL_RX_TURN && !sel->rx_paused;
+}
+
+/* The deadline timer of `poll` (its ctx) fired.  Only that poll's
+ * connections are looked at, pumped, closed or re-armed for: another poll
+ * on this thread is served, its deadlines too, when its own loop runs.  A
+ * connection with a request past its deadline is read first: the loop may
+ * have been held (a long hook or timer) with the reply already here, and
+ * that is delivered, as a blocking send's is (the next request, past its
+ * own deadline by then, is not written: cb_advance).  If the read finds the
+ * input at its end and one is still past its deadline, the connection is
+ * closed (best-effort cancel first, as a blocking send's timeout does),
+ * which fails all its requests; the list is walked again after each, as the
+ * callbacks may change it.  A connection whose turn was cut with its
+ * request on the wire (RAY_POLL_RX_TURN: more is waiting, the reply may be
+ * behind it) is not read and decides nothing, whichever read cut it: the
+ * loop's own in this call (one turn per connection in a call with a
+ * timeout, rayforce.h, the timer's reads counted in it) or this timer's,
+ * which reads only what the loop's left of the turn in this pass
+ * (ray_poll_serve_rx_left), however much arrived in between.
+ * The timer is armed again 1 ms ahead, and the loop serves the other
+ * connections and timers, and this one's next turns, in between, so a
+ * reply behind any number of messages is delivered, and a peer that keeps
+ * the input full holds no one else up.  (As for a blocking send, such a
+ * peer is then not bounded by the deadline.)  With no request on the wire
+ * there is no reply to look for, and the connection is closed.  Only
+ * deadlines passed when the timer fired count, so callbacks that send
+ * again cannot keep it here.  Then the timer is armed again for the
+ * earliest deadline left; a connection whose deadline cannot be armed (out
+ * of memory) is closed, rather than left unbounded. */
+static ray_t* cb_expire_fn(ray_t* now_arg)
+{
+    (void)now_arg;
+    ray_poll_t* poll = (ray_poll_t*)ray_timers_firing_ctx();
+    if (!poll) return NULL;
+    if (cb_timer_firing(poll)) poll->cb_timer = 0;   /* one-shot: gone once it returns */
+    int64_t now = ray_time_now_ms();
+    for (;;) {
+        ray_ipc_conn_data_t* cd = cb_conns(poll);
+        for (; cd; cd = cd->cb_next) {
+            int64_t at = cb_earliest(cd);
+            if (at >= 0 && at <= now && !cb_turn_spent(cd)) break;
+        }
+        if (!cd) break;
+        const int64_t id = cd->cb_id;
+        const uint64_t serial = cd->cb_serial;
+        /* none on the wire: no reply to read; else what is left of its turn */
+        int rc = cd->cb_sent ? ray_poll_serve_rx_left(poll, id) : 0;
+        ray_selector_t* sel = ray_poll_still(poll, id, serial);
+        if (!sel) continue;                   /* closed: its requests have ended */
+        if (sel->closing) {                   /* closing further up: that fails them */
+            cb_list_leave(cd);
+            continue;
+        }
+        int64_t at = cb_earliest(cd);
+        if (at < 0 || at > now) continue;     /* answered */
+        if (rc > 0 && cb_turn_spent(cd))      /* more to read, the reply maybe: yield, look again */
+            continue;
+        cb_close(cd, CB_WHY_TIMEOUT);
+    }
+    for (;;) {
+        ray_ipc_conn_data_t* cd = cb_conns(poll);
+        for (; cd; cd = cd->cb_next) {
+            int64_t at = cb_earliest(cd);
+            if (at >= 0 && at <= now)       /* still listed past it: its turn was spent */
+                at = ray_time_now_ms() + 1;
+            if (at >= 0 && !cb_timer_arm(poll, at)) break;
+        }
+        if (!cd) break;
+        fprintf(stderr, "ipc: .ipc.send.cb: cannot arm the deadline timer (out of memory); "
+                        "closing handle %lld\n", (long long)cd->cb_id);
+        cb_close(cd, CB_WHY_NO_TIMER);
+    }
+    return NULL;
+}
+
+/* The monotonic deadline `timeout_ms` from now, -1 for none (<= 0, or so
+ * far the clock never reaches it: no overflow). */
+static int64_t cb_deadline(int64_t timeout_ms)
+{
+    if (timeout_ms <= 0) return -1;
+    int64_t now = ray_time_now_ms();
+    if (timeout_ms > INT64_MAX / 2 - now) return -1;
+    return now + timeout_ms;
+}
+
+ray_t* ray_ipc_send_cb(int64_t handle, ray_t* msg, ray_t* fn, int64_t timeout_ms)
+{
+    if (!fn || RAY_IS_ERR(fn))
+        return ray_error("type", ".ipc.send.cb: the callback must be a function");
+    /* The timeout counts from the call: framing the message is in it. */
+    const int64_t deadline_ms = cb_deadline(timeout_ms);
+    ray_poll_t* poll;
+    ray_selector_t* sel = conn_resolve(&poll, handle);
+    if (!sel) return ray_error("io", "connection closed");
+    ray_ipc_conn_data_t* cd = (ray_ipc_conn_data_t*)sel->data;
+    /* Refused with nothing written or queued, and no callback: */
+    if (sel->closing || poll->emptying)
+        return ray_error("io", ".ipc.send.cb: connection closing");
+    if (cd->sync_waiting)
+        /* a blocking send waits on this connection further down the stack:
+         * the next reply is its, and a request queued now would take the
+         * one after for its own */
+        return ray_error("io", ".ipc.send.cb: a sync send is waiting on this connection");
+    if (cd->negotiating)
+        return ray_error("io", ".ipc.send.cb: .ipc.open is still negotiating this connection");
+    if (cd->defer)
+        /* reads pause with a deferred reply outstanding: no reply would
+         * be read until it is sent */
+        return ray_error("io", ".ipc.send.cb: the connection has a deferred reply outstanding");
+    if (sel->tx_cut)
+        return ray_error("io", ".ipc.send.cb: a frame was cut short on this connection");
+    if (cd->cb_n >= RAY_IPC_SEND_CB_MAX)
+        return ray_error("limit", ".ipc.send.cb: %lld requests already wait on this connection",
+                         (long long)cd->cb_n);
+
+    bool owned = false;
+    if (ray_is_lazy(msg)) {
+        ray_retain(msg);
+        msg = ray_lazy_materialize(msg);   /* consumes the retain */
+        if (!msg || RAY_IS_ERR(msg)) return msg ? msg : ray_error("type", "message not serializable");
+        owned = true;
+    }
+    ray_err_t ferr = RAY_OK;
+    ray_serde_fail_clear();
+    ray_poll_frame_t* frame = conn_frame_msg(msg, RAY_IPC_MSG_SYNC, 0, conn_threshold(sel), &ferr);
+    if (owned) ray_release(msg);
+    if (!frame) {
+        ray_t* e = ferr == RAY_ERR_OOM ? NULL : ray_serde_fail_error();   /* the serializer's own refusal */
+        if (e) return e;
+        if (ferr == RAY_ERR_TYPE) return ray_error("type", "message not serializable");
+        return ray_error(ferr == RAY_ERR_OOM ? "oom" : "io", "ipc send failed");
+    }
+    ray_poll_buf_t* node = ray_poll_buf_from_frame(frame);
+    ray_poll_frame_release(frame);
+    ipc_cb_req_t* r = node ? (ipc_cb_req_t*)ray_alloc_raw(sizeof(*r)) : NULL;
+    if (!r) {
+        ray_poll_buf_free(node);
+        return ray_error("oom", NULL);
+    }
+    r->fn          = fn;
+    r->node        = node;
+    r->timeout_ms  = timeout_ms > 0 ? timeout_ms : 0;
+    r->deadline_ms = deadline_ms;
+    r->next        = NULL;
+
+    /* Backpressure: the frame must fit the connection's transmit backlog
+     * (.ipc.txlimit) whole, the frames of requests queued behind the one on
+     * the wire counted in it, or nothing of it is written or queued. */
+    if (!conn_tx_fits(sel, node->size)) {
+        ray_poll_buf_free(node);
+        ray_free_raw(r);
+        return ray_error("io", ".ipc.send.cb: the connection's transmit backlog is full (.ipc.txlimit)");
+    }
+    /* As for a blocking send: a cancel byte still unconfirmed carries the
+     * number this request would take, so the connection is closed.  (One
+     * written later is checked then: cb_advance.) */
+    if (!cd->cb_head && sel->xport && cd->cancel_unconfirmed &&
+        (uint8_t)(cd->tx_sync_seq + 1) == cd->cancel_tag) {
+        ray_poll_buf_free(node);
+        ray_free_raw(r);
+        ray_poll_deregister(poll, sel->id);
+        return ray_error("io", "ipc send refused: an earlier cancel was never "
+                               "confirmed; connection closed");
+    }
+    /* Last, as nothing after it refuses: a timer armed for a request that is
+     * not queued would fire with none to end, and stay as the poll's timer. */
+    if (r->deadline_ms >= 0 && !cb_timer_arm(poll, r->deadline_ms)) {
+        ray_poll_buf_free(node);
+        ray_free_raw(r);
+        return ray_error("oom", NULL);
+    }
+
+    /* Accepted: from here the request ends exactly once. */
+    ray_retain(fn);
+    if (cd->cb_tail) cd->cb_tail->next = r;
+    else {
+        cd->cb_head = r;
+        cb_list_join(poll, sel, cd);
+    }
+    cd->cb_tail = r;
+    cd->cb_n++;
+    cd->cb_owed++;
+    cd->cb_qbytes += node->size;
+    cd->cb_used = true;
+    if (r->deadline_ms >= 0) cd->cb_timed++;
+    cb_count(poll, r, +1);
+    if (cb_advance(poll, sel) < 0)
+        /* Part of a frame may be on the wire: the stream is lost, and the
+         * close fails this request with the others. */
+        ray_poll_deregister(poll, sel->id);
+    return RAY_NULL_OBJ;
 }
 
 /* ===== .ipc.open options ===== */

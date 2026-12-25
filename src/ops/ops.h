@@ -100,7 +100,11 @@ bool     ray_interrupt_pending(void);
 /* The IPC request cancel (src/lang/eval.c, #1623): a client's cancel byte
  * for the request a server evaluates is honoured only on the thread
  * evaluating it, never consumed or cleared by a client thread. */
-typedef struct { const void* thread; bool cancelled; } ray_cancel_save_t;
+typedef struct {
+    const void* thread;
+    bool        cancelled;
+    bool        process;     /* begin cleared a process cancel; end leaves it cleared */
+} ray_cancel_save_t;
 void     ray_cancel_request(void);            /* async-signal-safe */
 bool     ray_request_cancelled(void);         /* for the calling thread */
 void     ray_cancel_request_begin(ray_cancel_save_t* save);

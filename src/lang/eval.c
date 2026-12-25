@@ -471,8 +471,9 @@ void ray_cancel_request_begin(ray_cancel_save_t* save) {
                                              memory_order_acq_rel);
     save->cancelled = (old & CANCEL_REQUEST) != 0;
     atomic_store_explicit(&g_cancel_req_thread, CANCEL_SELF(), memory_order_release);
-    if (atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) == 0)
-        atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PROCESS, memory_order_acq_rel);
+    save->process = atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) == 0 &&
+                    (atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PROCESS,
+                                               memory_order_acq_rel) & CANCEL_PROCESS) != 0;
     ray_cancel_reset();
 }
 /* The request has returned: its cancel ends with it, and an outer
@@ -2123,6 +2124,11 @@ ray_t* ray_try_error_value_for_test(const char* code, const char* msg) {
     return try_error_value(code, msg, NULL, NULL, NULL);
 }
 #endif
+
+ray_t* ray_error_value(ray_t* err) {
+    if (!err || !RAY_IS_ERR(err)) return RAY_NULL_OBJ;
+    return try_error_value(ray_err_code(err), ray_err_msg(err), NULL, NULL, ray_err_trace(err));
+}
 
 /* True when a `try` handler expression is a plain value: not a name or a
  * symbol (either can resolve to a function), not a call, not a function.
@@ -9769,8 +9775,12 @@ static void ray_register_builtins(void) {
     register_vary(  ".ipc.open",  RAY_FN_RESTRICTED,  ray_hopen_fn);
     register_unary( ".ipc.close", RAY_FN_RESTRICTED,  ray_hclose_fn);
     register_vary(  ".ipc.send",  RAY_FN_RESTRICTED,  ray_hsend_fn);
+    /* A sync request whose reply goes to a callback from the poll loop
+     * (#3167): restricted, as .ipc.send is. */
+    register_vary(  ".ipc.send.cb", RAY_FN_RESTRICTED, ray_hsend_cb_fn);
     register_binary(".ipc.post",  RAY_FN_RESTRICTED,  ray_hpost_fn);
-    /* Current connection handle inside any `.ipc.on.*` hook, -1 otherwise.
+    /* Current connection handle inside any `.ipc.on.*` hook or .ipc.send.cb
+     * callback, -1 otherwise.
      * Variadic for the `(.ipc.handle)` / `(.ipc.handle 0)` convention. */
     register_vary(  ".ipc.handle", RAY_FN_NONE,       ray_ipc_handle_fn);
     /* Every open connection as a table: read-only, so allowed under -U. */

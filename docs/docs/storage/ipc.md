@@ -237,6 +237,8 @@ The query is assembled as data: while the `(list ...)` is built, `(quote price)`
 
 Every connection queues outbound multicast bytes the socket cannot take immediately. `.ipc.post` does not use this queue: it writes its message directly, after whatever is already queued, and waits for the peer to make room when the socket cannot take it. The queue is bounded per connection: a frame that would push the backlog past the limit is refused, and for a multicast subscriber that means it is dropped from the topic and closed, so a lagging consumer learns of the loss explicitly instead of silently missing updates.
 
+Requests sent with [`.ipc.send.cb`](../namespaces/ipc.md#ipc-send-cb) use the same queue. A request that does not fit whole is refused, with nothing written. The requests waiting their turn on a connection count towards its limit, for later requests and for multicast frames alike. What a peer does not take at once of a reply this side owes on such a connection is queued even past the limit, since dropping it would break the stream. Instead the connection is no longer read while its queue, the requests waiting their turn counted, is past the limit, so the queue exceeds the limit by at most one reply.
+
 ```lisp
 (.ipc.txlimit)                 ; {bytes:268435456 frames:0} — the process default
 (.ipc.txlimit 8388608)         ; 8 MiB per connection, frames unlimited
