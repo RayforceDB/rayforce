@@ -77,6 +77,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.repl.complete` | Sorted names (builtins, keywords, session bindings) that start with a prefix |
 | `.repl.connect` | Open an IPC session and route REPL input to it |
 | `.repl.definition` | Where the function a named global holds was written: file, `(fn …)` span, text, and a digest of the loaded source |
+| `.repl.search` | Find public builtins by name, summary or usage |
 | `.repl.signature` | How a named global is called: kind, calling convention, special form, lambda parameters, documented usage; calls nothing |
 | `.sys.cmd` | Run a system command by name (`env`, `timeit`, `listen`), or else the string as a shell command, returning its exit code (128 + the signal number for a command a signal killed) |
 | `.sys.listen` | Bind an IPC listener on a TCP port (0: a free one the kernel picks); returns the listener id |
@@ -1144,6 +1145,7 @@ System interaction, metaprogramming, diagnostics, and runtime inspection.
 | `.sys.info` | nullary | — | Host and process info (cores, page size, total memory, workers, pid, hostname) | `(.sys.info)` |
 | `.idx.uses` | unary | — | Per-column count of index hits since the previous call; the first call arms the counter. See [`.idx.uses`](../namespaces/idx.md#idx-uses) | `(.idx.uses t)` → `{a:1}` |
 | `.repl.complete` | unary | — | Sorted names (builtins, keywords, session bindings) that start with a prefix. See [`.repl.complete`](../namespaces/repl.md#repl-complete) | `(.repl.complete "xas")` → `[xasc]` |
+| `.repl.search` | unary | — | Find public builtins by name, summary or usage. See [`.repl.search`](../namespaces/repl.md#repl-search) | `(.repl.search "shift")` → `[lag lead]` |
 | `.repl.signature` | unary | — | How a named global is called: kind, calling convention, special form, lambda parameters, documented usage; calls nothing. See [`.repl.signature`](../namespaces/repl.md#repl-signature) | `(at (.repl.signature 'min) 'kind)` → `'unary` |
 | `.repl.definition` | unary | restricted | Where the function a named global holds was written: file, `(fn …)` span, text, and a digest of the loaded source. See [`.repl.definition`](../namespaces/repl.md#repl-definition) | `(at (.repl.definition 'add) 'start)` → `[0 9]` |
 | `.repl.inspect` | variadic | — | Kind, type and length of a named global or member path, with its dict member or table column names and types, read from headers only. See [`.repl.inspect`](../namespaces/repl.md#repl-inspect) | `(at (.repl.inspect 't) 'keys)` → `[a b]` |
