@@ -96,6 +96,9 @@ extern int64_t ray_in_by_where_rows_for_test;   /* the rows those masks read */
 /* Test seam (query.c): the if conditions a keyless select asked over its
  * rows, a run each, to find the arm a helper's if takes (#2342). */
 extern _Thread_local int64_t ray_if_twin_probes_for_test;
+/* The calls written in the operands an update by: tried ahead of its `do`s
+ * (hoist_ahead_run, #3041). */
+extern _Thread_local int64_t ray_update_ahead_calls_for_test;
 /* Test seam (query.c, graph.c): the next graph an update output compiles
  * (update_eval_on_impl) fails the allocation of its next integer zero
  * literal (ray_const_i64), once; fired says whether it was reached.  The
@@ -2893,9 +2896,19 @@ enum {
     RAY_KSHORT_EDGES,      /* edges, counted as a run of them starts */
     RAY_KSHORT_SETUP,      /* array and mask elements reset and weights
                             * checked, likewise */
+    RAY_KSHORT_POOL,       /* found and pending paths scanned for a
+                            * duplicate or the cheapest or dearest, and
+                            * their nodes compared */
+    RAY_KSHORT_PREFIX,     /* found paths scanned for the root path of a
+                            * spur, and their nodes compared */
     RAY_KSHORT_NWORK
 };
 extern _Thread_local int64_t ray_kshort_work_for_test[RAY_KSHORT_NWORK];
+/* kshort_same_paid (traverse.c), counted as RAY_KSHORT_POOL: 1 when the
+ * paths a and b visit the same len nodes, 0 when not, -1 when cancelled.
+ * *budget is the work left before the next cancel poll. */
+int ray_kshort_same_for_test(const int64_t* fwd_tgt, const int64_t* a, const int64_t* b,
+                             int64_t len, int64_t* budget);
 extern _Thread_local int64_t ray_kshort_cancel_at_for_test[RAY_KSHORT_NWORK];
 #endif
 

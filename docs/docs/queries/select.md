@@ -789,6 +789,9 @@ arm runs, also when the condition is one value, `(> (reverse V) 1)` with `V`
 `(update {r: (if (> (reverse n) 1) (do (set c 1) (* f 3.0)) (+ f 1.0)) from:
 E})` is an empty `F64` column. When every arm has an effect and no row takes
 either, nothing gives the value a type: it is a null `I64`, written to no row.
+A helper kept as a call because of earlier statements or effects can still
+test the whole column. See [aggregate helper conditions](#aggregate-helper-conditions).
+
 The direct call evaluates both arms over a vector condition, so outside a
 query their effects happen whatever the condition holds
 ([control flow](../language/control-flow.md)).
@@ -1232,7 +1235,47 @@ statement that reads a column runs once over the column. An `if` whose
 condition is a lambda call, in place or named, with or without parameters,
 takes one arm for every row as the condition written in place does:
 `(if (g) (til 4) i)` with `g` = `(fn [] (== (first y) 'q))` is `i` when the
-first `y` is not `q`. A helper whose one statement is an `if` on conditions of
+first `y` is not `q`.
+
+<a id="aggregate-helper-conditions"></a>
+In a `select` or `update` without `by:`, an output of the form
+`(if (f x) a b)` or `(if (f x) a)` can call a helper that binds a local
+or has a side effect. When the helper returns a single comparison of an
+aggregate, it runs once when reached, before the chosen arm. The helper
+can be named or written in place and can take no arguments. This rule
+covers a direct call in a single test. It does not cover chained tests,
+an `if` inside another expression, or compound predicates such as `and`.
+A row test inside the chosen arm still runs in row order, including
+inside arithmetic or a chain of tests. The other arm runs no effect
+and raises no error of its own. If it has no effect, it still counts
+towards the type of the column.
+
+The helper can read a parameter or local of the function that runs the
+query, passed as an argument or read by a lambda written in place. Such a
+local hides a column or global of the same name. When it holds one value,
+as `k` does in `(fn [k] (select {r: (if (f x k) x 0) from: t}))`, it is
+that value. When it holds a vector, this rule does not apply and the
+query keeps its previous evaluation path.
+
+The planner checks this rule without running the helper, and it has two
+limits. The first is a shared visit count: it follows at most 1,024 helper
+calls for one condition, counting every branch it walks. A helper whose
+arms call different nested helpers therefore stops being recognised after
+about 8 levels, because the calls double at each level. The second is a
+nesting depth: a chain of helpers each calling the next is followed for
+about 60 levels. Past either limit, the query keeps its previous
+evaluation path, which can test each cell. Write the aggregate comparison
+directly to avoid both limits.
+
+For example, with `f` defined as `(fn [v] (let m (max v)) (> m 3))` and
+`x` equal to `[1 4]`, `(if (f x) x 0)` returns `[1 4]` and `m` stays local.
+The choice alone does not determine the height of a select. As a lone
+output, `(if (f x) 1 0)` still gives one value per row, `[1 1]`, while
+`(if (> (max x) 3) 1 0)` gives `[1]`. To test each row and keep per-row
+effects, compare the cell itself, as in `(fn [v] (> v 3))`. That test
+still runs per row if an earlier statement computes an unused aggregate.
+
+A helper whose one statement is an `if` on conditions of
 aggregates answers as that `if` written in the query, alone or inside
 elementwise builtins: with `g` = `(fn [] (if (> (sum i) 5) (sum i) (sum s)))`
 over a symbol column `s`, `(g)` is `[9]`, `[7]` under `where: (> i 1)`,
@@ -2312,6 +2355,10 @@ The `by:` clause groups rows by one or more key columns. Aggregation functions a
 ; GOOG     281.0       125  2
 ```
 
+A LIST or GUID column can be the only key or part of a composite key,
+including when an aggregate evaluates an expression such as
+`(sum (eval 'qty))`. The same key values group together as for `(sum qty)`.
+
 Without `asc:` or `desc:`, the order of the groups in a full grouped
 result is unspecified: it may depend on the route the engine takes,
 the row count, the data, and the number of workers, so the same query can
@@ -2713,6 +2760,30 @@ name bound to a string, a string a pure call gives) counts its characters,
 [An aggregate of a string atom](#an-aggregate-of-a-string-atom)). A
 `count` inside a call of a lambda or a helper, `(f (count 7))`, is also
 left as written.
+
+Under `by:` an atom that `eval` gives an aggregate is spread over each
+group's rows in the same way, the argument evaluated once for the whole
+query: over groups of two, one and one rows `(count (eval 'zz))` is
+`[2 1 1]`, as `(count 'zz)` is, `(sum (eval 5))` is `[10 5 5]`, and over a
+`where:` that keeps no row the column is empty and keeps the aggregate's
+type (`I64` for `count`). An aggregate that does not take the atom's type
+refuses it as it refuses such a column, `(sum (eval 'zz))` raises `type`,
+also over no rows. A string atom is one value, the whole string in every
+group: `(count (eval "zz"))` is `2` and `(count (eval "abcd"))` is `4` in
+every group. A vector or a list that `eval` gives is read by each group's
+rows, as before. Until 2026-12 an atom other than a string raised `type`
+(`at: cannot index sym`), or the `vec_new` error over no rows. A string was
+indexed by the group's row numbers as a column: a string shorter than the
+rows read raised `domain`, and with one at least as long `count` gave each
+group's row count: `(count (eval "abcd"))` over four rows in groups of two,
+one and one was `[2 1 1]`
+([#3171](https://github.com/RayforceDB/rayforce/issues/3171)).
+
+Under `by:`, `med` evaluates its source once even when `eval` gives a list
+or a vector shorter than the rows. For groups covering rows 0–1, 2 and 3,
+`(med (eval [1 2]))` gives `[1.5 0Nf 0Nf]`. Rows past the end read as null.
+Previously, effects in these sources ran twice
+([#3190](https://github.com/RayforceDB/rayforce/issues/3190)).
 
 `sum` of a symbol atom that reads no row is that symbol, as the direct
 call gives it: a quoted symbol that names no column (`(sum 'I64)`), a name
@@ -3466,6 +3537,44 @@ Apply updates only to rows matching a predicate:
 ; GOOG   203    401
 ; MSFT   110    901
 ```
+
+In an `update` with `by:`, the result of a row-dependent `if` has one value
+per row of the group, also when a helper contains the `if`. Arithmetic
+between it and a vector that is the same for every row raises `length` when
+the two lengths differ, as the direct call does. An atom, a vector of one
+element and a vector as long as the group are accepted. A cast of such a
+vector, a table's column or a dict's value (`(as 'I64 M)`, `(at t 'x)`) is
+read the same way, and so is a column in the arithmetic around the `if`:
+`(+ (g v) (+ v M))` raises too. Each group below has two rows, and `M` has
+four values:
+
+```lisp
+(set M [4 5 6 7])
+(set u4 (table [v k] (list [1 2 3 4] [0 1 0 1])))
+(set g (fn [x] (if (> x 1) (+ x x) x)))
+(update {r: (+ (g v) M) from: u4 by: k})  ; length (2 and 4)
+```
+
+Earlier versions gave one vector per row. To keep that result, use `map`:
+
+```lisp
+(at (update {r: (map (fn [x] (+ (g x) M)) v) from: u4 by: k}) 'r)
+; ([5 6 7 8] [8 9 10 11] [10 11 12 13] [12 13 14 15])
+```
+
+A vector held in a row's own cell of a list column belongs to that row: the
+arithmetic reads it whole, whatever its length. A row for which the `if`
+gives an atom instead stands for the group: with a list column `w`,
+`(+ (if (> v 1) w 0) M)` raises when a row takes the `0`. Write
+`(map (fn [x c] (+ (if (> x 1) c 0) M)) v w)` to keep a list per row.
+
+The error is raised only when a row reaches the addition. An effect written
+later in the query, such as `(do (set C 1) 1)`, does not run then, unless the
+addition reads a name it writes or code the query cannot read ahead, such as
+`eval`, comes after it.
+
+Comparisons, such as `(> (g v) M)`, and a vector taken out of a list, such as
+`(first (list M))`, still give one vector per row.
 
 Set a column to a constant for matching rows:
 

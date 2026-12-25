@@ -1,0 +1,22 @@
+;; Two renamed keys take a 256-column partitioned table past 256 (#3207).
+(.sys.exec "rm -rf /tmp/rfl_wide_3207")
+(set J (til 252))
+(set U (as 'sym (map (fn [j] (format "u%" j)) J)))
+(set W (table (concat (concat [g keep] U) [v]) (concat (concat (list [2 1 2 1] [true false true true]) (map (fn [j] (+ (til 4) j)) J)) (list [4 8 3 7]))))
+(.db.splayed.set "/tmp/rfl_wide_3207/2024.01.01/t/" W {compress: true})
+(.db.splayed.set "/tmp/rfl_wide_3207/2024.01.02/t/" W {compress: true})
+(set T (.db.parted.get "/tmp/rfl_wide_3207" 't))
+(count (cols T)) -- 256
+(set R (select {r: v s: (+ v v) from: T by: {kk: keep gg: g}}))
+(cols R) -- [kk gg r s]
+(at R 'kk) -- [true false true]
+(at R 'gg) -- [2 1 1]
+(at R 'r) -- (list [4 3 4 3] [8 8] [7 7])
+(at R 's) -- (list [8 6 8 6] [16 16] [14 14])
+(set S (select {r: v s: (+ v v) from: T by: {keep: keep g: g}}))
+(cols S) -- [keep g r s]
+(at S 'keep) -- (at R 'kk)
+(at S 'g) -- (at R 'gg)
+(at S 'r) -- (at R 'r)
+(at S 's) -- (at R 's)
+(.sys.exec "rm -rf /tmp/rfl_wide_3207")
