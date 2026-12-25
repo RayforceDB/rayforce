@@ -1,0 +1,21 @@
+;; @also-unfused
+;; @requires: posix
+;; #3196. First skips a missing value even across partition boundaries.
+(.sys.exec "rm -rf /tmp/rfl_first_3196")
+(set T (table [v d] (list [1 2] [0Nd 2024.01.02])))
+(.db.splayed.set "/tmp/rfl_first_3196/2024.01.01/t/" (take T 1) "/tmp/rfl_first_3196/.sym")
+(.db.splayed.set "/tmp/rfl_first_3196/2024.01.02/t/" T "/tmp/rfl_first_3196/.sym")
+(set S (.db.splayed.get "/tmp/rfl_first_3196/2024.01.02/t/"))
+(set P (.db.parted.get "/tmp/rfl_first_3196/" 't))
+(set aggs (fn [t] (select {r: (avg (first d)) m: (med (first d)) x: (max v) from: t})))
+(set expected (table [r m x] (list [8767.0] [8767.0] [2])))
+(aggs S) -- expected
+(aggs P) -- expected
+(set en (fn [t] (select {r: (med (first d)) n: (enlist 7) from: t where: (> v 1)})))
+(en S) -- (table [r n] (list [8767.0] [7]))
+(en P) -- (table [r n] (list [8767.0] [7]))
+(set ls (fn [t] (select {r: (avg (first d)) n: (list 1 2) from: t where: (> v 1)})))
+(ls S) -- (table [r n] (list [8767.0] (list (list 1 2))))
+(ls P) -- (table [r n] (list [8767.0] (list (list 1 2))))
+(try (select {r: (med (first d)) from: P asc: v}) (fn [e] (at e 'code))) -- 'schema
+(.sys.exec "rm -rf /tmp/rfl_first_3196")

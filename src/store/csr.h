@@ -80,9 +80,10 @@ static inline int64_t* ray_csr_neighbors(ray_csr_t* csr, int64_t node, int64_t* 
     return &t[o[node]];
 }
 
-/* What k-shortest need not check again.  Its check, a pass over every edge,
- * is that the edges kept read rows inside the weight column and no negative
- * weight; weights_ok is the column and rows_ok the rowmap that passed it.
+/* What Dijkstra and k-shortest need not check again.  Their check, a pass
+ * over every edge, is that the edges kept read rows inside the weight column
+ * and no negative weight; weights_ok is the column and rows_ok the rowmap
+ * that passed it.
  *
  * The CSR holds a reference of its own to both, so while they are named here
  * neither address can come to be another vector, and a write through the

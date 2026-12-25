@@ -7257,6 +7257,88 @@ static test_result_t test_pool_elementwise_routes(void) {
     PASS();
 }
 
+/* The two fills test/rfl/collection/wide_atomic_results.rfl times (#3186),
+ * over its 500000-cell operands, with the route each takes: under a pool
+ * of 4 the I64 vector is one typed pass over the pool (one tick) and the
+ * LIST keeps the boxed mapper (no tick, a LIST of i64 atoms holding the
+ * typed cells); with no workers (a total of 1) the typed pass runs on
+ * this thread, its cells the same, and records no tick, so a serial run
+ * cannot pass for a pooled one. */
+typedef struct {
+    uint32_t workers;           /* total workers the pool reported */
+    int      ticks[2];          /* pooled maps: typed, boxed */
+    int8_t   type[2];
+    int64_t  len[2];
+    bool     typed_cells;       /* typed cells equal BIG's */
+    bool     boxed_cells;       /* each boxed cell an i64 atom of the typed cell */
+} fill_route_t;
+
+static void fill_route_run(uint32_t total, fill_route_t* o) {
+    memset(o, 0, sizeof *o);
+    ray_pool_destroy();
+    if (ray_pool_init_total(total) != RAY_OK) return;
+    o->workers = ray_pool_total_workers(ray_pool_get());
+    ray_t* r = ray_eval_str("(do (set BIG (% (* (til 500000) 7919) 100000))"
+                            " (set BIGL (as 'LIST (fill 0Nl BIG))) 0)");
+    bool setup_ok = r && !RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_t* big = setup_ok ? ray_eval_str("BIG") : NULL;
+    static const char* const forms[2] = { "(fill 0 BIG)", "(fill 0 BIGL)" };
+    ray_t* got[2] = { NULL, NULL };
+    for (int k = 0; k < 2 && setup_ok; k++) {
+        g_ray_profile.active = true;
+        g_ray_profile.n = 0;
+        got[k] = ray_eval_str(forms[k]);
+        o->ticks[k] = cdb_ticks("eval: fill / min / max over the pool");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        if (got[k] && !RAY_IS_ERR(got[k])) { o->type[k] = got[k]->type; o->len[k] = got[k]->len; }
+    }
+    o->typed_cells = pool_vec_same(got[0], big);
+    if (o->typed_cells && got[1] && !RAY_IS_ERR(got[1]) && got[1]->type == RAY_LIST &&
+        got[1]->len == got[0]->len) {
+        const int64_t* t = (const int64_t*)ray_data(got[0]);
+        o->boxed_cells = true;
+        for (int64_t i = 0; i < got[1]->len && o->boxed_cells; i++) {
+            ray_t* c = ray_list_get(got[1], i);
+            o->boxed_cells = c && c->type == -RAY_I64 && c->i64 == t[i];
+        }
+    }
+    for (int k = 0; k < 2; k++)
+        if (got[k] && RAY_IS_ERR(got[k])) ray_error_free(got[k]); else if (got[k]) ray_release(got[k]);
+    if (big && RAY_IS_ERR(big)) ray_error_free(big); else if (big) ray_release(big);
+    r = ray_eval_str("(do (set BIG 0) (set BIGL 0) 0)");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_error_clear();
+}
+
+static test_result_t test_fill_timing_routes(void) {
+    int64_t cores = ray_pool_get() ? (int64_t)ray_pool_total_workers(ray_pool_get()) : 1;
+    fill_route_t pooled, serial;
+    fill_route_run(4, &pooled);
+    fill_route_run(1, &serial);
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total((uint32_t)cores), RAY_OK);
+    const fill_route_t* rs[2] = { &pooled, &serial };
+    static const char* const name[2] = { "pooled", "serial" };
+    static const uint32_t want_workers[2] = { 4, 1 };
+    static const int want_typed_ticks[2] = { 1, 0 };
+    for (int i = 0; i < 2; i++) {
+        const fill_route_t* o = rs[i];
+        TEST_ASSERT_FMT(o->workers == want_workers[i], "%s: %u workers", name[i], o->workers);
+        TEST_ASSERT_FMT(o->type[0] == RAY_I64 && o->len[0] == 500000,
+                        "%s typed: type %d, %lld cells", name[i], o->type[0], (long long)o->len[0]);
+        TEST_ASSERT_FMT(o->ticks[0] == want_typed_ticks[i],
+                        "%s typed: %d pooled maps", name[i], o->ticks[0]);
+        TEST_ASSERT_FMT(o->typed_cells, "%s typed: cells differ from BIG", name[i]);
+        TEST_ASSERT_FMT(o->type[1] == RAY_LIST && o->len[1] == 500000,
+                        "%s boxed: type %d, %lld cells", name[i], o->type[1], (long long)o->len[1]);
+        TEST_ASSERT_FMT(o->ticks[1] == 0, "%s boxed: %d pooled maps", name[i], o->ticks[1]);
+        TEST_ASSERT_FMT(o->boxed_cells, "%s boxed: cells are not the typed cells as i64 atoms", name[i]);
+    }
+    PASS();
+}
+
 /* (div (til n) m) as an I64 vector filled directly: the sorted 10 M-row
  * keys below, which the integer `div` over 10 M rows made in half a second
  * each.  cdr_same checks a fill against its Rayfall form over the first
@@ -9225,7 +9307,38 @@ static test_result_t test_comoment_random_search(void) { return comom_search_run
 static test_result_t test_comoment_outside_search(void) { return comom_search_run(true); }
 
 
+/* A shadowed quote makes the planner use its private literal head.
+ * Run just the count rewrite, once to fold and once to check stability. */
+static test_result_t test_count_atom_idempotent(void) {
+    ray_t* tbl = ray_eval_str("(table [v] (list [1 2]))");
+    ray_t* outs = ray_eval_str("['r]");
+    ray_t* expr = ray_eval_str("(quote (count (+ 3 4)))");
+    TEST_ASSERT_TRUE(tbl && !RAY_IS_ERR(tbl) && tbl->type == RAY_TABLE);
+    TEST_ASSERT_TRUE(outs && !RAY_IS_ERR(outs) && outs->type == RAY_SYM);
+    TEST_ASSERT_TRUE(expr && !RAY_IS_ERR(expr) && expr->type == RAY_LIST);
+    TEST_ASSERT_EQ_I(ray_env_push_scope(), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set_local(ray_sym_intern("quote", 5), tbl), RAY_OK);
+
+    int first = 0, second = 0;
+    ray_t* folded = ray_query_test_count_atom(expr, tbl, outs, true, &first);
+    TEST_ASSERT_TRUE(folded && !RAY_IS_ERR(folded) && folded != expr);
+    ray_t* again = ray_query_test_count_atom(folded, tbl, outs, false, &second);
+    ray_env_pop_scope();
+    bool same = again == folded;
+    if (again && RAY_IS_ERR(again)) ray_error_free(again);
+    else if (again) ray_release(again);
+    ray_release(folded);
+    ray_release(expr);
+    ray_release(outs);
+    ray_release(tbl);
+    TEST_ASSERT_EQ_I(first, 1);
+    TEST_ASSERT_EQ_I(second, 0);
+    TEST_ASSERT_TRUE(same);
+    PASS();
+}
+
 const test_entry_t agg_contract_entries[] = {
+    { "agg_contract/count_atom_idempotent", test_count_atom_idempotent, contract_setup, contract_teardown },
     { "agg_contract/card_estimate", test_card_estimate, contract_setup, contract_teardown },
     { "agg_contract/cd_route", test_cd_route, contract_setup, contract_teardown },
     { "agg_contract/cd_gate_cancel_at_dispatch", test_cd_gate_cancel_at_dispatch, contract_setup, contract_teardown },
@@ -9248,6 +9361,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/len_key_rowwise", test_len_key_rowwise, contract_setup, contract_teardown },
     { "agg_contract/cd_large_group_pool", test_cd_large_group_pool, contract_setup, contract_teardown },
     { "agg_contract/pool_elementwise_routes", test_pool_elementwise_routes, contract_setup, contract_teardown },
+    { "agg_contract/fill_timing_routes", test_fill_timing_routes, contract_setup, contract_teardown },
     { "agg_contract/empty_inference_errors", test_empty_inference_errors, contract_setup, contract_teardown },
     { "agg_contract/empty_group_restricted_probe", test_empty_group_restricted_probe, contract_setup, contract_teardown },
     { "agg_contract/nth_bounds", test_nth_bounds, contract_setup, contract_teardown },

@@ -131,3 +131,10 @@
 (at (select {r: (count (+ (at (rand 1 10) 0) 1)) from: t by: w}) 'r) -- [2 1 1]
 (set short (fn [] 1 [8 9]))
 (at (select {r: (count (+ (short) 1)) from: t by: w}) 'r) -- [2 2 2]
+
+;; Folding a deterministic scalar outside the purity whitelist still gives one.
+(at (select {r: (count (at (rotate [7 8 9] 1) 0)) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (at (rotate [7 8 9] 1) 0)) from: t by: w where: (< v 4)}) 'r) -- [1 1]
+(at (select {r: (count (strlen (format "%" 7))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (strlen (format "%" 7))) from: t by: w where: (< v 4)}) 'r) -- [1 1]
+(at (select {r: (count (do (at (rand 1 10) 0) 7)) from: t by: w}) 'r) -- [1 1 1]

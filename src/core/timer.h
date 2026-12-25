@@ -34,6 +34,11 @@ typedef struct {
     int64_t exp_ms;   /* next fire deadline, monotonic ms */
     int64_t num;      /* 0 = forever; >=1 = remaining fires (decremented each fire) */
     ray_t*  fn;       /* retained 1-arity lambda */
+    /* Non-NULL only for the runtime's own timers (ray_timers_add_internal):
+     * their owner, and what marks them as not the user's to delete.  The
+     * one field added for them: the record is 48 bytes, 40 without it; a
+     * record is one ray_sys_alloc either way, a page each. */
+    void*   ctx;
 } ray_timer_t;
 
 /* One active callback invocation.  Lives on the dispatcher's stack; frames
@@ -65,12 +70,29 @@ void ray_timers_destroy(ray_timers_t* t);
  * Returns the new id (>= 0) on success, -1 on allocation failure. */
 int64_t ray_timers_add(ray_timers_t* t, int64_t tic_ms, int64_t num, ray_t* fn);
 
+/* The same, for a timer the runtime keeps for itself (an IPC deadline):
+ * ray_timers_del_user does not remove it, so `.time.timer.del` with its id
+ * cannot switch a deadline off.  `ctx` (not NULL) is what
+ * ray_timers_firing_ctx gives its callback while it runs. */
+int64_t ray_timers_add_internal(ray_timers_t* t, int64_t tic_ms, int64_t num, ray_t* fn,
+                                void* ctx);
+
+/* The ctx of the internal timer whose callback runs innermost on this
+ * thread, of any heap; NULL when none runs.  For the internal callback's own
+ * use, at its start: a user's timer fired inside it is not tracked (an
+ * ordinary fire costs no more than a test of ctx). */
+void* ray_timers_firing_ctx(void);
+
 /* Remove the timer with `id`.  Releases its lambda.
  * Returns true if found+removed, false otherwise.  The timer whose callback
  * is running, and any suspended one further out in a nested dispatch, is out
  * of the heap; deleting it only marks its frame dead.  The callback keeps its
  * lambda until it returns, then the timer is freed, not re-armed. */
 bool ray_timers_del(ray_timers_t* t, int64_t id);
+
+/* ray_timers_del for an id a user gave (`.time.timer.del`): false, with
+ * nothing removed, for an internal timer. */
+bool ray_timers_del_user(ray_timers_t* t, int64_t id);
 
 /* Deadline (monotonic ms) of the soonest-firing timer, or INT64_MAX if empty. */
 int64_t ray_timers_next_deadline_ms(ray_timers_t* t);

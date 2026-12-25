@@ -1,0 +1,37 @@
+;; @requires: posix
+;; #3205: the same grouped and nested queries on both sides of 256 columns.
+(set root (format "/tmp/rfl_wide_filter_%" (get (.sys.info) 'pid)))
+(.sys.exec (format "rm -rf %" root)) -- 0
+(set i (til 8192))
+(set mk (fn [n] (table (concat [g keep s v] (as 'SYMBOL (map (fn [j] (format "c%" j)) (til n)))) (concat (list (% i 128) (< i 4096) (take ["a" "b"] 8192) (% i 8)) (map (fn [j] (+ j i)) (til n))))))
+(set saveWide (fn [w] (.db.splayed.set (format "%/%/2024.01.01/t/" root w) (mk (- w 5)) {compress: true}) (.db.splayed.set (format "%/%/2024.01.02/t/" root w) (mk (- w 5)) {compress: true})))
+(count (map saveWide [256 257])) -- 2
+(set A (.db.parted.get (format "%/256" root) 't))
+(set B (.db.parted.get (format "%/257" root) 't))
+(count (key A)) -- 256
+(count (key B)) -- 257
+(set byString (fn [T] (select {r: (sum v) from: T where: (< g 64) by: s asc: s})))
+(set byPair (fn [T] (select {r: (count (distinct v)) from: T where: (< g 64) by: [g keep]})))
+(set groupedRows (fn [T] (select {r: v from: T where: (< g 64) by: [g keep]})))
+(set outerSum (fn [T] (select {r: (sum v) from: (select {from: T where: (< g 64)})})))
+(at (byString A) 'r) -- [12288 16384]
+(sum (at (byPair A) 'r)) -- 128
+(sum (raze (at (groupedRows A) 'r))) -- 28672
+(at (outerSum A) 'r) -- [28672]
+(ser (byString B)) -- (ser (byString A))
+(ser (byPair B)) -- (ser (byPair A))
+(ser (groupedRows B)) -- (ser (groupedRows A))
+(ser (outerSum B)) -- (ser (outerSum A))
+;; A formal hides its column only in the body. The argument still reads
+;; c0, and a free v in the body reads the group even with a global v.
+(set v 999)
+(sum (at (select {r: ((fn [c0] (sum c0)) c0) from: B where: (< g 64) by: [g keep]}) 'r)) -- (sum (at (select {r: (sum c0) from: B where: (< g 64) by: [g keep]}) 'r))
+(set withOffset (fn [offset] (sum (at (select {r: ((fn [c0] (+ offset (sum (+ c0 v)))) 0) from: B where: (< g 64) by: [g keep]}) 'r))))
+(withOffset 1) -- 28800
+(.sys.exec (format "rm -rf %" root)) -- 0
+
+;; The reference collector skips (quote v) by spelling, even if quote
+;; now calls a builtin that needs the group's v rather than the global.
+(set t (table [g keep v] (list [1 1 2 2] [true true false false] [2 3 4 5])))
+(set quote sum)
+(sum (at (select {r: ((fn [] (quote v))) from: t where: (< g 2) by: [g keep]}) 'r)) -- 5

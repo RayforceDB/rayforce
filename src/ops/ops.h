@@ -100,7 +100,11 @@ bool     ray_interrupt_pending(void);
 /* The IPC request cancel (src/lang/eval.c, #1623): a client's cancel byte
  * for the request a server evaluates is honoured only on the thread
  * evaluating it, never consumed or cleared by a client thread. */
-typedef struct { const void* thread; bool cancelled; } ray_cancel_save_t;
+typedef struct {
+    const void* thread;
+    bool        cancelled;
+    bool        process;     /* begin cleared a process cancel; end leaves it cleared */
+} ray_cancel_save_t;
 void     ray_cancel_request(void);            /* async-signal-safe */
 bool     ray_request_cancelled(void);         /* for the calling thread */
 void     ray_cancel_request_begin(ray_cancel_save_t* save);
@@ -1609,6 +1613,14 @@ extern _Thread_local uint32_t ray_if_cell_seen;
  * cell by the plan's reduction of each group, which is not always the
  * direct call's cell (if_cell_check). */
 bool ray_if_in_update_by(void);
+/* Grouped update's row pass (#3041): is it reading a row now, and the length
+ * error of an atom standing for the group's rows against a vector free of them. */
+bool ray_update_group_row_active(void);
+ray_t* ray_update_group_arith_error(ray_t* left, ray_t* right, const ray_t* outer);
+/* The arithmetic call the row pass is in (eval.c): a column's cell inside
+ * one that holds an `if` stands for the group's rows too. */
+#define RAY_UPDATE_NO_OUTER ((const ray_t*)&ray_update_row_outer)
+extern _Thread_local const ray_t* ray_update_row_outer;
 /* A shared value kept with rows made from a stand-in (#2268): `mask`, a
  * BOOL vector of its rows or a BOOL atom for every row; t, out and side,
  * the cell's type, the `if`'s, the arm, for the error */

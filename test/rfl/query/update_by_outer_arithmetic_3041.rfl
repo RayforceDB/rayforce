@@ -1,0 +1,371 @@
+;; Grouped arithmetic over a row-dependent if, written out or in a helper,
+;; reads the if's value as the group's rows: a vector of another length is the
+;; length error the direct call raises, not one vector per row (#3041).
+(set M [4 5 6 7])
+(set u4 (table [v k] (list [1 2 3 4] [0 1 0 1])))
+(set contiguous (table [v k] (list [1 2 3 4] [0 0 1 1])))
+(set mixed (table [v k] (list [1 2 3 4 5 6] [0 0 0 0 1 1])))
+(set triples (table [v k] (list [1 2 3 4 5 6] [0 1 0 1 0 1])))
+(set cells (table [v k w] (list [1 2 3 4] [0 1 0 1] (list [1 2 3 4] [5 6 7 8] [9 10 11 12] [13 14 15 16]))))
+(set g (fn [x] (if (> x 1) (+ x x) x)))
+(set h (fn [x] (+ (g x) M)))
+(set E (fn [e] (list (at e 'code) (at e 'msg))))
+(set L24 (list 'length "expr eval: binary op operand lengths must match, got 2 and 4"))
+(set L42 (list 'length "expr eval: binary op operand lengths must match, got 4 and 2"))
+
+(+ (g [1 3]) M) !- length
+(try (update {r: (+ v M) from: u4 by: k}) E) -- L24
+(try (update {r: (+ (g v) M) from: u4 by: k}) E) -- L24
+(try (update {r: (- M (g v)) from: u4 by: k}) E) -- L42
+(try (update {r: (+ (if (> v 1) (+ v v) v) M) from: u4 by: k}) E) -- L24
+(try (update {r: (- M (if (> v 1) (+ v v) v)) from: u4 by: k}) E) -- L42
+(try (update {r: (h v) from: u4 by: k}) E) -- L24
+(try (update {r: (* (g v) [4 5 6]) from: u4 by: k}) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (update {r: (+ (* (g v) 2) M) from: u4 by: k}) E) -- L24
+(try (update {r: (+ (g v) (reverse M)) from: u4 by: k}) E) -- L24
+(try (update {r: (if (> v 1) (+ (g v) M) v) from: u4 by: k}) E) -- L24
+(try (update {r: (+ (g v) M) from: contiguous by: k}) E) -- L24
+(try (update {r: (+ (g v) M) from: mixed by: k}) E) -- L24
+(try (update {r: (+ (g v) [1 2 3 4]) from: mixed by: k}) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4")
+(try (update {r: (+ (g v) M) from: triples by: k}) E) -- (list 'length "expr eval: binary op operand lengths must match, got 3 and 4")
+
+;; an atom, one element and the group's own length broadcast as before
+(at (update {r: (+ (g v) 10) from: u4 by: k}) 'r) -- [11 14 16 18]
+(at (update {r: (+ (g v) [10]) from: u4 by: k}) 'r) -- [11 14 16 18]
+(at (update {r: (+ (g v) [10 20]) from: u4 by: k}) 'r) -- [11 14 26 28]
+(at (update {r: (+ (g v) [10 20]) from: contiguous by: k}) 'r) -- [11 24 16 28]
+(at (update {r: (+ (g v) (reverse [20 10])) from: u4 by: k}) 'r) -- (list [11 21] [14 24] [16 26] [18 28])
+
+;; what is built per row, or not grouped, is unchanged
+(at (update {r: (list (g v) M) from: u4 by: k}) 'r) -- (list (list 1 M) (list 4 M) (list 6 M) (list 8 M))
+(at (update {r: (map (fn [x] (+ (g x) M)) v) from: u4 by: k}) 'r) -- (list [5 6 7 8] [8 9 10 11] [10 11 12 13] [12 13 14 15])
+(at (update {r: (+ (g v) M) from: u4}) 'r) -- [5 9 12 15]
+;; The local M shadows the global in this expression, but not inside h.
+(at (update {r: (do (let M v) (+ (g v) M)) from: u4 by: k}) 'r) -- [2 6 9 12]
+(try (update {r: (do (let M v) (h v)) from: u4 by: k}) E) -- L24
+(at (update {r: (> (g v) M) from: u4 by: k}) 'r) -- (list [false false false false] [false false false false] [true true false false] [true true true true])
+
+;; a vector a row's own list cell holds is that row's value, on either side,
+;; read as it is, computed on, or handed to a helper
+(at (update {r: (+ (g v) w) from: cells by: k}) 'r) -- (list [2 3 4 5] [9 10 11 12] [15 16 17 18] [21 22 23 24])
+(at (update {r: (+ w (g v)) from: cells by: k}) 'r) -- (list [2 3 4 5] [9 10 11 12] [15 16 17 18] [21 22 23 24])
+(at (update {r: (- w (g v)) from: cells by: k}) 'r) -- (list [0 1 2 3] [1 2 3 4] [3 4 5 6] [5 6 7 8])
+(at (update {r: (- (g v) (+ w 0)) from: cells by: k}) 'r) -- (list [0 -1 -2 -3] [-1 -2 -3 -4] [-3 -4 -5 -6] [-5 -6 -7 -8])
+(at (update {r: (+ (g v) (reverse w)) from: cells by: k}) 'r) -- (list [5 4 3 2] [12 11 10 9] [18 17 16 15] [24 23 22 21])
+(at (update {r: (- (reverse w) (g v)) from: cells by: k}) 'r) -- (list [3 2 1 0] [4 3 2 1] [6 5 4 3] [8 7 6 5])
+(at (update {r: (+ (g v) (til v)) from: u4 by: k}) 'r) -- (list [1] [4 5] [6 7 8] [8 9 10 11])
+(set ad (fn [a b] (+ a b)))
+(do (set C 0) (set D 0))
+(at (update {r: (if (> v 0) (do (set C (+ C 1)) (ad (g v) w)) v) from: cells by: k}) 'r) -- (list [2 3 4 5] [9 10 11 12] [15 16 17 18] [21 22 23 24])
+C -- 4
+(do (set C 0) (set D 0))
+(at (update {r: (if (> v 0) (do (set C (+ C 1)) (ad w (g v))) v) from: cells by: k}) 'r) -- (list [2 3 4 5] [9 10 11 12] [15 16 17 18] [21 22 23 24])
+C -- 4
+(do (set C 0) (set D 0))
+(at (update {r: (if (> v 0) (do (set C (+ C 1)) (do (let y w) (+ (g v) y))) v) from: cells by: k}) 'r) -- (list [2 3 4 5] [9 10 11 12] [15 16 17 18] [21 22 23 24])
+C -- 4
+(try (update {r: (+ (g v) M) from: cells by: k}) E) -- L24
+(try (update {r: (- M (g v)) from: cells by: k}) E) -- L42
+
+;; in an arm with an effect the first row to reach it raises
+(do (set C 0) (set D 0))
+(try (update {r: (if (> v 0) (do (set C (+ C 1)) (+ (g v) M)) v) from: u4 by: k}) E) -- L24
+C -- 1
+(do (set C 0) (set D 0))
+(try (update {r: (if (> v 0) (do (set C (+ C 1)) (h v)) v) from: u4 by: k}) E) -- L24
+C -- 1
+(do (set C 0) (set D 0))
+(try (update {r: (if (> v 0) (do (set C (+ C 1)) (ad (g v) M)) v) from: u4 by: k}) E) -- L24
+C -- 1
+(do (set C 0) (set D 0))
+(try (update {r: (if (> v 0) (do (set C (+ C 1)) (ad M (g v))) v) from: u4 by: k}) E) -- L42
+C -- 1
+(do (set C 0) (set D 0))
+(try (update {r: (if (> v 0) (do (set C (+ C 1)) (do (let y M) (+ (g v) y))) v) from: u4 by: k}) E) -- L24
+C -- 1
+
+;; an arm no row takes raises nothing and runs nothing; a try answers
+(do (set C 0) (set D 0))
+(at (update {r: (if (> v 9) (do (set C (+ C 1)) (+ (g v) M)) v) from: u4 by: k}) 'r) -- [1 2 3 4]
+C -- 0
+(at (update {r: (+ (if false (+ (g v) M) v) 1) from: u4 by: k}) 'r) -- [2 3 4 5]
+(at (update {r: (try (+ (g v) M) (fn [e] -1)) from: u4 by: k}) 'r) -- [-1 -1 -1 -1]
+(do (set C 0) (set D 0))
+(at (update {r: (+ (try (+ (g v) M) (fn [e] -1)) (do (set C (+ C 1)) C)) from: u4 by: k}) 'r) -- [0 0 0 0]
+C -- 1
+
+;; the first error wins
+(try (update {r: (+ (+ (g v) M) 'oops) from: u4 by: k}) E) -- L24
+(update {r: (+ (+ v 'oops) (+ (g v) M)) from: u4 by: k}) !- type
+(try (update {r: (+ (g v) M) s: (+ v 'oops) from: u4 by: k}) E) -- L24
+(try (update {r: (+ (g v) M) s: (do (+ 1 'oops) 1) from: u4 by: k}) E) -- L24
+(try (update {r: (+ (+ (g v) M) (do (+ 1 'oops) 1)) from: u4 by: k}) E) -- L24
+(do (set C 0) (update {q: (+ v 'oops) r: (+ (g v) M) s: (do (set C 1) 1) from: u4 by: k})) !- type
+C -- 0
+
+;; a later effect the mismatch does not depend on does not run: in the same
+;; output, in another, past a helper or an earlier effect, which does
+(do (set C 0) (set D 0))
+(try (update {r: (+ (+ (g v) M) (do (set C 1) 1)) from: u4 by: k}) E) -- L24
+C -- 0
+(do (set C 0) (set D 0))
+(try (update {r: (+ (h v) (do (set C 1) 1)) from: u4 by: k}) E) -- L24
+C -- 0
+(do (set C 0) (set D 0))
+(try (update {r: (+ (+ 1 (+ (g v) M)) (* 2 (do (set C 1) 1))) from: u4 by: k}) E) -- L24
+C -- 0
+(do (set C 0) (set D 0))
+(try (update {r: (+ (- M (g v)) (do (set C 1) 1)) from: u4 by: k}) E) -- L42
+C -- 0
+(do (set C 0) (set D 0))
+(try (update {r: (+ (+ (do (set C 1) 1) (+ (g v) M)) (do (set D 1) 1)) from: u4 by: k}) E) -- L24
+C -- 1
+D -- 0
+(do (set C 0) (set D 0))
+(try (update {r: (+ (g v) M) s: (do (set C 1) 1) from: u4 by: k}) E) -- L24
+C -- 0
+(do (set C 0) (set D 0))
+(try (update {r: (h v) s: (do (set C 1) 1) from: u4 by: k}) E) -- L24
+C -- 0
+(do (set C 0) (set D 0))
+(try (update {q: (do (set C 1) v) r: (+ (g v) M) s: (do (set D 1) 1) from: u4 by: k}) E) -- L24
+C -- 1
+D -- 0
+(do (set C 0) (set D 0))
+(try (update {q: (if (> v 0) (do (set C (+ C 1)) v) v) r: (+ (g v) M) s: (do (set D 1) 1) from: u4 by: k}) E) -- L24
+C -- 4
+D -- 0
+(do (set C 0) (set D 0))
+(at (update {r: (+ (+ (g v) [10 20]) (do (set C (+ C 1)) 1)) from: u4 by: k}) 'r) -- [12 15 27 29]
+C -- 1
+
+;; a later write an operand reads is made once, and read
+(do (set C 0) (set D 0))
+(at (update {r: (+ (if (== C 0) (+ (g v) M) v) (do (set C 1) 1)) from: u4 by: k}) 'r) -- [2 3 4 5]
+C -- 1
+(do (set C 0) (set D 0))
+(try (update {r: (+ (if (== C 1) (+ (g v) M) v) (do (set C 1) 1)) from: u4 by: k}) E) -- L24
+C -- 1
+(do (set C 0) (set D 0))
+(at (update {r: (if (== C 0) (+ (g v) M) v) s: (do (set C 1) 1) from: u4 by: k}) 'r) -- [1 2 3 4]
+C -- 1
+(do (set C 0) (set D 0))
+(try (update {r: (if (== C 1) (+ (g v) M) v) s: (do (set C 1) 1) from: u4 by: k}) E) -- L24
+C -- 1
+(do (set C 0) (set D 0))
+(try (update {r: (+ (+ (if (== C 1) (+ (g v) M) v) (do (set C 1) 1)) (do (set D 1) 1)) from: u4 by: k}) E) -- L24
+C -- 1
+D -- 0
+(do (set C 0) (set D 0))
+(at (update {r: (+ (+ (if (== C 0) (+ (g v) M) v) (do (set D 1) 1)) (do (set C 1) 1)) from: u4 by: k}) 'r) -- [3 4 5 6]
+C -- 1
+D -- 1
+(set seen (fn [x] (if (== C 0) (+ (g x) M) x)))
+(set write (fn [y] (set C y)))
+(do (set C 0) (set D 0))
+(at (update {r: (+ (seen v) (do (write 1) 1)) from: u4 by: k}) 'r) -- [2 3 4 5]
+C -- 1
+(do (set C 0) (set D 0))
+(at (update {r: (+ (let M [1 2]) (+ (+ (g v) M) (do (set C 1) 1))) from: u4 by: k}) 'r) -- [4 7 11 13]
+C -- 1
+
+;; aggregates spread and slice as before beside a later effect, which runs once
+(at (update {r: (+ (+ (g v) (reverse [20 10])) (do (let z 5) (sum z))) from: u4 by: k}) 'r) -- [21 24 36 38]
+(do (set C 0) (set D 0))
+(at (update {r: (+ (if false (+ (g v) M) v) (sum (do (set C (+ C 1)) M))) from: u4 by: k}) 'r) -- [11 14 13 16]
+C -- 1
+(do (set C 0) (set D 0))
+(at (update {r: (+ (+ C (+ (g v) (reverse [20 10]))) (sum (do (set C (+ C 1)) 1))) from: u4 by: k}) 'r) -- [14 17 29 31]
+C -- 1
+(do (set C 0) (set D 0))
+(at (update {r: (+ (sum (if (> v 0) v (h v))) (do (set C (+ C 1)) 1)) from: u4 by: k}) 'r) -- [5 7 5 7]
+C -- 1
+(do (set C 0) (set D 0))
+(at (update {r: (+ (sum (if (> v 0) v (h v))) (do (set C (+ C 1)) v)) from: u4 by: k}) 'r) -- [5 8 7 10]
+C -- 1
+(do (set C 0) (set D 0))
+(at (update {r: (sum (if (> v 0) v (h v))) s: (do (set C (+ C 1)) C) from: u4 by: k}) 's) -- [1 1 1 1]
+C -- 1
+(do (set C 0) (set D 0))
+(at (update {r: (+ (+ (g v) (reverse [20 10])) (do (set C (+ C 1)) C)) from: u4 by: k}) 'r) -- (list [12 22] [15 25] [17 27] [19 29])
+C -- 1
+(do (set C 0) (set D 0))
+(at (update {r: (+ (if false (+ (g v) M) v) (do (set C (+ C 1)) [5])) from: u4 by: k}) 'r) -- [6 7 8 9]
+C -- 1
+(do (set C 0) (set D 0))
+(at (update {r: (+ (if (> C 5) (h v) v) (do (set C (+ C 1)) [5])) from: u4 by: k}) 'r) -- [6 7 8 9]
+C -- 1
+(do (set C 0) (set D 0))
+(at (update {r: (+ (if false (+ (g v) M) v) (do (let z [5]) (set C (+ C 1)) z)) from: u4 by: k}) 'r) -- [6 7 8 9]
+C -- 1
+(do (set C 0) (set D 0))
+(at (update {r: (+ (if false (+ (g v) [10 20]) v) (do (set C (+ C 1)) [5])) from: mixed by: k}) 'r) -- [6 7 8 9 10 11]
+C -- 1
+
+;; a helper shared at every level is tried once, not once per use
+(set q (fn [x] (if (> x 100) (+ (+ x x) (+ (+ x x) x)) (+ x 1))))
+(do (set C 0) (set D 0))
+(at (update {r: (+ (q (q (q (q (q (q (q (q (q (q (q (q v)))))))))))) (do (set C (+ C 1)) 1)) from: u4 by: k}) 'r) -- [14 15 16 17]
+C -- 1
+(do (set C 0) (set D 0))
+(try (update {r: (+ (+ (q (q (q (q (q (q (q (q (q (q (q (q v)))))))))))) M) (do (set C 1) 1)) from: u4 by: k}) E) -- L24
+C -- 0
+
+;; a cast, a table's column and a dict's value are one vector for every row
+;; too, the type or key written or in a name; a row's cell, cast or not, is not
+(set columns (table [x y] (list [4 5 6 7] [1 2 3 4])))
+(set vectors (dict ['a 'b] (list [4 5 6 7] [10 20])))
+(set ty 'I64)
+(try (update {r: (+ (g v) (as 'I64 M)) from: u4 by: k}) E) -- L24
+(try (update {r: (+ (g v) (as 'F64 [1 2 3 4])) from: u4 by: k}) E) -- L24
+(try (update {r: (+ (g v) (as ty M)) from: u4 by: k}) E) -- L24
+(try (update {r: (- (as 'I64 M) (g v)) from: u4 by: k}) E) -- L42
+(try (update {r: (+ (g v) (at columns 'x)) from: u4 by: k}) E) -- L24
+(try (update {r: (+ (g v) (at vectors 'a)) from: u4 by: k}) E) -- L24
+(at (update {r: (+ (g v) (at vectors 'b)) from: u4 by: k}) 'r) -- (list [11 21] [14 24] [16 26] [18 28])
+(at (update {r: (+ (g v) (as 'I64 10)) from: u4 by: k}) 'r) -- [11 14 16 18]
+(at (update {r: (+ (g v) (as 'F64 w)) from: cells by: k}) 'r) -- (list [2.0 3.0 4.0 5.0] [9.0 10.0 11.0 12.0] [15.0 16.0 17.0 18.0] [21.0 22.0 23.0 24.0])
+(at (update {r: (+ (g v) (eval (parse "w"))) from: cells by: k}) 'r) -- (list [2 3 4 5] [9 10 11 12] [15 16 17 18] [21 22 23 24])
+(at (update {r: (+ (g v) (eval (quote (+ w 0)))) from: cells by: k}) 'r) -- (list [2 3 4 5] [9 10 11 12] [15 16 17 18] [21 22 23 24])
+
+;; so a column in arithmetic beside such an if stands for the group's rows
+(try (update {r: (+ (g v) (+ v M)) from: u4 by: k}) E) -- L24
+(try (update {r: (+ (+ v M) (g v)) from: u4 by: k}) E) -- L24
+(try (update {r: (+ (g v) (- M v)) from: u4 by: k}) E) -- L42
+(try (update {r: (+ (g v) (* v [1 2 3])) from: u4 by: k}) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (update {r: (+ (+ v M) (+ (g v) 'oops)) from: u4 by: k}) E) -- L24
+(at (update {r: (+ (g v) (+ v w)) from: cells by: k}) 'r) -- (list [3 4 5 6] [11 12 13 14] [18 19 20 21] [25 26 27 28])
+(at (update {r: (list (+ v M) (g v)) from: u4 by: k}) 'r) -- (list (list [5 6 7 8] 1) (list [6 7 8 9] 4) (list [7 8 9 10] 6) (list [8 9 10 11] 8))
+(at (update {r: (+ (g v) (sum (+ v M))) from: u4 by: k}) 'r) -- [15 22 20 26]
+
+;; one value at takes out of a row's vector is an atom, as in the direct call
+(+ (at (+ (g [1 3]) (reverse [20 10])) 1) M) -- [30 31 32 33]
+(at (update {r: (+ (at (+ (g v) (reverse [20 10])) 1) M) from: u4 by: k}) 'r) -- (list [25 26 27 28] [28 29 30 31] [30 31 32 33] [32 33 34 35])
+(at (update {r: (+ (g v) (+ (at w 0) M)) from: cells by: k}) 'r) -- (list [6 7 8 9] [13 14 15 16] [19 20 21 22] [25 26 27 28])
+
+;; every strict call reads its operands before a later effect or error
+(do (set C 0) (set D 0))
+(try (update {r: (concat (+ (g v) M) (do (set C 1) 1)) from: u4 by: k}) E) -- L24
+(try (update {r: (enlist (+ (g v) M) (do (set C 1) 1)) from: u4 by: k}) E) -- L24
+(try (update {r: (list (+ (g v) M) (do (set C 1) 1)) from: u4 by: k}) E) -- L24
+(try (update {r: (take (+ (g v) M) (do (set C 1) 1)) from: u4 by: k}) E) -- L24
+(try (update {r: (at (+ (g v) M) (do (set C 1) 1)) from: u4 by: k}) E) -- L24
+(try (update {r: (union (+ (g v) M) (do (set C 1) v)) from: u4 by: k}) E) -- L24
+(try (update {r: (reverse (+ (+ (g v) M) (do (set C 1) 1))) from: u4 by: k}) E) -- L24
+(try (update {r: (concat (+ (g v) (as 'I64 M)) (do (set C 1) 1)) from: u4 by: k}) E) -- L24
+(try (update {r: (concat (+ (g v) M) (do (+ 1 'oops) 1)) from: u4 by: k}) E) -- L24
+C -- 0
+(update {r: (concat (+ v 'oops) (+ (+ (g v) M) (do (set C 1) 1))) from: u4 by: k}) !- type
+(do (set C 0) (set D 0))
+(at (update {r: (concat (+ (g v) 1) (do (set C (+ C 1)) 1)) from: u4 by: k}) 'r) -- (list [2 1] [5 1] [7 1] [9 1])
+C -- 1
+
+;; an aggregate reads its operand its own way, before one later effect or more
+(at (update {r: (sum (+ (g v) M)) from: u4 by: k}) 'r) -- [17 24 17 24]
+(do (set C 0) (set D 0))
+(at (update {r: (+ (+ (sum (+ (g v) M)) (do (set C (+ C 1)) 1)) (do (set D (+ D 1)) 1)) from: u4 by: k}) 'r) -- [19 26 19 26]
+(at (update {r: (+ (+ (+ (sum (g v)) [10 20]) (do (set C (+ C 1)) 1)) (do (set D (+ D 1)) 1)) from: u4 by: k}) 'r) -- [19 24 29 34]
+(try (update {r: (+ (+ (+ (+ (sum (g v)) [10 20]) (do (set C (+ C 1)) 1)) M) (do (set D (+ D 1)) 1)) from: u4 by: k}) E) -- L24
+(list C D) -- [3 2]
+
+;; an operand already tried is read by its value in the calls around it: its
+;; cells stay whole, its group value one value, and no write is missed
+(set c2 (table [v k w] (list [1 2 3 4] [0 1 0 1] (list [1 2] [3 4] [5 6] [7 8]))))
+(do (set C 0) (set D 0))
+(at (update {r: (+ (+ (+ (if (> v 0) w 0) [10 20]) (do (set C 1) 1)) (+ [10 20] (do (set D 1) 1))) from: c2 by: k}) 'r) -- (list [23 44] [25 46] [27 48] [29 50])
+(list C D) -- [1 1]
+(do (set C 0) (set D 0))
+(at (update {r: (+ (+ (+ (+ C (g v)) [10 20]) (do (set D 1) 1)) (do (set C 100) 1)) from: u4 by: k}) 'r) -- [113 116 128 130]
+(do (set C 0) (set D 0))
+(try (update {r: (+ (+ (+ (+ (g v) [10 20]) (do (set C (+ C 1)) 1)) M) (do (set D 1) 1)) from: u4 by: k}) E) -- L24
+(list C D) -- [1 0]
+(do (set C 0) (set D 0))
+(try (update {r: (+ (+ (- M (+ (+ (g v) [10 20]) (do (set C (+ C 1)) 1))) 1) (do (set D 1) 1)) from: mixed by: k}) E) -- (list 'length "expr eval: binary op operand lengths must match, got 4 and 2")
+(do (set C 0) (set D 0))
+;; an arm no row takes raises nothing when its operand is tried alone either
+;; The skipped constant vector no longer determines height (#3163).
+(at (update {r: (+ (+ (+ (if (> C 5) M 7) [10 20]) (do (set D (+ D 1)) (g v))) (do (set D (+ D 1)) 1)) from: u4 by: k}) 'r) -- [19 22 34 36]
+D -- 2
+(do (set C 0) (set D 0))
+(at (update {r: (+ (+ (at (+ (g v) [10 20]) 0) (do (set C (+ C 1)) 1)) (do (set D (+ D 1)) 1)) from: u4 by: k}) 'r) -- [13 16 18 20]
+(list C D) -- [1 1]
+
+;; Native arithmetic can observe the mismatch before the next effect.
+(set C 0)
+(update {r: (+ (+ (+ (+ (g v) (sum (g v))) 1) M) (do (set C 2) 1)) from: u4 by: k}) !- length
+C -- 0
+(update {r: (+ (+ (+ (+ (g v) (sum (g v))) (do (set C 1) 1)) M) (do (set C 2) 1)) from: u4 by: k}) !- length
+C -- 1
+
+;; A selected atom stays local to its row; selecting the singleton list's
+;; vector instead keeps the native length error before the second effect.
+(do (set C 0) (set D 0))
+(at (update {r: (+ (+ (+ (at (+ (g v) [10 20]) 0) (do (set C 1) 1)) M) (do (set D 1) 1)) from: u4 by: k}) 'r) -- (list [17 18 19 20] [20 21 22 23] [22 23 24 25] [24 25 26 27])
+(list C D) -- [1 1]
+(do (set C 0) (set D 0))
+(try (update {r: (+ (+ (+ (first (list (+ (g v) [10 20]))) (do (set C 1) 1)) M) (do (set D 1) 1)) from: u4 by: k}) E) -- (list 'length "ADD: operand lengths must match, got 2 and 4")
+(list C D) -- [1 0]
+
+;; Caching the aggregate must not invoke a caller's first.
+(do (set C 0) (set D 0))
+(do (let first (fn [x] [1 2 3])) (at (update {r: (+ (+ (+ (sum (g v)) (do (set C 1) 1)) [10 20]) (do (set D 1) 1)) from: u4 by: k}) 'r)) -- [19 24 29 34]
+(list C D) -- [1 1]
+(set C 0)
+(update {r: (+ (+ (+ (+ (g v) (sum (g v))) (do (set C 1) 1)) [10]) (do (set C 2) 1)) from: u4 by: k}) !- length
+C -- 1
+(update {r: (+ (+ (+ (+ (g v) (sum (g v))) (do (set C 1) 1)) [10]) (do (+ 1 'oops) 1)) from: u4 by: k}) !- length
+(set S [10])
+(set C 0)
+(update {r: (+ (+ (+ (+ (g v) (sum (g v))) (do (set C 1) 1)) S) (do (set C 2) 1)) from: u4 by: k}) !- length
+C -- 1
+
+;; Declining a later mismatch cannot replay a preceding output.
+(do (set C 0) (set D 0))
+(update {q: (if (> v 0) (do (set C (+ 1 C)) v) v) r: (list (+ v 'oops) (+ (g v) M) (do (set D 1) 1)) from: u4 by: k}) !- type
+C -- 4
+
+;; Named literal type arguments do not inherit row marks.
+(set q3041 (fn [x t] (if false (set 1 2)) (set D t) (as t x)))
+(at (update {r: (q3041 v 'I64) from: u4 by: k}) 'r) -- [1 2 3 4]
+
+;; Planned mixed expressions still broadcast singleton operands between effects.
+(set C 0)
+(at (update {r: (+ (+ (+ (+ (g v) (max v)) (do (set C 1) 1)) [10]) (do (set C 2) 1)) from: u4 by: k}) 'r) -- [16 20 21 24]
+C -- 2
+(set C 0)
+(at (update {r: (+ (+ (+ (+ (g v) (sum v)) (do (set C 1) 1)) [10]) (do (set C 2) 1)) from: u4 by: k}) 'r) -- [17 22 22 26]
+C -- 2
+
+;; A dotted operand reads its root, including through a helper.
+(set cfg (dict ['m 'a] (list M 1)))
+(set small (dict ['m 'a] (list [10 20] 1)))
+(at (update {r: (+ (+ (g v) cfg.m) (do (set cfg small) 1)) from: u4 by: k}) 'r) -- [12 15 27 29]
+cfg.m -- [10 20]
+(set cfg (dict ['m 'a] (list M 1)))
+(set withcfg (fn [x] (+ (g x) cfg.m)))
+(at (update {r: (+ (withcfg v) (do (set cfg small) 1)) from: u4 by: k}) 'r) -- [12 15 27 29]
+
+;; A helper's parameter x does not read the global x.
+(set x 0)
+(try (update {r: (+ (+ (g v) M) (do (set x 1) 1)) from: u4 by: k}) E) -- L24
+x -- 0
+;; The same x is free inside a separately defined callee.
+(set readx (fn [y] (if (== x 0) (+ (g y) M) y)))
+(set passx (fn [x] (readx x)))
+(at (update {r: (+ (passx v) (do (set x 1) 1)) from: u4 by: k}) 'r) -- [2 3 4 5]
+x -- 1
+
+;; A plain sibling before a row helper must fail before the helper's do.
+(set C 0)
+(update {r: (+ (+ v M) (+ (g v) (do (set C 1) 1))) from: u4 by: k}) !- length
+C -- 0
+(update {r: (+ (+ v M) (+ (g v) (do (+ 1 'oops) 1))) from: u4 by: k}) !- length
+
+;; Without an if, a helper keeps the same do order as its inlined body.
+(set plain (fn [x] (+ x 1)))
+(set C 0)
+(update {r: (+ (+ (+ v 1) M) (do (set C 1) 1)) from: u4 by: k}) !- length
+C -- 1
+(set C 0)
+(update {r: (+ (+ (plain v) M) (do (set C 1) 1)) from: u4 by: k}) !- length
+C -- 1
