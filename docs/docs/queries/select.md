@@ -2575,6 +2575,27 @@ rows (see [Queries over no rows](#queries-over-no-rows)):
 (select {s: (sum v) by: g from: e})                     ; no row
 ```
 
+In a keyless select, `(avg (first d))` and `(med (first d))` give the
+numeric value of the first non-null `d` kept by `where:` when `d` is a DATE,
+TIME or TIMESTAMP column. The result is F64 in days since 2000.01.01,
+milliseconds since midnight or nanoseconds since 2000.01.01, respectively.
+If no value remains, the aggregate is `0Nf`. As with other aggregates, a
+sibling that produces rows repeats the result beside those rows.
+
+```lisp
+(set t (table [d] (list [2024.01.01 2024.01.02])))
+(select {r: (avg (first d)) from: t})        ; r [8766.0]
+(select {r: (med (first d)) n: 7 from: t})   ; r [8766.0], n [7]
+```
+
+Previously, another output could make `avg` return the temporal value
+or make `med` raise a type error. The conversion now rounds once to F64.
+For a large TIMESTAMP, this can change the low bits of an average that
+previously summed repeated copies of the value. Use `(first d)` directly
+to keep the temporal type and exact nanoseconds. Remove any workaround
+for the former `med` error. Calls on temporal atoms outside a query are
+unchanged.
+
 A keyless select gives every aggregate the argument `by:` gives its one
 group, whichever route evaluates it: builtin calls over the columns, such as
 `(first (at s (til 4)))`, `(sum (at c (til 4)))` or `(count (except s 'b))`,
