@@ -12511,6 +12511,16 @@ static test_result_t cb_expired_unsent(bool in_callback) {
 static test_result_t test_ipc_send_cb_expired_unsent_held(void)     { return cb_expired_unsent(false); }
 static test_result_t test_ipc_send_cb_expired_unsent_callback(void) { return cb_expired_unsent(true); }
 
+/* Let one real short write through, then keep the publication queued
+ * even when admitting the request retries it. */
+static _Thread_local ray_io_fn cb_first_send;
+static int64_t cb_partial_send(int64_t fd, uint8_t* buf, int64_t len) {
+    if (!cb_first_send) { errno = EAGAIN; return -1; }
+    int64_t n = cb_first_send(fd, buf, len / 2);
+    if (n > 0) cb_first_send = NULL;
+    return n;
+}
+
 /* The same for a request that got as far as the transmit queue, behind a
  * publication the peer has not read: with its deadline passed while the loop
  * was held and room made since, the publication goes out and it does not. */
@@ -12526,45 +12536,62 @@ static test_result_t test_ipc_send_cb_expired_unsent_queued(void) {
     if (st.status != TEST_PASS) { free(p); return st; }
     ray_t* fn = cb_log_fn();
     int64_t h = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
-    ray_t* pub = ray_eval_str("(til 8000)");
+    ray_t* pub = ray_eval_str("(til 128)");
     const int64_t pub_bytes = (int64_t)sizeof(ray_ipc_header_t) + ray_serde_size(pub);
     ray_poll_frame_t* frame = NULL;
     ray_err_t fe = ray_ipc_frame_async_at(pub, RAY_IPC_COMPRESS_NEVER, &frame);
     drop(pub);
     ray_ipc_tx_info_t ti = {0};
-    int sent = 0;
-    while (h >= 0 && fe == RAY_OK && sent < 4000 && ray_ipc_tx_info(h, &ti) == RAY_OK && ti.queued_frames == 0 &&
-           ray_ipc_try_send_frame(h, frame) == RAY_OK) sent++;
-    /* what the socket took: the publications less the queued rest of the last */
-    const int64_t in_socket = (int64_t)sent * pub_bytes - ti.queued_bytes;
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    ray_selector_t* sel = ray_poll_get(poll, h);
+    uint64_t serial = sel ? sel->serial : 0;
+    ray_io_fn send_fn = sel ? sel->tx.send_fn : NULL;
+    cb_first_send = send_fn;
+    if (sel) sel->tx.send_fn = cb_partial_send;
+    int sent = send_fn && fe == RAY_OK && ray_ipc_try_send_frame(h, frame) == RAY_OK;
     ray_t* m = ray_i64(1);
-    bool acc = ti.queued_frames > 0 && cb_send(h, m, fn, 50);
+    bool acc = sent && cb_send(h, m, fn, 50);
     ray_release(m);
     int64_t frames = acc && ray_ipc_tx_info(h, &ti) == RAY_OK ? ti.queued_frames : -1;
+    sel = ray_poll_still(poll, h, serial);
+    ray_poll_buf_t* head = sel ? sel->tx.buf : NULL;
+    int64_t in_socket = head ? head->offset : 0;
+    bool partial = head && head->size == pub_bytes && in_socket > 0 && in_socket < pub_bytes;
+    bool unsent = head && head->next && head->next == sel->tx.timed && head->next->offset == 0;
+
+    /* Hold the loop past expiry and drain the prefix so the writable
+     * flush has room for both the rest of the publication and the request. */
     atomic_store(&p->hold, 0);
-    /* the loop is held: the deadline passes, and the peer reads all the
-     * socket holds (it reads a few bytes at a time: no fixed sleep is
-     * enough on a loaded machine), so the socket has room for the rest */
     ray_test_sleep_ms(100);
     for (int i = 0; i < 20000 && atomic_load(&p->bytes) < in_socket; i++) ray_test_sleep_ms(1);
-    bool drained = atomic_load(&p->bytes) >= in_socket;
+    bool drained = atomic_load(&p->bytes) == in_socket;
+    if (sel) sel->tx.send_fn = send_fn;
+    cb_first_send = NULL;
     bool one = acc && cb_pump_until("(== (count cbr) 1)", 10000);
-    ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 50);
+    ray_poll_run_for(poll, 50);
     int64_t calls = cb_ev_i64("(count cbr)");
+    bool io = cb_ev_true("(== (at (at cbr 0) 'code) 'io)");
     bool timed = cb_ev_true("(== (at (at cbr 0) 'msg) \"ipc send timed out after 50 ms; connection closed\")");
-    if (h >= 0 && ray_ipc_handle_serial(h) != 0) ray_ipc_close(h);
+    bool closed = h >= 0 && ray_ipc_handle_serial(h) == 0;
+    if (h >= 0 && !closed) ray_ipc_close(h);
     if (h < 0) cbpeer_abort(p); else cbpeer_stop(p);
     int syncs = atomic_load(&p->syncs), asyncs = atomic_load(&p->asyncs);
+    int64_t bytes = atomic_load(&p->bytes);
     free(p);
     if (frame) ray_poll_frame_release(frame);
     if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
 
     TEST_ASSERT(acc, "request accepted behind a queued publication");
     TEST_ASSERT_EQ_I(frames, 2);
+    TEST_ASSERT(partial, "the publication was partially written");
+    TEST_ASSERT(unsent, "the timed request was wholly unsent");
     TEST_ASSERT_FMT(drained, "the peer read the %lld bytes the socket took", (long long)in_socket);
     TEST_ASSERT(one, "its callback ran");
     TEST_ASSERT_EQ_I(calls, 1);
+    TEST_ASSERT(io, "the callback reported io");
     TEST_ASSERT(timed, "it timed out");
+    TEST_ASSERT(closed, "the timeout closed the connection");
+    TEST_ASSERT_EQ_I(bytes, pub_bytes);
     TEST_ASSERT_EQ_I(asyncs, sent);
     TEST_ASSERT_EQ_I(syncs, 0);
     PASS();
