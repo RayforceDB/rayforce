@@ -2707,6 +2707,12 @@ symbol that names a column still sums the column, and a symbol column, a
 symbol vector, or a symbol an `if`, a lambda or a helper gives is still
 refused, as before.
 
+In a keyless `select`, if the source has no column `b`, both `(sum 'b)`
+and `(sum (quote b))` return `[b]` even after `b: (sum v)`, with or
+without other outputs and even when no rows qualify. To sum the earlier
+output, use `(sum b)` without quotes
+([#3197](https://github.com/RayforceDB/rayforce/issues/3197)).
+
 #### An aggregate of a string atom
 
 `count`, `first`, `last`, `min`, `max` and `mode` of a string atom that
