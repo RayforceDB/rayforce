@@ -35597,7 +35597,7 @@ static __attribute__((noinline)) ray_t* window_run(ray_t** args, int64_t n) {
     if (!part_ops) { DICT_VIEW_CLOSE(fv); ray_graph_free(g); ray_release(tbl); return ray_error("oom", NULL); }
     int64_t n_part = 0;
     if (pe) {
-        if (pe->type == -RAY_SYM && !(pe->attrs & ATTR_QUOTED)) {
+        if (pe->type == -RAY_SYM) {
             ray_t* s = ray_sym_str(pe->i64);
             if (s) part_ops[n_part++] = ray_scan(g, ray_str_ptr(s));
         } else if (pe->type == RAY_SYM) {
@@ -35635,7 +35635,7 @@ static __attribute__((noinline)) ray_t* window_run(ray_t** args, int64_t n) {
         ray_t* oe = ((ray_t**)ray_data(qvals))[c];
         int dir = window_order_dir(ray_sym_vec_cell(qkeys, c));
         if (dir < 0 || !oe) continue;
-        if (oe->type == -RAY_SYM && !(oe->attrs & ATTR_QUOTED)) {
+        if (oe->type == -RAY_SYM) {
             ray_t* s = ray_sym_str(oe->i64);
             if (s) { order_descs[n_order] = (uint8_t)dir; order_ops[n_order++] = ray_scan(g, ray_str_ptr(s)); }
         } else if (oe->type == RAY_SYM) {
