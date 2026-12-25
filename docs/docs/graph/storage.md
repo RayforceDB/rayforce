@@ -226,7 +226,7 @@ ray_rel_set_props(rel, props);
 
 The `rowmap` vector in each CSR maps edge positions back to property table rows, so graph algorithms like Dijkstra and A* can look up edge weights during traversal.
 
-k-shortest checks the weights in the first query that reads a column, and remembers the last column that passed: the relationship keeps a reference to it until `ray_rel_set_props` is called again or the relationship is freed. To change weights, attach a table with the new column. Writing the old one with `ray_vec_set` makes a copy, since the vector is shared, and leaves the graph as it was. Do not write an attached column through `ray_data`: as with any shared vector the engine does not see it, and k-shortest may not check the weights again.
+Dijkstra and k-shortest check the weights in the first query that reads a column, and remember only the last column that passed: the relationship keeps a reference to it until `ray_rel_set_props` is called again or the relationship is freed. A column that failed is checked again by every query. Nothing is remembered for a column or row map over memory the engine does not own (borrowed or arena memory), nor while reference counts are shared between threads: those queries check every time. To change weights, attach a table with the new column. Writing the old one with `ray_vec_set` makes a copy, since the vector is shared, and leaves the graph as it was. Do not write an attached column through `ray_data`: as with any shared vector the engine does not see it, and neither may check the weights again.
 
 ## Persistence
 
