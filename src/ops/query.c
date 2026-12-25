@@ -13869,9 +13869,12 @@ static bool wv_arm_rows(ray_t* e, const wv_scope_t* sc, int depth) {
 static bool wv_if_whole_cond(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc) {
     ray_t* first = ((ray_t**)ray_data(e))[1];   /* not-a-table */
     if (!expr_nests_whole_verb_in(first, tbl, depth + 1, sc, true)) return false;
-    /* an if that calls raise keeps the route of #2342 (if_once_select):
-     * its raise is the select's, and over no rows it is not called */
-    if (if_once_raises(e, 0)) return false;
+    /* an if that calls raise: one of one value was written in place before
+     * the rows are read (if_once_select, #2342); any other, with an arm of
+     * the rows or a literal vector, is called once here, as one with
+     * another effect is, not per row, where a cell's own aggregate took the
+     * raise (#3157).  Over no rows it is not called */
+    if (ray_table_nrows(tbl) == 0 && if_once_raises(e, 0)) return false;
     if (!g_wv_agg_top) return false;
     if (g_wv_agg_fx < 0) g_wv_agg_fx = query_out_keeps_helper(g_wv_agg_top, g_wv_agg_tbl);
     if (g_wv_agg_fx <= 0) return false;
@@ -38853,20 +38856,44 @@ typedef struct {
     ray_t* tbl;
     bool   taken;    /* select_prereduce_taken: an if's arm not taken stays as written */
     bool   undecided;   /* with taken: an if whose condition chooses per row was reduced whole */
+    bool   retry;    /* with taken: an aggregate condition in a helper's body decides too (#3157) */
+    /* the output has an effect (#3157, prereduce_fx) */
+    bool   fx;
+    ray_t* src;      /* with fx or retry: the source table a helper's body reads, NULL for tbl */
+    int    seq;      /* with fx: the dos and the ifs around the form being read */
+    uint8_t late;    /* what is left written before it in them: PREREDUCE_LATE_* */
+    prior_if_bound_t bound;   /* the names the lets among it bind */
+    prior_if_bound_t rows;    /* those of a value per row */
+    bool   whole;    /* a part is left as written for the evaluator: the result is read once, over the whole columns */
 } select_fallback_prereduce_ctx_t;
+enum { PREREDUCE_LATE_LET = 1,    /* a let */
+       PREREDUCE_LATE_READ = 2,   /* of what an effect may change */
+       PREREDUCE_LATE_AGG = 4,    /* of an aggregate: one value only when read once */
+       PREREDUCE_LATE_FX = 8 };   /* an effect */
 
 static ray_t* query_value_literal(ray_t* v, ray_t* tbl, ray_t* outs);
 static ray_t* prereduce_if_taken(ray_t* expr, select_fallback_prereduce_ctx_t* c);
+static ray_t* prereduce_fx(ray_t* e, select_fallback_prereduce_ctx_t* c);
+static bool prereduce_cond_rows(ray_t* cond, select_fallback_prereduce_ctx_t* c);
+static bool prereduce_reads_row_let(ray_t* e, const select_fallback_prereduce_ctx_t* c, int depth);
+/* Is the call `e` one the pre-reduce evaluates once, over the whole table? */
+static bool prereduce_whole_call(ray_t* e, ray_t* tbl) {
+    return is_agg_expr(e) || edge_skip_call(e) || (expr_is_str_join_call(e, tbl) && expr_refs_any_column(e, tbl));
+}
 static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
     select_fallback_prereduce_ctx_t* c = (select_fallback_prereduce_ctx_t*)vctx;
     if (!expr || expr->type != RAY_LIST || expr->len < 1) { ray_retain(expr); return expr; }
     ray_t** el = (ray_t**)ray_data(expr);
+    if (RAY_UNLIKELY(c->fx)) {
+        ray_t* r = prereduce_fx(expr, c);
+        if (r) return r;
+    }
     if (select_alias_skip_form(el[0])) { ray_retain(expr); return expr; }
     if (RAY_UNLIKELY(c->taken) && ray_is_cond_fn(walk_head_form(el[0]))) {
         ray_t* t = prereduce_if_taken(expr, c);
         if (t) return t;
     }
-    if (!is_agg_expr(expr) && !edge_skip_call(expr) && !(expr_is_str_join_call(expr, c->tbl) && expr_refs_any_column(expr, c->tbl)))
+    if (!prereduce_whole_call(expr, c->tbl))
         return select_alias_map_list(expr, el[0]->type == RAY_LIST ? 0 : 1,
                                      select_fallback_prereduce, c);
     ray_t* expanded = query_inline_helpers(expr, c->tbl);
@@ -39495,6 +39522,747 @@ static ray_t* agg_call_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows) {
     return v;
 }
 
+/* Does `e` hold, outside a quote and a lambda, a call the pre-reduce
+ * evaluates (prereduce_whole_call)?  One in a let counts: the per-row pass
+ * would fold a cell there too. */
+static bool prereduce_holds_whole_call(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
+    if (depth > QUERY_MAX_NEST || prereduce_whole_call(e, tbl)) return true;
+    ray_t* f = query_lead_head_fn(e);
+    if (query_lead_fn_is(f, (const void*)ray_quote_fn) || query_lead_fn_is(f, (const void*)ray_fn)) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (prereduce_holds_whole_call(((ray_t**)ray_data(e))[i], tbl, depth + 1)) return true;
+    return false;
+}
+
+/* Does `e` read nothing an effect may change: its names columns, locals
+ * and builtins, with no lambda called? */
+static bool prereduce_reads_fixed(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 32) return !e;
+    if (e->type == -RAY_SYM)
+        return (e->attrs & ATTR_QUOTED) || tbl_has_col(tbl, e->i64) || ray_env_has_lexical_local(e->i64) ||
+               ray_env_global_builtin(e->i64);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return e->type != RAY_LAMBDA;
+    for (int64_t i = 0; i < e->len; i++)
+        if (!prereduce_reads_fixed(((ray_t**)ray_data(e))[i], tbl, depth + 1)) return false;
+    return true;
+}
+
+/* May `e` be evaluated ahead of what is left written before it (c->late)?
+ * Not when it reads a name a let there binds, nor, after an effect, what
+ * that may change; and an effect or a raise of its own must not come before
+ * an effect, or before a let that reads what it may change. */
+static bool prereduce_free(ray_t* e, const select_fallback_prereduce_ctx_t* c) {
+    if (!c->late) return true;
+    if (c->bound.full) return false;
+    for (int i = 0; i < c->bound.n; i++) if (expr_reads_name(e, c->bound.id[i], 0)) return false;
+    if (!(c->late & (PREREDUCE_LATE_READ | PREREDUCE_LATE_FX))) return true;
+    return query_expr_effect_free(e) && !if_once_raises(e, 0) &&
+           (!(c->late & PREREDUCE_LATE_FX) || prereduce_reads_fixed(e, c->tbl, 0));
+}
+
+/* select_fallback_prereduce of `e`, a list in an output with an effect
+ * (#3157), or NULL to go on as for one without.  An if is read by the arm
+ * it takes (prereduce_if_taken).  In that arm, forms left written run
+ * later, in the evaluator, so an aggregate or a condition that a statement
+ * with an effect or a let before it may bear on (prereduce_free) is not
+ * read ahead of it.  It stays as written and c->whole has the evaluator
+ * read the result once over the whole columns, each form in its turn, as
+ * the direct call.
+ * Over no rows nothing runs there: aggregates are evaluated as before. */
+__attribute__((noinline, cold))
+static ray_t* prereduce_fx(ray_t* e, select_fallback_prereduce_ctx_t* c) {
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* f = query_lead_head_fn(e);
+    ray_t* out = NULL;
+    bool is_if = ray_is_cond_fn(walk_head_form(el[0]));
+    if (select_alias_skip_form(el[0])) {
+        if (c->seq && query_lead_fn_is(f, (const void*)ray_let_fn)) {
+            c->late |= PREREDUCE_LATE_LET;
+            pib_add_lets(&c->bound, e, 0);
+            if (query_lead_let_name(e) >= 0 && (expr_refs_row_column(el[2], c->tbl) || prereduce_reads_row_let(el[2], c, 0)))
+                pib_add(&c->rows, query_lead_let_name(e));
+            if (e->len != 3 || !prereduce_reads_fixed(el[2], c->tbl, 0)) c->late |= PREREDUCE_LATE_READ;
+            if (prereduce_holds_whole_call(e, c->tbl, 0)) {
+                c->late |= PREREDUCE_LATE_AGG;
+                /* nor is its effect run once per row */
+                if (ray_table_nrows(c->tbl) > 0 && !query_expr_effect_free(e)) c->whole = true;
+            }
+        }
+        ray_retain(e);
+        out = e;
+    } else if (!prereduce_free(e, c)) {
+        if (ray_table_nrows(c->tbl) > 0) {
+            bool keep = prereduce_whole_call(e, c->tbl);
+            /* an if that must wait: an arm not taken must not run */
+            for (int64_t j = 1; is_if && !keep && j + 1 < e->len; j += 2)
+                keep = !prereduce_free(el[j], c) && !prereduce_cond_rows(el[j], c);
+            if (keep) {
+                c->whole = c->whole || (c->late & PREREDUCE_LATE_AGG) || prereduce_holds_whole_call(e, c->tbl, 0) ||
+                           query_expr_has_helper(e);
+                ray_retain(e);
+                return e;
+            }
+            if (is_if && (out = prereduce_if_taken(e, c))) return out;
+        } else if (prereduce_whole_call(e, c->tbl)) {
+            return NULL;
+        }
+    } else {
+        if (is_if && (out = prereduce_if_taken(e, c))) return out;
+        if (prereduce_whole_call(e, c->tbl)) return NULL;
+    }
+    if (!out) {
+        /* a do's lets end with it */
+        bool scope = query_lead_fn_is(f, (const void*)ray_do_fn);
+        uint8_t late = c->late;
+        int n = c->bound.n, nr = c->rows.n, seq = c->seq;
+        if (scope || is_if) c->seq++;
+        out = select_alias_map_list(e, el[0]->type == RAY_LIST ? 0 : 1, select_fallback_prereduce, c);
+        c->seq = seq;
+        if (scope && !c->bound.full) {
+            c->bound.n = n;
+            c->rows.n = nr;
+            c->late = (uint8_t)(late | (c->late & PREREDUCE_LATE_FX));
+        }
+    }
+    if (c->seq && !(c->late & PREREDUCE_LATE_FX) && out && !RAY_IS_ERR(out) && !query_expr_effect_free(out))
+        c->late |= PREREDUCE_LATE_FX;
+    return out;
+}
+
+/* `e`, a call with an effect, as one without that gives a value of the same
+ * type, for prereduce_skipped_value to read over one row: each do, or
+ * lambda in it, is its lets and its last form, a set the value it sets, an
+ * if the arm its condition takes (the first when that has an effect or
+ * chooses per row), a range or a literal vector one element.  A condition
+ * that reads a name the twin binds is read over the table with that name
+ * put as what it holds (prt_close), never as the global it shadows; when
+ * that is not known, its own arm.  A helper
+ * named, as an argument or the head of a call, is its body so, written in
+ * place as a lambda; a name a let or a parameter binds is that binding to
+ * the end of its do or lambda, and a helper's body sees none of its
+ * caller's.
+ *
+ * Reading the twin must not run what the arm would: every name it keeps
+ * holds no function but one with no effect, unless the twin binds it, and
+ * a name a set in `e` rebinds is read as it is now, not as that set leaves
+ * it.  Anything else, a loop, a helper that calls itself (it is not
+ * written in again inside its own body), or a twin past its bounds (4096
+ * forms in all, which a branching chain reaches; 256 forms deep, which a
+ * chain of 31 helpers each calling the next reaches before the 64 helpers)
+ * is `bad`, and the twin is not read.  Owned; NULL when bad. */
+enum { PRT_NAMES = 64, PRT_SETS = 32, PRT_HELPERS = 64, PRT_DEPTH = 256, PRT_NODES = 4096, PRT_ARGS = 16,
+       PRT_COPIED = 512 };
+typedef struct {
+    ray_t* tbl;
+    int64_t local[PRT_NAMES];   /* names the twin binds; a helper's body sees from base */
+    ray_t* val[PRT_NAMES];      /* what each holds, as prt_close writes it; NULL unknown */
+    int n, base;
+    ray_t* arg[PRT_ARGS];       /* a helper call's arguments so, for its parameters */
+    int nargs;
+    bool args;
+    int closes;                 /* forms prt_close has written, to PRT_NODES */
+    int copied;                 /* forms of bound values it has put in, to PRT_COPIED */
+    int cond;                   /* reading a condition: its values are whole */
+    int64_t set[PRT_SETS];      /* names a set in `e` rebinds */
+    int ns;
+    ray_t* helper[PRT_HELPERS]; /* the helpers whose bodies the twin is in */
+    int helpers, nodes;
+    bool bad;
+} prereduce_twin_t;
+/* do, fn, if, let, return, times, try, while and self: the compiler takes
+ * them as the forms whatever binds them (key_is_form_here), so the twin
+ * binds none of them, and reads none it cannot read as a form. */
+static bool prt_wired(int64_t id, bool* readable) {
+    static const char* const wired[] = { "do", "fn", "if", "let", "try", "return", "times", "while", "self" };
+    for (size_t i = 0; i < sizeof wired / sizeof *wired; i++)
+        if (id == ray_sym_intern(wired[i], strlen(wired[i]))) { *readable = i < 5; return true; }
+    return false;
+}
+/* Binds `id` to `val` (taken, may be NULL). */
+static void prt_bind(prereduce_twin_t* c, int64_t id, ray_t* val) {
+    bool r;
+    if (c->n < PRT_NAMES && !prt_wired(id, &r)) {
+        c->val[c->n] = val;
+        c->local[c->n++] = id;
+        return;
+    }
+    if (val) ray_release(val);
+    c->bad = true;
+}
+/* Ends the bindings from `n` on. */
+static void prt_unbind(prereduce_twin_t* c, int n) {
+    while (c->n > n) {
+        c->n--;
+        if (c->val[c->n]) ray_release(c->val[c->n]);
+        c->val[c->n] = NULL;
+    }
+}
+static void prt_drop_args(prereduce_twin_t* c) {
+    for (int i = 0; i < c->nargs; i++)
+        if (c->arg[i]) ray_release(c->arg[i]);
+    c->nargs = 0;
+    c->args = false;
+}
+static int prt_local_at(const prereduce_twin_t* c, int64_t id) {
+    for (int i = c->n - 1; i >= c->base; i--)
+        if (c->local[i] == id) return i;
+    return -1;
+}
+static bool prt_local(const prereduce_twin_t* c, int64_t id) {
+    return prt_local_at(c, id) >= 0;
+}
+static bool prt_was_set(const prereduce_twin_t* c, int64_t id) {
+    for (int i = 0; i < c->ns; i++)
+        if (c->set[i] == id) return true;
+    return false;
+}
+static void prt_note_set(prereduce_twin_t* c, int64_t id) {
+    bool r;
+    if (prt_was_set(c, id)) return;
+    if (c->ns < PRT_SETS && !prt_wired(id, &r)) c->set[c->ns++] = id; else c->bad = true;
+}
+/* `e`, written where the twin is, with each name the twin binds put as
+ * what it holds (c->val): an expression of the columns and globals alone,
+ * whose value over the table is that of `e` there.  NULL when that is not
+ * known: a name bound to what is not known, a name a set in the arm
+ * rebinds, a lambda or a let outside a do, or past PRT_NODES forms
+ * written in all.  A helper's body reads no name of the runtime's own
+ * locals as the global it names. */
+/* The forms in `e`, counted to past `cap`. */
+static int prt_size(ray_t* e, int cap, int depth) {
+    if (!e || e->type != RAY_LIST || depth > PRT_DEPTH) return 1;
+    int n = 1;
+    for (int64_t i = 0; i < e->len && n <= cap; i++) n += prt_size(((ray_t**)ray_data(e))[i], cap - n, depth + 1);
+    return n;
+}
+static ray_t* prt_close_walk(ray_t* e, prereduce_twin_t* c, int depth) {
+    if (!e || depth > PRT_DEPTH || ++c->closes > PRT_NODES) return NULL;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
+        int64_t id = e->i64;
+        bool r;
+        int i;
+        if (prt_was_set(c, id)) return NULL;
+        /* a parameter or a let shadows a column of its name, as in the
+         * evaluator; each value put in for one counts, so a value read
+         * through each of its references, level after level, stays in
+         * PRT_COPIED forms rather than doubling with each (#3157) */
+        if (!prt_wired(id, &r) && (i = prt_local_at(c, id)) >= 0) {
+            if (!c->val[i]) return NULL;
+            int left = PRT_COPIED - c->copied;
+            int sz = prt_size(c->val[i], left, 0);
+            if (sz > left) return NULL;
+            c->copied += sz;
+            ray_retain(c->val[i]);
+            return c->val[i];
+        }
+        if (c->helpers && !tbl_has_col(c->tbl, id) && ray_env_has_lexical_local(id)) return NULL;
+        ray_retain(e);
+        return e;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) { ray_retain(e); return e; }
+    ray_t* f = query_lead_head_fn(e);
+    if (query_lead_fn_is(f, (const void*)ray_quote_fn)) { ray_retain(e); return e; }
+    if (query_lead_fn_is(f, (const void*)ray_do_fn)) {   /* its lets, to its end, and its last form */
+        int n = c->n;
+        ray_t* out = NULL;
+        for (int64_t i = 1; i < e->len; i++) {
+            ray_t* s = ((ray_t**)ray_data(e))[i];
+            int64_t let = query_lead_let_name(s);
+            if (let >= 0 && s->len == 3 && c->n < PRT_NAMES) {
+                bool r;
+                if (prt_wired(let, &r)) break;
+                c->val[c->n] = prt_close_walk(((ray_t**)ray_data(s))[2], c, depth + 1);
+                c->local[c->n++] = let;
+                if (i + 1 < e->len) continue;
+                out = c->val[c->n - 1];   /* (do (let w 0)): its value */
+                if (out) ray_retain(out);
+            } else if (let < 0 && i + 1 == e->len) {
+                out = prt_close_walk(s, c, depth + 1);
+            } else if (let >= 0) {
+                break;
+            }
+        }
+        prt_unbind(c, n);
+        return out;
+    }
+    if (query_lead_fn_is(f, (const void*)ray_fn) || query_lead_fn_is(f, (const void*)ray_let_fn)) return NULL;
+    ray_t* out = ray_list_new((int32_t)e->len);
+    for (int64_t i = 0; i < e->len && out && !RAY_IS_ERR(out); i++) {
+        ray_t* x = prt_close_walk(((ray_t**)ray_data(e))[i], c, depth + 1);
+        if (!x) { ray_release(out); return NULL; }
+        out = ray_list_append_take(out, x);
+        ray_release(x);
+    }
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    out->attrs = e->attrs;
+    return out;
+}
+static ray_t* prt_close(ray_t* e, prereduce_twin_t* c) {
+    if (!e || !query_expr_effect_free(e) || query_expr_has_helper(e)) return NULL;
+    return prt_close_walk(e, c, 0);
+}
+/* Does `e` read a name the twin binds (and no column names)? */
+static bool prt_reads_local(ray_t* e, const prereduce_twin_t* c, int depth) {
+    if (!e || depth > PRT_DEPTH) return e != NULL;
+    if (e->type == -RAY_SYM) return !(e->attrs & ATTR_QUOTED) && prt_local(c, e->i64);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->len > 0 && query_lead_fn_is(query_lead_head_fn(e), (const void*)ray_quote_fn)) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (prt_reads_local(((ray_t**)ray_data(e))[i], c, depth + 1)) return true;
+    return false;
+}
+/* The names a statement the twin drops sets or lets anywhere in it: what
+ * it leaves bound is not the twin's. */
+static void prt_note_drops_in(ray_t* s, prereduce_twin_t* c, int depth, bool lets) {
+    if (c->bad || !s || s->type != RAY_LIST || (s->attrs & ATTR_QUOTED) || s->len < 1) return;
+    if (depth > PRT_DEPTH || ++c->nodes > PRT_NODES) { c->bad = true; return; }
+    ray_t** sl = (ray_t**)ray_data(s);
+    ray_t* f = query_lead_head_fn(s);
+    if (query_lead_fn_is(f, (const void*)ray_quote_fn)) return;
+    if (s->len == 3 && sl[1] && sl[1]->type == -RAY_SYM &&
+        (query_lead_fn_is(f, (const void*)ray_set_fn) || (lets && query_lead_let_name(s) >= 0)))
+        prt_note_set(c, sl[1]->i64);
+    /* a let in a do or a lambda of it binds to that one's end only */
+    lets = lets && !query_lead_fn_is(f, (const void*)ray_do_fn) && !query_lead_fn_is(f, (const void*)ray_fn);
+    for (int64_t i = 0; i < s->len; i++) prt_note_drops_in(sl[i], c, depth + 1, lets);
+}
+static void prt_note_drops(ray_t* s, prereduce_twin_t* c, int depth) {
+    prt_note_drops_in(s, c, depth, true);
+}
+/* Whether `v`, read by the name `id`, calls nothing with an effect when
+ * read or called: data, or a builtin with none.  A list, dictionary or
+ * table is what it holds, to two levels down, 64 items in a list and 256
+ * columns in a table; a typed vector is not read. */
+static bool prt_inert(ray_t* v, int64_t id, int depth) {
+    if (!v || RAY_IS_ERR(v)) return true;   /* unbound: the read fails */
+    if (v->type == RAY_LAMBDA) return false;
+    if (v->type >= RAY_UNARY && v->type <= RAY_VARY) {
+        if (!key_impure_builtin(v, id)) return true;
+        const int64_t* lf = lead_form_ids();   /* the forms the twin reads itself */
+        static const int ok[] = { LF_FN, LF_LET, LF_QUOTE, LF_DO, LF_TRY, LF_IF, LF_AND, LF_OR };
+        for (size_t i = 0; i < sizeof ok / sizeof *ok; i++)
+            if (lf[ok[i]] == id) return true;
+        return id == ray_sym_intern("raise", 5) || ray_is_cond_fn((const void*)(uintptr_t)v->i64);
+    }
+    if (v->type == RAY_DICT || v->type == RAY_TABLE) {   /* what it holds, read as a list */
+        if (depth > 2) return false;
+        if (v->type == RAY_DICT)
+            return prt_inert(ray_dict_keys(v), -1, depth + 1) && prt_inert(ray_dict_vals(v), -1, depth + 1);
+        int64_t nc = ray_table_ncols(v);
+        if (nc > 256) return false;
+        for (int64_t i = 0; i < nc; i++) {   /* the slot, never decoded: a list column only when plain */
+            ray_t* col = ray_table_slot_idx(v, i);
+            ray_col_meta_t m;
+            if (col && col->type == RAY_LIST ? !prt_inert(col, -1, depth + 1)
+                : !col || !ray_col_meta_of(col, &m) || m.type == RAY_LIST ||
+                  (RAY_IS_PARTED(m.type) && RAY_PARTED_BASETYPE(m.type) == RAY_LIST)) return false;
+        }
+        return true;
+    }
+    if (v->type == RAY_LIST) {
+        if (depth > 2 || v->len > 64) return false;
+        for (int64_t i = 0; i < v->len; i++)
+            if (!prt_inert(((ray_t**)ray_data(v))[i], -1, depth + 1)) return false;
+    }
+    return true;
+}
+static ray_t* prereduce_twin(ray_t* e, int depth, prereduce_twin_t* c);
+/* The twin of the name `e`: a column, a name the twin binds, data or a
+ * builtin with no effect as it is; a global helper its body (with none of
+ * the caller's names); anything else bad. */
+static ray_t* prt_name(ray_t* e, bool head, int depth, prereduce_twin_t* c) {
+    int64_t id = e->i64;
+    bool readable;
+    if (head && prt_wired(id, &readable)) {
+        if (!readable) { c->bad = true; return NULL; }
+        ray_retain(e);
+        return e;
+    }
+    /* in head position a builtin wins over a column or a local of its
+     * name (ray_env_get_head): it is read as that builtin, below */
+    bool builtin = head && ray_env_global_builtin(id);
+    if (prt_local(c, id) && !prt_was_set(c, id)) {
+        if (builtin) { c->bad = true; return NULL; }
+        ray_retain(e);
+        return e;
+    }
+    if (tbl_has_col(c->tbl, id) && !prt_was_set(c, id) && !builtin) { ray_retain(e); return e; }
+    bool lexical = ray_env_has_lexical_local(id);
+    ray_t* v = head ? ray_env_get_head(id) : ray_env_get(id);
+    bool in = false;   /* a helper that calls itself, directly or not, is not written in again */
+    for (int i = 0; v && i < c->helpers; i++) in |= c->helper[i] == v;
+    if (v && v->type == RAY_LAMBDA && !lexical && !in && !prt_was_set(c, id) && v == ray_env_get_global(id) &&
+        !LAMBDA_CLOSURE(v) && QBODY(v) && QBODY(v)->type == RAY_LIST && c->helpers < PRT_HELPERS) {
+        ray_t* body = QBODY(v);
+        ray_t* text = ray_list_new((int32_t)body->len + 2);
+        ray_t* fn = ray_sym(lead_form_ids()[LF_FN]);
+        for (int64_t i = -2; i < body->len && text && !RAY_IS_ERR(text); i++)
+            text = ray_list_append_take(text, i == -2 ? fn : i == -1 ? LAMBDA_PARAMS(v) : ((ray_t**)ray_data(body))[i]);
+        if (fn) ray_release(fn);
+        if (!text || RAY_IS_ERR(text)) { c->bad = true; return text; }
+        int base = c->base, n = c->n;
+        c->base = c->n;   /* its body sees no name of its caller's */
+        c->helper[c->helpers++] = v;
+        ray_t* t = prereduce_twin(text, depth + 1, c);
+        c->helpers--;
+        prt_unbind(c, n);
+        c->base = base;
+        ray_release(text);
+        return t;
+    }
+    if (!prt_inert(v, id, 0)) { c->bad = true; return NULL; }
+    ray_retain(e);
+    return e;
+}
+static ray_t* prereduce_twin(ray_t* e, int depth, prereduce_twin_t* c) {
+    if (!e || c->bad) return NULL;
+    if (depth > PRT_DEPTH || ++c->nodes > PRT_NODES) { c->bad = true; return NULL; }
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) return prt_name(e, false, depth, c);
+    if (e->type == RAY_LIST && (e->attrs & ATTR_QUOTED)) { ray_retain(e); return e; }
+    if (e->type != RAY_LIST) {
+        bool held = (e->type >= RAY_UNARY && e->type <= RAY_VARY) || e->type == RAY_DICT || e->type == RAY_TABLE;
+        if (e->type == RAY_LAMBDA || (held && !prt_inert(e, -1, 0))) { c->bad = true; return NULL; }
+        if (!c->cond && e->type > 0 && ray_is_vec(e) && e->len > 1) return ray_vec_slice(e, 0, 1);
+        ray_retain(e);
+        return e;
+    }
+    if (e->len < 1) { ray_retain(e); return e; }
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* f = query_lead_head_fn(e);
+    if (query_lead_fn_is(f, (const void*)ray_quote_fn)) { ray_retain(e); return e; }
+    if (query_lead_fn_is(f, (const void*)ray_set_fn) && e->len == 3) {
+        ray_t* t = prereduce_twin(el[2], depth + 1, c);
+        if (el[1]->type == -RAY_SYM) prt_note_set(c, el[1]->i64);
+        if (c->bad && t && !RAY_IS_ERR(t)) { ray_release(t); return NULL; }
+        return t;
+    }
+    if (!c->cond && query_lead_fn_is(f, (const void*)ray_til_fn)) {
+        int64_t one = 1;
+        return ray_vec_from_raw(RAY_I64, &one, 1);
+    }
+    if (f && ray_is_cond_fn((const void*)(uintptr_t)f->i64) && e->len >= 3) {
+        int64_t j = 1;
+        for (; j + 1 < e->len; j += 2) {
+            if (!query_expr_effect_free(el[j]) || expr_refs_row_column(el[j], c->tbl)) break;
+            ray_t* tc;
+            if (prt_reads_local(el[j], c, 0)) {
+                /* a name bound here, a parameter or a let, is read as what
+                 * it holds, never as the global it shadows; not known, the
+                 * arm is this one */
+                if (!(tc = prt_close(el[j], c))) break;
+            } else {
+                /* read by its own twin, which sees none of the names bound here */
+                int n = c->n, base = c->base, ns = c->ns;
+                c->base = c->n;
+                c->cond++;   /* its value as it is: (count (til 4)) is 4 */
+                tc = prereduce_twin(el[j], depth + 1, c);
+                c->cond--;
+                bool bad = c->bad;
+                prt_unbind(c, n);
+                c->base = base;
+                c->ns = ns;
+                c->bad = false;
+                if (tc && RAY_IS_ERR(tc)) { c->bad = true; return tc; }
+                if (bad || !tc || !query_expr_effect_free(tc)) { if (tc) ray_release(tc); break; }
+            }
+            ray_t* v = eval_whole_edge_skip(tc, c->tbl);
+            ray_release(tc);
+            bool atom = v && !RAY_IS_ERR(v) && ray_is_atom(v), t = atom && is_truthy(v);
+            if (v && RAY_IS_ERR(v)) rw_swallow(v); else if (v) ray_release(v);
+            if (!atom || t) break;
+        }
+        return prereduce_twin(el[j + 1 < e->len ? j + 1 : e->len - 1], depth + 1, c);
+    }
+    /* the statements of a do, or of a lambda after its parameters, which
+     * bind to its end */
+    bool fn = query_lead_fn_is(f, (const void*)ray_fn);
+    bool scope = fn || query_lead_fn_is(f, (const void*)ray_do_fn);
+    int64_t st = query_lead_fn_is(f, (const void*)ray_do_fn) ? 1 : fn ? 2 : e->len;
+    int64_t let = query_lead_let_name(e);
+    int64_t from = fn || let >= 0 ? 2 : 1;   /* its parameters, or the name bound */
+    int n = c->n;
+    /* a lambda the call being read names: its parameters hold the
+     * arguments (prt_close), when as many */
+    bool args = fn && c->args;
+    c->args = false;
+    if (fn && e->len > 1 && el[1]->type == RAY_SYM)
+        for (int64_t j = 0; j < el[1]->len; j++) {
+            ray_t* a = args && c->nargs == el[1]->len ? c->arg[j] : NULL;
+            if (a) c->arg[j] = NULL;
+            prt_bind(c, sym_cell_runtime_id(el[1], j), a);
+        }
+    else if (fn && e->len > 1 && !(ray_is_vec(el[1]) && el[1]->len == 0)) c->bad = true;
+    if (args) prt_drop_args(c);
+    /* a call of a helper, by name or as a lambda written in place */
+    bool call = e->len - 1 <= PRT_ARGS;
+    if (call && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED)) {
+        bool r;
+        ray_t* h = prt_wired(el[0]->i64, &r) || prt_local(c, el[0]->i64) || tbl_has_col(c->tbl, el[0]->i64)
+                   ? NULL : ray_env_get_head(el[0]->i64);
+        call = h && h->type == RAY_LAMBDA;
+    } else {
+        call = call && el[0]->type == RAY_LIST && el[0]->len > 0 &&
+               query_lead_fn_is(query_lead_head_fn(el[0]), (const void*)ray_fn);
+    }
+    ray_t* out = c->bad ? NULL : ray_list_new((int32_t)e->len);
+    for (int64_t i = 0; i < e->len && out && !RAY_IS_ERR(out); i++) {
+        if (i >= st && i + 1 < e->len && query_lead_let_name(el[i]) < 0) {
+            prt_note_drops(el[i], c, depth + 1);
+            continue;
+        }
+        if (i == 0 && call) {   /* its arguments, as written here, for its parameters */
+            for (int64_t j = 1; j < e->len; j++) c->arg[j - 1] = prt_close(el[j], c);
+            c->nargs = (int)(e->len - 1);
+            c->args = true;
+        }
+        ray_t* x;   /* the head too: (half q) */
+        if (i == 0 && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED)) x = prt_name(el[0], true, depth + 1, c);
+        else if (i == 0 || i >= from) x = prereduce_twin(el[i], depth + 1, c);
+        else { ray_retain(el[i]); x = el[i]; }
+        if (i == 0 && call) prt_drop_args(c);
+        if (!x || RAY_IS_ERR(x) || c->bad) {
+            if (x && !RAY_IS_ERR(x)) ray_release(x);
+            ray_release(out);
+            c->bad = true;
+            return x && RAY_IS_ERR(x) ? x : NULL;
+        }
+        out = ray_list_append_take(out, x);
+        ray_release(x);
+    }
+    if (scope) prt_unbind(c, n);
+    /* after its value: (let half (half 1)) */
+    if (let >= 0) prt_bind(c, let, out && !RAY_IS_ERR(out) && !c->bad && e->len == 3 ? prt_close(el[2], c) : NULL);
+    if (out && RAY_IS_ERR(out)) { c->bad = true; return out; }
+    if (!out || c->bad) { if (out) ray_release(out); c->bad = true; return NULL; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* What stands for `e`, an aggregate with an effect in an arm not taken: a
+ * constant no row reads, of the type `e` would give, which the planner
+ * types the if by: (+ 1 (if .. x (avg (do (set n 1) x)))) is F64 as with
+ * (avg x) there.  The type is that of `e` without its effects
+ * (prereduce_twin) over one row of the columns' types; where that has
+ * none, as under a raise, or the twin is not read, the one the aggregate
+ * gives of numbers: F64 for avg and its kin, I64 otherwise. */
+__attribute__((noinline, cold))
+static ray_t* prereduce_skipped_value(ray_t* e, ray_t* tbl) {
+    ray_error_state_t es;
+    ray_error_state_save(&es);
+    prereduce_twin_t c = { .tbl = tbl };
+    ray_t* twin = prereduce_twin(e, 0, &c);
+    prt_drop_args(&c);
+    c.base = 0;
+    prt_unbind(&c, 0);
+    ray_t* v = twin && RAY_IS_ERR(twin) ? twin : NULL;
+    if (twin && !v && !c.bad) {   /* safe by construction: what it calls has no effect */
+        int64_t names[64];
+        int nc = 0;
+        zero_row_col_names(twin, tbl, names, &nc, 64, 0);
+        if (nc == 0 && ray_table_ncols(tbl) > 0) names[nc++] = ray_table_col_name(tbl, 0);
+        ray_t* one = zero_rows_table(tbl, names, nc, 1);
+        if (one) {
+            v = eval_whole_edge_skip(twin, one);
+            if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+            ray_release(one);
+        }
+    }
+    if (twin && twin != v) ray_release(twin);
+    if (v && RAY_IS_ERR(v)) {
+        /* oom too: what runs out is the twin, which the arm never builds */
+        if (!strcmp(ray_err_code(v), "cancel")) return v;
+        rw_swallow(v);
+        v = NULL;
+    }
+    ray_error_state_restore(&es);
+    if (v && ray_is_vec(v) && v->type != RAY_LIST && v->len > 0) {   /* top, bot */
+        int allocated = 0;
+        ray_t* a = collection_elem(v, 0, &allocated);
+        if (a && !RAY_IS_ERR(a) && !allocated) ray_retain(a);
+        ray_release(v);
+        v = a;
+        if (v && RAY_IS_ERR(v)) return v;
+    }
+    int8_t t = v && ray_is_atom(v) ? v->type : 0;
+    if (t && t != -RAY_F64 && t != -RAY_I64) return query_value_literal(v, tbl, NULL);
+    if (v) ray_release(v);
+    if (!t) {
+        ray_t* h = ((ray_t**)ray_data(e))[0];
+        switch (h && h->type == -RAY_SYM ? resolve_agg_opcode(h->i64) : 0) {
+        case OP_AVG: case OP_MEDIAN: case OP_STDDEV: case OP_STDDEV_POP: case OP_VAR: case OP_VAR_POP:
+        case OP_COV: case OP_SCOV: case OP_WSUM: case OP_WAVG: case OP_PEARSON_CORR: case OP_QUANTILE: t = -RAY_F64;
+        }
+    }
+    return t == -RAY_F64 ? ray_f64(0.0) : ray_i64(0);
+}
+
+/* `e`, in an arm of an if not taken, as the pre-reduce leaves it: as
+ * written, but with `fx` each aggregate that has an effect is a constant
+ * (prereduce_skipped_value), so it does not run and the output is read by
+ * the route it takes with that aggregate's own value there (#3157).  Over
+ * no rows the rest is reduced as any arm is: the output's shape is read
+ * from it. */
+static ray_t* prereduce_skipped(ray_t* e, void* vctx) {
+    select_fallback_prereduce_ctx_t* c = (select_fallback_prereduce_ctx_t*)vctx;
+    if (!c->fx || !e || e->type != RAY_LIST || e->len < 1) { ray_retain(e); return e; }
+    ray_t** el = (ray_t**)ray_data(e);
+    if (select_alias_skip_form(el[0])) { ray_retain(e); return e; }
+    if (prereduce_whole_call(e, c->tbl)) {
+        if (!query_expr_effect_free(e)) return prereduce_skipped_value(e, c->tbl);
+        if (ray_table_nrows(c->tbl) == 0) {
+            select_fallback_prereduce_ctx_t pure = { .tbl = c->tbl };
+            return select_fallback_prereduce(e, &pure);
+        }
+        ray_retain(e);
+        return e;
+    }
+    return select_alias_map_list(e, el[0]->type == RAY_LIST ? 0 : 1, prereduce_skipped, c);
+}
+
+/* `e`, in an arm not taken beside one that keeps an effect, with each
+ * condition put as true: no row tests it, and one naming a column would
+ * have the output read per row (if_cond_names_column), the effect run for
+ * each.  So too in the value of a let and the body of a lambda there: its
+ * name and parameters are left as written, a quote and any other form
+ * whole. */
+static ray_t* prereduce_dead(ray_t* e, void* arg) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) { ray_retain(e); return e; }
+    ray_t** el = (ray_t**)ray_data(e);
+    if (select_alias_skip_form(el[0])) {
+        bool let = query_lead_let_name(e) >= 0;
+        bool fn = query_lead_fn_is(query_lead_head_fn(e), (const void*)ray_fn);
+        if ((!let && !fn) || e->len < 3) { ray_retain(e); return e; }
+        return select_alias_map_list(e, 2, prereduce_dead, arg);
+    }
+    if (!ray_is_cond_fn(walk_head_form(el[0])))
+        return select_alias_map_list(e, el[0]->type == RAY_LIST ? 0 : 1, prereduce_dead, arg);
+    ray_t* out = ray_list_new((int32_t)e->len);
+    for (int64_t j = 0; j < e->len && out && !RAY_IS_ERR(out); j++) {
+        ray_t* x = !j ? (ray_retain(el[0]), el[0]) : (j & 1) && j + 1 < e->len ? ray_bool(true) : prereduce_dead(el[j], arg);
+        if (!x || RAY_IS_ERR(x)) { ray_release(out); return x ? x : ray_error("oom", NULL); }
+        out = ray_list_append_take(out, x);
+        ray_release(x);
+    }
+    return out ? out : ray_error("oom", NULL);
+}
+
+/* `cond`, a condition that calls a helper, with the helper's body written
+ * in place, when it then reads no row column; else, or when it cannot be so
+ * written, NULL.  Owned; the body's free names are the source's columns,
+ * read in scope->table (prereduce_scope_free).  *calls: the body has
+ * statements before its value, and the call itself is to be evaluated. */
+static ray_t* prereduce_cond_inline(ray_t* cond, select_fallback_prereduce_ctx_t* c, query_inline_scope_t* scope, bool* calls) {
+    if (!query_expr_has_helper(cond)) return NULL;
+    ray_t* src = c->src ? c->src : c->tbl;
+    ray_t* in = NULL;
+    if (query_expr_effect_free_over(cond, src)) {
+        int budget = 1024;
+        bool was = g_inline_alias;
+        g_inline_alias = true;
+        form_reads_begin();
+        in = query_inline_walk(cond, src, NULL, 0, 0, &budget, false, scope);
+        g_inline_alias = was;
+    }
+    *calls = !in || query_expr_has_helper(in);
+    if (*calls) {
+        if (in) ray_release(in);
+        in = query_inline_lead_effects(cond, src);
+    }
+    if (in && scope->table && !RAY_IS_ERR(scope->table) && !query_expr_has_helper(in) && !expr_refs_row_column(in, scope->table)) return in;
+    if (in) ray_release(in);
+    return NULL;
+}
+static void prereduce_scope_free(query_inline_scope_t* scope) {
+    if (scope->owned && scope->table) ray_release(scope->table);
+}
+
+/* Does `e` read, outside an aggregate, a name in c->rows? */
+static bool prereduce_reads_row_let(ray_t* e, const select_fallback_prereduce_ctx_t* c, int depth) {
+    if (!e || !c->rows.n || depth > 32) return false;
+    if (e->type == -RAY_SYM) return !(e->attrs & ATTR_QUOTED) && pib_has(&c->rows, e->i64);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || prereduce_whole_call(e, c->tbl)) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (prereduce_reads_row_let(((ray_t**)ray_data(e))[i], c, depth + 1)) return true;
+    return false;
+}
+
+/* Does `cond`, a condition, read the rows: a column, itself or in its
+ * helper's body, or a let of a value per row? */
+static bool prereduce_cond_rows(ray_t* cond, select_fallback_prereduce_ctx_t* c) {
+    if (prereduce_reads_row_let(cond, c, 0)) return true;
+    if (!expr_refs_row_column(cond, c->tbl)) return false;
+    query_inline_scope_t scope = { .table = c->tbl };
+    bool calls;
+    ray_t* in = prereduce_cond_inline(cond, c, &scope, &calls);
+    prereduce_scope_free(&scope);
+    if (in) ray_release(in);
+    return !in;
+}
+
+/* The value of `cond`, a condition, over the table when it reads no row
+ * column; NULL when it does, or its helper cannot be written in place to
+ * tell.  With fx or retry one that calls a helper too, read as the select
+ * reads its body written in place, or by the call as written, once
+ * (prereduce_cond_inline); only with fx one of no aggregate. */
+static ray_t* prereduce_cond_value(ray_t* cond, select_fallback_prereduce_ctx_t* c) {
+    bool rows = expr_refs_row_column(cond, c->tbl), agg = select_fallback_has_agg(cond);
+    if (!rows && (agg || (c->fx && !query_expr_has_helper(cond)))) return eval_whole_edge_skip(cond, c->tbl);
+    if (!c->fx && !c->retry) return NULL;
+    query_inline_scope_t scope = { .table = c->tbl };
+    bool calls;
+    ray_t* in = prereduce_cond_inline(cond, c, &scope, &calls);
+    ray_t* v = NULL;
+    if (in && (c->fx || select_fallback_has_agg(in))) {
+        ray_t* prev = g_query_source_table;
+        g_query_source_table = c->src ? c->src : c->tbl;
+        v = calls ? eval_whole_edge_skip(cond, c->tbl) : eval_whole_edge_skip(in, scope.table);
+        g_query_source_table = prev;
+        if (!v) v = ray_error("oom", NULL);
+    }
+    if (in) ray_release(in);
+    prereduce_scope_free(&scope);
+    return v;
+}
+
+/* Has `e` an effect outside the calls the pre-reduce evaluates? */
+static ray_t* prereduce_cut_calls(ray_t* e, void* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) { ray_retain(e); return e; }
+    return prereduce_whole_call(e, (ray_t*)tbl) ? ray_i64(0) : select_alias_map_list(e, 0, prereduce_cut_calls, tbl);
+}
+static bool prereduce_leaves_effect(ray_t* e, ray_t* tbl) {
+    ray_t* cut = prereduce_cut_calls(e, tbl);
+    if (!cut || RAY_IS_ERR(cut)) { if (cut) ray_error_free(cut); g_plan_oom = true; return false; }
+    bool fx = !query_expr_effect_free(cut);
+    ray_release(cut);
+    return fx;
+}
+
+/* `arm`, the arm a condition whose effect ran decided on, after a call that
+ * counts as an effect and does nothing: the output is still read by the
+ * evaluator, not planned, and its type is this arm's, as when the effect
+ * ran there. */
+static ray_t* prereduce_ran_fn(ray_t** args, int64_t n) {
+    (void)args; (void)n;
+    return ray_i64(0);
+}
+static ray_t* prereduce_ran(ray_t* arm) {
+    ray_t* f = ray_fn_core_vary("do", RAY_FN_SPECIAL_FORM, prereduce_ran_fn);
+    ray_t* d = lead_form_obj(false);
+    ray_t* call = ray_list_new(1);
+    ray_t* out = ray_list_new(3);
+    ray_t* part[3] = { d, call, arm };
+    if (f && !RAY_IS_ERR(f) && call && !RAY_IS_ERR(call)) part[1] = call = ray_list_append_take(call, f);
+    for (int i = 0; i < 3 && out && !RAY_IS_ERR(out); i++) {
+        if (part[i] && !RAY_IS_ERR(part[i]) && (i != 1 || part[i]->len == 1)) out = ray_list_append_take(out, part[i]);
+        else { ray_release(out); out = NULL; }
+    }
+    if (f && !RAY_IS_ERR(f)) ray_release(f); else if (f) ray_error_free(f);
+    if (d && !RAY_IS_ERR(d)) ray_release(d); else if (d) ray_error_free(d);
+    if (call && !RAY_IS_ERR(call)) ray_release(call); else if (call) ray_error_free(call);
+    return out ? out : ray_error("oom", NULL);
+}
+
 /* An if whose condition reads an aggregate and no row column (#2179): one
  * value of the rows, so the direct call tests it once and runs only the arm
  * it takes.  The condition's value over the table is spliced in, the arm it
@@ -39502,47 +40270,118 @@ static ray_t* agg_call_if_one_whole(ray_t* e, ray_t* tbl, int64_t nrows) {
  * per-row pass never runs them.  A chain is walked while its conditions are
  * such; from the first that is not, the rest is pre-reduced.  A boolean
  * vector chooses per row and runs every arm: NULL, the general path, as
- * when the first condition is not one value. */
+ * when the first condition is not one value.
+ *
+ * With `fx` (#3157) a condition with an effect runs once, here, and the
+ * vector it gives is spliced in too; one of no aggregate, or through a helper
+ * (prereduce_cond_value), decides as well when its value is an atom; one
+ * that must wait for what is left written before it (prereduce_free)
+ * decides nothing; and the arms not taken are written as prereduce_skipped
+ * writes them. */
 __attribute__((noinline, cold))
 static ray_t* prereduce_if_taken(ray_t* expr, select_fallback_prereduce_ctx_t* c) {
     ray_t** el = (ray_t**)ray_data(expr);
     int64_t n = expr->len, j = 1;
     ray_t* out = NULL;
-    bool taken = false;
+    bool taken = false, no_rows = ray_table_nrows(c->tbl) == 0, keep = false, ran = false;
+    int seq = c->seq;
     for (; j + 1 < n && !taken; j += 2) {
         ray_t* cond = el[j];
-        if (!select_fallback_has_agg(cond) || expr_refs_row_column(cond, c->tbl)) break;
-        ray_t* v = eval_whole_edge_skip(cond, c->tbl);
-        if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+        bool known = c->fx && cond && ray_is_atom(cond) && cond->type != -RAY_SYM;
+        if (!known && !prereduce_free(cond, c)) break;
+        /* over no rows only a condition free of effects decides: an
+         * aggregate, or one that reads no row, as a global (#3157) */
+        if (c->fx && no_rows && !known &&
+            (!query_expr_effect_free(cond) ||
+             (!select_fallback_has_agg(cond) && (expr_refs_row_column(cond, c->tbl) || query_expr_has_helper(cond)))))
+            break;
+        /* a let in it binds for the arms: written on, not spliced */
+        bool pure = c->fx && !known && query_expr_effect_free(cond), binds = c->fx && !known && query_text_lets(cond, 0);
+        if (binds && !pure) { keep = !no_rows && !expr_refs_row_column(cond, c->tbl); break; }
+        ray_t* v = known ? (ray_retain(cond), cond) : prereduce_cond_value(cond, c);
+        if (!v) break;
+        if (!RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+        bool agg = !known && select_fallback_has_agg(cond);
+        if (v && RAY_IS_ERR(v) && ((pure && no_rows) || (c->retry && !agg)) &&
+            strcmp(ray_err_code(v), "oom") && strcmp(ray_err_code(v), "cancel")) {
+            rw_swallow(v);   /* no row tests it, or it decided nothing before: the general path */
+            break;
+        }
         if (!v || RAY_IS_ERR(v)) { if (out) ray_release(out); return v ? v : ray_error("oom", NULL); }
-        if (v->type == RAY_BOOL) { ray_release(v); break; }
-        taken = is_truthy(v);
+        bool per_row = v->type == RAY_BOOL || (!known && !agg && !ray_is_atom(v));
+        if (per_row && (!c->fx || pure)) { ray_release(v); break; }
+        taken = !per_row && is_truthy(v);
         if (!out) {
             out = ray_list_new(n);
             if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, el[0]);
             if (!out || RAY_IS_ERR(out)) { ray_release(v); return out ? out : ray_error("oom", NULL); }
         }
-        ray_t* lit = query_value_literal(v, c->tbl, NULL);
-        if (!lit || RAY_IS_ERR(lit)) { ray_release(out); return lit ? lit : ray_error("oom", NULL); }
-        out = ray_list_append_take(out, lit);
-        ray_release(lit);
-        if (RAY_IS_ERR(out)) return out;
-        ray_t* arm = taken ? select_fallback_prereduce(el[j + 1], c) : el[j + 1];
+        /* what the condition binds and the arm leaves written come before
+         * what follows them */
+        if (c->fx) c->seq = seq + 1;
+        /* over no rows the output's shape is read from its conditions
+         * (empty_if_one_value): one with no effect is reduced as it was */
+        bool written = binds || (pure && no_rows);
+        if (written) ray_release(v);
+        ray_t* lit = written ? select_fallback_prereduce(cond, c) : query_value_literal(v, c->tbl, NULL);
+        ran |= c->fx && !known && !pure && !per_row && prereduce_leaves_effect(cond, c->tbl);
+        ray_t* arm = NULL;
+        if (lit && !RAY_IS_ERR(lit)) {
+            out = ray_list_append_take(out, lit);
+            ray_release(lit);
+            if (per_row) {   /* its arms and the rest, below, over the value's rows */
+                c->seq = seq;
+                if (RAY_IS_ERR(out)) return out;
+                c->whole = c->whole || !no_rows;
+                j++;
+                break;
+            }
+            arm = taken ? select_fallback_prereduce(el[j + 1], c) : prereduce_skipped(el[j + 1], c);
+        } else {
+            arm = lit;
+        }
+        c->seq = seq;
         if (!arm || RAY_IS_ERR(arm)) { ray_release(out); return arm ? arm : ray_error("oom", NULL); }
         out = ray_list_append_take(out, arm);
-        if (taken) ray_release(arm);
+        ray_release(arm);
         if (RAY_IS_ERR(out)) return out;
     }
     if (!taken && j + 1 < n) c->undecided = true;
-    if (!out) return NULL;
+    /* a condition with an effect whose let the arms read: all as written */
+    if (keep) c->whole = true;
+    /* the arm decided on: the one taken, the else past conditions all
+     * false, or none (0) */
+    int64_t at = keep ? 0 : taken ? j - 1 : j + 1 == n ? j : 0;
+    if (!out) { if (keep) ray_retain(expr); return keep ? expr : NULL; }
+    c->seq = seq + 1;
     for (; j < n; j++) {
-        ray_t* x = taken ? el[j] : select_fallback_prereduce(el[j], c);
+        ray_t* x = keep ? (ray_retain(el[j]), el[j]) : taken ? prereduce_skipped(el[j], c) : select_fallback_prereduce(el[j], c);
         if (!x || RAY_IS_ERR(x)) { ray_release(out); return x ? x : ray_error("oom", NULL); }
         out = ray_list_append_take(out, x);
-        if (!taken) ray_release(x);
+        ray_release(x);
         if (RAY_IS_ERR(out)) return out;
     }
-    return out;
+    c->seq = seq;
+    ray_t** os = (ray_t**)ray_data(out);
+    if (!c->fx || no_rows || !at) return out;
+    /* the arms not taken and what is past, dead: a condition left written
+     * there that names a column would have the whole output, the arm taken
+     * too, read per row */
+    ray_t* r = ray_list_new((int32_t)n);
+    for (int64_t i = 0; i < n && r && !RAY_IS_ERR(r); i++) {
+        bool cond = (i & 1) && i + 1 < n;
+        ray_t* x = i == 0 || i == at || (cond && i < at) ? (ray_retain(os[i]), os[i])
+                 : cond ? ray_bool(true) : prereduce_dead(os[i], NULL);
+        if (ran && i == at) {
+            ray_release(x);
+            x = prereduce_ran(os[i]);
+        }
+        if (!x || RAY_IS_ERR(x)) { ray_release(r); ray_release(out); return x ? x : ray_error("oom", NULL); }
+        r = ray_list_append_take(r, x);
+        ray_release(x);
+    }
+    ray_release(out);
+    return r ? r : ray_error("oom", NULL);
 }
 
 static bool if_twin_elementwise(ray_t* e, ray_t* tbl, bool cols, int depth);
@@ -39579,12 +40418,12 @@ static bool prereduced_rowwise(ray_t* e, ray_t* tbl, int depth) {
  * call reads it, or when `expr` has an effect.  Only an error is replaced,
  * so no answer of the general path moves. */
 __attribute__((noinline, cold))
-static ray_t* select_prereduce_taken(ray_t* expr, ray_t* tbl, ray_t* err) {
+static ray_t* select_prereduce_taken(ray_t* expr, ray_t* tbl, ray_t* src, ray_t* err) {
     /* over no rows the rows' own error would not be raised */
     if (ray_table_nrows(tbl) == 0 || !query_expr_effect_free(expr)) return err;
     ray_error_state_t es;
     ray_error_state_save(&es);
-    select_fallback_prereduce_ctx_t c = { .tbl = tbl, .taken = true };
+    select_fallback_prereduce_ctx_t c = { .tbl = tbl, .taken = true, .retry = true, .src = src };
     ray_t* r = select_fallback_prereduce(expr, &c);
     if (r && !RAY_IS_ERR(r) && prereduced_rowwise(r, tbl, 0)) {
         ray_error_free(err);
@@ -71879,13 +72718,16 @@ by_dict_done:
                     ray_t* cell_col = NULL;   /* its own plan's value (select_cell_plan) */
                     int cell_r = RAY_UNLIKELY(g->if_cell) ? select_cell_plan(expr, tbl, &cell_col) : 0;
                     bool if_cell = cell_r != 0;
+                    bool late_whole = false;   /* a part left as written (prereduce_fx, #3157) */
                     if (!reduced && !whole_verb && !one_value && !if_cell && (expr_sj || select_fallback_has_agg(expr))) {
-                        select_fallback_prereduce_ctx_t pc = { .tbl = tbl };
+                        select_fallback_prereduce_ctx_t pc = { .tbl = tbl, .fx = !query_expr_effect_free(expr), .src = g->table };
                         reduced = select_fallback_prereduce(expr, &pc);
-                        if (RAY_UNLIKELY(reduced && RAY_IS_ERR(reduced))) reduced = select_prereduce_taken(expr, tbl, reduced);
+                        if (RAY_UNLIKELY(reduced && RAY_IS_ERR(reduced))) reduced = select_prereduce_taken(expr, tbl, g->table, reduced);
                         if (reduced && !RAY_IS_ERR(reduced)) {
                             /* Keep the residual evaluation ordered and once per projection. */
-                            if (delayed_prefix && hoist_value_has_do(reduced) && !late_runtime_form(reduced, 0)) {
+                            late_whole = pc.whole;
+                            if (RAY_UNLIKELY(late_whole) ||
+                                (delayed_prefix && hoist_value_has_do(reduced) && !late_runtime_form(reduced, 0))) {
                                 residual_ctx_t ctx = { .tbl = tbl };
                                 ray_t* mapped = residual_conditions(reduced, &ctx);
                                 ray_release(reduced);
@@ -72065,7 +72907,7 @@ by_dict_done:
                                               (dict_alias || !ray_is_atom(expr)) && !expr_agg;
                                 col = helper_if ? eval_helper_if(expr, eval_tbl, NULL, &empty_one, empty_lone)
                                     : at_row0 ? eval_expr_per_row_impl(expr, eval_tbl, 1)
-                                    : (one_value && !whole_verb && expr_agg) || helper_agg
+                                    : (one_value && !whole_verb && expr_agg) || helper_agg || late_whole
                                     ? (RAY_UNLIKELY(one_value && expr_agg) && (col = agg_call_if_one_whole(expr, eval_tbl, nrows))
                                        ? col : eval_whole_edge_skip(expr, eval_tbl))   /* #1674, #1673, #2512 */
                                     : (whole_verb || one_value || (prior_whole && nrows > 0))
