@@ -1,0 +1,259 @@
+;; A retained call still returns one test for the column (#3180).
+(set t (table [x] (list [1 4])))
+(set m 99)
+(set lt2 (fn [v] (let m (max v)) (> m 3)))
+(set fe (fn [v] (do (set n (+ n 10)) (> (count v) 1))))
+(at (select {r: (if (lt2 x) x 0) from: t}) 'r) -- [1 4]
+(at (update {r: (if (lt2 x) x 0) from: t}) 'r) -- [1 4]
+(at (select {r: (if ((fn [v] (let m (max v)) (> m 3)) x) x 0) from: t}) 'r) -- [1 4]
+(at (update {r: (if ((fn [v] (let m (max v)) (> m 3)) x) x 0) from: t}) 'r) -- [1 4]
+m -- 99
+(do (set n 0) (list (at (select {r: (if (fe x) x 0) from: t}) 'r) n)) -- (list [1 4] 10)
+(do (set n 0) (list (at (update {r: (if (fe x) x 0) from: t}) 'r) n)) -- (list [1 4] 10)
+(do (set n 0) (list (at (select {r: (if ((fn [v] (do (set n (+ n 10)) (> (count v) 1))) x) x 0) from: t}) 'r) n)) -- (list [1 4] 10)
+(do (set n 0) (list (at (update {r: (if ((fn [v] (do (set n (+ n 10)) (> (count v) 1))) x) x 0) from: t}) 'r) n)) -- (list [1 4] 10)
+
+(set t (table [x] (list [1 2 3 4])))
+;; The kept rows decide the test. An update writes only those positions.
+(at (select {r: (if (lt2 x) x 0) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if ((fn [v] (let m (max v)) (> m 3)) x) x 0) from: t}) 'r) -- [1 2 3 4]
+(do (set n 0) (list (at (select {r: (if (fe x) x 0) from: t}) 'r) n)) -- (list [1 2 3 4] 10)
+(do (set n 0) (list (at (select {r: (if ((fn [v] (do (set n (+ n 10)) (> (count v) 1))) x) x 0) from: t}) 'r) n)) -- (list [1 2 3 4] 10)
+(at (update {r: (if (lt2 x) x 0) from: t}) 'r) -- [1 2 3 4]
+(at (update {r: (if ((fn [v] (let m (max v)) (> m 3)) x) x 0) from: t}) 'r) -- [1 2 3 4]
+(do (set n 0) (list (at (update {r: (if (fe x) x 0) from: t}) 'r) n)) -- (list [1 2 3 4] 10)
+(do (set n 0) (list (at (update {r: (if ((fn [v] (do (set n (+ n 10)) (> (count v) 1))) x) x 0) from: t}) 'r) n)) -- (list [1 2 3 4] 10)
+
+(at (select {r: (if (lt2 x) x 0) from: t where: (!= x 2)}) 'r) -- [1 3 4]
+(at (select {r: (if ((fn [v] (let m (max v)) (> m 3)) x) x 0) from: t where: (!= x 2)}) 'r) -- [1 3 4]
+(do (set n 0) (list (at (select {r: (if (fe x) x 0) from: t where: (!= x 2)}) 'r) n)) -- (list [1 3 4] 10)
+(do (set n 0) (list (at (select {r: (if ((fn [v] (do (set n (+ n 10)) (> (count v) 1))) x) x 0) from: t where: (!= x 2)}) 'r) n)) -- (list [1 3 4] 10)
+(at (update {r: (if (lt2 x) x 0) from: t where: (!= x 2)}) 'r) -- [1 0Nl 3 4]
+(at (update {r: (if ((fn [v] (let m (max v)) (> m 3)) x) x 0) from: t where: (!= x 2)}) 'r) -- [1 0Nl 3 4]
+(do (set n 0) (list (at (update {r: (if (fe x) x 0) from: t where: (!= x 2)}) 'r) n)) -- (list [1 0Nl 3 4] 10)
+(do (set n 0) (list (at (update {r: (if ((fn [v] (do (set n (+ n 10)) (> (count v) 1))) x) x 0) from: t where: (!= x 2)}) 'r) n)) -- (list [1 0Nl 3 4] 10)
+
+(at (select {r: (if (lt2 x) x 0) from: t where: (== x 1)}) 'r) -- [0]
+(at (select {r: (if ((fn [v] (let m (max v)) (> m 3)) x) x 0) from: t where: (== x 1)}) 'r) -- [0]
+(do (set n 0) (list (at (select {r: (if (fe x) x 0) from: t where: (== x 1)}) 'r) n)) -- (list [0] 10)
+(do (set n 0) (list (at (select {r: (if ((fn [v] (do (set n (+ n 10)) (> (count v) 1))) x) x 0) from: t where: (== x 1)}) 'r) n)) -- (list [0] 10)
+(at (update {r: (if (lt2 x) x 0) from: t where: (== x 1)}) 'r) -- [0 0Nl 0Nl 0Nl]
+(at (update {r: (if ((fn [v] (let m (max v)) (> m 3)) x) x 0) from: t where: (== x 1)}) 'r) -- [0 0Nl 0Nl 0Nl]
+(do (set n 0) (list (at (update {r: (if (fe x) x 0) from: t where: (== x 1)}) 'r) n)) -- (list [0 0Nl 0Nl 0Nl] 10)
+(do (set n 0) (list (at (update {r: (if ((fn [v] (do (set n (+ n 10)) (> (count v) 1))) x) x 0) from: t where: (== x 1)}) 'r) n)) -- (list [0 0Nl 0Nl 0Nl] 10)
+
+(at (select {r: (if (lt2 x) x 0) from: t where: (> x 9)}) 'r) -- (take [0] 0)
+(at (select {r: (if ((fn [v] (let m (max v)) (> m 3)) x) x 0) from: t where: (> x 9)}) 'r) -- (take [0] 0)
+(do (set n 0) (list (at (select {r: (if (fe x) x 0) from: t where: (> x 9)}) 'r) n)) -- (list (take [0] 0) 10)
+(do (set n 0) (list (at (select {r: (if ((fn [v] (do (set n (+ n 10)) (> (count v) 1))) x) x 0) from: t where: (> x 9)}) 'r) n)) -- (list (take [0] 0) 10)
+(at (update {r: (if (lt2 x) x 0) from: t where: (> x 9)}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(at (update {r: (if ((fn [v] (let m (max v)) (> m 3)) x) x 0) from: t where: (> x 9)}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(do (set n 0) (list (at (update {r: (if (fe x) x 0) from: t where: (> x 9)}) 'r) n)) -- (list [0Nl 0Nl 0Nl 0Nl] 10)
+(do (set n 0) (list (at (update {r: (if ((fn [v] (do (set n (+ n 10)) (> (count v) 1))) x) x 0) from: t where: (> x 9)}) 'r) n)) -- (list [0Nl 0Nl 0Nl 0Nl] 10)
+
+;; Append digits in execution order. With no matches update still
+;; evaluates over the source table and masks every write.
+(set trace (fn [v] (do (set n (+ (* n 10) 1)) (> (count v) 1))))
+(do (set n 0) (select {r: (if (do (set n (+ (* n 10) 1)) (> (count x) 1)) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t}) n) -- 12
+(do (set n 0) (select {r: (if (trace x) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t}) n) -- 12
+(do (set n 0) (update {r: (if (do (set n (+ (* n 10) 1)) (> (count x) 1)) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t}) n) -- 12
+(do (set n 0) (update {r: (if (trace x) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t}) n) -- 12
+(do (set n 0) (select {r: (if (do (set n (+ (* n 10) 1)) (> (count x) 1)) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t where: (!= x 2)}) n) -- 12
+(do (set n 0) (select {r: (if (trace x) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t where: (!= x 2)}) n) -- 12
+(do (set n 0) (update {r: (if (do (set n (+ (* n 10) 1)) (> (count x) 1)) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t where: (!= x 2)}) n) -- 12
+(do (set n 0) (update {r: (if (trace x) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t where: (!= x 2)}) n) -- 12
+(do (set n 0) (select {r: (if (do (set n (+ (* n 10) 1)) (> (count x) 1)) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t where: (== x 1)}) n) -- 13
+(do (set n 0) (select {r: (if (trace x) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t where: (== x 1)}) n) -- 13
+(do (set n 0) (update {r: (if (do (set n (+ (* n 10) 1)) (> (count x) 1)) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t where: (== x 1)}) n) -- 13
+(do (set n 0) (update {r: (if (trace x) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t where: (== x 1)}) n) -- 13
+(do (set n 0) (select {r: (if (do (set n (+ (* n 10) 1)) (> (count x) 1)) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t where: (> x 9)}) n) -- 13
+(do (set n 0) (select {r: (if (trace x) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t where: (> x 9)}) n) -- 13
+(do (set n 0) (update {r: (if (do (set n (+ (* n 10) 1)) (> (count x) 1)) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t where: (> x 9)}) n) -- 12
+(do (set n 0) (update {r: (if (trace x) (do (set n (+ (* n 10) 2)) x) (do (set n (+ (* n 10) 3)) 0)) from: t where: (> x 9)}) n) -- 12
+
+;; Skipped conditions and arms stay lazy. A reached error stops the query.
+(set boom (fn [v] (do (set n (+ n 1)) (raise 'boom) (> (count v) 1))))
+(do (set n 0) (list (at (select {r: (if true x (if (boom x) 1 0)) from: t}) 'r) n)) -- (list [1 2 3 4] 0)
+(do (set n 0) (list (at (select {r: (if (lt2 x) x (boom x)) from: t}) 'r) n)) -- (list [1 2 3 4] 0)
+(do (set n 0) (list (try (at (select {r: (if (boom x) x 0) from: t}) 'r) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (at (update {r: (if true x (if (boom x) 1 0)) from: t}) 'r) n)) -- (list [1 2 3 4] 0)
+(do (set n 0) (list (at (update {r: (if (lt2 x) x (boom x)) from: t}) 'r) n)) -- (list [1 2 3 4] 0)
+(do (set n 0) (list (try (at (update {r: (if (boom x) x 0) from: t}) 'r) (fn [e] e)) n)) -- (list 'boom 1)
+
+;; A discarded reduction does not change the returned row predicate.
+(set row (fn [v] (do (set n (+ n 10)) (> v 2))))
+(set unused (fn [v] (let z (max v)) (set n (+ n 10)) (> v 2)))
+(do (set n 0) (list (at (select {r: (if (row x) x 0) from: t where: (!= x 2)}) 'r) n)) -- (list [0 3 4] 30)
+(do (set n 0) (list (at (update {r: (if (row x) x 0) from: t where: (!= x 2)}) 'r) n)) -- (list [0 0Nl 3 4] 40)
+(do (set n 0) (list (at (select {r: (if (unused x) x 0) from: t where: (!= x 2)}) 'r) n)) -- (list [0 3 4] 30)
+(do (set n 0) (list (at (update {r: (if (unused x) x 0) from: t where: (!= x 2)}) 'r) n)) -- (list [0 0Nl 3 4] 30)
+
+;; Each cell's test precedes its own arm. The unfiltered update pass
+;; visits row 2 too, even though its write is masked out.
+(set visit (fn [v] (do (set n (+ (* n 10) v)) (> v 2))))
+(do (set n 0) (select {r: (if (visit x) (do (set n (+ (* n 10) 8)) x) (do (set n (+ (* n 10) 9)) 0)) from: t where: (!= x 2)}) n) -- 193848
+(do (set n 0) (update {r: (if (visit x) (do (set n (+ (* n 10) 8)) x) (do (set n (+ (* n 10) 9)) 0)) from: t where: (!= x 2)}) n) -- 19293848
+
+;; A global collection can also keep a pure helper from being inlined.
+(set lst (list 1 2))
+(set other (table [a] (list [1 2])))
+(set flst (fn [v] (> (count v) (count lst))))
+(set ftable (fn [v] (> (count v) (count other))))
+(at (select {r: (if (> (count x) (count lst)) x 0) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (flst x) x 0) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (count x) (count other)) x 0) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (ftable x) x 0) from: t}) 'r) -- [1 2 3 4]
+(at (update {r: (if (flst x) x 0) from: t}) 'r) -- [1 2 3 4]
+(at (update {r: (if (ftable x) x 0) from: t}) 'r) -- [1 2 3 4]
+(do (set n 0) (list (at (select {r: (if (flst x) (do (set n (+ n 1)) x) 0) from: t}) 'r) n)) -- (list [1 2 3 4] 1)
+(do (set n 0) (list (at (select {r: (if (ftable x) (do (set n (+ n 1)) x) 0) from: t}) 'r) n)) -- (list [1 2 3 4] 1)
+
+;; A single test can omit the fallback or call a helper with no parameters.
+;; An effect in the arm records that the test ran first and only once.
+(set np (fn [] (set n (+ n 10)) (> (count x) 1)))
+(set localp (fn [] (let m (max x)) (> m 3)))
+(at (select {r: (if (lt2 x) x) from: t}) 'r) -- [1 2 3 4]
+(at (update {r: (if (lt2 x) x) from: t}) 'r) -- [1 2 3 4]
+(do (set n 0) (list (at (select {r: (if (fe x) x) from: t}) 'r) n)) -- (list [1 2 3 4] 10)
+(do (set n 0) (list (at (update {r: (if (fe x) x) from: t}) 'r) n)) -- (list [1 2 3 4] 10)
+(do (set n 0) (list (at (select {r: (if (np) (do (set n (+ n 1)) x) 0) from: t}) 'r) n)) -- (list [1 2 3 4] 11)
+(do (set n 0) (list (at (update {r: (if (np) (do (set n (+ n 1)) x) 0) from: t}) 'r) n)) -- (list [1 2 3 4] 11)
+(do (set n 0) (list (at (select {r: (if (localp) (do (set n (+ n 1)) x) 0) from: t where: (!= x 2)}) 'r) n)) -- (list [1 3 4] 1)
+(do (set n 0) (list (at (update {r: (if (localp) (do (set n (+ n 1)) x) 0) from: t where: (!= x 2)}) 'r) n)) -- (list [1 0Nl 3 4] 1)
+(do (set n 0) (list (at (select {r: (if ((fn [] (set n (+ n 10)) (> (count x) 1))) (do (set n (+ n 1)) x)) from: t where: (!= x 2)}) 'r) n)) -- (list [1 3 4] 11)
+(do (set n 0) (list (at (update {r: (if ((fn [] (set n (+ n 10)) (> (count x) 1))) (do (set n (+ n 1)) x)) from: t where: (!= x 2)}) 'r) n)) -- (list [1 0Nl 3 4] 11)
+m -- 99
+
+;; The outer choice runs once. A row test in the chosen arm still runs
+;; for each cell. The same test in a skipped arm has no effects.
+(do (set n 0) (list (at (select {r: (if (fe x) (if (row x) x 0) 9) from: t}) 'r) n)) -- (list [0 0 3 4] 50)
+(do (set n 0) (list (at (update {r: (if (fe x) (if (row x) x 0) 9) from: t}) 'r) n)) -- (list [0 0 3 4] 50)
+(do (set n 0) (list (at (select {r: (if (fe x) x (if (row x) x 0)) from: t}) 'r) n)) -- (list [1 2 3 4] 10)
+(do (set n 0) (list (at (update {r: (if (fe x) x (if (row x) x 0)) from: t}) 'r) n)) -- (list [1 2 3 4] 10)
+(do (set n 0) (list (at (select {r: (if (row x) x) from: t where: (!= x 2)}) 'r) n)) -- (list [0 3 4] 30)
+(do (set n 0) (list (at (update {r: (if (row x) x) from: t where: (!= x 2)}) 'r) n)) -- (list [0 0Nl 3 4] 40)
+
+;; Identical branches in each helper need one shape walk per level.
+(set f1 (fn [v] (if true (lt2 v) (lt2 v))))
+(set f2 (fn [v] (if true (f1 v) (f1 v))))
+(set f3 (fn [v] (if true (f2 v) (f2 v))))
+(set f4 (fn [v] (if true (f3 v) (f3 v))))
+(set f5 (fn [v] (if true (f4 v) (f4 v))))
+(set f6 (fn [v] (if true (f5 v) (f5 v))))
+(set f7 (fn [v] (if true (f6 v) (f6 v))))
+(set f8 (fn [v] (if true (f7 v) (f7 v))))
+(set f9 (fn [v] (if true (f8 v) (f8 v))))
+(set f10 (fn [v] (if true (f9 v) (f9 v))))
+(set f11 (fn [v] (if true (f10 v) (f10 v))))
+(set f12 (fn [v] (if true (f11 v) (f11 v))))
+(set f13 (fn [v] (if true (f12 v) (f12 v))))
+(set f14 (fn [v] (if true (f13 v) (f13 v))))
+(set f15 (fn [v] (if true (f14 v) (f14 v))))
+(set f16 (fn [v] (if true (f15 v) (f15 v))))
+(set f17 (fn [v] (if true (f16 v) (f16 v))))
+(set f18 (fn [v] (if true (f17 v) (f17 v))))
+(set f19 (fn [v] (if true (f18 v) (f18 v))))
+(set f20 (fn [v] (if true (f19 v) (f19 v))))
+(at (select {r: (if (f20 x) x 0) from: t}) 'r) -- [1 2 3 4]
+
+;; A scalar choice must leave nested row tests in row order, including
+;; under arithmetic and inside a chain. The third result depends on n.
+(set rq (fn [v] (do (set n (+ n 1)) (> (+ n v) 4))))
+(set rec (fn [v] (set n (+ (* n 10) v)) (> v 2)))
+(do (set n 0) (list (at (select {r: (if (lt2 x) (+ 1 (if (rq x) x 0)) 0) from: t}) 'r) n)) -- (list [1 1 4 5] 4)
+(do (set n 0) (list (at (update {r: (if (lt2 x) (+ 1 (if (rq x) x 0)) 0) from: t}) 'r) n)) -- (list [1 1 4 5] 4)
+(do (set n 0) (list (at (select {r: (if (lt2 x) (+ 1 (if (rq x) x 0)) 0) from: t where: (!= x 2)}) 'r) n)) -- (list [1 4 5] 3)
+(do (set n 0) (list (at (update {r: (if (lt2 x) (+ 1 (if (rq x) x 0)) 0) from: t where: (!= x 2)}) 'r) n)) -- (list [1 0Nl 4 5] 3)
+(do (set n 0) (list (at (select {r: (if (lt2 x) (if (rec x) x false 2 0) 0) from: t where: (!= x 2)}) 'r) n)) -- (list [0 3 4] 134)
+(do (set n 0) (list (at (update {r: (if (lt2 x) (if (rec x) x false 2 0) 0) from: t where: (!= x 2)}) 'r) n)) -- (list [0 0Nl 3 4] 134)
+(do (set n 0) (select {r: (if (lt2 x) (do (let a 1) (+ a (if (rec x) x 0))) 0) from: t}) n) -- 1234
+(do (set n 0) (update {r: (if (lt2 x) (do (let a 1) (+ a (if (rec x) x 0))) 0) from: t}) n) -- 1234
+
+;; Both arms determine the type even when no row takes the column.
+(set u (table [x f s] (list [1 2 3 4] [1.0 2.0 3.0 4.0] ['a 'b 'c 'd])))
+(type (at (select {r: (if (lt2 x) 0 f) from: u}) 'r)) -- 'F64
+(type (at (update {r: (if (lt2 x) 0 f) from: u}) 'r)) -- 'F64
+(type (at (select {r: (if (lt2 x) f 0) from: u where: (== x 1)}) 'r)) -- 'F64
+(type (at (update {r: (if (lt2 x) f 0) from: u where: (== x 1)}) 'r)) -- 'F64
+(type (at (select {r: (if (lt2 x) f 0) from: u where: (> x 9)}) 'r)) -- 'F64
+(type (at (update {r: (if (lt2 x) f 0) from: u where: (> x 9)}) 'r)) -- 'F64
+(at (select {r: (if (lt2 x) f) from: u where: (> x 9)}) 'r) -- ()
+(at (union-all (select {r: (if (lt2 x) f 0) from: u}) (select {r: (if (lt2 x) f 0) from: u where: (== x 1)})) 'r) -- [1.0 2.0 3.0 4.0 0.0]
+(at (select {r: (if (lt2 x) s 'z) from: u}) 'r) -- ['a 'b 'c 'd]
+(at (update {r: (if (lt2 x) s 'z) from: u}) 'r) -- ['a 'b 'c 'd]
+(type (at (select {r: (if (lt2 x) s 'z) from: u where: (== x 1)}) 'r)) -- 'SYM
+(type (at (update {r: (if (lt2 x) s 'z) from: u where: (== x 1)}) 'r)) -- 'SYM
+(type (at (select {r: (if (lt2 x) s 'z) from: u where: (> x 9)}) 'r)) -- 'SYM
+(type (at (update {r: (if (lt2 x) s 'z) from: u where: (> x 9)}) 'r)) -- 'SYM
+
+;; A singleton spreads beside rows. A full literal follows the update mask.
+(at (select {y: x r: (if (lt2 x) [7] 0) from: t}) 'r) -- [7 7 7 7]
+(do (set n 0) (list (at (update {r: (if (fe x) [7 8 9 6] 0) from: t where: (!= x 2)}) 'r) n)) -- (list [7 0Nl 9 6] 10)
+
+;; An untaken row test cannot make the taken arm run once per row.
+(do (set n 0) (select {r: (if (fe x) (do (set n (+ n 1)) x) (if (rq x) x 0)) from: t}) n) -- 11
+(do (set n 0) (update {r: (if (fe x) (do (set n (+ n 1)) x) (if (rq x) x 0)) from: t}) n) -- 11
+(at (select {r: (if (lt2 x) [7] 0) from: t}) 'r) -- [7]
+(do (set n 0) (list (at (update {r: (if (fe x) [7 8 9 6] 0) from: t where: (== x 1)}) 'r) n)) -- (list [0 0Nl 0Nl 0Nl] 10)
+
+;; An aggregate beside a row test folds over the kept rows in a select. The
+;; skipped arm runs no effect, aggregate or error, and gives its type if pure.
+(set boom2 (fn [v] (do (set n (+ n 100)) (raise 'boom) (> v 1))))
+(do (set n 0) (list (at (select {r: (if (fe x) (max x) (if (rec x) x 0)) from: t}) 'r) n)) -- (list [4 4 4 4] 10)
+(do (set n 0) (list (at (select {r: (if (lt2 x) (if (rec x) x 0) (max x)) from: t where: (!= x 2)}) 'r) n)) -- (list [0 3 4] 134)
+(do (set n 0) (list (at (select {r: (if (fe x) x (sum (if (rec x) x 0))) from: t}) 'r) n)) -- (list [1 2 3 4] 10)
+(do (set n 0) (list (at (select {r: (if (lt2 x) (sum (if (rec x) x 0)) f) from: u}) 'r) n)) -- (list [7.0 7.0 7.0 7.0] [1 2 3 4])
+(do (set n 0) (list (at (select {r: (if (fe x) (max x) (if (boom2 x) x 0)) from: t}) 'r) n)) -- (list [4 4 4 4] 10)
+(at (select {r: (if (lt2 x) (if (> x 2) f 0) (sum (if (rec x) x 0))) from: u}) 'r) -- [0.0 0.0 3.0 4.0]
+(at (select {r: (if (lt2 x) (+ x (max x)) (if (rec x) x 0)) from: t where: (!= x 2)}) 'r) -- [5 7 8]
+
+;; A row test in the skipped arm does not hand the taken arm single cells.
+(at (select {r: (if (lt2 x) (reverse x) (if (> x 2) x 0)) from: t}) 'r) -- [4 3 2 1]
+(at (select {r: (if (> (max x) 3) (reverse x) (if (> x 2) x 0)) from: t}) 'r) -- [4 3 2 1]
+(at (select {y: x r: (if (lt2 x) [7] (if (rec x) x 0)) from: t}) 'r) -- [7 7 7 7]
+
+;; Under where: a literal as long as the table gives the kept cells.
+(at (select {r: (if (> (max x) 3) [7 8 9 6] 0) from: t where: (!= x 2)}) 'r) -- [7 9 6]
+(at (select {r: (if (lt2 x) [7 8 9 6] 0) from: t where: (!= x 2)}) 'r) -- [7 9 6]
+(at (select {r: (if (> (max x) 3) [7 8 9 6] 1.0) from: t where: (!= x 2)}) 'r) -- [7 9 6]
+(at (select {r: (if (lt2 x) [7 8 9 6] 1.0) from: t where: (!= x 2)}) 'r) -- [7 9 6]
+(do (set n 0) (list (at (select {y: x r: (if (fe x) [7 8 9 6] 0) from: t where: (== x 4)}) 'r) n)) -- (list [0] 10)
+(at (select {y: x r: (if (lt2 x) x [7 8 9 6]) from: t where: (== x 1)}) 'r) -- [7]
+
+;; Over no rows an effect in an arm leaves the column its type.
+(do (set n 0) (list (type (at (select {r: (if (lt2 x) (if (rec x) x 0) f) from: u where: (> x 9)}) 'r)) n)) -- (list 'F64 0)
+(do (set n 0) (list (type (at (select {r: (if (fe x) 0 (do (set n (+ n 1)) f)) from: u where: (> x 9)}) 'r)) n)) -- (list 'F64 11)
+
+;; Text beside a literal vector of numbers is refused as written inline.
+(try (select {r: (if (lt2 x) [7 8 9 6] 'z) from: t where: (!= x 2)}) (fn [e] 'refused)) -- 'refused
+
+;; A scalar local of the function running the query is one value, passed
+;; to a named helper or read by a lambda written in place. It hides a
+;; column of its name. Locals the query binds stay private.
+(set t (table [x] (list [1 2 3 4])))
+(set u (table [x f k] (list [1 2 3 4] [1.0 2.0 3.0 4.0] [9 9 0 0])))
+(set lk (fn [v k] (let m (max v)) (> m k)))
+(at ((fn [k] (select {r: (if (lk x k) x 0) from: t})) 3) 'r) -- [1 2 3 4]
+(at ((fn [k] (update {r: (if (lk x k) x 0) from: t})) 3) 'r) -- [1 2 3 4]
+(at ((fn [k] (select {r: (if ((fn [v] (let m (max v)) (> m k)) x) x 0) from: t})) 3) 'r) -- [1 2 3 4]
+(at ((fn [k] (update {r: (if ((fn [v] (let m (max v)) (> m k)) x) x 0) from: t})) 3) 'r) -- [1 2 3 4]
+(at ((fn [k] (select {r: (if ((fn [v] (let m (max v)) (> m k)) x) x 0) from: t where: (!= x 2)})) 3) 'r) -- [1 3 4]
+(at ((fn [k] (select {r: (if (lk x k) x 0) from: t where: (!= x 2)})) 3) 'r) -- [1 3 4]
+(at ((fn [k] (update {r: (if (lk x k) x 0) from: t where: (!= x 2)})) 3) 'r) -- [1 0Nl 3 4]
+(at ((fn [k] (update {r: (if (lk x k) x 0) from: t where: (== x 1)})) 3) 'r) -- [0 0Nl 0Nl 0Nl]
+(at ((fn [k] (update {r: (if (lk x k) x 0) from: t where: (> x 9)})) 3) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(at ((fn [k] (select {r: (if (lk x k) x 0) from: t where: (> x 9)})) 3) 'r) -- (take [0] 0)
+(at ((fn [k] (select {r: (if (lk x k) f 0) from: u where: (== x 1)})) 3) 'r) -- [0.0]
+(at ((fn [k] (select {r: (if (lk x k) x 0) from: t})) 9) 'r) -- [0 0 0 0]
+(at ((fn [k] (select {r: (if (lk x k) x 0) from: t})) 3.5) 'r) -- [1 2 3 4]
+(at ((fn [k] (update {r: (if ((fn [v] (let m (max v)) (> m k)) f) f 0.0) from: u})) 3.5) 'r) -- [1.0 2.0 3.0 4.0]
+(at ((fn [k] ((fn [] (select {r: (if (lk x k) x 0) from: t})))) 3) 'r) -- [1 2 3 4]
+(at ((fn [k] (select {r: (if (lk x k) x 0) from: u})) 3) 'r) -- [1 2 3 4]
+(at ((fn [k] (select {r: (if ((fn [v] (let m (max v)) (> m k)) x) x 0) from: u})) 3) 'r) -- [1 2 3 4]
+(at (select {r: (if (lk x k) x 0) from: u}) 'r) -- [0 0 3 4]
+(at (select {r: (if ((fn [v] (let m (max v)) (> m k)) x) x 0) from: u}) 'r) -- [0 0 3 4]
+(at ((fn [k] (select {r: (if ((fn [v k] (let m (max v)) (> m k)) x 0) x 0) from: t})) 9) 'r) -- [1 2 3 4]
+(do (set n 0) ((fn [k] (set n (+ n 1)) (let j (+ k 1)) (list (at (select {r: (if ((fn [v] (set n (+ n 10)) (> (max v) j)) x) x 0) from: t}) 'r) n)) 2)) -- (list [1 2 3 4] 11)
+(do (set n 0) ((fn [k] (set n (+ n 1)) (let j (+ k 1)) (list (at (update {r: (if ((fn [v] (set n (+ n 10)) (> (max v) j)) x) x 0) from: t where: (!= x 2)}) 'r) n)) 2)) -- (list [1 0Nl 3 4] 11)
+(try j (fn [e] 'undefined)) -- 'undefined
+(do (set n 0) ((fn [k] (list (at (select {r: (if ((fn [v] (set n (+ n 10)) (> (count v) k)) x) x 0) from: t}) 'r) n)) 1)) -- (list [1 2 3 4] 10)

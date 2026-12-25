@@ -23,6 +23,29 @@ ray_t* result = ray_execute(g, filt);
 ray_graph_free(g);
 ```
 
+## Query scope for dynamic expressions
+
+A Rayfall expression such as `(eval (parse "b"))` can read a column whose
+name is unknown when the query is planned. When evaluating such an expression
+over whole columns, Rayforce binds the available columns in a query scope.
+A literal output such as `n: 7` needs no column bindings.
+
+The binder starts with a linear search. After 32 bindings it builds temporary
+hash tables to find existing bindings and track which names the scope shadows.
+These indexes and the frame arrays grow with the number of bindings.
+The binder drops the indexes before evaluation. If an index allocation fails,
+binding continues with linear searches. If the frame cannot store a column,
+the query returns `oom` before an expression can read a global in its place.
+
+For compressed tables, the binder collects distinct column references when
+it first encounters an encoded column. When the expression names only known
+columns, the first 16 names fit on the stack. Each additional buffer doubles
+the capacity up to the table width, with one extra slot to detect overflow.
+Repeated references need no extra space and unrelated columns stay encoded.
+
+The frame arrays use the system allocator, so `.mem.ts` alone does not
+measure their cost.
+
 ## DAG Node Structure
 
 ### ray_op_t — Base Node (32 bytes)

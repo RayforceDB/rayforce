@@ -826,6 +826,250 @@ static test_result_t test_eval_binary_map_oom(void) {
 }
 #endif
 
+/* #3200: an output that calls eval binds every column of the table, and
+ * each column searched the frame's keys and, past the 64th, the names the
+ * frame's `let`s hide, so a 4,096-column table cost about 16 times a
+ * 1,024-column one.  Bound together, the comparisons grow with the width.
+ * The literal sibling n: 7 binds no column: one bind per query. */
+static test_result_t test_query_wide_bind_linear(void) {
+#ifndef DEBUG
+    SKIP("bind counters are DEBUG-only");
+#else
+    static const int widths[2] = { 1024, 4096 };
+    ray_env_bind_stats_t stats[2];
+    bool answers[2] = { false, false };
+    for (int w = 0; w < 2; w++) {
+        char src[256];
+        snprintf(src, sizeof src,
+                 "(set _wbW (table (concat ['b] (map (fn [i] (as 'sym (format \"c%%\" i)))"
+                 " (til %d))) (take (list (til 10)) %d)))", widths[w] - 1, widths[w]);
+        ray_t* v = ray_eval_str(src);
+        bool setup_ok = v && !RAY_IS_ERR(v);
+        if (v) { if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v); }
+        TEST_ASSERT(setup_ok, "wide table setup");
+        ray_env_bind_stats_for_test(NULL);
+        v = ray_eval_str("(at (select {r: (count (eval (quote b))) n: 7 from: _wbW}) 'r)");
+        ray_env_bind_stats_for_test(&stats[w]);
+        answers[w] = v && !RAY_IS_ERR(v) && v->type == RAY_I64 && v->len == 1 &&
+                     ((int64_t*)ray_data(v))[0] == 10;
+        if (v) { if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v); }
+        v = ray_eval_str("(select {r: (count b) n: 7 from: _wbW})");
+        ray_env_bind_stats_t plain;
+        ray_env_bind_stats_for_test(&plain);
+        bool static_ok = v && !RAY_IS_ERR(v) && !plain.binds;
+        if (v) { if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v); }
+        TEST_ASSERT(static_ok, "static count needs no column bind");
+    }
+    ray_t* v = ray_eval_str("(set _wbW 0)");
+    if (v) { if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v); }
+    TEST_ASSERT(answers[0] && answers[1], "(count (eval 'b)) beside n: 7 is [10]");
+    TEST_ASSERT(stats[0].binds == 1 && stats[1].binds == 1, "one bind per query beside n: 7");
+    TEST_ASSERT(stats[0].key_cmps && stats[0].shadow_cmps, "count both searches");
+    TEST_ASSERT_FMT(stats[1].key_cmps * 2 <= stats[0].key_cmps * 9 &&
+                    stats[1].shadow_cmps * 2 <= stats[0].shadow_cmps * 9,
+                    "1024 to 4096 columns: keys %llu to %llu, shadows %llu to %llu",
+                    (unsigned long long)stats[0].key_cmps, (unsigned long long)stats[1].key_cmps,
+                    (unsigned long long)stats[0].shadow_cmps, (unsigned long long)stats[1].shadow_cmps);
+    PASS();
+#endif
+}
+
+/* Each named column has its own compressed file and value. Only the cold
+ * padding shares a slot. Cross both reference-buffer boundaries (#3200). */
+static test_result_t test_query_wide_bind_encoded(void) {
+    const char* root = ray_test_tmp("/tmp/rf_wide_bind");
+    (void)ray_test_rm_rf(root);
+    ray_t* saved = ray_eval_str(ray_test_tmp(
+        "(.db.splayed.set \"/tmp/rf_wide_bind/\""
+        " (table (map (fn [i] (as 'sym (format \"d%\" (+ i 1)))) (til 34))"
+        " (map (fn [i] (+ i (til 8192))) (til 34))) {compress: true})"));
+    TEST_ASSERT(saved && !RAY_IS_ERR(saved), "write encoded fixture");
+    ray_release(saved);
+    static const int widths[] = { 64, 100, 1000, 4096 };
+    static const int counts[] = { 1, 5, 15, 16, 31, 32, 33 };
+    uint64_t warm[sizeof counts / sizeof counts[0]] = { 0 };
+    int64_t table = ray_sym_intern("_wbEnc", 6);
+    for (size_t w = 0; w < sizeof widths / sizeof widths[0]; w++) {
+        ray_t* src = ray_eval_str(ray_test_tmp("(.db.splayed.get \"/tmp/rf_wide_bind/\")"));
+        TEST_ASSERT(src && !RAY_IS_ERR(src), "wide encoded fixture");
+        ray_t* slots[34];
+        ray_t* t = ray_table_new(widths[w]);
+        for (int i = 0; i < widths[w]; i++) {
+            char name[32];
+            int len = snprintf(name, sizeof name, "d%d", i + 1);
+            int64_t sym = ray_sym_intern(name, len);
+            if (i < 34) {
+                slots[i] = ray_table_get_col_enc(src, sym);
+                TEST_ASSERT(slots[i] && !ray_enccol_decoded_peek(slots[i]), "column starts encoded");
+            }
+            t = ray_table_add_col(t, sym, slots[i < 33 ? i : 33]);
+        }
+        TEST_ASSERT(t && !RAY_IS_ERR(t), "wide encoded table");
+        TEST_ASSERT_EQ_I(ray_env_set(table, t), RAY_OK);
+        ray_release(t);
+        for (size_t q = 0; q < sizeof counts / sizeof counts[0]; q++) {
+            int n = counts[q];
+            char query[512] = "(select {r: (sum (reverse ";
+            for (int i = 2; i <= n; i++) strcat(query, "(+ ");
+            bool repeat = n == 16 || n == 32;
+            strcat(query, repeat ? "(+ d1 d1)" : "d1");
+            for (int i = 2; i <= n; i++) {
+                char term[24];
+                snprintf(term, sizeof term, " d%d)", i);
+                strcat(query, term);
+            }
+            strcat(query, n == 1 ? ")) from: _wbEnc})" : ")) n: 7 from: _wbEnc})");
+            int64_t expected = 33550336LL * (n + repeat) + 8192LL * n * (n - 1) / 2;
+#ifdef DEBUG
+            /* The second growth fails after releasing the first buffer.
+             * Neither failure should start decoding the next column. */
+            if (n == 31 || n == 33) {
+                int depth = __VM->scope_depth;
+                ray_query_refs_fail_for_test = n == 31 ? 1 : 2;
+                ray_t* failure = ray_eval_str(query);
+                ray_query_refs_fail_for_test = 0;
+                bool oom = failure && RAY_IS_ERR(failure) && strcmp(ray_err_code(failure), "oom") == 0;
+                group_probe_test_dispose(failure);
+                TEST_ASSERT(oom && __VM->scope_depth == depth && !ray_enccol_decoded_peek(slots[n - 1]),
+                            "scratch growth failure must unwind before decoding");
+            }
+#endif
+            for (int pass = 0; pass < 2; pass++) {
+                TEST_ASSERT_TRUE(ray_mem_trace_begin());
+#ifdef DEBUG
+                /* Repeating d1 at capacity must not trigger growth. */
+                if (repeat) ray_query_refs_fail_for_test = n == 16 ? 1 : 2;
+#endif
+                ray_t* r = ray_eval_str(query);
+#ifdef DEBUG
+                ray_query_refs_fail_for_test = 0;
+#endif
+                ray_mem_trace_t trace;
+                ray_mem_trace_end(&trace);
+                ray_t* col = r && !RAY_IS_ERR(r) ? ray_table_col_idx(r, 0) : NULL;
+                bool ok = group_probe_test_i64s(col, &expected, 1);
+                group_probe_test_dispose(r);
+                for (int i = 0; i < 34; i++)
+                    ok = ok && !!ray_enccol_decoded_peek(slots[i]) == (i < n);
+                TEST_ASSERT_FMT(ok, "reverse sum or decode set at width %d, %d names", widths[w], n);
+                if (pass == 1) {
+                    if (!w) warm[q] = trace.allocated_bytes;
+                    TEST_ASSERT_FMT(trace.allocated_bytes == warm[q],
+                                    "%d names, width %d: %llu bytes, expected %llu", n, widths[w],
+                                    (unsigned long long)trace.allocated_bytes, (unsigned long long)warm[q]);
+                }
+            }
+        }
+        ray_release(src);
+    }
+    ray_env_set(table, NULL);
+    (void)ray_test_rm_rf(root);
+    PASS();
+}
+
+#ifdef DEBUG
+/* Failure at the first key-array growth must not let eval read the
+ * two-element global d65 in place of the ten-row column. */
+static test_result_t test_query_wide_bind_key_oom(void) {
+    ray_t* t = ray_eval_str(
+        "(do (set d65 [42 43])"
+        " (set _wbW (table (map (fn [i] (as 'sym (format \"d%\" (+ i 1)))) (til 100))"
+        " (take (list (til 10)) 100))))");
+    TEST_ASSERT(t && !RAY_IS_ERR(t), "wide query OOM fixture");
+    ray_release(t);
+    const char* query = "(select {r: (count (eval (parse \"d65\"))) n: 7 from: _wbW})";
+    int depth = __VM->scope_depth;
+    ray_env_query_keys_fail_for_test = true;
+    ray_t* r = ray_eval_str(query);
+    ray_env_query_keys_fail_for_test = false;
+    bool oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
+    group_probe_test_dispose(r);
+    TEST_ASSERT(oom && __VM->scope_depth == depth, "failed column bind must unwind with oom");
+    ASSERT_EQ("d65", "[42 43]");
+    ASSERT_EQ("(at (select {r: (count (eval (parse \"d65\"))) n: 7 from: _wbW}) 'r)", "[10]");
+    PASS();
+}
+#endif
+
+/* Only the bindings supplied to this pass should cost space. Cross the
+ * shadow, index and frame growth boundaries, also failing each rehash. */
+static test_result_t test_query_wide_bind_sparse(void) {
+    ray_t* value = ray_i64(42);
+    int64_t names[257];
+    for (int i = 0; i < 257; i++) {
+        char name[32];
+        int len = snprintf(name, sizeof name, "sparse_%d", i);
+        names[i] = ray_sym_intern(name, len);
+    }
+    int passes = 2;
+#ifdef DEBUG
+    passes += 4;   /* fail index allocations at 33, 65, 129 and 257 */
+#endif
+    for (int pass = 0; pass < passes; pass++) {
+        TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
+        ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
+        TEST_ASSERT_TRUE(ray_mem_trace_begin());
+        ray_query_bind_t ix = ray_env_query_bind_begin();
+#ifdef DEBUG
+        if (pass >= 2) ray_alloc_fail_set_for_test(pass - 1, 1);
+#endif
+        bool ok = true;
+        for (int i = 0; i < 257; i++) {
+            ray_env_query_bind_column(&ix, names[i], value);
+            if (i == 0) ok = ok && !ix.storage && f->shadows == f->shadows_inline;
+            if (i == 4) ok = ok && !ix.storage && f->shadows_cap == 8;
+            if (i == 64) ok = ok && f->cap == 128 && f->shadows_cap == 128;
+        }
+#ifdef DEBUG
+        if (pass >= 2) ok = ok && !ray_alloc_fail_armed_for_test() && !ix.enabled;
+        ray_alloc_fail_set_for_test(0, 0);
+#endif
+        ray_env_query_bind_column(&ix, names[0], value);
+        ray_env_query_bind_end(&ix);
+        ray_mem_trace_t trace;
+        ray_mem_trace_end(&trace);
+        ok = ok && f->count == 257 && f->n_shadows == 257 && trace.net_bytes == 0;
+        for (int i = 0; i < 257; i++) ok = ok && ray_env_get(names[i]) == value;
+        ray_env_pop_scope();
+        TEST_ASSERT_FMT(ok, "sparse binding, growth or cleanup failed on pass %d", pass);
+    }
+    ray_release(value);
+    PASS();
+}
+
+/* The index must find earlier bindings, including a dotted head, after
+ * growth and again in a second pass over the same frame. */
+static test_result_t test_query_wide_bind_repeat(void) {
+    TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
+    ray_t* a = ray_i64(11);
+    ray_t* b = ray_i64(22);
+    int64_t tail = ray_sym_intern("repeat_tail", 11);
+    int64_t path = ray_sym_intern("repeat.head", 11);
+    int64_t reserved = ray_sym_intern(".sys.gc", 7);
+    ray_t* builtin = ray_env_get(reserved);
+    bool ok = true;
+    for (int pass = 0; pass < 2; pass++) {
+        ray_query_bind_t ix = ray_env_query_bind_begin();
+        for (int i = 0; i < 100; i++) {
+            char name[32];
+            int len = snprintf(name, sizeof name, "repeat_%d", i);
+            ray_env_query_bind_column(&ix, ray_sym_intern(name, len), a);
+        }
+        ray_env_query_bind_column(&ix, tail, a);
+        ray_env_query_bind_column(&ix, path, a);
+        ray_env_query_bind_column(&ix, tail, b);
+        ray_env_query_bind_column(&ix, reserved, b);
+        ray_env_query_bind_end(&ix);
+        ok = ok && ray_env_get(tail) == b && ray_env_binding_rows(tail) == 1 &&
+             ray_env_get(path) == a && ray_env_get(reserved) == builtin;
+    }
+    ray_env_pop_scope();
+    ray_release(a);
+    ray_release(b);
+    TEST_ASSERT(ok, "repeated names, dotted head and reserved binding");
+    PASS();
+}
+
 static test_result_t test_query_group_classifier_owned_oom(void) {
 #ifdef DEBUG
     ray_group_dag_probe_fail_set_for_test(0);
@@ -19273,9 +19517,11 @@ static test_result_t test_closure_wide_query(void) {
     static const char* const made = "(do (let fun (fn [x] (+ x (sum b)))) (+ 1 (sum b)))";
     static const char* const called = "(do (let fun (fn [x] (+ x (sum b)))) (fun 1) (fun 1) (fun 1) (fun 1))";
     static const int widths[] = { 10, 64, 65, 1024, 4096 };
+    /* the capture's and a call's probes at 1,024 and 4,096 columns */
+    uint64_t cap[2] = { 0, 0 }, call[2] = { 0, 0 };
     for (size_t i = 0; i < sizeof widths / sizeof *widths; i++) {
         uint64_t w = (uint64_t)widths[i];
-        (void)w;
+        (void)w; (void)cap; (void)call;
 #ifdef DEBUG
         ray_env_closure_stats_t* st = &ray_env_closure_stats_for_test;
         memset(st, 0, sizeof *st);
@@ -19303,8 +19549,20 @@ static test_result_t test_closure_wide_query(void) {
         TEST_ASSERT_TRUE(st->replay_probes <= 4 * 4 * w);
         /* a replay's frame grows once, to its size, past 64 names */
         TEST_ASSERT_EQ_U(st->frame_grows - none.frame_grows, w > 64 ? 4 : 0);
+        if (w == 1024 || w == 4096) {
+            cap[w == 4096] = st->capture_probes;
+            call[w == 4096] = st->replay_probes / 4;
+        }
 #endif
     }
+#ifdef DEBUG
+    /* four times the columns: at most five times the probes of each (a
+     * replay into its fresh frame compares no key, so 0 at both widths) */
+    TEST_ASSERT_FMT(cap[1] <= 5 * cap[0] && call[1] <= 5 * call[0],
+                    "capture probes %llu -> %llu, per call %llu -> %llu",
+                    (unsigned long long)cap[0], (unsigned long long)cap[1],
+                    (unsigned long long)call[0], (unsigned long long)call[1]);
+#endif
     PASS();
 }
 
@@ -19390,6 +19648,104 @@ static test_result_t test_closure_capture_nearest(void) {
     PASS();
 }
 
+/* An inner frame of `k` names over an outer one of `m`, whose first m / 2
+ * are named as the inner's are: just past 64 names, when the outer frame's
+ * lookups cost little to scan, a capture scans as base did and takes no
+ * table (each table was a mapping per closure, #3204); a larger one takes
+ * one.  The nearer binding of each name is captured. */
+static test_result_t closure_two_frames(int64_t k, int64_t m, uint64_t tables, int64_t fail_nth, bool* refused) {
+    TEST_ASSERT_EQ_I(ray_env_push_scope(), RAY_OK);
+    for (int64_t i = 0; i < m; i++) {
+        ray_t* v = ray_i64(-1 - i);
+        TEST_ASSERT_EQ_I(ray_env_set_local(closure_name(i < m / 2 ? "mid" : "out", i), v), RAY_OK);
+        ray_release(v);
+    }
+    TEST_ASSERT_EQ_I(ray_env_push_scope(), RAY_OK);
+    for (int64_t i = 0; i < k; i++) {
+        ray_t* v = ray_i64(i);
+        TEST_ASSERT_EQ_I(ray_env_set_local(closure_name("mid", i), v), RAY_OK);
+        ray_release(v);
+    }
+#ifdef DEBUG
+    ray_env_closure_stats_t* st = &ray_env_closure_stats_for_test;
+    memset(st, 0, sizeof *st);
+#endif
+    *refused = false;
+#ifdef DEBUG
+    if (fail_nth) ray_alloc_fail_set_for_test(fail_nth, 1);
+#else
+    (void)fail_nth;
+#endif
+    ray_t* cap = ray_env_capture_locals();
+#ifdef DEBUG
+    if (fail_nth) {
+        *refused = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+    }
+    uint64_t index_allocs = st->index_allocs;
+#endif
+    ray_env_pop_scope();
+    ray_env_pop_scope();
+    if (*refused && (!cap || RAY_IS_ERR(cap))) {   /* a key or value, not the table, refused */
+        if (cap) ray_release(cap);
+        *refused = false;
+        PASS();
+    }
+#ifdef DEBUG
+    TEST_ASSERT_FMT(index_allocs == tables, "%lld over %lld names: %llu tables",
+                    (long long)k, (long long)m, (unsigned long long)index_allocs);
+#endif
+    TEST_ASSERT_TRUE(cap && !RAY_IS_ERR(cap) && cap->type == RAY_DICT);
+    TEST_ASSERT_EQ_I(ray_dict_keys(cap)->len, k + m - (k < m / 2 ? k : m / 2));
+    /* each inner name with its value, then each outer one the inner
+     * frame does not shadow, the "out" names among them */
+    int64_t bad = 0;
+    for (int64_t i = 0; i < k; i++) {
+        ray_t* v = closure_captured(cap, closure_name("mid", i), NULL);
+        bad += !v || v->i64 != i;
+    }
+    for (int64_t i = 0; i < m; i++) {
+        if (i < m / 2 && i < k) continue;
+        ray_t* v = closure_captured(cap, closure_name(i < m / 2 ? "mid" : "out", i), NULL);
+        bad += !v || v->i64 != -1 - i;
+    }
+    ray_release(cap);
+    TEST_ASSERT_EQ_I(bad, 0);
+    PASS();
+}
+
+static test_result_t test_closure_capture_two_frames(void) {
+    static const struct { int64_t k, m; uint64_t tables; } cases[] = {
+        { 65, 9, 0 }, { 70, 16, 0 }, { 65, 40, 0 }, { 100, 20, 0 }, { 200, 20, 0 },
+        { 64, 4096, 0 }, { 70, 70, 1 }, { 200, 50, 1 }, { 1000, 1000, 1 },
+    };
+    bool refused;
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
+        test_result_t r = closure_two_frames(cases[i].k, cases[i].m, cases[i].tables, 0, &refused);
+        if (r.status != TEST_PASS) return r;
+    }
+#ifdef DEBUG
+    /* The table is a pooled block (ray_alloc), not a mapping of its own:
+     * refusing each of the capture's ray_alloc calls in turn refuses it
+     * once, and the capture then scans, as complete. */
+    int64_t tables_refused = 0;
+    for (int64_t nth = 1; nth <= 16; nth++) {
+        test_result_t r = closure_two_frames(70, 70, 1, nth, &refused);
+        if (r.status != TEST_PASS) return r;
+        tables_refused += refused;
+    }
+    TEST_ASSERT_EQ_I(tables_refused, 1);
+    /* a capture of at most 64 names takes no table: a refusal fails it,
+     * or comes after it, complete */
+    for (int64_t nth = 1; nth <= 8; nth++) {
+        test_result_t r = closure_two_frames(3, 4, 0, nth, &refused);
+        if (r.status != TEST_PASS) return r;
+        TEST_ASSERT_FALSE(refused);
+    }
+#endif
+    PASS();
+}
+
 /* Names no closure captures, and a lazy value, met with more than 64 names
  * captured before them, and a frame of few names under a wide one. */
 static test_result_t test_closure_capture_exclusions(void) {
@@ -19436,6 +19792,60 @@ static test_result_t test_closure_capture_exclusions(void) {
     ray_release(cap);
     ray_release(nearer);
     ray_release(other);
+    PASS();
+}
+
+/* A query frame of private columns and one name a closure can read, at
+ * either end or between them: that name alone is captured, with its row
+ * flag, with no name compared and no table made. */
+static test_result_t test_closure_capture_sparse(void) {
+    static const int widths[] = { 64, 4096 };
+    int64_t vis = ray_sym_intern("clovis", 6);
+    ray_t* col = ray_eval_str("(til 10)");
+    TEST_ASSERT_TRUE(col && !RAY_IS_ERR(col));
+    for (size_t t = 0; t < sizeof widths / sizeof *widths; t++) {
+        int w = widths[t];
+        const int ats[] = { 0, w / 2, w - 1 };
+        for (size_t a = 0; a < 3; a++) {
+            int at = ats[a];
+            TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
+            uint32_t q = ray_env_query_serial();
+            for (int i = 0; i < w; i++)
+                TEST_ASSERT_EQ_I(ray_env_let_local_rows(i == at ? vis : ray_sym_private(i), col, 1), RAY_OK);
+#ifdef DEBUG
+            ray_env_closure_stats_t* st = &ray_env_closure_stats_for_test;
+            memset(st, 0, sizeof *st);
+#endif
+            ray_t* flags = NULL;
+            uint32_t serial = 0;
+            ray_t* cap = ray_env_capture_locals_rows(&flags, &serial);
+#ifdef DEBUG
+            TEST_ASSERT_EQ_U(st->captures, 1);
+            TEST_ASSERT_EQ_U(st->capture_probes, 0);
+            TEST_ASSERT_EQ_U(st->index_allocs, 0);
+#endif
+            TEST_ASSERT_TRUE(cap && !RAY_IS_ERR(cap));
+            TEST_ASSERT_FMT(ray_dict_keys(cap)->len == 1, "width %d, at %d: %lld captured",
+                            w, at, (long long)ray_dict_keys(cap)->len);
+            TEST_ASSERT_EQ_PTR(closure_captured(cap, vis, NULL), col);
+            TEST_ASSERT_TRUE(flags && flags->len == 1 && (((uint8_t*)ray_data(flags))[0] & 1));
+            TEST_ASSERT_EQ_U(serial, q);
+            /* its rows under the query, plain data under the next one */
+            TEST_ASSERT_EQ_I(ray_env_push_capture(cap, flags, serial), RAY_OK);
+            TEST_ASSERT_EQ_I(ray_env_binding_rows(vis), 1);
+            ray_env_pop_scope();
+            TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
+            TEST_ASSERT_EQ_I(ray_env_push_capture(cap, flags, serial), RAY_OK);
+            TEST_ASSERT_EQ_I(ray_env_binding_rows(vis), 0);
+            TEST_ASSERT_EQ_PTR(ray_env_get(vis), col);
+            ray_env_pop_scope();
+            ray_env_pop_scope();
+            ray_env_pop_scope();
+            ray_release(cap);
+            ray_release(flags);
+        }
+    }
+    ray_release(col);
     PASS();
 }
 
@@ -19510,9 +19920,11 @@ static test_result_t test_closure_replay_odd_names(void) {
         { { x, dot, root }, { v5, v5, d }, RAY_OK },          /* the later root replaces it */
         { { root, dot, x }, { d, v5, v5 }, RAY_OK },          /* the leaf goes into the root */
         { { x, res, root }, { v5, v5, d }, RAY_ERR_RESERVED },
+        { { x, hook, root }, { v5, v5, d }, RAY_OK },         /* a hook's name may be bound */
     };
+    TEST_ASSERT_TRUE(ray_sym_is_ipc_hook(hook));
     int depth = ray_env_scope_depth();
-    for (int t = 0; t < 3; t++) {
+    for (int t = 0; t < 4; t++) {
         ray_t* keys = ray_sym_vec_new(RAY_SYM_W64, 3), *vals = ray_list_new(3);
         for (int i = 0; i < 3; i++) {
             ((int64_t*)ray_data(keys))[i] = c[t].k[i];
@@ -19525,15 +19937,15 @@ static test_result_t test_closure_replay_odd_names(void) {
         TEST_ASSERT_EQ_I(ray_env_scope_depth(), depth + (c[t].err == RAY_OK));
         if (c[t].err == RAY_OK) {
             ray_t* r = ray_env_frame_value(depth, root);
-            TEST_ASSERT_TRUE(r && r->type == RAY_DICT && ray_dict_len(r) == (t ? 2 : 1));
+            TEST_ASSERT_TRUE(r && r->type == RAY_DICT && ray_dict_len(r) == (t == 1 ? 2 : 1));
             ray_t* z = ray_dict_probe_sym_borrowed(r, leaf);
-            TEST_ASSERT_TRUE(t ? z && z->i64 == 5 : z == NULL);
+            TEST_ASSERT_TRUE(t == 1 ? z && z->i64 == 5 : z == NULL);
             TEST_ASSERT_EQ_PTR(ray_env_frame_value(depth, x), v5);
+            if (t == 3) TEST_ASSERT_EQ_PTR(ray_env_get(hook), v5);
             ray_env_pop_scope();
         }
         ray_release(cap);
     }
-    TEST_ASSERT_TRUE(ray_sym_is_ipc_hook(hook));
     ray_release(v5);
     ray_release(d);
     PASS();
@@ -19786,6 +20198,95 @@ static test_result_t test_group_indices_alloc_fail(void) {
 #endif
 
 #ifdef DEBUG
+/* An update by: tries the operands ahead of each `do` (#3041).  A value tried
+ * stands for its text in the calls around it, so a chain of `n` `do`s asks
+ * a bounded number of calls per step, whether its values are the rows'
+ * own, a list's cells, the group's or one for all; the answer is that of the
+ * chain without effects, and each effect runs once. */
+static test_result_t test_update_ahead_linear(void) {
+    ray_t* cap = ray_eval_str("(do (let literalA9 42) (fn [] literalA9))");
+    TEST_ASSERT(cap && !RAY_IS_ERR(cap) && cap->type == RAY_LAMBDA && LAMBDA_CLOSURE(cap), "literal capture");
+    TEST_ASSERT(!LAMBDA_CAPROWS(cap), "ordinary captures need no query flags");
+    ray_release(cap);
+    static const char* const setup =
+        "(do (set TA9 (table [v k w] (list [1 2 3 4] [0 1 0 1] (list [1 2] [3 4] [5 6] [7 8]))))"
+        "    (set plainA9 (fn [x] (+ x 1)))"
+        "    (set pickA9 first) (set boxA9 list) (set gA9 (fn [x] (if (> x 1) (+ x x) x))) (set CA9 0))";
+    static const struct { const char* seed; int each; } seeds[] = {
+        { "(plainA9 v)", 0 },  /* no conditional: no ahead evaluation */
+        { "(gA9 v)", 3 }, { "(sum (gA9 v))", 4 }, { "(if (> v 0) w 0)", 4 }, { "(+ (gA9 v) (if (> CA9 99) 1 5))", 4 },
+        { "(+ (gA9 v) (sum (gA9 v)))", 8 },
+        { "(+ (gA9 v) (as 'I64 v))", 6 },
+        { "(at (+ (gA9 v) [10 20]) 0)", 6 },
+        { "(first (list (+ (gA9 v) [10 20])))", 6 },
+        { "(pickA9 (boxA9 (+ (gA9 v) [10 20])))", 6 },
+        { "(+ (gA9 v) (as (quote I64) v))", 6 },
+    };
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+    ray_release(r);
+    for (size_t s = 0; s < sizeof seeds / sizeof *seeds; s++) {
+        int64_t calls[2];
+        for (int big = 0; big < 2; big++) {
+            int n = big ? 16 : 8;
+            char with[2048], pure[2048], q[4400];
+            snprintf(with, sizeof with, "%s", seeds[s].seed);
+            snprintf(pure, sizeof pure, "%s", seeds[s].seed);
+            for (int i = 0; i < n; i++) {
+                char t[2048];
+                snprintf(t, sizeof t, "%.1900s", with);
+                snprintf(with, sizeof with, "(+ (+ %.1900s [10 20]) (do (set CB9 (+ CB9 1)) 1))", t);
+                snprintf(t, sizeof t, "%.1900s", pure);
+                snprintf(pure, sizeof pure, "(+ (+ %.1900s [10 20]) 1)", t);
+            }
+            snprintf(q, sizeof q, "(do (set CB9 0) (at (update {r: %s from: TA9 by: k}) 'r))", with);
+            int64_t c0 = ray_update_ahead_calls_for_test;
+            ray_t* a = ray_eval_str(q);
+            calls[big] = ray_update_ahead_calls_for_test - c0;
+            TEST_ASSERT_FMT(a && !RAY_IS_ERR(a), "%s, %d: no value", seeds[s].seed, n);
+            snprintf(q, sizeof q, "(at (update {r: %s from: TA9 by: k}) 'r)", pure);
+            ray_t* b = ray_eval_str(q);
+            TEST_ASSERT_FMT(b && !RAY_IS_ERR(b), "%s, %d: no value without effects", seeds[s].seed, n);
+            ray_t* same = ray_identical_fn(a, b);
+            TEST_ASSERT_FMT(same && same->type == -RAY_BOOL && same->b8, "%s, %d: another value with effects", seeds[s].seed, n);
+            ray_release(same);
+            ray_release(a);
+            ray_release(b);
+            TEST_ASSERT_EQ_I(rb_eval_i64("CB9"), n);
+            TEST_ASSERT_FMT(seeds[s].each == 0 ? calls[big] == 0 : calls[big] > 0 && calls[big] <= seeds[s].each * n, "%s, %d: %lld calls tried",
+                            seeds[s].seed, n, (long long)calls[big]);
+        }
+        TEST_ASSERT_FMT(calls[1] - calls[0] <= seeds[s].each * 8, "%s: %lld calls at 8, %lld at 16",
+                        seeds[s].seed, (long long)calls[0], (long long)calls[1]);
+    }
+    r = ray_eval_str("(do (set TA9 0) (set plainA9 0) (set pickA9 0) (set boxA9 0) (set gA9 0) (set CA9 0) (set CB9 0))");
+    if (r && !RAY_IS_ERR(r)) ray_release(r);
+    PASS();
+}
+
+/* Those tries under an allocation failure: the answer or oom, keeping no
+ * value tried (group_indices_sweep_one).  Their vectors are the group's one
+ * value: beside [10 20] a plan that fails to allocate is read row by row,
+ * which gives a vector per row with no `do` as well. */
+static test_result_t test_update_ahead_alloc_fail(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set TA9 (table [v k w] (list [1 2 3 4] [0 1 0 1] (list [1 2] [3 4] [5 6] [7 8]))))"
+        "    (set CA9 0))");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+    ray_release(r);
+    static const char* const qs[] = {
+        "(update {r: (+ (+ (+ (+ (if (> v 1) (+ v v) v) (sum [2 3])) (do (set CA9 CA9) 1)) (sum [2 3])) (do (set CA9 CA9) 1)) from: TA9 by: k})",
+        "(update {r: (+ (+ (+ (+ (sum (if (> v 1) (+ v v) v)) 1) (do (set CA9 CA9) 1)) [10 20]) (do (set CA9 CA9) 1)) from: TA9 by: k})",
+        "(update {r: (+ (+ (+ (if (> v 0) w 0) [10 20]) (do (set CA9 CA9) 1)) (do (set CA9 CA9) v)) from: TA9 by: k})",
+        "(update {r: (+ (+ (+ (if (> v 0) v 0) (first [10 20])) (do (set CA9 CA9) 1)) (+ (if false 1 (sum [2 3])) (do (set CA9 CA9) 1))) from: TA9 by: k})",
+    };
+    for (size_t q = 0; q < sizeof qs / sizeof *qs; q++)
+        TEST_ASSERT_FMT(group_indices_sweep_one(qs[q]) > 0, "%s: an allocation failure answered other than the answer or oom keeping nothing", qs[q]);
+    r = ray_eval_str("(do (set TA9 0) (set CA9 0))");
+    if (r && !RAY_IS_ERR(r)) ray_release(r);
+    PASS();
+}
+
 /* The per-row and row-store paths of the query engine under an allocation
  * failure: a cell boxed by collection_elem that fails to allocate is the
  * failure, never a false condition, a row number 0, a null cell or a NULL
@@ -20454,7 +20955,12 @@ const test_entry_t lang_entries[] = {
     { "lang/callprof/repeated_requests", test_callprof_repeated_requests, lang_setup, lang_teardown },
     { "lang/callprof/repl_calls", test_callprof_repl_calls, lang_setup, lang_teardown },
     { "lang/query/group_classifier_owned_oom", test_query_group_classifier_owned_oom, lang_setup, lang_teardown },
+    { "lang/query/wide_bind_encoded", test_query_wide_bind_encoded, lang_setup, lang_teardown },
+    { "lang/query/wide_bind_sparse", test_query_wide_bind_sparse, lang_setup, lang_teardown },
+    { "lang/query/wide_bind_repeat", test_query_wide_bind_repeat, lang_setup, lang_teardown },
+    { "lang/query/wide_bind_linear", test_query_wide_bind_linear, lang_setup, lang_teardown },
 #ifdef DEBUG
+    { "lang/query/wide_bind_key_oom", test_query_wide_bind_key_oom, lang_setup, lang_teardown },
     { "lang/eval/binary_map_oom", test_eval_binary_map_oom, lang_setup, lang_teardown },
     { "lang/eval/typed_map_oom", test_eval_typed_map_oom, lang_setup, lang_teardown },
     { "lang/query/cd_group_expr_oom", test_query_cd_group_expr_oom, lang_setup, lang_teardown },
@@ -21045,7 +21551,9 @@ const test_entry_t lang_entries[] = {
     { "lang/capture_skips_private", test_capture_skips_private, lang_setup, lang_teardown },
     { "lang/closure/wide_query", test_closure_wide_query, lang_setup, lang_teardown },
     { "lang/closure/capture_nearest", test_closure_capture_nearest, lang_setup, lang_teardown },
+    { "lang/closure/capture_two_frames", test_closure_capture_two_frames, lang_setup, lang_teardown },
     { "lang/closure/capture_exclusions", test_closure_capture_exclusions, lang_setup, lang_teardown },
+    { "lang/closure/capture_sparse", test_closure_capture_sparse, lang_setup, lang_teardown },
     { "lang/closure/replay_rows", test_closure_replay_rows, lang_setup, lang_teardown },
     { "lang/closure/replay_odd_names", test_closure_replay_odd_names, lang_setup, lang_teardown },
     { "lang/closure/capture_spills", test_closure_capture_spills, lang_setup, lang_teardown },
@@ -21056,6 +21564,8 @@ const test_entry_t lang_entries[] = {
 
     { "lang/eval/part_skip_date_part", test_eval_part_skip_date_part, lang_setup, lang_teardown },
 #ifdef DEBUG
+    { "lang/query/update_ahead_linear_3041", test_update_ahead_linear, lang_setup, lang_teardown },
+    { "lang/query/update_ahead_alloc_fail_3041", test_update_ahead_alloc_fail, lang_setup, lang_teardown },
     { "lang/query/cell_alloc_fail", test_query_cell_alloc_fail, lang_setup, lang_teardown },
 #endif
     { "lang/eval/restricted_query_forms", test_eval_restricted_query_forms, lang_setup, lang_teardown },
