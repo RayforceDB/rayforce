@@ -150,7 +150,8 @@ Dijkstra's algorithm for weighted shortest paths. Reads edge weights from a prop
 - An edge with a null weight (`0Nf`) is not used.
 - A negative weight on an edge the graph keeps, reachable or not, is a `domain` error that names the edge's row of the table (the lowest one when there are several). One on a row the build dropped (a source outside the graph) is ignored.
 - A weight column that is not F64, or has no row for one of the graph's edges, is a `schema` error, as is a missing, short or non-I64 edge row map.
-- The weights are checked as for OP_K_SHORTEST, once per attached column (see [Edge Properties](storage.md#edge-properties)).
+- The first query that reads a column checks the weights of all kept edges, as OP_K_SHORTEST does. On a graph built in this process that kept every row, that is one pass over the first `n_edges` weights, which stops at the first negative one. Otherwise (rows were dropped, or the graph was loaded), the check reads the weights through the edge row map; when it finds a negative one, it reads the edges after it, until row 0, to name the lowest row. These scans poll for a cancel in blocks of 65,536 rows.
+- The graph then skips the check for later Dijkstra or k-shortest queries, but only on the last column that passed, and not for a column or row map in memory the engine does not own, nor while reference counts are shared between threads (see [Edge Properties](storage.md#edge-properties)).
 
 ```c
 ray_op_t* path = ray_dijkstra(g, src, dst, rel,

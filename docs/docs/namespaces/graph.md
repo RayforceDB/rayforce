@@ -113,7 +113,7 @@ Signature: `(.graph.shortest-path g src dst [max-depth])`. Bidirectional BFS —
 
 Signature: `(.graph.dijkstra g src [dst] [max-depth])`. With `dst` omitted (or `null`) it runs single-source mode, returning all reachable nodes. With `dst` set, it returns the path to that target. `max-depth` defaults to 255.
 
-Requires that the graph was built with a weight column — otherwise returns `schema` error "graph has no weight column". A negative weight on any edge the graph keeps, reachable or not, is a `domain` error naming its row of the table; one on a row the build dropped (a null or negative source) is ignored. The first query on a graph checks all its weights, and later `.graph.dijkstra` or `.graph.k-shortest` queries on it do not repeat that.
+Requires that the graph was built with a weight column — otherwise returns `schema` error "graph has no weight column". A negative weight on any edge the graph keeps, reachable or not, is a `domain` error naming its row of the table; one on a row the build dropped (a null or negative source) is ignored. The first query on a graph checks all its weights, and later `.graph.dijkstra` or `.graph.k-shortest` queries on it do not repeat that while it keeps the same weight column and the check passed; the graph remembers only the last column that passed.
 
 ```lisp
 ;; Single-source distances from node 0

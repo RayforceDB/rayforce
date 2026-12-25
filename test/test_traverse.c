@@ -6587,6 +6587,163 @@ static test_result_t test_dijkstra_weight_rows(void) {
     PASS();
 }
 
+/* The scan that names a negative weight's row: no longer than it needs, and
+ * cancellable.  DJD_NE rows, 4 nodes; row i goes from node src(i), so the
+ * edges are not stored in the order of their rows. */
+#define DJD_NE (4 * RAY_CANCEL_ROWS)
+
+/* A Dijkstra from 0, a cancel raised when the weights read reach `at` (0:
+ * never); the weights read into *read. */
+static ray_t* djd_run(ray_rel_t* rel, int64_t at, int64_t* read) {
+    ray_graph_t* g = ray_graph_new(NULL);
+    ray_op_t* op = ray_dijkstra(g, ray_const_i64(g, 0), NULL, rel, "weight", 10);
+    memset(ray_kshort_work_for_test, 0, sizeof ray_kshort_work_for_test);
+    ray_kshort_cancel_at_for_test[RAY_KSHORT_SETUP] = at;
+    ray_t* res = ray_execute(g, op);
+    ray_kshort_cancel_at_for_test[RAY_KSHORT_SETUP] = 0;
+    ray_clear_interrupt();
+    ray_graph_free(g);
+    *read = (int64_t)KSC_WORK(RAY_KSHORT_SETUP);
+    return res;
+}
+
+/* The rel of DJD_NE rows, row i from node src[i] (dropped when 9), with
+ * weight 1 but for the rows in neg[0..nn), of weights negw. */
+static ray_rel_t* djd_rel(int64_t (*src_of)(int64_t), const int64_t* neg,
+                          const double* negw, int nn, ray_t** edges) {
+    int64_t* src = (int64_t*)malloc((size_t)DJD_NE * sizeof *src);
+    int64_t* dst = (int64_t*)malloc((size_t)DJD_NE * sizeof *dst);
+    double*  wts = (double*)malloc((size_t)DJD_NE * sizeof *wts);
+    if (!src || !dst || !wts) { free(src); free(dst); free(wts); return NULL; }
+    for (int64_t i = 0; i < DJD_NE; i++) {
+        src[i] = src_of(i);
+        dst[i] = (src[i] + 1) % 4;
+        wts[i] = 1.0;
+    }
+    for (int k = 0; k < nn; k++) wts[neg[k]] = negw[k];
+    ray_rel_t* rel = make_weighted_rel(src, dst, wts, DJD_NE, 4, edges);
+    free(src); free(dst); free(wts);
+    return rel;
+}
+
+/* row i from node 3 - i % 4: row 0 is stored after 3/4 of the edges */
+static int64_t djd_src_perm(int64_t i) { return 3 - i % 4; }
+/* row 1 dropped, the last row first (node 0), row 2 last (node 3) */
+static int64_t djd_src_drop(int64_t i) {
+    return i == 1 ? 9 : i == DJD_NE - 1 ? 0 : i == 2 ? 3 : 1 + i % 2;
+}
+/* row 1 dropped, row 0 first (node 0) */
+static int64_t djd_src_drop0(int64_t i) { return i == 1 ? 9 : i == 0 ? 0 : 1 + i % 3; }
+
+#define DJD_DOMAIN(res, want) do {                                          \
+    TEST_ASSERT_TRUE(RAY_IS_ERR(res));                                      \
+    TEST_ASSERT_STR_EQ(ray_err_code(res), "domain");                        \
+    TEST_ASSERT_STR_EQ(ray_err_msg(res), want);                             \
+    ray_error_free(res);                                                    \
+} while (0)
+
+static test_result_t test_dijkstra_weight_diagnostic(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    int64_t read = -1;
+    ray_t* edges;
+    ray_t* res;
+
+    /* no row dropped, negatives at row 0, stored late, and at the last
+     * row, stored early: row 0, after one run of weights */
+    int64_t neg0[] = {0, DJD_NE - 1};
+    double  w0[]   = {-1.0, -9.0};
+    ray_rel_t* rel = djd_rel(djd_src_perm, neg0, w0, 2, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(rel->fwd.n_edges, DJD_NE);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(rel->fwd.rowmap))[3 * DJD_NE / 4], 0);
+    res = djd_run(rel, 0, &read);
+    DJD_DOMAIN(res, "graph.dijkstra: edge weights must be non-negative, got -1 at edge 0");
+    TEST_ASSERT_EQ_I(read, RAY_CANCEL_ROWS);
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    /* competing negatives in the third run, the lower row stored later */
+    int64_t neg1[] = {2 * RAY_CANCEL_ROWS + 7, 2 * RAY_CANCEL_ROWS + 4, DJD_NE - 2};
+    double  w1[]   = {-3.0, -2.0, -8.0};
+    rel = djd_rel(djd_src_perm, neg1, w1, 3, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    res = djd_run(rel, 0, &read);
+    char want[128];
+    snprintf(want, sizeof want, "graph.dijkstra: edge weights must be non-negative, got -2 at edge %lld",
+             (long long)(2 * RAY_CANCEL_ROWS + 4));
+    DJD_DOMAIN(res, want);
+    TEST_ASSERT_EQ_I(read, 3 * RAY_CANCEL_ROWS);
+    /* a cancel raised in the second run is seen before the third */
+    res = djd_run(rel, RAY_CANCEL_ROWS + 1, &read);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(res));
+    TEST_ASSERT_STR_EQ(ray_err_code(res), "cancel");
+    ray_error_free(res);
+    TEST_ASSERT_EQ_I(read, 2 * RAY_CANCEL_ROWS);
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    /* a row dropped: the first negative edge in storage order is the last
+     * row; the edges after it are read for a lower one, row 2, stored last */
+    int64_t neg2[] = {1, 2, DJD_NE - 1, 100};
+    double  w2[]   = {-7.0, -5.0, -4.0, -6.0};
+    rel = djd_rel(djd_src_drop, neg2, w2, 4, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(rel->fwd.n_edges, DJD_NE - 1);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(rel->fwd.rowmap))[0], DJD_NE - 1);
+    res = djd_run(rel, 0, &read);
+    DJD_DOMAIN(res, "graph.dijkstra: edge weights must be non-negative, got -5 at edge 2");
+    /* a run of weights, the run of edges by row that holds the first, the
+     * edges after it */
+    TEST_ASSERT_EQ_I(read, 2 * RAY_CANCEL_ROWS + DJD_NE - 2);
+    /* a cancel raised in a run is seen before the next whole one: before
+     * each run of the edges after the first */
+    for (int64_t at = RAY_CANCEL_ROWS + 2; at < read - 2 * RAY_CANCEL_ROWS; at += RAY_CANCEL_ROWS) {
+        int64_t done;
+        res = djd_run(rel, at, &done);
+        TEST_ASSERT_FMT(RAY_IS_ERR(res) && strcmp(ray_err_code(res), "cancel") == 0,
+                        "cancel at %lld: not cancelled", (long long)at);
+        ray_error_free(res);
+        TEST_ASSERT_FMT(done >= at && done < at + RAY_CANCEL_ROWS,
+                        "cancel at %lld: %lld read", (long long)at, (long long)done);
+    }
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    /* a row dropped and row 0 negative, stored first: nothing past it */
+    int64_t neg3[] = {0, 2, DJD_NE - 1};
+    double  w3[]   = {-1.0, -5.0, -4.0};
+    rel = djd_rel(djd_src_drop0, neg3, w3, 3, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(rel->fwd.rowmap))[0], 0);
+    res = djd_run(rel, 0, &read);
+    DJD_DOMAIN(res, "graph.dijkstra: edge weights must be non-negative, got -1 at edge 0");
+    TEST_ASSERT_EQ_I(read, 2 * RAY_CANCEL_ROWS);
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    /* clean: one pass over the weights, then none; cancellable in it */
+    rel = djd_rel(djd_src_perm, NULL, NULL, 0, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    res = djd_run(rel, 2 * RAY_CANCEL_ROWS + 1, &read);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(res));
+    TEST_ASSERT_STR_EQ(ray_err_code(res), "cancel");
+    ray_error_free(res);
+    TEST_ASSERT_EQ_I(read, 3 * RAY_CANCEL_ROWS);
+    for (int i = 0; i < 2; i++) {
+        res = djd_run(rel, 0, &read);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+        ray_release(res);
+        TEST_ASSERT_EQ_I(read, i ? 0 : DJD_NE);
+    }
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
 /* --------------------------------------------------------------------------
  * #3140: the weight check is a pass over every edge, so a graph remembers
  * the column that passed it, and only that: other props, a column written
@@ -6922,6 +7079,7 @@ const test_entry_t traverse_entries[] = {
     { "traverse/k_shortest_multigraph_oracle", test_k_shortest_multigraph_oracle,  NULL, NULL },
     { "traverse/k_shortest_weight_schema",    test_k_shortest_weight_schema,       NULL, NULL },
     { "traverse/dijkstra_weight_rows",        test_dijkstra_weight_rows,           NULL, NULL },
+    { "traverse/dijkstra_weight_diagnostic",  test_dijkstra_weight_diagnostic,     NULL, NULL },
     { "traverse/k_shortest_weights_checked_once", test_k_shortest_weights_checked_once, NULL, NULL },
     /* Review §2.9 fixes (June 2026). */
     { "traverse/nonsquare_rel_bounded_error", test_nonsquare_rel_bounded_error,    NULL, NULL },
