@@ -402,6 +402,13 @@ void ray_eval_clear_interrupt(void);
 int  ray_eval_is_interrupted(void);
 /* Depth of the evaluation in progress on this thread: 0 between statements. */
 int  ray_eval_depth(void);
+/* Scope depth at entry to the innermost eval builtin, or 0 when no query
+ * was running then (lookups keep the ordinary walk). A query opened
+ * inside that text binds its own columns, as usual. */
+extern _Thread_local int32_t ray_eval_text_depth;
+/* The name of the call head the tree walker is looking up in that text,
+ * or -1. */
+extern _Thread_local int64_t ray_eval_head_sym;
 /* From `on` to off nothing is evaluated on this thread: each evaluation and
  * call raises limit.  For a query that is to raise limit and must not run
  * what is left of it. */

@@ -2445,6 +2445,52 @@ list its groups in another order on another machine. Sort with `asc:` or
 [`take: N`](#limiting-rows-with-take) with a positive N is the exception: it
 returns the first N groups seen, in the order they were first seen.
 
+In a grouped output, code run by `eval` can read a source column even
+when only the parsed code names it. An unquoted name reads a lexical
+binding first, then the current group's rows after `where:`, then a global.
+As in the query's own text, a name in call position stays the builtin of
+that name: with a column `sum`, `(eval (parse "(sum v)"))` still sums `v`.
+The read happens only if the expression runs. A bare aggregate such as
+`(sum (eval (parse "v")))` reads its argument once over the filtered rows
+and groups the resulting column just like `(sum v)`. In a per-group
+expression such as `(+ 1 (eval VC))`, the selected code and its effects
+run once per group, even when the code returns a vector.
+
+Code that cannot read a group's rows is not run per group. When the
+query's text fixes the code (a name bound to it, a quoted form or `parse`
+of a literal string) and neither the code nor any function or code it
+reaches names a column, the call reads no group, so an output with
+nothing else to read per group is evaluated once, as before, effects
+included: `(+ 1 (eval SB))` with `SB` parsed from `"[1 2 3 4]"` splits
+the vector over the groups as `(+ 1 [1 2 3 4])` does. That holds whatever
+name reaches `eval` (`(set ev eval)` then `(ev SB)`), written inline as
+`(eval (parse "[1 2 3 4]"))`, and however large or deep the code is. A
+head the code calls is whatever a lexical binding or the global holds
+when it runs. Code the text does not fix, such as `(eval (at codes 0))`,
+runs once per group.
+
+If no group survives, no effect in parsed code runs. When the text fixes
+the code and the code has no effect, however deeply it nests and however
+often it evals the same code, the empty column has the type its rows
+would give: `(sum (eval VC))` and `(+ 1 (eval EV))` below are I64, also
+in a query built with `(list 'sum ...)`. The query's own text is read
+whole, however large. Otherwise `count` is I64, `avg`, `dev` and `var`
+are F64, and any other output is a LIST. That includes `eval` passed to a
+function as in `(map eval codes)`, code too large to read through, and a
+function given to `map` or another higher-order builtin that is taken
+from a list, held by a lexical binding or runs `eval` itself, as in
+`(map (at fs 0) codes)`. Such a function never runs over no group; with
+groups it runs as before.
+A quoted form is the query's own text: `(count (eval (quote x)))` runs
+as `(count x)` does, over no group too.
+
+```lisp
+(set t (table [v w keep] (list [2 100 5 7] [1 2 2 1] [1 0 1 1])))
+(set EV (parse "(sum v)"))
+(at (select {r: (+ (sum w) (eval EV)) from: t where: (== keep 1) by: w asc: w}) 'r)
+; [11 7]
+```
+
 Group by multiple keys:
 
 ```lisp

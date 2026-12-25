@@ -1,0 +1,29 @@
+;; Bare aggregates read their argument over all four retained rows.
+(set t (table [v w keep s] (list [2 100 5 7 4 8] [1 2 2 1 3 3] [1 0 1 1 0 1] ['a 'b 'a 'b 'a 'b])))
+(set VC (parse "v"))
+(at (select {r: (sum (eval VC)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [9 5 8]
+(at (select {r: (max (eval VC)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [7 5 8]
+(at (select {r: (avg (eval VC)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [4.5 5.0 8.0]
+(at (select {r: (count (eval VC)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [2 1 1]
+(at (select {r: (sum (eval (quote v))) from: t where: (== keep 1) by: w asc: w}) 'r) -- [9 5 8]
+(at (select {r: (sum (eval (parse "keep"))) from: t where: (== keep 1) by: s asc: s}) 'r) -- [2 2]
+
+(set v [90 91 92 93])
+(at (select {r: (sum (eval VC)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [9 5 8]
+(at (select {r: (max (eval VC)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [7 5 8]
+(at (select {r: (avg (eval VC)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [4.5 5.0 8.0]
+(at (select {r: (count (eval VC)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [2 1 1]
+(at (select {r: (sum (eval (quote v))) from: t where: (== keep 1) by: w asc: w}) 'r) -- [9 5 8]
+(at (select {r: (sum (eval (parse "keep"))) from: t where: (== keep 1) by: s asc: s}) 'r) -- [2 2]
+
+;; A bare aggregate evaluates its source once, even when it reads v twice.
+(set n 0)
+(set source (parse "(do (set n (+ n 1)) (+ v v))"))
+(at (select {r: (sum (eval source)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [18 10 16]
+n -- 1
+((fn [v] (at (select {r: (sum (eval VC)) from: t where: (== keep 1) by: w asc: w}) 'r)) [8 9 10 11]) -- [18 9 11]
+(set bad (parse "(+ v missing3184)"))
+(select {r: (sum (eval bad)) from: t where: (== keep 1) by: w}) !- name
+(eval VC) -- [90 91 92 93]
+(count (select {r: (sum (eval source)) from: t where: (== keep 9) by: w})) -- 0
+n -- 1
