@@ -5566,6 +5566,205 @@ static test_result_t test_no_materialization_parted(void) {
     return r;
 }
 
+static test_result_t sr_cold_undecoded(void) {
+    for (int i = 0; i < 96; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "cold%d", i);
+        uint64_t full, dec = sr_col_dec_any(name, &full);
+        TEST_ASSERT_FMT(full && !dec, "cold%d decoded %llu bytes", i, (unsigned long long)dec);
+    }
+    PASS();
+}
+
+/* A literal and a helper's free name in parsed code, columns or not, each
+ * search the schema once per output, not once per group: the searches of
+ * a query over 512 groups are those over 128, and over one no more (#3184). */
+static test_result_t sr_eval_scope_lookups(void) {
+#ifdef DEBUG
+    sr_eval_ok("(set mk (fn [n] (table [g v sum x] (list (% (til 8192) n) (% (til 8192) 8) (til 8192) (til 8192)))))");
+    sr_eval_ok("(set zz [1 2 3])");
+    sr_eval_ok("(set P1 (parse \"(sum 'v)\"))");
+    sr_eval_ok("(set P2 (parse \"((fn [] (sum v)))\"))");
+    sr_eval_ok("(set P3 (parse \"(count 'zz)\"))");
+    sr_eval_ok("(set P4 (parse \"((fn [] (count zz)))\"))");
+    static const char* const qs[] = {
+        "(count (at (select {r: (+ 1 (eval P1)) from: B by: g}) 'r))",
+        "(count (at (select {r: (+ 1 (eval P2)) from: B by: g}) 'r))",
+        "(count (at (select {r: (+ 1 (eval P3)) from: B by: g}) 'r))",
+        "(count (at (select {r: (+ 1 (eval P4)) from: B by: g}) 'r))",
+        "(count (at (select {r: (+ 1 (eval P1)) from: B where: (< x 8000) by: g}) 'r))",
+        "(count (at (select {r: (+ 1 (eval P4)) from: B where: (< x 8000) by: g}) 'r))",
+    };
+    static const int groups[] = { 1, 128, 512 };
+    for (int q = 0; q < (int)(sizeof qs / sizeof *qs); q++) {
+        uint64_t searches[3];
+        for (int k = 0; k < 3; k++) {
+            char mk[32];
+            snprintf(mk, sizeof mk, "(set B (mk %d))", groups[k]);
+            sr_eval_ok(mk);
+            uint64_t at = ray_table_name_lookups_for_test();
+            ray_t* r = sr_eval(qs[q]);
+            searches[k] = ray_table_name_lookups_for_test() - at;
+            TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == groups[k],
+                            "query %d, %d groups: wrong count", q, groups[k]);
+            ray_release(r);
+        }
+        /* one group may plan shorter; never more per group */
+        TEST_ASSERT_FMT(searches[0] <= searches[1] && searches[2] == searches[1],
+                        "query %d: %llu, %llu, %llu schema searches over 1, 128, 512 groups", q,
+                        (unsigned long long)searches[0], (unsigned long long)searches[1],
+                        (unsigned long long)searches[2]);
+    }
+#endif
+    PASS();
+}
+
+/* A late column and many groups. The filter cannot see which column
+ * eval will read, but must leave even the untaken arm's column cold. */
+static test_result_t test_by_eval_scope(void) {
+    ray_t* t = sr_eval("(table [g keep] (list (% (til 8192) 128) (< (til 8192) 4096)))");
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    ray_t* v = sr_eval("(% (til 8192) 8)");
+    TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+    for (int i = 0; i < 96; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "cold%d", i);
+        t = ray_table_add_col(t, ray_sym_intern(name, strlen(name)), v);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    }
+    /* named after the builtin the parsed code calls */
+    t = ray_table_add_col(t, ray_sym_intern("sum", 3), v);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    t = ray_table_add_col(t, ray_sym_intern("v", 1), v);
+    ray_release(v);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    ray_env_set(ray_sym_intern("T", 1), t);
+    ray_release(t);
+    sr_eval_ok("(.db.splayed.set \"" SR_G2 "\" T {compress: true})");
+    sr_eval_ok("(.db.splayed.set \"" SR_TMP "/ev/2024.01.01/t/\" T {compress: true})");
+    sr_eval_ok("(.db.splayed.set \"" SR_TMP "/ev/2024.01.02/t/\" T {compress: true})");
+    sr_eval_ok("(set T (.db.splayed.get \"" SR_G2 "\"))");
+    sr_eval_ok("(set EV (parse \"(sum v)\"))");
+    sr_eval_ok("(set unused (parse \"(sum cold0)\"))");
+    sr_eval_ok("(set VC (parse \"v\"))");
+    ray_t* r = sr_eval("(at (select {r: (sum (eval VC)) from: T where: (< g 0) by: g}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && !r->len);
+    ray_release(r);
+    /* A type read off no rows needs the column's metadata only. */
+    r = sr_eval("(at (select {r: ((fn [] (eval EV))) from: T where: (< g 0) by: [g keep]}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && !r->len);
+    ray_release(r);
+    uint64_t bytes;
+    TEST_ASSERT_EQ_I(sr_col_dec_any("v", &bytes), 0);
+    TEST_ASSERT_TRUE(bytes > 0);
+#ifdef DEBUG
+    uint64_t before = ray_query_test_group_read_lookups();
+#endif
+    r = sr_eval("(at (select {r: (+ (sum g) (if (< (sum g) 0) (eval unused) (eval EV))) "
+                "from: T where: keep by: g asc: g}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 128);
+    for (int i = 0; i < 128; i++)
+        TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], 32 * (i + i % 8));
+    ray_release(r);
+#ifdef DEBUG
+    /* One lookup, of v: the call head sum is the builtin, never read. */
+    TEST_ASSERT_EQ_I(ray_query_test_group_read_lookups() - before, 1);
+#endif
+    r = sr_eval("(at (select {r: (sum (eval VC)) from: T where: keep by: g asc: g}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 128);
+    for (int i = 0; i < 128; i++)
+        TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], 32 * (i % 8));
+    ray_release(r);
+    /* sum is only ever a call's head above: its column stays cold, read
+     * here before T is opened again */
+    TEST_ASSERT_EQ_I(sr_col_dec_any("sum", &bytes), 0);
+    test_result_t cold = sr_cold_undecoded();
+    if (cold.status != TEST_PASS) return cold;
+    /* The issue's two arithmetic outputs, each on a freshly opened T. */
+    static const char* const arith[] = {
+        "(at (select {r: (+ 1 (sum (eval VC))) from: T where: keep by: g asc: g}) 'r)",
+        "(at (select {r: (+ (sum g) (eval EV)) from: T where: keep by: g asc: g}) 'r)",
+    };
+    for (int q = 0; q < 2; q++) {
+        sr_eval_ok("(set T (.db.splayed.get \"" SR_G2 "\"))");
+        r = sr_eval(arith[q]);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 128, "arith %d: no 128 groups", q);
+        for (int i = 0; i < 128; i++)
+            TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], q ? 32 * (i + i % 8) : 1 + 32 * (i % 8));
+        ray_release(r);
+        uint64_t sum_dec = sr_col_dec_any("sum", &bytes);
+        TEST_ASSERT_FMT(sum_dec == 0, "arith %d: sum decoded %llu bytes", q, (unsigned long long)sum_dec);
+        cold = sr_cold_undecoded();
+        if (cold.status != TEST_PASS) return cold;
+    }
+
+    /* A filter that keeps every row of a parted table makes no selection,
+     * and flattens only the columns the query names. */
+    sr_eval_ok("(set T (.db.parted.get \"" SR_TMP "/ev\" 't))");
+    r = sr_eval("(at (select {r: ((fn [] (eval EV))) from: T where: (>= g 0) by: [g keep]}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 256);
+    int64_t total = 0;
+    for (int i = 0; i < 256; i++) total += ((int64_t*)ray_data(r))[i];
+    TEST_ASSERT_EQ_I(total, 2 * 1024 * 28);
+    ray_release(r);
+    test_result_t parted = sr_cold_undecoded();
+    if (parted.status != TEST_PASS) return parted;
+
+    /* A builtin's call in the text whose name is also an encoded column:
+     * the builtin wins in head position and the column is never decoded.
+     * Constant code is no group's: the output is evaluated once, as
+     * before, not once per group. */
+    sr_eval_ok("(set T (.db.splayed.get \"" SR_G2 "\"))");
+    sr_eval_ok("(set SB (parse \"(sum [1 2])\"))");
+    /* by any name eval is reached, inline, and however deep the code */
+    sr_eval_ok("(set ev eval)");
+    sr_eval_ok("(set nest (fn [k s] (if (== k 0) s (format \"(+ 0 %)\" (nest (- k 1) s)))))");
+    sr_eval_ok("(set S32 (parse (format \"(sum %)\" (nest 32 \"[1 2]\"))))");
+    const char* const by_sum[] = {
+        "(at (select {r: (+ 1 (eval SB)) from: T where: keep by: g}) 'r)",
+        "(at (select {r: (+ 1 (eval SB)) from: T by: g}) 'r)",
+        "(at (select {r: (+ 1 (ev SB)) from: T where: keep by: g}) 'r)",
+        "(at (select {r: (+ 1 (eval (parse \"(sum [1 2])\"))) from: T where: keep by: g}) 'r)",
+        "(at (select {r: (+ 1 (eval S32)) from: T where: keep by: g}) 'r)",
+    };
+    for (int q = 0; q < (int)(sizeof by_sum / sizeof *by_sum); q++) {
+#ifdef DEBUG
+        uint64_t evals = ray_query_test_group_evals();
+#endif
+        r = sr_eval(by_sum[q]);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 128,
+                        "query %d: no 128 groups", q);
+        for (int i = 0; i < 128; i++) TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], 4);
+        ray_release(r);
+#ifdef DEBUG
+        TEST_ASSERT_FMT(ray_query_test_group_evals() == evals, "query %d: %llu group evaluations", q,
+                        (unsigned long long)(ray_query_test_group_evals() - evals));
+#endif
+    }
+    TEST_ASSERT_EQ_I(sr_col_dec_any("sum", &bytes), 0);
+    TEST_ASSERT_TRUE(bytes > 0);
+    cold = sr_cold_undecoded();
+    if (cold.status != TEST_PASS) return cold;
+    /* Code that reads a column still runs once per group. */
+#ifdef DEBUG
+    uint64_t evals = ray_query_test_group_evals();
+#endif
+    r = sr_eval("(at (select {r: (+ 1 (eval EV)) from: T where: keep by: g asc: g}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 128);
+    for (int i = 0; i < 128; i++) TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], 1 + 32 * (i % 8));
+    ray_release(r);
+#ifdef DEBUG
+    TEST_ASSERT_TRUE(ray_query_test_group_evals() > evals);
+#endif
+    TEST_ASSERT_EQ_I(sr_col_dec_any("sum", &bytes), 0);
+    /* In value position the name reads the column's rows. */
+    r = sr_eval("(at (select {r: (eval (parse \"(sum sum)\")) from: T where: keep by: g asc: g}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 128);
+    for (int i = 0; i < 128; i++) TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], 32 * (i % 8));
+    ray_release(r);
+    return sr_eval_scope_lookups();
+}
+
 static void sr_wide_fixture(void) {
     sr_eval_ok("(set i (til 8192))");
     sr_eval_ok("(set mk (fn [n] (table "
@@ -5727,7 +5926,10 @@ static test_result_t test_parted_wide_filter(void) {
             sr_drop(r);
 #ifdef DEBUG
             uint64_t gathered = ray_filter_test_cols_gathered() - before;
-            TEST_ASSERT_FMT(f != 0 || gathered == (uint64_t)(fallback ? width : 3),
+            /* eval gathers only the keys: what its code names is read
+             * from the kept selection when evaluated (#3184). */
+            uint64_t want_gathered = !fallback ? 3 : strstr(cases[e].expr, "(eval ") ? 2 : (uint64_t)width;
+            TEST_ASSERT_FMT(f != 0 || gathered == want_gathered,
                             "width %d, %.150s gathered %llu columns", width, q, (unsigned long long)gathered);
 #endif
             if (fallback) continue;
@@ -7017,6 +7219,7 @@ const test_entry_t scanrange_entries[] = {
     { "scanrange/idx_info_report",    test_idx_info_report,    srr_setup, srr_teardown },
     { "scanrange/no_materialization", test_no_materialization, srr_setup, srr_teardown },
     { "scanrange/no_materialization_parted", test_no_materialization_parted, srr_setup, srr_teardown },
+    { "scanrange/by_eval_scope", test_by_eval_scope, sr_rt_setup, srr_teardown },
 #ifdef DEBUG
     { "scanrange/wide_filter_head_errors", test_wide_filter_head_errors, sr_rt_setup, sr_rt_teardown },
     { "scanrange/wide_filter_list_errors", test_wide_filter_list_errors, sr_rt_setup, sr_rt_teardown },

@@ -775,12 +775,21 @@ ray_t* ray_guid_fn(ray_t* n_arg) {
  * Eval, parse, print, system, env builtins
  * ══════════════════════════════════════════ */
 
+_Thread_local int32_t ray_eval_text_depth;
+_Thread_local int64_t ray_eval_head_sym = -1;
+
 /* (eval expr) -- evaluate a parsed expression */
 ray_t* ray_eval_builtin_fn(ray_t* x) {
     /* the text reads names given at run time: a narrow window binds every
      * local first (#2757) */
     ray_env_widen_windows();
-    return ray_eval(x);
+    int32_t saved = ray_eval_text_depth;
+    /* Only a query running now can lend the text a column (#3184); with
+     * none, lookups in the text take the ordinary walk. */
+    ray_eval_text_depth = g_active_query_table ? ray_env_scope_depth() : 0;
+    ray_t* result = ray_eval(x);
+    ray_eval_text_depth = saved;
+    return result;
 }
 
 /* (parse str) -- parse a string into an AST */

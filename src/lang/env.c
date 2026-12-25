@@ -980,9 +980,17 @@ ray_t* ray_env_query_only_head(int64_t sym_id) {
  * user's global (which a column hides, #2070).  `in_callee` as for the
  * lookup the head made.  Asked only once the head was found not callable,
  * so a call whose head is callable pays nothing. */
+bool ray_query_group_names(int64_t sym);   /* ops/query.c */
+static ray_t* env_head_builtin(int64_t sym_id, bool in_callee, bool unbound);
 ray_t* ray_env_head_builtin(int64_t sym_id, bool in_callee) {
+    return env_head_builtin(sym_id, in_callee, true);
+}
+/* `unbound`: a name the frames do not bind may still be a column eval's
+ * text reads (ray_query_group_names), and a helper's frame is asked; else
+ * NULL for either, and for a name no frame binds. */
+static ray_t* env_head_builtin(int64_t sym_id, bool in_callee, bool unbound) {
     if (!__VM || ray_sym_is_dotted(sym_id)) return NULL;
-    bool column = false;
+    bool column = false, outer = false, compiled = in_callee;
     for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
         ray_scope_frame_t* f = &__VM->scope_stack[d];
         if (f->lexical) in_callee = true;
@@ -996,7 +1004,16 @@ ray_t* ray_env_head_builtin(int64_t sym_id, bool in_callee) {
             break;
         }
         if (f->eval_window) in_callee = true;
+        if (f->kind == RAY_SCOPE_QUERY) {
+            /* the column eval's text reads unbound (env_lookup_flat_walk, #3184) */
+            if (unbound && !outer && !compiled && d < ray_eval_text_depth && ray_query_group_names(sym_id)) {
+                column = true;
+                break;
+            }
+            outer = true;
+        }
         if (f->kind == RAY_SCOPE_CALL) {
+            if (!unbound) return NULL;   /* the helper's frame reads it (env_call_frame_value) */
             column = f->table && f->table->type == RAY_TABLE && ray_table_slot(f->table, sym_id);
             break;
         }
@@ -1113,6 +1130,7 @@ void ray_env_destroy(void) {
 static ray_err_t env_frame_bind(ray_scope_frame_t* f, int64_t sym_id, ray_t* val);
 static ray_err_t env_frame_bind_rows(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, uint8_t rows);
 ray_t* ray_query_helper_value(int64_t sym);   /* ops/query.c */
+ray_t* ray_query_group_read(int64_t sym);     /* owned group slice, or NULL */
 
 /* A lookup that reaches a query helper's call frame: a free name that is
  * a source column binds, on first use, to what the query's own expressions
@@ -1167,7 +1185,7 @@ static inline ray_t* env_global_lookup(int64_t sym_id) {
  * is made by compiled code, whose own names are slots, so an `eval`
  * window on the stack belongs to a caller; the tree walker gets there
  * once it passes a lambda call's frame (`lexical`). */
-static ray_t* env_lookup_flat_from(int64_t sym_id, uint8_t* rows, bool in_callee, int32_t skip) {
+RAY_INLINE ray_t* env_lookup_flat_walk(int64_t sym_id, uint8_t* rows, bool in_callee, int32_t skip, ray_t** owned) {
     /* FFI/embedding callers reach this on threads that never bound a VM
      * (cf. ray_env_get_local, already guarded). Such a thread has no
      * local scopes; global bindings must still resolve. */
@@ -1188,7 +1206,16 @@ static ray_t* env_lookup_flat_from(int64_t sym_id, uint8_t* rows, bool in_callee
             /* The text's own window is the one nearest it; a window below
              * belongs to whoever called the code that evaluated it. */
             if (f->eval_window) in_callee = true;
-            if (f->kind == RAY_SCOPE_QUERY) outer = true;
+            if (f->kind == RAY_SCOPE_QUERY) {
+                /* A value read that missed the visible bindings can name
+                 * a column only inside eval (#3184). Never load one for
+                 * a planner probe, or through an inner query's frame. */
+                if (owned && !outer && d < ray_eval_text_depth && (*owned = ray_query_group_read(sym_id))) {
+                    *rows = 1;
+                    return NULL;
+                }
+                outer = true;
+            }
             if (f->kind == RAY_SCOPE_CALL) {
                 ray_t* v = env_call_frame_value(f, sym_id);
                 if (v) { if (rows) *rows = outer ? RAY_ROWS_OUTER : 1; return v; }
@@ -1197,6 +1224,19 @@ static ray_t* env_lookup_flat_from(int64_t sym_id, uint8_t* rows, bool in_callee
         }
     }
     return env_global_lookup(sym_id);
+}
+
+/* The ordinary walk: `owned` is a constant NULL, so the group read below
+ * folds away and plain lookups keep their cost (#3184). */
+static ray_t* env_lookup_flat_from(int64_t sym_id, uint8_t* rows, bool in_callee, int32_t skip) {
+    return env_lookup_flat_walk(sym_id, rows, in_callee, skip, NULL);
+}
+
+/* The same walk for a value read inside `eval` text that a grouped query
+ * runs: a column the text names may load from the query's group (#3184).
+ * Kept out of line so only that case pays for it. */
+static __attribute__((noinline, cold)) ray_t* env_lookup_flat_eval(int64_t sym_id, uint8_t* rows, bool in_callee, ray_t** owned) {
+    return env_lookup_flat_walk(sym_id, rows, in_callee, 0, owned);
 }
 
 static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
@@ -1344,7 +1384,20 @@ static ray_t* env_resolve_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
      * (`.sys.gc`, `.os.getenv`, …) that are additionally bound flat
      * alongside their namespace dict.  Non-dotted names take the
      * same path. */
-    ray_t* flat = env_lookup_flat_impl(sym_id, rows, in_callee);
+    ray_t* flat;
+    if (__builtin_expect(ray_eval_text_depth > 0, 0) && rows && !in_callee) {
+        ray_t* owned = NULL;
+        /* A head naming its own builtin keeps it over a column of that
+         * name (ray_env_head_builtin): the column is never loaded, nor
+         * one the frames bind forced. */
+        bool head = ray_eval_head_sym == sym_id && env_global_own_builtin(sym_id);
+        ray_eval_head_sym = -1;   /* this lookup's only: none the walk makes */
+        if (head && (flat = env_head_builtin(sym_id, in_callee, false))) return flat;
+        flat = env_lookup_flat_eval(sym_id, rows, in_callee, head ? NULL : &owned);
+        if (owned) return owned;
+    } else {
+        flat = env_lookup_flat_impl(sym_id, rows, in_callee);
+    }
     if (flat) { ray_retain(flat); return flat; }
     if (!ray_sym_is_dotted(sym_id)) return NULL;
 

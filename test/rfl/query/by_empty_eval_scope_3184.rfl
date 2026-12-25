@@ -1,0 +1,111 @@
+;; Empty groups preserve aggregate column types without running parsed effects.
+(set t (table [v w keep] (list [2 100 5 7] [1 2 2 1] [1 0 1 1])))
+(set VC (parse "v"))
+(set z (select {r: (count (eval VC)) from: t where: (== keep 9) by: w}))
+(set y (select {r: (count (eval VC)) from: t where: (== keep 1) by: w asc: w}))
+(type (at z 'r)) -- 'I64
+(at (concat z y) 'r) -- [2 1]
+(first (at (select {m: (max r) from: z}) 'm)) -- 0Nl
+(type (at (select {r: (sum (eval VC)) from: t where: (== keep 9) by: w}) 'r)) -- 'I64
+(type (at (select {r: (max (eval (parse "v"))) from: t where: (== keep 9) by: w}) 'r)) -- 'I64
+(type (at (select {r: (first (eval (quote v))) from: t where: (== keep 9) by: w}) 'r)) -- 'I64
+(type (at (select {r: (med (eval VC)) from: t where: (== keep 9) by: w}) 'r)) -- 'F64
+(set n 0)
+(set effect (parse "(do (set n (+ n 1)) v)"))
+(type (at (select {r: (count (eval effect)) from: t where: (== keep 9) by: w}) 'r)) -- 'I64
+(type (at (select {r: (avg (eval effect)) from: t where: (== keep 9) by: w}) 'r)) -- 'F64
+n -- 0
+(type (at (select {r: (sum (eval effect)) from: t where: (== keep 9) by: w}) 'r)) -- 'LIST
+n -- 0
+;; A lexical vector supplies its own type even when the table has a column v.
+((fn [v] (type (at (select {r: (sum (eval VC)) from: t where: (== keep 9) by: w}) 'r))) [1.0 2.0]) -- 'F64
+;; Known code without an effect gives the type its rows would, in a lambda,
+;; under other calls and through a helper, by one key and by several.
+(set EV (parse "(sum v)"))
+(set nest (parse "(+ 1.5 (eval EV))"))
+(set read (fn [] (eval EV)))
+(type (at (select {r: ((fn [] (eval EV))) from: t where: (== keep 9) by: [w keep]}) 'r)) -- 'I64
+(type (at (select {r: (+ (sum w) (eval EV)) from: t where: (== keep 9) by: w}) 'r)) -- 'I64
+(type (at (select {r: (+ 1 (count (eval VC))) from: t where: (== keep 9) by: [w keep]}) 'r)) -- 'I64
+(type (at (select {r: (+ 1 (eval nest)) from: t where: (== keep 9) by: w}) 'r)) -- 'F64
+(type (at (select {r: (sum (eval (parse "(+ v 1.5)"))) from: t where: (== keep 9) by: [w keep]}) 'r)) -- 'F64
+(type (at (select {r: (read) from: t where: (== keep 9) by: [w keep]}) 'r)) -- 'I64
+;; An effect never runs over no group: written, nested, through a helper,
+;; or behind a name the output rebinds to other code.
+(set inner (parse "(+ 1 (eval effect))"))
+(set run (fn [] (eval effect)))
+(set f (fn [e] (type (at e 'r))))
+(f (select {r: ((fn [] (eval effect))) from: t where: (== keep 9) by: [w keep]})) -- 'LIST
+(f (select {r: (+ 1 (eval inner)) from: t where: (== keep 9) by: [w keep]})) -- 'LIST
+(f (select {r: (run) from: t where: (== keep 9) by: [w keep]})) -- 'LIST
+(f (select {r: ((fn [EV] (eval EV)) effect) from: t where: (== keep 9) by: [w keep]})) -- 'LIST
+(f (select {r: (do (let EV effect) (eval EV)) from: t where: (== keep 9) by: [w keep]})) -- 'LIST
+(f (select {r: ((fn [EV] (eval nest)) effect) from: t where: (== keep 9) by: [w keep]})) -- 'LIST
+n -- 0
+;; A quoted form is the query's own text, and runs as the direct call does.
+(set bump (fn [x] (set n (+ n 1)) x))
+(type (at (select {r: (count (bump v)) from: t where: (== keep 9) by: w}) 'r)) -- 'I64
+n -- 1
+(type (at (select {r: (count (eval (quote (bump v)))) from: t where: (== keep 9) by: w}) 'r)) -- 'I64
+n -- 2
+;; Repeated known code keeps its type over no group, however often it is
+;; read, with and without a global of the column's name.
+(set VCODE (parse "v"))
+(set z (select {r: (sum (+ (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (eval VCODE))) (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (eval VCODE))))) from: t where: (== keep 9) by: w}))
+(set y (select {r: (sum (+ (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (eval VCODE))) (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (eval VCODE))))) from: t where: (== keep 1) by: w asc: w}))
+(type (at z 'r)) -- 'I64
+(at (concat z y) 'r) -- [72 40]
+(set z (select {r: (sum (+ (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (eval VCODE))) (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (+ (eval VCODE) (eval VCODE)))))) from: t where: (== keep 9) by: w}))
+(set y (select {r: (sum (+ (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (eval VCODE))) (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (+ (eval VCODE) (eval VCODE)))))) from: t where: (== keep 1) by: w asc: w}))
+(type (at z 'r)) -- 'I64
+(at (concat z y) 'r) -- [81 45]
+;; Pure code deeper than 16 forms is still the query's text: typed over no group.
+(set Deep (parse "(+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 v))))))))))))))))"))
+(set z (select {r: (sum (eval Deep)) from: t where: (== keep 9) by: w asc: w}))
+(set y (select {r: (sum (eval Deep)) from: t where: (== keep 1) by: w asc: w}))
+(type (at z 'r)) -- 'I64
+(at y 'r) -- [41 21]
+(at (concat z y) 'r) -- [41 21]
+;; Deep code with an effect still runs nothing over no group.
+(set n 0)
+(set DeepFx (parse "(+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (do (set n (+ n 1)) v)))))))))))))))))))"))
+(type (at (select {r: (sum (eval DeepFx)) from: t where: (== keep 9) by: w}) 'r)) -- 'LIST
+n -- 0
+(set v [90 91 92 93])
+(set z (select {r: (sum (+ (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (eval VCODE))) (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (eval VCODE))))) from: t where: (== keep 9) by: w}))
+(set y (select {r: (sum (+ (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (eval VCODE))) (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (eval VCODE))))) from: t where: (== keep 1) by: w asc: w}))
+(type (at z 'r)) -- 'I64
+(at (concat z y) 'r) -- [72 40]
+(set z (select {r: (sum (+ (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (eval VCODE))) (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (+ (eval VCODE) (eval VCODE)))))) from: t where: (== keep 9) by: w}))
+(set y (select {r: (sum (+ (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (eval VCODE))) (+ (+ (eval VCODE) (eval VCODE)) (+ (eval VCODE) (+ (eval VCODE) (eval VCODE)))))) from: t where: (== keep 1) by: w asc: w}))
+(type (at z 'r)) -- 'I64
+(at (concat z y) 'r) -- [81 45]
+(set Deep (parse "(+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 v))))))))))))))))"))
+(set z (select {r: (sum (eval Deep)) from: t where: (== keep 9) by: w asc: w}))
+(set y (select {r: (sum (eval Deep)) from: t where: (== keep 1) by: w asc: w}))
+(type (at z 'r)) -- 'I64
+(at y 'r) -- [41 21]
+(at (concat z y) 'r) -- [41 21]
+;; eval passed to a function runs whatever it is given: none of it over
+;; no group, by name, through an alias or a parameter; with rows, as before.
+(set n 0)
+(set bumpc (parse "(do (set n (+ n 1)) 7)"))
+(set ev eval)
+(f (select {r: (sum (map eval (list bumpc bumpc bumpc))) from: t where: (== keep 9) by: w asc: w})) -- 'LIST
+(f (select {r: (sum (map ev (list bumpc bumpc))) from: t where: (== keep 9) by: w asc: w})) -- 'LIST
+(f (select {r: ((fn [g] (g bumpc)) eval) from: t where: (== keep 9) by: w asc: w})) -- 'LIST
+(f (select {r: (count (map eval (list bumpc))) from: t where: (== keep 9) by: w asc: w})) -- 'I64
+n -- 0
+(at (select {r: (sum (map eval (list bumpc bumpc bumpc))) from: t where: (== keep 1) by: w asc: w}) 'r) -- [14 7]
+n -- 3
+;; A column named after a builtin: the builtin in call position, the
+;; column's rows in value position, a lexical binding first.
+(set t2 (table [v w keep sum] (list [2 100 5 7] [1 2 2 1] [1 0 1 1] [10 20 30 40])))
+(set SS (parse "(sum sum)"))
+(at (select {r: (+ 1 (eval SS)) from: t2 where: (== keep 1) by: w asc: w}) 'r) -- [51 31]
+(at (select {r: (+ 1 (eval SS)) from: t2 by: w asc: w}) 'r) -- [51 51]
+(at (select {r: ((fn [sum] (eval (parse "(count sum)"))) [1 2 3 4 5]) from: t2 by: w asc: w}) 'r) -- [5 5]
+;; Constant code gives every group its value.
+(set SB (parse "(sum [1 2])"))
+(at (select {r: (+ 1 (eval SB)) from: t2 where: (== keep 1) by: w asc: w}) 'r) -- [4 4]
+(at (select {r: (+ (sum v) (eval (quote (sum [1 2])))) from: t2 by: w asc: w}) 'r) -- [12 108]

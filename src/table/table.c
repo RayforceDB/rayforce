@@ -245,8 +245,16 @@ ray_t* ray_table_validate_rectangular(ray_t* tbl, const char* context) {
  * getters.
  * -------------------------------------------------------------------------- */
 
+#ifdef DEBUG
+static uint64_t g_name_lookups;
+uint64_t ray_table_name_lookups_for_test(void) { return __atomic_load_n(&g_name_lookups, __ATOMIC_RELAXED); }
+#endif
+
 static ray_t* tbl_slot_by_name(ray_t* tbl, int64_t name_id) {
     if (!tbl_is_table(tbl)) return NULL;
+#ifdef DEBUG
+    __atomic_fetch_add(&g_name_lookups, 1, __ATOMIC_RELAXED);
+#endif
     ray_t* schema = tbl_schema(tbl);
     ray_t* cols   = tbl_cols(tbl);
     if (!schema || !cols) return NULL;
