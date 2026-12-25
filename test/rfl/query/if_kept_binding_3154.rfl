@@ -1,0 +1,16 @@
+;; A helper in the first output replaces a free vector in the next arm.
+(set T (table [x] (list [1 2 3 4])))
+(set K (select {from: T where: (!= x 2)}))
+(set fe (fn [v] (do (set n (+ n 1)) (set V [4 5 6]) (> (count v) 1))))
+(set V [44 55 66])
+(set n 0)
+(value (select {a: (if (fe x) [1 2 3] 0) r: (if (> (sum x) 0) V 0) from: T where: (!= x 2)})) -- (list [1 2 3] [4 5 6])
+n -- 1
+(set V [44 55 66])
+(set n 0)
+(value (select {a: (if (fe x) [1 2 3] 0) r: (if (> (sum x) 0) V 0) from: K})) -- (list [1 2 3] [4 5 6])
+n -- 1
+(set V [44 55 66])
+(set n 0)
+(value (select {a: (if (fe x) [1 2 3] 0) r: (if (> (sum x) 0) (+ V 1) 0) from: T where: (!= x 2)})) -- (list [1 2 3] [5 6 7])
+n -- 1

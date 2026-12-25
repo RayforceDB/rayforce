@@ -1,0 +1,54 @@
+;; An aggregate retains its shape even without columns. Falling through without an else
+;; is the same as taking an explicit I64 zero, without building the window.
+(set T (table [x] (list [1 2 3 4])))
+(set N 1000000)
+(set a (.mem.ts (select {r: (if (< (sum (til 10)) 0) (msum 2 (til N))) from: T where: (!= x 2)})))
+(set b (.mem.ts (select {r: (if (< (sum (til 10)) 0) (msum 2 (til N)) 0) from: T where: (!= x 2)})))
+(set c (.mem.ts (select {r: (if false (msum 2 (til N))) from: T where: (!= x 2)})))
+(at (at a 'result) 'r) -- [0]
+(at (at b 'result) 'r) -- [0]
+(at (at c 'result) 'r) -- [0 0 0]
+(type (at (at a 'result) 'r)) -- 'I64
+(type (at (at b 'result) 'r)) -- 'I64
+(type (at (at c 'result) 'r)) -- 'I64
+(< (at a 'allocated-bytes) 1000000) -- true
+(< (at b 'allocated-bytes) 1000000) -- true
+(< (at c 'allocated-bytes) 1000000) -- true
+
+(set d (.mem.ts (select {r: (if (< (sum (til 10)) 0) (msum 2 (til N))) from: T where: (> x 9)})))
+(set e (.mem.ts (select {r: (if false (msum 2 (til N))) from: T where: (> x 9)})))
+(set f (.mem.ts (select {r: (if (< (sum (til 10)) 0) (msum 2 (til N)) 0) from: T where: (> x 9)})))
+(type (at (at d 'result) 'r)) -- 'I64
+(type (at (at e 'result) 'r)) -- 'I64
+(type (at (at f 'result) 'r)) -- 'I64
+(at (at d 'result) 'r) -- [0]
+(count (at (at e 'result) 'r)) -- 0
+(at (at f 'result) 'r) -- [0]
+(< (at d 'allocated-bytes) 1000000) -- true
+(< (at e 'allocated-bytes) 1000000) -- true
+(< (at f 'allocated-bytes) 1000000) -- true
+
+;; The aggregate test also preserves the shape of a computed arm.
+(at (select {r: (if (== (sum (til 5)) 10) (til 4) 0) from: T where: (!= x 2)}) 'r) -- [0 1 2 3]
+(at (select {r: (if (== (sum (til 5)) 10) (til 4) 0) from: T where: (> x 9)}) 'r) -- [0 1 2 3]
+
+;; Neither an empty source nor a sibling column should cause the empty
+;; query error check to run an untaken arm. Keep checking siblings.
+(set E (take T 0))
+(set g (.mem.ts (select {r: (if (< (sum (til 10)) 0) (msum 2 (til N))) from: E where: (> x 9)})))
+(set h (.mem.ts (select {y: x r: (if (< (sum (til 10)) 0) (msum 2 (til N))) from: T where: (> x 9)})))
+(set j (.mem.ts (select {r: (if false (msum 2 (til N))) y: x from: E where: (> x 9)})))
+(at (at g 'result) 'r) -- [0]
+(count (at h 'result)) -- 0
+(count (at j 'result)) -- 0
+(< (at g 'allocated-bytes) 2000000) -- true
+(< (at h 'allocated-bytes) 2000000) -- true
+(< (at j 'allocated-bytes) 2000000) -- true
+(select {r: (if false (msum 2 (til 16))) y: (upper x) from: E where: (> x 9)}) !- type
+(select {y: (upper x) r: (if (< (sum (til 10)) 0) (msum 2 (til 16))) from: T where: (> x 9)}) !- type
+
+;; The aggregate marker must not re-evaluate the expensive condition.
+(set once (.mem.ts (sum (til N))))
+(set resolved (.mem.ts (select {r: (if (< (sum (til N)) 0) (til N)) from: E where: (> x 9)})))
+(at (at resolved 'result) 'r) -- [0]
+(< (at resolved 'allocated-bytes) (+ (at once 'allocated-bytes) 1000000)) -- true

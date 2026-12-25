@@ -12,14 +12,18 @@
 (select {q: (as 'SYM (if (> v 0) "z" [7 8 9])) p: (if true [1 2] "q") from: T2290}) !- length
 ;; under a where:, where the planner reads the written vector arm against
 ;; the rows before the filter, the same if raises type alone and beside a
-;; neighbour, in either order
+;; neighbour, in either order.  An if whose arms read no row, 'x, is read
+;; over the kept rows instead (#3154): its arm [1 2] beside them raises
+;; length, as the select from those rows does
 (select {p: (if true [1 2] k) from: T2290 where: (> v 1)}) !- type
 (select {p: (if true [1 2] k) q: v from: T2290 where: (> v 1)}) !- type
 (select {p: (if true [1 2] k) q: (as 'STR k) from: T2290 where: (> v 1)}) !- type
 (select {q: (as 'STR k) p: (if true [1 2] k) from: T2290 where: (> v 1)}) !- type
 (select {p: (if true [1 2] k) q: (reverse v) from: T2290 where: (> v 1)}) !- type
 (select {p: (if false k [1 2]) q: (as 'STR k) from: T2290 where: (> v 1)}) !- type
-(select {p: (if true [1 2] 'x) q: (as 'STR k) from: T2290 where: (> v 1)}) !- type
+(select {p: (if true [1 2] 'x) q: (as 'STR k) from: T2290 where: (> v 1)}) !- length
+(select {p: (if true [1 2] 'x) q: (as 'STR k) from: (select {from: T2290 where: (> v 1)})}) !- length
+(at (select {p: (if true [1 2] 'x) from: T2290 where: (> v 1)}) 'p) -- [1 2]
 ;; an arm of one type keeps its answer
 (at (select {p: (if true "ab" k) q: (as 'STR k) from: T2290 where: (> v 1)}) 'p) -- (at (select {p: (if true "ab" k) from: T2290 where: (> v 1)}) 'p)
 

@@ -1,0 +1,22 @@
+;; @requires: posix  (splayed fixture cleanup via .sys.exec)
+;; #3233 A mapped filter need not copy x to count it. Keeping a row
+;; selection costs less than one gathered column; taking the sum adds one.
+(.sys.exec "rm -rf /tmp/rfl_if_kept_mixed_3233") -- 0
+(.db.splayed.set "/tmp/rfl_if_kept_mixed_3233/t/" (table [x y] (list (til 1000000) (til 1000000))) {compress: false})
+(set U (.db.splayed.get "/tmp/rfl_if_kept_mixed_3233/t/"))
+(set skip (.mem.ts (select {r: (if (> (count x) 0) 7 (+ (sum y) [7])) from: U where: (!= x 2)})))
+(set use (.mem.ts (select {r: (if (== (count x) 0) 7 (+ (sum y) [7])) from: U where: (!= x 2)})))
+(value (at skip 'result)) -- (list [7])
+(value (at use 'result)) -- (list [499999500005])
+(< (at skip 'allocated-bytes) 8000000) -- true
+(< (at use 'allocated-bytes) 16000000) -- true
+;; The counted column itself, both columns, nullable data, and an
+;; intervening column that is not part of the kept projection.
+(.db.splayed.set "/tmp/rfl_if_kept_mixed_3233/n/" (table [x z y] (list [1 2 3 4] [0 0 0 0] [10 20 0Nl 40])))
+(set N (.db.splayed.get "/tmp/rfl_if_kept_mixed_3233/n/"))
+(at (select {r: (if (> (count x) 0) (+ (sum y) [7]) 7) from: N where: (!= x 2)}) 'r) -- [57]
+(at (select {r: (if (> (count x) 0) (+ (sum x) [7]) 7) from: N where: (!= x 2)}) 'r) -- [15]
+(at (select {r: (if (> (count x) 0) (+ (+ (sum x) (sum y)) [7]) 7) from: N where: (!= x 2)}) 'r) -- [65]
+(at (select {r: (if (> (count x) 0) (+ (sum y) [7]) 7) from: N where: (> x 0)}) 'r) -- [77]
+(at (select {r: (if (> (count x) 0) (+ (sum y) [7]) 7) from: N where: (> x 4)}) 'r) -- [7]
+(.sys.exec "rm -rf /tmp/rfl_if_kept_mixed_3233") -- 0

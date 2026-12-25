@@ -1,0 +1,41 @@
+;; #3154 A count-only test needs the number of kept rows, not their values.
+;; Compare with a scalar-only control: no extra 8 MiB gather for x.
+(set V [10 20 30])
+(set T (table [x y] (list (til 1000000) (til 1000000))))
+(set gt1 (fn [v] (> (count v) 1)))
+(set control (.mem.ts (select {r: (if (> (count x) 1) 7 0) from: T where: (!= x 2)})))
+(set direct (.mem.ts (select {r: (if (> (count x) 1) 7 V) from: T where: (!= x 2)})))
+(set helper (.mem.ts (select {r: (if (gt1 x) 7 V) from: T where: (!= x 2)})))
+(at (at direct 'result) 'r) -- [7]
+(at (at helper 'result) 'r) -- [7]
+(< (- (at direct 'allocated-bytes) (at control 'allocated-bytes)) 1000000) -- true
+(< (- (at helper 'allocated-bytes) (at control 'allocated-bytes)) 1000000) -- true
+
+;; A second count shares the same kept length, in either output order.
+(set pair (.mem.ts (select {r: (if (> (count x) 0) 7 [1 2 3]) q: (count x) from: T where: (!= x 2)})))
+(value (at pair 'result)) -- (list [7] [999999])
+(< (- (at pair 'allocated-bytes) (at direct 'allocated-bytes)) 1000000) -- true
+(set rev (.mem.ts (select {q: (count x) r: (if (gt1 x) 7 V) from: T where: (!= x 2)})))
+(value (at rev 'result)) -- (list [999999] [7])
+(< (- (at rev 'allocated-bytes) (at helper 'allocated-bytes)) 1000000) -- true
+
+;; Different columns share the same kept length too.
+(set cross (.mem.ts (select {r: (if (> (count x) 0) 7 [1 2 3]) q: (count y) from: T where: (!= x 2)})))
+(value (at cross 'result)) -- (list [7] [999999])
+(< (- (at cross 'allocated-bytes) (at pair 'allocated-bytes)) 1000000) -- true
+
+;; Empty and single-row filters, nulls in the counted column, shadowed filter.
+(set U (table [x y] (list [1 2 0Nl] [1 2 3])))
+(at (select {r: (if (> (count x) 1) 7 V) from: U where: (> y 3)}) 'r) -- [10 20 30]
+(at (select {r: (if (gt1 x) 7 V) from: U where: (> y 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (> (count x) 1) 7 V) from: U where: (> y 1)}) 'r) -- [7]
+(set q (fn [y] (at (select {r: (if (> (count x) 1) 7 V) from: U where: (> y 1)}) 'r)))
+(q 0) -- [10 20 30]
+
+;; Any use of actual values must still see the selected rows, not a prefix.
+(set U (table [x y] (list [1 1 2] [1 2 3])))
+(at (select {r: (if (> (count (distinct x)) 1) 7 V) from: U where: (> y 1)}) 'r) -- [7]
+(at (select {r: (if (> (count x) 1) (sum x) V) from: U where: (> y 1)}) 'r) -- [3]
+(value (select {r: (if (gt1 x) 7 V) q: (sum x) from: U where: (> y 1)})) -- (list [7] [3])
+(value (select {q: (count (distinct x)) r: (if (gt1 x) 7 V) from: U where: (> y 1)})) -- (list [2] [7])
+(value (select {r: (if (gt1 x) 7 V) q: (sum y) from: U where: (> y 1)})) -- (list [7] [5])

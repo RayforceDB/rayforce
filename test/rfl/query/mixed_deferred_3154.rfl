@@ -1,0 +1,19 @@
+;; An earlier output replaces a reducing helper with a row test. The
+;; deferred projection must reject incompatible arms before boxing cells.
+(set T (table [x] (list [1 2 3 4])))
+(set fa (fn [v] (let m (max v)) (> m 30)))
+(set rowf (fn [v] (let m v) (> m 2)))
+(set calls 0)
+(set fe (fn [v] (do (set calls (+ calls 1)) (set fa rowf) (> (count v) 1))))
+(try (at (select {r: (if (fe x) [7 8 9] 0) q: (if (fa x) [1 2 3 4] 'z) from: T where: (!= x 2)}) 'q) (fn [e] (at e 'msg))) -- "if: branches mix I64 and SYM"
+calls -- 1
+
+;; Compatible arms still promote and use the original row positions.
+(set fa (fn [v] (let m (max v)) (> m 30)))
+(at (select {r: (if (fe x) [7 8 9] 0) q: (if (fa x) [1 2 3 4] 0.5) from: T where: (!= x 2)}) 'q) -- [0.5 3.0 4.0]
+calls -- 2
+
+;; The type error stops the next output from running.
+(set fa (fn [v] (let m (max v)) (> m 30)))
+(try (select {r: (if (fe x) [7 8 9] 0) q: (if (fa x) 'z [1 2 3 4]) s: (if (fe x) [7 8 9] 0) from: T where: (!= x 2)}) (fn [e] (at e 'msg))) -- "if: branches mix SYM and I64"
+calls -- 3

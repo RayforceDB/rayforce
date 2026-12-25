@@ -1,0 +1,21 @@
+;; where: replaces a row predicate with a reduction. The chosen vector
+;; is the whole answer, not the rows of the vector selected by where:.
+(set T (table [x] (list [1 2 3 4])))
+(set fa (fn [v] (let m v) (> m 2)))
+(set nextf (fn [v] (let m (max v)) (> m 3)))
+(set n 0)
+(set wk (fn [v] (set n (+ n 1)) (set fa nextf) (!= v 2)))
+(list (value (select {r: (if (fa x) [7 8 9 6] 0) from: T where: (wk x)})) n) -- (list (list [7 8 9 6]) 1)
+
+;; A replacement that still tests each row keeps the original alignment.
+(set fa (fn [v] (let m v) (> m 2)))
+(set nextf (fn [v] (let m v) (> m 3)))
+(at (select {r: (if (fa x) [7 8 9 6] 0) from: T where: (wk x)}) 'r) -- [0 0 6]
+n -- 2
+
+;; The new reduction sees only the kept rows:
+;; their sum is 8 rather than 10.
+(set fa (fn [v] (let m v) (> m 2)))
+(set nextf (fn [v] (let m (sum v)) (> m 8)))
+(at (select {r: (if (fa x) [7 8 9 6] 0) from: T where: (wk x)}) 'r) -- [0]
+n -- 3

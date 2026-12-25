@@ -5584,6 +5584,45 @@ static bool pfs_col_resident(const char* name) {
     return res;
 }
 
+/* #3154: sharing the kept length across columns must not turn a mapped
+ * zone-pruned predicate into a full scan, even for an almost-full result. */
+static test_result_t test_select_mapped_kept_counts(void) {
+    (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
+    ray_t* r = ray_eval_str(ray_test_tmp(
+        "(.db.splayed.set \"" PFS_DIR "\" (table [x y] (list (til 1000000) (til 1000000))))"
+        "(set pfs_m (.db.splayed.get \"" PFS_DIR "\"))"));
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_release(r);
+    if (!pfs_evict() || pfs_col_resident("x") || pfs_col_resident("y")) {
+        (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
+        SKIP("page cache eviction has no effect here");
+    }
+    static const char* queries[] = {
+        "(select {r:(if (== (count x) 0) 7 [1 2 3]) q:(count y) from:pfs_m where:(> x 2000000)})",
+        "(select {r:(if (> (count x) 0) 7 [1 2 3]) q:(count y) from:pfs_m where:(!= x 2)})",
+    };
+    for (int i = 0; i < 2; i++) {
+        uint64_t before = ray_query_test_count_fast();
+        r = ray_eval_str(queries[i]);
+        TEST_ASSERT_NOT_NULL(r);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_EQ_I(ray_query_test_count_fast() - before, 1);
+        ray_t* a = ray_table_get_col(r, ray_sym_intern("r", 1));
+        ray_t* b = ray_table_get_col(r, ray_sym_intern("q", 1));
+        TEST_ASSERT_TRUE(a && a->type == RAY_I64 && a->len == 1);
+        TEST_ASSERT_TRUE(b && b->type == RAY_I64 && b->len == 1);
+        TEST_ASSERT_EQ_I(*(int64_t*)ray_data(a), 7);
+        TEST_ASSERT_EQ_I(*(int64_t*)ray_data(b), i ? 999999 : 0);
+        ray_release(r);
+        TEST_ASSERT_FMT(!pfs_col_resident("x"), "case %d: read whole predicate", i);
+        TEST_ASSERT_FMT(!pfs_col_resident("y"), "case %d: read whole counted column", i);
+    }
+    ray_release(ray_eval_str("(set pfs_m 0)"));
+    (void)ray_test_rm_rf(ray_test_tmp(PFS_ROOT));
+    PASS();
+}
+
 static test_result_t test_select_read_ahead_mapped(void) {
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
@@ -9405,6 +9444,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/parallel_dominant_consumers", test_parallel_dominant_consumers, contract_setup, contract_teardown },
     { "agg_contract/cancelled_group", test_cancelled_group, contract_setup, contract_teardown },
 #if defined(__linux__)
+    { "agg_contract/select_mapped_kept_counts", test_select_mapped_kept_counts, contract_setup, contract_teardown },
     { "agg_contract/select_read_ahead_mapped", test_select_read_ahead_mapped, contract_setup, contract_teardown },
     { "agg_contract/select_read_ahead_sparse_filter", test_select_read_ahead_sparse_filter, contract_setup, contract_teardown },
     { "agg_contract/agg_topk_ask_ahead", test_agg_topk_ask_ahead, contract_setup, contract_teardown },

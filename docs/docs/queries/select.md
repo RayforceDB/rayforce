@@ -487,12 +487,17 @@ without a `where:`, still the `length` error. Written in the query, beside
 a column or under a `where:` it is now the one value too, `[0 0]` beside
 `a: i`, `[0]` under `(> i 1)` and `[0]` beside the kept `a` `[3]`, where
 each was an error before; written in a helper, named, a lambda written in
-place or one of no parameter, it still raises there, the ragged error
-beside a column, with or without a `where:`, and the `length` error
-standing alone under a `where:`. An arm not taken
+place or one of no parameter, it still raises beside a column without a
+`where:`, the ragged error, while under a keyless `where:` it is read over
+the kept rows as the `if` written in the query is, `[0]` standing alone and
+beside the kept `a` `[3]`
+([#3154](https://github.com/RayforceDB/rayforce/issues/3154)). An arm not taken
 that reads a column, such as `i` or `(+ i 1)`, still gives one value per
 row, and a taken vector is the answer as before
-([#3163](https://github.com/RayforceDB/rayforce/issues/3163)). Inside a nested select, a column of its own table, and
+([#3163](https://github.com/RayforceDB/rayforce/issues/3163)). Under a
+keyless `where:`, an `if` whose conditions are one value and whose arms read
+no row is read over the kept rows: its arm taken is whole
+([An `if` whose arms read no row](#an-if-whose-arms-read-no-row)). Inside a nested select, a column of its own table, and
 within its outputs its own outputs, are its own, even when the outer table
 has a column of that name (its table given by name, as a parameter or a
 `let`, or as an expression of builtins): in `(count (at (select {from: u by: k x: (sum v)}) 'x))` over a table
@@ -1345,6 +1350,9 @@ directly to avoid both limits.
 
 For example, with `f` defined as `(fn [v] (let m (max v)) (> m 3))` and
 `x` equal to `[1 4]`, `(if (f x) x 0)` returns `[1 4]` and `m` stays local.
+Under a keyless `where:`, an arm that reads no row, such as `[7 8 9 6]`, is
+taken whole, as for the `if` written in the query
+([An `if` whose arms read no row](#an-if-whose-arms-read-no-row)).
 The choice alone does not determine the height of a select. As a lone
 output, `(if (f x) 1 0)` still gives one value per row, `[1 1]`, while
 `(if (> (max x) 3) 1 0)` gives `[1]`. To test each row and keep per-row
@@ -2724,8 +2732,12 @@ an `if` over a vector literal beside such an aggregate is computed from the
 aggregate's value: a vector as long as the table is read as its rows and
 one of another length is the ragged `domain` error. Under a `where:`
 keeping two of three rows, `(+ [1 2 3] (count t))` is `[5 6]`, the kept
-rows `[2 3]` plus `3`, and `(if (> (count t) 1) [1 2 3] [4 5 6])` is `[2
-3]`; `(+ [1 2] (count t))` is the ragged error. A vector arm such an `if`
+rows `[2 3]` plus `3`; `(+ [1 2] (count t))` is the ragged error. An `if`
+whose arms read no row, `(if (> (count t) 1) [1 2 3] [4 5 6])`, is its arm
+taken, whole, as over the kept rows selected first: the ragged error beside
+`a` there, and `[1 2]` for the arms `[1 2]` and `[4 5]`
+([An `if` whose arms read no row](#an-if-whose-arms-read-no-row)); before,
+it was `[2 3]`, the kept rows of the arm. A vector arm such an `if`
 does not take, built only from literals, globals and elementwise builtins
 over them, plays no part: over three rows `(if (> (count t) 5) [1 2] 0)`
 beside `a` is `[0 0 0]`, the `0` on every row, as with an atom in place of
@@ -3364,6 +3376,170 @@ keeps all its rows: `[1 2 3]` plus `3` is `[4 5 6]`, and `[1 2]` plus `3`
 is `[4 5]`. Beside `a`, `[1 2 3]`, as long as the table, is read as its
 kept rows `[2 3]`, plus `3`, and `[1 2]`, of another length, is the ragged
 `domain` error.
+
+#### An `if` whose arms read no row
+
+Under a keyless `where:`, an output that is itself an `if` reads one of two
+sets of rows. It reads **the kept rows** only when every item of this list
+holds; the output is then what the select from those rows filtered first
+gives. When a condition aggregates a column or a computed value such as
+`(til 5)`, the arm taken is the output
+whole, at any length, as the direct call on the kept rows gives it, and
+over no kept rows it is the direct call on no rows. When no part of the `if` contains
+an aggregate, a literal vector arm or a name holding one is whole too, while a
+computed vector arm, such as `(til 3)` or `(take V3 3)` taken by
+`(if true (til 3) 0)`, is that vector for each kept row, as over the kept
+rows selected first:
+
+1. **The output** is the `if` written in the query, or a call of a helper
+   whose body's last statement is such an `if` (the helper is inlined). It
+   is not an `if` inside another expression, such as
+   `(+ (if (== (sum i) 4) V3 0) 1)`, nor one inside `do`.
+2. **Each condition** is one value by its text: an atom, a name holding an
+   atom, an aggregate such as `sum`, `count` or `max` (of columns or of
+   other values), and elementwise or row-wise builtins such as `==`, `+`
+   or `not`, `if`, `and`, `or`, `in`, `not-in` and `within` of those. A
+   vector in it is the set of `in` or `not-in` or the range of `within`, or
+   is under an aggregate. A condition that may give several values, such as
+   `(> (til 3) 0)`, reads the rows before the `where:`, its values aligned
+   with them: with the arm `[10 20]` it is the `length` error, with
+   `[10 20 30]` the cells of the original rows. So `(== (sum i) 4)`,
+   `(if (> (sum i) 3) true false)`, `(== (sum (if (> i 1) i 0)) 3)`,
+   `(> (sum (in i [1 3 5])) 0)` and `(> (sum W3) 3)` are such conditions.
+   So is the one test of an `if` with one or two arms that is a direct
+   call of a helper the select runs once as an aggregate comparison,
+   though the helper binds a local or has an effect
+   ([aggregate helper conditions](#aggregate-helper-conditions)), when
+   neither arm calls a helper, has an effect or is an `if`: with `f`
+   `(fn [v] (let m (max v)) (> m 3))` over `x` `[1 2 3 4]`,
+   `(if (f x) [7 8 9 6] 0)` under `where: (!= x 2)` is `[7 8 9 6]`, the
+   helper's effect running once. The kept rows then hold the columns the
+   output and the helper's body name.
+   A helper whose body calls another helper, a local, or a builtin such as
+   `eval` keeps every column of the kept rows instead, as selecting from
+   the rows filtered first does: `(fn [v] (f v))` gives the same
+   `[7 8 9 6]` at that cost.
+   A call's head is the builtin even when the table has a column of that
+   name, as the select runs it: over a table with a `sum` or a `count`
+   column, `(sum i)` and `(count i)` are still the aggregates, and `(h i)`
+   below still gives `[10 20 30]`.
+   Under an aggregate a free vector as long as the table, such as `W3`
+   here, is read as a column of it, as in
+   [aggregate sources](#aggregate-sources)
+   ([#2088](https://github.com/RayforceDB/rayforce/issues/2088)): only that
+   aggregate reads the kept rows of the vector, so it can choose another
+   arm than the direct call, which reads all of it. The arm it chooses is
+   still whole. This holds in a helper's `if` too, when the `where:` has no
+   effect: `(g i)`, with `g` `(fn [x] (if (== (sum (+ W3 x)) 8) (msum 2 V3) 0))`,
+   is `[10 30 50]`, as the `if` written in the query.
+3. **Each arm** reads no row: a literal, a name holding a value, an
+   aggregate of columns, a builtin of those, or an `if` of the same kind,
+   whose arm taken is read so in turn. A running or windowed call such as
+   `sums`, `deltas`, `fills`, `msum` or `mavg` is such a builtin when its
+   argument reads a column only under an aggregate: `(sums V3)`,
+   `(msum 2 V3)` and `(sums (* V3 (count i)))` run over the whole vector,
+   the count reading the kept rows; `(sums i)` and `(sums (* V3 i))` read
+   rows. An aggregate in an arm of a free vector as long as the table reads
+   its kept rows, as in a condition: with `V2` `[10 20]`,
+   `(+ V2 (sum W3))` is `[14 24]`, where the select from the rows filtered
+   first, which has no `W3` column, reads all of `W3` and gives `[16 26]`.
+4. **Each other output** is a column, an atom, a name holding an atom, an
+   aggregate, an elementwise builtin of those (an `if` per row included),
+   another builtin of a column whose other arguments are each one value,
+   such as `(as 'STR k)` or `(reverse i)`, or a helper that inlines to one
+   of these. A computed vector beside the rows, such as `(til 2)` or
+   `(+ i (til 3))`, is read against the rows before the `where:`, in either
+   order, and the `if` reads those rows too: `(+ i (til 3))` stays `[1 5]`,
+   the kept rows of `[1 3 5]`.
+5. **No name** the `if` reads is another output's name, and the select has no
+   `by:`, `take:`, `asc:`, `desc:` or `nearest:`; an `update` is not one.
+6. **At most nine `if`s** are nested, each in an arm of the one above it; a
+   tenth makes the whole output read the rows before the `where:`. Nor may
+   the output nest more than 16 calls deep, the `if` counted: an arm of 15
+   nested `neg` calls around `V3` is read over the kept rows, one of 16
+   reads the rows before the `where:` and gives `[10 30]`.
+
+A bare vector literal, an `if` with an arm that reads a column, such as
+`(if (> (count i) 99) i [1 2])`, and an `if` whose condition reads each row,
+such as `(if (> i 1) [10 20 30] 0)`, read **the rows before the `where:`**:
+a vector as long as the table is the column the `where:` filters. One of
+another length is no column: a bare `[1 2]` is an error (`length`, or
+`domain` beside a column), and so is the arm `[1 2]` when the kept rows take
+it, while one no row takes plays no part, as in `(if (> i 9) [1 2] 0)`; `[7]`,
+of one value, is that value for each row.
+
+Any other `if` outside the list is not promised the kept-rows reading, and
+may read the rows before the `where:`, its arm then filtered or an error,
+or be read whole by another rule. Such are an `if` whose condition is
+`(fold + 0 i)`, `(at i 0)`, `(last (sums i))`, `(> (til 3) 0)` or uses
+`map`, `do`, `let` or a nested select written in the condition, or a call
+of a helper that tests each row; one with an arm of more than 256 plan nodes
+([#3163](https://github.com/RayforceDB/rayforce/issues/3163)); one that names another output, as
+`{a: (sum i) r: (if (== a 4) V3 0)}`; one inside `do` or another expression;
+and one beside `(sums i)`, `[1 2 3]`, `(at V3 0)`, `(til 2)`,
+`(+ i (til 3))`, `(map h1 i)`, `(fold + 0 i)` or `(let z i)`. For those, select from the rows filtered
+first.
+
+```lisp
+(set T (table [i] (list [1 2 3])))
+(set V3 [10 20 30])
+(set W3 [1 2 3])
+(set h (fn [x] (if (== (sum x) 4) [10 20 30] 0)))
+(set g (fn [x] (if (== (sum x) 4) V3 0)))
+(h [1 3])                                                          ; [10 20 30]
+(at (select {r: (h i) from: T where: (!= i 2)}) 'r)                ; [10 20 30]
+(at (select {r: (g i) from: T where: (!= i 2)}) 'r)                ; [10 20 30]
+(at (select {r: (if (== (sum i) 4) [10 20 30] 0) from: T where: (!= i 2)}) 'r) ; [10 20 30]
+(at (select {r: (if (== (sum i) 4) [10 20] 0) from: T where: (!= i 2)}) 'r)    ; [10 20]
+(at (select {r: (if (in (sum i) [4 5]) [10 20] 0) from: T where: (!= i 2)}) 'r) ; [10 20]
+(at (select {r: (h i) from: T where: (> i 9)}) 'r)                 ; [0], (h []) is 0
+(at (select {r: (if (== (sum i) 4) (sums (* V3 (count i))) 0) from: T where: (!= i 2)}) 'r) ; [20 60 120]
+(at (select {r: (if (== (sum i) 4) (msum 2 V3) 0) from: T where: (!= i 2)}) 'r) ; [10 30 50]
+(at (select {r: (if (== (sum W3) 4) V3 0) from: T where: (!= i 2)}) 'r)       ; [10 20 30], W3's kept rows sum to 4
+(at (select {r: [10 20 30] from: T where: (!= i 2)}) 'r)           ; [10 30], a bare literal
+(at (select {r: (if (> i 1) [10 20 30] 0) from: T where: (!= i 2)}) 'r)        ; [0 30], per row
+(select {r: (if (> (count i) 99) i [1 2]) from: T where: (> i 1)}) ; error: length, a column arm
+```
+
+When the kept rows take an arm of one value and a condition reads a column,
+the output is that value, as the helper gives it:
+`(if (== (sum i) 99) [10 20 30] 0)` above is `[0]`, and
+`(if (> (sum i) 100) 0 (if (== (sum i) 99) BIG 7))` is `[7]`. A
+column-free aggregate has the same shape: `(if (< (sum (til 10)) 0)
+(til 3))` gives `[0]` even when no rows are kept. Without an aggregate,
+a scalar is given for each kept row: `(if false (til 3) 42)` is `[42 42]`.
+
+For the outputs above with **at least one potentially vector-valued arm**,
+the conditions are asked once over the kept rows. A skipped call such as
+`(msum 2 (til n))` is not built, even on empty input. This guarantee does
+not cover scalar-only arms: `(if false (sum (til n)))` may still build
+`(til n)`. Outside the list above the previous execution rules also apply
+([#3161](https://github.com/RayforceDB/rayforce/issues/3161)).
+
+A helper is read after the `where:` has run: a global the `where:` sets is
+read as it left it, as the `if` written in the query and the direct call
+read it, and the `where:` runs once. So does the `from:`: an expression
+there, a call with an effect or a nested select, is evaluated once.
+
+Beside an output of the kept rows (item 4), such as the column `i` or a
+helper of it, `(h1 i)`, in either order, the arm taken stands beside them
+when it is as long as they are, and is otherwise an error (`domain`, ragged
+columns, or `length`), as in the select from those rows.
+
+Until 2026-12 such an `if` read the rows before the `where:`: the
+examples above gave `[10 30]` for the helpers and the written `if`, the arm
+`[10 20]` raised `length`, beside the column `i` an arm as long as the
+table gave its kept rows, and an arm of one value taken gave it once for
+each kept row. An arm of text beside a vector arm, as in
+`(if (> (max x) 3) [7 8 9 6] 'z)` or with `"z"`, raised `type` (`if:
+branches mix I64 and SYM`); it now gives the arm taken, `[7 8 9 6]` or
+`[z]`, as the direct call on the kept rows does. A quoted column name, `'x`,
+reads that column, so such an `if` keeps the rows before the `where:`. To
+keep that reading, make the vector a column and name it
+in the arm, which then reads a row:
+`(at (select {r: (if (== (sum i) 4) V 0) from: (update {V: [10 20 30] from: T}) where: (!= i 2)}) 'r)`
+is `[10 30]`, and with `'z` for `0` it is the same
+([#3154](https://github.com/RayforceDB/rayforce/issues/3154)).
 
 ### Queries over no rows
 

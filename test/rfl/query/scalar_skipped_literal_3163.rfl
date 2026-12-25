@@ -95,13 +95,14 @@
 (value (select {a: i r: (if (== (sum i) 99) (+ (sum [1 2]) [1 2 3]) 0) from: K})) -- (list [1 3] [0 0])
 (at (select {r: (if (== (sum i) 99) (+ (sum [1 2]) [1 2 3]) 0) from: K where: (> i 1)}) 'r) -- [0]
 (value (select {a: i r: (if (== (sum i) 99) (+ (sum [1 2]) [1 2 3]) 0) from: K where: (> i 1)})) -- (list [3] [0])
-;; in a helper it keeps [0 0 0] alone and raises beside a column and under
-;; where:, as before
+;; in a helper it keeps [0 0 0] alone and raises beside a column, as
+;; before; under where: it is read over the kept rows, as written in the
+;; query (#3154)
 (set hr (fn [x] (if (== (sum x) 99) (+ (sum [1 2]) [1 2 3]) 0)))
 (at (select {r: (hr i) from: K}) 'r) -- [0 0 0]
 (select {a: i r: (hr i) from: K}) !- domain
-(select {r: (hr i) from: K where: (> i 1)}) !- length
-(select {a: i r: (hr i) from: K where: (> i 1)}) !- domain
+(at (select {r: (hr i) from: K where: (> i 1)}) 'r) -- [0]
+(value (select {a: i r: (hr i) from: K where: (> i 1)})) -- (list [3] [0])
 (select {a: i r: ((fn [x] (if (== (sum x) 99) (+ (sum [1 2]) [1 2 3]) 0)) i) from: K}) !- domain
 ;; an arm of more than 256 plan nodes is not read through either: 127
 ;; nested (+ 1 ...) calls around the literal (255 nodes) are, 128 (257) not

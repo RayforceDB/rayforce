@@ -212,20 +212,73 @@ m -- 99
 (at (select {r: (if (> (max x) 3) (reverse x) (if (> x 2) x 0)) from: t}) 'r) -- [4 3 2 1]
 (at (select {y: x r: (if (lt2 x) [7] (if (rec x) x 0)) from: t}) 'r) -- [7 7 7 7]
 
-;; Under where: a literal as long as the table gives the kept cells.
-(at (select {r: (if (> (max x) 3) [7 8 9 6] 0) from: t where: (!= x 2)}) 'r) -- [7 9 6]
-(at (select {r: (if (lt2 x) [7 8 9 6] 0) from: t where: (!= x 2)}) 'r) -- [7 9 6]
-(at (select {r: (if (> (max x) 3) [7 8 9 6] 1.0) from: t where: (!= x 2)}) 'r) -- [7 9 6]
-(at (select {r: (if (lt2 x) [7 8 9 6] 1.0) from: t where: (!= x 2)}) 'r) -- [7 9 6]
+;; Under where: an arm that reads no row is taken whole, as the direct call
+;; on the kept rows gives it, inline or through a helper (#3154).
+(at (select {r: (if (> (max x) 3) [7 8 9 6] 0) from: t where: (!= x 2)}) 'r) -- [7 8 9 6]
+(at (select {r: (if (lt2 x) [7 8 9 6] 0) from: t where: (!= x 2)}) 'r) -- [7 8 9 6]
+(at (select {r: (if (> (max x) 3) [7 8 9 6] 1.0) from: t where: (!= x 2)}) 'r) -- [7 8 9 6]
+(at (select {r: (if (lt2 x) [7 8 9 6] 1.0) from: t where: (!= x 2)}) 'r) -- [7 8 9 6]
 (do (set n 0) (list (at (select {y: x r: (if (fe x) [7 8 9 6] 0) from: t where: (== x 4)}) 'r) n)) -- (list [0] 10)
 (at (select {y: x r: (if (lt2 x) x [7 8 9 6]) from: t where: (== x 1)}) 'r) -- [7]
+;; The helper's test runs once over the kept rows, its effect too, and the
+;; arm taken is the direct call's, the select from the rows filtered first
+;; and the inline if's, at any length and over no rows (#3154).
+(at (select {r: (if (lt2 x) [7 8 9 6] 0) from: (select {from: t where: (!= x 2)})}) 'r) -- [7 8 9 6]
+(if (lt2 [1 3 4]) [7 8 9 6] 0) -- [7 8 9 6]
+(at (select {r: ((fn [v] (if (lt2 v) [7 8 9 6] 0)) x) from: t where: (!= x 2)}) 'r) -- [7 8 9 6]
+(at (select {r: (if (lt2 x) [7 8] 0) from: t where: (!= x 2)}) 'r) -- [7 8]
+(at (select {r: (if (lt2 x) [7 8 9] (sum x)) from: t where: (!= x 2)}) 'r) -- [7 8 9]
+(at (select {r: (if (lt2 x) [7 8 9 6]) from: t where: (!= x 2)}) 'r) -- [7 8 9 6]
+(at (select {r: (if (lt2 x) 0 [7 8 9]) from: t where: (!= x 2)}) 'r) -- [0]
+(at (select {r: (if (> (max x) 3) 0 [7 8 9]) from: t where: (!= x 2)}) 'r) -- [0]
+(at (select {r: (if (lt2 x) [7 8 9 6] 0) from: t where: (> x 9)}) 'r) -- [0]
+(at (select {r: (if (> (max x) 3) [7 8 9 6] 0) from: t where: (> x 9)}) 'r) -- [0]
+(do (set n 0) (list (at (select {r: (if (fe x) [7 8 9 6] 0) from: t where: (!= x 2)}) 'r) n)) -- (list [7 8 9 6] 10)
+(do (set n 0) (list (at (select {r: (if (fe x) [7 8 9 6] 0) from: (select {from: t where: (!= x 2)})}) 'r) n)) -- (list [7 8 9 6] 10)
+(do (set n 0) (list (at (select {r: ((fn [v] (if (fe v) [7 8 9 6] 0)) x) from: t where: (!= x 2)}) 'r) n)) -- (list [7 8 9 6] 10)
+(do (set n 0) (list (at (select {r: (if (fe x) [7 8 9 6] 0) from: t where: (> x 9)}) 'r) n)) -- (list [0] 10)
+(do (set n 0) (list (at (select {r: (if (fe x) [7 8 9 6] 0) from: t where: (do (set n (+ n 1)) (!= x 2))}) 'r) n)) -- (list [7 8 9 6] 11)
+;; a test of each row through a helper with a local still reads the rows
+;; before the where:, its cells kept
+(set rq2 (fn [v] (let m v) (> m 2)))
+(at (select {r: (if (rq2 x) [7 8 9 6] 0) from: t where: (!= x 2)}) 'r) -- [0 9 6]
+(at (update {r: (if (lt2 x) [7 8 9 6] 0) from: t where: (!= x 2)}) 'r) -- [7 0Nl 9 6]
+;; its arm not taken is never built, over kept rows and over none
+(set N 16)
+(set _a (.mem.ts (select {r: (if (lt2 x) [7 8 9 6] (msum 2 (til N))) from: t where: (!= x 2)})))
+(set _a0 (.mem.ts (select {r: (if (lt2 x) (msum 2 (til N)) [7 8 9 6]) from: t where: (> x 9)})))
+(set N 100000)
+(set _b (.mem.ts (select {r: (if (lt2 x) [7 8 9 6] (msum 2 (til N))) from: t where: (!= x 2)})))
+(set _b0 (.mem.ts (select {r: (if (lt2 x) (msum 2 (til N)) [7 8 9 6]) from: t where: (> x 9)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(- (at _b0 'allocated-bytes) (at _a0 'allocated-bytes)) -- 0
+(at (select {r: (if (lt2 x) (msum 2 (til N)) [7 8 9 6]) from: t where: (> x 9)}) 'r) -- [7 8 9 6]
+;; the kept rows hold the columns the helper's body and the output name,
+;; as for the inline if: a wide source costs what a narrow one does
+(set W1 (table [x] (list (til 100000))))
+(set W7 (table [x a b c d e g] (list (til 100000) (til 100000) (til 100000) (til 100000) (til 100000) (til 100000) (til 100000))))
+(set _a (.mem.ts (select {r: (if (lt2 x) [7 8 9 6] 0) from: W1 where: (!= x 2)})))
+(set _b (.mem.ts (select {r: (if (lt2 x) [7 8 9 6] 0) from: W7 where: (!= x 2)})))
+(< (abs (- (at _b 'allocated-bytes) (at _a 'allocated-bytes))) 65536) -- true
+(set _a (.mem.ts (select {r: (if ((fn [v] (do (set n (+ n 10)) (> (count v) 1))) x) [7 8 9 6] 0) from: W1 where: (!= x 2)})))
+(set _b (.mem.ts (select {r: (if ((fn [v] (do (set n (+ n 10)) (> (count v) 1))) x) [7 8 9 6] 0) from: W7 where: (!= x 2)})))
+(< (abs (- (at _b 'allocated-bytes) (at _a 'allocated-bytes))) 65536) -- true
+;; a column the body names, not passed, is read over the kept rows; a
+;; helper the body calls is followed by no walk, and every column kept
+(set fa (fn [v] (let m (+ (max v) (max a))) (> m 10)))
+(at (select {r: (if (fa x) [7 8 9 6] 0) from: (table [x a b] (list [1 2 3] [1 2 9] [0 0 0])) where: (!= x 3)}) 'r) -- [0]
+(at (select {r: (if (fa x) [7 8 9 6] 0) from: (table [x a b] (list [1 2 3] [1 2 9] [0 0 0])) where: (!= x 1)}) 'r) -- [7 8 9 6]
+(set fl (fn [v] (lt2 v)))
+(at (select {r: (if (fl x) [7 8 9 6] 0) from: t where: (!= x 2)}) 'r) -- [7 8 9 6]
 
 ;; Over no rows an effect in an arm leaves the column its type.
 (do (set n 0) (list (type (at (select {r: (if (lt2 x) (if (rec x) x 0) f) from: u where: (> x 9)}) 'r)) n)) -- (list 'F64 0)
 (do (set n 0) (list (type (at (select {r: (if (fe x) 0 (do (set n (+ n 1)) f)) from: u where: (> x 9)}) 'r)) n)) -- (list 'F64 11)
 
-;; Text beside a literal vector of numbers is refused as written inline.
-(try (select {r: (if (lt2 x) [7 8 9 6] 'z) from: t where: (!= x 2)}) (fn [e] 'refused)) -- 'refused
+;; Text beside a literal vector of numbers is the arm taken, as written
+;; inline and as the select from the rows filtered first (#3154).
+(at (select {r: (if (lt2 x) [7 8 9 6] 'z) from: t where: (!= x 2)}) 'r) -- [7 8 9 6]
+(at (select {r: (if (> (max x) 3) [7 8 9 6] 'z) from: t where: (!= x 2)}) 'r) -- [7 8 9 6]
 
 ;; A scalar local of the function running the query is one value, passed
 ;; to a named helper or read by a lambda written in place. It hides a
