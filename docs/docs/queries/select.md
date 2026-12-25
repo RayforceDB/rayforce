@@ -2715,6 +2715,12 @@ group's row count: `(count (eval "abcd"))` over four rows in groups of two,
 one and one was `[2 1 1]`
 ([#3171](https://github.com/RayforceDB/rayforce/issues/3171)).
 
+Under `by:`, `med` evaluates its source once even when `eval` gives a list
+or a vector shorter than the rows. For groups covering rows 0–1, 2 and 3,
+`(med (eval [1 2]))` gives `[1.5 0Nf 0Nf]`. Rows past the end read as null.
+Previously, effects in these sources ran twice
+([#3190](https://github.com/RayforceDB/rayforce/issues/3190)).
+
 `sum` of a symbol atom that reads no row is that symbol, as the direct
 call gives it: a quoted symbol that names no column (`(sum 'I64)`), a name
 bound to a symbol, or a call of builtins without an effect that gives one
