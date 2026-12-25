@@ -2892,6 +2892,24 @@ symbol that names a column still sums the column, and a symbol column, a
 symbol vector, or a symbol an `if`, a lambda or a helper gives is still
 refused, as before.
 
+In an unsorted keyless `select` with no source column `b` and the builtin `first`
+available, `r: (sum 'b)` and `r: (sum (quote b))` give `[b]` after
+`b: (sum v)`, even when no rows qualify. Previously the query could raise
+`type`, or with `n: 7` the short quote could give the numeric sum. To sum
+the earlier output, use `(sum b)` and give any local binding a different
+name. To compare symbols, use `(== (quote b) (sum 'b))`
+([#3197](https://github.com/RayforceDB/rayforce/issues/3197)).
+
+This rule relies on `first` to return the single symbol. A column named
+`first` or a binding that shadows the builtin inside the query disables
+this rewrite. A parameter named `first` used only outside the `select`
+does not disable it.
+For example, with columns `v` and `first`, `{b: (sum v) r: (sum 'b) from: T}`
+still raises `type`. Renaming `first` to `spare` gives `r` the value `[b]`.
+Sorting by a source column missing from the outputs can bypass the rewrite.
+For example, adding `asc: v` and `n: 7` to the query on the renamed table
+repeats the numeric sum in `r` for each row, as before.
+
 Inside arithmetic, an `if` or its condition, what `eval` gives an aggregate
 shows only when it runs, so its value decides. In `count`, an atom the argument
 gives when an `eval` ran while it was evaluated (in an `if`'s condition too)
