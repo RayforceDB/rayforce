@@ -1910,6 +1910,32 @@ static test_result_t test_compile_nested_helper_mixed_vector_linear(void) {
 #endif
 }
 
+/* Dependency inspection must follow helpers even in skipped branches, but
+ * not expand their shared bodies once per path (#3175). */
+static test_result_t test_compile_eval_helper_walk(void) {
+#ifdef DEBUG
+    EVAL_OK("(set hwT (table [v w] (list [1 2 3 4] [1 1 2 3])))");
+    EVAL_OK("(set hw0 (fn [] 1))");
+    EVAL_OK("(set hwE (quote (hw4)))");
+    for (int refs = 4; refs <= 16; refs *= 2) {
+        for (int i = 1; i <= 4; i++) {
+            char def[256];
+            int n = snprintf(def, sizeof def, "(set hw%d (fn [] (if true 7 (list", i);
+            for (int j = 0; j < refs; j++) n += snprintf(def + n, sizeof def - (size_t)n, " (hw%d)", i - 1);
+            snprintf(def + n, sizeof def - (size_t)n, "))))");
+            EVAL_OK(def);
+        }
+        ray_rw_helper_visits_for_test = 0;
+        EVAL_I64("(sum (at (select {r: (+ 1 (count (eval hwE))) from: hwT by: w}) 'r))", 7);
+        uint64_t visits = ray_rw_helper_visits_for_test;
+        TEST_ASSERT_FMT(visits == 5, "%llu helper visits at %d references", (unsigned long long)visits, refs);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG helper visit counter");
+#endif
+}
+
 /* ════════════════════════════════════════════════════════════════════
  * 29a''''. update by: over (+ v N) where a group's rows match N's three
  *     values (#2729): the update asks whether an if's condition reads a
@@ -2824,6 +2850,7 @@ const test_entry_t compile_entries[] = {
     { "compile/nested_helper_group_eval_linear", test_compile_nested_helper_group_eval_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_where_walk_linear", test_compile_nested_helper_where_walk_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_mixed_vector_linear", test_compile_nested_helper_mixed_vector_linear, compile_setup, compile_teardown },
+    { "compile/eval_helper_walk", test_compile_eval_helper_walk, compile_setup, compile_teardown },
     { "compile/nested_helper_cond_walk_noted", test_compile_nested_helper_cond_walk_noted, compile_setup, compile_teardown },
     { "compile/nested_helper_cond_walk_arm_fx", test_compile_nested_helper_cond_walk_arm_fx, compile_setup, compile_teardown },
     { "compile/nested_helper_cond_walk_oom", test_compile_nested_helper_cond_walk_oom, compile_setup, compile_teardown },

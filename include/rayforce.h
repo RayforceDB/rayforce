@@ -60,8 +60,8 @@ extern "C" {
  *     (ray_vec_get, ray_list_get, ray_table_col, ray_table_get_col,
  *     ray_table_schema, ray_dict_keys, ray_dict_vals, ray_dict_get) answer
  *     NULL.  Functions marked otherwise (ray_table_validate_rectangular,
- *     ray_fmt, the IPC sends) treat it as their comment says.  In every case
- *     the caller still frees its own error once.
+ *     ray_fmt, ray_ser, the IPC sends) treat it as their comment says.  In
+ *     every case the caller still frees its own error once.
  *   - A const char* result points into the value it was read from (valid
  *     while that lives and is unchanged), or into static or thread-local
  *     storage, as each comment says.  It is never freed, and it is not
@@ -1197,7 +1197,7 @@ typedef struct ray_runtime_s ray_runtime_t;
  * ray_poll_destroy, ray_ipc_close and ray_runtime_destroy with a poll still
  * attached (close hooks); ray_ipc_connect and a sync send, which evaluate
  * what the server sends meanwhile, and the close hook if the connection
- * ends; and any send of a lazy value, which is evaluated first.  The
+ * ends; and sending or serializing a lazy value, which evaluates it.  The
  * engine's own worker threads are its affair.  Another thread may stop an
  * evaluation with ray_request_interrupt. */
 ray_runtime_t* ray_runtime_create(int argc, char** argv);
@@ -1437,6 +1437,15 @@ ray_t* ray_delete(ray_t** args, int64_t n);
  *         an error for a value it cannot write that way.
  * Other values are not defined. */
 ray_t* ray_fmt(ray_t* obj, int mode);
+
+/* Serialize borrowed obj (including NULL or an error) as a complete ser
+ * frame.  A lazy input is materialized once per call, reusing any cached
+ * result or failure.  The caller keeps its input on every path.
+ * Release the owned RAY_U8 vector with ray_release.  On failure inspect
+ * the owned error with ray_err_code and ray_err_msg (its message survives
+ * ray_error_clear and later errors), then free it with ray_error_free.
+ * Frame compatibility across revisions is not guaranteed. */
+ray_t* ray_ser(ray_t* obj);
 
 /* ===== IPC Client API =====
  *

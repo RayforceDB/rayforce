@@ -1,0 +1,28 @@
+;; #3239: a named delete that matches nothing leaves the grouped eval
+;; current whether the table could have been compacted in place or not.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set n 0)
+(set E (quote (do (set n (+ n 1)) 'zz)))
+(set lg (table [a] (list (til 6))))
+(set hdel (fn [x] (delete {from: 'lg where: (== a 80)}) 0))
+(at (select {r: (+ (count (eval E)) (hdel v)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(set n 0)
+(set keep lg)
+(at (select {r: (+ (count (eval E)) (hdel v)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+
+;; Only the first group removes a row. Its write must invalidate the eval.
+(set n 0)
+(set lg (table [a] (list (til 6))))
+(set hdel (fn [x] (delete {from: 'lg where: (== a 0)}) 0))
+(at (select {r: (+ (count (eval E)) (hdel v)) from: t by: w}) 'r) -- [2 1 1]
+n -- 2
+(at lg 'a) -- [1 2 3 4 5]
+(set n 0)
+(set lg (table [a] (list (til 6))))
+(set keep lg)
+(at (select {r: (+ (count (eval E)) (hdel v)) from: t by: w}) 'r) -- [2 1 1]
+n -- 2
+(at lg 'a) -- [1 2 3 4 5]
+(at keep 'a) -- [0 1 2 3 4 5]

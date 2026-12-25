@@ -52,3 +52,28 @@
 (at (select {r: (hh v) z: (first (+ d 0)) from: u}) 'r) -- [10]
 (at (select {r: ((fn [x] (sum x)) (sum v)) z: (first (+ d 0)) from: u}) 'r) -- [10]
 (at (select {r: (sum (h v)) z: (first (+ d 0)) k: 7 from: u}) 'r) -- [10]
+
+;; fv_expr can inline either reduction before select reenters with private
+;; columns. Only the directly written pair spreads, even in the same query.
+(set tot (fn [x] (sum x)))
+(at (select {r: (sum (sum [2 3])) k: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (tot [2 3])) k: 7 from: t}) 'r) -- [5]
+(at (select {r: (tot (sum [2 3])) k: 7 from: t}) 'r) -- [5]
+(at (select {r: (hh [2 3]) k: 7 from: t}) 'r) -- [5]
+(at (select {r: (sum (tot B)) k: 7 from: t}) 'r) -- [24]
+(at (select {r: (sum (tot v)) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (tot [1 2 3 4])) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (tot [1 2 3 4])) k: 7 where: (> v 2) from: t}) 'r) -- [7]
+(at (select {r: (sum (tot [2 3])) w: (take v 2) from: t}) 'r) -- [5 5]
+(select {a: (sum (sum [1 2 3 4])) b: (sum (tot [1 2 3 4])) k: 7 from: t}) -- (table [a b k] (list [40] [10] [7]))
+(select {a: (sum (sum [2 3])) b: (hh [2 3]) z: (first (+ d 0)) k: 7 from: u}) -- (table [a b z k] (list [20] [5] [2024.01.01] [7]))
+
+;; The same outputs inside a lambda.
+((fn [] (at (select {r: (sum (sum [2 3])) k: 7 from: t}) 'r))) -- [20]
+((fn [] (at (select {r: (sum (tot [2 3])) k: 7 from: t}) 'r))) -- [5]
+((fn [] (at (select {r: (tot (sum [2 3])) k: 7 from: t}) 'r))) -- [5]
+((fn [] (at (select {r: (hh [2 3]) k: 7 from: t}) 'r))) -- [5]
+((fn [] (at (select {r: (sum (tot B)) k: 7 from: t}) 'r))) -- [24]
+((fn [] (at (select {r: (sum (tot v)) k: 7 from: t}) 'r))) -- [10]
+((fn [] (at (select {r: (sum (tot [1 2 3 4])) k: 7 where: (> v 2) from: t}) 'r))) -- [7]
+((fn [] (at (select {r: (sum (tot [2 3])) w: (take v 2) from: t}) 'r))) -- [5 5]

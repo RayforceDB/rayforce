@@ -1,0 +1,56 @@
+;; .graph.dijkstra checks the weights of the edges the graph keeps (#3155).
+;; .graph.build drops a row whose source is outside the graph (negative or
+;; null), so the kept edges read weight rows past the first n_edges: a
+;; negative on a dropped row is ignored, one on a kept edge, reached or not,
+;; is a domain error naming its row of the table.
+
+(set M (fn [f] (try (do (f) "no error") (fn [e] (at e 'msg)))))
+(set C (fn [f] (try (do (f) "no error") (fn [e] (at e 'code)))))
+
+;; ====================================================================
+;; A dropped row with a negative weight is ignored
+;; ====================================================================
+(set G1 (.graph.build (table [src dst w] (list [0 -1 1] [1 2 2] [1.0 -5.0 1.0])) 'src 'dst 'w))
+(at (.graph.info G1) 'n_edges)                     -- 2
+(at (.graph.dijkstra G1 0) '_node)                 -- [0 1 2]
+(at (.graph.dijkstra G1 0) '_dist)                 -- [0.0 1.0 2.0]
+(at (.graph.dijkstra G1 0 2) '_dist)               -- [0.0 1.0 2.0]
+;; a null source drops the row the same way
+(set G2 (.graph.build (table [src dst w] (list [0 0Nl 1] [1 2 2] [1.0 -5.0 1.0])) 'src 'dst 'w))
+(at (.graph.info G2) 'n_edges)                     -- 2
+(at (.graph.dijkstra G2 0) '_node)                 -- [0 1 2]
+(at (.graph.dijkstra G2 0) '_dist)                 -- [0.0 1.0 2.0]
+
+;; ====================================================================
+;; A negative on a kept edge after a dropped row is an error, not a
+;; negative distance
+;; ====================================================================
+(set G3 (.graph.build (table [src dst w] (list [0 -1 1] [1 2 2] [1.0 1.0 -5.0])) 'src 'dst 'w))
+(.graph.dijkstra G3 0)                             !- domain
+(M (fn [] (.graph.dijkstra G3 0)))                 -- "graph.dijkstra: edge weights must be non-negative, got -5 at edge 2"
+;; again: the graph does not remember a failed check
+(C (fn [] (.graph.dijkstra G3 0 1)))               -- 'domain
+(set G4 (.graph.build (table [src dst w] (list [0 0Nl 1] [1 2 2] [1.0 1.0 -5.0])) 'src 'dst 'w))
+(M (fn [] (.graph.dijkstra G4 0)))                 -- "graph.dijkstra: edge weights must be non-negative, got -5 at edge 2"
+
+;; an edge no search from the source reaches is checked too
+(set G5 (.graph.build (table [src dst w] (list [0 -1 3] [1 2 4] [1.0 1.0 -5.0])) 'src 'dst 'w))
+(M (fn [] (.graph.dijkstra G5 0)))                 -- "graph.dijkstra: edge weights must be non-negative, got -5 at edge 2"
+(set G6 (.graph.build (table [src dst w] (list [3 0Nl 0] [4 2 1] [-5.0 -1.0 1.0])) 'src 'dst 'w))
+(M (fn [] (.graph.dijkstra G6 0)))                 -- "graph.dijkstra: edge weights must be non-negative, got -5 at edge 0"
+
+;; ====================================================================
+;; No row dropped: the first negative row of the table, as before
+;; ====================================================================
+(set G7 (.graph.build (table [src dst w] (list [0 1 2] [1 2 3] [1.0 -2.0 -5.0])) 'src 'dst 'w))
+(M (fn [] (.graph.dijkstra G7 0)))                 -- "graph.dijkstra: edge weights must be non-negative, got -2 at edge 1"
+;; edges stored in another order than their rows: still the lowest row
+(set G8 (.graph.build (table [src dst w] (list [2 1 0] [3 2 1] [1.0 -2.0 -5.0])) 'src 'dst 'w))
+(M (fn [] (.graph.dijkstra G8 0)))                 -- "graph.dijkstra: edge weights must be non-negative, got -2 at edge 1"
+(set G9 (.graph.build (table [src dst w] (list [0 1 2] [1 2 3] [1.0 2.0 3.0])) 'src 'dst 'w))
+(at (.graph.dijkstra G9 0) '_dist)                 -- [0.0 1.0 3.0 6.0]
+(at (.graph.dijkstra G9 0) '_dist)                 -- [0.0 1.0 3.0 6.0]
+
+;; k-shortest and Dijkstra agree on the same graphs
+(at (.graph.k-shortest G1 0 2 1) '_dist)           -- [0.0 1.0 2.0]
+(.graph.k-shortest G3 0 2 1)                       !- domain

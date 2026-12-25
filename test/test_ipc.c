@@ -11059,6 +11059,2850 @@ static test_result_t test_ipc_qlog_refusals_name_fail(void) {
 }
 #endif
 
+#ifndef RAY_OS_WINDOWS
+/* ---- .ipc.send.cb (#3167) ----------------------------------------------
+ *
+ * The upstream here speaks nothing but the wire protocol: a raw socket on a
+ * thread of its own, which never touches the runtime.  It reads every frame
+ * in small pieces (1, 3, 7 or 4096 bytes at a time), answers the first
+ * `answer` SYNC frames in request order with the frames the test thread
+ * built (after `delay_ms`), each written a few bytes at a time, and holds
+ * every SYNC frame after those unanswered.  It starts reading once `hold`
+ * is clear, and reads until the client closes; with `pause_after` set it
+ * stops reading after that many replies (and says so in `paused`) until
+ * `hold_more` is clear.  `replied` counts the replies it has written
+ * whole.  `bytes` counts what it read
+ * past the handshake, `syncs` and `asyncs` the frames; `ahead` is the most
+ * bytes its socket held unread as it began a reply (the client writing a
+ * request before the reply to the one before it). */
+typedef struct {
+    ray_sock_t      lfd;
+    uint16_t        port;
+    int             answer;
+    int             delay_ms;
+    _Atomic int     hold;         /* set: nothing is read past the handshake yet */
+    int             pause_after;  /* > 0: no read after this many replies ... */
+    _Atomic int     hold_more;    /* ... while this is set */
+    _Atomic int     paused;
+    _Atomic int     replied;
+    uint8_t         out[2048];
+    size_t          off[17];      /* reply i is out[off[i] .. off[i+1]) */
+    int             n_out;
+    _Atomic int64_t bytes;
+    _Atomic int     syncs;
+    _Atomic int     asyncs;
+    _Atomic int     saw_eof;
+    _Atomic int     ahead;
+    ray_thread_t    tid;
+} cbpeer_t;
+
+static int cbpeer_add(cbpeer_t* p, ray_t* obj) {
+    int64_t n = ray_serde_size(obj);
+    size_t at = p->n_out ? p->off[p->n_out] : 0;
+    if (p->n_out >= 16 || n <= 0 || at + sizeof(ray_ipc_header_t) + (size_t)n > sizeof p->out) return -1;
+    ray_ipc_header_t hdr = {
+        .prefix = RAY_SERDE_PREFIX, .version = RAY_SERDE_WIRE_VERSION, .flags = 0,
+        .endian = RAY_SERDE_ENDIAN, .msgtype = RAY_IPC_MSG_RESP, .size = n,
+    };
+    memcpy(p->out + at, &hdr, sizeof hdr);
+    if (ray_ser_raw(p->out + at + sizeof hdr, obj) != n) return -1;
+    p->off[p->n_out] = at;
+    p->off[++p->n_out] = at + sizeof hdr + (size_t)n;
+    return 0;
+}
+
+/* recv exactly `len` bytes, in pieces of at most `piece`; -1 on EOF/error. */
+static int cbpeer_recv(cbpeer_t* p, ray_sock_t c, uint8_t* buf, size_t len, size_t piece) {
+    size_t got = 0;
+    while (got < len) {
+        size_t want = len - got < piece ? len - got : piece;
+        ssize_t n = recv((int)c, buf ? buf + got : (uint8_t[4096]){0}, want, 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            if (n == 0 || errno == ECONNRESET) atomic_store(&p->saw_eof, 1);
+            return -1;
+        }
+        got += (size_t)n;
+        atomic_fetch_add(&p->bytes, (int64_t)n);
+    }
+    return 0;
+}
+
+/* A send that does not raise SIGPIPE in this process when the client has
+ * closed (SO_NOSIGPIPE is set on the socket where MSG_NOSIGNAL is not). */
+static ssize_t cbpeer_send(ray_sock_t c, const uint8_t* b, size_t n) {
+#ifdef MSG_NOSIGNAL
+    return send((int)c, b, n, MSG_NOSIGNAL);
+#else
+    return send((int)c, b, n, 0);
+#endif
+}
+
+static void cbpeer_thread(void* arg) {
+    cbpeer_t* p = (cbpeer_t*)arg;
+    ray_sock_t c = test_peer_accept(p->lfd);
+    if (c == RAY_INVALID_SOCK) return;
+    ray_sock_set_blocking(c);
+    struct timeval tv = { 10, 0 };
+    setsockopt((int)c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    { int one = 1; setsockopt((int)c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+    uint8_t hs[2];
+    if (recv((int)c, hs, 1, MSG_WAITALL) != 1 || recv((int)c, hs + 1, 1, MSG_WAITALL) != 1) {
+        ray_sock_close(c);
+        return;
+    }
+    uint8_t resp[2] = { RAY_SERDE_WIRE_VERSION, 0x00 };   /* no capabilities: stays on TCP */
+    cbpeer_send(c, resp, 1);
+    cbpeer_send(c, resp + 1, 1);
+    atomic_store(&p->bytes, 0);
+    for (int i = 0; i < 10000 && atomic_load(&p->hold); i++) ray_test_sleep_ms(1);
+    static const size_t pieces[] = { 1, 3, 7, 4096 };
+    int answered = 0;
+    for (int k = 0;; k++) {
+        ray_ipc_header_t h;
+        if (cbpeer_recv(p, c, (uint8_t*)&h, sizeof h, pieces[k % 3]) < 0) break;
+        if (h.size < 0) break;
+        /* the body is not looked at, only read */
+        size_t left = (size_t)h.size;
+        while (left > 0) {
+            size_t step = left < 65536 ? left : 65536;
+            if (cbpeer_recv(p, c, NULL, step, pieces[(k + 1) % 4]) < 0) { left = 1; break; }
+            left -= step;
+        }
+        if (left) break;
+        if (h.msgtype == RAY_IPC_MSG_ASYNC) { atomic_fetch_add(&p->asyncs, 1); continue; }
+        atomic_fetch_add(&p->syncs, 1);
+        if (answered >= p->answer || answered >= p->n_out) continue;   /* held */
+        if (p->delay_ms > 0) ray_test_sleep_ms(p->delay_ms);
+        int avail = 0;
+        if (ioctl((int)c, FIONREAD, &avail) == 0 && avail > atomic_load(&p->ahead))
+            atomic_store(&p->ahead, avail);
+        if (answered + 1 == p->pause_after) atomic_store(&p->paused, 1);   /* before the client can see it */
+        /* the reply a few bytes at a time, with gaps: the client reads it
+         * in parts */
+        const uint8_t* b = p->out + p->off[answered];
+        size_t n = p->off[answered + 1] - p->off[answered];
+        for (size_t at = 0; at < n;) {
+            size_t step = 1 + (at % 5);
+            if (step > n - at) step = n - at;
+            if (cbpeer_send(c, b + at, step) != (ssize_t)step) break;   /* the client may close first */
+            at += step;
+            if (answered == 0) ray_test_sleep_ms(1);
+        }
+        answered++;
+        atomic_store(&p->replied, answered);
+        if (answered == p->pause_after)
+            for (int i = 0; i < 10000 && atomic_load(&p->hold_more); i++) ray_test_sleep_ms(1);
+    }
+    ray_sock_close(c);
+}
+
+static test_result_t cbpeer_start(cbpeer_t* p) {
+    p->lfd = ray_sock_listen(0);
+    if (p->lfd == RAY_INVALID_SOCK) FAIL("listen");
+    p->port = ray_test_listen_port(p->lfd);
+    if (ray_thread_create(&p->tid, cbpeer_thread, p) != RAY_OK) {
+        ray_sock_close(p->lfd);
+        FAIL("peer thread");
+    }
+    PASS();
+}
+
+static void cbpeer_stop(cbpeer_t* p) {
+    ray_thread_join(p->tid);
+    ray_sock_close(p->lfd);
+}
+
+/* Stop a peer no client connected to: a connection of nothing but its own
+ * wakes its accept, and it ends at the handshake. */
+static void cbpeer_abort(cbpeer_t* p) {
+    ray_sock_t s = ray_sock_connect("127.0.0.1", p->port, 2000);
+    if (s != RAY_INVALID_SOCK) ray_sock_close(s);
+    cbpeer_stop(p);
+}
+
+static int64_t cb_ev_i64(const char* src) {
+    ray_t* r = ray_eval_str(src);
+    int64_t v = (r && !RAY_IS_ERR(r) && r->type == -RAY_I64) ? r->i64 : INT64_MIN;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return v;
+}
+
+static bool cb_ev_true(const char* src) {
+    ray_t* r = ray_eval_str(src);
+    bool v = r && !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return v;
+}
+
+/* Run the poll loop until `cond` holds, for up to `ms`. */
+static bool cb_pump_until(const char* cond, int64_t ms) {
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    int64_t until = ray_time_now_ms() + ms;
+    while (!cb_ev_true(cond)) {
+        if (ray_time_now_ms() >= until) return false;
+        ray_poll_run_for(poll, 20);
+    }
+    return true;
+}
+
+/* The callback every test here uses: appends what it gets to `cbr`. */
+static ray_t* cb_log_fn(void) {
+    return ray_eval_str("(do (set cbr (list)) (fn [r] (set cbr (concat cbr (list r)))))");
+}
+
+/* A wire-only upstream with partial reads and writes, answering in order:
+ * every request's callback runs once with its own reply, in request order,
+ * a request larger than the socket takes at once (queued, then written by
+ * the loop) included.  The peer stops reading after the second reply, so
+ * the third request, 32 MB (sent raw: a loopback link compresses nothing),
+ * is written while nobody reads it: what the socket buffers do not take
+ * must be queued, whatever the timing.  One request is on the wire at a time: the others
+ * wait unwritten, and none is written before the reply to the one before
+ * it was read.  Then a blocking send and a post on the same handle work as
+ * before. */
+static test_result_t test_ipc_send_cb_raw_peer(void) {
+    cbpeer_t* peer = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    TEST_ASSERT_NOT_NULL(peer);
+    for (int i = 1; i <= 6; i++) {
+        ray_t* v = ray_i64(i * 10);
+        int rc = cbpeer_add(peer, v);
+        ray_release(v);
+        if (rc != 0) { free(peer); FAIL("reply frames"); }
+    }
+    peer->answer = 6;
+    peer->pause_after = 2;          /* the large request is written unread */
+    atomic_store(&peer->hold, 1);   /* until the queue has been looked at */
+    atomic_store(&peer->hold_more, 1);
+    test_result_t st = cbpeer_start(peer);
+    if (st.status != TEST_PASS) { free(peer); return st; }
+
+    int64_t h = ray_ipc_connect("127.0.0.1", peer->port, NULL, NULL, 2000);
+    ray_t* fn = cb_log_fn();
+    bool accepted = h >= 0 && fn && !RAY_IS_ERR(fn);
+    for (int i = 0; accepted && i < 5; i++) {
+        ray_t* msg = i == 2 ? ray_eval_str("(til 4000000)") : ray_i64(i);   /* 32 MB */
+        ray_t* r = ray_ipc_send_cb(h, msg, fn, i == 4 ? 20000 : 0);
+        accepted = r == RAY_NULL_OBJ;
+        if (r && RAY_IS_ERR(r)) ray_error_free(r);
+        ray_release(msg);
+    }
+    int64_t queued_after_send = -1;
+    ray_ipc_tx_info_t ti;
+    if (accepted && ray_ipc_tx_info(h, &ti) == RAY_OK) queued_after_send = ti.queued_frames;
+    atomic_store(&peer->hold, 0);
+    /* The second reply's callback wrote the large request: the peer reads
+     * nothing now, so the loop holds the rest of it. */
+    bool two = accepted && cb_pump_until("(== (count cbr) 2)", 20000);
+    int paused = atomic_load(&peer->paused);
+    int64_t held = -1;
+    if (two && ray_ipc_tx_info(h, &ti) == RAY_OK) held = ti.queued_bytes;
+    atomic_store(&peer->hold_more, 0);
+    bool all = accepted && cb_pump_until("(== (count cbr) 5)", 20000);
+    bool order = cb_ev_true("(and (== (count cbr) 5) (all (== cbr (list 10 20 30 40 50))))");
+    int64_t hwm = -1;
+    if (h >= 0 && ray_ipc_tx_info(h, &ti) == RAY_OK) hwm = ti.hwm_bytes;
+    /* nothing more: a sixth callback would be a reply given twice */
+    ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 100);
+    int64_t n_after = cb_ev_i64("(count cbr)");
+
+    /* blocking send and post, unchanged, on the same handle */
+    ray_t* m = ray_i64(7);
+    ray_t* br = h >= 0 ? ray_ipc_send_timeout(h, m, 5000) : NULL;
+    ray_err_t pe = h >= 0 ? ray_ipc_send_async(h, m) : RAY_ERR_IO;
+    ray_release(m);
+    bool blocking_ok = br && !RAY_IS_ERR(br) && br->type == -RAY_I64 && br->i64 == 60;
+    if (br && RAY_IS_ERR(br)) ray_error_free(br); else if (br) ray_release(br);
+    if (h >= 0) {
+        int64_t until = ray_time_now_ms() + 5000;
+        while (atomic_load(&peer->asyncs) < 1 && ray_time_now_ms() < until) ray_test_sleep_ms(5);
+        ray_ipc_close(h);
+    } else {
+        ray_sock_t s = ray_sock_connect("127.0.0.1", peer->port, 2000);
+        if (s != RAY_INVALID_SOCK) ray_sock_close(s);
+    }
+    cbpeer_stop(peer);
+    int syncs = atomic_load(&peer->syncs), asyncs = atomic_load(&peer->asyncs);
+    int ahead = atomic_load(&peer->ahead);
+    free(peer);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+
+    TEST_ASSERT((h) >= (0), "connect");
+    TEST_ASSERT(accepted, "every request accepted");
+    TEST_ASSERT_FMT(queued_after_send == 0, "only the first request was written (%lld frames queued)", (long long)queued_after_send);
+    TEST_ASSERT(two, "two callbacks ran before the peer stopped reading");
+    TEST_ASSERT_EQ_I(paused, 1);
+    TEST_ASSERT_FMT(held > 0, "the large request's unread rest was queued (%lld bytes)", (long long)held);
+    TEST_ASSERT_FMT(hwm > 0, "the large request was queued and written by the loop (high-water mark %lld bytes)", (long long)hwm);
+    TEST_ASSERT_EQ_I(ahead, 0);
+    TEST_ASSERT(all, "five callbacks ran");
+    TEST_ASSERT(order, "each got its own reply, in request order");
+    TEST_ASSERT_EQ_I(n_after, 5);
+    TEST_ASSERT(blocking_ok, "a blocking send gets its reply after the callbacks' requests");
+    TEST_ASSERT_EQ_I(pe, RAY_OK);
+    TEST_ASSERT_EQ_I(syncs, 6);
+    TEST_ASSERT_EQ_I(asyncs, 1);
+    PASS();
+}
+
+/* A connection closed with requests queued: each callback runs once, with
+ * `io`, before the call that closed it returns.  The next connection takes
+ * the same handle; a request on it with a long deadline outlives the
+ * shorter deadline the closed one had, and whose timer fires meanwhile
+ * (kept armed by a request on a third connection, which it times out and
+ * closes): the new request gets its own reply.
+ *
+ * The third connection's timeout and the new connection's reply come from
+ * different connections, so nothing orders them: each is looked up by the
+ * handle its callback ran on (`.ipc.handle`) and by its value, and must
+ * come exactly once.  Both orders are run, each forced without a sleep:
+ * with `reply_first` clear the peer reads the new request only once the
+ * timeout has been delivered; with it set the loop is not run until the
+ * peer has written the whole reply, ~700 ms after the request, past both
+ * deadlines, and the loop delivers what a socket holds before it fires
+ * the timers that are due. */
+static test_result_t send_cb_close_reuse(int reply_first) {
+    cbpeer_t* a = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    cbpeer_t* b = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    cbpeer_t* c = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    if (!a || !b || !c) { free(a); free(b); free(c); FAIL("alloc"); }
+    ray_t* v = ray_i64(77);
+    int built = cbpeer_add(b, v);
+    ray_release(v);
+    b->answer = 1;
+    if (reply_first) b->delay_ms = 700;
+    else atomic_store(&b->hold, 1);   /* until the timeout was delivered */
+    if (built != 0) { free(a); free(b); free(c); FAIL("reply frame"); }
+    test_result_t st = cbpeer_start(a);
+    if (st.status != TEST_PASS) { free(a); free(b); free(c); return st; }
+    st = cbpeer_start(c);
+    if (st.status != TEST_PASS) {
+        cbpeer_abort(a);   /* its thread is joined before its storage goes */
+        free(a); free(b); free(c);
+        return st;
+    }
+
+    /* `cbr` the values, `cbk` the handle each callback ran on */
+    ray_t* fn = ray_eval_str("(do (set cbr (list)) (set cbk (list)) "
+                             "(fn [r] (do (set cbk (concat cbk (list (.ipc.handle)))) "
+                             "(set cbr (concat cbr (list r))))))");
+    int64_t h1 = ray_ipc_connect("127.0.0.1", a->port, NULL, NULL, 2000);
+    int64_t h3 = ray_ipc_connect("127.0.0.1", c->port, NULL, NULL, 2000);
+    ray_t* m = ray_i64(1);
+    ray_t* r1 = ray_ipc_send_cb(h1, m, fn, 300);
+    ray_t* r2 = ray_ipc_send_cb(h1, m, fn, 0);
+    ray_t* r3 = ray_ipc_send_cb(h3, m, fn, 400);
+    bool accepted = r1 == RAY_NULL_OBJ && r2 == RAY_NULL_OBJ && r3 == RAY_NULL_OBJ;
+    ray_ipc_close(h1);
+    int64_t n_closed = cb_ev_i64("(count cbr)");
+    bool io_both = cb_ev_true("(and (== (at (at cbr 0) 'msg) \"connection closed\") (== (at (at cbr 1) 'msg) \"connection closed\"))");
+    int64_t k0 = cb_ev_i64("(at cbk 0)"), k1 = cb_ev_i64("(at cbk 1)");
+
+    st = cbpeer_start(b);
+    int64_t h2 = st.status == TEST_PASS ? ray_ipc_connect("127.0.0.1", b->port, NULL, NULL, 2000) : -1;
+    ray_t* r4 = h2 >= 0 ? ray_ipc_send_cb(h2, m, fn, 5000) : NULL;
+    ray_release(m);
+    bool forced;
+    if (reply_first) {
+        /* the reply is in the socket before the loop runs again */
+        for (int i = 0; i < 10000 && r4 == RAY_NULL_OBJ && atomic_load(&b->replied) < 1; i++)
+            ray_test_sleep_ms(1);
+        forced = atomic_load(&b->replied) == 1;
+    } else {
+        /* the 400 ms timeout (and the closed connection's 300 ms timer)
+         * first; then the peer reads the request and answers at once */
+        forced = r4 == RAY_NULL_OBJ && cb_pump_until("(== (count cbr) 3)", 5000);
+        atomic_store(&b->hold, 0);
+    }
+    bool done = r4 == RAY_NULL_OBJ && cb_pump_until("(== (count cbr) 4)", 5000);
+    int64_t n_timed = 0, n_own = 0, n_other = 0, timed_at = -1, own_at = -1;
+    for (int i = 2; i < 4; i++) {
+        char src[160];
+        snprintf(src, sizeof src, "(at cbk %d)", i);
+        int64_t k = cb_ev_i64(src);
+        snprintf(src, sizeof src, "(== (at (at cbr %d) 'msg) \"ipc send timed out after 400 ms; connection closed\")", i);
+        bool is_timeout = cb_ev_true(src);
+        snprintf(src, sizeof src, "(== (at cbr %d) 77)", i);
+        bool is_77 = cb_ev_true(src);
+        if (k == h3 && is_timeout) { n_timed++; timed_at = i; }
+        else if (k == h2 && is_77) { n_own++; own_at = i; }
+        else n_other++;
+    }
+    ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 100);
+    int64_t n_end = cb_ev_i64("(count cbr)");
+    bool h3_closed = ray_ipc_handle_serial(h3) == 0;
+
+    atomic_store(&b->hold, 0);
+    if (h2 >= 0) ray_ipc_close(h2);
+    cbpeer_stop(a);
+    cbpeer_stop(c);
+    if (st.status == TEST_PASS) cbpeer_stop(b);
+    free(a); free(b); free(c);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+
+    TEST_ASSERT(h1 >= 0 && h3 >= 0, "connect");
+    TEST_ASSERT(accepted, "requests accepted");
+    TEST_ASSERT_EQ_I(n_closed, 2);
+    TEST_ASSERT(io_both, "both closed requests failed with io once");
+    TEST_ASSERT(k0 == h1 && k1 == h1, "the closed requests' callbacks ran on their handle");
+    TEST_ASSERT_EQ_I(h2, h1);   /* the handle is used again */
+    TEST_ASSERT(forced, reply_first ? "the peer wrote its reply" : "the timeout came while the peer held the request");
+    TEST_ASSERT(done, "four callbacks ran");
+    TEST_ASSERT_EQ_I(n_other, 0);   /* the later two: one timeout on h3, one reply on h2 */
+    TEST_ASSERT_EQ_I(n_timed, 1);   /* the third connection's request timed out once */
+    TEST_ASSERT_EQ_I(n_own, 1);     /* the new connection's request got its own reply once */
+    TEST_ASSERT_EQ_I(timed_at, reply_first ? 3 : 2);   /* the order this run forced */
+    TEST_ASSERT_EQ_I(own_at, reply_first ? 2 : 3);
+    TEST_ASSERT(h3_closed, "the timeout closed its connection");
+    TEST_ASSERT_EQ_I(n_end, 4);
+    PASS();
+}
+
+static test_result_t test_ipc_send_cb_close_reuse(void) {
+    return send_cb_close_reuse(0);
+}
+
+static test_result_t test_ipc_send_cb_close_reuse_reply_first(void) {
+    return send_cb_close_reuse(1);
+}
+
+/* A deadline that passed while the loop was held, with the reply already
+ * here: the reply is delivered and the connection stays, as for a blocking
+ * send.  The holder is a timer, so both are due in one pass of the timers,
+ * before the loop reads again. */
+static test_result_t test_ipc_send_cb_reply_while_held(void) {
+    cbpeer_t* p = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    TEST_ASSERT_NOT_NULL(p);
+    ray_t* v = ray_i64(55);
+    int built = cbpeer_add(p, v);
+    ray_release(v);
+    if (built != 0) { free(p); FAIL("reply frame"); }
+    p->answer = 1;
+    p->delay_ms = 100;   /* after the holder below has the loop */
+    test_result_t st = cbpeer_start(p);
+    if (st.status != TEST_PASS) { free(p); return st; }
+
+    ray_t* fn = cb_log_fn();
+    int64_t h = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
+    ray_t* m = ray_i64(1);
+    ray_t* tm = ray_eval_str("(.time.timer.set 1 1 (fn [x] (.time.sleep 1000)))");
+    bool set = tm && !RAY_IS_ERR(tm);
+    if (tm && RAY_IS_ERR(tm)) ray_error_free(tm); else if (tm) ray_release(tm);
+    ray_t* r1 = h >= 0 ? ray_ipc_send_cb(h, m, fn, 400) : NULL;   /* answered at ~100 ms */
+    ray_t* r2 = h >= 0 ? ray_ipc_send_cb(h, m, fn, 60000) : NULL; /* held by the peer */
+    ray_release(m);
+    bool one = r1 == RAY_NULL_OBJ && r2 == RAY_NULL_OBJ && cb_pump_until("(>= (count cbr) 1)", 10000);
+    ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 50);
+    int64_t n = cb_ev_i64("(count cbr)");
+    int64_t got = cb_ev_i64("(at cbr 0)");
+    bool open = h >= 0 && ray_ipc_handle_serial(h) != 0;
+
+    if (h >= 0) ray_ipc_close(h);
+    cbpeer_stop(p);
+    free(p);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+
+    TEST_ASSERT(set, "the holding timer is set");
+    TEST_ASSERT(one, "the request ended");
+    TEST_ASSERT_EQ_I(got, 55);
+    TEST_ASSERT_EQ_I(n, 1);
+    TEST_ASSERT(open, "the connection stays, with the other request on it");
+    PASS();
+}
+
+/* A request refused because it would take the number of a cancel byte never
+ * confirmed closes its connection and calls nothing, and leaves no deadline
+ * timer behind: a later request's deadline is still enforced. */
+static test_result_t test_ipc_send_cb_cancel_unconfirmed(void) {
+#if defined(__linux__)
+    ray_test_server_t srv;
+    RAY_TEST_SERVER_START(srv);
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    int64_t h = ray_ipc_connect("127.0.0.1", srv.port, NULL, NULL, 2000);
+    if (h < 0) {
+        ray_test_server_stop(&srv);
+        FAIL("connect");
+    }
+    ray_selector_t* sel = ray_poll_get(poll, h);
+    if (!sel || !sel->xport) {
+        ray_ipc_close(h);
+        ray_test_server_stop(&srv);
+        SKIP("the connection did not move to shared memory here");
+    }
+    ray_t* fn = cb_log_fn();
+    ray_t* m = ray_str("(+ 1 2)", 7);
+    ray_t* r = ray_ipc_send(h, m);
+    bool sent = r && !RAY_IS_ERR(r);
+    ray_ipc_hold_cancel_for_test(true);
+    int held = ray_ipc_send_cancel(h);
+    ray_ipc_hold_cancel_for_test(false);
+    for (int i = 0; sent && i < 255; i++) {
+        ray_release(r);
+        r = ray_ipc_send(h, m);
+        sent = r && !RAY_IS_ERR(r);
+    }
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_t* e = ray_ipc_send_cb(h, m, fn, 50);
+    bool refused = e && RAY_IS_ERR(e) && ray_err_from_obj(e) == RAY_ERR_IO;
+    if (e && RAY_IS_ERR(e)) ray_error_free(e);
+    bool closed = ray_poll_get(poll, h) == NULL;
+    if (!closed) ray_ipc_close(h);
+    ray_poll_run_for(poll, 100);
+    int64_t calls = cb_ev_i64("(count cbr)");
+    ray_test_server_stop(&srv);
+
+    cbpeer_t* p = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    test_result_t st = p ? cbpeer_start(p) : (test_result_t){ TEST_FAIL, "alloc" };
+    bool ended = false, timed = false;
+    if (st.status == TEST_PASS) {
+        int64_t h2 = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
+        ray_t* r2 = h2 >= 0 ? ray_ipc_send_cb(h2, m, fn, 100) : NULL;   /* never answered */
+        ended = r2 == RAY_NULL_OBJ && cb_pump_until("(== (count cbr) 1)", 3000);
+        timed = cb_ev_true("(== (at (at cbr 0) 'msg) \"ipc send timed out after 100 ms; connection closed\")");
+        if (h2 >= 0 && ray_ipc_handle_serial(h2) != 0) ray_ipc_close(h2);
+        cbpeer_stop(p);
+    }
+    free(p);
+    ray_release(m);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+
+    TEST_ASSERT(sent, "255 requests answered after the held cancel");
+    TEST_ASSERT_EQ_I(held, 0);
+    TEST_ASSERT(refused, "the request that would reuse the number is refused");
+    TEST_ASSERT(closed, "its connection is closed");
+    TEST_ASSERT_EQ_I(calls, 0);
+    TEST_ASSERT_EQ_I(st.status, TEST_PASS);
+    TEST_ASSERT(ended, "a later request's deadline is enforced");
+    TEST_ASSERT(timed, "it ended by its timeout");
+    PASS();
+#else
+    SKIP("moved connections are Linux-only");
+#endif
+}
+
+/* Refused calls write nothing and call nothing: a frame the transmit
+ * backlog cannot take whole, and a blocking send on a handle with requests
+ * waiting.  A callback that closes its own handle: the requests behind its
+ * own fail once each.  A request still waiting when the poll is destroyed
+ * fails once in its shutdown (ipc_teardown), under ASan. */
+static test_result_t test_ipc_send_cb_refused_and_close_in_callback(void) {
+    cbpeer_t* p = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    TEST_ASSERT_NOT_NULL(p);
+    for (int i = 1; i <= 3; i++) {
+        ray_t* v = ray_i64(i * 10);
+        (void)cbpeer_add(p, v);
+        ray_release(v);
+    }
+    p->answer = 0;   /* holds everything at first */
+    test_result_t st = cbpeer_start(p);
+    if (st.status != TEST_PASS) { free(p); return st; }
+    ray_t* fn = cb_log_fn();
+    int64_t h = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
+
+    /* the backlog limit is 4096 bytes: an 80 KB frame is refused whole */
+    ray_err_t le = h >= 0 ? ray_ipc_tx_limit_set_handle(h, 4096, 0) : RAY_ERR_IO;
+    ray_t* big = ray_eval_str("(til 10000)");
+    ray_t* rb = h >= 0 ? ray_ipc_send_cb(h, big, fn, 0) : NULL;
+    ray_release(big);
+    bool big_refused = rb && RAY_IS_ERR(rb) && ray_err_from_obj(rb) == RAY_ERR_IO;
+    if (rb && RAY_IS_ERR(rb)) ray_error_free(rb);
+    ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 100);
+    int64_t bytes_refused = atomic_load(&p->bytes);
+    int64_t calls_refused = cb_ev_i64("(count cbr)");
+
+    /* one held request, then a blocking send: refused, nothing written */
+    ray_t* m = ray_i64(1);
+    ray_t* r1 = h >= 0 ? ray_ipc_send_cb(h, m, fn, 0) : NULL;
+    int64_t until = ray_time_now_ms() + 5000;
+    while (atomic_load(&p->syncs) < 1 && ray_time_now_ms() < until) ray_test_sleep_ms(5);
+    int64_t bytes_one = atomic_load(&p->bytes);
+    ray_t* bs = h >= 0 ? ray_ipc_send_timeout(h, m, 1000) : NULL;
+    if (r1 && RAY_IS_ERR(r1)) ray_error_free(r1);
+    bool bs_refused = bs && RAY_IS_ERR(bs) && ray_err_msg(bs) &&
+                      strcmp(ray_err_msg(bs), "sync send on handle with .ipc.send.cb requests pending") == 0;
+    if (bs && RAY_IS_ERR(bs)) ray_error_free(bs); else if (bs) ray_release(bs);
+    ray_test_sleep_ms(100);
+    int64_t bytes_after_bs = atomic_load(&p->bytes);
+    bool still_open = h >= 0 && ray_ipc_handle_serial(h) != 0;
+    ray_release(m);
+
+    int64_t h_first = h;
+    bool r1_ok = r1 == RAY_NULL_OBJ;
+
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+    /* a fresh peer for the rest: it answers three at once.  Every check
+     * is made at the end, with no peer thread left. */
+    if (h >= 0) ray_ipc_close(h);
+    cbpeer_stop(p);
+    bool held_failed = cb_ev_true("(== (at (at cbr 0) 'code) 'io)");
+    memset(p, 0, sizeof *p);
+    for (int i = 1; i <= 3; i++) {
+        ray_t* v = ray_i64(i * 10);
+        (void)cbpeer_add(p, v);
+        ray_release(v);
+    }
+    p->answer = 3;
+    st = cbpeer_start(p);
+    if (st.status != TEST_PASS) { free(p); return st; }
+    h = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
+    char src[160];
+    snprintf(src, sizeof src, "(do (set cbr (list)) (set cbh %lld) "
+             "(fn [r] (do (set cbr (concat cbr (list r))) (.ipc.close cbh))))", (long long)h);
+    ray_t* closer = ray_eval_str(src);
+    ray_t* logger = ray_eval_str("(fn [r] (set cbr (concat cbr (list r))))");
+    m = ray_i64(1);
+    bool acc = h >= 0 && closer && !RAY_IS_ERR(closer) &&
+               ray_ipc_send_cb(h, m, closer, 0) == RAY_NULL_OBJ &&
+               ray_ipc_send_cb(h, m, logger, 0) == RAY_NULL_OBJ &&
+               ray_ipc_send_cb(h, m, logger, 0) == RAY_NULL_OBJ;
+    bool three = acc && cb_pump_until("(== (count cbr) 3)", 5000);
+    ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 100);
+    bool shape = cb_ev_true("(and (== (count cbr) 3) (== (at cbr 0) 10) (== (at (at cbr 1) 'code) 'io) (== (at (at cbr 2) 'code) 'io))");
+    bool closed = h >= 0 && ray_ipc_handle_serial(h) == 0;
+    ray_release(m);
+    if (closer && !RAY_IS_ERR(closer)) ray_release(closer);
+    if (logger && !RAY_IS_ERR(logger)) ray_release(logger);
+    cbpeer_stop(p);
+
+    /* one left waiting for the poll's shutdown, on a peer that holds it */
+    memset(p, 0, sizeof *p);
+    st = cbpeer_start(p);
+    if (st.status != TEST_PASS) { free(p); return st; }
+    int64_t hl = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
+    ray_t* last = ray_eval_str("(do (set cbr (list)) (fn [r] (set cbr (concat cbr (list r)))))");
+    m = ray_i64(1);
+    bool left = hl >= 0 && last && !RAY_IS_ERR(last) && ray_ipc_send_cb(hl, m, last, 60000) == RAY_NULL_OBJ;
+    ray_release(m);
+    if (last && !RAY_IS_ERR(last)) ray_release(last);
+    /* the peer thread is joined after teardown closes it: join it now by
+     * closing here would fail the request now; instead shut the loop down */
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    ray_poll_empty(poll);
+    bool failed_at_shutdown = cb_ev_true("(and (== (count cbr) 1) (== (at (at cbr 0) 'code) 'io))");
+    bool counts_clear = poll->cb_pending == 0 && poll->cb_timed == 0 && poll->cb_timer == 0;
+    cbpeer_stop(p);
+    free(p);
+
+    TEST_ASSERT((h_first) >= (0), "connect");
+    TEST_ASSERT_EQ_I(le, RAY_OK);
+    TEST_ASSERT(big_refused, "a frame past the backlog limit is refused with io");
+    TEST_ASSERT_EQ_I(bytes_refused, 0);
+    TEST_ASSERT_EQ_I(calls_refused, 0);
+    TEST_ASSERT(r1_ok, "a small request is accepted");
+    TEST_ASSERT(bytes_one > 0, "it was written");
+    TEST_ASSERT(bs_refused, "a blocking send is refused while one waits");
+    TEST_ASSERT_EQ_I(bytes_after_bs, bytes_one);
+    TEST_ASSERT(still_open, "the refusal left the connection open");
+    TEST_ASSERT(held_failed, "the held request failed with io at close");
+    TEST_ASSERT(acc, "three requests accepted");
+    TEST_ASSERT(three, "three callbacks ran");
+    TEST_ASSERT(shape, "the first got its reply and closed; the other two failed once with io");
+    TEST_ASSERT(closed, "the callback closed its connection");
+    TEST_ASSERT(left, "a request waits at shutdown");
+    TEST_ASSERT(failed_at_shutdown, "the shutdown failed it once with io");
+    TEST_ASSERT(counts_clear, "no request, deadline or timer left on the poll");
+    PASS();
+}
+
+/* ray_ipc_send_cb accepted the request (an error it gave is freed). */
+static bool cb_send(int64_t h, ray_t* msg, ray_t* fn, int64_t timeout_ms) {
+    ray_t* r = h >= 0 && msg && !RAY_IS_ERR(msg) && fn && !RAY_IS_ERR(fn)
+             ? ray_ipc_send_cb(h, msg, fn, timeout_ms) : NULL;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r);
+    return r == RAY_NULL_OBJ;
+}
+
+/* A request whose evaluation on the server sends back to this side, then a
+ * request behind it.  Were both on the wire, the server would serve the
+ * second from inside the first's send and answer it first, and the replies
+ * would go to the wrong callbacks; one request is on the wire per
+ * connection, so each callback gets its own: 11, then 22.  Over TCP, and
+ * over shared memory where the connection moves to it. */
+static test_result_t test_ipc_send_cb_reverse_order(void) {
+    static const char dir[] = "/tmp/ipc_scb_rev_srv";
+    uint16_t port = serve_server(dir);
+    if (!port) FAIL("server did not start");
+    static const char a_src[] = "(do (.ipc.send (.ipc.handle) 99 1000) 11)";
+    const int policies[2] = { RAY_IPC_XPORT_TCP, RAY_IPC_XPORT_AUTO };
+    bool acc[2] = { false, false }, two[2] = { false, false };
+    int64_t first[2] = { 0, 0 }, second[2] = { 0, 0 };
+    for (int i = 0; i < 2; i++) {
+        ray_ipc_xport_policy_set(policies[i]);
+        int64_t h = connect_retry(port);
+        ray_t* fn = cb_log_fn();
+        ray_t* a = ray_str(a_src, strlen(a_src));
+        ray_t* b = ray_i64(22);
+        acc[i] = cb_send(h, a, fn, 5000) && cb_send(h, b, fn, 5000);
+        ray_release(a);
+        ray_release(b);
+        two[i] = acc[i] && cb_pump_until("(== (count cbr) 2)", 10000);
+        first[i]  = cb_ev_i64("(at cbr 0)");
+        second[i] = cb_ev_i64("(at cbr 1)");
+        if (h >= 0) ray_ipc_close(h);
+        if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+    }
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_AUTO);
+    serve_stop(dir);
+    for (int i = 0; i < 2; i++) {
+        TEST_ASSERT(acc[i], "both requests accepted");
+        TEST_ASSERT(two[i], "both callbacks ran");
+        TEST_ASSERT_EQ_I(first[i], 11);
+        TEST_ASSERT_EQ_I(second[i], 22);
+    }
+    PASS();
+}
+
+/* A connection closed with a request on the wire whose reply has arrived
+ * unread: its callback fails once with `io`, and a blocking send from
+ * `.ipc.on.close` on that connection is refused instead of taking that
+ * reply for its own.  A new connection to the same server works. */
+static test_result_t test_ipc_send_cb_close_hook_send(void) {
+    static const char dir[] = "/tmp/ipc_scb_hook_srv";
+    uint16_t port = serve_server(dir);
+    if (!port) FAIL("server did not start");
+    ray_t* hk = ray_eval_str("(do (set chs 0) (set .ipc.on.close (fn [k] "
+                             "(set chs (try (.ipc.send k 22 1000) (fn [e] e))))) null)");
+    bool hooked = hk && !RAY_IS_ERR(hk);
+    if (hk && RAY_IS_ERR(hk)) ray_error_free(hk); else if (hk) ray_release(hk);
+    int64_t h = connect_retry(port);
+    ray_t* fn = cb_log_fn();
+    ray_t* m = ray_i64(11);
+    bool acc = cb_send(h, m, fn, 0);
+    ray_release(m);
+    ray_test_sleep_ms(200);   /* the reply arrives; nothing reads it */
+    if (h >= 0) ray_ipc_close(h);
+    int64_t calls = cb_ev_i64("(count cbr)");
+    bool failed = cb_ev_true("(== (at (at cbr 0) 'code) 'io)");
+    int64_t chs = cb_ev_i64("chs");
+    bool refused = cb_ev_true("(== (at chs 'code) 'io)");
+    ray_t* un = ray_eval_str("(do (set .ipc.on.close null) null)");
+    if (un && RAY_IS_ERR(un)) ray_error_free(un); else if (un) ray_release(un);
+    int64_t h2 = connect_retry(port);
+    int64_t fresh = h2 >= 0 ? send_i64(h2, "22") : INT64_MIN;
+    if (h2 >= 0) ray_ipc_close(h2);
+    serve_stop(dir);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+
+    TEST_ASSERT(hooked, "close hook set");
+    TEST_ASSERT(acc, "request accepted");
+    TEST_ASSERT_EQ_I(calls, 1);
+    TEST_ASSERT(failed, "the callback failed with io");
+    TEST_ASSERT_FMT(chs != 11, "the close hook's send took the earlier reply (%lld)", (long long)chs);
+    TEST_ASSERT(refused, "the close hook's send was refused with io");
+    TEST_ASSERT_EQ_I(fresh, 22);
+    PASS();
+}
+
+/* A deadline is the runtime's own timer: `.time.timer.del` with its id does
+ * not switch it off, and the request still times out.  A timeout too large
+ * for the clock is no deadline (no overflow, under UBSan in the sanitizer
+ * build): the request gets its reply. */
+static test_result_t test_ipc_send_cb_deadline_guarded(void) {
+    static const char dir[] = "/tmp/ipc_scb_dl_srv";
+    uint16_t port = serve_server(dir);
+    if (!port) FAIL("server did not start");
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    int64_t h = connect_retry(port);
+    ray_t* fn = cb_log_fn();
+    ray_t* m = ray_str("(do (.time.sleep 300) 5)", 24);
+    bool acc = cb_send(h, m, fn, 50);
+    ray_release(m);
+    int64_t tid = poll->cb_timer - 1;
+    char src[64];
+    snprintf(src, sizeof src, "(.time.timer.del %lld)", (long long)tid);
+    ray_t* d = ray_eval_str(src);
+    if (d && RAY_IS_ERR(d)) ray_error_free(d); else if (d) ray_release(d);
+    bool kept = tid >= 0 && poll->cb_timer == tid + 1;
+    bool one = acc && cb_pump_until("(== (count cbr) 1)", 5000);
+    bool timed = cb_ev_true("(== (at (at cbr 0) 'msg) \"ipc send timed out after 50 ms; connection closed\")");
+
+    int64_t h2 = connect_retry(port);
+    m = ray_i64(5);
+    bool acc2 = cb_send(h2, m, fn, INT64_MAX);
+    ray_release(m);
+    bool untimed = poll->cb_timed == 0 && poll->cb_timer == 0;
+    bool two = acc2 && cb_pump_until("(== (count cbr) 2)", 5000);
+    int64_t got = cb_ev_i64("(at cbr 1)");
+    if (h2 >= 0) ray_ipc_close(h2);
+    if (h >= 0 && ray_ipc_handle_serial(h) != 0) ray_ipc_close(h);
+    serve_stop(dir);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+
+    TEST_ASSERT(acc, "request accepted");
+    TEST_ASSERT(kept, "the deadline timer outlived .time.timer.del");
+    TEST_ASSERT(one, "the request ended");
+    TEST_ASSERT(timed, "it ended by its deadline");
+    TEST_ASSERT(acc2, "a request with the largest timeout accepted");
+    TEST_ASSERT(untimed, "it has no deadline");
+    TEST_ASSERT(two, "it ended");
+    TEST_ASSERT_EQ_I(got, 5);
+    PASS();
+}
+
+/* A peer that reads the header of a large request, asks a sync request
+ * back, then reads nothing for 800 ms.  The reply to it goes behind the
+ * request's unwritten bytes, queued: the loop goes on.  A 50 ms timer fires
+ * on time, an independent upstream's request sent at 100 ms is answered,
+ * and the large request times out at its 300 ms deadline, all before the
+ * peer reads again. */
+typedef struct {
+    ray_sock_t   lfd;
+    uint16_t     port;
+    uint8_t      frame[64];
+    size_t       frame_len;
+    _Atomic int  asked;
+    ray_thread_t tid;
+} revpeer_t;
+
+static void revpeer_thread(void* arg) {
+    revpeer_t* p = (revpeer_t*)arg;
+    ray_sock_t c = test_peer_accept(p->lfd);
+    if (c == RAY_INVALID_SOCK) return;
+    ray_sock_set_blocking(c);
+    struct timeval tv = { 10, 0 };
+    setsockopt((int)c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    { int one = 1; setsockopt((int)c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+    uint8_t hs[2];
+    if (recv((int)c, hs, 2, MSG_WAITALL) != 2) { ray_sock_close(c); return; }
+    uint8_t resp[2] = { RAY_SERDE_WIRE_VERSION, 0x00 };
+    cbpeer_send(c, resp, 2);
+    ray_ipc_header_t h;
+    if (recv((int)c, &h, sizeof h, MSG_WAITALL) == (ssize_t)sizeof h &&
+        cbpeer_send(c, p->frame, p->frame_len) == (ssize_t)p->frame_len) {
+        atomic_store(&p->asked, 1);
+        ray_test_sleep_ms(800);
+    }
+    ray_sock_close(c);
+}
+
+static test_result_t test_ipc_send_cb_partial_write_yields(void) {
+    revpeer_t* rp = (revpeer_t*)calloc(1, sizeof(revpeer_t));
+    cbpeer_t* q = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    if (!rp || !q) { free(rp); free(q); FAIL("alloc"); }
+    ray_t* seven = ray_i64(7);
+    int64_t n = ray_serde_size(seven);
+    ray_ipc_header_t hdr = {
+        .prefix = RAY_SERDE_PREFIX, .version = RAY_SERDE_WIRE_VERSION, .flags = 0,
+        .endian = RAY_SERDE_ENDIAN, .msgtype = RAY_IPC_MSG_SYNC, .size = n,
+    };
+    bool built = n > 0 && sizeof hdr + (size_t)n <= sizeof rp->frame;
+    if (built) {
+        memcpy(rp->frame, &hdr, sizeof hdr);
+        built = ray_ser_raw(rp->frame + sizeof hdr, seven) == n;
+        rp->frame_len = sizeof hdr + (size_t)n;
+    }
+    ray_release(seven);
+    ray_t* v = ray_i64(77);
+    if (built) built = cbpeer_add(q, v) == 0;
+    ray_release(v);
+    q->answer = 1;
+    if (!built) { free(rp); free(q); FAIL("frames"); }
+    rp->lfd = ray_sock_listen(0);
+    rp->port = rp->lfd == RAY_INVALID_SOCK ? 0 : ray_test_listen_port(rp->lfd);
+    if (!rp->port || ray_thread_create(&rp->tid, revpeer_thread, rp) != RAY_OK) {
+        if (rp->lfd != RAY_INVALID_SOCK) ray_sock_close(rp->lfd);
+        free(rp); free(q);
+        FAIL("reverse peer");
+    }
+    test_result_t st = cbpeer_start(q);
+    if (st.status != TEST_PASS) {
+        ray_sock_t s = ray_sock_connect("127.0.0.1", rp->port, 2000);
+        if (s != RAY_INVALID_SOCK) ray_sock_close(s);
+        ray_thread_join(rp->tid);
+        ray_sock_close(rp->lfd);
+        free(rp); free(q);
+        return st;
+    }
+
+    int64_t h  = ray_ipc_connect("127.0.0.1", rp->port, NULL, NULL, 2000);
+    int64_t hq = ray_ipc_connect("127.0.0.1", q->port, NULL, NULL, 2000);
+    char src[512];
+    snprintf(src, sizeof src,
+             "(do (set cbr (list)) (set tick -1) (set hq %lld) (set t0 (.time.mono)) "
+             "(set cbt (fn [r] (set cbr (concat cbr (list (list r (- (.time.mono) t0))))))) "
+             "(.time.timer.set 50 1 (fn [x] (set tick (- (.time.mono) t0)))) "
+             "(.time.timer.set 100 1 (fn [x] (.ipc.send.cb hq 1 cbt))) cbt)", (long long)hq);
+    ray_t* fn = ray_eval_str(src);
+    ray_t* big = ray_eval_str("(til 2000000)");   /* 16 MB: more than the socket takes */
+    bool acc = h >= 0 && hq >= 0 && cb_send(h, big, fn, 300);
+    if (big && !RAY_IS_ERR(big)) ray_release(big);
+    bool done = acc && cb_pump_until("(and (== (count cbr) 2) (>= tick 0))", 5000);
+    int64_t asked = atomic_load(&rp->asked);
+    int64_t tick = cb_ev_i64("tick");
+    /* the independent reply is found by its value, whichever came first */
+    int qi = cb_ev_i64("(at (at cbr 0) 0)") == 77 ? 0 : 1;
+    char qsrc[64], bsrc[160];
+    snprintf(qsrc, sizeof qsrc, "(at (at cbr %d) 0)", qi);
+    int64_t q_val = cb_ev_i64(qsrc);
+    snprintf(qsrc, sizeof qsrc, "(at (at cbr %d) 1)", qi);
+    int64_t q_ms  = cb_ev_i64(qsrc);
+    snprintf(bsrc, sizeof bsrc, "(== (at (at (at cbr %d) 0) 'msg) \"ipc send timed out after 300 ms; connection closed\")", 1 - qi);
+    bool timed = cb_ev_true(bsrc);
+    snprintf(qsrc, sizeof qsrc, "(at (at cbr %d) 1)", 1 - qi);
+    int64_t big_ms = cb_ev_i64(qsrc);
+    bool h_closed = h >= 0 && ray_ipc_handle_serial(h) == 0;
+
+    if (h >= 0 && !h_closed) ray_ipc_close(h);
+    if (hq >= 0) ray_ipc_close(hq);
+    ray_thread_join(rp->tid);
+    ray_sock_close(rp->lfd);
+    cbpeer_stop(q);
+    free(rp); free(q);
+    if (fn && RAY_IS_ERR(fn)) ray_error_free(fn); else if (fn) ray_release(fn);
+
+    TEST_ASSERT(acc, "requests accepted");
+    TEST_ASSERT(done, "both callbacks and the timer ran");
+    TEST_ASSERT_EQ_I(asked, 1);
+    /* The peer reads nothing for 800 ms: a loop held on it would fire the
+     * timer and see the reply at about 800 ms.  600 ms leaves room for a
+     * loaded sanitizer run. */
+    TEST_ASSERT_FMT(tick >= 50 && tick < 600, "the 50 ms timer fired at %lld ms", (long long)tick);
+    TEST_ASSERT_EQ_I(q_val, 77);
+    TEST_ASSERT_FMT(q_ms < 600, "the independent upstream's reply came at %lld ms", (long long)q_ms);
+    TEST_ASSERT(timed, "the large request ended by its deadline");
+    TEST_ASSERT_FMT(big_ms >= 300 && big_ms < 700, "its deadline ended it at %lld ms", (long long)big_ms);
+    TEST_ASSERT(h_closed, "the timeout closed its connection");
+    PASS();
+}
+
+/* A reply behind more messages than one turn of reads takes (64): a server
+ * that posts 200 messages back, then replies, while this side's loop is
+ * held past the request's 300 ms deadline.  When the deadline timer fires
+ * the reply is here, behind the posts: it is delivered (7), every post is
+ * run, and the connection stays, as for a blocking send.  Over TCP, and
+ * over shared memory where the connection moves to it. */
+static test_result_t test_ipc_send_cb_reply_behind_posts(void) {
+    static const char dir[] = "/tmp/ipc_scb_posts_srv";
+    uint16_t port = serve_server(dir);
+    if (!port) FAIL("server did not start");
+    static const char req[] =
+        "(do (set n 0) (while (< n 200) (do (.ipc.post (.ipc.handle) \"(set npost (+ npost 1))\") "
+        "(set n (+ n 1)))) 7)";
+    const int policies[2] = { RAY_IPC_XPORT_TCP, RAY_IPC_XPORT_AUTO };
+    bool acc[2] = { false, false }, one[2] = { false, false }, open[2] = { false, false };
+    int64_t got[2] = { 0, 0 }, posts[2] = { 0, 0 }, calls[2] = { 0, 0 };
+    for (int i = 0; i < 2; i++) {
+        ray_ipc_xport_policy_set(policies[i]);
+        ray_t* z = ray_eval_str("(set npost 0)");
+        if (z && RAY_IS_ERR(z)) ray_error_free(z); else if (z) ray_release(z);
+        int64_t h = connect_retry(port);
+        ray_t* fn = cb_log_fn();
+        ray_t* m = ray_str(req, strlen(req));
+        acc[i] = cb_send(h, m, fn, 300);
+        ray_release(m);
+        ray_test_sleep_ms(700);   /* the loop is held: posts and reply arrive */
+        one[i] = acc[i] && cb_pump_until("(== (count cbr) 1)", 5000);
+        ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 50);
+        got[i]   = cb_ev_i64("(at cbr 0)");
+        calls[i] = cb_ev_i64("(count cbr)");
+        posts[i] = cb_ev_i64("npost");
+        open[i]  = h >= 0 && ray_ipc_handle_serial(h) != 0;
+        if (open[i]) ray_ipc_close(h);
+        if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+    }
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_AUTO);
+    serve_stop(dir);
+    for (int i = 0; i < 2; i++) {
+        TEST_ASSERT(acc[i], "request accepted");
+        TEST_ASSERT(one[i], "its callback ran");
+        TEST_ASSERT_FMT(got[i] == 7, "the reply behind 200 posts was delivered (got %lld; policy %d)",
+                        (long long)got[i], i);
+        TEST_ASSERT_EQ_I(calls[i], 1);
+        TEST_ASSERT_EQ_I(posts[i], 200);
+        TEST_ASSERT(open[i], "the connection stays");
+    }
+    PASS();
+}
+
+/* The same burst with no reply behind it: every post is run, over as many
+ * looks as they take, and then the request times out, once. */
+static test_result_t test_ipc_send_cb_posts_no_reply(void) {
+    static const char dir[] = "/tmp/ipc_scb_burst_srv";
+    uint16_t port = serve_server(dir);
+    if (!port) FAIL("server did not start");
+    static const char req[] =
+        "(do (set n 0) (while (< n 200) (do (.ipc.post (.ipc.handle) \"(set npost (+ npost 1))\") "
+        "(set n (+ n 1)))) (.time.sleep 20000) 7)";
+    drop(ray_eval_str("(set npost 0)"));
+    int64_t h = connect_retry(port);
+    ray_t* fn = cb_log_fn();
+    ray_t* m = ray_str(req, strlen(req));
+    bool acc = cb_send(h, m, fn, 300);
+    ray_release(m);
+    ray_test_sleep_ms(700);   /* the loop is held: the posts arrive */
+    bool one = acc && cb_pump_until("(== (count cbr) 1)", 5000);
+    int64_t posts = cb_ev_i64("npost");
+    ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 50);
+    int64_t calls = cb_ev_i64("(count cbr)");
+    bool timed = cb_ev_true("(== (at (at cbr 0) 'msg) \"ipc send timed out after 300 ms; connection closed\")");
+    bool closed = h >= 0 && ray_ipc_handle_serial(h) == 0;
+    if (h >= 0 && !closed) ray_ipc_close(h);
+    serve_stop(dir);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+    TEST_ASSERT(acc, "request accepted");
+    TEST_ASSERT(one, "its callback ran");
+    TEST_ASSERT_EQ_I(calls, 1);
+    TEST_ASSERT(timed, "with its timeout");
+    TEST_ASSERT_EQ_I(posts, 200);
+    TEST_ASSERT(closed, "the timeout closed the connection");
+    PASS();
+}
+
+/* A peer that, once it has read a request, sends posts as fast as it can
+ * for up to 3 s and only then replies.  It keeps no more than
+ * FLOOD_BACKLOG bytes of them unread (in its own socket and the client's),
+ * about 10000 posts, 160 turns: always more input than one turn, and a
+ * backlog the client reads to its end soon after the flood stops, however
+ * slowly it runs.  The request's 50 ms deadline passes
+ * with more input waiting each time it is looked at: each look is one
+ * bounded turn, and the loop goes on in between.  A 150 ms timer fires and
+ * an independent upstream's request, sent from it, is answered long before
+ * the flood ends; the request ends exactly once (its reply, or its deadline
+ * when a look finds the input at its end). */
+typedef struct {
+    ray_sock_t   lfd;
+    uint16_t     port;
+    _Atomic int  stop;
+    _Atomic int  flooding;
+    _Atomic int64_t sent;
+    _Atomic int64_t client_fd;   /* the client's end of the connection, -1 until known */
+    uint8_t      post[64];
+    size_t       post_len;
+    uint8_t      reply[64];
+    size_t       reply_len;
+    ray_thread_t tid;
+} floodpeer_t;
+
+#define FLOOD_BACKLOG (256 * 1024)
+
+/* The bytes the peer has written on `c` that the client has not read yet:
+ * those its socket still holds and those in the client's. */
+static int64_t flood_backlog(floodpeer_t* p, ray_sock_t c) {
+    int64_t n = 0;
+    int v = 0;
+    int64_t cfd = atomic_load(&p->client_fd);
+    if (cfd >= 0 && ioctl((int)cfd, FIONREAD, &v) == 0 && v > 0) n += v;
+#if defined(__linux__) && defined(TIOCOUTQ)
+    v = 0;
+    if (ioctl((int)c, TIOCOUTQ, &v) == 0 && v > 0) n += v;
+#elif defined(SO_NWRITE)
+    v = 0;
+    socklen_t vl = sizeof v;
+    if (getsockopt((int)c, SOL_SOCKET, SO_NWRITE, &v, &vl) == 0 && v > 0) n += v;
+#else
+    (void)c;
+#endif
+    return n;
+}
+
+static void floodpeer_thread(void* arg) {
+    floodpeer_t* p = (floodpeer_t*)arg;
+    ray_sock_t c = test_peer_accept(p->lfd);
+    if (c == RAY_INVALID_SOCK) return;
+    ray_sock_set_blocking(c);
+    struct timeval tv = { 10, 0 };
+    setsockopt((int)c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct timeval wtv = { 0, 200000 };
+    setsockopt((int)c, SOL_SOCKET, SO_SNDTIMEO, &wtv, sizeof(wtv));
+#ifdef SO_NOSIGPIPE
+    { int one = 1; setsockopt((int)c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+    uint8_t hs[2];
+    if (recv((int)c, hs, 2, MSG_WAITALL) != 2) { ray_sock_close(c); return; }
+    uint8_t resp[2] = { RAY_SERDE_WIRE_VERSION, 0x00 };
+    cbpeer_send(c, resp, 2);
+    ray_ipc_header_t h;
+    if (recv((int)c, &h, sizeof h, MSG_WAITALL) != (ssize_t)sizeof h || h.size < 0 || h.size > 4096) {
+        ray_sock_close(c);
+        return;
+    }
+    uint8_t body[4096];
+    if (h.size > 0 && recv((int)c, body, (size_t)h.size, MSG_WAITALL) != (ssize_t)h.size) {
+        ray_sock_close(c);
+        return;
+    }
+    /* 256 posts per write */
+    static uint8_t batch[256 * 64];
+    size_t blen = 0;
+    for (int i = 0; i < 256; i++, blen += p->post_len) memcpy(batch + blen, p->post, p->post_len);
+    atomic_store(&p->flooding, 1);
+    int64_t until = ray_time_now_ms() + 3000;
+    bool gone = false;
+    while (!atomic_load(&p->stop) && ray_time_now_ms() < until) {
+        if (flood_backlog(p, c) >= FLOOD_BACKLOG) {   /* enough unread: wait for the client */
+            ray_test_sleep_ms(1);
+            continue;
+        }
+        size_t at = 0;
+        while (at < blen) {   /* whole frames only: a timed-out write goes on */
+            ssize_t n = cbpeer_send(c, batch + at, blen - at);
+            if (n > 0) { at += (size_t)n; continue; }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) continue;
+            gone = true;
+            break;
+        }
+        if (gone) break;
+        atomic_fetch_add(&p->sent, 256);
+    }
+    atomic_store(&p->flooding, 0);
+    if (!gone) cbpeer_send(c, p->reply, p->reply_len);
+    /* until the client closes */
+    uint8_t sink[4096];
+    while (recv((int)c, sink, sizeof sink, 0) > 0) {}
+    ray_sock_close(c);
+}
+
+static size_t cb_frame(uint8_t* out, size_t cap, uint8_t msgtype, ray_t* obj) {
+    int64_t n = ray_serde_size(obj);
+    ray_ipc_header_t hdr = {
+        .prefix = RAY_SERDE_PREFIX, .version = RAY_SERDE_WIRE_VERSION, .flags = 0,
+        .endian = RAY_SERDE_ENDIAN, .msgtype = msgtype, .size = n,
+    };
+    if (n <= 0 || sizeof hdr + (size_t)n > cap) return 0;
+    memcpy(out, &hdr, sizeof hdr);
+    if (ray_ser_raw(out + sizeof hdr, obj) != n) return 0;
+    return sizeof hdr + (size_t)n;
+}
+
+static test_result_t test_ipc_send_cb_deadline_yields(void) {
+    floodpeer_t* fp = (floodpeer_t*)calloc(1, sizeof(floodpeer_t));
+    cbpeer_t* q = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    if (!fp || !q) { free(fp); free(q); FAIL("alloc"); }
+    ray_t* one = ray_i64(1);
+    ray_t* seven = ray_i64(7);
+    ray_t* v77 = ray_i64(77);
+    fp->post_len  = cb_frame(fp->post, sizeof fp->post, RAY_IPC_MSG_ASYNC, one);
+    fp->reply_len = cb_frame(fp->reply, sizeof fp->reply, RAY_IPC_MSG_RESP, seven);
+    bool built = fp->post_len > 0 && fp->reply_len > 0 && cbpeer_add(q, v77) == 0;
+    ray_release(one); ray_release(seven); ray_release(v77);
+    q->answer = 1;
+    if (!built) { free(fp); free(q); FAIL("frames"); }
+    atomic_store(&fp->client_fd, -1);
+    fp->lfd = ray_sock_listen(0);
+    fp->port = fp->lfd == RAY_INVALID_SOCK ? 0 : ray_test_listen_port(fp->lfd);
+    if (!fp->port || ray_thread_create(&fp->tid, floodpeer_thread, fp) != RAY_OK) {
+        if (fp->lfd != RAY_INVALID_SOCK) ray_sock_close(fp->lfd);
+        free(fp); free(q);
+        FAIL("flooding peer");
+    }
+    test_result_t st = cbpeer_start(q);
+    if (st.status != TEST_PASS) {
+        atomic_store(&fp->stop, 1);
+        ray_sock_t s = ray_sock_connect("127.0.0.1", fp->port, 2000);
+        if (s != RAY_INVALID_SOCK) ray_sock_close(s);
+        ray_thread_join(fp->tid);
+        ray_sock_close(fp->lfd);
+        free(fp); free(q);
+        return st;
+    }
+
+    int64_t h  = ray_ipc_connect("127.0.0.1", fp->port, NULL, NULL, 2000);
+    int64_t hq = ray_ipc_connect("127.0.0.1", q->port, NULL, NULL, 2000);
+    char src[512];
+    snprintf(src, sizeof src,
+             "(do (set cbr (list)) (set tick -1) (set qms -1) (set hq %lld) (set t0 (.time.mono)) "
+             "(set cbq (fn [r] (if (== r 77) (set qms (- (.time.mono) t0)) (set qms -2)))) "
+             "(.time.timer.set 150 1 (fn [x] (do (set tick (- (.time.mono) t0)) (.ipc.send.cb hq 1 cbq)))) "
+             "(fn [r] (set cbr (concat cbr (list r)))))", (long long)hq);
+    ray_t* fn = ray_eval_str(src);
+    ray_selector_t* hsel = h >= 0 ? ray_poll_get((ray_poll_t*)ray_runtime_get_poll(), h) : NULL;
+    if (hsel) atomic_store(&fp->client_fd, (int64_t)hsel->fd);   /* before the flood starts */
+    ray_t* m = ray_i64(1);
+    bool acc = h >= 0 && hq >= 0 && cb_send(h, m, fn, 50);
+    ray_release(m);
+    bool served = acc && cb_pump_until("(and (>= tick 0) (>= qms 0))", 10000);
+    int flooding = atomic_load(&fp->flooding);
+    int64_t tick = cb_ev_i64("tick");
+    int64_t qms = cb_ev_i64("qms");
+    atomic_store(&fp->stop, 1);
+    bool ended = acc && cb_pump_until("(== (count cbr) 1)", 10000);
+    ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 100);
+    int64_t calls = cb_ev_i64("(count cbr)");
+    /* the flood's end is a race: its reply, or the deadline at a look between */
+    bool value = cb_ev_i64("(at cbr 0)") == 7 ||
+                 cb_ev_true("(== (at (at cbr 0) 'msg) \"ipc send timed out after 50 ms; connection closed\")");
+    int64_t sent = atomic_load(&fp->sent);
+
+    if (h >= 0 && ray_ipc_handle_serial(h) != 0) ray_ipc_close(h);
+    if (hq >= 0) ray_ipc_close(hq);
+    ray_thread_join(fp->tid);
+    ray_sock_close(fp->lfd);
+    cbpeer_stop(q);
+    free(fp); free(q);
+    if (fn && RAY_IS_ERR(fn)) ray_error_free(fn); else if (fn) ray_release(fn);
+
+    TEST_ASSERT(acc, "requests accepted");
+    TEST_ASSERT(served, "the timer ran and the other upstream answered");
+    TEST_ASSERT_FMT(flooding == 1, "the peer was still flooding then (%lld posts sent)", (long long)sent);
+    TEST_ASSERT_FMT(tick >= 150 && tick < 1500, "the 150 ms timer fired at %lld ms", (long long)tick);
+    TEST_ASSERT_FMT(qms >= 0 && qms < 1500, "the other upstream's reply came at %lld ms", (long long)qms);
+    TEST_ASSERT(ended, "the flooded request ended");
+    TEST_ASSERT_EQ_I(calls, 1);
+    TEST_ASSERT(value, "with its reply or its timeout");
+    PASS();
+}
+
+/* A peer that reads the header of a large request and then sends sync
+ * requests back without reading anything: the replies queue behind the
+ * request's unwritten bytes.  With an 8 MB backlog limit (.ipc.txlimit),
+ * reads of the connection pause once the queue is past it, so it grows by
+ * at most one 800 KB reply past the limit, and the peer's later requests
+ * wait in the socket.  The loop goes on meanwhile.  When the peer reads,
+ * the queue drains, reads resume and every request is answered, in order,
+ * then the peer's reply reaches the callback.
+ *
+ * `waiting`: a second request, of 4.8 MB, waits its turn meanwhile, with a
+ * 16 MB limit: it goes on the queue later, so it counts towards the limit
+ * now, as it did when it was admitted.
+ * `post`: a post empties the queue itself, waiting for the peer, instead of
+ * the loop: reads resume then too.
+ * `small`: the first request goes out whole, so nothing is queued when the
+ * first reply is written. */
+typedef struct {
+    ray_sock_t   lfd;
+    uint16_t     port;
+    int          n_req;
+    int          hold_ms;   /* reads nothing for so long at most, 0: 20 s */
+    int          pre;       /* requests read whole and answered before all that */
+    uint8_t      req[256];
+    size_t       req_len;
+    uint8_t      reply[64];
+    size_t       reply_len;
+    _Atomic int  asked;
+    _Atomic int  drain;
+    _Atomic int  replies;
+    _Atomic int  posts;
+    _Atomic int  answered;
+    ray_thread_t tid;
+} backpeer_t;
+
+static void backpeer_thread(void* arg) {
+    backpeer_t* p = (backpeer_t*)arg;
+    ray_sock_t c = test_peer_accept(p->lfd);
+    if (c == RAY_INVALID_SOCK) return;
+    ray_sock_set_blocking(c);
+    struct timeval tv = { 10, 0 };
+    setsockopt((int)c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    { int one = 1; setsockopt((int)c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+    uint8_t hs[2];
+    if (recv((int)c, hs, 2, MSG_WAITALL) != 2) { ray_sock_close(c); return; }
+    uint8_t resp[2] = { RAY_SERDE_WIRE_VERSION, 0x00 };
+    cbpeer_send(c, resp, 2);
+    static uint8_t sink[65536];
+    ray_ipc_header_t h;
+    bool good = true;
+    for (int i = 0; good && i < p->pre; i++)
+        good = recv((int)c, &h, sizeof h, MSG_WAITALL) == (ssize_t)sizeof h &&
+               h.size > 0 && h.size <= (int64_t)sizeof sink &&
+               recv((int)c, sink, (size_t)h.size, MSG_WAITALL) == (ssize_t)h.size &&
+               cbpeer_send(c, p->reply, p->reply_len) == (ssize_t)p->reply_len;
+    if (!good || recv((int)c, &h, sizeof h, MSG_WAITALL) != (ssize_t)sizeof h || h.size < 0) {
+        ray_sock_close(c);
+        return;
+    }
+    for (int i = 0; good && i < p->n_req; i++)
+        good = cbpeer_send(c, p->req, p->req_len) == (ssize_t)p->req_len;
+    atomic_store(&p->asked, 1);
+    int64_t hold_end = ray_time_now_ms() + (p->hold_ms ? p->hold_ms : 20000);
+    while (!atomic_load(&p->drain) && ray_time_now_ms() < hold_end) ray_test_sleep_ms(1);
+    /* the request's body, then a reply to each request it sent */
+    for (int64_t left = h.size; good && left > 0;) {
+        ssize_t n = recv((int)c, sink, left < (int64_t)sizeof sink ? (size_t)left : sizeof sink, 0);
+        if (n <= 0) good = false; else left -= n;
+    }
+    /* then frames until the client closes: the last reply it waits for, and
+     * any later request, is answered */
+    while (good) {
+        ray_ipc_header_t rh;
+        good = recv((int)c, &rh, sizeof rh, MSG_WAITALL) == (ssize_t)sizeof rh && rh.size >= 0;
+        for (int64_t left = good ? rh.size : 0; good && left > 0;) {
+            ssize_t n = recv((int)c, sink, left < (int64_t)sizeof sink ? (size_t)left : sizeof sink, 0);
+            if (n <= 0) good = false; else left -= n;
+        }
+        if (!good) break;
+        bool answer = rh.msgtype == RAY_IPC_MSG_SYNC;
+        if (rh.msgtype == RAY_IPC_MSG_RESP)
+            answer = atomic_fetch_add(&p->replies, 1) + 1 == p->n_req;
+        if (rh.msgtype == RAY_IPC_MSG_ASYNC) atomic_fetch_add(&p->posts, 1);
+        if (answer && cbpeer_send(c, p->reply, p->reply_len) == (ssize_t)p->reply_len)
+            atomic_fetch_add(&p->answered, 1);
+    }
+    ray_sock_close(c);
+}
+
+static test_result_t backpeer_start(backpeer_t* bp) {
+    bp->lfd = ray_sock_listen(0);
+    bp->port = bp->lfd == RAY_INVALID_SOCK ? 0 : ray_test_listen_port(bp->lfd);
+    if (!bp->port || ray_thread_create(&bp->tid, backpeer_thread, bp) != RAY_OK) {
+        if (bp->lfd != RAY_INVALID_SOCK) ray_sock_close(bp->lfd);
+        FAIL("peer");
+    }
+    PASS();
+}
+
+/* `unused`: no client connected, a connection of nothing wakes its accept. */
+static void backpeer_stop(backpeer_t* bp, bool unused) {
+    atomic_store(&bp->drain, 1);
+    if (unused) {
+        ray_sock_t s = ray_sock_connect("127.0.0.1", bp->port, 2000);
+        if (s != RAY_INVALID_SOCK) ray_sock_close(s);
+    }
+    ray_thread_join(bp->tid);
+    ray_sock_close(bp->lfd);
+}
+
+static test_result_t cb_reply_backlog(bool waiting, bool post, bool small) {
+    backpeer_t* bp = (backpeer_t*)calloc(1, sizeof(backpeer_t));
+    if (!bp) FAIL("alloc");
+    static const char rq[] = "(do (set nrev (+ nrev 1)) (til 100000))";   /* an 800 KB reply */
+    ray_t* rs = ray_str(rq, strlen(rq));
+    ray_t* seven = ray_i64(7);
+    bp->n_req = 40;
+    bp->req_len = cb_frame(bp->req, sizeof bp->req, RAY_IPC_MSG_SYNC, rs);
+    bp->reply_len = cb_frame(bp->reply, sizeof bp->reply, RAY_IPC_MSG_RESP, seven);
+    ray_release(rs); ray_release(seven);
+    ray_t* rv = ray_eval_str("(til 100000)");
+    const int64_t reply_bytes = (int64_t)sizeof(ray_ipc_header_t) + ray_serde_size(rv);   /* raw on loopback */
+    drop(rv);
+    test_result_t st = bp->req_len && bp->reply_len ? backpeer_start(bp) : (test_result_t){ TEST_FAIL, "frames" };
+    if (st.status != TEST_PASS) { free(bp); return st; }
+
+    const int64_t limit = waiting ? 16 << 20 : 8 << 20;
+    int64_t h = ray_ipc_connect("127.0.0.1", bp->port, NULL, NULL, 2000);
+    ray_err_t le = h >= 0 ? ray_ipc_tx_limit_set_handle(h, limit, 0) : RAY_ERR_IO;
+    ray_t* z = ray_eval_str("(do (set nrev 0) (set tick -1) (.time.timer.set 300 1 (fn [x] (set tick 1))) null)");
+    if (z && RAY_IS_ERR(z)) ray_error_free(z); else if (z) ray_release(z);
+    ray_t* fn = cb_log_fn();
+    /* 7.2 MB, raw on loopback: more than the socket takes */
+    ray_t* big = small ? ray_i64(1) : ray_eval_str("(til 900000)");
+    bool acc = le == RAY_OK && cb_send(h, big, fn, 0);
+    if (big && !RAY_IS_ERR(big)) ray_release(big);
+    int64_t wait_bytes = 0;
+    if (waiting) {
+        ray_t* next = ray_eval_str("(til 600000)");   /* 4.8 MB */
+        wait_bytes = (int64_t)sizeof(ray_ipc_header_t) + ray_serde_size(next);
+        acc = acc && cb_send(h, next, fn, 0);
+        if (next && !RAY_IS_ERR(next)) ray_release(next);
+    }
+    ray_ipc_tx_info_t ti;
+    int64_t queued_sent = -1;
+    if (acc && ray_ipc_tx_info(h, &ti) == RAY_OK) queued_sent = ti.queued_bytes;
+    if (small ? queued_sent != 0 : queued_sent <= 0) acc = false;
+    int64_t until = ray_time_now_ms() + 5000;
+    while (acc && !atomic_load(&bp->asked) && ray_time_now_ms() < until) ray_test_sleep_ms(1);
+    /* the loop runs while the peer reads nothing */
+    bool ticked = acc && cb_pump_until("(>= tick 0)", 5000);
+    ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 200);
+    int64_t nrev_held = cb_ev_i64("nrev");
+    int64_t queued_held = -1, hwm_held = -1;
+    if (h >= 0 && ray_ipc_tx_info(h, &ti) == RAY_OK) {
+        queued_held = ti.queued_bytes;
+        hwm_held = ti.hwm_bytes;
+    }
+    atomic_store(&bp->drain, 1);
+    bool posted = true;
+    if (post && acc) {
+        ray_t* pm = ray_i64(1);
+        posted = ray_ipc_send_async(h, pm) == RAY_OK;
+        ray_release(pm);
+    }
+    bool done = acc && cb_pump_until(waiting ? "(== (count cbr) 2)" : "(== (count cbr) 1)", 20000);
+    int64_t got = cb_ev_i64("(at cbr 0)");
+    int64_t nrev = cb_ev_i64("nrev");
+    int64_t hwm = -1;
+    if (h >= 0 && ray_ipc_tx_info(h, &ti) == RAY_OK) hwm = ti.hwm_bytes;
+    bool open = h >= 0 && ray_ipc_handle_serial(h) != 0;
+    if (open) ray_ipc_close(h);
+    backpeer_stop(bp, h < 0);
+    int replies = atomic_load(&bp->replies), posts = atomic_load(&bp->posts);
+    int answered = atomic_load(&bp->answered);
+    free(bp);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+
+    TEST_ASSERT_FMT(acc, "request accepted (%lld bytes of it queued)", (long long)queued_sent);
+    TEST_ASSERT(ticked, "the loop ran while the peer did not read");
+    TEST_ASSERT_FMT(nrev_held > 0 && nrev_held < 40,
+                    "reads paused with the backlog past its limit (%lld of 40 requests run)", (long long)nrev_held);
+    TEST_ASSERT_FMT(queued_held + wait_bytes > limit, "past the limit (%lld bytes queued, %lld waiting)",
+                    (long long)queued_held, (long long)wait_bytes);
+    /* the waiting request waited all that while: with it, the most held at any time */
+    TEST_ASSERT_FMT(hwm_held + wait_bytes <= limit + reply_bytes,
+                    "by one reply of %lld bytes at most (high-water mark %lld bytes, %lld waiting)",
+                    (long long)reply_bytes, (long long)hwm_held, (long long)wait_bytes);
+    TEST_ASSERT_FMT(hwm <= limit + reply_bytes, "nor after (high-water mark %lld bytes)", (long long)hwm);
+    TEST_ASSERT(posted, "the post was written");
+    TEST_ASSERT_FMT(done, "reads resumed and the request ended (%lld of 40 requests run)", (long long)nrev);
+    TEST_ASSERT_EQ_I(got, 7);
+    TEST_ASSERT_EQ_I(nrev, 40);
+    TEST_ASSERT_EQ_I(replies, 40);
+    TEST_ASSERT_EQ_I(posts, post ? 1 : 0);
+    TEST_ASSERT_EQ_I(answered, waiting ? 2 : 1);
+    TEST_ASSERT(open, "the connection stayed");
+    PASS();
+}
+
+static test_result_t test_ipc_send_cb_reply_backlog_bounded(void) { return cb_reply_backlog(false, false, false); }
+static test_result_t test_ipc_send_cb_reply_backlog_waiting(void) { return cb_reply_backlog(true, false, false); }
+static test_result_t test_ipc_send_cb_reply_backlog_post(void)    { return cb_reply_backlog(false, true, false); }
+static test_result_t test_ipc_send_cb_reply_backlog_small(void)   { return cb_reply_backlog(false, false, true); }
+
+/* A request whose deadline passes while it waits its turn is never written.
+ * The peer answers whatever it reads, so a request written late would run
+ * there.  A, with no deadline, is on the wire; B, with one, and C wait.  B's
+ * passes with the loop held and A's reply here unread (`in_callback` false),
+ * or while A's callback runs: A's callback gets its reply all the same, B
+ * times out once, C fails with it, and the peer has read A's frame alone. */
+static test_result_t cb_expired_unsent(bool in_callback) {
+    cbpeer_t* p = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    TEST_ASSERT_NOT_NULL(p);
+    for (int i = 1; i <= 3; i++) {
+        ray_t* v = ray_i64(i * 10);
+        (void)cbpeer_add(p, v);
+        ray_release(v);
+    }
+    p->answer = 3;
+    p->delay_ms = in_callback ? 0 : 100;
+    test_result_t st = cbpeer_start(p);
+    if (st.status != TEST_PASS) { free(p); return st; }
+    ray_t* fn = cb_log_fn();
+    ray_t* slow = ray_eval_str("(fn [r] (do (set cbr (concat cbr (list r))) (.time.sleep 700)))");
+    int64_t h = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
+    ray_t* m = ray_i64(1);
+    int64_t frame = (int64_t)sizeof(ray_ipc_header_t) + ray_serde_size(m);
+    const int64_t limit = in_callback ? 500 : 50;
+    bool acc = cb_send(h, m, in_callback ? slow : fn, 0) && cb_send(h, m, fn, limit) && cb_send(h, m, fn, 0);
+    ray_release(m);
+    if (!in_callback) ray_test_sleep_ms(400);   /* the loop is held: A's reply arrives, B's deadline passes */
+    bool three = acc && cb_pump_until("(== (count cbr) 3)", 10000);
+    ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 100);
+    int64_t calls = cb_ev_i64("(count cbr)");
+    int64_t a = cb_ev_i64("(at cbr 0)");
+    char src[160];
+    snprintf(src, sizeof src, "(== (at (at cbr 1) 'msg) \"ipc send timed out after %lld ms; connection closed\")",
+             (long long)limit);
+    bool b = cb_ev_true(src);
+    bool c = cb_ev_true("(== (at (at cbr 2) 'msg) \"connection closed: another request on it timed out\")");
+    bool closed = h >= 0 && ray_ipc_handle_serial(h) == 0;
+    if (h >= 0 && !closed) ray_ipc_close(h);
+    if (h < 0) cbpeer_abort(p); else cbpeer_stop(p);
+    int syncs = atomic_load(&p->syncs);
+    int64_t bytes = atomic_load(&p->bytes);
+    free(p);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+    if (slow && !RAY_IS_ERR(slow)) ray_release(slow);
+
+    TEST_ASSERT(acc, "requests accepted");
+    TEST_ASSERT(three, "three callbacks ran");
+    TEST_ASSERT_EQ_I(calls, 3);
+    TEST_ASSERT_EQ_I(a, 10);
+    TEST_ASSERT(b, "the waiting request timed out");
+    TEST_ASSERT(c, "the one behind it failed with it");
+    TEST_ASSERT(closed, "the timeout closed the connection");
+    TEST_ASSERT_EQ_I(syncs, 1);
+    TEST_ASSERT_EQ_I(bytes, frame);
+    PASS();
+}
+static test_result_t test_ipc_send_cb_expired_unsent_held(void)     { return cb_expired_unsent(false); }
+static test_result_t test_ipc_send_cb_expired_unsent_callback(void) { return cb_expired_unsent(true); }
+
+/* Let one real short write through, then keep the publication queued
+ * even when admitting the request retries it. */
+static _Thread_local ray_io_fn cb_first_send;
+static int64_t cb_partial_send(int64_t fd, uint8_t* buf, int64_t len) {
+    if (!cb_first_send) { errno = EAGAIN; return -1; }
+    int64_t n = cb_first_send(fd, buf, len / 2);
+    if (n > 0) cb_first_send = NULL;
+    return n;
+}
+
+/* The same for a request that got as far as the transmit queue, behind a
+ * publication the peer has not read: with its deadline passed while the loop
+ * was held and room made since, the publication goes out and it does not. */
+static test_result_t test_ipc_send_cb_expired_unsent_queued(void) {
+    cbpeer_t* p = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    TEST_ASSERT_NOT_NULL(p);
+    ray_t* v = ray_i64(10);
+    (void)cbpeer_add(p, v);
+    ray_release(v);
+    p->answer = 1;
+    atomic_store(&p->hold, 1);
+    test_result_t st = cbpeer_start(p);
+    if (st.status != TEST_PASS) { free(p); return st; }
+    ray_t* fn = cb_log_fn();
+    int64_t h = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
+    ray_t* pub = ray_eval_str("(til 128)");
+    const int64_t pub_bytes = (int64_t)sizeof(ray_ipc_header_t) + ray_serde_size(pub);
+    ray_poll_frame_t* frame = NULL;
+    ray_err_t fe = ray_ipc_frame_async_at(pub, RAY_IPC_COMPRESS_NEVER, &frame);
+    drop(pub);
+    ray_ipc_tx_info_t ti = {0};
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    ray_selector_t* sel = ray_poll_get(poll, h);
+    uint64_t serial = sel ? sel->serial : 0;
+    ray_io_fn send_fn = sel ? sel->tx.send_fn : NULL;
+    cb_first_send = send_fn;
+    if (sel) sel->tx.send_fn = cb_partial_send;
+    int sent = send_fn && fe == RAY_OK && ray_ipc_try_send_frame(h, frame) == RAY_OK;
+    ray_t* m = ray_i64(1);
+    bool acc = sent && cb_send(h, m, fn, 50);
+    ray_release(m);
+    int64_t frames = acc && ray_ipc_tx_info(h, &ti) == RAY_OK ? ti.queued_frames : -1;
+    sel = ray_poll_still(poll, h, serial);
+    ray_poll_buf_t* head = sel ? sel->tx.buf : NULL;
+    int64_t in_socket = head ? head->offset : 0;
+    bool partial = head && head->size == pub_bytes && in_socket > 0 && in_socket < pub_bytes;
+    bool unsent = head && head->next && head->next == sel->tx.timed && head->next->offset == 0;
+
+    /* Hold the loop past expiry and drain the prefix so the writable
+     * flush has room for both the rest of the publication and the request. */
+    atomic_store(&p->hold, 0);
+    ray_test_sleep_ms(100);
+    for (int i = 0; i < 20000 && atomic_load(&p->bytes) < in_socket; i++) ray_test_sleep_ms(1);
+    bool drained = atomic_load(&p->bytes) == in_socket;
+    if (sel) sel->tx.send_fn = send_fn;
+    cb_first_send = NULL;
+    bool one = acc && cb_pump_until("(== (count cbr) 1)", 10000);
+    ray_poll_run_for(poll, 50);
+    int64_t calls = cb_ev_i64("(count cbr)");
+    bool io = cb_ev_true("(== (at (at cbr 0) 'code) 'io)");
+    bool timed = cb_ev_true("(== (at (at cbr 0) 'msg) \"ipc send timed out after 50 ms; connection closed\")");
+    bool closed = h >= 0 && ray_ipc_handle_serial(h) == 0;
+    if (h >= 0 && !closed) ray_ipc_close(h);
+    if (h < 0) cbpeer_abort(p); else cbpeer_stop(p);
+    int syncs = atomic_load(&p->syncs), asyncs = atomic_load(&p->asyncs);
+    int64_t bytes = atomic_load(&p->bytes);
+    free(p);
+    if (frame) ray_poll_frame_release(frame);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+
+    TEST_ASSERT(acc, "request accepted behind a queued publication");
+    TEST_ASSERT_EQ_I(frames, 2);
+    TEST_ASSERT(partial, "the publication was partially written");
+    TEST_ASSERT(unsent, "the timed request was wholly unsent");
+    TEST_ASSERT_FMT(drained, "the peer read the %lld bytes the socket took", (long long)in_socket);
+    TEST_ASSERT(one, "its callback ran");
+    TEST_ASSERT_EQ_I(calls, 1);
+    TEST_ASSERT(io, "the callback reported io");
+    TEST_ASSERT(timed, "it timed out");
+    TEST_ASSERT(closed, "the timeout closed the connection");
+    TEST_ASSERT_EQ_I(bytes, pub_bytes);
+    TEST_ASSERT_EQ_I(asyncs, sent);
+    TEST_ASSERT_EQ_I(syncs, 0);
+    PASS();
+}
+
+/* The peer reads a small request, which goes out whole, asks for 32 MB back
+ * and then reads nothing: nothing was queued on the connection, and the
+ * reply is not waited for either.  A 100 ms timer fires on time with the rest
+ * of the reply queued; when the peer reads, the whole reply arrives, and its
+ * own reply reaches the callback. */
+static test_result_t test_ipc_send_cb_reverse_write_yields(void) {
+    backpeer_t* bp = (backpeer_t*)calloc(1, sizeof(backpeer_t));
+    if (!bp) FAIL("alloc");
+    static const char rq[] = "(til 4000000)";
+    ray_t* rs = ray_str(rq, strlen(rq));
+    ray_t* seven = ray_i64(7);
+    bp->n_req = 1;
+    bp->hold_ms = 900;   /* a loop held on the peer is let go then, and the test fails */
+    bp->req_len = cb_frame(bp->req, sizeof bp->req, RAY_IPC_MSG_SYNC, rs);
+    bp->reply_len = cb_frame(bp->reply, sizeof bp->reply, RAY_IPC_MSG_RESP, seven);
+    ray_release(rs); ray_release(seven);
+    test_result_t st = bp->req_len && bp->reply_len ? backpeer_start(bp) : (test_result_t){ TEST_FAIL, "frames" };
+    if (st.status != TEST_PASS) { free(bp); return st; }
+
+    int64_t h = ray_ipc_connect("127.0.0.1", bp->port, NULL, NULL, 2000);
+    ray_t* fn = cb_log_fn();
+    ray_t* m = ray_i64(1);
+    bool acc = cb_send(h, m, fn, 0);
+    ray_release(m);
+    ray_ipc_tx_info_t ti = {0};
+    int64_t queued_sent = acc && ray_ipc_tx_info(h, &ti) == RAY_OK ? ti.queued_bytes : -1;
+    int64_t until = ray_time_now_ms() + 5000;
+    while (acc && !atomic_load(&bp->asked) && ray_time_now_ms() < until) ray_test_sleep_ms(1);
+    ray_t* z = ray_eval_str("(do (set tick -1) (set t0 (.time.mono)) "
+                            "(.time.timer.set 100 1 (fn [x] (set tick (- (.time.mono) t0)))) null)");
+    drop(z);
+    bool ticked = acc && cb_pump_until("(>= tick 0)", 20000);
+    int64_t tick = cb_ev_i64("tick");
+    int64_t queued = h >= 0 && ray_ipc_tx_info(h, &ti) == RAY_OK ? ti.queued_bytes : -1;
+    atomic_store(&bp->drain, 1);
+    bool done = acc && cb_pump_until("(== (count cbr) 1)", 20000);
+    int64_t got = cb_ev_i64("(at cbr 0)");
+    bool open = h >= 0 && ray_ipc_handle_serial(h) != 0;
+    if (open) ray_ipc_close(h);
+    backpeer_stop(bp, h < 0);
+    int replies = atomic_load(&bp->replies);
+    free(bp);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+
+    TEST_ASSERT(acc, "request accepted");
+    TEST_ASSERT_EQ_I(queued_sent, 0);
+    TEST_ASSERT(ticked, "the timer fired");
+    TEST_ASSERT_FMT(tick >= 100 && tick < 600, "the 100 ms timer fired at %lld ms", (long long)tick);
+    TEST_ASSERT_FMT(queued > 0, "the rest of the reply was queued (%lld bytes)", (long long)queued);
+    TEST_ASSERT(done, "the request ended");
+    TEST_ASSERT_EQ_I(got, 7);
+    TEST_ASSERT_EQ_I(replies, 1);
+    TEST_ASSERT(open, "the connection stayed");
+    PASS();
+}
+
+/* A peer that answers a large request having read its header alone, then
+ * reads nothing until after the request's deadline.  The request has ended
+ * with that reply, so its deadline ends nothing any more: the rest of its
+ * frame is written when the peer reads, and the next request is answered. */
+static test_result_t test_ipc_send_cb_early_reply(void) {
+    backpeer_t* bp = (backpeer_t*)calloc(1, sizeof(backpeer_t));
+    if (!bp) FAIL("alloc");
+    ray_t* five = ray_i64(5);
+    ray_t* seven = ray_i64(7);
+    bp->n_req = 1;       /* what it sends at once is the reply */
+    bp->hold_ms = 600;
+    bp->req_len = cb_frame(bp->req, sizeof bp->req, RAY_IPC_MSG_RESP, five);
+    bp->reply_len = cb_frame(bp->reply, sizeof bp->reply, RAY_IPC_MSG_RESP, seven);
+    ray_release(five); ray_release(seven);
+    test_result_t st = bp->req_len && bp->reply_len ? backpeer_start(bp) : (test_result_t){ TEST_FAIL, "frames" };
+    if (st.status != TEST_PASS) { free(bp); return st; }
+    int64_t h = ray_ipc_connect("127.0.0.1", bp->port, NULL, NULL, 2000);
+    ray_t* fn = cb_log_fn();
+    ray_t* big = ray_eval_str("(til 2000000)");   /* 16 MB: more than the socket takes */
+    ray_t* m = ray_i64(1);
+    bool acc = cb_send(h, big, fn, 300);
+    bool one = acc && cb_pump_until("(== (count cbr) 1)", 5000);
+    ray_ipc_tx_info_t ti = {0};
+    int64_t queued = one && ray_ipc_tx_info(h, &ti) == RAY_OK ? ti.queued_bytes : -1;
+    bool next = one && cb_send(h, m, fn, 0);
+    bool two = next && cb_pump_until("(== (count cbr) 2)", 5000);
+    int64_t a = cb_ev_i64("(at cbr 0)"), b = cb_ev_i64("(at cbr 1)");
+    drop(big);
+    ray_release(m);
+    if (h >= 0 && ray_ipc_handle_serial(h) != 0) ray_ipc_close(h);
+    backpeer_stop(bp, h < 0);
+    free(bp);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+    TEST_ASSERT(one, "the first callback ran");
+    TEST_ASSERT_EQ_I(a, 5);
+    TEST_ASSERT_FMT(queued > 0, "the rest of its frame is queued (%lld bytes)", (long long)queued);
+    TEST_ASSERT(two, "the rest was written and the next request answered");
+    TEST_ASSERT_EQ_I(b, 7);
+    PASS();
+}
+
+/* A blocking send on a connection used for .ipc.send.cb before: its peer
+ * asks for 32 MB back and reads nothing for 300 ms.  No loop runs to write
+ * a queue while the send waits, so the wait writes that reply whole itself,
+ * as on any connection, and then gets its own. */
+static test_result_t test_ipc_send_cb_reverse_write_blocking(void) {
+    backpeer_t* bp = (backpeer_t*)calloc(1, sizeof(backpeer_t));
+    if (!bp) FAIL("alloc");
+    static const char rq[] = "(til 4000000)";
+    ray_t* rs = ray_str(rq, strlen(rq));
+    ray_t* seven = ray_i64(7);
+    bp->pre = 1;
+    bp->n_req = 1;
+    bp->hold_ms = 300;
+    bp->req_len = cb_frame(bp->req, sizeof bp->req, RAY_IPC_MSG_SYNC, rs);
+    bp->reply_len = cb_frame(bp->reply, sizeof bp->reply, RAY_IPC_MSG_RESP, seven);
+    ray_release(rs); ray_release(seven);
+    test_result_t st = bp->req_len && bp->reply_len ? backpeer_start(bp) : (test_result_t){ TEST_FAIL, "frames" };
+    if (st.status != TEST_PASS) { free(bp); return st; }
+    int64_t h = ray_ipc_connect("127.0.0.1", bp->port, NULL, NULL, 2000);
+    ray_t* fn = cb_log_fn();
+    ray_t* m = ray_i64(1);
+    bool one = cb_send(h, m, fn, 0) && cb_pump_until("(== (count cbr) 1)", 5000);
+    ray_t* r = one ? ray_ipc_send_timeout(h, m, 5000) : NULL;
+    int64_t got = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 ? r->i64 : -1;
+    drop(r);
+    ray_release(m);
+    if (h >= 0 && ray_ipc_handle_serial(h) != 0) ray_ipc_close(h);
+    backpeer_stop(bp, h < 0);
+    int replies = atomic_load(&bp->replies);
+    free(bp);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+    TEST_ASSERT(one, "the request with a callback ended");
+    TEST_ASSERT_EQ_I(got, 7);
+    TEST_ASSERT_EQ_I(replies, 1);
+    PASS();
+}
+
+/* The reply this side owes the peer's reverse request, on a connection used
+ * for .ipc.send.cb, cannot go out: its write fails (EPIPE, from a stubbed
+ * send: no real peer has to vanish), it cannot be framed, or no queue node
+ * can be had for it (debug seam).  None waits on the peer, and none leaves
+ * the stream short a reply: the connection closes, and the request sent
+ * with a callback, untimed so nothing else would end it, gets `io` once. */
+static int64_t cb_epipe_send(int64_t fd, uint8_t* buf, int64_t len) {
+    (void)fd; (void)buf; (void)len;
+    errno = EPIPE;
+    return -1;
+}
+
+static test_result_t cb_reverse_reply_fails(int how) {
+    backpeer_t* bp = (backpeer_t*)calloc(1, sizeof(backpeer_t));
+    if (!bp) FAIL("alloc");
+    static const char rq[] = "(+ 1 2)";
+    ray_t* rs = ray_str(rq, strlen(rq));
+    ray_t* seven = ray_i64(7);
+    bp->n_req = 1;
+    bp->req_len = cb_frame(bp->req, sizeof bp->req, RAY_IPC_MSG_SYNC, rs);
+    bp->reply_len = cb_frame(bp->reply, sizeof bp->reply, RAY_IPC_MSG_RESP, seven);
+    ray_release(rs); ray_release(seven);
+    test_result_t st = bp->req_len && bp->reply_len ? backpeer_start(bp) : (test_result_t){ TEST_FAIL, "frames" };
+    if (st.status != TEST_PASS) { free(bp); return st; }
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    int64_t h = ray_ipc_connect("127.0.0.1", bp->port, NULL, NULL, 2000);
+    ray_t* fn = cb_log_fn();
+    ray_t* m = ray_i64(1);
+    bool acc = cb_send(h, m, fn, 0);
+    ray_release(m);
+    ray_selector_t* sel = acc ? ray_poll_get(poll, h) : NULL;
+    if (sel && how == 0) sel->tx.send_fn = cb_epipe_send;   /* freed with the selector */
+    if (acc && how > 0) ray_ipc_reply_fault_for_test(how);
+    atomic_store(&bp->drain, 1);
+    bool ended = acc && cb_pump_until("(== (count cbr) 1)", 5000);
+    ray_ipc_reply_fault_for_test(0);
+    ray_poll_run_for(poll, 50);   /* a second call would show here */
+    int64_t calls = cb_ev_i64("(count cbr)");
+    bool io = cb_ev_true("(== (at (at cbr 0) 'code) 'io)");
+    bool closed = h >= 0 && ray_ipc_handle_serial(h) == 0;
+    int64_t pending = poll->cb_pending;
+    if (h >= 0 && !closed) ray_ipc_close(h);
+    backpeer_stop(bp, h < 0);
+    free(bp);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+    TEST_ASSERT(acc, "request accepted");
+    TEST_ASSERT_FMT(ended, "the callback ran (case %d: %lld calls, handle %s)",
+                    how, (long long)calls, closed ? "closed" : "open");
+    TEST_ASSERT_EQ_I(calls, 1);
+    TEST_ASSERT(io, "the callback got `io`");
+    TEST_ASSERT(closed, "the connection closed");
+    TEST_ASSERT_EQ_I(pending, 0);
+    PASS();
+}
+/* An accepted request whose own write fails at once (EPIPE, from a stubbed
+ * send: no real peer has to vanish) closes the connection inside the call:
+ * its callback runs, once, with `io`, before .ipc.send.cb returns its null,
+ * and `(.ipc.handle)` in it is the handle the request was sent on. */
+static test_result_t test_ipc_send_cb_write_fails_at_once(void) {
+    cbpeer_t* peer = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    TEST_ASSERT_NOT_NULL(peer);
+    test_result_t st = cbpeer_start(peer);
+    if (st.status != TEST_PASS) { free(peer); return st; }
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    int64_t h = ray_ipc_connect("127.0.0.1", peer->port, NULL, NULL, 2000);
+    ray_t* fn = ray_eval_str("(do (set cbr (list)) (set cbh -2) "
+                             "(fn [r] (set cbh (.ipc.handle)) (set cbr (concat cbr (list r)))))");
+    ray_selector_t* sel = h >= 0 ? ray_poll_get(poll, h) : NULL;
+    if (sel) sel->tx.send_fn = cb_epipe_send;   /* freed with the selector */
+    ray_t* m = ray_i64(1);
+    bool acc = sel && cb_send(h, m, fn, 0);
+    ray_release(m);
+    int64_t calls = cb_ev_i64("(count cbr)");   /* before the loop runs at all */
+    int64_t cbh = cb_ev_i64("cbh");
+    bool io = cb_ev_true("(== (at (at cbr 0) 'code) 'io)");
+    bool closed = h >= 0 && ray_ipc_handle_serial(h) == 0;
+    ray_poll_run_for(poll, 20);
+    int64_t later = cb_ev_i64("(count cbr)");
+    int64_t pending = poll->cb_pending;
+    if (h >= 0 && !closed) ray_ipc_close(h);
+    if (h < 0) cbpeer_abort(peer); else cbpeer_stop(peer);
+    free(peer);
+    if (fn && RAY_IS_ERR(fn)) ray_error_free(fn); else if (fn) ray_release(fn);
+    TEST_ASSERT(acc, "request accepted: .ipc.send.cb returned null");
+    TEST_ASSERT_EQ_I(calls, 1);
+    TEST_ASSERT_EQ_I(cbh, h);
+    TEST_ASSERT(io, "the callback got `io`");
+    TEST_ASSERT(closed, "the connection closed inside the call");
+    TEST_ASSERT_EQ_I(later, 1);
+    TEST_ASSERT_EQ_I(pending, 0);
+    PASS();
+}
+static test_result_t test_ipc_send_cb_reverse_reply_epipe(void)    { return cb_reverse_reply_fails(0); }
+static test_result_t test_ipc_send_cb_reverse_reply_noframe(void)  { return cb_reverse_reply_fails(1); }
+static test_result_t test_ipc_send_cb_reverse_reply_nonode(void)   { return cb_reverse_reply_fails(2); }
+
+/* A server that asks for 32 MB back while it evaluates this side's request
+ * gets it whole, whether the request was sent with a callback (the loop
+ * writes the rest of the reply) or, on the same connection after it, by a
+ * blocking send, whose wait runs no loop and so writes the reply itself.
+ * Over TCP, and over shared memory where the connection moves to it. */
+static test_result_t test_ipc_send_cb_reverse_write_whole(void) {
+    static const char dir[] = "/tmp/ipc_scb_whole_srv";
+    uint16_t port = serve_server(dir);
+    if (!port) FAIL("server did not start");
+    static const char ask[] = "(count (.ipc.send (.ipc.handle) \"(til 4000000)\" 5000))";
+    const int policies[2] = { RAY_IPC_XPORT_TCP, RAY_IPC_XPORT_AUTO };
+    bool acc[2] = { false, false };
+    int64_t by_cb[2] = { 0, 0 }, by_send[2] = { 0, 0 };
+    for (int i = 0; i < 2; i++) {
+        ray_ipc_xport_policy_set(policies[i]);
+        int64_t h = connect_retry(port);
+        ray_t* fn = cb_log_fn();
+        ray_t* m = ray_str(ask, strlen(ask));
+        acc[i] = cb_send(h, m, fn, 0);
+        if (acc[i]) (void)cb_pump_until("(== (count cbr) 1)", 10000);
+        by_cb[i] = cb_ev_i64("(at cbr 0)");
+        ray_t* r = h >= 0 ? ray_ipc_send_timeout(h, m, 10000) : NULL;
+        by_send[i] = r && !RAY_IS_ERR(r) && r->type == -RAY_I64 ? r->i64 : -1;
+        drop(r);
+        ray_release(m);
+        if (h >= 0) ray_ipc_close(h);
+        if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+    }
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_AUTO);
+    serve_stop(dir);
+    for (int i = 0; i < 2; i++) {
+        TEST_ASSERT(acc[i], "request accepted");
+        TEST_ASSERT_EQ_I(by_cb[i], 4000000);
+        TEST_ASSERT_EQ_I(by_send[i], 4000000);
+    }
+    PASS();
+}
+
+/* Publish `frame` on `h`, whose peer reads nothing, until the kernel has
+ * taken all it will and the queue stands: tried with writes, as a publication
+ * tries, since a socket takes a little before it says it is writable. */
+static bool cb_tx_stand(int64_t h, ray_poll_frame_t* frame, ray_ipc_tx_info_t* ti) {
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    int64_t last = 0;
+    for (int i = 0, same = 0; i < 20000 && same < 20; i++) {
+        ray_selector_t* sel = ray_poll_get(poll, h);
+        if (!sel || ray_poll_tx_flush(poll, sel) < 0 || ray_ipc_tx_info(h, ti) != RAY_OK) return false;
+        same = ti->queued_bytes == last ? same + 1 : 0;
+        last = ti->queued_bytes;
+        if (last > 0) ray_test_sleep_ms(5);
+        else if (ray_ipc_try_send_frame(h, frame) != RAY_OK) return false;
+        else same = 0;
+    }
+    return ti->queued_bytes > 0;
+}
+
+/* A publication is admitted against the same backlog as a request sent with
+ * a callback: bytes and frames queued, and the requests waiting their turn,
+ * each counted once.  The peer reads nothing.  First with two requests
+ * waiting behind the one written; then, on a new connection, with the one
+ * request itself in the queue, where it counts as queued and not again. */
+static test_result_t test_ipc_send_cb_multicast_backlog(void) {
+    enum { WAITING, QUEUED, CASES };
+    const char* names[CASES] = { "two waiting", "one queued" };
+    ray_t* pub = ray_eval_str("(til 8000)");
+    ray_poll_frame_t* frame = NULL;
+    ray_err_t fe = ray_ipc_frame_async_at(pub, RAY_IPC_COMPRESS_NEVER, &frame);
+    drop(pub);
+    TEST_ASSERT_EQ_I(fe, RAY_OK);
+    for (int k = 0; k < CASES; k++) {
+        cbpeer_t* p = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+        TEST_ASSERT_NOT_NULL(p);
+        atomic_store(&p->hold, 1);
+        test_result_t st = cbpeer_start(p);
+        if (st.status != TEST_PASS) { free(p); return st; }
+        ray_t* fn = cb_log_fn();
+        int64_t h = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
+        ray_t* m = ray_i64(1);
+        ray_t* big = ray_eval_str("(til 900000)");   /* 7.2 MB, raw on loopback */
+        const int64_t big_frame = (int64_t)sizeof(ray_ipc_header_t) + ray_serde_size(big);
+        bool acc = k == QUEUED || (cb_send(h, m, fn, 0) && cb_send(h, big, fn, 0) && cb_send(h, big, fn, 0));
+        ray_ipc_tx_info_t ti = {0};
+        acc = acc && cb_tx_stand(h, frame, &ti);
+        if (k == QUEUED) acc = acc && cb_send(h, m, fn, 0) && ray_ipc_tx_info(h, &ti) == RAY_OK && ti.queued_frames > 1;
+        const int64_t wait_bytes = k == WAITING ? 2 * big_frame : 0, wait_frames = k == WAITING ? 2 : 0;
+        /* one byte short of the next frame, one frame short of it, then room for just one */
+        const int64_t need = ti.queued_bytes + wait_bytes + frame->size, count = ti.queued_frames + wait_frames;
+        const int64_t queued = ti.queued_frames;
+        ray_err_t over_bytes = RAY_OK, over_frames = RAY_OK, fits = RAY_ERR_IO, full = RAY_OK;
+        if (acc) {
+            ray_ipc_tx_limit_set_handle(h, need - 1, 0);
+            over_bytes = ray_ipc_try_send_frame(h, frame);
+            ray_ipc_tx_limit_set_handle(h, need, count);
+            over_frames = ray_ipc_try_send_frame(h, frame);
+            ray_ipc_tx_limit_set_handle(h, need, count + 1);
+            fits = ray_ipc_try_send_frame(h, frame);
+            full = ray_ipc_try_send_frame(h, frame);
+        }
+        int64_t after = ray_ipc_tx_info(h, &ti) == RAY_OK ? ti.queued_frames : -1;
+        ray_release(m);
+        drop(big);
+        atomic_store(&p->hold, 0);
+        if (h >= 0) ray_ipc_close(h);
+        if (h < 0) cbpeer_abort(p); else cbpeer_stop(p);
+        free(p);
+        if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+
+        TEST_ASSERT_FMT(acc, "%s: the backlog stands (%lld frames)", names[k], (long long)queued);
+        TEST_ASSERT_FMT(over_bytes == RAY_ERR_IO, "%s: one byte past the limit is refused (%d)", names[k], (int)over_bytes);
+        TEST_ASSERT_FMT(over_frames == RAY_ERR_IO, "%s: one frame past the limit is refused (%d)", names[k], (int)over_frames);
+        TEST_ASSERT_FMT(fits == RAY_OK, "%s: what just fits is taken (%d)", names[k], (int)fits);
+        TEST_ASSERT_FMT(full == RAY_ERR_IO, "%s: the next is refused (%d)", names[k], (int)full);
+        TEST_ASSERT_FMT(after == queued + 1, "%s: one frame joined (%lld to %lld)", names[k], (long long)queued, (long long)after);
+    }
+    ray_poll_frame_release(frame);
+    PASS();
+}
+
+/* A request that closes a connection with two requests waiting on it runs
+ * their callbacks inside itself.  They are not part of it: each runs to its
+ * end past the request's --query-time, --query-mem or its client's cancel
+ * (the counter ends at 22), and the request answers for itself afterwards:
+ * its deadline ran on, its bytes are the ones it had, the cancel is its. */
+typedef struct {
+    const char* name;
+    const char* work;       /* what a callback does between its two steps */
+    const char* before;     /* the request, before the close ... */
+    const char* after;      /* ... and after it; its value */
+    const char* want;
+    int64_t     time_ms;    /* --query-time and --query-mem, 0: none */
+    int64_t     mem;
+    int         cancel_ms;  /* the client cancels this long after it asked */
+} cb_outer_case_t;
+
+typedef struct { ray_sock_t s; int ms; } cb_oob_t;
+static void cb_oob_thread(void* arg) {
+    const cb_oob_t* o = (const cb_oob_t*)arg;
+    ray_test_sleep_ms(o->ms);
+    ray_sock_send_oob(o->s, '!');
+}
+
+static test_result_t test_ipc_send_cb_close_inside_limits(void) {
+#define CB_KEEP(name, n) "(set " name " (concat (til " n ") 1))"
+    static const cb_outer_case_t k[] = {
+        { "past the deadline", "(.time.sleep 80)", "0", "(.time.sleep 3000) 43", "R:err:limit", 100, 0, 0 },
+        { "within the deadline", "(.time.sleep 80)", "0", "(+ n 21)", "R:43", 20000, 0, 0 },
+        /* 48 MB in each callback, 12 MB kept by the request, 40 MB allowed */
+        { "within the memory", CB_KEEP("CBV", "6000000") " (set CBV 0)", CB_KEEP("OV", "1500000"),
+          "(+ n 21)", "R:43", 0, 40 << 20, 0 },
+        /* 20 MB kept, then 16 MB made in two copies: 52 MB at the peak, by
+         * the count the request had before the close, and 32 MB without it */
+        { "past the memory", CB_KEEP("CBV", "6000000") " (set CBV 0)", CB_KEEP("OV", "2500000"),
+          CB_KEEP("OW", "2000000") " 43", "R:err:limit", 0, 42 << 20, 0 },
+        { "cancelled", "(.time.sleep 200)", "0", "(.time.sleep 3000) 43", "R:err:cancel", 0, 0, 100 },
+    };
+#undef CB_KEEP
+    int64_t l = dq_listen();
+    TEST_ASSERT(l >= 0, "listening");
+    test_result_t res = { TEST_PASS, NULL };
+    for (size_t i = 0; i < sizeof k / sizeof *k && res.status == TEST_PASS; i++) {
+        cbpeer_t* p = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));   /* answers nothing */
+        TEST_ASSERT_NOT_NULL(p);
+        res = cbpeer_start(p);
+        if (res.status != TEST_PASS) { free(p); break; }
+        dq_client_t a;
+        bool up = dq_connect(l, &a);
+        int64_t h = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
+        char src[512], fr[DEFER_FRAME_CAP] = "";
+        snprintf(src, sizeof src, "(do (set n 0) (set OV 0) (set OW 0) (set HU %lld) "
+                 "(fn [r] (do (set n (+ n 1)) %s (set n (+ n 10)))))", (long long)h, k[i].work);
+        ray_t* fn = ray_eval_str(src);
+        ray_t* m = ray_i64(1);
+        bool acc = up && cb_send(h, m, fn, 0) && cb_send(h, m, fn, 0);
+        ray_release(m);
+        ray_query_time_set_limit(k[i].time_ms);
+        ray_query_mem_set_limit(k[i].mem);
+        snprintf(src, sizeof src, "(do %s (.ipc.close HU) %s)", k[i].before, k[i].after);
+        bool asked = acc && dq_ask(&a, src) && dq_arrived(&a, 0);
+        cb_oob_t oob = { a.s, k[i].cancel_ms };
+        ray_thread_t ot;
+        bool cancels = asked && oob.ms > 0 && ray_thread_create(&ot, cb_oob_thread, &oob) == RAY_OK;
+        int64_t t0 = ray_time_now_ms();
+        bool answered = asked && dq_pump_readable(&a);
+        int64_t took = ray_time_now_ms() - t0;
+        ray_query_time_set_limit(0);
+        ray_query_mem_set_limit(0);
+        if (cancels) ray_thread_join(ot);
+        bool got = answered && defer_fifo_frame(a.s, fr, sizeof fr);
+        int64_t n = cb_ev_i64("n");
+        bool closed = h >= 0 && ray_ipc_handle_serial(h) == 0;   /* the request's .ipc.close ran */
+        drop(ray_eval_str("(do (set OV 0) (set OW 0) null)"));
+        if (up) { ray_ipc_close(a.h); ray_sock_close(a.s); }
+        if (h >= 0 && ray_ipc_handle_serial(h) != 0) ray_ipc_close(h);
+        if (h < 0) cbpeer_abort(p); else cbpeer_stop(p);
+        free(p);
+        if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+        if (!acc || (oob.ms > 0 && !cancels)) { res = (test_result_t){ TEST_FAIL, "set up" }; break; }
+        TEST_ASSERT_FMT(n == 22, "%s: both callbacks completed (counter %lld; .ipc.close %s; "
+                        "the request answered %.60s)", k[i].name, (long long)n,
+                        closed ? "ran" : "did not run", got ? fr : "nothing");
+        TEST_ASSERT_FMT(got && strcmp(fr, k[i].want) == 0, "%s: the request answered %.60s, not %s",
+                        k[i].name, got ? fr : "nothing", k[i].want);
+        TEST_ASSERT_FMT(took < 2500, "%s: it took %lld ms", k[i].name, (long long)took);
+    }
+    dq_end();
+    return res;
+}
+
+/* The same for what the request had already when it closed the connection: a
+ * process cancel (a Ctrl-C, or the one --query-mem raises) pending then does
+ * not stop the callbacks and is still pending after them, and a journaled
+ * request's mark is not theirs. */
+static test_result_t test_ipc_send_cb_close_inside_cancelled(void) {
+#ifdef DEBUG
+    cbpeer_t* p = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));   /* answers nothing */
+    TEST_ASSERT_NOT_NULL(p);
+    test_result_t st = cbpeer_start(p);
+    if (st.status != TEST_PASS) { free(p); return st; }
+    int64_t h = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
+    ray_t* fn = ray_eval_str("(do (set n 0) (set aj (list)) (fn [r] (do (set n (+ n 1)) (.time.sleep 1) "
+                             "(set aj (concat aj (list (.ipc.auto_journal_eval)))) (set n (+ n 10)))))");
+    ray_t* m = ray_i64(1);
+    bool acc = cb_send(h, m, fn, 0) && cb_send(h, m, fn, 0);
+    ray_release(m);
+    int c, s;
+    bool pair = tcp_loop_pair(&c, &s) == 0;
+    bool pending = false, request = false, marked = false;
+    if (pair) {
+        ray_ipc_request_enter_for_test(s, -1);
+        ray_ipc_set_auto_journal_eval_for_test(true);
+        ray_request_interrupt();
+        ray_cancel_request();
+        if (h >= 0) ray_ipc_close(h);
+        pending = ray_interrupt_pending();
+        request = ray_request_cancelled();
+        marked = ray_ipc_auto_journal_eval();
+        ray_ipc_set_auto_journal_eval_for_test(false);
+        ray_ipc_request_leave_for_test();
+        ray_clear_interrupt();
+        close(c);
+        close(s);
+    } else if (h >= 0) ray_ipc_close(h);
+    int64_t n = cb_ev_i64("n");
+    bool unmarked = cb_ev_true("(and (== (count aj) 2) (not (at aj 0)) (not (at aj 1)))");
+    if (h < 0) cbpeer_abort(p); else cbpeer_stop(p);
+    free(p);
+    if (fn && !RAY_IS_ERR(fn)) ray_release(fn);
+    if (!pair) SKIP("no loopback TCP pair");
+
+    TEST_ASSERT(acc, "requests accepted");
+    TEST_ASSERT_EQ_I(n, 22);
+    TEST_ASSERT(pending, "the process cancel is pending again");
+    TEST_ASSERT(request, "so is the request's");
+    TEST_ASSERT(unmarked, "the callbacks are not part of a journaled request");
+    TEST_ASSERT(marked, "the request still is");
+    PASS();
+#else
+    SKIP("needs the DEBUG test hooks");
+#endif
+}
+
+/* A peer that reads one request and then sends `n_posts` posts at once,
+ * never replying; it reads on until the client closes.  With `n_more`, it
+ * then takes a second connection on `lfd2` and, once a sync request comes
+ * on it, sends `n_more` more posts on the first, and only then answers that
+ * request: when the request's sender has its answer, the posts are in its
+ * socket. */
+typedef struct {
+    ray_sock_t   lfd;
+    uint16_t     port;
+    int          n_posts;
+    _Atomic int  posted;
+    ray_thread_t tid;
+    int          n_more;
+    ray_sock_t   lfd2;
+    uint16_t     port2;
+    _Atomic int  posted_more;
+} postpeer_t;
+
+static void postpeer_thread(void* arg) {
+    postpeer_t* p = (postpeer_t*)arg;
+    ray_sock_t c = test_peer_accept(p->lfd);
+    if (c == RAY_INVALID_SOCK) return;
+    ray_sock_set_blocking(c);
+    struct timeval tv = { 10, 0 };
+    setsockopt((int)c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    { int one = 1; setsockopt((int)c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+    uint8_t hs[2];
+    if (recv((int)c, hs, 2, MSG_WAITALL) != 2) { ray_sock_close(c); return; }
+    uint8_t resp[2] = { RAY_SERDE_WIRE_VERSION, 0x00 };
+    cbpeer_send(c, resp, 2);
+    ray_ipc_header_t h;
+    uint8_t body[4096];
+    if (recv((int)c, &h, sizeof h, MSG_WAITALL) != (ssize_t)sizeof h || h.size < 0 || h.size > 4096 ||
+        (h.size > 0 && recv((int)c, body, (size_t)h.size, MSG_WAITALL) != (ssize_t)h.size)) {
+        ray_sock_close(c);
+        return;
+    }
+    static const char src[] = "(set npost (+ npost 1))";
+    ray_t* s = ray_str(src, strlen(src));
+    uint8_t one[128];
+    size_t len = cb_frame(one, sizeof one, RAY_IPC_MSG_ASYNC, s);
+    ray_release(s);
+    static uint8_t batch[128 * 128];
+    size_t blen = 0;
+    for (int i = 0; len && i < p->n_posts && blen + len <= sizeof batch; i++, blen += len)
+        memcpy(batch + blen, one, len);
+    if (blen && cbpeer_send(c, batch, blen) == (ssize_t)blen) atomic_store(&p->posted, 1);
+    ray_sock_t c2 = p->n_more > 0 ? test_peer_accept(p->lfd2) : RAY_INVALID_SOCK;
+    if (c2 != RAY_INVALID_SOCK) {
+        ray_sock_set_blocking(c2);
+        setsockopt((int)c2, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+        { int one = 1; setsockopt((int)c2, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+        ray_t* v = ray_i64(1);
+        uint8_t reply[64];
+        size_t rlen = cb_frame(reply, sizeof reply, RAY_IPC_MSG_RESP, v);
+        ray_release(v);
+        size_t mlen = 0;
+        for (int i = 0; len && i < p->n_more && mlen + len <= sizeof batch; i++, mlen += len)
+            memcpy(batch + mlen, one, len);
+        if (recv((int)c2, hs, 2, MSG_WAITALL) == 2 && cbpeer_send(c2, resp, 2) == 2 &&
+            recv((int)c2, &h, sizeof h, MSG_WAITALL) == (ssize_t)sizeof h &&
+            h.size >= 0 && h.size <= 4096 &&
+            (h.size == 0 || recv((int)c2, body, (size_t)h.size, MSG_WAITALL) == (ssize_t)h.size) &&
+            mlen && cbpeer_send(c, batch, mlen) == (ssize_t)mlen) {
+            atomic_store(&p->posted_more, 1);
+            if (rlen) cbpeer_send(c2, reply, rlen);
+        }
+    }
+    while (recv((int)c, body, sizeof body, 0) > 0) {}
+    ray_sock_close(c);
+    if (c2 != RAY_INVALID_SOCK) {
+        while (recv((int)c2, body, sizeof body, 0) > 0) {}
+        ray_sock_close(c2);
+    }
+}
+
+/* One TCP turn per connection in a call with a timeout (rayforce.h) holds
+ * with a request's deadline due: 65 posts ahead of a request that is never
+ * answered, its 50 ms deadline passed while the loop was held.  One call
+ * runs 64 of them (the turn) and its deadline timer, due in the same call,
+ * reads nothing more of that connection: the 65th waits for the next call.
+ * Then the request times out, once, and the connection closes. */
+static test_result_t test_ipc_send_cb_budget_shared(void) {
+    postpeer_t* pp = (postpeer_t*)calloc(1, sizeof(postpeer_t));
+    if (!pp) FAIL("alloc");
+    pp->n_posts = 65;
+    pp->lfd = ray_sock_listen(0);
+    pp->port = pp->lfd == RAY_INVALID_SOCK ? 0 : ray_test_listen_port(pp->lfd);
+    if (!pp->port || ray_thread_create(&pp->tid, postpeer_thread, pp) != RAY_OK) {
+        if (pp->lfd != RAY_INVALID_SOCK) ray_sock_close(pp->lfd);
+        free(pp);
+        FAIL("peer");
+    }
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    drop(ray_eval_str("(set npost 0)"));
+    int64_t h = ray_ipc_connect("127.0.0.1", pp->port, NULL, NULL, 2000);
+    ray_t* fn = cb_log_fn();
+    ray_t* m = ray_i64(1);
+    bool acc = h >= 0 && cb_send(h, m, fn, 50);
+    ray_release(m);
+    int64_t until = ray_time_now_ms() + 5000;
+    while (acc && !atomic_load(&pp->posted) && ray_time_now_ms() < until) ray_test_sleep_ms(1);
+    bool posted = atomic_load(&pp->posted) != 0;
+    ray_test_sleep_ms(150);   /* the posts are in, the deadline has passed */
+    ray_poll_run_for(poll, 20);
+    int64_t posts_one = cb_ev_i64("npost");
+    int64_t calls_one = cb_ev_i64("(count cbr)");
+    bool ended = acc && cb_pump_until("(== (count cbr) 1)", 5000);
+    ray_poll_run_for(poll, 50);
+    int64_t posts = cb_ev_i64("npost");
+    int64_t calls = cb_ev_i64("(count cbr)");
+    bool timed = cb_ev_true("(== (at (at cbr 0) 'msg) \"ipc send timed out after 50 ms; connection closed\")");
+    bool closed = h >= 0 && ray_ipc_handle_serial(h) == 0;
+    if (h >= 0 && !closed) ray_ipc_close(h);
+    if (h < 0) {
+        ray_sock_t s = ray_sock_connect("127.0.0.1", pp->port, 2000);
+        if (s != RAY_INVALID_SOCK) ray_sock_close(s);
+    }
+    ray_thread_join(pp->tid);
+    ray_sock_close(pp->lfd);
+    free(pp);
+    if (fn && RAY_IS_ERR(fn)) ray_error_free(fn); else if (fn) ray_release(fn);
+
+    TEST_ASSERT(acc, "request accepted");
+    TEST_ASSERT(posted, "the peer sent its 65 posts");
+    TEST_ASSERT_FMT(posts_one == 64, "one call with a timeout ran %lld posts, not one turn of 64",
+                    (long long)posts_one);
+    TEST_ASSERT_EQ_I(calls_one, 0);
+    TEST_ASSERT(ended, "the request ended");
+    TEST_ASSERT_EQ_I(posts, 65);
+    TEST_ASSERT_EQ_I(calls, 1);
+    TEST_ASSERT(timed, "with its timeout");
+    TEST_ASSERT(closed, "the timeout closed the connection");
+    PASS();
+}
+
+/* The turn a call with a timeout gives a connection (rayforce.h) is shared
+ * by the loop's own read and the deadline timer's even when the loop's read
+ * found the input at its end before the turn was over.  63 posts ahead of a
+ * request that is never answered, its 50 ms deadline passed while the loop
+ * was held, are read by the loop (126 phases of the 128 of a turn).  Then a
+ * timer due before the deadline timer has 64 more posts sent, in the socket
+ * before it returns (a blocking send whose peer answers only after sending
+ * them).  The deadline timer, due in the same call, reads what is left of
+ * the turn, one post, and no more: 64 in the call, not 127.  Then the
+ * request times out, once, and the connection closes. */
+static test_result_t test_ipc_send_cb_budget_split(void) {
+    postpeer_t* pp = (postpeer_t*)calloc(1, sizeof(postpeer_t));
+    if (!pp) FAIL("alloc");
+    pp->n_posts = 63;
+    pp->n_more = 64;
+    pp->lfd = ray_sock_listen(0);
+    pp->lfd2 = ray_sock_listen(0);
+    pp->port = pp->lfd == RAY_INVALID_SOCK ? 0 : ray_test_listen_port(pp->lfd);
+    pp->port2 = pp->lfd2 == RAY_INVALID_SOCK ? 0 : ray_test_listen_port(pp->lfd2);
+    if (!pp->port || !pp->port2 || ray_thread_create(&pp->tid, postpeer_thread, pp) != RAY_OK) {
+        if (pp->lfd != RAY_INVALID_SOCK) ray_sock_close(pp->lfd);
+        if (pp->lfd2 != RAY_INVALID_SOCK) ray_sock_close(pp->lfd2);
+        free(pp);
+        FAIL("peer");
+    }
+    ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
+    drop(ray_eval_str("(set npost 0)"));
+    drop(ray_eval_str("(set sent 0)"));
+    int64_t h = ray_ipc_connect("127.0.0.1", pp->port, NULL, NULL, 2000);
+    ray_t* fn = cb_log_fn();
+    /* the timer first, due 10 ms from now: before the deadline timer, due
+     * 50 ms from the request; it runs only when the loop does */
+    bool armed = false;
+    if (h >= 0) {
+        drop(ray_eval_str("(set hside -1)"));
+        ray_t* id = ray_eval_str("(.time.timer.set 10 1 (fn [t] (set sent (.ipc.send hside 1))))");
+        armed = id && !RAY_IS_ERR(id);
+        drop(id);
+    }
+    ray_t* m = ray_i64(1);
+    bool acc = armed && cb_send(h, m, fn, 50);
+    ray_release(m);
+    int64_t t0 = ray_time_now_ms();
+    /* the peer takes this connection once its first posts are sent */
+    int64_t h2 = acc ? ray_ipc_connect("127.0.0.1", pp->port2, NULL, NULL, 2000) : -1;
+    if (h2 >= 0) {
+        char src[64];
+        snprintf(src, sizeof src, "(set hside %lld)", (long long)h2);
+        drop(ray_eval_str(src));
+    }
+    int64_t until = ray_time_now_ms() + 5000;
+    while (h2 >= 0 && !atomic_load(&pp->posted) && ray_time_now_ms() < until) ray_test_sleep_ms(1);
+    bool posted = atomic_load(&pp->posted) != 0;
+    while (ray_time_now_ms() < t0 + 150) ray_test_sleep_ms(5);   /* the deadline has passed */
+    ray_poll_run_for(poll, 20);
+    int64_t posts_one = cb_ev_i64("npost");
+    int64_t sent = cb_ev_i64("sent");
+    int64_t calls_one = cb_ev_i64("(count cbr)");
+    bool more = atomic_load(&pp->posted_more) != 0;
+    bool ended = acc && cb_pump_until("(== (count cbr) 1)", 5000);
+    ray_poll_run_for(poll, 50);
+    int64_t posts = cb_ev_i64("npost");
+    int64_t calls = cb_ev_i64("(count cbr)");
+    bool timed = cb_ev_true("(== (at (at cbr 0) 'msg) \"ipc send timed out after 50 ms; connection closed\")");
+    bool closed = h >= 0 && ray_ipc_handle_serial(h) == 0;
+    if (h >= 0 && !closed) ray_ipc_close(h);
+    if (h2 >= 0) ray_ipc_close(h2);
+    if (h < 0) {
+        ray_sock_t s = ray_sock_connect("127.0.0.1", pp->port, 2000);
+        if (s != RAY_INVALID_SOCK) ray_sock_close(s);
+    }
+    if (h2 < 0) {   /* the peer may wait on its second listener */
+        ray_sock_t s = ray_sock_connect("127.0.0.1", pp->port2, 2000);
+        if (s != RAY_INVALID_SOCK) ray_sock_close(s);
+    }
+    ray_thread_join(pp->tid);
+    ray_sock_close(pp->lfd);
+    ray_sock_close(pp->lfd2);
+    free(pp);
+    if (fn && RAY_IS_ERR(fn)) ray_error_free(fn); else if (fn) ray_release(fn);
+    drop(ray_eval_str("(set hside -1)"));
+
+    TEST_ASSERT(armed, "the timer was set");
+    TEST_ASSERT(acc, "request accepted");
+    TEST_ASSERT(h2 >= 0, "second connection");
+    TEST_ASSERT(posted, "the peer sent its first 63 posts");
+    TEST_ASSERT_EQ_I(sent, 1);
+    TEST_ASSERT(more, "the timer had the peer send 64 more within the call");
+    TEST_ASSERT_FMT(posts_one == 64, "one call with a timeout ran %lld posts, not one turn of 64",
+                    (long long)posts_one);
+    TEST_ASSERT_EQ_I(calls_one, 0);
+    TEST_ASSERT(ended, "the request ended");
+    TEST_ASSERT_EQ_I(posts, 127);
+    TEST_ASSERT_EQ_I(calls, 1);
+    TEST_ASSERT(timed, "with its timeout");
+    TEST_ASSERT(closed, "the timeout closed the connection");
+    PASS();
+}
+
+/* A reply that holds a null is the null for its callback, not an error;
+ * one that cannot be decoded is an `io` error (as a blocking send returns
+ * for it), never that null.  The first over a raw peer; the second by the
+ * decoding the callback path uses, on payloads in memory (a frame flagged
+ * compressed too short to hold its size), as no valid peer sends one. */
+static test_result_t test_ipc_send_cb_null_reply(void) {
+    uint8_t buf[64];
+    int64_t n = ray_serde_size(RAY_NULL_OBJ);
+    TEST_ASSERT(n > 0 && n <= (int64_t)sizeof buf && ray_ser_raw(buf, RAY_NULL_OBJ) == n, "serialize null");
+    ray_t* got = ray_ipc_cb_reply_for_test(buf, (size_t)n, 0);
+    TEST_ASSERT(got == RAY_NULL_OBJ, "a null reply decodes to the null");
+    ray_t* seven = ray_i64(7);
+    n = ray_serde_size(seven);
+    bool ser = n > 0 && n <= (int64_t)sizeof buf && ray_ser_raw(buf, seven) == n;
+    ray_release(seven);
+    TEST_ASSERT(ser, "serialize 7");
+    got = ray_ipc_cb_reply_for_test(buf, (size_t)n, 0);
+    bool is7 = got && !RAY_IS_ERR(got) && got->type == -RAY_I64 && got->i64 == 7;
+    drop(got);
+    TEST_ASSERT(is7, "a value decodes to itself");
+    got = ray_ipc_cb_reply_for_test(buf, 2, RAY_IPC_FLAG_COMPRESSED);
+    bool bad = got && RAY_IS_ERR(got) && strcmp(ray_err_code(got), "io") == 0 &&
+               strcmp(ray_err_msg(got), "ipc bad response") == 0;
+    drop(got);
+    TEST_ASSERT(bad, "an undecodable reply is an io error, not the null");
+
+    cbpeer_t* peer = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    TEST_ASSERT_NOT_NULL(peer);
+    if (cbpeer_add(peer, RAY_NULL_OBJ) != 0) { free(peer); FAIL("reply frame"); }
+    peer->answer = 1;
+    test_result_t st = cbpeer_start(peer);
+    if (st.status != TEST_PASS) { free(peer); return st; }
+    int64_t h = ray_ipc_connect("127.0.0.1", peer->port, NULL, NULL, 2000);
+    ray_t* fn = cb_log_fn();
+    ray_t* m = ray_i64(1);
+    bool acc = cb_send(h, m, fn, 5000);
+    ray_release(m);
+    bool ended = acc && cb_pump_until("(== (count cbr) 1)", 5000);
+    ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 20);
+    int64_t calls = cb_ev_i64("(count cbr)");
+    bool isnull = cb_ev_true("(nil? (at cbr 0))");
+    bool open = h >= 0 && ray_ipc_handle_serial(h) != 0;
+    if (h >= 0) ray_ipc_close(h);
+    if (h < 0) cbpeer_abort(peer); else cbpeer_stop(peer);
+    free(peer);
+    if (fn && RAY_IS_ERR(fn)) ray_error_free(fn); else if (fn) ray_release(fn);
+    TEST_ASSERT(acc, "request accepted");
+    TEST_ASSERT(ended, "its callback ran");
+    TEST_ASSERT_EQ_I(calls, 1);
+    TEST_ASSERT(isnull, "with the null");
+    TEST_ASSERT(open, "the connection stays open");
+    PASS();
+}
+
+/* A raw client of a listener: sends one request (`req`), reads the two
+ * frames that come back (the request the hook sends it with .ipc.send.cb,
+ * and the reply to its own), and once `go` is set answers the first with
+ * 7, then reads until the server closes. */
+typedef struct {
+    uint16_t     port;
+    char         req[256];
+    _Atomic int  got;
+    _Atomic int  go;
+    _Atomic int  replied;
+    _Atomic int  syncs;
+    ray_thread_t tid;
+} hookclient_t;
+
+static void hookclient_thread(void* arg) {
+    hookclient_t* p = (hookclient_t*)arg;
+    ray_sock_t c = ray_sock_connect("127.0.0.1", p->port, 2000);
+    if (c == RAY_INVALID_SOCK) return;
+    ray_sock_set_blocking(c);
+    struct timeval tv = { 10, 0 };
+    setsockopt((int)c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    { int one = 1; setsockopt((int)c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+    uint8_t hello[2] = { RAY_SERDE_WIRE_VERSION, 0 }, in[2];
+    uint8_t frame[512];
+    ray_t* s = ray_str(p->req, strlen(p->req));
+    size_t len = cb_frame(frame, sizeof frame, RAY_IPC_MSG_SYNC, s);
+    ray_release(s);
+    ray_t* seven = ray_i64(7);
+    uint8_t reply[64];
+    size_t rlen = cb_frame(reply, sizeof reply, RAY_IPC_MSG_RESP, seven);
+    ray_release(seven);
+    bool good = len && rlen && cbpeer_send(c, hello, 2) == 2 &&
+                recv((int)c, in, 2, MSG_WAITALL) == 2 &&
+                cbpeer_send(c, frame, len) == (ssize_t)len;
+    uint8_t body[4096];
+    for (int i = 0; good && i < 2; i++) {
+        ray_ipc_header_t h;
+        good = recv((int)c, &h, sizeof h, MSG_WAITALL) == (ssize_t)sizeof h &&
+               h.size >= 0 && h.size <= (int64_t)sizeof body &&
+               (h.size == 0 || recv((int)c, body, (size_t)h.size, MSG_WAITALL) == (ssize_t)h.size);
+        if (good && h.msgtype == RAY_IPC_MSG_SYNC) atomic_fetch_add(&p->syncs, 1);
+    }
+    if (good) atomic_store(&p->got, 1);
+    for (int i = 0; good && i < 10000 && !atomic_load(&p->go); i++) ray_test_sleep_ms(1);
+    if (good && cbpeer_send(c, reply, rlen) == (ssize_t)rlen) atomic_store(&p->replied, 1);
+    while (recv((int)c, body, sizeof body, 0) > 0) {}
+    ray_sock_close(c);
+}
+
+/* Two polls on one thread, each with a request sent with a callback: B's,
+ * sent by the hook of a listener on B to its own client, with a 50 ms
+ * deadline and its reply already waiting in B's socket; A's (the runtime's
+ * poll) with 150 ms, never answered.  Servicing only A until its deadline
+ * timer has timed its request out leaves B untouched: B's connection is
+ * not read, closed or called back, and its deadline stays pending and
+ * armed.  Serviced, B delivers its reply, once. */
+static test_result_t test_ipc_send_cb_poll_owned(void) {
+    hookclient_t* hc = (hookclient_t*)calloc(1, sizeof(hookclient_t));
+    cbpeer_t* q = (cbpeer_t*)calloc(1, sizeof(cbpeer_t));
+    ray_poll_t* pb = ray_poll_create();
+    if (!hc || !q || !pb) { free(hc); free(q); if (pb) ray_poll_destroy(pb); FAIL("alloc"); }
+    int64_t lid = ray_ipc_listen_at(pb, "127.0.0.1", 0);
+    int bport = lid >= 0 ? ray_poll_listener_port(pb, lid) : -1;
+    snprintf(hc->req, sizeof hc->req,
+             "(do (.ipc.send.cb (.ipc.handle) 1 (fn [r] (set cbb (concat cbb (list r)))) 50) 0)");
+    hc->port = (uint16_t)(bport > 0 ? bport : 0);
+    drop(ray_eval_str("(set cbb (list))"));
+    if (bport <= 0 || ray_thread_create(&hc->tid, hookclient_thread, hc) != RAY_OK) {
+        ray_poll_destroy(pb);
+        free(hc); free(q);
+        FAIL("listener on B");
+    }
+    int64_t until = ray_time_now_ms() + 5000;
+    while (!atomic_load(&hc->got) && ray_time_now_ms() < until) ray_poll_run_for(pb, 20);
+    int64_t b_pending0 = pb->cb_pending;
+    atomic_store(&hc->go, 1);   /* B is no longer serviced: its reply waits in its socket */
+    until = ray_time_now_ms() + 5000;
+    while (!atomic_load(&hc->replied) && ray_time_now_ms() < until) ray_test_sleep_ms(1);
+    bool b_sent = atomic_load(&hc->replied) && atomic_load(&hc->syncs) == 1;
+
+    test_result_t st = cbpeer_start(q);   /* answers nothing */
+    bool a_up = st.status == TEST_PASS;
+    int64_t ha = a_up ? ray_ipc_connect("127.0.0.1", q->port, NULL, NULL, 2000) : -1;
+    ray_t* fn = cb_log_fn();
+    ray_t* m = ray_i64(1);
+    bool a_acc = ha >= 0 && cb_send(ha, m, fn, 150);
+    ray_release(m);
+    bool a_done = a_acc && cb_pump_until("(== (count cbr) 1)", 5000);   /* A alone */
+    bool a_timed = cb_ev_true("(== (at (at cbr 0) 'msg) \"ipc send timed out after 150 ms; connection closed\")");
+    int64_t b_calls_mid = cb_ev_i64("(count cbb)");
+    int64_t b_pending_mid = pb->cb_pending;
+    bool b_armed_mid = pb->cb_timer != 0;
+
+    until = ray_time_now_ms() + 5000;
+    while (!cb_ev_true("(== (count cbb) 1)") && ray_time_now_ms() < until) ray_poll_run_for(pb, 20);
+    ray_poll_run_for(pb, 50);
+    int64_t b_calls = cb_ev_i64("(count cbb)");
+    int64_t b_val = cb_ev_i64("(at cbb 0)");
+    int64_t b_pending = pb->cb_pending;
+
+    atomic_store(&hc->go, 1);
+    ray_poll_destroy(pb);   /* closes B's connection: the client ends */
+    ray_thread_join(hc->tid);
+    if (ha >= 0 && ray_ipc_handle_serial(ha) != 0) ray_ipc_close(ha);
+    if (a_up) { if (ha >= 0) cbpeer_stop(q); else cbpeer_abort(q); }
+    free(hc); free(q);
+    if (fn && RAY_IS_ERR(fn)) ray_error_free(fn); else if (fn) ray_release(fn);
+
+    TEST_ASSERT(b_sent, "B's hook sent its request, its client answered");
+    TEST_ASSERT_EQ_I(b_pending0, 1);
+    TEST_ASSERT(a_up, "A's peer");
+    TEST_ASSERT(a_acc, "A's request accepted");
+    TEST_ASSERT(a_done, "A's request ended");
+    TEST_ASSERT(a_timed, "with its timeout");
+    TEST_ASSERT_FMT(b_calls_mid == 0, "servicing A ran %lld of B's callbacks", (long long)b_calls_mid);
+    TEST_ASSERT_FMT(b_pending_mid == 1, "servicing A left %lld of B's requests pending", (long long)b_pending_mid);
+    TEST_ASSERT(b_armed_mid, "B's deadline timer stays armed");
+    TEST_ASSERT_EQ_I(b_calls, 1);
+    TEST_ASSERT_EQ_I(b_val, 7);
+    TEST_ASSERT_EQ_I(b_pending, 0);
+    PASS();
+}
+
+/* A peer that reads nothing until `armed` is set and `delay_ms` more have
+ * passed, then reads a frame's header and as much of its body as comes,
+ * and any whole frame after it, until the client closes. */
+typedef struct {
+    ray_sock_t      lfd;
+    uint16_t        port;
+    int             delay_ms;
+    _Atomic int     armed;
+    _Atomic int64_t body_size;
+    _Atomic int64_t body_read;
+    _Atomic int     asyncs;
+    ray_thread_t    tid;
+} latepeer_t;
+
+static void latepeer_thread(void* arg) {
+    latepeer_t* p = (latepeer_t*)arg;
+    ray_sock_t c = test_peer_accept(p->lfd);
+    if (c == RAY_INVALID_SOCK) return;
+    ray_sock_set_blocking(c);
+    struct timeval tv = { 10, 0 };
+    setsockopt((int)c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    { int one = 1; setsockopt((int)c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); }
+#endif
+    uint8_t hs[2];
+    if (recv((int)c, hs, 2, MSG_WAITALL) != 2) { ray_sock_close(c); return; }
+    uint8_t resp[2] = { RAY_SERDE_WIRE_VERSION, 0x00 };
+    cbpeer_send(c, resp, 2);
+    for (int i = 0; i < 10000 && !atomic_load(&p->armed); i++) ray_test_sleep_ms(1);
+    ray_test_sleep_ms(p->delay_ms);
+    static uint8_t sink[65536];
+    ray_ipc_header_t h;
+    if (recv((int)c, &h, sizeof h, MSG_WAITALL) != (ssize_t)sizeof h || h.size < 0) {
+        ray_sock_close(c);
+        return;
+    }
+    atomic_store(&p->body_size, h.size);
+    int64_t left = h.size;
+    while (left > 0) {
+        ssize_t n = recv((int)c, sink, left < (int64_t)sizeof sink ? (size_t)left : sizeof sink, 0);
+        if (n <= 0) break;
+        left -= n;
+        atomic_fetch_add(&p->body_read, (int64_t)n);
+    }
+    while (left == 0) {
+        ray_ipc_header_t rh;
+        if (recv((int)c, &rh, sizeof rh, MSG_WAITALL) != (ssize_t)sizeof rh || rh.size < 0) break;
+        for (left = rh.size; left > 0;) {
+            ssize_t n = recv((int)c, sink, left < (int64_t)sizeof sink ? (size_t)left : sizeof sink, 0);
+            if (n <= 0) break;
+            left -= n;
+        }
+        if (left == 0 && rh.msgtype == RAY_IPC_MSG_ASYNC) atomic_fetch_add(&p->asyncs, 1);
+    }
+    while (recv((int)c, sink, sizeof sink, 0) > 0) {}
+    ray_sock_close(c);
+}
+
+/* ---- The deadline of a bounded write (core/sock.h), on a simulated clock
+ * and a scripted stream: no real socket, no real time.  Each write takes
+ * take[i] bytes (0: none fits) and moves the clock by cost[i]; each wait
+ * moves it to wake[k], when room appears (or not: a wait may end early).
+ * take[i] SIM_EINTR: the write is interrupted by a signal, taking nothing
+ * (-1, EINTR).  Every write records when it started, so "no write starts at
+ * or after the deadline" is checked directly. */
+#define SIM_EINTR (-2)
+typedef struct {
+    int64_t now;
+    int     reads;                       /* clock reads */
+    const int64_t* take; const int64_t* cost; int n_take;
+    const int64_t* wake; int n_wake;
+    int     writes, waits, wait_fail;
+    int64_t written;
+    int64_t started[16];                 /* clock at each write */
+    int     wait_ms[16];
+} sim_stream_t;
+
+static int64_t sim_write(void* ctx, const uint8_t* buf, size_t len) {
+    (void)buf;
+    sim_stream_t* s = (sim_stream_t*)ctx;
+    int i = s->writes++;
+    if (i < 16) s->started[i] = s->now;
+    int64_t n = i < s->n_take ? s->take[i] : (int64_t)len;
+    if (n > (int64_t)len) n = (int64_t)len;
+    if (i < s->n_take && s->cost) s->now += s->cost[i];
+    if (n == SIM_EINTR) { errno = EINTR; return -1; }   /* a signal, nothing taken */
+    s->written += n;
+    return n;
+}
+static int sim_wait(void* ctx, int wait_ms) {
+    sim_stream_t* s = (sim_stream_t*)ctx;
+    int k = s->waits++;
+    if (k < 16) s->wait_ms[k] = wait_ms;
+    if (s->wait_fail) { errno = EPIPE; return -1; }
+    if (k < s->n_wake) s->now = s->wake[k];
+    return 0;
+}
+static int64_t sim_now(void* ctx) {
+    sim_stream_t* s = (sim_stream_t*)ctx;
+    s->reads++;
+    return s->now;
+}
+static int64_t sim_send(sim_stream_t* s, size_t len, int64_t deadline) {
+    static const uint8_t buf[64];
+    const ray_send_io_t io = { sim_write, sim_wait, sim_now, s };
+    errno = 0;
+    return ray_send_until(&io, buf, len, deadline);
+}
+/* No write began at or after `deadline`. */
+static bool sim_none_from(const sim_stream_t* s, int64_t deadline) {
+    for (int i = 0; i < s->writes && i < 16; i++)
+        if (s->started[i] >= deadline) return false;
+    return true;
+}
+
+static test_result_t test_ipc_send_until_deadline_clock(void) {
+    const int64_t D = 1000;
+    /* Just before the deadline: the write goes, whole. */
+    { sim_stream_t s = { .now = D - 1 };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, D), 10);
+      TEST_ASSERT_EQ_I(s.writes, 1); TEST_ASSERT_EQ_I(s.written, 10); }
+    /* At it, and after it: nothing starts, ETIMEDOUT. */
+    { sim_stream_t s = { .now = D };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, D), -1);
+      TEST_ASSERT_EQ_I(errno, ETIMEDOUT);
+      TEST_ASSERT_EQ_I(s.writes, 0); TEST_ASSERT_EQ_I(s.waits, 0); }
+    { sim_stream_t s = { .now = D + 1 };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, D), -1);
+      TEST_ASSERT_EQ_I(errno, ETIMEDOUT);
+      TEST_ASSERT_EQ_I(s.writes, 0); }
+    /* Partial progress, room back just before the deadline: the wait is
+     * bounded by what is left, and the rest goes after it. */
+    { static const int64_t take[] = { 4, 0 }, wake[] = { D - 1 };
+      sim_stream_t s = { .now = D - 10, .take = take, .n_take = 2, .wake = wake, .n_wake = 1 };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, D), 10);
+      TEST_ASSERT_EQ_I(s.writes, 3); TEST_ASSERT_EQ_I(s.waits, 1);
+      TEST_ASSERT_EQ_I(s.wait_ms[0], 10);
+      TEST_ASSERT_EQ_I(s.written, 10);
+      TEST_ASSERT(sim_none_from(&s, D), "a write started at or after the deadline"); }
+    /* Partial progress, room back exactly at the deadline, or 39 ms after
+     * it: nothing more is written once the wait ends. */
+    for (int late = 0; late <= 39; late += 39) {
+        static const int64_t take[] = { 4, 0 };
+        int64_t wake[] = { D + late };
+        sim_stream_t s = { .now = D - 10, .take = take, .n_take = 2, .wake = wake, .n_wake = 1 };
+        TEST_ASSERT_EQ_I(sim_send(&s, 10, D), -1);
+        TEST_ASSERT_EQ_I(errno, ETIMEDOUT);
+        TEST_ASSERT_EQ_I(s.writes, 2); TEST_ASSERT_EQ_I(s.waits, 1);
+        TEST_ASSERT_EQ_I(s.written, 4);
+        TEST_ASSERT(sim_none_from(&s, D), "a write started at or after the deadline");
+    }
+    /* A short write that itself takes the clock to the deadline: the next
+     * one does not start, with no wait in between. */
+    { static const int64_t take[] = { 4 }, cost[] = { 2 };
+      sim_stream_t s = { .now = D - 2, .take = take, .cost = cost, .n_take = 1 };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, D), -1);
+      TEST_ASSERT_EQ_I(errno, ETIMEDOUT);
+      TEST_ASSERT_EQ_I(s.writes, 1); TEST_ASSERT_EQ_I(s.waits, 0);
+      TEST_ASSERT_EQ_I(s.written, 4); }
+    /* Deadline 0 (write what goes now): short writes go on while bytes are
+     * taken, the first that takes none fails without a wait, and the clock
+     * is never read. */
+    { static const int64_t take[] = { 4, 3, 0 };
+      sim_stream_t s = { .now = 5, .take = take, .n_take = 3 };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, 0), -1);
+      TEST_ASSERT_EQ_I(errno, ETIMEDOUT);
+      TEST_ASSERT_EQ_I(s.writes, 3); TEST_ASSERT_EQ_I(s.waits, 0);
+      TEST_ASSERT_EQ_I(s.written, 7); TEST_ASSERT_EQ_I(s.reads, 0); }
+    { static const int64_t take[] = { 4, 3 };
+      sim_stream_t s = { .now = 5, .take = take, .n_take = 2 };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, 0), 10);
+      TEST_ASSERT_EQ_I(s.writes, 3); TEST_ASSERT_EQ_I(s.reads, 0); }
+    /* No deadline: an unbounded wait, and the clock is never read. */
+    { static const int64_t take[] = { 4, 0 }, wake[] = { D + 5000 };
+      sim_stream_t s = { .now = D, .take = take, .n_take = 2, .wake = wake, .n_wake = 1 };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, -1), 10);
+      TEST_ASSERT_EQ_I(s.waits, 1); TEST_ASSERT_EQ_I(s.wait_ms[0], -1);
+      TEST_ASSERT_EQ_I(s.reads, 0); }
+    /* A write a signal interrupts at 999 and that takes the clock to the
+     * deadline: it is not retried at 1000 (one write, nothing written, no
+     * wait).  One interrupted at 998 that takes it to 999 is retried then,
+     * and goes whole. */
+    { static const int64_t take[] = { SIM_EINTR }, cost[] = { 1 };
+      sim_stream_t s = { .now = D - 1, .take = take, .cost = cost, .n_take = 1 };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, D), -1);
+      TEST_ASSERT_EQ_I(errno, ETIMEDOUT);
+      TEST_ASSERT_EQ_I(s.writes, 1); TEST_ASSERT_EQ_I(s.waits, 0);
+      TEST_ASSERT_EQ_I(s.written, 0);
+      TEST_ASSERT(sim_none_from(&s, D), "a write started at or after the deadline"); }
+    { static const int64_t take[] = { SIM_EINTR }, cost[] = { 1 };
+      sim_stream_t s = { .now = D - 2, .take = take, .cost = cost, .n_take = 1 };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, D), 10);
+      TEST_ASSERT_EQ_I(s.writes, 2); TEST_ASSERT_EQ_I(s.waits, 0);
+      TEST_ASSERT_EQ_I(s.started[1], D - 1); TEST_ASSERT_EQ_I(s.written, 10); }
+    /* Interrupted after a short write, the clock at the deadline: the rest
+     * is not written. */
+    { static const int64_t take[] = { 4, SIM_EINTR }, cost[] = { 0, 3 };
+      sim_stream_t s = { .now = D - 3, .take = take, .cost = cost, .n_take = 2 };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, D), -1);
+      TEST_ASSERT_EQ_I(errno, ETIMEDOUT);
+      TEST_ASSERT_EQ_I(s.writes, 2); TEST_ASSERT_EQ_I(s.written, 4);
+      TEST_ASSERT(sim_none_from(&s, D), "a write started at or after the deadline"); }
+    /* Deadline 0 and none: an interrupted write is retried at once, with no
+     * wait and no clock read. */
+    for (int k = 0; k < 2; k++) {
+        static const int64_t take[] = { SIM_EINTR, SIM_EINTR };
+        sim_stream_t s = { .now = D + 7, .take = take, .n_take = 2 };
+        TEST_ASSERT_EQ_I(sim_send(&s, 10, k ? -1 : 0), 10);
+        TEST_ASSERT_EQ_I(s.writes, 3); TEST_ASSERT_EQ_I(s.waits, 0);
+        TEST_ASSERT_EQ_I(s.reads, 0); TEST_ASSERT_EQ_I(s.written, 10);
+    }
+    /* Interrupted waits (control): a wait that ends early, with no room, at
+     * 995 is followed by one bounded by the 5 ms left; one that ends at the
+     * deadline is followed by no write. */
+    { static const int64_t take[] = { 4, 0, 0 }, wake[] = { D - 5, D };
+      sim_stream_t s = { .now = D - 10, .take = take, .n_take = 3, .wake = wake, .n_wake = 2 };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, D), -1);
+      TEST_ASSERT_EQ_I(errno, ETIMEDOUT);
+      TEST_ASSERT_EQ_I(s.writes, 3); TEST_ASSERT_EQ_I(s.waits, 2);
+      TEST_ASSERT_EQ_I(s.wait_ms[0], 10); TEST_ASSERT_EQ_I(s.wait_ms[1], 5);
+      TEST_ASSERT_EQ_I(s.written, 4);
+      TEST_ASSERT(sim_none_from(&s, D), "a write started at or after the deadline"); }
+    /* A failed wait (the peer went) ends the write with its error. */
+    { static const int64_t take[] = { 4, 0 };
+      sim_stream_t s = { .now = D - 10, .take = take, .n_take = 2, .wait_fail = 1 };
+      TEST_ASSERT_EQ_I(sim_send(&s, 10, D), -1);
+      TEST_ASSERT_EQ_I(errno, EPIPE);
+      TEST_ASSERT_EQ_I(s.writes, 2); }
+    PASS();
+}
+
+/* A transmit deadline (.ipc.send.cb) is kept on the connection, not in
+ * every queue node: a receive buffer for a 49..56-byte payload stays in the
+ * 128-byte allocation class (32-byte header, 40-byte node, the payload), as
+ * before the deadline existed, rather than taking a 256-byte block. */
+static test_result_t test_ipc_poll_buf_class(void) {
+    for (int64_t n = 49; n <= 56; n++) {
+        ray_poll_buf_t* b = ray_poll_buf_new(n);
+        TEST_ASSERT_NOT_NULL(b);
+        const ray_t* v = (const ray_t*)((const char*)b - 32);
+        size_t block = ray_is_direct(v) ? 0 : (size_t)1 << v->order;
+        ray_poll_buf_free(b);
+        TEST_ASSERT_FMT(block == 128, "a %lld-byte buffer took a %zu-byte block, not 128",
+                        (long long)n, block);
+    }
+    PASS();
+}
+
+#ifdef __linux__
+/* The blocking drain (a blocking send's, before its own frame) over a
+ * stubbed transport that takes everything and records what it got.
+ * Deadlines are far in the past or far ahead, so the real clock gives the
+ * same answer every run. */
+typedef struct { ray_xport_t x; int writes; int64_t bytes; } drain_stub_t;
+static int64_t drain_stub_write(ray_xport_t* x, const uint8_t* b, int64_t n, bool block) {
+    (void)b; (void)block;
+    drain_stub_t* d = (drain_stub_t*)x;
+    d->writes++; d->bytes += n;
+    return n;
+}
+static const ray_xport_ops_t g_drain_stub_ops = { .write = drain_stub_write };
+
+static void drain_queue(ray_selector_t* sel, int64_t size, int64_t expires_ms) {
+    ray_poll_buf_t* b = ray_poll_buf_new(size);
+    if (expires_ms > 0) {   /* the one timed node of the queue */
+        sel->tx.timed = b;
+        sel->tx.timed_until = expires_ms;
+    }
+    b->next = NULL;
+    if (sel->tx.buf) sel->tx.tail->next = b; else sel->tx.buf = b;
+    sel->tx.tail = b;
+    sel->tx.queued_bytes += size;
+    sel->tx.queued_frames++;
+}
+static void drain_reset(ray_selector_t* sel, drain_stub_t* d) {
+    ray_poll_buf_free(sel->tx.buf);
+    sel->tx.buf = sel->tx.tail = sel->tx.timed = NULL;
+    sel->tx.queued_bytes = sel->tx.queued_frames = 0;
+    sel->tx_cut = false;
+    d->writes = 0; d->bytes = 0;
+}
+
+static test_result_t test_ipc_send_until_drain_deadline(void) {
+    ray_poll_t* p = ray_poll_create();
+    TEST_ASSERT_NOT_NULL(p);
+    int sv[2];
+    TEST_ASSERT_EQ_I(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    ray_poll_reg_t reg = { .fd = sv[0], .type = RAY_SEL_SOCKET };
+    int64_t id = ray_poll_register(p, &reg);
+    TEST_ASSERT(id >= 0, "register");
+    ray_selector_t* sel = ray_poll_get(p, id);
+    drain_stub_t d = { .x = { .ops = &g_drain_stub_ops, .event_fd = -1 } };
+    sel->xport = &d.x;
+    int64_t far = ray_time_now_ms() + 3600 * 1000;
+    int ok = 1; const char* what = "";
+
+    /* Ahead of every deadline: all of it goes. */
+    drain_queue(sel, 10, 0); drain_queue(sel, 20, far);
+    if (ray_ipc_tx_drain_for_test(p, id, far) != 0 || d.bytes != 30 || sel->tx.buf)
+        { ok = 0; what = "frames before their deadlines not all written"; }
+    drain_reset(sel, &d);
+    /* The caller's deadline passed: not one byte of the queue starts. */
+    drain_queue(sel, 10, 0);
+    errno = 0;
+    if (ok && (ray_ipc_tx_drain_for_test(p, id, 1) != -1 || errno != ETIMEDOUT || d.writes != 0))
+        { ok = 0; what = "a write started past the caller's deadline"; }
+    drain_reset(sel, &d);
+    /* The frame after an untimed one is past its own deadline: the first
+     * goes, the second takes nothing. */
+    drain_queue(sel, 10, 0); drain_queue(sel, 20, 1);
+    errno = 0;
+    if (ok && (ray_ipc_tx_drain_for_test(p, id, -1) != -1 || errno != ETIMEDOUT ||
+               d.writes != 1 || d.bytes != 10))
+        { ok = 0; what = "an expired frame was resumed after the one before it"; }
+    drain_reset(sel, &d);
+    /* Untimed frames with the caller's deadline far ahead are unaffected. */
+    drain_queue(sel, 10, 0);
+    if (ok && (ray_ipc_tx_drain_for_test(p, id, -1) != 0 || d.bytes != 10))
+        { ok = 0; what = "an untimed drain did not complete"; }
+    drain_reset(sel, &d);
+
+    sel->xport = NULL;
+    ray_poll_deregister(p, id);
+    ray_poll_destroy(p);
+    close(sv[0]); close(sv[1]);
+    TEST_ASSERT(ok, what);
+    PASS();
+}
+#endif
+
+/* A 32 MB request with a 300 ms deadline, partly written, the rest queued:
+ * a blocking post starts before the deadline and waits on the queue, and
+ * the peer makes room only at 600 ms.  The post's wait ends at the
+ * request's deadline, 300 ms from the call that sent it: nothing more of the request is written after it, nor
+ * the post, which fails; the request times out, once, and the connection
+ * closes. */
+static test_result_t test_ipc_send_cb_post_past_deadline(void) {
+    latepeer_t* lp = (latepeer_t*)calloc(1, sizeof(latepeer_t));
+    if (!lp) FAIL("alloc");
+    lp->delay_ms = 600;
+    lp->lfd = ray_sock_listen(0);
+    lp->port = lp->lfd == RAY_INVALID_SOCK ? 0 : ray_test_listen_port(lp->lfd);
+    if (!lp->port || ray_thread_create(&lp->tid, latepeer_thread, lp) != RAY_OK) {
+        if (lp->lfd != RAY_INVALID_SOCK) ray_sock_close(lp->lfd);
+        free(lp);
+        FAIL("peer");
+    }
+    int64_t h = ray_ipc_connect("127.0.0.1", lp->port, NULL, NULL, 2000);
+    ray_t* fn = cb_log_fn();
+    ray_t* big = ray_eval_str("(til 4000000)");   /* 32 MB */
+    /* the deadline counts from the call, framing the 32 MB included */
+    int64_t t0 = ray_time_now_ms();
+    bool acc = h >= 0 && cb_send(h, big, fn, 300);
+    if (big && RAY_IS_ERR(big)) ray_error_free(big); else if (big) ray_release(big);
+    ray_ipc_tx_info_t ti;
+    int64_t queued = -1;
+    if (acc && ray_ipc_tx_info(h, &ti) == RAY_OK) queued = ti.queued_bytes;
+    atomic_store(&lp->armed, 1);
+    ray_t* m = ray_i64(5);
+    ray_err_t pe = acc ? ray_ipc_send_async(h, m) : RAY_ERR_IO;
+    ray_release(m);
+    int64_t post_ms = ray_time_now_ms() - t0;
+    bool ended = acc && cb_pump_until("(== (count cbr) 1)", 5000);
+    ray_poll_run_for((ray_poll_t*)ray_runtime_get_poll(), 50);
+    int64_t calls = cb_ev_i64("(count cbr)");
+    bool timed = cb_ev_true("(== (at (at cbr 0) 'msg) \"ipc send timed out after 300 ms; connection closed\")");
+    bool closed = h >= 0 && ray_ipc_handle_serial(h) == 0;
+    if (h >= 0 && !closed) ray_ipc_close(h);
+    atomic_store(&lp->armed, 1);
+    if (h < 0) {
+        ray_sock_t s = ray_sock_connect("127.0.0.1", lp->port, 2000);
+        if (s != RAY_INVALID_SOCK) ray_sock_close(s);
+    }
+    ray_thread_join(lp->tid);
+    ray_sock_close(lp->lfd);
+    int64_t body_size = atomic_load(&lp->body_size), body_read = atomic_load(&lp->body_read);
+    int asyncs = atomic_load(&lp->asyncs);
+    free(lp);
+    if (fn && RAY_IS_ERR(fn)) ray_error_free(fn); else if (fn) ray_release(fn);
+
+    TEST_ASSERT(acc, "request accepted");
+    TEST_ASSERT_FMT(queued > 0, "part of the request was queued (%lld bytes)", (long long)queued);
+    TEST_ASSERT_FMT(pe == RAY_ERR_IO, "the post failed at the request's deadline (got %d)", (int)pe);
+    TEST_ASSERT_FMT(post_ms >= 300 && post_ms < 550, "the post's wait ended %lld ms after the request was sent",
+                    (long long)post_ms);
+    TEST_ASSERT_FMT(body_size > 0 && body_read < body_size,
+                    "no more of the request after its deadline (%lld of %lld bytes)",
+                    (long long)body_read, (long long)body_size);
+    TEST_ASSERT_EQ_I(asyncs, 0);
+    TEST_ASSERT(ended, "the request ended");
+    TEST_ASSERT_EQ_I(calls, 1);
+    TEST_ASSERT(timed, "with its timeout");
+    TEST_ASSERT(closed, "the timeout closed the connection");
+    PASS();
+}
+#endif
+
 const test_entry_t ipc_entries[] = {
     { "ipc/turns",                      test_ipc_turns,                          ipc_setup, ipc_teardown },
     { "ipc/request_ages_free",           test_ipc_request_ages_free,              ipc_setup, ipc_teardown },
@@ -11283,5 +14127,48 @@ const test_entry_t ipc_entries[] = {
     { "ipc/qlog/refusals_name_fail",       test_ipc_qlog_refusals_name_fail,        ipc_setup, ipc_teardown },
 #endif
 
+#ifndef RAY_OS_WINDOWS
+    { "ipc/send_cb/raw_peer",              test_ipc_send_cb_raw_peer,               ipc_setup, ipc_teardown },
+    { "ipc/send_cb/close_reuse",           test_ipc_send_cb_close_reuse,            ipc_setup, ipc_teardown },
+    { "ipc/send_cb/close_reuse_reply_first", test_ipc_send_cb_close_reuse_reply_first, ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reply_while_held",      test_ipc_send_cb_reply_while_held,       ipc_setup, ipc_teardown },
+    { "ipc/send_cb/cancel_unconfirmed",    test_ipc_send_cb_cancel_unconfirmed,     ipc_setup, ipc_teardown },
+    { "ipc/send_cb/refused_close_in_cb",   test_ipc_send_cb_refused_and_close_in_callback, ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reverse_order",         test_ipc_send_cb_reverse_order,          ipc_setup, ipc_teardown },
+    { "ipc/send_cb/close_hook_send",       test_ipc_send_cb_close_hook_send,        ipc_setup, ipc_teardown },
+    { "ipc/send_cb/deadline_guarded",      test_ipc_send_cb_deadline_guarded,       ipc_setup, ipc_teardown },
+    { "ipc/send_cb/partial_write_yields",  test_ipc_send_cb_partial_write_yields,   ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reply_behind_posts",    test_ipc_send_cb_reply_behind_posts,     ipc_setup, ipc_teardown },
+    { "ipc/send_cb/deadline_yields",       test_ipc_send_cb_deadline_yields,        ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reply_backlog_bounded", test_ipc_send_cb_reply_backlog_bounded,  ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reply_backlog_waiting", test_ipc_send_cb_reply_backlog_waiting,  ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reply_backlog_post",    test_ipc_send_cb_reply_backlog_post,     ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reply_backlog_small",   test_ipc_send_cb_reply_backlog_small,    ipc_setup, ipc_teardown },
+    { "ipc/send_cb/posts_no_reply",        test_ipc_send_cb_posts_no_reply,         ipc_setup, ipc_teardown },
+    { "ipc/send_cb/expired_unsent_held",   test_ipc_send_cb_expired_unsent_held,    ipc_setup, ipc_teardown },
+    { "ipc/send_cb/expired_unsent_callback", test_ipc_send_cb_expired_unsent_callback, ipc_setup, ipc_teardown },
+    { "ipc/send_cb/expired_unsent_queued", test_ipc_send_cb_expired_unsent_queued,  ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reverse_write_yields",  test_ipc_send_cb_reverse_write_yields,   ipc_setup, ipc_teardown },
+    { "ipc/send_cb/early_reply",           test_ipc_send_cb_early_reply,            ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reverse_write_blocking", test_ipc_send_cb_reverse_write_blocking, ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reverse_reply_epipe",   test_ipc_send_cb_reverse_reply_epipe,    ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reverse_reply_noframe", test_ipc_send_cb_reverse_reply_noframe,  ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reverse_reply_nonode",  test_ipc_send_cb_reverse_reply_nonode,   ipc_setup, ipc_teardown },
+    { "ipc/send_cb/reverse_write_whole",   test_ipc_send_cb_reverse_write_whole,    ipc_setup, ipc_teardown },
+    { "ipc/send_cb/multicast_backlog",     test_ipc_send_cb_multicast_backlog,      ipc_setup, ipc_teardown },
+    { "ipc/send_cb/close_inside_limits",   test_ipc_send_cb_close_inside_limits,    ipc_setup, ipc_teardown },
+    { "ipc/send_cb/close_inside_cancelled", test_ipc_send_cb_close_inside_cancelled, ipc_setup, ipc_teardown },
+    { "ipc/send_cb/budget_shared",         test_ipc_send_cb_budget_shared,          ipc_setup, ipc_teardown },
+    { "ipc/send_cb/budget_split",          test_ipc_send_cb_budget_split,           ipc_setup, ipc_teardown },
+    { "ipc/send_cb/write_fails_at_once",   test_ipc_send_cb_write_fails_at_once,    ipc_setup, ipc_teardown },
+    { "ipc/poll_buf_class",                test_ipc_poll_buf_class,                 ipc_setup, ipc_teardown },
+    { "ipc/send_cb/null_reply",            test_ipc_send_cb_null_reply,             ipc_setup, ipc_teardown },
+    { "ipc/send_cb/poll_owned",            test_ipc_send_cb_poll_owned,             ipc_setup, ipc_teardown },
+    { "ipc/send_cb/post_past_deadline",    test_ipc_send_cb_post_past_deadline,     ipc_setup, ipc_teardown },
+    { "ipc/send_until/deadline_clock",     test_ipc_send_until_deadline_clock,      ipc_setup, ipc_teardown },
+#ifdef __linux__
+    { "ipc/send_until/drain_deadline",     test_ipc_send_until_drain_deadline,      ipc_setup, ipc_teardown },
+#endif
+#endif
     { NULL, NULL, NULL, NULL },
 };

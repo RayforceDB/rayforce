@@ -1186,23 +1186,6 @@ ray_t* ray_count_fn(ray_t* x) {
     return make_i64(ray_len(x));
 }
 
-/* The 128-bit total (hi, lo) divided by n (0 < n < 2^63), rounded half away
- * from zero.  The quotient is a mean or a midpoint of int64 values, so it
- * fits an int64. */
-static int64_t i128_div_round(int64_t hi, uint64_t lo, int64_t n) {
-    bool neg = hi < 0;
-    uint64_t mh = (uint64_t)hi, ml = lo;
-    if (neg) { ml = ~ml + 1; mh = ~mh + (ml == 0 ? 1 : 0); }
-    uint64_t un = (uint64_t)n, q = 0, r = 0;
-    for (int b = 127; b >= 0; b--) {
-        r = (r << 1) | (b >= 64 ? (mh >> (b - 64)) & 1 : (ml >> b) & 1);
-        q <<= 1;
-        if (r >= un) { r -= un; q |= 1; }
-    }
-    if (r >= un - r) q++;
-    return neg ? (int64_t)(0 - q) : (int64_t)q;
-}
-
 /* The mean (mode 0), median (mode 1) or q-quantile (mode 2) of a TIMESPAN
  * vector, to the nanosecond: the integer total is exact (128 bits), and the
  * order statistics come from the int64 values, never through a double, so a
@@ -1222,7 +1205,7 @@ static ray_t* timespan_vec_stat(ray_t* x, int mode, double q) {
             cnt++;
         }
         if (cnt == 0) return ray_typed_null(-RAY_TIMESPAN);
-        return ray_timespan(i128_div_round(hi, lo, cnt));
+        return ray_timespan(ray_i128_div_round(hi, lo, cnt));
     }
     if (len == 0) return ray_typed_null(-RAY_TIMESPAN);
     ray_t* scratch = ray_alloc((size_t)len * sizeof(int64_t));
@@ -1246,7 +1229,7 @@ static ray_t* timespan_vec_stat(ray_t* x, int mode, double q) {
             int64_t hi = 0; uint64_t lo = 0;
             ray_i128_add(&hi, &lo, a[k - 1]);
             ray_i128_add(&hi, &lo, upper);
-            v = i128_div_round(hi, lo, 2);
+            v = ray_i128_div_round(hi, lo, 2);
         }
     } else if (n == 1 || q <= 0.0) {
         nth_element_i64(a, 0, n - 1, 0);

@@ -204,6 +204,9 @@ migrate such a query, rename the output:
 ; 2 4 3
 ```
 
+Each of `part:`, `asc:` and `desc:` accepts a single column name or a vector
+of names. For one column, `part: k`, `part: 'k` and `part: [k]` are equivalent.
+
 `asc:` and `desc:` name the sort columns, as they do in a `select`: the
 clauses are read in the order written, `asc:` sorting ascending and `desc:`
 descending:
