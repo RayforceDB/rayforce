@@ -958,11 +958,15 @@ per row, bind the argument with a `let` in the `update` first:
 
 A helper whose `if` has a first condition that aggregates its argument,
 `(> (sum i) 5)`, and that the planner leaves as written, because an arm of
-the `if` has an effect or its frame binds a builtin's name or calls a
-parameter (`(let + f)`, `(fn [i +] ...)`, `(f x)`), is called once in a
+the `if` has an effect or calls `raise`, or its frame binds a builtin's name
+or calls a parameter (`(let + f)`, `(fn [i +] ...)`, `(f x)`), is called once in a
 select without `by:`, as the direct call, over the whole columns or the
 rows `where:` keeps: the condition is read over those rows, the arm it
-takes runs once and an arm it does not take never runs. This rule does not cover a helper
+takes runs once and an arm it does not take never runs, its `raise` included:
+`(fn [x] (if (> (max x) 3) x (raise "low")))` over `[1 2 3 4]` is the column.
+Until 2026-12 a helper with a `raise` beside an arm of the rows or a written
+vector was called per row, its aggregate read over one cell
+([#3157](https://github.com/RayforceDB/rayforce/issues/3157)). This rule does not cover a helper
 directly inside an aggregate, such as `(sum (h x))`: the helper may still
 run per row and take a different arm ([#2335](https://github.com/RayforceDB/rayforce/issues/2335)).
 For an explicit call per row use `(map h x)`.
@@ -988,7 +992,62 @@ the query. There, `sum`, `count`, `min`, `max`, `first` or `last` of
 with the same value and type, so the range is not made and the select's
 memory does not grow with `n`, in the arm taken or not, beside the rows or
 over no row, and an aggregate of a literal or global vector beside it reads
-as it would without it. `avg`, a range of a name or of a call,
+as it would without it. An aggregate with an effect in its argument,
+`(count (do (set n 1) (til 4)))`, does not run in an arm not taken, and raises
+nothing, `oom` included, when the conditions up to the arm taken each give one value, not one
+per row: an aggregate, `(> (max x) 3)`, the call of a helper that gives one,
+`(f x)`, or a global. A statement of a `do` or a `let` in the arm taken runs
+before a condition or an aggregate written after it that reads what it sets;
+one beside an `if` whose condition is per row,
+`(do (set n (+ n 1)) (if (> x 2) x 0))`, may run once per row. Under a call the type stays the one the
+arms give together: `(+ 1 (if (> (max x) 3) x (avg (do (set n 1) x))))` is F64, and so is
+`(max (map outer x))` or `(max (o3 x))` where `outer`, or `o3` through `outer`,
+calls a helper that halves its argument
+([#3157](https://github.com/RayforceDB/rayforce/issues/3157)). That type is read
+from a copy of the arm without its effects, each helper's body in place, which
+never runs the arm. Names bind there as in the evaluator: a `let` or a
+parameter to the end of its `do` or lambda, ahead of a column or a global of
+its name, and a helper's body sees none of its caller's names; a builtin in
+head position ahead of a column of its name. An `if` in the copy whose
+condition reads a parameter or a `let` is read by what that holds, never by a
+global or a column of the same name: with
+`(set g (fn [q] (if (> (max q) 3) (do (set n 1) (* q 0.5)) q)))`,
+`(+ 1 (if (> (max x) 3) x (max (g x))))` is F64 whatever the global `q` is, or
+a column `q`, and `g` does not run. A condition is read over the whole
+columns, its ranges and vectors as written. Where what a name holds is not
+known, as an argument that calls a helper or has an effect, or one put in
+for more than 512 forms in all, as when each of a chain of helpers passes
+`(+ q q)` to the next, the type is that of the arm the condition guards. A
+global table, dictionary or list the copy reads is typed by what it holds:
+`(max (do (set n 1) (at t2 'p)))` over a float column `p` is F64. Where the
+copy cannot be read safely, as with a closure or a local holding a
+function, a function held in a list, dictionary or table, a list of more
+than 64 items, a table of more than 256 columns, lists, dictionaries and
+tables nested more than two deep, a nested `select`, a name a `set` in the
+arm rebinds, a loop, a helper that calls itself, or a chain of more than 30
+helpers each calling the next or about 4096 forms in all (helpers that each
+call the next twice, 9 deep), the aggregate gives the type it gives of
+numbers instead: I64 for `max`, F64 for `avg`; so does a copy that runs out
+of memory over its one row, `(max (do (set n 1) (take x 100000000000000)))`:
+the arm raises no `oom`. One that fits is built once, as the arm would build
+it: `(take x 10000000)` there allocates its 80 MB, and a global or a
+helper's result is read as the arm would read it. Over a per-row `if` in
+the arm the type is that of the first arm.
+When the arms have an effect, a condition in an arm not taken, in the value
+of a `let` or the body of a lambda there too, is not read either, so the arm
+taken is read over the whole column: with `rng` giving `(- (max v) (min v))`
+and `u` setting a global,
+`(if (> (max x) 3) (rng x) (do (let w (if (> (max x) 1) (u x) x)) (+ w 1)))`
+over `[1 2 3 4]` is `3` on every row. Without an effect such a condition is
+still read, and one that names a column has the arm taken read per row. An arm not taken with an effect but no
+aggregate written in the query, `(if (h x) x (u x))` where `h` aggregates and
+`u` sets a global, is not covered: `u` may still run per row.
+With a condition per row, `(> x 2)`, or one that names an earlier output of one
+value, the aggregate runs once, whichever arm is taken. A condition of a
+global, `(if yes x (count (do (set n 1) x)))`, decides over no rows too: the
+output is empty and the arm not taken does not run. An `if` with no effect
+whose condition is a global, `(if (> n 0) x (count (raise "low")))`, still
+reduces both arms, so its `raise` is the select's. `avg`, a range of a name or of a call,
 `(sum (* 2 (til n)))`, an aggregate under a `do`, `(do (sum (til n)))`, an
 earlier output named `til`, an output that is the aggregate alone,
 `{r: (sum (til n))}`, and `by:` still make it
