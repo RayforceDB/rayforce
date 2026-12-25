@@ -10395,7 +10395,17 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
     /* List: evaluate first element, dispatch by type */
     ray_t** elems = (ray_t**)ray_data(obj);
     int literal_fallback = (obj->attrs & RAY_EVAL_LITERAL_FALLBACK) != 0;
-    ray_t* head = ray_eval(elems[0]);
+    ray_t* head;
+    if (RAY_UNLIKELY(ray_eval_text_depth > 0) && elems[0]->type == -RAY_SYM) {
+        /* a call head in eval's text: a column it would lose to the
+         * builtin of its name is not loaded for it (#3184) */
+        int64_t was = ray_eval_head_sym;
+        ray_eval_head_sym = elems[0]->i64;
+        head = ray_eval(elems[0]);
+        ray_eval_head_sym = was;
+    } else {
+        head = ray_eval(elems[0]);
+    }
     if (RAY_IS_ERR(head) && elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED)) {
         /* a query-only builtin is reached as a call head only (#1970) */
         ray_t* q = ray_env_query_only_head(elems[0]->i64);

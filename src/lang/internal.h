@@ -896,6 +896,8 @@ void ray_str_code_round_ranks_set_for_test(int64_t ranks);
  * it would; 0 disarms.  The count left reads back: 0 once it ran. */
 void ray_table_add_col_fail_for_test(int nth);
 int  ray_table_add_col_fail_left_for_test(void);
+/* Searches of a table's schema by name (table/table.c), each process. */
+uint64_t ray_table_name_lookups_for_test(void);
 /* The two-pass grouping under a having cut (ops/query.c dk2_run): out[0]
  * its runs; of the last run, out[1] the groups emitted, out[2] the
  * candidate hashes, out[3] the groups made for colliding keys, out[4]
