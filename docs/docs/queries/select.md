@@ -3474,6 +3474,44 @@ Apply updates only to rows matching a predicate:
 ; MSFT   110    901
 ```
 
+In an `update` with `by:`, the result of a row-dependent `if` has one value
+per row of the group, also when a helper contains the `if`. Arithmetic
+between it and a vector that is the same for every row raises `length` when
+the two lengths differ, as the direct call does. An atom, a vector of one
+element and a vector as long as the group are accepted. A cast of such a
+vector, a table's column or a dict's value (`(as 'I64 M)`, `(at t 'x)`) is
+read the same way, and so is a column in the arithmetic around the `if`:
+`(+ (g v) (+ v M))` raises too. Each group below has two rows, and `M` has
+four values:
+
+```lisp
+(set M [4 5 6 7])
+(set u4 (table [v k] (list [1 2 3 4] [0 1 0 1])))
+(set g (fn [x] (if (> x 1) (+ x x) x)))
+(update {r: (+ (g v) M) from: u4 by: k})  ; length (2 and 4)
+```
+
+Earlier versions gave one vector per row. To keep that result, use `map`:
+
+```lisp
+(at (update {r: (map (fn [x] (+ (g x) M)) v) from: u4 by: k}) 'r)
+; ([5 6 7 8] [8 9 10 11] [10 11 12 13] [12 13 14 15])
+```
+
+A vector held in a row's own cell of a list column belongs to that row: the
+arithmetic reads it whole, whatever its length. A row for which the `if`
+gives an atom instead stands for the group: with a list column `w`,
+`(+ (if (> v 1) w 0) M)` raises when a row takes the `0`. Write
+`(map (fn [x c] (+ (if (> x 1) c 0) M)) v w)` to keep a list per row.
+
+The error is raised only when a row reaches the addition. An effect written
+later in the query, such as `(do (set C 1) 1)`, does not run then, unless the
+addition reads a name it writes or code the query cannot read ahead, such as
+`eval`, comes after it.
+
+Comparisons, such as `(> (g v) M)`, and a vector taken out of a list, such as
+`(first (list M))`, still give one vector per row.
+
 Set a column to a constant for matching rows:
 
 ```lisp

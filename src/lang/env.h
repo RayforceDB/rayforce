@@ -344,7 +344,18 @@ extern uint64_t g_env_callee_mask;
 extern uint64_t g_env_callee_hi_mask;
 /* g_env_member_mask | g_env_callee_mask: a head either may be. */
 extern uint64_t g_env_head_mask;
-/* Bind a local with a row-provenance flag (0 no, 1 rows, 2 unknown). */
+/* Bind a local with a row-provenance flag (0 no, 1 rows, 2 unknown) and the
+ * marks of a grouped update's row pass (#3041), which only
+ * ray_env_resolve_rows reports: RAY_ROWS_IF, a value a row-dependent `if`
+ * selected; RAY_ROWS_FREE, a value made of no row's data; RAY_ROWS_OWN, a
+ * value taken out of one a row holds. */
+#define RAY_ROWS_IF    0x40
+#define RAY_ROWS_FREE  0x20
+#define RAY_ROWS_OWN   0x10
+/* Lookup only: a global or a binding below the innermost query. Unlike
+ * FREE this describes the name, not the value a parameter or let keeps. */
+#define RAY_ROWS_OUTER 0x08
+#define RAY_ROWS_MARKS (RAY_ROWS_IF | RAY_ROWS_FREE | RAY_ROWS_OWN | RAY_ROWS_OUTER)
 ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
 /* Provenance flag of the binding `sym_id` resolves to, or -1 if unbound. */
 int       ray_env_binding_rows(int64_t sym_id);
