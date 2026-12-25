@@ -2312,6 +2312,10 @@ The `by:` clause groups rows by one or more key columns. Aggregation functions a
 ; GOOG     281.0       125  2
 ```
 
+A LIST or GUID column can be the only key or part of a composite key,
+including when an aggregate evaluates an expression such as
+`(sum (eval 'qty))`. The same key values group together as for `(sum qty)`.
+
 Without `asc:` or `desc:`, the order of the groups in a full grouped
 result is unspecified: it may depend on the route the engine takes,
 the row count, the data, and the number of workers, so the same query can

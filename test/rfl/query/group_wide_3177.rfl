@@ -1,0 +1,51 @@
+(set V4 [10 20 30 40])
+(set makeT (fn [keys] (table [v k j] (list [1 2 3 4] keys [0 0 0 0]))))
+(set I (makeT [1 1 2 3]))
+(set L (makeT (list [1] [1] [2 3] [4])))
+(set G (makeT (at (guid 3) [0 0 1 2])))
+
+;; Each argument must reach the evaluator even without a sibling forcing it.
+(set fst (fn [t] (at (select {r: (first (eval 5)) from: t by: k}) 'r)))
+(set total (fn [t] (at (select {r: (sum (eval 'v)) from: t by: k}) 'r)))
+(set lookup (fn [t] (at (select {r: (first (at V4 (- v 1))) from: t by: k}) 'r)))
+(set check (fn [t] (list (fst t) (total t) (lookup t))))
+(check I) -- (list [5 5 5] [3 3 4] [10 30 40])
+(check L) -- (check I)
+(check G) -- (check I)
+
+;; A filtered alias and both positions of a composite key.
+(set outputs (fn [q] (list (at q 'a) (at q 'b) (at q 'c))))
+(set filtered (fn [t] (outputs (select {a: (first (eval 5)) b: (sum (eval 'v)) c: (first (at V4 (- v 1))) from: t by: {g: k} where: (> v 1)}))))
+(set leftkey (fn [t] (outputs (select {a: (first (eval 5)) b: (sum (eval 'v)) c: (first (at V4 (- v 1))) from: t by: [k j]}))))
+(set rightkey (fn [t] (outputs (select {a: (first (eval 5)) b: (sum (eval 'v)) c: (first (at V4 (- v 1))) from: t by: [j k]}))))
+(filtered L) -- (filtered I)
+(filtered G) -- (filtered I)
+(leftkey L) -- (leftkey I)
+(leftkey G) -- (leftkey I)
+(rightkey L) -- (rightkey I)
+(rightkey G) -- (rightkey I)
+
+;; The evaluator and structural grouping must agree on keys and row membership.
+(set E (makeT (list [1] [1.0] [] [])))
+(set N (makeT (list 0Ng (first (guid 1)) 0Ng (first (guid 1)))))
+(select {r: (sum (eval 'v)) from: E by: k}) -- (select {r: (sum v) from: E by: k})
+(select {r: (sum (eval 'v)) from: N by: k}) -- (select {r: (sum v) from: N by: k})
+
+(set hits 0)
+(set effect (parse "(do (set hits (+ hits 1)) [1 2 3 4])"))
+(at (select {r: (sum (eval effect)) from: I by: k}) 'r) -- [3 3 4]
+hits -- 1
+(at (select {r: (sum (eval effect)) from: L by: k}) 'r) -- [3 3 4]
+hits -- 2
+(at (select {r: (sum (eval effect)) from: G by: k}) 'r) -- [3 3 4]
+hits -- 3
+
+(at (select {r: (sum (eval V4)) from: L by: k}) 'r) -- [30 30 40]
+(at (select {r: (sum (eval V4)) from: G by: k}) 'r) -- [30 30 40]
+
+;; A row-independent vector keeps its own length beside an evaluated column.
+(set mixed (fn [t] (at (select {r: (sum (eval 'v)) m: (count (til 3)) from: t by: k}) 'm)))
+(mixed L) -- [3 3 3]
+(mixed G) -- [3 3 3]
+(at (select {s: (sum (+ v 1)) from: L by: k}) 's) -- [5 4 5]
+(at (select {s: (sum (+ v 1)) from: G by: k}) 's) -- [5 4 5]

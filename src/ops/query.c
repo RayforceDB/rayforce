@@ -67069,11 +67069,13 @@ by_dict_done:
          * (the non-agg scatter still requires 8-byte-packable key
          * reads through its KEY_READ macro). */
         int use_eval_group = 0;
+        bool has_list_or_guid_key = false;
         if (by_key_sym >= 0) {
             ray_col_meta_t km;
             if (ray_table_col_meta(tbl, by_key_sym, &km)) {
                 int8_t kct = km.type;
                 if (RAY_IS_PARTED(kct)) kct = (int8_t)RAY_PARTED_BASETYPE(kct);
+                if (kct == RAY_LIST || kct == RAY_GUID) has_list_or_guid_key = true;
                 if (kct == RAY_LIST && (any_nonagg || n_out == 0 ||
                     RAY_IS_PARTED(km.type) || !ray_agg_engine_v2))
                     use_eval_group = 1;
@@ -67110,6 +67112,7 @@ by_dict_done:
                  * via the wide-key HT (row-indirected key slots).  Both beat the
                  * O(N*ngroups) eval toy-grouper (33% allocator churn). LIST
                  * composites with plain aggregates use v2 structural grouping. */
+                if (kct == RAY_LIST || kct == RAY_GUID) has_list_or_guid_key = true;
                 if (kct == RAY_LIST && (any_nonagg || n_out == 0 ||
                     RAY_IS_PARTED(km.type) || !ray_agg_engine_v2)) {
                     use_eval_group = 1;
@@ -67167,6 +67170,28 @@ by_dict_done:
             if (!single_scalar_key &&
                 !(!any_true_nonagg && multikey_scatter_keys_ok(by_expr, tbl)))
                 use_eval_group = 1;
+        }
+        /* A planner-shaped aggregate can still need scatter when its
+         * argument has no DAG node, e.g. (sum (eval 'v)). Scatter cannot
+         * read LIST or GUID in any key position. Use the collector's
+         * lowering check for these keys only (#3177). */
+        if (!use_eval_group && has_list_or_guid_key) {
+            for (int64_t i = 0; i + 1 < dict_n; i += 2) {
+                int64_t kid = dict_elems[i]->i64;
+                if (kid == from_id || kid == where_id || kid == by_id ||
+                    kid == take_id || kid == asc_id || kid == desc_id) continue;
+                ray_t* expr = dict_elems[i + 1];
+                if (!is_agg_expr(expr)) continue;
+                ray_t* err = NULL;
+                if (is_group_dag_agg_expr_dag_safe(expr, tbl, &err)) continue;
+                if (err) {
+                    ray_graph_free(g); ray_release(tbl);
+                    scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
+                    return err;
+                }
+                use_eval_group = 1;
+                break;
+            }
         }
         if (use_eval_group && n_out > 0 && !nearest_expr) {
             /* Eval-level grouping filters the rows first and slices them
@@ -68929,9 +68954,11 @@ by_dict_done:
                 ray_t* cx = nx ? nx : expr;
                 ray_t* classifier_err = nested ? nested_agg_compile_err(cx, tbl) : NULL;
                 if (nx) ray_release(nx);
-                /* an output holding a do each group evaluates (#2311):
-                 * per group, never the dag's argument over the table */
+                /* With a LIST or GUID key every aggregate reaching this
+                 * pass already passed the routing probe. Avoid lowering
+                 * its argument again. A per-group do still wins (#2311). */
                 int dag_safe = classifier_err || hoist_output_per_group(expr, tbl) ? 0
+                             : has_list_or_guid_key ? is_agg_expr(expr)
                              : is_group_dag_agg_expr_dag_safe(expr, tbl, &classifier_err);
                 if (classifier_err) {
                     ray_graph_free(g); ray_release(tbl);
