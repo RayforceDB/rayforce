@@ -37,19 +37,23 @@
 (set dfx_until (fn [n] (do (set dfx_i 0) (while (and (!= (.ipc.send dfx_h "(.ipc.deferred)") n) (< dfx_i 200)) (do (.sys.exec "sleep 0.05") (set dfx_i (+ dfx_i 1)))) (.ipc.send dfx_h "(.ipc.deferred)"))))
 (set dfx_file (fn [p] (.sys.exec (format "for i in $(seq 100); do [ -s % ] && exit 0; sleep 0.05; done; exit 1" p))))
 
+;; Sample both counters in one server turn. Only a shortfall can catch up.
+;; Passing zero polls checks the current count immediately, including after the deadline.
+(set dfx_state (fn [] (.ipc.send dfx_h "(list dfx_closes (.ipc.deferred))")))
+(set dfx_check_closes (fn [label base expected polls] (do (set dfx_j 0) (set dfx_s (dfx_state)) (while (and (< (first dfx_s) expected) (< dfx_j polls)) (do (.sys.exec "sleep 0.05") (set dfx_j (+ dfx_j 1)) (set dfx_s (dfx_state)))) (if (== (first dfx_s) expected) true (format "% baseline=% expected=% actual=% deferred=%" label base expected (first dfx_s) (last dfx_s))))))
+
 ;; ── a clean disconnect while the request waits: noticed when the reply
 ;; goes out, not before (no FIN-only detection while deferred).  The reply
 ;; goes nowhere, the close hook fires once, and the deferral ends.
 (.sys.exec "DFX_MSG=slow DFX_OUT=/tmp/rftest_dfx/o1 ./rayforce -f /tmp/rftest_dfx/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_dfx/pid1")
 (dfx_until 1) -- 1
-(.ipc.send dfx_h "dfx_closes") -- 0
+(dfx_check_closes "o1 pending" 0 0 0) -- true
 (.sys.exec "kill -9 $(cat /tmp/rftest_dfx/pid1) 2>/dev/null; true")
 (.sys.exec "sleep 0.5") -- 0
-(.ipc.send dfx_h "dfx_closes") -- 0
+(dfx_check_closes "o1 disconnected" 0 0 0) -- true
 (.ipc.send dfx_h "(.ipc.reply dfx_tok 7)") -- true
 (dfx_until 0) -- 0
-(set dfx_wait_closes (fn [n] (do (set dfx_j 0) (while (and (!= (.ipc.send dfx_h "dfx_closes") n) (< dfx_j 200)) (do (.sys.exec "sleep 0.05") (set dfx_j (+ dfx_j 1)))) (.ipc.send dfx_h "dfx_closes"))))
-(dfx_wait_closes 1) -- 1
+(dfx_check_closes "o1" 0 1 200) -- true
 
 ;; ── the server closes that connection from another: nothing is sent ─
 (.sys.exec "DFX_MSG=slow DFX_OUT=/tmp/rftest_dfx/o2 ./rayforce -f /tmp/rftest_dfx/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_dfx/pid2")
@@ -60,6 +64,7 @@
 ;; the client's request was answered with an error, not with 1 or 0
 (.sys.exec "for i in $(seq 100); do [ -s /tmp/rftest_dfx/o2 ] && exit 0; sleep 0.05; done; exit 1") -- 0
 (read "/tmp/rftest_dfx/o2") -- "io"
+(dfx_check_closes "o2" 1 2 200) -- true
 
 ;; ── a reply sent from inside the hook that deferred it ──────────────
 (.ipc.send dfx_h "self") -- 5
@@ -74,6 +79,7 @@
 (dfx_file "/tmp/rftest_dfx/o3") -- 0
 (read "/tmp/rftest_dfx/o3") -- "19999900000"
 (dfx_until 0) -- 0
+(dfx_check_closes "o3" 2 3 200) -- true
 
 ;; ── two deferrals: one times out, the other is still outstanding ────
 (.sys.exec "DFX_MSG=slow DFX_OUT=/tmp/rftest_dfx/o4 ./rayforce -f /tmp/rftest_dfx/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_dfx/pid4")
@@ -86,6 +92,10 @@
 (dfx_file "/tmp/rftest_dfx/o4") -- 0
 (read "/tmp/rftest_dfx/o4") -- "9"
 (dfx_until 0) -- 0
+;; Both clients write before exiting. Wait for both close hooks together
+;; so neither can be counted as the mid disconnect.
+(set dfx_cm 5)
+(dfx_check_closes "o4+o5" 3 dfx_cm 200) -- true
 
 ;; ── the hook of the cases below: "mid" defers for 1 s, "selfraise"
 ;; answers from inside the hook and then raises ────────────────────
@@ -95,16 +105,17 @@
 ;; at 1 s with nothing it can deliver, its timer goes with it, the close
 ;; hook fires once, and the server goes on (a timer left behind would fire
 ;; on freed memory)
-(set dfx_cm (.ipc.send dfx_h "dfx_closes"))
 (.sys.exec "DFX_MSG=mid DFX_OUT=/tmp/rftest_dfx/o6 ./rayforce -f /tmp/rftest_dfx/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_dfx/pid6")
 (dfx_until 1) -- 1
-(.sys.exec "kill -9 $(cat /tmp/rftest_dfx/pid6) 2>/dev/null; true")
+(.sys.exec "kill -9 $(cat /tmp/rftest_dfx/pid6)") -- 0
 (dfx_until 0) -- 0
-(== (dfx_wait_closes (+ dfx_cm 1)) (+ dfx_cm 1)) -- true
+(dfx_check_closes "mid" dfx_cm (+ dfx_cm 1) 200) -- true
 (.sys.exec "sleep 1.3") -- 0
 (.ipc.send dfx_h "(+ 1 2)") -- 3
 (.ipc.send dfx_h "(.ipc.deferred)") -- 0
-(== (.ipc.send dfx_h "dfx_closes") (+ dfx_cm 1)) -- true
+(dfx_check_closes "mid post-deadline" dfx_cm (+ dfx_cm 1) 0) -- true
+;; A client that received the timeout would write "limit" and also close once.
+(.sys.exec "test ! -e /tmp/rftest_dfx/o6") -- 0
 
 ;; ── a reply sent from the hook; the raise after it does not replace it
 (.ipc.send dfx_h "selfraise") -- 5
@@ -164,7 +175,7 @@
 (.ipc.send dfx_h "(.ipc.reply dfx_tok 3)") -- true
 (dfx_file "/tmp/rftest_dfx/hd1") -- 0
 (== (read "/tmp/rftest_dfx/hd1") (read "/tmp/rftest_dfx/hs1")) -- true
-(== (dfx_wait_closes (+ dfx_c0 1)) (+ dfx_c0 1)) -- true
+(dfx_check_closes "half" dfx_c0 (+ dfx_c0 1) 200) -- true
 (dfx_until 0) -- 0
 ;; a large deferred reply, half-closed: whole, and the same bytes as sync
 (.sys.exec (format "perl /tmp/rftest_dfx/half.pl % big half /tmp/rftest_dfx/none > /tmp/rftest_dfx/hd2 &" dfx_port))
@@ -189,11 +200,11 @@
 (.sys.exec (format "perl /tmp/rftest_dfx/half.pl % wait rst /tmp/rftest_dfx/rstgo > /dev/null 2>&1 &" dfx_port))
 (dfx_until 1) -- 1
 ;; before the reset: the request waits on an open connection
-(== (.ipc.send dfx_h "dfx_closes") dfx_c0) -- true
+(dfx_check_closes "reset pending" dfx_c0 dfx_c0 0) -- true
 (.sys.exec "touch /tmp/rftest_dfx/rstgo") -- 0
 (if dfx_linux true (== (.ipc.send dfx_h "(.ipc.deferred)") 1)) -- true
 (dfx_until 0) -- 0
-(== (dfx_wait_closes (+ dfx_c0 1)) (+ dfx_c0 1)) -- true
+(dfx_check_closes "reset" dfx_c0 (+ dfx_c0 1) 200) -- true
 ;; no busy loop while a half-closed request waits: under 1 s of server CPU
 ;; in 1.5 s (on Linux; elsewhere /proc is absent and the check is skipped)
 (.sys.exec (format "perl /tmp/rftest_dfx/half.pl % slow half /tmp/rftest_dfx/none > /tmp/rftest_dfx/hb1 &" dfx_port))
