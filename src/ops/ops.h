@@ -1186,6 +1186,8 @@ extern _Thread_local uint32_t ray_graph_nodes_peak_for_test;
  * set them to 0 (#2729). */
 extern _Thread_local uint64_t ray_row_globals_visits_for_test;
 extern _Thread_local uint64_t ray_row_globals_arm_types_for_test;
+/* Helper bodies inspected by rw_may_read_column (#3175). */
+extern _Thread_local uint64_t ray_rw_helper_visits_for_test;
 /* Test seam: the visits of the purity walk while a grouped update judges
  * an output's if conditions (update_cond_whole), the names among them, and
  * the forms it noted pure; with notes_off it takes no note (the walk as

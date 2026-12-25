@@ -1,0 +1,24 @@
+;; Dependency notes belong to one walk. A skipped branch is checked for
+;; columns, not executed; a changed helper binding or table is checked anew.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set u (table [x w] (list [1 2 3 4] [1 1 2 3])))
+(set n 0)
+(set skipped 0)
+(set leaf3175 (fn [] (set skipped (+ skipped 1))))
+(set shared3175 (fn [] (if true 7 (list (leaf3175) (leaf3175)))))
+(set E (quote (do (set n (+ n 1)) (shared3175))))
+(at (select {r: (+ 1 (count (eval E))) from: t by: w}) 'r) -- [3 2 2]
+n -- 1
+skipped -- 0
+(set leaf3175 (fn [] (sum v)))
+(set n 0)
+(at (select {r: (+ 1 (count (eval E))) from: t by: w}) 'r) -- [3 2 2]
+n -- 3
+(set n 0)
+(at (select {r: (+ 1 (count (eval E))) from: u by: w}) 'r) -- [3 2 2]
+n -- 1
+;; A recursive dependency still reaches the conservative depth limit.
+(set leaf3175 (fn [] (leaf3175)))
+(set n 0)
+(at (select {r: (+ 1 (count (eval E))) from: t by: w}) 'r) -- [3 2 2]
+n -- 3

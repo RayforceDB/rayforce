@@ -2892,6 +2892,75 @@ symbol that names a column still sums the column, and a symbol column, a
 symbol vector, or a symbol an `if`, a lambda or a helper gives is still
 refused, as before.
 
+Inside arithmetic, an `if` or its condition, what `eval` gives an aggregate
+shows only when it runs, so its value decides. In `count`, an atom the argument
+gives when an `eval` ran while it was evaluated (in an `if`'s condition too)
+stands for every row the aggregate reads, a string is one value, and a vector
+is counted whole; in `sum`, `prod`, `var` and `dev` a collection is
+aggregated as `(prod (eval (quote (+ v 0))))` alone aggregates it, an
+all-null one under `by:` included. Code whose value is computed when read,
+`(eval (quote (sum v)))`, gives an atom too. Only an aggregate the output
+runs around the `eval` reads so, not one in the quoted code: the plain
+`(sum (eval (quote (sum v))))` over `v` 1 to 4 is still `10`, as before,
+beside any other output too. But `(+ 1 (sum (eval (quote (sum v)))))` gives
+`41`, not `11`: the outer sum in arithmetic counts the evaluated `10` once
+per row. To add one to the column sum, use `(+ 1 (sum v))`, which gives `11`.
+An atom an `if` gives from an arm when no `eval` ran,
+as in `(+ 1 (count (if true 7 (eval E))))`, keeps the rule above and counts as
+`1`; in `(+ 1 (count (if (eval true) 7 8)))` it is the row count. In `sum`,
+`prod`, `var` and `dev` over such an argument every atom that is no string or
+symbol stands for every row, whichever arm gave it, as a written atom does: `(+
+1 (sum (if true 7 (eval 8))))` is `1` plus `7` times the rows. With `by: w`
+over groups of 2, 1 and 1 rows `(+ 1 (count (eval 'zz)))` is `[3 2 2]`, `(+ 1
+(sum (eval 7)))` is `[15 8 8]` and `(if (> (count 'zz) 1) 1 0)` is `[1 0 0]`;
+without `by:` over 4 rows `(+ 1 (count (eval 'zz)))` is `5`. A float is summed
+as the builtin sums a column of it, so the rounding is the same. The generic
+null there raises `type`, as the direct call does. An atom a call of `rand` or
+`guid` gives in the argument follows the same rule, each group drawing its own:
+`(+ 1 (count (at (rand 1 10) 0)))` is `[3 2 2]`, and `5` without `by:`.
+
+In `select` under `by:` an `eval` in such an output that reads no row, inside an
+aggregate or not, runs in the first group, and the next groups reuse its
+value while nothing it may depend on changes: with no such change it runs
+once a query, not once a group. A write by another kept `eval` invalidates
+a computed result too. A named writer ending its `do` with a literal can
+keep that result across another kept write while its code stays the same.
+A column reference in the evaluated code or a directly named helper can
+force evaluation in every group, even in an untaken arm. For a helper
+looked up through a list or dictionary, an actual row read prevents reuse;
+a skipped read alone does not. The engine does not scan collections for
+possible dependencies.
+
+A write elsewhere in the output also invalidates the result. This includes
+setting a global or modifying a named value with `insert`, `upsert`,
+`update`, `delete` or `alter`. A named `update` can invalidate the result
+even when no rows match, whether or not another name shares the table.
+An unmatched `delete` leaves the result reusable. The result also expires when
+a `let` in the output or evaluated code changes a binding. Rebinding the
+same object does not count as a change. Numeric, temporal, boolean and
+symbol atoms also match by type, attributes and scalar representation.
+Strings and collections are not compared by contents: binding `"ab"`
+repeatedly can reuse the result, while rebuilding it with
+`(concat "a" "b")` in each group forces reevaluation. An `eval` that itself
+changes a local binding runs again in the next group. Reuse resumes
+once bindings stabilize. A `let` that binds the name of the
+aggregate or of `eval` itself, in that group or an earlier one, makes the
+call the one written: `(sum (eval 7))` after `(let sum f)` is `(f 7)`.
+With `c` 0, `(+ (let c (+ c 1)) (sum (eval (quote (+ c 0)))))` is `[3 4 6]`, `c` being 1, 2 and 3, and the `eval` runs
+in each group. In `(+ 1 (count (let q (eval E))))` over 3 groups `E` runs
+twice, even when it never reads `q`: in the first group, where `q` is still
+unbound, and in the second, where `q` is bound for the first time; the third
+reuses that value, `q` holding the same. One in an arm no group takes
+does not run. State outside the session is not watched: an `eval` that reads a file
+a helper writes in each group reads it once. For code to run in each group,
+let it read the group's rows, `(eval (quote (do (count v) (f))))`. Over no
+group nothing is run: the column of such a `count` is typed as over the rows
+(`I64` for `(+ 1 (count (eval E)))`), and one whose type only the value would
+show, `(+ 1 (sum (eval E)))`, is an empty list. Until 2026-12 the atom counted
+as `1` there, and as one value in `sum`, and over no group the column of such
+a `count` was an empty list too
+([#3175](https://github.com/RayforceDB/rayforce/issues/3175)).
+
 #### An aggregate of a string atom
 
 `count`, `first`, `last`, `min`, `max` and `mode` of a string atom that
