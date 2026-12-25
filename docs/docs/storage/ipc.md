@@ -576,15 +576,7 @@ All core Rayforce types serialize and deserialize faithfully:
 
 ## C API
 
-The serialization functions are declared in `src/store/serde.h`:
-
-| Function | Description |
-|---|---|
-| `ray_ser(obj)` | Serialize `obj` to a `U8` vector with IPC header |
-| `ray_de(bytes)` | Deserialize from a `U8` vector, validates IPC header |
-| `ray_serde_size(obj)` | Calculate serialized size (excluding header) |
-| `ray_ser_raw(buf, obj)` | Serialize into a caller-provided buffer (no header) |
-| `ray_de_raw(buf, len)` | Deserialize from raw buffer, updates `len` with bytes consumed |
+Include `<rayforce.h>` to use [`ray_ser(obj)`](../c-api/core.md#ray_ser). It borrows the input and returns an owned `U8` vector containing the complete `ser` frame, or an owned error. Release the vector with `ray_release` or free the error with `ray_error_free`. The other serialization and deserialization helpers in `src/store/serde.h` are internal.
 
 ## Use Cases
 
