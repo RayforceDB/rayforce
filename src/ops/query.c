@@ -30153,6 +30153,62 @@ static ray_t* group_agg_src_rejected(ray_t* fn_name, ray_t* src) {
                      ray_type_name(t));
 }
 
+static ray_t* atom_broadcast_vec(ray_t* a, int64_t n);
+/* The value *srcp an aggregate's argument gave, computed once over `tbl`,
+ * the rows a where: kept, when it is an atom (#3171): no row of it can be
+ * indexed.  It is spread over the rows, as an atom the query writes is:
+ * `count` is each group's row count, read off the groups (grp_cnt, or
+ * `groups`, [k0, rows0, ..]); another aggregate reads the atom at each row,
+ * and must admit its type as it admits a column's.  A string atom is one
+ * value, aggregated whole for every group.  NULL: *srcp is no atom, sliced
+ * as before, or was replaced by its spread.  Else the aggregate's column
+ * over the groups or an error, and *srcp is consumed and NULL. */
+static ray_t* group_agg_atom_src(ray_t* fn_name, ray_t** srcp, ray_t* tbl,
+                                 const int64_t* grp_cnt, ray_t* groups, int64_t n_groups) {
+    ray_t* src = *srcp;
+    if (src->type >= 0) return NULL;   /* a vector, a list, a function, a dict, a table, null */
+    ray_t* fn_obj = ray_env_get(fn_name->i64);
+    if (!fn_obj || fn_obj->type != RAY_UNARY) return NULL;   /* the caller's error */
+    uint16_t op = resolve_agg_opcode(fn_name->i64);
+    ray_t* out = NULL;
+    if (ray_fn_refused(fn_obj)) out = ray_error("access", "restricted");
+    else if (src->type == -RAY_STR) {
+        ray_t* v = ray_sig_note(ray_fn_name(fn_obj), ((ray_unary_fn)(uintptr_t)fn_obj->i64)(src));
+        if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+        if (!v || RAY_IS_ERR(v)) out = v ? v : ray_error("oom", NULL);
+        else {
+            out = atom_broadcast_vec(v, n_groups);
+            if (!out) out = ray_error("type", "select by: an aggregate gave %s, no value of a column", ray_type_name(v->type));
+            ray_release(v);
+        }
+    } else if (op && !agg_type_admitted(op, (int8_t)-src->type))
+        out = ray_error("type", "select by: aggregation does not admit input type %s",
+                        ray_type_name((int8_t)-src->type));
+    else if (op == OP_COUNT) {
+        out = ray_vec_new(RAY_I64, n_groups);
+        if (!out) out = ray_error("oom", NULL);
+        else if (!RAY_IS_ERR(out)) {
+            out->len = n_groups;
+            int64_t* d = (int64_t*)ray_data(out);
+            for (int64_t gi = 0; gi < n_groups; gi++)
+                d[gi] = grp_cnt ? grp_cnt[gi] : ray_len(((ray_t**)ray_data(groups))[gi * 2 + 1]);
+        }
+    } else {
+        ray_t* n_obj = make_i64(ray_table_nrows(tbl));
+        ray_t* spread = !n_obj || RAY_IS_ERR(n_obj) ? n_obj : ray_take_fn(src, n_obj);
+        if (n_obj && !RAY_IS_ERR(n_obj)) ray_release(n_obj);
+        if (spread && !RAY_IS_ERR(spread)) {
+            ray_release(src);
+            *srcp = spread;
+            return NULL;
+        }
+        out = spread ? spread : ray_error("oom", NULL);
+    }
+    ray_release(src);
+    *srcp = NULL;
+    return out;
+}
+
 static ray_t* aggr_unary_per_group_buf(ray_t* expr, ray_t* tbl,
                                        const int64_t* idx_buf,
                                        const int64_t* offsets,
@@ -30203,6 +30259,8 @@ static ray_t* aggr_unary_per_group_buf(ray_t* expr, ray_t* tbl,
             src = ray_lazy_materialize(src);
             if (!src || RAY_IS_ERR(src)) return src ? src : ray_error("domain", "select by: failed to materialize aggregation source");
         }
+        ray_t* off = group_agg_atom_src(fn_name, &src, tbl, grp_cnt, NULL, n_groups);
+        if (off) return off;
     }
 
     ray_t* rej = group_agg_src_rejected(fn_name, src);
@@ -30333,6 +30391,13 @@ static ray_t* aggr_med_per_group_buf(ray_t* expr, ray_t* tbl,
         g_active_query_table = _aqt;
         ray_env_pop_scope();
         if (!src || RAY_IS_ERR(src)) return src ? src : ray_error("domain", "select by: failed to evaluate median source column");
+        /* An atom, spread over the rows (#3171): every type med admits
+         * spreads into one the kernel reads, so it is not evaluated again
+         * by the generic path. */
+        if (src->type < 0) {
+            ray_t* out = group_agg_atom_src(elems[0], &src, tbl, grp_cnt, NULL, n_groups);
+            if (out) return out;
+        }
         /* The kernel reads src at each group's row ids.  A source evaluated
          * over the whole table need not have a value at each row, such as
          * (at c (til 2)): reading it there read past its end (#1572).  The
@@ -67653,6 +67718,8 @@ by_dict_done:
                         ray_t* agg_fn_name = agg_elems[0];
                         ray_t* agg_col_expr = agg_elems[1];
                         ray_t* src_col_val = NULL;
+                        ray_t* agg_vec = NULL;
+                        ray_t* agg_err = NULL;
                         if (agg_col_expr->type == -RAY_SYM && !(agg_col_expr->attrs & ATTR_QUOTED)) {
                             src_col_val = ray_table_col(eval_tbl, agg_col_expr->i64);
                             if (src_col_val && RAY_IS_ERR(src_col_val)) {
@@ -67674,10 +67741,12 @@ by_dict_done:
                                 ray_release(groups); if (eval_tbl != tbl) ray_release(eval_tbl); ray_release(tbl);
                                 scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return src_col_val ? src_col_val : ray_error("domain", "select by: failed to evaluate aggregation source column");
                             }
+                            agg_vec = group_agg_atom_src(agg_fn_name, &src_col_val, eval_tbl,
+                                                         NULL, groups, out_groups);
+                            if (agg_vec && RAY_IS_ERR(agg_vec)) { agg_err = agg_vec; agg_vec = NULL; }
                         }
 
-                        ray_t* agg_vec = NULL;
-                        ray_t* agg_err = group_agg_src_rejected(agg_fn_name, src_col_val);
+                        if (src_col_val) agg_err = group_agg_src_rejected(agg_fn_name, src_col_val);
                         ray_t** grp_items = (ray_t**)ray_data(groups);
 
                         /* Median fast path: flatten `groups` LIST<(key,
@@ -67691,7 +67760,7 @@ by_dict_done:
                          * to the generic per-group ray_at_fn + ray_med_fn
                          * loop below.  Uses out_groups so a preapplied
                          * take limits the work to the kept prefix. */
-                        if (!agg_err && is_med_call(val_expr_item)) {
+                        if (!agg_err && !agg_vec && is_med_call(val_expr_item)) {
                             HOLISTIC_FAIL_ARM();
                             ray_t* ix_hdr = NULL;
                             ray_t* off_hdr = NULL;
@@ -68337,6 +68406,7 @@ by_dict_done:
 
                     /* Resolve source column from filtered table */
                     ray_t* src_col_val = NULL;
+                    ray_t* agg_vec = NULL;
                     if (agg_col_expr->type == -RAY_SYM && !(agg_col_expr->attrs & ATTR_QUOTED)) {
                         src_col_val = ray_table_col(eval_tbl, agg_col_expr->i64);
                         if (src_col_val && RAY_IS_ERR(src_col_val)) {
@@ -68356,16 +68426,19 @@ by_dict_done:
                             scratch_free(aggnames_hdr); scratch_free(aggres_hdr);
                             ray_release(groups); if (eval_tbl != tbl) ray_release(eval_tbl); ray_release(tbl); scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return src_col_val;
                         }
+                        agg_vec = group_agg_atom_src(agg_fn_name, &src_col_val, eval_tbl,
+                                                     NULL, groups, n_groups);
                     }
 
                     /* For each group, compute aggregation */
-                    ray_t* agg_vec = NULL;
+                    bool off_rows = agg_vec != NULL;   /* the column, or an error, already */
                     ray_t** grp_items = (ray_t**)ray_data(groups);
-                    if (n_groups == 0) {
+                    if (off_rows || n_groups == 0) {
                         ray_t* fn_obj = ray_env_get(agg_fn_name->i64);
-                        agg_vec = fn_obj && fn_obj->type == RAY_UNARY
-                            ? empty_unary_group_result(fn_obj, src_col_val)
-                            : ray_error("type", "aggregate must be a unary function");
+                        if (!off_rows)
+                            agg_vec = fn_obj && fn_obj->type == RAY_UNARY
+                                ? empty_unary_group_result(fn_obj, src_col_val)
+                                : ray_error("type", "aggregate must be a unary function");
                         if (!agg_vec || RAY_IS_ERR(agg_vec)) {
                             ray_release(src_col_val);
                             for (int ai = 0; ai < n_agg_out; ai++) ray_release(agg_results[ai]);
@@ -68381,7 +68454,7 @@ by_dict_done:
                      * (idx_buf, offsets, grp_cnt) then call the parallel
                      * ray_median_per_group_buf kernel.  See twin site
                      * above for the design rationale. */
-                    if (n_groups > 0 && is_med_call(val_expr_item)) {
+                    if (!off_rows && n_groups > 0 && is_med_call(val_expr_item)) {
                         HOLISTIC_FAIL_ARM();
                         ray_t* ix_hdr = NULL;
                         ray_t* off_hdr = NULL;
@@ -68434,7 +68507,7 @@ by_dict_done:
                     /* A group's error is the query's, as on the route above
                      * (#1284): skipping it left the slot unwritten. */
                     ray_t* agg_err = NULL;
-                    for (int64_t gi = 0; gi < n_groups; gi++) {
+                    for (int64_t gi = 0; !off_rows && gi < n_groups; gi++) {
                         ray_t* idx_list = grp_items[gi * 2 + 1];
                         ray_t* subset = ray_at_fn(src_col_val, idx_list);
                         if (!subset || RAY_IS_ERR(subset)) { agg_err = subset ? subset : ray_error("oom", NULL); break; }

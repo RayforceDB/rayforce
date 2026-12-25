@@ -2693,6 +2693,24 @@ name bound to a string, a string a pure call gives) counts its characters,
 `count` inside a call of a lambda or a helper, `(f (count 7))`, is also
 left as written.
 
+Under `by:` an atom that `eval` gives an aggregate is spread over each
+group's rows in the same way, the argument evaluated once for the whole
+query: over groups of two, one and one rows `(count (eval 'zz))` is
+`[2 1 1]`, as `(count 'zz)` is, `(sum (eval 5))` is `[10 5 5]`, and over a
+`where:` that keeps no row the column is empty and keeps the aggregate's
+type (`I64` for `count`). An aggregate that does not take the atom's type
+refuses it as it refuses such a column, `(sum (eval 'zz))` raises `type`,
+also over no rows. A string atom is one value, the whole string in every
+group: `(count (eval "zz"))` is `2` and `(count (eval "abcd"))` is `4` in
+every group. A vector or a list that `eval` gives is read by each group's
+rows, as before. Until 2026-12 an atom other than a string raised `type`
+(`at: cannot index sym`), or the `vec_new` error over no rows. A string was
+indexed by the group's row numbers as a column: a string shorter than the
+rows read raised `domain`, and with one at least as long `count` gave each
+group's row count: `(count (eval "abcd"))` over four rows in groups of two,
+one and one was `[2 1 1]`
+([#3171](https://github.com/RayforceDB/rayforce/issues/3171)).
+
 `sum` of a symbol atom that reads no row is that symbol, as the direct
 call gives it: a quoted symbol that names no column (`(sum 'I64)`), a name
 bound to a symbol, or a call of builtins without an effect that gives one
