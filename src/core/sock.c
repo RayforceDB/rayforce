@@ -531,42 +531,94 @@ int64_t ray_sock_send(ray_sock_t s, const void* buf, size_t len)
     return ray_sock_send_until(s, buf, len, -1);
 }
 
+/* The write loop behind every deadline-bounded send (see sock.h for the
+ * contract).  Inline so the socket's own instance below is a direct loop,
+ * no slower than one without a deadline when none is given: the clock is
+ * read only for a positive deadline. */
+static inline int64_t send_until_loop(const ray_send_io_t* io, const uint8_t* p,
+                                      size_t len, int64_t deadline_ms)
+{
+    size_t rem = len;
+    while (rem > 0) {
+        /* No write starts once the deadline is reached: not the first, not
+         * one after a short write, not one after a wait for room. */
+        if (deadline_ms > 0 && io->now(io->ctx) >= deadline_ms) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        int64_t n = io->write(io->ctx, p, rem);
+        if (n < 0) {
+            /* Interrupted before taking anything: round again, so the
+             * deadline above is looked at before the write is retried
+             * (no clock read, no wait, for deadline 0 or none). */
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n > 0) {
+            p   += n;
+            rem -= (size_t)n;
+            continue;
+        }
+        /* Nothing fits now.  No deadline: wait for room; deadline 0: fail
+         * rather than wait; else wait until the deadline at most (and look
+         * at it again before the next write, above). */
+        int wait_ms = -1;
+        if (deadline_ms == 0) { errno = ETIMEDOUT; return -1; }
+        if (deadline_ms > 0) {
+            int64_t left = deadline_ms - io->now(io->ctx);
+            if (left <= 0) { errno = ETIMEDOUT; return -1; }
+            wait_ms = left > INT_MAX ? INT_MAX : (int)left;
+        }
+        if (io->wait(io->ctx, wait_ms) < 0) return -1;
+    }
+    return (int64_t)len;
+}
+
+int64_t ray_send_until(const ray_send_io_t* io, const void* buf, size_t len,
+                       int64_t deadline_ms)
+{
+    return send_until_loop(io, (const uint8_t*)buf, len, deadline_ms);
+}
+
+/* An interrupted send (EINTR) is returned as it is: the loop retries it
+ * after its deadline check, never from here. */
+static int64_t sock_io_write(void* ctx, const uint8_t* p, size_t len)
+{
+    ray_sock_t s = *(const ray_sock_t*)ctx;
+#ifdef RAY_OS_WINDOWS
+    int n = send(s, (const char*)p, (int)len, 0);
+    if (n < 0) sock_win_errno();
+#else
+    ssize_t n = send(s, p, len, MSG_NOSIGNAL);
+#endif
+    if (n >= 0) return (int64_t)n;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+    return -1;
+}
+
+/* Wait for write-readiness; whatever ends the wait, the loop tries again. */
+static int sock_io_wait(void* ctx, int wait_ms)
+{
+    struct pollfd pfd = { .fd = *(const ray_sock_t*)ctx, .events = POLLOUT };
+#ifdef RAY_OS_WINDOWS
+    WSAPoll(&pfd, 1, wait_ms);
+#else
+    poll(&pfd, 1, wait_ms);
+#endif
+    return 0;
+}
+
+static int64_t sock_io_now(void* ctx)
+{
+    (void)ctx;
+    return ray_time_now_ms();
+}
+
 int64_t ray_sock_send_until(ray_sock_t s, const void* buf, size_t len,
                             int64_t deadline_ms)
 {
-    const uint8_t* p   = (const uint8_t*)buf;
-    size_t         rem = len;
-    while (rem > 0) {
-#ifdef RAY_OS_WINDOWS
-        int n = send(s, (const char*)p, (int)rem, 0);
-        if (n < 0) sock_win_errno();
-#else
-        ssize_t n = send(s, p, rem, MSG_NOSIGNAL);
-#endif
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                /* Wait for write-readiness before retry */
-                int wait_ms = -1;
-                if (deadline_ms >= 0) {
-                    int64_t left = deadline_ms - ray_time_now_ms();
-                    if (left <= 0) { errno = ETIMEDOUT; return -1; }
-                    wait_ms = left > INT_MAX ? INT_MAX : (int)left;
-                }
-                struct pollfd pfd = { .fd = s, .events = POLLOUT };
-#ifdef RAY_OS_WINDOWS
-                WSAPoll(&pfd, 1, wait_ms);
-#else
-                poll(&pfd, 1, wait_ms);
-#endif
-                continue;
-            }
-            return -1;
-        }
-        p   += n;
-        rem -= (size_t)n;
-    }
-    return (int64_t)len;
+    const ray_send_io_t io = { sock_io_write, sock_io_wait, sock_io_now, &s };
+    return send_until_loop(&io, (const uint8_t*)buf, len, deadline_ms);
 }
 
 int64_t ray_sock_recv(ray_sock_t s, void* buf, size_t len)

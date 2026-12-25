@@ -698,7 +698,7 @@ static const ray_sig_entry_t own_sigs[] = {
     {".ipc.open", "(.ipc.open <address: str, \"host:port[:user:password]\"> [<timeout-ms: int, or options: dict of timeout, compress, keepalive, transport>])",
      "Open a connection to host:port (optional connect timeout in ms, or an options dict with `timeout`, `compress`, `keepalive`, `transport`), returns handle"},
     {".ipc.handle", "(.ipc.handle [<handle: i32 or i64>])",
-     "Current connection handle inside any `.ipc.on.*` hook, `-1` outside"},
+     "Current connection handle inside any `.ipc.on.*` hook or `.ipc.send.cb` callback, `-1` outside"},
     /* docs: ; given a live connection handle, that connection's view (`inbound`, `transport`, `limit_bytes`, `limit_frames`, `queued_bytes`, `queued_frames`, `hwm_bytes`) */
     {".ipc.handles", "(.ipc.handles)",
      "Every open IPC connection of this process as a table, one row per connection in handle order: the columns of `(.ipc.handle h)` and `opened`, when it was accepted or opened. Allowed under `-U`"},
@@ -880,6 +880,8 @@ static const ray_sig_entry_t own_sigs[] = {
      "Evaluate an expression and return the elapsed time in milliseconds"},
     {".ipc.send", "(.ipc.send <handle: i32 or i64> <message: any serializable value> [<timeout-ms: int, > 0 or 0N>])",
      "Send a value over an IPC handle (sync request); optional third argument is a deadline in ms"},
+    {".ipc.send.cb", "(.ipc.send.cb <handle: i32 or i64> <message: any serializable value> <fn: lambda of one argument> [<timeout-ms: int, > 0 or 0N>])",
+     "Send a sync request without waiting: returns null at once, and fn gets the reply later from the poll loop (an error as the dict try gives), or an io error at the deadline or when the connection closes first"},
     {"do", "(do <expr>...)",
      "Sequential execution, returns last value"},
     /* docs: . Inside a query the earlier forms run once per query, over the selected rows, and the last form is planned as if alone, seeing their `let`s; under `by:` a `do` holding a `let` of a group's value (an aggregate of the rows) answers as the direct call over each group's rows ([`do` inside a query](../language/control-flow.md#do-inside-a-query)) */

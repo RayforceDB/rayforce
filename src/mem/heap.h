@@ -357,6 +357,13 @@ void    ray_query_mem_set_limit(int64_t bytes);
 int64_t ray_query_mem_limit(void);
 void    ray_query_mem_begin(void);
 int64_t ray_query_mem_end(void);
+/* suspend stops the count of the request being evaluated, if one is counted,
+ * for code that runs inside it and is not part of it (a callback of
+ * .ipc.send.cb run by a close); resume gives it back as it was: the bytes,
+ * and the crossing if it had crossed the limit. */
+typedef struct { bool armed; int64_t live, over; } ray_query_mem_save_t;
+void    ray_query_mem_suspend(ray_query_mem_save_t* save);
+void    ray_query_mem_resume(const ray_query_mem_save_t* save);
 
 void ray_heap_gc(void);
 /* Whether a statement boundary is one for the aging of free blocks

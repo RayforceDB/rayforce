@@ -222,9 +222,16 @@ static void poll_dispatch(ray_poll_t* poll, uint64_t eid, int events)
          * Handles multi-phase protocols (handshake -> header -> payload)
          * arriving in a single wakeup. */
         sel->rx_cut = false;
+        if (sel->rx_round != poll->round) {   /* the phases of this pass (poll.h) */
+            sel->rx_round = poll->round;
+            sel->rx_used  = 0;
+        }
         for (int turn = 0;; turn++) {
             if (sel->rx_paused) break;   /* ray_poll_rx_pause */
-            if (turn >= RAY_POLL_RX_TURN) { sel->rx_cut = true; return; }   /* more to read before a write or a hangup */
+            if (turn >= RAY_POLL_RX_TURN) {   /* more to read before a write or a hangup */
+                sel->rx_cut = true;
+                return;
+            }
             if (sel->rx.recv_fn && sel->rx.buf) {
                 while (sel->rx.buf->offset < sel->rx.buf->size) {
                     int64_t nr = sel->rx.recv_fn(
@@ -252,6 +259,7 @@ static void poll_dispatch(ray_poll_t* poll, uint64_t eid, int events)
 
             /* Call read_fn — may advance state and request new buffer */
             if (!sel->rx.read_fn) break;
+            sel->rx_used++;
             ray_t* obj = sel->rx.read_fn(poll, sel);
 
             /* Re-validate: read_fn may have deregistered this selector */
