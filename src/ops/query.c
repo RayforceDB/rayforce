@@ -30209,7 +30209,23 @@ static ray_t* group_agg_atom_src(ray_t* fn_name, ray_t** srcp, ray_t* tbl,
     return out;
 }
 
-static ray_t* aggr_unary_per_group_buf(ray_t* expr, ray_t* tbl,
+/* Evaluate the aggregate source once over the table. Preserve the length
+ * signal for the generic path even if the median kernel is tried first. */
+static ray_t* eval_group_agg_src(ray_t* col_expr, ray_t* tbl, bool* len_seen) {
+    if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
+    ray_t* bind_err_ = NULL;
+    ray_t* _aqt = bind_referenced_query(tbl, &col_expr, 1, &bind_err_);
+    uint32_t len_errs = ray_if_len_seen;
+    ray_t* src = bind_err_ ? bind_err_ : query_eval_bound(col_expr, tbl);
+    g_active_query_table = _aqt;
+    ray_env_pop_scope();
+    *len_seen = ray_if_len_seen != len_errs;
+    return src;
+}
+
+/* Consumes an already evaluated source on median fallback (#3190).
+ * With NULL, resolve the column or evaluate the expression here. */
+static ray_t* aggr_unary_per_group_src(ray_t* expr, ray_t* tbl, ray_t* given, bool len_seen,
                                        const int64_t* idx_buf,
                                        const int64_t* offsets,
                                        const int64_t* grp_cnt,
@@ -30220,32 +30236,27 @@ static ray_t* aggr_unary_per_group_buf(ray_t* expr, ray_t* tbl,
     ray_t* col_expr = elems[1];
 
     ray_t* fn_obj = ray_env_get(fn_name->i64);
-    if (!fn_obj || fn_obj->type != RAY_UNARY)
+    if (!fn_obj || fn_obj->type != RAY_UNARY) {
+        if (given) ray_release(given);
         return ray_error("type", "select by: aggregate must be a unary function, got %s", fn_obj ? ray_type_name(fn_obj->type) : "null");
+    }
     ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn_obj->i64;
 
     /* Resolve the source column: either a direct column ref (no copy)
      * or a full-table eval of the sub-expression. */
-    ray_t* src = NULL;
-    if (col_expr->type == -RAY_SYM && !(col_expr->attrs & ATTR_QUOTED)) {
+    ray_t* src = given;
+    if (!src && col_expr->type == -RAY_SYM && !(col_expr->attrs & ATTR_QUOTED)) {
         src = ray_table_col(tbl, col_expr->i64);
         if (src && RAY_IS_ERR(src)) return src;
         if (src) ray_retain(src);
     }
-    if (!src) {
-        /* Bind table cols and eval — same pattern as the existing path. */
-        if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
-        ray_t* bind_err_ = NULL;
-        ray_t* _aqt = bind_referenced_query(tbl, &col_expr, 1, &bind_err_);   /* decodes what col_expr reads */
-        uint32_t len_errs = ray_if_len_seen;
-        src = bind_err_ ? bind_err_ : query_eval_bound(col_expr, tbl);
-        g_active_query_table = _aqt;
-        ray_env_pop_scope();
+    if (given || !src) {
+        if (!given) src = eval_group_agg_src(col_expr, tbl, &len_seen);
         /* An `if` in the source has an arm of the wrong length (#1991):
          * read whole, its error taken by a `try` leaves the handler's one
          * value for the column.  The source is read row by row instead,
          * as it is beside a column of no plan. */
-        if (src && !RAY_IS_ERR(src) && ray_if_len_seen != len_errs) {
+        if (src && !RAY_IS_ERR(src) && len_seen) {
             ray_release(src);
             src = eval_expr_per_row(col_expr, tbl, ray_table_nrows(tbl));
         }
@@ -30343,6 +30354,14 @@ static ray_t* aggr_unary_per_group_buf(ray_t* expr, ray_t* tbl,
     return agg_vec;
 }
 
+static ray_t* aggr_unary_per_group_buf(ray_t* expr, ray_t* tbl,
+                                       const int64_t* idx_buf,
+                                       const int64_t* offsets,
+                                       const int64_t* grp_cnt,
+                                       int64_t n_groups) {
+    return aggr_unary_per_group_src(expr, tbl, NULL, false, idx_buf, offsets, grp_cnt, n_groups);
+}
+
 /* Recognise `(med col)`.  Used to gate the fast median per-group path
  * below — `med` is RAY_FN_AGGR + RAY_UNARY so it normally routes
  * through aggr_unary_per_group_buf, which allocates one ray vector
@@ -30360,8 +30379,9 @@ static int is_med_call(ray_t* expr) {
 /* Fast median per group: read values straight out of the source column
  * via idx_buf+offsets+grp_cnt into a reusable double scratch buffer
  * sized at max group, then ray_median_dbl_inplace.  Returns the f64
- * median vec of length n_groups, or NULL on type miss (caller falls
- * back to the generic aggr_unary_per_group_buf path). */
+ * median vec of length n_groups, or NULL on a column's type miss (caller
+ * falls back to the generic aggr_unary_per_group_buf path); an evaluated
+ * source the kernel declines is handed to that path here. */
 /* Thin wrapper around the parallel ray_median_per_group_buf kernel
  * (src/ops/group.c).  Resolves the source column from `(med col_expr)`,
  * then delegates to the kernel which runs one ray_pool_dispatch_n task
@@ -30383,13 +30403,10 @@ static ray_t* aggr_med_per_group_buf(ray_t* expr, ray_t* tbl,
         if (src && RAY_IS_ERR(src)) return src;
         if (src) ray_retain(src);
     }
-    if (!src) {
-        if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
-        ray_t* bind_err_ = NULL;
-        ray_t* _aqt = bind_referenced_query(tbl, &col_expr, 1, &bind_err_);   /* decodes what col_expr reads */
-        src = bind_err_ ? bind_err_ : query_eval_bound(col_expr, tbl);
-        g_active_query_table = _aqt;
-        ray_env_pop_scope();
+    bool evaluated = !src;
+    bool len_seen = false;
+    if (evaluated) {
+        src = eval_group_agg_src(col_expr, tbl, &len_seen);
         if (!src || RAY_IS_ERR(src)) return src ? src : ray_error("domain", "select by: failed to evaluate median source column");
         /* An atom, spread over the rows (#3171): every type med admits
          * spreads into one the kernel reads, so it is not evaluated again
@@ -30406,16 +30423,20 @@ static ray_t* aggr_med_per_group_buf(ray_t* expr, ray_t* tbl,
         if (src->type > 0) {
             for (int64_t gi = 0; gi < n_groups; gi++)
                 for (int64_t i = 0; i < grp_cnt[gi]; i++)
-                    if (idx_buf[offsets[gi] + i] >= src->len) {
-                        ray_release(src);
-                        return NULL;
-                    }
+                    if (idx_buf[offsets[gi] + i] >= src->len) goto fallback;
         }
     }
 
     ray_t* out = ray_median_per_group_buf(src, idx_buf, offsets, grp_cnt, n_groups);
-    ray_release(src);
-    return out;  /* NULL → unsupported type; caller falls back */
+    if (out || !evaluated) {
+        ray_release(src);
+        return out;
+    }
+
+fallback:
+    /* Short source or unsupported type (e.g. LIST). Gather from the same
+     * value so effects in col_expr do not run again. */
+    return aggr_unary_per_group_src(expr, tbl, src, len_seen, idx_buf, offsets, grp_cnt, n_groups);
 }
 
 /* Per-group count(distinct) parallel kernel — one task per group, each
