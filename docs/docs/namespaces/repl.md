@@ -14,6 +14,7 @@ Attach the local interactive REPL to a remote Rayforce server. While attached, e
 | [`.repl.connect`](#repl-connect) | unary | restricted | Open an IPC session and route REPL input to it |
 | [`.repl.disconnect`](#repl-disconnect) | variadic | restricted | Detach and close the active remote session |
 | [`.repl.complete`](#repl-complete) | unary | — | Sorted names (builtins, keywords, session bindings) that start with a prefix |
+| [`.repl.search`](#repl-search) | unary | — | Find public builtins by name, summary or usage |
 | [`.repl.signature`](#repl-signature) | unary | — | How a named global is called: kind, calling convention, special form, lambda parameters, documented usage; calls nothing |
 | [`.repl.definition`](#repl-definition) | unary | restricted | Where the function a named global holds was written: file, `(fn …)` span, text, and a digest of the loaded source |
 | [`.repl.inspect`](#repl-inspect) | variadic | — | Kind, type and length of a named global or member path, with its dict member or table column names and types, read from headers only |
@@ -50,6 +51,19 @@ Signature: `(.repl.disconnect)`. Closes the remote handle, clears the active-han
 
 ```lisp
 (.repl.disconnect)
+```
+
+## `.repl.search` { #repl-search }
+
+`(.repl.search text)` returns up to 20 public builtin names as a `sym` vector, empty if nothing matches. It works in scripts and over IPC, including under `-U`. User bindings are excluded.
+
+The query is a literal substring with ASCII case ignored. Results match an exact name first, then a name prefix, another part of a name, a summary or a usage string, in that order. Ties use byte-wise name order. The REPL command `:search` prints the same names with summaries and a count of omitted hits.
+
+Pass a nonblank string of 1–128 bytes without NUL. Other strings raise `domain` and other types raise `type`.
+
+```lisp
+(.repl.search "shift")             ;; => [lag lead]
+(.repl.search "sample covariance") ;; => [scov]
 ```
 
 ## `.repl.complete` { #repl-complete }
