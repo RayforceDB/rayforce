@@ -3440,9 +3440,8 @@ static test_result_t test_astar_no_path(void) {
 }
 
 /* --------------------------------------------------------------------------
- * Test: exec_k_shortest — K*n > 4096 triggers max_cand = 4096 cap
- * Hits: line 2404 — if (max_cand > 4096) max_cand = 4096
- * K=100, n=100 → K*n = 10000 > 4096
+ * Test: exec_k_shortest with K far above the number of paths: K = 2000 on
+ * 3 nodes, whose 2 paths are all it returns (the pool has K rows, few used)
  * -------------------------------------------------------------------------- */
 static test_result_t test_k_shortest_large_k(void) {
     ray_heap_init();
@@ -3459,18 +3458,13 @@ static test_result_t test_k_shortest_large_k(void) {
     ray_graph_t* g = ray_graph_new(NULL);
     ray_op_t* src_op = ray_const_i64(g, 0);
     ray_op_t* dst_op = ray_const_i64(g, 2);
-    /* K=200: K*n=200*3=600... hmm need larger n.
-     * Use K=50 with a graph of n=100 nodes (but only 3 have edges).
-     * ray_k_shortest max_iter is uint16_t. */
-    /* Actually: K*n > 4096 requires K*n > 4096. With n=3, K > 1365.
-     * But uint16_t max is 65535. Let's use K=2000 and n=3 → K*n=6000 > 4096 */
     ray_op_t* ks = ray_k_shortest(g, src_op, dst_op, rel, "weight", 2000);
     TEST_ASSERT_NOT_NULL(ks);
 
     ray_t* result = ray_execute(g, ks);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
     TEST_ASSERT_EQ_I(result->type, RAY_TABLE);
-    TEST_ASSERT_TRUE(ray_table_nrows(result) > 0);
+    TEST_ASSERT_EQ_I(ray_table_nrows(result), 5);   /* 0 1 2, then 0 2 */
     ray_release(result);
 
     ray_graph_free(g);
@@ -6947,6 +6941,273 @@ static test_result_t test_k_shortest_weights_checked_once(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * #3142: k-shortest keeps found and pending paths in one pool of K rows,
+ * and a new candidate replaces the dearest pending one once the pool is
+ * full, so no cheaper path is lost however many candidates come up.  The
+ * graphs are layers of two nodes, s = 0, layer i = 2i+1 and 2i+2, t = 2L+1,
+ * an edge from each node of a layer to each of the next.
+ * -------------------------------------------------------------------------- */
+#define KSL_MAXE 4096
+
+typedef struct {
+    int64_t L, n, ne;
+    int64_t es[KSL_MAXE], ed[KSL_MAXE];
+    double  ew[KSL_MAXE];
+} ksl_graph_t;
+
+/* Adds the edge u -> v of weight w */
+static void ksl_edge(ksl_graph_t* g, int64_t u, int64_t v, double w) {
+    g->es[g->ne] = u; g->ed[g->ne] = v; g->ew[g->ne] = w; g->ne++;
+}
+
+static int64_t ksl_layer_node(int64_t i, int64_t b) { return 2 * i + 1 + b; }
+
+/* The paths of res: k of them, their costs want[0..k) in order, each from
+ * src to dst over edges of g with _dist summing their weights, no node twice
+ * on a path and no node sequence twice. */
+static test_result_t ksl_check(ray_t* res, const ksl_graph_t* g, int64_t src, int64_t dst,
+                               const double* want, int64_t k) {
+    TEST_ASSERT_FMT(res && !RAY_IS_ERR(res), "error");
+    int64_t rows = ray_table_nrows(res);
+    int64_t* pid  = (int64_t*)ray_data(ray_table_get_col_idx(res, 0));
+    int64_t* node = (int64_t*)ray_data(ray_table_get_col_idx(res, 1));
+    double*  dist = (double*)ray_data(ray_table_get_col_idx(res, 2));
+    int64_t* start = (int64_t*)malloc((size_t)(k + 1) * sizeof *start);
+    bool* seen = (bool*)calloc((size_t)g->n, sizeof *seen);
+    TEST_ASSERT_TRUE(start && seen);
+    int64_t np = 0;
+    for (int64_t r = 0; r < rows; r++)
+        if (r == 0 || pid[r] != pid[r - 1]) {
+            TEST_ASSERT_FMT(np < k && pid[r] == np, "row %lld: path id %lld", (long long)r,
+                            (long long)pid[r]);
+            start[np++] = r;
+        }
+    start[np] = rows;
+    TEST_ASSERT_FMT(np == k, "%lld paths, %lld wanted", (long long)np, (long long)k);
+    for (int64_t p = 0; p < np; p++) {
+        int64_t a = start[p], z = start[p + 1];
+        TEST_ASSERT_FMT(node[a] == src && node[z - 1] == dst && dist[a] == 0.0, "path %lld: ends",
+                        (long long)p);
+        memset(seen, 0, (size_t)g->n * sizeof *seen);
+        double c = 0.0;
+        for (int64_t r = a; r < z; r++) {
+            TEST_ASSERT_FMT(node[r] >= 0 && node[r] < g->n && !seen[node[r]], "path %lld: node %lld",
+                            (long long)p, (long long)node[r]);
+            seen[node[r]] = true;
+            if (r > a) {
+                double h = NAN;
+                for (int64_t e = 0; e < g->ne; e++)
+                    if (g->es[e] == node[r - 1] && g->ed[e] == node[r] && !(g->ew[e] >= h)) h = g->ew[e];
+                TEST_ASSERT_FMT(!isnan(h), "path %lld: no edge %lld -> %lld", (long long)p,
+                                (long long)node[r - 1], (long long)node[r]);
+                c += h;
+            }
+            TEST_ASSERT_FMT(dist[r] == c, "path %lld row %lld: _dist %g, edges %g", (long long)p,
+                            (long long)r, dist[r], c);
+        }
+        TEST_ASSERT_FMT(c == want[p], "path %lld costs %g, %g wanted", (long long)p, c, want[p]);
+        for (int64_t q = 0; q < p; q++) {
+            bool same = start[q + 1] - start[q] == z - a;
+            for (int64_t r = 0; same && r < z - a; r++) same = node[start[q] + r] == node[a + r];
+            TEST_ASSERT_FMT(!same, "paths %lld and %lld visit the same nodes", (long long)q,
+                            (long long)p);
+        }
+    }
+    free(start);
+    free(seen);
+    PASS();
+}
+
+static ray_t* ksl_run(const ksl_graph_t* g, ray_rel_t* rel, uint16_t k) {
+    ray_graph_t* gr = ray_graph_new(NULL);
+    ray_op_t* op = ray_k_shortest(gr, ray_const_i64(gr, 0), ray_const_i64(gr, g->n - 1), rel,
+                                  "weight", k);
+    ray_t* res = ray_execute(gr, op);
+    ray_graph_free(gr);
+    return res;
+}
+
+/* Entering node 2i+1 costs 1, node 2i+2 1 + delta[i], t 1: with the deltas
+ * 1..32 in powers of two, the 64 cheapest paths cost L+1 .. L+64, one each.
+ * Over 4096 candidates were pending when the 64th (a detour by the last
+ * layer, near t) came up, and the old queue dropped it: path 63 cost 1135. */
+static test_result_t test_k_shortest_full_pool_chain(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    static ksl_graph_t g;
+    double delta[134];
+    int64_t L = 0;
+    for (int i = 0; i < 5; i++) delta[L++] = (double)(2 << i);
+    for (int i = 0; i < 128; i++) delta[L++] = 1000.0;
+    delta[L++] = 1.0;
+    g.L = L; g.n = 2 * L + 2; g.ne = 0;
+    TEST_ASSERT_EQ_I(g.n, 270);
+    for (int64_t i = 0; i < L; i++)
+        for (int64_t b = 0; b < 2; b++)
+            for (int64_t f = 0; f < (i ? 2 : 1); f++)
+                ksl_edge(&g, i ? ksl_layer_node(i - 1, f) : 0, ksl_layer_node(i, b),
+                         b ? 1.0 + delta[i] : 1.0);
+    for (int64_t f = 0; f < 2; f++) ksl_edge(&g, ksl_layer_node(L - 1, f), g.n - 1, 1.0);
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(g.es, g.ed, g.ew, g.ne, g.n, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+
+    double want[64];
+    for (int i = 0; i < 64; i++) want[i] = (double)(L + 1 + i);
+    ray_t* res = ksl_run(&g, rel, 64);
+    test_result_t r = ksl_check(res, &g, 0, g.n - 1, want, 64);
+    if (res && !RAY_IS_ERR(res)) ray_release(res); else if (res) ray_error_free(res);
+    if (r.status != TEST_PASS) return r;
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+static int ksl_cmp(const void* a, const void* b) {
+    double x = *(const double*)a, y = *(const double*)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The issue's graph: L layers, every edge a weight of 1..60 from a fixed
+ * seed.  *want: the k cheapest path costs, by dynamic programming over the
+ * layers (each node keeps the k cheapest costs of reaching it). */
+static bool ksl_random_layers(ksl_graph_t* g, int64_t L, uint64_t seed, int64_t k, double* want) {
+    g->L = L; g->n = 2 * L + 2; g->ne = 0;
+    for (int64_t i = 0; i < L; i++)
+        for (int64_t b = 0; b < 2; b++)
+            for (int64_t f = 0; f < (i ? 2 : 1); f++)
+                ksl_edge(g, i ? ksl_layer_node(i - 1, f) : 0, ksl_layer_node(i, b),
+                         (double)(1 + kso_rand(&seed) % 60));
+    for (int64_t f = 0; f < 2; f++)
+        ksl_edge(g, ksl_layer_node(L - 1, f), g->n - 1, (double)(1 + kso_rand(&seed) % 60));
+
+    double* best = (double*)malloc((size_t)g->n * (size_t)k * sizeof *best);
+    int64_t* nb = (int64_t*)calloc((size_t)g->n, sizeof *nb);
+    double* merged = (double*)malloc((size_t)(2 * k) * sizeof *merged);
+    if (!best || !nb || !merged) { free(best); free(nb); free(merged); return false; }
+    best[0] = 0.0; nb[0] = 1;
+    /* edges come grouped by target, in node order */
+    for (int64_t e = 0; e < g->ne;) {
+        int64_t v = g->ed[e], nm = 0;
+        for (; e < g->ne && g->ed[e] == v; e++)
+            for (int64_t j = 0; j < nb[g->es[e]]; j++)
+                merged[nm++] = best[g->es[e] * k + j] + g->ew[e];
+        qsort(merged, (size_t)nm, sizeof *merged, ksl_cmp);
+        nb[v] = nm < k ? nm : k;
+        memcpy(&best[v * k], merged, (size_t)nb[v] * sizeof *merged);
+    }
+    bool ok = nb[g->n - 1] == k;
+    memcpy(want, &best[(g->n - 1) * k], (size_t)k * sizeof *want);
+    free(best); free(nb); free(merged);
+    return ok;
+}
+
+static test_result_t test_k_shortest_layered_oracle(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    static ksl_graph_t g;
+    static double want[1000];
+    TEST_ASSERT_TRUE(ksl_random_layers(&g, 100, 3142, 1000, want));
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(g.es, g.ed, g.ew, g.ne, g.n, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+
+    ray_t* res = ksl_run(&g, rel, 1000);
+    test_result_t r = ksl_check(res, &g, 0, g.n - 1, want, 1000);
+    if (res && !RAY_IS_ERR(res)) ray_release(res); else if (res) ray_error_free(res);
+    if (r.status != TEST_PASS) return r;
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* The scans of the pool are paid for from the cancel budget.  Every spur
+ * search polls once whatever the scans cost, so a cancel is raised as a scan
+ * starts that costs far more than may follow one.  The spurs of the first
+ * path all find new paths, one each, so candidate c is compared with exactly
+ * c paths, each costing 1 and its L+2 nodes: with 1000 layers and c = 900,
+ * some 900000 units. */
+static test_result_t test_k_shortest_cancel_pool(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    static ksl_graph_t g;
+    double cheapest;
+    TEST_ASSERT_TRUE(ksl_random_layers(&g, 1000, 3142, 1, &cheapest));
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(g.es, g.ed, g.ew, g.ne, g.n, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+
+    for (int64_t c = 600; c <= 900; c += 100) {
+        TEST_ASSERT_TRUE(c * (g.L + 3) > 3 * KSC_RUNS);
+        int64_t at = c * (c - 1) / 2 * (g.L + 3) + 1;
+        KSC_CANCELLED(rel, 0, g.n - 1, 1000, RAY_KSHORT_POOL, at);
+        TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_POOL) <= at + KSC_RUNS, "cancel at %lld: %lld units",
+                        (long long)at, KSC_WORK(RAY_KSHORT_POOL));
+    }
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* A single comparison of two long paths, for a duplicate or for the root
+ * path of a spur, is paid for in runs too: with the cancel raised as it
+ * starts, it stops within the runs a cancel allows, not after the whole
+ * path.  The paths visit the same 300001 nodes over different edges (path
+ * a takes edge r into node r, path b edge len + r), as a long path's spurs
+ * would take too long to reach in a test. */
+static test_result_t test_k_shortest_cancel_long_compare(void) {
+    enum { LEN = 300001 };
+    int64_t* tgt = (int64_t*)malloc(2 * (size_t)LEN * sizeof *tgt);
+    int64_t* a = (int64_t*)malloc((size_t)LEN * sizeof *a);
+    int64_t* b = (int64_t*)malloc((size_t)LEN * sizeof *b);
+    TEST_ASSERT_TRUE(tgt && a && b);
+    for (int64_t r = 0; r < LEN; r++) {
+        tgt[r] = tgt[LEN + r] = r;
+        a[r] = r;
+        b[r] = r ? LEN + r : 0;
+    }
+    /* Not cancelled: the same nodes, every one paid for */
+    int64_t budget = RAY_CANCEL_ROWS;
+    memset(ray_kshort_work_for_test, 0, sizeof ray_kshort_work_for_test);
+    int same = ray_kshort_same_for_test(tgt, a, b, LEN, &budget);
+    TEST_ASSERT_FMT(same == 1 && KSC_WORK(RAY_KSHORT_POOL) == LEN, "uncancelled: %d, %lld units",
+                    same, KSC_WORK(RAY_KSHORT_POOL));
+    b[LEN - 1] = LEN - 2;   /* edge into node LEN - 2: the last nodes differ */
+    same = ray_kshort_same_for_test(tgt, a, b, LEN, &budget);
+    TEST_ASSERT_FMT(same == 0, "last node differs: %d", same);
+    b[LEN - 1] = 2 * LEN - 1;
+
+    /* Cancelled as the comparison starts, or within it */
+    int64_t ats[] = { 1, RAY_CANCEL_ROWS / 2, 100000 };
+    for (size_t t = 0; t < sizeof ats / sizeof ats[0]; t++) {
+        TEST_ASSERT_TRUE(LEN > ats[t] + KSC_RUNS);   /* else a whole comparison passes */
+        budget = RAY_CANCEL_ROWS;
+        memset(ray_kshort_work_for_test, 0, sizeof ray_kshort_work_for_test);
+        ray_kshort_cancel_at_for_test[RAY_KSHORT_POOL] = ats[t];
+        same = ray_kshort_same_for_test(tgt, a, b, LEN, &budget);
+        bool raised = ray_interrupted();
+        ray_kshort_cancel_at_for_test[RAY_KSHORT_POOL] = 0;
+        ray_clear_interrupt();
+        TEST_ASSERT_FMT(raised && same == -1 && KSC_WORK(RAY_KSHORT_POOL) <= ats[t] + KSC_RUNS,
+                        "cancel at %lld: %d after %lld units", (long long)ats[t], same,
+                        KSC_WORK(RAY_KSHORT_POOL));
+    }
+    free(tgt);
+    free(a);
+    free(b);
+    PASS();
+}
+
+/* --------------------------------------------------------------------------
  * Suite
  * -------------------------------------------------------------------------- */
 
@@ -7081,6 +7342,10 @@ const test_entry_t traverse_entries[] = {
     { "traverse/dijkstra_weight_rows",        test_dijkstra_weight_rows,           NULL, NULL },
     { "traverse/dijkstra_weight_diagnostic",  test_dijkstra_weight_diagnostic,     NULL, NULL },
     { "traverse/k_shortest_weights_checked_once", test_k_shortest_weights_checked_once, NULL, NULL },
+    { "traverse/k_shortest_full_pool_chain",  test_k_shortest_full_pool_chain,     NULL, NULL },
+    { "traverse/k_shortest_layered_oracle",   test_k_shortest_layered_oracle,      NULL, NULL },
+    { "traverse/k_shortest_cancel_pool",      test_k_shortest_cancel_pool,         NULL, NULL },
+    { "traverse/k_shortest_cancel_long_compare", test_k_shortest_cancel_long_compare, NULL, NULL },
     /* Review §2.9 fixes (June 2026). */
     { "traverse/nonsquare_rel_bounded_error", test_nonsquare_rel_bounded_error,    NULL, NULL },
     { "traverse/dijkstra_max_depth_honored",  test_dijkstra_max_depth_honored,     NULL, NULL },
