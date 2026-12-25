@@ -1,0 +1,109 @@
+;; An `if` whose condition is one value takes one arm for every row.  When
+;; that arm is one value and the arm not taken is a vector that reads no
+;; column (a literal, a global, either through a helper, or an elementwise
+;; builtin over one), the vector's length is not the rows' and plays no
+;; part: the answer is the one value, as with an atom in its place (#3163).  Before, the untaken literal's length set
+;; the number of results: [0 0 0] for [10 20 30], [0 0 0 0] for four.
+(set K (table [i] (list [1 3])))
+
+;; standing alone, without where:: one value whatever the skipped length
+(at (select {r: (if (== (sum i) 99) [10 20] 0) from: K}) 'r) -- [0]
+(at (select {r: (if (== (sum i) 99) [10 20 30] 0) from: K}) 'r) -- [0]
+(at (select {r: (if (== (sum i) 99) [10 20 30 40] 0) from: K}) 'r) -- [0]
+(at (select {r: (if (== (sum i) 99) 10 0) from: K}) 'r) -- [0]
+(set V [10 20 30])
+(at (select {r: (if (== (sum i) 99) V 0) from: K}) 'r) -- [0]
+;; an elementwise builtin over a constant vector reads no column either
+(at (select {r: (if (== (sum i) 99) (+ [10 20 30] 1) 0) from: K}) 'r) -- [0]
+(at (select {r: (if (== (sum i) 4) 0 (neg V)) from: K}) 'r) -- [0]
+(value (select {a: i r: (if (== (sum i) 99) (neg V) 0) from: K})) -- (list [1 3] [0 0])
+;; the else arm skipped the same way
+(at (select {r: (if (== (sum i) 4) 0 [10 20 30]) from: K}) 'r) -- [0]
+(at (select {r: (if (== (sum i) 4) 0 [10 20 30 40]) from: K}) 'r) -- [0]
+;; the rest of a chain skipped too
+(at (select {r: (if (> (sum i) 99) [10 20 30] (> (sum i) 1) 0 [1 2 3 4 5]) from: K}) 'r) -- [0]
+
+;; through a named helper, a lambda written in place and a helper of no
+;; parameter: the same one value
+(set h (fn [x] (if (== (sum x) 99) [10 20 30] 0)))
+(h [1 3]) -- 0
+(at (select {r: (h i) from: K}) 'r) -- [0]
+(at (select {r: ((fn [x] (if (== (sum x) 99) [10 20 30 40] 0)) i) from: K}) 'r) -- [0]
+(set z (fn [] (if (== (sum [1 3]) 99) [10 20 30] 0)))
+(at (select {r: (z) from: K}) 'r) -- [0]
+(set he (fn [x] (if (== (sum x) 4) 0 [10 20 30])))
+(at (select {r: (he i) from: K}) 'r) -- [0]
+
+;; beside a column the one value is spread over the rows, in either order;
+;; beside an aggregate the select stays one row.  Before: the ragged error,
+;; and [4 4 4] beside [0 0 0]
+(value (select {a: i r: (if (== (sum i) 99) [10 20 30] 0) from: K})) -- (list [1 3] [0 0])
+(value (select {r: (if (== (sum i) 99) [10 20 30] 0) a: i from: K})) -- (list [0 0] [1 3])
+(value (select {a: i r: (h i) from: K})) -- (list [1 3] [0 0])
+(value (select {s: (sum i) r: (if (== (sum i) 99) [10 20 30] 0) from: K})) -- (list [4] [0])
+
+;; under where:: one value, not a length error, whatever the skipped length
+(at (select {r: (if (== (sum i) 99) [10 20 30] 0) from: K where: (> i 1)}) 'r) -- [0]
+(at (select {r: (if (== (sum i) 99) [10 20] 0) from: K where: (> i 1)}) 'r) -- [0]
+(at (select {r: (if (== (sum i) 3) 0 [10 20 30]) from: K where: (> i 1)}) 'r) -- [0]
+(value (select {a: i r: (if (== (sum i) 99) [10 20 30] 0) from: K where: (> i 0)})) -- (list [1 3] [0 0])
+(at (select {r: (if (== (sum i) 99) [10 20 30 40] 0) from: K where: (> i 0)}) 'r) -- [0]
+(at (select {r: (h i) from: K where: (> i 1)}) 'r) -- [0]
+;; update spreads the one value over the rows; with where: over the kept
+;; rows only, the others null in a new column
+(at (update {r: (if (== (sum i) 99) [10 20 30] 0) from: K}) 'r) -- [0 0]
+(at (update {r: (if (== (sum i) 99) [10 20 30] 0) from: K where: (> i 1)}) 'r) -- [0Nl 0]
+;; under where: the standalone output is one value even with no row kept;
+;; beside a column it is on each kept row
+(at (select {r: (if (== (sum i) 99) [10 20 30] 0) from: K where: (> i 9)}) 'r) -- [0]
+(value (select {a: i r: (if (== (sum i) 99) [10 20 30] 0) from: K where: (> i 1)})) -- (list [3] [0])
+
+;; the arms' types together, as before
+(at (select {r: (if (== (sum i) 99) [1.5 2.5 3.5] 0) from: K}) 'r) -- [0.0]
+(at (select {r: (if (== (sum i) 99) ['a 'b 'c] 'z) from: K}) 'r) -- ['z]
+
+;; unchanged: a skipped arm that reads a column gives one value per row
+(at (select {r: (if (== (sum i) 99) i 0) from: K}) 'r) -- [0 0]
+(at (select {r: (if (== (sum i) 99) (+ i 1) 0) from: K}) 'r) -- [0 0]
+(at (select {r: (if (== (sum i) 4) 0 (+ i 1)) from: K}) 'r) -- [0 0]
+(at (select {r: (if (== (sum i) 99) (reverse i) 0) from: K}) 'r) -- [0 0]
+;; unchanged: a taken vector is the answer, standing alone, and a taken
+;; vector of one beside a skipped literal is that one value
+(at (select {r: (if (== (sum i) 4) [10 20 30] 0) from: K}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 99) 0 [10 20 30]) from: K}) 'r) -- [10 20 30]
+(at (select {r: (h [4 95]) from: K}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 99) [10 20 30] [7]) from: K}) 'r) -- [7]
+(select {a: i r: (if (== (sum i) 4) [10 20 30] 0) from: K}) !- domain
+
+;; the result no longer grows with the skipped vector: the same bytes.
+;; Guards against the old shape, a result as long as the skipped vector
+;; (about 800 KB more for 100000 values); it relies on the global V being
+;; read in place, not copied, as the skipped arm is.
+(set V (til 3))
+(set _a (.mem.ts (select {r: (if (== (sum i) 99) V 0) from: K})))
+(set V (til 100000))
+(set _b (.mem.ts (select {r: (if (== (sum i) 99) V 0) from: K})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+;; the documented limits of the rule, pinned so that a change to them is
+;; seen and the docs follow: an arm with a reduction in it is not read
+;; through and, standing alone without where:, keeps the vector's length
+(at (select {r: (if (== (sum i) 99) (+ (sum [1 2]) [1 2 3]) 0) from: K}) 'r) -- [0 0 0]
+;; and in update, with or without where:, the length error
+(update {r: (if (== (sum i) 99) (+ (sum [1 2]) [1 2 3]) 0) from: K}) !- length
+(update {r: (if (== (sum i) 99) (+ (sum [1 2]) [1 2 3]) 0) from: K where: (> i 1)}) !- length
+;; written in the query, beside a column or under where: it is the one value
+(value (select {a: i r: (if (== (sum i) 99) (+ (sum [1 2]) [1 2 3]) 0) from: K})) -- (list [1 3] [0 0])
+(at (select {r: (if (== (sum i) 99) (+ (sum [1 2]) [1 2 3]) 0) from: K where: (> i 1)}) 'r) -- [0]
+(value (select {a: i r: (if (== (sum i) 99) (+ (sum [1 2]) [1 2 3]) 0) from: K where: (> i 1)})) -- (list [3] [0])
+;; in a helper it keeps [0 0 0] alone and raises beside a column and under
+;; where:, as before
+(set hr (fn [x] (if (== (sum x) 99) (+ (sum [1 2]) [1 2 3]) 0)))
+(at (select {r: (hr i) from: K}) 'r) -- [0 0 0]
+(select {a: i r: (hr i) from: K}) !- domain
+(select {r: (hr i) from: K where: (> i 1)}) !- length
+(select {a: i r: (hr i) from: K where: (> i 1)}) !- domain
+(select {a: i r: ((fn [x] (if (== (sum x) 99) (+ (sum [1 2]) [1 2 3]) 0)) i) from: K}) !- domain
+;; an arm of more than 256 plan nodes is not read through either: 127
+;; nested (+ 1 ...) calls around the literal (255 nodes) are, 128 (257) not
+(at (select {r: (if (== (sum i) 99) (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 [10 20 30]))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0) from: K}) 'r) -- [0]
+(at (select {r: (if (== (sum i) 99) (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 [10 20 30])))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) 0) from: K}) 'r) -- [0 0 0]
