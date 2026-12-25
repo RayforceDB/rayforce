@@ -164,6 +164,8 @@ int parse_sys_int_arg(const char* s, bool nonnegative, bool core_count,
 /* Fail the first allocation in the nth temporary grouped-aggregate lowering
  * on this thread.  Zero resets/disarms both the target and allocator seam. */
 void ray_group_dag_probe_fail_set_for_test(int invocation);
+/* Fail the nth growth of the encoded query reference set. */
+extern _Thread_local int ray_query_refs_fail_for_test;
 #endif
 
 /* True if every leaf is constant or reduced to a scalar. */

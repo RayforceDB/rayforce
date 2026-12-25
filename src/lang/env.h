@@ -283,6 +283,13 @@ int64_t ray_env_fn_wire_sym(ray_t* fn);
 /* Test seam: every growth of the registered-builtin table fails as out of
  * memory while on (builtin registration then aborts). */
 void ray_env_reg_fail_for_test(bool on);
+/* Test seam (#3200): the comparisons binds made against frame keys and
+ * against the names `let`s hide, and the bulk column binds, since the last
+ * call; the counts restart at zero. */
+typedef struct { uint64_t key_cmps, shadow_cmps, binds; } ray_env_bind_stats_t;
+void ray_env_bind_stats_for_test(ray_env_bind_stats_t* out);
+/* Fail the next required query-frame key allocation. */
+extern _Thread_local bool ray_env_query_keys_fail_for_test;
 #endif
 
 /* Local scope stack for lexical binding (let, do, lambda).  A push fails
@@ -437,6 +444,17 @@ bool      ray_env_any_lexical_local(void);
 bool      ray_env_frames_bind_any(const int64_t* syms, int n);
 int32_t   ray_env_lexical_scope_depth(int64_t sym_id);
 ray_err_t ray_env_set_query_local(int64_t sym_id, ray_t* val);
+/* One pass binding non-null columns in the current query frame. The
+ * temporary key and shadow indexes are allocated only as bindings accrue. */
+typedef struct {
+    ray_t* storage;
+    uint32_t mask;
+    int shift;
+    bool enabled, lexical;
+} ray_query_bind_t;
+ray_query_bind_t ray_env_query_bind_begin(void);
+ray_err_t ray_env_query_bind_column(ray_query_bind_t* index, int64_t sym, ray_t* val);
+void      ray_env_query_bind_end(ray_query_bind_t* index);
 ray_t*    ray_env_capture_locals(void);
 /* The same, also returning the captures' row flags (RAY_U8, owned, NULL
  * when none is set) and the serial of the innermost query frame (0 if
