@@ -1,0 +1,16 @@
+;; GUID keys use the same grouping across storage layouts (#3177).
+(.sys.exec "rm -rf /tmp/rfl_guid_group_3177")
+(set V4 [10 20 30 40])
+(set G (table [v k] (list [1 2 3 4] (at (guid 3) [0 0 1 2]))))
+(.db.splayed.set "/tmp/rfl_guid_group_3177/2024.01.01/t/" G "/tmp/rfl_guid_group_3177/.sym")
+(.db.splayed.set "/tmp/rfl_guid_group_3177/2024.01.02/t/" G "/tmp/rfl_guid_group_3177/.sym")
+(set S (.db.splayed.get "/tmp/rfl_guid_group_3177/2024.01.01/t/"))
+(set P (.db.parted.get "/tmp/rfl_guid_group_3177/" 't))
+(set grouped (fn [t] (select {a: (first (eval 5)) b: (sum (eval 'v)) c: (first (at V4 (- v 1))) from: t by: k})))
+(at (grouped S) 'a) -- [5 5 5]
+(at (grouped S) 'b) -- [3 3 4]
+(at (grouped S) 'c) -- [10 30 40]
+(at (grouped P) 'a) -- [5 5 5]
+(at (grouped P) 'b) -- [6 6 8]
+(at (grouped P) 'c) -- [10 30 40]
+(.sys.exec "rm -rf /tmp/rfl_guid_group_3177")
