@@ -19444,6 +19444,95 @@ static test_result_t test_group_indices_alloc_fail(void) {
 #endif
 
 #ifdef DEBUG
+/* An update by: tries the operands ahead of each `do` (#3041).  A value tried
+ * stands for its text in the calls around it, so a chain of `n` `do`s asks
+ * a bounded number of calls per step, whether its values are the rows'
+ * own, a list's cells, the group's or one for all; the answer is that of the
+ * chain without effects, and each effect runs once. */
+static test_result_t test_update_ahead_linear(void) {
+    ray_t* cap = ray_eval_str("(do (let literalA9 42) (fn [] literalA9))");
+    TEST_ASSERT(cap && !RAY_IS_ERR(cap) && cap->type == RAY_LAMBDA && LAMBDA_CLOSURE(cap), "literal capture");
+    TEST_ASSERT(!LAMBDA_CAPROWS(cap), "ordinary captures need no query flags");
+    ray_release(cap);
+    static const char* const setup =
+        "(do (set TA9 (table [v k w] (list [1 2 3 4] [0 1 0 1] (list [1 2] [3 4] [5 6] [7 8]))))"
+        "    (set plainA9 (fn [x] (+ x 1)))"
+        "    (set pickA9 first) (set boxA9 list) (set gA9 (fn [x] (if (> x 1) (+ x x) x))) (set CA9 0))";
+    static const struct { const char* seed; int each; } seeds[] = {
+        { "(plainA9 v)", 0 },  /* no conditional: no ahead evaluation */
+        { "(gA9 v)", 3 }, { "(sum (gA9 v))", 4 }, { "(if (> v 0) w 0)", 4 }, { "(+ (gA9 v) (if (> CA9 99) 1 5))", 4 },
+        { "(+ (gA9 v) (sum (gA9 v)))", 8 },
+        { "(+ (gA9 v) (as 'I64 v))", 6 },
+        { "(at (+ (gA9 v) [10 20]) 0)", 6 },
+        { "(first (list (+ (gA9 v) [10 20])))", 6 },
+        { "(pickA9 (boxA9 (+ (gA9 v) [10 20])))", 6 },
+        { "(+ (gA9 v) (as (quote I64) v))", 6 },
+    };
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+    ray_release(r);
+    for (size_t s = 0; s < sizeof seeds / sizeof *seeds; s++) {
+        int64_t calls[2];
+        for (int big = 0; big < 2; big++) {
+            int n = big ? 16 : 8;
+            char with[2048], pure[2048], q[4400];
+            snprintf(with, sizeof with, "%s", seeds[s].seed);
+            snprintf(pure, sizeof pure, "%s", seeds[s].seed);
+            for (int i = 0; i < n; i++) {
+                char t[2048];
+                snprintf(t, sizeof t, "%.1900s", with);
+                snprintf(with, sizeof with, "(+ (+ %.1900s [10 20]) (do (set CB9 (+ CB9 1)) 1))", t);
+                snprintf(t, sizeof t, "%.1900s", pure);
+                snprintf(pure, sizeof pure, "(+ (+ %.1900s [10 20]) 1)", t);
+            }
+            snprintf(q, sizeof q, "(do (set CB9 0) (at (update {r: %s from: TA9 by: k}) 'r))", with);
+            int64_t c0 = ray_update_ahead_calls_for_test;
+            ray_t* a = ray_eval_str(q);
+            calls[big] = ray_update_ahead_calls_for_test - c0;
+            TEST_ASSERT_FMT(a && !RAY_IS_ERR(a), "%s, %d: no value", seeds[s].seed, n);
+            snprintf(q, sizeof q, "(at (update {r: %s from: TA9 by: k}) 'r)", pure);
+            ray_t* b = ray_eval_str(q);
+            TEST_ASSERT_FMT(b && !RAY_IS_ERR(b), "%s, %d: no value without effects", seeds[s].seed, n);
+            ray_t* same = ray_identical_fn(a, b);
+            TEST_ASSERT_FMT(same && same->type == -RAY_BOOL && same->b8, "%s, %d: another value with effects", seeds[s].seed, n);
+            ray_release(same);
+            ray_release(a);
+            ray_release(b);
+            TEST_ASSERT_EQ_I(rb_eval_i64("CB9"), n);
+            TEST_ASSERT_FMT(seeds[s].each == 0 ? calls[big] == 0 : calls[big] > 0 && calls[big] <= seeds[s].each * n, "%s, %d: %lld calls tried",
+                            seeds[s].seed, n, (long long)calls[big]);
+        }
+        TEST_ASSERT_FMT(calls[1] - calls[0] <= seeds[s].each * 8, "%s: %lld calls at 8, %lld at 16",
+                        seeds[s].seed, (long long)calls[0], (long long)calls[1]);
+    }
+    r = ray_eval_str("(do (set TA9 0) (set plainA9 0) (set pickA9 0) (set boxA9 0) (set gA9 0) (set CA9 0) (set CB9 0))");
+    if (r && !RAY_IS_ERR(r)) ray_release(r);
+    PASS();
+}
+
+/* Those tries under an allocation failure: the answer or oom, keeping no
+ * value tried (group_indices_sweep_one).  Their vectors are the group's one
+ * value: beside [10 20] a plan that fails to allocate is read row by row,
+ * which gives a vector per row with no `do` as well. */
+static test_result_t test_update_ahead_alloc_fail(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set TA9 (table [v k w] (list [1 2 3 4] [0 1 0 1] (list [1 2] [3 4] [5 6] [7 8]))))"
+        "    (set CA9 0))");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "setup");
+    ray_release(r);
+    static const char* const qs[] = {
+        "(update {r: (+ (+ (+ (+ (if (> v 1) (+ v v) v) (sum [2 3])) (do (set CA9 CA9) 1)) (sum [2 3])) (do (set CA9 CA9) 1)) from: TA9 by: k})",
+        "(update {r: (+ (+ (+ (+ (sum (if (> v 1) (+ v v) v)) 1) (do (set CA9 CA9) 1)) [10 20]) (do (set CA9 CA9) 1)) from: TA9 by: k})",
+        "(update {r: (+ (+ (+ (if (> v 0) w 0) [10 20]) (do (set CA9 CA9) 1)) (do (set CA9 CA9) v)) from: TA9 by: k})",
+        "(update {r: (+ (+ (+ (if (> v 0) v 0) (first [10 20])) (do (set CA9 CA9) 1)) (+ (if false 1 (sum [2 3])) (do (set CA9 CA9) 1))) from: TA9 by: k})",
+    };
+    for (size_t q = 0; q < sizeof qs / sizeof *qs; q++)
+        TEST_ASSERT_FMT(group_indices_sweep_one(qs[q]) > 0, "%s: an allocation failure answered other than the answer or oom keeping nothing", qs[q]);
+    r = ray_eval_str("(do (set TA9 0) (set CA9 0))");
+    if (r && !RAY_IS_ERR(r)) ray_release(r);
+    PASS();
+}
+
 /* The per-row and row-store paths of the query engine under an allocation
  * failure: a cell boxed by collection_elem that fails to allocate is the
  * failure, never a false condition, a row number 0, a null cell or a NULL
@@ -20708,6 +20797,8 @@ const test_entry_t lang_entries[] = {
 
     { "lang/eval/part_skip_date_part", test_eval_part_skip_date_part, lang_setup, lang_teardown },
 #ifdef DEBUG
+    { "lang/query/update_ahead_linear_3041", test_update_ahead_linear, lang_setup, lang_teardown },
+    { "lang/query/update_ahead_alloc_fail_3041", test_update_ahead_alloc_fail, lang_setup, lang_teardown },
     { "lang/query/cell_alloc_fail", test_query_cell_alloc_fail, lang_setup, lang_teardown },
 #endif
     { "lang/eval/restricted_query_forms", test_eval_restricted_query_forms, lang_setup, lang_teardown },

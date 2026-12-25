@@ -73,6 +73,38 @@
  * 0 not, -1 unknown (an interpreted closure's result).  Read by the caller
  * right after the ray_eval that produced it. */
 static _Thread_local int8_t g_eval_rows = -1;
+/* A scalar selected by a row condition still represents one cell per
+ * group row. Carry this through the selected arm, row-wise calls and the
+ * names such a value is bound to (RAY_ROWS_IF) only. */
+static _Thread_local bool g_eval_row_if;
+/* The last value was made of no row's data: one vector for every row, not a
+ * vector a row's list cell holds or one computed from a row (#3041).  Known
+ * only in a grouped update's row pass; false when in doubt. */
+static _Thread_local bool g_eval_free;
+/* The last value was taken out of one a row holds, by at or an aggregate:
+ * an atom of the row's alone, not the row's share of a group's vector. */
+static _Thread_local bool g_eval_own;
+static inline void eval_marks_clear(void) { g_eval_row_if = g_eval_free = g_eval_own = false; }
+/* The arithmetic call around what a grouped update's row pass evaluates now,
+ * the outermost with no `if` or aggregate in between; RAY_UPDATE_NO_OUTER in
+ * that pass outside one, NULL in any other evaluation (#3041). */
+_Thread_local const ray_t* ray_update_row_outer;
+static inline uint8_t eval_marks(void) {
+    return (g_eval_row_if ? RAY_ROWS_IF : 0) | (g_eval_free ? RAY_ROWS_FREE : 0) | (g_eval_own ? RAY_ROWS_OWN : 0);
+}
+/* A call's value is free when its operands are, unless one could name data
+ * or code to read. */
+static inline bool free_operand(ray_t* v) {
+    return g_eval_free && v && !RAY_IS_ERR(v) && v->type != RAY_LIST &&
+           v->type != RAY_SYM && v->type != -RAY_SYM && (ray_is_vec(v) || ray_is_atom(v) || ray_is_lazy(v));
+}
+/* The two calls whose symbol names neither: a cast's type, and the key of a
+ * table or a dict. */
+static inline bool free_name_operand(ray_binary_fn fn, ray_t* left, bool left_free, ray_t* right, bool right_free) {
+    if (fn == ray_cast_fn) return left_free && right_free && left && left->type == -RAY_SYM;
+    return fn == ray_at_fn && left_free && right_free && left && (left->type == RAY_TABLE || left->type == RAY_DICT) &&
+           right && right->type == -RAY_SYM;
+}
 
 /* Tri-state combination: a row operand makes the result rows; otherwise an
  * unknown operand makes it unknown. */
@@ -2105,7 +2137,7 @@ bool ray_try_handler_is_value(ray_t* h) {
  *
  * Borrows both `handler` and `err_val`; returns a new owned ref. */
 static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
-                               bool query, uint64_t row_args, bool named,
+                               bool query, uint64_t row_args, const uint8_t* marks, bool named,
                                int8_t* out_rows);
 
 ray_t* ray_try_handle(ray_t* handler, ray_t* err_val) {
@@ -2122,9 +2154,14 @@ static ray_t* try_handle_rows(ray_t* handler, ray_t* err_val, int8_t fallback_ro
     *rows = -1;
     if (handler->type == RAY_LAMBDA) {
         ray_t* args[1] = { err_val };
-        return call_lambda_impl(handler, args, 1, ray_active_query_table() != NULL, 0, true, rows);
+        return call_lambda_impl(handler, args, 1, ray_active_query_table() != NULL, 0, NULL, true, rows);
     }
-    if (handler->type == RAY_UNARY) return call_fn1(handler, err_val);
+    if (handler->type == RAY_UNARY) {
+        ray_t* v = call_fn1(handler, err_val);
+        eval_marks_clear();
+        return v;
+    }
+    g_eval_free = false;
     *rows = fallback_rows;
     ray_retain(handler);
     return handler;
@@ -5392,7 +5429,8 @@ ray_t* ray_let_fn(ray_t* name_obj, ray_t* val_expr) {
         return ray_error("type", "let: name must be a symbol, got %s", ray_type_name(name_obj->type));
     ray_t* val = ray_eval(val_expr);
     if (RAY_IS_ERR(val)) return val;
-    uint8_t rows = vrows_from(g_eval_rows);   /* the local keeps its value's provenance */
+    /* the local keeps its value's provenance */
+    uint8_t rows = vrows_from(g_eval_rows) | (ray_update_row_outer ? eval_marks() : 0);
     /* Materialize lazy handles before binding */
     if (ray_is_lazy(val))
         val = ray_lazy_materialize(val);
@@ -5720,10 +5758,12 @@ static __attribute__((noinline, cold)) void tw_drop_names(ray_t** post, int64_t 
  * check at all. */
 static inline __attribute__((always_inline))
 ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
+    bool row_cond = false;
     int64_t i = 0;
     for (; i + 1 < n; i += 2) {
         ray_t* cond = ray_eval(args[i]);
         if (RAY_IS_ERR(cond)) return cond;
+        row_cond |= g_eval_rows == 1 || g_eval_row_if;
         /* Materialize lazy handles before testing truthiness */
         if (ray_is_lazy(cond))
             cond = ray_lazy_materialize(cond);
@@ -5784,7 +5824,10 @@ ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
                 ray_t* e = ray_query_rowif_check(args, i + 1);
                 if (e) return e;
             }
-            return ray_eval(args[i + 1]);
+            ray_t* arm = ray_eval(args[i + 1]);
+            g_eval_row_if |= row_cond;
+            g_eval_free &= !row_cond;
+            return arm;
         }
     }
     if (i < n) {
@@ -5792,14 +5835,26 @@ ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
             ray_t* e = ray_query_rowif_check(args, i);
             if (e) return e;
         }
-        return ray_eval(args[i]);
+        ray_t* arm = ray_eval(args[i]);
+        g_eval_row_if |= row_cond;
+        g_eval_free &= !row_cond;
+        return arm;
     }
     /* No else branch: return 0 */
+    eval_marks_clear();
+    g_eval_row_if = row_cond;
     return make_i64(0);
 }
 
 ray_t* ray_cond_fn(ray_t** args, int64_t n) {
     if (n < 2) return ray_error("domain", "if: expected at least 2 args (cond then), got %lld", (long long)n);
+    const ray_t* outer = ray_update_row_outer;
+    if (RAY_UNLIKELY(outer != NULL)) {
+        ray_update_row_outer = RAY_UPDATE_NO_OUTER;
+        ray_t* r = cond_body(args, n, false);
+        ray_update_row_outer = outer;
+        return r;
+    }
     return cond_body(args, n, false);
 }
 
@@ -5812,7 +5867,11 @@ static ray_t* cond_rowif_fn(ray_t** args, int64_t n) {
     if (n < 2 || !ray_rowif_active) return ray_cond_fn(args, n);
     ray_t* e = ray_query_rowif_check(args, -1);
     if (e) return e;
-    return cond_body(args, n, true);
+    const ray_t* outer = ray_update_row_outer;
+    if (outer) ray_update_row_outer = RAY_UPDATE_NO_OUTER;
+    ray_t* r = cond_body(args, n, true);
+    ray_update_row_outer = outer;
+    return r;
 }
 
 bool ray_is_cond_fn(const void* f) {
@@ -6940,7 +6999,7 @@ static inline bool lambda_wants_compile(ray_t* lambda) {
 }
 
 static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
-                               bool query, uint64_t row_args, bool named,
+                               bool query, uint64_t row_args, const uint8_t* marks, bool named,
                                int8_t* out_rows) {
     if (out_rows) *out_rows = -1;
     if (RAY_UNLIKELY(lambda_lifts(lambda)) && lift_permitted(lambda)) {
@@ -6953,7 +7012,7 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
         int32_t scope_base = ray_env_isolate_begin();
         bool restricted = __VM->restricted;
         __VM->restricted = false;
-        ray_t* result = call_lambda_impl(lambda, call_args, argc, false, 0, false, NULL);
+        ray_t* result = call_lambda_impl(lambda, call_args, argc, false, 0, NULL, false, NULL);
         __VM->restricted = restricted;
         ray_env_isolate_end(scope_base);
         ray_query_resume(&query_state);
@@ -6965,8 +7024,17 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
      * become locals of its body (OP_BINDCAPS). */
     if (lambda_wants_compile(lambda))
         lambda_compile(lambda);
-    if (LAMBDA_IS_COMPILED(lambda)) {
-        if (!query) return vm_exec(lambda, call_args, argc);
+    /* The VM carries row bits but cannot distinguish a selected if cell.
+     * Keep row arguments and captures on the tree walker during grouped row
+     * fallback.  Collection callbacks (map) receive ordinary cells without
+     * row bits. */
+    bool walk = query && (row_args || marks || LAMBDA_CAPROWS(lambda)) && ray_update_group_row_active();
+    if (LAMBDA_IS_COMPILED(lambda) && !walk) {
+        if (!query) {
+            ray_t* result = vm_exec(lambda, call_args, argc);
+            eval_marks_clear();
+            return result;
+        }
         /* Row provenance rides on the VM stack.  The call frame hides the
          * query's aliases and locals; source columns stay visible through
          * its table, then the globals, as in a body the planner inlines. */
@@ -6975,6 +7043,7 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
         uint8_t result_rows = 0;
         ray_t* result = vm_exec_counted(lambda, call_args, argc, row_args, &result_rows);
         ray_env_pop_scope();
+        eval_marks_clear();
         if (out_rows) *out_rows = vrows_to(result_rows);
         return result;
     }
@@ -7032,6 +7101,7 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
         }
         /* Parameters carry the arguments' row provenance into the body. */
         uint8_t rows = query && i < 64 ? (uint8_t)((row_args >> i) & 1) : 0;
+        if (query && marks && i < 64) rows |= marks[i];
         (void)ray_env_set_local_rows(param_ids[i], arg, rows);
         if (arg != call_args[i]) ray_release(arg);
     }
@@ -7166,7 +7236,7 @@ static __attribute__((noinline)) bool lambda_query_plain(ray_t* lambda, ray_t* t
 
 ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc) {
     if (RAY_UNLIKELY(lambda_lifts(lambda)))
-        return call_lambda_impl(lambda, call_args, argc, false, 0, false, NULL);
+        return call_lambda_impl(lambda, call_args, argc, false, 0, NULL, false, NULL);
     /* A helper a builtin calls inside a query, (map f ..), (fold g ..),
      * however it was reached (a name, (at (env 0) ..)), sees the source
      * columns as the direct call (f a) does: through the query's call
@@ -7181,11 +7251,11 @@ ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc) {
         bool plain = LAMBDA_QPLAIN(lambda) == ((lambda_query_epoch() << 2) | 3u) &&
                      LAMBDA_QTBL(lambda) == (lambda_query_tag(tbl) | 1u);
         if (!plain && !lambda_query_plain(lambda, tbl))
-            return call_lambda_impl(lambda, call_args, argc, true, 0, true, NULL);
+            return call_lambda_impl(lambda, call_args, argc, true, 0, NULL, true, NULL);
     }
     if (lambda_wants_compile(lambda)) lambda_compile(lambda);
     if (LAMBDA_IS_COMPILED(lambda)) return vm_exec(lambda, call_args, argc);
-    return call_lambda_impl(lambda, call_args, argc, false, 0, false, NULL);
+    return call_lambda_impl(lambda, call_args, argc, false, 0, NULL, false, NULL);
 }
 
 /* ══════════════════════════════════════════
@@ -8499,7 +8569,7 @@ unary_done:
              * arguments' row provenance when a query is active.  A trusted
              * lambda under restriction also comes here, compiled or not. */
             bool in_query = ray_active_query_table() != NULL;
-            result = call_lambda_impl(fn_obj, fn_args, n, in_query, args_bits, true, &lambda_rows);
+            result = call_lambda_impl(fn_obj, fn_args, n, in_query, args_bits, NULL, true, &lambda_rows);
             for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
             break;
         }
@@ -10145,6 +10215,7 @@ static __attribute__((noinline)) ray_t* eval_concat_fold(ray_t* head, ray_t** el
         ? ray_error("arity", "concat: expected 2 to 255 arguments, got %lld", (long long)(n - 1))
         : eval_concat_fold_steps(head, elems, n, &rows);
     ray_release(head);
+    eval_marks_clear();
     g_eval_rows = rows;
     return ret;
 }
@@ -10187,6 +10258,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
     }
 
     ray_t* ret;
+    bool row_if = false, free_v = false, own = false;   /* published as g_eval_row_if, g_eval_free, g_eval_own */
     int8_t rows = -1;   /* provenance of ret; published as g_eval_rows at out: */
 
     /* Direct-builtin profiling span: opened just before the head-dispatch
@@ -10227,7 +10299,12 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
              * it directly rather than treating it as a found value. */
             if (RAY_IS_ERR(val)) { ret = val; goto out; }
             /* env_resolve hands back an owned ref; no extra retain. */
-            rows = vrows_to(val_rows);
+            row_if = (val_rows & RAY_ROWS_IF) != 0;
+            free_v = (val_rows & RAY_ROWS_FREE) != 0;
+            own = (val_rows & RAY_ROWS_OWN) != 0;
+            rows = vrows_to(val_rows & (uint8_t)~RAY_ROWS_MARKS);
+            if (RAY_UNLIKELY(ray_update_row_outer && (val_rows & RAY_ROWS_OUTER)))
+                free_v = ray_update_group_row_active();
             ret = val; goto out;
         }
         /* Literal symbol (ATTR_QUOTED set).  Inside a query, a literal that
@@ -10246,6 +10323,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
             if (v) { ret = v; rows = 1; goto out; }
         }
         ray_retain(obj);
+        free_v = true;
         ret = obj; rows = 0; goto out;
     }
 
@@ -10260,6 +10338,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
             ray_t* bad = ray_dict_keys_check(ray_dict_slots(obj)[0], "dict");
             if (bad) { ret = bad; rows = 0; goto out; }
         }
+        free_v = true;
         ray_retain(obj); ret = obj; rows = 0; goto out;
     }
 
@@ -10389,9 +10468,15 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 }
             }
             bool fused = false;
+            const ray_t* outer = ray_update_row_outer;
+            if (RAY_UNLIKELY(outer && (fn_attrs & RAY_FN_AGGR))) ray_update_row_outer = RAY_UPDATE_NO_OUTER;
             ray_t* arg = eval_impl(elems[1], fn == (ray_unary_fn)ray_sum_fn ? &fused : NULL);
+            ray_update_row_outer = outer;
             if (fused) { ray_release(head); ret = arg; rows = 0; goto out; }
             int8_t arg_rows = g_eval_rows;
+            row_if = rowwise && g_eval_row_if;
+            free_v = free_operand(arg);
+            own = g_eval_own || ((fn_attrs & RAY_FN_AGGR) && !g_eval_free);
             rows = rowwise ? g_eval_rows : 0;
             ray_release(head);
             if (arg && RAY_IS_ERR(arg)) { ret = arg; goto out; }
@@ -10456,6 +10541,9 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 bool inherits = form_inherits_rows(head);
                 ray_release(head);
                 ret = ray_sig_note(nm, fn(elems[1], elems[2]));
+                row_if = inherits && g_eval_row_if;
+                own = inherits && g_eval_own;
+                free_v = inherits && g_eval_free;
                 rows = inherits ? g_eval_rows : 0;
                 goto out;
             }
@@ -10482,14 +10570,31 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 if (nv) ray_release(nv);
             }
             bool rowwise = ray_active_query_table() && vm_fn_rowwise(head);
+            uint16_t fn_opcode = RAY_FN_OPCODE(head);
+            bool arith = (fn_opcode >= OP_ADD && fn_opcode <= OP_MOD) || fn_opcode == OP_POW || fn == ray_idiv_fn;
+            const ray_t* outer0 = ray_update_row_outer, *outer = outer0;
+            if (RAY_UNLIKELY(outer != NULL)) {
+                if (fn_attrs & RAY_FN_AGGR) outer = RAY_UPDATE_NO_OUTER;
+                else if (arith && outer == RAY_UPDATE_NO_OUTER) outer = obj;
+                ray_update_row_outer = outer;
+            }
             ray_t* left = ray_eval(elems[1]);
             int8_t left_rows = g_eval_rows;
+            bool left_if = g_eval_row_if, left_given = g_eval_free, left_free = free_operand(left), left_own = g_eval_own;
             if (left && RAY_IS_ERR(left)) {
+                ray_update_row_outer = outer0;
                 ray_release(head);
                 ret = left; goto out;
             }
             ray_t* right = ray_eval(elems[2]);
             int8_t right_rows = g_eval_rows;
+            bool right_if = g_eval_row_if, right_free = free_operand(right), right_own = g_eval_own;
+            /* at reads the place, the row's own when the index is the row's */
+            own = left_own || right_own || (!left_given && ((fn_attrs & RAY_FN_AGGR) || fn == ray_at_fn));
+            ray_update_row_outer = outer0;
+            free_v = (left_free && right_free) ||
+                     (RAY_UNLIKELY(outer != NULL) && free_name_operand(fn, left, left_given, right, g_eval_free));
+            row_if = rowwise && (left_if || right_if);
             if (right && RAY_IS_ERR(right)) {
                 ray_release(head); if (left) ray_release(left);
                 ret = right; goto out;
@@ -10529,7 +10634,6 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 ray_release(right);
                 ret = ray_error("type", "binary op: null operand not supported, got %s and %s", ray_type_name(lt), ray_type_name(rt)); goto out;
             }
-            uint16_t fn_opcode = RAY_FN_OPCODE(head);
             ray_release(head);
             ray_t* result;
             rows = rowwise ? rows_join(left_rows, right_rows) : 0;
@@ -10541,6 +10645,18 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                     ray_release(left);
                     ray_release(right);
                     ret = result; goto out;
+                }
+            }
+            /* a row's atom against one vector for every row: selected by an
+             * `if`, or a column's inside arithmetic that holds one */
+            if (RAY_UNLIKELY(outer != NULL) && arith &&
+                ((ray_is_atom(left) && right_free && ray_is_vec(right) && !left_own && (left_if || left_rows == 1)) ||
+                 (ray_is_atom(right) && left_free && ray_is_vec(left) && !right_own && (right_if || right_rows == 1)))) {
+                ret = ray_update_group_arith_error(left, right, left_if || right_if ? NULL : outer);
+                if (ret) {
+                    ray_release(left);
+                    ray_release(right);
+                    goto out;
                 }
             }
             if ((fn_attrs & RAY_FN_ATOMIC) && (is_collection(left) || is_collection(right)))
@@ -10589,8 +10705,13 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 /* A control form returns one of its operands; any other
                  * form (a query, a table op) builds a new value. */
                 bool inherits = form_inherits_rows(head);
+                /* data, as a global an inlined helper reads is written */
+                bool quoted = ray_update_group_row_active() && strcmp(ray_fn_core_name(head), "quote") == 0;
                 ray_release(head);
                 ret = ray_sig_note(nm, fn(elems + 1, n - 1));
+                row_if = inherits && g_eval_row_if;
+                own = inherits && g_eval_own;
+                free_v = quoted || (inherits && g_eval_free);
                 rows = inherits ? g_eval_rows : 0;
                 goto out;
             }
@@ -10606,6 +10727,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 if (!args) { ray_release(head); ret = ray_error("oom", NULL); goto out; }
             }
             int8_t any_rows = 0;
+            free_v = argc > 0;
             uint8_t argv_rows[64];   /* each argument's flag, for a row-wise builtin */
             for (int64_t i = 0; i < argc; i++) {
                 /* .json.get's type, a quoted symbol after the path, names a
@@ -10619,6 +10741,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                     continue;
                 }
                 args[i] = ray_eval(ai);
+                free_v = free_v && free_operand(args[i]);
                 any_rows = rows_join(any_rows, g_eval_rows);
                 if (i < 64) argv_rows[i] = vrows_from(g_eval_rows);
                 if (!args[i] || RAY_IS_ERR(args[i])) {
@@ -10653,6 +10776,8 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
             if (argc > 64) { ray_release(head); ret = ray_error("domain", "call: too many args, max 64, got %lld", (long long)argc); goto out; }
             ray_t* args[64];
             int8_t arg_rows[64];
+            uint8_t marks[64];
+            bool by_if = false;
             bool named = elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED);
             for (int64_t i = 0; i < argc; i++) {
                 /* an update's output hands a named helper a literal symbol
@@ -10663,10 +10788,13 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                     ray_retain(ai);
                     args[i] = ai;
                     arg_rows[i] = 0;
+                    marks[i] = 0;
                     continue;
                 }
                 args[i] = ray_eval(ai);
                 arg_rows[i] = g_eval_rows;
+                marks[i] = eval_marks();
+                by_if |= g_eval_row_if;
                 if (!args[i] || RAY_IS_ERR(args[i])) {
                     ray_t* err = (!args[i]) ? ray_error("type", "call: an argument answered no value") : args[i];
                     for (int64_t j = 0; j < i; j++) ray_release(args[j]);
@@ -10683,7 +10811,12 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 if (r) row_args |= UINT64_C(1) << i;
             }
             int8_t result_rows = -1;
-            ray_t* result = call_lambda_impl(head, args, argc, query, row_args, named, &result_rows);
+            ray_t* result = call_lambda_impl(head, args, argc, query, row_args,
+                                             ray_update_row_outer && (row_args || by_if || LAMBDA_CAPROWS(head)) ? marks : NULL,
+                                             named, &result_rows);
+            row_if = query && g_eval_row_if;
+            free_v = query && g_eval_free;
+            own = query && g_eval_own;
             rows = result_rows;
             for (int64_t i = 0; i < argc; i++) ray_release(args[i]);
             ray_release(head);
@@ -10725,6 +10858,9 @@ out:
             }
         }
     }
+    g_eval_row_if = row_if;
+    g_eval_free = free_v;
+    g_eval_own = own;
     g_eval_rows = rows;
     __VM->eval_depth--;
     /* End-of-top-level-expression cleanup hook. Every path that

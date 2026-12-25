@@ -760,7 +760,7 @@ ray_t* ray_env_capture_locals_rows(ray_t** flags_out, uint32_t* serial_out) {
             uint8_t r = outer ? 0 : f->rows[i];
             /* a column of the innermost query (#2072): marked on a flag
              * already set, so a closure keeps its flags as before */
-            if (r == 1 && (f->kind == RAY_SCOPE_QUERY ||
+            if ((r & (uint8_t)~RAY_ROWS_MARKS) == 1 && (f->kind == RAY_SCOPE_QUERY ||
                            (f->kind == RAY_SCOPE_CALL && f->table && i >= f->table_from) ||
                            (i < 64 && ((f->colcap >> i) & 1))))
                 r |= RAY_CAP_COLUMN;
@@ -1182,7 +1182,7 @@ static ray_t* env_lookup_flat_from(int64_t sym_id, uint8_t* rows, bool in_callee
             if (f->eval_window && in_callee) continue;
             for (int32_t i = 0; i < f->count; i++) {
                 if (f->keys[i] != sym_id) continue;
-                if (rows) *rows = outer ? 0 : f->rows[i];
+                if (rows) *rows = outer ? RAY_ROWS_OUTER : f->rows[i];
                 return f->vals[i];
             }
             /* The text's own window is the one nearest it; a window below
@@ -1191,7 +1191,7 @@ static ray_t* env_lookup_flat_from(int64_t sym_id, uint8_t* rows, bool in_callee
             if (f->kind == RAY_SCOPE_QUERY) outer = true;
             if (f->kind == RAY_SCOPE_CALL) {
                 ray_t* v = env_call_frame_value(f, sym_id);
-                if (v) { if (rows) *rows = outer ? 0 : 1; return v; }
+                if (v) { if (rows) *rows = outer ? RAY_ROWS_OUTER : 1; return v; }
                 break;
             }
         }
@@ -1311,11 +1311,12 @@ ray_t* ray_env_resolve_compiled(int64_t sym_id, uint8_t* rows) {
             if (f->eval_window) continue;
             for (int32_t i = 0; i < f->count; i++) {
                 if (f->keys[i] != sym_id) continue;
-                if (rows) *rows = f->rows[i];
+                uint8_t r = f->rows[i] & (uint8_t)~RAY_ROWS_MARKS;
+                if (rows) *rows = r;
                 if (f->vals[i]) {
                     ray_retain(f->vals[i]);
                     rc[h].sym = sym_id; rc[h].fe = g_frame_epoch; rc[h].ge = ge;
-                    rc[h].val = f->vals[i]; rc[h].rows = f->rows[i];
+                    rc[h].val = f->vals[i]; rc[h].rows = r;
                 }
                 return f->vals[i];
             }
@@ -1330,11 +1331,15 @@ ray_t* ray_env_resolve_compiled(int64_t sym_id, uint8_t* rows) {
             }
         }
     }
-    return env_resolve_impl(sym_id, rows, true);
+    ray_t* v = env_resolve_impl(sym_id, rows, true);
+    if (rows) *rows &= (uint8_t)~RAY_ROWS_MARKS;
+    return v;
 }
 
 static ray_t* env_resolve_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
-    if (rows) *rows = 0;
+    /* A global unless the flat binding (or a dotted path's root) says
+     * otherwise. Compiled lookups discard the marks as usual. */
+    if (rows) *rows = RAY_ROWS_OUTER;
     /* Flat lookup first — short-circuits dotted reserved builtins
      * (`.sys.gc`, `.os.getenv`, …) that are additionally bound flat
      * alongside their namespace dict.  Non-dotted names take the
@@ -1553,11 +1558,13 @@ ray_t* ray_env_path_get_if(ray_t* head, int64_t sym_id, bool (*admit)(ray_t*)) {
 ray_t* ray_env_resolve_bound(int64_t sym_id, uint8_t* rows, const int64_t* bidx, ray_t* const* bval, int nb) {
     if (rows) *rows = 0;
     ray_t* flat = env_lookup_flat_impl(sym_id, rows, true);
+    if (rows) *rows &= (uint8_t)~RAY_ROWS_MARKS;
     if (flat) { ray_retain(flat); return flat; }
     const int64_t* segs;
     int n = ray_sym_segs(sym_id, &segs);
     if (n < 2) return NULL;
     ray_t* root = env_lookup_flat_impl(segs[0], rows, true);
+    if (rows) *rows &= (uint8_t)~RAY_ROWS_MARKS;
     if (__builtin_expect(root && ray_is_lazy(root), 0)) {
         root = env_force_binding(segs[0], root);
         if (RAY_IS_ERR(root)) return root;
@@ -2033,7 +2040,7 @@ int ray_env_binding_rows(int64_t sym_id) {
     for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
         ray_scope_frame_t* f = &__VM->scope_stack[d];
         for (int32_t i = 0; i < f->count; i++)
-            if (f->keys[i] == sym_id) return outer ? 0 : f->rows[i];
+            if (f->keys[i] == sym_id) return outer ? 0 : f->rows[i] & ~RAY_ROWS_MARKS;
         if (f->kind == RAY_SCOPE_QUERY) outer = true;
         if (f->kind == RAY_SCOPE_CALL) break;
     }
@@ -3159,7 +3166,7 @@ int ray_env_spill_get(ray_t* rec, int64_t name, ray_t** out, uint8_t* rows) {
     if (RAY_IS_ERR(v)) { *out = v; return -1; }
     ray_retain(v);
     *out = v;
-    *rows = f->rows[k];
+    *rows = f->rows[k] & (uint8_t)~RAY_ROWS_MARKS;
     return 1;
 }
 

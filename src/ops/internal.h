@@ -96,6 +96,9 @@ extern int64_t ray_in_by_where_rows_for_test;   /* the rows those masks read */
 /* Test seam (query.c): the if conditions a keyless select asked over its
  * rows, a run each, to find the arm a helper's if takes (#2342). */
 extern _Thread_local int64_t ray_if_twin_probes_for_test;
+/* The calls written in the operands an update by: tried ahead of its `do`s
+ * (hoist_ahead_run, #3041). */
+extern _Thread_local int64_t ray_update_ahead_calls_for_test;
 /* Test seam (query.c, graph.c): the next graph an update output compiles
  * (update_eval_on_impl) fails the allocation of its next integer zero
  * literal (ray_const_i64), once; fired says whether it was reached.  The
