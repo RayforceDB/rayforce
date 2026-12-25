@@ -1949,6 +1949,8 @@ an enlisted aggregate, a string.
 
 ### Filtering with `where:`
 
+A filter can return every column of a table, including tables wider than 256 columns. With `take: 2` it returns the first two matching rows with the same columns. The [CSV reader](../namespaces/csv.md) has its own 256-column import limit.
+
 The `where:` clause accepts any predicate expression. Predicates are pushed down through the DAG for early elimination of rows:
 
 ```lisp
