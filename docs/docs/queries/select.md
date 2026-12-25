@@ -789,6 +789,9 @@ arm runs, also when the condition is one value, `(> (reverse V) 1)` with `V`
 `(update {r: (if (> (reverse n) 1) (do (set c 1) (* f 3.0)) (+ f 1.0)) from:
 E})` is an empty `F64` column. When every arm has an effect and no row takes
 either, nothing gives the value a type: it is a null `I64`, written to no row.
+A helper kept as a call because of earlier statements or effects can still
+test the whole column. See [aggregate helper conditions](#aggregate-helper-conditions).
+
 The direct call evaluates both arms over a vector condition, so outside a
 query their effects happen whatever the condition holds
 ([control flow](../language/control-flow.md)).
@@ -1232,7 +1235,47 @@ statement that reads a column runs once over the column. An `if` whose
 condition is a lambda call, in place or named, with or without parameters,
 takes one arm for every row as the condition written in place does:
 `(if (g) (til 4) i)` with `g` = `(fn [] (== (first y) 'q))` is `i` when the
-first `y` is not `q`. A helper whose one statement is an `if` on conditions of
+first `y` is not `q`.
+
+<a id="aggregate-helper-conditions"></a>
+In a `select` or `update` without `by:`, an output of the form
+`(if (f x) a b)` or `(if (f x) a)` can call a helper that binds a local
+or has a side effect. When the helper returns a single comparison of an
+aggregate, it runs once when reached, before the chosen arm. The helper
+can be named or written in place and can take no arguments. This rule
+covers a direct call in a single test. It does not cover chained tests,
+an `if` inside another expression, or compound predicates such as `and`.
+A row test inside the chosen arm still runs in row order, including
+inside arithmetic or a chain of tests. The other arm runs no effect
+and raises no error of its own. If it has no effect, it still counts
+towards the type of the column.
+
+The helper can read a parameter or local of the function that runs the
+query, passed as an argument or read by a lambda written in place. Such a
+local hides a column or global of the same name. When it holds one value,
+as `k` does in `(fn [k] (select {r: (if (f x k) x 0) from: t}))`, it is
+that value. When it holds a vector, this rule does not apply and the
+query keeps its previous evaluation path.
+
+The planner checks this rule without running the helper, and it has two
+limits. The first is a shared visit count: it follows at most 1,024 helper
+calls for one condition, counting every branch it walks. A helper whose
+arms call different nested helpers therefore stops being recognised after
+about 8 levels, because the calls double at each level. The second is a
+nesting depth: a chain of helpers each calling the next is followed for
+about 60 levels. Past either limit, the query keeps its previous
+evaluation path, which can test each cell. Write the aggregate comparison
+directly to avoid both limits.
+
+For example, with `f` defined as `(fn [v] (let m (max v)) (> m 3))` and
+`x` equal to `[1 4]`, `(if (f x) x 0)` returns `[1 4]` and `m` stays local.
+The choice alone does not determine the height of a select. As a lone
+output, `(if (f x) 1 0)` still gives one value per row, `[1 1]`, while
+`(if (> (max x) 3) 1 0)` gives `[1]`. To test each row and keep per-row
+effects, compare the cell itself, as in `(fn [v] (> v 3))`. That test
+still runs per row if an earlier statement computes an unused aggregate.
+
+A helper whose one statement is an `if` on conditions of
 aggregates answers as that `if` written in the query, alone or inside
 elementwise builtins: with `g` = `(fn [] (if (> (sum i) 5) (sum i) (sum s)))`
 over a symbol column `s`, `(g)` is `[9]`, `[7]` under `where: (> i 1)`,
