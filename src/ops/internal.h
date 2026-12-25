@@ -2026,6 +2026,8 @@ ray_t* ray_join_mask(ray_t* left_table, ray_t* right_table,
                      const int64_t* key_names, uint32_t n_keys, bool anti);
 
 /* ── group.c ── */
+/* Builtin prod over one evaluator group's operand (#3194). */
+ray_t* ray_group_prod(ray_t* input);
 ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input);
 /* Reduction `opcode` (out_type: the op's, 0 for the input's) over a bound
  * encoded source without a selection: the result exec_reduction gives over

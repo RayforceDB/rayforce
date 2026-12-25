@@ -7992,6 +7992,29 @@ static test_result_t test_cell_box_alloc_fail(void) {
     PASS();
 }
 
+/* A grouped prod the evaluator runs, under a LIST key beside (reverse v):
+ * each group's all-null operand is a typed null.  With the nth allocation
+ * of the evaluation failed, one of them the first or last wrapper the
+ * per-group rewrite builds before it swaps prod, the run answers the
+ * nulls or `oom`, keeping nothing: never the original prod's identity,
+ * [-1.0 -1.0 -1.0] (#3194). */
+static test_result_t test_group_prod_null_alloc_fail(void) {
+    aw_eval_ok("(set TQ (table [l v f j] (list (list [1] [1] [2] [3]) [1 2 3 4] [0Nf 0Nf 0Nf 0Nf] [0Nl 0Nl 0Nl 0Nl])))");
+    static const char* const qs[] = {
+        "(at (select {from: TQ by: l p: (neg (prod f)) r: (reverse v)}) 'p)",
+        "(at (select {from: TQ by: l p: (+ 0 (prod j)) r: (reverse v)}) 'p)",
+    };
+    static const char* const cs[] = {
+        "(and (== (type Q) 'F64) (all (nil? Q)) (== (count Q) 3))",
+        "(and (== (type Q) 'I64) (all (nil? Q)) (== (count Q) 3))",
+    };
+    int failed = aw_sweep_eval(qs, cs, sizeof qs / sizeof *qs);
+    TEST_ASSERT_FMT(failed >= 0, "a failed allocation answered other than the nulls or oom keeping nothing");
+    TEST_ASSERT_FMT(failed > 0, "no allocation failure answered oom");
+    aw_eval_ok("(set TQ 0)"); aw_eval_ok("(set R0 0)"); aw_eval_ok("(set Q 0)");
+    PASS();
+}
+
 const test_entry_t aware_entries[] = {
     { "aware/vview_encodings", test_vview_encodings, aw_setup, aw_teardown },
     { "aware/vview_near_top",  test_vview_near_top,  aw_setup, aw_teardown },
@@ -8117,5 +8140,6 @@ const test_entry_t aware_entries[] = {
     { "aware/plan_alloc_fail", test_plan_alloc_fail, aw_setup, aw_teardown },
     { "aware/filter_alloc_fail", test_filter_alloc_fail, aw_setup, aw_teardown },
     { "aware/cell_box_alloc_fail", test_cell_box_alloc_fail, aw_setup, aw_teardown },
+    { "aware/group_prod_null_alloc_fail", test_group_prod_null_alloc_fail, aw_setup, aw_teardown },
     { NULL, NULL, NULL, NULL },
 };

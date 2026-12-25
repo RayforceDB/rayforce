@@ -1,0 +1,61 @@
+;; A nonaggregate output can move prod from the planner to the evaluator.
+(set O (table [l v] (list (list [1]) [0Nl])))
+(at (select {from: O by: l p: (prod v) r: (reverse v)}) 'p) -- [0Nl]
+
+(set T (table [k l w v h i e f] (list [1 1 2 3] (list [1] [1] [2] [3]) [0 0 0 0] [1 2 3 4] (as 'I16 [0Nl 0Nl 0Nl 0Nl]) (as 'I32 [0Nl 0Nl 0Nl 0Nl]) (as 'F32 [0Nf 0Nf 0Nf 0Nf]) [0Nf 0Nf 0Nf 0Nf])))
+(set products (fn [t] (list (at t 'a) (at t 'b) (at t 'c) (at t 'd) (at t 'z))))
+(set expected (list [0Nl 0Nl 0Nl] [0Nl 0Nl 0Nl] [0Nl 0Nl 0Nl] [0Nf 0Nf 0Nf] [0Nf 0Nf 0Nf]))
+(products (select {from: T by: k a: (prod h) b: (prod i) c: (prod (* 0Nl v)) d: (prod e) z: (prod f)})) -- expected
+(products (select {from: T by: k a: (prod h) b: (prod i) c: (prod (* 0Nl v)) d: (prod e) z: (prod f) r: (reverse v)})) -- expected
+(products (select {from: T by: l a: (prod h) b: (prod i) c: (prod (* 0Nl v)) d: (prod e) z: (prod f)})) -- expected
+(products (select {from: T by: l a: (prod h) b: (prod i) c: (prod (* 0Nl v)) d: (prod e) z: (prod f) r: (reverse v)})) -- expected
+(products (select {from: T by: [k w] a: (prod h) b: (prod i) c: (prod (* 0Nl v)) d: (prod e) z: (prod f)})) -- expected
+(products (select {from: T by: [k w] a: (prod h) b: (prod i) c: (prod (* 0Nl v)) d: (prod e) z: (prod f) r: (reverse v)})) -- expected
+(products (select {from: T by: [l w] a: (prod h) b: (prod i) c: (prod (* 0Nl v)) d: (prod e) z: (prod f)})) -- expected
+(products (select {from: T by: [l w] a: (prod h) b: (prod i) c: (prod (* 0Nl v)) d: (prod e) z: (prod f) r: (reverse v)})) -- expected
+
+;; Nulls can precede valid factors, including a product equal to the identity.
+(set M (table [k l w v] (list [1 1 2 2 2 3 3 4 4 4] (list [1] [1] [2] [2] [2] [3] [3] [4] [4] [4]) [0 0 0 0 0 0 0 0 0 0] [0Nl 0Nl 0Nl -1 -1 0Nl 0 2 0Nl 3])))
+(at (select {from: M by: l p: (prod v) r: (reverse v) asc: l}) 'p) -- [0Nl 1 0 6]
+(at (select {from: M by: [k w] p: (prod (as 'F64 v)) r: (reverse v) asc: k}) 'p) -- [0Nf 1.0 0.0 6.0]
+(at (select {from: M by: l p: (prod (fill 1 v)) r: (reverse v) asc: l}) 'p) -- [1 1 0 6]
+(at (select {from: T by: [k w] p: (prod (fill 1.0 f)) r: (reverse v)}) 'p) -- [1.0 1.0 1.0]
+
+;; An empty operand in a real group differs from a selection with no groups.
+(at (select {from: T by: l p: (prod (where (< v 0))) r: (reverse v)}) 'p) -- [1 1 1]
+(count (select {from: T by: [k w] p: (prod h) r: (reverse v) where: (< v 0)})) -- 0
+(prod (take [0Nf] 0)) -- 1.0
+(prod [0Nl]) -- 1
+(at (select {from: T p: (prod e)}) 'p) -- [1.0]
+(at (select {from: T p: (prod i) where: (< v 0)}) 'p) -- [1]
+
+;; A row expression the planner declines uses the index-buffer evaluator.
+(at (select {from: T by: k p: (prod (fill h h))}) 'p) -- [0Nl 0Nl 0Nl]
+(at (select {from: T by: k p: (prod (fill h h)) r: (reverse v)}) 'p) -- [0Nl 0Nl 0Nl]
+((fn [prod] (at (select {from: T by: l a: (prod h) r: (reverse v)}) 'a)) (fn [x] 42)) -- [42 42 42]
+
+;; Inside a larger expression the product must be null before arithmetic or a cast.
+(set G (as 'GUID ["00000000-0000-0000-0000-000000000001" "00000000-0000-0000-0000-000000000001" "00000000-0000-0000-0000-000000000002" "00000000-0000-0000-0000-000000000003"]))
+(set C (table [k l w v j f s g] (list [1 1 2 3] (list [1] [1] [2] [3]) [0 0 0 0] [1 2 3 4] [0Nl 0Nl 0Nl 0Nl] [0Nf 0Nf 0Nf 0Nf] ["a" "a" "b" "c"] G)))
+(set nested (fn [t] (list (at t 'a) (at t 'b) (at t 'c) (at t 'd))))
+(set nulls (list [0Nf 0Nf 0Nf] [0Nl 0Nl 0Nl] [0Nl 0Nl 0Nl] [0Nf 0Nf 0Nf]))
+(nested (select {from: C by: [k w] a: (neg (prod f)) b: (+ 0 (prod j)) c: (+ (prod j) (count v)) d: (as 'F64 (prod j))})) -- nulls
+(nested (select {from: C by: [k w] a: (neg (prod f)) b: (+ 0 (prod j)) c: (+ (prod j) (count v)) d: (as 'F64 (prod j)) r: (reverse v)})) -- nulls
+(nested (select {from: C by: l a: (neg (prod f)) b: (+ 0 (prod j)) c: (+ (prod j) (count v)) d: (as 'F64 (prod j))})) -- nulls
+(nested (select {from: C by: l a: (neg (prod f)) b: (+ 0 (prod j)) c: (+ (prod j) (count v)) d: (as 'F64 (prod j)) r: (reverse v)})) -- nulls
+(at (select {from: C by: g p: (neg (prod f)) r: (reverse v) where: (> v 1)}) 'p) -- [0Nf 0Nf 0Nf]
+(at (select {from: C by: s p: (+ 0 (prod (* 0Nl v))) r: (reverse v) where: (> v 1)}) 'p) -- [0Nl 0Nl 0Nl]
+(at (select {from: C by: [l w] p: (prod (reverse j)) r: (reverse v)}) 'p) -- [0Nl 0Nl 0Nl]
+(at (select {from: C by: l p: (+ 0 (prod (where (< v 0)))) r: (reverse v)}) 'p) -- [1 1 1]
+(at (select {from: C p: (neg (prod f))}) 'p) -- [-1.0]
+((fn [prod] (at (select {from: C by: l p: (+ 1 (prod j)) r: (reverse v)}) 'p)) (fn [x] 42)) -- [43 43 43]
+
+;; The grouped wrapper must not evaluate a computed scalar twice.
+(set hits 0)
+(at (select {from: C by: l p: (+ 0 (prod (do (set hits (+ hits 1)) (at v 0)))) r: (reverse v)}) 'p) -- [1 3 4]
+hits -- 1
+
+;; Only the final reduction chunk has a valid factor.
+(set N 300000)
+(set B (table [k w v] (list (take [1] N) (take [0] N) (concat (take [0Nl] (- N 1)) [1]))))
+(at (select {from: B by: [k w] p: (prod v) r: (reverse v)}) 'p) -- [1]

@@ -2466,6 +2466,21 @@ for a float input), as the builtin `(prod [0Nl 0Nl])` is, with or without
 (select {p: (prod c) from: t by: k})                        ; k [0 1], p [6 0Nl]
 ```
 
+**Migration for grouped `prod` ([#3194](https://github.com/RayforceDB/rayforce/issues/3194)).**
+In a grouped `select`, the evaluator used to return `1` or `1.0` for some
+nonempty all-null numeric operands. It now agrees with planned groups and
+returns `0Nl` for I16, I32 and I64 or `0Nf` for F32 and F64. This affects
+LIST, GUID and STR keys, composite keys containing a LIST, and ordinary
+composite keys, for example beside `(reverse c)`. It can also affect an
+ordinary single key without a sibling when the planner declines an
+expression such as `(prod (fill c c))`.
+
+The change applies inside expressions such as `(neg (prod c))`, including
+calls in `do`, `if`, `list` and inlined helpers, and to products over
+`reverse`, `asc` or `distinct`. To keep the identity explicitly, use
+`(prod (fill 1 c))` for integers or `(prod (fill 1.0 c))` for floats.
+Mixed groups still skip nulls and an empty operand still gives the identity.
+
 ### Aggregate sources
 
 What an aggregate reads depends on what its argument is. A column, or an

@@ -10259,7 +10259,7 @@ static ray_op_t* compile_where_predicate(ray_graph_t* g, ray_t* tbl,
 }
 
 static int is_agg_expr(ray_t* expr);  /* defined below */
-static bool edge_skip_call(ray_t* e); /* generated first/last calls still reduce their input */
+static bool edge_skip_call(ray_t* e); /* generated aggregate calls still reduce their input */
 
 /* Return 1 if expr references a table column in a position where the
  * column is expected to flow through row-by-row (not reduced by an
@@ -22873,21 +22873,18 @@ static ray_t* conditional_edge(ray_t** args, int64_t n, bool last) {
 static ray_t* first_cond_fn(ray_t** args, int64_t n) { return conditional_edge(args, n, false); }
 static ray_t* last_cond_fn(ray_t** args, int64_t n) { return conditional_edge(args, n, true); }
 
-/* Is `e` first or last of one argument as eval_whole_edge_skip writes them,
- * the function object in the head?  Without an effect of its own: as pure
- * as its argument (#2104). */
+/* A generated aggregate head is as pure as its argument (#2104). */
 static bool edge_skip_call(ray_t* e) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (h && h->type == RAY_VARY) return (uintptr_t)h->i64 == (uintptr_t)first_cond_fn || (uintptr_t)h->i64 == (uintptr_t)last_cond_fn;
     return h && h->type == RAY_UNARY &&
-           ((ray_unary_fn)(uintptr_t)h->i64 == first_skip_fn || (ray_unary_fn)(uintptr_t)h->i64 == last_skip_fn);
+           ((ray_unary_fn)(uintptr_t)h->i64 == first_skip_fn || (ray_unary_fn)(uintptr_t)h->i64 == last_skip_fn ||
+            (ray_unary_fn)(uintptr_t)h->i64 == ray_group_prod);
 }
 
-/* `e` with each edge_skip_call in it written back as the call of first or
- * last it stands for (eval_whole_edge_skip swapped only a head naming that
- * builtin), or `e` itself; retained, NULL when a list fails to allocate.
- * The text is read, never evaluated. */
+/* Restore generated first, last and prod heads for checks that read the
+ * text without evaluating it. Retained, NULL on allocation failure. */
 static ray_t* edge_skip_unwrap(ray_t* e, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 64) {
         if (e) ray_retain(e);
@@ -22898,13 +22895,10 @@ static ray_t* edge_skip_unwrap(ray_t* e, int depth) {
     for (int64_t i = 0; i < e->len; i++) {
         ray_t* x;
         if (i == 0 && edge_skip_call(e)) {
-            bool last = (ray_unary_fn)(uintptr_t)es[0]->i64 == last_skip_fn || (uintptr_t)es[0]->i64 == (uintptr_t)last_cond_fn;
-            /* the name, which the checks reading this text resolve, only
-             * while it holds the registered builtin: a first or last bound
-             * to anything else leaves the skip call, which they read as
-             * having an effect and no one-value condition (#2553) */
-            int64_t id = last ? ray_sym_intern("last", 4) : ray_sym_intern("first", 5);
-            if (ray_env_get_head(id) == ray_registered_builtin(last ? RAY_BI_LAST : RAY_BI_FIRST)) {
+            /* Only restore a name still bound to its builtin (#2553). */
+            int64_t id = ray_fn_own_sym(es[0]);
+            ray_t* builtin = ray_env_registered_builtin(id);
+            if (builtin && ray_env_get_head(id) == builtin) {
                 x = ray_sym(id);
                 if (x && RAY_IS_ERR(x)) { ray_error_free(x); x = NULL; }
             } else {
@@ -22956,21 +22950,24 @@ static bool edge_skip_effect_free(ray_t* e) {
     return pure;
 }
 
-/* `e` with each such call's head replaced by `fsk` / `lsk`; `e` itself
- * (retained) when none is.  A lambda, a quoted form or a nested query keeps
- * its own rule and is not entered. */
-static ray_t* edge_skip_walk_form(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk);
+/* Only the by: walk supplies a slot for prod. Allocate its replacement
+ * once, on demand. A lambda, quoted form or nested query keeps its rule. */
+typedef struct {
+    ray_t *tbl, *first, *last;
+    ray_t** prod;
+} edge_skip_ctx_t;
+
+static ray_t* edge_skip_walk_form(ray_t* e, edge_skip_ctx_t* ctx);
 static int64_t edge_skip_walk_walk(ray_t* e, int64_t at, void* arg) {
     (void)at;
-    ray_t** a = (ray_t**)arg;
-    return (int64_t)(intptr_t)edge_skip_walk_form(e, a[0], a[1], a[2]);
+    return (int64_t)(intptr_t)edge_skip_walk_form(e, arg);
 }
-static ray_t* edge_skip_walk(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk) {
-    if (RAY_LIKELY(!form_shared(e))) return edge_skip_walk_form(e, tbl, fsk, lsk);
-    ray_t* a[3] = { tbl, fsk, lsk };
-    return form_once_text(e, fsk, 0, edge_skip_walk_walk, a);
+static ray_t* edge_skip_walk(ray_t* e, edge_skip_ctx_t* ctx) {
+    if (RAY_LIKELY(!form_shared(e))) return edge_skip_walk_form(e, ctx);
+    return form_once_text(e, ctx->first, 0, edge_skip_walk_walk, ctx);
 }
-static ray_t* edge_skip_walk_form(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk) {
+static ray_t* edge_skip_walk_form(ray_t* e, edge_skip_ctx_t* ctx) {
+    ray_t* tbl = ctx->tbl;
     if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) { ray_retain(e); return e; }
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
@@ -22984,8 +22981,16 @@ static ray_t* edge_skip_walk_form(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk) 
         ray_t* fn = ray_env_get_head(h->i64);
         if (fn && fn->type == RAY_UNARY && !expr_reads_no_column(es[1], tbl)) {
             void* fp = (void*)(uintptr_t)fn->i64;
-            if (fp == (void*)ray_first_fn) swap = fsk;
-            else if (fp == (void*)ray_last_fn) swap = lsk;
+            if (fp == (void*)ray_first_fn) swap = ctx->first;
+            else if (fp == (void*)ray_last_fn) swap = ctx->last;
+            else if (fp == (void*)ray_prod_fn && ctx->prod) {
+                swap = *ctx->prod;
+                if (!swap) {
+                    swap = ray_fn_core_unary("prod", RAY_FN_NONE, ray_group_prod);
+                    if (!swap || RAY_IS_ERR(swap)) return swap ? swap : ray_error("oom", NULL);
+                    *ctx->prod = swap;
+                }
+            }
         }
     }
     ray_t* out = ray_list_new(e->len);
@@ -22993,7 +22998,7 @@ static ray_t* edge_skip_walk_form(ray_t* e, ray_t* tbl, ray_t* fsk, ray_t* lsk) 
     ray_t** os = (ray_t**)ray_data(out);
     bool changed = swap != NULL;
     for (int64_t k = 0; k < e->len; k++) {
-        ray_t* c = k == 0 && swap ? (ray_retain(swap), swap) : edge_skip_walk(es[k], tbl, fsk, lsk);
+        ray_t* c = k == 0 && swap ? (ray_retain(swap), swap) : edge_skip_walk(es[k], ctx);
         if (!c || RAY_IS_ERR(c)) { out->len = k; ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (c != es[k]) changed = true;
         os[k] = c;
@@ -23048,7 +23053,7 @@ static ray_t* eval_whole_edge_skip(ray_t* expr, ray_t* tbl) {
     if (!fsk || RAY_IS_ERR(fsk) || !lsk || RAY_IS_ERR(lsk)) {
         r = ray_error("oom", NULL);
     } else {
-        ray_t* edged = edge_skip_walk(expr, tbl, fsk, lsk);
+        ray_t* edged = edge_skip_walk(expr, &(edge_skip_ctx_t){ tbl, fsk, lsk, NULL });
         /* (first|last X) the walk reads as the rows', X an if with an
          * effect: X once, its value's length checked (#2554) */
         bool skip = edged && !RAY_IS_ERR(edged) && edge_skip_call(edged);
@@ -24330,21 +24335,25 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
     ray_t* expanded = query_inline_helpers(expr, tbl);
     ray_t* fsk = ray_fn_core_unary("first", RAY_FN_NONE, first_skip_fn);
     ray_t* lsk = ray_fn_core_unary("last", RAY_FN_NONE, last_skip_fn);
-    ray_t* edged = expanded;
+    ray_t* edged;
     if (fsk && !RAY_IS_ERR(fsk) && lsk && !RAY_IS_ERR(lsk)) {
-        edged = edge_skip_walk(expanded, tbl, fsk, lsk);
-        if (!edged || RAY_IS_ERR(edged)) {
-            ray_release(fsk); ray_release(lsk); ray_release(expanded);
-            if (hoisted) ray_release(hoisted);
-            if (hs.out) ray_release(hs.out);
-            for (int i = 0; i < cache.n; i++) ray_release(cache.exprs[i]);
-            g_query_dependencies = prev; do_bound_pop(&db);
-            return edged ? edged : ray_error("oom", NULL);
-        }
-        ray_release(expanded);
+        ray_t* prod = NULL;
+        edged = edge_skip_walk(expanded, &(edge_skip_ctx_t){ tbl, fsk, lsk, &prod });
+        if (prod) ray_release(prod);
+    } else {
+        /* the original text would skip the rewrite, prod's included (#3194) */
+        edged = ray_error("oom", NULL);
     }
     if (fsk && !RAY_IS_ERR(fsk)) ray_release(fsk); else if (fsk) ray_error_free(fsk);
     if (lsk && !RAY_IS_ERR(lsk)) ray_release(lsk); else if (lsk) ray_error_free(lsk);
+    if (expanded) ray_release(expanded);
+    if (!edged || RAY_IS_ERR(edged)) {
+        if (hoisted) ray_release(hoisted);
+        if (hs.out) ray_release(hs.out);
+        for (int i = 0; i < cache.n; i++) ray_release(cache.exprs[i]);
+        g_query_dependencies = prev; do_bound_pop(&db);
+        return edged ? edged : ray_error("oom", NULL);
+    }
     if (edged && !RAY_IS_ERR(edged) && query_expr_has_helper(edged)) {
         ray_t* sp = ray_fn_core_unary("spread", RAY_FN_NONE, helper_spread_fn);
         if (!sp || RAY_IS_ERR(sp)) {
@@ -30233,6 +30242,10 @@ static ray_t* empty_unary_group_result(ray_t* fn_obj, ray_t* source) {
     return out ? out : ray_error("oom", NULL);
 }
 
+static ray_t* group_unary_apply(ray_unary_fn fn, ray_t* subset) {
+    return fn == ray_prod_fn ? ray_group_prod(subset) : fn(subset);
+}
+
 /* The planner's aggregand admission (agg_type_admitted), applied once to the
  * evaluated source of a per-group aggregate.  An argument the DAG cannot
  * compile, such as (if c d (+ d 1)) over a DATE d, reaches the per-group
@@ -30399,7 +30412,7 @@ static ray_t* aggr_unary_per_group_src(ray_t* expr, ray_t* tbl, ray_t* given, bo
         }
         /* a function is one value, each group's whole (#2329) */
         ray_t* subset = one_fn ? (ray_retain(src), src) : ray_at_fn(src, idx_vec);
-        ray_t* agg_val = subset && !RAY_IS_ERR(subset) ? ray_sig_note(ray_fn_name(fn_obj), uf(subset)) : subset;
+        ray_t* agg_val = subset && !RAY_IS_ERR(subset) ? ray_sig_note(ray_fn_name(fn_obj), group_unary_apply(uf, subset)) : subset;
         if (subset && !RAY_IS_ERR(subset)) ray_release(subset);
         if (agg_val && !RAY_IS_ERR(agg_val) && ray_is_lazy(agg_val))
             agg_val = ray_lazy_materialize(agg_val);
@@ -68582,7 +68595,7 @@ by_dict_done:
                                     ray_t* fn_obj = ray_env_get(agg_fn_name->i64);
                                     if (fn_obj && fn_obj->type == RAY_UNARY) {
                                         ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn_obj->i64;
-                                        agg_val = ray_sig_note(ray_fn_name(fn_obj), uf(subset));
+                                        agg_val = ray_sig_note(ray_fn_name(fn_obj), group_unary_apply(uf, subset));
                                     }
                                     ray_release(subset);
                                 }
@@ -69290,7 +69303,7 @@ by_dict_done:
                         ray_t* fn_obj = ray_env_get(agg_fn_name->i64);
                         if (fn_obj && fn_obj->type == RAY_UNARY) {
                             ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn_obj->i64;
-                            agg_val = ray_sig_note(ray_fn_name(fn_obj), uf(subset));
+                            agg_val = ray_sig_note(ray_fn_name(fn_obj), group_unary_apply(uf, subset));
                         }
                         ray_release(subset);
                         if (agg_val && !RAY_IS_ERR(agg_val) && ray_is_lazy(agg_val))
