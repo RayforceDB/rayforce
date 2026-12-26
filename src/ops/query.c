@@ -70117,6 +70117,9 @@ typedef struct {
     ray_t*  deferred;   /* the query with its unreached and/or operands
                          * deferred, which the body reads (#2235) */
     int     prev_deferring;   /* g_refold_deferring before it was set */
+    ray_t*  counted;    /* the query with each (count c) the narrowed
+                         * where: leaves out counting a kept column
+                         * (select_count_col), which the body reads */
     /* by-dict keys evaluated as U8 (select_key_narrow_ok), given back as
      * I64 in the answer (select_widen_keys) */
     int64_t narrowed[8];
@@ -70134,6 +70137,105 @@ static ray_t** select_owned_rw(select_owned_t* own, int64_t cap) {
 
 static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
                               select_owned_t* own);
+
+/* The column c of an output that is just (count c), c a column of `tbl`
+ * by that name, else -1.  Such an output is its group's row count, nulls
+ * included: it never reads c's values. */
+static int64_t select_count_col(ray_t* val, ray_t* tbl) {
+    if (!val || val->type != RAY_LIST || ray_len(val) != 2) return -1;
+    ray_t** ae = (ray_t**)ray_data(val);
+    if (!ae[0] || ae[0]->type != -RAY_SYM || !ae[1] || ae[1]->type != -RAY_SYM ||
+        (ae[1]->attrs & ATTR_QUOTED) || !tbl_has_col(tbl, ae[1]->i64) ||
+        !is_group_dag_agg_expr(val, tbl) || resolve_agg_opcode(ae[0]->i64) != OP_COUNT)
+        return -1;
+    int64_t ref[2];
+    int nr = collect_col_refs_set(val, tbl, ref, 2, 0);
+    return nr == 1 && ref[0] == ae[1]->i64 ? ref[0] : -1;
+}
+
+/* `dict` with every output select_count_col names, whose column is not
+ * among keep[0..n_keep), counting a kept column instead: the first of a
+ * fixed-width type (boolean, integer, float, temporal) the count takes as
+ * it takes c, so the counted input of the group stays a plain fixed-width
+ * column.  NULL when no output needs it or no kept column qualifies (the
+ * caller then keeps the counted columns), an owned error on oom. */
+static ray_t* select_count_kept(ray_t* dict, ray_t* tbl, const int64_t* keep, int n_keep) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (n_keep <= 0 || !keys || !vals || vals->type != RAY_LIST) return NULL;
+    int64_t nv = ray_len(vals);
+    ray_t** vs = (ray_t**)ray_data(vals);
+    int64_t head = -1;                        /* the head of one such output */
+    for (int64_t i = 0; i < nv && head < 0; i++) {
+        int64_t c = select_count_col(vs[i], tbl);
+        if (c < 0) continue;
+        bool kept = false;
+        for (int j = 0; j < n_keep && !kept; j++) kept = keep[j] == c;
+        if (!kept) head = i;
+    }
+    if (head < 0) return NULL;
+    /* the replacement, probed with the head of that output */
+    ray_t* probe = ray_list_new(2);
+    if (!probe || RAY_IS_ERR(probe)) return probe ? probe : ray_error("oom", NULL);
+    ray_t** pe = (ray_t**)ray_data(probe);
+    pe[0] = ((ray_t**)ray_data(vs[head]))[0];
+    ray_retain(pe[0]);
+    probe->len = 1;
+    int64_t rep = -1;
+    for (int j = 0; j < n_keep && rep < 0; j++) {
+        ray_col_meta_t m;
+        if (!ray_table_col_meta(tbl, keep[j], &m)) continue;
+        int8_t t = RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type;
+        if (!(t == RAY_BOOL || t == RAY_U8 || t == RAY_I16 || t == RAY_I32 || t == RAY_I64 ||
+              t == RAY_F32 || t == RAY_F64 || t == RAY_DATE || t == RAY_TIME ||
+              t == RAY_TIMESTAMP || t == RAY_TIMESPAN)) continue;
+        ray_t* k = ray_sym(keep[j]);
+        if (!k || RAY_IS_ERR(k)) {
+            if (k) ray_error_free(k);
+            ray_release(probe);
+            return ray_error("oom", NULL);
+        }
+        pe[1] = k;
+        probe->len = 2;
+        if (select_count_col(probe, tbl) == keep[j]) rep = j;
+        else { ray_release(k); pe[1] = NULL; probe->len = 1; }
+    }
+    if (rep < 0) { ray_release(probe); return NULL; }
+    ray_t* nl = ray_list_new((int32_t)nv);
+    if (!nl || RAY_IS_ERR(nl)) { ray_release(probe); return nl ? nl : ray_error("oom", NULL); }
+    ray_t** out = (ray_t**)ray_data(nl);
+    for (int64_t i = 0; i < nv; i++) {
+        int64_t c = select_count_col(vs[i], tbl);
+        bool kept = c < 0;
+        for (int j = 0; j < n_keep && !kept; j++) kept = keep[j] == c;
+        ray_t* e = vs[i];
+        if (!kept && ((ray_t**)ray_data(vs[i]))[0] != pe[0]) {
+            /* another head naming count: its own (count <rep>) */
+            e = ray_list_new(2);
+            if (!e || RAY_IS_ERR(e)) {
+                nl->len = i;
+                ray_release(nl);
+                ray_release(probe);
+                if (e) ray_error_free(e);
+                return ray_error("oom", NULL);
+            }
+            ray_t** ee = (ray_t**)ray_data(e);
+            ee[0] = ((ray_t**)ray_data(vs[i]))[0];
+            ee[1] = pe[1];
+            ray_retain(ee[0]);
+            ray_retain(ee[1]);
+            e->len = 2;
+        } else {
+            if (!kept) e = probe;
+            ray_retain(e);
+        }
+        out[i] = e;
+    }
+    nl->len = nv;
+    ray_release(probe);
+    ray_retain(keys);
+    return ray_dict_new(keys, nl);   /* consumes keys and nl, on failure too */
+}
 
 /* ──────────────────────────────────────────────────────────────────────
  * A group by one key column with no outputs (`select {from: t by: k}`):
@@ -71907,6 +72009,7 @@ static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
     if (own.selection) ray_release(own.selection);
     if (own.by_syms) ray_release(own.by_syms);
     if (own.deferred) ray_release(own.deferred);
+    if (own.counted) ray_release(own.counted);
     for (int ci = 0; ci < own.n_rw; ci++) ray_release(own.rw[ci]);
     if (own.rw_hdr) scratch_free(own.rw_hdr);
     /* A dispatch a cancel landed before ran none of its tasks: a stage that
@@ -73147,6 +73250,10 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
                 int64_t kid = dict_elems[i]->i64;
                 if (kid == from_id || kid == where_id || kid == take_id ||
                     kid == nearest_id) continue;
+                /* (count c) reads no value of c: c is gathered only when
+                 * another clause names it (select_count_kept) */
+                if (kid != by_id && kid != asc_id && kid != desc_id &&
+                    select_count_col(dict_elems[i + 1], tbl) >= 0) continue;
                 /* asc:/desc:/by: keep the value's referenced source cols
                  * (the by-dict's dict val may be a computed expression
                  * referencing other source cols, the asc/desc value is
@@ -73160,6 +73267,36 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
              * in its order: there is nothing to narrow.  Nor when a clause
              * runs code (a helper) that reads columns the clauses do not
              * name. */
+            /* the outputs that count a column the narrowed table leaves
+             * out count one it keeps: the same group sizes.  When none
+             * can, the columns they count are kept after all. */
+            ray_t* counted = n_out > 0 ? select_count_kept(dict, tbl, keep_syms, n_keep) : NULL;
+            if (counted && RAY_IS_ERR(counted)) {
+                scratch_free(keep_hdr);
+                ray_release(tbl);
+                DICT_VIEW_CLOSE(dv); DICT_VIEW_CLOSE(byv); return counted;
+            } else if (counted) {
+                own->counted = counted;
+                dict = counted;
+                DICT_VIEW_CLOSE(dv);
+                DICT_VIEW_OPEN(dict, dv);
+                if (DICT_VIEW_OVERFLOW(dv)) {
+                    scratch_free(keep_hdr);
+                    ray_release(tbl);
+                    DICT_VIEW_CLOSE(dv); DICT_VIEW_CLOSE(byv); return ray_error("oom", NULL);
+                }
+                dict_n = dv_n;
+                dict_elems = dv;
+            } else {
+                for (int64_t i = 0; i + 1 < dict_n && n_keep < ncols_max; i += 2) {
+                    int64_t kid = dict_elems[i]->i64;
+                    if (kid == from_id || kid == where_id || kid == take_id || kid == nearest_id ||
+                        kid == by_id || kid == asc_id || kid == desc_id ||
+                        select_count_col(dict_elems[i + 1], tbl) < 0) continue;
+                    n_keep = collect_col_refs_set(dict_elems[i + 1], tbl,
+                                                  keep_syms, (int)ncols_max, n_keep);
+                }
+            }
             int can_project = (n_out > 0 && n_keep > 0 && n_keep < ncols_max &&
                                clauses_name_their_columns(dict, tbl));
             ray_t* narrow_tbl = NULL;
