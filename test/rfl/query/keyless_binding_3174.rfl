@@ -1,0 +1,31 @@
+;; #3174: an unused parameter must not change the length checks or the
+;; rows an independent aggregate reads, even beside a count of a vector.
+(set t (table [v] (list [1 2 3 4])))
+(set tot (fn [x] (sum x)))
+((fn [a] (value (select {a: (sum v) x: (reverse [1 2 3]) s: (sum 5) from: t}))) 0) !- length
+((fn [a] (value (select {a: (sum v) x: (reverse [1 2 3]) s: (sum [5 6]) from: t}))) 0) !- length
+((fn [a] (value (select {a: (sum v) x: (reverse [1 2 3]) s: (sum (+ 2 3)) from: t}))) 0) !- length
+((fn [a] (value (select {a: (sum v) x: (take [8 9 10] 2) s: (sum (tot [2 3])) from: t}))) 0) -- (list [10 10] [8 9] [5 5])
+((fn [a] (value (select {a: (sum v) x: (take [8 9 10] 2) r: (count [1 2 3]) s: (sum (tot [2 3])) from: t}))) 0) -- (list [10] (list [8 9]) [3] [20])
+;; x reads the local, q the earlier output. The nested reduction reads
+;; one value with or without the count, just as with the local renamed.
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: (tot a) s: (+ (sum 5) 1) from: t}))) [1 2 3]) -- (list [10 10 10 10] [1 1 1 1] [40 40 40 40] [6 6 6 6])
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: (tot a) r: (count a) s: (+ (sum 5) 1) from: t}))) [1 2 3]) -- (list [10 10 10 10] [1 1 1 1] [40 40 40 40] [3 3 3 3] [6 6 6 6])
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: (tot a) r: (count a) s: (* 2 (+ (sum 5) 1)) from: t}))) [1 2 3]) -- ((fn [zz] (value (select {a: (sum v) x: (at zz 0) q: (tot a) r: (count zz) s: (* 2 (+ (sum 5) 1)) from: t}))) [1 2 3])
+;; A whole read alone can hide a helper reduction, even without q: a.
+((fn [a] (value (select {a: (sum v) x: (at a 0) s: (sum (tot [2 3])) from: t}))) [1 2 3]) -- (list [10 10 10 10] [1 1 1 1] [5 5 5 5])
+((fn [a] (value (select {a: (sum v) x: (at a 0) r: (count a) s: (sum (tot [2 3])) from: t}))) [1 2 3]) -- (list [10] [1] [3] [20])
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: a r: (count a) s: (sum (tot [2 3])) from: t}))) [1 2 3]) -- (list [10] [1] [10] [3] [20])
+((fn [a] (value (select {a: (sum v) x: (at a 0) r: (count a) s: (+ (sum (tot [2 3])) 1) from: t}))) [1 2 3]) -- (list [10 10 10 10] [1 1 1 1] [3 3 3 3] [6 6 6 6])
+(set w [2 3])
+(set pairtotal (fn [x y] (+ (sum x) y)))
+((fn [a] (value (select {a: (sum v) x: (at a 0) r: (count a) s: (sum (tot w)) from: t}))) [1 2 3]) -- ((fn [zz] (value (select {a: (sum v) x: (at zz 0) r: (count zz) s: (sum (tot w)) from: t}))) [1 2 3])
+((fn [a] (value (select {a: (sum v) x: (at a 0) r: (count a) s: (sum (tot (reverse [2 3]))) from: t}))) [1 2 3]) -- ((fn [zz] (value (select {a: (sum v) x: (at zz 0) r: (count zz) s: (sum (tot (reverse [2 3]))) from: t}))) [1 2 3])
+((fn [a] (value (select {a: (sum v) x: (at a 0) r: (count a) s: (sum ((fn [x] (sum x)) [2 3])) from: t}))) [1 2 3]) -- ((fn [zz] (value (select {a: (sum v) x: (at zz 0) r: (count zz) s: (sum ((fn [x] (sum x)) [2 3])) from: t}))) [1 2 3])
+((fn [a] (value (select {a: (sum v) x: (at a 0) r: (count a) s: (sum (+ (tot [2 3]) 0)) from: t}))) [1 2 3]) -- ((fn [zz] (value (select {a: (sum v) x: (at zz 0) r: (count zz) s: (sum (+ (tot [2 3]) 0)) from: t}))) [1 2 3])
+((fn [a] (value (select {a: (sum v) x: (at a 0) r: (count a) s: (sum (pairtotal [2 3] 0)) from: t}))) [1 2 3]) -- ((fn [zz] (value (select {a: (sum v) x: (at zz 0) r: (count zz) s: (sum (pairtotal [2 3] 0)) from: t}))) [1 2 3])
+((fn [a] (value (select {a: (sum v) x: (at a 0) r: (count a) s: (sum (tot v)) from: t}))) [1 2 3]) -- ((fn [zz] (value (select {a: (sum v) x: (at zz 0) r: (count zz) s: (sum (tot v)) from: t}))) [1 2 3])
+(set pairtotal 0)
+(set w 0)
+(set tot 0)
+(set t 0)

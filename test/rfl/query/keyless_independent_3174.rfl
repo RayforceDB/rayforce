@@ -1,0 +1,34 @@
+;; #3174: a whole argument reads the local; the independent aggregates
+;; read the same rows as with that local named zz.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) x: (at a 0) r: (sum (do (if true 5 0))) from: t}))) [1 2 3]) -- (list [10] [1] [20])
+((fn [a] (value (select {a: (sum v) x: (at a 0) r: (count (try "abc" 0)) from: t}))) [1 2 3]) -- (list [10] [1] [4])
+((fn [a] (value (select {a: (sum v) x: (at a 0) r: (count (format "%" 12)) from: t}))) [1 2 3]) -- (list [10] [1] [4])
+((fn [a] (value (select {a: (sum v) x: (at a 0) r: (first (do (if true [7 8 9] 0))) from: t}))) [1 2 3]) !- length
+((fn [a] (value (select {a: (sum v) x: (take a 2) r: (sum (do (if true 5 0))) from: t}))) [1 2 3]) -- ((fn [zz] (value (select {a: (sum v) x: (take zz 2) r: (sum (do (if true 5 0))) from: t}))) [1 2 3])
+((fn [a] (value (select {a: (sum v) x: (take a 2) r: (sum (do (if true 5 0))) from: t}))) [1 2 3]) -- (list [10] (list [1 2]) [20])
+;; Beside a row column those calls instead read one value.
+((fn [a] (value (select {a: (sum v) c: v r: (sum (do (if true 5 0))) s: (count (try "abc" 0)) u: (count (format "%" 12)) from: t}))) [1 2 3]) -- (list [10 10 10 10] [1 2 3 4] [5 5 5 5] [3 3 3 3] [2 2 2 2])
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: a y: (+ a 1) r: (sum (do (if true 5 0))) from: t}))) [1 2 3]) -- (list [10] [1] [10] [11] [20])
+;; The independent call may be nested. Its sibling must still see 5, not 4 * 5.
+((fn [a] (value (select {a: (sum v) x: (take a 2) r: (+ (sum (do (if true 5 0))) 1) s: (sum 5) from: t}))) [1 2 3]) -- (list [10 10] [1 2] [6 6] [5 5])
+((fn [zz] (value (select {a: (sum v) x: (take zz 2) r: (+ (sum (do (if true 5 0))) 1) s: (sum 5) from: t}))) [1 2 3]) -- (list [10 10] [1 2] [6 6] [5 5])
+;; q reads the output, x reads the local. Both counts act like 3 written in place.
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: a from: t}))) [1 2 3]) -- (list [10 10 10 10] [1 1 1 1] [10 10 10 10])
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: a r: 3 from: t}))) [1 2 3]) -- (list [10 10 10 10] [1 1 1 1] [10 10 10 10] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: a r: (count a) from: t}))) [1 2 3]) -- (list [10 10 10 10] [1 1 1 1] [10 10 10 10] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: a r: (count [1 2 3]) from: t}))) [1 2 3]) -- (list [10 10 10 10] [1 1 1 1] [10 10 10 10] [3 3 3 3])
+;; A different reduction retains its single aggregate row.
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: a r: (count a) s: (sum 5) from: t}))) [1 2 3]) -- (list [10] [1] [10] [3] [20])
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: a r: (sum 5) from: t}))) [1 2 3]) -- (list [10] [1] [10] [20])
+;; The filter runs once, before the aggregate argument.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) x: (take a 2) r: (sum (do (if true (do (set hits (+ (* hits 10) 2)) 5) 0))) from: t where: (do (set hits (+ (* hits 10) 1)) (> v 1))}))) [1 2 3]) -- (list [9] (list [1 2]) [15])
+hits -- 12
+(set hits 0)
+(set z 5)
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: a r: (count a) s: (sum z) from: t}))) [1 2 3]) -- (list [10] [1] [10] [3] [20])
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: a r: (count a) s: (sum (+ 2 3)) from: t}))) [1 2 3]) -- (list [10] [1] [10] [3] [20])
+((fn [a] (value (select {a: (sum v) x: (at a 0) q: a r: (count a) s: (sum [5 6]) from: t}))) [1 2 3]) -- (list [10] [1] [10] [3] [11])
+(set z 0)
+(set t 0)

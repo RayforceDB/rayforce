@@ -1,0 +1,14 @@
+;; Eager outer operations keep the private actual and its scalar height.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: (+ 0 ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [23] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (+ ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) 0) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [23] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (+ 0 (+ ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) 0)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [23] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (+ 0 ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (+ ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) 0) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (+ 0 (+ ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) 0)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ (+ 1 1) w)) (as 'F64 ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [23.0] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) (as 'F64 ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42.0] [1] [11])
+;; A row actual still sets the height; lazy arms must not become producers.
+((fn [a] (value (select {a: (sum v) r: (+ 0 ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) v))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [24 26 28 30] [1 1 1 1] [14 14 14 14])
+(first (at ((fn [a] (value (select {a: (sum v) r: (if false (+ 0 ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ a y)) (+ x "bad"))) a))) a) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) 1)) -- 10
+(set t 0)

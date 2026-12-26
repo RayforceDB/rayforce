@@ -1,0 +1,37 @@
+;; A unary do around an eager actual must not hide a prior output or
+;; turn the caller and its two nested helpers into per-row calls.
+(set doProbe (parse "((fn [a] (at (select {a: (sum v) r: ((fn [w] (+ w w)) (do ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1)))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval doProbe)) -- 4160
+(set doN (at (.mem.ts (eval doProbe)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval doProbe)) -- 4196352
+(< (at (.mem.ts (eval doProbe)) 'alloc-count) (+ doN 100)) -- true
+;; A scalar producer does not multiply the lexical aggregate by table height.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) (do ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a))) q: a p: (sum a) from: t}))) 1000) -- (list [10] [42] [10] [1000])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) (do (do ((fn [x] (+ x 11)) a)))) q: a p: (+ (sum a) a) from: t}))) 1000) -- (list [10] [42] [10] [1010])
+;; A preceding statement still runs before the actual, even if ignored.
+(try ((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 1 1)) (do (+ 1 "bad") ((fn [x] (+ x 11)) a))) q: a p: (sum a) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
+(set doProbe 0)
+(set doN 0)
+(set t 0)
+(set doProbe (parse "((fn [a] (at (select {a: (sum v) r: (+ (+ 0 0) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1)))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval doProbe)) -- 4160
+(set doN (at (.mem.ts (eval doProbe)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval doProbe)) -- 4196352
+(< (at (.mem.ts (eval doProbe)) 'alloc-count) (+ doN 100)) -- true
+;; Renaming only the captured reduction must preserve its total and row count.
+(set t (table [v] (list [1 2 3 4])))
+(set totals ((fn [a] (at (select {a: (sum v) q: a r: ((fn [w] (+ w w)) (do ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a))) p: (+ (sum a) a) from: t where: (> v 2)}) 'p)) 1000))
+(count totals) -- 1
+(first totals) -- 1007
+(set totals ((fn [zz] (at (select {a: (sum v) q: a r: ((fn [w] (+ w w)) (do ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a))) p: (+ (sum zz) a) from: t where: (> v 2)}) 'p)) 1000))
+(count totals) -- 1
+(first totals) -- 1007
+(set totals 0)
+(set doProbe 0)
+(set doN 0)
+(set t 0)

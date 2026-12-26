@@ -1,0 +1,22 @@
+;; Renaming a captured parameter must not change count's input or when the thunk runs.
+(set t (table [v] (list [1 2 3 4])))
+((fn [zz] (at (select {a: (sum v) r: (count (do (if true (let zz 5) 0) (let f (fn [] zz)) (f))) from: t}) 'r)) [1 2 3]) -- [4]
+((fn [a] (at (select {a: (sum v) r: (count (do (if true (let a 5) 0) (let f (fn [] a)) (f))) from: t}) 'r)) [1 2 3]) -- [4]
+
+;; An empty filter must leave the guard in place, even beside a scalar.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (reverse a)) 2) (f) 0))) where: (> v 9) from: t}))) [7 8 9]) -- (list [0] [7] [1])
+hits -- 0
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (reverse zz)) 2) (f) 0))) where: (> v 9) from: t}))) [7 8 9]) -- (list [0] [7] [1])
+hits -- 0
+
+;; With rows left the same projection still counts the whole value once.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (reverse a)) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7] [7] [3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (reverse zz)) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7] [7] [3])
+hits -- 1
+(set hits 0)
+(set t 0)

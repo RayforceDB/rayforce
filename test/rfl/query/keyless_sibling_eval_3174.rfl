@@ -1,0 +1,7 @@
+(set T (table [b] (list (til 10))))
+(set hits 0)
+((fn [a] (value (select {a: (sum b) s: (count a) r: (sum (eval (parse "(do (set hits (+ hits 1)) 5)"))) n: 7 from: T}))) [7 8 9]) -- (list [45] [3] [50] [7])
+hits -- 1
+(set hits 0)
+((fn [a] (let z (eval (parse "(do (set hits (+ hits 1)) 5)"))) (value (select {a: (sum b) s: (count a) r: z n: 7 from: T}))) [7 8 9]) -- (list [45] [3] [5] [7])
+hits -- 1

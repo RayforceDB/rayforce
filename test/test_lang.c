@@ -564,6 +564,65 @@ static test_result_t test_query_cd_group_expr_oom(void) {
 #endif
 
 #ifdef DEBUG
+/* #3174: each aggregate reads its predecessor twice. The final top keeps
+ * the select on its original four rows, without rewriting q: a. */
+extern _Thread_local uint64_t ray_split_agg_visits_for_test;
+static test_result_t test_query_agg_locals_chain(void) {
+    for (int n = 4; n <= 16; n += 4) {
+        char q[1024], want[128];
+        int pos = snprintf(q, sizeof q, "(do (let t (table [v g] (list [1 2 3 4] [0 1 0 1]))) "
+                          "((fn [a] (at (select {a: (sum v) q: a c: v x0: (max v) ");
+        for (int i = 0; i < n; i++)
+            pos += snprintf(q + pos, sizeof q - pos, "x%d: (sum (+ x%d x%d)) ", i + 1, i, i);
+        snprintf(q + pos, sizeof q - pos, "d: (top v 2) from: t}) 'x%d)) [1 2 3]))", n);
+        long long x = 4LL << (3 * n);  /* sum of four rows of twice the preceding value */
+        snprintf(want, sizeof want, "[%lld %lld %lld %lld]", x, x, x, x);
+        ray_split_agg_visits_for_test = 0;
+        ASSERT_EQ(q, want);
+        uint64_t visits = ray_split_agg_visits_for_test;
+        TEST_ASSERT(visits > 0 && visits <= 2u * (n + 3), "bounded aggregate shape walks");
+    }
+    /* The independent count sends the projections through select_output_apart.
+     * q reads an aggregate chain; r reads the local, not the output a. */
+    for (int n = 4; n <= 16; n += 4) {
+        char q[1024], want[128];
+        int pos = snprintf(q, sizeof q, "(do (let t (table [v] (list [1 2 3 4]))) "
+                          "((fn [a] (do (let z (select {a: (sum v) u: (+ v (sum v)) x0: (max v) ");
+        for (int i = 0; i < n; i++)
+            pos += snprintf(q + pos, sizeof q - pos, "x%d: (sum (+ x%d x%d)) ", i + 1, i, i);
+        snprintf(q + pos, sizeof q - pos, "q: x%d r: (at a 0) d: (top v 2) s: (count [1 2 3]) from: t})) "
+                 "(list (at z 'q) (at z 'r)))) [7 8 9]))", n - 1);
+        long long x = 4LL << (3 * (n - 1));
+        snprintf(want, sizeof want, "(list [%lld %lld %lld %lld] [7 7 7 7])", x, x, x, x);
+        ray_split_agg_visits_for_test = 0;
+        ASSERT_EQ(q, want);
+        uint64_t visits = ray_split_agg_visits_for_test;
+        TEST_ASSERT(visits > 0 && visits <= 2u * (n + 4), "bounded projection producer walks");
+    }
+    PASS();
+}
+
+/* #3174: the first projection raises before evaluation of the shared
+ * operand. Shape analysis still walks both arms of the conditional. */
+static test_result_t test_query_agg_locals_operand(void) {
+    extern _Thread_local uint64_t ray_split_arg_visits_for_test;
+    for (int n = 4; n <= 16; n += 4) {
+        char q[512];
+        snprintf(q, sizeof q, "(do (let t (table [v] (list [1 2 3 4]))) "
+                 "(let e (fold (fn [e i] (list (as 'SYMBOL \"+\") e e)) 1 (til %d))) "
+                 "(let arg (list (as 'SYMBOL \"if\") true (as 'SYMBOL \"v\") e)) "
+                 "(let d (dict ['p 'a 'q 'from] (list (parse \"(raise 8)\") "
+                 "(list (as 'SYMBOL \"sum\") arg) (as 'SYMBOL \"a\") t))) "
+                 "(try ((fn [a] (value (eval (list 'select d)))) 1000) (fn [e] e)))", n);
+        ray_split_arg_visits_for_test = 0;
+        ASSERT_EQ(q, "8");
+        uint64_t visits = ray_split_arg_visits_for_test;
+        TEST_ASSERT_FMT(visits > 0 && visits <= 8u * n, "depth %d: %llu operand visits",
+                        n, (unsigned long long)visits);
+    }
+    PASS();
+}
+
 /* #2793: the walks of a grouped aggregate's argument over no group,
  * (concat [3] (L E)) with L (fn [my] my.X), are read as their outputs E.
  * With each of the rewrite's allocations failed in turn, once and twice
@@ -19863,7 +19922,7 @@ static test_result_t test_closure_capture_exclusions(void) {
     TEST_ASSERT_EQ_I(ray_env_set_local(self, other), RAY_OK);
     ray_t* flags = NULL;
     uint32_t serial = 0;
-    ray_t* cap = ray_env_capture_locals_rows(&flags, &serial);
+    ray_t* cap = ray_env_capture_locals_rows(&flags, &serial, NULL, 0);
     TEST_ASSERT_TRUE(cap && !RAY_IS_ERR(cap));
     TEST_ASSERT_EQ_I(ray_dict_keys(cap)->len, W + 2);
     TEST_ASSERT_NULL(flags);   /* no captured name was the query's */
@@ -19881,6 +19940,51 @@ static test_result_t test_closure_capture_exclusions(void) {
     ray_release(cap);
     ray_release(nearer);
     ray_release(other);
+    PASS();
+}
+
+/* The two literals must each find all the rewritten parameters, without
+ * walking the nested list afresh for each private binding. */
+static test_result_t test_closure_private_reads(void) {
+    enum { W = 64 };
+    char src[4096];
+    int n = sprintf(src, "(do (let t (table [x] (list (til 5)))) ((fn [");
+    for (int i = 0; i < W; i++) n += sprintf(src + n, " a%d", i);
+    n += sprintf(src + n, "] (first (at (select {");
+    for (int i = 0; i < W; i++) n += sprintf(src + n, " a%d: (sum x)", i);
+    n += sprintf(src + n, " s: (count ((fn [] ((fn [] (list");
+    for (int i = 0; i < W; i++) n += sprintf(src + n, " a%d", i);
+    n += sprintf(src + n, ")))))) from: t}) 's)))");
+    for (int i = 0; i < W; i++) n += sprintf(src + n, " %d", i);
+    strcpy(src + n, "))");
+#ifdef DEBUG
+    ray_env_closure_stats_for_test.private_visits = 0;
+#endif
+    ray_t* r = ray_eval_str(src);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == W);
+    ray_release(r);
+#ifdef DEBUG
+    uint64_t visits = ray_env_closure_stats_for_test.private_visits;
+    TEST_ASSERT_FMT(visits >= 2 * W && visits <= 4 * W, "%llu body visits", (unsigned long long)visits);
+    /* Force growth past the inline word, including failure after one
+     * successful growth. Neither a partial set nor capturing everything
+     * is correct. QH_AGG_LOCAL = 17, QH_SPAN = 2^24 in query.c. */
+    int64_t base = ray_sym_private(INT64_C(17) << 24);
+    ray_t* body[] = { ray_sym(base), ray_sym(base - 64), ray_sym(base - 172) };
+    for (int fail = 0; fail <= 2; fail++) {
+        ray_query_capture_t reads = { 0 };
+        ray_alloc_fail_set_for_test(fail, 1);
+        bool held = ray_query_captures_agg_local(&reads, body, 3, base - 172);
+        ray_alloc_fail_set_for_test(0, 0);
+        TEST_ASSERT_EQ_I(reads.failed, fail != 0);
+        TEST_ASSERT_TRUE(held);
+        TEST_ASSERT_TRUE(ray_query_captures_agg_local(&reads, body, 3, base));
+        TEST_ASSERT_TRUE(ray_query_captures_agg_local(&reads, body, 3, base - 64));
+        TEST_ASSERT_TRUE(!ray_query_captures_agg_local(&reads, body, 3, base - 65));
+        if (reads.storage) ray_free(reads.storage);
+    }
+    for (int i = 0; i < 3; i++) ray_release(body[i]);
+#endif
     PASS();
 }
 
@@ -19907,9 +20011,10 @@ static test_result_t test_closure_capture_sparse(void) {
 #endif
             ray_t* flags = NULL;
             uint32_t serial = 0;
-            ray_t* cap = ray_env_capture_locals_rows(&flags, &serial);
+            ray_t* cap = ray_env_capture_locals_rows(&flags, &serial, &col, 1);
 #ifdef DEBUG
             TEST_ASSERT_EQ_U(st->captures, 1);
+            TEST_ASSERT_EQ_U(st->private_visits, 0);
             TEST_ASSERT_EQ_U(st->capture_probes, 0);
             TEST_ASSERT_EQ_U(st->index_allocs, 0);
 #endif
@@ -19960,7 +20065,7 @@ static test_result_t test_closure_replay_rows(void) {
 #endif
         ray_t* flags = NULL;
         uint32_t serial = 0;
-        ray_t* cap = ray_env_capture_locals_rows(&flags, &serial);
+        ray_t* cap = ray_env_capture_locals_rows(&flags, &serial, NULL, 0);
         TEST_ASSERT_TRUE(cap && !RAY_IS_ERR(cap) && flags && flags->len == w);
         TEST_ASSERT_EQ_U(serial, ray_env_query_serial());
         /* 0: the query itself, 1: a query in it, 2: no query, 3: a later one */
@@ -21053,6 +21158,8 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/binary_map_oom", test_eval_binary_map_oom, lang_setup, lang_teardown },
     { "lang/eval/typed_map_oom", test_eval_typed_map_oom, lang_setup, lang_teardown },
     { "lang/query/cd_group_expr_oom", test_query_cd_group_expr_oom, lang_setup, lang_teardown },
+    { "lang/query/agg_locals_operand", test_query_agg_locals_operand, lang_setup, lang_teardown },
+    { "lang/query/agg_locals_chain", test_query_agg_locals_chain, lang_setup, lang_teardown },
     { "lang/query/dotted_walks_unwrapped_oom", test_query_dotted_walks_unwrapped_oom, lang_setup, lang_teardown },
     { "lang/query/name_computed_heads_oom", test_query_name_computed_heads_oom, lang_setup, lang_teardown },
     { "lang/eval/narrow_left_route", test_eval_narrow_left_route, lang_setup, lang_teardown },
@@ -21645,6 +21752,7 @@ const test_entry_t lang_entries[] = {
     { "lang/closure/capture_nearest", test_closure_capture_nearest, lang_setup, lang_teardown },
     { "lang/closure/capture_two_frames", test_closure_capture_two_frames, lang_setup, lang_teardown },
     { "lang/closure/capture_exclusions", test_closure_capture_exclusions, lang_setup, lang_teardown },
+    { "lang/closure/private_reads", test_closure_private_reads, lang_setup, lang_teardown },
     { "lang/closure/capture_sparse", test_closure_capture_sparse, lang_setup, lang_teardown },
     { "lang/closure/replay_rows", test_closure_replay_rows, lang_setup, lang_teardown },
     { "lang/closure/replay_odd_names", test_closure_replay_odd_names, lang_setup, lang_teardown },

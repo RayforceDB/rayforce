@@ -470,6 +470,8 @@ ray_t*    ray_env_read_bound(int64_t sym_id, ray_t* lazy);
 /* The same for a body an `eval` window's text calls: every window is
  * passed by (see ray_scope_frame_t.eval_window). */
 ray_t*    ray_env_get_lexical_local_callee(int64_t sym_id);
+/* Borrowed lexical binding for plan inspection, without forcing a lazy value. */
+ray_t*    ray_env_peek_lexical_local(int64_t sym_id);
 bool      ray_env_has_lexical_local(int64_t sym_id);
 bool      ray_env_any_lexical_local(void);
 bool      ray_env_frames_bind_any(const int64_t* syms, int n);
@@ -493,7 +495,7 @@ ray_t*    ray_env_capture_locals(void);
 /* A capture flag's bit for a query's column (its row flag is 1 besides):
  * read as row provenance, the flag is taken without it. */
 #define RAY_CAP_COLUMN 0x80
-ray_t*    ray_env_capture_locals_rows(ray_t** flags, uint32_t* serial);
+ray_t*    ray_env_capture_locals_rows(ray_t** flags, uint32_t* serial, ray_t** body, int64_t nbody);
 ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial);
 #ifdef DEBUG
 /* Test seam: this thread's closure captures and replays, the names each
@@ -501,6 +503,7 @@ ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial);
  * and the growths of any scope frame past its inline slots (#3204). */
 typedef struct {
     uint64_t captures, capture_probes, index_allocs;
+    uint64_t private_visits;   /* literal nodes examined for aggregate-local captures */
     uint64_t replays, replay_probes, frame_grows;
 } ray_env_closure_stats_t;
 extern _Thread_local ray_env_closure_stats_t ray_env_closure_stats_for_test;

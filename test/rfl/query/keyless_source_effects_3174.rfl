@@ -1,0 +1,19 @@
+;; No local shadows a. Even without later-test hoisting, evaluate the source
+;; once before the guard, including a symbol naming a table.
+(set t (table [v] (list [1 2 3 4])))
+(set hits 0)
+(set guards 0)
+(select {a: (sum v) q: (if false 0 (do (set guards (+ guards 1)) true) a 0) from: (do (set hits (+ hits 1)) 42)}) !- type
+hits -- 1
+guards -- 0
+(set hits 0)
+(select {a: (sum v) q: (if false 0 (do (set guards (+ guards 1)) true) a 0) from: (do (set hits (+ hits 1)) 't)}) !- type
+hits -- 1
+guards -- 0
+(set hits 0)
+(value (select {a: (sum v) q: (if false 0 (do (set guards (+ guards 1)) true) a 0) from: (do (set hits (+ hits 1)) t)})) -- (list [10 10 10 10] [10 10 10 10])
+hits -- 1
+guards -- 4
+(set hits 0)
+(set guards 0)
+(set t 0)

@@ -1,0 +1,35 @@
+;; Paired #3174 cases: only the capture changes name. q still reads the sum.
+(set t (table [v] (list [1 2 3 4])))
+(set ident (fn [x] x))
+(set forward (fn [x] (ident x)))
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (take a (+ 1 2))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (take zz (+ 1 2))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a k] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (take a k)) 2) (forward (f)) 0))) from: t}))) [7 8 9] 3) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz k] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (take zz k)) 2) (forward (f)) 0))) from: t}))) [7 8 9] 3) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (distinct a)) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (distinct zz)) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a k] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (drop (reverse a) (- k 1))) 2) (forward (f)) 0))) from: t}))) [7 8 9 10 11] 3) -- (list [10 10 10 10] [11 12 13 14] [5 5 5 5])
+hits -- 1
+(set hits 0)
+((fn [zz k] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (drop (reverse zz) (- k 1))) 2) (forward (f)) 0))) from: t}))) [7 8 9 10 11] 3) -- (list [10 10 10 10] [11 12 13 14] [5 5 5 5])
+hits -- 1
+;; The shadowed head is not the collection builtin. Its guard is false.
+(set hits 0)
+((fn [a distinct] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (distinct a)) 2) (forward (f)) 0))) from: t}))) [7 8 9] (fn [x] [1])) -- (list [10 10 10 10] [11 12 13 14] [4 4 4 4])
+hits -- 0
+;; A selected call still waits for earlier outputs.
+(try ((fn [a] (value (select {a: (sum v) q: (raise 8) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (take a (+ 1 2))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) 99) -- 99
+hits -- 0

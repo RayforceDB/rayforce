@@ -205,12 +205,77 @@ Only the plain, unquoted name binds this way:
 
 - `(count 'my)` is a quoted symbol, not the output, and still counts the
   source rows.
-- A function parameter named `my` takes precedence over the output, and a
-  `let` of `my` written inside the argument reads its own value.
+- A function parameter, a `let` or a captured local named `my` takes
+  precedence over an aggregate output `my: (sum v)` inside a later
+  aggregate's argument. Inside `(do (if c (let my 5) 0) my)`, the last
+  `my` reads `5` if the branch runs and the outer local otherwise. This
+  also holds for a chain of conditions and for `try`, and for a function
+  made after the branch, `(fn [] my)`, or a query in one: it captures the
+  same value unless its own parameter or `let` names `my`. A binding inside
+  a nested `do` or function stays in that scope.
+  The aggregate answers as it would with the local
+  under a name no output has, and no other output, such as `n: 7`, changes
+  that ([#3153](https://github.com/RayforceDB/rayforce/issues/3153)). An
+  output that is not itself an aggregate call, `my: (* v 2)` or
+  `my: (+ (sum v) 1)`, is read rather than the local.
+- When the planner knows which arm of an `if` is selected, a reduction in
+  the other arm does not set the row count for the selected reduction.
+  For example, with `v = [1 2 3 4]`, local `a = 1000` and `flag = true`,
+  `a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if flag (sum a) (sum 1))`
+  gives `10, 10, 20, 1000`. With `where: (> v 2)` it gives `7, 7, 14, 1000`.
+  Here the helper in `r` keeps the scalar reduction on one value, just as
+  if the parameter were named `zz` and the reduction were `(sum zz)`.
+  Without `r`, the scalar spreads over the source rows instead.
+  The planner does not run a computed test to determine the row count.
+  If an earlier projection raises, the test is not reached.
+- Outside an aggregate's argument, a later aggregate that names `my` changes
+  nothing. With a local of the name, `r: my`, `(+ my 1)` and a helper's
+  `(f my)` read the output `my: (sum v)`; a builtin that takes its argument
+  whole, as in `(at my 0)`, `(reverse my)` or `(take my 2)`, reads the
+  local. To read one of the two for certain, give the local another name.
+  Check the row count after renaming. With `zz` holding `[1 2 3]`,
+  `r: (take zz 2)` beside `s: (count zz)` gives one row holding `[1 2]`.
+- A single-use inline helper can change the number of rows. With
+  `v = [1 2 3 4]` and local `a = 1000`, `a: (sum v) r: ((fn [w] (+ w 1)) a)`
+  beside `s: (count a) p: (+ (sum 1) a)` now gives four copies of
+  `10, 11, 1, 11` instead of one, matching a renamed local `zz` with
+  `s: (count zz)`. With `where: (> v 2)` it gives two copies of `7, 8, 1, 8`.
+  To keep one row in these examples, use `(take (select {...}) 1)`.
+  Replacing the helper with `(+ a 1)` also changes `p` to `14` or `9`.
+- With such a local, a count of the local or a literal vector, `s: (count my)`
+  or `s: (count [1 2 3])`, gives `3` for `[1 2 3]`. Replacing the count
+  with `3` need not preserve how other outputs are reduced or how many rows
+  they give. `r: (take my 2)` beside either count gives two rows, and `r: my`
+  reads the output, not the local.
+- Evaluation and reduction are separate. With `b = (til 10)` and
+  local `a = [7 8 9]`, `a: (sum b) s: (count a) r: (sum (eval (parse text))) n: 7`
+  evaluates the parsed expression once. If it increments a counter and
+  returns `5`, the sum counts that value ten times: `45, 3, 50, 7`. To use the value directly, bind
+  `(let z (eval (parse text)))` before `select` and use `r: z` to get `45, 3, 5, 7`.
+  Keep `s: (count a)` in place: precomputing the count can give ten rows.
+- For example, with `v = [1 2 3 4]`, a local `my = [1 2 3]` and
+  `tot = (fn [x] (sum x))`, the projections `my: (sum v) q: (+ my 1)`
+  and `r: (count (tot my))` give one row with `10`, `11` and `1`.
+  Replacing `(tot my)` with `(do (let f (fn [] my)) (f))` gives
+  `3` for `r` and leaves `q` at `11`.
+  Beside `c: v`, `r: (sum (do (if true 5 0)))` gives `5` on each row.
+  Replace `c: v` with `x: (take my 2)` and the independent sum reads
+  the four rows, as with `x: (take zz 2)` after renaming the local. The
+  result is one row with `10`, `[1 2]` and `20`.
+- Current planner limitation: with 33 nested `(+ ... 0)` calls around a local `my`, `(count ...)`
+  now raises `length` if the vector length differs from the row count,
+  even when an earlier output is named `my`. To count the local independently,
+  evaluate `(let n (count my))` before `select` and use `r: n`.
 - An output written after the aggregate does not bind the name, so the
   aggregate reads the global `my`.
 - Under `by:` the same reference is the `domain` error of an aggregate of an
-  alias, as the rules below describe.
+  alias, as the rules below describe, unless a local has the name: the
+  aggregate then reads the local. For groups of sizes two and one, a
+  three-element local follows the rows and gives counts `[2 1]`. On four
+  rows that same local is independent and gives 3 per group.
+  This exception is for aggregate arguments,
+  not grouped projections: a colliding local does not make `q: my` or
+  `q: (+ my 1)` a supported grouped alias.
 
 ```lisp
 (set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
@@ -222,7 +287,14 @@ Only the plain, unquoted name binds this way:
 (at (select {my: (sum v) r: (count 'my) from: t}) 'r)   ; [6]
 (at (select {r: (count my) my: (sum v) from: t}) 'r)    ; [2]
 ((fn [my] (at (select {my: (sum v) r: (count my) from: t}) 'r)) [1 2 3]) ; [3]
+((fn [my] (at (select {my: (sum v) n: 7 r: (count my) from: t}) 'r)) [1 2 3]) ; [3]
+((fn [my] (at (select {my: (sum v) r: (first my) from: t}) 'r)) [7 8 9]) ; [7]
+((fn [my] (at (select {my: (sum v) r: (+ my 1) s: (count my) from: t}) 'r)) [1 2 3]) ; [2101]
+((fn [my] (at (select {my: (sum v) r: (at my 0) s: (count my) from: t}) 'r)) [1 2 3]) ; [1]
+((fn [my] (at (select {my: (sum v) r: (take my 2) s: (count my) from: t}) 'r)) [1 2 3]) ; [1 2]
+((fn [my] (at (select {my: (sum v) r: (+ my 1) s: (count [1 2 3]) from: t}) 'r)) 1000) ; [2101]
 (at (select {my: (sum v) r: (count (do (let my [1 2 3]) my)) from: t}) 'r) ; [3]
+((fn [my] (at (select {my: (sum v) n: 7 r: (count (do (if true (let my 5) 0) (let f (fn [] my)) (f))) from: t}) 'r)) [1 2 3]) ; [1]
 ```
 
 Only projections see aliases. `where:` and `by:` are evaluated against the

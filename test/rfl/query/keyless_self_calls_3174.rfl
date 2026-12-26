@@ -1,0 +1,28 @@
+;; #3174: a formal read as data is not a call to the builtin it shadows.
+(set t (table [v] (list [1 2 3 4])))
+(set ev eval)
+((fn [a] (value (select {a: (sum v) q: a r: (sum ((fn [ev] (+ ev a)) v)) from: t}))) 1000) -- (list [10] [10] [4010])
+((fn [a] (value (select {a: (sum v) q: a r: (sum ((fn [eval] (+ eval a)) v)) from: t}))) 1000) -- (list [10] [10] [4010])
+;; Calling the alias, however, can publish the closure.
+(set saved 0)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (set saved (ev (as 'SYMBOL "self"))) a))))) from: t}))) [7 8 9])
+((de (ser saved))) -- [7 8 9]
+(set ev 0)
+(set saved 0)
+;; A let can make a lookup callable even if a global of its name is safe.
+(set localfn +)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (let localfn eval) (set saved (localfn (as 'SYMBOL "self"))) a))))) from: t}))) [7 8 9])
+((de (ser saved))) -- [7 8 9]
+(set localfn 0)
+(set saved 0)
+;; A computed call can do the same, through set or the return value.
+(set evs (list eval))
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (set saved ((first evs) (as 'SYMBOL "self"))) a))))) from: t}))) [7 8 9])
+(saved) -- [7 8 9]
+((de (ser saved))) -- [7 8 9]
+(set saved 0)
+(set dyn ((fn [a] (value (select {a: (sum v) x: (first ((fn [] (let b a) (list ((first evs) (as 'SYMBOL "self")))))) from: t}))) [7 8 9]))
+(count ((first (first (at (de (ser dyn)) 1))))) -- 1
+(set dyn 0)
+(set evs 0)
+(set t 0)

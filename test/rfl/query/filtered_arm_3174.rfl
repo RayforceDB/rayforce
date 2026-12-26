@@ -1,0 +1,11 @@
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) q: a r: (+ (if (> (sum [1 2]) 0) (reverse v) 0) 1) s: (count a) from: t where: (> v 1)}))) 1000) -- (list [9 9 9] [9 9 9] [5 4 3] [1 1 1])
+((fn [zz] (value (select {a: (sum v) q: a r: (+ (if (> (sum [1 2]) 0) (reverse v) 0) 1) s: (count zz) from: t where: (> v 1)}))) 1000) -- (list [9 9 9] [9 9 9] [5 4 3] [1 1 1])
+((fn [zz] (value (select {a: (sum v) q: a r: (+ 0 (if (> (+ 1 1) 1) (distinct [7 7]) v)) s: (count zz) where: (> v 2) from: t}))) [7 8 9]) -- (list [7] [7] [7] [3])
+((fn [a] (value (select {a: (sum v) q: a r: (+ 0 (if (> (+ 1 1) 1) (distinct [7 7]) v)) s: (count a) where: (> v 2) from: t}))) [7 8 9]) -- (list [7] [7] [7] [3])
+;; The other arm reads the kept rows; a real row projection still conflicts with a shorter arm.
+((fn [a] (value (select {a: (sum v) q: a r: (+ 0 (if (< (+ 1 1) 1) (distinct [7 7]) v)) s: (count a) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [7 7] [3 4] [3 3])
+((fn [zz] (value (select {a: (sum v) q: v r: (+ 0 (if (> (+ 1 1) 1) (distinct [7 7]) v)) s: (count zz) where: (> v 2) from: t}))) [7 8 9]) !- length
+;; An earlier error wins even if the deferred guard would fail.
+((fn [a] (value (select {a: (sum v) q: a bad: (raise 8) r: (+ 0 (if (> missing3174 1) (distinct [7 7]) v)) s: (count a) where: (> v 2) from: t}))) [7 8 9]) !- domain
+(set t 0)

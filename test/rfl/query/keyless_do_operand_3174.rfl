@@ -1,0 +1,18 @@
+;; A unary do is transparent both on the strict path to the actual and
+;; in a total operand preceding it. A statement or a failure is not.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: (+ (do 0) ((fn [w] ((fn [u] (+ u u)) w)) (+ a 11))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [w] (+ w w)) (do (+ a 11))) p: (+ (sum a) a) where: (> v 2) from: t}))) 1000) -- (list [7] [7] [36] [1007])
+(try ((fn [a] (value (select {a: (sum v) r: (+ (do (raise 8) 0) ((fn [w] (+ w w)) (+ a "bad"))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) (fn [e] e)) -- 8
+(try ((fn [a] (value (select {a: (sum v) r: (+ (do (+ 1 "bad")) ((fn [w] (+ w w)) (+ a (raise 8)))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
+;; Lifting a column-dependent producer must keep the vector path.
+(set doProbe (parse "((fn [a] (at (select {a: (sum v) r: (+ (do 0) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1)))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval doProbe)) -- 4160
+(set doN (at (.mem.ts (eval doProbe)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval doProbe)) -- 4196352
+(< (at (.mem.ts (eval doProbe)) 'alloc-count) (+ doN 100)) -- true
+(set doProbe 0)
+(set doN 0)
+(set t 0)

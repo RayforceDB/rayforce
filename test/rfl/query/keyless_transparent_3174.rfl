@@ -1,0 +1,18 @@
+;; #3174: a scalar copy remains one value through do and a resolved if.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) q: (do a) x: (reverse a) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [10 10 10] [9 8 7] [3 3 3])
+((fn [a] (value (select {a: (sum v) x: (reverse a) q: (do a) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7] [10 10 10] [3 3 3])
+((fn [a] (value (select {a: (sum v) q: (do a) x: (take a 2) s: (count a) from: t}))) [7 8 9]) -- (list [10 10] [10 10] [7 8] [3 3])
+((fn [a] (value (select {a: (sum v) x: (take a 2) q: (do a) s: (count a) from: t}))) [7 8 9]) -- (list [10 10] [7 8] [10 10] [3 3])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) p: (do (+ q q)) x: (reverse a) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [11 11 11] [22 22 22] [9 8 7] [3 3 3])
+((fn [a] (value (select {a: (sum v) x: (reverse a) q: (+ a 1) p: (do (+ q q)) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7] [11 11 11] [22 22 22] [3 3 3])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) p: (if true q 0) x: (take a 2) s: (count a) from: t}))) [7 8 9]) -- (list [10 10] [11 11] [11 11] [7 8] [3 3])
+((fn [a] (value (select {a: (sum v) x: (take a 2) q: (+ a 1) p: (if true q 0) s: (count a) from: t}))) [7 8 9]) -- (list [10 10] [7 8] [11 11] [11 11] [3 3])
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: (do (set hits (+ hits 1)) (if (> 1 2) v a)) x: (reverse a) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [10 10 10] [9 8 7] [3 3 3])
+hits -- 1
+(set hits 0)
+;; A local q bound to a row must not inherit the earlier scalar q's shape.
+((fn [a] (value (select {a: (sum v) q: (+ a 1) p: (do (let q v) q) x: (take a 2) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 11 11 11] [1 2 3 4] (list [7 8] [7 8] [7 8] [7 8]) [3 3 3 3])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) x: (take a 2) p: (do (let q v) q) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 11 11 11] (list [7 8] [7 8] [7 8] [7 8]) [1 2 3 4] [3 3 3 3])
+(set t 0)

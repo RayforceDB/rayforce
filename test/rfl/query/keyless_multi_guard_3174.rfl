@@ -1,0 +1,72 @@
+;; An unrelated aggregate does not make later tests of a row output scalar.
+(set t (table [v] (list [1 2 3 4])))
+(set hits 0)
+(value (select {a: (sum v) q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) v 0) from: t})) -- (list [10 10 10 10] [1 2 0 0])
+hits -- 4
+;; A row read only in the default still makes the preceding tests per row.
+(set hits 0)
+(value (select {a: (sum v) q: (if false 0 (not true) 1 (do (set hits (+ hits 1)) (< hits 3)) 0 (+ v 1)) from: t})) -- (list [10 10 10 10] [0 0 4 5])
+hits -- 4
+;; Scalar aggregate arm: run its test once per row and never reach the next test.
+(set hits 0)
+(value (select {a: (sum v) q: (if false 0 false 1 (do (set hits (+ hits 1)) true) a (do (set hits 99) true) 2 0) from: t})) -- (list [10 10 10 10] [10 10 10 10])
+hits -- 4
+(set hits 0)
+;; Pure helper calls can prove both a false prefix and a true reached test.
+(set ident (fn [x] x))
+((fn [a flag] (value (select {a: (sum v) q: (if (ident false) 0 (ident flag) a 0) x: (take a 2) p: (+ q 1) s: (count a) from: t}))) [7 8 9] true) -- (list [10 10] [10 10] [7 8] [11 11] [3 3])
+((fn [a flag] (value (select {a: (sum v) q: (if (ident false) 0 (do (set hits (+ hits 1)) (ident flag)) a (do (set hits 99) true) 2 0) x: (take a 2) p: (+ q 1) s: (count a) from: t}))) [7 8 9] true) -- (list [10 10] [10 10] [7 8] [11 11] [3 3])
+hits -- 1
+(set hits 0)
+(value (select {a: (sum v) q: (if (ident false) 0 (do (set hits (+ hits 1)) (< hits 3)) v (do (set hits (+ hits 10)) false) 1 0) from: t})) -- (list [10 10 10 10] [1 2 0 0])
+hits -- 24
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: a x: (reverse (if false 0 (do (set hits (+ hits 1)) (ident flag)) a [1 2 3])) from: t}))) [7 8 9] false) !- length
+hits -- 1
+(set hits 0)
+(value (select {a: (sum v) q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) v 0) where: (> v 9) from: t}))
+hits -- 0
+;; Follow earlier row outputs, including aliases of aliases, but not reductions.
+(set hits 0)
+(value (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) c 0) from: t})) -- (list [10 10 10 10] [1 2 3 4] [1 2 0 0])
+hits -- 4
+(set hits 0)
+(try (select {a: (sum v) c: v d: (+ c 1) q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) d 0) where: (raise 44) from: t}) 99) -- 99
+hits -- 0
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: (if (and true false) 0 (do (set hits (+ hits 1)) (ident flag)) a (do (set hits 99) true) 2 0) x: (take a 2) p: (+ q 1) s: (count a) from: t}))) [7 8 9] true) -- (list [10 10] [10 10] [7 8] [11 11] [3 3])
+hits -- 1
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: a x: (reverse (if (and true false) 0 (do (set hits (+ hits 1)) (ident flag)) a [1 2 3])) from: t}))) [7 8 9] false) !- length
+hits -- 1
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: (if (if true false true) 0 (do (set hits (+ hits 1)) (ident flag)) a (do (set hits 99) true) 2 0) x: (take a 2) p: (+ q 1) s: (count a) from: t}))) [7 8 9] true) -- (list [10 10] [10 10] [7 8] [11 11] [3 3])
+hits -- 1
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: a x: (reverse (if (if true false true) 0 (do (set hits (+ hits 1)) (ident flag)) a [1 2 3])) from: t}))) [7 8 9] false) !- length
+hits -- 1
+;; Follow free row aliases through literal calls, including a nested call.
+(set hits 0)
+(value (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [] c)) 0) from: t})) -- (list [10 10 10 10] [1 2 3 4] [1 2 0 0])
+hits -- 4
+(set hits 0)
+(value (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [] ((fn [] (+ c 1))))) 0) from: t})) -- (list [10 10 10 10] [1 2 3 4] [2 3 0 0])
+hits -- 4
+(set hits 0)
+(value (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [] c)) 0) where: (> v 9) from: t}))
+hits -- 0
+(try (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [] c)) 0) where: (raise 44) from: t}) 99) -- 99
+hits -- 0
+;; A parameter or a preceding let hides the row alias.
+(set hits 0)
+(value (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [c] c) 7) 0) from: t})) -- (list [10 10 10 10] [1 2 3 4] [7 7 0 0])
+hits -- 4
+(set hits 0)
+(value (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [] (let c 8) c)) 0) from: t})) -- (list [10 10 10 10] [1 2 3 4] [8 8 0 0])
+hits -- 4
+;; The initializer still reads the outer row alias.
+(set hits 0)
+(value (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [] (let c (+ c 1)) c)) 0) from: t})) -- (list [10 10 10 10] [1 2 3 4] [2 3 0 0])
+hits -- 4
+(set ident 0)
+(set t 0)

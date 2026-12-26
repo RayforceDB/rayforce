@@ -1,0 +1,108 @@
+;; #3153: a local named like an earlier aggregate output, beside a row
+;; column and later outputs.  An aggregate that never reads the local is
+;; not changed by it, and outside the aggregates a later output reads the
+;; output, whichever aggregates sit beside it: each answer is the same
+;; select's with the local renamed zz.
+(set t (table [v] (list [1 2 3 4])))
+(set tg (table [v g] (list [1 2 3 4] [0 1 0 1])))
+(set tot (fn [x] (sum x)))
+((fn [a] (value (select {a: (sum v) q: a x: (first (eval (as 'SYMBOL "__ho 0"))) from: t}))) [7 8 9]) !- name
+;; an aggregate of no column that does not read the local, beside c: v, is
+;; one value: the local does not make it run over the rows
+((fn [a] (at (select {a: (sum v) c: v r: (sum (do (if true 5 0))) from: t}) 'r)) 1000) -- [5 5 5 5]
+((fn [zz] (at (select {a: (sum v) c: v r: (sum (do (if true 5 0))) from: t}) 'r)) 1000) -- [5 5 5 5]
+((fn [a] (at (select {a: (sum v) c: v r: (count (try "abc" 0)) from: t}) 'r)) 1000) -- [3 3 3 3]
+((fn [a] (at (select {a: (sum v) c: v r: (count (format "%" 12)) from: t}) 'r)) 1000) -- [2 2 2 2]
+((fn [a] (at (select {a: (sum v) c: v r: (first (do (if true [7 8 9] 0))) from: t}) 'r)) 1000) -- [7 7 7 7]
+((fn [a] (at (select {a: (sum v) c: v r: (first (at [7 8 9] 0)) from: t}) 'r)) 1000) -- [7 7 7 7]
+;; and one that reads it
+((fn [a] (at (select {a: (sum v) c: v r: (first (do (if true a 0))) from: t}) 'r)) [7 8 9]) -- [7 7 7 7]
+((fn [zz] (at (select {a: (sum v) c: v r: (first (do (if true zz 0))) from: t}) 'r)) [7 8 9]) -- [7 7 7 7]
+((fn [a] (at (select {a: (sum v) c: v r: (count (try a 0)) from: t}) 'r)) "abc") -- [3 3 3 3]
+((fn [a] (at (select {a: (sum v) c: v r: (count (format "%" a)) from: t}) 'r)) 12) -- [2 2 2 2]
+((fn [a] (at (select {a: (sum v) c: v r: (first (at a 0)) from: t}) 'r)) [7 8 9]) -- [7 7 7 7]
+;; the local's value is read as a local, never written in its place
+((fn [a] (at (select {a: (sum v) n: 7 r: (first (at a 0)) from: t}) 'r)) ["ab" "cd"]) -- ["a"]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (first (at zz 0)) from: t}) 'r)) ["ab" "cd"]) -- ["a"]
+((fn [a] (at (select {a: (sum v) r: (first (if true a 0)) from: t}) 'r)) "abc") -- ["abc"]
+((fn [zz] (at (select {a: (sum v) r: (first (if true zz 0)) from: t}) 'r)) "abc") -- ["abc"]
+((fn [a] (at (select {a: (sum v) r: (sum (at v a)) by: g from: tg}) 'r)) [0 0 0 0]) -- [2 2]
+((fn [zz] (at (select {a: (sum v) r: (sum (at v zz)) by: g from: tg}) 'r)) [0 0 0 0]) -- [2 2]
+;; outside the aggregates a later output reads the output beside a helper
+;; or a closure that reads the local: one row
+((fn [a] (value (select {a: (sum v) q: a r: (count (tot a)) from: t}))) [1 2 3]) -- (list [10] [10] [1])
+((fn [zz] (value (select {a: (sum v) q: a r: (count (tot zz)) from: t}))) [1 2 3]) -- (list [10] [10] [1])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) r: (count (tot a)) from: t}))) [1 2 3]) -- (list [10] [11] [1])
+((fn [a] (value (select {a: (sum v) q: (* 2 a) r: (count (tot a)) from: t}))) [1 2 3]) -- (list [10] [20] [1])
+((fn [a] (value (select {a: (sum v) q: (tot a) r: (count (tot a)) from: t}))) [1 2 3]) -- (list [10] [10] [1])
+((fn [a] (value (select {a: (sum v) q: (do a) r: (count (tot a)) from: t}))) [1 2 3]) -- (list [10] [10] [1])
+((fn [a] (value (select {a: (sum v) q: (if true a 0) r: (count (tot a)) from: t}))) [1 2 3]) -- (list [10] [10] [1])
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x 1)) a) r: (count (tot a)) from: t}))) [1 2 3]) -- ((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x 1)) a) r: (count (tot zz)) from: t}))) [1 2 3])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) r: (sum (tot a)) from: t}))) 1000) -- (list [10] [11] [1000])
+((fn [a] (value (select {a: (sum v) q: a r: (count ((fn [y] (sum y)) a)) from: t}))) [1 2 3]) -- (list [10] [10] [1])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) r: (count ((fn [y] (sum y)) a)) from: t}))) [1 2 3]) -- (list [10] [11] [1])
+((fn [a] (value (select {a: (sum v) q: a r: (count (do (let f (fn [] a)) (f))) from: t}))) [1 2 3]) -- (list [10] [10] [3])
+((fn [a] (value (select {a: (sum v) q: a n: 7 r: (count (do (if true (let a 5) 0) (let f (fn [] a)) (f))) from: t}))) [1 2 3]) -- (list [10] [10] [7] [1])
+((fn [a] (value (select {a: (sum v) q: a r: (first (tot a)) from: t}))) [1 2 3]) -- (list [10] [10] [6])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) r: (count (do (let f (fn [] a)) (f))) from: t}))) [1 2 3]) -- (list [10] [11] [3])
+((fn [zz] (value (select {a: (sum v) q: (+ a 1) r: (count (do (let f (fn [] zz)) (f))) from: t}))) [1 2 3]) -- (list [10] [11] [3])
+;; and beside a column, a where:, a sort and a take
+((fn [a] (value (select {a: (sum v) c: v q: a r: (count (tot a)) from: t}))) [1 2 3]) -- (list [10 10 10 10] [1 2 3 4] [10 10 10 10] [1 1 1 1])
+((fn [a] (value (select {a: (sum v) q: a r: (count (tot a)) from: t where: (> v 1)}))) [1 2 3]) -- (list [9] [9] [1])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) r: (count ((fn [y] (sum y)) a)) from: t where: (> v 1)}))) [1 2 3]) -- (list [9] [10] [1])
+((fn [a] (value (select {a: (sum v) q: a r: (count (tot a)) from: t asc: [a q]}))) [1 2 3]) -- (list [10] [10] [1])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) r: (count (tot a)) from: t desc: a}))) [1 2 3]) -- (list [10] [11] [1])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) r: (count (tot a)) from: t take: 1}))) [1 2 3]) -- (list [10] [11] [1])
+((fn [a] (key (select {a: (sum v) q: a r: (count (tot a)) from: t}))) [1 2 3]) -- ['a 'q 'r]
+((fn [a b] (value (select {a: (sum v) b: (max v) q: (+ a b) r: (count (tot a)) s: (count b) from: t desc: [a b]}))) [1 2 3] [5 6]) -- ((fn [zz yy] (value (select {a: (sum v) b: (max v) q: (+ a b) r: (count (tot zz)) s: (count yy) from: t desc: [a b]}))) [1 2 3] [5 6])
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: (+ a 1) r: (count [1 2 3]) from: t where: (do (set hits (+ hits 1)) (> v 1))}))) 1000) -- (list [9] [10] [3])
+hits -- 1
+(set hits 0)
+;; a let of the name inside the output reads its own value
+((fn [a] (value (select {a: (sum v) q: (do (let a 5) a) r: (count (tot a)) from: t}))) [1 2 3]) -- (list [10 10 10 10] [5 5 5 5] [1 1 1 1])
+;; a builtin that takes its argument whole reads the local, as beside n: 7
+((fn [a] (value (select {a: (sum v) q: (at a 0) r: (count (tot a)) from: t}))) [1 2 3]) -- (list [10] [1] [1])
+((fn [a] (value (select {a: (sum v) q: (at a 0) n: 7 from: t}))) [1 2 3]) -- (list [10] [1] [7])
+
+;; A separate value count lets the counted helper expand over the four rows.
+((fn [a] (value (select {a: (sum v) x: (at a 0) s: (count [1 2 3]) r: (count (tot a)) from: t}))) [7 8 9]) -- (list [10] [7] [3] [4])
+;; beside an aggregate of no column that reads no local the output is read
+;; as well
+((fn [a] (value (select {a: (sum v) q: a r: (count (tot [1 2 3])) from: t}))) [1 2 3]) -- (list [10] [10] [1])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) r: (count (tot [5 6])) from: t}))) [1 2 3]) -- (list [10] [11] [1])
+;; an earlier output named below more levels than the walk for one value
+;; goes, beside the count of a literal: one row, as renamed
+(set d32 (fold (fn [e i] (list '+ e 1)) (as 'SYMBOL "x0") (til 32)))
+(set hq (dict ['a 'x0 'x1 'x2 's 'from] (list (parse "(sum v)") (parse "(+ (+ 1 1) 1)") (list '+ (as 'SYMBOL "a") d32) (parse "(+ x0 a)") (parse "(count [1 2 3])") t)))
+((fn [a] (count (eval (list 'select hq)))) 1000) -- 1
+((fn [zz] (count (eval (list 'select hq)))) 1000) -- 1
+((fn [a] (at (eval (list 'select hq)) 'x2)) 1000) -- [13]
+;; An unrelated deep projection also takes the ordinary split, whether
+;; it contains an aggregate or just arithmetic.
+(set d33 (list '+ d32 1))
+(set hq (dict ['a 'x0 'x1 'x2 's 'from] (list (parse "(sum v)") (parse "(+ (+ 1 1) 1)") d33 (parse "(+ 1 x0)") (parse "(count [1 2 3])") t)))
+((fn [a] (value (eval (list 'select hq)))) 1000) -- ((fn [zz] (value (eval (list 'select hq)))) 1000)
+(set d65 (fold (fn [e i] (list '+ e 1)) d33 (til 32)))
+(set hq (dict ['a 'x0 'x1 'x2 's 'from] (list (parse "(sum v)") (parse "(+ (+ 1 1) 1)") (list '+ d65 (parse "(sum v)")) (parse "(+ 1 x0)") (parse "(count [1 2 3])") t)))
+((fn [a] (value (eval (list 'select hq)))) 1000) -- ((fn [zz] (value (eval (list 'select hq)))) 1000)
+(set d65 0)
+(set d33 0)
+(set d32 0)
+;; the output's name the query gives is none of the user's
+(set ho (as 'SYMBOL "__ho 0"))
+(set hq (dict (as 'SYMBOL ["a" "__ho 0" "q" "r" "from"]) (list (parse "(sum v)") 99 (parse "(+ a 1)") (parse "(count (tot a))") t)))
+((fn [a] (value (eval (list 'select hq)))) [7 8 9]) -- (list [10] [99] [11] [1])
+(set hq (dict ['a 'q 'r 'from] (list (parse "(sum v)") (list '+ 'a ho) (parse "(count (tot a))") t)))
+((fn [a] (eval (list 'select hq))) [7 8 9]) !- name
+(eval (list 'set ho 5))
+(set hz (dict ['a 'q 'r 'from] (list (parse "(sum v)") (list '+ 'a ho) (parse "(count (tot zz))") t)))
+((fn [a] (value (eval (list 'select hq)))) [7 8 9]) -- ((fn [zz] (value (eval (list 'select hz)))) [7 8 9])
+((fn [a] (at (eval (list 'select hq)) 'q)) [7 8 9]) -- [15 15 15 15]
+(eval (list 'set ho 0))
+(set hq 0)
+(set hz 0)
+(set ho 0)
+(set tot 0)
+(set tg 0)
+(set t 0)

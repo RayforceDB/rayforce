@@ -1,0 +1,102 @@
+;; #3174: a scalar copy does not fix a whole local projection at one row.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) q: a x: (if (> 1 2) (reverse a) (reverse [1 2 3])) from: t}))) [7 8 9]) !- length
+((fn [a] (value (select {a: (sum v) q: a x: (reverse (+ a 0)) s: (sum a) from: t}))) [7 8 9]) -- (list [10 10 10] [10 10 10] [9 8 7] [24 24 24])
+((fn [a] (value (select {a: (sum v) q: a x: (take a 2) s: (sum a) from: t}))) [7 8 9]) -- (list [10 10] [10 10] [7 8] [24 24])
+((fn [a] (value (select {a: (sum v) x: (if (> 1 2) (reverse a) (reverse [1 2 3])) q: a from: t}))) [7 8 9]) !- length
+((fn [a] (value (select {a: (sum v) x: (reverse (+ a 0)) q: a s: (sum a) from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7] [10 10 10] [24 24 24])
+((fn [a] (value (select {a: (sum v) x: (take a 2) q: a s: (sum a) from: t}))) [7 8 9]) -- (list [10 10] [7 8] [10 10] [24 24])
+;; No collision: the ordinary one-row split still applies (keyless_take_3174).
+((fn [zz] (value (select {a: (sum v) q: a x: (if (> 1 2) (reverse zz) (reverse [1 2 3])) from: t}))) [7 8 9]) !- length
+((fn [zz] (value (select {a: (sum v) q: a x: (reverse (+ zz 0)) s: (sum zz) from: t}))) [7 8 9]) !- length
+((fn [zz] (value (select {a: (sum v) q: a x: (take zz 2) s: (sum zz) from: t}))) [7 8 9]) -- (list [10] [10] (list [7 8]) [24])
+((fn [zz] (value (select {a: (sum v) x: (if (> 1 2) (reverse zz) (reverse [1 2 3])) q: a from: t}))) [7 8 9]) !- length
+((fn [zz] (value (select {a: (sum v) x: (reverse (+ zz 0)) q: a s: (sum zz) from: t}))) [7 8 9]) !- length
+((fn [zz] (value (select {a: (sum v) x: (take zz 2) q: a s: (sum zz) from: t}))) [7 8 9]) -- (list [10] (list [7 8]) [10] [24])
+;; Without a private alias the same dead arm must not bypass the split.
+((fn [a] (value (select {a: (sum v) x: (if (> 1 2) (reverse a) (reverse [1 2 3])) s: (sum 5) from: t}))) [7 8 9]) !- length
+((fn [zz] (value (select {a: (sum v) x: (if (> 1 2) (reverse zz) (reverse [1 2 3])) s: (sum 5) from: t}))) [7 8 9]) !- length
+;; A scalar conditional reads the aggregate cell even when the row projection is empty.
+(set t (table [v] (list (til 0))))
+((fn [a] (value (select {a: (sum v) q: (if true a 0) from: t}))) 1000) -- (list [0] [0])
+((fn [a] (value (select {a: (sum v) q: (if true a 0) c: (reverse v) from: t}))) 1000) -- (list (til 0) (til 0) (til 0))
+((fn [a] (value (select {a: (sum v) c: (reverse v) q: (if true a 0) from: t}))) 1000) -- (list (til 0) (til 0) (til 0))
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) q: (if true a 0) c: (reverse v) from: t where: false}))) 1000) -- (list (til 0) (til 0) (til 0))
+((fn [a] (value (select {a: (sum v) c: (reverse v) q: (if true a 0) from: t where: false}))) 1000) -- (list (til 0) (til 0) (til 0))
+((fn [a] (value (select {a: (sum v) q: (if true a 0) c: (reverse v) s: (count a) where: (> v 9) from: t}))) 1000) -- (list (til 0) (til 0) (til 0) (til 0))
+((fn [a] (value (select {a: (sum v) c: (reverse v) q: (if true a 0) s: (count a) where: (> v 9) from: t}))) 1000) -- (list (til 0) (til 0) (til 0) (til 0))
+((fn [a] (type (at (select {a: (sum v) q: a c: (reverse v) s: (count a) where: (> v 9) from: t}) 'q))) 1000) -- 'I64
+((fn [a] (type (at (select {a: (sum v) c: (reverse v) q: (+ a 1) where: (> v 9) from: t}) 'q))) 1000) -- 'I64
+((fn [a] (value (select {a: (sum v) q: (if true a 0) c: (reverse v) s: (count a) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [4 3 2 1] [1 1 1 1])
+((fn [a] (value (select {a: (sum v) q: (if true a 0) c: (reverse v) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [4 3 2 1])
+((fn [a] (value (select {a: (sum v) c: (reverse v) q: (if true a 0) from: t}))) 1000) -- (list [10 10 10 10] [4 3 2 1] [10 10 10 10])
+(set t 0)
+;; The same scalar alias feeds both a collection and a scalar copy.
+(set t (table [v] (list (til 0))))
+(set cols3174 ((fn [a] (value (select {a: (sum v) q: (if true a 0) p: (reverse q) c: v from: t}))) 1000))
+(map type cols3174) -- ['I64 'I64 'I64 'I64]
+(map count cols3174) -- [0 0 0 0]
+(set cols3174 ((fn [a] (value (select {c: (reverse v) a: (sum v) q: (if true a 0) p: (reverse q) r: (+ q 1) s: (count a) from: t}))) 1000))
+(map type cols3174) -- ['I64 'I64 'I64 'I64 'I64 'I64]
+(map count cols3174) -- [0 0 0 0 0 0]
+(set t (table [v] (list [1 2 3 4])))
+(set cols3174 ((fn [a] (value (select {a: (sum v) q: (if true a 0) p: (reverse q) c: v where: (> v 9) from: t}))) 1000))
+(map type cols3174) -- ['I64 'I64 'I64 'I64]
+(map count cols3174) -- [0 0 0 0]
+(set cols3174 ((fn [a] (value (select {c: (reverse v) a: (sum v) q: (if true a 0) r: (+ q 1) p: (reverse q) s: (count a) where: (> v 9) from: t}))) 1000))
+(map type cols3174) -- ['I64 'I64 'I64 'I64 'I64 'I64]
+(map count cols3174) -- [0 0 0 0 0 0]
+((fn [a] (value (select {a: (sum v) q: (if true a 0) r: (+ q 1) where: (> v 9) from: t}))) 1000) -- (list [0] [0] [1])
+(set cols3174 0)
+;; Wrapping an independent reduction must preserve both lexical binding and multiplicity.
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (sum 1) 0) from: t}))) 1000) -- (list [10] [10] [20] [1])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ (sum 1) 0) from: t}))) 1000) -- (list [10] [10] [20] [1] [1])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (sum 5) 0) from: t}))) 1000) -- (list [10] [10] [20] [5])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ (sum 5) 0) from: t}))) 1000) -- (list [10] [10] [20] [1] [5])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (sum 1) 0) from: t}))) [1000 2000]) -- (list [10] [10] [20] [1])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ (sum 1) 0) from: t}))) [1000 2000]) -- (list [10] [10] [20] [2] [1])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (sum 5) 0) from: t}))) [1000 2000]) -- (list [10] [10] [20] [5])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ (sum 5) 0) from: t}))) [1000 2000]) -- (list [10] [10] [20] [2] [5])
+;; The wrapper may read an earlier output without changing the reduction input.
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [10] [20] [11])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ q (sum 5)) from: t}))) 1000) -- (list [10] [10] [20] [15])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (+ (sum 1) r) a) from: t}))) 1000) -- (list [10] [10] [20] [31])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (sum a) a) from: t}))) 1000) -- (list [10] [10] [20] [1010])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (sum v) a) from: t}))) 1000) -- (list [10] [10] [20] [20])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [10] [20] [1] [11])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ q (sum 5)) from: t}))) 1000) -- (list [10] [10] [20] [1] [15])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ (+ (sum 1) r) a) from: t}))) 1000) -- (list [10] [10] [20] [1] [31])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ (sum a) a) from: t}))) 1000) -- (list [10] [10] [20] [1] [1010])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ (sum v) a) from: t}))) 1000) -- (list [10] [10] [20] [1] [20])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (sum 1) a) from: t}))) [1000 2000]) -- (list [10] [10] [20] [11])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ q (sum 5)) from: t}))) [1000 2000]) -- (list [10] [10] [20] [15])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (+ (sum 1) r) a) from: t}))) [1000 2000]) -- (list [10] [10] [20] [31])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (sum a) a) from: t}))) [1000 2000]) -- (list [10] [10] [20] [3010])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (sum v) a) from: t}))) [1000 2000]) -- (list [10] [10] [20] [20])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ (sum 1) a) from: t}))) [1000 2000]) -- (list [10] [10] [20] [2] [11])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ q (sum 5)) from: t}))) [1000 2000]) -- (list [10] [10] [20] [2] [15])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ (+ (sum 1) r) a) from: t}))) [1000 2000]) -- (list [10] [10] [20] [2] [31])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ (sum a) a) from: t}))) [1000 2000]) -- (list [10] [10] [20] [2] [3010])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ (sum v) a) from: t}))) [1000 2000]) -- (list [10] [10] [20] [2] [20])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (as 'F64 (+ a (sum 3))) from: t}))) 1000) -- (list [10] [10] [20] [13.0])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (count a) a) from: t}))) [1000 2000]) -- (list [10] [10] [20] [12])
+((fn [a red] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (red 1) a) from: t}))) 1000 sum) -- (list [10] [10] [20] [11])
+;; Reading a source column in the same projection still requires the source rows.
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ (sum v) (+ a (sum 2))) from: t}))) 1000) -- (list [10] [10] [20] [28])
+;; A reachable sibling reduction retains its scalar input under if and do.
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if true (sum 1) 0) from: t}))) 1000) -- (list [10] [10] [20] [1])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (if true (sum 1) 0) from: t}))) 1000) -- (list [10] [10] [20] [1] [1])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (do (sum 1)) from: t}))) 1000) -- (list [10] [10] [20] [1])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (do (sum 1)) from: t}))) 1000) -- (list [10] [10] [20] [1] [1])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if false (sum 4) (do (+ a (sum 2)))) from: t}))) 1000) -- (list [10] [10] [20] [12])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (if false (sum 4) (do (+ a (sum 2)))) from: t}))) 1000) -- (list [10] [10] [20] [1] [12])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (do 0 (if false 0 (sum 3))) from: t}))) 1000) -- (list [10] [10] [20] [3])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (do 0 (if false 0 (sum 3))) from: t}))) 1000) -- (list [10] [10] [20] [1] [3])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (+ a (if false 0 (sum 5))) from: t}))) 1000) -- (list [10] [10] [20] [15])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (+ a (if false 0 (sum 5))) from: t}))) 1000) -- (list [10] [10] [20] [1] [15])
+;; With a scalar helper the selected local reduces once, just as a literal does.
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if true (sum a) (sum 1)) from: t}))) 1000) -- (list [10] [10] [20] [1000])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if false 0 false 1 (sum 2)) from: t}))) [1000 2000]) -- (list [10] [10] [20] [2])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (do (+ missing 1) (sum 2)) from: t}))) 1000) !- name
+(set t 0)

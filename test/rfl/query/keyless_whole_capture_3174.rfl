@@ -1,0 +1,16 @@
+;; #3174: counting an effectful closure must not change a sibling's
+;; whole-vector read into a read of the earlier aggregate.
+(set t (table [v] (list [1 2 3 4])))
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x (at a 0))) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [8 9 10 11] [3 3 3 3])
+hits -- 1
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x (at (reverse a) 0))) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [10 11 12 13] [3 3 3 3])
+hits -- 2
+;; The next read in the very same body still uses the scalar output.
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ (+ x (at a 0)) a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [18 19 20 21] [3 3 3 3])
+hits -- 3
+;; An earlier error still prevents the counted effect.
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x (at a false))) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) from: t}))) [7 8 9]) !- type
+hits -- 3
+(set hits 0)
+(set t 0)

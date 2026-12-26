@@ -1,0 +1,17 @@
+;; An inline helper around a composed scalar test reaches the next guard
+;; once. Its selected arm must also drive the output height check.
+(set t (table [v] (list [1 2 3 4])))
+(set ident (fn [x] x))
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: (if ((fn [x] x) (and true false)) 0 (do (set hits (+ hits 1)) flag) a 0) x: (take a 2) p: (+ q 1) s: (count a) from: t}))) [7 8 9] true) -- (list [10 10] [10 10] [7 8] [11 11] [3 3])
+hits -- 1
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: a x: (reverse (if ((fn [x] x) (and true false)) 0 (do (set hits (+ hits 1)) (ident flag)) a [1 2 3])) from: t}))) [7 8 9] false) !- length
+hits -- 1
+(set hits 0)
+;; A row-dependent prefix must not move the later effect out of the row loop.
+(value (select {a: (sum v) q: (if ((fn [x] x) (> v 2)) 9 (do (set hits (+ hits 1)) true) 1 0) from: t})) -- (list [10 10 10 10] [1 1 9 9])
+hits -- 2
+(set hits 0)
+(set ident 0)
+(set t 0)
