@@ -6459,6 +6459,12 @@ static _Thread_local bool g_inline_lit_local;
 /* the keyless select's own fallback walks its outputs: a body with a prior
  * under an if, and no and or or, is written in place (#2236) */
 static _Thread_local bool g_inline_prior_if;
+/* Set while select_if_kept_rows writes an output's helpers in place: a
+ * running builtin (query_running_builtin), msum and its kin too, is then
+ * pure, as that pass reads its call over the kept rows, a column only
+ * under an aggregate (#3154).  Nowhere else does it widen the list. */
+static _Thread_local bool g_inline_kept_running;
+static bool query_running_builtin(const ray_t* fn);
 
 /* A builtin whose call can move from a helper body into the query
  * expression without changing what the program does: deterministic, no
@@ -6520,7 +6526,7 @@ static bool query_inline_pure_builtin(int64_t id) {
         return false;
     for (size_t i = 1; i < NPURE; i++)
         if (pure_ids[i] == own) return true;
-    return false;
+    return RAY_UNLIKELY(g_inline_kept_running) && query_running_builtin(fn);
 }
 
 /* ── pmap: functions proven safe to call on pool workers (#1248) ──
@@ -10242,7 +10248,7 @@ static ray_t* eval_where_mask(ray_t* where_expr, ray_t* tbl, const char* label) 
 static ray_op_t* compile_where_predicate(ray_graph_t* g, ray_t* tbl,
                                          ray_t* where_expr,
                                          const char* label,
-                                         ray_t** out_err) {
+                                         ray_t** out_err, ray_t** rebound_mask) {
     if (out_err) *out_err = NULL;
     ray_op_t* pred = compile_expr_dag(g, where_expr);
     if (pred) return pred;
@@ -10255,6 +10261,7 @@ static ray_op_t* compile_where_predicate(ray_graph_t* g, ray_t* tbl,
         return NULL;
     }
 
+    uint64_t gen = __atomic_load_n(&g_env_lambda_gen, __ATOMIC_ACQUIRE);
     ray_t* mask = eval_where_mask_c(where_expr, tbl, label, g->if_cell_left);
     if (!mask || RAY_IS_ERR(mask)) {
         if (out_err) *out_err = mask ? mask :
@@ -10263,6 +10270,9 @@ static ray_op_t* compile_where_predicate(ray_graph_t* g, ray_t* tbl,
     }
 
     pred = ray_const_vec(g, mask);
+    /* Borrowed from the constant node until graph teardown. */
+    if (rebound_mask && pred && gen != __atomic_load_n(&g_env_lambda_gen, __ATOMIC_ACQUIRE))
+        *rebound_mask = mask;
     ray_release(mask);
     if (!pred && out_err) *out_err = ray_error("oom", NULL);
     return pred;
@@ -15860,7 +15870,7 @@ static ray_t* filter_group_result(ray_t* result, ray_t* where_expr) {
     ray_op_t* root = ray_const_table(fg, result);
     ray_t* pred_err = NULL;
     ray_op_t* pred = compile_where_predicate(fg, result, where_expr,
-                                             "select having", &pred_err);
+                                             "select having", &pred_err, NULL);
     if (!pred) {
         ray_graph_free(fg);
         ray_release(result);
@@ -27359,6 +27369,7 @@ typedef struct {
     ray_t**  args;     /* the `if`'s arguments */
     uint64_t bad;      /* argument slots holding such an arm */
     int64_t  len;      /* the length of the arm a row took */
+    int64_t  rows;     /* height against which these arms were written */
     bool     is_else;
     bool     needed;   /* a row took one */
     int8_t   mix_a, mix_b;  /* arm types the planner cannot join, or 0 */
@@ -27699,7 +27710,7 @@ static int64_t rowif_collect_walk(ray_t* e, int64_t at, void* arg) {
             if (bad) {
                 int8_t ma, mb;
                 rowif_arm_mix(es, e->len, tbl, &ma, &mb);
-                out[(*n)++] = (rowif_bad_t){ es + 1, bad, 0, false, false, ma, mb, false, reads, false, NULL, NULL };
+                out[(*n)++] = (rowif_bad_t){ es + 1, bad, 0, nrows, false, false, ma, mb, false, reads, false, NULL, NULL };
             }
         }
     }
@@ -27766,7 +27777,7 @@ static ray_t* rowif_error(rowif_bad_t* b) {
         return ray_error("type", "if: branches mix %s and %s",
                          ray_type_name(b->mix_a), ray_type_name(b->mix_b));
     return ray_error("length", "if: condition has %lld rows, %s arm has %lld",
-                     (long long)g_rowif_rows, b->is_else ? "else" : "then",
+                     (long long)b->rows, b->is_else ? "else" : "then",
                      (long long)b->len);
 }
 
@@ -27836,7 +27847,7 @@ ray_t* ray_query_rowif_check(ray_t** args, int64_t slot) {
             return NULL;
         if (slot >= 0 && !b->needed) {
             b->needed = true;
-            b->len = rowif_bad_len(args[slot], g_rowif_tbl, g_rowif_rows, b->reads, 0);
+            b->len = rowif_bad_len(args[slot], g_rowif_tbl, b->rows, b->reads, 0);
             if (b->len < 0) b->len = 0;
             b->is_else = slot != 1;
             b->at = b->reads ? rowif_read_at(args[slot], g_rowif_tbl) : NULL;
@@ -27951,7 +27962,7 @@ static __attribute__((noinline, cold)) ray_t* per_row_clock_check(ray_t* expr, r
 
 /* The per-row pass.  The views of its cells that map and its kin made go
  * with it (ray_iter_views_drop, #2031). */
-static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, bool update) {
+static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, bool update, uint64_t source_bad) {
     if (RAY_UNLIKELY(nrows > 0 && tbl && tbl->type == RAY_TABLE && expr_calls_clock_fn(expr, 0))) {
         ray_t* e = per_row_clock_check(expr, tbl);
         if (e) return e;
@@ -27961,6 +27972,10 @@ static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, boo
     upd_gv_pass_t saved_pass = g_upd_gv_pass;
     g_upd_gv_pass = (upd_gv_pass_t){ .expr = update && nrows > 0 && tbl && tbl->type == RAY_TABLE &&
                                              !query_expr_effect_free(expr) ? expr : NULL };
+    /* Register the deferred outer if before the walk so only a taken
+     * arm raises. Nested conditions still use the kept height. */
+    if (source_bad)
+        found[nf++] = (rowif_bad_t){ .args = (ray_t**)ray_data(expr) + 1, .bad = source_bad, .rows = g_rowif_pre_rows };
     if (tbl && tbl->type == RAY_TABLE) rowif_collect(expr, tbl, nrows, update, found, &nf, 0);
     /* over no row nothing runs the `if`, so nothing reads the arm */
     if (nf == 0 || nrows == 0) {
@@ -28013,7 +28028,7 @@ static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, boo
 }
 
 static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
-    return eval_expr_per_row_pass(expr, tbl, nrows, false);
+    return eval_expr_per_row_pass(expr, tbl, nrows, false, 0);
 }
 
 static ray_t* eval_expr_per_row(ray_t* expr, ray_t* tbl, int64_t nrows) {
@@ -36192,7 +36207,11 @@ enum {
     SELECT_PROJ_VECS_FOLDED    = 32768, /* computed vectors as long as the table written in place (#2643) */
     SELECT_MEMBERS_ALIGNED     = 65536, /* by: memberships of two columns made row-aligned columns (#2704) */
     SELECT_IF_CONDS_WRITTEN    = 131072, /* helpers in the conditions of ifs with an effect written in place (#3166) */
+    SELECT_IF_KEPT_ROWS        = 524288, /* an if whose arms read no row runs over the kept rows (#3154) */
 };
+/* Bit 262144 (1 << 18) is held for SELECT_AGG_LOCALS (#3153): no other flag
+ * takes it, and the masks below leave it out until that flag is added. */
+#define SELECT_PLAN_BITS_RESERVED 262144
 /* Each flag is one bit of its own: as many disjoint flags as low bits they
  * fill.  A new flag is added to both sums. */
 _Static_assert((SELECT_ALIASES_RESOLVED + SELECT_COLUMN_FREE_PLANNED + SELECT_RUNNING_PLANNED
@@ -36200,15 +36219,17 @@ _Static_assert((SELECT_ALIASES_RESOLVED + SELECT_COLUMN_FREE_PLANNED + SELECT_RU
                 + SELECT_CAST_BOUNDS_FOLDED + SELECT_SCALAR_AGGS_SPLIT + SELECT_COUNT_ATOMS
                 + SELECT_IN_ATOMS + SELECT_AGG_ATOMS_FOLDED + SELECT_IN_BY + SELECT_IF_TWINS
                 + SELECT_NO_USER_FN + SELECT_ROW_VECS_COLS + SELECT_PROJ_VECS_FOLDED
-                + SELECT_MEMBERS_ALIGNED + SELECT_IF_CONDS_WRITTEN) ==
-               (1 << 18) - 1 &&
+                + SELECT_MEMBERS_ALIGNED + SELECT_IF_CONDS_WRITTEN
+                + SELECT_IF_KEPT_ROWS) ==
+               ((1 << 20) - 1 - SELECT_PLAN_BITS_RESERVED) &&
                (SELECT_ALIASES_RESOLVED | SELECT_COLUMN_FREE_PLANNED | SELECT_RUNNING_PLANNED
                 | SELECT_FREE_VECS_PLANNED | SELECT_NO_PRUNE | SELECT_HEADS_NAMED
                 | SELECT_CAST_BOUNDS_FOLDED | SELECT_SCALAR_AGGS_SPLIT | SELECT_COUNT_ATOMS
                 | SELECT_IN_ATOMS | SELECT_AGG_ATOMS_FOLDED | SELECT_IN_BY | SELECT_IF_TWINS
                 | SELECT_NO_USER_FN | SELECT_ROW_VECS_COLS | SELECT_PROJ_VECS_FOLDED
-                | SELECT_MEMBERS_ALIGNED | SELECT_IF_CONDS_WRITTEN) ==
-               (1 << 18) - 1,
+                | SELECT_MEMBERS_ALIGNED | SELECT_IF_CONDS_WRITTEN
+                | SELECT_IF_KEPT_ROWS) ==
+               ((1 << 20) - 1 - SELECT_PLAN_BITS_RESERVED),
                "select: two plan flags share a bit, or one is not a single bit");
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan);
 ray_t* ray_update(ray_t** args, int64_t n);
@@ -36892,6 +36913,30 @@ static uint16_t count_zone_op(count_cmp_op_t op) {
     default:           return 0;
     }
 }
+/* As for a fused predicate, count a mapped chunk from its extrema when
+ * possible. Workers may split a chunk; credit only the rows in this task.
+ * The fast path has already ruled out nulls on these integer columns. */
+static void count_compare_zone_task(void* vctx, uint32_t worker_id, int64_t start, int64_t end) {
+    count_compare_ctx_t* ctx = (count_compare_ctx_t*)vctx;
+    const ray_t* col = ctx->col;
+    const ray_index_t* ix = ray_index_payload(col->index);
+    const int64_t* mins = (const int64_t*)ray_data(ix->u.chunk_zone.mins);
+    const int64_t* maxs = (const int64_t*)ray_data(ix->u.chunk_zone.maxs);
+    uint8_t lg = ix->u.chunk_zone.chunk_log2;
+    uint16_t op = count_zone_op(ctx->op);
+    int64_t local = 0;
+    for (int64_t b = start; b < end; ) {
+        int64_t ch = b >> lg;
+        int64_t e = (ch + 1) << lg;
+        if (e > end) e = end;
+        int d = zone_cmp_core(mins[ch], maxs[ch], true, false, false, op, ctx->rhs);
+        if (d == 1) local += e - b;
+        else if (d < 0) local += count_compare_span(col->type, col->attrs, ray_data((ray_t*)col),
+                                                   b, e, ctx->rhs, ctx->op);
+        b = e;
+    }
+    ctx->counts[worker_id] += local;
+}
 /* Chunk ch of the bound source decided from its directory: 1 every row
  * compares true, 0 none, -1 undecided.  The source has no nulls (the fast
  * path declines nullable columns other than SYM, which is never decided
@@ -37141,6 +37186,14 @@ static int try_count_simple_compare(ray_t* tbl, ray_t* where_expr, int64_t* out_
     int64_t nrows = src.len;
     void (*task)(void*, uint32_t, int64_t, int64_t) = col ? count_compare_task : count_compare_enc_task;
     if (!col) ray_col_src_advise(&src, 0, nrows);
+    else if (cm.index_kind == RAY_IDX_CHUNK_ZONE && col->mmod == 1 && zone_dir_type(src.type)) {
+        const ray_index_t* ix = ray_index_payload(col->index);
+        uint8_t lg = ix->u.chunk_zone.chunk_log2;
+        if (ix->built_for_len == nrows && !ix->u.chunk_zone.is_f64 &&
+            ix->u.chunk_zone.mins && ix->u.chunk_zone.maxs && lg < 63 &&
+            nrows > 0 && ((nrows - 1) >> lg) < ix->u.chunk_zone.n_chunks)
+            task = count_compare_zone_task;
+    }
     bool par = pool && nrows >= RAY_PARALLEL_THRESHOLD;
     if (par) ray_pool_dispatch(pool, task, &ctx, nrows);
     else task(&ctx, 0, 0, nrows);
@@ -42919,6 +42972,8 @@ typedef struct select_scan {
     struct select_scan* up;    /* the select running around it, or NULL */
     ray_t*          gate_hdr;  /* scratch block behind scan.gate */
     ray_t*          from_tbl;  /* the table `from:` gave this select (owned), or NULL */
+    ray_t*          probe_alias; /* borrowed: rewrite with the same output keys */
+    ray_t*          probe_query; /* owned: resolved arms for the no-rows probe */
     bool            filled;
 } select_scan_t;
 static RAY_TLS select_scan_t* t_select_scan;
@@ -49711,12 +49766,16 @@ static ray_t* ray_select_lowered_in(ray_t** args, int64_t n, unsigned plan) {
          * an answer over no rows has none, or one of aggregates */
         if (r && !RAY_IS_ERR(r) && query) {
             int64_t rows = r->type == RAY_TABLE ? ray_table_nrows(r) : -1;
-            if (rows <= 1) r = select_norows_after(query, ss.from_tbl, r, rows);
+            if (rows <= 1) {
+                ray_t* probe = ss.probe_query && query == args[0] ? ss.probe_query : query;
+                r = select_norows_after(probe, ss.from_tbl, r, rows);
+            }
         }
         if (r && !RAY_IS_ERR(r) && r->type == RAY_TABLE)
             ray_table_carry_order_notes(r, ss.from_tbl);
         ray_release(ss.from_tbl);
     }
+    if (ss.probe_query) ray_release(ss.probe_query);
     if (folded) ray_release(folded);
     if (merged) ray_release(merged);
     return r;
@@ -57954,6 +58013,20 @@ static bool where_names_missing_col(ray_t* where, ray_t* tbl) {
     return missing;
 }
 
+/* A where mask, an inlined helper or the outer query after scalar aggregate
+ * binding (#2088) keeps the original output keys. Carry probe identity only
+ * through these rewrites, never the inner select computing the aggregates. */
+static ray_t* select_probe_alias(ray_t* dict, ray_t* engine, unsigned plan) {
+    select_scan_t* ss = t_select_scan;
+    if (!ss || !ss->args || (dict != ss->args[0] && dict != ss->probe_alias))
+        return ray_select_impl(&engine, 1, plan);
+    ray_t* prev = ss->probe_alias;
+    ss->probe_alias = engine;
+    ray_t* r = ray_select_impl(&engine, 1, plan);
+    ss->probe_alias = prev;
+    return r;
+}
+
 /* A keyless select the split above does not take, whose outputs read the
  * rows beside an aggregate of an argument that reads no column, (+ (sum c)
  * n), or put one inside an if, (if (> n 1) (sum c) 0): each such aggregate
@@ -58239,7 +58312,7 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
         g_bound_aggs = b->hn;
         g_n_bound_aggs = b->n;
         if (ok) result = outer && !RAY_IS_ERR(outer)
-               ? ray_select_impl(&outer, 1, plan | SELECT_SCALAR_AGGS_SPLIT) : outer;
+               ? select_probe_alias(dict, outer, plan | SELECT_SCALAR_AGGS_SPLIT) : outer;
         g_bound_aggs = pb;
         g_n_bound_aggs = pn;
         if (outer && !RAY_IS_ERR(outer)) ray_release(outer);
@@ -60234,7 +60307,151 @@ static ray_t* fallback_row_vec_text(ray_t* v, ray_t* tbl) {
     return x;
 }
 
-static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* dict, ray_t* tbl) {
+static bool if_kept_helper_if(ray_t* x, ray_t* tbl);
+static bool if_kept_whole_if(ray_t* x, ray_t* tbl);
+/* An earlier output can turn a reducing test into a row test. Only now
+ * bind its source-length arms as columns, using the filter's selection
+ * rather than running either the predicate or an earlier output again. */
+static __attribute__((noinline, cold)) ray_t* if_kept_row_output(ray_t* e, ray_t* tbl, int64_t nrows) {
+    if (!wv_query_if1(e, tbl) || g_rowif_pre_rows < 2 || !nrows) return NULL;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (!expr_refs_row_column(es[1], tbl)) return NULL;
+    uint64_t source_bad = 0;
+    bool aligned[4] = { false };
+    ray_t* x = NULL;
+    for (int64_t j = 2; j < e->len; j++) {
+        ray_t* arm = es[j];
+        ray_t* v = rowif_written_vec(arm, tbl);
+        /* Inlining a helper writes a free vector as (quote vec). As in
+         * row_global_value, only a simple vector supplies rows: a quoted
+         * name or list is data, not another expression to resolve. */
+        if (!v && arm && arm->type == RAY_LIST && !(arm->attrs & ATTR_QUOTED) && arm->len == 2) {
+            ray_t** q = (ray_t**)ray_data(arm);
+            if ((value_fn_head(q[0]) || walk_head_form(q[0]) == (const void*)ray_quote_fn) &&
+                q[1] && q[1]->type > 0 && ray_is_vec(q[1]))
+                v = q[1];
+        }
+        if (!v) continue;
+        /* Classify before gathering: a vector already as long as the
+         * kept rows is not a column of the original table. */
+        aligned[j] = v->len == g_rowif_pre_rows;
+        if (!aligned[j] && v->len != 1) source_bad |= (uint64_t)1 << (j - 1);
+        if (!x) {
+            x = ray_alloc_copy(e);
+            if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+        }
+        x = ray_list_set(x, j, v);
+    }
+    if (!x) return NULL;
+    /* This projection bypasses the fallback row if type check. */
+    ray_t* err = rowif_mix_err(x, tbl, true, 0);
+    if (!err) err = helper_if_cut_arms(x, tbl, false);
+    if (err) { ray_release(x); return err; }
+    ray_t* base = tbl;
+    ray_retain(base);
+    int64_t k = 0;
+    for (int64_t j = 2; j < e->len; j++) {
+        ray_t* v = ((ray_t**)ray_data(x))[j];
+        if (!aligned[j]) {
+            if (!ray_is_vec(v) || v->len != 1) continue;
+            int allocated = 0;
+            ray_t* cell = collection_elem(v, 0, &allocated);
+            if (!cell || RAY_IS_ERR(cell)) { err = cell ? cell : ray_error("oom", NULL); break; }
+            if (!allocated) ray_retain(cell);
+            ray_t* lit = query_value_literal(cell, tbl, NULL);
+            if (!lit || RAY_IS_ERR(lit)) { err = lit ? lit : ray_error("oom", NULL); break; }
+            x = ray_list_set(x, j, lit);
+            ray_release(lit);
+            continue;
+        }
+        if (v->len != nrows) { ray_release(base); ray_release(x); return NULL; }
+        int64_t id;
+        do { id = query_hidden_id(QH_IFCOL, k++); } while (tbl_has_col(base, id));
+        base = ray_table_add_col(base, id, v);
+        if (!base || RAY_IS_ERR(base)) { ray_release(x); return base ? base : ray_error("oom", NULL); }
+        ray_t* name = ray_sym(id);
+        if (!name || RAY_IS_ERR(name)) { err = name ? name : ray_error("oom", NULL); break; }
+        x = ray_list_set(x, j, name);
+        ray_release(name);
+    }
+    ray_t* out = err ? err : eval_expr_per_row_pass(x, base, nrows, false, source_bad);
+    ray_release(base);
+    ray_release(x);
+    return out;
+}
+/* An earlier effect can replace a scalar parameter of an aggregate
+ * comparison with a row vector. Use the original length to find these
+ * operands (also quoted by inlining), but reduce over the kept rows. */
+static __attribute__((noinline, cold)) ray_t* if_kept_late_output(ray_t* e, ray_t* tbl, ray_t* src, int64_t nrows) {
+    if (!nrows || !wv_query_if1(e, tbl) || g_rowif_pre_rows < 2) return NULL;
+    ray_t* test = ((ray_t**)ray_data(e))[1]; /* not-a-table */
+    if (expr_refs_row_column(test, tbl)) return if_kept_row_output(e, tbl, nrows);
+    if (!src || src->type != RAY_TABLE || ray_table_nrows(src) != g_rowif_pre_rows) return NULL;
+    ray_t* vecs[16];
+    int n = row_globals_of(test, src, vecs, 16, false);
+    if (!n) return NULL;
+    ray_t* sel = rowif_selection(nrows);
+    if (!sel && nrows != g_rowif_pre_rows) return NULL;
+    int64_t names[16], k = 0;
+    ray_t* base = tbl;
+    ray_retain(base);
+    for (int i = 0; i < n; i++) {
+        do { names[i] = query_hidden_id(QH_IFCOL, k++); } while (tbl_has_col(base, names[i]));
+        ray_t* col = vecs[i];
+        if (sel) {
+            ray_col_src_t reader;
+            ray_t* err = ray_col_src_bind(col, &reader);
+            if (!err) {
+                err = ray_col_gather_sel(&reader, sel, &col);
+                ray_col_src_release(&reader);
+            }
+            if (err) { ray_release(base); return err; }
+        }
+        base = ray_table_add_col(base, names[i], col);
+        if (sel) ray_release(col);
+        if (!base || RAY_IS_ERR(base)) return base ? base : ray_error("oom", NULL);
+    }
+    ray_t* t = row_globals_subst(test, src, vecs, names, n);
+    if (t && !RAY_IS_ERR(t) && select_fallback_has_agg(t)) {
+        ray_t* reduced = select_fallback_prereduce_over(t, tbl);
+        ray_release(t);
+        t = reduced;
+    }
+    if (!t || RAY_IS_ERR(t)) { ray_release(base); return t ? t : ray_error("oom", NULL); }
+    ray_t* x = ray_alloc_copy(e);
+    if (!x || RAY_IS_ERR(x)) { ray_release(t); ray_release(base); return x ? x : ray_error("oom", NULL); }
+    x = ray_list_set(x, 1, t);
+    ray_release(t);
+    ray_t* out = if_kept_row_output(x, base, nrows);
+    if (!out) out = eval_expr_per_row_pass(x, base, nrows, false, 0);
+    ray_release(x);
+    ray_release(base);
+    return out;
+}
+
+
+/* On an already filtered table a whole if arm can look like a column
+ * just because its current value has the table's length. An earlier
+ * output may replace it. Leave the name for evaluation in output order,
+ * both when collecting private columns and when substituting them. */
+static bool fallback_late_arm(ray_t* v, ray_t* tbl, ray_t* dict, int64_t i, int64_t* first_effect) {
+    if (!i || !if_kept_whole_if(v, tbl)) return false;
+    /* Both walks use the same output order. Scan at most once. */
+    if (*first_effect < 0) {
+        *first_effect = ray_dict_len(dict);
+        if (dict_get(dict, "where")) return false;
+        ray_t* keys = ray_dict_keys(dict);
+        ray_t** vs = (ray_t**)ray_data(ray_dict_vals(dict));
+        const int64_t* rid = select_clause_ids();
+        for (int64_t j = 0; j < *first_effect; j++) {
+            if (select_clause_key(rid, sym_cell_runtime_id(keys, j))) continue;
+            if (!query_expr_effect_free_over(vs[j], tbl)) { *first_effect = j; break; }
+        }
+    }
+    return *first_effect < i;
+}
+
+static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* dict, ray_t* tbl, unsigned plan) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || !tbl ||
@@ -60243,19 +60460,28 @@ static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* di
     int64_t nd = ray_dict_len(dict);
     ray_t* vecs[16];
     int nv = 0;
+    int64_t first_effect = -1;
     int64_t saved_reader = g_dotted_reader;
     for (int64_t i = 0; i < nd; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
         ray_t* v0 = ((ray_t**)ray_data(vals))[i];
+        /* Even a vector as long as tbl is a whole arm here. */
+        if ((plan & SELECT_IF_KEPT_ROWS) && if_kept_helper_if(v0, tbl)) continue;
         if (!v0 || v0->type != RAY_LIST || (v0->attrs & ATTR_QUOTED)) continue;
         g_dotted_reader = kid;   /* its dotted names against the outputs before it (#2798) */
         ray_t* v = fallback_row_vec_text(v0, tbl);
-        if (!fallback_reads_row_vec(v, tbl, 0)) { ray_release(v); g_dotted_reader = saved_reader; continue; }
+        /* Under a deferred mask even an inlineable test can be replaced
+         * by a preceding output. Bind its arms at the output, not here. */
+        if (((plan & SELECT_IF_KEPT_ROWS) && v != v0 && if_kept_whole_if(v, tbl)) ||
+            !fallback_reads_row_vec(v, tbl, 0)) {
+            ray_release(v); g_dotted_reader = saved_reader; continue;
+        }
         ray_t* rg[16];
         g_row_globals_static = true;
         int n = row_globals_of(v, tbl, rg, 16, true);
         g_row_globals_static = false;
+        if (n && fallback_late_arm(v, tbl, dict, i, &first_effect)) n = 0;
         g_dotted_reader = saved_reader;
         ray_release(v);   /* the vectors it holds are the globals' or the dict's */
         /* at 16 more may have been left out: the select keeps its route */
@@ -60291,16 +60517,23 @@ static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* di
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
         ray_t* v0 = ((ray_t**)ray_data(vals))[i];
+        if ((plan & SELECT_IF_KEPT_ROWS) && if_kept_helper_if(v0, tbl)) continue;
         if (!v0 || v0->type != RAY_LIST || (v0->attrs & ATTR_QUOTED)) continue;
         g_dotted_reader = kid;
         ray_t* v = fallback_row_vec_text(v0, tbl);
         /* each output reads as columns only the vectors it reads as rows */
-        if (!fallback_reads_row_vec(v, tbl, 0)) { ray_release(v); g_dotted_reader = saved_reader; continue; }
+        /* Under a deferred mask even an inlineable test can be replaced
+         * by a preceding output. Bind its arms at the output, not here. */
+        if (((plan & SELECT_IF_KEPT_ROWS) && v != v0 && if_kept_whole_if(v, tbl)) ||
+            !fallback_reads_row_vec(v, tbl, 0)) {
+            ray_release(v); g_dotted_reader = saved_reader; continue;
+        }
         ray_t* rg[16];
         int64_t nm[16] = { 0 };   /* each is set: the first walk found every vector */
         g_row_globals_static = true;
         int n = row_globals_of(v, tbl, rg, 16, true);
         g_row_globals_static = false;
+        if (n && fallback_late_arm(v, tbl, dict, i, &first_effect)) n = 0;
         if (n == 0) { ray_release(v); g_dotted_reader = saved_reader; continue; }
         for (int j = 0; j < n; j++)
             for (int q = 0; q < nv; q++) if (vecs[q] == rg[j]) nm[j] = names[q];
@@ -64169,6 +64402,951 @@ static ray_t* select_if_twins(ray_t* dict, ray_t* tbl, unsigned plan) {
         if (vs[i] && vs[i]->type == RAY_LIST && vs[i]->len > 0 && !(vs[i]->attrs & ATTR_QUOTED) && if_twin_candidate(vs[i], &fr, 0))
             return select_if_twins_run(dict, tbl, plan);
     return NULL;
+}
+
+/* Is `x` an if: a conditional special form with a test and an arm? */
+static bool if_kept_is_if(ray_t* x) {
+    return x && x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len >= 3 &&
+           ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(x))[0]));
+}
+
+/* Is the vector `v`, read where if_kept_reads_no_row meets it, the same
+ * whatever rows a where: keeps?  When `vec_ok`: an arm's value, or the set
+ * or range of in, not-in or within, read whole in an aggregate too; else
+ * in an aggregate when its length is not the table's, as the where: never
+ * filters it (#2360): one as long as the table is read as a column the
+ * where: filters. */
+/* Set while select_if_kept_rows asks whether a helper's if, inlined, is
+ * such an if once the free-vector pass (select_plan_free_vectors) has made
+ * each vector as long as the table that an aggregate reads a column, as it
+ * does for the if written in the query: g_if_kept_fv_seen then tells that
+ * one was met (#3154). */
+static _Thread_local bool g_if_kept_fv;
+static _Thread_local bool g_if_kept_fv_seen;
+static bool if_kept_vec(ray_t* v, ray_t* tbl, bool in_agg, bool vec_ok) {
+    if (vec_ok || (in_agg && ray_len(v) != ray_table_nrows(tbl))) return true;
+    if (!g_if_kept_fv || !in_agg) return false;
+    g_if_kept_fv_seen = true;
+    return true;
+}
+
+/* Does `e` give the same value whatever rows of `tbl` a where: keeps, save
+ * through the aggregates it reads, which see the kept rows: a column only
+ * under an aggregate (or anywhere, when `row_ok`), atoms and names holding
+ * atoms, a value a helper's inlining writes in, (quote 4), and calls of
+ * builtins that run no code of their own and no running call.  A vector,
+ * written, quoted or held by a name, is one as if_kept_vec says.  An if is
+ * one only beside rows (`row_ok`): elsewhere if_kept_if_ok reads it. */
+static bool if_kept_arm_one(ray_t* e, int depth);
+static bool if_kept_reads_no_row(ray_t* e, ray_t* tbl, bool in_agg, bool vec_ok, bool row_ok, int depth,
+                                 bool* rebind) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        bool col = !ray_env_has_lexical_local(e->i64) && tbl_has_col(tbl, e->i64);
+        if (e->attrs & ATTR_QUOTED) return !tbl_has_col(tbl, e->i64) || row_ok || in_agg;
+        if (col) return row_ok || in_agg;
+        if (ray_sym_is_dotted(e->i64)) return false;
+        ray_t* v = query_bound_value(e->i64);
+        if (!v || v->type >= RAY_LAMBDA) return false;
+        if (v->type < 0) return true;
+        if (!ray_is_vec(v)) return false;
+        /* A free vector makes this test row-wise now, but where: may
+         * replace it with an atom. Leave aggregate inputs to #2088. */
+        if (rebind && !in_agg && !vec_ok) *rebind = true;
+        return if_kept_vec(v, tbl, in_agg, vec_ok);
+    }
+    if (e->type < 0) return true;
+    if (e->type != RAY_LIST) return ray_is_vec(e) && if_kept_vec(e, tbl, in_agg, vec_ok);
+    if (e->attrs & ATTR_QUOTED) return if_kept_vec(e, tbl, in_agg, vec_ok);   /* a list written in place */
+    if (e->len == 0) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    ray_t* h = el[0];
+    /* a head is the function, a column of its name aside, as the select
+     * runs it: (count i) over a table with a count column counts */
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64)) return false;
+    const void* form = walk_head_form(h);
+    if (form == (const void*)ray_quote_fn) {   /* the value of a name a helper reads (#3154) */
+        ray_t* v = e->len == 2 ? el[1] : NULL;
+        if (!v) return false;
+        if (v->type < 0) return !(v->type <= -RAY_LAMBDA && v->type >= -RAY_VARY);
+        return ray_is_vec(v) && if_kept_vec(v, tbl, in_agg, vec_ok);
+    }
+    /* an if within an arm's expression keeps the rows before the where:;
+     * one in a test or an aggregate reads the kept rows */
+    if (!row_ok && !in_agg && vec_ok && if_kept_is_if(e)) return false;
+    ray_t* f = ray_env_get_head(h->i64);
+    if (!f || f->type < RAY_UNARY || f->type > RAY_VARY || builtin_runs_code(f)) return false;
+    /* a running call runs over its argument whole: in an arm, of a vector
+     * that is no column, a column only under an aggregate within it, which
+     * the recursion tells; one in an aggregate or beside rows reads no
+     * column, as it runs over every row of it, not the kept ones */
+    if (query_running_builtin(f) && (in_agg || row_ok) && !expr_reads_no_column(e, tbl)) return false;
+    if (form && !ray_is_cond_fn(form) && form != (const void*)ray_and_vary_fn && form != (const void*)ray_or_vary_fn)
+        return false;
+    bool enter = is_agg_expr(e);
+    bool agg = in_agg || enter;
+    /* beside rows and outside an aggregate, a call is an aggregate, an if,
+     * and, or, an elementwise builtin, or another call of a column whose
+     * other arguments are each one value, (as 'STR k): one of no column,
+     * (til 3), may give a vector that the where: filters as a column at
+     * the table's length and spreads at another, which the kept rows would
+     * not (#3154) */
+    if (row_ok && !in_agg && !enter && !form && !(f->attrs & RAY_FN_ATOMIC)) {
+        if (expr_reads_no_column(e, tbl)) return false;
+        for (int64_t i = 1; i < e->len; i++)
+            if (expr_reads_no_column(el[i], tbl) && !if_kept_arm_one(el[i], 0)) return false;
+    }
+    /* the set of in or not-in and the range of within are read whole; an
+     * aggregate's argument is not an arm's value */
+    const void* p = f->type == RAY_BINARY ? (const void*)(uintptr_t)f->i64 : NULL;
+    bool set = p == (const void*)ray_in_eval_fn || p == (const void*)ray_not_in_fn || p == (const void*)ray_within_fn;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!if_kept_reads_no_row(el[i], tbl, agg, (vec_ok && !enter) || (set && i >= 2), row_ok, depth + 1, rebind))
+            return false;
+    return true;
+}
+
+/* Is the arm or test `e`, which reads no row, one value: an atom, a name
+ * holding one or a quoted one, an aggregate, an elementwise or row-wise
+ * builtin (not, nil?), an if, and or or of such, or in, not-in or within
+ * of such, its set or range read whole? */
+static bool if_kept_arm_one_impl(ray_t* e, int depth, bool* named) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return true;
+        if (named) *named = true;
+        ray_t* v = query_bound_value(e->i64);
+        return v && v->type < 0;
+    }
+    if (e->type < 0) return true;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    const void* form = walk_head_form(el[0]);
+    if (form == (const void*)ray_quote_fn) return e->len == 2 && el[1] && el[1]->type < 0;
+    if (is_agg_expr(e)) return true;
+    /* an if, and or or of such values is one too */
+    if (form && (ray_is_cond_fn(form) || form == (const void*)ray_and_vary_fn || form == (const void*)ray_or_vary_fn)) {
+        for (int64_t i = 1; i < e->len; i++)
+            if (!if_kept_arm_one_impl(el[i], depth + 1, named)) return false;
+        return true;
+    }
+    ray_t* f = el[0] && el[0]->type == -RAY_SYM ? ray_env_get_head(el[0]->i64) : NULL;
+    if (!f || f->type < RAY_UNARY || f->type > RAY_VARY) return false;
+    const void* p = f->type == RAY_BINARY ? (const void*)(uintptr_t)f->i64 : NULL;
+    if (p == (const void*)ray_in_eval_fn || p == (const void*)ray_not_in_fn || p == (const void*)ray_within_fn)
+        return e->len == 3 && if_kept_arm_one_impl(el[1], depth + 1, named);
+    if (!(f->attrs & RAY_FN_ATOMIC) && !ray_fn_query_rowwise(f)) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!if_kept_arm_one_impl(el[i], depth + 1, named)) return false;
+    return true;
+}
+
+static bool if_kept_arm_one(ray_t* e, int depth) {
+    return if_kept_arm_one_impl(e, depth, NULL);
+}
+
+/* Is `x` an if whose tests are each one value over the kept rows and whose
+ * arms read no row, an arm that is an if itself being such an if?  *many:
+ * an arm may be more than one value (if_kept_arm_one). */
+static bool if_kept_if_ok(ray_t* x, ray_t* tbl, bool* many, bool* named, bool* rebind, int depth) {
+    if (!if_kept_is_if(x) || depth > 8) return false;
+    ray_t** el = (ray_t**)ray_data(x);
+    for (int64_t i = 1; i < x->len; i++) {
+        if ((i % 2) == 1 && i + 1 < x->len) {   /* a test */
+            /* one value by its text, (== (sum i) 4): a test such as
+             * (> (til 3) 0) gives a value per element, which the select
+             * aligns with the rows before the where: (#3154) */
+            if (!if_kept_reads_no_row(el[i], tbl, false, false, false, 0, rebind) || !if_kept_arm_one(el[i], 0)) return false;
+            continue;
+        }
+        if (if_kept_is_if(el[i])) {
+            if (!if_kept_if_ok(el[i], tbl, many, named, rebind, depth + 1)) return false;
+            continue;
+        }
+        if (!if_kept_reads_no_row(el[i], tbl, false, true, false, 0, NULL)) return false;
+        *many |= !if_kept_arm_one_impl(el[i], 0, named);
+    }
+    return true;
+}
+
+/* Is `x` such an if (if_kept_if_ok) with an arm that may be more than one
+ * value? */
+static bool if_kept_whole_if(ray_t* x, ray_t* tbl) {
+    bool many = false;
+    return if_kept_if_ok(x, tbl, &many, NULL, NULL, 0) && many;
+}
+
+/* Is `x` an if with one test, a call of a helper the select runs once as
+ * one aggregate comparison though it binds a local or has an effect
+ * (if_helper_reduces, #3180), and arms that read no row, call no helper
+ * and have no effect, one of them perhaps more than one value?  Its test
+ * runs at its output position, over the kept rows (#3154). */
+static bool if_kept_helper_if(ray_t* x, ray_t* tbl) {
+    if (!if_kept_is_if(x) || x->len > 4 || !if_helper_reduces(x, tbl)) return false;
+    ray_t** el = (ray_t**)ray_data(x);
+    bool many = false;
+    for (int64_t i = 2; i < x->len; i++) {
+        if (if_kept_is_if(el[i]) || query_expr_has_helper(el[i]) || !query_expr_effect_free(el[i]) ||
+            !if_kept_reads_no_row(el[i], tbl, false, true, false, 0, NULL))
+            return false;
+        many |= !if_kept_arm_one(el[i], 0);
+    }
+    return many;
+}
+
+/* The synthetic row used by #2052 must not choose a different arm or run
+ * the test again. Keep the original where: and every sibling for its own
+ * error check, including on empty from:. */
+static ray_t* if_kept_probe_arm(ray_t* dict, int64_t kid, ray_t* arm) {
+    select_scan_t* ss = t_select_scan;
+    if (!ss || !ss->args) return NULL;
+    if (dict == ss->probe_alias) dict = ss->args[0];
+    if (ss->args[0] != dict) return NULL;
+    if (!ss->probe_query) { ray_retain(dict); ss->probe_query = dict; }
+    ray_t* d = if_twin_put(ss->probe_query, kid, arm);
+    ss->probe_query = RAY_IS_ERR(d) ? NULL : d;
+    return RAY_IS_ERR(d) ? d : NULL;
+}
+
+/* A helper can have effects, and later tests can read their results.
+ * Choose at the output position, recording just the arm the probe needs.
+ * A helper falling through leaves the row pass's empty LIST; a plain
+ * aggregate test gives the ordinary implicit zero (#3233). */
+static ray_t* if_kept_empty_output(ray_t* expr, ray_t* tbl, int64_t kid, bool helper) {
+    ray_t* arm = expr;
+    do {
+        ray_t** el = (ray_t**)ray_data(arm);
+        int64_t j = 1;
+        for (; j + 1 < arm->len; j += 2) {
+            ray_t* test = eval_expr_whole_column_impl(el[j], tbl);
+            if (!test || RAY_IS_ERR(test)) return test ? test : ray_error("oom", NULL);
+            bool yes = is_truthy(test);
+            ray_release(test);
+            if (yes) { j++; break; }
+        }
+        arm = j < arm->len ? el[j] : NULL;
+    } while (if_kept_is_if(arm));
+    bool fallthrough = !arm;
+    if (fallthrough) arm = ray_i64(0);
+    if (!arm || RAY_IS_ERR(arm)) return arm ? arm : ray_error("oom", NULL);
+    select_scan_t* ss = t_select_scan;
+    ray_t* err = ss && ss->args ? if_kept_probe_arm(ss->args[0], kid, arm) : NULL;
+    if (!err && fallthrough && !helper) return arm;
+    if (fallthrough) ray_release(arm);
+    if (err) return err;
+    if (fallthrough) return ray_list_new(0);
+    ray_t* value = eval_expr_whole_column_impl(arm, tbl);
+    /* As in select_fallback_empty_col, a non-reducing if without an
+     * else projects per row. Check the taken arm for errors, but do not
+     * let its length set the height just because a sibling came first. */
+    if (!helper && (expr->len & 1) && !select_fallback_has_agg_bound(expr) && value && !RAY_IS_ERR(value)) {
+        ray_release(value);
+        return ray_list_new(0);
+    }
+    return value;
+}
+
+/* The arm the if `x` (if_kept_if_ok) takes over the rows of `kept`, the
+ * table of the select `base`: each test in turn, one that reads no column
+ * evaluated, any other asked as the one output of `base`; an arm that is
+ * an if is asked so in turn.  Owned, including the implicit 0
+ * when all tests fail without an else; NULL when a test is not
+ * one value there, or raises (*err only for a lack of memory or a
+ * cancel). */
+static ray_t* if_kept_taken(ray_t* x, ray_t* base, ray_t* kept, int64_t kid, unsigned plan, ray_t** err) {
+    ray_t** el = (ray_t**)ray_data(x);
+    int64_t j = 1;
+    for (; j + 1 < x->len; j += 2) {
+        int alloc = 0;
+        ray_t* t = NULL;
+        ray_t* v = NULL;
+        if (expr_reads_no_column(el[j], kept)) v = if_twin_value(el[j], err);
+        else {
+            t = if_twin_alone(base, kept, kid, el[j], false, plan);
+            if (t && RAY_IS_ERR(t)) { if (!*err) *err = t; else ray_error_free(t); return NULL; }
+            ray_t* c = t && t->type == RAY_TABLE ? ray_table_col(t, kid) : NULL;
+            v = c && !RAY_IS_ERR(c) && ray_len(c) == 1 ? collection_elem(c, 0, &alloc) : NULL;
+            if (v && RAY_IS_ERR(v)) { if (alloc && !*err) *err = v; else if (alloc) ray_error_free(v); v = NULL; alloc = 0; }
+            if (!v && alloc && !*err) *err = ray_error("oom", NULL);
+        }
+        bool known = v && v->type < 0, yes = known && is_truthy(v);
+        if (v && (alloc || !t)) ray_release(v);
+        if (t) ray_release(t);
+        if (!known || *err) return NULL;
+        if (yes) break;
+    }
+    if (j == x->len) {   /* no else: cond_body returns an I64 zero */
+        ray_t* zero = ray_i64(0);
+        if (RAY_IS_ERR(zero)) { *err = zero; return NULL; }
+        return zero;
+    }
+    ray_t* a = j + 1 < x->len ? el[j + 1] : el[j];
+    if (if_kept_is_if(a)) return if_kept_taken(a, base, kept, kid, plan, err);
+    if (a) ray_retain(a);
+    return a;
+}
+
+/* The if `x`, its tests reading no column (if_kept_tests_free): a copy
+ * with each test asked, in turn, written as the truth it gives, up to the
+ * one that holds, and so in the if its arm taken is; the arms stay as
+ * written, which keeps the output's shape.  *a: the arm taken, borrowed
+ * from the copy.  Each test is asked once, here, never again (#3154).
+ * Owned; NULL when a test is not one value or raises (*err only for a
+ * lack of memory or a cancel). */
+static ray_t* if_kept_resolve(ray_t* x, ray_t** a, ray_t** err) {
+    ray_t* y = ray_alloc_copy(x);
+    if (!y || RAY_IS_ERR(y)) { if (!*err) *err = y ? y : ray_error("oom", NULL); return NULL; }
+    ray_t** el = (ray_t**)ray_data(y);
+    int64_t j = 1;
+    for (; j + 1 < y->len; j += 2) {
+        ray_t* v = if_twin_value(el[j], err);
+        bool known = v && v->type < 0, yes = known && is_truthy(v);
+        if (v) ray_release(v);
+        if (!known || *err) { ray_release(y); return NULL; }
+        ray_t* b = ray_bool(yes);
+        if (!b || RAY_IS_ERR(b)) { if (!*err) *err = b ? b : ray_error("oom", NULL); ray_release(y); return NULL; }
+        ray_release(el[j]);
+        el[j] = b;
+        if (yes) break;
+    }
+    if (j == y->len) {
+        /* All tests failed without an else. Give the copy cond_body's
+         * implicit I64 zero so its taken arm is borrowed as usual. */
+        ray_t* zero = ray_i64(0);
+        if (!zero || RAY_IS_ERR(zero)) { *err = zero ? zero : ray_error("oom", NULL); ray_release(y); return NULL; }
+        y = ray_list_append_take(y, zero);
+        ray_release(zero);
+        if (RAY_IS_ERR(y)) { *err = y; return NULL; }
+        el = (ray_t**)ray_data(y);
+    }
+    int64_t k = j + 1 < y->len ? j + 1 : j;
+    if (!el[k]) { ray_release(y); return NULL; }
+    /* the tests after the one that holds are never asked, and an arm not
+     * taken never runs: the select over the kept rows may build every arm
+     * of the if it is handed, so each such test is written false and each
+     * such arm that is a call 0, which costs nothing; a literal or a name
+     * stays (#3154) */
+    for (int64_t i = 1; i < y->len; i++) {
+        if (i == k) continue;
+        bool test = (i % 2) == 1 && i + 1 < y->len;
+        if (test ? i <= j : !el[i] || el[i]->type != RAY_LIST || (el[i]->attrs & ATTR_QUOTED)) continue;
+        ray_t* s = test ? ray_bool(false) : ray_i64(0);
+        if (!s || RAY_IS_ERR(s)) { if (!*err) *err = s ? s : ray_error("oom", NULL); ray_release(y); return NULL; }
+        ray_release(el[i]);
+        el[i] = s;
+    }
+    if (!if_kept_is_if(el[k])) { *a = el[k]; return y; }
+    ray_t* sub = if_kept_resolve(el[k], a, err);
+    if (!sub) { ray_release(y); return NULL; }
+    ray_release(el[k]);
+    el[k] = sub;
+    return y;
+}
+
+/* Does every test of the if `x` (if_kept_if_ok), and of each if in its
+ * arms, read no column of `tbl`? */
+static bool if_kept_tests_free(ray_t* x, ray_t* tbl) {
+    ray_t** el = (ray_t**)ray_data(x);
+    for (int64_t i = 1; i < x->len; i++) {
+        bool test = (i % 2) == 1 && i + 1 < x->len;
+        if (test ? !expr_reads_no_column(el[i], tbl) : if_kept_is_if(el[i]) && !if_kept_tests_free(el[i], tbl))
+            return false;
+    }
+    return true;
+}
+
+/* An if without an else, or on nonempty input with a computed vector,
+ * projects its scalar result over the rows even beside an aggregate.
+ * Retain that placement with (if true a), without running a skipped
+ * call. Literal and elementwise vector arms permit a scalar reduction. */
+static bool if_kept_row_form(ray_t* x, ray_t* tbl) {
+    if (x->len % 2) return true;
+    /* Even a skipped computed vector permits a scalar reduction here (#3233). */
+    if (!ray_table_nrows(tbl)) return false;
+    ray_t** el = (ray_t**)ray_data(x);
+    for (int64_t i = 2; i < x->len; i += i + 2 < x->len ? 2 : 1) {
+        ray_t* arm = el[i];
+        if (!arm || arm->type != RAY_LIST || (arm->attrs & ATTR_QUOTED)) continue;
+        if (if_kept_is_if(arm)) {
+            if (if_kept_row_form(arm, tbl)) return true;
+            continue;
+        }
+        ray_t* fn = fv_head_builtin(arm, tbl);
+        if (fn && !(fn->attrs & RAY_FN_ATOMIC) && !if_kept_arm_one(arm, 0)) return true;
+    }
+    return false;
+}
+
+/* The if `x` with the taken arm `a` in each written arm and a test
+ * counting the kept rows via column `cid`, which reads none of
+ * their values.  The output keeps the shape an aggregate test gives it
+ * (one value as one row, beside rows as each of them), over no rows too,
+ * and no test runs again (#3154).  Owned; NULL with *err set. */
+static ray_t* if_kept_form(ray_t* x, int64_t cid, ray_t* a, ray_t* kept, ray_t** err) {
+    ray_t* h = ((ray_t**)ray_data(x))[0];
+    ray_t* ch = ray_sym(ray_sym_intern("count", 5));
+    ray_t* cc = ch && !RAY_IS_ERR(ch) ? ray_sym(cid) : NULL;
+    ray_t* t = cc && !RAY_IS_ERR(cc) ? in_by_list(ch, cc, NULL) : NULL;
+    /* An explicit else can change a whole vector cell into a column
+     * beside a reduction. Preserve the missing else and make the test
+     * true even when the kept table is empty (#3233). */
+    int n = x->len % 2 ? 3 : 4;
+    if (n == 3 && !ray_table_nrows(kept) && t && !RAY_IS_ERR(t)) {
+        ray_t* neg = ray_env_registered_builtin(ray_sym_intern("not", 3));
+        ray_t* yes = neg ? in_by_list(neg, t, NULL) : NULL;
+        ray_release(t);
+        t = yes;
+    }
+    ray_t* l = t && !RAY_IS_ERR(t) ? ray_list_new(n) : NULL;
+    ray_t* items[] = { h, t, a, a };
+    for (int i = 0; i < n && l && !RAY_IS_ERR(l); i++) {
+        ray_t* g = ray_list_append(l, items[i]);
+        if (!g || RAY_IS_ERR(g)) ray_release(l);
+        l = g;
+    }
+    ray_t* bad = !ch || RAY_IS_ERR(ch) ? ch : !cc || RAY_IS_ERR(cc) ? cc : !t || RAY_IS_ERR(t) ? t :
+                 !l || RAY_IS_ERR(l) ? l : NULL;
+    ray_t* own[] = { ch, cc, t };
+    for (size_t i = 0; i < sizeof own / sizeof *own; i++)
+        if (own[i] && !RAY_IS_ERR(own[i])) ray_release(own[i]);
+    if (l && !RAY_IS_ERR(l)) return l;
+    if (!*err) *err = bad ? bad : ray_error("oom", NULL);
+    else if (bad) ray_error_free(bad);
+    return NULL;
+}
+
+/* A column of the table select_if_kept_rows reads: its name and slot,
+ * sorted by name (if_kept_col_cmp) so that if_kept_cols finds a name
+ * without a walk of every column. */
+typedef struct { int64_t id, c; } if_kept_col_t;
+
+static int if_kept_col_cmp(const void* a, const void* b) {
+    int64_t x = ((const if_kept_col_t*)a)->id, y = ((const if_kept_col_t*)b)->id;
+    return (x > y) - (x < y);
+}
+
+/* Mark in `need` each column of the `nc` in `cols` (sorted by name) that
+ * `e` names, a local of the name aside, which hides it, and a call's head
+ * aside, which names its function; false past the depth, when every
+ * column is taken. */
+static bool if_kept_cols(ray_t* e, const if_kept_col_t* cols, int64_t nc, bool* need, int depth) {
+    if (!e || RAY_IS_ERR(e)) return true;
+    if (depth > 64) return false;
+    if (e->type == -RAY_SYM) {
+        if (ray_env_has_lexical_local(e->i64)) return true;
+        if_kept_col_t key = { e->i64, 0 };
+        const if_kept_col_t* f = bsearch(&key, cols, (size_t)nc, sizeof *cols, if_kept_col_cmp);
+        for (; f && f > cols && f[-1].id == e->i64; f--) {}   /* the first of a name held twice */
+        for (; f && f < cols + nc && f->id == e->i64; f++) need[f->c] = true;
+        return true;
+    }
+    if (e->type != RAY_LIST) return true;
+    ray_t** el = (ray_t**)ray_data(e);
+    /* a call's head names its function, not a column, as the select runs
+     * it: (sum i) over a table with a sum column needs i alone */
+    bool head = e->len && el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) && !(e->attrs & ATTR_QUOTED);
+    for (int64_t i = head ? 1 : 0; i < e->len; i++)
+        if (!if_kept_cols(el[i], cols, nc, need, depth + 1)) return false;
+    return true;
+}
+
+/* Mark in `need` each column of the `nc` in `cols` that the text `e` of a
+ * helper's body names, a local of its name too, which costs a column read
+ * and nothing else.  False when the body may read a column its text does
+ * not name: a call whose head is no builtin's name (a lambda, a local, a
+ * computed head), a builtin that runs code it does not show (eval and its
+ * kin), a lambda written in it, or past the depth (#3154). */
+static bool if_kept_body_cols(ray_t* e, const if_kept_col_t* cols, int64_t nc, bool* need, int depth) {
+    if (!e || RAY_IS_ERR(e)) return true;
+    if (depth > 64 || e->type == RAY_LAMBDA) return false;
+    if (e->type == -RAY_SYM) {
+        if_kept_col_t key = { e->i64, 0 };
+        const if_kept_col_t* f = bsearch(&key, cols, (size_t)nc, sizeof *cols, if_kept_col_cmp);
+        for (; f && f > cols && f[-1].id == e->i64; f--) {}
+        for (; f && f < cols + nc && f->id == e->i64; f++) need[f->c] = true;
+        return true;
+    }
+    if (e->type != RAY_LIST) return true;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (e->len && !(e->attrs & ATTR_QUOTED)) {
+        ray_t* h = el[0];
+        if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+        ray_t* f = ray_env_get_head(h->i64);
+        if (!f || f->type < RAY_UNARY || f->type > RAY_VARY || builtin_runs_code(f)) return false;
+    }
+    for (int64_t i = 0; i < e->len; i++)
+        if (!if_kept_body_cols(el[i], cols, nc, need, depth + 1)) return false;
+    return true;
+}
+
+/* if_kept_body_cols of the body of the helper the one test of the if `x`
+ * (if_kept_helper_if) calls, named or written in place. */
+static bool if_kept_test_cols(ray_t* x, const if_kept_col_t* cols, int64_t nc, bool* need) {
+    ray_t* c = ((ray_t**)ray_data(x))[1];  /* not-a-table */
+    ray_t* h = c && c->type == RAY_LIST && c->len ? ((ray_t**)ray_data(c))[0] : NULL;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        ray_t* f = ray_env_get_head(h->i64);
+        ray_t* b = f && f->type == RAY_LAMBDA ? QBODY(f) : NULL;   /* its statements */
+        if (!b || b->type != RAY_LIST || (b->attrs & ATTR_QUOTED)) return false;
+        for (int64_t i = 0; i < b->len; i++)
+            if (!if_kept_body_cols(((ray_t**)ray_data(b))[i], cols, nc, need, 0)) return false;
+        return true;
+    }
+    /* (fn [v] ...) written in place: its statements */
+    if (!h || h->type != RAY_LIST || (h->attrs & ATTR_QUOTED) || h->len < 3) return false;
+    for (int64_t i = 2; i < h->len; i++)
+        if (!if_kept_body_cols(((ray_t**)ray_data(h))[i], cols, nc, need, 0)) return false;
+    return true;
+}
+
+/* May the output `x` be such an if (if_kept_whole_if), its helpers
+ * inlined?  An if with no helper in it is asked now; a call is one only
+ * when its head is a helper whose last statement is an if, or a call of
+ * another helper, which inlining tells.  A call of a builtin is not. */
+static bool if_kept_may_whole(ray_t* x, ray_t* tbl, bool* rebind) {
+    if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || !x->len) return false;
+    bool helper = query_expr_has_helper(x);
+    if (if_kept_is_if(x)) {
+        if (helper) return true;
+        bool many = false, named = false;
+        if (!if_kept_if_ok(x, tbl, &many, &named, rebind, 0)) return false;
+        *rebind |= named;
+        return many;
+    }
+    if (!helper) return false;
+    ray_t* h = ((ray_t**)ray_data(x))[0];
+    ray_t* last = NULL;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        ray_t* f = ray_env_get_head(h->i64);
+        if (!f || f->type != RAY_LAMBDA) return false;
+        ray_t* b = QBODY(f);
+        if (!b || b->type != RAY_LIST || !b->len) return true;
+        last = ((ray_t**)ray_data(b))[b->len - 1];
+    } else if (h && h->type == RAY_LIST && h->len >= 3) {
+        last = ((ray_t**)ray_data(h))[h->len - 1];
+    } else return true;
+    return if_kept_is_if(last) || query_expr_has_helper(last);
+}
+
+/* In every pure output each projected column may occur only as the
+ * direct argument to count, including in tests AND arms.  In particular
+ * (count (distinct x)) needs values. */
+static bool if_kept_length_only(ray_t* e, const if_kept_col_t* cols, int64_t nc) {
+    if (!e) return false;
+    if (e->type == -RAY_SYM) {
+        if_kept_col_t key = { e->i64, 0 };
+        return !bsearch(&key, cols, (size_t)nc, sizeof *cols, if_kept_col_cmp);
+    }
+    if (e->type != RAY_LIST) return true;
+    if (!e->len || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (e->len == 2 && el[1] && el[1]->type == -RAY_SYM && !(el[1]->attrs & ATTR_QUOTED)) {
+        ray_t* fn = fv_head_fn(e);
+        if (fn && head_is_builtin_unary(fn, ray_count_fn)) return true;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (!if_kept_length_only(el[i], cols, nc)) return false;
+    return true;
+}
+
+/* Before choosing an arm, only the length is observable. For mixed
+ * demand retain the predicate's selection so we can gather real values
+ * for the arm without running the predicate again. A NULL selection on
+ * success means all rows passed: even the prefix views are exact. */
+static ray_t* if_kept_count_view(ray_t* tbl, ray_t* where, const bool* need, int64_t nc, int64_t nn,
+                                 ray_t** selection) {
+    if (where->attrs & ATTR_QUOTED) return NULL;
+    count_cmp_op_t op;
+    ray_t *lhs, *rhs;
+    if (!count_cmp_parse(tbl, where, &op, &lhs, &rhs) || !fv_head_builtin(where, tbl) ||
+        ray_env_has_lexical_local(lhs->i64)) return NULL;
+    int64_t nr = ray_table_nrows(tbl);
+    for (int64_t c = 0; c < nc; c++) {
+        if (!need[c]) continue;
+        ray_t* col = ray_table_slot_idx(tbl, c);   /* no decode */
+        if (!col || !ray_is_vec(col) || col->len != nr || (selection && col->type != RAY_I64)) return NULL;
+    }
+    int64_t n;
+    ray_t* err = NULL;
+    if (selection) {
+        /* A mapped integer comparison can also produce the actual row
+         * selection, retaining chunk pruning. Only the tests see the
+         * length views; the chosen arm gets its real inputs below. */
+        ray_t* src = ray_table_slot(tbl, lhs->i64);
+        if (!src || src->type != RAY_I64 || src->mmod != 1 || src->len != nr || rhs->type != -RAY_I64)
+            return NULL;
+        ray_graph_t* g = ray_graph_new(tbl);
+        if (!g) return ray_error("oom", NULL);
+        ray_op_t* pred = compile_expr_dag(g, where);
+        bool pass = false;
+        ray_t* sel = pred ? exec_pred_to_selection(g, pred, nr, &pass) : NULL;
+        ray_graph_free(g);
+        if (!sel && !pass) return NULL;
+        if (sel && RAY_IS_ERR(sel)) return sel;
+        *selection = sel;
+        n = sel ? ray_rowsel_meta(sel)->total_pass : nr;
+    } else {
+        int rc = try_count_simple_compare(tbl, where, &n, &err);
+        if (!rc) return NULL;
+        if (rc < 0) return err;
+    }
+    ray_t* t = ray_table_new(nn);
+    for (int64_t c = 0; c < nc && t && !RAY_IS_ERR(t); c++) {
+        if (!need[c]) continue;
+        ray_t* v = ray_vec_slice(ray_table_slot_idx(tbl, c), 0, n);
+        if (!v || RAY_IS_ERR(v)) { ray_release(t); return v ? v : ray_error("oom", NULL); }
+        t = ray_table_add_col(t, ray_table_col_name(tbl, c), v);
+        ray_release(v);
+    }
+    return t ? t : ray_error("oom", NULL);
+}
+
+/* Replace the chosen arm's views with real rows before it can run.
+ * If the rewrite declines (no arm), the original expression needs them
+ * all. 'need' maps source slots to their positions in the kept table. */
+static ray_t* if_kept_gather_arm(ray_t* tbl, ray_t* kept, ray_t* sel, const if_kept_col_t* cols,
+                                 const bool* need, int64_t nc, ray_t* arm) {
+    ray_t* hdr = NULL;
+    bool* values = (bool*)scratch_alloc(&hdr, (size_t)nc * sizeof(bool));
+    if (!values) return ray_error("oom", NULL);
+    memset(values, 0, (size_t)nc * sizeof(bool));
+    bool every = !arm || !if_kept_cols(arm, cols, nc, values, 0);
+    ray_t* err = NULL;
+    int64_t k = 0;
+    for (int64_t c = 0; !err && c < nc; c++) {
+        if (!need[c]) continue;
+        if (every || values[c]) {
+            ray_col_src_t src;
+            ray_t* v = NULL;
+            err = ray_col_src_bind(ray_table_slot_idx(tbl, c), &src);
+            if (!err) {
+                err = ray_col_gather_sel(&src, sel, &v);
+                ray_col_src_release(&src);
+            }
+            if (!err && ray_table_set_col_idx(kept, k, v) != RAY_OK) err = ray_error("oom", NULL);
+            if (v) ray_release(v);
+        }
+        k++;
+    }
+    scratch_free(hdr);
+    return err;
+}
+
+/* The keyless select `dict` over `tbl` under the where: `where`, one of
+ * whose outputs is an if, written in place or the one statement of a
+ * helper it calls, whose arms read no row and whose tests are one value
+ * (if_kept_whole_if): run over the rows the where: keeps, selected first,
+ * as the select from those rows and the direct call on them give it.  The
+ * arm taken is that value whole, at any length, where the select read a
+ * vector as long as the table as the column the where: filters, and one
+ * of another length as the `length` error (#3154).  The kept rows hold
+ * only the columns the outputs name (one when they name none), so the
+ * where: costs what it does for them.  Each such if's tests are asked
+ * once, over the kept rows (if_kept_taken), and the if is written with the
+ * arm taken in every arm (if_kept_form), so the vector arm not taken lends
+ * it no length and is never built.  Every other output reads the kept
+ * rows as it does under the where: (if_kept_reads_no_row beside rows: no
+ * vector, no running call), a helper as the body it inlines to.  NULL when
+ * no output is such an if.  Kept out of ray_select_body, whose every
+ * select it would otherwise slow. */
+static __attribute__((noinline)) ray_t* select_if_kept_rows(ray_t* dict, ray_t* tbl, ray_t* where, unsigned plan) {
+    if (!where || (plan & SELECT_IF_KEPT_ROWS)) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || tbl->type != RAY_TABLE) return NULL;
+    const int64_t* rid = select_clause_ids();
+    ray_t** vs = (ray_t**)ray_data(vals);
+    int64_t nd = ray_dict_len(dict);
+    int64_t nc = ray_table_ncols(tbl);
+    /* no output such an if, nor a helper's call that may be one: nothing
+     * to inline or walk */
+    bool cand = false, rebind = false;
+    for (int64_t i = 0; i < nd; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid == rid[0] || kid == rid[1]) continue;
+        if (select_clause_key(rid, kid)) return NULL;   /* by:, take:, a sort, nearest: */
+        if (!cand) cand = if_kept_may_whole(vs[i], tbl, &rebind);
+    }
+    /* A scalar arm can become a vector or a vector test scalar after where:, even
+     * without a change of lambda generation. Track it in the existing
+     * shape walk; only an effectful predicate needs a second look. */
+    if ((!cand && !rebind) || nc <= 0) return NULL;
+    /* An effectful where: can replace a helper in either direction: a
+     * row test may now reduce, or a reduction may now test each row.
+     * Decide whether the outputs fit only after running it. Replan with
+     * the original table and its mask so row arms still align, without
+     * repeating either from: or where: (#3154). */
+    if (where->type != RAY_BOOL && !query_expr_effect_free(where)) {
+        ray_t* mask = eval_where_mask(where, tbl, "select");
+        if (!mask || RAY_IS_ERR(mask)) return mask ? mask : ray_error("oom", NULL);
+        ray_retain(dict);
+        ray_t* base = if_twin_put(dict, rid[0], tbl);
+        if (!RAY_IS_ERR(base)) base = if_twin_put(base, rid[1], mask);
+        ray_release(mask);
+        if (RAY_IS_ERR(base)) return base;
+        ray_t* r = select_probe_alias(dict, base, plan);
+        ray_release(base);
+        return r;
+    }
+    if (!cand) return NULL;
+    ray_t* hdr = NULL;
+    size_t xb = (size_t)(nd > 0 ? nd : 1) * sizeof(ray_t*);
+    size_t cb = (size_t)nc * sizeof(if_kept_col_t);
+    ray_t** xs = (ray_t**)scratch_alloc(&hdr, xb + cb + (size_t)nc * sizeof(bool));
+    if (!xs) return ray_error("oom", NULL);
+    if_kept_col_t* cols = (if_kept_col_t*)((char*)xs + xb);
+    bool* need = (bool*)((char*)cols + cb);
+    for (int64_t i = 0; i < nd; i++) xs[i] = NULL;
+    for (int64_t c = 0; c < nc; c++) {
+        need[c] = false;
+        cols[c] = (if_kept_col_t){ ray_table_col_name(tbl, c), c };
+    }
+    qsort(cols, (size_t)nc, sizeof *cols, if_kept_col_cmp);
+    bool fits = true, any = false, all = false;
+    bool after_effect = false, defer_rows = false;
+    bool count_view_ok = true;
+    bool beside_agg = false;
+    int64_t nfv = 0;   /* helpers' ifs left to the free-vector pass */
+    for (int64_t i = 0; i < nd && fits; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid == rid[0] || kid == rid[1]) continue;
+        bool was_alias = g_inline_alias, was_run = g_inline_kept_running;   /* as the fallback writes it (#2201) */
+        g_inline_alias = true;
+        g_inline_kept_running = true;
+        ray_t* x = vs[i] ? query_inline_helpers(vs[i], tbl) : NULL;
+        g_inline_alias = was_alias;
+        g_inline_kept_running = was_run;
+        if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); fits = false; break; }
+        bool plain = !query_expr_has_helper(x) && query_expr_effect_free(x) && !if_twin_captured(x, keys, vs, i, rid, 0);
+        bool whole = plain && if_kept_whole_if(x, tbl);
+        /* Whole ifs run as their expansions, neighbours as written. Do
+         * not certify an unexpanded helper by inspecting its arguments. */
+        count_view_ok &= plain && (whole || x == vs[i]);
+        beside_agg |= select_fallback_has_agg(x);
+        /* a helper's if whose test aggregates a vector as long as the
+         * table: written in place, as the if in the query is, the
+         * free-vector pass makes it a column and this select is asked
+         * again; a where: with no effect, so no global it reads is
+         * stale (#3154) */
+        if (!after_effect && plain && !whole && x != vs[i]) {
+            g_if_kept_fv = true;
+            g_if_kept_fv_seen = false;
+            bool fv = if_kept_whole_if(x, tbl) && g_if_kept_fv_seen;
+            g_if_kept_fv = false;
+            if (fv) { xs[i] = x; nfv++; continue; }
+        }
+        /* a helper's test written as a call (if_kept_helper_if): the kept
+         * rows hold the columns its body names too, all of them when it
+         * may read one it does not name */
+        bool hif = !whole && if_kept_helper_if(x, tbl) && !if_twin_captured(x, keys, vs, i, rid, 0);
+        whole |= hif;
+        /* A preceding output may replace a helper, even one that inlines
+         * now. Its current body cannot bound the columns it will read.
+         * Plain expressions still need only the columns they name. */
+        if (after_effect && query_expr_has_helper(vs[i])) { all = true; defer_rows |= whole; }
+        else if (after_effect && whole && !hif) {
+            /* An inline reduction can start reading rows without a helper
+             * changing: a name outside its aggregates may be reassigned. */
+            bool named = false;
+            if_kept_arm_one_impl(((ray_t**)ray_data(x))[1], 0, &named); /* not-a-table */
+            defer_rows |= named;
+        }
+        if (hif && !all) all = !if_kept_test_cols(x, cols, nc, need);
+        /* beside it, an output read over the kept rows as under the where:,
+         * a helper as the body it inlines to */
+        fits = whole || (!query_expr_has_helper(x) && if_kept_reads_no_row(x, tbl, false, false, true, 0, NULL));
+        if (fits && !all)
+            all = !if_kept_cols(x, cols, nc, need, 0) || (x != vs[i] && !if_kept_cols(vs[i], cols, nc, need, 0));
+        /* Leave later outputs as written in dict: neither inlining nor
+         * choosing a plain if's arm may read globals ahead of the call. */
+        if (whole && !after_effect) {
+            xs[i] = x;
+            any = true;
+            if (hif && nd > 3) after_effect = !query_expr_effect_free_over(x, tbl);
+            continue;
+        }
+        ray_release(x);
+    }
+    ray_t* r = NULL;
+    ray_t* kept = NULL;
+    ray_t* selection = NULL;
+    ray_t* base = NULL;
+    if (nfv) {   /* each such helper's if written in place, as the query's own */
+        /* the table already computed, not the from: text, which would
+         * run again, effects and all */
+        base = dict;
+        ray_retain(base);
+        base = if_twin_put(base, rid[0], tbl);
+        if (RAY_IS_ERR(base)) { r = base; base = NULL; goto out; }
+        for (int64_t i = 0; i < nd; i++) {
+            if (!xs[i] || !query_expr_has_helper(vs[i]) || query_expr_has_helper(xs[i])) continue;
+            if (!if_kept_is_if(xs[i]) || if_kept_whole_if(xs[i], tbl)) continue;
+            base = if_twin_put(base, sym_cell_runtime_id(keys, i), xs[i]);
+            if (RAY_IS_ERR(base)) { r = base; base = NULL; goto out; }
+        }
+        r = select_probe_alias(dict, base, plan);
+        goto out;
+    }
+    if (!fits || !any) goto out;
+    if (defer_rows) {
+        /* Retain the predicate's columns too, not unrelated source data. */
+        ray_t* input = tbl;
+        if (!all && expr_reads_named_columns_only(where, tbl) && if_kept_cols(where, cols, nc, need, 0)) {
+            int64_t* ids = (int64_t*)cols;
+            int n = 0;
+            for (int64_t c = 0; c < nc; c++) if (need[c]) ids[n++] = ray_table_col_name(tbl, c);
+            if (n && n < nc) input = project_table_cols(tbl, ids, n);
+            if (RAY_IS_ERR(input)) { r = input; goto out; }
+        }
+        ray_retain(dict);
+        base = if_twin_put(dict, rid[0], input);
+        if (input != tbl) ray_release(input);
+        if (RAY_IS_ERR(base)) { r = base; base = NULL; goto out; }
+        r = ray_select_impl(&base, 1, plan | SELECT_IF_KEPT_ROWS | SELECT_RUNNING_PLANNED | SELECT_IF_TWINS);
+        goto out;
+    }
+    /* the column the written ifs count: one the outputs name, else the
+     * first a local does not hide, which the kept rows then hold too */
+    int64_t cid = -1;
+    for (int64_t c = 0; c < nc && cid < 0; c++)
+        if (need[c] && !ray_env_has_lexical_local(ray_table_col_name(tbl, c))) cid = ray_table_col_name(tbl, c);
+    for (int64_t c = 0; c < nc && cid < 0; c++)
+        if (!ray_env_has_lexical_local(ray_table_col_name(tbl, c))) { cid = ray_table_col_name(tbl, c); need[c] = true; }
+    if (cid < 0) all = true;   /* every column hidden: the kept rows whole */
+    int64_t nn = 0;
+    for (int64_t c = 0; c < nc && !all; c++) {
+        if (!need[c]) continue;
+        int64_t id = ray_table_col_name(tbl, c);
+        all = id == rid[0] || id == rid[1] || select_clause_key(rid, id);   /* a column a clause names */
+        nn++;
+    }
+    if (!all && count_view_ok) {
+        for (int64_t i = 0; i < nd && count_view_ok; i++) {
+            int64_t kid = sym_cell_runtime_id(keys, i);
+            if (kid == rid[0] || kid == rid[1]) continue;
+            count_view_ok = if_kept_length_only(xs[i] ? xs[i] : vs[i], cols, nc);
+            /* One plain if with one count-only test. No sibling or
+             * nested test can inspect an arm's columns before we know
+             * which ones to gather. */
+            if (!count_view_ok && nd == 3 && xs[i] && xs[i]->len == 4) {
+                ray_t** el = (ray_t**)ray_data(xs[i]);
+                if (!if_kept_is_if(el[2]) && !if_kept_is_if(el[3]) &&
+                    if_kept_length_only(el[1], cols, nc) && !expr_reads_no_column(el[1], tbl))
+                    kept = if_kept_count_view(tbl, where, need, nc, nn, &selection);
+            }
+        }
+        if (count_view_ok) kept = if_kept_count_view(tbl, where, need, nc, nn, NULL);
+        if (kept && RAY_IS_ERR(kept)) { r = kept; kept = NULL; goto out; }
+    }
+    if (nn == nc) all = true;
+    if (!kept) {
+        int64_t cap = 2 + (all ? 0 : nn);
+        ray_t* kv = ray_sym_vec_new(RAY_SYM_W64, cap);
+        ray_t* vl = ray_list_new(cap);
+        int64_t nk = 0;
+        bool good = kv && !RAY_IS_ERR(kv) && vl && !RAY_IS_ERR(vl) && split_push(kv, &vl, &nk, rid[0], tbl) &&
+                    split_push(kv, &vl, &nk, rid[1], where);
+        for (int64_t c = 0; good && !all && c < nc; c++) {
+            if (!need[c]) continue;
+            int64_t id = ray_table_col_name(tbl, c);
+            ray_t* col = ray_sym(id);
+            good = col && !RAY_IS_ERR(col) && split_push(kv, &vl, &nk, id, col);
+            if (col && !RAY_IS_ERR(col)) ray_release(col);
+        }
+        if (!good) {
+            if (kv && RAY_IS_ERR(kv)) ray_error_free(kv); else if (kv) ray_release(kv);
+            if (vl && RAY_IS_ERR(vl)) ray_error_free(vl); else if (vl) ray_release(vl);
+            r = ray_error("oom", NULL);
+            goto out;
+        }
+        ray_t* d = ray_dict_new(kv, vl);
+        if (!d || RAY_IS_ERR(d)) { r = d ? d : ray_error("oom", NULL); goto out; }
+        kept = select_reenter_leads(&d, plan & SELECT_NO_PRUNE);
+        ray_release(d);
+        if (kept && !RAY_IS_ERR(kept) && ray_is_lazy(kept)) kept = ray_lazy_materialize(kept);
+        if (!kept || RAY_IS_ERR(kept)) { r = kept ? kept : ray_error("oom", NULL); kept = NULL; goto out; }
+    }
+    base = dict;
+    ray_retain(base);
+    {
+        ray_t* wk = ray_sym(rid[1]);
+        if (!wk || RAY_IS_ERR(wk)) { r = wk ? wk : ray_error("oom", NULL); goto out; }
+        base = ray_dict_remove(base, wk);
+        ray_release(wk);
+        if (!base) { r = ray_error("oom", NULL); goto out; }
+        if (!RAY_IS_ERR(base)) base = if_twin_put(base, rid[0], kept);
+        if (RAY_IS_ERR(base)) { r = base; base = NULL; goto out; }
+    }
+    /* each if as the arm it takes over the kept rows, its tests counting
+     * the rows (if_kept_form).  Even an aggregate of a column-free call
+     * gives this shape. Without an aggregate a column-free test keeps its
+     * shape, each test written as the truth it gave (if_kept_resolve): a
+     * value for each row, the arm taken in every arm when it is one value
+     * (if_twin_keep), else its arms as written, as the select from those
+     * rows reads it.  A test not one value there, or one
+     * that raises, leaves the if as written over those rows too.  The
+     * where: ran once, for the kept rows; no run repeats it */
+    bool counted = cid >= 0 && resolve_agg_call_opcode(ray_sym_intern("count", 5), 1) == OP_COUNT &&
+                   !ray_env_has_lexical_local(ray_sym_intern("count", 5));
+    for (int64_t i = 0; i < nd; i++) {
+        if (!xs[i]) continue;
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        ray_t* err = NULL;
+        /* A helper can raise or change what other outputs see. Leave its
+         * test to the evaluator, not the speculative if_kept_taken. */
+        if (query_expr_has_helper(xs[i])) {
+            /* Hoisting running calls or trying twin selects would
+             * evaluate untaken arms before this output is reached. */
+            plan |= SELECT_RUNNING_PLANNED | SELECT_IF_TWINS;
+            base = if_twin_put(base, kid, xs[i]);
+            if (RAY_IS_ERR(base)) { r = base; base = NULL; goto out; }
+            continue;
+        }
+        ray_t* a = NULL;
+        ray_t* w = NULL;
+        if (if_kept_tests_free(xs[i], kept) && !select_fallback_has_agg(xs[i])) {
+            ray_t* y = if_kept_resolve(xs[i], &a, &err);
+            if (err) { r = err; goto out; }
+            if (!y) continue;
+            ray_retain(a);   /* borrowed from y */
+            if (!if_kept_arm_one(a, 0)) w = y;
+            else if (beside_agg && if_kept_row_form(xs[i], kept)) {
+                ray_t* yes = ray_bool(true);
+                if (!yes || RAY_IS_ERR(yes)) err = yes ? yes : ray_error("oom", NULL);
+                else {
+                    w = in_by_list(((ray_t**)ray_data(y))[0], yes, a);
+                    ray_release(yes);
+                    if (RAY_IS_ERR(w)) { err = w; w = NULL; }
+                }
+            } else w = if_twin_keep(y, a, &err);
+            if (w != y) ray_release(y);
+        } else {
+            a = if_kept_taken(xs[i], base, kept, kid, plan, &err);
+            if (err) { r = err; goto out; }
+            if (selection) {
+                bool rewrite = a && (counted || if_kept_arm_one(a, 0));
+                err = if_kept_gather_arm(tbl, kept, selection, cols, need, nc, rewrite ? a : NULL);
+                if (err) { if (a) ray_release(a); r = err; goto out; }
+            }
+            if (!a) continue;
+            if (!counted && !if_kept_arm_one(a, 0)) { ray_release(a); continue; }
+            w = counted ? if_kept_form(xs[i], cid, a, kept, &err) : if_twin_keep(xs[i], a, &err);
+        }
+        if (!err && !ray_table_nrows(kept)) err = if_kept_probe_arm(dict, kid, a);
+        ray_release(a);
+        if (err) { if (w) ray_release(w); r = err; goto out; }
+        base = if_twin_put(base, kid, w);
+        ray_release(w);
+        if (RAY_IS_ERR(base)) { r = base; base = NULL; goto out; }
+    }
+    r = ray_select_impl(&base, 1, plan | SELECT_IF_KEPT_ROWS);
+out:
+    if (base) ray_release(base);
+    if (selection) ray_release(selection);
+    if (kept) ray_release(kept);
+    for (int64_t i = 0; i < nd; i++) if (xs[i]) ray_release(xs[i]);
+    scratch_free(hdr);
+    return r;
 }
 
 /* Does an aggregate's argument `a` read only its own row, or, when
@@ -68857,6 +70035,13 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
     }
     select_scan_register(args, dict, tbl, where_expr);
 
+    /* An if whose arms read no row under a where: is read over the kept
+     * rows, as the select from those rows gives it (#3154). */
+    if (where_expr && !by_expr && !(plan & SELECT_IF_KEPT_ROWS)) {
+        ray_t* r = select_if_kept_rows(dict, tbl, where_expr, plan);
+        if (r) { ray_release(tbl); return r; }
+    }
+
     /* One walk of the clauses' text says which of the passes below
      * the select needs. */
     unsigned qt_want = (!(plan & SELECT_HEADS_NAMED) ? QT_LIST_HEAD : 0) |
@@ -69935,7 +71120,7 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
             ray_t* pred_err = NULL;
             ray_op_t* pred = compile_where_predicate(fg, prefilter_input,
                                                      where_expr, "select",
-                                                     &pred_err);
+                                                     &pred_err, NULL);
             if (!pred) {
                 ray_graph_free(fg);
                 if (narrow_tbl) ray_release(narrow_tbl);
@@ -70655,13 +71840,30 @@ by_dict_done:
         }
         if (!and_chained) {
             ray_t* pred_err = NULL;
+            ray_t* rebound_mask = NULL;
             ray_op_t* pred = compile_where_predicate(g, tbl, where_expr,
-                                                     "select", &pred_err);
+                                                     "select", &pred_err, &rebound_mask);
             if (!pred) {
                 ray_graph_free(g); ray_release(tbl);
                 scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
                 return pred_err ? pred_err :
                     ray_error("domain", "select: failed to evaluate `where:` predicate");
+            }
+            /* where: may have replaced a named row helper by an entire
+             * if the first kept-row check could not see. Recheck before
+             * projecting, passing the mask through any further rewrites. */
+            if (RAY_UNLIKELY(rebound_mask != NULL) && !by_expr && !(plan & SELECT_IF_KEPT_ROWS)) {
+                g_hoist_nodo = false;
+                plan &= ~(unsigned)SELECT_NO_USER_FN;
+                ray_retain(dict);
+                ray_t* base = if_twin_put(dict, where_id, rebound_mask);
+                ray_t* r = RAY_IS_ERR(base) ? base : select_if_kept_rows(base, tbl, rebound_mask, plan);
+                if (!RAY_IS_ERR(base)) ray_release(base);
+                if (r) {
+                    ray_graph_free(g); ray_release(tbl);
+                    scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
+                    return r;
+                }
             }
             root = ray_filter(g, op_node(g, where_input_id), pred);
         }
@@ -72985,7 +74187,7 @@ by_dict_done:
             if (where_expr) {
                 ray_t* pred_err = NULL;
                 ray_op_t* pred = compile_where_predicate(g, tbl, where_expr,
-                                                         "select", &pred_err);
+                                                         "select", &pred_err, NULL);
                 if (!pred) {
                     ray_graph_free(g); ray_release(tbl);
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
@@ -74436,7 +75638,7 @@ by_dict_done:
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return hoisted;
                 }
                 /* a vector read as rows is a column of the table (#2443) */
-                ray_t* rv = nearest_expr || (plan & SELECT_ROW_VECS_COLS) ? NULL : select_fallback_row_vecs(dict, tbl);
+                ray_t* rv = nearest_expr || (plan & SELECT_ROW_VECS_COLS) ? NULL : select_fallback_row_vecs(dict, tbl, plan);
                 if (rv) {
                     ray_graph_free(g); ray_release(tbl);
                     scratch_free(colops_hdr);
@@ -74461,7 +75663,7 @@ by_dict_done:
                      * Leave effectful predicates on their existing route. */
                     struct ray_filter_capture capture = {0};
                     if (RAY_UNLIKELY(rowif_pre_rows > 1) &&
-                        (select_edge_if_effect(dict) || select_if1_row_literal(dict, tbl, rowif_pre_rows)) &&
+                        (plan & SELECT_IF_KEPT_ROWS || select_edge_if_effect(dict) || select_if1_row_literal(dict, tbl, rowif_pre_rows)) &&
                         query_expr_effect_free(where_expr)) {
                         capture.filter = nearest_expr && root ? op_child(g, root, 0) : root;
                         g->filter_capture = &capture;
@@ -74580,6 +75782,13 @@ by_dict_done:
                         kid == nearest_id) continue;
                     ray_t* e = dict_elems[i + 1];
                     if (!query_literal_output(e)) last_alias_reader = i;
+                    /* Like if_kept_form: a scalar taken arm gives one row
+                     * unless another output supplies the rows. */
+                    if ((plan & SELECT_IF_KEPT_ROWS) && if_kept_helper_if(e, tbl)) {
+                        any_agg = 1;
+                        scalars[n_scalars++] = kid;
+                        continue;
+                    }
                     if (RAY_UNLIKELY(closures) && unsettled[i / 2]) {
                         /* One value or rows is known at its turn.  One value
                          * makes the select one row, as an aggregate does,
@@ -74613,6 +75822,7 @@ by_dict_done:
                 if (!any_agg) any_row_proj = 1;
                 int64_t bcast_len = any_row_proj ? nrows : 1;
                 int64_t out_len = -1;   /* common non-scalar column length */
+                bool empty_helper_seen = false;
                 bool empty_one_seen = false;   /* an output of one value reading a column, over no rows */
                 bool empty_if_seen = false;    /* an `if`'s one value over no rows (#2134) */
                 /* Compilation was abandoned; reuse its alias-id scratch. */
@@ -74780,6 +75990,18 @@ by_dict_done:
                      * value, as around an aggregate, never a whole-column
                      * verb of its rows (#2120) */
                     bool helper_if = !helper_agg && has_helper && if_helper_reduces(expr, tbl);
+                    bool kept_if = helper_if && (plan & SELECT_IF_KEPT_ROWS) && if_kept_helper_if(expr, tbl);
+                    bool empty_helper = kept_if && !nrows;
+                    bool empty_whole = !nrows && (plan & SELECT_IF_KEPT_ROWS) && output_col > 0 && !has_helper &&
+                                       if_kept_whole_if(expr, tbl);
+                    bool empty_late = empty_whole && expr_holds_running(expr, tbl);
+                    /* After a helper, choose later aggregate ifs at their
+                     * output, not during planning or on the synthetic row.
+                     * Even an arithmetic arm may build a skipped vector.
+                     * Keep the ordinary singleton broadcast rules (#3233). */
+                    bool empty_choice = empty_helper || empty_late || (empty_whole && empty_helper_seen && expr_agg);
+                    empty_helper_seen |= empty_helper;
+                    kept_if |= empty_choice;
                     /* A singleton literal beside a scalar, alone, sets
                      * the height itself. Beside rows it spreads (#2335). */
                     if (helper_if && nc_max == 1 && expr->len == 4) {
@@ -74789,7 +76011,7 @@ by_dict_done:
                             expr_reads_no_column(es[2], tbl) && expr_reads_no_column(es[3], tbl))
                             bcast_len = 1;
                     }
-                    int whole_verb = helper_agg || helper_if ||
+                    int whole_verb = empty_late || helper_agg || helper_if ||
                                      (!expr_sj && (select_fallback_bulk_minmax(expr, tbl, nrows) ||
                                                    (!(nrows == 0 && (expr_reads_group_whole(expr, tbl) ||
                                                                      helper_reads_group_whole(expr, tbl))) &&
@@ -74914,7 +76136,7 @@ by_dict_done:
                             whole_verb = 1;
                             bcast_len = 1;
                         }
-                        expanded = !vector_if && (!(reduced ? query_expr_has_helper(expr) : has_helper) ||
+                        expanded = !vector_if && !kept_if && (!(reduced ? query_expr_has_helper(expr) : has_helper) ||
                                                   query_expr_effect_free_over(expr, g->table))
                                  ? query_inline_walk(expr, g->table, NULL, 0, 0, &inline_budget, false, &scope)
                                  : NULL;
@@ -74939,6 +76161,13 @@ by_dict_done:
                                           (!query_text_lets(x, 0) && query_calls_prior_if(x, &seen, &xb, 0));
                         }
                         if (!expanded) { ray_retain(expr); expanded = expr; }
+                        /* Only now is the helper binding final. A test still
+                         * reducing over the kept rows keeps its arms whole. */
+                        if ((plan & SELECT_IF_KEPT_ROWS) && where_expr && output_col > 0 && expanded != expr &&
+                            scope.table && !RAY_IS_ERR(scope.table) && if_kept_whole_if(expanded, scope.table)) {
+                            kept_if = true;
+                            whole_verb = 1;
+                        }
                         /* a helper's body written in place may bring in an
                          * aggregate of a source column it reads by name,
                          * such as an if's condition (#2142): reduced once
@@ -74991,7 +76220,10 @@ by_dict_done:
                                  * elementwise builtin makes of literals, (+ [1 2] 1):
                                  * the direct call on the kept rows gives it whole
                                  * (#2335) */
-                                ray_t* arm = !whole_verb && expr->type == RAY_LIST ? if_taken_arm(expr, dict_elems[i + 1], kid, eval_tbl, via_helper) : NULL;
+                                /* Leave the if intact for if_kept_empty_output,
+                                 * even when its taken arm is a whole verb. */
+                                ray_t* arm = !empty_choice && !whole_verb && expr->type == RAY_LIST
+                                    ? if_taken_arm(expr, dict_elems[i + 1], kid, eval_tbl, via_helper) : NULL;
                                 if (arm && ((via_helper && if_twin_vec_form(arm, eval_tbl, 0, NULL)) || is_whole_column_projection(arm, eval_tbl))) { expr = arm; whole_verb = 1; }
                             }
                             /* a collection made of operands that read no row,
@@ -75007,7 +76239,9 @@ by_dict_done:
                             /* a lambda written in place that the inliner wrote
                              * into the query, past the first output that keeps
                              * the rows: read as the named helper is (#2214) */
-                            col = RAY_UNLIKELY(taken_err != NULL) ? taken_err
+                            col = (plan & SELECT_IF_KEPT_ROWS) && where_expr && !helper_if && !kept_if && !taken_err && output_col > 0
+                                ? if_kept_late_output(expr, eval_tbl, from_expr, nrows) : NULL;
+                            if (!col) col = RAY_UNLIKELY(taken_err != NULL) ? taken_err
                                 : RAY_UNLIKELY(has_helper && first_row_i >= 0 && i > first_row_i) && nrows > 0 &&
                                   (out_len < 0 || out_len == nrows) && !reduced && !expr_in && !if_cell && !expanded_src
                                 ? select_literal_col(user_fn ? closure_out(dict_elems[i + 1]) : NULL, dict_elems[i + 1], expanded,
@@ -75037,7 +76271,10 @@ by_dict_done:
                                               (dict_alias || !ray_is_atom(expr)) && !expr_agg;
                                 ray_t* first_arg = one_value && expr_agg && !whole_verb
                                     ? keyless_temporal_first(g, result, expr) : NULL;
-                                col = helper_if ? eval_helper_if(expr, eval_tbl, NULL, &empty_one, empty_lone)
+                                col = empty_choice
+                                    ? if_kept_empty_output(expr, eval_tbl, kid, empty_helper)
+                                    : kept_if ? eval_expr_whole_column_impl(expr, eval_tbl)
+                                    : helper_if ? eval_helper_if(expr, eval_tbl, NULL, &empty_one, empty_lone)
                                     : first_arg ? eval_temporal_first(first_arg, eval_tbl)
                                     : at_row0 ? eval_expr_per_row_impl(expr, eval_tbl, 1)
                                     : (one_value && !whole_verb && expr_agg) || helper_agg || late_whole
@@ -78686,7 +79923,7 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
                 return cerr;
             }
             g_rowif_read_raised = false;
-            out = eval_expr_per_row_pass(x, sub, nrows, true);
+            out = eval_expr_per_row_pass(x, sub, nrows, true, 0);
             read_raised = g_rowif_read_raised;
             g_rowif_read_raised = false;
             if (expand) ray_release(x);

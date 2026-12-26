@@ -1,0 +1,549 @@
+;; Under a where:, an if whose conditions are one value and whose arms read
+;; no row gives the arm the kept rows take, whole, at any length: the
+;; direct call on the kept rows, and the select from those rows filtered
+;; first (#3154).  A vector arm as long as the table was read as the
+;; column the where: filters, [10 30], and one of another length was the
+;; `length` error.  A bare literal, an if with a column arm and an if per
+;; row keep the rows before the where:.
+(set T (table [i] (list [1 2 3])))
+(set h (fn [x] (if (== (sum x) 4) [10 20 30] 0)))
+(set K (select {from: T where: (!= i 2)}))
+
+;; the issue: the helper, the if written in place, a lambda written in
+;; place, the direct call and the select from the kept rows agree
+(h [1 3]) -- [10 20 30]
+(at (select {r: (h i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (h i) from: (select {from: T where: (!= i 2)})}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 4) [10 20 30] 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 4) [10 20 30] 0) from: K}) 'r) -- [10 20 30]
+(at (select {r: ((fn [x] (if (== (sum x) 4) [10 20 30] 0)) i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+
+;; at the kept rows' length and at another length, written and through a
+;; helper, beside a constant or an aggregate arm: none raises length
+(set h2 (fn [x] (if (== (sum x) 4) [10 20] 0)))
+(set h4 (fn [x] (if (== (sum x) 4) [10 20 30 40] 0)))
+(set ha (fn [x] (if (== (sum x) 4) [10 20 30] (sum x))))
+(h2 [1 3]) -- [10 20]
+(at (select {r: (h2 i) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (if (== (sum i) 4) [10 20] 0) from: T where: (!= i 2)}) 'r) -- [10 20]
+(h4 [1 3]) -- [10 20 30 40]
+(at (select {r: (h4 i) from: T where: (!= i 2)}) 'r) -- [10 20 30 40]
+(at (select {r: (if (== (sum i) 4) [10 20 30 40] 0) from: T where: (!= i 2)}) 'r) -- [10 20 30 40]
+(at (select {r: (ha i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 4) [10 20 30] (sum i)) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 4) [10 20] (sum i)) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (if (== (sum i) 4) [10 20 30 40] (sum i)) from: T where: (!= i 2)}) 'r) -- [10 20 30 40]
+(at (select {r: ((fn [x] (if (== (sum x) 4) [10 20] (sum x))) i) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: ((fn [x] (if (== (sum x) 4) [10 20 30 40] (sum x))) i) from: T where: (!= i 2)}) 'r) -- [10 20 30 40]
+;; a helper of two parameters, one handed an atom
+(set hp (fn [x y] (if (== (sum x) 4) [10 20 30] y)))
+(at (select {r: (hp i 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+;; an effect in the arm taken, through a helper or written: once, the same
+(set n 0)
+(set he (fn [x] (if (== (sum x) 4) (do (set n (+ n 1)) [10 20 30]) 0)))
+(at (select {r: (he i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 4) (do (set n (+ n 1)) [10 20]) 0) from: T where: (!= i 2)}) 'r) -- [10 20]
+n -- 2
+;; two literal arms, a name holding the vector, a later condition, a
+;; condition of no column
+(set V3 [10 20 30])
+(at (select {r: (if (== (sum i) 99) [10 20 30] [1 2 3]) from: T where: (!= i 2)}) 'r) -- [1 2 3]
+(at (select {r: (if (== (sum i) 4) V3 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (> (sum i) 50) 0 (== (sum i) 4) [10 20 30] 9) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if true [10 20 30] 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+;; a where: keeping every row: the same
+(at (select {r: (if (== (sum i) 6) [10 20 30] 0) from: T where: (> i 0)}) 'r) -- [10 20 30]
+
+;; the kept rows take the other arm: its one value, written or through the
+;; helper, as the helper gave it, not the vector arm's length
+(at (select {r: (h i) from: T where: (> i 0)}) 'r) -- [0]
+(at (select {r: (if (== (sum i) 99) [10 20 30] 0) from: T where: (!= i 2)}) 'r) -- [0]
+(at (select {r: (if (== (sum i) 99) [10 20 30] (sum i)) from: T where: (!= i 2)}) 'r) -- [4]
+(at (select {r: (ha i) from: T where: (> i 0)}) 'r) -- [6]
+
+;; a where: keeping no row: the direct call on no rows, the whole vector,
+;; not no row nor length
+(set h0 (fn [x] (if (== (sum x) 0) [10 20 30] 0)))
+(h0 (take [1] 0)) -- [10 20 30]
+(at (select {r: (h0 i) from: T where: (> i 9)}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 0) [10 20 30] 0) from: T where: (> i 9)}) 'r) -- [10 20 30]
+(at (select {r: (if (== (count i) 0) [10 20 30] (sum i)) from: T where: (> i 9)}) 'r) -- [10 20 30]
+(at (select {r: (if true [10 20 30] 0) from: T where: (> i 9)}) 'r) -- [10 20 30]
+(at (select {r: (h0 i) from: (select {from: T where: (> i 9)})}) 'r) -- [10 20 30]
+
+;; beside an output of the kept rows, as from the rows filtered first: a
+;; vector of their length stands beside them, one of the table's raises
+(value (select {a: i r: (h2 i) from: T where: (!= i 2)})) -- (list [1 3] [10 20])
+(value (select {a: i r: (if (== (sum i) 4) [10 20] 0) from: T where: (!= i 2)})) -- (list [1 3] [10 20])
+(select {a: i r: (h i) from: T where: (!= i 2)}) !- domain
+(select {a: i r: (h i) from: K}) !- domain
+(select {a: i r: (if (== (sum i) 4) [10 20 30] 0) from: T where: (!= i 2)}) !- domain
+
+;; a where: with an effect runs once
+(set n 0)
+(set wk (fn [x] (set n (+ n 1)) (!= x 2)))
+(at (select {r: (h i) from: T where: (wk i)}) 'r) -- [10 20 30]
+n -- 1
+(at (select {r: (if (== (sum i) 4) [10 20 30] 0) from: T where: (wk i)}) 'r) -- [10 20 30]
+n -- 2
+
+;; unchanged: a bare literal is read against the rows before the where:,
+;; and so is an if per row, an if with a column arm, and arithmetic of a
+;; column and a vector; the update and by: as before
+(at (select {r: [10 20 30] from: T where: (!= i 2)}) 'r) -- [10 30]
+(select {r: [10 20] from: T where: (!= i 2)}) !- length
+(at (select {r: (if (> i 1) [10 20 30] 0) from: T where: (!= i 2)}) 'r) -- [0 30]
+(at (select {r: (+ i V3) from: T where: (!= i 2)}) 'r) -- [11 33]
+(at (select {r: (if (> (count i) 99) i [1 2]) from: T where: (> i 1)}) 'r) !- length
+(at (select {r: (if (> (count i) 99) i [1 2 3]) from: T where: (> i 1)}) 'r) -- [2 3]
+(at (update {r: (if (== (sum i) 4) [10 20 30] 0) from: T where: (!= i 2)}) 'r) -- [10 0Nl 30]
+(at (update {r: (h i) from: T where: (!= i 2)}) 'r) -- [10 0Nl 30]
+(at (select {r: (h i) from: T where: (!= i 2) by: i}) 'r) -- [0 0]
+(at (select {r: (if (== (sum i) 4) [10 20 30] 0) from: T where: (!= i 2) by: i}) 'r) -- [0 0]
+
+;; the arm not taken is never built: the same bytes whatever its size,
+;; through the helper and written in place
+(set hb (fn [x] (if (== (sum x) 4) [10 20 30] (sum (til 16)))))
+(set _a (.mem.ts (select {r: (hb i) from: T where: (!= i 2)})))
+(set hb (fn [x] (if (== (sum x) 4) [10 20 30] (sum (til 100000)))))
+(set _b (.mem.ts (select {r: (hb i) from: T where: (!= i 2)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(set hb (fn [x] (if (== (sum x) 99) (til 16) 0)))
+(set _a (.mem.ts (select {r: (hb i) from: T where: (!= i 2)})))
+(set hb (fn [x] (if (== (sum x) 99) (til 100000) 0)))
+(set _b (.mem.ts (select {r: (hb i) from: T where: (!= i 2)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(set _a (.mem.ts (select {r: (if (== (sum i) 99) (til 16) 0) from: T where: (!= i 2)})))
+(set _b (.mem.ts (select {r: (if (== (sum i) 99) (til 100000) 0) from: T where: (!= i 2)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(set _a (.mem.ts (select {r: (if (== (sum i) 0) [10 20 30] (til 16)) from: T where: (> i 9)})))
+(set _b (.mem.ts (select {r: (if (== (sum i) 0) [10 20 30] (til 100000)) from: T where: (> i 9)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+
+;; a helper reading a global: its inlining writes the value in, quoted,
+;; and reads it as the if written in place does
+(set V2 [10 20])
+(set A4 4)
+(set g1 (fn [x] (if (== (sum x) 4) V3 0)))
+(set g2 (fn [x] (if (== (sum x) 4) V2 0)))
+(set g3 (fn [x] (if (== (sum x) 4) ['u 'v 'w] 'q)))
+(set g4 (fn [x] (if (== (sum x) 4) [10 20] A4)))
+(set g5 (fn [x] (if (== (sum x) A4) [10 20] 0)))
+(set g6 (fn [x] (if (== (sum x) 0) V3 0)))
+(set gs (fn [x] (if (== (sum x) 4) "abc" "z")))
+(g1 [1 3]) -- [10 20 30]
+(at (select {r: (g1 i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (g2 i) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (g3 i) from: T where: (!= i 2)}) 'r) -- ['u 'v 'w]
+(at (select {r: (g3 i) from: K}) 'r) -- ['u 'v 'w]
+(at (select {r: (g4 i) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (g5 i) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (g6 i) from: T where: (> i 9)}) 'r) -- [10 20 30]
+(at (select {r: (gs i) from: T where: (!= i 2)}) 'r) -- (at (select {r: (gs i) from: K}) 'r)
+(at (select {r: (g1 i) from: T where: (> i 0)}) 'r) -- [0]
+(at (select {r: (g4 i) from: T where: (> i 0)}) 'r) -- [4]
+
+;; a test that reads a set, a range or a vector of another length than the
+;; table whole is one value too
+(set BIG (til 40))
+(at (select {r: (if (in (sum i) [4 5]) [10 20] 0) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (if (not-in (sum i) [4 5]) 0 [10 20]) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (if (within (sum i) [3 5]) [10 20] 0) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (if (in (sum i) [4 5]) V3 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (> (count BIG) 2) V3 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (> (sum i) (count BIG)) 0 V3) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(set gi (fn [x] (if (in (sum x) [4 5]) V3 0)))
+(at (select {r: (gi i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+;; a test per row is not: the rows before the where:, as before
+(at (select {r: (if (in i [1 2]) [10 20 30] 0) from: T where: (!= i 2)}) 'r) -- [10 0]
+
+;; tests that read no column keep the shape of an output of no aggregate,
+;; a value for each kept row, and none over no rows
+(count (select {r: (if false (til 3) 42) from: T where: (> i 9)})) -- 0
+(at (select {r: (if false (til 3) 42) from: T where: (!= i 2)}) 'r) -- [42 42]
+
+;; an if in an arm is read so too: the arm it takes, one value as one
+(at (select {r: (if (> (sum i) 100) 0 (if (== (sum i) 99) BIG 7)) from: T where: (!= i 2)}) 'r) -- [7]
+(at (select {r: (if (> (sum i) 100) 0 (if (== (sum i) 4) V3 7)) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(set gn (fn [x] (if (> (sum x) 100) 0 (if (== (sum x) 99) BIG 7))))
+(gn [1 3]) -- 7
+(at (select {r: (gn i) from: T where: (!= i 2)}) 'r) -- [7]
+
+;; beside a helper of the rows, in either order, as beside the column it
+;; reads; beside a running call or a vector, the rows before the where:
+(set h1 (fn [x] (+ x 1)))
+(value (select {a: (h1 i) r: (g2 i) from: T where: (!= i 2)})) -- (list [2 4] [10 20])
+(value (select {r: (g2 i) a: (h1 i) from: T where: (!= i 2)})) -- (list [10 20] [2 4])
+(value (select {a: (h1 i) r: (if (== (sum i) 4) V2 0) from: T where: (!= i 2)})) -- (list [2 4] [10 20])
+(select {a: (h1 i) r: (g1 i) from: T where: (!= i 2)}) !- domain
+(select {r: (g1 i) a: (h1 i) from: T where: (!= i 2)}) !- domain
+(value (select {a: (sums i) r: (if (== (sum i) 4) V3 0) from: T where: (!= i 2)})) -- (list [1 6] [10 30])
+(value (select {a: [1 2 3] r: (if (== (sum i) 4) V3 0) from: T where: (!= i 2)})) -- (list [1 3] [10 30])
+;; only an output that is the if itself: one inside arithmetic is read as
+;; before
+(at (select {r: (+ (if (== (sum i) 4) V3 0) 1) from: T where: (!= i 2)}) 'r) -- [11 31]
+
+;; the arm not taken is never built through a helper reading globals, nor
+;; the vector a test reads
+(set S16 (til 16))
+(set SBIG (til 100000))
+(set gq (fn [x] (if (== (sum x) 99) S16 V3)))
+(set _a (.mem.ts (select {r: (gq i) from: T where: (!= i 2)})))
+(set gq (fn [x] (if (== (sum x) 99) SBIG V3)))
+(set _b (.mem.ts (select {r: (gq i) from: T where: (!= i 2)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(set _a (.mem.ts (select {r: (if (> (sum i) 100) 0 (if (== (sum i) 99) (til 16) 7)) from: T where: (!= i 2)})))
+(set _b (.mem.ts (select {r: (if (> (sum i) 100) 0 (if (== (sum i) 99) (til 100000) 7)) from: T where: (!= i 2)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+
+;; the kept rows hold only the columns the outputs read: a wide table
+;; costs no more than a narrow one
+(set W1 (table [c] (list (til 100000))))
+(set W8 (table [c d e f g h j k] (list (til 100000) (til 100000) (til 100000) (til 100000) (til 100000) (til 100000) (til 100000) (til 100000))))
+(at (select {r: (if (> (sum c) 0) V3 0) from: W8 where: (> c 10)}) 'r) -- [10 20 30]
+(set _a (.mem.ts (select {r: (if (> (sum c) 0) V3 0) from: W1 where: (> c 10)})))
+(set _b (.mem.ts (select {r: (if (> (sum c) 0) V3 0) from: W8 where: (> c 10)})))
+(< (- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) 100000) -- true
+(set _b (.mem.ts (select {r: (if (> (count d) 0) V3 0) from: W8 where: (> c 10)})))
+(< (- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) 1000000) -- true
+;; nor an arm a test of no column does not take
+(set _a (.mem.ts (select {r: (if (== A4 5) (til 16) V3) from: T where: (!= i 2)})))
+(set _b (.mem.ts (select {r: (if (== A4 5) (til 100000) V3) from: T where: (!= i 2)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+
+;; a column a local hides is not the column: the kept rows read the local
+(set T2 (table [i j] (list [1 2 3] [4 5 6])))
+((fn [j] (at (select {r: (if (== (sum i) 4) V3 0) from: T2 where: (!= i 2)}) 'r)) 0) -- [10 20 30]
+((fn [j] (at (select {r: (if (== (sum j) 0) V3 0) from: T2 where: (!= i 2)}) 'r)) 0) -- [10 20 30]
+((fn [j] (value (select {a: i r: (if (== (sum i) 4) V2 0) from: T2 where: (!= i 2)}))) 0) -- (list [1 3] [10 20])
+
+;; a test that is itself an if, an if or a membership inside a test's
+;; aggregate, and an arm that is a running call of a vector that is no
+;; column: the arm taken whole, at the table's length and at the kept
+;; rows', written and through a helper, as the select from the kept rows
+(at (select {r: (if (== (sum (if (> i 1) i 0)) 3) V3 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum (if (> i 1) i 0)) 3) V2 0) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (if (if (> (sum i) 3) true false) V3 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (if (> (sum i) 3) true false) V2 0) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (if (> (sum (in i [1 3 5])) 0) V3 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (> (sum (in i [1 3 5])) 0) V2 0) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (if (> (sum (in i [1 3])) 0) V3 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 4) (sums V3) 0) from: T where: (!= i 2)}) 'r) -- [10 30 60]
+(at (select {r: (if (== (sum i) 4) (sums V2) 0) from: T where: (!= i 2)}) 'r) -- [10 30]
+(at (select {r: (if (== (sum i) 4) (fills V3) 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 4) (fills V2) 0) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (if (== (sum i) 4) (deltas V3) 0) from: T where: (!= i 2)}) 'r) -- (deltas V3)
+(at (select {r: (if (== (sum i) 4) (deltas V2) 0) from: T where: (!= i 2)}) 'r) -- (deltas V2)
+(at (select {r: (if (== (sum (if (> i 1) i 0)) 3) V3 0) from: K}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 4) (sums V3) 0) from: K}) 'r) -- [10 30 60]
+(set c1 (fn [x] (if (== (sum (if (> x 1) x 0)) 3) V3 0)))
+(set c2 (fn [x] (if (== (sum (if (> x 1) x 0)) 3) V2 0)))
+(set c3 (fn [x] (if (if (> (sum x) 3) true false) V3 0)))
+(set c4 (fn [x] (if (if (> (sum x) 3) true false) V2 0)))
+(set c5 (fn [x] (if (> (sum (in x [1 3 5])) 0) V3 0)))
+(set c6 (fn [x] (if (> (sum (in x [1 3 5])) 0) V2 0)))
+(set c7 (fn [x] (if (== (sum x) 4) (sums V3) 0)))
+(set c8 (fn [x] (if (== (sum x) 4) (sums V2) 0)))
+(set c9 (fn [x] (if (== (sum x) 4) (fills V3) 0)))
+(set c10 (fn [x] (if (== (sum x) 4) (deltas V3) 0)))
+(c1 [1 3]) -- [10 20 30]
+(c8 [1 3]) -- [10 30]
+(at (select {r: (c1 i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (c2 i) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (c3 i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (c4 i) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (c5 i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (c6 i) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (c7 i) from: T where: (!= i 2)}) 'r) -- [10 30 60]
+(at (select {r: (c8 i) from: T where: (!= i 2)}) 'r) -- [10 30]
+(at (select {r: (c9 i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (c10 i) from: T where: (!= i 2)}) 'r) -- (c10 [1 3])
+;; over no rows, the direct call on no rows
+(at (select {r: (c7 i) from: T where: (> i 9)}) 'r) -- [0]
+(at (select {r: (if (== (sum i) 0) (sums V3) 0) from: T where: (> i 9)}) 'r) -- [10 30 60]
+;; beside an aggregate, as from the kept rows; beside a column, a running
+;; arm of the kept rows' length stands, one of the table's raises
+(value (select {a: (sum i) r: (if (== (sum i) 4) (sums V3) 0) from: T where: (!= i 2)})) -- (value (select {a: (sum i) r: (if (== (sum i) 4) (sums V3) 0) from: K}))
+(value (select {a: i r: (if (== (sum i) 4) (sums V2) 0) from: T where: (!= i 2)})) -- (list [1 3] [10 30])
+(select {a: i r: (if (== (sum i) 4) (sums V3) 0) from: T where: (!= i 2)}) !- domain
+;; the arm not taken is still never built
+(set _a (.mem.ts (select {r: (if (== (sum (if (> i 1) i 0)) 99) (sums (til 16)) 0) from: T where: (!= i 2)})))
+(set _b (.mem.ts (select {r: (if (== (sum (if (> i 1) i 0)) 99) (sums (til 100000)) 0) from: T where: (!= i 2)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(set _a (.mem.ts (select {r: (if (> (sum (in i [1 3 5])) 0) V3 (fills (til 16))) from: T where: (!= i 2)})))
+(set _b (.mem.ts (select {r: (if (> (sum (in i [1 3 5])) 0) V3 (fills (til 100000))) from: T where: (!= i 2)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+
+;; outside the forms select.md lists, the rows before the where:, as
+;; before: a test reading another output, an if inside a do, a running
+;; call of a column in a test
+(at (select {a: (sum i) r: (if (== a 4) V3 0) from: T where: (!= i 2)}) 'r) -- [10 30]
+(at (select {r: (do (if (== (sum i) 4) V3 0)) from: T where: (!= i 2)}) 'r) -- [10 30]
+(at (select {r: (if (> (last (sums i)) 3) V3 0) from: T where: (!= i 2)}) 'r) -- [10 30]
+
+;; an arm that is a running call over an aggregate of a column, and a
+;; windowed call (msum, mavg, mmax), written and through a helper: the
+;; aggregate reads the kept rows, the call runs over its argument whole,
+;; as the direct call and the select from the kept rows give it
+(set s1 (fn [x] (if (== (sum x) 4) (sums (* V3 (count x))) 0)))
+(set s2 (fn [x] (if (== (sum x) 4) (fills (+ V2 (max x))) 0)))
+(set s3 (fn [x] (if (== (sum x) 4) (msum 2 V3) 0)))
+(set s4 (fn [x] (if (== (sum x) 4) (msum 1 V2) 0)))
+(set s5 (fn [x] (if (== (sum x) 4) (mavg 2 V3) 0)))
+(set s6 (fn [x] (if (== (sum x) 4) (mmax 2 (- V2 (count x))) 0)))
+(s1 [1 3]) -- [20 60 120]
+(s2 [1 3]) -- [13 23]
+(s3 [1 3]) -- [10 30 50]
+(s4 [1 3]) -- [10 20]
+(s5 [1 3]) -- [10.0 15.0 25.0]
+(s6 [1 3]) -- [8 18]
+(at (select {r: (if (== (sum i) 4) (sums (* V3 (count i))) 0) from: T where: (!= i 2)}) 'r) -- [20 60 120]
+(at (select {r: (if (== (sum i) 4) (fills (+ V2 (max i))) 0) from: T where: (!= i 2)}) 'r) -- [13 23]
+(at (select {r: (if (== (sum i) 4) (msum 2 V3) 0) from: T where: (!= i 2)}) 'r) -- [10 30 50]
+(at (select {r: (if (== (sum i) 4) (msum 1 V2) 0) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (if (== (sum i) 4) (mavg 2 V3) 0) from: T where: (!= i 2)}) 'r) -- [10.0 15.0 25.0]
+(at (select {r: (if (== (sum i) 4) (mmax 2 (- V2 (count i))) 0) from: T where: (!= i 2)}) 'r) -- [8 18]
+(at (select {r: (s1 i) from: T where: (!= i 2)}) 'r) -- [20 60 120]
+(at (select {r: (s2 i) from: T where: (!= i 2)}) 'r) -- [13 23]
+(at (select {r: (s3 i) from: T where: (!= i 2)}) 'r) -- [10 30 50]
+(at (select {r: (s4 i) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (s5 i) from: T where: (!= i 2)}) 'r) -- [10.0 15.0 25.0]
+(at (select {r: (s6 i) from: T where: (!= i 2)}) 'r) -- [8 18]
+(at (select {r: (s1 i) from: K}) 'r) -- [20 60 120]
+(at (select {r: (s2 i) from: K}) 'r) -- [13 23]
+(at (select {r: (s3 i) from: K}) 'r) -- [10 30 50]
+(at (select {r: (s6 i) from: K}) 'r) -- [8 18]
+;; over no rows, the direct call on no rows
+(set s0 (fn [x] (if (== (sum x) 0) (sums (* V3 (count x))) 0)))
+(s0 (take [1] 0)) -- [0 0 0]
+(at (select {r: (s0 i) from: T where: (> i 9)}) 'r) -- [0 0 0]
+(at (select {r: (if (== (sum i) 0) (msum 2 V3) 0) from: T where: (> i 9)}) 'r) -- [10 30 50]
+;; beside a column, the kept rows' length stands
+(value (select {a: i r: (if (== (sum i) 4) (sums (* V2 (count i))) 0) from: T where: (!= i 2)})) -- (list [1 3] [20 60])
+(value (select {a: i r: (s4 i) from: T where: (!= i 2)})) -- (list [1 3] [10 20])
+;; still the rows before the where:: a running call of a bare column in an
+;; arm, of a column under an aggregate in a test, and beside the if; a
+;; helper of a windowed call of a column outside an if
+(at (select {r: (if (== (sum i) 4) (sums (* V3 i)) 0) from: T where: (!= i 2)}) 'r) -- [10 140]
+(at (select {r: (if (> (sum (sums i)) 5) V3 0) from: T where: (!= i 2)}) 'r) -- [10 30]
+(at (select {a: (sums i) r: (if (== (sum i) 4) V3 0) from: T where: (!= i 2)}) 'r) -- [10 30]
+(set hm (fn [x] (msum 2 x)))
+(at (select {r: (hm i) from: T where: (!= i 2)}) 'r) -- [1 5]
+;; the arm not taken is still never built
+(set _a (.mem.ts (select {r: (if (== (sum i) 99) (msum 2 (til 16)) 0) from: T where: (!= i 2)})))
+(set _b (.mem.ts (select {r: (if (== (sum i) 99) (msum 2 (til 100000)) 0) from: T where: (!= i 2)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(set m1 (fn [x] (if (== (sum x) 99) (sums (* (til 16) (count x))) 0)))
+(set m2 (fn [x] (if (== (sum x) 99) (sums (* (til 100000) (count x))) 0)))
+(set _a (.mem.ts (select {r: (m1 i) from: T where: (!= i 2)})))
+(set _b (.mem.ts (select {r: (m2 i) from: T where: (!= i 2)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+
+;; a test's aggregate of a free vector as long as the table reads its kept
+;; rows, as a column (#2088): that picks the arm, which is still whole
+(set W3 [1 2 3])
+(at (select {r: (if (== (sum W3) 4) V3 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum W3) 4) V2 0) from: T where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (if (== (sum W3) 6) V3 0) from: T where: (!= i 2)}) 'r) -- [0]
+
+;; a helper's test that aggregates a free vector as long as the table reads
+;; its kept rows, as the if written in the query does: it picks the arm,
+;; and a windowed arm is still whole, at each length, taken or not
+(set W3 [1 2 3])
+(set V4 [10 20 30 40])
+(set g2 (fn [x] (if (== (sum (+ W3 x)) 8) (msum 2 V2) 0)))
+(set g3 (fn [x] (if (== (sum (+ W3 x)) 8) (msum 2 V3) 0)))
+(set g4 (fn [x] (if (== (sum (+ W3 x)) 8) (msum 2 V4) 0)))
+(set j2 (fn [x] (if (== (sum W3) 4) (msum 2 V2) 0)))
+(set j3 (fn [x] (if (== (sum W3) 4) (msum 2 V3) 0)))
+(set j4 (fn [x] (if (== (sum W3) 4) (msum 2 V4) 0)))
+(set n2 (fn [x] (if (== (sum W3) 6) (msum 2 V2) 0)))
+(set n3 (fn [x] (if (== (sum (+ W3 x)) 12) (msum 2 V3) 0)))
+(set n4 (fn [x] (if (== (sum W3) 6) (msum 2 V4) 0)))
+(at (select {r: (if (== (sum (+ W3 i)) 8) (msum 2 V3) 0) from: T where: (!= i 2)}) 'r) -- [10 30 50]
+(at (select {r: (if (== (sum W3) 4) (msum 2 V2) 0) from: T where: (!= i 2)}) 'r) -- [10 30]
+(at (select {r: (g2 i) from: T where: (!= i 2)}) 'r) -- [10 30]
+(at (select {r: (g3 i) from: T where: (!= i 2)}) 'r) -- [10 30 50]
+(at (select {r: (g4 i) from: T where: (!= i 2)}) 'r) -- [10 30 50 70]
+(at (select {r: (j2 i) from: T where: (!= i 2)}) 'r) -- [10 30]
+(at (select {r: (j3 i) from: T where: (!= i 2)}) 'r) -- [10 30 50]
+(at (select {r: (j4 i) from: T where: (!= i 2)}) 'r) -- [10 30 50 70]
+(at (select {r: (n2 i) from: T where: (!= i 2)}) 'r) -- [0]
+(at (select {r: (n3 i) from: T where: (!= i 2)}) 'r) -- [0]
+(at (select {r: (n4 i) from: T where: (!= i 2)}) 'r) -- [0]
+(at (select {r: (if (== (sum W3) 6) (msum 2 V4) 0) from: T where: (!= i 2)}) 'r) -- [0]
+;; its arm not taken is never built, through the helper too
+(set f1 (fn [x] (if (== (sum W3) 6) (msum 2 (til 16)) 0)))
+(set _a (.mem.ts (select {r: (f1 i) from: T where: (!= i 2)})))
+(set f1 (fn [x] (if (== (sum W3) 6) (msum 2 (til 100000)) 0)))
+(set _b (.mem.ts (select {r: (f1 i) from: T where: (!= i 2)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(at (select {r: (f1 i) from: T where: (!= i 2)}) 'r) -- [0]
+
+;; a where: that sets a global the helper reads: the helper reads it as the
+;; where: left it, which ran once, as written in place and the direct call
+(set V3 [10 20 30])
+(set nw 0)
+(set wk (fn [x] (set nw (+ nw 1)) (set V3 [99 88 77]) (!= x 2)))
+(set gv (fn [x] (if (== (sum x) 4) V3 0)))
+(at (select {r: (gv i) from: T where: (wk i)}) 'r) -- [99 88 77]
+nw -- 1
+(set V3 [10 20 30])
+(at (select {r: (if (== (sum i) 4) V3 0) from: T where: (wk i)}) 'r) -- [99 88 77]
+nw -- 2
+(set V3 [10 20 30])
+(set gm (fn [x] (if (== (sum x) 4) (msum 2 V3) 0)))
+(at (select {r: (gm i) from: T where: (wk i)}) 'r) -- [99 187 165]
+nw -- 3
+(set V3 [10 20 30])
+
+;; a test that reads no column is asked once, written as the truth it gave;
+;; an arm of one value is then that value for each kept row
+(at (select {r: (if (> (sum (til 100)) 1) V3 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if false (til 3) 42) from: T where: (!= i 2)}) 'r) -- [42 42]
+
+;; nine ifs, one in the arm of another, are read over the kept rows; a
+;; tenth reads the rows before the where:, its vector arm filtered
+(at (select {r: (if (== (sum i) 97) 0 (if (== (sum i) 96) 0 (if (== (sum i) 95) 0 (if (== (sum i) 94) 0 (if (== (sum i) 93) 0 (if (== (sum i) 92) 0 (if (== (sum i) 91) 0 (if (== (sum i) 90) 0 (if (== (sum i) 4) V3 0))))))))) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: ((fn [x] (if (== (sum x) 97) 0 (if (== (sum x) 96) 0 (if (== (sum x) 95) 0 (if (== (sum x) 94) 0 (if (== (sum x) 93) 0 (if (== (sum x) 92) 0 (if (== (sum x) 91) 0 (if (== (sum x) 90) 0 (if (== (sum x) 4) V3 0)))))))))) i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 98) 0 (if (== (sum i) 97) 0 (if (== (sum i) 96) 0 (if (== (sum i) 95) 0 (if (== (sum i) 94) 0 (if (== (sum i) 93) 0 (if (== (sum i) 92) 0 (if (== (sum i) 91) 0 (if (== (sum i) 90) 0 (if (== (sum i) 4) V3 0)))))))))) from: T where: (!= i 2)}) 'r) -- [10 30]
+(at (select {r: ((fn [x] (if (== (sum x) 98) 0 (if (== (sum x) 97) 0 (if (== (sum x) 96) 0 (if (== (sum x) 95) 0 (if (== (sum x) 94) 0 (if (== (sum x) 93) 0 (if (== (sum x) 92) 0 (if (== (sum x) 91) 0 (if (== (sum x) 90) 0 (if (== (sum x) 4) V3 0))))))))))) i) from: T where: (!= i 2)}) 'r) -- [10 30]
+
+;; the from: is evaluated once, the table it gave reused: through a helper
+;; whose test aggregates a free vector as long as the table too, so a
+;; source with an effect runs once and a nested select is not run again
+(set T (table [i] (list [1 2 3])))
+(set V3 [10 20 30])
+(set W3 [1 2 3])
+(set j3 (fn [x] (if (== (sum W3) 4) (msum 2 V3) 0)))
+(set n 0)
+(set src (fn [] (set n (+ n 1)) T))
+(at (select {r: (j3 i) from: (src) where: (!= i 2)}) 'r) -- [10 30 50]
+n -- 1
+(at (select {r: (j3 i) from: (do (set n (+ n 1)) T) where: (!= i 2)}) 'r) -- [10 30 50]
+n -- 2
+(at (select {r: (if (== (sum W3) 4) (msum 2 V3) 0) from: (src) where: (!= i 2)}) 'r) -- [10 30 50]
+n -- 3
+(at (select {r: (h i) from: (src) where: (!= i 2)}) 'r) -- [10 20 30]
+n -- 4
+;; a nested select as the source: the bytes of one run of it, not two
+(set NB (table [k v] (list (% (til 300000) 3) (til 300000))))
+(set W3 [1 2 3])
+(set _s (.mem.ts (select {i: (first v) from: NB by: k})))
+(set NS (select {i: (first v) from: NB by: k}))
+(set _a (.mem.ts (select {r: (j3 i) from: NS where: (!= i 1)})))
+(set _b (.mem.ts (select {r: (j3 i) from: (select {i: (first v) from: NB by: k}) where: (!= i 1)})))
+(< (- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) (+ (at _s 'allocated-bytes) 1000)) -- true
+
+;; a column named as the builtin a call runs: the call is still the
+;; builtin, as the select runs it, so the if reads no row (#3154)
+(set TS (table [i sum] (list [1 2 3] [7 8 9])))
+(set TC (table [i count] (list [1 2 3] [7 8 9])))
+(set hc (fn [x] (if (== (count x) 2) [10 20] 0)))
+(at (select {r: (h i) from: TS where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (if (== (sum i) 4) [10 20 30] 0) from: TS where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (h i) from: (select {from: TS where: (!= i 2)})}) 'r) -- [10 20 30]
+(at (select {r: (if (== (count i) 2) [10 20] 0) from: TC where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (hc i) from: TC where: (!= i 2)}) 'r) -- [10 20]
+(at (select {r: (hc i) from: (select {from: TC where: (!= i 2)})}) 'r) -- [10 20]
+;; such a column read as a value is still the column, which the where:
+;; filters
+(at (select {r: (if (== (sum count) 16) [10 20] 0) from: TC where: (!= i 2)}) 'r) -- [10 20]
+(value (select {a: sum r: (if (== (sum i) 4) [10 20] 0) from: TS where: (!= i 2)})) -- (list [7 9] [10 20])
+
+;; a helper's if of a constant test: the arm not taken, a windowed call of
+;; a vector, is never built, over two kept rows or none, and the arm taken
+;; is whole, as the direct call gives it (#3154)
+(set N 16)
+(set hm (fn [x] (if true [10 20 30] (msum 2 (til N)))))
+(at (select {r: (hm i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+(at (select {r: (hm i) from: T where: (> i 9)}) 'r) -- [10 20 30]
+(hm [1 3]) -- [10 20 30]
+(set _a (.mem.ts (select {r: (hm i) from: T where: (!= i 2)})))
+(set _a0 (.mem.ts (select {r: (hm i) from: T where: (> i 9)})))
+(set _w (.mem.ts (select {r: (if true [10 20 30] (msum 2 (til N))) from: T where: (!= i 2)})))
+(set N 100000)
+(set _b (.mem.ts (select {r: (hm i) from: T where: (!= i 2)})))
+(set _b0 (.mem.ts (select {r: (hm i) from: T where: (> i 9)})))
+(set _x (.mem.ts (select {r: (if true [10 20 30] (msum 2 (til N))) from: T where: (!= i 2)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(- (at _b0 'allocated-bytes) (at _a0 'allocated-bytes)) -- 0
+(- (at _x 'allocated-bytes) (at _w 'allocated-bytes)) -- 0
+(set hf (fn [x] (if false (msum 2 (til N)) [10 20 30])))
+(at (select {r: (hf i) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+
+;; a computed vector beside the if, (til 3) or (til 2), is read against the
+;; rows before the where:, as without the if, in either order: the if then
+;; keeps those rows too
+(set V3 [10 20 30])
+(at (select {r: (+ i (til 3)) from: T where: (!= i 2)}) 'r) -- [1 5]
+(at (select {r: (+ i (til 3)) b: (if (== (sum i) 99) V3 0) from: T where: (!= i 2)}) 'r) -- [1 5]
+(at (select {b: (if (== (sum i) 99) V3 0) r: (+ i (til 3)) from: T where: (!= i 2)}) 'r) -- [1 5]
+(at (select {r: (+ i (til 2)) from: T where: (!= i 2)}) 'r) -- (list [1 2] [3 4])
+(at (select {r: (+ i (til 2)) b: (if (== (sum i) 99) V3 0) from: T where: (!= i 2)}) 'r) -- (list [1 2] [3 4])
+(at (select {b: (if (== (sum i) 99) V3 0) r: (+ i (til 2)) from: T where: (!= i 2)}) 'r) -- (list [1 2] [3 4])
+(at (select {r: (til 2) b: (if (== (sum i) 99) V3 0) from: T where: (!= i 2)}) 'r) -- (list [0 1] [0 1])
+(at (select {b: (if (== (sum i) 99) V3 0) r: (til 2) from: T where: (!= i 2)}) 'r) -- (list [0 1] [0 1])
+;; a call of a column, (reverse i) or (as 'F64 i), stands beside the kept rows
+(value (select {b: (if (== (sum i) 4) [10 20] 0) r: (reverse i) from: T where: (!= i 2)})) -- (list [10 20] [3 1])
+(value (select {b: (if (== (sum i) 4) [10 20] 0) r: (+ i 1) from: T where: (!= i 2)})) -- (list [10 20] [2 4])
+
+;; a test that may be several values, (> (til 3) 0), is read against the
+;; rows before the where:, as before: the length error, or the cells of
+;; the original rows, written and through a helper
+(select {r: (if (> (til 3) 0) [10 20] 0) from: T where: (!= i 2)}) !- length
+(at (select {r: (if (> (til 3) 0) [10 20 30] 0) from: T where: (!= i 2)}) 'r) -- (list [0 10 10] [0 30 30])
+(select {r: (if (> (+ (til 3) (sum i)) 4) [10 20] 0) from: T where: (!= i 2)}) !- length
+(set hv (fn [x] (if (> (til 3) 0) [10 20] 0)))
+(set hv3 (fn [x] (if (> (til 3) 0) [10 20 30] 0)))
+(select {r: (hv i) from: T where: (!= i 2)}) !- length
+(at (select {r: (hv3 i) from: T where: (!= i 2)}) 'r) -- (list [0 10 10] [0 30 30])
+;; one of a row-wise builtin of one value, not, is one value
+(at (select {r: (if (not (== (sum i) 5)) V3 0) from: T where: (!= i 2)}) 'r) -- [10 20 30]
+
+;; a column named as a builtin only a call's head names is not read: the
+;; kept rows cost what they do with that column renamed
+(set TZ (table [i z] (list (til 10000) (til 10000))))
+(set TU (table [i sum] (list (til 10000) (til 10000))))
+(set _a (.mem.ts (select {r: (if (> (sum i) 0) V3 0) from: TZ where: (> i 5)})))
+(set _b (.mem.ts (select {r: (if (> (sum i) 0) V3 0) from: TU where: (> i 5)})))
+(- (at _b 'allocated-bytes) (at _a 'allocated-bytes)) -- 0
+(at (select {r: (if (> (sum i) 0) V3 0) from: TU where: (> i 5)}) 'r) -- [10 20 30]
+
+;; an if nested more than 16 calls deep, itself counted, reads the rows
+;; before the where:
+(at (select {r: (if (== (sum i) 4) (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg V3))))))))))))))) 0) from: T where: (!= i 2)}) 'r) -- [-10 -20 -30]
+(at (select {r: (if (== (sum i) 4) (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg V3)))))))))))))))) 0) from: T where: (!= i 2)}) 'r) -- [10 30]
+
+;; a literal as long as the table taken by an aggregate test is whole, as
+;; the direct call on the kept rows and the select from the rows filtered
+;; first give it, written in place or through a helper; text in the arm
+;; not taken changes nothing (#3215's fixture)
+(set t4 (table [x] (list [1 2 3 4])))
+(set p4 (fn [v] (> (max v) 3)))
+(if (> (max [1 3 4]) 3) [7 8 9 6] 0) -- [7 8 9 6]
+(at (select {r: (if (> (max x) 3) [7 8 9 6] 0) from: (select {from: t4 where: (!= x 2)})}) 'r) -- [7 8 9 6]
+(at (select {r: (if (> (max x) 3) [7 8 9 6] 0) from: t4 where: (!= x 2)}) 'r) -- [7 8 9 6]
+(at (select {r: (if (p4 x) [7 8 9 6] 0) from: t4 where: (!= x 2)}) 'r) -- [7 8 9 6]
+(at (select {r: ((fn [v] (if (p4 v) [7 8 9 6] 1.0)) x) from: t4 where: (!= x 2)}) 'r) -- [7 8 9 6]
+(at (select {r: (if (> (max x) 3) [7 8 9 6] 'z) from: t4 where: (!= x 2)}) 'r) -- [7 8 9 6]
+;; text in the arm not taken, a symbol or a string, written, through a
+;; helper test or a whole helper: the arm taken, as the direct call and the
+;; select from the rows filtered first give it; until 2026-12 the type error
+;; of an if whose branches mix I64 and SYM
+(if (p4 [1 3 4]) [7 8 9 6] 'z) -- [7 8 9 6]
+(at (select {r: (if (> (max x) 3) [7 8 9 6] 'z) from: (select {from: t4 where: (!= x 2)})}) 'r) -- [7 8 9 6]
+(at (select {r: (if (p4 x) [7 8 9 6] 'z) from: t4 where: (!= x 2)}) 'r) -- [7 8 9 6]
+(at (select {r: ((fn [v] (if (p4 v) [7 8 9 6] 'z)) x) from: t4 where: (!= x 2)}) 'r) -- [7 8 9 6]
+(at (select {r: (if (> (max x) 3) [7 8 9 6] "z") from: t4 where: (!= x 2)}) 'r) -- [7 8 9 6]
+;; the text arm taken is its one value, as the helper gives it
+(at (select {r: (if (> (max x) 9) [7 8 9 6] 'z) from: t4 where: (!= x 2)}) 'r) -- [z]
+(at (select {r: (if (p4 x) 'z [7 8 9 6]) from: t4 where: (!= x 2)}) 'r) -- [z]
+;; a quoted column name reads that column: the if reads a row and keeps the
+;; rows before the where:, its vector arm of another length an error
+(at (select {r: (if (> (sum x) 99) [1 2 5] 'x) from: t4 where: (> x 2)}) 'r) -- [3 4]
+(select {r: (if (> (sum x) 0) [1 2 5] 'x) from: t4 where: (> x 2)}) !- length
+;; the old reading, kept by naming the vector as a column
+(at (select {r: (if (> (max x) 3) V 'z) from: (update {V: [7 8 9 6] from: t4}) where: (!= x 2)}) 'r) -- [7 9 6]
+(at (select {r: (if (p4 x) [7 8 9 6] 0) from: t4 where: (> x 9)}) 'r) -- [0]
+(at (select {r: (if (> x 2) [7 8 9 6] 0) from: t4 where: (!= x 2)}) 'r) -- [0 9 6]

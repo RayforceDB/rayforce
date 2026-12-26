@@ -16,18 +16,20 @@
 (at (update {r: (+ [100 200 300] (count v3)) from: t where: (> a 10)}) 'r) -- [0Nl 202 302]
 (at (select {r: (+ [100 200 300] (count v3)) from: t where: (> a 10)}) 'r) -- [202 302]
 (at (update {r: (+ v3 (sum v3)) from: t where: (> a 10)}) 'r) -- [0Nl 25 26]
-;; a name a let or a parameter binds, as the select reads it
+;; a name a let or a parameter binds, as the select reads it (an if whose
+;; arms read no row is the select's exception: its arm taken is whole, #3154)
 (set G [100 200 300])
 ((fn [] (let L [100 200 300]) (at (update {r: (+ L (count a)) from: t where: (> a 10)}) 'r))) -- [0Nl 202 302]
 ((fn [] (let L [100 200 300]) (at (select {r: (+ L (count a)) from: t where: (> a 10)}) 'r))) -- [202 302]
 ((fn [L] (at (update {r: (+ L (count a)) from: t where: (> a 10)}) 'r)) [100 200 300]) -- [0Nl 202 302]
 ((fn [L] (at (update {r: (if (> (count a) 0) L 0) from: t where: (> a 10)}) 'r)) [100 200 300]) -- [0Nl 200 300]
-((fn [L] (at (select {r: (if (> (count a) 0) L 0) from: t where: (> a 10)}) 'r)) [100 200 300]) -- [200 300]
+((fn [L] (at (select {r: (if (> (count a) 0) L 0) from: t where: (> a 10)}) 'r)) [100 200 300]) -- [100 200 300]
 ;; a vector a closure captures is not read so: the length error
 ((fn [L] (do (set hc (fn [x] (+ L (count x)))) (update {r: (hc a) from: t where: (> a 10)}))) [100 200 300]) !- length
-;; an if's arm is read so too
+;; an if's arm is read so too in the update; the select gives the arm taken
+;; whole, as the select from the kept rows does (#3154)
 (at (update {r: (if (> (count a) 1) [100 200 300] [1 2 3]) from: t where: (> a 10)}) 'r) -- [0Nl 200 300]
-(at (select {r: (if (> (count a) 1) [100 200 300] [1 2 3]) from: t where: (> a 10)}) 'r) -- [200 300]
+(at (select {r: (if (> (count a) 1) [100 200 300] [1 2 3]) from: t where: (> a 10)}) 'r) -- [100 200 300]
 ;; an aggregate that reads no such vector: the kept rows, as the select
 ;; beside a column reads them
 (at (update {r: (+ [100 200 300] (count t)) from: t where: (> a 10)}) 'r) -- [0Nl 203 303]
@@ -97,19 +99,23 @@
 (select {r: (if (> (count t) 0) ['u 'v 'w] 0) from: t where: (> a 10)}) !- type
 (update {r: (if (> (count t) 0) [100 200 300] 0.5) from: t where: (> a 10)}) !- length
 (update {r: (if (> (count a) 0) [1.5 2.5 3.5] (* [1 2 3] 2)) from: t where: (> a 10)}) !- length
-;; an arm computed with the other's type is read as the kept rows too, as
-;; the select reads it: the arms' type is their values'
+;; an arm computed with the other's type is read as the kept rows too in
+;; the update: the arms' type is their values'.  The select gives the arm
+;; taken whole, as from the kept rows, which beside them raises (#3154)
 (at (update {r: (if (> (count t) 0) [100 200 300] (* [100 200 300] 2)) from: t where: (> a 10)}) 'r) -- [0Nl 200 300]
-(at (select {s: a r: (if (> (count t) 0) [100 200 300] (* [100 200 300] 2)) from: t where: (> a 10)}) 'r) -- [200 300]
+(select {s: a r: (if (> (count t) 0) [100 200 300] (* [100 200 300] 2)) from: t where: (> a 10)}) !- domain
+(at (select {r: (if (> (count t) 0) [100 200 300] (* [100 200 300] 2)) from: t where: (> a 10)}) 'r) -- [100 200 300]
 (set vf [1.5 2.5 3.5])
 (at (update {r: (if (> (count a) 0) vf (* vf 2)) from: t where: (> a 10)}) 'r) -- [0Nf 2.5 3.5]
-(at (select {r: (if (> (count a) 0) vf (* vf 2)) from: t where: (> a 10)}) 'r) -- [2.5 3.5]
+(at (select {r: (if (> (count a) 0) vf (* vf 2)) from: t where: (> a 10)}) 'r) -- [1.5 2.5 3.5]
 ;; an arm the select's if reads whole (a reverse, a cast, a plus the plan
-;; declines, a raise) gives no type: the update keeps its length error,
-;; as the select beside a column does
+;; declines, a raise) gives no type: the update keeps its length error.
+;; The select gives the arm taken whole (#3154), which beside the two kept
+;; rows of a is the ragged error, as with any arm of three
 (update {r: (if (> (count a) 0) [100 200 300] (reverse [100 200 300])) from: t where: (> a 10)}) !- length
 (at (select {r: (if (> (count a) 0) [100 200 300] (reverse [100 200 300])) from: t where: (> a 10)}) 'r) -- [100 200 300]
-(select {x: a r: (if (> (count a) 0) [100 200 300] (reverse [100 200 300])) from: t where: (> a 10)}) !- length
+(select {x: a r: (if (> (count a) 0) [100 200 300] (reverse [100 200 300])) from: t where: (> a 10)}) !- domain
+(select {x: a r: (if (> (count a) 0) [100 200 300] 0) from: t where: (> a 10)}) !- domain
 (update {r: (if (> (count a) 0) ['u 'v 'w] (reverse ['u 'v 'w])) from: t where: (> a 10)}) !- length
 (set VD (as 'DATE [1 2 3]))
 (update {r: (if (> (count a) 0) VD (as 'DATE [1 2 3])) from: t where: (> a 10)}) !- length
@@ -118,13 +124,15 @@
 (set VI [100 200 300])
 (set VS ['u 'v 'w])
 (update {r: (if (> (count a) 99) (neg VS) (* VI 2)) from: t where: (> a 10)}) !- length
-(select {x: a r: (if (> (count a) 99) (neg VS) (* VI 2)) from: t where: (> a 10)}) !- length
+;; the select's arm taken, whole beside the kept rows of a: ragged (#3154)
+(select {x: a r: (if (> (count a) 99) (neg VS) (* VI 2)) from: t where: (> a 10)}) !- domain
 ;; an arm that raises is never run to learn its type, and an arm that is
 ;; run leaves no raise, return or error trace behind: a later error in the
-;; same evaluation is its own, not the arm's raise
-(select {x: a r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) !- length
+;; same evaluation is its own, not the arm's raise.  The select's arm taken
+;; is whole beside the kept rows of a: ragged (#3154)
+(select {x: a r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) !- domain
 (update {r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) !- length
-(select {x: a r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) !- length
+(select {x: a r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) !- domain
 (do (try (update {r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) (fn [e] 0)) (at (try (as 'I64 "x") (fn [e] e)) 'code)) -- 'domain
 (do (try (update {r: (if (> (count a) 0) (raise "boom") (* VI 2)) from: t where: (> a 10)}) (fn [e] 0)) (at (try (as 'I64 "x") (fn [e] e)) 'code)) -- 'domain
 (do (try (update {r: (if (> (count a) 0) (* VI 2) (+ VI "a")) from: t where: (> a 10)}) (fn [e] 0)) (at (try (as 'I64 "x") (fn [e] e)) 'code)) -- 'domain
