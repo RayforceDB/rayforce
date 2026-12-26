@@ -57,6 +57,7 @@
  *   Bit  0x01       -RAY_STR atoms:  RAY_ATTR_STR_CELL (a string column's cell bound for a row)
  *   Bit  0x02       -RAY_STR atoms:  RAY_ATTR_STR_COLCELL (that cell's column is a STR vector)
  *   Bit  0x01       -RAY_SYM atoms:  RAY_ATTR_SYM_COLCELL (a SYM column's cell bound for a row)
+ *   Bit  0x02       internal RAY_LIST expressions: FV_LATE_ENLIST (query.c)
  *   Bit  0x02       -RAY_I64 atoms:  RAY_ATTR_GRAPH (ray_rel_t* CSR handle in .i64)
  *   Bit  0x04       -RAY_I64 atoms:  RAY_ATTR_HNSW (HNSW handle in .i64)
  *   Bit  0x08       vectors:         RAY_ATTR_HAS_INDEX (index ray_t* in aux[0..7])

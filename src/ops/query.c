@@ -35941,9 +35941,26 @@ static ray_t* eval_temporal_first(ray_t* first_arg, ray_t* tbl) {
     return r;
 }
 
+/* Direct keyless (sum (E)), after helper expansion (#3179). A named
+ * nullary helper left opaque can read the kept columns through eval or
+ * have effects. Run it once even for zero rows, never as a shape probe. */
+static bool select_opaque_sum(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* a = es[1];
+    if (!a || a->type != RAY_LIST || a->len != 1 || (a->attrs & ATTR_QUOTED)) return false;
+    ray_t* h = ((ray_t**)ray_data(a))[0];
+    return h && h->type == -RAY_SYM && head_calls_user_fn(h) &&
+           !query_head_bound(h->i64) && !query_head_col_hides(tbl, h->i64) &&
+           es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
+           !query_head_bound(es[0]->i64) && !query_head_col_hides(tbl, es[0]->i64) &&
+           agg_kernel_of_fn(agg_head_fn(es[0]->i64)) == OP_SUM;
+}
+
 /* `tbl` holds the rows where: keeps; `src_tbl` and `sel`, when where: ran
  * over a flat table, the rows before it and the selection that keeps them
  * (NULL otherwise). */
+#define FV_LATE_ENLIST 0x02
 static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_t dict_n,
                                       ray_t* tbl, ray_t* src_tbl, ray_t* sel,
                                       int64_t from_id, int64_t where_id,
@@ -36021,7 +36038,13 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
          * rows in order, as sel_compact reads them) */
         int64_t pre_rows = src_tbl ? ray_table_nrows(src_tbl)
                          : sel ? (int64_t)ray_rowsel_meta(sel)->nrows : nrows;
-        if (cell_r == 1 || (cell_r == 2 && (src = if_cell_direct(agg_src_expr, tbl)))) {
+        bool opaque_sum = uf == ray_sum_fn && agg_src_expr == agg_elems[1] && select_opaque_sum(val_expr, tbl);
+        if (uf == ray_count_fn && (val_expr->attrs & FV_LATE_ENLIST)) {
+            src = eval_expr_whole_column_impl(expr_is_enlist_call(agg_elems[1], tbl)
+                                               ? ((ray_t**)ray_data(agg_elems[1]))[1] : agg_src_expr, tbl);   /* not-a-table */
+        } else if (opaque_sum) {
+            src = eval_expr_whole_column_impl(agg_src_expr, tbl);
+        } else if (cell_r == 1 || (cell_r == 2 && (src = if_cell_direct(agg_src_expr, tbl)))) {
             column_free = true;
         } else if (edge && nrows > 0 && pre_rows >= nrows &&
                    edge_if_short_do(agg_src_expr, tbl, pre_rows, false)) {
@@ -36156,7 +36179,11 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             return src ? src : ray_error("domain", "select: failed to evaluate aggregation source");
         }
 
-        agg_value = edge && !column_free ? scalar_edge_skip_nulls(src, uf == ray_last_fn) : NULL;
+        agg_value = opaque_sum ? select_nested_reduce(OP_SUM, src, nrows)
+                  : edge && !column_free ? scalar_edge_skip_nulls(src, uf == ray_last_fn) : NULL;
+        /* An unsupported scalar is not a vector reduction: sum(atom) would silently return it. */
+        if (opaque_sum && !agg_value && src->type < 0)
+            agg_value = ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-src->type));
         if (!agg_value) agg_value = ray_sig_note(ray_fn_name(fn_obj), uf(src));
         ray_release(src);
         if (agg_value && !RAY_IS_ERR(agg_value) && ray_is_lazy(agg_value))
@@ -50842,6 +50869,7 @@ static ray_t* parted_flatten_read_cols(ray_t* dict, ray_t* tbl, bool keep_unread
 typedef struct {
     ray_t*         vecs;     /* LIST of the vectors, or NULL */
     ray_t*         names;    /* I64 vector of their private ids, or NULL */
+    ray_t*         dict;     /* original outputs, to distinguish v: v from a redefinition */
     const int64_t* aliases;
     int64_t        naliases;
     /* read as rows by a projection, outside any aggregate: there only a
@@ -50878,6 +50906,7 @@ typedef struct {
      * select: there a do keeps its old route, the refusal (#2555, #2563);
      * as does a do beside an arm of another type, which the form without
      * the effect types by both arms.  in_count: the counts entered. */
+    bool           late_heads;  /* where: or an earlier output may rebind a head */
     bool           upd;
     int            in_count;
     /* the output as written (fv_expr), and whether it has no effect: 0 not
@@ -51470,8 +51499,45 @@ static __attribute__((noinline)) void fv_by_after(ray_t* e, int64_t i, fv_cols_t
 }
 
 static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc);
+static ray_t* builtin_call1(ray_t* f, ray_t* x);
 
-/* The aggregate call `e`, whose arguments read no row (fv_agg_scan) and
+/* Internal RAY_LIST call, never a mark on the user's expression. */
+static inline bool fv_late_enlist(ray_t* e, ray_t* tbl) {
+    if (RAY_LIKELY(e->type != RAY_LIST || !(e->attrs & FV_LATE_ENLIST)) || e->len != 2) return false;
+    return agg_kernel_of_fn(fv_head_fn(e)) == OP_COUNT && expr_is_enlist_call(((ray_t**)ray_data(e))[1], tbl);   /* not-a-table */
+}
+
+/* A direct keyless (count (enlist v)) counts the kept column, not
+ * the singleton list a whole-column evaluation constructs (#3179).
+ * Only strip the constructor for a bare, unshadowed source column;
+ * leave computed arguments (including their errors) to the evaluator. */
+static ray_t* fv_count_enlist(ray_t* e, ray_t* tbl, const fv_cols_t* fc) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* a = es[1];
+    if (a->len != 2 || !expr_is_enlist_call(a, tbl)) return NULL;
+    ray_t** args = (ray_t**)ray_data(a);
+    ray_t* v = args[1];
+    if (v->type != -RAY_SYM || (v->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(v->i64) ||
+        !tbl_has_col(tbl, v->i64) || tbl_has_col(tbl, args[0]->i64)) return NULL;
+    for (int64_t i = 0; i < fc->naliases; i++) {
+        if (fc->aliases[i] == args[0]->i64 || fc->aliases[i] == es[0]->i64) return NULL;
+        if (fc->aliases[i] == v->i64) {
+            ray_t* prior = ray_dict_get(fc->dict, v);
+            if (!prior || RAY_IS_ERR(prior)) return prior;
+            bool same = prior->type == -RAY_SYM && !(prior->attrs & ATTR_QUOTED) && prior->i64 == v->i64;
+            ray_release(prior);
+            if (!same) return NULL;
+        }
+    }
+    /* Keep both names for the evaluator if a helper may run first.
+     * Mark only our own copy of this checked direct output (#3257). */
+    ray_t* r = builtin_call1(es[0], fc->late_heads ? a : v);
+    if (r && fc->late_heads) r->attrs |= FV_LATE_ENLIST;
+    return r ? r : ray_error("oom", NULL);
+}
+
+/* Normalize a direct enlist count first, even over no rows. Otherwise:
+ * the aggregate call `e`, whose arguments read no row (fv_agg_scan) and
  * hold a free vector of another length than the table's rows, walked as
  * fv_subst walks it, with each such vector it reads as rows, where it was
  * the length error, read through fv_vec_value_fn: a vector the query
@@ -51481,9 +51547,15 @@ static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc);
  * before. */
 static ray_t* fv_agg_direct(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
     int64_t nr = ray_table_nrows(tbl);
-    if (nr <= 0 || fc->agg_vf) return NULL;
     ray_t* f = fv_head_fn(e);
-    if (!f || fv_head_shadowed(e, tbl) || !agg_kernel_of_fn(f)) return NULL;
+    if (!f || fv_head_shadowed(e, tbl)) return NULL;
+    uint16_t op = agg_kernel_of_fn(f);
+    if (op == OP_COUNT && e->len == 2 && ((ray_t**)ray_data(e))[1]->type == RAY_LIST &&   /* not-a-table */
+        !fc->by && e == fc->src) {
+        ray_t* r = fv_count_enlist(e, tbl, fc);
+        if (r) return r;
+    }
+    if (!op || nr <= 0) return NULL;
     bool other = false;
     for (int64_t i = 1; i < e->len; i++)
         if (!fv_agg_scan(((ray_t**)ray_data(e))[i], tbl, fc, nr, &other, 1)) return NULL;
@@ -51777,7 +51849,7 @@ static ray_t* fv_subst_form(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
  * reads none: the private columns alone).  A new reference. */
 static ray_t* fv_add_cols(ray_t* tbl, const fv_cols_t* fc, ray_t* dict) {
     ray_t* t;
-    if (!table_has_parted_columns(tbl)) { ray_retain(tbl); t = tbl; }
+    if (!fv_cols_n(fc) || !table_has_parted_columns(tbl)) { ray_retain(tbl); t = tbl; }
     else {
         t = parted_flatten_read_cols(dict, tbl, true, NULL);
         if (t == tbl) {                     /* it reads no column of the table */
@@ -52048,7 +52120,9 @@ static bool select_nested_output(ray_t* src, ray_t* tbl, unsigned plan, int64_t 
 
 static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrows,
                                   unsigned plan, int64_t kid) {
-    if (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl)))
+    if (fv_late_enlist(e, tbl)) return ray_i64(nrows);
+    if (!select_opaque_sum(e, tbl) &&
+        (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl))))
         return eval_whole_edge_skip_v(e, tbl, eval_agg_out_plain(e, tbl));
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* fn = agg_head_fn(es[0]->i64);
@@ -52432,9 +52506,9 @@ static ray_t* update_spread_dict(ray_t* dict, ray_t* tbl, bool grouped) {
     return out;
 }
 
-static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, unsigned* uflags);
-static ray_t* fv_bind(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work) {
-    return fv_bind_ex(dict, tbl, aliases, work, NULL);
+static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, unsigned* uflags, bool late_heads);
+static ray_t* fv_bind(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, bool late_heads) {
+    return fv_bind_ex(dict, tbl, aliases, work, NULL, late_heads);
 }
 /* Is one of the `nd` keys by: or nearest:, under which no twin is written
  * (query_in_twins_walk)? */
@@ -52446,7 +52520,7 @@ static bool fv_names_by(ray_t* keys, int64_t nd, const int64_t* rid) {
     }
     return false;
 }
-static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, unsigned* uflags) {
+static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, unsigned* uflags, bool late_heads) {
     *work = NULL;
     unsigned in_flags = uflags ? *uflags : 0;
     int64_t scanned = in_flags & UPD_IN_STOP ? (int64_t)(in_flags >> UPD_IN_AT) : 0;
@@ -52458,7 +52532,7 @@ static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, un
     ray_t* al_hdr = NULL;
     int64_t* al = (int64_t*)scratch_alloc(&al_hdr, (size_t)(nd > 0 ? nd : 1) * sizeof(int64_t));
     if (!al) return ray_error("oom", NULL);
-    fv_cols_t fc = { .aliases = al, .by = dict_get(dict, "by") != NULL, .upd = !aliases };
+    fv_cols_t fc = { .dict = dict, .aliases = al, .by = dict_get(dict, "by") != NULL, .upd = !aliases, .late_heads = late_heads };
     ray_t* engine = NULL;
     ray_t* err = NULL;
     upd_in_gate_t in_gate;   /* member by member: `atoms` is written before it is read */
@@ -52946,9 +53020,9 @@ static ray_t* select_fold_agg_atoms(ray_t* dict, ray_t* tbl) {
 /* The select with each free vector an output reads as rows a private
  * column of its table (fv_bind), from: the working table; NULL when no
  * output reads one. */
-static ray_t* select_plan_free_vectors(ray_t* dict, ray_t* tbl) {
+static ray_t* select_plan_free_vectors(ray_t* dict, ray_t* tbl, unsigned plan) {
     ray_t* work = NULL;
-    ray_t* engine = fv_bind(dict, tbl, true, &work);
+    ray_t* engine = fv_bind(dict, tbl, true, &work, !(plan & SELECT_NO_USER_FN));
     if (!engine || RAY_IS_ERR(engine)) return engine;
     ray_t* k_from = ray_sym(select_clause_ids()[0]);
     if (k_from && !RAY_IS_ERR(k_from)) engine = ray_dict_upsert(engine, k_from, work);
@@ -70289,7 +70363,7 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
     if (RAY_UNLIKELY(ray_closures_made()) && !(plan & SELECT_NO_USER_FN)) {
         ray_t* engine = query_mark_closures(dict, tbl, true, by_expr != NULL);
         ray_t* fv = engine && !RAY_IS_ERR(engine) && !(plan & SELECT_FREE_VECS_PLANNED)
-                  ? select_plan_free_vectors(dict, tbl) : NULL;
+                  ? select_plan_free_vectors(dict, tbl, plan) : NULL;
         if (fv && RAY_IS_ERR(fv)) { ray_error_free(fv); fv = NULL; }
         if (fv) {
             ray_release(engine);
@@ -70333,7 +70407,7 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
 
     /* A free vector an aggregate reads is a column of the table (#1462). */
     if (!(plan & SELECT_FREE_VECS_PLANNED)) {
-        ray_t* engine = select_plan_free_vectors(dict, tbl);
+        ray_t* engine = select_plan_free_vectors(dict, tbl, plan);
         if (engine) {
             ray_release(tbl);
             if (RAY_IS_ERR(engine)) return engine;
@@ -80108,6 +80182,7 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
 }
 
 static ray_t* update_eval_on(ray_t* sub, ray_t* expr) {
+    if (fv_late_enlist(expr, sub)) return ray_i64(ray_table_nrows(sub));
     return update_eval_on_impl(sub, expr, true, NULL, NULL);
 }
 
@@ -82033,10 +82108,10 @@ static __attribute__((noinline, cold)) ray_t* update_in_by_run(ray_t* dict, ray_
 }
 /* fv_bind_ex of an update, its outputs' helpers inlined as an update reads
  * them (update_inline_helpers) */
-static ray_t* update_fv_bind(ray_t* dict, ray_t* tbl, ray_t** work, unsigned* uflags) {
+static ray_t* update_fv_bind(ray_t* dict, ray_t* tbl, ray_t** work, unsigned* uflags, bool user_fn) {
     bool saved = g_inline_arg_syms;
     g_inline_arg_syms = true;
-    ray_t* r = fv_bind_ex(dict, tbl, false, work, uflags);
+    ray_t* r = fv_bind_ex(dict, tbl, false, work, uflags, user_fn);
     g_inline_arg_syms = saved;
     return r;
 }
@@ -82051,14 +82126,14 @@ static inline __attribute__((always_inline)) ray_t* ray_update_planned(ray_t* di
      * as select refuses it: its scalar would stand for the group's rows
      * (#1682), which select declines to fold again. */
     unsigned uflags = 0;
-    ray_t* fv_dict = update_fv_bind(dict, tbl, &work, &uflags);
+    ray_t* fv_dict = update_fv_bind(dict, tbl, &work, &uflags, user_fn);
     in_left_t left = { 0 };
     if (RAY_UNLIKELY(uflags & UPD_IN_STOP)) {
         /* the walk stopped at a call a twin may be written for: the twin
          * first, and the walk again, to its end, only when none is */
         ray_t* r = update_in_twins(dict, &tbl, inplace_sym, &left);   /* fv_dict is NULL */
         if (r) return r;
-        fv_dict = update_fv_bind(dict, tbl, &work, &uflags);
+        fv_dict = update_fv_bind(dict, tbl, &work, &uflags, user_fn);
     }
     if (RAY_UNLIKELY((uflags & UPD_BY) && (uflags & UPD_IN_BOTH)) && !marked) {
         ray_t* r = update_in_by_run(dict, tbl, inplace_sym);

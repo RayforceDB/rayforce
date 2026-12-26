@@ -2675,8 +2675,18 @@ the argument is the query's, as it is for `sum`: with integers in `v`,
 `(count (ss v))` and `(count (upper v))` under `by:` raise `type`, and over
 five rows `(count (+ v [1 2]))` raises `length`. Until
 2026-12 such a count, and one of a `list`, gave each group's row count
-([#2250](https://github.com/RayforceDB/rayforce/issues/2250)). An argument that reads no column follows one of two rules,
-depending on whether it is written as a value or computed.
+([#2250](https://github.com/RayforceDB/rayforce/issues/2250)).
+
+**Migration for `count (enlist v)` ([#3179](https://github.com/RayforceDB/rayforce/issues/3179)).**
+Without `by:`, `(count (enlist v))` as a `select` output beside a scalar
+or column, or as an `update` value, used to give `1`. It now counts kept
+rows, just as it does alone, including through an alias of `enlist`.
+With `v` = `[1 2 3 4]`, the count beside `k: 7` is `4`, `2` with
+`where: (> v 2)`, and `0` with `where: (> v 4)`. An `update` writes the
+count only to kept rows. For the former `1`, use `(count (list v))`.
+
+An argument that reads no column follows one of two rules, depending on
+whether it is written as a value or computed.
 
 A function is one value, not a scalar of the rows: with `gb` bound to `+`,
 `(count gb)`, `(count +)` and `(count (fn [a] a))` are `1`, keyless and
@@ -3220,6 +3230,18 @@ depended on how the `if`'s test was written: `(first (if true "abcd" 0))`
 was the whole string in a keyless select and `"a"` under `by:` and in
 `update`, and `(first (if true "abcd" "z"))` the whole string in `update`
 and beside a column, where a test held by a global gave `"a"`.
+
+In a keyless `select`, an output `(sum (E))` calls a named zero-argument
+noncapturing helper `E` once over the kept rows if the planner does not inline it,
+even if no rows remain ([#3179](https://github.com/RayforceDB/rayforce/issues/3179)).
+A capturing closure can instead contribute its value once, even on empty input.
+If `E` returns `5`, four rows give `20`, two give `10` and no rows give `0`,
+alone or beside `k: 7`. A returned vector is summed as it stands. Previously
+the helper could run once per row when alone and its atom could contribute
+just once beside another output. For one contribution regardless of row
+count, compute `(E)` outside the query if it needs no columns and use that
+value directly. For a separate effect per row, map the helper explicitly
+over the filtered rows before summing.
 
 A scalar that a helper the planner does not inline returns stands for every
 row too, here and under
