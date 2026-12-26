@@ -310,6 +310,9 @@ typedef struct {
                            * an OP_SCOPE_BEGIN..END window must unwind the
                            * materialized frame(s) before the handler runs */
     bool     value;     /* armed by OP_TRAPV: push no error value */
+    uint64_t row_reads; /* ray_env_row_reads and the global epoch at the
+                         * trap point, 32 low bits each (vm_trap_mark):
+                         * what a failed body read (#3164) */
 } vm_trap_t;
 
 #define VM_TRAP_SIZE 16
@@ -763,6 +766,11 @@ ray_t* ray_fn(ray_t** args, int64_t n);
 ray_t* ray_raise_fn(ray_t* val);
 ray_t* ray_try_fn(ray_t* expr, ray_t* handler_expr);
 ray_t* ray_try_finish(ray_t* result, ray_t* handler_expr);
+/* ray_try_finish of a failed body that read `drop` of the counted frame
+ * (ray_try_body_reads of the count and global epoch at its start): dropped
+ * when the handler does not see the error (#3164). */
+ray_t* ray_try_finish_reads(ray_t* result, ray_t* handler_expr, uint64_t drop);
+uint64_t ray_try_body_reads(uint64_t reads, uint64_t ge);
 uint8_t ray_eval_last_rows(void);
 int8_t ray_eval_rows(void);
 void ray_eval_set_rows(int8_t rows);
