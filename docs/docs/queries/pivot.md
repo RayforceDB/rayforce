@@ -184,7 +184,9 @@ current row:
 ```
 
 Use `frame: 'running` for an unbounded cumulative frame and omit `frame:` (or
-use `frame: 'whole`) to aggregate over the whole partition.
+use `frame: 'whole`) to aggregate over the whole partition. Trailing floating
+sums and averages use only values in the current frame. Once a large value
+leaves the frame, its rounding error no longer affects later frames.
 
 The result keeps every input column and adds the `funcs:` outputs after them,
 in the order written. Give each output a name of its own, one the input table

@@ -162,6 +162,39 @@ static ray_t* win_resolve_vec(ray_graph_t* g, ray_op_t* key_op, ray_t* tbl,
     return v;
 }
 
+/* As in msum (#1548), use blocks the size of the frame. Put the previous
+ * block's suffix in the output slot that needs it, then add this block's
+ * prefix. No floating subtraction, allocation or scan per frame. */
+static void win_trailing_float(ray_t* v, double* out, const int64_t* rows,
+                               int64_t ps, int64_t pe, int64_t preceding, bool avg) {
+    int64_t width = preceding < pe - ps ? preceding + 1 : pe - ps;
+    int64_t count = 0;
+    for (int64_t base = ps; base < pe; ) {
+        int64_t len = width < pe - base ? width : pe - base;
+        if (base > ps) {
+            double suffix = 0.0;
+            for (int64_t j = width - 1; j >= 0; j--) {
+                if (j < len) out[rows[base + j]] = suffix;
+                int64_t row = rows[base - width + j];
+                if (!ray_vec_is_null(v, row)) suffix += win_read_f64(v, row);
+            }
+        }
+        double prefix = 0.0;
+        for (int64_t j = 0; j < len; j++) {
+            int64_t row = rows[base + j];
+            if (!ray_vec_is_null(v, row)) {
+                prefix += win_read_f64(v, row);
+                count++;
+            }
+            if (base > ps && !ray_vec_is_null(v, rows[base - width + j])) count--;
+            double sum = base == ps ? prefix : out[row] + prefix;
+            out[row] = !avg ? ray_f64_fin(sum)
+                            : count ? ray_f64_fin(sum / (double)count) : NULL_F64;
+        }
+        base += len;
+    }
+}
+
 /* Compute window functions for one partition [ps, pe) in sorted_idx */
 static void win_compute_partition(
     ray_t* const* order_vecs, uint32_t n_order,
@@ -250,16 +283,13 @@ static void win_compute_partition(
                             total += win_read_f64(fvec, sorted_idx[i]);
                     total = ray_f64_fin(total);
                     for (int64_t i = ps; i < pe; i++) out[sorted_idx[i]] = total;
+                } else if (trailing) {
+                    win_trailing_float(fvec, out, sorted_idx, ps, pe, frame_start_n, false);
                 } else {
                     double acc = 0.0;
                     for (int64_t i = ps; i < pe; i++) {
                         int64_t row = sorted_idx[i];
                         if (!ray_vec_is_null(fvec, row)) acc += win_read_f64(fvec, row);
-                        if (trailing) {
-                            int64_t drop = i - frame_start_n - 1;
-                            if (drop >= ps && !ray_vec_is_null(fvec, sorted_idx[drop]))
-                                acc -= win_read_f64(fvec, sorted_idx[drop]);
-                        }
                         out[row] = ray_f64_fin(acc);
                     }
                 }
@@ -306,6 +336,8 @@ static void win_compute_partition(
                 } else {
                     for (int64_t i = ps; i < pe; i++) win_set_null(rvec, sorted_idx[i]);
                 }
+            } else if (trailing) {
+                win_trailing_float(fvec, out, sorted_idx, ps, pe, frame_start_n, true);
             } else {
                 double acc = 0.0;
                 int64_t count = 0;
@@ -314,13 +346,6 @@ static void win_compute_partition(
                     if (!ray_vec_is_null(fvec, row)) {
                         acc += win_read_f64(fvec, row);
                         count++;
-                    }
-                    if (trailing) {
-                        int64_t drop = i - frame_start_n - 1;
-                        if (drop >= ps && !ray_vec_is_null(fvec, sorted_idx[drop])) {
-                            acc -= win_read_f64(fvec, sorted_idx[drop]);
-                            count--;
-                        }
                     }
                     if (count > 0) out[row] = ray_f64_fin(acc / (double)count);
                     else win_set_null(rvec, row);
