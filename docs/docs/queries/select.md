@@ -2812,6 +2812,33 @@ of a LIST column, is one cell: `(first l)` over `(list (list 1) …)` is
 [Running functions under `where:`](#running-functions-under-where) says:
 `(sum (at c [3 2 1 0]))` is the sum of the kept rows at those indexes.
 
+An `if` whose condition reads each row, with an arm that reads no row and
+gives a `LIST`, holds that `LIST` whole in every row that takes the arm,
+whatever its length. Such an arm is a global, a literal `(list …)`, a
+builtin of those such as `(reverse L4)`, a `let` local bound to one, or an
+`if` of one value that gives one. An aggregate of the `if` reads that
+projected column, with or without `where:` and under `by:`. With `x`
+`[1 2 3 4]`, `V` `[1 9 9 2]` and `L4` `(list 4 5 6 7)`, `(last (if (> x V)
+L4 0))` and `(first (if (> (sum x) V) L4 0))` are both `(list (list 4 5 6
+7))`, as `first` and `last` of `(if (> x V) L4 0)`, the column `(list 0 0 0
+(list 4 5 6 7))`, give. A typed vector arm such as `[4 5 6 7]`, and an arm
+that reads a column, such as a `LIST` column, still give each row its own
+element ([#3266](https://github.com/RayforceDB/rayforce/issues/3266)).
+
+Until 2026-12 such a `LIST` arm, when it was as long as the rows (or the
+kept rows), gave each row one of its elements under an aggregate. The two
+calls above gave `7` and `4`, `sum` of the `if` gave `7` where it now raises
+`type`, and under `by:` a group took the elements at its rows' positions in
+the table: `(if (> x V) L4 0)` by `k` `['a 'a 'b 'b]` gave group `b`
+`[0 7]` and now gives `(list 0 (list 4 5 6 7))`. An `update` places the new
+value as it places any aggregate's: a `LIST` as long as the rows is the
+column. `(update {r: (last (if (> x V) L4 0)) from: t})` gave `r` `7` in
+every row and now gives the cells `4 5 6 7`, as `(update {r: (last (list 1
+L4)) from: t})` does. To keep the element per row, give the arm a typed
+vector, `(raze L4)`, or make the list a column of the table and name it in
+the arm: `(last (if (> x V) L 0))` over `(table [x L] (list [1 2 3 4] L4))`
+is `[7]`.
+
 In a keyless select, a directly nested aggregate that forms the whole
 output can spread the inner atom over the kept rows
 ([#3179](https://github.com/RayforceDB/rayforce/issues/3179)).

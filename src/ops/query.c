@@ -28446,13 +28446,50 @@ static bool rw_row_shaped(ray_t* v, rw_ctx_t* c) {
     return ray_is_atom(v) || ((ray_is_vec(v) || v->type == RAY_LIST) && v->len == c->nrows);
 }
 
+/* Does the arm `x` read no row: no column of `tbl` (but under an
+ * aggregate, which reduces it), no local bound to a value of the rows, no
+ * helper or lambda, no special form but an `if`?  Its value is then the
+ * same in every row, as the select row by row reads it, so a LIST it
+ * gives is one cell in each row, whatever its length (#3266).  Read from
+ * the text once per arm, never per row.  NULL, an `if` chain already
+ * blended: false. */
+static bool rw_arm_reads_no_row(ray_t* x, ray_t* tbl, int depth) {
+    if (!x || depth > 32) return false;
+    if (x->type == -RAY_SYM) {
+        if (x->attrs & ATTR_QUOTED) return true;
+        if (ray_env_has_lexical_local(x->i64)) return ray_env_binding_rows(x->i64) == 0;
+        return !query_head_col_hides(tbl, x->i64) && !expr_refs_row_column(x, tbl);
+    }
+    if (x->type != RAY_LIST) return x->type != RAY_LAMBDA;
+    if ((x->attrs & ATTR_QUOTED) || x->len == 0) return true;
+    ray_t** xs = (ray_t**)ray_data(x);
+    ray_t* h = xs[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+        query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+    ray_t* f = ray_env_get_head(h->i64);
+    if (!f || RAY_IS_ERR(f) || f->type < RAY_UNARY || f->type > RAY_VARY) return false;
+    if ((f->attrs & RAY_FN_SPECIAL_FORM) && !ray_is_cond_fn((const void*)(uintptr_t)f->i64)) return false;
+    if (is_agg_expr(x)) return true;
+    for (int64_t i = 1; i < x->len; i++)
+        if (!rw_arm_reads_no_row(xs[i], tbl, depth + 1)) return false;
+    return true;
+}
+
+/* Does the arm value `v`, written `x`, give row r its element r: a vector
+ * of the rows' length, but not a LIST of an arm that reads no row
+ * (rw_arm_reads_no_row), which stands whole in every row? */
+static bool rw_arm_per_row(ray_t* v, ray_t* x, rw_ctx_t* c) {
+    if (ray_is_atom(v) || !rw_row_shaped(v, c)) return false;
+    return v->type != RAY_LIST || !rw_arm_reads_no_row(x, c->tbl, 0);
+}
+
 /* The keyless select gives an `if` the DAG cannot type one boxed cell per
  * row (its per-row pass): `(if c (list 1 2) 5)`.  The same from the pieces
  * already evaluated, picking each row's cell by the condition (is_truthy, as
  * the per-row `if` tests it); an arm that is not one value per row (it reads
  * no row, checked by the caller) is that row's value whole.  Cells of one
  * atom type collapse to that type's vector, as the per-row pass does. */
-static ray_t* rw_list_blend(ray_t* cv, ray_t* tv, ray_t* ev, rw_ctx_t* c) {
+static ray_t* rw_list_blend(ray_t* cv, ray_t* tv, ray_t* ev, bool tr, bool er, rw_ctx_t* c) {
     int64_t n = c->nrows;
     ray_t* out = ray_list_new((int32_t)n);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
@@ -28462,10 +28499,11 @@ static ray_t* rw_list_blend(ray_t* cv, ray_t* tv, ray_t* ev, rw_ctx_t* c) {
         int ca = 0;
         ray_t* cc = ray_is_atom(cv) ? cv : collection_elem(cv, r, &ca);
         if (!cc || RAY_IS_ERR(cc)) { ray_release(out); return cc ? cc : ray_error("oom", NULL); }
-        ray_t* side = is_truthy(cc) ? tv : ev;
+        bool tk = is_truthy(cc);
+        ray_t* side = tk ? tv : ev;
         if (ca) ray_release(cc);
         int va = 0;
-        ray_t* cell = !ray_is_atom(side) && rw_row_shaped(side, c) ? collection_elem(side, r, &va) : side;
+        ray_t* cell = (tk ? tr : er) ? collection_elem(side, r, &va) : side;
         if (!cell || RAY_IS_ERR(cell)) { ray_release(out); return cell ? cell : ray_error("oom", NULL); }
         /* a row of a condition per row that takes a function has no cell
          * to give, as the direct call's if over the rows raises (#2294) */
@@ -28500,7 +28538,10 @@ static _Thread_local uint32_t g_if_mixes;
  * broadcast and refusal rules are the keyless select's.  A pair OP_IF has
  * no type for gets the per-row boxing (rw_list_blend).  An arm that is not
  * one value per row: a `length` error when it reads the rows (it has no
- * value for some of them), else it stands whole in every row. */
+ * value for some of them), else it stands whole in every row; so does a
+ * LIST as long as the rows from an arm that reads none (rw_arm_per_row,
+ * #3266).  `tx`, `ex`: the arms written that gave `tv`, `ev`, NULL for
+ * the rest of a chain already blended. */
 /* A LIST of the temporal type `tt`'s cells and of nulls as that type's
  * column; `res` is consumed. */
 static ray_t* rw_cells_as_temporal(ray_t* res, int8_t tt) {
@@ -28530,7 +28571,7 @@ static bool rw_arm_mix_one(ray_t* x, ray_t* tbl) {
     return mix;
 }
 
-static ray_t* rw_blend(ray_t* cv, ray_t* tv, ray_t* ev, ray_t* te, ray_t* ee, rw_ctx_t* c) {
+static ray_t* rw_blend(ray_t* cv, ray_t* tv, ray_t* ev, ray_t* te, ray_t* ee, ray_t* tx, ray_t* ex, rw_ctx_t* c) {
     ray_t* out = NULL;
     bool tw = rw_row_shaped(tv, c), ew = rw_row_shaped(ev, c);
     if ((!tw && expr_refs_row_column(te, c->tbl)) || (!ew && ee && expr_refs_row_column(ee, c->tbl))) {
@@ -28568,7 +28609,7 @@ static ray_t* rw_blend(ray_t* cv, ray_t* tv, ray_t* ev, ray_t* te, ray_t* ee, rw
         if (!en) { out = ray_error("oom", NULL); goto done; }
         if (out) goto done;
     }
-    out = rw_list_blend(cv, tv, ev, c);
+    out = rw_list_blend(cv, tv, ev, rw_arm_per_row(tv, tx, c), rw_arm_per_row(ev, ex, c), c);
 done:
     ray_release(cv); ray_release(tv); ray_release(ev);
     return out;
@@ -28803,7 +28844,7 @@ static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, i
         else {
             ray_t* fe = next == n - 1 ? es[n - 1] : NULL;
             ray_retain(ev);
-            out = rw_blend(cv, ev, ev, fe ? fe : be, fe, c);
+            out = rw_blend(cv, ev, ev, fe ? fe : be, fe, fe, fe, c);
         }
     } else {
         ray_t* tv = rw_arm(be, tk, c, depth);
@@ -28812,13 +28853,14 @@ static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, i
             /* the then arm alone; an atom or an arm of another shape takes
              * the rows through the blend */
             if (ray_is_vec(tv) && tv->len == nr) { ray_release(cv); out = tv; }
-            else { ray_retain(tv); out = rw_blend(cv, tv, tv, be, be, c); }
+            else { ray_retain(tv); out = rw_blend(cv, tv, tv, be, be, be, be, c); }
         } else {
             ray_t* ev = rw_chain(e, next, t, c, depth);
             if (RAY_IS_ERR(ev)) { ray_release(cv); ray_release(tv); out = ev; }
             /* the else side is the rest of the chain, already blended, or
              * the fallback itself, whose shape is checked */
-            else out = rw_blend(cv, tv, ev, be, next == n - 1 ? es[n - 1] : NULL, c);
+            else out = rw_blend(cv, tv, ev, be, next == n - 1 ? es[n - 1] : NULL,
+                                be, next == n - 1 ? es[n - 1] : NULL, c);
         }
     }
     g_if_mix.rowarm--;
