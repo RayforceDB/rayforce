@@ -1821,6 +1821,8 @@ uint64_t ray_find_test_sorted_runs(bool reset);
 uint64_t ray_find_test_typed_scans(bool reset);
 /* Successful query-level narrowed-source constructions, not physical reads. */
 uint64_t ray_query_test_parted_pruned_sources(bool reset);
+/* One count normalization pass. Mark only a fresh helper call on entry. */
+ray_t* ray_query_test_count_atom(ray_t* e, ray_t* tbl, ray_t* outs, bool mark, int* changes);
 #endif
 /* exec.c test hook: later `in` conjuncts over a single-file generation-2
  * column answered by range (in_sel_single_within) since process start. */

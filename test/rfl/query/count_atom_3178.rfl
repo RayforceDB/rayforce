@@ -1,0 +1,211 @@
+;; @also-unfused
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set g (fn [] (set n (+ n 1)) 7))
+(set p (fn [] 1 7))
+(set h (fn [] 7))
+
+;; Hoist the earlier statements once, keeping the helper's atom per row.
+(set n 0)
+(list (at (select {r: (count (g)) from: t by: w}) 'r) n) -- (list [2 1 1] 1)
+(set n 0)
+(list (at (select {r: (count (g)) from: t}) 'r) n) -- (list [4] 1)
+(set n 0)
+(list (at (update {r: (count (g)) from: t by: w}) 'r) n) -- (list [2 2 1 1] 1)
+(set n 0)
+(list (at (update {r: (count (g)) from: t}) 'r) n) -- (list [4 4 4 4] 1)
+(set n 0)
+(list (at (select {r: (count (g)) from: t by: w where: (> v 1)}) 'r) n) -- (list [1 1 1] 1)
+(set n 0)
+(list (at (select {r: (count (g)) from: t where: (> v 4)}) 'r) n) -- (list [0] 1)
+(at (select {r: (count (p)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (p)) from: t}) 'r) -- [4]
+(at (select {r: (count (h)) from: t by: w}) 'r) -- [2 1 1]
+
+;; A random atom is counted over the surviving rows.
+(at (select {r: (count (at (rand 1 10) 0)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (at (rand 1 10) 0)) from: t by: w where: (> v 1)}) 'r) -- [1 1 1]
+(count (select {r: (count (at (rand 1 10) 0)) from: t by: w where: (> v 4)})) -- 0
+(at (select {r: (count (at (rand 1 10) 0)) from: t}) 'r) -- [4]
+(at (update {r: (count (at (rand 1 10) 0)) from: t by: w}) 'r) -- [2 2 1 1]
+
+(set draw rand)
+(at (select {r: (count (at (draw 1 10) 0)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (at (apply rand 1 10) 0)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (at (guid 2) 0)) from: t by: w}) 'r) -- [2 1 1]
+
+;; A written multi-expression do still counts its final literal once.
+(at (select {r: (count 7) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (do 1 7)) from: t by: w}) 'r) -- [1 1 1]
+(set n 0)
+(list (at (select {r: (count (do (set n (+ n 1)) 7)) from: t by: w}) 'r) n) -- (list [1 1 1] 1)
+(at (select {r: (count 'zz) from: t by: w}) 'r) -- [2 1 1]
+
+;; A vector matching the source is still sliced, and text counts characters.
+(set vec (fn [] 1 [5 6 7 8]))
+(set txt (fn [] 1 "abc"))
+(at (select {r: (count (vec)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (txt)) from: t by: w}) 'r) -- [3 3 3]
+(set V [7 8 9 10])
+(set named (fn [] 1 V))
+(at (select {r: (count (named)) from: t by: w}) 'r) -- [2 1 1]
+
+;; A helper can compute its atom by reducing a constant. Only the outer
+;; count aggregates the group.
+(set f (fn [] (set n (+ n 1)) (first V)))
+(set pure (fn [] 1 (first V)))
+(set n 0)
+(list (at (select {r: (count (f)) from: t by: w}) 'r) n) -- (list [2 1 1] 1)
+(set n 0)
+(list (at (update {r: (count (f)) from: t by: w}) 'r) n) -- (list [2 2 1 1] 1)
+(set n 0)
+(list (at (select {r: (count (f)) from: t by: w where: (< v 4)}) 'r) n) -- (list [2 1] 1)
+(set n 0)
+(list (count (select {r: (count (f)) from: t by: w where: (> v 4)})) n) -- (list 0 1)
+(at (select {r: (count (pure)) from: t by: w}) 'r) -- [2 1 1]
+(at (update {r: (count (pure)) from: t by: w}) 'r) -- [2 2 1 1]
+(set n 0)
+(list (at (select {r: (+ 1 (count (f))) from: t by: w}) 'r) n) -- (list [3 2 2] 1)
+
+;; Folding a computed atom must keep its row count regardless of how
+;; the function was called. The select evaluates its source once, even over no rows.
+(at (select {r: (count (at (at (map guid [2]) 0) 0)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (at (at (map guid [2]) 0) 0))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (* 2 (count (at (at (map guid [2]) 0) 0))) from: t by: w}) 'r) -- [4 2 2]
+(at (select {r: (count (at (at (map-right rand 1 [10]) 0) 0)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (at (at (map-right rand 1 [10]) 0) 0))) from: t by: w}) 'r) -- [2 1 1]
+(set m 0)
+(list (at (select {r: (count (set m 5)) from: t by: w}) 'r) m) -- (list [2 1 1] 5)
+(set n 0)
+(list (at (select {r: (count (set n (+ n 1))) from: t by: w where: (< v 4)}) 'r) n) -- (list [2 1] 1)
+(set n 0)
+(list (count (select {r: (count (set n (+ n 1))) from: t by: w where: (> v 4)})) n) -- (list 0 1)
+(set n 0)
+(list (at (select {r: (count (set n (+ n 1))) from: t}) 'r) n) -- (list [4] 1)
+(at (update {r: (count (set m 5)) from: t by: w}) 'r) -- [2 2 1 1]
+(at (update {r: (count (set m 5)) from: t}) 'r) -- [4 4 4 4]
+
+(at (select {r: (count (at (at (map guid [2]) 0) 0)) from: t by: w where: (< v 4)}) 'r) -- [2 1]
+(at (select {r: (+ 0 (count (at (at (map guid [2]) 0) 0))) from: t by: w where: (< v 4)}) 'r) -- [2 1]
+(at (select {r: (* 2 (count (at (at (map guid [2]) 0) 0))) from: t by: w where: (< v 4)}) 'r) -- [4 2]
+(count (select {r: (count (at (at (map-right rand 1 [10]) 0) 0)) from: t by: w where: (> v 4)})) -- 0
+(at (select {r: (count (at (at (map guid [2]) 0) 0)) from: t}) 'r) -- [4]
+(at (update {r: (count (at (at (map-right rand 1 [10]) 0) 0)) from: t by: w}) 'r) -- [2 2 1 1]
+
+;; A leading statement does not turn a call into a written constant.
+(at (select {r: (count (do 1 (at (rand 1 10) 0))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (do 1 (at (rand 1 10) 0))) from: t}) 'r) -- [4]
+(set n 0)
+(list (at (select {r: (count (do 1 (g))) from: t by: w}) 'r) n) -- (list [2 1 1] 1)
+(set n 0)
+(list (at (select {r: (count (do (set n (+ n 1)) (first V))) from: t by: w}) 'r) n) -- (list [1 1 1] 1)
+
+(set nested (fn [] (set n (+ n 1)) (pure)))
+(set n 0)
+(list (at (select {r: (count (nested)) from: t by: w}) 'r) n) -- (list [2 1 1] 1)
+(set S (list "abc" "d"))
+(set text-first (fn [] 1 (first S)))
+(at (select {r: (count (text-first)) from: t by: w}) 'r) -- [3 3 3]
+(set column-first (fn [] 1 (first v)))
+(try (select {r: (count (column-first)) from: t by: w}) (fn [e] (at e 'code))) -- 'domain
+
+;; Only the final form of do supplies its value, even with a computed source.
+(set n 0)
+(list (at (select {r: (count (do 1 (g))) from: (select {from: t where: (> v 0)}) by: w}) 'r) n) -- (list [2 1 1] 1)
+(set n 0)
+(list (at (select {r: (count (do 1 (g))) from: (table [v w] (list [1 2 3 4] [1 1 2 3])) by: w}) 'r) n) -- (list [2 1 1] 1)
+(set n 0)
+(list (at (update {r: (count (do 1 (g))) from: (select {from: t}) by: w}) 'r) n) -- (list [2 2 1 1] 1)
+(set n 0)
+(list (at (select {r: (count (do (g))) from: t by: w}) 'r) n) -- (list [2 1 1] 1)
+(set n 0)
+(list (at (select {r: (count (do (g) 7)) from: t by: w}) 'r) n) -- (list [1 1 1] 1)
+
+;; A builtin wrapping the helper still gives one atom per row.
+(set n 0)
+(list (at (select {r: (count (+ (g) 1)) from: t by: w}) 'r) n) -- (list [2 1 1] 1)
+(set n 0)
+(list (at (select {r: (count (neg (g))) from: t by: w}) 'r) n) -- (list [2 1 1] 1)
+(set n 0)
+(list (at (select {r: (count (as 'F64 (g))) from: t by: w}) 'r) n) -- (list [2 1 1] 1)
+(set n 0)
+(list (at (select {r: (count (== (g) 7)) from: t by: w}) 'r) n) -- (list [2 1 1] 1)
+(set n 0)
+(list (at (select {r: (count (+ (g) 1)) from: (select {from: t where: (> v 0)}) where: (> v 4)}) 'r) n) -- (list [0] 1)
+(at (select {r: (count (+ (h) 1)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (do 1 (at (rand 1 10) 0))) from: (select {from: t where: (> v 0)}) by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (+ (at (rand 1 10) 0) 1)) from: t by: w}) 'r) -- [2 1 1]
+(set short (fn [] 1 [8 9]))
+(at (select {r: (count (+ (short) 1)) from: t by: w}) 'r) -- [2 2 2]
+
+;; Folding a deterministic scalar outside the purity whitelist still gives one.
+(at (select {r: (count (at (rotate [7 8 9] 1) 0)) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (at (rotate [7 8 9] 1) 0)) from: t by: w where: (< v 4)}) 'r) -- [1 1]
+(at (select {r: (count (strlen (format "%" 7))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (strlen (format "%" 7))) from: t by: w where: (< v 4)}) 'r) -- [1 1]
+(at (select {r: (count (do (at (rand 1 10) 0) 7)) from: t by: w}) 'r) -- [1 1 1]
+;; The assignment supplies a row value even inside arithmetic, and runs
+;; once per query, not once per group. Neither filter nor group size
+;; changes how often the assignment runs.
+(set m 0)
+(list (at (select {r: (+ 0 (count (set m 5))) from: t by: w}) 'r) m) -- (list [2 1 1] 5)
+(list (at (select {r: (+ 0 (count (set m (+ m 1)))) from: t by: w}) 'r) m) -- (list [2 1 1] 6)
+(list (at (select {r: (+ (count (set m (+ m 1))) 1) from: t by: w where: (< v 4)}) 'r) m) -- (list [3 2] 7)
+(list (count (select {r: (+ 0 (count (set m (+ m 1)))) from: t by: w where: (> v 4)})) m) -- (list 0 8)
+(list (at (select {r: (+ 0 (count (set m (+ m 1)))) from: t}) 'r) m) -- (list [4] 9)
+(list (at (select {r: (+ 0 (count (set m (+ m 1)))) from: t where: (> v 4)}) 'r) m) -- (list [0] 10)
+(list (at (update {r: (count (set m (+ m 1))) from: t by: w}) 'r) m) -- (list [2 2 1 1] 11)
+(list (at (update {r: (+ 0 (count (set m (+ m 1)))) from: t by: w}) 'r) m) -- (list [2 2 1 1] 12)
+(list (count (update {r: (+ 0 (count (set m (+ m 1)))) from: (select {from: t where: (> v 4)}) by: w})) m) -- (list 0 13)
+(list (at (update {r: (+ 0 (count (set m (+ m 1)))) from: t}) 'r) m) -- (list [4 4 4 4] 14)
+(list (at (select {r: (+ 0 (count (do (set m (+ m 1)) 7))) from: t by: w}) 'r) m) -- (list [1 1 1] 15)
+(list (at (select {r: (+ 0 (count (set m [1 2]))) from: t by: w}) 'r) m) -- (list [2 2 2] [1 2])
+(set m 0)
+(list (at (select {r: (if false (+ 0 (count (set m (+ m 1)))) 9) from: t by: w}) 'r) m) -- (list [9 9 9] 0)
+
+;; Restarting the count pass must not replay or reselect the input.
+(set n 0)
+(set m 0)
+(list (at (select {r: (+ 0 (count (set m (+ m 1)))) from: (do (set n (+ n 1)) t) by: w}) 'r) m n) -- (list [2 1 1] 1 1)
+(list (at (select {r: (count (set m (+ m 1))) from: (do (set n (+ n 1)) t) by: w}) 'r) m n) -- (list [2 1 1] 2 2)
+(set m 0)
+(list (at (select {r: (+ 0 (count (set m (+ m 1)))) from: (if (== m 0) t (take t 1)) by: w}) 'r) m) -- (list [2 1 1] 1)
+
+;; Failed queries never commit the independent count assignment.
+(set m 0)
+(try (select {r: (+ 0 (count (set m (+ m 1)))) from: t where: missing}) (fn [e] (at e 'code))) -- 'schema
+(try (select {r: (count (set m (+ m 1))) from: t by: missing}) (fn [e] (at e 'code))) -- 'schema
+(try (update {r: (count (set m (+ m 1))) from: t where: missing}) (fn [e] (at e 'code))) -- 'name
+(try (update {r: (+ 0 (count (set m (+ m 1)))) from: t by: missing}) (fn [e] (at e 'code))) -- 'domain
+(try (update {r: (count (set m (+ m 1))) from: t by: w where: (> v 3)}) (fn [e] (at e 'code))) -- 'nyi
+(try (select {r: (neg (count (set m (+ m 1))) 2) from: t by: w}) (fn [e] (at e 'code))) -- 'arity
+(try (update {r: (neg (count (set m (+ m 1))) 2) from: t by: w}) (fn [e] (at e 'code))) -- 'arity
+m -- 0
+
+;; Numeric operands need not be integer literals.
+(list (at (select {r: (+ 0.0 (count (set m (+ m 1)))) from: t by: w}) 'r) m) -- (list [2.0 1.0 1.0] 1)
+(list (at (select {r: (+ (count (set m (+ m 1))) (+ 1 1)) from: t by: w}) 'r) m) -- (list [4 3 3] 2)
+(list (at (update {r: (+ 0.0 (count (set m (+ m 1)))) from: t by: w}) 'r) m) -- (list [2.0 2.0 1.0 1.0] 3)
+(list (at (update {r: (+ (count (set m (+ m 1))) (+ 1 1)) from: t by: w}) 'r) m) -- (list [4 4 3 3] 4)
+
+;; A computed named target is also resolved only once.
+(set n 0)
+(set m 0)
+(set dest t)
+(list (update {r: (+ 0 (count (set m (+ m 1)))) from: (do (set n (+ n 1)) 'dest) by: w}) (at dest 'r) n m) -- (list 'dest [2 2 1 1] 1 1)
+
+;; A row operand makes the wrapper run on group slices. Count the rows
+;; of each slice as (count v) would, but perform the assignment only once.
+(set m 0)
+(set rows (at (select {r: (+ v (count v)) from: t by: w}) 'r))
+rows -- (list [3 4] (+ 4 (til 1)) (+ 5 (til 1)))
+(list (at (select {r: (+ v (count (set m (+ m 1)))) from: t by: w}) 'r) m) -- (list rows 1)
+(list (at (select {r: (+ v (count (set m (+ m 1)))) from: t by: {key: w}}) 'r) m) -- (list rows 2)
+(set pair (select {r: (+ v (count (set m (+ m 1)))) from: t by: w s: (count 5)}))
+(list (at pair 'r) (at pair 's) m) -- (list rows [1 1 1] 3)
+(list (at (select {r: (+ v (count (set m (+ m 1)))) from: t by: w take: 1}) 'r) m) -- (list (take rows 1) 4)
+(try (select {r: (+ v (count v)) from: t by: w take: missing}) (fn [e] (at e 'code))) -- 'name
+(try (select {r: (+ v (count (set m (+ m 1)))) from: t by: w take: missing}) (fn [e] (at e 'code))) -- 'name
+m -- 4
+(list (at (select {r: (+ 0 (count (set m true))) from: t by: w}) 'r) m) -- (list [2 1 1] true)
+(set m false)
+(list (at (select {r: (+ 0 (count (set m (== 1 1)))) from: t by: {key: w} s: (count 5)}) 'r) m) -- (list [2 1 1] true)

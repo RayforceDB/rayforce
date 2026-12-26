@@ -1,0 +1,22 @@
+;; @also-unfused
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+;; A later target is read as an ordinary operand, not as an assignment
+;; RHS. Keep the whole query on its grouped evaluation path.
+(set m 0)
+(set n 1)
+(set p (select {r: (+ 0 (count (set m (+ m 1)))) s: (+ n (count (set n 5))) from: t by: w}))
+(list (at p 'r) (at p 's) m n) -- (list [1 1 1] [2 6 6] 3 5)
+;; A later non-atom disqualifies even the first, valid assignment.
+(set m 0)
+(set n 1)
+(set p (select {r: (+ 0 (count (set m (+ m 1)))) s: (+ 0 (count (set n [1 2]))) from: t by: w}))
+(list (at p 'r) (at p 's) m n) -- (list [1 1 1] [2 2 2] 3 [1 2])
+(set m 0)
+(set n 1)
+(try (select {r: (+ 0 (count (set m (+ m 1)))) s: (count (set n missing)) from: t by: w}) (fn [e] (at e 'code))) -- 'name
+(list m n) -- [0 1]
+;; Valid assignments may read each other, even within one output.
+(set m 0)
+(set n 1)
+(set p (select {r: (+ (count (set m (+ m n))) (count (set n (+ m 4)))) s: (count (set m (* n 2))) from: t by: w}))
+(list (at p 'r) (at p 's) m n) -- (list [4 2 2] [2 1 1] 10 5)

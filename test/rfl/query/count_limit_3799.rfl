@@ -1,0 +1,10 @@
+;; Rewriting the atom count runs the update against the table value.
+;; A second output past the 64-level planning bound must prevent rebinding.
+(set T (table [n] (list [1 2 3])))
+(at (try (update {c: (count 7) r: (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (if (> (reverse n) 2) 1 0)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: 'T}) (fn [e] e)) 'code) -- 'limit
+(key T) -- [n]
+
+;; The same named update within the bound still commits.
+(update {c: (count 7) r: (if (> (reverse n) 2) 1 0) from: 'T})
+(at T 'c) -- [1 1 1]
+(at T 'r) -- [1 0 0]
