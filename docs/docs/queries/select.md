@@ -1083,7 +1083,26 @@ other aggregates. The tests are then decided, once per output, from those
 aggregates' values. An aggregate no test reaches is the same aggregate of
 `0`, of the same type, so the answer is typed as before (`7.0` beside an
 `avg`) and the select's memory does not grow with `n`. One a test reaches
-is reduced once, over its range, as before. A test those values cannot
+is reduced once, over its range, as before; an arm that reads the same
+range a test reduces, `(if (> (sum (til n)) 120) x (sum (til n)))`, reads
+the test's value, the range made and reduced once. A helper whose one
+statement is such an `if`, `(fn [x] (if (> (max x) 3) 7 (sum (til n))))`,
+is written in place as that `if` when each of its first tests compares
+written integers with `max`, `min`, `first` or `last` of an integer
+column that holds no null, `count` of a column of numbers, or an
+aggregate of such a range, `(< (sum (til n)) 0)`; every aggregate past
+its first tests is of such a range, one a test reduces too when a test
+is of a range; the columns its tests read are not the names of outputs,
+as `x` is in `{x: (h x)}`; no arm writes a vector, as `[7]` does; no
+other output calls a helper; and no output holds an aggregate of the
+rows, such as a sibling `s: (max x)`, beside one that reads the rows, such
+as an arm `x`. Its tests' aggregates and the `where:` then run once, a
+sibling `s: (max x)` sharing the test's `max`, and the arm taken is made
+once; a `where:` that keeps no row makes no range the test leaves out
+either. Any other such helper has its tests asked first, by a select of
+each test over the rows the `where:` keeps, which runs that aggregate and
+the `where:` once more, and makes no range that test leaves out; a `[7]`
+taken beside an `avg` so stays an `I64` `[7]`. A test those values cannot
 decide, such as one that reads a global, counts its arms as reached, and
 they are made. A test comparing two dates, two times or two
 timestamps, such as `(if (> (max d) 2024.01.02) 7 (sum (til n)))` or
@@ -1116,8 +1135,8 @@ not run ahead: it runs only if the output reaches it, as before. These
 still make the range:
 
 - a select with no other aggregate, such as `(if (> 1 2) 7 (avg (til n)))`;
-- one over no rows, or whose `where:` keeps none, when a test reads an
-  aggregate of the rows;
+- one over no rows, or, an `if` written in the query, one whose `where:`
+  keeps none, when a test reads an aggregate of the rows;
 - a test read row by row, `(> x 2)`, one of a column of times,
   `(> (max ts) T)`, or of a written time, `(> (max (+ x T)) T)`, one
   that reads another aggregate whose value is a time, one that reads a

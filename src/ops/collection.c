@@ -7161,10 +7161,17 @@ static void til_fill(void* ctx, uint32_t worker_id, int64_t start, int64_t end) 
         out[i] = i;
 }
 
+#ifdef DEBUG
+_Thread_local int64_t ray_til_made_for_test;
+#endif
+
 ray_t* ray_til_fn(ray_t* x) {
     if (!ray_is_atom(x) || x->type != -RAY_I64) return ray_error("type", "til: argument must be an i64 atom, got %s", ray_type_name(x->type));
     int64_t n = x->i64;
     if (n < 0) return ray_error("domain", "til: count must be non-negative, got %lld", (long long)n);
+#ifdef DEBUG
+    ray_til_made_for_test++;
+#endif
     if (n == 0) return ray_vec_new(RAY_I64, 0);
 
     ray_t* vec = ray_vec_new(RAY_I64, n);

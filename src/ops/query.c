@@ -60327,12 +60327,11 @@ static bool range_bound_tests_fold(ray_t* e, ray_t* tbl, const int64_t* ids, int
     return true;
 }
 
-/* Does the select over `src` keep a row: any, or with the where:'s mask
- * column `wsym` (a plain bool vector), one it marks?  The mask is read up
- * to its first row kept, a word at a time. */
-static bool range_select_keeps_row(ray_t* src, ray_t* wsym) {
-    if (ray_table_nrows(src) <= 0) return false;
-    if (!wsym) return true;
+/* Does the select over `src`, with the where:'s mask column `wsym`, keep
+ * no row of the rows `src` holds?  The mask is read up to its first row
+ * kept, a word at a time; one not a plain bool vector keeps a row. */
+static bool range_select_keeps_none(ray_t* src, ray_t* wsym) {
+    if (!wsym || ray_table_nrows(src) <= 0) return false;
     ray_t* m = ray_table_col(src, wsym->i64);
     if (!m || RAY_IS_ERR(m) || m->type != RAY_BOOL) return false;
     const uint8_t* mb = (const uint8_t*)ray_data(m);
@@ -60340,11 +60339,11 @@ static bool range_select_keeps_row(ray_t* src, ray_t* wsym) {
     for (; i + 8 <= len; i += 8) {
         uint64_t w;
         memcpy(&w, mb + i, sizeof w);
-        if (w) return true;
+        if (w) return false;
     }
     for (; i < len; i++)
-        if (mb[i]) return true;
-    return false;
+        if (mb[i]) return false;
+    return true;
 }
 
 /* Each column of `src` that `e`, the argument of an aggregate
@@ -60551,6 +60550,7 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
     ray_t* torig = NULL;  /* the outputs before their tests were bound */
     int n_rstub = 0;
     int n_pre = b->n;     /* the slots before the tests' aggregates */
+    bool bind_none = false;   /* the where: keeps no row of the table's */
     for (int h = 0; h < b->n && !n_rstub; h++)
         n_rstub = (!rv || !rv[h]) && range_slot_agg(b->hx[h], tbl);
     if (n_rstub) {
@@ -60571,16 +60571,19 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
             }
         }
         /* the tests' aggregates: not over the partitions' counts alone;
-         * only while the select keeps a row and an output reads the rows
+         * only over a table of rows, and while an output reads the rows
          * outside its aggregates, where one holding an aggregate and one
-         * reading the names give as many rows (over no row, an output
-         * holding one gives a row of it) */
-        bool bind_tests = !fail && n_rstub && !ksrc && range_select_keeps_row(src, where ? wsym : NULL);
+         * reading the names give as many rows (over a table of no row, an
+         * output holding one gives a row of it).  A where: that keeps no
+         * row of them gives no row either way: its tests are decided too,
+         * over no row, and an arm they leave out is not made (#3161) */
+        bool bind_tests = !fail && n_rstub && !ksrc && ray_table_nrows(src) > 0;
         ray_t** ons = (ray_t**)ray_data(nv);
         bool reads = false;
         for (int64_t i = 0; bind_tests && i < nd && !reads; i++)
             reads = !select_clause_key(rid, sym_cell_runtime_id(keys, i)) &&
                     expr_reads_rows_outside_aggs(ons[i], tbl, 0);
+        bind_none = bind_tests && reads && where && range_select_keeps_none(src, wsym);
         ray_t* nouts = NULL;
         if (bind_tests && reads) {
             tkeep = ray_list_new(4);
@@ -60669,7 +60672,12 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
         msrc = ray_table_new(1);
         ray_t* mcol = msrc && !RAY_IS_ERR(msrc) ? ray_table_col(src, wsym->i64) : NULL;
         if (mcol && !RAY_IS_ERR(mcol)) msrc = ray_table_add_col(msrc, wsym->i64, mcol);
-        else { if (msrc && !RAY_IS_ERR(msrc)) ray_release(msrc); msrc = NULL; }
+        else {
+            /* the table's or the column's failure is an error of ours */
+            if (mcol) ray_error_free(mcol);
+            if (msrc && RAY_IS_ERR(msrc)) ray_error_free(msrc); else if (msrc) ray_release(msrc);
+            msrc = NULL;
+        }
         if (msrc && RAY_IS_ERR(msrc)) { ray_error_free(msrc); msrc = NULL; }
         /* and the columns of the tests' aggregates bound, only those */
         for (int h = 0; msrc && tkeep && h < b->n; h++)
@@ -60706,8 +60714,9 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
         if (inner && !RAY_IS_ERR(inner)) ray_release(inner);
         if (one && !RAY_IS_ERR(one) && ray_is_lazy(one)) one = ray_lazy_materialize(one);
     }
-    if (ik && !RAY_IS_ERR(ik)) ray_release(ik);
-    if (iv && !RAY_IS_ERR(iv)) ray_release(iv);
+    /* either may be the error its allocation failed with, which is ours */
+    if (ik && RAY_IS_ERR(ik)) ray_error_free(ik); else if (ik) ray_release(ik);
+    if (iv && RAY_IS_ERR(iv)) ray_error_free(iv); else if (iv) ray_release(iv);
     if (ksrc) ray_release(ksrc);   /* the count is taken: free its rows first */
     if (!good || (nleft && (!one || RAY_IS_ERR(one) || one->type != RAY_TABLE))) {
         scalar_agg_range_free(rv_hdr, rv, b->n);
@@ -60765,10 +60774,16 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
          * otherwise, so those aggregates are reduced there again */
         bool* reached = rstub + b->n;
         ray_t** ns = (ray_t**)ray_data(nv);
-        for (int64_t i = 0; numeric && i < nd; i++)
+        /* a where: that keeps no row of the table's: each output reading
+         * the rows outside its aggregates gives no row, and the others
+         * are spread over none, so a slot left out shows only its type,
+         * which its stub has; a test of a null, (max x) over no row, is
+         * not asked (#3161) */
+        bool none = bind_none;
+        for (int64_t i = 0; numeric && !none && i < nd; i++)
             if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)))
                 numeric = range_tests_exact(ns[i], tbl, b->hn, rstub, b->n, true, 0);
-        if (!numeric) {
+        if (!numeric && !none) {
             memset(reached, 1, (size_t)b->n * sizeof(bool));
             bool fold = torig != NULL;
             for (int64_t i = 0; fold && i < nd; i++)
@@ -60784,11 +60799,22 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
                 os[i] = o;
             }
         }
-        for (int64_t i = 0; numeric && i < nd; i++)
+        for (int64_t i = 0; numeric && !none && i < nd; i++)
             if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)))
                 range_slots_reached(ns[i], tbl, b->hn, rstub, reached, b->n, true, 0);
         for (int h = 0; h < b->n && !result; h++) {
             if (!rstub[h]) continue;
+            /* reached, the same range as a slot bound already, one a test
+             * reads, (if (> (sum (til K)) 120) x (sum (til K))): its value,
+             * the range made and reduced once */
+            ray_t* twin = NULL;
+            for (int k = 0; reached[h] && k < b->n && !twin; k++)
+                if (k != h && (!rstub[k] || (k < h && reached[k])) && query_expr_same(b->hx[k], b->hx[h], 0))
+                    twin = ray_env_get_local(b->hn[k]);
+            if (twin) {
+                if (ray_env_set_local(b->hn[h], twin) != RAY_OK) result = ray_error("oom", NULL);
+                continue;
+            }
             ray_t* x = reached[h] ? b->hx[h] : range_form_stub(b->hx[h], 0);
             if (!x) { result = ray_error("oom", NULL); break; }
             ray_t* v = ray_eval(x);
@@ -66106,6 +66132,9 @@ static ray_t* if_twin_value(ray_t* e, ray_t** err) {
  * each row. */
 static bool if_twin_arg_fit(ray_t* a, ray_t* tbl, ray_t** err) {
     if (!a || !expr_reads_no_column(a, tbl)) return !if_twin_reads_fn(a, tbl, 0);
+    /* a pure range, (til K), is a vector of numbers known from its text:
+     * made here, an arm taken made it twice (#3161) */
+    if (range_form_arg(a, tbl, 0)) return true;
     bool call = a->type == RAY_LIST && !(a->attrs & ATTR_QUOTED) && a->len > 0 && walk_head_form(((ray_t**)ray_data(a))[0]) != (const void*)ray_quote_fn;
     ray_t* v = if_twin_value(a, err);
     bool fit = v && !if_twin_holds_fn(v, 0) && !(call && ray_is_atom(v));
@@ -66257,6 +66286,124 @@ static bool if_twin_lazy_arm(ray_t* e, ray_t* tbl, bool arm, int depth) {
     return false;
 }
 
+/* Does `e` hold the aggregate `a`, written alike (query_expr_same)? */
+static bool if_twin_holds_same(ray_t* e, ray_t* a, int depth) {
+    if (!e || depth > 64) return false;
+    if (query_expr_same(e, a, 0)) return true;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (if_twin_holds_same(el[i], a, depth + 1)) return true;
+    return false;
+}
+
+/* Does the first test of an if in `e` reduce the aggregate `a`? */
+static bool if_twin_test_holds(ray_t* e, ray_t* a, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || depth > 64) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (e->len > 2 && ray_is_cond_fn(walk_head_form(el[0])) && if_twin_holds_same(el[1], a, 0)) return true;
+    for (int64_t i = 1; i < e->len; i++)
+        if (if_twin_test_holds(el[i], a, depth + 1)) return true;
+    return false;
+}
+
+/* Is each aggregate in `e` outside the first test of its if (`arm`: `e`
+ * is past one) one of a pure range (range_slot_agg), and, `shared`, one a
+ * first test in `root` reduces too?  The select written so then reduces
+ * only the first tests' aggregates, once, and makes no range a test leaves
+ * out (#3161).  No vector is written in `e`: a taken [7] beside an
+ * (avg (til n)) keeps its i64 only where its arm is written alone
+ * (if_twin_kept_of). */
+static bool if_twin_range_arms(ray_t* e, ray_t* root, ray_t* tbl, bool arm, bool shared, int depth) {
+    if (e && ray_is_vec(e)) return false;
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return true;
+    if (depth > 64) return false;
+    if (arm && is_agg_expr(e)) return range_slot_agg(e, tbl) && (!shared || if_twin_test_holds(root, e, 0));
+    ray_t** el = (ray_t**)ray_data(e);
+    bool cond = ray_is_cond_fn(walk_head_form(el[0]));
+    for (int64_t i = 1; i < e->len; i++)
+        if (!if_twin_range_arms(el[i], root, tbl, arm || (cond && i > 1), shared, depth + 1)) return false;
+    return true;
+}
+
+/* Is the if test `t` one the select written so decides from its
+ * aggregates' values whatever the rows hold (range_tests_exact): a
+ * comparison of i64 atoms written and max, min, first or last of a column
+ * of integers that holds no null, or count of a column of numbers, each
+ * one the keyless bind binds (range_test_agg: not of a column an output
+ * names), or an aggregate of a pure range (range_slot_agg, *ranged set)?
+ * A null, a time or a float may be decided where the output reads it, and
+ * every range is then made, which the probe of the test never makes
+ * (#3161). */
+static bool if_twin_exact_test(ray_t* t, ray_t* tbl, ray_t* keys, bool operand, bool* ranged) {
+    if (!t) return false;
+    const int64_t lim = INT64_C(1) << 53;
+    if (operand && t->type == -RAY_I64) return !RAY_ATOM_IS_NULL(t) && t->i64 >= -lim && t->i64 <= lim;
+    if (t->type != RAY_LIST || (t->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(t);
+    ray_t* fn = fv_head_builtin(t, tbl);
+    if (!operand) {
+        static const char* const cmp[] = { "==", "!=", "<", "<=", ">", ">=" };
+        return t->len == 3 && builtin_named(fn, cmp, sizeof cmp / sizeof cmp[0]) &&
+               if_twin_exact_test(el[1], tbl, keys, true, ranged) && if_twin_exact_test(el[2], tbl, keys, true, ranged);
+    }
+    if (range_slot_agg(t, tbl)) {
+        *ranged = true;
+        return true;
+    }
+    static const char* const agg[] = { "max", "min", "first", "last", "count" };
+    ray_t* c = t->len == 2 ? el[1] : NULL;
+    if (!is_agg_expr(t) || !builtin_named(fn, agg, sizeof agg / sizeof agg[0]) || !c || c->type != -RAY_SYM ||
+        (c->attrs & ATTR_QUOTED) || !range_test_agg(t, tbl, keys))
+        return false;
+    if (builtin_named(fn, agg + 4, 1)) return true;
+    ray_col_meta_t m;
+    if (!ray_table_col_meta(tbl, c->i64, &m)) return false;
+    int8_t bt = RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type;
+    return (bt == RAY_I64 || bt == RAY_I32 || bt == RAY_I16 || bt == RAY_U8) && !tbl_col_may_have_nulls(tbl, c->i64);
+}
+
+/* Is the first test of each if in `e` such a test? */
+static bool if_twin_exact_tests(ray_t* e, ray_t* tbl, ray_t* keys, bool* ranged, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return true;
+    if (depth > 64) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (e->len > 2 && ray_is_cond_fn(walk_head_form(el[0])) && !if_twin_exact_test(el[1], tbl, keys, false, ranged))
+        return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!if_twin_exact_tests(el[i], tbl, keys, ranged, depth + 1)) return false;
+    return true;
+}
+
+/* May the output `x` of `dict`, named `kid`, a helper's if written in
+ * place, be written as it stands, its arms not probed first?  Each first
+ * test is decided exactly from aggregates the keyless bind binds
+ * (if_twin_exact_test), each aggregate past one is of a pure range, one a
+ * test reduces too when a test is of such a range (if_twin_range_arms),
+ * no output calls a helper, and no output holds an aggregate of the rows
+ * beside one that reads the rows outside its aggregates, which the bind
+ * leaves as written, every range then made.  The select written so then
+ * reduces the tests' aggregates and runs its where: once, and makes no
+ * range a test leaves out, where the probe of each test ran them twice
+ * (#3161). */
+static bool if_twin_write_whole(ray_t* x, ray_t* dict, ray_t* tbl, int64_t kid) {
+    ray_t* keys = ray_dict_keys(dict);
+    bool ranged = false;
+    if (!if_twin_exact_tests(x, tbl, keys, &ranged, 0) || !if_twin_range_arms(x, x, tbl, false, ranged, 0))
+        return false;
+    ray_t** vs = (ray_t**)ray_data(ray_dict_vals(dict));
+    const int64_t* rid = select_clause_ids();
+    bool aggs = false, rows = expr_reads_rows_outside_aggs(x, tbl, 0);
+    for (int64_t i = 0; i < ray_dict_len(dict); i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        if (k == kid || k == rid[0] || select_clause_key(rid, k)) continue;
+        if (query_expr_has_helper(vs[i])) return false;
+        aggs = aggs || select_fallback_has_agg(vs[i]);
+        rows = rows || expr_reads_rows_outside_aggs(vs[i], tbl, 0);
+    }
+    return !(aggs && rows);
+}
+
 /* An unused arm can still promote an integer to a float, as (avg (til n))
  * does. Prove an integer scalar from the form alone, without compiling or
  * evaluating the aggregate's source. */
@@ -66361,6 +66508,12 @@ static ray_t* if_twin_form(ray_t* x, ray_t* dict, ray_t* tbl, int64_t kid, unsig
     *kept = NULL;
     *known = false;
     if (if_twin_lazy_arm(x, tbl, false, 0)) {
+        /* written as the if, as the if written in the query, when its
+         * select surely leaves out each range not taken (#3161) */
+        if (if_twin_write_whole(x, dict, tbl, kid)) {
+            if (!if_twin_agg_fn(x, tbl, false, 0, err) && !*err) return x;
+            if (*err) { ray_release(x); return NULL; }
+        }
         ray_t* t = if_twin_taken(x, dict, tbl, kid, plan, false, err);
         bool fit = t && !*err && !if_twin_agg_fn(t, tbl, true, 0, err) && !*err;
         bool col = fit && !expr_reads_no_column(t, tbl) && !select_fallback_has_agg(t);
