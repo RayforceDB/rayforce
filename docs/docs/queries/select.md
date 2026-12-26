@@ -1085,11 +1085,71 @@ aggregates' values. An aggregate no test reaches is the same aggregate of
 `avg`) and the select's memory does not grow with `n`. One a test reaches
 is reduced once, over its range, as before. A test those values cannot
 decide, such as one that reads a global, counts its arms as reached, and
-they are made. A quoted name, `(til (quote K))` or `(til 'K)`, is the
-symbol, not the global `K`, and is run as written. A select with no
-other aggregate, a select over a table with no rows, and an output read row by row, such as an arm `x` beside
-the aggregate or a helper with a statement before its `if` that returns
-`x`, still make the range ([#3161](https://github.com/RayforceDB/rayforce/issues/3161)). An arm taken that is a written vector, `[7 8]`, or an
+they are made. A test comparing two dates, two times or two
+timestamps, such as `(if (> (max d) 2024.01.02) 7 (sum (til n)))` or
+`(if (> (max ts) 2024.01.01D00:00:00.000000001) 7 (sum (til n)))`, is
+decided too. Two written timestamps a nanosecond apart, which round to
+the same `F64`, are decided as the select's own constant folding decides
+them: where that folding compares their nanoseconds, the arm not taken
+is not made; where it compares them as `F64`, the arms they guard are
+made. Two integers, one past 2^53, written or an aggregate such as
+`(max x)`, are decided the same way: where the folding compares two
+integers exactly, `(> 9007199254740993 9007199254740992)` takes the first
+arm and the other is not made; where it compares them as `F64`, equal,
+the arms are made. Integers far enough apart to differ as `F64` too, or
+equal, are decided on either. A date against a timestamp makes the arms
+it guards. A test of other values, such as strings, `(== "a" "a")`, or
+a null, `(> 5 0Nl)`, is decided from those values as before.
+A quoted name, `(til (quote K))` or `(til 'K)`, is the
+symbol, not the global `K`, and is run as written. The same holds in a
+select whose outputs read the rows, such as an arm `x` beside the
+aggregate, `(if (> (max x) 3) x (avg (til n)))`, written in place or in a
+helper with a statement before its `if`. There the `if`'s first test,
+which the output always runs, when made of written numbers and
+aggregates of number columns and written numbers, such as `(max x)` or
+`(max (+ x 1.5))`, has those aggregates reduced
+with the select's other aggregates, once, over the rows its `where:`
+keeps, reading only their columns; the test is decided from their
+values, and the outputs keep the route they had, reading the rows as
+before. A later test of a chain, or a test of an `if` inside an arm, is
+not run ahead: it runs only if the output reaches it, as before. These
+still make the range:
+
+- a select with no other aggregate, such as `(if (> 1 2) 7 (avg (til n)))`;
+- one over no rows, or whose `where:` keeps none, when a test reads an
+  aggregate of the rows;
+- a test read row by row, `(> x 2)`, one of a column of times,
+  `(> (max ts) T)`, or of a written time, `(> (max (+ x T)) T)`, one
+  that reads another aggregate whose value is a time, one that reads a
+  global, `(> K 2)`, calls a helper or has an effect;
+- a test joined by `and` or `or`, such as
+  `(if (and (> (max x) 3) (> (min x) 0)) x (avg (til n)))`;
+- a test whose aggregate reads an output of the select, such as `x`
+  after an earlier `x: (- x 10)`, or nests its columns more than 16
+  calls deep;
+- in an output that reads the rows, a test, at any place in it, with a
+  value that is not a number that converts exactly to `F64`, other than a comparison of two dates,
+  two times or two timestamps, each an aggregate or written: two written
+  timestamps that round to the same `F64`,
+  `(> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000)`,
+  where the select's constant folding compares them as `F64`,
+  a date against a timestamp, a null, an `F32`, or an integer past
+  2^53 that this folding reads as `F64` to another answer, such as
+  `(> (max x) 9007199254740992)` when `(max x)` is `9007199254740993`.
+  The output then decides the test as it would without this route. Its
+  aggregate, already reduced, is not reduced again when the select's
+  constant folding decides the test with that value as exactly as the
+  aggregate would. Otherwise it is reduced again, as for
+  `9007199254740993` where it rounds to the bound as `F64`, or a null;
+- an output that holds another aggregate of the rows besides the first
+  test's, such as a sibling `s: (max x)`, a later test
+  `(if (> (max x) 3) x (> (sum y) 0) x (avg (til n)))`, or an `if` in an
+  arm;
+- a parted table without a `where:`, or whose outputs may run a running
+  function such as `sums`, and `by:`
+  ([#3161](https://github.com/RayforceDB/rayforce/issues/3161)).
+
+An arm taken that is a written vector, `[7 8]`, or an
 elementwise builtin's call of written values, including nested scalar
 arithmetic such as `(+ [1 2] (+ 1 2))`, is that whole
 vector. A literal or computed vector of length one gives one row on its

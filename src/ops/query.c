@@ -11206,6 +11206,115 @@ static void range_slots_reached(ray_t* e, ray_t* tbl, const int64_t* ids, const 
     for (int64_t i = from; i < e->len; i++) range_slots_reached(el[i], tbl, ids, stub, reached, n, bools, depth + 1);
 }
 
+/* Does the output, compiling the test `t` as it compiles an output's
+ * (compile_expr_dag, then ray_optimize, whose opt.c folds a comparison of
+ * atoms and of names holding atoms), fold it to the bool the evaluator
+ * gives, query_spec_eval?  The fold itself is asked, not a reading of it
+ * guessed: one that reads two timestamps as f64, or an i64 past 2^53,
+ * may fold a pair apart to equal (#3161). */
+static bool range_test_folds_alike(ray_t* t, ray_t* tbl) {
+    ray_t* v = query_spec_eval(t);
+    bool ok = v && v->type == -RAY_BOOL && !RAY_ATOM_IS_NULL(v);
+    bool want = ok && v->b8;
+    if (v) ray_release(v);
+    ray_graph_t* g = ok ? ray_graph_new(tbl) : NULL;
+    if (!g) return false;
+    g->if_cell_catch = true;   /* compiled, never run */
+    ray_op_t* op = compile_expr_dag(g, t);
+    if (op && !g->compile_err) op = ray_optimize(g, op);
+    ray_op_ext_t* ext = op && !g->compile_err && op->opcode == OP_CONST ? find_ext(g, op->id) : NULL;
+    ray_t* lit = ext ? ext->literal : NULL;
+    ok = lit && !RAY_IS_ERR(lit) && lit->type == -RAY_BOOL && !RAY_ATOM_IS_NULL(lit) && (lit->b8 != 0) == want;
+    ray_graph_free(g);
+    return ok;
+}
+
+/* Is `t`, a test range_test_known reads, one the output decides as the
+ * planner does?  The output folds a test of atoms (opt.c), reading
+ * numbers as f64, two timestamps or two i64s exactly only where its fold
+ * does so (#3263, #3277), so a test decided here of other values, a
+ * timestamp's nanoseconds or an i64 past 2^53 (9007199254740993 is not
+ * greater than 9007199254740992 as f64), may take another arm there,
+ * reading a slot left out.  Each part, run here, must be a number atom,
+ * not null, an f64 finite and an integer at most 2^53 in size: read as
+ * f64 it is then exact.  A comparison of two dates, of
+ * two times or of two timestamps, each a name or an atom, not null, is
+ * exact too: a date's and a time's counts are 32-bit, exact as f64, and a
+ * name, a slot's value, is compared as the evaluator compares it.  Two
+ * timestamps written that differ but are equal as f64, which opt.c folds,
+ * are decided only when that fold gives the evaluator's answer
+ * (range_test_folds_alike): it does where the fold compares their counts
+ * (#3263), not where it reads them as f64.  So are two i64s, written or
+ * the names of slots, one past 2^53: decided where the fold compares them
+ * exactly (#3277), or as f64 to the same answer, such as
+ * (> 9007199254741999 9007199254740992), not where reading them as f64
+ * turns the answer, (> 9007199254740993 9007199254740992) folded as f64.
+ * A date against a timestamp is not decided.  Any other is not decided:
+ * every slot it guards is then reached (#3161).
+ *
+ * `strict` false, for the slots' own tests (split_range_slots), where a
+ * name is a slot's value as before: only the values the fold reads apart
+ * from the evaluator are kept out, a timestamp, an i64 past 2^53 not
+ * null, or a test holding one, unless decided alike as above.  A string,
+ * a null, an F32 or a non-finite f64 is decided there as it was. */
+static bool range_test_exact(ray_t* t, ray_t* tbl, bool strict, int depth) {
+    if (!t || depth > 16) return false;
+    if (t->type == RAY_LIST && !(t->attrs & ATTR_QUOTED) && t->len == 3) {
+        static const char* const cmp[] = { "==", "!=", "<", "<=", ">", ">=" };
+        ray_t** el = (ray_t**)ray_data(t);
+        ray_t* fn = fv_head_builtin(t, tbl);
+        if (fn && builtin_named(fn, cmp, sizeof cmp / sizeof cmp[0]) && el[1] && el[2] && el[1]->type < 0 &&
+            el[2]->type < 0) {
+            ray_t* a = query_spec_eval(el[1]);
+            ray_t* b = query_spec_eval(el[2]);
+            bool same = a && b && a->type == b->type &&
+                        (a->type == -RAY_DATE || a->type == -RAY_TIME || a->type == -RAY_TIMESTAMP) &&
+                        !RAY_ATOM_IS_NULL(a) && !RAY_ATOM_IS_NULL(b);
+            bool fold = same && a->type == -RAY_TIMESTAMP && el[1]->type != -RAY_SYM && el[2]->type != -RAY_SYM &&
+                        a->i64 != b->i64 && (double)a->i64 == (double)b->i64;
+            /* two i64s, one past 2^53: as its fold reads them */
+            const int64_t lim = INT64_C(1) << 53;
+            bool big = a && b && a->type == -RAY_I64 && b->type == -RAY_I64 && !RAY_ATOM_IS_NULL(a) &&
+                       !RAY_ATOM_IS_NULL(b) && (a->i64 < -lim || a->i64 > lim || b->i64 < -lim || b->i64 > lim);
+            fold = fold || big;
+            if (a) ray_release(a);
+            if (b) ray_release(b);
+            if (fold) same = range_test_folds_alike(t, tbl);
+            if (same) return true;
+        }
+    }
+    ray_t* v = query_spec_eval(t);
+    bool ok;
+    if (strict) {
+        ok = v && (v->type == -RAY_BOOL || v->type == -RAY_U8 || v->type == -RAY_I16 || v->type == -RAY_I32 ||
+                   v->type == -RAY_I64 || v->type == -RAY_F64) && !RAY_ATOM_IS_NULL(v);
+        if (ok && v->type == -RAY_F64) ok = isfinite(v->f64);
+    } else ok = v && !RAY_IS_ERR(v) && v->type != -RAY_TIMESTAMP && v->type != RAY_TIMESTAMP;
+    if (ok && v->type == -RAY_I64 && (strict || !RAY_ATOM_IS_NULL(v)))
+        ok = v->i64 >= -(INT64_C(1) << 53) && v->i64 <= (INT64_C(1) << 53);
+    if (v) ray_release(v);
+    if (!ok || t->type != RAY_LIST) return ok;
+    ray_t** el = (ray_t**)ray_data(t);
+    for (int64_t i = 1; ok && i < t->len; i++) ok = range_test_exact(el[i], tbl, strict, depth + 1);
+    return ok;
+}
+
+/* Is every test in `e` that range_slots_reached would decide, over the
+ * names of `ids` not stubbed, one the output decides as it does
+ * (range_test_exact, `strict` as there)?  A later test of a chain and a
+ * nested if's included; past depth 64 range_slots_reached decides none. */
+static bool range_tests_exact(ray_t* e, ray_t* tbl, const int64_t* ids, const bool* stub, int n, bool strict,
+                              int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 64) return true;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (e->len > 2 && ray_is_cond_fn(walk_head_form(el[0])))
+        for (int64_t j = 1; j + 1 < e->len; j += 2)
+            if (range_test_known(el[j], tbl, ids, stub, n, 0) && !range_test_exact(el[j], tbl, strict, 0)) return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (!range_tests_exact(el[i], tbl, ids, stub, n, strict, depth + 1)) return false;
+    return true;
+}
+
 static bool agg_arg_is_text(ray_t* a) {
     if (!a) return false;
     if (a->type == -RAY_STR) return true;
@@ -55866,8 +55975,16 @@ split_range_slots(ray_t** one, ray_t** rws, int n_rw, ray_t** hexprs, const int6
     bool reached[64] = { false };
     int n_stub = 0, n_reached = 0;
     for (int h = 0; h < n_hidden; h++) n_stub += stub[h];
+    /* a test the output may decide otherwise (range_tests_exact), such as
+     * one of written timestamps: every slot reached, run over its range.
+     * Not strict: a test of strings or nulls is decided as before */
+    bool exact = true;
+    for (int r = 0; r < n_rw && !err && exact; r++)
+        exact = range_tests_exact(rws[r], tbl, hnames, stub, n_hidden, false, 0);
+    if (!exact)
+        for (int h = 0; h < n_hidden; h++) reached[h] = stub[h];
     /* each output walked once for all its slots, its tests run once each */
-    for (int r = 0; r < n_rw && !err && n_reached < n_stub; r++) {
+    for (int r = 0; exact && r < n_rw && !err && n_reached < n_stub; r++) {
         range_slots_reached(rws[r], tbl, hnames, stub, reached, n_hidden, true, 0);
         n_reached = 0;
         for (int h = 0; h < n_hidden; h++) n_reached += reached[h];
@@ -59987,6 +60104,274 @@ static ray_t* select_plan_scalar_agg_bind(ray_t* dict, ray_t* tbl, unsigned plan
     return r;
 }
 
+static bool expr_reads_rows_outside_aggs(ray_t* e, ray_t* tbl, int depth);
+/* ---- the tests before a pure range left out (#3161) ----
+ * An if's test of the rows' aggregates, (> (max x) 3), stays in the output
+ * the keyless bind leaves (its argument reads a column), so the slots
+ * alone do not decide it, and an aggregate of a pure range in an arm the
+ * test never takes was run.  Before such an arm, an if's first test that
+ * the output always runs, made of atoms of numbers, names of the slots
+ * and aggregates of columns of numbers under elementwise builtins,
+ * has those aggregates bound as slots too, run in the select of the
+ * aggregates alone, which reads only their columns: the test then reads
+ * the names, its value known once the slots are, and each aggregate is
+ * still reduced once.  The output keeps its route, its rows read as
+ * before.  Any aggregate left in the outputs, a later test's or an arm's
+ * included, leaves the outputs as they were. */
+
+/* Is `a`, an aggregate's argument in such a test, columns of numbers and
+ * atoms of numbers under elementwise builtins, so its value is a number?
+ * Not a column or an atom of times: (sum ts) raises from the output as it
+ * did, and a test of (max ts) or (max (+ x T)), a timestamp, is decided
+ * where the output reads it, which may differ from the planner's reading
+ * (#3161). */
+static bool range_test_agg_arg(ray_t* a, ray_t* tbl, int depth) {
+    if (!a || depth > 16) return false;
+    if (a->type == -RAY_SYM) {
+        if ((a->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(a->i64)) return false;
+        for (int64_t c = 0; c < ray_table_ncols(tbl); c++) {
+            if (ray_table_col_name(tbl, c) != a->i64) continue;
+            ray_col_meta_t m;
+            if (!ray_table_col_meta_idx(tbl, c, &m)) return false;
+            int8_t bt = RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type;
+            return bt >= RAY_BOOL && bt <= RAY_F64;
+        }
+        return false;
+    }
+    if (a->type < 0) return a->type >= -RAY_F64 && a->type <= -RAY_BOOL;
+    if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 2) return false;
+    ray_t** el = (ray_t**)ray_data(a);
+    if (!split_atomic_head(el[0], tbl)) return false;
+    for (int64_t i = 1; i < a->len; i++)
+        if (!range_test_agg_arg(el[i], tbl, depth + 1)) return false;
+    return true;
+}
+
+/* Is `t`, an aggregate, one such a test binds: (max x)?  Not one naming
+ * an output of the select, `keys`: an earlier x: (- x 10) is the x such a
+ * test reads where the output runs, not the source's column the select of
+ * the aggregates alone would read (#3161). */
+static bool range_test_agg(ray_t* t, ray_t* tbl, ray_t* keys) {
+    if (!t || t->type != RAY_LIST || (t->attrs & ATTR_QUOTED) || t->len != 2 || !is_agg_expr(t)) return false;
+    ray_t** el = (ray_t**)ray_data(t);
+    return el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
+           !ray_env_has_lexical_local(el[0]->i64) && range_test_agg_arg(el[1], tbl, 0) &&
+           !expr_names_output(el[1], keys, 0);
+}
+
+/* Is the if test `t` made of atoms of numbers, names of `ids` not left
+ * out (cand[i] false) and such aggregates, under elementwise builtins?
+ * A name's value, known only once bound, is checked then. */
+static bool range_test_bindable(ray_t* t, ray_t* tbl, ray_t* keys, const int64_t* ids, const bool* cand, int n,
+                                int depth) {
+    if (!t || depth > 16) return false;
+    if (t->type == -RAY_SYM) {
+        if (t->attrs & ATTR_QUOTED) return false;
+        for (int i = 0; i < n; i++)
+            if (ids[i] == t->i64) return !cand[i];
+        return false;
+    }
+    if (t->type < 0) return t->type >= -RAY_F64 && t->type <= -RAY_BOOL;
+    if (range_test_agg(t, tbl, keys)) return true;
+    if (t->type != RAY_LIST || (t->attrs & ATTR_QUOTED) || t->len < 2) return false;
+    ray_t** el = (ray_t**)ray_data(t);
+    if (!split_atomic_head(el[0], tbl)) return false;
+    for (int64_t i = 1; i < t->len; i++)
+        if (!range_test_bindable(el[i], tbl, keys, ids, cand, n, depth + 1)) return false;
+    return true;
+}
+
+/* Does `e` read a name of `ids` marked in `cand`, or any with no `cand`? */
+static bool range_reads_cand(ray_t* e, const int64_t* ids, const bool* cand, int n, int depth) {
+    if (!e || depth > 64) return e != NULL;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        for (int i = 0; i < n; i++)
+            if ((!cand || cand[i]) && ids[i] == e->i64) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (range_reads_cand(el[i], ids, cand, n, depth + 1)) return true;
+    return false;
+}
+
+typedef struct {
+    ray_t* tbl;
+    ray_t* keys;         /* the select's keys, its outputs' names */
+    scalar_agg_binds_t* b;
+    const bool* cand;    /* of the first n0 slots */
+    int n0;
+    ray_t* keep;         /* a list owning the aggregates bound */
+    bool oom;
+} range_test_bind_t;
+
+/* `e` with `x` in place of its child i, built fresh into `*out` on the
+ * first change; false on oom. */
+static bool range_rebuild(ray_t* e, ray_t** out, int64_t i, ray_t* x) {
+    ray_t** el = (ray_t**)ray_data(e);
+    if (!*out && x == el[i]) return true;
+    if (!*out) {
+        *out = ray_list_new((int32_t)e->len);
+        if (!*out || RAY_IS_ERR(*out)) { if (*out) ray_error_free(*out); *out = NULL; return false; }
+        for (int64_t j = 0; j < i; j++) {
+            ray_t* g = ray_list_append(*out, el[j]);
+            if (!g || RAY_IS_ERR(g)) { if (g) ray_error_free(g); ray_release(*out); *out = NULL; return false; }
+            *out = g;
+        }
+    }
+    ray_t* g = ray_list_append(*out, x);
+    if (!g || RAY_IS_ERR(g)) { if (g) ray_error_free(g); ray_release(*out); *out = NULL; return false; }
+    *out = g;
+    return true;
+}
+
+/* `t`, a bindable test, with each aggregate in it the name of its slot,
+ * one slot for the same aggregate.  A new reference, NULL on oom. */
+static ray_t* range_test_bind_aggs(ray_t* t, range_test_bind_t* c, int depth) {
+    if (range_test_agg(t, c->tbl, c->keys)) {
+        scalar_agg_binds_t* b = c->b;
+        for (int h = c->n0; h < b->n; h++)
+            if (query_expr_same(b->hx[h], t, 0)) return ray_sym(b->hn[h]);
+        if (!scalar_agg_binds_reserve(b)) return NULL;
+        int64_t id = scalar_agg_bind_id(b, c->tbl, b->n);
+        if (id < 0) return NULL;
+        ray_t* k = ray_list_append(c->keep, t);
+        if (!k || RAY_IS_ERR(k)) { if (k) ray_error_free(k); return NULL; }
+        c->keep = k;
+        b->hx[b->n] = t;   /* held by c->keep */
+        b->hn[b->n++] = id;
+        return ray_sym(id);
+    }
+    if (!t || t->type != RAY_LIST || (t->attrs & ATTR_QUOTED) || depth > 16) { if (t) ray_retain(t); return t; }
+    ray_t** el = (ray_t**)ray_data(t);
+    ray_t* out = NULL;
+    for (int64_t i = 0; i < t->len; i++) {
+        ray_t* x = range_test_bind_aggs(el[i], c, depth + 1);
+        if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); if (out) ray_release(out); return NULL; }
+        bool ok = range_rebuild(t, &out, i, x);
+        ray_release(x);
+        if (!ok) return NULL;
+    }
+    if (!out) { ray_retain(t); return t; }
+    out->attrs = t->attrs;
+    return out;
+}
+
+/* `e`, an output of the bind, with the first test of each if that the
+ * output always runs bound (range_test_bind_aggs), when an arm past it
+ * reads a slot left out and the test is bindable.  Only the parts the
+ * evaluator always reaches are walked: an if's first test, the first
+ * argument of and / or, and each argument of another call.  A later test
+ * of a cond chain and an if inside an arm run only once an earlier test
+ * chose so: they keep their text, are not reduced up front, and their
+ * arms count as reached (range_slots_reached), as on the route before.  A
+ * lambda, a helper's call and a form that binds keep their text.  A new
+ * reference, NULL on oom. */
+static ray_t* range_tests_bind(ray_t* e, range_test_bind_t* c, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 64) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    ray_t** el = (ray_t**)ray_data(e);
+    if (head_calls_user_fn(el[0]) || (el[0] && el[0]->type == -RAY_SYM && walk_keeps_form(el[0]))) {
+        ray_retain(e);
+        return e;
+    }
+    const void* hf = walk_head_form(el[0]);
+    bool cond = e->len > 2 && ray_is_cond_fn(hf);
+    /* the parts run whatever the values: an if's or and / or's first */
+    int64_t upto = cond || hf == (const void*)ray_and_vary_fn || hf == (const void*)ray_or_vary_fn
+                 ? (e->len > 1 ? 2 : e->len) : e->len;
+    bool bind = false;
+    if (cond) {
+        for (int64_t i = 2; i < e->len && !bind; i++) bind = range_reads_cand(el[i], c->b->hn, c->cand, c->n0, 0);
+        bind = bind && range_test_bindable(el[1], c->tbl, c->keys, c->b->hn, c->cand, c->n0, 0);
+    }
+    ray_t* out = NULL;
+    for (int64_t i = 1; i < upto; i++) {
+        ray_t* x = i == 1 && bind ? range_test_bind_aggs(el[i], c, 0) : range_tests_bind(el[i], c, depth + 1);
+        if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); if (out) ray_release(out); return NULL; }
+        bool ok = range_rebuild(e, &out, i, x);
+        ray_release(x);
+        if (!ok) return NULL;
+    }
+    /* the parts not always run, as written */
+    for (int64_t i = upto; out && i < e->len; i++)
+        if (!range_rebuild(e, &out, i, el[i])) return NULL;
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+#ifdef DEBUG
+_Thread_local int64_t ray_range_tests_bound_for_test;
+_Thread_local int64_t ray_range_tests_put_back_for_test;
+#endif
+
+/* Does each if test in `e` that reads a name of `ids`, the n slots the
+ * tests' aggregates were bound to (range_tests_bind), fold in the output
+ * to the evaluator's answer of it (range_test_folds_alike), those names
+ * bound?  Then the output reads the names, already reduced, and decides
+ * the test as it would its aggregates (#3161). */
+static bool range_bound_tests_fold(ray_t* e, ray_t* tbl, const int64_t* ids, int n, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return true;
+    if (depth > 64) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (e->len > 2 && ray_is_cond_fn(walk_head_form(el[0])) && range_reads_cand(el[1], ids, NULL, n, 0) &&
+        !range_test_folds_alike(el[1], tbl))
+        return false;
+    for (int64_t i = 0; i < e->len; i++)
+        if (!range_bound_tests_fold(el[i], tbl, ids, n, depth + 1)) return false;
+    return true;
+}
+
+/* Does the select over `src` keep a row: any, or with the where:'s mask
+ * column `wsym` (a plain bool vector), one it marks?  The mask is read up
+ * to its first row kept, a word at a time. */
+static bool range_select_keeps_row(ray_t* src, ray_t* wsym) {
+    if (ray_table_nrows(src) <= 0) return false;
+    if (!wsym) return true;
+    ray_t* m = ray_table_col(src, wsym->i64);
+    if (!m || RAY_IS_ERR(m) || m->type != RAY_BOOL) return false;
+    const uint8_t* mb = (const uint8_t*)ray_data(m);
+    int64_t i = 0, len = m->len;
+    for (; i + 8 <= len; i += 8) {
+        uint64_t w;
+        memcpy(&w, mb + i, sizeof w);
+        if (w) return true;
+    }
+    for (; i < len; i++)
+        if (mb[i]) return true;
+    return false;
+}
+
+/* Each column of `src` that `e`, the argument of an aggregate
+ * range_test_agg binds, names, added to `*t` once: walked as
+ * range_test_agg_arg walks it, from the argument at depth 0 to the same
+ * depth, so each column it admitted is added.  False on oom, or past that
+ * depth, which it never admits. */
+static bool range_add_cols(ray_t** t, ray_t* src, ray_t* e, int depth) {
+    if (!e || depth > 16) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return true;
+        for (int64_t c = 0; c < ray_table_ncols(*t); c++)
+            if (ray_table_col_name(*t, c) == e->i64) return true;
+        ray_t* col = ray_table_col(src, e->i64);
+        if (!col || RAY_IS_ERR(col)) return false;
+        ray_t* g = ray_table_add_col(*t, e->i64, col);   /* consumes *t */
+        if (!g || RAY_IS_ERR(g)) { if (g) ray_error_free(g); *t = NULL; return false; }
+        *t = g;
+        return true;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return true;
+    ray_t** el = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (!range_add_cols(t, src, el[i], depth + 1)) return false;
+    return true;
+}
+
 /* select_plan_scalar_agg_bind with the bindings `b`, which it fills and
  * its caller frees. */
 static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned plan,
@@ -60149,6 +60534,129 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
         if (ksrc) ray_release(ksrc);
         return rerr;
     }
+    /* an aggregate of another pure range (range_slot_agg) the outputs read
+     * only past an if's first test (range_slots_sure) is left out of the
+     * select of the aggregates alone, as split_run leaves it: once the
+     * other slots are bound, the tests decide whether an output reaches it
+     * (range_slots_reached), and it is bound to its value, run over its
+     * range, or, not reached, to its aggregate of 0 (range_form_stub), of
+     * its type.  The first tests before it have their aggregates of the
+     * rows bound too (range_tests_bind); the outputs otherwise read the names,
+     * and the columns, as before (#3161).  With no other aggregate left
+     * the select of them would not run: such slots are then run in it as
+     * written. */
+    ray_t* rs_hdr = NULL;
+    bool* rstub = NULL;   /* n slots left out, then n reached */
+    ray_t* tkeep = NULL;  /* owns the tests' aggregates bound */
+    ray_t* torig = NULL;  /* the outputs before their tests were bound */
+    int n_rstub = 0;
+    int n_pre = b->n;     /* the slots before the tests' aggregates */
+    for (int h = 0; h < b->n && !n_rstub; h++)
+        n_rstub = (!rv || !rv[h]) && range_slot_agg(b->hx[h], tbl);
+    if (n_rstub) {
+        int n0 = b->n;
+        ray_t* c_hdr = NULL;
+        bool* cand = (bool*)scratch_alloc(&c_hdr, 2 * (size_t)n0 * sizeof(bool));
+        bool fail = !cand;
+        if (cand) {
+            bool* sure = cand + n0;
+            memset(cand, 0, 2 * (size_t)n0 * sizeof(bool));
+            ray_t** ns = (ray_t**)ray_data(nv);
+            for (int64_t i = 0; i < nd; i++)
+                if (!select_clause_key(rid, sym_cell_runtime_id(keys, i))) range_slots_sure(ns[i], b->hn, sure, n0, 0);
+            n_rstub = 0;
+            for (int h = 0; h < n0; h++) {
+                cand[h] = (!rv || !rv[h]) && !sure[h] && range_slot_agg(b->hx[h], tbl);
+                n_rstub += cand[h];
+            }
+        }
+        /* the tests' aggregates: not over the partitions' counts alone;
+         * only while the select keeps a row and an output reads the rows
+         * outside its aggregates, where one holding an aggregate and one
+         * reading the names give as many rows (over no row, an output
+         * holding one gives a row of it) */
+        bool bind_tests = !fail && n_rstub && !ksrc && range_select_keeps_row(src, where ? wsym : NULL);
+        ray_t** ons = (ray_t**)ray_data(nv);
+        bool reads = false;
+        for (int64_t i = 0; bind_tests && i < nd && !reads; i++)
+            reads = !select_clause_key(rid, sym_cell_runtime_id(keys, i)) &&
+                    expr_reads_rows_outside_aggs(ons[i], tbl, 0);
+        ray_t* nouts = NULL;
+        if (bind_tests && reads) {
+            tkeep = ray_list_new(4);
+            nouts = tkeep && !RAY_IS_ERR(tkeep) ? ray_list_new((int32_t)nd) : NULL;
+            if (tkeep && RAY_IS_ERR(tkeep)) { ray_error_free(tkeep); tkeep = NULL; }
+            if (nouts && RAY_IS_ERR(nouts)) { ray_error_free(nouts); nouts = NULL; }
+            fail = !nouts;
+            range_test_bind_t tc = { .tbl = tbl, .keys = keys, .b = b, .cand = cand, .n0 = n0, .keep = tkeep };
+            ray_t** ns = (ray_t**)ray_data(nv);
+            for (int64_t i = 0; !fail && i < nd; i++) {
+                ray_t* x = select_clause_key(rid, sym_cell_runtime_id(keys, i)) ? (ray_retain(ns[i]), ns[i])
+                         : range_tests_bind(ns[i], &tc, 0);
+                ray_t* g = x ? ray_list_append(nouts, x) : NULL;
+                if (x) ray_release(x);
+                if (!g || RAY_IS_ERR(g)) { if (g) ray_error_free(g); fail = true; break; }
+                nouts = g;
+            }
+            tkeep = tc.keep;
+            /* any aggregate left in the outputs, one bound read elsewhere
+             * too, or one of a later test or of an arm: the outputs as
+             * they were.  Once its test reads a name, an output holding an
+             * aggregate is pre-reduced whole (select_fallback_prereduce),
+             * a test or an arm never reached included, where the test's
+             * own aggregate kept it lazy */
+            bool kept = !fail && b->n > n0;
+            ray_t** xs = nouts ? (ray_t**)ray_data(nouts) : NULL;
+            for (int64_t i = 0; kept && i < nd; i++)
+                if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)) &&
+                    (expr_contains_agg(xs[i]) || select_fallback_has_agg(xs[i])))
+                    kept = false;
+            if (!fail && kept) {
+                /* nouts keeps the outputs as they were, put back when a
+                 * test is not decided alike (range_tests_exact) */
+                for (int64_t i = 0; i < nd; i++) {
+                    ray_t* o = ns[i];
+                    ns[i] = xs[i];
+                    xs[i] = o;
+                }
+                torig = nouts;
+                nouts = NULL;
+#ifdef DEBUG
+                ray_range_tests_bound_for_test++;
+#endif
+            } else b->n = n0;   /* the slots added dropped, tkeep released below */
+        }
+        if (nouts) ray_release(nouts);
+        int nb = b->n;
+        if (!fail && nb > n0 && rv) {   /* room in rv for the slots added */
+            ray_t** grown = (ray_t**)scratch_realloc(&rv_hdr, (size_t)n0 * sizeof(ray_t*), (size_t)nb * sizeof(ray_t*));
+            if (grown) { rv = grown; memset(rv + n0, 0, (size_t)(nb - n0) * sizeof(ray_t*)); }
+            else fail = true;   /* rv as it was, freed below */
+        }
+        if (!fail) {
+            rstub = (bool*)scratch_alloc(&rs_hdr, 2 * (size_t)nb * sizeof(bool));
+            fail = !rstub;
+        }
+        if (!fail) {
+            memset(rstub, 0, 2 * (size_t)nb * sizeof(bool));
+            for (int h = 0; h < n0; h++) rstub[h] = cand[h];
+            nleft += nb - n0;
+            if (n_rstub == nleft) { memset(rstub, 0, (size_t)nb * sizeof(bool)); n_rstub = 0; }
+            nleft -= n_rstub;
+        }
+        scratch_free(c_hdr);
+        if (fail) {
+            b->n = n0;
+            scalar_agg_range_free(rv_hdr, rv, n0);
+            if (tkeep) ray_release(tkeep);
+            if (torig) ray_release(torig);
+            ray_release(nv);
+            if (work) ray_release(work);
+            if (wsym) ray_release(wsym);
+            if (ksrc) ray_release(ksrc);
+            return ray_error("oom", NULL);
+        }
+    }
     /* the aggregates alone: from: and where: read the rows */
     ray_t* ik = ray_sym_vec_new(RAY_SYM_W64, b->n + 2);
     ray_t* iv = ray_list_new(b->n + 2);
@@ -60163,6 +60671,17 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
         if (mcol && !RAY_IS_ERR(mcol)) msrc = ray_table_add_col(msrc, wsym->i64, mcol);
         else { if (msrc && !RAY_IS_ERR(msrc)) ray_release(msrc); msrc = NULL; }
         if (msrc && RAY_IS_ERR(msrc)) { ray_error_free(msrc); msrc = NULL; }
+        /* and the columns of the tests' aggregates bound, only those */
+        for (int h = 0; msrc && tkeep && h < b->n; h++)
+            if (!rv || !rv[h]) {
+                bool test = false;
+                for (int64_t k = 0; k < tkeep->len && !test; k++) test = ((ray_t**)ray_data(tkeep))[k] == b->hx[h];
+                ray_t* arg = test ? ((ray_t**)ray_data(b->hx[h]))[1] : NULL;   /* not-a-table */
+                if (test && !range_add_cols(&msrc, src, arg, 0)) {
+                    if (msrc) ray_release(msrc);
+                    msrc = NULL;
+                }
+            }
         good = good && msrc;
     }
     if (good) good = split_push(ik, &iv, &ni, rid[0], ksrc ? ksrc : msrc ? msrc : src);
@@ -60172,6 +60691,7 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
      * (til 1)), as split_run does: the select of the aggregates alone then
      * reads the other slots' literal and global vectors as it would */
     for (int h = 0; good && h < b->n; h++) {
+        if (n_rstub && rstub[h]) continue;   /* bound once the tests reach it */
         if (!rv || !rv[h]) { good = split_push(ik, &iv, &ni, b->hn[h], b->hx[h]); continue; }
         if (!nleft) continue;
         ray_t* stub = scalar_agg_range_stub(b->hx[h]);
@@ -60191,6 +60711,9 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
     if (ksrc) ray_release(ksrc);   /* the count is taken: free its rows first */
     if (!good || (nleft && (!one || RAY_IS_ERR(one) || one->type != RAY_TABLE))) {
         scalar_agg_range_free(rv_hdr, rv, b->n);
+        scratch_free(rs_hdr);
+        if (tkeep) ray_release(tkeep);
+        if (torig) ray_release(torig);
         ray_release(nv);
         if (work) ray_release(work);
         if (wsym) ray_release(wsym);
@@ -60201,24 +60724,82 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
     ray_t* result = NULL;
     if (ray_env_push_scope() != RAY_OK) {
         scalar_agg_range_free(rv_hdr, rv, b->n);
+        scratch_free(rs_hdr);
+        if (tkeep) ray_release(tkeep);
+        if (torig) ray_release(torig);
         if (one) ray_release(one);
         ray_release(nv);
         if (work) ray_release(work);
         if (wsym) ray_release(wsym);
         return ray_env_scope_limit();
     }
+    bool numeric = true;   /* each slot bound from the select a number */
     for (int h = 0; h < b->n && !result; h++) {
         if (rv && rv[h]) {
             if (ray_env_set_local(b->hn[h], rv[h]) != RAY_OK) result = ray_error("oom", NULL);
             continue;
         }
+        if (n_rstub && rstub[h]) continue;
         ray_t* col = ray_table_col(one, b->hn[h]);
         int alloc = 0;
         ray_t* a = col && !RAY_IS_ERR(col) && ray_len(col) > 0 ? collection_elem(col, 0, &alloc) : NULL;
         if (!a || RAY_IS_ERR(a)) { result = a ? a : ray_error("oom", NULL); break; }
+        if (n_rstub && (a->type < -RAY_F64 || a->type > -RAY_BOOL)) numeric = false;
         if (ray_env_set_local(b->hn[h], a) != RAY_OK) result = ray_error("oom", NULL);
         if (alloc) ray_release(a);
     }
+    if (n_rstub && !result) {
+        /* the slots left out: each output walked once for all of them,
+         * its tests run once each, of the bound slots' values.  Those
+         * values decide only when each is a number and every test decided
+         * is one the output decides alike (range_tests_exact): a time,
+         * such as a timestamp of (max (+ T (til 1))) or a written one in a
+         * later test, or an i64 past 2^53, is compared where the output
+         * reads it, so every slot left out is then run over its range.
+         * The outputs whose tests were bound keep reading the names, their
+         * aggregates reduced once, when the output folds each such test
+         * to the evaluator's answer (range_bound_tests_fold), as for an
+         * i64 past 2^53 apart from its bound as f64 too; else they are put
+         * back as they were: the output folds a test of the names (opt.c),
+         * not one of the aggregates it reduces, and may decide it
+         * otherwise, so those aggregates are reduced there again */
+        bool* reached = rstub + b->n;
+        ray_t** ns = (ray_t**)ray_data(nv);
+        for (int64_t i = 0; numeric && i < nd; i++)
+            if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)))
+                numeric = range_tests_exact(ns[i], tbl, b->hn, rstub, b->n, true, 0);
+        if (!numeric) {
+            memset(reached, 1, (size_t)b->n * sizeof(bool));
+            bool fold = torig != NULL;
+            for (int64_t i = 0; fold && i < nd; i++)
+                if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)))
+                    fold = range_bound_tests_fold(ns[i], tbl, b->hn + n_pre, b->n - n_pre, 0);
+            ray_t** os = torig && !fold ? (ray_t**)ray_data(torig) : NULL;
+#ifdef DEBUG
+            if (os) ray_range_tests_put_back_for_test++;
+#endif
+            for (int64_t i = 0; os && i < nd; i++) {
+                ray_t* o = ns[i];
+                ns[i] = os[i];
+                os[i] = o;
+            }
+        }
+        for (int64_t i = 0; numeric && i < nd; i++)
+            if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)))
+                range_slots_reached(ns[i], tbl, b->hn, rstub, reached, b->n, true, 0);
+        for (int h = 0; h < b->n && !result; h++) {
+            if (!rstub[h]) continue;
+            ray_t* x = reached[h] ? b->hx[h] : range_form_stub(b->hx[h], 0);
+            if (!x) { result = ray_error("oom", NULL); break; }
+            ray_t* v = ray_eval(x);
+            if (!reached[h]) ray_release(x);
+            if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+            if (!v || RAY_IS_ERR(v)) { result = v ? v : ray_error("oom", NULL); break; }
+            if (ray_env_set_local(b->hn[h], v) != RAY_OK) result = ray_error("oom", NULL);
+            ray_release(v);
+        }
+    }
+    scratch_free(rs_hdr);
     scalar_agg_range_free(rv_hdr, rv, b->n);
     if (one) ray_release(one);
     if (!result) {
@@ -60262,6 +60843,8 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
         if (outer && !RAY_IS_ERR(outer)) ray_release(outer);
     }
     ray_env_pop_scope();
+    if (tkeep) ray_release(tkeep);
+    if (torig) ray_release(torig);
     if (nv) ray_release(nv);
     if (work) ray_release(work);
     if (wsym) ray_release(wsym);

@@ -7,7 +7,8 @@
 ;; as before (7.0 beside an avg).  Nor does the planner make such a range
 ;; to ask whether it is text (#3161).  Taken arms, tests, other outputs and
 ;; their types are as before.  An output read per row (the bind: an arm of
-;; the rows, x) still runs such a slot.
+;; the rows, x) leaves such a slot out too when the if's first test is of
+;; aggregates of number columns and numbers; other tests still run it.
 (set t (table [x] (list [1 2 3 4])))
 (set t0 (table [x] (list (take [1] 0))))
 (set bytes (fn [m] (at m 'allocated-bytes)))
@@ -164,6 +165,434 @@ r -- [9007199254740993]
 (at (select {r: (if (> 1 2) 7 (avg (til A))) from: t}) 'r) -- [7.5]
 (try (select {r: (if (> 1 2) 7 (avg (til A))) from: t where: (> x 'a)}) (fn [e] (at e 'code))) -- (try (select {r: (avg x) from: t where: (> x 'a)}) (fn [e] (at e 'code)))
 
+
+;; an arm of the rows, x, taken beside such an aggregate (the keyless
+;; bind): the slot is left out of the select of the aggregates and bound
+;; once the tests, of the other slots' values, decide; reached, it is run
+;; over its range, else it is its aggregate of 0, of its type.  The outputs
+;; read the names as before; the test's aggregate (max x) and the where:
+;; run once
+(set u (table [x] (list [9007199254740993 9007199254740995])))
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til A))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til B))) from: t}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til A))) from: t where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til B))) from: t where: (> x 1)}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (* 2 (til 16)))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (* 2 (til 100000)))) from: t}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (* 2 (til 16)))) from: t where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (* 2 (til 100000)))) from: t where: (> x 1)}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (avg (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (avg (til 100000))) from: t}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (avg (til 16))) from: t where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (avg (til 100000))) from: t where: (> x 1)}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (prod (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (prod (til 100000))) from: t}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) (+ x 1) (prod (til 16))) from: t where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) (+ x 1) (prod (til 100000))) from: t where: (> x 1)}))) _a) -- 0
+(set v1 (fn [x] (let z 1) (if (> (max x) 3) x (sum (* 2 (til A))))))
+(set v2 (fn [x] (let z 1) (if (> (max x) 3) x (sum (* 2 (til B))))))
+(set _a (bytes (.mem.ts (select {r: (v1 x) from: t}))))
+(- (bytes (.mem.ts (select {r: (v2 x) from: t}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (v1 x) from: t where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (v2 x) from: t where: (> x 1)}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til A))) s: (sum (til A)) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til B))) s: (sum (til A)) from: t}))) _a) -- 0
+
+;; taken or not, the values and types as before: x exactly, I64
+(set r (at (select {r: (if (> (max x) 3) x (avg (til A))) from: u}) 'r))
+(type r) -- 'I64
+r -- [9007199254740993 9007199254740995]
+(at (select {r: (if (> (max x) 3) x (avg (til K))) from: u where: (> x 0)}) 'r) -- [9007199254740993 9007199254740995]
+(at (select {r: (if (< (max x) 3) x (avg (til A))) from: u}) 'r) -- [7.5 7.5]
+(at (select {r: (if (> (max x) 3) x (sum (til A))) from: t where: (> x 1)}) 'r) -- [2 3 4]
+(at (select {r: (if (< (max x) 3) x (sum (til A))) from: t where: (> x 1)}) 'r) -- [120 120 120]
+(at (select {r: (if (< (max x) 3) x (sum (* 2 (til B)))) from: t}) 'r) -- [9999900000 9999900000 9999900000 9999900000]
+(at (select {r: (if (< (max x) 3) x (sum (* F (til A)))) from: t}) 'r) -- [300.0 300.0 300.0 300.0]
+(at (select {r: (if (< (max x) 3) x (prod (til 16))) from: t where: (> x 2)}) 'r) -- [0 0]
+(at (select {r: (if (< (max x) 3) (+ x 1) (avg (til B))) from: t}) 'r) -- [49999.5 49999.5 49999.5 49999.5]
+(at (select {r: (v2 x) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: ((fn [x] (let z 1) (if (< (max x) 3) x (sum (* 2 (til A))))) x) from: t where: (> x 1)}) 'r) -- [240 240 240]
+(at (select {r: (if (< (max x) 0) 1 (> (max x) 3) x (avg (til B))) from: t}) 'r) -- [1.0 2.0 3.0 4.0]
+(at (select {r: (if (< (max x) 0) 1 (> (max x) 4) x (avg (til A))) from: t}) 'r) -- [7.5 7.5 7.5 7.5]
+(at (select {r: (* 2 (if (> (max x) 4) x (+ 1 (sum (til A))))) from: t}) 'r) -- [242 242 242 242]
+(at (select {r: (+ x (if (> (max x) 3) 0 (sum (til B)))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> x 2) x (sum (til A))) from: t}) 'r) -- [120 120 3 4]
+;; a test read row by row, a global or a written vector beside the
+;; aggregate: the select runs as before, vectorized, typed by its arms
+(set r (at (select {r: (* 2 (if (> x 2) x (+ 1 (avg (til A))))) from: t}) 'r))
+(type r) -- 'F64
+r -- [17.0 17.0 6.0 8.0]
+(type (at (select {r: (if (> x 2) x (avg (til A))) from: u}) 'r)) -- 'F64
+(type (at (select {r: (if (> x 2) x (avg (til A))) from: t where: (> x 1)}) 'r)) -- 'F64
+(type (at (select {r: (if (> A 2) x (avg (til A))) from: t}) 'r)) -- 'I64
+(type (at (select {r: ((fn [x] (let z 1) (if (> x 2) x (avg (til A)))) x) from: t}) 'r)) -- 'F64
+(at (select {r: (+ x (if (> (max x) 3) [7 8 9 10] (sum (til A)))) from: t where: (> x 1)}) 'r) -- [10 12 14]
+(at (select {r: (+ x (if (> 1 2) (avg (til A)) [7 8 9 10])) from: t where: (> x 1)}) 'r) -- [10.0 12.0 14.0]
+;; a where: that keeps no row: the empty column typed as before
+(set r (at (select {r: (if (> 1 2) (* x 1.5) (sum (til A))) from: t where: (> x 9)}) 'r))
+(type r) -- 'F64
+(count r) -- 0
+(type (at (select {r: (if (< (max x) 3) (* x 1.5) (sum (til A))) from: t where: (> x 9)}) 'r)) -- 'F64
+(type (at (select {r: (if (> (max x) 3) x (avg (til A))) from: t where: (> x 9)}) 'r)) -- (type (at (select {r: (if (> (max x) 3) x 7.5) from: t where: (> x 9)}) 'r))
+
+;; shared with another output, or beside a test that reads it: computed
+(select {r: (if (> (max x) 3) x (sum (til A))) s: (sum (til A)) from: t where: (> x 2)}) -- (table [r s] (list [3 4] [120 120]))
+(at (select {r: (if (> (sum (til A)) 300) x (sum (til A))) from: t}) 'r) -- [120 120 120 120]
+(at (select {r: (if (> (sum (til A)) 3) x (sum (til A))) from: t}) 'r) -- [1 2 3 4]
+;; a one-value output with an if beside it keeps its type: 7.0
+(select {r: (if (> (max x) 3) x (sum (til A))) s: (if (> (max x) 3) 7 (avg (til A))) from: t}) -- (table [r s] (list [1 2 3 4] [7.0 7.0 7.0 7.0]))
+;; an effect in the test runs once
+(set n 0)
+(at (select {r: (if (do (set n (+ n 1)) (> (max x) 3)) x (avg (til B))) from: t}) 'r) -- [1 2 3 4]
+n -- 1
+
+;; the test's aggregate bound keeps the select's rows: one row where the
+;; output holds no column outside its aggregates, and over no row kept
+(select {r: (if (> (max (+ x 1)) 4) 7 (sum (til A))) from: t}) -- (table [r] (list [7]))
+(at (select {r: (if (> (sum x) 3) x (sum (til A))) from: t0}) 'r) -- [120]
+(count (at (select {r: (if (> (max x) 3) x (sum (til A))) from: t where: (> x 9)}) 'r)) -- 0
+;; one another output reads too: as before, the range made
+(select {r: (if (> (max x) 3) x (sum (til A))) s: (max x) from: t where: (> x 2)}) -- (table [r s] (list [3 4] [4 4]))
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til A))) s: (max x) from: t}))))
+(> (- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til B))) s: (max x) from: t}))) _a) 0) -- true
+
+;; only an if's first test, which the output always runs, has its
+;; aggregates bound: a later test of the chain and an if inside an arm run
+;; only once reached, so a test the select never reaches raises nothing
+;; and reduces nothing; one reached raises as before
+(set tt (table [x ts d] (list [1 2 3 4] (+ 2024.01.01D00:00:00.000000000 (til 4)) (+ 2024.01.01 (til 4)))))
+(at (select {r: (if (> (max x) 3) x (> (sum ts) 0) x (sum (til B))) from: tt}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max x) 3) x (> (prod d) 0) x (sum (til B))) from: tt}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max x) 3) x (> (sum (* ts 2)) 0) x (sum (til B))) from: tt}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max x) 3) x (> (sum (+ ts ts)) 0) x (sum (til B))) from: tt where: (> x 1)}) 'r) -- [2 3 4]
+(at (select {r: (if (> (max x) 3) x (if (> (sum ts) 0) x (sum (til B)))) from: tt}) 'r) -- [1 2 3 4]
+(at (select {r: (if (< (max x) 3) (if (> (sum ts) 0) x (sum (til B))) x) from: tt}) 'r) -- [1 2 3 4]
+(try (select {r: (if (< (max x) 3) x (> (sum ts) 0) x (sum (til B))) from: tt}) (fn [e] (at e 'msg))) -- (try (sum (at tt 'ts)) (fn [e] (at e 'msg)))
+(try (select {r: (if (> (sum ts) 0) x (sum (til B))) from: tt}) (fn [e] (at e 'msg))) -- (try (sum (at tt 'ts)) (fn [e] (at e 'msg)))
+;; a test of a column of times is not bound: decided as before
+(at (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000000) x (sum (til B))) from: tt}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000000) x (sum (til B))) from: tt where: (> x 1)}) 'r) -- [2 3 4]
+(at (select {r: (if (< (max ts) 2024.01.01D00:00:00.000000000) x (sum (til A))) from: tt}) 'r) -- [120 120 120 120]
+;; a scalar arm beside a test comparing two dates, or two times: decided
+;; as the output folds it, 32-bit counts, so the arm not taken is not made
+;; (as many bytes for n = 16 as for 100000), inline, filtered and through
+;; a helper; each value as the same select with the range's sum written
+(set td (table [x d tm ts] (list [1 2 3 4] (+ 2024.01.01 (til 4)) (+ 10:00:00.000 (til 4)) (+ 2024.01.01D00:00:00.000000000 (til 4)))))
+(set _a (bytes (.mem.ts (select {r: (if (> (max d) 2024.01.02) 7 (sum (til A))) from: td}))))
+(- (bytes (.mem.ts (select {r: (if (> (max d) 2024.01.02) 7 (sum (til B))) from: td}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max d) 2024.01.02) 7 (avg (til A))) from: td where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max d) 2024.01.02) 7 (avg (til B))) from: td where: (> x 1)}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max tm) 10:00:00.001) 7 (sum (* 2 (til A)))) from: td}))))
+(- (bytes (.mem.ts (select {r: (if (> (max tm) 10:00:00.001) 7 (sum (* 2 (til B)))) from: td}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max tm) 10:00:00.001) 7 (sum (* 2 (til A)))) from: td where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max tm) 10:00:00.001) 7 (sum (* 2 (til B)))) from: td where: (> x 1)}))) _a) -- 0
+(set hd1 (fn [d] (let z 1) (if (> (max d) 2024.01.02) 7 (sum (til A)))))
+(set hd2 (fn [d] (let z 1) (if (> (max d) 2024.01.02) 7 (sum (til B)))))
+(set _a (bytes (.mem.ts (select {r: (hd1 d) from: td}))))
+(- (bytes (.mem.ts (select {r: (hd2 d) from: td}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (hd1 d) from: td where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (hd2 d) from: td where: (> x 1)}))) _a) -- 0
+(set SA (sum (til A)))
+(set SA2 (sum (* 2 (til A))))
+(set VA (avg (til A)))
+(at (select {r: (if (> (max d) 2024.01.02) 7 (sum (til A))) from: td}) 'r) -- [7]
+(at (select {r: (if (< (max d) 2024.01.02) 7 (sum (til A))) from: td}) 'r) -- (at (select {r: (if (< (max d) 2024.01.02) 7 SA) from: td}) 'r)
+(at (select {r: (if (< (max d) 2024.01.02) 7 (sum (til A))) from: td}) 'r) -- [120]
+(at (select {r: (if (> (max d) 2024.01.02) 7 (avg (til A))) from: td where: (> x 1)}) 'r) -- [7.0]
+(at (select {r: (if (< (max d) 2024.01.02) 7 (avg (til A))) from: td where: (> x 1)}) 'r) -- (at (select {r: (if (< (max d) 2024.01.02) 7 VA) from: td where: (> x 1)}) 'r)
+(at (select {r: (if (> (max tm) 10:00:00.001) 7 (sum (* 2 (til A)))) from: td}) 'r) -- [7]
+(at (select {r: (if (< (max tm) 10:00:00.001) 7 (sum (* 2 (til A)))) from: td}) 'r) -- (at (select {r: (if (< (max tm) 10:00:00.001) 7 SA2) from: td}) 'r)
+(at (select {r: (hd1 d) from: td where: (> x 1)}) 'r) -- [7]
+(set hd1 (fn [d] (let z 1) (if (< (max d) 2024.01.02) 7 (sum (til A)))))
+(set hd2 (fn [d] (let z 1) (if (< (max d) 2024.01.02) 7 SA)))
+(at (select {r: (hd1 d) from: td}) 'r) -- (at (select {r: (hd2 d) from: td}) 'r)
+(at (select {r: (hd1 d) from: td where: (> x 1)}) 'r) -- (at (select {r: (hd2 d) from: td where: (> x 1)}) 'r)
+;; at the boundary: the last date, the last time, by >, >= and ==
+(at (select {r: (if (> (max d) 2024.01.04) 7 (sum (til A))) from: td}) 'r) -- (at (select {r: (if (> (max d) 2024.01.04) 7 SA) from: td}) 'r)
+(at (select {r: (if (>= (max d) 2024.01.04) 7 (sum (til A))) from: td}) 'r) -- [7]
+(at (select {r: (if (== (max d) 2024.01.04) 7 (sum (til A))) from: td}) 'r) -- [7]
+(at (select {r: (if (> (max d) 2024.01.04) 7 (sum (til A))) from: td}) 'r) -- [120]
+(at (select {r: (if (> (max tm) 10:00:00.003) 7 (sum (til A))) from: td}) 'r) -- [120]
+(at (select {r: (if (>= (max tm) 10:00:00.003) 7 (sum (til A))) from: td}) 'r) -- [7]
+(at (select {r: (if (== (max tm) 10:00:00.003) 7 (sum (til A))) from: td where: (> x 1)}) 'r) -- [7]
+;; a later test of the chain, of dates
+(at (select {r: (if (< (max x) 0) 1 (> (max d) 2024.01.02) 7 (sum (til A))) from: td}) 'r) -- [7]
+(at (select {r: (if (< (max x) 0) 1 (< (max d) 2024.01.02) 7 (sum (til A))) from: td}) 'r) -- (at (select {r: (if (< (max x) 0) 1 (< (max d) 2024.01.02) 7 SA) from: td}) 'r)
+;; a test comparing two timestamps: decided too, the arm not taken not
+;; made, inline, filtered, beside an avg and through a helper
+(set _a (bytes (.mem.ts (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000001) 7 (sum (til A))) from: td}))))
+(- (bytes (.mem.ts (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000001) 7 (sum (til B))) from: td}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000002) 7 (sum (* 2 (til A)))) from: td where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000002) 7 (sum (* 2 (til B)))) from: td where: (> x 1)}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000002) 7 (avg (til A))) from: td}))))
+(- (bytes (.mem.ts (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000002) 7 (avg (til B))) from: td}))) _a) -- 0
+(set hd1 (fn [ts] (let z 1) (if (> (max ts) 2024.01.01D00:00:00.000000002) 7 (prod (til A)))))
+(set hd2 (fn [ts] (let z 1) (if (> (max ts) 2024.01.01D00:00:00.000000002) 7 (prod (til B)))))
+(set _a (bytes (.mem.ts (select {r: (hd1 ts) from: td}))))
+(- (bytes (.mem.ts (select {r: (hd2 ts) from: td}))) _a) -- 0
+(at (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000001) 7 (sum (til B))) from: td}) 'r) -- [7]
+(at (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000002) 7 (avg (til A))) from: td}) 'r) -- [7.0]
+(at (select {r: (hd2 ts) from: td where: (> x 1)}) 'r) -- [7]
+;; two timestamps written, apart as f64 too: decided, not made; a
+;; nanosecond apart, decided as the select's own fold decides them, its
+;; answer asked, not guessed: where the fold compares the nanoseconds
+;; (#3263), FX true, the arm not taken is not made (as many bytes for
+;; n = 16 as for 100000), either order, equal or not, filtered; where it
+;; compares them as f64, the arm is made.  Each value as the select with
+;; the sum written
+(set _a (bytes (.mem.ts (select {r: (if (> 2024.01.01D00:00:01.000000000 2024.01.01D00:00:00.000000000) 7 (sum (til A))) s: (sum x) from: td}))))
+(- (bytes (.mem.ts (select {r: (if (> 2024.01.01D00:00:01.000000000 2024.01.01D00:00:00.000000000) 7 (sum (til B))) s: (sum x) from: td}))) _a) -- 0
+(at (select {r: (if (> 2024.01.01D00:00:01.000000000 2024.01.01D00:00:00.000000000) 7 (sum (til B))) s: (sum x) from: td}) 'r) -- [7]
+(at (select {r: (if (< 2024.01.01D00:00:01.000000000 2024.01.01D00:00:00.000000000) 7 (sum (til A))) s: (sum x) from: td}) 'r) -- [120]
+(at (select {r: (if (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 (sum (til A))) s: (sum x) from: td}) 'r) -- (at (select {r: (if (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 SA) s: (sum x) from: td}) 'r)
+(at (select {r: (if (== 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 (sum (til A))) s: (sum x) from: td where: (> x 1)}) 'r) -- (at (select {r: (if (== 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 SA) s: (sum x) from: td where: (> x 1)}) 'r)
+(set FX (== 7 (first (at (select {r: (if (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 0) s: (sum x) from: td}) 'r))))
+(set _a (bytes (.mem.ts (select {r: (if (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 (sum (til A))) s: (sum x) from: td}))))
+(== FX (== 0 (- (bytes (.mem.ts (select {r: (if (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 (sum (til B))) s: (sum x) from: td}))) _a))) -- true
+(set _a (bytes (.mem.ts (select {r: (if (< 2024.01.01D00:00:00.000000000 2024.01.01D00:00:00.000000001) 7 (sum (til A))) s: (sum x) from: td}))))
+(== FX (== 0 (- (bytes (.mem.ts (select {r: (if (< 2024.01.01D00:00:00.000000000 2024.01.01D00:00:00.000000001) 7 (sum (til B))) s: (sum x) from: td}))) _a))) -- true
+(set _a (bytes (.mem.ts (select {r: (if (!= 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 (sum (til A))) s: (sum x) from: td}))))
+(== FX (== 0 (- (bytes (.mem.ts (select {r: (if (!= 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 (sum (til B))) s: (sum x) from: td}))) _a))) -- true
+(set _a (bytes (.mem.ts (select {r: (if (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 (sum (til A))) s: (sum x) from: td where: (> x 1)}))))
+(== FX (== 0 (- (bytes (.mem.ts (select {r: (if (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 (sum (til B))) s: (sum x) from: td where: (> x 1)}))) _a))) -- true
+(set _a (bytes (.mem.ts (select {r: (if (< 2024.01.01D00:00:00.000000000 2024.01.01D00:00:00.000000001) 7 (sum (til A))) s: (sum x) from: td where: (> x 1)}))))
+(== FX (== 0 (- (bytes (.mem.ts (select {r: (if (< 2024.01.01D00:00:00.000000000 2024.01.01D00:00:00.000000001) 7 (sum (til B))) s: (sum x) from: td where: (> x 1)}))) _a))) -- true
+(at (select {r: (if (< 2024.01.01D00:00:00.000000000 2024.01.01D00:00:00.000000001) 7 (sum (til A))) s: (sum x) from: td}) 'r) -- (at (select {r: (if (< 2024.01.01D00:00:00.000000000 2024.01.01D00:00:00.000000001) 7 SA) s: (sum x) from: td}) 'r)
+(at (select {r: (if (< 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 (sum (til A))) s: (sum x) from: td where: (> x 1)}) 'r) -- (at (select {r: (if (< 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 SA) s: (sum x) from: td where: (> x 1)}) 'r)
+;; equal written timestamps: decided on any fold, the arm not taken not made
+(set _a (bytes (.mem.ts (select {r: (if (== 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000001) 7 (sum (til A))) s: (sum x) from: td}))))
+(- (bytes (.mem.ts (select {r: (if (== 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000001) 7 (sum (til B))) s: (sum x) from: td}))) _a) -- 0
+(at (select {r: (if (== 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000001) 7 (sum (til B))) s: (sum x) from: td}) 'r) -- [7]
+(at (select {r: (if (!= 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000001) 7 (sum (til A))) s: (sum x) from: td}) 'r) -- [120]
+;; the arm taken: made, its value
+(set _a (bytes (.mem.ts (select {r: (if (< (max ts) 2024.01.01D00:00:00.000000001) 7 (sum (til A))) from: td}))))
+(> (- (bytes (.mem.ts (select {r: (if (< (max ts) 2024.01.01D00:00:00.000000001) 7 (sum (til B))) from: td}))) _a) 0) -- true
+(at (select {r: (if (< (max ts) 2024.01.01D00:00:00.000000001) 7 (avg (til A))) from: td where: (> x 1)}) 'r) -- [7.5]
+;; timestamps a nanosecond apart, each side of the last; a null timestamp
+;; and a date against a timestamp, not decided, the arm made: each the
+;; same as the select with the range's sum written
+(at (select {r: (if (!= (max ts) 2024.01.01D00:00:00.000000003) 7 (sum (til A))) from: td}) 'r) -- [120]
+(at (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000002) 7 (sum (til A))) from: td}) 'r) -- [7]
+(at (select {r: (if (< (max ts) 2024.01.01D00:00:00.000000004) 7 (sum (til A))) from: td}) 'r) -- [7]
+(at (select {r: (if (>= (max ts) 2024.01.01D00:00:00.000000004) 7 (sum (til A))) from: td}) 'r) -- [120]
+(at (select {r: (if (> (max ts) 0Np) 7 (sum (til A))) from: td}) 'r) -- (at (select {r: (if (> (max ts) 0Np) 7 SA) from: td}) 'r)
+(at (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000003) 7 (sum (til A))) from: td}) 'r) -- (at (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000003) 7 SA) from: td}) 'r)
+(at (select {r: (if (> (max ts) 2024.01.01D00:00:00.000000003) 7 (sum (til A))) from: td}) 'r) -- [120]
+(at (select {r: (if (>= (max ts) 2024.01.01D00:00:00.000000003) 7 (sum (til A))) from: td}) 'r) -- (at (select {r: (if (>= (max ts) 2024.01.01D00:00:00.000000003) 7 SA) from: td}) 'r)
+(at (select {r: (if (>= (max ts) 2024.01.01D00:00:00.000000003) 7 (sum (til A))) from: td}) 'r) -- [7]
+(at (select {r: (if (== (max ts) 2024.01.01D00:00:00.000000003) 7 (sum (til A))) from: td where: (> x 1)}) 'r) -- (at (select {r: (if (== (max ts) 2024.01.01D00:00:00.000000003) 7 SA) from: td where: (> x 1)}) 'r)
+(at (select {r: (if (== (max ts) 2024.01.01D00:00:00.000000003) 7 (sum (til A))) from: td where: (> x 1)}) 'r) -- [7]
+(at (select {r: (if (> (max d) 2024.01.01D00:00:00.000000000) 7 (sum (til A))) from: td}) 'r) -- (at (select {r: (if (> (max d) 2024.01.01D00:00:00.000000000) 7 SA) from: td}) 'r)
+;; an arm of the rows beside a test of dates: decided as before
+(at (select {r: (if (< (max d) 2024.01.02) x (sum (til A))) from: td}) 'r) -- [120 120 120 120]
+(at (select {r: (if (> (max d) 2024.01.02) x (sum (til A))) from: td where: (> x 1)}) 'r) -- [2 3 4]
+(set td 0)
+(set hd1 0)
+(set hd2 0)
+(set SA 0)
+(set SA2 0)
+(set VA 0)
+;; a test of a number atom and a column of numbers is bound; one with a
+;; time atom, (max (+ x T)) a timestamp, or one reading a slot whose value
+;; is a time, is not: the output decides it as it would with the range a
+;; global, never reading a skipped slot's stand-in 0
+(set TS 2024.01.01D00:00:00.000000000)
+(set SB (sum (til B)))
+(set VB (avg (til B)))
+(at (select {r: (if (> (max (+ x 2024.01.01D00:00:00.000000000)) 2024.01.01D00:00:00.000000000) x (sum (til B))) from: t}) 'r) -- (at (select {r: (if (> (max (+ x 2024.01.01D00:00:00.000000000)) 2024.01.01D00:00:00.000000000) x SB) from: t}) 'r)
+(at (select {r: (if (> (max (+ x 2024.01.01D00:00:00.000000000)) 2024.01.01D00:00:00.000000000) x (sum (til B))) from: t where: (> x 1)}) 'r) -- (at (select {r: (if (> (max (+ x 2024.01.01D00:00:00.000000000)) 2024.01.01D00:00:00.000000000) x SB) from: t where: (> x 1)}) 'r)
+(at (select {r: (if (> (max (+ x 2024.01.01D00:00:00.000000000)) 2024.01.01D00:00:00.000000000) (+ x 1) (avg (til B))) from: t}) 'r) -- (at (select {r: (if (> (max (+ x 2024.01.01D00:00:00.000000000)) 2024.01.01D00:00:00.000000000) (+ x 1) VB) from: t}) 'r)
+(set ht1 (fn [x] (let z 1) (if (> (max (+ x 2024.01.01D00:00:00.000000000)) 2024.01.01D00:00:00.000000000) x (avg (til B)))))
+(set ht2 (fn [x] (let z 1) (if (> (max (+ x 2024.01.01D00:00:00.000000000)) 2024.01.01D00:00:00.000000000) x VB)))
+(at (select {r: (ht1 x) from: t where: (> x 0)}) 'r) -- (at (select {r: (ht2 x) from: t where: (> x 0)}) 'r)
+(at (select {r: (ht1 x) from: t}) 'r) -- (at (select {r: (ht2 x) from: t}) 'r)
+(at (select {r: (if (> (+ (max x) (max (+ TS (til 1)))) (max (+ TS (til 1)))) x (sum (til B))) from: t}) 'r) -- (at (select {r: (if (> (+ (max x) (max (+ TS (til 1)))) (max (+ TS (til 1)))) x SB) from: t}) 'r)
+(at (select {r: (if (> (+ (max x) (max (+ TS (til 1)))) (max (+ TS (til 1)))) x (avg (til B))) from: t where: (> x 1)}) 'r) -- (at (select {r: (if (> (+ (max x) (max (+ TS (til 1)))) (max (+ TS (til 1)))) x VB) from: t where: (> x 1)}) 'r)
+;; a number atom of another width is bound: no growth
+(set _a (bytes (.mem.ts (select {r: (if (> (max (+ x 1.5)) 2) x (sum (til A))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max (+ x 1.5)) 2) x (sum (til B))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max (+ x 1.5)) 2) x (sum (til B))) from: t}) 'r) -- [1 2 3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (+ (max x) (max (+ 1 (til 1)))) (max (+ 1 (til 1)))) x (sum (til A))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (+ (max x) (max (+ 1 (til 1)))) (max (+ 1 (til 1)))) x (sum (til B))) from: t}))) _a) -- 0
+;; and / or tests are not bound: the range is made, as before
+(at (select {r: (if (and (> (max x) 3) (> (min x) 0)) x (sum (til B))) from: t}) 'r) -- [1 2 3 4]
+;; each compared with the same select with the range's sum written as its
+;; value, SB: the same engine's answer, never a skipped slot's stand-in 0
+(set SB (sum (til K)))
+SB -- 120
+;; an i64 past 2^53: the output may read it as an f64 where it folds a
+;; test of names, so the planner decides the test only as that fold does
+;; (below).  The test's (max x), reduced ahead, is read by the output when
+;; its fold decides the test as the evaluator does, 9007199254741999
+;; against 9007199254740992, so it is reduced once; else, 9007199254740993
+;; folded as f64, equal to its bound, every range is made and the output
+;; keeps its (max x), reduced again (test_eval_range_tests_reduced_once
+;; counts both).  An F32 and a null: every range made
+(set p (table [x y] (list [1 9007199254741999] (as 'F32 [1.5 2.5]))))
+(at (select {r: (if (> (max x) 9007199254740992) x (sum (til K))) from: p where: (> x 0)}) 'r) -- [1 9007199254741999]
+(at (select {r: (if (< 9007199254740992 (max x)) x (sum (til K))) from: p}) 'r) -- [1 9007199254741999]
+(at (select {r: (if (< (max x) 9007199254740992) x (sum (til K))) from: p where: (> x 0)}) 'r) -- [120 120]
+(at (select {r: (if (> (max y) 2) x (sum (til K))) from: p}) 'r) -- [1 9007199254741999]
+(at (select {r: (if (< (max y) 2) x (avg (til K))) from: p where: (> x 0)}) 'r) -- [7.5 7.5]
+(set p (table [x] (list [1 9007199254740993])))
+(at (select {r: (if (> (max x) 9007199254740992) x (sum (til K))) from: p}) 'r) -- (at (select {r: (if (> (max x) 9007199254740992) x SB) from: p}) 'r)
+(at (select {r: (if (> (max x) 9007199254740992) x (sum (til K))) from: p}) 'r) -- [1 9007199254740993]
+(at (select {r: (if (> (max x) 9007199254740992) x (sum (til K))) from: p where: (> x 0)}) 'r) -- (at (select {r: (if (> (max x) 9007199254740992) x SB) from: p where: (> x 0)}) 'r)
+(at (select {r: (if (== (max x) 9007199254740992) x (sum (til K))) from: p}) 'r) -- (at (select {r: (if (== (max x) 9007199254740992) x SB) from: p}) 'r)
+(at (select {r: (if (== (max x) 9007199254740992) x (sum (til K))) from: p}) 'r) -- [120 120]
+(at (select {r: (if (== (max x) 9007199254740992) x (sum (til K))) from: p where: (> x 0)}) 'r) -- (at (select {r: (if (== (max x) 9007199254740992) x SB) from: p where: (> x 0)}) 'r)
+(set hp1 (fn [x] (let z 1) (if (> (max x) 9007199254740992) x (sum (til K)))))
+(set hp2 (fn [x] (let z 1) (if (> (max x) 9007199254740992) x SB)))
+(at (select {r: (hp1 x) from: p}) 'r) -- (at (select {r: (hp2 x) from: p}) 'r)
+(at (select {r: (hp1 x) from: p where: (> x 0)}) 'r) -- (at (select {r: (hp2 x) from: p where: (> x 0)}) 'r)
+(set hp1 (fn [x] (let z 1) (if (== (max x) 9007199254740992) x (sum (til K)))))
+(set hp2 (fn [x] (let z 1) (if (== (max x) 9007199254740992) x SB)))
+(at (select {r: (hp1 x) from: p}) 'r) -- (at (select {r: (hp2 x) from: p}) 'r)
+(at (select {r: (hp1 x) from: p where: (> x 0)}) 'r) -- (at (select {r: (hp2 x) from: p where: (> x 0)}) 'r)
+;; two i64s, one past 2^53, written or a test's (max x): decided as the
+;; select's own fold decides them, its answer asked.  Where the fold
+;; compares two i64s exactly (#3277), FI true, 9007199254740993 is greater
+;; than 9007199254740992, the first arm is taken and the arm not taken is
+;; not made (as many bytes for n = 16 as for 100000), either order,
+;; filtered, the (max x) reduced once; where it compares them as f64 they
+;; are equal and the arms they guard are made.  Apart as f64 too, or
+;; equal: decided on any fold, not made.  Each value as the select with
+;; the sum written
+(set FI (== 7 (first (at (select {r: (if (> 9007199254740993 9007199254740992) 7 0) s: (sum x) from: t}) 'r))))
+FI -- (first (at (select {r: (> 9007199254740993 9007199254740992) from: t}) 'r))
+(at (select {r: (if (> 9007199254740993 9007199254740992) 7 (sum (til K))) s: (sum x) from: t}) 'r) -- (if FI [7] [120])
+(at (select {r: (if (> 9007199254740993 9007199254740992) 7 (sum (til K))) s: (sum x) from: t}) 'r) -- (at (select {r: (if (> 9007199254740993 9007199254740992) 7 SB) s: (sum x) from: t}) 'r)
+(at (select {r: (if (< 9007199254740993 9007199254740992) 7 (sum (til K))) s: (sum x) from: t where: (> x 1)}) 'r) -- (at (select {r: (if (< 9007199254740993 9007199254740992) 7 SB) s: (sum x) from: t where: (> x 1)}) 'r)
+(at (select {r: (if (== 9007199254740993 9007199254740992) 7 (sum (til K))) s: (sum x) from: t}) 'r) -- (at (select {r: (if (== 9007199254740993 9007199254740992) 7 SB) s: (sum x) from: t}) 'r)
+(set _a (bytes (.mem.ts (select {r: (if (> 9007199254740993 9007199254740992) 7 (sum (til A))) s: (sum x) from: t}))))
+(== FI (== 0 (- (bytes (.mem.ts (select {r: (if (> 9007199254740993 9007199254740992) 7 (sum (til B))) s: (sum x) from: t}))) _a))) -- true
+(set _a (bytes (.mem.ts (select {r: (if (< 9007199254740992 9007199254740993) 7 (sum (til A))) s: (sum x) from: t where: (> x 1)}))))
+(== FI (== 0 (- (bytes (.mem.ts (select {r: (if (< 9007199254740992 9007199254740993) 7 (sum (til B))) s: (sum x) from: t where: (> x 1)}))) _a))) -- true
+(set _a (bytes (.mem.ts (select {r: (if (> 9007199254741999 9007199254740992) 7 (sum (til A))) s: (sum x) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> 9007199254741999 9007199254740992) 7 (sum (til B))) s: (sum x) from: t}))) _a) -- 0
+(at (select {r: (if (> 9007199254741999 9007199254740992) 7 (sum (til K))) s: (sum x) from: t}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (if (== 9007199254740993 9007199254740993) 7 (sum (til A))) s: (sum x) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (== 9007199254740993 9007199254740993) 7 (sum (til B))) s: (sum x) from: t}))) _a) -- 0
+(at (select {r: (if (== 9007199254740993 9007199254740993) 7 (sum (til K))) s: (sum x) from: t}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 9007199254740992) x (sum (til A))) from: p}))))
+(== FI (== 0 (- (bytes (.mem.ts (select {r: (if (> (max x) 9007199254740992) x (sum (til B))) from: p}))) _a))) -- true
+(set _a (bytes (.mem.ts (select {r: (if (< 9007199254740992 (max x)) x (sum (til A))) from: p where: (> x 0)}))))
+(== FI (== 0 (- (bytes (.mem.ts (select {r: (if (< 9007199254740992 (max x)) x (sum (til B))) from: p where: (> x 0)}))) _a))) -- true
+(at (select {r: (if (< 9007199254740992 (max x)) x (sum (til K))) from: p where: (> x 0)}) 'r) -- (at (select {r: (if (< 9007199254740992 (max x)) x SB) from: p where: (> x 0)}) 'r)
+(set p (table [x] (list [1 9007199254741999])))
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 9007199254740992) x (sum (til A))) from: p where: (> x 0)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 9007199254740992) x (sum (til B))) from: p where: (> x 0)}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (< (max x) 9007199254740992) 7 (sum (til A))) s: (sum x) from: p}))))
+(> (- (bytes (.mem.ts (select {r: (if (< (max x) 9007199254740992) 7 (sum (til B))) s: (sum x) from: p}))) _a) 0) -- true
+(at (select {r: (if (< (max x) 9007199254740992) 7 (sum (til K))) s: (sum x) from: p}) 'r) -- [120]
+(set FI 0)
+;; an earlier output x: the test reads it, not the table's x, so is not bound
+(at (select {x: (- x 10) r: (if (> (max x) 3) x (sum (til K))) from: t}) 'r) -- [120 120 120 120]
+(at (select {x: (- x 10) r: (if (> (max x) 3) x (sum (til K))) from: t}) 'r) -- (at (select {x: (- x 10) r: (if (> (max x) 3) x SB) from: t}) 'r)
+(at (select {x: (- x 10) r: (if (> (max (+ x 1)) 3) x (sum (til K))) from: t where: (> x 0)}) 'r) -- (at (select {x: (- x 10) r: (if (> (max (+ x 1)) 3) x SB) from: t where: (> x 0)}) 'r)
+(set hp1 (fn [x] (let z 1) (if (> (max x) 3) x (sum (til K)))))
+(set hp2 (fn [x] (let z 1) (if (> (max x) 3) x SB)))
+(at (select {x: (- x 10) r: (hp1 x) from: t}) 'r) -- (at (select {x: (- x 10) r: (hp2 x) from: t}) 'r)
+(at (select {x: (- x 10) r: (hp1 x) from: t where: (> x 0)}) 'r) -- (at (select {x: (- x 10) r: (hp2 x) from: t where: (> x 0)}) 'r)
+;; a later test of written times, a nanosecond apart: decided as the
+;; output folds it, x arm or scalar arm, each slot it guards made where
+;; that fold reads them as f64
+(at (select {r: (if (< (max x) 0) x (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) x (sum (til K))) from: t}) 'r) -- (at (select {r: (if (< (max x) 0) x (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) x SB) from: t}) 'r)
+(at (select {r: (if (< (max x) 0) x (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) x (sum (til K))) from: t where: (> x 0)}) 'r) -- (at (select {r: (if (< (max x) 0) x (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) x SB) from: t where: (> x 0)}) 'r)
+(at (select {r: (if (< (max x) 0) 1 (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 (sum (til K))) from: t}) 'r) -- (at (select {r: (if (< (max x) 0) 1 (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) 7 SB) from: t}) 'r)
+(set hp1 (fn [x] (let z 1) (if (< (max x) 0) x (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) x (sum (til K)))))
+(set hp2 (fn [x] (let z 1) (if (< (max x) 0) x (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) x SB)))
+(at (select {r: (hp1 x) from: t}) 'r) -- (at (select {r: (hp2 x) from: t}) 'r)
+(at (select {r: (hp1 x) from: t where: (> x 0)}) 'r) -- (at (select {r: (hp2 x) from: t where: (> x 0)}) 'r)
+;; a test's aggregate of 15, 16 and 17 nested additions under a where:
+;; keeps x: each column it reads is read, or it is not bound
+(at (select {r: (if (> (max (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ x 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1)) 3) x (sum (til K))) from: t where: (> x 0)}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ x 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1)) 3) x (sum (til K))) from: t where: (> x 0)}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ x 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1)) 3) x (sum (til K))) from: t where: (> x 0)}) 'r) -- [1 2 3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ x 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1)) 3) x (sum (til A))) from: t where: (> x 0)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ x 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1)) 3) x (sum (til B))) from: t where: (> x 0)}))) _a) -- 0
+;; a test of numbers within 2^53 is still bound: no growth, helper and filtered
+(set _a (bytes (.mem.ts (select {r: (if (< (max x) 9007199254740992) x (sum (til A))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (< (max x) 9007199254740992) x (sum (til B))) from: t}))) _a) -- 0
+(at (select {r: (if (< (max x) 9007199254740992) x (sum (til K))) from: t where: (> x 0)}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max x) 9007199254740992) x (sum (til K))) from: t where: (> x 0)}) 'r) -- [120 120 120 120]
+(set hp1 (fn [x] (let z 1) (if (> (max x) 3) x (sum (til A)))))
+(set hp2 (fn [x] (let z 1) (if (> (max x) 3) x (sum (til B)))))
+(set _a (bytes (.mem.ts (select {r: (hp1 x) from: t where: (> x 0)}))))
+(- (bytes (.mem.ts (select {r: (hp2 x) from: t where: (> x 0)}))) _a) -- 0
+
+;; a later test not reached reduces nothing: (* z z) is never made, while
+;; reached it is
+(set tw (table [x y z] (list (til B) (til B) (til B))))
+(< (bytes (.mem.ts (select {r: (if (> (max x) 3) x (> (max (* z z)) 0) y (avg (til 16))) from: tw}))) (* 8 B)) -- true
+(> (bytes (.mem.ts (select {r: (if (< (max x) 3) x (> (max (* z z)) 0) y (avg (til 16))) from: tw}))) (* 8 B)) -- true
+(< (bytes (.mem.ts (select {r: (if (> (max x) 3) x (if (> (max (* z z)) 0) y (avg (til 16)))) from: tw}))) (* 8 B)) -- true
+(at (select {r: (if (< (max x) 3) x (> (max (* z z)) 0) y (avg (til 16))) from: tw where: (< x 3)}) 'r) -- [0 1 2]
+(set tw 0)
+(set tt 0)
+
+;; the outputs keep their route: under a where:, a table wider by four
+;; columns the outputs do not read costs no more, skipped or taken
+(set N 100000)
+(set w2 (table [x y] (list (til N) (* 1.5 (til N)))))
+(set w6 (table [x y a b c d] (list (til N) (* 1.5 (til N)) (til N) (til N) (til N) (til N))))
+(set _w2 (.mem.ts (select {r: (if (< (max y) 1e15) y (avg (til 16))) from: w2 where: (> x 5)})))
+(set _w6 (.mem.ts (select {r: (if (< (max y) 1e15) y (avg (til 16))) from: w6 where: (> x 5)})))
+(< (- (bytes _w6) (bytes _w2)) (* 8 N)) -- true
+(< (- (at _w6 'peak-live-bytes) (at _w2 'peak-live-bytes)) (* 8 N)) -- true
+(set _w2 (.mem.ts (select {r: (if (> (max y) 1e15) y (avg (til 16))) from: w2 where: (> x 5)})))
+(set _w6 (.mem.ts (select {r: (if (> (max y) 1e15) y (avg (til 16))) from: w6 where: (> x 5)})))
+(< (- (bytes _w6) (bytes _w2)) (* 8 N)) -- true
+(< (- (at _w6 'peak-live-bytes) (at _w2 'peak-live-bytes)) (* 8 N)) -- true
+(at (at _w6 'result) 'r) -- (take [7.5] (- N 6))
+(set w2 0)
+(set w6 0)
+
+;; a test of strings or of nulls beside a sum of the rows: decided as before
+;; the outputs' exactness check, the arm not taken not made, named or scaled,
+;; inline or a helper's with a statement, filtered or not; reversed, the arm
+;; taken, its value as on the route before
+(set t (table [x] (list [1 2 3 4])))
+(set _a (bytes (.mem.ts (select {r: (if (== "a" "a") 7 (sum (til A))) s: (sum x) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (== "a" "a") 7 (sum (til B))) s: (sum x) from: t}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (== "a" "a") 7 (sum (* 2 (til 16)))) s: (sum x) from: t where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (if (== "a" "a") 7 (sum (* 2 (til 100000)))) s: (sum x) from: t where: (> x 1)}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> 5 0Nl) 7 (sum (til A))) s: (sum x) from: t where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (if (> 5 0Nl) 7 (sum (til B))) s: (sum x) from: t where: (> x 1)}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> 5 0Nl) 7 (sum (* 2 (til 16)))) s: (sum x) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> 5 0Nl) 7 (sum (* 2 (til 100000)))) s: (sum x) from: t}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 0Nl) 7 (avg (til A))) s: (sum x) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 0Nl) 7 (avg (til B))) s: (sum x) from: t}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> 0.5 0Nf) 7 (prod (til A))) s: (sum x) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> 0.5 0Nf) 7 (prod (til B))) s: (sum x) from: t}))) _a) -- 0
+(set hp1 (fn [x] (let z 1) (if (== "a" "a") 7 (sum (til A)))))
+(set hp2 (fn [x] (let z 1) (if (== "a" "a") 7 (sum (til B)))))
+(set _a (bytes (.mem.ts (select {r: (hp1 x) s: (sum x) from: t}))))
+(- (bytes (.mem.ts (select {r: (hp2 x) s: (sum x) from: t}))) _a) -- 0
+(set hp1 (fn [x] (let z 1) (if (> 5 0Nl) [7] (sum (* 2 (til 16))))))
+(set hp2 (fn [x] (let z 1) (if (> 5 0Nl) [7] (sum (* 2 (til 100000))))))
+(set _a (bytes (.mem.ts (select {r: (hp1 x) s: (sum x) from: t where: (> x 1)}))))
+(- (bytes (.mem.ts (select {r: (hp2 x) s: (sum x) from: t where: (> x 1)}))) _a) -- 0
+(at (select {r: (hp2 x) s: (sum x) from: t where: (> x 1)}) 'r) -- [7]
+(at (select {r: (if (== "a" "a") 7 (sum (til B))) s: (sum x) from: t}) 'r) -- [7]
+(at (select {r: (if (> (max x) 0Nl) 7 (avg (til B))) s: (sum x) from: t}) 'r) -- [7.0]
+(set _a (bytes (.mem.ts (select {r: (if (!= "a" "a") 7 (sum (til A))) s: (sum x) from: t}))))
+(> (- (bytes (.mem.ts (select {r: (if (!= "a" "a") 7 (sum (til B))) s: (sum x) from: t}))) _a) 0) -- true
+(set _a (bytes (.mem.ts (select {r: (if (< 5 0Nl) 7 (sum (* 2 (til 16)))) s: (sum x) from: t}))))
+(> (- (bytes (.mem.ts (select {r: (if (< 5 0Nl) 7 (sum (* 2 (til 100000)))) s: (sum x) from: t}))) _a) 0) -- true
+(at (select {r: (if (!= "a" "a") 7 (sum (til K))) s: (sum x) from: t}) 'r) -- [120]
+(at (select {r: (if (< 5 0Nl) 7 (sum (* 2 (til K)))) s: (sum x) from: t where: (> x 1)}) 'r) -- [240]
+(at (select {r: (if (< (max x) 0Nl) 7 (avg (til K))) s: (sum x) from: t where: (> x 1)}) 'r) -- [7.5]
+
 (set t 0)
 (set t0 0)
 (set tk 0)
+(set u 0)
+(set TS 0)
+(set SB 0)
+(set VB 0)
+(set ht1 0)
+(set ht2 0)
+(set hp1 0)
+(set hp2 0)
+(set p 0)
