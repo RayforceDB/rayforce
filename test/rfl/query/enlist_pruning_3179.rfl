@@ -12,5 +12,13 @@
 (at (at boxed 'result) 'r) -- [0]
 (< (at boxed 'allocated-bytes) (+ 65536 (at plain 'allocated-bytes))) -- true
 (value (select {k: 7 r: (count (enlist c0)) from: t where: (== date 2024.01.01)})) -- (list [7] [4096])
+(value (select {r: (count (enlist c0)) q: (count [1 2 3]) from: t where: (== date 2024.01.01)})) -- (list [4096] [3])
+(value (select {q: (count [1 2 3]) r: (count (enlist c0)) from: t where: (== date 2024.01.03)})) -- (list [3] [0])
+(value (select {q: (count [1 2 3]) s: (sum 1) from: t})) -- (list [3] [8192])
+(value (select {s: (sum 1) q: (count [1 2 3]) from: t})) -- (list [8192] [3])
+(set mixed (.mem.ts (select {q: (count [1 2 3]) s: (count c0) from: t where: (== date 2024.01.03)})))
+(value (at mixed 'result)) -- (list [3] [0])
+;; 96,960 bytes on dev vs 243,648 with eager flattening before the empty filter.
+(< (at mixed 'allocated-bytes) 163840) -- true
 (set t 0)
 (.sys.exec (format "rm -rf %" R)) -- 0
