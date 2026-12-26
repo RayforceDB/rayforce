@@ -2092,6 +2092,13 @@ an enlisted aggregate, a string.
 
 ### Filtering with `where:`
 
+When `select` folds a comparison of two non-null I64 constants, it compares
+the integers exactly. For example, `(> 9007199254740993 9007199254740992)`
+now returns `true`, so an `if` guarded by it takes the first arm. Earlier
+versions rounded both integers to the same F64 value and took the second
+arm. If you relied on that rounding, cast both operands to F64 explicitly
+with `(as 'f64 x)` before comparing them.
+
 Two timestamps compare at nanosecond precision in projections and `where:`,
 even when both are constants. For example, with `T0` at midnight on
 2024-01-01 and `T1` one nanosecond later, `(if (> T1 T0) x 7)` returns
