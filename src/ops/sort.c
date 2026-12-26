@@ -28,6 +28,7 @@
 #include "mem/sys.h"
 #include "ops/colgather.h"   /* generation-2 top-K gathers */
 #include "ops/rowsel.h"      /* exec_sort_head_sel: the winners' rowsel */
+#include "io/parquet.h"       /* ray_parquet_source_table */
 #include <stdatomic.h>
 
 /* --------------------------------------------------------------------------
@@ -5197,11 +5198,22 @@ ray_t* sort_table_by_keys(ray_t* tbl, ray_t* keys, uint8_t descending) {
 
 /* (xasc tbl keys) — sort table ascending by key columns */
 ray_t* ray_xasc_fn(ray_t* tbl, ray_t* keys) {
+    /* A .parquet.scan source is the table it reads (see ray_take_fn). */
+    ray_t* scan = ray_parquet_source_table(tbl);
+    if (scan) {
+        if (RAY_IS_ERR(scan)) return scan;
+        ray_t* r = sort_table_by_keys(scan, keys, 0); ray_release(scan); return r;
+    }
     return sort_table_by_keys(tbl, keys, 0);
 }
 
 /* (xdesc tbl keys) — sort table descending by key columns */
 ray_t* ray_xdesc_fn(ray_t* tbl, ray_t* keys) {
+    ray_t* scan = ray_parquet_source_table(tbl);   /* as in ray_xasc_fn */
+    if (scan) {
+        if (RAY_IS_ERR(scan)) return scan;
+        ray_t* r = sort_table_by_keys(scan, keys, 1); ray_release(scan); return r;
+    }
     return sort_table_by_keys(tbl, keys, 1);
 }
 

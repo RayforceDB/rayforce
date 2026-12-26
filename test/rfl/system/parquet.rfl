@@ -154,6 +154,37 @@
 (all (== (as 'STR (at pq-typed-result 's)) (at (.parquet.read {columns: [s] range: {column: x min: 4999 max: 39012}} "test/data/parquet/row-groups.parquet") 's))) -- true
 (sum (at (select {from: pq-typed-source n: (count s) where: (and (>= x 4999) (< y 100000))}) 'n)) -- 29156
 (count (select {from: pq-typed-source by: s n: (count x)})) -- 44009
+;; A verb that selects rows reads a .parquet.scan source as the table it
+;; stands for, as over .parquet.read of the same file.  It once saw the
+;; descriptor dict: take past its one key was refused as a duplicate key
+;; `.parquet.source`, first answered the path.
+(take pqs 5) -- (take pq 5)
+(take pqs -3) -- (take pq -3)
+(take pqs 40) -- (take pq 40)
+(take pqs [16 5]) -- (take pq [16 5])
+(drop pqs 15) -- (drop pq 15)
+(drop pqs -15) -- (drop pq -15)
+(at pqs [0 3 17]) -- (at pq [0 3 17])
+(first pqs) -- (first pq)
+(last pqs) -- (last pq)
+(count pqs) -- 18
+(count pq-groups) -- 44009
+(filter pqs (> (at pq 'x) 4)) -- (filter pq (> (at pq 'x) 4))
+(reverse pqs) -- (reverse pq)
+(distinct pqs) -- (distinct pq)
+(xasc pqs 'x) -- (xasc pq 'x)
+(xdesc pqs 'x) -- (xdesc pq 'x)
+;; By symbol the descriptor is still the dict it is.
+(at pqs '.parquet.source) -- "test/data/parquet/flat-1-v2.parquet"
+(type (key pqs)) -- 'SYM
+;; A descriptor written out by hand is a source as the scan's own is.
+(count {.parquet.source: "test/data/parquet/flat-1-v2.parquet" .parquet.options: {strict: true}}) -- 18
+(select {from: pqs take: 5}) -- (select {from: pq take: 5})
+(select {from: pqs where: (> x 4) take: -2}) -- (select {from: pq where: (> x 4) take: -2})
+(take pq-groups 3) -- (take pq-groups-eager 3)
+(at pq-groups [0 30000 44008]) -- (at pq-groups-eager [0 30000 44008])
+(take (.parquet.scan {types: [UNIX_DATE UNIX_SECONDS SYM]} "test/data/parquet/unix.parquet") 4) -- (take pq-typed 4)
+(take (.parquet.scan "missing-rayforce.parquet") 5) !- io
 (type (at (.parquet.read {types: [I32 I64 SYM] columns: [s] range: {column: x min: 10 max: 19}} "test/data/parquet/row-groups.parquet") 's)) -- 'SYM
 (.parquet.read {types: [I32]} "test/data/parquet/unix.parquet") !- parquet
 (.parquet.scan {columns: [s]} "test/data/parquet/unix.parquet") !- parquet

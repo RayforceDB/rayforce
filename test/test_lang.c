@@ -13902,6 +13902,11 @@ static test_result_t test_eval_restricted_parquet(void) {
         "(.parquet.scan \"test/data/parquet/flat-1-v2.parquet\")"));
     TEST_ASSERT_TRUE(restricted_expr_returns_access(
         "(select {from: {.parquet.source: \"test/data/parquet/flat-1-v2.parquet\"} x: x})"));
+    /* a verb over a source's rows opens the file too: refused the same way */
+    TEST_ASSERT_TRUE(restricted_expr_returns_access(
+        "(take {.parquet.source: \"test/data/parquet/flat-1-v2.parquet\"} 5)"));
+    TEST_ASSERT_TRUE(restricted_expr_returns_access(
+        "(count {.parquet.source: \"test/data/parquet/flat-1-v2.parquet\"})"));
     PASS();
 }
 
