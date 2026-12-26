@@ -5896,6 +5896,70 @@ static test_result_t test_eval_if_twin_probes(void) {
     PASS();
 }
 
+/* A keyless select whose if test reads an aggregate of the rows, beside a
+ * pure range in an arm it may not take (#3161): the test's aggregate is
+ * reduced ahead, once.  When its value is not one the planner decides
+ * exactly, an i64 past 2^53, an F32 or a null, every range is made, and
+ * the outputs keep reading the value reduced when the select's own fold
+ * decides the test as the evaluator does; they are put back as written,
+ * the aggregate reduced again, only when it may not: 9007199254740993
+ * where the fold reads two i64s as f64, rounding it to the bound (not
+ * where it compares them exactly, #3277: then decided, the range left
+ * out), and a null.  Each answer is the select's with the range's value
+ * written in. */
+static test_result_t test_eval_range_tests_reduced_once(void) {
+    ray_t* t = ray_eval_str("(do (set _RK 16) (set _RS (sum (til _RK))) "
+                            "(set _RA (table [x y] (list [1 9007199254741999] (as 'F32 [1.5 2.5])))) "
+                            "(set _RB (table [x y] (list [1 9007199254740993] (list 0Nl 0Nl)))) "
+                            "(set _RC (table [x] (list [1 2 3 4]))) 0)");
+    TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
+    ray_release(t);
+    /* does the select's fold compare two i64s exactly (#3277)? */
+    t = ray_eval_str("(first (at (select {r: (> 9007199254740993 9007199254740992) from: _RC}) 'r))");
+    TEST_ASSERT_FMT(t && !RAY_IS_ERR(t) && t->type == -RAY_BOOL, "fold probe");
+    const int64_t exact_i64 = t->b8 ? 1 : 0;
+    ray_release(t);
+    /* `out`, `ctl`: the output and the same with (sum (til _RK)) as _RS;
+     * `src` the from: and where:; `bound`, `back`: the seams' counts, a
+     * `back` of -1 put back only where the fold reads i64s as f64 */
+    static const struct { const char* out; const char* ctl; const char* src; int64_t bound, back; } cases[] = {
+        { "(if (> (max x) 9007199254740992) x (sum (til _RK)))", "(if (> (max x) 9007199254740992) x _RS)",
+          "from: _RA where: (> x 0)", 1, 0 },
+        { "(if (> (max x) 9007199254740992) x (sum (til _RK)))", "(if (> (max x) 9007199254740992) x _RS)",
+          "from: _RA", 1, 0 },
+        { "(if (< 9007199254740992 (max x)) x (avg (til _RK)))", "(if (< 9007199254740992 (max x)) x 7.5)",
+          "from: _RA where: (> x 0)", 1, 0 },
+        { "(if (< (max x) 9007199254740992) x (sum (til _RK)))", "(if (< (max x) 9007199254740992) x _RS)",
+          "from: _RA where: (> x 0)", 1, 0 },
+        { "(if (> (max y) 2) x (sum (til _RK)))", "(if (> (max y) 2) x _RS)", "from: _RA", 1, 0 },
+        { "(if (< (max y) 2) x (sum (til _RK)))", "(if (< (max y) 2) x _RS)", "from: _RA where: (> x 0)", 1, 0 },
+        { "(if (> (max x) 9007199254740992) x (sum (til _RK)))", "(if (> (max x) 9007199254740992) x _RS)",
+          "from: _RB where: (> x 0)", 1, -1 },
+        { "(if (> (max y) 0) x (sum (til _RK)))", "(if (> (max y) 0) x _RS)", "from: _RB", 1, 1 },
+        { "(if (> (max x) 3) x (sum (til _RK)))", "(if (> (max x) 3) x _RS)", "from: _RC where: (> x 1)", 1, 0 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char q[512];
+        snprintf(q, sizeof q, "(identical (at (select {r: %s %s}) 'r) (at (select {r: %s %s}) 'r))",
+                 cases[i].out, cases[i].src, cases[i].ctl, cases[i].src);
+        int64_t want_back = cases[i].back < 0 ? 1 - exact_i64 : cases[i].back;
+        int64_t b0 = ray_range_tests_bound_for_test, p0 = ray_range_tests_put_back_for_test;
+        ray_t* r = ray_eval_str(q);
+        int64_t bound = ray_range_tests_bound_for_test - b0, back = ray_range_tests_put_back_for_test - p0;
+        TEST_ASSERT_FMT(r != NULL, "%s: no value", q);
+        bool ok = !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+        if (RAY_IS_ERR(r)) { ray_error_free(r); ray_error_clear(); } else ray_release(r);
+        TEST_ASSERT_FMT(ok, "%s: not the same", q);
+        /* the control has no range: bound by the first select only */
+        TEST_ASSERT_FMT(bound == cases[i].bound && back == want_back,
+                        "%s: bound %lld, put back %lld, not %lld, %lld", q, (long long)bound, (long long)back,
+                        (long long)cases[i].bound, (long long)want_back);
+    }
+    ray_t* drop = ray_eval_str("(do (set _RK 0) (set _RS 0) (set _RA 0) (set _RB 0) (set _RC 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
 /* A select by: the refold check refuses goes on with each and/or operand
  * no group may reach deferred (#2235): a cancel after the refusal is the
  * cancel, not the refusal it otherwise gives way to. */
@@ -20688,6 +20752,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/empty_update_builtin_sweep", test_eval_empty_update_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/in_by_where_runs", test_eval_in_by_where_runs, lang_setup, lang_teardown },
     { "lang/eval/if_twin_probes", test_eval_if_twin_probes, lang_setup, lang_teardown },
+    { "lang/eval/range_tests_reduced_once", test_eval_range_tests_reduced_once, lang_setup, lang_teardown },
     { "lang/eval/refold_deferred_cancel", test_eval_refold_deferred_cancel, lang_setup, lang_teardown },
     { "lang/eval/empty_count_delete_builtin_sweep", test_eval_empty_count_delete_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },
