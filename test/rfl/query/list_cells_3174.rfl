@@ -1,0 +1,25 @@
+(set S4 (table [x] (list [1 2 3 4])))
+(set V [1 9 9 2])
+(set L4 (list 4 5 6 7))
+(set hL (fn [v] (if (> (sum v) V) L4 0)))
+(set cells (list L4 0 L4))
+;; #3174: counting the hidden local must not turn a named LIST arm
+;; into a row vector, nor project a call inside a reducer (#3248).
+((fn [a] (value (select {a: (sum x) r: (if (> (sum x) V) L4 0) s: (count a) from: S4 where: (!= x 2)}))) [7 8 9]) -- (list [8 8 8] cells [3 3 3])
+((fn [a] (value (select {a: (sum x) r: (hL x) s: (count a) from: S4 where: (!= x 2)}))) [7 8 9]) -- (list [8 8 8] cells [3 3 3])
+((fn [a] (select {a: (sum x) r: (first (hL x)) s: (count a) from: S4 where: (!= x 2)})) [7 8 9]) !- type
+((fn [a] (select {a: (sum x) r: (count (hL x)) s: (count a) from: S4 where: (!= x 2)})) [7 8 9]) !- type
+((fn [a] (select {a: (sum x) r: (count (first (hL x))) s: (count a) from: S4 where: (!= x 2)})) [7 8 9]) !- type
+((fn [a] (value (select {a: (sum x) r: (first (if (> (sum x) V) L4 0)) s: (count a) from: S4 where: (!= x 2)}))) [7 8 9]) -- (list [8] (list L4) [3])
+
+;; Projecting the aggregate alias must keep the same helper semantics.
+((fn [a] (value (select {a: (sum x) q: a r: (hL x) s: (count a) from: S4 where: (!= x 2)}))) [7 8 9]) -- (list [8 8 8] [8 8 8] cells [3 3 3])
+((fn [a] (select {a: (sum x) q: a r: (first (hL x)) s: (count a) from: S4 where: (!= x 2)})) [7 8 9]) !- type
+((fn [a] (select {a: (sum x) q: a r: (count (hL x)) s: (count a) from: S4 where: (!= x 2)})) [7 8 9]) !- type
+((fn [a] (select {a: (sum x) q: a r: (count (first (hL x))) s: (count a) from: S4 where: (!= x 2)})) [7 8 9]) !- type
+
+(set S3 (select {from: S4 where: (!= x 2)}))
+(set V [1 9 2])
+((fn [a] (value (select {a: (sum x) r: (if (> (sum x) V) L4 0) s: (count a) from: S3}))) [7 8 9]) -- (list [8 8 8] cells [3 3 3])
+((fn [a] (value (select {a: (sum x) r: (hL x) s: (count a) from: S3}))) [7 8 9]) -- (list [8 8 8] cells [3 3 3])
+((fn [a] (select {a: (sum x) r: (first (hL x)) s: (count a) from: S3})) [7 8 9]) !- type

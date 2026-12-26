@@ -1,0 +1,11 @@
+;; A parameter of the identity is not a read of the outer namesake.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (first (list [1 2])) s: (sum (+ missing2 0)) u: (count 5) from: t}) 'r)) [1 2 3]) !- length
+((fn [zz] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (first (list [1 2])) s: (sum (+ missing2 0)) u: (count 5) from: t}) 'r)) [1 2 3]) !- length
+((fn [a] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (sum missing) s: (count 5) from: t}) 'r)) [1 2 3]) !- schema
+((fn [a] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (sum (+ missing 0)) s: (count 5) from: t}) 'r)) [1 2 3]) !- name
+((fn [a] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (first (list [1 2])) from: t}) 'r)) [1 2 3]) !- domain
+((fn [zz] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (sum missing) s: (count 5) from: t}) 'r)) [1 2 3]) !- schema
+((fn [zz] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (sum (+ missing 0)) s: (count 5) from: t}) 'r)) [1 2 3]) !- name
+((fn [zz] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (first (list [1 2])) from: t}) 'r)) [1 2 3]) !- domain
+(set t 0)

@@ -1,0 +1,11 @@
+;; #3174: nesting forces a real call, not just a lowered read of a.
+;; Naming the first output a instead of b must not change the local.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {b: (sum v) x: (count ((fn [] ((fn [] a))))) from: t}))) [7 8 9]) -- (list [10] [3])
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] a))))) from: t}))) [7 8 9]) -- (list [10] [3])
+((fn [a] (value (select {a: (sum v) x: (count (do (if true (let a [1 2]) 0) ((fn [] ((fn [] a)))))) from: t}))) [7 8 9]) -- (list [10] [2])
+((fn [a] (value (select {a: (sum v) x: (count (do (if false (let a [1 2]) 0) ((fn [] ((fn [] a)))))) from: t}))) [7 8 9]) -- (list [10] [3])
+;; A real call must capture a even past the planner's 64-level name probe.
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ a 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0)))))) from: t}))) [7 8 9]) -- (list [10] [3])
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] 0 (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ a 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0)))) from: t}))) [7 8 9]) -- (list [10] [4])
+(set t 0)

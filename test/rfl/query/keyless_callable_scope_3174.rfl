@@ -1,0 +1,24 @@
+;; A local callable computed at runtime hides even a known safe global head.
+(set t (table [v] (list [1 2 3 4])))
+(set evs (list eval))
+(set r +)
+(set saved 0)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (let r (first evs)) (set saved (r (as 'SYMBOL "self"))) a))))) from: t}))) [7 8 9])
+(saved) -- [7 8 9]
+((de (ser saved))) -- [7 8 9]
+(set saved 0)
+(set r 0)
+(set dyn ((fn [a] (value (select {a: (sum v) x: (first ((fn [] (let b a) (let r (first evs)) (list (r (as 'SYMBOL "self")))))) from: t}))) [7 8 9]))
+(count ((first (first (at dyn 1))))) -- 1
+(count ((first (first (at (de (ser dyn)) 1))))) -- 1
+(set dyn 0)
+(set evs 0)
+;; Passing data to a literal must not consult the global under a formal or let.
+(set ev 0)
+((fn [a] (value (select {a: (sum v) q: a r: (sum ((fn [ev] (+ ((fn [x] x) ev) a)) v)) from: t}))) 1000) -- (list [10] [10] [4010])
+((fn [a] (value (select {a: (sum v) q: a r: (sum ((fn [y] (let ev y) (+ ((fn [x] x) ev) a)) v)) from: t}))) 1000) -- (list [10] [10] [4010])
+(set ev eval)
+((fn [a] (value (select {a: (sum v) q: a r: (sum ((fn [ev] (+ ((fn [x] x) ev) a)) v)) from: t}))) 1000) -- (list [10] [10] [4010])
+((fn [a] (value (select {a: (sum v) q: a r: (sum ((fn [y] (let ev y) (+ ((fn [x] x) ev) a)) v)) from: t}))) 1000) -- (list [10] [10] [4010])
+(set ev 0)
+(set t 0)

@@ -1,0 +1,198 @@
+;; #3174: a names the sum inside r but the lexical value inside count.
+;; Measure execution, not parsing, with a named atom and a float-returning unary.
+(set bulkC 1)
+(set bulkExpr (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (abs (+ x (+ a bulkC)))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set bulkRoot (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (sqrt (+ x (+ a 1)))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval bulkExpr)) -- 2080
+(last (eval bulkRoot)) -- (sqrt 2080)
+(set bulkN (at (.mem.ts (eval bulkExpr)) 'alloc-count))
+(set bulkM (at (.mem.ts (eval bulkRoot)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval bulkExpr)) -- 2098176
+(last (eval bulkRoot)) -- (sqrt 2098176)
+(< (at (.mem.ts (eval bulkExpr)) 'alloc-count) (+ bulkN 100)) -- true
+(< (at (.mem.ts (eval bulkRoot)) 'alloc-count) (+ bulkM 100)) -- true
+(set bulkDiv (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (/ (+ x (+ a 0)) 2)) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+;; Compare warm execution at the two sizes for the other bulk operators.
+(set bulkGt (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (> x a)) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set bulkEq (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (== x a)) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set bulkBar (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (xbar 10 (+ x a))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set bulkIdiv (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (div (+ x a) 3)) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set bulkAnd (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (and (> x a) (< x 5))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval bulkDiv)) -- 1039.5
+(set bulkD (at (.mem.ts (eval bulkDiv)) 'alloc-count))
+(last (eval bulkGt)) -- false
+(set bulkGtN (at (.mem.ts (eval bulkGt)) 'alloc-count))
+(last (eval bulkEq)) -- false
+(set bulkEqN (at (.mem.ts (eval bulkEq)) 'alloc-count))
+(last (eval bulkBar)) -- 0
+(set bulkBarN (at (.mem.ts (eval bulkBar)) 'alloc-count))
+(last (eval bulkIdiv)) -- 693
+(set bulkIdivN (at (.mem.ts (eval bulkIdiv)) 'alloc-count))
+(last (eval bulkAnd)) -- false
+(set bulkAndN (at (.mem.ts (eval bulkAnd)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval bulkDiv)) -- 1049087.5
+(< (at (.mem.ts (eval bulkDiv)) 'alloc-count) (+ bulkD 100)) -- true
+(last (eval bulkGt)) -- false
+(< (at (.mem.ts (eval bulkGt)) 'alloc-count) (+ bulkGtN 100)) -- true
+(last (eval bulkEq)) -- false
+(< (at (.mem.ts (eval bulkEq)) 'alloc-count) (+ bulkEqN 100)) -- true
+(last (eval bulkBar)) -- 0
+(< (at (.mem.ts (eval bulkBar)) 'alloc-count) (+ bulkBarN 100)) -- true
+(last (eval bulkIdiv)) -- 699391
+(< (at (.mem.ts (eval bulkIdiv)) 'alloc-count) (+ bulkIdivN 100)) -- true
+(last (eval bulkAnd)) -- false
+(< (at (.mem.ts (eval bulkAnd)) 'alloc-count) (+ bulkAndN 100)) -- true
+
+;; Each evaluation sees the current binding. A vector stays whole on every row.
+(set t (table [v] (list [1 2 0N 4])))
+(eval bulkRoot) -- (list 3.0 (sqrt 10) 0Nf (sqrt 12))
+(set t (table [v] (list [1 2 3 4])))
+(type (eval bulkRoot)) -- 'F64
+(set bulkC 2.5)
+(eval bulkExpr) -- [13.5 14.5 15.5 16.5]
+(set bulkC [3 5])
+(eval bulkExpr) -- (list [14 16] [15 17] [16 18] [17 19])
+(set bulkC 'oops)
+(eval bulkExpr) !- type
+(set bulkC 1)
+((fn [a bulkC] (at (select {a: (sum v) q: a r: ((fn [x] (abs (+ x (+ a bulkC)))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000 3) -- [14 15 16 17]
+((fn [a sqrt] (at (select {a: (sum v) q: a r: ((fn [x] (sqrt (+ x (+ a 1)))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000 neg) -- [-1002 -1003 -1004 -1005]
+(set t (table [v bulkC] (list [1 2 3 4] [10 20 30 40])))
+(eval bulkExpr) -- [21 32 43 54]
+(set bulkC 0)
+(set bulkExpr 0)
+(set bulkRoot 0)
+(set bulkN 0)
+(set bulkM 0)
+(set bulkGt 0)
+(set bulkGtN 0)
+(set bulkEq 0)
+(set bulkEqN 0)
+(set bulkBar 0)
+(set bulkBarN 0)
+(set bulkIdiv 0)
+(set bulkIdivN 0)
+(set bulkAnd 0)
+(set bulkAndN 0)
+;; These helpers were already inlined before the bulk projection check.
+(set bulkDeep (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ a 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set bulkFloat (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ x a))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval bulkDeep)) -- 2079
+(set bulkDeepN (at (.mem.ts (eval bulkDeep)) 'alloc-count))
+(last (eval bulkFloat)) -- 2079.0
+(set bulkFloatN (at (.mem.ts (eval bulkFloat)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval bulkDeep)) -- 2098175
+(< (at (.mem.ts (eval bulkDeep)) 'alloc-count) (+ bulkDeepN 100)) -- true
+(last (eval bulkFloat)) -- 2098175.0
+(type (eval bulkFloat)) -- 'F64
+(< (at (.mem.ts (eval bulkFloat)) 'alloc-count) (+ bulkFloatN 100)) -- true
+(set bulkDeep 0)
+(set bulkDeepN 0)
+(set bulkFloat 0)
+(set bulkFloatN 0)
+;; The helper reads the earlier sum, as it does without the local name collision.
+(set t (table [v] (list (til 4))))
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (xbar 10 (+ x a))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1) -- [6 7 8 9]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (and (> x a) (< x 5))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1) -- [false false false false]
+;; The deep form, composed comparison and variadic logical comparison
+;; all read the earlier sum. Keep their allocation slope flat, too.
+(set bulkDeep (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 a))))))))))))))))))))))))))))))))))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set bulkComp (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (and (> (+ x 1) a) (< x 5))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set bulkVari (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (or (> x a) (< x 2) (== x 3))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(last (eval bulkDeep)) -- 42
+(eval bulkComp) -- [false false false false]
+(eval bulkVari) -- [true true false true]
+(set t (table [v] (list (til 64))))
+(last (eval bulkDeep)) -- 2112
+(sum (eval bulkComp)) -- 0
+(sum (eval bulkVari)) -- 3
+;; A graph per addition used over 2MB even at 14 levels on 64 rows.
+(< (at (.mem.ts (eval bulkDeep)) 'allocated-bytes) 1500000) -- true
+(set bdN (at (.mem.ts (eval bulkDeep)) 'alloc-count))
+(set bcN (at (.mem.ts (eval bulkComp)) 'alloc-count))
+(set bvN (at (.mem.ts (eval bulkVari)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval bulkDeep)) -- 2098208
+(sum (eval bulkComp)) -- 0
+(sum (eval bulkVari)) -- 3
+(< (at (.mem.ts (eval bulkDeep)) 'alloc-count) (+ bdN 64)) -- true
+(< (at (.mem.ts (eval bulkComp)) 'alloc-count) (+ bcN 64)) -- true
+(< (at (.mem.ts (eval bulkVari)) 'alloc-count) (+ bvN 64)) -- true
+(set bulkDeep 0)
+(set bulkComp 0)
+(set bulkVari 0)
+(set bdN 0)
+(set bcN 0)
+(set bvN 0)
+;; A total numeric cast before the nested helper must not hide the earlier
+;; sum or send the projection back to one execution per row.
+(set bulk32 (parse "((fn [a] (at (select {a: (sum v) r: (+ (as 'I32 0) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1)))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set bulk16 (parse "((fn [a] (at (select {a: (sum v) r: (+ (as 'I16 0) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1)))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set bulkByte (parse "((fn [a] (at (select {a: (sum v) r: (+ (as 'U8 0) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1)))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set bulkBool (parse "((fn [a] (at (select {a: (sum v) r: (+ (as 'BOOL 0) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1)))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set bulkNested (parse "((fn [a] (at (select {a: (sum v) r: (+ (as 'I64 (as 'U8 0)) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1)))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set bulkRight (parse "((fn [a] (at (select {a: (sum v) r: (+ ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1))) (as 'I64 (as 'BOOL 0))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set bulk64 (parse "((fn [a] (at (select {a: (sum v) r: (+ (as 'I64 (+ 0 0)) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1)))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval bulk32)) -- 4160
+(set bulk32N (at (.mem.ts (eval bulk32)) 'alloc-count))
+(last (eval bulk16)) -- 4160
+(last (eval bulkByte)) -- 4160
+(last (eval bulkBool)) -- 4160
+(last (eval bulkNested)) -- 4160
+(last (eval bulkRight)) -- 4160
+(set bulk16N (at (.mem.ts (eval bulk16)) 'alloc-count))
+(set bulkByteN (at (.mem.ts (eval bulkByte)) 'alloc-count))
+(set bulkBoolN (at (.mem.ts (eval bulkBool)) 'alloc-count))
+(set bulkNestedN (at (.mem.ts (eval bulkNested)) 'alloc-count))
+(set bulkRightN (at (.mem.ts (eval bulkRight)) 'alloc-count))
+(last (eval bulk64)) -- 4160
+(set bulk64N (at (.mem.ts (eval bulk64)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval bulk32)) -- 4196352
+(< (at (.mem.ts (eval bulk32)) 'alloc-count) (+ bulk32N 100)) -- true
+(last (eval bulk16)) -- 4196352
+(last (eval bulkByte)) -- 4196352
+(last (eval bulkBool)) -- 4196352
+(last (eval bulkNested)) -- 4196352
+(last (eval bulkRight)) -- 4196352
+(< (at (.mem.ts (eval bulk16)) 'alloc-count) (+ bulk16N 100)) -- true
+(< (at (.mem.ts (eval bulkByte)) 'alloc-count) (+ bulkByteN 100)) -- true
+(< (at (.mem.ts (eval bulkBool)) 'alloc-count) (+ bulkBoolN 100)) -- true
+(< (at (.mem.ts (eval bulkNested)) 'alloc-count) (+ bulkNestedN 100)) -- true
+(< (at (.mem.ts (eval bulkRight)) 'alloc-count) (+ bulkRightN 100)) -- true
+(last (eval bulk64)) -- 4196352
+(< (at (.mem.ts (eval bulk64)) 'alloc-count) (+ bulk64N 100)) -- true
+(set bulk32 0)
+(set bulk32N 0)
+(set bulk16 0)
+(set bulkByte 0)
+(set bulkBool 0)
+(set bulkNested 0)
+(set bulkRight 0)
+(set bulk16N 0)
+(set bulkByteN 0)
+(set bulkBoolN 0)
+(set bulkNestedN 0)
+(set bulkRightN 0)
+(set bulk64 0)
+(set bulk64N 0)
+;; Parsing text can fail. A numeric target alone does not make the cast
+;; or its operand safe to cross with an eager actual.
+(set t (table [v] (list [1 2 3 4])))
+(try ((fn [a] (at (select {a: (sum v) r: (+ (as 'I32 "bad") ((fn [w] (+ w w)) (raise 13))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000) (fn [e] (get e 'code))) -- 'domain
+(try ((fn [a] (at (select {a: (sum v) r: (+ (as 'I64 (+ 1 "bad")) ((fn [w] (+ w w)) (raise 13))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000) (fn [e] (get e 'code))) -- 'type
+;; A repeated actual after a potentially raising prefix must bind in place.
+((fn [a] (at (select {a: (sum v) r: (+ (as 'I64 (as 'U8 0)) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1)))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000) -- [24 26 28 30]
+((fn [a] (at (select {a: (sum v) r: (+ (as 'B8 0) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1)))) s: (count a) p: (+ (sum 1) a) c: v where: (> v 2) from: t}) 'r)) 1000) -- [22 24]
+((fn [a] (value (select {a: (sum v) r: (+ (as 'I64 (as 'U8 0)) ((fn [w] (+ w 1)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) (+ a 1)))) s: (count a) p: (+ (sum 1) a) c: v from: t}))) 1000) -- (list [10 10 10 10] [23 23 23 23] [1 1 1 1] [14 14 14 14] [1 2 3 4])
+;; Preserve the nested argument error and the first error when the outer helper ignores its argument.
+(try ((fn [a] (value (select {a: (sum v) r: (+ (as 'I64 (as 'U8 0)) ((fn [w] (+ w 1)) ((fn [x] ((fn [y] (+ a x)) (as 'I32 "bad"))) a))) s: (count a) p: (+ (sum 1) a) c: v from: t}))) 1000) (fn [e] (try (at e 'code) (fn [q] e)))) -- 'domain
+(try ((fn [a] (value (select {a: (sum v) r: (+ ((fn [w] (+ 1 1)) ((fn [x] ((fn [y] (+ a x)) (+ x "bad"))) a)) (raise 8)) s: (count a) p: (+ (sum 1) a) c: v from: t}))) 1000) (fn [e] (try (at e 'code) (fn [q] e)))) -- 8
+(set t 0)

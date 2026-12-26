@@ -1,0 +1,138 @@
+;; #3153. Only a let that ran binds the name for the rest of the do.
+;; Compare the aggregate with a renamed local, with and without a scalar sibling.
+(set t (table [v g] (list [1 2 3 4] [0 1 0 1])))
+
+((fn [zz] (at (select {a: (sum v) r: (count (do (if (> 1 0) (let zz 5) 0) zz)) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [a] (at (select {a: (sum v) r: (count (do (if (> 1 0) (let a 5) 0) a)) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if (> 1 0) (let zz 5) 0) zz)) from: t}) 'r)) (list 1 2 3)) -- [1]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if (> 1 0) (let a 5) 0) a)) from: t}) 'r)) (list 1 2 3)) -- [1]
+((fn [zz] (at (select {a: (sum v) r: (count (do (if (> 1 0) (let zz 5) 0) zz)) by: g from: t}) 'r)) (list 1 2 3)) -- [1 1]
+((fn [a] (at (select {a: (sum v) r: (count (do (if (> 1 0) (let a 5) 0) a)) by: g from: t}) 'r)) (list 1 2 3)) -- [1 1]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if (> 1 0) (let zz 5) 0) zz)) by: g from: t}) 'r)) [1 2 3]) -- [1 1]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if (> 1 0) (let a 5) 0) a)) by: g from: t}) 'r)) [1 2 3]) -- [1 1]
+
+((fn [zz] (at (select {a: (sum v) r: (count (do (if (> 0 1) (let zz 5) 0) zz)) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count (do (if (> 0 1) (let a 5) 0) a)) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if (> 0 1) (let zz 5) 0) zz)) from: t}) 'r)) (list 1 2 3)) -- [3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if (> 0 1) (let a 5) 0) a)) from: t}) 'r)) (list 1 2 3)) -- [3]
+((fn [zz] (at (select {a: (sum v) r: (count (do (if (> 0 1) (let zz 5) 0) zz)) by: g from: t}) 'r)) (list 1 2 3)) -- [2 2]
+((fn [a] (at (select {a: (sum v) r: (count (do (if (> 0 1) (let a 5) 0) a)) by: g from: t}) 'r)) (list 1 2 3)) -- [2 2]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if (> 0 1) (let zz 5) 0) zz)) by: g from: t}) 'r)) [1 2 3]) -- [3 3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if (> 0 1) (let a 5) 0) a)) by: g from: t}) 'r)) [1 2 3]) -- [3 3]
+
+((fn [zz] (at (select {a: (sum v) r: (count (do (try (let zz 5) E) zz)) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [a] (at (select {a: (sum v) r: (count (do (try (let a 5) E) a)) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (try (let zz 5) E) zz)) from: t}) 'r)) (list 1 2 3)) -- [1]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (try (let a 5) E) a)) from: t}) 'r)) (list 1 2 3)) -- [1]
+((fn [zz] (at (select {a: (sum v) r: (count (do (try (let zz 5) E) zz)) by: g from: t}) 'r)) (list 1 2 3)) -- [1 1]
+((fn [a] (at (select {a: (sum v) r: (count (do (try (let a 5) E) a)) by: g from: t}) 'r)) (list 1 2 3)) -- [1 1]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (try (let zz 5) E) zz)) by: g from: t}) 'r)) [1 2 3]) -- [1 1]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (try (let a 5) E) a)) by: g from: t}) 'r)) [1 2 3]) -- [1 1]
+
+((fn [zz] (at (select {a: (sum v) r: (count (do (try 0 (let zz 5)) zz)) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count (do (try 0 (let a 5)) a)) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (try 0 (let zz 5)) zz)) from: t}) 'r)) (list 1 2 3)) -- [3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (try 0 (let a 5)) a)) from: t}) 'r)) (list 1 2 3)) -- [3]
+((fn [zz] (at (select {a: (sum v) r: (count (do (try 0 (let zz 5)) zz)) by: g from: t}) 'r)) (list 1 2 3)) -- [2 2]
+((fn [a] (at (select {a: (sum v) r: (count (do (try 0 (let a 5)) a)) by: g from: t}) 'r)) (list 1 2 3)) -- [2 2]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (try 0 (let zz 5)) zz)) by: g from: t}) 'r)) [1 2 3]) -- [3 3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (try 0 (let a 5)) a)) by: g from: t}) 'r)) [1 2 3]) -- [3 3]
+
+((fn [zz] (at (select {a: (sum v) r: (count (do (if false 0 true (let zz 5) 0) zz)) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [a] (at (select {a: (sum v) r: (count (do (if false 0 true (let a 5) 0) a)) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if false 0 true (let zz 5) 0) zz)) from: t}) 'r)) (list 1 2 3)) -- [1]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if false 0 true (let a 5) 0) a)) from: t}) 'r)) (list 1 2 3)) -- [1]
+((fn [zz] (at (select {a: (sum v) r: (count (do (if false 0 true (let zz 5) 0) zz)) by: g from: t}) 'r)) (list 1 2 3)) -- [1 1]
+((fn [a] (at (select {a: (sum v) r: (count (do (if false 0 true (let a 5) 0) a)) by: g from: t}) 'r)) (list 1 2 3)) -- [1 1]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if false 0 true (let zz 5) 0) zz)) by: g from: t}) 'r)) [1 2 3]) -- [1 1]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if false 0 true (let a 5) 0) a)) by: g from: t}) 'r)) [1 2 3]) -- [1 1]
+
+((fn [zz] (at (select {a: (sum v) r: (count (do (if true 0 true (let zz 5) 0) zz)) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count (do (if true 0 true (let a 5) 0) a)) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if true 0 true (let zz 5) 0) zz)) from: t}) 'r)) (list 1 2 3)) -- [3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if true 0 true (let a 5) 0) a)) from: t}) 'r)) (list 1 2 3)) -- [3]
+((fn [zz] (at (select {a: (sum v) r: (count (do (if true 0 true (let zz 5) 0) zz)) by: g from: t}) 'r)) (list 1 2 3)) -- [2 2]
+((fn [a] (at (select {a: (sum v) r: (count (do (if true 0 true (let a 5) 0) a)) by: g from: t}) 'r)) (list 1 2 3)) -- [2 2]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if true 0 true (let zz 5) 0) zz)) by: g from: t}) 'r)) [1 2 3]) -- [3 3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if true 0 true (let a 5) 0) a)) by: g from: t}) 'r)) [1 2 3]) -- [3 3]
+
+;; A nested do or lambda owns its binding. A taken arm runs once.
+((fn [a] (at (select {a: (sum v) r: (count (do (do (if true (let a 5) 0)) a)) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count (do ((fn [] (try (let a 5) E))) a)) by: g from: t}) 'r)) (list 1 2 3)) -- [2 2]
+(set hits 0)
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if true (let a (set hits (+ hits 1))) 0) a)) from: t}) 'r)) [1 2 3]) -- [1]
+hits -- 1
+(set hits 0)
+;; The conditional may also be called through a local name.
+(do (let cond if) (let a [1 2 3]) (at (select {a: (sum v) r: (count (do (cond false 0 true (let a 5) 0) a)) from: t}) 'r)) -- [1]
+(do (let cond if) (let a [1 2 3]) (at (select {a: (sum v) r: (count (do (cond true 0 true (let a 5) 0) a)) by: g from: t}) 'r)) -- [3 3]
+;; A previous read and the initializer both see the outer value.
+((fn [a] (value (select {a: (sum v) b: (count a) r: (count (do (if true (let a (take a 2)) 0) a)) s: (count a) from: t}))) [1 2 3]) -- (list [10] [3] [2] [3])
+((fn [a] (at (select {a: (sum v) r: (count (do (try (let a (raise 1)) 0) a)) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count (do (try (raise 1) (let a 5)) a)) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [a] (at (select {a: (sum v) r: (count (do (if false (let a 5) (let a [1 2])) a)) from: t}) 'r)) [1 2 3]) -- [2]
+;; A lambda made after the let captures what the let left: the let's value
+;; when it ran, the parameter when it did not, as with a renamed one.
+((fn [zz] (at (select {a: (sum v) r: (first (do (if true (let zz 5) 0) (let f (fn [] zz)) (f))) from: t}) 'r)) [1 2 3]) -- [5]
+((fn [a] (at (select {a: (sum v) r: (first (do (if true (let a 5) 0) (let f (fn [] a)) (f))) from: t}) 'r)) [1 2 3]) -- [5]
+((fn [zz] (at (select {a: (sum v) r: (first (do (if false (let zz 5) 0) (let f (fn [] zz)) (f))) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [a] (at (select {a: (sum v) r: (first (do (if false (let a 5) 0) (let f (fn [] a)) (f))) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [zz] (at (select {a: (sum v) r: (first (do (try (let zz 5) 0) (let f (fn [] zz)) (f))) from: t}) 'r)) [1 2 3]) -- [5]
+((fn [a] (at (select {a: (sum v) r: (first (do (try (let a 5) 0) (let f (fn [] a)) (f))) from: t}) 'r)) [1 2 3]) -- [5]
+((fn [zz] (at (select {a: (sum v) r: (first (do (try 0 (let zz 5)) (let f (fn [] zz)) (f))) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [a] (at (select {a: (sum v) r: (first (do (try 0 (let a 5)) (let f (fn [] a)) (f))) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if true (let zz 5) 0) (let f (fn [] zz)) (f))) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if true (let a 5) 0) (let f (fn [] a)) (f))) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if false (let zz 5) 0) (let f (fn [] zz)) (f))) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if false (let a 5) 0) (let f (fn [] a)) (f))) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (try (let zz 5) 0) (let f (fn [] zz)) (f))) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (try (let a 5) 0) (let f (fn [] a)) (f))) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (try 0 (let zz 5)) (let f (fn [] zz)) (f))) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (try 0 (let a 5)) (let f (fn [] a)) (f))) from: t}) 'r)) [1 2 3]) -- [3]
+;; ... grouped, and through a lambda that is an argument
+((fn [zz] (at (select {a: (sum v) r: (max (do (if true (let zz 5) 0) (let f (fn [] zz)) (f))) by: g from: t}) 'r)) [1 2 3]) -- [5 5]
+((fn [zz] (at (select {a: (sum v) r: (max (do (if false (let zz 5) 0) (let f (fn [] zz)) (f))) by: g from: t}) 'r)) [1 2 3]) -- [3 3]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (sum (do (if true (let zz 5) 0) (map (fn [x] (+ x (first zz))) [1 2]))) from: t}) 'r)) [1 2 3]) -- [13]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (sum (do (if false (let zz 5) 0) (map (fn [x] (+ x (first zz))) [1 2]))) from: t}) 'r)) [1 2 3]) -- [5]
+((fn [a] (at (select {a: (sum v) r: (max (do (if true (let a 5) 0) (let f (fn [] a)) (f))) by: g from: t}) 'r)) [1 2 3]) -- [5 5]
+((fn [a] (at (select {a: (sum v) r: (max (do (if false (let a 5) 0) (let f (fn [] a)) (f))) by: g from: t}) 'r)) [1 2 3]) -- [3 3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (sum (do (if true (let a 5) 0) (map (fn [x] (+ x (first a))) [1 2]))) from: t}) 'r)) [1 2 3]) -- [13]
+((fn [a] (at (select {a: (sum v) n: 7 r: (sum (do (if false (let a 5) 0) (map (fn [x] (+ x (first a))) [1 2]))) from: t}) 'r)) [1 2 3]) -- [5]
+;; its own parameter, or a let in its body, is the lambda's
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if true (let zz 5) 0) (let f (fn [zz] zz)) (f [1 2]))) from: t}) 'r)) [1 2 3]) -- [2]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if true (let zz 5) 0) (let f (fn [] (let zz [1 2]) zz)) (f))) from: t}) 'r)) [1 2 3]) -- [2]
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (if true (let zz 5) 0) (let f (fn [] (if false (let zz [1 2]) 0) zz)) (f))) from: t}) 'r)) [1 2 3]) -- [1]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if true (let a 5) 0) (let f (fn [a] a)) (f [1 2]))) from: t}) 'r)) [1 2 3]) -- [2]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if true (let a 5) 0) (let f (fn [] (let a [1 2]) a)) (f))) from: t}) 'r)) [1 2 3]) -- [2]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if true (let a 5) 0) (let f (fn [] (if false (let a [1 2]) 0) a)) (f))) from: t}) 'r)) [1 2 3]) -- [1]
+;; made before the let, it keeps what it captured
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (do (let f (fn [] zz)) (if true (let zz 5) 0) (f))) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (let f (fn [] a)) (if true (let a 5) 0) (f))) from: t}) 'r)) [1 2 3]) -- [3]
+;; ... and through a query in the lambda, whose text no name is written into
+(set u (table [w] (list [10 20])))
+((fn [zz] (at (select {a: (sum v) r: (first (do (if true (let zz 5) 0) (let f (fn [] (at (select {q: (+ w (first zz)) from: u}) 'q))) (f))) from: t}) 'r)) [1 2 3]) -- (list [15 25])
+((fn [a] (at (select {a: (sum v) r: (first (do (if true (let a 5) 0) (let f (fn [] (at (select {q: (+ w (first a)) from: u}) 'q))) (f))) from: t}) 'r)) [1 2 3]) -- (list [15 25])
+((fn [zz] (at (select {a: (sum v) r: (first (do (if false (let zz 5) 0) (let f (fn [] (at (select {q: (+ w (first zz)) from: u}) 'q))) (f))) from: t}) 'r)) [1 2 3]) -- (list [11 21])
+((fn [a] (at (select {a: (sum v) r: (first (do (if false (let a 5) 0) (let f (fn [] (at (select {q: (+ w (first a)) from: u}) 'q))) (f))) from: t}) 'r)) [1 2 3]) -- (list [11 21])
+((fn [zz] (at (select {a: (sum v) r: (first (do (try (let zz 5) 0) (let f (fn [] (at (select {q: (+ w (first zz)) from: u}) 'q))) (f))) from: t}) 'r)) [1 2 3]) -- (list [15 25])
+((fn [a] (at (select {a: (sum v) r: (first (do (try (let a 5) 0) (let f (fn [] (at (select {q: (+ w (first a)) from: u}) 'q))) (f))) from: t}) 'r)) [1 2 3]) -- (list [15 25])
+((fn [zz] (at (select {a: (sum v) r: (first (do (try 0 (let zz 5)) (let f (fn [] (at (select {q: (+ w (first zz)) from: u}) 'q))) (f))) from: t}) 'r)) [1 2 3]) -- (list [11 21])
+((fn [a] (at (select {a: (sum v) r: (first (do (try 0 (let a 5)) (let f (fn [] (at (select {q: (+ w (first a)) from: u}) 'q))) (f))) from: t}) 'r)) [1 2 3]) -- (list [11 21])
+((fn [zz] (at (select {a: (sum v) r: (first (do (if true (let zz 5) 0) (let f (fn [] (at (select {q: (+ w (first zz)) from: u}) 'q))) (f))) by: g from: t}) 'r)) [1 2 3]) -- [15 15]
+((fn [a] (at (select {a: (sum v) r: (first (do (if true (let a 5) 0) (let f (fn [] (at (select {q: (+ w (first a)) from: u}) 'q))) (f))) by: g from: t}) 'r)) [1 2 3]) -- [15 15]
+;; the let's value is computed once
+(set hits 0)
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if true (let a (do (set hits (+ hits 1)) 5)) 0) (let f (fn [] a)) (f))) from: t}) 'r)) [1 2 3]) -- [1]
+hits -- 1
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (do (if false (let a (do (set hits (+ hits 1)) 5)) 0) (let f (fn [] a)) (f))) from: t}) 'r)) [1 2 3]) -- [3]
+hits -- 1
+;; a read beside the let, with no lambda to capture it, keeps its shape
+((fn [zz] (at (select {a: (sum v) n: 7 r: (count (at (list (if true (let zz 5) 0) zz) 1)) from: t}) 'r)) [1 2 3]) -- [4]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (at (list (if true (let a 5) 0) a) 1)) from: t}) 'r)) [1 2 3]) -- [4]
+;; under by: a captured vector or string is no written one
+((fn [zz] (at (select {a: (sum v) r: (first (do (let f (fn [] zz)) (f))) by: g from: t}) 'r)) [1 2 3]) -- [1 1]
+((fn [a] (at (select {a: (sum v) r: (first (do (let f (fn [] a)) (f))) by: g from: t}) 'r)) [1 2 3]) -- [1 1]
+((fn [zz] (at (select {a: (sum v) r: (first (do (let f (fn [] zz)) (f))) by: g from: t}) 'r)) "abc") -- ["a" "a"]
+((fn [a] (at (select {a: (sum v) r: (first (do (let f (fn [] a)) (f))) by: g from: t}) 'r)) "abc") -- ["a" "a"]
+(set u 0)
+(set t 0)

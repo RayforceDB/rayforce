@@ -1,0 +1,30 @@
+;; A free source column in a literal call keeps later tests per row.
+(set t (table [v] (list [1 2 3 4])))
+(set hits 0)
+(value (select {a: (sum v) q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [] v)) 0) from: t})) -- (list [10 10 10 10] [1 2 0 0])
+hits -- 4
+(set hits 0)
+(value (select {a: (sum v) q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [] v)) 0) where: (> v 9) from: t}))
+hits -- 0
+(try (select {a: (sum v) q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [] v)) 0) where: (raise 44) from: t}) 99) -- 99
+hits -- 0
+;; Parameters and preceding bindings hide the column, but not in an initializer.
+(value (select {a: (sum v) q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [v] v) 7) 0) from: t})) -- (list [10 10 10 10] [7 7 0 0])
+hits -- 4
+(set hits 0)
+(value (select {a: (sum v) q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [] (let v 8) v)) 0) from: t})) -- (list [10 10 10 10] [8 8 0 0])
+hits -- 4
+(set hits 0)
+(value (select {a: (sum v) q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [] (let v (+ v 1)) v)) 0) from: t})) -- (list [10 10 10 10] [2 3 0 0])
+hits -- 4
+(set hits 0)
+;; The argument of a computed call can also be the only source read.
+(value (select {a: (sum v) q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [x] x) v) 0) from: t})) -- (list [10 10 10 10] [1 2 0 0])
+hits -- 4
+(set hits 0)
+;; A lexical outside the query shadows a source, unlike a published row alias.
+(set t (table [v u] (list [1 2 3 4] [1 2 3 4])))
+((fn [v] (value (select {a: (sum u) q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) ((fn [] v)) 0) from: t}))) 9) -- (list [10 10 10 10] [9 9 0 0])
+hits -- 4
+(set hits 0)
+(set t 0)

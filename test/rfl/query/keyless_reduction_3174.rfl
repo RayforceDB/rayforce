@@ -1,0 +1,20 @@
+;; #3174: counting a value lets the outer sum read one helper result per
+;; source row. The take still reads the local, and q the aggregate output.
+(set t (table [v] (list [1 2 3 4])))
+(set tot (fn [x] (sum x)))
+((fn [a] (value (select {a: (sum v) x: (take a 2) r: (count a) s: (sum (tot a)) from: t}))) [1 2 3]) -- (list [10] (list [1 2]) [3] [24])
+((fn [zz] (value (select {a: (sum v) x: (take zz 2) r: (count zz) s: (sum (tot zz)) from: t}))) [1 2 3]) -- (list [10] (list [1 2]) [3] [24])
+((fn [a] (value (select {a: (sum v) x: (take a 2) q: a r: (count a) s: (sum (tot v)) from: t}))) [1 2 3]) -- (list [10] (list [1 2]) [10] [3] [40])
+((fn [zz] (value (select {a: (sum v) x: (take zz 2) q: a r: (count zz) s: (sum (tot v)) from: t}))) [1 2 3]) -- (list [10] (list [1 2]) [10] [3] [40])
+((fn [a] (value (select {a: (sum v) x: (take a 2) r: (count a) s: (sum (tot [2 3])) from: t}))) [1 2 3]) -- (list [10] (list [1 2]) [3] [20])
+((fn [a] (value (select {a: (sum v) x: (take a 2) q: a s: (sum (tot a)) r: (count [1 2 3]) from: t}))) [1 2 3]) -- ((fn [zz] (value (select {a: (sum v) x: (take zz 2) q: a s: (sum (tot zz)) r: (count [1 2 3]) from: t}))) [1 2 3])
+;; Without the count, the outer sum still reads the helper result once.
+((fn [a] (value (select {a: (sum v) x: (take a 2) q: a s: (sum (tot a)) from: t}))) [1 2 3]) -- (list [10 10] [1 2] [10 10] [6 6])
+((fn [a] (value (select {a: (sum v) x: (take a 2) r: (sum a) s: (sum (tot [2 3])) from: t}))) [1 2 3]) -- (list [10 10] [1 2] [6 6] [5 5])
+;; A counted helper expands only beside a separate value count.
+((fn [a] (value (select {a: (sum v) x: (at a 0) s: (count a) r: (count (tot a)) from: t}))) [7 8 9]) -- (list [10] [7] [3] [4])
+((fn [zz] (value (select {a: (sum v) x: (at zz 0) s: (count zz) r: (count (tot zz)) from: t}))) [7 8 9]) -- (list [10] [7] [3] [4])
+((fn [a] (value (select {a: (sum v) x: (at a 0) s: (count [7 8 9]) r: (count (tot a)) from: t}))) [7 8 9]) -- (list [10] [7] [3] [4])
+((fn [zz] (value (select {a: (sum v) x: (at zz 0) s: (count [7 8 9]) r: (count (tot zz)) from: t}))) [7 8 9]) -- (list [10] [7] [3] [4])
+(set tot 0)
+(set t 0)

@@ -1,0 +1,16 @@
+;; An ordinary preceding output does not turn a later if test into a
+;; once-only aggregate guard. Each row sees the effect of its own test.
+(set t (table [v] (list [1 2 3 4])))
+(set hits 0)
+(value (select {c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) v 0) from: t})) -- (list [1 2 3 4] [1 2 0 0])
+hits -- 4
+;; A sibling with an unconditional do still enters the hoist pass.
+(set hits 0)
+(value (select {c: (do (set hits 0) v) q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) v 0) from: t})) -- (list [1 2 3 4] [1 2 0 0])
+hits -- 4
+(set hits 0)
+;; A computed scalar false reaches the next aggregate test once.
+((fn [a flag] (value (select {a: (sum v) q: (if (not true) 0 (do (set hits (+ hits 1)) flag) a 0) x: (take a 2) p: (+ q 1) s: (count a) from: t}))) [7 8 9] true) -- (list [10 10] [10 10] [7 8] [11 11] [3 3])
+hits -- 1
+(set hits 0)
+(set t 0)
