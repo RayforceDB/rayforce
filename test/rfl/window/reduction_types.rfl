@@ -1,0 +1,11 @@
+;; @also-unfused
+(set g (as 'GUID (list "00000009-1111-1111-1111-111111111111" "00000002-1111-1111-1111-111111111111")))
+(set t (table [i s g l] (list [1 2] (as 'STR (list "ab" "cd")) g (list [1 2] "x"))))
+(window {from: t funcs: {x: (sum s)}}) !- type
+(window {from: t frame: 'running funcs: {x: (avg s)}}) !- type
+(window {from: t funcs: {x: (sum g)}}) !- type
+(window {from: t frame: 2 funcs: {x: (avg g)}}) !- type
+(window {from: t asc: [i] funcs: {a: (first s) x: (sum l)}}) !- type
+(window {from: t funcs: {x: (avg l)}}) !- type
+(window {from: t funcs: {a: (min s) x: (avg g)}}) !- type
+(at (window {from: t funcs: {x: (count s)}}) 'x) -- [2 2]
