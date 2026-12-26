@@ -2896,9 +2896,10 @@ Inside arithmetic, an `if` or its condition, what `eval` gives an aggregate
 shows only when it runs, so its value decides. In `count`, an atom the argument
 gives when an `eval` ran while it was evaluated (in an `if`'s condition too)
 stands for every row the aggregate reads, a string is one value, and a vector
-is counted whole; in `sum`, `prod`, `var` and `dev` a collection is
-aggregated as `(prod (eval (quote (+ v 0))))` alone aggregates it, an
-all-null one under `by:` included. Code whose value is computed when read,
+or a list is counted whole (but see the `count` of `eval` itself below); in
+`sum`, `prod`, `var` and `dev` a collection is aggregated as
+`(prod (eval (quote (+ v 0))))` alone aggregates it, an all-null one under
+`by:` included. Code whose value is computed when read,
 `(eval (quote (sum v)))`, gives an atom too. Only an aggregate the output
 runs around the `eval` reads so, not one in the quoted code: the plain
 `(sum (eval (quote (sum v))))` over `v` 1 to 4 is still `10`, as before,
@@ -2918,6 +2919,42 @@ as the builtin sums a column of it, so the rounding is the same. The generic
 null there raises `type`, as the direct call does. An atom a call of `rand` or
 `guid` gives in the argument follows the same rule, each group drawing its own:
 `(+ 1 (count (at (rand 1 10) 0)))` is `[3 2 2]`, and `5` without `by:`.
+
+Under `by:` a `count` whose argument is the `eval` itself reads a vector or a
+list the `eval` gives without reading a row by each group's rows: rows past
+its end read as null, so the count is the group's row count. This holds
+bare and inside arithmetic or an `if`. With `V` `[1 2 3 4]` or `[1 2 3]`,
+over groups of 2, 1 and 1 rows `(count (eval V))` and `(+ 0 (count (eval
+V)))` are both `[2 1 1]`, and with a `where:` that drops `v` 3 they are
+`[2 1]`. The same holds for a collection the `eval`'s code computes,
+`(count (eval (quote (reverse V))))`, one its argument computes from globals,
+`(eval (take V 1))`, and a dictionary lookup, `(eval (quote (get D 'a)))`
+(`get` is `at`). The `eval` runs once a query, as above, and not at all over
+no group in arithmetic. These are counted as before:
+
+- a collection computed around the `eval`, `(+ 0 (count (reverse (eval V))))`;
+- a string;
+- a collection computed from the group's rows, in the `eval`'s code,
+  `(eval (quote (distinct (+ v 0))))`, or in its argument, where the group's
+  columns are bound already, `(eval (take v 1))` (`[1 1 1]`) or
+  `(eval (distinct v))`: it is already that group's and is not read by the
+  rows again;
+- a select without `by:`.
+
+Inside arithmetic or an `if`, an `eval` inside another `eval`'s code,
+`(+ 0 (count (eval (quote (eval V)))))`, or wrapped in a `do`, `(+ 0 (count
+(do (eval V))))`, still counts the vector whole, `[4 4 4]`, though its bare
+`count` reads the group's rows, `[2 1 1]`.
+
+Until 2026-12, inside arithmetic or an `if` such a vector or list was
+counted whole in each group, `[4 4 4]` or `[3 3 3]`, and a dictionary
+lookup ran once per group; so was a bare `count` of one the `eval`'s code or
+argument computes from globals, `(count (eval (quote (reverse V))))`, which
+was `[4 4 4]` (`[4 4]` with that `where:`), and `(count (eval (take V 1)))`,
+which was `[1 1 1]`
+([#3220](https://github.com/RayforceDB/rayforce/issues/3220)). To count the
+whole collection, count it before the query, `(set n (count (eval (quote
+(reverse V)))))`, and write `n` or `(+ 0 n)`: `[4 4 4]`.
 
 In `select` under `by:` an `eval` in such an output that reads no row, inside an
 aggregate or not, runs in the first group, and the next groups reuse its

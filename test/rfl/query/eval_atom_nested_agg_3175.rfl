@@ -47,7 +47,8 @@
 (set ev3175 eval)
 (at (select {r: (+ 1 (count (ev3175 'zz))) from: t by: w}) 'r) -- [3 2 2]
 ((fn [q] (at (select {r: (+ 1 (count (eval 'q))) from: t by: w}) 'r)) [7 8 9]) -- [3 2 2]
-((fn [q] (at (select {r: (+ 1 (count (eval q))) from: t by: w}) 'r)) [7 8 9]) -- [4 4 4]
+;; a vector the parameter holds is read by the group's rows (#3220)
+((fn [q] (at (select {r: (+ 1 (count (eval q))) from: t by: w}) 'r)) [7 8 9]) -- [3 2 2]
 
 ;; without by:, the kept rows
 (at (select {r: (+ 1 (count (eval 'zz))) from: t}) 'r) -- [5]
@@ -166,7 +167,8 @@ n -- 4
 (at (select {r: (+ 1 (hc3175 v)) from: t by: w}) 'r) -- [2 2 2]
 (at (select {r: (+ (hc3175 v) (count (eval 'zz))) from: t by: w}) 'r) -- [3 2 2]
 
-;; unchanged: atoms the query knows, strings, vectors, update
+;; unchanged: atoms the query knows, strings, vectors, update (an evaluated
+;; vector under by: aside, #3220)
 (at (select {r: (+ 1 (count 7)) from: t by: w}) 'r) -- [2 2 2]
 (at (select {r: (count K) from: t by: w}) 'r) -- [1 1 1]
 (at (select {r: (+ 1 (count (do 1 7))) from: t by: w}) 'r) -- [2 2 2]
@@ -175,7 +177,8 @@ n -- 4
 (at (select {r: (+ 1 (count (eval "abc"))) from: t by: w}) 'r) -- [4 4 4]
 (at (select {r: (+ 1 (count (eval "abc"))) from: t where: (> v 9)}) 'r) -- [4]
 (at (select {r: (+ 1 (count V)) from: t by: w}) 'r) -- [4 4 4]
-(at (select {r: (+ 1 (count (eval V))) from: t by: w}) 'r) -- [4 4 4]
+;; a vector `eval` gives is read by each group's rows, as bare (#3220)
+(at (select {r: (+ 1 (count (eval V))) from: t by: w}) 'r) -- [3 2 2]
 (at (select {r: (+ 1 (sum (eval V))) from: t by: w}) 'r) -- [7 7 7]
 (at (select {r: (+ 1 (count (eval V))) from: t}) 'r) -- [4]
 

@@ -29549,6 +29549,11 @@ static ray_t* rw_if_taken(ray_t* e, ray_t* tbl, int depth, ray_t* recs) {
 #ifdef DEBUG
 _Thread_local uint64_t ray_rw_helper_visits_for_test;
 #endif
+/* Set while the text an `eval` under by: is given is read
+ * (eval_text_may_read_column): `get`, the binary `at` it is an alias of,
+ * reads what its arguments give, as `at` does, not by a name made as it
+ * runs (#3220). */
+static _Thread_local bool g_rw_get_as_at;
 /* Can `e` read a column of `tbl`: does it, a lambda literal in it or the
  * body of a helper it names hold a column's name, quoted or not, or a call
  * that reads by a name made as it runs?  Said of what is 32 levels down. */
@@ -29560,7 +29565,8 @@ static bool rw_column_walk(ray_t* e, ray_t* tbl, int depth, form_notes_t* notes)
         ray_t* f = e->attrs & ATTR_QUOTED ? NULL : ray_env_get_head(e->i64);
         if (f && f->type >= RAY_UNARY && f->type <= RAY_VARY) {
             const char* nm = ray_fn_core_name(f);
-            return strcmp(nm, "eval") == 0 || strcmp(nm, "resolve") == 0 || strcmp(nm, "env") == 0 || strcmp(nm, "get") == 0;
+            return strcmp(nm, "eval") == 0 || strcmp(nm, "resolve") == 0 || strcmp(nm, "env") == 0 ||
+                   (strcmp(nm, "get") == 0 && !g_rw_get_as_at);
         }
         return f && f->type == RAY_LAMBDA && rw_column_walk(f, tbl, depth + 1, notes);
     }
@@ -29598,6 +29604,15 @@ static bool rw_may_read_column(ray_t* e, ray_t* tbl, int depth) {
     form_notes_t notes = { 0 };
     bool reads = rw_column_walk(e, tbl, depth, &notes);
     form_notes_free(&notes);
+    return reads;
+}
+/* rw_may_read_column of the text an `eval` under by: is given, with `get`
+ * read as `at` (g_rw_get_as_at): (get D 'a) of a dict reads no row. */
+static bool eval_text_may_read_column(ray_t* e, ray_t* tbl) {
+    bool up = g_rw_get_as_at;
+    g_rw_get_as_at = true;
+    bool reads = rw_may_read_column(e, tbl, 0);
+    g_rw_get_as_at = up;
     return reads;
 }
 
@@ -44318,8 +44333,12 @@ static ray_t* eval_agg_repeat(const void* fp, ray_t* x, int64_t n) {
  * (eval_agg_repeat, else its column).  A deferred value is computed first,
  * so that a scalar is told from a collection.  sum of a symbol is that
  * symbol, and, with EVAL_AGG_KEEP_NULL (prod under by:), a null is the
- * group's null, as group_value_agg reads them. */
-enum { EVAL_AGG_BY = 1, EVAL_AGG_KEEP_NULL = 2, EVAL_AGG_ALWAYS = 4 };
+ * group's null, as group_value_agg reads them.  With EVAL_AGG_ROWS (a count
+ * under by: whose argument is the `eval` call itself), a vector or a list
+ * the `eval` gives without reading a row is read by the group's rows, as
+ * the bare (count (eval V)) reads it: its count is the group's row count,
+ * rows past its end read as null (#3220). */
+enum { EVAL_AGG_BY = 1, EVAL_AGG_KEEP_NULL = 2, EVAL_AGG_ALWAYS = 4, EVAL_AGG_ROWS = 8 };
 /* `r`, an error noted with the call shape of the builtin `fn`, as the
  * evaluator notes one a builtin it calls raises. */
 static ray_t* eval_agg_noted(ray_t* fn, ray_t* r) {
@@ -44366,11 +44385,13 @@ static ray_t* eval_agg_form_fn(ray_t** args, int64_t n) {
     ray_unary_fn f = (ray_unary_fn)(uintptr_t)args[1]->i64;
     ray_unary_fn fc = args[0]->type == RAY_UNARY ? (ray_unary_fn)(uintptr_t)args[0]->i64 : f;
     int64_t mode = args[2]->i64;
-    bool up = g_eval_agg_ran;
+    bool up = g_eval_agg_ran, rows_up = g_eval_reads_rows;
     g_eval_agg_ran = false;
+    g_eval_reads_rows = false;
     ray_t* x = ray_eval(args[3]);
-    bool ran = g_eval_agg_ran;
+    bool ran = g_eval_agg_ran, read_rows = g_eval_reads_rows;
     g_eval_agg_ran = up || ran;
+    g_eval_reads_rows = rows_up || read_rows;
     if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
     /* the evaluator's refusal of the generic null as an argument */
     if (RAY_IS_NULL(x)) {
@@ -44387,7 +44408,10 @@ static ray_t* eval_agg_form_fn(ray_t** args, int64_t n) {
             x = ray_lazy_materialize(x);
             if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
         }
-        bool keep = x->type >= 0 || x->type == -RAY_STR ||
+        /* a collection the `eval` gave whole: the group's rows (#3220) */
+        bool sliced = count && ran && !read_rows && (mode & EVAL_AGG_ROWS) &&
+                      (x->type == RAY_LIST || ray_is_vec(x));
+        bool keep = (x->type >= 0 && !sliced) || x->type == -RAY_STR ||
                     (!count && (x->type == -RAY_SYM || ((mode & EVAL_AGG_KEEP_NULL) && ray_atom_is_null_fn(x))));
         int64_t rows = keep ? -1 : eval_agg_rows(mode & EVAL_AGG_BY);
         if (rows >= 0) {
@@ -44435,7 +44459,7 @@ static ray_t* eval_noted_fn(ray_t* x) {
             o->seen = x;
             o->seen_tbl = tbl;
             o->seen_epoch = ep;
-            o->seen_rows = rw_may_read_column(x, tbl, 0);
+            o->seen_rows = eval_text_may_read_column(x, tbl);
         }
         if (o->seen_rows) {
             g_eval_reads_rows = true;
@@ -44538,7 +44562,7 @@ static ray_t* eval_once_fn(ray_t** args, int64_t n) {
  * column? */
 static bool eval_arg_fixed(ray_t* x, ray_t* tbl, int depth) {
     if (depth > 32) return false;
-    if (!(eval_agg_scan_at(x, tbl) & (EVAL_AGG_EVAL | EVAL_AGG_QUOTED))) return !rw_may_read_column(x, tbl, 0);
+    if (!(eval_agg_scan_at(x, tbl) & (EVAL_AGG_EVAL | EVAL_AGG_QUOTED))) return !eval_text_may_read_column(x, tbl);
     ray_t** xs = (ray_t**)ray_data(x);
     for (int64_t i = eval_call(x, tbl) ? 1 : 0; i < x->len; i++)
         if (!eval_arg_fixed(xs[i], tbl, depth + 1)) return false;
@@ -44557,6 +44581,18 @@ static ray_t* eval_agg_call(ray_t* f, eval_once_slot_t* slot, ray_t* x) {
     return c ? c : ray_error("oom", NULL);
 }
 
+/* Can the argument X of the call (eval X) read a column of `tbl`?  Under
+ * by: its columns are bound to the group's rows, so a collection X gives is
+ * the group's already: (eval (take v 1)) is not read by the rows again
+ * (#3220).  A quoted text is read by eval_noted_fn as it runs. */
+static bool eval_arg_reads_rows(ray_t* call, ray_t* tbl) {
+    ray_t* x = ((ray_t**)ray_data(call))[1];   /* not-a-table */
+    if (x && x->type == RAY_LIST && x->len > 0 &&
+        ((x->attrs & ATTR_QUOTED) || walk_head_form(((ray_t**)ray_data(x))[0]) == (const void*)ray_quote_fn))
+        return false;
+    return eval_text_may_read_column(x, tbl);
+}
+
 typedef struct { ray_t* tbl; eval_once_t* once; } eval_agg_ctx_t;
 /* (AGG F MODE x), owned, for the aggregate call `e` of `kind`
  * (eval_agg_kind) over `x`, its argument written already. */
@@ -44566,7 +44602,8 @@ static ray_t* eval_agg_form(ray_t* e, int kind, ray_t* x, eval_agg_ctx_t* c) {
     if (!f || f->type != RAY_UNARY) return ray_error("type", "aggregate: not a builtin");
     ray_t* arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
     int64_t mode = (c->once ? EVAL_AGG_BY : 0) | (c->once && kind == 2 ? EVAL_AGG_KEEP_NULL : 0) |
-                   (kind == 3 && eval_agg_quoted_sym(arg, c->tbl) ? EVAL_AGG_ALWAYS : 0);
+                   (kind == 3 && eval_agg_quoted_sym(arg, c->tbl) ? EVAL_AGG_ALWAYS : 0) |
+                   (kind == 3 && c->once && eval_call(arg, c->tbl) && !eval_arg_reads_rows(arg, c->tbl) ? EVAL_AGG_ROWS : 0);
     ray_t* h = ray_fn_core_vary("aggregate", RAY_FN_SPECIAL_FORM, eval_agg_form_fn);
     ray_t* m = h && !RAY_IS_ERR(h) ? ray_i64(mode) : NULL;
     ray_t* out = m && !RAY_IS_ERR(m) ? ray_list_new(5) : NULL;
