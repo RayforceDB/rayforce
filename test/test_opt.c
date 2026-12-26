@@ -2150,6 +2150,33 @@ FOLD_I32_TEST(test_const_fold_i32_max, ray_max2, 7, 3)
 FOLD_I32_TEST(test_const_fold_i32_min_swap, ray_min2, 3, 7)
 FOLD_I32_TEST(test_const_fold_i32_max_swap, ray_max2, 3, 7)
 
+/* #3259: adjacent nanoseconds must fold to the right constant even when
+ * both timestamps round to the same double. */
+static test_result_t test_const_fold_timestamp_cmp(void) {
+    ray_heap_init();
+    ray_graph_t* g = ray_graph_new(NULL);
+    TEST_ASSERT_NOT_NULL(g);
+    ray_t* a = ray_timestamp(INT64_MAX - 2);
+    ray_t* b = ray_timestamp(INT64_MAX - 1);
+    ray_op_t* lhs = ray_const_atom(g, a);
+    ray_op_t* rhs = ray_const_atom(g, b);
+    ray_release(a);
+    ray_release(b);
+
+    ray_op_t* opt = ray_optimize(g, ray_lt(g, lhs, rhs));
+    TEST_ASSERT_NOT_NULL(opt);
+    TEST_ASSERT_EQ_I(opt->opcode, OP_CONST);
+    ray_op_ext_t* ext = find_ext(g, opt->id);
+    TEST_ASSERT_NOT_NULL(ext);
+    TEST_ASSERT_NOT_NULL(ext->literal);
+    TEST_ASSERT_EQ_I(ext->literal->type, -RAY_BOOL);
+    TEST_ASSERT_TRUE(ext->literal->b8);
+
+    ray_graph_free(g);
+    ray_heap_destroy();
+    PASS();
+}
+
 static test_result_t test_const_fold_i32_ops(void) {
     /* Wrapper: run the i32 ADD fold inline */
     ray_heap_init();
@@ -3576,6 +3603,7 @@ const test_entry_t opt_entries[] = {
     { "opt/const_fold_i64_max", test_const_fold_i64_max, NULL, NULL },
     { "opt/const_fold_i64_min_swap", test_const_fold_i64_min_swap, NULL, NULL },
     { "opt/const_fold_i64_max_swap", test_const_fold_i64_max_swap, NULL, NULL },
+    { "opt/const_fold_timestamp_cmp", test_const_fold_timestamp_cmp, NULL, NULL },
     { "opt/const_fold_i32_ops", test_const_fold_i32_ops, NULL, NULL },
     { "opt/const_fold_i32_add", test_const_fold_i32_add, NULL, NULL },
     { "opt/const_fold_i32_div", test_const_fold_i32_div, NULL, NULL },
