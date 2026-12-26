@@ -2739,11 +2739,11 @@ rows (see [Queries over no rows](#queries-over-no-rows)):
 (select {s: (sum v) by: g from: e})                     ; no row
 ```
 
-In a keyless select, `(avg (first d))` and `(med (first d))` give the
-numeric value of the first non-null `d` kept by `where:` when `d` is a DATE,
-TIME or TIMESTAMP column. The same numeric conversion applies to
-`(avg (last d))`, `(avg (max d))` and `avg` of the first value of a computed
-temporal column, such as `(avg (first (+ d 1)))`. The result is F64 in days
+In a keyless select, `avg` and `med` of a single `first`, `last`, `min` or
+`max` result give its numeric value when the inner reduction reads a DATE,
+TIME or TIMESTAMP column. The column can be computed, as in
+`(med (last (+ d 1)))`. The inner reduction skips nulls among the rows
+kept by `where:`. Its result converts once to F64 in days
 since 2000.01.01, milliseconds since midnight or nanoseconds since 2000.01.01,
 respectively.
 If no value remains, the aggregate is `0Nf`. As with other aggregates, a
@@ -2755,6 +2755,8 @@ sibling that produces rows repeats the result beside those rows.
 (select {r: (med (first d)) n: 7 from: t})   ; r [8766.0], n [7]
 (select {r: (avg (last d)) n: 7 from: t})    ; r [8767.0], n [7]
 (select {r: (avg (first (+ d 1))) from: t})  ; r [8767.0]
+(select {r: (avg (min d)) n: 7 from: t})     ; r [8766.0], n [7]
+(select {r: (med (last (+ d 1))) n: 7 from: t}) ; r [8768.0], n [7]
 ```
 
 In `(avg (first (if true (conv i) (h i))))`, the scalar condition selects
@@ -2788,18 +2790,30 @@ function argument or binds it with `let`. For example, when all three
 rows satisfy a test, its selected helper runs three times. The rejected
 helper never runs.
 
-Previously, a standalone average could run the selected arm per row and
-average those rows. This also affected numeric arms. For example, if
+For a row-dependent helper, a standalone aggregate used to average or
+take the median of the temporal cells and skip the inner reduction.
+It now gives the same answer as projecting those cells into a column first.
+For example, if `(if (> i 2) (inc1 d) d)` produces dates with day offsets
+`[2 4 2 4]`, wrapping it in `avg` of `min` gives `2.0`, and `med` of `last`
+gives `4.0`. Both previously gave `3.0`. This change applies only to
+temporal cells. A literal sibling can still make the helper run once on
+the column instead of once per selected row.
+
+A standalone `avg` or `med` could previously run a scalar guard and the
+selected helper per row, then reduce all those values. The helper's result
+type is known only after it runs, so computing the column once also affects
+numeric results. For example, if
 `i` is `[1 2 3]` and `conv` adds one, the result is now `2.0` instead of
 `3.0` for the literal `true` example above, even if the skipped helper
 contains a row test. Use `(avg (conv i))` to average the full computed
-column.
+column. Likewise, use `(med (conv i))` for its median. With the same inputs,
+`(med (last (if true (conv i) (h i))))` gives `4.0`.
 
 Previously, another output could make `avg` return the temporal value
 or make `med` raise a type error. The conversion now rounds once to F64.
 For a large TIMESTAMP, this can change the low bits of an average that
 previously summed repeated copies of the value, even without a sibling.
-Use the inner `first`, `last` or `max` directly to keep the temporal type
+Use the inner `first`, `last`, `min` or `max` directly to keep the temporal type
 and exact nanoseconds. Remove any workaround for the former `med` error.
 Calls on temporal atoms outside a query are unchanged.
 

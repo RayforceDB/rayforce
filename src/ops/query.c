@@ -35800,7 +35800,7 @@ static bool expr_deep_ok(ray_t* e, ray_t* tbl) {
  * no rows `(first (count d))` is the null the compiled route gives.  Over
  * rows text stays one value, as first takes its first character: `(first
  * (format "%" c))` is "[".  NULL leaves the argument to the per-row pass. */
-static ray_t* scalar_edge_src_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool spread, bool computed_first) {
+static ray_t* scalar_edge_src_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool spread, bool computed_reduction) {
     bool elementwise = scalar_edge_src_vectorizes(e, tbl, 0);
     if (!elementwise && !(scalar_edge_src_builtin(e, tbl, QUERY_MAX_NEST - 32) && query_expr_effect_free(e)) &&
         !(scalar_edge_src_builtin(e, tbl, 0) && expr_deep_ok(e, tbl)))
@@ -35832,9 +35832,9 @@ static ray_t* scalar_edge_src_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool sp
      * as 1 does in (sum 1): (sum (h v)) with h giving (count v) is the count
      * times the rows (#1571, #1576).  Otherwise the aggregate folds the one
      * value the source gave. */
-    /* avg(first expression) needs the one temporal cell, even when its
+    /* The outer avg or med needs the one temporal cell, even when its
      * type only became known by running the expression. */
-    if (computed_first && dag_type_is_temporal(-src->type)) return src;
+    if (computed_reduction && dag_type_is_temporal(-src->type)) return src;
     if (spread && ray_is_atom(src) && (src->type != -RAY_STR || nrows == 0)) src = scalar_agg_rows(src, nrows);
     return src;
 }
@@ -36068,25 +36068,24 @@ static int expr_refs_any_column(ray_t* expr, ray_t* tbl);
 
 /* Keep the inner reduction on its normal route for selection and null
  * skipping. Repeating its cell over the rows costs a vector and can round
- * a large timestamp twice (#3196, #3203). A computed first has to wait
- * for its type from the plan or the evaluator. */
-static ray_t* keyless_temporal_reduction(ray_graph_t* g, ray_t* prior, ray_t* e, bool* computed) {
+ * a large timestamp twice (#3196, #3203, #3261). For a computed
+ * column, record the inner opcode until the plan or evaluator knows its type. */
+static ray_t* keyless_temporal_reduction(ray_graph_t* g, ray_t* prior, ray_t* e, uint16_t* computed) {
     if (!e || e->type != RAY_LIST || e->len != 2) return NULL;
     ray_t* arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
     if (!arg || arg->type != RAY_LIST) return NULL;
     uint16_t op = keyless_unary_agg(g, prior, e);
     if (op != OP_AVG && op != OP_MEDIAN) return NULL;
     uint16_t inner = keyless_unary_agg(g, prior, arg);
-    if (inner != OP_FIRST && !(op == OP_AVG && (inner == OP_LAST || inner == OP_MAX))) return NULL;
+    if (inner != OP_FIRST && inner != OP_LAST && inner != OP_MIN && inner != OP_MAX) return NULL;
     ray_t* col = ((ray_t**)ray_data(arg))[1];   /* not-a-table */
-    if (op == OP_AVG && inner == OP_FIRST && col && col->type == RAY_LIST &&
-        !(col->attrs & ATTR_QUOTED) &&
+    if (col && col->type == RAY_LIST && !(col->attrs & ATTR_QUOTED) &&
         (expr_refs_row_column(col, g->table) || expr_helper_arg_reads_column(col, g->table, 0) ||
          /* A helper can consume a column without preserving its length.
           * Look through its arguments, including nested inline calls,
           * without relaxing the row alignment checks (#3203). */
          (query_expr_has_helper(col) && expr_refs_any_column(col, g->table)))) {
-        *computed = true;
+        *computed = inner;
         return NULL;
     }
     if (!col || col->type != -RAY_SYM || (col->attrs & ATTR_QUOTED) ||
@@ -36224,7 +36223,7 @@ done:
 }
 
 /* Only consider the extra whole-column route for an effectful computed
- * first. Ordinary vectorized expressions keep their existing route. */
+ * reduction. Ordinary vectorized expressions keep their existing route. */
 static bool first_effect(ray_t* inner) {
     if (!inner || inner->type != RAY_LIST || inner->len != 2) return false;
     ray_t* arg = ((ray_t**)ray_data(inner))[1];   /* not-a-table */
@@ -36442,7 +36441,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             goto emit;
         }
 
-        bool computed = false;
+        uint16_t computed = 0;
         ray_t* inner_arg = keyless_temporal_reduction(g, NULL, val_expr, &computed);
         if (inner_arg) {
             agg_value = eval_temporal_reduction(inner_arg, tbl);
@@ -36609,8 +36608,8 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
              * that the route of an if with an effect declines (its test
              * not one it reads): the column-free route, the effect once */
             if (!src && if_rows) { if_rows = false; goto if_column_free; }
-            /* first can hide a conditional or a helper call. Evaluate
-             * the inner reduction once, as beside a literal. Only its result
+            /* Evaluate a reduction over a conditional or helper once,
+             * as beside a literal. Only its result
              * tells us the type: a helper can cast, and an untaken arm
              * must not choose the route (#3203). */
             arg_ifs_t saved = { .tbl = tbl };
@@ -36632,6 +36631,15 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             if (!src) src = rw_if_mix_err(agg_src_expr, saved.tbl);
             if (!src) {
                 src = eval_expr_per_row_impl(agg_src_expr, saved.tbl, nrows);
+                /* A row-dependent helper left one temporal cell per row.
+                 * Finish the inner reduction before the single cast below. */
+                if (computed && src && !RAY_IS_ERR(src) && dag_type_is_temporal(src->type)) {
+                    ray_t* cells = src;
+                    src = computed == OP_MIN ? rw_force(ray_min_fn(cells))
+                        : computed == OP_MAX ? rw_force(ray_max_fn(cells))
+                        : edge_skip(cells, computed == OP_LAST);
+                    ray_release(cells);
+                }
                 if (edge && nrows == 0 && src && !RAY_IS_ERR(src))
                     src = scalar_edge_empty_src(agg_src_expr, tbl, src);
             }
@@ -36645,8 +36653,8 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
 
         if (computed && dag_type_is_temporal(-src->type))
             agg_value = nrows ? temporal_reduction_f64(src) : ray_typed_null(-RAY_F64);
-        /* The computed first scalar represents a column. avg(atom) alone would accept any type. */
-        else if (computed && src->type < 0) agg_value = agg_input_error(OP_AVG, -src->type);
+        /* The computed scalar represents a column. avg(atom) alone would accept any type. */
+        else if (computed && uf == ray_avg_fn && src->type < 0) agg_value = agg_input_error(OP_AVG, -src->type);
         else agg_value = opaque_sum ? select_nested_reduce(OP_SUM, src, nrows)
                   : edge && !column_free ? scalar_edge_skip_nulls(src, uf == ray_last_fn) : NULL;
         /* An unsupported scalar is not a vector reduction: sum(atom) would silently return it. */
@@ -52591,9 +52599,9 @@ static bool select_nested_output(ray_t* src, ray_t* tbl, unsigned plan, int64_t 
 }
 
 static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrows,
-                                  unsigned plan, int64_t kid) {
+                                  unsigned plan, int64_t kid, bool computed) {
     if (fv_late_enlist(e, tbl)) return ray_i64(nrows);
-    if (!select_opaque_sum(e, tbl) &&
+    if (!computed && !select_opaque_sum(e, tbl) &&
         (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl))))
         return eval_whole_edge_skip_v(e, tbl, eval_agg_out_plain(e, tbl));
     ray_t** es = (ray_t**)ray_data(e);
@@ -52602,7 +52610,10 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
     ray_t* x = eval_whole_edge_skip(es[1], tbl);
     ray_t* r = x;
     if (x && !RAY_IS_ERR(x)) {
-        r = select_nested_reduce(agg_kernel_of_fn(fn), x, nrows);
+        /* Inspect the computed inner value before med can reject a temporal
+         * atom or avg can pass it through. Other types keep the direct call. */
+        if (computed) r = dag_type_is_temporal(-x->type) ? temporal_reduction_f64(x) : NULL;
+        else r = select_nested_reduce(agg_kernel_of_fn(fn), x, nrows);
         if (!r) {
             /* A direct builtin call on a vector cell can defer its reduction. */
             r = ray_sig_note(ray_fn_name(fn), ((ray_unary_fn)(uintptr_t)fn->i64)(x));
@@ -76301,7 +76312,7 @@ by_dict_done:
                 }
                 /* Keep the one-row GROUP and its sort validation. Its own
                  * op array leaves the outer collector free for cast flags. */
-                bool computed = false;
+                uint16_t computed = 0;
                 ray_t* inner_arg = (op == OP_AVG || op == OP_MEDIAN)
                     ? keyless_temporal_reduction(g, NULL, val_expr, &computed) : NULL;
                 agg_ops[s_n_aggs] = inner_arg != NULL;
@@ -76318,10 +76329,10 @@ by_dict_done:
                     break;
                 }
                 ray_op_t* input = s_agg_ins[s_n_aggs];
-                if (computed && input->opcode == OP_FIRST && dag_type_is_temporal(input->out_type)) {
+                if (computed && input->opcode == computed && dag_type_is_temporal(input->out_type)) {
                     reduction_f64 = agg_ops;
                     agg_ops[s_n_aggs] = 1;
-                    s_agg_ops[s_n_aggs] = op = OP_FIRST;
+                    s_agg_ops[s_n_aggs] = op = computed;
                     s_agg_ins[s_n_aggs] = &g->nodes[input->in_id[0]];
                 }
                 agg_in_ids[s_n_aggs] = s_agg_ins[s_n_aggs]->id;
@@ -76559,15 +76570,15 @@ by_dict_done:
                     use_eval_fallback = 1;
                     break;
                 }
-                bool computed = false;
+                uint16_t computed = 0;
                 ray_t* inner_arg = has_agg && !is_text_proj
                     ? keyless_temporal_reduction(g, NULL, dict_elems[i + 1], &computed) : NULL;
                 ray_op_t* cop = is_text_proj ? ray_scan_sym(g, kid)   /* evaluated per symbol above */
                                              : compile_expr_dag(g, inner_arg ? inner_arg : dict_elems[i + 1]);
                 if (inner_arg && cop) cop = ray_cast(g, cop, RAY_F64);
-                if (computed && cop && cop->opcode == OP_AVG) {
+                if (computed && cop && (cop->opcode == OP_AVG || cop->opcode == OP_MEDIAN)) {
                     ray_op_t* input = &g->nodes[cop->in_id[0]];
-                    if (input->opcode == OP_FIRST && dag_type_is_temporal(input->out_type))
+                    if (input->opcode == computed && dag_type_is_temporal(input->out_type))
                         cop = ray_cast(g, input, RAY_F64);
                 }
                 /* A sort key that names an output, not a source column, is
@@ -77283,22 +77294,25 @@ by_dict_done:
                                  * column `(til m)` saw `[6]`, not 6 (#698). */
                                 int at_row0 = one_value && !whole_verb &&
                                               (dict_alias || !ray_is_atom(expr)) && !expr_agg;
-                                bool computed = false;
-                                ray_t* inner_arg = one_value && expr_agg && !whole_verb
+                                uint16_t computed = 0;
+                                /* A helper that also reduces a column (e.g. checks its count)
+                                 * enters the same whole-column evaluator with one_value unset. */
+                                bool nested = (one_value && !whole_verb && expr_agg) || helper_agg || late_whole;
+                                ray_t* inner_arg = nested
                                     ? keyless_temporal_reduction(g, result, expr, &computed) : NULL;
-                                ray_t* empty_first = computed && !nrows ? ((ray_t**)ray_data(expr))[1] : NULL;   /* not-a-table */
+                                ray_t* empty_inner = computed && !nrows ? ((ray_t**)ray_data(expr))[1] : NULL;   /* not-a-table */
                                 col = empty_choice
                                     ? if_kept_empty_output(expr, eval_tbl, kid, empty_helper)
                                     : kept_if ? eval_expr_whole_column_impl(expr, eval_tbl)
                                     : helper_if ? eval_helper_if(expr, eval_tbl, NULL, &empty_one, empty_lone)
                                     : inner_arg ? eval_temporal_reduction(inner_arg, eval_tbl)
                                     /* Skip effects over no rows, but keep pure expression errors. */
-                                    : empty_first && first_effect(empty_first) && first_whole_effect(empty_first, eval_tbl)
-                                    ? first_empty_effect(empty_first, eval_tbl)
+                                    : empty_inner && first_effect(empty_inner) && first_whole_effect(empty_inner, eval_tbl)
+                                    ? first_empty_effect(empty_inner, eval_tbl)
                                     : at_row0 ? eval_expr_per_row_impl(expr, eval_tbl, 1)
-                                    : (one_value && !whole_verb && expr_agg) || helper_agg || late_whole
+                                    : nested
                                     ? (RAY_UNLIKELY(one_value && expr_agg) && (col = agg_call_if_one_whole(expr, eval_tbl, nrows))
-                                       ? col : select_nested_whole(dict_elems[i + 1], expr, eval_tbl, nrows, plan, kid))   /* #1674, #1673, #2512 */
+                                       ? col : select_nested_whole(dict_elems[i + 1], expr, eval_tbl, nrows, plan, kid, computed))   /* #1674, #1673, #2512 */
                                     : (whole_verb || one_value || (prior_whole && nrows > 0))
                                     ? (eval_agg_out_plain(expr, eval_tbl) ? eval_expr_whole_column_impl(expr, eval_tbl)
                                                                           : eval_agg_whole_column(expr, eval_tbl))
@@ -77309,12 +77323,6 @@ by_dict_done:
                                     : RAY_UNLIKELY(expr->type == RAY_LIST) && (col = select_if_one_whole(expr, eval_tbl, nrows, false))
                                     ? col
                                     : eval_expr_per_row_impl(expr, eval_tbl, nrows);
-                                /* The scalar avg builtin passes a temporal atom through. */
-                                if (computed && col && !RAY_IS_ERR(col) && dag_type_is_temporal(-col->type)) {
-                                    ray_t* v = temporal_reduction_f64(col);
-                                    ray_release(col);
-                                    col = v;
-                                }
                                 /* a dict, a table or an atom is no column: in
                                  * every row, as such a literal is and as before */
                                 if (RAY_UNLIKELY(coll_whole) && col && !RAY_IS_ERR(col) && !ray_is_vec(col) &&
