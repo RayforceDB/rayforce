@@ -442,7 +442,12 @@ table or a dict counts it. A name holding a list (a `LIST`, such as
   arms such as `(+ 0 L)`. Direct calls on a vector, `(first (h x))`,
   grouped `select` and ungrouped `update` still raise `type` in this example.
   To reduce the list cells, project them first. Grouped `update` can also
-  raise `length` when a helper compares a group column with the full `V`;
+  raise `length` when a helper compares a group column with the full `V`.
+  A name holding a dict is read the same way in this position: with
+  `(set h (fn [v] (if (> v V) D 0)))`, `r: (h x)` gives each row that takes
+  the `D` arm the whole dict, whatever its length, as the inline `if`
+  does. It used to raise `type`; to keep that check, test the output for
+  `DICT` cells, or pass a typed vector for elementwise choices;
 - an aggregate sees the whole list, so `(count L)` is the list's length in
   every group;
 - `where: L` is the `type` error any value that is no mask gives, and
