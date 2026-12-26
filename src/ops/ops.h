@@ -1186,6 +1186,10 @@ extern _Thread_local uint32_t ray_graph_nodes_peak_for_test;
  * set them to 0 (#2729). */
 extern _Thread_local uint64_t ray_row_globals_visits_for_test;
 extern _Thread_local uint64_t ray_row_globals_arm_types_for_test;
+/* Test seam: the calls of split_output_one_value, whether a keyless
+ * select's output is one value over its aggregates' row, since the test
+ * last set it to 0 (#3153). */
+extern _Thread_local uint64_t ray_split_one_value_visits_for_test;
 /* Helper bodies inspected by rw_may_read_column (#3175). */
 extern _Thread_local uint64_t ray_rw_helper_visits_for_test;
 /* Test seam: the visits of the purity walk while a grouped update judges
@@ -1534,6 +1538,18 @@ ray_t* ray_query_helper_table(void);
  * writes, in a scope still open, and `sym` a name of that do's `let`s it
  * may read (hoist_note_fns). */
 bool   ray_query_let_hoisted(ray_t* body, int64_t sym);
+/* Borrowed source literal, with a scope to pop after capture, or NULL/error. */
+ray_t* ray_query_do_literal(ray_t** args, int64_t n);
+/* One literal's aggregate-local reads. Initialized lazily on the first
+ * candidate; the caller frees storage, if any, after the frame walk. */
+typedef struct {
+    ray_t* storage;
+    uint64_t first;
+    uint32_t words;
+    bool deep, failed;
+} ray_query_capture_t;
+bool   ray_query_captures_agg_local(ray_query_capture_t* reads, ray_t** body, int64_t nbody, int64_t sym);
+
 /* The two behind ray_active_query_table and ray_query_helper_table, for a
  * test paid per call of a lambda a builtin calls (call_lambda, #1762). */
 extern _Thread_local ray_t* g_active_query_table;

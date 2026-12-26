@@ -1,0 +1,64 @@
+;; Independent errors retain their order beside a genuine local read.
+(set t (table [v] (list [1 2 3 4])))
+((fn [zz] (value (select {a: (sum v) c: v x: (count zz) r: (sum (+ missing 0)) s: (count 5) from: t}))) [1 2 3]) !- name
+((fn [a] (value (select {a: (sum v) c: v x: (count a) r: (sum (+ missing 0)) s: (count 5) from: t}))) [1 2 3]) !- name
+((fn [zz] (value (select {a: (sum v) c: v x: (count zz) r: (sum missing) s: (count 5) from: t}))) [1 2 3]) !- name
+((fn [a] (value (select {a: (sum v) c: v x: (count a) r: (sum missing) s: (count 5) from: t}))) [1 2 3]) !- name
+((fn [zz] (value (select {a: (sum v) c: v x: (count zz) r: (first (list [1 2])) from: t}))) [1 2 3]) !- domain
+((fn [a] (value (select {a: (sum v) c: v x: (count a) r: (first (list [1 2])) from: t}))) [1 2 3]) !- domain
+((fn [zz] (value (select {a: (sum v) c: v x: (count zz) r: (first (list [1 2])) s: (count 5) from: t}))) [1 2 3]) !- length
+((fn [a] (value (select {a: (sum v) c: v x: (count a) r: (first (list [1 2])) s: (count 5) from: t}))) [1 2 3]) !- length
+((fn [zz] (value (select {a: (sum v) c: v x: (count zz) r: (first (list [1 2])) s: (sum (+ missing2 0)) u: (count 5) from: t}))) [1 2 3]) !- length
+((fn [a] (value (select {a: (sum v) c: v x: (count a) r: (first (list [1 2])) s: (sum (+ missing2 0)) u: (count 5) from: t}))) [1 2 3]) !- length
+((fn [zz] (value (select {a: (sum v) c: v x: (first zz) r: (sum (+ missing 0)) s: (count 5) from: t}))) [1 2 3]) !- name
+((fn [a] (value (select {a: (sum v) c: v x: (first a) r: (sum (+ missing 0)) s: (count 5) from: t}))) [1 2 3]) !- name
+((fn [zz] (value (select {a: (sum v) c: v x: (first zz) r: (sum missing) s: (count 5) from: t}))) [1 2 3]) !- name
+((fn [a] (value (select {a: (sum v) c: v x: (first a) r: (sum missing) s: (count 5) from: t}))) [1 2 3]) !- name
+((fn [zz] (value (select {a: (sum v) c: v x: (first zz) r: (first (list [1 2])) from: t}))) [1 2 3]) !- domain
+((fn [a] (value (select {a: (sum v) c: v x: (first a) r: (first (list [1 2])) from: t}))) [1 2 3]) !- domain
+((fn [zz] (value (select {a: (sum v) c: v x: (first zz) r: (first (list [1 2])) s: (count 5) from: t}))) [1 2 3]) !- length
+((fn [a] (value (select {a: (sum v) c: v x: (first a) r: (first (list [1 2])) s: (count 5) from: t}))) [1 2 3]) !- length
+((fn [zz] (value (select {a: (sum v) c: v x: (first zz) r: (first (list [1 2])) s: (sum (+ missing2 0)) u: (count 5) from: t}))) [1 2 3]) !- length
+((fn [a] (value (select {a: (sum v) c: v x: (first a) r: (first (list [1 2])) s: (sum (+ missing2 0)) u: (count 5) from: t}))) [1 2 3]) !- length
+((fn [zz] (value (select {a: (sum v) c: v x: (at zz 0) r: (sum (+ missing 0)) s: (count 5) from: t}))) [1 2 3]) !- name
+((fn [a] (value (select {a: (sum v) c: v x: (at a 0) r: (sum (+ missing 0)) s: (count 5) from: t}))) [1 2 3]) !- name
+((fn [zz] (value (select {a: (sum v) c: v x: (at zz 0) r: (sum missing) s: (count 5) from: t}))) [1 2 3]) !- schema
+((fn [a] (value (select {a: (sum v) c: v x: (at a 0) r: (sum missing) s: (count 5) from: t}))) [1 2 3]) !- schema
+((fn [zz] (value (select {a: (sum v) c: v x: (at zz 0) r: (first (list [1 2])) from: t}))) [1 2 3]) !- length
+((fn [a] (value (select {a: (sum v) c: v x: (at a 0) r: (first (list [1 2])) from: t}))) [1 2 3]) !- length
+((fn [zz] (value (select {a: (sum v) c: v x: (at zz 0) r: (first (list [1 2])) s: (count 5) from: t}))) [1 2 3]) !- length
+((fn [a] (value (select {a: (sum v) c: v x: (at a 0) r: (first (list [1 2])) s: (count 5) from: t}))) [1 2 3]) !- length
+((fn [zz] (value (select {a: (sum v) c: v x: (at zz 0) r: (first (list [1 2])) s: (sum (+ missing2 0)) u: (count 5) from: t}))) [1 2 3]) !- length
+((fn [a] (value (select {a: (sum v) c: v x: (at a 0) r: (first (list [1 2])) s: (sum (+ missing2 0)) u: (count 5) from: t}))) [1 2 3]) !- length
+((fn [zz] (value (select {a: (sum v) c: v x: (if false (reverse zz) v) r: (sum (+ missing 0)) s: (count 5) from: t}))) [1 2 3]) !- name
+((fn [a] (value (select {a: (sum v) c: v x: (if false (reverse a) v) r: (sum (+ missing 0)) s: (count 5) from: t}))) [1 2 3]) !- name
+((fn [zz] (value (select {a: (sum v) c: v x: (if false (reverse zz) v) r: (sum missing) s: (count 5) from: t}))) [1 2 3]) !- schema
+((fn [a] (value (select {a: (sum v) c: v x: (if false (reverse a) v) r: (sum missing) s: (count 5) from: t}))) [1 2 3]) !- schema
+((fn [zz] (value (select {a: (sum v) c: v x: (if false (reverse zz) v) r: (first (list [1 2])) from: t}))) [1 2 3]) !- length
+((fn [a] (value (select {a: (sum v) c: v x: (if false (reverse a) v) r: (first (list [1 2])) from: t}))) [1 2 3]) !- length
+((fn [zz] (value (select {a: (sum v) c: v x: (if false (reverse zz) v) r: (first (list [1 2])) s: (count 5) from: t}))) [1 2 3]) !- length
+((fn [a] (value (select {a: (sum v) c: v x: (if false (reverse a) v) r: (first (list [1 2])) s: (count 5) from: t}))) [1 2 3]) !- length
+((fn [zz] (value (select {a: (sum v) c: v x: (if false (reverse zz) v) r: (first (list [1 2])) s: (sum (+ missing2 0)) u: (count 5) from: t}))) [1 2 3]) !- length
+((fn [a] (value (select {a: (sum v) c: v x: (if false (reverse a) v) r: (first (list [1 2])) s: (sum (+ missing2 0)) u: (count 5) from: t}))) [1 2 3]) !- length
+(set gl (list [1 2]))
+((fn [zz] (value (select {a: (sum v) c: v x: (count zz) r: (first gl) from: t}))) [1 2 3]) !- domain
+((fn [a] (value (select {a: (sum v) c: v x: (count a) r: (first gl) from: t}))) [1 2 3]) !- domain
+((fn [zz] (value (select {a: (sum v) c: v x: (count zz) r: (first gl) s: (count 5) from: t}))) [1 2 3]) !- length
+((fn [a] (value (select {a: (sum v) c: v x: (count a) r: (first gl) s: (count 5) from: t}))) [1 2 3]) !- length
+;; Lexical list controls.
+((fn [zz l] (value (select {a: (sum v) c: v x: (count zz) r: (last l) from: t}))) [1 2 3] (list [1 2])) !- domain
+((fn [a l] (value (select {a: (sum v) c: v x: (count a) r: (last l) from: t}))) [1 2 3] (list [1 2])) !- domain
+((fn [zz l] (value (select {a: (sum v) c: v x: (count zz) r: (last l) s: (count 5) from: t}))) [1 2 3] (list [1 2])) !- length
+((fn [a l] (value (select {a: (sum v) c: v x: (count a) r: (last l) s: (count 5) from: t}))) [1 2 3] (list [1 2])) !- length
+((fn [zz l] (value (select {a: (sum v) c: v x: (count zz) r: (first l) from: t}))) [1 2 3] (list [1 2])) !- domain
+((fn [a l] (value (select {a: (sum v) c: v x: (count a) r: (first l) from: t}))) [1 2 3] (list [1 2])) !- domain
+((fn [zz l] (value (select {a: (sum v) c: v x: (count zz) r: (first l) s: (count 5) from: t}))) [1 2 3] (list [1 2])) !- length
+((fn [a l] (value (select {a: (sum v) c: v x: (count a) r: (first l) s: (count 5) from: t}))) [1 2 3] (list [1 2])) !- length
+(set gl 0)
+((fn [zz b] (value (select {a: (sum v) c: v x: (count zz) r: (first (list b)) from: t}))) [1 2 3] [1 2]) !- domain
+((fn [a b] (value (select {a: (sum v) c: v x: (count a) r: (first (list b)) from: t}))) [1 2 3] [1 2]) !- domain
+((fn [zz b] (value (select {a: (sum v) c: v x: (count zz) r: (first (list (+ b 0))) from: t}))) [1 2 3] [1 2]) !- domain
+((fn [a b] (value (select {a: (sum v) c: v x: (count a) r: (first (list (+ b 0))) from: t}))) [1 2 3] [1 2]) !- domain
+((fn [zz b] (value (select {a: (sum v) c: v x: (count zz) r: (first (list (take b 2))) from: t}))) [1 2 3] [1 2]) !- domain
+((fn [a b] (value (select {a: (sum v) c: v x: (count a) r: (first (list (take b 2))) from: t}))) [1 2 3] [1 2]) !- domain
+(set t 0)

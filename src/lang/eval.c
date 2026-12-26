@@ -6867,7 +6867,11 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
     }
     ray_t* caprows = NULL;
     uint32_t capq = 0;
-    ray_t* closure = ray_env_capture_locals_rows(&caprows, &capq);
+    ray_t* source = RAY_UNLIKELY(g_active_query_table != NULL) ? ray_query_do_literal(args, n) : NULL;
+    if (source && RAY_IS_ERR(source)) return source;
+    if (source) args = (ray_t**)ray_data(source) + 1;
+    ray_t* closure = ray_env_capture_locals_rows(&caprows, &capq, args + 1, n - 1);
+    if (source) ray_env_pop_scope();
     if (closure && RAY_IS_ERR(closure)) return closure;
     /* A lambda made inside a query is query text: it keeps the query's
      * literal rule by running on the tree walker, so it is never compiled.

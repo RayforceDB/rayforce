@@ -1,0 +1,127 @@
+;; A projected alias is already resolved. Reading it before the formal is safe,
+;; but an eager computation must not disappear, even in a discarded argument.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [12 13 14 15] [1 1 1 1] [14 14 14 14])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [a] (+ a 1)) (+ x 1))) (+ a 1)) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [13] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a x)) (+ x "bad"))) (+ v 1)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) !- type
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] ((fn [y] (+ y a)) (+ x 1))) a) from: t}))) [1000 2000]) -- (list [10] [10] [21])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) p: (+ (sum 1) 0) from: t}))) 1000) -- (list [10] [21] [1])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ y a)) (+ x 1))) a) p: (+ (sum 1) 0) from: t}))) 1000) -- (list [10] [21] [1])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) p: (+ (sum 1) 0) from: t}))) [1000 2000]) -- (list [10] [21] [1])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) p: (+ (sum 1) 0) c: v from: t}))) [1000 2000]) -- (list [10 10 10 10] [21 21 21 21] [4 4 4 4] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ y a)) (+ x 1))) a) p: (+ (sum 1) 0) c: v from: t}))) [1000 2000]) -- (list [10 10 10 10] [21 21 21 21] [4 4 4 4] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a 1)) (+ x 1))) a) s: (count a) p: (+ (sum 1) 0) from: t}))) 1000) -- (list [10] [11] [1] [1])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (as 'F64 (+ a 1))) (+ x 1))) a) s: (count a) p: (+ (sum 1) 0) c: v from: t}))) 1000) -- (list [10 10 10 10] [11.0 11.0 11.0 11.0] [1 1 1 1] [4 4 4 4] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) v) s: (count a) p: (+ (sum 1) 0) from: t}))) 1000) -- (list [10 10 10 10] [12 13 14 15] [1 1 1 1] [4 4 4 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ y a)) (+ x 1))) v) s: (count a) p: (+ (sum 1) 0) from: t}))) 1000) -- (list [10 10 10 10] [12 13 14 15] [1 1 1 1] [4 4 4 4])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] ((fn [y] (+ a 1)) (+ x 1))) a) s: (count a) p: (+ (sum 1) 0) c: v from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [11 11 11 11] [1 1 1 1] [4 4 4 4] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x "bad"))) v) s: (count a) p: (+ (sum 1) 0) from: t}))) 1000) !- type
+(set bulkCall0 (parse "((fn [a] (at (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) v) s: (count a) p: (+ (sum 1) 0) from: t}) 'r)) 1000)"))
+(set bulkCall1 (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] ((fn [y] (+ a 1)) (+ x 1))) a) s: (count a) p: (+ (sum 1) 0) c: v from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval bulkCall0)) -- 2080
+(set bulkCost0 (at (.mem.ts (eval bulkCall0)) 'alloc-count))
+(last (eval bulkCall1)) -- 2017
+(set bulkCost1 (at (.mem.ts (eval bulkCall1)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval bulkCall0)) -- 2098176
+(< (at (.mem.ts (eval bulkCall0)) 'alloc-count) (+ bulkCost0 100)) -- true
+(last (eval bulkCall1)) -- 2096129
+(< (at (.mem.ts (eval bulkCall1)) 'alloc-count) (+ bulkCost1 100)) -- true
+(set t 0)
+(set discardedCall (parse "((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a 1)) (+ x 1))) (+ a 1)) s: (count a) p: (+ (sum 1) a) c: v from: t}))) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (at (eval discardedCall) 1)) -- 2017
+(set discardedCost (at (.mem.ts (eval discardedCall)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (at (eval discardedCall) 1)) -- 2096129
+(< (at (.mem.ts (eval discardedCall)) 'alloc-count) (+ discardedCost 100)) -- true
+(set t 0)
+;; Forward through z before shadowing a. The call argument still reads the output.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: ((fn [z] ((fn [x] ((fn [a] (+ x a)) (+ x 1))) z)) a) s: (count a) p: (+ (sum 1) a) c: v from: t}))) 1000) -- (list [10 10 10 10] [21 21 21 21] [1 1 1 1] [14 14 14 14] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) q: (+ a 0) r: ((fn [z] ((fn [x] ((fn [a] (+ x a)) (+ x 1))) z)) (+ a 1)) s: (count a) p: (+ (sum 1) 0) c: v from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [23 23 23 23] [1 1 1 1] [4 4 4 4] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w 1)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) c: v from: t}))) 1000) -- (list [10 10 10 10] [22 22 22 22] [1 1 1 1] [14 14 14 14] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w 1)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) p: (+ (sum 1) a) c: v from: t}))) 1000) -- (list [10 10 10 10] [22 22 22 22] [14 14 14 14] [1 2 3 4])
+((fn [zz] (value (select {a: (sum v) r: ((fn [w] (+ w 1)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count zz) p: (+ (sum 1) a) c: v from: t}))) 1000) -- (list [10 10 10 10] [22 22 22 22] [1 1 1 1] [14 14 14 14] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [a] (as 'F64 (+ x a))) (+ x 1))) a) s: (count a) p: (+ (sum 1) a) c: v from: t}))) 1000) -- (list [10 10 10 10] [21.0 21.0 21.0 21.0] [1 1 1 1] [14 14 14 14] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w 1)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1))) s: (count a) p: (+ (sum 1) a) c: v from: t}))) 1000) -- (list [10 10 10 10] [13 14 15 16] [1 1 1 1] [14 14 14 14] [1 2 3 4])
+;; The sibling reduction takes one scalar input with or without a wrapper.
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (> 2 1) (+ (sum 1) a) 0) from: t}))) 1000) -- (list [10] [21] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (> 9007199254740993 9007199254740992) (+ (sum 1) a) 0) from: t}))) 1000) -- (list [10] [21] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (> 2 1) (+ (sum 1) a) 0) from: t where: (> v 2)}))) 1000) -- (list [7] [15] [1] [8])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (do (let j 1) (+ (sum 1) a)) from: t}))) 1000) -- (list [10] [21] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (do (let j 1) (+ (sum 1) a)) from: t where: (> v 2)}))) 1000) -- (list [7] [15] [1] [8])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [21] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (+ (sum 1) a) from: t where: (> v 2)}))) 1000) -- (list [7] [15] [1] [8])
+;; Only the selected reduction drives the split. Keep the do initializer eager
+;; and do not recognize a lexically shadowed builtin as an aggregate.
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (> 1 2) (sum a) (+ (sum 1) a)) from: t}))) 1000) -- (list [10] [21] [1] [11])
+(set siblingHits 0)
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (do (let j (do (set siblingHits (+ siblingHits 1)) 1)) (+ (sum j) a)) from: t}))) 1000) -- (list [10] [21] [1] [11])
+siblingHits -- 1
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (do (let sum (fn [x] 3)) (+ (sum 1) a)) from: t}))) 1000) -- (list [10] [21] [1] [13])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (do (let a 5) (+ (sum 1) a)) from: t}))) 1000) -- (list [10] [21] [1] [6])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) p: (if (> 2 1) (+ (sum 1) a) 0) from: t}))) 1000) -- (list [10] [21] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) p: (if (> 2 1) (+ (sum 1) a) 0) from: t where: (> v 2)}))) 1000) -- (list [7] [15] [8])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) p: (do (let j 1) (+ (sum 1) a)) from: t}))) 1000) -- (list [10] [21] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) p: (do (let j 1) (+ (sum 1) a)) from: t where: (> v 2)}))) 1000) -- (list [7] [15] [8])
+(set wrappedCall0 (parse "((fn [a] (at (select {a: (sum v) r: ((fn [w] (+ w 1)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval wrappedCall0)) -- 2081
+(set wrappedCost0 (at (.mem.ts (eval wrappedCall0)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval wrappedCall0)) -- 2098177
+(< (at (.mem.ts (eval wrappedCall0)) 'alloc-count) (+ wrappedCost0 100)) -- true
+(set wrappedCall1 (parse "((fn [a] (at (select {a: (sum v) r: ((fn [w] (+ w 1)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval wrappedCall1)) -- 4034
+(set wrappedCost1 (at (.mem.ts (eval wrappedCall1)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval wrappedCall1)) -- 4192258
+(< (at (.mem.ts (eval wrappedCall1)) 'alloc-count) (+ wrappedCost1 100)) -- true
+
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 1 w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) c: v from: t}))) 1000) -- (list [10 10 10 10] [22 22 22 22] [1 1 1 1] [14 14 14 14] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 1 w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) c: v from: t where: (> v 2)}))) 1000) -- (list [7 7] [16 16] [1 1] [9 9] [3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 0 w)) ((fn [x] ((fn [a] (as 'F64 (+ x a))) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) c: v from: t}))) 1000) -- (list [10 10 10 10] [21.0 21.0 21.0 21.0] [1 1 1 1] [14 14 14 14] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) p: (+ (sum 1) a) from: t where: (> v 2)}))) 1000) -- (list [7] [30] [8])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) from: t where: (> v 2)}))) 1000) -- (list [7] [30] [1] [8])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (not false) (+ (sum 1) a) 0) from: t }))) 1000) -- (list [10] [21] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (not false) (+ (sum 1) a) 0) from: t where: (> v 2) }))) 1000) -- (list [7] [15] [1] [8])
+(set wrappedCall2 (parse "((fn [a] (at (select {a: (sum v) r: ((fn [w] (+ 1 w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval wrappedCall2)) -- 2081
+(set wrappedCost2 (at (.mem.ts (eval wrappedCall2)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval wrappedCall2)) -- 2098177
+(< (at (.mem.ts (eval wrappedCall2)) 'alloc-count) (+ wrappedCost2 100)) -- true
+(set wrappedCall3 (parse "((fn [a] (at (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) (+ v 1))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval wrappedCall3)) -- 4160
+(set wrappedCost3 (at (.mem.ts (eval wrappedCall3)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval wrappedCall3)) -- 4196352
+(< (at (.mem.ts (eval wrappedCall3)) 'alloc-count) (+ wrappedCost3 100)) -- true
+
+;; Guard effects run once; only the selected arm contributes its reduction.
+(set t (table [v] (list [1 2 3 4])))
+(set flag true)
+(set hits 0)
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (> (+ 1 1) 1) (+ (sum 1) a) 0) from: t }))) 1000) -- (list [10] [21] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (> (+ 1 1) 1) (+ (sum 1) a) 0) from: t where: (> v 2) }))) 1000) -- (list [7] [15] [1] [8])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (> 2.0 1.0) (+ (sum 1) a) 0) from: t }))) 1000) -- (list [10] [21] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (> 2.0 1.0) (+ (sum 1) a) 0) from: t where: (> v 2) }))) 1000) -- (list [7] [15] [1] [8])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (and true true) (+ (sum 1) a) 0) from: t }))) 1000) -- (list [10] [21] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (and true true) (+ (sum 1) a) 0) from: t where: (> v 2) }))) 1000) -- (list [7] [15] [1] [8])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if flag (+ (sum 1) a) 0) from: t }))) 1000) -- (list [10] [21] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if flag (+ (sum 1) a) 0) from: t where: (> v 2) }))) 1000) -- (list [7] [15] [1] [8])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (do (set hits (+ hits 1)) true) (+ (sum 1) a) 0) from: t }))) 1000) -- (list [10] [21] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (do (set hits (+ hits 1)) true) (+ (sum 1) a) 0) from: t where: (> v 2) }))) 1000) -- (list [7] [15] [1] [8])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (> (+ 9007199254740992 1) 9007199254740992) (+ (sum 1) a) 0) from: t }))) 1000) -- (list [10] [21] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (> (+ 9007199254740992 1) 9007199254740992) (+ (sum 1) a) 0) from: t where: (> v 2) }))) 1000) -- (list [7] [15] [1] [8])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (do (set hits (+ hits 1)) false) (+ (sum 1) a) 0) from: t }))) 1000) -- (list [10] [21] [1] [0])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) p: (if (do (set hits (+ hits 1)) false) (+ (sum 1) a) 0) from: t where: (> v 2) }))) 1000) -- (list [7] [15] [1] [0])
+hits -- 4

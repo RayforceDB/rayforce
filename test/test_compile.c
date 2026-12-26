@@ -1855,6 +1855,399 @@ static test_result_t test_compile_nested_helper_where_walk_linear(void) {
 #endif
 }
 
+/* #3174: the later guard is unreachable, but the hoist preflight still
+ * checks it for a do. Count this pass independently of other walks. */
+static test_result_t test_compile_shared_guard_3174(void) {
+#ifdef DEBUG
+    extern _Thread_local uint64_t ray_guard_do_visits_for_test;
+    EVAL_OK("(set sgT (table [v] (list [1 2 3 4])))");
+    EVAL_OK("(set sgE 1)");
+    for (int depth = 4; depth <= 12; depth += 4) {
+        EVAL_OK("(set sgE (fold (fn [e i] (list (as 'SYMBOL \"+\") e e)) sgE (til 4)))");
+        EVAL_OK("(set sgArg (list (as 'SYMBOL \"if\") true (as 'SYMBOL \"a\") sgE 2 3))");
+        EVAL_OK("(set sgQ (dict ['a 'q 'r 'from] (list (parse \"(sum v)\") sgArg (parse \"(do (let y 7) y)\") sgT)))");
+        ray_guard_do_visits_for_test = 0;
+        ray_t* r = ray_eval_str("((fn [a] (value (eval (list 'select sgQ)))) [7 8 9])");
+        uint64_t visits = ray_guard_do_visits_for_test;
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_LIST && r->len == 3);
+        ray_t** cols = ray_data(r);
+        for (int i = 0; i < 3; i++) {
+            TEST_ASSERT_TRUE(cols[i]->type == RAY_I64 && cols[i]->len == 1);
+            TEST_ASSERT_TRUE(*(int64_t*)ray_data(cols[i]) == (i == 2 ? 7 : 10));
+        }
+        ray_release(r);
+        TEST_ASSERT_FMT(visits >= (uint64_t)depth && visits <= 16 * (uint64_t)depth,
+                        "depth %d: %llu guard visits", depth, (unsigned long long)visits);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
+/* #3174: count rewrite and split work independently of evaluation.
+ * At each level only the right branch keeps the incoming binding. */
+static test_result_t test_compile_shared_locals_3174(void) {
+#ifdef DEBUG
+    extern _Thread_local uint64_t ray_agg_locals_writes_for_test;
+    EVAL_OK("(set slT (table [v] (list [1 2 3 4])))");
+    /* A dead conditional let still checks its shared initializer for escaping names. */
+    extern _Thread_local uint64_t ray_agg_kept_for_test;
+    EVAL_OK("(set slE (fold (fn [e i] (list (as 'SYMBOL \"+\") e e)) 1 (til 12)))");
+    EVAL_OK("(set slArg (list (as 'SYMBOL \"do\") (list (as 'SYMBOL \"if\") false "
+            "(list (as 'SYMBOL \"let\") (as 'SYMBOL \"a\") slE) 0) (as 'SYMBOL \"a\")))");
+    EVAL_OK("(set slQ (dict ['a 's 'from] (list (parse \"(sum v)\") (list (as 'SYMBOL \"count\") slArg) slT)))");
+    EVAL_OK("(set slRun (fn [a] (value (eval (list 'select slQ)))))");
+    ray_agg_kept_for_test = 0;
+    EVAL_OK("(slRun [7 8 9])");
+    TEST_ASSERT_FMT(ray_agg_kept_for_test > 0 && ray_agg_kept_for_test < 128, "%llu kept visits",
+                    (unsigned long long)ray_agg_kept_for_test);
+    EVAL_OK("(set slE (as 'SYMBOL \"a\"))");
+    for (int depth = 2; depth <= 10; depth += 2) {
+        EVAL_OK("(set slE (fold (fn [e i] (list (as 'SYMBOL \"+\") "
+                "(list (as 'SYMBOL \"do\") (parse \"(let a 5)\") e) (list (as 'SYMBOL \"do\") e))) slE (til 2)))");
+        EVAL_OK("(set slQ (dict ['a 'q 'r 's 'from] (list (parse \"(sum v)\") slE "
+                "(parse \"(take a 2)\") (parse \"(count a)\") slT)))");
+        ray_agg_locals_writes_for_test = 0;
+        ray_t* r = ray_eval_str("((fn [a] (at (eval (list 'select slQ)) 'q)) [7 8 9])");
+        uint64_t writes = ray_agg_locals_writes_for_test;
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 2);
+        int64_t* q = ray_data(r);
+        int64_t expected = 5 * ((1 << depth) - 1) + 10;
+        TEST_ASSERT_TRUE(q[0] == expected && q[1] == expected);
+        ray_release(r);
+        TEST_ASSERT_FMT(writes > 0 && writes <= 32 * (uint64_t)depth, "depth %d: %llu local writes",
+                        depth, (unsigned long long)writes);
+    }
+    /* Each left edge adds a different binding, none read by the child.
+     * Counting every subset of enclosing lets took 14333 visits at ten. */
+    extern _Thread_local uint64_t ray_split_hidden_visits_for_test;
+    /* Unrelated reads in a dead arm used to exhaust the name mask,
+     * restoring the exponential walk (22547 visits at depth ten). */
+    const char* leaves[] = {
+        "(set slE (as 'SYMBOL \"a\"))",
+        "(set slE (parse \"(+ a (if false (list w0 w1 w2 w3 w4 w5 w6 w7 w8 w9 "
+        "w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 w22 w23 w24 w25 w26 w27 "
+        "w28 w29 w30 w31 w32 w33) 0))\"))",
+        "(set slE (parse \"(+ a (if true 0 (list z1 z2 z3 z4 z5 z6 z7 z8 z9 z10)))\"))",
+    };
+    for (size_t leaf = 0; leaf < sizeof leaves / sizeof *leaves; leaf++) {
+        EVAL_OK(leaves[leaf]);
+        for (int depth = 1; depth <= 10; depth++) {
+            char expr[256];
+            snprintf(expr, sizeof expr, "(set slE (list (as 'SYMBOL \"+\") "
+                     "(list (as 'SYMBOL \"do\") (parse \"(let z%d 5)\") slE) (list (as 'SYMBOL \"do\") slE)))", depth);
+            EVAL_OK(expr);
+            if (depth < 4 || depth % 2) continue;
+            EVAL_OK("(set slQ (dict ['a 'q 'r 's 'from] (list (parse \"(sum v)\") slE "
+                    "(parse \"(take a 2)\") (parse \"(count a)\") slT)))");
+            ray_split_hidden_visits_for_test = ray_agg_locals_writes_for_test = 0;
+            ray_t* r = ray_eval_str("((fn [a] (at (eval (list 'select slQ)) 'q)) [7 8 9])");
+            uint64_t visits = ray_split_hidden_visits_for_test, writes = ray_agg_locals_writes_for_test;
+            TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 2);
+            int64_t* q = ray_data(r);
+            TEST_ASSERT_TRUE(q[0] == (10 << depth) && q[1] == (10 << depth));
+            ray_release(r);
+            TEST_ASSERT_FMT(visits > 0 && visits <= 32 * (uint64_t)depth, "depth %d: %llu split visits",
+                            depth, (unsigned long long)visits);
+            TEST_ASSERT_FMT(writes > 0 && writes <= 32 * (uint64_t)depth, "depth %d: %llu local writes",
+                            depth, (unsigned long long)writes);
+        }
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
+/* #3174: the early error isolates planning. Check the shared body for
+ * bindings directly too: planning can skip the helper altogether. */
+static test_result_t test_compile_shared_text_lets_3174(void) {
+#ifdef DEBUG
+    extern _Thread_local uint64_t ray_text_lets_visits_for_test;
+    extern bool ray_query_text_lets_for_test(ray_t*);
+    EVAL_OK("(set saT (table [v] (list [1 2 3 4])))");
+    EVAL_OK("(set saE (parse \"(+ x a)\"))");
+    for (int depth = 2; depth <= 12; depth += 2) {
+        EVAL_OK("(set saE (fold (fn [e i] (list (as 'SYMBOL \"+\") e e)) saE (til 2)))");
+        EVAL_OK("(set saH (list (list (as 'SYMBOL \"fn\") ['x] saE) (as 'SYMBOL \"v\")))");
+        EVAL_OK("(set saQ (dict ['err 'a 'q 'r 's 'p 'from] (list (parse \"(raise 8)\") "
+                "(parse \"(sum v)\") (as 'SYMBOL \"a\") saH (parse \"(count a)\") (parse \"(sum (do 5))\") saT)))");
+        ray_text_lets_visits_for_test = 0;
+        EVAL_I64("(try ((fn [a] (at (eval (list 'select saQ)) 'r)) 1000) (fn [e] e))", 8);
+        uint64_t visits = ray_text_lets_visits_for_test;
+        /* Allow form_once its initial 64 shared forms before caching. */
+        TEST_ASSERT_FMT(visits <= 256 + 8 * (uint64_t)depth, "depth %d: %llu planner let checks",
+                        depth, (unsigned long long)visits);
+        ray_t* body = ray_eval_str("saE");
+        TEST_ASSERT_TRUE(body && !RAY_IS_ERR(body) && body->type == RAY_LIST);
+        ray_text_lets_visits_for_test = 0;
+        bool binds = ray_query_text_lets_for_test(body);
+        visits = ray_text_lets_visits_for_test;
+        ray_release(body);
+        TEST_ASSERT_TRUE(!binds);
+        TEST_ASSERT_FMT(visits >= (uint64_t)depth && visits <= 256 + 8 * (uint64_t)depth,
+                        "depth %d: %llu let checks", depth, (unsigned long long)visits);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
+/* #3174: a leading error stops evaluation, not inspection of the shared
+ * argument of a hidden aggregate. Count planner visits, not elapsed time. */
+static test_result_t test_compile_shared_output_reads_3174(void) {
+#ifdef DEBUG
+    extern _Thread_local uint64_t ray_output_reads_visits_for_test;
+    EVAL_OK("(set soT (table [v] (list [1 2 3 4])))");
+    EVAL_OK("(set soE 1)");
+    for (int depth = 4; depth <= 8; depth += 4) {
+        EVAL_OK("(set soE (fold (fn [e i] (list (as 'SYMBOL \"+\") e e)) soE (til 4)))");
+        EVAL_OK("(set soArg (list (as 'SYMBOL \"if\") true 1 soE))");
+        EVAL_OK("(set soQ (dict ['p 'a 'q 'from] (list (parse \"(raise 8)\") "
+                "(list (as 'SYMBOL \"sum\") soArg) (as 'SYMBOL \"a\") soT)))");
+        ray_output_reads_visits_for_test = 0;
+        EVAL_I64("(try ((fn [a] (value (eval (list 'select soQ)))) 1000) (fn [e] e))", 8);
+        uint64_t visits = ray_output_reads_visits_for_test;
+        TEST_ASSERT_FMT(visits > 0 && visits <= 64 * (uint64_t)depth, "depth %d: %llu output visits",
+                        depth, (unsigned long long)visits);
+
+        /* A shared projection before a later aggregate reads the shadowed
+         * output. The argument walk's notes do not apply here. */
+        EVAL_OK("(set soQ (dict ['p 'a 'q 'r 's 'from] (list (parse \"(raise 8)\") "
+                "(parse \"(sum v)\") (as 'SYMBOL \"a\") soE (parse \"(count a)\") soT)))");
+        extern _Thread_local uint64_t ray_proj_bounds_for_test;
+        ray_proj_bounds_for_test = 0;
+        ray_split_one_value_visits_for_test = 0;
+        EVAL_I64("(try ((fn [a] (value (eval (list 'select soQ)))) 1000) (fn [e] e))", 8);
+        TEST_ASSERT_FMT(!ray_proj_bounds_for_test, "depth %d: %llu projection walks on table sources",
+                        depth, (unsigned long long)ray_proj_bounds_for_test);
+        visits = ray_split_one_value_visits_for_test;
+        TEST_ASSERT_FMT(visits > 0 && visits <= 8 * (uint64_t)depth + 8, "depth %d: %llu projection visits",
+                        depth, (unsigned long long)visits);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
+/* #3174: count only the hidden-output walk, not evaluation of each path. */
+static test_result_t test_compile_shared_hidden_3174(void) {
+#ifdef DEBUG
+    extern _Thread_local uint64_t ray_split_hidden_visits_for_test;
+    EVAL_OK("(set shT (table [v] (list [1 2 3 4])))");
+    EVAL_OK("(set shE (fold (fn [e i] (list (as 'SYMBOL \"+\") e e)) (as 'SYMBOL \"a\") (til 8)))");
+    EVAL_OK("(set shQ (dict ['a 'q 'r 's 'from] (list (parse \"(sum v)\") shE (parse \"(take a 2)\") (parse \"(count a)\") shT)))");
+    ray_split_hidden_visits_for_test = 0;
+    ray_t* r = ray_eval_str("((fn [a] (at (eval (list 'select shQ)) 'q)) [7 8 9])");
+    uint64_t visits = ray_split_hidden_visits_for_test;
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 2);
+    int64_t* q = ray_data(r);
+    TEST_ASSERT_TRUE(q[0] == 2560 && q[1] == 2560);
+    ray_release(r);
+    /* Without sharing, the eight additions took 775 visits. */
+    TEST_ASSERT_FMT(visits > 0 && visits <= 96, "%llu hidden-output visits", (unsigned long long)visits);
+    {
+        EVAL_OK("(set shE (fold (fn [e i] (list (as 'SYMBOL \"+\") (list (as 'SYMBOL \"do\") e) (list (as 'SYMBOL \"do\") e))) (as 'SYMBOL \"a\") (til 8)))");
+        EVAL_OK("(set shQ (dict ['a 'q 'r 's 'from] (list (parse \"(sum v)\") shE (parse \"(take a 2)\") (parse \"(count a)\") shT)))");
+        ray_split_hidden_visits_for_test = 0;
+        ray_t* r = ray_eval_str("((fn [a] (at (eval (list 'select shQ)) 'q)) [7 8 9])");
+        uint64_t visits = ray_split_hidden_visits_for_test;
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 2);
+        int64_t* q = ray_data(r);
+        TEST_ASSERT_TRUE(q[0] == 2560 && q[1] == 2560);
+        ray_release(r);
+        TEST_ASSERT_FMT(visits > 0 && visits <= 96, "%llu hidden-output visits", (unsigned long long)visits);
+    }
+    {
+        EVAL_OK("(set shE (fold (fn [e i] (list (as 'SYMBOL \"+\") (list (as 'SYMBOL \"do\") 0 e) (list (as 'SYMBOL \"do\") 0 e))) (as 'SYMBOL \"a\") (til 8)))");
+        EVAL_OK("(set shQ (dict ['a 'q 'r 's 'from] (list (parse \"(sum v)\") shE (parse \"(take a 2)\") (parse \"(count a)\") shT)))");
+        ray_split_hidden_visits_for_test = 0;
+        ray_t* r = ray_eval_str("((fn [a] (at (eval (list 'select shQ)) 'q)) [7 8 9])");
+        uint64_t visits = ray_split_hidden_visits_for_test;
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 2);
+        int64_t* q = ray_data(r);
+        TEST_ASSERT_TRUE(q[0] == 2560 && q[1] == 2560);
+        ray_release(r);
+        TEST_ASSERT_FMT(visits > 0 && visits <= 400, "%llu hidden-output visits", (unsigned long long)visits);
+    }
+    {
+        EVAL_OK("(set shE (fold (fn [e i] (list (as 'SYMBOL \"+\") (list (as 'SYMBOL \"do\") (parse \"(let z 5)\") e) (list (as 'SYMBOL \"do\") (parse \"(let z 5)\") e))) (as 'SYMBOL \"a\") (til 8)))");
+        EVAL_OK("(set shQ (dict ['a 'q 'r 's 'from] (list (parse \"(sum v)\") shE (parse \"(take a 2)\") (parse \"(count a)\") shT)))");
+        ray_split_hidden_visits_for_test = 0;
+        ray_t* r = ray_eval_str("((fn [a] (at (eval (list 'select shQ)) 'q)) [7 8 9])");
+        uint64_t visits = ray_split_hidden_visits_for_test;
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 2);
+        int64_t* q = ray_data(r);
+        TEST_ASSERT_TRUE(q[0] == 2560 && q[1] == 2560);
+        ray_release(r);
+        TEST_ASSERT_FMT(visits > 0 && visits <= 400, "%llu hidden-output visits", (unsigned long long)visits);
+    }
+    {
+        EVAL_OK("(set shE (fold (fn [e i] (list (as 'SYMBOL \"+\") (list (as 'SYMBOL \"do\") (parse \"(let a 5)\") e) (list (as 'SYMBOL \"do\") e))) (as 'SYMBOL \"a\") (til 8)))");
+        EVAL_OK("(set shQ (dict ['a 'q 'r 's 'from] (list (parse \"(sum v)\") shE (parse \"(take a 2)\") (parse \"(count a)\") shT)))");
+        ray_split_hidden_visits_for_test = 0;
+        ray_t* r = ray_eval_str("((fn [a] (at (eval (list 'select shQ)) 'q)) [7 8 9])");
+        uint64_t visits = ray_split_hidden_visits_for_test;
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 2);
+        int64_t* q = ray_data(r);
+        TEST_ASSERT_TRUE(q[0] == 1285 && q[1] == 1285);
+        ray_release(r);
+        TEST_ASSERT_FMT(visits > 0 && visits <= 400, "%llu hidden-output visits", (unsigned long long)visits);
+    }
+    /* Spend all inline binding bits in a sibling before the shared child.
+     * Each left edge adds another unrelated binding. */
+    EVAL_OK("(set shWide (parse \"((fn [p0 p1 p2 p3 p4 p5 p6 p7 p8 p9 p10 p11 p12 p13 p14 p15 "
+            "p16 p17 p18 p19 p20 p21 p22 p23 p24 p25 p26 p27 p28 p29 p30 p31 p32] 0) "
+            "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)\"))");
+    /* Naming the enclosing lets only in an unreachable arm must not
+     * distinguish every subset of those bindings in the split memo. */
+    extern _Thread_local size_t ray_split_hidden_peak_for_test;
+    for (int dead = 0; dead < 2; dead++) {
+        if (dead) {
+            EVAL_OK("(set shOp (as 'SYMBOL \"+\"))");
+            EVAL_OK("(set shE (parse \"(+ a (if false (list z1 z2 z3 z4 z5 z6 z7 z8 z9 z10) 0))\"))");
+        } else {
+            EVAL_OK("(set shOp (as 'SYMBOL \"do\"))");
+            EVAL_OK("(set shE (as 'SYMBOL \"a\"))");
+        }
+        for (int depth = 1; depth <= 10; depth++) {
+            char expr[256];
+            snprintf(expr, sizeof expr, "(set shE (list (as 'SYMBOL \"+\") "
+                     "(list (as 'SYMBOL \"do\") (parse \"(let z%d 5)\") shE) (list (as 'SYMBOL \"do\") shE)))", depth);
+            EVAL_OK(expr);
+            if (depth < 4 || depth % 2) continue;
+            EVAL_OK("(set shQ (dict ['a 'q 'r 's 'from] (list (parse \"(sum v)\") "
+                    "(list shOp shWide shE) (parse \"(take a 2)\") (parse \"(count a)\") shT)))");
+            ray_split_hidden_visits_for_test = ray_split_hidden_peak_for_test = 0;
+            r = ray_eval_str("((fn [a] (at (eval (list 'select shQ)) 'q)) [7 8 9])");
+            visits = ray_split_hidden_visits_for_test;
+            TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == (dead ? 4 : 2));
+            q = ray_data(r);
+            for (int64_t j = 0; j < r->len; j++) TEST_ASSERT_TRUE(q[j] == (10 << depth));
+            ray_release(r);
+            TEST_ASSERT_FMT(visits > 0 && visits <= 128 + 32 * (uint64_t)depth, "depth %d: %llu split visits",
+                            depth, (unsigned long long)visits);
+            TEST_ASSERT_FMT(ray_split_hidden_peak_for_test > 0 && ray_split_hidden_peak_for_test <= 4096 * (size_t)depth,
+                            "depth %d: %zu split memo and overflow bytes", depth, ray_split_hidden_peak_for_test);
+        }
+    }
+    /* The same child reads the let in one block and the output in the other. */
+    EVAL_OK("(set shNode (parse \"(+ a 1)\"))");
+    EVAL_OK("(set shPair (list (as 'SYMBOL \"+\") (list (as 'SYMBOL \"do\") (parse \"(let a 5)\") shNode) (list (as 'SYMBOL \"do\") shNode)))");
+    /* Cache the child read mask under z before the left branch binds a. */
+    EVAL_OK("(set shPair (list (as 'SYMBOL \"do\") (parse \"(let z 1)\") shPair))");
+    /* Also distinguish the two scopes when both z and a spill. */
+    for (int wide = 0; wide < 2; wide++) {
+        if (wide) EVAL_OK("(set shPair (list (as 'SYMBOL \"do\") shWide shPair))");
+        EVAL_OK("(set shDict (dict ['a 'shPair 'r 's 'from] (list (parse \"(sum v)\") shPair (parse \"(take a 2)\") (parse \"(count a)\") shT)))");
+        r = ray_eval_str("((fn [a] (at (eval (list 'select shDict)) 'shPair)) [7 8 9])");
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 2);
+        q = ray_data(r);
+        TEST_ASSERT_TRUE(q[0] == 17 && q[1] == 17);
+        ray_release(r);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
+/* One shared form per level, not one per path. Compare the extra work of
+ * the collision to the same execution with the parameter renamed. */
+static test_result_t test_compile_shared_alias_3174(void) {
+    EVAL_OK("(set saT (table [v] (list [1 2 3 4])))");
+    EVAL_OK("(set saE (as 'SYMBOL \"a\"))");
+    for (int level = 2; level <= 14; level += 2) {
+        EVAL_OK("(set saE (fold (fn [e i] (list '+ e e)) saE (til 2)))");
+        if (level < 8) continue;
+        for (int fail = 0; fail < 2; fail++) {
+            EVAL_OK(fail ? "(set saQ (dict ['a 'q 'from] (list (parse \"(sum v)\") saE (parse \"(do saMissing)\"))))"
+                         : "(set saQ (dict ['a 'q 'from] (list (parse \"(sum v)\") saE saT)))");
+            uint64_t allocs[2];
+            for (int hide = 0; hide < 2; hide++) {
+                ray_t* ast = ray_parse(hide ? "((fn [a] (at (eval (list 'select saQ)) 'q)) 1000)"
+                                            : "((fn [z] (at (eval (list 'select saQ)) 'q)) 1000)");
+                TEST_ASSERT_TRUE(ast && !RAY_IS_ERR(ast));
+                ray_mem_trace_t tr;
+                TEST_ASSERT_TRUE(ray_mem_trace_begin());
+                ray_t* r = ray_eval(ast);
+                ray_mem_trace_end(&tr);
+                allocs[hide] = tr.alloc_count;
+                if (fail) {
+                    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "name"));
+                    ray_error_free(r);
+                    ray_error_clear();
+                } else {
+                    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 1 &&
+                                     ((int64_t*)ray_data(r))[0] == (10LL << level));
+                    ray_release(r);
+                }
+                ray_release(ast);
+            }
+            /* The evaluator still visits each path. The alias pass may add
+             * work per distinct level, but none per path. A failed source
+             * should do no output rewriting at all. */
+            uint64_t limit = fail ? 64 : allocs[0] + 8 * level + 64;
+            TEST_ASSERT_FMT(allocs[1] <= limit, "depth %d, failed source %d: %llu allocations, limit %llu",
+                            level, fail, (unsigned long long)allocs[1], (unsigned long long)limit);
+        }
+    }
+    PASS();
+}
+
+/* ════════════════════════════════════════════════════════════════════
+ * 29a''-. a chain of earlier outputs beside one a parameter hides
+ *     (#3153): with a: (sum v), a parameter a, x0: 1 and xi: (+ xprev
+ *     xprev), the keyless select asked of every output whether it is one
+ *     value with no memo shared between them, each output walking both
+ *     reads of its predecessor again: 524,248 calls at 16 levels.  A
+ *     renamed parameter took 32.  One memo serves every output now.
+ * ════════════════════════════════════════════════════════════════════ */
+#ifdef DEBUG
+/* The visits of split_output_one_value for the chain `levels` deep over
+ * the parameter `p`; the last output's value, or -1. */
+static int64_t keyless_chain_visits(const char* p, int levels, uint64_t* visits) {
+    char q[2048];
+    int n = snprintf(q, sizeof q, "((fn [%s] (at (select {a: (sum v) x0: 1", p);
+    for (int i = 1; i <= levels; i++)
+        n += snprintf(q + n, sizeof q - (size_t)n, " x%d: (+ x%d x%d)", i, i - 1, i - 1);
+    snprintf(q + n, sizeof q - (size_t)n, " s: (count [1 2 3]) from: kcT}) 'x%d)) 1000)", levels);
+    ray_split_one_value_visits_for_test = 0;
+    ray_t* r = ray_eval_str(q);
+    *visits = ray_split_one_value_visits_for_test;
+    int64_t v = r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 1 ? ((int64_t*)ray_data(r))[0] : -1;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return v;
+}
+#endif
+static test_result_t test_compile_keyless_hidden_chain_linear(void) {
+#ifdef DEBUG
+    EVAL_OK("(set kcT (table [v] (list [1 2 3 4])))");
+    uint64_t hid[17] = {0}, ren[17] = {0};
+    for (int l = 4; l <= 16; l += 4) {
+        int64_t want = (int64_t)1 << l;
+        int64_t a = keyless_chain_visits("a", l, &hid[l]);
+        int64_t z = keyless_chain_visits("zz", l, &ren[l]);
+        TEST_ASSERT_FMT(a == want && z == want, "x%d: %lld with a, %lld with zz, want %lld", l,
+                        (long long)a, (long long)z, (long long)want);
+        TEST_ASSERT_FMT(hid[l] > 0, "no visit at %d levels", l);
+        /* fc81466b5: 112, 2,024, 32,736 and 524,248 visits */
+        TEST_ASSERT_FMT(hid[l] <= 8 * (uint64_t)l + 8 * ren[l] + 64, "%llu visits at %d levels, %llu renamed",
+                        (unsigned long long)hid[l], l, (unsigned long long)ren[l]);
+        if (l > 4)
+            TEST_ASSERT_FMT(hid[l] <= hid[l - 4] + 64, "%llu visits at %d levels, %llu at %d",
+                            (unsigned long long)hid[l], l, (unsigned long long)hid[l - 4], l - 4);
+    }
+    EVAL_OK("(set kcT 0)");
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
 /* ════════════════════════════════════════════════════════════════════
  * 29a'''. update by: over (+ v N), a group's two rows beside three values
  *     (#2729): every reader runs (+ v N), the test of the innermost if,
@@ -2135,6 +2528,128 @@ static test_result_t test_compile_nested_helper_cond_walk_arm_fx(void) {
     PASS();
 #else
     SKIP("requires the DEBUG walk counters");
+#endif
+}
+
+/* #3174: counting a scalar must not drop a vectorizable projection to a
+ * closure call per row. Check both its binding and the allocation slope. */
+#ifdef DEBUG
+static test_result_t check_scalar_count_3174(const char* src) {
+    int64_t small = 0;
+    for (int n = 64; n <= 2048; n *= 32) {
+        char setup[128];
+        snprintf(setup, sizeof setup, "(set scT (table [v] (list (til %d))))", n);
+        EVAL_OK(setup);
+        EVAL_OK(src);
+        ray_mem_trace_t tr;
+        TEST_ASSERT_TRUE(ray_mem_trace_begin());
+        ray_t* r = ray_eval_str(src);
+        ray_mem_trace_end(&tr);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && ray_len(r) == n);
+        int64_t last = ((int64_t*)ray_data(r))[n - 1];
+        ray_release(r);
+        TEST_ASSERT_EQ_I(last, n * (n - 1) / 2 + n - 1);
+        if (!small) small = tr.alloc_count;
+        TEST_ASSERT_FMT(small > 0 && (int64_t)tr.alloc_count < small * 2,
+                        "64 rows: %lld allocations, %d rows: %lld", (long long)small, n, (long long)tr.alloc_count);
+    }
+    PASS();
+}
+#endif
+
+/* A lexical namesake never read by another output must not incur a
+ * scratch memo allocation per aggregate producer. */
+static test_result_t test_compile_unused_3174(void) {
+#ifdef DEBUG
+    /* Two different lambdas share the same child at each level. Neither
+     * parameter hides a producer. Memo storage should grow with the DAG. */
+    EVAL_OK("(set seE (fold (fn [e i] (list '+ (list (list (as 'SYMBOL \"fn\") [x] e) 0) (list (list (as 'SYMBOL \"fn\") [y] e) 0))) 1 (til 10)))");
+    extern bool ray_agg_reads_for_test(ray_t*, int64_t);
+    ray_t* form = ray_env_get_global(ray_sym_intern("seE", 3));
+    TEST_ASSERT_TRUE(form && form->type == RAY_LIST);
+    int64_t name = ray_sym_intern("a", 1);
+    ray_mem_trace_t dag;
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+    bool found = ray_agg_reads_for_test(form, name);
+    ray_mem_trace_end(&dag);
+    TEST_ASSERT_TRUE(!found);
+    TEST_ASSERT_FMT(dag.allocated_bytes < 65536, "shared form allocated %llu", (unsigned long long)dag.allocated_bytes);
+    EVAL_OK("(set unT (table [v] (list [1 2 3 4])))");
+    EVAL_OK("(set unF (fn [a0 a1 a2 a3 a4 a5 a6 a7] (at (select {"
+            "a0: (sum v) a1: (sum v) a2: (sum v) a3: (sum v) "
+            "a4: (sum v) a5: (sum v) a6: (sum v) a7: (sum v) c: v r: (count 5) from: unT}) 'r)))");
+    EVAL_OK("(set unG (fn [b0 b1 b2 b3 b4 b5 b6 b7] (at (select {"
+            "a0: (sum v) a1: (sum v) a2: (sum v) a3: (sum v) "
+            "a4: (sum v) a5: (sum v) a6: (sum v) a7: (sum v) c: v r: (count 5) from: unT}) 'r)))");
+    const char* calls[] = { "(unG 0 0 0 0 0 0 0 0)", "(unF 0 0 0 0 0 0 0 0)" };
+    int64_t base = 0;
+    for (int i = 0; i < 2; i++) {
+        EVAL_OK(calls[i]);
+        ray_mem_trace_t tr;
+        TEST_ASSERT_TRUE(ray_mem_trace_begin());
+        ray_t* r = ray_eval_str(calls[i]);
+        ray_mem_trace_end(&tr);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && ray_len(r) == 4);
+        int64_t last = ((int64_t*)ray_data(r))[3];
+        ray_release(r);
+        TEST_ASSERT_EQ_I(last, 1);
+        if (!i) base = tr.alloc_count;
+        TEST_ASSERT_FMT((int64_t)tr.alloc_count <= base + 2, "unused: %lld vs %lld", (long long)tr.alloc_count, (long long)base);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG allocation trace");
+#endif
+}
+
+static test_result_t test_compile_global_count_3174(void) {
+#ifdef DEBUG
+    EVAL_OK("(set scZ 33)");
+    return check_scalar_count_3174(
+        "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count scZ) from: scT}) 'r)) 1000)");
+#else
+    SKIP("requires the DEBUG allocation trace");
+#endif
+}
+
+static test_result_t test_compile_captured_count_3174(void) {
+#ifdef DEBUG
+    static const char* const bodies[] = { "a", "(do a)", "(+ a 0)",
+        "0 a", "(let b a) b", "(do (let b a) b)" };
+    for (size_t i = 0; i < sizeof bodies / sizeof *bodies; i++) {
+        char src[256];
+        snprintf(src, sizeof src, "((fn [a] (at (select {a: (sum v) q: ((fn [x] (+ x a)) v) "
+                 "s: (count (do (let f (fn [] %s)) (f))) from: scT}) 'q)) [7 8 9])", bodies[i]);
+        test_result_t result = check_scalar_count_3174(src);
+        if (result.status != TEST_PASS) return result;
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG allocation trace");
+#endif
+}
+
+static test_result_t test_compile_scalar_count_3174(void) {
+#ifdef DEBUG
+    test_result_t result = check_scalar_count_3174(
+        "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count a) from: scT}) 'r)) 1000)");
+    if (result.status != TEST_PASS) return result;
+    result = check_scalar_count_3174(
+        "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (abs (+ x (+ a 0)))) v) "
+        "s: (count a) p: (sum (do 5)) from: scT}) 'r)) 1000)");
+    if (result.status != TEST_PASS) return result;
+    static const char* const sums[] = { "(sum 5)", "(sum (do 5))", "(+ (sum 5) 0)",
+        "(if true (sum 5) 0)", "(sum (do (let x 5) x))" };
+    for (size_t i = 0; i < sizeof sums / sizeof *sums; i++) {
+        char src[256];
+        snprintf(src, sizeof src, "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) "
+                 "s: (count a) p: %s from: scT}) 'r)) 1000)", sums[i]);
+        result = check_scalar_count_3174(src);
+        if (result.status != TEST_PASS) return result;
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG allocation trace");
 #endif
 }
 
@@ -2849,10 +3364,21 @@ const test_entry_t compile_entries[] = {
     { "compile/nested_helper_vector_plan_linear", test_compile_nested_helper_vector_plan_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_group_eval_linear", test_compile_nested_helper_group_eval_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_where_walk_linear", test_compile_nested_helper_where_walk_linear, compile_setup, compile_teardown },
+    { "compile/shared_guard_3174", test_compile_shared_guard_3174, compile_setup, compile_teardown },
+    { "compile/shared_locals_3174", test_compile_shared_locals_3174, compile_setup, compile_teardown },
+    { "compile/shared_text_lets_3174", test_compile_shared_text_lets_3174, compile_setup, compile_teardown },
+    { "compile/shared_output_reads_3174", test_compile_shared_output_reads_3174, compile_setup, compile_teardown },
+    { "compile/shared_hidden_3174", test_compile_shared_hidden_3174, compile_setup, compile_teardown },
+    { "compile/shared_alias_3174", test_compile_shared_alias_3174, compile_setup, compile_teardown },
+    { "compile/keyless_hidden_chain_linear", test_compile_keyless_hidden_chain_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_mixed_vector_linear", test_compile_nested_helper_mixed_vector_linear, compile_setup, compile_teardown },
     { "compile/eval_helper_walk", test_compile_eval_helper_walk, compile_setup, compile_teardown },
     { "compile/nested_helper_cond_walk_noted", test_compile_nested_helper_cond_walk_noted, compile_setup, compile_teardown },
     { "compile/nested_helper_cond_walk_arm_fx", test_compile_nested_helper_cond_walk_arm_fx, compile_setup, compile_teardown },
+    { "compile/unused_3174", test_compile_unused_3174, compile_setup, compile_teardown },
+    { "compile/global_count_3174", test_compile_global_count_3174, compile_setup, compile_teardown },
+    { "compile/scalar_count_3174", test_compile_scalar_count_3174, compile_setup, compile_teardown },
+    { "compile/captured_count_3174", test_compile_captured_count_3174, compile_setup, compile_teardown },
     { "compile/nested_helper_cond_walk_oom", test_compile_nested_helper_cond_walk_oom, compile_setup, compile_teardown },
     { "compile/window_scan_small_stack", test_compile_window_scan_small_stack, compile_setup, compile_teardown },
     { "compile/window_spill_alloc_fail", test_compile_window_spill_alloc_fail, compile_setup, compile_teardown },

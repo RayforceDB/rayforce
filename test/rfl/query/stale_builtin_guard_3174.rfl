@@ -1,0 +1,47 @@
+;; A builtin alias is still a mutable guard head. The earlier thunk replaces it.
+(set t (table [v] (list [1 2 3 4])))
+(set ident reverse)
+(set hits 0)
+((fn [a] (value (select {a: (sum v) p: (count (do (let h (fn [] (set ident (fn [y] [0])) (set hits (+ (* 10 hits) 2)) a)) (h))) n: 7 s: (count (do (let f (fn [] (set hits (+ (* 10 hits) 1)) a)) (if (> (count (ident [1 2 3 4])) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10] [3] [7] [4])
+hits -- 2
+(set ident reverse)
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) p: (count (do (let h (fn [] (set ident (fn [y] [0])) (set hits (+ (* 10 hits) 2)) zz)) (h))) n: 7 s: (count (do (let f (fn [] (set hits (+ (* 10 hits) 1)) zz)) (if (> (count (ident [1 2 3 4])) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10] [3] [7] [4])
+hits -- 2
+;; The replacement must run, including its error, before either arm.
+(set ident reverse)
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (count (do (let h (fn [] (set ident (fn [y] (raise 33))) (set hits (+ (* 10 hits) 2)) a)) (h))) n: 7 s: (count (do (let f (fn [] (set hits (+ (* 10 hits) 1)) a)) (if (> (count (ident [1 2 3 4])) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 33
+hits -- 2
+(set ident reverse)
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) p: (count (do (let h (fn [] (set ident (fn [y] (raise 33))) (set hits (+ (* 10 hits) 2)) zz)) (h))) n: 7 s: (count (do (let f (fn [] (set hits (+ (* 10 hits) 1)) zz)) (if (> (count (ident [1 2 3 4])) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 33
+hits -- 2
+;; With a pure prefix the alias still sees the whole vector and f runs once.
+(set ident reverse)
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (ident a)) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10] [7] [3])
+hits -- 1
+;; Even the builtin under its original name can be replaced by an earlier thunk.
+(set savedReverse reverse)
+(set hits 0)
+((fn [a] (value (select {a: (sum v) p: (count (do (let h (fn [] (set reverse (fn [y] [0])) (set hits (+ (* 10 hits) 2)) a)) (h))) n: 7 s: (count (do (let f (fn [] (set hits (+ (* 10 hits) 1)) a)) (if (> (count (reverse [1 2 3 4])) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10] [3] [7] [4])
+hits -- 2
+(set reverse savedReverse)
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (count (do (let h (fn [] (set reverse (fn [y] (raise 33))) (set hits (+ (* 10 hits) 2)) a)) (h))) n: 7 s: (count (do (let f (fn [] (set hits (+ (* 10 hits) 1)) a)) (if (> (count (reverse [1 2 3 4])) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 33
+hits -- 2
+(set reverse savedReverse)
+;; Moving the mutable call inside the counted closure must not freeze its head.
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (count (do (let h (fn [] (set reverse (fn [y] (raise 33))) (set hits (+ (* 10 hits) 2)) a)) (h))) n: 7 s: (count (do (let f (fn [] (reverse a))) (f))) from: t}))) [7 8 9]) (fn [e] e)) -- 33
+hits -- 2
+(set reverse savedReverse)
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) p: (count (do (let h (fn [] (set reverse (fn [y] (raise 33))) (set hits (+ (* 10 hits) 2)) zz)) (h))) n: 7 s: (count (do (let f (fn [] (reverse zz))) (f))) from: t}))) [7 8 9]) (fn [e] e)) -- 33
+hits -- 2
+(set reverse savedReverse)
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (count (do (let h (fn [] (set reverse (fn [y] (raise 33))) (set hits (+ (* 10 hits) 2)) a)) (h))) n: 7 s: (count (do (let f (fn [] (reverse a))) (if true (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 33
+hits -- 2
+(set reverse savedReverse)

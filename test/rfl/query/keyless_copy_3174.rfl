@@ -1,0 +1,108 @@
+;; #3174 stripping a literal do copies the projection dictionary.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: (do 1 ((fn [x] (+ x a)) v)) from: t}))) 1000) -- (list [10 10 10 10] [11 12 13 14])
+((fn [a] (value (select {a: (sum v) q: a r: (do 1 ((fn [x] (+ x a)) v)) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14])
+((fn [a] (value (select {a: (sum v) r: (do 1 ((fn [x] (+ x a)) v)) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) q: a r: (do 1 ((fn [x] (+ x a)) v)) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14] [3 3 3 3])
+;; A nested stripped select uses its own aggregate alias or the lexical a.
+((fn [a] (at (select {a: (sum v) q: a z: (do 1 (first (at (select {a: (max v) p: a b: (do 1 ((fn [x] (+ x a)) v)) from: t}) 'b))) from: t}) 'z)) 1000) -- [5]
+((fn [a] (at (select {a: (sum v) q: a z: (do 1 (first (at (select {b: (do 1 ((fn [x] (+ x a)) v)) from: t}) 'b))) from: t}) 'z)) 1000) -- [1001]
+;; Scalar counts must not force per-row closure evaluation.
+((fn [a] (at (select {a: (sum v) r: (do 1 ((fn [x] (+ x a)) v)) s: (count a) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) r: (do 1 ((fn [x] (+ x a)) v)) s: (count 5) from: (select {v: v from: t}) where: (> v 1)}) 'r)) 1000) -- [11 12 13]
+((fn [a] (at (select {a: (sum v) q: a r: (do 1 ((fn [x] (+ x a)) v)) s: (count a) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: (do 1 ((fn [x] (+ x a)) v)) s: (count 5) from: (select {v: v from: t}) where: (> v 1)}) 'r)) 1000) -- [11 12 13]
+;; Computing the count argument must not change the projection plan either.
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count (+ a 0)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] 1 (+ x a)) v) s: (count (if true a 0)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: (do 1 ((fn [x] (+ x a)) v)) s: (count (+ a 0)) from: (select {v: v from: t}) where: (> v 1)}) 'r)) 1000) -- [11 12 13]
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count (+ a 0)) from: t}))) [7 8 9]) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14] [3 3 3 3])
+(set t (table [v] (list (til 10000))))
+(< (get (.mem.ts ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count (+ a 0)) from: t}) 'r)) 1000)) 'alloc-count) 2000) -- true
+;; An unrelated reduction of a do must not de-vectorize the inlined helper.
+(set copyExpr (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval copyExpr)) -- 2079
+(set copyAllocs (at (.mem.ts (eval copyExpr)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval copyExpr)) -- 2098175
+(< (at (.mem.ts (eval copyExpr)) 'alloc-count) (+ copyAllocs 100)) -- true
+(set copyExpr 0)
+(set copyAllocs 0)
+(set t 0)
+
+;; Wrapping an output read must not turn it into a capture.
+(set t (table [v] (list [1 2 3 4])))
+;; Computed input expressions use the caller's column, not an inner formal.
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ x a))) (+ v 0)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11.0 12.0 13.0 14.0]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ a 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0))) (+ v 0)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (as 'F64 ((fn [v] (+ x a)) 100))) (+ v 0)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11.0 12.0 13.0 14.0]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x a)) (do v)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x (as 'F64 a))) (do v)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11.0 12.0 13.0 14.0]
+;; A computed argument reads the earlier sum in the caller, even under a shadowing formal.
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ x a))) (+ v a)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [21.0 22.0 23.0 24.0]
+;; Computed inputs: an earlier output, an independent lexical scalar and a literal do.
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ x a))) (+ v q)) s: (count a) p: (sum (do 5)) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [21.0 22.0 23.0 24.0] [1 1 1 1] [5 5 5 5])
+((fn [a k] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ x a))) (+ v k)) s: (count a) p: (sum (do 5)) from: t}))) 1000 2) -- (list [10 10 10 10] [10 10 10 10] [13.0 14.0 15.0 16.0] [1 1 1 1] [5 5 5 5])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ x a))) (do 1 (+ v a))) s: (count a) p: (sum (do 5)) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [21.0 22.0 23.0 24.0] [1 1 1 1] [5 5 5 5])
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (as 'F64 ((fn [q] (+ (+ x a) q)) 0))) (+ v q)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [21.0 22.0 23.0 24.0]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ a 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0))) (+ v a)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [21 22 23 24]
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ a 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0))) (abs a)) s: (count a) p: (sum (do 5)) from: t}))) 1000) -- (list [10] [10] [20] [1] [5])
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (as 'F64 ((fn [a] (+ x a)) 100))) (+ v a)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [111.0 112.0 113.0 114.0]
+;; Scalar helper lowering preserves the result height and the sibling reduction.
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) s: (count a) p: (sum (do 5)) from: t}))) 1000) -- (list [10] [10] [20] [1] [5])
+(set copyHits 0)
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ x a))) (abs a)) s: (count a) p: (sum (do (set copyHits (+ copyHits 1)) 5)) from: t}))) 1000) -- (list [10] [10] [20.0] [1] [5])
+copyHits -- 1
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ x a))) a) s: (count a) p: (sum (do 5)) from: t}))) 1000) -- (list [10] [10] [20.0] [1] [5])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ a 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0))) (do a)) s: (count a) p: (sum (do 5)) from: t}))) 1000) -- (list [10] [10] [20] [1] [5])
+;; A statement argument stays eager and runs once per row even for two reads.
+(set copyHits 0)
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ (+ x x) a))) (do (set copyHits (+ copyHits 1)) v)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [1002.0 1004.0 1006.0 1008.0]
+copyHits -- 4
+(set copyHits 0)
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] ((fn [y] ((fn [y] ((fn [y] ((fn [y] ((fn [y] ((fn [y] ((fn [y] ((fn [y] ((fn [y] ((fn [y] ((fn [y] ((fn [y] ((fn [y] ((fn [y] ((fn [y] (+ x a)) 0)) 0)) 0)) 0)) 0)) 0)) 0)) 0)) 0)) 0)) 0)) 0)) 0)) 0)) 0)) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ x a))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11.0 12.0 13.0 14.0]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ a 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+;; Inner formals still shadow outputs. Statements keep lexical captures and effects.
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (do ((fn [a] (+ x (do a))) x))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [2 4 6 8]
+(set copyHits 0)
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (do (set copyHits (+ copyHits 1)) (+ x (do a)))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [1001 1002 1003 1004]
+copyHits -- 4
+(set copyHits 0)
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x (do a))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (do (do (if true (+ x a) 0)))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (do (do ((fn [y] (+ y a)) x)))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ 0 ((fn [y] (do (+ y a))) (do x)))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (do (do (do (do (do (do (do (do (do (do (do (do (do (do (+ x a)))))))))))))))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (do (+ x a))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (do (do (+ x a)))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [a] (do (do (+ a 2)))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [3 4 5 6]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (do (do missingCopy3174 (+ x a)))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) !- name
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (if true (+ x a) 0)) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] ((fn [y] (+ y a)) x)) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [11 12 13 14]
+(set copyExpr (parse "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x (+ a 1))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval copyExpr)) -- 2080
+(set copyAllocs (at (.mem.ts (eval copyExpr)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval copyExpr)) -- 2098176
+(< (at (.mem.ts (eval copyExpr)) 'alloc-count) (+ copyAllocs 100)) -- true
+(set copyExpr 0)
+(set copyAllocs 0)
+(set t 0)
+;; A projection must not start reading the lexical a at a depth cutoff.
+(set t (table [v] (list [1 2 3 4])))
+(set deepArg (fold (fn [e i] (list (as 'SYMBOL "+") e 0)) (as 'SYMBOL "a") (til 256)))
+(set deepBody (list (as 'SYMBOL "+") (as 'SYMBOL "x") deepArg))
+(set deepCall (list (list (as 'SYMBOL "fn") ['x] deepBody) (as 'SYMBOL "v")))
+(set deepQ (dict ['a 'q 'r 's 'p 'from] (list (parse "(sum v)") (as 'SYMBOL "a") deepCall (parse "(count a)") (parse "(sum (do 5))") t)))
+((fn [a] (at (eval (list 'select deepQ)) 'r)) 1000) -- [11 12 13 14]
+(set saE (fold (fn [e i] (list (as 'SYMBOL "+") e e)) (parse "(+ x a)") (til 8)))
+(set helper (list (list (as 'SYMBOL "fn") ['x] saE) (as 'SYMBOL "v")))
+(set saQ (dict ['a 'q 'r 's 'p 'from] (list (parse "(sum v)") (as 'SYMBOL "a") helper (parse "(count a)") (parse "(sum (do 5))") t)))
+(set E (parse "(try ((fn [a] (at (eval (list 'select saQ)) 'r)) 1000) (fn [e] e))"))
+(eval E) -- [2816 3072 3328 3584]
+;; A scalar helper must keep sibling reductions together even without a count.
+((fn [a] (value (select {a: (sum v) r: ((fn [x] (+ x a)) a) p: (sum (do 5)) from: t}))) 1000) -- (list [10] [20] [5])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] (+ x a)) a) m: (sum 1) from: t}))) 1000) -- (list [10] [20] [1])
