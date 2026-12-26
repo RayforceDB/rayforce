@@ -165,6 +165,10 @@
 (drop pqs 15) -- (drop pq 15)
 (drop pqs -15) -- (drop pq -15)
 (at pqs [0 3 17]) -- (at pq [0 3 17])
+(at pqs 0) -- (at pq 0)
+(at pqs (list 0 1)) -- (at pq (list 0 1))
+(at pqs 0.0) !- type
+(at pqs true) !- type
 (first pqs) -- (first pq)
 (last pqs) -- (last pq)
 (count pqs) -- 18

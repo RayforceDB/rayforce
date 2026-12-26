@@ -6513,9 +6513,7 @@ ray_t* ray_at_fn(ray_t* vec, ray_t* idx) {
     if (ray_is_lazy(vec)) vec = ray_lazy_materialize(vec);
     /* A .parquet.scan source indexed by position is the table it reads (see
      * ray_take_fn); by symbol it is the descriptor dict, its keys and values. */
-    if (vec && vec->type == RAY_DICT && idx &&
-        (idx->type == -RAY_I64 || idx->type == -RAY_I32 || idx->type == -RAY_I16 || idx->type == -RAY_U8 ||
-         idx->type == RAY_I64 || idx->type == RAY_I32 || idx->type == RAY_I16 || idx->type == RAY_U8)) {
+    if (vec && vec->type == RAY_DICT && idx && idx->type != -RAY_SYM && idx->type != RAY_SYM) {
         ray_t* scan = ray_parquet_source_table(vec);
         if (scan) {
             if (RAY_IS_ERR(scan)) return scan;
