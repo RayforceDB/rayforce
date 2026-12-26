@@ -2076,6 +2076,14 @@ an enlisted aggregate, a string.
 
 ### Filtering with `where:`
 
+Two timestamps compare at nanosecond precision in projections and `where:`,
+even when both are constants. For example, with `T0` at midnight on
+2024-01-01 and `T1` one nanosecond later, `(if (> T1 T0) x 7)` returns
+the column `x` and `where: (> T1 T0)` keeps every row. Earlier versions
+could round the timestamps to the same value and select the other arm
+or drop every row. For coarser comparisons, truncate both timestamps
+to the intended precision before comparing them.
+
 A filter can return every column of a table, including tables wider than 256 columns. With `take: 2` it returns the first two matching rows with the same columns. The [CSV reader](../namespaces/csv.md) has its own 256-column import limit.
 
 The `where:` clause accepts any predicate expression. Predicates are pushed down through the DAG for early elimination of rows:

@@ -1,0 +1,32 @@
+;; #3259: compare each folded predicate with the scalar result broadcast to four rows.
+(set T0 2024.01.01D00:00:00.000000000)
+(set T1 2024.01.01D00:00:00.000000001)
+(set S 2024.01.01D00:00:00.000000004)
+(set t (table [x ts] (list [1 2 3 4] (+ T0 [1 2 3 4]))))
+(set projected (fn [s] (value (select {eq: (== s T0) ne: (!= s T0) lt: (< s T0) le: (<= s T0) gt: (> s T0) ge: (>= s T0) from: t}))))
+(set direct (fn [s] (list (take (== s T0) 4) (take (!= s T0) 4) (take (< s T0) 4) (take (<= s T0) 4) (take (> s T0) 4) (take (>= s T0) 4))))
+(projected T0) -- (direct T0)
+(projected T1) -- (direct T1)
+(projected S) -- (direct S)
+;; In double precision 64 ns rounds back to midnight, 65 ns rounds up.
+(projected (+ T0 64)) -- (direct (+ T0 64))
+(projected (+ T0 65)) -- (direct (+ T0 65))
+(projected (- T0 1)) -- (direct (- T0 1))
+(projected 1999.12.31D23:59:59.999999999) -- (direct 1999.12.31D23:59:59.999999999)
+
+(at (select {r: (if (> 2024.01.01D00:00:00.000000001 2024.01.01D00:00:00.000000000) x 7) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (< 2024.01.01D00:00:00.000000000 2024.01.01D00:00:00.000000001) 7 x) from: t}) 'r) -- [7 7 7 7]
+(at (select {r: (if (> S 2024.01.01D00:00:00.000000000) x 7) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (< T0 T1) 7 x) from: t}) 'r) -- [7 7 7 7]
+(at (select {r: (if (== T1 T0) x 7) from: t}) 'r) -- [7 7 7 7]
+(at (select {r: (if (== T0 T0) x 7) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> T1 T0) x 7) from: t where: (> x 2)}) 'r) -- [3 4]
+(at (select {r: (if (> T1 T0) 7 x) from: t where: (> x 2)}) 'r) -- [7 7]
+(select {from: t where: (> T1 T0)}) -- t
+(select {from: t where: (== T1 T0)}) -- (take t 0)
+
+;; The maximum is S whether computed from arithmetic or read from ts.
+(at (select {r: (if (> (max (+ T0 x)) T0) x 7) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max (+ ts 0)) T0) x 7) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max ts) T0) x 7) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (> ts T1) from: t}) 'r) -- [false true true true]
