@@ -62938,7 +62938,7 @@ static __attribute__((noinline, cold)) ray_t* if_kept_late_output(ray_t* e, ray_
     if (!src || src->type != RAY_TABLE || ray_table_nrows(src) != g_rowif_pre_rows) return NULL;
     ray_t* vecs[16];
     int n = row_globals_of(test, src, vecs, 16, false);
-    if (!n) return NULL;
+    if (n <= 0) return NULL;
     ray_t* sel = rowif_selection(nrows);
     if (!sel && nrows != g_rowif_pre_rows) return NULL;
     int64_t names[16], k = 0;
