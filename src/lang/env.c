@@ -572,6 +572,7 @@ static int32_t env_frame_lexical_count(const ray_scope_frame_t* f) {
 /* `in_callee`: the name is looked up for code a compiled frame's text
  * calls (a helper body the planner inlines), so no eval window is its
  * scope; otherwise the nearest window is, and none below it. */
+static bool env_tracked_capture(const ray_scope_frame_t* f, int32_t i);
 static ray_t* env_lexical_local_impl(int64_t sym_id, bool in_callee, bool force) {
     if (!__VM) return NULL;
     for (int32_t d = __VM->scope_depth - 1; d >= __VM->scope_base; d--) {
@@ -582,6 +583,18 @@ static ray_t* env_lexical_local_impl(int64_t sym_id, bool in_callee, bool force)
         int32_t n = env_frame_lexical_count(f);
         for (int32_t i = 0; i < n; i++) {
             if (f->keys[i] != sym_id) continue;
+            /* While an aggregate's argument runs once over the query's
+             * whole columns, its reads counted (ray_env_row_track_frame,
+             * #3164), a closure it calls that captured one of those
+             * columns (colcap, or wincap in a compiled closure's window)
+             * holds that column, no caller's local: as the query frame it
+             * came from, it never eclipses a column of a query nested in
+             * the closure's body, (fn [] (select {y: v from: u})) reads
+             * u's v.  A row's cell captured, or a closure called anywhere
+             * else, keeps hiding it, as before. */
+            if (RAY_UNLIKELY(ray_env_row_track_frame >= 0) && d > ray_env_row_track_frame &&
+                f->vals[i] && !ray_is_atom(f->vals[i]) && env_tracked_capture(f, i))
+                return NULL;
             ray_t* v = f->vals[i];
             if (force && v && ray_is_lazy(v) && RAY_LAZY_GRAPH(v) != RAY_LAZY_G_FAILED) {
                 /* The planner takes the value a local holds to decide a plan
@@ -1351,12 +1364,56 @@ static inline ray_t* env_global_lookup(int64_t sym_id) {
     return atomic_load_explicit(&p->val[sym_id & (ENV_PAGE_CELLS - 1)], memory_order_acquire);
 }
 
+/* The frame whose bindings' reads are counted, -1 for none, and their
+ * count: a keyless select's aggregate learns whether its argument's run
+ * read the query's columns (src/ops/query.c, #3164). */
+_Thread_local int32_t ray_env_row_track_frame = -1;
+_Thread_local uint64_t ray_env_row_reads;
+/* The frames of the enclosing counts, a query nested in an argument whose
+ * reads are counted counting its own (ray_env_row_track_frame), and the
+ * reads made of them meanwhile: still reads of the enclosing argument. */
+_Thread_local int32_t ray_env_row_outer[RAY_ENV_ROW_OUTER_MAX];
+_Thread_local int32_t ray_env_row_outer_n;
+_Thread_local uint64_t ray_env_row_outer_reads;
+
+/* Is binding `i` of `f`, a frame above the counted one, a closure's capture
+ * of one of the counted frame's columns?  Marked so (colcap, wincap) in the
+ * 64 slots the masks hold; past them, the very value the counted frame
+ * binds under that name, which a capture of the column holds (#3164). */
+static bool env_tracked_capture(const ray_scope_frame_t* f, int32_t i) {
+    if (i < 64) return ((f->colcap | f->wincap) >> i) & 1;
+    ray_t* v = f->vals[i];
+    int32_t t = ray_env_row_track_frame;
+    if (!v || ray_is_atom(v) || t < __VM->scope_base || t >= __VM->scope_depth) return false;
+    const ray_scope_frame_t* q = &__VM->scope_stack[t];
+    for (int32_t j = 0; j < q->count; j++)
+        if (q->keys[j] == f->keys[i]) return q->vals[j] == v;
+    return false;
+}
+
+/* A value read of binding `i` of frame `d`, `f`, while reads are counted:
+ * one of the counted frame's, or of a capture of its column; or one of an
+ * enclosing count's frame (ray_env_row_outer). */
+static __attribute__((noinline)) void env_count_read(const ray_scope_frame_t* f, int32_t d, int32_t i) {
+    int32_t t = ray_env_row_track_frame;
+    if (d == t || (d > t && env_tracked_capture(f, i))) {
+        ray_env_row_reads++;
+        return;
+    }
+    for (int32_t k = 0; d < t && k < ray_env_row_outer_n; k++)
+        if (ray_env_row_outer[k] == d) {
+            ray_env_row_outer_reads++;
+            return;
+        }
+}
+
 /* `rows`, when given, is set when the value is a query source column (or
  * its cell) read through a helper's call frame.  `in_callee`: the lookup
  * is made by compiled code, whose own names are slots, so an `eval`
  * window on the stack belongs to a caller; the tree walker gets there
  * once it passes a lambda call's frame (`lexical`). */
-RAY_INLINE ray_t* env_lookup_flat_walk(int64_t sym_id, uint8_t* rows, bool in_callee, int32_t skip, ray_t** owned) {
+RAY_INLINE ray_t* env_lookup_flat_walk(int64_t sym_id, uint8_t* rows, bool in_callee, int32_t skip, ray_t** owned,
+                                        bool counted) {
     /* FFI/embedding callers reach this on threads that never bound a VM
      * (cf. ray_env_get_local, already guarded). Such a thread has no
      * local scopes; global bindings must still resolve. */
@@ -1372,6 +1429,11 @@ RAY_INLINE ray_t* env_lookup_flat_walk(int64_t sym_id, uint8_t* rows, bool in_ca
             for (int32_t i = 0; i < f->count; i++) {
                 if (f->keys[i] != sym_id) continue;
                 if (rows) *rows = outer ? RAY_ROWS_OUTER : f->rows[i];
+                /* a value read, not a planner's probe of the name, of the
+                 * counted frame, of a capture of its column a closure
+                 * called since binds, or of an enclosing count's frame
+                 * (env_count_read, #3164) */
+                if (counted && RAY_UNLIKELY(ray_env_row_track_frame >= 0)) env_count_read(f, d, i);
                 return f->vals[i];
             }
             /* The text's own window is the one nearest it; a window below
@@ -1400,14 +1462,22 @@ RAY_INLINE ray_t* env_lookup_flat_walk(int64_t sym_id, uint8_t* rows, bool in_ca
 /* The ordinary walk: `owned` is a constant NULL, so the group read below
  * folds away and plain lookups keep their cost (#3184). */
 static ray_t* env_lookup_flat_from(int64_t sym_id, uint8_t* rows, bool in_callee, int32_t skip) {
-    return env_lookup_flat_walk(sym_id, rows, in_callee, skip, NULL);
+    return env_lookup_flat_walk(sym_id, rows, in_callee, skip, NULL, false);
+}
+
+/* The same walk for the evaluator's read of a name's value (env_resolve_impl,
+ * ray_env_resolve_bound): only such a read counts in ray_env_row_reads, never
+ * a lookup the planner makes to judge a name (ray_env_get), so a nested
+ * query's probe of a name the outer query binds reads nothing (#3164). */
+static ray_t* env_lookup_flat_read(int64_t sym_id, uint8_t* rows, bool in_callee) {
+    return env_lookup_flat_walk(sym_id, rows, in_callee, 0, NULL, true);
 }
 
 /* The same walk for a value read inside `eval` text that a grouped query
  * runs: a column the text names may load from the query's group (#3184).
  * Kept out of line so only that case pays for it. */
 static __attribute__((noinline, cold)) ray_t* env_lookup_flat_eval(int64_t sym_id, uint8_t* rows, bool in_callee, ray_t** owned) {
-    return env_lookup_flat_walk(sym_id, rows, in_callee, 0, owned);
+    return env_lookup_flat_walk(sym_id, rows, in_callee, 0, owned, true);
 }
 
 static ray_t* env_lookup_flat_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
@@ -1441,6 +1511,18 @@ ray_t* ray_env_get(int64_t sym_id) {
  * the scope stack, so an `eval` window there is not its scope. */
 ray_t* ray_env_get_compiled(int64_t sym_id) {
     return env_get_impl(sym_id, true);
+}
+
+/* ray_env_get (ray_env_get_compiled when `in_callee`) of a name whose value
+ * the planner takes as data, a const node of a query's free name: a read,
+ * counted as the evaluator's is (env_lookup_flat_read), so a nested query
+ * reading a column the outer query binds reads it (#3164). */
+ray_t* ray_env_get_read(int64_t sym_id, bool in_callee) {
+    if (RAY_UNLIKELY(ray_env_row_track_frame >= 0) && !ray_sym_is_dotted(sym_id)) {
+        ray_t* flat = env_lookup_flat_read(sym_id, NULL, in_callee);
+        if (flat) return flat;
+    }
+    return env_get_impl(sym_id, in_callee);
 }
 
 static ray_t* env_get_impl(int64_t sym_id, bool in_callee) {
@@ -1567,7 +1649,7 @@ static ray_t* env_resolve_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
         flat = env_lookup_flat_eval(sym_id, rows, in_callee, head ? NULL : &owned);
         if (owned) return owned;
     } else {
-        flat = env_lookup_flat_impl(sym_id, rows, in_callee);
+        flat = env_lookup_flat_read(sym_id, rows, in_callee);
     }
     if (flat) { ray_retain(flat); return flat; }
     if (!ray_sym_is_dotted(sym_id)) return NULL;
@@ -1576,7 +1658,7 @@ static ray_t* env_resolve_impl(int64_t sym_id, uint8_t* rows, bool in_callee) {
     int n = ray_sym_segs(sym_id, &segs);
     if (n < 2) return NULL;
 
-    ray_t* root = env_lookup_flat_impl(segs[0], rows, in_callee);
+    ray_t* root = env_lookup_flat_read(segs[0], rows, in_callee);
     if (__builtin_expect(root && ray_is_lazy(root), 0)) {
         root = env_force_binding(segs[0], root);
         if (RAY_IS_ERR(root)) return root;       /* owned: the root's forcing failed */
@@ -1781,13 +1863,13 @@ ray_t* ray_env_path_get_if(ray_t* head, int64_t sym_id, bool (*admit)(ray_t*)) {
  * as OP_RESOLVE's. */
 ray_t* ray_env_resolve_bound(int64_t sym_id, uint8_t* rows, const int64_t* bidx, ray_t* const* bval, int nb) {
     if (rows) *rows = 0;
-    ray_t* flat = env_lookup_flat_impl(sym_id, rows, true);
+    ray_t* flat = env_lookup_flat_read(sym_id, rows, true);
     if (rows) *rows &= (uint8_t)~RAY_ROWS_MARKS;
     if (flat) { ray_retain(flat); return flat; }
     const int64_t* segs;
     int n = ray_sym_segs(sym_id, &segs);
     if (n < 2) return NULL;
-    ray_t* root = env_lookup_flat_impl(segs[0], rows, true);
+    ray_t* root = env_lookup_flat_read(segs[0], rows, true);
     if (rows) *rows &= (uint8_t)~RAY_ROWS_MARKS;
     if (__builtin_expect(root && ray_is_lazy(root), 0)) {
         root = env_force_binding(segs[0], root);
@@ -2177,6 +2259,7 @@ static inline ray_err_t env_frame_put(ray_scope_frame_t* f, int64_t sym_id, ray_
         if (val == NULL) {
             f->noted = 0;   /* the keys after it shift */
             f->colcap = 0;
+            f->wincap = 0;
             if (f->vals[i]) ray_release(f->vals[i]);
             for (int32_t j = i; j + 1 < f->count; j++) {
                 f->keys[j] = f->keys[j + 1];
@@ -2944,6 +3027,7 @@ static ray_err_t env_push_scope(uint8_t kind) {
     f->shadows_cap = RAY_FRAME_SHADOWS;
     f->noted = 0;
     f->colcap = 0;
+    f->wincap = 0;
     f->names = __VM->scope_depth > 0 ? f[-1].names : 0;
     if (kind == RAY_SCOPE_QUERY) {
         if (++g_query_serial == 0) ++g_query_serial;   /* never 0 */
@@ -3131,6 +3215,33 @@ static __attribute__((noinline, cold)) ray_err_t env_bind_do_window(const int64_
     return RAY_OK;
 }
 
+/* A compiled closure's window `f` (ray_env_scope_bind) binds its slots: a
+ * slot still holding a capture of a query's column (RAY_CAP_COLUMN, while
+ * that query is the innermost one) is marked wincap, so a query nested in
+ * the code the window runs reads its own table's column of that name, and
+ * a read of the capture counts as one of the column (#3164). */
+static void env_window_colcap(ray_scope_frame_t* f, ray_t* lam) {
+    ray_t* cap = LAMBDA_CLOSURE(lam);
+    ray_t* flags = LAMBDA_CAPROWS(lam);
+    ray_t* keys = cap && cap->type == RAY_DICT ? ray_dict_keys(cap) : NULL;
+    ray_t* vals = keys ? ray_dict_vals(cap) : NULL;
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || keys->len != vals->len ||
+        !flags || flags->type != RAY_U8 || flags->len != keys->len ||
+        !LAMBDA_CAPQ(lam) || LAMBDA_CAPQ(lam) != ray_env_query_serial())
+        return;
+    const uint8_t* fl = (const uint8_t*)ray_data(flags);
+    for (int64_t k = 0; k < keys->len; k++) {
+        if (!(fl[k] & RAY_CAP_COLUMN)) continue;
+        int64_t sym = ray_read_sym(ray_data(keys), k, RAY_SYM, keys->attrs);
+        ray_t* v = ((ray_t**)ray_data(vals))[k];
+        for (int32_t j = 0; j < f->count && j < 64; j++)
+            if (f->keys[j] == sym) {
+                if (f->vals[j] == v) f->wincap |= UINT64_C(1) << j;   /* not rebound since */
+                break;
+            }
+    }
+}
+
 /* Materialize compiled-lambda locals into a fresh scope frame — the
  * compiled counterpart of call_lambda's tree-walk frame.  A runtime
  * special form re-evaluates its argument ASTs via ray_eval, which
@@ -3175,6 +3286,8 @@ ray_err_t ray_env_scope_bind(const int64_t* syms, int32_t n, ray_t** slots,
     f->slot_rows = rows;
     f->slot_count = n;
     f->table_from = f->count;   /* a lexical frame's: the count bound (env_spill_window) */
+    if (RAY_UNLIKELY(self_obj && self_obj->type == RAY_LAMBDA && LAMBDA_CAPROWS(self_obj)))
+        env_window_colcap(f, self_obj);
     return RAY_OK;
 }
 
