@@ -2797,7 +2797,8 @@ For example, if `(if (> i 2) (inc1 d) d)` produces dates with day offsets
 `[2 4 2 4]`, wrapping it in `avg` of `min` gives `2.0`, and `med` of `last`
 gives `4.0`. Both previously gave `3.0`. This change applies only to
 temporal cells. A literal sibling can still make the helper run once on
-the column instead of once per selected row.
+the column instead of once per selected row, except for the direct
+`avg` of `first` conditional described below.
 
 A standalone `avg` or `med` could previously run a scalar guard and the
 selected helper per row, then reduce all those values. The helper's result
@@ -2816,6 +2817,71 @@ previously summed repeated copies of the value, even without a sibling.
 Use the inner `first`, `last`, `min` or `max` directly to keep the temporal type
 and exact nanoseconds. Remove any workaround for the former `med` error.
 Calls on temporal atoms outside a query are unchanged.
+
+In a keyless select, when the condition reads a row and the arms call
+helpers with side effects, `(avg (first (if (> i 0) (h i) (f i))))` runs
+only the selected helper for each row kept by `where:`, in order.
+When both arms compute numeric cells, `avg` averages the non-null per-row values. For
+temporal results, `first` selects the first non-null cell before conversion
+to F64. The first selected error stops the
+query. For example, if the first row selects `(abs i i)`, its `arity`
+error takes precedence over a helper that raises on a later row.
+
+With no rows, a valid expression gives `0Nf` without calling predicate
+helpers or evaluating either arm. Leading scalar guards and the first row
+test still check arguments. For example, `(> (max i))` and `(check (> i))`
+raise `arity`, and `(check unknownName)` raises `name` when `check` is a
+helper and `unknownName` is undefined. Both `(check i i)` for a unary
+helper and `(> (check i))` raise `arity` without calling `check`. The same
+argument checks apply to helpers written inline.
+
+An aggregate in a row test uses all the retained rows. For example, with
+`where: (> i 1)`, both `[1 3 2]` and `[1 2 3]` give `(avg i)` of `2.5`.
+The first retained row therefore takes the then arm of `(> i (avg i))`
+for the first input and the else arm for the second.
+
+For example, if `h` increments a counter and returns `(+ i 1)`, then
+`i` of `[1 2 3]` gives `3.0` and three increments, even with `n: 7` before
+or after the aggregate. With pure arithmetic arms `(+ i 1)` and `(+ i 10)`,
+the conditional runs on columns and `first` takes the first non-null value, giving
+`2.0` for the same rows. It also gives `2.0` if the unused arm calls a
+helper that raises an error directly or through another helper. On empty
+input that helper stays skipped. With `v` of `[0Nl 2 4]`, selecting `v` for
+all three rows gives `2.0`. Selecting `(take i 2)` raises `length` because
+two values cannot supply three rows.
+
+A nested `if` chooses among rows that reach it. For example, on
+`[1 2 3]`, `(if (> i 1) (if (> i 1) i (fail i)) (max i))` gives
+`[3 2 3]` without calling the raising helper `fail`. The outer else
+arm still sees all three rows, so replacing `(max i)` with `(take i 2)`
+raises `length`. A named helper containing the inner test also skips rows
+that did not reach it.
+
+When a selected arm indexes, reshapes or reduces the retained column,
+`first` takes the first non-null value of the combined result. For example,
+on `[1 2 3]`, `(avg (first (if (> i 1) (h i) (sum i))))` gives `6.0`.
+The first row selects the sum of all three values. The next two rows
+still call `h` in order. Replacing the sum with `(take i 2)` raises
+`length` before either call. With `(> i 0)`, the unused `take` has no
+effect and the three calls to `h` give an average of `3.0`.
+
+In this aggregate, a leading scalar test such as `(> (max i) 2)` runs
+once over the retained column, whether or not a row test follows.
+A helper that returns `(> (max x) 2)` for argument `x` also decides once
+when called on `i`. A helper returning `(> x 1)` tests each row, whether
+named or written inline.
+A selected helper with no row test receives the column once. A nested
+row test still makes its choice per row, including inside a selected
+helper. For example, on `[1 2 3]`,
+`(avg (first (if (> (max i) 2) (h i) (f i))))` gives `2.0` with one call
+to `h` and no calls to `f`, alone or beside `n: 7`. Previously, the
+standalone aggregate could test each row separately. To keep per-row
+decisions, use a row test such as `(> i 2)` instead.
+
+A preceding literal output such as `n: 7` supplies the same value to every row that
+reads it. A preceding row output such as `m: i` supplies its value for the
+current row. With both outputs, in either order, `(> m 1)` selects the
+same rows as `(> i 1)` and a leading `(> n 1)` still decides once.
 
 A keyless select gives every aggregate the argument `by:` gives its one
 group, whichever route evaluates it: builtin calls over the columns, such as

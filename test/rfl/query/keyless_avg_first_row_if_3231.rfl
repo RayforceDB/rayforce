@@ -1,0 +1,616 @@
+;; @also-unfused
+;; #3231. Record each call's row, positive for then and negative for else.
+;; Record only the first input so a single vector call cannot mimic three calls.
+;; The leading zero keeps even the empty trace a typed vector.
+(set t (table [i] (list [1 2 3])))
+(set emptyT (take t 0))
+(set calls [0])
+(set h (fn [x] (set calls (concat calls (first x))) (+ x 1)))
+(set f (fn [x] (set calls (concat calls (- 0 (first x)))) (+ x 10)))
+(set bad (fn [x] (set calls (concat calls (first x))) (raise "positive")))
+(set fail (fn [x] (set calls (concat calls (- 0 (first x)))) (raise "boom")))
+(set traceCalls (fn [] (let seen calls) (set calls [0]) seen))
+(set lone (fn [x] (table [r] (list (enlist x)))))
+(set after (fn [x] (table [r n] (list (enlist x) [7]))))
+(set before (fn [x] (table [n r] (list [7] (enlist x)))))
+(set message (fn [e] e))
+
+(select {r: (avg (first (if (> i 0) (h i) (fail i)))) from: t}) -- (lone 3.0)
+(traceCalls) -- [0 1 2 3]
+(select {r: (avg (first (if (> i 0) (h i) (fail i)))) n: 7 from: t}) -- (after 3.0)
+(traceCalls) -- [0 1 2 3]
+(select {n: 7 r: (avg (first (if (> i 0) (h i) (fail i)))) from: t}) -- (before 3.0)
+(traceCalls) -- [0 1 2 3]
+
+(select {r: (avg (first (if (> i 0) (h i) (f i)))) from: t}) -- (lone 3.0)
+(traceCalls) -- [0 1 2 3]
+(select {r: (avg (first (if (> i 0) (h i) (f i)))) n: 7 from: t}) -- (after 3.0)
+(traceCalls) -- [0 1 2 3]
+(select {n: 7 r: (avg (first (if (> i 0) (h i) (f i)))) from: t}) -- (before 3.0)
+(traceCalls) -- [0 1 2 3]
+
+(select {r: (avg (first (if (> i 4) (bad i) (f i)))) from: t}) -- (lone 12.0)
+(traceCalls) -- [0 -1 -2 -3]
+(select {r: (avg (first (if (> i 4) (bad i) (f i)))) n: 7 from: t}) -- (after 12.0)
+(traceCalls) -- [0 -1 -2 -3]
+(select {n: 7 r: (avg (first (if (> i 4) (bad i) (f i)))) from: t}) -- (before 12.0)
+(traceCalls) -- [0 -1 -2 -3]
+
+(select {r: (avg (first (if (> i 1) (h i) (f i)))) from: t}) -- (lone 6.0)
+(traceCalls) -- [0 -1 2 3]
+(select {r: (avg (first (if (> i 1) (h i) (f i)))) n: 7 from: t}) -- (after 6.0)
+(traceCalls) -- [0 -1 2 3]
+(select {n: 7 r: (avg (first (if (> i 1) (h i) (f i)))) from: t}) -- (before 6.0)
+(traceCalls) -- [0 -1 2 3]
+
+(select {r: (avg (first (if (> i 1) (h i) (f i)))) from: t where: (< i 3)}) -- (lone 7.0)
+(traceCalls) -- [0 -1 2]
+(select {r: (avg (first (if (> i 1) (h i) (f i)))) n: 7 from: t where: (< i 3)}) -- (after 7.0)
+(traceCalls) -- [0 -1 2]
+(select {n: 7 r: (avg (first (if (> i 1) (h i) (f i)))) from: t where: (< i 3)}) -- (before 7.0)
+(traceCalls) -- [0 -1 2]
+
+(select {r: (avg (first (if (> i 1) (h i) (fail i)))) from: t where: (> i 1)}) -- (lone 3.5)
+(traceCalls) -- [0 2 3]
+(select {r: (avg (first (if (> i 1) (h i) (fail i)))) n: 7 from: t where: (> i 1)}) -- (after 3.5)
+(traceCalls) -- [0 2 3]
+(select {n: 7 r: (avg (first (if (> i 1) (h i) (fail i)))) from: t where: (> i 1)}) -- (before 3.5)
+(traceCalls) -- [0 2 3]
+
+(select {r: (avg (first (if (> i 0) (h i) (fail i)))) from: emptyT}) -- (lone 0Nf)
+(traceCalls) -- [0]
+(select {r: (avg (first (if (> i 0) (h i) (fail i)))) n: 7 from: emptyT}) -- (after 0Nf)
+(traceCalls) -- [0]
+(select {n: 7 r: (avg (first (if (> i 0) (h i) (fail i)))) from: emptyT}) -- (before 0Nf)
+(traceCalls) -- [0]
+
+(select {r: (avg (first (if (> i 0) (h i) (fail i)))) from: t where: (> i 3)}) -- (lone 0Nf)
+(traceCalls) -- [0]
+(select {r: (avg (first (if (> i 0) (h i) (fail i)))) n: 7 from: t where: (> i 3)}) -- (after 0Nf)
+(traceCalls) -- [0]
+(select {n: 7 r: (avg (first (if (> i 0) (h i) (fail i)))) from: t where: (> i 3)}) -- (before 0Nf)
+(traceCalls) -- [0]
+
+(try (select {r: (avg (first (if (< i 3) (h i) (fail i)))) from: t}) message) -- "boom"
+(traceCalls) -- [0 1 2 -3]
+(try (select {r: (avg (first (if (< i 3) (h i) (fail i)))) n: 7 from: t}) message) -- "boom"
+(traceCalls) -- [0 1 2 -3]
+(try (select {n: 7 r: (avg (first (if (< i 3) (h i) (fail i)))) from: t}) message) -- "boom"
+(traceCalls) -- [0 1 2 -3]
+
+(try (select {r: (avg (first (if (> i 1) (bad i) (fail i)))) from: t}) message) -- "boom"
+(traceCalls) -- [0 -1]
+(try (select {r: (avg (first (if (> i 1) (bad i) (fail i)))) n: 7 from: t}) message) -- "boom"
+(traceCalls) -- [0 -1]
+(try (select {n: 7 r: (avg (first (if (> i 1) (bad i) (fail i)))) from: t}) message) -- "boom"
+(traceCalls) -- [0 -1]
+
+(try (select {r: (avg (first (if (> i 2) (bad i) (fail i)))) from: t where: (> i 1)}) message) -- "boom"
+(traceCalls) -- [0 -2]
+(try (select {r: (avg (first (if (> i 2) (bad i) (fail i)))) n: 7 from: t where: (> i 1)}) message) -- "boom"
+(traceCalls) -- [0 -2]
+(try (select {n: 7 r: (avg (first (if (> i 2) (bad i) (fail i)))) from: t where: (> i 1)}) message) -- "boom"
+(traceCalls) -- [0 -2]
+
+(try (select {r: (avg (first (if (> i 1) (bad i) (fail i)))) from: t where: (> i 1)}) message) -- "positive"
+(traceCalls) -- [0 2]
+(try (select {r: (avg (first (if (> i 1) (bad i) (fail i)))) n: 7 from: t where: (> i 1)}) message) -- "positive"
+(traceCalls) -- [0 2]
+(try (select {n: 7 r: (avg (first (if (> i 1) (bad i) (fail i)))) from: t where: (> i 1)}) message) -- "positive"
+(traceCalls) -- [0 2]
+
+;; Pure arithmetic still takes first of the blended column.
+
+(select {r: (avg (first (if (> i 0) (+ i 1) (+ i 10)))) from: t}) -- (lone 2.0)
+(select {r: (avg (first (if (> i 0) (+ i 1) (+ i 10)))) n: 7 from: t}) -- (after 2.0)
+(select {n: 7 r: (avg (first (if (> i 0) (+ i 1) (+ i 10)))) from: t}) -- (before 2.0)
+
+;; The aggregate heads can be aliases. A scalar test still runs once.
+(set A avg)
+(set F first)
+(select {n: 7 r: (A (F (if (> i 0) (h i) (fail i)))) from: t}) -- (before 3.0)
+(traceCalls) -- [0 1 2 3]
+(select {r: (avg (first (if (> (max i) 0) (h i) (fail i)))) n: 7 from: t}) -- (after 2.0)
+(traceCalls) -- [0 1]
+
+;; A preceding scalar has one cell even when the source has many rows.
+(select {n: 7 r: (avg (first (if (> i 0) (h n) (fail i)))) from: t}) -- (before 8.0)
+(traceCalls) -- [0 7 7 7]
+(select {n: 7 r: (avg (first (if (> i 0) (h n) (fail i)))) from: t where: (> i 1)}) -- (before 8.0)
+(traceCalls) -- [0 7 7]
+(select {n: 7 r: (avg (first (if (> i 0) (h n) (fail i)))) from: t where: (> i 3)}) -- (before 0Nf)
+(traceCalls) -- [0]
+
+;; A winning scalar guard takes its arm once over the kept column.
+(select {r: (avg (first (if (> (max i) 2) (h i) (> i 1) (bad i) (fail i)))) from: t}) -- (lone 2.0)
+(traceCalls) -- [0 1]
+(select {r: (avg (first (if (> (max i) 2) (h i) (> i 1) (bad i) (fail i)))) n: 7 from: t}) -- (after 2.0)
+(traceCalls) -- [0 1]
+(select {n: 7 r: (avg (first (if (> (max i) 2) (h i) (> i 1) (bad i) (fail i)))) from: t}) -- (before 2.0)
+(traceCalls) -- [0 1]
+
+(select {r: (avg (first (if (> (max i) 2) (h i) (> i 1) (bad i) (fail i)))) from: t where: (> i 1)}) -- (lone 3.0)
+(traceCalls) -- [0 2]
+(select {r: (avg (first (if (> (max i) 2) (h i) (> i 1) (bad i) (fail i)))) n: 7 from: t where: (> i 1)}) -- (after 3.0)
+(traceCalls) -- [0 2]
+(select {n: 7 r: (avg (first (if (> (max i) 2) (h i) (> i 1) (bad i) (fail i)))) from: t where: (> i 1)}) -- (before 3.0)
+(traceCalls) -- [0 2]
+
+(try (select {r: (avg (first (if (> (max i) 2) (h i) (> i 1) (bad i) (fail i)))) from: t where: (< i 3)}) message) -- "boom"
+(traceCalls) -- [0 -1]
+(try (select {r: (avg (first (if (> (max i) 2) (h i) (> i 1) (bad i) (fail i)))) n: 7 from: t where: (< i 3)}) message) -- "boom"
+(traceCalls) -- [0 -1]
+(try (select {n: 7 r: (avg (first (if (> (max i) 2) (h i) (> i 1) (bad i) (fail i)))) from: t where: (< i 3)}) message) -- "boom"
+(traceCalls) -- [0 -1]
+
+(select {r: (avg (first (if (> (max i) 2) (h i) (> i 1) (bad i) (fail i)))) from: t where: (> i 3)}) -- (lone 0Nf)
+(traceCalls) -- [0]
+(select {r: (avg (first (if (> (max i) 2) (h i) (> i 1) (bad i) (fail i)))) n: 7 from: t where: (> i 3)}) -- (after 0Nf)
+(traceCalls) -- [0]
+(select {n: 7 r: (avg (first (if (> (max i) 2) (h i) (> i 1) (bad i) (fail i)))) from: t where: (> i 3)}) -- (before 0Nf)
+(traceCalls) -- [0]
+
+;; A helper that only raises must still be lazy. Keep first of the arithmetic column.
+(set err (fn [x] (raise "err")))
+(select {r: (avg (first (if (> i 0) (+ i 1) (err i)))) from: t}) -- (lone 2.0)
+(select {r: (avg (first (if (> i 0) (+ i 1) (err i)))) n: 7 from: t}) -- (after 2.0)
+(select {n: 7 r: (avg (first (if (> i 0) (+ i 1) (err i)))) from: t}) -- (before 2.0)
+
+(select {r: (avg (first (if (> i 0) (+ i 1) (err i)))) from: t where: (> i 1)}) -- (lone 3.0)
+(select {r: (avg (first (if (> i 0) (+ i 1) (err i)))) n: 7 from: t where: (> i 1)}) -- (after 3.0)
+(select {n: 7 r: (avg (first (if (> i 0) (+ i 1) (err i)))) from: t where: (> i 1)}) -- (before 3.0)
+
+(select {r: (avg (first (if (> i 0) (+ i 1) (err i)))) from: t where: (> i 3)}) -- (lone 0Nf)
+(select {r: (avg (first (if (> i 0) (+ i 1) (err i)))) n: 7 from: t where: (> i 3)}) -- (after 0Nf)
+(select {n: 7 r: (avg (first (if (> i 0) (+ i 1) (err i)))) from: t where: (> i 3)}) -- (before 0Nf)
+
+(try (select {r: (avg (first (if (< i 3) (+ i 1) (err i)))) from: t}) message) -- "err"
+(try (select {r: (avg (first (if (< i 3) (+ i 1) (err i)))) n: 7 from: t}) message) -- "err"
+(try (select {n: 7 r: (avg (first (if (< i 3) (+ i 1) (err i)))) from: t}) message) -- "err"
+
+;; A scalar test with effects runs once, even when control reaches the row test.
+(set guard (fn [x] (set calls (concat calls x)) (> x 2)))
+(select {n: 7 r: (avg (first (if (guard (max i)) (h i) (> i 1) (bad i) (fail i)))) from: t}) -- (before 2.0)
+(traceCalls) -- [0 3 1]
+(select {r: (avg (first (if (guard (max i)) (h i) (> i 1) (h i) (f i)))) n: 7 from: t where: (< i 3)}) -- (after 7.0)
+(traceCalls) -- [0 2 -1 2]
+
+;; A scalar guard also decides once when no row test follows.
+(select {r: (avg (first (if (> (max i) 2) (h i) (f i)))) from: t}) -- (lone 2.0)
+(traceCalls) -- [0 1]
+(select {r: (avg (first (if (> (max i) 2) (h i) (f i)))) n: 7 from: t}) -- (after 2.0)
+(traceCalls) -- [0 1]
+(select {n: 7 r: (avg (first (if (> (max i) 2) (h i) (f i)))) from: t}) -- (before 2.0)
+(traceCalls) -- [0 1]
+
+(select {r: (avg (first (if (> (max i) 2) (h i) (fail i)))) from: t}) -- (lone 2.0)
+(traceCalls) -- [0 1]
+(select {r: (avg (first (if (> (max i) 2) (h i) (fail i)))) n: 7 from: t}) -- (after 2.0)
+(traceCalls) -- [0 1]
+(select {n: 7 r: (avg (first (if (> (max i) 2) (h i) (fail i)))) from: t}) -- (before 2.0)
+(traceCalls) -- [0 1]
+
+;; Filtering changes the guard and only the selected arm sees the column.
+(select {r: (avg (first (if (guard (max i)) (bad i) (f i)))) from: t where: (< i 3)}) -- (lone 11.0)
+(traceCalls) -- [0 2 -1]
+(select {r: (avg (first (if (guard (max i)) (h i) (abs i i)))) from: t}) -- (lone 2.0)
+(traceCalls) -- [0 3 1]
+(try (select {r: (avg (first (if (guard (max i)) (bad i) (fail i)))) from: t}) message) -- "positive"
+(traceCalls) -- [0 3 1]
+(select {r: (avg (first (if (> (max i) 2) (h i) (fail i)))) from: emptyT}) -- (lone 0Nf)
+(traceCalls) -- [0]
+
+;; Earlier outputs are part of the row scope, including a boolean used directly.
+(select {m: i r: (avg (first (if (> m 1) (h i) (> i 0) (f i) (fail i)))) from: t}) -- (table [m r] (list [1 2 3] [6.0 6.0 6.0]))
+(traceCalls) -- [0 -1 2 3]
+(at (select {m: i r: (avg (first (if (> m 1) (h i) (f i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(traceCalls) -- [0 -1 2 3]
+(at (select {m: (* i 1) r: (avg (first (if (> m 1) (h i) (> i 0) (f i) (fail i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(traceCalls) -- [0 -1 2 3]
+(at (select {m: (> i 1) r: (avg (first (if m (h i) (> i 0) (f i) (fail i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(traceCalls) -- [0 -1 2 3]
+(at (select {m: (> i 1) r: (avg (first (if m (h i) (f i)))) from: t where: (< i 3)}) 'r) -- [7.0 7.0]
+(traceCalls) -- [0 -1 2]
+
+;; Raising helpers need not consist of a single direct raise.
+(set err2 (fn [x] (err x)))
+(set e4 (fn [x] (let y (+ x 1)) (raise "e4")))
+(select {r: (avg (first (if (> i 0) (+ i 1) (err2 i)))) from: t}) -- (lone 2.0)
+(select {r: (avg (first (if (> i 0) (+ i 1) (err2 i)))) n: 7 from: t}) -- (after 2.0)
+(select {n: 7 r: (avg (first (if (> i 0) (+ i 1) (err2 i)))) from: t}) -- (before 2.0)
+(select {r: (avg (first (if (> i 0) (+ i 1) (e4 i)))) from: t}) -- (lone 2.0)
+(select {r: (avg (first (if (> i 0) (+ i 1) (e4 i)))) n: 7 from: t}) -- (after 2.0)
+(select {n: 7 r: (avg (first (if (> i 0) (+ i 1) (e4 i)))) from: t}) -- (before 2.0)
+(select {r: (avg (first (if (> i 0) (+ i 1) (err2 i)))) n: 7 from: t where: (> i 1)}) -- (after 3.0)
+(select {n: 7 r: (avg (first (if (> i 0) (+ i 1) (e4 i)))) from: t where: (> i 3)}) -- (before 0Nf)
+(try (select {n: 7 r: (avg (first (if (< i 3) (+ i 1) (err2 i)))) from: t}) message) -- "err"
+(try (select {r: (avg (first (if (< i 3) (+ i 1) (e4 i)))) n: 7 from: t}) message) -- "e4"
+
+;; A scalar output used as a guard still decides once.
+(select {n: 7 r: (avg (first (if (> n 1) (h i) (> i 1) (bad i) (fail i)))) from: t}) -- (before 2.0)
+(traceCalls) -- [0 1]
+(select {n: 7 r: (avg (first (if (> n 9) (bad i) (> i 1) (h i) (f i)))) from: t}) -- (before 6.0)
+(traceCalls) -- [0 -1 2 3]
+
+;; Keep the earlier projection in scope with a literal on either side.
+(at (select {n: 7 m: i r: (avg (first (if (> m 1) (h i) (> i 0) (f i) (fail i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(traceCalls) -- [0 -1 2 3]
+(at (select {m: i r: (avg (first (if (> m 1) (h i) (> i 0) (f i) (fail i)))) n: 7 from: t}) 'r) -- [6.0 6.0 6.0]
+(traceCalls) -- [0 -1 2 3]
+(at (select {n: 7 m: (> i 1) r: (avg (first (if m (h i) (> i 0) (f i) (fail i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(traceCalls) -- [0 -1 2 3]
+(at (select {m: (> i 1) r: (avg (first (if m (h i) (> i 0) (f i) (fail i)))) n: 7 from: t}) 'r) -- [6.0 6.0 6.0]
+(traceCalls) -- [0 -1 2 3]
+
+;; Predicate and arm effects interleave. The third predicate must never run.
+(set pred (fn [x] (set calls (concat calls (+ x 10))) (> x 1)))
+(try (select {n: 7 r: (avg (first (if (pred i) (bad i) (f i)))) from: t}) message) -- "positive"
+(traceCalls) -- [0 11 -1 12 2]
+(try (select {r: (avg (first (if (pred i) (bad i) (f i)))) n: 7 from: t}) message) -- "positive"
+(traceCalls) -- [0 11 -1 12 2]
+
+;; A single row test must see m even after a one-cell output.
+(at (select {n: 7 m: i r: (avg (first (if (> m 0) (h i) (fail i)))) from: t}) 'r) -- [3.0 3.0 3.0]
+(traceCalls) -- [0 1 2 3]
+(at (select {n: 7 m: i r: (avg (first (if (> m 1) (h i) (f i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(traceCalls) -- [0 -1 2 3]
+(at (select {n: 7 m: i r: (avg (first (if (> m 1) (h i) (f i)))) from: t where: (< i 3)}) 'r) -- [7.0 7.0]
+(traceCalls) -- [0 -1 2]
+(at (select {n: 7 m: (* i 1) r: (avg (first (if (> m 1) (h i) (f i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(traceCalls) -- [0 -1 2 3]
+(at (select {n: 7 m: (* i 1) r: (avg (first (if (> m 1) (h i) (f i)))) from: t where: (< i 3)}) 'r) -- [7.0 7.0]
+(traceCalls) -- [0 -1 2]
+(at (select {n: 7 m: (> i 1) r: (avg (first (if m (h i) (f i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(traceCalls) -- [0 -1 2 3]
+(at (select {n: 7 m: (> i 1) r: (avg (first (if m (h i) (f i)))) from: t where: (< i 3)}) 'r) -- [7.0 7.0]
+(traceCalls) -- [0 -1 2]
+
+;; A scalar stays scalar even after the output is spread to match m.
+(set marker (fn [x] (set calls (concat calls 55)) (> x 2)))
+(at (select {n: 7 m: i r: (avg (first (if (marker n) (h i) (> i 1) 4 5))) from: t}) 'r) -- [2.0 2.0 2.0]
+(traceCalls) -- [0 55 1]
+(at (select {m: i n: 7 r: (avg (first (if (marker n) (h i) (> i 1) 4 5))) from: t}) 'r) -- [2.0 2.0 2.0]
+(traceCalls) -- [0 55 1]
+
+;; Arm order differs from the first selected error on rows 1 and 2.
+(try (select {r: (avg (first (if (> i 1) (err2 i) (e4 i)))) from: t}) message) -- "e4"
+(try (select {n: 7 r: (avg (first (if (> i 1) (err2 i) (e4 i)))) from: t}) message) -- "e4"
+(try (select {r: (avg (first (if (> i 1) (err2 i) (e4 i)))) n: 7 from: t}) message) -- "e4"
+(try (select {r: (avg (first (if (> i 1) (err2 i) (e4 i)))) from: t where: (< i 3)}) message) -- "e4"
+(try (select {n: 7 r: (avg (first (if (> i 1) (err2 i) (e4 i)))) from: t where: (< i 3)}) message) -- "e4"
+(try (select {r: (avg (first (if (> i 1) (err2 i) (e4 i)))) n: 7 from: t where: (< i 3)}) message) -- "e4"
+(try (select {r: (avg (first (if (> i 1) (err2 i) (e4 i)))) from: t where: (> i 1)}) message) -- "err"
+(try (select {n: 7 r: (avg (first (if (> i 1) (err2 i) (e4 i)))) from: t where: (> i 1)}) message) -- "err"
+(try (select {r: (avg (first (if (> i 1) (err2 i) (e4 i)))) n: 7 from: t where: (> i 1)}) message) -- "err"
+
+;; Empty inputs validate the test without invoking the arms.
+(set errorCode (fn [e] (at e 'code)))
+(try (select {r: (avg (first (if (> i) (+ i 1) (err2 i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> i) (+ i 1) (err2 i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i) (+ i 1) (err2 i)))) n: 7 from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i 0 1) (+ i 1) (err2 i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> i 0 1) (+ i 1) (err2 i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i 0 1) (+ i 1) (err2 i)))) n: 7 from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i 0 1 2) (+ i 1) (err2 i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> i 0 1 2) (+ i 1) (err2 i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i 0 1 2) (+ i 1) (err2 i)))) n: 7 from: emptyT}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> i 0 1) (h i) (fail i)))) from: emptyT}) errorCode) -- 'arity
+(traceCalls) -- [0]
+(try (select {r: (avg (first (if (> i) (+ i 1) (err2 i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> i) (+ i 1) (err2 i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i) (+ i 1) (err2 i)))) n: 7 from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i 0 1) (+ i 1) (err2 i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> i 0 1) (+ i 1) (err2 i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i 0 1) (+ i 1) (err2 i)))) n: 7 from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i 0 1 2) (+ i 1) (err2 i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> i 0 1 2) (+ i 1) (err2 i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i 0 1 2) (+ i 1) (err2 i)))) n: 7 from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> i 0 1) (h i) (fail i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(traceCalls) -- [0]
+
+;; Two unused raising arms must not turn a column blend into a call per row.
+;; Even one allocation per row would exceed this bound.
+(set many (table [i] (list (+ 1 (til 4096)))))
+(set cost (.mem.ts (select {r: (avg (first (if (> i 0) (+ i 1) (> i -5) (err i) (err2 i)))) from: many})))
+(at cost 'result) -- (lone 2.0)
+(< (at cost 'alloc-count) 2048) -- true
+(set cost (.mem.ts (select {n: 7 r: (avg (first (if (> i 0) (+ i 1) (> i -5) (err i) (err2 i)))) from: many})))
+(at cost 'result) -- (before 2.0)
+(< (at cost 'alloc-count) 2048) -- true
+(set cost (.mem.ts (select {r: (avg (first (if (> i 0) (+ i 1) (> i -5) (err i) (err2 i)))) n: 7 from: many})))
+(at cost 'result) -- (after 2.0)
+(< (at cost 'alloc-count) 2048) -- true
+
+;; The retained mean is 2.5 in both orders. A singleton mean would
+;; make every test false, even hiding an error behind the second test.
+(set rev (table [i] (list [1 3 2])))
+(set boom (fn [x] (raise "boom")))
+(select {r: (avg (first (if (> i (avg i)) (+ i 1) (+ i 10)))) from: rev where: (> i 1)}) -- (lone 4.0)
+(select {r: (avg (first (if (> i (avg i)) (+ i 1) (+ i 10)))) n: 7 from: rev where: (> i 1)}) -- (after 4.0)
+(select {n: 7 r: (avg (first (if (> i (avg i)) (+ i 1) (+ i 10)))) from: rev where: (> i 1)}) -- (before 4.0)
+(try (select {r: (avg (first (if (> i (avg i)) (err i) (boom i)))) from: rev where: (> i 1)}) message) -- "err"
+(try (select {r: (avg (first (if (> i (avg i)) (err i) (boom i)))) n: 7 from: rev where: (> i 1)}) message) -- "err"
+(try (select {n: 7 r: (avg (first (if (> i (avg i)) (err i) (boom i)))) from: rev where: (> i 1)}) message) -- "err"
+(try (select {r: (avg (first (if (> i (avg i)) (err i) (> i 0) (+ i 10) (boom i)))) from: rev where: (> i 1)}) message) -- "err"
+(try (select {r: (avg (first (if (> i (avg i)) (err i) (> i 0) (+ i 10) (boom i)))) n: 7 from: rev where: (> i 1)}) message) -- "err"
+(try (select {n: 7 r: (avg (first (if (> i (avg i)) (err i) (> i 0) (+ i 10) (boom i)))) from: rev where: (> i 1)}) message) -- "err"
+(try (select {r: (avg (first (if (> i (avg i)) (bad i) (f i)))) from: rev where: (> i 1)}) message) -- "positive"
+(traceCalls) -- [0 3]
+(try (select {r: (avg (first (if (> i (avg i)) (bad i) (f i)))) n: 7 from: rev where: (> i 1)}) message) -- "positive"
+(traceCalls) -- [0 3]
+(try (select {n: 7 r: (avg (first (if (> i (avg i)) (bad i) (f i)))) from: rev where: (> i 1)}) message) -- "positive"
+(traceCalls) -- [0 3]
+(select {r: (avg (first (if (> i (avg i)) (+ i 1) (+ i 10)))) from: t where: (> i 1)}) -- (lone 12.0)
+(select {r: (avg (first (if (> i (avg i)) (+ i 1) (+ i 10)))) n: 7 from: t where: (> i 1)}) -- (after 12.0)
+(select {n: 7 r: (avg (first (if (> i (avg i)) (+ i 1) (+ i 10)))) from: t where: (> i 1)}) -- (before 12.0)
+(try (select {r: (avg (first (if (> i (avg i)) (err i) (boom i)))) from: t where: (> i 1)}) message) -- "boom"
+(try (select {r: (avg (first (if (> i (avg i)) (err i) (boom i)))) n: 7 from: t where: (> i 1)}) message) -- "boom"
+(try (select {n: 7 r: (avg (first (if (> i (avg i)) (err i) (boom i)))) from: t where: (> i 1)}) message) -- "boom"
+(try (select {r: (avg (first (if (> i (avg i)) (err i) (> i 0) (+ i 10) (boom i)))) from: t where: (> i 1)}) message) -- "err"
+(try (select {r: (avg (first (if (> i (avg i)) (err i) (> i 0) (+ i 10) (boom i)))) n: 7 from: t where: (> i 1)}) message) -- "err"
+(try (select {n: 7 r: (avg (first (if (> i (avg i)) (err i) (> i 0) (+ i 10) (boom i)))) from: t where: (> i 1)}) message) -- "err"
+(try (select {r: (avg (first (if (> i (avg i)) (bad i) (f i)))) from: t where: (> i 1)}) message) -- "positive"
+(traceCalls) -- [0 -2 3]
+(try (select {r: (avg (first (if (> i (avg i)) (bad i) (f i)))) n: 7 from: t where: (> i 1)}) message) -- "positive"
+(traceCalls) -- [0 -2 3]
+(try (select {n: 7 r: (avg (first (if (> i (avg i)) (bad i) (f i)))) from: t where: (> i 1)}) message) -- "positive"
+(traceCalls) -- [0 -2 3]
+
+;; Empty predicates still resolve names and check nested calls.
+(try (select {r: (avg (first (if (not (> i)) (+ i 1) (err i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (not (> i)) (+ i 1) (err i)))) n: 7 from: emptyT}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (not (> i)) (+ i 1) (err i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (not (> i 0 1)) (+ i 1) (err i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (not (> i 0 1)) (+ i 1) (err i)))) n: 7 from: emptyT}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (not (> i 0 1)) (+ i 1) (err i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> (abs i i) 0) (+ i 1) (err i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> (abs i i) 0) (+ i 1) (err i)))) n: 7 from: emptyT}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> (abs i i) 0) (+ i 1) (err i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i unknownName) (+ i 1) (err i)))) from: emptyT}) errorCode) -- 'schema
+(try (select {r: (avg (first (if (> i unknownName) (+ i 1) (err i)))) n: 7 from: emptyT}) errorCode) -- 'name
+(try (select {n: 7 r: (avg (first (if (> i unknownName) (+ i 1) (err i)))) from: emptyT}) errorCode) -- 'name
+(try (select {r: (avg (first (if (not (> i)) (+ i 1) (err i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (not (> i)) (+ i 1) (err i)))) n: 7 from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (not (> i)) (+ i 1) (err i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (not (> i 0 1)) (+ i 1) (err i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (not (> i 0 1)) (+ i 1) (err i)))) n: 7 from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (not (> i 0 1)) (+ i 1) (err i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> (abs i i) 0) (+ i 1) (err i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> (abs i i) 0) (+ i 1) (err i)))) n: 7 from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> (abs i i) 0) (+ i 1) (err i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i unknownName) (+ i 1) (err i)))) from: t where: (> i 4)}) errorCode) -- 'schema
+(try (select {r: (avg (first (if (> i unknownName) (+ i 1) (err i)))) n: 7 from: t where: (> i 4)}) errorCode) -- 'schema
+(try (select {n: 7 r: (avg (first (if (> i unknownName) (+ i 1) (err i)))) from: t where: (> i 4)}) errorCode) -- 'schema
+
+;; A later aggregate test stays lazy, even on the effectful row path.
+(select {r: (avg (first (if (> i 0) (h i) (> i (avg (bad i))) 4 5))) from: t}) -- (lone 3.0)
+(traceCalls) -- [0 1 2 3]
+;; A reached aggregate runs once, before the first row's arm.
+(set meanInput (fn [x] (set calls (concat calls 55)) x))
+(select {r: (avg (first (if (> i (avg (meanInput i))) (h i) (f i)))) n: 7 from: rev where: (> i 1)}) -- (after 8.0)
+(traceCalls) -- [0 55 3 -2]
+
+;; Crossing the shallow purity walk's depth limit must not change first
+;; into a per-row operation. The unused helper only raises.
+(set cost (.mem.ts (select {r: (avg (first (if (> i 0) (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ i 1))))))))))))))) (err i)))) from: many})))
+(at cost 'result) -- (lone 2.0)
+(< (at cost 'alloc-count) 2048) -- true
+(set cost (.mem.ts (select {n: 7 r: (avg (first (if (> i 0) (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ i 1))))))))))))))) (err i)))) from: many})))
+(at cost 'result) -- (before 2.0)
+(< (at cost 'alloc-count) 2048) -- true
+(set cost (.mem.ts (select {r: (avg (first (if (> i 0) (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ i 1))))))))))))))) (err i)))) n: 7 from: many})))
+(at cost 'result) -- (after 2.0)
+(< (at cost 'alloc-count) 2048) -- true
+(set cost (.mem.ts (select {r: (avg (first (if (> i 0) (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ i 1)))))))))))))))) (err i)))) from: many})))
+(at cost 'result) -- (lone 2.0)
+(< (at cost 'alloc-count) 2048) -- true
+(set cost (.mem.ts (select {n: 7 r: (avg (first (if (> i 0) (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ i 1)))))))))))))))) (err i)))) from: many})))
+(at cost 'result) -- (before 2.0)
+(< (at cost 'alloc-count) 2048) -- true
+(set cost (.mem.ts (select {r: (avg (first (if (> i 0) (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ i 1)))))))))))))))) (err i)))) n: 7 from: many})))
+(at cost 'result) -- (after 2.0)
+(< (at cost 'alloc-count) 2048) -- true
+(set cost (.mem.ts (select {r: (avg (first (if (> i 0) (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ i 1))))))))))))))))) (err i)))) from: many})))
+(at cost 'result) -- (lone 2.0)
+(< (at cost 'alloc-count) 2048) -- true
+(set cost (.mem.ts (select {n: 7 r: (avg (first (if (> i 0) (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ i 1))))))))))))))))) (err i)))) from: many})))
+(at cost 'result) -- (before 2.0)
+(< (at cost 'alloc-count) 2048) -- true
+(set cost (.mem.ts (select {r: (avg (first (if (> i 0) (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ i 1))))))))))))))))) (err i)))) n: 7 from: many})))
+(at cost 'result) -- (after 2.0)
+(< (at cost 'alloc-count) 2048) -- true
+
+;; A selected builtin on the first row fails before a later raising helper.
+(try (select {r: (avg (first (if (> i 1) (err i) (abs i i)))) from: t}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> i 1) (err i) (abs i i)))) from: t}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i 1) (err i) (abs i i)))) n: 7 from: t}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i 1) (err i) (+ i "x")))) from: t}) errorCode) -- 'type
+(try (select {n: 7 r: (avg (first (if (> i 1) (err i) (+ i "x")))) from: t}) errorCode) -- 'type
+(try (select {r: (avg (first (if (> i 1) (err i) (+ i "x")))) n: 7 from: t}) errorCode) -- 'type
+
+;; Empty predicates check eager arguments and leading guards without
+;; running the helper, either arm, or a skipped malformed arm.
+(set check (fn [x] (set calls (concat calls 55)) (> x 0)))
+(try (select {r: (avg (first (if (check (> i)) (h i) (f i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (check (> i)) (h i) (f i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (check (> i)) (h i) (f i)))) n: 7 from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (check unknownName) (h i) (f i)))) from: emptyT}) errorCode) -- 'name
+(try (select {n: 7 r: (avg (first (if (check unknownName) (h i) (f i)))) from: emptyT}) errorCode) -- 'name
+(try (select {r: (avg (first (if (check unknownName) (h i) (f i)))) n: 7 from: emptyT}) errorCode) -- 'name
+(try (select {r: (avg (first (if (> i (check (abs i i))) (h i) (f i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> i (check (abs i i))) (h i) (f i)))) from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i (check (abs i i))) (h i) (f i)))) n: 7 from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i (check unknownName)) (h i) (f i)))) from: emptyT}) errorCode) -- 'name
+(try (select {n: 7 r: (avg (first (if (> i (check unknownName)) (h i) (f i)))) from: emptyT}) errorCode) -- 'name
+(try (select {r: (avg (first (if (> i (check unknownName)) (h i) (f i)))) n: 7 from: emptyT}) errorCode) -- 'name
+(try (select {r: (avg (first (if (> (max i)) (h i) (> i 1) (f i) 5))) from: emptyT}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> (max i)) (h i) (> i 1) (f i) 5))) from: emptyT}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> (max i)) (h i) (> i 1) (f i) 5))) n: 7 from: emptyT}) errorCode) -- 'arity
+(select {r: (avg (first (if (check i) (h i) (abs i i)))) from: emptyT}) -- (lone 0Nf)
+(select {n: 7 r: (avg (first (if (check i) (h i) (abs i i)))) from: emptyT}) -- (before 0Nf)
+(select {r: (avg (first (if (check i) (h i) (abs i i)))) n: 7 from: emptyT}) -- (after 0Nf)
+(traceCalls) -- [0]
+(try (select {r: (avg (first (if (check (> i)) (h i) (f i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (check (> i)) (h i) (f i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (check (> i)) (h i) (f i)))) n: 7 from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (check unknownName) (h i) (f i)))) from: t where: (> i 4)}) errorCode) -- 'name
+(try (select {n: 7 r: (avg (first (if (check unknownName) (h i) (f i)))) from: t where: (> i 4)}) errorCode) -- 'name
+(try (select {r: (avg (first (if (check unknownName) (h i) (f i)))) n: 7 from: t where: (> i 4)}) errorCode) -- 'name
+(try (select {r: (avg (first (if (> i (check (abs i i))) (h i) (f i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> i (check (abs i i))) (h i) (f i)))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i (check (abs i i))) (h i) (f i)))) n: 7 from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> i (check unknownName)) (h i) (f i)))) from: t where: (> i 4)}) errorCode) -- 'name
+(try (select {n: 7 r: (avg (first (if (> i (check unknownName)) (h i) (f i)))) from: t where: (> i 4)}) errorCode) -- 'name
+(try (select {r: (avg (first (if (> i (check unknownName)) (h i) (f i)))) n: 7 from: t where: (> i 4)}) errorCode) -- 'name
+(try (select {r: (avg (first (if (> (max i)) (h i) (> i 1) (f i) 5))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {n: 7 r: (avg (first (if (> (max i)) (h i) (> i 1) (f i) 5))) from: t where: (> i 4)}) errorCode) -- 'arity
+(try (select {r: (avg (first (if (> (max i)) (h i) (> i 1) (f i) 5))) n: 7 from: t where: (> i 4)}) errorCode) -- 'arity
+(select {r: (avg (first (if (check i) (h i) (abs i i)))) from: t where: (> i 4)}) -- (lone 0Nf)
+(select {n: 7 r: (avg (first (if (check i) (h i) (abs i i)))) from: t where: (> i 4)}) -- (before 0Nf)
+(select {r: (avg (first (if (check i) (h i) (abs i i)))) n: 7 from: t where: (> i 4)}) -- (after 0Nf)
+(traceCalls) -- [0]
+
+;; Each query gets its own plan. Compare all three layouts, including types.
+(set runCase (fn [a b body src] (eval (parse (format "(select {% r: (avg (first (if %))) % from: %})" a body b src)))))
+(set layouts (fn [body src] (list (runCase "" "" body src) (runCase "n: 7" "" body src) (runCase "" "n: 7" body src))))
+(set triple (fn [x] (list (lone x) (before x) (after x))))
+(set codes (fn [body src] (list (try (runCase "" "" body src) errorCode) (try (runCase "n: 7" "" body src) errorCode) (try (runCase "" "n: 7" body src) errorCode))))
+(set types (fn [q] (list (type (at q 'r)) (type (at q 'n)))))
+(types (runCase "n: 7" "" "(> i 0) (h i) (fail i)" "t")) -- (list 'F64 'I64)
+(traceCalls) -- [0 1 2 3]
+(types (runCase "" "n: 7" "(> i 0) (h i) (fail i)" "emptyT")) -- (list 'F64 'I64)
+(traceCalls) -- [0]
+
+;; A pure blend reduces the selected column, skipping nulls. The effectful
+;; identity still contributes all its non-null results to the mean.
+(set gaps (table [i v] (list [1 2 3] [0Nl 2 4])))
+(set nullsT (table [i v] (list [1 2 3] [0Nl 0Nl 0Nl])))
+(set tap (fn [x] (set calls (concat calls 55)) x))
+(layouts "(> i 0) v (err i)" "gaps") -- (triple 2.0)
+(layouts "(> i 0) v (err i)" "nullsT") -- (triple 0Nf)
+(layouts "(> i 0) (tap v) (err i)" "gaps") -- (triple 3.0)
+(traceCalls) -- [0 55 55 55 55 55 55 55 55 55]
+(layouts "(> i 0) (tap v) (err i)" "nullsT") -- (triple 0Nf)
+(traceCalls) -- [0 55 55 55 55 55 55 55 55 55]
+(codes "(> i 0) (take i 2) (err i)" "t") -- (list 'length 'length 'length)
+(codes "(> i 0) (take i 5) (err i)" "t") -- (list 'length 'length 'length)
+(codes "(> i 0) (concat i i) (err i)" "t") -- (list 'length 'length 'length)
+
+;; The scalar guard runs once, then the selected conditional sees each row.
+(set two (take t 2))
+(set inner (fn [x] (if (> x 0) (h x) (boom x))))
+(layouts "true (if (> i 0) (h i) (boom i)) i" "two") -- (triple 2.5)
+(traceCalls) -- [0 1 2 1 2 1 2]
+(layouts "true (inner i) i" "two") -- (triple 2.5)
+(traceCalls) -- [0 1 2 1 2 1 2]
+(layouts "(check (max i)) (if (> i 0) (h i) (boom i)) i" "two") -- (triple 2.5)
+(traceCalls) -- [0 55 1 2 55 1 2 55 1 2]
+(layouts "(check (max i)) (inner i) i" "two") -- (triple 2.5)
+(traceCalls) -- [0 55 1 2 55 1 2 55 1 2]
+
+;; Resolve the enclosing call without invoking it.
+(codes "(check i i) (h i) (f i)" "emptyT") -- (list 'arity 'arity 'arity)
+(codes "(missing i) (h i) (f i)" "emptyT") -- (list 'name 'name 'name)
+(codes "(check i i) (h i) (f i)" "t where: (> i 4)") -- (list 'arity 'arity 'arity)
+(codes "(missing i) (h i) (f i)" "t where: (> i 4)") -- (list 'name 'name 'name)
+(layouts "(check i) (h i) (f i)" "emptyT") -- (triple 0Nf)
+(layouts "(check i) (h i) (f i)" "t where: (> i 4)") -- (triple 0Nf)
+(traceCalls) -- [0]
+
+;; A nested test on the first row sees the retained sum, six.
+(set errors (fn [body] (list (try (runCase "" "" body "rev") message) (try (runCase "n: 7" "" body "rev") message) (try (runCase "" "n: 7" body "rev") message))))
+(errors "(> i 1) (err i) (if (> (sum i) 4) (boom i) 0)") -- (list "boom" "boom" "boom")
+(errors "(> i 1) (err i) (if (> (sum i) 4) 0 (boom i))") -- (list "err" "err" "err")
+
+;; Counter-only helpers can be expanded into do. Predicate effects belong
+;; to retained rows, even when both arms also qualify for expansion.
+(set checks 0)
+(set hits 0)
+(set counted (fn [x] (set checks (+ checks 1)) (> x 1)))
+(set plusOne (fn [x] (set hits (+ hits 1)) (+ x 1)))
+(set plusTen (fn [x] (set hits (+ hits 1)) (+ x 10)))
+(layouts "(counted i) (plusOne i) (plusTen i)" "emptyT") -- (triple 0Nf)
+(layouts "(counted i) (plusOne i) (plusTen i)" "t where: (> i 4)") -- (triple 0Nf)
+(list checks hits) -- (list 0 0)
+(layouts "(counted i) (plusOne i) (plusTen i)" "t") -- (triple 6.0)
+(list checks hits) -- (list 9 9)
+
+;; Keep a prior output scalar, and a whole-column reduction whole.
+(select {n: 7 r: (avg (first (if (< i n) v (err i)))) from: gaps}) -- (before 2.0)
+(try (select {n: 7 r: (avg (first (if (< i n) (take i 2) (err i)))) from: gaps}) errorCode) -- 'length
+(layouts "(> (max i) 2) v (err i)" "gaps") -- (triple 2.0)
+(layouts "(> i 0) (max i) (err i)" "gaps") -- (triple 3.0)
+(set dates (table [d] (list [2024.01.01 2024.01.02])))
+(layouts "true (+ d 1) (h d)" "dates") -- (triple 8767.0)
+(traceCalls) -- [0]
+
+;; The predicate's result shape decides whether the first test is scalar.
+(set checks 0)
+(set hits 0)
+(errors "((fn [x] (set checks (+ checks 1)) (> x 1)) i) (plusOne i) (boom i)") -- (list "boom" "boom" "boom")
+(list checks hits) -- (list 3 0)
+(set maxCheck (fn [x] (set checks (+ checks 1)) (> (max x) 2)))
+(layouts "(maxCheck i) (plusOne i) (boom i)" "t") -- (triple 2.0)
+(list checks hits) -- (list 6 3)
+(layouts "(maxCheck i) (boom i) (plusOne i)" "t where: (< i 3)") -- (triple 2.0)
+(list checks hits) -- (list 9 6)
+(layouts "(maxCheck i) (plusOne i) (boom i)" "emptyT") -- (triple 0Nf)
+(layouts "(maxCheck i) (plusOne i) (boom i)" "t where: (> i 3)") -- (triple 0Nf)
+(list checks hits) -- (list 9 6)
+
+;; The inner else is unreachable. The outer else still sees the full column.
+(layouts "(> i 1) (if (> i 1) i (boom i)) (max i)" "t") -- (triple 3.0)
+(layouts "(> i 1) (if (> i 1) i (boom i)) (max i)" "t where: (< i 3)") -- (triple 2.0)
+(codes "(> i 1) (if (> i 1) i (boom i)) (take i 2)" "t") -- (list 'length 'length 'length)
+(codes "(> i 1) (if (> i 1) i (boom i)) (take i 5)" "t") -- (list 'length 'length 'length)
+(codes "(> i 1) (if (> i 1) i (boom i)) (concat i i)" "t") -- (list 'length 'length 'length)
+(set cost (.mem.ts (layouts "(> i 1) (if (> i 1) i (boom i)) (max i)" "many")))
+(at cost 'result) -- (triple 4096.0)
+(< (at cost 'alloc-count) 4096) -- true
+
+;; Builtin arity is checked even when an argument cannot be called.
+(set checks 0)
+(codes "(> (counted i)) (h i) (f i)" "emptyT") -- (list 'arity 'arity 'arity)
+(codes "(> (counted i) 0 1) (h i) (f i)" "emptyT") -- (list 'arity 'arity 'arity)
+(codes "(> (counted i)) (h i) (f i)" "t where: (> i 3)") -- (list 'arity 'arity 'arity)
+(codes "(> (counted i) 0 1) (h i) (f i)" "t where: (> i 3)") -- (list 'arity 'arity 'arity)
+(codes "(abs (counted i) i) (h i) (f i)" "emptyT") -- (list 'arity 'arity 'arity)
+checks -- 0
+(traceCalls) -- [0]
+
+;; A later raise must not hide a length error on the first retained row.
+(codes "(> i 1) (boom i) (take i 2)" "t") -- (list 'length 'length 'length)
+(codes "(< i 3) (take i 2) (boom i)" "t") -- (list 'length 'length 'length)
+
+;; A selected column operation keeps the retained height. It is evaluated
+;; at its first reached row, before any effects of later rows.
+(codes "(> i 1) (h i) (take i 2)" "t") -- (list 'length 'length 'length)
+(codes "(> i 1) (h i) (concat i i)" "t") -- (list 'length 'length 'length)
+(traceCalls) -- [0]
+(codes "(> i 2) (h i) (take i 3)" "rev where: (> i 1)") -- (list 'length 'length 'length)
+(traceCalls) -- [0 3 3 3]
+(layouts "(> i 1) (h i) (at i 2)" "t") -- (triple 3.0)
+(layouts "(> i 1) (h i) (max i)" "t") -- (triple 3.0)
+(layouts "(> i 1) (h i) (sum i)" "t") -- (triple 6.0)
+(traceCalls) -- [0 2 3 2 3 2 3 2 3 2 3 2 3 2 3 2 3 2 3]
+(layouts "(> i 0) (h i) (take i 2)" "t") -- (triple 3.0)
+(traceCalls) -- [0 1 2 3 1 2 3 1 2 3]
+
+;; Check the signature without entering the inline body.
+(codes "((fn [x] (set checks (+ checks 1)) (> x 1)) i i) (h i) (f i)" "emptyT") -- (list 'arity 'arity 'arity)
+(codes "((fn [x] (set checks (+ checks 1)) (> x 1)) i i) (h i) (f i)" "t where: (> i 3)") -- (list 'arity 'arity 'arity)
+checks -- 0
+(traceCalls) -- [0]
+
+;; A helper's inner test is reached only by the outer then rows.
+(set badone (fn [x] (if (== x 1) (raise "one") x)))
+(layouts "(> i 1) (badone i) (max i)" "t") -- (triple 3.0)
+(errors "(> i 0) (badone i) (max i)") -- (list "one" "one" "one")
+(set cost (.mem.ts (layouts "(> i 1) (badone i) (max i)" "many")))
+(at cost 'result) -- (triple 4096.0)
+(< (at cost 'alloc-count) 4096) -- true
+(set twicebad (fn [x] (if (> x 0) (badone x) x)))
+(layouts "(> i 1) (twicebad i) (max i)" "t") -- (triple 3.0)
+(layouts "(> i 1) (badone (+ i 0)) (max i)" "t") -- (triple 3.0)
+(layouts "(> i 1) (h i) (take (reverse i) 3)" "t") -- (triple 3.0)
+(traceCalls) -- [0 2 3 2 3 2 3]
