@@ -1,0 +1,22 @@
+;; The helper reads the prior reduction through its actual, not a capture.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) a) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [20] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 1 1)) a) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [2] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) (+ a 11)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (do ((fn [w] ((fn [u] (+ u u)) w)) (+ a 11))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [w] (+ w w)) a) p: (sum a) from: t}))) 1000) -- (list [10] [10] [20] [1000])
+;; Unused arguments must run; a skipped call must not.
+(try ((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 1 1)) (+ a "bad")) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
+(first (at ((fn [a] (value (select {a: (sum v) r: (if false ((fn [w] (+ w w)) (+ a "bad")) a) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) 1)) -- 10
+(set t 0)
+;; Single-use projection: preserve renamed height and test one-row migration.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [11 11 11 11] [1 1 1 1] [11 11 11 11])
+((fn [zz] (value (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count zz) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [11 11 11 11] [1 1 1 1] [11 11 11 11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [8 8] [1 1] [8 8])
+((fn [zz] (value (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count zz) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [8 8] [1 1] [8 8])
+((fn [a] (value (take (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count a) p: (+ (sum 1) a) from: t}) 1))) 1000) -- (list [10] [11] [1] [11])
+((fn [zz] (value (take (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count zz) p: (+ (sum 1) a) from: t}) 1))) 1000) -- (list [10] [11] [1] [11])
+((fn [a] (value (take (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}) 1))) 1000) -- (list [7] [8] [1] [8])
+((fn [zz] (value (take (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count zz) p: (+ (sum 1) a) where: (> v 2) from: t}) 1))) 1000) -- (list [7] [8] [1] [8])
+(set t 0)

@@ -1,0 +1,41 @@
+;; Wrappers around a counted statement thunk keep the sibling output read.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] 0 a)) (do (f)))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] 0 a)) (+ (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] 0 a)) (if true (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 a)) (do (f)))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+;; The effect runs once when reached, never in the skipped arm.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (do (f)))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if false (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [4 4 4 4])
+hits -- 1
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 2
+;; Closed nonliteral guards also select a whole thunk result.
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (not false) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 3
+;; Do not probe a guard with effects, even with a literal tail.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (do (set hits (+ hits 10)) true) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 11
+;; A single-form do in the chosen arm must count the same with or without a name collision.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (do (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if true (do (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+;; Counted wrappers execute over the capture once, not once per source row.
+(set t (table [v] (list (til 512))))
+(< (at (.mem.ts ((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] 0 a)) (do (f)))) from: t}))) [7 8 9])) 'alloc-count) 900) -- true
+(< (at (.mem.ts ((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] 0 a)) (+ (f) 0))) from: t}))) [7 8 9])) 'alloc-count) 900) -- true
+(< (at (.mem.ts ((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] 0 a)) (if true (f) 0))) from: t}))) [7 8 9])) 'alloc-count) 900) -- true
+(< (at (.mem.ts ((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 a)) (do (f)))) from: t}))) [7 8 9])) 'alloc-count) 900) -- true
+(set t (table [v] (list (til 2048))))
+(set hits 0)
+(< (at (.mem.ts ((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (do (f)) 0))) from: t}))) [7 8 9])) 'alloc-count) 900) -- true
+hits -- 1
+(< (at (.mem.ts ((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (not false) (f) 0))) from: t}))) [7 8 9])) 'alloc-count) 900) -- true
+hits -- 2
+(set t 0)

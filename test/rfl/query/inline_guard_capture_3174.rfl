@@ -1,0 +1,28 @@
+;; Only the lexical capture changes names; q reads the earlier output a.
+(set t (table [v] (list [1 2 3 4])))
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (+ a 0)))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (+ zz 0)))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (do (+ a 0))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (do (+ zz 0))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (if true a [])) 2) (f) 0))) from: t}))) [7 8 9]) !- length
+hits -- 0
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (if true zz [])) 2) (f) 0))) from: t}))) [7 8 9]) !- length
+hits -- 0
+(set hits 0)
+((fn [a] (type (at (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (+ a 0)) 2) (f) 0))) where: (> v 9) from: t}) 'q))) [7 8 9]) -- 'I64
+hits -- 1
+(set hits 0)
+((fn [zz] (type (at (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (+ zz 0)) 2) (f) 0))) where: (> v 9) from: t}) 'q))) [7 8 9]) -- 'I64
+hits -- 1
+(set hits 0)
+(set t 0)

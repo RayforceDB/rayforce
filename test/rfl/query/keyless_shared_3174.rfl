@@ -1,0 +1,16 @@
+;; The very same (+ a 1) reads an output, a lambda parameter, and a
+;; captured local inside an aggregate. Never cache by expression alone.
+(set t (table [v] (list [1 2 3 4])))
+(set e (parse "(+ a 1)"))
+(set qx (dict ['a 'q 'r 's 'from] (list (parse "(sum v)") e (list (list 'fn ['a] e) (as 'SYMBOL "v")) (list 'sum e) t)))
+((fn [a] (value (eval (list 'select qx)))) 7) -- (list [10 10 10 10] [11 11 11 11] [2 3 4 5] [8 8 8 8])
+;; Match placement as well: both reads are arguments, but the second is
+;; after a binding in the do. The first is not shadowed.
+(set qx (dict ['a 'q 'from] (list (parse "(sum v)") (list '+ e (list 'do (parse "(let a 5)") (list '+ e 1))) t)))
+((fn [a] (value (eval (list 'select qx)))) 7) -- (list [10 10 10 10] [18 18 18 18])
+;; The same expression before and after the output a is introduced.
+(set qx (dict ['b 'q 'a 's 'from] (list (parse "(sum v)") e (parse "(sum v)") e t)))
+((fn [a b] (value (eval (list 'select qx)))) 7 9) -- (list [10] [8] [10] [11])
+(set qx 0)
+(set e 0)
+(set t 0)

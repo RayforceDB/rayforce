@@ -1,0 +1,22 @@
+;; With this scalar helper, a local reduces once even under a colliding name.
+(set t (table [v] (list [1 2 3 4])))
+(set flag true)
+((fn [zz] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if flag (sum zz) (sum 1)) from: t}))) 1000) -- (list [10] [10] [20] [1000])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (sum a) from: t}))) 1000) -- (list [10] [10] [20] [1000])
+((fn [a] (value (select {a: (sum v) q: a p: (sum a) from: t}))) 1000) -- (list [10] [10] [4000])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if flag (sum a) (sum 1)) from: t}))) 1000) -- (list [10] [10] [20] [1000])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if flag (sum a) (sum 1)) where: (> v 2) from: t}))) 1000) -- (list [7] [7] [14] [1000])
+;; Computed integer guards: a skipped reduction has no effect on height.
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if (> (+ 1 1) 1) (sum a) (sum 1)) from: t}))) 1000) -- (list [10] [10] [20] [1000])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if (> (+ 1 1) 1) (sum a) 0) from: t}))) 1000) -- (list [10] [10] [20] [1000])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if (> (+ 1 1) 1) (sum a) (sum 1)) where: (> v 2) from: t}))) 1000) -- (list [7] [7] [14] [1000])
+;; A selected whole-column verb still sets the height of sibling scalars.
+((fn [a] (value (select {a: (sum v) q: a x: (if (> (+ 1 1) 1) (reverse a) 0) s: (sum a) from: t}))) [7 8 9]) -- (list [10 10 10] [10 10 10] [9 8 7] [24 24 24])
+;; A nearer lexical binding selects the other arm.
+((fn [a flag] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if flag (sum 1) (sum a)) from: t}))) 1000 false) -- (list [10] [10] [20] [1000])
+(set flag false)
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if flag (sum a) (+ (sum 1) a)) from: t}))) 1000) -- (list [10] [10] [20] [11])
+;; A computed comparison still permits a one-value reduction in its live arm.
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if (> (+ 1 1) 1) (+ (sum 1) a) 0) from: t}))) 1000) -- (list [10] [10] [20] [11])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) a) p: (if (> (+ 1 1) 1) (+ (sum 1) a) 0) where: (> v 2) from: t}))) 1000) -- (list [7] [7] [14] [8])
+(set t 0)

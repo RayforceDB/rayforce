@@ -1,0 +1,14 @@
+(set t (table [v] (list [1 2 3 4])))
+;; A lifted producer may read the aggregate only through its argument.
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] (+ x 11)) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] (+ x 11)) a)) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [11])
+;; The eager producer still runs when the body has no reference to it.
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 1 1)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [2] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 1 1)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [2] [11])
+;; Flattening the consumer turns one read into two.
+((fn [a] (value (select {a: (sum v) r: ((fn [w] ((fn [u] (+ u u)) w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] ((fn [u] (+ u u)) w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [11])
+;; An ignored computation still raises, and a distinct row output still sets height.
+(try ((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 1 1)) ((fn [x] (+ x "bad")) a)) p: (+ (sum 1) a) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 1 1)) ((fn [x] (+ x 11)) a)) q: (+ v 1) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [2 2 2 2] [2 3 4 5] [14 14 14 14])
+(set t 0)

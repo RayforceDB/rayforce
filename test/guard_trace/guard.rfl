@@ -1,0 +1,22 @@
+(set t (table [v] (list [1 2 3 4])))
+(println (try ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) bad: (raise 8) p: (if (> 9007199254740993 9007199254740992) (+ (sum 1) a) 0) from: t}))) 1000) (fn [e] e)))
+(println (try ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) bad: (raise 8) p: (if (> (+ 1 1) 1) (+ (sum 1) a) 0) from: t}))) 1000) (fn [e] e)))
+(println (try ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) bad: (raise 8) p: (if (> 2.0 1.0) (+ (sum 1) a) 0) from: t}))) 1000) (fn [e] e)))
+(println (try ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) bad: (raise 8) p: (if (> (+ 9007199254740992 1) 9007199254740992) (+ (sum 1) a) 0) from: t}))) 1000) (fn [e] e)))
+;; A whole-column arm must not cause either planning pass to run its guard.
+(println (try ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) bad: (raise 8) p: (if (> 9007199254740993 9007199254740992) (reverse a) 0) from: t}))) 1000) (fn [e] e)))
+(println (try ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) bad: (raise 8) p: (if (> (+ 1 1) 1) (reverse a) 0) from: t}))) 1000) (fn [e] e)))
+(println (try ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) bad: (raise 8) p: (if (> 2.0 1.0) (reverse a) 0) from: t}))) 1000) (fn [e] e)))
+;; Enclosing calls must leave computed guards for execution, too.
+(println (try ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) bad: (raise 8) p: (+ 0 (if (> (+ 1 1) 1) (reverse a) 0)) from: t}))) 1000) (fn [e] e)))
+(println (try ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) s: (count a) bad: (raise 8) p: (+ 0 (if (> 2.0 1.0) (reverse a) 0)) from: t}))) 1000) (fn [e] e)))
+;; Neither spelling of a captured count may test an arm past an error.
+(println (try ((fn [a] (value (select {a: (sum v) bad: (raise 8) n: 7 s: (count (do (let f (fn [] a)) (if (> (+ 1 1) 1) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)))
+(println (try ((fn [zz] (value (select {a: (sum v) bad: (raise 8) n: 7 s: (count (do (let f (fn [] zz)) (if (> (+ 1 1) 1) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)))
+(println (> 3 2))
+;; The ignored argument (+ x 11) must reach the same hook exactly once.
+(println ((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 11))) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000))
+(set result ((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000))
+(println result)
+(println ((fn [a] (value (select {a: (sum v) r: ((fn [w] ((fn [u] (+ u u)) w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000))
+(println ((fn [a] (value (select {a: (sum v) r: (do ((fn [w] ((fn [u] (+ u u)) w)) (+ a 11))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000))

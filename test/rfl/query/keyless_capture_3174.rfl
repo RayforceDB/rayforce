@@ -1,0 +1,48 @@
+;; #3174: a free name in a literal called in place follows the aggregate
+;; output when a sibling projection makes the planner rename it.
+(set t (table [v] (list [1 2 3 4])))
+;; A zero-argument let returning a capture counts that value, not the
+;; rows. Its sibling literal still reads the earlier sum (#3174).
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] a)) (f))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+;; Pure wrappers compute a whole captured value, in either output order.
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (do a))) (f))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) s: (count (do (let f (fn [] (+ a 0))) (f))) q: ((fn [x] (+ x a)) v) from: t}))) [7 8 9]) -- (list [10 10 10 10] [3 3 3 3] [11 12 13 14])
+((fn [a n] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (do (take (+ a 1) n)))) (f))) from: t}))) [7 8 9] 2) -- (list [10 10 10 10] [11 12 13 14] [2 2 2 2])
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (let y x) (+ y a)) v) s: (count (do (let f (fn [] (+ a 0))) (f))) from: t}))) 1000) -- (list [10 10 10 10] [1001 1002 1003 1004] [1 1 1 1])
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] a)) (f))) from: t}))) 1000) -- (list [10 10 10 10] [11 12 13 14] [1 1 1 1])
+((fn [a] (value (select {a: (sum v) q: ((fn [x] 1 (+ x a)) v) s: (count (do (let f (fn [] a)) (f))) from: t where: (> v 2)}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+((fn [a] (value (select {a: (sum v) r: a q: ((fn [x] (+ x a)) v) s: (count (do (if true (let a 5) 0) (let f (fn [] a)) (f))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14] [1 1 1 1])
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (if false (let a 5) 0) (let f (fn [] a)) (f))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+;; A statement body still runs as a closure with the enclosing a.
+((fn [a] (at (select {a: (sum v) q: ((fn [x] (let y x) (+ y a)) v) s: (count (do (let f (fn [] a)) (f))) from: t}) 'q)) 1000) -- [1001 1002 1003 1004]
+((fn [a] (value (select {a: (sum v) r: ((fn [x] (+ x a)) v) from: t}))) 1000) -- (list [10 10 10 10] [11 12 13 14])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] (do (+ x a))) v) from: t}))) 1000) -- (list [10 10 10 10] [11 12 13 14])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (do (+ x a))) v) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] (if true (+ x a) 1)) v) from: t}))) 1000) -- (list [10 10 10 10] [11 12 13 14])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (if true (+ x a) 1)) v) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ y a)) x)) v) from: t}))) 1000) -- (list [10 10 10 10] [11 12 13 14])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] ((fn [y] (+ y a)) x)) v) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14])
+;; The count still reads the outer vector, over either source.
+((fn [a] (value (select {a: (sum v) r: ((fn [x] (+ x a)) v) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] (+ x a)) v) s: (count a) from: (select {v: v from: t})}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count a) from: (select {v: v from: t})}))) [7 8 9]) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14] [3 3 3 3])
+;; A same-named column and global do not replace the earlier output.
+(set a 20)
+(set u (table [v a] (list [1 2 3 4] [30 40 50 60])))
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) from: u}) 'r)) [7 8 9]) -- [11 12 13 14]
+;; A formal still shadows it; an aggregate argument still reads the local.
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [a] (+ a 1)) v) from: t}) 'r)) 1000) -- [2 3 4 5]
+((fn [a] (at (select {a: (sum v) q: a r: (sum ((fn [x] (+ x a)) v)) from: t}) 'r)) 1000) -- [4010]
+;; A statement body is called as a closure, not expanded in place.
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (let y x) (+ y a)) v) from: t}) 'r)) 1000) -- [1001 1002 1003 1004]
+(set u 0)
+(set a 0)
+;; Scalar counts must not force per-row closure evaluation.
+((fn [a] (at (select {a: (sum v) r: ((fn [x] (+ x a)) v) s: (count a) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) r: ((fn [x] (+ x a)) v) s: (count 5) from: (select {v: v from: t}) where: (> v 1)}) 'r)) 1000) -- [11 12 13]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count a) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count 5) from: (select {v: v from: t}) where: (> v 1)}) 'r)) 1000) -- [11 12 13]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (let y x) (+ y a)) v) s: (count a) from: t}) 'r)) 1000) -- [1001 1002 1003 1004]
+(set t 0)

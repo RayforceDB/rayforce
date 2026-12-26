@@ -1,0 +1,56 @@
+(set t (table [v] (list [1 2 3 4])))
+(set hits 0)
+(try (value (select {a: (sum v) q: (if false 0 (do (set hits (+ hits 1)) true) a 0) where: (raise 44) from: t})) 99) -- 99
+hits -- 0
+(try (value (select {a: (sum v) y: (raise 8) q: (if false 0 (do (set hits (+ hits 1)) true) a 0) from: t})) 99) -- 99
+hits -- 0
+;; Effect-free outputs can still fail before the later test is reached.
+(value (select {a: (sum v) y: (+ v "bad") q: (if false 0 (do (set hits (+ hits 1)) true) a 0) from: t})) !- type
+hits -- 0
+(value (select {a: (sum v) y: (sum missing) q: (if false 0 (do (set hits (+ hits 1)) true) a 0) from: t})) !- schema
+hits -- 0
+;; Check the first aggregate too, including a column of the wrong type.
+(value (select {a: (sum v) q: (if false 0 (do (set hits (+ hits 1)) true) a 0) from: (table [v] (list ['x 'y]))})) !- type
+hits -- 0
+(value (select {a: (sum v) y: (+ v 1) q: (if false 0 (do (set hits (+ hits 1)) true) a 0) from: t})) -- (list [10 10 10 10] [2 3 4 5] [10 10 10 10])
+hits -- 4
+(set hits 0)
+;; A successful filter still allows a decision per kept row.
+(value (select {a: (sum v) q: (if false 0 (do (set hits (+ hits 1)) true) a 0) where: (> v 1) from: t})) -- (list [9 9 9] [9 9 9])
+hits -- 3
+;; The counted call runs once before the effectful row tests. Only the
+;; thunk reads the lexical vector; the test's arm reads the aggregate.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ (* hits 10) 1)) a)) (f))) q: (if false 0 (do (set hits (+ (* hits 10) 2)) true) a 0) from: t}))) [7 8 9]) -- (list [10 10 10 10] [3 3 3 3] [10 10 10 10])
+hits -- 12222
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) s: (count (do (let f (fn [] (raise 8) a)) (f))) q: (if false 0 (do (set hits (+ (* hits 10) 2)) true) a 0) from: t}))) [7 8 9]) 99) -- 99
+hits -- 0
+((fn [a] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (f))) q: (+ a 1) from: t}))) [7 8 9]) -- (list [10] [3] [11])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ (* hits 10) 1)) a)) (if (not false) (f) 0))) q: (if false 0 (do (set hits (+ (* hits 10) 2)) true) a 0) from: t}))) [7 8 9]) -- (list [10 10 10 10] [3 3 3 3] [10 10 10 10])
+hits -- 12222
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) s: (count (do (let f (fn [] (raise 8) a)) (if (not false) (f) 0))) q: (if false 0 (do (set hits (+ (* hits 10) 2)) true) a 0) from: t}))) [7 8 9]) 99) -- 99
+hits -- 0
+((fn [a] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (not false) (f) 0))) q: (+ a 1) from: t}))) [7 8 9]) -- (list [10] [3] [11])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ (* hits 10) 1)) zz)) (f))) q: (if false 0 (do (set hits (+ (* hits 10) 2)) true) a 0) from: t}))) [7 8 9]) -- (list [10 10 10 10] [3 3 3 3] [10 10 10 10])
+hits -- 12222
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) s: (count (do (let f (fn [] (raise 8) zz)) (f))) q: (if false 0 (do (set hits (+ (* hits 10) 2)) true) a 0) from: t}))) [7 8 9]) 99) -- 99
+hits -- 0
+((fn [zz] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (f))) q: (+ a 1) from: t}))) [7 8 9]) -- (list [10] [3] [11])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ (* hits 10) 1)) zz)) (if (not false) (f) 0))) q: (if false 0 (do (set hits (+ (* hits 10) 2)) true) a 0) from: t}))) [7 8 9]) -- (list [10 10 10 10] [3 3 3 3] [10 10 10 10])
+hits -- 12222
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) s: (count (do (let f (fn [] (raise 8) zz)) (if (not false) (f) 0))) q: (if false 0 (do (set hits (+ (* hits 10) 2)) true) a 0) from: t}))) [7 8 9]) 99) -- 99
+hits -- 0
+((fn [zz] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (not false) (f) 0))) q: (+ a 1) from: t}))) [7 8 9]) -- (list [10] [3] [11])
+hits -- 1
+(set hits 0)
+(set t 0)

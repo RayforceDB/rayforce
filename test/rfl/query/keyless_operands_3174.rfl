@@ -1,0 +1,17 @@
+;; Eager outer operations keep the private actual and its scalar height.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: (+ (+ 0 0) ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [23] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (+ (+ 0 0) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+;; Other total trees, including reads of a known numeric reduction.
+((fn [a] (value (select {a: (sum v) r: (+ (* (- a 5) (+ 1 1)) ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [33] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (+ (abs (- 2 4)) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [44] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (+ (as 'F64 (+ 1 1)) ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [25.0] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (+ (* 2 2) ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ (+ a 1) y)) (+ x 1))) a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [28] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (+ (* 2 2) ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ (+ a 1) y)) (+ x 1))) v))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [19 20 21 22] [1 1 1 1] [14 14 14 14])
+;; A pure call can still raise. Do not lift the right argument before it.
+(try ((fn [a] (value (select {a: (sum v) r: (+ (+ "bad" 1) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x (raise 8)))) a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
+(try ((fn [a] (value (select {a: (sum v) r: (+ (raise 8) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x "bad"))) a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) (fn [e] e)) -- 8
+;; A row actual still sets the height; lazy arms must not become producers.
+((fn [a] (value (select {a: (sum v) r: (+ (+ 0 0) ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) v))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [24 26 28 30] [1 1 1 1] [14 14 14 14])
+(first (at ((fn [a] (value (select {a: (sum v) r: (if false (+ (+ 0 0) ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ a y)) (+ x "bad"))) a))) a) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) 1)) -- 10
+(set t 0)

@@ -1,0 +1,23 @@
+(set t (table [v] (list [1 2 3 4])))
+;; eval makes the quoted name a row read, after filtering.
+(set hits 0)
+(value (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) (eval 'c) 0) from: t})) -- (list [10 10 10 10] [1 2 3 4] [1 2 0 0])
+hits -- 4
+(set hits 0)
+(value (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) (eval 'c) 0) where: (> v 9) from: t}))
+hits -- 0
+(try (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) (eval 'c) 0) where: (raise 44) from: t}) 99) -- 99
+hits -- 0
+(try (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) (eval 'c) 0) where: (> missing 1) from: t}) 99) -- 99
+hits -- 0
+;; An outer parameter supplies the value, not the guard's evaluation count.
+((fn [c] (value (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) c 0) from: t}))) 5) -- (list [10 10 10 10] [1 2 3 4] [5 5 0 0])
+hits -- 4
+(set hits 0)
+((fn [c] (value (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) c 0) where: (> v 9) from: t}))) 5)
+hits -- 0
+(try ((fn [c] (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) c 0) where: (raise 44) from: t})) 5) 99) -- 99
+hits -- 0
+(try ((fn [c] (select {a: (sum v) c: v q: (if false 0 (do (set hits (+ hits 1)) (< hits 3)) c 0) where: (> missing 1) from: t})) 5) 99) -- 99
+hits -- 0
+(set t 0)

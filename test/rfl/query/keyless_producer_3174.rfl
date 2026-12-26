@@ -1,0 +1,32 @@
+(set t (table [v] (list [1 2 3 4])))
+;; An unused inner formal does not transmit the height of its actual.
+;; The retained producer still has to evaluate that actual before the body.
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) a)) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [40] [11])
+((fn [a] (value (select {a: (sum v) q: (+ a 0) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a 1)) (+ x 1))) (+ v 1))) p: (do (sum 1)) from: t}))) [1000 2000]) -- (list [10] [10] [22] [1])
+(try ((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a 1)) (+ x "bad"))) v)) p: (+ (sum 1) a) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) v)) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [22 24 26 28] [14 14 14 14])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [23] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) from: t where: (> v 2)}))) 1000) -- (list [7] [17] [1] [8])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ v w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [22 23 24 25] [1 1 1 1] [14 14 14 14])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [a] (+ a a)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) v)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [24 26 28 30] [1 1 1 1] [14 14 14 14])
+;; The unused actual must fail before the body, even when it is pure.
+(try ((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 1 1)) ((fn [x] ((fn [y] (+ a y)) (+ x "bad"))) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
+;; Repeated reads must not force a closure call per input row.
+(set producerCall (parse "((fn [a] (at (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) v)) s: (count a) p: (+ (sum 1) a) from: t}) 'r)) 1000)"))
+(set t (table [v] (list (til 64))))
+(last (eval producerCall)) -- 4160
+(set producerCost (at (.mem.ts (eval producerCall)) 'alloc-count))
+(set t (table [v] (list (til 2048))))
+(last (eval producerCall)) -- 4196352
+(< (at (.mem.ts (eval producerCall)) 'alloc-count) (+ producerCost 100)) -- true
+(set producerCall 0)
+(set producerCost 0)
+;; The count reads the local without renaming any public output. The
+;; shared vector actual still needs a private column until r is built.
+(set t (table [v] (list [1 2 3 4])))
+(set projected ((fn [a] (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [a] (+ a 1)) (+ x 1))) v)) s: (count a) from: t})) 1000))
+(key projected) -- ['a 'r 's]
+(value projected) -- (list [10 10 10 10] [6 8 10 12] [1 1 1 1])
+(set projected 0)
+(set t 0)

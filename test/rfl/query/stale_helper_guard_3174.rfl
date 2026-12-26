@@ -1,0 +1,10 @@
+;; The first thunk rebinds the guard helper before s runs, even across n.
+(set t (table [v] (list [1 2 3 4])))
+(set ident (fn [x] x))
+(set hits 0)
+((fn [a] (value (select {a: (sum v) p: (count (do (let h (fn [] (set ident (fn [y] [0])) (set hits (+ (* 10 hits) 2)) a)) (h))) n: 7 s: (count (do (let f (fn [] (set hits (+ (* 10 hits) 1)) a)) (if (> (count (ident [1 2 3 4])) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10] [3] [7] [4])
+hits -- 2
+(set ident (fn [x] x))
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) p: (count (do (let h (fn [] (set ident (fn [y] [0])) (set hits (+ (* 10 hits) 2)) zz)) (h))) n: 7 s: (count (do (let f (fn [] (set hits (+ (* 10 hits) 1)) zz)) (if (> (count (ident [1 2 3 4])) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10] [3] [7] [4])
+hits -- 2

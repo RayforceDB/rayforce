@@ -641,8 +641,12 @@ int32_t ray_env_lexical_scope_depth(int64_t sym_id) {
     return -1;
 }
 
+ray_t* ray_env_peek_lexical_local(int64_t sym_id) {
+    return env_lexical_local_impl(sym_id, false, false);
+}
+
 bool ray_env_has_lexical_local(int64_t sym_id) {
-    return env_lexical_local_impl(sym_id, false, false) != NULL;   /* a test, no read */
+    return ray_env_peek_lexical_local(sym_id) != NULL;   /* a test, no read */
 }
 
 /* Is any name bound where ray_env_has_lexical_local looks?  The same frames,
@@ -696,7 +700,7 @@ uint32_t ray_env_query_serial(void) {
 }
 
 ray_t* ray_env_capture_locals(void) {
-    return ray_env_capture_locals_rows(NULL, NULL);
+    return ray_env_capture_locals_rows(NULL, NULL, NULL, 0);
 }
 
 /* Cached `self` sym id for ray_env_scope_bind and the capture below —
@@ -799,12 +803,14 @@ static inline bool env_captured_has(const env_captured_t* c, const int64_t* key_
 
 /* The first slot from `i` of frame `f` a closure may capture, or f->count:
  * a bound name, not `self` (inside the closure it is the closure itself)
- * nor a query's private column (sym.h), no name a closure can read and
- * one that must not outlive its query.  A loop of its own, so the slots a
+ * nor a private query name unless an aggregate-local binding was explicitly
+ * substituted into the literal body.  A loop of its own, so the slots a
  * query frame mostly holds are passed over without the capture's work. */
-static inline int32_t env_capturable_from(const ray_scope_frame_t* f, int32_t i, int64_t self) {
+static inline int32_t env_capturable_from(const ray_scope_frame_t* f, int32_t i, int64_t self,
+                                          ray_query_capture_t* reads, ray_t** body, int64_t nbody) {
     for (; i < f->count; i++)
-        if (f->vals[i] && f->keys[i] != self && !ray_sym_is_private(f->keys[i])) break;
+        if (f->vals[i] && f->keys[i] != self &&
+            (!ray_sym_is_private(f->keys[i]) || (body && ray_query_captures_agg_local(reads, body, nbody, f->keys[i])))) break;
     return i;
 }
 
@@ -823,7 +829,7 @@ static __attribute__((noinline, cold)) ray_t* env_capture_spills(ray_scope_frame
         if (!sf) continue;
         int64_t before = keys->len;
         bool scan = env_captured_scan(seen, key_ids, before, sf->count);
-        for (int32_t i = 0; (i = env_capturable_from(sf, i, g_self_sym)) < sf->count; i++) {
+        for (int32_t i = 0; (i = env_capturable_from(sf, i, g_self_sym, NULL, NULL, 0)) < sf->count; i++) {
             if (env_captured_has(seen, key_ids, before, scan, sf->keys[i])) continue;
             if (ray_is_lazy(sf->vals[i])) {
                 ray_t* concrete = env_frame_force(sf, i);
@@ -852,12 +858,14 @@ static __attribute__((noinline, cold)) ray_t* env_capture_spills(ray_scope_frame
  * *vals then released or NULL. */
 static inline __attribute__((always_inline)) ray_t* env_capture_walk(ray_t* keys, ray_t** vals_out, uint8_t* fl,
                                                                      int64_t* nflags_out, bool* any_flag_out,
-                                                                     env_captured_t* seen, const bool wide) {
+                                                                     env_captured_t* seen, const bool wide,
+                                                                     ray_t** body, int64_t nbody) {
     int64_t* key_ids = (int64_t*)ray_data(keys);
     ray_t* vals = *vals_out;
     ray_t* err = NULL;
     int64_t nflags = 0;
     bool any_flag = false, outer = false;
+    ray_query_capture_t reads = { 0 };
     const int64_t self = g_self_sym;
     /* Top-to-bottom flattening preserves ordinary lexical lookup: the first
      * occurrence of a name is the value visible at closure creation.  `self`
@@ -868,7 +876,7 @@ static inline __attribute__((always_inline)) ray_t* env_capture_walk(ray_t* keys
         bool scan = true;
         if (wide && RAY_UNLIKELY(before > ENV_CAPTURE_SCAN_KEYS))
             scan = env_captured_index(seen, key_ids, before, f->count);
-        for (int32_t i = 0; (i = env_capturable_from(f, i, self)) < f->count; i++) {
+        for (int32_t i = 0; (i = env_capturable_from(f, i, self, &reads, body, nbody)) < f->count; i++) {
             if (before && env_captured_has(seen, key_ids, before, scan, f->keys[i])) continue;
             key_ids[keys->len++] = f->keys[i];
             uint8_t r = outer ? 0 : f->rows[i];
@@ -905,13 +913,14 @@ static inline __attribute__((always_inline)) ray_t* env_capture_walk(ray_t* keys
         if (f->kind == RAY_SCOPE_CALL || f->lexical || f->eval_window) break;
     }
 out:
+    if (RAY_UNLIKELY(reads.storage != NULL)) ray_free(reads.storage);
     *vals_out = vals;
     *nflags_out = nflags;
     *any_flag_out = any_flag;
     return err;
 }
 
-ray_t* ray_env_capture_locals_rows(ray_t** flags_out, uint32_t* serial_out) {
+ray_t* ray_env_capture_locals_rows(ray_t** flags_out, uint32_t* serial_out, ray_t** body, int64_t nbody) {
     if (flags_out) *flags_out = NULL;
     if (serial_out) *serial_out = 0;
     if (!__VM || __VM->scope_depth == 0) return NULL;
@@ -949,8 +958,8 @@ ray_t* ray_env_capture_locals_rows(ray_t** flags_out, uint32_t* serial_out) {
     /* No more keys than names bound (a name is taken once): a capture of
      * at most ENV_CAPTURE_SCAN_KEYS scans, with no table nor code for one. */
     ray_t* err = capacity <= ENV_CAPTURE_SCAN_KEYS
-               ? env_capture_walk(keys, &vals, fl, &nflags, &any_flag, &seen, false)
-               : env_capture_walk(keys, &vals, fl, &nflags, &any_flag, &seen, true);
+               ? env_capture_walk(keys, &vals, fl, &nflags, &any_flag, &seen, false, body, nbody)
+               : env_capture_walk(keys, &vals, fl, &nflags, &any_flag, &seen, true, body, nbody);
     if (RAY_UNLIKELY(seen.storage != NULL)) ray_free(seen.storage);
     if (RAY_UNLIKELY(err != NULL)) {
         ray_release(keys); if (vals) ray_release(vals); if (flags) ray_release(flags);
