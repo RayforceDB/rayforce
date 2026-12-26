@@ -1,0 +1,149 @@
+;; #3248 A named LIST is one cell, even at the source or kept row count.
+(set S4 (table [x] (list [1 2 3 4])))
+(set V [1 9 9 2])
+(set L4 (list 4 5 6 7))
+(set hL (fn [v] (if (> (sum v) V) L4 0)))
+(type (> (sum [1 3 4]) V)) -- 'B8
+(hL [1 3 4]) !- type
+(at (select {r: (if (> (sum x) V) L4 0) from: S4 where: (!= x 2)}) 'r) -- (list L4 0 L4)
+(set cells (at (select {r: (hL x) from: S4 where: (!= x 2)}) 'r))
+cells -- (list L4 0 L4)
+
+;; The helper is a projection only at the output root. Reducing the
+;; projected column sees whole cells. Reducing the call keeps its error.
+(first cells) -- L4
+(last cells) -- L4
+(count (first cells)) -- 4
+(select {r: (first (hL x)) from: S4 where: (!= x 2)}) !- type
+(select {r: (last (hL x)) from: S4 where: (!= x 2)}) !- type
+(select {r: (count (first (hL x))) from: S4 where: (!= x 2)}) !- type
+(select {s: (first (hL x)) c: (count (first (hL x))) from: S4 where: (!= x 2)}) !- type
+(select {r: (first (hL x)) from: S4 where: (!= x 2) take: 1}) !- type
+(select {r: (count (hL x)) from: S4 where: (!= x 2)}) !- type
+(value (select {s: (first (if (> (sum x) V) L4 0)) l: (last (if (> (sum x) V) L4 0)) c: (count (first (if (> (sum x) V) L4 0))) from: S4 where: (!= x 2)})) -- (list (list L4) (list L4) [4])
+(value (select {r: (hL x) z: (+ x 1) from: S4 where: (!= x 2)})) -- (list cells [2 4 5])
+(at (select {r: (hL x) from: S4 where: (!= x 2) take: 1}) 'r) -- (list L4)
+
+(set L4 (list 4 5 6))
+(at (select {r: (if (> (sum x) V) L4 0) from: S4 where: (!= x 2)}) 'r) -- (list L4 0 L4)
+(at (select {r: (hL x) from: S4 where: (!= x 2)}) 'r) -- (list L4 0 L4)
+(set L4 (list))
+(at (select {r: (if (> (sum x) V) L4 0) from: S4 where: (!= x 2)}) 'r) -- (list L4 0 L4)
+(at (select {r: (hL x) from: S4 where: (!= x 2)}) 'r) -- (list L4 0 L4)
+(set L4 (list 4 5 6 7))
+(set S3 (select {from: S4 where: (!= x 2)}))
+(set V [1 9 2])
+(at (select {r: (if (> (sum x) V) L4 0) from: S3}) 'r) -- (list L4 0 L4)
+(at (select {r: (hL x) from: S3}) 'r) -- (list L4 0 L4)
+
+(select {r: (first (hL x)) from: S3}) !- type
+(select {r: (last (hL x)) from: S3}) !- type
+(select {r: (count (first (hL x))) from: S3}) !- type
+(select {s: (first (hL x)) c: (count (first (hL x))) from: S3}) !- type
+(select {r: (count (hL x)) from: S3}) !- type
+(value (select {s: (first (if (> (sum x) V) L4 0)) l: (last (if (> (sum x) V) L4 0)) c: (count (first (if (> (sum x) V) L4 0))) from: S3})) -- (list (list L4) (list L4) [4])
+(value (select {r: (hL x) z: (+ x 1) from: S3})) -- (list cells [2 4 5])
+(at (select {r: (hL x) from: S3 take: 1}) 'r) -- (list L4)
+
+;; Only the discarded row would take the LIST arm.
+(set V [9 1 9 9])
+(at (select {r: (if (> (sum x) V) L4 0) from: S4 where: (!= x 2)}) 'r) -- [0 0 0]
+(at (select {r: (hL x) from: S4 where: (!= x 2)}) 'r) -- [0 0 0]
+(set V [1 9 9 2])
+(at (select {r: (if (> (sum x) V) L4 0) from: S4 where: (> x 4)}) 'r) -- ()
+(at (select {r: (hL x) from: S4 where: (> x 4)}) 'r) -- ()
+
+(set A4 [4 5 6 7])
+(set hA (fn [v] (if (> (sum v) V) A4 0)))
+(at (select {r: (if (> (sum x) V) A4 0) from: S4 where: (!= x 2)}) 'r) -- [4 0 7]
+(at (select {r: (hA x) from: S4 where: (!= x 2)}) 'r) -- [4 0 7]
+
+;; The same pure helper expands in select with or without a filter.
+(set W4 (list 40 50 60 70))
+(set hW (fn [v] (if (> v V) W4 0)))
+(at (select {r: (hW x) from: S4}) 'r) -- (list 0 0 0 W4)
+(at (select {r: (hW x) from: S4 where: (!= x 2)}) 'r) -- (list 0 0 W4)
+(hW [1 2 3 4]) !- type
+
+;; update must not pick items from a LIST that happens to match the row count.
+(set hX (fn [v] (if (> v V) L4 0)))
+(update {r: (hW x) from: S4 where: (!= x 2)}) !- type
+(update {r: (if (> x V) W4 0) from: S4 where: (!= x 2)}) !- type
+(update {r: (hW x) from: S4}) !- type
+(update {r: (if (> x V) W4 0) from: S4}) !- type
+(update {r: (hX x) from: S4}) !- type
+(update {r: (hX x) from: S4 where: (!= x 2)}) !- type
+(update {r: (hL x) from: S4 where: (!= x 2)}) !- type
+(update {r: (hL x) from: S4}) !- type
+(set G (table [k x] (list [a a b b] [1 2 3 4])))
+(select {r: (hL x) from: G by: k}) !- type
+(select {r: (hW x) from: G by: k}) !- type
+(update {r: (hL x) from: G by: k}) !- type
+(update {r: (hX x) from: G by: k}) !- length
+(set W4 (list 40 50 60))
+(update {r: (hW x) from: S4 where: (!= x 2)}) !- type
+(update {r: (hW x) from: S4}) !- type
+
+;; A scalar test returns the helper's single LIST as before.
+(set V 4)
+(at (select {r: (hL x) from: S4 where: (!= x 2)}) 'r) -- L4
+(set V [1 9 9 2])
+
+;; Numeric vectors test true as a whole in a helper, even though the
+;; inline query repeats the selected cell for each surviving row.
+(set hNum (fn [v] (if (+ (sum v) V) L4 0)))
+(type (+ (sum [1 3 4]) V)) -- 'I64
+(hNum [1 3 4]) -- L4
+(at (select {r: (if (+ (sum x) V) L4 0) from: S4 where: (!= x 2)}) 'r) -- (list L4 L4 L4)
+(set numResult (at (select {r: (hNum x) from: S4 where: (!= x 2)}) 'r))
+numResult -- L4
+(count numResult) -- 4
+(type (first numResult)) -- 'i64
+
+;; A comparison with nested vectors yields a LIST of masks. The helper
+;; tests that LIST once, even when the other operand is a typed vector.
+(set nested (list [1] [2] [3] [4]))
+(set lhs (+ (sum [1 3 4]) V))
+(type lhs) -- 'I64
+(type nested) -- 'LIST
+(type (first nested)) -- 'I64
+(type (> lhs nested)) -- 'LIST
+(type (first (> lhs nested))) -- 'B8
+(set hRight (fn [v] (if (> (+ (sum v) V) (list [1] [2] [3] [4])) L4 0)))
+(set hLeft (fn [v] (if (< (list [1] [2] [3] [4]) (+ (sum v) V)) L4 0)))
+(set hNamedRight (fn [v] (if (> (+ (sum v) V) nested) L4 0)))
+(set hNamedLeft (fn [v] (if (< nested (+ (sum v) V)) L4 0)))
+(hRight [1 3 4]) -- L4
+(set whole (at (select {r: (hRight x) from: S4 where: (!= x 2)}) 'r))
+whole -- L4
+(count whole) -- 4
+(type (first whole)) -- 'i64
+(at (select {r: (hLeft x) from: S4 where: (!= x 2)}) 'r) -- L4
+(at (select {r: (hNamedRight x) from: S4 where: (!= x 2)}) 'r) -- L4
+(at (select {r: (hNamedLeft x) from: S4 where: (!= x 2)}) 'r) -- L4
+
+(set hDeep (fn [v] (if (> (+ (sum v) V) (+ V (list [1] [2] [3] [4]))) L4 0)))
+(at (select {r: (hDeep x) from: S4 where: (!= x 2)}) 'r) -- L4
+
+;; Arithmetic on flat operands still gives one boolean mask.
+(set hFlat (fn [v] (if (< (+ (sum v) V) 14) L4 0)))
+(type (< lhs 14)) -- 'B8
+(hFlat [1 3 4]) !- type
+(at (select {r: (hFlat x) from: S4 where: (!= x 2)}) 'r) -- (list L4 0 L4)
+
+;; A source column named like the global still supplies its own cells.
+(set T (table [x L4] (list [1 2 3 4] (list [10] [20] [30] [40]))))
+(at (select {r: (hL x) from: T where: (!= x 2)}) 'r) -- (list [10] 0 [40])
+
+;; The fallback arm is data even when it looks like a call.
+(set hit 0)
+(set L4 (quote (set hit 1)))
+(set hElse (fn [v] (if (< (sum v) V) 0 L4)))
+(at (select {r: (hElse x) from: S4 where: (!= x 2)}) 'r) -- (list L4 0 L4)
+hit -- 0
+
+;; Read a global rebound by an earlier output at the point of use.
+(set n 0)
+(set flipL (fn [v] (do (set n (+ n 1)) (set L4 (list 8 9)) (> (count v) 0))))
+(at (select {a: (if (flipL x) [7 8 9] 0) r: (hL x) from: S4 where: (!= x 2)}) 'r) -- (list (list 8 9) 0 (list 8 9))
+n -- 1
