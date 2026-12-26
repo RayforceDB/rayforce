@@ -2707,8 +2707,11 @@ rows (see [Queries over no rows](#queries-over-no-rows)):
 
 In a keyless select, `(avg (first d))` and `(med (first d))` give the
 numeric value of the first non-null `d` kept by `where:` when `d` is a DATE,
-TIME or TIMESTAMP column. The result is F64 in days since 2000.01.01,
-milliseconds since midnight or nanoseconds since 2000.01.01, respectively.
+TIME or TIMESTAMP column. The same numeric conversion applies to
+`(avg (last d))`, `(avg (max d))` and `avg` of the first value of a computed
+temporal column, such as `(avg (first (+ d 1)))`. The result is F64 in days
+since 2000.01.01, milliseconds since midnight or nanoseconds since 2000.01.01,
+respectively.
 If no value remains, the aggregate is `0Nf`. As with other aggregates, a
 sibling that produces rows repeats the result beside those rows.
 
@@ -2716,15 +2719,55 @@ sibling that produces rows repeats the result beside those rows.
 (set t (table [d] (list [2024.01.01 2024.01.02])))
 (select {r: (avg (first d)) from: t})        ; r [8766.0]
 (select {r: (med (first d)) n: 7 from: t})   ; r [8766.0], n [7]
+(select {r: (avg (last d)) n: 7 from: t})    ; r [8767.0], n [7]
+(select {r: (avg (first (+ d 1))) from: t})  ; r [8767.0]
 ```
+
+In `(avg (first (if true (conv i) (h i))))`, the scalar condition selects
+one column before `first` skips nulls. On nonempty input, `conv` runs once
+on the selected rows and `h` never runs. With no rows, this conditional
+skips both effectful helpers and gives `0Nf`. A selected pure expression
+still reports errors. For example, with a DATE column `d`,
+`(avg (first (if true (+ d d) (h d))))` raises a type error even on an
+empty table, without calling `h`. The same holds for a named boolean or a
+computed scalar test such as `(== 1 1)`. Wrapping the conditional in
+arithmetic or an identity call preserves that error.
+
+On nonempty input a scalar test such as `(> (max i) 0)` runs once over
+the retained rows. Only the selected arm determines whether a standalone
+aggregate needs to call a helper per row. For example, in
+`(avg (first (if (== 1 1) (conv i) (pred i))))`, a row test inside
+`pred` cannot make `conv` run more than once.
+
+A direct arithmetic helper in `(avg (first (inc1 d)))` can still run
+once on an empty column. Wrapping that call in an identity helper can
+skip it on empty input. Move required side effects outside the query.
+
+The conversion uses the actual result, including
+when a helper casts integers to TIMESTAMP or an inline function computes
+the dates. For example, in `(avg (first ((fn [x] x) (conv i))))`, the
+inline function receives the computed column once. This also applies
+when calls are nested or a named helper wraps `(conv i)`. In a standalone
+aggregate, a condition that depends on the current row still chooses
+its arm per row, including when a helper receives the predicate as a
+function argument or binds it with `let`. For example, when all three
+rows satisfy a test, its selected helper runs three times. The rejected
+helper never runs.
+
+Previously, a standalone average could run the selected arm per row and
+average those rows. This also affected numeric arms. For example, if
+`i` is `[1 2 3]` and `conv` adds one, the result is now `2.0` instead of
+`3.0` for the literal `true` example above, even if the skipped helper
+contains a row test. Use `(avg (conv i))` to average the full computed
+column.
 
 Previously, another output could make `avg` return the temporal value
 or make `med` raise a type error. The conversion now rounds once to F64.
 For a large TIMESTAMP, this can change the low bits of an average that
-previously summed repeated copies of the value. Use `(first d)` directly
-to keep the temporal type and exact nanoseconds. Remove any workaround
-for the former `med` error. Calls on temporal atoms outside a query are
-unchanged.
+previously summed repeated copies of the value, even without a sibling.
+Use the inner `first`, `last` or `max` directly to keep the temporal type
+and exact nanoseconds. Remove any workaround for the former `med` error.
+Calls on temporal atoms outside a query are unchanged.
 
 A keyless select gives every aggregate the argument `by:` gives its one
 group, whichever route evaluates it: builtin calls over the columns, such as

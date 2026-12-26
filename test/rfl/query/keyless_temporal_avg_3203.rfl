@@ -1,0 +1,524 @@
+;; @also-unfused
+;; #3203. Compare the whole result, including row count and literal.
+(set lone (fn [x] (table [r] (list (enlist x)))))
+(set pair (fn [x] (table [r n] (list (enlist x) [7]))))
+(set fixture (fn [x] (table [i d] (list [1 2 3] x))))
+(set dates (fixture [2024.01.01 2024.01.02 2024.01.03]))
+(set clocks (fixture (as 'TIME [1 2 3])))
+(set stamps (fixture (as 'TIMESTAMP [800000000000000255 1 800000000000000256])))
+(select {r: (avg (last d)) from: dates}) -- (lone 8768.0)
+(select {r: (avg (last d)) n: 7 from: dates}) -- (pair 8768.0)
+(select {r: (avg (max d)) from: dates}) -- (lone 8768.0)
+(select {r: (avg (max d)) n: 7 from: dates}) -- (pair 8768.0)
+(select {r: (avg (first (+ d 1))) from: dates}) -- (lone 8767.0)
+(select {r: (avg (first (+ d 1))) n: 7 from: dates}) -- (pair 8767.0)
+
+;; top forces evaluator fallback. Inspect timestamp bits beyond F64 test tolerance.
+(set exact (fn [q] (list (type (at q 'r)) (as 'I64 (at q 'r)))))
+(set expected (list 'F64 [800000000000000256]))
+(exact (select {r: (avg (last d)) from: stamps})) -- expected
+(exact (select {r: (avg (last d)) n: 7 from: stamps})) -- expected
+(exact (select {r: (avg (last d)) z: (top i 1) from: stamps})) -- expected
+(exact (select {r: (avg (last d)) n: 7 z: (top i 1) from: stamps})) -- expected
+(exact (select {r: (avg (max d)) from: stamps})) -- expected
+(exact (select {r: (avg (max d)) n: 7 from: stamps})) -- expected
+(exact (select {r: (avg (max d)) z: (top i 1) from: stamps})) -- expected
+(exact (select {r: (avg (max d)) n: 7 z: (top i 1) from: stamps})) -- expected
+(exact (select {r: (avg (first (+ d 1))) from: stamps})) -- expected
+(exact (select {r: (avg (first (+ d 1))) n: 7 from: stamps})) -- expected
+(exact (select {r: (avg (first (+ d 1))) z: (top i 1) from: stamps})) -- expected
+(exact (select {r: (avg (first (+ d 1))) n: 7 z: (top i 1) from: stamps})) -- expected
+
+(set triple (fn [a b c] (table [a b c] (list (enlist a) (enlist b) (enlist c)))))
+(set filtered (fn [T k] (select {a: (avg (last d)) b: (avg (max d)) c: (avg (first (+ d 1))) from: T where: (< i k)})))
+(filtered clocks 3) -- (triple 2.0 2.0 2.0)
+(filtered dates 3) -- (triple 8767.0 8767.0 8767.0)
+(filtered stamps 1) -- (triple 0Nf 0Nf 0Nf)
+(filtered (fixture [0Nd 0Nd 0Nd]) 4) -- (triple 0Nf 0Nf 0Nf)
+(filtered (fixture [0Nt 0Nt 0Nt]) 4) -- (triple 0Nf 0Nf 0Nf)
+(filtered (fixture [0Np 0Np 0Np]) 4) -- (triple 0Nf 0Nf 0Nf)
+(filtered (fixture [0Nd 2024.01.02 0Nd]) 4) -- (triple 8767.0 8767.0 8768.0)
+(select {r: (avg (first (+ d 1))) n: 7 from: clocks where: (> i 1)}) -- (pair 3.0)
+(select {r: (avg (last d)) n: 7 from: clocks where: (> i 3)}) -- (pair 0Nf)
+(select {r: (avg (max d)) n: 7 from: (take dates 0)}) -- (pair 0Nf)
+
+(select {r: (avg (last d)) n: 7 from: dates where: (< i 3)}) -- (pair 8767.0)
+(select {r: (avg (max d)) n: 7 from: clocks where: (< i 3)}) -- (pair 2.0)
+(select {r: (avg (first (+ d 1))) n: 7 from: stamps where: (< i 1)}) -- (pair 0Nf)
+(select {r: (avg (first (+ d 1))) n: 7 from: (fixture [0Nd 0Nd 0Nd])}) -- (pair 0Nf)
+(select {r: (avg (last d)) n: 7 from: (fixture [0Np 0Np 0Np])}) -- (pair 0Nf)
+(select {r: (avg (max d)) n: 7 from: (fixture [0Nt 0Nt 0Nt])}) -- (pair 0Nf)
+
+(set hits 0)
+(select {r: (avg (first (+ d (do (set hits (+ hits 1)) 1)))) from: dates}) -- (lone 8767.0)
+hits -- 1
+(select {r: (avg (first (+ d (do (set hits (+ hits 1)) 1)))) n: 7 from: dates}) -- (pair 8767.0)
+hits -- 2
+(set code (fn [e] (at e 'code)))
+(try (select {r: (avg (first (+ d d))) n: 7 from: dates}) code) -- 'type
+(try (select {r: (avg (last d)) from: dates asc: i}) code) -- 'schema
+(select {r: (avg (max d)) from: dates desc: r}) -- (lone 8768.0)
+(set A avg)
+(set L last)
+(select {r: (A (L d)) n: 7 from: dates}) -- (pair 8768.0)
+((fn [d] (at (select {r: (avg (last d)) n: 7 from: dates}) 'r)) [a b]) -- [b]
+(avg 2024.01.03) -- 2024.01.03
+(select {r: (avg (first (+ i 1))) n: 7 from: dates}) -- (pair 2.0)
+(try (select {r: (avg (last d)) by: i from: dates}) code) -- 'domain
+(try (select {r: (avg (max d)) by: i from: dates}) code) -- 'domain
+(try (select {r: (avg (first (+ d 1))) by: i from: dates}) code) -- 'domain
+
+;; A computed column can also be planned, or come from an effectful helper.
+(select {r: (avg (first (if (> i 1) d d))) from: dates}) -- (lone 8766.0)
+(select {r: (avg (first (if (> i 1) d d))) n: 7 from: dates}) -- (pair 8766.0)
+(set stamp (fn [x] (set hits (+ hits 1)) (+ x 1)))
+(select {r: (avg (first (stamp d))) from: dates}) -- (lone 8767.0)
+hits -- 3
+(select {r: (avg (first (stamp d))) n: 7 from: dates}) -- (pair 8767.0)
+hits -- 4
+(set bad (fn [x] (set hits (+ hits 1)) (+ x x)))
+(try (select {r: (avg (first (bad d))) from: dates}) code) -- 'type
+hits -- 5
+(try (select {r: (avg (first (bad d))) n: 7 from: dates}) code) -- 'type
+hits -- 6
+
+;; Scalar conditions select one whole column before first skips nulls.
+(set hits 0)
+(set h (fn [x] (set hits (+ hits 1)) (+ x 2)))
+(exact (select {r: (avg (first (if true (+ d 1) (h d)))) from: stamps})) -- expected
+(exact (select {r: (avg (first (if true (+ d 1) (h d)))) n: 7 from: stamps})) -- expected
+hits -- 0
+(exact (select {r: (avg (first (if false (+ d 1) (h d)))) from: stamps})) -- expected
+hits -- 1
+(exact (select {r: (avg (first (if false (+ d 1) (h d)))) n: 7 from: stamps})) -- expected
+hits -- 2
+(select {r: (avg (first (if true (h d) d))) from: dates}) -- (lone 8768.0)
+hits -- 3
+(select {r: (avg (first (if true (h d) d))) n: 7 from: dates}) -- (pair 8768.0)
+hits -- 4
+(set fail (fn [x] (set hits (+ hits 1)) (raise "boom")))
+(select {r: (avg (first (if (> (max i) 1) (+ d 1) (fail d)))) from: dates}) -- (lone 8767.0)
+(select {r: (avg (first (if (> (max i) 1) (+ d 1) (fail d)))) n: 7 from: dates}) -- (pair 8767.0)
+(select {r: (if true 7.0 (avg (first (h d)))) from: dates}) -- (lone 7.0)
+(select {r: (if true 7.0 (avg (first (h d)))) n: 7 from: dates}) -- (pair 7.0)
+hits -- 4
+(try (select {r: (avg (first (if false d (fail d)))) from: dates}) (fn [e] e)) -- "boom"
+hits -- 5
+(set gaps (fn [t] (table [d] (list (as t [0Nl 20 10 0Nl])))))
+(set checkgaps (fn [T] (select {r: (avg (first (if true (+ d 1) (h d)))) from: T})))
+(set pairgaps (fn [T] (select {r: (avg (first (if true (+ d 1) (h d)))) n: 7 from: T})))
+(checkgaps (gaps 'DATE)) -- (lone 21.0)
+(pairgaps (gaps 'DATE)) -- (pair 21.0)
+(checkgaps (gaps 'TIME)) -- (lone 21.0)
+(pairgaps (gaps 'TIME)) -- (pair 21.0)
+(checkgaps (gaps 'TIMESTAMP)) -- (lone 21.0)
+(pairgaps (gaps 'TIMESTAMP)) -- (pair 21.0)
+(checkgaps (fixture [0Nd 0Nd 0Nd])) -- (lone 0Nf)
+(pairgaps (fixture [0Nd 0Nd 0Nd])) -- (pair 0Nf)
+(select {r: (avg (first (if true (+ d 1) (h d)))) from: dates where: (> i 1)}) -- (lone 8768.0)
+(select {r: (avg (first (if true (+ d 1) (h d)))) from: dates where: (> i 3)}) -- (lone 0Nf)
+hits -- 5
+(select {r: (avg (first (if true (as 'DATE i) (h i)))) from: dates}) -- (lone 1.0)
+(select {r: (avg (first (if true (as 'DATE i) (h i)))) n: 7 from: dates}) -- (pair 1.0)
+hits -- 5
+
+;; Charge the arithmetic vector to first, and compare the extra bytes
+;; for avg with the same inner query over both small and large inputs.
+(set makeT (fn [n] (table [d] (list (take [2024.01.01] n)))))
+(set small (makeT 16))
+(set big (makeT 1048576))
+(set bounded (fn [a b] (< (- (at b 'allocated-bytes) (at a 'allocated-bytes)) 262144)))
+(set check (fn [T] (bounded (.mem.ts (select {r: (last d) from: T})) (.mem.ts (select {r: (avg (last d)) from: T})))))
+(check small) -- true
+(check big) -- true
+(set check (fn [T] (bounded (.mem.ts (select {r: (last d) n: 7 from: T})) (.mem.ts (select {r: (avg (last d)) n: 7 from: T})))))
+(check small) -- true
+(check big) -- true
+(set check (fn [T] (bounded (.mem.ts (select {r: (max d) from: T})) (.mem.ts (select {r: (avg (max d)) from: T})))))
+(check small) -- true
+(check big) -- true
+(set check (fn [T] (bounded (.mem.ts (select {r: (max d) n: 7 from: T})) (.mem.ts (select {r: (avg (max d)) n: 7 from: T})))))
+(check small) -- true
+(check big) -- true
+(set check (fn [T] (bounded (.mem.ts (select {r: (first (+ d 1)) from: T})) (.mem.ts (select {r: (avg (first (+ d 1))) from: T})))))
+(check small) -- true
+(check big) -- true
+(set check (fn [T] (bounded (.mem.ts (select {r: (first (+ d 1)) n: 7 from: T})) (.mem.ts (select {r: (avg (first (+ d 1))) n: 7 from: T})))))
+(check small) -- true
+(check big) -- true
+
+(set inner (fn [T] (.mem.ts (select {r: (first (if true (+ d 1) (h d))) from: T}))))
+(set outer (fn [T] (.mem.ts (select {r: (avg (first (if true (+ d 1) (h d)))) from: T}))))
+(bounded (inner small) (outer small)) -- true
+(bounded (inner big) (outer big)) -- true
+hits -- 5
+(set inner (fn [T] (.mem.ts (select {r: (first (if true (+ d 1) (h d))) n: 7 from: T}))))
+(set outer (fn [T] (.mem.ts (select {r: (avg (first (if true (+ d 1) (h d)))) n: 7 from: T}))))
+(bounded (inner small) (outer small)) -- true
+(bounded (inner big) (outer big)) -- true
+hits -- 5
+
+;; The selected helper's result type is not visible to the planner.
+(set raw (table [i d] (list [800000000000000256 1 800000000000000256] (at stamps 'd))))
+(set padded (table [i d] (list [0 800000000000000256 1 800000000000000256] (as 'TIMESTAMP [0 800000000000000255 1 800000000000000256]))))
+(set hits 0)
+(set skips 0)
+(set conv (fn [x] (set hits (+ hits 1)) (as 'TIMESTAMP x)))
+(set fail (fn [x] (set skips (+ skips 1)) (raise "boom")))
+(exact (select {r: (first (if true (conv i) (fail i))) from: raw})) -- (list 'TIMESTAMP [800000000000000256])
+hits -- 1
+(exact (select {r: (avg (first (if true (conv i) (fail i)))) from: raw})) -- expected
+hits -- 2
+(exact (select {r: (avg (first (if false (fail i) (conv i)))) n: 7 from: raw})) -- expected
+hits -- 3
+(exact (select {n: 7 r: (avg (first (if true (conv i) (fail i)))) from: raw})) -- expected
+hits -- 4
+(exact (select {r: (avg (first (if true (conv i) (fail i)))) z: (top i 1) from: raw})) -- expected
+hits -- 5
+(exact (select {r: (avg (first (if false (fail i) (conv i)))) from: padded where: (> i 0)})) -- expected
+hits -- 6
+(exact (select {r: (avg (first (if true (conv i) (fail i)))) from: padded where: (> i 1)})) -- expected
+hits -- 7
+skips -- 0
+
+;; Inline fn heads do not establish row alignment by themselves.
+(exact (select {r: (first ((fn [x] (+ x 1)) d)) from: raw})) -- (list 'TIMESTAMP [800000000000000256])
+(exact (select {r: (avg (first ((fn [x] (+ x 1)) d))) from: raw})) -- expected
+(exact (select {r: (avg (first ((fn [x] (+ x 1)) d))) n: 7 from: raw})) -- expected
+(exact (select {n: 7 r: (avg (first ((fn [x] (+ x 1)) d))) from: raw})) -- expected
+(exact (select {r: (avg (first ((fn [x] (+ x 1)) d))) z: (top i 1) from: raw})) -- expected
+(exact (select {r: (avg (first ((fn [x] (+ x 1)) d))) from: padded where: (> i 0)})) -- expected
+
+(set u (table [k i] (list [0 1 2 3] [99 0Nl 20 10])))
+(set day (fn [x] (set hits (+ hits 1)) (as 'DATE x)))
+(select {r: (avg (first (if true (day i) (fail i)))) from: u where: (> k 0)}) -- (lone 20.0)
+hits -- 8
+(select {r: (avg (first (if true (day i) (fail i)))) n: 7 from: u where: (> k 0)}) -- (pair 20.0)
+hits -- 9
+(select {n: 7 r: (avg (first (if true (day i) (fail i)))) from: u where: (> k 0)}) -- (table [n r] (list [7] [20.0]))
+hits -- 10
+(select {r: (avg (first (if true (day i) (fail i)))) from: u where: (== k 1)}) -- (lone 0Nf)
+hits -- 11
+
+;; Neither a skipped aggregate nor an empty selection runs either arm.
+(select {r: (if false (avg (first (if true (conv i) (fail i)))) 7.0) from: raw}) -- (lone 7.0)
+(select {r: (avg (first (if true (conv i) (fail i)))) from: u where: (> k 3)}) -- (lone 0Nf)
+(select {r: (avg (first (if true (conv i) (fail i)))) n: 7 from: u where: (> k 3)}) -- (pair 0Nf)
+(select {n: 7 r: (avg (first (if false (conv i) (fail i)))) from: (take u 0)}) -- (table [n r] (list [7] [0Nf]))
+hits -- 11
+skips -- 0
+
+;; A scalar test selects the same numeric column regardless of the other arm.
+(set inc1 (fn [x] (set hits (+ hits 1)) (+ x 1)))
+(select {r: (avg (first (if true (inc1 i) d))) from: dates}) -- (lone 2.0)
+hits -- 12
+(select {r: (avg (first (if true (inc1 i) (inc1 i)))) from: dates}) -- (lone 2.0)
+hits -- 13
+(select {r: (avg (first (if true (inc1 i) (fail i)))) n: 7 from: dates}) -- (pair 2.0)
+hits -- 14
+skips -- 0
+(try (select {r: (avg (first (if false (conv i) (fail i)))) from: raw}) (fn [e] e)) -- "boom"
+skips -- 1
+hits -- 14
+
+;; Compare with the matching inner first so the cast and arithmetic
+;; columns count equally on both sides.
+(set sizes (fn [n] (table [i d] (list (til n) (take [2024.01.01] n)))))
+(set small (sizes 16))
+(set big (sizes 65536))
+(set inner (fn [T] (.mem.ts (select {r: (first (if true (conv i) (fail i))) from: T}))))
+(set outer (fn [T] (.mem.ts (select {r: (avg (first (if true (conv i) (fail i)))) from: T}))))
+(bounded (inner small) (outer small)) -- true
+(bounded (inner big) (outer big)) -- true
+hits -- 18
+skips -- 1
+(set inner (fn [T] (.mem.ts (select {r: (first ((fn [x] (+ x 1)) d)) from: T}))))
+(set outer (fn [T] (.mem.ts (select {r: (avg (first ((fn [x] (+ x 1)) d))) from: T}))))
+(bounded (inner small) (outer small)) -- true
+(bounded (inner big) (outer big)) -- true
+
+;; Errors still stop at the first failing output.
+(set other (fn [x] (set hits (+ hits 1)) (raise "later")))
+(try (select {r: (avg (first (if true (fail i) (other i)))) z: (avg (other i)) from: raw}) (fn [e] e)) -- "boom"
+(list hits skips) -- (list 18 2)
+(try (select {z: (avg (other i)) r: (avg (first (if true (fail i) (other i)))) from: raw}) (fn [e] e)) -- "later"
+(list hits skips) -- (list 19 2)
+
+;; Row-dependent conditions retain their per-row dispatch and lazy arms.
+(select {r: (avg (first (if (> i 0) (inc1 i) (fail i)))) from: dates}) -- (lone 3.0)
+(list hits skips) -- (list 22 2)
+(set hits 0)
+(set skips 0)
+(select {r: (avg (first (if (> i 0) (inc1 i)))) from: dates}) -- (lone 3.0)
+(list hits skips) -- (list 3 0)
+(select {r: (avg (first (if true (if (> i 0) (inc1 i) (fail i)) i))) from: dates}) -- (lone 3.0)
+(list hits skips) -- (list 6 0)
+(select {r: (avg (first (if true (if (> i 1) (inc1 i) i) i))) from: dates}) -- (lone (/ 8.0 3.0))
+(list hits skips) -- (list 8 0)
+
+;; An inline call consumes its effectful argument once over the kept rows.
+(set hits 0)
+(exact (select {r: (avg (first ((fn [x] x) (inc1 d)))) from: raw})) -- expected
+hits -- 1
+(exact (select {r: (avg (first ((fn [x] x) (inc1 d)))) n: 7 from: raw})) -- expected
+hits -- 2
+(exact (select {n: 7 r: (avg (first ((fn [x] x) (inc1 d)))) from: raw})) -- expected
+hits -- 3
+(exact (select {r: (avg (first ((fn [x] x) (inc1 d)))) z: (top i 1) from: raw})) -- expected
+hits -- 4
+(exact (select {r: (avg (first ((fn [x] x) (inc1 d)))) from: padded where: (> i 0)})) -- expected
+hits -- 5
+(exact (select {r: (avg (first ((fn [x] (+ x 1)) (do (set hits (+ hits 1)) d)))) from: raw})) -- expected
+hits -- 6
+(exact (select {r: (avg (first ((fn [x] (+ x 1)) (do (set hits (+ hits 1)) d)))) n: 7 from: raw})) -- expected
+hits -- 7
+(select {r: (avg (first ((fn [x] x) (day i)))) from: u where: (> k 0)}) -- (lone 20.0)
+hits -- 8
+(select {r: (avg (first ((fn [x] x) (inc1 d)))) from: dates where: (> i 3)}) -- (lone 0Nf)
+(select {r: (avg (first ((fn [x] x) (fail d)))) n: 7 from: (take dates 0)}) -- (pair 0Nf)
+(list hits skips) -- (list 8 0)
+(try (select {r: (avg (first ((fn [x] x) (fail d)))) from: raw}) (fn [e] e)) -- "boom"
+(try (select {r: (avg (first ((fn [x] x) (fail d)))) n: 7 from: raw}) (fn [e] e)) -- "boom"
+(list hits skips) -- (list 8 2)
+(set inner (fn [T] (.mem.ts (select {r: (first ((fn [x] x) (inc1 d))) from: T}))))
+(set outer (fn [T] (.mem.ts (select {r: (avg (first ((fn [x] x) (inc1 d)))) from: T}))))
+(bounded (inner small) (outer small)) -- true
+(bounded (inner big) (outer big)) -- true
+
+;; Empty input still checks the selected pure arm, without running helpers.
+(try (select {r: (avg (first (if true (+ d d) d))) from: (take dates 0)}) code) -- 'type
+(try (select {r: (avg (first (if true (+ d d) d))) n: 7 from: (take dates 0)}) code) -- 'type
+(try (select {n: 7 r: (avg (first (if true (+ d d) d))) from: (take dates 0)}) code) -- 'type
+(try (select {r: (avg (first (if true (+ d d) d))) z: (top i 1) from: (take dates 0)}) code) -- 'type
+(try (select {r: (avg (first (if true (+ d d) d))) n: 7 z: (top i 1) from: (take dates 0)}) code) -- 'type
+(try (select {r: (avg (first (if true (+ d d) d))) from: dates where: (> i 3)}) code) -- 'type
+(try (select {r: (avg (first (if true (+ d d) d))) n: 7 from: dates where: (> i 3)}) code) -- 'type
+(try (select {n: 7 r: (avg (first (if true (+ d d) d))) from: dates where: (> i 3)}) code) -- 'type
+(try (select {r: (avg (first (if true (+ d d) d))) z: (top i 1) from: dates where: (> i 3)}) code) -- 'type
+(try (select {r: (avg (first (if true (+ d d) d))) n: 7 z: (top i 1) from: dates where: (> i 3)}) code) -- 'type
+
+;; Calls stay intact through composition. Check exact bits and one call per query.
+(set id (fn [x] x))
+(set hits 0)
+(exact (select {r: (avg (first (id (inc1 d)))) from: raw})) -- expected
+hits -- 1
+(exact (select {r: (avg (first (id (inc1 d)))) n: 7 from: raw})) -- expected
+hits -- 2
+(exact (select {n: 7 r: (avg (first (id (inc1 d)))) from: raw})) -- expected
+hits -- 3
+(exact (select {r: (avg (first (id (inc1 d)))) z: (top i 1) from: raw})) -- expected
+hits -- 4
+(exact (select {r: (avg (first ((fn [x] (inc1 x)) d))) from: raw})) -- expected
+hits -- 5
+(exact (select {r: (avg (first ((fn [x] (inc1 x)) d))) n: 7 from: raw})) -- expected
+hits -- 6
+(exact (select {n: 7 r: (avg (first ((fn [x] (inc1 x)) d))) from: raw})) -- expected
+hits -- 7
+(exact (select {r: (avg (first ((fn [x] (inc1 x)) d))) z: (top i 1) from: raw})) -- expected
+hits -- 8
+(exact (select {r: (avg (first (+ ((fn [x] x) (inc1 d)) 0))) from: raw})) -- expected
+hits -- 9
+(exact (select {r: (avg (first (+ ((fn [x] x) (inc1 d)) 0))) n: 7 from: raw})) -- expected
+hits -- 10
+(exact (select {n: 7 r: (avg (first (+ ((fn [x] x) (inc1 d)) 0))) from: raw})) -- expected
+hits -- 11
+(exact (select {r: (avg (first (+ ((fn [x] x) (inc1 d)) 0))) z: (top i 1) from: raw})) -- expected
+hits -- 12
+(exact (select {r: (avg (first ((fn [x] x) ((fn [x] x) (inc1 d))))) from: raw})) -- expected
+hits -- 13
+(exact (select {r: (avg (first ((fn [x] x) ((fn [x] x) (inc1 d))))) n: 7 from: raw})) -- expected
+hits -- 14
+(exact (select {n: 7 r: (avg (first ((fn [x] x) ((fn [x] x) (inc1 d))))) from: raw})) -- expected
+hits -- 15
+(exact (select {r: (avg (first ((fn [x] x) ((fn [x] x) (inc1 d))))) z: (top i 1) from: raw})) -- expected
+hits -- 16
+(exact (select {r: (avg (first (+ ((fn [x] x) (inc1 d)) 0))) n: 7 z: (top i 1) from: padded where: (> i 0)})) -- expected
+hits -- 17
+(select {r: (avg (first (id (day i)))) from: u where: (> k 0)}) -- (lone 20.0)
+hits -- 18
+(select {r: (avg (first (id (inc1 d)))) from: (take dates 0)}) -- (lone 0Nf)
+(select {r: (avg (first (id (inc1 d)))) n: 7 from: dates where: (> i 3)}) -- (pair 0Nf)
+(select {n: 7 r: (avg (first ((fn [x] (inc1 x)) d))) from: (take dates 0)}) -- (table [n r] (list [7] [0Nf]))
+hits -- 18
+(try (select {r: (avg (first (id (fail d)))) from: raw}) (fn [e] e)) -- "boom"
+skips -- 3
+
+;; A helper's row test still chooses lazily, even when called by another helper.
+(set hits 0)
+(set skips 0)
+(set pred (fn [x] (if (> x 0) (inc1 x) (fail x))))
+(set revpred (fn [x] (if (< x 0) (fail x) (inc1 x))))
+(set wrap (fn [y] (pred y)))
+(set daypred (fn [x] (if (< x 2024.01.01) (fail x) (inc1 x))))
+(select {r: (avg (first (pred i))) from: dates}) -- (lone 3.0)
+(list hits skips) -- (list 3 0)
+(select {r: (avg (first (revpred i))) from: dates}) -- (lone 3.0)
+(list hits skips) -- (list 6 0)
+(select {r: (avg (first (wrap i))) from: dates where: (> i 1)}) -- (lone 3.5)
+(list hits skips) -- (list 8 0)
+(select {r: (avg (first (daypred d))) from: dates}) -- (lone 8768.0)
+(list hits skips) -- (list 11 0)
+
+(set dated (fn [x] (if (> x 2023.12.31) (inc1 x) (fail x))))
+(set passday (fn [y] (dated y)))
+(select {r: (avg (first (passday d))) from: dates}) -- (lone 8768.0)
+(list hits skips) -- (list 14 0)
+(select {r: (avg (first (id (pred i)))) from: dates}) -- (lone 3.0)
+(list hits skips) -- (list 17 0)
+
+;; A skipped effect cannot hide the selected DATE error, even over no rows.
+(try (select {r: (avg (first (if true (+ d d) (fail d)))) from: dates where: (> i 3)}) code) -- 'type
+(try (select {r: (avg (first (if false (fail d) (+ d d)))) from: (take dates 0)}) code) -- 'type
+(try (select {r: (avg (first (if true (+ d d) (fail d)))) n: 7 from: dates where: (> i 3)}) code) -- 'type
+(try (select {n: 7 r: (avg (first (if false (fail d) (+ d d)))) from: dates where: (> i 3)}) code) -- 'type
+(try (select {r: (avg (first (if false (fail d) (+ d d)))) z: (top i 1) from: dates where: (> i 3)}) code) -- 'type
+(try (select {r: (avg (first (if true (+ d d) (fail d)))) n: 7 from: (take dates 0)}) code) -- 'type
+(try (select {n: 7 r: (avg (first (if false (fail d) (+ d d)))) from: (take dates 0)}) code) -- 'type
+(try (select {r: (avg (first (if true (+ d d) (do (set skips 1) d)))) z: (top i 1) from: (take dates 0)}) code) -- 'type
+(list hits skips) -- (list 17 0)
+
+;; Direct arithmetic can still run over the empty column.
+(select {r: (avg (first (inc1 d))) from: dates where: (> i 3)}) -- (lone 0Nf)
+(list hits skips) -- (list 18 0)
+(select {r: (avg (first (id (inc1 d)))) from: dates where: (> i 3)}) -- (lone 0Nf)
+(list hits skips) -- (list 18 0)
+
+;; A literal test inside a named helper still takes the column once.
+(set choose (fn [x] (if true (inc1 x) (fail x))))
+(exact (select {r: (avg (first (choose d))) from: raw})) -- expected
+(list hits skips) -- (list 19 0)
+
+;; Only the selected arm can require rows. Check both fallback and compiled siblings.
+(set hits 0)
+(set skips 0)
+(set ok true)
+(exact (select {r: (avg (first (if true (inc1 d) (pred i)))) from: stamps})) -- expected
+(list hits skips) -- (list 1 0)
+(exact (select {r: (avg (first (if false (pred i) (inc1 d)))) z: (top i 1) from: stamps})) -- expected
+(list hits skips) -- (list 2 0)
+(exact (select {r: (avg (first (if true (inc1 d) (pred i)))) n: 7 from: stamps})) -- expected
+(exact (select {r: (avg (first (if ok (inc1 d) (pred i)))) from: padded where: (> i 0)})) -- expected
+(list hits skips) -- (list 4 0)
+(select {r: (avg (first (if false (pred i) (+ d 1)))) from: dates where: (> i 1)}) -- (lone 8768.0)
+(select {r: (avg (first (if true (inc1 d) (if (> i 0) i (fail i))))) from: dates}) -- (lone 8767.0)
+(list hits skips) -- (list 5 0)
+
+;; A parameter or let can hide a global of the same name.
+(set f inc1)
+(set apply1 (fn [f x] (f x)))
+(set forward (fn [g x] (apply1 g x)))
+(set localpred (fn [x] (let f pred) (f x)))
+(set hits 0)
+(select {r: (avg (first (apply1 pred i))) from: dates}) -- (lone 3.0)
+(list hits skips) -- (list 3 0)
+(select {r: (avg (first (forward pred i))) from: dates}) -- (lone 3.0)
+(list hits skips) -- (list 6 0)
+(select {r: (avg (first (localpred i))) from: dates}) -- (lone 3.0)
+(list hits skips) -- (list 9 0)
+(select {r: (avg (first ((fn [f x] (f x)) pred i))) from: dates}) -- (lone 3.0)
+(list hits skips) -- (list 12 0)
+(exact (select {r: (avg (first (forward inc1 d))) from: stamps})) -- expected
+(list hits skips) -- (list 13 0)
+
+;; Empty reductions validate the selected expression through enclosing calls.
+(try (select {r: (avg (first (+ (if true (+ d d) (fail d)) 1))) n: 7 from: (take dates 0)}) code) -- 'type
+(try (select {n: 7 r: (avg (first (id (if false (fail d) (+ d d))))) from: dates where: (> i 3)}) code) -- 'type
+(try (select {r: (avg (first (if ok (+ d d) (fail d)))) n: 7 z: (top i 1) from: (take dates 0)}) code) -- 'type
+(try (select {r: (avg (first (if ok (+ d d) (fail d)))) n: 7 from: dates where: (> i 3)}) code) -- 'type
+(select {r: (avg (first (id (if ok (fail d) (+ d d))))) n: 7 from: (take dates 0)}) -- (pair 0Nf)
+(list hits skips) -- (list 13 0)
+
+;; Compare equal selected work at bounded sizes. Neither skipped helper runs.
+(set control (fn [T] (.mem.ts (select {r: (avg (first (if true (inc1 d) (fail i)))) from: T}))))
+(set skipped (fn [T] (.mem.ts (select {r: (avg (first (if true (inc1 d) (pred i)))) from: T}))))
+(set medium (sizes 2048))
+(bounded (control small) (skipped small)) -- true
+(bounded (control medium) (skipped medium)) -- true
+(list hits skips) -- (list 17 0)
+
+;; The same bindings can supply a scalar test or a callable. Empty input
+;; must not enter the predicate through the parameter.
+(set chooseif (fn [b x] (if b (inc1 x) (pred x))))
+(set hits 0)
+(exact (select {r: (avg (first (chooseif true d))) from: stamps})) -- expected
+(select {r: (avg (first (apply1 pred i))) n: 7 from: (take dates 0)}) -- (pair 0Nf)
+(list hits skips) -- (list 1 0)
+
+;; Cross the former 64-level helper cutoff with both kinds of leaf.
+(set dep0 inc1)
+(set chain (fn [j] (eval (parse (format "(set dep% (fn [x] (dep% x)))" (+ j 1) j)))))
+(map chain (til 70))
+(exact (select {r: (avg (first (dep70 d))) from: stamps})) -- expected
+(list hits skips) -- (list 2 0)
+(set dep0 pred)
+(select {r: (avg (first (dep70 i))) from: dates}) -- (lone 3.0)
+(list hits skips) -- (list 5 0)
+
+;; Computed scalar guards choose the arm before its row requirements matter.
+(set hits 0)
+(set skips 0)
+(exact (select {r: (avg (first (if (== 1 1) (inc1 d) (pred i)))) from: stamps})) -- expected
+(list hits skips) -- (list 1 0)
+(exact (select {r: (avg (first (if (== 1 1) (inc1 d) (pred i)))) n: 7 from: stamps})) -- expected
+(exact (select {r: (avg (first (if (== 1 2) (pred i) (inc1 d)))) from: padded where: (> i 0)})) -- expected
+(exact (select {r: (avg (first (if (== 1 2) (pred i) (inc1 d)))) n: 7 from: stamps})) -- expected
+(exact (select {r: (avg (first (if (not false) (inc1 d) (pred i)))) z: (top i 1) from: stamps})) -- expected
+(exact (select {r: (avg (first (if (> (max i) 0) (inc1 d) (pred i)))) from: stamps})) -- expected
+(list hits skips) -- (list 6 0)
+(set guards 0)
+(set check (fn [x] (set guards (+ guards 1)) x))
+(exact (select {r: (avg (first (if (check true) (inc1 d) (pred i)))) from: stamps})) -- expected
+(exact (select {r: (avg (first (if (check false) (pred i) (inc1 d)))) n: 7 from: stamps})) -- expected
+(list guards hits skips) -- (list 2 8 0)
+(select {r: (avg (first (if (check true) (pred i) (inc1 d)))) from: dates}) -- (lone 3.0)
+(list guards hits skips) -- (list 3 11 0)
+
+;; Empty filters and physically empty inputs still validate the selected arm.
+(try (select {r: (avg (first (if (== 1 1) (+ d d) (fail d)))) from: (take dates 0)}) code) -- 'type
+(try (select {r: (avg (first (if (== 1 1) (+ d d) (fail d)))) n: 7 from: (take dates 0)}) code) -- 'type
+(try (select {r: (avg (first (if (== 1 2) (fail d) (+ d d)))) from: dates where: (> i 3)}) code) -- 'type
+(try (select {r: (avg (first (if (== 1 2) (fail d) (+ d d)))) n: 7 from: dates where: (> i 3)}) code) -- 'type
+(try (select {r: (avg (first (id (if (not false) (+ d d) (fail d))))) n: 7 from: (take dates 0)}) code) -- 'type
+(list guards hits skips) -- (list 3 11 0)
+
+;; One parameter plus 31 lets fills a scope. More lets must retain earlier bindings.
+(set lets (fn [n] (str-join (map (fn [j] (format "(let v% true)" j)) (til n)) " ")))
+(set maker (fn [n] (eval (parse (format "(set many% (fn [x] % (if true (inc1 x) (fail x))))" n (lets n))))))
+(maker 31)
+(maker 32)
+(set hits 0)
+(exact (select {r: (avg (first (many31 d))) from: stamps})) -- expected
+(exact (select {r: (avg (first (many31 d))) n: 7 from: stamps})) -- expected
+(exact (select {r: (avg (first (many32 d))) from: stamps})) -- expected
+(exact (select {r: (avg (first (many32 d))) n: 7 from: stamps})) -- expected
+(list hits skips) -- (list 4 0)
+(eval (parse (format "(set manyf (fn [g x] % (let f g) (f x)))" (lets 32))))
+(exact (select {r: (avg (first (manyf inc1 d))) from: stamps})) -- expected
+(select {r: (avg (first (manyf pred i))) from: dates}) -- (lone 3.0)
+(list hits skips) -- (list 8 0)
+
+;; A failing guard precedes both operands. Retained rows run in source order.
+(set guards 0)
+(set badguard (fn [x] (set guards (+ guards 1)) (raise "guard")))
+(set message (fn [e] e))
+(try (select {r: (avg (first (if (badguard true) (fail d) (pred i)))) from: dates}) message) -- "guard"
+(try (select {r: (avg (first (if (badguard true) (fail d) (pred i)))) n: 7 from: dates}) message) -- "guard"
+(list guards hits skips) -- (list 2 8 0)
+(set hits 0)
+(set visit (fn [x] (set hits (+ (* hits 10) x)) (+ x 1)))
+(set choose (fn [x] (if (> x 0) (visit x) (fail x))))
+(select {r: (avg (first (if (check true) (choose i) (fail i)))) from: dates where: (!= i 2)}) -- (lone 3.0)
+(list guards hits skips) -- (list 3 13 0)
+
+;; Outer avg must not turn a scalar test into one call per row.
+(set hits 0)
+(set guards 0)
+(set inner (fn [T] (.mem.ts (select {r: (first (if (== 1 1) (inc1 d) (pred i))) from: T}))))
+(set outer (fn [T] (.mem.ts (select {r: (avg (first (if (== 1 1) (inc1 d) (pred i)))) from: T}))))
+(set wide (sizes 8192))
+(bounded (inner small) (outer small)) -- true
+(bounded (inner wide) (outer wide)) -- true
+(list guards hits skips) -- (list 0 4 0)
+(select {r: (avg (first (if (check true) (inc1 d) (pred i)))) from: wide}) -- (lone 8767.0)
+(select {r: (avg (first (if (check true) (inc1 d) (pred i)))) n: 7 from: wide}) -- (pair 8767.0)
+(list guards hits skips) -- (list 2 6 0)
