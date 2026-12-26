@@ -1,0 +1,26 @@
+;; @also-unfused
+;; #3257. A count must see the binding at its turn, not at planning time.
+(set t (table [v] (list [1 2 3 4])))
+(set GE enlist)
+(set m 0)
+(set L (fn [x] (do (set m (+ m 1)) (eval [8 9]))))
+(set change (fn [] (do (set GE L) (eval 7))))
+(at (select {k: (change) r: (count (GE v)) from: t}) 'r) -- [2 2 2 2]
+m -- 1
+(set GE enlist)
+(at (select {r: (count (GE v)) from: t where: (> (change) v)}) 'r) -- [2]
+m -- 2
+(set GE enlist)
+(at (select {r: (count (GE v)) k: 7 from: t where: (> (change) v)}) 'r) -- [2]
+m -- 3
+(set GE enlist)
+(at (update {r: (count (GE v)) from: t where: (> (change) v)}) 'r) -- [2 2 2 2]
+m -- 4
+;; A helper need not change GE. Keep counting the matched rows in that case.
+(set GE enlist)
+(set keep (fn [] (do (set m (+ m 1)) (eval 4))))
+(at (select {k: (keep) r: (count (GE v)) from: t}) 'r) -- [4 4 4 4]
+m -- 8
+(at (select {r: (count (GE v)) k: 7 from: t where: (> (keep) v)}) 'r) -- [3]
+(at (update {v: (count (GE v)) from: t where: (> (keep) v)}) 'v) -- [3 3 3 4]
+m -- 10

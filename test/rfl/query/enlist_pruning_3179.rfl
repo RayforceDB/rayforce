@@ -1,0 +1,16 @@
+;; @requires: posix
+;; Rewriting enlist without adding a column must not materialize both partitions.
+(set R (format "/tmp/rfl_enlist_3179_%" (get (.sys.info) 'pid)))
+(.sys.exec (format "rm -rf %" R)) -- 0
+(set cols (as 'SYM (map (fn [i] (format "c%" i)) (til 16))))
+(set data (table cols (map (fn [i] (til 4096)) (til 16))))
+(.db.splayed.set (format "%/2024.01.01/t/" R) data (format "%/.sym" R))
+(.db.splayed.set (format "%/2024.01.02/t/" R) data (format "%/.sym" R))
+(set t (.db.parted.get (format "%/" R) 't))
+(set plain (.mem.ts (select {r: (count c0) from: t where: (== date 2024.01.03)})))
+(set boxed (.mem.ts (select {r: (count (enlist c0)) from: t where: (== date 2024.01.03)})))
+(at (at boxed 'result) 'r) -- [0]
+(< (at boxed 'allocated-bytes) (+ 65536 (at plain 'allocated-bytes))) -- true
+(value (select {k: 7 r: (count (enlist c0)) from: t where: (== date 2024.01.01)})) -- (list [7] [4096])
+(set t 0)
+(.sys.exec (format "rm -rf %" R)) -- 0
