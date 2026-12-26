@@ -64911,9 +64911,17 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
                 if (kid == from_id || kid == where_id || kid == take_id ||
                     kid == nearest_id) continue;
                 /* (count c) reads no value of c: c is gathered only when
-                 * another clause names it (select_count_kept) */
-                if (kid != by_id && kid != asc_id && kid != desc_id &&
-                    select_count_col(dict_elems[i + 1], tbl) >= 0) continue;
+                 * another clause names it (select_count_kept), or when a
+                 * by: key is named c (the narrowed table still holds c, so
+                 * the key is rejected as shadowing it, as without where:) */
+                if (kid != by_id && kid != asc_id && kid != desc_id) {
+                    int64_t cc = select_count_col(dict_elems[i + 1], tbl);
+                    bool by_name = false;
+                    for (int64_t j = 0; j < nk && cc >= 0 && !by_name; j++)
+                        by_name = d_elems[j * 2] && d_elems[j * 2]->type == -RAY_SYM &&
+                                  d_elems[j * 2]->i64 == cc;
+                    if (cc >= 0 && !by_name) continue;
+                }
                 /* asc:/desc:/by: keep the value's referenced source cols
                  * (the by-dict's dict val may be a computed expression
                  * referencing other source cols, the asc/desc value is

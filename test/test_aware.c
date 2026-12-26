@@ -2158,6 +2158,19 @@ static test_result_t test_group_count_column_unread(void) {
                             "(set B (select {s: (sum x) from: F by: {g: (% k 7)}})) "
                             "(and (all (== (at (xasc A 'g) 'c) (at (xasc R 'g) 'n))) (all (== (at (xasc A 'g) 's) (at (xasc B 'g) 's)))))"),
                     "%s", "count beside sum");
+    /* a by: key named as the counted column shadows it, as without where: */
+    const char* ec[][2] = { { "x", "" }, { "v", "" }, { "x", " desc: 'c" } };
+    const char* et[] = { "T", "W" };
+    for (int i = 0; i < 3; i++)
+        for (int t = 0; t < 2; t++) {
+            char q[256];
+            snprintf(q, sizeof q, "(select {c: (count %s) from: %s where: (== m 1) by: {%s: (%% k 7)}%s})",
+                     ec[i][0], et[t], ec[i][0], ec[i][1]);
+            ray_t* e = ray_eval_str(q);
+            const bool dom = e && RAY_IS_ERR(e) && strcmp(ray_err_code(e), "domain") == 0;
+            if (e) { if (RAY_IS_ERR(e)) ray_error_free(e); else ray_release(e); }
+            TEST_ASSERT_FMT(dom, "%s: not a domain error", q);
+        }
     PASS();
 }
 
