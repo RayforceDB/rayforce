@@ -1,0 +1,82 @@
+;; A quote names a source column or gives a symbol, even beside an
+;; earlier output of the same name (#3197).
+(set T (table [v] (list [1 2 3 4])))
+(set E (select {v: v from: T where: (> v 9)}))
+
+(at (select {b: (sum v) r: (sum 'b) from: T}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum 'b) from: T}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum 'b) n: 7 from: T}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum 'b) n: 7 from: T}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum (quote b)) from: T}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum (quote b)) from: T}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum (quote b)) n: 7 from: T}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum (quote b)) n: 7 from: T}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum b) from: T}) 'r) -- [10]
+(at (select {b: (sum v) r: (sum 'v) from: T}) 'r) -- [10]
+
+(at (select {b: (sum v) r: (sum 'b) from: T where: (> v 2)}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum 'b) from: T where: (> v 2)}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum 'b) n: 7 from: T where: (> v 2)}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum 'b) n: 7 from: T where: (> v 2)}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum (quote b)) from: T where: (> v 2)}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum (quote b)) from: T where: (> v 2)}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum (quote b)) n: 7 from: T where: (> v 2)}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum (quote b)) n: 7 from: T where: (> v 2)}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum b) from: T where: (> v 2)}) 'r) -- [7]
+(at (select {b: (sum v) r: (sum 'v) from: T where: (> v 2)}) 'r) -- [7]
+
+(at (select {b: (sum v) r: (sum 'b) from: T where: (> v 9)}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum 'b) from: T where: (> v 9)}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum 'b) n: 7 from: T where: (> v 9)}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum 'b) n: 7 from: T where: (> v 9)}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum (quote b)) from: T where: (> v 9)}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum (quote b)) from: T where: (> v 9)}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum (quote b)) n: 7 from: T where: (> v 9)}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum (quote b)) n: 7 from: T where: (> v 9)}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum b) from: T where: (> v 9)}) 'r) -- [0]
+(at (select {b: (sum v) r: (sum 'v) from: T where: (> v 9)}) 'r) -- [0]
+
+(at (select {b: (sum v) r: (sum 'b) from: E}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum 'b) from: E}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum 'b) n: 7 from: E}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum 'b) n: 7 from: E}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum (quote b)) from: E}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum (quote b)) from: E}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum (quote b)) n: 7 from: E}) 'r) -- ['b]
+(at (select {z: (sum v) r: (sum (quote b)) n: 7 from: E}) 'r) -- ['b]
+(at (select {b: (sum v) r: (sum b) from: E}) 'r) -- [0]
+(at (select {b: (sum v) r: (sum 'v) from: E}) 'r) -- [0]
+
+(select {b: (sum v) r: (sum [b b]) from: T}) !- type
+
+;; The literal must not turn a parameter, let or capture into the producer.
+((fn [b] (value (select {b: (sum v) r: (sum 'b) n: 7 from: T}))) 1000) -- (list [10] ['b] [7])
+((fn [b] (value (select {b: (sum v) r: (sum (quote b)) n: 7 from: T}))) 1000) -- (list [10] ['b] [7])
+((fn [b] (value (select {b: (sum v) r: (sum 'b) n: 7 from: T}))) [12 13 14]) -- (list [10] ['b] [7])
+((fn [b] (value (select {b: (sum v) r: (sum (quote b)) n: 7 from: T}))) [12 13 14]) -- (list [10] ['b] [7])
+(do (let b 1000) (value (select {b: (sum v) r: (sum 'b) n: 7 from: T where: (> v 2)}))) -- (list [7] ['b] [7])
+(((fn [b] (fn [] (value (select {b: (sum v) r: (sum 'b) n: 7 from: T where: (> v 9)})))) 1000)) -- (list [0] ['b] [7])
+((fn [quote b] (value (select {b: (sum v) r: (sum 'b) n: 7 from: T}))) count 1000) -- (list [10] ['b] [7])
+
+;; A genuine read beside the literal still sees the local.
+((fn [b] (value (select {b: (sum v) r: (sum 'b) n: 7 x: (sum b) from: T}))) [12 13 14]) -- (list [10] ['b] [7] [39])
+((fn [b] (value (select {b: (sum v) r: (sum (quote b)) n: 7 x: (sum b) from: T}))) [12 13 14]) -- (list [10] ['b] [7] [39])
+(value (select {b: (sum v) r: (sum 'b) n: 7 x: (sum b) from: T})) -- (list [10] ['b] [7] [10])
+
+;; Leave a source column named first alone. Renaming it enables the rewrite.
+(set F (table [v first] (list [1 2 3 4] [0 0 0 0])))
+(set S (table [v spare] (list [1 2 3 4] [0 0 0 0])))
+(select {b: (sum v) r: (sum 'b) from: F}) !- type
+(select {b: (sum v) r: (sum (quote b)) from: F}) !- type
+(value (select {b: (sum v) r: (sum 'b) from: S})) -- (list [10] ['b])
+(value (select {b: (sum v) r: (sum (quote b)) from: S})) -- (list [10] ['b])
+(value (select {b: (sum v) r: (sum 'b) n: 7 from: S})) -- (list [10] ['b] [7])
+(value (select {b: (sum v) r: (sum (quote b)) n: 7 from: S})) -- (list [10] ['b] [7])
+
+(set calls 0)
+(set src (fn [] (set calls (+ calls 1)) (table [v] (list (if (== calls 1) [1 2 3 4] [99])))))
+(value (select {b: (sum v) r: (sum 'b) from: (src)})) -- (list [10] ['b])
+calls -- 1
+(set calls 0)
+(value (select {b: (sum v) r: (sum (quote b)) n: 7 from: (src)})) -- (list [10] ['b] [7])
+calls -- 1

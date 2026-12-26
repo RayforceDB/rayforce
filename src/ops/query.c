@@ -55012,13 +55012,14 @@ static bool expr_may_give_sym(ray_t* e, int depth) {
 }
 
 /* Is `a`, the argument of a sum, a symbol atom that reads no row: a
- * quoted symbol that names no column nor earlier output, a name bound to a
- * symbol, or a call of pure builtins reading no column, with no special
- * form, whose value is a symbol (#2698)? */
-static bool sum_sym_atom_arg(ray_t* a, ray_t* tbl, ray_t* outs) {
+ * quoted symbol that names no column (in a keyless select it may name an
+ * earlier output, #3197), a name bound to a symbol, or a call of pure
+ * builtins reading no column, with no special form, whose value is a
+ * symbol (#2698)? */
+static bool sum_sym_atom_arg(ray_t* a, ray_t* tbl, ray_t* outs, bool keyless_select) {
     if (!a || RAY_IS_NULL(a)) return false;
     if (a->type == -RAY_SYM && (a->attrs & ATTR_QUOTED))
-        return !tbl_has_col(tbl, a->i64) && !expr_names_output(a, outs, 0);
+        return !tbl_has_col(tbl, a->i64) && (keyless_select || !expr_names_output(a, outs, 0));
     if (a->type != -RAY_SYM && a->type != RAY_LIST) return false;
     if (a->type == RAY_LIST) {
         if (a->len < 1 || (a->attrs & ATTR_QUOTED)) return false;
@@ -55026,7 +55027,7 @@ static bool sum_sym_atom_arg(ray_t* a, ray_t* tbl, ray_t* outs) {
         /* (quote x), a quoted symbol written so */
         if (walk_head_form(as[0]) == (const void*)ray_quote_fn)
             return a->len == 2 && as[1] && as[1]->type == -RAY_SYM &&
-                   !tbl_has_col(tbl, as[1]->i64) && !expr_names_output(as[1], outs, 0);
+                   !tbl_has_col(tbl, as[1]->i64) && (keyless_select || !expr_names_output(as[1], outs, 0));
     }
     if (!expr_may_give_sym(a, 0) || expr_has_form(a, 0) || !count_arg_pure(a, 0) || !expr_reads_no_column(a, tbl) ||
         expr_names_output(a, outs, 0)) return false;
@@ -55364,7 +55365,8 @@ static ray_t* str_agg_one_value(ray_t* e, ray_t* v, bool count, bool raises) {
     return out;
 }
 
-static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int64_t before, int* n, int depth) {
+static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int64_t before,
+                              bool keyless_select, int* n, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32) {
         if (e) ray_retain(e);
         return e;
@@ -55443,7 +55445,7 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int64_t before,
      * the column, and keeps its text. */
     if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && e->len == 2 &&
         resolve_agg_opcode(h->i64) == OP_SUM && !ray_env_has_lexical_local(h->i64) &&
-        sum_sym_atom_arg(el[1], tbl, outs)) {
+        sum_sym_atom_arg(el[1], tbl, outs, keyless_select)) {
         int64_t first_id = ray_sym_intern("first", 5);
         ray_t* fh = ray_env_has_lexical_local(first_id) ? NULL : ray_env_get_head(first_id);
         if (!fh || fh->type != RAY_UNARY || (const void*)(uintptr_t)fh->i64 != (const void*)ray_first_fn ||
@@ -55451,7 +55453,20 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int64_t before,
             ray_retain(e);
             return e;
         }
-        ray_t* out = first_of_enlist(first_id, el[1]);
+        /* Give 'b the same protection as (quote b) inside enlist. Use
+         * the builtin object so rebinding quote cannot change it. The
+         * planner's private query_value_fn would hide the output name
+         * from expr_names_output and allow a scalar split (#3197). */
+        ray_t* a = el[1];
+        if (keyless_select && a->type == -RAY_SYM && (a->attrs & ATTR_QUOTED) && expr_names_output(a, outs, 0)) {
+            ray_t* quote = ray_fn_core_vary("quote", RAY_FN_SPECIAL_FORM, ray_quote_fn);
+            if (!quote || RAY_IS_ERR(quote)) return quote ? quote : ray_error("oom", NULL);
+            a = builtin_call1(quote, a);
+            ray_release(quote);
+            if (!a) return ray_error("oom", NULL);
+        }
+        ray_t* out = first_of_enlist(first_id, a);
+        if (a != el[1]) ray_release(a);
         if (!out) return ray_error("oom", NULL);
         (*n)++;
         return out;
@@ -55537,7 +55552,7 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int64_t before,
     }
     ray_t* out = NULL;
     for (int64_t i = 0; i < e->len; i++) {
-        ray_t* c = count_atom_walk(el[i], tbl, outs, before, n, depth + 1);
+        ray_t* c = count_atom_walk(el[i], tbl, outs, before, keyless_select, n, depth + 1);
         if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c != el[i]) {
             out = ray_list_new((int32_t)e->len);
@@ -55553,8 +55568,8 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, ray_t* outs, int64_t before,
 }
 
 /* The query `dict` (a select's or an update's) with count_atom_walk over
- * each output; NULL when no count is written. */
-static ray_t* query_count_atoms(ray_t* dict, ray_t* tbl) {
+ * each output; NULL when no aggregate is rewritten. */
+static ray_t* query_count_atoms(ray_t* dict, ray_t* tbl, bool is_select) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
@@ -55567,10 +55582,17 @@ static ray_t* query_count_atoms(ray_t* dict, ray_t* tbl) {
         if (select_clause_key(rid, kid)) continue;
         ray_t* v = ((ray_t**)ray_data(vals))[i];
         int n = 0;
-        ray_t* w = count_atom_walk(v, tbl, keys, keyless ? i : 0, &n, 0);
+        ray_t* w = count_atom_walk(v, tbl, keys, keyless ? i : 0, is_select && keyless, &n, 0);
         if (!w || RAY_IS_ERR(w)) { if (engine) ray_release(engine); return w ? w : ray_error("oom", NULL); }
         if (n == 0) { ray_release(w); continue; }
-        if (!engine) { engine = dict; ray_retain(engine); }
+        if (!engine) {
+            /* Restart with the table already produced by a computed from:. */
+            ray_t* src = is_select ? dict_get(dict, "from") : NULL;
+            if (src && src->type == RAY_LIST) {
+                engine = select_dict_with_from(dict, tbl);
+                if (!engine || RAY_IS_ERR(engine)) { ray_release(w); return engine ? engine : ray_error("oom", NULL); }
+            } else { engine = dict; ray_retain(engine); }
+        }
         ray_t* k = ray_sym(kid);
         engine = query_dict_upsert_key(engine, k, w);
         ray_release(w);
@@ -59322,7 +59344,7 @@ static ray_t* select_free_agg_passes(ray_t* dict, ray_t** tblp, unsigned plan) {
         return NULL;
     /* (count x) of an atom that reads no column is 1 */
     if (!(plan & SELECT_COUNT_ATOMS)) {
-        ray_t* engine = query_count_atoms(dict, tbl);
+        ray_t* engine = query_count_atoms(dict, tbl, true);
         if (engine) {
             ray_release(tbl);
             *tblp = NULL;
@@ -81599,7 +81621,7 @@ ray_t* ray_update(ray_t** args, int64_t n) {
 __attribute__((noinline))
 static ray_t* update_count_atoms(ray_t* dict, ray_t** tblp, int64_t inplace_sym) {
     ray_t* tbl = *tblp;
-    ray_t* engine = query_count_atoms(dict, tbl);
+    ray_t* engine = query_count_atoms(dict, tbl, false);
     if (!engine) return NULL;
     if (!RAY_IS_ERR(engine) && inplace_sym < 0) {
         ray_t* kf = ray_sym(select_clause_ids()[0]);
