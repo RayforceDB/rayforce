@@ -1,0 +1,18 @@
+;; @also-unfused
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set m 0)
+
+;; Invalid arithmetic stays in the original plan. A grouped query with
+;; no groups never calls it; an invalid filter fails before the output.
+(count (select {r: (neg (count (set m 5)) 2) from: t by: w where: (> v 9)})) -- 0
+(count (select {r: (+ (count (set m 5))) from: t by: w where: (> v 9)})) -- 0
+(count (select {r: (+ (count (set m 5)) 'abc) from: t by: w where: (> v 9)})) -- 0
+(try (select {r: (+ (count (set m 5)) 'abc) from: t where: missing}) (fn [e] (at e 'code))) -- 'schema
+m -- 0
+
+;; Each wrapper along the path must be eligible. A numeric row operand
+;; still uses group slices when the count is under a unary operator.
+(set rows (at (select {r: (+ (neg (count v)) v) from: t by: w}) 'r))
+(list (at (select {r: (+ (neg (count (set m (+ m 1)))) v) from: t by: w}) 'r) m) -- (list rows 1)
+(list (at (select {r: (neg (+ 1 (count (set m (+ m 1))))) from: t by: w}) 'r) m) -- (list [-3 -2 -2] 2)
+(list (at (select {r: (+ (count (set m (+ m 1))) (== 1 1)) from: t by: w}) 'r) m) -- (list [3 2 2] 3)

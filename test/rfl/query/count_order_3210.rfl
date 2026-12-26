@@ -1,0 +1,46 @@
+;; @also-unfused
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+;; Bare and wrapped counts must agree on left-to-right assignment order.
+(set m 1)
+(set p (select {r: (count (set m (+ m 1))) s: (count (set m (* m 10))) from: t by: w}))
+(list (at p 'r) (at p 's) m) -- (list [2 1 1] [2 1 1] 20)
+(set m 1)
+(set p (select {r: (+ 0 (count (set m (+ m 1)))) s: (count (set m (* m 10))) from: t by: w}))
+(list (at p 'r) (at p 's) m) -- (list [2 1 1] [2 1 1] 20)
+(set m 1)
+(set p (select {r: (count (set m (+ m 1))) s: (+ (count (set m (* m 10))) 0) from: t by: w}))
+(list (at p 'r) (at p 's) m) -- (list [2 1 1] [2 1 1] 20)
+(set m 1)
+(set p (select {r: (+ 0 (count (set m (+ m 1)))) s: (+ 0 (count (set m (* m 10)))) from: t by: w}))
+(list (at p 'r) (at p 's) m) -- (list [2 1 1] [2 1 1] 20)
+(set m 1)
+(list (at (select {r: (+ (count (set m (+ m 1))) (count (set m (* m 10)))) from: t by: w}) 'r) m) -- (list [4 2 2] 20)
+(set m 1)
+(set p (update {r: (+ 0 (count (set m (+ m 1)))) s: (count (set m (* m 10))) from: t by: w}))
+(list (at p 'r) (at p 's) m) -- (list [2 2 1 1] [2 2 1 1] 20)
+(set m 1)
+(set p (select {r: (+ 0 (count (set m (+ m 1)))) s: (count (set m (* m 10))) from: t}))
+(list (at p 'r) (at p 's) m) -- (list [4] [4] 20)
+(set m 1)
+(set p (update {r: (count (set m (+ m 1))) s: (+ 0 (count (set m (* m 10)))) from: t}))
+(list (at p 'r) (at p 's) m) -- (list [4 4 4 4] [4 4 4 4] 20)
+(set m 1)
+(list (count (select {r: (+ 0 (count (set m (+ m 1)))) s: (count (set m (* m 10))) from: t by: w where: (> v 9)})) m) -- (list 0 20)
+(set m 1)
+(try (select {r: (+ 0 (count (set m (+ m 1)))) s: (count (set m (* m 10))) from: t by: missing}) (fn [e] (at e 'code))) -- 'schema
+m -- 1
+;; Each RHS sees the effects of earlier assignments, not the planning environment.
+(set m 1)
+(set n 2)
+(set p (select {r: (+ 0 (count (set m (+ m 1)))) s: (count (set n (* m 10))) u: (count (set m (+ n m))) from: t by: w}))
+(list (at p 'u) m n) -- (list [2 1 1] 22 20)
+(set m 1)
+(try (update {r: (count (set m (+ m 1))) s: (+ 0 (count (set m (* m 10)))) from: t where: missing}) (fn [e] (at e 'code))) -- 'name
+m -- 1
+;; An independent boolean count cannot change batch eligibility.
+(set m 1)
+(set p (select {r: (+ 0 (count (set m (+ m 1)))) s: (count (set m (* m 10))) u: (count true) from: t by: w}))
+(list (at p 'r) (at p 's) (at p 'u) m) -- (list [2 1 1] [2 1 1] [1 1 1] 20)
+(set m 1)
+(try (select {r: (+ 0 (count (set m (+ m 1)))) s: (count (set m (* m 10))) u: (count true) from: t by: w where: missing}) (fn [e] (at e 'code))) -- 'schema
+m -- 1

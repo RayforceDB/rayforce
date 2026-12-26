@@ -9346,7 +9346,38 @@ static test_result_t test_comoment_random_search(void) { return comom_search_run
 static test_result_t test_comoment_outside_search(void) { return comom_search_run(true); }
 
 
+/* A shadowed quote makes the planner use its private literal head.
+ * Run just the count rewrite, once to fold and once to check stability. */
+static test_result_t test_count_atom_idempotent(void) {
+    ray_t* tbl = ray_eval_str("(table [v] (list [1 2]))");
+    ray_t* outs = ray_eval_str("['r]");
+    ray_t* expr = ray_eval_str("(quote (count (+ 3 4)))");
+    TEST_ASSERT_TRUE(tbl && !RAY_IS_ERR(tbl) && tbl->type == RAY_TABLE);
+    TEST_ASSERT_TRUE(outs && !RAY_IS_ERR(outs) && outs->type == RAY_SYM);
+    TEST_ASSERT_TRUE(expr && !RAY_IS_ERR(expr) && expr->type == RAY_LIST);
+    TEST_ASSERT_EQ_I(ray_env_push_scope(), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_env_set_local(ray_sym_intern("quote", 5), tbl), RAY_OK);
+
+    int first = 0, second = 0;
+    ray_t* folded = ray_query_test_count_atom(expr, tbl, outs, true, &first);
+    TEST_ASSERT_TRUE(folded && !RAY_IS_ERR(folded) && folded != expr);
+    ray_t* again = ray_query_test_count_atom(folded, tbl, outs, false, &second);
+    ray_env_pop_scope();
+    bool same = again == folded;
+    if (again && RAY_IS_ERR(again)) ray_error_free(again);
+    else if (again) ray_release(again);
+    ray_release(folded);
+    ray_release(expr);
+    ray_release(outs);
+    ray_release(tbl);
+    TEST_ASSERT_EQ_I(first, 1);
+    TEST_ASSERT_EQ_I(second, 0);
+    TEST_ASSERT_TRUE(same);
+    PASS();
+}
+
 const test_entry_t agg_contract_entries[] = {
+    { "agg_contract/count_atom_idempotent", test_count_atom_idempotent, contract_setup, contract_teardown },
     { "agg_contract/card_estimate", test_card_estimate, contract_setup, contract_teardown },
     { "agg_contract/cd_route", test_cd_route, contract_setup, contract_teardown },
     { "agg_contract/cd_gate_cancel_at_dispatch", test_cd_gate_cancel_at_dispatch, contract_setup, contract_teardown },

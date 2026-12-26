@@ -2940,18 +2940,57 @@ temporal value, a symbol or a GUID, and the argument is one the query can
 know without running user code: written (`(count 7)`), a name bound to such
 an atom (a global, a parameter, a `let`), a call of builtins without an
 effect over such values (`(count (at V 1))`, `(count (first V))` with `V` a
-global vector, `(count (sum c))`), or a `do` form of more than one
-expression, `(count (do 1 7))`, which a query runs once before it plans.
-A `do` of one expression, `(count (do 7))`, keeps the answer it gave: the
-row count, and `1` beside an output the evaluator answers. Such a
-`count` is `1` on every route: alone, over no row, under `by:` (in every
-group), in `update`, inside arithmetic or an `if`, and beside outputs that
-read the rows. For the row count write
-`(count col)` of a column, or `(sum 1)`. Every other argument keeps the
-row count (each group's under `by:`), as for any value spread over the
-rows: an atom that a call of a lambda or a helper, or a builtin with an
-effect or a random value (`rand`, `guid`), gives. A vector keeps the rule
-for vectors below, and a quoted symbol, however written (`(count 'x)`,
+global vector, `(count (sum c))`), or the same constant at the end of a
+multi-expression `do`, as in `(count (do 1 7))`. The query runs the earlier
+statements once before it plans. Such a `count` is `1` on every route:
+alone, over no row, under `by:` (in every group), in `update`, inside
+arithmetic or an `if`, and beside outputs that read the rows.
+In a grouped select, a deterministic call that the query evaluates once,
+such as `(count (at (rotate [7 8 9] 1) 0))` or `(count (strlen (format "%" 7)))`,
+also gives `1` in each group, even after filtering.
+For the row count write `(count col)` or `(sum 1)`.
+A single-expression `(count (do 7))` keeps its previous answer, the row
+count, or `1` beside an output the evaluator answers.
+
+Other non-string atoms count rows, each group's under `by:`. This
+includes atoms returned by a helper or computed from its result, as in
+`(count (+ (g) 1))`. With `(set g (fn [] (set n (+ n 1)) 7))`, `(count (g))`
+counts rows and runs the earlier `set` once. A pure helper such as
+`(fn [] 1 (first V))` also gives the row count. The same applies to
+`(count (at (rand 1 10) 0))`, `(count (at (guid 2) 0))` and `(count (set m 5))`.
+
+In grouped `select` and `update`, a simple independent assignment such as
+`(count (set m (+ m 1)))` runs once even under `(+ 0 ...)` beside a
+computed aggregate like `(sum (* v v))`. Both output orders count rows.
+If that independent output raises, the deferred assignment does not run.
+This deferral does not apply when another output reads `m`, calls an
+opaque helper or has effects. In particular, beside `(* 2 (count (g)))`
+with the effectful `g` above, the wrapped count can still run the assignment
+once per group and give `1` per group in `select`, unlike the bare count.
+
+One exception remains in a keyless select beside a row output such as
+`q: (+ v 1)`. There, `(count (h))` with `h` defined as `(fn [] 7)` and
+`(count (at (rand 1 10) 0))` give `1` on each row. With the multi-statement
+helper above, `(count (g))` gives the row count on each row.
+
+Until 2026-12, a multi-statement helper, even a pure one, could
+give `1` in `select` and `update`, including a keyless select over no rows
+(now `[0]`). Grouped select could also give `1` for a random atom or
+the result of `set`
+([#3178](https://github.com/RayforceDB/rayforce/issues/3178)).
+For a pure helper returning a fixed atom, use `(count 7)` for a constant one.
+To keep the effect of `g`, write out its body as
+`(count (do (set n (+ n 1)) 7))`. For a draw or assignment, put it first,
+as in `(count (do (at (rand 1 10) 0) 7))` or `(count (do (set m 5) 7))`.
+A `do` ending in a
+helper call or a random atom, such as `(count (do 1 (g)))` or
+`(count (do 1 (at (rand 1 10) 0)))`, still counts rows.
+This random-source rule applies to statically recognized builtins. A callback
+read from a list or supplied through a parameter can still yield one per
+group: use the named builtin directly to request row counts.
+
+A vector keeps the rule for vectors below, and a quoted symbol, however
+written (`(count 'x)`,
 `(count (quote x))`), is the row count. A string atom (`(count "abc")`, a
 name bound to a string, a string a pure call gives) counts its characters,
 `3`, on every route, as `(count (concat "ab" "cd"))` is `4` (see
