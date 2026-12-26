@@ -7270,6 +7270,7 @@ typedef struct {
     const clo_env_t* sets;     /* what the text's set binds */
     clo_val_t        ret;      /* what the body's return gives */
     int              n_env, n_pin, n_sets, next_id, n_memo, n_own, nodes;
+    bool             grouped_select;
     bool             body;     /* in a helper's body: no caller's local */
     bool             takes;    /* it may call a function it is handed */
     bool             binds;    /* the text's let, or a set, bound a name */
@@ -7597,6 +7598,8 @@ static bool clo_if(ray_t** es, int64_t n, clo_walk_t* w, int depth, clo_val_t* o
     return false;
 }
 
+static bool eval_call_head(ray_t* e, ray_t* tbl);
+static bool eval_arg_group_result(ray_t* x, ray_t* tbl);
 /* Does evaluating `e` call a closure?  *out: the function it gives. */
 static bool clo_calls_at(ray_t* e, clo_walk_t* w, int depth, clo_val_t* out) {
     *out = clo_none;
@@ -7645,7 +7648,15 @@ static bool clo_calls_at(ray_t* e, clo_walk_t* w, int depth, clo_val_t* out) {
     clo_val_t args[CLO_ARGS];
     for (int64_t i = 1; i <= na; i++) {
         clo_val_t v;
-        if (clo_calls(es[i], w, depth + 1, &v)) return true;
+        if (clo_calls(es[i], w, depth + 1, &v)) {
+            /* The grouped count handles a closure inside fixed group code
+             * in its own scope. Marking the whole output would bypass
+             * that check and run even invariant code per group (#3256). */
+            if (w->grouped_select && !w->body && na == 1 && clo_is_form(f, (const void*)ray_count_fn) &&
+                eval_call_head(es[i], w->tbl) && eval_arg_group_result(((ray_t**)ray_data(es[i]))[1], w->tbl))   /* not-a-table */
+                return false;
+            return true;
+        }
         if (i <= CLO_ARGS) args[i - 1] = v;
     }
     int64_t nk = na < CLO_ARGS ? na : CLO_ARGS;
@@ -7741,13 +7752,14 @@ static bool clo_may_call(ray_t* e, const clo_names_t* c) {
 /* Does the output `e` over `tbl`, `keys` the query's names and the first
  * `n_keys` of them outputs or clauses before it, call a closure? */
 static __attribute__((noinline)) bool query_calls_closure_path(ray_t* e, ray_t* tbl, ray_t* keys, int64_t n_keys,
-                                                              const clo_path_t* path, int* n_path) {
+                                                              const clo_path_t* path, int* n_path, bool grouped_select) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || closure_out(e)) return false;
     clo_names_t names = clo_names();
     if (!clo_may_call(e, &names)) return false;
     clo_walk_t w;
     clo_walk_init(&w, tbl, keys, n_keys);
     w.path = path;
+    w.grouped_select = grouped_select;
     uint64_t gen = __atomic_load_n(&g_env_lambda_gen, __ATOMIC_ACQUIRE);
     if (g_clo_none.gen != gen) { g_clo_none.gen = gen; g_clo_none.n = 0; }
     /* the helpers kept do not shorten the walk: its bounds would then depend
@@ -7770,7 +7782,7 @@ static __attribute__((noinline)) bool query_calls_closure_path(ray_t* e, ray_t* 
     return r;
 }
 static bool query_calls_closure(ray_t* e, ray_t* tbl, ray_t* keys, int64_t n_keys) {
-    return query_calls_closure_path(e, tbl, keys, n_keys, NULL, NULL);
+    return query_calls_closure_path(e, tbl, keys, n_keys, NULL, NULL, false);
 }
 
 /* Does the head `h` call anything but a builtin that calls none of its
@@ -7791,7 +7803,7 @@ static __attribute__((noinline)) bool clo_head_runs(ray_t* h, ray_t* tbl, ray_t*
  * a form asked alone would not see.  So no form is read again for each one
  * around it.  Owned, or the error. */
 static ray_t* closure_around(ray_t* e, int64_t hole, ray_t* tbl, ray_t* keys, int64_t n_keys, clo_path_t* path, int n, int depth) {
-    if (depth > CLO_DEPTH || (n == 0 && !query_calls_closure_path(e, tbl, keys, n_keys, path, &n))) { ray_retain(e); return e; }
+    if (depth > CLO_DEPTH || (n == 0 && !query_calls_closure_path(e, tbl, keys, n_keys, path, &n, false))) { ray_retain(e); return e; }
     ray_t** es = (ray_t**)ray_data(e);
     if (clo_head_runs(es[0], tbl, keys, n_keys)) { ray_t* h = ray_sym(hole); return h ? h : ray_error("oom", NULL); }
     const ray_t* way = n > 1 ? path->form[n - 2] : NULL;
@@ -8089,7 +8101,8 @@ static __attribute__((noinline)) ray_t* query_mark_closures(ray_t* dict, ray_t* 
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select ? select_clause_key(rid, kid) : kid == rid[0] || kid == rid[1] || kid == rid[2]) continue;
         bool oom = g_plan_oom, every;
-        bool calls = !is && query_calls_closure(v, tbl, keys, select ? i : 0);   /* an update's outputs read no output */
+        /* An update's outputs read no output. */
+        bool calls = !is && query_calls_closure_path(v, tbl, keys, select ? i : 0, NULL, NULL, select && by);
         if (RAY_UNLIKELY(g_plan_oom && !oom)) { err = ray_error("oom", NULL); break; }
         /* proven a function of each row, under by: the planner's own one
          * evaluation (an update's where: decides when its rows are known) */
@@ -10179,6 +10192,20 @@ static _Thread_local int32_t g_active_query_group_depth = 0;
  * count): what an `eval` of an output under by: gives is then the group's,
  * not kept for the next group (eval_once_fn, #3175). */
 static _Thread_local bool g_eval_reads_rows;
+/* Nested groups have independent reads. A reference reaching an enclosing
+ * group's bound slice still belongs to that group's evaluation. */
+typedef struct eval_outer_s {
+    struct eval_outer_s* parent;
+    int32_t depth;
+    bool read;
+} eval_outer_t;
+static _Thread_local eval_outer_t* g_eval_outer;
+
+void ray_query_eval_bound_read(int32_t frame) {
+    if (g_active_query_group_idx && frame + 1 == g_active_query_group_depth) g_eval_reads_rows = true;
+    else for (eval_outer_t* p = g_eval_outer; p; p = p->parent)
+        if (frame + 1 == p->depth) { p->read = true; break; }
+}
 /* Does the per-group row index apply to a column of `tbl` here? */
 static bool query_group_idx_applies(const ray_t* tbl) {
     return g_active_query_group_idx && tbl && tbl == g_active_query_group_tbl &&
@@ -16163,6 +16190,7 @@ static int is_aggr_unary_call(ray_t* expr) {
 }
 
 static bool expr_has_str_join_call(ray_t* e, ray_t* tbl, int depth);
+static bool count_eval_needs_group(ray_t* arg, ray_t* tbl);
 static int is_streaming_aggr_unary_call(ray_t* expr, ray_t* tbl) {
     /* Collection concat changes the source length. Evaluate it within
      * each group rather than slicing a concatenated full-table result. */
@@ -16172,7 +16200,8 @@ static int is_streaming_aggr_unary_call(ray_t* expr, ray_t* tbl) {
     /* str-join of a column is one text of the group's rows, not a value
      * per row to slice by group (#2120) */
     if (RAY_UNLIKELY(expr_has_str_join_call(elems[1], tbl, 0))) return 0;
-    return !agg_input_needs_group_eval(elems[1], tbl, true);
+    return !agg_input_needs_group_eval(elems[1], tbl, true) &&
+           !(resolve_agg_opcode(elems[0]->i64) == OP_COUNT && count_eval_needs_group(elems[1], tbl));
 }
 
 static int is_plain_count_expr(ray_t* expr, ray_t* tbl) {
@@ -16183,7 +16212,7 @@ static int is_plain_count_expr(ray_t* expr, ray_t* tbl) {
     if (!elems[0] || elems[0]->type != -RAY_SYM) return 0;
     if (resolve_agg_opcode(elems[0]->i64) != OP_COUNT) return 0;
     if (expr_contains_call_named(elems[1], "distinct", 8)) return 0;
-    return !agg_input_needs_group_eval(elems[1], tbl, true);
+    return !agg_input_needs_group_eval(elems[1], tbl, true) && !count_eval_needs_group(elems[1], tbl);
 }
 
 /* NOTE: binary-aggregator gates (is_aggr_binary_call /
@@ -25392,6 +25421,9 @@ typedef struct eval_once_slot_s {
     uint64_t lets;         /* g_let_epoch when kept */
     int8_t rows;
     ray_t* fixed_text;     /* named writer returning a literal */
+    bool bare;             /* computed source of a bare grouped count */
+    bool literal;          /* count of eval of a literal parse */
+    ray_t* parsed;         /* its syntax, never a group result */
 } eval_once_slot_t;
 /* `epoch`: the global epoch the kept values were last known current at;
  * `gen`: moved when a global was written since, by anything but a kept
@@ -25406,8 +25438,9 @@ struct eval_once_s {
     uint64_t epoch, gen;
     ray_t* seen;
     ray_t* seen_tbl;
-    uint64_t seen_epoch;
+    uint64_t seen_epoch, seen_lets;
     bool seen_rows;
+    bool seen_count;       /* direct grouped count of eval (#3256) */
     bool off;
 };
 static _Thread_local eval_once_t* g_eval_once;
@@ -25417,6 +25450,7 @@ static void eval_once_free(eval_once_t* o) {
         o->slots = s->next;
         if (s->v) ray_release(s->v);
         if (s->fixed_text) ray_release(s->fixed_text);
+        if (s->parsed) ray_release(s->parsed);
         ray_sys_free(s);
     }
     if (o->f64_rows) { ray_release(o->f64_rows); o->f64_rows = NULL; }
@@ -25557,15 +25591,21 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
         edged = text;
     }
     eval_once_t* once_up = g_eval_once;
+    eval_outer_t outer = { g_eval_outer, g_active_query_group_depth, g_eval_reads_rows };
+    g_eval_outer = &outer;
+    g_eval_reads_rows = false;
     g_eval_once = &once;
     bool watch = once.slots != NULL;   /* a kept value's `let`s (eval_once_fn) */
-    if (watch) g_let_watch++;
+    int saved_watch = g_let_watch;
+    if (watch) g_let_watch = INT32_MAX;
     g_edge_skip_live++;
     ray_t* result = !edged || RAY_IS_ERR(edged) ? (edged ? edged : ray_error("oom", NULL))
                                                 : nonagg_eval_per_group_impl(edged, tbl, feeder, fstate, n_groups);
     g_edge_skip_live--;
-    if (watch) g_let_watch--;
+    g_let_watch = saved_watch;
     g_eval_once = once_up;
+    g_eval_reads_rows = outer.read;
+    g_eval_outer = outer.parent;
     group_reads_free(cache.reads);
     if (edged && !RAY_IS_ERR(edged)) ray_release(edged);
     eval_once_free(&once);
@@ -30512,7 +30552,11 @@ static bool rw_may_read_column(ray_t* e, ray_t* tbl, int depth) {
 static bool eval_text_may_read_column(ray_t* e, ray_t* tbl) {
     bool up = g_rw_get_as_at;
     g_rw_get_as_at = true;
-    bool reads = rw_may_read_column(e, tbl, 0);
+    /* Projection can omit a filtered column that only parsed code names.
+     * Check the source schema too, without materializing the column. */
+    group_filter_t* f = g_group_filter;
+    bool reads = rw_may_read_column(e, tbl, 0) ||
+                 (f && f->compact == tbl && rw_may_read_column(e, f->source, 0));
     g_rw_get_as_at = up;
     return reads;
 }
@@ -46216,28 +46260,43 @@ static inline uint64_t eval_once_epoch(void) {
  * nothing (eval_impl), so it is not searched; a text is read once while it
  * is the same object and no global moved, not again in each group
  * (eval_once_t's `seen`). */
-static ray_t* eval_noted_fn(ray_t* x) {
+static bool eval_group_result(ray_t* text, ray_t* tbl);
+static ray_t* eval_noted(ray_t* x, bool count, bool known_group) {
     g_eval_agg_ran = true;
     eval_once_t* o = g_eval_once;
     if (o && x && !RAY_IS_ERR(x) && (x->type <= RAY_LIST || x->type == RAY_DICT)) {
         uint64_t ep = eval_once_epoch();
         ray_t* tbl = g_active_query_table;
-        if (x != o->seen || ep != o->seen_epoch || tbl != o->seen_tbl) {
+        if (x != o->seen || ep != o->seen_epoch || tbl != o->seen_tbl ||
+            count != o->seen_count || (count && o->seen_lets != g_let_epoch)) {
+            o->seen_lets = g_let_epoch;
+            o->seen_count = count;
             ray_retain(x);
             if (tbl) ray_retain(tbl);
             if (o->seen) ray_release(o->seen);
             if (o->seen_tbl) ray_release(o->seen_tbl);
             o->seen = x;
             o->seen_tbl = tbl;
+            bool group = known_group || (count && eval_group_result(x, tbl));
+            o->seen_rows = !group && eval_text_may_read_column(x, tbl);
             o->seen_epoch = ep;
-            o->seen_rows = eval_text_may_read_column(x, tbl);
         }
         if (o->seen_rows) {
             g_eval_reads_rows = true;
+        } else if (count && g_let_watch) {
+            /* Only lets that survive this eval can invalidate a kept
+             * value. Helpers and do discard their own lexical scopes. */
+            int saved_watch = g_let_watch;
+            g_let_watch = ray_env_scope_depth();
+            ray_t* result = ray_eval_builtin_fn(x);
+            g_let_watch = saved_watch;
+            return result;
         }
     }
     return ray_eval_builtin_fn(x);
 }
+static ray_t* eval_noted_fn(ray_t* x) { return eval_noted(x, false, false); }
+static ray_t* eval_count_noted_fn(ray_t* x) { return eval_noted(x, true, false); }
 /* rand and guid, noting that a random value was drawn for the aggregate
  * whose argument is being evaluated; each group draws its own. */
 static ray_t* rand_noted_fn(ray_t* a, ray_t* b) { g_eval_agg_ran = true; return ray_rand_fn(a, b); }
@@ -46267,6 +46326,14 @@ static ray_t* eval_fixed_writer(ray_t* text) {
     ray_t* last = es[text->len - 1];
     return last && ray_is_atom(last) && (last->type != -RAY_SYM || (last->attrs & ATTR_QUOTED)) ? text : NULL;
 }
+/* Only parse of a literal gives the same code despite fresh identity.
+ * Check the head again if a binding changed between groups. */
+static bool eval_literal_parse(ray_t* x, ray_t* tbl) {
+    if (!eval_agg_calls(x, tbl, RAY_UNARY, (const void*)ray_parse_builtin_fn)) return false;
+    ray_t* arg = ((ray_t**)ray_data(x))[1];   /* not-a-table */
+    return arg && arg->type == -RAY_STR;
+}
+
 /* (once SLOT (NOTED H B (eval x))): the call's value, kept in the slot for
  * the groups after this one when it read no row.  A kept value is given
  * only while no global was written since, by anything the output ran but a
@@ -46302,7 +46369,45 @@ static ray_t* eval_once_fn(ray_t** args, int64_t n) {
     bool saved = g_eval_reads_rows;
     g_eval_reads_rows = false;
     uint64_t before = eval_once_epoch(), lets = g_let_epoch;
-    ray_t* v = ray_eval(args[1]);
+    /* Parse the literal on first use, after filtering. Check both call
+     * heads again in case a previous group rebound either name. The
+     * normal noted call still checks the code against current bindings. */
+    ray_t* v;
+    ray_t* producer = ((ray_t**)ray_data(call[3]))[1];   /* not-a-table */
+    if (!off && s->literal && eval_literal_parse(producer, g_active_query_table)) {
+        if (!s->parsed) {
+            ray_t* text = ray_eval(producer);
+            if (!text || RAY_IS_ERR(text)) {
+                g_eval_reads_rows = saved;
+                return text ? text : ray_error("oom", NULL);
+            }
+            s->parsed = text;
+        }
+        v = eval_count_noted_fn(s->parsed);
+    } else if (!off && s->bare) {
+        /* Resolve the producer once, in evaluation order. Aligned code
+         * still runs over the filtered table. A collection runs here,
+         * with the current group, and can read a new producer next time. */
+        ray_t* text = ray_eval(producer);
+        if (!text || RAY_IS_ERR(text)) v = text;
+        else {
+            ray_t* tbl = g_active_query_table;
+            if (g_eval_reads_rows) v = eval_count_noted_fn(text);
+            else if (eval_group_result(text, tbl)) v = eval_noted(text, true, true);
+            else if (ray_env_push_query_scope() != RAY_OK) v = ray_env_scope_limit();
+            else {
+                ray_t* err = NULL;
+                ray_t* prev = bind_referenced_query(tbl, &text, 1, &err);
+                int saved_watch = g_let_watch;
+                g_let_watch = ray_env_scope_depth() - 1;
+                v = err ? err : ray_eval_builtin_fn(text);
+                g_let_watch = saved_watch;
+                g_active_query_table = prev;
+                ray_env_pop_scope();
+            }
+            ray_release(text);
+        }
+    } else v = ray_eval(args[1]);
     int8_t rows = ray_eval_rows();
     if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
     if (v && !RAY_IS_ERR(v) && !g_eval_reads_rows && !off && !o->off && g_let_epoch == lets) {
@@ -46352,6 +46457,8 @@ static ray_t* eval_agg_call(ray_t* f, eval_once_slot_t* slot, ray_t* x) {
     return c ? c : ray_error("oom", NULL);
 }
 
+static bool eval_code_invariant(ray_t* e, ray_t* tbl);
+
 /* Can the argument X of the call (eval X) read a column of `tbl`?  Under
  * by: its columns are bound to the group's rows, so a collection X gives is
  * the group's already: (eval (take v 1)) is not read by the rows again
@@ -46361,20 +46468,23 @@ static bool eval_arg_reads_rows(ray_t* call, ray_t* tbl) {
     if (x && x->type == RAY_LIST && x->len > 0 &&
         ((x->attrs & ATTR_QUOTED) || walk_head_form(((ray_t**)ray_data(x))[0]) == (const void*)ray_quote_fn))
         return false;
-    return eval_text_may_read_column(x, tbl);
+    /* A lexical code parameter or the builtin parse can hide a column.
+     * Resolve only ambiguous arguments here. Inspect the text itself
+     * when eval actually receives it. */
+    return eval_text_may_read_column(x, tbl) && !eval_code_invariant(x, tbl) && !eval_arg_group_result(x, tbl);
 }
 
-typedef struct { ray_t* tbl; eval_once_t* once; } eval_agg_ctx_t;
+typedef struct { ray_t* tbl; eval_once_t* once; ray_t* bare; } eval_agg_ctx_t;
 /* (AGG F MODE x), owned, for the aggregate call `e` of `kind`
  * (eval_agg_kind) over `x`, its argument written already. */
-static ray_t* eval_agg_form(ray_t* e, int kind, ray_t* x, eval_agg_ctx_t* c) {
+static ray_t* eval_agg_form(ray_t* e, int kind, ray_t* x, eval_agg_ctx_t* c, bool rows) {
     ray_t* h0 = ((ray_t**)ray_data(e))[0];
     ray_t* f = h0->type == -RAY_SYM ? ray_env_get_head(h0->i64) : eval_agg_skip_builtin(e);
     if (!f || f->type != RAY_UNARY) return ray_error("type", "aggregate: not a builtin");
     ray_t* arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
     int64_t mode = (c->once ? EVAL_AGG_BY : 0) | (c->once && kind == 2 ? EVAL_AGG_KEEP_NULL : 0) |
                    (kind == 3 && eval_agg_quoted_sym(arg, c->tbl) ? EVAL_AGG_ALWAYS : 0) |
-                   (kind == 3 && c->once && eval_call(arg, c->tbl) && !eval_arg_reads_rows(arg, c->tbl) ? EVAL_AGG_ROWS : 0);
+                   (rows ? EVAL_AGG_ROWS : 0);
     ray_t* h = ray_fn_core_vary("aggregate", RAY_FN_SPECIAL_FORM, eval_agg_form_fn);
     ray_t* m = h && !RAY_IS_ERR(h) ? ray_i64(mode) : NULL;
     ray_t* out = m && !RAY_IS_ERR(m) ? ray_list_new(5) : NULL;
@@ -46397,8 +46507,8 @@ static ray_t* eval_agg_form(ray_t* e, int kind, ray_t* x, eval_agg_ctx_t* c) {
  * noting that it ran:
  * with `once` (under by:) each one that reads no row run once
  * (eval_once_fn).  `e` itself when nothing is written. */
-static ray_t* eval_agg_text_at(ray_t* e, eval_agg_ctx_t* c);
-static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c) {
+static ray_t* eval_agg_text_at(ray_t* e, eval_agg_ctx_t* c, bool count_rows);
+static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c, bool count_rows) {
     ray_t** es = (ray_t**)ray_data(e);
     if (group_value_keeps(es[0]) || walk_short()) { ray_retain(e); return e; }
     bool call = eval_call(e, c->tbl);
@@ -46407,9 +46517,10 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c) {
     if (kind && !(eval_agg_scan_at(es[1], c->tbl) & (EVAL_AGG_EVAL | EVAL_AGG_RANDOM | EVAL_AGG_RANDOM_CALL)) &&
         !(kind == 3 && eval_agg_quoted_sym(es[1], c->tbl))) kind = 0;
     if (kind) {
-        ray_t* x = eval_agg_text_at(es[1], c);
+        bool rows = kind == 3 && c->once && eval_call(es[1], c->tbl) && !eval_arg_reads_rows(es[1], c->tbl);
+        ray_t* x = eval_agg_text_at(es[1], c, rows);
         if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
-        ray_t* out = eval_agg_form(e, kind, x, c);
+        ray_t* out = eval_agg_form(e, kind, x, c, rows);
         ray_release(x);
         return out;
     }
@@ -46418,10 +46529,10 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c) {
     ray_t** os = (ray_t**)ray_data(out);
     bool changed = false;
     for (int64_t k = 0; k < e->len; k++) {
-        ray_t* x = k == 0 && call ? ray_fn_core_unary("eval", RAY_FN_NONE, eval_noted_fn)
+        ray_t* x = k == 0 && call ? ray_fn_core_unary("eval", RAY_FN_NONE, count_rows ? eval_count_noted_fn : eval_noted_fn)
                  : k == 0 && random ? (random == RAY_BINARY ? ray_fn_core_binary("rand", RAY_FN_NONE, rand_noted_fn)
                                                             : ray_fn_core_unary("guid", RAY_FN_NONE, guid_noted_fn))
-                 : eval_agg_text_at(es[k], c);
+                 : eval_agg_text_at(es[k], c, false);
         if (!x || RAY_IS_ERR(x)) { out->len = k; ray_release(out); return x ? x : ray_error("oom", NULL); }
         if (x != es[k]) changed = true;
         os[k] = x;
@@ -46443,11 +46554,16 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c) {
         w->attrs = e->attrs;
         out = w;
     }
-    if (call && c->once && !c->once->off && eval_arg_fixed(es[1], c->tbl, 0)) {
+    /* The count already checked its name or literal parse for row reads. */
+    bool literal = call && count_rows && eval_literal_parse(es[1], c->tbl);
+    if (call && c->once && !c->once->off &&
+        (count_rows || eval_arg_fixed(es[1], c->tbl, 0))) {
         eval_once_slot_t* s = (eval_once_slot_t*)ray_sys_alloc(sizeof *s);
         if (!s) { ray_release(out); return ray_error("oom", NULL); }
         *s = (eval_once_slot_t){ .next = c->once->slots };
         c->once->slots = s;
+        s->literal = literal;
+        s->bare = count_rows && e == c->bare && es[1] && es[1]->type == RAY_LIST && !literal;
         ray_t* w = eval_agg_call(ray_fn_core_vary("eval", RAY_FN_SPECIAL_FORM, eval_once_fn), s, out);
         ray_release(out);
         return w;
@@ -46455,16 +46571,17 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c) {
     return out;
 }
 static int64_t eval_agg_text_walk(ray_t* e, int64_t at, void* arg) {
-    (void)at;
-    return (int64_t)(intptr_t)eval_agg_text_form(e, (eval_agg_ctx_t*)arg);
+    return (int64_t)(intptr_t)eval_agg_text_form(e, (eval_agg_ctx_t*)arg, at);
 }
-static ray_t* eval_agg_text_at(ray_t* e, eval_agg_ctx_t* c) {
+static ray_t* eval_agg_text_at(ray_t* e, eval_agg_ctx_t* c, bool count_rows) {
     if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) { if (e) ray_retain(e); return e; }
-    return RAY_UNLIKELY(form_shared(e)) ? form_once_text(e, c->tbl, 0, eval_agg_text_walk, c) : eval_agg_text_form(e, c);
+    return RAY_UNLIKELY(form_shared(e)) ? form_once_text(e, c->tbl, count_rows, eval_agg_text_walk, c)
+                                        : eval_agg_text_form(e, c, count_rows);
 }
 static ray_t* eval_agg_text(ray_t* e, ray_t* tbl, eval_once_t* once) {
     eval_agg_ctx_t c = { .tbl = tbl, .once = once };
-    return eval_agg_text_at(e, &c);
+    if (once && eval_agg_kind(e, tbl) == 3) c.bare = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    return eval_agg_text_at(e, &c, false);
 }
 
 /* `e`, owned, as the output is over no rows: 0 in place of each call of
@@ -63786,11 +63903,23 @@ static ray_t* select_literal_col(ray_t* marked, ray_t* d, ray_t* expanded, ray_t
  * it), then a global.  The walk keeps its own stack and visits each form
  * and each function once: shared code costs its size, not its expansion's,
  * and nothing about it depends on a budget. */
+typedef struct { const void* key; ray_t* call; uint32_t scope; } eval_inv_seen_t;
+typedef enum { INV_RESULT, INV_OPERAND, INV_FLAT, INV_DEPENDENCY, INV_NESTED_EVAL } eval_inv_use_t;
+typedef struct { ray_t* form; uint32_t scope; eval_inv_use_t use; } eval_inv_work_t;
+typedef struct { int64_t name; ray_t* value; uint32_t parent, init; bool global; } eval_inv_scope_t;
 typedef struct {
     ray_t* tbl;
     ray_t* src;                          /* the source a filter compacted, or NULL */
-    const void** seen; uint64_t mask; uint64_t nseen;
-    ray_t** stack; int64_t sp, cap;
+    /* Computed arguments can give each group fresh code. Keep small walks local
+     * so checking current bindings needs no per-group allocation. */
+    form_notes_t equal;                  /* shared syntax pairs in helper calls */
+    eval_inv_seen_t local_seen[16];
+    eval_inv_work_t local_stack[8];
+    eval_inv_seen_t* seen; uint64_t mask; uint64_t nseen;
+    eval_inv_work_t* stack; int64_t sp, cap;
+    eval_inv_scope_t local_scopes[4];
+    eval_inv_scope_t* scopes;
+    uint32_t scope, nscope, scope_cap;    /* index + 1, zero for the query */
     ray_t** owned; int64_t no, ocap;     /* code parsed on the way */
     bool fail;
 } eval_inv_t;
@@ -63799,43 +63928,97 @@ static bool eval_inv_col(const eval_inv_t* w, int64_t id) {
     return tbl_has_col(w->tbl, id) || (w->src && tbl_has_col(w->src, id));
 }
 
+/* Compare the argument syntax in the caller, without substituting
+ * parameters or following helper definitions. Two shared subgraphs
+ * need only one comparison per pair, even in a diamond of calls. */
+static bool eval_inv_same(eval_inv_t* w, ray_t* a, ray_t* b, int depth) {
+    if (a == b) return true;
+    if (!a || !b || a->type != RAY_LIST) return query_expr_same(a, b, 0);
+    if (b->type != RAY_LIST || a->attrs != b->attrs || a->len != b->len) return false;
+    if (depth > QUERY_MAX_NEST || walk_short()) { w->fail = true; return false; }
+    /* The two graphs need not share at the same levels. Record each
+     * join on one side, keyed by its counterpart on the other. */
+    bool shared = __atomic_load_n(&a->rc, __ATOMIC_RELAXED) > 1;
+    int64_t same;
+    if (shared && form_note_get(&w->equal, a, (uintptr_t)b, 0, &same)) return true;
+    ray_t** as = ray_data(a);
+    ray_t** bs = ray_data(b);
+    for (int64_t i = 0; i < a->len; i++)
+        if (!eval_inv_same(w, as[i], bs[i], depth + 1)) return false;
+    if (shared) {
+        uint32_t before = w->equal.n;
+        form_note_put(&w->equal, a, (uintptr_t)b, 0, 1);
+        if (w->equal.n == before) { w->fail = true; return false; }
+    }
+    return true;
+}
+
 /* First visit of `p`? On oom, the walk fails: unknown is not invariant. */
-static bool eval_inv_first(eval_inv_t* w, const void* p) {
+static bool eval_inv_visit(eval_inv_t* w, const void* p, uint32_t scope, ray_t* call) {
     if (2 * (w->nseen + 1) > w->mask + 1) {
-        uint64_t cap = w->mask ? 2 * (w->mask + 1) : 64;
-        const void** s = ray_alloc_raw(cap * sizeof *s);
+        uint64_t cap = 2 * (w->mask + 1);
+        eval_inv_seen_t* s = ray_alloc_raw(cap * sizeof *s);
         if (!s) { w->fail = true; return false; }
         memset(s, 0, cap * sizeof *s);
-        for (uint64_t i = 0; w->seen && i <= w->mask; i++) {
-            if (!w->seen[i]) continue;
-            uint64_t h = ((uintptr_t)w->seen[i] >> 4) * 0x9E3779B97F4A7C15ull & (cap - 1);
-            while (s[h]) h = (h + 1) & (cap - 1);
+        for (uint64_t i = 0; i <= w->mask; i++) {
+            if (!w->seen[i].key) continue;
+            uint64_t h = ((uintptr_t)w->seen[i].key >> 4) * 0x9E3779B97F4A7C15ull & (cap - 1);
+            while (s[h].key) h = (h + 1) & (cap - 1);
             s[h] = w->seen[i];
         }
-        if (w->seen) ray_free_raw(w->seen);
+        if (w->seen != w->local_seen) ray_free_raw(w->seen);
         w->seen = s;
         w->mask = cap - 1;
     }
     uint64_t h = ((uintptr_t)p >> 4) * 0x9E3779B97F4A7C15ull & w->mask;
-    while (w->seen[h]) {
-        if (w->seen[h] == p) return false;
+    while (w->seen[h].key) {
+        if (w->seen[h].key == p && w->seen[h].scope == scope &&
+            eval_inv_same(w, w->seen[h].call, call, 0)) return false;
         h = (h + 1) & w->mask;
     }
-    w->seen[h] = p;
+    w->seen[h] = (eval_inv_seen_t){ p, call, scope };
     w->nseen++;
     return true;
 }
 
-static void eval_inv_push(eval_inv_t* w, ray_t* e) {
+static bool eval_inv_first(eval_inv_t* w, const void* p, uint32_t scope) {
+    return eval_inv_visit(w, p, scope, NULL);
+}
+
+static void eval_inv_arg(eval_inv_t* w, ray_t* e, eval_inv_use_t use) {
     if (!e || w->fail) return;
     if (w->sp == w->cap) {
-        int64_t c = w->cap ? 2 * w->cap : 64;
-        ray_t** s = ray_realloc_raw(w->stack, (size_t)c * sizeof *s);
+        int64_t c = 2 * w->cap;
+        bool local = w->stack == w->local_stack;
+        eval_inv_work_t* s = ray_realloc_raw(local ? NULL : w->stack, (size_t)c * sizeof *s);
         if (!s) { w->fail = true; return; }
+        if (local) memcpy(s, w->local_stack, sizeof w->local_stack);
         w->stack = s;
         w->cap = c;
     }
-    w->stack[w->sp++] = e;
+    w->stack[w->sp++] = (eval_inv_work_t){ e, w->scope, use };
+}
+
+static void eval_inv_push(eval_inv_t* w, ray_t* e) {
+    eval_inv_arg(w, e, INV_RESULT);
+}
+
+static ray_t* eval_inv_head(eval_inv_t* w, ray_t* h);
+
+/* Keep indices so growing the stack cannot move the enclosing scope.
+ * An initializer sees only the bindings preceding its let or set. */
+static void eval_inv_bind(eval_inv_t* w, int64_t name, ray_t* value, uint32_t init, bool global) {
+    if (w->nscope == w->scope_cap) {
+        size_t cap = 2ull * w->scope_cap;
+        bool local = w->scopes == w->local_scopes;
+        eval_inv_scope_t* s = cap > UINT32_MAX ? NULL : ray_realloc_raw(local ? NULL : w->scopes, cap * sizeof *s);
+        if (!s) { w->fail = true; return; }
+        if (local) memcpy(s, w->local_scopes, sizeof w->local_scopes);
+        w->scopes = s;
+        w->scope_cap = (uint32_t)cap;
+    }
+    w->scopes[w->nscope++] = (eval_inv_scope_t){ name, value, w->scope, init, global };
+    w->scope = w->nscope;
 }
 
 /* The value a name holds as the code reads it, NULL for a column (or a
@@ -63863,7 +64046,7 @@ static void eval_inv_data(eval_inv_t* w, ray_t* v, int depth) {
         return;
     }
     /* marked apart from a visit as code: the same list may be both */
-    if (v->type != RAY_LIST || !eval_inv_first(w, (const char*)v + 1)) return;
+    if (v->type != RAY_LIST || !eval_inv_first(w, (const char*)v + 1, 0)) return;
     for (int64_t i = 0; i < v->len && !w->fail; i++) {
         ray_t* x = ((ray_t**)ray_data(v))[i];
         if (!x) continue;
@@ -63885,7 +64068,7 @@ static void eval_inv_fn(eval_inv_t* w, ray_t* v) {
         eval_inv_data(w, v, 0);
         return;
     }
-    if (v->type != RAY_LAMBDA || !eval_inv_first(w, v)) return;
+    if (v->type != RAY_LAMBDA || !eval_inv_first(w, v, 0)) return;
     ray_t* body = QBODY(v);
     if (body && body->type == RAY_LIST)
         for (int64_t i = 0; i < body->len; i++) eval_inv_push(w, ((ray_t**)ray_data(body))[i]);
@@ -63978,7 +64161,7 @@ static void eval_inv_form(eval_inv_t* w, ray_t* e) {
     }
     if (e->type == RAY_LAMBDA) { eval_inv_fn(w, e); return; }
     if (e->type == RAY_DICT) {   /* a clause dict: its values may be read as code */
-        if (!eval_inv_first(w, e)) return;
+        if (!eval_inv_first(w, e, 0)) return;
         ray_t* vals = ray_dict_vals(e);
         if (vals && vals->type == RAY_LIST)
             for (int64_t i = 0; i < vals->len; i++) eval_inv_push(w, ((ray_t**)ray_data(vals))[i]);
@@ -63990,7 +64173,7 @@ static void eval_inv_form(eval_inv_t* w, ray_t* e) {
             if (eval_inv_col(w, sym_cell_runtime_id(e, i))) { w->fail = true; return; }
         return;
     }
-    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || !eval_inv_first(w, e)) return;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len || !eval_inv_first(w, e, 0)) return;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* f = es[0] ? eval_inv_head(w, es[0]) : NULL;
     if (w->fail) return;
@@ -64007,17 +64190,327 @@ static void eval_inv_form(eval_inv_t* w, ray_t* e) {
     for (int64_t i = 1; i < e->len; i++) eval_inv_push(w, es[i]);
 }
 
-/* Is `e`, a call of eval, one whose code reads no group's rows (above)? */
-static bool eval_code_invariant(ray_t* e, ray_t* tbl) {
+static void eval_inv_init(eval_inv_t* w, ray_t* tbl) {
     group_filter_t* f = g_group_filter;
-    eval_inv_t w = { .tbl = tbl, .src = f && f->compact == tbl ? f->source : NULL };
+    *w = (eval_inv_t){ .tbl = tbl, .src = f && f->compact == tbl ? f->source : NULL };
+    w->seen = w->local_seen;
+    w->mask = sizeof w->local_seen / sizeof w->local_seen[0] - 1;
+    w->scopes = w->local_scopes;
+    w->scope_cap = sizeof w->local_scopes / sizeof w->local_scopes[0];
+    w->stack = w->local_stack;
+    w->cap = sizeof w->local_stack / sizeof w->local_stack[0];
+}
+
+static void eval_inv_free(eval_inv_t* w) {
+    form_notes_free(&w->equal);
+    if (w->scopes != w->local_scopes) ray_free_raw(w->scopes);
+    for (int64_t i = 0; i < w->no; i++) ray_release(w->owned[i]);
+    if (w->owned) ray_free_raw(w->owned);
+    if (w->stack != w->local_stack) ray_free_raw(w->stack);
+    if (w->seen != w->local_seen) ray_free_raw(w->seen);
+}
+
+static bool eval_code_invariant(ray_t* e, ray_t* tbl) {
+    eval_inv_t w;
+    eval_inv_init(&w, tbl);
     eval_inv_push(&w, e);
-    while (w.sp > 0 && !w.fail) eval_inv_form(&w, w.stack[--w.sp]);
-    for (int64_t i = 0; i < w.no; i++) ray_release(w.owned[i]);
-    if (w.owned) ray_free_raw(w.owned);
-    if (w.stack) ray_free_raw(w.stack);
-    if (w.seen) ray_free_raw(w.seen);
+    while (w.sp && !w.fail) eval_inv_form(&w, w.stack[--w.sp].form);
+    eval_inv_free(&w);
     return !w.fail;
+}
+
+/* A set changes the global, even across a helper call. Parameters, lets
+ * and captures still shadow it. Follow the value in its initializer's
+ * scope so a subsequent write cannot change a saved alias. */
+static ray_t* eval_result_alias(eval_inv_t* w, ray_t* x, uint32_t* scope) {
+    while (x && x->type == -RAY_SYM && !(x->attrs & ATTR_QUOTED) && *scope) {
+        uint32_t i = *scope, write = 0;
+        bool helper = false;
+        for (; i; i = w->scopes[i - 1].parent) {
+            eval_inv_scope_t* b = &w->scopes[i - 1];
+            if (b->name < 0 && !helper) {
+                ray_t* closure = LAMBDA_CLOSURE(b->value);
+                if (closure && ray_dict_probe_sym_borrowed(closure, x->i64)) return x;
+                helper = true;
+            }
+            if (b->name != x->i64) continue;
+            if (!b->global && !helper) break;
+            if (b->global && !write) write = i;
+        }
+        if (!i) {
+            if (!write || (!helper && ray_env_has_lexical_local(x->i64)) || eval_inv_col(w, x->i64)) break;
+            i = write;
+        }
+        *scope = w->scopes[i - 1].init;
+        x = w->scopes[i - 1].value;
+    }
+    return x;
+}
+
+static ray_t* eval_result_value(eval_inv_t* w, ray_t* h, bool head) {
+    uint32_t scope = w->scope;
+    ray_t* x = eval_result_alias(w, h, &scope);
+    if (!x || (x->attrs & ATTR_QUOTED)) return NULL;
+    if (x->type == -RAY_SYM) {
+        /* A named helper sees its own captures and globals, not a
+         * caller's lexical head (which can itself be this helper). */
+        uint32_t i = scope;
+        while (i && w->scopes[i - 1].name >= 0) i = w->scopes[i - 1].parent;
+        if (i) {
+            ray_t* closure = LAMBDA_CLOSURE(w->scopes[i - 1].value);
+            ray_t* captured = closure ? ray_dict_probe_sym_borrowed(closure, x->i64) : NULL;
+            if (captured) x = captured;
+            else if (eval_inv_col(w, x->i64) && (!head || scope != w->scope || !ray_env_global_builtin(x->i64))) return NULL;
+            else x = ray_env_global_path(x->i64);
+        } else if (!head || scope != w->scope) x = eval_inv_name(w, x->i64);
+        else if (eval_inv_col(w, x->i64) && !ray_env_has_lexical_local(x->i64) &&
+                 !ray_env_global_builtin(x->i64)) return NULL;
+        else x = ray_env_get_head(x->i64);
+    }
+    return x;
+}
+
+static ray_t* eval_result_head(eval_inv_t* w, ray_t* h) {
+    ray_t* x = eval_result_value(w, h, true);
+    return x && x->type >= RAY_LAMBDA && x->type <= RAY_VARY ? x : NULL;
+}
+
+/* Only a known boolean selects an arm without running the condition. */
+static ray_t* eval_result_arm(eval_inv_t* w, ray_t* fn, ray_t** xs, int64_t n) {
+    if (n != 4 || !fn || fn->type != RAY_VARY || !ray_is_cond_fn((const void*)(uintptr_t)fn->i64)) return NULL;
+    ray_t* test = eval_result_value(w, xs[1], false);
+    if (test && test->type == -RAY_BOOL) return xs[is_truthy(test) ? 2 : 3];
+    /* A literal integer comparison needs no call. A name holding
+     * syntax, or a rebound comparison, is not that expression. */
+    if (test != xs[1] || !test || test->type != RAY_LIST || test->len != 3) return NULL;
+    ray_t** cmp = ray_data(test);
+    if (!cmp[1] || !cmp[2] || cmp[1]->type != -RAY_I64 || cmp[2]->type != -RAY_I64 ||
+        RAY_ATOM_IS_NULL(cmp[1]) || RAY_ATOM_IS_NULL(cmp[2])) return NULL;
+    ray_t* op = eval_result_head(w, cmp[0]);
+    if (!op || op->type != RAY_BINARY) return NULL;
+    ray_binary_fn f = (ray_binary_fn)(uintptr_t)op->i64;
+    int64_t a = cmp[1]->i64, b = cmp[2]->i64;
+    if (f == ray_eq_fn) return xs[a == b ? 2 : 3];
+    if (f == ray_neq_fn) return xs[a != b ? 2 : 3];
+    if (f == ray_gt_fn) return xs[a > b ? 2 : 3];
+    if (f == ray_lt_fn) return xs[a < b ? 2 : 3];
+    if (f == ray_gte_fn) return xs[a >= b ? 2 : 3];
+    if (f == ray_lte_fn) return xs[a <= b ? 2 : 3];
+    return NULL;
+}
+
+/* Enter a do or helper without constructing a closure. Inline functions
+ * see the surrounding bindings. Named functions have their own captures.
+ * In either case arguments are read in the caller's scope. */
+static bool eval_result_body(eval_inv_t* w, ray_t* fn, ray_t** xs, int64_t n, ray_t*** body, int64_t* len) {
+    uint32_t caller = w->scope;
+    ray_t* ps;
+    if (query_lead_fn_is(fn, (const void*)ray_do_fn)) {
+        *body = xs + 1;
+        *len = n - 1;
+        return true;
+    }
+    if (fn && fn->type == RAY_LAMBDA) {
+        ray_t* b = QBODY(fn);
+        if (!b || b->type != RAY_LIST) return false;
+        ps = LAMBDA_PARAMS(fn);
+        *body = ray_data(b);
+        *len = b->len;
+        for (uint32_t i = caller; i; i = w->scopes[i - 1].parent)
+            if (w->scopes[i - 1].name < 0 && w->scopes[i - 1].value == fn) return false;
+        eval_inv_bind(w, -1, fn, caller, false);
+    } else {
+        ray_t* h = xs[0];
+        if (fn || !h || h->type != RAY_LIST || (h->attrs & ATTR_QUOTED) || h->len < 3) return false;
+        ray_t** form = ray_data(h);
+        if (!query_lead_fn_is(eval_result_head(w, form[0]), (const void*)ray_fn)) return false;
+        ps = form[1];
+        *body = form + 2;
+        *len = h->len - 2;
+    }
+    /* The empty parameter vector [] is a list. */
+    if (!ps || (n > 1 && ps->type != RAY_SYM) || ps->len != n - 1) return false;
+    for (int64_t i = 1; i < n && !w->fail; i++)
+        eval_inv_bind(w, sym_cell_runtime_id(ps, i - 1), xs[i], caller, false);
+    return true;
+}
+
+/* Earlier statements can change a later call head. Keep global writes
+ * from a nested block, but leave its parameters and lets behind. Each
+ * write still points to the original scope that supplied its value. */
+static void eval_result_statement(eval_inv_t* w, ray_t* stmt, int depth) {
+    if (!stmt || stmt->type != RAY_LIST || (stmt->attrs & ATTR_QUOTED) || !stmt->len) return;
+    if (depth > QUERY_MAX_NEST || ray_stack_short()) { w->fail = true; return; }
+    ray_t** es = ray_data(stmt);
+    ray_t* head = eval_result_head(w, es[0]);
+    bool global = query_lead_fn_is(head, (const void*)ray_set_fn);
+    if (global || query_lead_fn_is(head, (const void*)ray_let_fn)) {
+        if (stmt->len == 3 && es[1] && es[1]->type == -RAY_SYM && !(es[1]->attrs & ATTR_QUOTED)) {
+            /* The initializer runs even when the binding is unused.
+             * Its writes reach later statements, but its own aliases
+             * still start in the scope before the assignment. */
+            uint32_t init = w->scope;
+            eval_result_statement(w, es[2], depth + 1);
+            if (!w->fail) eval_inv_bind(w, es[1]->i64, es[2], init, global);
+        }
+        return;
+    }
+    ray_t* arm = eval_result_arm(w, head, es, stmt->len);
+    if (arm) { eval_result_statement(w, arm, depth + 1); return; }
+
+    uint32_t caller = w->scope;
+    ray_t** body;
+    int64_t n;
+    if (eval_result_body(w, head, es, stmt->len, &body, &n))
+        for (int64_t i = 0; i < n && !w->fail; i++) eval_result_statement(w, body[i], depth + 1);
+
+    uint32_t last = w->scope, tail = 0;
+    w->scope = caller;
+    for (uint32_t i = last; i != caller && !w->fail; i = w->scopes[i - 1].parent) {
+        eval_inv_scope_t b = w->scopes[i - 1];
+        if (!b.global) continue;
+        uint32_t top = w->scope;
+        w->scope = caller;
+        eval_inv_bind(w, b.name, b.value, b.init, true);
+        if (tail) w->scopes[tail - 1].parent = w->scope;
+        tail = w->scope;
+        if (top != caller) w->scope = top;
+    }
+}
+
+/* Follow the returned value only. A do contributes its last statement,
+ * with each binding resolved in the scope of its initializer. A builtin
+ * preserving rows can stream if its row operands also preserve them.
+ * Actual row reads, including those by callbacks, are noted at execution. */
+static bool eval_result_needs_group(eval_inv_t* w, ray_t* text) {
+    eval_inv_push(w, text);
+    while (w->sp && !w->fail) {
+        eval_inv_work_t item = w->stack[--w->sp];
+        w->scope = item.scope;
+        ray_t* x = eval_result_alias(w, item.form, &w->scope);
+        bool dependency = item.use == INV_DEPENDENCY;
+        if (!x || (x->attrs & ATTR_QUOTED) || x->type != RAY_LIST || !x->len) {
+            if (item.use == INV_FLAT) {
+                if (x && x->type == -RAY_SYM && !(x->attrs & ATTR_QUOTED)) {
+                    if (!ray_env_has_lexical_local(x->i64) &&
+                        tbl_col_base_type(w->src ? w->src : w->tbl, x->i64) > 0) continue;
+                    x = eval_inv_name(w, x->i64);
+                }
+                if (query_inline_data_shape(x) == INLINE_UNKNOWN) return true;
+            }
+            if (dependency && eval_text_may_read_column(x, w->tbl) && !eval_code_invariant(x, w->tbl)) return true;
+            continue;
+        }
+        ray_t** xs = ray_data(x);
+        ray_t* fn = eval_result_head(w, xs[0]);
+        bool helper = fn && fn->type == RAY_LAMBDA;
+        const char* key = (const char*)(helper ? fn : x) + item.use;
+        if (!eval_inv_visit(w, key, w->scope, helper ? x : NULL)) continue;
+        ray_t** body;
+        int64_t n;
+        if (eval_result_body(w, fn, xs, x->len, &body, &n)) {
+            for (int64_t i = 0; i + 1 < n && !w->fail; i++) eval_result_statement(w, body[i], 0);
+            if (n) eval_inv_arg(w, body[n - 1], item.use);
+            continue;
+        }
+        if (!fn || fn->type == RAY_LAMBDA) return true;
+        if (query_lead_fn_is(fn, (const void*)ray_eval_builtin_fn)) {
+            /* Recursive eval may introduce a fresh let scope each time. */
+            if (x->len != 2 || !eval_inv_first(w, (const char*)x + INV_NESTED_EVAL, 0)) return true;
+            ray_t* code = eval_result_alias(w, xs[1], &w->scope);
+            eval_inv_arg(w, eval_inv_code(w, code), item.use);
+            continue;
+        }
+        /* A scalar reduction broadcasts even as an arithmetic operand.
+         * First and last can select a collection from a list, so require
+         * flat inputs throughout their elementwise source. A dependency
+         * still matters, e.g. a reduction determining a take length. */
+        uint16_t op = !dependency && x->len == 2 && fn->type == RAY_UNARY ? agg_kernel_of_fn(fn) : 0;
+        if (op) {
+            if (agg_kernel_selects(op)) eval_inv_arg(w, xs[1], INV_FLAT);
+            continue;
+        }
+        /* A single index selects a cell like first or last. A vector
+         * index, or a cell containing a collection, can change length. */
+        if (!dependency && x->len == 3 && head_is_builtin_binary(fn, ray_at_fn) &&
+            xs[2] && xs[2]->type == -RAY_I64) {
+            eval_inv_arg(w, xs[1], INV_FLAT);
+            continue;
+        }
+        if (item.use == INV_FLAT) {
+            /* Mapping the identity preserves the input cells. Resolve
+             * the callback as a value, never by its spelling. */
+            if (x->len == 3 && query_lead_fn_is(fn, (const void*)ray_map_fn)) {
+                ray_t* cb = eval_result_value(w, xs[1], false);
+                ray_t* ps;
+                ray_t* const* stmts;
+                int64_t len;
+                if (cb && cb->type == RAY_LAMBDA && wv_lambda_value(cb, true, &ps, &stmts, &len) &&
+                    ps && ps->type == RAY_SYM && ps->len == 1 && len == 1 && stmts[0] &&
+                    stmts[0]->type == -RAY_SYM && !(stmts[0]->attrs & ATTR_QUOTED) &&
+                    stmts[0]->i64 == sym_cell_runtime_id(ps, 0)) {
+                    eval_inv_arg(w, xs[2], INV_FLAT);
+                    continue;
+                }
+            }
+            /* Positions are integers. Slices and permutations preserve
+             * the element type, including a list's nested collections. */
+            if (x->len == 2 && (query_lead_fn_is(fn, (const void*)ray_til_fn) ||
+                                query_lead_fn_is(fn, (const void*)ray_where_fn) ||
+                                query_lead_fn_is(fn, (const void*)ray_iasc_fn) ||
+                                query_lead_fn_is(fn, (const void*)ray_idesc_fn) ||
+                                query_lead_fn_is(fn, (const void*)ray_rank_fn))) continue;
+            bool concat = x->len == 3 && query_lead_fn_is(fn, (const void*)ray_concat_fn);
+            if (concat || (x->len == 2 && (fn_reorders_rows(fn) || query_lead_fn_is(fn, (const void*)ray_distinct_fn))) ||
+                (x->len == 3 && (query_lead_fn_is(fn, (const void*)ray_take_fn) ||
+                                 query_lead_fn_is(fn, (const void*)ray_drop_fn) ||
+                                 query_lead_fn_is(fn, (const void*)ray_rotate_fn)))) {
+                eval_inv_arg(w, xs[1], INV_FLAT);
+                if (concat) eval_inv_arg(w, xs[2], INV_FLAT);
+                continue;
+            }
+        }
+        ray_t* arm = eval_result_arm(w, fn, xs, x->len);
+        if (arm) { eval_inv_arg(w, arm, item.use); continue; }
+        bool cond = query_lead_hoist_enters(fn);
+        /* A non-elementwise operand broadcasts if it has no row inputs.
+         * Follow its dependencies, including local initializers, without
+         * letting unrelated names in scope change the answer. */
+        if (!cond && !rw_arg_keeps_rows(fn, 1)) {
+            if (item.use == INV_RESULT || item.use == INV_FLAT || query_lead_fn_is(fn, (const void*)ray_resolve_fn)) return true;
+            dependency = true;
+        }
+        eval_inv_use_t use = dependency ? INV_DEPENDENCY : item.use == INV_FLAT ? INV_FLAT : INV_OPERAND;
+        for (int64_t i = 1; i < x->len; i++)
+            if (dependency || cond || rw_arg_keeps_rows(fn, i)) eval_inv_arg(w, xs[i], use);
+    }
+    return w->fail;
+}
+
+static bool eval_group_result(ray_t* text, ray_t* tbl) {
+    eval_inv_t w;
+    eval_inv_init(&w, tbl);
+    bool group = eval_result_needs_group(&w, text);
+    eval_inv_free(&w);
+    return group;
+}
+
+/* A computed producer is classified when it gives eval its argument.
+ * No selector, helper or effect is executed by a planning probe. */
+static bool eval_arg_group_classify(ray_t* x, ray_t* tbl, bool defer) {
+    eval_inv_t w;
+    eval_inv_init(&w, tbl);
+    ray_t* text = eval_inv_code(&w, x);
+    bool group = w.fail ? defer && x && x->type == RAY_LIST : eval_result_needs_group(&w, text);
+    eval_inv_free(&w);
+    return group;
+}
+
+/* Deferring a computed producer at the streaming gate does not mean
+ * that its argument reads no rows. In (eval (take v 1)) the argument
+ * itself already gives the group's collection (#3220). */
+static bool eval_arg_group_result(ray_t* x, ray_t* tbl) {
+    return eval_arg_group_classify(x, tbl, false);
 }
 
 /* Is `e` a call whose head holds eval, by any name, as the query reads the
@@ -64035,6 +64528,13 @@ static bool eval_call_head(ray_t* e, ray_t* tbl) {
         else fn = tbl && query_head_col_hides(tbl, id) ? NULL : ray_env_get_head(id);
     }
     return fn && fn->type == RAY_UNARY && (ray_unary_fn)(uintptr_t)fn->i64 == ray_eval_builtin_fn;
+}
+
+/* A non-aligned result reading rows is already the group's collection. Neither
+ * streaming count nor the count-only shortcut may count source rows. */
+static bool count_eval_needs_group(ray_t* arg, ray_t* tbl) {
+    return tbl && arg && RAY_UNLIKELY(eval_call_head(arg, tbl)) &&
+           eval_arg_group_classify(((ray_t**)ray_data(arg))[1], tbl, true);   /* not-a-table */
 }
 
 /* A call of eval whose code reads no group's rows: no group code. */
@@ -67162,6 +67662,10 @@ static ray_t* select_free_operand(ray_t* v, ray_t* tbl, ray_t* dict, free_agg_pr
         take = kind != COUNT_NESTED_AGG;
     } else if (take) take = !expr_contains_agg(src);
     take = take && expr_reads_no_column(src, tbl);
+    /* A column named eval does not hide the registered call head.
+     * Its code can read rows absent from the outer expression (#3256). */
+    if (take && count && eval_call_head(src, tbl) &&
+        eval_arg_group_result(((ray_t**)ray_data(src))[1], tbl)) take = false;   /* not-a-table */
 
     bool opaque = take && group_calls_opaque(src, 0);
     if (probe) {

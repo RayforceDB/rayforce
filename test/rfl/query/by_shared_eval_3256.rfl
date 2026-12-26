@@ -1,0 +1,59 @@
+;; Each level adds one definition and two references. Even when the
+;; condition depends on rows, planning must not expand the call tree.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set hits 0)
+(set h0 (fn [x] (set hits (+ hits 1)) x))
+(set h1 (fn [x] (+ (h0 x) (h0 x))))
+(set h2 (fn [x] (+ (h1 x) (h1 x))))
+(set h3 (fn [x] (+ (h2 x) (h2 x))))
+(set h4 (fn [x] (+ (h3 x) (h3 x))))
+(set h5 (fn [x] (+ (h4 x) (h4 x))))
+(set h6 (fn [x] (+ (h5 x) (h5 x))))
+(set h7 (fn [x] (+ (h6 x) (h6 x))))
+(set h8 (fn [x] (+ (h7 x) (h7 x))))
+(set h9 (fn [x] (+ (h8 x) (h8 x))))
+(set h10 (fn [x] (+ (h9 x) (h9 x))))
+(set h11 (fn [x] (+ (h10 x) (h10 x))))
+(set h12 (fn [x] (+ (h11 x) (h11 x))))
+(set run (fn [] (at (select {r: (count (eval code)) from: t by: w}) 'r)))
+(set code (parse "(if (== (first v) 99) (h4 v) v)"))
+(run) -- [2 1 1]
+(set small (.mem.ts (run)))
+(set code (parse "(if (== (first v) 99) (h12 v) v)"))
+(run) -- [2 1 1]
+(set large (.mem.ts (run)))
+(at large 'result) -- [2 1 1]
+hits -- 0
+(< (- (at large 'allocated-bytes) (at small 'allocated-bytes)) 65536) -- true
+
+;; Arguments distinguish two calls of the same helper in the same scope.
+(set code (parse "(do (let z (take v 1)) (+ (h0 z) (h0 0)))"))
+(at (select {r: (count (eval code)) from: t where: (> v 2) by: w}) 'r) -- [1 1]
+hits -- 4
+
+;; The repeated arguments are distinct syntax trees in the same scope.
+(set hits 0)
+(set chain (fn [j] (eval (parse (format "(set h% (fn [x] (+ (h% (+ x 0)) (h% (+ x 0)))))" (+ j 1) j j)))))
+(map chain (til 12))
+(set code (parse "(if (== (first v) 99) (h4 v) v)"))
+(run) -- [2 1 1]
+(set small (.mem.ts (run)))
+(at small 'result) -- [2 1 1]
+hits -- 0
+(set code (parse "(if (== (first v) 99) (h8 v) v)"))
+(run) -- [2 1 1]
+(set middle (.mem.ts (run)))
+(at middle 'result) -- [2 1 1]
+hits -- 0
+(< (- (at middle 'allocated-bytes) (at small 'allocated-bytes)) 65536) -- true
+(set code (parse "(if (== (first v) 99) (h12 v) v)"))
+(run) -- [2 1 1]
+(set large (.mem.ts (run)))
+(at large 'result) -- [2 1 1]
+hits -- 0
+(< (- (at large 'allocated-bytes) (at small 'allocated-bytes)) 65536) -- true
+
+;; A difference inside the argument must still distinguish the calls.
+(set code (parse "(+ (h0 (+ (take v 1) 0)) (h0 (+ 0 0)))"))
+(run) -- [1 1 1]
+hits -- 6

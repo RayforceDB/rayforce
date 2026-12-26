@@ -51,8 +51,13 @@
 (set Q (parse "(concat v v)"))
 (at (select {r: (sum (eval Q)) from: t by: w where: (== (% v 2) 0)}) 'r) -- [2 4]
 (at (select {r: (med (eval Q)) from: t by: w where: (== (% v 2) 0)}) 'r) -- [2.0 4.0]
-(at (select {r: (count (eval Q)) from: t by: w}) 'r) -- [2 1 1]
 (at (select {r: (sum (eval Q)) from: t by: w}) 'r) -- [3 3 4]
+;; Count uses the length of the group's concatenation (#3256).
+(at (select {r: (count (eval Q)) from: t by: w}) 'r) -- [4 2 2]
+(at (select {r: (+ 0 (count (eval Q))) from: t by: w}) 'r) -- [4 2 2]
+(at (select {r: (count (eval (quote (concat v v)))) from: t by: w}) 'r) -- [4 2 2]
+(at (select {r: (count (concat v v)) from: t by: w}) 'r) -- [4 2 2]
+;; A collection that reads no rows is still sliced by the group's rows.
 (set Q5 (parse "(til 3)"))
 (at (select {r: (count (eval Q5)) from: t by: w}) 'r) -- [2 1 1]
 (at (select {r: (count (eval (quote (list 1 2 3)))) from: t by: w}) 'r) -- [2 1 1]

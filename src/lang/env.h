@@ -410,6 +410,9 @@ extern _Atomic uint64_t g_inplace_epoch;
  * other than the one the name held (unbound before included): what a
  * query kept from an `eval` that may read the name is stale (#3175). */
 extern _Thread_local uint64_t g_let_epoch;
+/* Deepest scope whose bindings can invalidate a kept value. Zero
+ * disables tracking, INT32_MAX watches every scope. A grouped count
+ * can exclude temporary scopes discarded before eval returns. */
 extern _Thread_local int g_let_watch;
 /* Moves when a global that held a builtin (or a dictionary that may hold
  * one) is rebound or deleted: a compiled call site that loads the builtin

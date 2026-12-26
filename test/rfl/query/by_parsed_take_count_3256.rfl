@@ -1,0 +1,677 @@
+;; A group-local take supplies its own length, even when only eval sees it.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set code (parse "(take v 1)"))
+(at (select {r: (count (eval code)) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval code))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (parse "(take v 1)"))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (parse "(take v 1)")))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (quote (take v 1)))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (quote (take v 1))))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (take v 1))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (take v 1)))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval code)) from: t by: w take: 2}) 'r) -- [1 1]
+(set zero (parse "(take v 0)"))
+(at (select {r: (count (eval zero)) from: t by: w}) 'r) -- [0 0 0]
+(at (select {r: (+ 0 (count (eval zero))) from: t by: w}) 'r) -- [0 0 0]
+(at (select {r: (count (eval (parse "(take v 0)"))) from: t by: w}) 'r) -- [0 0 0]
+(at (select {r: (+ 0 (count (eval (parse "(take v 0)")))) from: t by: w}) 'r) -- [0 0 0]
+
+;; The producer of the parsed expression need not be visible to the planner.
+(set s "(take v 1)")
+(set cs (list code code))
+(set d (dict [k] (list code)))
+(at (select {r: (count (eval (parse s))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (parse s)))) from: t by: w}) 'r) -- [1 1 1]
+((fn [s] (at (select {r: (count (eval (parse s))) from: t by: w}) 'r)) s) -- [1 1 1]
+((fn [s] (at (select {r: (+ 0 (count (eval (parse s)))) from: t by: w}) 'r)) s) -- [1 1 1]
+(at (select {r: (count (eval (at cs 0))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (at cs 0)))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (get d 'k))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (get d 'k)))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (parse (at (list "(take v 1)") 0)))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (parse (at (list "(take v 1)") 0))))) from: t by: w}) 'r) -- [1 1 1]
+
+;; A dict literal holds unevaluated syntax. One eval of parse gives
+;; code as data, while one eval of take gives the group's collection.
+(set d {k: (take v 1)})
+(at (select {r: (count (eval (get d 'k))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (get d 'k)))) from: t by: w}) 'r) -- [1 1 1]
+(set d {k: (parse "(take v 1)")})
+(eval (get d 'k)) -- code
+(at (select {r: (count (eval (get d 'k))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval (get d 'k)))) from: t by: w}) 'r) -- [2 1 1]
+
+(set n 0)
+(set s "(do (set n (+ n 1)) (take v 1))")
+(set d (dict [k] (list (parse s))))
+(at (select {r: (count (eval (get d 'k))) from: t by: w where: (< v 4)}) 'r) -- [1 1]
+n -- 2
+(at (select {r: (count (eval (parse s))) from: t by: w where: (> v 9)}) 'r) -- (as 'I64 [])
+n -- 2
+(at (select {r: (count (eval (if true (get d 'k) zero))) from: t by: w}) 'r) -- [1 1 1]
+n -- 5
+((fn [v] (at (select {r: (count (eval (parse s))) from: t by: w}) 'r)) [8 9]) -- [2 1 1]
+n -- 6
+
+;; Fixed code producing a collection is counted like its quoted form.
+(set p (parse "(reverse (take v 1))"))
+(at (select {r: (count (eval p)) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval p))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (parse "(reverse (take v 1))"))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (parse "(reverse (take v 1))")))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (quote (reverse (take v 1))))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (quote (reverse (take v 1)))))) from: t by: w}) 'r) -- [1 1 1]
+(set p (parse "(where (> v 1))"))
+(at (select {r: (count (eval p)) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval p))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (parse "(where (> v 1))"))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (parse "(where (> v 1))")))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (quote (where (> v 1))))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (quote (where (> v 1)))))) from: t by: w}) 'r) -- [1 1 1]
+(set p (parse "(enlist (first v))"))
+(at (select {r: (count (eval p)) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval p))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (parse "(enlist (first v))"))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (parse "(enlist (first v))")))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (quote (enlist (first v))))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (quote (enlist (first v)))))) from: t by: w}) 'r) -- [1 1 1]
+(set p (parse "(list (first v))"))
+(at (select {r: (count (eval p)) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval p))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (parse "(list (first v))"))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (parse "(list (first v))")))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (quote (list (first v))))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (quote (list (first v)))))) from: t by: w}) 'r) -- [1 1 1]
+(set p (parse "(first (list (take v 1)))"))
+(at (select {r: (count (eval p)) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval p))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (parse "(first (list (take v 1)))"))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (parse "(first (list (take v 1)))")))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (quote (first (list (take v 1)))))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (quote (first (list (take v 1))))))) from: t by: w}) 'r) -- [1 1 1]
+(set p (parse "(til (first v))"))
+(asc (at (select {r: (count (eval p)) from: t by: w}) 'r)) -- [1 3 4]
+(asc (at (select {r: (+ 0 (count (eval p))) from: t by: w}) 'r)) -- [1 3 4]
+(asc (at (select {r: (count (eval (parse "(til (first v))"))) from: t by: w}) 'r)) -- [1 3 4]
+(asc (at (select {r: (+ 0 (count (eval (parse "(til (first v))")))) from: t by: w}) 'r)) -- [1 3 4]
+(asc (at (select {r: (count (eval (quote (til (first v))))) from: t by: w}) 'r)) -- [1 3 4]
+(asc (at (select {r: (+ 0 (count (eval (quote (til (first v)))))) from: t by: w}) 'r)) -- [1 3 4]
+
+;; The column wins over a global. Only two groups survive.
+(set v [90 91 92 93])
+(set n 0)
+(set effect (parse "(do (set n (+ n 1)) (take v 1))"))
+(at (select {r: (count (eval effect)) from: t where: (< v 4) by: w}) 'r) -- [1 1]
+n -- 2
+(set n 0)
+(at (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (take v 1))")))) from: t where: (< v 4) by: w}) 'r) -- [1 1]
+n -- 2
+
+(set n 0)
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take v 0))"))) from: t where: (< v 4) by: w}) 'r) -- [0 0]
+n -- 2
+
+;; Lexical v hides the column. A row-aligned bare source also runs once.
+(set n 0)
+((fn [v] (at (select {r: (count (eval effect)) from: t by: w}) 'r)) [8 9]) -- [2 1 1]
+n -- 1
+(set n 0)
+((fn [v] (at (select {r: (+ 0 (count (eval effect))) from: t by: w}) 'r)) [8 9]) -- [2 1 1]
+n -- 1
+(set n 0)
+(set source (parse "(do (set n (+ n 1)) (take v 1) v)"))
+(at (select {r: (count (eval source)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+
+;; Other aggregates retain their existing evaluation frequency.
+(set n 0)
+((fn [v] (at (select {r: (+ 0 (sum (eval effect))) from: t by: w}) 'r)) [8 9]) -- [8 8 8]
+n -- 3
+
+(set n 0)
+(set empty (take t 0))
+(set z (at (select {r: (count (eval effect)) from: empty by: w}) 'r))
+(type z) -- 'I64
+(count z) -- 0
+(set z (at (select {r: (+ 0 (count (eval effect))) from: empty by: w}) 'r))
+(type z) -- 'I64
+(count z) -- 0
+(set z (at (select {r: (count (eval effect)) from: t where: (> v 9) by: w}) 'r))
+(type z) -- 'I64
+(count z) -- 0
+(set z (at (select {r: (+ 0 (count (eval effect))) from: t where: (> v 9) by: w}) 'r))
+(type z) -- 'I64
+(count z) -- 0
+n -- 0
+
+;; The first failing group runs exactly once.
+(set bad (parse "(do (set n (+ n 1)) (take missing3256 (first v)))"))
+(select {r: (count (eval bad)) from: t by: w}) !- name
+n -- 1
+(set n 0)
+(select {r: (+ 0 (count (eval bad))) from: t by: w}) !- name
+n -- 1
+(set n 0)
+(select {r: (count (eval (parse "(do (set n (+ n 1)) (take v 'bad))"))) from: t by: w}) !- type
+n -- 1
+(set n 0)
+(select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (take v 'bad))")))) from: t by: w}) !- type
+n -- 1
+
+;; A builtin in head position wins over a column named take. A lexical
+;; argument holding the code also wins over a column of the same name.
+(set V [81 82 83])
+(set a (table [v w take] (list [1 2 3 4] [1 1 2 3] [5 6 7 8])))
+(set b (table [v w other] (list [1 2 3 4] [1 1 2 3] [5 6 7 8])))
+(set u (table [v w c] (list [1 2 3 4] [1 1 2 3] [5 6 7 8])))
+(set fixed (parse "(do (set n (+ n 1)) (take V 1))"))
+(set n 0)
+(at (select {r: (count (eval fixed)) from: a by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (+ 0 (count (eval fixed))) from: a by: w}) 'r) -- [2 1 1]
+n -- 2
+(at (select {r: (count (eval fixed)) from: b by: w}) 'r) -- [2 1 1]
+n -- 3
+(at (select {r: (+ 0 (count (eval fixed))) from: b by: w}) 'r) -- [2 1 1]
+n -- 4
+(set n 0)
+((fn [c] (at (select {r: (count (eval c)) from: u by: w}) 'r)) fixed) -- [2 1 1]
+n -- 1
+((fn [c] (at (select {r: (+ 0 (count (eval c))) from: u by: w}) 'r)) fixed) -- [2 1 1]
+n -- 2
+((fn [p] (at (select {r: (count (eval p)) from: u by: w}) 'r)) fixed) -- [2 1 1]
+n -- 3
+((fn [p] (at (select {r: (+ 0 (count (eval p))) from: u by: w}) 'r)) fixed) -- [2 1 1]
+n -- 4
+
+;; A genuine column read still uses the group's rows in either case.
+(set n 0)
+(at (select {r: (+ 0 (count (eval effect))) from: a by: w}) 'r) -- [1 1 1]
+n -- 3
+((fn [c] (at (select {r: (+ 0 (count (eval c))) from: u by: w}) 'r)) effect) -- [1 1 1]
+n -- 6
+
+(set n 0)
+(set same (parse "(do (set n (+ n 1)) (take take 1))"))
+(at (select {r: (count (eval same)) from: a by: w}) 'r) -- [1 1 1]
+n -- 3
+(at (select {r: (+ 0 (count (eval same))) from: a by: w}) 'r) -- [1 1 1]
+n -- 6
+
+;; Keep the existing frequency for other code under count.
+(set n 0)
+(set c (parse "(do (set n (+ n 1)) v)"))
+((fn [v] (at (select {r: (+ 0 (count (eval c))) from: t by: w}) 'r)) [8 9]) -- [2 2 2]
+n -- 3
+(set n 0)
+(set c (parse "(do (set n (+ n 1)) (til (+ n (first v))))"))
+((fn [v] (at (select {r: (count (reverse (eval c))) from: t by: w}) 'r)) [8 9]) -- [9 10 11]
+n -- 3
+
+;; Helper formals and captures hide columns, but free names still read rows.
+(set helper (parse "(do (set n (+ n 1)) (take (f V) 1))"))
+(set f (fn [v] (+ v 0)))
+(set n 0)
+(at (select {r: (count (eval helper)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (+ 0 (count (eval helper))) from: t by: w}) 'r) -- [2 1 1]
+n -- 2
+(set f (fn [z] (+ z 0)))
+(at (select {r: (count (eval helper)) from: t by: w}) 'r) -- [2 1 1]
+n -- 3
+(at (select {r: (+ 0 (count (eval helper))) from: t by: w}) 'r) -- [2 1 1]
+n -- 4
+(set f ((fn [v] (fn [x] (+ x v))) 0))
+(at (select {r: (count (eval helper)) from: t by: w}) 'r) -- [2 1 1]
+n -- 5
+(at (select {r: (+ 0 (count (eval helper))) from: t by: w}) 'r) -- [2 1 1]
+n -- 6
+(set f (fn [x] (+ x (first v))))
+(set n 0)
+(at (select {r: (count (eval helper)) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+(at (select {r: (+ 0 (count (eval helper))) from: t by: w}) 'r) -- [1 1 1]
+n -- 6
+
+;; The builtin heads outside the parsed code also win over columns.
+(set tp (table [v w parse] (list [1 2 3 4] [1 1 2 3] [5 6 7 8])))
+(set n 0)
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take V 1))"))) from: tp by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (take V 1))")))) from: tp by: w}) 'r) -- [2 1 1]
+n -- 2
+(set te (table [v w eval] (list [1 2 3 4] [1 1 2 3] [5 6 7 8])))
+(set sizes (parse "(do (set n (+ n 1)) (take v (first v)))"))
+(set n 0)
+(at (select {r: (count (eval sizes)) from: te by: w}) 'r) -- [1 3 4]
+n -- 3
+(at (select {r: (+ 0 (count (eval sizes))) from: te by: w}) 'r) -- [1 3 4]
+n -- 6
+(set n 0)
+(set z (at (select {r: (count (eval effect)) from: te where: (> v 9) by: w}) 'r))
+(type z) -- 'I64
+(count z) -- 0
+n -- 0
+
+;; Nested fixed code and deep constants are invariant too.
+(set nested (parse "(do (set n (+ n 1)) (take V (eval (quote 1))))"))
+(at (select {r: (count (eval nested)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (+ 0 (count (eval nested))) from: t by: w}) 'r) -- [2 1 1]
+n -- 2
+(set arg "1")
+(times 34 (set arg (concat "(+ 0 " (concat arg ")"))))
+(set deep (parse (concat "(do (set n (+ n 1)) (take V " (concat arg "))"))))
+(at (select {r: (count (eval deep)) from: t by: w}) 'r) -- [2 1 1]
+n -- 3
+(at (select {r: (+ 0 (count (eval deep))) from: t by: w}) 'r) -- [2 1 1]
+n -- 4
+
+;; Computed code still follows the group's choice. A lexical take is
+;; callable in its own right, even when the registered take reads no rows.
+(set one (parse "(do (set n (+ n 1)) (take v 1))"))
+(set none (parse "(do (set n (+ n 1)) (take v 0))"))
+(set n 0)
+(at (select {r: (+ 0 (count (eval (if (== (at w 0) 1) one none)))) from: t by: w}) 'r) -- [1 0 0]
+n -- 3
+(set shadow (parse "(do (set n (+ n 1)) (take V 1))"))
+(set local (fn [x y] (take v (first v))))
+(set n 0)
+((fn [take] (at (select {r: (+ 0 (count (eval shadow))) from: t by: w}) 'r)) local) -- [1 3 4]
+n -- 3
+
+;; A closure may still read a free column beside its captured value.
+(set f ((fn [z] (fn [x] (+ z (first v)))) 5))
+(set n 0)
+(at (select {r: (count (eval helper)) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+(at (select {r: (+ 0 (count (eval helper))) from: t by: w}) 'r) -- [1 1 1]
+n -- 6
+(set n 0)
+(at (select {r: (count (eval fixed)) from: te by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (+ 0 (count (eval fixed))) from: te by: w}) 'r) -- [2 1 1]
+n -- 2
+
+;; A write between groups changes an inline call from row-dependent
+;; to invariant. The later groups must use their row counts for big.
+;; Equal singleton groups let any key run first.
+(set swaps (table [v w] (list [3 3 3] [1 2 3])))
+(set big [8 9 10 11])
+(set f (fn [x] (take v 0)))
+(set identity3256 (fn [x] x))
+(asc (at (select {r: (+ (count (eval (parse "(reverse (f big))"))) (if (> (first w) 0) (do (set f identity3256) 0) 0)) from: swaps by: w}) 'r)) -- [0 1 1]
+(f big) -- [8 9 10 11]
+
+;; Stored and inline calls also pick up the opposite change.
+(set useRows (fn [x] (take v 0)))
+(set swapCode (parse "(reverse (f big))"))
+(asc (at (select {r: (+ (count (eval swapCode)) (if (> (first w) 0) (do (set f useRows) 0) 0)) from: swaps by: w}) 'r)) -- [0 0 1]
+(asc (at (select {r: (+ (count (eval swapCode)) (if (> (first w) 0) (do (set f identity3256) 0) 0)) from: swaps by: w}) 'r)) -- [0 1 1]
+(asc (at (select {r: (+ (count (eval (parse "(reverse (f big))"))) (if (> (first w) 0) (do (set f useRows) 0) 0)) from: swaps by: w}) 'r)) -- [0 0 1]
+
+;; Inline parsing adds a small fixed cost, even for many groups.
+(set xs (til 256))
+(set many (table [v w] (list xs xs)))
+(set plain (parse "v"))
+(set stored (fn [] (select {r: (count (eval plain)) from: many by: w})))
+(set inline (fn [] (select {r: (count (eval (parse "v"))) from: many by: w})))
+(stored)
+(inline)
+(set ma (.mem.ts (stored)))
+(set mb (.mem.ts (inline)))
+(< (- (at mb 'alloc-count) (at ma 'alloc-count)) 16) -- true
+(< (- (at mb 'allocated-bytes) (at ma 'allocated-bytes)) 4096) -- true
+
+;; Literal syntax is reused across groups, like stored code.
+(set wrappedInline (fn [] (select {r: (+ 0 (count (eval (parse "(take v 1)")))) from: many by: w})))
+(set wrappedStored (fn [] (select {r: (+ 0 (count (eval code))) from: many by: w})))
+(set xs (til 4096))
+(set many (table [v w] (list xs (% xs 64))))
+(wrappedInline)
+(wrappedStored)
+(set a1 (.mem.ts (wrappedInline)))
+(set b1 (.mem.ts (wrappedStored)))
+(set many (table [v w] (list xs (% xs 256))))
+(wrappedInline)
+(wrappedStored)
+(set a2 (.mem.ts (wrappedInline)))
+(set b2 (.mem.ts (wrappedStored)))
+(set growth (fn [key] (- (- (at a2 key) (at b2 key)) (- (at a1 key) (at b1 key)))))
+(<= (growth 'alloc-count) 0) -- true
+(<= (growth 'allocated-bytes) 0) -- true
+
+;; A long parse spills both the work stack and the visited set if walked per group.
+(set longCode (parse "(take (+ (first v) (+ 1 (+ 2 (+ 3 (+ 4 (+ 5 (+ 6 (+ 7 (+ 8 (+ 9 (+ 10 (+ 11 (+ 12 13))))))))))))) 1)"))
+(set deepInline (fn [] (select {r: (+ 0 (count (eval (parse "(take (+ (first v) (+ 1 (+ 2 (+ 3 (+ 4 (+ 5 (+ 6 (+ 7 (+ 8 (+ 9 (+ 10 (+ 11 (+ 12 13))))))))))))) 1)")))) from: many by: w})))
+(set deepStored (fn [] (select {r: (+ 0 (count (eval longCode))) from: many by: w})))
+(set xs (til 4096))
+(set many (table [v w] (list xs (% xs 64))))
+(deepInline)
+(deepStored)
+(set a1 (.mem.ts (deepInline)))
+(set b1 (.mem.ts (deepStored)))
+(set many (table [v w] (list xs (% xs 256))))
+(deepInline)
+(deepStored)
+(set a2 (.mem.ts (deepInline)))
+(set b2 (.mem.ts (deepStored)))
+(set growth (fn [key] (- (- (at a2 key) (at b2 key)) (- (at a1 key) (at b1 key)))))
+(<= (growth 'alloc-count) 0) -- true
+(<= (growth 'allocated-bytes) 0) -- true
+
+;; Elementwise code stays aligned across the hoister's depth limit.
+(set arg "v")
+(times 65 (set arg (concat "(+ 0 " (concat arg ")"))))
+(set n 0)
+(set aligned (parse (format "(do (set n (+ n 1)) %)" arg)))
+(at (select {r: (count (eval aligned)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (+ 0 (count (eval aligned))) from: t by: w}) 'r) -- [2 1 1]
+n -- 4
+(set aligned (parse (format "(do (set n (+ n 1)) (+ 0 %))" arg)))
+(at (select {r: (count (eval aligned)) from: t by: w}) 'r) -- [2 1 1]
+n -- 5
+(at (select {r: (+ 0 (count (eval aligned))) from: t by: w}) 'r) -- [2 1 1]
+n -- 8
+(set aligned (parse (format "(do (set n (+ n 1)) (+ 0 (+ 0 %)))" arg)))
+(at (select {r: (count (eval aligned)) from: t by: w}) 'r) -- [2 1 1]
+n -- 9
+(at (select {r: (+ 0 (count (eval aligned))) from: t by: w}) 'r) -- [2 1 1]
+n -- 12
+
+;; A function inside a list used as data never runs.
+(set V (list (fn [x] (+ x (first v))) 2))
+(set n 0)
+(set dataCode (parse "(do (set n (+ n 1)) (take V 1))"))
+(at (select {r: (count (eval dataCode)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (+ 0 (count (eval dataCode))) from: t by: w}) 'r) -- [2 1 1]
+n -- 2
+
+;; A higher-order call does run the selected function.
+(set mapped (parse "(do (set n (+ n 1)) (take (map (at V 0) [1 2]) 1))"))
+(at (select {r: (count (eval mapped)) from: t by: w}) 'r) -- [1 1 1]
+n -- 5
+(at (select {r: (+ 0 (count (eval mapped))) from: t by: w}) 'r) -- [1 1 1]
+n -- 8
+
+;; Counter writes must not make classification inspect the unused list.
+(set p (parse "(do (set n (+ n 1)) (take (if true v V) 1))"))
+(set run (fn [] (at (select {r: (+ 0 (count (eval p))) from: many by: w}) 'r)))
+(set many (table [v w] (list xs (% xs 64))))
+(set V (map (fn [x] (list x x)) (til 8)))
+(run)
+(set small (.mem.ts (run)))
+(set V (map (fn [x] (list x x)) (til 8192)))
+(set n 0)
+(set large (.mem.ts (run)))
+(at large 'result) -- (take [1] 64)
+n -- 64
+(<= (at large 'allocated-bytes) (at small 'allocated-bytes)) -- true
+
+;; An invariant operand leaves an elementwise source aligned.
+(set V [1 2 3 4])
+(set n 0)
+(set c (parse "(do (set n (+ n 1)) (+ v (first V)))"))
+(at (select {r: (count (eval c)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (+ 0 (count (eval c))) from: t by: w}) 'r) -- [2 1 1]
+n -- 4
+
+;; Inline formals bind just like a named helper's. A free v still reads rows.
+(set n 0)
+(set c (parse "(do (set n (+ n 1)) (take ((fn [x] x) V) 1))"))
+(at (select {r: (count (eval c)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (+ 0 (count (eval c))) from: t by: w}) 'r) -- [2 1 1]
+n -- 2
+(set c (parse "(do (set n (+ n 1)) (take ((fn [v] v) V) 1))"))
+(at (select {r: (count (eval c)) from: t by: w}) 'r) -- [2 1 1]
+n -- 3
+(at (select {r: (+ 0 (count (eval c))) from: t by: w}) 'r) -- [2 1 1]
+n -- 4
+(set c (parse "(do (set n (+ n 1)) (take ((fn [x] v) V) 1))"))
+(at (select {r: (count (eval c)) from: t by: w}) 'r) -- [1 1 1]
+n -- 7
+
+;; Only the callback argument of map can supply the function it calls.
+(set id (fn [x] x))
+(set V (list (fn [x] (+ x (first v))) 2))
+(set n 0)
+(set c (parse "(do (set n (+ n 1)) (take V (first (map id [1 2]))))"))
+(at (select {r: (count (eval c)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (+ 0 (count (eval c))) from: t by: w}) 'r) -- [2 1 1]
+n -- 2
+
+(set runMap (fn [] (at (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (take (if true v V) (first (map id [1 2]))))")))) from: many by: w}) 'r)))
+(set V (map (fn [x] (list x x)) (til 8)))
+(runMap)
+(set small (.mem.ts (runMap)))
+(set V (map (fn [x] (list x x)) (til 8192)))
+(set n 0)
+(set large (.mem.ts (runMap)))
+(at large 'result) -- (take [1] 64)
+n -- 64
+(<= (at large 'allocated-bytes) (at small 'allocated-bytes)) -- true
+
+;; Only the selected callback runs, including through a helper.
+(set V (list id (fn [x] (+ x (first v)))))
+(set n 0)
+(at (select {r: (count (eval mapped)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(set pick (fn [] (at V 1)))
+(set c (parse "(do (set n (+ n 1)) (take (map (pick) [1 2]) 1))"))
+(at (select {r: (count (eval c)) from: t by: w}) 'r) -- [1 1 1]
+n -- 4
+(set c (parse "(do (set n (+ n 1)) (take (list (fn [x] (+ x (first v))) 2) 1))"))
+(at (select {r: (count (eval c)) from: t by: w}) 'r) -- [2 1 1]
+n -- 5
+
+;; Choosing the same callback by position or index has the same effects.
+(set row (fn [x] (+ x (first v))))
+(set headCode (parse "(do (set n (+ n 1)) (take [1 2 3] (first (map (first V) [1 2]))))"))
+(set tailCode (parse "(do (set n (+ n 1)) (take [1 2 3] (first (map (last V) [1 2]))))"))
+(set index0 (parse "(do (set n (+ n 1)) (take [1 2 3] (first (map (at V 0) [1 2]))))"))
+(set index1 (parse "(do (set n (+ n 1)) (take [1 2 3] (first (map (at V 1) [1 2]))))"))
+(set both (fn [c] (set n 0) (let a (at (select {r: (count (eval c)) from: t by: w}) 'r)) (let before n) (set n 0) (let b (at (select {r: (+ 0 (count (eval c))) from: t by: w}) 'r)) (list a before b n)))
+(set onceResult (list [2 1 1] 1 [2 1 1] 1))
+(set rowResult (list [2 4 5] 3 [2 4 5] 3))
+(set V (list id row))
+(both headCode) -- onceResult
+(both index0) -- onceResult
+(both tailCode) -- rowResult
+(both index1) -- rowResult
+(set V (list row id))
+(both headCode) -- rowResult
+(both index0) -- rowResult
+(both tailCode) -- onceResult
+(both index1) -- onceResult
+
+;; Replacing the list between groups changes the selected callback.
+(set V (list id row))
+(set c (parse "(take [1 2 3] (first (map (first V) [1 2])))"))
+(asc (at (select {r: (+ (count (eval c)) (if (> (first w) 0) (do (set V (list row id)) 0) 0)) from: swaps by: w}) 'r)) -- [1 4 4]
+(asc (at (select {r: (+ (count (eval c)) (if (> (first w) 0) (do (set V (list id row)) 0) 0)) from: swaps by: w}) 'r)) -- [1 1 4]
+
+;; Let evaluates its initializer before the name hides a column or global.
+(set V [8 9 10 11])
+(set f (fn [x] (let y x) y))
+(set localCode (parse "(do (set n (+ n 1)) (take ((fn [x] (let y x) y) V) 1))"))
+(both helper) -- onceResult
+(both localCode) -- onceResult
+(set y 99)
+(both helper) -- onceResult
+(both localCode) -- onceResult
+(set f (fn [x] (let v x) v))
+(both helper) -- onceResult
+(both (parse "(do (set n (+ n 1)) (take ((fn [x] (let v x) v) V) 1))")) -- onceResult
+(set f (fn [x] (let v (+ 1 (first v))) v))
+(both (parse "(do (set n (+ n 1)) (take V (f V)))")) -- rowResult
+
+;; Unselected pairs must not add work to each group's callback lookup.
+(set runHead (fn [] (at (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (take (if true v V) (first (map (first V) [1 2]))))")))) from: many by: w}) 'r)))
+(set runTail (fn [] (at (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (take (if true v V) (first (map (last V) [1 2]))))")))) from: many by: w}) 'r)))
+(set pairs (fn [size] (concat (list id) (concat (map (fn [x] (list x x)) (til size)) (list id)))))
+(set V (pairs 8))
+(runHead)
+(runTail)
+(set smallHead (.mem.ts (runHead)))
+(set smallTail (.mem.ts (runTail)))
+(set V (pairs 8192))
+(set n 0)
+(set largeHead (.mem.ts (runHead)))
+(at largeHead 'result) -- (take [1] 64)
+n -- 64
+(set largeTail (.mem.ts (runTail)))
+(at largeTail 'result) -- (take [1] 64)
+n -- 128
+(<= (at largeHead 'allocated-bytes) (at smallHead 'allocated-bytes)) -- true
+(<= (at largeTail 'allocated-bytes) (at smallTail 'allocated-bytes)) -- true
+
+;; The producer can return ordinary column code. Bare count still reads
+;; it once over all filtered rows, including row-preserving predicates.
+(set s "(do (set n (+ n 1)) v)")
+(set codes (list (parse s)))
+(set d (dict [k] codes))
+(set n 0)
+(at (select {r: (count (eval (parse s))) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (count (eval (at codes 0))) from: t by: w}) 'r) -- [2 1 1]
+n -- 2
+(at (select {r: (count (eval (get d 'k))) from: t by: w where: (< v 4)}) 'r) -- [2 1]
+n -- 3
+(set alignedResult (list [2 1 1] 1 [2 1 1] 3))
+(both (parse "(do (set n (+ n 1)) (in v [1 2]))")) -- alignedResult
+(both (parse "(do (set n (+ n 1)) (within v [1 3]))")) -- alignedResult
+
+;; Let reads the previous binding, and only the returned value determines shape.
+(set oneResult (list [1 1 1] 3 [1 1 1] 3))
+(set zeroResult (list [0 0 0] 3 [0 0 0] 3))
+(both (parse "(do (set n (+ n 1)) (let z (take v 1)) z)")) -- oneResult
+(both (parse "(do (set n (+ n 1)) (let z (take v 0)) z)")) -- zeroResult
+(both (parse "(do (set n (+ n 1)) (let z (take v 1)) (+ z 0))")) -- oneResult
+(both (parse "(do (set n (+ n 1)) (let v (take v 0)) (+ v 0))")) -- zeroResult
+(both (parse "(do (set n (+ n 1)) (let z (take v 1)) (let z v) z)")) -- alignedResult
+
+;; Select the callback at execution, respecting lexical and global changes.
+(set fs (list id row))
+(set idx 0)
+(set c (parse "(do (set n (+ n 1)) (take [1 2 3] (first (map (at fs idx) [1 2]))))"))
+(both c) -- onceResult
+(set idx 1)
+(both c) -- rowResult
+((fn [idx] (at (select {r: (+ 0 (count (eval c))) from: t by: w}) 'r)) 0) -- [2 1 1]
+(set idx 0)
+(asc (at (select {r: (+ (count (eval c)) (if (> (first w) 0) (do (set idx 1) 0) 0)) from: swaps by: w}) 'r)) -- [1 4 4]
+(set V [8 9 10 11])
+(both (parse "(do (set n (+ n 1)) (let f id) (take (f V) 1))")) -- onceResult
+(both (parse "(do (set n (+ n 1)) (let f row) (take (f V) 1))")) -- oneResult
+(set idx 0)
+(set hits 0)
+(both (parse "(do (set n (+ n 1)) (take V (first (map (at fs (do (set hits (+ hits 1)) idx)) [1 2]))))")) -- onceResult
+hits -- 2
+
+(set s "(do (set n (+ n 1)) (take (if true v V) (first (map (at V idx) [1 2]))))")
+(set runIdx (fn [] (at (select {r: (+ 0 (count (eval (parse s)))) from: many by: w}) 'r)))
+(set V (pairs 8))
+(runIdx)
+(set small (.mem.ts (runIdx)))
+(set V (pairs 8192))
+(set n 0)
+(set large (.mem.ts (runIdx)))
+(at large 'result) -- (take [1] 64)
+n -- 64
+(<= (at large 'allocated-bytes) (at small 'allocated-bytes)) -- true
+
+;; The column can already be bound by another operand of the same output.
+(set n 0)
+(at (select {r: (+ (- (first v) (first v)) (count (eval effect))) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+(set s "(do (set n (+ n 1)) (let z (take v 1)) z)")
+(set n 0)
+(at (select {r: (count (eval (parse s))) from: t by: w where: (< v 4)}) 'r) -- [1 1]
+n -- 2
+(set s "(do (set n (+ n 1)) (+ v 0))")
+(set runSource (fn [] (at (select {r: (count (eval (parse s))) from: many by: w}) 'r)))
+(runSource)
+(set n 0)
+(set measured (.mem.ts (runSource)))
+(at measured 'result) -- (take [64] 64)
+n -- 1
+;; Rebuilding the full column per group would exceed even this loose bound.
+(< (at measured 'allocated-bytes) 2000000) -- true
+
+;; A local call head sees its initializer's bindings, even with a global f.
+(set f (fn [x y] x))
+(set V [8 9 10 11])
+(set byText (fn [tbl s] (set n 0) (let a (at (select {r: (count (eval (parse s))) from: tbl by: w}) 'r)) (let before n) (set n 0) (let b (at (select {r: (+ 0 (count (eval (parse s)))) from: tbl by: w}) 'r)) (list a before b n)))
+(set s "(do (set n (+ n 1)) (let f take) (f v 1))")
+(both (parse s)) -- oneResult
+(byText t s) -- oneResult
+(both (parse "(do (set n (+ n 1)) (let z (take v 1)) (let f +) (f z 0))")) -- oneResult
+(both (parse "(do (set n (+ n 1)) (let f take) (let g f) (let f +) (g v 1))")) -- oneResult
+
+;; An unused binding or unreachable arm leaves the column aligned.
+(set filtered (fn [c] (set n 0) (let a (at (select {r: (count (eval c)) from: t by: w where: (< v 4)}) 'r)) (list a n seen)))
+(set retained (list [2 1] 1 [1 2 3]))
+(set s "(do (set n (+ n 1)) (set seen v) (let z 1) (+ v (first [1 2])))")
+(filtered (parse s)) -- retained
+(both (parse s)) -- alignedResult
+(byText t s) -- alignedResult
+(set s "(do (set n (+ n 1)) (set seen v) (if true v (take v 1)))")
+(filtered (parse s)) -- retained
+(both (parse s)) -- alignedResult
+(both (parse "(do (set n (+ n 1)) (if false v (take v 1)))")) -- oneResult
+(both (parse "(do (set n (+ n 1)) (let v [1 2]) (+ w (first v)))")) -- alignedResult
+(both (parse "(do (set n (+ n 1)) (let z v) (+ (take z 1) 0))")) -- oneResult
+
+;; Lexical arguments and registered heads can hide producer column names.
+(set ts (table [v w s] (list [1 2 3 4] [1 1 2 3] [5 6 7 8])))
+(set ti (table [v w idx] (list [1 2 3 4] [1 1 2 3] [5 6 7 8])))
+(set byIndex (fn [idx] (set n 0) (let a (at (select {r: (count (eval (at codes idx))) from: ti by: w}) 'r)) (let before n) (set n 0) (let b (at (select {r: (+ 0 (count (eval (at codes idx)))) from: ti by: w}) 'r)) (list a before b n)))
+(set s "(do (set n (+ n 1)) (take V 1))")
+(set codes (list (parse s)))
+(byText ts s) -- onceResult
+(byText tp s) -- onceResult
+(byIndex 0) -- onceResult
+(set s "(do (set n (+ n 1)) v)")
+(set codes (list (parse s)))
+(byText ts s) -- alignedResult
+(byText tp s) -- alignedResult
+(byIndex 0) -- alignedResult
+
+;; Independent nested group reads stay local. An outer read still counts.
+(set u (table [a b] (list [1 2 3 4] [1 1 2 3])))
+(set inner (parse "(take a 1)"))
+(both (parse "(do (set n (+ n 1)) (select {q: (count (eval inner)) from: u by: b}) (take V 1))")) -- onceResult
+(both (parse "(do (set n (+ n 1)) (select {q: (count (eval inner)) from: u by: b}) (take V (+ 1 (first v))))")) -- rowResult
+(both (parse "(do (set n (+ n 1)) (let z (+ 1 (first v))) (select {q: (count (eval inner)) from: u by: b}) (take V z))")) -- rowResult
+(set idx 1)
+(set hits 0)
+(both (parse "(do (set n (+ n 1)) (take V (first (map (at fs (do (set hits (+ hits 1)) idx)) [1 2]))))")) -- rowResult
+hits -- 6
+
+;; The inner eval can reach the outer slice bound by a sibling operand.
+(set c (parse "(do (set n (+ n 1)) (select {q: (count (eval inner)) from: u by: b}) (take V 1))"))
+(set n 0)
+(at (select {r: (+ (- (first v) (first v)) (count (eval c))) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(set inner (parse "(take a (+ 1 (first v)))"))
+(set n 0)
+(at (select {r: (+ (- (first v) (first v)) (count (eval c))) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+
+;; The aligned source should not allocate a fresh column for every group.
+(set xs (til 4096))
+(set many (table [v w] (list xs (% xs 256))))
+(set s "(do (set n (+ n 1)) (let z 1) (+ v (first [1 2])))")
+(set c (parse s))
+(set runStored (fn [] (select {r: (count (eval c)) from: many by: w})))
+(runStored)
+(runSource)
+(set n 0)
+(< (at (.mem.ts (runStored)) 'allocated-bytes) 2000000) -- true
+(< (at (.mem.ts (runSource)) 'allocated-bytes) 2000000) -- true
+n -- 2
