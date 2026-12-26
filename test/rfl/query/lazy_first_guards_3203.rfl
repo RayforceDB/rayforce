@@ -1,0 +1,20 @@
+;; @also-unfused
+;; #3203. An unreachable row test must not turn a scalar choice into row calls.
+(set dates (table [i d] (list [1 2 3] [2024.01.01 2024.01.02 2024.01.03])))
+(set guards 0)
+(set hits 0)
+(set check (fn [x] (set guards (+ guards 1)) x))
+(set inc1 (fn [x] (set hits (+ hits 1)) (+ x 1)))
+(set pred (fn [x] (if (> x 0) (inc1 x) x)))
+(select {r: (avg (first (if (check true) (inc1 d) (> i 1) (pred i) d))) from: dates}) -- (table [r] (list [8767.0]))
+(list guards hits) -- (list 1 1)
+(select {r: (avg (first (if (check true) (inc1 d) (> i 1) (pred i) d))) n: 7 from: dates}) -- (table [r n] (list [8767.0] [7]))
+(list guards hits) -- (list 2 2)
+
+;; After a false scalar prefix, only the remaining conditional runs per row.
+(select {r: (avg (first (if (check false) (inc1 i) (> i 1) (pred i) i))) from: dates}) -- (table [r] (list [2.6666666666666665]))
+(list guards hits) -- (list 3 4)
+
+;; Stop at the first successful computed test, even after a false prefix.
+(select {r: (avg (first (if (check false) (pred i) (check true) (inc1 d) (> i 1) (pred i) d))) from: dates}) -- (table [r] (list [8767.0]))
+(list guards hits) -- (list 5 5)
