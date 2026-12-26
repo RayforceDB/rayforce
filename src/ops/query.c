@@ -8736,6 +8736,7 @@ typedef struct {
      * that named a source column means its global binding, as it does
      * when the helper runs as bytecode. */
     bool globals_for_source;
+    bool projection;             /* walking a complete ungrouped select output */
     /* A condition written beside effects (query_if_cond_written): a free
      * global is written as its name, read when the condition runs. */
     const struct if_cond_names* cond;
@@ -9436,11 +9437,66 @@ static _Thread_local bool g_inline_arg_syms;
  * named helper's, so a free table it reads leaves the call as written */
 static _Thread_local bool g_literal_as_named;
 
+static ray_t* query_inline_arg(ray_t* expr, ray_t* tbl, query_inline_binding_t* bindings, int nb,
+                               int depth, int* budget, bool named_body, query_inline_scope_t* scope, ray_t* parent);
+static bool select_head_is_builtin(ray_t* head, const char* name);
+static ray_t* split_atomic_head(ray_t* h, ray_t* tbl);
+static int8_t tbl_col_base_type(ray_t* tbl, int64_t sym);
+static bool hoist_fn_elementwise(ray_t* fn);
+
+/* Only a boolean vector chooses per row in a helper (#3248). A comparison
+ * with a LIST can produce a LIST of masks even when the other input is a
+ * typed vector. Require flat operands throughout, without evaluating them. */
+typedef enum { INLINE_UNKNOWN, INLINE_SCALAR, INLINE_VECTOR, INLINE_MASK } inline_shape_t;
+
+static inline_shape_t query_inline_data_shape(ray_t* v) {
+    if (!v) return INLINE_UNKNOWN;
+    if (ray_is_atom(v)) return INLINE_SCALAR;
+    if (!ray_is_vec(v)) return INLINE_UNKNOWN;
+    return v->type == RAY_BOOL ? INLINE_MASK : INLINE_VECTOR;
+}
+
+static inline_shape_t query_inline_shape(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 24) return INLINE_UNKNOWN;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
+        if (ray_env_has_lexical_local(e->i64)) return INLINE_UNKNOWN;
+        int8_t type = tbl_col_base_type(tbl, e->i64);
+        if (!ray_is_vector_type(type)) return INLINE_UNKNOWN;
+        return type == RAY_BOOL ? INLINE_MASK : INLINE_VECTOR;
+    }
+    if (e->type != RAY_LIST) return query_inline_data_shape(e);
+    if ((e->attrs & ATTR_QUOTED) || e->len < 2) return INLINE_UNKNOWN;
+    ray_t** es = ray_data(e);
+    if (value_fn_head(es[0]) || select_head_is_builtin(es[0], "quote"))
+        return e->len == 2 ? query_inline_data_shape(es[1]) : INLINE_UNKNOWN;
+    if (!split_atomic_head(es[0], tbl)) {
+        /* A unary reduction over flat data supplies a scalar, never the
+         * vector shape of its input (e.g. (> (sum v) V)). */
+        if (e->len == 2 && es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
+            !ray_env_has_lexical_local(es[0]->i64) && !query_head_col_hides(tbl, es[0]->i64) &&
+            resolve_agg_opcode(es[0]->i64) &&
+            query_inline_shape(es[1], tbl, depth + 1) != INLINE_UNKNOWN) return INLINE_SCALAR;
+        return INLINE_UNKNOWN;
+    }
+    if (!hoist_fn_elementwise(ray_env_get_head(es[0]->i64))) return INLINE_UNKNOWN;
+    bool vector = false;
+    for (int64_t i = 1; i < e->len; i++) {
+        inline_shape_t arg = query_inline_shape(es[i], tbl, depth + 1);
+        if (arg == INLINE_UNKNOWN) return INLINE_UNKNOWN;
+        if (arg != INLINE_SCALAR) vector = true;
+    }
+    if (!vector) return INLINE_SCALAR;
+    dag_binary_ctor op = e->len == 3 ? resolve_binary_dag(es[0]->i64, tbl) : NULL;
+    if (op == ray_lt || op == ray_le || op == ray_gt || op == ray_ge || op == ray_eq || op == ray_ne)
+        return INLINE_MASK;
+    return INLINE_VECTOR;
+}
+
 static inline __attribute__((always_inline))
 ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                        query_inline_binding_t* bindings, int nb,
                        int depth, int* budget, bool named_body, query_inline_scope_t* scope,
-                       const bool lead_walk, bool* helper_value) {
+                       const bool lead_walk, bool* helper_value, ray_t* parent) {
     if (!expr || depth > 24 || --*budget < 0) return NULL;
     if ((depth & 3) == 3 && walk_short()) return NULL;
     /* A literal symbol in a named helper's body is the symbol, as in
@@ -9537,7 +9593,17 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                 ray_retain(expr);
                 return expr;
             }
-            if (!value || !(ray_is_atom(value) || ray_is_vec(value))) return NULL;
+            if (!value || !(ray_is_atom(value) || ray_is_vec(value))) {
+                /* Only the root helper's own if can supply whole LIST cells
+                 * (#3248). Its call is at depth 0, its body at 1 and this
+                 * arm at 2. A reducer may also walk its argument from depth
+                 * 0, so require an output walk as well. */
+                if (!value || value->type != RAY_LIST || !parent || parent->len < 2 ||
+                    depth != 2 || !scope || !scope->projection || scope->cond || g_qfa_in_update) return NULL;
+                ray_t** args = ray_data(parent);
+                if (!select_head_is_builtin(args[0], "if") || query_inline_shape(args[1], tbl, 0) != INLINE_MASK)
+                    return NULL;
+            }
             if (cond_as == IC_NAME) { ray_retain(expr); return expr; }
             g_inline_quoted++;
             return query_quote_value(value);
@@ -9652,7 +9718,8 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                 if (!form || (form == (const void*)ray_do_fn && i == expr->len - 1))
                     from_helper = true;
             }
-        } else dst[i] = query_inline_walk(es[i], tbl, bindings, nb, depth + 1, budget, named_body, scope);
+        } else dst[i] = query_inline_arg(es[i], tbl, bindings, nb, depth + 1, budget, named_body, scope,
+                                         expr->len == 4 ? out : NULL);
         if (!dst[i]) { ray_release(out); return NULL; }
         out->len++;
     }
@@ -9959,13 +10026,18 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
 static ray_t* query_inline_walk(ray_t* expr, ray_t* tbl,
                                query_inline_binding_t* bindings, int nb,
                                int depth, int* budget, bool named_body, query_inline_scope_t* scope) {
-    return query_walk_impl(expr, tbl, bindings, nb, depth, budget, named_body, scope, false, NULL);
+    return query_inline_arg(expr, tbl, bindings, nb, depth, budget, named_body, scope, NULL);
 }
 
 static ray_t* query_lead_arg(ray_t* expr, ray_t* tbl, query_inline_binding_t* bindings, int nb,
                              int depth, int* budget, bool named_body, query_inline_scope_t* scope,
                              bool* helper_value) {
-    return query_walk_impl(expr, tbl, bindings, nb, depth, budget, named_body, scope, true, helper_value);
+    return query_walk_impl(expr, tbl, bindings, nb, depth, budget, named_body, scope, true, helper_value, NULL);
+}
+
+static ray_t* query_inline_arg(ray_t* expr, ray_t* tbl, query_inline_binding_t* bindings, int nb,
+                               int depth, int* budget, bool named_body, query_inline_scope_t* scope, ray_t* parent) {
+    return query_walk_impl(expr, tbl, bindings, nb, depth, budget, named_body, scope, false, NULL, parent);
 }
 
 static ray_t* query_lead_walk(ray_t* expr, ray_t* tbl,
@@ -10070,16 +10142,20 @@ static bool query_expr_effect_free_over(ray_t* expr, ray_t* tbl) {
     return r;
 }
 
-static ray_t* query_inline_helpers(ray_t* expr, ray_t* tbl) {
+static ray_t* query_inline_helpers_in(ray_t* expr, ray_t* tbl, query_inline_scope_t* scope) {
     if (!query_expr_has_helper(expr) || !query_expr_effect_free_over(expr, tbl)) {
         ray_retain(expr);
         return expr;
     }
     int budget = 1024;
     form_reads_begin();
-    ray_t* expanded = query_inline_walk(expr, tbl, NULL, 0, 0, &budget, false, NULL);
+    ray_t* expanded = query_inline_walk(expr, tbl, NULL, 0, 0, &budget, false, scope);
     if (!expanded) { ray_retain(expr); expanded = expr; }
     return expanded;
+}
+
+static ray_t* query_inline_helpers(ray_t* expr, ray_t* tbl) {
+    return query_inline_helpers_in(expr, tbl, NULL);
 }
 
 /* The per-row evaluation in progress, if any: the row, the table it indexes
@@ -61087,7 +61163,8 @@ static bool fallback_reads_row_vec(ray_t* e, ray_t* tbl, int depth) {
  * otherwise.  Owned. */
 static ray_t* fallback_row_vec_text(ray_t* v, ray_t* tbl) {
     if (!query_expr_has_helper(v)) { ray_retain(v); return v; }
-    ray_t* x = query_inline_helpers(v, tbl);
+    query_inline_scope_t scope = { .projection = true };
+    ray_t* x = query_inline_helpers_in(v, tbl, &scope);
     if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); ray_retain(v); return v; }
     if (x != v && query_expr_has_helper(x)) { ray_release(x); ray_retain(v); return v; }
     return x;
@@ -76988,7 +77065,7 @@ by_dict_done:
                     ray_t* expanded_src = NULL;   /* a helper's body in place, before its aggregates fold */
                     ray_t* taken_err = NULL;      /* the error of that body's arm taken (select_taken_arm_err) */
                     bool prior_whole = false;      /* query_prior_under_if of that body (#2236) */
-                    query_inline_scope_t scope = { .table = tbl };
+                    query_inline_scope_t scope = { .table = tbl, .projection = true };
                     /* A helper called from this output reads source columns,
                      * not the aliases bound into the evaluation table. */
                     ray_t* prev_source = g_query_source_table;

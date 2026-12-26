@@ -432,6 +432,17 @@ table or a dict counts it. A name holding a list (a `LIST`, such as
 `(list 10 20 30)`) is one whole value too, at any length, on every route:
 - `r: L` gives every row, or every group, the whole list, in `select` and in
   `update` alike, as an atom fills every row;
+- in an ungrouped `select`, with or without `where:`, a pure helper
+  used as the entire output, such as `r: (h x)` with
+  `(set h (fn [v] (if (> (sum v) V) L 0)))`, gives each row that takes
+  the `L` arm the whole list, just as the inline `if` does. Here `V` is a
+  source-length typed vector. The condition must be a direct comparison
+  producing a boolean vector, and the list name must be the entire arm.
+  This does not extend to conditions wrapped in `not`, `and` or `or`, or to
+  arms such as `(+ 0 L)`. Direct calls on a vector, `(first (h x))`,
+  grouped `select` and ungrouped `update` still raise `type` in this example.
+  To reduce the list cells, project them first. Grouped `update` can also
+  raise `length` when a helper compares a group column with the full `V`;
 - an aggregate sees the whole list, so `(count L)` is the list's length in
   every group;
 - `where: L` is the `type` error any value that is no mask gives, and
