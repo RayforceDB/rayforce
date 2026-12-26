@@ -7829,6 +7829,7 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
     uint8_t cf_n = 0;     /* the general call's argument count (op_callf_n) */
     int32_t cf_at = 0;    /* and the offset of the call opcode it serves */
     int32_t c1_at = 0;    /* the offset of the OP_CALL1 or OP_CALL1R running */
+    uint32_t self_calls = 1;
 
 #define DISPATCH() goto *dispatch[code[ip++]]
 #define PUSH(v)    do { if (vm.sp >= VM_STACK_SIZE) goto vm_error_limit; vm.rows[vm.sp] = 0; vm.ps[vm.sp++] = (v); } while(0)
@@ -8651,6 +8652,14 @@ unary_done:
 }
 
 op_calls: {
+    /* Pure self-recursion can bypass every other checkpoint. Check the
+     * first call and every 64th thereafter, counting calls so even a
+     * shallow tree checks regularly. Args are still on the caller's stack. */
+    if (RAY_UNLIKELY(--self_calls == 0)) {
+        self_calls = 64;
+        if (EVAL_INTERRUPTED()) goto vm_error_cancel;
+    }
+
     /* Self-recursive call — lean path matching rayforce 1.
      * No fn object on stack. Args are already at sp-argc..sp.
      * Push return frame, set fp so args become locals, extend for extra locals. */
