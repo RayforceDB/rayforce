@@ -50942,6 +50942,7 @@ typedef struct {
      * as does a do beside an arm of another type, which the form without
      * the effect types by both arms.  in_count: the counts entered. */
     bool           late_heads;  /* where: or an earlier output may rebind a head */
+    bool           written_count; /* direct count of a different-length vector */
     bool           upd;
     int            in_count;
     /* the output as written (fv_expr), and whether it has no effect: 0 not
@@ -51602,6 +51603,8 @@ static ray_t* fv_agg_direct(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
     fc->agg_vf = NULL;
     ray_release(vf);
     if (r == e) { ray_release(r); return NULL; }
+    if (op == OP_COUNT && e == fc->src && e->len == 2 && ray_is_vec(((ray_t**)ray_data(e))[1]))   /* not-a-table */
+        fc->written_count = true;
     return r;
 }
 
@@ -51879,12 +51882,14 @@ static ray_t* fv_subst_form(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
 }
 
 /* `tbl` with the private columns of `fc` added (ray_table_add_col copies
- * the header; the vectors are retained, not copied).  A parted table is
- * first flattened to the columns the query `dict` reads (none, when it
- * reads none: the private columns alone).  A new reference. */
+ * the header; the vectors are retained, not copied).  With private columns, flatten a parted
+ * source to the referenced columns first. Otherwise retain it for pruning
+ * and implicit row counts, except for a lone written vector count in a
+ * select without clauses: that result needs no source rows. A new reference. */
 static ray_t* fv_add_cols(ray_t* tbl, const fv_cols_t* fc, ray_t* dict) {
     ray_t* t;
-    if (!fv_cols_n(fc) || !table_has_parted_columns(tbl)) { ray_retain(tbl); t = tbl; }
+    /* Even an unreferenced source supplies the height to siblings such as sum 1. */
+    if ((!fv_cols_n(fc) && (!fc->written_count || fc->upd || ray_dict_len(dict) != 2)) || !table_has_parted_columns(tbl)) { ray_retain(tbl); t = tbl; }
     else {
         t = parted_flatten_read_cols(dict, tbl, true, NULL);
         if (t == tbl) {                     /* it reads no column of the table */
