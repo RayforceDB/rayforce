@@ -434,7 +434,9 @@ static bool fpk_one_vec_pruned(const fpk_par_ctx_t* c, int64_t v) {
     int64_t vrows = c->nrows - v * RAY_ENC_VEC;
     if (vrows > RAY_ENC_VEC) vrows = RAY_ENC_VEC;
     if (c->zdir->sym) {
-        const ray_enc_desc_t* d = &ray_enccol_descs(c->zdir->e, v / RAY_ENC_VECS_PER_CHUNK)[v % RAY_ENC_VECS_PER_CHUNK];
+        const ray_enc_desc_t* d = ray_enccol_descs(c->zdir->e, v / RAY_ENC_VECS_PER_CHUNK);
+        if (!d) return false;                       /* the vector read reports it */
+        d += v % RAY_ENC_VECS_PER_CHUNK;
         if (d->n_nulls == vrows && c->zdir->excl_nulls) return true;     /* no row passes */
         if (!(d->flags & RAY_ENC_SYM_PFX))
             return fpk_stat_prunes(c, d->n_nulls == vrows ? FPK_ALL_NULL : FPK_NO_STATS, true, 0, 0);
@@ -446,6 +448,7 @@ static bool fpk_one_vec_pruned(const fpk_par_ctx_t* c, int64_t v) {
     uint8_t cls = FPK_STATS;
     if (!ray_col_src_vec_stat(c->zdir->src, v, &mn, &mx, &nn)) {
         const ray_enc_desc_t* d = ray_enccol_descs(c->zdir->e, v / RAY_ENC_VECS_PER_CHUNK);
+        if (!d) return false;                       /* the vector read reports it */
         cls = d[v % RAY_ENC_VECS_PER_CHUNK].n_nulls == vrows ? FPK_ALL_NULL : FPK_NO_STATS;
     }
     return fpk_stat_prunes(c, cls, nn > 0, mn, mx);

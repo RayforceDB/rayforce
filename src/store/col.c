@@ -1876,31 +1876,16 @@ static ray_err_t col_validate_str_region(ray_t* hdr, const void* ptr,
 }
 
 #if defined(RAY_OS_LINUX)
-/* What the open of a generation-2 file reads past its header (`h`, the
- * first RAY_ENC_DIR_OFF bytes) in a file of `size` bytes: the chunk
- * directory at RAY_ENC_DIR_OFF, `*dir` bytes (none from a length that
- * names none, no further than the file), and the side table's head at
- * `*side` (0: none, or one past the end). */
-static void col_warm_ranges(const uint8_t* h, uint64_t size, uint64_t* dir, uint64_t* side) {
-    int64_t len;
-    memcpy(&len, h + offsetof(ray_t, len), sizeof len);
-    ray_enc_hdr_t eh;
-    memcpy(&eh, h + RAY_ENC_HDR_OFF, sizeof eh);
-    *dir = len > 0 ? (uint64_t)ray_enc_nchunks(len) * sizeof(ray_enc_dirent_t) : 0;
-    if (*dir > size - RAY_ENC_DIR_OFF) *dir = size - RAY_ENC_DIR_OFF;
-    *side = eh.side_off < size ? eh.side_off : 0;
-}
-
 enum { COL_WARM_SIDE = 8 + 24 * 3 };   /* the side table's head an open reads */
 #endif
 
 /* Whether the open of the file mapped at `p` would wait on the device for
  * its header page, asked of the mapping (mincore), nothing read.  The
- * header alone: a generation-2 file's directory and side table, read at
- * the same opens, leave the page cache with it, and a question about
- * each costs a cached open of a narrow table more than it saves; where the
- * header page stays cached and the directory's tail does not, that
- * column's open waits on one read. */
+ * header alone: a generation-2 file's side table, read at the same open,
+ * leaves the page cache with it, and a question about it costs a cached
+ * open of a narrow table more than it saves; where the header page stays
+ * cached and the side table does not, that column's open waits on one
+ * read. */
 static bool col_map_cold(const uint8_t* p) {
     return !ray_vm_resident(p, 1);
 }
@@ -2629,13 +2614,13 @@ bool ray_col_file_cold(const char* path) {
 
 /* What an open of the column file at `path` reads (col_mmap_impl) brought
  * into the page cache: the header page by an explicit read, and for
- * generation 2 the chunk directory and the side table (ray_enccol_open)
- * requested from it.  The descriptor reads no further than asked (a page
- * fault of the mapping would read the device's readahead window around
- * it), and the requests do not wait.  Called for many files at once, one
- * pool task each, it keeps their reads in flight together where the opens,
- * one after another, would wait on each in turn.  Best effort: what is
- * wrong with a file is the open's to report. */
+ * generation 2 the side table (ray_enccol_open) requested from it.  The
+ * descriptor reads no further than asked (a page fault of the mapping
+ * would read the device's readahead window around it), and the request
+ * does not wait.  Called for many files at once, one pool task each, it
+ * keeps their reads in flight together where the opens, one after
+ * another, would wait on each in turn.  Best effort: what is wrong with a
+ * file is the open's to report. */
 void ray_col_warm(const char* path) {
 #if defined(RAY_OS_LINUX)
     int fd = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
@@ -2645,10 +2630,11 @@ void ray_col_warm(const char* path) {
     struct stat st;
     if (pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && fstat(fd, &st) == 0 &&
         ray_col_gen_of(h) == 2) {
-        uint64_t dir, side;
-        col_warm_ranges(h, (uint64_t)st.st_size, &dir, &side);
-        if (dir) (void)posix_fadvise(fd, RAY_ENC_DIR_OFF, (off_t)dir, POSIX_FADV_WILLNEED);
-        if (side) (void)posix_fadvise(fd, (off_t)side, COL_WARM_SIDE, POSIX_FADV_WILLNEED);
+        uint64_t size = (uint64_t)st.st_size;
+        ray_enc_hdr_t eh;
+        memcpy(&eh, h + RAY_ENC_HDR_OFF, sizeof eh);
+        if (eh.side_off && eh.side_off < size)
+            (void)posix_fadvise(fd, (off_t)eh.side_off, COL_WARM_SIDE, POSIX_FADV_WILLNEED);
     }
     close(fd);
 #else

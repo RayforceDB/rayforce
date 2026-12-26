@@ -100,7 +100,9 @@ static test_result_t test_open_returns_enccol(void) {
     TEST_ASSERT_EQ_I(e->kind, RAY_ENCCOL_SINGLE);
     TEST_ASSERT_EQ_I(e->type, RAY_I32);
     TEST_ASSERT_EQ_I(e->n_chunks, 2);
-    TEST_ASSERT_EQ_I(e->null_count, 0);
+    TEST_ASSERT_EQ_I(atomic_load(&e->null_count), -1);   /* not summed at open */
+    TEST_ASSERT_EQ_I(ray_enccol_null_count(e), 0);
+    TEST_ASSERT_EQ_I(atomic_load(&e->null_count), 0);
     ray_t* copy = ray_alloc_copy(c);                 /* header copy shares the payload */
     TEST_ASSERT_TRUE(copy && !RAY_IS_ERR(copy));
     TEST_ASSERT_EQ_PTR(ray_enccol_of(copy), e);
@@ -407,6 +409,79 @@ static test_result_t test_truncated_fails_whole(void) {
     }
     ray_mem_stats(&m1);
     TEST_ASSERT_EQ_U(m1.sys_mapped, m0.sys_mapped);
+    PASS();
+}
+
+/* The extents the headers give are held to the file's size at the open,
+ * which reads nothing more for it: a length past the directory the file
+ * holds, side data or an index region past its end, a side entry past the
+ * side data each fail `corrupt`, naming the file.  The open does not walk
+ * the chunk directory: an entry placing its chunk past the end, or off
+ * 8-byte alignment, opens, and fails `corrupt` where the chunk is read
+ * (whole, by range, by point). */
+static ray_t* ex_save(const char* p, const int64_t* d) {
+    ray_t* v = ray_vec_from_raw(RAY_I64, d, RAY_ENC_VEC);
+    ray_err_t rc = ray_col_save_gen(v, p, 2);
+    ray_release(v);
+    return rc == RAY_OK ? NULL : ray_error("fail", "save");
+}
+static bool ex_corrupt(ray_t* r, const char* pm) {
+    if (!r || !RAY_IS_ERR(r)) return false;
+    const char* msg = ray_error_msg();
+    bool ok = strcmp(ray_err_code(r), "corrupt") == 0 && msg && strstr(msg, pm);
+    ray_error_free(r);
+    return ok;
+}
+static test_result_t test_extents_corrupt(void) {
+    const char* p = ray_test_tmp(ENCCOL_TMP "/ex");
+    char pe[RAY_ERR_PATH_MAX + 1];
+    const char* pm = ray_err_path(p, pe);
+    int64_t d[RAY_ENC_VEC];
+    for (int i = 0; i < RAY_ENC_VEC; i++) d[i] = g_tr_dv[(uint32_t)((uint32_t)i * 2654435761u) >> 30];
+    TEST_ASSERT_NULL(ex_save(p, d));
+    ray_t* c = ray_col_mmap(p);
+    TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c));
+    ray_enccol_t* e = ray_enccol_of(c);
+    const uint64_t size = e->size, side_off = e->hdr.side_off, side_len = e->hdr.side_len;
+    ray_enc_dirent_t de0;
+    memcpy(&de0, e->base + RAY_ENC_DIR_OFF, sizeof de0);
+    ray_release(c);
+    TEST_ASSERT_TRUE(side_off != 0);
+    const int64_t big_len = (int64_t)1 << 40;
+    const uint64_t past = size + 8, over = side_len + 8;
+    const struct { long off; const void* b; } at_open[] = {
+        { (long)offsetof(ray_t, len), &big_len },                                  /* length */
+        { RAY_ENC_HDR_OFF + (long)offsetof(ray_enc_hdr_t, side_off), &past },      /* side data */
+        { RAY_ENC_HDR_OFF + (long)offsetof(ray_enc_hdr_t, side_len), &size },      /* its length */
+        { (long)side_off + 8 + 16, &over },                                       /* side entry 0's length */
+        { RAY_ENC_HDR_OFF + (long)offsetof(ray_enc_hdr_t, index_off), &size },     /* index region */
+    };
+    for (size_t k = 0; k < sizeof at_open / sizeof at_open[0]; k++) {
+        TEST_ASSERT_NULL(ex_save(p, d));
+        patch(p, at_open[k].off, at_open[k].b, 8);
+        TEST_ASSERT_FMT(ex_corrupt(ray_col_mmap(p), pm), "case %zu: not corrupt at open", k);
+    }
+    const uint64_t at_read[] = { size + 4096, de0.offset + 4 };     /* past the end, misaligned */
+    for (size_t k = 0; k < sizeof at_read / sizeof at_read[0]; k++) {
+        TEST_ASSERT_NULL(ex_save(p, d));
+        patch(p, RAY_ENC_DIR_OFF + (long)offsetof(ray_enc_dirent_t, offset), &at_read[k], 8);
+        c = ray_col_mmap(p);
+        TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c));
+        e = ray_enccol_of(c);
+        TEST_ASSERT_NULL(ray_enccol_descs(e, 0));
+        ray_col_src_t src;
+        TEST_ASSERT_NULL(ray_col_src_bind(c, &src));
+        ray_col_scratch_t sc; ray_col_scratch_init(&sc);
+        ray_col_range_t r;
+        TEST_ASSERT_FMT(ex_corrupt(ray_col_range(&src, 5, 10, &sc, &r), pm), "case %zu: range", k);
+        ray_col_scratch_free(&sc);
+        int64_t x = 0;
+        ray_t* err = NULL;
+        TEST_ASSERT_EQ_I(ray_enccol_point_i64(e, 7, &x, &err), -1);
+        TEST_ASSERT_FMT(ex_corrupt(err, pm), "case %zu: point", k);
+        TEST_ASSERT_FMT(ex_corrupt(ray_enccol_materialize(c), pm), "case %zu: materialize", k);
+        ray_release(c);
+    }
     PASS();
 }
 
@@ -3249,7 +3324,6 @@ const test_entry_t enccol_entries[] = {
     { "enccol/append_index_gen2",   test_append_index_refuses_gen2, enccol_setup, enccol_teardown },
     { "enccol/load_gen2_plain",      test_load_gen2_plain,       enccol_setup, enccol_teardown },
     { "enccol/no_mapping_leak",     test_no_mapping_leak,     enccol_setup, enccol_teardown },
-    { "enccol/truncated_fails_whole", test_truncated_fails_whole, enccol_setup, enccol_teardown },
     { "enccol/value_dict_side",     test_value_dict_side,     enccol_setup, enccol_teardown },
     { "enccol/sym_domain_rules",    test_sym_domain_rules,    enccol_setup, enccol_teardown },
     { "enccol/consumers_refuse",    test_consumers_refuse,    enccol_setup, enccol_teardown },
@@ -3296,6 +3370,8 @@ const test_entry_t enccol_entries[] = {
     { "enccol/col_warm_any_file",     test_col_warm_any_file,     enccol_setup, enccol_teardown },
     { "enccol/col_warm_reads_header", test_col_warm_reads_header, enccol_setup, enccol_teardown },
     { "enccol/col_warm_last_column",  test_col_warm_last_column,  enccol_setup, enccol_teardown },
+    { "enccol/truncated_fails_whole", test_truncated_fails_whole, enccol_setup, enccol_teardown },
+    { "enccol/extents_corrupt",       test_extents_corrupt,       enccol_setup, enccol_teardown },
     { "enccol/table_core",            test_table_core_enccol,     enccol_setup, enccol_teardown },
     { "enccol/table_col_nrows_shapes", test_table_col_nrows_shapes, enccol_setup, enccol_teardown },
     { "enccol/parted_mixed_load",             test_parted_mixed_load,             enccol_setup, enccol_teardown },
