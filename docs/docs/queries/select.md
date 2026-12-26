@@ -2971,10 +2971,12 @@ symbol stands for every row, whichever arm gave it, as a written atom does: `(+
 1 (sum (if true 7 (eval 8))))` is `1` plus `7` times the rows. With `by: w`
 over groups of 2, 1 and 1 rows `(+ 1 (count (eval 'zz)))` is `[3 2 2]`, `(+ 1
 (sum (eval 7)))` is `[15 8 8]` and `(if (> (count 'zz) 1) 1 0)` is `[1 0 0]`;
-without `by:` over 4 rows `(+ 1 (count (eval 'zz)))` is `5`. A float is summed
-as the builtin sums a column of it, so the rounding is the same. The generic
-null there raises `type`, as the direct call does. An atom a call of `rand` or
-`guid` gives in the argument follows the same rule, each group drawing its own:
+without `by:` over 4 rows `(+ 1 (count (eval 'zz)))` is `5`. For a repeated
+non-null F64 atom, `sum` and `prod` preserve the rounding of the same builtin
+over a column of that value. They use bounded scratch even for large groups.
+The generic null there raises `type`, as the direct call does. An atom a call
+of `rand` or `guid` gives in the argument follows the same rule, each group
+drawing its own:
 `(+ 1 (count (at (rand 1 10) 0)))` is `[3 2 2]`, and `5` without `by:`.
 
 In `select` under `by:` an `eval` in such an output that reads no row, inside an

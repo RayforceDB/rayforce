@@ -1,0 +1,29 @@
+;; The repeated value should cost less than one materialized column.
+;; Subtract group construction using the same query with an integer atom.
+(set T (table [i w] (list (til 500000) (take 0 500000))))
+(set bytes (fn [m] (at m 'allocated-bytes)))
+(set material (bytes (.mem.ts (prod (take 1.000001 500000)))))
+(> material 4000000) -- true
+(< (bytes (.mem.ts (select {r: (+ 0 (prod (eval 1.000001))) from: T}))) 1000000) -- true
+(< (bytes (.mem.ts (select {r: (+ 0 (sum (eval 0.1))) from: T}))) 1000000) -- true
+(set control (bytes (.mem.ts (select {r: (+ 0 (prod (eval 1))) from: T by: w}))))
+(< (- (bytes (.mem.ts (select {r: (+ 0 (prod (eval 1.000001))) from: T by: w}))) control) 1000000) -- true
+
+;; A short range must run whole. Compare bytes, including low mantissa bits.
+(set T (table [i] (list (til 16384))))
+(ser (at (select {r: (+ 0 (prod (eval 1.000001))) from: T}) 'r)) -- (ser (enlist (+ 0 (prod (take 1.000001 16384)))))
+(ser (at (select {r: (+ 0 (sum (eval 0.1))) from: T}) 'r)) -- (ser (enlist (+ 0 (sum (take 0.1 16384)))))
+
+;; Refill shared scratch for a different group value and a short last group.
+(set T (table [i w v] (list (til 65543) (concat (take 0 65537) (take 1 6)) (concat (take -0.999999 65537) (take 1.000001 6)))))
+(set R (select {r: (+ 0 (prod (eval (quote (first v))))) from: T by: w where: (< i 65540)}))
+(ser (at R 'r)) -- (ser (as 'F64 (list (prod (take -0.999999 65537)) (prod (take 1.000001 3)))))
+
+;; The repeat path leaves empty, singleton and null handling to the evaluator.
+(set T (table [w] (list [1 1 2])))
+(type (at (select {r: (+ 0 (prod (eval 0.1))) from: T by: w where: (< w 0)}) 'r)) -- 'F64
+(at (select {r: (+ 0 (prod (eval 0.1))) from: T where: (> w 1)}) 'r) -- [0.1]
+(at (select {r: (+ 0 (prod (eval 0Nf))) from: T by: w}) 'r) -- [0Nf 0Nf]
+(at (select {r: (+ 0 (prod (eval 0Nf))) from: T}) 'r) -- [1.0]
+(try (select {r: (+ 0 (sum (eval null))) from: T}) (fn [e] (at e 'code))) -- 'type
+(try (select {r: (+ 0 (prod (eval null))) from: T by: w}) (fn [e] (at e 'code))) -- 'type
