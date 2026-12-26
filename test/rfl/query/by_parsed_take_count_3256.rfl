@@ -675,3 +675,10 @@ n -- 3
 (< (at (.mem.ts (runStored)) 'allocated-bytes) 2000000) -- true
 (< (at (.mem.ts (runSource)) 'allocated-bytes) 2000000) -- true
 n -- 2
+
+;; A kept computed vector counts each group's rows, not the first group's.
+(set t (table [v w] (list [1 2 3 4 5 6] [1 2 2 3 3 3])))
+(set aligned (parse "(+ v 0)"))
+(set codes (list aligned aligned))
+(at (select {r: (count (eval (at codes 0))) from: t by: w}) 'r) -- [1 2 3]
+(at (select {r: (count (eval (at codes 0))) from: t by: w where: (> v 1)}) 'r) -- [2 3]

@@ -24739,6 +24739,7 @@ static bool group_has_eval(ray_t* e) {
     return false;
 }
 
+static bool eval_kept_group_count(ray_t* expr);
 static ray_t* nonagg_eval_per_group_impl(ray_t* expr, ray_t* tbl,
                                          idx_feeder_fn feeder, void* fstate,
                                          int64_t n_groups) {
@@ -24844,6 +24845,12 @@ static ray_t* nonagg_eval_per_group_impl(ray_t* expr, ray_t* tbl,
                 scratch_free(refs_hdr);
                 return err;
             }
+        }
+        /* A bare count of a kept, aligned eval counts the index list.
+         * The first group still evaluates normally and selects the type. */
+        if (direct_typed && typed_t == -RAY_I64 && !arm_fx && eval_kept_group_count(expr)) {
+            ((int64_t*)ray_data(result))[gi] = ray_len(idx_list);
+            continue;
         }
         ray_t* prev_group_idx = g_active_query_group_idx;
         ray_t* prev_group_tbl = g_active_query_group_tbl;
@@ -25434,6 +25441,8 @@ typedef struct eval_once_slot_s {
  * table or epoch. */
 struct eval_once_s {
     eval_once_slot_t* slots;
+    ray_t* bare_count;      /* rewritten root, borrowed during the group walk */
+    eval_once_slot_t* bare_slot;
     ray_t* f64_rows;       /* bounded scratch for eval_agg_repeat_f64 */
     uint64_t epoch, gen;
     ray_t* seen;
@@ -46253,6 +46262,24 @@ static inline uint64_t eval_once_epoch(void) {
     return atomic_load_explicit(&g_global_epoch, memory_order_relaxed) +
            atomic_load_explicit(&g_inplace_epoch, memory_order_relaxed);
 }
+/* Only skip the two wrappers for the exact root they rewrote, when
+ * eval_once_fn would return a held vector and eval_agg_form_fn would
+ * slice it. Recheck both bindings, including after the producer wrote. */
+static bool eval_kept_group_count(ray_t* expr) {
+    eval_once_t* o = g_eval_once;
+    if (!o || expr != o->bare_count || o->off) return false;
+    eval_once_slot_t* s = o->bare_slot;
+    if (!s->v || !(s->v->type == RAY_LIST || ray_is_vec(s->v)) ||
+        s->gen != o->gen || s->lets != g_let_epoch || s->epoch != o->epoch ||
+        s->epoch != eval_once_epoch()) return false;
+    ray_t** agg = ray_data(expr);
+    ray_t** once = ray_data(agg[4]);
+    ray_t** call = ray_data(once[2]);
+    if (!eval_agg_head_holds(agg[1], agg[2]) || !eval_agg_head_holds(call[1], call[2])) return false;
+    g_eval_agg_ran = g_eval_reads_rows = true;
+    ray_eval_set_rows(0);
+    return true;
+}
 /* eval, noting that it ran for the aggregate whose argument is being
  * evaluated, and, under by:, whether the text it is given may read the
  * rows.  Actual writes advance the epoch; an untaken write does not.  A vector, a table or any other value
@@ -46564,6 +46591,7 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c, bool count_rows) {
         c->once->slots = s;
         s->literal = literal;
         s->bare = count_rows && e == c->bare && es[1] && es[1]->type == RAY_LIST && !literal;
+        if (s->bare) c->once->bare_slot = s;
         ray_t* w = eval_agg_call(ray_fn_core_vary("eval", RAY_FN_SPECIAL_FORM, eval_once_fn), s, out);
         ray_release(out);
         return w;
@@ -46581,7 +46609,9 @@ static ray_t* eval_agg_text_at(ray_t* e, eval_agg_ctx_t* c, bool count_rows) {
 static ray_t* eval_agg_text(ray_t* e, ray_t* tbl, eval_once_t* once) {
     eval_agg_ctx_t c = { .tbl = tbl, .once = once };
     if (once && eval_agg_kind(e, tbl) == 3) c.bare = ((ray_t**)ray_data(e))[1];   /* not-a-table */
-    return eval_agg_text_at(e, &c, false);
+    ray_t* out = eval_agg_text_at(e, &c, false);
+    if (once && once->bare_slot) once->bare_count = out;
+    return out;
 }
 
 /* `e`, owned, as the output is over no rows: 0 in place of each call of
