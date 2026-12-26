@@ -12976,9 +12976,11 @@ static test_result_t test_ipc_send_cb_close_inside_limits(void) {
         /* 48 MB in each callback, 12 MB kept by the request, 40 MB allowed */
         { "within the memory", CB_KEEP("CBV", "6000000") " (set CBV 0)", CB_KEEP("OV", "1500000"),
           "(+ n 21)", "R:43", 0, 40 << 20, 0 },
-        /* 20 MB kept, then 16 MB made in two copies: 52 MB at the peak, by
-         * the count the request had before the close, and 32 MB without it */
-        { "past the memory", CB_KEEP("CBV", "6000000") " (set CBV 0)", CB_KEEP("OV", "2500000"),
+        /* Each til and concat uses a 16 MiB buddy block, avoiding oversized
+         * cached mappings. OV peaks at 32 MiB before close and keeps one
+         * block. Building OW then peaks at 48 MiB, over 42 MiB. Losing the
+         * charge for OV across close would let OW fit at just 32 MiB. */
+        { "past the memory", CB_KEEP("CBV", "6000000") " (set CBV 0)", CB_KEEP("OV", "2000000"),
           CB_KEEP("OW", "2000000") " 43", "R:err:limit", 0, 42 << 20, 0 },
         { "cancelled", "(.time.sleep 200)", "0", "(.time.sleep 3000) 43", "R:err:cancel", 0, 0, 100 },
     };
@@ -13027,6 +13029,8 @@ static test_result_t test_ipc_send_cb_close_inside_limits(void) {
         TEST_ASSERT_FMT(n == 22, "%s: both callbacks completed (counter %lld; .ipc.close %s; "
                         "the request answered %.60s)", k[i].name, (long long)n,
                         closed ? "ran" : "did not run", got ? fr : "nothing");
+        if (k[i].mem)
+            TEST_ASSERT_FMT(closed, "%s: .ipc.close did not run", k[i].name);
         TEST_ASSERT_FMT(got && strcmp(fr, k[i].want) == 0, "%s: the request answered %.60s, not %s",
                         k[i].name, got ? fr : "nothing", k[i].want);
         TEST_ASSERT_FMT(took < 2500, "%s: it took %lld ms", k[i].name, (long long)took);
