@@ -24564,8 +24564,7 @@ typedef struct eval_once_slot_s {
  * table or epoch. */
 struct eval_once_s {
     eval_once_slot_t* slots;
-    ray_t* f64_rows;       /* eval_agg_repeat_f64's column, of f64_cap rows */
-    int64_t f64_cap;
+    ray_t* f64_rows;       /* bounded scratch for eval_agg_repeat_f64 */
     uint64_t epoch, gen;
     ray_t* seen;
     ray_t* seen_tbl;
@@ -44248,29 +44247,12 @@ static int64_t eval_agg_rows(bool by) {
     return t && t->type == RAY_TABLE ? ray_table_nrows(t) : -1;
 }
 
-/* sum or prod of `n` > 1 copies of the F64 `x`: the reduction the builtin
- * runs over such a column (exec_reduction, which ray_sum_fn's graph reaches
- * for a plain F64 vector), so the rounding is the builtin's, without the
- * graph each call would build.  Under by: the groups of one output write
- * into one column, kept in `g_eval_once` and grown to the largest group. */
+/* Under by: keep the scratch for this output, refilling it for each group. */
 static ray_t* eval_agg_repeat_f64(bool prod, double x, int64_t n) {
-    eval_once_t* o = g_eval_once;
-    ray_t* col = o ? o->f64_rows : NULL;
-    if (!col || ray_atomic_load(&col->rc) != 1 || o->f64_cap < n) {
-        col = ray_vec_new(RAY_F64, n);
-        if (!col || RAY_IS_ERR(col)) return col ? col : ray_error("oom", NULL);
-        if (o) {
-            if (o->f64_rows) ray_release(o->f64_rows);
-            o->f64_rows = col;
-            o->f64_cap = n;
-        }
-    }
-    double* d = (double*)ray_data(col);
-    for (int64_t i = 0; i < n; i++) d[i] = x;
-    col->len = n;
-    ray_op_t op = { .opcode = prod ? OP_PROD : OP_SUM, .out_type = RAY_F64 };
-    ray_t* r = exec_reduction(NULL, &op, col);
-    if (!o) ray_release(col);
+    ray_t* local = NULL;
+    ray_t** scratch = g_eval_once ? &g_eval_once->f64_rows : &local;
+    ray_t* r = ray_reduce_repeat_f64(prod ? OP_PROD : OP_SUM, x, n, scratch);
+    if (local) ray_release(local);
     return r ? r : ray_error("oom", NULL);
 }
 

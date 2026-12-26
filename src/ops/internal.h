@@ -2030,6 +2030,9 @@ ray_t* ray_join_mask(ray_t* left_table, ray_t* right_table,
 /* ── group.c ── */
 /* Builtin prod over one evaluator group's operand (#3194). */
 ray_t* ray_group_prod(ray_t* input);
+/* SUM or PROD of n > 1 copies of a non-null F64. Caller owns *scratch
+ * (initially NULL), including on error, and may reuse it across groups. */
+ray_t* ray_reduce_repeat_f64(uint16_t opcode, double x, int64_t n, ray_t** scratch);
 ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input);
 /* Reduction `opcode` (out_type: the op's, 0 for the input's) over a bound
  * encoded source without a selection: the result exec_reduction gives over

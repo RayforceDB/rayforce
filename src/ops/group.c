@@ -5387,6 +5387,50 @@ ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     return exec_reduction_impl(g, op, input, false);
 }
 
+/* Match exec_reduction_impl's call boundaries. Below the threshold even
+ * PROD's association can depend on passing the entire range in one call.
+ * Otherwise each chunk carries one accumulator across RED_BLOCK calls.
+ * Scratch always starts at zero. Only the lane key is a logical row, and
+ * there is no mapped input to prefetch. */
+ray_t* ray_reduce_repeat_f64(uint16_t opcode, double x, int64_t n, ray_t** scratch) {
+    int64_t block = n < RAY_PARALLEL_THRESHOLD ? n : RED_BLOCK;
+    if (ray_cancel_poll()) return ray_error("cancel", NULL);
+    ray_t* col = *scratch;
+    if (!col || ray_atomic_load(&col->rc) != 1 || col->len < block) {
+        col = ray_vec_new(RAY_F64, block);
+        if (!col || RAY_IS_ERR(col)) return col ? col : ray_error("oom", NULL);
+        col->len = block;
+        if (*scratch) ray_release(*scratch);
+        *scratch = col;
+    }
+    double* d = (double*)ray_data(col);
+    for (int64_t i = 0; i < block; i++) d[i] = x;
+
+    int64_t rows = red_chunk_rows(n);
+    reduce_acc_t acc, part;
+    for (int64_t lo = 0; lo < n; ) {
+        if (ray_cancel_poll()) return ray_error("cancel", NULL);
+        int64_t len = n - lo < rows ? n - lo : rows;
+        /* All complete chunks have the same lane alignment and values.
+         * Replay the first partial in order, then reduce any short tail. */
+        if (!lo || len < rows) {
+            reduce_acc_init(&part);
+            for (int64_t off = 0; off < len; off += block) {
+                if (off && ray_cancel_poll()) return ray_error("cancel", NULL);
+                int64_t count = len - off < block ? len - off : block;
+                reduce_range_raw(RAY_F64, 0, d, NULL, NULL, 0, count, lo + off,
+                                 &part, false, NULL, opcode);
+            }
+            reduce_lanes_fold(&part, RAY_F64, opcode);
+        }
+        if (!lo) acc = part;
+        else reduce_merge(&acc, &part, RAY_F64, NULL, opcode);
+        lo += len;
+    }
+    if (ray_cancel_poll()) return ray_error("cancel", NULL);
+    return reduce_result(opcode, RAY_F64, RAY_F64, &acc, n, NULL);
+}
+
 ray_t* ray_group_prod(ray_t* input) {
     if (input->type < RAY_I16 || input->type > RAY_F64)
         return ray_prod_fn(input);

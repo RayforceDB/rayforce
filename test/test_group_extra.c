@@ -3176,11 +3176,64 @@ static test_result_t test_cd_fused_narrow_types(void) {
     PASS();
 }
 
+static test_result_t test_repeat_f64_failures(void) {
+#ifndef DEBUG
+    SKIP("requires cancellation and allocation hooks");
+#else
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    TEST_ASSERT_NOT_NULL(rt);
+    ray_t* scratch = NULL;
+    ray_t* r = ray_reduce_repeat_f64(OP_SUM, 0.1, 3, &scratch);
+    TEST_ASSERT_TRUE(r && r->type == -RAY_F64);
+    ray_release(r);
+
+    /* A failed grow leaves the group's previous scratch owned and usable. */
+    ray_t* old = scratch;
+    ray_alloc_fail_set_for_test(1, 1);
+    r = ray_reduce_repeat_f64(OP_PROD, 1.0, N, &scratch);
+    ray_alloc_fail_set_for_test(0, 0);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "oom"));
+    ray_error_free(r);
+    TEST_ASSERT_TRUE(scratch == old);
+
+    /* Interrupt after the first chunk, while replaying full partials. */
+    ray_test_cancel_at_poll(4);
+    r = ray_reduce_repeat_f64(OP_PROD, 1.0, N, &scratch);
+    ray_test_cancel_at_poll(0);
+    ray_clear_interrupt();
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "cancel"));
+    ray_error_free(r);
+    old = scratch;
+    r = ray_reduce_repeat_f64(OP_SUM, 0.5, 1000000, &scratch);
+    TEST_ASSERT_TRUE(scratch == old && r && r->type == -RAY_F64 && r->f64 == 500000.0);
+    ray_release(r);
+    ray_release(scratch);
+
+    /* The evaluator must unwind its group state and accept the next query. */
+    const char* q = "(first (at (select {r: (+ 0 (sum (eval 0.5))) from: T by: w}) 'r))";
+    r = ray_eval_str("(set T (table [w] (list (take 0 200000))))");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    ray_test_cancel_at_poll(12);
+    r = ray_eval_str(q);
+    ray_test_cancel_at_poll(0);
+    ray_clear_interrupt();
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "cancel"));
+    ray_error_free(r);
+    r = ray_eval_str(q);
+    TEST_ASSERT_TRUE(r && r->type == -RAY_F64 && r->f64 == 100000.0);
+    ray_release(r);
+    ray_runtime_destroy(rt);
+    PASS();
+#endif
+}
+
 /* --------------------------------------------------------------------------
  * Test registry
  * -------------------------------------------------------------------------- */
 
 const test_entry_t group_extra_entries[] = {
+    { "group_extra/repeat_f64_failures", test_repeat_f64_failures, NULL, NULL },
     { "group_extra/scalar_sum_f64_parallel",       test_scalar_sum_f64_parallel,       NULL, NULL },
     { "group_extra/scalar_sum_linear_i64_parallel", test_scalar_sum_linear_i64_parallel, NULL, NULL },
     { "group_extra/scalar_prod_i64_parallel",      test_scalar_prod_i64_parallel,      NULL, NULL },
