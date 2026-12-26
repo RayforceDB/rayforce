@@ -9594,11 +9594,12 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
                 return expr;
             }
             if (!value || !(ray_is_atom(value) || ray_is_vec(value))) {
-                /* Only the root helper's own if can supply whole LIST cells
-                 * (#3248). Its call is at depth 0, its body at 1 and this
-                 * arm at 2. A reducer may also walk its argument from depth
-                 * 0, so require an output walk as well. */
-                if (!value || value->type != RAY_LIST || !parent || parent->len < 2 ||
+                /* Only the root helper's own if can supply whole LIST or
+                 * DICT cells (#3248, #3267), as the inline if does. Its
+                 * call is at depth 0, its body at 1 and this arm at 2. A
+                 * reducer may also walk its argument from depth 0, so
+                 * require an output walk as well. */
+                if (!value || (value->type != RAY_LIST && value->type != RAY_DICT) || !parent || parent->len < 2 ||
                     depth != 2 || !scope || !scope->projection || scope->cond || g_qfa_in_update) return NULL;
                 ray_t** args = ray_data(parent);
                 if (!select_head_is_builtin(args[0], "if") || query_inline_shape(args[1], tbl, 0) != INLINE_MASK)

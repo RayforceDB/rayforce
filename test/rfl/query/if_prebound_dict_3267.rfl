@@ -1,0 +1,98 @@
+;; #3267 A named DICT is one cell, like a named LIST (#3248): a pure helper
+;; at the root of an ungrouped select output gives each row that takes its
+;; arm the whole dictionary, as the inline if does.
+(set S4 (table [x] (list [1 2 3 4])))
+(set V [1 9 9 2])
+(set D (dict [a b] (list 1 2)))
+(set hD (fn [v] (if (> v V) D 0)))
+(at (select {r: (if (> x V) D 0) from: S4}) 'r) -- (list 0 0 0 D)
+(set cells (at (select {r: (hD x) from: S4}) 'r))
+cells -- (list 0 0 0 D)
+(last cells) -- D
+(type (last cells)) -- 'DICT
+(value (select {r: (hD x) z: (+ x 1) from: S4})) -- (list cells [2 3 4 5])
+
+;; A dictionary as long as the row count is still one whole cell.
+(set D4 (dict [a b c d] (list 1 2 3 4)))
+(set hD4 (fn [v] (if (> v V) D4 0)))
+(at (select {r: (if (> x V) D4 0) from: S4}) 'r) -- (list 0 0 0 D4)
+(at (select {r: (hD4 x) from: S4}) 'r) -- (list 0 0 0 D4)
+(last (at (select {r: (hD4 x) from: S4}) 'r)) -- D4
+
+;; Filtered rows and prefiltered inputs agree.
+(at (select {r: (if (> x V) D 0) from: S4 where: (!= x 2)}) 'r) -- (list 0 0 D)
+(at (select {r: (hD x) from: S4 where: (!= x 2)}) 'r) -- (list 0 0 D)
+(set hS (fn [v] (if (> (sum v) V) D 0)))
+(at (select {r: (if (> (sum x) V) D 0) from: S4 where: (!= x 2)}) 'r) -- (list D 0 D)
+(at (select {r: (hS x) from: S4 where: (!= x 2)}) 'r) -- (list D 0 D)
+(set S3 (select {from: S4 where: (!= x 2)}))
+(set V [1 9 2])
+(at (select {r: (if (> x V) D 0) from: S3}) 'r) -- (list 0 0 D)
+(at (select {r: (hD x) from: S3}) 'r) -- (list 0 0 D)
+(at (select {r: (if (> (sum x) V) D 0) from: S3}) 'r) -- (list D 0 D)
+(at (select {r: (hS x) from: S3}) 'r) -- (list D 0 D)
+(set V [1 9 9 2])
+
+;; An untaken dictionary arm gives the other arm without error.
+(set V [9 9 9 9])
+(at (select {r: (if (> x V) D 0) from: S4}) 'r) -- [0 0 0 0]
+(at (select {r: (hD x) from: S4}) 'r) -- [0 0 0 0]
+(set V [9 1 9 9])
+(at (select {r: (if (> (sum x) V) D 0) from: S4 where: (!= x 2)}) 'r) -- [0 0 0]
+(at (select {r: (hS x) from: S4 where: (!= x 2)}) 'r) -- [0 0 0]
+(set V [1 9 9 2])
+
+;; An empty kept mask gives an empty projection for both predicate shapes.
+(at (select {r: (if (> x V) D 0) from: S4 where: (> x 4)}) 'r) -- ()
+(at (select {r: (hD x) from: S4 where: (> x 4)}) 'r) -- ()
+(at (select {r: (if (> (sum x) V) D 0) from: S4 where: (> x 4)}) 'r) -- ()
+(at (select {r: (hS x) from: S4 where: (> x 4)}) 'r) -- ()
+
+;; Direct calls and a direct vector if keep their type error.
+(hD [1 2 3 4]) !- type
+(hS [1 3 4]) !- type
+(if (> [1 2 3 4] V) D 0) !- type
+
+;; Only the root output: reducing the call keeps its error.
+(select {r: (first (hD x)) from: S4}) !- type
+(select {r: (count (hD x)) from: S4}) !- type
+(select {r: (first (hS x)) from: S4 where: (!= x 2)}) !- type
+
+;; Grouped select and update keep their errors.
+(set G (table [k x] (list [a a b b] [1 2 3 4])))
+(select {r: (hD x) from: G by: k}) !- type
+(update {r: (hD x) from: S4}) !- type
+(update {r: (hD x) from: S4 where: (!= x 2)}) !- type
+(update {r: (if (> x V) D 0) from: S4}) !- type
+(update {r: (hS x) from: S4 where: (!= x 2)}) !- type
+(update {r: (hD x) from: G by: k}) !- length
+
+;; A source column named like the global still supplies its own cells.
+(at (select {r: (hD x) from: (table [x D] (list [1 2 3 4] [10 20 30 40]))}) 'r) -- [0 0 0 40]
+
+;; A helper with effects is not rewritten and keeps its error.
+(set n 0)
+(set hE (fn [v] (do (set n (+ n 1)) (if (> v V) D 0))))
+(select {r: (hE x) from: S4}) !- type
+n -- 1
+
+;; The condition must be a direct comparison giving a boolean vector.
+;; Otherwise the helper tests its condition once and its one dictionary
+;; is the output's single cell, as before.
+(set hNot (fn [v] (if (not (> v V)) 0 D)))
+(select {r: (hNot x) from: S4}) !- type
+(set hNum (fn [v] (if (+ (sum v) V) D 0)))
+(at (select {r: (hNum x) from: S4 where: (!= x 2)}) 'r) -- (list D)
+(set hNested (fn [v] (if (> (+ (sum v) V) (list [1] [2] [3] [4])) D 0)))
+(at (select {r: (hNested x) from: S4 where: (!= x 2)}) 'r) -- (list D)
+
+;; A scalar condition gives the helper's single dictionary as before.
+(set V 4)
+(at (select {r: (hS x) from: S4 where: (!= x 2)}) 'r) -- (list D)
+(set V [1 9 9 2])
+
+;; LIST arms (#3248) are unchanged.
+(set L4 (list 4 5 6 7))
+(set hL (fn [v] (if (> v V) L4 0)))
+(at (select {r: (hL x) from: S4}) 'r) -- (list 0 0 0 L4)
+(update {r: (hL x) from: S4}) !- type
