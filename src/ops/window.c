@@ -1254,7 +1254,10 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
         bool edge = kind == RAY_WIN_FIRST_VALUE || kind == RAY_WIN_LAST_VALUE ||
                     kind == RAY_WIN_LAG || kind == RAY_WIN_LEAD;
         bool ext_m = kind == RAY_WIN_MIN || kind == RAY_WIN_MAX;
-        if (ext_m && fv && fv->type == RAY_LIST) {
+        bool unsupported = (kind == RAY_WIN_SUM || kind == RAY_WIN_AVG) && fv &&
+                           (fv->type == RAY_STR || fv->type == RAY_GUID || fv->type == RAY_LIST);
+        if (unsupported || (ext_m && fv && fv->type == RAY_LIST)) {
+            int8_t type = fv->type;
             win_drop_by_row(by_row, by_row_owned, n_funcs);
             for (uint32_t j = 0; j < n_funcs; j++)
                 if (func_owned[j] && func_vecs[j] && !RAY_IS_ERR(func_vecs[j]))
@@ -1263,6 +1266,9 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 if (sort_owned[j] && sort_vecs[j] && !RAY_IS_ERR(sort_vecs[j]))
                     ray_release(sort_vecs[j]);
             scratch_free(frame_hdr);
+            if (unsupported)
+                return ray_error("type", "window: %s cannot reduce %s",
+                                 kind == RAY_WIN_SUM ? "sum" : "avg", ray_type_name(type));
             return ray_error("type", "window: min and max need a typed column, got LIST");
         }
         if (ext_m && fv && (fv->type == RAY_SYM || fv->type == RAY_STR || fv->type == RAY_GUID)) {

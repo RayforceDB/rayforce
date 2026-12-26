@@ -221,6 +221,9 @@ descending:
          funcs: {total: (sum Price)}})
 ```
 
+Window `sum` and `avg` raise a `type` error on STR, GUID and LIST columns.
+Use `count` to count rows in the frame.
+
 `funcs:` also takes `lag` and `lead`: the value one row back or ahead in the
 partition's order, or `n` rows away with a second argument. The result keeps
 the value column's type and is null where the partition has no such row.
