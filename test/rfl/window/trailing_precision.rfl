@@ -1,0 +1,15 @@
+;; @also-unfused
+;; Only rows in the active frame may contribute, even after overflow.
+(set t (table [o x] (list [0 1 2 3 4 5 6] [1e300 -1e300 1.0 2.0 0Nf 0Nf 3.0])))
+(set w (window {from: t asc: [o] frame: 2 funcs: {s: (sum x) a: (avg x)}}))
+(at w 's) -- [1e300 0.0 -1e300 3.0 2.0 0.0 3.0]
+(at w 'a) -- [1e300 0.0 -5e299 1.5 2.0 0Nf 3.0]
+(set u (table [x] (list [1e308 1e308 3.0 4.0])))
+(at (window {from: u frame: 2 funcs: {s: (sum x)}}) 's) -- [1e308 0Nf 1e308 7.0]
+(at (window {from: u frame: 1 funcs: {s: (sum x)}}) 's) -- (at u 'x)
+;; Interleaved partitions, a partial last block, unsorted input and integer avg.
+(set p (table [k o x] (list [a b a b a a a] [4 2 1 1 2 5 3] [4 10 1 20 2 5 3])))
+(at (window {from: p part: [k] asc: [o] frame: 3 funcs: {a: (avg x)}}) 'a) -- [3.0 15.0 1.0 20.0 1.5 4.0 2.0]
+;; F32 input, with a frame larger than the first partition.
+(set q (table [k x] (list [a b b b b] (as 'F32 [8.0 1152921504606846976.0 1.0 2.0 3.0]))))
+(at (window {from: q part: [k] frame: 3 funcs: {s: (sum x)}}) 's) -- [8.0 1152921504606846976.0 1152921504606846976.0 1152921504606846976.0 6.0]
