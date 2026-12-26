@@ -2150,6 +2150,40 @@ FOLD_I32_TEST(test_const_fold_i32_max, ray_max2, 7, 3)
 FOLD_I32_TEST(test_const_fold_i32_min_swap, ray_min2, 3, 7)
 FOLD_I32_TEST(test_const_fold_i32_max_swap, ray_max2, 3, 7)
 
+/* #3277: check the fold itself, including pairs that round to one double. */
+static test_result_t test_const_fold_i64_cmp(void) {
+    const int64_t p = INT64_C(1) << 53;
+    const int64_t pairs[][2] = {
+        {p, p + 1}, {p + 1, p}, {-p, -p - 1}, {-p - 1, -p},
+        {p + 1, p + 1}, {p, p + 2}
+    };
+    const uint16_t ops[] = {OP_EQ, OP_NE, OP_LT, OP_LE, OP_GT, OP_GE};
+
+    ray_heap_init();
+    for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; i++) {
+        int64_t a = pairs[i][0], b = pairs[i][1];
+        const bool expected[] = {a == b, a != b, a < b, a <= b, a > b, a >= b};
+        for (size_t j = 0; j < sizeof ops / sizeof ops[0]; j++) {
+            ray_graph_t* g = ray_graph_new(NULL);
+            TEST_ASSERT_NOT_NULL(g);
+            ray_op_t* lhs = ray_const_i64(g, a);
+            ray_op_t* rhs = ray_const_i64(g, b);
+            ray_op_t* opt = ray_optimize(g, ray_binop(g, ops[j], lhs, rhs));
+            TEST_ASSERT_NOT_NULL(opt);
+            TEST_ASSERT_EQ_I(opt->opcode, OP_CONST);
+            ray_op_ext_t* ext = find_ext(g, opt->id);
+            TEST_ASSERT_NOT_NULL(ext);
+            TEST_ASSERT_NOT_NULL(ext->literal);
+            TEST_ASSERT_EQ_I(ext->literal->type, -RAY_BOOL);
+            TEST_ASSERT_FMT(ext->literal->b8 == expected[j],
+                            "pair %zu opcode %u expected %d", i, (unsigned)ops[j], expected[j]);
+            ray_graph_free(g);
+        }
+    }
+    ray_heap_destroy();
+    PASS();
+}
+
 /* #3259: adjacent nanoseconds must fold to the right constant even when
  * both timestamps round to the same double. */
 static test_result_t test_const_fold_timestamp_cmp(void) {
@@ -3603,6 +3637,7 @@ const test_entry_t opt_entries[] = {
     { "opt/const_fold_i64_max", test_const_fold_i64_max, NULL, NULL },
     { "opt/const_fold_i64_min_swap", test_const_fold_i64_min_swap, NULL, NULL },
     { "opt/const_fold_i64_max_swap", test_const_fold_i64_max_swap, NULL, NULL },
+    { "opt/const_fold_i64_cmp", test_const_fold_i64_cmp, NULL, NULL },
     { "opt/const_fold_timestamp_cmp", test_const_fold_timestamp_cmp, NULL, NULL },
     { "opt/const_fold_i32_ops", test_const_fold_i32_ops, NULL, NULL },
     { "opt/const_fold_i32_add", test_const_fold_i32_add, NULL, NULL },
