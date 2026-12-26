@@ -2183,12 +2183,120 @@ static ray_t* try_handle_rows(ray_t* handler, ray_t* err_val, int8_t fallback_ro
     return handler;
 }
 
+/* The reads a compiled `try`'s failed body made, kept from its trap's
+ * unwind (vm_error_cleanup) to its handler's call (OP_TRYH), which drops
+ * them unless the handler reads the error (#3164). */
+static _Thread_local uint64_t g_vm_try_drop;
+static void try_drop_body_reads(ray_t* handler, uint64_t drop);
+/* The VM's part, kept out of line so its dispatch loop touches none of
+ * this thread-local state.  OP_TRAP's mark: the count and the global epoch,
+ * their 32 low bits. */
+static __attribute__((noinline)) uint64_t vm_trap_mark(void) {
+    return (uint64_t)(uint32_t)ray_env_row_reads |
+           (uint64_t)(uint32_t)atomic_load_explicit(&g_global_epoch, memory_order_relaxed) << 32;
+}
+/* vm_error_cleanup's: what the failed body read since `mark`
+ * (ray_try_body_reads); a plain value handler (`value`) drops it at once,
+ * any other at OP_TRYH. */
+static __attribute__((noinline, cold)) void vm_trap_drop(uint64_t mark, bool value) {
+    g_vm_try_drop = 0;
+    if (RAY_LIKELY(ray_env_row_track_frame < 0)) return;
+    if ((uint32_t)atomic_load_explicit(&g_global_epoch, memory_order_relaxed) != (uint32_t)(mark >> 32)) return;
+    uint64_t drop = (uint32_t)((uint32_t)ray_env_row_reads - (uint32_t)mark);
+    if (drop > ray_env_row_reads) return;
+    if (value) ray_env_row_reads -= drop;
+    else g_vm_try_drop = drop;
+}
+/* OP_TRYH's: `handler` drops the reads kept unless it reads the error. */
+static __attribute__((noinline)) void vm_tryh_drop(ray_t* handler) {
+    uint64_t drop = g_vm_try_drop;
+    if (RAY_LIKELY(drop == 0)) return;
+    g_vm_try_drop = 0;
+    try_drop_body_reads(handler, drop);
+}
+
 /* (try expr handler) — evaluate expr; on error, dispatch the (evaluated)
  * handler via ray_try_handle (callable → invoked with the error value;
  * otherwise returned as a fallback value).
  * Special form: receives unevaluated args. */
 ray_t* ray_try_fn(ray_t* expr, ray_t* handler_expr) {
-    return ray_try_finish(ray_eval(expr), handler_expr);
+    uint64_t reads = ray_env_row_reads;
+    uint64_t ge = atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
+    ray_t* r = ray_eval(expr);
+    if (RAY_UNLIKELY(r && RAY_IS_ERR(r)) && !is_return_marker(r))
+        return ray_try_finish_reads(r, handler_expr, ray_try_body_reads(reads, ge));
+    return ray_try_finish(r, handler_expr);
+}
+
+/* What a failed `try` body read of the counted frame (ray_env_row_reads,
+ * #3164), given the count and the global epoch when it began: the reads
+ * its handler drops when it never sees what the body raised
+ * (try_drop_body_reads).  None when nothing is counted, or when the body
+ * wrote a global: a value it kept there, (set N (sum (eval 'v))), carries
+ * what it read on to the handler. */
+uint64_t ray_try_body_reads(uint64_t reads, uint64_t ge) {
+    if (RAY_LIKELY(ray_env_row_track_frame < 0)) return 0;
+    if (atomic_load_explicit(&g_global_epoch, memory_order_relaxed) != ge) return 0;
+    return ray_env_row_reads > reads ? ray_env_row_reads - reads : 0;
+}
+
+/* What try_body_scan finds in a handler lambda's body: one of its
+ * parameters named, quoted or not (or a parameter it cannot read, or a
+ * body deeper than it goes); text, a string or a symbol vector, which code
+ * reading names at run time may turn into a parameter's name; and a name
+ * that may be such code: one bound to eval or resolve (vm_fn_reads_names),
+ * to a lambda, or to nothing the walk sees (a local of the body). */
+enum { TRY_NAMES = 1, TRY_TEXT = 2, TRY_EVALS = 4 };
+static int try_body_scan(ray_t* e, ray_t* params, int depth) {
+    if (!e) return 0;
+    if (depth > 64) return TRY_NAMES;
+    if (e->type == -RAY_SYM) {
+        for (int64_t i = 0; i < ray_len(params); i++) {
+            int64_t p = params->type == RAY_SYM ? ray_read_sym(ray_data(params), i, RAY_SYM, params->attrs)
+                      : ((ray_t**)ray_data(params))[i] && ((ray_t**)ray_data(params))[i]->type == -RAY_SYM
+                      ? ((ray_t**)ray_data(params))[i]->i64 : -1;
+            if (p == e->i64 || p < 0) return TRY_NAMES;
+        }
+        if (e->attrs & ATTR_QUOTED) return 0;
+        ray_t* v = ray_env_get(e->i64);
+        if (!v || RAY_IS_ERR(v) || v->type == RAY_LAMBDA) return TRY_EVALS;
+        return (v->type == RAY_UNARY || v->type == RAY_VARY) && vm_fn_reads_names(v) ? TRY_EVALS : 0;
+    }
+    if (e->type == -RAY_STR || e->type == RAY_STR || e->type == RAY_SYM) return TRY_TEXT;
+    if (e->type != RAY_LIST) return 0;
+    int r = 0;
+    for (int64_t i = 0; i < e->len && !(r & TRY_NAMES); i++)
+        r |= try_body_scan(((ray_t**)ray_data(e))[i], params, depth + 1);
+    return r;
+}
+
+/* Does `e`, a handler lambda's body, read one of `params`: name it, or
+ * hold text that code reading names at run time may read it by,
+ * (fn [x] (eval (parse "x")))?  Text no such code reads is data:
+ * (fn [x] (count "hello")) never sees the error.  Unsure is yes. */
+static bool try_body_names(ray_t* e, ray_t* params, int depth) {
+    int r = try_body_scan(e, params, depth);
+    return (r & TRY_NAMES) || ((r & TRY_TEXT) && (r & TRY_EVALS));
+}
+
+/* A failed `try` body's reads `drop` (ray_try_body_reads) are dropped once
+ * its handler `handler` (the value) is known not to see what the body
+ * raised: a plain fallback value, or a lambda whose body never names its
+ * parameter.  The handler's own value is then the answer, so what the body
+ * read decides nothing: (try (+ (eval 'v) (raise 'z)) (fn [x] 5)) reads no
+ * row (#3164).  A builtin handler, or a lambda that reads its parameter,
+ * (fn [x] (fold + x)) of (raise (eval 'v)), takes the body's value: its
+ * reads stand. */
+static void try_drop_body_reads(ray_t* handler, uint64_t drop) {
+    if (RAY_LIKELY(drop == 0) || !handler) return;
+    if (handler->type == RAY_UNARY || handler->type == RAY_BINARY || handler->type == RAY_VARY) return;
+    if (handler->type == RAY_LAMBDA) {
+        ray_t* params = LAMBDA_PARAMS(handler);
+        if (!params || (params->type != RAY_SYM && params->type != RAY_LIST) ||
+            try_body_names(LAMBDA_BODY(handler), params, 0))
+            return;
+    }
+    ray_env_row_reads = ray_env_row_reads > drop ? ray_env_row_reads - drop : 0;
 }
 
 /* The rest of `(try expr handler)` once `expr` has been evaluated to
@@ -2196,6 +2304,12 @@ ray_t* ray_try_fn(ray_t* expr, ray_t* handler_expr) {
  * query's per-row pass evaluates `expr` its own way and finishes here, so
  * the two agree on what is caught and how (query.c rw_eval_try). */
 ray_t* ray_try_finish(ray_t* result, ray_t* handler_expr) {
+    return ray_try_finish_reads(result, handler_expr, 0);
+}
+
+/* ray_try_finish of a body whose failure read `drop` (ray_try_body_reads):
+ * dropped when the handler does not see the error (try_drop_body_reads). */
+ray_t* ray_try_finish_reads(ray_t* result, ray_t* handler_expr, uint64_t drop) {
     /* A lazy value (lag, sums, mavg ...) checks its input when it runs:
      * it runs here, so its error is this try's to catch (#2053). */
     if (RAY_UNLIKELY(ray_is_lazy(result))) {
@@ -2232,6 +2346,7 @@ ray_t* ray_try_finish(ray_t* result, ray_t* handler_expr) {
         ray_release(err_val);
         return handler;
     }
+    try_drop_body_reads(handler, drop);
 
     /* A lambda handler reports its result's provenance; a fallback value
      * keeps the one its expression had (g_eval_rows after evaluating it). */
@@ -8773,7 +8888,8 @@ op_trap: {
     vm.ts[vm.tp++] = (vm_trap_t){
         .rp = vm.rp, .sp = vm.sp, .handler_ip = ip + offset,
         .fn = vm.fn, .fp = vm.fp, .n_locals = n_locals,
-        .scope_depth = ray_env_scope_depth(), .value = value
+        .scope_depth = ray_env_scope_depth(), .value = value,
+        .row_reads = vm_trap_mark()
     };
     ray_retain(vm.fn);
     DISPATCH();
@@ -8804,6 +8920,9 @@ op_tryh: {
     ray_t* handler = POP();
     uint8_t handler_rows = POPPED_ROWS();
     int8_t result_rows = -1;
+    /* the failed body's reads, dropped when the handler does not see the
+     * error (vm_error_cleanup) */
+    vm_tryh_drop(handler);
     ray_t* result = try_handle_rows(handler, err_val, vrows_to(handler_rows), &result_rows);  /* borrows both */
     ray_release(err_val);
     ray_release(handler);
@@ -9149,6 +9268,11 @@ vm_error_cleanup: {
          * OP_SCOPE_END) */
         while (ray_env_scope_depth() > trap.scope_depth)
             ray_env_pop_scope();
+        /* What the failed body read: dropped at once for a plain fallback
+         * value, which sees no error; a handler that is a function drops
+         * it at OP_TRYH, once it is known not to read the error
+         * (try_drop_body_reads, #3164). */
+        vm_trap_drop(trap.row_reads, trap.value);
 
         /* Get error value.  If __VM->raise_val is set, a user (raise x)
          * just ran — its value is the real payload the handler must

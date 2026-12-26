@@ -367,6 +367,27 @@ ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
 /* Provenance flag of the binding `sym_id` resolves to, or -1 if unbound. */
 int       ray_env_binding_rows(int64_t sym_id);
 
+/* While ray_env_row_track_frame is a frame's index on the scope stack (-1
+ * otherwise), each name the evaluator reads (ray_env_resolve and kin, or
+ * ray_env_get_read) from one of that frame's bindings adds one to
+ * ray_env_row_reads: what a query's evaluation actually read of the columns
+ * it bound there (#3164).  A lookup that only judges a name, ray_env_get,
+ * counts nothing. */
+extern _Thread_local int32_t ray_env_row_track_frame;
+extern _Thread_local uint64_t ray_env_row_reads;
+/* The frames of the counts that enclose the current one (a query nested in
+ * a counted argument counting its own), innermost last, and how many of the
+ * reads made since were of them: ray_env_row_reads of the enclosing count
+ * once the nested one ends.  Past RAY_ENV_ROW_OUTER_MAX levels a frame is
+ * not listed, and a read of it is not counted. */
+#define RAY_ENV_ROW_OUTER_MAX 8
+extern _Thread_local int32_t ray_env_row_outer[RAY_ENV_ROW_OUTER_MAX];
+extern _Thread_local int32_t ray_env_row_outer_n;
+extern _Thread_local uint64_t ray_env_row_outer_reads;
+/* ray_env_get, or ray_env_get_compiled when `in_callee`, for a value the
+ * planner takes as data: counted as a read, not a probe. */
+ray_t*    ray_env_get_read(int64_t sym_id, bool in_callee);
+
 /* ray_env_resolve, also reporting through `rows` whether the value is a
  * query source column (or its cell) read through a helper's call frame. */
 ray_t*    ray_env_resolve_rows(int64_t sym_id, uint8_t* rows);

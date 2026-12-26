@@ -3087,9 +3087,10 @@ with the effectful `g` above, the wrapped count can still run the assignment
 once per group and give `1` per group in `select`, unlike the bare count.
 
 One exception remains in a keyless select beside a row output such as
-`q: (+ v 1)`. There, `(count (h))` with `h` defined as `(fn [] 7)` and
-`(count (at (rand 1 10) 0))` give `1` on each row. With the multi-statement
-helper above, `(count (g))` gives the row count on each row.
+`q: (+ v 1)`. There, `(count (h))` with `h` defined as `(fn [] 7)` gives
+`1` on each row. With the multi-statement helper above, `(count (g))` gives
+the row count on each row, and so does `(count (at (rand 1 10) 0))`, as
+below.
 
 Until 2026-12, a multi-statement helper, even a pure one, could
 give `1` in `select` and `update`, including a keyless select over no rows
@@ -3107,7 +3108,127 @@ This random-source rule applies to statically recognized builtins. A callback
 read from a list or supplied through a parameter can still yield one per
 group: use the named builtin directly to request row counts.
 
-A vector keeps the rule for vectors below, and a quoted symbol, however
+Without `by:`, a
+one-argument aggregate's argument that calls `eval`, `resolve`, `rand` or
+`guid` is read the same way whatever the other outputs are: alone, beside `n: 7`, beside a column (on every row), under
+`where:` (the kept rows) and in `update`, and the call runs once. An atom
+stands for every row: over four rows `(count (eval 'b))` (`(eval 'b)` is the
+symbol `b`) and `(count (first (guid 1)))` are `4`, `(sum (eval 5))` is `20`.
+Over no row, an empty table or a `where:` that keeps none, the argument
+does not run, so an effect or an error in it stays dormant, and the
+aggregate is of no value, as alone: `(count (eval (set N 1)))` is `0` and
+leaves `N` as it was, `(sum (eval 5))` is `0`, `(first (eval 5))` is null
+and `(max (eval 5))` raises `domain`, as `(max (list))` does. `avg` and `med` read one row of it, so a date's is its day
+number, as a date column's is: `(avg (eval 2024.01.01))` and
+`(med (eval 2024.01.01))` are `8766.0`, also under `where:` (`update`
+still gives the date for `avg` and raises `type` for `med`). A function is
+one value: `(count (eval +))` is `1`. It is no number: `sum`, `prod`, `avg`,
+`med`, `min`, `max`, `var` and `stddev` of `(eval +)` or of an evaluated
+lambda raise `type`, alone as beside `n: 7`. A vector is
+read whole, one as long as the table too, which `where:` does not filter:
+`(count (resolve 'b))` with `b` bound to `[7 8 9]` is `3`, and
+`(sum (eval [7 8 9]))` is `24`; so is `(sum (fold + (eval K)))` with `K`
+bound to `[7 8 9]`, `72` over three rows, and `(sum (eval (parse "(+ 2 3)")))`
+is `15` over three rows: the length of a value says nothing of the rows. A
+column the call reads, `(sum (eval (parse "v")))`, is that column's rows. An
+atom reduced from the rows is one value, not one a row: where the argument's
+run reads a column outside every aggregate in it, an atom it gives is read
+as it stands. With `v` holding `[1 2 3 4]`, `(sum (at v (eval 0)))`,
+`(count (at v (eval 0)))`, `(count (find v (eval 2)))` and
+`(count (in (eval 2) v))` are `1` and `(sum (fold + (+ v (eval 0))))` is
+`10`, also through a helper: with `G` bound to `(fn [x] x)`,
+`(sum (fold + (eval 0) (G v)))` is `10` and `(sum (at (G v) (eval 0)))` is
+`1` (`7` and `3` under `where: (> v 2)`), while `(sum (G (eval 5)))`, which
+names no column, is `20`. A column read by a quoted name is that column:
+`(sum (fold + (resolve 'v)))` and `(sum (fold + (eval 'v)))` are `10`
+(`7` under `where: (> v 2)`) and `(sum (at (resolve 'v) 0))` is `1`, while
+`(sum (fold + (resolve 'B)))`, `B` a global `[7 8 9]` no column is named, is
+`96`. So is a column read by a name made at run time: what counts is
+whether the argument's run actually read a column of the table, not how the
+name is spelled. `(sum (fold + (eval (parse "v"))))`,
+`(sum (fold + (eval (list 'quote 'v))))`, `(sum (fold + (resolve 0 'v)))` and
+`(sum (fold + (resolve 0 (parse "v"))))` are `10` and
+`(sum (at (eval (parse "v")) 0))` is `1`, alone and beside `n: 7`, a column
+or `(sum v)`. A name that a lambda around the query binds is that binding,
+not the column: with `v` a parameter holding `5`, `(sum (eval (parse "v")))`
+is `20` over four rows, as in `update`. A name that names no column,
+`(eval (parse "K"))` with `K` a global, reads no row: an atom `K` holds
+stands for every row, and a vector is read whole, `(count (eval (parse "K")))`
+is `2` with `K` holding `[1 2]`. An aggregate's value, `first` and `last` included, is an
+atom that stands for every row, and what its own argument read is its own:
+`(count (first (distinct (+ v (eval 0)))))` and
+`(count (first (eval (parse "v"))))` are `4`, and
+`(sum (+ (at (eval (parse "v")) 0) (count (eval 5))))` is `5` in either
+operand order. So are a nested query's reads of its own table: with
+`u` holding a column `v` of three rows, `(sum (eval (parse "(count (select {y: v from: u}))")))`
+is `12` over four rows, as with a table whose column has another name, and
+`16` when the nested query reads `t` itself, as `update` gives. A column of
+the outer query that the nested query's table does not have is the outer
+query's rows: with `X` holding only a column `x`,
+`(sum (eval (parse "(fold + (at (select {y: v from: X}) 'y))")))` is `10`
+(`7` under `where: (> v 2)`), alone and beside `n: 7`, and so is
+`(sum (eval (parse "(fold + (at (select {y: (sum (+ v (eval 0))) from: X}) 'y))")))`,
+whose nested aggregate reads the outer `v`. The same holds in a
+lambda the text calls: a column the lambda captured is the query's column,
+however many names the lambda captures (a table of 66 columns read through
+`((fn [] (fold + c65)))` is that column's sum),
+so a nested query in its body still reads its own table's column of that
+name, `(count (select {y: v from: u}))` is `3` there too. A read in a
+body whose error `try` catches is no read when the handler does not see the
+error, a plain value or a lambda whose body never names its parameter, and
+the body wrote no global: the handler's value stands for every row,
+`(sum (try (+ (eval 'v) (raise 'z)) (fn [x] 5)))` and
+`(sum (try (+ v (raise 'z)) (fn [x] (eval 5))))` are `20`, as
+`(sum (do (eval 'v) 5))` is. Text in the handler's body is data unless
+code there may read a name from it (`eval`, `resolve` or a lambda):
+`(sum (try (+ (eval 'v) (raise 'z)) (fn [x] (count "hello"))))` is `20`
+too. A handler that reads the error reads what the
+body raised: `(sum (try (raise (eval 'v)) (fn [x] (fold + x))))` is `10`, as
+is a handler returning a global the failed body set from the column. `eval` of a quoted name that no
+column has is that symbol, whatever the name holds: with `D` a global
+dict of three keys, `(count (eval 'D))` is `4`, the row count, while
+`(count (eval (parse "D")))` and `(count (resolve 'D))` read the dict and
+are `3`, as `update` gives each.
+Only a call that runs counts: one inside a lambda's body,
+`(count (type (fn [] (eval 5))))`, or inside a nested query, leaves the
+argument as it was, however deep it is written. A quoted form that names
+`eval` is still no atom the query knows, since a symbol in it may be
+called by name: `(count (first (quote (a (eval 5)))))` is `4` alone and
+beside `n: 7`, where `(count (first (quote (a (abs 5)))))` is `1` both
+ways. An `and` or an `or` whose arguments before the last are literal
+atoms is read like any other call: `(count (and true (eval 5)))` and
+`(count (or false (eval 5)))` are `4` alone and beside `n: 7`, and an arm
+such an atom skips (`(and false …)`, `(or true …)`) does not run. Other
+builtins with an effect are not such a call: `(count (ser v))` and
+`(count (println v))` read the column one cell at a time alone, as before.
+Known limitations: an argument keeps the reading its own route gives it, so
+it can still change with the other outputs, when it holds an `if` or a
+dotted name (`(count (eval (if true 5 6)))` is `4` alone and `1` beside
+`n: 7`), when it holds an `and` or an `or` with any other guard, the call
+in an arm or in the guard itself, so that an arm no row reaches does not
+run alone (`(count (or (> v 0) (eval (raise 'x))))` and
+`(count (or (> v (eval 0)) (raise 'x)))` are `4` alone and raise `x` beside
+`n: 7`, and `(count (and (> v (eval 9)) (set N 1)))` alone leaves `N`
+as it was), when the
+call runs inside a helper (`(count (gg 5))` with `gg` `(fn [x] (eval x))` is
+`4` alone and `1` beside `n: 7`), and when it holds an `enlist` and names a
+column (`(count (enlist (+ v (eval 5))))` is `4` alone and `1` beside
+`n: 7`). `eval` or `resolve` of a quoted name, `(resolve 'c1)` or
+`(eval 'b)`, binds only the column it names, none when no column has the
+name, so over a compressed table it decodes that column only, as an
+argument with `rand` or `guid` decodes only the columns it names; so does
+`(eval 'D)` whatever `D` holds, and `(resolve 'D)` as the aggregate's own
+argument, `(count (resolve 'D))`, whatever `D` holds and however many
+entries it has, since the aggregate takes its value as data. Anywhere else
+`(resolve 'D)` is judged as the bare name `D` is (a name holding a function
+or a list binds every column). A name
+made at run time, `(eval (parse "c1"))`, may read any column, so every
+column is bound for such an argument, alone too: the first such query over a
+compressed table decodes the whole table, and the time to bind grows with
+the number of columns. Over a wide table, evaluate the value before the
+query. Alone, an argument that reads only the columns it names binds only
+those, plain or compressed: `(count (eval 'b))` binds none, however wide
+the table. A vector keeps the rule for vectors below, and a quoted symbol, however
 written (`(count 'x)`,
 `(count (quote x))`), is the row count. A string atom (`(count "abc")`, a
 name bound to a string, a string a pure call gives) counts its characters,
@@ -3115,6 +3236,40 @@ name bound to a string, a string a pure call gives) counts its characters,
 [An aggregate of a string atom](#an-aggregate-of-a-string-atom)). A
 `count` inside a call of a lambda or a helper, `(f (count 7))`, is also
 left as written.
+
+Until 2026-12 an output the evaluator answers, such as `n: 7` or a column,
+made such an aggregate read the one value: over four rows `(count (eval 'b))`
+was `1`, as `(count (and true (eval 5)))` was, `(sum (and true (eval 5)))`
+was `true` where it is now `4`, and over no row the argument ran once, so
+`(sum (eval 5))` and `(max (eval 5))` were `5` where they are now `0` and
+raise `domain`, as alone, and an effect or error in it took place where it
+now stays dormant, as alone; `sum` of an atom
+it cannot add, `(sum (eval 'a))`, was that atom where it now raises `type`, as
+it did alone. Alone, the argument was read once per row: `(count (in (eval 2)
+v))` was `4` where it is now `1`, `(count (find v (eval 2)))` raised `type`,
+`(count (resolve 'b))`
+was `4`, `(count (eval +))` was `4`, and a reduction of a column read by a
+quoted name,
+`(sum (fold + (eval 'v)))` or `(count (at (resolve 'v) (eval 0)))`, raised
+`type` where it is now `10` and `1`, as beside `n: 7`; so did
+`(sum (fold + (eval (list 'quote 'v))))` and `(sum (fold + (resolve 0 'v)))`,
+and `(sum (fold + (eval (parse "v"))))` raised `name`, all now `10`. Beside
+`n: 7`, `(sum (eval (parse "(+ 2 3)")))` over three rows was `5` and
+`(sum (fold + (eval K)))` was `24`, now `15` and `72` as alone, and over no
+row `(count (at v (eval 0)))` was `1`, now `0` as alone. Alone,
+`(first (eval "abc"))` was `"abc"` where it is now `"a"`, and `first` or `last`
+of a dict a call gives was the dict where it now raises `type`, as beside
+`n: 7`. Beside `n: 7`, a count a nested query in the text gives,
+`(sum (eval (parse "(count (select {y: v from: u}))")))`, was `3` over four
+rows where it is now `12`, as alone, and the handler's `5` of
+`(sum (try (+ (eval 'v) (raise 'z)) (fn [x] 5)))` was `5` where it is now
+`20`, as alone, and over no row `(count (find v (eval 2)))` was `1`, its
+argument run, where it is now `0`, as alone. Alone, `(count (eval (parse "D")))` with `D` a dict of three
+keys was `4` where it is now `3`, as in `update`. Beside `n: 7`, `(avg (eval 2024.01.01))` was the date and
+`(med (eval 2024.01.01))` raised `type`; both are now `8766.0`, as alone.
+For the value itself, evaluate it before the query;
+`(first (eval 5))` gives it only while a row is kept, and null over none
+([#3164](https://github.com/RayforceDB/rayforce/issues/3164)).
 
 Under `by:` an atom that `eval` gives an aggregate is spread over each
 group's rows in the same way, the argument evaluated once for the whole

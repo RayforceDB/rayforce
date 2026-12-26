@@ -5288,8 +5288,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * and are handled in the list branch below. */
         /* Inside a helper's body a free name is the helper's: an `eval`
          * window of whoever evaluated the query is not its scope. */
-        ray_t* gv = g->cexpr_helper_depth > 0 ? ray_env_get_compiled(expr->i64)
-                                              : ray_env_get(expr->i64);
+        ray_t* gv = ray_env_get_read(expr->i64, g->cexpr_helper_depth > 0);   /* a read (#3164) */
         if (gv && ray_is_lazy(gv)) return compile_lazy_name(g, expr->i64, gv);
         if (gv) {
             /* A function (a builtin such as `mm`, a lambda) is no data a
@@ -23565,6 +23564,500 @@ static bool edge_literal_if_call(ray_t* e) {
     return x && x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len >= 3 &&
            ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(x))[0]));
 }
+
+/* The rows of the table eval_whole_edge_skip evaluates over, while it
+ * runs; -1 outside it. */
+static _Thread_local int64_t g_whole_agg_rows = -1;
+/* Set for one bind_referenced_columns by a caller whose expression is new
+ * to the route (eval_scalar_agg_outputs' lone aggregate of an argument that
+ * runs code, #3164): a plain column is then judged as an encoded one is,
+ * bound only when named, so a lone (count (eval 'b)) binds no column of a
+ * wide table.  A name read at run time, (eval (parse "v")), or a helper
+ * still binds every column (expr_reads_named_columns_only). */
+static _Thread_local bool g_bind_plain_narrow;
+static ray_t* scalar_agg_rows(ray_t* a, int64_t nrows);
+static int update_spread_kind(ray_t* e, const int64_t* ids);
+static bool expr_reads_rows_outside_agg(ray_t* e, ray_t* tbl, bool elementwise);
+static bool whole_agg_reads_uncounted(ray_t* e, ray_t* tbl, bool elementwise);
+/* An aggregate's argument that runs code, (eval 'b) or (first (guid 1)),
+ * read once over the whole table: an atom it gives stands for every row,
+ * as on the aggregate route and in update, so (count (eval 'b)) is the
+ * row count beside an output the evaluator answers too (#3164).  A vector
+ * passes; text stays one value, as update's spread keeps it.
+ *
+ * Unless the argument read the rows.  Whether it did is what its run
+ * actually read, not its spelling: ray_env_row_reads counts each name the
+ * run resolves to a column bound in the frame ray_env_row_track_frame,
+ * the query frame eval_whole_edge_skip's evaluation binds, and
+ * ray_active_query_literal each quoted name it resolves to a column of
+ * g_whole_agg_track_tbl.  So (eval (parse "v")), (resolve 0 'v) or
+ * (eval 'v) read the column v and give the rows' reduction, one value,
+ * while a v a lambda binds around the query (lexical, never bound to the
+ * column) or a vector as long as the table is no read.  Each spread
+ * aggregate's argument is written (wrapper arg), the wrapper a special
+ * form that evaluates arg itself (whole_agg_run_arg): it notes the count
+ * before, compares after and puts it back on every exit, an error's too,
+ * so what an aggregate's argument read is its own, never its caller's,
+ * also when it raised inside a try the caller's argument holds. */
+static _Thread_local ray_t* g_whole_agg_track_tbl;
+static _Thread_local int g_whole_agg_in_arg;
+/* `q` (select, update or delete) of `args`, nested in an argument whose
+ * reads are counted: its own table's columns are its own, so a quoted name
+ * it resolves to one of them, (eval 'v) over the outer query's own table,
+ * is no read of the outer's (ray_active_query_literal).  A name it reads
+ * through the outer query's frame still counts, as anywhere else in the
+ * argument, (at (select {y: v from: X}) 'y) with X holding no v, while
+ * its planning's probes of the names it finds there never do: only the
+ * evaluator's reads count (env_lookup_flat_read, #3164).  NULL when
+ * nothing is counted: the caller goes on as it was. */
+static ray_t* query_untracked(ray_t* (*q)(ray_t**, int64_t), ray_t** args, int64_t n) {
+    if (RAY_LIKELY(g_whole_agg_track_tbl == NULL)) return NULL;   /* the call itself sees NULL */
+    ray_t* tbl = g_whole_agg_track_tbl;
+    g_whole_agg_track_tbl = NULL;
+    ray_t* r = q(args, n);
+    g_whole_agg_track_tbl = tbl;
+    return r ? r : ray_error("oom", NULL);
+}
+/* The wrapper's one operand evaluated (owned), *read set when its run read
+ * a row; the count is back to what it was before. */
+static ray_t* whole_agg_run_arg(ray_t** args, int64_t n, bool* read) {
+    *read = false;
+    if (n != 1) return ray_error("length", NULL);
+    uint64_t m = ray_env_row_reads;
+    ray_t* x = ray_eval(args[0]);
+    if (x && !RAY_IS_ERR(x) && ray_is_lazy(x)) x = ray_lazy_materialize(x);
+    *read = ray_env_row_reads != m;
+    ray_env_row_reads = m;
+    return x;
+}
+/* An aggregate inside a spread argument that is not spread itself, (first
+ * X): its argument's reads are its own, as a nested query's are. */
+static ray_t* whole_agg_inner_fn(ray_t** args, int64_t n) {
+    bool read;
+    return whole_agg_run_arg(args, n, &read);
+}
+/* `x` (borrowed) as every row's: an atom made the rows' vector */
+static ray_t* whole_agg_spread_rows(ray_t* x) {
+    if (x) ray_retain(x);
+    int64_t n = g_whole_agg_rows;
+    if (!x || RAY_IS_ERR(x) || !ray_is_atom(x) || n < 0) return x;
+    if (x->type == -RAY_STR && n != 0) return x;
+    return scalar_agg_rows(x, n);
+}
+static ray_t* whole_agg_spread_fn(ray_t** args, int64_t n) {
+    bool read;
+    ray_t* x = whole_agg_run_arg(args, n, &read);
+    if (!x || RAY_IS_ERR(x) || read) return x;
+    ray_t* r = whole_agg_spread_rows(x);
+    ray_release(x);
+    return r;
+}
+/* avg or med of whole_agg_spread_fn's value: one row answers as all of
+ * them do, (avg 2024.01.01) is 8766.0 as the date column's avg is, so over
+ * a kept row an atom is made one row, not the table's. */
+static ray_t* whole_agg_one_fn(ray_t** args, int64_t n) {
+    bool read;
+    ray_t* x = whole_agg_run_arg(args, n, &read);
+    if (!x || RAY_IS_ERR(x) || read || !ray_is_atom(x) || x->type == -RAY_STR) return x;
+    if (g_whole_agg_rows > 0) return scalar_agg_rows(x, 1);   /* takes x */
+    ray_t* r = whole_agg_spread_rows(x);
+    ray_release(x);
+    return r;
+}
+/* count of whole_agg_spread_fn's value, without making the rows: an atom
+ * is their count. */
+static ray_t* whole_agg_count_fn(ray_t** args, int64_t n) {
+    bool read;
+    ray_t* x = whole_agg_run_arg(args, n, &read);
+    if (!x || RAY_IS_ERR(x)) return x;
+    int64_t rows = read ? -1 : g_whole_agg_rows;
+    ray_t* r = ray_is_atom(x) && rows >= 0 && (x->type != -RAY_STR || rows == 0) &&
+               !(x->type >= RAY_LAMBDA && x->type <= RAY_VARY)   /* a function is one value (#2329) */
+             ? ray_i64(rows) : ray_count_fn(x);
+    ray_release(x);
+    return r;
+}
+/* `f` (sum, prod or a deviation, group_value_agg), registered as `name`,
+ * of whole_agg_spread_fn's value: an atom over the rows answered as
+ * eval_agg_repeat answers it, without making them (an integer's sum a·n
+ * and product xⁿ wrapping as the builtins' do, a float's sum or product by
+ * the repeated-value reducer, rounding as the column's would, a null
+ * skipped); anything else (a vector, text, a temporal atom) is reduced as
+ * made, as the aggregate around the spread did (#3164). */
+static ray_t* eval_agg_repeat(const void* fp, ray_t* x, int64_t n);
+static ray_t* whole_agg_reduce(ray_t** args, int64_t n, ray_unary_fn f, const char* name) {
+    bool read;
+    ray_t* x = whole_agg_run_arg(args, n, &read);
+    if (!x || RAY_IS_ERR(x)) return x;
+    int64_t rows = read ? -1 : g_whole_agg_rows;
+    ray_t* r = rows >= 0 && ray_is_atom(x) ? eval_agg_repeat((const void*)f, x, rows) : NULL;
+    if (!r) {
+        ray_t* made = read ? (ray_retain(x), x) : whole_agg_spread_rows(x);
+        r = made && !RAY_IS_ERR(made) ? f(made) : made;
+        if (made && !RAY_IS_ERR(made)) ray_release(made);
+    }
+    ray_release(x);
+    return r ? ray_sig_note(name, r) : ray_error("oom", NULL);
+}
+static ray_t* whole_agg_sum_fn(ray_t** a, int64_t n) { return whole_agg_reduce(a, n, ray_sum_fn, "sum"); }
+static ray_t* whole_agg_prod_fn(ray_t** a, int64_t n) { return whole_agg_reduce(a, n, ray_prod_fn, "prod"); }
+static ray_t* whole_agg_var_fn(ray_t** a, int64_t n) { return whole_agg_reduce(a, n, ray_var_fn, "var"); }
+static ray_t* whole_agg_var_pop_fn(ray_t** a, int64_t n) { return whole_agg_reduce(a, n, ray_var_pop_fn, "var_pop"); }
+static ray_t* whole_agg_stddev_fn(ray_t** a, int64_t n) { return whole_agg_reduce(a, n, ray_stddev_fn, "stddev"); }
+static ray_t* whole_agg_dev_fn(ray_t** a, int64_t n) { return whole_agg_reduce(a, n, ray_dev_fn, "dev"); }
+/* The argument of a numeric aggregate (whole_agg_num_op) that runs code:
+ * a function it gives is no operand, type, as each row's function was
+ * (sum, prod, avg, med, min, max, var and stddev of a list of them); any
+ * other value passes.  count counts a function as one value. */
+static ray_t* whole_agg_check_fn(ray_t* x) {
+    if (x && !RAY_IS_ERR(x) && x->type >= RAY_LAMBDA && x->type <= RAY_VARY)
+        return ray_error("type", "aggregate: a function is not a numeric operand");
+    if (x) ray_retain(x);
+    return x;
+}
+static inline bool whole_agg_num_op(int op) {
+    switch (op) {
+        case OP_SUM: case OP_PROD: case OP_AVG: case OP_MEDIAN: case OP_MIN: case OP_MAX:
+        case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP: return true;
+        default: return false;
+    }
+}
+/* Is `h` one of the heads whole_agg_spread_walk writes?  Each reads what
+ * its one argument reads. */
+static inline bool whole_agg_head(const ray_t* h) {
+    if (!h) return false;
+    if (h->type == RAY_UNARY) return (ray_unary_fn)(uintptr_t)h->i64 == whole_agg_check_fn;
+    if (h->type != RAY_VARY) return false;
+    ray_vary_fn f = (ray_vary_fn)(uintptr_t)h->i64;
+    return f == whole_agg_spread_fn || f == whole_agg_count_fn || f == whole_agg_sum_fn || f == whole_agg_one_fn ||
+           f == whole_agg_inner_fn || f == whole_agg_prod_fn || f == whole_agg_var_fn || f == whole_agg_var_pop_fn ||
+           f == whole_agg_stddev_fn || f == whole_agg_dev_fn;
+}
+/* Is `own`, a builtin's registered name, one whose value in an aggregate's
+ * argument only its run shows: eval, resolve, rand or guid?  Not every
+ * builtin with an effect (key_impure_name): println or ser of a column
+ * keeps the route it had, one cell at a time where it was. */
+static bool whole_agg_run_name(int64_t own) {
+    static const char* const names[] = { "eval", "resolve", "rand", "guid" };
+    enum { NN = sizeof names / sizeof *names };
+    static _Thread_local int64_t ids[NN];
+    static _Thread_local uint64_t epoch;
+    if (epoch != ray_sym_epoch() || !epoch) {
+        for (size_t i = 0; i < NN; i++) ids[i] = ray_sym_intern(names[i], strlen(names[i]));
+        epoch = ray_sym_epoch();
+    }
+    for (size_t i = 0; i < NN; i++) if (ids[i] == own) return true;
+    return false;
+}
+/* Is `own` the registered name of and or or? */
+static bool whole_agg_andor_name(int64_t own) {
+    ray_t* s = ray_sym_str(own);
+    if (!s) return false;
+    size_t l = ray_str_len(s);
+    const char* n = ray_str_ptr(s);
+    return (l == 3 && memcmp(n, "and", 3) == 0) || (l == 2 && memcmp(n, "or", 2) == 0);
+}
+/* What whole_agg_arg_runs reads of a form: WA_IMPURE, it calls by a name
+ * eval, resolve, rand or guid, judged by its registered name
+ * (whole_agg_run_name); WA_KEEPS, it holds an if (ray_is_cond_fn: the arm
+ * taken decides the value, as its own route reads it, #2144) or a dotted
+ * name (a path an earlier output may name, #2793).  An and or an or whose
+ * arguments before the last are literal atoms, (and true (eval 5)), reaches
+ * the same arms once over the column as row by row: an ordinary call.  One
+ * with any other guard, (and (> v 9) (eval (F))) or (and (> v (eval 9))
+ * (set N 1)), is WA_KEEPS wherever the call is: over the whole column the
+ * guard decides nothing, and an arm no row reaches would run.
+ * Only code that runs is read: a quoted form, a lambda literal's body and
+ * a nested query are not entered, so a call written there changes nothing.
+ * No fixed depth: a shared form is read once (form_once), and a text too
+ * deep for this thread's stack is the query's limit (walk_short), read here
+ * as WA_KEEPS, the route it had. */
+enum { WA_IMPURE = 1, WA_KEEPS = 2 };
+static int whole_agg_arg_scan(ray_t* e, int depth);
+static int whole_agg_arg_scan_form(ray_t* e, int depth);
+static bool whole_agg_quoted_code(ray_t* x);
+/* form_once checks the stack for a shared form itself */
+static int64_t whole_agg_arg_scan_walk(ray_t* e, int64_t at, void* arg) {
+    (void)at; (void)arg;
+    return whole_agg_arg_scan_form(e, 0);
+}
+static int whole_agg_arg_scan_form(ray_t* e, int depth) {
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return 0;
+    if ((depth & 7) == 7 && walk_short()) return WA_KEEPS;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (update_spread_kind(e, NULL) == 0) return 0;   /* fn, quote, a nested query */
+    if (whole_agg_quoted_code(e)) return 0;           /* eval of quoted code (#3175) */
+    const void* hf = walk_head_form(h);
+    if (hf && ray_is_cond_fn(hf)) return WA_KEEPS;
+    int r = 0;
+    bool guarded = false;   /* an and or an or whose guard is no literal */
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !ray_env_has_lexical_local(h->i64)) {
+        ray_t* fn = ray_env_get_head(h->i64);
+        if (fn && !RAY_IS_ERR(fn) && fn->type >= RAY_UNARY && fn->type <= RAY_VARY) {
+            int64_t own = ray_fn_own_sym(fn);
+            if (own >= 0 && whole_agg_run_name(own)) r = WA_IMPURE;
+            if (own >= 0 && whole_agg_andor_name(own))
+                for (int64_t i = 1; i + 1 < e->len && !guarded; i++)
+                    guarded = !es[i] || es[i]->type >= 0 || es[i]->type == -RAY_SYM;
+        }
+    }
+    /* row by row its guard keeps arms no row reaches from running; once
+     * over the column, an eval in the guard or anywhere in the argument,
+     * it decides nothing: (and (> v (eval 9)) (set N 1)) would set N */
+    if (guarded) return WA_KEEPS;
+    for (int64_t i = 0; i < e->len && !(r & WA_KEEPS); i++) r |= whole_agg_arg_scan(es[i], depth + 1);
+    /* a try's handler written as a lambda runs when the body fails: its
+     * body is read as the argument's own, (try (+ v (raise 'z)) (fn [x]
+     * (eval 5))), so the aggregate takes the same route alone and beside
+     * another output (#3164) */
+    if (!(r & WA_KEEPS) && e->len == 3 && hf == (const void*)ray_try_fn) {
+        ray_t* hd = es[2];
+        ray_t** hl = hd && hd->type == RAY_LIST && !(hd->attrs & ATTR_QUOTED) && hd->len >= 3
+                   ? (ray_t**)ray_data(hd) : NULL;
+        const void* fh = hl ? walk_head_form(hl[0]) : NULL;
+        if (fh && fh == (const void*)ray_fn)
+            for (int64_t i = 2; i < hd->len && !(r & WA_KEEPS); i++) r |= whole_agg_arg_scan(hl[i], depth + 2);
+    }
+    return r;
+}
+static int whole_agg_arg_scan(ray_t* e, int depth) {
+    if (!e) return WA_KEEPS;
+    if (e->type == -RAY_SYM)
+        return !(e->attrs & ATTR_QUOTED) && ray_sym_is_dotted(e->i64) ? WA_KEEPS : 0;
+    if (RAY_UNLIKELY(form_shared(e)))
+        return (int)form_once(e, NULL, 0, whole_agg_arg_scan_walk, NULL);
+    return whole_agg_arg_scan_form(e, depth);
+}
+/* Is `x`, the argument of a one-argument aggregate, one whose value only
+ * its run shows: it calls such a builtin and holds no if and no dotted
+ * name (whole_agg_arg_scan)? */
+static bool whole_agg_arg_runs(ray_t* x) {
+    return x && x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && whole_agg_arg_scan(x, 0) == WA_IMPURE;
+}
+/* Is `e` a one-argument aggregate of such an argument? */
+static bool whole_agg_out_runs(ray_t* e) {
+    return e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len == 2 && is_agg_expr(e) &&
+           whole_agg_arg_runs(((ray_t**)ray_data(e))[1]);   /* not-a-table */
+}
+/* The symbol a literal operand of eval or resolve names: 'c or (quote c),
+ * -1 for anything else (a form, text, a name read at run time). */
+static ray_t* lit_named_builtin(ray_t* h);
+static bool lit_is_quote_head(ray_t* h);
+static int64_t lit_quoted_sym(ray_t* x) {
+    if (!x) return -1;
+    if (x->type == -RAY_SYM && (x->attrs & ATTR_QUOTED)) return x->i64;
+    if (x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && ray_len(x) == 2) {
+        ray_t** xl = (ray_t**)ray_data(x);
+        if (lit_is_quote_head(xl[0]) && xl[1] && xl[1]->type == -RAY_SYM) return xl[1]->i64;
+    }
+    return -1;
+}
+/* Is `fn` the eval or the resolve builtin, whatever name reached it? */
+static bool lit_fn_evals_name(const ray_t* fn) {
+    if (!fn) return false;
+    const void* fp = (const void*)(uintptr_t)fn->i64;
+    return (fn->type == RAY_UNARY && fp == (const void*)ray_eval_builtin_fn) ||
+           (fn->type == RAY_VARY && fp == (const void*)ray_resolve_fn);
+}
+/* Is `x` eval of quoted code, (eval (quote (sum v)))?  The aggregate in
+ * that code runs inside the eval, as by: and inline code read it, alone
+ * and beside another output alike (eval_agg_out_plain, #3175): the
+ * argument keeps that reading. */
+static bool whole_agg_quoted_code(ray_t* x) {
+    if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || ray_len(x) != 2) return false;
+    ray_t** xl = (ray_t**)ray_data(x);
+    ray_t* fn = lit_named_builtin(xl[0]);
+    if (!fn || fn->type != RAY_UNARY || (ray_unary_fn)(uintptr_t)fn->i64 != ray_eval_builtin_fn) return false;
+    ray_t* q = xl[1];
+    if (q && q->type == RAY_LIST && (q->attrs & ATTR_QUOTED)) return true;
+    if (!q || q->type != RAY_LIST || (q->attrs & ATTR_QUOTED) || ray_len(q) != 2) return false;
+    ray_t** ql = (ray_t**)ray_data(q);
+    return lit_is_quote_head(ql[0]) && ql[1] && ql[1]->type == RAY_LIST;   /* not-a-table */
+}
+/* Is `x`, the operand of a spread wrapper (whole_agg_head), (resolve 'D)
+ * for a name D that is no column nor dotted path?  Its value is the
+ * binding, which the wrapper and the aggregate around it (count, sum, avg,
+ * first ...) take as data, never calling anything in it: a function there
+ * is counted as one value or raises type (whole_agg_check_fn).  So it
+ * reads no column, whatever D holds and however long it is (#3164). */
+static bool whole_agg_data_operand(ray_t* x, ray_t* tbl) {
+    if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || ray_len(x) != 2) return false;
+    ray_t** xl = (ray_t**)ray_data(x);
+    ray_t* fn = lit_named_builtin(xl[0]);
+    if (!fn || fn->type != RAY_VARY || (ray_vary_fn)(uintptr_t)fn->i64 != ray_resolve_fn) return false;
+    int64_t id = lit_quoted_sym(xl[1]);
+    return id >= 0 && !ray_sym_is_dotted(id) && !(tbl && tbl_has_col(tbl, id));
+}
+/* `e` with the argument (whole_agg_arg_runs) of each one-argument sum,
+ * prod, count, var or stddev (update_spread_kind), and of an avg or a med,
+ * wrapped to spread an atom it gives over the rows unless its run read
+ * them (whole_agg_run_arg): (sp[0] arg), whole_agg_spread_fn;
+ * a count (sp[1] ...), which counts an atom as the rows without making
+ * them; a sum (sp[2] ...), a prod (sp[8] ...), a var, var_pop, stddev or
+ * dev (sp[9] to sp[12] ...), which reduce an atom without making the rows
+ * (whole_agg_reduce); an avg or a med over a kept
+ * row (sp[3] ...), one row (whole_agg_one_fn), since of a date atom it is
+ * not the atom itself.  `e` itself (retained) when none is.
+ * A column it names bare is read through the counted frame, so whether
+ * (at v (eval 0)) or (fold + (+ v (eval 0))) read the rows is what its run
+ * did: an atom it gives is then reduced from the column, one value and not
+ * one a row, while a body that failed under a try read nothing that counts
+ * (ray_try_body_reads).  A read the count cannot see, a global as long as
+ * the table read elementwise or a dotted path, still leaves the argument as
+ * written (whole_agg_reads_uncounted).  That is read of the query's own
+ * text, before edge_skip_walk replaces a first or a last by a function
+ * object, no aggregate to that rule.  Any other argument keeps its own
+ * rule: (count 7) is 1, (count "ab") 2 and (count b) of a vector its
+ * length.  A lambda, a quoted form or a nested query is not entered.
+ * Over no row (g_whole_agg_rows 0) such an argument of any aggregate,
+ * one that names a column too, is not run: it is the empty list a pass
+ * over no row gives, so an effect or an error in it stays dormant and the
+ * aggregate answers as it does alone over no row, (sum ()) 0, (count ())
+ * 0 and (min ()) domain.
+ * Inside a spread argument, an aggregate that is not spread, (first X),
+ * is written (sp[7] (first X)), whole_agg_inner_fn: X's reads
+ * are its own.  A numeric aggregate's argument that runs code is wrapped
+ * first as (sp[5] arg), whole_agg_check_fn: a function it gives raises
+ * type.  sp[4] is the table, sp[6] unused; the others are made on first
+ * use. */
+enum { WA_SP_N = 13 };
+/* The wrapper slot of an aggregate that reads the spread itself, sum, prod
+ * or a deviation (whole_agg_reduce), by its opcode; 0 for any other. */
+static int whole_agg_reduce_slot(int hop) {
+    switch (hop) {
+        case OP_SUM: return 2;
+        case OP_PROD: return 8;
+        case OP_VAR: return 9;
+        case OP_VAR_POP: return 10;
+        case OP_STDDEV: return 11;
+        case OP_STDDEV_POP: return 12;
+        default: return 0;
+    }
+}
+static ray_t* whole_agg_spread_walk_form(ray_t* e, ray_t** sp, int depth);
+/* (sp[at] c), sp[at] made on first use; takes `c`. */
+static ray_t* whole_agg_wrap(ray_t** sp, int at, ray_t* c) {
+    if (!sp[at]) {
+        static ray_vary_fn const forms[WA_SP_N] = { whole_agg_spread_fn, whole_agg_count_fn, whole_agg_sum_fn,
+                                                    whole_agg_one_fn, NULL, NULL, NULL, whole_agg_inner_fn,
+                                                    whole_agg_prod_fn, whole_agg_var_fn, whole_agg_var_pop_fn,
+                                                    whole_agg_stddev_fn, whole_agg_dev_fn };
+        sp[at] = at == 5 ? ray_fn_core_unary("check", RAY_FN_NONE, whole_agg_check_fn)
+                         : ray_fn_core_vary("spread", RAY_FN_SPECIAL_FORM, forms[at]);
+    }
+    ray_t* w = sp[at] && !RAY_IS_ERR(sp[at]) ? ray_list_new(2) : NULL;
+    if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, sp[at]);
+    if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, c);
+    ray_release(c);
+    return w ? w : ray_error("oom", NULL);
+}
+static int64_t whole_agg_spread_walk_walk(ray_t* e, int64_t at, void* arg) {
+    (void)at;
+    return (int64_t)(intptr_t)whole_agg_spread_walk_form(e, (ray_t**)arg, 0);
+}
+/* No fixed depth, as whole_agg_arg_scan: a shared form is written once
+ * (form_once_text), and a text too deep for the stack is left as written,
+ * the query's limit (walk_short). */
+static ray_t* whole_agg_spread_walk(ray_t* e, ray_t** sp, int depth) {
+    if (RAY_UNLIKELY(form_shared(e)) && e->len > 0 && !(e->attrs & ATTR_QUOTED))
+        return form_once_text(e, sp, 0, whole_agg_spread_walk_walk, sp);
+    return whole_agg_spread_walk_form(e, sp, depth);
+}
+/* `e` with each element from `from` on walked; `e` itself when none moved. */
+static ray_t* whole_agg_walk_elems(ray_t* e, ray_t** sp, int depth, int64_t from) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* out = NULL;
+    for (int64_t k = 0; k < e->len; k++) {
+        ray_t* c = k < from ? (ray_retain(es[k]), es[k]) : whole_agg_spread_walk(es[k], sp, depth + 1);
+        if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
+        if (!out && c != es[k]) {
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; j < k && out && !RAY_IS_ERR(out); j++) out = ray_list_append(out, es[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, c);
+        ray_release(c);
+        if (out && RAY_IS_ERR(out)) return out;
+    }
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+static ray_t* whole_agg_spread_walk_form(ray_t* e, ray_t** sp, int depth) {
+    if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED) ||
+        ((depth & 7) == 7 && walk_short())) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    bool head_sym = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED);
+    int kind = update_spread_kind(e, NULL);
+    if (kind == 0) { ray_retain(e); return e; }
+    bool is_agg = head_sym ? e->len == 2 && is_agg_expr(e) && !ray_env_has_lexical_local(h->i64) &&
+                             !query_head_bound(h->i64)
+                           : e->len == 2 && edge_skip_call(e);
+    /* Only the output's own aggregate and what its argument holds: an
+     * aggregate under arithmetic or an if, (+ 1 (count (eval "abc"))), is
+     * the evaluated-atom rewrite's (eval_agg_text, #3175), over each
+     * group's rows or the kept ones, not spread here as well (#3164). */
+    if (!is_agg && g_whole_agg_in_arg == 0) { ray_retain(e); return e; }
+    int hop = head_sym && is_agg ? resolve_agg_opcode(h->i64) : 0;
+    bool one = hop == OP_AVG || hop == OP_MEDIAN;   /* one row: whole_agg_one_fn */
+    bool empty = g_whole_agg_rows == 0;
+    bool runs = is_agg && whole_agg_arg_runs(es[1]);
+    /* spread only an argument that reads no row of the table by name
+     * outside an aggregate in it: one through a helper, (fold + (G v)), is
+     * reduced from the column, one value, as on the route it had */
+    bool agg = runs && (empty || (head_sym && (kind == 1 || one) &&
+                                  !whole_agg_reads_uncounted(es[1], sp[4], true)));
+    /* a numeric aggregate of an argument that runs code: a function it
+     * gives raises type (whole_agg_check_fn), (sum (eval +)) */
+    bool chk = !empty && runs && head_sym && whole_agg_num_op(hop);
+    if (agg && empty) {
+        /* not run: the empty list a pass over no row gives (#3164) */
+        ray_t* z = ray_list_new(0);
+        ray_t* w = z && !RAY_IS_ERR(z) ? ray_list_new(2) : NULL;
+        if (w && !RAY_IS_ERR(w)) w = ray_list_append(w, h);
+        if (w && !RAY_IS_ERR(w)) w = ray_list_append(w, z);
+        if (z) ray_release(z);
+        if (w && !RAY_IS_ERR(w)) w->attrs = e->attrs;
+        return w ? w : ray_error("oom", NULL);
+    }
+    if (!agg && !chk) {
+        ray_t* r = whole_agg_walk_elems(e, sp, depth, 0);
+        /* an aggregate inside a spread argument: its reads are its own */
+        if (is_agg && g_whole_agg_in_arg > 0 && r && !RAY_IS_ERR(r)) r = whole_agg_wrap(sp, 7, r);
+        return r;
+    }
+    if (agg) g_whole_agg_in_arg++;
+    ray_t* c = whole_agg_spread_walk(es[1], sp, depth + 1);
+    if (agg) g_whole_agg_in_arg--;
+    if (c && !RAY_IS_ERR(c) && chk) c = whole_agg_wrap(sp, 5, c);
+    if (c && !RAY_IS_ERR(c) && agg)
+        c = whole_agg_wrap(sp, hop == OP_COUNT ? 1 : whole_agg_reduce_slot(hop) ? whole_agg_reduce_slot(hop)
+                             : one && g_whole_agg_rows > 0 ? 3 : 0, c);
+    if (!c || RAY_IS_ERR(c)) return c ? c : ray_error("oom", NULL);
+    /* count, sum, prod and the deviations read the spread themselves:
+     * (sp[1] arg), no rows made; any other aggregate stays around its
+     * spread argument.  Not spread, an aggregate inside a spread argument
+     * closes its reads. */
+    ray_t* r;
+    if (agg && (hop == OP_COUNT || whole_agg_reduce_slot(hop))) {
+        r = c;
+        if (r->type == RAY_LIST) r->attrs = e->attrs;
+    } else {
+        r = ray_list_new(2);
+        if (r && !RAY_IS_ERR(r)) r = ray_list_append(r, h);
+        if (r && !RAY_IS_ERR(r)) r = ray_list_append(r, c);
+        if (r && !RAY_IS_ERR(r)) r->attrs = e->attrs;
+        ray_release(c);
+        if (!r) r = ray_error("oom", NULL);
+        if (!agg && g_whole_agg_in_arg > 0 && !RAY_IS_ERR(r)) r = whole_agg_wrap(sp, 7, r);
+    }
+    return r;
+}
+
 /* An aggregate over `eval` or a random value, or a count of a quoted
  * symbol, in an output the evaluator reads (#3175); see eval_agg_text. */
 enum { EVAL_AGG_EVAL = 1, EVAL_AGG_QUOTED = 2, EVAL_AGG_RANDOM = 4, EVAL_AGG_RANDOM_CALL = 8 };
@@ -23589,7 +24082,26 @@ static ray_t* eval_whole_edge_skip_v(ray_t* expr, ray_t* tbl, bool plain) {
     if (!fsk || RAY_IS_ERR(fsk) || !lsk || RAY_IS_ERR(lsk)) {
         r = ray_error("oom", NULL);
     } else {
-        ray_t* edged = edge_skip_walk(expr, &(edge_skip_ctx_t){ tbl, fsk, lsk, NULL });
+        /* an atom an argument that runs code gives: every row's (#3164);
+         * read before a first or a last in it is rewritten */
+        int64_t rows0 = g_whole_agg_rows;
+        int in0 = g_whole_agg_in_arg;
+        g_whole_agg_rows = tbl && tbl->type == RAY_TABLE ? ray_table_nrows(tbl) : -1;
+        g_whole_agg_in_arg = 0;
+        ray_t* sp[WA_SP_N] = { NULL, NULL, NULL, NULL, tbl };
+        ray_t* spread = whole_agg_spread_walk(expr, sp, 0);
+        g_whole_agg_in_arg = in0;
+        bool track = false;   /* a wrapper written: reads counted */
+        for (int k = 0; k < WA_SP_N; k++) track |= k != 4 && k != 5 && sp[k];
+        for (int k = 0; k < WA_SP_N; k++) {
+            if (k == 4) continue;   /* the table, not held */
+            if (sp[k] && !RAY_IS_ERR(sp[k])) ray_release(sp[k]); else if (sp[k]) ray_error_free(sp[k]);
+        }
+        ray_t* edged = spread;   /* an error is the answer */
+        if (spread && !RAY_IS_ERR(spread)) {
+            edged = edge_skip_walk(spread, &(edge_skip_ctx_t){ tbl, fsk, lsk, NULL });
+            ray_release(spread);
+        }
         /* (first|last X) the walk reads as the rows', X an if with an
          * effect: X once, its value's length checked (#2554) */
         bool skip = edged && !RAY_IS_ERR(edged) && edge_skip_call(edged);
@@ -23599,13 +24111,48 @@ static ray_t* eval_whole_edge_skip_v(ray_t* expr, ray_t* tbl, bool plain) {
             ray_release(edged);
             ray_release(fsk);
             ray_release(lsk);
+            g_whole_agg_rows = rows0;
             return one;
         }
+        /* the frame eval_expr_whole_column_impl pushes binds the columns
+         * whose reads count; when this call counts, the count is put back
+         * after, so a query nested in an outer one's argument keeps its own
+         * columns' reads to itself, and one that counts nothing keeps the
+         * outer's counting (a read of its columns inside the nested query
+         * counts).  A read the nested query makes of the outer's columns,
+         * (sum (+ v (eval 0))) over a table holding no v, is the outer
+         * argument's: the outer frame is listed (ray_env_row_outer) and
+         * what was read of it added back */
+        int32_t frame0 = ray_env_row_track_frame;
+        uint64_t reads0 = ray_env_row_reads;
+        uint64_t outer0 = ray_env_row_outer_reads;
+        bool listed = false;
+        ray_t* ttbl0 = g_whole_agg_track_tbl;
+        if (track) {
+            if (frame0 >= 0 && ray_env_row_outer_n < RAY_ENV_ROW_OUTER_MAX) {
+                ray_env_row_outer[ray_env_row_outer_n++] = frame0;
+                listed = true;
+            }
+            ray_env_row_track_frame = ray_env_scope_depth();
+            g_whole_agg_track_tbl = tbl;
+        }
+        /* A wrapper written spreads the atom an aggregate's argument
+         * gives itself: the text is evaluated as written, not rewritten
+         * again (eval_agg_text, #3175), whose rewrite would hide the
+         * names it reads from the binding, so (sum (eval 'c8)) binds c8
+         * only (#3164). */
         g_edge_skip_live++;
         r = !edged || RAY_IS_ERR(edged) ? (edged ? edged : ray_error("oom", NULL))
-                                        : plain ? eval_expr_whole_column_impl(edged, tbl)
+                                        : plain || track ? eval_expr_whole_column_impl(edged, tbl)
                                         : eval_agg_whole_column(edged, tbl);
         g_edge_skip_live--;
+        if (track) {
+            if (listed) ray_env_row_outer_n--;
+            ray_env_row_track_frame = frame0;
+            ray_env_row_reads = reads0 + (frame0 >= 0 ? ray_env_row_outer_reads - outer0 : 0);
+            g_whole_agg_track_tbl = ttbl0;
+        }
+        g_whole_agg_rows = rows0;
         if (edged && !RAY_IS_ERR(edged)) ray_release(edged);
     }
     if (fsk && !RAY_IS_ERR(fsk)) ray_release(fsk); else if (fsk) ray_error_free(fsk);
@@ -26175,6 +26722,9 @@ ray_t* ray_active_query_literal(int64_t sym) {
     if (!qt || qt->type != RAY_TABLE) return NULL;
     ray_t* col = group_source_column(qt, sym);
     if (!col || RAY_IS_ERR(col)) return col;
+    /* a column read by its quoted name, (eval 'v): counted as the name's
+     * lookup is (ray_env_row_reads, #3164) */
+    if (RAY_UNLIKELY(qt == g_whole_agg_track_tbl) && ray_env_row_track_frame >= 0) ray_env_row_reads++;
     /* Per-group evaluation: the group's rows, as a bare name of the
      * column is bound (ray_query_helper_value) */
     if (query_group_idx_applies(qt)) {
@@ -29120,8 +29670,13 @@ static ray_t* rw_eval_do(ray_t* e, rw_ctx_t* c, int depth) {
  * evaluated as written. */
 static ray_t* rw_eval_try(ray_t* e, rw_ctx_t* c, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
+    uint64_t reads = ray_env_row_reads;
+    uint64_t ge = atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
     ray_t* v = rw_eval_arg(es[1], c, depth);
-    return rw_force(ray_try_finish(v, es[2]));
+    /* as ray_try_fn: a failed body's reads go when the handler does not
+     * see the error (#3164) */
+    uint64_t drop = RAY_UNLIKELY(v && RAY_IS_ERR(v)) ? ray_try_body_reads(reads, ge) : 0;
+    return rw_force(ray_try_finish_reads(v, es[2], drop));
 }
 
 /* `(let name x)` with such an `if` in `x`: its value by rw_value, bound as
@@ -36464,6 +37019,29 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
         /* Expand helpers first: a pure helper around such a verb is the
          * verb, and must not be fed one cell at a time either. */
         ray_t* agg_src_expr = query_inline_helpers(agg_elems[1], tbl);
+        /* An argument whose value only its run shows, (eval 'b) or (first
+         * (guid 1)): the call beside an output the evaluator answers, once
+         * over the rows, so another output never changes it (#3164): an
+         * atom stands for every row, a vector is read whole.  enlist of a
+         * row's value stays the per-row constructor (#2735). */
+        if (whole_agg_arg_runs(agg_src_expr) &&
+            !(expr_calls_enlist(agg_src_expr, tbl) && expr_refs_row_column(agg_src_expr, tbl))) {
+            ray_t* call = ray_list_new(2);
+            if (call && !RAY_IS_ERR(call)) call = ray_list_append(call, agg_elems[0]);
+            if (call && !RAY_IS_ERR(call)) call = ray_list_append_take(call, agg_src_expr);
+            ray_release(agg_src_expr);
+            g_bind_plain_narrow = call && !RAY_IS_ERR(call);
+            agg_value = call && !RAY_IS_ERR(call) ? eval_whole_edge_skip(call, tbl) : call;
+            g_bind_plain_narrow = false;
+            if (call && !RAY_IS_ERR(call)) ray_release(call);
+            if (agg_value && !RAY_IS_ERR(agg_value) && ray_is_lazy(agg_value))
+                agg_value = ray_lazy_materialize(agg_value);
+            if (!agg_value || RAY_IS_ERR(agg_value)) {
+                ray_release(result);
+                return agg_value ? agg_value : ray_error("oom", NULL);
+            }
+            goto emit;
+        }
         ray_t* src = NULL;
         bool column_free = false;
         bool if_rows = false;   /* edge_literal_if_rows: off the column-free route */
@@ -38536,10 +39114,14 @@ static bool expr_reads_named_columns_only_at(ray_t* e, ray_t* tbl, int mode) {
 static bool expr_reads_named_columns_only_form(ray_t* e, ray_t* tbl, int mode) {
     bool lits = mode & RN_LITS;
     if (!e) return true;
-    /* the spread of an update aggregate's scalar reads what its argument reads */
+    /* the spread of an aggregate's scalar, an update's or a select's, and
+     * the first or last edge_skip_walk writes read what their argument reads */
     if (e->type == RAY_LIST && e->len == 2 && !(e->attrs & ATTR_QUOTED) &&
-        update_spread_head(((ray_t**)ray_data(e))[0]))
-        return expr_reads_named_columns_only_at(((ray_t**)ray_data(e))[1], tbl, mode);   /* not-a-table */
+        (update_spread_head(((ray_t**)ray_data(e))[0]) || whole_agg_head(((ray_t**)ray_data(e))[0]) || edge_skip_call(e))) {
+        ray_t* x = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+        if (lits && whole_agg_head(((ray_t**)ray_data(e))[0]) && whole_agg_data_operand(x, tbl)) return true;
+        return expr_reads_named_columns_only_at(x, tbl, mode);
+    }
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return lits && sym_lit_reads_named_only(e->i64, tbl);
         /* a lexical local wins over a column of its name (query locals never
@@ -38577,9 +39159,7 @@ static bool expr_reads_named_columns_only_form(ray_t* e, ray_t* tbl, int mode) {
         if ((mode & RN_EVAL) && RAY_UNLIKELY(eval_call_invariant(e, tbl))) return true;
         if (ray_len(e) == 2 && el[0] && el[0]->type == RAY_VARY &&
             ((ray_vary_fn)(uintptr_t)el[0]->i64 == edge_arm ||
-             (ray_vary_fn)(uintptr_t)el[0]->i64 == edge_try_body ||
-             (ray_vary_fn)(uintptr_t)el[0]->i64 == first_cond_fn ||
-             (ray_vary_fn)(uintptr_t)el[0]->i64 == last_cond_fn))
+             (ray_vary_fn)(uintptr_t)el[0]->i64 == edge_try_body))
             return expr_reads_named_columns_only_at(el[1], tbl, mode);
         /* A generated exact read carries its own source slot. */
         if (ray_len(e) == 3 && keyless_exact_head(el[0]) &&
@@ -38594,6 +39174,30 @@ static bool expr_reads_named_columns_only_form(ray_t* e, ray_t* tbl, int mode) {
              * something else is a call, judged below. */
             if (lit_is_quote_head(el[0]))
                 return el[1] && el[1]->type == -RAY_SYM && sym_lit_reads_named_only(el[1]->i64, tbl);
+        }
+        /* (eval 'c) or (resolve (quote c)), the builtin known by identity
+         * given a symbol literal: the value of that one name, judged as
+         * the literal is (sym_lit_reads_named_only) and kept by it, so a
+         * lone (sum (resolve 'c1)) binds c1, not every column (#3164); and
+         * (eval 5) is the atom.  Text, a form or a name read at run time
+         * still declines below. */
+        ray_t* evf = lits && ray_len(e) == 2 ? lit_named_builtin(el[0]) : NULL;
+        if (lit_fn_evals_name(evf)) {
+            int64_t id = lit_quoted_sym(el[1]);
+            /* eval of a quoted name that names no column is that symbol,
+             * whatever a binding of the name holds: (eval 'D), D a global
+             * dict, reads nothing (resolve reads the binding, judged as
+             * the bare name is) */
+            if (id >= 0 && evf->type == RAY_UNARY && !ray_sym_is_dotted(id) && !(tbl && tbl_has_col(tbl, id)))
+                return true;
+            if (id >= 0 && sym_lit_reads_named_only(id, tbl)) return true;
+            /* resolve of a name holding a container (a dict of vectors) is
+             * judged as the bare name is: a value in it may be called
+             * where the walk cannot see, (at (at (resolve 'D) 'k) 1).  As
+             * an aggregate's operand it is data (whole_agg_data_operand). */
+            if (id >= 0) return false;
+            ray_t* x = el[1];
+            if (x && x->type < 0 && x->type != -RAY_SYM && x->type != -RAY_STR) return true;
         }
         /* With symbol literals taken as data, every call must be to a
          * builtin known by identity (lit_call_sees_all): a head computed
@@ -38656,6 +39260,8 @@ _Thread_local int ray_query_refs_fail_for_test;
 #endif
 
 static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n) {
+    bool plain_narrow = g_bind_plain_narrow;
+    g_bind_plain_narrow = false;   /* this binding's only, not a nested query's */
     int64_t nc = ray_table_ncols(tbl);
     if (nc <= 0) return NULL;
     ray_query_bind_t index = ray_env_query_bind_begin();
@@ -38668,7 +39274,7 @@ static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n
     bool lits = false;                        /* judged with the symbol literals as data */
     for (int64_t c = 0; c < nc; c++) {
         int64_t cn = ray_table_col_name(tbl, c);
-        if (narrow && ray_table_get_col_enc_idx(tbl, c)) {
+        if (narrow && (plain_narrow || ray_table_get_col_enc_idx(tbl, c))) {
             if (n_refs < 0) {
                 for (int64_t e = 0; e < n && narrow; e++)
                     narrow = expr_reads_named_columns_only_at(exprs[e], tbl, RN_EVAL);
@@ -40050,6 +40656,28 @@ static ray_t* grouped_output_nested_agg_form(ray_t* expr, bool inside_agg) {
  * own scope and is not descended. */
 static bool sym_is_row_global(ray_t* e, ray_t* tbl);         /* defined below */
 static bool head_reads_rows_elementwise(ray_t* e);
+
+/* expr_reads_rows_outside_agg less what a run counts itself: a column
+ * named bare is read through the frame whose reads count
+ * (ray_env_row_reads), so whether it is read is what the run did, not
+ * the spelling: (try (+ v (raise 'z)) (fn [x] (eval 5))) reads no row
+ * when its body fails (#3164).  A global as long as the table read
+ * elementwise, or a dotted path, is no read the count sees: still judged
+ * by name. */
+static bool whole_agg_reads_uncounted(ray_t* e, ray_t* tbl, bool elementwise) {
+    if (!e) return false;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED) && !ray_sym_is_dotted(e->i64) && tbl_has_col(tbl, e->i64))
+        return false;
+    if (e->type != RAY_LIST) return expr_reads_rows_outside_agg(e, tbl, elementwise);
+    if (elementwise && sym_is_row_global(e, tbl)) return true;
+    if (e->len < 1) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (select_alias_skip_form(el[0]) || is_agg_expr(e)) return false;
+    bool ew = head_reads_rows_elementwise(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (whole_agg_reads_uncounted(el[i], tbl, ew)) return true;
+    return false;
+}
 
 static bool expr_reads_rows_outside_agg(ray_t* e, ray_t* tbl, bool elementwise) {
     if (!e) return false;
@@ -49364,6 +49992,8 @@ static ray_t* query_run_in_order(ray_t* dict, bool upd, ray_t* (*run)(ray_t**, i
 }
 
 ray_t* ray_select(ray_t** args, int64_t n) {
+    ray_t* untracked = query_untracked(ray_select, args, n);
+    if (RAY_UNLIKELY(untracked != NULL)) return untracked;
     if (n == 1) {
         ray_t* bad = select_output_twice(args[0]);
         if (bad) return bad;
@@ -52180,6 +52810,13 @@ static ray_t* fv_subst_form(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
         /* one value is spread as an atom, and over no row nothing is read,
          * whatever the table's length: both keep their answers */
         if (b->len == 1 || nr == 0 || (fc->proj && b->len != nr)) { ray_retain(e); return e; }
+        /* the name's value is taken here, not read by the evaluator: a
+         * read of it, counted as the evaluator's would be, so a query
+         * nested in an argument whose reads count reads the outer
+         * query's column it names, (sum (+ v (eval 0))) over a table
+         * holding no v (#3164) */
+        if (RAY_UNLIKELY(ray_env_row_track_frame >= 0) && e->type == -RAY_SYM)
+            (void)ray_env_get_read(e->i64, false);
         if (b->len != nr && fc->agg_vf) {
             ray_t* c = ray_list_new(2);
             if (c && !RAY_IS_ERR(c)) c = ray_list_append_take(c, fc->agg_vf);
@@ -77310,7 +77947,8 @@ by_dict_done:
                                     : empty_inner && first_effect(empty_inner) && first_whole_effect(empty_inner, eval_tbl)
                                     ? first_empty_effect(empty_inner, eval_tbl)
                                     : at_row0 ? eval_expr_per_row_impl(expr, eval_tbl, 1)
-                                    : nested
+                                    : nested ||
+                                      (nrows == 0 && expr_agg && whole_agg_out_runs(expr))   /* not run over no row (#3164) */
                                     ? (RAY_UNLIKELY(one_value && expr_agg) && (col = agg_call_if_one_whole(expr, eval_tbl, nrows))
                                        ? col : select_nested_whole(dict_elems[i + 1], expr, eval_tbl, nrows, plan, kid, computed))   /* #1674, #1673, #2512 */
                                     : (whole_verb || one_value || (prior_whole && nrows > 0))
@@ -82599,6 +83237,8 @@ static __attribute__((noinline, cold)) ray_t* ray_update_qfa(ray_t** args, int64
 }
 
 ray_t* ray_update(ray_t** args, int64_t n) {
+    ray_t* untracked = query_untracked(ray_update, args, n);
+    if (RAY_UNLIKELY(untracked != NULL)) return untracked;
     if (n == 1) {   /* outputs in written order (#2804) */
         ray_t* r = query_run_in_order(args[0], true, ray_update);
         if (RAY_UNLIKELY(r != NULL)) return r;
@@ -92208,6 +92848,8 @@ static __attribute__((noinline)) ray_t* delete_run(ray_t** args, int64_t n) {
     return r;
 }
 ray_t* ray_delete(ray_t** args, int64_t n) {
+    ray_t* untracked = query_untracked(ray_delete, args, n);
+    if (RAY_UNLIKELY(untracked != NULL)) return untracked;
     if (n < 1) return ray_error("arity", "delete: expects a query dict, got %lld args", (long long)n);
     size_t kept;
     ray_t* deep = query_enter(args, n, "delete", &kept);
