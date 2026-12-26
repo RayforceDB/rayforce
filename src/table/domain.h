@@ -304,15 +304,16 @@ typedef struct {
 bool ray_sym_domain_ix_info(ray_sym_domain_t* dom, ray_sym_domain_ix_info_t* out);
 
 /* What the record index guarantees, and where it stops (domain.c):
- *   - An index is taken only for the very file it was written for: the
- *     inode, the modification and status-change times and the size it
- *     records match the file mapped.  The status-change time cannot be set
- *     back by a writer, so an in-place rewrite, even with its modification
- *     time restored, is not taken for the same file.  Any other index —
- *     another file of the name, the file grown or rewritten by a writer
- *     that left the index as it was, an earlier format — is not used: the
- *     open walks every record once and writes the index anew.  Where the
- *     platform has no such identity (Windows, WASM) every open walks.
+ *   - An index is taken when its entry count and the end of their records
+ *     are the mapped file's; which file it was written for is not compared,
+ *     so a root copied or restored whole keeps its index.  While the path
+ *     names another file than the one mapped (a root moved into place
+ *     meanwhile; one stat), the index at the path is not taken for the
+ *     mapped file and one built from the mapped file is not saved there.
+ *     Where the platform has no file identity (Windows, WASM) the path is
+ *     not checked.  Any other index (another count or end, an earlier
+ *     format) is not used: the open walks every record once and writes the
+ *     index anew.
  *   - The symfile and its index are ours: an index taken is read as
  *     written, its blocks and the records they name are not checked. */
 

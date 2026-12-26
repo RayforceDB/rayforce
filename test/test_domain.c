@@ -5620,6 +5620,179 @@ static test_result_t test_domain_index_extend_prefix(void) {
     PASS();
 }
 
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+/* A root rebuilt elsewhere and moved into place while this process reads
+ * its symfile: the hook moves the old root aside and the new one in right
+ * after the old symfile is mapped.  The new symfile holds the old one's
+ * strings in another order (the same count and size, other record lengths),
+ * so the index of either covers the other by its count and end. */
+static char g_swap_root[512], g_swap_new[512], g_swap_old[512];
+static int g_swap_armed;
+static void dom_swap_hook(int ev, const char* path) {
+    (void)path;
+    if (ev != RAY_SYM_DOMAIN_EV_MAPPED || !g_swap_armed) return;
+    g_swap_armed = 0;
+    if (rename(g_swap_root, g_swap_old) == 0) (void)rename(g_swap_new, g_swap_root);
+}
+static void swap_clean(const char* dir) {
+    static const char* const names[] = { "s.sym", "s.sym.lk", "s.sym.ix", "s.sym.ixh" };
+    char p[600];
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        snprintf(p, sizeof p, "%s/%s", dir, names[i]);
+        unlink(p);
+    }
+    rmdir(dir);
+}
+/* A root at `dir` holding the symfile of `v`, indexed (by an open) when `ix`. */
+static bool swap_root_make(const char* dir, const ix_vocab_t* v, int64_t n, bool ix) {
+    char p[600], ip[600];
+    swap_clean(dir);
+    snprintf(p, sizeof p, "%s/s.sym", dir);
+    snprintf(ip, sizeof ip, "%s/s.sym.ix", dir);
+    if (mkdir(dir, 0755) != 0 || !ix_write_vocab(p, v, n)) return false;
+    if (ix) {
+        ray_sym_domain_t* d = ray_sym_domain_open(p);
+        if (!d) return false;
+        ray_sym_domain_release(d);
+    }
+    return ix_exists(ip) == ix;
+}
+static void swap_paths(void) {
+    snprintf(g_swap_root, sizeof g_swap_root, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_swr"));
+    snprintf(g_swap_new, sizeof g_swap_new, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_swn"));
+    snprintf(g_swap_old, sizeof g_swap_old, "%s", ray_test_tmp(TMP_DOM_SYM_PATH_LIT "_swo"));
+}
+static void swap_clean_all(void) {
+    swap_clean(g_swap_root);
+    swap_clean(g_swap_new);
+    swap_clean(g_swap_old);
+}
+/* The strings at rows `rows` of `d` are those of `v`, exactly. */
+static bool swap_rows(ray_sym_domain_t* d, const ix_vocab_t* v, const int64_t* rows, int nr) {
+    for (int k = 0; k < nr; k++) {
+        ray_t* s = ray_sym_domain_str(d, rows[k]);
+        size_t l = v->l[rows[k]];
+        if (!s || ray_str_len(s) != l || memcmp(ray_str_ptr(s), v->s[rows[k]], l) != 0) return false;
+    }
+    return true;
+}
+
+/* An open of the old root's symfile while the new root moves in: the open
+ * reads the file it mapped, the index it builds is not saved beside the new
+ * symfile, and the next opens read the new file, from the new root's own
+ * index when it brought one.  Old root without and with an index, new root
+ * without and with one; and a small old file (no index kept) with a new
+ * root that has one, which stays. */
+static test_result_t test_domain_index_root_swap(void) {
+    setenv("RAY_SYM_INDEX_MIN", "0", 1);
+    enum { N = 1000 };
+    static const int64_t rows[] = { 1, 2, 27, 28, 29, 500, 998, 999 };
+    swap_paths();
+    char sym[600], ixp[600], nixp[600];
+    snprintf(sym, sizeof sym, "%s/s.sym", g_swap_root);
+    snprintf(ixp, sizeof ixp, "%s/s.sym.ix", g_swap_root);
+    snprintf(nixp, sizeof nixp, "%s/s.sym.ix", g_swap_new);
+    for (int c = 0; c < 5; c++) {
+        bool old_ix = c == 1 || c == 3, new_ix = c >= 2;
+        int64_t nn = c == 4 ? 2 * N : N;
+        ix_gen(&ix_va, "sw", N);
+        if (c == 4) {
+            ix_gen(&ix_vb, "big", nn);
+        } else {
+            ix_vb.n = N;
+            ix_vb.s[0][0] = 0;
+            ix_vb.l[0] = 0;
+            for (int64_t i = 1; i < N; i++) ix_set(&ix_vb, i, ix_va.s[N - i]);
+        }
+        swap_clean_all();
+        TEST_ASSERT(swap_root_make(g_swap_root, &ix_va, N, old_ix), "old root");
+        TEST_ASSERT(swap_root_make(g_swap_new, &ix_vb, nn, new_ix), "new root");
+        long nix = new_ix ? ix_read(nixp, ix_buf2, sizeof ix_buf2) : -1;
+        TEST_ASSERT(!new_ix || (nix > 0 && (size_t)nix < sizeof ix_buf2), "new root's index");
+        char min[32];
+        if (c == 4) {   /* the old file below the size that keeps an index */
+            snprintf(min, sizeof min, "%zu", ix_strl(&ix_va, N, ix_sym, NULL) + 1);
+            setenv("RAY_SYM_INDEX_MIN", min, 1);
+        }
+        g_swap_armed = 1;
+        ray_sym_domain_test_hook(dom_swap_hook);
+        ray_sym_domain_t* d = ray_sym_domain_open(sym);
+        ray_sym_domain_test_hook(NULL);
+        setenv("RAY_SYM_INDEX_MIN", "0", 1);
+        TEST_ASSERT_EQ_I(g_swap_armed, 0);
+        if (!d) FAILF("case %d: the old file did not open", c);
+        bool held = ray_sym_domain_count(d) == N && swap_rows(d, &ix_va, rows, 8) &&
+                    ix_check_all(d, &ix_va, N);
+        ray_sym_domain_release(d);
+        if (!held) FAILF("case %d: the open misread the file it mapped", c);
+        long now = ix_read(ixp, ix_buf, sizeof ix_buf);
+        if (new_ix ? now != nix || memcmp(ix_buf, ix_buf2, (size_t)nix) != 0 : now >= 0)
+            FAILF("case %d: the new root's index changed (%ld bytes)", c, now);
+        for (int k = 0; k < 2; k++) {   /* the new file: walked or by its index, then by its index */
+            d = ray_sym_domain_open(sym);
+            if (!d) FAILF("case %d: the new file did not open", c);
+            bool ok = ray_sym_domain_count(d) == nn && swap_rows(d, &ix_vb, rows, 8) &&
+                      ix_check_all(d, &ix_vb, nn);
+            bool from = ix_info(d).from_index;
+            ray_sym_domain_release(d);
+            if (!ok) FAILF("case %d: open %d misread the new file", c, k);
+            if (from != (new_ix || k == 1)) FAILF("case %d: open %d from_index %d", c, k, (int)from);
+        }
+    }
+    swap_clean_all();
+    unsetenv("RAY_SYM_INDEX_MIN");
+    PASS();
+}
+
+/* A held domain catching up with its grown file while the new root moves
+ * in: the new root's symfile has the same prefix and the grown file's tail
+ * in another order (its index matches the held prefix).  The growth is read
+ * from the grown file, not through the new root's index. */
+static test_result_t test_domain_index_root_swap_extend(void) {
+    setenv("RAY_SYM_INDEX_MIN", "0", 1);
+    enum { N = 1000, M = 60 };
+    static const int64_t rows[] = { 1, 999, N, N + 1, N + 29, N + M - 2, N + M - 1 };
+    swap_paths();
+    char sym[600];
+    snprintf(sym, sizeof sym, "%s/s.sym", g_swap_root);
+    ix_gen(&ix_va, "se", N + M);
+    ix_vb = ix_va;
+    for (int64_t j = 0; j < M; j++) ix_set(&ix_vb, N + j, ix_va.s[N + M - 1 - j]);
+    swap_clean_all();
+    TEST_ASSERT(swap_root_make(g_swap_root, &ix_va, N, true), "old root");
+    TEST_ASSERT(swap_root_make(g_swap_new, &ix_vb, N + M, true), "new root");
+    ray_sym_domain_t* d = ray_sym_domain_open(sym);
+    TEST_ASSERT_NOT_NULL(d);
+    TEST_ASSERT(swap_rows(d, &ix_va, rows, 2), "held prefix");
+    const char* tail[M];
+    for (int j = 0; j < M; j++) tail[j] = ix_va.s[N + j];
+    TEST_ASSERT(dom_raw_append(sym, tail, M, -1), "growth in place");
+    g_swap_armed = 1;
+    ray_sym_domain_test_hook(dom_swap_hook);
+    ray_sym_domain_t* again = ray_sym_domain_open(sym);
+    ray_sym_domain_test_hook(NULL);
+    TEST_ASSERT_EQ_I(g_swap_armed, 0);
+    if (again != d) {
+        if (again) ray_sym_domain_release(again);
+        ray_sym_domain_release(d);
+        FAILF("the grown file was not taken as growth");
+    }
+    bool ok = ray_sym_domain_count(d) == N + M && swap_rows(d, &ix_va, rows, 7) &&
+              ix_check_all(d, &ix_va, N + M);
+    ray_sym_domain_release(again);
+    ray_sym_domain_release(d);
+    if (!ok) FAILF("the growth misread");
+    d = ray_sym_domain_open(sym);
+    TEST_ASSERT_NOT_NULL(d);
+    ok = swap_rows(d, &ix_vb, rows, 7) && ix_check_all(d, &ix_vb, N + M);
+    ray_sym_domain_release(d);
+    TEST_ASSERT(ok, "the new file");
+    swap_clean_all();
+    unsetenv("RAY_SYM_INDEX_MIN");
+    PASS();
+}
+#endif
+
 /* The domain scenarios that reopen, extend, flush and build lookups, run
  * once more with every symfile indexed. */
 static test_result_t test_domain_index_scenarios(void) {
@@ -5654,6 +5827,10 @@ const test_entry_t domain_entries[] = {
     { "domain/index_refresh_in_place",  test_domain_index_refresh_in_place,  domain_setup, domain_teardown },
     { "domain/index_new_file_removes",  test_domain_index_new_file_removes,  domain_setup, domain_teardown },
     { "domain/index_extend_prefix",     test_domain_index_extend_prefix,     domain_setup, domain_teardown },
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+    { "domain/index_root_swap",         test_domain_index_root_swap,         domain_setup, domain_teardown },
+    { "domain/index_root_swap_extend",  test_domain_index_root_swap_extend,  domain_setup, domain_teardown },
+#endif
     { "domain/inplace_rewrite",         test_domain_inplace_rewrite,         domain_setup, domain_teardown },
     { "domain/index_scenarios",         test_domain_index_scenarios,         domain_setup, domain_teardown },
     { "domain/private", test_domain_private, domain_setup, domain_teardown },

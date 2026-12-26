@@ -187,14 +187,17 @@ typedef struct dom_retired_map_s {
  * The table is persisted next to the symfile, in `<symfile>.ix`, so that
  * opening a domain reads neither the records nor the table: only the 128-byte
  * header; the blocks are mapped and paged in as entries are read.  An index
- * is used only for the very file it was written for: the inode, the
- * modification and status-change times and the size it records match the
- * mapped file's.  Anything else (another file of the name, the file grown
- * or rewritten by a writer that left the index as it was, an earlier
- * format) is not used: the open walks every record once, reading the file
- * in large explicit reads (dom_src_t), and writes the index anew.  The
- * symfile and its index are ours: an index that names the file is read as
- * written, with no check of its blocks or of the records.
+ * is used when its entry count and the end of their records are the mapped
+ * file's, in this format; which file it was written for is not compared (a
+ * root copied or restored keeps its index), but the path must still name
+ * the file mapped (one stat, dom_path_is_mapped): a root moved into place
+ * meanwhile brings its own index, which is not used for the old file, and
+ * an index built from the old file is not saved beside the new one.
+ * Anything else (no index, another count or end, an earlier format) is not
+ * used: the open walks every record once, reading the file in large
+ * explicit reads (dom_src_t), and writes the index anew.  The symfile and
+ * its index are ours: an index taken is read as written, with no check of
+ * its blocks or of the records.
  *
  * The index file (all integers little-endian):
  *
@@ -910,7 +913,7 @@ static inline const uint8_t* dom_blk_entry(const uint8_t* map, const dom_blk_t* 
     return p + 4;
 }
 
-static void dom_blk_save(const char* path, const uint8_t* map, size_t map_size,
+static bool dom_blk_save(const char* path, const uint8_t* map, size_t map_size,
                          const dom_blk_t* b, const ray_file_id_t* id);
 static size_t dom_ix_min(void);
 
@@ -1168,6 +1171,20 @@ static dom_blk_t* dom_ix_load(const char* path, size_t size, int64_t count,
     return b;
 }
 
+/* Whether `path` still names the file of identity `id`, the symfile this
+ * process mapped: one stat, no read.  Another inode is a root rebuilt
+ * elsewhere and moved into place since the map.  True where the platform
+ * keeps no file identity (Windows, WASM). */
+static bool dom_path_is_mapped(const char* path, const ray_file_id_t* id) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    struct stat st;
+    return !id->valid || (stat(path, &st) == 0 && (uint64_t)st.st_ino == id->ino);
+#else
+    (void)path; (void)id;
+    return true;
+#endif
+}
+
 /* Write `bytes` zero bytes to f. */
 static bool dom_write_zeros(FILE* f, uint64_t bytes) {
     static const uint8_t z[4096];
@@ -1217,11 +1234,12 @@ static bool dom_write_blocks(FILE* f, const uint64_t* ck, const dom_lsrc_t* ls, 
  * its first `count` entries, ending at byte `end`, with checkpoints
  * ck[0..n) and the entries' lengths (ls); claimed as the index of the file
  * of identity `id` when given (and of the size `end`); with room for a
- * quarter more blocks; to a temporary file renamed over the index.  Best
- * effort: the index is a cache. */
-static bool dom_ix_save_only(const char* path, const uint8_t* map, size_t map_size,
-                             const uint64_t* ck, int64_t n, const dom_lsrc_t* ls,
-                             int64_t count, uint64_t end, const ray_file_id_t* id) {
+ * quarter more blocks; to a temporary file renamed over the index, unless
+ * the path names a file other than that of `id` by then.  Best effort: the
+ * index is a cache. */
+static bool dom_ix_save(const char* path, const uint8_t* map, size_t map_size,
+                        const uint64_t* ck, int64_t n, const dom_lsrc_t* ls,
+                        int64_t count, uint64_t end, const ray_file_id_t* id) {
     if (!path || count <= 0 || n != dom_ck_count(count) || end > map_size || map_size < 12 ||
         ck[0] != dom_rec0_of(map) ||
         ck[n - 1] >= end || (ls->na > 0 && !ls->pb) || (ls->na < count && !ls->lb))
@@ -1248,16 +1266,10 @@ static bool dom_ix_save_only(const char* path, const uint8_t* map, size_t map_si
               dom_write_blocks(f, ck, ls, count, 0, n) &&
               dom_write_zeros(f, (x.cap - (uint64_t)n) * sizeof(dom_ixb_t));
     if (f && fclose(f) != 0) ok = false;
+    if (ok && id && !dom_path_is_mapped(path, id)) ok = false;
     if (ok) ok = ray_file_rename(tp, ip) == RAY_OK;
     if (!ok && f) remove(tp);
     return ok;
-}
-
-/* The index written whole (dom_ix_save_only). */
-static void dom_ix_save(const char* path, const uint8_t* map, size_t map_size,
-                        const uint64_t* ck, int64_t n, const dom_lsrc_t* ls,
-                        int64_t count, uint64_t end, const ray_file_id_t* id) {
-    (void)dom_ix_save_only(path, map, map_size, ck, n, ls, count, end, id);
 }
 
 /* A writer's refresh of the index of `path` after it appended (`count`
@@ -1298,7 +1310,7 @@ static void dom_ix_refresh(const char* path, const uint64_t* ck, int64_t n,
     }
     if (f && fclose(f) != 0) app = false;
     /* the index out of slots, or not this process's: written whole */
-    if (!app) (void)dom_ix_save_only(path, map, size, ck, n, ls, count, end, stamp ? &id : NULL);
+    if (!app) (void)dom_ix_save(path, map, size, ck, n, ls, count, end, stamp ? &id : NULL);
     ray_vm_unmap_file(map, size);
 }
 
@@ -1310,19 +1322,20 @@ static void dom_ix_save_file(const char* path, const uint64_t* ck, int64_t n,
     void* map = ray_vm_map_file_id(path, &size, &id);
     if (!map) return;
     dom_lsrc_t ls = { NULL, 0, lens };
-    dom_ix_save(path, (const uint8_t*)map, size, ck, n, &ls, count, end, &id);
+    (void)dom_ix_save(path, (const uint8_t*)map, size, ck, n, &ls, count, end, &id);
     ray_vm_unmap_file(map, size);
 }
 
 /* The index of the table `b` (its own blocks, from a walk): written whole. */
-static void dom_blk_save(const char* path, const uint8_t* map, size_t map_size,
+static bool dom_blk_save(const char* path, const uint8_t* map, size_t map_size,
                          const dom_blk_t* b, const ray_file_id_t* id) {
     uint64_t* ck = (uint64_t*)ray_sys_alloc((size_t)b->n * sizeof(uint64_t));
-    if (!ck) return;
+    if (!ck) return false;
     for (int64_t k = 0; k < b->n; k++) ck[k] = b->ib[k].off;
     dom_lsrc_t ls = { b->ib, b->count, NULL };
-    dom_ix_save(path, map, map_size, ck, b->n, &ls, b->count, b->end, id);
+    bool ok = dom_ix_save(path, map, map_size, ck, b->n, &ls, b->count, b->end, id);
     ray_sys_free(ck);
+    return ok;
 }
 
 void ray_sym_domain_index_save(const char* path, const uint64_t* ckpt, int64_t n,
@@ -1383,9 +1396,11 @@ static int64_t dom_map_count(const uint8_t* m, const ray_file_id_t* id, int64_t 
 /* The block table of the mapped image of `d` (its `count` entries per the
  * header): from the index file when it covers the image, else by one walk of
  * the `count` records (read with explicit reads, dom_src_t), the index then
- * written for the file.  Bytes past the last record are ignored (a torn
- * append's tail).  False when a read of the file fails, when the records
- * run past its end (a truncated file), or on OOM. */
+ * written for the file; while the path names another file than the one
+ * mapped (dom_path_is_mapped), the index at the path is neither taken nor
+ * replaced.  Bytes past the last record are ignored (a torn append's tail).
+ * False when a read of the file fails, when the records run past its end (a
+ * truncated file), or on OOM. */
 static bool dom_index_image(ray_sym_domain_t* d, int64_t count) {
     const uint8_t* map = (const uint8_t*)d->map;
     size_t size = d->map_size;
@@ -1393,6 +1408,11 @@ static bool dom_index_image(ray_sym_domain_t* d, int64_t count) {
     void* ixm = NULL;
     size_t ixs = 0;
     dom_blk_t* b = dom_ix_load(d->path, size, count, &ixm, &ixs, &hx);
+    if (b && !dom_path_is_mapped(d->path, &d->map_id)) {   /* another file's index */
+        ray_sys_free(b);
+        ray_vm_unmap_file(ixm, ixs);
+        b = NULL;
+    }
     bool have = b != NULL;
     if (have) {
         dom_keep_map(d, ixm, ixs);
@@ -1416,10 +1436,11 @@ static bool dom_index_image(ray_sym_domain_t* d, int64_t count) {
     d->ix_end = have ? size : 0;
     d->ix_covered = have ? count : 0;
     if (!have && count > 0 && b->end >= dom_ix_min()) {
-        dom_blk_save(d->path, map, size, b, &d->map_id);
-        d->ix_count = count;
-        d->ix_end = b->end;
-    } else if (!have && b->end < dom_ix_min()) {
+        if (dom_blk_save(d->path, map, size, b, &d->map_id)) {
+            d->ix_count = count;
+            d->ix_end = b->end;
+        }
+    } else if (!have && b->end < dom_ix_min() && dom_path_is_mapped(d->path, &d->map_id)) {
         ray_sym_domain_index_remove(d->path);   /* one left by a larger file of the name */
     }
     return true;
@@ -1500,6 +1521,12 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
     memset(&nhx, 0, sizeof(nhx));
     for (int pass = 0; ok && pass < 2; pass++) {
         nb = pass == 0 ? dom_ix_load(d->path, map_size, fresh_count, &nixm, &nixs, &nhx) : NULL;
+        if (nb && !dom_path_is_mapped(d->path, &nid)) {   /* another file's index */
+            ray_sys_free(nb);
+            ray_vm_unmap_file(nixm, nixs);
+            nixm = NULL;
+            nb = NULL;
+        }
         if (pass == 0 && !nb) pass = 1;
         if (!nb) {
             nb = dom_blk_new(fresh_count, true);
@@ -4557,7 +4584,7 @@ ray_err_t ray_sym_domain_compress(const char* path) {
         if (zmap) {
             /* the lengths are the strings', as before: the old table's */
             dom_lsrc_t ls = { b->ib, count, NULL };
-            dom_ix_save(rpath, zmap, zsize, ck, n, &ls, count, zsize, &zid);
+            (void)dom_ix_save(rpath, zmap, zsize, ck, n, &ls, count, zsize, &zid);
             ray_vm_unmap_file((void*)zmap, zsize);
         }
     }
