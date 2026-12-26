@@ -5435,7 +5435,11 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                     return ray_error("type", "aggregate: element type not admitted for this aggregation, got %s", ray_type_name(et));
                 }
             }
-            ray_t* result = exec_reduction(g, op, input);
+            ray_t* result = NULL;
+            if (RAY_UNLIKELY(OP_NESTED_SPREAD(op)))
+                result = select_nested_reduce(op->opcode, input, g->selection
+                         ? ray_rowsel_meta(g->selection)->total_pass : ray_table_nrows(g->table));
+            if (!result) result = exec_reduction(g, op, input);
             if (own_input) exec_release_tmp(g, input);
             return result;
         }

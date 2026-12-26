@@ -39357,13 +39357,18 @@ static int select_fallback_has_agg_form(ray_t* expr) {
  * rows' length is its column, another length the length error, as
  * (take [1] (count t)) gave [1 1 1] over three rows, not [1 1 1] in each. */
 static _Thread_local const int64_t* g_bound_aggs;
+static _Thread_local ray_t* const* g_bound_agg_calls;
 static _Thread_local int g_n_bound_aggs;
+static ray_t* bound_agg_call(int64_t id) {
+    for (int i = 0; i < g_n_bound_aggs; i++)
+        if (g_bound_aggs[i] == id) return g_bound_agg_calls[i];
+    return NULL;
+}
 static bool expr_reads_bound_agg(ray_t* e, int depth) {
     if (!e || depth > 64) return false;
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return false;
-        for (int i = 0; i < g_n_bound_aggs; i++) if (g_bound_aggs[i] == e->i64) return true;
-        return false;
+        return bound_agg_call(e->i64) != NULL;
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
     ray_t** el = (ray_t**)ray_data(e);
@@ -51932,6 +51937,100 @@ static int update_spread_kind(ray_t* e, const int64_t* ids) {
     }
 }
 
+/* A mixed keyless projection reduces a direct inner aggregate's atom
+ * once per kept row (#3179). The scalar bind may already have taken the
+ * inner aggregate (e.g. count of a free vector beside a row column). */
+static bool select_nested_spread(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* a = es[1];
+    if (a->type == RAY_LIST && a->len == 2 && !(a->attrs & ATTR_QUOTED)) {
+        ray_t* h = ((ray_t**)ray_data(a))[0];
+        if (!is_agg_expr(a) || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
+            query_head_col_hides(tbl, h->i64)) return false;
+    } else {
+        if (!g_n_bound_aggs || a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED)) return false;
+        ray_t* call = bound_agg_call(a->i64);
+        if (!call || call->len != 2) return false;
+    }
+    return update_spread_kind(e, NULL) == 1 && !query_head_bound(es[0]->i64) &&
+           !query_head_col_hides(tbl, es[0]->i64);
+}
+
+/* Borrow x. Collections, text and functions keep the direct call's rules.
+ * Fold the multiplicity without allocating a column of identical atoms. */
+ray_t* select_nested_reduce(uint16_t op, ray_t* x, int64_t n) {
+    if (x->type >= 0 || x->type == -RAY_STR || !agg_type_admitted(op, -x->type)) return NULL;
+    if (op == OP_COUNT) return ray_i64(n);
+    if (ray_atom_is_null_fn(x)) n = 0;
+    bool fp = x->type == -RAY_F64 || x->type == -RAY_F32;
+    if (op == OP_SUM || op == OP_PROD) {
+        if (fp) {
+            double v = as_f64(x);
+            return ray_f64(ray_f64_fin(op == OP_PROD ? pow(v, (double)n) : n ? v * n : 0));
+        }
+        uint64_t v = x->type == -RAY_BOOL ? x->b8 : (uint64_t)as_i64(x);
+        if (op == OP_PROD) {
+            uint64_t p = 1;
+            for (; n; n >>= 1, v *= v) if (n & 1) p *= v;
+            return ray_i64((int64_t)p);
+        }
+        int64_t sum = (int64_t)(v * (uint64_t)n);
+        return x->type == -RAY_TIME ? ray_time(sum) :
+               x->type == -RAY_TIMESPAN ? ray_timespan(sum) : ray_i64(sum);
+    }
+    /* Every deviation from the repeated value is zero. */
+    bool missing;
+    double v = ray_var_final(op, n, 0, 0, fp, 0, &missing);
+    ray_t* r = missing ? ray_typed_null(-RAY_F64) : ray_f64(v);
+    return x->type == -RAY_TIMESPAN && (op == OP_STDDEV || op == OP_STDDEV_POP)
+         ? ray_timespan_of_f64_atom(r) : r;
+}
+
+/* fv_expr inlines helpers before replacing free vectors. Keep the original
+ * outputs borrowed across that rewrite, including any further planner passes.
+ * An independent select starts without SELECT_FREE_VECS_PLANNED. */
+static _Thread_local ray_t* g_fv_source;
+
+static ray_t* select_with_free_vectors(ray_t* dict, ray_t* engine, unsigned plan) {
+    ray_t* prev = g_fv_source;
+    g_fv_source = dict;
+    ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_FREE_VECS_PLANNED);
+    g_fv_source = prev;
+    ray_release(engine);
+    return fv_strip_private(r);
+}
+
+/* Both the written output and its expansion must be direct reductions. */
+static bool select_nested_output(ray_t* src, ray_t* tbl, unsigned plan, int64_t kid) {
+    if (!select_nested_spread(src, tbl)) return false;
+    if (!(plan & SELECT_FREE_VECS_PLANNED)) return true;
+    ray_t* original = ray_dict_probe_sym_borrowed(g_fv_source, kid);
+    return !original || original == src || select_nested_spread(original, tbl);
+}
+
+static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrows,
+                                  unsigned plan, int64_t kid) {
+    if (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl)))
+        return eval_whole_edge_skip_v(e, tbl, eval_agg_out_plain(e, tbl));
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* fn = agg_head_fn(es[0]->i64);
+    ray_retain(fn);
+    ray_t* x = eval_whole_edge_skip(es[1], tbl);
+    ray_t* r = x;
+    if (x && !RAY_IS_ERR(x)) {
+        r = select_nested_reduce(agg_kernel_of_fn(fn), x, nrows);
+        if (!r) {
+            /* A direct builtin call on a vector cell can defer its reduction. */
+            r = ray_sig_note(ray_fn_name(fn), ((ray_unary_fn)(uintptr_t)fn->i64)(x));
+            if (ray_is_lazy(r)) r = ray_lazy_materialize(r);
+        }
+        ray_release(x);
+    }
+    ray_release(fn);
+    return r;
+}
+
 /* Is `sym` a column of `tbl`, read from its schema: no metadata lookup. */
 static bool update_names_col(ray_t* tbl, int64_t sym) {
     ray_t* sch = ray_table_schema(tbl);
@@ -58312,12 +58411,15 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
         nv = NULL;
         /* an output reading one of the names held that aggregate */
         const int64_t* pb = g_bound_aggs;
+        ray_t* const* pc = g_bound_agg_calls;
         int pn = g_n_bound_aggs;
         g_bound_aggs = b->hn;
+        g_bound_agg_calls = b->hx;
         g_n_bound_aggs = b->n;
         if (ok) result = outer && !RAY_IS_ERR(outer)
                ? select_probe_alias(dict, outer, plan | SELECT_SCALAR_AGGS_SPLIT) : outer;
         g_bound_aggs = pb;
+        g_bound_agg_calls = pc;
         g_n_bound_aggs = pn;
         if (outer && !RAY_IS_ERR(outer)) ray_release(outer);
     }
@@ -70155,9 +70257,7 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
         if (fv) {
             ray_release(engine);
             ray_release(tbl);
-            ray_t* r = ray_select_impl(&fv, 1, plan | SELECT_FREE_VECS_PLANNED);
-            ray_release(fv);
-            return fv_strip_private(r);
+            return select_with_free_vectors(dict, fv, plan);
         }
         if (engine) {
             if (!RAY_IS_ERR(engine) && (where_expr || by_expr)) engine = select_closure_row_globals(engine, &tbl, where_expr);
@@ -70200,9 +70300,7 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
         if (engine) {
             ray_release(tbl);
             if (RAY_IS_ERR(engine)) return engine;
-            ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_FREE_VECS_PLANNED);
-            ray_release(engine);
-            return fv_strip_private(r);   /* the working table's private columns stay behind */
+            return select_with_free_vectors(dict, engine, plan);
         }
     }
 
@@ -75571,6 +75669,8 @@ by_dict_done:
                 }
                 alias_syms[na] = kid;
                 alias_ids[na]  = cop->id;
+                if (cop->arity == 1 && select_nested_output(dict_elems[i + 1], g->table, plan, kid))
+                    OP_NESTED_SPREAD(cop) = 1;
                 na++;
                 g->sel_alias_n = na;
                 bool read = pk && select_pushdown_keeps(kid);
@@ -76283,7 +76383,7 @@ by_dict_done:
                                     : at_row0 ? eval_expr_per_row_impl(expr, eval_tbl, 1)
                                     : (one_value && !whole_verb && expr_agg) || helper_agg || late_whole
                                     ? (RAY_UNLIKELY(one_value && expr_agg) && (col = agg_call_if_one_whole(expr, eval_tbl, nrows))
-                                       ? col : eval_whole_edge_skip_v(expr, eval_tbl, eval_agg_out_plain(expr, eval_tbl)))   /* #1674, #1673, #2512 */
+                                       ? col : select_nested_whole(dict_elems[i + 1], expr, eval_tbl, nrows, plan, kid))   /* #1674, #1673, #2512 */
                                     : (whole_verb || one_value || (prior_whole && nrows > 0))
                                     ? (eval_agg_out_plain(expr, eval_tbl) ? eval_expr_whole_column_impl(expr, eval_tbl)
                                                                           : eval_agg_whole_column(expr, eval_tbl))
