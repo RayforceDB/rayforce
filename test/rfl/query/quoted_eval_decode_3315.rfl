@@ -1,0 +1,171 @@
+;; @requires: posix  (cleanup of the fixture through .sys.exec)
+;; #3315: eval of code the text fixes, a quote, a known helper it calls or
+;; a list of literals evaluated again, (sum (eval (quote (eval (list (quote
+;; sum) (quote c1)))))), decodes over a compressed table the columns that
+;; code reads, as (eval (parse "(sum c1)")) does: beside a literal output
+;; (k: 7) and under (+ 0 ...) it decoded every column, 10x the bytes at
+;; width 10 and 100x at width 100.  A name chosen at run time, (eval (list
+;; 'sum (pick))), or code a global holds still binds every column; results,
+;; calls and errors are those of the uncompressed table, also when a head
+;; computed as the code runs names eval, ((quote eval) C), or when one eval
+;; sets a name another eval of the output calls.
+;; Fixtures use the rf_test_quoted3315_ prefix.
+(.sys.exec "rm -rf rf_test_quoted3315_t rf_test_quoted3315_sym") -- 0
+(set n 65536)
+;; a compressed table of `w` I64 columns c0 .. c(w-1), c{i} = 100i + row
+(set mk (fn [w] (do (set nm (map (fn [i] (as 'sym (format "c%" i))) (til w))) (set X (table nm (map (fn [i] (+ (* 100 i) (til n))) (til w)))) (count (.db.splayed.set "rf_test_quoted3315_t/" X "rf_test_quoted3315_sym" {compress: true})))))
+(set ld (fn [] (.db.splayed.get "rf_test_quoted3315_t/" "rf_test_quoted3315_sym")))
+(set cb (fn [] (at (.sys.mem) 'decode-cache-bytes)))
+;; q over a freshly loaded table, twice: the bytes the first run and the
+;; repeat leave decoded, and how many columns are decoded after both
+(set dec (fn [q] (do (set t (ld)) (set b0 (cb)) (q t) (set b1 (cb)) (q t) (set b2 (cb)) (list (- b1 b0) (- b2 b1) (sum (map (fn [c] (at (.idx.info t c) 'materialized)) nm))))))
+(set G (fn [] (sum c1)))
+(set P 0)
+(set pick (fn [] (do (set P (+ P 1)) 'c1)))
+(set C (quote (sum c1)))
+(set parsedk (fn [T] (select {r: (sum (eval (parse "(sum c1)"))) k: 7 from: T})))
+(set quotek (fn [T] (select {r: (sum (eval (quote (sum c1)))) k: 7 from: T})))
+(set quotep (fn [T] (select {r: (+ 0 (sum (eval (quote (sum c1))))) from: T})))
+(set helperk (fn [T] (select {r: (sum (eval (quote (G)))) k: 7 from: T})))
+(set helperp (fn [T] (select {r: (+ 0 (sum (eval (quote (G))))) from: T})))
+(set nested (fn [T] (select {r: (sum (eval (quote (eval (list (quote sum) (quote c1)))))) from: T})))
+(set nestedk (fn [T] (select {r: (sum (eval (quote (eval (list (quote sum) (quote c1)))))) k: 7 from: T})))
+(set nestedp (fn [T] (select {r: (+ 0 (sum (eval (quote (eval (list (quote sum) (quote c1))))))) from: T})))
+(set picked (fn [T] (select {r: (sum (eval (list 'sum (pick)))) k: 7 from: T})))
+(set pickedp (fn [T] (select {r: (+ 0 (sum (eval (list 'sum (pick))))) from: T})))
+(set global (fn [T] (select {r: (sum (eval (quote (eval C)))) k: 7 from: T})))
+(set long (fn [T] (select {r: (sum (eval (list 'do 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 (quote (sum c1))))) k: 7 from: T})))
+
+;; width 10
+(mk 10) -- 65536
+;; loading decodes nothing (the tables measured before are let go first)
+(set T 0)
+(set t 0)
+(set b0 (cb))
+(set T (ld))
+(- (cb) b0) -- 0
+(at (.idx.info T 'c0) 'materialized) -- false
+;; the parsed control decodes c1 only, the first run; the repeat nothing
+(set d (dec parsedk))
+(at d 1) -- 0
+(at d 2) -- 1
+(>= (at d 0) (* 8 n)) -- true
+;; the quote, a helper and the nested list the same, beside k: 7, under
+;; (+ 0 ...) and alone; c0 stays encoded
+(dec quotek) -- d
+(dec quotep) -- d
+(dec helperk) -- d
+(dec helperp) -- d
+(dec nested) -- d
+(dec nestedk) -- d
+(dec nestedp) -- d
+(set T (ld))
+(nestedp T)
+(at (.idx.info T 'c0) 'materialized) -- false
+(at (.idx.info T 'c1) 'materialized) -- true
+;; a name chosen at run time, or code a global holds, binds every column
+(set P 0)
+(at (dec picked) 2) -- 10
+P -- 2
+(set P 0)
+(at (dec pickedp) 2) -- 10
+P -- 2
+(at (dec global) 2) -- 10
+
+;; width 100: the same bytes as at width 10
+(mk 100) -- 65536
+(set T 0)
+(set t 0)
+(set b0 (cb))
+(set T (ld))
+(- (cb) b0) -- 0
+(dec parsedk) -- d
+(dec quotek) -- d
+(dec quotep) -- d
+(dec helperk) -- d
+(dec nestedk) -- d
+(dec nestedp) -- d
+;; a list of more than 64 literals the same
+(dec long) -- d
+(set T (ld))
+(nestedk T)
+(at (.idx.info T 'c0) 'materialized) -- false
+(at (dec picked) 2) -- 100
+(at (dec global) 2) -- 100
+
+;; the answers are those of the uncompressed table
+(at (quotek (ld)) 'r) -- [2154004480]
+(at (nestedk (ld)) 'r) -- [2154004480]
+(identical (quotek (ld)) (quotek X)) -- true
+(identical (quotep (ld)) (quotep X)) -- true
+(identical (helperk (ld)) (helperk X)) -- true
+(identical (helperp (ld)) (helperp X)) -- true
+(identical (nested (ld)) (nested X)) -- true
+(identical (nestedk (ld)) (nestedk X)) -- true
+(identical (nestedp (ld)) (nestedp X)) -- true
+(identical (nestedp (ld)) (quotep X)) -- true
+(identical (global (ld)) (quotek X)) -- true
+;; the name chosen at run time is called once a run, as over the
+;; uncompressed table
+(set P 0)
+(identical (picked (ld)) (picked X)) -- true
+P -- 2
+(set P 0)
+(identical (pickedp (ld)) (pickedp X)) -- true
+P -- 2
+;; a lambda parameter shadows what the code names: c1, list, quote
+((fn [c1] (at (select {r: (sum (eval (quote (sum c1)))) k: 7 from: (ld)}) 'r)) [100 200]) -- [300]
+((fn [c1] (identical (select {r: (+ 0 (sum (eval (quote (sum c1))))) from: (ld)}) (select {r: (+ 0 (sum (eval (quote (sum c1))))) from: X}))) [100 200]) -- true
+((fn [list] (at (select {r: (sum (eval (list 'sum 'c1))) k: 7 from: (ld)}) 'r)) (fn [a b] (quote (sum c2)))) -- [2160558080]
+((fn [quote] (at (select {r: (sum (eval (quote (sum c1)))) k: 7 from: (ld)}) 'r)) (fn [a] (list 'sum 'c2))) -- [2160558080]
+;; errors: an unknown name, a name chosen at run time that fails
+(select {r: (sum (eval (quote (sum zz)))) k: 7 from: (ld)}) !- name
+(select {r: (+ 0 (sum (eval (quote (eval (list (quote sum) (quote zz))))))) from: (ld)}) !- type
+(set P 0)
+(select {r: (sum (eval (list 'sum (do (set P (+ P 1)) (+ 1 'a))))) k: 7 from: (ld)}) !- type
+P -- 1
+;; an effect in the quoted code runs as over the uncompressed table
+(set E 0)
+(at (select {r: (sum (eval (quote (do (set E (+ E 1)) (sum c1))))) k: 7 from: (ld)}) 'r) -- [2154004480]
+E -- 1
+(set effp (fn [T] (select {r: (+ 0 (sum (eval (quote (do (set E (+ E 1)) (sum c1)))))) from: T})))
+(set E 0)
+(set R1 (effp (ld)))
+(set E1 E)
+(set E 0)
+(identical R1 (effp X)) -- true
+(== E E1) -- true
+;; a where: that keeps no row, and a by:
+(at (select {r: (sum (eval (quote (sum c1)))) k: 7 from: (ld) where: (< c0 0)}) 'r) -- [0]
+(identical (select {r: (+ 0 (sum (eval (quote (sum c1))))) from: (ld) where: (> c0 65000)}) (select {r: (+ 0 (sum (eval (quote (sum c1))))) from: X where: (> c0 65000)})) -- true
+(identical (select {r: (sum (eval (quote (eval (list (quote sum) (quote c1)))))) from: (ld) by: (% c0 2)}) (select {r: (sum (eval (quote (eval (list (quote sum) (quote c1)))))) from: X by: (% c0 2)})) -- true
+;; a head computed as the code runs, ((quote eval) C), names eval: the
+;; code C holds reads c2 there, which the binding does not follow, so every
+;; column is bound; with a global c2 beside the column too (#3315 review)
+(set C2 (quote (sum c2)))
+(set headk (fn [T] (select {r: (sum (eval (quote ((quote eval) C2)))) k: 7 from: T})))
+(set headp (fn [T] (select {r: (+ 0 (sum (eval (quote ((quote eval) C2))))) from: T})))
+(at (headk (ld)) 'r) -- [2160558080]
+(identical (headp (ld)) (headp X)) -- true
+(set c2 [99 99])
+(at (headk (ld)) 'r) -- [2160558080]
+(identical (headp (ld)) (headp X)) -- true
+;; an eval that sets a name another eval of the same output calls, directly
+;; or in a helper: the second reads what the first set, not what the name
+;; held as the query was bound
+(set H (fn [x] (parse "(sum c2)")))
+(set SQ (fn [] (set Q H)))
+(set setk (fn [T] (do (set Q parse) (select {r: (+ (sum (eval (quote (do (set Q H) 0)))) (sum (eval (Q "(sum c1)")))) k: 7 from: T}))))
+(set setp (fn [T] (do (set Q parse) (select {r: (+ 0 (+ (sum (eval (quote (do (set Q H) 0)))) (sum (eval (Q "(sum c1)"))))) from: T}))))
+(set helpk (fn [T] (do (set Q parse) (select {r: (+ (sum (eval (quote (do (SQ) 0)))) (sum (eval (Q "(sum c1)")))) k: 7 from: T}))))
+(set inner (fn [T] (do (set Q parse) (select {r: (sum (+ (eval (quote (do (set Q H) 0))) (eval (Q "(sum c1)")))) k: 7 from: T}))))
+(at (setk (ld)) 'r) -- [141594334330880]
+(identical (setk (ld)) (setk X)) -- true
+(identical (setp (ld)) (setp X)) -- true
+(identical (helpk (ld)) (helpk X)) -- true
+(identical (inner (ld)) (inner X)) -- true
+(set c2 0)
+(set T 0)
+(set t 0)
+(set X 0)
+(.sys.exec "rm -rf rf_test_quoted3315_t rf_test_quoted3315_sym") -- 0
