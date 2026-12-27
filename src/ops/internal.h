@@ -2831,6 +2831,12 @@ void ray_group_emit_filter_set(ray_group_emit_filter_t filter);
 int32_t ray_group_first_seen_set(int32_t depth);
 /* Whether the calling thread's eval depth is the armed depth. */
 bool ray_group_first_seen_active(void);
+/* Armed at a select's eval depth when a key's values are in no first-seen
+ * order (a SYM column's codes standing for a STR key): its group node takes
+ * no dense slot route, whose groups come in slot order.  -1 disarms;
+ * returns the previous depth. */
+int32_t ray_group_slot_order_off_set(int32_t depth);
+bool ray_group_slot_order_off_active(void);
 /* Hash-aggregate rows [start, end) into ht.
  *
  * When match_idx is non-NULL, the loop iterates `i` in [start, end)

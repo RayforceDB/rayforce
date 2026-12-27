@@ -887,6 +887,9 @@ void ray_derived_key_hash_bits_set_for_test(int bits);
 void ray_derived_key_slot_budget_set_for_test(uint64_t bytes);
 void ray_derived_key_mem_budget_set_for_test(int64_t bytes);
 void ray_select_if_coded_off_for_test(bool off);
+/* The by-dict key of an if over a SYM column and "" evaluated as the
+ * column's codes (ops/query.c select_if_sym_codes) off until reset. */
+void ray_select_if_sym_codes_off_for_test(bool off);
 /* The per-code evaluation of a string value of one SYM column (ops/string.c)
  * off until reset, and a positive cap on the codes one round of it
  * evaluates (0: the memory budget's). */

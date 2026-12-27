@@ -17004,6 +17004,7 @@ static int64_t derived_key_name(ray_t* by_expr) {
  * input row. */
 static ray_t* derived_key_over_values_x(ray_t* by_expr, ray_t* tbl, ray_t* col, ray_t* sel, bool text_syms);
 static ray_t* select_if_coded(ray_t* v, ray_t* tbl, const int64_t* names, ray_t* const* exprs, int n_al);
+static ray_t* select_if_sym_codes(ray_t* v, ray_t* tbl);
 static ray_t* group_key_eval_x(ray_t* v, ray_t* tbl, bool text_syms);
 static ray_t* group_key_eval(ray_t* v, ray_t* tbl) { return group_key_eval_x(v, tbl, false); }
 /* The key the by-dict loop evaluates next may come back as a U8
@@ -17011,11 +17012,17 @@ static ray_t* group_key_eval(ray_t* v, ray_t* tbl) { return group_key_eval_x(v, 
  * evaluation, so a key evaluated inside it never is. */
 static _Thread_local bool g_key_narrow_ok;
 static _Thread_local bool g_key_narrowed;
+/* The same for a key evaluated as the codes of its SYM column
+ * (select_key_sym_str_ok, select_if_sym_codes). */
+static _Thread_local bool g_key_sym_str_ok;
+static _Thread_local bool g_key_sym_coded;
 /* `text_syms`: a STR key over the distinct values is kept as positions of a
  * text domain (derived_key_over_values_x). */
 static ray_t* group_key_eval_x(ray_t* v, ray_t* tbl, bool text_syms) {
     bool narrow_ok = g_key_narrow_ok;
     g_key_narrow_ok = false;
+    bool sym_str_ok = g_key_sym_str_ok;
+    g_key_sym_str_ok = false;
     /* Exact-size carve: collect_col_refs dedups against real table
      * columns, so ray_table_ncols(tbl) is a hard upper bound. */
     int64_t ncols_max = ray_table_ncols(tbl);
@@ -17046,6 +17053,12 @@ static ray_t* group_key_eval_x(ray_t* v, ray_t* tbl, bool text_syms) {
      * row (select_if_coded) */
     if (!col_vec && text_syms)
         col_vec = select_if_coded(v, tbl, NULL, NULL, 0);
+    /* an if of a SYM column and "", as the column's codes
+     * (select_if_sym_codes) */
+    if (!col_vec && sym_str_ok) {
+        col_vec = select_if_sym_codes(v, tbl);
+        g_key_sym_coded = col_vec != NULL;
+    }
     /* a BOOL or I64 key of one SYM column's string is evaluated once per
      * code the rows use by the plan below (ray_str_code_exec), whatever
      * the column's distinct count: not grouped by value first */
@@ -17436,12 +17449,14 @@ static ray_t* group_key_eval_bound_x(ray_t* v, ray_t* tbl, bool text_syms) {
     /* a U8 key is the whole evaluation's (group_key_eval_x), never a
      * range's */
     bool narrow_ok = g_key_narrow_ok;
-    g_key_narrow_ok = false;
+    bool sym_str_ok = g_key_sym_str_ok;
+    g_key_narrow_ok = g_key_sym_str_ok = false;
     ray_t* r = key_eval_by_range(v, tbl);
     if (r) return r;
     r = bind_referenced_columns(tbl, &v, 1);
     if (r) return r;
     g_key_narrow_ok = narrow_ok;
+    g_key_sym_str_ok = sym_str_ok;
     return group_key_eval_x(v, tbl, text_syms);
 }
 static ray_t* group_key_eval_bound(ray_t* v, ray_t* tbl) {
@@ -23392,6 +23407,231 @@ static ray_t* select_if_coded(ray_t* v, ray_t* tbl, const int64_t* names, ray_t*
     ray_release(syms);
     agg_route_note_key_if_coded();
     agg_route_note_key_text();
+    return out;
+}
+
+/* ---- A by-dict key `(if c col "")`: a SYM column beside the empty text ----
+ * The select types the `if` STR ("" is a text literal, #1495): the row-wise
+ * route writes a 16-byte descriptor a row, and the grouping hashes and
+ * compares the texts and gathers one for every group.  When nothing but the
+ * grouping reads the key (select_key_sym_str_ok) it is the column's own
+ * codes instead: a copy of its ids with 0 where the literal is chosen — ""
+ * is position 0 of the runtime table and of every symbol file — so equal
+ * codes are equal texts and the groups are the STR key's, with nothing
+ * interned and no text read.  The codes are in no first-seen order: the
+ * select asks its group node for first-seen order and keeps it off the
+ * dense slots (ray_group_slot_order_off_set), and its answer gives the key
+ * back as STR (select_sym_str_keys). */
+typedef struct {
+    const uint8_t* cond;      /* a BOOL byte a row */
+    bool           lit_then;  /* the literal is the then arm */
+    const void*    cd;        /* the column's ids, and the key's, at one width */
+    void*          out;
+    uint8_t        w;
+} ifs_ctx_t;
+
+static void ifs_fill_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    const ifs_ctx_t* c = (const ifs_ctx_t*)vctx;
+    const uint8_t* m = c->cond;
+    const uint8_t lt = c->lit_then;
+#define IFS_FILL(T) do { const T* d = (const T*)c->cd; T* o = (T*)c->out; \
+        for (int64_t r = start; r < end; r++) o[r] = ((m[r] != 0) == lt) ? 0 : d[r]; \
+    } while (0)
+    switch (c->w) {
+    case RAY_SYM_W8:  IFS_FILL(uint8_t);  break;
+    case RAY_SYM_W16: IFS_FILL(uint16_t); break;
+    case RAY_SYM_W32: IFS_FILL(uint32_t); break;
+    default:          IFS_FILL(int64_t);  break;
+    }
+#undef IFS_FILL
+}
+
+#ifdef DEBUG
+static bool g_ifs_off_test = false;
+void ray_select_if_sym_codes_off_for_test(bool off) { g_ifs_off_test = off; }
+#endif
+
+static ray_t* select_if_sym_codes(ray_t* v, ray_t* tbl) {
+#ifdef DEBUG
+    if (g_ifs_off_test) return NULL;
+#endif
+    if (!ifc_is_if(v) || v->len != 4) return NULL;
+    ray_t** el = (ray_t**)ray_data(v);
+    bool lit_then = el[2]->type == -RAY_STR;
+    ray_t* lit = lit_then ? el[2] : el[3];
+    ray_t* arm = lit_then ? el[3] : el[2];
+    if (lit->type != -RAY_STR || ray_str_len(lit) != 0 || arm->type != -RAY_SYM ||
+        (arm->attrs & ATTR_QUOTED) || ray_env_get_lexical_local(arm->i64))
+        return NULL;
+    int64_t n = ray_table_nrows(tbl);
+    if (n <= 0 || table_has_parted_columns(tbl)) return NULL;
+    ray_t* C = tbl_col_or_null(tbl, arm->i64);
+    if (!C || C->type != RAY_SYM || !ray_is_vec(C) || C->len != n) return NULL;
+    struct ray_sym_domain_s* dom = ray_sym_vec_domain(C);
+    if (ray_sym_domain_count(dom) < 1 || ray_sym_domain_strlen(dom, 0) != 0) return NULL;
+    ifc_reads_t rd = { 0 };
+    int64_t bound[32];
+    if (!ifc_expr_ok(el[1], tbl, NULL, NULL, 0, bound, 0, &rd, 0)) return NULL;
+    /* the type the select gives the `if`: STR, the key's type in the answer */
+    {
+        ray_graph_t* kg = ray_graph_new(tbl);
+        if (!kg) return NULL;
+        kg->if_cell_catch = true;   /* compiled, never run */
+        ray_op_t* ko = compile_expr_dag(kg, v);
+        bool str = ko && !kg->compile_err && ko->opcode == OP_IF && ko->out_type == RAY_STR;
+        ray_graph_free(kg);
+        if (!str) return NULL;
+    }
+    ray_t* conds = ifc_eval_conds(tbl, n, &el[1], 1, NULL, NULL, 0, 0);
+    if (!conds) return NULL;
+    uint8_t w = C->attrs & RAY_SYM_W_MASK;
+    ray_t* out = ray_sym_vec_new(w, n);
+    if (!out || RAY_IS_ERR(out)) {
+        if (out) ray_error_free(out);
+        ray_release(conds);
+        return NULL;
+    }
+    out->len = n;
+    ray_sym_vec_adopt_domain(out, C);
+    ifs_ctx_t c = { .cond = (const uint8_t*)ray_data(ray_table_col_idx(conds, 0)), .lit_then = lit_then,
+                    .cd = ray_data(C), .out = ray_data(out), .w = w };
+    ray_pool_t* pool = ray_pool_get();
+    if (ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD)) ray_pool_dispatch(pool, ifs_fill_fn, &c, n);
+    else ifs_fill_fn(&c, 0, 0, n);
+    ray_release(conds);
+    if (pool_cancelled(pool)) { ray_release(out); return NULL; }
+    agg_route_note_key_if_sym_codes();
+    return out;
+}
+
+/* The texts of a SYM column's codes as a STR column: read from the runtime
+ * table's strings or the symbol file's records (a compressed one decoded
+ * into a buffer of the texts), nothing interned and no atom made; a domain
+ * built in memory (a Parquet read's), or entries appended past the mapped
+ * file, from the domain's atoms, on one thread. */
+typedef struct {
+    const void*                 cd;
+    uint8_t                     cattrs;
+    ray_t**                     rt;       /* the runtime table's strings, or NULL */
+    uint32_t                    rt_count;
+    const ray_sym_domain_raw_t* raw;      /* the file's records, or NULL */
+    struct ray_sym_domain_s*    dom;      /* ...the domain's atoms past them */
+    const char**                ptrs;
+    uint32_t*                   lens;
+    const uint64_t*             off;      /* pass 2: each text's place in buf */
+    char*                       buf;
+    _Atomic(int)                fail;     /* 1: a code no text stands for, 2: out of memory */
+} sst_ctx_t;
+
+/* Text (pass 2) or, with p NULL, length (pass 1) of row r's code: 0, or
+ * the failure. */
+static int sst_text(const sst_ctx_t* t, int64_t r, const char** p, size_t* l) {
+    int64_t id = ray_read_sym(t->cd, r, RAY_SYM, t->cattrs);
+    if (id < 0) return 1;
+    if (t->rt) {
+        if (id >= (int64_t)t->rt_count || !t->rt[id]) return 1;
+        if (p) *p = ray_str_ptr(t->rt[id]);
+        *l = ray_str_len(t->rt[id]);
+        return 0;
+    }
+    if (t->raw && id < t->raw->count) {
+        if (!p) {
+            int64_t n = ray_sym_domain_raw_len(t->raw, id);
+            if (n < 0) return 1;
+            *l = (size_t)n;
+            return 0;
+        }
+        *p = ray_sym_domain_raw_str(t->raw, id, l);
+        return *p ? 0 : 2;   /* a compressed entry's decode buffer not had */
+    }
+    ray_t* s = ray_sym_domain_str(t->dom, id);
+    if (!s) return 1;
+    if (p) *p = ray_str_ptr(s);
+    *l = ray_str_len(s);
+    return 0;
+}
+static void sst_len_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    sst_ctx_t* t = (sst_ctx_t*)vctx;
+    for (int64_t r = start; r < end; r++) {
+        size_t l = 0;
+        int e = sst_text(t, r, NULL, &l);
+        if (e || l > UINT32_MAX) {
+            atomic_store_explicit(&t->fail, e ? e : 1, memory_order_relaxed);
+            return;
+        }
+        t->lens[r] = (uint32_t)l;
+    }
+}
+static void sst_copy_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    sst_ctx_t* t = (sst_ctx_t*)vctx;
+    for (int64_t r = start; r < end; r++) {
+        const char* p = NULL; size_t l = 0;
+        int e = sst_text(t, r, &p, &l);
+        if (e || l != t->lens[r]) {
+            atomic_store_explicit(&t->fail, e ? e : 1, memory_order_relaxed);
+            return;
+        }
+        char* d = t->buf + t->off[r];
+        if (l) memcpy(d, p, l);
+        t->ptrs[r] = d;
+    }
+}
+static ray_t* sst_failed(const sst_ctx_t* t) {
+    return atomic_load_explicit(&t->fail, memory_order_relaxed) == 2
+         ? ray_error("oom", NULL) : ray_error("domain", "a key's symbols cannot be read");
+}
+static ray_t* sym_col_to_str(ray_t* col) {
+    int64_t n = col->len;
+    struct ray_sym_domain_s* dom = ray_sym_vec_domain(col);
+    sst_ctx_t t;
+    memset(&t, 0, sizeof t);
+    t.cd = ray_data(col); t.cattrs = col->attrs; t.dom = dom;
+    atomic_init(&t.fail, 0);
+    ray_sym_domain_raw_t raw = { 0 };
+    bool pinned = false, par_ok = true;
+    if (dom == ray_sym_runtime_domain()) {
+        ray_sym_strings_borrow(&t.rt, &t.rt_count);
+        if (!t.rt) return ray_error("domain", "a key's symbols cannot be read");
+    } else {
+        pinned = ray_sym_domain_raw_pin(dom, &raw);
+        if (pinned) {
+            t.raw = &raw;
+            ray_sym_domain_raw_want_vec(&raw, col);   /* the entries the groups name, when cold */
+        }
+        /* an entry not in the records is read from its atom: on this thread */
+        par_ok = pinned && raw.count >= ray_sym_domain_count(dom);
+    }
+    ray_t *hdr = NULL, *buf_hdr = NULL;
+    ray_t* out = NULL;
+    char* mem = (char*)scratch_alloc(&hdr, (size_t)(n > 0 ? n : 1) * (sizeof(const char*) + sizeof(uint32_t) + sizeof(uint64_t)));
+    if (!mem) { out = ray_error("oom", NULL); goto done; }
+    t.ptrs = (const char**)mem;
+    uint64_t* off = (uint64_t*)(t.ptrs + n);
+    t.lens = (uint32_t*)(off + n);
+    t.off = off;
+    ray_pool_t* pool = ray_pool_get();
+    bool par = par_ok && ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD);
+    if (par) ray_pool_dispatch(pool, sst_len_fn, &t, n);
+    else     sst_len_fn(&t, 0, 0, n);
+    if (pool_cancelled(pool)) { out = ray_error("cancel", NULL); goto done; }
+    if (atomic_load_explicit(&t.fail, memory_order_relaxed)) { out = sst_failed(&t); goto done; }
+    uint64_t run = 0;
+    for (int64_t r = 0; r < n; r++) { off[r] = run; run += t.lens[r]; }
+    t.buf = (char*)scratch_alloc(&buf_hdr, (size_t)(run > 0 ? run : 1));
+    if (!t.buf) { out = ray_error("oom", NULL); goto done; }
+    if (par) ray_pool_dispatch(pool, sst_copy_fn, &t, n);
+    else     sst_copy_fn(&t, 0, 0, n);
+    if (pool_cancelled(pool)) { out = ray_error("cancel", NULL); goto done; }
+    if (atomic_load_explicit(&t.fail, memory_order_relaxed)) { out = sst_failed(&t); goto done; }
+    out = ray_str_vec_from_parts(t.ptrs, t.lens, NULL, n);
+    if (!out) out = ray_error("oom", NULL);
+done:
+    if (buf_hdr) scratch_free(buf_hdr);
+    if (hdr) scratch_free(hdr);
+    if (pinned) ray_sym_domain_raw_unpin(dom);
     return out;
 }
 
@@ -76913,6 +77153,12 @@ static bool clause_runs_code_in_form(ray_t* v, ray_t* tbl, bool containers) {
     if (v->type != RAY_LIST) return false;
     ray_t** el = (ray_t**)ray_data(v);
     if (v->len > 0 && el[0]->type == RAY_LIST) return true;
+    /* a column hides no builtin of its name at a call's head (#2072): what
+     * the head calls (ray_env_get_head), so (eval x) over a column named
+     * eval still runs eval */
+    if (v->len > 0 && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
+        sym_names_col(tbl, el[0]->i64) && sym_binding_runs_code(ray_env_get_head(el[0]->i64), false, false))
+        return true;
     for (int64_t i = 0; i < v->len; i++) if (clause_runs_code_in(el[i], tbl, containers)) return true;
     return false;
 }
@@ -77574,6 +77820,11 @@ typedef struct {
      * I64 in the answer (select_widen_keys) */
     int64_t narrowed[8];
     int     n_narrowed;
+    /* by-dict keys evaluated as the codes of a SYM column for an if over it
+     * and "" (select_if_sym_codes), given back as STR in the answer
+     * (select_sym_str_keys) */
+    int64_t sym_str[8];
+    int     n_sym_str;
     ray_t*  helper_one;   /* a keyless select's helper outputs, each its
                            * one value reduced once, put back in their
                            * slots of the group's row (#3320) */
@@ -79594,6 +79845,50 @@ static bool select_key_narrow_ok(ray_t** dict_elems, int64_t dict_n, ray_t** d_e
     return true;
 }
 
+/* May by-dict key `k` (pair i of d_elems) be evaluated as the codes of its
+ * SYM column (select_if_sym_codes)?  When nothing reads it but the grouping:
+ * no output, other key or clause names it — asc: and desc: neither, as a
+ * SYM column sorts its nulls apart from where a STR column puts its "" —
+ * and none runs code that could read it unseen.  The answer gives it back
+ * as STR (select_sym_str_keys). */
+static bool select_key_sym_str_ok(ray_t** dict_elems, int64_t dict_n, ray_t** d_elems, int64_t nk,
+                                  int64_t i, int64_t k, int64_t from_id, int64_t by_id, ray_t* tbl) {
+    for (int64_t j = 0; j < nk; j++) {
+        if (j == i) continue;
+        ray_t* v = d_elems[j * 2 + 1];
+        if (clause_names_sym(v, k) || clause_runs_code_in(v, tbl, true)) return false;
+    }
+    for (int64_t j = 0; j + 1 < dict_n; j += 2) {
+        int64_t kid = dict_elems[j]->i64;
+        if (kid == from_id || kid == by_id) continue;
+        ray_t* v = dict_elems[j + 1];
+        if (kid == k || clause_names_sym(v, k) || clause_runs_code_in(v, tbl, true)) return false;
+    }
+    return true;
+}
+
+/* The keys the by-dict loop evaluated as the codes of a SYM column, back as
+ * the STR columns they are. */
+static ray_t* sym_col_to_str(ray_t* col);
+static ray_t* select_sym_str_keys(ray_t* r, const select_owned_t* own) {
+    if (!own->n_sym_str || !r || RAY_IS_ERR(r) || r->type != RAY_TABLE) return r;
+    int64_t nc = ray_table_ncols(r);
+    for (int64_t c = 0; c < nc; c++) {
+        ray_t* col = ray_table_col_idx(r, c);
+        if (!col || RAY_IS_ERR(col) || col->type != RAY_SYM || !ray_is_vec(col)) continue;
+        int64_t name = ray_table_col_name(r, c);
+        bool mine = false;
+        for (int j = 0; j < own->n_sym_str && !mine; j++) mine = own->sym_str[j] == name;
+        if (!mine) continue;
+        ray_t* str = sym_col_to_str(col);
+        if (!str || RAY_IS_ERR(str)) { ray_release(r); return str ? str : ray_error("oom", NULL); }
+        ray_err_t e = ray_table_set_col_idx(r, c, str);
+        ray_release(str);
+        if (e != RAY_OK) { ray_release(r); return ray_error(ray_err_code_str(e), NULL); }
+    }
+    return r;
+}
+
 /* The keys the by-dict loop evaluated as U8, back as the I64 columns they
  * are. */
 static ray_t* select_widen_keys(ray_t* r, const select_owned_t* own) {
@@ -79679,6 +79974,7 @@ static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
     ray_t* r = if_cell_escaped(ray_select_body(args, n, plan, &own));
     ray_str_code_batch_close(scb);
     r = select_widen_keys(r, &own);
+    r = select_sym_str_keys(r, &own);
     g_rowif_sel = outer_sel;
     select_fnlit_end(fnlit_was);
     if (RAY_UNLIKELY(own.deferred)) {
@@ -81287,18 +81583,25 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
             ray_opt_and_or_rows = true;
             ray_t* col_vec = per_row ? NULL : if_cell_key(v, tbl);
             bool direct = col_vec != NULL;
-            bool narrowed = false;
+            bool narrowed = false, sym_coded = false;
             if (!direct) {
                 g_key_narrow_ok = !per_row && own->n_narrowed < 8 &&
                     select_key_narrow_ok(dict_elems, dict_n, d_elems, nk, i, k->i64, from_id, by_id, asc_id, desc_id, tbl);
                 g_key_narrowed = false;
+                g_key_sym_str_ok = !per_row && n_out > 0 && own->n_sym_str < 8 &&
+                    select_key_sym_str_ok(dict_elems, dict_n, d_elems, nk, i, k->i64, from_id, by_id, tbl);
+                g_key_sym_coded = false;
                 col_vec = per_row ? eval_expr_per_row(v, tbl, ray_table_nrows(tbl))
                                   : group_key_eval_bound_x(v, tbl, n_out > 0);
                 narrowed = g_key_narrowed;
+                sym_coded = g_key_sym_coded;
                 g_key_narrow_ok = g_key_narrowed = false;
+                g_key_sym_str_ok = g_key_sym_coded = false;
             }
             if (narrowed && col_vec && !RAY_IS_ERR(col_vec) && col_vec->type == RAY_U8)
                 own->narrowed[own->n_narrowed++] = k->i64;
+            if (sym_coded && col_vec && !RAY_IS_ERR(col_vec) && col_vec->type == RAY_SYM)
+                own->sym_str[own->n_sym_str++] = k->i64;
             ray_opt_and_or_rows = and_or_rows;
             g_active_query_table = aqt;
             if (col_vec && !RAY_IS_ERR(col_vec) && ray_is_lazy(col_vec)) col_vec = ray_lazy_materialize(col_vec);
@@ -86878,9 +87181,13 @@ by_dict_done:
      * for first-seen order: the stable sort's ties go to the group seen
      * first, whichever route groups (#1664).  So does one keyed by a column
      * of text positions (select_by_text_key): its groups come out as over
-     * the STR column it stands for. */
-    int32_t prev_first_seen = by_expr && (has_sort || select_by_text_key(by_expr, tbl))
+     * the STR column it stands for.  So does one keyed by the codes of a
+     * SYM column for a STR key (select_if_sym_codes), whose slots are in
+     * no such order: off the dense slot routes too. */
+    int32_t prev_first_seen = by_expr && (has_sort || own->n_sym_str > 0 || select_by_text_key(by_expr, tbl))
         ? ray_group_first_seen_set(__VM ? __VM->eval_depth : 0) : -2;
+    int32_t prev_slots_off = by_expr && own->n_sym_str > 0
+        ? ray_group_slot_order_off_set(__VM ? __VM->eval_depth : 0) : -2;
     root = ray_optimize(g, root);
     /* A select of only where: (and take:) under its consumer's projection
      * hint gathers just the columns that consumer reads (#1691). */
@@ -86902,6 +87209,7 @@ by_dict_done:
                  fo_vm->filt_depth = fo_sv_d; }
     scratch_free(fo_hdr);
     if (prev_first_seen != -2) ray_group_first_seen_set(prev_first_seen);
+    if (prev_slots_off != -2) ray_group_slot_order_off_set(prev_slots_off);
     /* An `if` met a cell of a LIST column its plan does not read: the
      * outputs once more over the rows kept, nothing evaluated again */
     if (RAY_UNLIKELY(cell_in_id != RAY_OP_NONE && ray_if_cell_is(result))) {
