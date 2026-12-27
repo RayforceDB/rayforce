@@ -297,6 +297,15 @@ Only the plain, unquoted name binds this way:
 ((fn [my] (at (select {my: (sum v) n: 7 r: (count (do (if true (let my 5) 0) (let f (fn [] my)) (f))) from: t}) 'r)) [1 2 3]) ; [1]
 ```
 
+In a keyless select, this rule applies when both outputs are direct
+aggregate calls and the source has no column named `my`. After
+`my: (sum v)`, both `(count 'my)` and `(count (quote my))` count the rows
+that pass `where:`, even beside `n: 7` or `n: (reverse v)`.
+`(first (eval 'my))` and `(first (eval (quote my)))` return the symbol
+`my` of type `sym` on nonempty input, even with a local named `my`.
+To aggregate the earlier sum, use the unquoted name, as in `(first my)`,
+and rename any local `my` ([#3181](https://github.com/RayforceDB/rayforce/issues/3181)).
+
 Only projections see aliases. `where:` and `by:` are evaluated against the
 source table, so `where: (> notional 100000)` raises `schema` — filter on
 the expression itself, or on a nested select.

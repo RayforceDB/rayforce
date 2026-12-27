@@ -5125,6 +5125,29 @@ static bool select_has_prior_output(ray_t* keys, int64_t before, int64_t id) {
     return false;
 }
 
+/* The mixed keyless select publishes earlier outputs as graph aliases
+ * or as columns of the evaluator's working table. In an aggregate argument
+ * only a plain name reads an earlier aggregate this way (#3181). Check at
+ * literal lookup, including a second lookup by eval, so neither route has
+ * to rewrite the argument. A nested query has its own graph or table. */
+typedef struct {
+    const void* owner;
+    ray_t* source;
+    ray_t** pairs;
+    int64_t at;
+} agg_literal_scope_t;
+static _Thread_local const agg_literal_scope_t* g_agg_literals;
+static int is_agg_expr(ray_t* expr);
+
+static bool agg_literal_is_data(const void* owner, int64_t sym) {
+    const agg_literal_scope_t* s = g_agg_literals;
+    if (!s || s->owner != owner || !is_agg_expr(s->pairs[s->at + 1]) ||
+        ray_table_has_col(s->source, sym) || select_clause_key(select_clause_ids(), sym)) return false;
+    for (int64_t j = s->at - 2; j >= 0; j -= 2)
+        if (s->pairs[j]->i64 == sym) return is_agg_expr(s->pairs[j + 1]);
+    return false;
+}
+
 static ray_t* dotted_dict_value(int64_t id, ray_t* tbl) {
     const int64_t* segs;
     int n = ray_sym_segs(id, &segs);
@@ -5384,7 +5407,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * holds projections only, never lambda formals or let bindings, so
          * a literal still never captures those. */
         ray_op_t* alias = sel_alias_lookup(g, expr->i64);
-        if (alias) return alias;
+        if (alias && !agg_literal_is_data(g, expr->i64)) return alias;
         ray_col_meta_t lm;
         if (g->table && g->table->type == RAY_TABLE &&
             ray_table_col_meta(g->table, expr->i64, &lm)) {
@@ -26974,6 +26997,7 @@ static __attribute__((noinline, cold)) ray_t* literal_bound_cell(ray_t* col) {
 ray_t* ray_active_query_literal(int64_t sym) {
     ray_t* qt = g_active_query_table;
     if (!qt || qt->type != RAY_TABLE) return NULL;
+    if (agg_literal_is_data(qt, sym)) return NULL;
     ray_t* col = group_source_column(qt, sym);
     if (!col || RAY_IS_ERR(col)) return col;
     /* a column read by its quoted name, (eval 'v): counted as the name's
@@ -58748,6 +58772,19 @@ split_retry_decided(ray_t* dict, ray_t* tbl, ray_t* w, ray_t** hexprs, int n_hid
 static bool walk_keeps_form(ray_t* h);
 static bool split_agg_one_value(ray_t* agg, ray_t* keys, ray_t* vals, int64_t before, ray_t* tbl, int depth);
 
+/* Match agg_literal_is_data during the keyless split and bind. Only
+ * a direct quote of a prior aggregate is data here. Other arguments
+ * (including calls with effects) keep their usual dependency checks. */
+static bool agg_arg_names_output(ray_t* a, ray_t* tbl, ray_t* keys, ray_t* vals, int64_t before) {
+    if (!expr_names_output(a, keys, 0)) return false;
+    int64_t sym = dag_quoted_sym(a);
+    if (!vals || sym < 0 || select_clause_key(select_clause_ids(), sym) || ray_table_has_col(tbl, sym))
+        return true;
+    for (int64_t j = before - 1; j >= 0; j--)
+        if (sym_cell_runtime_id(keys, j) == sym) return !is_agg_expr(((ray_t**)ray_data(vals))[j]);
+    return true;
+}
+
 /* `e`, named in an aggregate of an earlier aggregate output, read for the
  * outputs it names: bit 1 when one names an earlier aggregate output read
  * as one value, bit 2 when one names an earlier output that is no
@@ -59315,7 +59352,7 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
             bool free_arg = true;
             for (int64_t a = 1; a < ray_len(v); a++)
                 free_arg = free_arg && !expr_contains_agg(ae[a]) &&
-                           expr_reads_no_column(ae[a], tbl) && !expr_names_output(ae[a], keys, 0);
+                           expr_reads_no_column(ae[a], tbl) && !agg_arg_names_output(ae[a], tbl, keys, vals, i);
             if (free_arg) plain_free = true;
             aggs[n_agg++] = v;
             continue;
@@ -63373,7 +63410,7 @@ static int64_t scalar_agg_bind_id(scalar_agg_binds_t* b, ray_t* tbl, int64_t fro
  * aggregate replaced by a hidden name (__hbN), collected in `b`; `e`
  * itself (retained) when none is.  A lambda, a quoted form and a nested
  * query keep their own text. */
-static ray_t* scalar_agg_bind_walk(ray_t* e, ray_t* tbl, ray_t* outs, int64_t before,
+static ray_t* scalar_agg_bind_walk(ray_t* e, ray_t* tbl, ray_t* outs, ray_t* vals, int64_t before,
                                    scalar_agg_binds_t* b) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) { if (e) ray_retain(e); return e; }
     ray_t** el = (ray_t**)ray_data(e);
@@ -63390,7 +63427,7 @@ static ray_t* scalar_agg_bind_walk(ray_t* e, ray_t* tbl, ray_t* outs, int64_t be
             bool free_args = true;
             for (int64_t a = 1; a < e->len && free_args; a++)
                 free_args = !expr_contains_agg(el[a]) && expr_reads_no_column(el[a], tbl) &&
-                            !expr_names_output(el[a], outs, 0) &&
+                            !agg_arg_names_output(el[a], tbl, outs, vals, before) &&
                             !(before > 0 && keyless_reads_dotted_output(el[a], outs, before, -1, true, 0)) &&
                             !agg_arg_is_text(el[a]);
             if (free_args) {
@@ -63407,7 +63444,7 @@ static ray_t* scalar_agg_bind_walk(ray_t* e, ray_t* tbl, ray_t* outs, int64_t be
     }
     ray_t* out = NULL;
     for (int64_t i = 0; i < e->len; i++) {
-        ray_t* c = scalar_agg_bind_walk(el[i], tbl, outs, before, b);
+        ray_t* c = scalar_agg_bind_walk(el[i], tbl, outs, NULL, before, b);
         if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c != el[i]) {
             out = ray_list_new((int32_t)e->len);
@@ -63791,7 +63828,7 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
         bool keep = kid == rid[0] || select_clause_key(rid, kid);
         ray_t* w = kid == rid[0] ? (ray_retain(tbl), tbl)
                  : keep ? (ray_retain(v), v)
-                 : scalar_agg_bind_walk(v, tbl, keys, i, b);
+                 : scalar_agg_bind_walk(v, tbl, keys, vals, i, b);
         if (!w || RAY_IS_ERR(w)) { ray_release(nv); return w ? w : ray_error("oom", NULL); }
         /* the select reads the rows outside its aggregates: an output, not
          * an aggregate, that names a column (the outputs are then one value
@@ -79127,6 +79164,8 @@ by_dict_done:
     int     n_hidden_aggs = 0;
     int     n_compound = 0;
     int     n_aggs_real = 0;           /* DAG agg slots before hidden ones */
+    /* Keyless reductions can reuse the grouped output slots for constants. */
+    int64_t n_sym_results = 0;
     int synth_count_col = 0;  /* 1 if we synthesized OP_COUNT for group boundaries */
     int has_list_agg = 0;     /* 1 if any aggregate emits a LIST column (top/bot) */
 
@@ -82797,6 +82836,19 @@ by_dict_done:
                 }
                 agg_in_ids[s_n_aggs] = s_agg_ins[s_n_aggs]->id;
                 agg_in2_ids[s_n_aggs] = RAY_OP_NONE;
+                /* Splitting a quoted argument out of a mixed select must
+                 * not materialize a symbol per row (#3181). These reductions
+                 * need only know whether any rows survive. Count the rows in
+                 * the same group and restore the literal in its result slot. */
+                if ((op == OP_FIRST || op == OP_LAST || op == OP_MIN || op == OP_MAX) &&
+                    s_agg_ins[s_n_aggs]->opcode == OP_CONST && dag_quoted_sym(agg_elems[1]) >= 0) {
+                    ray_op_ext_t* in = find_ext(g, agg_in_ids[s_n_aggs]);
+                    if (in && in->literal && in->literal->type == -RAY_SYM && !RAY_ATOM_IS_NULL(in->literal)) {
+                        compound_pos[n_sym_results] = s_n_aggs;
+                        agg_names[n_sym_results++] = in->literal->i64;
+                        s_agg_ops[s_n_aggs] = OP_COUNT;
+                    }
+                }
                 /* OP_GROUP's COUNT counts source rows. A constant collection
                  * has its own length, independent of the source or WHERE. */
                 if (op == OP_COUNT && op_tree_is_scalar(g, s_agg_ins[s_n_aggs]->id) &&
@@ -83036,8 +83088,12 @@ by_dict_done:
                 uint16_t computed = 0;
                 ray_t* inner_arg = has_agg && !is_text_proj
                     ? keyless_temporal_reduction(g, NULL, dict_elems[i + 1], &computed) : NULL;
+                agg_literal_scope_t literals = { g, g->table, dict_elems, i };
+                const agg_literal_scope_t* saved_literals = g_agg_literals;
+                g_agg_literals = has_agg && na ? &literals : NULL;
                 ray_op_t* cop = is_text_proj ? ray_scan_sym(g, kid)   /* evaluated per symbol above */
                                              : compile_expr_dag(g, inner_arg ? inner_arg : dict_elems[i + 1]);
+                g_agg_literals = saved_literals;
                 if (inner_arg && cop) cop = ray_cast(g, cop, RAY_F64);
                 if (computed && cop && (cop->opcode == OP_AVG || cop->opcode == OP_MEDIAN)) {
                     ray_op_t* input = &g->nodes[cop->in_id[0]];
@@ -83853,6 +83909,9 @@ by_dict_done:
                                 ray_t* inner_arg = nested
                                     ? keyless_temporal_reduction(g, result, expr, &computed) : NULL;
                                 ray_t* empty_inner = computed && !nrows ? ((ray_t**)ray_data(expr))[1] : NULL;   /* not-a-table */
+                                agg_literal_scope_t literals = { eval_tbl, g->table, dict_elems, i };
+                                const agg_literal_scope_t* saved_literals = g_agg_literals;
+                                g_agg_literals = expr_agg && output_col ? &literals : NULL;
                                 col = empty_choice
                                     ? if_kept_empty_output(expr, eval_tbl, kid, empty_helper)
                                     : kept_if ? eval_expr_whole_column_impl(expr, eval_tbl)
@@ -83878,6 +83937,7 @@ by_dict_done:
                                     : RAY_UNLIKELY(expr->type == RAY_LIST) && (col = select_if_one_whole(expr, eval_tbl, nrows, false))
                                     ? col
                                     : eval_expr_per_row_impl(expr, eval_tbl, nrows);
+                                g_agg_literals = saved_literals;
                                 /* a dict, a table or an atom is no column: in
                                  * every row, as such a literal is and as before */
                                 if (RAY_UNLIKELY(coll_whole) && col && !RAY_IS_ERR(col) && !ray_is_vec(col) &&
@@ -84360,6 +84420,32 @@ by_dict_done:
         if (take_range) ray_release(take_range);
         ray_release(tbl);
         scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return result;
+    }
+    if (n_sym_results && result && !RAY_IS_ERR(result)) {
+        if (ray_is_lazy(result)) result = ray_lazy_materialize(result);
+        for (int64_t a = 0; a < n_sym_results && result && !RAY_IS_ERR(result); a++) {
+            int64_t slot = compound_pos[a];
+            ray_t* count = ray_table_slot_idx(result, slot);
+            if (!count || count->type != RAY_I64 || count->len > 1) {
+                ray_release(result);
+                result = ray_error("domain", "select: invalid scalar count");
+                break;
+            }
+            ray_t* col = ray_sym_vec_new(RAY_SYM_W64, 1);
+            if (!col || RAY_IS_ERR(col)) {
+                ray_release(result);
+                result = col ? col : ray_error("oom", NULL);
+                break;
+            }
+            col->len = count->len;
+            if (count->len) {
+                if (*(int64_t*)ray_data(count)) ray_write_sym(ray_data(col), 0, agg_names[a], RAY_SYM, col->attrs);
+                else ray_vec_set_null(col, 0, true);
+            }
+            ray_err_t err = ray_table_set_col_idx(result, slot, col);
+            ray_release(col);
+            if (err != RAY_OK) { ray_release(result); result = ray_error("oom", NULL); break; }
+        }
     }
     if (n_hidden_sort > 0 && result && !RAY_IS_ERR(result)) {
         if (ray_is_lazy(result)) result = ray_lazy_materialize(result);
