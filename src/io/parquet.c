@@ -6844,8 +6844,11 @@ static ray_t* pq_open_source(ray_t* source, ray_t* path, ray_parquet_t** out) {
 }
 /* The rows and the table of a descriptor whose path is in hand, which
  * they consume: apart, so a dict that is no descriptor returns from the
- * entry points below before any of this. */
+ * entry points below before any of this.  A dict whose .parquet.source is
+ * no path (a grouping over symbols that hold the name, say) is no source
+ * but the dict it is: NULL. */
 static __attribute__((noinline)) ray_t* pq_source_rows(ray_t* source, ray_t* path) {
+    if (!pq_path_arg(path)) { ray_release(path); return NULL; }
     ray_parquet_t* r = NULL;
     ray_t* err = pq_open_source(source,path,&r);
     if (err) return err;
@@ -6854,6 +6857,7 @@ static __attribute__((noinline)) ray_t* pq_source_rows(ray_t* source, ray_t* pat
     return ray_i64(rows);
 }
 static __attribute__((noinline)) ray_t* pq_source_table(ray_t* source, ray_t* path) {
+    if (!pq_path_arg(path)) { ray_release(path); return NULL; }
     ray_parquet_t* r = NULL;
     ray_t* err = pq_open_source(source,path,&r);
     if (!err) err = pq_check_selected(r);

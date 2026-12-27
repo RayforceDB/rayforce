@@ -189,7 +189,15 @@
 (at pq-groups [0 30000 44008]) -- (at pq-groups-eager [0 30000 44008])
 (take (.parquet.scan {types: [UNIX_DATE UNIX_SECONDS SYM]} "test/data/parquet/unix.parquet") 4) -- (take pq-typed 4)
 (take (.parquet.scan "missing-rayforce.parquet") 5) !- io
-;; Any other dict is the dict it is: a third key, or no .parquet.source key.
+;; Any other dict is the dict it is: a third key, no .parquet.source key,
+;; or one whose value is no path, as a grouping over values that hold the
+;; symbol makes (with symbol keys, or LIST keys over a list).
+(count (group ['.parquet.source 'a])) -- 2
+(value (take (group ['.parquet.source 'a]) 1)) -- (value (take (group ['b 'a]) 1))
+(type (key (group (list '.parquet.source 1)))) -- 'LIST
+(count (group (list '.parquet.source 1))) -- 2
+(count {.parquet.source: 5}) -- 1
+(value (take (group (list '.parquet.source 1)) 1)) -- (value (take (group (list 'b 1)) 1))
 (count {a: 1}) -- 1
 (count {a: 1 b: 2}) -- 2
 (count {.parquet.options: {strict: true} b: 2}) -- 2
