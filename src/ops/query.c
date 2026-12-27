@@ -58684,6 +58684,8 @@ typedef struct {
     int64_t name;
     const agg_locals_t* prior;
     const agg_forward_t* env;
+    const int64_t* outs;   /* earlier one-value outputs under their public names */
+    int64_t n_outs;
     form_notes_t seen;
 } agg_bulk_t;
 
@@ -58728,6 +58730,7 @@ static bool agg_bulk_numeric(ray_t* a, agg_bulk_t* c, int depth) {
         }
         if (m.enc || m.len != c->rows || !rw_cell_numeric(m.type)) return false;
         c->output |= query_hidden_is(a->i64, QH_AGG_OUT);
+        for (int64_t k = 0; !c->output && k < c->n_outs; k++) c->output = c->outs[k] == a->i64;
         return true;
     }
     /* Scalar abs and neg reject bool and U8 even though bulk arithmetic accepts them. */
@@ -58801,9 +58804,14 @@ static bool agg_bulk_projection(ray_t* e, agg_bulk_t* c) {
     return true;
 }
 
-static bool agg_output_numeric(ray_t* e, ray_t* tbl, int64_t rows, bool producer) {
+#ifdef DEBUG
+/* Test seam: projections agg_output_numeric sent whole (#3290). */
+_Thread_local uint64_t ray_agg_output_bulk_for_test;
+#endif
+static bool agg_output_numeric(ray_t* e, ray_t* tbl, int64_t rows, bool producer,
+                               const int64_t* outs, int64_t n_outs) {
     if (rows <= 0 || !pv_form_list(e)) return false;
-    agg_bulk_t c = { .tbl = tbl, .rows = rows };
+    agg_bulk_t c = { .tbl = tbl, .rows = rows, .outs = outs, .n_outs = n_outs };
     bool ok = agg_bulk_projection(e, &c) && (producer || c.output);
     form_notes_free(&c.seen);
     return ok;
@@ -83129,7 +83137,18 @@ by_dict_done:
                              * than building a graph for each atomic operation. */
                             if ((via_helper || !has_helper) && !one_value && !if_cell && !expanded_src) {
                                 bool producer = local_aliases && agg_local_producer(g_agg_alias.names, kid);
-                                if ((via_helper || local_aliases) && agg_output_numeric(expr, eval_tbl, nrows, producer)) {
+                                /* An earlier one-value output read under its public
+                                 * name is a row-aligned column here, as its private
+                                 * alias is beside a local of that name (#3290). */
+                                int64_t n_outs = 0;
+                                if (!via_helper && !local_aliases)
+                                    for (int64_t j = 0; j < output_col; j++)
+                                        if (scalar_cols[j]) alias_syms[n_outs++] = ray_table_col_name(result, j);
+                                if ((via_helper || local_aliases || n_outs) &&
+                                    agg_output_numeric(expr, eval_tbl, nrows, producer, alias_syms, n_outs)) {
+#ifdef DEBUG
+                                    ray_agg_output_bulk_for_test++;
+#endif
                                     whole_verb = 1;
                                     if (!col) col = update_eval_on(eval_tbl, expr);
                                 } else if (scope.replaced_capture && (prereduced_rowwise(expr, eval_tbl, 0) ||

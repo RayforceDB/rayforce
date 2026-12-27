@@ -2198,6 +2198,71 @@ static test_result_t test_compile_shared_alias_3174(void) {
     PASS();
 }
 
+/* #3290: beside a helper's reduction of a free vector, (+ v a) reading the
+ * earlier output a by its public name runs over the whole kept column, as
+ * it does when a local a gives the output a private name: no scalar add
+ * per row, and allocations that do not grow with the rows. */
+static test_result_t test_compile_public_output_bulk_3290(void) {
+#ifdef DEBUG
+    extern _Thread_local uint64_t ray_add_atom_calls_for_test;
+    extern _Thread_local uint64_t ray_agg_output_bulk_for_test;
+    EVAL_OK("(set pbTot (fn [x] (sum x)))");
+    EVAL_OK("(set pbG [7 8 9])");
+    static const char* const qs[] = {
+        "((fn [a] (value (select {a: (sum v) q: (+ v a) s: (sum (pbTot a))%s from: pbT}))) [7 8 9])",
+        "((fn [zz] (value (select {a: (sum v) q: (+ v a) s: (sum (pbTot zz))%s from: pbT}))) [7 8 9])",
+        "(value (select {a: (sum v) q: (+ v a) s: (sum (pbTot pbG))%s from: pbT}))",
+        "(value (select {a: (sum v) q: (+ v a) s: (sum (pbTot [7 8 9]))%s from: pbT}))",
+    };
+    /* the where: clauses and the rows each keeps */
+    static const char* const wh[][2] = {
+        { "", "pbV" }, { " where: (>= v 0)", "pbV" }, { " where: (> v 9)", "(drop pbV 10)" },
+    };
+    static const int64_t rows[] = { 32, 2048 };
+    for (size_t k = 0; k < sizeof qs / sizeof *qs; k++) {
+        for (size_t w = 0; w < sizeof wh / sizeof *wh; w++) {
+            char q[256];
+            int ql = snprintf(q, sizeof q, qs[k], wh[w][0]);
+            TEST_ASSERT_TRUE(ql > 0 && (size_t)ql < sizeof q);
+            uint64_t allocs[2];
+            for (int r = 0; r < 2; r++) {
+                char setup[256];
+                int sl = snprintf(setup, sizeof setup,
+                                  "(do (set pbV (til %lld)) (set pbT (table [v] (list pbV))) (set pbK %s) "
+                                  "(set pbX (list (+ (* 0 pbK) (sum pbK)) (+ pbK (sum pbK)) (+ (* 0 pbK) 24))) 0)",
+                                  (long long)rows[r], wh[w][1]);
+                TEST_ASSERT_TRUE(sl > 0 && (size_t)sl < sizeof setup);
+                EVAL_OK(setup);
+                ray_t* ast = ray_parse(q);
+                TEST_ASSERT_TRUE(ast && !RAY_IS_ERR(ast));
+                ray_add_atom_calls_for_test = 0;
+                ray_agg_output_bulk_for_test = 0;
+                ray_mem_trace_t tr;
+                TEST_ASSERT_TRUE(ray_mem_trace_begin());
+                ray_t* v = ray_eval(ast);
+                ray_mem_trace_end(&tr);
+                uint64_t adds = ray_add_atom_calls_for_test, bulk = ray_agg_output_bulk_for_test;
+                ray_release(ast);
+                allocs[r] = tr.alloc_count;
+                TEST_ASSERT_FMT(v && !RAY_IS_ERR(v), "%lld rows: error from %.160s", (long long)rows[r], q);
+                ray_err_t set = ray_env_set(ray_sym_intern("pbR", 3), v);
+                ray_release(v);
+                TEST_ASSERT_EQ_I(set, RAY_OK);
+                EVAL_I64("(as 'I64 (identical pbR pbX))", 1);
+                TEST_ASSERT_FMT(adds == 0 && bulk > 0, "%lld rows: %llu scalar adds, %llu whole projections in %.160s",
+                                (long long)rows[r], (unsigned long long)adds, (unsigned long long)bulk, q);
+            }
+            TEST_ASSERT_FMT(allocs[1] <= allocs[0] + 16, "%llu allocations at 32 rows, %llu at 2048 in %.160s",
+                            (unsigned long long)allocs[0], (unsigned long long)allocs[1], q);
+        }
+    }
+    EVAL_OK("(do (set pbT 0) (set pbV 0) (set pbK 0) (set pbX 0) (set pbR 0) 0)");
+    PASS();
+#else
+    SKIP("requires the DEBUG add counter");
+#endif
+}
+
 /* ════════════════════════════════════════════════════════════════════
  * 29a''-. a chain of earlier outputs beside one a parameter hides
  *     (#3153): with a: (sum v), a parameter a, x0: 1 and xi: (+ xprev
@@ -3370,6 +3435,7 @@ const test_entry_t compile_entries[] = {
     { "compile/shared_output_reads_3174", test_compile_shared_output_reads_3174, compile_setup, compile_teardown },
     { "compile/shared_hidden_3174", test_compile_shared_hidden_3174, compile_setup, compile_teardown },
     { "compile/shared_alias_3174", test_compile_shared_alias_3174, compile_setup, compile_teardown },
+    { "compile/public_output_bulk_3290", test_compile_public_output_bulk_3290, compile_setup, compile_teardown },
     { "compile/keyless_hidden_chain_linear", test_compile_keyless_hidden_chain_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_mixed_vector_linear", test_compile_nested_helper_mixed_vector_linear, compile_setup, compile_teardown },
     { "compile/eval_helper_walk", test_compile_eval_helper_walk, compile_setup, compile_teardown },
