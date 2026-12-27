@@ -12,7 +12,7 @@
 (list guards hits) -- (list 2 2)
 
 ;; After a false scalar prefix, only the remaining conditional runs per row.
-(select {r: (avg (first (if (check false) (inc1 i) (> i 1) (pred i) i))) from: dates}) -- (table [r] (list [2.6666666666666665]))
+(select {r: (avg (first (if (check false) (inc1 i) (> i 1) (pred i) i))) from: dates}) -- (table [r] (list [1.0]))
 (list guards hits) -- (list 3 4)
 
 ;; Stop at the first successful computed test, even after a false prefix.

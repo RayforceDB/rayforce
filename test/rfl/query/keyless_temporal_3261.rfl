@@ -114,16 +114,16 @@ hits -- 7
 (select {r: (med (last (if (> i 2) (inc1 d) d))) n: 7 from: dates}) -- (pair 4.0)
 hits -- 8
 
-;; Numeric row dispatch still feeds the individual values to avg and med.
+;; The same numeric reductions now select per row even beside a literal (#3269).
 (set hits 0)
-(select {r: (avg (min (if (> i 2) (inc1 i) i))) from: dates}) -- (lone 3.0)
+(select {r: (avg (min (if (> i 2) (inc1 i) i))) from: dates}) -- (lone 1.0)
 hits -- 2
-(select {r: (med (last (if (> i 2) (inc1 i) i))) from: dates}) -- (lone 3.0)
+(select {r: (med (last (if (> i 2) (inc1 i) i))) from: dates}) -- (lone 5.0)
 hits -- 4
 (select {r: (avg (min (if (> i 2) (inc1 i) i))) n: 7 from: dates}) -- (pair 1.0)
-hits -- 5
-(select {r: (med (last (if (> i 2) (inc1 i) i))) n: 7 from: dates}) -- (pair 5.0)
 hits -- 6
+(select {r: (med (last (if (> i 2) (inc1 i) i))) n: 7 from: dates}) -- (pair 5.0)
+hits -- 8
 
 (set sparse (table [i d] (list [1 2 3 4] [0Nd 2000.01.05 2000.01.02 0Nd])))
 (set mat (select {d: (if (> i 2) (inc1 d) d) from: sparse}))

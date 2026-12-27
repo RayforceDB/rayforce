@@ -3073,7 +3073,7 @@ Calls on temporal atoms outside a query are unchanged.
 In a keyless select, when the condition reads a row and the arms call
 helpers with side effects, `(avg (first (if (> i 0) (h i) (f i))))` runs
 only the selected helper for each row kept by `where:`, in order.
-When both arms compute numeric cells, `avg` averages the non-null per-row values. For
+For numeric and
 temporal results, `first` selects the first non-null cell before conversion
 to F64. The first selected error stops the
 query. For example, if the first row selects `(abs i i)`, its `arity`
@@ -3093,7 +3093,7 @@ The first retained row therefore takes the then arm of `(> i (avg i))`
 for the first input and the else arm for the second.
 
 For example, if `h` increments a counter and returns `(+ i 1)`, then
-`i` of `[1 2 3]` gives `3.0` and three increments, even with `n: 7` before
+`i` of `[1 2 3]` gives `2.0` and three increments, even with `n: 7` before
 or after the aggregate. With pure arithmetic arms `(+ i 1)` and `(+ i 10)`,
 the conditional runs on columns and `first` takes the first non-null value, giving
 `2.0` for the same rows. It also gives `2.0` if the unused arm calls a
@@ -3115,7 +3115,9 @@ on `[1 2 3]`, `(avg (first (if (> i 1) (h i) (sum i))))` gives `6.0`.
 The first row selects the sum of all three values. The next two rows
 still call `h` in order. Replacing the sum with `(take i 2)` raises
 `length` before either call. With `(> i 0)`, the unused `take` has no
-effect and the three calls to `h` give an average of `3.0`.
+effect. The three calls to `h` give `[2 3 4]`, so `first` selects `2`
+and `avg` gives `2.0`. Previously this gave `3.0`; omit `first` to
+average all three values.
 
 In this aggregate, a leading scalar test such as `(> (max i) 2)` runs
 once over the retained column, whether or not a row test follows.
@@ -3192,6 +3194,106 @@ vectors instead of `[8 9 10 11]`. A query whose first error was there now
 raises the next output's error, if any. A picked string is not affected.
 To keep one element a row, write the vector itself, `q: b`, or bind it
 before the select, `(let q4 (first (list b)))` and `q: q4`.
+
+A nested reduction whose inner call is `first`, `last`, `min` or `max`
+of a numeric row-dependent `if` reads the selected cells after `where:`,
+as over the materialized column. The inner call gives one value, and the
+outer `avg`, `med`, `min`, `max`, `sum`, `prod`, `count`, `dev` or `var`
+reads that value repeated over the retained rows.
+For example, with `i` equal to `[1 2 3 4]`, `X` equal to
+`(if (> i 2) (inc1 i) i)` gives `[1 2 4 5]`. `(avg (min X))`,
+`(avg (first X))` and `(med (min X))` give `1.0`. `(avg (max X))` and
+`(med (last X))` give `5.0`. `(sum (min X))` gives `4` and
+`(sum (max X))` gives `20`. Each result is the same with or without
+`n: 7`. In each query a counted `inc1`
+receives `3` then `4` separately. No call runs for a skipped arm or
+a filtered-out row. If a helper changes a variable read by the
+condition, the next row sees the new value. An error on an earlier
+row stops later calls.
+
+With only null cells, `avg` and `med` give `0Nf`. With no retained rows
+they give `0Nf` without calling a helper, and the other reductions keep
+their earlier result. An empty input still checks the first row
+condition, so a missing name there raises an error.
+
+A condition containing a whole-column verb such as `(> (reverse i) 2)`
+keeps its column evaluation. With the same arms, the projected values
+are `[2 3 3 4]` and the selected helper runs once on the column.
+
+When a row first selects an aggregate inside an arm, the aggregate
+reads the entire filtered column. A skipped aggregate never runs.
+Replacing the fallback `i` with `(sum i)` gives `[10 10 4 5]`, so
+`(avg (min X))` gives `4.0`. Replacing it with `(+ i 0)` leaves the
+original values and call count unchanged. With `(at i 3)` as the
+fallback, the index reads the fourth cell of the retained column,
+giving `[4 4 4 5]`. A vector index must give one cell per retained row,
+even when the index vector contains just one element.
+
+If `try` catches an aggregate error, later rows see the same error
+without calling the aggregate again. For example, in
+`(if (> i 2) (try (sum (bad i)) 1) i)`, if `bad` raises on its first
+call, the last two rows both get `1`.
+
+After `where: (> i 1)`, the expression
+`(if (< i 3) (inc1 i) (do (let a i) (sum a)))` gives `[3 9 9]`.
+The first row calls `inc1` on `2`. The next row needs the sum, so
+`a` binds to `[2 3 4]` and the last two rows share the result.
+With `(+ (sum (whole a)) 1)` in place of `(sum a)` and `whole` adding
+one to its input, the helper receives all three cells once. The result
+is `[3 13 13]`, so `med` of `last` gives `13.0`.
+
+A local can also supply both a column and a cell. On all four rows,
+`(if (> i 2) (inc1 i) (do (let a i) (+ (sum a) (inc1 a))))`
+gives `[12 13 4 5]`. The sum reads all four cells once, while each
+call to `inc1` reads one cell. This also applies through a chain
+of local names. For example,
+
+```lisp
+(if (< i 3) (inc1 i)
+    (do (let a i) (let b a) (+ (sum b) (inc1 a))))
+```
+
+gives `[2 3 14 15]`. The first two calls to `inc1` happen before the
+sum. With `(let a (+ i 1))` and `(inc1 i)` in the same expression,
+the sum is `14` and the last cell is `19`. With `(let a (abs i))`,
+`(sum (whole a))` calls `whole` once on `[1 2 3 4]`. If `whole`
+returns its argument, the sum is `10` and the last cell is `15`.
+
+Locals follow lexical scope. Each row that reaches a `let` runs it, in
+order, even when nothing reads the name. In
+`(if (> i 2) (inc1 i) (do (let a (raise "oops")) (sum i)))`, the first
+row raises `"oops"` before `inc1` runs. A `let` whose name a reduction
+reads, directly or through a later such `let`, is instead evaluated once
+over the retained column, when a row first reaches it. Each row then
+reads its own cell. In
+`(if (< i 3) (inc1 i) (do (let a (whole i)) (+ (sum a) (inc1 i))))`,
+`whole` receives `[1 2 3 4]` once, the column is `[2 3 14 15]`, and
+`(med (last X))` gives `15.0`. An inner `let` of the same name shadows
+the outer one for the rest of its `do`, so
+`(do (let a i) (do (let a (+ i 1)) (+ (sum a) (inc1 i))))` sums `i + 1`
+and ends in `19`.
+
+Temporal results keep their existing dispatch, including when a helper
+changes its cast target to `'DATE` before returning. Only a known
+numeric result or an arm that raises can use the numeric row rules.
+The query does not run a helper to discover its return type. A value
+read from a global variable has no known type when the query has an
+effect, because a helper may write the variable first. A helper that
+sets `g` to a `DATE` and returns `g` keeps the existing dispatch,
+whatever `g` held before the query.
+
+A pure fallback that cannot fail, such as a numeric column, `+`, `-` or
+`*` over such values, `abs`, `neg`, a numeric cast like `(as 'I64 i)`,
+or `sum`, `min`, `max`, `first` or `last` of such a value, is evaluated
+over the retained column at once. Only the selected helper calls run
+per row.
+
+Previously the standalone query applied the inner reduction to each
+row's cell, so `(avg (min X))` and `(avg (max X))` both gave `3.0` and
+`(sum (min X))` gave `12`.
+Use `(avg X)`, `(med X)` or `(sum X)` to reduce all selected cells.
+If you relied on a literal sibling to call
+a helper once on a vector, move that call outside the query.
 
 An `if` whose condition reads each row, with an arm that reads no row and
 gives a `LIST`, holds that `LIST` whole in every row that takes the arm,
