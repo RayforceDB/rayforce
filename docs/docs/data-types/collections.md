@@ -268,7 +268,7 @@ I64
 ray> (map count (value (group [1 1 2])))
 [2 1]
 ray> (sum (value (group [1 1 2])))
-error: type: sum: list elements must be numeric, got I64; usage: (sum <x: num, atom, vector or list>)
+error: type: sum: list elements must be numeric atoms, got I64 vector; usage: (sum <x: num, atom, vector or list>)
 ray> (type (value (dict ['a 'b] [1 2])))
 LIST
 ```
