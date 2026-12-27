@@ -63622,6 +63622,50 @@ static bool range_add_cols(ray_t** t, ray_t* src, ray_t* e, int depth) {
     return true;
 }
 
+/* The output of `nv` that is the bound name `hn` alone, which no other
+ * output of `vals` names (it is then left out and put back after), or -1. */
+static int64_t scalar_agg_alone(ray_t* nv, ray_t* keys, ray_t* vals, int64_t hn) {
+    const int64_t* rid = select_clause_ids();
+    int64_t nd = ray_len(keys);
+    ray_t** ns = (ray_t**)ray_data(nv);
+    int64_t at = -1;
+    for (int64_t i = 0; i < nd && at < 0; i++)
+        if (ns[i] && ns[i]->type == -RAY_SYM && ns[i]->i64 == hn &&
+            !select_clause_key(rid, sym_cell_runtime_id(keys, i))) at = i;
+    for (int64_t j = 0; at >= 0 && j < nd; j++)
+        if (j != at && expr_has_sym(((ray_t**)ray_data(vals))[j], sym_cell_runtime_id(keys, at), 0)) at = -1;
+    return at;
+}
+
+/* Each output of `nv` that is the bound name `hn` alone, which another
+ * output names (so it stays in the select), written (first (list 'val))
+ * of `val`, the name's value, with heads no program can spell or shadow:
+ * the select reads it as one cell on every row, not as the rows, as it
+ * reads the bound name (#2045), and so does the output naming it (#3173).
+ * The value is shared, not run again or copied.  NULL, or an owned error. */
+static ray_t* scalar_agg_pick_cell(ray_t* nv, ray_t* keys, int64_t hn, ray_t* val) {
+    const int64_t* rid = select_clause_ids();
+    ray_t** ns = (ray_t**)ray_data(nv);
+    for (int64_t i = 0; i < ray_len(keys); i++) {
+        if (!ns[i] || ns[i]->type != -RAY_SYM || ns[i]->i64 != hn ||
+            select_clause_key(rid, sym_cell_runtime_id(keys, i))) continue;
+        ray_t* fh = ray_env_get_head(RAY_FIRST_HEAD_ID);
+        ray_t* lh = ray_env_registered_builtin(ray_sym_intern("list", 4));
+        if (!fh || !lh) return ray_error("domain", "select: no first or list");
+        ray_t* qv = query_quote_impl(val, true);
+        if (!qv) return ray_error("oom", NULL);
+        ray_t* box = cd_call_head(lh, qv);
+        ray_release(qv);
+        if (RAY_IS_ERR(box)) return box;
+        ray_t* pick = cd_call_head(fh, box);
+        ray_release(box);
+        if (RAY_IS_ERR(pick)) return pick;
+        ray_release(ns[i]);
+        ns[i] = pick;
+    }
+    return NULL;
+}
+
 /* select_plan_scalar_agg_bind with the bindings `b`, which it fills and
  * its caller frees.  `rows`: whether or not an output reads the rows. */
 static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned plan, bool rows,
@@ -63996,7 +64040,13 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
      * read so: a quoted symbol is planned as one cell, and a vector would
      * be read as rows.  An output that is just such an aggregate, which no
      * other part of the query names, is left out of the select and added
-     * to its rows after (gone[i] = h + 1); any other is kept as written. */
+     * to its rows after (gone[i] = h + 1); any other is kept as written.
+     * Without such a local, an output that is just an aggregate whose value
+     * is a collection, (first (list b)), is put back the same way: one cell
+     * on every row, whatever its length or the name it reads (#3173).  The
+     * name stays bound for the other outputs, which read it as before; when
+     * another output names it, it stays in the select as the cell picked
+     * from the value (scalar_agg_pick_cell), a LIST column as above. */
     ray_t* lit_hdr = NULL;
     ray_t** lit = NULL;
     int64_t* gone = NULL;
@@ -64011,20 +64061,35 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
     bool numeric = true;   /* each slot bound from the select a number */
     for (int h = 0; h < b->n && !result; h++) {
         ray_t* a = NULL;
+        ray_t* col = NULL;   /* the slot's column in the select of the aggregates */
         int alloc = 0;
         if (rv && rv[h]) {
             a = rv[h];
         } else {
             if (n_rstub && rstub[h]) continue;
-            ray_t* col = ray_table_col(one, b->hn[h]);
+            col = ray_table_col(one, b->hn[h]);
             a = col && !RAY_IS_ERR(col) && ray_len(col) > 0 ? collection_elem(col, 0, &alloc) : NULL;
             if (!a || RAY_IS_ERR(a)) { result = a ? a : ray_error("oom", NULL); break; }
         }
         if (n_rstub && (a->type < -RAY_F64 || a->type > -RAY_BOOL)) numeric = false;
         if (!lit || n_rstub) {
             if (ray_env_set_local(b->hn[h], a) != RAY_OK) result = ray_error("oom", NULL);
+            /* a collection the select of the aggregates holds as one cell */
+            bool cell = !lit && !result && a->type >= 0 && col && col->type == RAY_LIST;
+            int64_t at = cell ? scalar_agg_alone(nv, keys, vals, b->hn[h]) : -1;
+            if (cell && at < 0) result = scalar_agg_pick_cell(nv, keys, b->hn[h], a);
             if (!lit && alloc) ray_release(a);
-            if (!lit) continue;
+            if (!lit && (!cell || at < 0)) continue;
+            if (cell) {
+                if (!gone) {
+                    gone = (int64_t*)scratch_alloc(&lit_hdr, (size_t)nd * sizeof(int64_t));
+                    if (!gone) { result = ray_error("oom", NULL); break; }
+                    memset(gone, 0, (size_t)nd * sizeof(int64_t));
+                }
+                gone[at] = h + 1;
+                n_gone++;
+                continue;
+            }
         }
         if (a->type < 0 && a->type != -RAY_SYM) {
             if (!alloc) ray_retain(a);
@@ -64032,14 +64097,7 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
             continue;
         }
         if (alloc) ray_release(a);
-        /* the output that is this aggregate alone, named nowhere else */
-        ray_t** ns = (ray_t**)ray_data(nv);
-        int64_t at = -1;
-        for (int64_t i = 0; i < nd && at < 0; i++)
-            if (ns[i] && ns[i]->type == -RAY_SYM && ns[i]->i64 == b->hn[h] &&
-                !select_clause_key(rid, sym_cell_runtime_id(keys, i))) at = i;
-        for (int64_t j = 0; at >= 0 && j < nd; j++)
-            if (j != at && expr_has_sym(((ray_t**)ray_data(vals))[j], sym_cell_runtime_id(keys, at), 0)) at = -1;
+        int64_t at = scalar_agg_alone(nv, keys, vals, b->hn[h]);
         if (at >= 0) { gone[at] = h + 1; n_gone++; }
     }
     if (n_rstub && !result) {
@@ -64095,15 +64153,15 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
     }
     scratch_free(rs_hdr);
     scalar_agg_range_free(rv_hdr, rv, b->n);
+    /* a select of no output is none: the last such output stays */
+    if (n_gone > 0) {
+        int64_t left = 0;
+        for (int64_t i = 0; i < nd; i++)
+            if (!gone[i] && !select_clause_key(rid, sym_cell_runtime_id(keys, i))) left++;
+        for (int64_t i = nd - 1; left == 0 && i >= 0; i--)
+            if (gone[i]) { gone[i] = 0; n_gone--; left++; }
+    }
     if (lit) {
-        /* a select of no output is none: the last such output stays */
-        if (n_gone > 0) {
-            int64_t left = 0;
-            for (int64_t i = 0; i < nd; i++)
-                if (!gone[i] && !select_clause_key(rid, sym_cell_runtime_id(keys, i))) left++;
-            for (int64_t i = nd - 1; left == 0 && i >= 0; i--)
-                if (gone[i]) { gone[i] = 0; n_gone--; left++; }
-        }
         for (int h = 0; h < b->n; h++)
             if (lit[h]) { ray_t* x = b->hx[h]; b->hx[h] = lit[h]; lit[h] = x; }
         for (int64_t i = 0; i < nd && !result; i++) {

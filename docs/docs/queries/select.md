@@ -3036,6 +3036,50 @@ of a LIST column, is one cell: `(first l)` over `(list (list 1) …)` is
 [Running functions under `where:`](#running-functions-under-where) says:
 `(sum (at c [3 2 1 0]))` is the sum of the kept rows at those indexes.
 
+The same holds for an aggregate whose argument reads no column: an answer
+that is a collection is one cell, and beside an output that reads the rows
+every output row holds that whole cell, as a scalar answer is repeated.
+With `v` `[1 2 3 4]`, `(first (list b))` beside `c: v` is a `LIST` column
+holding `b` on each of the four rows, whatever `b`'s length, one or none
+included (`[5]` gives the cell `[5]` on each row, not the value `5`),
+whether `b` is a local, a global or a literal such as `[7 8 9]`, and
+whether or not an earlier output has its name; under `where: (> v 1)` it
+is on each of the three kept rows. `(last (list b))` and `(first gl)` of a global `LIST`
+`gl` give one cell the same way, as does a `LIST`, a dict or a symbol
+vector so picked. A later output that reads `q` reads that `LIST` column:
+beside `q: (first (list b))`, `w: q` is the same cell on each row,
+`w: (count q)` is the row count, `w: (+ q 1)` is a `LIST` of vectors and
+`w: (sum q)` raises, as for any `LIST` column, whatever the local's name.
+A string so picked is unchanged: it was already one string on every row
+of a string column, and `w: (count q)` beside it is the string's length,
+not the row count. The aggregate is evaluated once and its cell is shared
+by the rows, not copied for each. A vector that is not such an aggregate is
+still read as the rows: `q: b`, `q: [7 8 9]` and arithmetic
+on the picked vector, `(+ (first (list b)) 1)`, give one element a row, and
+raise `select: ragged columns` when their length is not the row count. An
+`update` reads `(first (list b))` as a value for the rows, as before, so
+one whose length is not the row count raises `length`
+([#3173](https://github.com/RayforceDB/rayforce/issues/3173)).
+
+**Migration for a collection picked by an aggregate such as `first` or `last` ([#3173](https://github.com/RayforceDB/rayforce/issues/3173)).**
+Such an output used to be read as the rows on most routes: beside `c: v`
+over four rows, `q: (first (list [7 8 9 10]))` gave the I64 column
+`[7 8 9 10]`, and a vector or symbol vector of another length, a `LIST`
+or a dict raised `select: ragged columns` or `select: output column
+length … does not match`, also when a later output read `q`, unless a
+local of the same name as an earlier output sent the select down another
+route, which already gave the repeated cell. A vector or symbol vector of
+one element was spread as its single value: `q: (first (list [5]))` gave
+the I64 column `[5 5 5 5]` and a later `w: (+ q 1)` gave `[6 6 6 6]`; they
+are now the `LIST` columns `[[5] [5] [5] [5]]` and `[[6] [6] [6] [6]]`, so
+write `q: (first [5])` to keep the value. The four-row vector now gives the
+`LIST` column holding `[7 8 9 10]` on every row; a later `w: (sum q)`, which
+gave `[34 34 34 34]`, now raises, and `w: (+ q 1)` gives a `LIST` of
+vectors instead of `[8 9 10 11]`. A query whose first error was there now
+raises the next output's error, if any. A picked string is not affected.
+To keep one element a row, write the vector itself, `q: b`, or bind it
+before the select, `(let q4 (first (list b)))` and `q: q4`.
+
 An `if` whose condition reads each row, with an arm that reads no row and
 gives a `LIST`, holds that `LIST` whole in every row that takes the arm,
 whatever its length. Such an arm is a global, a literal `(list …)`, a
