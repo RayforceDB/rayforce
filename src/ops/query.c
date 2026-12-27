@@ -53765,8 +53765,8 @@ static int64_t agg_locals_first(ray_t* keys, ray_t** vs) {
             first = i;
             uint64_t cap = 4;
             while (cap < (uint64_t)(n - i) * 2) cap <<= 1;
-            int64_t* mem = cap <= 32 ? small : scratch_alloc(&hdr, cap * 2 * sizeof(*mem));
-            if (!mem) return first;
+            int64_t* mem = small;
+            if (cap > 32 && !(mem = scratch_alloc(&hdr, cap * 2 * sizeof(*mem)))) return first;
             memset(mem, 0xff, cap * sizeof(*mem));
             r.names = (ord_pos_t){ mem, mem + cap, cap - 1 };
         }
