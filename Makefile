@@ -455,7 +455,28 @@ TEST_RUN = $(TEST_ENV) ./$(1) -j $(TEST_JOBS) $(TEST_ARGS)
 test: $(FAST_LIB_OBJ) $(FAST_MAIN_OBJ) $(FAST_TEST_OBJ)
 	$(CC) $(FAST_CFLAGS) -o $(TARGET) $(FAST_LIB_OBJ) $(FAST_MAIN_OBJ) $(LIBS)
 	$(CC) $(FAST_CFLAGS) -o $(TARGET).test.fast $(FAST_LIB_OBJ) $(FAST_TEST_OBJ) $(LIBS) -Itest
+# Temporary macOS CI measurement. Leave TEST_RUN overrides (notably :)
+# alone. Only the quick suite gates CI; the two isolated probes are for
+# comparison with each other, not with the parallel suite's load.
+ifeq ($(UNAME_S)-$(CI)-$(origin TEST_RUN),Darwin-true-file)
+	@report=$$(mktemp "$${TMPDIR:-/tmp}/ray-wait.XXXXXXXX") || exit 1; \
+	trap 'rm -f "$$report"' EXIT; \
+	export RAY_POOL_WAIT_DIAG="$$report"; \
+	status=0; $(call TEST_RUN,$(TARGET).test.fast) --quick || status=$$?; \
+	echo 'pool/wait_diag: quick suite'; cat "$$report"; \
+	for mode in default 0; do \
+		echo "pool/wait_diag: isolated PTHREAD_YIELD_TO_ZERO=$$mode"; \
+		: > "$$report"; \
+		( unset PTHREAD_YIELD_TO_ZERO; \
+		  if [ "$$mode" = 0 ]; then export PTHREAD_YIELD_TO_ZERO=0; fi; \
+		  $(TEST_ENV) ./$(TARGET).test.fast -j 1 -f pool/wait_diag --quick \
+		) || echo "isolated probe exited $$?"; \
+		cat "$$report"; \
+	done; \
+	exit "$$status"
+else
 	$(call TEST_RUN,$(TARGET).test.fast) --quick
+endif
 
 # The whole suite under ASan+UBSan: every test, the equivalence pass and the
 # stress soak.  The gate for release PRs (dev -> master); also what coverage
