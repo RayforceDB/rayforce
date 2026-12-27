@@ -245,15 +245,16 @@ skips -- 1
 (list hits skips) -- (list 19 2)
 
 ;; Row-dependent conditions retain their per-row dispatch and lazy arms.
-(select {r: (avg (first (if (> i 0) (inc1 i) (fail i)))) from: dates}) -- (lone 3.0)
+;; first reads the selected cells [2 3 4], as over the materialized column (#3269).
+(select {r: (avg (first (if (> i 0) (inc1 i) (fail i)))) from: dates}) -- (lone 2.0)
 (list hits skips) -- (list 22 2)
 (set hits 0)
 (set skips 0)
-(select {r: (avg (first (if (> i 0) (inc1 i)))) from: dates}) -- (lone 3.0)
+(select {r: (avg (first (if (> i 0) (inc1 i)))) from: dates}) -- (lone 2.0)
 (list hits skips) -- (list 3 0)
-(select {r: (avg (first (if true (if (> i 0) (inc1 i) (fail i)) i))) from: dates}) -- (lone 3.0)
+(select {r: (avg (first (if true (if (> i 0) (inc1 i) (fail i)) i))) from: dates}) -- (lone 2.0)
 (list hits skips) -- (list 6 0)
-(select {r: (avg (first (if true (if (> i 1) (inc1 i) i) i))) from: dates}) -- (lone (/ 8.0 3.0))
+(select {r: (avg (first (if true (if (> i 1) (inc1 i) i) i))) from: dates}) -- (lone 1.0)
 (list hits skips) -- (list 8 0)
 
 ;; An inline call consumes its effectful argument once over the kept rows.
@@ -470,7 +471,7 @@ skips -- 3
 (exact (select {r: (avg (first (if (check true) (inc1 d) (pred i)))) from: stamps})) -- expected
 (exact (select {r: (avg (first (if (check false) (pred i) (inc1 d)))) n: 7 from: stamps})) -- expected
 (list guards hits skips) -- (list 2 8 0)
-(select {r: (avg (first (if (check true) (pred i) (inc1 d)))) from: dates}) -- (lone 3.0)
+(select {r: (avg (first (if (check true) (pred i) (inc1 d)))) from: dates}) -- (lone 2.0)
 (list guards hits skips) -- (list 3 11 0)
 
 ;; Empty filters and physically empty inputs still validate the selected arm.
@@ -507,7 +508,7 @@ skips -- 3
 (set hits 0)
 (set visit (fn [x] (set hits (+ (* hits 10) x)) (+ x 1)))
 (set choose (fn [x] (if (> x 0) (visit x) (fail x))))
-(select {r: (avg (first (if (check true) (choose i) (fail i)))) from: dates where: (!= i 2)}) -- (lone 3.0)
+(select {r: (avg (first (if (check true) (choose i) (fail i)))) from: dates where: (!= i 2)}) -- (lone 2.0)
 (list guards hits skips) -- (list 3 13 0)
 
 ;; Outer avg must not turn a scalar test into one call per row.

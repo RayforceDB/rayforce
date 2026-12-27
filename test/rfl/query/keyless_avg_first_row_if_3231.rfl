@@ -15,46 +15,46 @@
 (set before (fn [x] (table [n r] (list [7] (enlist x)))))
 (set message (fn [e] e))
 
-(select {r: (avg (first (if (> i 0) (h i) (fail i)))) from: t}) -- (lone 3.0)
+(select {r: (avg (first (if (> i 0) (h i) (fail i)))) from: t}) -- (lone 2.0)
 (traceCalls) -- [0 1 2 3]
-(select {r: (avg (first (if (> i 0) (h i) (fail i)))) n: 7 from: t}) -- (after 3.0)
+(select {r: (avg (first (if (> i 0) (h i) (fail i)))) n: 7 from: t}) -- (after 2.0)
 (traceCalls) -- [0 1 2 3]
-(select {n: 7 r: (avg (first (if (> i 0) (h i) (fail i)))) from: t}) -- (before 3.0)
-(traceCalls) -- [0 1 2 3]
-
-(select {r: (avg (first (if (> i 0) (h i) (f i)))) from: t}) -- (lone 3.0)
-(traceCalls) -- [0 1 2 3]
-(select {r: (avg (first (if (> i 0) (h i) (f i)))) n: 7 from: t}) -- (after 3.0)
-(traceCalls) -- [0 1 2 3]
-(select {n: 7 r: (avg (first (if (> i 0) (h i) (f i)))) from: t}) -- (before 3.0)
+(select {n: 7 r: (avg (first (if (> i 0) (h i) (fail i)))) from: t}) -- (before 2.0)
 (traceCalls) -- [0 1 2 3]
 
-(select {r: (avg (first (if (> i 4) (bad i) (f i)))) from: t}) -- (lone 12.0)
+(select {r: (avg (first (if (> i 0) (h i) (f i)))) from: t}) -- (lone 2.0)
+(traceCalls) -- [0 1 2 3]
+(select {r: (avg (first (if (> i 0) (h i) (f i)))) n: 7 from: t}) -- (after 2.0)
+(traceCalls) -- [0 1 2 3]
+(select {n: 7 r: (avg (first (if (> i 0) (h i) (f i)))) from: t}) -- (before 2.0)
+(traceCalls) -- [0 1 2 3]
+
+(select {r: (avg (first (if (> i 4) (bad i) (f i)))) from: t}) -- (lone 11.0)
 (traceCalls) -- [0 -1 -2 -3]
-(select {r: (avg (first (if (> i 4) (bad i) (f i)))) n: 7 from: t}) -- (after 12.0)
+(select {r: (avg (first (if (> i 4) (bad i) (f i)))) n: 7 from: t}) -- (after 11.0)
 (traceCalls) -- [0 -1 -2 -3]
-(select {n: 7 r: (avg (first (if (> i 4) (bad i) (f i)))) from: t}) -- (before 12.0)
+(select {n: 7 r: (avg (first (if (> i 4) (bad i) (f i)))) from: t}) -- (before 11.0)
 (traceCalls) -- [0 -1 -2 -3]
 
-(select {r: (avg (first (if (> i 1) (h i) (f i)))) from: t}) -- (lone 6.0)
+(select {r: (avg (first (if (> i 1) (h i) (f i)))) from: t}) -- (lone 11.0)
 (traceCalls) -- [0 -1 2 3]
-(select {r: (avg (first (if (> i 1) (h i) (f i)))) n: 7 from: t}) -- (after 6.0)
+(select {r: (avg (first (if (> i 1) (h i) (f i)))) n: 7 from: t}) -- (after 11.0)
 (traceCalls) -- [0 -1 2 3]
-(select {n: 7 r: (avg (first (if (> i 1) (h i) (f i)))) from: t}) -- (before 6.0)
+(select {n: 7 r: (avg (first (if (> i 1) (h i) (f i)))) from: t}) -- (before 11.0)
 (traceCalls) -- [0 -1 2 3]
 
-(select {r: (avg (first (if (> i 1) (h i) (f i)))) from: t where: (< i 3)}) -- (lone 7.0)
+(select {r: (avg (first (if (> i 1) (h i) (f i)))) from: t where: (< i 3)}) -- (lone 11.0)
 (traceCalls) -- [0 -1 2]
-(select {r: (avg (first (if (> i 1) (h i) (f i)))) n: 7 from: t where: (< i 3)}) -- (after 7.0)
+(select {r: (avg (first (if (> i 1) (h i) (f i)))) n: 7 from: t where: (< i 3)}) -- (after 11.0)
 (traceCalls) -- [0 -1 2]
-(select {n: 7 r: (avg (first (if (> i 1) (h i) (f i)))) from: t where: (< i 3)}) -- (before 7.0)
+(select {n: 7 r: (avg (first (if (> i 1) (h i) (f i)))) from: t where: (< i 3)}) -- (before 11.0)
 (traceCalls) -- [0 -1 2]
 
-(select {r: (avg (first (if (> i 1) (h i) (fail i)))) from: t where: (> i 1)}) -- (lone 3.5)
+(select {r: (avg (first (if (> i 1) (h i) (fail i)))) from: t where: (> i 1)}) -- (lone 3.0)
 (traceCalls) -- [0 2 3]
-(select {r: (avg (first (if (> i 1) (h i) (fail i)))) n: 7 from: t where: (> i 1)}) -- (after 3.5)
+(select {r: (avg (first (if (> i 1) (h i) (fail i)))) n: 7 from: t where: (> i 1)}) -- (after 3.0)
 (traceCalls) -- [0 2 3]
-(select {n: 7 r: (avg (first (if (> i 1) (h i) (fail i)))) from: t where: (> i 1)}) -- (before 3.5)
+(select {n: 7 r: (avg (first (if (> i 1) (h i) (fail i)))) from: t where: (> i 1)}) -- (before 3.0)
 (traceCalls) -- [0 2 3]
 
 (select {r: (avg (first (if (> i 0) (h i) (fail i)))) from: emptyT}) -- (lone 0Nf)
@@ -108,7 +108,7 @@
 ;; The aggregate heads can be aliases. A scalar test still runs once.
 (set A avg)
 (set F first)
-(select {n: 7 r: (A (F (if (> i 0) (h i) (fail i)))) from: t}) -- (before 3.0)
+(select {n: 7 r: (A (F (if (> i 0) (h i) (fail i)))) from: t}) -- (before 2.0)
 (traceCalls) -- [0 1 2 3]
 (select {r: (avg (first (if (> (max i) 0) (h i) (fail i)))) n: 7 from: t}) -- (after 2.0)
 (traceCalls) -- [0 1]
@@ -172,7 +172,7 @@
 (set guard (fn [x] (set calls (concat calls x)) (> x 2)))
 (select {n: 7 r: (avg (first (if (guard (max i)) (h i) (> i 1) (bad i) (fail i)))) from: t}) -- (before 2.0)
 (traceCalls) -- [0 3 1]
-(select {r: (avg (first (if (guard (max i)) (h i) (> i 1) (h i) (f i)))) n: 7 from: t where: (< i 3)}) -- (after 7.0)
+(select {r: (avg (first (if (guard (max i)) (h i) (> i 1) (h i) (f i)))) n: 7 from: t where: (< i 3)}) -- (after 11.0)
 (traceCalls) -- [0 2 -1 2]
 
 ;; A scalar guard also decides once when no row test follows.
@@ -201,15 +201,15 @@
 (traceCalls) -- [0]
 
 ;; Earlier outputs are part of the row scope, including a boolean used directly.
-(select {m: i r: (avg (first (if (> m 1) (h i) (> i 0) (f i) (fail i)))) from: t}) -- (table [m r] (list [1 2 3] [6.0 6.0 6.0]))
+(select {m: i r: (avg (first (if (> m 1) (h i) (> i 0) (f i) (fail i)))) from: t}) -- (table [m r] (list [1 2 3] [11.0 11.0 11.0]))
 (traceCalls) -- [0 -1 2 3]
-(at (select {m: i r: (avg (first (if (> m 1) (h i) (f i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(at (select {m: i r: (avg (first (if (> m 1) (h i) (f i)))) from: t}) 'r) -- [11.0 11.0 11.0]
 (traceCalls) -- [0 -1 2 3]
-(at (select {m: (* i 1) r: (avg (first (if (> m 1) (h i) (> i 0) (f i) (fail i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(at (select {m: (* i 1) r: (avg (first (if (> m 1) (h i) (> i 0) (f i) (fail i)))) from: t}) 'r) -- [11.0 11.0 11.0]
 (traceCalls) -- [0 -1 2 3]
-(at (select {m: (> i 1) r: (avg (first (if m (h i) (> i 0) (f i) (fail i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(at (select {m: (> i 1) r: (avg (first (if m (h i) (> i 0) (f i) (fail i)))) from: t}) 'r) -- [11.0 11.0 11.0]
 (traceCalls) -- [0 -1 2 3]
-(at (select {m: (> i 1) r: (avg (first (if m (h i) (f i)))) from: t where: (< i 3)}) 'r) -- [7.0 7.0]
+(at (select {m: (> i 1) r: (avg (first (if m (h i) (f i)))) from: t where: (< i 3)}) 'r) -- [11.0 11.0]
 (traceCalls) -- [0 -1 2]
 
 ;; Raising helpers need not consist of a single direct raise.
@@ -229,17 +229,17 @@
 ;; A scalar output used as a guard still decides once.
 (select {n: 7 r: (avg (first (if (> n 1) (h i) (> i 1) (bad i) (fail i)))) from: t}) -- (before 2.0)
 (traceCalls) -- [0 1]
-(select {n: 7 r: (avg (first (if (> n 9) (bad i) (> i 1) (h i) (f i)))) from: t}) -- (before 6.0)
+(select {n: 7 r: (avg (first (if (> n 9) (bad i) (> i 1) (h i) (f i)))) from: t}) -- (before 11.0)
 (traceCalls) -- [0 -1 2 3]
 
 ;; Keep the earlier projection in scope with a literal on either side.
-(at (select {n: 7 m: i r: (avg (first (if (> m 1) (h i) (> i 0) (f i) (fail i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(at (select {n: 7 m: i r: (avg (first (if (> m 1) (h i) (> i 0) (f i) (fail i)))) from: t}) 'r) -- [11.0 11.0 11.0]
 (traceCalls) -- [0 -1 2 3]
-(at (select {m: i r: (avg (first (if (> m 1) (h i) (> i 0) (f i) (fail i)))) n: 7 from: t}) 'r) -- [6.0 6.0 6.0]
+(at (select {m: i r: (avg (first (if (> m 1) (h i) (> i 0) (f i) (fail i)))) n: 7 from: t}) 'r) -- [11.0 11.0 11.0]
 (traceCalls) -- [0 -1 2 3]
-(at (select {n: 7 m: (> i 1) r: (avg (first (if m (h i) (> i 0) (f i) (fail i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(at (select {n: 7 m: (> i 1) r: (avg (first (if m (h i) (> i 0) (f i) (fail i)))) from: t}) 'r) -- [11.0 11.0 11.0]
 (traceCalls) -- [0 -1 2 3]
-(at (select {m: (> i 1) r: (avg (first (if m (h i) (> i 0) (f i) (fail i)))) n: 7 from: t}) 'r) -- [6.0 6.0 6.0]
+(at (select {m: (> i 1) r: (avg (first (if m (h i) (> i 0) (f i) (fail i)))) n: 7 from: t}) 'r) -- [11.0 11.0 11.0]
 (traceCalls) -- [0 -1 2 3]
 
 ;; Predicate and arm effects interleave. The third predicate must never run.
@@ -250,19 +250,19 @@
 (traceCalls) -- [0 11 -1 12 2]
 
 ;; A single row test must see m even after a one-cell output.
-(at (select {n: 7 m: i r: (avg (first (if (> m 0) (h i) (fail i)))) from: t}) 'r) -- [3.0 3.0 3.0]
+(at (select {n: 7 m: i r: (avg (first (if (> m 0) (h i) (fail i)))) from: t}) 'r) -- [2.0 2.0 2.0]
 (traceCalls) -- [0 1 2 3]
-(at (select {n: 7 m: i r: (avg (first (if (> m 1) (h i) (f i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(at (select {n: 7 m: i r: (avg (first (if (> m 1) (h i) (f i)))) from: t}) 'r) -- [11.0 11.0 11.0]
 (traceCalls) -- [0 -1 2 3]
-(at (select {n: 7 m: i r: (avg (first (if (> m 1) (h i) (f i)))) from: t where: (< i 3)}) 'r) -- [7.0 7.0]
+(at (select {n: 7 m: i r: (avg (first (if (> m 1) (h i) (f i)))) from: t where: (< i 3)}) 'r) -- [11.0 11.0]
 (traceCalls) -- [0 -1 2]
-(at (select {n: 7 m: (* i 1) r: (avg (first (if (> m 1) (h i) (f i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(at (select {n: 7 m: (* i 1) r: (avg (first (if (> m 1) (h i) (f i)))) from: t}) 'r) -- [11.0 11.0 11.0]
 (traceCalls) -- [0 -1 2 3]
-(at (select {n: 7 m: (* i 1) r: (avg (first (if (> m 1) (h i) (f i)))) from: t where: (< i 3)}) 'r) -- [7.0 7.0]
+(at (select {n: 7 m: (* i 1) r: (avg (first (if (> m 1) (h i) (f i)))) from: t where: (< i 3)}) 'r) -- [11.0 11.0]
 (traceCalls) -- [0 -1 2]
-(at (select {n: 7 m: (> i 1) r: (avg (first (if m (h i) (f i)))) from: t}) 'r) -- [6.0 6.0 6.0]
+(at (select {n: 7 m: (> i 1) r: (avg (first (if m (h i) (f i)))) from: t}) 'r) -- [11.0 11.0 11.0]
 (traceCalls) -- [0 -1 2 3]
-(at (select {n: 7 m: (> i 1) r: (avg (first (if m (h i) (f i)))) from: t where: (< i 3)}) 'r) -- [7.0 7.0]
+(at (select {n: 7 m: (> i 1) r: (avg (first (if m (h i) (f i)))) from: t where: (< i 3)}) 'r) -- [11.0 11.0]
 (traceCalls) -- [0 -1 2]
 
 ;; A scalar stays scalar even after the output is spread to match m.
@@ -383,11 +383,11 @@
 (try (select {n: 7 r: (avg (first (if (> i unknownName) (+ i 1) (err i)))) from: t where: (> i 4)}) errorCode) -- 'schema
 
 ;; A later aggregate test stays lazy, even on the effectful row path.
-(select {r: (avg (first (if (> i 0) (h i) (> i (avg (bad i))) 4 5))) from: t}) -- (lone 3.0)
+(select {r: (avg (first (if (> i 0) (h i) (> i (avg (bad i))) 4 5))) from: t}) -- (lone 2.0)
 (traceCalls) -- [0 1 2 3]
 ;; A reached aggregate runs once, before the first row's arm.
 (set meanInput (fn [x] (set calls (concat calls 55)) x))
-(select {r: (avg (first (if (> i (avg (meanInput i))) (h i) (f i)))) n: 7 from: rev where: (> i 1)}) -- (after 8.0)
+(select {r: (avg (first (if (> i (avg (meanInput i))) (h i) (f i)))) n: 7 from: rev where: (> i 1)}) -- (after 4.0)
 (traceCalls) -- [0 55 3 -2]
 
 ;; Crossing the shallow purity walk's depth limit must not change first
@@ -481,14 +481,14 @@
 (types (runCase "" "n: 7" "(> i 0) (h i) (fail i)" "emptyT")) -- (list 'F64 'I64)
 (traceCalls) -- [0]
 
-;; A pure blend reduces the selected column, skipping nulls. The effectful
-;; identity still contributes all its non-null results to the mean.
+;; Both blends take the first non-null selected cell. The effectful
+;; identity still runs on every row, including nulls.
 (set gaps (table [i v] (list [1 2 3] [0Nl 2 4])))
 (set nullsT (table [i v] (list [1 2 3] [0Nl 0Nl 0Nl])))
 (set tap (fn [x] (set calls (concat calls 55)) x))
 (layouts "(> i 0) v (err i)" "gaps") -- (triple 2.0)
 (layouts "(> i 0) v (err i)" "nullsT") -- (triple 0Nf)
-(layouts "(> i 0) (tap v) (err i)" "gaps") -- (triple 3.0)
+(layouts "(> i 0) (tap v) (err i)" "gaps") -- (triple 2.0)
 (traceCalls) -- [0 55 55 55 55 55 55 55 55 55]
 (layouts "(> i 0) (tap v) (err i)" "nullsT") -- (triple 0Nf)
 (traceCalls) -- [0 55 55 55 55 55 55 55 55 55]
@@ -499,13 +499,13 @@
 ;; The scalar guard runs once, then the selected conditional sees each row.
 (set two (take t 2))
 (set inner (fn [x] (if (> x 0) (h x) (boom x))))
-(layouts "true (if (> i 0) (h i) (boom i)) i" "two") -- (triple 2.5)
+(layouts "true (if (> i 0) (h i) (boom i)) i" "two") -- (triple 2.0)
 (traceCalls) -- [0 1 2 1 2 1 2]
-(layouts "true (inner i) i" "two") -- (triple 2.5)
+(layouts "true (inner i) i" "two") -- (triple 2.0)
 (traceCalls) -- [0 1 2 1 2 1 2]
-(layouts "(check (max i)) (if (> i 0) (h i) (boom i)) i" "two") -- (triple 2.5)
+(layouts "(check (max i)) (if (> i 0) (h i) (boom i)) i" "two") -- (triple 2.0)
 (traceCalls) -- [0 55 1 2 55 1 2 55 1 2]
-(layouts "(check (max i)) (inner i) i" "two") -- (triple 2.5)
+(layouts "(check (max i)) (inner i) i" "two") -- (triple 2.0)
 (traceCalls) -- [0 55 1 2 55 1 2 55 1 2]
 
 ;; Resolve the enclosing call without invoking it.
@@ -532,7 +532,7 @@
 (layouts "(counted i) (plusOne i) (plusTen i)" "emptyT") -- (triple 0Nf)
 (layouts "(counted i) (plusOne i) (plusTen i)" "t where: (> i 4)") -- (triple 0Nf)
 (list checks hits) -- (list 0 0)
-(layouts "(counted i) (plusOne i) (plusTen i)" "t") -- (triple 6.0)
+(layouts "(counted i) (plusOne i) (plusTen i)" "t") -- (triple 11.0)
 (list checks hits) -- (list 9 9)
 
 ;; Keep a prior output scalar, and a whole-column reduction whole.
@@ -593,7 +593,7 @@ checks -- 0
 (layouts "(> i 1) (h i) (max i)" "t") -- (triple 3.0)
 (layouts "(> i 1) (h i) (sum i)" "t") -- (triple 6.0)
 (traceCalls) -- [0 2 3 2 3 2 3 2 3 2 3 2 3 2 3 2 3 2 3]
-(layouts "(> i 0) (h i) (take i 2)" "t") -- (triple 3.0)
+(layouts "(> i 0) (h i) (take i 2)" "t") -- (triple 2.0)
 (traceCalls) -- [0 1 2 3 1 2 3 1 2 3]
 
 ;; Check the signature without entering the inline body.
