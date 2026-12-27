@@ -1,0 +1,21 @@
+;; The effect forces grouped row evaluation. Both lambdas capture v, even
+;; when there are no arguments to carry row information.
+(set u4 (table [v k] (list [1 2 3 4] [0 1 0 1])))
+(set g (fn [x] (if (> x 1) (+ x x) x)))
+(set C 0)
+(at (update {r: (if (> v 0) (do (set C (+ C 1)) (+ ((fn [] (g v))) 1)) v) from: u4 by: k}) 'r) -- [2 5 7 9]
+C -- 4
+(set C 0)
+(at (update {r: (if (> v 0) (do (set C (+ C 1)) (+ ((fn [x] (+ x (g v))) 1) 0)) v) from: u4 by: k}) 'r) -- [2 5 7 9]
+C -- 4
+
+;; A mismatched vector raises on the first row in either case.
+(set M [4 5 6 7])
+(set E (fn [e] (list (at e 'code) (at e 'msg))))
+(set L24 (list 'length "expr eval: binary op operand lengths must match, got 2 and 4"))
+(set C 0)
+(try (update {r: (if (> v 0) (do (set C (+ C 1)) (+ ((fn [] (g v))) M)) v) from: u4 by: k}) E) -- L24
+C -- 1
+(set C 0)
+(try (update {r: (if (> v 0) (do (set C (+ C 1)) (+ ((fn [x] (+ x (g v))) 1) M)) v) from: u4 by: k}) E) -- L24
+C -- 1
