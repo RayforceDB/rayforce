@@ -1775,7 +1775,7 @@ static test_result_t test_pool_wait_diag(void) {
         goto done;
     }
 
-    fprintf(f, "pool wait diag (#3322): sched_yield: %s; clock step %lld ns; synthetic pool %u participants, "
+    fprintf(f, "pool wait diag (#3322): #3329 Darwin dispatcher bypasses yield counters; remaining sched_yield: %s; clock step %lld ns; synthetic pool %u participants, "
                "%d windows an arm, tickets 200 us + 300 us on one side\n",
             wd_yield_mode(), (long long)res_ns, W, WD_WINDOWS);
     wd_report_arm(f, "waits", &arms[0], true);
