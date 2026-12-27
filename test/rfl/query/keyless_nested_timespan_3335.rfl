@@ -1,0 +1,28 @@
+;; @also-unfused
+;; #3335. A keyless nested reduction of a TIMESPAN column broadcasts its
+;; inner atom per kept row like the integer case (#3179), whether or not
+;; another output sits beside it.
+(set t (table [v] (list (as 'TIMESPAN [1 2 3 4]))))
+(set N (fn [x] (as 'TIMESPAN x)))
+(select {r: (sum (sum v)) from: t}) -- (table [r] (list (N [40])))
+(select {r: (sum (sum v)) k: 7 from: t}) -- (table [r k] (list (N [40]) [7]))
+(select {r: (sum (sum v)) w: v from: t}) -- (table [r w] (list (N [40 40 40 40]) (N [1 2 3 4])))
+(select {r: (sum (sum v)) s: (sum v) from: t}) -- (table [r s] (list (N [40]) (N [10])))
+
+;; Filtered and empty rows, alone and beside a literal.
+(select {r: (sum (sum v)) from: t where: (> v 2)}) -- (table [r] (list (N [14])))
+(select {r: (sum (sum v)) k: 7 from: t where: (> v 2)}) -- (table [r k] (list (N [14]) [7]))
+(select {r: (sum (sum v)) from: t where: (> v 9)}) -- (table [r] (list (N [0])))
+(select {r: (sum (sum v)) k: 7 from: t where: (> v 9)}) -- (table [r k] (list (N [0]) [7]))
+
+;; The other reductions of a broadcast duration.
+(select {r: (avg (sum v)) from: t}) -- (table [r] (list (N [10])))
+(select {r: (max (sum v)) from: t}) -- (table [r] (list (N [10])))
+(select {r: (sum (first v)) from: t}) -- (table [r] (list (N [4])))
+(select {r: (count (sum v)) from: t}) -- (table [r] (list [4]))
+
+;; DATE stays outside sum's admission as the only output.
+(set E (fn [e] (at e 'msg)))
+(set u (table [v d] (list [1 2 3 4] [2024.01.01 2024.01.02 2024.01.03 2024.01.04])))
+(try (select {r: (sum d) from: u}) E) -- "select: aggregation does not admit input type DATE"
+(try (select {r: (sum (first d)) from: u}) E) -- "select: aggregation does not admit input type DATE"

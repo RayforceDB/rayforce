@@ -10829,7 +10829,8 @@ static ray_t* materialize_broadcast_input_fill(ray_t* src, int64_t nrows) {
         }
         case -RAY_I64:
         case -RAY_SYM:
-        case -RAY_TIMESTAMP: {
+        case -RAY_TIMESTAMP:
+        case -RAY_TIMESPAN: {
             int64_t v = src->i64;
             for (int64_t i = 0; i < nrows; i++) ((int64_t*)ray_data(out))[i] = v;
             return out;
