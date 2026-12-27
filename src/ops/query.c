@@ -24350,6 +24350,7 @@ typedef struct eval_once_s eval_once_t;
 static int64_t eval_agg_scan(ray_t* e, ray_t* tbl);
 static bool agg_over_eval(ray_t* e, ray_t* tbl);
 static ray_t* eval_agg_text(ray_t* e, ray_t* tbl, eval_once_t* once);
+static ray_t* eval_agg_quoted_text(ray_t* e, ray_t* tbl);
 static ray_t* eval_agg_whole_column(ray_t* expr, ray_t* tbl);
 static int eval_agg_kind(ray_t* e, ray_t* tbl);
 static bool eval_call(ray_t* e, ray_t* tbl);
@@ -24432,6 +24433,16 @@ static ray_t* eval_whole_edge_skip_v(ray_t* expr, ray_t* tbl, bool plain) {
             }
             ray_env_row_track_frame = ray_env_scope_depth();
             g_whole_agg_track_tbl = tbl;
+        }
+        /* Only a count of a quoted symbol under a take or a til in it is
+         * written (eval_agg_quoted_text): the rows kept,
+         * as the rewrite reads it (#3310); an eval, a rand and a guid in it
+         * are left as written, so neither what they bind nor how often
+         * they run changes. */
+        if ((plain || track) && edged && !RAY_IS_ERR(edged) && (eval_agg_scan(edged, tbl) & EVAL_AGG_QUOTED)) {
+            ray_t* q = eval_agg_quoted_text(edged, tbl);
+            ray_release(edged);
+            edged = q ? q : ray_error("oom", NULL);
         }
         /* A wrapper written spreads the atom an aggregate's argument
          * gives itself: the text is evaluated as written, not rewritten
@@ -47785,7 +47796,10 @@ static bool eval_arg_reads_rows(ray_t* call, ray_t* tbl) {
     return eval_text_may_read_column(x, tbl) && !eval_code_invariant(x, tbl) && !eval_arg_group_result(x, tbl);
 }
 
-typedef struct { ray_t* tbl; eval_once_t* once; ray_t* bare; } eval_agg_ctx_t;
+/* `quoted_only`: only a count of a quoted symbol under a take or a til
+ * is written (eval_agg_quoted_text); `in_take`: the walk is inside a take
+ * or a til call, either of its arguments, the data as the bound */
+typedef struct { ray_t* tbl; eval_once_t* once; ray_t* bare; bool quoted_only; bool in_take; } eval_agg_ctx_t;
 /* (AGG F MODE x), owned, for the aggregate call `e` of `kind`
  * (eval_agg_kind) over `x`, its argument written already. */
 static ray_t* eval_agg_form(ray_t* e, int kind, ray_t* x, eval_agg_ctx_t* c, bool rows) {
@@ -47824,7 +47838,19 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c, bool count_rows) {
     if (group_value_keeps(es[0]) || walk_short()) { ray_retain(e); return e; }
     bool call = eval_call(e, c->tbl);
     int8_t random = call ? 0 : random_call(e, c->tbl);
+    /* an eval, a rand or a guid is left as written, its code not entered */
+    if (c->quoted_only && (call || random)) { ray_retain(e); return e; }
     int kind = eval_agg_kind(e, c->tbl);
+    if (c->quoted_only && !(c->in_take && kind == 3 && eval_agg_quoted_sym(es[1], c->tbl))) kind = 0;
+    /* both arguments of a take, and a til's, are entered so: the sum's
+     * argument in (sum (+ (count 'ab) (eval 0))) outside one is not and
+     * keeps its count of 1 */
+    bool take0 = c->in_take;
+    if (c->quoted_only && !kind && !c->in_take) {
+        ray_t* fn = fv_head_builtin(e, c->tbl);
+        const void* f = fn && (fn->type == RAY_UNARY || fn->type == RAY_BINARY) ? (const void*)(uintptr_t)fn->i64 : NULL;
+        c->in_take = f && (f == (const void*)ray_take_fn || f == (const void*)ray_til_fn);
+    }
     if (kind && !(eval_agg_scan_at(es[1], c->tbl) & (EVAL_AGG_EVAL | EVAL_AGG_RANDOM | EVAL_AGG_RANDOM_CALL)) &&
         !(kind == 3 && eval_agg_quoted_sym(es[1], c->tbl))) kind = 0;
     if (kind) {
@@ -47844,10 +47870,11 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c, bool count_rows) {
                  : k == 0 && random ? (random == RAY_BINARY ? ray_fn_core_binary("rand", RAY_FN_NONE, rand_noted_fn)
                                                             : ray_fn_core_unary("guid", RAY_FN_NONE, guid_noted_fn))
                  : eval_agg_text_at(es[k], c, false);
-        if (!x || RAY_IS_ERR(x)) { out->len = k; ray_release(out); return x ? x : ray_error("oom", NULL); }
+        if (!x || RAY_IS_ERR(x)) { c->in_take = take0; out->len = k; ray_release(out); return x ? x : ray_error("oom", NULL); }
         if (x != es[k]) changed = true;
         os[k] = x;
     }
+    c->in_take = take0;
     out->len = e->len;
     out->attrs = e->attrs;
     if (!changed) { ray_release(out); ray_retain(e); return e; }
@@ -47887,7 +47914,9 @@ static int64_t eval_agg_text_walk(ray_t* e, int64_t at, void* arg) {
 }
 static ray_t* eval_agg_text_at(ray_t* e, eval_agg_ctx_t* c, bool count_rows) {
     if (!e || e->type != RAY_LIST || e->len == 0 || (e->attrs & ATTR_QUOTED)) { if (e) ray_retain(e); return e; }
-    return RAY_UNLIKELY(form_shared(e)) ? form_once_text(e, c->tbl, count_rows, eval_agg_text_walk, c)
+    /* a shared form inside a take and outside one is written apart */
+    return RAY_UNLIKELY(form_shared(e)) ? form_once_text(e, c->in_take ? (const void*)&c->in_take : (const void*)c->tbl,
+                                                         count_rows, eval_agg_text_walk, c)
                                         : eval_agg_text_form(e, c, count_rows);
 }
 static ray_t* eval_agg_text(ray_t* e, ray_t* tbl, eval_once_t* once) {
@@ -47896,6 +47925,18 @@ static ray_t* eval_agg_text(ray_t* e, ray_t* tbl, eval_once_t* once) {
     ray_t* out = eval_agg_text_at(e, &c, false);
     if (once && once->bare_slot) once->bare_count = out;
     return out;
+}
+
+/* `e`, owned, with only each count of a quoted symbol anywhere inside a
+ * take or a til call, its data or its bound, (take w (count 'ab)),
+ * (take (+ w (count 'ab)) 2) or (til (count (quote ab))), an AGG form
+ * counting the rows read (eval_agg_form); elsewhere, an aggregate's
+ * argument outside a take (sum (+ (count 'ab) (eval 0))) among them, it
+ * stays the 1 of the direct call, as without the eval: an eval, a rand
+ * and a guid are left as written, and what they bind with them (#3310).  `e` itself when nothing is written. */
+static ray_t* eval_agg_quoted_text(ray_t* e, ray_t* tbl) {
+    eval_agg_ctx_t c = { .tbl = tbl, .quoted_only = true };
+    return eval_agg_text_at(e, &c, false);
 }
 
 /* `e`, owned, as the output is over no rows: 0 in place of each call of

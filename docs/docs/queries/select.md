@@ -4253,6 +4253,41 @@ count the symbol as one value, bind it to a name first: with `ab` set to
 `(count (take w 1))` is. A column named `ab` is read by `'ab` as before
 ([#3308](https://github.com/RayforceDB/rayforce/issues/3308)).
 
+This holds also when the bound holds an `eval` or a `rand` beside the
+quoted count. With `w` `[5 6 7 8]`,
+`(count (take w (+ (count 'ab) (eval (quote 0)))))`, with `(eval (parse "0"))`
+or `(eval 0)` too, is `4` alone, beside `k: 7` or beside a sum, `3` under
+`where: (> w 5)`, `0` over no rows and each group's row count under `by:`.
+`(count (take w (+ (* 10 (count 'ab)) (count (eval 1)))))` is `44`, the
+projection of its bound, and `33` filtered;
+`(count (take w (+ (* 10 (count 'ab)) (* 0 (first (rand 1 1000000))))))`
+is `40` and `30`. Until 2026-12 the quoted count in such a bound was the
+direct call's `1` outside `by:`, so these were `1`, `14` and `10`. Only the
+quoted count changes: the `eval`, `rand` or `guid` beside it runs as often as
+before and draws the same random numbers, a branch not taken still runs
+none, and the first error raised is the same. Code an `eval` runs is not
+looked into: `(count (take w (eval (quote (count 'ab)))))` is as before.
+`(til (+ (count 'ab) (eval (quote 0))))` counts the rows kept too, and
+`(sum (take w (+ (count 'ab) (eval (quote 0)))))` sums them, `26`, as
+without the `eval`. The quoted count is read so anywhere inside the `take`
+or `til` call, in the data as in the bound:
+`(sum (take (+ w (count 'ab)) (+ 2 (eval 0))))` is `19`, as without the
+`eval`, where it was `13`, and also `19` under `where: (> w 5)`, where it
+was `15`. An aggregate nested inside the `take` counts the quoted symbol
+as the rows kept too, but this is no promise that a bound with an `eval`
+gives what it gives without one: `(count (take w (sum (+ (count 'ab) w))))`
+is `42`, and `42` also with `(eval 0)` added to the sum's argument, where
+that was `30`; `(count (take w (sum (+ (count 'ab) (eval 0)))))` is `16`,
+not the `4` of the same text without the `eval`, as
+`(count (take w (sum (+ 4 (eval 0)))))` already was, since the `eval`
+spreads the value over the rows. Outside a `take` or a `til` call an
+aggregate's own argument keeps the direct call's `1` with an `eval` as
+without one, so `(sum (+ (count 'ab) (eval (quote 0))))` is `4` and
+`(avg (+ (count 'ab) (eval (quote 0))))` is `1.0`, as before. To keep the
+old count of one inside a `take` or a `til`, bind the symbol to a name
+first, as above
+([#3310](https://github.com/RayforceDB/rayforce/issues/3310)).
+
 Lookups and sets are read whole: neither side of a lookup is sliced unless
 it is a column. The source and the index of `at` (`(sum (at W [0 1]))`,
 `(sum (at W I))` with `I` a table-length vector), the list and the needles
