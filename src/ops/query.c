@@ -101,6 +101,16 @@ static bool value_fn_head(const ray_t* h) {
     return h && h->type == RAY_VARY && (const void*)(uintptr_t)h->i64 == (const void*)query_value_fn;
 }
 
+/* Only the private identity call around an actual vector is a value
+ * (#3296). fv_agg_direct also wraps expressions such as concat, and
+ * string rewrites wrap calls that can raise or have effects. Leave those
+ * on their existing paths. Caller has a nonempty call. */
+static ray_t* fv_vec_value_fn(ray_t* x);
+static bool fv_vector_literal(ray_t* e, ray_t** es) {
+    return e->len == 2 && es[0] && es[0]->type == RAY_UNARY &&
+           (ray_unary_fn)(uintptr_t)es[0]->i64 == fv_vec_value_fn && es[1] && ray_is_vec(es[1]);
+}
+
 /* `e`, or the atom it holds when the query wrote it as such a value: a
  * constant of the planner as the atom itself is. */
 static ray_t* query_value_atom(ray_t* e) {
@@ -8664,6 +8674,8 @@ static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
             if (ho >= 0) return ho == 1;
             if (!key_name_pure(id, es + 1, expr->len - 1, depth, ctx)) return false;
         }
+    } else if (fv_vector_literal(expr, es)) {
+        return true;
     } else if (registered_builtin_head(head)) {
         /* a builtin a rewrite calls by its object (#2553): pure, as its
          * name is; its operands decide */
@@ -36674,6 +36686,9 @@ static bool scalar_edge_src_builtin(ray_t* e, ray_t* tbl, int depth) {
                 if (!scalar_edge_src_builtin(es[i], tbl, depth + 1)) return false;
             return true;
         }
+        /* take reads the column whole even with a nested aggregate
+         * over a free vector, as in (take w (sum [1 1])). */
+        if (fv_vector_literal(e, es)) return true;
         /* what the head holds, a parameter's or a let's too (ray_env_get
          * reads the scope first): a local holding filter is filter, as
          * by: calls it (#1803 review) */
