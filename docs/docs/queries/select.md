@@ -4047,6 +4047,17 @@ table is read as a column too; read it through a call that takes it whole,
 the same name: in `{W: (* x 2) s: (sum W)}` the sum reads the projected
 `W`. A helper's global is never an alias.
 
+In a `select` without `by:`, an outer aggregate can read the whole collection
+returned by `take` even when its size is an aggregate of a literal vector
+of another length. Over four rows, `(count (take w (sum [1 1])))` is `2`.
+With a parameter `v` holding `[7 8 9]`, `(count (take v (count v)))` is `3`,
+even if the table has a column named `v`. Before #3296 both counts were
+`4` alone or beside a sum, though adding `k: 7` gave `2` and `3`. A sum
+of the result, `(sum (take w (sum [1 1])))`, now sums the two values
+instead of raising `type` for a numeric column `w`. To count the kept
+rows instead, count a column, `(count w)`
+([#3296](https://github.com/RayforceDB/rayforce/issues/3296)).
+
 Lookups and sets are read whole: neither side of a lookup is sliced unless
 it is a column. The source and the index of `at` (`(sum (at W [0 1]))`,
 `(sum (at W I))` with `I` a table-length vector), the list and the needles
