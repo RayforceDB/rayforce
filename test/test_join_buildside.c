@@ -1304,6 +1304,9 @@ static test_result_t test_jb_pool_consolidate_identity(void) {
     ray_t* lt = jb_table1("lk", lv, n);
     ray_t* rt = jb_table1("rk", rv, 100000);
     for (int64_t i = 0; i < 8000; i++) rv[i] = 2 * i;
+    /* a duplicate key no left row holds: not a lookup (distinct right
+     * keys), yet every left row is one pair, in order */
+    rv[7998] = rv[7999] = -5;
     ray_t* rt2 = jb_table1("rk", rv, 8000);
 
     g_ray_profile.active = true;
@@ -1581,6 +1584,169 @@ static test_result_t test_jb_left_identity_radix(void) {
     PASS();
 }
 
+/* ── Left join over distinct right keys: the lookup ────────────────────────
+ * Each left row meets at most one right row, so the join answers without
+ * pair arrays (ray_join_left_lookups counts it).  The answer is checked
+ * against a nested-loop oracle over the inputs: every right column's cell
+ * is the matched row's (its nulls kept) or, for a row with no match, a
+ * null (a 0 for BOOL, which has no null); a null key meets the null key. */
+enum { JB_LK_N = 20000, JB_LK_R = 11 };
+
+/* The right row the oracle pairs left row i with, -1 for none. */
+static int64_t jb_lk_oracle(ray_t* lk, int64_t i, ray_t* rk) {
+    bool ln = ray_vec_is_null(lk, i);
+    int64_t lv = ((const int64_t*)ray_data(lk))[i];
+    for (int64_t j = 0; j < rk->len; j++) {
+        bool rn = ray_vec_is_null(rk, j);
+        if (ln ? rn : (!rn && ((const int64_t*)ray_data(rk))[j] == lv)) return j;
+    }
+    return -1;
+}
+
+static test_result_t test_jb_left_lookup(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    static int64_t lkv[JB_LK_N], pay[JB_LK_N];
+    for (int64_t i = 0; i < JB_LK_N; i++) { lkv[i] = (i * 7) % 13 - 1; pay[i] = 3 * i; }
+    ray_t* lt = jb_table1("lk", lkv, JB_LK_N);
+    ray_t* lk = ray_table_col_idx(lt, 0);
+    for (int64_t i = 5; i < JB_LK_N; i += 997) ray_vec_set_null(lk, i, true);
+    ray_t* pv = ray_vec_from_raw(RAY_I64, pay, JB_LK_N);
+    lt = ray_table_add_col(lt, ray_sym_intern("pay", 3), pv);
+    ray_release(pv);
+
+    /* keys 0..9 and a null; every value column but rb and rh holds a null */
+    static const int64_t rkv[JB_LK_R] = { 9, 0, 4, 1, 7, 2, 0, 3, 8, 5, 6 };
+    static const double rfv[JB_LK_R] = { 0.5, 1.5, -2.0, 3.25, 4.0, 5.5, 6.0, 7.75, 8.0, 9.5, 10.0 };
+    static const int64_t riv[JB_LK_R] = { 90, 0, 40, 10, 70, 20, 99, 30, 80, 50, 60 };
+    static const uint8_t rbv[JB_LK_R] = { 1, 0, 1, 1, 0, 1, 1, 0, 0, 1, 1 };
+    static const int16_t rhv[JB_LK_R] = { -9, 0, -4, -1, -7, -2, 11, -3, -8, -5, -6 };
+    static const char* const rsv[JB_LK_R] = { "nine", "zero", "four", "", "seven", "two", "null", "three", "eight", "five", "six" };
+    static const char* const rtv[JB_LK_R] = { "s9", "s0", "", "s1", "s7", "s2", "sn", "s3", "s8", "s5", "a longer string six" };
+    ray_t* rt = jb_table1("rk", rkv, JB_LK_R);
+    ray_vec_set_null(ray_table_col_idx(rt, 0), 6, true);
+    ray_t* rf = ray_vec_from_raw(RAY_F64, rfv, JB_LK_R); ray_vec_set_null(rf, 2, true);
+    ray_t* ri = ray_vec_from_raw(RAY_I64, riv, JB_LK_R); ray_vec_set_null(ri, 4, true);
+    ray_t* rb = ray_vec_from_raw(RAY_BOOL, rbv, JB_LK_R);
+    ray_t* rh = ray_vec_from_raw(RAY_I16, rhv, JB_LK_R);
+    ray_t* rstab = jb_sym_table1("rs", rsv, JB_LK_R);
+    ray_t* rs = ray_table_col_idx(rstab, 0);
+    ray_t* rstr = ray_vec_new(RAY_STR, JB_LK_R);
+    for (int64_t j = 0; j < JB_LK_R; j++) rstr = ray_str_vec_append(rstr, rtv[j], strlen(rtv[j]));
+    rt = ray_table_add_col(rt, ray_sym_intern("rf", 2), rf);
+    rt = ray_table_add_col(rt, ray_sym_intern("ri", 2), ri);
+    rt = ray_table_add_col(rt, ray_sym_intern("rb", 2), rb);
+    rt = ray_table_add_col(rt, ray_sym_intern("rh", 2), rh);
+    rt = ray_table_add_col(rt, ray_sym_intern("rs", 2), rs);
+    rt = ray_table_add_col(rt, ray_sym_intern("rstr", 4), rstr);
+    ray_release(rf); ray_release(ri); ray_release(rb); ray_release(rh); ray_release(rstr);
+    ray_release(rstab);
+
+    uint64_t before = ray_join_left_lookups;
+    ray_t* got = jb_join(lt, "lk", rt, "rk", 1);
+    TEST_ASSERT(got && !RAY_IS_ERR(got), "left join over distinct right keys");
+    TEST_ASSERT(ray_join_left_lookups == before + 1, "the join ran as a lookup");
+    TEST_ASSERT_EQ_I(ray_table_nrows(got), JB_LK_N);
+    TEST_ASSERT_EQ_I(ray_table_ncols(got), 8);
+    TEST_ASSERT(ray_table_col_idx(got, 0) == ray_table_col_idx(lt, 0), "left key column shared");
+    TEST_ASSERT(ray_table_col_idx(got, 1) == ray_table_col_idx(lt, 1), "left payload shared");
+    static const char* const names[] = { "lk", "pay", "rf", "ri", "rb", "rh", "rs", "rstr" };
+    for (int64_t c = 0; c < 8; c++)
+        TEST_ASSERT(ray_table_col_name(got, c) == ray_sym_intern(names[c], strlen(names[c])), "column order");
+
+    ray_t* rkc = ray_table_col_idx(rt, 0);
+    bool nulls[6] = { false };
+    int64_t misses = 0;
+    for (int64_t i = 0; i < JB_LK_N; i++) {
+        int64_t j = jb_lk_oracle(lk, i, rkc);
+        misses += j < 0;
+        for (int64_t c = 2; c < 8; c++) {
+            ray_t* src = ray_table_col_idx(rt, c - 1);
+            ray_t* out = ray_table_col_idx(got, c);
+            bool want_null = src->type != RAY_BOOL && (j < 0 || ray_vec_is_null(src, j));
+            nulls[c - 2] |= want_null;
+            TEST_ASSERT(ray_vec_is_null(out, i) == want_null, "null cell as the oracle's");
+            if (want_null) continue;
+            switch (src->type) {
+            case RAY_F64:
+                TEST_ASSERT(((double*)ray_data(out))[i] == ((double*)ray_data(src))[j], "F64 cell");
+                break;
+            case RAY_I64:
+                TEST_ASSERT(((int64_t*)ray_data(out))[i] == ((int64_t*)ray_data(src))[j], "I64 cell");
+                break;
+            case RAY_BOOL:
+                TEST_ASSERT(((uint8_t*)ray_data(out))[i] == (j < 0 ? 0 : ((uint8_t*)ray_data(src))[j]), "BOOL cell");
+                break;
+            case RAY_I16:
+                TEST_ASSERT(((int16_t*)ray_data(out))[i] == ((int16_t*)ray_data(src))[j], "I16 cell");
+                break;
+            case RAY_SYM:
+                TEST_ASSERT(ray_read_sym(ray_data(out), i, RAY_SYM, out->attrs) ==
+                            ray_read_sym(ray_data(src), j, RAY_SYM, src->attrs), "SYM cell");
+                break;
+            default: {
+                size_t a = 0, b = 0;
+                const char* pa = ray_str_vec_get(out, i, &a);
+                const char* pb = ray_str_vec_get(src, j, &b);
+                TEST_ASSERT(a == b && memcmp(pa, pb, a) == 0, "STR cell");
+            }
+            }
+        }
+    }
+    TEST_ASSERT(misses > 0 && misses < JB_LK_N, "fixture has matched and unmatched rows");
+    for (int64_t c = 2; c < 8; c++) {
+        ray_t* out = ray_table_col_idx(got, c);
+        if (out->type == RAY_SYM || out->type == RAY_STR) continue;   /* nulls in the payload */
+        TEST_ASSERT(!!(out->attrs & RAY_ATTR_HAS_NULLS) == nulls[c - 2], "HAS_NULLS iff a null cell");
+    }
+    ray_release(got);
+
+    /* every left row matched: a null only where the right cell is one */
+    /* every right row but 2 and 6; row 4's ri is its one null cell */
+    static const int64_t pick[6] = { 0, 1, 3, 4, 8, 9 };
+    static int64_t lk2[JB_LK_N];
+    for (int64_t i = 0; i < JB_LK_N; i++) lk2[i] = rkv[pick[(i * 5) % 6]];
+    ray_t* lt2 = jb_table1("lk", lk2, JB_LK_N);
+    before = ray_join_left_lookups;
+    got = jb_join(lt2, "lk", rt, "rk", 1);
+    TEST_ASSERT(got && !RAY_IS_ERR(got), "all-matched lookup");
+    TEST_ASSERT(ray_join_left_lookups == before + 1, "all-matched join ran as a lookup");
+    for (int64_t i = 0; i < JB_LK_N; i++) {
+        int64_t j = pick[(i * 5) % 6];
+        TEST_ASSERT(ray_vec_is_null(ray_table_col_idx(got, 2), i) == (j == 4), "a right null cell stays null");
+        if (j != 4)
+            TEST_ASSERT(((int64_t*)ray_data(ray_table_col_idx(got, 2)))[i] == riv[j], "matched I64 cell");
+        TEST_ASSERT(((int16_t*)ray_data(ray_table_col_idx(got, 4)))[i] == rhv[j], "matched I16 cell");
+    }
+    TEST_ASSERT(ray_table_col_idx(got, 2)->attrs & RAY_ATTR_HAS_NULLS, "a right null cell gathered: HAS_NULLS");
+    TEST_ASSERT(!(ray_table_col_idx(got, 4)->attrs & RAY_ATTR_HAS_NULLS), "no null written, no HAS_NULLS");
+    ray_release(got);
+    ray_release(lt2);
+
+    /* a duplicate right key keeps the pair path: every pair is a row */
+    static const int64_t dupk[3] = { 1, 2, 1 };
+    ray_t* rd = jb_table1("rk", dupk, 3);
+    ray_t* rdv = ray_vec_from_raw(RAY_I64, dupk, 3);
+    rd = ray_table_add_col(rd, ray_sym_intern("rv", 2), rdv);
+    ray_release(rdv);
+    before = ray_join_left_lookups;
+    got = jb_join(lt, "lk", rd, "rk", 1);
+    TEST_ASSERT(got && !RAY_IS_ERR(got), "left join over a duplicate right key");
+    TEST_ASSERT(ray_join_left_lookups == before, "duplicate right keys take the pair path");
+    int64_t want = 0;
+    for (int64_t i = 0; i < JB_LK_N; i++)
+        want += !ray_vec_is_null(lk, i) && lkv[i] == 1 ? 2 : 1;
+    TEST_ASSERT_EQ_I(ray_table_nrows(got), want);
+    ray_release(got);
+    ray_release(rd);
+
+    ray_release(lt);
+    ray_release(rt);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
 /* ── Entry table ─────────────────────────────────────────────────────────── */
 
 const test_entry_t join_buildside_entries[] = {
@@ -1612,5 +1778,6 @@ const test_entry_t join_buildside_entries[] = {
     { "join_buildside/nf_differential", test_jb_nf_differential, NULL, NULL },
     { "join_buildside/pool_consolidate_identity", test_jb_pool_consolidate_identity, NULL, NULL },
     { "join_buildside/pool_identity_differs", test_jb_pool_identity_differs, NULL, NULL },
+    { "join_buildside/left_lookup", test_jb_left_lookup, NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };

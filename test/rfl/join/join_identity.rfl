@@ -56,3 +56,25 @@
 (== (asc (at big_lj 'id)) (til big_n)) -- (take [true] big_n)
 (sum (nil? (at big_lj 'reg))) -- (sum (== 1 (% (at big_l 'ck) 2)))
 (all (or (nil? (at big_lj 'reg)) (== (* 2 (at big_lj 'reg)) (at big_lj 'ck)))) -- true
+;; Distinct right keys: the left join is a lookup ((.sys.mem)'s
+;; join-left-lookups), no pair arrays.  A table against its own grouping:
+;; every row gets its group's mean and count, read here by key from a dict.
+(set jl (fn [] (at (.sys.mem) 'join-left-lookups)))
+(set lk_t (table [g x] (list (% (* 7 (til 50000)) 6) (% (til 50000) 97))))
+(set lk_a (select {from: lk_t by: g ax: (avg x) c: (count g)}))
+(set lk_l0 (jl))
+(set lk_j (left-join [g] (select {from: lk_t g: g x: x}) lk_a))
+(- (jl) lk_l0) -- 1
+(count lk_j) -- 50000
+(at lk_j 'x) -- (at lk_t 'x)
+(at lk_j 'ax) -- (at (dict (at lk_a 'g) (at lk_a 'ax)) (at lk_t 'g))
+(at lk_j 'c) -- (at (dict (at lk_a 'g) (at lk_a 'c)) (at lk_t 'g))
+;; a missing key and a null key: nulls, and the null key meets a null key
+(set lk_r (table [g w] (list [2 0Nl 5] [20 99 50])))
+(set lk_l0 (jl))
+(at (left-join [g] (table [g] (list [5 0Nl 7 2 5])) lk_r) 'w) -- [50 99 0Nl 20 50]
+(- (jl) lk_l0) -- 1
+;; a duplicate right key: the pairs, not the lookup
+(set lk_l0 (jl))
+(asc (at (left-join [g] (table [g] (list [5 2])) (table [g w] (list [2 5 5] [1 2 3]))) 'w)) -- [1 2 3]
+(- (jl) lk_l0) -- 0

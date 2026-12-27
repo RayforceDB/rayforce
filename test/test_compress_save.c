@@ -3978,6 +3978,39 @@ static test_result_t test_tblop_sites_gen2_equal(void) {
     PASS();
 }
 
+/* A left join over distinct right keys keeps the left rows in place: the
+ * encoded column a passes through as the same encoded object, nothing
+ * decoded, and the right column is looked up beside it. */
+static test_result_t test_left_join_lookup_encoded(void) {
+    ray_t* t = bind_mixed_table();
+    TEST_ASSERT_TRUE(t != NULL && !RAY_IS_ERR(t));
+    int64_t sa = ray_sym_intern("a", 1);
+    ray_error_clear();
+    ray_enc_counters_reset();
+    uint64_t before = ray_join_left_lookups;
+    ray_t* r = ray_eval_str("(left-join [b] t (table [b w] (list [10 0 15 5] [8 7 6 9])))");
+    ray_enc_counters_t c; ray_enc_counters_get(&c);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_TABLE);
+    TEST_ASSERT_TRUE(ray_join_left_lookups == before + 1);
+    TEST_ASSERT_EQ_I(c.materialized, 0);
+    TEST_ASSERT_TRUE(ray_table_get_col_enc(r, sa) != NULL);
+    TEST_ASSERT_TRUE(ray_table_slot(r, sa) == ray_table_slot(t, sa));
+    TEST_ASSERT_EQ_I(ray_table_nrows(r), 3000);
+    /* b = 5i meets w for i in 0..3 (b 0 5 10 15: w 7 9 8 6), the rest null */
+    ray_t* w = ray_table_col(r, ray_sym_intern("w", 1));
+    ray_t* a = ray_table_col(r, sa);
+    TEST_ASSERT_TRUE(w && a && !RAY_IS_ERR(w) && !RAY_IS_ERR(a));
+    static const int64_t wv[4] = { 7, 9, 8, 6 };
+    for (int64_t i = 0; i < 3000; i++) {
+        TEST_ASSERT_EQ_I(((int64_t*)ray_data(a))[i], 3 * i);
+        TEST_ASSERT_TRUE(ray_vec_is_null(w, i) == (i >= 4));
+        if (i < 4) TEST_ASSERT_EQ_I(((int64_t*)ray_data(w))[i], wv[i]);
+    }
+    ray_release(r);
+    ray_release(t);
+    PASS();
+}
+
 /* Builtins that never read the encoded column a do not decode it. */
 static test_result_t test_tblop_sites_lazy(void) {
     ray_t* t = bind_mixed_table();
@@ -6484,6 +6517,7 @@ const test_entry_t compress_entries[] = {
     { "compress/join_sites_gen2_equal",      test_join_sites_gen2_equal,      rt_setup, rt_teardown },
     { "compress/tblop_sites_gen2_equal",     test_tblop_sites_gen2_equal,     rt_setup, rt_teardown },
     { "compress/tblop_sites_lazy",           test_tblop_sites_lazy,           rt_setup, rt_teardown },
+    { "compress/left_join_lookup_encoded",   test_left_join_lookup_encoded,   rt_setup, rt_teardown },
     { "compress/datalog_sites_gen2_equal",   test_datalog_sites_gen2_equal,   rt_setup, rt_teardown },
     { "compress/join_sites_parted",          test_join_sites_parted,          rt_setup, rt_teardown },
     { "compress/dml_parted_gen2",            test_dml_parted_gen2,            rt_setup, rt_teardown },
