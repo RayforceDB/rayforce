@@ -1,0 +1,47 @@
+;; Filtering can omit v from the projection unless a sibling asks for it.
+(set t (table [v w] (list [1 2 3 4 5] [1 1 2 3 4])))
+(set alone (fn [c] (at (select {r: (count (eval c)) from: t where: (< w 4) by: w}) 'r)))
+(set beside (fn [c] (at (select {r: (count (eval c)) s: (sum v) from: t where: (< w 4) by: w}) 'r)))
+(set wrapped (fn [c] (at (select {r: (+ 0 (count (eval c))) from: t where: (< w 4) by: w}) 'r)))
+(set together (fn [c] (at (select {r: (+ 0 (count (eval c))) s: (sum v) from: t where: (< w 4) by: w}) 'r)))
+(set code (parse "(do (set n (+ n 1)) (let z (take v 1)) (+ z 0))"))
+(set n 0)
+(alone code) -- [1 1 1]
+n -- 3
+(beside code) -- [1 1 1]
+n -- 6
+(wrapped code) -- [1 1 1]
+n -- 9
+(together code) -- [1 1 1]
+n -- 12
+
+;; Check which rows survived independently of group execution order.
+(sum (alone (parse "(til (first v))"))) -- 8
+
+;; The second invocation fails before the third can run.
+(set bad (parse "(do (set n (+ n 1)) (+ (take v (if (== n 2) 'bad 1)) 0))"))
+(set n 0)
+(alone bad) !- type
+n -- 2
+(set n 0)
+(beside bad) !- type
+n -- 2
+(set n 0)
+(wrapped bad) !- type
+n -- 2
+(set n 0)
+(together bad) !- type
+n -- 2
+(set missing (parse "(do (set n (+ n 1)) (+ (take v (if (== n 2) missing3256 1)) 0))"))
+(set n 0)
+(alone missing) !- name
+n -- 2
+(set n 0)
+(beside missing) !- name
+n -- 2
+(set n 0)
+(wrapped missing) !- name
+n -- 2
+(set n 0)
+(together missing) !- name
+n -- 2

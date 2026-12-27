@@ -5573,7 +5573,7 @@ static bool let_same_value(const ray_t* a, const ray_t* b) {
  * query keeps what an `eval` gave, g_let_epoch moves if that is another
  * value than the name holds (#3175). */
 static inline void let_note(int64_t name, const ray_t* val) {
-    if (RAY_LIKELY(!g_let_watch)) return;
+    if (RAY_LIKELY(!g_let_watch) || ray_env_scope_depth() > g_let_watch) return;
     ray_t* was = ray_env_get(name);
     if (!let_same_value(was && !RAY_IS_ERR(was) ? was : NULL, val)) g_let_epoch++;
 }

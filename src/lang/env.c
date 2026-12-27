@@ -1324,6 +1324,7 @@ static ray_err_t env_frame_bind(ray_scope_frame_t* f, int64_t sym_id, ray_t* val
 static ray_err_t env_frame_bind_rows(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, uint8_t rows);
 ray_t* ray_query_helper_value(int64_t sym);   /* ops/query.c */
 ray_t* ray_query_group_read(int64_t sym);     /* owned group slice, or NULL */
+void ray_query_eval_bound_read(int32_t frame);
 
 /* A lookup that reaches a query helper's call frame: a free name that is
  * a source column binds, on first use, to what the query's own expressions
@@ -1438,6 +1439,7 @@ RAY_INLINE ray_t* env_lookup_flat_walk(int64_t sym_id, uint8_t* rows, bool in_ca
             for (int32_t i = 0; i < f->count; i++) {
                 if (f->keys[i] != sym_id) continue;
                 if (rows) *rows = outer ? RAY_ROWS_OUTER : f->rows[i];
+                if (owned && f->kind == RAY_SCOPE_QUERY && f->rows[i] == 1) ray_query_eval_bound_read(d);
                 /* a value read, not a planner's probe of the name, of the
                  * counted frame, of a capture of its column a closure
                  * called since binds, or of an enclosing count's frame

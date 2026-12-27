@@ -2627,6 +2627,78 @@ and groups the resulting column just like `(sum v)`. In a per-group
 expression such as `(+ 1 (eval VC))`, the selected code and its effects
 run once per group, even when the code returns a vector.
 
+For a parsed `take` of a group column, `count` uses the length of the
+returned collection. For example, with `v` equal to
+`[1 2 3 4]` grouped by `[1 1 2 3]`, set
+`(set code (parse "(take v 1)"))`. Both `(count (eval code))` and
+`(+ 0 (count (eval code)))` give `[1 1 1]`. Taking zero gives
+`[0 0 0]`, and counting a parsed `(concat v v)` gives `[4 2 2]`.
+
+Returning the collection through a local works even if only the parsed
+code names the filtered column. Both queries below give `[1 1 1]` for
+`r`. Adding `s` does not change which rows the code sees.
+
+```lisp
+(set t (table [v w] (list [1 2 3 4 5] [1 1 2 3 4])))
+(set c (parse "(do (let z (take v 1)) (+ z 0))"))
+(select {r: (count (eval c)) from: t where: (< w 4) by: w})
+(select {r: (+ 0 (count (eval c))) s: (sum v) from: t where: (< w 4) by: w})
+```
+
+A helper returning `(take x 1)` for argument `x` bound to `v` also
+returns the group's collection, including through a nested `eval`. A local
+function binding works the same way, as in `(do (let f take) (f v 1))`,
+even if a global function has the same name. A preceding global write
+such as `(do (set f take) (f v 1))` also uses `take` when no local
+binding or column hides `f`. This includes writes in a helper, as in
+`(do (change) (f v 1))` with `(set change (fn [] (set f take)))`.
+An initializer such as `(let ignored (change))` makes the same write
+even if the code never reads `ignored`. A skipped branch makes no write.
+The planner can miss a write inside another call's argument, such as
+`(id (change))`, or inside a nested `(eval changeQ)`. In those cases
+bare and wrapped counts can still differ. Bind the function before
+the query or call `take` directly.
+
+A parsed `(take v 1)` can also come from inline `parse` or a lookup
+such as `(eval (at codes 0))` or `(eval (get d 'k))`.
+Store the parsed expression with `(set d (dict [k] (list code)))`.
+A dictionary literal keeps its values unevaluated, so with
+`{k: (parse "(take v 1)")}` one `eval` runs `parse` and returns syntax.
+
+Previously the bare count of parsed `(take v 1)` gave `[2 1 1]` and ran
+the code once over all filtered rows. It now runs once per surviving
+group, including effects in a `do`. The wrapped count and directly
+quoted `(take v 1)` already worked this way. Bare count of quoted
+`(do (set f take) (f v 1))` with global `f` initially bound to `+`
+now also runs per group. Use `(count v)` for group sizes and move
+one-time effects outside the query. A grouped count can reuse the syntax of a
+literal `parse` between groups. Store parsed code before the query
+to avoid repeated parsing or other work to construct the code
+([#3256](https://github.com/RayforceDB/rayforce/issues/3256)).
+
+A bare count still reads a column or an elementwise result such as
+`(+ v (first V))` once over the filtered rows when `V` is a global
+vector. This includes code obtained through `(parse s)` or a lookup,
+and predicates such as `(in v [1 2])` and `(within v [1 3])`.
+Returning `v` through an identity function such as `((fn [x] x) v)`
+keeps it aligned. The same holds for `(if flag v (take v 1))` with
+`flag` true and `(if (> 2 1) v (take v 1))`. Under `+ 0` those
+row-dependent expressions run once per group.
+
+For the numeric column above, parsed `(sum v)`, `(first (reverse v))`,
+`(at v 0)`, `(at (reverse v) 0)` and `(first (map id v))` with
+`(set id (fn [x] x))` give the group sizes under both counts. Bare
+count evaluates the code once and wrapped count once per group.
+Selecting a collection is different. For example, counting the parsed
+`(first (list (take v 1) v))` gives `[1 1 1]`.
+
+For a parsed `(take V 1)` with `V` a global vector, both forms run
+the code once and give the group sizes. A lexical binding of `v` can
+similarly hide the column in `(take v 1)`.
+With shadowed names a wrapped count could previously repeat invariant
+effects and return the collection length in each group. To repeat that
+length, compute it before the query.
+
 Code that cannot read a group's rows is not run per group. When the
 query's text fixes the code (a name bound to it, a quoted form or `parse`
 of a literal string) and neither the code nor any function or code it
@@ -2637,8 +2709,8 @@ the vector over the groups as `(+ 1 [1 2 3 4])` does. That holds whatever
 name reaches `eval` (`(set ev eval)` then `(ev SB)`), written inline as
 `(eval (parse "[1 2 3 4]"))`, and however large or deep the code is. A
 head the code calls is whatever a lexical binding or the global holds
-when it runs. Code the text does not fix, such as `(eval (at codes 0))`,
-runs once per group.
+when it runs. Outside the aggregate rules above, code the text does
+not fix, such as `(eval (at codes 0))`, runs once per group.
 
 If no group survives, no effect in parsed code runs. When the text fixes
 the code and the code has no effect, however deeply it nests and however
@@ -3485,8 +3557,10 @@ type (`I64` for `count`). An aggregate that does not take the atom's type
 refuses it as it refuses such a column, `(sum (eval 'zz))` raises `type`,
 also over no rows. A string atom is one value, the whole string in every
 group: `(count (eval "zz"))` is `2` and `(count (eval "abcd"))` is `4` in
-every group. A vector or a list that `eval` gives is read by each group's
-rows, as before. Until 2026-12 an atom other than a string raised `type`
+every group. A row-aligned vector or list that `eval` gives is read by
+each group's rows. A parsed `(take v 1)` reading the group's column
+already gives the group's collection, so `count` counts that result.
+Until 2026-12 an atom other than a string raised `type`
 (`at: cannot index sym`), or the `vec_new` error over no rows. A string was
 indexed by the group's row numbers as a column: a string shorter than the
 rows read raised `domain`, and with one at least as long `count` gave each
