@@ -1,0 +1,65 @@
+;; #3308: inside a select a quoted symbol's count, 'ab or (quote ab), is
+;; the number of rows kept (the group's under by:), also under the size of
+;; take or til.  Alone and beside a sum it was the direct call's 1, while
+;; beside k: 7 it was the rows.
+(set t (table [v w] (list [1 2 3 4] [5 6 7 8])))
+(at (select {r: (count (take w (count 'ab))) from: t}) 'r) -- [4]
+(at (select {r: (count (take w (count (quote ab)))) from: t}) 'r) -- [4]
+(value (select {r: (count (take w (count 'ab))) k: 7 from: t})) -- (list [4] [7])
+(value (select {k: 7 r: (count (take w (count 'ab))) from: t})) -- (list [7] [4])
+(value (select {r: (count (take w (count 'ab))) s: (sum v) from: t})) -- (list [4] [10])
+(value (select {s: (sum v) r: (count (take w (count 'ab))) from: t})) -- (list [10] [4])
+(value (select {r: (count (take w (count (quote ab)))) k: 7 from: t})) -- (list [4] [7])
+(value (select {k: 7 r: (count (take w (count (quote ab)))) from: t})) -- (list [7] [4])
+(value (select {r: (count (take w (count (quote ab)))) s: (sum v) from: t})) -- (list [4] [10])
+(value (select {s: (sum v) r: (count (take w (count (quote ab)))) from: t})) -- (list [10] [4])
+
+;; Filtered, and over no row.
+(at (select {r: (count (take w (count 'ab))) from: t where: (> v 1)}) 'r) -- [3]
+(at (select {r: (count (take w (count (quote ab)))) from: t where: (> v 1)}) 'r) -- [3]
+(value (select {r: (count (take w (count 'ab))) k: 7 from: t where: (> v 1)})) -- (list [3] [7])
+(value (select {r: (count (take w (count (quote ab)))) s: (sum v) from: t where: (> v 1)})) -- (list [3] [9])
+(at (select {r: (count (take w (count 'ab))) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (count (take w (count 'ab))) from: (take t 0)}) 'r) -- [0]
+(at (select {r: (count (take w (count (quote ab)))) from: (take t 0)}) 'r) -- [0]
+(value (select {r: (count (take w (count 'ab))) k: 7 from: (take t 0)})) -- (list [0] [7])
+(value (select {r: (count (take w (count 'ab))) s: (sum v) from: (take t 0)})) -- (list [0] [0])
+
+;; The take summed, and til of the count.
+(at (select {r: (sum (take w (count 'ab))) from: t}) 'r) -- [26]
+(value (select {r: (sum (take w (count 'ab))) k: 7 from: t})) -- (list [26] [7])
+(at (select {r: (count (til (count 'ab))) from: t}) 'r) -- [4]
+(value (select {r: (count (til (count 'ab))) k: 7 from: t})) -- (list [4] [7])
+(at (select {r: (count (til (count (quote ab)))) from: t where: (> v 1)}) 'r) -- [3]
+(at (select {r: (count (take w (+ 0 (count 'ab)))) from: t}) 'r) -- [4]
+
+;; Per group.
+(set g (table [k v w] (list [a a b] [1 2 3] [5 6 7])))
+(value (select {r: (count (take w (count 'ab))) from: g by: k})) -- (list [a b] [2 1])
+(value (select {r: (count (take w (count (quote ab)))) s: (sum v) from: g by: k})) -- (list [a b] [2 1] [3 3])
+(value (select {r: (count (take w (count 'ab))) n: 7 from: g by: k})) -- (list [a b] [2 1] [7 7])
+
+;; Controls: a literal, a number's and a string's count keep their value;
+;; a name bound to the symbol counts it once; a column named ab is read.
+(at (select {r: (count (take w 1)) from: t}) 'r) -- [1]
+(value (select {r: (count (take w 1)) k: 7 from: t})) -- (list [1] [7])
+(value (select {r: (count (take w 1)) s: (sum v) from: t})) -- (list [1] [10])
+(at (select {r: (count (take w (count 7))) from: t}) 'r) -- [1]
+(value (select {k: 7 r: (count (take w (count 7))) from: t})) -- (list [7] [1])
+(value (select {s: (sum v) r: (count (take w (count 7))) from: t})) -- (list [10] [1])
+(at (select {r: (count (take w (count "ab"))) from: t}) 'r) -- [2]
+(value (select {r: (count (take w (count "ab"))) k: 7 from: t})) -- (list [2] [7])
+(value (select {r: (count (take w (count "ab"))) s: (sum v) from: t})) -- (list [2] [10])
+(set ab 'zz)
+(at (select {r: (count (take w (count ab))) from: t}) 'r) -- [1]
+(value (select {r: (count (take w (count ab))) k: 7 from: t})) -- (list [1] [7])
+(value (select {r: (count (take w (count ab))) s: (sum v) from: t})) -- (list [1] [10])
+((fn [s] (at (select {r: (count (take w (count s))) from: t}) 'r)) 'ab) -- [1]
+(set u (table [v w ab] (list [1 2 3 4] [5 6 7 8] [9 9 9 9])))
+(at (select {r: (count (take w (count 'ab))) from: u}) 'r) -- [4]
+(value (select {r: (count (take w (count 'ab))) k: 7 from: u})) -- (list [4] [7])
+(value (select {s: (sum v) r: (count (take w (count 'ab))) from: u})) -- (list [10] [4])
+
+;; The direct call outside a select still counts the one symbol.
+(count 'ab) -- 1
+(count (take [5 6 7 8] (count 'ab))) -- 1

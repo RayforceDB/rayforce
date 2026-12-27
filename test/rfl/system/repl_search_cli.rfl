@@ -1,0 +1,93 @@
+;; @requires: posix
+;; Stdin from a regular file: kqueue never reports its end, so the run is
+;; bounded and its child killed rather than left behind if it waits.
+(set file_stdin "file_stdin() { ./rayforce < /tmp/rftest_repl_search.rfl > /tmp/rftest_repl_search.out & p=$!; (trap 'kill $s 2>/dev/null; exit 0' TERM; sleep 60 & s=$!; wait $s; kill -9 $p) >/dev/null 2>&1 & w=$!; wait $p; r=$?; kill $w; wait $w; return $r; }; file_stdin")
+;; Empty input ends at once; a last expression without a newline still runs once.
+(write "/tmp/rftest_repl_search.rfl" "")
+(.sys.exec file_stdin) -- 0
+(read "/tmp/rftest_repl_search.out") -- ""
+(write "/tmp/rftest_repl_search.rfl" "(println 7)\n(+ 1\n 2)")
+(.sys.exec file_stdin) -- 0
+(read "/tmp/rftest_repl_search.out") -- "7\n3\n"
+
+;; The pipe accepts quoted and unquoted phrases and prints ranked summaries.
+(write "/tmp/rftest_repl_search.rfl" ":search \"Correlation\"\n:search mean\n:search shift\n:search moving average\n:search \"sample covariance\"\n(.repl.search \"shift\")\n")
+(.sys.exec file_stdin) -- 0
+(read "/tmp/rftest_repl_search.out") -- "pearson_corr — Pearson correlation over paired non-null numeric inputs\navg — Arithmetic mean\nlag — Shift values one row back, or `n` rows; the first rows are null/sentinel\nlead — Shift values one row forward, or `n` rows; the last rows are null/sentinel\nmavg — Moving average over trailing N rows and non-null values\nscov — Sample covariance over paired non-null numeric inputs\n[lag lead]\n"
+
+(write "/tmp/rftest_repl_search.rfl" ":search\n:search \"\"\n:search \"broken\n:search xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n:search zzz_missing\n")
+(.sys.exec file_stdin) -- 0
+(read "/tmp/rftest_repl_search.out") -- "Usage: :search <text> (1 to 128 bytes)\nUsage: :search <text> (1 to 128 bytes)\nUsage: :search <text> (1 to 128 bytes)\nUsage: :search <text> (1 to 128 bytes)\nNo matching builtins.\n"
+
+;; Count .sys usage matches independently via namespace completion.
+(write "/tmp/rftest_repl_search.rfl" ":search (.sys.\n(println (str-join (.repl.search \"(.sys.\") \" \"))\n(count (.repl.complete \".sys.\"))\n")
+(.sys.exec (concat file_stdin " && awk 'NR<=20 {names=names sep $1; sep=\" \"} NR==21 {count=$0} NR==22 {vector=$0} END {exit !(NR==23 && $1>20 && count==(\"... \" ($1-20) \" more\") && names==vector)}' /tmp/rftest_repl_search.out")) -- 0
+
+;; Split the command name across the old chunk boundary. Its suffix must not run.
+(.sys.exec "printf '(set h 1)\\n:%4089ssearch (println 56789) ;;%0150d\\n(+ 4 5)\\n' '' 0 | ./rayforce > /tmp/rftest_repl_search.out 2>&1") -- 0
+(read "/tmp/rftest_repl_search.out") -- "1\nUsage: :search <text> (1 to 128 bytes)\n9\n"
+
+;; The second NUL follows a balanced prefix, inside a chunk or at its edge.
+(set nul_pair "printf '(+ 1\\000)%4090s\\000(\\n:search mean\\n99\\n(+ 1\\000)%4091s\\000(\\n:search mean\\n99' '' '' | ./rayforce > /tmp/rftest_repl_search.out 2>/dev/null")
+(.sys.exec nul_pair) -- 0
+(read "/tmp/rftest_repl_search.out") -- "avg — Arithmetic mean\n99\navg — Arithmetic mean\n99\n"
+(.sys.exec (replace nul_pair "\\n" "\\r\\n")) -- 0
+(read "/tmp/rftest_repl_search.out") -- "avg — Arithmetic mean\n99\navg — Arithmetic mean\n99\n"
+
+;; NUL resolves a pending quote into a multiline string before recovery.
+(set held_quote "printf '(+ 1\\000) \\047\"\\000\\n(println 56789)\\n\"\\n99' | ./rayforce > /tmp/rftest_repl_search.out 2>/dev/null")
+(.sys.exec held_quote) -- 0
+(read "/tmp/rftest_repl_search.out") -- "99\n"
+(.sys.exec (replace held_quote "\\n" "\\r\\n")) -- 0
+(read "/tmp/rftest_repl_search.out") -- "99\n"
+
+;; Neither side of a NUL may affect evaluation or bracket depth.
+(.sys.exec "printf '42\\000(\\n(println 9876)\\n(+ 4 5)\\n' | ./rayforce > /tmp/rftest_repl_search.out 2>&1") -- 0
+(read "/tmp/rftest_repl_search.out") -- "error: NUL in input\n9876\n9\n"
+
+(.sys.exec "printf ':%9000ssearch (println 56789)\\n(+ 4\\n 5)\\n:search mean' '' | ./rayforce > /tmp/rftest_repl_search.out 2>&1") -- 0
+(read "/tmp/rftest_repl_search.out") -- "Usage: :search <text> (1 to 128 bytes)\n9\navg — Arithmetic mean\n"
+
+;; A suffix at the next reader boundary must never run as an expression.
+(.sys.exec "printf ':search %04087d(+ 2 3)\\n:search mean\\r\\n:search mean\\000xx\\n:search \"correlation\"\\r\\n:search mean' 0 | ./rayforce > /tmp/rftest_repl_search.out") -- 0
+(read "/tmp/rftest_repl_search.out") -- "Usage: :search <text> (1 to 128 bytes)\navg — Arithmetic mean\nUsage: :search <text> (1 to 128 bytes)\npearson_corr — Pearson correlation over paired non-null numeric inputs\navg — Arithmetic mean\n"
+
+;; Padding cannot turn an oversized physical line into a valid prefix, even at EOF.
+(.sys.exec "printf ':search mean%4083s%08190d(+ 2 3)' '' 0 | ./rayforce > /tmp/rftest_repl_search.out") -- 0
+(read "/tmp/rftest_repl_search.out") -- "Usage: :search <text> (1 to 128 bytes)\n"
+
+;; The script receives symbol vectors in the same order.
+(write "/tmp/rftest_repl_search.rfl" "(println (.repl.search \"correlation\"))\n(println (.repl.search \"mean\"))\n(println (.repl.search \"shift\"))\n(println (.repl.search \"moving average\"))\n(println (.repl.search \"sample covariance\"))\n")
+(.sys.exec "./rayforce -f /tmp/rftest_repl_search.rfl > /tmp/rftest_repl_search.out") -- 0
+(read "/tmp/rftest_repl_search.out") -- "[pearson_corr]\n[avg]\n[lag lead]\n[mavg]\n[scov]\n"
+(.sys.exec "rm /tmp/rftest_repl_search.rfl /tmp/rftest_repl_search.out") -- 0
+
+;; Reject the entire expression on a bad opening, middle or closing line.
+;; Repeat with CRLF and leave the last independent expression at EOF.
+(set bad_input "printf '(+ 1%4200s\\n(println 56789)\\n2)\\n11\\n(+ 1\\n%4200s2\\n3)\\n12\\n(+ 1\\n%4200s2)\\n13\\n(+ 1\\n%4092s\\n%4200s2)\\n14\\n(+ 1\\n2)\\000\\n15\\n(+ 1\\000\\n(println 56789)\\n2)\\n16\\n(+ 1\\n2\\000\\n3)\\n17\\n(+ 1\\0002)\\n18\\n(+ 1\\n%4092s\\n2)\\000\\n(+ 10\\n9)' '' '' '' '' '' '' | ./rayforce > /tmp/rftest_repl_search.out 2>/dev/null")
+(.sys.exec bad_input) -- 0
+(read "/tmp/rftest_repl_search.out") -- "11\n12\n13\n14\n15\n16\n17\n18\n19\n"
+(.sys.exec (replace bad_input "\\n" "\\r\\n")) -- 0
+(read "/tmp/rftest_repl_search.out") -- "11\n12\n13\n14\n15\n16\n17\n18\n19\n"
+;; The same inside a top-level multiline string holding exit and quotes:
+;; a bad opening, middle or closing line drops the whole literal and the
+;; next independent expression runs once, in the normal and overflow paths.
+(.sys.exec "printf '\"a\\000\\nexit\\n(println 56789)\\n\\\\\"\\n\"\\n(+ 20 1)\\n\"a\\nexit\\n\\\\\"x\\000\\n\"\\n(+ 20 2)\\n\"a\\nexit\\n\\\\\"\\nb\\000\"\\n(+ 20 3)\\n\"a\\nexit\\n%4200s\\n\\\\\"\\n\"\\n(+ 20 4)\\n\"a\\nexit\\n\\\\\"\\n\"\\n(+ 20 5)\\n' '' | ./rayforce > /tmp/rftest_repl_search.out 2>/dev/null") -- 0
+(read "/tmp/rftest_repl_search.out") -- "21\n22\n23\n24\n\"a\nexit\n\"\n\"\n25\n"
+;; Overflow on the opening line, then on a closing line whose escaped quote
+;; does not close, both holding exit; each error is printed once.
+(.sys.exec "printf '\"a%4200s\\nexit\\n\\\\\"\\n(println 56789)\\n\"\\n(+ 20 6)\\n\"a\\nexit\\n(println 56789)\\n%4200s\\\\\"%4200s\"\\n(+ 20 7)\\n' '' '' '' | ./rayforce > /tmp/rftest_repl_search.out 2>&1") -- 0
+(.sys.exec "sort /tmp/rftest_repl_search.out > /tmp/rftest_repl_search.srt && mv /tmp/rftest_repl_search.srt /tmp/rftest_repl_search.out") -- 0
+(read "/tmp/rftest_repl_search.out") -- "26\n27\nerror: input too large (max 4095 bytes)\nerror: input too large (max 4095 bytes)\n"
+(.sys.exec "printf '(+ 1\\n%4200s2)' '' | ./rayforce > /tmp/rftest_repl_search.out 2>&1") -- 0
+(read "/tmp/rftest_repl_search.out") -- "error: input too large (max 4095 bytes)\n"
+(.sys.exec "printf '(+ 1\\n2)\\000' | ./rayforce > /tmp/rftest_repl_search.out 2>&1") -- 0
+(read "/tmp/rftest_repl_search.out") -- "error: NUL in input\n"
+(.sys.exec "rm /tmp/rftest_repl_search.out") -- 0
+
+;; Only the colon command belongs to the REPL. Keep .sys.cmd's shell lookup.
+(.sys.exec "mkdir /tmp/rftest_search_bin") -- 0
+(write "/tmp/rftest_search_bin/search" "#!/bin/sh\necho fixture \"$@\"\n")
+(.sys.exec "chmod +x /tmp/rftest_search_bin/search && printf '(.sys.cmd \"search --help\")\\n:search mean\\n' | PATH=/tmp/rftest_search_bin ./rayforce > /tmp/rftest_repl_search.out") -- 0
+(read "/tmp/rftest_repl_search.out") -- "fixture --help\n0\navg — Arithmetic mean\n"
+(.sys.exec "rm /tmp/rftest_search_bin/search /tmp/rftest_repl_search.out && rmdir /tmp/rftest_search_bin") -- 0

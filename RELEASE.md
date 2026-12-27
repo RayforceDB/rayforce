@@ -15,6 +15,23 @@ truth for the version** — no version literal is ever hand-edited in source.
 
 ## Cutting a release
 
+Before step 1, check whether IANA has published a newer
+[time zone database](https://www.iana.org/time-zones) than the one built in
+(`(.time.tz.version)`). If it has, download `tzdataYYYYx.tar.gz` and
+`tzcodeYYYYx.tar.gz` of the same release, check both against their published
+signatures, unpack both into one directory, run `make zic` there (tzcode's
+Makefile needs the tzdata files beside it), and land a normal PR
+on `dev` with the result of:
+
+```sh
+make tzdata TZDATA=path/to/tzdataYYYYx.tar.gz ZIC=path/to/tzcodeYYYYx/zic
+```
+
+Only tzcode's own `zic` of the same release will do; the script refuses any
+other. The `zic` a system ships may drop changes past a zone's last rule.
+
+That rewrites `src/core/tzdata.c`; `make test` then parses every zone in it.
+
 1. Make sure `dev` is green and ready.
 2. Open a pull request **`dev` → `master`** with the title set to the new
    version: **`vX.Y.Z`** (e.g. `v2.1.3`).
@@ -23,9 +40,7 @@ truth for the version** — no version literal is ever hand-edited in source.
      latest release.
 3. Once CI and Version Guard are green, **merge** the PR **with a merge
    commit** (`gh pr merge <n> --merge`, or **Create a merge commit**), never
-   squash or rebase. The `rayforce-audit`
-   check reports success on the release PR without auditing: every commit in
-   it was audited on its own pull request before it entered `dev`.
+   squash or rebase.
 4. On merge, the **Release** workflow automatically:
    - creates the tag `vX.Y.Z` at the merge commit,
    - builds the optimized binary for Linux and macOS with the version injected

@@ -2003,6 +2003,7 @@ static test_result_t test_workers_keep_creator_mask(void) {
 
 #if defined(__linux__)
 #include <dirent.h>
+#include <errno.h>        /* the witness probe's failure (pf_witness_pages) */
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -2026,14 +2027,17 @@ static test_result_t test_workers_keep_creator_mask(void) {
 #define PF_TASKS     8
 #define PF_LOG2      16                   /* gate chunk: 64K rows, 512 KiB */
 /* per process, so concurrent runs of the suite do not share the files */
-static char pf_path_a[96], pf_path_b[96];
+static char pf_path_a[96], pf_path_b[96], pf_path_w[96];
 static void pf_paths(void) {
     if (pf_path_a[0]) return;
     snprintf(pf_path_a, sizeof(pf_path_a), "/tmp/rayforce_test_scan_ahead.%d.col", (int)getpid());
     snprintf(pf_path_b, sizeof(pf_path_b), "/tmp/rayforce_test_scan_ahead_b.%d.col", (int)getpid());
+    snprintf(pf_path_w, sizeof(pf_path_w), "/tmp/rayforce_test_scan_ahead_w.%d.col", (int)getpid());
 }
 #define PF_PATH      (pf_paths(), pf_path_a)
 #define PF_PATH_B    (pf_paths(), pf_path_b)
+#define PF_PATH_W    (pf_paths(), pf_path_w)
+#define PF_WIT_PAGES 256                  /* the witness file (pf_witness_open): 1 MiB */
 
 /* Ticket task: reads the middle row of its rows of column A (ctx), one
  * page of the sixteen a ticket spans — the one the next call of its thread
@@ -2246,6 +2250,123 @@ static bool pf_wait_resident(const void* p, size_t n) {
     return false;
 }
 
+/* Host reclaim can drop pages the pool requested before the wait for them
+ * sees them all resident (#3191): residency started high and fell to none
+ * while the dispatch had asked for every page.  A timed-out wait is put down
+ * to reclaim, not to the pool, only on evidence that it is not the pool's:
+ * the requests the dispatch made (ray_vm_willneed_bytes over it) cover what
+ * the wait wanted, less what the tasks read themselves, and stay within what
+ * the step may request (a gate's pages it dropped again would hide a
+ * gated-out chunk requested, not explain the timeout) — the byte count
+ * cannot tell column A from B of the same size, so the checks that B and
+ * gated-out chunks gain no pages still judge where the requests went — and
+ * an independent witness lost residency meanwhile.  The witness is a file
+ * of its own, evicted and requested right before the dispatch and seen
+ * whole: its pages are then cached and unmapped like those the pool
+ * requests, and older, so reclaim takes them first, while nothing in the
+ * test drops them.  It is requested by ray_vm_advise_willneed, in the steps
+ * the device reads per call (one call over its 1 MiB would leave part of it
+ * unread on a device that reads less, and it would never be seen whole);
+ * those bytes are counted, but before each step reads its baseline, so
+ * `asked` holds the dispatch's requests alone.  A timeout so explained gets
+ * one retry from a fresh eviction; a second makes the test skip, after the
+ * rest of its checks ran.  Any other timeout fails as before.  The witness
+ * is probed by mincore of its own (pf_witness_pages), not ray_vm_resident,
+ * which reads a failed probe as a page gone: only a probe that succeeded
+ * sees it whole or sees it lose pages. */
+static uint8_t* pf_wit;
+static size_t pf_wit_size;
+static int64_t pf_wit_whole;      /* the witness's pages, of the system's size */
+static int64_t pf_wit_held;       /* witness pages seen resident; 0: not seen whole */
+static const char* pf_skip_why;   /* why a wait went unjudged twice; NULL none */
+static char pf_skip_buf[256];
+
+/* Resident pages of the witness, from one mincore over the whole mapping
+ * (a page is PF_WIT_PAGES' 4 KiB or larger); -1, with *err set, when the
+ * probe failed: it then shows nothing, kept or lost.  EAGAIN (the kernel
+ * ran short of memory for the probe) is tried again a few times. */
+static int64_t pf_witness_pages(int* err) {
+    unsigned char vec[PF_WIT_PAGES];
+    *err = 0;
+    if (!pf_wit || pf_wit_whole < 1 || pf_wit_whole > PF_WIT_PAGES) { *err = EINVAL; return -1; }
+    for (int i = 0; i < 4; i++) {
+        if (mincore(pf_wit, pf_wit_size, vec) == 0) {
+            int64_t k = 0;
+            for (int64_t j = 0; j < pf_wit_whole; j++) k += vec[j] & 1;
+            *err = 0;
+            return k;
+        }
+        *err = errno;
+        if (*err != EAGAIN) break;
+    }
+    return -1;
+}
+
+static bool pf_witness_open(void) {
+    FILE* f = fopen(PF_PATH_W, "wb");
+    if (!f) return false;
+    static const uint8_t page[4096];
+    bool ok = true;
+    for (int i = 0; i < PF_WIT_PAGES; i++) ok &= fwrite(page, sizeof(page), 1, f) == 1;
+    ok &= fclose(f) == 0;
+    pf_wit = ok ? (uint8_t*)ray_vm_map_file(PF_PATH_W, &pf_wit_size) : NULL;
+    long pg = sysconf(_SC_PAGESIZE);
+    pf_wit_whole = pf_wit && pg >= 4096 ? (int64_t)((pf_wit_size + (size_t)pg - 1) / (size_t)pg) : 0;
+    pf_wit_held = 0;
+    pf_skip_why = NULL;
+    return pf_wit && pf_wit_size == (size_t)PF_WIT_PAGES * 4096 && pf_wit_whole > 0;
+}
+
+static void pf_witness_close(void) {
+    if (pf_wit) ray_vm_unmap_file(pf_wit, pf_wit_size);
+    pf_wit = NULL;
+    remove(PF_PATH_W);
+}
+
+/* Evict the witness, request it and wait (~10 s) for a probe to see all of
+ * it: on a witness not seen whole no timeout is put down to reclaim. */
+static void pf_witness_request(void) {
+    pf_wit_held = 0;
+    if (!pf_wit || !pf_evict_one(PF_PATH_W)) return;
+    ray_vm_advise_willneed(pf_wit, pf_wit_size);
+    for (int i = 0; i < 2000; i++) {
+        int err;
+        if (pf_witness_pages(&err) == pf_wit_whole) { pf_wit_held = pf_wit_whole; return; }
+        struct timespec ts = { 0, 5000000 };
+        nanosleep(&ts, NULL);
+    }
+}
+
+/* The wait for pages [p, p+n) of the dispatch that asked `asked` bytes
+ * timed out: whether reclaim explains it (requests within [floor, ceil]
+ * bytes, and a probe that succeeded found pages gone from the witness seen
+ * whole).  If not, *res fails with `what` and the evidence. */
+static bool pf_reclaimed(const char* what, uint64_t asked, uint64_t floor, uint64_t ceil,
+                         const uint8_t* p, size_t n, test_result_t* res) {
+    int err = 0;
+    int64_t wit = pf_witness_pages(&err);
+    if (asked >= floor && asked <= ceil && pf_wit_held && wit >= 0 && wit < pf_wit_held) return true;
+    snprintf(ray_test_fail_buf, sizeof ray_test_fail_buf,
+             "%s (asked %llu bytes, %llu to %llu expected; %lld of %zu pages resident; "
+             "witness %lld of %lld pages resident%s%s)",
+             what, (unsigned long long)asked, (unsigned long long)floor, (unsigned long long)ceil,
+             (long long)pf_resident_pages(p, n), (n + 4095) / 4096, (long long)wit, (long long)pf_wit_held,
+             wit < 0 ? ", probe failed: " : "", wit < 0 ? strerror(err) : "");
+    *res = (test_result_t){ TEST_FAIL, ray_test_fail_buf };
+    return false;
+}
+
+/* After a wait reclaim explained: true to retry (the first time); else the
+ * wait is left unjudged, the test skips if nothing else fails. */
+static bool pf_retry(int tries, const char* what) {
+    if (tries == 0) return true;
+    if (!pf_skip_why) {
+        snprintf(pf_skip_buf, sizeof pf_skip_buf, "host reclaim dropped requested pages twice: %s", what);
+        pf_skip_why = pf_skip_buf;
+    }
+    return false;
+}
+
 static test_result_t test_scan_read_ahead(void) {
     ray_heap_init();
     ray_pool_destroy();
@@ -2269,6 +2390,7 @@ static test_result_t test_scan_read_ahead(void) {
     TEST_ASSERT_NOT_NULL(base);
     TEST_ASSERT_NOT_NULL(bbase);
     TEST_ASSERT_EQ_U(size, (uint64_t)PF_ROWS * 8);
+    if (!pf_witness_open()) { res = (test_result_t){ TEST_FAIL, "witness file" }; goto out; }
 
     if (!pool->scan_bytes) { res = (test_result_t){ TEST_SKIP, "RAY_SCAN_PREFETCH=0" }; goto out; }
     if (!pf_evict_marked(base, size, bbase, bsize)) {
@@ -2287,59 +2409,92 @@ static test_result_t test_scan_read_ahead(void) {
      * reads one page of A: enough for its thread to see A read, while the
      * other pages come in only by request — all but those of the first
      * ticket, before which nothing was seen read. */
-    if (pool->steal) {
+    if (pool->steal) for (int tries = 0;; tries++) {
+        const char* what = "per-ticket read-ahead left the rows unread";
+        pf_witness_request();
+        uint64_t asked = ray_vm_willneed_bytes();
         ray_pool_dispatch(pool, pf_touch, base, PF_ROWS);
-        if (!pf_wait_pages(base, size, PF_PAGES * 7 / 8)) {
-            res = (test_result_t){ TEST_FAIL, "per-ticket read-ahead left the rows unread" };
-            goto restore;
-        }
+        asked = ray_vm_willneed_bytes() - asked;
+        /* The tickets read a page in sixteen themselves.  A thread's run
+         * can ask again for rows another thread asked for: no ceiling. */
+        bool got = pf_wait_pages(base, size, PF_PAGES * 7 / 8);
+        if (!got && !pf_reclaimed(what, asked, size / 16 * 13, UINT64_MAX, base, size, &res)) goto restore;
         if (!pf_none_new(&pf_mark_b, bbase, bsize)) {
             res = (test_result_t){ TEST_FAIL, "per-ticket read-ahead requested a column no ticket read" };
             goto restore;
         }
         if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
+        if (got || !pf_retry(tries, what)) break;
     }
 
     /* Reported positions: dispatch_n tasks walking row ranges, reading the
      * first rows of each; the rest of A is requested, B is not. */
-    ray_pool_dispatch_n(pool, pf_walk, base, PF_TASKS);
-    if (!pf_wait_resident(base, size)) {
-        res = (test_result_t){ TEST_FAIL, "task-reported read-ahead left the rows unread" };
-        goto restore;
+    for (int tries = 0;; tries++) {
+        const char* what = "task-reported read-ahead left the rows unread";
+        pf_witness_request();
+        uint64_t asked = ray_vm_willneed_bytes();
+        ray_pool_dispatch_n(pool, pf_walk, base, PF_TASKS);
+        asked = ray_vm_willneed_bytes() - asked;
+        /* each task reads the first sixteenth of its rows itself */
+        bool got = pf_wait_resident(base, size);
+        if (!got && !pf_reclaimed(what, asked, size / 16 * 15, size, base, size, &res)) goto restore;
+        if (!pf_none_new(&pf_mark_b, bbase, bsize)) {
+            res = (test_result_t){ TEST_FAIL, "task-reported read-ahead requested a column no task read" };
+            goto restore;
+        }
+        if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
+        if (got || !pf_retry(tries, what)) break;
     }
-    if (!pf_none_new(&pf_mark_b, bbase, bsize)) {
-        res = (test_result_t){ TEST_FAIL, "task-reported read-ahead requested a column no task read" };
-        goto restore;
-    }
-    if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
 
     /* A column read sparsely: B is first read in the seventh block of each
      * task, after four probes found it unread.  It is never probed again,
      * so never requested; A, read in the first block, is. */
-    const uint8_t* cols[2] = { base, bbase };
-    ray_pool_dispatch_n(pool, pf_walk_late, cols, PF_TASKS);
-    if (!pf_wait_pages(base, size, PF_PAGES * 7 / 8)) {
-        res = (test_result_t){ TEST_FAIL, "a column read from the first block was not requested" };
-        goto restore;
+    for (int tries = 0;; tries++) {
+        const char* what = "a column read from the first block was not requested";
+        const uint8_t* cols[2] = { base, bbase };   /* pf_reset maps them anew */
+        pf_witness_request();
+        uint64_t asked = ray_vm_willneed_bytes();
+        ray_pool_dispatch_n(pool, pf_walk_late, cols, PF_TASKS);
+        asked = ray_vm_willneed_bytes() - asked;
+        /* each task reads a page of A itself */
+        bool got = pf_wait_pages(base, size, PF_PAGES * 7 / 8);
+        if (!got && !pf_reclaimed(what, asked, ((uint64_t)PF_PAGES * 7 / 8 - PF_TASKS) * 4096, size, base, size, &res))
+            goto restore;
+        if (pf_new_pages(&pf_mark_b, bbase, bsize) > PF_PAGES / 8) {
+            res = (test_result_t){ TEST_FAIL, "a column found unread four times was requested" };
+            goto restore;
+        }
+        if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
+        if (got || !pf_retry(tries, what)) break;
     }
-    if (pf_new_pages(&pf_mark_b, bbase, bsize) > PF_PAGES / 8) {
-        res = (test_result_t){ TEST_FAIL, "a column found unread four times was requested" };
-        goto restore;
-    }
-    if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
 
     /* A task that names the column it reads has it requested from its first
-     * call, without reading any of it. */
-    ray_pool_dispatch_n(pool, pf_walk_named, base, PF_TASKS);
-    if (!pf_wait_pages(base, size, PF_PAGES * 15 / 16)) {
-        res = (test_result_t){ TEST_FAIL, "a named column was not requested" };
-        goto restore;
+     * call, without reading any of it: the dispatch asks for 15/16 of A at
+     * least (all of it unless a range was resident already), and for no
+     * more than A.  Which column it asked for, the count cannot tell (A and
+     * B are the same size): A's pages and B's lack of them do. */
+    for (int tries = 0;; tries++) {
+        const char* what = "a named column was not requested";
+        pf_witness_request();
+        uint64_t asked = ray_vm_willneed_bytes();
+        ray_pool_dispatch_n(pool, pf_walk_named, base, PF_TASKS);
+        asked = ray_vm_willneed_bytes() - asked;
+        if (asked < size / 16 * 15 || asked > size) {
+            snprintf(ray_test_fail_buf, sizeof ray_test_fail_buf,
+                     "%s (asked %llu bytes of a %zu-byte column)", asked < size / 16 * 15 ? what :
+                     "a named column was requested past its rows", (unsigned long long)asked, size);
+            res = (test_result_t){ TEST_FAIL, ray_test_fail_buf };
+            goto restore;
+        }
+        bool got = pf_wait_pages(base, size, PF_PAGES * 15 / 16);
+        if (!got && !pf_reclaimed(what, asked, size / 16 * 15, size, base, size, &res)) goto restore;
+        if (!pf_none_new(&pf_mark_b, bbase, bsize)) {
+            res = (test_result_t){ TEST_FAIL, "a column no task named was requested" };
+            goto restore;
+        }
+        if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
+        if (got || !pf_retry(tries, what)) break;
     }
-    if (!pf_none_new(&pf_mark_b, bbase, bsize)) {
-        res = (test_result_t){ TEST_FAIL, "a column no task named was requested" };
-        goto restore;
-    }
-    if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
 
     /* Gate: only even chunks may pass, so odd chunks are never requested. */
     uint64_t gate = 0;
@@ -2347,31 +2502,58 @@ static test_result_t test_scan_read_ahead(void) {
     for (int64_t c = 0; c < n_chunks; c += 2) gate |= UINT64_C(1) << c;
     scan.gate = &gate;
     scan.gate_log2 = PF_LOG2;
-    ray_pool_dispatch_n(pool, pf_walk, base, PF_TASKS);
     const size_t chunk = ((size_t)1 << PF_LOG2) * 8;
-    for (int64_t c = 0; c < n_chunks; c++) {
-        const uint8_t* p = base + (size_t)c * chunk;
-        if (c % 2 == 0 && !pf_wait_resident(p, chunk)) {
-            res = (test_result_t){ TEST_FAIL, "a gated-in chunk was not read" };
-            goto restore;
+    for (int tries = 0;; tries++) {
+        const char* what = "a gated-in chunk was not read";
+        pf_witness_request();
+        uint64_t asked = ray_vm_willneed_bytes();
+        ray_pool_dispatch_n(pool, pf_walk, base, PF_TASKS);
+        asked = ray_vm_willneed_bytes() - asked;
+        /* Every gated-in chunk, less the first rows each task reads itself,
+         * and no more than the gated-in chunks.  A timeout reclaim explains
+         * ends the waits, not the checks of the gated-out chunks. */
+        const uint64_t in = (uint64_t)(n_chunks / 2) * chunk;
+        bool got = true;
+        for (int64_t c = 0; c < n_chunks; c++) {
+            const uint8_t* p = base + (size_t)c * chunk;
+            if (c % 2 == 0 && got && !pf_wait_resident(p, chunk)) {
+                got = false;
+                if (!pf_reclaimed(what, asked, in - PF_TASKS * 8192 * 8, in, p, chunk, &res))
+                    goto restore;
+            }
+            if (c % 2 == 1 && pf_new_pages(&pf_mark_a, p + chunk / 2, 4096)) {
+                res = (test_result_t){ TEST_FAIL, "a gated-out chunk was read" };
+                goto restore;
+            }
         }
-        if (c % 2 == 1 && pf_new_pages(&pf_mark_a, p + chunk / 2, 4096)) {
-            res = (test_result_t){ TEST_FAIL, "a gated-out chunk was read" };
-            goto restore;
-        }
+        if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
+        if (got || !pf_retry(tries, what)) break;
     }
-    if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
 
     /* A gated-out chunk ends the run: the first call past it does not probe
      * the rows the gate skipped (which nobody reads).  Single calls between
      * gaps there then cost the column no probes, and the run that reads it
      * gets it requested — the later gated-in chunks, past what was read. */
-    ray_pool_dispatch_n(pool, pf_walk_gaps, base, 1);
-    for (int64_t c = 10; c < n_chunks; c += 2) {
-        if (!pf_wait_resident(base + (size_t)c * chunk + chunk / 2, chunk / 2)) {
-            res = (test_result_t){ TEST_FAIL, "probes across gated-out chunks kept the column from being requested" };
-            goto restore;
+    for (int tries = 0;; tries++) {
+        const char* what = "probes across gated-out chunks kept the column from being requested";
+        pf_witness_request();
+        uint64_t asked = ray_vm_willneed_bytes();
+        ray_pool_dispatch_n(pool, pf_walk_gaps, base, 1);
+        asked = ray_vm_willneed_bytes() - asked;
+        bool got = true;
+        for (int64_t c = 10; got && c < n_chunks; c += 2) {
+            const uint8_t* p = base + (size_t)c * chunk + chunk / 2;
+            if (!pf_wait_resident(p, chunk / 2)) {
+                got = false;
+                /* The halves waited for, none of them read by the task; no
+                 * more than the gated-in chunks. */
+                if (!pf_reclaimed(what, asked, (uint64_t)((n_chunks - 10) / 2) * (chunk / 2),
+                                  (uint64_t)(n_chunks / 2) * chunk, p, chunk / 2, &res))
+                    goto restore;
+            }
         }
+        if (got || !pf_retry(tries, what)) break;
+        if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
     }
 
     /* Outside a dispatch the hooks have nothing registered to act on. */
@@ -2380,11 +2562,13 @@ static test_result_t test_scan_read_ahead(void) {
 
 restore:
     ray_pool_scan_set(prev);
+    if (res.status == TEST_PASS && pf_skip_why) res = (test_result_t){ TEST_SKIP, pf_skip_why };
 out:
     if (base) ray_vm_unmap_file(base, size);
     if (bbase) ray_vm_unmap_file(bbase, bsize);
     remove(PF_PATH);
     remove(PF_PATH_B);
+    pf_witness_close();
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init(0), RAY_OK);
     ray_heap_destroy();
@@ -2438,6 +2622,7 @@ static test_result_t test_scan_read_ahead_new_pool(void) {
     bbase = pf_map(PF_PATH_B, &bsize);
     TEST_ASSERT_NOT_NULL(base);
     TEST_ASSERT_NOT_NULL(bbase);
+    if (!pf_witness_open()) { res = (test_result_t){ TEST_FAIL, "witness file" }; goto out; }
 
     if (!pool->scan_bytes) { res = (test_result_t){ TEST_SKIP, "RAY_SCAN_PREFETCH=0" }; goto out; }
     if (!pf_evict_marked(base, size, bbase, bsize)) {
@@ -2447,32 +2632,48 @@ static test_result_t test_scan_read_ahead_new_pool(void) {
 
     ray_pool_scan_t scan = { .base = { base, bbase }, .esz = { 8, 8 }, .n = 2, .rows = PF_ROWS };
     const ray_pool_scan_t* prev = ray_pool_scan_set(&scan);
-    const uint8_t* cols[2] = { base, bbase };
-    ray_pool_dispatch_n(pool, pf_walk_both, cols, PF_TASKS);
+    /* A retry (pf_reclaimed) starts over from a pool whose first dispatch
+     * reads both columns, as the first attempt does. */
+    for (int tries = 0;; tries++) {
+        const char* what = "task-reported read-ahead left the rows unread";
+        const uint8_t* cols[2] = { base, bbase };
+        ray_pool_dispatch_n(pool, pf_walk_both, cols, PF_TASKS);
 
-    ray_pool_destroy();
-    if (ray_pool_init_total(4) != RAY_OK || !(pool = ray_pool_get())) {
-        res = (test_result_t){ TEST_FAIL, "pool init" };
-        goto restore;
-    }
-    if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
-    ray_pool_dispatch_n(pool, pf_walk, base, PF_TASKS);
-    if (!pf_wait_resident(base, size)) {
-        res = (test_result_t){ TEST_FAIL, "task-reported read-ahead left the rows unread" };
-        goto restore;
-    }
-    if (!pf_none_new(&pf_mark_b, bbase, bsize)) {
-        res = (test_result_t){ TEST_FAIL, "a column only the old pool's dispatch read was requested" };
-        goto restore;
+        ray_pool_destroy();
+        if (ray_pool_init_total(4) != RAY_OK || !(pool = ray_pool_get())) {
+            res = (test_result_t){ TEST_FAIL, "pool init" };
+            goto restore;
+        }
+        if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
+        pf_witness_request();
+        uint64_t asked = ray_vm_willneed_bytes();
+        ray_pool_dispatch_n(pool, pf_walk, base, PF_TASKS);
+        asked = ray_vm_willneed_bytes() - asked;
+        /* each task reads the first sixteenth of its rows itself */
+        bool got = pf_wait_resident(base, size);
+        if (!got && !pf_reclaimed(what, asked, size / 16 * 15, size, base, size, &res)) goto restore;
+        if (!pf_none_new(&pf_mark_b, bbase, bsize)) {
+            res = (test_result_t){ TEST_FAIL, "a column only the old pool's dispatch read was requested" };
+            goto restore;
+        }
+        if (got || !pf_retry(tries, what)) break;
+        ray_pool_destroy();
+        if (ray_pool_init_total(4) != RAY_OK || !(pool = ray_pool_get())) {
+            res = (test_result_t){ TEST_FAIL, "pool init" };
+            goto restore;
+        }
+        if (!pf_reset(&base, &size, &bbase, &bsize, &scan)) { res = (test_result_t){ TEST_FAIL, "evict" }; goto restore; }
     }
 
 restore:
     ray_pool_scan_set(prev);
+    if (res.status == TEST_PASS && pf_skip_why) res = (test_result_t){ TEST_SKIP, pf_skip_why };
 out:
     if (base) ray_vm_unmap_file(base, size);
     if (bbase) ray_vm_unmap_file(bbase, bsize);
     remove(PF_PATH);
     remove(PF_PATH_B);
+    pf_witness_close();
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init(0), RAY_OK);
     ray_heap_destroy();

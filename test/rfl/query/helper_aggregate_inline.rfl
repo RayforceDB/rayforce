@@ -61,11 +61,19 @@ cnt -- 1
 (set Hc ((fn [z] (fn [x] (let q z) (sum x))) 1))
 (at (select {v: (Hc h) from: T}) 'v) -- [16]
 
-;; ── unchanged: called once per row, as on dev ──
-;; an aggregate reached only through an if arm (the first statement names
-;; the parameter, so the call is not written in place as a do, #2092)
+;; an aggregate in an if's condition, (count x), is on the path the body
+;; always evaluates: the call is the direct call, once, its arm 0 one value
+;; (the first statement names the parameter, so the call is not written in
+;; place as a do, #2092; #2335)
 (set Hi (fn [x] x (let q 1) (if (> (count x) 100) (sum x) 0)))
-(at (select {v: (Hi h) from: T}) 'v) -- [0 0 0 0 0 0]
+(Hi (at T 'h)) -- 0
+(at (select {v: (Hi h) from: T}) 'v) -- [0]
+
+;; ── unchanged: called once per row, as on dev ──
+;; an aggregate reached only through an if arm whose condition reads each
+;; row
+(set Hr (fn [x] x (let q 1) (if (> x 100) (sum x) 0)))
+(at (select {v: (Hr h) from: T}) 'v) -- [0 0 0 0 0 0]
 ;; an aggregate of a constant or a global, not of the argument
 (set G [1 2 3])
 (set Hg (fn [x] x (let q 1) (+ x (sum G))))

@@ -1,0 +1,16 @@
+;; A sibling of a lifted helper contributes its projected height independently.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: (+ ((fn [w] (+ w w)) a) (do 0 (as 'I32 0))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [20 20 20 20] [1 1 1 1] [11 11 11 11])
+((fn [a] (value (select {a: (sum v) r: (+ ((fn [w] (+ w 1)) (+ a 1)) (as 'I64 (do 0 0))) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [9 9] [1 1] [8 8])
+((fn [a] (value (select {a: (sum v) r: (+ (do 0 (as 'U8 0)) ((fn [w] (+ w w)) a)) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [14 14] [1 1] [8 8])
+;; A discarded statement cannot contribute height. Eager arithmetic on atoms
+;; does not become a fused row projection just because all leaves are constant.
+((fn [a] (value (select {a: (sum v) r: (+ ((fn [w] (+ w w)) a) (do (as 'I32 0) 0)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [20] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (+ ((fn [w] (+ 1 1)) a) (as 'I64 (div 2 2))) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [3] [11])
+((fn [a] (value (select {a: (sum v) r: (+ ((fn [w] (+ 1 1)) a) (as 'I64 (+ (round 1.2) 1))) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [4] [11])
+;; Non-atomic row mappings under a cast still project, with or without a fusion opcode.
+((fn [a] (value (select {a: (sum v) r: (+ (as 'I64 (sin 0)) ((fn [w] (+ w 1)) (+ a 1))) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [9 9] [1 1] [8 8])
+((fn [a] (value (select {a: (sum v) r: (do (+ (as 'I64 (nil? 1)) ((fn [w] (+ w 1)) (do a)))) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [8 8] [1 1] [8 8])
+;; A nonliteral prefix keeps its effects and scope, not its height.
+((fn [a] (value (select {a: (sum v) r: (+ (as 'I64 (do (div 2 2) 0)) ((fn [w] (+ w 1)) (+ a 1))) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [9 9] [1 1] [8 8])
+((fn [a] (value (select {a: (sum v) r: (do (+ (as 'I64 (do (let q 1) 0)) ((fn [w] (+ 1 1)) (do a)))) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [2 2] [8 8])

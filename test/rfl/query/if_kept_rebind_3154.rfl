@@ -1,0 +1,43 @@
+;; where: changes the test before the select chooses columns or aligns arms.
+(set T (table [x a unused] (list [1 2 3 4] [0 1 2 9] [4 5 6 7])))
+(set calls 0)
+(set wk (fn [v] (set calls (+ calls 1)) (set fa nextf) (!= v 2)))
+(set fa (fn [v] (let m (max v)) (> m 3)))
+(set nextf (fn [v] (let m (+ (max v) (max a))) (> m 10)))
+(at (select {r: (if (fa x) [7 8 9 6] 0) from: T where: (wk x)}) 'r) -- [7 8 9 6]
+calls -- 1
+
+;; Now the replacement returns one boolean per row, so the literal must
+;; align with the original table, not with the three kept rows.
+(set fa (fn [v] (let m (max v)) (> m 3)))
+(set nextf (fn [v] (let m v) (> m 2)))
+(at (select {r: (if (fa x) [7 8 9 6] 0) from: T where: (wk x)}) 'r) -- [0 9 6]
+calls -- 2
+
+;; The new dependency does not require keeping unrelated columns.
+(set narrow (table [x a] (list (til 50000) (til 50000))))
+(set wide (table [x a b c d] (list (til 50000) (til 50000) (til 50000) (til 50000) (til 50000))))
+(set nextf (fn [v] (let m (+ (max v) (max a))) (> m 10)))
+(set fa (fn [v] (let m (max v)) (> m 3)))
+(set _n (.mem.ts (select {r: (if (fa x) [7 8 9 6] 0) from: narrow where: (wk x)})))
+(set fa (fn [v] (let m (max v)) (> m 3)))
+(set _w (.mem.ts (select {r: (if (fa x) [7 8 9 6] 0) from: wide where: (wk x)})))
+(< (- (at _w 'allocated-bytes) (at _n 'allocated-bytes)) 100000) -- true
+
+;; A scalar arm becomes a whole vector without any helper changing.
+;; The inline if and the helper both see the binding after the one mask.
+(set T4 (table [x] (list [1 2 3 4])))
+(set V 99)
+(set n 0)
+(set wk (fn [v] (set n (+ n 1)) (set V [4 5 6 7]) (!= v 2)))
+(set h (fn [v] (if (> (sum v) 0) V 0)))
+(at (select {r: (if (> (sum x) 0) V 0) from: T4 where: (wk x)}) 'r) -- [4 5 6 7]
+n -- 1
+(set V 99)
+(set n 0)
+(at (select {r: (h x) from: T4 where: (wk x)}) 'r) -- [4 5 6 7]
+n -- 1
+(set V 99)
+(set n 0)
+(at (select {r: (if false 0 (+ V 1)) from: T4 where: (wk x)}) 'r) -- [5 6 7 8]
+n -- 1

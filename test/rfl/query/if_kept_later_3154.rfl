@@ -1,0 +1,20 @@
+;; The first output replaces a reducing test before the next output runs.
+;; Its own arm stays whole; the row test reads original positions 0, 2, 3.
+(set T (table [x] (list [1 2 3 4])))
+(set fa (fn [v] (let m (max v)) (> m 30)))
+(set rowf (fn [v] (let m v) (> m 2)))
+(set calls 0)
+(set fe (fn [v] (do (set calls (+ calls 1)) (set fa rowf) (> (count v) 1))))
+(value (select {r: (if (fe x) [7 8 9] 0) q: (if (fa x) [1 2 3 4] 0) from: T where: (!= x 2)})) -- (list [7 8 9] [0 3 4])
+calls -- 1
+
+(set fa (fn [v] (let m (max v)) (> m 30)))
+(set V [11 12 13 14])
+(value (select {r: (if (fe x) [7 8 9] 0) q: (if (fa x) V [1 2 3 4]) from: T where: (!= x 3)})) -- (list [7 8 9] [1 2 14])
+calls -- 2
+
+;; A test that still reduces must not filter either arm.
+(set fa (fn [v] (let m (max v)) (> m 30)))
+(set rowf (fn [v] (let m (max v)) (> m 2)))
+(value (select {r: (if (fe x) [7 8 9 6] 0) q: (if (fa x) V 0) from: T where: (!= x 2)})) -- (list [7 8 9 6] [11 12 13 14])
+calls -- 3

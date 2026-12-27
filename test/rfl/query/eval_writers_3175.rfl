@@ -1,0 +1,50 @@
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set n 0)
+(set c 0)
+(set E (quote (do (set n (+ n 1)) (+ c 0))))
+(set F (quote (do (set c 5) 0)))
+(at (select {r: (+ (sum (eval E)) (eval F)) from: t by: w}) 'r) -- [0 5 5]
+n -- 2
+(set n 0)
+(set E (quote (do (set n (+ n 1)) 'zz)))
+(at (select {r: (+ (count (eval E)) (eval (quote (if false (set c (sum v)) 0)))) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(set n 0)
+(at (select {r: (+ (count (eval E)) (eval (quote (if (> (count v) 1) (set c (sum v)) 0)))) from: t by: w}) 'r) -- [5 1 1]
+n -- 2
+
+;; A writer replacing its own text returns 7 only for this group. Its
+;; replacement runs once, even though it too writes a global.
+(set n 0)
+(set m 0)
+(set G (quote (do (set m (+ m 1)) 9)))
+(set E (quote (do (set n (+ n 1)) (set E G) 7)))
+(at (select {r: (+ (count v) (eval E)) from: t by: w}) 'r) -- [9 10 10]
+(list n m) -- [1 1]
+
+;; Named helpers are inspected even for skipped reads. Indirect helper
+;; calls through collections track actual reads (see eval_atom_nested_agg).
+(set n 0)
+(set H (fn [] (if true 7 (sum v))))
+(set L (list H))
+(set D (dict ['a] (list H)))
+(set E (quote (do (set n (+ n 1)) (H))))
+(at (select {r: (+ 1 (count (eval E))) from: t by: w}) 'r) -- [3 2 2]
+n -- 3
+(set n 0)
+(set E (quote (do (set n (+ n 1)) ((at L 0)))))
+(at (select {r: (+ 1 (count (eval E))) from: t by: w}) 'r) -- [3 2 2]
+n -- 1
+(set n 0)
+(set E (quote (do (set n (+ n 1)) ((at D 'a)))))
+(at (select {r: (+ 1 (count (eval E))) from: t by: w}) 'r) -- [3 2 2]
+n -- 1
+
+;; Rebinding the same string object vs allocating an equal string.
+(set E (quote (do (set n (+ n 1)) 'zz)))
+(set n 0)
+(at (select {r: (+ (count (let q "ab")) (count (eval E))) from: t by: w}) 'r) -- [4 3 3]
+n -- 1
+(set n 0)
+(at (select {r: (+ (count (let q (concat "a" "b"))) (count (eval E))) from: t by: w}) 'r) -- [4 3 3]
+n -- 3

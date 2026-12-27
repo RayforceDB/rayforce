@@ -1,0 +1,18 @@
+;; where: turns the vector in the test into a scalar. The taken arm is
+;; independent of the rows and must not be filtered by the mask.
+(set T (table [x] (list [1 2 3 4])))
+(set V [1 2 3 4])
+(set n 0)
+(set wk (fn [v] (set n (+ n 1)) (set V 4) (!= v 2)))
+(value (select {r: (if (> (sum x) V) [4 5 6 7] 0) from: T where: (wk x)})) -- (list [4 5 6 7])
+n -- 1
+
+;; A nested operand sees the kept sum (8), not the original sum (10).
+(set V [1 2 3 4])
+(at (select {r: (if (> (sum x) (+ V 4)) [4 5 6 7] 0) from: T where: (wk x)}) 'r) -- [0]
+n -- 2
+
+;; In the opposite direction the arm must still align to the source rows.
+(set wk (fn [v] (set n (+ n 1)) (set V [1 2 3 4]) (!= v 2)))
+(at (select {r: (if (> (sum x) V) [4 5 6 7] 0) from: T where: (wk x)}) 'r) -- [4 6 7]
+n -- 3

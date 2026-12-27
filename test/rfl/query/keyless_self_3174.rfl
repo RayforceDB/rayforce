@@ -1,0 +1,36 @@
+;; #3174: a literal called in an aggregate can return its own closure.
+(set t (table [v] (list [1 2 3 4])))
+(set dyn ((fn [a] (value (select {a: (sum v) x: (first ((fn [] (let b a) (list (eval (as 'SYMBOL "self")))))) from: t}))) [7 8 9]))
+(count ((first (first (at (de (ser dyn)) 1))))) -- 1
+(set dyn 0)
+(set r ((fn [a] (value (select {a: (sum v) x: (first ((fn [] (let b a) (list self)))) from: t}))) [7 8 9]))
+(at r 0) -- [10]
+(ser r) -- (ser ((fn [a] (value (select {q: (sum v) x: (first ((fn [] (let b a) (list self)))) from: t}))) [7 8 9]))
+(count ((first (first (at (de (ser r)) 1))))) -- 1
+;; The call can also publish self while returning only the lexical value.
+(set saved 0)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] (set saved self) a))) from: t}))) [7 8 9]) -- (list [10] [4])
+(saved) -- [7 8 9]
+((de (ser saved))) -- [7 8 9]
+(set saved 0)
+(set r 0)
+(set t 0)
+;; Conditional bindings also need their public spelling in grouped closures.
+(set t (table [g v] (list [1 1 2 2] [1 2 3 4])))
+((fn [a] (at (select {a: (sum v) r: (count (do (if true (let a [1 2]) 0) (set saved (fn [] a)) (saved))) by: g from: t}) 'r)) [7 8 9]) -- [2 2]
+(saved) -- [1 2]
+((de (ser saved))) -- [1 2]
+((fn [a] (at (select {a: (sum v) r: (count (do (if false (let a [1 2]) 0) (set saved (fn [] a)) (saved))) by: g from: t}) 'r)) [7 8 9]) -- [3 3]
+(saved) -- [7 8 9]
+((de (ser saved))) -- [7 8 9]
+;; Dynamic self can also leave a nested call via set.
+(set t (table [v] (list [1 2 3 4])))
+(set saved 0)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (set saved (eval (as 'SYMBOL "self"))) a))))) from: t}))) [7 8 9])
+(saved) -- [7 8 9]
+((de (ser saved))) -- [7 8 9]
+((fn [zz] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (set saved (eval (as 'SYMBOL "self"))) zz))))) from: t}))) [7 8 9])
+(saved) -- [7 8 9]
+((de (ser saved))) -- [7 8 9]
+(set saved 0)
+(set t 0)

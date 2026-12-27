@@ -501,6 +501,10 @@ ray_t* call_fn1(ray_t* fn, ray_t* arg);
 bool   ray_fn_refused(ray_t* fn);
 void   ray_lambda_ready(ray_t* lambda);
 ray_t* ray_try_handle(ray_t* handler, ray_t* err_val);
+/* What a `try` handler receives for the error object `err` (borrowed): the
+ * {code msg} dict, with `remote` when it came from a server; null when it
+ * cannot be built.  The callback of `.ipc.send.cb` gets an error so. */
+ray_t* ray_error_value(ray_t* err);
 ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b);
 ray_t* gather_by_idx(ray_t* vec, int64_t* idx, int64_t n);
 ray_t* ray_sort(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
@@ -758,6 +762,7 @@ ray_t* ray_prof_fn(ray_t** args, int64_t n);
 ray_t* ray_qlog_fn(ray_t** args, int64_t n);
 ray_t* ray_qlog_stats_fn(ray_t** args, int64_t n);
 ray_t* ray_qlog_timing_fn(ray_t** args, int64_t n);
+ray_t* ray_qlog_refusals_fn(ray_t** args, int64_t n);
 ray_t* ray_qlog_enable_fn(ray_t** args, int64_t n);
 ray_t* ray_join_par_min_fn(ray_t** args, int64_t n);
 ray_t* ray_callprof_fn(ray_t** args, int64_t n);
@@ -770,13 +775,19 @@ ray_t* ray_de_fn(ray_t* val);
 ray_t* ray_hopen_fn(ray_t** args, int64_t n);
 ray_t* ray_hclose_fn(ray_t* x);
 ray_t* ray_hsend_fn(ray_t** args, int64_t n);
+ray_t* ray_hsend_cb_fn(ray_t** args, int64_t n);
 ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg);
 ray_t* ray_ipc_handle_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_handles_fn(ray_t** args, int64_t n);
+ray_t* ray_ipc_defer_fn(ray_t** args, int64_t n);
+ray_t* ray_ipc_reply_fn(ray_t* token, ray_t* val);
+ray_t* ray_ipc_reply_err_fn(ray_t* token, ray_t* msg);
+ray_t* ray_ipc_deferred_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_auto_journal_eval_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_txlimit_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_transport_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_rxtime_fn(ray_t** args, int64_t n);
+ray_t* ray_ipc_hangup_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_arrived_fn(ray_t** args, int64_t n);
 ray_t* ray_mc_sub_fn(ray_t** args, int64_t n);
 ray_t* ray_mc_unsub_fn(ray_t* topic);
@@ -888,6 +899,8 @@ void ray_str_code_round_ranks_set_for_test(int64_t ranks);
  * it would; 0 disarms.  The count left reads back: 0 once it ran. */
 void ray_table_add_col_fail_for_test(int nth);
 int  ray_table_add_col_fail_left_for_test(void);
+/* Searches of a table's schema by name (table/table.c), each process. */
+uint64_t ray_table_name_lookups_for_test(void);
 /* The two-pass grouping under a having cut (ops/query.c dk2_run): out[0]
  * its runs; of the last run, out[1] the groups emitted, out[2] the
  * candidate hashes, out[3] the groups made for colliding keys, out[4]

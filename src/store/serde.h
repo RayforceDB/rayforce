@@ -107,9 +107,6 @@ bool    ray_serde_sym_scratch(uint64_t n, uint64_t limit, uint64_t* cap, uint64_
  * upgrade. */
 ray_t*  ray_de_raw_version(uint8_t* buf, int64_t* len, uint8_t version);
 
-/* Top-level: serialize to U8 vector with IPC header */
-ray_t*  ray_ser(ray_t* obj);
-
 /* Top-level: deserialize from U8 vector (validates IPC header) */
 ray_t*  ray_de(ray_t* bytes);
 

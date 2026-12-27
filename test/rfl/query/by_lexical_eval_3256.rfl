@@ -1,0 +1,30 @@
+;; A lexical take forwards to the builtin in the helper's own scope.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set local (fn [x y] (set n (+ n 1)) (take x y)))
+(set c (parse "(take v 1)"))
+(set outer (parse "(eval c)"))
+(set n 0)
+((fn [take] (at (select {r: (count (eval c)) from: t by: w}) 'r)) local) -- [1 1 1]
+n -- 3
+((fn [take] (at (select {r: (+ 0 (count (eval c))) from: t by: w}) 'r)) local) -- [1 1 1]
+n -- 6
+((fn [take] (at (select {r: (count (eval (parse "(take v 1)"))) from: t by: w}) 'r)) local) -- [1 1 1]
+n -- 9
+((fn [take] (at (select {r: (+ 0 (count (eval (parse "(take v 1)")))) from: t by: w}) 'r)) local) -- [1 1 1]
+n -- 12
+((fn [take] (at (select {r: (count (eval (quote (take v 1)))) from: t by: w}) 'r)) local) -- [1 1 1]
+n -- 15
+((fn [take] (at (select {r: (+ 0 (count (eval (quote (take v 1))))) from: t by: w}) 'r)) local) -- [1 1 1]
+n -- 18
+((fn [take] (at (select {r: (count (eval outer)) from: t by: w}) 'r)) local) -- [1 1 1]
+n -- 21
+((fn [take] (at (select {r: (+ 0 (count (eval outer))) from: t by: w}) 'r)) local) -- [1 1 1]
+n -- 24
+(set helper (fn [x] (set n (+ n 1)) (take x 1)))
+(set code (parse "(helper v)"))
+(at (select {r: (count (eval code)) from: t by: w}) 'r) -- [1 1 1]
+n -- 27
+(at (select {r: (+ 0 (count (eval code))) from: t by: w}) 'r) -- [1 1 1]
+n -- 30
+(at (select {r: (count (eval code)) from: t by: w where: (> v 9)}) 'r) -- (as 'I64 [])
+n -- 30

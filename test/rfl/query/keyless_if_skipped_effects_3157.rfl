@@ -1,0 +1,571 @@
+;; In a keyless select an if whose condition is one value of the rows runs
+;; only the arm it takes, as the direct call and the update do (#3157).
+;; A helper whose if holds a raise beside an arm of the rows or a literal
+;; vector was called per row, where each cell's own aggregate took the
+;; raise; written in the query, an aggregate with an effect in the arm not
+;; taken was reduced before the condition was read.  Forms run in the order
+;; they are written, and the output keeps the type both arms give.
+(set t (table [x k] (list [1 2 3 4] [1 1 2 2])))
+(set t0 (table [x k] (list (take [1] 0) (take [1] 0))))
+(set n 0)
+(set r1 (fn [x] (if (> (max x) 3) x (do (set n (+ n 1)) (raise "mid")))))
+(set r2 (fn [x] (if (< (max x) 3) x (do (set n (+ n 1)) (raise "mid")))))
+
+;; the helper: called once over the column, the arm not taken not run
+(r1 [1 2 3 4]) -- [1 2 3 4]
+(at (select {r: (r1 x) from: t}) 'r) -- [1 2 3 4]
+(at (update {r: (r1 x) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: ((fn [x] (if (> (max x) 3) x (do (set n (+ n 1)) (raise "mid")))) x) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (r1 (+ x 0)) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (+ 1 (r1 x)) from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (r1 x) from: t where: (> x 1)}) 'r) -- [2 3 4]
+(at (select {r: (r1 x) from: t take: 2}) 'r) -- [1 2]
+n -- 0
+;; the call itself runs once, not once per row
+(set c 0)
+(set rc (fn [x] (set c (+ c 1)) (if (> (max x) 3) x (do (set n (+ n 1)) (raise "mid")))))
+(at (select {r: (rc x) from: t}) 'r) -- [1 2 3 4]
+(list c n) -- (list 1 0)
+;; beside other outputs, in either order
+(value (select {k: k r: (r1 x) from: t})) -- (list [1 1 2 2] [1 2 3 4])
+(value (select {r: (r1 x) k: k from: t})) -- (list [1 2 3 4] [1 1 2 2])
+(value (select {s: (sum x) r: (r1 x) from: t})) -- (list [10 10 10 10] [1 2 3 4])
+(value (select {r: (r1 x) s: (sum x) q: 5 from: t})) -- (list [1 2 3 4] [10 10 10 10] [5 5 5 5])
+n -- 0
+;; reversed: the arm taken runs once and its error is the select's
+(try (r2 [1 2 3 4]) (fn [e] e)) -- "mid"
+n -- 1
+(set n 0)
+(try (select {r: (r2 x) from: t}) (fn [e] e)) -- "mid"
+n -- 1
+(set n 0)
+(try (update {r: (r2 x) from: t}) (fn [e] e)) -- "mid"
+n -- 1
+(set n 0)
+(try (select {k: k r: (r2 x) from: t}) (fn [e] e)) -- "mid"
+n -- 1
+(set n 0)
+;; the kept rows decide
+(try (select {r: (r1 x) from: t where: (< x 3)}) (fn [e] e)) -- "mid"
+n -- 1
+(set n 0)
+(at (select {r: (r2 x) from: t where: (< x 3)}) 'r) -- [1 2]
+n -- 0
+
+;; a bare raise, beside the rows, a call over them, and a literal vector
+(set b (fn [x] (if (> (max x) 3) x (raise "mid"))))
+(set bs (fn [x] (if (> (max x) 3) (+ x 1) (raise "mid"))))
+(set b7 (fn [x] (if (> (max x) 3) [7 8] (raise "mid"))))
+(set b7r (fn [x] (if (< (max x) 3) [7 8] (raise "mid"))))
+(at (select {r: (b x) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (bs x) from: t}) 'r) -- [2 3 4 5]
+(b7 [1 2 3 4]) -- [7 8]
+(at (select {r: (b7 x) from: t}) 'r) -- [7 8]
+(at (select {r: (if (> (max x) 3) [7 8] (raise "mid")) from: t}) 'r) -- [7 8]
+(update {r: (b7 x) from: t}) !- length
+(at (update {r: (b7 x) from: (table [x] (list [1 4]))}) 'r) -- [7 8]
+(select {k: k r: (b7 x) from: t}) !- length
+(try (select {r: (b7r x) from: t}) (fn [e] e)) -- "mid"
+;; one value beside an arm of the rows is on every row, as written in the query
+(set bv (fn [x] (if (> (max x) 3) 7 (< (max x) 0) x (raise "mid"))))
+(at (select {r: (bv x) from: t}) 'r) -- [7 7 7 7]
+(at (select {r: (if (> (max x) 3) 7 (< (max x) 0) x (raise "mid")) from: t}) 'r) -- [7 7 7 7]
+;; a later condition per row is read over the column, as the direct call
+;; reads it: an arm a row takes runs
+(set bl (fn [x] (if (< (max x) 3) x (> x 2) 7 (raise "mid"))))
+(try (bl [1 2 3 4]) (fn [e] e)) -- "mid"
+(try (select {r: (bl x) from: t}) (fn [e] e)) -- "mid"
+(at (select {r: (if (> x 0) (+ x 1) (raise "mid")) from: t}) 'r) -- [2 3 4 5]
+;; by: each group's call is on its rows
+(try (select {r: (b x) from: t by: k}) (fn [e] e)) -- "mid"
+(at (select {r: (b x) from: t where: (> x 2) by: k}) 'r) -- (list [3 4])
+;; a raise the helper binds is what it is given
+(set br (fn [x raise] (if (> (max x) 3) x (raise "mid"))))
+(at (select {r: (br x count) from: t}) 'r) -- [1 2 3 4]
+
+;; written in the query: the aggregate in the arm not taken does not run
+(at (select {r: (if (> (max x) 3) x (count (do (set n (+ n 1)) (til 4)))) from: t}) 'r) -- [1 2 3 4]
+(at (update {r: (if (> (max x) 3) x (count (do (set n (+ n 1)) (til 4)))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (< (max x) 3) (count (do (set n (+ n 1)) (til 4))) x) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max x) 3) x (avg (do (set n (+ n 1)) x))) from: t where: (> x 1)}) 'r) -- [2 3 4]
+(at (select {r: (if (> (max x) 3) x (+ x (count (do (set n (+ n 1)) (til 4))))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max x) 3) x (count (do (set n (+ n 1)) (raise "mid")))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max x) 3) (reverse x) (count (do (set n (+ n 1)) (til 4)))) from: t}) 'r) -- [4 3 2 1]
+(value (select {k: k r: (if (> (max x) 3) x (count (do (set n (+ n 1)) (til 4)))) s: (sum x) from: t})) -- (list [1 1 2 2] [1 2 3 4] [10 10 10 10])
+;; inside a call, along a chain, in an arm of another if
+(at (select {r: (+ x (if (> (max x) 3) 0 (count (do (set n (+ n 1)) (til 4))))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max x) 9) (count (do (set n (+ n 1)) (til 4))) (> (max x) 3) x 0) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> x 2) (if (> (max x) 3) x (count (do (set n (+ n 1)) (til 4)))) 0) from: t}) 'r) -- [0 0 3 4]
+;; a condition of no aggregate, the same for every row
+(set g 5)
+(at (select {r: (if (> g 3) x (count (do (set n (+ n 1)) (til 4)))) from: t}) 'r) -- [1 2 3 4]
+;; a let in the condition binds for the arms
+(at (select {r: (if (let w 3) (+ x w) (count (do (set n (+ n 1)) (til 4)))) from: t}) 'r) -- [4 5 6 7]
+;; over no rows
+(at (select {r: (if (> (count x) 3) (count (do (set n (+ n 1)) (til 4))) 7) from: t0}) 'r) -- [7]
+(at (select {r: (if (< (count x) 3) x (count (do (set n (+ n 1)) (til 4)))) from: t0}) 'r) -- (take [1] 0)
+(at (select {r: (if (< (count x) 3) x (count (do (set n (+ n 1)) (til 4)))) from: t where: (> x 9)}) 'r) -- (take [1] 0)
+n -- 0
+;; a global or a literal decides over no rows too, the shape kept
+(set yes true)
+(at (select {r: (if yes x (count (do (set n (+ n 1)) x))) from: t0}) 'r) -- (take [1] 0)
+(at (select {r: (if (> g 3) x (count (do (set n (+ n 1)) x))) from: t0}) 'r) -- (take [1] 0)
+(at (select {r: (if yes x (count (do (set n (+ n 1)) x))) from: t where: (> x 9)}) 'r) -- (take [1] 0)
+(at (select {r: (if (> g 3) x (count (do (set n (+ n 1)) x))) from: t where: (> x 9)}) 'r) -- (take [1] 0)
+n -- 0
+;; taken, its effect still runs once, as on dev
+(count (select {r: (if (> g 9) x (count (do (set n (+ n 1)) x))) from: t0})) -- 1
+n -- 1
+(set n 0)
+;; reversed: the arm taken runs once, its value on every row
+(at (select {r: (if (< (max x) 3) x (count (do (set n (+ n 1)) (til 4)))) from: t}) 'r) -- [4 4 4 4]
+n -- 1
+(set n 0)
+(at (update {r: (if (< (max x) 3) x (count (do (set n (+ n 1)) (til 4)))) from: t}) 'r) -- [4 4 4 4]
+n -- 1
+(set n 0)
+(try (select {r: (if (< (max x) 3) x (count (do (set n (+ n 1)) (raise "mid")))) from: t}) (fn [e] e)) -- "mid"
+n -- 1
+;; an effect in the condition runs once
+(set n 0)
+(at (select {r: (if (> (max (do (set n (+ n 1)) x)) 3) x (count (do (set n (+ n 9)) (til 4)))) from: t}) 'r) -- [1 2 3 4]
+n -- 1
+;; a condition per row still reduces its aggregates once
+(set n 0)
+(at (select {r: (if (> x 2) x (count (do (set n (+ n 1)) (til 4)))) from: t}) 'r) -- [4 4 3 4]
+n -- 1
+
+;; a max the query binds is the one called
+(set n 0)
+(set fm (fn [max] (select {r: (if (> (max x) 3) x (count (do (set n (+ n 1)) (til 4)))) from: t})))
+(at (fm (fn [v] 0)) 'r) -- [4 4 4 4]
+n -- 1
+;; a do in the arm taken: its statements run before what follows them, once
+(set n 0)
+(try (select {r: (if (> (max x) 3) (do (set n 1) (if (> n 0) (count (raise "right")) x)) 0) from: t}) (fn [e] e)) -- "right"
+n -- 1
+(set n 0)
+(at (select {r: (if (> (max x) 3) (do (set n 1) (if (> n 0) x (count (raise "wrong")))) 0) from: t}) 'r) -- [1 2 3 4]
+n -- 1
+(set n 0)
+(at (select {r: (if (> (max x) 3) (do (set n 1) (if (> n 0) (count (do (set n 2) x)) x)) 0) from: t}) 'r) -- [4 4 4 4]
+n -- 2
+(set n 0)
+(at (select {r: (if (> (max x) 3) (do (set n 1) (if (< n 1) (count (do (set n 2) x)) x)) 0) from: t}) 'r) -- [1 2 3 4]
+n -- 1
+(set n 0)
+(at (select {r: (if (> (max x) 3) (do (set n (+ n 1)) (if (> n 0) (count (do (set n (+ n 5)) x)) x)) 0) from: t where: (> x 1)}) 'r) -- [3 3 3]
+n -- 6
+(set n 0)
+(at (select {r: (if (< (max x) 3) (do (set n 1) (if (> n 0) (count (raise "wrong")) x)) 0) from: t}) 'r) -- [0 0 0 0]
+n -- 0
+;; an aggregate after the statement that sets what it reads
+(at (select {r: (if (> (max x) 3) (do (set n 1) (+ x (max (+ x n)))) (count (do (set n 9) x))) from: t}) 'r) -- [6 7 8 9]
+n -- 1
+
+;; a let before the condition or the aggregate that reads it
+(set n 0)
+(at (select {r: (if (> (max x) 3) (do (let v 1) (if (> v 0) x (count (do (set n (+ n 1)) x)))) 0) from: t}) 'r) -- [1 2 3 4]
+n -- 0
+(at (select {r: (if (> (max x) 3) (do (let v 1) (if (< v 0) x (count (do (set n (+ n 1)) x)))) 0) from: t}) 'r) -- [4 4 4 4]
+n -- 1
+(set n 0)
+(at (select {r: (if (> (max x) 3) (do (let v (max x)) (if (> v 3) x (count (do (set n (+ n 1)) (raise "wrong"))))) 0) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (do (let v 1) (if (> v 0) x (count (do (set n (+ n 1)) x)))) from: t}) 'r) -- [1 2 3 4]
+n -- 0
+(at (select {r: (if (> (max x) 3) (do (let v 2) (max (do (set n (+ n 1)) (* x v)))) x) from: t}) 'r) -- [8 8 8 8]
+n -- 1
+
+;; a condition through a helper: f is true of the rows, g is not
+(set n 0)
+(set f (fn [x] (> (max x) 3)))
+(set g (fn [x] (< (max x) 3)))
+(set fl (fn [x] (let z 3) (> (max x) z)))
+(at (select {r: (if (f x) x (count (do (set n (+ n 1)) x))) from: t}) 'r) -- [1 2 3 4]
+(at (update {r: (if (f x) x (count (do (set n (+ n 1)) x))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (f x) x (count (do (set n (+ n 1)) x))) from: t where: (> x 1)}) 'r) -- [2 3 4]
+(at (select {r: (if (f x) x (count (do (set n (+ n 1)) (raise "mid")))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (f x) x (count (do (set n (+ n 1)) (raise "mid")))) from: t where: (> x 1)}) 'r) -- [2 3 4]
+(at (select {r: (if (f x) x (count (raise "mid"))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (g x) (count (do (set n (+ n 1)) x)) x) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (fl x) x (count (do (set n (+ n 1)) x))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if ((fn [v] (> (max v) 3)) x) x (count (do (set n (+ n 1)) x))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (not (f x)) (count (do (set n (+ n 1)) x)) x) from: t}) 'r) -- [1 2 3 4]
+(value (select {k: k r: (if (f x) x (count (do (set n (+ n 1)) x))) from: t})) -- (list [1 1 2 2] [1 2 3 4])
+n -- 0
+;; reversed: once
+(at (select {r: (if (g x) x (count (do (set n (+ n 1)) x))) from: t}) 'r) -- [4 4 4 4]
+n -- 1
+(set n 0)
+(at (select {r: (if (f x) (count (do (set n (+ n 1)) x)) x) from: t where: (> x 1)}) 'r) -- [3 3 3]
+n -- 1
+(set n 0)
+(try (select {r: (if (g x) x (count (do (set n (+ n 1)) (raise "mid")))) from: t}) (fn [e] e)) -- "mid"
+n -- 1
+(set n 0)
+(try (select {r: (if (g x) x (count (do (set n (+ n 1)) (raise "mid")))) from: t where: (> x 1)}) (fn [e] e)) -- "mid"
+n -- 1
+;; a helper with an effect of its own runs once
+(set n 0)
+(set fe (fn [x] (set n (+ n 1)) (> (max x) 3)))
+(at (select {r: (if (fe x) x (count (do (set n (+ n 9)) x))) from: t}) 'r) -- [1 2 3 4]
+n -- 1
+(set n 0)
+(at (select {r: (if (fe x) (count (do (set n (+ n 9)) x)) x) from: t}) 'r) -- [4 4 4 4]
+n -- 10
+
+;; the arm taken calls a helper: once the effects are out its body is
+;; written in place and reduced in turn, the second pass.  Neither runs the
+;; arm not taken, and the first alone runs the arm taken
+(set n 0)
+(set mx (fn [v] (max v)))
+(at (select {r: (if (> (max x) 3) (+ (mx x) x) (count (do (set n (+ n 5)) x))) from: t}) 'r) -- [5 6 7 8]
+(at (select {r: (if (f x) (+ (mx x) x) (count (do (set n (+ n 5)) x))) from: t}) 'r) -- [5 6 7 8]
+(at (select {r: (if (f x) (+ (mx x) x) (count (do (set n (+ n 5)) (raise "mid")))) from: t}) 'r) -- [5 6 7 8]
+(at (select {r: (if (f x) (+ (mx x) x) (count (do (set n (+ n 5)) x))) from: t where: (> x 1)}) 'r) -- [6 7 8]
+(at (select {r: (if (g x) (count (do (set n (+ n 5)) x)) (+ (mx x) x)) from: t}) 'r) -- [5 6 7 8]
+(at (select {r: (+ 1 (if (f x) (+ (mx x) x) (avg (do (set n (+ n 5)) x)))) from: t}) 'r) -- [6.0 7.0 8.0 9.0]
+n -- 0
+(at (select {r: (if (g x) x (+ (mx x) (count (do (set n (+ n 5)) x)))) from: t}) 'r) -- [8 8 8 8]
+n -- 5
+(set n 0)
+(at (select {r: (if (f x) (+ (mx x) (+ x (count (do (set n (+ n 5)) x)))) x) from: t where: (> x 1)}) 'r) -- [9 10 11]
+n -- 5
+(set n 0)
+(at (select {r: (if (g x) (+ (mx x) x) (count (do (set n (+ n 5)) x))) from: t}) 'r) -- [4 4 4 4]
+n -- 5
+(set n 0)
+(try (select {r: (if (g x) x (+ (mx x) (count (do (set n (+ n 5)) (raise "mid"))))) from: t}) (fn [e] e)) -- "mid"
+n -- 5
+;; and beside the if
+(set n 0)
+(at (select {r: (+ (mx x) (if (f x) x (count (do (set n (+ n 5)) x)))) from: t}) 'r) -- [5 6 7 8]
+n -- 0
+(at (select {r: (+ (mx x) (if (g x) x (count (do (set n (+ n 5)) x)))) from: t}) 'r) -- [8 8 8 8]
+n -- 5
+
+;; under a call the arms' types meet, as with the same aggregate and no
+;; effect, and the one not taken gives its type without running
+(set n 0)
+(at (select {r: (+ 1 (if (> (max x) 3) x (avg x))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(set ty (fn [q] (type (at q 'r))))
+(at (select {r: (+ 1 (if (> (max x) 3) x (avg (do (set n (+ n 1)) x)))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(ty (select {r: (+ 1 (if (> (max x) 3) x (avg (do (set n (+ n 1)) x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (f x) x (avg (do (set n (+ n 1)) x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (avg (do (set n (+ n 1)) (raise "mid"))))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n (+ n 1)) (* x 0.5))))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (map (fn [q] (set n (+ n 1)) (+ q 0.5)) x)))) from: t})) -- 'F64
+(set half (fn [q] (set n (+ n 1)) (* q 0.5)))
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (map half x)))) from: t})) -- 'F64
+;; a helper called by another, or by a lambda, as the head of a call
+(set outer (fn [q] (half q)))
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (map outer x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (map (fn [q] (half q)) x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (outer x)))) from: t})) -- 'F64
+;; deeper: each helper's body in place, its own names its own
+(set o3 (fn [q] (outer q)))
+(set outer1 (fn [q] (+ 1 (half q))))
+(set outer3 (fn [q] (if (> (count q) 0) (do (let z (+ q 1)) (+ 1 (half z))) q)))
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (o3 x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (map o3 x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (outer3 x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (+ 1 (outer1 x)))))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (+ ((fn [half] (+ half 1)) 1) (half x))))) from: t})) -- 'F64
+(at (select {r: (div (if (> (max x) 3) x (max (o3 x))) 2) from: t}) 'r) -- [0.0 1.0 1.0 2.0]
+n -- 0
+;; not one a let, a set or a parameter rebinds first
+(set twice (fn [q] (set n (+ n 1)) (* q 2)))
+(type (max (do (let half twice) (half [1 2 3 4])))) -- 'i64
+n -- 1
+(set n 0)
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (let half twice) (half x))))) from: t})) -- 'I64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (map (fn [half] (half 2)) (list twice))))) from: t})) -- 'I64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set half twice) (half x))))) from: t})) -- 'I64
+;; a let ends with its do: the half after it is the global, not run
+(at (select {r: (if (> (max x) 3) x (max (+ (do (let half twice) (half 1)) (half x)))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max x) 3) x (max (+ (half x) (do (let half twice) (half 1))))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max x) 3) x (max (+ (do (let half twice) (half 1)) (half x)))) from: t where: (> x 1)}) 'r) -- [2 3 4]
+(at (select {r: (if (> (max x) 3) x (max (+ (do (let half twice) (half 1)) (map half x)))) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (f x) x (max (+ (do (let half twice) (half 1)) (half x)))) from: t}) 'r) -- [1 2 3 4]
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (let half twice) (outer x))))) from: t})) -- 'F64
+n -- 0
+;; what the twin cannot read safely is not read: a helper held by a list,
+;; one a dropped statement may rebind, a loop, a helper calling itself
+(set fl (list twice))
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (map (fn [h] (h 2)) fl)))) from: t})) -- 'I64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (if (> (half 1) 0) (let half twice) 0) (half x))))) from: t})) -- 'I64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (while (< n 5) (set n (+ n 1))) x)))) from: t})) -- 'I64
+(set rec (fn [q] (if (> (count q) 0) (rec q) (half q))))
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (rec x)))) from: t})) -- 'I64
+;; a let the twin keeps binds no name after it
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (+ (let zz 1.5) x)))) from: t})) -- 'F64
+(try zz (fn [e] 0)) -- 0
+n -- 0
+;; an eval in the arm not taken is not read for its type
+(set tv (table [v] (list [1 2 3 4])))
+(set fc (fn [x] (> (count x) 1)))
+(set E (quote (do (set n (+ n 1)) 'zz)))
+(at (select {r: (if (fc v) (+ 1 (count (eval E))) 0) from: tv where: (> v 3)}) 'r) -- [0]
+(at (select {r: (if (> (count v) 1) (+ 1 (count (eval E))) 0) from: tv where: (> v 3)}) 'r) -- [0]
+n -- 0
+(set E (quote (raise "never")))
+(at (select {r: (if (fc v) (+ 1 (count (eval E))) 0) from: tv where: (> v 3)}) 'r) -- [0]
+;; a chain of helpers is read to its end, its arm not run.  Taken, the
+;; chain runs as written
+(set c0 half)
+(set c1 (fn [q] (c0 q)))
+(set c2 (fn [q] (c1 q)))
+(set c3 (fn [q] (c2 q)))
+(set c4 (fn [q] (c3 q)))
+(set c5 (fn [q] (c4 q)))
+(set c6 (fn [q] (c5 q)))
+(set c7 (fn [q] (c6 q)))
+(set c8 (fn [q] (c7 q)))
+(at (select {r: (+ 1 (if (> (max x) 3) x (max (c7 x)))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(set c9 (fn [q] (c8 q)))
+(at (select {r: (+ 1 (if (> (max x) 3) x (max (c8 x)))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (select {r: (+ 1 (if (> (max x) 3) x (max (c9 x)))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (select {r: (div (if (> (max x) 3) x (max (c9 x))) 2) from: t}) 'r) -- [0.0 1.0 1.0 2.0]
+n -- 0
+;; one that calls the next twice is not written in past its bounds: I64
+(set d1 (fn [q] (+ (half q) (half q))))
+(set d2 (fn [q] (+ (d1 q) (d1 q))))
+(set d3 (fn [q] (+ (d2 q) (d2 q))))
+(set d4 (fn [q] (+ (d3 q) (d3 q))))
+(set d5 (fn [q] (+ (d4 q) (d4 q))))
+(set d6 (fn [q] (+ (d5 q) (d5 q))))
+(set d7 (fn [q] (+ (d6 q) (d6 q))))
+(set d8 (fn [q] (+ (d7 q) (d7 q))))
+(set d9 (fn [q] (+ (d8 q) (d8 q))))
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (d4 x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (d9 x)))) from: t})) -- 'I64
+n -- 0
+(at (select {r: (+ 1 (if (< (max x) 3) x (max (c8 x)))) from: t}) 'r) -- [3.0 3.0 3.0 3.0]
+n -- 1
+(set n 0)
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (map half x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n (+ n 1)) x)))) from: t})) -- 'I64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (count (do (set n (+ n 1)) x)))) from: t})) -- 'I64
+n -- 0
+(at (select {r: (+ 1 (if (< (max x) 3) x (avg (do (set n (+ n 1)) x)))) from: t}) 'r) -- [3.5 3.5 3.5 3.5]
+n -- 1
+(set n 0)
+(at (select {r: (+ 1 (if (< (max x) 3) x (max (map outer x)))) from: t}) 'r) -- [3.0 3.0 3.0 3.0]
+n -- 4
+;; a condition in the arm not taken that reads a parameter or a let reads
+;; what that holds, never the global it shadows: the type is the direct
+;; call's whatever the global q is, and the helper does not run
+(set n 0)
+(set gq (fn [q] (if (> (max q) 3) (do (set n (+ n 1)) (* q 0.5)) q)))
+(set hq (fn [q] (gq (- q 3))))
+(set kq (fn [q] (do (let q (- q 3)) (if (> (max q) 0) (do (set n (+ n 1)) (* q 0.5)) q))))
+(set mq (fn [p q] (if (> (max p) 3) (do (set n (+ n 1)) (* q 0.5)) q)))
+(set q [1 2])
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (gq x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (gq x)))) from: t where: (> x 1)})) -- 'F64
+n -- 0
+(set q [1 4])
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (gq x)))) from: t})) -- 'F64
+(at (select {r: (+ 1 (if (> (max x) 3) x (max (gq x)))) from: t where: (> x 1)}) 'r) -- [3.0 4.0 5.0]
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (hq x)))) from: t})) -- 'I64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (kq x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (mq (- x 3) x)))) from: t})) -- 'I64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (mq x (- x 3))))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (gq (do (let q 0) (- x 3)))))) from: t})) -- 'I64
+n -- 0
+(set w 5)
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (let w 0) (if (> w 0) x (* x 0.5)))))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (let w 5) (do (let w 0) 1) (if (> w 0) (* x 0.5) x))))) from: t})) -- 'F64
+(set w 0)
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (let w 5) (if (> w 0) (* x 0.5) x))))) from: t})) -- 'F64
+n -- 0
+(type (+ 1 (max (gq [1 2 3 4])))) -- 'f64
+n -- 1
+(set n 0)
+;; a parameter shadows a source column of its name, as in the direct call
+(set tq (table [x q] (list [1 2 3 4] [0 0 0 0])))
+(at (select {r: (+ 1 (if (> (max x) 3) x (max (gq x)))) from: tq}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (select {r: (+ 1 (if (> (max x) 3) x (max (gq x)))) from: tq where: (> x 1)}) 'r) -- [3.0 4.0 5.0]
+n -- 0
+(at (select {r: (+ 1 (gq x)) from: tq}) 'r) -- [1.5 2.0 2.5 3.0]
+n -- 1
+(set n 0)
+;; a let in a nested do ends there: the outer one decides, either order
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (let w 0) (do (let w 5) 1) (if (> w 0) x (* x 0.5)))))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (let w 5) (do (let w 0) 1) (if (> w 0) x (* x 0.5)))))) from: t})) -- 'I64
+;; one in an if's arm binds on: not known, the arm read is the first
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (let w 0) (if true (let w 5) 1) (if (> w 0) x (* x 0.5)))))) from: t})) -- 'I64
+n -- 0
+;; a condition's own values are whole: (count (til 4)) is 4
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (if (> (count (til 4)) 3) (* x 0.5) x))))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (if (> (count (til 4)) 5) (* x 0.5) x))))) from: t})) -- 'I64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (if (> (count [1 2 3 4]) 3) (* x 0.5) x))))) from: t})) -- 'F64
+n -- 0
+;; a builtin in head position wins over a column of its name: never run
+(set tw (table [x write] (list [1 2 3 4] [0 0 0 0])))
+(try (read "rf_test_3157_w.txt") (fn [e] 'none)) -- 'none
+(at (select {r: (if (> (max x) 3) x (count (write "rf_test_3157_w.txt" "x"))) from: tw}) 'r) -- [1 2 3 4]
+(at (select {r: (+ 1 (if (> (max x) 3) x (max (write "rf_test_3157_w.txt" "x")))) from: tw}) 'r) -- [2 3 4 5]
+(try (read "rf_test_3157_w.txt") (fn [e] 'none)) -- 'none
+;; a value read through each reference of a chain is put in to a bound:
+;; each gN doubles its argument into the next, n stays 0, and the
+;; allocation grows by level, not doubling with each
+(set k0 gq)
+(set k1 (fn [q] (k0 (+ q q))))
+(set k2 (fn [q] (k1 (+ q q))))
+(set k3 (fn [q] (k2 (+ q q))))
+(set k4 (fn [q] (k3 (+ q q))))
+(set k5 (fn [q] (k4 (+ q q))))
+(set k6 (fn [q] (k5 (+ q q))))
+(set k7 (fn [q] (k6 (+ q q))))
+(set k8 (fn [q] (k7 (+ q q))))
+(set k9 (fn [q] (k8 (+ q q))))
+(set k10 (fn [q] (k9 (+ q q))))
+(set k11 (fn [q] (k10 (+ q q))))
+(set k12 (fn [q] (k11 (+ q q))))
+(set k13 (fn [q] (k12 (+ q q))))
+(set k14 (fn [q] (k13 (+ q q))))
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (k2 x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (k10 x)))) from: t})) -- 'F64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (k14 x)))) from: t})) -- 'F64
+(< (at (.mem.ts (select {r: (+ 1 (if (> (max x) 3) x (max (k10 x)))) from: t})) 'allocated-bytes) 4000000) -- true
+(< (at (.mem.ts (select {r: (+ 1 (if (> (max x) 3) x (max (k14 x)))) from: t})) 'allocated-bytes) 4000000) -- true
+n -- 0
+(set n 0)
+
+;; the arm taken runs once beside one not taken whose condition is per row
+(set n 0)
+(at (select {r: (if (> (max x) 3) (do (set n (+ n 1)) x) (if (> x 2) x (count (do (set n (+ n 9)) x)))) from: t}) 'r) -- [1 2 3 4]
+n -- 1
+
+;; the arm taken is read whole beside a nested if not taken whose
+;; condition is an aggregate and whose arm has an effect: that condition is
+;; not left to name the column and send the output per row
+(set n 0)
+(set u (fn [q] (set n (+ n 1)) q))
+(set rng (fn [v] (- (max v) (min v))))
+(set h3 (fn [q] (if (> (max q) 3) (+ q 1) (raise "low"))))
+(at (select {r: (if (> (max x) 3) (mx x) (if (> (max x) 2) (u x) x)) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (if (> (max x) 3) (rng x) (if (> (count x) 1) (u x) x)) from: t}) 'r) -- [3 3 3 3]
+(at (select {r: (if (> (max x) 3) (+ x (mx x)) (if (> (count x) 1) (u x) x)) from: t}) 'r) -- [5 6 7 8]
+(at (select {r: (if (> (max x) 3) (h3 x) (if (> (count x) 1) (u x) x)) from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (if (> (max x) 3) (mx x) (if (> (max x) 2) (u x) x)) from: t where: (> x 1)}) 'r) -- [4 4 4]
+(at (select {r: (if (> (max x) 3) (h3 x) (if (> (count x) 1) (u x) x)) from: t where: (> x 1)}) 'r) -- [3 4 5]
+(value (select {k: k r: (if (> (max x) 3) (rng x) (if (> (count x) 1) (u x) x)) from: t})) -- (list [1 1 2 2] [3 3 3 3])
+(at (update {r: (if (> (max x) 3) (mx x) (if (> (max x) 2) (u x) x)) from: t}) 'r) -- [4 4 4 4]
+n -- 0
+;; nor one in the value of a let or the body of a lambda in the arm not taken
+(set hf (fn [q] (> (max q) 3)))
+(at (select {r: (if (hf x) (+ x (mx x)) (do (let w (if (> (max x) 1) (u x) x)) (+ w (max (u x))))) from: t}) 'r) -- [5 6 7 8]
+(at (select {r: (if (< (max x) 3) ((fn [q] (if (> q 1) (u q) q)) x) (hf x) (mx x) (count (u x))) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (if (> (max x) 3) (rng x) (do (let w (if (> (max x) 1) (u x) x)) (+ w 1))) from: t}) 'r) -- [3 3 3 3]
+(at (select {r: (if (> (max x) 3) (h3 x) (do (let w (if (> (max x) 1) (u x) x)) (+ w 1))) from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (if (hf x) (+ x (mx x)) (do (let w (if (> (max x) 1) (u x) x)) (+ w (max (u x))))) from: t where: (> x 1)}) 'r) -- [6 7 8]
+(at (select {r: (if (< (max x) 3) ((fn [q] (if (> q 1) (u q) q)) x) (hf x) (mx x) (count (u x))) from: t where: (> x 1)}) 'r) -- [4 4 4]
+(at (select {r: (if (> (max x) 3) (rng x) (do (let w (if (> (max x) 1) (u x) x)) (+ w 1))) from: t where: (> x 1)}) 'r) -- [2 2 2]
+(at (select {r: (if (> (max x) 3) (h3 x) (do (let w (if (> (max x) 1) (u x) x)) (+ w 1))) from: t where: (> x 1)}) 'r) -- [3 4 5]
+n -- 0
+;; a lambda in the arm not taken whose parameter shadows the column
+(at (select {r: (if (> (max x) 3) (rng x) ((fn [x] (if (> (max x) 1) (u x) x)) x)) from: t}) 'r) -- [3 3 3 3]
+(at (select {r: (if (> (max x) 3) (rng x) (do (let x (if (> (max x) 1) (u x) x)) (+ x 1))) from: t}) 'r) -- [3 3 3 3]
+n -- 0
+;; the arm taken, its effect once, beside a let in the arm not taken
+(at (select {r: (if (> (max x) 3) (do (set n (+ n 1)) (rng x)) (do (let w (if (> (max x) 1) x 0)) w)) from: t}) 'r) -- [3 3 3 3]
+n -- 1
+(set n 0)
+(at (select {r: (if (> (max x) 3) (do (set n (+ n 1)) (rng x)) (do (let w (if (> (max x) 1) x 0)) w)) from: t where: (> x 1)}) 'r) -- [2 2 2]
+n -- 1
+(set n 0)
+;; the update reads the same
+(at (update {r: (if (hf x) (+ x (mx x)) (do (let w (if (> (max x) 1) (u x) x)) (+ w (max (u x))))) from: t}) 'r) -- [5 6 7 8]
+(at (update {r: (if (> (max x) 3) (rng x) (do (let w (if (> (max x) 1) (u x) x)) (+ w 1))) from: t}) 'r) -- [3 3 3 3]
+n -- 0
+
+;; a skipped aggregate reading a global table, dictionary or list types by
+;; what it holds; one holding a helper is not read
+(set t2 (table [p] (list [0.5 1.5])))
+(set cfg (dict [a b] (list 0.5 1.5)))
+(set rt2 (fn [] (at t2 'p)))
+(set fd (dict [a] (list twice)))
+(set lf (as 'LIST (* 0.5 (til 100))))
+(at (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (at t2 'p))))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (* x (at cfg 'a)))))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (rt2))))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (select {r: (div (if (> (max x) 3) x (max (do (set n 1) (at t2 'p)))) 2) from: t}) 'r) -- [0.0 1.0 1.0 2.0]
+(at (select {r: (div (if (> (max x) 3) x (max (do (set n 1) (* x (at cfg 'a))))) 2) from: t}) 'r) -- [0.0 1.0 1.0 2.0]
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) ((at fd 'a) x))))) from: t})) -- 'I64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (first lf))))) from: t})) -- 'I64
+(ty (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (at (select {p: p from: t2}) 'p))))) from: t})) -- 'I64
+n -- 0
+;; nor is what the twin cannot build an error of the arm not taken
+(at (select {r: (+ 1 (if (> (max x) 3) x (max (do (set n 1) (take x 100000000000000))))) from: t}) 'r) -- [2 3 4 5]
+n -- 0
+
+(set f 0)
+(set g 0)
+(set half 0)
+(set outer 0)
+(set o3 0)
+(set gq 0)
+(set hq 0)
+(set kq 0)
+(set mq 0)
+(set q 0)
+(set w 0)
+(set outer1 0)
+(set outer3 0)
+(set fl 0)
+(set tq 0)
+(set yes 0)
+(set tw 0)
+(set k0 0)
+(set k1 0)
+(set k2 0)
+(set k3 0)
+(set k4 0)
+(set k5 0)
+(set k6 0)
+(set k7 0)
+(set k8 0)
+(set k9 0)
+(set k10 0)
+(set k11 0)
+(set k12 0)
+(set k13 0)
+(set k14 0)
+(set rec 0)
+(set tv 0)
+(set fc 0)
+(set E 0)
+(set c0 0)
+(set c1 0)
+(set c2 0)
+(set c3 0)
+(set c4 0)
+(set c5 0)
+(set c6 0)
+(set c7 0)
+(set c8 0)
+(set c9 0)
+(set d1 0)
+(set d2 0)
+(set d3 0)
+(set d4 0)
+(set d5 0)
+(set d6 0)
+(set d7 0)
+(set d8 0)
+(set d9 0)
+(set twice 0)
+(set u 0)
+(set rng 0)
+(set h3 0)
+(set hf 0)
+(set mx 0)
+(set t2 0)
+(set cfg 0)
+(set rt2 0)
+(set fd 0)
+(set lf 0)
+(set t 0)
+(set t0 0)

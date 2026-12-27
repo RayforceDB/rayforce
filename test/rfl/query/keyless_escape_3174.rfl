@@ -1,0 +1,28 @@
+;; #3174: a hoisted lexical let survives both the select and serialization.
+(set t (table [v] (list [1 2 3 4])))
+(set r ((fn [a] (value (select {a: (sum v) x: (do (if true (let a a) 0) (fn [] a)) from: t}))) 1000))
+(at r 0) -- [10 10 10 10]
+((at (at r 1) 0)) -- 1000
+(set x (at (de (ser r)) 1))
+((at x 0)) -- 1000
+((at x 3)) -- 1000
+;; Check the let itself rather than falling back to the enclosing parameter.
+(set r ((fn [a] (value (select {a: (sum v) x: (do (if true (let a 27) 0) (fn [] a)) from: t}))) 1000))
+((at (at (de (ser r)) 1) 0)) -- 27
+(set r ((fn [a] (value (select {a: (sum v) x: (do (if true (let a a) 0) (do (let b 5) (fn [] (+ a b)))) from: t}))) 1000))
+((at (at (de (ser r)) 1) 0)) -- 1005
+(set x 0)
+(set r 0)
+(set t 0)
+;; Grouped aggregates can also return closures. Renaming the producer must
+;; not change the body or captures, even after the query scope has gone.
+(set tg (table [v g] (list [1 2 3 4] [0 1 0 1])))
+(set r ((fn [a] (value (select {a: (sum v) x: (first (list (fn [] a))) by: g from: tg}))) [7 8 9]))
+(set rr ((fn [a] (value (select {q: (sum v) x: (first (list (fn [] a))) by: g from: tg}))) [7 8 9]))
+(at r 1) -- [4 6]
+(ser r) -- (ser rr)
+((at (at r 2) 0)) -- [7 8 9]
+((at (at (de (ser r)) 2) 1)) -- [7 8 9]
+(set rr 0)
+(set r 0)
+(set tg 0)

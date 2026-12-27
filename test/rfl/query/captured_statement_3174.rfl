@@ -1,0 +1,16 @@
+;; Count the captured vector, but resolve the sibling literal against the sum.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] 0 a)) (f))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (let b a) b)) (f))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (do (let b a) b))) (f))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (let a (take a 2)) a)) (f))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [2 2 2 2])
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (f))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+((fn [a] (value (select {a: (sum v) r: a q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (f))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 2
+;; One statement beyond the purity budget.
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 a)) (f))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+;; A formal still shadows the aggregate.
+((fn [a] (value (select {a: (sum v) q: ((fn [a] (+ a 1)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (f))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [2 3 4 5] [3 3 3 3])
+hits -- 3

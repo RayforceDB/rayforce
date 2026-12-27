@@ -116,7 +116,14 @@ value subsequent reads see.
 
 A source column takes precedence over a global of the same name. To use a
 global, bind it to a different local name before the query, or pass it as a
-parameter to a helper. A local parameter or `let` named like a column hides
+parameter to a helper. This holds for a column whose whole name is dotted:
+over a table with a column `my.X`, `my.X` is that column, bare and in an
+aggregate, with `by:` or without, also beside a column `my` and when a global
+dict `my` has a member `X`; `(set myX my.X)` before the query keeps the member
+at hand as `myX`. An accessor still comes first: with a date column `d`, `d.dd`
+is the day, also beside a column named `d.dd`
+([#3132](https://github.com/RayforceDB/rayforce/issues/3132)).
+A local parameter or `let` named like a column hides
 that column. A column handed to a helper is the column whatever the global of
 its name holds: with `(set f (fn [x] x))`, a column `f` passed to a helper,
 `(h f x)`, answers as with no global `f`, where it was read row by row

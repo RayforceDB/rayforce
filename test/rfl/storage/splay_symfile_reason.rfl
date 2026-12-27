@@ -1,0 +1,91 @@
+;; @requires: posix  (mktemp, ln and rm)
+;; A symfile that cannot be read is reported with the end of its path and the
+;; whole reason, however long the database root (#3148).
+;; Use a relative root so TMPDIR does not affect the diagnostic lengths.
+(set R (trim (at (.sys.exec "mktemp -d rf_s_XXXXXX" 'out) 'out)))
+(count R) -- 11
+(set T (table [s x] (list (as 'sym ["a" "b"]) [1 2])))
+(set A (table [s x] (list (as 'sym ["c"]) [3])))
+;; t: an explicit symfile at the root; c: a column symfile (.s.sym)
+;; f and g: parted roots for .db.parted.fill, table t in partition 1 only;
+;; a partition takes no column symfile, so g's is written aside and moved in
+(.db.splayed.set (concat R "/t") T (concat R "/.sym"))
+(.db.splayed.set (concat R "/c") T {symfile: 'column})
+(.db.splayed.set (concat R "/f/1/t") T (concat R "/f/.sym"))
+(.db.splayed.set (concat R "/gt") T {symfile: 'column})
+(.sys.exec (format "mkdir -p %/f/2 %/g/1 %/g/2 && mv %/gt %/g/1/t" R R R R R)) -- 0
+
+(set M (fn [f] (try (f) (fn [e] (at e 'msg)))))
+(set short (fn [p n] (if (> (count p) n) (concat "..." (take p (- 3 n))) p)))
+(set GT (fn [r] (.db.splayed.get (concat r "/t") (concat r "/.sym"))))
+(set AT (fn [r] (.db.splayed.append (concat r "/t") A (concat r "/.sym"))))
+(set GC (fn [r] (.db.splayed.get (concat r "/c"))))
+(set ends (fn [m tail] (== (take m (- 0 (count tail))) tail)))
+
+;; Pad with ./ components without exceeding the filesystem component limit:
+;; L is a root of about 360 bytes; P120 makes the explicit symfile path 120
+;; bytes and P72 the column symfile path 72, the longest shown whole.
+(set L (concat (take "./" 348) R))
+(set P120 (concat (take "./" 104) R))
+(set P72 (concat (take "./" 52) R))
+(count L) -- 359
+(count (concat P120 "/.sym")) -- 120
+(count (concat P72 "/c/.s.sym")) -- 72
+
+;; valid symfiles under the long root still load
+(count (GT L)) -- 2
+(count (GC L)) -- 2
+(AT L)
+(count (GT L)) -- 3
+
+;; the explicit symfile, not a symfile
+(write (concat R "/.sym") "junk")
+(set bad ": unreadable or not a symfile")
+(set sx (fn [r] (concat "symfile " (concat (short (concat r "/.sym") 120) bad))))
+(GT L) !- corrupt
+(AT L) !- corrupt
+(M (fn [] (GT L))) -- (sx L)
+(M (fn [] (AT L))) -- (sx L)
+(ends (M (fn [] (GT L))) "/.sym: unreadable or not a symfile") -- true
+(M (fn [] (GT R))) -- (format "symfile %/.sym%" R bad)
+(M (fn [] (AT R))) -- (format "symfile %/.sym%" R bad)
+(M (fn [] (GT P120))) -- (format "symfile %/.sym%" P120 bad)
+(M (fn [] (AT P120))) -- (format "symfile %/.sym%" P120 bad)
+
+;; the column symfile, not a symfile
+(write (concat R "/c/.s.sym") "junk")
+(set why ": unreadable or invalid (bad magic, torn record, or missing \"\" at position 0)")
+(set sc (fn [r] (concat "symfile " (concat (short (concat r "/c/.s.sym") 72) why))))
+(GC L) !- corrupt
+(M (fn [] (GC L))) -- (sc L)
+(ends (M (fn [] (GC L))) (concat "/c/.s.sym" why)) -- true
+(M (fn [] (GC R))) -- (format "symfile %/c/.s.sym%" R why)
+(M (fn [] (GC P72))) -- (format "symfile %/c/.s.sym%" P72 why)
+
+;; the column symfile cannot be examined: a link to itself
+(.sys.exec (format "rm -f %/c/.s.sym && ln -s .s.sym %/c/.s.sym" R R)) -- 0
+(GC L) !- io
+(M (fn [] (GC L))) -- (format "symfile %: cannot stat" (short (concat L "/c/.s.sym") 72))
+(M (fn [] (GC R))) -- (format "symfile %/c/.s.sym: cannot stat" R)
+(M (fn [] (GC P72))) -- (format "symfile %/c/.s.sym: cannot stat" P72)
+
+;; .db.parted.fill on the long root keeps the symfile's reason
+(write (concat R "/f/.sym") "junk")
+(write (concat R "/g/1/t/.s.sym") "junk")
+(set F (fn [r] (.db.parted.fill r)))
+(set fill (fn [d] (concat ": fill failed: table t (partition 1): " d)))
+(set LF (concat L "/f"))
+(set LG (concat L "/g"))
+(F LF) !- corrupt
+(F LG) !- corrupt
+(ends (M (fn [] (F LF))) (fill (sx LF))) -- true
+(ends (M (fn [] (F LG))) (fill (concat "symfile " (concat (short (concat LG "/1/t/.s.sym") 72) why)))) -- true
+(ends (M (fn [] (F LG))) "/1/t/.s.sym: unreadable or invalid (bad magic, torn record, or missing \"\" at position 0)") -- true
+(M (fn [] (F (concat R "/f")))) -- (format "parted %/f%" R (fill (format "symfile %/f/.sym%" R bad)))
+(M (fn [] (F (concat R "/g")))) -- (format "parted %/g%" R (fill (format "symfile %/g/1/t/.s.sym%" R why)))
+;; a partition's column symfile is refused, with the partition's directory
+(set own ": column 's' has a symfile of its own (symfile 'column), which a partition does not take")
+(.db.parted.get LG 't) !- nyi
+(M (fn [] (.db.parted.get LG 't))) -- (concat "splayed " (concat (short (concat LG "/1/t") 72) own))
+(M (fn [] (.db.parted.get (concat R "/g") 't))) -- (format "splayed %/g/1/t%" R own)
+(.sys.exec (format "rm -rf %" R)) -- 0

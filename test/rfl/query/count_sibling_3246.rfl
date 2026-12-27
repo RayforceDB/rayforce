@@ -1,0 +1,64 @@
+;; @also-unfused
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+;; A computed aggregate beside the count must not turn a single assignment
+;; into one per group. Check the sibling values as well as the final write.
+(set m 0)
+(set p (select {r: (count (set m (+ m 1))) b: (sum (* v v)) from: t by: w}))
+(list (at p 'r) (at p 'b) m) -- (list [2 1 1] [5 9 16] 1)
+(set m 0)
+(set p (select {r: (+ 0 (count (set m (+ m 1)))) b: (sum (* v v)) from: t by: w}))
+(list (at p 'r) (at p 'b) m) -- (list [2 1 1] [5 9 16] 1)
+(set m 0)
+(set p (select {b: (sum (* v v)) r: (count (set m (+ m 1))) from: t by: w}))
+(list (at p 'r) (at p 'b) m) -- (list [2 1 1] [5 9 16] 1)
+(set m 0)
+(set p (select {b: (sum (* v v)) r: (+ 0 (count (set m (+ m 1)))) from: t by: w}))
+(list (at p 'r) (at p 'b) m) -- (list [2 1 1] [5 9 16] 1)
+(set m 0)
+(set p (select {r: (count (set m (+ m 1))) b: (first (+ v 1)) from: t by: w}))
+(list (at p 'r) (at p 'b) m) -- (list [2 1 1] [2 4 5] 1)
+(set m 0)
+(set p (select {r: (+ 0 (count (set m (+ m 1)))) b: (first (+ v 1)) from: t by: w}))
+(list (at p 'r) (at p 'b) m) -- (list [2 1 1] [2 4 5] 1)
+(set m 0)
+(set p (select {b: (first (+ v 1)) r: (count (set m (+ m 1))) from: t by: w}))
+(list (at p 'r) (at p 'b) m) -- (list [2 1 1] [2 4 5] 1)
+(set m 0)
+(set p (select {b: (first (+ v 1)) r: (+ 0 (count (set m (+ m 1)))) from: t by: w}))
+(list (at p 'r) (at p 'b) m) -- (list [2 1 1] [2 4 5] 1)
+;; A failed independent output leaves the deferred write uncommitted.
+(set m 0)
+(select {r: (count (set m (+ m 1))) b: (missing) from: t by: w}) !- name
+m -- 0
+(set m 0)
+(select {r: (+ 0 (count (set m (+ m 1)))) b: (missing) from: t by: w}) !- name
+m -- 0
+(set m 0)
+(select {b: (missing) r: (count (set m (+ m 1))) from: t by: w}) !- name
+m -- 0
+(set m 0)
+(select {b: (missing) r: (+ 0 (count (set m (+ m 1)))) from: t by: w}) !- name
+m -- 0
+(set m 0)
+(select {r: (count (set m (+ m 1))) b: (+ v 'a) from: t by: w}) !- type
+m -- 0
+(set m 0)
+(select {r: (+ 0 (count (set m (+ m 1)))) b: (+ v 'a) from: t by: w}) !- type
+m -- 0
+(set m 0)
+(select {b: (+ v 'a) r: (count (set m (+ m 1))) from: t by: w}) !- type
+m -- 0
+(set m 0)
+(select {b: (+ v 'a) r: (+ 0 (count (set m (+ m 1)))) from: t by: w}) !- type
+m -- 0
+;; The same batch validation applies to grouped update.
+(set m 0)
+(set p (update {r: (+ 0 (count (set m (+ m 1)))) b: (sum (* v v)) from: t by: w}))
+(list (at p 'r) (at p 'b) m) -- (list [2 2 1 1] [5 5 9 16] 1)
+(set m 0)
+(update {b: (missing) r: (count (set m (+ m 1))) from: t by: w}) !- name
+m -- 0
+;; A computed aggregate reads the old value; do not defer across that read.
+(set m 0)
+(set p (select {r: (+ 0 (count (set m (+ m 1)))) b: (sum (+ v m)) from: t by: w}))
+(list (at p 'b) m) -- (list [3 3 4] 3)

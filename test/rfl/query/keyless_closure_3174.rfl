@@ -1,0 +1,20 @@
+;; A helper left as a real closure reads lexical a. Never give it a private output name.
+(set t (table [v] (list [1 2 3 4])))
+(set gf (fn [x] x))
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (and (> x a) (raise 5))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- [false false false false]
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (or (< x a) (raise 5))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- [true true true true]
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (and (< x a) (raise 5))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- 5
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (and (> x a) (gf (raise 1)))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- [false false false false]
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (if (> x a) (raise 5) x)) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- [1 2 3 4]
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (if (< x a) (+ x a) (raise 3))) v) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- [1001 1002 1003 1004]
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (or (< x a) (raise 5))) (+ v 0)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- [true true true true]
+;; Both sides stay lexical when the call cannot be lowered.
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (and (> x a) (raise 5))) (+ v a)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- 5
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (or (< x a) (raise 5))) (+ v a)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- 5
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (and (< x a) (raise 5))) (+ v a)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- [false false false false]
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (and (> x a) (gf (raise 1)))) (+ v a)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- 1
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (if (> x a) (raise 5) x)) (+ v a)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- 5
+(try ((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (if (< x a) (+ x a) (raise 3))) (+ v a)) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) (fn [e] e)) -- 3
+(set copyHits 0)
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ x a))) (do (set copyHits (+ copyHits 1)) (+ v a))) s: (count a) p: (sum (do 5)) from: t}) 'r)) 1000) -- [2001.0 2002.0 2003.0 2004.0]
+copyHits -- 4

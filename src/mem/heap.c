@@ -431,6 +431,18 @@ int64_t ray_query_mem_end(void) {
     atomic_store_explicit(&g_query_armed, 0, memory_order_release);
     return atomic_exchange_explicit(&g_query_over, 0, memory_order_relaxed);
 }
+void ray_query_mem_suspend(ray_query_mem_save_t* save) {
+    save->armed = atomic_exchange_explicit(&g_query_armed, 0, memory_order_acq_rel) != 0;
+    save->live  = atomic_load_explicit(&g_query_live, memory_order_relaxed);
+    save->over  = atomic_load_explicit(&g_query_over, memory_order_relaxed);
+}
+void ray_query_mem_resume(const ray_query_mem_save_t* save) {
+    if (!save->armed) return;
+    /* a request served meanwhile (a sync send's wait) counted its own */
+    atomic_store_explicit(&g_query_live, save->live, memory_order_relaxed);
+    atomic_store_explicit(&g_query_over, save->over, memory_order_relaxed);
+    atomic_store_explicit(&g_query_armed, 1, memory_order_release);
+}
 
 static inline void mem_trace_note_alloc(size_t bytes) {
     if (RAY_UNLIKELY(atomic_load_explicit(&g_query_armed, memory_order_relaxed)))

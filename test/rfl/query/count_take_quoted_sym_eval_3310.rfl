@@ -1,0 +1,102 @@
+;; #3310: inside a select a quoted symbol's count in a count(take) bound is
+;; the number of rows kept also when the bound holds an eval or a rand
+;; beside it.  Alone, beside k: 7 and beside a sum it was the direct call's
+;; 1; under by: it already was each group's rows.
+(set t (table [v w] (list [1 1 1 2] [5 6 7 8])))
+(at (select {r: (+ (count 'ab) (eval (quote 0))) from: t}) 'r) -- [4]
+(at (select {r: (count (take w (+ (count 'ab) (eval (quote 0))))) from: t}) 'r) -- [4]
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote 0))))) k: 7 from: t})) -- (list [4] [7])
+(value (select {k: 7 r: (count (take w (+ (count 'ab) (eval (quote 0))))) from: t})) -- (list [7] [4])
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote 0))))) s: (sum v) from: t})) -- (list [4] [5])
+(value (select {s: (sum v) r: (count (take w (+ (count 'ab) (eval (quote 0))))) from: t})) -- (list [5] [4])
+(at (select {r: (count (take w (+ (count 'ab) (eval (quote 0))))) from: t where: (> w 5)}) 'r) -- [3]
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote 0))))) k: 7 from: t where: (> w 5)})) -- (list [3] [7])
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote 0))))) s: (sum v) from: t where: (> w 5)})) -- (list [3] [4])
+(at (select {r: (count (take w (+ (count 'ab) (eval (quote 0))))) from: (take t 0)}) 'r) -- [0]
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote 0))))) k: 7 from: (take t 0)})) -- (list [0] [7])
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote 0))))) from: t by: v})) -- (list [1 2] [3 1])
+
+;; A parsed zero, an eval of a number, (quote ab), the eval written first.
+(at (select {r: (count (take w (+ (count 'ab) (eval (parse "0"))))) from: t}) 'r) -- [4]
+(value (select {r: (count (take w (+ (count 'ab) (eval (parse "0"))))) k: 7 from: t})) -- (list [4] [7])
+(value (select {r: (count (take w (+ (count 'ab) (eval (parse "0"))))) s: (sum v) from: t where: (> w 5)})) -- (list [3] [4])
+(value (select {r: (count (take w (+ (count 'ab) (eval (parse "0"))))) from: t by: v})) -- (list [1 2] [3 1])
+(at (select {r: (count (take w (+ (count 'ab) (eval 0)))) from: t}) 'r) -- [4]
+(value (select {k: 7 r: (count (take w (+ (count 'ab) (eval 0)))) from: t where: (> w 5)})) -- (list [7] [3])
+(value (select {s: (sum v) r: (count (take w (+ (count 'ab) (eval 0)))) from: t})) -- (list [5] [4])
+(at (select {r: (count (take w (+ (count 'ab) (eval 0)))) from: (take t 0)}) 'r) -- [0]
+(value (select {r: (count (take w (+ (count 'ab) (eval 0)))) from: t by: v})) -- (list [1 2] [3 1])
+(at (select {r: (count (take w (+ (count (quote ab)) (eval (quote 0))))) from: t}) 'r) -- [4]
+(at (select {r: (count (take w (+ (eval (quote 0)) (count 'ab)))) from: t where: (> w 5)}) 'r) -- [3]
+
+;; Weighted, so the quoted count is told from the eval's: each the
+;; projection of its bound, 44 and 33; beside a rand, 40 and 30.
+(at (select {r: (+ (* 10 (count 'ab)) (count (eval 1))) from: t}) 'r) -- [44]
+(at (select {r: (count (take w (+ (* 10 (count 'ab)) (count (eval 1))))) from: t}) 'r) -- [44]
+(value (select {r: (count (take w (+ (* 10 (count 'ab)) (count (eval 1))))) k: 7 from: t})) -- (list [44] [7])
+(value (select {s: (sum v) r: (count (take w (+ (* 10 (count 'ab)) (count (eval 1))))) from: t})) -- (list [5] [44])
+(at (select {r: (count (take w (+ (* 10 (count 'ab)) (count (eval 1))))) from: t where: (> w 5)}) 'r) -- [33]
+(value (select {k: 7 r: (count (take w (+ (* 10 (count 'ab)) (count (eval 1))))) from: t where: (> w 5)})) -- (list [7] [33])
+(value (select {r: (count (take w (+ (* 10 (count 'ab)) (count (eval 1))))) s: (sum v) from: t where: (> w 5)})) -- (list [33] [4])
+(value (select {r: (count (take w (+ (* 10 (count 'ab)) (count (eval 1))))) from: t by: v})) -- (list [1 2] [33 11])
+(at (select {r: (count (take w (+ (* 10 (count 'ab)) (* 0 (first (rand 1 1000000)))))) from: t}) 'r) -- [40]
+(value (select {r: (count (take w (+ (* 10 (count 'ab)) (* 0 (first (rand 1 1000000)))))) k: 7 from: t})) -- (list [40] [7])
+(value (select {r: (count (take w (+ (* 10 (count 'ab)) (* 0 (first (rand 1 1000000)))))) s: (sum v) from: t})) -- (list [40] [5])
+(at (select {r: (count (take w (+ (* 10 (count 'ab)) (* 0 (first (rand 1 1000000)))))) from: t where: (> w 5)}) 'r) -- [30]
+(value (select {k: 7 r: (count (take w (+ (* 10 (count 'ab)) (* 0 (first (rand 1 1000000)))))) from: t where: (> w 5)})) -- (list [7] [30])
+(value (select {r: (count (take w (+ (* 10 (count 'ab)) (* 0 (first (rand 1 1000000)))))) from: t by: v})) -- (list [1 2] [30 10])
+
+;; The eval runs as often as before: an effect beside the quoted count
+;; once; alone once per row, once beside k: 7; a branch not taken runs
+;; none; the first error is the first raised.
+(set n 0)
+(at (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) from: t}) 'r) -- [4]
+n -- 4
+(set n 0)
+(value (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: t})) -- (list [0] [7])
+n -- 1
+(set n 0)
+(at (select {r: (count (take w (+ (count 'ab) (if (== 1 0) (eval (quote (do (set n (+ n 1)) 9))) (eval (quote 0)))))) from: t}) 'r) -- [4]
+n -- 0
+(try (select {r: (count (take w (+ (count 'ab) (eval (quote (raise 'boom)))))) from: t}) (fn [e] e)) -- 'boom
+(try (select {r: (count (take w (+ (count 'ab) (eval (quote (raise 'boom)))))) k: 7 from: t}) (fn [e] e)) -- 'boom
+(try (select {r: (count (take w (+ (count (raise 'first)) (eval (quote (raise 'boom)))))) from: t}) (fn [e] e)) -- 'first
+(try (select {r: (count (take w (+ (count (raise 'first)) (eval (quote (raise 'boom)))))) s: (sum v) from: t}) (fn [e] e)) -- 'first
+
+;; Controls: an eval's own code is not entered, a count of a number keeps
+;; its value, a name bound to the symbol counts it once, a column named ab
+;; is read, and a count a let rebinds is that function.
+(at (select {r: (count (take w (eval (quote (count 'ab))))) from: t}) 'r) -- [4]
+(value (select {r: (count (take w (eval (quote (count 'ab))))) k: 7 from: t})) -- (list [1] [7])
+(at (select {r: (count (take w (+ (count 7) (eval (quote 0))))) from: t}) 'r) -- [1]
+(set ab 'zz)
+(at (select {r: (count (take w (+ (count ab) (eval (quote 0))))) from: t}) 'r) -- [1]
+(set u (table [v w ab] (list [1 1 1 2] [5 6 7 8] [3 3 3 3])))
+(at (select {r: (count (take w (+ (count 'ab) (eval (quote 0))))) from: u}) 'r) -- [4]
+(at (select {r: (count (take w (do (let count (fn [x] 9)) (+ (count 'ab) (eval 0))))) from: t}) 'r) -- [9]
+(count (take [5 6 7 8] (+ (count 'ab) (eval (quote 0))))) -- 1
+
+;; Only a take's or a til's bound: an aggregate's own argument keeps the
+;; quoted count of 1 with an eval as without one.
+(at (select {r: (sum (+ (count 'ab) 0)) from: t}) 'r) -- [4]
+(at (select {r: (sum (+ (count 'ab) (eval (quote 0)))) from: t}) 'r) -- [4]
+(value (select {r: (sum (+ (count 'ab) (eval (quote 0)))) k: 7 from: t})) -- (list [4] [7])
+(at (select {r: (sum (+ (count 'ab) (eval (quote 0)))) from: t where: (> w 5)}) 'r) -- [3]
+(at (select {r: (avg (+ (count 'ab) (eval (quote 0)))) from: t}) 'r) -- [1.0]
+(at (select {r: (count (til (+ (count 'ab) (eval (quote 0))))) from: t}) 'r) -- [4]
+(at (select {r: (sum (take w (+ (count 'ab) (eval (quote 0))))) from: t}) 'r) -- [26]
+
+;; Anywhere inside the take: its data operand too, as without the eval
+;; (13 and 15 before).  An aggregate inside a bound reads as without the
+;; eval in these, but not always: (sum (+ 4 (eval 0))) spreads the 4, 16.
+(at (select {r: (sum (take (+ w (count 'ab)) (+ 2 0))) from: t}) 'r) -- [19]
+(at (select {r: (sum (take (+ w (count 'ab)) (+ 2 (eval 0)))) from: t}) 'r) -- [19]
+(at (select {r: (sum (take (+ w (count 'ab)) (+ 2 0))) from: t where: (> w 5)}) 'r) -- [19]
+(at (select {r: (sum (take (+ w (count 'ab)) (+ 2 (eval 0)))) from: t where: (> w 5)}) 'r) -- [19]
+(at (select {r: (count (take w (sum (+ (count 'ab) w)))) from: t}) 'r) -- [42]
+(at (select {r: (count (take w (sum (+ (count 'ab) (+ w (eval 0)))))) from: t}) 'r) -- [42]
+(at (select {r: (count (take w (sum (+ (count 'ab) (eval 0))))) from: t}) 'r) -- [16]
+(at (select {r: (count (take w (sum (+ 4 (eval 0))))) from: t}) 'r) -- [16]

@@ -1,0 +1,12 @@
+;; A parameter of the identity is not a read of the outer namesake.
+;; (first (list [1 2])) is one cell on every row (#3173).
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (first (list [1 2])) s: (sum (+ missing2 0)) u: (count 5) from: t}) 'r)) [1 2 3]) !- name
+((fn [zz] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (first (list [1 2])) s: (sum (+ missing2 0)) u: (count 5) from: t}) 'r)) [1 2 3]) !- name
+((fn [a] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (sum missing) s: (count 5) from: t}) 'r)) [1 2 3]) !- schema
+((fn [a] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (sum (+ missing 0)) s: (count 5) from: t}) 'r)) [1 2 3]) !- name
+((fn [a] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (first (list [1 2])) from: t}) 'r)) [1 2 3]) -- (list [1 2] [1 2] [1 2] [1 2])
+((fn [zz] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (sum missing) s: (count 5) from: t}) 'r)) [1 2 3]) !- schema
+((fn [zz] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (sum (+ missing 0)) s: (count 5) from: t}) 'r)) [1 2 3]) !- name
+((fn [zz] (at (select {a: (sum v) c: v x: ((fn [a] a) v) r: (first (list [1 2])) from: t}) 'r)) [1 2 3]) -- (list [1 2] [1 2] [1 2] [1 2])
+(set t 0)

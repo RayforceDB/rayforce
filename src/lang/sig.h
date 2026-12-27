@@ -27,6 +27,19 @@
 #include <rayforce.h>
 #include "core/platform.h"
 
+#define RAY_SEARCH_LIMIT 20
+#define RAY_SEARCH_MAX_BYTES 128
+typedef struct {
+    const char* name;
+    const char* summary;
+    int64_t sym;
+    int rank;
+} ray_search_hit_t;
+
+/* Total matches, including those past the output limit, or -1 for invalid input. */
+int ray_sig_search(const char* text, size_t len, ray_search_hit_t out[RAY_SEARCH_LIMIT]);
+ray_t* ray_repl_search_fn(ray_t* text);
+
 /* Usage line of a builtin: its call shape with each argument's name, type
  * and position, e.g. "(take <collection: ...> <count: ...>)".  NULL for a
  * builtin without an entry. */

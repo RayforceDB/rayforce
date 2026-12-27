@@ -1,0 +1,695 @@
+;; @also-unfused
+;; An aggregate whose argument runs code to give an atom, (count (eval 'b))
+;; or (count (first (guid 1))), spreads that atom over the rows on every
+;; keyless route: beside an output the evaluator answers (a scalar, a
+;; column) it counted the one atom, 1, where alone, beside (sum v) and in
+;; update it is the row count (#3164).  A vector such a call gives is read
+;; whole on every route: alone or beside (sum v) it was read once per row,
+;; 4 for a vector of three.  The argument runs once.
+(set t (table [v] (list [1 2 3 4])))
+(set e (take t 0))
+;; the issue: (eval 'b) is the symbol b, in a query and outside one
+((fn [b] (at (select {r: (count (eval 'b)) from: t}) 'r)) [7 8 9]) -- [4]
+((fn [b] (at (select {r: (count (eval 'b)) n: 7 from: t}) 'r)) [7 8 9]) -- [4]
+((fn [b] (at (select {r: (count (eval 'b)) w: v from: t}) 'r)) [7 8 9]) -- [4 4 4 4]
+((fn [b] (at (select {r: (count (eval 'b)) s: (sum v) from: t}) 'r)) [7 8 9]) -- [4]
+((fn [b] (at (select {r: (count (eval 'b)) from: t where: (> v 1)}) 'r)) [7 8 9]) -- [3]
+((fn [b] (at (select {r: (count (eval 'b)) n: 7 from: t where: (> v 1)}) 'r)) [7 8 9]) -- [3]
+((fn [b] (at (select {r: (count (eval 'b)) n: 7 w: v from: t where: (> v 1)}) 'r)) [7 8 9]) -- [3 3 3]
+((fn [b] (at (select {r: (count (eval 'b)) n: 7 from: e}) 'r)) [7 8 9]) -- [0]
+((fn [b] (at (select {r: (count (eval 'b)) from: e}) 'r)) [7 8 9]) -- [0]
+((fn [b] (at (update {r: (count (eval 'b)) from: t}) 'r)) [7 8 9]) -- [4 4 4 4]
+((fn [b] (eval 'b)) [7 8 9]) -- 'b
+((fn [b] (at (select {r: (eval 'b) n: 7 from: t}) 'r)) [7 8 9]) -- ['b 'b 'b 'b]
+;; inside arithmetic and an if, as update reads it
+(at (select {r: (+ v (count (eval 'b))) from: t}) 'r) -- [5 6 7 8]
+(at (update {r: (+ v (count (eval 'b))) from: t}) 'r) -- [5 6 7 8]
+(at (select {r: (if (> (count (eval 'b)) 3) 1 0) k: 1 from: t}) 'r) -- [1]
+;; a random atom and an atom eval gives
+(at (select {r: (count (first (guid 1))) from: t}) 'r) -- [4]
+(at (select {r: (count (first (guid 1))) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (first (guid 1))) w: v from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (count (first (guid 1))) n: 7 from: t where: (> v 2)}) 'r) -- [2]
+(at (update {r: (count (first (guid 1))) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (sum (eval 5)) from: t}) 'r) -- [20]
+(at (select {r: (sum (eval 5)) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (eval 5)) w: v from: t}) 'r) -- [20 20 20 20]
+(at (select {r: (sum (eval 5)) n: 7 from: t where: (> v 2)}) 'r) -- [10]
+(at (select {r: (sum (eval 5)) n: 7 from: e}) 'r) -- [0]
+(at (update {r: (sum (eval 5)) from: t}) 'r) -- [20 20 20 20]
+(at (select {r: (prod (eval 2)) n: 7 from: t}) 'r) -- [16]
+;; the argument runs once
+(set n 0)
+(at (select {r: (count (first (do (set n (+ n 1)) (guid 1)))) k: 1 from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (count (first (do (set n (+ n 1)) (guid 1)))) w: v from: t}) 'r) -- [4 4 4 4]
+n -- 1
+;; controls, as before: a vector the query resolves, a quoted symbol, a
+;; pure atom, a string, a column eval reads, first and avg of one value
+((fn [b] (at (select {r: (count b) from: t}) 'r)) [7 8 9]) -- [3]
+((fn [b] (at (select {r: (count b) n: 7 from: t}) 'r)) [7 8 9]) -- [3]
+((fn [b] (at (select {r: (count b) w: v from: t}) 'r)) [7 8 9]) -- [3 3 3 3]
+((fn [b] (count (eval 'b))) [7 8 9]) -- 1
+(set B [7 8 9])
+(set h (fn [] [7 8 9]))
+(at (select {r: (count (h)) n: 7 from: t}) 'r) -- [3]
+(at (select {r: (count (til 3)) w: v from: t}) 'r) -- [3 3 3 3]
+(at (select {r: (count 'b) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (count 7) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (count 7) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (sum 5) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (count "abc") k: 1 from: t}) 'r) -- [3]
+(at (select {r: (count (eval 'v)) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (sum (eval 'v)) w: v from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (first (eval 5)) k: 1 from: t}) 'r) -- [5]
+(at (select {r: (avg (eval 5)) k: 1 from: t}) 'r) -- [5.0]
+;; a function is one value, not a scalar of the rows (#2329)
+(at (select {r: (count (fn [x] (eval x))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (count (eval +)) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (count (eval +)) from: t}) 'r) -- [1]
+;; a vector the argument's run gives: whole, whatever the other outputs
+(set D [10 20 30 40])
+((fn [b] (at (select {r: (count (resolve 'b)) from: t}) 'r)) [7 8 9]) -- [3]
+((fn [b] (at (select {r: (count (resolve 'b)) n: 7 from: t}) 'r)) [7 8 9]) -- [3]
+((fn [b] (at (select {r: (count (resolve 'b)) w: v from: t}) 'r)) [7 8 9]) -- [3 3 3 3]
+((fn [b] (at (select {r: (count (resolve 'b)) s: (sum v) from: t}) 'r)) [7 8 9]) -- [3]
+((fn [b] (at (select {r: (count (resolve 'b)) from: t where: (> v 2)}) 'r)) [7 8 9]) -- [3]
+((fn [b] (at (select {r: (count (resolve 'b)) n: 7 from: t where: (> v 2)}) 'r)) [7 8 9]) -- [3]
+((fn [b] (at (select {r: (count (resolve 'b)) from: e}) 'r)) [7 8 9]) -- [0]
+((fn [b] (at (update {r: (count (resolve 'b)) from: t}) 'r)) [7 8 9]) -- [3 3 3 3]
+(at (select {r: (count (eval (parse "B"))) from: t}) 'r) -- [3]
+(at (select {r: (count (eval (parse "B"))) s: (sum v) from: t}) 'r) -- [3]
+(at (select {r: (sum (eval [7 8 9])) from: t}) 'r) -- [24]
+(at (select {r: (sum (eval [7 8 9])) n: 7 from: t}) 'r) -- [24]
+(at (select {r: (avg (resolve 'B)) from: t}) 'r) -- [8.0]
+(at (select {r: (first (resolve 'B)) from: t}) 'r) -- [7]
+(at (select {r: (first (resolve 'B)) n: 7 from: t}) 'r) -- [7]
+(at (select {r: (sum (resolve 'D)) from: t where: (> v 2)}) 'r) -- [100]
+(at (select {r: (sum (resolve 'D)) n: 7 from: t where: (> v 2)}) 'r) -- [100]
+(at (select {r: (count (eval "abc")) from: t}) 'r) -- [3]
+(at (select {r: (count (eval "abc")) n: 7 from: t}) 'r) -- [3]
+;; a column the argument's run reads: the rows, the kept ones under where:
+(at (select {r: (sum (eval (parse "v"))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "v"))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(+ v 1)"))) from: t where: (> v 2)}) 'r) -- [9]
+(at (select {r: (sum (eval (parse "(+ v 1)"))) n: 7 from: t where: (> v 2)}) 'r) -- [9]
+(at (select {r: (sum (eval (parse "v"))) from: e}) 'r) -- [0]
+(at (select {r: (sum (resolve 'v)) from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (count (enlist (+ v (eval 5)))) from: t}) 'r) -- [4]
+;; an aggregate in the argument spreads there too
+(at (select {r: (sum (* v (count (eval 'zz)))) from: t}) 'r) -- [40]
+(at (select {r: (sum (* v (count (eval 'zz)))) n: 7 from: t}) 'r) -- [40]
+(at (update {r: (sum (* v (count (eval 'zz)))) from: t}) 'r) -- [40 40 40 40]
+;; over no row the argument is not run: the aggregate is of no value, as
+;; alone, so max raises domain as (max (list)) does; first is null
+(at (select {r: (max (eval 5)) from: e}) 'r) !- domain
+(at (select {r: (max (eval 5)) n: 7 from: e}) 'r) !- domain
+(at (select {r: (first (eval 5)) n: 7 from: e}) 'r) -- [0Nl]
+(at (select {r: (avg (eval 5)) n: 7 from: e}) 'r) -- [0Nf]
+;; the argument runs once with the output alone, for an atom and a vector
+(set n 0)
+(at (select {r: (count (do (set n (+ n 1)) (eval 'zz))) from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (count (do (set n (+ n 1)) (resolve 'B))) from: t}) 'r) -- [3]
+n -- 1
+(set n 0)
+(at (select {r: (count (do (set n (+ n 1)) (resolve 'B))) s: (sum v) from: t where: (> v 1)}) 'r) -- [3]
+n -- 1
+;; only a call that runs counts: one in a quoted form, a lambda's body or a
+;; nested query changes nothing, as a pure call written there does not
+;; A quoted form's eval is judged by the planner as code a symbol may
+;; still call (clause_runs_code_in_form), so since #3250 its first is no
+;; knowable atom and counts the rows, abs's is one: each the same alone
+;; and beside k: 7, the parity this issue asks for (#3164)
+(at (select {r: (count (first (quote (a (eval 5))))) from: t}) 'r) -- [4]
+(at (select {r: (count (first (quote (a (eval 5))))) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (first (quote (a (abs 5))))) from: t}) 'r) -- [1]
+(at (select {r: (count (first (quote (a (abs 5))))) k: 7 from: t}) 'r) -- [1]
+(at (select {r: (sum (first (quote (a (eval 5))))) k: 7 from: t}) 'r) -- [a]
+(at (select {r: (sum (first (quote (a (abs 5))))) k: 7 from: t}) 'r) -- [a]
+(at (select {r: (count (type (fn [] (eval 5)))) k: 7 from: t}) 'r) -- [1]
+(at (select {r: (count (type (fn [] (abs 5)))) k: 7 from: t}) 'r) -- [1]
+;; a count of a nested query's count is a directly nested aggregate,
+;; spread over the rows beside another output since #3250, either call
+(at (select {r: (count (count (select {x: (eval 5) from: t}))) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (count (select {x: (abs 5) from: t}))) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (first (quote (a (eval 5))))) w: v from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (count (first (quote (a (abs 5))))) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (sum (first (quote (a (eval 5))))) w: v from: t}) 'r) -- [a a a a]
+(at (select {r: (sum (first (quote (a (abs 5))))) w: v from: t}) 'r) -- [a a a a]
+(at (select {r: (count (type (fn [] (eval 5)))) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (count (type (fn [] (abs 5)))) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (count (count (select {x: (eval 5) from: t}))) w: v from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (count (count (select {x: (abs 5) from: t}))) w: v from: t}) 'r) -- [4 4 4 4]
+;; however deep the call is written: no depth turns it back to one value
+;; (the forms are built as text, so each assertion stays short)
+(set deep (fn [n] (fold (fn [a i] (format "(abs %)" a)) "(eval 5)" (til n))))
+(set D63 (deep 63))
+(eval (parse (format "(at (select {r: (sum %) from: t}) 'r)" D63))) -- [20]
+(eval (parse (format "(at (select {r: (sum %) k: 7 from: t}) 'r)" D63))) -- [20]
+(eval (parse (format "(at (select {r: (count %) k: 7 from: t}) 'r)" D63))) -- [4]
+(eval (parse (format "(at (select {r: (count %) w: v from: t}) 'r)" D63))) -- [4 4 4 4]
+(set D64 (deep 64))
+(eval (parse (format "(at (select {r: (sum %) from: t}) 'r)" D64))) -- [20]
+(eval (parse (format "(at (select {r: (sum %) k: 7 from: t}) 'r)" D64))) -- [20]
+(eval (parse (format "(at (select {r: (count %) k: 7 from: t}) 'r)" D64))) -- [4]
+(eval (parse (format "(at (select {r: (count %) w: v from: t}) 'r)" D64))) -- [4 4 4 4]
+(set D65 (deep 65))
+(eval (parse (format "(at (select {r: (sum %) from: t}) 'r)" D65))) -- [20]
+(eval (parse (format "(at (select {r: (sum %) k: 7 from: t}) 'r)" D65))) -- [20]
+(eval (parse (format "(at (select {r: (count %) k: 7 from: t}) 'r)" D65))) -- [4]
+(eval (parse (format "(at (select {r: (count %) w: v from: t}) 'r)" D65))) -- [4 4 4 4]
+(set D200 (deep 200))
+(eval (parse (format "(at (select {r: (sum %) from: t}) 'r)" D200))) -- [20]
+(eval (parse (format "(at (select {r: (sum %) k: 7 from: t}) 'r)" D200))) -- [20]
+(eval (parse (format "(at (select {r: (count %) k: 7 from: t}) 'r)" D200))) -- [4]
+(eval (parse (format "(at (select {r: (count %) w: v from: t}) 'r)" D200))) -- [4 4 4 4]
+(eval (parse (format "(at (update {r: (sum %) from: t}) 'r)" D200))) -- [20 20 20 20]
+;; sum of an integer atom is the atom times the rows, wrapping as the
+;; sum of the rows wraps; a null one 0; a float is summed as the rows are
+(at (select {r: (sum (eval 9223372036854775807)) k: 7 from: t}) 'r) -- [-4]
+(at (select {r: (sum (eval 9223372036854775807)) from: t}) 'r) -- [-4]
+(at (select {r: (sum (eval 0Nl)) k: 7 from: t}) 'r) -- [0]
+(at (select {r: (sum (eval 0Nl)) from: t}) 'r) -- [0]
+(at (select {r: (sum (eval 5i)) k: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (eval 5i)) from: t}) 'r) -- [20]
+(at (select {r: (sum (eval 0x05)) k: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (eval 0x05)) from: t}) 'r) -- [20]
+(at (select {r: (sum (eval -3h)) k: 7 from: t}) 'r) -- [-12]
+(at (select {r: (sum (eval -3h)) from: t}) 'r) -- [-12]
+(at (select {r: (sum (eval 1.1)) k: 7 from: t}) 'r) -- [4.4]
+(at (select {r: (sum (eval 1.1)) from: t}) 'r) -- [4.4]
+(at (select {r: (sum (eval 0Nf)) k: 7 from: t}) 'r) -- [0.0]
+(at (select {r: (sum (eval 0Nf)) from: t}) 'r) -- [0.0]
+(at (update {r: (sum (eval 9223372036854775807)) from: t}) 'r) -- [-4 -4 -4 -4]
+(at (select {r: (sum (eval 5i)) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+;; changed answers the migration names
+(at (select {r: (sum (eval 5)) n: 7 from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (max (eval 5)) n: 7 from: t where: (> v 9)}) 'r) !- domain
+(at (select {r: (first (eval 5)) n: 7 from: t}) 'r) -- [5]
+(at (select {r: (first (eval 5)) n: 7 from: t where: (> v 9)}) 'r) -- [0Nl]
+(at (select {r: (sum (eval 'a)) k: 7 from: t}) 'r) !- type
+(at (select {r: (sum (eval 'a)) from: t}) 'r) !- type
+(at (select {r: (sum (+ v (eval [7 8 9]))) from: e}) 'r) -- [0]
+;; an if keeps its own route (#2144)
+(at (select {r: (count (eval (if true 5 6))) from: t}) 'r) -- [4]
+;; an and or an or whose guard is a literal is read like any other call,
+;; beside n: 7 too, and an arm it skips does not run
+(at (select {r: (count (and true (eval 5))) from: t}) 'r) -- [4]
+(at (select {r: (count (and true (eval 5))) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (and false (eval 5))) from: t}) 'r) -- [4]
+(at (select {r: (count (and false (eval 5))) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (or false (eval 5))) from: t}) 'r) -- [4]
+(at (select {r: (count (or false (eval 5))) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (or true (eval 5))) n: 7 from: t}) 'r) -- [4]
+(at (update {r: (count (and true (eval 5))) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (sum (and true (eval 5))) n: 7 from: t}) 'r) -- [4]
+(set N 0)
+(set F (fn [] (do (set N (+ N 1)) 5)))
+(at (select {r: (count (and false (eval (F)))) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (or true (eval (F)))) n: 7 from: t}) 'r) -- [4]
+N -- 0
+(at (select {r: (count (and true (eval (F)))) n: 7 from: t}) 'r) -- [4]
+N -- 1
+(at (select {r: (count (or false (eval (F)))) from: t}) 'r) -- [4]
+N -- 2
+;; a guard that reads a column decides nothing for the whole column: such
+;; an and or or keeps the route it had, so an arm no row reaches does not run
+;; alone (beside n: 7 the evaluator reads the whole column, as before)
+(try (at (select {r: (count (or (> v 0) (eval (raise 'x)))) from: t}) 'r) (fn [e] e)) -- [4]
+(try (at (select {r: (count (or (> v 0) (eval (raise 'x)))) from: t where: (> v 2)}) 'r) (fn [e] e)) -- [2]
+(set N 0)
+(at (select {r: (count (and (> v 9) (eval (F)))) from: t}) 'r) -- [4]
+N -- 0
+(at (select {r: (count (and (> v 9) (eval (set N 1)))) from: t}) 'r) -- [4]
+N -- 0
+(at (select {r: (count (and (> v 2) (eval (F)))) from: t}) 'r) -- [4]
+N -- 2
+;; eval in the guard itself decides nothing over the column either
+(set N 0)
+(at (select {r: (count (and (> v (eval 9)) (set N 1))) from: t}) 'r) -- [4]
+N -- 0
+(at (select {r: (count (and (> v (eval 9)) (set N 1))) from: t where: (> v 1)}) 'r) -- [3]
+N -- 0
+(try (at (select {r: (count (or (> v (eval 0)) (raise 'x))) from: t}) 'r) (fn [e] e)) -- [4]
+(try (at (select {r: (count (or (> v (eval 0)) (raise 'x))) from: t where: (> v 2)}) 'r) (fn [e] e)) -- [2]
+;; println and ser are no such call: alone a column is read one cell at a
+;; time, as before; ser of what eval gives is read as eval is
+(at (select {r: (count (ser v)) from: t}) 'r) -- [4]
+(at (select {r: (count (ser (eval 5))) from: t}) 'r) -- (at (select {r: (count (ser (eval 5))) n: 7 from: t}) 'r)
+;; a function an argument's run gives is no numeric operand, on either route;
+;; count counts it as one value
+(at (select {r: (sum (eval +)) from: t}) 'r) !- type
+(at (select {r: (sum (eval +)) n: 7 from: t}) 'r) !- type
+(at (select {r: (prod (eval +)) from: t}) 'r) !- type
+(at (select {r: (prod (eval +)) n: 7 from: t}) 'r) !- type
+(at (select {r: (avg (eval +)) from: t}) 'r) !- type
+(at (select {r: (avg (eval +)) n: 7 from: t}) 'r) !- type
+(at (select {r: (min (eval +)) from: t}) 'r) !- type
+(at (select {r: (min (eval +)) n: 7 from: t}) 'r) !- type
+(at (select {r: (max (eval +)) from: t}) 'r) !- type
+(at (select {r: (max (eval +)) n: 7 from: t}) 'r) !- type
+(at (select {r: (sum (eval (fn [x] x))) from: t}) 'r) !- type
+(at (select {r: (sum (eval (fn [x] x))) n: 7 from: t}) 'r) !- type
+(at (select {r: (prod (eval (fn [x] x))) from: t}) 'r) !- type
+(at (select {r: (avg (eval (fn [x] x))) from: t}) 'r) !- type
+(at (select {r: (min (eval (fn [x] x))) from: t}) 'r) !- type
+(at (select {r: (max (eval (fn [x] x))) from: t}) 'r) !- type
+(at (select {r: (max (eval (fn [x] x))) n: 7 from: t}) 'r) !- type
+(at (select {r: (sum (eval +)) from: t where: (> v 2)}) 'r) !- type
+(at (select {r: (count (eval (fn [x] x))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (fn [x] x))) n: 7 from: t}) 'r) -- [1]
+;; avg and med read one row of the atom: a date's is its day number, as a
+;; date column's is, alone, beside n: 7, beside a column and under where:
+(set E (table [v] (list [2024.01.01 2024.01.01 2024.01.01 2024.01.01])))
+(at (select {r: (avg v) from: E}) 'r) -- [8766.0]
+(at (select {r: (med v) from: E}) 'r) -- [8766.0]
+(at (select {r: (avg (eval 2024.01.01)) from: t}) 'r) -- [8766.0]
+(at (select {r: (avg (eval 2024.01.01)) n: 7 from: t}) 'r) -- [8766.0]
+(at (select {r: (med (eval 2024.01.01)) from: t}) 'r) -- [8766.0]
+(at (select {r: (med (eval 2024.01.01)) n: 7 from: t}) 'r) -- [8766.0]
+(at (select {r: (med (eval 2024.01.01)) w: v from: t}) 'r) -- [8766.0 8766.0 8766.0 8766.0]
+(at (select {r: (avg (eval 2024.01.01)) from: t where: (> v 2)}) 'r) -- [8766.0]
+(at (select {r: (avg (eval 2024.01.01)) n: 7 from: t where: (> v 2)}) 'r) -- [8766.0]
+(at (select {r: (med (eval 2024.01.01)) n: 7 from: t where: (> v 2)}) 'r) -- [8766.0]
+(at (select {r: (avg (eval 2024.01.01)) n: 7 from: t where: (> v 9)}) 'r) -- [0Nf]
+(at (select {r: (avg (eval 12:00:00.000)) from: t}) 'r) -- (at (select {r: (avg 12:00:00.000) from: t}) 'r)
+(at (select {r: (med (eval 12:00:00.000)) n: 7 from: t}) 'r) -- (at (select {r: (med 12:00:00.000) n: 7 from: t}) 'r)
+(at (select {r: (avg (+ 2024.01.01 (first (rand 1 1)))) n: 7 from: t}) 'r) -- [8766.0]
+(at (select {r: (avg (eval 5)) n: 7 from: t}) 'r) -- [5.0]
+(at (select {r: (med (eval 1.5)) n: 7 from: t}) 'r) -- [1.5]
+;; first of text a call gives is its first character, alone as beside n: 7
+(at (select {r: (first (eval "abc")) from: t}) 'r) -- ["a"]
+(at (select {r: (first (eval "abc")) n: 7 from: t}) 'r) -- ["a"]
+(at (select {r: (first (eval {a: 1 b: 2})) from: t}) 'r) !- type
+;; an atom reduced from the rows is one value, not one a row: as without the
+;; eval, as in update, whatever the other outputs; over no row the argument
+;; is not run, so the aggregate is of no value, as alone
+(at (select {r: (sum (at v (eval 0))) from: t}) 'r) -- [1]
+(at (select {r: (sum (at v (eval 0))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (sum (at v (eval 0))) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (sum (at v (eval 0))) s: (sum v) from: t}) 'r) -- [1]
+(at (update {r: (sum (at v (eval 0))) from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (sum (at v (eval 0))) from: t where: (> v 2)}) 'r) -- [3]
+(at (select {r: (sum (at v (eval 0))) n: 7 from: t where: (> v 2)}) 'r) -- [3]
+(at (select {r: (sum (at v (eval 0))) from: e}) 'r) -- [0]
+(at (select {r: (sum (at v (eval 0))) n: 7 from: e}) 'r) -- [0]
+(at (select {r: (count (at v (eval 0))) from: t}) 'r) -- [1]
+(at (select {r: (count (at v (eval 0))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (count (at v (eval 0))) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (count (at v (eval 0))) s: (sum v) from: t}) 'r) -- [1]
+(at (update {r: (count (at v (eval 0))) from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (count (at v (eval 0))) from: t where: (> v 2)}) 'r) -- [1]
+(at (select {r: (count (at v (eval 0))) n: 7 from: t where: (> v 2)}) 'r) -- [1]
+(at (select {r: (count (at v (eval 0))) from: e}) 'r) -- [0]
+(at (select {r: (count (at v (eval 0))) n: 7 from: e}) 'r) -- [0]
+(at (select {r: (sum (fold + (+ v (eval 0)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (+ v (eval 0)))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (+ v (eval 0)))) w: v from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (sum (fold + (+ v (eval 0)))) s: (sum v) from: t}) 'r) -- [10]
+(at (update {r: (sum (fold + (+ v (eval 0)))) from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (sum (fold + (+ v (eval 0)))) from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (fold + (+ v (eval 0)))) n: 7 from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (fold + 10 (+ v (eval 0)))) from: t}) 'r) -- [20]
+(at (select {r: (sum (fold + 10 (+ v (eval 0)))) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (fold + 10 (+ v (eval 0)))) w: v from: t}) 'r) -- [20 20 20 20]
+(at (select {r: (sum (fold + 10 (+ v (eval 0)))) s: (sum v) from: t}) 'r) -- [20]
+(at (update {r: (sum (fold + 10 (+ v (eval 0)))) from: t}) 'r) -- [20 20 20 20]
+(at (select {r: (sum (fold + 10 (+ v (eval 0)))) from: t where: (> v 2)}) 'r) -- [17]
+(at (select {r: (sum (fold + 10 (+ v (eval 0)))) n: 7 from: t where: (> v 2)}) 'r) -- [17]
+(at (select {r: (sum (fold + 10 (+ v (eval 0)))) from: e}) 'r) -- [0]
+(at (select {r: (sum (fold + 10 (+ v (eval 0)))) n: 7 from: e}) 'r) -- [0]
+(at (select {r: (count (find v (eval 2))) from: t}) 'r) -- [1]
+(at (select {r: (count (find v (eval 2))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (count (find v (eval 2))) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (count (find v (eval 2))) s: (sum v) from: t}) 'r) -- [1]
+(at (update {r: (count (find v (eval 2))) from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (count (find v (eval 2))) from: t where: (> v 2)}) 'r) -- [1]
+(at (select {r: (count (find v (eval 2))) n: 7 from: t where: (> v 2)}) 'r) -- [1]
+(at (select {r: (count (find v (eval 2))) from: e}) 'r) -- [0]
+(at (select {r: (count (find v (eval 2))) n: 7 from: e}) 'r) -- [0]
+(at (select {r: (count (in (eval 2) v)) from: t}) 'r) -- [1]
+(at (select {r: (count (in (eval 2) v)) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (count (in (eval 2) v)) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (count (in (eval 2) v)) s: (sum v) from: t}) 'r) -- [1]
+(at (update {r: (count (in (eval 2) v)) from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (count (in (eval 2) v)) from: t where: (> v 2)}) 'r) -- [1]
+(at (select {r: (count (in (eval 2) v)) n: 7 from: t where: (> v 2)}) 'r) -- [1]
+(at (select {r: (count (in (eval 2) v)) from: e}) 'r) -- [0]
+(at (select {r: (count (in (eval 2) v)) n: 7 from: e}) 'r) -- [0]
+(at (select {r: (count (at (scan + (+ v (eval 0))) 1)) from: t}) 'r) -- [1]
+(at (select {r: (count (at (scan + (+ v (eval 0))) 1)) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (count (at (scan + (+ v (eval 0))) 1)) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (count (at (scan + (+ v (eval 0))) 1)) s: (sum v) from: t}) 'r) -- [1]
+(at (update {r: (count (at (scan + (+ v (eval 0))) 1)) from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (count (at (scan + (+ v (eval 0))) 1)) from: t where: (> v 2)}) 'r) -- [1]
+(at (select {r: (count (at (scan + (+ v (eval 0))) 1)) n: 7 from: t where: (> v 2)}) 'r) -- [1]
+(at (select {r: (count (at (scan + (+ v (eval 0))) 1)) from: e}) 'r) -- [0]
+(at (select {r: (count (at (scan + (+ v (eval 0))) 1)) n: 7 from: e}) 'r) -- [0]
+(at (select {r: (avg (at v (eval 0))) from: t}) 'r) -- [1.0]
+(at (select {r: (avg (at v (eval 0))) n: 7 from: t}) 'r) -- [1.0]
+(at (select {r: (avg (at v (eval 0))) w: v from: t}) 'r) -- [1.0 1.0 1.0 1.0]
+(at (select {r: (avg (at v (eval 0))) s: (sum v) from: t}) 'r) -- [1.0]
+(at (update {r: (avg (at v (eval 0))) from: t}) 'r) -- [1.0 1.0 1.0 1.0]
+(at (select {r: (avg (at v (eval 0))) from: t where: (> v 2)}) 'r) -- [3.0]
+(at (select {r: (avg (at v (eval 0))) n: 7 from: t where: (> v 2)}) 'r) -- [3.0]
+(at (select {r: (avg (at v (eval 0))) from: e}) 'r) -- [0Nf]
+(at (select {r: (avg (at v (eval 0))) n: 7 from: e}) 'r) -- [0Nf]
+;; through a helper too: a reduction that reads the column is one value
+(set G (fn [x] x))
+(at (select {r: (sum (fold + (eval 0) (G v))) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval 0) (G v))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval 0) (G v))) from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (fold + (eval 0) (G v))) n: 7 from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (fold + (G (+ v (eval 0))))) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (G (+ v (eval 0))))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (G (+ v (eval 0))))) w: v from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (sum (fold + (G (+ v (eval 0))))) from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (fold + (G (+ v (eval 0))))) n: 7 from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (at (G v) (eval 0))) from: t}) 'r) -- [1]
+(at (select {r: (sum (at (G v) (eval 0))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (sum (at (G v) (eval 0))) from: t where: (> v 2)}) 'r) -- [3]
+(at (select {r: (sum (at (G v) (eval 0))) n: 7 from: t where: (> v 2)}) 'r) -- [3]
+(at (select {r: (count (at (G v) (eval 0))) from: t}) 'r) -- [1]
+;; a helper's atom that reads no column still stands for every row
+(at (select {r: (sum (G (eval 5))) from: t}) 'r) -- [20]
+(at (select {r: (sum (G (eval 5))) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (count (G (eval 'b))) from: t}) 'r) -- [4]
+(at (select {r: (count (G (eval 'b))) n: 7 from: t}) 'r) -- [4]
+;; beside a random atom that picks the row, and inside arithmetic
+(at (select {r: (count (at v (first (rand 1 2)))) from: t}) 'r) -- [1]
+(at (select {r: (count (at v (first (rand 1 2)))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (+ v (sum (at v (eval 0)))) from: t}) 'r) -- [2 3 4 5]
+(at (update {r: (+ v (sum (at v (eval 0)))) from: t}) 'r) -- [2 3 4 5]
+;; an aggregate's value, first and last too, is an atom for every row: the
+;; rule reads the query's own first, not the call it is rewritten to
+(at (select {r: (count (first (distinct (+ v (eval 0))))) from: t}) 'r) -- [4]
+(at (select {r: (count (first (distinct (+ v (eval 0))))) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (first (distinct (+ v (eval 0))))) w: v from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (count (first (distinct (+ v (eval 0))))) s: (sum v) from: t}) 'r) -- [4]
+(at (update {r: (count (first (distinct (+ v (eval 0))))) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (count (first (distinct (+ v (eval 0))))) from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (count (first (distinct (+ v (eval 0))))) n: 7 from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (count (first (distinct (+ v (eval 0))))) from: e}) 'r) -- [0]
+(at (select {r: (count (first (distinct (+ v (eval 0))))) n: 7 from: e}) 'r) -- [0]
+(at (select {r: (count (last (+ v (eval 0)))) from: t}) 'r) -- [4]
+(at (select {r: (count (last (+ v (eval 0)))) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (last (+ v (eval 0)))) w: v from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (count (last (+ v (eval 0)))) s: (sum v) from: t}) 'r) -- [4]
+(at (update {r: (count (last (+ v (eval 0)))) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (count (last (+ v (eval 0)))) from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (count (last (+ v (eval 0)))) n: 7 from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (count (last (+ v (eval 0)))) from: e}) 'r) -- [0]
+(at (select {r: (count (last (+ v (eval 0)))) n: 7 from: e}) 'r) -- [0]
+(at (select {r: (sum (first (+ v (eval 0)))) from: t}) 'r) -- [4]
+(at (select {r: (sum (first (+ v (eval 0)))) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (sum (first (+ v (eval 0)))) w: v from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (sum (first (+ v (eval 0)))) s: (sum v) from: t}) 'r) -- [4]
+(at (update {r: (sum (first (+ v (eval 0)))) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (sum (first (+ v (eval 0)))) from: t where: (> v 2)}) 'r) -- [6]
+(at (select {r: (sum (first (+ v (eval 0)))) n: 7 from: t where: (> v 2)}) 'r) -- [6]
+(at (select {r: (sum (first (+ v (eval 0)))) from: e}) 'r) -- [0]
+(at (select {r: (sum (first (+ v (eval 0)))) n: 7 from: e}) 'r) -- [0]
+;; a column read by a quoted name, (resolve 'v) or (eval 'v), is the
+;; column as v is: a reduction of it is one value, not one a row
+(at (select {r: (count (at (resolve 'v) (eval 0))) from: t}) 'r) -- [1]
+(at (select {r: (count (at (resolve 'v) (eval 0))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (count (at (resolve 'v) (eval 0))) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (count (at (resolve 'v) (eval 0))) s: (sum v) from: t}) 'r) -- [1]
+(at (select {r: (count (at (resolve 'v) (eval 0))) from: t where: (> v 2)}) 'r) -- [1]
+(at (select {r: (count (at (resolve 'v) (eval 0))) n: 7 from: t where: (> v 2)}) 'r) -- [1]
+(at (select {r: (count (at (resolve 'v) (eval 0))) from: e}) 'r) -- [0]
+(at (select {r: (count (at (resolve 'v) (eval 0))) n: 7 from: e}) 'r) -- [0]
+(at (select {r: (count (at v (eval 0))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (sum (fold + (resolve 'v))) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (resolve 'v))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval 'v))) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval 'v))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval (quote v)))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval 'v))) s: (sum v) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval 'v))) w: v from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (sum (fold + (resolve 'v))) from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (fold + (resolve 'v))) n: 7 from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (fold + (eval 'v))) n: 7 from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (at (resolve 'v) 0)) from: t}) 'r) -- [1]
+(at (select {r: (sum (at (resolve 'v) 0)) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (sum (at (eval 'v) 0)) n: 7 from: t}) 'r) -- [1]
+;; a quoted name no column has reads no row: its atom is every row's
+(at (select {r: (sum (fold + (resolve 'B))) from: t}) 'r) -- [96]
+(at (select {r: (sum (fold + (resolve 'B))) n: 7 from: t}) 'r) -- [96]
+;; a name made at run time, (eval (parse "v")), (eval (list 'quote 'v)) or
+;; (eval x), may be a column's: read as the rows, its reduction is one value
+;; on every route, never one a row (10 and 1, not 40 and 4)
+(at (select {r: (sum (fold + (eval (parse "v")))) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval (parse "v")))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval (parse "v")))) w: v from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (sum (fold + (eval (parse "v")))) s: (sum v) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval (list 'quote 'v)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval (list 'quote 'v)))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval (list 'quote 'v)))) w: v from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (sum (fold + (eval (list 'quote 'v)))) s: (sum v) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (resolve (parse "v")))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (at (eval (parse "v")) 0)) from: t}) 'r) -- [1]
+(at (select {r: (sum (at (eval (parse "v")) 0)) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (sum (at (eval (parse "v")) 0)) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (sum (at (eval (parse "v")) 0)) s: (sum v) from: t}) 'r) -- [1]
+(at (select {r: (sum (at (eval (list 'quote 'v)) 0)) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (sum (fold + (eval (parse "v")))) n: 7 from: t where: (> v 2)}) 'r) -- [7]
+(set x 'v)
+(at (select {r: (sum (fold + (eval x))) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval x))) n: 7 from: t}) 'r) -- [10]
+((fn [y] (at (select {r: (sum (fold + (eval y))) n: 7 from: t}) 'r)) 'v) -- [10]
+;; controls: a literal value names no column, its atom is every row's
+(at (select {r: (sum (fold + (eval [1 2]))) n: 7 from: t}) 'r) -- [12]
+(at (select {r: (count (eval "v")) n: 7 from: t}) 'r) -- [1]
+;; alone, the argument binds the columns it names, not every column of a
+;; wide table; a name made at run time, a helper or a lexical local is
+;; still found (#3164)
+(set W (table (map (fn [i] (as 'sym (format "c%" i))) (til 2000)) (map (fn [i] (til 10)) (til 2000))))
+(set W4 (table (map (fn [i] (as 'sym (format "c%" i))) (til 4)) (map (fn [i] (til 10)) (til 4))))
+(set narrow (at (.mem.ts (select {r: (count (eval 'b)) from: W4})) 'allocated-bytes))
+(< (at (.mem.ts (select {r: (count (eval 'b)) from: W})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (count (eval 'c1)) from: W})) 'allocated-bytes) (* 4 narrow)) -- true
+(at (select {r: (count (eval 'b)) from: W}) 'r) -- [10]
+(at (select {r: (sum (eval 'c1999)) from: W}) 'r) -- [45]
+(at (select {r: (sum (fold + (eval 'c1999))) from: W}) 'r) -- [45]
+(at (select {r: (sum (fold + (eval (parse "c1999")))) from: W}) 'r) -- [45]
+(at (select {r: (sum (* c0 (first (rand 1 1)))) from: W}) 'r) -- [0]
+(set G (fn [] (eval (parse "c7"))))
+(at (select {r: (sum (+ (G) (eval 0))) from: W}) 'r) -- [45]
+((fn [c3] (at (select {r: (count (eval 'c3)) from: W}) 'r)) [1 2]) -- [10]
+((fn [k] (at (select {r: (count (eval 'k)) from: W}) 'r)) [1 2]) -- [10]
+;; a name made at run time that names no column is found as eval finds it,
+;; a local or a global: its reduction, an atom, is every row's
+((fn [k] (at (select {r: (sum (fold + (eval (parse "k")))) from: W}) 'r)) [1 2]) -- [30]
+((fn [k] (at (select {r: (sum (fold + (eval (parse "k")))) n: 7 from: W}) 'r)) [1 2]) -- [30]
+(set K [1 2])
+(at (select {r: (sum (fold + (eval (parse "K")))) from: W}) 'r) -- [30]
+(at (select {r: (sum (fold + (eval (parse "K")))) n: 7 from: W}) 'r) -- [30]
+;; one made at run time whose text reduces a column is that one value
+(at (select {r: (sum (eval (parse "(fold + c3)"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (parse "(fold + c3)"))) from: W}) 'r) -- [45]
+;; whether an argument read the rows is what its run read, counted per
+;; aggregate argument: never the length of what it gives, nor a name it
+;; spells; over no row it is not run at all (review of #3164)
+(set t3 (table [v] (list [1 2 3])))
+;; over no row, filtered or physically empty, an effect or an error in
+;; the argument stays dormant, alone and beside another output
+(set N 0)
+(at (select {r: (count (eval (set N 1))) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (count (eval (set N 1))) n: 7 from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (eval (set N 1))) n: 7 from: e}) 'r) -- [0]
+(at (select {r: (count (eval (set N 1))) from: e}) 'r) -- [0]
+(at (select {r: (sum (+ (at (eval (parse "v")) 0) (eval (set N 1)))) n: 7 from: e}) 'r) -- [0]
+N -- 0
+(at (select {r: (count (eval (raise 'x))) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (count (eval (raise 'x))) n: 7 from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (count (eval (raise 'x))) from: e}) 'r) -- [0]
+(at (select {r: (count (eval (raise 'x))) n: 7 from: e}) 'r) -- [0]
+(at (select {r: (count (eval (raise 'x))) n: 7 from: t}) 'r) !- domain
+;; a value as long as the table is no column: the parsed addition is
+;; three elements, K three numbers, over three rows
+(at (select {r: (sum (eval (parse "(+ 2 3)"))) from: t3}) 'r) -- [15]
+(at (select {r: (sum (eval (parse "(+ 2 3)"))) n: 7 from: t3}) 'r) -- [15]
+(at (select {r: (sum (eval (parse "(+ 2 3)"))) n: 7 from: t where: (> v 1)}) 'r) -- [15]
+(at (select {r: (sum (eval (parse "(+ 2 3)"))) n: 7 from: t}) 'r) -- [20]
+(set K [7 8 9])
+(at (select {r: (sum (fold + (eval K))) from: t3}) 'r) -- [72]
+(at (select {r: (sum (fold + (eval K))) n: 7 from: t3}) 'r) -- [72]
+(at (select {r: (sum (fold + (eval K))) n: 7 from: t}) 'r) -- [96]
+(at (select {r: (count (eval K)) n: 7 from: t3}) 'r) -- [3]
+(at (select {r: (count (eval K)) n: 7 from: t}) 'r) -- [3]
+(at (update {r: (sum (fold + (eval K))) from: t3}) 'r) -- [72 72 72]
+;; a lexical v is no read of the column v; the quoted name is the column
+((fn [v] (at (select {r: (sum (eval (parse "v"))) from: t}) 'r)) 5) -- [20]
+((fn [v] (at (select {r: (sum (eval (parse "v"))) n: 7 from: t}) 'r)) 5) -- [20]
+((fn [v] (at (select {r: (sum (eval (parse "v"))) w: v from: t}) 'r)) 5) -- [20 20 20 20]
+((fn [k] (at (select {r: (sum (eval (parse "k"))) n: 7 from: t}) 'r)) 5) -- [20]
+((fn [v] (at (update {r: (sum (eval (parse "v"))) from: t}) 'r)) 5) -- [20 20 20 20]
+((fn [v] (at (select {r: (sum (resolve 'v)) n: 7 from: t}) 'r)) 5) -- [10]
+;; a nested aggregate's reads are its own, in either operand order, and
+;; a dynamic read inside first is first's, as a quoted one is
+(at (select {r: (sum (+ (at (eval (parse "v")) 0) (count (eval 5)))) from: t}) 'r) -- [5]
+(at (select {r: (sum (+ (count (eval 5)) (at (eval (parse "v")) 0))) from: t}) 'r) -- [5]
+(at (select {r: (sum (+ (at (eval (parse "v")) 0) (count (eval 5)))) n: 7 from: t}) 'r) -- [5]
+(at (select {r: (sum (+ (count (eval 5)) (at (eval (parse "v")) 0))) n: 7 from: t}) 'r) -- [5]
+(at (select {r: (sum (+ (at (eval (parse "v")) 0) (count (eval 5)))) n: 7 from: t3}) 'r) -- [4]
+(at (select {r: (sum (+ (count (eval 5)) (at (eval (parse "v")) 0))) n: 7 from: t3}) 'r) -- [4]
+(at (select {r: (sum (+ (at (eval 'v) 0) (count (eval 5)))) n: 7 from: t}) 'r) -- [5]
+(at (select {r: (count (first (eval (parse "v")))) from: t}) 'r) -- [4]
+(at (select {r: (count (first (eval (parse "v")))) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (first (eval 'v))) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (first (eval 'v))) from: t}) 'r) -- [4]
+(at (select {r: (count (eval (parse "v"))) n: 7 from: t}) 'r) -- [4]
+;; an inner aggregate that raised under a try keeps its reads
+(at (select {r: (sum (try (count (do (eval (parse "v")) (raise 'x))) (fn [x] 5))) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (try (count (do (eval (parse "v")) (raise 'x))) (fn [x] 5))) from: t}) 'r) -- [20]
+;; resolve of one or two arguments, a literal or a computed name
+(at (select {r: (sum (fold + (resolve 0 'v))) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (resolve 0 'v))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (resolve 0 (parse "v")))) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (resolve 0 (parse "v")))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (resolve 'v))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (resolve (parse "v")))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval (parse "v")))) from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval (parse "v")))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (fold + (eval (list 'quote 'v)))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (at (eval (parse "v")) 0)) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (sum (at (eval (parse "v")) 0)) s: (sum v) from: t}) 'r) -- [1]
+(at (select {r: (sum (at (eval (parse "v")) 0)) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (count (select {x: (eval (parse "v")) from: t})) n: 7 from: t}) 'r) -- [4]
+;; a nested query's reads are its own: its planning finds a column of its
+;; own table named as the outer's, and its run may be over the outer's own
+;; table, yet the outer argument read no row; 3 rows of u counted for each
+;; of t's 4, as for X, whose column has another name, and as update gives
+(set u (table [v] (list [1 2 3])))
+(set X (table [x] (list [1 2 3])))
+(at (select {r: (sum (eval (parse "(count (select {y: v from: u}))"))) from: t}) 'r) -- [12]
+(at (select {r: (sum (eval (parse "(count (select {y: v from: u}))"))) n: 7 from: t}) 'r) -- [12]
+(at (update {r: (sum (eval (parse "(count (select {y: v from: u}))"))) from: t}) 'r) -- [12 12 12 12]
+(at (select {r: (sum (eval (parse "(count (select {y: x from: X}))"))) from: t}) 'r) -- [12]
+(at (select {r: (sum (eval (parse "(count (select {y: x from: X}))"))) n: 7 from: t}) 'r) -- [12]
+(at (select {r: (sum (eval (parse "(count (select {y: v from: t}))"))) from: t}) 'r) -- [16]
+(at (select {r: (sum (eval (parse "(count (select {y: v from: t}))"))) n: 7 from: t}) 'r) -- [16]
+(at (update {r: (sum (eval (parse "(count (select {y: v from: t}))"))) from: t}) 'r) -- [16 16 16 16]
+(at (select {r: (sum (eval (parse "(count (update {y: v from: u}))"))) n: 7 from: t}) 'r) -- [12]
+(at (select {r: (sum (eval (parse "(sum (at (select {y: (eval 'v) from: t}) 'y))"))) n: 7 from: t}) 'r) -- [40]
+;; a read in a body whose error try catches decides nothing: the handler's
+;; atom stands for every row, as update gives, the tree-walked, the parsed
+;; and the compiled try alike; a read whose value do drops is no read either
+(at (select {r: (sum (try (+ (eval 'v) (raise 'z)) (fn [x] 5))) from: t}) 'r) -- [20]
+(at (select {r: (sum (try (+ (eval 'v) (raise 'z)) (fn [x] 5))) n: 7 from: t}) 'r) -- [20]
+(at (update {r: (sum (try (+ (eval 'v) (raise 'z)) (fn [x] 5))) from: t}) 'r) -- [20 20 20 20]
+(at (select {r: (sum (try (+ (eval 'v) (raise 'z)) 5)) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (try (eval (parse "(+ v (raise 'z))")) (fn [x] 5))) from: t}) 'r) -- [20]
+(at (select {r: (sum (try (eval (parse "(+ v (raise 'z))")) (fn [x] 5))) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (eval (parse "((fn [] (try (+ (eval 'v) (raise 'z)) 5)))"))) from: t}) 'r) -- [20]
+(at (select {r: (sum (eval (parse "((fn [] (try (+ (eval 'v) (raise 'z)) 5)))"))) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (do (eval 'v) 5)) n: 7 from: t}) 'r) -- [20]
+;; a try whose body succeeds keeps its read: the column's sum
+(at (select {r: (sum (try (eval 'v) (fn [x] 5))) n: 7 from: t}) 'r) -- [10]
+;; eval of a quoted name no column has is that symbol, whatever the name
+;; holds: an atom, the row count; the text "D" is the dict, three keys
+(set D (dict [a b c] [1 2 3]))
+(at (select {r: (count (eval 'D)) from: t}) 'r) -- [4]
+(at (select {r: (count (eval 'D)) n: 7 from: t}) 'r) -- [4]
+(at (update {r: (count (eval 'D)) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (count (eval (parse "D"))) from: t}) 'r) -- [3]
+(at (select {r: (count (eval (parse "D"))) n: 7 from: t}) 'r) -- [3]
+(at (update {r: (count (eval (parse "D"))) from: t}) 'r) -- [3 3 3 3]
+(at (select {r: (count (resolve 'D)) n: 7 from: t}) 'r) -- [3]
+;; a nested query reading a column of the outer query its own table lacks
+;; reads the outer's rows: the reduction is one value, 10 (7 kept by
+;; where:), never repeated per row; only its planning's look at the name
+;; reads nothing (review of revision 10)
+(at (select {r: (sum (eval (parse "(fold + (at (select {y: v from: X}) 'y))"))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(fold + (at (select {y: v from: X}) 'y))"))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(fold + (at (select {y: v from: X}) 'y))"))) w: v from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (sum (eval (parse "(fold + (at (select {y: v from: X}) 'y))"))) n: 7 from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (eval (parse "(fold + (at (select {y: x from: X}) 'y))"))) n: 7 from: t}) 'r) -- [24]
+;; the same in a lambda, compiled: a column the closure captured is the
+;; outer query's, never a local hiding the nested table's own column of its
+;; name; read, it is the outer's rows
+(at (select {r: (sum (eval (parse "((fn [] (count (select {y: v from: u}))))"))) from: t}) 'r) -- [12]
+(at (select {r: (sum (eval (parse "((fn [] (count (select {y: v from: u}))))"))) n: 7 from: t}) 'r) -- [12]
+(at (select {r: (sum (eval (parse "((fn [] (count (select {y: x from: X}))))"))) n: 7 from: t}) 'r) -- [12]
+(at (select {r: (sum (eval (parse "((fn [] (fold + (at (select {y: v from: X}) 'y))))"))) n: 7 from: t}) 'r) -- [10]
+((fn [v] (count (select {y: v from: u}))) [9 9 9 9 9]) -- 5
+;; what a failed try body read counts when the handler sees what it raised,
+;; or the body kept it in a global; not when the handler ignores the error
+(at (select {r: (sum (try (+ v (raise 'z)) (fn [x] (eval 5)))) from: t}) 'r) -- [20]
+(at (select {r: (sum (try (+ v (raise 'z)) (fn [x] (eval 5)))) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (try (+ v (eval (raise 'z))) 5)) from: t}) 'r) -- [20]
+(at (select {r: (sum (try (+ v (eval (raise 'z))) 5)) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (try (raise (eval 'v)) (fn [x] (fold + x)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (try (raise (eval 'v)) (fn [x] (fold + x)))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "((fn [] (try (raise (eval 'v)) (fn [x] (fold + x)))))"))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "((fn [] (try (+ (eval 'v) (raise 'z)) (fn [x] 5))))"))) n: 7 from: t}) 'r) -- [20]
+(set N 0)
+(at (select {r: (sum (try (do (set N (fold + (eval 'v))) (raise 'z)) (fn [x] N))) n: 7 from: t}) 'r) -- [10]
+N -- 10
+;; over no row the argument does not run beside another output either
+(set N 0)
+(at (select {r: (count (find v (eval (set N 1)))) n: 7 from: e}) 'r) -- [0]
+(at (select {r: (count (find v (eval (set N 1)))) from: e}) 'r) -- [0]
+(at (select {r: (count (find v (eval (set N 1)))) n: 7 from: t where: (> v 9)}) 'r) -- [0]
+N -- 0
+
+;; a closure's capture of a column past the 64 slots its frame marks is
+;; still a read of that column: the sum of c64, not ten times it
+(set W66 (table (map (fn [i] (as 'sym (format "c%" i))) (til 66)) (map (fn [i] (til 10)) (til 66))))
+(at (select {r: (sum (eval (parse "((fn [] (fold + c63)))"))) n: 7 from: W66}) 'r) -- [45]
+(at (select {r: (sum (eval (parse "((fn [] (fold + c64)))"))) n: 7 from: W66}) 'r) -- [45]
+(at (select {r: (sum (eval (parse "((fn [] (fold + c65)))"))) n: 7 from: W66}) 'r) -- [45]
+(at (select {r: (sum (eval (parse "((fn [] (fold + c65)))"))) from: W66}) 'r) -- [45]
+(at (select {r: (sum (eval (parse "(do (set F (fn [] (fold + c65))) (F) (F))"))) n: 7 from: W66}) 'r) -- [45]
+(at (select {r: (sum (eval (parse "((fn [] (+ 0 5)))"))) n: 7 from: W66}) 'r) -- [50]
+
+;; a nested query's aggregate that reads the outer query's column reads
+;; the outer rows, in either operand order and under where:
+(set X (table [x] (list [1 2 3 4])))
+(set X2 (table [x] (list [1 2])))
+(set NA "(fold + (at (select {y: (sum (+ v (eval 0))) from: X}) 'y))")
+(set NB "(fold + (at (select {y: (sum (+ (eval 0) v)) from: X}) 'y))")
+(set NC "(fold + (at (select {y: (sum (+ v (eval 0))) from: X2}) 'y))")
+(at (select {r: (sum (eval (parse NA))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse NA))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse NB))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse NC))) n: 7 from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (eval (parse NC))) from: t where: (> v 2)}) 'r) -- [7]
+
+;; text in a handler that never reads its error is data: the body's reads
+;; go, so the handler's value stands for every row; code that may read the
+;; error by name keeps them
+(set TH "((fn [] (try (+ (eval 'v) (raise 'z)) (fn [x] (count \"hello\")))))")
+(at (select {r: (sum (try (+ (eval 'v) (raise 'z)) (fn [x] (count "hello")))) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (try (+ (eval 'v) (raise 'z)) (fn [x] (count "hello")))) from: t}) 'r) -- [20]
+(at (select {r: (sum (try (+ (eval 'v) (raise 'z)) (fn [x] (count [a b c d e])))) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (eval (parse TH))) n: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (try (+ (eval 'v) (raise 'z)) (fn [x] (eval (parse "(count x)"))))) n: 7 from: t}) 'r) -- [1]
+
+;; sum, prod and the deviations of a repeated atom beside another output:
+;; the builtins' answers over the rows, without making them
+(set T5 (table [i] (list (til 500000))))
+(set bytes (fn [m] (at m 'allocated-bytes)))
+(< (bytes (.mem.ts (select {r: (sum (eval 0.1)) n: 7 from: T5}))) 1000000) -- true
+(< (bytes (.mem.ts (select {r: (prod (eval 1.000001)) n: 7 from: T5}))) 1000000) -- true
+(< (bytes (.mem.ts (select {r: (prod (eval 1)) n: 7 from: T5}))) 1000000) -- true
+(< (bytes (.mem.ts (select {r: (var (eval 1.1)) n: 7 from: T5}))) 1000000) -- true
+(< (bytes (.mem.ts (select {r: (sum (eval 0.1)) from: T5}))) 1000000) -- true
+(set T16 (table [i] (list (til 16384))))
+(ser (at (select {r: (prod (eval 1.000001)) n: 7 from: T16}) 'r)) -- (ser (enlist (prod (take 1.000001 16384))))
+(ser (at (select {r: (sum (eval 0.1)) n: 7 from: T16}) 'r)) -- (ser (enlist (sum (take 0.1 16384))))
+(at (select {r: (prod (eval 3)) n: 7 from: t}) 'r) -- [81]
+(at (select {r: (prod (eval 1.5)) n: 7 from: t}) 'r) -- [5.0625]
+(at (select {r: (var (eval 1.1)) n: 7 from: t}) 'r) -- [0.0]
+(at (select {r: (stddev (eval 1.1)) n: 7 from: t}) 'r) -- [0.0]
+(at (select {r: (prod (eval 0Nf)) n: 7 from: t}) 'r) -- [1.0]
+(at (select {r: (sum (eval 0Nl)) n: 7 from: t}) 'r) -- [0]
+(at (select {r: (sum (eval true)) n: 7 from: t}) 'r) -- [4]
+(at (select {r: (prod (eval 2)) n: 7 from: t where: (> v 1)}) 'r) -- [8]
+(at (select {r: (prod (eval 2)) n: 7 from: e}) 'r) -- [1]
+(try (select {r: (sum (eval null)) n: 7 from: t}) (fn [x] (at x 'code))) -- 'type
+(try (select {r: (prod (eval 'zz)) n: 7 from: t}) (fn [x] (at x 'code))) -- 'type

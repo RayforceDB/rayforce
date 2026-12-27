@@ -1,0 +1,98 @@
+;; @requires: posix  (servers are started through a POSIX shell via .sys.exec)
+;; #1962: .sys.querylog.refusals counts, per logged request, the `access`
+;; errors it made while restricted (-U), whether a `try` caught them or not,
+;; sync and async, with or without an `.ipc.on.async` hook.  Its rows are
+;; the rows of .sys.querylog, in the same order, keyed by seq, a row with
+;; none included; .sys.querylog keeps its columns and its status.  Fixtures
+;; use the rf_test_qlf1962 prefix.
+(.sys.exec "rm -rf rf_test_qlf1962; mkdir -p rf_test_qlf1962") -- 0
+(write "rf_test_qlf1962/boot.rfl" "(set .ipc.on.async (fn [p] (try (eval (parse p)) 0)))\n")
+
+;; ── restricted, no hook ─────────────────────────────────────────────
+(.sys.exec "test/serve.sh --listen rf_test_qlf1962/a -U pw -Q 1") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_qlf1962/a/port")) ":u:pw"))))
+;; the stats query is logged under the seq it answers; the rows after it
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+;; caught: the request answers and ends ok, its refusal is counted
+(.ipc.send h "(try (set x 1) 0)") -- 0
+(.ipc.send h "(+ 2 2)") -- 4
+;; uncaught, sync and async
+(.ipc.send h "(set x 1)") !- access
+(.ipc.post h "(set y 2)")
+;; two refusals in one request, both caught
+(.ipc.send h "(+ (try (set x 1) 1) (try (set y 2) 2))") -- 3
+;; a caught refusal and another kind of error
+(.ipc.send h "(try (+ 1 'a) 0)") -- 0
+;; an async request whose refusal is caught
+(.ipc.post h "(try (set y 2) 0)")
+(.ipc.send h "(+ 3 3)") -- 6
+;; both views read in one request, so they see the same rows
+(set QR (.ipc.send h (format "(list (.sys.querylog %) (.sys.querylog.refusals %))" s0 s0)))
+(set Q (at QR 0))
+(set R (at QR 1))
+(at Q 'status) -- ['ok 'ok 'access 'access 'ok 'ok 'ok 'ok]
+;; the same rows, in the same order, keyed by seq
+(key R) -- ['seq 'refused]
+(at R 'seq) -- (at Q 'seq)
+(at R 'seq) -- (+ s0 (til 8))
+(at R 'refused) -- [1 0 1 1 2 0 1 0]
+;; the count is the request's: the rows after one that refused have none
+(at (at R 'refused) 1) -- 0
+;; no argument: every kept row, as (.sys.querylog) gives them
+(set A (.ipc.send h "(list (at (.sys.querylog) 'seq) (.sys.querylog.refusals))"))
+(at (at A 1) 'seq) -- (at A 0)
+;; past the next seq: empty, with the same columns
+(set E (.ipc.send h "(.sys.querylog.refusals 1000000)"))
+(count E) -- 0
+(key E) -- ['seq 'refused]
+(.ipc.send h "(.sys.querylog.refusals -1)") !- domain
+(.ipc.send h "(.sys.querylog.refusals 1.5)") !- type
+;; the log keeps its nine columns
+(key Q) -- ['seq 'time 'duration-ms 'result-rows 'memory-kib 'workers 'parallelism 'status 'query]
+;; nothing was bound by the refused requests
+(.ipc.send h "(try x 0)") -- 0
+(.ipc.close h)
+
+;; ── restricted, with an async hook that catches what it evaluates ───
+(.sys.exec "test/serve.sh --listen rf_test_qlf1962/b -U pw -Q 1 rf_test_qlf1962/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_qlf1962/b/port")) ":u:pw"))))
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+;; the hook catches the refusal: the row is ok, the refusal is counted
+(.ipc.post h "(set y 2)")
+(.ipc.post h "(+ 1 1)")
+;; sync requests do not go through the async hook
+(.ipc.send h "(set x 1)") !- access
+(.ipc.send h "(+ 2 2)") -- 4
+;; both views read in one request, so they see the same rows
+(set QR (.ipc.send h (format "(list (.sys.querylog %) (.sys.querylog.refusals %))" s0 s0)))
+(set Q (at QR 0))
+(set R (at QR 1))
+(at Q 'query) -- (list "(set y 2)" "(+ 1 1)" "(set x 1)" "(+ 2 2)")
+(at Q 'status) -- ['ok 'ok 'access 'ok]
+(at R 'seq) -- (at Q 'seq)
+(at R 'refused) -- [1 0 1 0]
+(.ipc.close h)
+
+;; ── unrestricted: an access error is not a refusal ──────────────────
+(.sys.exec "test/serve.sh --listen rf_test_qlf1962/c -Q 1") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (trim (read "rf_test_qlf1962/c/port")))))
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+;; server c relays the refusal it gets from restricted server a
+(set relay (format "(do (set g (.ipc.open \"127.0.0.1:%:u:pw\")) (.ipc.send g \"(set x 1)\"))" (trim (read "rf_test_qlf1962/a/port"))))
+(.ipc.send h relay) !- access
+(.ipc.send h "(try (.ipc.send g \"(set x 1)\") 0)") -- 0
+(.ipc.send h "(set z 3)") -- 3
+;; both views read in one request, so they see the same rows
+(set QR (.ipc.send h (format "(list (.sys.querylog %) (.sys.querylog.refusals %))" s0 s0)))
+(set Q (at QR 0))
+(set R (at QR 1))
+(at Q 'status) -- ['access 'ok 'ok]
+(at R 'seq) -- (at Q 'seq)
+(at R 'refused) -- [0 0 0]
+(.ipc.send h "(.ipc.close g)")
+(.ipc.close h)
+
+(.sys.exec "test/serve.sh --stop rf_test_qlf1962/a") -- 0
+(.sys.exec "test/serve.sh --stop rf_test_qlf1962/b") -- 0
+(.sys.exec "test/serve.sh --stop rf_test_qlf1962/c") -- 0
+(.sys.exec "rm -rf rf_test_qlf1962; true") -- 0

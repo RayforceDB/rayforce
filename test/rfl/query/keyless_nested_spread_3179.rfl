@@ -1,0 +1,85 @@
+;; @also-unfused
+;; #3179. The outer aggregate sees one copy of the inner atom per kept row.
+(set t (table [v] (list [1 2 3 4])))
+(set B [7 8 9])
+(select {a: (count (sum B)) b: (count (sum v)) k: 7 from: t}) -- (table [a b k] (list [1] [4] [7]))
+(select {a: (sum (sum v)) from: t}) -- (table [a] (list [40]))
+(select {b: (sum (count v)) from: t}) -- (table [b] (list [16]))
+(select {c: (sum (count B)) from: t}) -- (table [c] (list [12]))
+(select {a: (sum (sum v)) b: (sum (count v)) c: (sum (count B)) s: (sum v) from: t}) -- (table [a b c s] (list [40] [16] [12] [10]))
+(select {a: (sum (sum v)) b: (sum (count v)) c: (sum (count B)) k: 7 from: t}) -- (table [a b c k] (list [40] [16] [12] [7]))
+(select {k: 7 a: (sum (sum v)) b: (sum (count v)) c: (sum (count B)) from: t where: (> v 2)}) -- (table [k a b c] (list [7] [14] [4] [6]))
+(select {a: (sum (sum v)) b: (sum (count v)) c: (sum (count B)) k: 7 from: t where: (> v 4)}) -- (table [a b c k] (list [0] [0] [0] [7]))
+(set rows (table [v a b c] (list [1 2 3 4] [40 40 40 40] [16 16 16 16] [12 12 12 12])))
+(select {v: v a: (sum (sum v)) b: (sum (count v)) c: (sum (count B)) from: t}) -- rows
+(update {a: (sum (sum v)) b: (sum (count v)) c: (sum (count B)) from: t}) -- rows
+(count (select {a: (sum (sum v)) b: (sum (count v)) c: (sum (count B)) v: v from: t where: (> v 4)})) -- 0
+
+;; The independent vector can force fallback. Exercise the DAG separately.
+(select {a: (sum (sum v)) b: (sum (count v)) k: 7 from: t}) -- (table [a b k] (list [40] [16] [7]))
+(select {a: (sum (sum v)) b: (sum (count v)) k: 7 from: t where: (> v 2)}) -- (table [a b k] (list [14] [4] [7]))
+(select {a: (sum (sum v)) x: (+ a 1) k: 7 from: t}) -- (table [a x k] (list [40] [41] [7]))
+(select {a: (count (sum v)) b: (prod (count v)) c: (var (sum v)) k: 7 from: t}) -- (table [a b c k] (list [4] [256] [0.0] [7]))
+
+;; Date arithmetic forces whole-column evaluation.
+(set u (table [v d] (list [1 2 3 4] [2024.01.01 2024.01.02 2024.01.03 2024.01.04])))
+(select {a: (sum (sum v)) b: (sum (count v)) c: (sum (count B)) z: (first (+ d 0)) k: 7 from: u}) -- (table [a b c z k] (list [40] [16] [12] [2024.01.01] [7]))
+(select {a: (sum (sum v)) x: (+ a 1) k: 7 c: (sum (count B)) from: t where: (> v 2)}) -- (table [a x k c] (list [14] [15] [7] [6]))
+(select {a: (sum (sum v)) b: (sum (count v)) c: (sum (count B)) w: v from: t where: (> v 2)}) -- (table [a b c w] (list [14 14] [4 4] [6 6] [3 4]))
+
+;; Builtin aliases spread too. A vector-valued cell stays whole.
+(set S sum)
+(select {a: (S (S v)) k: 7 from: t}) -- (table [a k] (list [40] [7]))
+(select {a: (sum (avg v)) b: (sum (max v)) k: 7 from: t where: (> v 4)}) -- (table [a b k] (list [0.0] [0] [7]))
+(set cells (table [l] (list (list [2 3] [5] [6] [4]))))
+(select {a: (sum (first l)) b: (count (first l)) k: 7 from: cells}) -- (table [a b k] (list [5] [2] [7]))
+(select {a: (count 7) b: (count +) k: 7 from: t}) -- (table [a b k] (list [1] [1] [7]))
+(sum (sum [1 2 3 4])) -- 10
+
+;; Evaluator fallback must finish a lazy reduction of a vector cell.
+(set lc (table [l d] (list (list [1 2] [1 2] [3] [4]) [2024.01.01 2024.01.02 2024.01.03 2024.01.04])))
+(select {r: (sum (first (enlist v))) k: 7 from: t}) -- (table [r k] (list [10] [7]))
+(select {r: (sum (first (enlist v))) w: v from: t}) -- (table [r w] (list [10 10 10 10] [1 2 3 4]))
+(select {r: (prod (first (enlist v))) k: 7 from: t}) -- (table [r k] (list [24] [7]))
+(select {r: (sum (mode l)) k: 7 from: lc}) -- (table [r k] (list [3] [7]))
+(select {r: (sum (first l)) k: 7 z: (first (+ d 0)) from: lc}) -- (table [r k z] (list [3] [7] [2024.01.01]))
+(select {r: (S (first (enlist v))) k: 7 from: t}) -- (table [r k] (list [10] [7]))
+
+;; Inlining a helper must not turn it into a direct nested aggregate.
+(set h (fn [x] (sum x)))
+(set hh (fn [x] (sum (sum x))))
+(at (select {r: (h (sum v)) z: (first (+ d 0)) from: u}) 'r) -- [10]
+(at (select {r: (h (h v)) z: (first (+ d 0)) from: u}) 'r) -- [10]
+(at (select {r: (hh v) z: (first (+ d 0)) from: u}) 'r) -- [10]
+(at (select {r: ((fn [x] (sum x)) (sum v)) z: (first (+ d 0)) from: u}) 'r) -- [10]
+(at (select {r: (sum (h v)) z: (first (+ d 0)) k: 7 from: u}) 'r) -- [10]
+
+;; fv_expr can inline either reduction before select reenters with private
+;; columns. Only the directly written pair spreads, even in the same query.
+(set tot (fn [x] (sum x)))
+(at (select {r: (sum (sum [2 3])) k: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (tot [2 3])) k: 7 from: t}) 'r) -- [5]
+(at (select {r: (tot (sum [2 3])) k: 7 from: t}) 'r) -- [5]
+(at (select {r: (hh [2 3]) k: 7 from: t}) 'r) -- [5]
+(at (select {r: (sum (tot B)) k: 7 from: t}) 'r) -- [24]
+(at (select {r: (sum (tot v)) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (tot [1 2 3 4])) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (tot [1 2 3 4])) k: 7 where: (> v 2) from: t}) 'r) -- [7]
+(at (select {r: (sum (tot [2 3])) w: (take v 2) from: t}) 'r) -- [5 5]
+(select {a: (sum (sum [1 2 3 4])) b: (sum (tot [1 2 3 4])) k: 7 from: t}) -- (table [a b k] (list [40] [10] [7]))
+(select {a: (sum (sum [2 3])) b: (hh [2 3]) z: (first (+ d 0)) k: 7 from: u}) -- (table [a b z k] (list [20] [5] [2024.01.01] [7]))
+
+;; The same outputs inside a lambda.
+((fn [] (at (select {r: (sum (sum [2 3])) k: 7 from: t}) 'r))) -- [20]
+((fn [] (at (select {r: (sum (tot [2 3])) k: 7 from: t}) 'r))) -- [5]
+((fn [] (at (select {r: (tot (sum [2 3])) k: 7 from: t}) 'r))) -- [5]
+((fn [] (at (select {r: (hh [2 3]) k: 7 from: t}) 'r))) -- [5]
+((fn [] (at (select {r: (sum (tot B)) k: 7 from: t}) 'r))) -- [24]
+((fn [] (at (select {r: (sum (tot v)) k: 7 from: t}) 'r))) -- [10]
+((fn [] (at (select {r: (sum (tot [1 2 3 4])) k: 7 where: (> v 2) from: t}) 'r))) -- [7]
+((fn [] (at (select {r: (sum (tot [2 3])) w: (take v 2) from: t}) 'r))) -- [5 5]
+;; Count also spreads nonnumeric atoms beside a scalar.
+(set G (as 'GUID (list "11111111-1111-1111-1111-111111111111" "22222222-2222-2222-2222-222222222222" "33333333-3333-3333-3333-333333333333" "44444444-4444-4444-4444-444444444444")))
+(set T (table [v s d g] (list [1 2 3 4] [aa bb cc dd] [2024.01.01 2024.01.02 2024.01.03 2024.01.04] G)))
+(value (select {a: (count (first s)) b: (count (first d)) c: (count (first g)) k: 7 from: T })) -- (list [4] [4] [4] [7])
+(value (select {a: (count (first s)) b: (count (first d)) c: (count (first g)) k: 7 from: T where: (> v 4)})) -- (list [0] [0] [0] [7])

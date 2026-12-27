@@ -1,0 +1,158 @@
+;; #2793: arithmetic around a reduction of a first/last vector alias is one
+;; row, as the bare reduction is, inline or named, with or without where:,
+;; whatever a global of the alias's name holds.
+(set t (table [v g l] (list [300 100 200 400 500 600] [0 1 2 0 1 2] (list [1 2 3] [4 5] [6] [7 8] [9] [10 11 12]))))
+(set a [100 200])
+(set s 99)
+(value (select {a: (first l) r: (sum a) from: t})) -- (list (list [1 2 3]) [6])
+(value (select {a: (first l) r: (+ (sum a) 1) from: t})) -- (list (list [1 2 3]) [7])
+(value (select {a: (first l) s: (sum a) r: (+ s 1) from: t})) -- (list (list [1 2 3]) [6] [7])
+(value (select {a: (first l) r: (sum a) from: t where: (> v 150)})) -- (list (list [1 2 3]) [6])
+(value (select {a: (first l) r: (+ (sum a) 1) from: t where: (> v 150)})) -- (list (list [1 2 3]) [7])
+(value (select {a: (first l) s: (sum a) r: (+ s 1) from: t where: (> v 150)})) -- (list (list [1 2 3]) [6] [7])
+(value (select {a: (first l) r: (+ (sum a) 1) from: t where: (< v 150)})) -- (list (list [4 5]) [10])
+(value (select {a: (last l) r: (- (sum a) (first a)) from: t})) -- (list (list [10 11 12]) [23])
+(value (select {a: (first l) r: (* (count a) (max a)) from: t})) -- (list (list [1 2 3]) [9])
+(value (select {a: (first l) r: (+ (sum a) (sum v)) from: t where: (> v 150)})) -- (list (list [1 2 3]) [2006])
+(value (select {a: (first l) s: (sum a) r: (+ s (count a)) from: t where: (> v 150)})) -- (list (list [1 2 3]) [6] [9])
+(value (select {a: (first l) r: (+ (sum a) 1) from: t take: 1})) -- (list (list [1 2 3]) [7])
+;; a count of the vector, one value however long the vector, beside a
+;; reduction of a column: the vector's length, as a named count gives it
+(set tx (table [l x] (list (list [1 2 3] [4 5]) [10 20])))
+(value (select {a: (first l) r: (+ (count a) (sum x)) from: tx where: (> x 10)})) -- (list (list [4 5]) [22])
+(value (select {a: (first l) c: (count a) r: (+ c (sum x)) from: tx where: (> x 10)})) -- (list (list [4 5]) [2] [22])
+(value (select {a: (first l) r: (+ (count a) (sum x)) from: tx})) -- (list (list [1 2 3]) [33])
+(value (select {a: (first l) r: (+ (count a) 1) from: tx where: (> x 10)})) -- (list (list [4 5]) [3])
+(value (select {a: (first l) r: (+ (count a) (count x)) from: tx where: (> x 10)})) -- (list (list [4 5]) [3])
+(value (select {a: (first l) r: (+ (count a) (sum x)) from: tx take: 1})) -- (list (list [1 2 3]) [33])
+(at (select {a: (first l) r: (+ (count a) (sum x)) from: tx where: (> x 99)}) 'r) -- (at (select {a: (first l) c: (count a) r: (+ c (sum x)) from: tx where: (> x 99)}) 'r)
+(select {a: (first l) r: (+ (count a) (sum x)) from: tx by: x}) !- domain
+(set tx 0)
+;; no row kept: one row of nulls, as the bare reduction gives
+(value (select {a: (first l) r: (sum a) from: t where: (> v 9999)})) -- (list [0Nl] [0Nl])
+(value (select {a: (first l) r: (+ (sum a) 1) from: t where: (> v 9999)})) -- (list [0Nl] [0Nl])
+(value (select {a: (first l) s: (sum a) r: (+ s 1) from: t where: (> v 9999)})) -- (list [0Nl] [0Nl] [0Nl])
+;; arithmetic on the vector itself, or with another vector, still gives rows
+(value (select {a: (first l) r: (+ a 1) from: t})) -- (list [1 2 3] [2 3 4])
+(value (select {a: (first l) r: (+ (sum a) [1 2 3]) from: t})) -- (list [1 2 3] [7 8 9])
+;; a reduction of a list of vectors raises as the direct call does
+(set tL (table [v L] (list [1 2] (list (list [1 2] [3 4]) (list [5])))))
+(select {a: (first L) r: (sum a) from: tL}) !- type
+(select {a: (first L) r: (+ (sum a) 1) from: tL}) !- type
+;; by: is unchanged: the alias is the group's aggregate
+(select {a: (first l) r: (+ (sum a) 1) from: t by: g}) !- domain
+(select {a: (first l) s: (sum a) r: (+ s 1) from: t by: g}) !- domain
+;; a row alias reduced in arithmetic is unchanged, inline and named alike
+(set W [100 200])
+(at (select {W: (* v 2) r: (+ (sum W) 1) from: t}) 'r) -- [4201 4201 4201 4201 4201 4201]
+(at (select {W: (* v 2) s: (sum W) r: (+ s 1) from: t}) 'r) -- [4201 4201 4201 4201 4201 4201]
+(at (select {W: (* v 2) r: (+ (sum W) 1) from: t where: (> v 150)}) 'r) -- [4001 4001 4001 4001 4001]
+(at (select {W: (* v 2) s: (sum W) r: (+ s 1) from: t where: (> v 150)}) 'r) -- [4001 4001 4001 4001 4001]
+(at (select {W: (* v 2) r: (+ (sum W) 1) from: t by: g}) 'r) -- [1401 1201 1601]
+(at (select {W: (* v 2) s: (sum W) r: (+ s 1) from: t by: g}) 'r) -- [1401 1201 1601]
+(set a 0)
+(set s 0)
+(set W 0)
+(set tL 0)
+;; an output named like a parameter or a let of the enclosing lambda is the
+;; output's value, not the local's, inline, named and bare alike
+(set tx (table [l x] (list (list [1 2 3] [4 5]) [10 20])))
+(value ((fn [r] (select {a: (first l) r: (+ (sum a) 1) from: tx})) 99)) -- (list (list [1 2 3]) [7])
+(value ((fn [r] (select {a: (first l) r: (+ (count a) 1) from: tx})) 99)) -- (list (list [1 2 3]) [4])
+(value ((fn [r] (select {a: (first l) s: (sum a) r: (+ s 1) from: tx})) 99)) -- (list (list [1 2 3]) [6] [7])
+(value ((fn [s] (select {a: (first l) s: (sum a) r: (+ (count a) 1) from: tx})) 99)) -- (list (list [1 2 3]) [6] [4])
+(value ((fn [r] (select {a: (first l) r: (sum a) from: tx})) 99)) -- (list (list [1 2 3]) [6])
+(value ((fn [] (do (let r 5) (select {a: (first l) r: (+ (sum a) 1) from: tx}))))) -- (list (list [1 2 3]) [7])
+(value ((fn [] (do (let r 5) (select {a: (first l) r: (sum a) from: tx}))))) -- (list (list [1 2 3]) [6])
+(value ((fn [r] (select {a: (first l) r: (+ (count a) (sum x)) from: tx where: (> x 10)})) 99)) -- (list (list [4 5]) [22])
+(value ((fn [r] (select {a: (first l) r: (+ (sum a) 1) from: tx where: (> x 99)})) 99)) -- (list [0Nl] [0Nl])
+(value ((fn [r] (select {a: (first l) r: (sum a) from: tx where: (> x 99)})) 99)) -- (list [0Nl] [0Nl])
+(value ((fn [r] (select {a: (first l) r: (+ (sum a) 1) from: tx take: 1 desc: r})) 99)) -- (list (list [1 2 3]) [7])
+(key ((fn [r] (select {a: (first l) r: (+ (sum a) 1) from: tx})) 99)) -- [a r]
+;; written after the output reading it, the alias is not computed yet: the
+;; name reads the global a, 0, as before
+(value ((fn [r] (select {r: (+ (sum a) 1) a: (first l) from: tx})) 99)) -- (list [1] (list [1 2 3]))
+;; a chain of outputs each naming the one before many times plans in
+;; linear time, and is one row
+(value (select {a: (first l) o0: (+ (sum a) 1) o1: (+ (+ o0 o0) (+ o0 o0)) o2: (+ (+ o1 o1) (+ o1 o1)) o3: (+ (+ o2 o2) (+ o2 o2)) o4: (+ (+ o3 o3) (+ o3 o3)) o5: (+ (+ o4 o4) (+ o4 o4)) o6: (+ (+ o5 o5) (+ o5 o5)) o7: (+ (+ o6 o6) (+ o6 o6)) o8: (+ (+ o7 o7) (+ o7 o7)) o9: (+ (+ o8 o8) (+ o8 o8)) o10: (+ (+ o9 o9) (+ o9 o9)) o11: (+ (+ o10 o10) (+ o10 o10)) from: tx})) -- (list (list [1 2 3]) [7] [28] [112] [448] [1792] [7168] [28672] [114688] [458752] [1835008] [7340032] [29360128])
+;; the same with a count beside the sum, each output naming the one
+;; before eight times: its shape is checked once per output, not once per
+;; path to it.  Growth, not a time: eight levels against two of the same
+;; shape, timed here, well under a hundredfold (about 2 to 7 times;
+;; the unbounded walk, 8 to the depth, was thousands of times)
+(set T (fn [f] (min (map (fn [i] (timeit (f))) (til 5)))))
+(set Q (fn [] (select {a: (first l) c: (+ (sum a) 1) o0: (+ (count a) 1) o1: (+ (+ (+ o0 o0) (+ o0 o0)) (+ (+ o0 o0) (+ o0 o0))) o2: (+ (+ (+ o1 o1) (+ o1 o1)) (+ (+ o1 o1) (+ o1 o1))) o3: (+ (+ (+ o2 o2) (+ o2 o2)) (+ (+ o2 o2) (+ o2 o2))) o4: (+ (+ (+ o3 o3) (+ o3 o3)) (+ (+ o3 o3) (+ o3 o3))) o5: (+ (+ (+ o4 o4) (+ o4 o4)) (+ (+ o4 o4) (+ o4 o4))) o6: (+ (+ (+ o5 o5) (+ o5 o5)) (+ (+ o5 o5) (+ o5 o5))) o7: (+ (+ (+ o6 o6) (+ o6 o6)) (+ (+ o6 o6) (+ o6 o6))) o8: (+ (+ (+ o7 o7) (+ o7 o7)) (+ (+ o7 o7) (+ o7 o7))) from: tx})))
+(set Q2 (fn [] (select {a: (first l) c: (+ (sum a) 1) o0: (+ (count a) 1) o1: (+ (+ (+ o0 o0) (+ o0 o0)) (+ (+ o0 o0) (+ o0 o0))) o2: (+ (+ (+ o1 o1) (+ o1 o1)) (+ (+ o1 o1) (+ o1 o1))) from: tx})))
+(at (Q) 'o8) -- [67108864]
+(< (T Q) (* 100 (T Q2))) -- true
+;; and with no sum beside the count: the split's walk of each output is
+;; checked once per output too
+(set Q (fn [] (select {a: (first l) o0: (+ (count a) 1) o1: (+ (+ (+ o0 o0) (+ o0 o0)) (+ (+ o0 o0) (+ o0 o0))) o2: (+ (+ (+ o1 o1) (+ o1 o1)) (+ (+ o1 o1) (+ o1 o1))) o3: (+ (+ (+ o2 o2) (+ o2 o2)) (+ (+ o2 o2) (+ o2 o2))) o4: (+ (+ (+ o3 o3) (+ o3 o3)) (+ (+ o3 o3) (+ o3 o3))) o5: (+ (+ (+ o4 o4) (+ o4 o4)) (+ (+ o4 o4) (+ o4 o4))) o6: (+ (+ (+ o5 o5) (+ o5 o5)) (+ (+ o5 o5) (+ o5 o5))) o7: (+ (+ (+ o6 o6) (+ o6 o6)) (+ (+ o6 o6) (+ o6 o6))) o8: (+ (+ (+ o7 o7) (+ o7 o7)) (+ (+ o7 o7) (+ o7 o7))) from: tx})))
+(set Q2 (fn [] (select {a: (first l) o0: (+ (count a) 1) o1: (+ (+ (+ o0 o0) (+ o0 o0)) (+ (+ o0 o0) (+ o0 o0))) o2: (+ (+ (+ o1 o1) (+ o1 o1)) (+ (+ o1 o1) (+ o1 o1))) from: tx})))
+(at (Q) 'o8) -- [67108864]
+(< (T Q) (* 100 (T Q2))) -- true
+(set Q (fn [] (select {o0: (+ (sum x) 1) o1: (+ (+ (+ o0 o0) (+ o0 o0)) (+ (+ o0 o0) (+ o0 o0))) o2: (+ (+ (+ o1 o1) (+ o1 o1)) (+ (+ o1 o1) (+ o1 o1))) o3: (+ (+ (+ o2 o2) (+ o2 o2)) (+ (+ o2 o2) (+ o2 o2))) o4: (+ (+ (+ o3 o3) (+ o3 o3)) (+ (+ o3 o3) (+ o3 o3))) o5: (+ (+ (+ o4 o4) (+ o4 o4)) (+ (+ o4 o4) (+ o4 o4))) o6: (+ (+ (+ o5 o5) (+ o5 o5)) (+ (+ o5 o5) (+ o5 o5))) o7: (+ (+ (+ o6 o6) (+ o6 o6)) (+ (+ o6 o6) (+ o6 o6))) o8: (+ (+ (+ o7 o7) (+ o7 o7)) (+ (+ o7 o7) (+ o7 o7))) from: tx})))
+(set Q2 (fn [] (select {o0: (+ (sum x) 1) o1: (+ (+ (+ o0 o0) (+ o0 o0)) (+ (+ o0 o0) (+ o0 o0))) o2: (+ (+ (+ o1 o1) (+ o1 o1)) (+ (+ o1 o1) (+ o1 o1))) from: tx})))
+(at (Q) 'o8) -- [520093696]
+(< (T Q) (* 100 (T Q2))) -- true
+(set Q 0)
+(set Q2 0)
+(set T 0)
+;; an earlier output that is more than one value still makes the outputs
+;; naming it rows, however many times it is named
+(value (select {o0: (+ (sum x) [1 2]) o1: (+ (+ o0 o0) (+ o0 o0)) o2: (+ (+ o1 o1) (+ o1 o1)) from: tx})) -- (list [31 32] [124 128] [496 512])
+;; an arithmetic output naming no earlier output is computed before the
+;; outputs naming it, which read its value, never a global of its name
+(set b 99)
+(value (select {a: (first l) c: (sum a) b: (+ (sum x) 1) r: (+ b 1) from: tx})) -- (list (list [1 2 3]) [6] [31] [32])
+(value (select {a: (first l) c: (sum a) b: (+ (sum x) 1) r: (+ b 1) from: tx where: (> x 10)})) -- (list (list [4 5]) [9] [21] [22])
+(value (select {a: (first l) c: (sum a) b: (+ (sum x) 1) r: (+ b 1) from: tx where: (> x 99)})) -- (list [0Nl] [0Nl] [1] [2])
+(value (select {a: (first l) c: (count a) b: (+ (sum x) c) r: (+ b 1) from: tx})) -- (list (list [1 2 3]) [3] [33] [34])
+(value (select {a: (first l) c: (sum a) b: (+ (sum x) 1) r: (+ b 1) from: tx take: 1})) -- (list (list [1 2 3]) [6] [31] [32])
+(distinct (at ((fn [b] (select {a: (first l) c: (sum a) b: (+ (sum x) 1) r: (+ b 1) from: tx})) 5) 'r)) -- [32]
+(distinct (at ((fn [] (do (let b 5) (select {a: (first l) c: (sum a) b: (+ (sum x) 1) r: (+ b 1) from: tx})))) 'r)) -- [32]
+;; an arithmetic output of a reduction of the vector, named by a later
+;; output beside an inline reduction of a column, is its one value: inline
+;; and named give the same values and one row, with and without where:
+(value (select {a: (first l) b: (+ (sum a) 1) r: (+ b (sum x)) from: tx where: (> x 10)})) -- (list (list [4 5]) [10] [30])
+(value (select {a: (first l) b: (+ (sum a) 1) s: (sum x) r: (+ b s) from: tx where: (> x 10)})) -- (list (list [4 5]) [10] [20] [30])
+(value (select {a: (first l) b: (+ (sum a) 1) r: (+ b (sum x)) from: tx})) -- (list (list [1 2 3]) [7] [37])
+(value (select {a: (first l) b: (+ (sum a) 1) s: (sum x) r: (+ b s) from: tx})) -- (list (list [1 2 3]) [7] [30] [37])
+(value (select {a: (first l) b: (+ (sum a) 1) c: (* b 2) r: (+ c (sum x)) from: tx where: (> x 10)})) -- (list (list [4 5]) [10] [20] [40])
+(value (select {a: (first l) b: (+ (count a) 1) r: (* b (sum x)) from: tx})) -- (list (list [1 2 3]) [4] [120])
+(value (select {a: (first l) b: (+ (sum a) 1) r: (+ b (sum x)) from: tx where: (> x 99)})) -- (list [0Nl] [0Nl] [0Nl])
+;; one reading a column per row is still rows, and raises as before
+(select {a: (first l) b: (+ (sum a) x) r: (+ b (sum x)) from: tx}) !- domain
+;; written after the output reading it, the name reads the global, as before
+(distinct (at (select {a: (first l) c: (sum a) r: (+ b 1) b: (+ (sum x) 1) from: tx}) 'r)) -- [100]
+(set b 0)
+(value (select {a: (first l) c: (sum a) bq2793: (+ (sum x) 1) r: (+ bq2793 1) from: tx})) -- (list (list [1 2 3]) [6] [31] [32])
+(set tx 0)
+;; a parameter or a let used as an operand, holding an atom, is one value
+;; as the literal is: inline and named, with and without where:
+(set tx (table [l x] (list (list [1 2 3] [4 5]) [10 20])))
+(set z [100 200])
+(value (select {a: (first l) r: (+ (count a) 3) from: tx where: (> x 10)})) -- (list (list [4 5]) [5])
+(value ((fn [z] (select {a: (first l) r: (+ (count a) z) from: tx where: (> x 10)})) 3)) -- (list (list [4 5]) [5])
+(value ((fn [] (do (let z 3) (select {a: (first l) r: (+ (count a) z) from: tx where: (> x 10)}))))) -- (list (list [4 5]) [5])
+(value ((fn [z] (select {a: (first l) r: (+ (sum a) z) from: tx where: (> x 10)})) 3)) -- (list (list [4 5]) [12])
+(value ((fn [] (do (let z 3) (select {a: (first l) r: (+ (sum a) z) from: tx where: (> x 10)}))))) -- (list (list [4 5]) [12])
+(value ((fn [z] (select {a: (first l) c: (count a) r: (+ c z) from: tx where: (> x 10)})) 3)) -- (list (list [4 5]) [2] [5])
+(value ((fn [] (do (let z 3) (select {a: (first l) s: (sum a) r: (+ s z) from: tx where: (> x 10)}))))) -- (list (list [4 5]) [9] [12])
+(value ((fn [z] (select {a: (first l) r: (+ (sum a) z) from: tx})) 3)) -- (list (list [1 2 3]) [9])
+(value ((fn [] (do (let z 3) (select {a: (first l) r: (+ (count a) z) from: tx}))))) -- (list (list [1 2 3]) [6])
+(value ((fn [z] (select {a: (first l) r: (+ (count a) z) from: tx where: (> x 99)})) 3)) -- (value (select {a: (first l) r: (+ (count a) 3) from: tx where: (> x 99)}))
+(value ((fn [z] (select {a: (first l) r: (+ (sum a) z) from: tx where: (> x 99)})) 3)) -- (list [0Nl] [0Nl])
+;; a local holding a vector is more than one value, as a vector literal:
+;; rows, as before
+(value ((fn [z] (select {a: (first l) r: (+ (sum a) z) from: tx})) [1 2 3])) -- (value (select {a: (first l) r: (+ (sum a) [1 2 3]) from: tx}))
+(value ((fn [z] (select {a: (first l) r: (+ (sum a) z) from: tx})) [1 2 3])) -- (list [1 2 3] [7 8 9])
+;; a local named like an output is not read as a plain scalar: the output
+;; it names is read as before
+(value ((fn [c] (select {a: (first l) c: (count a) r: (+ c 1) from: tx})) 99)) -- (list [1 2 3] [3 3 3] [4 4 4])
+;; to keep one row per element, take from the result
+(set R (select {a: (first l) r: (+ (sum a) 1) from: tx}))
+(take (at R 'r) (count (first (at R 'a)))) -- [7 7 7]
+(set R 0)
+(set z 0)
+(set tx 0)

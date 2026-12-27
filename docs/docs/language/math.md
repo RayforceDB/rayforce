@@ -1131,6 +1131,8 @@ Left fold. Accumulate over `x` starting from `init` using binary function `f`.
 ### `(scan f x)`
 
 Running fold (prefix scan). Returns a vector of intermediate accumulation results.
+For I16, I32 and I64 vectors, `scan +` and `scan *` wrap at the input width.
+If a prefix reaches the null sentinel, that prefix and all following ones are null.
 
 ```lisp
 (scan + [1 2 3 4])  ; [1 3 6 10]

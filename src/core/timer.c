@@ -143,7 +143,8 @@ static bool heap_grow(ray_timers_t* t) {
     return true;
 }
 
-int64_t ray_timers_add(ray_timers_t* t, int64_t tic_ms, int64_t num, ray_t* fn) {
+static int64_t timers_add(ray_timers_t* t, int64_t tic_ms, int64_t num, ray_t* fn,
+                          void* ctx) {
     if (!t || !fn) return -1;
     if (t->n >= t->cap && !heap_grow(t)) return -1;
 
@@ -154,6 +155,7 @@ int64_t ray_timers_add(ray_timers_t* t, int64_t tic_ms, int64_t num, ray_t* fn) 
     timer->exp_ms = ray_time_now_ms() + tic_ms;
     timer->num    = num;
     timer->fn     = fn;
+    timer->ctx    = ctx;
     ray_retain(fn);
 
     t->heap[t->n] = timer;
@@ -162,19 +164,41 @@ int64_t ray_timers_add(ray_timers_t* t, int64_t tic_ms, int64_t num, ray_t* fn) 
     return timer->id;
 }
 
-bool ray_timers_del(ray_timers_t* t, int64_t id) {
+int64_t ray_timers_add(ray_timers_t* t, int64_t tic_ms, int64_t num, ray_t* fn) {
+    return timers_add(t, tic_ms, num, fn, NULL);
+}
+
+int64_t ray_timers_add_internal(ray_timers_t* t, int64_t tic_ms, int64_t num, ray_t* fn,
+                                void* ctx) {
+    if (!ctx) return -1;
+    return timers_add(t, tic_ms, num, fn, ctx);
+}
+
+/* The innermost internal callback running on this thread, across every
+ * heap: a callback that runs another poll's loop fires that poll's timers
+ * inside its own. */
+static _Thread_local ray_timer_frame_t* g_timer_firing;
+
+void* ray_timers_firing_ctx(void) {
+    return g_timer_firing ? g_timer_firing->timer->ctx : NULL;
+}
+
+/* `user`: the id came from the user, so an internal timer stays. */
+static bool timers_del(ray_timers_t* t, int64_t id, bool user) {
     if (!t) return false;
     /* Active invocations first, innermost to outermost: their timers are
      * out of the heap.  Only mark; the dispatcher owns the timer and its
      * lambda until the callback returns. */
     for (ray_timer_frame_t* f = t->firing; f; f = f->prev) {
         if (f->timer->id != id) continue;
+        if (user && f->timer->ctx) return false;
         if (f->dead) return false;          /* already deleted: idempotent */
         f->dead = true;
         return true;
     }
     for (int64_t i = 0; i < t->n; i++) {
         if (t->heap[i]->id != id) continue;
+        if (user && t->heap[i]->ctx) return false;
         ray_release(t->heap[i]->fn);
         ray_sys_free(t->heap[i]);
         t->n--;
@@ -187,6 +211,14 @@ bool ray_timers_del(ray_timers_t* t, int64_t id) {
         return true;
     }
     return false;
+}
+
+bool ray_timers_del(ray_timers_t* t, int64_t id) {
+    return timers_del(t, id, false);
+}
+
+bool ray_timers_del_user(ray_timers_t* t, int64_t id) {
+    return timers_del(t, id, true);
 }
 
 int64_t ray_timers_next_deadline_ms(ray_timers_t* t) {
@@ -223,7 +255,11 @@ uint32_t ray_timers_fire_expired(ray_timers_t* t) {
         ray_raise_clear();
         ray_timer_frame_t frame = { timer, false, t->firing };
         t->firing = &frame;
+        bool internal = timer->ctx != NULL;
+        ray_timer_frame_t* outer = NULL;
+        if (internal) { outer = g_timer_firing; g_timer_firing = &frame; }
         ray_t* result = call_fn1(timer->fn, arg);
+        if (internal) g_timer_firing = outer;
         /* The callback may have re-entered this function; every nested
          * frame has unwound by now, so t->firing is &frame again. */
         t->firing = frame.prev;

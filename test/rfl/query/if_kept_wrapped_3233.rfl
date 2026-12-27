@@ -1,0 +1,29 @@
+;; #3233 A skipped arm can make a range below another call, with or
+;; without an explicit else. Neither empty-table probe may evaluate it.
+(set T (table [x] (list [1 2 3 4])))
+(set E (take T 0))
+(set N 100000)
+(set n 0)
+(set f (fn [v] (do (set n (+ n 1)) (> (count v) 9))))
+(set b (.mem.ts (select {r: (if (f x) [1 2 3] 0) s: (if (> (count x) 9) (+ (til N) 1) 1) q: x from: T where: (> x 9)})))
+(value (at b 'result)) -- (list [] [] [])
+n -- 1
+(< (at b 'allocated-bytes) 500000) -- true
+(set n 0)
+(set c (.mem.ts (select {r: (if (f x) [1 2 3] 0) s: (if (>= (count x) n) (+ (til N) 1) 1) q: x from: E where: (> x 9)})))
+(value (at c 'result)) -- (list [] [] [])
+n -- 1
+(< (at c 'allocated-bytes) 500000) -- true
+(set d (.mem.ts (select {r: (if (f x) [1 2 3] 0) s: (if (> (count x) 9) (til N)) from: T where: (> x 9)})))
+(value (at d 'result)) -- (list [0] [0])
+(< (at d 'allocated-bytes) 500000) -- true
+
+;; A whole-column verb must still run on the chosen arm, not be stripped
+;; when selecting it. Errors in the chosen arm still propagate.
+(value (select {r: (if (f x) [1 2 3] 0) s: (if (< (count x) n) (reverse (til 3)) 1) from: E where: (> x 9)})) -- (list [0 0 0] [2 1 0])
+(select {r: (if (f x) [1 2 3] 0) s: (if (< (count x) n) (+ (til -1) 1)) from: T where: (> x 9)}) !- domain
+
+;; W aligns with T, not E: the same predicate skips on T and takes on E.
+(set W [4 5 6 7])
+(value (select {r: (if (f x) [1 2 3] 0) s: (if (> (count W) 1) (+ (til 3) 1) 1) from: T where: (> x 9)})) -- (list [0] [1])
+(value (select {r: (if (f x) [1 2 3] 0) s: (if (> (count W) 1) (+ (til 3) 1) 1) from: E where: (> x 9)})) -- (list [0 0 0] [1 2 3])

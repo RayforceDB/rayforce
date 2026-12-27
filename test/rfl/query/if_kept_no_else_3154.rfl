@@ -1,0 +1,32 @@
+;; #3154 A known fallthrough is the implicit I64 zero, not an unresolved
+;; test. Neither spelling should build the skipped running vector.
+(set T (table [x] (list [1 2 3 4])))
+(set N 1000000)
+(set control (.mem.ts (select {r: (if (> (count x) 9) (msum 2 (til N)) 0) from: T where: (!= x 2)})))
+(set implicit (.mem.ts (select {r: (if (> (count x) 9) (msum 2 (til N))) from: T where: (!= x 2)})))
+(at (at control 'result) 'r) -- [0]
+(at (at implicit 'result) 'r) -- [0]
+(type (at (at implicit 'result) 'r)) -- 'I64
+(< (at control 'allocated-bytes) 1000000) -- true
+(< (at implicit 'allocated-bytes) 1000000) -- true
+
+;; Test the entire chain before falling through. Keep the aggregate shape
+;; on empty input, and broadcast beside an output of the kept rows.
+(set N 16)
+(at (select {r: (if (> (count x) 9) (msum 2 (til N)) (> (count x) 3) [1.0 2.0]) from: T where: (!= x 2)}) 'r) -- [0]
+(at (select {r: (if (> (count x) 9) (msum 2 (til N)) (> (count x) 2) [1.0 2.0]) from: T where: (!= x 2)}) 'r) -- [1.0 2.0]
+(at (select {r: (if (> (count x) 9) (msum 2 (til N))) from: T where: (> x 9)}) 'r) -- [0]
+(value (select {y: x r: (if (> (count x) 9) (msum 2 (til N))) from: T where: (!= x 2)})) -- (list [1 3 4] [0 0 0])
+(at (select {r: (if (> (count x) 0) (if (> (count x) 9) (msum 2 (til N))) 42) from: T where: (!= x 2)}) 'r) -- [0]
+(at (select {r: (if (> (count x) 9) (msum 2 (til N))) from: (take T 0) where: (!= x 2)}) 'r) -- [0]
+
+;; A scalar chosen beside an aggregate still projects per kept row when
+;; the skipped call gives the conditional its row shape, in either order.
+(value (select {a: (count x) r: (if false (til 4)) from: T where: (!= x 2)})) -- (list [3 3 3] [0 0 0])
+(value (select {r: (if false (til 4) 0) a: (count x) from: T where: (!= x 2)})) -- (list [0 0 0] [3 3 3])
+(count (select {a: (count x) r: (if false (til 4)) from: T where: (> x 9)})) -- 0
+(set skip (.mem.ts (select {a: (count x) r: (if false (til N) 42) from: T where: (!= x 2)})))
+(value (at skip 'result)) -- (list [3 3 3] [42 42 42])
+(< (at skip 'allocated-bytes) 1000000) -- true
+;; A skipped literal with an explicit else still permits a single row.
+(value (select {a: (count x) r: (if false [1 2 3 4] 42) from: T where: (!= x 2)})) -- (list [3] [42])

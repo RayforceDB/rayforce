@@ -1,0 +1,39 @@
+;; @also-unfused
+;; #3179. A keyless count of a column enlisted per row, alone and mixed.
+(set t (table [v] (list [1 2 3 4])))
+(set GE enlist)
+(at (select {r: (count (enlist v)) from: t}) 'r) -- [4]
+(at (select {r: (count (enlist v)) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (GE v)) k: 7 from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (count (enlist v)) k: 7 from: t where: (> v 4)}) 'r) -- [0]
+(at (select {r: (count (GE v)) k: 7 from: (take t 0)}) 'r) -- [0]
+(at (select {r: (count (enlist v)) x: v from: t}) 'r) -- [4 4 4 4]
+(at (select {v: v r: (count (enlist v)) from: t}) 'r) -- [4 4 4 4]
+(set C count)
+(at (select {r: (C (GE v)) k: 7 from: t}) 'r) -- [4]
+(at (update {r: (C (GE v)) from: t}) 'r) -- [4 4 4 4]
+(do (let L enlist) (at (select {r: (count (L v)) k: 7 from: t}) 'r)) -- [4]
+((fn [P] (at (select {r: (count (P v)) k: 7 from: t}) 'r)) enlist) -- [4]
+(at (update {r: (count (enlist v)) from: t}) 'r) -- [4 4 4 4]
+(at (update {v: (count (GE v)) from: t where: (> v 2)}) 'v) -- [1 2 2 2]
+(update {v: (count (enlist v)) from: t where: (> v 4)}) -- t
+(do (let L enlist) (at (update {r: (count (L v)) from: t}) 'r)) -- [4 4 4 4]
+((fn [P] (at (update {r: (count (P v)) from: t}) 'r)) enlist) -- [4 4 4 4]
+
+;; Other constructors, bad arguments, shadowing and grouping keep their rules.
+(at (select {r: (count (list v)) k: 7 from: t}) 'r) -- [1]
+(at (update {r: (count (list v)) from: t}) 'r) -- [1 1 1 1]
+(try (select {r: (count (enlist (upper v))) k: 7 from: t}) (fn [e] (at e 'code))) -- 'type
+(try (update {r: (count (GE (upper v))) from: t}) (fn [e] (at e 'code))) -- 'type
+(set tc (table [GE v] (list [1 1 1 2] [1 2 3 4])))
+(try (select {r: (count (GE v)) k: 7 from: tc}) (fn [e] (at e 'code))) -- 'type
+(do (let GE enlist) (at (select {r: (count (GE v)) k: 7 from: tc}) 'r)) -- [1]
+(at (select {r: (count (enlist v)) by: GE from: tc}) 'r) -- [3 1]
+(at (select {v: 7 r: (count (enlist v)) from: t}) 'r) -- [1]
+(do (let v 7) (at (select {r: (count (enlist v)) k: 7 from: t}) 'r)) -- [1]
+(try (update {r: (count (GE v)) from: tc}) (fn [e] (at e 'code))) -- 'type
+(do (let GE list) (at (select {r: (count (GE v)) k: 7 from: t}) 'r)) -- [1]
+(do (let GE list) (at (update {r: (count (GE v)) from: t}) 'r)) -- [1 1 1 1]
+(try (update {r: (count (GE (+ v [1 2]))) from: t}) (fn [e] (at e 'code))) -- 'length
+(try (select {r: (count (GE (+ v [1 2]))) k: 7 from: t}) (fn [e] (at e 'code))) -- 'length
+(at (update {r: (count (enlist v)) by: GE from: tc}) 'r) -- [1 1 1 1]

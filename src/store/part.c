@@ -64,6 +64,29 @@
 #include <stdatomic.h>
 #include <stdarg.h>
 
+/* "parted <db_root>: <reason>" (#3137).  An error message holds 255 bytes and
+ * the root is the caller's, so the reason is formatted first and the root
+ * gets the room it leaves: whole, up to RAY_ERR_PATH_MAX bytes, when the
+ * message fits, otherwise "..." and its tail (ray_err_path_n).  A reason of
+ * the reader's own stays readable under any root; one that quotes another
+ * error (.db.parted.fill quotes the table loader, which names its own path)
+ * can still be cut.  Error paths only. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 3, 4)))
+#endif
+static ray_t* parted_error(const char* code, const char* db_root, const char* fmt, ...) {
+    char why[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(why, sizeof why, fmt, ap);
+    va_end(ap);
+    if (n < 0) why[0] = '\0';
+    size_t fixed = sizeof "parted : " - 1 + strlen(why);
+    size_t room = fixed < sizeof why - 1 ? sizeof why - 1 - fixed : 0;
+    char rb[RAY_ERR_PATH_MAX + 1];
+    return ray_error(code, "parted %s: %s", ray_err_path_n(db_root, rb, room), why);
+}
+
 /* Validate YYYY.MM.DD format: exactly 10 chars, dots at pos 4/7, and a real
  * calendar date.  A blanket day 01-31 check let calendar-impossible names like
  * 2024.02.31 through; parse_date_dir then silently normalised them into a
@@ -253,7 +276,7 @@ static ray_t* collect_part_dirs(const char* db_root, char*** out_dirs,
     if (out_mc_type) *out_mc_type = RAY_MC_SYM;
     DIR* d = opendir(db_root);
     if (!d)
-        return ray_error("io", "parted %s: cannot enumerate partition directories", EPATH(db_root));
+        return parted_error("io", db_root, "cannot enumerate partition directories");
 
     char** part_dirs = NULL;
     int64_t part_count = 0;
@@ -298,8 +321,8 @@ static ray_t* collect_part_dirs(const char* db_root, char*** out_dirs,
     if (err != RAY_OK) {
         for (int64_t i = 0; i < part_count; i++) ray_free_raw(part_dirs[i]);
         ray_free_raw(part_dirs);
-        return ray_error(ray_err_code_str(err),
-            "parted %s: cannot enumerate partition directories", EPATH(db_root));
+        return parted_error(ray_err_code_str(err), db_root,
+            "cannot enumerate partition directories");
     }
 
     if (part_count == 0) {
@@ -319,9 +342,9 @@ static ray_t* collect_part_dirs(const char* db_root, char*** out_dirs,
     uint8_t mc_type = RAY_MC_SYM;
     int64_t bad = 0;
     if (infer_mc_type(part_dirs, part_count, &mc_type, &bad) != RAY_OK) {
-        ray_t* e = ray_error("corrupt",
-            "parted %s: partition directory %s: integer name does not fit int64",
-            EPATH(db_root), part_dirs[bad]);
+        ray_t* e = parted_error("corrupt", db_root,
+            "partition directory %s: integer name does not fit int64",
+            part_dirs[bad]);
         for (int64_t i = 0; i < part_count; i++) ray_free_raw(part_dirs[i]);
         ray_free_raw(part_dirs);
         return e;
@@ -913,53 +936,53 @@ static ray_t* part_ragged_check(const char* db_root, const char* part_dir,
                                 int64_t have, int64_t want) {
     char dir[1024];
     if (ray_splay_resolve_dir(path, dir, sizeof(dir)) != RAY_OK)
-        return ray_error("io",
-            "parted %s: partition %s/%s lacks columns of %s, and its selected "
+        return parted_error("io", db_root,
+            "partition %s/%s lacks columns of %s, and its selected "
             "generation cannot be resolved to check them",
-            db_root, part_dir, table_name, first_dir);
+            part_dir, table_name, first_dir);
     for (int64_t c = have; c < want; c++) {
         ray_t* na = ray_sym_str(ray_table_col_name(first, c));
         if (!na)
-            return ray_error("io",
-                "parted %s: partition %s/%s lacks column %lld of %s, whose "
+            return parted_error("io", db_root,
+                "partition %s/%s lacks column %lld of %s, whose "
                 "name cannot be read",
-                db_root, part_dir, table_name, (long long)c, first_dir);
+                part_dir, table_name, (long long)c, first_dir);
         const char* name = ray_str_ptr(na);
         size_t len = ray_str_len(na);
         char file[PATH_MAX];
         int n = snprintf(file, sizeof(file), "%s/%.*s", dir, (int)len, name);
         if (n < 0 || (size_t)n >= sizeof(file))
-            return ray_error("io",
-                "parted %s: partition %s/%s lacks column %lld ('%.*s') of %s, "
+            return parted_error("io", db_root,
+                "partition %s/%s lacks column %lld ('%.*s') of %s, "
                 "and its file path is longer than the platform allows (%d "
                 "bytes): cannot be examined",
-                db_root, part_dir, table_name, (long long)c, (int)len, name,
+                part_dir, table_name, (long long)c, (int)len, name,
                 first_dir, (int)sizeof(file));
         struct stat st;
         if (stat(file, &st) != 0) {
             /* Absent (a dangling link too): the column was not written. */
             if (errno == ENOENT || errno == ENOTDIR) continue;
             /* Anything else leaves it unknown whether rows are lost. */
-            return ray_error("io",
-                "parted %s: partition %s/%s lacks column %lld ('%.*s') of %s, "
+            return parted_error("io", db_root,
+                "partition %s/%s lacks column %lld ('%.*s') of %s, "
                 "and its file there cannot be examined: %s",
-                db_root, part_dir, table_name, (long long)c, (int)len, name,
+                part_dir, table_name, (long long)c, (int)len, name,
                 first_dir, strerror(errno));
         }
         if (!S_ISREG(st.st_mode)) continue;
         int named = part_schema_names(dir, name, len);
         if (named < 0)
-            return ray_error("io",
-                "parted %s: partition %s/%s lacks column %lld ('%.*s') of %s, "
+            return parted_error("io", db_root,
+                "partition %s/%s lacks column %lld ('%.*s') of %s, "
                 "and its .d cannot be read to tell whether the file there is "
                 "a column: cannot be examined",
-                db_root, part_dir, table_name, (long long)c, (int)len, name,
+                part_dir, table_name, (long long)c, (int)len, name,
                 first_dir);
         if (named) continue;
-        return ray_error("corrupt",
-            "parted %s: partition %s/%s has %lld columns, but holds the file of "
+        return parted_error("corrupt", db_root,
+            "partition %s/%s has %lld columns, but holds the file of "
             "column %lld ('%.*s') of %s, which its .d schema does not name",
-            db_root, part_dir, table_name, (long long)have, (long long)c,
+            part_dir, table_name, (long long)have, (long long)c,
             (int)len, name, first_dir);
     }
     return NULL;
@@ -1016,7 +1039,7 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
         if (!dom) {
             part_cache_sweep(db_root, table_name, seq);
             return ray_error("corrupt",
-                "symfile %s: unreadable or not a symfile", sym_path);
+                "symfile %s: unreadable or not a symfile", EPATH(sym_path));
         }
     }
 
@@ -1042,7 +1065,7 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
     if (part_count <= 0) {
         part_cache_sweep(db_root, table_name, seq);
         if (dom) ray_sym_domain_release(dom);
-        return ray_error("io", "parted %s: no partition directories", db_root);
+        return parted_error("io", db_root, "no partition directories");
     }
 
     /* Open each partition via ray_read_splayed */
@@ -1063,8 +1086,8 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
         int pn = snprintf(path, sizeof(path), "%s/%s/%s", db_root, part_dirs[p], table_name);
         if (pn < 0 || (size_t)pn >= sizeof(path)) {
             part_tables[p] = NULL;
-            part_err = ray_error("range", "parted %s: partition path %s/%s too long",
-                                 db_root, part_dirs[p], table_name);
+            part_err = parted_error("range", db_root, "partition path %s/%s too long",
+                                    part_dirs[p], table_name);
             goto fail_tables;
         }
         /* Resolve the generation before refreshing the shared symbol domain.
@@ -1100,9 +1123,9 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
     if (ncols <= 0) {
         if (trace)
             fprintf(stderr, "parted.get: empty first partition\n");
-        part_err = ray_error("corrupt",
-            "parted %s: first partition %s/%s has no columns",
-            db_root, part_dirs[0], table_name);
+        part_err = parted_error("corrupt", db_root,
+            "first partition %s/%s has no columns",
+            part_dirs[0], table_name);
         goto fail_tables;
     }
     if (trace)
@@ -1130,10 +1153,10 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
     for (int64_t p = 1; p < part_count; p++) {
         int64_t ncols_p = ray_table_ncols(part_tables[p]);
         if (ncols_p > ncols) {
-            part_err = ray_error("corrupt",
-                "parted %s: partition %s/%s has %lld columns, "
+            part_err = parted_error("corrupt", db_root,
+                "partition %s/%s has %lld columns, "
                 "expected at most %lld (from %s)",
-                db_root, part_dirs[p], table_name,
+                part_dirs[p], table_name,
                 (long long)ncols_p, (long long)ncols, part_dirs[0]);
             goto fail_tables;
         }
@@ -1145,10 +1168,10 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
             bool hp = ray_table_col_meta_idx(part_tables[p], c, &mp);
             if (n0 != np || !h0 || !hp || m0.type != mp.type) {
                 ray_t* na = ray_sym_str(np);
-                part_err = ray_error("corrupt",
-                    "parted %s: partition %s/%s column %lld ('%.*s') "
+                part_err = parted_error("corrupt", db_root,
+                    "partition %s/%s column %lld ('%.*s') "
                     "does not match partition %s (name/type mismatch)",
-                    db_root, part_dirs[p], table_name, (long long)c,
+                    part_dirs[p], table_name, (long long)c,
                     na ? (int)ray_str_len(na) : 1,
                     na ? ray_str_ptr(na) : "?", part_dirs[0]);
                 goto fail_tables;
@@ -1162,8 +1185,8 @@ ray_t* ray_read_parted(const char* db_root, const char* table_name) {
             if (pn < 0 || (size_t)pn >= sizeof(path)) {
                 /* Unreachable after the load loop built the same path; a
                  * failure is an error, never a skipped check. */
-                part_err = ray_error("range", "parted %s: partition path %s/%s too long",
-                                     db_root, part_dirs[p], table_name);
+                part_err = parted_error("range", db_root, "partition path %s/%s too long",
+                                        part_dirs[p], table_name);
                 goto fail_tables;
             }
             part_err = part_ragged_check(db_root, part_dirs[p], table_name, path,
@@ -1534,14 +1557,14 @@ ray_t* ray_parted_tables(const char* db_root) {
     for (int64_t p = 0; p < part_count; p++) ray_free_raw(part_dirs[p]);
     ray_free_raw(part_dirs);
     if (pn < 0 || (size_t)pn >= sizeof(pdir))
-        return ray_error("range", "parted %s: partition path too long", db_root);
+        return parted_error("range", db_root, "partition path too long");
 
     char** names = NULL;
     int64_t count = 0;
     ray_err_t te = collect_table_dirs(pdir, &names, &count, false);
     if (te != RAY_OK)
-        return ray_error(ray_err_code_str(te),
-            "parted %s: cannot read partition %s", db_root, pdir);
+        return parted_error(ray_err_code_str(te), db_root,
+            "cannot read partition %s", pdir + strlen(db_root) + 1);
 
     ray_t* result = ray_vec_new(RAY_SYM, count);
     if (!result || RAY_IS_ERR(result)) {
@@ -1709,9 +1732,8 @@ ray_t* ray_parted_fill(const char* db_root) {
     if (err != RAY_OK) {
         if (result && !RAY_IS_ERR(result)) ray_release(result);
         if (cause[0])
-            return ray_error(ray_err_code_str(err), "parted %s: fill failed: %s",
-                             db_root, cause);
-        return ray_error(ray_err_code_str(err), "parted %s: fill failed", db_root);
+            return parted_error(ray_err_code_str(err), db_root, "fill failed: %s", cause);
+        return parted_error(ray_err_code_str(err), db_root, "fill failed");
     }
     return result;
 }

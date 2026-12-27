@@ -1,0 +1,69 @@
+;; Code eval is given that names no column reads no group's rows: by
+;; whatever name eval is reached, inline or by name, however deep, the
+;; output is evaluated once, as before #3184, and splits as the direct one.
+(set t (table [v w keep] (list [2 100 5 7] [1 2 2 1] [1 0 1 1])))
+(set SB (parse "[1 2 3 4]"))
+(set ev eval)
+(at (select {r: (+ 1 (eval SB)) from: t by: w asc: w}) 'r) -- (list [2 5] [3 4])
+(at (select {r: (+ 1 (ev SB)) from: t by: w asc: w}) 'r) -- (list [2 5] [3 4])
+(at (select {r: (+ 1 (eval (parse "[1 2 3 4]"))) from: t by: w asc: w}) 'r) -- (list [2 5] [3 4])
+(set nest (fn [k s] (if (== k 0) s (format "(+ 0 %)" (nest (- k 1) s)))))
+(set S31 (parse (nest 31 "[1 2 3 4]")))
+(set S32 (parse (nest 32 "[1 2 3 4]")))
+(at (select {r: (eval S31) from: t by: w asc: w}) 'r) -- (list [1 4] [2 3])
+(at (select {r: (eval S32) from: t by: w asc: w}) 'r) -- (list [1 4] [2 3])
+(at (select {r: (+ 1 (ev S32)) from: t by: w asc: w}) 'r) -- (list [2 5] [3 4])
+(set S200 (parse (nest 200 "[1 2 3 4]")))
+(at (select {r: (+ 1 (eval S200)) from: t by: w asc: w}) 'r) -- (list [2 5] [3 4])
+;; Code that names a column is still read per group, by any name.
+(set VC (parse "v"))
+(at (select {r: (+ 1 (ev VC)) from: t by: w asc: w}) 'r) -- (list [3 8] [101 6])
+(at (select {r: (+ 1 (eval (parse (nest 32 "v")))) from: t by: w asc: w}) 'r) -- (list [3 8] [101 6])
+
+;; A head the code calls is the function a lexical binding or the global
+;; holds when it runs, its effect once, as before.
+(set SB2 (parse "(sum [1 2])"))
+(set n 0)
+((fn [sum] (at (select {r: (+ 1 (eval SB2)) from: t by: w asc: w}) 'r)) (fn [x] (set n (+ n 1)) n)) -- [2 2]
+n -- 1
+(at (select {r: (+ 1 (ev SB2)) from: t by: w asc: w}) 'r) -- [4 4]
+
+;; A function a higher-order call is given that this cannot read, taken
+;; from a list or a lexical binding, runs nothing over no group; with
+;; groups it runs as before, once.
+(set effect (parse "(do (set n (+ n 1)) 7)"))
+(set fs (list eval))
+(set codes (list effect effect effect))
+(set h (fn [x] (eval x)))
+(set n 0)
+(count (select {r: (sum (map (at fs 0) codes)) from: t where: (== keep 9) by: w})) -- 0
+((fn [g] (count (select {r: (sum (map g codes)) from: t where: (== keep 9) by: w}))) h) -- 0
+(count (select {r: (sum (map h codes)) from: t where: (== keep 9) by: w})) -- 0
+(count (select {r: (sum (map (at fs 0) codes)) from: (take t 0) by: w})) -- 0
+(type (at (select {r: (count (map (at fs 0) codes)) from: t where: (== keep 9) by: w}) 'r)) -- 'I64
+(type (at (select {r: (sum (map (at fs 0) codes)) from: t where: (== keep 9) by: w}) 'r)) -- 'LIST
+n -- 0
+(at (select {r: (sum (map (at fs 0) codes)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [21 21]
+n -- 3
+(at (select {r: (sum (map (at fs 0) codes)) from: t by: w asc: w}) 'r) -- [21 21]
+n -- 6
+((fn [g] (at (select {r: (sum (map g codes)) from: t where: (== keep 1) by: w asc: w}) 'r)) h) -- [14 7]
+n -- 9
+
+;; A constructed call keeps the type its rows would give over no group.
+(set E (list 'sum (parse "(eval VC)")))
+(set Q (list 'select (dict ['r 'from 'where 'by] (list E t (parse "(== keep 9)") 'w))))
+(type (at (eval Q) 'r)) -- 'I64
+(set Q (list 'select (dict ['r 'from 'where 'by] (list E t (parse "(== keep 1)") 'w))))
+(at (eval Q) 'r) -- [9 5]
+
+;; Invariant code allocates as the direct read does, not a graph a group:
+;; 512 groups, each well under what a per-group plan of each would take.
+(set T (table [g keep sum] (list (% (til 8192) 512) (< (til 8192) 4096) (til 8192))))
+(set SB (parse "(sum [1 2])"))
+(set S32 (parse (format "(sum %)" (nest 32 "[1 2]"))))
+(< (at (.mem.ts (at (select {r: (+ 1 (eval SB)) from: T where: keep by: g}) 'r)) 'allocated-bytes) 4000000) -- true
+(< (at (.mem.ts (at (select {r: (+ 1 (ev SB)) from: T where: keep by: g}) 'r)) 'allocated-bytes) 4000000) -- true
+(< (at (.mem.ts (at (select {r: (+ 1 (eval (parse "(sum [1 2])"))) from: T where: keep by: g}) 'r)) 'allocated-bytes) 4000000) -- true
+(< (at (.mem.ts (at (select {r: (+ 1 (eval S32)) from: T where: keep by: g}) 'r)) 'allocated-bytes) 32000000) -- true
+(distinct (at (select {r: (+ 1 (ev SB)) from: T where: keep by: g asc: g}) 'r)) -- [4]

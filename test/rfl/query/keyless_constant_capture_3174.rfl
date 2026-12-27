@@ -1,0 +1,87 @@
+;; @also-unfused
+;; #3174: a constant beside the aggregates does not read rows.
+(set t (table [v] (list [1 2 3 4])))
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) r: (sum 5) from: t}))) [7 8 9]) -- (list [10] [7] [4] [20])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if true (f) 0))) r: (sum 5) from: t}))) [7 8 9]) -- (list [10] [7] [4] [20])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) r: (sum 5) where: (> v 2) from: t}))) [7 8 9]) -- (list [7] [7] [2] [10])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if true (f) 0))) r: (sum 5) where: (> v 2) from: t}))) [7 8 9]) -- (list [7] [7] [2] [10])
+hits -- 1
+;; A wrapped reduction or argument still leaves the capture at one call.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) r: (+ (sum 5) 0) from: t}))) [7 8 9]) -- (list [10] [7] [4] [20])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if true (f) 0))) r: (+ (sum 5) 0) from: t}))) [7 8 9]) -- (list [10] [7] [4] [20])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) r: (+ (sum 5) 0) where: (> v 2) from: t}))) [7 8 9]) -- (list [7] [7] [2] [10])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if true (f) 0))) r: (+ (sum 5) 0) where: (> v 2) from: t}))) [7 8 9]) -- (list [7] [7] [2] [10])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) r: (sum (do 5)) from: t}))) [7 8 9]) -- (list [10] [7] [4] [20])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if true (f) 0))) r: (sum (do 5)) from: t}))) [7 8 9]) -- (list [10] [7] [4] [20])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) r: (sum (do 5)) where: (> v 2) from: t}))) [7 8 9]) -- (list [7] [7] [2] [10])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if true (f) 0))) r: (sum (do 5)) where: (> v 2) from: t}))) [7 8 9]) -- (list [7] [7] [2] [10])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) (if (> hits 1) (raise 88) 0) a)) (if true (f) 0))) r: (sum 5) from: t}))) [7 8 9]) -- (list [10] [7] [4] [20])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) (if (> hits 1) (raise 88) 0) zz)) (if true (f) 0))) r: (sum 5) from: t}))) [7 8 9]) -- (list [10] [7] [4] [20])
+hits -- 1
+;; A row projection still needs the selected arm.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: v s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) r: (sum 5) from: t}))) [7 8 9]) -- (list [10 10 10 10] [1 2 3 4] [3 3 3 3] [20 20 20 20])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: v s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if true (f) 0))) r: (sum 5) from: t}))) [7 8 9]) -- (list [10 10 10 10] [1 2 3 4] [3 3 3 3] [20 20 20 20])
+hits -- 1
+;; Validate the earlier reduction before the projection and guard.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) p: (sum missing) q: v s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count a) 2) (f) 0))) from: t}))) [7 8 9]) !- name
+hits -- 0
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) p: (sum missing) q: v s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count zz) 2) (f) 0))) from: t}))) [7 8 9]) !- name
+hits -- 0
+(set hits 0)
+((fn [a] (value (select {a: (sum v) p: (sum (first missing)) q: v s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count a) 2) (f) 0))) from: t}))) [7 8 9]) !- name
+hits -- 0
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) p: (sum (first missing)) q: v s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count zz) 2) (f) 0))) from: t}))) [7 8 9]) !- name
+hits -- 0
+;; Rewritten siblings and selected conditional reductions.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) r: (sum (do (let x 5) x)) from: t}))) [7 8 9]) -- (list [10] [7] [4] [20])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) r: (sum (do (let x 5) x)) where: (> v 2) from: t}))) [7 8 9]) -- (list [7] [7] [2] [10])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) r: (if true (sum 5) 0) from: t}))) [7 8 9]) -- (list [10] [7] [4] [20])
+hits -- 1
+(set side 0)
+(set hits 0)
+((fn [a] (value (select {a: (sum v) n: 7 s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if true (f) 0))) r: (sum (do (set side (+ side 1)) 5)) from: t}))) [7 8 9]) -- (list [10] [7] [4] [20])
+hits -- 1
+side -- 1
+(set side 0)
+(set hits 0)
+((fn [a] (value (select {a: (sum v) p: (if true (sum missing) 0) q: v s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count a) 2) (f) 0))) from: t}))) [7 8 9]) !- name
+hits -- 0
+(set hits 0)
+(set t 0)

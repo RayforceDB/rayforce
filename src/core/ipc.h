@@ -157,6 +157,35 @@ int64_t ray_ipc_current_handle(void);
 /* Whether the connection ray_ipc_current_handle names is still open: a
  * request may have closed its own. */
 bool ray_ipc_current_open(void);
+
+/* Deferred sync replies (#2334).  ray_ipc_defer, called while
+ * `.ipc.on.sync` handles a sync request, defers that request's reply: the
+ * hook's value is not sent and the connection's reads pause until
+ * ray_ipc_defer_reply sends the reply for the token it answered (an i64
+ * atom), the timeout passes (a `limit` error is sent), or the connection
+ * closes (nothing is sent).  Errors otherwise: outside such a hook, a second
+ * defer of the same request, a timeout out of 1..RAY_IPC_DEFER_MAX_MS, a
+ * sync send still waiting for its response on the same connection (`io`), or
+ * an open still negotiating that connection's transport (`io`).
+ * ray_ipc_defer_reply borrows `val` (an error object is sent as the error
+ * reply) and answers true, or an error when the token names no outstanding
+ * deferral.  A request read inside an earlier request's hook on the same
+ * connection that ends first has its reply held, with reads paused, until the
+ * earlier one is answered; it is not outstanding any more.  Both act on this
+ * thread's connections only.  ray_ipc_deferred_count is how many
+ * are outstanding on this thread. */
+#define RAY_IPC_DEFER_DEFAULT_MS 30000
+#define RAY_IPC_DEFER_MAX_MS     (24LL * 60 * 60 * 1000)
+ray_t*  ray_ipc_defer(int64_t timeout_ms);
+ray_t*  ray_ipc_defer_reply(int64_t token, ray_t* val);
+int64_t ray_ipc_deferred_count(void);
+#ifdef DEBUG
+/* Test hook: let a sync send through on a handle with a deferred reply
+ * outstanding, which .ipc.send refuses, to show what the refusal prevents.
+ * Use it only with a send timeout: without one the send never returns. */
+void    ray_ipc_defer_send_guard_off_for_test(bool off);
+#endif
+
 ray_poll_t* ray_ipc_active_poll(void);
 ray_poll_t* ray_ipc_context_poll(void);
 bool ray_ipc_auto_journal_eval(void);
@@ -260,6 +289,14 @@ int       ray_ipc_send_cancel(int64_t handle);
  * network would be.  unconfirmed: the request number of the cancel on
  * `handle` the server has not confirmed yet, or -1. */
 void      ray_ipc_hold_cancel_for_test(bool hold);
+/* Test hook: write out connection `id`'s queued frames as a blocking send
+ * does before its own, bounded by deadline_ms (-1: none) and by each
+ * timed frame's deadline (tx.timed).  0, or -1 with errno (ETIMEDOUT for a deadline). */
+int       ray_ipc_tx_drain_for_test(ray_poll_t* poll, int64_t id, int64_t deadline_ms);
+/* Test hook: what a callback of .ipc.send.cb is given for a reply with this
+ * payload and these header flags: the decoded value (the null object for a
+ * null), an error reply, or an `io` error when it cannot be decoded. */
+ray_t*    ray_ipc_cb_reply_for_test(uint8_t* payload, size_t len, uint8_t flags);
 int       ray_ipc_cancel_unconfirmed_for_test(int64_t handle);
 /* Clear the process-wide cancel state (the connection being evaluated,
  * its cancel number, a taken byte).  The rule is one serving thread per
@@ -313,6 +350,9 @@ int64_t   ray_ipc_request_arrived(void);
 #define RAY_IPC_RXTIME_FAULT_FUTURE    3
 #ifdef DEBUG
 void     ray_ipc_rxtime_fault_for_test(int fault);
+/* Debug builds: the next reply written the queueing way (a connection used
+ * for .ipc.send.cb) cannot be framed (1) or gets no queue node (2). */
+void     ray_ipc_reply_fault_for_test(int fault);
 #endif
 /* As ray_ipc_send, with a deadline: timeout_ms > 0 bounds writing the
  * request (after bytes already queued on the connection), cut off at the
@@ -325,6 +365,35 @@ void     ray_ipc_rxtime_fault_for_test(int fault);
  * closed (on.close fires) and an `io` error is returned; timeout_ms <= 0
  * waits indefinitely, like ray_ipc_send. */
 ray_t*    ray_ipc_send_timeout(int64_t handle, ray_t* msg, int64_t timeout_ms);
+/* A sync request whose reply is handed to `fn` later, from the poll loop
+ * (.ipc.send.cb, #3167): the call returns at once with the null object.
+ * One such request is on a connection's wire at a time: the frame is
+ * written now if none is (what the stream does not take is queued for the
+ * loop), else it waits, built, until the reply to the one before it.
+ * `fn` (retained until then) is called exactly once with the reply, an
+ * error reply as the {code msg} dict `try` gives; or with an `io` error dict
+ * when timeout_ms > 0 passes first (the connection is closed, as a blocking
+ * send's timeout closes it) or the connection closes first, its requests
+ * then all taken off before any callback runs.  Refused, with nothing
+ * written and no call, on a connection a blocking send waits on, that
+ * `.ipc.open` still negotiates, that has a deferred reply outstanding, that
+ * is closing, whose transmit backlog (.ipc.txlimit) cannot take the frame
+ * whole, or that has RAY_IPC_SEND_CB_MAX requests waiting already (`limit`).
+ * A blocking send and `.ipc.defer` are refused on a connection with any
+ * waiting, or with the reply of one that ended at its close still due.  A
+ * write that fails closes the connection, which fails it: when that write
+ * is this call's own, `fn` runs (and the close hook) before it returns.
+ * A reply that cannot be decoded is an `io` error to `fn`, never null.  A timeout too
+ * large for the clock is none.  A request whose deadline passes before its
+ * turn comes is never written, and nothing more of one is written once it
+ * passes: a blocking write waiting on the queue (a post) ends there, `io`.
+ * Its deadline is enforced by its poll's loop only.  What the peer does not take at once of a
+ * reply this side owes on such a connection is queued; past the backlog the
+ * connection is not read until the peer reads it back under.  A callback
+ * run by a close inside a request is not part of that request: its limits,
+ * its cancel and its accounting are set aside meanwhile and come back. */
+#define RAY_IPC_SEND_CB_MAX 65536
+ray_t*    ray_ipc_send_cb(int64_t handle, ray_t* msg, ray_t* fn, int64_t timeout_ms);
 /* Blocks on its writes with no deadline, as the public ray_ipc_send_async
  * documents.  The queueing variant, ray_ipc_try_send_async, does not wait on
  * the socket: what it cannot write at once is queued, or refused if the

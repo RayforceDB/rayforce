@@ -1,0 +1,33 @@
+;; The original reducer can inline, but the first output replaces it.
+(set T (table [x] (list [1 2 3 4])))
+(set fa (fn [v] (> (max v) 30)))
+(set rowf (fn [v] (let m v) (> m 2)))
+(set calls 0)
+(set fe (fn [v] (do (set calls (+ calls 1)) (set fa rowf) (> (count v) 1))))
+(value (select {r: (if (fe x) [7 8 9] 0) q: (if (fa x) [1 2 3 4] 0) from: T where: (!= x 2)})) -- (list [7 8 9] [0 3 4])
+calls -- 1
+
+;; The new binding can also inline and still reduce.
+(set fa (fn [v] (> (max v) 30)))
+(set rowf (fn [v] (> (max v) 2)))
+(value (select {r: (if (fe x) [7 8 9 6] 0) q: (if (fa x) [1 2 3 4] 0) from: T where: (!= x 2)})) -- (list [7 8 9 6] [1 2 3 4])
+calls -- 2
+
+;; The where can replace a row helper with an entire conditional.
+(set fa (fn [v] (> v 2)))
+(set nextf (fn [v] (if (> (max v) 3) [7 8 9 6] 0)))
+(set n 0)
+(set sources 0)
+(set src (fn [] (set sources (+ sources 1)) T))
+(set wk (fn [v] (set n (+ n 1)) (set fa nextf) (!= v 2)))
+(value (select {r: (fa x) from: (src) where: (wk x)})) -- (list [7 8 9 6])
+n -- 1
+sources -- 1
+
+;; The old helper must never be tried, even if it has an effect.
+(set tried 0)
+(set fa (fn [v] (set tried (+ tried 1)) (> v 2)))
+(value (select {r: (fa x) from: (src) where: (wk x)})) -- (list [7 8 9 6])
+tried -- 0
+n -- 2
+sources -- 2

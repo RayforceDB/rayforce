@@ -267,7 +267,7 @@ static int64_t hnsw_search_layer(
     /* Candidate capacity.  Unfiltered: tight bound, standard HNSW.
      * Filtered: worst case is a full-graph scan, so budget n_nodes.
      * Memory: n_nodes * sizeof(hnsw_cand_t) = n_nodes * 16 bytes. */
-    int64_t cand_cap = ef * 2 + n_entries + 1;
+    int64_t cand_cap = (int64_t)ef * 2 + n_entries + 1;
     if (accept && idx->n_nodes > cand_cap) cand_cap = idx->n_nodes;
     hnsw_cand_t* candidates = (hnsw_cand_t*)ray_sys_alloc((size_t)cand_cap * sizeof(hnsw_cand_t));
     if (!candidates) { visited_free(&vis); return -1; }

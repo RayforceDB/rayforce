@@ -2033,6 +2033,71 @@ static test_result_t test_timer_self_delete_nested_dispatch(void) {
     PASS();
 }
 
+/* A timer of the runtime's own is not the user's to delete, neither waiting
+ * in the heap nor while its callback runs; the runtime's delete takes it, and
+ * a user's timer beside it goes as before. */
+static struct { ray_timers_t* t; int64_t id; int calls, user_delete, own_delete;
+                void* ctx_seen; void* user_ctx_seen; int user_calls; } g_internal;
+static ray_t* internal_cb(ray_t* arg) {
+    (void)arg;
+    g_internal.calls++;
+    g_internal.ctx_seen = ray_timers_firing_ctx();
+    g_internal.user_delete = ray_timers_del_user(g_internal.t, g_internal.id);
+    if (g_internal.calls == 2) g_internal.own_delete = ray_timers_del(g_internal.t, g_internal.id);
+    return NULL;
+}
+
+static ray_t* internal_user_cb(ray_t* arg) {
+    (void)arg;
+    g_internal.user_calls++;
+    g_internal.user_ctx_seen = ray_timers_firing_ctx();
+    return NULL;
+}
+
+static test_result_t test_timer_internal_protected(void) {
+    memset(&g_internal, 0, sizeof g_internal);
+    ray_timers_t* t = g_internal.t = ray_timers_create(4);
+    TEST_ASSERT_NOT_NULL(t);
+    ray_t* f = ray_fn_unary("internal_cb", RAY_FN_NONE, internal_cb);
+    int64_t before = ray_timers_add(t, 1000, 1, f);
+    /* an internal timer needs its owner: none, none added */
+    TEST_ASSERT_EQ_I(ray_timers_add_internal(t, 2000, 0, f, NULL), -1);
+    g_internal.id  = ray_timers_add_internal(t, 2000, 0, f, &g_internal);
+    int64_t after  = ray_timers_add(t, 3000, 1, f);
+    ray_release(f);
+    TEST_ASSERT_FALSE(ray_timers_del_user(NULL, 0));
+    TEST_ASSERT_FALSE(ray_timers_del_user(t, g_internal.id));
+    TEST_ASSERT_EQ_I(t->n, 3);
+    TEST_ASSERT_TRUE(ray_timers_del_user(t, before));
+    TEST_ASSERT_TRUE(ray_timers_del_user(t, after));
+    TEST_ASSERT_FALSE(ray_timers_del_user(t, after));
+    TEST_ASSERT_EQ_I(t->n, 1);
+    /* fired twice: still there after the user's delete, gone after its own */
+    t->heap[0]->exp_ms = 1;
+    ray_timers_fire_expired(t);
+    TEST_ASSERT_EQ_I(g_internal.user_delete, 0);
+    TEST_ASSERT_EQ_I(t->n, 1);
+    t->heap[0]->exp_ms = 1;
+    ray_timers_fire_expired(t);
+    TEST_ASSERT_EQ_I(g_internal.calls, 2);
+    TEST_ASSERT_EQ_I(g_internal.user_delete, 0);
+    TEST_ASSERT_EQ_I(g_internal.own_delete, 1);
+    TEST_ASSERT_EQ_I(t->n, 0);
+    TEST_ASSERT_TRUE(g_internal.ctx_seen == &g_internal);
+    /* a user's timer has no owner, and leaves none behind */
+    ray_t* u = ray_fn_unary("internal_user_cb", RAY_FN_NONE, internal_user_cb);
+    g_internal.user_ctx_seen = &g_internal;
+    ray_timers_add(t, 0, 1, u);
+    ray_release(u);
+    t->heap[0]->exp_ms = 1;
+    ray_timers_fire_expired(t);
+    TEST_ASSERT_EQ_I(g_internal.user_calls, 1);
+    TEST_ASSERT_TRUE(g_internal.user_ctx_seen == NULL);
+    TEST_ASSERT_TRUE(ray_timers_firing_ctx() == NULL);
+    ray_timers_destroy(t);
+    PASS();
+}
+
 /* An unbounded ray_poll_run with nothing registered and nothing scheduled
  * returns instead of blocking forever, and one that has only a pending
  * timer returns once the timer has fired (#493: a script or a piped
@@ -2855,6 +2920,7 @@ const test_entry_t runtime_entries[] = {
     { "runtime/termesc_fprintf",             test_termesc_fprintf,             NULL, NULL },
     { "runtime/termesc_fprintf_bounds",      test_termesc_fprintf_bounds,      NULL, NULL },
     { "runtime/timer_pump_for_guards",       test_timer_pump_for_guards,       sys_setup_with_poll, sys_teardown_with_poll },
+    { "runtime/timer_internal_protected",    test_timer_internal_protected,    sys_setup_with_poll, sys_teardown_with_poll },
     { "runtime/timer_create_destroy_paths",  test_timer_create_destroy_paths,  sys_setup_with_poll, sys_teardown_with_poll },
     { "runtime/syscov_env",                  test_syscov_env,                  sys_setup, sys_teardown },
     { "runtime/syscov_setenv_type_errors",   test_syscov_setenv_type_errors,   sys_setup, sys_teardown },

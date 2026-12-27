@@ -1,0 +1,225 @@
+;; #3200: an output that calls eval binds every column of the table as a
+;; query local, and the columns used to be bound one by one, each searching
+;; the frame bound so far: quadratic in the table's width.  They are bound
+;; together now (a temporary index as the frame grows).  Every answer
+;; here is the one the one-by-one binding gave, at widths around the 64
+;; keys a frame keeps inline and the 64 it marks by bit, and at 1,000:
+;; eval of quoted and parsed names, a parameter and a global of a column's
+;; name, closures, let, a nested select, where:, nulls, one effect, and
+;; dotted and builtin-named columns.  No aggregate here takes an atom that
+;; eval gives.
+(set E (fn [e] (at e 'code)))
+(set mk (fn [n] (table (concat [b nl sum p.q] (map (fn [i] (as 'sym (format "c%" i))) (til (- n 4)))) (concat (list (til 10) [1 0N 3 0N 5 6 7 8 9 10] (* 2 (til 10)) (* 3 (til 10))) (map (fn [i] (+ i (til 10))) (til (- n 4)))))))
+(set b 1000)
+(set gl 5)
+(set K 0)
+;; width 10
+(set W (mk 10))
+(count (key W)) -- 10
+(at (select {r: (count (eval (quote b))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (count (eval (quote b))) n: 7 from: W}) 'n) -- [7]
+(at (select {r: (count (eval (quote b))) from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "b"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (quote c5))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (sum (eval (parse "c5"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (sum (eval (parse "(+ b c5)"))) n: 7 from: W}) 'r) -- [140]
+((fn [b] (at (select {r: (sum (eval (quote b))) n: 7 from: W}) 'r)) (* 100 (til 10))) -- [45]
+((fn [c5] (at (select {r: (sum (eval (parse "c5"))) n: 7 from: W}) 'r)) (* 100 (til 10))) -- [4500]
+(at (select {r: (sum (eval (parse "(+ b gl)"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (+ (eval (quote b)) 0) from: W}) 'r) -- [0 1 2 3 4 5 6 7 8 9]
+(at (select {r: (sum (eval (parse "((fn [x] (+ x b)) 1)"))) n: 7 from: W}) 'r) -- [55]
+(at (select {r: (sum (eval (parse "((fn [x] (+ x c5)) 1)"))) n: 7 from: W}) 'r) -- [105]
+(at (select {r: (sum (eval (parse "(map (fn [x] (+ x (last b))) c5)"))) n: 7 from: W}) 'r) -- [185]
+(at (select {r: (sum (eval (parse "(do (let z 5) (+ z b))"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (sum (eval (parse "(do (let c5 b) c5)"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (parse "(do (let b 2) (+ b c5))"))) n: 7 from: W}) 'r) -- [115]
+(at (select {r: (sum (eval (parse "(at (select {s: (sum c5) from: W}) 's)"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (count (eval (quote b))) n: 7 from: W where: (> b 4)}) 'r) -- [5]
+(at (select {r: (sum (eval (quote c5))) n: 7 from: W where: (> c5 9)}) 'r) -- [60]
+(at (select {r: (sum (eval (quote nl))) n: 7 from: W}) 'r) -- [49]
+(at (select {r: (count (eval (quote nl))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(nil? nl)"))) n: 7 from: W}) 'r) -- [2]
+(set K 0)
+(at (select {r: (sum (eval (parse "(do (set K (+ K 1)) b)"))) n: 7 from: W}) 'r) -- [45]
+K -- 1
+(at (select {r: (eval (quote sum)) n: 7 from: W}) 'r) -- [0 2 4 6 8 10 12 14 16 18]
+(at (select {r: (sum (eval (parse "(+ sum 1)"))) n: 7 from: W}) 'r) -- [100]
+(try (at (select {r: (eval (quote p.q)) n: 7 from: W}) 'r) E) -- [0 3 6 9 12 15 18 21 24 27]
+(at (select {r: (count (eval (quote p.q))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (quote b))) n: 7 from: W by: {g: (% b 2)}}) 'r) -- [20 25]
+;; width 63
+(set W (mk 63))
+(count (key W)) -- 63
+(at (select {r: (count (eval (quote b))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (count (eval (quote b))) n: 7 from: W}) 'n) -- [7]
+(at (select {r: (count (eval (quote b))) from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "b"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (quote c58))) n: 7 from: W}) 'r) -- [625]
+(at (select {r: (sum (eval (parse "c58"))) n: 7 from: W}) 'r) -- [625]
+(at (select {r: (sum (eval (parse "(+ b c58)"))) n: 7 from: W}) 'r) -- [670]
+((fn [b] (at (select {r: (sum (eval (quote b))) n: 7 from: W}) 'r)) (* 100 (til 10))) -- [45]
+((fn [c58] (at (select {r: (sum (eval (parse "c58"))) n: 7 from: W}) 'r)) (* 100 (til 10))) -- [4500]
+(at (select {r: (sum (eval (parse "(+ b gl)"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (+ (eval (quote b)) 0) from: W}) 'r) -- [0 1 2 3 4 5 6 7 8 9]
+(at (select {r: (sum (eval (parse "((fn [x] (+ x b)) 1)"))) n: 7 from: W}) 'r) -- [55]
+(at (select {r: (sum (eval (parse "((fn [x] (+ x c58)) 1)"))) n: 7 from: W}) 'r) -- [635]
+(at (select {r: (sum (eval (parse "(map (fn [x] (+ x (last b))) c58)"))) n: 7 from: W}) 'r) -- [715]
+(at (select {r: (sum (eval (parse "(do (let z 5) (+ z b))"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (sum (eval (parse "(do (let c58 b) c58)"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (parse "(do (let b 2) (+ b c58))"))) n: 7 from: W}) 'r) -- [645]
+(at (select {r: (sum (eval (parse "(at (select {s: (sum c58) from: W}) 's)"))) n: 7 from: W}) 'r) -- [625]
+(at (select {r: (count (eval (quote b))) n: 7 from: W where: (> b 4)}) 'r) -- [5]
+(at (select {r: (sum (eval (quote c58))) n: 7 from: W where: (> c58 62)}) 'r) -- [325]
+(at (select {r: (sum (eval (quote nl))) n: 7 from: W}) 'r) -- [49]
+(at (select {r: (count (eval (quote nl))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(nil? nl)"))) n: 7 from: W}) 'r) -- [2]
+(set K 0)
+(at (select {r: (sum (eval (parse "(do (set K (+ K 1)) b)"))) n: 7 from: W}) 'r) -- [45]
+K -- 1
+(at (select {r: (eval (quote sum)) n: 7 from: W}) 'r) -- [0 2 4 6 8 10 12 14 16 18]
+(at (select {r: (sum (eval (parse "(+ sum 1)"))) n: 7 from: W}) 'r) -- [100]
+(try (at (select {r: (eval (quote p.q)) n: 7 from: W}) 'r) E) -- [0 3 6 9 12 15 18 21 24 27]
+(at (select {r: (count (eval (quote p.q))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (quote b))) n: 7 from: W by: {g: (% b 2)}}) 'r) -- [20 25]
+;; width 64
+(set W (mk 64))
+(count (key W)) -- 64
+(at (select {r: (count (eval (quote b))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (count (eval (quote b))) n: 7 from: W}) 'n) -- [7]
+(at (select {r: (count (eval (quote b))) from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "b"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (quote c59))) n: 7 from: W}) 'r) -- [635]
+(at (select {r: (sum (eval (parse "c59"))) n: 7 from: W}) 'r) -- [635]
+(at (select {r: (sum (eval (parse "(+ b c59)"))) n: 7 from: W}) 'r) -- [680]
+((fn [b] (at (select {r: (sum (eval (quote b))) n: 7 from: W}) 'r)) (* 100 (til 10))) -- [45]
+((fn [c59] (at (select {r: (sum (eval (parse "c59"))) n: 7 from: W}) 'r)) (* 100 (til 10))) -- [4500]
+(at (select {r: (sum (eval (parse "(+ b gl)"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (+ (eval (quote b)) 0) from: W}) 'r) -- [0 1 2 3 4 5 6 7 8 9]
+(at (select {r: (sum (eval (parse "((fn [x] (+ x b)) 1)"))) n: 7 from: W}) 'r) -- [55]
+(at (select {r: (sum (eval (parse "((fn [x] (+ x c59)) 1)"))) n: 7 from: W}) 'r) -- [645]
+(at (select {r: (sum (eval (parse "(map (fn [x] (+ x (last b))) c59)"))) n: 7 from: W}) 'r) -- [725]
+(at (select {r: (sum (eval (parse "(do (let z 5) (+ z b))"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (sum (eval (parse "(do (let c59 b) c59)"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (parse "(do (let b 2) (+ b c59))"))) n: 7 from: W}) 'r) -- [655]
+(at (select {r: (sum (eval (parse "(at (select {s: (sum c59) from: W}) 's)"))) n: 7 from: W}) 'r) -- [635]
+(at (select {r: (count (eval (quote b))) n: 7 from: W where: (> b 4)}) 'r) -- [5]
+(at (select {r: (sum (eval (quote c59))) n: 7 from: W where: (> c59 63)}) 'r) -- [330]
+(at (select {r: (sum (eval (quote nl))) n: 7 from: W}) 'r) -- [49]
+(at (select {r: (count (eval (quote nl))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(nil? nl)"))) n: 7 from: W}) 'r) -- [2]
+(set K 0)
+(at (select {r: (sum (eval (parse "(do (set K (+ K 1)) b)"))) n: 7 from: W}) 'r) -- [45]
+K -- 1
+(at (select {r: (eval (quote sum)) n: 7 from: W}) 'r) -- [0 2 4 6 8 10 12 14 16 18]
+(at (select {r: (sum (eval (parse "(+ sum 1)"))) n: 7 from: W}) 'r) -- [100]
+(try (at (select {r: (eval (quote p.q)) n: 7 from: W}) 'r) E) -- [0 3 6 9 12 15 18 21 24 27]
+(at (select {r: (count (eval (quote p.q))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (quote b))) n: 7 from: W by: {g: (% b 2)}}) 'r) -- [20 25]
+;; width 65
+(set W (mk 65))
+(count (key W)) -- 65
+(at (select {r: (count (eval (quote b))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (count (eval (quote b))) n: 7 from: W}) 'n) -- [7]
+(at (select {r: (count (eval (quote b))) from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "b"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (quote c60))) n: 7 from: W}) 'r) -- [645]
+(at (select {r: (sum (eval (parse "c60"))) n: 7 from: W}) 'r) -- [645]
+(at (select {r: (sum (eval (parse "(+ b c60)"))) n: 7 from: W}) 'r) -- [690]
+((fn [b] (at (select {r: (sum (eval (quote b))) n: 7 from: W}) 'r)) (* 100 (til 10))) -- [45]
+((fn [c60] (at (select {r: (sum (eval (parse "c60"))) n: 7 from: W}) 'r)) (* 100 (til 10))) -- [4500]
+(at (select {r: (sum (eval (parse "(+ b gl)"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (+ (eval (quote b)) 0) from: W}) 'r) -- [0 1 2 3 4 5 6 7 8 9]
+(at (select {r: (sum (eval (parse "((fn [x] (+ x b)) 1)"))) n: 7 from: W}) 'r) -- [55]
+(at (select {r: (sum (eval (parse "((fn [x] (+ x c60)) 1)"))) n: 7 from: W}) 'r) -- [655]
+(at (select {r: (sum (eval (parse "(map (fn [x] (+ x (last b))) c60)"))) n: 7 from: W}) 'r) -- [735]
+(at (select {r: (sum (eval (parse "(do (let z 5) (+ z b))"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (sum (eval (parse "(do (let c60 b) c60)"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (parse "(do (let b 2) (+ b c60))"))) n: 7 from: W}) 'r) -- [665]
+(at (select {r: (sum (eval (parse "(at (select {s: (sum c60) from: W}) 's)"))) n: 7 from: W}) 'r) -- [645]
+(at (select {r: (count (eval (quote b))) n: 7 from: W where: (> b 4)}) 'r) -- [5]
+(at (select {r: (sum (eval (quote c60))) n: 7 from: W where: (> c60 64)}) 'r) -- [335]
+(at (select {r: (sum (eval (quote nl))) n: 7 from: W}) 'r) -- [49]
+(at (select {r: (count (eval (quote nl))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(nil? nl)"))) n: 7 from: W}) 'r) -- [2]
+(set K 0)
+(at (select {r: (sum (eval (parse "(do (set K (+ K 1)) b)"))) n: 7 from: W}) 'r) -- [45]
+K -- 1
+(at (select {r: (eval (quote sum)) n: 7 from: W}) 'r) -- [0 2 4 6 8 10 12 14 16 18]
+(at (select {r: (sum (eval (parse "(+ sum 1)"))) n: 7 from: W}) 'r) -- [100]
+(try (at (select {r: (eval (quote p.q)) n: 7 from: W}) 'r) E) -- [0 3 6 9 12 15 18 21 24 27]
+(at (select {r: (count (eval (quote p.q))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (quote b))) n: 7 from: W by: {g: (% b 2)}}) 'r) -- [20 25]
+;; width 66
+(set W (mk 66))
+(count (key W)) -- 66
+(at (select {r: (count (eval (quote b))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (count (eval (quote b))) n: 7 from: W}) 'n) -- [7]
+(at (select {r: (count (eval (quote b))) from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "b"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (quote c61))) n: 7 from: W}) 'r) -- [655]
+(at (select {r: (sum (eval (parse "c61"))) n: 7 from: W}) 'r) -- [655]
+(at (select {r: (sum (eval (parse "(+ b c61)"))) n: 7 from: W}) 'r) -- [700]
+((fn [b] (at (select {r: (sum (eval (quote b))) n: 7 from: W}) 'r)) (* 100 (til 10))) -- [45]
+((fn [c61] (at (select {r: (sum (eval (parse "c61"))) n: 7 from: W}) 'r)) (* 100 (til 10))) -- [4500]
+(at (select {r: (sum (eval (parse "(+ b gl)"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (+ (eval (quote b)) 0) from: W}) 'r) -- [0 1 2 3 4 5 6 7 8 9]
+(at (select {r: (sum (eval (parse "((fn [x] (+ x b)) 1)"))) n: 7 from: W}) 'r) -- [55]
+(at (select {r: (sum (eval (parse "((fn [x] (+ x c61)) 1)"))) n: 7 from: W}) 'r) -- [665]
+(at (select {r: (sum (eval (parse "(map (fn [x] (+ x (last b))) c61)"))) n: 7 from: W}) 'r) -- [745]
+(at (select {r: (sum (eval (parse "(do (let z 5) (+ z b))"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (sum (eval (parse "(do (let c61 b) c61)"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (parse "(do (let b 2) (+ b c61))"))) n: 7 from: W}) 'r) -- [675]
+(at (select {r: (sum (eval (parse "(at (select {s: (sum c61) from: W}) 's)"))) n: 7 from: W}) 'r) -- [655]
+(at (select {r: (count (eval (quote b))) n: 7 from: W where: (> b 4)}) 'r) -- [5]
+(at (select {r: (sum (eval (quote c61))) n: 7 from: W where: (> c61 65)}) 'r) -- [340]
+(at (select {r: (sum (eval (quote nl))) n: 7 from: W}) 'r) -- [49]
+(at (select {r: (count (eval (quote nl))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(nil? nl)"))) n: 7 from: W}) 'r) -- [2]
+(set K 0)
+(at (select {r: (sum (eval (parse "(do (set K (+ K 1)) b)"))) n: 7 from: W}) 'r) -- [45]
+K -- 1
+(at (select {r: (eval (quote sum)) n: 7 from: W}) 'r) -- [0 2 4 6 8 10 12 14 16 18]
+(at (select {r: (sum (eval (parse "(+ sum 1)"))) n: 7 from: W}) 'r) -- [100]
+(try (at (select {r: (eval (quote p.q)) n: 7 from: W}) 'r) E) -- [0 3 6 9 12 15 18 21 24 27]
+(at (select {r: (count (eval (quote p.q))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (quote b))) n: 7 from: W by: {g: (% b 2)}}) 'r) -- [20 25]
+;; width 1000
+(set W (mk 1000))
+(count (key W)) -- 1000
+(at (select {r: (count (eval (quote b))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (count (eval (quote b))) n: 7 from: W}) 'n) -- [7]
+(at (select {r: (count (eval (quote b))) from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "b"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (quote c995))) n: 7 from: W}) 'r) -- [9995]
+(at (select {r: (sum (eval (parse "c995"))) n: 7 from: W}) 'r) -- [9995]
+(at (select {r: (sum (eval (parse "(+ b c995)"))) n: 7 from: W}) 'r) -- [10040]
+((fn [b] (at (select {r: (sum (eval (quote b))) n: 7 from: W}) 'r)) (* 100 (til 10))) -- [45]
+((fn [c995] (at (select {r: (sum (eval (parse "c995"))) n: 7 from: W}) 'r)) (* 100 (til 10))) -- [4500]
+(at (select {r: (sum (eval (parse "(+ b gl)"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (+ (eval (quote b)) 0) from: W}) 'r) -- [0 1 2 3 4 5 6 7 8 9]
+(at (select {r: (sum (eval (parse "((fn [x] (+ x b)) 1)"))) n: 7 from: W}) 'r) -- [55]
+(at (select {r: (sum (eval (parse "((fn [x] (+ x c995)) 1)"))) n: 7 from: W}) 'r) -- [10005]
+(at (select {r: (sum (eval (parse "(map (fn [x] (+ x (last b))) c995)"))) n: 7 from: W}) 'r) -- [10085]
+(at (select {r: (sum (eval (parse "(do (let z 5) (+ z b))"))) n: 7 from: W}) 'r) -- [95]
+(at (select {r: (sum (eval (parse "(do (let c995 b) c995)"))) n: 7 from: W}) 'r) -- [45]
+(at (select {r: (sum (eval (parse "(do (let b 2) (+ b c995))"))) n: 7 from: W}) 'r) -- [10015]
+(at (select {r: (sum (eval (parse "(at (select {s: (sum c995) from: W}) 's)"))) n: 7 from: W}) 'r) -- [9995]
+(at (select {r: (count (eval (quote b))) n: 7 from: W where: (> b -1)}) 'r) -- [10]
+(at (select {r: (count (eval (quote b))) n: 7 from: W where: (> b 4)}) 'r) -- [5]
+(at (select {r: (sum (eval (quote c995))) n: 7 from: W where: (> c995 999)}) 'r) -- [5010]
+(at (select {r: (sum (eval (quote nl))) n: 7 from: W}) 'r) -- [49]
+(at (select {r: (count (eval (quote nl))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(nil? nl)"))) n: 7 from: W}) 'r) -- [2]
+(set K 0)
+(at (select {r: (sum (eval (parse "(do (set K (+ K 1)) b)"))) n: 7 from: W}) 'r) -- [45]
+K -- 1
+(at (select {r: (eval (quote sum)) n: 7 from: W}) 'r) -- [0 2 4 6 8 10 12 14 16 18]
+(at (select {r: (sum (eval (parse "(+ sum 1)"))) n: 7 from: W}) 'r) -- [100]
+(try (at (select {r: (eval (quote p.q)) n: 7 from: W}) 'r) E) -- [0 3 6 9 12 15 18 21 24 27]
+(at (select {r: (count (eval (quote p.q))) n: 7 from: W}) 'r) -- [10]
+(at (select {r: (sum (eval (quote b))) n: 7 from: W by: {g: (% b 2)}}) 'r) -- [20 25]
+;; A filter that drops rows at width 256
+(set W (mk 256))
+(at (select {r: (count (eval (quote b))) n: 7 from: W where: (> b 4)}) 'r) -- [5]
+(at (select {r: (sum (eval (quote c251))) n: 7 from: W where: (> c251 255)}) 'r) -- [1290]
+(at (select {r: (sum (eval (parse "(+ nl c251)"))) n: 7 from: W where: (> b 4)}) 'r) -- [1330]

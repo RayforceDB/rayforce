@@ -1,0 +1,185 @@
+;; An if written in a select whose arm aggregates a literal range,
+;; (sum (til n)), reads that aggregate from its text when the select binds
+;; it to a hidden name (the keyless split or bind, #2005): sum, count, min,
+;; max, first and last of (til n), the builtins where the query runs, for
+;; an i64 literal 0 <= n <= 2^32 (#3143).  The range is not made, in the
+;; arm taken or not, so the select's allocations do not grow with n; nor
+;; does the probe of a select over no rows run such an arm.  Answers,
+;; types, errors and effects are as before, a literal or global vector
+;; aggregate beside it included.  Other ranges keep their route: avg,
+;; (til n) of a name, (sum (* 2 (til n))), (do (sum (til n))), and by:.
+(set t (table [x] (list [1 2 3 4])))
+(set t0 (table [x] (list (take [1] 0))))
+(set bytes (fn [m] (at m 'allocated-bytes)))
+
+;; the arm not taken: as many bytes for n = 16 as for 65536
+(at (select {r: (if (> (max x) 3) x (sum (til 65536))) from: t}) 'r) -- [1 2 3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til 65536))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) 7 (sum (til 65536))) from: t}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (sum (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (sum (til 65536))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) x (sum (til 65536))) from: t where: (> x 2)}) 'r) -- [3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til 16))) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til 65536))) from: t where: (> x 2)}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) x (count (til 65536))) from: t}) 'r) -- [1 2 3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (count (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (count (til 65536))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) 7 (count (til 65536))) from: t}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (count (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (count (til 65536))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) x (count (til 65536))) from: t where: (> x 2)}) 'r) -- [3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (count (til 16))) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (count (til 65536))) from: t where: (> x 2)}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) x (min (til 65536))) from: t}) 'r) -- [1 2 3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (min (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (min (til 65536))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) 7 (min (til 65536))) from: t}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (min (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (min (til 65536))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) x (min (til 65536))) from: t where: (> x 2)}) 'r) -- [3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (min (til 16))) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (min (til 65536))) from: t where: (> x 2)}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) x (max (til 65536))) from: t}) 'r) -- [1 2 3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (max (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (max (til 65536))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) 7 (max (til 65536))) from: t}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (max (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (max (til 65536))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) x (max (til 65536))) from: t where: (> x 2)}) 'r) -- [3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (max (til 16))) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (max (til 65536))) from: t where: (> x 2)}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) x (first (til 65536))) from: t}) 'r) -- [1 2 3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (first (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (first (til 65536))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) 7 (first (til 65536))) from: t}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (first (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (first (til 65536))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) x (first (til 65536))) from: t where: (> x 2)}) 'r) -- [3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (first (til 16))) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (first (til 65536))) from: t where: (> x 2)}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) x (last (til 65536))) from: t}) 'r) -- [1 2 3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (last (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (last (til 65536))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) 7 (last (til 65536))) from: t}) 'r) -- [7]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (last (til 16))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (last (til 65536))) from: t}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) x (last (til 65536))) from: t where: (> x 2)}) 'r) -- [3 4]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (last (til 16))) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (last (til 65536))) from: t where: (> x 2)}))) _a) -- 0
+
+;; the arm taken: the aggregate's value, an i64, for n = 1, 4 (the rows), 5 and 65536
+(at (select {r: (if (> (max x) 3) (sum (til 1)) x) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (> (max x) 3) (sum (til 4)) x) from: t}) 'r) -- [6 6 6 6]
+(at (select {r: (if (> (max x) 3) (sum (til 5)) x) from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (if (> (max x) 3) (sum (til 65536)) x) from: t}) 'r) -- [2147450880 2147450880 2147450880 2147450880]
+(type (at (select {r: (if (> (max x) 3) (sum (til 65536)) x) from: t}) 'r)) -- 'I64
+(at (select {r: (if (> (max x) 3) (sum (til 5)) x) from: t where: (> x 2)}) 'r) -- [10 10]
+(at (select {r: (if (> (max x) 3) (count (til 1)) x) from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (if (> (max x) 3) (count (til 4)) x) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (if (> (max x) 3) (count (til 5)) x) from: t}) 'r) -- [5 5 5 5]
+(at (select {r: (if (> (max x) 3) (count (til 65536)) x) from: t}) 'r) -- [65536 65536 65536 65536]
+(type (at (select {r: (if (> (max x) 3) (count (til 65536)) x) from: t}) 'r)) -- 'I64
+(at (select {r: (if (> (max x) 3) (count (til 5)) x) from: t where: (> x 2)}) 'r) -- [5 5]
+(at (select {r: (if (> (max x) 3) (min (til 1)) x) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (> (max x) 3) (min (til 4)) x) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (> (max x) 3) (min (til 5)) x) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (> (max x) 3) (min (til 65536)) x) from: t}) 'r) -- [0 0 0 0]
+(type (at (select {r: (if (> (max x) 3) (min (til 65536)) x) from: t}) 'r)) -- 'I64
+(at (select {r: (if (> (max x) 3) (min (til 5)) x) from: t where: (> x 2)}) 'r) -- [0 0]
+(at (select {r: (if (> (max x) 3) (max (til 1)) x) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (> (max x) 3) (max (til 4)) x) from: t}) 'r) -- [3 3 3 3]
+(at (select {r: (if (> (max x) 3) (max (til 5)) x) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (if (> (max x) 3) (max (til 65536)) x) from: t}) 'r) -- [65535 65535 65535 65535]
+(type (at (select {r: (if (> (max x) 3) (max (til 65536)) x) from: t}) 'r)) -- 'I64
+(at (select {r: (if (> (max x) 3) (max (til 5)) x) from: t where: (> x 2)}) 'r) -- [4 4]
+(at (select {r: (if (> (max x) 3) (first (til 1)) x) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (> (max x) 3) (first (til 4)) x) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (> (max x) 3) (first (til 5)) x) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (> (max x) 3) (first (til 65536)) x) from: t}) 'r) -- [0 0 0 0]
+(type (at (select {r: (if (> (max x) 3) (first (til 65536)) x) from: t}) 'r)) -- 'I64
+(at (select {r: (if (> (max x) 3) (first (til 5)) x) from: t where: (> x 2)}) 'r) -- [0 0]
+(at (select {r: (if (> (max x) 3) (last (til 1)) x) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (> (max x) 3) (last (til 4)) x) from: t}) 'r) -- [3 3 3 3]
+(at (select {r: (if (> (max x) 3) (last (til 5)) x) from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (if (> (max x) 3) (last (til 65536)) x) from: t}) 'r) -- [65535 65535 65535 65535]
+(type (at (select {r: (if (> (max x) 3) (last (til 65536)) x) from: t}) 'r)) -- 'I64
+(at (select {r: (if (> (max x) 3) (last (til 5)) x) from: t where: (> x 2)}) 'r) -- [4 4]
+(at (select {r: (if (> (max x) 3) (min (til 0)) x) from: t}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(at (select {r: (if (> (max x) 3) (max (til 0)) x) from: t}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(at (select {r: (if (> (max x) 3) (first (til 0)) x) from: t}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(at (select {r: (if (> (max x) 3) (last (til 0)) x) from: t}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+(at (select {r: (if (> (max x) 3) (sum (til 0)) x) from: t}) 'r) -- [0 0 0 0]
+(at (select {r: (if (> (max x) 3) (count (til 0)) x) from: t}) 'r) -- [0 0 0 0]
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) (sum (til 16)) x) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) (sum (til 65536)) x) from: t}))) _a) -- 0
+
+;; over no rows, and a where: that keeps none
+(at (select {r: (if (> (count x) 3) (sum (til 65536)) 7) from: t0}) 'r) -- [7]
+(at (select {r: (if (> (max x) 3) x (sum (til 16))) from: t0}) 'r) -- [120]
+(at (select {r: (if (> (max x) 3) x (last (til 16))) from: t0}) 'r) -- [15]
+(set _a (bytes (.mem.ts (select {r: (if (> (count x) 3) (sum (til 16)) 7) from: t0}))))
+(- (bytes (.mem.ts (select {r: (if (> (count x) 3) (sum (til 65536)) 7) from: t0}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til 16))) from: t0}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til 65536))) from: t0}))) _a) -- 0
+(at (select {r: (if (> (max x) 3) x (sum (til 16))) from: t where: (> x 10)}) 'r) -- (take [1] 0)
+(at (select {r: (if (> (count x) 3) (sum (til 16)) 7) from: t where: (> x 10)}) 'r) -- [7]
+
+;; the range beside the if, in its test, in both arms
+(select {r: (if (> (max x) 3) x (sum (til 16))) s: (+ 1 (sum (til 16))) from: t}) -- (table [r s] (list [1 2 3 4] [121 121 121 121]))
+(at (select {r: (if (> (sum (til 16)) 3) x 0) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (if (> (max x) (sum (til 4))) (sum (til 4)) (+ x (sum (til 4)))) from: t}) 'r) -- [7 8 9 10]
+(at (select {r: (if (> (max x) 3) (sum (til 16)) (sum (til 4))) from: t where: (> x 1)}) 'r) -- [120]
+(at (select {r: (+ x (sum (til 16))) from: t}) 'r) -- [121 122 123 124]
+
+;; beside a literal or global vector aggregate the range keeps its slot,
+;; read as a range of one: the vector's aggregate reads as before, and the
+;; bytes do not grow with n
+(set g1 [10])
+(at (select {r: (if (> (max x) 3) x (sum (til 65536))) s: (sum [10]) from: t}) 's) -- [10 10 10 10]
+(at (select {r: (if (> (max x) 3) x (sum (til 65536))) s: (sum [10]) from: t where: (> x 2)}) 's) -- [10 10]
+(at (select {r: (if (> (max x) 3) x (sum (til 16))) s: (sum g1) from: t}) 's) -- [10 10 10 10]
+(at (select {r: (if (> (max x) 3) (+ x (sum [10])) (sum (til 16))) from: t}) 'r) -- [11 12 13 14]
+(at (select {r: (if (> (max x) 3) (+ x (sum [10])) (sum (til 16))) from: t where: (> x 2)}) 'r) -- [13 14]
+(at (select {r: (if (> (max x) 3) (+ (sum [10]) (sum (til 4))) x) from: t where: (> x 2)}) 'r) -- [16 16]
+(at (select {r: (if (> (max x) 3) x (sum (til 16))) s: (sum [10]) from: t0}) 's) -- [10]
+(at (select {r: (if (> (max x) 3) x (+ (sum [10 20 30 40]) (sum (til 6)))) from: t0}) 'r) -- [115]
+(at (select {r: (if (> (first [7 8]) (sum (til 4))) x 0) from: t0}) 'r) -- (take [1] 0)
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til 16))) s: (sum [10]) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til 65536))) s: (sum [10]) from: t}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) (+ x (sum [10])) (sum (til 16))) from: t where: (> x 2)}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) (+ x (sum [10])) (sum (til 65536))) from: t where: (> x 2)}))) _a) -- 0
+(set g1 0)
+
+;; an effect in the test or the where: runs once; a range of -1 raises
+;; only in the arm taken
+(set n 0)
+(at (select {r: (if (> (do (set n (+ n 1)) (max x)) 3) x (sum (til 16))) from: t}) 'r) -- [1 2 3 4]
+n -- 1
+(set n 0)
+(at (select {r: (if (> (max x) 3) x (sum (til 16))) from: t where: (do (set n (+ n 1)) (> x 1))}) 'r) -- [2 3 4]
+n -- 1
+(at (select {r: (if (> (max x) 3) x (sum (til -1))) from: t}) 'r) -- [1 2 3 4]
+(try (select {r: (if (> (max x) 3) (sum (til -1)) x) from: t}) (fn [e] (at e 'code))) -- 'domain
+
+;; a til or a sum a parameter or a let binds is the one called
+(set f1 (fn [til] (select {r: (if (> (max x) 3) (sum (til 4)) x) from: t})))
+(at (f1 (fn [n] (+ n 100))) 'r) -- [104 104 104 104]
+(set f2 (fn [sum] (select {r: (if (> (max x) 3) (sum (til 4)) x) from: t})))
+(at (f2 (fn [v] 999)) 'r) -- [999 999 999 999]
+(at (do (let til (fn [n] [7 8])) (select {r: (if (> (max x) 3) (sum (til 4)) x) from: t})) 'r) -- [15 15 15 15]
+(at (do (let sum (fn [v] 555)) (select {r: (if (> (max x) 3) (sum (til 4)) x) from: t})) 'r) -- [555 555 555 555]
+;; a literal vector is a free vector the where: filters; a range is not
+(at (select {r: (if (> (max x) 3) (sum [0 1 2 3]) x) from: t where: (> x 2)}) 'r) -- [5 5]
+(at (select {r: (if (> (max x) 3) (sum (til 4)) x) from: t where: (> x 2)}) 'r) -- [6 6]
+;; a column named til or sum hides no builtin at a head
+(at (select {r: (if (> (max x) 3) (sum (til 4)) x) from: (table [x til] (list [1 2 3 4] [5 6 7 8]))}) 'r) -- [6 6 6 6]
+(at (select {r: (if (> (max x) 3) (sum (til 4)) x) from: (table [x sum] (list [1 2 3 4] [5 6 7 8]))}) 'r) -- [6 6 6 6]
+;; other ranges keep their route
+(at (select {r: (if (> (max x) 3) (avg (til 4)) x) from: t}) 'r) -- [1.5 1.5 1.5 1.5]
+(try (select {r: (if (> (max x) 3) (sum (til 4i)) x) from: t}) (fn [e] (at e 'code))) -- 'type
+(set T til)
+(at (select {r: (if (> (max x) 3) (sum (T 4)) x) from: t}) 'r) -- [6 6 6 6]
+(set T 0)
+(set t 0)
+(set t0 0)

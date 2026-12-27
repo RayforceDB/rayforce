@@ -1,0 +1,120 @@
+;; @requires: posix
+;; Deferred sync replies (#2334): `(.ipc.defer [timeout-ms])` inside an
+;; `.ipc.on.sync` hook answers a sync request later.  The hook's value is not
+;; sent, the connection's reads pause until the reply goes out, and the server
+;; goes on serving every other connection meanwhile.  `(.ipc.reply token v)`
+;; and `(.ipc.reply.err token msg)` send the reply and resume the connection.
+;;
+;; A deferred request that is not answered in time gets a `limit` error; one
+;; whose connection closes is dropped with nothing sent; a hook that fails
+;; after deferring has its error sent as the reply.  A token ends once, and is
+;; refused afterwards.
+;;
+;; A slow request has to come from another process: a sync send from this one
+;; would hold this process.  The background clients are one script, given the
+;; message and the output files by environment.  Each client's second request
+;; (`(+ 1 2)`) is read only after its first is answered, so the one request in
+;; flight per connection is checked too.
+;;
+;; The server is test/serve.sh's (its own port, stopped by its pid).  Every
+;; "/tmp" path here moves under this test's scratch root.
+
+;; ── outside any request: refused ────────────────────────────────────
+(.ipc.defer) !- domain
+(.ipc.defer 1000) !- domain
+(.ipc.reply 1 2) !- domain
+(.ipc.reply.err 1 "x") !- domain
+(.ipc.deferred) -- 0
+
+(.sys.exec "rm -rf /tmp/rftest_defer_srv /tmp/rftest_defer && mkdir -p /tmp/rftest_defer")
+(.sys.exec "test/serve.sh /tmp/rftest_defer_srv") -- 0
+(set dfr_h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rftest_defer_srv/port")))))
+
+;; The hook: "slow" defers with a long bound and keeps the token in dfr_tok,
+;; "timeout" defers for 300 ms and returns a value nobody sees, "twice" defers
+;; and then defers again (the second is an error, so the hook fails after
+;; deferring), anything else is evaluated as usual.
+(.ipc.send dfr_h "(set .ipc.on.sync (fn [m] (if (== m \"slow\") (do (set dfr_tok (.ipc.defer 20000)) 0) (if (== m \"timeout\") (do (.ipc.defer 300) 0) (if (== m \"twice\") (do (.ipc.defer 5000) (.ipc.defer 5000)) (eval (parse m)))))))")
+
+;; The client script: sends $DFR_MSG, writes its outcome to $DFR_OUT (a limit
+;; error reads as `limit`, any other error as its code and message), then
+;; sends (+ 1 2) and writes that to $DFR_OUT2.
+(write "/tmp/rftest_defer/client.rfl" "(set addr (format \"127.0.0.1:%\" (trim (read \"/tmp/rftest_defer_srv/port\")))) (set h (if (== (.os.getenv \"DFR_T\") \"tcp\") (.ipc.open addr (dict ['transport] ['tcp])) (.ipc.open addr))) (write (.os.getenv \"DFR_OUT\") (format \"%\" (try (.ipc.send h (.os.getenv \"DFR_MSG\")) (fn [e] (if (== (get e 'code) 'limit) 'limit (list (get e 'code) (get e 'msg))))))) (write (format \"%.tr\" (.os.getenv \"DFR_OUT\")) (format \"%\" (get (.ipc.handle h) 'transport))) (write (.os.getenv \"DFR_OUT2\") (format \"%\" (.ipc.send h \"(+ 1 2)\")))")
+
+;; Waits (bounded) until the server has n deferred requests, then answers
+;; with how many it has.
+(set dfr_until (fn [n] (do (set dfr_i 0) (while (and (!= (.ipc.send dfr_h "(.ipc.deferred)") n) (< dfr_i 200)) (do (.sys.exec "sleep 0.05") (set dfr_i (+ dfr_i 1)))) (.ipc.send dfr_h "(.ipc.deferred)"))))
+
+;; Waits (bounded) until the file at path p is non-empty.
+(set dfr_file (fn [p] (.sys.exec (format "for i in $(seq 100); do [ -s % ] && exit 0; sleep 0.05; done; exit 1" p))))
+
+;; ── the reply goes out later; other connections are served meanwhile ──
+(.sys.exec "DFR_MSG=slow DFR_OUT=/tmp/rftest_defer/o1 DFR_OUT2=/tmp/rftest_defer/o1b ./rayforce -f /tmp/rftest_defer/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_defer/pid1")
+(dfr_until 1) -- 1
+;; this connection is served while the other request waits
+(.ipc.send dfr_h "(+ 20 22)") -- 42
+(.ipc.send dfr_h "(.ipc.reply dfr_tok 42)") -- true
+(dfr_file "/tmp/rftest_defer/o1b") -- 0
+(read "/tmp/rftest_defer/o1") -- "42"
+(read "/tmp/rftest_defer/o1b") -- "3"
+;; A local connection moves to shared memory on Linux only; elsewhere
+;; (macOS) it stays on TCP.  Same check as dfx_linux in ipc_defer_regress.rfl.
+(set dfr_linux (== 0 (.sys.exec "test \"$(uname -s)\" = Linux")))
+(read "/tmp/rftest_defer/o1.tr") -- (if dfr_linux "shm" "tcp")
+(dfr_until 0) -- 0
+
+;; ── the same over TCP, the connection that does not move to shared memory ─
+(.sys.exec "DFR_T=tcp DFR_MSG=slow DFR_OUT=/tmp/rftest_defer/o5 DFR_OUT2=/tmp/rftest_defer/o5b ./rayforce -f /tmp/rftest_defer/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_defer/pid5")
+(dfr_until 1) -- 1
+(.ipc.send dfr_h "(+ 20 22)") -- 42
+(.ipc.send dfr_h "(.ipc.reply dfr_tok 7)") -- true
+(dfr_file "/tmp/rftest_defer/o5b") -- 0
+(read "/tmp/rftest_defer/o5") -- "7"
+(read "/tmp/rftest_defer/o5b") -- "3"
+(read "/tmp/rftest_defer/o5.tr") -- "tcp"
+(dfr_until 0) -- 0
+
+;; ── an error reply, with its message ────────────────────────────────
+(.sys.exec "DFR_MSG=slow DFR_OUT=/tmp/rftest_defer/o2 DFR_OUT2=/tmp/rftest_defer/o2b ./rayforce -f /tmp/rftest_defer/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_defer/pid2")
+(dfr_until 1) -- 1
+(.ipc.send dfr_h "(.ipc.reply.err dfr_tok \"boom\")") -- true
+(dfr_file "/tmp/rftest_defer/o2b") -- 0
+(read "/tmp/rftest_defer/o2") -- "(list domain \"boom\")"
+(read "/tmp/rftest_defer/o2b") -- "3"
+(dfr_until 0) -- 0
+;; a token that has ended is refused
+(try (.ipc.send dfr_h "(.ipc.reply dfr_tok 1)") (fn [e] (get e 'code))) -- 'domain
+
+;; ── not answered in time: a limit error, and the connection goes on ──
+(.sys.exec "DFR_MSG=timeout DFR_OUT=/tmp/rftest_defer/o3 DFR_OUT2=/tmp/rftest_defer/o3b ./rayforce -f /tmp/rftest_defer/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_defer/pid3")
+(dfr_file "/tmp/rftest_defer/o3b") -- 0
+(read "/tmp/rftest_defer/o3") -- "limit"
+(read "/tmp/rftest_defer/o3b") -- "3"
+(dfr_until 0) -- 0
+;; the timed-out token is gone too
+(try (.ipc.send dfr_h "(.ipc.reply dfr_tok 2)") (fn [e] (get e 'code))) -- 'domain
+
+;; ── the client is gone while the request waits (a clean disconnect): it is
+;; not noticed while the request is deferred; the deferral ends when the
+;; reply goes out, which then goes nowhere, and the token is spent ──
+(.sys.exec "DFR_MSG=slow DFR_OUT=/tmp/rftest_defer/o4 DFR_OUT2=/tmp/rftest_defer/o4b ./rayforce -f /tmp/rftest_defer/client.rfl >/dev/null 2>&1 & echo $! > /tmp/rftest_defer/pid4")
+(dfr_until 1) -- 1
+(.sys.exec "kill -9 $(cat /tmp/rftest_defer/pid4) 2>/dev/null; true")
+(.sys.exec "sleep 0.5") -- 0
+(.ipc.send dfr_h "(.ipc.deferred)") -- 1
+(.ipc.send dfr_h "(.ipc.reply dfr_tok 7)") -- true
+(dfr_until 0) -- 0
+(try (.ipc.send dfr_h "(.ipc.reply dfr_tok 7)") (fn [e] (get e 'code))) -- 'domain
+
+;; ── a hook that fails after deferring: its error is the reply ──────
+(try (.ipc.send dfr_h "twice") (fn [e] (get e 'code))) -- 'domain
+(dfr_until 0) -- 0
+
+;; ── guards, inside the hook ─────────────────────────────────────────
+(try (.ipc.send dfr_h "(.ipc.defer 0)") (fn [e] (get e 'code))) -- 'domain
+(try (.ipc.send dfr_h "(.ipc.defer 86400001)") (fn [e] (get e 'code))) -- 'domain
+(try (.ipc.send dfr_h "(.ipc.reply 999999 1)") (fn [e] (get e 'code))) -- 'domain
+(.ipc.send dfr_h "(.ipc.deferred)") -- 0
+
+(.ipc.close dfr_h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_defer_srv") -- 0

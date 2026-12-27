@@ -184,7 +184,9 @@ current row:
 ```
 
 Use `frame: 'running` for an unbounded cumulative frame and omit `frame:` (or
-use `frame: 'whole`) to aggregate over the whole partition.
+use `frame: 'whole`) to aggregate over the whole partition. Trailing floating
+sums and averages use only values in the current frame. Once a large value
+leaves the frame, its rounding error no longer affects later frames.
 
 The result keeps every input column and adds the `funcs:` outputs after them,
 in the order written. Give each output a name of its own, one the input table
@@ -204,6 +206,9 @@ migrate such a query, rename the output:
 ; 2 4 3
 ```
 
+Each of `part:`, `asc:` and `desc:` accepts a single column name or a vector
+of names. For one column, `part: k`, `part: 'k` and `part: [k]` are equivalent.
+
 `asc:` and `desc:` name the sort columns, as they do in a `select`: the
 clauses are read in the order written, `asc:` sorting ascending and `desc:`
 descending:
@@ -217,6 +222,9 @@ descending:
          frame: 'running
          funcs: {total: (sum Price)}})
 ```
+
+Window `sum` and `avg` raise a `type` error on STR, GUID and LIST columns.
+Use `count` to count rows in the frame.
 
 `funcs:` also takes `lag` and `lead`: the value one row back or ahead in the
 partition's order, or `n` rows away with a second argument. The result keeps

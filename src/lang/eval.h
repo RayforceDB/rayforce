@@ -310,6 +310,9 @@ typedef struct {
                            * an OP_SCOPE_BEGIN..END window must unwind the
                            * materialized frame(s) before the handler runs */
     bool     value;     /* armed by OP_TRAPV: push no error value */
+    uint64_t row_reads; /* ray_env_row_reads and the global epoch at the
+                         * trap point, 32 low bits each (vm_trap_mark):
+                         * what a failed body read (#3164) */
 } vm_trap_t;
 
 #define VM_TRAP_SIZE 16
@@ -402,6 +405,13 @@ void ray_eval_clear_interrupt(void);
 int  ray_eval_is_interrupted(void);
 /* Depth of the evaluation in progress on this thread: 0 between statements. */
 int  ray_eval_depth(void);
+/* Scope depth at entry to the innermost eval builtin, or 0 when no query
+ * was running then (lookups keep the ordinary walk). A query opened
+ * inside that text binds its own columns, as usual. */
+extern _Thread_local int32_t ray_eval_text_depth;
+/* The name of the call head the tree walker is looking up in that text,
+ * or -1. */
+extern _Thread_local int64_t ray_eval_head_sym;
 /* From `on` to off nothing is evaluated on this thread: each evaluation and
  * call raises limit.  For a query that is to raise limit and must not run
  * what is left of it. */
@@ -475,7 +485,9 @@ void ray_eval_set_restricted(bool on);
  * names a binding; the value spelling runs (#1878). */
 bool ray_fn_restricted_named(const ray_t* fn);
 bool ray_eval_get_restricted(void);
-typedef struct { bool restricted; int32_t base; } ray_restrict_save_t;
+/* counted: enter saved and zeroed the refusal count (#1962), so leave
+ * restores `refused`; neither side restricted leaves it alone. */
+typedef struct { bool restricted; bool counted; int32_t base; int64_t refused; } ray_restrict_save_t;
 void ray_eval_restrict_enter(bool on, ray_restrict_save_t* s);
 void ray_eval_restrict_leave(const ray_restrict_save_t* s);
 
@@ -754,6 +766,11 @@ ray_t* ray_fn(ray_t** args, int64_t n);
 ray_t* ray_raise_fn(ray_t* val);
 ray_t* ray_try_fn(ray_t* expr, ray_t* handler_expr);
 ray_t* ray_try_finish(ray_t* result, ray_t* handler_expr);
+/* ray_try_finish of a failed body that read `drop` of the counted frame
+ * (ray_try_body_reads of the count and global epoch at its start): dropped
+ * when the handler does not see the error (#3164). */
+ray_t* ray_try_finish_reads(ray_t* result, ray_t* handler_expr, uint64_t drop);
+uint64_t ray_try_body_reads(uint64_t reads, uint64_t ge);
 uint8_t ray_eval_last_rows(void);
 int8_t ray_eval_rows(void);
 void ray_eval_set_rows(int8_t rows);

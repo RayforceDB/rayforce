@@ -28,8 +28,11 @@
 
 #include "test.h"
 #include <rayforce.h>
+#include "store/col.h"
 #include "mem/heap.h"
 #include "ops/ops.h"
+#include "ops/internal.h"
+#include "store/csr.h"   /* ray_rel_t: the MST reference reads the forward CSR */
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
@@ -3437,9 +3440,8 @@ static test_result_t test_astar_no_path(void) {
 }
 
 /* --------------------------------------------------------------------------
- * Test: exec_k_shortest — K*n > 4096 triggers max_cand = 4096 cap
- * Hits: line 2404 — if (max_cand > 4096) max_cand = 4096
- * K=100, n=100 → K*n = 10000 > 4096
+ * Test: exec_k_shortest with K far above the number of paths: K = 2000 on
+ * 3 nodes, whose 2 paths are all it returns (the pool has K rows, few used)
  * -------------------------------------------------------------------------- */
 static test_result_t test_k_shortest_large_k(void) {
     ray_heap_init();
@@ -3456,18 +3458,13 @@ static test_result_t test_k_shortest_large_k(void) {
     ray_graph_t* g = ray_graph_new(NULL);
     ray_op_t* src_op = ray_const_i64(g, 0);
     ray_op_t* dst_op = ray_const_i64(g, 2);
-    /* K=200: K*n=200*3=600... hmm need larger n.
-     * Use K=50 with a graph of n=100 nodes (but only 3 have edges).
-     * ray_k_shortest max_iter is uint16_t. */
-    /* Actually: K*n > 4096 requires K*n > 4096. With n=3, K > 1365.
-     * But uint16_t max is 65535. Let's use K=2000 and n=3 → K*n=6000 > 4096 */
     ray_op_t* ks = ray_k_shortest(g, src_op, dst_op, rel, "weight", 2000);
     TEST_ASSERT_NOT_NULL(ks);
 
     ray_t* result = ray_execute(g, ks);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
     TEST_ASSERT_EQ_I(result->type, RAY_TABLE);
-    TEST_ASSERT_TRUE(ray_table_nrows(result) > 0);
+    TEST_ASSERT_EQ_I(ray_table_nrows(result), 5);   /* 0 1 2, then 0 2 */
     ray_release(result);
 
     ray_graph_free(g);
@@ -5356,6 +5353,304 @@ static test_result_t test_mst_k4(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * Test: exec_mst polls for a cancel all through its work (#3130).  The edge
+ * sort was one qsort call and the union-find init and the Kruskal scan
+ * one loop each, so a cancel or a passed --query-time deadline raised in
+ * any of them waited for its end.  Over 140,000 edges (more than one
+ * 65,536-edge sort piece, so the sort merges and copies across pieces) the
+ * cancel is raised at every ray_cancel_poll in turn: each run answers
+ * `cancel`, leaves no block nor the sort buffer behind, and the polls are
+ * as many as bounded work needs (exactly so for equal weights and for
+ * weights descending in edge order, whose merges go one known way).  The run past the last poll, and an
+ * uncancelled run of every weight kind on a connected and a disconnected
+ * graph, give the edges qsort gave, in its order: a stable sort's, which
+ * on glibc must be qsort's own.  Null (NaN) edges are left out (#3136), but
+ * the fill polls over them as over any other, even when all are null.
+ * -------------------------------------------------------------------------- */
+#ifdef DEBUG
+void ray_test_cancel_at_poll(uint32_t nth);
+void ray_clear_interrupt(void);
+
+#define MST_T_ROWS ((int64_t)65536)
+
+typedef struct { double w; int64_t src; int64_t dst; } mst_t_edge_t;
+typedef struct { double w; int64_t src; int64_t dst; int64_t at; } mst_t_sedge_t;
+
+#ifdef __GLIBC__
+static int mst_t_cmp(const void* a, const void* b) {   /* dev's comparator */
+    double da = ((const mst_t_edge_t*)a)->w, db = ((const mst_t_edge_t*)b)->w;
+    return (da > db) - (da < db);
+}
+#endif
+static int mst_t_cmp_stable(const void* a, const void* b) {
+    const mst_t_sedge_t* x = a; const mst_t_sedge_t* y = b;
+    if (x->w != y->w) return x->w < y->w ? -1 : 1;
+    return (x->at > y->at) - (x->at < y->at);
+}
+static int64_t mst_t_find(int64_t* p, int64_t x) {
+    while (p[x] != x) { p[x] = p[p[x]]; x = p[x]; }
+    return x;
+}
+static uint64_t mst_t_rnd(uint64_t* s) {
+    *s ^= *s << 13; *s ^= *s >> 7; *s ^= *s << 17; return *s;
+}
+
+/* Dev's Kruskal over the relation's forward CSR without its NaN edges: the
+ * expected table rows.  kept: the edges sorted; scanned: those read after. */
+static int64_t mst_t_reference(ray_rel_t* rel, int64_t* rs, int64_t* rd,
+                               double* rw, int64_t* kept, int64_t* scanned) {
+    int64_t n = rel->fwd.n_nodes, m = rel->fwd.n_edges;
+    int64_t* off = (int64_t*)ray_data(rel->fwd.offsets);
+    int64_t* tgt = (int64_t*)ray_data(rel->fwd.targets);
+    int64_t* row = (int64_t*)ray_data(rel->fwd.rowmap);
+    double* w = (double*)ray_data(ray_table_col(rel->fwd.props, ray_sym_intern("weight", 6)));
+    mst_t_edge_t* e = malloc((size_t)m * sizeof *e);
+    int64_t* par = malloc((size_t)n * sizeof *par);
+    int64_t* rk = calloc((size_t)n, sizeof *rk);
+    if (!e || !par || !rk) { free(e); free(par); free(rk); return -1; }
+    mst_t_sedge_t* s = malloc((size_t)m * sizeof *s);
+    if (!s) { free(e); free(par); free(rk); return -1; }
+    int64_t k = 0;
+    for (int64_t u = 0; u < n; u++)
+        for (int64_t j = off[u]; j < off[u + 1]; j++)
+            if (!isnan(w[row[j]])) e[k++] = (mst_t_edge_t){ w[row[j]], u, tgt[j] };
+    *kept = m = k;
+    /* The stable order is the only one glibc's merge sort gives; qsort need
+     * not be stable elsewhere, so it is the reference there, and on glibc
+     * it must agree with qsort. */
+    for (int64_t i = 0; i < m; i++) s[i] = (mst_t_sedge_t){ e[i].w, e[i].src, e[i].dst, i };
+    qsort(s, (size_t)m, sizeof *s, mst_t_cmp_stable);
+#ifdef __GLIBC__
+    qsort(e, (size_t)m, sizeof *e, mst_t_cmp);   /* what dev ran */
+    for (int64_t i = 0; i < m; i++)
+        if (s[i].src != e[i].src || s[i].dst != e[i].dst || s[i].w != e[i].w) {
+            free(s); free(e); free(par); free(rk); return -3;
+        }
+#else
+    for (int64_t i = 0; i < m; i++) e[i] = (mst_t_edge_t){ s[i].w, s[i].src, s[i].dst };
+#endif
+    free(s);
+    for (int64_t i = 0; i < n; i++) par[i] = i;
+    int64_t c = 0, i = 0;
+    for (; i < m && c < n - 1; i++) {
+        int64_t a = mst_t_find(par, e[i].src), b = mst_t_find(par, e[i].dst);
+        if (a == b) continue;
+        if (rk[a] < rk[b]) { int64_t t = a; a = b; b = t; }
+        par[b] = a;
+        if (rk[a] == rk[b]) rk[a]++;
+        rs[c] = e[i].src; rd[c] = e[i].dst; rw[c] = e[i].w; c++;
+    }
+    *scanned = i;
+    free(e); free(par); free(rk);
+    return c;
+}
+
+/* The polls of exec_mst's edge fill: one per RAY_CANCEL_ROWS nodes and
+ * edges, the first before node 0. */
+static int64_t mst_t_fill_polls(ray_rel_t* rel) {
+    int64_t* off = (int64_t*)ray_data(rel->fwd.offsets);
+    int64_t polls = 0, work = MST_T_ROWS;
+    for (int64_t u = 0; u < rel->fwd.n_nodes; u++) {
+        int64_t left = off[u + 1] - off[u];
+        for (;;) {
+            if (work >= MST_T_ROWS) { polls++; work = 0; }
+            int64_t k = left < MST_T_ROWS - work ? left : MST_T_ROWS - work;
+            left -= k; work += k;
+            if (!left) break;
+        }
+        work++;
+    }
+    return polls;
+}
+
+/* The fewest and the most polls of the sort of n edges: one per piece of
+ * at most RAY_CANCEL_ROWS edges; per merge above that, one per such
+ * stretch of the scan for the left edges that stay in place and of the
+ * copy of the rest, and from one to one per stretch of the merge (it stops
+ * when the left run is used up). */
+static void mst_t_sort_polls(int64_t n, int64_t* lo, int64_t* hi) {
+    if (n <= MST_T_ROWS) { *lo += 1; *hi += 1; return; }
+    int64_t n1 = n / 2;
+    mst_t_sort_polls(n1, lo, hi);
+    mst_t_sort_polls(n - n1, lo, hi);
+    *lo += 2;
+    *hi += 2 * ((n1 + MST_T_ROWS - 1) / MST_T_ROWS) + (n + MST_T_ROWS - 1) / MST_T_ROWS;
+}
+
+/* The exact polls of the sort of n edges of equal weights, or of weights
+ * descending in edge order.  Equal: per merge, the scan passes every left
+ * edge (one poll per stretch of them) and the merge stops at once (one).
+ * Descending: the scan stops at the first left edge (one poll), every left
+ * edge is copied (one per stretch) and the merge places all n (one per
+ * stretch). */
+static int64_t mst_t_sort_polls_exact(int64_t n, bool descending) {
+    if (n <= MST_T_ROWS) return 1;
+    int64_t n1 = n / 2;
+    int64_t left = (n1 + MST_T_ROWS - 1) / MST_T_ROWS;
+    return mst_t_sort_polls_exact(n1, descending) + mst_t_sort_polls_exact(n - n1, descending) +
+           (descending ? 1 + left + (n + MST_T_ROWS - 1) / MST_T_ROWS : left + 1);
+}
+
+static int64_t mst_t_sys_current(void) {
+    ray_mem_stats_t st;
+    ray_mem_stats(&st);
+    return (int64_t)st.sys_current;
+}
+static int64_t mst_t_live_blocks(void) {
+    ray_mem_stats_t st;
+    ray_mem_stats(&st);
+    return (int64_t)st.alloc_count - (int64_t)st.free_count;
+}
+
+/* A graph of n nodes and m edges: connected (a path through every node
+ * and random edges), or groups of 8 over the first half of the nodes, the
+ * second half isolated.  Weights: 0 random, 1 equal, 2 four values,
+ * 3 a fifth NaN, 4 descending in edge order on the path 0-1-...-n-1 alone
+ * (m = n - 1), 5 all NaN. */
+static ray_rel_t* mst_t_graph(int64_t n, int64_t m, bool connected, int kind,
+                              uint64_t seed, ray_t** edges) {
+    int64_t* s = malloc((size_t)m * sizeof *s);
+    int64_t* d = malloc((size_t)m * sizeof *d);
+    double* w = malloc((size_t)m * sizeof *w);
+    if (!s || !d || !w) { free(s); free(d); free(w); return NULL; }
+    for (int64_t i = 0; i < m; i++) {
+        if (kind == 4 || (connected && i < n - 1)) { s[i] = i; d[i] = i + 1; }
+        else if (connected) {
+            s[i] = (int64_t)(mst_t_rnd(&seed) % (uint64_t)n);
+            d[i] = (int64_t)(mst_t_rnd(&seed) % (uint64_t)n);
+        } else {
+            int64_t g8 = (int64_t)(mst_t_rnd(&seed) % (uint64_t)(n / 16));
+            s[i] = g8 * 8 + (int64_t)(mst_t_rnd(&seed) % 8);
+            d[i] = g8 * 8 + (int64_t)(mst_t_rnd(&seed) % 8);
+        }
+        uint64_t r = mst_t_rnd(&seed);
+        switch (kind) {
+        case 0:  w[i] = (double)(r % 1000000007u) / 7.0; break;
+        case 1:  w[i] = 1.0; break;
+        case 2:  w[i] = (double)(r % 4); break;
+        case 4:  w[i] = (double)(m - i); break;
+        case 5:  w[i] = NAN; break;
+        default: w[i] = r % 5 == 0 ? NAN : (double)(r % 100); break;
+        }
+    }
+    ray_rel_t* rel = make_weighted_rel(s, d, w, m, n, edges);
+    free(s); free(d); free(w);
+    return rel;
+}
+
+/* The result table holds exactly c rows of rs/rd/rw (weights bit for bit). */
+static bool mst_t_same(ray_t* t, const int64_t* rs, const int64_t* rd,
+                       const double* rw, int64_t c) {
+    if (!t || RAY_IS_ERR(t) || t->type != RAY_TABLE || ray_table_nrows(t) != c) return false;
+    ray_t* cs = ray_table_get_col_idx(t, 0);
+    ray_t* cd = ray_table_get_col_idx(t, 1);
+    ray_t* cw = ray_table_get_col_idx(t, 2);
+    return cs && cd && cw && cs->len == c && cd->len == c && cw->len == c &&
+           memcmp(ray_data(cs), rs, (size_t)c * sizeof *rs) == 0 &&
+           memcmp(ray_data(cd), rd, (size_t)c * sizeof *rd) == 0 &&
+           memcmp(ray_data(cw), rw, (size_t)c * sizeof *rw) == 0;
+}
+#endif
+
+static test_result_t test_mst_cancel_bounded(void) {
+#ifndef DEBUG
+    SKIP("the cancel-at-poll seam is DEBUG only");
+#else
+    ray_heap_init();
+    (void)ray_sym_init();
+    const int64_t m = 140000;
+    static const char* kinds[] = { "random", "equal", "four-valued", "NaN", "descending", "all NaN" };
+    static int64_t rs[140000], rd[140000];   /* the expected rows */
+    static double rw[140000];
+    for (int conn = 1; conn >= 0; conn--)
+    for (int kind = 0; kind < 6; kind++) {
+        if (kind >= 4 && !conn) continue;
+        const int64_t n = kind == 4 ? m + 1 : 70000;
+        ray_t* edges;
+        ray_rel_t* rel = mst_t_graph(n, m, conn, kind, 0x9E3779B97F4A7C15ull + (uint64_t)kind, &edges);
+        TEST_ASSERT_NOT_NULL(rel);
+        int64_t kept = 0, scanned = 0;
+        int64_t c = mst_t_reference(rel, rs, rd, rw, &kept, &scanned);
+        TEST_ASSERT_FMT(c != -1, "mst reference: out of memory");
+        TEST_ASSERT_FMT(c != -3, "%s %s: glibc's qsort is not the stable order",
+                        kinds[kind], conn ? "connected" : "forest");
+        TEST_ASSERT_FMT(kind == 5 ? c == 0 && kept == 0
+                        : kind == 3 ? c > 0 && c < n - 1 && kept < m
+                        : conn ? c == n - 1 : c < n / 2,
+                        "%s %s: %lld reference edges", kinds[kind],
+                        conn ? "connected" : "forest", (long long)c);
+        ray_graph_t* g = ray_graph_new(NULL);
+        ray_op_t* op = ray_mst(g, rel, "weight");
+        TEST_ASSERT_NOT_NULL(op);
+        ray_t* r0 = ray_execute(g, op);
+        TEST_ASSERT_FMT(mst_t_same(r0, rs, rd, rw, c), "%s %s: not dev's edges in dev's order",
+                        kinds[kind], conn ? "connected" : "forest");
+        if (r0 && !RAY_IS_ERR(r0)) ray_release(r0); else if (r0) ray_error_free(r0);
+
+        /* Cancel at each poll in turn: distinct, equal and descending
+         * weights on the connected graph, four values on the forest (whose
+         * scan reads every edge).  Equal and descending weights take an
+         * exact number of polls, so a poll missing from any stretch of the
+         * sort (scan, copy or merge) shows.  So do all-null weights, which
+         * leave nothing to sort: a fill that did not count the edges it
+         * skips would poll less. */
+        if ((conn && kind != 2 && kind != 3) || (!conn && kind == 2)) {
+            int64_t lo = mst_t_fill_polls(rel), hi = lo;
+            if (kind == 1 || kind == 4)
+                lo = hi = lo + mst_t_sort_polls_exact(m, kind == 4);
+            else if (kept > 1)
+                mst_t_sort_polls(m, &lo, &hi);
+            int64_t init = (n + MST_T_ROWS - 1) / MST_T_ROWS;
+            int64_t scan = (scanned + MST_T_ROWS - 1) / MST_T_ROWS;
+            lo += init + scan; hi += init + scan;
+            uint32_t k = 1;
+            for (;; k++) {
+                TEST_ASSERT_FMT(k <= (uint32_t)hi + 1, "%s %s: more than %lld polls",
+                                kinds[kind], conn ? "connected" : "forest", (long long)hi);
+                ray_heap_gc();
+                int64_t live0 = mst_t_live_blocks(), sys0 = mst_t_sys_current();
+                ray_test_cancel_at_poll(k);
+                ray_t* got = ray_execute(g, op);
+                ray_test_cancel_at_poll(0);
+                bool interrupted = ray_interrupted();
+                ray_clear_interrupt();
+                TEST_ASSERT_NOT_NULL(got);
+                if (!interrupted) {   /* past the last poll: the answer */
+                    bool same = mst_t_same(got, rs, rd, rw, c);
+                    if (RAY_IS_ERR(got)) ray_error_free(got); else ray_release(got);
+                    TEST_ASSERT_FMT(same, "%s %s: not dev's edges after %u cancelled runs",
+                                    kinds[kind], conn ? "connected" : "forest", k - 1);
+                    break;
+                }
+                bool is_cancel = RAY_IS_ERR(got) && strcmp(ray_err_code(got), "cancel") == 0;
+                if (RAY_IS_ERR(got)) ray_error_free(got); else ray_release(got);
+                TEST_ASSERT_FMT(is_cancel, "%s %s, cancel at poll %u: no cancel",
+                                kinds[kind], conn ? "connected" : "forest", k);
+                ray_heap_gc();
+                int64_t live = mst_t_live_blocks() - live0;
+                int64_t sys = mst_t_sys_current() - sys0;
+                TEST_ASSERT_FMT(live <= 0 && sys <= 0,
+                                "%s %s, cancel at poll %u: %lld blocks, %lld sys bytes left",
+                                kinds[kind], conn ? "connected" : "forest", k,
+                                (long long)live, (long long)sys);
+            }
+            /* k - 1 runs were cancelled: as many polls as bounded work needs */
+            TEST_ASSERT_FMT((int64_t)k - 1 >= lo, "%s %s: %u polls, fewer than %lld",
+                            kinds[kind], conn ? "connected" : "forest", k - 1, (long long)lo);
+            TEST_ASSERT_FMT(lo < hi || (int64_t)k - 1 == lo, "%s %s: %u polls, not %lld",
+                            kinds[kind], conn ? "connected" : "forest", k - 1, (long long)lo);
+        }
+        ray_graph_free(g);
+        ray_rel_free(rel);
+        ray_release(edges);
+    }
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+#endif
+}
+
+/* --------------------------------------------------------------------------
  * Test: exec_louvain with movement across multiple iterations.  Two-clique
  * graph: nodes {0,1,2} fully connected, {3,4,5} fully connected, plus a
  * weak bridge 2<->3.  Louvain should converge to 2 communities.
@@ -5641,6 +5936,1278 @@ static test_result_t test_k_shortest_only_one_path(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * #3131: k-shortest observes a cancel in the middle of its work.  The seam
+ * (ray_kshort_cancel_at_for_test) raises the cancel when the counted work
+ * reaches a given amount, whether or not the code polls there, and the
+ * counts show how much was still done after it: the error code alone does
+ * not tell, as the executor answers `cancel` after a finished run too.
+ * -------------------------------------------------------------------------- */
+#define KSC_N     512                    /* nodes of the chain */
+#define KSC_POPS  64                     /* pops between two polls, at most */
+#define KSC_HUB   (6 * RAY_CANCEL_ROWS)  /* parallel edges of the hub */
+/* Edges or array elements after a cancel, at most: the run it lands in, what
+ * was left of the budget, and the run that spends it. */
+#define KSC_RUNS  (3 * RAY_CANCEL_ROWS)
+
+/* One run; a cancel is raised when work `kind` reaches `at` (0: never). */
+static ray_t* ksc_run(ray_rel_t* rel, int64_t src, int64_t dst, uint16_t k, int kind, int64_t at) {
+    ray_graph_t* g = ray_graph_new(NULL);
+    ray_op_t* op = ray_k_shortest(g, ray_const_i64(g, src), ray_const_i64(g, dst), rel, "weight", k);
+    memset(ray_kshort_work_for_test, 0, sizeof ray_kshort_work_for_test);
+    ray_kshort_cancel_at_for_test[kind] = at;
+    ray_t* res = ray_execute(g, op);
+    ray_kshort_cancel_at_for_test[kind] = 0;
+    ray_clear_interrupt();
+    ray_graph_free(g);
+    return res;
+}
+
+static int64_t ksc_live_blocks(void) {
+    ray_mem_stats_t st;
+    ray_heap_gc();
+    ray_mem_stats(&st);
+    return (int64_t)st.alloc_count - (int64_t)st.free_count;
+}
+
+/* A run cancelled at `at`: it answers `cancel`, keeps no block, and its work
+ * is left in ray_kshort_work_for_test. */
+static test_result_t ksc_cancelled(ray_rel_t* rel, int64_t src, int64_t dst, uint16_t k,
+                                   int kind, int64_t at) {
+    int64_t live0 = ksc_live_blocks();
+    ray_t* res = ksc_run(rel, src, dst, k, kind, at);
+    TEST_ASSERT_NOT_NULL(res);
+    bool cancel = RAY_IS_ERR(res) && strcmp(ray_err_code(res), "cancel") == 0;
+    if (RAY_IS_ERR(res)) ray_error_free(res); else ray_release(res);
+    TEST_ASSERT_FMT(cancel, "k %d, kind %d at %lld: not cancel", k, kind, (long long)at);
+    TEST_ASSERT_FMT(ray_kshort_work_for_test[kind] >= at, "k %d, kind %d: %lld never reached",
+                    k, kind, (long long)at);
+    int64_t live = ksc_live_blocks() - live0;
+    TEST_ASSERT_FMT(live <= 0, "k %d, kind %d at %lld: %lld blocks left", k, kind,
+                    (long long)at, (long long)live);
+    PASS();
+}
+
+#define KSC_WORK(kind) ((long long)ray_kshort_work_for_test[kind])
+#define KSC_CANCELLED(...) do {                         \
+    test_result_t r_ = ksc_cancelled(__VA_ARGS__);      \
+    if (r_.status != TEST_PASS) return r_;              \
+} while (0)
+
+/* The chain 0 -> 1 -> ... -> KSC_N-1, edge i weighing i % 7 + 1, and node
+ * KSC_N, which no edge reaches. */
+static ray_rel_t* ksc_chain(ray_t** edges) {
+    int64_t src[KSC_N - 1], dst[KSC_N - 1];
+    double  wts[KSC_N - 1];
+    for (int64_t i = 0; i < KSC_N - 1; i++) {
+        src[i] = i;
+        dst[i] = i + 1;
+        wts[i] = (double)(i % 7 + 1);
+    }
+    return make_weighted_rel(src, dst, wts, KSC_N - 1, KSC_N + 1, edges);
+}
+
+/* An uncancelled run over the chain: its one path, KSC_N rows. */
+static test_result_t ksc_chain_answer(ray_rel_t* rel, uint16_t k) {
+    ray_t* res = ksc_run(rel, 0, KSC_N - 1, k, RAY_KSHORT_POPS, 0);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+    TEST_ASSERT_EQ_I(ray_table_nrows(res), KSC_N);
+    int64_t* pid  = (int64_t*)ray_data(ray_table_get_col_idx(res, 0));
+    int64_t* node = (int64_t*)ray_data(ray_table_get_col_idx(res, 1));
+    double*  dist = (double*)ray_data(ray_table_get_col_idx(res, 2));
+    double d = 0.0;
+    for (int64_t i = 0; i < KSC_N; i++) {
+        if (i > 0) d += (double)((i - 1) % 7 + 1);
+        TEST_ASSERT_FMT(pid[i] == 0 && node[i] == i && dist[i] == d, "k %d: row %lld", k, (long long)i);
+    }
+    ray_release(res);
+    /* the first search, and for k = 2 one from each node of the path but the last */
+    TEST_ASSERT_EQ_I(ray_kshort_work_for_test[RAY_KSHORT_SEARCHES], k == 1 ? 1 : KSC_N);
+    PASS();
+}
+
+/* A cancel in the first search stops it within KSC_POPS pops, before any
+ * spur search; one among the spur searches lets no further one start. */
+static test_result_t test_k_shortest_cancel_chain(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    ray_t* edges;
+    ray_rel_t* rel = ksc_chain(&edges);
+    TEST_ASSERT_NOT_NULL(rel);
+
+    static const int64_t pops[] = { 1, 63, 64, 65, 100, 300 };
+    static const int64_t searches[] = { 2, 3, 100, KSC_N - 1 };
+    for (uint16_t k = 1; k <= 2; k++) {
+        test_result_t r = ksc_chain_answer(rel, k);
+        if (r.status != TEST_PASS) return r;
+        for (size_t i = 0; i < sizeof pops / sizeof *pops; i++) {
+            KSC_CANCELLED(rel, 0, KSC_N - 1, k, RAY_KSHORT_POPS, pops[i]);
+            TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_POPS) <= pops[i] + KSC_POPS,
+                            "k %d, cancel at pop %lld: %lld pops", k, (long long)pops[i],
+                            KSC_WORK(RAY_KSHORT_POPS));
+            TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), 1);
+        }
+        for (size_t i = 0; k == 2 && i < sizeof searches / sizeof *searches; i++) {
+            KSC_CANCELLED(rel, 0, KSC_N - 1, k, RAY_KSHORT_SEARCHES, searches[i]);
+            TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), searches[i]);
+        }
+        /* and the next run answers in full */
+        r = ksc_chain_answer(rel, k);
+        if (r.status != TEST_PASS) return r;
+    }
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* No path is an empty table; a cancel on the way to finding that out is
+ * `cancel`, not "no path". */
+static test_result_t test_k_shortest_cancel_unreachable(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    ray_t* edges;
+    ray_rel_t* rel = ksc_chain(&edges);
+    TEST_ASSERT_NOT_NULL(rel);
+
+    for (uint16_t k = 1; k <= 2; k++) {
+        KSC_CANCELLED(rel, 0, KSC_N, k, RAY_KSHORT_POPS, 100);
+        TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_POPS) <= 100 + KSC_POPS, "k %d: %lld pops", k,
+                        KSC_WORK(RAY_KSHORT_POPS));
+        ray_t* res = ksc_run(rel, 0, KSC_N, k, RAY_KSHORT_POPS, 0);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+        TEST_ASSERT_EQ_I(ray_table_ncols(res), 3);
+        TEST_ASSERT_EQ_I(ray_table_nrows(res), 0);
+        ray_release(res);
+        TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_POPS), KSC_N);
+        TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), 1);
+    }
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* Few nodes and many edges: a cancel lands in the scan of one node's edges,
+ * in the check of the weights, or in a spur search, and each stops part
+ * way.  KSC_HUB edges 0 -> 1, then 0 -> 2, 2 -> 3 (the shortest
+ * path) and 1 -> 3 (the second). */
+static test_result_t test_k_shortest_cancel_hub(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    int64_t ne = KSC_HUB + 3;
+    int64_t* src = (int64_t*)malloc((size_t)ne * sizeof *src);
+    int64_t* dst = (int64_t*)malloc((size_t)ne * sizeof *dst);
+    double*  wts = (double*)malloc((size_t)ne * sizeof *wts);
+    TEST_ASSERT_TRUE(src && dst && wts);
+    for (int64_t i = 0; i < KSC_HUB; i++) { src[i] = 0; dst[i] = 1; wts[i] = 1.0; }
+    src[ne - 3] = 0; dst[ne - 3] = 2; wts[ne - 3] = 0.5;
+    src[ne - 2] = 2; dst[ne - 2] = 3; wts[ne - 2] = 0.25;
+    src[ne - 1] = 1; dst[ne - 1] = 3; wts[ne - 1] = 1.0;
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(src, dst, wts, ne, 4, &edges);
+    free(src); free(dst); free(wts);
+    TEST_ASSERT_NOT_NULL(rel);
+
+    for (uint16_t k = 1; k <= 2; k++) {
+        KSC_CANCELLED(rel, 0, 3, k, RAY_KSHORT_EDGES, 1);
+        TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_EDGES) <= KSC_RUNS, "k %d, first scan: %lld edges", k,
+                        KSC_WORK(RAY_KSHORT_EDGES));
+        TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), 1);
+    }
+
+    /* the check of the KSC_HUB + 3 weights for a negative one, before any
+     * search.  It ran above and is not repeated for the same props, so they
+     * are attached again; a cancelled check is not remembered. */
+    ray_rel_set_props(rel, edges);
+    KSC_CANCELLED(rel, 0, 3, 2, RAY_KSHORT_SETUP, 1);
+    TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_SETUP) <= 1 + KSC_RUNS, "weight check: %lld elements",
+                    KSC_WORK(RAY_KSHORT_SETUP));
+    TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), 0);
+
+    /* the weight check, the first search (4) and the node mask (4); the
+     * reset of the spur search from 0 follows */
+    KSC_CANCELLED(rel, 0, 3, 2, RAY_KSHORT_SETUP, ne + 9);
+    TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_SETUP) <= ne + 9 + KSC_RUNS, "spur reset: %lld elements",
+                    KSC_WORK(RAY_KSHORT_SETUP));
+    TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), 2);
+
+    /* the first search scans the edges of 0 and 2 (KSC_HUB + 2); the spur
+     * search from 0 scans those of 0 again */
+    KSC_CANCELLED(rel, 0, 3, 2, RAY_KSHORT_EDGES, KSC_HUB + 3);
+    TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_EDGES) <= KSC_HUB + 3 + KSC_RUNS, "spur scan: %lld edges",
+                    KSC_WORK(RAY_KSHORT_EDGES));
+    TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), 2);
+
+    ray_t* res = ksc_run(rel, 0, 3, 2, RAY_KSHORT_EDGES, 0);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+    TEST_ASSERT_EQ_I(ray_table_nrows(res), 6);
+    static const int64_t want_node[] = { 0, 2, 3, 0, 1, 3 };
+    static const double  want_dist[] = { 0.0, 0.5, 0.75, 0.0, 1.0, 2.0 };
+    int64_t* node = (int64_t*)ray_data(ray_table_get_col_idx(res, 1));
+    double*  dist = (double*)ray_data(ray_table_get_col_idx(res, 2));
+    for (int i = 0; i < 6; i++)
+        TEST_ASSERT_FMT(node[i] == want_node[i] && dist[i] == want_dist[i], "row %d", i);
+    ray_release(res);
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* The hub of test_k_shortest_cancel_hub behind a dropped edge (source 4 of
+ * 4 nodes) of weight -1 in row 0: the weight check flags it in its first
+ * run, then reads the kept edges' weights by row, where a cancel lands too.
+ * Uncancelled, the dropped negative is ignored. */
+static test_result_t test_k_shortest_cancel_weight_rows(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    int64_t ne = KSC_HUB + 4;
+    int64_t* src = (int64_t*)malloc((size_t)ne * sizeof *src);
+    int64_t* dst = (int64_t*)malloc((size_t)ne * sizeof *dst);
+    double*  wts = (double*)malloc((size_t)ne * sizeof *wts);
+    TEST_ASSERT_TRUE(src && dst && wts);
+    src[0] = 4; dst[0] = 3; wts[0] = -1.0;
+    for (int64_t i = 1; i <= KSC_HUB; i++) { src[i] = 0; dst[i] = 1; wts[i] = 1.0; }
+    src[ne - 3] = 0; dst[ne - 3] = 2; wts[ne - 3] = 0.5;
+    src[ne - 2] = 2; dst[ne - 2] = 3; wts[ne - 2] = 0.25;
+    src[ne - 1] = 1; dst[ne - 1] = 3; wts[ne - 1] = 1.0;
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(src, dst, wts, ne, 4, &edges);
+    free(src); free(dst); free(wts);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(rel->fwd.n_edges, ne - 1);
+
+    /* past the first run, which flagged row 0: in the reads by row */
+    KSC_CANCELLED(rel, 0, 3, 2, RAY_KSHORT_SETUP, RAY_CANCEL_ROWS + 1);
+    TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_SETUP) <= RAY_CANCEL_ROWS + 1 + KSC_RUNS,
+                    "weights by row: %lld elements", KSC_WORK(RAY_KSHORT_SETUP));
+    TEST_ASSERT_EQ_I(KSC_WORK(RAY_KSHORT_SEARCHES), 0);
+
+    /* the first run that finishes checks the weights; the second does not,
+     * though the dropped edge's weight is still negative */
+    for (int run = 0; run < 2; run++) {
+        ray_t* res = ksc_run(rel, 0, 3, 2, RAY_KSHORT_EDGES, 0);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+        TEST_ASSERT_EQ_I(ray_table_nrows(res), 6);
+        static const int64_t want_node[] = { 0, 2, 3, 0, 1, 3 };
+        static const double  want_dist[] = { 0.0, 0.5, 0.75, 0.0, 1.0, 2.0 };
+        int64_t* node = (int64_t*)ray_data(ray_table_get_col_idx(res, 1));
+        double*  dist = (double*)ray_data(ray_table_get_col_idx(res, 2));
+        for (int i = 0; i < 6; i++)
+            TEST_ASSERT_FMT(node[i] == want_node[i] && dist[i] == want_dist[i], "run %d, row %d", run, i);
+        ray_release(res);
+        if (run == 0) TEST_ASSERT(KSC_WORK(RAY_KSHORT_SETUP) >= ne, "the weights are checked");
+        else TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_SETUP) < 100, "checked again: %lld elements",
+                             KSC_WORK(RAY_KSHORT_SETUP));
+    }
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* --------------------------------------------------------------------------
+ * #3140: k-shortest on multigraphs.  A path is its node sequence, each hop
+ * priced at the cheapest parallel edge whose weight is not null.  Small
+ * random multigraphs with parallel, null and zero weights, checked against
+ * the list of all simple paths: the same costs in order, each path and its
+ * _dist as the hops price it, and no node sequence twice.  A quarter of the
+ * graphs weigh 2^1021 times as much (exact, so ties stay ties): paths past
+ * 1e308 are finite and found, those past the largest double are not paths.
+ * -------------------------------------------------------------------------- */
+#define KSO_N 6
+
+typedef struct {
+    int64_t n, dst;
+    double  hop[KSO_N][KSO_N];   /* cheapest non-null weight, NAN: no hop */
+    double  cost[512];           /* every simple path's cost */
+    int64_t ncost;
+} kso_graph_t;
+
+static void kso_paths(kso_graph_t* g, int64_t u, bool* on, double c) {
+    if (u == g->dst) { if (g->ncost < 512 && isfinite(c)) g->cost[g->ncost++] = c; return; }
+    on[u] = true;
+    for (int64_t v = 0; v < g->n; v++)
+        if (!on[v] && !isnan(g->hop[u][v])) kso_paths(g, v, on, c + g->hop[u][v]);
+    on[u] = false;
+}
+
+static int kso_cmp(const void* a, const void* b) {
+    double x = *(const double*)a, y = *(const double*)b;
+    return x < y ? -1 : x > y;
+}
+
+static uint64_t kso_rand(uint64_t* s) {
+    *s = *s * 6364136223846793005ULL + 1442695040888963407ULL;
+    return *s >> 33;
+}
+
+static test_result_t test_k_shortest_multigraph_oracle(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    uint64_t seed = 3140;
+    int64_t checked_paths = 0, past_1e308 = 0;
+    for (int trial = 0; trial < 4000; trial++) {
+        kso_graph_t og;
+        og.n = 3 + (int64_t)(kso_rand(&seed) % (KSO_N - 2));
+        int64_t ne = 6 + (int64_t)(kso_rand(&seed) % 24);
+        int64_t src = (int64_t)(kso_rand(&seed) % 4 == 0 ? kso_rand(&seed) % (uint64_t)og.n : 0);
+        og.dst = kso_rand(&seed) % 8 == 0 ? src : og.n - 1;
+        uint16_t k = (uint16_t)(1 + kso_rand(&seed) % 8);
+        double unit = trial % 4 == 3 ? ldexp(1.0, 1021) : 1.0;
+        int64_t es[32], ed[32];
+        double  ew[32];
+        for (int64_t u = 0; u < og.n; u++)
+            for (int64_t v = 0; v < og.n; v++) og.hop[u][v] = NAN;
+        for (int64_t e = 0; e < ne; e++) {
+            /* a third of the edges repeat an earlier pair: parallel edges */
+            if (e > 0 && kso_rand(&seed) % 3 == 0) {
+                int64_t p = (int64_t)(kso_rand(&seed) % (uint64_t)e);
+                es[e] = es[p]; ed[e] = ed[p];
+            } else {
+                es[e] = (int64_t)(kso_rand(&seed) % (uint64_t)og.n);
+                ed[e] = (int64_t)(kso_rand(&seed) % (uint64_t)og.n);
+            }
+            uint64_t r = kso_rand(&seed) % 10;
+            ew[e] = r < 2 ? NAN : (double)(r - 2) * unit;   /* null, or 0..7 units */
+            double* h = &og.hop[es[e]][ed[e]];
+            if (!isnan(ew[e]) && (isnan(*h) || ew[e] < *h)) *h = ew[e];
+        }
+        og.ncost = 0;
+        bool on[KSO_N] = { false };
+        kso_paths(&og, src, on, 0.0);
+        qsort(og.cost, (size_t)og.ncost, sizeof og.cost[0], kso_cmp);
+        int64_t want = og.ncost < k ? og.ncost : k;
+
+        ray_t* edges;
+        ray_rel_t* rel = make_weighted_rel(es, ed, ew, ne, og.n, &edges);
+        TEST_ASSERT_NOT_NULL(rel);
+        ray_graph_t* g = ray_graph_new(NULL);
+        ray_op_t* op = ray_k_shortest(g, ray_const_i64(g, src), ray_const_i64(g, og.dst),
+                                      rel, "weight", k);
+        ray_t* res = ray_execute(g, op);
+        TEST_ASSERT_FMT(res && !RAY_IS_ERR(res), "trial %d: error", trial);
+        int64_t rows = ray_table_nrows(res);
+        int64_t* pid  = (int64_t*)ray_data(ray_table_get_col_idx(res, 0));
+        int64_t* node = (int64_t*)ray_data(ray_table_get_col_idx(res, 1));
+        double*  dist = (double*)ray_data(ray_table_get_col_idx(res, 2));
+
+        int64_t start[KSO_N * 8 + 1], npaths = 0;
+        for (int64_t r = 0; r < rows; r++) {
+            if (r == 0 || pid[r] != pid[r - 1]) {
+                TEST_ASSERT_FMT(pid[r] == npaths && npaths < 8, "trial %d: row %lld path id %lld",
+                                trial, (long long)r, (long long)pid[r]);
+                start[npaths++] = r;
+            }
+        }
+        start[npaths] = rows;
+        TEST_ASSERT_FMT(npaths == want, "trial %d (n %lld, %lld edges, k %d): %lld paths, %lld wanted",
+                        trial, (long long)og.n, (long long)ne, k, (long long)npaths, (long long)want);
+        for (int64_t p = 0; p < npaths; p++) {
+            int64_t a = start[p], z = start[p + 1];
+            bool seen[KSO_N] = { false };
+            TEST_ASSERT_FMT(node[a] == src && node[z - 1] == og.dst && dist[a] == 0.0,
+                            "trial %d path %lld: ends", trial, (long long)p);
+            double c = 0.0;
+            for (int64_t r = a; r < z; r++) {
+                TEST_ASSERT_FMT(node[r] >= 0 && node[r] < og.n && !seen[node[r]],
+                                "trial %d path %lld: node %lld", trial, (long long)p, (long long)node[r]);
+                seen[node[r]] = true;
+                if (r > a) {
+                    double h = og.hop[node[r - 1]][node[r]];
+                    TEST_ASSERT_FMT(!isnan(h), "trial %d path %lld: no hop %lld -> %lld", trial,
+                                    (long long)p, (long long)node[r - 1], (long long)node[r]);
+                    c += h;
+                }
+                TEST_ASSERT_FMT(!isnan(dist[r]) && dist[r] == c, "trial %d path %lld row %lld: _dist %g, hops %g",
+                                trial, (long long)p, (long long)r, dist[r], c);
+            }
+            TEST_ASSERT_FMT(c == og.cost[p], "trial %d (k %d): path %lld costs %g, the %lld-th simple path %g",
+                            trial, k, (long long)p, c, (long long)p, og.cost[p]);
+            for (int64_t q = 0; q < p; q++) {
+                int64_t qa = start[q];
+                bool same = start[q + 1] - qa == z - a;
+                for (int64_t r = 0; same && r < z - a; r++) same = node[qa + r] == node[a + r];
+                TEST_ASSERT_FMT(!same, "trial %d: paths %lld and %lld visit the same nodes",
+                                trial, (long long)q, (long long)p);
+            }
+            checked_paths++;
+            past_1e308 += c > 1e308;
+        }
+        ray_release(res);
+        ray_graph_free(g);
+        ray_rel_free(rel);
+        ray_release(edges);
+    }
+    TEST_ASSERT_FMT(checked_paths > 3000, "%lld paths checked", (long long)checked_paths);
+    TEST_ASSERT_FMT(past_1e308 > 50, "%lld paths past 1e308 checked", (long long)past_1e308);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* --------------------------------------------------------------------------
+ * #3140: k-shortest checks the weight of every kept edge for a negative
+ * before it searches, so the weight column must be F64 and have each row
+ * the kept edges read through rowmap, as ray_rel_set_props takes any table.
+ * Edge 0 (src 9) is dropped from the CSR, so the 2 edges kept are rows 1
+ * and 2, and row 2 is past n_edges.
+ * -------------------------------------------------------------------------- */
+static ray_t* ksw_run(ray_rel_t* rel, ray_t* props) {
+    if (props) ray_rel_set_props(rel, props);
+    ray_graph_t* g = ray_graph_new(NULL);
+    ray_op_t* op = ray_k_shortest(g, ray_const_i64(g, 0), ray_const_i64(g, 2), rel, "weight", 2);
+    ray_t* res = ray_execute(g, op);
+    ray_graph_free(g);
+    return res;
+}
+
+static ray_t* ksw_props(int8_t type, const void* w, int64_t len) {
+    ray_t* wv = ray_vec_new(type, len > 0 ? len : 1);
+    memcpy(ray_data(wv), w, (size_t)len * 8);
+    wv->len = len;
+    ray_t* t = ray_table_new(1);
+    t = ray_table_add_col(t, ray_sym_intern("weight", 6), wv); ray_release(wv);
+    return t;
+}
+
+static test_result_t test_k_shortest_weight_schema(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    int64_t src[] = {9, 0, 1};
+    int64_t dst[] = {0, 1, 2};
+    double  wts[] = {7.0, 2.0, 3.0};
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(src, dst, wts, 3, 3, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(rel->fwd.n_edges, 2);
+
+    /* a valid column: the path 0 1 2 over rows 1 and 2 */
+    ray_t* res = ksw_run(rel, NULL);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+    TEST_ASSERT_EQ_I(ray_table_nrows(res), 3);
+    TEST_ASSERT_EQ_F(((double*)ray_data(ray_table_get_col_idx(res, 2)))[2], 5.0, 1e-12);
+    ray_release(res);
+
+    /* an I64 column of the right length */
+    int64_t iw[] = {1, 2, 3};
+    ray_t* props = ksw_props(RAY_I64, iw, 3);
+    res = ksw_run(rel, props); ray_release(props);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(res));
+    TEST_ASSERT_STR_EQ(ray_err_code(res), "schema");
+    ray_release(res);
+
+    /* F64 columns without row 2: shorter than the edges, and as long as
+     * the edges (2) but still short of the row edge 1 -> 2 reads */
+    double fw[] = {1.0, 2.0, 3.0};
+    for (int64_t len = 0; len <= 2; len++) {
+        props = ksw_props(RAY_F64, fw, len);
+        res = ksw_run(rel, props); ray_release(props);
+        TEST_ASSERT_FMT(RAY_IS_ERR(res), "%lld weights: no error", (long long)len);
+        TEST_ASSERT_STR_EQ(ray_err_code(res), "schema");
+        ray_release(res);
+    }
+
+    /* the dropped edge's row is not an edge: a negative there is ignored,
+     * and the kept rows still price the path */
+    double dw[] = {-7.0, 4.0, 0.5};
+    props = ksw_props(RAY_F64, dw, 3);
+    res = ksw_run(rel, props); ray_release(props);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+    TEST_ASSERT_EQ_I(ray_table_nrows(res), 3);
+    TEST_ASSERT_EQ_F(((double*)ray_data(ray_table_get_col_idx(res, 2)))[2], 4.5, 1e-12);
+    ray_release(res);
+
+    /* a negative weight in row 2, past n_edges, of a kept edge: rejected */
+    double nw[] = {1.0, 2.0, -3.0};
+    props = ksw_props(RAY_F64, nw, 3);
+    res = ksw_run(rel, props); ray_release(props);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(res));
+    TEST_ASSERT_STR_EQ(ray_err_code(res), "domain");
+    ray_release(res);
+
+    /* a CSR loaded without its row map, or with one of another type or too
+     * short: refused before a row is read.  The I32 map is long enough and
+     * its bytes are those of the right I64 rows, so only its type tells. */
+    props = ksw_props(RAY_F64, fw, 3);
+    ray_rel_set_props(rel, props); ray_release(props);
+    ray_t* rowmap = rel->fwd.rowmap;
+    ray_t* maps[3] = { NULL, ray_vec_from_raw(RAY_I32, (int32_t[]){1, 0, 2, 0}, 4),
+                       ray_vec_from_raw(RAY_I64, (int64_t[]){1}, 1) };
+    for (int checked = 0; checked < 2; checked++) {   /* and once the weights have passed */
+        for (int i = 0; i < 3; i++) {
+            rel->fwd.rowmap = maps[i];
+            res = ksw_run(rel, NULL);
+            rel->fwd.rowmap = rowmap;
+            TEST_ASSERT_FMT(RAY_IS_ERR(res), "row map %d: no error", i);
+            TEST_ASSERT_STR_EQ(ray_err_code(res), "schema");
+            ray_error_free(res);
+        }
+        res = ksw_run(rel, NULL);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+        ray_release(res);
+    }
+    ray_release(maps[1]);
+    ray_release(maps[2]);
+    res = ksw_run(rel, NULL);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+    TEST_ASSERT_EQ_I(ray_table_nrows(res), 3);
+    ray_release(res);
+
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    /* a negative weight on an edge no search from 0 reaches (3 -> 4) is
+     * rejected too; edge 0 (src 9) is dropped, so the rows are remapped */
+    int64_t src2[] = {9, 0, 1, 3};
+    int64_t dst2[] = {0, 1, 2, 4};
+    double  wts2[] = {1.0, 2.0, 3.0, -1.0};
+    rel = make_weighted_rel(src2, dst2, wts2, 4, 5, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(rel->fwd.n_edges, 3);
+    res = ksw_run(rel, NULL);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(res));
+    TEST_ASSERT_STR_EQ(ray_err_code(res), "domain");
+    ray_release(res);
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* --------------------------------------------------------------------------
+ * #3155: Dijkstra checks the weight rows its kept edges read, by the check
+ * of k-shortest: one pass over the weights when no row was dropped, and none
+ * once either query has passed the column.  A column or a row map that
+ * cannot serve every kept edge is refused before a row is read.
+ * -------------------------------------------------------------------------- */
+static ray_t* djw_run(ray_rel_t* rel, ray_t* props, int64_t* read) {
+    if (props) ray_rel_set_props(rel, props);
+    ray_graph_t* g = ray_graph_new(NULL);
+    ray_op_t* op = ray_dijkstra(g, ray_const_i64(g, 0), ray_const_i64(g, 2), rel, "weight", 10);
+    memset(ray_kshort_work_for_test, 0, sizeof ray_kshort_work_for_test);
+    ray_t* res = ray_execute(g, op);
+    ray_graph_free(g);
+    if (read) *read = (int64_t)KSC_WORK(RAY_KSHORT_SETUP);
+    return res;
+}
+
+static test_result_t test_dijkstra_weight_rows(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    int64_t read = -1;
+
+    /* no row dropped: one pass over the n_edges weights, then none, also
+     * for the other query */
+    int64_t src0[] = {1, 0, 0};
+    int64_t dst0[] = {2, 1, 2};
+    double  wts0[] = {3.0, 2.0, 9.0};
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(src0, dst0, wts0, 3, 3, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(rel->fwd.n_edges, 3);
+    for (int i = 0; i < 2; i++) {
+        ray_t* res = djw_run(rel, NULL, &read);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+        ray_release(res);
+        TEST_ASSERT_EQ_I(read, i ? 0 : 3);
+    }
+    ray_rel_set_props(rel, edges);
+    ray_t* res = ksw_run(rel, NULL);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+    ray_release(res);
+    res = djw_run(rel, NULL, &read);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+    ray_release(res);
+    TEST_ASSERT_EQ_I(read, 0);
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    /* edge 0 (src 9) is dropped: the 2 edges kept are rows 1 and 2 */
+    int64_t src[] = {9, 0, 1};
+    int64_t dst[] = {0, 1, 2};
+    double  wts[] = {7.0, 2.0, 3.0};
+    rel = make_weighted_rel(src, dst, wts, 3, 3, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(rel->fwd.n_edges, 2);
+
+    /* F64 columns without row 2 */
+    double fw[] = {1.0, 2.0, 3.0};
+    for (int64_t len = 0; len <= 2; len++) {
+        ray_t* props = ksw_props(RAY_F64, fw, len);
+        res = djw_run(rel, props, NULL); ray_release(props);
+        TEST_ASSERT_FMT(RAY_IS_ERR(res), "%lld weights: no error", (long long)len);
+        TEST_ASSERT_STR_EQ(ray_err_code(res), "schema");
+        ray_error_free(res);
+    }
+
+    /* no row map, one of another type, one too short: before and after the
+     * weights have passed */
+    ray_t* props = ksw_props(RAY_F64, fw, 3);
+    ray_rel_set_props(rel, props); ray_release(props);
+    ray_t* rowmap = rel->fwd.rowmap;
+    ray_t* maps[3] = { NULL, ray_vec_from_raw(RAY_I32, (int32_t[]){1, 0, 2, 0}, 4),
+                       ray_vec_from_raw(RAY_I64, (int64_t[]){1}, 1) };
+    for (int checked = 0; checked < 2; checked++) {
+        for (int i = 0; i < 3; i++) {
+            rel->fwd.rowmap = maps[i];
+            res = djw_run(rel, NULL, NULL);
+            rel->fwd.rowmap = rowmap;
+            TEST_ASSERT_FMT(RAY_IS_ERR(res), "row map %d: no error", i);
+            TEST_ASSERT_STR_EQ(ray_err_code(res), "schema");
+            ray_error_free(res);
+        }
+        res = djw_run(rel, NULL, NULL);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+        ray_release(res);
+    }
+    ray_release(maps[1]);
+    ray_release(maps[2]);
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* The scan that names a negative weight's row: no longer than it needs, and
+ * cancellable.  DJD_NE rows, 4 nodes; row i goes from node src(i), so the
+ * edges are not stored in the order of their rows. */
+#define DJD_NE (4 * RAY_CANCEL_ROWS)
+
+/* A Dijkstra from 0, a cancel raised when the weights read reach `at` (0:
+ * never); the weights read into *read. */
+static ray_t* djd_run(ray_rel_t* rel, int64_t at, int64_t* read) {
+    ray_graph_t* g = ray_graph_new(NULL);
+    ray_op_t* op = ray_dijkstra(g, ray_const_i64(g, 0), NULL, rel, "weight", 10);
+    memset(ray_kshort_work_for_test, 0, sizeof ray_kshort_work_for_test);
+    ray_kshort_cancel_at_for_test[RAY_KSHORT_SETUP] = at;
+    ray_t* res = ray_execute(g, op);
+    ray_kshort_cancel_at_for_test[RAY_KSHORT_SETUP] = 0;
+    ray_clear_interrupt();
+    ray_graph_free(g);
+    *read = (int64_t)KSC_WORK(RAY_KSHORT_SETUP);
+    return res;
+}
+
+/* The rel of DJD_NE rows, row i from node src[i] (dropped when 9), with
+ * weight 1 but for the rows in neg[0..nn), of weights negw. */
+static ray_rel_t* djd_rel(int64_t (*src_of)(int64_t), const int64_t* neg,
+                          const double* negw, int nn, ray_t** edges) {
+    int64_t* src = (int64_t*)malloc((size_t)DJD_NE * sizeof *src);
+    int64_t* dst = (int64_t*)malloc((size_t)DJD_NE * sizeof *dst);
+    double*  wts = (double*)malloc((size_t)DJD_NE * sizeof *wts);
+    if (!src || !dst || !wts) { free(src); free(dst); free(wts); return NULL; }
+    for (int64_t i = 0; i < DJD_NE; i++) {
+        src[i] = src_of(i);
+        dst[i] = (src[i] + 1) % 4;
+        wts[i] = 1.0;
+    }
+    for (int k = 0; k < nn; k++) wts[neg[k]] = negw[k];
+    ray_rel_t* rel = make_weighted_rel(src, dst, wts, DJD_NE, 4, edges);
+    free(src); free(dst); free(wts);
+    return rel;
+}
+
+/* row i from node 3 - i % 4: row 0 is stored after 3/4 of the edges */
+static int64_t djd_src_perm(int64_t i) { return 3 - i % 4; }
+/* row 1 dropped, the last row first (node 0), row 2 last (node 3) */
+static int64_t djd_src_drop(int64_t i) {
+    return i == 1 ? 9 : i == DJD_NE - 1 ? 0 : i == 2 ? 3 : 1 + i % 2;
+}
+/* row 1 dropped, row 0 first (node 0) */
+static int64_t djd_src_drop0(int64_t i) { return i == 1 ? 9 : i == 0 ? 0 : 1 + i % 3; }
+
+#define DJD_DOMAIN(res, want) do {                                          \
+    TEST_ASSERT_TRUE(RAY_IS_ERR(res));                                      \
+    TEST_ASSERT_STR_EQ(ray_err_code(res), "domain");                        \
+    TEST_ASSERT_STR_EQ(ray_err_msg(res), want);                             \
+    ray_error_free(res);                                                    \
+} while (0)
+
+static test_result_t test_dijkstra_weight_diagnostic(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    int64_t read = -1;
+    ray_t* edges;
+    ray_t* res;
+
+    /* no row dropped, negatives at row 0, stored late, and at the last
+     * row, stored early: row 0, after one run of weights */
+    int64_t neg0[] = {0, DJD_NE - 1};
+    double  w0[]   = {-1.0, -9.0};
+    ray_rel_t* rel = djd_rel(djd_src_perm, neg0, w0, 2, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(rel->fwd.n_edges, DJD_NE);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(rel->fwd.rowmap))[3 * DJD_NE / 4], 0);
+    res = djd_run(rel, 0, &read);
+    DJD_DOMAIN(res, "graph.dijkstra: edge weights must be non-negative, got -1 at edge 0");
+    TEST_ASSERT_EQ_I(read, RAY_CANCEL_ROWS);
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    /* competing negatives in the third run, the lower row stored later */
+    int64_t neg1[] = {2 * RAY_CANCEL_ROWS + 7, 2 * RAY_CANCEL_ROWS + 4, DJD_NE - 2};
+    double  w1[]   = {-3.0, -2.0, -8.0};
+    rel = djd_rel(djd_src_perm, neg1, w1, 3, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    res = djd_run(rel, 0, &read);
+    char want[128];
+    snprintf(want, sizeof want, "graph.dijkstra: edge weights must be non-negative, got -2 at edge %lld",
+             (long long)(2 * RAY_CANCEL_ROWS + 4));
+    DJD_DOMAIN(res, want);
+    TEST_ASSERT_EQ_I(read, 3 * RAY_CANCEL_ROWS);
+    /* a cancel raised in the second run is seen before the third */
+    res = djd_run(rel, RAY_CANCEL_ROWS + 1, &read);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(res));
+    TEST_ASSERT_STR_EQ(ray_err_code(res), "cancel");
+    ray_error_free(res);
+    TEST_ASSERT_EQ_I(read, 2 * RAY_CANCEL_ROWS);
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    /* a row dropped: the first negative edge in storage order is the last
+     * row; the edges after it are read for a lower one, row 2, stored last */
+    int64_t neg2[] = {1, 2, DJD_NE - 1, 100};
+    double  w2[]   = {-7.0, -5.0, -4.0, -6.0};
+    rel = djd_rel(djd_src_drop, neg2, w2, 4, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(rel->fwd.n_edges, DJD_NE - 1);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(rel->fwd.rowmap))[0], DJD_NE - 1);
+    res = djd_run(rel, 0, &read);
+    DJD_DOMAIN(res, "graph.dijkstra: edge weights must be non-negative, got -5 at edge 2");
+    /* a run of weights, the run of edges by row that holds the first, the
+     * edges after it */
+    TEST_ASSERT_EQ_I(read, 2 * RAY_CANCEL_ROWS + DJD_NE - 2);
+    /* a cancel raised in a run is seen before the next whole one: before
+     * each run of the edges after the first */
+    for (int64_t at = RAY_CANCEL_ROWS + 2; at < read - 2 * RAY_CANCEL_ROWS; at += RAY_CANCEL_ROWS) {
+        int64_t done;
+        res = djd_run(rel, at, &done);
+        TEST_ASSERT_FMT(RAY_IS_ERR(res) && strcmp(ray_err_code(res), "cancel") == 0,
+                        "cancel at %lld: not cancelled", (long long)at);
+        ray_error_free(res);
+        TEST_ASSERT_FMT(done >= at && done < at + RAY_CANCEL_ROWS,
+                        "cancel at %lld: %lld read", (long long)at, (long long)done);
+    }
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    /* a row dropped and row 0 negative, stored first: nothing past it */
+    int64_t neg3[] = {0, 2, DJD_NE - 1};
+    double  w3[]   = {-1.0, -5.0, -4.0};
+    rel = djd_rel(djd_src_drop0, neg3, w3, 3, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(rel->fwd.rowmap))[0], 0);
+    res = djd_run(rel, 0, &read);
+    DJD_DOMAIN(res, "graph.dijkstra: edge weights must be non-negative, got -1 at edge 0");
+    TEST_ASSERT_EQ_I(read, 2 * RAY_CANCEL_ROWS);
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    /* clean: one pass over the weights, then none; cancellable in it */
+    rel = djd_rel(djd_src_perm, NULL, NULL, 0, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    res = djd_run(rel, 2 * RAY_CANCEL_ROWS + 1, &read);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(res));
+    TEST_ASSERT_STR_EQ(ray_err_code(res), "cancel");
+    ray_error_free(res);
+    TEST_ASSERT_EQ_I(read, 3 * RAY_CANCEL_ROWS);
+    for (int i = 0; i < 2; i++) {
+        res = djd_run(rel, 0, &read);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(res));
+        ray_release(res);
+        TEST_ASSERT_EQ_I(read, i ? 0 : DJD_NE);
+    }
+    ray_rel_free(rel);
+    ray_release(edges);
+
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* --------------------------------------------------------------------------
+ * #3140: the weight check is a pass over every edge, so a graph remembers
+ * the column that passed it, and only that: other props, a column written
+ * since, a check that failed and a loaded graph are all checked.  The check
+ * is seen by the elements counted beyond those of a search.
+ * -------------------------------------------------------------------------- */
+#define KSW_NE 5000
+
+/* 0 when the run answered the path 0 1 2 and did not check the weights, 1
+ * when it did both, -1 for a domain error, -2 for a schema one, -3 else. */
+static int ksw_checked(ray_rel_t* rel, const char* col) {
+    ray_graph_t* g = ray_graph_new(NULL);
+    ray_op_t* op = ray_k_shortest(g, ray_const_i64(g, 0), ray_const_i64(g, 2), rel, col, 1);
+    memset(ray_kshort_work_for_test, 0, sizeof ray_kshort_work_for_test);
+    ray_t* res = ray_execute(g, op);
+    ray_graph_free(g);
+    int r = -3;
+    if (RAY_IS_ERR(res)) {
+        if (strcmp(ray_err_code(res), "domain") == 0) r = -1;
+        else if (strcmp(ray_err_code(res), "schema") == 0) r = -2;
+        ray_error_free(res);
+    } else {
+        if (ray_table_nrows(res) == 3) r = KSC_WORK(RAY_KSHORT_SETUP) >= KSW_NE;
+        ray_release(res);
+    }
+    return r;
+}
+
+static ray_t* ksw_col(double fill) {
+    ray_t* v = ray_vec_new(RAY_F64, KSW_NE);
+    for (int64_t i = 0; i < KSW_NE; i++) ((double*)ray_data(v))[i] = fill;
+    v->len = KSW_NE;
+    return v;
+}
+
+static ray_t* ksw_table(ray_t* w, ray_t* w2) {
+    ray_t* t = ray_table_new(2);
+    t = ray_table_add_col(t, ray_sym_intern("weight", 6), w);
+    if (w2) t = ray_table_add_col(t, ray_sym_intern("other", 5), w2);
+    return t;
+}
+
+static test_result_t test_k_shortest_weights_checked_once(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    /* 0 -> 1 -> 2, and 3 -> 4 many times, which no search from 0 reaches */
+    int64_t* src = (int64_t*)malloc(KSW_NE * sizeof *src);
+    int64_t* dst = (int64_t*)malloc(KSW_NE * sizeof *dst);
+    TEST_ASSERT_TRUE(src && dst);
+    for (int64_t i = 0; i < KSW_NE; i++) { src[i] = 3; dst[i] = 4; }
+    src[0] = 0; dst[0] = 1;
+    src[1] = 1; dst[1] = 2;
+    ray_rel_t* rel = make_rel_simple(src, dst, KSW_NE, 5);
+    free(src); free(dst);
+    TEST_ASSERT_NOT_NULL(rel);
+    double neg = -1.0;
+
+    /* one check for the column, whatever the number of queries */
+    ray_t* w = ksw_col(1.0);
+    ray_t* props = ksw_table(w, NULL);
+    ray_rel_set_props(rel, props);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 1);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 0);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 0);
+
+    /* a write through the vector API, by the holder of a reference: the
+     * graph's column is not the one written, though the graph had the only
+     * other reference to it */
+    ray_release(props);
+    ray_t* w2 = ray_vec_set(w, KSW_NE - 1, &neg);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(w2));
+    TEST_ASSERT(w2 != w, "the graph's column is shared");
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 0);
+
+    /* the written column attached: checked, and the error is not
+     * remembered as a pass */
+    props = ksw_table(w2, NULL);
+    ray_rel_set_props(rel, props);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), -1);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), -1);
+    ray_release(props);
+    ray_release(w2);
+
+    /* attached and freed in turn, so that a block is likely to come back at
+     * the address of the last one: each is checked */
+    for (int i = 0; i < 6; i++) {
+        w = ksw_col(1.0);
+        if (i & 1) ((double*)ray_data(w))[KSW_NE - 1] = -1.0;
+        props = ksw_table(w, NULL);
+        ray_release(w);
+        ray_rel_set_props(rel, props);
+        ray_release(props);
+        TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), i & 1 ? -1 : 1);
+        TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), i & 1 ? -1 : 0);
+    }
+
+    /* a second column of the same props is checked by itself */
+    w = ksw_col(1.0);
+    w2 = ksw_col(1.0);
+    ((double*)ray_data(w2))[KSW_NE - 1] = -1.0;
+    props = ksw_table(w, w2);
+    ray_rel_set_props(rel, props);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 1);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "other"), -1);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 0);
+    ray_release(w2);
+
+    /* the same props attached again are checked again */
+    ray_rel_set_props(rel, props);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 1);
+
+    /* a loaded graph has no props and no check; its rows are checked with
+     * the weights, by the first query.  A corrupt one is a schema error
+     * (compared unsigned, so -1 too), each time. */
+    const char* dir = ray_test_tmp("/tmp/ray_ksw_rel");
+    TEST_ASSERT_EQ_I(ray_rel_save(rel, dir), RAY_OK);
+    for (int i = 0; i < 4; i++) {
+        ray_rel_t* back = i & 1 ? ray_rel_mmap(dir) : ray_rel_load(dir);
+        TEST_ASSERT_NOT_NULL(back);
+        TEST_ASSERT_EQ_I(back->fwd.row_end, 0);
+        ray_rel_set_props(back, props);
+        if (i < 2) {
+            TEST_ASSERT_EQ_I(ksw_checked(back, "weight"), 1);
+            TEST_ASSERT_EQ_I(ksw_checked(back, "weight"), 0);
+            TEST_ASSERT_EQ_I(ksw_checked(back, "other"), -1);
+        } else {
+            ((int64_t*)ray_data(back->fwd.rowmap))[KSW_NE - 1] = i == 2 ? -1 : KSW_NE;
+            TEST_ASSERT_EQ_I(ksw_checked(back, "weight"), -2);
+            TEST_ASSERT_EQ_I(ksw_checked(back, "weight"), -2);
+        }
+        ray_rel_free(back);
+    }
+    /* and a file of another type in the row map's place, which the loader
+     * takes: an element for each edge, half the bytes */
+    ray_t* narrow = ray_vec_new(RAY_I32, KSW_NE);
+    for (int32_t i = 0; i < KSW_NE; i++) ((int32_t*)ray_data(narrow))[i] = i;
+    narrow->len = KSW_NE;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/fwd_rowmap", dir);
+    TEST_ASSERT_EQ_I(ray_col_save(narrow, path), RAY_OK);
+    ray_release(narrow);
+    for (int i = 0; i < 2; i++) {
+        ray_rel_t* back = i ? ray_rel_mmap(dir) : ray_rel_load(dir);
+        TEST_ASSERT_NOT_NULL(back);
+        ray_rel_set_props(back, props);
+        TEST_ASSERT_EQ_I(ksw_checked(back, "weight"), -2);
+        ray_rel_free(back);
+    }
+
+    /* a row map written through the vector API is another vector, whether
+     * the build or a query had vouched for the one it replaces */
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 0);
+    int64_t past = KSW_NE;
+    rel->fwd.rowmap = ray_vec_set(rel->fwd.rowmap, KSW_NE - 1, &past);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), -2);
+    past = 5;
+    rel->fwd.rowmap = ray_vec_set(rel->fwd.rowmap, KSW_NE - 1, &past);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 1);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 0);
+    past = -1;
+    rel->fwd.rowmap = ray_vec_set(rel->fwd.rowmap, KSW_NE - 1, &past);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), -2);
+    past = 5;
+    rel->fwd.rowmap = ray_vec_set(rel->fwd.rowmap, KSW_NE - 1, &past);
+
+    /* a slice holds its parent, so it is remembered; a vector over memory
+     * its owner may write is not */
+    ray_release(props);
+    ray_t* sl = ray_vec_slice(w, 0, KSW_NE);
+    props = ksw_table(sl, NULL);
+    ray_release(sl);
+    ray_rel_set_props(rel, props);
+    ray_release(props);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 1);
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 0);
+    w2 = ksw_col(1.0);
+    props = ksw_table(w2, NULL);
+    ray_rel_set_props(rel, props);
+    ray_release(props);
+    uint8_t mmod = w2->mmod;
+    w2->mmod = 2;
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 1);
+    ((double*)ray_data(w2))[KSW_NE - 2] = -1.0;
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), -1);
+    w2->mmod = mmod;
+    ray_release(w2);
+
+    /* the reference goes with the graph */
+    props = ksw_table(w, NULL);
+    ray_rel_set_props(rel, props);
+    ray_release(props);
+    TEST_ASSERT_EQ_I(w->rc, 2);     /* ours, the props' */
+    TEST_ASSERT_EQ_I(ksw_checked(rel, "weight"), 1);
+    TEST_ASSERT_EQ_I(w->rc, 3);     /* and the check's */
+    ray_rel_free(rel);
+    TEST_ASSERT_EQ_I(w->rc, 1);
+    ray_release(w);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* --------------------------------------------------------------------------
+ * #3142: k-shortest keeps found and pending paths in one pool of K rows,
+ * and a new candidate replaces the dearest pending one once the pool is
+ * full, so no cheaper path is lost however many candidates come up.  The
+ * graphs are layers of two nodes, s = 0, layer i = 2i+1 and 2i+2, t = 2L+1,
+ * an edge from each node of a layer to each of the next.
+ * -------------------------------------------------------------------------- */
+#define KSL_MAXE 4096
+
+typedef struct {
+    int64_t L, n, ne;
+    int64_t es[KSL_MAXE], ed[KSL_MAXE];
+    double  ew[KSL_MAXE];
+} ksl_graph_t;
+
+/* Adds the edge u -> v of weight w */
+static void ksl_edge(ksl_graph_t* g, int64_t u, int64_t v, double w) {
+    g->es[g->ne] = u; g->ed[g->ne] = v; g->ew[g->ne] = w; g->ne++;
+}
+
+static int64_t ksl_layer_node(int64_t i, int64_t b) { return 2 * i + 1 + b; }
+
+/* The paths of res: k of them, their costs want[0..k) in order, each from
+ * src to dst over edges of g with _dist summing their weights, no node twice
+ * on a path and no node sequence twice. */
+static test_result_t ksl_check(ray_t* res, const ksl_graph_t* g, int64_t src, int64_t dst,
+                               const double* want, int64_t k) {
+    TEST_ASSERT_FMT(res && !RAY_IS_ERR(res), "error");
+    int64_t rows = ray_table_nrows(res);
+    int64_t* pid  = (int64_t*)ray_data(ray_table_get_col_idx(res, 0));
+    int64_t* node = (int64_t*)ray_data(ray_table_get_col_idx(res, 1));
+    double*  dist = (double*)ray_data(ray_table_get_col_idx(res, 2));
+    int64_t* start = (int64_t*)malloc((size_t)(k + 1) * sizeof *start);
+    bool* seen = (bool*)calloc((size_t)g->n, sizeof *seen);
+    TEST_ASSERT_TRUE(start && seen);
+    int64_t np = 0;
+    for (int64_t r = 0; r < rows; r++)
+        if (r == 0 || pid[r] != pid[r - 1]) {
+            TEST_ASSERT_FMT(np < k && pid[r] == np, "row %lld: path id %lld", (long long)r,
+                            (long long)pid[r]);
+            start[np++] = r;
+        }
+    start[np] = rows;
+    TEST_ASSERT_FMT(np == k, "%lld paths, %lld wanted", (long long)np, (long long)k);
+    for (int64_t p = 0; p < np; p++) {
+        int64_t a = start[p], z = start[p + 1];
+        TEST_ASSERT_FMT(node[a] == src && node[z - 1] == dst && dist[a] == 0.0, "path %lld: ends",
+                        (long long)p);
+        memset(seen, 0, (size_t)g->n * sizeof *seen);
+        double c = 0.0;
+        for (int64_t r = a; r < z; r++) {
+            TEST_ASSERT_FMT(node[r] >= 0 && node[r] < g->n && !seen[node[r]], "path %lld: node %lld",
+                            (long long)p, (long long)node[r]);
+            seen[node[r]] = true;
+            if (r > a) {
+                double h = NAN;
+                for (int64_t e = 0; e < g->ne; e++)
+                    if (g->es[e] == node[r - 1] && g->ed[e] == node[r] && !(g->ew[e] >= h)) h = g->ew[e];
+                TEST_ASSERT_FMT(!isnan(h), "path %lld: no edge %lld -> %lld", (long long)p,
+                                (long long)node[r - 1], (long long)node[r]);
+                c += h;
+            }
+            TEST_ASSERT_FMT(dist[r] == c, "path %lld row %lld: _dist %g, edges %g", (long long)p,
+                            (long long)r, dist[r], c);
+        }
+        TEST_ASSERT_FMT(c == want[p], "path %lld costs %g, %g wanted", (long long)p, c, want[p]);
+        for (int64_t q = 0; q < p; q++) {
+            bool same = start[q + 1] - start[q] == z - a;
+            for (int64_t r = 0; same && r < z - a; r++) same = node[start[q] + r] == node[a + r];
+            TEST_ASSERT_FMT(!same, "paths %lld and %lld visit the same nodes", (long long)q,
+                            (long long)p);
+        }
+    }
+    free(start);
+    free(seen);
+    PASS();
+}
+
+static ray_t* ksl_run(const ksl_graph_t* g, ray_rel_t* rel, uint16_t k) {
+    ray_graph_t* gr = ray_graph_new(NULL);
+    ray_op_t* op = ray_k_shortest(gr, ray_const_i64(gr, 0), ray_const_i64(gr, g->n - 1), rel,
+                                  "weight", k);
+    ray_t* res = ray_execute(gr, op);
+    ray_graph_free(gr);
+    return res;
+}
+
+/* Entering node 2i+1 costs 1, node 2i+2 1 + delta[i], t 1: with the deltas
+ * 1..32 in powers of two, the 64 cheapest paths cost L+1 .. L+64, one each.
+ * Over 4096 candidates were pending when the 64th (a detour by the last
+ * layer, near t) came up, and the old queue dropped it: path 63 cost 1135. */
+static test_result_t test_k_shortest_full_pool_chain(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    static ksl_graph_t g;
+    double delta[134];
+    int64_t L = 0;
+    for (int i = 0; i < 5; i++) delta[L++] = (double)(2 << i);
+    for (int i = 0; i < 128; i++) delta[L++] = 1000.0;
+    delta[L++] = 1.0;
+    g.L = L; g.n = 2 * L + 2; g.ne = 0;
+    TEST_ASSERT_EQ_I(g.n, 270);
+    for (int64_t i = 0; i < L; i++)
+        for (int64_t b = 0; b < 2; b++)
+            for (int64_t f = 0; f < (i ? 2 : 1); f++)
+                ksl_edge(&g, i ? ksl_layer_node(i - 1, f) : 0, ksl_layer_node(i, b),
+                         b ? 1.0 + delta[i] : 1.0);
+    for (int64_t f = 0; f < 2; f++) ksl_edge(&g, ksl_layer_node(L - 1, f), g.n - 1, 1.0);
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(g.es, g.ed, g.ew, g.ne, g.n, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+
+    double want[64];
+    for (int i = 0; i < 64; i++) want[i] = (double)(L + 1 + i);
+    ray_t* res = ksl_run(&g, rel, 64);
+    test_result_t r = ksl_check(res, &g, 0, g.n - 1, want, 64);
+    if (res && !RAY_IS_ERR(res)) ray_release(res); else if (res) ray_error_free(res);
+    if (r.status != TEST_PASS) return r;
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+static int ksl_cmp(const void* a, const void* b) {
+    double x = *(const double*)a, y = *(const double*)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The issue's graph: L layers, every edge a weight of 1..60 from a fixed
+ * seed.  *want: the k cheapest path costs, by dynamic programming over the
+ * layers (each node keeps the k cheapest costs of reaching it). */
+static bool ksl_random_layers(ksl_graph_t* g, int64_t L, uint64_t seed, int64_t k, double* want) {
+    g->L = L; g->n = 2 * L + 2; g->ne = 0;
+    for (int64_t i = 0; i < L; i++)
+        for (int64_t b = 0; b < 2; b++)
+            for (int64_t f = 0; f < (i ? 2 : 1); f++)
+                ksl_edge(g, i ? ksl_layer_node(i - 1, f) : 0, ksl_layer_node(i, b),
+                         (double)(1 + kso_rand(&seed) % 60));
+    for (int64_t f = 0; f < 2; f++)
+        ksl_edge(g, ksl_layer_node(L - 1, f), g->n - 1, (double)(1 + kso_rand(&seed) % 60));
+
+    double* best = (double*)malloc((size_t)g->n * (size_t)k * sizeof *best);
+    int64_t* nb = (int64_t*)calloc((size_t)g->n, sizeof *nb);
+    double* merged = (double*)malloc((size_t)(2 * k) * sizeof *merged);
+    if (!best || !nb || !merged) { free(best); free(nb); free(merged); return false; }
+    best[0] = 0.0; nb[0] = 1;
+    /* edges come grouped by target, in node order */
+    for (int64_t e = 0; e < g->ne;) {
+        int64_t v = g->ed[e], nm = 0;
+        for (; e < g->ne && g->ed[e] == v; e++)
+            for (int64_t j = 0; j < nb[g->es[e]]; j++)
+                merged[nm++] = best[g->es[e] * k + j] + g->ew[e];
+        qsort(merged, (size_t)nm, sizeof *merged, ksl_cmp);
+        nb[v] = nm < k ? nm : k;
+        memcpy(&best[v * k], merged, (size_t)nb[v] * sizeof *merged);
+    }
+    bool ok = nb[g->n - 1] == k;
+    memcpy(want, &best[(g->n - 1) * k], (size_t)k * sizeof *want);
+    free(best); free(nb); free(merged);
+    return ok;
+}
+
+static test_result_t test_k_shortest_layered_oracle(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    static ksl_graph_t g;
+    static double want[1000];
+    TEST_ASSERT_TRUE(ksl_random_layers(&g, 100, 3142, 1000, want));
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(g.es, g.ed, g.ew, g.ne, g.n, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+
+    ray_t* res = ksl_run(&g, rel, 1000);
+    test_result_t r = ksl_check(res, &g, 0, g.n - 1, want, 1000);
+    if (res && !RAY_IS_ERR(res)) ray_release(res); else if (res) ray_error_free(res);
+    if (r.status != TEST_PASS) return r;
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* The scans of the pool are paid for from the cancel budget.  Every spur
+ * search polls once whatever the scans cost, so a cancel is raised as a scan
+ * starts that costs far more than may follow one.  The spurs of the first
+ * path all find new paths, one each, so candidate c is compared with exactly
+ * c paths, each costing 1 and its L+2 nodes: with 1000 layers and c = 900,
+ * some 900000 units. */
+static test_result_t test_k_shortest_cancel_pool(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    static ksl_graph_t g;
+    double cheapest;
+    TEST_ASSERT_TRUE(ksl_random_layers(&g, 1000, 3142, 1, &cheapest));
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(g.es, g.ed, g.ew, g.ne, g.n, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+
+    for (int64_t c = 600; c <= 900; c += 100) {
+        TEST_ASSERT_TRUE(c * (g.L + 3) > 3 * KSC_RUNS);
+        int64_t at = c * (c - 1) / 2 * (g.L + 3) + 1;
+        KSC_CANCELLED(rel, 0, g.n - 1, 1000, RAY_KSHORT_POOL, at);
+        TEST_ASSERT_FMT(KSC_WORK(RAY_KSHORT_POOL) <= at + KSC_RUNS, "cancel at %lld: %lld units",
+                        (long long)at, KSC_WORK(RAY_KSHORT_POOL));
+    }
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* A single comparison of two long paths, for a duplicate or for the root
+ * path of a spur, is paid for in runs too: with the cancel raised as it
+ * starts, it stops within the runs a cancel allows, not after the whole
+ * path.  The paths visit the same 300001 nodes over different edges (path
+ * a takes edge r into node r, path b edge len + r), as a long path's spurs
+ * would take too long to reach in a test. */
+static test_result_t test_k_shortest_cancel_long_compare(void) {
+    enum { LEN = 300001 };
+    int64_t* tgt = (int64_t*)malloc(2 * (size_t)LEN * sizeof *tgt);
+    int64_t* a = (int64_t*)malloc((size_t)LEN * sizeof *a);
+    int64_t* b = (int64_t*)malloc((size_t)LEN * sizeof *b);
+    TEST_ASSERT_TRUE(tgt && a && b);
+    for (int64_t r = 0; r < LEN; r++) {
+        tgt[r] = tgt[LEN + r] = r;
+        a[r] = r;
+        b[r] = r ? LEN + r : 0;
+    }
+    /* Not cancelled: the same nodes, every one paid for */
+    int64_t budget = RAY_CANCEL_ROWS;
+    memset(ray_kshort_work_for_test, 0, sizeof ray_kshort_work_for_test);
+    int same = ray_kshort_same_for_test(tgt, a, b, LEN, &budget);
+    TEST_ASSERT_FMT(same == 1 && KSC_WORK(RAY_KSHORT_POOL) == LEN, "uncancelled: %d, %lld units",
+                    same, KSC_WORK(RAY_KSHORT_POOL));
+    b[LEN - 1] = LEN - 2;   /* edge into node LEN - 2: the last nodes differ */
+    same = ray_kshort_same_for_test(tgt, a, b, LEN, &budget);
+    TEST_ASSERT_FMT(same == 0, "last node differs: %d", same);
+    b[LEN - 1] = 2 * LEN - 1;
+
+    /* Cancelled as the comparison starts, or within it */
+    int64_t ats[] = { 1, RAY_CANCEL_ROWS / 2, 100000 };
+    for (size_t t = 0; t < sizeof ats / sizeof ats[0]; t++) {
+        TEST_ASSERT_TRUE(LEN > ats[t] + KSC_RUNS);   /* else a whole comparison passes */
+        budget = RAY_CANCEL_ROWS;
+        memset(ray_kshort_work_for_test, 0, sizeof ray_kshort_work_for_test);
+        ray_kshort_cancel_at_for_test[RAY_KSHORT_POOL] = ats[t];
+        same = ray_kshort_same_for_test(tgt, a, b, LEN, &budget);
+        bool raised = ray_interrupted();
+        ray_kshort_cancel_at_for_test[RAY_KSHORT_POOL] = 0;
+        ray_clear_interrupt();
+        TEST_ASSERT_FMT(raised && same == -1 && KSC_WORK(RAY_KSHORT_POOL) <= ats[t] + KSC_RUNS,
+                        "cancel at %lld: %d after %lld units", (long long)ats[t], same,
+                        KSC_WORK(RAY_KSHORT_POOL));
+    }
+    free(tgt);
+    free(a);
+    free(b);
+    PASS();
+}
+
+/* --------------------------------------------------------------------------
  * Suite
  * -------------------------------------------------------------------------- */
 
@@ -5761,10 +7328,24 @@ const test_entry_t traverse_entries[] = {
     { "traverse/random_walk_two_cycle",       test_random_walk_two_cycle,          NULL, NULL },
     { "traverse/pagerank_multi_dangling",     test_pagerank_multi_dangling,        NULL, NULL },
     { "traverse/mst_k4",                      test_mst_k4,                         NULL, NULL },
+    { "traverse/mst_cancel_bounded",          test_mst_cancel_bounded,             NULL, NULL },
     { "traverse/louvain_two_cliques",         test_louvain_two_cliques,            NULL, NULL },
     { "traverse/degree_cent_asym",            test_degree_cent_asym,               NULL, NULL },
     { "traverse/shortest_path_vec_chain",     test_shortest_path_vec_chain,        NULL, NULL },
     { "traverse/k_shortest_only_one_path",    test_k_shortest_only_one_path,       NULL, NULL },
+    { "traverse/k_shortest_cancel_chain",     test_k_shortest_cancel_chain,        NULL, NULL },
+    { "traverse/k_shortest_cancel_unreachable", test_k_shortest_cancel_unreachable, NULL, NULL },
+    { "traverse/k_shortest_cancel_hub",       test_k_shortest_cancel_hub,          NULL, NULL },
+    { "traverse/k_shortest_cancel_weight_rows", test_k_shortest_cancel_weight_rows, NULL, NULL },
+    { "traverse/k_shortest_multigraph_oracle", test_k_shortest_multigraph_oracle,  NULL, NULL },
+    { "traverse/k_shortest_weight_schema",    test_k_shortest_weight_schema,       NULL, NULL },
+    { "traverse/dijkstra_weight_rows",        test_dijkstra_weight_rows,           NULL, NULL },
+    { "traverse/dijkstra_weight_diagnostic",  test_dijkstra_weight_diagnostic,     NULL, NULL },
+    { "traverse/k_shortest_weights_checked_once", test_k_shortest_weights_checked_once, NULL, NULL },
+    { "traverse/k_shortest_full_pool_chain",  test_k_shortest_full_pool_chain,     NULL, NULL },
+    { "traverse/k_shortest_layered_oracle",   test_k_shortest_layered_oracle,      NULL, NULL },
+    { "traverse/k_shortest_cancel_pool",      test_k_shortest_cancel_pool,         NULL, NULL },
+    { "traverse/k_shortest_cancel_long_compare", test_k_shortest_cancel_long_compare, NULL, NULL },
     /* Review §2.9 fixes (June 2026). */
     { "traverse/nonsquare_rel_bounded_error", test_nonsquare_rel_bounded_error,    NULL, NULL },
     { "traverse/dijkstra_max_depth_honored",  test_dijkstra_max_depth_honored,     NULL, NULL },

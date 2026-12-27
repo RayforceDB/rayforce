@@ -109,10 +109,15 @@ Load a library with [`require`](functions.md) rather than `load`: `require` eval
 
 All commands start with `:` and are handled before expression evaluation.
 
+The piped REPL still limits expressions to 4,095 bytes, including newlines between lines, and discards a longer one through its closing line. Use `./rayforce -` for longer scripts. An expression containing a raw NUL is now rejected the same way; earlier versions could evaluate the text before the NUL. Write `\000` for a NUL in a string.
+
+Piped colon commands now run only as complete lines of at most 4,095 bytes, excluding LF or CRLF. Remove excess padding even on existing commands such as `:h avg`. A raw NUL or an overlong line rejects the entire command. CRLF now works like LF for commands, so `:q` on a CRLF line exits the REPL.
+
 | Command | Alias | Description |
 |---|---|---|
 | `:?` | `:help` | Display the command list. |
 | `:h NAME` | `:help NAME` | Show how a builtin or lambda is called (see [below](#help-for-a-name)). |
+| `:search TEXT` |  | Find public builtins by name, summary or usage. Try `:search moving average` or `:search "correlation"`. Use 1–128 bytes of nonblank text without NUL. Empty, oversized or malformed queries print usage once. In piped input the REPL discards the entire rejected line and resumes on the next line. Shows up to 20 ranked `name — summary` lines. See [`.repl.search`](../namespaces/repl.md#repl-search) for scripts and ranking. |
 | `:t` | `:timeit` | Toggle profiling on/off. |
 | `:env` |  | List all defined variables with their types. |
 | `:clear` |  | Clear the screen. |

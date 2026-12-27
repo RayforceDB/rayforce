@@ -55,7 +55,7 @@ Signature: `(.emb.hnsw.build col [metric] [M] [ef_construction])`. Returns an in
 
 ## `.emb.ann` { #emb-ann }
 
-Signature: `(.emb.ann handle query k [ef_search])`. Returns `{_rowid, _dist}` for the approximately `k` nearest, ascending by distance.
+Signature: `(.emb.ann handle query k [ef_search])`. Returns `{_rowid, _dist}` for the approximately `k` nearest, ascending by distance. A positive `k` above the index size is treated as the number of indexed rows.
 
 ```lisp
 (set h (.emb.hnsw.build vecs 'cosine 16 200))

@@ -1813,6 +1813,7 @@ typedef struct {
     ray_t*            err;
     ray_t*            frames;  /* a list of frames, NULL: none */
     ray_error_state_t st;
+    int64_t           refused; /* the task VM's refusals (#1962), summed by the caller when restricted */
 } pmap_fail_t;
 
 typedef struct {
@@ -1958,6 +1959,7 @@ static void pmap_task(void* raw, uint32_t wid, int64_t t0, int64_t t1) {
     }
     atomic_fetch_add_explicit(&g_pmap_par_elems, done, memory_order_relaxed);
     if (own) {
+        c->fail[t0].refused = own->refused;   /* this task's slot: no other writes it */
         if (own->raise_val) ray_release(own->raise_val);
         if (own->return_val) ray_release(own->return_val);
         if (own->trace) ray_release(own->trace);
@@ -2075,6 +2077,9 @@ static __attribute__((noinline)) ray_t* pmap_run(ray_t** args, int64_t n) {
                            .cheap_ns = low / 8 < PMAP_MIN_CALL_NS ? low / 8 : PMAP_MIN_CALL_NS,
                            .next = i, .stop = INT64_MAX };
         ray_pool_dispatch_n(pool, pmap_task, &ctx, workers);
+        /* the task VMs' refusals (#1962), counted only when restricted */
+        if (ctx.restricted)
+            for (uint32_t w = 0; w < workers; w++) __VM->refused += fail[w].refused;
         ray_pool_windows_arm(true);   /* balanced by the disarm below */
         break;
     }
@@ -2187,10 +2192,11 @@ static ray_t* scan_typed_arith(ray_t* fn, ray_t* vec) {
                 CT x = v[i];                                                  \
                 if (acc == (SENT) || x == (SENT)) acc = (SENT);               \
                 else acc = is_add                                             \
-                    ? (CT)((int64_t)acc + (int64_t)x)                         \
-                    : (CT)((int64_t)acc * (int64_t)x);                        \
+                    ? (CT)((uint64_t)acc + (uint64_t)x)                       \
+                    : (CT)((uint64_t)acc * (uint64_t)x);                      \
                 o[i] = acc;                                                   \
             }                                                                 \
+            if (acc == (SENT)) out->attrs |= RAY_ATTR_HAS_NULLS;              \
         } while (0)
     if (t == RAY_I64)      SCAN_INT_LOOP(int64_t, NULL_I64);
     else if (t == RAY_I32) SCAN_INT_LOOP(int32_t, NULL_I32);
@@ -7155,10 +7161,17 @@ static void til_fill(void* ctx, uint32_t worker_id, int64_t start, int64_t end) 
         out[i] = i;
 }
 
+#ifdef DEBUG
+_Thread_local int64_t ray_til_made_for_test;
+#endif
+
 ray_t* ray_til_fn(ray_t* x) {
     if (!ray_is_atom(x) || x->type != -RAY_I64) return ray_error("type", "til: argument must be an i64 atom, got %s", ray_type_name(x->type));
     int64_t n = x->i64;
     if (n < 0) return ray_error("domain", "til: count must be non-negative, got %lld", (long long)n);
+#ifdef DEBUG
+    ray_til_made_for_test++;
+#endif
     if (n == 0) return ray_vec_new(RAY_I64, 0);
 
     ray_t* vec = ray_vec_new(RAY_I64, n);

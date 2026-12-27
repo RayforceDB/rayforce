@@ -1,0 +1,106 @@
+;; #3173: a keyless aggregate whose answer is a collection, as first of a
+;; list picks one, is one cell on every output row beside a row column,
+;; whatever its length and whatever name it reads.  A vector that is not
+;; such an aggregate still gives the rows.
+(set t (table [v] (list [1 2 3 4])))
+(set G3 [7 8 9])
+(set G4 [7 8 9 10])
+(set c3 (list [7 8 9] [7 8 9] [7 8 9] [7 8 9]))
+(set c4 (list [7 8 9 10] [7 8 9 10] [7 8 9 10] [7 8 9 10]))
+
+;; the issue's query: the parameter b, and the same renamed a
+((fn [b] (value (select {a: (sum v) c: v r: (count b) q: (first (list b)) from: t}))) [7 8 9]) -- (list [10 10 10 10] [1 2 3 4] [3 3 3 3] c3)
+((fn [a] (value (select {a: (sum v) c: v r: (count a) q: (first (list a)) from: t}))) [7 8 9]) -- (list [10 10 10 10] [1 2 3 4] [3 3 3 3] c3)
+(type (at ((fn [b] (select {a: (sum v) c: v r: (count b) q: (first (list b)) from: t})) [7 8 9]) 'q)) -- 'LIST
+
+;; a local, a global and a literal, of length 3 and of length 4
+((fn [b] (value (select {c: v q: (first (list b)) from: t}))) G3) -- (list [1 2 3 4] c3)
+((fn [b] (value (select {c: v q: (first (list b)) from: t}))) G4) -- (list [1 2 3 4] c4)
+(value (select {c: v q: (first (list G3)) from: t})) -- (list [1 2 3 4] c3)
+(value (select {c: v q: (first (list G4)) from: t})) -- (list [1 2 3 4] c4)
+(value (select {c: v q: (first (list [7 8 9])) from: t})) -- (list [1 2 3 4] c3)
+(value (select {c: v q: (first (list [7 8 9 10])) from: t})) -- (list [1 2 3 4] c4)
+(type (at (select {c: v q: (first (list [7 8 9 10])) from: t}) 'q)) -- 'LIST
+(value (select {c: v q: (last (list G4)) from: t})) -- (list [1 2 3 4] c4)
+
+;; an earlier output with the local's name
+((fn [b] (value (select {b: (sum v) c: v q: (first (list b)) from: t}))) G3) -- (list [10 10 10 10] [1 2 3 4] c3)
+((fn [b] (value (select {b: (sum v) c: v q: (first (list b)) from: t}))) G4) -- (list [10 10 10 10] [1 2 3 4] c4)
+
+;; under a where:, on each of the three kept rows
+((fn [b] (value (select {c: v q: (first (list b)) from: t where: (> v 1)}))) G3) -- (list [2 3 4] (take c3 3))
+((fn [b] (value (select {c: v q: (first (list b)) from: t where: (> v 1)}))) G4) -- (list [2 3 4] (take c4 3))
+((fn [b] (value (select {b: (sum v) c: v q: (first (list b)) from: t where: (> v 1)}))) G3) -- (list [9 9 9] [2 3 4] (take c3 3))
+((fn [b] (value (select {b: (sum v) c: v q: (first (list b)) from: t where: (> v 1)}))) G4) -- (list [9 9 9] [2 3 4] (take c4 3))
+(value (select {c: v q: (first (list G3)) from: t where: (> v 1)})) -- (list [2 3 4] (take c3 3))
+(value (select {c: v q: (first (list G4)) from: t where: (> v 1)})) -- (list [2 3 4] (take c4 3))
+(value (select {c: v q: (first (list [7 8 9])) from: t where: (> v 1)})) -- (list [2 3 4] (take c3 3))
+(value (select {c: v q: (first (list [7 8 9 10])) from: t where: (> v 1)})) -- (list [2 3 4] (take c4 3))
+
+;; beside another aggregate of no column, and alone (one row, as before)
+(value (select {c: v s: (sum G3) q: (first (list G3)) from: t})) -- (list [1 2 3 4] [24 24 24 24] c3)
+(value (select {c: v q: (first (list G3)) s: (count 5) from: t})) -- (list [1 2 3 4] c3 [1 1 1 1])
+(value (select {q: (first (list G3)) from: t})) -- (list (list [7 8 9]))
+
+;; another output reads the cell's output: the same cell, whatever the
+;; local's name, of length 3 or 4, a global or a literal, or a LIST
+((fn [b] (value (select {a: (sum v) c: v q: (first (list b)) w: (count q) from: t}))) G3) -- (list [10 10 10 10] [1 2 3 4] c3 [4 4 4 4])
+((fn [a] (value (select {a: (sum v) c: v q: (first (list a)) w: (count q) from: t}))) G3) -- (list [10 10 10 10] [1 2 3 4] c3 [4 4 4 4])
+((fn [b] (value (select {a: (sum v) c: v q: (first (list b)) w: (count q) from: t}))) G4) -- (list [10 10 10 10] [1 2 3 4] c4 [4 4 4 4])
+((fn [a] (value (select {a: (sum v) c: v q: (first (list a)) w: (count q) from: t}))) G4) -- (list [10 10 10 10] [1 2 3 4] c4 [4 4 4 4])
+((fn [b] (value (select {a: (sum v) c: v q: (first (list b)) w: q from: t}))) G3) -- (list [10 10 10 10] [1 2 3 4] c3 c3)
+((fn [a] (value (select {a: (sum v) c: v q: (first (list a)) w: q from: t}))) G3) -- (list [10 10 10 10] [1 2 3 4] c3 c3)
+((fn [b] (value (select {a: (sum v) c: v q: (first (list b)) w: q from: t}))) G4) -- (list [10 10 10 10] [1 2 3 4] c4 c4)
+((fn [a] (value (select {a: (sum v) c: v q: (first (list a)) w: q from: t}))) G4) -- (list [10 10 10 10] [1 2 3 4] c4 c4)
+((fn [b] (value (select {c: v q: (first (list b)) w: (+ q 1) from: t}))) G3) -- (list [1 2 3 4] c3 (list [8 9 10] [8 9 10] [8 9 10] [8 9 10]))
+((fn [a] (value (select {a: 0 c: v q: (first (list a)) w: (+ q 1) from: t}))) G3) -- (list [0 0 0 0] [1 2 3 4] c3 (list [8 9 10] [8 9 10] [8 9 10] [8 9 10]))
+(value (select {c: v q: (first (list G3)) w: (count q) from: t})) -- (list [1 2 3 4] c3 [4 4 4 4])
+(value (select {c: v q: (first (list [7 8 9])) w: q from: t})) -- (list [1 2 3 4] c3 c3)
+(value (select {c: v q: (first (list [7 8 9 10])) w: q from: t})) -- (list [1 2 3 4] c4 c4)
+(value (select {c: v q: (first (list [7 8 9])) w: (count q) from: t where: (> v 1)})) -- (list [2 3 4] (take c3 3) [3 3 3])
+((fn [b] (value (select {c: v q: (first (list b)) w: (count q) from: t}))) (list 'sum [1 2])) -- (list [1 2 3 4] (take (list (list 'sum [1 2])) 4) [4 4 4 4])
+
+;; a one-element vector is a cell too, not spread as its value; the
+;; value itself, (first [5]), still is; an empty vector is an empty cell
+(value (select {c: v q: (first (list [5])) from: t})) -- (list [1 2 3 4] (list [5] [5] [5] [5]))
+((fn [b] (value (select {c: v q: (first (list b)) from: t}))) [5]) -- (list [1 2 3 4] (list [5] [5] [5] [5]))
+(value (select {c: v q: (first (list [5])) w: (+ q 1) from: t})) -- (list [1 2 3 4] (list [5] [5] [5] [5]) (list [6] [6] [6] [6]))
+(value (select {c: v q: (first (list ['x])) from: t})) -- (list [1 2 3 4] (list ['x] ['x] ['x] ['x]))
+(value (select {c: v q: (first [5]) w: (+ q 1) from: t})) -- (list [1 2 3 4] [5 5 5 5] [6 6 6 6])
+(count (first (at (select {c: v q: (first (list (take [1] 0))) from: t}) 'q))) -- 0
+
+;; a picked string is unchanged: a string column, whose count is its length
+(value (select {c: v q: (first (list "abc")) w: (count q) from: t})) -- (list [1 2 3 4] (list "abc" "abc" "abc" "abc") [3 3 3 3])
+(type (at (select {c: v q: (first (list "abcd")) from: t}) 'q)) -- 'STR
+
+;; the aggregate runs once
+(set hits 0)
+(value (select {c: v q: (first (list (do (set hits (+ hits 1)) G3))) from: t where: (> v 1)})) -- (list [2 3 4] (take c3 3))
+hits -- 1
+(set hits 0)
+((fn [b] (value (select {a: (sum v) c: v r: (count b) q: (first (list (do (set hits (+ hits 1)) b))) from: t}))) G4) -- (list [10 10 10 10] [1 2 3 4] [4 4 4 4] c4)
+hits -- 1
+(set hits 0)
+((fn [b] (value (select {c: v q: (first (list (do (set hits (+ hits 1)) b))) w: (count q) from: t where: (> v 1)}))) G3) -- (list [2 3 4] (take c3 3) [3 3 3])
+hits -- 1
+
+;; a plain vector, and arithmetic on the picked vector, still give the rows
+(value (select {c: v q: G4 from: t})) -- (list [1 2 3 4] [7 8 9 10])
+(value (select {c: v q: (+ (first (list G4)) 1) from: t})) -- (list [1 2 3 4] [8 9 10 11])
+((fn [b] (select {c: v q: b from: t})) G3) !- domain
+(select {c: v q: G3 from: t}) !- domain
+(select {c: v q: [7 8 9] from: t}) !- domain
+(select {c: v q: (+ (first (list G3)) 1) from: t}) !- domain
+((fn [b] (update {q: (first (list b)) from: t})) G3) !- length
+;; with their messages
+((fn [b] (try (select {c: v q: b from: t}) (fn [e] (get e 'msg)))) G3) -- "select: ragged columns (column 1 has 3 rows, expected 4)"
+(try (select {c: v q: [7 8 9] from: t}) (fn [e] (get e 'msg))) -- "select: ragged columns (column 1 has 3 rows, expected 4)"
+((fn [b] (try (update {q: (first (list b)) from: t}) (fn [e] (get e 'msg)))) G3) -- "update: new column has 3 values for 4 rows"
+(update {q: (first (list G3)) from: t}) !- length
+
+(set t 0)
+(set G3 0)
+(set G4 0)
+(set c3 0)
+(set c4 0)
+(set hits 0)

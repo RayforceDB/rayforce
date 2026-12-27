@@ -283,6 +283,13 @@ int64_t ray_env_fn_wire_sym(ray_t* fn);
 /* Test seam: every growth of the registered-builtin table fails as out of
  * memory while on (builtin registration then aborts). */
 void ray_env_reg_fail_for_test(bool on);
+/* Test seam (#3200): the comparisons binds made against frame keys and
+ * against the names `let`s hide, and the bulk column binds, since the last
+ * call; the counts restart at zero. */
+typedef struct { uint64_t key_cmps, shadow_cmps, binds; } ray_env_bind_stats_t;
+void ray_env_bind_stats_for_test(ray_env_bind_stats_t* out);
+/* Fail the next required query-frame key allocation. */
+extern _Thread_local bool ray_env_query_keys_fail_for_test;
 #endif
 
 /* Local scope stack for lexical binding (let, do, lambda).  A push fails
@@ -344,10 +351,42 @@ extern uint64_t g_env_callee_mask;
 extern uint64_t g_env_callee_hi_mask;
 /* g_env_member_mask | g_env_callee_mask: a head either may be. */
 extern uint64_t g_env_head_mask;
-/* Bind a local with a row-provenance flag (0 no, 1 rows, 2 unknown). */
+/* Bind a local with a row-provenance flag (0 no, 1 rows, 2 unknown) and the
+ * marks of a grouped update's row pass (#3041), which only
+ * ray_env_resolve_rows reports: RAY_ROWS_IF, a value a row-dependent `if`
+ * selected; RAY_ROWS_FREE, a value made of no row's data; RAY_ROWS_OWN, a
+ * value taken out of one a row holds. */
+#define RAY_ROWS_IF    0x40
+#define RAY_ROWS_FREE  0x20
+#define RAY_ROWS_OWN   0x10
+/* Lookup only: a global or a binding below the innermost query. Unlike
+ * FREE this describes the name, not the value a parameter or let keeps. */
+#define RAY_ROWS_OUTER 0x08
+#define RAY_ROWS_MARKS (RAY_ROWS_IF | RAY_ROWS_FREE | RAY_ROWS_OWN | RAY_ROWS_OUTER)
 ray_err_t ray_env_set_local_rows(int64_t sym_id, ray_t* val, uint8_t rows);
 /* Provenance flag of the binding `sym_id` resolves to, or -1 if unbound. */
 int       ray_env_binding_rows(int64_t sym_id);
+
+/* While ray_env_row_track_frame is a frame's index on the scope stack (-1
+ * otherwise), each name the evaluator reads (ray_env_resolve and kin, or
+ * ray_env_get_read) from one of that frame's bindings adds one to
+ * ray_env_row_reads: what a query's evaluation actually read of the columns
+ * it bound there (#3164).  A lookup that only judges a name, ray_env_get,
+ * counts nothing. */
+extern _Thread_local int32_t ray_env_row_track_frame;
+extern _Thread_local uint64_t ray_env_row_reads;
+/* The frames of the counts that enclose the current one (a query nested in
+ * a counted argument counting its own), innermost last, and how many of the
+ * reads made since were of them: ray_env_row_reads of the enclosing count
+ * once the nested one ends.  Past RAY_ENV_ROW_OUTER_MAX levels a frame is
+ * not listed, and a read of it is not counted. */
+#define RAY_ENV_ROW_OUTER_MAX 8
+extern _Thread_local int32_t ray_env_row_outer[RAY_ENV_ROW_OUTER_MAX];
+extern _Thread_local int32_t ray_env_row_outer_n;
+extern _Thread_local uint64_t ray_env_row_outer_reads;
+/* ray_env_get, or ray_env_get_compiled when `in_callee`, for a value the
+ * planner takes as data: counted as a read, not a probe. */
+ray_t*    ray_env_get_read(int64_t sym_id, bool in_callee);
 
 /* ray_env_resolve, also reporting through `rows` whether the value is a
  * query source column (or its cell) read through a helper's call frame. */
@@ -362,6 +401,19 @@ ray_t*    ray_env_resolve_compiled(int64_t sym_id, uint8_t* rows);
 typedef struct { int64_t sym; uint64_t fe, ge; ray_t* val; uint8_t rows; } ray_resolve_cache_t;
 extern _Thread_local uint64_t g_frame_epoch;
 extern _Atomic uint64_t g_global_epoch;
+/* Moves when a writer may change a bound value where it lies (insert,
+ * alter and a dotted write once ray_env_target_sole says so; upsert, update
+ * and delete of a named table by their own check), which moves no epoch
+ * above: what a query kept from an `eval` that read it is stale (#3175). */
+extern _Atomic uint64_t g_inplace_epoch;
+/* Moves when a `let` binds a name, while g_let_watch is set, to a value
+ * other than the one the name held (unbound before included): what a
+ * query kept from an `eval` that may read the name is stale (#3175). */
+extern _Thread_local uint64_t g_let_epoch;
+/* Deepest scope whose bindings can invalidate a kept value. Zero
+ * disables tracking, INT32_MAX watches every scope. A grouped count
+ * can exclude temporary scopes discarded before eval returns. */
+extern _Thread_local int g_let_watch;
 /* Moves when a global that held a builtin (or a dictionary that may hold
  * one) is rebound or deleted: a compiled call site that loads the builtin
  * its name held when the body compiled (OP_LOADB) checks the name again. */
@@ -421,11 +473,24 @@ ray_t*    ray_env_read_bound(int64_t sym_id, ray_t* lazy);
 /* The same for a body an `eval` window's text calls: every window is
  * passed by (see ray_scope_frame_t.eval_window). */
 ray_t*    ray_env_get_lexical_local_callee(int64_t sym_id);
+/* Borrowed lexical binding for plan inspection, without forcing a lazy value. */
+ray_t*    ray_env_peek_lexical_local(int64_t sym_id);
 bool      ray_env_has_lexical_local(int64_t sym_id);
 bool      ray_env_any_lexical_local(void);
 bool      ray_env_frames_bind_any(const int64_t* syms, int n);
 int32_t   ray_env_lexical_scope_depth(int64_t sym_id);
 ray_err_t ray_env_set_query_local(int64_t sym_id, ray_t* val);
+/* One pass binding non-null columns in the current query frame. The
+ * temporary key and shadow indexes are allocated only as bindings accrue. */
+typedef struct {
+    ray_t* storage;
+    uint32_t mask;
+    int shift;
+    bool enabled, lexical;
+} ray_query_bind_t;
+ray_query_bind_t ray_env_query_bind_begin(void);
+ray_err_t ray_env_query_bind_column(ray_query_bind_t* index, int64_t sym, ray_t* val);
+void      ray_env_query_bind_end(ray_query_bind_t* index);
 ray_t*    ray_env_capture_locals(void);
 /* The same, also returning the captures' row flags (RAY_U8, owned, NULL
  * when none is set) and the serial of the innermost query frame (0 if
@@ -433,8 +498,19 @@ ray_t*    ray_env_capture_locals(void);
 /* A capture flag's bit for a query's column (its row flag is 1 besides):
  * read as row provenance, the flag is taken without it. */
 #define RAY_CAP_COLUMN 0x80
-ray_t*    ray_env_capture_locals_rows(ray_t** flags, uint32_t* serial);
+ray_t*    ray_env_capture_locals_rows(ray_t** flags, uint32_t* serial, ray_t** body, int64_t nbody);
 ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial);
+#ifdef DEBUG
+/* Test seam: this thread's closure captures and replays, the names each
+ * compared to find a repeated one, the tables captures allocated for that,
+ * and the growths of any scope frame past its inline slots (#3204). */
+typedef struct {
+    uint64_t captures, capture_probes, index_allocs;
+    uint64_t private_visits;   /* literal nodes examined for aggregate-local captures */
+    uint64_t replays, replay_probes, frame_grows;
+} ray_env_closure_stats_t;
+extern _Thread_local ray_env_closure_stats_t ray_env_closure_stats_for_test;
+#endif
 /* Serial of the innermost query frame, 0 outside queries. */
 uint32_t  ray_env_query_serial(void);
 
