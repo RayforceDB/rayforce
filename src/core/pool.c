@@ -37,6 +37,21 @@ extern _Atomic(int32_t) g_pool_windows_armed;
 #include <stdlib.h>
 #include <stdio.h>
 #include <sched.h>
+#ifdef __APPLE__
+#include <mach/mach_traps.h>
+#include <mach/thread_switch.h>
+#endif
+
+/* Darwin sched_yield can depress the dispatcher for a full quantum
+ * (~10 ms) even when the last ticket finishes a few microseconds later.
+ * Give runnable helpers a turn without lowering dispatcher priority. */
+static inline void pool_dispatch_yield(void) {
+#ifdef __APPLE__
+    (void)thread_switch(MACH_PORT_NULL, SWITCH_OPTION_NONE, 0);
+#else
+    sched_yield();
+#endif
+}
 
 uint32_t ray_pool_default_total(void) {
     uint32_t n = ray_cpu_set_count();
@@ -465,7 +480,7 @@ static void pool_main_run_steal(ray_pool_t* pool, bool prog) {
         if (atomic_load_explicit(&pool->pending, memory_order_acquire) == 0) break;
         for (int i = 0; i < 16; i++) {
             RAY_CPU_RELAX();
-            if (++spin_count % 1024 == 0) { sched_yield(); if (prog) ray_progress_pump(); }
+            if (++spin_count % 1024 == 0) { pool_dispatch_yield(); if (prog) ray_progress_pump(); }
         }
     }
 }
@@ -965,7 +980,7 @@ static void pool_run_window(ray_pool_t* pool, uint64_t base, uint32_t n_tasks, b
         unsigned spin_count = 0;
         while (atomic_load_explicit(&pool->pending, memory_order_acquire) > 0) {
             RAY_CPU_RELAX();
-            if (++spin_count % 1024 == 0) { sched_yield(); if (prog) ray_progress_pump(); }
+            if (++spin_count % 1024 == 0) { pool_dispatch_yield(); if (prog) ray_progress_pump(); }
         }
     }
 
