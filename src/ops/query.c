@@ -24192,6 +24192,7 @@ static int whole_agg_reduce_slot(int hop) {
         default: return 0;
     }
 }
+static bool eval_fixed_runs_whole(ray_t* e, ray_t* tbl);
 static ray_t* whole_agg_spread_walk_form(ray_t* e, ray_t** sp, int depth);
 /* (sp[at] c), sp[at] made on first use; takes `c`. */
 static ray_t* whole_agg_wrap(ray_t** sp, int at, ray_t* c) {
@@ -24263,6 +24264,7 @@ static ray_t* whole_agg_spread_walk_form(ray_t* e, ray_t** sp, int depth) {
     bool one = hop == OP_AVG || hop == OP_MEDIAN;   /* one row: whole_agg_one_fn */
     bool empty = g_whole_agg_rows == 0;
     bool runs = is_agg && whole_agg_arg_runs(es[1]);
+    if (runs && empty && eval_fixed_runs_whole(es[1], sp[4])) runs = false;
     /* spread only an argument that reads no row of the table by name
      * outside an aggregate in it: one through a helper, (fold + (G v)), is
      * reduced from the column, one value, as on the route it had */
@@ -24324,6 +24326,18 @@ static bool agg_over_eval(ray_t* e, ray_t* tbl);
 static ray_t* eval_agg_text(ray_t* e, ray_t* tbl, eval_once_t* once);
 static ray_t* eval_agg_whole_column(ray_t* expr, ray_t* tbl);
 static int eval_agg_kind(ray_t* e, ray_t* tbl);
+static bool eval_call(ray_t* e, ray_t* tbl);
+/* eval_code_reads: the code runs whole, calls an aggregate, or is not
+ * followed (#3274) */
+enum { AW_WHOLE = 0, AW_AGG = 1, AW_DYNAMIC = 2 };
+static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols);
+static bool eval_code_reads_none(ray_t* e, ray_t* tbl);
+static bool aw_cols_have(const int64_t* ids, int64_t n, int64_t id);
+/* The columns the per-row pass of the keyless aggregate's argument `expr`
+ * binds beside those its text names (eval_code_reads): ids[0..n). */
+typedef struct { ray_t* expr; const int64_t* ids; int64_t n; } per_row_more_t;
+static _Thread_local const per_row_more_t* g_per_row_more;
+static int per_row_more_cols(ray_t* expr, ray_t* tbl, int64_t* out, int max, int n);
 /* Is `expr`, a keyless output, an aggregate of its own whose argument runs
  * none around an eval: (sum (eval (quote (sum v)))) is evaluated as before,
  * the aggregate in the quoted code inside the eval; (sum (count (eval E)))
@@ -28026,6 +28040,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows, boo
     int64_t* col_syms = (int64_t*)scratch_alloc(&refs_hdr, (size_t)ncols_max * col_bytes + gv_bytes);
     if (!col_syms) return ray_error("oom", NULL);
     int n_cols = collect_col_refs(expr, tbl, col_syms, (int)ncols_max, 0);
+    if (RAY_UNLIKELY(g_per_row_more != NULL)) n_cols = per_row_more_cols(expr, tbl, col_syms, (int)ncols_max, n_cols);
     int n_named = n_cols;
     n_cols = collect_quoted_col_refs(expr, tbl, col_syms, (int)ncols_max, n_cols);
     ray_t** cols = (ray_t**)(col_syms + ncols_max);
@@ -29078,6 +29093,38 @@ static ray_t* eval_agg_whole_column(ray_t* expr, ray_t* tbl) {
     ray_t* result = eval_expr_whole_column_impl(text, tbl);
     ray_release(text);
     return result;
+}
+
+/* The same of a keyless aggregate's argument `expr`, a call of eval whose
+ * code eval_code_reads read ahead: of the encoded columns, only those its
+ * names may read, ids[0..n), are bound, so a helper the code calls costs
+ * the columns it reads, not every column of the table (#3274). */
+static ray_t* eval_reads_whole(ray_t* expr, ray_t* tbl, const int64_t* ids, int64_t n) {
+    if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
+    ray_t* err = NULL;
+    int64_t nc = ray_table_ncols(tbl);
+    ray_query_bind_t index = ray_env_query_bind_begin();
+    for (int64_t c = 0; c < nc; c++) {
+        int64_t cn = ray_table_col_name(tbl, c);
+        if (ray_table_get_col_enc_idx(tbl, c) && !aw_cols_have(ids, n, cn)) continue;
+        ray_t* cv = ray_table_col_idx(tbl, c);
+        if (cv && RAY_IS_ERR(cv)) { err = cv; break; }
+        if (cv && ray_env_query_bind_column(&index, cn, cv) == RAY_ERR_OOM) {
+            err = ray_error("oom", NULL);
+            break;
+        }
+    }
+    ray_env_query_bind_end(&index);
+    ray_t* aqt = g_active_query_table;
+    g_active_query_table = tbl;
+    int64_t aqr = g_active_query_row;
+    g_active_query_row = -1;
+    ray_t* result = err ? err : query_eval_bound(expr, tbl);
+    if (result && !RAY_IS_ERR(result)) result = ray_lazy_materialize(result);
+    g_active_query_table = aqt;
+    g_active_query_row = aqr;
+    ray_env_pop_scope();
+    return result ? result : ray_error("domain", "select: whole-column expression evaluation failed");
 }
 
 static ray_t* eval_expr_whole_column(ray_t* expr, ray_t* tbl) {
@@ -37377,7 +37424,8 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
          * atom stands for every row, a vector is read whole.  enlist of a
          * row's value stays the per-row constructor (#2735). */
         if (whole_agg_arg_runs(agg_src_expr) &&
-            !(expr_calls_enlist(agg_src_expr, tbl) && expr_refs_row_column(agg_src_expr, tbl))) {
+            !(expr_calls_enlist(agg_src_expr, tbl) && expr_refs_row_column(agg_src_expr, tbl)) &&
+            !(nrows == 0 && eval_fixed_runs_whole(agg_src_expr, tbl))) {
             ray_t* call = ray_list_new(2);
             if (call && !RAY_IS_ERR(call)) call = ray_list_append(call, agg_elems[0]);
             if (call && !RAY_IS_ERR(call)) call = ray_list_append_take(call, agg_src_expr);
@@ -37395,6 +37443,9 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             goto emit;
         }
         ray_t* src = NULL;
+        int reads = -1;            /* eval_code_reads of an eval argument, once read */
+        int64_t* read_ids = NULL;  /* the columns its code may read */
+        int64_t n_read = 0;
         bool column_free = false;
         bool if_rows = false;   /* edge_literal_if_rows: off the column-free route */
         ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn_obj->i64;
@@ -37456,6 +37507,21 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
                                 ray_fn_name(fn_obj));
             }
             if (src && !RAY_IS_ERR(src) && ray_is_atom(src))
+                src = scalar_agg_rows(src, nrows);
+        } else if (eval_call(agg_src_expr, tbl) &&
+                   (reads = eval_code_reads(agg_src_expr, tbl, &read_ids, &n_read)) == AW_WHOLE) {
+            /* the aggregate of what an `eval` gives, (count (eval E)): the
+             * code run once over the kept rows, as under (+ 0 ...), beside a
+             * scalar output and as the direct text (#3274).  Read per row it
+             * ran once a row, so its collection was counted by the rows, and
+             * parsed code saw no column the query text does not name.  A
+             * collection or a string is aggregated as it stands; any other
+             * atom stands for every row (#3175).  Code that can call an
+             * aggregate, by any name or function it reaches, is still read
+             * per row, the columns it reads bound (eval_code_reads); so is
+             * code the walk cannot follow, the columns it met bound. */
+            src = eval_reads_whole(agg_src_expr, tbl, read_ids, n_read);
+            if (src && !RAY_IS_ERR(src) && ray_is_atom(src) && src->type != -RAY_STR)
                 src = scalar_agg_rows(src, nrows);
         } else if (nrows > 0 && agg_over_eval(agg_src_expr, tbl)) {
             /* an aggregate of `eval` inside the source, (max (+ v (count
@@ -37560,7 +37626,16 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             }
             if (!src) src = rw_if_mix_err(agg_src_expr, saved.tbl);
             if (!src) {
+                /* an eval whose code calls an aggregate, or one the walk
+                 * could not follow: its rows see the columns its names
+                 * read, as far as the walk got; not every column, a cost
+                 * of each row on a wide table, so a name only code
+                 * computed as it runs reads is bound by the text, as
+                 * before (#3274) */
+                per_row_more_t more = { agg_src_expr, read_ids, n_read };
+                if (reads > AW_WHOLE) g_per_row_more = &more;
                 src = eval_expr_per_row_impl(agg_src_expr, saved.tbl, nrows);
+                g_per_row_more = NULL;
                 /* A row-dependent helper left one temporal cell per row.
                  * Finish the inner reduction before the single cast below. */
                 if (computed && src && !RAY_IS_ERR(src) && dag_type_is_temporal(src->type)) {
@@ -37575,6 +37650,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             }
             if (saved.update && saved.tbl) ray_release(saved.tbl);
         }
+        if (read_ids) ray_free_raw(read_ids);
         ray_release(agg_src_expr);
         if (!src || RAY_IS_ERR(src)) {
             ray_release(result);
@@ -39506,7 +39582,11 @@ static bool expr_reads_named_columns_only_form(ray_t* e, ray_t* tbl, int mode) {
     if (e->type == RAY_LIST) {
         ray_t** el = (ray_t**)ray_data(e);
         if (ray_len(e) == 2 && value_fn_head(el[0])) return true;   /* a value, never looked up */
-        if ((mode & RN_EVAL) && RAY_UNLIKELY(eval_call_invariant(e, tbl))) return true;
+        /* eval of code that reads no column, as it stands and as far as
+         * the read ahead (eval_code_reads) follows it: a function it calls
+         * may set a name the code then evals to code that does,
+         * (do (changeQ) (eval g)) (#3274) */
+        if ((mode & RN_EVAL) && RAY_UNLIKELY(eval_call_invariant(e, tbl)) && eval_code_reads_none(e, tbl)) return true;
         if (ray_len(e) == 2 && el[0] && el[0]->type == RAY_VARY &&
             ((ray_vary_fn)(uintptr_t)el[0]->i64 == edge_arm ||
              (ray_vary_fn)(uintptr_t)el[0]->i64 == edge_try_body))
@@ -69561,6 +69641,626 @@ static bool count_eval_needs_group(ray_t* arg, ray_t* tbl) {
 /* A call of eval whose code reads no group's rows: no group code. */
 static bool eval_call_invariant(ray_t* e, ray_t* tbl) {
     return RAY_UNLIKELY(eval_call_head(e, tbl)) && eval_code_invariant(e, tbl);
+}
+
+/* ── The code a keyless aggregate's eval runs, read ahead (#3274) ────────
+ *
+ * (count (eval E)) in a select without by: runs E once over the kept rows,
+ * as (+ 0 ...), a literal sibling and the direct text do, when nothing the
+ * code can run calls an aggregate; else per row, as before (#3175).  The
+ * walk below reads the code without running it, as an abstract evaluation:
+ * each expression stands for the set of values it may give, a known value
+ * (data, code a quote gives, a function, a lambda written in the code with
+ * the scope it was written in) or any value (AW_TOP: what a call computes).
+ * Names are read as the evaluator reads them: a binding of the code (a
+ * parameter, a let) first, then one of whoever runs the query, then a
+ * column, then the global.  A let or a set gives the name every value it
+ * may bind there, beside the one it held (the walk does not follow the
+ * order they run in); a parameter holds every argument a call written in
+ * the code passes, any value when it is called otherwise (by a
+ * higher-order builtin, or with fewer arguments).  So a function a call
+ * reaches is one the walk sees, and is read with what its parameters hold:
+ * an aggregate builtin, by any name, is the answer `agg`; a call of any
+ * value, eval of any code, a higher-order builtin given any function, and
+ * the builtins that reach the environment by a computed name (env,
+ * resolve) or run code otherwise (a nested query, pivot, the restricted
+ * ones but set) are `dynamic`: the code is read per row, the columns the
+ * text names and those the walk met bound, not every column (a cost of
+ * each row on a wide table).  Data is not read: a function in it is
+ * reached only by one of those.  Each form is read once in each scope it is read in, and a scope
+ * once per pass: a pass that widens what a name may hold, read already,
+ * is run again until none does (AW_PASSES at most, then dynamic), so
+ * shared code costs its size, not its expansion's.  The walk also notes
+ * each column a name the code reads may be, so the whole run decodes
+ * those, not every column of a wide table, and the per-row one binds them
+ * (eval_scalar_agg_outputs). */
+enum { AW_PASSES = 32, AW_SET_MAX = 64 };
+typedef struct aw_scope aw_scope_t;
+/* v NULL: data no call reads (a column of atoms); env set: the lambda the
+ * form `v`, written in the code in that scope, makes */
+typedef struct { ray_t* v; aw_scope_t* env; } aw_item_t;
+typedef struct { int32_t n; bool top; aw_item_t it[]; } aw_val_t;
+static aw_val_t g_aw_top = { 0, true };
+#define AW_TOP (&g_aw_top)
+typedef struct { int64_t id; aw_val_t* v; uint32_t read; bool param; } aw_bind_t;
+struct aw_scope {
+    aw_scope_t* up;
+    const void* key;
+    ray_t* lam;            /* a lambda's frame: its captures, then columns and globals */
+    aw_bind_t* b; int32_t n, cap;
+    uint32_t walked;       /* the pass its body was read in */
+};
+typedef struct { const void* p; const void* q; } aw_key_t;
+typedef struct { const void* o; int64_t id; int32_t i; } aw_slot_t;
+typedef struct {
+    ray_t* tbl;
+    int status;
+    bool stop;             /* dynamic: nothing more to learn */
+    bool dirty;            /* a name read this pass may hold more now */
+    uint32_t pass;
+    aw_key_t* seen; uint64_t mask, nseen;
+    aw_scope_t** sc; uint64_t smask, nsc;
+    aw_bind_t* glob; int32_t ng, gcap;     /* what a set in the code may give a global */
+    aw_slot_t* bh; uint64_t bmask, nb;     /* (scope or &glob, name) -> its binding */
+    int64_t* cols; int64_t ncol, colcap;   /* the columns a name read may be */
+    ray_t** parsed; int64_t np, pcap;      /* (parse "...") forms and their code, in pairs */
+    void** mem; int64_t nm, mcap;
+} aw_t;
+
+static void aw_dynamic(aw_t* w) { w->status = AW_DYNAMIC; w->stop = true; }
+
+static void* aw_alloc(aw_t* w, size_t n) {
+    if (w->stop) return NULL;
+    if (w->nm == w->mcap) {
+        int64_t c = w->mcap ? 2 * w->mcap : 64;
+        void** m = ray_realloc_raw(w->mem, (size_t)c * sizeof *m);
+        if (!m) { aw_dynamic(w); return NULL; }
+        w->mem = m;
+        w->mcap = c;
+    }
+    void* p = ray_alloc_raw(n);
+    if (!p) { aw_dynamic(w); return NULL; }
+    memset(p, 0, n);
+    w->mem[w->nm++] = p;
+    return p;
+}
+
+static uint64_t aw_hash(const void* p, const void* q) {
+    return (((uintptr_t)p >> 4) ^ ((uintptr_t)q >> 4) * 0xC2B2AE3D27D4EB4Full) * 0x9E3779B97F4A7C15ull;
+}
+
+/* First read of the form `p` in the scope `q` this pass? */
+static bool aw_first(aw_t* w, const void* p, const void* q) {
+    if (2 * (w->nseen + 1) > w->mask + 1) {
+        uint64_t cap = w->mask ? 2 * (w->mask + 1) : 64;
+        aw_key_t* s = ray_alloc_raw(cap * sizeof *s);
+        if (!s) { aw_dynamic(w); return false; }
+        memset(s, 0, cap * sizeof *s);
+        for (uint64_t i = 0; w->seen && i <= w->mask; i++) {
+            if (!w->seen[i].p) continue;
+            uint64_t h = aw_hash(w->seen[i].p, w->seen[i].q) & (cap - 1);
+            while (s[h].p) h = (h + 1) & (cap - 1);
+            s[h] = w->seen[i];
+        }
+        if (w->seen) ray_free_raw(w->seen);
+        w->seen = s;
+        w->mask = cap - 1;
+    }
+    uint64_t h = aw_hash(p, q) & w->mask;
+    while (w->seen[h].p) {
+        if (w->seen[h].p == p && w->seen[h].q == q) return false;
+        h = (h + 1) & w->mask;
+    }
+    w->seen[h] = (aw_key_t){ p, q };
+    w->nseen++;
+    return true;
+}
+
+/* The scope `key` opens inside `up` (a do, a lambda written in the code,
+ * the query's own) or a lambda's frame (`lam`), the same one every pass. */
+static aw_scope_t* aw_scope(aw_t* w, const void* key, aw_scope_t* up, ray_t* lam) {
+    if (w->stop) return NULL;
+    if (2 * (w->nsc + 1) > w->smask + 1) {
+        uint64_t cap = w->smask ? 2 * (w->smask + 1) : 16;
+        aw_scope_t** s = ray_alloc_raw(cap * sizeof *s);
+        if (!s) { aw_dynamic(w); return NULL; }
+        memset(s, 0, cap * sizeof *s);
+        for (uint64_t i = 0; w->sc && i <= w->smask; i++) {
+            if (!w->sc[i]) continue;
+            uint64_t h = aw_hash(w->sc[i]->key, w->sc[i]->up) & (cap - 1);
+            while (s[h]) h = (h + 1) & (cap - 1);
+            s[h] = w->sc[i];
+        }
+        if (w->sc) ray_free_raw(w->sc);
+        w->sc = s;
+        w->smask = cap - 1;
+    }
+    uint64_t h = aw_hash(key, up) & w->smask;
+    while (w->sc[h]) {
+        if (w->sc[h]->key == key && w->sc[h]->up == up) return w->sc[h];
+        h = (h + 1) & w->smask;
+    }
+    aw_scope_t* s = aw_alloc(w, sizeof *s);
+    if (!s) return NULL;
+    s->key = key;
+    s->up = up;
+    s->lam = lam;
+    w->sc[h] = s;
+    w->nsc++;
+    return s;
+}
+
+static aw_val_t* aw_one(aw_t* w, ray_t* v, aw_scope_t* env) {
+    aw_val_t* a = aw_alloc(w, sizeof *a + sizeof(aw_item_t));
+    if (!a) return AW_TOP;
+    a->n = 1;
+    a->it[0] = (aw_item_t){ v, env };
+    return a;
+}
+
+static bool aw_has(const aw_val_t* a, aw_item_t x) {
+    for (int32_t i = 0; a && i < a->n; i++)
+        if (a->it[i].v == x.v && a->it[i].env == x.env) return true;
+    return false;
+}
+
+/* a ∪ b: `a` itself when b adds nothing to it */
+static aw_val_t* aw_join(aw_t* w, aw_val_t* a, aw_val_t* b) {
+    if (!b || a == AW_TOP) return a;
+    if (!a || b == AW_TOP) return b;
+    int32_t add = 0;
+    for (int32_t i = 0; i < b->n; i++) add += !aw_has(a, b->it[i]);
+    if (!add) return a;
+    if (a->n + add > AW_SET_MAX) return AW_TOP;
+    aw_val_t* r = aw_alloc(w, sizeof *r + (size_t)(a->n + add) * sizeof(aw_item_t));
+    if (!r) return AW_TOP;
+    memcpy(r->it, a->it, (size_t)a->n * sizeof(aw_item_t));
+    r->n = a->n;
+    for (int32_t i = 0; i < b->n; i++)
+        if (!aw_has(a, b->it[i])) r->it[r->n++] = b->it[i];
+    return r;
+}
+
+/* The binding of `id` the list `b` of `o` (a scope, or &w->glob) holds,
+ * or NULL; with `add`, that list's next slot noted as it, and *at set. */
+static aw_bind_t* aw_find(aw_t* w, const void* o, aw_bind_t* b, int64_t id, int32_t add, bool* at) {
+    if (add >= 0 && 2 * (w->nb + 1) > w->bmask + 1) {
+        uint64_t cap = w->bmask ? 2 * (w->bmask + 1) : 64;
+        aw_slot_t* t = ray_alloc_raw(cap * sizeof *t);
+        if (!t) { aw_dynamic(w); return NULL; }
+        memset(t, 0, cap * sizeof *t);
+        for (uint64_t i = 0; w->bh && i <= w->bmask; i++) {
+            if (!w->bh[i].o) continue;
+            uint64_t h = aw_hash(w->bh[i].o, (const void*)(uintptr_t)w->bh[i].id) & (cap - 1);
+            while (t[h].o) h = (h + 1) & (cap - 1);
+            t[h] = w->bh[i];
+        }
+        if (w->bh) ray_free_raw(w->bh);
+        w->bh = t;
+        w->bmask = cap - 1;
+    }
+    if (!w->bh) return NULL;
+    uint64_t h = aw_hash(o, (const void*)(uintptr_t)id) & w->bmask;
+    while (w->bh[h].o) {
+        if (w->bh[h].o == o && w->bh[h].id == id) return &b[w->bh[h].i];
+        h = (h + 1) & w->bmask;
+    }
+    if (add >= 0) {
+        w->bh[h] = (aw_slot_t){ o, id, add };
+        w->nb++;
+        if (at) *at = true;
+    }
+    return NULL;
+}
+
+/* `id` given `v` too in b (a scope's, or the globals'): a binding read
+ * this pass that now holds more, or a new one, runs another pass. */
+static void aw_bind(aw_t* w, const void* o, aw_bind_t** b, int32_t* n, int32_t* cap, int64_t id, aw_val_t* v,
+                    bool param) {
+    if (w->stop) return;
+    bool added = false;
+    aw_bind_t* x = aw_find(w, o, *b, id, *n, &added);
+    if (w->stop) return;
+    if (!x) {
+        if (!added) { aw_dynamic(w); return; }
+        if (*n == *cap) {
+            int32_t c = *cap ? 2 * *cap : 4;
+            aw_bind_t* r = aw_alloc(w, (size_t)c * sizeof *r);
+            if (!r) return;
+            if (*n) memcpy(r, *b, (size_t)*n * sizeof *r);
+            *b = r;
+            *cap = c;
+        }
+        x = &(*b)[(*n)++];
+        *x = (aw_bind_t){ .id = id, .v = NULL, .param = param };
+        /* a parameter is bound before its body reads it; a let or a set
+         * may run before a read the walk met first */
+        if (!param) w->dirty = true;
+    }
+    aw_val_t* j = aw_join(w, x->v, v ? v : aw_one(w, NULL, NULL));
+    if (j != x->v && x->read == w->pass) w->dirty = true;
+    x->v = j;
+}
+
+static void aw_col(aw_t* w, int64_t id) {
+    if (w->stop) return;
+    if (w->ncol == w->colcap) {
+        int64_t c = w->colcap ? 2 * w->colcap : 16;
+        int64_t* r = ray_realloc_raw(w->cols, (size_t)c * sizeof *r);
+        if (!r) { aw_dynamic(w); return; }
+        w->cols = r;
+        w->colcap = c;
+    }
+    w->cols[w->ncol++] = id;
+}
+
+/* The column `id` names (the first segment of a dotted name), noted as
+ * read; -1 for none. */
+static int64_t aw_col_of(aw_t* w, int64_t id) {
+    int64_t c = id;
+    if (ray_sym_is_dotted(id)) {
+        const int64_t* segs;
+        c = ray_sym_segs(id, &segs) >= 1 ? segs[0] : -1;
+    }
+    if (c < 0 || !tbl_has_col(w->tbl, c)) return -1;
+    aw_col(w, c);
+    return c;
+}
+
+/* What the column `c` gives the code: a column of atoms is data no call
+ * reads and eval gives back; a column of lists may hold functions or
+ * code: any value. */
+static aw_val_t* aw_col_val(aw_t* w, int64_t c, int64_t id) {
+    ray_col_meta_t m;
+    if (c != id || !ray_table_col_meta(w->tbl, c, &m) || m.type == RAY_LIST ||
+        m.type == RAY_PARTED_BASE + RAY_LIST) return AW_TOP;
+    return aw_one(w, NULL, NULL);
+}
+
+/* What the name `id` may hold read in the scope `s` (the head of a call
+ * with `head`): the code's bindings, a lambda's captures, then whoever runs
+ * the query's (not past a lambda's frame), a column, the global with what
+ * a set in the code may give it.  NULL: nothing binds it. */
+static aw_val_t* aw_name(aw_t* w, aw_scope_t* s, int64_t id, bool head) {
+    aw_val_t* acc = NULL;
+    bool frame = false;
+    for (; s && !w->stop; s = s->up) {
+        aw_bind_t* b = aw_find(w, s, s->b, id, -1, NULL);
+        if (b) {
+            b->read = w->pass;
+            acc = aw_join(w, acc, b->v);
+            if (b->param) return acc;
+        }
+        if (s->lam) {
+            ray_t* c = LAMBDA_CLOSURE(s->lam);
+            ray_t* ck = c && c->type == RAY_DICT ? ray_dict_keys(c) : NULL;
+            ray_t* cv = c && c->type == RAY_DICT ? ray_dict_vals(c) : NULL;
+            for (int64_t i = 0; ck && ck->type == RAY_SYM && cv && cv->type == RAY_LIST && i < ck->len && i < cv->len; i++)
+                if (sym_cell_runtime_id(ck, i) == id) return aw_join(w, acc, aw_one(w, ((ray_t**)ray_data(cv))[i], NULL));
+            frame = true;
+            break;
+        }
+    }
+    if (!frame && ray_env_has_lexical_local(id)) return aw_join(w, acc, aw_one(w, ray_env_get(id), NULL));
+    /* a builtin wins over a column of its name in head position (#2072):
+     * that column is not read */
+    int64_t c = head && !ray_sym_is_dotted(id) && ray_env_global_builtin(id) ? -1 : aw_col_of(w, id);
+    if (c >= 0) return aw_join(w, acc, aw_col_val(w, c, id));
+    ray_t* v = frame ? ray_env_get_global(id) : head ? ray_env_get_head(id) : ray_env_get_global(id);
+    if (!v && ray_sym_is_dotted(id)) v = ray_env_get(id);
+    if (!v && head) {
+        /* a query-only builtin (ilike): first-order, no aggregate */
+        ray_t* q = ray_env_query_only_head(id);
+        if (q) {
+            bool plain = !RAY_IS_ERR(q) && q->type >= RAY_UNARY && q->type <= RAY_VARY &&
+                         !(q->attrs & (RAY_FN_AGGR | RAY_FN_SPECIAL_FORM)) && !lit_call_hof_args(q);
+            if (RAY_IS_ERR(q)) ray_error_free(q); else ray_release(q);
+            if (!plain) return AW_TOP;
+            acc = aw_join(w, acc, aw_one(w, NULL, NULL));
+        }
+    }
+    if (v) acc = aw_join(w, acc, aw_one(w, v, NULL));
+    aw_bind_t* g = aw_find(w, &w->glob, w->glob, id, -1, NULL);
+    if (g) {
+        g->read = w->pass;
+        acc = aw_join(w, acc, g->v);
+    }
+    return acc;
+}
+
+static aw_val_t* aw_expr(aw_t* w, ray_t* e, aw_scope_t* s);
+static void aw_call_val(aw_t* w, aw_val_t* f, aw_val_t** args, int64_t n, aw_scope_t* s);
+
+/* (eval x) of what x may hold, read in `s`: code is read as code there; a
+ * name is read; anything else is given back. */
+static void aw_eval(aw_t* w, aw_val_t* x, aw_scope_t* s) {
+    if (x == AW_TOP) { aw_dynamic(w); return; }
+    for (int32_t i = 0; x && i < x->n && !w->stop; i++) {
+        ray_t* c = x->it[i].v;
+        if (!c || x->it[i].env) continue;   /* data, a lambda: itself */
+        if (c->type == RAY_LIST && !(c->attrs & ATTR_QUOTED)) aw_expr(w, c, s);
+        else if (c->type == -RAY_SYM) aw_name(w, s, c->i64, false);
+        else if (c->type == RAY_DICT) {
+            ray_t* vals = ray_dict_vals(c);
+            for (int64_t k = 0; vals && vals->type == RAY_LIST && k < vals->len; k++)
+                aw_eval(w, aw_one(w, ((ray_t**)ray_data(vals))[k], NULL), s);
+        }
+    }
+}
+
+/* A lambda called with args[0..n) (n < 0: any arguments): its frame's
+ * parameters given them, its body read in the frame, once a pass.  `form`
+ * is a (fn ...) written in the code in `def`; else `lam` a lambda. */
+static void aw_enter(aw_t* w, ray_t* lam, ray_t* form, aw_scope_t* def, aw_val_t** args, int64_t n) {
+    aw_scope_t* f = form ? aw_scope(w, form, def, NULL) : aw_scope(w, lam, NULL, lam);
+    if (!f) return;
+    ray_t* ps = form ? (form->len > 1 ? ((ray_t**)ray_data(form))[1] : NULL) : LAMBDA_PARAMS(lam);   /* not-a-table */
+    if (!ps) { aw_dynamic(w); return; }
+    if (ps->type == -RAY_SYM && !(ps->attrs & ATTR_QUOTED)) {
+        aw_bind(w, f, &f->b, &f->n, &f->cap, ps->i64, AW_TOP, true);
+    } else if (ps->type == RAY_SYM) {
+        for (int64_t i = 0; i < ps->len; i++)
+            aw_bind(w, f, &f->b, &f->n, &f->cap, sym_cell_runtime_id(ps, i), n >= 0 && i < n ? args[i] : AW_TOP, true);
+    } else if (ray_len(ps) != 0) {
+        aw_dynamic(w);
+        return;
+    }
+    if (f->walked == w->pass || w->stop) return;
+    f->walked = w->pass;
+    if (form) {
+        for (int64_t i = 2; i < form->len && !w->stop; i++) aw_expr(w, ((ray_t**)ray_data(form))[i], f);
+        return;
+    }
+    ray_t* body = QBODY(lam);
+    if (!body || body->type != RAY_LIST) { aw_dynamic(w); return; }
+    for (int64_t i = 0; i < body->len && !w->stop; i++) aw_expr(w, ((ray_t**)ray_data(body))[i], f);
+}
+
+/* The builtin `f`, not a special form, called with args[0..n) (n < 0: any)
+ * in `s`. */
+static void aw_builtin(aw_t* w, ray_t* f, aw_val_t** args, int64_t n, aw_scope_t* s) {
+    const void* fp = (const void*)(uintptr_t)f->i64;
+    if (f->attrs & RAY_FN_AGGR) { w->status |= AW_AGG; return; }
+    if (fp == (const void*)ray_eval_builtin_fn) {
+        if (n != 1) aw_dynamic(w);
+        else aw_eval(w, args[0], s);
+        return;
+    }
+    if ((f->attrs & (RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED)) || fp == (const void*)ray_env_fn ||
+        fp == (const void*)ray_resolve_fn || fp == (const void*)ray_pivot_fn) {
+        aw_dynamic(w);
+        return;
+    }
+    uint8_t calls = lit_call_hof_args(f);
+    for (int i = 0; i < 8 && calls && !w->stop; i++) {
+        if (!(calls & (1u << i))) continue;
+        aw_val_t* g = n < 0 ? AW_TOP : i < n ? args[i] : NULL;
+        if (g == AW_TOP) { aw_dynamic(w); return; }
+        aw_call_val(w, g, NULL, -1, s);
+    }
+}
+
+/* A call of what `f` may hold with args[0..n) (n < 0: any), in `s`. */
+static void aw_call_val(aw_t* w, aw_val_t* f, aw_val_t** args, int64_t n, aw_scope_t* s) {
+    if (f == AW_TOP) { aw_dynamic(w); return; }
+    for (int32_t i = 0; f && i < f->n && !w->stop; i++) {
+        ray_t* v = f->it[i].v;
+        if (!v) continue;                                    /* data: indexed */
+        if (f->it[i].env) aw_enter(w, NULL, v, f->it[i].env, args, n);
+        else if (v->type == RAY_LAMBDA) aw_enter(w, v, NULL, NULL, args, n);
+        else if (v->type >= RAY_UNARY && v->type <= RAY_VARY) aw_builtin(w, v, args, n, s);
+        /* any other value is indexed, or raises */
+    }
+}
+
+/* The (parse "text") form `e`'s code, parsed once for the whole walk. */
+static aw_val_t* aw_parse(aw_t* w, ray_t* e) {
+    for (int64_t i = 0; i < w->np; i += 2)
+        if (w->parsed[i] == e) return aw_one(w, w->parsed[i + 1], NULL);
+    ray_t* p = ray_parse_builtin_fn(((ray_t**)ray_data(e))[1]);   /* not-a-table */
+    if (!p || RAY_IS_ERR(p)) {
+        /* raised as the code runs, per row as before */
+        if (p) ray_error_free(p);
+        aw_dynamic(w);
+        return AW_TOP;
+    }
+    if (w->np + 2 > w->pcap) {
+        int64_t c = w->pcap ? 2 * w->pcap : 8;
+        ray_t** r = ray_realloc_raw(w->parsed, (size_t)c * sizeof *r);
+        if (!r) { ray_release(p); aw_dynamic(w); return AW_TOP; }
+        w->parsed = r;
+        w->pcap = c;
+    }
+    w->parsed[w->np++] = e;
+    w->parsed[w->np++] = p;
+    return aw_one(w, p, NULL);
+}
+
+/* The call `e`, read in `s`: the values it may give. */
+static aw_val_t* aw_call(aw_t* w, ray_t* e, aw_scope_t* s) {
+    if (walk_short()) { aw_dynamic(w); return AW_TOP; }
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h) { aw_dynamic(w); return AW_TOP; }
+    /* a symbol at the head, quoted in code a call built too, is a name */
+    aw_val_t* f = h->type == -RAY_SYM ? aw_name(w, s, h->i64, true) : aw_expr(w, h, s);
+    if (w->stop) return AW_TOP;
+    if (f == AW_TOP) {
+        /* a call of a value computed as the code runs: its arguments are
+         * read first, so the columns they name are bound, (g v) (#3274) */
+        for (int64_t i = 1; i < e->len && !w->stop; i++) aw_expr(w, es[i], s);
+        aw_dynamic(w);
+        return AW_TOP;
+    }
+    ray_t* b = f && f->n == 1 && !f->it[0].env && f->it[0].v && f->it[0].v->type >= RAY_UNARY &&
+               f->it[0].v->type <= RAY_VARY ? f->it[0].v : NULL;
+    const void* fp = b ? (const void*)(uintptr_t)b->i64 : NULL;
+    for (int32_t i = 0; f && !b && i < f->n; i++)
+        if (f->it[i].v && !f->it[i].env && f->it[i].v->type >= RAY_UNARY && f->it[i].v->type <= RAY_VARY &&
+            (f->it[i].v->attrs & RAY_FN_SPECIAL_FORM)) { aw_dynamic(w); return AW_TOP; }
+    /* the values a form gives, read again or not */
+    if (fp == (const void*)ray_quote_fn) {
+        if (e->len != 2) { aw_dynamic(w); return AW_TOP; }
+        return aw_one(w, es[1], NULL);
+    }
+    if (fp == (const void*)ray_fn) return aw_one(w, e, s);
+    if (fp == (const void*)ray_parse_builtin_fn && e->len == 2 && es[1] && es[1]->type == -RAY_STR) return aw_parse(w, e);
+    if (!aw_first(w, e, s)) return AW_TOP;
+    if (b && (b->attrs & RAY_FN_SPECIAL_FORM)) {
+        if (fp == (const void*)ray_let_fn || fp == (const void*)ray_set_fn) {
+            ray_t* nm = e->len == 3 ? es[1] : NULL;
+            if (!nm || nm->type != -RAY_SYM || (fp == (const void*)ray_set_fn && ray_sym_is_dotted(nm->i64))) {
+                aw_dynamic(w);
+                return AW_TOP;
+            }
+            aw_val_t* v = aw_expr(w, es[2], s);
+            if (fp == (const void*)ray_let_fn) aw_bind(w, s, &s->b, &s->n, &s->cap, nm->i64, v, false);
+            else aw_bind(w, &w->glob, &w->glob, &w->ng, &w->gcap, nm->i64, v, false);
+            return v;
+        }
+        if (fp == (const void*)ray_do_fn) {
+            aw_scope_t* d = aw_scope(w, e, s, NULL);
+            aw_val_t* v = NULL;
+            for (int64_t i = 1; i < e->len && d && !w->stop; i++) v = aw_expr(w, es[i], d);
+            return v;
+        }
+        if (fp == (const void*)ray_try_fn) {
+            if (e->len != 3) { aw_dynamic(w); return AW_TOP; }
+            aw_expr(w, es[1], s);
+            aw_call_val(w, aw_expr(w, es[2], s), NULL, -1, s);   /* the handler, given the error */
+            return AW_TOP;
+        }
+        if (ray_is_cond_fn(fp) || fp == (const void*)ray_and_vary_fn || fp == (const void*)ray_or_vary_fn ||
+            fp == (const void*)ray_while_fn) {
+            for (int64_t i = 1; i < e->len && !w->stop; i++) aw_expr(w, es[i], s);
+            return AW_TOP;
+        }
+        aw_dynamic(w);   /* a nested query, resolve, times, ...: not read here */
+        return AW_TOP;
+    }
+    aw_val_t** args = e->len > 1 ? aw_alloc(w, (size_t)(e->len - 1) * sizeof *args) : NULL;
+    if (e->len > 1 && !args) return AW_TOP;
+    for (int64_t i = 1; i < e->len && !w->stop; i++) args[i - 1] = aw_expr(w, es[i], s);
+    if (!w->stop) aw_call_val(w, f, args, e->len - 1, s);
+    return AW_TOP;
+}
+
+/* The expression `e`, read in `s`: the values it may give. */
+static aw_val_t* aw_expr(aw_t* w, ray_t* e, aw_scope_t* s) {
+    if (w->stop) return AW_TOP;
+    if (!e) { aw_dynamic(w); return AW_TOP; }
+    if (e->type == -RAY_SYM) {
+        if (!(e->attrs & ATTR_QUOTED)) return aw_name(w, s, e->i64, false);
+        /* a literal naming a column reads it in a query */
+        int64_t c = aw_col_of(w, e->i64);
+        return c >= 0 ? aw_col_val(w, c, e->i64) : aw_one(w, e, NULL);
+    }
+    if (e->type == RAY_SYM) {   /* names a call may read as columns (by: [a b]) */
+        for (int64_t i = 0; i < e->len; i++) aw_col_of(w, sym_cell_runtime_id(e, i));
+        return aw_one(w, e, NULL);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return aw_one(w, e, NULL);
+    return aw_call(w, e, s);
+}
+
+static int aw_id_qcmp(const void* a, const void* b) {
+    int64_t x = *(const int64_t*)a, y = *(const int64_t*)b;
+    return x < y ? -1 : x > y;
+}
+
+/* The keyless aggregate's argument `e`, a call of eval, read ahead (above):
+ * AW_WHOLE, AW_AGG or AW_DYNAMIC.  *cols (owned, sorted, once each; NULL
+ * for none) and *ncols are the columns a name it reads may be; dynamic,
+ * those the walk met before it stopped. */
+static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols) {
+    aw_t w = { .tbl = tbl };
+    *cols = NULL;
+    *ncols = 0;
+    for (w.pass = 1; !w.stop; w.pass++) {
+        if (w.pass > AW_PASSES) { aw_dynamic(&w); break; }
+        w.dirty = false;
+        w.status = AW_WHOLE;
+        w.ncol = 0;
+        w.nseen = 0;
+        if (w.seen) memset(w.seen, 0, (w.mask + 1) * sizeof *w.seen);
+        aw_scope_t* root = aw_scope(&w, e, NULL, NULL);
+        if (root) aw_expr(&w, e, root);
+        if (!w.dirty) break;
+    }
+    int status = w.status;
+    /* dynamic: the columns noted before the walk stopped */
+    if (w.ncol > 0) {
+        qsort(w.cols, (size_t)w.ncol, sizeof *w.cols, aw_id_qcmp);
+        int64_t k = 0;
+        for (int64_t i = 0; i < w.ncol; i++)
+            if (!k || w.cols[k - 1] != w.cols[i]) w.cols[k++] = w.cols[i];
+        *cols = w.cols;
+        *ncols = k;
+        w.cols = NULL;
+    }
+    for (int64_t i = 1; i < w.np; i += 2) ray_release(w.parsed[i]);
+    for (int64_t i = 0; i < w.nm; i++) ray_free_raw(w.mem[i]);
+    if (w.mem) ray_free_raw(w.mem);
+    if (w.parsed) ray_free_raw(w.parsed);
+    if (w.seen) ray_free_raw(w.seen);
+    if (w.sc) ray_free_raw(w.sc);
+    if (w.bh) ray_free_raw(w.bh);
+    if (w.cols) ray_free_raw(w.cols);
+    return status;
+}
+
+/* Does the eval call `e` read no column, by any name its code reaches
+ * (eval_code_reads)?  Not when it is dynamic. */
+static bool eval_code_reads_none(ray_t* e, ray_t* tbl) {
+    int64_t* ids = NULL;
+    int64_t n = 0;
+    int r = eval_code_reads(e, tbl, &ids, &n);
+    if (ids) ray_free_raw(ids);
+    return r != AW_DYNAMIC && n == 0;
+}
+
+static bool eval_fixed_runs_whole(ray_t* e, ray_t* tbl) {
+    if (!eval_call(e, tbl)) return false;
+    ray_t* a = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    bool fixed = false;
+    if (a && a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED) && !tbl_has_col(tbl, a->i64)) {
+        ray_t* v = ray_env_get(a->i64);
+        fixed = v && !RAY_IS_ERR(v) && v->type != RAY_LAMBDA && !(v->type >= RAY_UNARY && v->type <= RAY_VARY);
+    }
+    if (!fixed && a && a->type == RAY_LIST && !(a->attrs & ATTR_QUOTED) && a->len == 2) {
+        ray_t** as = (ray_t**)ray_data(a);
+        ray_t* f = as[0] && as[0]->type == -RAY_SYM && !(as[0]->attrs & ATTR_QUOTED) &&
+                   !ray_env_has_lexical_local(as[0]->i64) && !query_head_col_hides(tbl, as[0]->i64)
+                 ? ray_env_get_head(as[0]->i64) : NULL;
+        fixed = f && f->type == RAY_UNARY && (const void*)(uintptr_t)f->i64 == (const void*)ray_parse_builtin_fn &&
+                as[1] && as[1]->type == -RAY_STR;
+    }
+    if (!fixed) return false;
+    int64_t* ids = NULL; int64_t n = 0;
+    int r = eval_code_reads(e, tbl, &ids, &n);
+    if (ids) ray_free_raw(ids);
+    return r == AW_WHOLE;
+}
+
+/* Is `id` in the sorted ids[0..n)? */
+static bool aw_cols_have(const int64_t* ids, int64_t n, int64_t id) {
+    return ids && n > 0 && bsearch(&id, ids, (size_t)n, sizeof *ids, aw_id_qcmp) != NULL;
+}
+
+/* The per-row pass of that argument binds, beside the columns its text
+ * names, those the code may read (g_per_row_more). */
+static int per_row_more_cols(ray_t* expr, ray_t* tbl, int64_t* out, int max, int n) {
+    const per_row_more_t* m = g_per_row_more;
+    if (!m || m->expr != expr) return n;
+    int64_t nc = ray_table_ncols(tbl);
+    for (int64_t c = 0; c < nc && n < max; c++) {
+        int64_t id = ray_table_col_name(tbl, c);
+        if (!aw_cols_have(m->ids, m->n, id)) continue;
+        int i = 0;
+        while (i < n && out[i] != id) i++;
+        if (i == n) out[n++] = id;
+    }
+    return n;
 }
 
 /* Does the text of `e` name an aggregate (called, or passed as a value), a

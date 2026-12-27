@@ -3700,6 +3700,82 @@ which was `[1 1 1]`
 whole collection, count it before the query, `(set n (count (eval (quote
 (reverse V)))))`, and write `n` or `(+ 0 n)`: `[4 4 4]`.
 
+In a select without `by:`, an aggregate whose argument is the `eval` itself,
+`(count (eval E))`, runs the code once over the kept rows, as the same
+output does inside arithmetic, beside a scalar output and as the direct
+text, when nothing the code can run calls an aggregate: a vector, a list or
+a string it gives is aggregated as it stands, and any other atom stands for
+every kept row. Over `v` `[1 2 3 4]`, `(count (eval (quote (take v 1))))` and
+`(count (eval (parse "(take v 1)")))` are `1`, also with a `where:` that
+keeps some rows; over no row, filtered or an empty table, code that is
+quoted, a parsed string or held by a name still runs once, as under `(+ 0
+...)`: with `X` `(quote (do (set n (+ n 1)) (take v 1)))`, `(count (eval X))`
+is `1` and `n` grows by one. With a global `V`
+`[10 20 30]`, `(count (eval V))` is `3` and `(count (eval "abc"))` is `3`;
+`(count (eval 'zz))` is still `4`, and `0` over no row. A name in the code
+is a binding of the code first (a parameter, a `let`), then a lexical
+binding of whoever runs the query, then a column of the table, then a
+global: inside `(fn [v] ...)` called with `[7 8 9]`, `(sum (eval (parse
+"(take v 2)")))` is `15`, and with a global `v` and no such binding it reads
+the column, `3`. Code that reads no column does not choose the route, and
+quoted code is evaluated as the whole columns, so `(count (eval (quote
+(enlist v))))` is `1`, as under `(+ 0 ...)`, while the written `(count
+(enlist v))` still counts the rows.
+
+The code is read ahead, not run, to tell whether it can call an
+aggregate. A function it calls is followed into its body, with what the
+code gives its parameters: with `K` `(fn [x] (take x 1))` and `A` `(fn [f u]
+(f u))`, `(count (eval (quote (A K v))))`, `((fn [h] (h v)) K)`, `(do (let h
+K) (h v))`, `(do (set g K) (g v))` and `(do (let h (quote (take v 1))) (eval
+h))` are all `1`, quoted or parsed, and their effects run once. A parameter
+or a `let` of the code is what the code binds there, whatever a global of
+its name holds: after `(set x sum)`, `((fn [x] (take x 1)) v)` and `(do (let
+x v) (take x 1))` count `1`. A `let` or a `set` gives a name every value it
+may bind beside the one the name held (the order they run in is not
+followed), so a name that held an aggregate and is called after a `let`
+reads the code per row.
+
+Code that can call an aggregate is read per row, as above, and the columns
+the code it reaches reads are bound for each row, quoted or parsed: one it
+calls or names, `(sum (eval (quote (sum v))))` is `10`, one in a function it
+calls, `(sum (eval (quote (G v))))` with `G` `(fn [x] (sum x))` is `10`, one
+a closure captured or a helper is given, one a call stored as data names at
+its head, `(sum (eval Q))` with `Q` `(list 'G 'v)`, one written as a
+function into code the query built, `(sum (eval Q4))` with `Q4` `(list 'at
+(list 'map sum (quote (list v))) 0)`, and code a `set` in a function it
+calls gives a name: with `changeQ` `(fn [] (set g (quote (sum v))))`, `(sum
+(eval (quote (do (changeQ) (eval g)))))` is `10`, and with `changeW` `(fn []
+(set g (quote (sum w))))` it reads `w`, `7`. So is code the read cannot
+follow, with the columns the query text names and those the read met
+before it stopped bound for each row, not every column of a wide table:
+code computed as the query runs, `(sum (eval (list 'sum 'v)))`, a value a call computes then called or
+given to `map`, `apply` or another higher-order builtin, `env`, `resolve`, a
+nested query, the restricted builtins but `set`, and code whose functions
+set one another's names in a chain the read needs more than 32 passes over
+the code to settle. With `FS` `(list sum)`,
+`(sum (eval (quote (at (at (apply map FS (list (list v))) 0) 0))))`, `(sum
+(eval (quote ((fn [h] (h v)) (at FS 0)))))` and, with `change` `(fn [] (set g
+(at FS 0)))`, `(sum (eval (parse "(do (change) (g v))")))` are `10`; a
+column only such code names, `(sum (eval (quote (eval (list 'sum (as 'sym
+"w")))))`, is not bound for the rows and raises `name` as before (beside a
+scalar output it reads `w`, `7`). A quoted
+form in the code, `(do (quote sum) (take v 1))`, is data, and data a name
+holds is not read as code. Over a compressed table the code run once decodes
+only the columns its names may read, a helper's body included: `(count
+(eval (quote (K2 c1))))` with `K2` `(fn [x] (take x 2))` decodes `c1` alone
+of a hundred columns.
+
+Until 2026-12 the bare form ran the code once per kept row: such a count
+was the number of kept rows, `4` for each of the counts above over four rows
+(`3` with a `where:` that keeps three, `0` over no row), and any effect in
+the code ran once per row (not at all over no row); code read per row saw
+only the columns the query text names, so parsed code, or code a function
+it calls sets, raised `name` for any other (`(sum (eval (parse "(sum
+v)")))` among them), and `(sum (eval (parse "(take v 2)")))` raised `type`
+beside a lexical `v`
+([#3274](https://github.com/RayforceDB/rayforce/issues/3274)). To count the
+kept rows, count a column, `(count v)`.
+
 A dictionary lookup can now run fewer times even when its count is unchanged.
 For example, set `E` to `(quote (do (set n (+ n 1)) (get D 'a)))`, where
 `D` holds `[1 2 3 4]` at `a`. With the three groups above and unchanged `D`,
