@@ -3531,12 +3531,21 @@ argument with `rand` or `guid` decodes only the columns it names; so does
 argument, `(count (resolve 'D))`, whatever `D` holds and however many
 entries it has, since the aggregate takes its value as data. Anywhere else
 `(resolve 'D)` is judged as the bare name `D` is (a name holding a function
-or a list binds every column). A name
-made at run time, `(eval (parse "c1"))`, may read any column, so every
-column is bound for such an argument, alone too: the first such query over a
+or a list binds every column). `eval`
+of a `parse` of a literal string, `(eval (parse "c1"))` or `(sum (eval
+(parse "(take c1 2)")))`, runs code the query's text fixes: it binds the
+columns that code may read, as the read ahead of the code finds them (a
+helper it calls included), so over a compressed table it decodes only
+those, as the direct `(sum (take c1 2))` does, alone and beside `n: 7`; a
+lambda parameter of a column's name still wins over the column. Code the
+text does not fix may read any column, so every column is bound for such an
+argument, alone too: text made at run time, `(eval (parse (concat "(take
+c" "1 2)")))`, code a name holds, `(eval P)` with `P` a global, and parsed
+code that itself calls `eval` or `resolve`. The first such query over a
 compressed table decodes the whole table, and the time to bind grows with
 the number of columns. Over a wide table, evaluate the value before the
-query. Alone, an argument that reads only the columns it names binds only
+query. Until 2026-12 a parse of a literal string bound every column too
+([#3281](https://github.com/RayforceDB/rayforce/issues/3281)). Alone, an argument that reads only the columns it names binds only
 those, plain or compressed: `(count (eval 'b))` binds none, however wide
 the table. A vector keeps the rule for vectors below, and a quoted symbol, however
 written (`(count 'x)`,

@@ -1,0 +1,107 @@
+;; @requires: posix  (cleanup of the fixture through .sys.exec)
+;; #3281: eval of a parse of a literal string, (sum (eval (parse "(take c1
+;; 2)"))), runs code the text fixes, so over a compressed table it decodes
+;; the columns that code reads, as the direct (sum (take c1 2)) does: it
+;; decoded every column, 10x the bytes at width 10 and 100x at width 100.
+;; Code the text does not fix (a string made at run time, a global holding
+;; code, an eval or resolve inside the parsed code) still binds every column.
+;; Fixtures use the rf_test_parsed3281_ prefix.
+(.sys.exec "rm -rf rf_test_parsed3281_t rf_test_parsed3281_sym") -- 0
+(set n 65536)
+;; a compressed table of `w` I64 columns c0 .. c(w-1), c{i} = 100i + row
+(set mk (fn [w] (do (set nm (map (fn [i] (as 'sym (format "c%" i))) (til w))) (set X (table nm (map (fn [i] (+ (* 100 i) (til n))) (til w)))) (count (.db.splayed.set "rf_test_parsed3281_t/" X "rf_test_parsed3281_sym" {compress: true})))))
+(set ld (fn [] (.db.splayed.get "rf_test_parsed3281_t/" "rf_test_parsed3281_sym")))
+(set cb (fn [] (at (.sys.mem) 'decode-cache-bytes)))
+;; q over a freshly loaded table, twice: the bytes the first run and the
+;; repeat leave decoded, and how many columns are decoded after both
+(set dec (fn [q] (do (set t (ld)) (set b0 (cb)) (q t) (set b1 (cb)) (q t) (set b2 (cb)) (list (- b1 b0) (- b2 b1) (sum (map (fn [c] (at (.idx.info t c) 'materialized)) nm))))))
+(set direct (fn [T] (select {r: (sum (take c1 2)) from: T})))
+(set parsed (fn [T] (select {r: (sum (eval (parse "(take c1 2)"))) from: T})))
+(set parsedn (fn [T] (select {r: (sum (eval (parse "(take c1 2)"))) n: 7 from: T})))
+(set built (fn [T] (select {r: (sum (eval (parse (concat "(take c" "1 2)")))) from: T})))
+(set P (parse "(take c1 2)"))
+(set global (fn [T] (select {r: (sum (eval P)) from: T})))
+(set nested (fn [T] (select {r: (sum (eval (parse "(eval (parse \"(take c1 2)\"))"))) from: T})))
+(set resolved (fn [T] (select {r: (sum (eval (parse "(take (resolve 'c1) 2)"))) from: T})))
+
+;; width 10
+(mk 10) -- 65536
+;; loading decodes nothing (the tables measured before are let go first)
+(set T 0)
+(set t 0)
+(set b0 (cb))
+(set T (ld))
+(- (cb) b0) -- 0
+(at (.idx.info T 'c0) 'materialized) -- false
+;; the direct text decodes c1 only, the first run; the repeat nothing
+(set d (dec direct))
+(at d 1) -- 0
+(at d 2) -- 1
+(>= (at d 0) (* 8 n)) -- true
+;; the parsed literal the same, alone and beside n: 7; c0 stays encoded
+(dec parsed) -- d
+(dec parsedn) -- d
+(set T (ld))
+(parsed T)
+(at (.idx.info T 'c0) 'materialized) -- false
+(at (.idx.info T 'c1) 'materialized) -- true
+;; code the text does not fix binds every column
+(at (dec built) 2) -- 10
+(at (dec global) 2) -- 10
+(at (dec nested) 2) -- 10
+(at (dec resolved) 2) -- 10
+
+;; width 100: the same bytes as at width 10
+(mk 100) -- 65536
+(set T 0)
+(set t 0)
+(set b0 (cb))
+(set T (ld))
+(- (cb) b0) -- 0
+(dec direct) -- d
+(dec parsed) -- d
+(dec parsedn) -- d
+(set T (ld))
+(parsed T)
+(at (.idx.info T 'c0) 'materialized) -- false
+(at (dec built) 2) -- 100
+(at (dec global) 2) -- 100
+
+;; the answers are those of the uncompressed table
+(set T (ld))
+(identical (parsed T) (direct X)) -- true
+(at (parsed T) 'r) -- [201]
+(identical (parsedn T) (select {r: (sum (take c1 2)) n: 7 from: X})) -- true
+(identical (built T) (direct X)) -- true
+(identical (global T) (direct X)) -- true
+(identical (nested T) (direct X)) -- true
+(identical (resolved T) (direct X)) -- true
+(at (select {r: (avg (eval (parse "(take c1 2)"))) from: T}) 'r) -- [100.5]
+(at (select {r: (sum (eval (parse "(+ (take c1 2) (take c9 2))"))) from: T}) 'r) -- [2002]
+;; a helper the code calls is followed: the column it reads is bound
+(set h (fn [] (take c2 2)))
+(at (select {r: (sum (eval (parse "(h)"))) from: (ld)}) 'r) -- [401]
+(set g (fn [x] (take x 2)))
+(at (select {r: (sum (eval (parse "(g c4)"))) n: 7 from: (ld)}) 'r) -- [801]
+;; a lambda parameter c1 wins over the column, alone and beside n: 7
+((fn [c1] (at (select {r: (sum (eval (parse "(take c1 2)"))) from: (ld)}) 'r)) [100 200]) -- [300]
+((fn [c1] (at (select {r: (sum (eval (parse "(take c1 2)"))) n: 7 from: (ld)}) 'r)) [100 200]) -- [300]
+;; a parse rebound by a lambda parameter is called, not parsed
+((fn [parse] (at (select {r: (sum (eval (parse "(take c1 2)"))) from: (ld)}) 'r)) (fn [x] (quote (take c2 2)))) -- [401]
+;; errors: an unknown name, a parse error
+(select {r: (sum (eval (parse "(take zz 2)"))) from: (ld)}) !- name
+(select {r: (sum (eval (parse "(take c1 2"))) from: (ld)}) !- parse
+;; an effect in the parsed code runs once
+(set E 0)
+(at (select {r: (sum (eval (parse "(do (set E (+ E 1)) (take c1 2))"))) from: (ld)}) 'r) -- [201]
+E -- 1
+(set E 0)
+(at (select {r: (sum (eval (parse "(do (set E (+ E 1)) (take c1 2))"))) n: 7 from: (ld)}) 'r) -- [201]
+E -- 1
+;; a where: that keeps no row
+(at (select {r: (sum (eval (parse "(take c1 2)"))) from: (ld) where: (< c0 0)}) 'r) -- [0]
+(at (select {r: (sum (eval (parse "(take c1 2)"))) n: 7 from: (ld) where: (< c0 0)}) 'r) -- [0]
+(at (select {r: (sum (eval (parse "(take c1 2)"))) from: (ld) where: (> c0 65000)}) 'r) -- [130203]
+(set T 0)
+(set X 0)
+(.sys.exec "rm -rf rf_test_parsed3281_t rf_test_parsed3281_sym") -- 0

@@ -10397,7 +10397,6 @@ static ray_t* group_key_eval(ray_t* v, ray_t* tbl);
 static ray_t* query_eval_bound(ray_t* e, ray_t* tbl);
 static ray_t* bind_referenced_query(ray_t* tbl, ray_t* const* exprs, int64_t n, ray_t** err);
 static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n);
-static bool eval_call_invariant(ray_t* e, ray_t* tbl);
 
 /* The column of an aggregate's argument expression over `tbl`: the
  * full-column evaluation the eval-level grouping slices per group
@@ -23841,8 +23840,9 @@ static _Thread_local int64_t g_whole_agg_rows = -1;
  * to the route (eval_scalar_agg_outputs' lone aggregate of an argument that
  * runs code, #3164): a plain column is then judged as an encoded one is,
  * bound only when named, so a lone (count (eval 'b)) binds no column of a
- * wide table.  A name read at run time, (eval (parse "v")), or a helper
- * still binds every column (expr_reads_named_columns_only). */
+ * wide table.  A name read at run time, (eval (parse (concat "v" ""))), or
+ * a helper still binds every column (expr_reads_named_columns_only); a
+ * parse of a literal string binds what its code reads (#3281). */
 static _Thread_local bool g_bind_plain_narrow;
 static ray_t* scalar_agg_rows(ray_t* a, int64_t nrows);
 static int update_spread_kind(ray_t* e, const int64_t* ids);
@@ -39441,8 +39441,16 @@ static inline bool update_spread_head(const ray_t* h) {
  * a function computed at run time, ((at (value (env 0)) k) 1), never runs a
  * body that reads a column the keep set dropped (#1773). */
 /* RN_EVAL: a call of eval whose code reads no group's rows reads no column
- * (eval_call_invariant, #3184). */
+ * (eval_call_head and eval_code_invariant, #3184). */
 enum { RN_LITS = 1, RN_CALLS = 2, RN_EVAL = 4 };
+/* The columns the code of each (eval (parse "text")) the RN_EVAL judgement
+ * of bind_referenced_columns took may read (bind_eval_reads_note, #3281);
+ * NULL outside that judgement, where such a call declines. */
+typedef struct { int64_t* ids; int64_t n, cap; } bind_eval_reads_t;
+static _Thread_local bind_eval_reads_t* g_bind_eval_reads;
+static bool bind_eval_reads_note(ray_t* e, ray_t* tbl);
+static bool eval_literal_parse(ray_t* x, ray_t* tbl);
+static bool eval_code_invariant(ray_t* e, ray_t* tbl);
 static bool expr_reads_named_columns_only_at(ray_t* e, ray_t* tbl, int mode);
 static bool keyless_exact_head(const ray_t* h);
 
@@ -39601,7 +39609,13 @@ static bool expr_reads_named_columns_only_form(ray_t* e, ray_t* tbl, int mode) {
          * the read ahead (eval_code_reads) follows it: a function it calls
          * may set a name the code then evals to code that does,
          * (do (changeQ) (eval g)) (#3274) */
-        if ((mode & RN_EVAL) && RAY_UNLIKELY(eval_call_invariant(e, tbl)) && eval_code_reads_none(e, tbl)) return true;
+        /* eval of a parse of a literal string: the code is fixed, so it
+         * reads the columns the read ahead notes in it, bound beside the
+         * ones the text names (bind_eval_reads_note, #3281) */
+        if ((mode & RN_EVAL) && RAY_UNLIKELY(eval_call_head(e, tbl))) {
+            if (eval_code_invariant(e, tbl) && eval_code_reads_none(e, tbl)) return true;
+            if (g_bind_eval_reads && eval_literal_parse(el[1], tbl) && bind_eval_reads_note(e, tbl)) return true;
+        }
         if (ray_len(e) == 2 && el[0] && el[0]->type == RAY_VARY &&
             ((ray_vary_fn)(uintptr_t)el[0]->i64 == edge_arm ||
              (ray_vary_fn)(uintptr_t)el[0]->i64 == edge_try_body))
@@ -39717,12 +39731,16 @@ static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n
     int n_refs = -1;                          /* collected on the first encoded slot */
     bool narrow = true;
     bool lits = false;                        /* judged with the symbol literals as data */
+    bind_eval_reads_t parsed = { 0 };         /* columns parsed code reads (#3281) */
     for (int64_t c = 0; c < nc; c++) {
         int64_t cn = ray_table_col_name(tbl, c);
         if (narrow && (plain_narrow || ray_table_get_col_enc_idx(tbl, c))) {
             if (n_refs < 0) {
+                bind_eval_reads_t* up = g_bind_eval_reads;
+                g_bind_eval_reads = &parsed;
                 for (int64_t e = 0; e < n && narrow; e++)
                     narrow = expr_reads_named_columns_only_at(exprs[e], tbl, RN_EVAL);
+                g_bind_eval_reads = up;
                 /* A symbol literal, 'ZZ beside a SYM column or the 'GUID
                  * of a cast, is judged as projection pushdown judges it
                  * (#1746): it reads at most the column it names, which is
@@ -39751,6 +39769,12 @@ static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n
                         n_refs = collect_col_refs_set(exprs[e], tbl, refs, cap, n_refs);
                     for (int64_t e = 0; lits && e < n && n_refs < cap; e++)
                         n_refs = collect_sym_lit_cols(exprs[e], tbl, refs, cap, n_refs);
+                    /* and those parsed code reads (#3281) */
+                    for (int64_t k = 0; !lits && k < parsed.n && n_refs < cap; k++) {
+                        int i = 0;
+                        while (i < n_refs && refs[i] != parsed.ids[k]) i++;
+                        if (i == n_refs) refs[n_refs++] = parsed.ids[k];
+                    }
                     if (n_refs < cap || cap >= nc) break;
                     int64_t next = 2LL * cap - 1;
                     if (next > nc) next = nc;
@@ -39781,6 +39805,7 @@ static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n
     }
     ray_env_query_bind_end(&index);
     scratch_free(refs_hdr);
+    if (parsed.ids) ray_free_raw(parsed.ids);
     return err;
 }
 
@@ -69674,11 +69699,6 @@ static bool count_eval_needs_group(ray_t* arg, ray_t* tbl) {
            eval_arg_group_classify(((ray_t**)ray_data(arg))[1], tbl, true);   /* not-a-table */
 }
 
-/* A call of eval whose code reads no group's rows: no group code. */
-static bool eval_call_invariant(ray_t* e, ray_t* tbl) {
-    return RAY_UNLIKELY(eval_call_head(e, tbl)) && eval_code_invariant(e, tbl);
-}
-
 /* ── The code a keyless aggregate's eval runs, read ahead (#3274) ────────
  *
  * (count (eval E)) in a select without by: runs E once over the kept rows,
@@ -69741,6 +69761,7 @@ typedef struct {
     int64_t* cols; int64_t ncol, colcap;   /* the columns a name read may be */
     ray_t** parsed; int64_t np, pcap;      /* (parse "...") forms and their code, in pairs */
     void** mem; int64_t nm, mcap;
+    int64_t evals;         /* the calls of eval read this pass, the walked one's included */
 } aw_t;
 
 static void aw_dynamic(aw_t* w) { w->status = AW_DYNAMIC; w->stop = true; }
@@ -70058,6 +70079,7 @@ static void aw_builtin(aw_t* w, ray_t* f, aw_val_t** args, int64_t n, aw_scope_t
     const void* fp = (const void*)(uintptr_t)f->i64;
     if (f->attrs & RAY_FN_AGGR) { w->status |= AW_AGG; return; }
     if (fp == (const void*)ray_eval_builtin_fn) {
+        w->evals++;
         if (n != 1) aw_dynamic(w);
         else aw_eval(w, args[0], s);
         return;
@@ -70208,7 +70230,7 @@ static int aw_id_qcmp(const void* a, const void* b) {
  * AW_WHOLE, AW_AGG or AW_DYNAMIC.  *cols (owned, sorted, once each; NULL
  * for none) and *ncols are the columns a name it reads may be; dynamic,
  * those the walk met before it stopped. */
-static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols) {
+static int eval_code_reads_v(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols, int64_t* evals) {
     aw_t w = { .tbl = tbl };
     *cols = NULL;
     *ncols = 0;
@@ -70218,6 +70240,7 @@ static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols)
         w.status = AW_WHOLE;
         w.ncol = 0;
         w.nseen = 0;
+        w.evals = 0;
         if (w.seen) memset(w.seen, 0, (w.mask + 1) * sizeof *w.seen);
         aw_scope_t* root = aw_scope(&w, e, NULL, NULL);
         if (root) aw_expr(&w, e, root);
@@ -70242,7 +70265,35 @@ static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols)
     if (w.sc) ray_free_raw(w.sc);
     if (w.bh) ray_free_raw(w.bh);
     if (w.cols) ray_free_raw(w.cols);
+    if (evals) *evals = w.evals;
     return status;
+}
+static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols) {
+    return eval_code_reads_v(e, tbl, cols, ncols, NULL);
+}
+
+/* bind_referenced_columns' judgement of (eval (parse "text")) (#3281): the
+ * code the literal parses to is fixed, so when the read ahead follows all
+ * of it (eval_code_reads) and it evals nothing more, it reads only the
+ * columns the walk noted; they are added to g_bind_eval_reads and the call
+ * is taken as reading what it names.  Else false: every column is bound. */
+static bool bind_eval_reads_note(ray_t* e, ray_t* tbl) {
+    bind_eval_reads_t* b = g_bind_eval_reads;
+    int64_t* ids = NULL;
+    int64_t n = 0, evals = 0;
+    bool ok = eval_code_reads_v(e, tbl, &ids, &n, &evals) != AW_DYNAMIC && evals == 1;
+    if (ok && b->n + n > b->cap) {
+        int64_t c = b->cap ? b->cap : 8;
+        while (c < b->n + n) c *= 2;
+        int64_t* r = ray_realloc_raw(b->ids, (size_t)c * sizeof *r);
+        if (r) { b->ids = r; b->cap = c; } else ok = false;
+    }
+    if (ok && n > 0) {
+        memcpy(b->ids + b->n, ids, (size_t)n * sizeof *ids);
+        b->n += n;
+    }
+    if (ids) ray_free_raw(ids);
+    return ok;
 }
 
 /* Does the eval call `e` read no column, by any name its code reaches
