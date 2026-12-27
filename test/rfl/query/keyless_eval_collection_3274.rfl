@@ -248,6 +248,30 @@ n -- 15
 n -- 16
 (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) from: t where: (> v 2)}) 'r) -- [1]
 n -- 17
+;; Fixed code runs once on empty inputs in the sibling spread path too.
+(at (select {k: 7 r: (count (eval X)) from: t0}) 'r) -- [1]
+n -- 18
+(at (select {r: (count (eval X)) k: 7 from: t0}) 'r) -- [1]
+n -- 19
+(at (select {k: 7 r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) from: t0}) 'r) -- [1]
+n -- 20
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) k: 7 from: t0}) 'r) -- [1]
+n -- 21
+(E (try (select {k: 7 r: (count (eval (parse "(take qq3274 1)"))) from: t0}) (fn [e] e))) -- 'name
+(E (try (select {k: 7 r: (count (eval (parse "(take v \"x\")"))) from: t0}) (fn [e] e))) -- 'type
+(at (select {k: 7 r: (count (eval X)) from: t where: (> v 9)}) 'r) -- [1]
+n -- 22
+(at (select {r: (count (eval X)) k: 7 from: t where: (> v 9)}) 'r) -- [1]
+n -- 23
+(at (select {k: 7 r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) from: t where: (> v 9)}) 'r) -- [1]
+n -- 24
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) k: 7 from: t where: (> v 9)}) 'r) -- [1]
+n -- 25
+(E (try (select {k: 7 r: (count (eval (parse "(take qq3274 1)"))) from: t where: (> v 9)}) (fn [e] e))) -- 'name
+(E (try (select {k: 7 r: (count (eval (parse "(take v \"x\")"))) from: t where: (> v 9)}) (fn [e] e))) -- 'type
+;; A same-named local must not replace the empty retained column.
+((fn [v] (at (select {k: 7 r: (count (eval (parse "(take v (count v))"))) from: t0}) 'r)) [8 9]) -- [0]
+((fn [v] (at (select {r: (count (eval (parse "(take v (count v))"))) k: 7 from: t where: (> w 9)}) 'r)) [8 9]) -- [0]
 
 ;; an earlier output of the same name is not what eval reads: the column
 ;; is, as for the direct text; the one value fills the three rows

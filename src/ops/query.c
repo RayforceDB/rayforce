@@ -24140,6 +24140,7 @@ static int whole_agg_reduce_slot(int hop) {
         default: return 0;
     }
 }
+static bool eval_fixed_runs_whole(ray_t* e, ray_t* tbl);
 static ray_t* whole_agg_spread_walk_form(ray_t* e, ray_t** sp, int depth);
 /* (sp[at] c), sp[at] made on first use; takes `c`. */
 static ray_t* whole_agg_wrap(ray_t** sp, int at, ray_t* c) {
@@ -24211,6 +24212,7 @@ static ray_t* whole_agg_spread_walk_form(ray_t* e, ray_t** sp, int depth) {
     bool one = hop == OP_AVG || hop == OP_MEDIAN;   /* one row: whole_agg_one_fn */
     bool empty = g_whole_agg_rows == 0;
     bool runs = is_agg && whole_agg_arg_runs(es[1]);
+    if (runs && empty && eval_fixed_runs_whole(es[1], sp[4])) runs = false;
     /* spread only an argument that reads no row of the table by name
      * outside an aggregate in it: one through a helper, (fold + (G v)), is
      * reduced from the column, one value, as on the route it had */
@@ -24278,7 +24280,6 @@ static bool eval_call(ray_t* e, ray_t* tbl);
 enum { AW_WHOLE = 0, AW_AGG = 1, AW_DYNAMIC = 2 };
 static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols);
 static bool eval_code_reads_none(ray_t* e, ray_t* tbl);
-static bool eval_fixed_runs_whole(ray_t* e, ray_t* tbl);
 static bool aw_cols_have(const int64_t* ids, int64_t n, int64_t id);
 /* The columns the per-row pass of the keyless aggregate's argument `expr`
  * binds beside those its text names (eval_code_reads): ids[0..n). */
