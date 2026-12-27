@@ -1960,6 +1960,38 @@ static test_result_t test_compile_shared_locals_3174(void) {
 #endif
 }
 
+/* #3327: count substitution work alone, including visits to atoms.
+ * The arithmetic still runs once per occurrence. */
+static test_result_t test_compile_shared_list_fv_3327(void) {
+#ifdef DEBUG
+    extern _Thread_local uint64_t ray_fv_subst_visits_for_test;
+    EVAL_OK("(set fvT (table [v] (list [1 2 3])))");
+    for (int shared = 0; shared <= 1; shared++) {
+        for (int depth = 4; depth <= 10; depth += 3) {
+            char build[128];
+            snprintf(build, sizeof build, "(set fvD (fold (fn [e i] (list '+ e %s)) (parse \"(+ 0 0)\") (til %d)))",
+                     shared ? "e" : "0", depth);
+            EVAL_OK(build);
+            for (int quoted = 0; quoted <= 1; quoted++) {
+                EVAL_OK(quoted ? "(set fvR (list 'count (list 'take (as 'SYMBOL \"v\") (list 'eval (list 'quote fvD)))))"
+                               : "(set fvR fvD)");
+                EVAL_OK("(set fvQ (dict ['r 'k 'from] (list fvR 7 fvT)))");
+                ray_fv_subst_visits_for_test = 0;
+                EVAL_OK("(at (eval (list 'select fvQ)) 'r)");
+                uint64_t visits = ray_fv_subst_visits_for_test;
+                uint64_t plain = 3 + 2 * depth + 5 * quoted;
+                TEST_ASSERT_FMT(shared ? visits >= plain && visits < 200 : visits == plain,
+                                "shared %d quoted %d depth %d got %llu substitution visits",
+                                shared, quoted, depth, (unsigned long long)visits);
+            }
+        }
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
 /* #3174: the early error isolates planning. Check the shared body for
  * bindings directly too: planning can skip the helper altogether. */
 static test_result_t test_compile_shared_text_lets_3174(void) {
@@ -3431,6 +3463,7 @@ const test_entry_t compile_entries[] = {
     { "compile/nested_helper_where_walk_linear", test_compile_nested_helper_where_walk_linear, compile_setup, compile_teardown },
     { "compile/shared_guard_3174", test_compile_shared_guard_3174, compile_setup, compile_teardown },
     { "compile/shared_locals_3174", test_compile_shared_locals_3174, compile_setup, compile_teardown },
+    { "compile/shared_list_fv_3327", test_compile_shared_list_fv_3327, compile_setup, compile_teardown },
     { "compile/shared_text_lets_3174", test_compile_shared_text_lets_3174, compile_setup, compile_teardown },
     { "compile/shared_output_reads_3174", test_compile_shared_output_reads_3174, compile_setup, compile_teardown },
     { "compile/shared_hidden_3174", test_compile_shared_hidden_3174, compile_setup, compile_teardown },

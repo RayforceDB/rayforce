@@ -37,6 +37,12 @@ Select specific columns with computed expressions:
 ; MSFT   378000
 ```
 
+When building a query with `list`, you can use the same expression twice,
+as in `(list '+ e e)`. In a select without `by:`, the planner can reuse
+the result of checking that expression for free vectors when it needs
+no substitution. Both occurrences still run, including any effects
+inside `e` ([#3327](https://github.com/RayforceDB/rayforce/issues/3327)).
+
 Each output names one column of the result, so two outputs of one name, or a
 `by:` key named twice, are a `domain` error:
 `(select {x: price x: volume from: t})` raises one that names `x`. The
