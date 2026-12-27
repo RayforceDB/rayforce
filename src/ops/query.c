@@ -37856,6 +37856,80 @@ static bool select_opaque_sum(ray_t* e, ray_t* tbl) {
            agg_kernel_of_fn(agg_head_fn(es[0]->i64)) == OP_SUM;
 }
 
+/* Whether a helper body `e` reduces: it calls an aggregate itself, or
+ * calls a helper whose body does, however deep (H2=(fn [] (G)), #3320).
+ * `budget` bounds the forms read and the bodies entered (a recursive
+ * helper); once spent the answer is no, the rule before. */
+static bool select_helper_body_reduces(ray_t* e, ray_t* tbl, int* budget) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return false;
+    if (--*budget < 0) return false;
+    if (is_agg_expr(e)) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) && !query_head_bound(es[0]->i64) &&
+        !query_head_col_hides(tbl, es[0]->i64)) {
+        ray_t* lam = ray_env_get_head(es[0]->i64);
+        if (lam && lam->type == RAY_LAMBDA && !LAMBDA_CLOSURE(lam) &&
+            select_helper_body_reduces(LAMBDA_BODY(lam), tbl, budget)) return true;
+    }
+    for (int64_t i = 0; i < e->len; i++)
+        if (select_helper_body_reduces(es[i], tbl, budget)) return true;
+    return false;
+}
+
+/* Keyless (agg (h ...)) whose helper h the planner writes in place and
+ * whose body reduces, itself or through the helpers it calls (#3320): the
+ * outer aggregate reduces the helper's one value once over the kept rows,
+ * alone as beside another output or under arithmetic, though the
+ * expansion reads (sum (sum c1)).  The expansion (owned), else NULL: a
+ * direct nesting, a helper left as a call (select_opaque_sum), a body that
+ * reduces nothing ((inc (sum c1)), the aggregate an argument's) keep their
+ * own rule.  Told from the written output (`written`, the outputs before
+ * free vectors were replaced, or NULL), whose helper the planned `e` has
+ * already inlined; the expansion is the planned one, so a vector as long
+ * as the table still reads the kept rows of its private column. */
+static ray_t* select_helper_reduced(ray_t* e, ray_t* tbl, ray_t* written, int64_t kid) {
+    ray_t* w = written ? ray_dict_probe_sym_borrowed(written, kid) : NULL;
+    ray_t* planned = e;
+    if (w) e = w;
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return NULL;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* a = es[1];
+    if (es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || query_head_bound(es[0]->i64) ||
+        query_head_col_hides(tbl, es[0]->i64)) return NULL;
+    ray_t* fn = agg_head_fn(es[0]->i64);
+    if (!fn || fn->type != RAY_UNARY || !agg_kernel_of_fn(fn)) return NULL;
+    if (!a || a->type != RAY_LIST || a->len < 1 || (a->attrs & ATTR_QUOTED)) return NULL;
+    ray_t* h = ((ray_t**)ray_data(a))[0];
+    int budget = 4096;
+    if (h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED)) {           /* ((fn [x] (sum x)) c1) */
+        if (!key_literal_is_fn(h) || h->len < 3) return NULL;
+        bool reduces = false;
+        for (int64_t i = 2; i < h->len && !reduces; i++)
+            reduces = select_helper_body_reduces(((ray_t**)ray_data(h))[i], tbl, &budget);
+        if (!reduces) return NULL;
+    } else {
+        if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
+            query_head_col_hides(tbl, h->i64)) return NULL;
+        ray_t* lam = ray_env_get_head(h->i64);
+        if (!lam || lam->type != RAY_LAMBDA || LAMBDA_CLOSURE(lam) ||
+            !select_helper_body_reduces(LAMBDA_BODY(lam), tbl, &budget))
+            return NULL;
+    }
+    /* The written output says whose value it is; the planned one, its
+     * free vectors read as the kept rows of private columns, is what is
+     * evaluated (fv_expr inlined its helpers first). */
+    bool expanded = planned != e;
+    if (expanded) {
+        if (!planned || planned->type != RAY_LIST || planned->len != 2 || (planned->attrs & ATTR_QUOTED))
+            return NULL;
+        a = ((ray_t**)ray_data(planned))[1];   /* not-a-table */
+    }
+    ray_t* x = query_inline_helpers(a, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return NULL; }
+    if ((x == a && !expanded) || query_expr_has_helper(x)) { ray_release(x); return NULL; }
+    return x;
+}
+
 /* Follow only arithmetic from a keyless output to (sum (E)). An if
  * passes its result context to its arms, never its tests. Keep blocked
  * subtrees in the shared-form memo for the ordinary eval scan (#3323). */
@@ -37882,7 +37956,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
                                       int64_t from_id, int64_t where_id,
                                       int64_t by_id, int64_t take_id,
                                       int64_t asc_id, int64_t desc_id,
-                                      int64_t nearest_id, bool if_cell) {
+                                      int64_t nearest_id, bool if_cell, ray_t* written) {
     ray_t* result = ray_table_new(0);
     if (!result || RAY_IS_ERR(result))
         return result ? result : ray_error("oom", NULL);
@@ -37907,6 +37981,28 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
              * ...) is the builtin's call over the kept rows, the answer
              * the planned route gives (#1620). */
             agg_value = scalar_binary_agg_eval(val_expr, tbl, nrows);
+            if (agg_value && !RAY_IS_ERR(agg_value) && ray_is_lazy(agg_value))
+                agg_value = ray_lazy_materialize(agg_value);
+            if (!agg_value || RAY_IS_ERR(agg_value)) {
+                ray_release(result);
+                return agg_value ? agg_value : ray_error("domain", "select: scalar aggregate evaluation failed");
+            }
+            goto emit;
+        }
+
+        /* a helper written in place whose body reduces (#3320): its one
+         * value over the kept rows, reduced once, not spread over them;
+         * text and a collection as they stand, as the direct call reads */
+        ray_t* helper_x = select_helper_reduced(val_expr, tbl, written, kid);
+        if (helper_x) {
+            ray_t* hf = agg_head_fn(agg_elems[0]->i64);
+            ray_t* v = eval_expr_whole_column_impl(helper_x, tbl);
+            ray_release(helper_x);
+            if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+            if (v && !RAY_IS_ERR(v) && ray_is_atom(v) && v->type != -RAY_STR) v = scalar_agg_rows(v, 1);
+            if (!v || RAY_IS_ERR(v)) { ray_release(result); return v ? v : ray_error("oom", NULL); }
+            agg_value = ray_sig_note(ray_fn_name(hf), ((ray_unary_fn)(uintptr_t)hf->i64)(v));
+            ray_release(v);
             if (agg_value && !RAY_IS_ERR(agg_value) && ray_is_lazy(agg_value))
                 agg_value = ray_lazy_materialize(agg_value);
             if (!agg_value || RAY_IS_ERR(agg_value)) {
@@ -77309,6 +77405,9 @@ typedef struct {
      * I64 in the answer (select_widen_keys) */
     int64_t narrowed[8];
     int     n_narrowed;
+    ray_t*  helper_one;   /* a keyless select's helper outputs, each its
+                           * one value reduced once, put back in their
+                           * slots of the group's row (#3320) */
 } select_owned_t;
 
 /* own->rw, room for cap wrappers: NULL when it cannot be allocated. */
@@ -77322,6 +77421,57 @@ static ray_t** select_owned_rw(select_owned_t* own, int64_t cap) {
 
 static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
                               select_owned_t* own);
+
+/* A keyless select's helper outputs (select_helper_reduced) alone, each its
+ * one value reduced once as the evaluator reduces it, over the kept rows of
+ * just the columns their expansions read: the other outputs stay in the
+ * group, which reads its own (#3320).  A table of one row, a column per
+ * helper output named by its key; NULL when the columns an expansion reads
+ * cannot be told (the caller then hands every output to the evaluator). */
+static ray_t* select_helper_one_values(ray_graph_t* g, ray_t** dict_elems, int64_t dict_n,
+                                       ray_t* tbl, const int64_t* clause, int n_clause,
+                                       ray_t* written) {
+    int64_t knc = ray_table_ncols(tbl);
+    ray_t* hdr = NULL;
+    ray_t** pairs = (ray_t**)scratch_alloc(&hdr, (size_t)dict_n * sizeof(ray_t*) +
+                                                 (size_t)(knc > 0 ? knc : 1) * sizeof(int64_t));
+    if (!pairs) return ray_error("oom", NULL);
+    int64_t* keep = (int64_t*)(pairs + dict_n);
+    int64_t np = 0;
+    int keep_n = 0;
+    for (int64_t i = 0; i + 1 < dict_n; i += 2) {
+        int64_t kid = dict_elems[i]->i64;
+        bool cl = false;
+        for (int c = 0; c < n_clause && !cl; c++) cl = kid == clause[c];
+        if (cl) continue;
+        ray_t* x = select_helper_reduced(dict_elems[i + 1], tbl, written, kid);
+        if (!x) continue;
+        bool ok = eval_group_keep_ok(x, tbl);
+        if (ok) keep_n = collect_col_refs_set(x, tbl, keep, (int)knc, keep_n);
+        ray_release(x);
+        if (!ok) { scratch_free(hdr); return NULL; }
+        pairs[np++] = dict_elems[i];
+        pairs[np++] = dict_elems[i + 1];
+    }
+    /* a value that reads no column is the same over any rows */
+    ray_t* eval_tbl = tbl;
+    if (g->selection && keep_n > 0) {
+        eval_tbl = sel_compact(g, tbl, g->selection, keep, keep_n);
+        if (!eval_tbl || RAY_IS_ERR(eval_tbl)) {
+            scratch_free(hdr);
+            return eval_tbl ? eval_tbl : ray_error("oom", NULL);
+        }
+    } else {
+        ray_retain(eval_tbl);
+    }
+    ray_t* r = eval_scalar_agg_outputs(g, pairs, np, eval_tbl, NULL, NULL,
+                                       clause[0], clause[1], clause[2], clause[3],
+                                       clause[4], clause[5], clause[6],
+                                       g->if_cell, written);
+    ray_release(eval_tbl);
+    scratch_free(hdr);
+    return r;
+}
 
 /* The column c of an output that is just (count c), c a column of `tbl`
  * by that name, else -1.  Such an output is its group's row count, nulls
@@ -79378,6 +79528,7 @@ static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
     if (own.by_syms) ray_release(own.by_syms);
     if (own.deferred) ray_release(own.deferred);
     if (own.counted) ray_release(own.counted);
+    if (own.helper_one) ray_release(own.helper_one);
     for (int ci = 0; ci < own.n_rw; ci++) ray_release(own.rw[ci]);
     if (own.rw_hdr) scratch_free(own.rw_hdr);
     /* A dispatch a cancel landed before ran none of its tasks: a stage that
@@ -84839,6 +84990,7 @@ by_dict_done:
             int        s_has_binary = 0;
             int        s_has_param = 0;
             int        s_use_eval_fallback = 0;
+            int        s_helper_one = 0;   /* select_helper_reduced output */
             /* an output's `if` of a cell: its signal read after execution
              * (select_cell_rows) */
             g->if_cell_catch = true;
@@ -84852,6 +85004,30 @@ by_dict_done:
                 ray_t*  val_expr  = dict_elems[i + 1];
                 ray_t** agg_elems = (ray_t**)ray_data(val_expr);
                 uint16_t op = resolve_agg_opcode(agg_elems[0]->i64);
+                /* a helper's one value, reduced once by the evaluator after
+                 * this loop (select_helper_one_values) and put in its slot
+                 * when the group has run; the group counts a constant
+                 * there, which reads no column (#3320) */
+                ray_t* helper_x = select_helper_reduced(val_expr, tbl,
+                                                        plan & SELECT_FREE_VECS_PLANNED ? g_fv_source : NULL, kid);
+                if (helper_x) {
+                    ray_release(helper_x);
+                    s_helper_one = 1;
+                    agg_k[s_n_aggs] = 0;
+                    s_prob_call[s_n_aggs] = NULL;
+                    agg_ops[s_n_aggs] = 0;
+                    s_agg_ops[s_n_aggs] = OP_COUNT;
+                    s_agg_ins[s_n_aggs] = ray_const_i64(g, 0);
+                    s_agg_ins2[s_n_aggs] = NULL;
+                    if (!s_agg_ins[s_n_aggs]) {
+                        s_use_eval_fallback = 1;
+                        break;
+                    }
+                    agg_in_ids[s_n_aggs] = s_agg_ins[s_n_aggs]->id;
+                    agg_in2_ids[s_n_aggs] = RAY_OP_NONE;
+                    s_n_aggs++;
+                    continue;
+                }
                 /* The keyless group emits top/bot as one integer cell, and a
                  * binary aggregate over no row as no row; the evaluator gives
                  * the builtin's answer, as by: gives each group's (#1620). */
@@ -85006,6 +85182,22 @@ by_dict_done:
                 s_n_aggs++;
             }
             g->if_cell_catch = false;
+            /* the helper outputs' values, unless the evaluator takes every
+             * output: it reduces them as they are here (#3320) */
+            if (s_helper_one && !s_use_eval_fallback) {
+                const int64_t clause[7] = { from_id, where_id, by_id, take_id, asc_id, desc_id, nearest_id };
+                ray_t* hv = table_has_parted_columns(tbl) ? NULL
+                          : select_helper_one_values(g, dict_elems, dict_n, tbl, clause, 7,
+                                                     plan & SELECT_FREE_VECS_PLANNED ? g_fv_source : NULL);
+                if (hv && RAY_IS_ERR(hv)) {
+                    if (g->selection) { ray_release(g->selection); g->selection = NULL; }
+                    ray_graph_free(g); ray_release(tbl);
+                    scratch_free(sagg_hdr);
+                    scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return hv;
+                }
+                if (hv) own->helper_one = hv;
+                else s_use_eval_fallback = 1;
+            }
             if (s_use_eval_fallback) {
                 ray_t* hoisted = select_running_fallback(dict, tbl, plan, false);
                 if (hoisted) {
@@ -85029,8 +85221,14 @@ by_dict_done:
                         int64_t kid = dict_elems[i]->i64;
                         if (kid == from_id || kid == where_id || kid == by_id || kid == take_id ||
                             kid == asc_id || kid == desc_id || kid == nearest_id) continue;
-                        if (!eval_group_keep_ok(dict_elems[i + 1], tbl)) { keep_n = 0; break; }
-                        keep_n = collect_col_refs_set(dict_elems[i + 1], tbl, keep, (int)knc, keep_n);
+                        /* a helper's one value (#3320) reads what its
+                         * expansion reads, not every column */
+                        ray_t* helper_x = select_helper_reduced(dict_elems[i + 1], tbl,
+                                                                plan & SELECT_FREE_VECS_PLANNED ? g_fv_source : NULL, kid);
+                        ray_t* ke = helper_x ? helper_x : dict_elems[i + 1];
+                        if (!eval_group_keep_ok(ke, tbl)) { if (helper_x) ray_release(helper_x); keep_n = 0; break; }
+                        keep_n = collect_col_refs_set(ke, tbl, keep, (int)knc, keep_n);
+                        if (helper_x) ray_release(helper_x);
                     }
                     if (keep_n >= knc) keep_n = 0;           /* all of them anyway */
                     eval_tbl = sel_compact(g, tbl, g->selection, keep_n ? keep : NULL, keep_n);
@@ -85064,7 +85262,8 @@ by_dict_done:
                                                         from_id, where_id, by_id,
                                                         take_id, asc_id, desc_id,
                                                         nearest_id,
-                                                        g->if_cell);   /* an if left for a cell (#2264) */
+                                                        g->if_cell,   /* an if left for a cell (#2264) */
+                                                        plan & SELECT_FREE_VECS_PLANNED ? g_fv_source : NULL);
                 if (release_eval_tbl) ray_release(eval_tbl);
                 if (g->selection) { ray_release(g->selection); g->selection = NULL; }
                 ray_graph_free(g); ray_release(tbl);
@@ -86528,6 +86727,51 @@ by_dict_done:
         if (take_range) ray_release(take_range);
         ray_release(tbl);
         scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return result;
+    }
+    /* each helper output's one value in its slot of the keyless group
+     * (select_helper_one_values, #3320) */
+    if (own->helper_one && result && !RAY_IS_ERR(result)) {
+        if (ray_is_lazy(result)) result = ray_lazy_materialize(result);
+        int64_t slot = 0;
+        for (int64_t i = 0; result && !RAY_IS_ERR(result) && result->type == RAY_TABLE && i + 1 < dict_n; i += 2) {
+            int64_t kid = dict_elems[i]->i64;
+            if (kid == from_id || kid == where_id || kid == by_id || kid == take_id ||
+                kid == asc_id || kid == desc_id || kid == nearest_id) continue;
+            ray_t* col = ray_table_col(own->helper_one, kid);
+            ray_t* at = ray_table_slot_idx(result, slot++);
+            if (!col || RAY_IS_ERR(col)) continue;
+            if (!at) {
+                ray_release(result);
+                result = ray_error("domain", "select: invalid helper value slot");
+                break;
+            }
+            /* the group's row as take: left it */
+            ray_t* w = col;
+            if (ray_len(at) != ray_len(col)) {
+                ray_t* n_obj = make_i64(ray_len(at));
+                if (!n_obj || RAY_IS_ERR(n_obj)) {
+                    ray_release(result);
+                    result = n_obj ? n_obj : ray_error("oom", NULL);
+                    break;
+                }
+                w = ray_take_fn(col, n_obj);
+                ray_release(n_obj);
+                if (!w || RAY_IS_ERR(w)) {
+                    ray_release(result);
+                    result = w ? w : ray_error("oom", NULL);
+                    break;
+                }
+            } else {
+                ray_retain(w);
+            }
+            ray_err_t err = ray_table_set_col_idx(result, slot - 1, w);
+            ray_release(w);
+            if (err != RAY_OK) {
+                ray_release(result);
+                result = ray_error("oom", NULL);
+                break;
+            }
+        }
     }
     if (n_sym_results && result && !RAY_IS_ERR(result)) {
         if (ray_is_lazy(result)) result = ray_lazy_materialize(result);

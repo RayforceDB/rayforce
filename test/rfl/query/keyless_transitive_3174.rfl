@@ -16,7 +16,7 @@
 ;; Renamed local and counted helper still take the one-row split.
 ((fn [zz] (value (select {a: (sum v) q: (+ a 1) x: (take zz 2) p: (+ q 1) s: (sum zz) from: t}))) [1 2 3]) -- (list [10] [11] (list [1 2]) [12] [6])
 (set tot (fn [x] (sum x)))
-((fn [a] (value (select {a: (sum v) q: (+ a 1) x: (take a 2) p: (+ q 1) r: (count a) s: (sum (tot a)) from: t}))) [1 2 3]) -- (list [10] [11] (list [1 2]) [12] [3] [24])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) x: (take a 2) p: (+ q 1) r: (count a) s: (sum (tot a)) from: t}))) [1 2 3]) -- (list [10] [11] (list [1 2]) [12] [3] [6])
 ((fn [a] (value (select {a: (sum v) q: (+ a 1) x: (take a 2) p: (+ q 1) s: (sum (tot a)) from: t}))) [1 2 3]) -- (list [10 10] [11 11] [1 2] [12 12] [6 6])
 (set tot 0)
 (set t 0)
