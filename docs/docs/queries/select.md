@@ -4136,6 +4136,21 @@ size still run once. Code that relied on the old count got the number of rows
 kept: count a column instead, `(count w)`
 ([#3303](https://github.com/RayforceDB/rayforce/issues/3303)).
 
+A quoted symbol's count is not such an atom: inside a `select` it is the
+number of rows kept, however written, there too. Over four rows
+`(count (take w (count 'ab)))` and `(count (take w (count (quote ab))))` are
+`4` alone, beside `k: 7` or beside a sum, in either order; `3` under
+`where: (> v 1)`, `0` over `(take t 0)`, and each group's row count under
+`by:`. `(sum (take w (count 'ab)))` with `w` `[5 6 7 8]` is `26` and
+`(count (til (count 'ab)))` is `4`. Until 2026-12, alone or beside a sum,
+the count was the direct call's `1` (over no kept row, `1` for `'ab` and
+`0` for `(quote ab)`): those counts were `1` and the sum `5`, while
+beside `k: 7` they already were the rows. The direct call outside a query, `(count 'ab)`, is still `1`. To
+count the symbol as one value, bind it to a name first: with `ab` set to
+`'zz`, `(count (take w (count ab)))` is `1` in every arrangement, as
+`(count (take w 1))` is. A column named `ab` is read by `'ab` as before
+([#3308](https://github.com/RayforceDB/rayforce/issues/3308)).
+
 Lookups and sets are read whole: neither side of a lookup is sliced unless
 it is a column. The source and the index of `at` (`(sum (at W [0 1]))`,
 `(sum (at W I))` with `I` a table-length vector), the list and the needles

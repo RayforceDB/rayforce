@@ -29121,6 +29121,21 @@ static ray_t* eval_agg_whole_column(ray_t* expr, ray_t* tbl) {
     return result;
 }
 
+/* eval_expr_whole_column_impl of a keyless aggregate's argument read whole,
+ * where a count of a quoted symbol in it, (take w (count 'ab)) or (til
+ * (count (quote ab))), is the rows kept, as the evaluator reads it beside
+ * `k: 7` (eval_agg_text), not the 1 of the direct call (#3308).  Only that
+ * count is written: an argument holding an eval, a rand or a guid keeps
+ * its own route.  The text is walked, no row is made. */
+static ray_t* quoted_count_whole_column(ray_t* expr, ray_t* tbl) {
+    if (RAY_LIKELY(eval_agg_scan(expr, tbl) != EVAL_AGG_QUOTED)) return eval_expr_whole_column_impl(expr, tbl);
+    ray_t* text = eval_agg_text(expr, tbl, NULL);
+    if (!text || RAY_IS_ERR(text)) return text ? text : ray_error("oom", NULL);
+    ray_t* result = eval_expr_whole_column_impl(text, tbl);
+    ray_release(text);
+    return result;
+}
+
 /* The same of a keyless aggregate's argument `expr`, a call of eval whose
  * code eval_code_reads read ahead: of the encoded columns, only those its
  * names may read, ids[0..n), are bound, so a helper the code calls costs
@@ -36794,7 +36809,12 @@ static ray_t* scalar_edge_src_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool sp
     int64_t aqr = g_active_query_row;
     g_active_query_row = -1;
     rw_ctx_t c = { .tbl = tbl, .nrows = nrows };
-    ray_t* src = bind_err ? bind_err : dag ? rw_value(e, &c, 0) : rw_force(query_eval_bound(e, tbl));
+    /* a quoted symbol's count in it is the rows kept, over none too, as
+     * the evaluator reads it beside `k: 7` (quoted_count_whole_column) */
+    ray_t* text = !bind_err && !dag && eval_agg_scan(e, tbl) == EVAL_AGG_QUOTED ? eval_agg_text(e, tbl, NULL) : NULL;
+    ray_t* src = bind_err ? bind_err : text ? (RAY_IS_ERR(text) ? text : rw_force(query_eval_bound(text, tbl)))
+               : dag ? rw_value(e, &c, 0) : rw_force(query_eval_bound(e, tbl));
+    if (text && !RAY_IS_ERR(text)) ray_release(text);
     g_active_query_table = aqt;
     g_active_query_row = aqr;
     ray_env_pop_scope();
@@ -37514,7 +37534,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             column_free = !rows;
         } else if (!empty_group_whole && (is_whole_column_projection(agg_src_expr, tbl) ||
                                    expr_is_constant_collection(agg_src_expr, tbl, NULL))) {
-            src = eval_expr_whole_column_impl(agg_src_expr, tbl);
+            src = quoted_count_whole_column(agg_src_expr, tbl);
             /* (first (at v 0)) over no row: the null of its type, as a
              * scalar edge source gives it (scalar_edge_src_whole) */
             if (edge && src && !RAY_IS_ERR(src) && ray_is_atom(src) && nrows == 0 &&
@@ -37530,8 +37550,9 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
              * would be counted once per row.  A scalar keeps its per-row
              * meaning (`(sum 1)` is the row count): the rows' cells, all
              * this one value.  Evaluated once either way, so an effect in
-             * it runs once. */
-            src = eval_expr_whole_column_impl(agg_src_expr, tbl);
+             * it runs once.  A quoted symbol's count in it is the rows
+             * kept, (til (count 'ab)) (#3308). */
+            src = quoted_count_whole_column(agg_src_expr, tbl);
             /* the generic null is no argument of an aggregate, as the
              * direct call, update and by: refuse it (#2333): spread over
              * the rows it was a list of nulls that first, last, count and
