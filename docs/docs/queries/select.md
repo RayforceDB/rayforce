@@ -3359,8 +3359,24 @@ case. Use `(count 7)` for a single value of `1`.
 To reduce the inner value only once, you can also select it alone and
 apply the outer function to the resulting one-element column.
 
-This rule does not extend to nested calls inside arithmetic, an `if`
-or a helper. For example, `(+ 1 (sum (sum v)))` gives `11` over those
+For outer `count` and `prod`, arithmetic **inside** the reduction also
+spreads an atom when it combines inner reductions
+([#3337](https://github.com/RayforceDB/rayforce/issues/3337)).
+With the same four rows, `(+ (sum v) (sum (enlist 1)))` gives `11` once.
+As the argument of `count` it counts four times, and as the argument of
+`prod` it gives `11 × 11 × 11 × 11 = 14641`. With `where: (> v 2)` the
+answers are `2` and `64`. With no kept rows they are `0` and `1`.
+Beside `w: v` the answer appears on each kept row. A vector keeps its own
+length. For example, `(+ (sum v) (enlist 1 2 3))` gives `[11 12 13]`
+over all four rows, so its count is `3` and its product is `1716`.
+
+For the old answers beside a literal, use `(count 7)` for a constant
+`1` and select `(+ (sum v) (sum (enlist 1)))` directly for `11` (filtered
+to two rows, `8`). For the old standalone products `120` and `20`, use
+`(prod (+ v 1))` to add one to each kept cell before multiplying.
+
+The direct nesting rule does not extend to arithmetic **outside** the
+reduction, an `if` or a helper. For example, `(+ 1 (sum (sum v)))` gives `11` over those
 four rows. With `(set tot (fn [x] (sum x)))` and a sibling `k: 7`,
 `(sum (tot [2 3]))` and `(tot (sum [2 3]))` both give `5`, while
 `(sum (sum [2 3]))` gives `20`.

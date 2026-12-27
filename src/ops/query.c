@@ -37870,6 +37870,37 @@ static sum_scope_t sum_arg_scope(sum_scope_t scope, const void* fp, int64_t i, i
     return SUM_BLOCKED;
 }
 
+/* #3337. Follow arithmetic to an inner reduction. A constructor reading
+ * a row still belongs to the per-row evaluator (#2735), even underneath
+ * an inner aggregate. Do not look through helpers for reductions. */
+enum { ARITH_REDUCTION = 1, ROW_ENLIST = 2 };
+static int64_t select_arith_walk(ray_t* e, int64_t arithmetic, void* arg) {
+    if (!e || e->type != RAY_LIST || e->len < 2 || (e->attrs & ATTR_QUOTED)) return 0;
+    ray_t* tbl = arg;
+    ray_t** es = ray_data(e);
+    ray_t* fn = fv_head_builtin(e, tbl);
+    if (!fn || query_head_bound(es[0]->i64)) return 0;
+    const void* fp = (const void*)(uintptr_t)fn->i64;
+    if (fp == (const void*)ray_enlist_fn && expr_refs_row_column(e, tbl)) return ROW_ENLIST;
+    bool follow = arithmetic && sum_arg_scope(SUM_OUTPUT, fp, 1, e->len) == SUM_OPERAND;
+    int flags = arithmetic && e->len == 2 && agg_kernel_of_fn(fn) ? ARITH_REDUCTION : 0;
+    for (int64_t i = 1; i < e->len; i++)
+        flags |= form_shared(es[i]) ? form_once(es[i], tbl, follow, select_arith_walk, tbl)
+                                    : select_arith_walk(es[i], follow, tbl);
+    return flags;
+}
+
+static bool select_arith_spread(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = ray_data(e);
+    uint16_t op = agg_kernel_of_fn(fv_head_builtin(e, tbl));
+    if ((op != OP_COUNT && op != OP_PROD) || query_head_bound(es[0]->i64)) return false;
+    ray_t* a = es[1];
+    return a->type == RAY_LIST && !is_agg_expr(a) && select_arith_walk(a, true, tbl) == ARITH_REDUCTION;
+}
+
+static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed);
+
 static ray_t* keyless_avg_first_row_if(ray_graph_t* g, ray_t* prior, const uint32_t* scalars,
                                        ray_t* e, ray_t* tbl, int64_t nrows);
 
@@ -37929,6 +37960,15 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
         agg_value = keyless_avg_first_row_if(g, NULL, NULL, val_expr, tbl, nrows);
         if (agg_value) {
             if (RAY_IS_ERR(agg_value)) { ray_release(result); return agg_value; }
+            goto emit;
+        }
+
+        if (select_arith_spread(val_expr, tbl)) {
+            agg_value = select_reduce_whole(val_expr, tbl, nrows, 0);
+            if (!agg_value || RAY_IS_ERR(agg_value)) {
+                ray_release(result);
+                return agg_value ? agg_value : ray_error("oom", NULL);
+            }
             goto emit;
         }
 
@@ -57472,9 +57512,13 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
             return r ? r : ray_error("oom", NULL);
         }
     }
-    if (!computed && !select_opaque_sum(e, tbl) &&
+    if (!computed && !select_opaque_sum(e, tbl) && !select_arith_spread(src, tbl) &&
         (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl))))
         return eval_whole_edge_skip_v(e, tbl, true);
+    return select_reduce_whole(e, tbl, nrows, computed);
+}
+
+static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* fn = agg_head_fn(es[0]->i64);
     ray_retain(fn);
@@ -85171,6 +85215,12 @@ by_dict_done:
                  * except of the same operands, where the planner's one
                  * constant would be read against the kept rows (#2621) */
                 if (RAY_UNLIKELY(where_expr != NULL) && select_where_concat_whole(dict_elems[i + 1], g->table)) {
+                    use_eval_fallback = 1;
+                    break;
+                }
+                /* DAG arithmetic boxes even an atom as a one-element vector.
+                 * Keep that distinction until count/prod have read it (#3337). */
+                if (has_agg && select_arith_spread(dict_elems[i + 1], g->table)) {
                     use_eval_fallback = 1;
                     break;
                 }
