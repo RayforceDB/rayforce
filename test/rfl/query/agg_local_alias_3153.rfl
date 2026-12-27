@@ -65,8 +65,8 @@ hits -- 1
 ((fn [a] (value (select {a: (sum v) q: (at a 0) r: (count (tot a)) from: t}))) [1 2 3]) -- (list [10] [1] [1])
 ((fn [a] (value (select {a: (sum v) q: (at a 0) n: 7 from: t}))) [1 2 3]) -- (list [10] [1] [7])
 
-;; A separate value count lets the counted helper expand over the four rows.
-((fn [a] (value (select {a: (sum v) x: (at a 0) s: (count [1 2 3]) r: (count (tot a)) from: t}))) [7 8 9]) -- (list [10] [7] [3] [4])
+;; A separate value count leaves the counted helper one value (#3320).
+((fn [a] (value (select {a: (sum v) x: (at a 0) s: (count [1 2 3]) r: (count (tot a)) from: t}))) [7 8 9]) -- (list [10] [7] [3] [1])
 ;; beside an aggregate of no column that reads no local the output is read
 ;; as well
 ((fn [a] (value (select {a: (sum v) q: a r: (count (tot [1 2 3])) from: t}))) [1 2 3]) -- (list [10] [10] [1])

@@ -3381,6 +3381,50 @@ four rows. With `(set tot (fn [x] (sum x)))` and a sibling `k: 7`,
 `(sum (tot [2 3]))` and `(tot (sum [2 3]))` both give `5`, while
 `(sum (sum [2 3]))` gives `20`.
 
+The same holds when the helper's call is the select's only output, or
+sits only beside other aggregates
+([#3320](https://github.com/RayforceDB/rayforce/issues/3320)). This covers an
+aggregate whose argument is a call of a helper the planner writes in place
+(a named or literal `fn`) whose body calls an aggregate, itself or through
+another such helper it calls. With `c1` =
+`[10 20 30]` and `(set G (fn [] (sum c1)))`, `(sum (G))` sums `G`'s one
+value: it gives `60` alone, beside `k: 7` and under `(+ 0 ...)`, `50` with a
+`where:` that keeps the last two rows, and `0` when no rows remain.
+`(sum (tot c1))` gives `60` too, and with `(set H (fn [] (+ 1 (sum c1))))`,
+`(sum (H))` gives `61`. With `(set H2 (fn [] (G)))`, `(sum (H2))` and
+`(sum ((fn [] (G))))` give `60` too. Every outer aggregate reads that one value,
+as it does beside `k: 7`: `(count (G))` gives `1` and `(prod (G))` gives `60`.
+When no rows remain, `(count (G))` still gives `1`, where it gave `0`, and
+`(prod (G))` gives `0`, the product of `G`'s one value `0` there, where it
+gave `1`; `(var (G))` and `(stddev (G))` give
+`0Nf`, and over no row `(var_pop (G))`, `(dev (G))` and `(avg (G))` give `0.0`
+where they gave `0Nf`. A helper reading no column keeps its value over no row:
+with `(set I (fn [] (sum [2 3])))`, `(sum (I))` gives `5` on an empty table or
+filter, where it gave `0`. A vector as long as the table, in the helper's
+argument or body, still stands for its kept rows: over `v` = `[1 2 3 4]`
+with `where: (> v 2)`, `(sum (tot [1 2 3 4]))` gives `7` and
+`(sum (tot (+ v [1 2 3 4])))` gives `14`, and both give `0` when no rows
+remain. Other outputs keep their own reduction. The aggregate checks the
+value's type as the direct call does: alone, a helper giving a symbol
+raises `type`, and a helper giving a string, such as
+`(fn [] (first (list "ab" "cd")))`, gives `["ab"]` for `sum`, `avg` and
+`prod`, as `(sum "ab")` gives `"ab"`, where it raised `type`. Beside
+`k: 7` the symbol is returned as it was before, not refused. On an in-memory table the other aggregates stay on the fused route:
+only the kept rows of the columns the helper reads are gathered for its
+value. A parted table takes the evaluator, which, as before, gathers every
+column the outputs read. Until 2026-12 the
+output alone spread that value over the kept rows, giving `180`, `100`, `183`, `3` for the `count` and `216000` for the `prod`.
+Beside other aggregates that included a count of a value, such as
+`r: (count a)` for a local `a`, the helper's value was spread too: over
+`v` = `[1 2 3 4]` with `a` = `[1 2 3]`, `(sum (tot a))` gave `24` and
+`(count (tot a))` gave `4`. They now give `6` and `1`, as they do beside
+`k: 7`. For the spread total, write the nesting directly: `(sum (sum c1))`
+gives `180`. A helper whose body calls no aggregate, such as `(fn [] 5)` or
+`(fn [x] (+ x 1))` applied to `(sum c1)`, a call that is not the aggregate's
+whole argument, such as `(sum (+ (K) (sum c1)))`, and a helper the planner
+does not inline keep the rule of
+[an aggregate of a helper call](#an-aggregate-of-a-helper-call) below.
+
 For floating-point results, a mixed projection can multiply the inner
 value by the row count for `sum` or raise it to that power for `prod`.
 Rounding can differ from repeated addition or multiplication. Near
@@ -4116,6 +4160,8 @@ depended on how the `if`'s test was written: `(first (if true "abcd" 0))`
 was the whole string in a keyless select and `"a"` under `by:` and in
 `update`, and `(first (if true "abcd" "z"))` the whole string in `update`
 and beside a column, where a test held by a global gave `"a"`.
+
+#### An aggregate of a helper call
 
 In a keyless `select`, an output `(sum (E))` calls a named zero-argument
 noncapturing helper `E` once over the kept rows if the planner does not inline it,
