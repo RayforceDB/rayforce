@@ -4113,6 +4113,16 @@ count, compute `(E)` outside the query if it needs no columns and use that
 value directly. For a separate effect per row, map the helper explicitly
 over the filtered rows before summing.
 
+A keyless arithmetic output around `(sum (E))` follows the same rule
+([#3323](https://github.com/RayforceDB/rayforce/issues/3323)). With the same
+helper returning `5` or `(eval 5)`, `(+ 0 (sum (E)))` gives `20`, `10` or `0`
+and `(* 2 (sum (E)))` gives `40`, `20` or `0` for four, two or no kept rows.
+Each call runs once, even over no rows. This rule follows arithmetic through
+the result arms of an `if`. Comparisons, conditions and calls such as
+`(til (sum (E)))` keep their previous behavior. Previously the two arithmetic
+expressions gave `5` and `10` regardless of row count. For the old scalar result,
+compute `(* 2 (E))` outside the query if `E` needs no columns.
+
 A scalar that a helper the planner does not inline returns stands for every
 row too, here and under
 `by:`, where it stands for each row of the group: with `hq` giving the
