@@ -71,7 +71,7 @@
 (select {r: (A (F d)) n: 7 from: dates}) -- (pair 8766.0)
 ((fn [a f] (select {r: (a (f d)) n: 7 from: dates})) med first) -- (pair 8766.0)
 ((fn [d] (at (select {r: (avg (first d)) n: 7 from: dates}) 'r)) [a b]) -- [a]
-((fn [first] (at (select {r: (avg (first d)) n: 7 from: dates}) 'r)) (fn [x] 42)) -- [42.0 42.0]
+((fn [first] (at (select {r: (avg (first d)) n: 7 from: dates}) 'r)) (fn [x] 42)) -- [42.0]
 ((fn [avg] (at (select {r: (avg (first d)) n: 7 from: dates}) 'r)) (fn [x] 42)) -- [42 42]
 
 ;; Atom calls and grouped nested aggregates retain their own rules.
