@@ -1,7 +1,7 @@
 ;; @requires: posix
 ;; A where: keeping none of a parted table's rows is not an empty source.
 (.sys.exec "rm -rf rfl_if_parted_3297")
-(set t (table [x] (list [1 2 3 4])))
+(set t (table [x y] (list [1 2 3 4] [5 6 7 8])))
 (.db.splayed.set "rfl_if_parted_3297/2024.01.01/t/" (select {from: t where: (< x 3)}))
 (.db.splayed.set "rfl_if_parted_3297/2024.01.02/t/" (select {from: t where: (> x 2)}))
 (set P (.db.parted.get "rfl_if_parted_3297/" 't))
@@ -13,6 +13,28 @@
 (count r) -- 0
 (type (at r 'r)) -- 'F64
 (type (at r 's)) -- 'I64
+;; A reduction inside a row expression does not make the entire arm scalar.
+(set ref (select {r: (if (> (max x) 3) (- x (avg x)) (sum (til A))) from: t where: (> x 9)}))
+(count ref) -- 0
+(select {r: (if (> (max x) 3) (- x (avg x)) (sum (til A))) from: P where: (> x 9)}) -- ref
+(set ref (select {r: (if (> (max x) 3) (+ x (max x)) (sum (til A))) from: t where: (> x 9)}))
+(count ref) -- 0
+(select {r: (if (> (max x) 3) (+ x (max x)) (sum (til A))) from: P where: (> x 9)}) -- ref
+(set ref (select {r: (if (> (max x) 3) (if (> (min x) 0) x y) (sum (til A))) from: t where: (> x 9)}))
+(count ref) -- 0
+(select {r: (if (> (max x) 3) (if (> (min x) 0) x y) (sum (til A))) from: P where: (> x 9)}) -- ref
+(set ref (select {r: (if (> (max x) 3) (* 2 x) (+ 1 (sum (til A)))) from: t where: (> x 9)}))
+(count ref) -- 0
+(select {r: (if (> (max x) 3) (* 2 x) (+ 1 (sum (til A)))) from: P where: (> x 9)}) -- ref
+(set ref (select {r: (if (> (max x) 3) x (sum (til A))) q: (count (select {from: t})) from: t where: (> x 9)}))
+(count ref) -- 0
+(select {r: (if (> (max x) 3) x (sum (til A))) q: (count (select {from: t})) from: P where: (> x 9)}) -- ref
+(set ref (select {r: (if (> (max x) 3) (max x) (sum (til A))) from: t where: (> x 9)}))
+(count ref) -- 1
+(select {r: (if (> (max x) 3) (max x) (sum (til A))) from: P where: (> x 9)}) -- ref
+(set ref (select {r: (if (> (max x) 3) x (+ 1 (sum (til A)))) q: (count (select {from: t})) from: t where: (> x 9)}))
+(count ref) -- 0
+(select {r: (if (> (max x) 3) x (+ 1 (sum (til A)))) q: (count (select {from: t})) from: P where: (> x 9)}) -- ref
 ;; Neither the predicate nor the taken arm should run twice.
 (set n 0)
 (select {r: (if (> (max x) 3) x (sum (til A))) from: P where: (do (set n (+ n 1)) (> x 9))}) -- m

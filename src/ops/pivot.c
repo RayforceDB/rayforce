@@ -2851,15 +2851,18 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
              * (#3163).  Any other arm, one that reads a column included,
              * still sets the rows. */
             int budget = 256;
-            if (if_arm_constant(g, untaken == 1 ? then_op : else_op, &budget)) {
+            ray_op_t* arm = untaken == 1 ? then_op : else_op;
+            if (if_arm_constant(g, arm, &budget)) {
                 ray_release(*un);
                 ray_retain(*tk);
                 *un = *tk;
-            } else if (g->if_filtered_empty && !(*un)->len && if_arm_per_row(g, untaken == 1 ? then_op : else_op)) {
-                /* A parted where: already discarded every row. Spread the
-                 * taken value over those zero rows, not one as on an
-                 * originally empty table (#3297). */
-                taken_len = 0;
+            } else if (g->if_filtered_empty && !(*un)->len) {
+                /* The empty vector already gives the shape. Unlike the
+                 * one-row check, we only need a path to a column outside
+                 * a reduction, as in (- x (avg x)). Spread the taken
+                 * value over zero rows only on a confirmed read (#3297). */
+                budget = 256;
+                if (if_cond_per_row(g, arm, &budget) && budget >= 0) taken_len = 0;
             }
         } else if (un_raised && g->table && ray_table_nrows(g->table) > 0) {
             /* One taken value in place of an arm that raised: spread over

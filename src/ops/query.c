@@ -31701,9 +31701,12 @@ static __attribute__((noinline, cold)) ray_t* empty_if_find(ray_t* expr, ray_t* 
  * its aggregates to values; whether the value taken reads a column is
  * read from it, as `(count i)` folded to 0 reads none.  `pre_rows`: the
  * rows before a where: that kept none of them, or -1 with no where:.
+ * `filtered_empty`: a parted filter already removed every row before
+ * this select, so the scalar case need not know the original length.
  * `agg`: empty_if_one_value's.  `*one`: 2 when an `if`'s one value taken
  * reads a column, 1 when not. */
-static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* src, ray_t* tbl, int64_t pre_rows, bool agg, int* one, bool lone) {
+static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* src, ray_t* tbl, int64_t pre_rows,
+                                        bool filtered_empty, bool agg, int* one, bool lone) {
     ray_t* sf = sf_sym_atom_err(expr, tbl, 0);
     if (sf) return sf;
     /* an `if` taking one arm for every row: that arm over the empty
@@ -31748,7 +31751,7 @@ static ray_t* select_fallback_empty_col(ray_t* expr, ray_t* src, ray_t* tbl, int
              * column row by row gives the if the kept rows, none: a column
              * of no rows, which an output of one value beside it does not
              * make one row */
-            if (pre_rows > 0 && ((rest & 2) || empty_if_arm_reads_rows(src, tbl))) {
+            if ((filtered_empty || pre_rows > 0) && ((rest & 2) || empty_if_arm_reads_rows(src, tbl))) {
                 if (held) ray_release(held);
                 /* a string's take is its characters: no rows of a string
                  * is the empty STR column, as the planned if gives (#2251) */
@@ -31990,7 +31993,7 @@ static bool select_if1_row_literal(ray_t* dict, ray_t* tbl, int64_t pre) {
  * ordinary if planner (common type, singleton spread) and the evaluator (row
  * tests anywhere in an arm); no route repeats the helper's effects.  `one`:
  * NULL in an update, else select_fallback_empty_col's, as `lone`. */
-static ray_t* eval_helper_if(ray_t* e, ray_t* tbl, ray_t* mask, int* one, bool lone) {
+static ray_t* eval_helper_if(ray_t* e, ray_t* tbl, ray_t* mask, int* one, bool lone, bool filtered_empty) {
     bool update = !one;
     ray_t* x = ray_alloc_copy(e);
     if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
@@ -32012,7 +32015,7 @@ static ray_t* eval_helper_if(ray_t* e, ray_t* tbl, ray_t* mask, int* one, bool l
     bool fx = !query_expr_effect_free(x);
     bool arm_rows = arm && update_if_reads_row(arm, tbl, 0);
     if (!update && !ray_table_nrows(tbl) && (x->len == 3 || fx) && !(arm && ray_is_vec(arm))) {
-        out = select_fallback_empty_col(x, x, tbl, g_rowif_pre_rows, false, one, lone);
+        out = select_fallback_empty_col(x, x, tbl, g_rowif_pre_rows, filtered_empty, false, one, lone);
     } else if (arm && other && !arm_rows && update_if_reads_row(other, tbl, 0)) {
         out = helper_if_whole_arm(x, at, tbl, update, mask);
     } else if (!update && fx && arm_rows && expr_contains_agg_over_column(x, tbl)) {
@@ -63963,6 +63966,7 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
     ray_t* wsym = NULL;
     ray_t* ksrc = NULL;            /* owned: the rows the aggregates count */
     bool drop_where = false;
+    bool filtered_empty = false;
     if (where) {
         ray_graph_t* pg = ray_graph_new(tbl);
         if (pg) pg->if_cell_catch = true;   /* compiled, never run: as an output's plan */
@@ -63990,12 +63994,17 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
         if (!where) ksrc = parted_rows_table(tbl);
         else if (pure_where) ksrc = parted_kept_rows(dict, tbl, where, true);
         if (ksrc) {
+            filtered_empty = where && !ray_table_nrows(ksrc) && ray_table_nrows(tbl) > 0;
             where = NULL;   /* the outer select keeps its where: */
         } else if (where || !whole) {
             work = parted_kept_rows(dict, tbl, whole ? NULL : where, false);
             if (!work) { ray_release(nv); return NULL; }
             src = work;
-            if (!whole) { drop_where = where != NULL; where = NULL; }
+            if (!whole) {
+                drop_where = where != NULL;
+                filtered_empty = drop_where && !ray_table_nrows(src) && ray_table_nrows(tbl) > 0;
+                where = NULL;
+            }
             ray_t** ns = (ray_t**)ray_data(nv);
             for (int64_t i = 0; i < nd; i++) {
                 if (sym_cell_runtime_id(keys, i) != rid[0]) continue;
@@ -64081,7 +64090,6 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
     ray_t* torig = NULL;  /* the outputs before their tests were bound */
     int n_rstub = 0;
     int n_pre = b->n;     /* the slots before the tests' aggregates */
-    bool filtered_empty = drop_where && !ray_table_nrows(src) && ray_table_nrows(tbl) > 0;
     bool bind_none = false;   /* the where: keeps no row of the table's */
     for (int h = 0; h < b->n && !n_rstub; h++)
         n_rstub = (!rv || !rv[h]) && range_slot_agg(b->hx[h], tbl);
@@ -84435,7 +84443,7 @@ by_dict_done:
                         col = select_closure_place(closure_out_eval(marked, tbl, result, scalar_cols, once ? bcast_len : 0), nrows, &scalar_col, once);
                         /* an if with an arm of the rows, its one value
                          * over a where: that kept none: no row (#2134) */
-                        if (RAY_UNLIKELY(nrows == 0 && rowif_pre_rows > 0 && scalar_col && i / 2 < 64 &&
+                        if (RAY_UNLIKELY(nrows == 0 && (rowif_pre_rows > 0 || g->if_filtered_empty) && scalar_col && i / 2 < 64 &&
                                          (by_rows_mask >> (i / 2) & 1))) {
                             col = select_fallback_broadcast(col, 0);
                             scalar_col = false;
@@ -84661,7 +84669,7 @@ by_dict_done:
                                 col = empty_choice
                                     ? if_kept_empty_output(expr, eval_tbl, kid, empty_helper)
                                     : kept_if ? eval_expr_whole_column_impl(expr, eval_tbl)
-                                    : helper_if ? eval_helper_if(expr, eval_tbl, NULL, &empty_one, empty_lone)
+                                    : helper_if ? eval_helper_if(expr, eval_tbl, NULL, &empty_one, empty_lone, g->if_filtered_empty)
                                     : inner_arg ? eval_temporal_reduction(inner_arg, eval_tbl)
                                     : one_value && expr_agg && !whole_verb &&
                                       (col = keyless_avg_first_row_if(g, result, scalar_cols, expr, eval_tbl, nrows)) ? col
@@ -84677,7 +84685,7 @@ by_dict_done:
                                     ? (eval_agg_out_plain(expr, eval_tbl) ? eval_expr_whole_column_impl(expr, eval_tbl)
                                                                           : eval_agg_whole_column(expr, eval_tbl))
                                     : nrows == 0 ? select_fallback_empty_col(expr, expanded_src ? expanded_src : dict_elems[i + 1], eval_tbl, rowif_pre_rows,
-                                                                                 expr_agg || helper_agg, &empty_one, empty_lone)
+                                                                                 g->if_filtered_empty, expr_agg || helper_agg, &empty_one, empty_lone)
                                     : (col = select_per_row_mix(expr, eval_tbl, nrows, dict_elems[i + 1], g->if_mix_one))
                                     ? col
                                     : RAY_UNLIKELY(expr->type == RAY_LIST) && (col = select_if_one_whole(expr, eval_tbl, nrows, false))
@@ -88211,7 +88219,7 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
                       update_if_reads_row(expr, sub, 0);
         if (per_row && !g_if_mix.by && if_helper_reduces(expr, sub)) {
             if (cerr) ray_error_free(cerr);
-            return eval_helper_if(expr, sub, mask, NULL, false);
+            return eval_helper_if(expr, sub, mask, NULL, false, false);
         }
         /* a concat with a symbol operand is the direct call on the whole
          * column, however the operand is written, as in a select (#2051) */
