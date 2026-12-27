@@ -189,6 +189,14 @@
 (at pq-groups [0 30000 44008]) -- (at pq-groups-eager [0 30000 44008])
 (take (.parquet.scan {types: [UNIX_DATE UNIX_SECONDS SYM]} "test/data/parquet/unix.parquet") 4) -- (take pq-typed 4)
 (take (.parquet.scan "missing-rayforce.parquet") 5) !- io
+;; Any other dict is the dict it is: a third key, or no .parquet.source key.
+(count {a: 1}) -- 1
+(count {a: 1 b: 2}) -- 2
+(count {.parquet.options: {strict: true} b: 2}) -- 2
+(count {.parquet.source: "test/data/parquet/flat-1-v2.parquet" a: 1 b: 2}) -- 3
+(count (dict [1 2] (list "test/data/parquet/flat-1-v2.parquet" 3))) -- 2
+(take {a: 1 b: 2} 1) -- {a: 1}
+(first {a: 1 b: 2}) !- type
 (type (at (.parquet.read {types: [I32 I64 SYM] columns: [s] range: {column: x min: 10 max: 19}} "test/data/parquet/row-groups.parquet") 's)) -- 'SYM
 (.parquet.read {types: [I32]} "test/data/parquet/unix.parquet") !- parquet
 (.parquet.scan {columns: [s]} "test/data/parquet/unix.parquet") !- parquet

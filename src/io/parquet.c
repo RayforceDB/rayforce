@@ -18,6 +18,7 @@
 #include "mem/sys.h"        /* ray_sys_free: the grouped import's redo list */
 #include "table/sym.h"
 #include "table/domain.h"
+#include "table/dict.h"     /* ray_dict_find_sym: the scan descriptor key */
 #include "table/symimp.h"   /* ray_symimp_stats_t: RAY_CSV_TRACE */
 #include "table/symgrp.h"   /* the grouped symbol import */
 #include "vec/str.h"
@@ -6764,11 +6765,60 @@ done:
     ray_free_raw(aggs); ray_free_raw(gids);
     return result;
 }
+/* The runtime id of .parquet.source, interned once per symbol table
+ * (ray_sym_epoch) and per thread, with the runtime symbol domain; -1 when
+ * it cannot be interned (a frozen table that never held it, or out of
+ * memory), and then no dict holds it. */
+static _Thread_local int64_t  g_pq_source_id = -1;
+static _Thread_local uint64_t g_pq_source_epoch;
+static _Thread_local struct ray_sym_domain_s* g_pq_runtime_dom;
+static __attribute__((noinline)) int64_t pq_source_sym_intern(uint64_t epoch) {
+    int64_t id = ray_sym_intern(".parquet.source",15);
+    if (id >= 0) { g_pq_source_id = id; g_pq_runtime_dom = ray_sym_runtime_domain(); g_pq_source_epoch = epoch; }
+    return id;
+}
+static inline int64_t pq_source_sym(void) {
+    uint64_t epoch = ray_sym_epoch();
+    if (RAY_LIKELY(g_pq_source_epoch == epoch && epoch)) return g_pq_source_id;
+    return pq_source_sym_intern(epoch);
+}
+/* Do a dict's keys hold .parquet.source?  By id, with no atom made, no
+ * allocation and no call past the epoch check for an ordinary dict, so
+ * one passes through count, take and the rest at the cost of comparing
+ * one or two cells.  SYM keys are probed as ray_dict_get probes them: in
+ * place over the runtime's symbols, else (a slice, keys over a symbol
+ * file, probed by text) through ray_dict_find_sym; LIST keys hold atoms, a
+ * symbol one compared by id as atom_eq does; keys of any other type never
+ * equal a symbol. */
+static inline bool pq_source_key(ray_t* d, ray_t* keys) {
+    if (keys->type == RAY_SYM) {
+        int64_t id = pq_source_sym();
+        if (id < 0) return false;
+        if (keys->attrs & RAY_ATTR_SLICE || (keys->sym_domain && keys->sym_domain != g_pq_runtime_dom))
+            return ray_dict_find_sym(d,id) >= 0;
+        const void* cells = ray_data(keys);
+        for (int64_t i = 0; i < keys->len; i++)
+            if (ray_read_sym(cells,i,RAY_SYM,keys->attrs) == id) return true;
+        return false;
+    }
+    if (keys->type != RAY_LIST) return false;
+    int64_t id = pq_source_sym();
+    if (id < 0) return false;
+    ray_t** ks = (ray_t**)ray_data(keys);
+    for (int64_t i = 0; i < keys->len; i++)
+        if (ks[i]->type == -RAY_SYM && ks[i]->i64 == id) return true;
+    return false;
+}
+static __attribute__((noinline)) ray_t* pq_source_lookup(ray_t* source) {
+    return pq_option(source,".parquet.source");
+}
 /* The path a .parquet.scan descriptor names: NULL when source is no
  * descriptor, an error when the lookup itself failed. */
-static ray_t* pq_source_path(ray_t* source) {
-    if (!source || source->type != RAY_DICT || ray_dict_len(source) < 1 || ray_dict_len(source) > 2) return NULL;
-    return pq_option(source,".parquet.source");
+static inline ray_t* pq_source_path(ray_t* source) {
+    if (!source || source->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_slots(source)[0];
+    if (!keys || keys->len < 1 || keys->len > 2 || !pq_source_key(source,keys)) return NULL;
+    return pq_source_lookup(source);
 }
 /* The descriptor's file opened with its options applied; consumes path. */
 static ray_t* pq_open_source(ray_t* source, ray_t* path, ray_parquet_t** out) {
@@ -6792,11 +6842,10 @@ static ray_t* pq_open_source(ray_t* source, ray_t* path, ray_parquet_t** out) {
     }
     *out = r; return NULL;
 }
-/* The number of rows a .parquet.scan descriptor stands for, from the
- * file's footer: count of a scan.  NULL for any other value. */
-ray_t* ray_parquet_source_rows(ray_t* source) {
-    ray_t* path = pq_source_path(source);
-    if (!path || RAY_IS_ERR(path)) return path;
+/* The rows and the table of a descriptor whose path is in hand, which
+ * they consume: apart, so a dict that is no descriptor returns from the
+ * entry points below before any of this. */
+static __attribute__((noinline)) ray_t* pq_source_rows(ray_t* source, ray_t* path) {
     ray_parquet_t* r = NULL;
     ray_t* err = pq_open_source(source,path,&r);
     if (err) return err;
@@ -6804,18 +6853,26 @@ ray_t* ray_parquet_source_rows(ray_t* source) {
     ray_parquet_close(r);
     return ray_i64(rows);
 }
-/* The table a .parquet.scan descriptor stands for, read whole: what a verb
- * over its rows (take, drop, at by position, first, last, filter, reverse,
- * distinct, xasc, xdesc) applies to, as it would to .parquet.read of the
- * file.  NULL for any other value. */
-ray_t* ray_parquet_source_table(ray_t* source) {
-    ray_t* path = pq_source_path(source);
-    if (!path || RAY_IS_ERR(path)) return path;
+static __attribute__((noinline)) ray_t* pq_source_table(ray_t* source, ray_t* path) {
     ray_parquet_t* r = NULL;
     ray_t* err = pq_open_source(source,path,&r);
     if (!err) err = pq_check_selected(r);
     if (err) { if (r) ray_parquet_close(r); return err; }
     return pq_materialize(r);
+}
+/* The number of rows a .parquet.scan descriptor stands for, from the
+ * file's footer: count of a scan.  NULL for any other value. */
+ray_t* ray_parquet_dict_source_rows(ray_t* source) {
+    ray_t* path = pq_source_path(source);
+    return !path || RAY_IS_ERR(path) ? path : pq_source_rows(source,path);
+}
+/* The table a .parquet.scan descriptor stands for, read whole: what a verb
+ * over its rows (take, drop, at by position, first, last, filter, reverse,
+ * distinct, xasc, xdesc) applies to, as it would to .parquet.read of the
+ * file.  NULL for any other value. */
+ray_t* ray_parquet_dict_source_table(ray_t* source) {
+    ray_t* path = pq_source_path(source);
+    return !path || RAY_IS_ERR(path) ? path : pq_source_table(source,path);
 }
 ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
     *complete = false;

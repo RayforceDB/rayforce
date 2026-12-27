@@ -6514,7 +6514,7 @@ ray_t* ray_at_fn(ray_t* vec, ray_t* idx) {
     /* A .parquet.scan source indexed by position is the table it reads (see
      * ray_take_fn); by symbol it is the descriptor dict, its keys and values. */
     if (vec && vec->type == RAY_DICT && idx && idx->type != -RAY_SYM && idx->type != RAY_SYM) {
-        ray_t* scan = ray_parquet_source_table(vec);
+        ray_t* scan = ray_parquet_dict_source_table(vec);
         if (scan) {
             if (RAY_IS_ERR(scan)) return scan;
             ray_t* r = ray_at_fn(scan, idx); ray_release(scan); return r;

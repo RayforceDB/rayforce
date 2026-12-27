@@ -101,9 +101,18 @@ const char* ray_parquet_test_write_fail_site(void);
 ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete);
 /* A .parquet.scan descriptor (a dict holding .parquet.source) as the
  * table it reads, or its row count from the footer: an owned table, atom or
- * error; NULL for any other value. */
-ray_t* ray_parquet_source_table(ray_t* source);
-ray_t* ray_parquet_source_rows(ray_t* source);
+ * error; NULL for any other value.  The type test is inline, so a verb
+ * pays one compare for a value that is no dict; the _dict forms take a
+ * dict and recognise the key by symbol id, allocating nothing for an
+ * ordinary one. */
+ray_t* ray_parquet_dict_source_table(ray_t* dict);
+ray_t* ray_parquet_dict_source_rows(ray_t* dict);
+static inline ray_t* ray_parquet_source_table(ray_t* source) {
+    return source && source->type == RAY_DICT ? ray_parquet_dict_source_table(source) : NULL;
+}
+static inline ray_t* ray_parquet_source_rows(ray_t* source) {
+    return source && source->type == RAY_DICT ? ray_parquet_dict_source_rows(source) : NULL;
+}
 ray_t* ray_parquet_scan_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_read_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_metadata_fn(ray_t* path);
