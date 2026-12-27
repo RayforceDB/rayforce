@@ -17219,14 +17219,17 @@ static bool grp_if_byte_arm(ray_graph_t* g, uint32_t id, uint8_t* v) {
     return true;
 }
 
-/* The input of a sum or a mean that is `(if c a b)`, a and b I64 constants
- * within a byte (a count-where, `(sum (if (> x y) 1 0))`): the condition's
- * BOOL mapped to a U8 of a and b, in place when the vector is ours alone.
- * A byte per row where the if's I64 took eight; the sum and the mean read a
- * U8 input as they read the per-code bytes ray_str_code_narrow_set gives.
+/* The input of a sum that is `(if c a b)`, a and b I64 constants within a
+ * byte (a count-where, `(sum (if (> x y) 1 0))`): the condition's BOOL
+ * mapped to a U8 of a and b, in place when the vector is ours alone.  A
+ * byte per row where the if's I64 took eight.  The U8 sum keeps the I64
+ * sum's state and its shared update, so the grouping takes the same route
+ * and emits its groups in the same order; a mean is left alone (its U8
+ * state is narrower than the I64 one, which can move the route).
  * 1 done (*out), 0 not such an input (or a condition the bridge leaves to
  * the legacy route with no error: the if as a whole is tried as before),
- * -1 the condition's error in *cerr. */
+ * -1 the condition's error in *cerr.  ray_group_if_bytes counts the
+ * groupings v2 ran with such an input. */
 _Atomic(uint64_t) ray_group_if_bytes = 0;
 
 typedef struct { const uint8_t* src; uint8_t* dst; uint8_t tv, ev; } grp_if_byte_ctx_t;
@@ -17268,7 +17271,6 @@ static int grp_if_byte_input(ray_graph_t* g, ray_t* tbl, ray_op_t* in, int64_t n
     if (pool_cancelled(pool)) { ray_release(u); *cerr = ray_error("cancel", NULL); return -1; }
     u->type = RAY_U8;
     u->attrs &= (uint8_t)~RAY_ATTR_SORTED;
-    atomic_fetch_add_explicit(&ray_group_if_bytes, 1, memory_order_relaxed);
     *out = u;
     return 1;
 }
@@ -17347,6 +17349,7 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (fp && agg_v2_parallel_wide(g, op, tbl, kt, it)) return NULL;
     }
     bool ok = true;
+    uint32_t n_bytes = 0;  /* sum inputs taken as bytes (grp_if_byte_input) */
     for (uint32_t k = 0; k < nkk && ok; k++) {
         ray_op_t* kn = op_node(g, ext->keys[k]);
         if (kn->opcode == OP_SCAN) continue;
@@ -17383,11 +17386,10 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (grp_synth_name(tbl, "_e", a, names[a], sizeof(names[a])) < 0) { ok = false; break; }
         /* the input of a sum or a mean: a per-code value of constants
          * within a byte as a U8, as the legacy path takes it
-         * (ray_str_code_narrow_set) */
+         * (ray_str_code_narrow_set); a sum's byte-armed if as a U8 */
         uint16_t ak = ext->agg_ops[a];
-        int byte = ak == OP_SUM || ak == OP_AVG
-                 ? grp_if_byte_input(g, tbl, in, nrows, &synth[a], &cerr) : 0;
-        if (byte) { ok = byte > 0; continue; }
+        int byte = ak == OP_SUM ? grp_if_byte_input(g, tbl, in, nrows, &synth[a], &cerr) : 0;
+        if (byte) { ok = byte > 0; n_bytes += ok; continue; }
         in = op_node(g, ext->agg_ins[a]);   /* node creation may move g->nodes */
         ray_str_code_narrow_set(ak == OP_SUM || ak == OP_AVG ? in : NULL);
         ok = grp_expr_materialize(g, tbl, in, nrows, false, &synth[a], &cerr);
@@ -17467,8 +17469,11 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         }
     }
     ray_t* result = NULL;
-    if (ok && agg_v2_can_handle(g, op2, sub))
+    if (ok && agg_v2_can_handle(g, op2, sub)) {
         result = exec_group_v2(g, op2, sub, group_limit);
+        if (n_bytes && result && !RAY_IS_ERR(result))
+            atomic_fetch_add_explicit(&ray_group_if_bytes, n_bytes, memory_order_relaxed);
+    }
     /* an xbar key grouped on its quotient comes back as its buckets */
     for (uint32_t k = 0; k < nkk && result && !RAY_IS_ERR(result); k++) {
         if (!kxb[k]) continue;

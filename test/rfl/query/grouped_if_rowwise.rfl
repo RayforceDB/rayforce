@@ -311,7 +311,9 @@ n -- 1
 (Q (select {from: W by: g q: (avg (if (> x y) 7 200))}) 'g) -- (Q (select {from: Wz by: g q: (avg z2)}) 'g)
 (Q (select {from: W by: g q: (sum (if (> x y) 1 0)) where: (> x 50)}) 'g) -- (Q (select {from: Wz by: g q: (sum z1) where: (> x 50)}) 'g)
 (Q (select {from: W by: g q: (sum (if h 1 0))}) 'g) -- (Q (select {from: Wz by: g q: (sum zh)}) 'g)
-(- (ib) i0) -- 5
+;; four sums; a mean keeps the if's I64 (its byte state is narrower, which
+;; could move its route)
+(- (ib) i0) -- 4
 ;; the BOOL column the last one read is left as it was
 (at W 'h) -- (== 0 (% (til 30000) 3))
 (type (at (select {from: W by: g q: (sum (if (> x y) 1 0))}) 'q)) -- 'I64
@@ -319,3 +321,17 @@ n -- 1
 (set i0 (ib))
 (Q (select {from: W by: g q: (sum (if (> x y) 256 0))}) 'g) -- (* 256 (Q (select {from: Wz by: g q: (sum z1)}) 'g))
 (- (ib) i0) -- 0
+;; a wide key (range past the row count): the byte sum takes the I64 sum's
+;; route, the shared slab, so the groups come in the same order, ascending
+;; by key; compared as they come, not re-sorted
+(set n 300000)
+(set K (table [k x y] (list (* 5 (% (* 7919 (til n)) n)) (% (til n) 13) (% (til n) 7))))
+(set Kz (update {from: K z: (if (> x y) 1 0)}))
+(set i0 (ib))
+(set A (select {from: K by: k q: (sum (if (> x y) 1 0))}))
+(- (ib) i0) -- 1
+(set B (select {from: Kz by: k q: (sum z)}))
+(at A 'k) -- (at B 'k)
+(at A 'q) -- (at B 'q)
+(all (== (at A 'k) (asc (at A 'k)))) -- true
+(sum (at A 'q)) -- (sum (> (at K 'x) (at K 'y)))
