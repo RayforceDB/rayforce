@@ -755,6 +755,12 @@ typedef struct ray_op_ext {
              * probability bits in this int64 slot.  NULL for groups
              * whose aggs all take no scalar param. */
             int64_t*    agg_k;
+            /* Bit a set: agg a's input is a U8 that stands for an I64
+             * (the expression bridge's sum of a byte-armed if), whose
+             * plan is the I64 input's: its kernel features and, in the
+             * payload a route compares, eight bytes a row.  Aggs past
+             * the 64th are never so marked. */
+            uint64_t    agg_i64_bytes;
         };
         struct {               /* OP_SORT: multi-column sort */
             uint32_t*  columns;     /* node ids */

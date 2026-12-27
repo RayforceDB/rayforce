@@ -17349,7 +17349,8 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (fp && agg_v2_parallel_wide(g, op, tbl, kt, it)) return NULL;
     }
     bool ok = true;
-    uint32_t n_bytes = 0;  /* sum inputs taken as bytes (grp_if_byte_input) */
+    uint64_t i64_bytes = 0;   /* sum inputs taken as bytes (grp_if_byte_input) */
+    uint32_t n_bytes = 0;
     for (uint32_t k = 0; k < nkk && ok; k++) {
         ray_op_t* kn = op_node(g, ext->keys[k]);
         if (kn->opcode == OP_SCAN) continue;
@@ -17388,8 +17389,13 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
          * within a byte as a U8, as the legacy path takes it
          * (ray_str_code_narrow_set); a sum's byte-armed if as a U8 */
         uint16_t ak = ext->agg_ops[a];
-        int byte = ak == OP_SUM ? grp_if_byte_input(g, tbl, in, nrows, &synth[a], &cerr) : 0;
-        if (byte) { ok = byte > 0; n_bytes += ok; continue; }
+        /* (marked on the shadow group's agg_i64_bytes: the first 64) */
+        int byte = ak == OP_SUM && a < 64 ? grp_if_byte_input(g, tbl, in, nrows, &synth[a], &cerr) : 0;
+        if (byte) {
+            ok = byte > 0;
+            if (ok) { i64_bytes |= UINT64_C(1) << a; n_bytes++; }
+            continue;
+        }
         in = op_node(g, ext->agg_ins[a]);   /* node creation may move g->nodes */
         ray_str_code_narrow_set(ak == OP_SUM || ak == OP_AVG ? in : NULL);
         ok = grp_expr_materialize(g, tbl, in, nrows, false, &synth[a], &cerr);
@@ -17465,14 +17471,15 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             else
                 op2 = ray_group(g, keys, ext->n_keys, ext->agg_ops, ins,
                                 ext->n_aggs);
-            if (!op2) ok = false;
+            /* the byte inputs plan as the I64 ones they stand for */
+            ray_op_ext_t* x2 = op2 ? find_ext(g, op2->id) : NULL;
+            if (x2) x2->agg_i64_bytes = i64_bytes;
+            else ok = false;
         }
     }
     ray_t* result = NULL;
     if (ok && agg_v2_can_handle(g, op2, sub)) {
         result = exec_group_v2(g, op2, sub, group_limit);
-        if (n_bytes && result && !RAY_IS_ERR(result))
-            atomic_fetch_add_explicit(&ray_group_if_bytes, n_bytes, memory_order_relaxed);
     }
     /* an xbar key grouped on its quotient comes back as its buckets */
     for (uint32_t k = 0; k < nkk && result && !RAY_IS_ERR(result); k++) {
@@ -17503,6 +17510,10 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (ksynth[k]) ray_release(ksynth[k]);
     if (sub) { ray_graph_unbind_table(g, sub); ray_release(sub); }
     if (cerr) return cerr;
+    /* counted once, on the run whose answer stands (an xbar key sent back
+     * to be grouped as written runs again) */
+    if (n_bytes && result && !RAY_IS_ERR(result))
+        atomic_fetch_add_explicit(&ray_group_if_bytes, n_bytes, memory_order_relaxed);
     return result;   /* NULL → legacy path */
 }
 

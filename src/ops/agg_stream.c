@@ -1307,28 +1307,36 @@ static void sum_u8_native_update(void* base, size_t stride, const uint32_t* gids
     });
 }
 
+static const agg_vtable_t SUM_U8_NATIVE = {
+    .state_size = sizeof(sum_i64_state), .kind = ACC_STREAMING, .out_type = RAY_I64,
+    .init = sum_i64_init, .update_batch = sum_u8_native_update,
+    .merge = sum_i64_merge, .finalize = sum_i64_final, .finalize_value = sum_i64_final_value,
+};
+
+/* The sum of a U8 that stands for an I64 input (agg_resolve_sum_u8_i64):
+ * SUM_U8_NATIVE with sum_i64_shared's concurrent form, so its plans are
+ * the I64 sum's. */
 #if ATOMIC_LLONG_LOCK_FREE == 2
-/* Concurrent form of sum_u8_native_update, as sum_i64_shared: a byte input
- * (per-code values, a byte-armed if) admits the routes an I64 one does. */
-static void sum_u8_native_shared(void* base, size_t stride, const uint32_t* gids,
-                                 const void* vals, const ray_valid_t* valid, int64_t n) {
+static void sum_u8_i64_shared(void* base, size_t stride, const uint32_t* gids,
+                              const void* vals, const ray_valid_t* valid, int64_t n) {
     const uint8_t* d = (const uint8_t*)vals;
     AGG_UPDATE_LOOP(valid, n, {
         __atomic_fetch_add(&((sum_i64_state*)((char*)base + (size_t)gids[i]*stride))->sum,
                            (int64_t)d[i], __ATOMIC_RELAXED);
     });
 }
-#define SUM_U8_SHARED .update_shared = sum_u8_native_shared, .shared_add = true,
+#define SUM_U8_I64_SHARED .update_shared = sum_u8_i64_shared, .shared_add = true,
 #else
-#define SUM_U8_SHARED
+#define SUM_U8_I64_SHARED
 #endif
 
-static const agg_vtable_t SUM_U8_NATIVE = {
+static const agg_vtable_t SUM_U8_I64 = {
     .state_size = sizeof(sum_i64_state), .kind = ACC_STREAMING, .out_type = RAY_I64,
     .init = sum_i64_init, .update_batch = sum_u8_native_update,
     .merge = sum_i64_merge, .finalize = sum_i64_final, .finalize_value = sum_i64_final_value,
-    SUM_U8_SHARED
+    SUM_U8_I64_SHARED
 };
+const agg_vtable_t* agg_resolve_sum_u8_i64(void) { return &SUM_U8_I64; }
 
 static void min_i16_native_update(void* base, size_t stride, const uint32_t* gids,
                            const void* vals, const ray_valid_t* valid,
