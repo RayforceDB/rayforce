@@ -1018,6 +1018,65 @@ int pool_child_spawn_fails(int argc, char** argv) { (void)argc; (void)argv; retu
 #endif
 
 /* --------------------------------------------------------------------------
+ * Test: a collection right after a pool is made, before its workers are up,
+ * under the freed-block detector (RAY_DFD=1, debug builds).
+ *
+ * The pool is handed out before its workers start, and a worker starting on
+ * a fresh heap registers it before its freelists are set up.  The
+ * detector's freelist walk at GC entry used to visit every registered heap,
+ * so a collection in that window read a zeroed freelist head and reported a
+ * NULL link.  It walks only the heaps the collection works on: this
+ * thread's, and the workers' once they are published.
+ * -------------------------------------------------------------------------- */
+
+#if !defined(_WIN32)
+/* Child (test_child_spawn, RAY_DFD=1): rounds of a global pool whose workers
+ * start on fresh heaps (the heaps the last round's workers left go to a pool
+ * held to the end), collected again and again from the moment it is made
+ * until every worker has published its heap.  0 when nothing was reported
+ * (a report aborts). */
+int pool_child_early_gc(int argc, char** argv) {
+    (void)argc; (void)argv;
+    if (!getenv("RAY_DFD")) return 20;
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    if (!rt) return 21;
+    enum { ROUNDS = 48, W = 8 };
+    static ray_pool_t held[ROUNDS];
+    int made = 0, rc = 0;
+    int64_t until = ray_profile_now_ns() + (int64_t)60 * 1000000000;
+    for (int r = 0; r < ROUNDS && rc == 0; r++) {
+        ray_pool_destroy();
+        if (ray_pool_create(&held[made], W) != RAY_OK) { rc = 22; break; }
+        made++;
+        if (ray_pool_init_total(W + 1) != RAY_OK) { rc = 23; break; }
+        ray_pool_t* p = ray_pool_get();
+        for (uint32_t i = 0; i < p->n_workers && rc == 0; i++)
+            while (!atomic_load_explicit(&p->worker_heaps[i], memory_order_acquire)) {
+                ray_heap_gc();
+                if (ray_profile_now_ns() > until) { rc = 24; break; }
+            }
+        ray_heap_gc();
+    }
+    ray_pool_destroy();
+    for (int i = 0; i < made; i++) ray_pool_free(&held[i]);
+    ray_runtime_destroy(rt);
+    return rc;
+}
+#endif
+
+static test_result_t test_pool_early_gc(void) {
+#if defined(_WIN32) || !defined(DEBUG)
+    SKIP("the detector is in POSIX debug builds");
+#else
+    setenv("RAY_DFD", "1", 1);
+    int rc = test_child_run("pool/early_gc", NULL);
+    unsetenv("RAY_DFD");
+    TEST_ASSERT_FMT(rc == 0, "early collection: child status %d (134: the detector aborted)", rc);
+    PASS();
+#endif
+}
+
+/* --------------------------------------------------------------------------
  * Test: ray_pool_free(NULL) is a no-op (covers the early-return guard).
  * -------------------------------------------------------------------------- */
 
@@ -2942,6 +3001,7 @@ const test_entry_t pool_entries[] = {
     { "pool/init_total",            test_pool_init_total,       NULL, NULL },
     { "pool/workers_started",       test_pool_workers_started,  NULL, NULL },
     { "pool/start_adopts_before_handout", test_pool_start_adopts_before_handout, NULL, NULL },
+    { "pool/early_gc",              test_pool_early_gc,         NULL, NULL },
 #if defined(__linux__)
     { "pool/sk_spawn_fails",        test_pool_sk_spawn_fails,   NULL, NULL },
 #endif

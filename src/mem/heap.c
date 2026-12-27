@@ -233,10 +233,6 @@ void ray_dfd_check_live(const void* p, const char* who) {
     if (p && dfd_contains(p)) dfd_report(who, p);
 }
 
-/* Walk every freelist of every registered heap; abort on NULL links or
- * cycles.  Called at GC entry so corruption is caught at the same point
- * the release build crashes (issue #240), but deterministically. */
-static void dfd_validate_freelists(void);
 #else
 #define dfd_add(p)              ((void)0)
 #define dfd_remove(p)           ((void)0)
@@ -3707,28 +3703,30 @@ void ray_heap_destroy(void) {
  * blocks — so the whole pass is gone. */
 
 #ifdef DEBUG
-static void dfd_validate_freelists(void) {
-    if (!dfd_enabled()) return;
-    for (int hid = 0; hid < RAY_HEAP_REGISTRY_SIZE; hid++) {
-        ray_heap_t* gh = ray_heap_registry[hid];
-        if (!gh) continue;
-        for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
-            ray_fl_head_t* fh = &gh->freelist[ord];
-            ray_t* blk = fh->fl_next;
-            int64_t steps = 0;
-            while (blk != (ray_t*)fh) {
-                if (!blk) {
-                    fprintf(stderr, "\n=== DFD: NULL link in heap %u freelist order %d ===\n",
-                            gh->id, ord);
-                    dfd_report("freelist NULL link", NULL);
-                }
-                if (++steps > (int64_t)1e8) {
-                    fprintf(stderr, "\n=== DFD: cycle in heap %u freelist order %d ===\n",
-                            gh->id, ord);
-                    dfd_report("freelist cycle", blk);
-                }
-                blk = blk->fl_next;
+/* Walk every freelist of `gh`; abort on NULL links or cycles.  Run at GC
+ * entry on the heaps the collection works on (heap_each_owned), so
+ * corruption is caught at the same point the release build crashes (issue
+ * #240), but deterministically.  Not on every registered heap: another
+ * may be its owner's to allocate from right now, or a starting worker's
+ * not yet initialised (registered before its freelists are set up). */
+static void dfd_validate_freelists(ray_heap_t* gh, void* ctx) {
+    (void)ctx;
+    for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
+        ray_fl_head_t* fh = &gh->freelist[ord];
+        ray_t* blk = fh->fl_next;
+        int64_t steps = 0;
+        while (blk != (ray_t*)fh) {
+            if (!blk) {
+                fprintf(stderr, "\n=== DFD: NULL link in heap %u freelist order %d ===\n",
+                        gh->id, ord);
+                dfd_report("freelist NULL link", NULL);
             }
+            if (++steps > (int64_t)1e8) {
+                fprintf(stderr, "\n=== DFD: cycle in heap %u freelist order %d ===\n",
+                        gh->id, ord);
+                dfd_report("freelist cycle", blk);
+            }
+            blk = blk->fl_next;
         }
     }
 }
@@ -4434,12 +4432,12 @@ void ray_heap_gc(void) {
     ray_parted_cache_prune();
     ray_heap_t* h = ray_tl_heap;
     if (!h) return;
-#ifdef DEBUG
-    dfd_validate_freelists();
-#endif
 
     bool safe = (atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) == 0);
     bool workers = safe && heap_make_room_workers_ok();
+#ifdef DEBUG
+    if (dfd_enabled()) heap_each_owned(workers, dfd_validate_freelists, NULL);
+#endif
 
     /* Pass 1: take back whatever other threads freed to us, and fold the
      * slab caches back into the freelists.  The drain needs no idle-worker
