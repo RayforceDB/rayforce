@@ -1254,6 +1254,14 @@ still make the range:
   function such as `sums`, and `by:`
   ([#3161](https://github.com/RayforceDB/rayforce/issues/3161)).
 
+**Migration for filtered parted tables ([#3297](https://github.com/RayforceDB/rayforce/issues/3297)).**
+If `P` has rows but `where:` keeps none, a row arm such as `x` makes
+`(select {r: (if (> (max x) 3) x (sum (til A))) from: P where: (> x 9)})`
+return zero rows, just as on an in-memory table. With `A` set to `16`,
+this used to return `[120]` on a parted table. If you need one value even
+when the filter matches nothing, use scalar arms, for example `(max x)`
+instead of `x`. An already empty source still gives `[120]` in this example.
+
 An arm taken that is a written vector, `[7 8]`, or an
 elementwise builtin's call of written values, including nested scalar
 arithmetic such as `(+ [1 2] (+ 1 2))`, is that whole
