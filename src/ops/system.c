@@ -1676,8 +1676,10 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
         { "sort-perpart-runs",  17, ray_sort_perpart_runs()    },
         { "window-perpart-runs", 19, ray_window_perpart_runs() },
         { "join-perpart-runs",   17, ray_join_perpart_runs()   },
-        /* left joins answered as a lookup over distinct right keys */
+        /* left joins answered as a lookup over distinct right keys, and
+         * grouped sum / mean inputs (if c a b) taken a byte a row */
         { "join-left-lookups",   17, (int64_t)ray_join_left_lookups },
+        { "group-if-bytes",      14, (int64_t)ray_group_if_bytes },
         { "sym-map-runs",        12, ray_string_sym_map_runs() },
         { "sym-map-row-runs",    16, ray_string_sym_map_row_runs() },
         { "sym-map-same-runs",   17, ray_string_sym_map_same_runs() },

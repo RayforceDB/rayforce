@@ -297,3 +297,25 @@ n -- 1
 (set P 0)
 (set S 0)
 (.sys.exec "rm -rf /tmp/rfl_grouped_if_rowwise/") -- 0
+
+;; ── a count-where: (sum (if c a b)), a and b constants within a byte ──────
+;; The condition is read a byte a row ((.sys.mem)'s group-if-bytes), not as
+;; the if's eight; the answers are those of the same values written into a
+;; column first.
+(set ib (fn [] (at (.sys.mem) 'group-if-bytes)))
+(set W (table [g x y h] (list (take ['a 'b 'c] 30000) (% (* 7 (til 30000)) 101) (% (til 30000) 37) (== 0 (% (til 30000) 3)))))
+(set Wz (update {from: W z1: (if (> x y) 1 0) z2: (if (> x y) 7 200) zh: (if h 1 0)}))
+(set i0 (ib))
+(Q (select {from: W by: g q: (sum (if (> x y) 1 0))}) 'g) -- (Q (select {from: Wz by: g q: (sum z1)}) 'g)
+(Q (select {from: W by: g q: (sum (if (> x y) 7 200))}) 'g) -- (Q (select {from: Wz by: g q: (sum z2)}) 'g)
+(Q (select {from: W by: g q: (avg (if (> x y) 7 200))}) 'g) -- (Q (select {from: Wz by: g q: (avg z2)}) 'g)
+(Q (select {from: W by: g q: (sum (if (> x y) 1 0)) where: (> x 50)}) 'g) -- (Q (select {from: Wz by: g q: (sum z1) where: (> x 50)}) 'g)
+(Q (select {from: W by: g q: (sum (if h 1 0))}) 'g) -- (Q (select {from: Wz by: g q: (sum zh)}) 'g)
+(- (ib) i0) -- 5
+;; the BOOL column the last one read is left as it was
+(at W 'h) -- (== 0 (% (til 30000) 3))
+(type (at (select {from: W by: g q: (sum (if (> x y) 1 0))}) 'q)) -- 'I64
+;; an arm out of the byte's range keeps the if's own column
+(set i0 (ib))
+(Q (select {from: W by: g q: (sum (if (> x y) 256 0))}) 'g) -- (* 256 (Q (select {from: Wz by: g q: (sum z1)}) 'g))
+(- (ib) i0) -- 0
