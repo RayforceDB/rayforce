@@ -1,0 +1,39 @@
+;; #3290: a later arithmetic projection reading an earlier one-value output
+;; by its public name, beside a helper's reduction of a free vector, gives
+;; the same answer whatever the local is called, and whether the vector is
+;; a local, a global or a literal.  test_compile.c checks that each runs
+;; over the whole column rather than one scalar add per row.
+(set t (table [v] (list [1 2 3 4])))
+(set ts (table [v a sy] (list [1 2 3 4] [10 20 30 40] ['x 'y 'x 'y])))
+(set tot (fn [x] (sum x)))
+(set gv [7 8 9])
+((fn [a] (value (select {a: (sum v) q: (+ v a) s: (sum (tot a)) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [24 24 24 24])
+((fn [zz] (value (select {a: (sum v) q: (+ v a) s: (sum (tot zz)) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [24 24 24 24])
+(value (select {a: (sum v) q: (+ v a) s: (sum (tot gv)) from: t})) -- (list [10 10 10 10] [11 12 13 14] [24 24 24 24])
+(value (select {a: (sum v) q: (+ v a) s: (sum (tot [7 8 9])) from: t})) -- (list [10 10 10 10] [11 12 13 14] [24 24 24 24])
+((fn [a] (value (select {a: (sum v) q: (+ v a) s: (sum (tot a)) where: (>= v 0) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [24 24 24 24])
+((fn [zz] (value (select {a: (sum v) q: (+ v a) s: (sum (tot zz)) where: (>= v 0) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [24 24 24 24])
+(value (select {a: (sum v) q: (+ v a) s: (sum (tot gv)) where: (>= v 0) from: t})) -- (list [10 10 10 10] [11 12 13 14] [24 24 24 24])
+(value (select {a: (sum v) q: (+ v a) s: (sum (tot [7 8 9])) where: (>= v 0) from: t})) -- (list [10 10 10 10] [11 12 13 14] [24 24 24 24])
+;; a where: that drops rows: the output and the projection read the kept rows
+((fn [zz] (value (select {a: (sum v) q: (+ v a) s: (sum (tot zz)) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [24 24])
+((fn [a] (value (select {a: (sum v) q: (+ v a) s: (sum (tot a)) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [24 24])
+(value (select {a: (sum v) q: (* (- v a) 2) s: (sum (tot gv)) where: (> v 2) from: t})) -- (list [7 7] [-8 -6] [24 24])
+;; the output shadows a source column of its name; before it, the column is read
+((fn [zz] (value (select {a: (sum v) q: (+ v a) s: (sum (tot zz)) from: ts}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [24 24 24 24])
+((fn [zz] (value (select {a: (sum a) q: (+ v a) s: (sum (tot zz)) from: ts}))) [7 8 9]) -- (list [100 100 100 100] [101 102 103 104] [24 24 24 24])
+((fn [zz] (value (select {q: (+ v a) a: (sum v) s: (sum (tot zz)) from: ts}))) [7 8 9]) -- (list [11 22 33 44] [10 10 10 10] [24 24 24 24])
+;; a local and an output of one name: the projection reads the output
+((fn [a zz] (value (select {a: (sum v) q: (+ v a) s: (sum (tot zz)) from: t}))) 1000 [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [24 24 24 24])
+;; an effectful helper still runs once per select; its one value is spread
+;; over the rows it reads (#1682)
+(set hits 0)
+(set fx (fn [x] (set hits (+ hits 1)) (sum x)))
+((fn [zz] (value (select {a: (sum v) q: (+ v a) s: (sum (fx zz)) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [96 96 96 96])
+hits -- 1
+((fn [zz] (value (select {a: (sum v) q: (+ v a) s: (sum (fx zz)) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [48 48])
+hits -- 2
+;; errors and non-numeric operands keep their own route and answer
+((fn [zz] (value (select {a: (first sy) q: (+ v a) s: (sum (tot zz)) from: ts}))) [7 8 9]) !- type
+((fn [zz] (value (select {a: (sum v) q: (+ (+ v a) 'x) s: (sum (tot zz)) from: t}))) [7 8 9]) !- type
+((fn [zz] (at (select {a: (sum v) q: (+ v gv) s: (sum (tot zz)) from: t}) 'q)) [7 8 9]) -- (list [8 9 10] [9 10 11] [10 11 12] [11 12 13])

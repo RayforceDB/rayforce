@@ -76,7 +76,14 @@ static inline int64_t ts_time_ns(int64_t ns, int64_t ms, bool add) {
     return (int64_t)(add ? (uint64_t)ns + t : (uint64_t)ns - t);
 }
 
+#ifdef DEBUG
+/* Test seam: ray_add_fn calls on two atoms (#3290). */
+_Thread_local uint64_t ray_add_atom_calls_for_test;
+#endif
 ray_t* ray_add_fn(ray_t* a, ray_t* b) {
+#ifdef DEBUG
+    if (a && b && ray_is_atom(a) && ray_is_atom(b)) ray_add_atom_calls_for_test++;
+#endif
     if (ray_has_timespan(a) || ray_has_timespan(b)) return ray_timespan_binary(OP_ADD, a, b);
     if ((a && RAY_IS_PARTED(a->type)) || (b && RAY_IS_PARTED(b->type)))
         return atomic_map_binary_op(ray_add_fn, OP_ADD, a, b);
