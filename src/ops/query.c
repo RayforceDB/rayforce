@@ -56100,6 +56100,7 @@ typedef struct {
      * yet asked, 1 none, -1 one (fv_share_ok) */
     ray_t*         src;
     int8_t         pure;
+    form_notes_t*  unchanged;  /* one keyless substitution walk without helper notes */
 } fv_cols_t;
 
 static void fv_cols_free(fv_cols_t* fc) {
@@ -56866,7 +56867,22 @@ static __attribute__((noinline)) bool fv_share_ok(ray_t* v, ray_t* tbl, fv_cols_
     return ok;
 }
 static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
-    if (RAY_LIKELY(!form_shared(e))) return fv_subst_form(e, tbl, rows, fc);
+    if (RAY_LIKELY(!e || e->type != RAY_LIST || __atomic_load_n(&e->rc, __ATOMIC_RELAXED) <= 1))
+        return fv_subst_form(e, tbl, rows, fc);
+    /* A list built before select can be shared without any helper reads
+     * (#3327). Count candidates during substitution. Only remember forms
+     * left intact, so each rewrite still gets its own text downstream. */
+    form_notes_t* f = fc->unchanged;
+    if (f) {
+        if (++f->met <= FORM_NOTES_PLAIN) return fv_subst_form(e, tbl, rows, fc);
+        uintptr_t key = fc->agg_vf ? (uintptr_t)fc->agg_vf : (uintptr_t)fc;
+        int64_t at = fv_subst_at(e, rows, fc), found;
+        if (form_note_get(f, e, key, at, &found)) { ray_retain(e); return e; }
+        ray_t* v = fv_subst_form(e, tbl, rows, fc);
+        if (v == e) form_note_put(f, e, key, at, 1);
+        return v;
+    }
+    if (g_form_reads < FORM_READS) return fv_subst_form(e, tbl, rows, fc);
     fv_walk_t w = { tbl, fc, false };
     ray_t* v = form_once_text(e, fc->agg_vf ? (const void*)fc->agg_vf : (const void*)fc, fv_subst_at(e, rows, fc),
                               fv_subst_walk, &w);
@@ -56879,11 +56895,25 @@ static ray_t* fv_subst(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
 /* fv_subst of a whole output: once a text holds forms shared (FORM_READS),
  * one walk's notes, so a form met under two arms is written once. */
 static ray_t* fv_subst_text(ray_t* x, ray_t* tbl, bool rows, fv_cols_t* fc) {
-    if (RAY_LIKELY(g_form_reads < FORM_READS)) return fv_subst(x, tbl, rows, fc);
+    if (RAY_LIKELY(g_form_reads < FORM_READS)) {
+        if (fc->by || fc->upd) return fv_subst(x, tbl, rows, fc);
+        form_notes_t notes = { 0 }, *up = fc->unchanged;
+        fc->unchanged = &notes;
+        ray_t* v = fv_subst_form(x, tbl, rows, fc);
+        fc->unchanged = up;
+        form_notes_free(&notes);
+        return v;
+    }
     fv_walk_t w = { tbl, fc, false };
     return (ray_t*)(intptr_t)form_notes_open(x, fv_subst_at(x, rows, fc), fv_subst_walk, &w, true);
 }
+#ifdef DEBUG
+_Thread_local uint64_t ray_fv_subst_visits_for_test;
+#endif
 static ray_t* fv_subst_form(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
+#ifdef DEBUG
+    ray_fv_subst_visits_for_test++;
+#endif
     ray_t* b = rows ? fv_value(e, tbl, fc) : NULL;
 
     if (b) {

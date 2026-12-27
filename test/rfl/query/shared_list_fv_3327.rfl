@@ -1,0 +1,15 @@
+;; One list at each level, read twice. compile/shared_list_fv_3327
+;; counts the planning visits. Evaluation still sees both occurrences.
+(set t (table [v] (list [1 2 3])))
+(set twice (fn [e i] (list '+ e e)))
+(set quoted (fn [d] (dict ['r 'k 'from] (list (list 'count (list 'take (as 'SYMBOL "v") (list 'eval (list 'quote d)))) 7 t))))
+(set d (fold twice (parse "(+ 0 0)") (til 10)))
+(at (eval (list 'select (dict ['r 'k 'from] (list d 7 t)))) 'r) -- [0 0 0]
+(at (eval (list 'select (quoted d))) 'r) -- [0]
+
+(set C 0)
+(set d (fold twice (parse "(do (set C (+ C 1)) 0)") (til 7)))
+(at (eval (list 'select (quoted d))) 'r) -- [0]
+C -- 128
+(set d (fold twice (parse "(+ missingLeft missingRight)") (til 7)))
+(try (eval (list 'select (quoted d))) (fn [e] (at e 'msg))) -- "'missingLeft' undefined"
