@@ -975,6 +975,38 @@ static ray_t* agg_list_not_numeric(ray_t** e, int64_t n, ray_t* el,
     return ray_error("type", "%s: list elements must be numeric, got %s", name, ray_type_name(el->type));
 }
 
+/* A LIST cell that is a vector of numbers (a group's rows, a picked cell):
+ * sum names it as a vector, so its type error says the list wants numeric
+ * atoms rather than reading as if the cell were not numeric (#3305). */
+static bool sum_list_cell_is_num_vec(ray_t* el) {
+    switch (el->type) {
+    case RAY_I64: case RAY_F64: case RAY_F32: case RAY_I16:
+    case RAY_I32: case RAY_U8:  case RAY_BOOL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* sum's LIST type error for cell `el`, which is not a number; off the
+ * summing loop's success path. */
+__attribute__((noinline, cold))
+static ray_t* sum_list_cell_error(ray_t* el) {
+    if (sum_list_cell_is_num_vec(el))
+        return ray_error("type", "sum: list elements must be numeric atoms, got %s vector",
+                         ray_type_name(el->type));
+    return ray_error("type", "sum: list elements must be numeric, got %s", ray_type_name(el->type));
+}
+
+/* First cell of sum's LIST not a number.  A numeric vector cannot start a
+ * list of temporal atoms, so it is named at once; any other cell goes to
+ * the shared temporal fallback, which answers or raises its own error. */
+__attribute__((noinline, cold))
+static ray_t* sum_list_first_not_numeric(ray_t** e, int64_t n) {
+    if (sum_list_cell_is_num_vec(e[0])) return sum_list_cell_error(e[0]);
+    return agg_list_not_numeric(e, n, e[0], ray_sum_fn, "sum");
+}
+
 ray_t* ray_sum_fn(ray_t* x) {
     if (x->type == RAY_TIMESPAN) {
         ray_t* counts = ray_vec_from_raw(RAY_I64, ray_data(x), x->len);
@@ -1045,12 +1077,12 @@ ray_t* ray_sum_fn(ray_t* x) {
     int64_t len = ray_len(x);
     if (len == 0) return make_i64(0);
     ray_t** elems = (ray_t**)ray_data(x);
-    if (!is_numeric(elems[0])) return agg_list_not_numeric(elems, len, elems[0], ray_sum_fn, "sum");
+    if (!is_numeric(elems[0])) return sum_list_first_not_numeric(elems, len);
     int has_float = 0;
     double fsum = 0.0;
     int64_t isum = 0;
     for (int64_t i = 0; i < len; i++) {
-        if (!is_numeric(elems[i])) return ray_error("type", "sum: list elements must be numeric, got %s", ray_type_name(elems[i]->type));
+        if (!is_numeric(elems[i])) return sum_list_cell_error(elems[i]);
         if (RAY_ATOM_IS_NULL(elems[i])) {
             if (elems[i]->type == -RAY_F64 || elems[i]->type == -RAY_F32) has_float = 1;
             continue;
