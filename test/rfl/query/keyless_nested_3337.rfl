@@ -1,0 +1,105 @@
+;; @also-unfused
+;; #3337. Inner calls see kept columns. Only an atom repeats.
+(set t (table [v x] (list [1 2 3 4] ['a 'b 'c 'd])))
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [4]
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [4]
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [4 4 4 4]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [14641]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [14641]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [14641]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [14641 14641 14641 14641]
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 2)}) 'r) -- [2 2]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) from: t where: (> v 2)}) 'r) -- [64]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 2)}) 'r) -- [64]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 2)}) 'r) -- [64]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 2)}) 'r) -- [64 64]
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) from: t where: (> v 4)}) 'r) -- [0]
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 4)}) 'r) -- [0]
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 4)}) 'r) -- [0]
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 4)}) 'r) -- []
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) from: t where: (> v 4)}) 'r) -- [1]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 4)}) 'r) -- [1]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 4)}) 'r) -- [1]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 4)}) 'r) -- []
+
+;; The constructor makes a real vector, even over zero rows.
+(at (select {r: (count (+ (sum v) (enlist 1 2 3))) from: t}) 'r) -- [3]
+(at (select {r: (count (+ (sum v) (enlist 1 2 3))) k: 7 from: t}) 'r) -- [3]
+(at (select {r: (count (+ (sum v) (enlist 1 2 3))) m: (max v) from: t}) 'r) -- [3]
+(at (select {r: (count (+ (sum v) (enlist 1 2 3))) w: v from: t}) 'r) -- [3 3 3 3]
+(at (select {r: (prod (+ (sum v) (enlist 1 2 3))) from: t}) 'r) -- [1716]
+(at (select {r: (prod (+ (sum v) (enlist 1 2 3))) k: 7 from: t}) 'r) -- [1716]
+(at (select {r: (prod (+ (sum v) (enlist 1 2 3))) m: (max v) from: t}) 'r) -- [1716]
+(at (select {r: (prod (+ (sum v) (enlist 1 2 3))) w: v from: t}) 'r) -- [1716 1716 1716 1716]
+(at (select {r: (prod (+ (sum v) (enlist 1 2 3))) from: t where: (> v 4)}) 'r) -- [6]
+(at (select {r: (prod (+ (sum v) (enlist 1 2 3))) k: 7 from: t where: (> v 4)}) 'r) -- [6]
+
+;; A one-element vector is still a vector.
+(at (select {r: (prod (+ (sum v) (enlist (+ 1 0)))) from: t}) 'r) -- [11]
+(at (select {r: (count (+ (sum v) (enlist 1))) k: 7 from: t}) 'r) -- [1]
+
+;; The first error belongs to sum.
+(try (select {r: (prod (+ (sum x) (sum (enlist 1)))) from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (select {r: (prod (+ (sum x) (sum (enlist 1)))) k: 7 from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (select {r: (prod (+ (sum x) (sum (enlist 1)))) m: (max v) from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (select {r: (prod (+ (sum x) (sum (enlist 1)))) w: v from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+
+(try (select {r: (prod (+ (sum x) (sum (enlist 1)))) from: t}) (fn [e] (get e 'code))) -- 'type
+
+;; One effect per occurrence, including an empty selection.
+(set Z 0)
+(at (select {r: (prod (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) from: t}) 'r) -- [14641]
+Z -- 1
+(at (select {r: (prod (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) k: 7 from: t}) 'r) -- [14641]
+Z -- 2
+(at (select {r: (prod (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) m: (max v) from: t}) 'r) -- [14641]
+Z -- 3
+(at (select {r: (prod (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) w: v from: t}) 'r) -- [14641 14641 14641 14641]
+Z -- 4
+(at (select {r: (prod (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) from: t where: (> v 4)}) 'r) -- [1]
+Z -- 5
+(at (select {r: (prod (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) k: 7 from: t where: (> v 4)}) 'r) -- [1]
+Z -- 6
+(at (select {r: (prod (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) m: (max v) from: t where: (> v 4)}) 'r) -- [1]
+Z -- 7
+(at (select {r: (prod (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) w: v from: t where: (> v 4)}) 'r) -- []
+Z -- 8
+
+(at (select {r: (count (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) from: t where: (> v 2)}) 'r) -- [2]
+Z -- 9
+
+;; Aligned free vectors follow the same selection as v.
+(set G [1 2 3 4])
+(at (select {r: (prod (+ (sum v) (sum G))) from: t where: (> v 2)}) 'r) -- [196]
+(at (select {r: (prod (+ (sum v) (sum G))) k: 7 from: t where: (> v 2)}) 'r) -- [196]
+(at (select {r: (prod (+ (sum v) (sum G))) m: (max v) from: t where: (> v 2)}) 'r) -- [196]
+(at (select {r: (prod (+ (sum v) (sum G))) w: v from: t where: (> v 2)}) 'r) -- [196 196]
+(at (select {r: (prod (+ (sum v) G)) from: t where: (> v 2)}) 'r) -- [110]
+(at (select {r: (prod (+ (sum v) G)) k: 7 from: t where: (> v 2)}) 'r) -- [110]
+(at (select {r: (prod (+ (sum v) G)) m: (max v) from: t where: (> v 2)}) 'r) -- [110]
+(at (select {r: (prod (+ (sum v) G)) w: v from: t where: (> v 2)}) 'r) -- [110 110]
+(at (select {r: (prod (+ (sum v) 1)) from: t where: (> v 2)}) 'r) -- [64]
+(at (select {r: (prod (+ (sum v) 1)) k: 7 from: t where: (> v 2)}) 'r) -- [64]
+(at (select {r: (prod (+ (sum v) 1)) m: (max v) from: t where: (> v 2)}) 'r) -- [64]
+(at (select {r: (prod (+ (sum v) 1)) w: v from: t where: (> v 2)}) 'r) -- [64 64]
+
+(at (select {r: (prod (* (sum v) (sum (enlist 2)))) from: t}) 'r) -- [160000]
+(at (select {r: (prod (+ (max v) (sum (enlist 1)))) from: t}) 'r) -- [625]
+(at (select {r: (count (enlist v)) from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (count (sum v)) s: (sum (sum v)) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (sum (sum v)) k: 7 from: t}) 'r) -- [40]
+(at (select {r: (prod (+ (sum v) (sum (enlist (+ 1 (sum G)))))) from: t where: (> v 2)}) 'r) -- [225]
+
+;; Migration for the old mixed and standalone answers.
+(value (select {a: (count 7) b: (+ (sum v) (sum (enlist 1))) c: (prod (+ v 1)) from: t})) -- (list [1] [11] [120])
+(value (select {a: (count 7) b: (+ (sum v) (sum (enlist 1))) c: (prod (+ v 1)) from: t where: (> v 2)})) -- (list [1] [8] [20])
+
+(set t (table [v] (list [1 0N 3 4])))
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [6561]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [6561]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [6561]
+(at (select {r: (prod (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [6561 6561 6561 6561]
