@@ -55,9 +55,14 @@ typedef struct {
     int64_t  n_segs;      /* parted: segment count; else 0 */
     uint8_t  index_kind;  /* attached (gen 0) or recorded (gen 2) ray_idx_kind_t */
     bool     unique;
-    int64_t  null_count;  /* generation 2: exact, from the directory; -1 when unknown */
+    int64_t  null_count;  /* -1 when unknown; generation 2: RAY_COL_NULLS_LAZY, exact by
+                           * ray_col_meta_nulls (its directory summed on first use) */
     ray_t*   enc;         /* borrowed RAY_ENCCOL, or NULL */
 } ray_col_meta_t;
+#define RAY_COL_NULLS_LAZY (-2)
+/* m->null_count, the directory of a generation-2 column summed for it on
+ * the column's first ask. */
+int64_t ray_col_meta_nulls(const ray_col_meta_t* m);
 
 bool    ray_col_meta_of(ray_t* col, ray_col_meta_t* m);          /* any slot object */
 bool    ray_table_col_meta(ray_t* tbl, int64_t name_id, ray_col_meta_t* m);
