@@ -11006,7 +11006,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
             }
             int8_t result_rows = -1;
             ray_t* result = call_lambda_impl(head, args, argc, query, row_args,
-                                             ray_update_row_outer && (row_args || by_if || LAMBDA_CAPROWS(head)) ? marks : NULL,
+                                             ray_update_row_outer && argc && (row_args || by_if || LAMBDA_CAPROWS(head)) ? marks : NULL,
                                              named, &result_rows);
             row_if = query && g_eval_row_if;
             free_v = query && g_eval_free;

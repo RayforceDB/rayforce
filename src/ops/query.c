@@ -53242,8 +53242,12 @@ static bool count_capture_expr(ray_t* e, ray_t* fn, hoist_ctx_t* c, pmap_scope_t
     if (e->attrs & ATTR_QUOTED) return true;
     bool call = e->type == RAY_LIST && e->len;
     if (!call && e->type != -RAY_SYM) return ray_is_atom(e) || ray_is_vec(e);
-    ray_t** es = call ? ray_data(e) : NULL;
-    ray_t* name = call ? es[0] : e;
+    ray_t** es = NULL;
+    ray_t* name = e;
+    if (call) {
+        es = ray_data(e);
+        name = es[0];
+    }
     if (!name || name->type != -RAY_SYM || (name->attrs & ATTR_QUOTED) || ray_sym_is_dotted(name->i64)) return false;
     int64_t id = name->i64;
     if (pmap_local(locals, id)) return !call;
