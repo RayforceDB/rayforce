@@ -442,4 +442,17 @@ void     ray_sem_destroy(ray_sem_t* s);
 void     ray_sem_wait(ray_sem_t* s);
 void     ray_sem_signal(ray_sem_t* s);
 
+/* A 32-bit word threads sleep on (Linux futex, process-private):
+ * ray_word_wait sleeps while *w == v and returns on a wake, on a signal, or
+ * at once when *w != v already; ray_word_wake wakes up to n sleepers of w
+ * in one call.  Elsewhere RAY_HAVE_WORD_WAIT is 0 and callers keep a
+ * semaphore. */
+#if defined(RAY_OS_LINUX)
+  #define RAY_HAVE_WORD_WAIT 1
+void     ray_word_wait(_Atomic(uint32_t)* w, uint32_t v);
+void     ray_word_wake(_Atomic(uint32_t)* w, uint32_t n);
+#else
+  #define RAY_HAVE_WORD_WAIT 0
+#endif
+
 #endif /* RAY_PLATFORM_H */

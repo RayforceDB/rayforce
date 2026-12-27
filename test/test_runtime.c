@@ -499,7 +499,7 @@ static test_result_t exec_area_cycles(bool adopts) {
      * creates it (task ring, worker slots, thread table: sys blocks) and
      * every runtime after it reuses it, so it stays when a runtime goes.
      * It is made before the first measurement. */
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     for (int pass = 0; pass < 3; pass++) {
         /* A thread with no heap adopts an idle one (a heap an ended thread
          * handed on) with the pools it still has, counted since before this
@@ -549,7 +549,7 @@ static test_result_t exec_area_cycles(bool adopts) {
     PASS();
 }
 static test_result_t test_vm_exec_area_freed_with_runtime(void) {
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     /* Whatever heap an earlier test left this thread is handed on idle and
      * taken back with a fresh record, so the measure does not depend on
      * what that test did with it since (a recorded block it freed itself
@@ -573,7 +573,7 @@ static void idle_heap_alloc(void* arg) {
 }
 static test_result_t test_vm_exec_area_freed_with_adopted_heap(void) {
     /* Workers starting after the thread ends would adopt its heap first. */
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     ray_heap_abandon();   /* no heap on this thread: the runtime adopts */
     ray_thread_t t;
     TEST_ASSERT_TRUE(ray_thread_create(&t, idle_heap_alloc, NULL) == RAY_OK);
@@ -620,7 +620,7 @@ static bool adopted_runtime_cycle(void) {
     return ok;
 }
 static test_result_t test_runtime_destroy_keeps_adopted_live_block(void) {
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     ray_heap_abandon();   /* no heap on this thread: the runtime adopts */
     ray_thread_t t;
     TEST_ASSERT_TRUE(ray_thread_create(&t, kept_heap_alloc, NULL) == RAY_OK);
@@ -683,7 +683,7 @@ static test_result_t test_runtime_destroy_keeps_adopted_live_block(void) {
  * reads as written), and runtimes created and destroyed after it keep
  * exactly that pool: committed memory does not grow. */
 static test_result_t test_runtime_destroy_adopted_reuse_bounded(void) {
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     ray_heap_abandon();
     ray_thread_t t;
     TEST_ASSERT_TRUE(ray_thread_create(&t, kept_heap_alloc, NULL) == RAY_OK);
@@ -721,7 +721,7 @@ static test_result_t test_runtime_destroy_adopted_reuse_bounded(void) {
  * drains.  That thread does not record the block as live, and its
  * runtime's destroy keeps nothing of it. */
 static test_result_t test_runtime_heapless_release_returned(void) {
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     ray_heap_abandon();
     ray_thread_t t;
     TEST_ASSERT_TRUE(ray_thread_create(&t, kept_heap_alloc, NULL) == RAY_OK);
@@ -819,7 +819,7 @@ static void inflight_teardown(void) {
     g_if_nhold = 0;
 }
 static test_result_t test_runtime_destroy_adopted_inflight_keeps_pool(void) {
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     ray_heap_abandon();
     ray_thread_t t;
     TEST_ASSERT_TRUE(ray_thread_create(&t, inflight_alloc, NULL) == RAY_OK);
@@ -894,7 +894,7 @@ static void race_release(void* arg) {
     for (int i = RACE_PAIRS; i-- > 0; ) ray_release(g_race_b[i]);
 }
 static test_result_t test_runtime_destroy_adopted_release_race(void) {
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     for (int iter = 0; iter < 16; iter++) {
         ray_heap_abandon();
         ray_thread_t t;
@@ -921,7 +921,7 @@ static test_result_t test_runtime_destroy_adopted_release_race(void) {
  * (ray_heap_merge) brings its record along: the destroy of the heap it
  * joined keeps the block, as its own destroy would have (#2114). */
 static test_result_t test_runtime_merge_carries_adopted_record(void) {
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     ray_heap_abandon();
     ray_thread_t t;
     TEST_ASSERT_TRUE(ray_thread_create(&t, kept_heap_alloc, NULL) == RAY_OK);

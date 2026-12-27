@@ -104,6 +104,14 @@ bool ray_test_equiv_pass(void);
  * agree.  On a mismatch, writes the reason to why[0..cap) and returns false. */
 union ray_t;
 bool ray_test_nulls_agree(union ray_t* v, char* why, size_t cap);
+
+/* Wait until every worker of `pool` is up (its heap published): a pool is
+ * handed out before its workers have started (core/pool.c), and a test that
+ * counts threads or process-wide memory needs them done.  Bounded (30 s);
+ * false when a worker never shows.  The runner settles the live pool before
+ * each test body; a test that makes a pool itself settles that one. */
+struct ray_pool;
+bool ray_test_pool_settle(struct ray_pool* pool);
 #define TEST_ASSERT_NULLS_AGREE(v, label) do {                         \
     char _why[192];                                                    \
     if (!ray_test_nulls_agree((v), _why, sizeof _why))                 \
