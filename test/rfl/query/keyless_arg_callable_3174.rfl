@@ -1,0 +1,36 @@
+;; #3174: a let nested in an argument can hide a safe global call head.
+(set t (table [v] (list [1 2 3 4])))
+(set evs (list eval))
+(set r +)
+(set saved 0)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (first (list (let r (first evs)))) (set saved (r (as 'SYMBOL "self"))) a))))) from: t}))) [7 8 9])
+((de (ser saved))) -- [7 8 9]
+(set saved 0)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (+ 0 (count (list (let r (first evs))))) (set saved (r (as 'SYMBOL "self"))) a))))) from: t}))) [7 8 9])
+((de (ser saved))) -- [7 8 9]
+(set saved 0)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (let y (let r (first evs))) (set saved (r (as 'SYMBOL "self"))) a))))) from: t}))) [7 8 9])
+((de (ser saved))) -- [7 8 9]
+(set saved 0)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (and true (let r (first evs))) (set saved (r (as 'SYMBOL "self"))) a))))) from: t}))) [7 8 9])
+(type (de (ser saved))) -- (type (fn [] 0))
+(set saved 0)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (or false (let r (first evs))) (set saved (r (as 'SYMBOL "self"))) a))))) from: t}))) [7 8 9])
+(type (de (ser saved))) -- (type (fn [] 0))
+;; The lookup can also be in the next argument of the same call.
+(set saved 0)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (list (let r (first evs)) (set saved (r (as 'SYMBOL "self")))) a))))) from: t}))) [7 8 9])
+((de (ser saved))) -- [7 8 9]
+(set saved 0)
+(set r 0)
+(set dyn ((fn [a] (value (select {a: (sum v) x: (first ((fn [] (let b a) (first (list (let r (first evs)))) (list (r (as 'SYMBOL "self")))))) from: t}))) [7 8 9]))
+(count ((first (first (at (de (ser dyn)) 1))))) -- 1
+(set dyn 0)
+(set dyn ((fn [a] (value (select {a: (sum v) x: (first ((fn [] (let b a) (and true (let r (first evs))) (list (r (as 'SYMBOL "self")))))) from: t}))) [7 8 9]))
+(type (first (first (at (de (ser dyn)) 1)))) -- (type (fn [] 0))
+(set dyn 0)
+(set dyn ((fn [a] (value (select {a: (sum v) x: (first ((fn [] (let b a) (or false (let r (first evs))) (list (r (as 'SYMBOL "self")))))) from: t}))) [7 8 9]))
+(type (first (first (at (de (ser dyn)) 1)))) -- (type (fn [] 0))
+(set dyn 0)
+(set evs 0)
+(set t 0)

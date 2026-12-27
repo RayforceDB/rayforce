@@ -1,0 +1,18 @@
+;; #3174: a let target and the reads it binds do not read the outer a.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) x: (do (let a [1 2 3]) (reverse a)) s: (sum 5) from: t}))) 0) !- length
+((fn [zz] (value (select {a: (sum v) x: (do (let a [1 2 3]) (reverse a)) s: (sum 5) from: t}))) 0) !- length
+((fn [a] (value (select {a: (sum v) x: (do (let a [1 2 3]) (do (reverse a))) s: (sum 5) from: t}))) 0) !- length
+;; A parameter likewise hides the outer a. This call keeps the vector shape.
+((fn [a] (value (select {a: (sum v) x: ((fn [a] (reverse a)) [1 2 3]) s: (sum 5) from: t}))) 0) -- (list [10 10 10] [3 2 1] [5 5 5])
+;; Real outer reads in the initializer and after a nested block still keep the vector.
+((fn [a] (value (select {a: (sum v) x: (do (let a (reverse a)) (reverse a)) s: (sum 5) from: t}))) [7 8 9]) -- (list [10 10 10] [7 8 9] [20 20 20])
+((fn [a] (value (select {a: (sum v) x: (do (do (let a [1 2 3]) (reverse a)) (reverse a)) s: (sum 5) from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7] [20 20 20])
+((fn [zz] (value (select {a: (sum v) x: ((fn [a] (reverse a)) [1 2 3]) s: (sum 5) from: t}))) 0) -- (list [10 10 10] [3 2 1] [5 5 5])
+(set w [2 3])
+(set tot (fn [x] (sum x)))
+((fn [a] (value (select {a: (sum v) x: (do (let a [1 2 3]) (at a 0)) r: (count [1 2 3]) s: (sum (tot w)) from: t}))) 0) -- (list [10] [1] [3] [20])
+((fn [zz] (value (select {a: (sum v) x: (do (let a [1 2 3]) (at a 0)) r: (count [1 2 3]) s: (sum (tot w)) from: t}))) 0) -- (list [10] [1] [3] [20])
+(set tot 0)
+(set w 0)
+(set t 0)

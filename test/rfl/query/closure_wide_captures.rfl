@@ -18,26 +18,29 @@
 (map (fn [w] (at (four w) 'n)) (list W63 W64 W65 W66 W200)) -- (list [7] [7] [7] [7] [7])
 
 ;; the value captured stays after the name is bound again; the local hides
-;; the column, a parameter hides both, and self is the closure
+;; the column, a parameter hides both, and self is the closure.  An atom
+;; that reads no column stands for each of the 10 rows beside n: 7, as alone
+;; and in update (#3164)
 (set kept (fn [w] (at (select {r: (sum (eval (parse "(do (let b 31) (let fun (fn [x] (+ x b))) (let b 99) (fun 1))"))) n: 7 from: w}) 'r)))
-(map kept (list W63 W64 W65 W66 W200)) -- (list [32] [32] [32] [32] [32])
+(map kept (list W63 W64 W65 W66 W200)) -- (list [320] [320] [320] [320] [320])
 (set param (fn [w] (at (select {r: (sum (eval (parse "(do (let b 31) (let fun (fn [b] (+ 1 b))) (fun 8))"))) n: 7 from: w}) 'r)))
-(map param (list W63 W64 W65 W66 W200)) -- (list [9] [9] [9] [9] [9])
+(map param (list W63 W64 W65 W66 W200)) -- (list [90] [90] [90] [90] [90])
 (set inner (fn [w] (at (select {r: (sum (eval (parse "(do (let b 1) (do (let b 2) (let fun (fn [x] (+ x b))) (let b 3) (fun 10)))"))) n: 7 from: w}) 'r)))
-(map inner (list W63 W64 W65 W66 W200)) -- (list [12] [12] [12] [12] [12])
+(map inner (list W63 W64 W65 W66 W200)) -- (list [120] [120] [120] [120] [120])
 (set selfs (fn [w] (at (select {r: (sum (eval (parse "((fn [x] (if (< x 1) (sum b) (+ 1 (self (- x 1))))) 3)"))) n: 7 from: w}) 'r)))
 (map selfs (list W63 W64 W65 W66 W200)) -- (list [48] [48] [48] [48] [48])
 
 ;; a nested query's columns come before the outer one's
 (set nest (fn [w] (at (select {r: (sum (eval (parse "(sum (at (select {q: (sum (eval (parse \"((fn [x] (+ x (+ (sum b) (count s)))) 1)\"))) m: 1 from: W65 where: (> b 7)}) 'q))"))) n: 7 from: w}) 'r)))
-(map nest (list W63 W64 W65 W66 W200)) -- (list [20] [20] [20] [20] [20])
+(map nest (list W63 W64 W65 W66 W200)) -- (list [200] [200] [200] [200] [200])
 
 ;; a filter's rows, then the closure that escaped with them: its captures
-;; are data outside a query and in another one
+;; are data outside a query and in another one, there an atom for each of
+;; the 3 rows kept
 (set esc 0)
 (set out (fn [w] (at (select {r: (count (eval (parse "(do (set esc (fn [x] (+ x (sum b)))) (esc 1))"))) n: 7 from: w where: (> b 5)}) 'n)))
 (set after (fn [w] (do (out w) (list (esc 1) (at (at (select {r: (sum (eval (parse "(esc 1)"))) n: 7 from: w where: (< b 3)}) 'r) 0)))))
-(map after (list W63 W64 W65 W66 W200)) -- (list [31 31] [31 31] [31 31] [31 31] [31 31])
+(map after (list W63 W64 W65 W66 W200)) -- (list [31 93] [31 93] [31 93] [31 93] [31 93])
 
 ;; the captured text column is the query's rows, joined row by row, in the
 ;; query the closure was made in; outside it and in another query it is a

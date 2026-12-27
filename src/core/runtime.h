@@ -110,6 +110,11 @@ typedef struct {
      * or its group's rows (a capture flag's RAY_CAP_COLUMN), which a
      * builtin of its name wins over in head position (#2072). */
     uint64_t colcap;
+    /* Bit i: keys[i] is a compiled closure's capture of a query's column
+     * that its window binds (ray_env_scope_bind): that column, never a
+     * caller's local hiding a column of its name from a query nested in
+     * the closure's body (#3164). */
+    uint64_t wincap;
     /* A compiled scope's spill frame only (#2081), the one lexical frame
      * with a serial (its spill id), and unset on any other: the slots of
      * the bytecode frame whose windows spill into it.  A `return` the tree

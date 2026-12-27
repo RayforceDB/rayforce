@@ -564,6 +564,65 @@ static test_result_t test_query_cd_group_expr_oom(void) {
 #endif
 
 #ifdef DEBUG
+/* #3174: each aggregate reads its predecessor twice. The final top keeps
+ * the select on its original four rows, without rewriting q: a. */
+extern _Thread_local uint64_t ray_split_agg_visits_for_test;
+static test_result_t test_query_agg_locals_chain(void) {
+    for (int n = 4; n <= 16; n += 4) {
+        char q[1024], want[128];
+        int pos = snprintf(q, sizeof q, "(do (let t (table [v g] (list [1 2 3 4] [0 1 0 1]))) "
+                          "((fn [a] (at (select {a: (sum v) q: a c: v x0: (max v) ");
+        for (int i = 0; i < n; i++)
+            pos += snprintf(q + pos, sizeof q - pos, "x%d: (sum (+ x%d x%d)) ", i + 1, i, i);
+        snprintf(q + pos, sizeof q - pos, "d: (top v 2) from: t}) 'x%d)) [1 2 3]))", n);
+        long long x = 4LL << (3 * n);  /* sum of four rows of twice the preceding value */
+        snprintf(want, sizeof want, "[%lld %lld %lld %lld]", x, x, x, x);
+        ray_split_agg_visits_for_test = 0;
+        ASSERT_EQ(q, want);
+        uint64_t visits = ray_split_agg_visits_for_test;
+        TEST_ASSERT(visits > 0 && visits <= 2u * (n + 3), "bounded aggregate shape walks");
+    }
+    /* The independent count sends the projections through select_output_apart.
+     * q reads an aggregate chain; r reads the local, not the output a. */
+    for (int n = 4; n <= 16; n += 4) {
+        char q[1024], want[128];
+        int pos = snprintf(q, sizeof q, "(do (let t (table [v] (list [1 2 3 4]))) "
+                          "((fn [a] (do (let z (select {a: (sum v) u: (+ v (sum v)) x0: (max v) ");
+        for (int i = 0; i < n; i++)
+            pos += snprintf(q + pos, sizeof q - pos, "x%d: (sum (+ x%d x%d)) ", i + 1, i, i);
+        snprintf(q + pos, sizeof q - pos, "q: x%d r: (at a 0) d: (top v 2) s: (count [1 2 3]) from: t})) "
+                 "(list (at z 'q) (at z 'r)))) [7 8 9]))", n - 1);
+        long long x = 4LL << (3 * (n - 1));
+        snprintf(want, sizeof want, "(list [%lld %lld %lld %lld] [7 7 7 7])", x, x, x, x);
+        ray_split_agg_visits_for_test = 0;
+        ASSERT_EQ(q, want);
+        uint64_t visits = ray_split_agg_visits_for_test;
+        TEST_ASSERT(visits > 0 && visits <= 2u * (n + 4), "bounded projection producer walks");
+    }
+    PASS();
+}
+
+/* #3174: the first projection raises before evaluation of the shared
+ * operand. Shape analysis still walks both arms of the conditional. */
+static test_result_t test_query_agg_locals_operand(void) {
+    extern _Thread_local uint64_t ray_split_arg_visits_for_test;
+    for (int n = 4; n <= 16; n += 4) {
+        char q[512];
+        snprintf(q, sizeof q, "(do (let t (table [v] (list [1 2 3 4]))) "
+                 "(let e (fold (fn [e i] (list (as 'SYMBOL \"+\") e e)) 1 (til %d))) "
+                 "(let arg (list (as 'SYMBOL \"if\") true (as 'SYMBOL \"v\") e)) "
+                 "(let d (dict ['p 'a 'q 'from] (list (parse \"(raise 8)\") "
+                 "(list (as 'SYMBOL \"sum\") arg) (as 'SYMBOL \"a\") t))) "
+                 "(try ((fn [a] (value (eval (list 'select d)))) 1000) (fn [e] e)))", n);
+        ray_split_arg_visits_for_test = 0;
+        ASSERT_EQ(q, "8");
+        uint64_t visits = ray_split_arg_visits_for_test;
+        TEST_ASSERT_FMT(visits > 0 && visits <= 8u * n, "depth %d: %llu operand visits",
+                        n, (unsigned long long)visits);
+    }
+    PASS();
+}
+
 /* #2793: the walks of a grouped aggregate's argument over no group,
  * (concat [3] (L E)) with L (fn [my] my.X), are read as their outputs E.
  * With each of the rewrite's allocations failed in turn, once and twice
@@ -5893,6 +5952,70 @@ static test_result_t test_eval_if_twin_probes(void) {
                         q, (long long)probes, (long long)cases[i].probes);
     }
     ray_t* drop = ray_eval_str("(do (set _IT 0) (set _Id 0) (set _In 0) (set _Iv 0) (set _If 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
+/* A keyless select whose if test reads an aggregate of the rows, beside a
+ * pure range in an arm it may not take (#3161): the test's aggregate is
+ * reduced ahead, once.  When its value is not one the planner decides
+ * exactly, an i64 past 2^53, an F32 or a null, every range is made, and
+ * the outputs keep reading the value reduced when the select's own fold
+ * decides the test as the evaluator does; they are put back as written,
+ * the aggregate reduced again, only when it may not: 9007199254740993
+ * where the fold reads two i64s as f64, rounding it to the bound (not
+ * where it compares them exactly, #3277: then decided, the range left
+ * out), and a null.  Each answer is the select's with the range's value
+ * written in. */
+static test_result_t test_eval_range_tests_reduced_once(void) {
+    ray_t* t = ray_eval_str("(do (set _RK 16) (set _RS (sum (til _RK))) "
+                            "(set _RA (table [x y] (list [1 9007199254741999] (as 'F32 [1.5 2.5])))) "
+                            "(set _RB (table [x y] (list [1 9007199254740993] (list 0Nl 0Nl)))) "
+                            "(set _RC (table [x] (list [1 2 3 4]))) 0)");
+    TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
+    ray_release(t);
+    /* does the select's fold compare two i64s exactly (#3277)? */
+    t = ray_eval_str("(first (at (select {r: (> 9007199254740993 9007199254740992) from: _RC}) 'r))");
+    TEST_ASSERT_FMT(t && !RAY_IS_ERR(t) && t->type == -RAY_BOOL, "fold probe");
+    const int64_t exact_i64 = t->b8 ? 1 : 0;
+    ray_release(t);
+    /* `out`, `ctl`: the output and the same with (sum (til _RK)) as _RS;
+     * `src` the from: and where:; `bound`, `back`: the seams' counts, a
+     * `back` of -1 put back only where the fold reads i64s as f64 */
+    static const struct { const char* out; const char* ctl; const char* src; int64_t bound, back; } cases[] = {
+        { "(if (> (max x) 9007199254740992) x (sum (til _RK)))", "(if (> (max x) 9007199254740992) x _RS)",
+          "from: _RA where: (> x 0)", 1, 0 },
+        { "(if (> (max x) 9007199254740992) x (sum (til _RK)))", "(if (> (max x) 9007199254740992) x _RS)",
+          "from: _RA", 1, 0 },
+        { "(if (< 9007199254740992 (max x)) x (avg (til _RK)))", "(if (< 9007199254740992 (max x)) x 7.5)",
+          "from: _RA where: (> x 0)", 1, 0 },
+        { "(if (< (max x) 9007199254740992) x (sum (til _RK)))", "(if (< (max x) 9007199254740992) x _RS)",
+          "from: _RA where: (> x 0)", 1, 0 },
+        { "(if (> (max y) 2) x (sum (til _RK)))", "(if (> (max y) 2) x _RS)", "from: _RA", 1, 0 },
+        { "(if (< (max y) 2) x (sum (til _RK)))", "(if (< (max y) 2) x _RS)", "from: _RA where: (> x 0)", 1, 0 },
+        { "(if (> (max x) 9007199254740992) x (sum (til _RK)))", "(if (> (max x) 9007199254740992) x _RS)",
+          "from: _RB where: (> x 0)", 1, -1 },
+        { "(if (> (max y) 0) x (sum (til _RK)))", "(if (> (max y) 0) x _RS)", "from: _RB", 1, 1 },
+        { "(if (> (max x) 3) x (sum (til _RK)))", "(if (> (max x) 3) x _RS)", "from: _RC where: (> x 1)", 1, 0 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char q[512];
+        snprintf(q, sizeof q, "(identical (at (select {r: %s %s}) 'r) (at (select {r: %s %s}) 'r))",
+                 cases[i].out, cases[i].src, cases[i].ctl, cases[i].src);
+        int64_t want_back = cases[i].back < 0 ? 1 - exact_i64 : cases[i].back;
+        int64_t b0 = ray_range_tests_bound_for_test, p0 = ray_range_tests_put_back_for_test;
+        ray_t* r = ray_eval_str(q);
+        int64_t bound = ray_range_tests_bound_for_test - b0, back = ray_range_tests_put_back_for_test - p0;
+        TEST_ASSERT_FMT(r != NULL, "%s: no value", q);
+        bool ok = !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+        if (RAY_IS_ERR(r)) { ray_error_free(r); ray_error_clear(); } else ray_release(r);
+        TEST_ASSERT_FMT(ok, "%s: not the same", q);
+        /* the control has no range: bound by the first select only */
+        TEST_ASSERT_FMT(bound == cases[i].bound && back == want_back,
+                        "%s: bound %lld, put back %lld, not %lld, %lld", q, (long long)bound, (long long)back,
+                        (long long)cases[i].bound, (long long)want_back);
+    }
+    ray_t* drop = ray_eval_str("(do (set _RK 0) (set _RS 0) (set _RA 0) (set _RB 0) (set _RC 0))");
     if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
     PASS();
 }
@@ -19863,7 +19986,7 @@ static test_result_t test_closure_capture_exclusions(void) {
     TEST_ASSERT_EQ_I(ray_env_set_local(self, other), RAY_OK);
     ray_t* flags = NULL;
     uint32_t serial = 0;
-    ray_t* cap = ray_env_capture_locals_rows(&flags, &serial);
+    ray_t* cap = ray_env_capture_locals_rows(&flags, &serial, NULL, 0);
     TEST_ASSERT_TRUE(cap && !RAY_IS_ERR(cap));
     TEST_ASSERT_EQ_I(ray_dict_keys(cap)->len, W + 2);
     TEST_ASSERT_NULL(flags);   /* no captured name was the query's */
@@ -19881,6 +20004,51 @@ static test_result_t test_closure_capture_exclusions(void) {
     ray_release(cap);
     ray_release(nearer);
     ray_release(other);
+    PASS();
+}
+
+/* The two literals must each find all the rewritten parameters, without
+ * walking the nested list afresh for each private binding. */
+static test_result_t test_closure_private_reads(void) {
+    enum { W = 64 };
+    char src[4096];
+    int n = sprintf(src, "(do (let t (table [x] (list (til 5)))) ((fn [");
+    for (int i = 0; i < W; i++) n += sprintf(src + n, " a%d", i);
+    n += sprintf(src + n, "] (first (at (select {");
+    for (int i = 0; i < W; i++) n += sprintf(src + n, " a%d: (sum x)", i);
+    n += sprintf(src + n, " s: (count ((fn [] ((fn [] (list");
+    for (int i = 0; i < W; i++) n += sprintf(src + n, " a%d", i);
+    n += sprintf(src + n, ")))))) from: t}) 's)))");
+    for (int i = 0; i < W; i++) n += sprintf(src + n, " %d", i);
+    strcpy(src + n, "))");
+#ifdef DEBUG
+    ray_env_closure_stats_for_test.private_visits = 0;
+#endif
+    ray_t* r = ray_eval_str(src);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == W);
+    ray_release(r);
+#ifdef DEBUG
+    uint64_t visits = ray_env_closure_stats_for_test.private_visits;
+    TEST_ASSERT_FMT(visits >= 2 * W && visits <= 4 * W, "%llu body visits", (unsigned long long)visits);
+    /* Force growth past the inline word, including failure after one
+     * successful growth. Neither a partial set nor capturing everything
+     * is correct. QH_AGG_LOCAL = 17, QH_SPAN = 2^24 in query.c. */
+    int64_t base = ray_sym_private(INT64_C(17) << 24);
+    ray_t* body[] = { ray_sym(base), ray_sym(base - 64), ray_sym(base - 172) };
+    for (int fail = 0; fail <= 2; fail++) {
+        ray_query_capture_t reads = { 0 };
+        ray_alloc_fail_set_for_test(fail, 1);
+        bool held = ray_query_captures_agg_local(&reads, body, 3, base - 172);
+        ray_alloc_fail_set_for_test(0, 0);
+        TEST_ASSERT_EQ_I(reads.failed, fail != 0);
+        TEST_ASSERT_TRUE(held);
+        TEST_ASSERT_TRUE(ray_query_captures_agg_local(&reads, body, 3, base));
+        TEST_ASSERT_TRUE(ray_query_captures_agg_local(&reads, body, 3, base - 64));
+        TEST_ASSERT_TRUE(!ray_query_captures_agg_local(&reads, body, 3, base - 65));
+        if (reads.storage) ray_free(reads.storage);
+    }
+    for (int i = 0; i < 3; i++) ray_release(body[i]);
+#endif
     PASS();
 }
 
@@ -19907,9 +20075,10 @@ static test_result_t test_closure_capture_sparse(void) {
 #endif
             ray_t* flags = NULL;
             uint32_t serial = 0;
-            ray_t* cap = ray_env_capture_locals_rows(&flags, &serial);
+            ray_t* cap = ray_env_capture_locals_rows(&flags, &serial, &col, 1);
 #ifdef DEBUG
             TEST_ASSERT_EQ_U(st->captures, 1);
+            TEST_ASSERT_EQ_U(st->private_visits, 0);
             TEST_ASSERT_EQ_U(st->capture_probes, 0);
             TEST_ASSERT_EQ_U(st->index_allocs, 0);
 #endif
@@ -19960,7 +20129,7 @@ static test_result_t test_closure_replay_rows(void) {
 #endif
         ray_t* flags = NULL;
         uint32_t serial = 0;
-        ray_t* cap = ray_env_capture_locals_rows(&flags, &serial);
+        ray_t* cap = ray_env_capture_locals_rows(&flags, &serial, NULL, 0);
         TEST_ASSERT_TRUE(cap && !RAY_IS_ERR(cap) && flags && flags->len == w);
         TEST_ASSERT_EQ_U(serial, ray_env_query_serial());
         /* 0: the query itself, 1: a query in it, 2: no query, 3: a later one */
@@ -21053,6 +21222,8 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/binary_map_oom", test_eval_binary_map_oom, lang_setup, lang_teardown },
     { "lang/eval/typed_map_oom", test_eval_typed_map_oom, lang_setup, lang_teardown },
     { "lang/query/cd_group_expr_oom", test_query_cd_group_expr_oom, lang_setup, lang_teardown },
+    { "lang/query/agg_locals_operand", test_query_agg_locals_operand, lang_setup, lang_teardown },
+    { "lang/query/agg_locals_chain", test_query_agg_locals_chain, lang_setup, lang_teardown },
     { "lang/query/dotted_walks_unwrapped_oom", test_query_dotted_walks_unwrapped_oom, lang_setup, lang_teardown },
     { "lang/query/name_computed_heads_oom", test_query_name_computed_heads_oom, lang_setup, lang_teardown },
     { "lang/eval/narrow_left_route", test_eval_narrow_left_route, lang_setup, lang_teardown },
@@ -21198,6 +21369,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/empty_update_builtin_sweep", test_eval_empty_update_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/in_by_where_runs", test_eval_in_by_where_runs, lang_setup, lang_teardown },
     { "lang/eval/if_twin_probes", test_eval_if_twin_probes, lang_setup, lang_teardown },
+    { "lang/eval/range_tests_reduced_once", test_eval_range_tests_reduced_once, lang_setup, lang_teardown },
     { "lang/eval/refold_deferred_cancel", test_eval_refold_deferred_cancel, lang_setup, lang_teardown },
     { "lang/eval/empty_count_delete_builtin_sweep", test_eval_empty_count_delete_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },
@@ -21645,6 +21817,7 @@ const test_entry_t lang_entries[] = {
     { "lang/closure/capture_nearest", test_closure_capture_nearest, lang_setup, lang_teardown },
     { "lang/closure/capture_two_frames", test_closure_capture_two_frames, lang_setup, lang_teardown },
     { "lang/closure/capture_exclusions", test_closure_capture_exclusions, lang_setup, lang_teardown },
+    { "lang/closure/private_reads", test_closure_private_reads, lang_setup, lang_teardown },
     { "lang/closure/capture_sparse", test_closure_capture_sparse, lang_setup, lang_teardown },
     { "lang/closure/replay_rows", test_closure_replay_rows, lang_setup, lang_teardown },
     { "lang/closure/replay_odd_names", test_closure_replay_odd_names, lang_setup, lang_teardown },

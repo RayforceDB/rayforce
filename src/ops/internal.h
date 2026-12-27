@@ -96,6 +96,12 @@ extern int64_t ray_in_by_where_rows_for_test;   /* the rows those masks read */
 /* Test seam (query.c): the if conditions a keyless select asked over its
  * rows, a run each, to find the arm a helper's if takes (#2342). */
 extern _Thread_local int64_t ray_if_twin_probes_for_test;
+/* Test seam (query.c): the selects whose if tests had their aggregates
+ * reduced ahead, with a pure range left out (#3161), and of those the
+ * ones whose outputs were put back as written, their tests' aggregates
+ * then reduced again. */
+extern _Thread_local int64_t ray_range_tests_bound_for_test;
+extern _Thread_local int64_t ray_range_tests_put_back_for_test;
 /* The calls written in the operands an update by: tried ahead of its `do`s
  * (hoist_ahead_run, #3041). */
 extern _Thread_local int64_t ray_update_ahead_calls_for_test;

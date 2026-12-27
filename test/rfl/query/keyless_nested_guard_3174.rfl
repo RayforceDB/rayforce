@@ -1,0 +1,21 @@
+(set t (table [v] (list [1 2 3 4])))
+(set ident (fn [x] x))
+;; Inlining a pure helper exposes a scalar logical guard. Reach the
+;; second test exactly once for both projection and length checks.
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: (if (ident (and true false)) 0 (do (set hits (+ hits 1)) (ident flag)) a (do (set hits 99) true) 2 0) x: (take a 2) p: (+ q 1) s: (count a) from: t}))) [7 8 9] true) -- (list [10 10] [10 10] [7 8] [11 11] [3 3])
+hits -- 1
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: a x: (reverse (if (ident (and true false)) 0 (do (set hits (+ hits 1)) (ident flag)) a [1 2 3])) from: t}))) [7 8 9] false) !- length
+hits -- 1
+;; Check scalar dependencies under an atomic comparison too.
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: (if (== (ident (or false flag)) false) 0 (do (set hits (+ hits 1)) (ident flag)) a (do (set hits 99) true) 2 0) x: (take a 2) p: (+ q 1) s: (count a) from: t}))) [7 8 9] true) -- (list [10 10] [10 10] [7 8] [11 11] [3 3])
+hits -- 1
+;; A row argument must still keep the following test per row.
+(set hits 0)
+(value (select {a: (sum v) q: (if (ident (and true (> v 2))) 0 (do (set hits (+ hits 1)) true) v 0) from: t})) -- (list [10 10 10 10] [1 2 0 0])
+hits -- 2
+(set hits 0)
+(set ident 0)
+(set t 0)

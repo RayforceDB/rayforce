@@ -1,0 +1,19 @@
+;; Renaming a producer must not change its ordinary reads or closure shape.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (at (select {a: (sum v) r: (reverse a) s: (count a) from: t}) 'r)) [7 8 9]) -- [9 8 7]
+((fn [a] (at (select {a: (sum v) q: a r: (reverse a) s: (count a) from: t}) 'r)) [7 8 9]) -- [9 8 7]
+((fn [a] (at (select {a: (sum v) r: (eval 'a) from: t}) 'r)) 1000) -- [10 10 10 10]
+((fn [a] (at (select {a: (sum v) q: a r: (eval 'a) from: t}) 'r)) 1000) -- [10 10 10 10]
+(set z 33)
+((fn [a] (at (select {a: (sum v) p: z r: ((fn [x] (+ (+ x a) (at a 0))) v) from: t where: (> v 1)}) 'r)) [7 8 9]) -- (list [16 17 18] [17 18 19] [18 19 20])
+((fn [a] (at (select {a: (sum v) q: a p: z r: ((fn [x] (+ (+ x a) (at a 0))) v) from: t where: (> v 1)}) 'r)) [7 8 9]) -- (list [16 17 18] [17 18 19] [18 19 20])
+(set z 0)
+((fn [a] (value (select {a: (sum v) q: a r: (reverse a) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [10 10 10] [9 8 7] [3 3 3])
+((fn [a] (at (select {a: (sum v) q: (+ a 1) r: (reverse a) s: (count a) from: t}) 'r)) [7 8 9]) -- [9 8 7]
+;; Only a whole read of the local can supply a different row count.
+((fn [a] (value (select {a: (sum v) x: (reverse a) q: a s: (count a) from: t}))) [1 2 3]) -- (list [10 10 10] [3 2 1] [10 10 10] [3 3 3])
+((fn [a] (value (select {a: (sum v) x: (reverse [1 2 3]) q: a from: t}))) [1 2 3]) !- length
+(set tot (fn [x] (sum x)))
+((fn [a] (value (select {a: (sum v) x: (reverse [1 2 3]) q: a s: (sum (tot a)) from: t}))) [1 2 3]) !- length
+(set tot 0)
+(set t 0)

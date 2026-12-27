@@ -1,0 +1,348 @@
+;; #3153: in a select, a parameter, a let or a nested capture named
+;; like an earlier aggregate output takes precedence over that output inside
+;; a later aggregate's argument (select.md), on every route: the answer is the
+;; same select's with the parameter renamed so that nothing collides, whatever
+;; other outputs the select has (an unrelated n: 7 used to make (count a) 1).
+(set t (table [v] (list [1 2 3 4])))
+;; the issue's queries, and a constant or a column after r:
+((fn [a] (at (select {a: (sum v) n: 7 r: (count a) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count a) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count a) n: 7 from: t}) 'r)) [1 2 3]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count a) c: v from: t}) 'r)) [1 2 3]) -- [3 3 3 3]
+((fn [a] (at (select {a: (sum v) r: (first a) from: t}) 'r)) [7 8 9]) -- [7]
+;; the renamed parameter, which the answers below equal
+((fn [b] (at (select {a: (sum v) n: 7 r: (count b) from: t}) 'r)) [1 2 3]) -- [3]
+((fn [b] (at (select {a: (sum v) r: (first b) from: t}) 'r)) [7 8 9]) -- [7]
+((fn [b] (at (select {a: (sum v) r: (sum (+ b v)) from: t}) 'r)) [7 8 9]) !- length
+;; a parameter
+((fn [a] (at (select {a: (sum v) r: (count a) from: t}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count a) from: t}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count a) n: 7 from: t}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count a) c: v from: t}) 'r)) [7 8 9]) -- [3 3 3 3]
+((fn [a] (at (select {a: (sum v) r: (count a) from: t where: (> v 1)}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count a) from: t where: (> v 1)}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count a) n: 7 from: t where: (> v 1)}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count a) c: v from: t where: (> v 1)}) 'r)) [7 8 9]) -- [3 3 3]
+((fn [a] (at (select {a: (sum v) r: (first a) from: t}) 'r)) [7 8 9]) -- [7]
+((fn [a] (at (select {a: (sum v) n: 7 r: (first a) from: t}) 'r)) [7 8 9]) -- [7]
+((fn [a] (at (select {a: (sum v) r: (first a) n: 7 from: t}) 'r)) [7 8 9]) -- [7]
+((fn [a] (at (select {a: (sum v) r: (first a) c: v from: t}) 'r)) [7 8 9]) -- [7 7 7 7]
+((fn [a] (at (select {a: (sum v) r: (first a) from: t where: (> v 1)}) 'r)) [7 8 9]) -- [7]
+((fn [a] (at (select {a: (sum v) n: 7 r: (first a) from: t where: (> v 1)}) 'r)) [7 8 9]) -- [7]
+((fn [a] (at (select {a: (sum v) r: (first a) n: 7 from: t where: (> v 1)}) 'r)) [7 8 9]) -- [7]
+((fn [a] (at (select {a: (sum v) r: (first a) c: v from: t where: (> v 1)}) 'r)) [7 8 9]) -- [7 7 7]
+((fn [a] (at (select {a: (sum v) r: (sum a) from: t}) 'r)) [7 8 9]) -- [24]
+((fn [a] (at (select {a: (sum v) n: 7 r: (sum a) from: t}) 'r)) [7 8 9]) -- [24]
+((fn [a] (at (select {a: (sum v) r: (sum a) n: 7 from: t}) 'r)) [7 8 9]) -- [24]
+((fn [a] (at (select {a: (sum v) r: (sum a) c: v from: t}) 'r)) [7 8 9]) -- [24 24 24 24]
+((fn [a] (at (select {a: (sum v) r: (sum a) from: t where: (> v 1)}) 'r)) [7 8 9]) -- [24]
+((fn [a] (at (select {a: (sum v) n: 7 r: (sum a) from: t where: (> v 1)}) 'r)) [7 8 9]) -- [24]
+((fn [a] (at (select {a: (sum v) r: (sum a) n: 7 from: t where: (> v 1)}) 'r)) [7 8 9]) -- [24]
+((fn [a] (at (select {a: (sum v) r: (sum a) c: v from: t where: (> v 1)}) 'r)) [7 8 9]) -- [24 24 24]
+((fn [a] (at (select {a: (sum v) r: (count (+ a 0)) from: t}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (+ a 0)) from: t}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count (+ a 0)) n: 7 from: t}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count (+ a 0)) c: v from: t}) 'r)) [7 8 9]) -- [3 3 3 3]
+((fn [a] (at (select {a: (sum v) r: (count (+ a 0)) from: t where: (> v 1)}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count (+ a 0)) from: t where: (> v 1)}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count (+ a 0)) n: 7 from: t where: (> v 1)}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count (+ a 0)) c: v from: t where: (> v 1)}) 'r)) [7 8 9]) -- [3 3 3]
+((fn [a] (at (select {a: (sum v) r: (sum (+ a v)) from: t}) 'r)) [7 8 9]) !- length
+((fn [a] (at (select {a: (sum v) n: 7 r: (sum (+ a v)) from: t}) 'r)) [7 8 9]) !- length
+((fn [a] (at (select {a: (sum v) r: (sum (+ a v)) n: 7 from: t}) 'r)) [7 8 9]) !- length
+((fn [a] (at (select {a: (sum v) r: (sum (+ a v)) c: v from: t}) 'r)) [7 8 9]) !- length
+((fn [a] (at (select {a: (sum v) r: (sum (+ a v)) from: t where: (> v 1)}) 'r)) [7 8 9]) !- length
+((fn [a] (at (select {a: (sum v) n: 7 r: (sum (+ a v)) from: t where: (> v 1)}) 'r)) [7 8 9]) !- length
+((fn [a] (at (select {a: (sum v) r: (sum (+ a v)) n: 7 from: t where: (> v 1)}) 'r)) [7 8 9]) !- length
+((fn [a] (at (select {a: (sum v) r: (sum (+ a v)) c: v from: t where: (> v 1)}) 'r)) [7 8 9]) !- length
+((fn [a] (at (select {a: (sum v) r: (+ (sum a) 1) from: t}) 'r)) [7 8 9]) -- [25]
+((fn [a] (at (select {a: (sum v) n: 7 r: (+ (sum a) 1) from: t}) 'r)) [7 8 9]) -- [25]
+((fn [a] (at (select {a: (sum v) r: (+ (sum a) 1) n: 7 from: t}) 'r)) [7 8 9]) -- [25]
+((fn [a] (at (select {a: (sum v) r: (+ (sum a) 1) c: v from: t}) 'r)) [7 8 9]) -- [25 25 25 25]
+((fn [a] (at (select {a: (sum v) r: (+ (sum a) 1) from: t where: (> v 1)}) 'r)) [7 8 9]) -- [25]
+((fn [a] (at (select {a: (sum v) n: 7 r: (+ (sum a) 1) from: t where: (> v 1)}) 'r)) [7 8 9]) -- [25]
+((fn [a] (at (select {a: (sum v) r: (+ (sum a) 1) n: 7 from: t where: (> v 1)}) 'r)) [7 8 9]) -- [25]
+((fn [a] (at (select {a: (sum v) r: (+ (sum a) 1) c: v from: t where: (> v 1)}) 'r)) [7 8 9]) -- [25 25 25]
+;; a let
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (count a) from: t}) 'r)) -- [3]
+(do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (count a) from: t}) 'r)) -- [3]
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (count a) from: t where: (> v 1)}) 'r)) -- [3]
+(do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (count a) from: t where: (> v 1)}) 'r)) -- [3]
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (first a) from: t}) 'r)) -- [7]
+(do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (first a) from: t}) 'r)) -- [7]
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (first a) from: t where: (> v 1)}) 'r)) -- [7]
+(do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (first a) from: t where: (> v 1)}) 'r)) -- [7]
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (sum a) from: t}) 'r)) -- [24]
+(do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (sum a) from: t}) 'r)) -- [24]
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (sum a) from: t where: (> v 1)}) 'r)) -- [24]
+(do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (sum a) from: t where: (> v 1)}) 'r)) -- [24]
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (count (+ a 0)) from: t}) 'r)) -- [3]
+(do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (count (+ a 0)) from: t}) 'r)) -- [3]
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (count (+ a 0)) from: t where: (> v 1)}) 'r)) -- [3]
+(do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (count (+ a 0)) from: t where: (> v 1)}) 'r)) -- [3]
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (sum (+ a v)) from: t}) 'r)) !- length
+(do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (sum (+ a v)) from: t}) 'r)) !- length
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (sum (+ a v)) from: t where: (> v 1)}) 'r)) !- length
+(do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (sum (+ a v)) from: t where: (> v 1)}) 'r)) !- length
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (+ (sum a) 1) from: t}) 'r)) -- [25]
+(do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (+ (sum a) 1) from: t}) 'r)) -- [25]
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (+ (sum a) 1) from: t where: (> v 1)}) 'r)) -- [25]
+(do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (+ (sum a) 1) from: t where: (> v 1)}) 'r)) -- [25]
+;; a nested capture
+(((fn [a] (fn [] (at (select {a: (sum v) r: (count a) from: t}) 'r))) [7 8 9])) -- [3]
+(((fn [a] (fn [] (at (select {a: (sum v) n: 7 r: (count a) from: t}) 'r))) [7 8 9])) -- [3]
+(((fn [a] (fn [] (at (select {a: (sum v) r: (count a) from: t where: (> v 1)}) 'r))) [7 8 9])) -- [3]
+(((fn [a] (fn [] (at (select {a: (sum v) n: 7 r: (count a) from: t where: (> v 1)}) 'r))) [7 8 9])) -- [3]
+(((fn [a] (fn [] (at (select {a: (sum v) r: (first a) from: t}) 'r))) [7 8 9])) -- [7]
+(((fn [a] (fn [] (at (select {a: (sum v) n: 7 r: (first a) from: t}) 'r))) [7 8 9])) -- [7]
+(((fn [a] (fn [] (at (select {a: (sum v) r: (first a) from: t where: (> v 1)}) 'r))) [7 8 9])) -- [7]
+(((fn [a] (fn [] (at (select {a: (sum v) n: 7 r: (first a) from: t where: (> v 1)}) 'r))) [7 8 9])) -- [7]
+(((fn [a] (fn [] (at (select {a: (sum v) r: (sum a) from: t}) 'r))) [7 8 9])) -- [24]
+(((fn [a] (fn [] (at (select {a: (sum v) n: 7 r: (sum a) from: t}) 'r))) [7 8 9])) -- [24]
+(((fn [a] (fn [] (at (select {a: (sum v) r: (sum a) from: t where: (> v 1)}) 'r))) [7 8 9])) -- [24]
+(((fn [a] (fn [] (at (select {a: (sum v) n: 7 r: (sum a) from: t where: (> v 1)}) 'r))) [7 8 9])) -- [24]
+(((fn [a] (fn [] (at (select {a: (sum v) r: (count (+ a 0)) from: t}) 'r))) [7 8 9])) -- [3]
+(((fn [a] (fn [] (at (select {a: (sum v) n: 7 r: (count (+ a 0)) from: t}) 'r))) [7 8 9])) -- [3]
+(((fn [a] (fn [] (at (select {a: (sum v) r: (count (+ a 0)) from: t where: (> v 1)}) 'r))) [7 8 9])) -- [3]
+(((fn [a] (fn [] (at (select {a: (sum v) n: 7 r: (count (+ a 0)) from: t where: (> v 1)}) 'r))) [7 8 9])) -- [3]
+(((fn [a] (fn [] (at (select {a: (sum v) r: (sum (+ a v)) from: t}) 'r))) [7 8 9])) !- length
+(((fn [a] (fn [] (at (select {a: (sum v) n: 7 r: (sum (+ a v)) from: t}) 'r))) [7 8 9])) !- length
+(((fn [a] (fn [] (at (select {a: (sum v) r: (sum (+ a v)) from: t where: (> v 1)}) 'r))) [7 8 9])) !- length
+(((fn [a] (fn [] (at (select {a: (sum v) n: 7 r: (sum (+ a v)) from: t where: (> v 1)}) 'r))) [7 8 9])) !- length
+(((fn [a] (fn [] (at (select {a: (sum v) r: (+ (sum a) 1) from: t}) 'r))) [7 8 9])) -- [25]
+(((fn [a] (fn [] (at (select {a: (sum v) n: 7 r: (+ (sum a) 1) from: t}) 'r))) [7 8 9])) -- [25]
+(((fn [a] (fn [] (at (select {a: (sum v) r: (+ (sum a) 1) from: t where: (> v 1)}) 'r))) [7 8 9])) -- [25]
+(((fn [a] (fn [] (at (select {a: (sum v) n: 7 r: (+ (sum a) 1) from: t where: (> v 1)}) 'r))) [7 8 9])) -- [25]
+;; other values: an atom, a vector as long as the table, a list
+((fn [a] (at (select {a: (sum v) n: 7 r: (count a) from: t}) 'r)) 5) -- [1]
+((fn [a] (at (select {a: (sum v) r: (sum a) from: t}) 'r)) 5) -- [20]
+((fn [b] (at (select {a: (sum v) r: (sum b) from: t}) 'r)) 5) -- [20]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count a) from: t}) 'r)) [7 8 9 10]) -- [4]
+((fn [a] (at (select {a: (sum v) n: 7 r: (sum a) from: t}) 'r)) [7 8 9 10]) -- [34]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count a) from: t}) 'r)) (list 1 2)) -- [2]
+;; a let in a helper's body
+((fn [x] (do (let a [7 8 9]) (at (select {a: (sum v) n: 7 r: (count a) from: t}) 'r))) 0) -- [3]
+;; a vector output of the name (first of a list column), beside a constant
+(set tl (table [l] (list (list [1 2 3] [4 5]))))
+((fn [a] (at (select {a: (first l) r: (count a) n: 7 from: tl}) 'r)) [7 8]) -- [2]
+((fn [a] (at (select {a: (first l) r: (count a) from: tl}) 'r)) [7 8]) -- [2]
+((fn [b] (at (select {a: (first l) r: (count b) n: 7 from: tl}) 'r)) [7 8]) -- [2]
+(set tl 0)
+;; outside an aggregate the output is read, beside an aggregate that reads
+;; the parameter too
+((fn [a] (at (select {a: (sum v) r: a from: t}) 'r)) [7 8 9]) -- [10]
+((fn [a] (at (select {a: (sum v) r: a n: 7 from: t}) 'r)) [7 8 9]) -- [10]
+((fn [a] (at (select {a: (sum v) r: (+ a 1) n: 7 from: t}) 'r)) [7 8 9]) -- [11]
+((fn [a] (value (select {a: (sum v) r: a s: (count a) from: t}))) [7 8 9]) -- (list [10] [10] [3])
+((fn [a] (value (select {a: (sum v) r: (+ a (count a)) from: t}))) [7 8 9]) -- (list [10] [13])
+((fn [a] (value (select {a: (sum v) r: (do (let q 2) (+ q a)) s: (count a) from: t}))) 5) -- (list [10] [12] [1])
+((fn [a] (value (select {a: (sum v) r: (do (let q (+ a 1)) (+ q a)) s: (count a) from: t}))) 5) -- (list [10] [16] [1])
+((fn [a] (value (select {a: (sum v) r: (do (let a 3) (+ a v)) s: (count a) from: t}))) 5) -- (list [10 10 10 10] [4 5 6 7] [1 1 1 1])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] (+ x a)) v) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] (let q x) (+ q a)) v) from: t}))) [7 8 9]) -- (list [10 10 10 10] (list [8 9 10] [9 10 11] [10 11 12] [11 12 13]))
+((fn [a] (value (select {a: (sum v) r: ((fn [x] (let q x) (+ q a)) v) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] (list [8 9 10] [9 10 11] [10 11 12] [11 12 13]) [3 3 3 3])
+((fn [a] (value (select {a: (sum v) r: ((fn [a] (+ a 1)) v) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [2 3 4 5] [3 3 3 3])
+;; as is a helper's argument, whatever the parameter holds
+(set tot (fn [x] (sum x)))
+((fn [a] (at (select {a: (sum v) r: (tot a) from: t}) 'r)) [7 8 9]) -- [10]
+((fn [a] (at (select {a: (sum v) n: 7 r: (tot a) from: t}) 'r)) [7 8 9 10]) -- [10]
+((fn [a] (at (select {a: (sum v) r: (tot a) from: t}) 'r)) 5) -- [10]
+((fn [a] (at (select {a: (sum v) r: ((fn [x] (+ (sum x) x)) a) from: t}) 'r)) [7 8 9]) -- [20]
+;; under by: a call of the name is of the parameter, as with no aggregate
+(try ((fn [a] (select {a: (sum v) r: (a v) s: (count a) from: t by: (% v 2)})) [7 8 9]) (fn [e] (at e 'msg))) -- "head is not callable, got I64"
+;; a sort key names the output, and the columns keep their names
+((fn [a] (key (select {a: (sum v) c: v r: (count a) desc: a from: t}))) [7 8 9]) -- ['a 'c 'r]
+((fn [a] (value (select {a: (sum v) c: v r: (count a) desc: [a c] from: t}))) [7 8 9]) -- (list [10 10 10 10] [4 3 2 1] [3 3 3 3])
+((fn [a] (at (select {a: (sum v) n: 7 r: (count a) from: t}) 'a)) [7 8 9]) -- [10]
+((fn [a] (at (select {a: (sum v) n: 7 r: (count a) from: t}) 'n)) [7 8 9]) -- [7]
+;; an output that reads the rows is no aggregate: it is read
+((fn [a] (at (select {a: (* v 2) r: (count a) from: t}) 'r)) [7 8 9]) -- [4 4 4 4]
+((fn [a] (at (select {a: (* v 2) r: (sum a) n: 7 from: t}) 'r)) [7 8 9]) -- [20 20 20 20]
+((fn [a] (at (select {a: (* v 2) r: (first a) from: t}) 'r)) [7 8 9]) -- [2 2 2 2]
+;; nor is an output built on one: (count k) reads k
+((fn [a] (at (select {a: (+ (sum v) 1) r: (sum a) from: t}) 'r)) [7 8 9]) -- [11]
+((fn [k] (at (select {a: (sum v) k: (+ a 1) r: (count k) n: 7 from: t}) 'r)) [7 8 9]) -- [1]
+;; a let in the argument reads its own value; a quoted name counts the rows
+((fn [a] (at (select {a: (sum v) r: (count (do (let a [1 2]) a)) from: t}) 'r)) [7 8 9]) -- [2]
+((fn [a] (at (select {a: (sum v) r: (count (do (let a [1 2]) a)) n: 7 from: t}) 'r)) [7 8 9]) -- [2]
+((fn [a] (at (select {a: (sum v) r: (count 'a) from: t}) 'r)) [7 8 9]) -- [4]
+;; a later output does not bind the name
+((fn [a] (at (select {r: (count a) a: (sum v) n: 7 from: t}) 'r)) [7 8 9]) -- [3]
+;; an output read both before its place and after: the parameter each time
+((fn [a] (value (select {r: (count a) a: (sum v) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [3] [10] [24] [7])
+;; two such outputs, each hidden by its own parameter
+((fn [a b] (value (select {a: (sum v) b: (sum a) r: (sum b) q: (+ a b) from: t}))) [7 8 9] [1 2]) -- (list [10] [24] [3] [34])
+;; beside an output that runs code, the shape is the renamed select's too
+((fn [a] (at (select {a: (sum v) r: (count a) x: (sum (eval 'v)) from: t where: (> v 1)}) 'r)) [7 8 9 10]) -- [3]
+((fn [b] (at (select {a: (sum v) r: (count b) x: (sum (eval 'v)) from: t where: (> v 1)}) 'r)) [7 8 9 10]) -- [3]
+;; a text, a symbol and an empty vector
+((fn [a] (at (select {a: (sum v) r: (first a) n: 7 from: t}) 'r)) "abc") -- ["a"]
+((fn [b] (at (select {a: (sum v) r: (first b) n: 7 from: t}) 'r)) "abc") -- ["a"]
+((fn [a] (at (select {a: (sum v) r: (count a) n: 7 from: t}) 'r)) "abc") -- [3]
+((fn [a] (at (select {a: (sum v) r: (sum a) n: 7 from: t}) 'r)) 'xy) -- ['xy]
+((fn [a] (at (select {a: (sum v) r: (count a) n: 7 from: t}) 'r)) []) -- [0]
+;; a source column of the name beside the parameter: the parameter, with a
+;; constant or without
+(set tc (table [a v] (list [5 6] [1 2])))
+((fn [a] (at (select {a: (sum v) n: 7 r: (count a) from: tc}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count a) from: tc}) 'r)) [7 8 9]) -- [3]
+(set tc 0)
+;; a select nested in the from:
+((fn [a] (at (select {z: (sum r) from: (select {a: (sum v) n: 7 r: (count a) from: t})}) 'z)) [7 8 9]) -- [3]
+;; under by:, as the renamed parameter
+((fn [a] (value (select {a: (sum v) r: (count a) from: t by: v}))) [7 8 9]) -- (list [1 2 3 4] [1 2 3 4] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) n: 7 r: (sum a) from: t by: (% v 2)}))) [7 8 9 10]) -- (list [1 0] [4 6] [7 7] [16 18])
+((fn [b] (value (select {a: (sum v) n: 7 r: (sum b) from: t by: (% v 2)}))) [7 8 9 10]) -- (list [1 0] [4 6] [7 7] [16 18])
+(do (let a [7 8 9]) (at (select {a: (sum v) r: (+ (sum a) 1) from: t by: (% v 2)}) 'r)) -- [25 25]
+((fn [b] (value (select {a: (sum v) r: (count b) from: t by: v}))) [7 8 9]) -- (list [1 2 3 4] [1 2 3 4] [3 3 3 3])
+;; a global of the name is no binding of the query: the output is read
+(set a [7 8 9])
+(at (select {a: (sum v) r: (count a) from: t}) 'r) -- [1]
+(at (select {a: (sum v) r: (count a) n: 7 from: t}) 'r) -- [1]
+(at (select {a: (sum v) r: (first a) from: t}) 'r) -- [10]
+(at (select {a: (sum v) r: (+ (sum a) 1) n: 7 from: t}) 'r) -- [11]
+(set a 0)
+;; update reads the parameter, as before
+((fn [a] (at (update {a: (sum v) r: (count a) from: t}) 'r)) [7 8 9]) -- [3 3 3 3]
+((fn [a] (at (update {a: (sum v) r: (count a) n: 7 from: t}) 'r)) [7 8 9]) -- [3 3 3 3]
+((fn [a] (at (update {a: (sum v) r: (first a) from: t}) 'r)) [7 8 9]) -- [7 7 7 7]
+((fn [a] (at (update {a: (sum v) r: (+ (sum a) 1) from: t}) 'r)) [7 8 9]) -- [25 25 25 25]
+;; beside a dotted read of an earlier output (#2793) and an if whose arm
+;; not taken would make a large vector (#3143)
+((fn [my] (at (select {my: (dict ['X] (list [1 2])) n: (count my.X) from: t}) 'n)) (dict ['X] (list [5 6 7]))) -- [3]
+((fn [a] (at (select {a: (sum v) r: (if (> (count a) 2) (count a) (count (til 100000000))) n: 7 from: t}) 'r)) [7 8 9]) -- [3]
+;; an output that reads the name outside an aggregate answers alike with no
+;; later aggregate of the name (the first of each group) and with one, whether
+;; it reads the output (a, (+ a 1), (tot a), (eval 'a)) or the parameter
+((fn [a] (value (select {a: (sum v) r: (at a 0) from: t}))) [7 8 9]) -- (list [10] [7])
+((fn [a] (value (select {a: (sum v) r: (at a 0) s: (count a) from: t}))) [7 8 9]) -- (list [10] [7] [3])
+((fn [a] (value (select {a: (sum v) r: (at a 0) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10] [7] [24] [7])
+((fn [a] (value (select {a: (sum v) r: (reverse a) from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7])
+((fn [a] (value (select {a: (sum v) r: (reverse a) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7] [3 3 3])
+((fn [a] (value (select {a: (sum v) r: (reverse a) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7] [24 24 24] [7 7 7])
+((fn [a] (value (select {a: (sum v) r: (distinct a) from: t}))) [7 8 9]) -- (list [10 10 10] [7 8 9])
+((fn [a] (value (select {a: (sum v) r: (distinct a) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [7 8 9] [3 3 3])
+((fn [a] (value (select {a: (sum v) r: (distinct a) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10 10 10] [7 8 9] [24 24 24] [7 7 7])
+((fn [a] (value (select {a: (sum v) r: (enlist a) from: t}))) [7 8 9]) -- (list [10] (list (list [7 8 9])))
+((fn [a] (value (select {a: (sum v) r: (enlist a) s: (count a) from: t}))) [7 8 9]) -- (list [10] (list (list [7 8 9])) [3])
+((fn [a] (value (select {a: (sum v) r: (enlist a) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10] (list (list [7 8 9])) [24] [7])
+((fn [a] (value (select {a: (sum v) r: (map (fn [x] (+ x a)) v) from: t}))) [7 8 9]) -- (list [10 10 10 10] (list [8 9 10] [9 10 11] [10 11 12] [11 12 13]))
+((fn [a] (value (select {a: (sum v) r: (map (fn [x] (+ x a)) v) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] (list [8 9 10] [9 10 11] [10 11 12] [11 12 13]) [3 3 3 3])
+((fn [a] (value (select {a: (sum v) r: (map (fn [x] (+ x a)) v) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10 10 10 10] (list [8 9 10] [9 10 11] [10 11 12] [11 12 13]) [24 24 24 24] [7 7 7 7])
+((fn [a] (value (select {a: (sum v) r: (do (let q (+ a 1)) q) from: t}))) [7 8 9]) -- (list [10 10 10] [8 9 10])
+((fn [a] (value (select {a: (sum v) r: (do (let q (+ a 1)) q) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [8 9 10] [3 3 3])
+((fn [a] (value (select {a: (sum v) r: (do (let q (+ a 1)) q) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10 10 10] [8 9 10] [24 24 24] [7 7 7])
+((fn [a] (value (select {a: (sum v) r: (eval 'a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [10 10 10 10])
+((fn [a] (value (select {a: (sum v) r: (eval 'a) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [10 10 10 10] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) r: (eval 'a) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10 10 10 10] [10 10 10 10] [24 24 24 24] [7 7 7 7])
+((fn [a] (value (select {a: (sum v) r: (tot a) from: t}))) [7 8 9]) -- (list [10] [10])
+((fn [a] (value (select {a: (sum v) r: (tot a) s: (count a) from: t}))) [7 8 9]) -- (list [10] [10] [3])
+((fn [a] (value (select {a: (sum v) r: (tot a) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10] [10] [24] [7])
+((fn [a] (value (select {a: (sum v) r: (+ a 1) from: t}))) [7 8 9]) -- (list [10] [11])
+((fn [a] (value (select {a: (sum v) r: (+ a 1) s: (count a) from: t}))) [7 8 9]) -- (list [10] [11] [3])
+((fn [a] (value (select {a: (sum v) r: (+ a 1) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10] [11] [24] [7])
+((fn [a] (value (select {a: (sum v) r: (* v a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [10 20 30 40])
+((fn [a] (value (select {a: (sum v) r: (* v a) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [10 20 30 40] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) r: (* v a) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10 10 10 10] [10 20 30 40] [24 24 24 24] [7 7 7 7])
+;; ... with a let, a where: and an atom
+(do (let a [7 8 9]) (value (select {a: (sum v) r: (reverse a) s: (count a) from: t}))) -- (list [10 10 10] [9 8 7] [3 3 3])
+((fn [a] (value (select {a: (sum v) r: (reverse a) s: (count a) from: t where: (> v 1)}))) [7 8 9]) -- (list [9 9 9] [9 8 7] [3 3 3])
+((fn [a] (value (select {a: (sum v) r: a s: (+ (sum a) 1) from: t where: (> v 1)}))) [7 8 9]) -- (list [9] [9] [25])
+((fn [a] (value (select {a: (sum v) r: (til a) s: (count a) from: t}))) 5) -- (list [10] (list [0 1 2 3 4]) [1])
+((fn [a] (value (select {a: (sum v) r: (+ a 1) s: (sum a) n: 7 from: t}))) 5) -- (list [10] [11] [20] [7])
+;; ... and a vector read whole keeps its rows: the later aggregate is one value
+;; beside it, as an output s: 3 is (take, drop, raze, union, except, sect, group)
+((fn [a] (value (select {a: (sum v) r: (take a 2) from: t}))) [7 8 9]) -- (list [10 10] [7 8])
+((fn [a] (value (select {a: (sum v) r: (take a 2) s: (count a) from: t}))) [7 8 9]) -- (list [10 10] [7 8] [3 3])
+((fn [a] (value (select {a: (sum v) r: (take a 2) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10 10] [7 8] [24 24] [7 7])
+((fn [a] (value (select {a: (sum v) r: (take a 2) s: (count a) from: t where: (> v 1)}))) [7 8 9]) -- (list [9 9] [7 8] [3 3])
+((fn [a] (value (select {a: (sum v) r: (take a 2) s: (count a) from: t}))) 5) -- (list [10 10] [5 5] [1 1])
+((fn [a] (value (select {a: (sum v) r: (drop a 1) s: (count a) from: t}))) [7 8 9]) -- (list [10 10] [8 9] [3 3])
+((fn [a] (value (select {a: (sum v) r: (drop a 1) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10 10] [8 9] [24 24] [7 7])
+((fn [a] (value (select {a: (sum v) r: (raze (list a a)) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10 10 10] [7 8 9 7 8 9] [3 3 3 3 3 3])
+((fn [a] (value (select {a: (sum v) r: (raze (list a a)) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10 10 10 10 10 10] [7 8 9 7 8 9] [24 24 24 24 24 24] [7 7 7 7 7 7])
+((fn [a] (value (select {a: (sum v) r: (union a [1]) from: t}))) [7 8 9]) -- (list [10 10 10 10] [7 8 9 1])
+((fn [a] (value (select {a: (sum v) r: (union a [1]) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10 10] [7 8 9 1] [3 3 3 3])
+((fn [a] (value (select {a: (sum v) r: (union a [1]) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10 10 10 10] [7 8 9 1] [24 24 24 24] [7 7 7 7])
+((fn [a] (value (select {a: (sum v) r: (union a [1]) s: (first a) from: t where: (> v 1)}))) [7 8 9]) -- (list [9 9 9 9] [7 8 9 1] [7 7 7 7])
+((fn [a] (value (select {a: (sum v) r: (except a [1]) from: t}))) [7 8 9]) -- (list [10 10 10] [7 8 9])
+((fn [a] (value (select {a: (sum v) r: (except a [1]) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [7 8 9] [3 3 3])
+((fn [a] (value (select {a: (sum v) r: (except a [1]) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10 10 10] [7 8 9] [24 24 24] [7 7 7])
+(do (let a [7 8 9]) (value (select {a: (sum v) r: (except a [1]) s: (count a) from: t}))) -- (list [10 10 10] [7 8 9] [3 3 3])
+((fn [a] (value (select {a: (sum v) r: (sect a [9 7 1]) s: (count a) from: t}))) [7 8 9]) -- (list [10 10] [7 9] [3 3])
+((fn [a] (value (select {a: (sum v) r: (sect a [9 7 1]) s: (sum a) n: 7 from: t}))) [7 8 9]) -- (list [10 10] [7 9] [24 24] [7 7])
+((fn [a] (count (select {a: (sum v) r: (group a) from: t}))) [7 8 9]) -- 4
+((fn [a] (count (select {a: (sum v) r: (group a) s: (count a) from: t}))) [7 8 9]) -- 4
+((fn [a] (at (select {a: (sum v) r: (group a) s: (sum a) n: 7 from: t}) 's)) [7 8 9]) -- [24 24 24 24]
+((fn [a] (first (at (select {a: (sum v) r: (group a) s: (count a) from: t}) 'r))) [7 8 9]) -- (group [7 8 9])
+;; ... and so does one whose value is a symbol, never read as a name, or a list
+(set foo 99)
+((fn [a] (value (select {a: (sum v) r: (take a 2) s: (first a) from: t}))) ['foo 'bar]) -- (list [10 10] ['foo 'bar] ['foo 'foo])
+((fn [a] (value (select {a: (sum v) r: (+ a 1) s: (first a) from: t}))) ['foo 'bar]) -- (list [10] [11] ['foo])
+((fn [a] (value (select {a: (sum v) n: 7 s: (last a) from: t}))) ['foo 'bar]) -- (list [10] [7] ['bar])
+((fn [a] (value (select {a: (sum v) r: (take a 2) s: (first a) from: t}))) (list (list '+ 1 2) 5)) -- (list [10 10] (list (list '+ 1 2) 5) (list (list '+ 1 2) (list '+ 1 2)))
+((fn [a] (value (select {a: (sum v) n: 7 s: (first a) from: t}))) (list 'foo 5)) -- (list [10] [7] ['foo])
+(set foo 0)
+;; an aggregate that reads no column changes no other output either: a and
+;; r: (+ a 1) read the output, which the local named a used to replace
+((fn [a] (value (select {a: (sum v) r: (+ a 1) s: (count [1 2 3]) from: t}))) 1000) -- (list [10] [11] [3])
+((fn [a] (value (select {a: (sum v) n: 7 s: (count [1 2 3]) from: t}))) 1000) -- (list [10] [7] [3])
+((fn [a] (value (select {a: (sum v) r: (+ a 1) s: (count [1 2 3]) from: t}))) [7 8 9]) -- (list [10] [11] [3])
+((fn [a] (value (select {a: (sum v) r: (take a 2) s: (count [1 2 3]) from: t}))) [7 8 9]) -- (list [10 10] [7 8] [3 3])
+((fn [a] (value (select {a: (sum v) r: (reverse a) s: (count [1 2 3]) from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7] [3 3 3])
+;; a renamed local keeps its own shape (#3173)
+((fn [b] (value (select {a: (sum v) r: (take b 2) s: (count b) from: t}))) [7 8 9]) -- (list [10] (list [7 8]) [3])
+;; an aggregate whose value is a vector is one cell beside them
+((fn [a] (value (select {a: (sum v) r: (reverse a) s: (first (list a)) k: (sum a) from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7] (list [7 8 9] [7 8 9] [7 8 9]) [24 24 24])
+((fn [a] (value (select {a: (sum v) c: v s: (top a 2) from: t}))) [7 8 9]) -- (list [10 10 10 10] [1 2 3 4] (list [9 8] [9 8] [9 8] [9 8]))
+;; ... and beside one of a literal range, which is read from its text and never
+;; made (#3143), before the vector and after it, alone and under a where:
+((fn [a] (value (select {a: (sum v) c: v r: (count a) s: (sum (til 100000000)) q: (first (list a)) from: t}))) [7 8 9]) -- (list [10 10 10 10] [1 2 3 4] [3 3 3 3] [4999999950000000 4999999950000000 4999999950000000 4999999950000000] (list [7 8 9] [7 8 9] [7 8 9] [7 8 9]))
+((fn [a] (value (select {a: (sum v) c: v q: (first (list a)) s: (count (til 100000000)) r: (sum a) from: t where: (> v 2)}))) [7 8 9]) -- (list [7 7] [3 4] (list [7 8 9] [7 8 9]) [100000000 100000000] [24 24])
+((fn [a] (value (select {a: (sum v) c: v s: (max (til 100000000)) from: t}))) [7 8 9]) -- (list [10 10 10 10] [1 2 3 4] [99999999 99999999 99999999 99999999])
+;; the output keeps its value where the other aggregate names no parameter
+((fn [a] (value (select {a: (sum v) r: a s: (sum 5) from: t}))) [7 8 9]) -- (list [10] [10] [20])
+((fn [a] (value (select {a: (sum v) n: 7 x: (+ (sum 5) 1) from: t}))) [7 8 9]) -- (list [10] [7] [21])
+((fn [a] (value (select {a: (sum v) s: (count (do (let q a) q)) n: 7 from: t}))) [7 8 9]) -- (list [10] [3] [7])
+;; a lambda in the argument, called where it is written or a value
+((fn [a] (at (select {a: (sum v) r: (sum ((fn [x] (+ x a)) v)) n: 7 from: t}) 'r)) [7 8 9 10]) -- [44]
+((fn [b] (at (select {a: (sum v) r: (sum ((fn [x] (+ x b)) v)) n: 7 from: t}) 'r)) [7 8 9 10]) -- [44]
+((fn [a] (at (select {a: (sum v) r: (count ((fn [] a))) n: 7 from: t}) 'r)) [7 8 9]) -- [3]
+((fn [a] (at (select {a: (sum v) r: (count ((fn [a] a) v)) n: 7 from: t}) 'r)) [7 8 9]) -- [4]
+((fn [a] (at (select {a: (sum v) r: (count (map (fn [x] (+ x a)) v)) from: t by: (% v 2)}) 'r)) [7 8 9]) -- [2 2]
+((fn [a] (at (select {a: (sum v) r: ((fn [y] (+ y (sum a))) 1) from: t}) 'r)) [7 8 9]) -- [25]
+;; beside an aggregate of another earlier output
+((fn [a] (value (select {a: (sum v) m: (max v) r: (first a) j: (count m) from: t}))) [7 8 9]) -- (list [10] [4] [7] [1])
+(set tl (table [l] (list (list [1 2 3] [4 5]))))
+((fn [a] (value (select {a: (first l) c: (last l) r: (count a) k: (count c) from: tl}))) [7 8]) -- (list (list [1 2 3]) (list [4 5]) [2] [2])
+(set tl 0)
+;; no name of the user's is taken for one the query makes, nor shown for one
+((fn [a] (value (select {a: (sum v) __query_output_0: 99 r: (count a) q: (+ a 1) from: t}))) [7 8 9]) -- (list [10] [99] [3] [11])
+(set hn (as 'SYMBOL "__hl 0"))
+(set hq (dict (as 'SYMBOL ["a" "__hl 0" "r" "q" "from"]) (list (parse "(sum v)") 99 (parse "(count a)") (list '+ hn 1) t)))
+((fn [a] (value (eval (list 'select hq)))) [7 8 9]) -- (list [10] [99] [3] [100])
+;; however deep the text holds the name, the query takes it for none of its
+;; own: an unbound read stays unbound, as with the parameter renamed (whose
+;; route names the error schema, there as shallow)
+(set hd (fold (fn [e i] (list '+ e 1)) hn (til 63)))
+(set hq (dict ['a 'r 'q 'from] (list (parse "(sum v)") (parse "(count a)") (list 'count hd) t)))
+((fn [a] (value (eval (list 'select hq)))) (list 1 2 3)) !- name
+((fn [zz] (value (eval (list 'select hq)))) (list 1 2 3)) !- schema
+(set hq (dict ['a 'r 'q 'from] (list (parse "(sum v)") (parse "(count a)") hd t)))
+((fn [a] (value (eval (list 'select hq)))) (list 1 2 3)) !- schema
+((fn [zz] (value (eval (list 'select hq)))) (list 1 2 3)) !- schema
+(set hd (fold (fn [e i] (list '+ e 1)) hn (til 100)))
+(set hq (dict ['a 'n 'r 'q 'from] (list (parse "(sum v)") 7 (parse "(count a)") (list 'count hd) t)))
+((fn [a] (value (eval (list 'select hq)))) (list 1 2 3)) !- name
+(set hd 0)
+;; an earlier output a later one names below more levels than the walk for
+;; one value goes is still one value where the next names it: one row
+((fn [zz] (value (select {a: (sum v) x0: (+ (+ (+ (+ 1 1) 1) 1) 1) x1: (+ (sum v) (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ x0 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1)) x2: (+ x0 1) s: (count [1 2 3]) from: t}))) 1000) -- (list [10] [5] [42] [6] [3])
+((fn [a] (value (select {a: (sum v) x0: (+ (+ (+ (+ 1 1) 1) 1) 1) x1: (+ (sum v) (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ (+ x0 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1) 1)) x2: (+ x0 1) s: (count [1 2 3]) from: t}))) 1000) -- (list [10] [5] [42] [6] [3])
+(eval (list 'set hn 50))
+(set hq (dict ['a 'r 'q 'from] (list (parse "(sum v)") (parse "(count a)") (list '+ hn 1) t)))
+((fn [a] (value (eval (list 'select hq)))) [7 8 9]) -- (list [10] [3] [51])
+(eval (list 'set hn 0))
+(set hq 0)
+(set tot 0)
+(set t 0)

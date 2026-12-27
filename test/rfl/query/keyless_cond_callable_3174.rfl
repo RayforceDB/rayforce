@@ -1,0 +1,32 @@
+;; #3174: if and try can bind a computed callable in the surrounding frame.
+(set t (table [v] (list [1 2 3 4])))
+(set evs (list eval))
+(set r +)
+(set saved 0)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (if true (let r (first evs)) 0) (set saved (r (as 'SYMBOL "self"))) a))))) from: t}))) [7 8 9])
+(saved) -- [7 8 9]
+((de (ser saved))) -- [7 8 9]
+(set saved 0)
+(set r 0)
+(set dyn ((fn [a] (value (select {a: (sum v) x: (first ((fn [] (let b a) (if true (let r (first evs)) 0) (list (r (as 'SYMBOL "self")))))) from: t}))) [7 8 9]))
+(count ((first (first (at dyn 1))))) -- 1
+(count ((first (first (at (de (ser dyn)) 1))))) -- 1
+(set dyn 0)
+(set r +)
+(set saved 0)
+((fn [a] (value (select {a: (sum v) x: (count ((fn [] ((fn [] (try (let r (first evs)) 0) (set saved (r (as 'SYMBOL "self"))) a))))) from: t}))) [7 8 9])
+(saved) -- [7 8 9]
+((de (ser saved))) -- [7 8 9]
+(set saved 0)
+(set r 0)
+(set dyn ((fn [a] (value (select {a: (sum v) x: (first ((fn [] (let b a) (try (let r (first evs)) 0) (list (r (as 'SYMBOL "self")))))) from: t}))) [7 8 9]))
+(count ((first (first (at dyn 1))))) -- 1
+(count ((first (first (at (de (ser dyn)) 1))))) -- 1
+(set dyn 0)
+;; A conditional binding read as data must still hide a global alias of eval.
+(set ev eval)
+((fn [a] (value (select {a: (sum v) q: a r: (sum ((fn [y] (if true (let ev y) 0) (+ ((fn [x] x) ev) a)) v)) from: t}))) 1000) -- (list [10] [10] [4010])
+((fn [a] (value (select {a: (sum v) q: a r: (sum ((fn [y] (try (let ev y) 0) (+ ((fn [x] x) ev) a)) v)) from: t}))) 1000) -- (list [10] [10] [4010])
+(set ev 0)
+(set evs 0)
+(set t 0)

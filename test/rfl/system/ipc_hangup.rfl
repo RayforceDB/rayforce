@@ -51,6 +51,19 @@
 (.ipc.send h "ihu_off" 5000) -- 1500
 (statuses s0 "*ihu_off (busy*") -- ['ok]
 
+;; compiled recursion (#3278): `rself` calls only itself (OP_CALLS), `rma`
+;; and `rmb` only each other (compiled calls of a lambda).  No loop, no
+;; `and` or `or`, no clock: the calls are their bodies' only checkpoints.
+;; 2^n leaves, so (rself 20) is 1048576.
+(.ipc.send h "(do (set rself (fn [n] (if (< n 1) 1 (+ (self (- n 1)) (self (- n 1)))))) (set rma (fn [n] (if (< n 1) 1 (+ (rmb (- n 1)) (rmb (- n 1)))))) (set rmb (fn [n] (if (< n 1) 1 (+ (rma (- n 1)) (rma (- n 1)))))) 0)") -- 0
+;; off: both run to their end after their client is gone
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+(client "(hold) (set ihu_rs_off (rself 20))") -- 0
+(.ipc.send h "ihu_rs_off" 60000) -- 1048576
+(client "(hold) (set ihu_rm_off (rma 20))") -- 0
+(.ipc.send h "ihu_rm_off" 60000) -- 1048576
+(statuses s0 "*ihu_r?_off (r*") -- ['ok 'ok]
+
 ;; ---- on: an interpreter loop, and a row-parallel query in a loop, stop
 ;; at a checkpoint once their client is gone; the log says cancel ----
 (.ipc.send h "(.ipc.hangup 1)") -- 1
@@ -61,6 +74,22 @@
 (client "(begin) (do (set ihu_p 0) (while 1 (set ihu_p (+ ihu_p (sum (til 1000000))))))") -- 0
 (answered_soon) -- true
 (statuses s0 "*while 1*") -- ['cancel 'cancel]
+
+;; ---- on: compiled self and mutual recursion (#3278) ----
+;; a connected client gets both answers, and the server goes on
+(.ipc.send h "(rself 20)" 60000) -- 1048576
+(.ipc.send h "(rma 20)" 60000) -- 1048576
+(.ipc.send h "(+ 1 2)") -- 3
+;; After the server marks the start, give it 0.3 s to enter the tree.
+;; Depth 26 has 64 times as many leaves as depth 20. Check the existing
+;; mutual-call path first, then the self-call path that used to run to completion.
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+(client "(begin) (set ihu_rm (rma 26))") -- 0
+(answered_soon) -- true
+(statuses s0 "*ihu_rm (rma*") -- ['cancel]
+(client "(begin) (set ihu_rs (rself 26))") -- 0
+(answered_soon) -- true
+(statuses s0 "*ihu_rs (rself*") -- ['cancel]
 
 ;; ---- on: an async request runs to its end after its sender has gone ----
 (run_client "(.ipc.post h \"(set ihu_async (busy 1000))\")") -- 0

@@ -1,0 +1,107 @@
+;; @requires: posix  (cleanup of the fixture through .sys.exec)
+;; #3164: an aggregate's argument that runs rand or guid is evaluated once
+;; over the whole table, its atom spread by a call the query writes.  That
+;; call reads what its argument names, so a compressed table is decoded in
+;; those columns only: every column was.  eval or resolve of a quoted name,
+;; (resolve 'c1), reads that one column; eval of a name made at run time
+;; may read any column, so it still decodes them all.
+;; Fixtures use the rf_test_aggrun3164_ prefix.
+(.sys.exec "rm -rf rf_test_aggrun3164_t rf_test_aggrun3164_sym") -- 0
+(set n 65536)
+(set nm (map (fn [i] (as 'sym (format "c%" i))) (til 24)))
+(set X (table nm (map (fn [i] (rand n 1000000000)) (til 24))))
+(count (.db.splayed.set "rf_test_aggrun3164_t/" X "rf_test_aggrun3164_sym" {compress: true})) -- 65536
+;; a decoded column is kept with the table: each measurement loads it anew
+(set ld (fn [] (.db.splayed.get "rf_test_aggrun3164_t/" "rf_test_aggrun3164_sym")))
+;; eval reads a column no name shows: all are bound.  The bytes that query
+;; leaves decoded are the measure of the others, a quarter of them the bound
+(set T (ld))
+(set all (at (.mem.ts (set got (select {r: (sum (eval (parse "c9"))) n: 7 from: T}))) 'net-bytes))
+(> all (* 24 (* 8 n))) -- true
+(identical got (select {r: (sum c9) n: 7 from: X})) -- true
+(set lim (/ all 4))
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (first (guid 1))) from: T})) 'net-bytes) lim) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (first (guid 1))) n: 7 from: T})) 'net-bytes) lim) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (avg (first (rand 1 10))) n: 7 from: T})) 'net-bytes) lim) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (sum (* c1 (first (rand 1 10)))) from: T})) 'net-bytes) lim) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (sum (* c2 (first (rand 1 10)))) n: 7 from: T})) 'net-bytes) lim) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (first (rand 1 10))) n: 7 from: T where: (< c3 0)})) 'net-bytes) lim) -- true
+;; through the first and last the whole-column route writes
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (last (+ c4 (first (rand 1 10))))) from: T})) 'net-bytes) lim) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (first (+ c5 (first (rand 1 10))))) n: 7 from: T})) 'net-bytes) lim) -- true
+;; a quoted name eval or resolve reads is that column only, alone and
+;; beside another output; the issue's query, whose name no column has,
+;; decodes none
+(set T (ld))
+(< (at (.mem.ts (select {r: (sum (resolve 'c8)) from: T})) 'net-bytes) lim) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (sum (resolve 'c8)) n: 7 from: T})) 'net-bytes) lim) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (sum (eval 'c8)) from: T})) 'net-bytes) lim) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (sum (eval (quote c8))) n: 7 from: T})) 'net-bytes) lim) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (sum (fold + (resolve 'c8))) n: 7 from: T})) 'net-bytes) lim) -- true
+(set T (ld))
+(< (at (.mem.ts ((fn [b] (select {r: (count (eval 'b)) from: T})) [7 8 9])) 'net-bytes) (* 8 n)) -- true
+(set T (ld))
+(< (at (.mem.ts ((fn [b] (select {r: (count (eval 'b)) n: 7 from: T})) [7 8 9])) 'net-bytes) (* 8 n)) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (sum (eval 5)) n: 7 from: T})) 'net-bytes) (* 8 n)) -- true
+;; eval of a quoted name no column has is the symbol, whatever the name
+;; holds, and resolve of one gives its value, which the aggregate takes as
+;; data, calling nothing in it, however many entries it has: no column is
+;; decoded for a global dict either
+(set D (dict [a b c] [1 2 3]))
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (eval 'D)) from: T})) 'net-bytes) (* 8 n)) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (eval 'D)) n: 7 from: T})) 'net-bytes) (* 8 n)) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (resolve 'D)) from: T})) 'net-bytes) (* 8 n)) -- true
+(set T (ld))
+(at (select {r: (count (resolve 'D)) n: 7 from: T}) 'r) -- [3]
+;; at and past 1024 entries of vectors, cold, alone and beside n: 7
+(set big (fn [K] (dict (til K) (map (fn [i] (til 2)) (til K)))))
+(set D (big 1023))
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (resolve 'D)) from: T})) 'net-bytes) (* 8 n)) -- true
+(set D (big 1024))
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (resolve 'D)) n: 7 from: T})) 'net-bytes) (* 8 n)) -- true
+(set D (big 1025))
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (resolve 'D)) from: T})) 'net-bytes) (* 8 n)) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (resolve 'D)) n: 7 from: T})) 'net-bytes) (* 8 n)) -- true
+(set T (ld))
+(< (at (.mem.ts (select {r: (count (eval 'D)) from: T})) 'net-bytes) (* 8 n)) -- true
+(set T (ld))
+(at (select {r: (count (resolve 'D)) n: 7 from: T}) 'r) -- [1025]
+(set D (dict [a b c] [1 2 3]))
+(set T (ld))
+(identical (select {r: (sum (resolve 'c8)) n: 7 from: T}) (select {r: (sum c8) n: 7 from: X})) -- true
+(set T (ld))
+(identical (select {r: (sum (fold + (eval 'c8))) from: T}) (select {r: (sum c8) from: X})) -- true
+(set T (ld))
+((fn [b] (at (select {r: (count (eval 'b)) n: 7 from: T}) 'r)) [7 8 9]) -- [65536]
+;; the answers over the columns decoded are the uncompressed ones
+(set T (ld))
+(at (select {r: (sum (* c1 (first (rand 1 1)))) n: 7 from: T}) 'r) -- [0]
+(identical (select {r: (sum (+ c6 (first (rand 1 1)))) n: 7 from: T}) (select {r: (sum c6) n: 7 from: X})) -- true
+(identical (select {r: (sum (at c7 (first (rand 1 1)))) n: 7 from: T}) (select {r: (sum (at c7 0)) n: 7 from: X})) -- true
+;; a name made at run time is read as the column, alone and beside
+;; another output: a reduction of it is one value, not one a row
+(set T (ld))
+(identical (select {r: (sum (fold + (eval (parse "c9")))) n: 7 from: T}) (select {r: (sum c9) n: 7 from: X})) -- true
+(set T (ld))
+(identical (select {r: (sum (fold + (eval (list 'quote 'c9)))) from: T}) (select {r: (sum c9) from: X})) -- true
+(.sys.exec "rm -rf rf_test_aggrun3164_t rf_test_aggrun3164_sym") -- 0

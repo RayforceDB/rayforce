@@ -1,0 +1,22 @@
+;; Whole operands keep their local height through do; scalar copies use the output.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) q: a r: (reverse (do a)) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [10 10 10] [9 8 7] [3 3 3])
+((fn [a] (value (select {a: (sum v) r: (reverse (do a)) q: a s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7] [10 10 10] [3 3 3])
+((fn [a] (value (select {a: (sum v) q: a r: (reverse (do (do a))) s: (sum a) from: t}))) [7 8 9]) -- (list [10 10 10] [10 10 10] [9 8 7] [24 24 24])
+((fn [a] (value (select {a: (sum v) r: (reverse (do a)) q: a s: (first a) from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7] [10 10 10] [7 7 7])
+;; Arithmetic aliases before and after the collection, including fan-out and globals.
+((fn [a] (value (select {a: (sum v) q: (+ a 1) x: (reverse a) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [11 11 11] [9 8 7] [3 3 3])
+((fn [a] (value (select {a: (sum v) x: (reverse a) q: (+ a 1) p: (+ q q) s: (count a) from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7] [11 11 11] [22 22 22] [3 3 3])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) x: (take a 2) p: (+ q 1) s: (count a) from: t}))) [7 8 9]) -- (list [10 10] [11 11] [7 8] [12 12] [3 3])
+((fn [a] (value (select {a: (sum v) x: (take a 2) q: (+ a 1) p: (+ q 1) b: p s: (count a) from: t}))) [7 8 9]) -- (list [10 10] [7 8] [11 11] [12 12] [12 12] [3 3])
+(set z 33)
+((fn [a] (value (select {a: (sum v) x: (take a 2) q: (+ a z) s: (count a) from: t}))) [7 8 9]) -- (list [10 10] [7 8] [43 43] [3 3])
+((fn [a] (value (select {a: (sum v) q: (+ a z) x: (take a 2) s: (count a) from: t}))) [7 8 9]) -- (list [10 10] [43 43] [7 8] [3 3])
+(set z 0)
+;; Renamed local and counted helper still take the one-row split.
+((fn [zz] (value (select {a: (sum v) q: (+ a 1) x: (take zz 2) p: (+ q 1) s: (sum zz) from: t}))) [1 2 3]) -- (list [10] [11] (list [1 2]) [12] [6])
+(set tot (fn [x] (sum x)))
+((fn [a] (value (select {a: (sum v) q: (+ a 1) x: (take a 2) p: (+ q 1) r: (count a) s: (sum (tot a)) from: t}))) [1 2 3]) -- (list [10] [11] (list [1 2]) [12] [3] [24])
+((fn [a] (value (select {a: (sum v) q: (+ a 1) x: (take a 2) p: (+ q 1) s: (sum (tot a)) from: t}))) [1 2 3]) -- (list [10 10] [11 11] [1 2] [12 12] [6 6])
+(set tot 0)
+(set t 0)
