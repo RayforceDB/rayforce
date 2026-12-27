@@ -1,0 +1,106 @@
+;; #3311: an eval of quoted code nested inside a keyless aggregate's
+;; argument, whose code calls no aggregate, runs once over the kept rows,
+;; alone as beside k: 7 or a sum, as the parsed text does; over no row it
+;; does not run, its effect, error and draw included.  Alone it ran once a
+;; row: the count was 4 (3 filtered) and n 4; beside k: 7 it ran over no
+;; row too.
+(set t (table [v w] (list [1 1 1 2] [5 6 7 8])))
+
+(set n 0)
+(at (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) from: t}) 'r) -- [0]
+n -- 1
+(set n 0)
+(value (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: t})) -- (list [0] [7])
+n -- 1
+(set n 0)
+(value (select {k: 7 r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) from: t})) -- (list [7] [0])
+n -- 1
+(set n 0)
+(value (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) s: (sum v) from: t})) -- (list [0] [5])
+n -- 1
+(set n 0)
+(value (select {s: (sum v) r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) from: t})) -- (list [5] [0])
+n -- 1
+(set n 0)
+(at (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) from: t where: (> w 5)}) 'r) -- [0]
+n -- 1
+(set n 0)
+(value (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: t where: (> w 5)})) -- (list [0] [7])
+n -- 1
+
+;; A bound of one: 1 in every arrangement.
+(set n 0)
+(at (select {r: (count (take w (+ 1 (eval (quote (do (set n (+ n 1)) 0)))))) from: t}) 'r) -- [1]
+n -- 1
+(value (select {r: (count (take w (+ 1 (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: t})) -- (list [1] [7])
+(value (select {s: (sum v) r: (count (take w (+ 1 (eval (quote (do (set n (+ n 1)) 0)))))) from: t})) -- (list [5] [1])
+(at (select {r: (count (take w (+ 1 (eval (quote (do (set n (+ n 1)) 0)))))) from: t where: (> w 5)}) 'r) -- [1]
+n -- 4
+
+;; A sum of the take, 11 (13 filtered), where it raised type alone; a til.
+(set n 0)
+(at (select {r: (sum (take w (+ 1 (eval (quote (do (set n (+ n 1)) 1)))))) from: t}) 'r) -- [11]
+n -- 1
+(value (select {r: (sum (take w (+ 1 (eval (quote (do (set n (+ n 1)) 1)))))) k: 7 from: t})) -- (list [11] [7])
+(value (select {r: (sum (take w (+ 1 (eval (quote (do (set n (+ n 1)) 1)))))) s: (sum v) from: t})) -- (list [11] [5])
+(at (select {r: (sum (take w (+ 1 (eval (quote (do (set n (+ n 1)) 1)))))) from: t where: (> w 5)}) 'r) -- [13]
+n -- 4
+(set n 0)
+(at (select {r: (count (til (eval (quote (do (set n (+ n 1)) 2))))) from: t}) 'r) -- [2]
+n -- 1
+(value (select {r: (count (til (eval (quote (do (set n (+ n 1)) 2))))) k: 7 from: t})) -- (list [2] [7])
+(value (select {r: (count (til (eval (quote (do (set n (+ n 1)) 2))))) s: (sum v) from: t})) -- (list [2] [5])
+(at (select {r: (count (til (eval (quote (do (set n (+ n 1)) 2))))) from: t where: (> w 5)}) 'r) -- [2]
+n -- 4
+
+;; Over no row nothing runs: no effect, no error, no draw; alone and
+;; beside k: 7, an empty table and a where: that keeps none.
+(set n 0)
+(set g 0)
+(at (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) (set g (rand 1 1000000)) 0)))))) from: (take t 0)}) 'r) -- [0]
+(value (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) (set g (rand 1 1000000)) 0)))))) k: 7 from: (take t 0)})) -- (list [0] [7])
+(at (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) (set g (rand 1 1000000)) 0)))))) from: t where: (> w 100)}) 'r) -- [0]
+(value (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) (set g (rand 1 1000000)) 0)))))) k: 7 from: t where: (> w 100)})) -- (list [0] [7])
+n -- 0
+g -- 0
+(at (select {r: (count (take w (+ 0 (eval (quote (do (raise 'boom) 0)))))) from: (take t 0)}) 'r) -- [0]
+(value (select {r: (count (take w (+ 0 (eval (quote (do (raise 'boom) 0)))))) k: 7 from: (take t 0)})) -- (list [0] [7])
+(value (select {k: 7 r: (count (take w (+ 0 (eval (quote (do (raise 'boom) 0)))))) from: t where: (> w 100)})) -- (list [7] [0])
+(try (select {r: (count (take w (+ 0 (eval (quote (do (raise 'boom) 0)))))) k: 7 from: t}) (fn [e] e)) -- 'boom
+
+;; The quoted spelling now answers as the parsed one.
+(set n 0)
+(at (select {r: (count (take w (+ 0 (eval (parse "(do (set n (+ n 1)) 0)"))))) from: t}) 'r) -- [0]
+(value (select {r: (count (take w (+ 0 (eval (parse "(do (set n (+ n 1)) 0)"))))) k: 7 from: (take t 0)})) -- (list [0] [7])
+n -- 1
+
+;; A quoted count beside it, without and with a column ab: the count the
+;; rows kept, read from the column when there is one; the effect once.
+(set u (table [v w ab] (list [1 1 1 2] [5 6 7 8] [3 3 3 3])))
+(set n 0)
+(at (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) from: u}) 'r) -- [4]
+n -- 1
+(set n 0)
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) s: (sum v) from: u where: (> w 5)})) -- (list [3] [4])
+n -- 1
+(set n 0)
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: (take u 0)})) -- (list [0] [7])
+n -- 0
+
+;; Unchanged: by: runs it once, the projection once a row, the direct
+;; count of an eval over no row once, and code calling an aggregate per row.
+(set n 0)
+(value (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) from: t by: v})) -- (list [1 2] [0 0])
+n -- 1
+(set n 0)
+(at (select {r: (+ 0 (eval (quote (do (set n (+ n 1)) 0)))) from: t}) 'r) -- [0 0 0 0]
+n -- 4
+(set n 0)
+(set X (quote (do (set n (+ n 1)) (take v 1))))
+(at (select {r: (count (eval X)) from: (take t 0)}) 'r) -- [1]
+n -- 1
+(at (select {r: (count (take w (eval (quote (- (count v) 1))))) from: t}) 'r) -- [4]
+(value (select {r: (count (take w (eval (quote (- (count v) 1))))) k: 7 from: t})) -- (list [3] [7])

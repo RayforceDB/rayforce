@@ -47,14 +47,15 @@
 (value (select {r: (count (take w (+ (* 10 (count 'ab)) (* 0 (first (rand 1 1000000)))))) from: t by: v})) -- (list [1 2] [30 10])
 
 ;; The eval runs as often as before: an effect beside the quoted count
-;; once; alone once per row, once beside k: 7; a branch not taken runs
-;; none; the first error is the first raised.
+;; once; without the quoted count once too, alone as beside k: 7 (once per
+;; row alone and its count 4 before #3311); a branch not taken runs none;
+;; the first error is the first raised.
 (set n 0)
 (at (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) from: t}) 'r) -- [4]
 n -- 1
 (set n 0)
-(at (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) from: t}) 'r) -- [4]
-n -- 4
+(at (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) from: t}) 'r) -- [0]
+n -- 1
 (set n 0)
 (value (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: t})) -- (list [0] [7])
 n -- 1

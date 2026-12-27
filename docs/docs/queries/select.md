@@ -3944,6 +3944,27 @@ beside a lexical `v`
 ([#3274](https://github.com/RayforceDB/rayforce/issues/3274)). To count the
 kept rows, count a column, `(count v)`.
 
+An `eval` of quoted code inside an aggregate's computed argument, not the
+argument itself, runs as the parsed text does when nothing the code can
+run calls an aggregate: once over the kept rows, alone or beside any other
+output, and not at all over no row, so its effect, its error and a random
+draw in it stay dormant there. With `w` `[5 6 7 8]` and `E` `(eval (quote
+(do (set n (+ n 1)) 0)))`, `(count (take w (+ 0 E)))` is `0` and `n` grows
+by one, alone, beside `k: 7` or a sum and under `where: (> w 5)`;
+`(count (take w (+ 1 E)))` is `1`; `(sum (take w (+ 1 (eval (quote (do
+(set n (+ n 1)) 1))))))` is `11` (`13` under the `where:`), and `(count
+(til (eval (quote (do (set n (+ n 1)) 2)))))` is `2`. Over `(take t 0)`
+or a `where:` that keeps no row the count is `0` and nothing runs, a quoted
+`(raise 'boom)` included, beside `k: 7` too. Until 2026-12 such code ran
+once per kept row when the output stood alone or beside a sum: the counts
+were `4` (`3` filtered) with `n` grown by `4`, the `sum` raised `type`, the
+`til` count was `4`, and `(sum (+ v E))` ran `E` four times; beside `k: 7`
+it ran once, but also once over no row, where an error in it was raised
+([#3311](https://github.com/RayforceDB/rayforce/issues/3311)). To run code
+once per row, write it inline or in a projection, `(+ 0 E)`, which still
+runs once a row; to keep the old count, count a column, `(count w)`. The
+parsed spelling, by: and code that can call an aggregate read as before.
+
 A dictionary lookup can now run fewer times even when its count is unchanged.
 For example, set `E` to `(quote (do (set n (+ n 1)) (get D 'a)))`, where
 `D` holds `[1 2 3 4]` at `a`. With the three groups above and unchanged `D`,
