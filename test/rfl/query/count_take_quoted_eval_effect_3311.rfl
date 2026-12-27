@@ -32,34 +32,67 @@ n -- 1
 (set n 0)
 (at (select {r: (count (take w (+ 1 (eval (quote (do (set n (+ n 1)) 0)))))) from: t}) 'r) -- [1]
 n -- 1
+(set n 0)
 (value (select {r: (count (take w (+ 1 (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: t})) -- (list [1] [7])
+n -- 1
+(set n 0)
 (value (select {s: (sum v) r: (count (take w (+ 1 (eval (quote (do (set n (+ n 1)) 0)))))) from: t})) -- (list [5] [1])
+n -- 1
+(set n 0)
 (at (select {r: (count (take w (+ 1 (eval (quote (do (set n (+ n 1)) 0)))))) from: t where: (> w 5)}) 'r) -- [1]
-n -- 4
+n -- 1
 
 ;; A sum of the take, 11 (13 filtered), where it raised type alone; a til.
 (set n 0)
 (at (select {r: (sum (take w (+ 1 (eval (quote (do (set n (+ n 1)) 1)))))) from: t}) 'r) -- [11]
 n -- 1
+(set n 0)
 (value (select {r: (sum (take w (+ 1 (eval (quote (do (set n (+ n 1)) 1)))))) k: 7 from: t})) -- (list [11] [7])
+n -- 1
+(set n 0)
 (value (select {r: (sum (take w (+ 1 (eval (quote (do (set n (+ n 1)) 1)))))) s: (sum v) from: t})) -- (list [11] [5])
+n -- 1
+(set n 0)
 (at (select {r: (sum (take w (+ 1 (eval (quote (do (set n (+ n 1)) 1)))))) from: t where: (> w 5)}) 'r) -- [13]
-n -- 4
+n -- 1
 (set n 0)
 (at (select {r: (count (til (eval (quote (do (set n (+ n 1)) 2))))) from: t}) 'r) -- [2]
 n -- 1
+(set n 0)
 (value (select {r: (count (til (eval (quote (do (set n (+ n 1)) 2))))) k: 7 from: t})) -- (list [2] [7])
+n -- 1
+(set n 0)
 (value (select {r: (count (til (eval (quote (do (set n (+ n 1)) 2))))) s: (sum v) from: t})) -- (list [2] [5])
+n -- 1
+(set n 0)
 (at (select {r: (count (til (eval (quote (do (set n (+ n 1)) 2))))) from: t where: (> w 5)}) 'r) -- [2]
-n -- 4
+n -- 1
 
-;; Over no row nothing runs: no effect, no error, no draw; alone and
-;; beside k: 7, an empty table and a where: that keeps none.
+;; Over no row nothing runs: no effect, no error, no draw (g keeps 0,
+;; so the draw in the code was never taken); alone and beside k: 7, an
+;; empty table and a where: that keeps none.
 (set n 0)
 (set g 0)
 (at (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) (set g (rand 1 1000000)) 0)))))) from: (take t 0)}) 'r) -- [0]
+n -- 0
+g -- 0
+(set n 0)
+(set g 0)
 (value (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) (set g (rand 1 1000000)) 0)))))) k: 7 from: (take t 0)})) -- (list [0] [7])
+n -- 0
+g -- 0
+(set n 0)
+(set g 0)
+(value (select {k: 7 r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) (set g (rand 1 1000000)) 0)))))) from: (take t 0)})) -- (list [7] [0])
+n -- 0
+g -- 0
+(set n 0)
+(set g 0)
 (at (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) (set g (rand 1 1000000)) 0)))))) from: t where: (> w 100)}) 'r) -- [0]
+n -- 0
+g -- 0
+(set n 0)
+(set g 0)
 (value (select {r: (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) (set g (rand 1 1000000)) 0)))))) k: 7 from: t where: (> w 100)})) -- (list [0] [7])
 n -- 0
 g -- 0
@@ -74,21 +107,26 @@ g -- 0
 (value (select {r: (count (take w (+ 0 (eval (parse "(do (set n (+ n 1)) 0)"))))) k: 7 from: (take t 0)})) -- (list [0] [7])
 n -- 1
 
-;; A quoted count beside it, without and with a column ab: the count the
-;; rows kept, read from the column when there is one; the effect once.
+;; A quoted count beside it: without a column ab the count the rows kept
+;; and the effect once (#3310).  With a column ab, (count 'ab) is an
+;; aggregate written in the argument: it keeps the route it had, once a
+;; kept row alone, once beside k: 7.
 (set u (table [v w ab] (list [1 1 1 2] [5 6 7 8] [3 3 3 3])))
 (set n 0)
 (at (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) from: t}) 'r) -- [4]
 n -- 1
 (set n 0)
 (at (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) from: u}) 'r) -- [4]
-n -- 1
+n -- 4
 (set n 0)
 (value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) s: (sum v) from: u where: (> w 5)})) -- (list [3] [4])
+n -- 3
+(set n 0)
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: u})) -- (list [4] [7])
 n -- 1
 (set n 0)
 (value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: (take u 0)})) -- (list [0] [7])
-n -- 0
+n -- 1
 
 ;; Unchanged: by: runs it once, the projection once a row, the direct
 ;; count of an eval over no row once, and code calling an aggregate per row.
@@ -104,3 +142,82 @@ n -- 4
 n -- 1
 (at (select {r: (count (take w (eval (quote (- (count v) 1))))) from: t}) 'r) -- [4]
 (value (select {r: (count (take w (eval (quote (- (count v) 1))))) k: 7 from: t})) -- (list [3] [7])
+
+;; Arithmetic outside the aggregate still evaluates the bound once, even
+;; over no rows. The zero result alone cannot distinguish the two routes.
+(set n 0)
+(at (select {r: (+ 0 (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0))))))) from: (take t 0)}) 'r) -- [0]
+n -- 1
+(at (select {r: (* 2 (count (take w (+ 0 (eval (parse "(do (set n (+ n 1)) 0)")))))) from: t where: (> w 9)}) 'r) -- [0]
+n -- 2
+
+;; A second quoted eval in the same argument that can call an aggregate
+;; keeps every quoted call there on its route (#3298), in either order:
+;; per row alone, once beside k: 7, as before #3311.
+(set m 0)
+(at (select {r: (count (take w (+ (eval (quote (do (set m (+ m 1)) (- (count v) 1)))) (eval (quote (+ 0 0)))))) from: t}) 'r) -- [4]
+m -- 4
+(set m 0)
+(at (select {r: (count (take w (+ (eval (quote (+ 0 0))) (eval (quote (do (set m (+ m 1)) (- (count v) 1))))))) from: t}) 'r) -- [4]
+m -- 4
+(set m 0)
+(at (select {r: (count (take w (+ (eval (quote (do (set m (+ m 1)) (- (count v) 1)))) (eval (quote (+ 0 0)))))) from: t where: (> w 5)}) 'r) -- [3]
+m -- 3
+(set m 0)
+(at (select {r: (count (take w (+ (eval (quote (+ 0 0))) (eval (quote (do (set m (+ m 1)) (- (count v) 1))))))) from: t where: (> w 5)}) 'r) -- [3]
+m -- 3
+(set m 0)
+(value (select {r: (count (take w (+ (eval (quote (do (set m (+ m 1)) (- (count v) 1)))) (eval (quote (+ 0 0)))))) k: 7 from: t})) -- (list [3] [7])
+m -- 1
+(set m 0)
+(value (select {r: (count (take w (+ (eval (quote (do (set m (+ m 1)) (- (count v) 1)))) (eval (quote (+ 0 0)))))) k: 7 from: (take t 0)})) -- (list [1] [7])
+m -- 1
+(set m 0)
+(value (select {r: (count (take w (+ (eval (quote (+ 0 0))) (eval (quote (do (set m (+ m 1)) (- (count v) 1))))))) k: 7 from: t where: (> w 100)})) -- (list [1] [7])
+m -- 1
+
+;; Unchanged too: an if in the argument keeps its reading, quoted or
+;; parsed; an inline do in the bound runs once, over no row as well.
+(set n 0)
+(at (select {r: (count (take w (+ (if true 0 1) (eval (quote (do (set n (+ n 1)) 0)))))) from: t}) 'r) -- [4]
+n -- 4
+(set n 0)
+(value (select {r: (count (take w (+ (if true 0 1) (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: t})) -- (list [0] [7])
+n -- 1
+(set n 0)
+(at (select {r: (count (take w (+ 0 (do (set n (+ n 1)) 0)))) from: t}) 'r) -- [0]
+n -- 1
+(set n 0)
+(at (select {r: (count (take w (+ 0 (do (set n (+ n 1)) 0)))) from: (take t 0)}) 'r) -- [0]
+n -- 1
+
+;; A name one quoted call sets and another calls is read across the whole
+;; argument: (set H count) in the first makes the second call an
+;; aggregate, so both keep the route they had, per row alone, the first
+;; run as a repeated one, and whatever H held before (til here).  So too
+;; a set written beside the quoted call, and one inside its own code.
+(set H til)
+(set n 0)
+(at (select {r: (count (take w (+ (eval (quote (do (set H count) 0))) (eval (quote (do (set n (+ n 1)) (- (H v) 1))))))) from: t}) 'r) -- [4]
+n -- 4
+(set n 0)
+(at (select {r: (count (take w (+ (eval (quote (do (set H count) 0))) (eval (quote (do (set n (+ n 1)) (- (H v) 1))))))) from: t}) 'r) -- [4]
+n -- 4
+(set H til)
+(set n 0)
+(value (select {r: (count (take w (+ (eval (quote (do (set H count) 0))) (eval (quote (do (set n (+ n 1)) (- (H v) 1))))))) k: 7 from: t})) -- (list [3] [7])
+n -- 1
+(set H til)
+(set n 0)
+(at (select {r: (count (take w (+ (do (set H count) 0) (eval (quote (do (set n (+ n 1)) (- (H v) 1))))))) from: t}) 'r) -- [4]
+n -- 4
+(set H til)
+(set n 0)
+(at (select {r: (count (take w (+ 0 (eval (quote (do (set H count) (set n (+ n 1)) (- (H v) 1))))))) from: t}) 'r) -- [4]
+n -- 4
+;; A name bound to a function that calls no aggregate, set by one quoted
+;; call and called by another, runs once as the issue's bound does.
+(set H til)
+(set n 0)
+(at (select {r: (count (take w (+ (eval (quote (do (set H neg) 0))) (eval (quote (do (set n (+ n 1)) (H 0))))))) from: t}) 'r) -- [0]
+n -- 1

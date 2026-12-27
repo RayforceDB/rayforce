@@ -3944,26 +3944,48 @@ beside a lexical `v`
 ([#3274](https://github.com/RayforceDB/rayforce/issues/3274)). To count the
 kept rows, count a column, `(count v)`.
 
-An `eval` of quoted code inside an aggregate's computed argument, not the
-argument itself, runs as the parsed text does when nothing the code can
-run calls an aggregate: once over the kept rows, alone or beside any other
-output, and not at all over no row, so its effect, its error and a random
-draw in it stay dormant there. With `w` `[5 6 7 8]` and `E` `(eval (quote
-(do (set n (+ n 1)) 0)))`, `(count (take w (+ 0 E)))` is `0` and `n` grows
-by one, alone, beside `k: 7` or a sum and under `where: (> w 5)`;
-`(count (take w (+ 1 E)))` is `1`; `(sum (take w (+ 1 (eval (quote (do
-(set n (+ n 1)) 1))))))` is `11` (`13` under the `where:`), and `(count
-(til (eval (quote (do (set n (+ n 1)) 2)))))` is `2`. Over `(take t 0)`
-or a `where:` that keeps no row the count is `0` and nothing runs, a quoted
-`(raise 'boom)` included, beside `k: 7` too. Until 2026-12 such code ran
-once per kept row when the output stood alone or beside a sum: the counts
-were `4` (`3` filtered) with `n` grown by `4`, the `sum` raised `type`, the
-`til` count was `4`, and `(sum (+ v E))` ran `E` four times; beside `k: 7`
-it ran once, but also once over no row, where an error in it was raised
+When the aggregate itself is the output, an `eval` of quoted code inside
+the aggregate's computed argument, not the argument itself, runs as the
+parsed text does when nothing the argument can run calls an aggregate:
+once over the kept rows, alone or beside any other output, and not at all
+over no row, so its effect, its error and a random draw in it stay dormant
+there. With `w` `[5 6 7 8]` and `E` `(eval (quote (do (set n (+ n 1))
+0)))`, `(count (take w (+ 0 E)))` is `0` and `n` grows by one, alone,
+beside `k: 7` or a sum and under `where: (> w 5)`; `(count (take w (+ 1
+E)))` is `1`; `(sum (take w (+ 1 (eval (quote (do (set n (+ n 1))
+1))))))` is `11` (`13` under the `where:`), and `(count (til (eval (quote
+(do (set n (+ n 1)) 2)))))` is `2`. Over `(take t 0)` or a `where:` that
+keeps no row the count is `0` and nothing runs, a quoted `(raise 'boom)`
+included, beside `k: 7` too. This does not extend to an aggregate inside
+arithmetic: `(+ 0 (count (take w (+ 0 E))))` still gives `0` over no rows
+but runs `E` once, with quoted or parsed code. The argument's other known
+limitations above still apply: with an `if` in it, `(count (take w (+ (if
+true 0 1) E)))` is still `4` with `n` grown by `4` alone and `0` with `n`
+grown by one beside `k: 7`, quoted or parsed.
+
+The whole argument is read ahead once, so a name one part of it sets and
+another calls counts. When it can call an aggregate anywhere, written in
+it, `(count 'ab)` over a table with a column `ab`, in quoted code, `(eval
+(quote (- (count v) 1)))`, or through a name set beside the call, `(+
+(eval (quote (do (set H count) 0))) (eval (quote (do (set n (+ n 1)) (-
+(H v) 1)))))`, every quoted call in it reads as before. The last gives
+`4` with `n` grown by `4` alone, on the first run as on a repeated one and whatever `H` held
+before, and `3` with `n` grown by one beside `k: 7`. Code the read ahead
+cannot follow, a call of a computed function for one, also reads as
+before.
+
+Until 2026-12 the aggregate written as the output ran such code once per
+kept row when the output stood alone or beside a sum: the counts were `4`
+with `n` grown by `4`, or `3` with `n` grown by `3` under `where: (> w
+5)`, the `sum` raised `type`, the `til` count was `4`, and `(sum (+ v E))`
+ran `E` four times; beside `k: 7` it ran once, but also once over no row,
+where an error in it was raised
 ([#3311](https://github.com/RayforceDB/rayforce/issues/3311)). To run code
-once per row, write it inline or in a projection, `(+ 0 E)`, which still
-runs once a row; to keep the old count, count a column, `(count w)`. The
-parsed spelling, by: and code that can call an aggregate read as before.
+once per row, write it in a projection, `(+ 0 E)`, which still runs it
+once a kept row and not over no row; an inline `(do …)` in the argument
+runs once, over no row too. To keep the old count, count a column,
+`(count w)`. The parsed spelling, by: and an argument that can call an
+aggregate read as before.
 
 A dictionary lookup can now run fewer times even when its count is unchanged.
 For example, set `E` to `(quote (do (set n (+ n 1)) (get D 'a)))`, where
