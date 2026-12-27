@@ -111,6 +111,18 @@ static bool fv_vector_literal(ray_t* e, ray_t** es) {
            (ray_unary_fn)(uintptr_t)es[0]->i64 == fv_vec_value_fn && es[1] && ray_is_vec(es[1]);
 }
 
+/* A one-operand call the planner wrote with a private pure head: the
+ * identity over a computed vector, as (concat [1] [1]) under sum is
+ * written, or the til builtin's own object, as (count "ab") is written
+ * (count (til 2)) (#3303).  Neither head reads a name, a row or has an
+ * effect, so only the operand decides; callers walk it as code, as the
+ * evaluator runs it.  A vector operand is fv_vector_literal's. */
+static bool fv_pure_rewrite_call(ray_t* e, ray_t** es) {
+    if (e->len != 2 || !es[0] || es[0]->type != RAY_UNARY || !es[1] || ray_is_vec(es[1])) return false;
+    ray_unary_fn f = (ray_unary_fn)(uintptr_t)es[0]->i64;
+    return f == fv_vec_value_fn || f == ray_til_fn;
+}
+
 /* `e`, or the atom it holds when the query wrote it as such a value: a
  * constant of the planner as the atom itself is. */
 static ray_t* query_value_atom(ray_t* e) {
@@ -8676,6 +8688,8 @@ static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
         }
     } else if (fv_vector_literal(expr, es)) {
         return true;
+    } else if (fv_pure_rewrite_call(expr, es)) {
+        /* its operand decides (#3303) */
     } else if (registered_builtin_head(head)) {
         /* a builtin a rewrite calls by its object (#2553): pure, as its
          * name is; its operands decide */
@@ -36692,6 +36706,9 @@ static bool scalar_edge_src_builtin(ray_t* e, ray_t* tbl, int depth) {
         /* take reads the column whole even with a nested aggregate
          * over a free vector, as in (take w (sum [1 1])). */
         if (fv_vector_literal(e, es)) return true;
+        /* and over a string's count or a concat, (take w (count "ab"))
+         * and (take w (sum (concat [1] [1]))): the operand decides (#3303) */
+        if (fv_pure_rewrite_call(e, es)) return scalar_edge_src_builtin(es[1], tbl, depth + 1);
         /* what the head holds, a parameter's or a let's too (ray_env_get
          * reads the scope first): a local holding filter is filter, as
          * by: calls it (#1803 review) */

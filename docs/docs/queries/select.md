@@ -4119,6 +4119,23 @@ instead of raising `type` for a numeric column `w`. To count the kept
 rows instead, count a column, `(count w)`
 ([#3296](https://github.com/RayforceDB/rayforce/issues/3296)).
 
+The same holds when the size is the count of an atom (a string, a number)
+or an aggregate of a `concat` of literal or local vectors. Over four rows,
+`(count (take w (count "ab")))` and `(count (take w (sum (concat [1] [1]))))`
+are `2`, `(count (take w (count 7)))` is `1` and
+`(count (take w (count (concat [1] [1 1]))))` is `3`: alone, beside `k: 7` or
+beside a sum, filtered, and over no rows, as `(count (take w 2))` is. Before
+#3303 the first three were the number of rows kept when alone or beside a sum
+(`4`; `3` under `where: (> v 1)`; `0` under `where: (> v 9)`; over
+`(take t 0)`, `0` for the string and number counts and already `2` for the
+`concat`), though adding `k: 7` gave `2`, `2` and `1`. The `concat` count was
+`4` alone or beside a sum and `3` with `k: 7` or under a filter. With `w`
+`[5 6 7 8]`, `(sum (take w (count "ab")))` is now `11` and
+`(sum (take w (count 7)))` `5` instead of raising `type`. The source and the
+size still run once. Code that relied on the old count got the number of rows
+kept: count a column instead, `(count w)`
+([#3303](https://github.com/RayforceDB/rayforce/issues/3303)).
+
 Lookups and sets are read whole: neither side of a lookup is sliced unless
 it is a column. The source and the index of `at` (`(sum (at W [0 1]))`,
 `(sum (at W I))` with `I` a table-length vector), the list and the needles
