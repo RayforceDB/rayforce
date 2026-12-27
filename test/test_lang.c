@@ -6020,6 +6020,93 @@ static test_result_t test_eval_range_tests_reduced_once(void) {
     PASS();
 }
 
+/* A range an if's test reduces and its arm reads (#3161): reached, the
+ * arm reads the value the test's slot holds, the range made and reduced
+ * once.  A helper whose if's first tests the keyless bind decides
+ * exactly, of aggregates of integer columns it binds or of the ranges the
+ * arms reduce, and whose arms aggregate only pure ranges, is written as
+ * its if without a probe of the test first, which ran the test's
+ * aggregate and the where: once more; the range is made only when
+ * reached, once.  A test of floats, of a column an output names or of
+ * symbols, a literal vector arm, and an aggregate of the rows beside an
+ * output that reads the rows keep the probe, and make no range not
+ * taken.  Each answer as before, its type included.  `tils` counts every
+ * til run, the probe's and the split's included. */
+static test_result_t test_eval_range_shared_once(void) {
+    ray_t* t = ray_eval_str("(do (set _SK 16) "
+                            "(set _ST (table [x] (list [1 2]))) "
+                            "(set _SU (table [x f] (list [1 2 3 4] [1.5 2.5 3.5 4.5]))) "
+                            "(set _SS (table [x s] (list [1 2 3 4] ['a 'b 'c 'd]))) "
+                            "(set _S0 (table [x] (list (take [1] 0)))) "
+                            "(set _Sh (fn [x] (if (> (max x) 3) 7 (sum (til _SK))))) "
+                            "(set _Sv (fn [x] (if (> (max x) 3) x (sum (til _SK))))) "
+                            "(set _Sr (fn [x] (if (> (max x) 9) 7 (sum (til _SK))))) "
+                            "(set _Sw (fn [x] (if (> (max x) 9) x (sum (til _SK))))) "
+                            "(set _Sf (fn [f] (if (> (max f) 3) 7 (sum (til _SK))))) "
+                            "(set _Sa (fn [x] (if (> (max x) 3) 7 (avg (til _SK))))) "
+                            "(set _Sc (fn [x s] (if (> (count s) 1) x (sum (til _SK))))) "
+                            "(set _Se (fn [x] (if (== (count x) 0) x (sum (til _SK))))) "
+                            "(set _Sn (fn [x] (if (> (count x) 0) x (sum (til _SK))))) "
+                            "(set _S1 (fn [x] (if (> (max x) 3) [7] (avg (til _SK))))) "
+                            "(set _Sb (fn [x] (if (> (max x) 3) [9007199254740993] (avg (til _SK))))) "
+                            "(set _Sp (fn [x] (if (< (sum (til _SK)) 0) x (sum (til _SK))))) 0)");
+    TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
+    ray_release(t);
+    /* `q` the value, `want` it; `probes`, `tils`: the tests a helper's if
+     * probed, and the ranges made */
+    static const struct { const char* q; const char* want; int64_t probes, tils; } cases[] = {
+        { "(at (select {r: (if (> (sum (til _SK)) 120) x (sum (til _SK))) from: _ST}) 'r)", "[120 120]", 0, 1 },
+        { "(at (select {r: (if (> (sum (til _SK)) 119) x (sum (til _SK))) from: _ST}) 'r)", "[1 2]", 0, 1 },
+        { "(at (select {r: (if (> (sum (til _SK)) 120) 7 (sum (til _SK))) from: _ST}) 'r)", "[120]", 0, 1 },
+        { "(at (select {r: (if (> (sum (til _SK)) 120) x (sum (til _SK))) from: _SU where: (> x 2)}) 'r)", "[120 120]", 0, 1 },
+        { "(at (select {r: (if (> (sum (til _SK)) 120) (+ x 1) (avg (til _SK))) from: _SU where: (> x 2)}) 'r)", "[7.5 7.5]", 0, 2 },
+        { "(at (select {r: (if (> (max x) 9) x (sum (til _SK))) from: _SU}) 'r)", "[120 120 120 120]", 0, 1 },
+        { "(at (select {r: (_Sh x) from: _SU where: (> x 2)}) 'r)", "[7]", 0, 0 },
+        { "(at (select {r: (_Sh x) from: _SU}) 'r)", "[7]", 0, 0 },
+        { "(at (select {r: (_Sv x) from: _SU where: (> x 2)}) 'r)", "[3 4]", 0, 0 },
+        { "(at (select {r: (_Sr x) from: _SU where: (> x 2)}) 'r)", "[120]", 0, 1 },
+        { "(at (select {r: (_Sw x) from: _SU where: (> x 2)}) 'r)", "[120 120]", 0, 1 },
+        { "(at (select {r: (_Sa x) from: _SU where: (> x 2)}) 'r)", "[7.0]", 0, 0 },
+        { "(at (select {r: (_Sp x) from: _SU where: (> x 2)}) 'r)", "[120 120]", 0, 1 },
+        /* the test's aggregate beside the same one, no output reading rows */
+        { "(select {r: (_Sh x) s: (max x) from: _SU where: (> x 2)})", "(table [r s] (list [7] [4]))", 0, 0 },
+        { "(select {r: (_Sh x) s: (+ (max x) 1) from: _SU where: (> x 2)})", "(table [r s] (list [7] [5]))", 0, 0 },
+        /* kept probing, no range made */
+        { "(at (select {r: (_Sf f) from: _SU where: (> x 2)}) 'r)", "[7]", 1, 0 },
+        { "(select {r: (_Sv x) s: (max x) from: _SU where: (> x 2)})", "(table [r s] (list [3 4] [4 4]))", 1, 0 },
+        { "(at (select {x: (_Sv x) from: _SU}) 'x)", "[1 2 3 4]", 1, 0 },
+        { "(at (select {r: (_Sc x s) from: _SS}) 'r)", "[1 2 3 4]", 1, 0 },
+        { "(at (select {r: (_S1 x) from: _SU}) 'r)", "[7]", 1, 0 },
+        { "(at (select {r: (_Sb x) from: _SU}) 'r)", "[9007199254740993]", 1, 0 },
+        /* no row kept: the range left out, the arm taken too, as it
+         * shows no row; physically empty, as before */
+        { "(at (select {r: (_Se x) from: _SU where: (> x 9)}) 'r)", "(take [1] 0)", 0, 0 },
+        { "(at (select {r: (_Sn x) from: _SU where: (> x 9)}) 'r)", "(take [1] 0)", 0, 0 },
+        { "(at (select {r: (_Sw x) from: _SU where: (> x 9)}) 'r)", "(take [1] 0)", 0, 0 },
+        { "(at (select {r: (_Se x) from: _S0}) 'r)", "(take [1] 0)", 0, 1 },
+        { "(at (select {r: (_Sn x) from: _S0}) 'r)", "[120]", 0, 1 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char q[512];
+        snprintf(q, sizeof q, "(identical %s %s)", cases[i].q, cases[i].want);
+        int64_t p0 = ray_if_twin_probes_for_test, r0 = ray_til_made_for_test;
+        ray_t* r = ray_eval_str(q);
+        int64_t probes = ray_if_twin_probes_for_test - p0, tils = ray_til_made_for_test - r0;
+        TEST_ASSERT_FMT(r != NULL, "%s: no value", cases[i].q);
+        bool ok = !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+        if (RAY_IS_ERR(r)) { ray_error_free(r); ray_error_clear(); } else ray_release(r);
+        TEST_ASSERT_FMT(ok, "%s: not %s", cases[i].q, cases[i].want);
+        TEST_ASSERT_FMT(probes == cases[i].probes && tils == cases[i].tils,
+                        "%s: probed %lld, ranges made %lld, not %lld, %lld", cases[i].q, (long long)probes,
+                        (long long)tils, (long long)cases[i].probes, (long long)cases[i].tils);
+    }
+    ray_t* drop = ray_eval_str("(do (set _SK 0) (set _ST 0) (set _SU 0) (set _SS 0) (set _S0 0) (set _Sh 0) "
+                               "(set _Sv 0) (set _Sr 0) (set _Sw 0) (set _Sf 0) (set _Sa 0) (set _Sc 0) (set _Se 0) "
+                               "(set _Sn 0) (set _S1 0) (set _Sb 0) (set _Sp 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
 /* A select by: the refold check refuses goes on with each and/or operand
  * no group may reach deferred (#2235): a cancel after the refusal is the
  * cancel, not the refusal it otherwise gives way to. */
@@ -21370,6 +21457,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/in_by_where_runs", test_eval_in_by_where_runs, lang_setup, lang_teardown },
     { "lang/eval/if_twin_probes", test_eval_if_twin_probes, lang_setup, lang_teardown },
     { "lang/eval/range_tests_reduced_once", test_eval_range_tests_reduced_once, lang_setup, lang_teardown },
+    { "lang/eval/range_shared_once", test_eval_range_shared_once, lang_setup, lang_teardown },
     { "lang/eval/refold_deferred_cancel", test_eval_refold_deferred_cancel, lang_setup, lang_teardown },
     { "lang/eval/empty_count_delete_builtin_sweep", test_eval_empty_count_delete_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },

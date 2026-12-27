@@ -102,6 +102,9 @@ extern _Thread_local int64_t ray_if_twin_probes_for_test;
  * then reduced again. */
 extern _Thread_local int64_t ray_range_tests_bound_for_test;
 extern _Thread_local int64_t ray_range_tests_put_back_for_test;
+/* Test seam (collection.c): the ranges til made, of any length, on any
+ * route a select takes, its probes included (#3161). */
+extern _Thread_local int64_t ray_til_made_for_test;
 /* The calls written in the operands an update by: tried ahead of its `do`s
  * (hoist_ahead_run, #3041). */
 extern _Thread_local int64_t ray_update_ahead_calls_for_test;

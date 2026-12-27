@@ -239,6 +239,76 @@ r -- [17.0 17.0 6.0 8.0]
 (select {r: (if (> (max x) 3) x (sum (til A))) s: (sum (til A)) from: t where: (> x 2)}) -- (table [r s] (list [3 4] [120 120]))
 (at (select {r: (if (> (sum (til A)) 300) x (sum (til A))) from: t}) 'r) -- [120 120 120 120]
 (at (select {r: (if (> (sum (til A)) 3) x (sum (til A))) from: t}) 'r) -- [1 2 3 4]
+;; reached, the arm reads the value of the test's own range: made and
+;; reduced once, as one range read by an output alone grows
+(set KS A)
+(set _c (bytes (.mem.ts (select {r: (+ x (sum (til KS))) from: t}))))
+(set _a (bytes (.mem.ts (select {r: (if (< (sum (til KS)) 0) x (sum (til KS))) from: t}))))
+(set _w (bytes (.mem.ts (select {r: (if (< (sum (til KS)) 0) x (sum (til KS))) from: t where: (> x 2)}))))
+(set KS B)
+(set _c (- (bytes (.mem.ts (select {r: (+ x (sum (til KS))) from: t}))) _c))
+(> _c 0) -- true
+(- (bytes (.mem.ts (select {r: (if (< (sum (til KS)) 0) x (sum (til KS))) from: t}))) _a) -- _c
+(- (bytes (.mem.ts (select {r: (if (< (sum (til KS)) 0) x (sum (til KS))) from: t where: (> x 2)}))) _w) -- _c
+(at (select {r: (if (< (sum (til KS)) 0) x (sum (til KS))) from: t where: (> x 2)}) 'r) -- [4999950000 4999950000]
+(set KS 16)
+(at (select {r: (if (> (sum (til KS)) 120) x (sum (til KS))) from: t where: (> x 2)}) 'r) -- [120 120]
+(at (select {r: (if (> (sum (til KS)) 119) x (sum (til KS))) from: t where: (> x 2)}) 'r) -- [3 4]
+(at (select {r: (if (> (sum (til KS)) 120) x (avg (til KS))) from: t}) 'r) -- [7.5 7.5 7.5 7.5]
+;; a helper's if reached: its range made once too, not once more when the
+;; select asks whether that arm is fit to write in
+(set hr (fn [x] (if (> (max x) 9) 7 (sum (til KS)))))
+(set hv (fn [x] (if (> (max x) 9) x (sum (til KS)))))
+(set _a (bytes (.mem.ts (select {r: (hr x) from: t where: (> x 2)}))))
+(set _v (bytes (.mem.ts (select {r: (hv x) from: t}))))
+(set KS B)
+(- (bytes (.mem.ts (select {r: (hr x) from: t where: (> x 2)}))) _a) -- _c
+(- (bytes (.mem.ts (select {r: (hv x) from: t}))) _v) -- _c
+(at (select {r: (hr x) from: t where: (> x 2)}) 'r) -- [4999950000]
+(at (select {r: (hv x) from: t}) 'r) -- [4999950000 4999950000 4999950000 4999950000]
+(set KS 16)
+;; a helper whose test reduces the range its arm reads: made once, as inline
+(set hp (fn [x] (if (< (sum (til KS)) 0) x (sum (til KS)))))
+(set _p (bytes (.mem.ts (select {r: (hp x) from: t where: (> x 2)}))))
+(set KS B)
+(- (bytes (.mem.ts (select {r: (hp x) from: t where: (> x 2)}))) _p) -- _c
+(at (select {r: (hp x) from: t where: (> x 2)}) 'r) -- [4999950000 4999950000]
+(set KS 16)
+;; a helper written as its if only where the select's bind decides its
+;; test: an output named as the column the test reads, a count of symbols
+;; and a where: that keeps no row leave the range out, as the probe did
+(set ts (table [x s] (list [1 2 3 4] ['a 'b 'c 'd])))
+(set hc (fn [x s] (if (> (count s) 1) x (sum (til KS)))))
+(set he (fn [x] (if (== (count x) 0) x (sum (til KS)))))
+(set hn (fn [x] (if (> (count x) 0) x (sum (til KS)))))
+(set hw (fn [x] (if (> (max x) 3) x (sum (til KS)))))
+(set _x (bytes (.mem.ts (select {x: (hw x) from: t}))))
+(set _s (bytes (.mem.ts (select {r: (hc x s) from: ts}))))
+(set _e (bytes (.mem.ts (select {r: (he x) from: t where: (> x 9)}))))
+(set _m (bytes (.mem.ts (select {r: (hw x) from: t where: (> x 9)}))))
+(set KS B)
+(- (bytes (.mem.ts (select {x: (hw x) from: t}))) _x) -- 0
+(- (bytes (.mem.ts (select {r: (hc x s) from: ts}))) _s) -- 0
+(- (bytes (.mem.ts (select {r: (he x) from: t where: (> x 9)}))) _e) -- 0
+;; nor one whose test is of a null, (max x) over no row
+(- (bytes (.mem.ts (select {r: (hw x) from: t where: (> x 9)}))) _m) -- 0
+(at (select {r: (hw x) from: t where: (> x 9)}) 'r) -- (take [1] 0)
+(at (select {x: (hw x) from: t}) 'x) -- [1 2 3 4]
+(at (select {r: (hc x s) from: ts}) 'r) -- [1 2 3 4]
+(at (select {r: (he x) from: t where: (> x 9)}) 'r) -- (take [1] 0)
+;; reversed, and over a table of no row, as before
+(at (select {r: (hn x) from: t where: (> x 9)}) 'r) -- (take [1] 0)
+(at (select {r: (hn x) from: t0}) 'r) -- [4999950000]
+(at (select {r: (he x) from: t0}) 'r) -- (take [1] 0)
+(set KS 16)
+;; a literal vector taken beside an avg keeps its i64, exactly
+(set h1 (fn [x] (if (> (max x) 3) [7] (avg (til B)))))
+(set hb (fn [x] (if (> (max x) 3) [9007199254740993] (avg (til B)))))
+(at (select {r: (h1 x) from: t}) 'r) -- [7]
+(at (select {r: (h1 x) from: t where: (> x 2)}) 'r) -- [7]
+(at (select {r: (hb x) from: t}) 'r) -- [9007199254740993]
+(set h7 (fn [x] (if (> (max x) 3) 7 (avg (til B)))))
+(at (select {r: (h7 x) from: t}) 'r) -- [7.0]
 ;; a one-value output with an if beside it keeps its type: 7.0
 (select {r: (if (> (max x) 3) x (sum (til A))) s: (if (> (max x) 3) 7 (avg (til A))) from: t}) -- (table [r s] (list [1 2 3 4] [7.0 7.0 7.0 7.0]))
 ;; an effect in the test runs once
