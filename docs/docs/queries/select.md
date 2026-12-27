@@ -3686,20 +3686,31 @@ argument, `(count (resolve 'D))`, whatever `D` holds and however many
 entries it has, since the aggregate takes its value as data. Anywhere else
 `(resolve 'D)` is judged as the bare name `D` is (a name holding a function
 or a list binds every column). `eval`
-of a `parse` of a literal string, `(eval (parse "c1"))` or `(sum (eval
-(parse "(take c1 2)")))`, runs code the query's text fixes: it binds the
-columns that code may read, as the read ahead of the code finds them (a
-helper it calls included), so over a compressed table it decodes only
-those, as the direct `(sum (take c1 2))` does, alone and beside `n: 7`; a
-lambda parameter of a column's name still wins over the column. Code the
-text does not fix may read any column, so every column is bound for such an
-argument, alone too: text made at run time, `(eval (parse (concat "(take
-c" "1 2)")))`, code a name holds, `(eval P)` with `P` a global, and parsed
-code that itself calls `eval` or `resolve`. The first such query over a
-compressed table decodes the whole table, and the time to bind grows with
-the number of columns. Over a wide table, evaluate the value before the
-query. Until 2026-12 a parse of a literal string bound every column too
-([#3281](https://github.com/RayforceDB/rayforce/issues/3281)). Alone, an argument that reads only the columns it names binds only
+of code the query's text fixes, a `parse` of a literal string, a `quote`
+or a `list` of literals (quoted symbols, `(quote x)`, other atoms),
+`(eval (parse "c1"))`, `(sum (eval (parse "(take c1 2)")))`, `(sum (eval
+(quote (sum c1))))` or `(sum (eval (quote (eval (list (quote sum) (quote
+c1))))))`, binds the columns that code may read, as the read ahead of the
+code finds them (a helper it calls and an `eval` of such fixed code in it
+included), so over a compressed table it decodes only those, as the direct
+`(sum (take c1 2))` does, alone, beside `n: 7` and under `(+ 0 ...)`; a
+lambda parameter of a column's name, or of `quote`, `list` or `parse`,
+still wins. Code the text does not fix may read any column, so every
+column is bound for such an argument, alone too: text made at run time,
+`(eval (parse (concat "(take c" "1 2)")))`, a list holding a name chosen
+at run time, `(eval (list 'sum (pick)))`, code a name holds, `(eval P)`
+with `P` a global, and code that itself evals such code, calls `resolve`
+or calls a function named by a symbol it computes, `((quote eval) C)`.
+The evals of an output are judged together, so a `set` one of them runs
+(itself or in a helper) is seen by the code another reads: in `(+ (sum
+(eval (quote (do (set Q H) 0)))) (sum (eval (Q "(sum c1)"))))` the second
+may run `H`, and every column is bound. The first such query over a compressed table decodes the whole
+table, and the time to bind grows with the number of columns. Over a wide
+table, evaluate the value before the query. Until 2026-12 a parse of a
+literal string bound every column too
+([#3281](https://github.com/RayforceDB/rayforce/issues/3281)), and so did
+a quote or a list of literals beside another output or under `(+ 0 ...)`
+([#3315](https://github.com/RayforceDB/rayforce/issues/3315)). Alone, an argument that reads only the columns it names binds only
 those, plain or compressed: `(count (eval 'b))` binds none, however wide
 the table. A vector keeps the rule for vectors below, and a quoted symbol, however
 written (`(count 'x)`,

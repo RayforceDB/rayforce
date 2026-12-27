@@ -4,7 +4,8 @@
 ;; the columns that code reads, as the direct (sum (take c1 2)) does: it
 ;; decoded every column, 10x the bytes at width 10 and 100x at width 100.
 ;; Code the text does not fix (a string made at run time, a global holding
-;; code, an eval or resolve inside the parsed code) still binds every column.
+;; code, an eval of such code or a resolve inside the parsed code) still
+;; binds every column; an eval of a literal parse inside it is fixed (#3315).
 ;; Fixtures use the rf_test_parsed3281_ prefix.
 (.sys.exec "rm -rf rf_test_parsed3281_t rf_test_parsed3281_sym") -- 0
 (set n 65536)
@@ -22,6 +23,7 @@
 (set P (parse "(take c1 2)"))
 (set global (fn [T] (select {r: (sum (eval P)) from: T})))
 (set nested (fn [T] (select {r: (sum (eval (parse "(eval (parse \"(take c1 2)\"))"))) from: T})))
+(set nestedg (fn [T] (select {r: (sum (eval (parse "(eval P)"))) from: T})))
 (set resolved (fn [T] (select {r: (sum (eval (parse "(take (resolve 'c1) 2)"))) from: T})))
 
 ;; width 10
@@ -45,10 +47,12 @@
 (parsed T)
 (at (.idx.info T 'c0) 'materialized) -- false
 (at (.idx.info T 'c1) 'materialized) -- true
+;; parsed code that evals a literal parse again the same (#3315)
+(dec nested) -- d
 ;; code the text does not fix binds every column
 (at (dec built) 2) -- 10
 (at (dec global) 2) -- 10
-(at (dec nested) 2) -- 10
+(at (dec nestedg) 2) -- 10
 (at (dec resolved) 2) -- 10
 
 ;; width 100: the same bytes as at width 10
@@ -75,6 +79,7 @@
 (identical (built T) (direct X)) -- true
 (identical (global T) (direct X)) -- true
 (identical (nested T) (direct X)) -- true
+(identical (nestedg T) (direct X)) -- true
 (identical (resolved T) (direct X)) -- true
 (at (select {r: (avg (eval (parse "(take c1 2)"))) from: T}) 'r) -- [100.5]
 (at (select {r: (sum (eval (parse "(+ (take c1 2) (take c9 2))"))) from: T}) 'r) -- [2002]
