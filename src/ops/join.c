@@ -2037,7 +2037,7 @@ static void join_lookup_fn(void* raw, uint32_t wid, int64_t task_start, int64_t 
     uint64_t base64 = single64 ? (uint64_t)pf[0].base : 0;
     uint64_t span64 = single64 ? pf[0].span : 0;
     uint32_t ht_mask = p->ht_cap - 1;
-    int32_t ri[JOIN_MORSEL];
+    uint32_t ri[JOIN_MORSEL];
     for (int64_t t = task_start; t < task_end; t++) {
         if (atomic_load_explicit(&c->dup, memory_order_relaxed)) return;
         int64_t row_start = t * JOIN_MORSEL;
@@ -2062,7 +2062,7 @@ static void join_lookup_fn(void* raw, uint32_t wid, int64_t task_start, int64_t 
                 }
             }
             missed |= found == c->miss;
-            ri[i] = (int32_t)found;
+            ri[i] = (uint32_t)found;
         }
         if (skipped)
             atomic_fetch_add_explicit(&ray_join_prefilter_skips, (uint64_t)skipped,
@@ -2106,7 +2106,8 @@ static bool join_is_left_key(ray_graph_t* g, ray_op_ext_t* ext, int64_t name) {
 /* The lookup's left join: an owned result, an error, or NULL when it does
  * not apply (a left column that is a slice, which the pair path copies; a
  * right LIST column; a left row that met two right rows, should the
- * equality not be transitive) and the pair path runs instead.  `p` is the
+ * equality not be transitive; scratch it could not allocate, which the
+ * pair path may still find) and the pair path runs instead.  `p` is the
  * built probe; the right key columns (ext's scans) are left out of the
  * result, as the pair path leaves them. */
 static ray_t* join_left_lookup(ray_graph_t* g, ray_op_ext_t* ext,
@@ -2128,7 +2129,7 @@ static ray_t* join_left_lookup(ray_graph_t* g, ray_op_ext_t* ext,
     size_t nr = (size_t)(rnc ? rnc : 1);
     char* mem = (char*)scratch_calloc(&mem_hdr, nr * (sizeof(join_lookup_col_t) +
                                       3 * sizeof(ray_t*) + sizeof(int64_t)));
-    if (!mem) return ray_error("oom", NULL);
+    if (!mem) return NULL;
     join_lookup_col_t* cols = (join_lookup_col_t*)(void*)mem;
     ray_t** srcs  = (ray_t**)(void*)(cols + nr);
     ray_t** outs  = srcs + nr;
@@ -2136,7 +2137,8 @@ static ray_t* join_left_lookup(ray_graph_t* g, ray_op_ext_t* ext,
     int64_t* names = (int64_t*)(void*)(cells + nr);
     int64_t n_cols = 0;
     ray_t* err = NULL;
-    for (int64_t c = 0; c < rnc && !err; c++) {
+    bool short_mem = false;   /* an allocation failed: NULL, the pairs */
+    for (int64_t c = 0; c < rnc && !err && !short_mem; c++) {
         int64_t name = ray_table_col_name(right_table, c);
         bool key = false;
         for (uint32_t k = 0; k < p->n_keys && !key; k++) {
@@ -2152,7 +2154,11 @@ static ray_t* join_left_lookup(ray_graph_t* g, ray_op_ext_t* ext,
         /* the miss cell: what the pair path's gather (zeros) and null mark
          * (ray_vec_set_null, which BOOL and U8 refuse) leave */
         ray_t* one = col_vec_new(src, 1);
-        if (!one || RAY_IS_ERR(one)) { err = one ? one : ray_error("oom", NULL); break; }
+        if (!one || RAY_IS_ERR(one)) {
+            if (one) ray_error_free(one);
+            short_mem = true;
+            break;
+        }
         one->len = 1;
         memset(ray_data(one), 0, esz);
         col->miss_null = ray_vec_set_null_checked(one, 0, true) == RAY_OK;
@@ -2162,8 +2168,9 @@ static ray_t* join_left_lookup(ray_graph_t* g, ray_op_ext_t* ext,
         if (!out || RAY_IS_ERR(out) || !vals) {
             ray_release(one);
             if (blk) scratch_free(blk);
-            if (out && !RAY_IS_ERR(out)) ray_release(out);
-            err = out && RAY_IS_ERR(out) ? out : ray_error("oom", NULL);
+            if (out && RAY_IS_ERR(out)) ray_error_free(out);
+            else if (out) ray_release(out);
+            short_mem = true;
             break;
         }
         out->len = left_rows;
@@ -2196,7 +2203,7 @@ static ray_t* join_left_lookup(ray_graph_t* g, ray_op_ext_t* ext,
     }
 
     ray_t* result = err;
-    if (!err) {
+    if (!err && !short_mem) {
         join_lookup_ctx_t lc = { .p = p, .cols = cols, .n_cols = n_cols, .miss = right_rows,
                                  .single64 = join_pf_single64(p->pf, p->n_pf) };
         atomic_store_explicit(&lc.dup, 0, memory_order_relaxed);
@@ -2832,8 +2839,12 @@ chained_ht_fallback:;
     }
 
     /* A left join over distinct right keys: the lookup, with no count pass
-     * and no pair arrays (join_left_lookup); NULL from it runs the pairs. */
-    if (join_type == 1 && n_cand < 0) {
+     * and no pair arrays (join_left_lookup); NULL from it runs the pairs.
+     * Its per-column cell tables copy every right row once, serially, so it
+     * runs when the left rows it fills are at least as many: then the
+     * tables cost no more than the fill, and the pairs' count pass and
+     * gather they replace cost more. */
+    if (join_type == 1 && n_cand < 0 && left_rows >= right_rows) {
         bool vecs = true;
         for (uint32_t k = 0; k < n_keys && vecs; k++)
             vecs = l_key_vecs[k] && r_key_vecs[k] &&
