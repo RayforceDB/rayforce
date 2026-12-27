@@ -1,0 +1,48 @@
+;; @requires: posix
+;; A where: keeping none of a parted table's rows is not an empty source.
+(.sys.exec "rm -rf rfl_if_parted_3297")
+(set t (table [x] (list [1 2 3 4])))
+(.db.splayed.set "rfl_if_parted_3297/2024.01.01/t/" (select {from: t where: (< x 3)}))
+(.db.splayed.set "rfl_if_parted_3297/2024.01.02/t/" (select {from: t where: (> x 2)}))
+(set P (.db.parted.get "rfl_if_parted_3297/" 't))
+(set A 16)
+(set m (select {r: (if (> (max x) 3) x (sum (til A))) from: t where: (> x 9)}))
+(count m) -- 0
+(select {r: (if (> (max x) 3) x (sum (til A))) from: P where: (> x 9)}) -- m
+(set r (select {r: (if (> (max x) 3) x (avg (til A))) s: (sum x) from: P where: (> x 9)}))
+(count r) -- 0
+(type (at r 'r)) -- 'F64
+(type (at r 's)) -- 'I64
+;; Neither the predicate nor the taken arm should run twice.
+(set n 0)
+(select {r: (if (> (max x) 3) x (sum (til A))) from: P where: (do (set n (+ n 1)) (> x 9))}) -- m
+n -- 1
+(set hits 0)
+(set skipped 0)
+(set e (select {r: (if (> (max x) 3) (do (set skipped (+ skipped 1)) x) (do (set hits (+ hits 1)) (sum (til A)))) from: t where: (> x 9)}))
+(count e) -- 0
+hits -- 1
+skipped -- 0
+(set hits 0)
+(select {r: (if (> (max x) 3) (do (set skipped (+ skipped 1)) x) (do (set hits (+ hits 1)) (sum (til A)))) from: P where: (> x 9)}) -- e
+hits -- 1
+skipped -- 0
+;; Nonempty results and one-value reductions retain their shape.
+(value (select {r: (if (> (max x) 3) x (sum (til A))) from: P where: (> x 2)})) -- (list [3 4])
+(value (select {r: (if (> (max x) 3) x (sum (til A))) from: P where: (< x 3)})) -- (list [120 120])
+(value (select {r: (if (> (max x) 3) 7 (sum (til A))) from: P where: (> x 9)})) -- (list [120])
+;; A physically empty source still returns the taken value.
+(set z (select {from: t where: (> x 9)}))
+(value (select {r: (if (> (max x) 3) x (sum (til A))) from: z where: (> x 9)})) -- (list [120])
+(.db.splayed.set "rfl_if_parted_3297/2024.01.01/z/" z)
+(.db.splayed.set "rfl_if_parted_3297/2024.01.02/z/" z)
+(set Z (.db.parted.get "rfl_if_parted_3297/" 'z))
+(value (select {r: (if (> (max x) 3) x (sum (til A))) from: Z where: (> x 9)})) -- (list [120])
+;; An inlined helper over no kept rows needs only the range reduction's type.
+(set bytes (fn [m] (at m 'allocated-bytes)))
+(set hw (fn [x] (if (> (max x) 3) x (sum (til B)))))
+(set B A)
+(set b (bytes (.mem.ts (select {r: (hw x) from: P where: (> x 9)}))))
+(set B 100000)
+(- (bytes (.mem.ts (select {r: (hw x) from: P where: (> x 9)}))) b) -- 0
+(.sys.exec "rm -rf rfl_if_parted_3297")

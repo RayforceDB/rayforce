@@ -995,6 +995,7 @@ typedef struct ray_graph {
      * key, a join, a count of a select, a delete, the window form) leaves
      * such an `if` to the evaluator from ray_if. */
     bool            if_cell_catch;
+    bool            if_filtered_empty; /* a select over already filtered rows, none kept (#3297) */
     /* The note of the taken-arm walk (if_arm_per_row, pivot.c): per node,
      * its answer and the levels below it, kept for the whole plan so the
      * walks of nested ifs that share an argument visit it once in all

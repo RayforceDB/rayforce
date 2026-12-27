@@ -37732,6 +37732,7 @@ enum {
     SELECT_IF_CONDS_WRITTEN    = 131072, /* helpers in the conditions of ifs with an effect written in place (#3166) */
     SELECT_IF_KEPT_ROWS        = 524288, /* an if whose arms read no row runs over the kept rows (#3154) */
     SELECT_AGG_LOCALS          = 262144, /* aggregates of no column bound beside an output a local hides (#3153) */
+    SELECT_FILTERED_EMPTY      = 1048576, /* a parted where: removed every row before binding (#3297) */
 };
 /* Each flag is one bit of its own: as many disjoint flags as low bits they
  * fill.  A new flag is added to both sums. */
@@ -37740,13 +37741,15 @@ _Static_assert((SELECT_ALIASES_RESOLVED + SELECT_COLUMN_FREE_PLANNED + SELECT_RU
                 + SELECT_CAST_BOUNDS_FOLDED + SELECT_SCALAR_AGGS_SPLIT + SELECT_COUNT_ATOMS
                 + SELECT_IN_ATOMS + SELECT_AGG_ATOMS_FOLDED + SELECT_IN_BY + SELECT_IF_TWINS
                 + SELECT_NO_USER_FN + SELECT_ROW_VECS_COLS + SELECT_PROJ_VECS_FOLDED
-                + SELECT_MEMBERS_ALIGNED + SELECT_IF_CONDS_WRITTEN + SELECT_AGG_LOCALS + SELECT_IF_KEPT_ROWS) == (1 << 20) - 1 &&
+                + SELECT_MEMBERS_ALIGNED + SELECT_IF_CONDS_WRITTEN + SELECT_AGG_LOCALS + SELECT_IF_KEPT_ROWS
+                + SELECT_FILTERED_EMPTY) == (1 << 21) - 1 &&
                (SELECT_ALIASES_RESOLVED | SELECT_COLUMN_FREE_PLANNED | SELECT_RUNNING_PLANNED
                 | SELECT_FREE_VECS_PLANNED | SELECT_NO_PRUNE | SELECT_HEADS_NAMED
                 | SELECT_CAST_BOUNDS_FOLDED | SELECT_SCALAR_AGGS_SPLIT | SELECT_COUNT_ATOMS
                 | SELECT_IN_ATOMS | SELECT_AGG_ATOMS_FOLDED | SELECT_IN_BY | SELECT_IF_TWINS
                 | SELECT_NO_USER_FN | SELECT_ROW_VECS_COLS | SELECT_PROJ_VECS_FOLDED
-                | SELECT_MEMBERS_ALIGNED | SELECT_IF_CONDS_WRITTEN | SELECT_AGG_LOCALS | SELECT_IF_KEPT_ROWS) == (1 << 20) - 1,
+                | SELECT_MEMBERS_ALIGNED | SELECT_IF_CONDS_WRITTEN | SELECT_AGG_LOCALS | SELECT_IF_KEPT_ROWS
+                | SELECT_FILTERED_EMPTY) == (1 << 21) - 1,
                "select: two plan flags share a bit, or one is not a single bit");
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan);
 ray_t* ray_update(ray_t** args, int64_t n);
@@ -64078,6 +64081,7 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
     ray_t* torig = NULL;  /* the outputs before their tests were bound */
     int n_rstub = 0;
     int n_pre = b->n;     /* the slots before the tests' aggregates */
+    bool filtered_empty = drop_where && !ray_table_nrows(src) && ray_table_nrows(tbl) > 0;
     bool bind_none = false;   /* the where: keeps no row of the table's */
     for (int h = 0; h < b->n && !n_rstub; h++)
         n_rstub = (!rv || !rv[h]) && range_slot_agg(b->hx[h], tbl);
@@ -64105,13 +64109,13 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
          * output holding one gives a row of it).  A where: that keeps no
          * row of them gives no row either way: its tests are decided too,
          * over no row, and an arm they leave out is not made (#3161) */
-        bool bind_tests = !fail && n_rstub && !ksrc && ray_table_nrows(src) > 0;
+        bool bind_tests = !fail && n_rstub && !ksrc && (filtered_empty || ray_table_nrows(src) > 0);
         ray_t** ons = (ray_t**)ray_data(nv);
         bool reads = false;
         for (int64_t i = 0; bind_tests && i < nd && !reads; i++)
             reads = !select_clause_key(rid, sym_cell_runtime_id(keys, i)) &&
                     expr_reads_rows_outside_aggs(ons[i], tbl, 0);
-        bind_none = bind_tests && reads && where && range_select_keeps_none(src, wsym);
+        bind_none = bind_tests && reads && (filtered_empty || (where && range_select_keeps_none(src, wsym)));
         ray_t* nouts = NULL;
         if (bind_tests && reads) {
             tkeep = ray_list_new(4);
@@ -64485,6 +64489,7 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
         const int64_t* pb = g_bound_aggs;
         ray_t* const* pc = g_bound_agg_calls;
         int pn = g_n_bound_aggs;
+        if (filtered_empty) plan |= SELECT_FILTERED_EMPTY;
         g_bound_aggs = b->hn;
         g_bound_agg_calls = b->hx;
         g_n_bound_aggs = bound ? b->n : 0;
@@ -79809,6 +79814,7 @@ by_dict_done:
         ray_release(tbl); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
     }
 
+    g->if_filtered_empty = (plan & SELECT_FILTERED_EMPTY) != 0;
     ray_op_t* root = ray_const_table(g, tbl);
     uint32_t cell_in_id = RAY_OP_NONE;   /* the rows the outputs read, under an if of a cell (#2264) */
     if (!root) {   /* its node failed to allocate */
