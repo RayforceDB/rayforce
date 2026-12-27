@@ -3532,15 +3532,17 @@ void ray_heap_init_env(const ray_heap_env_t* env, ray_heap_t* taken) {
     }
     h->id = (uint16_t)id;
 
-    /* Register in global heap registry (lock: serialize the slot write
-     * against a concurrent register / unregister). */
-    ray_registry_lock();
-    ray_heap_registry[h->id % RAY_HEAP_REGISTRY_SIZE] = h;
-    ray_registry_unlock();
-
     /* Initialize circular sentinel freelists */
     for (int i = 0; i < RAY_HEAP_FL_SIZE; i++)
         fl_init(&h->freelist[i]);
+
+    /* Register in global heap registry once the freelists are set up (lock:
+     * serialize the slot write against a concurrent register / unregister;
+     * its release makes the initialised heap what a reader that takes it
+     * sees). */
+    ray_registry_lock();
+    ray_heap_registry[h->id % RAY_HEAP_REGISTRY_SIZE] = h;
+    ray_registry_unlock();
 
     /* Per-order slab push caps from the byte budget (env-overridable).
      * cap[o] = clamp(budget / 2^o, 1, RAY_SLAB_CACHE_SIZE): large orders
@@ -3707,8 +3709,7 @@ void ray_heap_destroy(void) {
  * entry on the heaps the collection works on (heap_each_owned), so
  * corruption is caught at the same point the release build crashes (issue
  * #240), but deterministically.  Not on every registered heap: another
- * may be its owner's to allocate from right now, or a starting worker's
- * not yet initialised (registered before its freelists are set up). */
+ * may be its owner's to allocate from right now. */
 static void dfd_validate_freelists(ray_heap_t* gh, void* ctx) {
     (void)ctx;
     for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {

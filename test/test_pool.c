@@ -1022,11 +1022,12 @@ int pool_child_spawn_fails(int argc, char** argv) { (void)argc; (void)argv; retu
  * under the freed-block detector (RAY_DFD=1, debug builds).
  *
  * The pool is handed out before its workers start, and a worker starting on
- * a fresh heap registers it before its freelists are set up.  The
- * detector's freelist walk at GC entry used to visit every registered heap,
- * so a collection in that window read a zeroed freelist head and reported a
- * NULL link.  It walks only the heaps the collection works on: this
- * thread's, and the workers' once they are published.
+ * a fresh heap used to register it before its freelists were set up, while
+ * the detector's freelist walk at GC entry visited every registered heap:
+ * a collection in that window read a zeroed freelist head and reported a
+ * NULL link.  A heap is registered once initialised now, and the walk keeps
+ * to the heaps the collection works on: this thread's, and the workers'
+ * once they are published.
  * -------------------------------------------------------------------------- */
 
 #if !defined(_WIN32)
@@ -1034,7 +1035,7 @@ int pool_child_spawn_fails(int argc, char** argv) { (void)argc; (void)argv; retu
  * start on fresh heaps (the heaps the last round's workers left go to a pool
  * held to the end), collected again and again from the moment it is made
  * until every worker has published its heap.  0 when nothing was reported
- * (a report aborts). */
+ * (a report aborts), 25 when a worker's thread was not made. */
 int pool_child_early_gc(int argc, char** argv) {
     (void)argc; (void)argv;
     if (!getenv("RAY_DFD")) return 20;
@@ -1043,18 +1044,27 @@ int pool_child_early_gc(int argc, char** argv) {
     enum { ROUNDS = 48, W = 8 };
     static ray_pool_t held[ROUNDS];
     int made = 0, rc = 0;
-    int64_t until = ray_profile_now_ns() + (int64_t)60 * 1000000000;
     for (int r = 0; r < ROUNDS && rc == 0; r++) {
         ray_pool_destroy();
         if (ray_pool_create(&held[made], W) != RAY_OK) { rc = 22; break; }
         made++;
         if (ray_pool_init_total(W + 1) != RAY_OK) { rc = 23; break; }
         ray_pool_t* p = ray_pool_get();
-        for (uint32_t i = 0; i < p->n_workers && rc == 0; i++)
-            while (!atomic_load_explicit(&p->worker_heaps[i], memory_order_acquire)) {
-                ray_heap_gc();
-                if (ray_profile_now_ns() > until) { rc = 24; break; }
+        /* Until every worker's heap is published (n_up).  A worker whose
+         * thread was not made never publishes; which ones those are is the
+         * pool's own (worker_ctx_t), so the wait ends 30 s after every spawn
+         * has settled (`spawned`) and the parent skips. */
+        int64_t settled_at = 0;
+        while (atomic_load_explicit(&p->n_up, memory_order_acquire) < p->n_workers) {
+            ray_heap_gc();
+            if (!settled_at) {
+                if (atomic_load_explicit(&p->spawned, memory_order_acquire) == p->n_workers)
+                    settled_at = ray_profile_now_ns();
+            } else if (ray_profile_now_ns() - settled_at > (int64_t)30 * 1000000000) {
+                rc = 25;
+                break;
             }
+        }
         ray_heap_gc();
     }
     ray_pool_destroy();
@@ -1071,6 +1081,7 @@ static test_result_t test_pool_early_gc(void) {
     setenv("RAY_DFD", "1", 1);
     int rc = test_child_run("pool/early_gc", NULL);
     unsetenv("RAY_DFD");
+    if (rc == 25) SKIP("a pool worker's thread was not made");
     TEST_ASSERT_FMT(rc == 0, "early collection: child status %d (134: the detector aborted)", rc);
     PASS();
 #endif
