@@ -37930,6 +37930,129 @@ static ray_t* select_helper_reduced(ray_t* e, ray_t* tbl, ray_t* written, int64_
     return x;
 }
 
+static ray_t* select_dict_with_from(ray_t* dict, ray_t* tbl);
+static ray_t* query_dict_upsert_key(ray_t* d, ray_t* k, ray_t* v);
+
+/* Is `x` a number written out: an atom that is no text, symbol or generic
+ * null, or an atomic builtin's call of such numbers, whose value is so
+ * one such atom?  Text and symbols keep their route (#3321). */
+static bool keyless_const_number(ray_t* x, ray_t* tbl, int depth) {
+    if (!x || depth > 32 || RAY_IS_NULL(x) || (x->attrs & ATTR_QUOTED)) return false;
+    if (x->type < 0) return x->type != -RAY_STR && x->type != -RAY_SYM;
+    if (x->type != RAY_LIST || x->len < 2) return false;
+    ray_t** xs = (ray_t**)ray_data(x);
+    ray_t* h = xs[0];
+    if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
+        ray_env_has_lexical_local(h->i64) || query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || RAY_IS_ERR(fn) || (fn->type != RAY_UNARY && fn->type != RAY_BINARY) ||
+        !(fn->attrs & RAY_FN_ATOMIC) || (fn->attrs & RAY_FN_SPECIAL_FORM)) return false;
+    for (int64_t i = 1; i < x->len; i++)
+        if (!keyless_const_number(xs[i], tbl, depth + 1)) return false;
+    return true;
+}
+
+/* A keyless output with each aggregate of a helper call whose expansion
+ * is a number written out (keyless_const_number), pure, reading no column
+ * and calling no aggregate, written as the aggregate of that expansion:
+ * (sum (H)) with H (fn [] 5) is (sum 5), one value standing for each
+ * kept row, alone as beside k: 7 or under arithmetic (#3321).  A count
+ * of it keeps counting the kept rows (QUERY_COUNT_ROWS), as (count (H))
+ * does alone, unlike (count 5).  Only
+ * builtin calls that are no special form are walked into; an aggregate's
+ * own argument otherwise keeps its route.  `e` itself, retained, when
+ * nothing is written; *n counts the aggregates written. */
+static ray_t* keyless_const_helper_agg_walk(ray_t* e, ray_t* tbl, int depth, int* n) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
+        ray_env_has_lexical_local(h->i64) || query_head_col_hides(tbl, h->i64)) {
+        ray_retain(e);
+        return e;
+    }
+    if (is_agg_expr(e)) {
+        ray_t* fn = agg_head_fn(h->i64);
+        ray_t* a = es[1];
+        if (e->len != 2 || !fn || fn->type != RAY_UNARY || !agg_kernel_of_fn(fn) ||
+            !a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || !query_expr_has_helper(a)) {
+            ray_retain(e);
+            return e;
+        }
+        ray_t* x = query_inline_helpers(a, tbl);
+        if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+        if (x == a || query_expr_has_helper(x) || !keyless_const_number(x, tbl, 0) ||
+            expr_contains_agg(x) || !expr_reads_no_column(x, tbl) || !query_expr_effect_free(x)) {
+            ray_release(x);
+            ray_retain(e);
+            return e;
+        }
+        ray_t* out = ray_list_new(2);
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, h);
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, x);
+        ray_release(x);
+        if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+        out->attrs = e->attrs;
+        if (resolve_agg_opcode(h->i64) == OP_COUNT) out->attrs |= QUERY_COUNT_ROWS;
+        (*n)++;
+        return out;
+    }
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || RAY_IS_ERR(fn) || (fn->type != RAY_UNARY && fn->type != RAY_BINARY && fn->type != RAY_VARY) ||
+        (fn->attrs & RAY_FN_SPECIAL_FORM)) {
+        ray_retain(e);
+        return e;
+    }
+    ray_t* out = NULL;
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* c = keyless_const_helper_agg_walk(es[i], tbl, depth + 1, n);
+        if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
+        if (!out && c != es[i]) {
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append(out, es[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, c);
+        ray_release(c);
+        if (out && RAY_IS_ERR(out)) return out;
+    }
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* The keyless select `dict` with keyless_const_helper_agg_walk over each
+ * output, its from: the table already made; NULL when nothing is written
+ * (#3321).  Run once per select: SELECT_CONST_HELPERS_WRITTEN. */
+static ray_t* select_const_helper_aggs(ray_t* dict, ray_t* tbl) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    const int64_t* rid = select_clause_ids();
+    int64_t nd = ray_dict_len(dict);
+    ray_t* engine = NULL;
+    for (int64_t i = 0; i < nd; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(rid, kid)) continue;
+        ray_t* v = ((ray_t**)ray_data(vals))[i];
+        if (!query_expr_has_helper(v)) continue;
+        int n = 0;
+        ray_t* w = keyless_const_helper_agg_walk(v, tbl, 0, &n);
+        if (!w || RAY_IS_ERR(w)) { if (engine) ray_release(engine); return w ? w : ray_error("oom", NULL); }
+        if (n == 0) { ray_release(w); continue; }
+        if (!engine) {
+            engine = select_dict_with_from(dict, tbl);
+            if (!engine || RAY_IS_ERR(engine)) { ray_release(w); return engine ? engine : ray_error("oom", NULL); }
+        }
+        engine = query_dict_upsert_key(engine, ray_sym(kid), w);
+        ray_release(w);
+        if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
+    }
+    return engine;
+}
+
 /* Follow only arithmetic from a keyless output to (sum (E)). An if
  * passes its result context to its arms, never its tests. Keep blocked
  * subtrees in the shared-form memo for the ordinary eval scan (#3323). */
@@ -38405,6 +38528,7 @@ enum {
     SELECT_IF_KEPT_ROWS        = 524288, /* an if whose arms read no row runs over the kept rows (#3154) */
     SELECT_AGG_LOCALS          = 262144, /* aggregates of no column bound beside an output a local hides (#3153) */
     SELECT_FILTERED_EMPTY      = 1048576, /* a parted where: removed every row before binding (#3297) */
+    SELECT_CONST_HELPERS_WRITTEN = 2097152, /* keyless aggregates of number helpers written in place (#3321) */
 };
 /* Each flag is one bit of its own: as many disjoint flags as low bits they
  * fill.  A new flag is added to both sums. */
@@ -38414,14 +38538,14 @@ _Static_assert((SELECT_ALIASES_RESOLVED + SELECT_COLUMN_FREE_PLANNED + SELECT_RU
                 + SELECT_IN_ATOMS + SELECT_AGG_ATOMS_FOLDED + SELECT_IN_BY + SELECT_IF_TWINS
                 + SELECT_NO_USER_FN + SELECT_ROW_VECS_COLS + SELECT_PROJ_VECS_FOLDED
                 + SELECT_MEMBERS_ALIGNED + SELECT_IF_CONDS_WRITTEN + SELECT_AGG_LOCALS + SELECT_IF_KEPT_ROWS
-                + SELECT_FILTERED_EMPTY) == (1 << 21) - 1 &&
+                + SELECT_FILTERED_EMPTY + SELECT_CONST_HELPERS_WRITTEN) == (1 << 22) - 1 &&
                (SELECT_ALIASES_RESOLVED | SELECT_COLUMN_FREE_PLANNED | SELECT_RUNNING_PLANNED
                 | SELECT_FREE_VECS_PLANNED | SELECT_NO_PRUNE | SELECT_HEADS_NAMED
                 | SELECT_CAST_BOUNDS_FOLDED | SELECT_SCALAR_AGGS_SPLIT | SELECT_COUNT_ATOMS
                 | SELECT_IN_ATOMS | SELECT_AGG_ATOMS_FOLDED | SELECT_IN_BY | SELECT_IF_TWINS
                 | SELECT_NO_USER_FN | SELECT_ROW_VECS_COLS | SELECT_PROJ_VECS_FOLDED
                 | SELECT_MEMBERS_ALIGNED | SELECT_IF_CONDS_WRITTEN | SELECT_AGG_LOCALS | SELECT_IF_KEPT_ROWS
-                | SELECT_FILTERED_EMPTY) == (1 << 21) - 1,
+                | SELECT_FILTERED_EMPTY | SELECT_CONST_HELPERS_WRITTEN) == (1 << 22) - 1,
                "select: two plan flags share a bit, or one is not a single bit");
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan);
 ray_t* ray_update(ray_t** args, int64_t n);
@@ -79786,6 +79910,21 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
     if (where_expr && !by_expr && !(plan & SELECT_IF_KEPT_ROWS)) {
         ray_t* r = select_if_kept_rows(dict, tbl, where_expr, plan);
         if (r) { ray_release(tbl); return r; }
+    }
+
+    /* An aggregate of a pure helper call reading no column and calling no
+     * aggregate is the aggregate of its expansion, (sum (H)) as (sum 5),
+     * on every keyless route (#3321). */
+    if (!by_expr && !(plan & (SELECT_NO_USER_FN | SELECT_CONST_HELPERS_WRITTEN))) {
+        ray_t* engine = select_const_helper_aggs(dict, tbl);
+        if (engine) {
+            ray_release(tbl);
+            if (RAY_IS_ERR(engine)) return engine;
+            ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_CONST_HELPERS_WRITTEN);
+            ray_release(engine);
+            return r;
+        }
+        plan |= SELECT_CONST_HELPERS_WRITTEN;
     }
 
     /* One walk of the clauses' text says which of the passes below
