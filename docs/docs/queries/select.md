@@ -1211,8 +1211,11 @@ aggregates of number columns and written numbers, such as `(max x)` or
 with the select's other aggregates, once, over the rows its `where:`
 keeps, reading only their columns; the test is decided from their
 values, and the outputs keep the route they had, reading the rows as
-before. A later test of a chain, or a test of an `if` inside an arm, is
-not run ahead: it runs only if the output reaches it, as before. These
+before. An output that is such an aggregate alone, that no such test
+reduces, a sibling `s: (sum x)` or `s: (avg f)` beside
+`(if (> (max x) 3) x (sum (til n)))`, is reduced with them in the same
+pass, once, and the range is not made either. A later test of a chain,
+or a test of an `if` inside an arm, is not run ahead: it runs only if the output reaches it, as before. These
 still make the range:
 
 - a select with no other aggregate, such as `(if (> 1 2) 7 (avg (til n)))`;
@@ -1242,7 +1245,9 @@ still make the range:
   aggregate would. Otherwise it is reduced again, as for
   `9007199254740993` where it rounds to the bound as `F64`, or a null;
 - an output that holds another aggregate of the rows besides the first
-  test's, such as a sibling `s: (max x)`, a later test
+  test's, such as a sibling `s: (max x)` that reduces the test's own
+  aggregate, one that is more than an aggregate, `s: (+ 1 (sum x))`, one
+  of a column that an output names, `x: (sum x)`, a later test
   `(if (> (max x) 3) x (> (sum y) 0) x (avg (til n)))`, or an `if` in an
   arm;
 - a parted table without a `where:`, or whose outputs may run a running
