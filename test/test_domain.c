@@ -5791,6 +5791,101 @@ static test_result_t test_domain_index_root_swap_extend(void) {
     unsetenv("RAY_SYM_INDEX_MIN");
     PASS();
 }
+
+/* A root moved into place while a domain of its old symfile is held, the
+ * new symfile longer: when it holds the old one's records byte for byte it
+ * is their growth (the held domain extends), and when one record in the
+ * middle is another string of the same length it is another file (the held
+ * domain keeps the old strings, the next open reads the new ones).  The
+ * changed record read before the move (warm) or only after it (cold); both
+ * roots indexed or not. */
+static test_result_t test_domain_root_swap_grown(void) {
+    enum { N = 1000, M = 60, X = 500 };
+    static const int64_t rows[] = { 1, X - 1, X, X + 1, N - 1, N, N + M - 1 };
+    swap_paths();
+    char sym[600];
+    snprintf(sym, sizeof sym, "%s/s.sym", g_swap_root);
+    int failed = 0;
+    for (int c = 0; c < 6; c++) {
+        bool same = c >= 4, ix = same ? c == 5 : (c & 2) != 0, warm = !same && (c & 1);
+        setenv("RAY_SYM_INDEX_MIN", ix ? "0" : "1000000000", 1);
+        ix_gen(&ix_va, "se", N + M);
+        ix_vb = ix_va;
+        if (!same) ix_vb.s[X][0] = 'Z';
+        swap_clean_all();
+        TEST_ASSERT(swap_root_make(g_swap_root, &ix_va, N, ix), "old root");
+        TEST_ASSERT(swap_root_make(g_swap_new, &ix_vb, N + M, ix), "new root");
+        ray_sym_domain_t* a = ray_sym_domain_open(sym);
+        TEST_ASSERT_NOT_NULL(a);
+        if (warm) TEST_ASSERT(swap_rows(a, &ix_va, rows + 2, 1), "warm row");
+        TEST_ASSERT(rename(g_swap_root, g_swap_old) == 0 && rename(g_swap_new, g_swap_root) == 0,
+                    "root moved into place");
+        ray_sym_domain_t* b = ray_sym_domain_open(sym);
+        bool ok;
+        if (same) {
+            ok = b == a && ix_check_all(a, &ix_va, N + M);
+        } else {
+            ok = b && b != a && swap_rows(a, &ix_va, rows + 2, 1) && swap_rows(b, &ix_vb, rows, 7) &&
+                 ix_check_all(a, &ix_va, N) && ix_check_all(b, &ix_vb, N + M);
+        }
+        if (b) ray_sym_domain_release(b);
+        ray_sym_domain_release(a);
+        if (!ok) failed |= 1 << c;
+    }
+    swap_clean_all();
+    unsetenv("RAY_SYM_INDEX_MIN");
+    if (failed)
+        FAILF("cases 0x%x (bit c; c < 4: a changed record, warm c & 1, indexed c & 2; "
+              "4, 5: the same records)", failed);
+    PASS();
+}
+
+/* The held symfile grown in place, and a root moved into place between the
+ * open's look at the path and the extend's map of it (the hook, at the
+ * extend's header read): the extend maps another file, one of whose
+ * records differs from the held ones, and the open detaches the held domain
+ * rather than failing. */
+static int g_swap_hdr_armed;
+static void dom_swap_hdr_hook(int ev, const char* path) {
+    (void)path;
+    if (ev != RAY_SYM_DOMAIN_EV_HEADER || !g_swap_hdr_armed) return;
+    g_swap_hdr_armed = 0;
+    if (rename(g_swap_root, g_swap_old) == 0) (void)rename(g_swap_new, g_swap_root);
+}
+static test_result_t test_domain_root_swap_grown_race(void) {
+    setenv("RAY_SYM_INDEX_MIN", "0", 1);
+    enum { N = 1000, M = 60, X = 500 };
+    static const int64_t rows[] = { 1, X - 1, X, X + 1, N - 1, N, N + M - 1 };
+    swap_paths();
+    char sym[600];
+    snprintf(sym, sizeof sym, "%s/s.sym", g_swap_root);
+    ix_gen(&ix_va, "se", N + M);
+    ix_vb = ix_va;
+    ix_vb.s[X][0] = 'Z';
+    swap_clean_all();
+    TEST_ASSERT(swap_root_make(g_swap_root, &ix_va, N, true), "old root");
+    TEST_ASSERT(swap_root_make(g_swap_new, &ix_vb, N + M, true), "new root");
+    ray_sym_domain_t* a = ray_sym_domain_open(sym);
+    TEST_ASSERT_NOT_NULL(a);
+    const char* tail[M];
+    for (int j = 0; j < M; j++) tail[j] = ix_va.s[N + j];
+    TEST_ASSERT(dom_raw_append(sym, tail, M, -1), "growth in place");
+    g_swap_hdr_armed = 1;
+    ray_sym_domain_test_hook(dom_swap_hdr_hook);
+    ray_sym_domain_t* b = ray_sym_domain_open(sym);
+    ray_sym_domain_test_hook(NULL);
+    bool fired = g_swap_hdr_armed == 0;
+    bool ok = b && b != a && swap_rows(a, &ix_va, rows + 2, 1) && swap_rows(b, &ix_vb, rows, 7) &&
+              ix_check_all(a, &ix_va, N) && ix_check_all(b, &ix_vb, N + M);
+    if (b) ray_sym_domain_release(b);
+    ray_sym_domain_release(a);
+    swap_clean_all();
+    unsetenv("RAY_SYM_INDEX_MIN");
+    TEST_ASSERT(fired, "the root moved in at the extend");
+    TEST_ASSERT(b, "the open after the move failed");
+    TEST_ASSERT(ok, "the held domain and the new file");
+    PASS();
+}
 #endif
 
 /* The domain scenarios that reopen, extend, flush and build lookups, run
@@ -5830,6 +5925,8 @@ const test_entry_t domain_entries[] = {
 #if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
     { "domain/index_root_swap",         test_domain_index_root_swap,         domain_setup, domain_teardown },
     { "domain/index_root_swap_extend",  test_domain_index_root_swap_extend,  domain_setup, domain_teardown },
+    { "domain/root_swap_grown",         test_domain_root_swap_grown,         domain_setup, domain_teardown },
+    { "domain/root_swap_grown_race",    test_domain_root_swap_grown_race,    domain_setup, domain_teardown },
 #endif
     { "domain/inplace_rewrite",         test_domain_inplace_rewrite,         domain_setup, domain_teardown },
     { "domain/index_scenarios",         test_domain_index_scenarios,         domain_setup, domain_teardown },

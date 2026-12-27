@@ -1466,13 +1466,19 @@ static ray_t* dom_atom_at_locked(ray_sym_domain_t* d, int64_t pos) {
     return a;
 }
 
+/* Another file at the path: a rename over it, or a removal and a new
+ * write.  The holders still map the old one, so its inode is not reused. */
+static bool dom_file_replaced(const ray_file_id_t* old, const ray_file_id_t* now) {
+    return old->valid && now->valid && old->ino != now->ino;
+}
+
 /* Cache-hit revalidation: the file changed size since this object last
  * touched it.  Append-only external growth (a reader process catching
  * up with a writer) EXTENDS the object in place; anything else —
  * shrunk/rewritten file, or growth while this process holds unflushed
  * appends (a second writer) — fails.  Called under g_dom_lock with the
  * file's current size in st_size. */
-static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
+static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size, bool* other) {
     if (d->z) return false;   /* a compressed file grows only by this process's flushes */
     int64_t count = atomic_load_explicit(&d->count, memory_order_relaxed);
     if (st_size < d->disk_end) return false;        /* shrunk below its records: rewritten */
@@ -1505,8 +1511,9 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
      * the index the writer that grew the file left (when it is that file's,
      * as at open) or from one walk.  The mapped
      * prefix [0, base_count) is compared by its table — the same checkpoints
-     * and the same lengths, so the old image's records are not read —
-     * and by the bytes of its first records and of its last, partial block.
+     * and the same lengths, so the old image's records are not read for the
+     * same file (another file: below) — and by the bytes of its first
+     * records and of its last, partial block.
      * A flush of this process wrote the rest, [base_count, count), from
      * appended atoms (never NULL), compared record by record.  A failure
      * with the index is tried once more with a walk. */
@@ -1519,6 +1526,19 @@ static bool dom_extend_from_file_locked(ray_sym_domain_t* d, size_t st_size) {
     size_t nixs = 0;
     dom_ixh_t nhx;
     memset(&nhx, 0, sizeof(nhx));
+    /* Another file at the path, grown: a whole rewrite renamed over the file
+     * (ray_sym_domain_flush, as an import into an existing table writes it)
+     * or a root rebuilt and moved into place.  Its records' offsets and
+     * lengths do not show one replaced by another string of the same
+     * length, so it is taken as growth only when the records this domain
+     * mapped are its first ones byte for byte: the mapping still holds the
+     * file this domain read, which the rename did not change.  Otherwise
+     * the open detaches this domain, as for any replaced file.  An append
+     * in place to the file this domain read or last wrote compares nothing
+     * here. */
+    *other = dom_file_replaced(&d->disk_id, &nid);   /* the open detaches on a failure */
+    if (ok && d->base_count > 0 && *other)
+        ok = map_size >= d->map_end && memcmp(nbase + 12, obase + 12, d->map_end - 12) == 0;
     for (int pass = 0; ok && pass < 2; pass++) {
         nb = pass == 0 ? dom_ix_load(d->path, map_size, fresh_count, &nixm, &nixs, &nhx) : NULL;
         if (nb && !dom_path_is_mapped(d->path, &nid)) {   /* another file's index */
@@ -2012,12 +2032,6 @@ static ray_file_id_t dom_stat_id(const struct stat* st) {
     return id;
 }
 
-/* Another file at the path: a rename over it, or a removal and a new
- * write.  The holders still map the old one, so its inode is not reused. */
-static bool dom_file_replaced(const ray_file_id_t* old, const ray_file_id_t* now) {
-    return old->valid && now->valid && old->ino != now->ino;
-}
-
 static bool dom_file_id_changed(const ray_file_id_t* old, const ray_file_id_t* now) {
     return old->valid && now->valid &&
            (old->ino != now->ino || old->size != now->size ||
@@ -2071,17 +2085,18 @@ static ray_sym_domain_t* dom_open_impl(const char* path, bool create) {
                                 dom_header_count(rpath, &hino) != d->disk_count;
             bool replaced_same_size = !counted_tail && cur_size == d->disk_size &&
                                       dom_file_id_changed(&d->disk_id, &current_id);
+            bool other = false;   /* the extend mapped another file (moved in since the stat) */
             if (replaced_same_size ||
-                (counted_tail && !dom_extend_from_file_locked(d, cur_size)) ||
+                (counted_tail && !dom_extend_from_file_locked(d, cur_size, &other)) ||
                 (cur_size != d->disk_size &&
-                 !dom_extend_from_file_locked(d, cur_size))) {
+                 !dom_extend_from_file_locked(d, cur_size, &other))) {
                 /* The file diverges from this entry.  Another file at the
                  * path (#1497) is a new vocabulary: the entry leaves the
                  * cache, its holders keep it and its symbols, and the path
                  * is opened afresh below (an invalid file there fails as
                  * any open does).  The same file changed other than by an
                  * append is damage: loud. */
-                if (exists && d->disk_size && dom_file_replaced(&d->disk_id, &current_id)) {
+                if (exists && d->disk_size && (other || dom_file_replaced(&d->disk_id, &current_id))) {
                     *pp = d->next;
                     d->next = NULL;
                     d->replaced = true;
