@@ -3957,7 +3957,12 @@ static test_result_t test_v2_sel_bounds(void) {
         if (r.status != TEST_PASS) return r;
     }
     /* the dense plan of the first: chunks 0, 1 and 2 are read for its bounds,
-     * not all ten (a full prescan reads the key once more than the pass) */
+     * not all ten (a full prescan reads the key once more than the pass).
+     * The pass decodes the key once plus at most one vector per task
+     * (test_v2_decode_once), and the task-local plan runs four tasks per
+     * worker: pinned at 4 workers (16 tasks, 0.025x) so the bound holds at
+     * any core count; srr_pool_teardown restores the pool. */
+    ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
     sr_eval_ok("(set T (.db.splayed.get \"" SR_TMP "/sb2/\"))");
     uint64_t k0 = sr_col_decoded("k");
     agg_route_reset();
@@ -7203,7 +7208,7 @@ const test_entry_t scanrange_entries[] = {
     { "scanrange/v2_shared_route",     test_v2_shared_route,     srr_setup, srr_pool_teardown },
     { "scanrange/v2_f64_bits",        test_v2_f64_bits,        srr_setup, srr_teardown },
     { "scanrange/v2_decode_once",     test_v2_decode_once,     srr_setup, srr_pool_teardown },
-    { "scanrange/v2_sel_bounds",      test_v2_sel_bounds,      srr_setup, srr_teardown },
+    { "scanrange/v2_sel_bounds",      test_v2_sel_bounds,      srr_setup, srr_pool_teardown },
     { "scanrange/v2_text_key_whole",  test_v2_text_key_whole,  sr_rt_setup, sr_rt_teardown },
     { "scanrange/v2_consumers", test_v2_consumers, srr_setup, srr_teardown },
     { "scanrange/v2_points",    test_v2_points,    srr_setup, srr_teardown },
