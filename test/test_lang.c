@@ -6107,6 +6107,59 @@ static test_result_t test_eval_range_shared_once(void) {
     PASS();
 }
 
+/* An output that is an aggregate of the rows alone, s: (sum x), which no
+ * if test reduces, beside an if whose first test is bound (#3286): the
+ * sibling is bound with the test's (max x), both reduced in the one select
+ * of the aggregates, and the range the test leaves out is not made.  A
+ * reached range is made once; a sibling (max x) the test reduces too keeps
+ * the outputs as written, the range made.  Each answer is the select's
+ * with the range's value written in.  `tils` counts every til run,
+ * `bound` the selects whose tests were bound. */
+static test_result_t test_eval_range_sibling_bound(void) {
+    ray_t* t = ray_eval_str("(do (set _IK 16) (set _IS (sum (til _IK))) "
+                            "(set _IT (table [x f] (list [1 2 3 4] [1.5 2.5 3.5 4.5]))) 0)");
+    TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
+    ray_release(t);
+    /* `out` the outputs, `ctl` the same with (sum (til _IK)) as _IS, `src`
+     * the from: and where: */
+    static const struct { const char* out; const char* ctl; const char* src; int64_t tils, bound; } cases[] = {
+        { "r: (if (> (max x) 3) x (sum (til _IK))) s: (sum x)", "r: (if (> (max x) 3) x _IS) s: (sum x)",
+          "from: _IT", 0, 1 },
+        { "r: (if (> (max x) 3) x (sum (til _IK))) s: (sum x)", "r: (if (> (max x) 3) x _IS) s: (sum x)",
+          "from: _IT where: (> x 2)", 0, 1 },
+        { "s: (sum x) r: (if (> (max x) 3) x (sum (til _IK)))", "s: (sum x) r: (if (> (max x) 3) x _IS)",
+          "from: _IT where: (> x 1)", 0, 1 },
+        { "r: (if (> (max x) 3) x (sum (til _IK))) s: (avg f) n: (count f)",
+          "r: (if (> (max x) 3) x _IS) s: (avg f) n: (count f)", "from: _IT", 0, 1 },
+        /* reached: made once */
+        { "r: (if (< (max x) 3) x (sum (til _IK))) s: (sum x)", "r: (if (< (max x) 3) x _IS) s: (sum x)",
+          "from: _IT", 1, 1 },
+        { "r: (if (< (max x) 3) x (sum (til _IK))) s: (sum x)", "r: (if (< (max x) 3) x _IS) s: (sum x)",
+          "from: _IT where: (> x 2)", 1, 1 },
+        /* the test's own aggregate beside it: as written, the range made */
+        { "r: (if (> (max x) 3) x (sum (til _IK))) s: (max x)", "r: (if (> (max x) 3) x _IS) s: (max x)",
+          "from: _IT", 1, 0 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char q[512];
+        snprintf(q, sizeof q, "(identical (select {%s %s}) (select {%s %s}))", cases[i].out, cases[i].src,
+                 cases[i].ctl, cases[i].src);
+        int64_t r0 = ray_til_made_for_test, b0 = ray_range_tests_bound_for_test;
+        ray_t* r = ray_eval_str(q);
+        int64_t tils = ray_til_made_for_test - r0, bound = ray_range_tests_bound_for_test - b0;
+        TEST_ASSERT_FMT(r != NULL, "%s: no value", q);
+        bool ok = !RAY_IS_ERR(r) && r->type == -RAY_BOOL && r->b8;
+        if (RAY_IS_ERR(r)) { ray_error_free(r); ray_error_clear(); } else ray_release(r);
+        TEST_ASSERT_FMT(ok, "%s: not the same", q);
+        TEST_ASSERT_FMT(tils == cases[i].tils && bound == cases[i].bound,
+                        "%s: ranges made %lld, bound %lld, not %lld, %lld", q, (long long)tils,
+                        (long long)bound, (long long)cases[i].tils, (long long)cases[i].bound);
+    }
+    ray_t* drop = ray_eval_str("(do (set _IK 0) (set _IS 0) (set _IT 0))");
+    if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
+    PASS();
+}
+
 /* A select by: the refold check refuses goes on with each and/or operand
  * no group may reach deferred (#2235): a cancel after the refusal is the
  * cancel, not the refusal it otherwise gives way to. */
@@ -21458,6 +21511,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/if_twin_probes", test_eval_if_twin_probes, lang_setup, lang_teardown },
     { "lang/eval/range_tests_reduced_once", test_eval_range_tests_reduced_once, lang_setup, lang_teardown },
     { "lang/eval/range_shared_once", test_eval_range_shared_once, lang_setup, lang_teardown },
+    { "lang/eval/range_sibling_bound", test_eval_range_sibling_bound, lang_setup, lang_teardown },
     { "lang/eval/refold_deferred_cancel", test_eval_refold_deferred_cancel, lang_setup, lang_teardown },
     { "lang/eval/empty_count_delete_builtin_sweep", test_eval_empty_count_delete_builtin_sweep, lang_setup, lang_teardown },
     { "lang/eval/select_where_in_i64", test_eval_select_where_in_i64, lang_setup, lang_teardown },

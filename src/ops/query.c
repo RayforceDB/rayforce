@@ -63513,8 +63513,10 @@ static bool expr_reads_rows_outside_aggs(ray_t* e, ray_t* tbl, int depth);
  * aggregates alone, which reads only their columns: the test then reads
  * the names, its value known once the slots are, and each aggregate is
  * still reduced once.  The output keeps its route, its rows read as
- * before.  Any aggregate left in the outputs, a later test's or an arm's
- * included, leaves the outputs as they were. */
+ * before.  An output that is such an aggregate alone, one no test bound
+ * reduces, a sibling (sum x), is bound with them (#3286).  Any aggregate
+ * left in the outputs, a later test's or an arm's included, leaves the
+ * outputs as they were. */
 
 /* Is `a`, an aggregate's argument in such a test, columns of numbers and
  * atoms of numbers under elementwise builtins, so its value is a number?
@@ -64001,6 +64003,25 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
                 if (x) ray_release(x);
                 if (!g || RAY_IS_ERR(g)) { if (g) ray_error_free(g); fail = true; break; }
                 nouts = g;
+            }
+            /* an output that is an aggregate of the rows alone, such as a
+             * sibling s: (sum x), one no test bound reduces: bound too,
+             * reduced once in the same select as the tests' aggregates,
+             * so the outputs keep no aggregate and a range the tests
+             * leave out is not made (#3286).  One a test reduces, a
+             * sibling s: (max x) beside the test's (max x), stays */
+            int nt = b->n;
+            ray_t** bs = !fail && nt > n0 ? (ray_t**)ray_data(nouts) : NULL;
+            for (int64_t i = 0; bs && i < nd; i++) {
+                if (select_clause_key(rid, sym_cell_runtime_id(keys, i)) || !range_test_agg(bs[i], tbl, keys))
+                    continue;
+                bool shared = false;
+                for (int h = n0; h < nt && !shared; h++) shared = query_expr_same(b->hx[h], bs[i], 0);
+                if (shared) continue;
+                ray_t* x = range_test_bind_aggs(bs[i], &tc, 0);
+                if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); fail = true; break; }
+                ray_release(bs[i]);
+                bs[i] = x;
             }
             tkeep = tc.keep;
             /* any aggregate left in the outputs, one bound read elsewhere
