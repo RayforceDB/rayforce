@@ -77028,6 +77028,12 @@ static bool clause_runs_code_in_form(ray_t* v, ray_t* tbl, bool containers) {
     if (v->type != RAY_LIST) return false;
     ray_t** el = (ray_t**)ray_data(v);
     if (v->len > 0 && el[0]->type == RAY_LIST) return true;
+    /* a column hides no builtin of its name at a call's head (#2072): what
+     * the head calls (ray_env_get_head), so (eval x) over a column named
+     * eval still runs eval */
+    if (v->len > 0 && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
+        sym_names_col(tbl, el[0]->i64) && sym_binding_runs_code(ray_env_get_head(el[0]->i64), false, false))
+        return true;
     for (int64_t i = 0; i < v->len; i++) if (clause_runs_code_in(el[i], tbl, containers)) return true;
     return false;
 }

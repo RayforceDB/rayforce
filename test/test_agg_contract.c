@@ -1485,6 +1485,41 @@ static test_result_t test_if_sym_codes_route(void) {
     TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
     TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the first row's text first, \"\" second with 51000 rows");
     ray_release(r);
+    /* a column named eval: (eval nameK) as a call still runs eval, which
+     * reads the key k by its name — another key or an output reading it
+     * sees the STR key, row-wise (m STR, each n str); read by the grouping
+     * alone, the codes */
+    r = ray_eval_str("(do (set X (table [r q eval] (list [a a b c] [true false true false] (til 4)))) (set nameK (quote k)) 0)");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    const struct { const char* q; uint64_t coded; const char* check; } evals[] = {
+        { "(select {from: X by: {k: (if q r \"\") m: (eval nameK)} n: (count r)})", 0,
+          "(and (== (type (at R 'k)) 'STR) (== (type (at R 'm)) 'STR) (== (count R) 3))" },
+        { "(select {from: X by: {k: (if q r \"\")} n: (type (first (eval nameK)))})", 0,
+          "(and (== (type (at R 'k)) 'STR) (== (count R) 3) (all (== (at R 'n) 'str)))" },
+        { "(select {from: X by: {k: (if q r \"\")} n: (count r)})", 1,
+          "(and (== (type (at R 'k)) 'STR) (== (count R) 3) (all (== (at R 'n) [1 2 1])))" },
+    };
+    for (size_t c = 0; c < sizeof(evals)/sizeof(evals[0]); c++) {
+        ray_select_if_sym_codes_off_for_test(true);
+        snprintf(src, sizeof src, "(set O %s)", evals[c].q);
+        r = ray_eval_str(src);
+        ray_select_if_sym_codes_off_for_test(false);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        agg_route_reset();
+        snprintf(src, sizeof src, "(set R %s)", evals[c].q);
+        r = ray_eval_str(src);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        TEST_ASSERT_FMT(agg_route_stats().key_if_sym_codes == evals[c].coded, "%s: %llu coded",
+                        evals[c].q, (unsigned long long)agg_route_stats().key_if_sym_codes);
+        r = ray_eval_str(evals[c].check);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s: the STR key's answer", evals[c].q);
+        ray_release(r);
+        r = ray_eval_str("(all (== (ser R) (ser O)))");
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s: the row-wise answer, byte for byte", evals[c].q);
+        ray_release(r);
+    }
 #ifndef RAY_OS_WINDOWS
     r = ray_eval_str("(do (set T 0) (set TF 0) (set TZ 0) (set TP 0) (set TS 0) 0)");
     if (r) ray_release(r);
