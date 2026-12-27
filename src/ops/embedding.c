@@ -288,6 +288,13 @@ static ray_t* vec_binary_metric(metric_kind_t kind, ray_t* a, ray_t* b) {
                          op, (long long)a->len, (long long)b->len);
     int32_t dim = (int32_t)a->len;
 
+    /* A standalone pair has no preferred row width. Let the wider
+     * operand select the double kernel in either argument order. */
+    if (a->type == RAY_F32 && b->type != RAY_F32) {
+        ray_t* tmp = a;
+        a = b;
+        b = tmp;
+    }
     emb_query_t q;
     if (!emb_query_init(&q, b, dim)) return ray_error("oom", NULL);
     double v = row_score(kind, a, &q);

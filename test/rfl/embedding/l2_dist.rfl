@@ -7,5 +7,14 @@
 ;; symmetric
 (.emb.l2-dist [1.0 2.0] [3.0 5.0]) -- (.emb.l2-dist [3.0 5.0] [1.0 2.0])
 
+;; F32 cannot distinguish 2^24 from 2^24 + 1. Keep the other input's precision.
+(set f (as 'F32 [16777216.0]))
+(.emb.l2-dist [16777217.0] f) -- 1.0
+(.emb.l2-dist f [16777217.0]) -- 1.0
+(.emb.l2-dist f [16777217]) -- 1.0
+(.emb.l2-dist (as 'I32 [16777217]) f) -- 1.0
+;; An F32 column still scores the query in the width of its rows.
+(.emb.l2-dist (list f f) [16777217.0]) -- [0.0 0.0]
+
 ;; non-negative
 1 -- (as 'I64 (>= (.emb.l2-dist [1.0 2.0] [5.0 7.0]) 0.0))
