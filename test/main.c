@@ -67,6 +67,7 @@
 #include "mem/heap.h"       /* ray_heap_test_scribble */
 #include "store/encw.h"
 #include "ops/colbind.h"
+#include "lang/internal.h"  /* ray_derived_key_fused_off_for_test — ray_test_hooks_off */
 
 /* __RUNTIME is internal test plumbing; runtime API declarations come from
  * <rayforce.h>. */
@@ -995,6 +996,10 @@ void ray_test_hooks_off(void) {
     ray_alloc_fail_set_for_test(0, 0);
     agg_test_force_smallhash(false);
     agg_test_no_wide_dense(false);
+    agg_test_no_count_parts(false);
+#ifdef DEBUG
+    ray_derived_key_fused_off_for_test(false);
+#endif
     ray_clear_interrupt();
 }
 

@@ -18599,7 +18599,10 @@ static void dk_chunk_scan_fn(void* vctx, uint32_t wid, int64_t start, int64_t en
     (void)wid;
     dk_chunk_ctx_t* c = (dk_chunk_ctx_t*)vctx;
     int late = 0;
+    int64_t last = -2;   /* value i - 1's position when its record was read, else -2 */
     for (int64_t i = start; i < end; i++) {
+        int64_t prev = last;
+        last = -2;
         if (c->want && !c->want[i]) { c->ptr[i] = ""; c->len[i] = 0; continue; }
         int64_t pos = ray_read_sym(c->dv, c->lo + i, RAY_SYM, c->dattrs);
         if (c->rstr) {
@@ -18616,9 +18619,20 @@ static void dk_chunk_scan_fn(void* vctx, uint32_t wid, int64_t start, int64_t en
                 late++;
             }
         } else if (pos >= 0 && pos < c->raw->count) {
-            size_t sl = 0;
-            c->ptr[i] = ray_sym_domain_raw_str(c->raw, pos, &sl);
-            c->len[i] = (uint32_t)sl;
+            if (pos == prev + 1 && !c->raw->z) {
+                /* a plain file's records lie one after another: a run of
+                 * consecutive positions walks no index block */
+                const char* r = c->ptr[i - 1] + c->len[i - 1];
+                uint32_t n;
+                memcpy(&n, r, 4);
+                c->ptr[i] = r + 4;
+                c->len[i] = n;
+            } else {
+                size_t sl = 0;
+                c->ptr[i] = ray_sym_domain_raw_str(c->raw, pos, &sl);
+                c->len[i] = (uint32_t)sl;
+            }
+            last = pos;
         } else {
             c->ptr[i] = NULL;
             c->len[i] = UINT32_MAX;
@@ -18847,7 +18861,7 @@ enum {
     DKO_COL, DKO_LSTR, DKO_LIT,
     DKO_EQ, DKO_NE, DKO_LT, DKO_LE, DKO_GT, DKO_GE, DKO_SEQ, DKO_SNE,
     DKO_ADD, DKO_SUB, DKO_MUL, DKO_AND, DKO_OR, DKO_NOT,
-    DKO_NILS, DKO_NILI, DKO_IF, DKO_FIND, DKO_SUBSTR, DKO_STRLEN,
+    DKO_NILS, DKO_NILI, DKO_IF, DKO_FIND, DKO_SUBSTR, DKO_STRLEN, DKO_PFX,
 };
 #define DKP_MAX_INS  128
 #define DKP_MAX_PATS 16
@@ -19015,6 +19029,19 @@ static int dkp_compile(dkp_prog_t* P, ray_t* e, int64_t col, int64_t* bsym, int*
         return dkp_emit(P, bop == DKO_EQ ? DKO_SEQ : DKO_SNE, DKP_BOOL, a, b, 0);
     }
     if (DKP_K(a) != DKP_I64) return -1;
+    /* (== (str-find s lit) 0): s starts with lit, a compare of its first
+     * bytes rather than a search through s (the find itself is dropped
+     * when nothing else reads it, dkp_build) */
+    if (bop == DKO_EQ || bop == DKO_NE) {
+        int f = P->ins[a].op == DKO_FIND ? a : P->ins[b].op == DKO_FIND ? b : -1;
+        int z = f == a ? b : a;
+        if (f >= 0 && P->ins[z].op == DKO_LIT && P->ins[z].imm == 0) {
+            int r = dkp_emit(P, DKO_PFX, DKP_BOOL, P->ins[f].a, 0, 0);
+            if (r >= 0) P->ins[r].imm = P->ins[f].imm;
+            if (r >= 0 && bop == DKO_NE) r = dkp_emit(P, DKO_NOT, DKP_BOOL, r, 0, 0);
+            return r;
+        }
+    }
     return dkp_emit(P, bop, bop >= DKO_ADD ? DKP_I64 : DKP_BOOL, a, b, 0);
     #undef DKP_ARG
     #undef DKP_IS
@@ -19031,9 +19058,28 @@ static bool dkp_build(dkp_prog_t* P, ray_t* by_expr, int64_t col_sym) {
     int r = dkp_compile(P, by_expr, col_sym, bsym, breg, 0);
 
     P->res = r;
+    if (r < 0) return false;
+    /* only the instructions the result reads run (an operand always comes
+     * before the instruction that reads it) */
+    bool live[DKP_MAX_INS];
+    memset(live, 0, sizeof(live));
+    live[r] = true;
+    for (int k = P->n - 1; k >= 0; k--) {
+        if (!live[k]) continue;
+        const dkp_ins_t* x = &P->ins[k];
+        switch (x->op) {
+        case DKO_COL: case DKO_LSTR: case DKO_LIT: break;
+        case DKO_NOT: case DKO_NILS: case DKO_NILI: case DKO_FIND: case DKO_STRLEN: case DKO_PFX:
+            live[x->a] = true; break;
+        case DKO_IF: case DKO_SUBSTR:
+            live[x->a] = live[x->b] = live[x->c] = true; break;
+        default:
+            live[x->a] = live[x->b] = true; break;
+        }
+    }
     for (int k = 0; k < P->n; k++)
-        if (P->ins[k].op != DKO_LIT && P->ins[k].op != DKO_LSTR) P->ex[P->nex++] = (uint8_t)k;
-    return r >= 0 && P->ins[r].kind == DKP_STR;
+        if (live[k] && P->ins[k].op != DKO_LIT && P->ins[k].op != DKO_LSTR) P->ex[P->nex++] = (uint8_t)k;
+    return P->ins[r].kind == DKP_STR;
 }
 
 /* The first occurrence of a literal needle (str-find), found by
@@ -19129,6 +19175,13 @@ static void dkp_run_batch(const dkp_prog_t* P, dkp_reg_t* R, const char* const* 
             }
             break;
         case DKO_STRLEN: for (int t = 0; t < m; t++) o[t].v = a[t].v ? a[t].v : NULL_I64; break;
+        case DKO_PFX: {
+            const char* nd = P->pat[x->imm].p;
+            size_t nl = P->pat[x->imm].n;
+            for (int t = 0; t < m; t++)
+                o[t].v = (size_t)a[t].v >= nl && (nl == 0 || memcmp(a[t].p, nd, nl) == 0);
+            break;
+        }
         default: break;
         }
     }
@@ -19164,12 +19217,9 @@ typedef struct {
     dkp_reg_t*         regs;
 } dkp_run_ctx_t;
 
-static void dkp_run_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
-    const dkp_run_ctx_t* c = (const dkp_run_ctx_t*)vctx;
-    const dkp_prog_t* P = c->prog;
-    dkp_reg_t* R = c->regs + (size_t)wid * (size_t)P->n * DKP_BATCH;
-    const dkp_reg_t* res = R + (size_t)P->res * DKP_BATCH;
-    /* literals once: the batches run the other instructions only */
+/* A register file's literal registers, filled once: the batches run the
+ * other instructions only. */
+static void dkp_regs_init(const dkp_prog_t* P, dkp_reg_t* R) {
     for (int k = 0; k < P->n; k++) {
         dkp_reg_t* o = R + (size_t)k * DKP_BATCH;
         if (P->ins[k].op == DKO_LIT)
@@ -19177,6 +19227,14 @@ static void dkp_run_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
         else if (P->ins[k].op == DKO_LSTR)
             for (int t = 0; t < DKP_BATCH; t++) { o[t].p = P->ins[k].sp; o[t].v = P->ins[k].sl; }
     }
+}
+
+static void dkp_run_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    const dkp_run_ctx_t* c = (const dkp_run_ctx_t*)vctx;
+    const dkp_prog_t* P = c->prog;
+    dkp_reg_t* R = c->regs + (size_t)wid * (size_t)P->n * DKP_BATCH;
+    const dkp_reg_t* res = R + (size_t)P->res * DKP_BATCH;
+    dkp_regs_init(P, R);
     for (int64_t i = start; i < end; i += DKP_BATCH) {
         int m = end - i < DKP_BATCH ? (int)(end - i) : DKP_BATCH;
         dkp_run_batch(P, R, c->sp + i, c->sl + i, m);
@@ -20835,7 +20893,6 @@ typedef struct {
     dkp_reg_t*                  regs;
     /* chunk state */
     int64_t                     lo, n, nt, m, at;
-    int                         mode;     /* pass B selection: 0 a candidate's low bits, 1 marked */
     const char**                sp;  uint32_t* sl;
     const char**                kp;  uint32_t* kl;  uint64_t* kh;
     dk2_item_t*                 items;
@@ -20855,6 +20912,17 @@ typedef struct {
     int64_t                     null_g, null_cnt;
     dkh_zr_t                    zr;       /* min / max of a compressed vocabulary, by position */
     const dkh_zr_t*             zp;
+    /* the fused passes (dk2_fuse_*): the values' bytes read on the workers,
+     * off the runtime domain's atoms (rstr) or the raw snapshot */
+    bool                        fused;
+    bool                        placed;   /* the chunk's h32 / slices written by the fused pass */
+    ray_t* const*               rstr;
+    uint32_t                    rcnt;
+    atomic_int                  late;     /* values of the chunk past the atoms / the snapshot */
+    int64_t                     ncand;    /* candidates: per partition, then their offsets */
+    int64_t*                    pcand;
+    uint64_t*                   ch;
+    uint32_t*                   cv;
 } dk2_t;
 
 static inline uint32_t dk2_sc(const dk2_t* c, int64_t v) {
@@ -20928,6 +20996,7 @@ static void dk2_scatter_fn(void* vctx, uint32_t wid, int64_t t0, int64_t t1) {
             it->h = h;
             it->k = cnt;
             it->i = (uint32_t)i;
+            if (c->placed) continue;
             c->h32[v] = (uint32_t)h;
             uint32_t sc = dk2_sc_of(c, c->sp[i], c->sl[i], c->kp[i], c->kl[i]);
             if (c->sc) c->sc[v] = sc;
@@ -21142,7 +21211,7 @@ static void dk2_mark_fn(void* vctx, uint32_t wid, int64_t t0, int64_t t1) {
         int64_t lo = c->n * t / c->nt, hi = c->n * (t + 1) / c->nt, k = 0;
         for (int64_t i = lo; i < hi; i++) {
             int64_t v = c->lo + i;
-            bool w = c->mode ? ((c->unres[v >> 6] >> (v & 63)) & 1) != 0 : dk2_want(c, c->h32[v]);
+            bool w = dk2_want(c, c->h32[v]);
             c->want[i] = w;
             k += w;
         }
@@ -21196,7 +21265,227 @@ static void dk2_acc_fn(void* vctx, uint32_t wid, int64_t t0, int64_t t1) {
     }
 }
 
-/* The selected values of chunk [lo, lo + n) (c->mode): marked, their bytes
+/* ---- the fused passes ----------------------------------------------------
+ * When the key runs as the per-value program and the values' bytes can be
+ * read on the workers (the raw snapshot of a plain FILE vocabulary, or the
+ * runtime domain's atoms), a pass costs one dispatch where the steps above
+ * cost one each: pass A's task reads its values' bytes, runs the program,
+ * hashes the keys, writes the values' low hash bits and slices and counts
+ * the keys by partition, over chunks of DERIVED_KEY_CHUNK values (the place
+ * and group steps follow); pass B is one dispatch over all values, whose
+ * tasks read the values under a candidate's low 32 bits, take their keys
+ * off them by their slices (the program runs again for those without
+ * one) and add them to the accumulators of their worker.  A value past
+ * the snapshot (a runtime-appended entry) is resolved through the domain
+ * on the calling thread: pass A then takes its chunk step by step, pass B
+ * marks it for the serial pass.  The keys, hashes and groups are the
+ * steps' own: only the dispatches differ. */
+#ifdef DEBUG
+static bool g_dk2_fused_off_test = false;
+/* Test seam: true keeps the two-pass grouping on its steps (the route the
+ * fused passes must answer exactly as) until reset. */
+void ray_derived_key_fused_off_for_test(bool off) { g_dk2_fused_off_test = off; }
+#endif
+static _Atomic(int64_t) g_dk2_fused_runs;
+/* Two-pass groupings that took the fused passes: (.sys.mem)'s
+ * dkey-fused-runs. */
+int64_t ray_derived_key_fused_runs(void) {
+    return atomic_load_explicit(&g_dk2_fused_runs, memory_order_relaxed);
+}
+
+typedef struct { int64_t pos; const char* p; uint32_t l; } dk2_cur_t;   /* the last value read */
+
+/* Value v's bytes; false past the atoms / the snapshot.  A plain file's
+ * records lie one after another, so a run of consecutive positions (a
+ * vocabulary in position order) walks no index block. */
+static inline bool dk2_view(const dk2_t* c, dk2_cur_t* cur, int64_t v, const char** p, uint32_t* l) {
+    int64_t pos = ray_read_sym(c->dv, v, RAY_SYM, c->dattrs);
+    if (c->rstr) {
+        ray_t* a = pos >= 0 && pos < (int64_t)c->rcnt ? c->rstr[pos] : NULL;
+        if (!a || ray_str_len(a) > UINT32_MAX) return false;
+        *p = ray_str_ptr(a);
+        *l = (uint32_t)ray_str_len(a);
+        return true;
+    }
+    if (pos < 0 || pos >= c->raw->count) return false;
+    if (pos == cur->pos + 1) {
+        const char* r = cur->p + cur->l;
+        uint32_t n;
+        memcpy(&n, r, 4);
+        cur->p = r + 4;
+        cur->l = n;
+    } else {
+        size_t n = 0;
+        cur->p = ray_sym_domain_raw_str(c->raw, pos, &n);
+        cur->l = (uint32_t)n;
+    }
+    cur->pos = pos;
+    *p = cur->p;
+    *l = cur->l;
+    return true;
+}
+
+/* pass A, fused: per task its share of the chunk's values (as
+ * dk2_count_fn), their keys' hashes (kh), low bits, slices and counts by
+ * partition.  A value past the snapshot stops the task (c->late). */
+static void dk2_fuse_a_fn(void* vctx, uint32_t wid, int64_t t0, int64_t t1) {
+    dk2_t* c = (dk2_t*)vctx;
+    const dkp_prog_t* P = c->prog;
+    dkp_reg_t* R = c->regs + (size_t)wid * (size_t)P->n * DKP_BATCH;
+    const dkp_reg_t* res = R + (size_t)P->res * DKP_BATCH;
+    dkp_regs_init(P, R);
+    const char* sp[DKP_BATCH];
+    uint32_t sl[DKP_BATCH];
+    for (int64_t t = t0; t < t1; t++) {
+        int64_t* k = c->tcnt + t * DKH_NPART;
+        memset(k, 0, DKH_NPART * sizeof(int64_t));
+        int64_t lo = c->n * t / c->nt, hi = c->n * (t + 1) / c->nt;
+        dk2_cur_t cur = { -2, NULL, 0 };
+        for (int64_t i = lo; i < hi; i += DKP_BATCH) {
+            int m = hi - i < DKP_BATCH ? (int)(hi - i) : DKP_BATCH;
+            for (int j = 0; j < m; j++)
+                if (!dk2_view(c, &cur, c->lo + i + j, &sp[j], &sl[j])) {
+                    atomic_fetch_add_explicit(&c->late, 1, memory_order_relaxed);
+                    return;
+                }
+            dkp_run_batch(P, R, sp, sl, m);
+            for (int j = 0; j < m; j++) {
+                const char* kp = res[j].v ? res[j].p : "";
+                uint32_t kl = (uint32_t)res[j].v;
+                uint64_t h = dkh_hash(kp, kl);
+                int64_t v = c->lo + i + j;
+                c->kh[i + j] = h;
+                k[dkh_part_of(h)]++;
+                c->h32[v] = (uint32_t)h;
+                uint32_t sc = dk2_sc_of(c, sp[j], sl[j], kp, kl);
+                if (c->sc) c->sc[v] = sc;
+                else       c->hn[v] = (int64_t)((uint64_t)sc << 32 | (uint32_t)c->hn[v]);
+            }
+        }
+    }
+}
+
+/* Pass A's fused task over chunk [lo, lo + n): 1 counted, 0 a value of it
+ * is past the snapshot (the chunk goes step by step), -1 cancelled. */
+static int dk2_fuse_a(dk2_t* c, int64_t lo, int64_t n, int64_t nt_max) {
+    ray_pool_t* pool = ray_pool_get();
+    c->lo = lo; c->n = n;
+    int64_t nt = 1;
+    if (ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD)) {
+        nt = nt_max;
+        if (nt > n / 4096) nt = n / 4096;
+        if (nt < 1) nt = 1;
+    }
+    c->nt = nt;
+    atomic_store_explicit(&c->late, 0, memory_order_relaxed);
+    if (nt > 1) ray_pool_dispatch_n(pool, dk2_fuse_a_fn, c, (uint32_t)nt);
+    else        dk2_fuse_a_fn(c, 0, 0, 1);
+    if (pool_cancelled(pool)) return -1;
+    return atomic_load_explicit(&c->late, memory_order_relaxed) ? 0 : 1;
+}
+
+/* pass B: value v (bytes p, l) of key (kp, kl) into its group's
+ * accumulator of A, or marked when its key is no group's */
+static inline void dk2_fuse_b_one(dk2_t* c, dk2_acc_t* A, int64_t v, const char* p, uint32_t l,
+                                  const char* kp, uint32_t kl, int* marked) {
+    int64_t g = dk2_find(c, c->h32[v], kp, kl);
+    if (g < 0) {
+        atomic_fetch_or_explicit((_Atomic(uint64_t)*)&c->unres[v >> 6],
+                                 (uint64_t)1 << (v & 63), memory_order_relaxed);
+        (*marked)++;
+        return;
+    }
+    dk2_add(c, &A[g], g, v, p, l);
+}
+
+/* pass B, fused: the values [s, e) under a candidate's low 32 bits into
+ * the accumulators A. */
+static void dk2_fuse_b_range(dk2_t* c, dk2_acc_t* A, uint32_t wid, int64_t s, int64_t e) {
+    const dkp_prog_t* P = c->prog;
+    dkp_reg_t* R = c->regs + (size_t)wid * (size_t)P->n * DKP_BATCH;
+    const dkp_reg_t* res = R + (size_t)P->res * DKP_BATCH;
+    bool init = false;
+    const char* bp[DKP_BATCH];
+    uint32_t bl[DKP_BATCH];
+    int64_t bv[DKP_BATCH];
+    int nb = 0, marked = 0;
+    dk2_cur_t cur = { -2, NULL, 0 };
+    for (int64_t v = s; v < e || nb > 0; v++) {
+        if (v < e) {
+            if (!dk2_want(c, c->h32[v])) continue;
+            const char* p;
+            uint32_t l;
+            if (!dk2_view(c, &cur, v, &p, &l)) {
+                /* past the snapshot: the serial pass resolves it */
+                atomic_fetch_or_explicit((_Atomic(uint64_t)*)&c->unres[v >> 6],
+                                         (uint64_t)1 << (v & 63), memory_order_relaxed);
+                marked++;
+                continue;
+            }
+            uint32_t sc = dk2_sc(c, v);
+            if (sc != DK2_SC_NONE) {
+                uint32_t kl;
+                const char* kp = dk2_sc_key(c, sc, p, &kl);
+                dk2_fuse_b_one(c, A, v, p, l, kp, kl, &marked);
+                continue;
+            }
+            bp[nb] = p; bl[nb] = l; bv[nb] = v; nb++;
+            if (nb < DKP_BATCH) continue;
+        }
+        /* a full batch of values without a slice, or the last one: their
+         * keys again */
+        if (!init) { dkp_regs_init(P, R); init = true; }
+        dkp_run_batch(P, R, bp, bl, nb);
+        for (int j = 0; j < nb; j++)
+            dk2_fuse_b_one(c, A, bv[j], bp[j], bl[j], res[j].v ? res[j].p : "", (uint32_t)res[j].v, &marked);
+        nb = 0;
+        if (v >= e) break;
+    }
+    if (marked) atomic_fetch_add_explicit(&c->n_unres, marked, memory_order_relaxed);
+}
+
+/* pass B's ranges: the pool's grains into the worker's accumulators, or
+ * (fewer accumulator sets than workers) a range of its own per set */
+static void dk2_fuse_b_fn(void* vctx, uint32_t wid, int64_t s, int64_t e) {
+    dk2_t* c = (dk2_t*)vctx;
+    dk2_fuse_b_range(c, c->acc + (size_t)wid * (size_t)c->ng0, wid, s, e);
+}
+static void dk2_fuse_bn_fn(void* vctx, uint32_t wid, int64_t t0, int64_t t1) {
+    dk2_t* c = (dk2_t*)vctx;
+    for (int64_t t = t0; t < t1; t++)
+        dk2_fuse_b_range(c, c->acc + (size_t)t * (size_t)c->ng0, wid,
+                         c->du * t / c->nacc, c->du * (t + 1) / c->nacc);
+}
+
+/* The candidates, per partition: the hashes past the cut counted, then
+ * their hashes and first values written from the partition's offset. */
+static void dk2_cand_count_fn(void* vctx, uint32_t wid, int64_t p0, int64_t p1) {
+    (void)wid;
+    dk2_t* c = (dk2_t*)vctx;
+    for (int64_t p = p0; p < p1; p++) {
+        const dk2_part_t* P = &c->part[p];
+        int64_t n = 0;
+        for (int64_t s = 0; s < P->cap; s++)
+            n += P->t[s].f1 && (int64_t)P->t[s].cnt > c->having;
+        c->pcand[p] = n;
+    }
+}
+static void dk2_cand_fill_fn(void* vctx, uint32_t wid, int64_t p0, int64_t p1) {
+    (void)wid;
+    dk2_t* c = (dk2_t*)vctx;
+    for (int64_t p = p0; p < p1; p++) {
+        const dk2_part_t* P = &c->part[p];
+        int64_t j = c->pcand[p];
+        for (int64_t s = 0; s < P->cap; s++)
+            if (P->t[s].f1 && (int64_t)P->t[s].cnt > c->having) {
+                c->ch[j] = P->t[s].h;
+                c->cv[j] = P->t[s].f1 - 1;
+                j++;
+            }
+    }
+}
+
+/* The values of chunk [lo, lo + n) under a candidate's low 32 bits: their bytes
  * read, compacted (c->m of them) and their keys taken off the values by
  * their slices; the keys of the values without one computed again (*kc as
  * dkh_keys_of leaves it, *khdr the buffers of that). */
@@ -21246,6 +21535,60 @@ static bool dk2_select(dk2_t* c, int64_t lo, int64_t n, int64_t nt_max, ray_t** 
     return true;
 }
 
+/* The counted chunk [c->lo, c->lo + c->n) (tcnt per task): its items
+ * placed by partition, then grouped; *kc (the chunk DAG's keys, which the
+ * slices read) released once placed.  False on OOM or cancel. */
+static bool dk2_place_group(dk2_t* c, bool par, ray_t** kc) {
+    ray_pool_t* pool = ray_pool_get();
+    int64_t nt = c->nt, run = 0;
+    for (int p = 0; p < DKH_NPART; p++) {
+        dk2_part_t* P = &c->part[p];
+        P->cur = run;
+        for (int64_t t = 0; t < nt; t++) {
+            int64_t k = c->tcnt[t * DKH_NPART + p];
+            c->tcnt[t * DKH_NPART + p] = run;
+            run += k;
+        }
+        P->end = run;
+    }
+    if (nt > 1) ray_pool_dispatch_n(pool, dk2_scatter_fn, c, (uint32_t)nt);
+    else        dk2_scatter_fn(c, 0, 0, 1);
+    if (*kc) { ray_release(*kc); *kc = NULL; }   /* the slices are taken: hashes only from here */
+    if (pool_cancelled(pool)) return false;
+    bool ok = dk2_grow(c, par);
+    while (ok) {
+        if (par) ray_pool_dispatch_n(pool, dk2_group_fn, c, DKH_NPART);
+        else     dk2_group_fn(c, 0, 0, DKH_NPART);
+        if (pool_cancelled(pool)) { ok = false; break; }
+        bool pending = false;
+        for (int p = 0; p < DKH_NPART; p++) if (c->part[p].cur < c->part[p].end) pending = true;
+        if (!pending) break;
+        ok = dk2_grow(c, par);
+    }
+    return ok;
+}
+
+/* Pass A over chunk [lo, lo + n) step by step: views, keys, counts, then
+ * placed and grouped.  False on failure. */
+static bool dk2_step_a(dk2_t* c, int64_t lo, int64_t n, int64_t nt_max, ray_t** kc) {
+    ray_pool_t* pool = ray_pool_get();
+    c->lo = lo; c->n = n;
+    bool par = ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD);
+    if (!dk_chunk_views(c->dv, c->dattrs, lo, n, c->raw, c->dom, NULL, c->sp, c->sl, true)) return false;
+    if (!dkh_keys_of(c->by_expr, c->col, c->prog, c->regs, c->sp, c->sl, n, c->kp, c->kl, c->kh, kc)) return false;
+    int64_t nt = 1;
+    if (par) {
+        nt = nt_max;
+        if (nt > n / 4096) nt = n / 4096;
+        if (nt < 1) nt = 1;
+    }
+    c->nt = nt;
+    if (nt > 1) ray_pool_dispatch_n(pool, dk2_count_fn, c, (uint32_t)nt);
+    else        dk2_count_fn(c, 0, 0, 1);
+    if (pool_cancelled(pool)) return false;
+    return dk2_place_group(c, par, kc);
+}
+
 typedef struct { int64_t key; int64_t g; } dk2_ord_t;
 static int dk2_ord_cmp(const void* a, const void* b) {
     int64_t x = ((const dk2_ord_t*)a)->key, y = ((const dk2_ord_t*)b)->key;
@@ -21268,6 +21611,7 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
     ray_t *ord_hdr = NULL, *out_hdr = NULL, *sc_hdr = NULL, *khdr = NULL;
     ray_t* kc = NULL;
     ray_t* O = NULL;
+    bool fused_any = false;   /* a chunk of pass A ran fused */
     dk2_t* c = (dk2_t*)scratch_calloc(&chdr, sizeof(dk2_t));
     if (!c) return NULL;
     c->by_expr = by_expr; c->col = col;
@@ -21295,20 +21639,39 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
     const int64_t chunk = derived_key_chunk_rows(!use_prog);
     int64_t cn = du < chunk ? du : chunk;
     int64_t nt_max = (int64_t)nwork * 4;
+    /* the fused passes: the program, and every value's bytes readable on
+     * the workers (a position past them sends its chunk step by step) */
+    if (use_prog) {
+        if (dom == ray_sym_runtime_domain()) {
+            ray_t** rs = NULL; uint32_t rc = 0;
+            ray_sym_strings_borrow(&rs, &rc);
+            c->rstr = rs; c->rcnt = rc;
+            c->fused = rs != NULL;
+        } else {
+            c->fused = raw && raw->ib && raw->count > 0 && !raw->z;
+        }
+#ifdef DEBUG
+        if (g_dk2_fused_off_test) c->fused = false;
+#endif
+    }
+    /* a fused chunk is DERIVED_KEY_CHUNK values: their hashes and items */
+    const int64_t fchunk = c->fused ? derived_key_chunk_rows(true) : chunk;
+    int64_t fn = du < fchunk ? du : fchunk;
+    if (fn < cn) fn = cn;
     {
-        size_t per = 2 * sizeof(const char*) + 2 * sizeof(uint32_t) + sizeof(uint64_t) +
-                     sizeof(dk2_item_t) + 1;
-        char* mem = (char*)scratch_alloc(&mem_hdr, (size_t)cn * per);
+        size_t per = 2 * sizeof(const char*) + 2 * sizeof(uint32_t) + 1;
+        size_t fper = sizeof(uint64_t) + sizeof(dk2_item_t);
+        char* mem = (char*)scratch_alloc(&mem_hdr, (size_t)cn * per + (size_t)fn * fper);
         c->tcnt = (int64_t*)scratch_alloc(&tm_hdr, (size_t)nt_max * DKH_NPART * sizeof(int64_t));
         if (!mem || !c->tcnt) goto done;
         c->items = (dk2_item_t*)mem;
         c->wsp = (const char**)mem;                         /* pass B: the item array again */
         c->wsl = (uint32_t*)(mem + (size_t)cn * sizeof(const char*));
         c->wix = (uint32_t*)(mem + (size_t)cn * (sizeof(const char*) + sizeof(uint32_t)));
-        mem += (size_t)cn * sizeof(dk2_item_t);
+        mem += (size_t)fn * sizeof(dk2_item_t);
+        c->kh = (uint64_t*)mem;     mem += (size_t)fn * sizeof(uint64_t);
         c->sp = (const char**)mem;  mem += (size_t)cn * sizeof(const char*);
         c->kp = (const char**)mem;  mem += (size_t)cn * sizeof(const char*);
-        c->kh = (uint64_t*)mem;     mem += (size_t)cn * sizeof(uint64_t);
         c->sl = (uint32_t*)mem;     mem += (size_t)cn * sizeof(uint32_t);
         c->kl = (uint32_t*)mem;     mem += (size_t)cn * sizeof(uint32_t);
         c->want = (uint8_t*)mem;
@@ -21328,72 +21691,55 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
             }
 
     /* pass A: rows by hash */
-    for (int64_t lo = 0; lo < du; lo += chunk) {
+    for (int64_t flo = 0; flo < du; ) {
         if (pool_cancelled(pool)) goto done;
-        int64_t n = du - lo < chunk ? du - lo : chunk;
-        c->lo = lo; c->n = n;
-        bool par = ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD);
-        if (!dk_chunk_views(c->dv, c->dattrs, lo, n, raw, dom, NULL, c->sp, c->sl, true)) goto done;
-        if (!dkh_keys_of(by_expr, col, c->prog, c->regs, c->sp, c->sl, n, c->kp, c->kl, c->kh, &kc)) goto done;
-        int64_t nt = 1;
-        if (par) {
-            nt = nt_max;
-            if (nt > n / 4096) nt = n / 4096;
-            if (nt < 1) nt = 1;
-        }
-        c->nt = nt;
-        if (nt > 1) ray_pool_dispatch_n(pool, dk2_count_fn, c, (uint32_t)nt);
-        else        dk2_count_fn(c, 0, 0, 1);
-        if (pool_cancelled(pool)) { if (kc) ray_release(kc); kc = NULL; goto done; }
-        int64_t run = 0;
-        for (int p = 0; p < DKH_NPART; p++) {
-            dk2_part_t* P = &c->part[p];
-            P->cur = run;
-            for (int64_t t = 0; t < nt; t++) {
-                int64_t k = c->tcnt[t * DKH_NPART + p];
-                c->tcnt[t * DKH_NPART + p] = run;
-                run += k;
+        int64_t n = du - flo < fchunk ? du - flo : fchunk;
+        int r = c->fused ? dk2_fuse_a(c, flo, n, nt_max) : 0;
+        if (r < 0) goto done;
+        if (r > 0) {
+            fused_any = true;
+            c->placed = true;
+            bool ok = dk2_place_group(c, ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD), &kc);
+            c->placed = false;
+            if (!ok) goto done;
+        } else {
+            for (int64_t lo = flo; lo < flo + n; lo += chunk) {
+                if (pool_cancelled(pool)) goto done;
+                int64_t m = flo + n - lo < chunk ? flo + n - lo : chunk;
+                bool ok = dk2_step_a(c, lo, m, nt_max, &kc);
+                if (kc) { ray_release(kc); kc = NULL; }
+                if (!ok) goto done;
             }
-            P->end = run;
         }
-        if (nt > 1) ray_pool_dispatch_n(pool, dk2_scatter_fn, c, (uint32_t)nt);
-        else        dk2_scatter_fn(c, 0, 0, 1);
-        if (kc) { ray_release(kc); kc = NULL; }   /* the slices are taken: hashes only from here */
-        if (pool_cancelled(pool)) goto done;
-        bool ok = dk2_grow(c, par);
-        while (ok) {
-            if (par) ray_pool_dispatch_n(pool, dk2_group_fn, c, DKH_NPART);
-            else     dk2_group_fn(c, 0, 0, DKH_NPART);
-            if (pool_cancelled(pool)) { ok = false; break; }
-            bool pending = false;
-            for (int p = 0; p < DKH_NPART; p++) if (c->part[p].cur < c->part[p].end) pending = true;
-            if (!pending) break;
-            ok = dk2_grow(c, par);
-        }
-        if (!ok) goto done;
+        flo += n;
     }
     ray_profile_tick("derived key: pass A, rows by hash");
 
-    /* the candidates: hash and first value of every hash past the cut */
+    /* the candidates: hash and first value of every hash past the cut, in
+     * partition and slot order (the partitions on the workers) */
     int64_t NC = 0;
-    for (int p = 0; p < DKH_NPART; p++) {
-        const dk2_part_t* P = &c->part[p];
-        for (int64_t s = 0; s < P->cap; s++)
-            if (P->t[s].f1 && (int64_t)P->t[s].cnt > having) NC++;
-    }
     uint64_t* ch = NULL;
     uint32_t* cv = NULL;
-    if (NC > 0) {
-        char* m = (char*)scratch_alloc(&cand_hdr, (size_t)NC * (sizeof(uint64_t) + sizeof(uint32_t)));
-        if (!m) goto done;
-        ch = (uint64_t*)m;
-        cv = (uint32_t*)(m + (size_t)NC * sizeof(uint64_t));
-        int64_t j = 0;
-        for (int p = 0; p < DKH_NPART; p++) {
-            const dk2_part_t* P = &c->part[p];
-            for (int64_t s = 0; s < P->cap; s++)
-                if (P->t[s].f1 && (int64_t)P->t[s].cnt > having) { ch[j] = P->t[s].h; cv[j] = P->t[s].f1 - 1; j++; }
+    {
+        ray_t* pc_hdr = NULL;
+        c->pcand = (int64_t*)scratch_alloc(&pc_hdr, DKH_NPART * sizeof(int64_t));
+        if (!c->pcand) goto done;
+        bool par = nwork > 1;
+        if (par) ray_pool_dispatch_n(pool, dk2_cand_count_fn, c, DKH_NPART);
+        else     dk2_cand_count_fn(c, 0, 0, DKH_NPART);
+        if (pool_cancelled(pool)) { scratch_free(pc_hdr); goto done; }
+        for (int p = 0; p < DKH_NPART; p++) { int64_t k = c->pcand[p]; c->pcand[p] = NC; NC += k; }
+        if (NC > 0) {
+            char* m = (char*)scratch_alloc(&cand_hdr, (size_t)NC * (sizeof(uint64_t) + sizeof(uint32_t)));
+            if (!m) { scratch_free(pc_hdr); goto done; }
+            ch = c->ch = (uint64_t*)m;
+            cv = c->cv = (uint32_t*)(m + (size_t)NC * sizeof(uint64_t));
+            if (par) ray_pool_dispatch_n(pool, dk2_cand_fill_fn, c, DKH_NPART);
+            else     dk2_cand_fill_fn(c, 0, 0, DKH_NPART);
+            if (pool_cancelled(pool)) { scratch_free(pc_hdr); goto done; }
         }
+        scratch_free(pc_hdr);
+        c->pcand = NULL;
     }
     for (int p = 0; p < DKH_NPART; p++) {
         scratch_free(c->part[p].hdr);
@@ -21430,48 +21776,73 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
         for (int64_t s = 0; s < c->nacc * NC; s++) dk2_acc_init(&c->acc[s]);
 
         /* the values under a candidate's low 32 bits, on the workers */
-        c->mode = 0;
-        for (int64_t lo = 0; lo < du; lo += chunk) {
-            if (pool_cancelled(pool)) goto done;
-            int64_t n = du - lo < chunk ? du - lo : chunk;
-            if (!dk2_select(c, lo, n, nt_max, &kc, &khdr)) goto done;
-            if (c->m > 0) {
-                bool par = ray_pool_par_dispatch_ok(pool, c->m, RAY_PARALLEL_THRESHOLD);
-                c->at = par ? c->nacc : 1;
-                if (c->at > 1) ray_pool_dispatch_n(pool, dk2_acc_fn, c, (uint32_t)c->at);
-                else           dk2_acc_fn(c, 0, 0, 1);
+        if (c->fused) {
+            if (c->rstr) {
+                ray_t** rs = NULL; uint32_t rc = 0;
+                ray_sym_strings_borrow(&rs, &rc);
+                c->rstr = rs; c->rcnt = rc;
             }
-            if (kc) { ray_release(kc); kc = NULL; }
-            scratch_free(khdr); khdr = NULL;
+            if (!ray_pool_par_dispatch_ok(pool, du, RAY_PARALLEL_THRESHOLD))
+                dk2_fuse_b_range(c, c->acc, 0, 0, du);
+            else if (c->nacc == (int64_t)nwork)
+                ray_pool_dispatch(pool, dk2_fuse_b_fn, c, du);
+            else
+                ray_pool_dispatch_n(pool, dk2_fuse_bn_fn, c, (uint32_t)c->nacc);
             if (pool_cancelled(pool)) goto done;
+        } else {
+            for (int64_t lo = 0; lo < du; lo += chunk) {
+                if (pool_cancelled(pool)) goto done;
+                int64_t n = du - lo < chunk ? du - lo : chunk;
+                if (!dk2_select(c, lo, n, nt_max, &kc, &khdr)) goto done;
+                if (c->m > 0) {
+                    bool par = ray_pool_par_dispatch_ok(pool, c->m, RAY_PARALLEL_THRESHOLD);
+                    c->at = par ? c->nacc : 1;
+                    if (c->at > 1) ray_pool_dispatch_n(pool, dk2_acc_fn, c, (uint32_t)c->at);
+                    else           dk2_acc_fn(c, 0, 0, 1);
+                }
+                if (kc) { ray_release(kc); kc = NULL; }
+                scratch_free(khdr); khdr = NULL;
+                if (pool_cancelled(pool)) goto done;
+            }
         }
         for (int64_t g = 0; g < NC; g++)
             for (int64_t t = 0; t < c->nacc; t++) dk2_acc_merge(c->zp, &c->grp[g].a, &c->acc[t * NC + g]);
         scratch_free(acc_hdr); acc_hdr = NULL; c->acc = NULL;
         ray_profile_tick("derived key: pass B, candidate keys");
 
-        /* the marked values: other keys under a candidate hash, grouped
-         * here exactly */
+        /* the marked values: other keys under a candidate hash (and, fused,
+         * the values past the snapshot), gathered off their bits a batch
+         * at a time and grouped here exactly */
         if (atomic_load_explicit(&c->n_unres, memory_order_relaxed) > 0) {
-            c->mode = 1;
-            for (int64_t lo = 0; lo < du; lo += chunk) {
+            int64_t nw = (du + 63) / 64, w = 0;
+            uint64_t bits = 0;
+            for (;;) {
                 if (pool_cancelled(pool)) goto done;
-                int64_t n = du - lo < chunk ? du - lo : chunk;
-                if (!dk2_select(c, lo, n, nt_max, &kc, &khdr)) goto done;
-                for (int64_t j = 0; j < c->m; j++) {
-                    int64_t v = lo + c->wix[j];
+                int64_t m = 0;
+                while (m < cn) {
+                    while (!bits && w < nw) bits = c->unres[w++];
+                    if (!bits) break;
+                    int64_t v = (w - 1) * 64 + __builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    if (!dk_chunk_views(c->dv, c->dattrs, v, 1, raw, dom, NULL, &c->sp[m], &c->sl[m], m == 0))
+                        goto done;
+                    c->wix[m++] = (uint32_t)v;
+                }
+                if (m == 0) break;
+                if (!dkh_keys_of(by_expr, col, c->prog, c->regs, c->sp, c->sl, m, c->kp, c->kl, c->kh, &kc))
+                    goto done;
+                for (int64_t j = 0; j < m; j++) {
+                    int64_t v = c->wix[j];
                     int64_t g = dk2_find(c, c->h32[v], c->kp[j], c->kl[j]);
                     if (g < 0) {
-                        uint64_t h = dkh_hash(c->kp[j], c->kl[j]);
                         /* the same bytes: pass A's hash */
-                        if ((uint32_t)h != c->h32[v]) goto done;
-                        g = dk2_insert(c, h, c->kp[j], c->kl[j]);
+                        if ((uint32_t)c->kh[j] != c->h32[v]) goto done;
+                        g = dk2_insert(c, c->kh[j], c->kp[j], c->kl[j]);
                     }
                     if (g < 0) goto done;
-                    dk2_add(c, &c->grp[g].a, g, v, c->wsp[j], c->wsl[j]);
+                    dk2_add(c, &c->grp[g].a, g, v, c->sp[j], c->sl[j]);
                 }
                 if (kc) { ray_release(kc); kc = NULL; }
-                scratch_free(khdr); khdr = NULL;
             }
             ray_profile_tick("derived key: pass B, colliding keys");
         }
@@ -21537,6 +21908,8 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
 #endif
     }
 done:
+    /* counted when the fused passes answered, not when a later step fell back */
+    if (O && fused_any) atomic_fetch_add_explicit(&g_dk2_fused_runs, 1, memory_order_relaxed);
     if (kc) ray_release(kc);
     scratch_free(khdr);
     for (int p = 0; p < DKH_NPART; p++) { scratch_free(c->part[p].hdr); scratch_free(c->part[p].nhdr); }

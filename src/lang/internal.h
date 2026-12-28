@@ -885,6 +885,9 @@ void ray_key_range_rows_set_for_test(int64_t rows);
 /* Bits kept of the derived-key grouping's key hash (ops/query.c dkh_hash),
  * so distinct keys collide; 0 restores the full 64 bits. */
 void ray_derived_key_hash_bits_set_for_test(int bits);
+/* The two-pass derived-key grouping kept on its steps, the fused passes
+ * (ops/query.c dk2_fuse_*) off, until reset. */
+void ray_derived_key_fused_off_for_test(bool off);
 void ray_derived_key_slot_budget_set_for_test(uint64_t bytes);
 void ray_derived_key_mem_budget_set_for_test(int64_t bytes);
 void ray_select_if_coded_off_for_test(bool off);
