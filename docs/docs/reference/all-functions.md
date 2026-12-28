@@ -230,7 +230,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `filter` | Keep elements where boolean mask is true |
 | `find` | Find index of first occurrence; a date, time or timestamp finds one of another of those types by its instant, as `==` meets them |
 | `get` | Lookup key in dict or column in table |
-| `hconcat` | Combine two equal-height tables side by side (horizontal concat) |
+| `hconcat` | Combine two flat, equal-height tables side by side (horizontal concat) |
 | `identical` | Whole-value equality: same type, shape and contents; returns one boolean |
 | `in` | Membership test; a string in a list is one whole value; a date, time or timestamp meets one of another of those types by its instant, as `==` does |
 | `let` | Bind value to local variable (lexical scope); at the top level it binds a global, refused for a restricted caller |
@@ -252,7 +252,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `pow` | Power (x^y, returns f64; lowers in query expressions) |
 | `quantile` | Exact linear-interpolated quantile; probability is `0.0..1.0`; a vector of another type than numbers and temporals is a type error, empty or not |
 | `rand` | N random integers, uniform from 0 up to, not including, `max` (any positive I64); **deterministic**: the same sequence in every process, on every platform |
-| `remove` | Remove key from dictionary or column(s) from table |
+| `remove` | Remove a dictionary key or table columns named by a symbol, symbol vector, or symbol list |
 | `rotate` | Rotate left by N positions (negative rotates right) |
 | `row` | Extract single row from table as dict |
 | `scov` | Sample covariance over paired non-null numeric inputs |
@@ -856,8 +856,8 @@ Create and manipulate tables, dictionaries, and their metadata.
 | `cols` | unary | — | Get table column names | `(cols trades)` → `[sym price size time date]` |
 | `value` | unary | — | Get column data (table) or values (dict) | `(value d)` |
 | `get` | binary | — | Lookup key in dict or column in table | `(get d 'a)` → `1` |
-| `remove` | binary | — | Remove key from dictionary or column(s) from table | `(remove d 'a)` |
-| `hconcat` | binary | — | Combine two equal-height tables side by side (horizontal concat) | `(hconcat t1 t2)` |
+| `remove` | binary | — | Remove a dictionary key or table columns named by a symbol, symbol vector, or symbol list | `(remove d 'a)` |
+| `hconcat` | binary | — | Combine two flat, equal-height tables side by side (horizontal concat) | `(hconcat t1 t2)` |
 | `row` | binary | — | Extract single row from table as dict | `(row trades 0)` |
 | `meta` | unary | — | Table metadata as a dict: its type and its column count | `(meta trades)` |
 | `xcol` | binary | — | Rename table columns by full vector or {old: new} dict | `(xcol trades [ticker px sz tm dt])` |

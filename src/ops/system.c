@@ -1458,6 +1458,8 @@ ray_t* ray_remove_fn(ray_t* dict, ray_t* key) {
     if (dict && dict->type == RAY_TABLE) {
         int64_t ncols = ray_table_ncols(dict);
         if (key && key->type == -RAY_SYM) {
+            if ((uint64_t)key->i64 >= ray_sym_count())
+                return ray_error("domain", "remove: invalid symbol");
             int64_t drop_idx = -1;
             for (int64_t c = 0; c < ncols; c++) {
                 if (ray_table_col_name(dict, c) == key->i64) { drop_idx = c; break; }
@@ -1484,24 +1486,21 @@ ray_t* ray_remove_fn(ray_t* dict, ray_t* key) {
             ray_retain(dict);
             return dict;
         }
+        int64_t inline_ids[RAY_SYMPOS_SCAN];
+        int64_t* ids = dn <= RAY_SYMPOS_SCAN ? inline_ids
+                       : ray_alloc_raw((size_t)dn * sizeof(*ids));
+        if (!ids) return ray_error("oom", NULL);
+        ray_t* err = ray_table_read_symbols(key, "remove", ids);
         ray_sympos_t drop_set;
-        if (!ray_sympos_init(&drop_set, dn)) return ray_error("oom", NULL);
-        for (int64_t i = 0; i < dn; i++) {
-            int alloc = 0;
-            ray_t* e = collection_elem(key, i, &alloc);
-            if (!e || RAY_IS_ERR(e)) {
-                ray_sympos_free(&drop_set);
-                return e ? e : ray_error("oom", NULL);
+        if (!err) {
+            if (ray_sympos_init(&drop_set, dn)) {
+                for (int64_t i = 0; i < dn; i++) ray_sympos_add(&drop_set, ids[i], i);
+            } else {
+                err = ray_error("oom", NULL);
             }
-            bool ok = e->type == -RAY_SYM;
-            int64_t sym_id = ok ? e->i64 : 0;
-            if (alloc) ray_release(e);
-            if (!ok) {
-                ray_sympos_free(&drop_set);
-                return ray_error("type", "remove: table column(s) must be a symbol or symbol vector");
-            }
-            ray_sympos_add(&drop_set, sym_id, i);
         }
+        if (ids != inline_ids) ray_free_raw(ids);
+        if (err) return err;
         uint8_t* dropped = (uint8_t*)ray_alloc_raw((size_t)(ncols > 0 ? ncols : 1));
         if (!dropped) {
             ray_sympos_free(&drop_set);

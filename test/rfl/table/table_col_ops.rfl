@@ -5,6 +5,7 @@
 (cols (remove Tco 'b)) -- [a c]
 (at (remove Tco 'b) 'c) -- ['x 'y 'z]
 (cols (remove Tco [a c])) -- [b]
+(cols (remove Tco [a a c missing])) -- [b]
 (cols (remove Tco (list 'a 'c))) -- [b]
 (cols (remove Tco 'missing)) -- [a b c]
 (cols (remove Tco [a b c])) -- []
@@ -14,6 +15,7 @@
 (cols (xcol Tco {b: beta})) -- [a beta c]
 (at (xcol Tco {b: beta}) 'beta) -- [10 20 30]
 (cols (xcol Tco {a: x c: z})) -- [x b z]
+(cols (xcol Tco {a: b b: a})) -- [b a c]
 (cols (xcol Tco (dict [] []))) -- [a b c]
 (xcol Tco {a: b}) !- domain
 (xcol Tco {missing: z}) !- domain
@@ -46,3 +48,8 @@
 (first (cols TcoW_rn)) -- 'r0
 (last (cols TcoW_rn)) -- 'c63
 (xcol TcoW (dict (concat TcoW_drop ['missing]) (concat TcoW_new ['z]))) !- domain
+
+;; Prebuilt vector arguments should not allocate an atom per name.
+(set TcoW_rename (dict TcoW_drop TcoW_new))
+(< (at (.mem.ts (remove TcoW TcoW_drop)) 'alloc-count) 24) -- true
+(< (at (.mem.ts (xcol TcoW TcoW_rename)) 'alloc-count) 24) -- true

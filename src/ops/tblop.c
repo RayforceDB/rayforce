@@ -1119,6 +1119,34 @@ ray_t* ray_pivot_fn(ray_t** args, int64_t n) {
  * table schema utilities
  * ══════════════════════════════════════════ */
 
+ray_t* ray_table_read_symbols(ray_t* arg, const char* fn, int64_t* syms) {
+    int64_t n = arg->type == -RAY_SYM ? 1 : arg->len;
+    if (arg->type == RAY_SYM) {
+        int64_t bad;
+        if (!ray_sym_domain_runtime_ids(ray_sym_vec_domain(arg), ray_data(arg),
+                                        arg->attrs, n, syms, &bad))
+            return ray_error("oom", NULL);
+        if (bad >= 0)
+            return ray_error("domain", "%s: invalid symbol at index %lld", fn, (long long)bad);
+    } else if (arg->type == -RAY_SYM) {
+        syms[0] = arg->i64;
+    } else {
+        ray_t* const* elems = ray_data(arg);
+        for (int64_t i = 0; i < n; i++) {
+            ray_t* e = elems[i];
+            if (!e || e->type != -RAY_SYM)
+                return ray_error("type", "%s: expected symbol at index %lld, got %s",
+                                 fn, (long long)i, ray_type_name(e ? e->type : 0));
+            syms[i] = e->i64;
+        }
+    }
+    uint32_t count = ray_sym_count();
+    for (int64_t i = 0; i < n; i++)
+        if ((uint64_t)syms[i] >= count)
+            return ray_error("domain", "%s: invalid symbol at index %lld", fn, (long long)i);
+    return NULL;
+}
+
 static ray_t* table_sym_arg(ray_t* arg, const char* fn,
                             int64_t** out_syms, int64_t* out_n) {
     *out_syms = NULL;
@@ -1139,27 +1167,10 @@ static ray_t* table_sym_arg(ray_t* arg, const char* fn,
     int64_t* syms = (int64_t*)ray_alloc_raw((size_t)(n > 0 ? n : 1) * sizeof(int64_t));
     if (!syms) return ray_error("oom", NULL);
 
-    if (arg->type == -RAY_SYM) {
-        syms[0] = arg->i64;
-    } else {
-        for (int64_t i = 0; i < n; i++) {
-            int alloc = 0;
-            ray_t* e = collection_elem(arg, i, &alloc);
-            if (!e || RAY_IS_ERR(e)) {
-                ray_free_raw(syms);
-                return e ? e : ray_error("type", "%s: invalid symbol at index %lld",
-                                         fn, (long long)i);
-            }
-            if (e->type != -RAY_SYM) {
-                int8_t et = e->type;
-                if (alloc) ray_release(e);
-                ray_free_raw(syms);
-                return ray_error("type", "%s: expected symbol at index %lld, got %s",
-                                 fn, (long long)i, ray_type_name(et));
-            }
-            syms[i] = e->i64;
-            if (alloc) ray_release(e);
-        }
+    ray_t* err = ray_table_read_symbols(arg, fn, syms);
+    if (err) {
+        ray_free_raw(syms);
+        return err;
     }
 
     *out_syms = syms;
@@ -1270,42 +1281,35 @@ ray_t* ray_xcol_fn(ray_t* tbl, ray_t* names) {
         ray_t* dv = ray_dict_vals(names);
         int64_t dn = dk ? dk->len : 0;
         if (dn == 0) { ray_retain(tbl); return tbl; }
-        if (dk->type != RAY_SYM)
+        if (dk->type != RAY_SYM || !dv ||
+            (dv->type != RAY_SYM && dv->type != RAY_LIST))
             return ray_error("type", "xcol: rename dict keys and values must be symbols");
-        int64_t* syms = (int64_t*)ray_alloc_raw((size_t)(ncols > 0 ? ncols : 1) * sizeof(int64_t));
-        if (!syms) return ray_error("oom", NULL);
+
+        int64_t inline_ids[2 * RAY_SYMPOS_SCAN];
+        int64_t* ids = dn <= RAY_SYMPOS_SCAN ? inline_ids
+                       : ray_alloc_raw((size_t)dn * 2 * sizeof(*ids));
+        if (!ids) return ray_error("oom", NULL);
+        int64_t* new_ids = ids + dn;
+        ray_t* err = ray_table_read_symbols(dk, "xcol", ids);
+        if (!err) err = ray_table_read_symbols(dv, "xcol", new_ids);
+        int64_t* syms = NULL;
+        if (err) goto rename_done;
+
+        syms = ray_alloc_raw((size_t)(ncols > 0 ? ncols : 1) * sizeof(*syms));
+        if (!syms) { err = ray_error("oom", NULL); goto rename_done; }
         for (int64_t c = 0; c < ncols; c++) syms[c] = ray_table_col_name(tbl, c);
         bool use_map = (dn > 4 && ncols > RAY_SYMPOS_SCAN);
         ray_sympos_t col_map;
         if (use_map) {
             if (!ray_sympos_init(&col_map, ncols)) {
-                ray_free_raw(syms);
-                return ray_error("oom", NULL);
+                err = ray_error("oom", NULL);
+                goto rename_done;
             }
             for (int64_t c = 0; c < ncols; c++)
                 ray_sympos_add(&col_map, syms[c], c);
         }
         for (int64_t i = 0; i < dn; i++) {
-            int ka = 0, va = 0;
-            ray_t* k = collection_elem(dk, i, &ka);
-            ray_t* v = collection_elem(dv, i, &va);
-            if (!k || RAY_IS_ERR(k) || !v || RAY_IS_ERR(v)) {
-                ray_t* e = (k && RAY_IS_ERR(k)) ? k : (v && RAY_IS_ERR(v)) ? v : ray_error("oom", NULL);
-                if (k && k != e && ka) ray_release(k);
-                if (v && v != e) { if (RAY_IS_ERR(v)) ray_error_free(v); else if (va) ray_release(v); }
-                if (use_map) ray_sympos_free(&col_map);
-                ray_free_raw(syms);
-                return e;
-            }
-            bool ok = (k->type == -RAY_SYM && v->type == -RAY_SYM);
-            int64_t old_id = k->i64, new_id = v->i64;
-            if (ka) ray_release(k);
-            if (va) ray_release(v);
-            if (!ok) {
-                if (use_map) ray_sympos_free(&col_map);
-                ray_free_raw(syms);
-                return ray_error("type", "xcol: rename dict keys and values must be symbols");
-            }
+            int64_t old_id = ids[i];
             int64_t idx = -1;
             if (use_map) {
                 idx = ray_sympos_find(&col_map, old_id, NULL);
@@ -1315,15 +1319,16 @@ ray_t* ray_xcol_fn(ray_t* tbl, ray_t* names) {
                 }
             }
             if (idx < 0) {
-                if (use_map) ray_sympos_free(&col_map);
-                ray_free_raw(syms);
-                return ray_error("domain", "xcol: unknown table column");
+                err = ray_error("domain", "xcol: unknown table column");
+                break;
             }
-            syms[idx] = new_id;
+            syms[idx] = new_ids[i];
         }
         if (use_map) ray_sympos_free(&col_map);
-        ray_t* err = ray_names_check(syms, ncols, "xcol");
-        if (err) { ray_free_raw(syms); return err; }
+        if (!err) err = ray_names_check(syms, ncols, "xcol");
+rename_done:
+        if (ids != inline_ids) ray_free_raw(ids);
+        if (err) { if (syms) ray_free_raw(syms); return err; }
         ray_t* out = ray_table_new(ncols);
         if (!out || RAY_IS_ERR(out)) { ray_free_raw(syms); return out ? out : ray_error("oom", NULL); }
         for (int64_t c = 0; c < ncols; c++) {

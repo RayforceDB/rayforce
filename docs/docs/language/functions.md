@@ -311,8 +311,8 @@ The time-series vector functions above are lazy-aware DAG operations for vector 
 | `value` | unary | Get column data (table) or values (dict) | `(value trades)` |
 | `dict` | binary | Create dictionary from evaluated keys and values vectors. A value vector needs a value for every key (`length` otherwise); a list leaves the rest null, and values past the last key are dropped | `(dict [a b] [1 2])` |
 | `get` | binary | Lookup key in dict or column in table | `(get d 'a)` → `1` |
-| `remove` | binary | Remove key from dictionary or column(s) from table | `(remove d 'a)` |
-| `hconcat` | binary | Combine two equal-height tables side by side (horizontal concat) | `(hconcat t1 t2)` |
+| `remove` | binary | Remove a dictionary key or table columns named by a symbol, symbol vector, or symbol list | `(remove d 'a)` |
+| `hconcat` | binary | Combine two flat, equal-height tables side by side (horizontal concat) | `(hconcat t1 t2)` |
 | `row` | binary | Extract single row from table as dict | `(row trades 0)` |
 | `meta` | unary | Table metadata as a dict: its type and its column count | `(meta trades)` |
 | `xcol` | binary | Rename table columns by full vector or {old: new} dict | `(xcol trades [ticker px sz])` |
