@@ -4140,7 +4140,19 @@ compile_if_typed(ray_graph_t* g, ray_t** a, int64_t nargs, ray_op_t* c, ray_op_t
 static bool dag_op_is_list_result_at(ray_graph_t* g, ray_op_t* op, int depth) {
     if (!g || !op || depth > 64) return false;
     if (if_branch_is_list_shift(g, op)) return true;
-    if ((op->opcode == OP_SCAN || op->opcode == OP_CONST) && op->out_type == RAY_LIST) return true;
+    if (op->opcode == OP_SCAN) {
+        if ((op->flags & OP_FLAG_INVALID_SCAN) || !g->table) return false;
+        ray_op_ext_t* ext = find_ext(g, op->id);
+        ray_col_meta_t m;
+        return ext && ray_table_col_meta(g->table, ext->sym, &m) &&
+               (m.type == RAY_LIST ||
+                (RAY_IS_PARTED(m.type) && RAY_PARTED_BASETYPE(m.type) == RAY_LIST));
+    }
+    if (op->opcode == OP_CONST) {
+        ray_op_ext_t* ext = find_ext(g, op->id);
+        return ext && ext->literal &&
+               (ext->literal->type == RAY_LIST || ext->literal->type == RAY_DICT);
+    }
     switch (op->opcode) {
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_IDIV: case OP_MOD:
         return (op->arity >= 1 && dag_op_is_list_result_at(g, &g->nodes[op->in_id[0]], depth + 1)) ||
@@ -4158,6 +4170,7 @@ static bool dag_op_is_list_result_at(ray_graph_t* g, ray_op_t* op, int depth) {
 }
 
 static bool dag_op_is_list_result(ray_graph_t* g, ray_op_t* op) {
+    if (!g || !op || graph_has_invalid_scan(g)) return false;
     return dag_op_is_list_result_at(g, op, 0);
 }
 
