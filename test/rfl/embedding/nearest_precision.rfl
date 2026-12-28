@@ -23,6 +23,14 @@
 (> (at (at R 'd) 1) 0.0) -- true
 (at (at (select {from: U where: (> id 0) nearest: (.emb.knn vec Q 'l2) take: 1}) 'id) 0) -- 2
 
+;; Exclude the exact match. The closest remaining row must have nonzero distance.
+(set K (.emb.knn (take W 2) Q 2 'l2))
+(at K '_rowid) -- [1 0]
+(set R (select {from: U where: (< id 2) nearest: (.emb.knn vec Q 'l2) take: 2 id: id d: _dist}))
+(at R 'id) -- (at K '_rowid)
+(at R 'd) -- (at K '_dist)
+(> (at (at R 'd) 0) 0.0) -- true
+
 ;; Integer inputs also have a double representation. Only an explicit
 ;; cast should lose the low bit at 2^24.
 (set I (table [id vec] (list [0 1] (list [16777216 0] [16777217 0]))))
