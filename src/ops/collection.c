@@ -9341,7 +9341,7 @@ ray_t* ts_moving_fn(ray_t* n, ray_t* x, uint16_t opcode) {
 }
 
 /* The row count of lag and lead, as a call or a window's funcs: gives it: an
- * I64, I32 or I16 atom, not null, 1 or more; a lazy one is worked out first.
+ * I64, I32 or I16 atom, not null, 0 or more; a lazy one is worked out first.
  * NULL with *out set, or the error, which names the caller `who`. */
 ray_t* ray_shift_rows_arg(ray_t* c, const char* who, int64_t* out) {
     ray_t* own = NULL;
@@ -9359,15 +9359,16 @@ ray_t* ray_shift_rows_arg(ray_t* c, const char* who, int64_t* out) {
         default: ok = false;
     }
     if (own) ray_release(own);
-    if (!ok) return ray_error("domain", "%s takes a positive integer row count", who);
-    if (rows < 1) return ray_error("range", "%s moves by 1 row or more", who);
+    if (!ok) return ray_error("domain", "%s takes a non-negative integer row count", who);
+    if (rows < 0) return ray_error("range", "%s moves by 0 rows or more", who);
     *out = rows;
     return NULL;
 }
 
 /* (lag x) and (lead x) move x one row; (lag x n) and (lead x n) move it n
- * rows, n a positive integer.  One row starts or extends a lazy chain; any
- * other count is answered at once. */
+ * rows, n a non-negative integer (0 returns the input unchanged).  One row
+ * starts or extends a lazy chain; any other non-zero count is answered at
+ * once. */
 static ray_t* ts_shift_fn(ray_t** args, int64_t n, bool lead) {
     const char* name = lead ? "lead" : "lag";
     if (n < 1 || n > 2) return ray_sig_arity(name, "1 or 2", (int)n);
@@ -9376,6 +9377,14 @@ static ray_t* ts_shift_fn(ray_t** args, int64_t n, bool lead) {
     if (n == 2) {
         ray_t* err = ray_shift_rows_arg(args[1], name, &rows);
         if (err) return err;
+    }
+    if (rows == 0) {
+        if (ray_is_lazy(x)) return ray_lazy_shift_zero(x, name);
+        if (ray_is_vec(x) || (x && x->type == RAY_LIST)) {
+            ray_retain(x);
+            return x;
+        }
+        return ray_error("type", "%s expects a vector input, got %s", name, ray_type_name(x ? x->type : 0));
     }
     if (rows == 1) {
         if (ray_is_lazy(x)) return ray_lazy_append(x, lead ? OP_LEAD : OP_LAG);

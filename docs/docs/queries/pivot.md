@@ -227,11 +227,12 @@ Window `sum` and `avg` raise a `type` error on STR, GUID and LIST columns.
 Use `count` to count rows in the frame.
 
 `funcs:` also takes `lag` and `lead`: the value one row back or ahead in the
-partition's order, or `n` rows away with a second argument. The result keeps
+partition's order, or `n` rows away with a second argument (0 returns the
+column unchanged). The result keeps
 the value column's type and is null where the partition has no such row.
 `frame:` does not bear on them. The count is evaluated once, as the direct
 call's argument is: a literal, a global, a call such as `(+ 1 1)` or a
-lambda's parameter, with the direct call's errors (`range` below 1, `domain`
+lambda's parameter, with the direct call's errors (`range` below 0, `domain`
 for a null or a count that is no integer, `arity` for a third argument); a
 count that reads a column of the table is a `domain` error:
 

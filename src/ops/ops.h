@@ -683,6 +683,7 @@ static inline bool agg_is_truth_agg(uint16_t op) {
 #define RAY_WIN_COUNT         8
 #define RAY_WIN_LAG           9
 #define RAY_WIN_LEAD         10
+#define RAY_WIN_SHIFT_ZERO  (-1)
 #define RAY_WIN_FIRST_VALUE  11
 #define RAY_WIN_LAST_VALUE   12
 #define RAY_WIN_NTH_VALUE   13
@@ -1494,6 +1495,12 @@ ray_t* ray_execute(ray_graph_t* g, ray_op_t* root);
 #define RAY_LAZY_OP(p)    (*(ray_op_t**)(((p)->aux) + 8))
 
 ray_op_t* ray_graph_input_vec(ray_graph_t* g, ray_t* vec);
+/* Validate a lazy handle as the input to a zero-row lag/lead shift.
+ * Preserves known vector/list lazy handles without materializing; materializes
+ * unknown/scalar handles to reject non-vector results with a type error.
+ * Returns an owned value/handle or an owned error. */
+ray_t*    ray_lazy_shift_zero(ray_t* lazy, const char* name);
+
 ray_t*    ray_lazy_wrap(ray_graph_t* g, ray_op_t* op);
 ray_t*    ray_lazy_append(ray_t* lazy, uint16_t opcode);
 
