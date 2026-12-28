@@ -506,6 +506,7 @@ ray_t* ray_try_handle(ray_t* handler, ray_t* err_val);
  * cannot be built.  The callback of `.ipc.send.cb` gets an error so. */
 ray_t* ray_error_value(ray_t* err);
 ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b);
+ray_t* call_fn2_strict(ray_t* fn, ray_t* a, ray_t* b);
 ray_t* gather_by_idx(ray_t* vec, int64_t* idx, int64_t n);
 ray_t* ray_sort(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
                 uint8_t n_cols, int64_t nrows);

@@ -38,3 +38,15 @@
 (set dm_k (til 4096))
 (set dm_4k (dict dm_k (til 4096)))
 (sum (value (modify dm_4k dm_k + 1))) -- (sum (+ (til 4096) 1))
+;; Binary callbacks must accept both arguments.
+(modify dm_d 'a neg 5) !- arity
+(modify dm_d [a b] neg 5) !- arity
+(modify dm_t 'v neg 5) !- arity
+(modify dm_d 'a max 5) -- {a:5 b:2 c:3}
+;; Batch lookup uses the same numeric equality as scalar lookup.
+(modify (dict [1 2] [10 20]) [2.0] + 5) -- (dict [1 2] [10 25])
+;; Lazy callback results are materialized before being stored.
+(set dm_nested (dict [a b] (list [1 2 2] [2 3 4])))
+(sum (value (modify dm_nested [a b] (fn [x] (count (distinct x)))))) -- 5
+(sum (value (modify dm_nested [a b] (fn [x y] (+ y (count (distinct x)))) 1))) -- 7
+(at (modify dm_t 'v (fn [x y] (reverse (+ x y))) 5) 'v) -- [25 15]

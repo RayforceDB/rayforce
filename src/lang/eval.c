@@ -4866,7 +4866,7 @@ ray_t* call_fn1(ray_t* fn, ray_t* arg) {
 }
 
 /* Helper: call a function object with 2 args. Does not release fn or args. */
-ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
+static ray_t* call_fn2_impl(ray_t* fn, ray_t* a, ray_t* b, bool strict) {
     if (fn_is_restricted(fn)) return ray_error("access", "restricted");
     ray_binary_fn bin = NULL;
     uint16_t dag_op = 0;
@@ -4935,6 +4935,7 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
             if (owned_b) ray_release(lb);
             return out;
         }
+        if (strict) return ray_error("arity", "call: unary function expects one argument");
         /* Legacy helper behavior for unary functions without an overload. */
         return f(a);
     }
@@ -4943,6 +4944,15 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
         return call_vary_values(fn, args, 2);
     }
     return ray_error("type", "call: expected a callable function, got %s", ray_type_name(fn->type));
+}
+
+
+ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
+    return call_fn2_impl(fn, a, b, false);
+}
+
+ray_t* call_fn2_strict(ray_t* fn, ray_t* a, ray_t* b) {
+    return call_fn2_impl(fn, a, b, true);
 }
 
 
