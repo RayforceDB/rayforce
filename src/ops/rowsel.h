@@ -231,8 +231,8 @@ typedef struct {
     int64_t   total_pass;  /* passing rows (ALL + MIX) across segments  */
     bool      oom;         /* an array failed to allocate: the emits do
                             * nothing and finish answers NULL           */
-    bool      in_slab;     /* seg_flags/seg_off lie in a shared slab    */
-    void*     slab;        /* the shared slab, on the first builder only */
+    bool      lazy;        /* seg_flags/seg_off are one allocation, made
+                            * at the first segment that keeps a row     */
 } rowsel_builder_t;
 
 /* Initialize a builder to cover `n_segs` segments.  Allocates
@@ -244,10 +244,10 @@ void rowsel_builder_init(rowsel_builder_t* b, uint32_t n_segs);
 
 /* Initialize n builders over n_segs segments in order: builder i covers
  * grain_segs segments (the last the rest), or, grain_segs 0, segments
- * [n_segs*i/n, n_segs*(i+1)/n).  Their seg_flags/seg_off share one
- * allocation and each idx[] is allocated at its first MIX segment, by the
- * task that emits it, so many builders cost one allocation here.  A slab
- * that fails to allocate marks every builder oom. */
+ * [n_segs*i/n, n_segs*(i+1)/n).  Nothing is allocated here: a builder's
+ * arrays are allocated by the task that emits its first segment keeping a
+ * row (its idx[] at its first MIX one), so a builder of no kept row costs
+ * no allocation, and thousands of builders none on the caller. */
 void rowsel_builders_init(rowsel_builder_t* b, uint32_t n, int64_t n_segs,
                           uint32_t grain_segs);
 

@@ -622,12 +622,13 @@ static test_result_t test_rowsel_emit_runs_equiv(void) {
     PASS();
 }
 
-/* Builders from rowsel_builders_init (one shared slab; grain 8 segments,
- * and an even split) stitch to the selection one builder makes of the same
- * bools: over 2^22 indices, so the stitch runs in parallel, each task
- * copying and freeing its builders' indices; a cancel at that dispatch
- * stitches on the caller instead.  NONE, ALL and MIX segments, a short
- * last morsel, a builder of no index. */
+/* Builders from rowsel_builders_init (arrays allocated at their first
+ * kept row; grain 8 segments, and an even split) stitch to the selection
+ * one builder makes of the same bools: over 2^22 indices, so the stitch
+ * runs in parallel, each task copying and freeing its builders' indices; a
+ * cancel at that dispatch stitches on the caller instead.  NONE, ALL and
+ * MIX segments, a short last morsel, a builder of no kept row (no arrays)
+ * and one of no index. */
 static test_result_t test_rowsel_builders_stitch(void) {
     ray_heap_init();
     ray_pool_destroy();
@@ -678,7 +679,7 @@ static test_result_t test_rowsel_builders_stitch(void) {
         TEST_ASSERT_FMT(memcmp(ray_rowsel_idx(got), ray_rowsel_idx(ref), (size_t)ic * sizeof(uint16_t)) == 0,
                         "cfg %zu idx", k);
         for (uint32_t w = 0; w < cfg[k].n; w++)
-            TEST_ASSERT_FMT(!b[w].idx && !b[w].seg_flags && !b[w].slab, "cfg %zu builder %u kept an array", k, w);
+            TEST_ASSERT_FMT(!b[w].idx && !b[w].seg_flags, "cfg %zu builder %u kept an array", k, w);
         ray_rowsel_release(got);
     }
     ray_release(bh);
