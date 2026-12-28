@@ -385,6 +385,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `apply` | `(apply f a b)` calls `f` on the elements of two collections taken in step, `f(a_0, b_0)`, `f(a_1, b_1)`, ...; the result is as long as the shorter one |
 | `asof-join` | As-of join — match most recent preceding value. Keys come first, last key is the time key |
 | `assert-fact` | Append a triple (e, a, v) to the EAV table |
+| `converge` | Iterate fn from x until fixed point, for n steps, or while pred holds |
 | `datoms` | Create an empty EAV table |
 | `del` | Unbind one variable or dotted-path leaf and return `0`; deleting the last leaf of a dotted path removes the intermediate dicts too. Extra arguments raise `arity` |
 | `delete` | Remove the rows a predicate matches: `{from: 't where: p}` removes them in place, `{from: t where: p}` returns a new table. Both clauses are required |
@@ -615,6 +616,7 @@ Functions that take other functions as arguments for mapping, folding, and filte
 | `fold` | variadic | — | Reduce with a function, from an initial value or else the first element | `(fold + 0 [1 2 3])` → `6` |
 | `fold-left` | variadic | — | Left-associative fold | `(fold-left - 10 [1 2 3])` → `4` |
 | `fold-while` | variadic | — | Fold that stops when the accumulator fails pred | `(fold-while (fn [a] (< a 100)) + 0 (til 1000))` → `105` |
+| `converge` | variadic | — | Iterate fn from x until fixed point, for n steps, or while pred holds | `(converge 5 (fn [x] (* x 2)) 1)` → `32` |
 | `fold-right` | variadic | — | Right-associative fold | `(fold-right - 10 [1 2 3])` → `-8` |
 | `scan` | variadic | — | Running fold (all intermediate results) | `(scan + (enlist 1 2 3))` → `[1 3 6]` |
 | `scan-left` | variadic | — | Left-to-right running fold | `(scan-left + (enlist 1 2 3))` → `[1 3 6]` |

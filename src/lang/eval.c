@@ -10058,6 +10058,7 @@ static void ray_register_builtins(void) {
     /* Directional fold/scan variants */
     register_vary("fold-left",   RAY_FN_NONE, ray_fold_left_fn);
     register_vary("fold-while",  RAY_FN_NONE, ray_fold_while_fn);
+    register_vary("converge",    RAY_FN_NONE, ray_converge_fn);
     register_vary("fold-right",  RAY_FN_NONE, ray_fold_right_fn);
     register_vary("scan-left",   RAY_FN_NONE, ray_scan_left_fn);
     register_vary("scan-right",  RAY_FN_NONE, ray_scan_right_fn);
