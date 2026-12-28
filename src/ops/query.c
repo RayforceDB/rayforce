@@ -37947,7 +37947,7 @@ static sum_scope_t sum_arg_scope(sum_scope_t scope, const void* fp, int64_t i, i
 /* #3337. Follow arithmetic to an inner reduction. A constructor reading
  * a row still belongs to the per-row evaluator (#2735), even underneath
  * an inner aggregate. Do not look through helpers for reductions. */
-enum { ARITH_REDUCTION = 1, ROW_ENLIST = 2 };
+enum { ARITH_REDUCTION = 1, ROW_ENLIST = 2, ARITH_COLUMN = 8 };
 static int64_t select_arith_walk(ray_t* e, int64_t arithmetic, void* arg) {
     if (!e || e->type != RAY_LIST || e->len < 2 || (e->attrs & ATTR_QUOTED)) return 0;
     ray_t* tbl = arg;
@@ -37958,19 +37958,31 @@ static int64_t select_arith_walk(ray_t* e, int64_t arithmetic, void* arg) {
     if (fp == (const void*)ray_enlist_fn && expr_refs_row_column(e, tbl)) return ROW_ENLIST;
     bool follow = arithmetic && sum_arg_scope(SUM_OUTPUT, fp, 1, e->len) == SUM_OPERAND;
     int flags = arithmetic && e->len == 2 && agg_kernel_of_fn(fn) ? ARITH_REDUCTION : 0;
+    if (flags && expr_refs_any_column(es[1], tbl)) flags |= ARITH_COLUMN;
     for (int64_t i = 1; i < e->len; i++)
         flags |= form_shared(es[i]) ? form_once(es[i], tbl, follow, select_arith_walk, tbl)
                                     : select_arith_walk(es[i], follow, tbl);
     return flags;
 }
 
+/* #3340. Every other outer reducer but sum (#3325) reads the retained
+ * value once per kept row too, when an inner reduction reads a column.
+ * One of a literal alone keeps the per-row pass: (count 'ab) is 1 there
+ * (#3310), though the whole evaluation counts the kept rows. */
+static bool select_arith_outer(uint16_t op) {
+    return op == OP_FIRST || op == OP_LAST || (op != OP_SUM && row_reduction_outer(op));
+}
+
 static bool select_arith_spread(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
     ray_t** es = ray_data(e);
     uint16_t op = agg_kernel_of_fn(fv_head_builtin(e, tbl));
-    if ((op != OP_COUNT && op != OP_PROD) || query_head_bound(es[0]->i64)) return false;
+    if (!select_arith_outer(op) || query_head_bound(es[0]->i64)) return false;
     ray_t* a = es[1];
-    return a->type == RAY_LIST && !is_agg_expr(a) && select_arith_walk(a, true, tbl) == ARITH_REDUCTION;
+    if (a->type != RAY_LIST || is_agg_expr(a)) return false;
+    int64_t flags = select_arith_walk(a, true, tbl);
+    if ((flags & ROW_ENLIST) || !(flags & ARITH_REDUCTION)) return false;
+    return op == OP_COUNT || op == OP_PROD || (flags & ARITH_COLUMN);
 }
 
 static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed);
@@ -57623,8 +57635,17 @@ static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t 
     if (x && !RAY_IS_ERR(x)) {
         /* Inspect the computed inner value before med can reject a temporal
          * atom or avg can pass it through. Other types keep the direct call. */
+        uint16_t op = agg_kernel_of_fn(fn);
+        r = NULL;
         if (computed) r = dag_type_is_temporal(-x->type) ? temporal_reduction_f64(x) : NULL;
-        else r = select_nested_reduce(agg_kernel_of_fn(fn), x, nrows);
+        else if (row_reduction_spreads(op)) r = select_nested_reduce(op, x, nrows);
+        else if (x->type < 0 && x->type != -RAY_STR && agg_type_admitted(op, -x->type)) {
+            /* #3340. avg, med, min, max, first and last of one value
+             * repeated over the kept rows give what they give of it once,
+             * and of no rows what they give of an empty vector. */
+            x = scalar_atom_rows(x, nrows ? 1 : 0);
+            if (RAY_IS_ERR(x)) { ray_release(fn); return x; }
+        }
         if (!r) {
             /* A direct builtin call on a vector cell can defer its reduction. */
             r = ray_sig_note(ray_fn_name(fn), ((ray_unary_fn)(uintptr_t)fn->i64)(x));
