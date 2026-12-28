@@ -4268,6 +4268,36 @@ lost: `(sum (H)) k: 7` gave `[5 5 5 5]`, one row per kept row, `(count (H))`
 gave `[1 1 1 1]` and no kept row gave no row. For that per-row value, write
 the helper's call without the aggregate, `r: (H) k: 7`.
 
+A helper the planner leaves as a call (one with an effect, or with
+statements it does not open), held by a global, by a local such as a
+function's parameter, or written as a `fn` in the call, whose arguments only
+read the rows, with no aggregate, helper call, effect or vector literal in
+them, runs once over the kept columns in a keyless `select`, alone, beside a
+literal or a column and under arithmetic (`+`, `-`, `*`, `/`, `neg`, `abs`
+and their kin, not inside an `if`) alike
+([#3365](https://github.com/RayforceDB/rayforce/issues/3365)).
+This holds for `sum`, `prod`, `count`, `avg`, `med`, `min`, `max`, `var`
+and `stddev`. A vector it returns is reduced as it stands. An atom it returns
+stands for every kept row, as a pure helper's does (below). An atom the
+aggregate does not admit, such as a symbol or text under `sum`, raises
+`type`. With `n` starting at `0`, `E1` written
+`(fn [x] (do (set n (+ n 1)) (+ x n)))` and `v` = `[1 2 3 4]`,
+`(sum (E1 v))` is `14` after one call on `[1 2 3 4]`. A `where:` keeping
+`[3 4]` gives `9` after one call on them. No kept rows, or an empty table,
+gives `0` after one call on the empty column. With `F` written
+`(fn [x] (do (set n (+ n 1)) (first x)))`, `(sum (F v))` is `4`, the
+same as for a helper without the counter, and `(+ 0 (sum (F v)))` is `4`
+too. A `count` of any atom it returns, text included, is the kept rows.
+An error the helper raises is raised after its one call. `by:`, `update`, `first` and `last`, a helper
+the planner writes in place, a zero-argument helper (above) and an argument
+holding an aggregate keep their rules. Until 2026-12 such a helper ran once
+per row when it was the only output: `(sum (E1 v))` gave `20` after four
+calls, and `(sum (F v))` gave `10`. Beside `k: 7` or under arithmetic it
+ran once, and its atom counted only once (`1`, and `(count (ST v))` with
+`ST` giving `"ab"` counted the text's `2`). To keep one call per row, map
+the helper explicitly: `(sum (map E1 v))` is `20` after four calls, and
+`(sum (map F v))` is `10`, on every route.
+
 A scalar that a helper the planner does not inline returns stands for every
 row too, here and under
 `by:`, where it stands for each row of the group: with `hq` giving the
