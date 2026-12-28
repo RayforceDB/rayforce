@@ -54,7 +54,7 @@ static const ray_sig_entry_t sigs[] = {
      "Addition"},
     {"-", "(- <left: num, date, time, timestamp or timespan> <right: the same kinds>)",
      "Subtraction"},
-    {"*", "(* <left: num or timespan> <right: num or timespan>)",
+    {"*", "(* <left: num, timespan or dict> <right: num, timespan or dict>)",
      "Multiplication"},
     {"/", "(/ <left: num or timespan> <right: num>)",
      "Float division (always returns f64)"},

@@ -21,8 +21,10 @@
  *   SOFTWARE.
  */
 
+#include "core/platform.h"
 #include "lang/internal.h"
 #include "ops/ops.h"
+#include "table/dict.h"
 
 /* Arithmetic builtins (atom-only).
  * Vector dispatch goes through the DAG executor. */
@@ -242,7 +244,84 @@ ray_t* ray_sub_fn(ray_t* a, ray_t* b) {
     return make_typed_int(rt, (int64_t)((uint64_t)la - (uint64_t)lb));
 }
 
+static ray_t* multiply_dict(ray_t* a, ray_t* b) {
+    if (RAY_UNLIKELY(ray_stack_short()))
+        return ray_error("limit", "value nested too deep for this thread's stack");
+    bool left_dict = a->type == RAY_DICT;
+    bool right_dict = b->type == RAY_DICT;
+    if ((!left_dict && !is_numeric(a)) || (!right_dict && !is_numeric(b)))
+        return ray_error("type", "multiply: dictionary operand requires a numeric scalar or dictionary");
+
+    ray_t* combined;
+    if (left_dict && right_dict) combined = ray_dict_merge(a, b);
+    else {
+        combined = left_dict ? a : b;
+        ray_retain(combined);
+    }
+    if (!combined || RAY_IS_ERR(combined)) return combined ? combined : ray_error("oom", NULL);
+
+    ray_t* keys = ray_dict_keys(combined);
+    ray_t* values = ray_list_new(keys->len);
+    if (!values || RAY_IS_ERR(values)) {
+        ray_release(combined);
+        return values ? values : ray_error("oom", NULL);
+    }
+    for (int64_t i = 0; i < keys->len; i++) {
+        int allocated = 0;
+        ray_t* key = collection_elem(keys, i, &allocated);
+        if (!key || RAY_IS_ERR(key)) {
+            ray_release(values);
+            ray_release(combined);
+            return key ? key : ray_error("oom", NULL);
+        }
+        ray_t* left = left_dict ? ray_dict_get(a, key) : a;
+        ray_t* right = right_dict ? ray_dict_get(b, key) : b;
+        if (allocated) ray_release(key);
+        if ((left && RAY_IS_ERR(left)) || (right && RAY_IS_ERR(right))) {
+            ray_t* error = left && RAY_IS_ERR(left) ? left : right;
+            if (left_dict && left && left != error) ray_release(left);
+            if (right_dict && right && right != error) {
+                if (RAY_IS_ERR(right)) ray_error_free(right);
+                else ray_release(right);
+            }
+            ray_release(values);
+            ray_release(combined);
+            return error;
+        }
+        ray_t* result;
+        if (!left || !right) {
+            ray_t* one = ray_i64(1);
+            if (!one || RAY_IS_ERR(one)) result = one;
+            else {
+                result = atomic_map_binary_op(ray_mul_fn, OP_MUL,
+                                              left ? left : one,
+                                              right ? right : one);
+                ray_release(one);
+            }
+        } else {
+            result = atomic_map_binary_op(ray_mul_fn, OP_MUL, left, right);
+        }
+        if (left_dict && left) ray_release(left);
+        if (right_dict && right) ray_release(right);
+        if (!result || RAY_IS_ERR(result)) {
+            ray_release(values);
+            ray_release(combined);
+            return result ? result : ray_error("oom", NULL);
+        }
+        values = ray_list_append_take(values, result);
+        ray_release(result);
+        if (!values || RAY_IS_ERR(values)) {
+            ray_release(combined);
+            return values ? values : ray_error("oom", NULL);
+        }
+    }
+    ray_retain(keys);
+    ray_release(combined);
+    return ray_dict_new(keys, values);
+}
+
 ray_t* ray_mul_fn(ray_t* a, ray_t* b) {
+    if (a->type == RAY_DICT || b->type == RAY_DICT) return multiply_dict(a, b);
     if (ray_has_timespan(a) || ray_has_timespan(b)) return ray_timespan_binary(OP_MUL, a, b);
     if ((a && RAY_IS_PARTED(a->type)) || (b && RAY_IS_PARTED(b->type)))
         return atomic_map_binary_op(ray_mul_fn, OP_MUL, a, b);

@@ -1,0 +1,19 @@
+;; Match keys rather than positions and preserve the left key order.
+(set dm_a (dict [a b] [1 2]))
+(set dm_b (dict [b a] [4 3]))
+(* dm_a dm_b) -- {a:3 b:8}
+(* dm_a (dict [b c] [4 3])) -- {a:1 b:8 c:3}
+(key (* dm_a (dict [b c] [4 3]))) -- [a b c]
+(* 2 dm_a) -- {a:2 b:4}
+(* dm_a 2) -- {a:2 b:4}
+(* (dict [] []) (dict [a] [3])) -- {a:3}
+(* (dict [a] [0Nl]) (dict [a] [2])) -- {a:0Nl}
+(* (dict [1 2] [2 3]) (dict [2 3] [5 7])) -- (dict [1 2 3] [2 15 7])
+(do (let f *) (f dm_a dm_b)) -- {a:3 b:8}
+(* (dict [a] (enlist [1 2])) (dict [a] (enlist [3 4]))) -- (dict [a] (enlist [3 8]))
+(* (dict [a] (enlist "bad")) (dict [] [])) !- type
+(* (dict [a] (enlist (dict [x] [2]))) (dict [a] (enlist (dict [x] [4])))) -- {a:{x:8}}
+((fn [x y] (* x y)) dm_a dm_b) -- {a:3 b:8}
+(* (dict [a] [2]) (dict [a] [0.5])) -- {a:1.0}
+(set dm_table (table [v] (enlist [1 2])))
+(at (select {r: (* dm_a dm_b) from: dm_table}) 'r) -- (list {a:3 b:8} {a:3 b:8})

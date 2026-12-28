@@ -6,6 +6,18 @@ All numeric, logical, aggregation, ordering, generation, and higher-order operat
 
 Arithmetic operations work on scalars and auto-map element-wise over vectors. Numeric typed-vector calls and query expressions lower to morsel-based DAG kernels where available.
 
+### Dictionary multiplication
+
+`*` multiplies dictionary values by key. The result contains the left keys in
+order, followed by keys found only on the right. A missing value is treated as
+`1`. A numeric scalar multiplies every value on either side. Values use the
+usual multiplication and null rules, including nested collections.
+
+```lisp
+(* (dict [a b] [1 2]) (dict [b c] [4 3]))  ;; {a:1 b:8 c:3}
+(* 2 (dict [a b] [1 2]))                    ;; {a:2 b:4}
+```
+
 ### Result types { #result-types }
 
 `+`, `-`, `*`, `div`, `%` and the two-argument `min` and `max` take their result type from one promotion table. It depends only on the two operand types, so swapping the operands gives the same type, and so does every way of evaluating the call: atoms, vectors, an atom beside a vector, and columns in `select`, `select` with `where:`, `select` with `by:` (each group's vector), `update` and `update` with `by:`.
