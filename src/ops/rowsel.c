@@ -278,6 +278,8 @@ void rowsel_builder_init(rowsel_builder_t* b, uint32_t n_segs) {
     b->idx        = (uint16_t*)ray_alloc_raw((size_t)b->idx_cap * sizeof(uint16_t));
     b->idx_len    = 0;
     b->total_pass = 0;
+    b->in_slab    = false;
+    b->slab       = NULL;
     /* An array that failed to allocate marks the builder oom: the emits do
      * nothing and finish answers NULL, which its callers take as oom (an
      * assert would compile away under -DNDEBUG, #652). */
@@ -287,10 +289,30 @@ void rowsel_builder_init(rowsel_builder_t* b, uint32_t n_segs) {
     b->seg_off[0] = 0;
 }
 
+void rowsel_builders_init(rowsel_builder_t* b, uint32_t n, int64_t n_segs,
+                          uint32_t grain_segs) {
+    /* seg_flags of all builders, then their seg_off: n_segs + n entries */
+    const size_t fl = ((size_t)n_segs + 7) & ~(size_t)7;
+    uint8_t* slab = (uint8_t*)ray_calloc_raw(fl + ((size_t)n_segs + n) * sizeof(uint32_t));
+    uint8_t*  fp = slab;
+    uint32_t* op = slab ? (uint32_t*)(slab + fl) : NULL;
+    int64_t s0 = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        int64_t s1 = grain_segs ? s0 + grain_segs : n_segs * (int64_t)(i + 1) / n;
+        if (s1 > n_segs || i + 1 == n) s1 = n_segs;
+        const uint32_t segs = (uint32_t)(s1 - s0);
+        b[i] = (rowsel_builder_t){ .n_segs = segs, .in_slab = true, .oom = !slab,
+                                   .seg_flags = slab ? fp : NULL, .seg_off = op };
+        if (slab) { fp += segs; op += segs + 1; }
+        s0 = s1;
+    }
+    if (n) b[0].slab = slab;
+}
+
 /* idx[] room for `need` entries; false (the builder oom) when it cannot grow */
 static bool rowsel_builder_reserve(rowsel_builder_t* b, uint32_t need) {
     if (need <= b->idx_cap) return true;
-    uint32_t newcap = b->idx_cap ? b->idx_cap : 8u;
+    uint32_t newcap = b->idx_cap ? b->idx_cap : 64u;
     while (newcap < need) newcap *= 2u;
     uint16_t* grown = (uint16_t*)ray_realloc_raw(b->idx, (size_t)newcap * sizeof(uint16_t));
     if (!grown) { b->oom = true; return false; }   /* b->idx stays, finish frees it */
@@ -387,6 +409,84 @@ void rowsel_emit_runs(rowsel_builder_t* b, uint32_t seg, const uint16_t* ends,
     b->seg_off[seg + 1] = b->idx_len;
 }
 
+void rowsel_emit_list(rowsel_builder_t* b, uint32_t seg, const uint16_t* ix,
+                      uint32_t cnt, int64_t n) {
+    if (b->oom) return;
+    assert(seg < b->n_segs && "rowsel_emit_list: seg is not builder-local");
+    b->seg_off[seg] = b->idx_len;
+    b->total_pass += cnt;
+    /* rowsel_emit_segment's NONE / ALL / MIX classification */
+    if (cnt == 0) {
+        b->seg_flags[seg] = RAY_SEL_NONE;
+    } else if ((int64_t)cnt == n) {
+        b->seg_flags[seg] = RAY_SEL_ALL;
+    } else {
+        b->seg_flags[seg] = RAY_SEL_MIX;
+        if (!rowsel_builder_reserve(b, b->idx_len + cnt)) return;
+        memcpy(b->idx + b->idx_len, ix, (size_t)cnt * sizeof(uint16_t));
+        b->idx_len += cnt;
+    }
+    b->seg_off[seg + 1] = b->idx_len;
+}
+
+/* The stitch of builders [lo, hi) into the block: each builder's segments
+ * from its first global segment gseg, its indices from cum. */
+typedef struct {
+    rowsel_builder_t* b;
+    const uint32_t* gseg;       /* [n + 1] each builder's first global segment */
+    const uint32_t* cum;        /* [n + 1] each builder's first index */
+    uint32_t  n, ntask;
+    uint8_t*  seg_flags;
+    uint32_t* seg_offsets;
+    uint16_t* idx_out;
+} rowsel_stitch_ctx_t;
+
+static void rowsel_stitch_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)worker_id;
+    const rowsel_stitch_ctx_t* c = (const rowsel_stitch_ctx_t*)vctx;
+    for (int64_t t = start; t < end; t++) {
+        const uint32_t lo = (uint32_t)((uint64_t)c->n * (uint64_t)t / c->ntask);
+        const uint32_t hi = (uint32_t)((uint64_t)c->n * (uint64_t)(t + 1) / c->ntask);
+        for (uint32_t w = lo; w < hi; w++) {
+            rowsel_builder_t* b = &c->b[w];
+            if (!b->idx && b->idx_len) continue;   /* stitched and freed */
+            uint32_t g = c->gseg[w], cum = c->cum[w];
+            for (uint32_t s = 0; s < b->n_segs; s++, g++) {
+                c->seg_flags[g]   = b->seg_flags[s];
+                c->seg_offsets[g] = cum;
+                if (b->seg_flags[s] == RAY_SEL_MIX) {
+                    uint32_t cnt = b->seg_off[s + 1] - b->seg_off[s];
+                    memcpy(c->idx_out + cum, b->idx + b->seg_off[s], (size_t)cnt * sizeof(uint16_t));
+                    cum += cnt;
+                }
+            }
+            /* its indices copied: freed here, in parallel (the slab, read
+             * by the other tasks, after them) */
+            ray_free_raw(b->idx);
+            b->idx = NULL;
+        }
+    }
+}
+
+/* The builders' arrays: an idx[] each, seg_flags/seg_off each or the slab. */
+static void rowsel_builders_release(rowsel_builder_t* b, uint32_t lo, uint32_t hi) {
+    for (uint32_t w = lo; w < hi; w++) {
+        if (!b[w].in_slab) {
+            ray_free_raw(b[w].seg_flags);
+            ray_free_raw(b[w].seg_off);
+        }
+        if (b[w].slab) ray_free_raw(b[w].slab);
+        if (b[w].idx) ray_free_raw(b[w].idx);
+        b[w].seg_flags = NULL;
+        b[w].seg_off   = NULL;
+        b[w].idx       = NULL;
+        b[w].slab      = NULL;
+    }
+}
+
+/* Indices from which the builders are stitched in parallel. */
+#define ROWSEL_STITCH_PAR_MIN (1 << 18)
+
 ray_t* rowsel_builder_finish(rowsel_builder_t* builders, uint32_t n_workers,
                              int64_t nrows) {
     int64_t total_pass = 0;
@@ -399,7 +499,43 @@ ray_t* rowsel_builder_finish(rowsel_builder_t* builders, uint32_t n_workers,
     }
 
     ray_t* block = oom ? NULL : ray_rowsel_new(nrows, total_pass, idx_count);
-    if (block) {
+    ray_pool_t* pool = block && n_workers > 1 && idx_count >= ROWSEL_STITCH_PAR_MIN
+                     ? ray_pool_get() : NULL;
+    uint32_t* gseg = NULL;
+    if (pool && ray_pool_par_dispatch_ok(pool, idx_count, ROWSEL_STITCH_PAR_MIN))
+        gseg = (uint32_t*)ray_alloc_raw((size_t)(n_workers + 1) * 2 * sizeof(uint32_t));
+    if (gseg) {
+        /* each builder's first segment and first index, then its stitch in
+         * parallel: the copy of a large selection's indices (and the faults
+         * of the block they fill) is spread over the workers */
+        uint32_t* cum = gseg + n_workers + 1;
+        uint32_t  n_segs = ray_rowsel_meta(block)->n_segs;
+        uint32_t g = 0, k = 0;
+        for (uint32_t w = 0; w < n_workers; w++) {
+            gseg[w] = g; cum[w] = k;
+            g += builders[w].n_segs;
+            k += builders[w].idx_len;
+        }
+        gseg[n_workers] = g; cum[n_workers] = k;
+        assert(g == n_segs && "rowsel_builder_finish: builders do not cover n_segs");
+        uint8_t*  seg_flags   = ray_rowsel_flags(block);
+        uint32_t* seg_offsets = ray_rowsel_offsets(block);
+        for (uint32_t s = g; s < n_segs; s++) { seg_flags[s] = RAY_SEL_NONE; seg_offsets[s] = k; }
+        seg_offsets[n_segs] = k;
+        uint32_t ntask = ray_pool_total_workers(pool) * 4;
+        if (ntask > n_workers) ntask = n_workers;
+        if (ntask > RAY_POOL_INIT_TASKS) ntask = RAY_POOL_INIT_TASKS;
+        rowsel_stitch_ctx_t sc = {
+            .b = builders, .gseg = gseg, .cum = cum, .n = n_workers, .ntask = ntask,
+            .seg_flags = seg_flags, .seg_offsets = seg_offsets, .idx_out = ray_rowsel_idx(block),
+        };
+        uint64_t skips = ray_pool_skips(pool);
+        ray_pool_dispatch_n(pool, rowsel_stitch_fn, &sc, ntask);
+        /* a cancel skipped a task: stitch here, so no caller reads an
+         * unwritten segment (the query answers cancel at its next check) */
+        if (ray_pool_skipped(pool, skips)) rowsel_stitch_fn(&sc, 0, 0, ntask);
+        ray_free_raw(gseg);
+    } else if (block) {
         uint8_t*  seg_flags   = ray_rowsel_flags(block);
         uint32_t* seg_offsets = ray_rowsel_offsets(block);
         uint16_t* idx_out     = ray_rowsel_idx(block);
@@ -437,15 +573,7 @@ ray_t* rowsel_builder_finish(rowsel_builder_t* builders, uint32_t n_workers,
     }
 
     /* Free the builders' scratch regardless of success. */
-    for (uint32_t w = 0; w < n_workers; w++) {
-        ray_free_raw(builders[w].seg_flags);
-        ray_free_raw(builders[w].seg_off);
-        ray_free_raw(builders[w].idx);
-        builders[w].seg_flags = NULL;
-        builders[w].seg_off   = NULL;
-        builders[w].idx       = NULL;
-    }
-
+    rowsel_builders_release(builders, 0, n_workers);
     return block;
 }
 

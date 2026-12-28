@@ -4379,17 +4379,8 @@ static rowsel_builder_t* pred_sel_builders_alloc(int64_t nrows, ray_pool_t* pool
         (rowsel_builder_t*)ray_alloc_raw((size_t)n_builders * sizeof(rowsel_builder_t));
     if (!builders) return NULL;
 
-    if (par) {
-        for (uint32_t i = 0; i < n_builders; i++) {
-            int64_t s = (int64_t)i * grain;
-            int64_t e = s + grain;
-            if (e > nrows) e = nrows;
-            uint32_t segs = (uint32_t)((e - s + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS);
-            rowsel_builder_init(&builders[i], segs);
-        }
-    } else {
-        rowsel_builder_init(&builders[0], (uint32_t)n_segs);
-    }
+    /* one allocation for all of them (a large table has thousands) */
+    rowsel_builders_init(builders, n_builders, n_segs, par ? (uint32_t)RAY_DISPATCH_MORSELS : 0);
 
     *parallel       = par;
     *n_builders_out = n_builders;
@@ -4725,8 +4716,7 @@ ray_t* exec_pred_refine_selection(ray_graph_t* g, ray_op_t* pred, ray_t* sel, bo
     const uint32_t n_builders = (uint32_t)(ntask > 0 ? ntask : 1);
     rowsel_builder_t* builders = (rowsel_builder_t*)ray_alloc_raw((size_t)n_builders * sizeof(rowsel_builder_t));
     if (!builders) return NULL;
-    for (uint32_t t = 0; t < n_builders; t++)
-        rowsel_builder_init(&builders[t], (uint32_t)(n_segs * (t + 1) / n_builders - n_segs * t / n_builders));
+    rowsel_builders_init(builders, n_builders, n_segs, 0);
     ray_scan_fail_t fail; ray_scan_fail_init(&fail);
     expr_enc_plan_t plan;
     expr_refine_ctx_t ctx = { .expr = &ex, .plan = expr_enc_plan_build(&ex, &plan),
