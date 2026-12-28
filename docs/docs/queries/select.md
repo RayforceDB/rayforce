@@ -3390,9 +3390,10 @@ it gives `1`, even for a helper that adds `2`. `count` gives `4`, `2` and
 filtered, `2` on an empty table with the `+ 2` helper) and the count was
 `1`. For the old value, select `(h (sum v))` directly. A helper whose body
 calls an aggregate keeps its one value (see below). A helper the
-planner leaves as a call, such as one with an effect, is unchanged: it
-runs once a query, also under `by:`, where the nested product is still
-refused with `domain`.
+planner leaves as a call, such as one with an effect, runs once on the
+inner aggregate and its atom stands for every kept row (see
+[#3348](https://github.com/RayforceDB/rayforce/issues/3348) below); under
+`by:` the nested product is still refused with `domain`.
 
 Only such arithmetic spreads. A pure body of several statements, a
 `let` or an `if`, such as `(fn [x] (let y (+ x 1)) y)` or
@@ -4239,6 +4240,58 @@ the result arms of an `if`. Comparisons, conditions and calls such as
 `(til (sum (E)))` keep their previous behavior. Previously the two arithmetic
 expressions gave `5` and `10` regardless of row count. For the old scalar result,
 compute `(* 2 (E))` outside the query if `E` needs no columns.
+
+The same holds when such a helper takes an aggregate of the kept rows as an
+argument ([#3348](https://github.com/RayforceDB/rayforce/issues/3348)): in
+`(sum (E (sum v)))`, `(prod ...)`, `(count ...)` or a deviation of it, the
+arguments are evaluated once over the kept rows, `E` is called once with
+them, even over no rows, and an atom it returns stands for every kept row.
+With `E` returning one more than its argument over `v = [1 2 3 4]`,
+`(prod (E (sum v)))` gives `14641` (one call with `10`), `64` under
+`where: (> v 2)` (one call with `7`) and `1` over no rows (one call with
+`0`); `sum` gives `44`, `16`, `0` and `count` `4`, `2`, `0`. This holds
+alone, beside `k: 7`, beside another aggregate or a column, and under
+arithmetic such as `(+ 0 ...)` or `(* 2 ...)`. `min`, `max`, `avg`, `med`,
+`first` and `last` of such a call also run `E` once and give what they give
+of one cell of its value: `11` (`11.0` for `avg` and `med`), `8` filtered
+and `1` over no rows. The atom is admitted as a column of it is, alone as
+beside `k: 7`, filtered and over no rows, after the one call: `sum`, `prod`,
+`avg`, `med` and the deviations of a symbol, a string or a GUID raise
+`type`, as do `sum` of a date or timestamp and `prod` of any temporal
+value; `min`, `max`, `first`, `last` and `count` of a symbol keep it
+(`count` counts the kept rows), and `avg` or `med` of a date gives the
+float the column gives (`8766.0` for `2024.01.01`).
+A returned vector is aggregated as it stands. An error `E` raises is raised
+even over no rows, and a generic `null` it returns is refused with `type`,
+as the evaluator refuses it. The argument is the same alone and under
+arithmetic: `(count 'ab)` and `(sum (eval 1))` count the kept rows, an
+inner `first` or `last` gives the first or last kept value, but an
+aggregate of a written atom passes that atom, so `(E (sum 1))` gets `1`
+(and `(prod (E (sum 1)))` gives `16`), not the `4` a `(sum 1)` output gives
+alone. A name the argument assigns with `set` where it surely runs (in a
+`do` or as an earlier argument) and then reads stands for its new value
+from the first execution on: `(prod (E (do (set tmp (sum v)) tmp)))` gives
+`14641` with one call on `10` every time. A name assigned only in an arm
+of `if`, `and`, `or`, `try` or `while` keeps its binding when the query
+starts: if it has none, reading it is no row read (it finds the assignment
+or fails with `name`); a global as long as the table it may leave alone is
+still read row by row. An aggregate in an arm counts even when the arm is
+not taken: `(prod (E (if c (sum v) 2)))` with `c` false calls `E` once on
+`2` and gives `81` over four rows, alone as beside `k: 7`. However deeply
+the aggregate is nested in the argument, `(+ 0 (+ 0 ... (sum v)))`, the
+answer is the same. An aggregate inside quoted data or a lambda the
+argument passes, such as `(E (quote (sum v)))` or `(E (fn [] (sum v)))`,
+is not run by it, so such a call keeps its former answers; nor is a name
+assigned inside a helper's body seen. Under `by:` such an output still raises
+`domain`. Previously, alone, the helper ran once per row on that row's own
+value (`120`, `20` filtered, `1` with no call over no rows; for `min` `2`,
+`4` filtered, and with no call over no rows `domain` for `min` and `max`,
+`0Nf` for `avg` and `med`, `0Nl` for `first` and `last`) and, beside
+another output or under arithmetic, its one value was aggregated once
+(`11`, `8`, `1`). For the old one-value answer, select `(E (sum v))`
+directly (`11`, one call); for a call per kept row on that row's value,
+write `(prod (map E v))` (`120`, four calls); to keep the old empty-input
+answer of `min` and the others, test `(count v)` first.
 
 A helper the planner does inline whose value is a number written out, an
 atom or an atomic call such as `(* x 2)` of such atoms, reading no column
