@@ -918,10 +918,16 @@ static ray_t* parse_vector(ray_parser_t *p) {
         return vec;
     }
 
-boxed_list:
+boxed_list:;
     /* Mixed types in vector literal — domain error */
-    for (int32_t i = 0; i < count; i++) ray_release(elems[i]);
+    bool has_non_atom = false;
+    for (int32_t i = 0; i < count; i++) {
+        if (elems[i]->type >= 0) has_non_atom = true;
+        ray_release(elems[i]);
+    }
     ray_free(elems_buf);
+    if (has_non_atom)
+        return ray_error("domain", "parse: vector literal holds unevaluated atoms only; use (list ...) or (enlist ...) for expressions or nested values");
     return ray_error("domain", "parse: vector literal mixes incompatible element types");
 }
 

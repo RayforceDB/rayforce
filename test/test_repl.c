@@ -4463,6 +4463,11 @@ static test_result_t check_pty_name_hint(const char* variant) {
         { "cor",   NAME_ERR("cor")   NAME_HINT("'pearson_corr'?") PTY_PROMPT },
         { "mean",  NAME_ERR("mean")  NAME_HINT("'avg'?") PTY_PROMPT },
         { "shift", NAME_ERR("shift") NAME_HINT("'lag'?") PTY_PROMPT },
+        { "prev",  NAME_ERR("prev")  NAME_HINT("'lag'?") PTY_PROMPT },
+        { "next",  NAME_ERR("next")  NAME_HINT("'lead'?") PTY_PROMPT },
+        { "help",  NAME_ERR("help")  "\033[90mhint: type :? for REPL commands, :h NAME for builtin help\033[0m\r\n" PTY_PROMPT },
+        { "?",     NAME_ERR("?")     "\033[90mhint: type :? for REPL commands, :h NAME for builtin help\033[0m\r\n" PTY_PROMPT },
+        { "doc",   NAME_ERR("doc")   "\033[90mhint: type :? for REPL commands, :h NAME for builtin help\033[0m\r\n" PTY_PROMPT },
         { "keys",  NAME_ERR("keys")  NAME_HINT("'key'?") PTY_PROMPT },
         { "join",  NAME_ERR("join")  NAME_HINT("one of these?\r\n"
             "  left-join: Left join \xe2\x80\x94 all left rows, unmatched filled with null\r\n"

@@ -1143,6 +1143,8 @@ static const struct { const char* name; const char* to[RAY_SIG_HINT_N]; } sig_sy
     {"cor",   {"pearson_corr", NULL}},
     {"mean",  {"avg", NULL}},
     {"shift", {"lag", NULL}},
+    {"prev",  {"lag", NULL}},
+    {"next",  {"lead", NULL}},
     {"keys",  {"key", NULL}},
     {"join",  {"left-join", "inner-join"}},
     {"index", {"at", "find"}},
