@@ -664,6 +664,7 @@ ray_t* ray_union_all_fn(ray_t* t1, ray_t* t2);
 ray_t* ray_table_distinct_fn(ray_t* tbl);
 ray_t* ray_cols_fn(ray_t* tbl);
 ray_t* ray_xcol_fn(ray_t* tbl, ray_t* names);
+ray_t* ray_hconcat_fn(ray_t* a, ray_t* b);
 ray_t* ray_xcols_fn(ray_t* tbl, ray_t* cols);
 ray_t* ray_xkey_fn(ray_t* tbl, ray_t* keys);
 ray_t* ray_xgroup_fn(ray_t* tbl, ray_t* keys);

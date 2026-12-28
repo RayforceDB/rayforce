@@ -647,6 +647,7 @@ ray_t* ray_mdev_fn(ray_t* n, ray_t* x);
 /* Table construction */
 ray_t* ray_list_fn(ray_t** args, int64_t n);
 ray_t* ray_table_fn(ray_t* names, ray_t* cols);
+ray_t* ray_hconcat_fn(ray_t* a, ray_t* b);
 ray_t* ray_key_fn(ray_t* x);
 ray_t* ray_value_fn(ray_t* x);
 

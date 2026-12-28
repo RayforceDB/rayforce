@@ -1,0 +1,32 @@
+;; Table column operations: remove, dict-based xcol rename, and hconcat
+(set Tco (table [a b c] (list [1 2 3] [10 20 30] ['x 'y 'z])))
+
+;; remove drops single or multiple columns from a table
+(cols (remove Tco 'b)) -- [a c]
+(at (remove Tco 'b) 'c) -- ['x 'y 'z]
+(cols (remove Tco [a c])) -- [b]
+(cols (remove Tco (list 'a 'c))) -- [b]
+(cols (remove Tco 'missing)) -- [a b c]
+(cols (remove Tco [a b c])) -- []
+(remove Tco 42) !- type
+
+;; xcol with {old: new} dict renames only the named columns
+(cols (xcol Tco {b: beta})) -- [a beta c]
+(at (xcol Tco {b: beta}) 'beta) -- [10 20 30]
+(cols (xcol Tco {a: x c: z})) -- [x b z]
+(cols (xcol Tco (dict [] []))) -- [a b c]
+(xcol Tco {a: b}) !- domain
+(xcol Tco {missing: z}) !- domain
+(xcol Tco {a: 1}) !- type
+
+;; hconcat combines equal-height tables side by side
+(set Tco2 (table [d e] (list [4 5 6] ["p" "q" "r"])))
+(set Tch (hconcat Tco Tco2))
+(cols Tch) -- [a b c d e]
+(at Tch 'd) -- [4 5 6]
+(at Tch 'e) -- ["p" "q" "r"]
+(cols (hconcat (table [] []) Tco2)) -- [d e]
+(cols (hconcat Tco (table [] []))) -- [a b c]
+(hconcat Tco (table [d] (enlist [1 2]))) !- length
+(hconcat Tco (table [a] (enlist [1 2 3]))) !- domain
+(hconcat Tco 42) !- type

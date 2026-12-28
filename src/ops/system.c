@@ -1451,10 +1451,80 @@ ray_t* ray_get_fn(ray_t* dict, ray_t* key) {
     return ray_at_fn(dict, key);
 }
 
-/* (remove dict key) -- remove key from dict, return new dict */
+/* (remove dict key) or (remove table col-or-cols) -- remove key from dict or
+ * column(s) from table, returning a new dict/table. */
 ray_t* ray_remove_fn(ray_t* dict, ray_t* key) {
+    if (dict && dict->type == RAY_TABLE) {
+        int64_t dn = 0;
+        int64_t* drop = NULL;
+        if (key && key->type == -RAY_SYM) {
+            dn = 1;
+            drop = &key->i64;
+        } else if (key && (key->type == RAY_SYM || key->type == RAY_LIST)) {
+            dn = key->len;
+            if (dn > 0) {
+                drop = (int64_t*)ray_alloc_raw((size_t)dn * sizeof(int64_t));
+                if (!drop) return ray_error("oom", NULL);
+                for (int64_t i = 0; i < dn; i++) {
+                    int alloc = 0;
+                    ray_t* e = collection_elem(key, i, &alloc);
+                    if (!e || RAY_IS_ERR(e)) {
+                        ray_free_raw(drop);
+                        return e ? e : ray_error("oom", NULL);
+                    }
+                    bool ok = e->type == -RAY_SYM;
+                    if (ok) drop[i] = e->i64;
+                    if (alloc) ray_release(e);
+                    if (!ok) {
+                        ray_free_raw(drop);
+                        return ray_error("type", "remove: table column(s) must be a symbol or symbol vector");
+                    }
+                }
+            }
+        } else {
+            return ray_error("type", "remove: table column(s) must be a symbol or symbol vector");
+        }
+        bool owns_drop = !(key && key->type == -RAY_SYM) && drop != NULL;
+        int64_t ncols = ray_table_ncols(dict);
+        int64_t keep = 0;
+        for (int64_t c = 0; c < ncols; c++) {
+            int64_t cn = ray_table_col_name(dict, c);
+            bool found = false;
+            for (int64_t i = 0; i < dn; i++) {
+                if (drop[i] == cn) { found = true; break; }
+            }
+            if (!found) keep++;
+        }
+        if (keep == ncols) {
+            if (owns_drop) ray_free_raw(drop);
+            ray_retain(dict);
+            return dict;
+        }
+        ray_t* out = ray_table_new(keep);
+        if (!out || RAY_IS_ERR(out)) {
+            if (owns_drop) ray_free_raw(drop);
+            return out ? out : ray_error("oom", NULL);
+        }
+        for (int64_t c = 0; c < ncols; c++) {
+            int64_t cn = ray_table_col_name(dict, c);
+            bool found = false;
+            for (int64_t i = 0; i < dn; i++) {
+                if (drop[i] == cn) { found = true; break; }
+            }
+            if (found) continue;
+            ray_t* col = ray_table_slot_idx(dict, c);
+            out = ray_table_add_col(out, cn, col);
+            if (!out || RAY_IS_ERR(out)) {
+                if (owns_drop) ray_free_raw(drop);
+                return out ? out : ray_error("oom", NULL);
+            }
+        }
+        if (owns_drop) ray_free_raw(drop);
+        ray_table_carry_order_notes(out, dict);
+        return out;
+    }
     if (!dict || dict->type != RAY_DICT)
-        return ray_error("type", "remove expects a dict");
+        return ray_error("type", "remove expects a dict or table");
     ray_retain(dict);
     return ray_dict_remove(dict, key);
 }

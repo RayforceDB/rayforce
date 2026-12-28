@@ -230,6 +230,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `filter` | Keep elements where boolean mask is true |
 | `find` | Find index of first occurrence; a date, time or timestamp finds one of another of those types by its instant, as `==` meets them |
 | `get` | Lookup key in dict or column in table |
+| `hconcat` | Combine two equal-height tables side by side (horizontal concat) |
 | `identical` | Whole-value equality: same type, shape and contents; returns one boolean |
 | `in` | Membership test; a string in a list is one whole value; a date, time or timestamp meets one of another of those types by its instant, as `==` does |
 | `let` | Bind value to local variable (lexical scope); at the top level it binds a global, refused for a restricted caller |
@@ -251,7 +252,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `pow` | Power (x^y, returns f64; lowers in query expressions) |
 | `quantile` | Exact linear-interpolated quantile; probability is `0.0..1.0`; a vector of another type than numbers and temporals is a type error, empty or not |
 | `rand` | N random integers, uniform from 0 up to, not including, `max` (any positive I64); **deterministic**: the same sequence in every process, on every platform |
-| `remove` | Remove key from dictionary |
+| `remove` | Remove key from dictionary or column(s) from table |
 | `rotate` | Rotate left by N positions (negative rotates right) |
 | `row` | Extract single row from table as dict |
 | `scov` | Sample covariance over paired non-null numeric inputs |
@@ -275,7 +276,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `wsum` | Weighted sum, `sum(weights * values)`, skipping null pairs |
 | `xasc` | Sort table ascending by column(s) |
 | `xbar` | Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744)) |
-| `xcol` | Rename all table columns; names must match column count |
+| `xcol` | Rename table columns by full vector or {old: new} dict |
 | `xcols` | Project/reorder named columns |
 | `xdesc` | Sort table descending by column(s) |
 | `xgroup` | Group rows by column value(s), returning dict key -> table slice |
@@ -855,10 +856,11 @@ Create and manipulate tables, dictionaries, and their metadata.
 | `cols` | unary | — | Get table column names | `(cols trades)` → `[sym price size time date]` |
 | `value` | unary | — | Get column data (table) or values (dict) | `(value d)` |
 | `get` | binary | — | Lookup key in dict or column in table | `(get d 'a)` → `1` |
-| `remove` | binary | — | Remove key from dictionary | `(remove d 'a)` |
+| `remove` | binary | — | Remove key from dictionary or column(s) from table | `(remove d 'a)` |
+| `hconcat` | binary | — | Combine two equal-height tables side by side (horizontal concat) | `(hconcat t1 t2)` |
 | `row` | binary | — | Extract single row from table as dict | `(row trades 0)` |
 | `meta` | unary | — | Table metadata as a dict: its type and its column count | `(meta trades)` |
-| `xcol` | binary | — | Rename all table columns; names must match column count | `(xcol trades [ticker px sz tm dt])` |
+| `xcol` | binary | — | Rename table columns by full vector or {old: new} dict | `(xcol trades [ticker px sz tm dt])` |
 | `xcols` | binary | — | Project/reorder named columns | `(xcols trades [size sym])` |
 | `xkey` | binary | — | Build a dict keyed by unique column value(s), with row dict values for remaining columns | `(xkey trades 'time)` |
 | `xgroup` | binary | — | Group rows by column value(s), returning dict key -> table slice | `(xgroup trades 'sym)` |

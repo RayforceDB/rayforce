@@ -19318,7 +19318,7 @@ static const char* const k_rs_skip[] = {
     "window", "update", "insert", "upsert", "delete", "alter", "modify", "pivot",
     "left-join", "inner-join", "full-join", "anti-join", "semi-mask", "anti-mask",
     "window-join", "window-join1", "asof-join", "xasc", "xdesc", "xkey", "xcol",
-    "xcols", "xgroup", "ungroup", "fkeys", "unify", "datoms", "assert-fact",
+    "xcols", "xgroup", "ungroup", "fkeys", "unify", "hconcat", "datoms", "assert-fact",
     "retract-fact", "scan-eav", "pull", "rule", "query", "dl-program", "dl-add-edb",
     "dl-stratify", "dl-eval", "dl-query", "dl-provenance", "dl-free", "println", "show",
     "print", "read", "write", "read-bytes", "write-bytes", "load", "require", "exit",
