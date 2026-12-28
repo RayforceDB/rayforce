@@ -40570,7 +40570,8 @@ static ray_t* count_select_on(ray_t* tbl, ray_t* where_expr, int* handled) {
         bool all_pass = false;
         ray_t* lsel = exec_like_selection(g, pred, NULL, &all_pass);
         if (lsel && RAY_IS_ERR(lsel)) {
-            if (handled) *handled = 1;
+            /* as the BOOL path's error below: the select runs it again
+             * for its own error text */
             ray_graph_free(g);
             ray_release(tbl);
             return lsel;

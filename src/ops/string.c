@@ -907,16 +907,17 @@ static void like_sel_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t e
  * builds from ray_like_vec's answer.  Returns it; NULL with *all_pass set
  * when every row passes; NULL without: not this kernel's input (the
  * caller's BOOL path runs); or an owned error (oom, cancel).  Borrows
- * every argument. */
-ray_t* ray_like_sym_sel(ray_t* input, ray_t* pat_v, ray_t* sel, bool neg, bool* all_pass) {
+ * every argument: input a SYM column of the table's rows and sel a
+ * selection over them (exec_like_selection, its one caller, checks). */
+static ray_t* ray_like_sym_sel(ray_t* input, ray_t* pat_v, ray_t* sel, bool neg, bool* all_pass) {
     *all_pass = false;
-    if (!input || !RAY_IS_SYM(input->type) || !pat_v || pat_v->type != -RAY_STR) return NULL;
+    if (pat_v->type != -RAY_STR) return NULL;
     {
         const char* e = getenv("RAY_LIKE_SEL");
         if (e && e[0] == '0') return NULL;
     }
     const int64_t nrows = input->len;
-    if (nrows <= 0 || (sel && ray_rowsel_meta(sel)->nrows != nrows)) return NULL;
+    if (nrows <= 0) return NULL;
 
     const char* pat_str = ray_str_ptr(pat_v);
     size_t pat_len = ray_str_len(pat_v);

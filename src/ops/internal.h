@@ -3050,9 +3050,6 @@ ray_t* exec_tz_shift(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_like(ray_graph_t* g, ray_op_t* op);
 /* Shared LIKE kernel over a STR/SYM column (see string.c); selection may be NULL. */
 ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection);
-/* LIKE (negated when neg) over a flat SYM vector straight into a row
- * selection refining `sel` (NULL: every row); see string.c. */
-ray_t* ray_like_sym_sel(ray_t* input, ray_t* pat_v, ray_t* sel, bool neg, bool* all_pass);
 /* A filter's predicate `op`, (like col pat) or (not (like col pat)) over
  * a SYM column of g->table, as the selection refining `sel` (NULL: every
  * row): NULL + !*all_pass for any other predicate (the BOOL path runs). */
