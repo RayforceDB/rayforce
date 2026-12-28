@@ -6794,10 +6794,7 @@ static test_result_t test_cd_bounded_edges(void) {
  * composite key over STR values, which the kernel does not read: the row
  * map's slices are built for it (no kernel round), however short memory
  * is.  The first query counts in more than one round. */
-static test_result_t test_cd_bounded_select(void) {
-    /* the kernel's own selection path: few kept rows take the gather
-     * otherwise (test_cd_small_selection) */
-    setenv("RAY_CD_SMALL", "0", 1);
+static test_result_t cd_bounded_select_run(void) {
     ray_t* setup = ray_eval_str(ray_test_tmp(
         "(do (set i (til 300000))"
         " (set T (table [k v s a] (list (at (concat [0N] (til 96)) (% i 97)) (at (concat [0N] (til 2999)) (% (* i 7919) 3000))"
@@ -6888,8 +6885,16 @@ static test_result_t test_cd_bounded_select(void) {
     }
     ray_t* rm = ray_eval_str(ray_test_tmp("(do (set P 0) (set R 0) (.sys.exec \"rm -rf /tmp/rayforce_test_cdb\"))"));
     if (rm) ray_release(rm);
-    unsetenv("RAY_CD_SMALL");
     PASS();
+}
+
+static test_result_t test_cd_bounded_select(void) {
+    /* the kernel's own selection path: few kept rows take the gather
+     * otherwise (test_cd_small_selection); unset however the run ends */
+    setenv("RAY_CD_SMALL", "0", 1);
+    test_result_t r = cd_bounded_select_run();
+    unsetenv("RAY_CD_SMALL");
+    return r;
 }
 
 static int cdb_ticks(const char* msg) {
@@ -6906,8 +6911,7 @@ static int cdb_ticks(const char* msg) {
  * row's group from the dense map of [k s] (cd_scatter_by_map) and no row
  * map is built.  The counts equal a group by [k s v] counted beforehand, at
  * a watermark a few MB above what is committed. */
-static test_result_t test_cd_bounded_filtered(void) {
-    setenv("RAY_CD_SMALL", "0", 1);   /* the kernel's selection path itself */
+static test_result_t cd_bounded_filtered_run(void) {
     ray_t* setup = ray_eval_str(
         "(do (set i (til 300000))"
         " (set TF (table [k s v a] (list (% i 7) (at ['p 'q 'r 's 't 'u 'v] (% (* i 13) 7))"
@@ -6948,8 +6952,14 @@ static test_result_t test_cd_bounded_filtered(void) {
                             "query %zu group %lld", w, (long long)g);
         ray_release(got); ray_release(want);
     }
-    unsetenv("RAY_CD_SMALL");
     PASS();
+}
+
+static test_result_t test_cd_bounded_filtered(void) {
+    setenv("RAY_CD_SMALL", "0", 1);   /* the kernel's selection path itself */
+    test_result_t r = cd_bounded_filtered_run();
+    unsetenv("RAY_CD_SMALL");
+    return r;
 }
 
 /* A selection of at most 65536 kept rows on the bounded kernel's route
