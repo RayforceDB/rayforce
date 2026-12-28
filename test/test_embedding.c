@@ -941,6 +941,67 @@ static test_result_t test_hnsw_search_filter_null_accept(void) {
     PASS();
 }
 
+/* Layer slots can be permuted on disk. Edges name global ids, so only
+ * the neighbor blocks move with their owners, never the ids within them. */
+static test_result_t test_hnsw_permuted_layers(void) {
+    const char* dir = ray_test_tmp("/tmp/ray_hnsw_permuted");
+    enum { N = 256, K = 5 };
+    float vecs[N * 2];
+    for (int i = 0; i < N; i++) {
+        vecs[2 * i] = (float)i;
+        vecs[2 * i + 1] = (float)(i % 7);
+    }
+
+    ray_hnsw_t* idx = ray_hnsw_build(vecs, N, 2, RAY_HNSW_L2, 4, 50);
+    TEST_ASSERT_NOT_NULL(idx);
+    TEST_ASSERT_TRUE(idx->n_layers > 1 && idx->layers[1].n_nodes > 1);
+    ray_hnsw_t* ordinary_copy = ray_hnsw_clone(idx);
+    TEST_ASSERT_NOT_NULL(ordinary_copy);
+    const char* ordinary_dir = ray_test_tmp("/tmp/ray_hnsw_ordinary");
+    TEST_ASSERT_EQ_I(ray_hnsw_save(idx, ordinary_dir), RAY_OK);
+    ray_hnsw_t* ordinary_loaded = ray_hnsw_load(ordinary_dir);
+    TEST_ASSERT_NOT_NULL(ordinary_loaded);
+
+    ray_hnsw_t* reversed = ray_hnsw_clone(idx);
+    TEST_ASSERT_NOT_NULL(reversed);
+    for (int32_t l = 0; l < idx->n_layers; l++) {
+        const ray_hnsw_layer_t* src = &idx->layers[l];
+        ray_hnsw_layer_t* dst = &reversed->layers[l];
+        for (int64_t i = 0; i < src->n_nodes; i++) {
+            int64_t j = src->n_nodes - 1 - i;
+            dst->node_ids[j] = src->node_ids[i];
+            memcpy(&dst->neighbors[j * src->M_max], &src->neighbors[i * src->M_max],
+                   (size_t)src->M_max * sizeof(int64_t));
+        }
+    }
+
+    TEST_ASSERT_EQ_I(ray_hnsw_save(reversed, dir), RAY_OK);
+    ray_hnsw_t* loaded = ray_hnsw_load(dir);
+    TEST_ASSERT_NOT_NULL(loaded);
+    ray_hnsw_t* copy = ray_hnsw_clone(loaded);
+    TEST_ASSERT_NOT_NULL(copy);
+    ray_hnsw_t* variants[] = { ordinary_copy, ordinary_loaded, reversed, loaded, copy };
+    for (int i = 0; i < N; i += 17) {
+        const float* q = &vecs[2 * i];
+        int64_t expected[K], ids[K];
+        double distances[K], dists[K];
+        TEST_ASSERT_EQ_I(ray_hnsw_search(idx, q, 2, K, 10, expected, distances), K);
+        for (size_t j = 0; j < sizeof(variants) / sizeof(variants[0]); j++) {
+            TEST_ASSERT_EQ_I(ray_hnsw_search(variants[j], q, 2, K, 10, ids, dists), K);
+            TEST_ASSERT_EQ_I(memcmp(ids, expected, sizeof(ids)), 0);
+            TEST_ASSERT_EQ_I(memcmp(dists, distances, sizeof(dists)), 0);
+        }
+    }
+
+    ray_hnsw_free(copy);
+    ray_hnsw_free(loaded);
+    ray_hnsw_free(reversed);
+    ray_hnsw_free(ordinary_loaded);
+    ray_hnsw_free(ordinary_copy);
+    ray_hnsw_free(idx);
+    PASS();
+}
+
 /* ray_hnsw_mmap: exercised via the C API directly (not exposed as a builtin). */
 static test_result_t test_hnsw_mmap_load(void) {
     const char* dir = ray_test_tmp("/tmp/ray_hnsw_mmap_test");
@@ -2245,6 +2306,7 @@ const test_entry_t embedding_entries[] = {
     { "embedding/select_nearest_recall", test_select_nearest_recall, emb_setup, emb_teardown },
     { "embedding/hnsw_dim_accessor", test_hnsw_dim_accessor, emb_setup, emb_teardown },
     { "embedding/hnsw_search_filter_null_accept", test_hnsw_search_filter_null_accept, emb_setup, emb_teardown },
+    { "embedding/hnsw_permuted_layers", test_hnsw_permuted_layers, emb_setup, emb_teardown },
     { "embedding/hnsw_mmap_load", test_hnsw_mmap_load, emb_setup, emb_teardown },
     { "embedding/hnsw_build_overflow_rejected", test_hnsw_build_overflow_rejected, emb_setup, emb_teardown },
     { "embedding/hnsw_vec_size_valid_guard", test_hnsw_vec_size_valid_guard, emb_setup, emb_teardown },
