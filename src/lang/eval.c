@@ -3775,17 +3775,16 @@ static __attribute__((noinline)) ray_t* fill_other_type(uint16_t dag_opcode, ray
  * atoms as null), as against the null SYM atom.  So the pair is mapped as
  * the vector against that atom, which the SYM-atom fast path (R7) answers
  * on the vector's raw ids, pool-parallel, instead of a boxed atom a row.
- * Outside a query "" is the only string the cells answer; any other one
- * is a type error.  NULL when the pair is not that shape.  Kept out of
+ * Outside a query a non-null cell against any other string is a type
+ * error.  The caller passes a SYM vector and a string atom (two atoms
+ * were answered before); NULL when the string is not "".  Kept out of
  * line: the common SYM-atom compare does not pay for it. */
 __attribute__((noinline))
 static ray_t* map_sym_vec_empty_str(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
-    bool lv = ray_is_vec(left) && left->type == RAY_SYM;
-    bool rv = ray_is_vec(right) && right->type == RAY_SYM;
-    ray_t* s = lv ? right : rv ? left : NULL;
-    if (!s || s->type != -RAY_STR || !RAY_ATOM_IS_NULL(s)) return NULL;
+    bool lv = left->type == RAY_SYM;
+    if (!RAY_ATOM_IS_NULL(lv ? right : left)) return NULL;
     ray_t* ns = ray_sym(0);
-    if (!ns || RAY_IS_ERR(ns)) return ns ? ns : ray_error("oom", NULL);
+    if (RAY_IS_ERR(ns)) return ns;
     ray_t* r = lv ? atomic_map_binary_op(fn, dag_opcode, left, ns)
                   : atomic_map_binary_op(fn, dag_opcode, ns, right);
     ray_release(ns);
