@@ -1749,6 +1749,55 @@ static test_result_t test_jb_left_lookup(void) {
 
 /* ── Entry table ─────────────────────────────────────────────────────────── */
 
+/* The lookup's cell tables (per right payload column, right_rows + 1
+ * cells and as many null bytes, all alive together) must take no more
+ * bytes than the pair path's two 8-byte row numbers a left row.  65536
+ * left rows against 65536 distinct right keys: one I64 payload column is
+ * 65537 * 9 bytes, under 16 * 65536, and is a lookup; two are past it and
+ * take the pairs, as do 32 (an equal-cardinality wide right side).  The
+ * answers: column z<k> is key + k on every row. */
+static test_result_t test_jb_left_lookup_scratch(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    enum { N = 65536 };
+    static int64_t kv[N], zv[N];
+    for (int64_t i = 0; i < N; i++) kv[i] = (i * 40503) % N;   /* a permutation */
+    ray_t* lt = jb_table1("lk", kv, N);
+    for (int64_t i = 0; i < N; i++) kv[i] = i;
+    static const struct { int cols; uint64_t lookups; } cases[] = { { 1, 1 }, { 2, 0 }, { 32, 0 } };
+    for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
+        ray_t* rt = jb_table1("rk", kv, N);
+        for (int k = 0; k < cases[c].cols; k++) {
+            for (int64_t i = 0; i < N; i++) zv[i] = i + k;
+            ray_t* z = ray_vec_from_raw(RAY_I64, zv, N);
+            char name[16];
+            snprintf(name, sizeof name, "z%d", k);
+            rt = ray_table_add_col(rt, ray_sym_intern(name, strlen(name)), z);
+            ray_release(z);
+        }
+        uint64_t before = ray_join_left_lookups;
+        ray_t* got = jb_join(lt, "lk", rt, "rk", 1);
+        TEST_ASSERT(got && !RAY_IS_ERR(got), "left join");
+        TEST_ASSERT_FMT(ray_join_left_lookups - before == cases[c].lookups, "%d payload columns: %llu lookups",
+                        cases[c].cols, (unsigned long long)(ray_join_left_lookups - before));
+        TEST_ASSERT_EQ_I(ray_table_nrows(got), N);
+        TEST_ASSERT_EQ_I(ray_table_ncols(got), 1 + cases[c].cols);
+        const int64_t* lk = (const int64_t*)ray_data(ray_table_col_idx(lt, 0));
+        for (int k = 0; k < cases[c].cols; k++) {
+            ray_t* z = ray_table_col_idx(got, 1 + k);
+            TEST_ASSERT(!(z->attrs & RAY_ATTR_HAS_NULLS), "every left row matched");
+            for (int64_t i = 0; i < N; i++)
+                TEST_ASSERT(((const int64_t*)ray_data(z))[i] == lk[i] + k, "z<k> is key + k");
+        }
+        ray_release(got);
+        ray_release(rt);
+    }
+    ray_release(lt);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
 const test_entry_t join_buildside_entries[] = {
     { "join_buildside/left_identity_slice", test_jb_left_identity_slice, NULL, NULL },
     { "join_buildside/left_identity_radix", test_jb_left_identity_radix, NULL, NULL },
@@ -1779,5 +1828,6 @@ const test_entry_t join_buildside_entries[] = {
     { "join_buildside/pool_consolidate_identity", test_jb_pool_consolidate_identity, NULL, NULL },
     { "join_buildside/pool_identity_differs", test_jb_pool_identity_differs, NULL, NULL },
     { "join_buildside/left_lookup", test_jb_left_lookup, NULL, NULL },
+    { "join_buildside/left_lookup_scratch", test_jb_left_lookup_scratch, NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };

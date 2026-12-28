@@ -93,7 +93,7 @@
 (identical dj1 dj2) -- true
 (sum (nil? (at dj1 'f))) -- (sum (in (at dl 'g) [-1 1 5 6 7]))
 ;; fewer left rows than right ones: the pairs (the lookup's cell tables
-;; would copy more right rows than it fills), the same answer
+;; would take more bytes than the pairs' row numbers), the same answer
 (set lk_l0 (jl))
 (at (left-join [g] (table [g] (list [3 1])) dr) 'i) -- [40 20]
 (- (jl) lk_l0) -- 0
