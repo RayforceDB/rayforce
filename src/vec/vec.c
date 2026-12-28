@@ -229,6 +229,44 @@ static inline void vec_index_untake(ray_t* vec, const ray_t* original, ray_t* ke
     else ray_release(keep);
 }
 
+/* A STR writer (ray_str_vec_set, _append, _compact) takes the index off the
+ * vector it writes — its own, or the copy ray_cow made — before it touches
+ * the pool: a hash describes the old strings, and the index's saved aux
+ * names the pool the vector had when it was attached, holding no reference
+ * to it, so a drop after the write swapped the pool would put back a freed
+ * one (#3394).  Bytes 8-15 (str_pool) were never displaced by the index
+ * (attach_finalize), so only bytes 0-7 come back.  Returns the index, with
+ * the vector's reference to it (none for a mapped one); the writer drops it
+ * on success (str_vec_index_done) and gives it back on failure
+ * (str_vec_index_untake).  Free for a vector without an index. */
+static inline ray_t* str_vec_index_take(ray_t* v) {
+    if (RAY_LIKELY(!(v->attrs & RAY_ATTR_HAS_INDEX))) return NULL;
+    ray_t* idx = v->index;
+    memcpy(v->aux, ray_index_payload(idx)->saved_aux, 8);
+    v->attrs &= (uint8_t)~RAY_ATTR_HAS_INDEX;
+    return idx;
+}
+
+static inline void str_vec_index_done(ray_t* idx) {
+    if (idx && idx->mmod != 1) ray_release(idx);
+}
+
+/* The write failed.  The caller's own vector gets its index back when it
+ * still holds the pool the index's snapshot names; a pool the write already
+ * made its own (a shared one copied) holds the same bytes, but the
+ * snapshot no longer names it, so the index is dropped instead.  A copy
+ * about to be abandoned only lets go of its reference. */
+static inline void str_vec_index_untake(ray_t* vec, const ray_t* original, ray_t* idx) {
+    if (!idx) return;
+    if (vec == original &&
+        memcmp(ray_index_payload(idx)->saved_aux + 8, vec->aux + 8, 8) == 0) {
+        vec->index = idx;
+        vec->attrs |= RAY_ATTR_HAS_INDEX;
+        return;
+    }
+    str_vec_index_done(idx);
+}
+
 /* --------------------------------------------------------------------------
  * Capacity helpers
  *
@@ -1782,6 +1820,7 @@ ray_t* ray_str_vec_append(ray_t* vec, const char* s, size_t len) {
     ray_t* original = vec;
     vec = ray_cow(vec);
     if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
+    ray_t* idx = str_vec_index_take(vec);   /* the rows change: no index kept */
     if (!str_pool_cow(vec)) goto fail_oom;
 
     int64_t pool_off = 0;
@@ -1818,12 +1857,15 @@ ray_t* ray_str_vec_append(ray_t* vec, const char* s, size_t len) {
 
     vec->len++;
     if (len == 0) vec->attrs |= RAY_ATTR_HAS_NULLS;
+    str_vec_index_done(idx);
     return vec;
 
 fail_oom:
+    str_vec_index_untake(vec, original, idx);
     ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("oom", NULL);
 fail_range:
+    str_vec_index_untake(vec, original, idx);
     ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("range", "str_vec_append: pool offset exceeds %lld bytes", (long long)UINT32_MAX);
 }
@@ -1986,6 +2028,8 @@ ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len) {
     ray_t* original = vec;
     vec = ray_cow(vec);
     if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
+    /* Writing a slot value invalidates any attached index, as in ray_vec_set. */
+    ray_t* index = str_vec_index_take(vec);
     if (!str_pool_cow(vec)) goto fail_oom;
 
     ray_str_t* elem = &((ray_str_t*)ray_data(vec))[idx];
@@ -2045,12 +2089,15 @@ ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len) {
         vec->str_pool->len = pool_used + (int64_t)len;
     }
 
+    str_vec_index_done(index);
     return vec;
 
 fail_oom:
+    str_vec_index_untake(vec, original, index);
     ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("oom", NULL);
 fail_range:
+    str_vec_index_untake(vec, original, index);
     ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("range", "str_vec_set: pool offset exceeds %lld bytes", (long long)UINT32_MAX);
 }
@@ -2101,10 +2148,14 @@ ray_t* ray_str_vec_compact(ray_t* vec) {
     ray_t* original = vec;
     vec = ray_cow(vec);
     if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
+    /* The pool is replaced: the index's snapshot would name the old one. */
+    ray_t* idx = str_vec_index_take(vec);
     if (!str_pool_cow(vec)) {
+        str_vec_index_untake(vec, original, idx);
         ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
         return ray_error("oom", NULL);
     }
+    str_vec_index_done(idx);
 
     /* Compute true live size by scanning elements — avoids overflow when
      * the dead-byte counter (uint32_t) has saturated at UINT32_MAX. */
