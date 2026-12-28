@@ -995,6 +995,7 @@ void ray_test_hooks_off(void) {
     ray_alloc_fail_set_for_test(0, 0);
     agg_test_force_smallhash(false);
     agg_test_no_wide_dense(false);
+    agg_test_no_count_parts(false);
     ray_clear_interrupt();
 }
 

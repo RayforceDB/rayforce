@@ -157,6 +157,7 @@ typedef struct {
     uint64_t radix_spill_bytes;     /* ...bytes written to (and read back from) its spill file */
     uint64_t radix_spill_buf;       /* ...bytes of its write and read-back buffers */
     bool dense_count32;             /* last shared dense run: the slab held u32 counters (count only) */
+    bool dense_count_parts;         /* last partitioned dense run: counted in place (count only) */
     uint64_t dense_emit_slots;      /* last dense finish: slot entries its emit allocated */
     uint8_t radix_phase1;           /* last radix run's phase 1: AGG_RADIX_P1_* */
     uint8_t emit_order;             /* last partition emit's first-seen order: AGG_ORDER_* */
@@ -191,6 +192,10 @@ void agg_test_force_smallhash(bool on);
 /* Test hook: a plan wider than the row count is dropped, so the grouping
  * takes the radix / table-stack routes.  Disarmed by ray_test_hooks_off. */
 void agg_test_no_wide_dense(bool on);
+/* Test hook: the count-only form of the partitioned dense strategy
+ * (agg_dense_partition_count_reduce) off, every aggregate reduced by its
+ * vtable.  Disarmed by ray_test_hooks_off. */
+void agg_test_no_count_parts(bool on);
 /* Test hook: dense plans over a selection that the row probe proved
  * impossible (agg_sel_bounds_impossible) since process start. */
 uint64_t ray_agg_test_sel_probe_hits(void);

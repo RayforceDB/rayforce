@@ -2731,7 +2731,14 @@ static test_result_t test_dense_partitioned_cancel_at_dispatch(void) {
      * bitmap and collects from in parallel */
     ae_eval_ok("(set i (til 262144))");
     ae_eval_ok("(set T (table [k v] (list (as 'I32 (* 8 (- (% (div i 2) 8192) 4096))) (as 'F64 (- (% i 10007) 5000)))))");
-    static const char* const q = "(select {mn: (min v) mx: (max v) c: (count v) from: T by: k})";
+    /* and the count-only form, counted in place, whose merge writes the
+     * bitmap the finish collects from */
+    static const char* const qs[2] = {
+        "(select {mn: (min v) mx: (max v) c: (count v) from: T by: k})",
+        "(select {c: (count v) d: (count k) from: T by: k})",
+    };
+    for (int qi = 0; qi < 2; qi++) {
+    const char* q = qs[qi];
     agg_route_reset();
     size_t nr = 0;
     char* ref = ae_csv(q, &nr);
@@ -2739,11 +2746,11 @@ static test_result_t test_dense_partitioned_cancel_at_dispatch(void) {
     uint64_t ng = st.dense_emit_slots;
     bool shape = ref && nr > 0 && ng == 8192;
 #if ATOMIC_LLONG_LOCK_FREE == 2
-    shape = shape && st.dense_strategy == AGG_DENSE_PARTITIONED;
+    shape = shape && st.dense_strategy == AGG_DENSE_PARTITIONED && st.dense_count_parts == (qi == 1);
 #endif
     if (!shape) free(ref);
-    TEST_ASSERT_FMT(shape, "not the partitioned dense route (strategy %d, %llu slots)",
-                    (int)st.dense_strategy, (unsigned long long)ng);
+    TEST_ASSERT_FMT(shape, "query %d: not the partitioned dense route (strategy %d, %llu slots)",
+                    qi, (int)st.dense_strategy, (unsigned long long)ng);
     char setq[256];
     snprintf(setq, sizeof setq, "(set R %s)", q);
     /* fresh blocks hold 0xA5 rather than a previous run's values: a count
@@ -2802,6 +2809,7 @@ static test_result_t test_dense_partitioned_cancel_at_dispatch(void) {
     bool same = got && ngot == nr && memcmp(got, ref, nr) == 0;
     free(got); free(ref);
     TEST_ASSERT_TRUE(same);
+    }
     PASS();
 }
 

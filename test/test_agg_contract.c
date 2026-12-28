@@ -2557,6 +2557,94 @@ static test_result_t test_dense_symbol_output(void) {
     PASS();
 }
 
+/* The partitioned dense strategy over COUNT aggregates alone counts its
+ * groups in place (agg_dense_partition_count_reduce: no first row a slot,
+ * the occupancy bitmap written by the merge).  Every answer is the generic
+ * reduce's (the hook off) byte for byte: one count and two, a key with
+ * nulls, one key holding half the rows (its partition split over tasks and
+ * merged), a SYM key, a where: selection, a top-N emit filter.  The route
+ * is pinned by agg_route_stats and (.sys.mem)'s group-count-parts-runs. */
+static bool cp_ser_eq(ray_t* a, ray_t* b) {
+    ray_t* sa = ray_ser(a);
+    ray_t* sb = ray_ser(b);
+    bool eq = sa && sb && !RAY_IS_ERR(sa) && !RAY_IS_ERR(sb) && sa->len == sb->len &&
+              memcmp(ray_data(sa), ray_data(sb), (size_t)sa->len) == 0;
+    if (sa && !RAY_IS_ERR(sa)) ray_release(sa);
+    if (sb && !RAY_IS_ERR(sb)) ray_release(sb);
+    return eq;
+}
+static int64_t cp_runs(void) {
+    ray_t* r = ray_eval_str("(at (.sys.mem) 'group-count-parts-runs)");
+    int64_t n = r && !RAY_IS_ERR(r) ? r->i64 : -1;
+    if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    return n;
+}
+static test_result_t test_dense_partitioned_count_only(void) {
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+    ray_t* setup = ray_eval_str(
+        "(do (set cp_i (til 300000)) (set cp_g (% (* cp_i 17) 24000)) "
+        "(set cp_k (as 'I32 (+ (* cp_g 2) (div cp_g 4)))) "
+        "(set cp_n (as 'I32 (map (fn [x] (if (== 0 (% x 7)) 0N x)) cp_k))) "
+        "(set cp_h (as 'I32 (+ (* (% cp_i 2) cp_g) (* (- 1 (% cp_i 2)) 5)))) "
+        "(set cp_names (map (fn [j] (format \"cp_key_%\" j)) (til 40000))) "
+        "(set cp_s (as 'SYMBOL (at cp_names (% (* cp_i 7) 40000)))) "
+        "(set cp_t (table [k n h s v] (list cp_k cp_n cp_h cp_s (as 'F64 cp_g)))) 0)");
+    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup)); ray_release(setup);
+    static const char* const qs[] = {
+        "(select {from:cp_t by:k c:(count v)})",
+        "(select {from:cp_t by:k c:(count v) d:(count k)})",
+        "(select {from:cp_t by:n c:(count v)})",
+        "(select {from:cp_t by:h c:(count h)})",
+        "(select {from:cp_t by:s c:(count s)})",
+        "(select {from:cp_t by:k c:(count v) where:(> v 1000.0)})",
+        "(select {from:cp_t by:k c:(count v) desc:c take:10})",
+        "(select {from:cp_t by:h c:(count v) asc:c take:5})",
+    };
+    for (size_t q = 0; q < sizeof(qs) / sizeof(qs[0]); q++) {
+        ray_t* out[2];
+        bool parts[2];
+        int64_t runs[2];
+        for (int off = 0; off < 2; off++) {
+            agg_test_no_count_parts(off == 1);
+            int64_t r0 = cp_runs();
+            agg_route_reset();
+            out[off] = ray_eval_str(qs[q]);
+            agg_route_stats_t st = agg_route_stats();
+            runs[off] = cp_runs() - r0;
+            parts[off] = st.routes[AGG_ROUTE_V2_DENSE] == 1 && st.dense_strategy == AGG_DENSE_PARTITIONED &&
+                         st.dense_count_parts == (off == 0);
+        }
+        agg_test_no_count_parts(false);
+        bool ok = out[0] && out[1] && !RAY_IS_ERR(out[0]) && !RAY_IS_ERR(out[1]) && cp_ser_eq(out[0], out[1]) &&
+                  ray_table_nrows(out[0]) > 0;
+        for (int off = 0; off < 2; off++)
+            if (out[off]) { if (RAY_IS_ERR(out[off])) ray_error_free(out[off]); else ray_release(out[off]); }
+        TEST_ASSERT_FMT(ok, "%s: the in-place count answers differently", qs[q]);
+#if ATOMIC_LLONG_LOCK_FREE == 2
+        TEST_ASSERT_FMT(parts[0] && parts[1], "%s: not the partitioned dense route", qs[q]);
+        TEST_ASSERT_FMT(runs[0] == 1 && runs[1] == 0, "%s: group-count-parts-runs %lld / %lld",
+                        qs[q], (long long)runs[0], (long long)runs[1]);
+#endif
+    }
+    /* and the counts themselves: a key's rows all odd or all even (24000
+     * is even), so 12 or 13 rows a key, the hot key the even half */
+    ray_t* r = ray_eval_str("(select {from:cp_t by:h c:(count h)})");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    ray_t* hk = ray_table_get_col_idx(r, 0);
+    ray_t* hc = ray_table_get_col_idx(r, 1);
+    int64_t total = 0;
+    for (int64_t i = 0; i < hc->len; i++) {
+        int64_t c = ((int64_t*)ray_data(hc))[i];
+        total += c;
+        if (((int32_t*)ray_data(hk))[i] == 5) TEST_ASSERT_TRUE(c >= 150000);
+        else TEST_ASSERT_TRUE(c == 12 || c == 13);
+    }
+    TEST_ASSERT_EQ_I(total, 300000);
+    ray_release(r);
+    PASS();
+}
+
 /* One integer key whose range passes the row count (600k rows, a 1.2M-slot
  * range) runs as the shared slab when the slab fits the room under the memory
  * watermark, and takes the radix route it took before when the watermark
@@ -9589,6 +9677,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/narrow_extrema_limits", test_narrow_extrema_limits, contract_setup, contract_teardown },
     { "agg_contract/dense_partition_order", test_dense_partition_order, contract_setup, contract_teardown },
     { "agg_contract/dense_strategies", test_dense_strategies, contract_setup, contract_teardown },
+    { "agg_contract/dense_partitioned_count_only", test_dense_partitioned_count_only, contract_setup, contract_teardown },
     { "agg_contract/first_n_heavy_dense", test_first_n_heavy_dense, contract_setup, contract_teardown },
     { "agg_contract/dense_symbol_output", test_dense_symbol_output, contract_setup, contract_teardown },
     { "agg_contract/dense_task_local", test_dense_task_local, contract_setup, contract_teardown },
