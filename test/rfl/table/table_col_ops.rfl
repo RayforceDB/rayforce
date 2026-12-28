@@ -30,3 +30,19 @@
 (hconcat Tco (table [d] (enlist [1 2]))) !- length
 (hconcat Tco (table [a] (enlist [1 2 3]))) !- domain
 (hconcat Tco 42) !- type
+
+;; Wide table (64 columns): indexed remove and dict xcol preserve order and errors
+(set TcoW_names (map (fn [i] (as 'SYM (concat "c" (as 'STR i)))) (til 64)))
+(set TcoW (table TcoW_names (map (fn [i] (as 'I64 (list i (+ i 100)))) (til 64))))
+(set TcoW_drop (map (fn [i] (as 'SYM (concat "c" (as 'STR (* 2 i))))) (til 32)))
+(set TcoW_kept (map (fn [i] (as 'SYM (concat "c" (as 'STR (+ 1 (* 2 i)))))) (til 32)))
+(cols (remove TcoW TcoW_drop)) -- TcoW_kept
+(at (remove TcoW TcoW_drop) 'c3) -- [3 103]
+(set TcoW_new (map (fn [i] (as 'SYM (concat "r" (as 'STR (* 2 i))))) (til 32)))
+(set TcoW_rn (xcol TcoW (dict TcoW_drop TcoW_new)))
+(count (cols TcoW_rn)) -- 64
+(at TcoW_rn 'r4) -- [4 104]
+(at TcoW_rn 'c5) -- [5 105]
+(first (cols TcoW_rn)) -- 'r0
+(last (cols TcoW_rn)) -- 'c63
+(xcol TcoW (dict (concat TcoW_drop ['missing]) (concat TcoW_new ['z]))) !- domain

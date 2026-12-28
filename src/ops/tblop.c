@@ -1275,6 +1275,16 @@ ray_t* ray_xcol_fn(ray_t* tbl, ray_t* names) {
         int64_t* syms = (int64_t*)ray_alloc_raw((size_t)(ncols > 0 ? ncols : 1) * sizeof(int64_t));
         if (!syms) return ray_error("oom", NULL);
         for (int64_t c = 0; c < ncols; c++) syms[c] = ray_table_col_name(tbl, c);
+        bool use_map = (dn > 4 && ncols > RAY_SYMPOS_SCAN);
+        ray_sympos_t col_map;
+        if (use_map) {
+            if (!ray_sympos_init(&col_map, ncols)) {
+                ray_free_raw(syms);
+                return ray_error("oom", NULL);
+            }
+            for (int64_t c = 0; c < ncols; c++)
+                ray_sympos_add(&col_map, syms[c], c);
+        }
         for (int64_t i = 0; i < dn; i++) {
             int ka = 0, va = 0;
             ray_t* k = collection_elem(dk, i, &ka);
@@ -1283,6 +1293,7 @@ ray_t* ray_xcol_fn(ray_t* tbl, ray_t* names) {
                 ray_t* e = (k && RAY_IS_ERR(k)) ? k : (v && RAY_IS_ERR(v)) ? v : ray_error("oom", NULL);
                 if (k && k != e && ka) ray_release(k);
                 if (v && v != e) { if (RAY_IS_ERR(v)) ray_error_free(v); else if (va) ray_release(v); }
+                if (use_map) ray_sympos_free(&col_map);
                 ray_free_raw(syms);
                 return e;
             }
@@ -1291,19 +1302,26 @@ ray_t* ray_xcol_fn(ray_t* tbl, ray_t* names) {
             if (ka) ray_release(k);
             if (va) ray_release(v);
             if (!ok) {
+                if (use_map) ray_sympos_free(&col_map);
                 ray_free_raw(syms);
                 return ray_error("type", "xcol: rename dict keys and values must be symbols");
             }
             int64_t idx = -1;
-            for (int64_t c = 0; c < ncols; c++) {
-                if (ray_table_col_name(tbl, c) == old_id) { idx = c; break; }
+            if (use_map) {
+                idx = ray_sympos_find(&col_map, old_id, NULL);
+            } else {
+                for (int64_t c = 0; c < ncols; c++) {
+                    if (ray_table_col_name(tbl, c) == old_id) { idx = c; break; }
+                }
             }
             if (idx < 0) {
+                if (use_map) ray_sympos_free(&col_map);
                 ray_free_raw(syms);
                 return ray_error("domain", "xcol: unknown table column");
             }
             syms[idx] = new_id;
         }
+        if (use_map) ray_sympos_free(&col_map);
         ray_t* err = ray_names_check(syms, ncols, "xcol");
         if (err) { ray_free_raw(syms); return err; }
         ray_t* out = ray_table_new(ncols);
