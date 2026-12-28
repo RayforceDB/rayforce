@@ -4337,6 +4337,52 @@ count, compute `(E)` outside the query if it needs no columns and use that
 value directly. For a separate effect per row, map the helper explicitly
 over the filtered rows before summing.
 
+The same call frequency applies to `count`, `prod` and `avg`
+([#3369](https://github.com/RayforceDB/rayforce/issues/3369)). Each occurrence
+that runs calls the helper once, including under arithmetic such as
+`(+ 0 (prod (E)))`. A skipped `if` arm makes no call. Arithmetic operands
+run left to right, including when one helper takes a column argument. An
+error stops the remaining calls. This rule applies
+to calls left intact after helper expansion. For example, use an explicit
+`do` as in `(set E (fn [] (do (set n (+ n 1)) 5)))` with `n` initialized
+to zero. Separate expressions in the function body can be inlined.
+The answers alone and beside `k: 7` are
+
+| Kept rows | `(count (E))` | `(prod (E))` | `(avg (E))` | `(sum (E))` |
+| --- | --- | --- | --- | --- |
+| 4 | 4 | 625 | 5.0 | 20 |
+| 2 | 2 | 25 | 5.0 | 10 |
+| 0 (filtered or empty table) | 0 | 1 | 0Nf | 0 |
+
+Beside `w: v` the answer repeats on each kept row. A returned vector
+is now reduced once as supplied. For example, if `E` returns `[3]`,
+`(prod (E))` gives `3` even over four rows. Return the atom `3` to
+contribute it once per kept row.
+
+`count` counts one cell per kept row for an atom, including a string or
+generic null. `prod` requires numeric atoms and `avg` also admits temporal atoms.
+For `DATE`, `TIME` and `TIMESTAMP`, the average is a float or `0Nf` on
+empty input. For example, if `E` returns `2024.01.01`, `(avg (E))` beside `k: 7` used to
+pass the date through. It now gives `8766.0` on nonempty input.
+A `TIMESPAN` average stays a span. For `(as 'TIMESPAN 5)`, the result
+is five nanoseconds on nonempty input and `0Nn` on empty input.
+To keep the original atom, call `(E)` outside `select` if it needs no columns.
+
+Both `prod` and `avg` reject symbols, strings and generic null with `type`
+after the call, even on empty input. If you relied on a sibling output to pass an
+unsupported atom through, call `(E)` directly outside the query when it
+needs no columns.
+
+Previously the helper could run once per row alone, and a scalar could
+contribute just once beside another output or under arithmetic. To keep one effect per row,
+select the rows first and map explicitly. With `v` equal to `[1 2 3 4]`,
+this calls `E` twice and gives `25` for a helper returning `5`.
+
+```lisp
+(set kept (at (select {v: v from: t where: (> v 2)}) 'v))
+(prod (map (fn [x] (E)) kept))
+```
+
 If this helper returns an atom that `sum` does not admit, such as a
 `SYM`, `STR`, `DATE` or `GUID`, the query raises `type` after that one call,
 even on empty input ([#3363](https://github.com/RayforceDB/rayforce/issues/3363)).

@@ -1,0 +1,367 @@
+;; @also-unfused
+;; #3369. Each reached occurrence runs once. Only its atom repeats.
+(set t (table [v] (list [1 2 3 4])))
+(set empty (take t 0))
+(set E (fn [] (do (set n (+ n 1)) 5)))
+
+(set n 0)
+(at (select {r: (count (E)) from: t}) 'r) -- [4]
+n -- 1
+(at (select {r: (count (E)) k: 7 from: t}) 'r) -- [4]
+n -- 2
+(at (select {r: (+ 0 (count (E))) from: t}) 'r) -- [4]
+n -- 3
+(at (select {r: (count (E)) w: v from: t}) 'r) -- [4 4 4 4]
+n -- 4
+(at (select {r: (prod (E)) from: t}) 'r) -- [625]
+n -- 5
+(at (select {r: (prod (E)) k: 7 from: t}) 'r) -- [625]
+n -- 6
+(at (select {r: (+ 0 (prod (E))) from: t}) 'r) -- [625]
+n -- 7
+(at (select {r: (prod (E)) w: v from: t}) 'r) -- [625 625 625 625]
+n -- 8
+(at (select {r: (avg (E)) from: t}) 'r) -- [5.0]
+n -- 9
+(at (select {r: (avg (E)) k: 7 from: t}) 'r) -- [5.0]
+n -- 10
+(at (select {r: (+ 0 (avg (E))) from: t}) 'r) -- [5.0]
+n -- 11
+(at (select {r: (avg (E)) w: v from: t}) 'r) -- [5.0 5.0 5.0 5.0]
+n -- 12
+(at (select {r: (sum (E)) from: t}) 'r) -- [20]
+n -- 13
+(at (select {r: (sum (E)) k: 7 from: t}) 'r) -- [20]
+n -- 14
+(at (select {r: (+ 0 (sum (E))) from: t}) 'r) -- [20]
+n -- 15
+(at (select {r: (sum (E)) w: v from: t}) 'r) -- [20 20 20 20]
+n -- 16
+
+(set n 0)
+(at (select {r: (count (E)) from: t where: (> v 2)}) 'r) -- [2]
+n -- 1
+(at (select {r: (count (E)) k: 7 from: t where: (> v 2)}) 'r) -- [2]
+n -- 2
+(at (select {r: (+ 0 (count (E))) from: t where: (> v 2)}) 'r) -- [2]
+n -- 3
+(at (select {r: (count (E)) w: v from: t where: (> v 2)}) 'r) -- [2 2]
+n -- 4
+(at (select {r: (prod (E)) from: t where: (> v 2)}) 'r) -- [25]
+n -- 5
+(at (select {r: (prod (E)) k: 7 from: t where: (> v 2)}) 'r) -- [25]
+n -- 6
+(at (select {r: (+ 0 (prod (E))) from: t where: (> v 2)}) 'r) -- [25]
+n -- 7
+(at (select {r: (prod (E)) w: v from: t where: (> v 2)}) 'r) -- [25 25]
+n -- 8
+(at (select {r: (avg (E)) from: t where: (> v 2)}) 'r) -- [5.0]
+n -- 9
+(at (select {r: (avg (E)) k: 7 from: t where: (> v 2)}) 'r) -- [5.0]
+n -- 10
+(at (select {r: (+ 0 (avg (E))) from: t where: (> v 2)}) 'r) -- [5.0]
+n -- 11
+(at (select {r: (avg (E)) w: v from: t where: (> v 2)}) 'r) -- [5.0 5.0]
+n -- 12
+(at (select {r: (sum (E)) from: t where: (> v 2)}) 'r) -- [10]
+n -- 13
+(at (select {r: (sum (E)) k: 7 from: t where: (> v 2)}) 'r) -- [10]
+n -- 14
+(at (select {r: (+ 0 (sum (E))) from: t where: (> v 2)}) 'r) -- [10]
+n -- 15
+(at (select {r: (sum (E)) w: v from: t where: (> v 2)}) 'r) -- [10 10]
+n -- 16
+
+(set n 0)
+(at (select {r: (count (E)) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+(at (select {r: (count (E)) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 2
+(at (select {r: (+ 0 (count (E))) from: t where: (> v 9)}) 'r) -- [0]
+n -- 3
+(at (select {r: (count (E)) w: v from: t where: (> v 9)}) 'r) -- (take [0] 0)
+n -- 4
+(at (select {r: (prod (E)) from: t where: (> v 9)}) 'r) -- [1]
+n -- 5
+(at (select {r: (prod (E)) k: 7 from: t where: (> v 9)}) 'r) -- [1]
+n -- 6
+(at (select {r: (+ 0 (prod (E))) from: t where: (> v 9)}) 'r) -- [1]
+n -- 7
+(at (select {r: (prod (E)) w: v from: t where: (> v 9)}) 'r) -- (take [1] 0)
+n -- 8
+(at (select {r: (avg (E)) from: t where: (> v 9)}) 'r) -- [0Nf]
+n -- 9
+(at (select {r: (avg (E)) k: 7 from: t where: (> v 9)}) 'r) -- [0Nf]
+n -- 10
+(at (select {r: (+ 0 (avg (E))) from: t where: (> v 9)}) 'r) -- [0Nf]
+n -- 11
+(at (select {r: (avg (E)) w: v from: t where: (> v 9)}) 'r) -- (take [0Nf] 0)
+n -- 12
+(at (select {r: (sum (E)) from: t where: (> v 9)}) 'r) -- [0]
+n -- 13
+(at (select {r: (sum (E)) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 14
+(at (select {r: (+ 0 (sum (E))) from: t where: (> v 9)}) 'r) -- [0]
+n -- 15
+(at (select {r: (sum (E)) w: v from: t where: (> v 9)}) 'r) -- (take [0] 0)
+n -- 16
+
+(set n 0)
+(at (select {r: (count (E)) from: empty}) 'r) -- [0]
+n -- 1
+(at (select {r: (count (E)) k: 7 from: empty}) 'r) -- [0]
+n -- 2
+(at (select {r: (+ 0 (count (E))) from: empty}) 'r) -- [0]
+n -- 3
+(at (select {r: (count (E)) w: v from: empty}) 'r) -- (take [0] 0)
+n -- 4
+(at (select {r: (prod (E)) from: empty}) 'r) -- [1]
+n -- 5
+(at (select {r: (prod (E)) k: 7 from: empty}) 'r) -- [1]
+n -- 6
+(at (select {r: (+ 0 (prod (E))) from: empty}) 'r) -- [1]
+n -- 7
+(at (select {r: (prod (E)) w: v from: empty}) 'r) -- (take [1] 0)
+n -- 8
+(at (select {r: (avg (E)) from: empty}) 'r) -- [0Nf]
+n -- 9
+(at (select {r: (avg (E)) k: 7 from: empty}) 'r) -- [0Nf]
+n -- 10
+(at (select {r: (+ 0 (avg (E))) from: empty}) 'r) -- [0Nf]
+n -- 11
+(at (select {r: (avg (E)) w: v from: empty}) 'r) -- (take [0Nf] 0)
+n -- 12
+(at (select {r: (sum (E)) from: empty}) 'r) -- [0]
+n -- 13
+(at (select {r: (sum (E)) k: 7 from: empty}) 'r) -- [0]
+n -- 14
+(at (select {r: (+ 0 (sum (E))) from: empty}) 'r) -- [0]
+n -- 15
+(at (select {r: (sum (E)) w: v from: empty}) 'r) -- (take [0] 0)
+n -- 16
+
+;; Arithmetic with another output and a row-valued operand.
+(set n 0)
+(at (select {r: (+ 0 (prod (E))) w: v from: t where: (> v 2)}) 'r) -- [25 25]
+n -- 1
+(at (select {r: (+ 0 (count (E))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 2
+(at (select {r: (+ v (avg (E))) from: t where: (> v 2)}) 'r) -- [8.0 9.0]
+n -- 3
+(at (select {r: (+ 0 (if true (prod (E)) 0)) from: t}) 'r) -- [625]
+n -- 4
+
+;; The result exposes speculative calls, replay and evaluation order.
+(set H (fn [] (do (set n (+ n 1)) n)))
+(set n 0)
+(at (select {r: (prod (H)) from: t}) 'r) -- [1]
+n -- 1
+(set n 0)
+(at (select {r: (avg (H)) from: t}) 'r) -- [1.0]
+n -- 1
+(set n 0)
+(at (select {r: (sum (H)) from: t where: (> v 2)}) 'r) -- [2]
+n -- 1
+(set n 0)
+(at (select {r: (- (prod (H)) (prod (H))) from: t}) 'r) -- [-15]
+n -- 2
+(set n 0)
+(at (select {r: (+ v (prod (H))) from: t where: (> v 2)}) 'r) -- [4 5]
+n -- 1
+
+;; A row-only helper and a nullary helper share the evaluator's operand order.
+(set Row (fn [x] (do (set n (+ n 1)) n)))
+(set n 0)
+(at (select {r: (- (prod (H)) (prod (Row v))) from: t}) 'r) -- [-15]
+n -- 2
+(set n 0)
+(at (select {r: (- (prod (Row v)) (prod (H))) from: t}) 'r) -- [-15]
+n -- 2
+(set n 0)
+(at (select {r: (- (avg (H)) (sum (Row v))) k: 7 from: t where: (> v 2)}) 'r) -- [-3.0]
+n -- 2
+
+;; A vector supplies its own multiplicity.
+(set B (fn [] (do (set n (+ n 1)) [3])))
+(set V (fn [] (do (set n (+ n 1)) v)))
+(set n 0)
+(at (select {r: (prod (B)) from: t}) 'r) -- [3]
+n -- 1
+(at (select {r: (prod (B)) k: 7 from: t}) 'r) -- [3]
+n -- 2
+(at (select {r: (+ 0 (prod (B))) from: t}) 'r) -- [3]
+n -- 3
+(at (select {r: (prod (V)) from: t where: (> v 2)}) 'r) -- [12]
+n -- 4
+(at (select {r: (prod (V)) k: 7 from: t where: (> v 2)}) 'r) -- [12]
+n -- 5
+(at (select {r: (+ 0 (prod (V))) from: t where: (> v 2)}) 'r) -- [12]
+n -- 6
+(at (select {r: (avg (B)) from: t}) 'r) -- [3.0]
+n -- 7
+(at (select {r: (avg (B)) k: 7 from: t}) 'r) -- [3.0]
+n -- 8
+(at (select {r: (+ 0 (avg (B))) from: t}) 'r) -- [3.0]
+n -- 9
+(at (select {r: (avg (V)) from: t where: (> v 2)}) 'r) -- [3.5]
+n -- 10
+(at (select {r: (avg (V)) k: 7 from: t where: (> v 2)}) 'r) -- [3.5]
+n -- 11
+(at (select {r: (+ 0 (avg (V))) from: t where: (> v 2)}) 'r) -- [3.5]
+n -- 12
+(at (select {r: (count (B)) from: t}) 'r) -- [1]
+n -- 13
+(at (select {r: (count (B)) k: 7 from: t}) 'r) -- [1]
+n -- 14
+(at (select {r: (+ 0 (count (B))) from: t}) 'r) -- [1]
+n -- 15
+(at (select {r: (count (V)) from: t where: (> v 2)}) 'r) -- [2]
+n -- 16
+(at (select {r: (count (V)) k: 7 from: t where: (> v 2)}) 'r) -- [2]
+n -- 17
+(at (select {r: (+ 0 (count (V))) from: t where: (> v 2)}) 'r) -- [2]
+n -- 18
+(at (select {r: (sum (B)) from: t}) 'r) -- [3]
+n -- 19
+(at (select {r: (sum (B)) k: 7 from: t}) 'r) -- [3]
+n -- 20
+(at (select {r: (+ 0 (sum (B))) from: t}) 'r) -- [3]
+n -- 21
+(at (select {r: (sum (V)) from: t where: (> v 2)}) 'r) -- [7]
+n -- 22
+(at (select {r: (sum (V)) k: 7 from: t where: (> v 2)}) 'r) -- [7]
+n -- 23
+(at (select {r: (+ 0 (sum (V))) from: t where: (> v 2)}) 'r) -- [7]
+n -- 24
+
+;; Admission follows the reducer even when a scalar builtin would pass the atom through.
+(set A (fn [] (do (set n (+ n 1)) 'abc)))
+(set D (fn [] (do (set n (+ n 1)) 2024.01.01)))
+(set N (fn [] (do (set n (+ n 1)) null)))
+(set n 0)
+(select {r: (prod (A)) from: t}) !- type
+n -- 1
+(select {r: (avg (A)) from: t}) !- type
+n -- 2
+(select {r: (prod (D)) from: t}) !- type
+n -- 3
+(select {r: (prod (A)) k: 7 from: t where: (> v 9)}) !- type
+n -- 4
+(select {r: (avg (A)) w: v from: empty}) !- type
+n -- 5
+(select {r: (+ (prod (A)) (count (E))) from: t}) !- type
+n -- 6
+(select {r: (+ 0 (avg (A))) from: empty}) !- type
+n -- 7
+(at (select {r: (count (N)) from: t}) 'r) -- [4]
+n -- 8
+(at (select {r: (count (N)) k: 7 from: t where: (> v 2)}) 'r) -- [2]
+n -- 9
+(at (select {r: (+ 0 (count (N))) from: empty}) 'r) -- [0]
+n -- 10
+(select {r: (prod (N)) from: t}) !- type
+n -- 11
+(select {r: (avg (N)) from: t}) !- type
+n -- 12
+(select {r: (prod (N)) w: v from: empty}) !- type
+n -- 13
+(select {r: (avg (N)) k: 7 from: t where: (> v 9)}) !- type
+n -- 14
+
+(set T (fn [] (do (set n (+ n 1)) "abc")))
+(at (select {r: (count (T)) from: t}) 'r) -- [4]
+n -- 15
+(set msg (fn [e] (at e 'msg)))
+(try (select {r: (+ 0 (avg (T))) from: t}) msg) -- "avg expects a numeric or temporal vector, got STR"
+n -- 16
+(try (select {r: (+ 0 (prod (D))) from: t}) msg) -- "prod expects a numeric vector, got DATE"
+n -- 17
+
+;; avg reduces a date as a column. Calling the helper directly keeps the date.
+(set n 0)
+(at (select {r: (avg (D)) k: 7 from: t}) 'r) -- [8766.0]
+n -- 1
+(at (select {r: (+ 0 (avg (D))) from: empty}) 'r) -- [0Nf]
+n -- 2
+(D) -- 2024.01.01
+n -- 3
+
+;; TIMESPAN has its own average and typed empty result.
+(set Span (fn [] (do (set n (+ n 1)) (as 'TIMESPAN 5))))
+(set n 0)
+(at (select {r: (avg (Span)) from: t}) 'r) -- (as 'TIMESPAN [5])
+n -- 1
+(at (select {r: (avg (Span)) k: 7 from: t}) 'r) -- (as 'TIMESPAN [5])
+n -- 2
+(at (select {r: (avg (Span)) k: 7 from: t where: (> v 9)}) 'r) -- [0Nn]
+n -- 3
+(at (select {r: (avg (Span)) from: empty}) 'r) -- [0Nn]
+n -- 4
+(Span) -- (as 'TIMESPAN 5)
+n -- 5
+
+;; #3348 keeps its one-cell average and rejects generic null under arithmetic.
+(set Inc (fn [x] (do (set n (+ n 1)) (+ x 1))))
+(set Nil (fn [x] (do (set n (+ n 1)) null)))
+(set n 0)
+(at (select {r: (+ (avg (Inc (sum v))) (count (N))) from: empty}) 'r) -- [1.0]
+n -- 2
+(select {r: (+ (count (Nil (sum v))) (prod (E))) from: t}) !- type
+n -- 3
+
+;; Only reached calls can raise. A failure stops the next operand.
+(set F (fn [] (do (set n (+ n 1)) (med 2024.01.01))))
+(set n 0)
+(at (select {r: (+ 0 (if false (prod (F)) (count (E)))) from: t}) 'r) -- [4]
+n -- 1
+(select {r: (count (F)) from: empty}) !- type
+n -- 2
+(select {r: (prod (F)) k: 7 from: t where: (> v 9)}) !- type
+n -- 3
+(select {r: (+ (avg (F)) (prod (E))) from: t}) !- type
+n -- 4
+
+(set Ten (fn [x] (do (set n (+ n 10)) 5)))
+(set BadRow (fn [x] (do (set n (+ n 10)) (med 2024.01.01))))
+(set n 0)
+(select {r: (- (prod (F)) (prod (Ten v))) from: t}) !- type
+n -- 1
+(set n 0)
+(select {r: (- (prod (BadRow v)) (prod (H))) from: t}) !- type
+n -- 10
+
+;; A captured value, a shadowed reducer and other query contexts keep their rules.
+(set C ((fn [x] (fn [] (do (set n (+ n 1)) x))) 5))
+(set n 0)
+(at (select {r: (prod (C)) from: t}) 'r) -- [5]
+(at (select {r: (+ 0 (avg (C))) from: empty}) 'r) -- [5.0]
+n -- 2
+((fn [prod] (at (select {r: (+ 0 (prod (E))) from: t}) 'r)) (fn [x] (+ x 2))) -- [7 7 7 7]
+n -- 6
+(at (update {r: (+ 0 (prod (E))) from: t}) 'r) -- [625 625 625 625]
+n -- 7
+(at (select {r: (+ 0 (prod (E))) by: v from: t}) 'r) -- [5 5 5 5]
+n -- 11
+
+(set S (table [v E] (list [1 2 3 4] [6 7 8 9])))
+(set n 0)
+(select {r: (+ 0 (prod (E))) from: S}) !- type
+n -- 0
+
+;; Explicit per-row migration.
+(set n 0)
+(set kept (at (select {v: v from: t where: (> v 2)}) 'v))
+(prod (map (fn [x] (E)) kept)) -- 25
+n -- 2
+
+(set n 0)
+(prod (map (fn [x] (E)) (take kept 0))) -- 1
+n -- 0
+
+;; No repeated scalar column for a million rows.
+(set big (table [v] (list (til 1000000))))
+(set n 0)
+(< (at (.mem.ts (select {r: (count (E)) from: big})) 'allocated-bytes) 1000000) -- true
+(< (at (.mem.ts (select {r: (prod (E)) k: 7 from: big})) 'allocated-bytes) 1000000) -- true
+(< (at (.mem.ts (select {r: (+ 0 (avg (E))) from: big})) 'allocated-bytes) 1000000) -- true
+n -- 3
