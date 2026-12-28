@@ -34,6 +34,7 @@
 #include "table/sym.h"
 #include "lang/eval.h"
 #include "lang/internal.h"
+#include "ops/internal.h"
 #include "lang/format.h"
 #include "core/platform.h"
 #include "store/hnsw.h"
@@ -210,6 +211,45 @@ static test_result_t test_norm_list(void) {
 
 /* Helper: common 5-row test column built in-script. */
 #define FIVE_VECS "(list [1.0 0.0 0.0] [0.0 1.0 0.0] [0.0 0.0 1.0] [1.0 1.0 0.0] [1.0 0.0 1.0])"
+
+/* A prepared node borrows both widths. The original float constructor
+ * must still search for the rounded value, even over double rows. */
+static test_result_t test_knn_query_lifetime(void) {
+    ray_t* tbl = ray_eval_str("(table [id vec] (list [0 1] (list [1.0 0.0] [1.00000001 0.0])))");
+    ray_t* v = ray_eval_str("[1.00000001 0.0]");
+    TEST_ASSERT(tbl && !RAY_IS_ERR(tbl) && v && !RAY_IS_ERR(v), "knn fixture");
+    int64_t sym = ray_sym_intern("vec", 3);
+    emb_query_t q;
+    TEST_ASSERT_TRUE(emb_query_init(&q, v, 2));
+    ray_release(v);
+    TEST_ASSERT_EQ_PTR(q.f, (float*)(void*)(q.d + 2));
+    for (int prepared = 0; prepared <= 1; prepared++) {
+        ray_graph_t* g = ray_graph_new(tbl);
+        TEST_ASSERT_NOT_NULL(g);
+        ray_op_t* src = ray_const_table(g, tbl);
+        ray_op_t* op = prepared ? ray_knn_rerank_prepared(g, src, sym, &q, 1, RAY_HNSW_L2)
+                                : ray_knn_rerank(g, src, sym, q.f, 2, 1, RAY_HNSW_L2);
+        TEST_ASSERT_NOT_NULL(op);
+        ray_t* r = ray_execute(g, op);
+        ray_graph_free(g);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "knn rerank");
+        ray_t* ids = ray_table_get_col(r, ray_sym_intern("id", 2));
+        TEST_ASSERT(ids && ids->len == 1, "one winner");
+        TEST_ASSERT_EQ_I(((int64_t*)ray_data(ids))[0], prepared);
+        ray_release(r);
+    }
+    /* The caller can still scan with the query after graph teardown. */
+    int64_t id;
+    double d;
+    int64_t got = ray_emb_knn_scan_prepared(ray_table_get_col(tbl, sym), NULL, 0, NULL, 2, &q,
+                                            RAY_HNSW_L2, 1, &id, &d, NULL);
+    TEST_ASSERT_EQ_I(got, 1);
+    TEST_ASSERT_EQ_I(id, 1);
+    TEST_ASSERT_TRUE(d == 0.0);
+    emb_query_drop(&q);
+    ray_release(tbl);
+    PASS();
+}
 
 static test_result_t test_knn_cosine(void) {
     /* Top-3 nearest to [1,0,0] by cosine distance: row 0 (dist 0), then rows 3 and 4 (both 1-1/√2). */
@@ -2275,6 +2315,7 @@ const test_entry_t embedding_entries[] = {
     { "embedding/l2_dist_list", test_l2_dist_list, emb_setup, emb_teardown },
     { "embedding/inner_prod_list", test_inner_prod_list, emb_setup, emb_teardown },
     { "embedding/norm_list", test_norm_list, emb_setup, emb_teardown },
+    { "embedding/knn_query_lifetime", test_knn_query_lifetime, emb_setup, emb_teardown },
     { "embedding/knn_cosine", test_knn_cosine, emb_setup, emb_teardown },
     { "embedding/knn_l2", test_knn_l2, emb_setup, emb_teardown },
     { "embedding/knn_ip", test_knn_ip, emb_setup, emb_teardown },
