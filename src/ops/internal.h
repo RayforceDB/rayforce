@@ -2832,6 +2832,12 @@ void ray_group_emit_filter_set(ray_group_emit_filter_t filter);
 int32_t ray_group_first_seen_set(int32_t depth);
 /* Whether the calling thread's eval depth is the armed depth. */
 bool ray_group_first_seen_active(void);
+/* Armed at a select's eval depth when a key's values are in no first-seen
+ * order (a SYM column's codes standing for a STR key): its group node takes
+ * no dense slot route, whose groups come in slot order.  -1 disarms;
+ * returns the previous depth. */
+int32_t ray_group_slot_order_off_set(int32_t depth);
+bool ray_group_slot_order_off_active(void);
 /* Hash-aggregate rows [start, end) into ht.
  *
  * When match_idx is non-NULL, the loop iterates `i` in [start, end)
@@ -3011,7 +3017,23 @@ ray_t* pivot_flatten_parted(ray_t* tbl);
 ray_t* exec_flatten_parted_table(ray_t* tbl);
 ray_t* pivot_col_names(ray_t* pcol, int64_t* rows, int64_t n, ray_t* tbl);
 
-/* ── embedding_exec.c ── */
+/* ── embedding.c / rerank.c ── */
+/* A query, laid out once for whatever width a row turns out to have. */
+typedef struct emb_query {
+    double* d;      /* dim doubles; owns the block the floats are in too */
+    float*  f;      /* the same as floats */
+    double  norm;
+    int32_t dim;
+} emb_query_t;
+
+bool emb_query_init(emb_query_t* q, ray_t* v, int32_t dim);
+void emb_query_drop(emb_query_t* q);
+int64_t ray_emb_knn_scan_prepared(ray_t* col, const int64_t* part_rows, int64_t n_parts,
+                                  const int64_t* only, int64_t n, const emb_query_t* q,
+                                  ray_hnsw_metric_t metric, int64_t k, int64_t* ids, double* dists, int64_t* bad_row);
+/* The graph borrows the prepared query through execution. */
+ray_op_t* ray_knn_rerank_prepared(ray_graph_t* g, ray_op_t* src, int64_t col_sym,
+                                  const emb_query_t* query, int64_t k, ray_hnsw_metric_t metric);
 ray_t* exec_ann_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src);
 ray_t* exec_knn_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src);
 /* The rows idx[0, n) of `tbl`, ascending, as a flat table (ops/filter.c). */

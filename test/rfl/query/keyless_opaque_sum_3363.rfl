@@ -1,0 +1,107 @@
+;; @also-unfused
+;; #3363. Check both the error and the running call count at each output.
+(set t (table [v] (list [1 2 3 4])))
+(set empty (take t 0))
+(set err (fn [e] (list (at e 'code) (at e 'msg) n)))
+(set want (fn [ty calls] (list 'type (format "select: aggregation does not admit input type %" ty) calls)))
+
+(set n 0)
+(set E (fn [] (do (set n (+ n 1)) 'abc)))
+(try (select {r: (sum (E)) from: t}) err) -- (want 'SYM 1)
+(try (select {r: (sum (E)) k: 7 from: t}) err) -- (want 'SYM 2)
+(try (select {r: (sum (E)) w: v from: t}) err) -- (want 'SYM 3)
+(try (select {r: (sum (E)) from: t where: (> v 2)}) err) -- (want 'SYM 4)
+(try (select {r: (sum (E)) k: 7 from: t where: (> v 2)}) err) -- (want 'SYM 5)
+(try (select {r: (sum (E)) w: v from: t where: (> v 2)}) err) -- (want 'SYM 6)
+(try (select {r: (sum (E)) from: t where: (> v 9)}) err) -- (want 'SYM 7)
+(try (select {r: (sum (E)) k: 7 from: t where: (> v 9)}) err) -- (want 'SYM 8)
+(try (select {r: (sum (E)) w: v from: t where: (> v 9)}) err) -- (want 'SYM 9)
+(try (select {r: (sum (E)) from: empty}) err) -- (want 'SYM 10)
+(try (select {r: (sum (E)) k: 7 from: empty}) err) -- (want 'SYM 11)
+(try (select {r: (sum (E)) w: v from: empty}) err) -- (want 'SYM 12)
+
+(set n 0)
+(set E (fn [] (do (set n (+ n 1)) "abc")))
+(try (select {r: (sum (E)) from: t}) err) -- (want 'STR 1)
+(try (select {r: (sum (E)) k: 7 from: t}) err) -- (want 'STR 2)
+(try (select {r: (sum (E)) from: t where: (> v 2)}) err) -- (want 'STR 3)
+(try (select {r: (sum (E)) k: 7 from: t where: (> v 2)}) err) -- (want 'STR 4)
+(try (select {r: (sum (E)) from: t where: (> v 9)}) err) -- (want 'STR 5)
+(try (select {r: (sum (E)) k: 7 from: t where: (> v 9)}) err) -- (want 'STR 6)
+(try (select {r: (sum (E)) from: empty}) err) -- (want 'STR 7)
+(try (select {r: (sum (E)) k: 7 from: empty}) err) -- (want 'STR 8)
+
+(set n 0)
+(set E (fn [] (do (set n (+ n 1)) 2024.01.01)))
+(try (select {r: (sum (E)) from: t}) err) -- (want 'DATE 1)
+(try (select {r: (sum (E)) k: 7 from: t}) err) -- (want 'DATE 2)
+(try (select {r: (sum (E)) from: t where: (> v 2)}) err) -- (want 'DATE 3)
+(try (select {r: (sum (E)) k: 7 from: t where: (> v 2)}) err) -- (want 'DATE 4)
+(try (select {r: (sum (E)) from: t where: (> v 9)}) err) -- (want 'DATE 5)
+(try (select {r: (sum (E)) k: 7 from: t where: (> v 9)}) err) -- (want 'DATE 6)
+(try (select {r: (sum (E)) from: empty}) err) -- (want 'DATE 7)
+(try (select {r: (sum (E)) k: 7 from: empty}) err) -- (want 'DATE 8)
+
+(set n 0)
+(set E (fn [] (do (set n (+ n 1)) (as 'GUID "00000000-0000-0000-0000-000000000001"))))
+(try (select {r: (sum (E)) from: t}) err) -- (want 'GUID 1)
+(try (select {r: (sum (E)) k: 7 from: t}) err) -- (want 'GUID 2)
+(try (select {r: (sum (E)) from: t where: (> v 2)}) err) -- (want 'GUID 3)
+(try (select {r: (sum (E)) k: 7 from: t where: (> v 2)}) err) -- (want 'GUID 4)
+(try (select {r: (sum (E)) from: t where: (> v 9)}) err) -- (want 'GUID 5)
+(try (select {r: (sum (E)) k: 7 from: t where: (> v 9)}) err) -- (want 'GUID 6)
+(try (select {r: (sum (E)) from: empty}) err) -- (want 'GUID 7)
+(try (select {r: (sum (E)) k: 7 from: empty}) err) -- (want 'GUID 8)
+
+;; Admitted atoms stand for each row. A vector is summed once as given.
+(set n 0)
+(set E (fn [] (do (set n (+ n 1)) 5)))
+(at (select {r: (sum (E)) from: t}) 'r) -- [20]
+n -- 1
+(at (select {r: (sum (E)) k: 7 from: t}) 'r) -- [20]
+n -- 2
+(set E (fn [] (do (set n (+ n 1)) 2.5)))
+(at (select {r: (sum (E)) from: t}) 'r) -- [10.0]
+n -- 3
+(at (select {r: (sum (E)) k: 7 from: t}) 'r) -- [10.0]
+n -- 4
+(set E (fn [] (do (set n (+ n 1)) true)))
+(at (select {r: (sum (E)) from: t}) 'r) -- [4]
+n -- 5
+(at (select {r: (sum (E)) k: 7 from: t}) 'r) -- [4]
+n -- 6
+(set E (fn [] (do (set n (+ n 1)) (as 'TIMESPAN 5))))
+(at (select {r: (sum (E)) from: t}) 'r) -- (as 'TIMESPAN [20])
+n -- 7
+(at (select {r: (sum (E)) k: 7 from: t}) 'r) -- (as 'TIMESPAN [20])
+n -- 8
+(set E (fn [] (do (set n (+ n 1)) 0Nl)))
+(at (select {r: (sum (E)) from: t}) 'r) -- [0]
+n -- 9
+(at (select {r: (sum (E)) k: 7 from: t}) 'r) -- [0]
+n -- 10
+(set E (fn [] (do (set n (+ n 1)) [2 3])))
+(at (select {r: (sum (E)) from: t}) 'r) -- [5]
+n -- 11
+(at (select {r: (sum (E)) k: 7 from: t}) 'r) -- [5]
+n -- 12
+
+;; Generic null still fails at broadcast beside a literal.
+(set E (fn [] (do (set n (+ n 1)) null)))
+(at (select {r: (sum (E)) from: t}) 'r) -- (list null)
+n -- 13
+(try (select {r: (sum (E)) k: 7 from: t}) err) -- (list 'type "select: cannot broadcast a ? value to a column" 14)
+
+;; Literal, inlined reduction and comparison retain their own rules.
+(at (select {r: (sum 'abc) from: t}) 'r) -- [abc]
+(set GS (fn [] (if (> (sum v) 0) 'abc 'def)))
+(select {r: (sum (GS)) from: t}) !- type
+(at (select {r: (sum (GS)) k: 7 from: t}) 'r) -- [abc]
+(set n 0)
+(set E (fn [] (do (set n (+ n 1)) 'abc)))
+(at (select {r: (== (sum (E)) 'abc) k: 7 from: t}) 'r) -- [true]
+n -- 1
+
+;; To keep the atom in a one-row table, call E directly outside select.
+(table [r k] (list (enlist (E)) [7])) -- (table [r k] (list [abc] [7]))
+n -- 2

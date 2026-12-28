@@ -41,6 +41,7 @@ static void contract_teardown(void) {
     ray_agg_radix_wave_bytes = 0;
     ray_agg_radix_spill = 0;
     ray_select_if_coded_off_for_test(false);
+    ray_select_if_sym_codes_off_for_test(false);
     ray_str_code_off_for_test(false);
     ray_str_code_round_ranks_set_for_test(0);
     ray_runtime_destroy(contract_runtime);
@@ -1369,6 +1370,160 @@ static test_result_t test_if_coded_route(void) {
     TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the parted table's groups row-wise");
     ray_release(r);
     r = ray_eval_str(ray_test_tmp("(.sys.exec \"rm -rf /tmp/rf_agg_contract_ifc\")"));
+    if (r) ray_release(r);
+#endif
+    PASS();
+}
+
+/* A by-dict key of an if over a SYM column and the text literal "" — a STR
+ * column, as the select types it — that only the grouping reads is the
+ * column's codes (key_if_sym_codes): each answer is the row-wise one (the
+ * path off), byte for byte, its key STR, over the global table's symbols, a
+ * FILE domain, a compressed (FSST) one and a Parquet file's read whole and
+ * scanned (a domain built in memory); the literal in either arm, ""
+ * first seen and not, cells that are "" (the null symbol) beside it, under
+ * a where:, a sort and take on an output, a table below the parallel
+ * threshold, keys of few values each (which group by dense slots
+ * otherwise, in their code order).  Row-wise, the same answers: the key
+ * sorted on or read by an output, a literal the select reads as a symbol
+ * (the key SYM), a numeric condition, keys alone. */
+static test_result_t test_if_sym_codes_route(void) {
+    static const char* const setup =
+        "(set N 72000) (set i (til N)) "
+        "(set W (as 'SYM [\"\" \"http://a.example/x\" \"r2\" \"https://www.b.example/some/longer/path?q=1\" \"r4\" \"r5\" \"r6\" \"r7\"])) "
+        "(set T0 (table [r rr c v u] (list (at W (% (* 7 i) 8)) (at W (% (+ 1 (* 7 i)) 8)) (% i 3) (% i 11) (at (as 'SYM [u1 u2 u3]) (% (div i 5) 3))))) "
+        "(set T T0) 0";
+    ray_t* r = ray_eval_str(setup);
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    /* {query over T, the route expected} */
+    const struct { const char* q; uint64_t coded; } cases[] = {
+        { "(select {from: T by: {v: v k: (if (and (== c 0) (< v 5)) r \"\") u: u} n: (count u) desc: n take: [5 10]})", 1 },
+        { "(select {from: T by: {k: (if (!= c 0) \"\" r)} n: (count u)})", 1 },
+        { "(select {from: T by: {k: (if (== c 0) rr \"\")} n: (count u)})", 1 },
+        { "(select {from: T by: {k: (if (== c 0) rr \"\") v: v} n: (count u) s: (sum v)})", 1 },
+        { "(select {from: T by: {k: (if (== c 0) rr \"\") u: u} n: (count u) m: (max v) desc: n take: 7})", 1 },
+        { "(select {from: T by: {k: (if (== c 2) rr \"\")} n: (count u) where: (> v 3)})", 1 },
+        { "(select {from: (take T 100) by: {k: (if (== c 0) rr \"\") v: v} n: (count u)})", 1 },
+        { "(select {from: T by: {k: (if (== c 1) r \"\")} n: (count u) asc: k})", 0 },
+        { "(select {from: T by: {k: (if (== c 1) r \"\")} n: (count u) f: (first k)})", 0 },
+        { "(select {from: T by: {k: (if (== c 0) r \"zz\")} n: (count u)})", 0 },
+        { "(select {from: T by: {k: (if c r \"\")} n: (count u)})", 0 },
+        { "(select {from: T by: {k: (if (== c 0) r \"\")}})", 0 },
+    };
+    const char* const tables[] = { "T0", "TF", "TZ", "TP", "TS" };
+#ifndef RAY_OS_WINDOWS
+    r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_ifs\") "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_ifs/f/\" T0 \"/tmp/rf_agg_contract_ifs/f.sym\") "
+                                  "(.db.splayed.set \"/tmp/rf_agg_contract_ifs/z/\" T0 \"/tmp/rf_agg_contract_ifs/z.sym\") 0)"));
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    TEST_ASSERT_EQ_I(ray_sym_domain_compress(ray_test_tmp("/tmp/rf_agg_contract_ifs/z.sym")), RAY_OK);
+    r = ray_eval_str(ray_test_tmp("(do (set TF (.db.splayed.get \"/tmp/rf_agg_contract_ifs/f/\" \"/tmp/rf_agg_contract_ifs/f.sym\")) "
+                                  "(set TZ (.db.splayed.get \"/tmp/rf_agg_contract_ifs/z/\" \"/tmp/rf_agg_contract_ifs/z.sym\")) 0)"));
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    /* a Parquet file's text columns read as SYM, read whole and scanned:
+     * their symbols in a domain built in memory, read from its atoms */
+    r = ray_eval_str(ray_test_tmp("(do (.parquet.write (select {from: T0 r: (as 'STR r) rr: (as 'STR rr) c: c v: v u: (as 'STR u)}) \"/tmp/rf_agg_contract_ifs/t.parquet\") "
+                                  "(set TP (.parquet.read {types: ['SYM 'SYM 'I64 'I64 'SYM]} \"/tmp/rf_agg_contract_ifs/t.parquet\")) "
+                                  "(set TS (.parquet.scan {types: ['SYM 'SYM 'I64 'I64 'SYM]} \"/tmp/rf_agg_contract_ifs/t.parquet\")) 0)"));
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    const size_t n_tables = 5;
+#else
+    const size_t n_tables = 1;
+#endif
+    char src[1024];
+    for (size_t t = 0; t < n_tables; t++) {
+        snprintf(src, sizeof src, "(set T %s)", tables[t]);
+        r = ray_eval_str(src);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        for (size_t c = 0; c < sizeof(cases)/sizeof(cases[0]); c++) {
+            ray_select_if_sym_codes_off_for_test(true);
+            snprintf(src, sizeof src, "(set O %s)", cases[c].q);
+            r = ray_eval_str(src);
+            ray_select_if_sym_codes_off_for_test(false);
+            TEST_ASSERT_NOT_NULL(r);
+            if (RAY_IS_ERR(r)) {
+                /* (take T 100) of the scanned file raises on either path
+                 * (take of a Parquet scan): the same error */
+                char code[64];
+                snprintf(code, sizeof code, "%s", ray_err_code(r));
+                ray_error_free(r);
+                snprintf(src, sizeof src, "(set R %s)", cases[c].q);
+                r = ray_eval_str(src);
+                TEST_ASSERT_NOT_NULL(r);
+                TEST_ASSERT_FMT(RAY_IS_ERR(r) && strcmp(ray_err_code(r), code) == 0,
+                                "%s over %s: the row-wise error %s", cases[c].q, tables[t], code);
+                ray_error_free(r);
+                continue;
+            }
+            ray_release(r);
+            agg_route_reset();
+            snprintf(src, sizeof src, "(set R %s)", cases[c].q);
+            r = ray_eval_str(src);
+            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+            TEST_ASSERT_FMT(agg_route_stats().key_if_sym_codes == cases[c].coded, "%s over %s: %llu coded",
+                            cases[c].q, tables[t], (unsigned long long)agg_route_stats().key_if_sym_codes);
+            r = ray_eval_str("(and (== (type (at R 'k)) (type (at O 'k))) (> (count R) 0) (all (== (ser R) (ser O))))");
+            TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+            TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s over %s: the row-wise answer, byte for byte", cases[c].q, tables[t]);
+            ray_release(r);
+        }
+    }
+    /* by hand: the key STR, in first-seen order — the literal's "" first
+     * (row 0 chooses it), with the 48000 rows of c 1 and 2 and the 3000
+     * empty cells of c 0; the literal second when row 0 is a text */
+    r = ray_eval_str("(set R (select {from: T0 by: {k: (if (!= c 0) \"\" r)} n: (count u)}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    r = ray_eval_str("(and (== (type (at R 'k)) 'STR) (== (count R) 8) (== (at (at R 'k) 0) \"\") "
+                     "(== (at (at R 'n) 0) 51000) (== (sum (at R 'n)) N))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "eight STR groups, \"\" first with 51000 rows");
+    ray_release(r);
+    r = ray_eval_str("(set R (select {from: T0 by: {k: (if (== c 0) rr \"\")} n: (count u)}))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    r = ray_eval_str("(and (== (type (at R 'k)) 'STR) (== (count R) 8) (== (at (at R 'k) 0) \"http://a.example/x\") "
+                     "(== (at (at R 'k) 1) \"\") (== (at (at R 'n) 1) 51000))");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT(r->type == -RAY_BOOL && r->b8, "the first row's text first, \"\" second with 51000 rows");
+    ray_release(r);
+    /* a column named eval: (eval nameK) as a call still runs eval, which
+     * reads the key k by its name — another key or an output reading it
+     * sees the STR key, row-wise (m STR, each n str); read by the grouping
+     * alone, the codes */
+    r = ray_eval_str("(do (set X (table [r q eval] (list [a a b c] [true false true false] (til 4)))) (set nameK (quote k)) 0)");
+    TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+    const struct { const char* q; uint64_t coded; const char* check; } evals[] = {
+        { "(select {from: X by: {k: (if q r \"\") m: (eval nameK)} n: (count r)})", 0,
+          "(and (== (type (at R 'k)) 'STR) (== (type (at R 'm)) 'STR) (== (count R) 3))" },
+        { "(select {from: X by: {k: (if q r \"\")} n: (type (first (eval nameK)))})", 0,
+          "(and (== (type (at R 'k)) 'STR) (== (count R) 3) (all (== (at R 'n) 'str)))" },
+        { "(select {from: X by: {k: (if q r \"\")} n: (count r)})", 1,
+          "(and (== (type (at R 'k)) 'STR) (== (count R) 3) (all (== (at R 'n) [1 2 1])))" },
+    };
+    for (size_t c = 0; c < sizeof(evals)/sizeof(evals[0]); c++) {
+        ray_select_if_sym_codes_off_for_test(true);
+        snprintf(src, sizeof src, "(set O %s)", evals[c].q);
+        r = ray_eval_str(src);
+        ray_select_if_sym_codes_off_for_test(false);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        agg_route_reset();
+        snprintf(src, sizeof src, "(set R %s)", evals[c].q);
+        r = ray_eval_str(src);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r)); ray_release(r);
+        TEST_ASSERT_FMT(agg_route_stats().key_if_sym_codes == evals[c].coded, "%s: %llu coded",
+                        evals[c].q, (unsigned long long)agg_route_stats().key_if_sym_codes);
+        r = ray_eval_str(evals[c].check);
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s: the STR key's answer", evals[c].q);
+        ray_release(r);
+        r = ray_eval_str("(all (== (ser R) (ser O)))");
+        TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FMT(r->type == -RAY_BOOL && r->b8, "%s: the row-wise answer, byte for byte", evals[c].q);
+        ray_release(r);
+    }
+#ifndef RAY_OS_WINDOWS
+    r = ray_eval_str("(do (set T 0) (set TF 0) (set TZ 0) (set TP 0) (set TS 0) 0)");
+    if (r) ray_release(r);
+    r = ray_eval_str(ray_test_tmp("(.sys.exec \"rm -rf /tmp/rf_agg_contract_ifs\")"));
     if (r) ray_release(r);
 #endif
     PASS();
@@ -9420,6 +9575,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/text_projection_typed_rowwise", test_text_projection_typed_rowwise, contract_setup, contract_teardown },
     { "agg_contract/text_projection_group_order", test_text_projection_group_order, contract_setup, contract_teardown },
     { "agg_contract/if_coded_route", test_if_coded_route, contract_setup, contract_teardown },
+    { "agg_contract/if_sym_codes_route", test_if_sym_codes_route, contract_setup, contract_teardown },
     { "agg_contract/str_code_route", test_str_code_route, contract_setup, contract_teardown },
     { "agg_contract/text_projection_add_col_fails", test_text_projection_add_col_fails, contract_setup, contract_teardown },
     { "agg_contract/derived_key_per_str_value_route", test_derived_key_per_str_value_route, contract_setup, contract_teardown },

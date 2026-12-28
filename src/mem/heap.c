@@ -233,10 +233,6 @@ void ray_dfd_check_live(const void* p, const char* who) {
     if (p && dfd_contains(p)) dfd_report(who, p);
 }
 
-/* Walk every freelist of every registered heap; abort on NULL links or
- * cycles.  Called at GC entry so corruption is caught at the same point
- * the release build crashes (issue #240), but deterministically. */
-static void dfd_validate_freelists(void);
 #else
 #define dfd_add(p)              ((void)0)
 #define dfd_remove(p)           ((void)0)
@@ -3464,29 +3460,63 @@ static void heap_adopt_forget(ray_heap_t* h);
 static void heap_adopt_carry(ray_heap_t* dst, ray_heap_t* src);
 static bool heap_destroy_hand_on(ray_heap_t* h);
 
+void ray_heap_env_read(ray_heap_env_t* env) {
+    env->slab_budget = RAY_SLAB_BUDGET;
+    const char* b = getenv("RAY_SLAB_BUDGET");
+    if (b && *b) {
+        char* end = NULL;
+        unsigned long long bv = strtoull(b, &end, 10);
+        if (end && *end == '\0' && bv > 0) env->slab_budget = (size_t)bv;
+    }
+    _Static_assert(sizeof(env->swap_path) == sizeof(((ray_heap_t*)0)->swap_path),
+                   "the snapshot holds a heap's swap path");
+    heap_swap_dir(env->swap_path, sizeof(env->swap_path));
+}
+
 void ray_heap_init(void) {
     if (ray_tl_heap) return;
+    ray_heap_env_t env;
+    ray_heap_env_read(&env);
+    ray_heap_init_env(&env, ray_heap_take_idle(&env));
+}
 
-    /* Adopt an abandoned heap before mapping a new one: a heap that is never
-     * destroyed can be looked up on the lock-free cross-thread free path
-     * without racing a munmap.  It comes with only the pools that still hold
-     * a live block (heap_abandon_pools). */
+/* Adopt an abandoned heap before mapping a new one: a heap that is never
+ * destroyed can be looked up on the lock-free cross-thread free path
+ * without racing a munmap.  It comes with only the pools that still hold a
+ * live block (heap_abandon_pools).  Made ready here, on the taker's thread,
+ * whichever thread binds it after: its walk of the old owner's blocks must
+ * not overlap work that frees into them on the taker's side (a pool's
+ * workers are handed theirs by the pool's creator for that reason). */
+ray_heap_t* ray_heap_take_idle(const ray_heap_env_t* env) {
     ray_registry_lock();
     ray_heap_t* reuse = g_heap_idle;
     if (reuse) g_heap_idle = reuse->idle_next;
     ray_registry_unlock();
-    if (reuse) {
-        reuse->idle_next = NULL;
-        /* Environment belongs to the adopting thread, not the old owner. */
-        heap_swap_dir(reuse->swap_path, sizeof(reuse->swap_path));
-        ray_heap_set_tl(reuse);
-        /* Blocks of this heap freed by other threads while it was idle sat
-         * on its foreign list, which only an owner drains: take them back
-         * now, as its thread did when it left, so the adopter starts with
-         * that memory on its freelists rather than queued (and with nothing
-         * of the old owner's pending, for code that reads the list). */
-        heap_drain_foreign(reuse);
-        heap_adopt_record(reuse);
+    if (!reuse) return NULL;
+    reuse->idle_next = NULL;
+    /* Environment belongs to the adopting thread, not the old owner. */
+    memcpy(reuse->swap_path, env->swap_path, sizeof(reuse->swap_path));
+    /* Blocks of this heap freed by other threads while it was idle sat on
+     * its foreign list, which only an owner drains: take them back now, as
+     * its thread did when it left, so the adopter starts with that memory
+     * on its freelists rather than queued (and with nothing of the old
+     * owner's pending, for code that reads the list). */
+    heap_drain_foreign(reuse);
+    heap_adopt_record(reuse);
+    return reuse;
+}
+
+void ray_heap_give_back(ray_heap_t* h) {
+    ray_registry_lock();
+    h->idle_next = g_heap_idle;
+    g_heap_idle = h;
+    ray_registry_unlock();
+}
+
+void ray_heap_init_env(const ray_heap_env_t* env, ray_heap_t* taken) {
+    if (ray_tl_heap) return;
+    if (taken) {
+        ray_heap_set_tl(taken);
         return;
     }
 
@@ -3514,27 +3544,23 @@ void ray_heap_init(void) {
     }
     h->id = (uint16_t)id;
 
-    /* Register in global heap registry (lock: serialize the slot write
-     * against a concurrent register / unregister). */
-    ray_registry_lock();
-    ray_heap_registry[h->id % RAY_HEAP_REGISTRY_SIZE] = h;
-    ray_registry_unlock();
-
     /* Initialize circular sentinel freelists */
     for (int i = 0; i < RAY_HEAP_FL_SIZE; i++)
         fl_init(&h->freelist[i]);
+
+    /* Register in global heap registry once the freelists are set up (lock:
+     * serialize the slot write against a concurrent register / unregister;
+     * its release makes the initialised heap what a reader that takes it
+     * sees). */
+    ray_registry_lock();
+    ray_heap_registry[h->id % RAY_HEAP_REGISTRY_SIZE] = h;
+    ray_registry_unlock();
 
     /* Per-order slab push caps from the byte budget (env-overridable).
      * cap[o] = clamp(budget / 2^o, 1, RAY_SLAB_CACHE_SIZE): large orders
      * keep fewer entries, giving a predictable per-thread RSS ceiling. */
     {
-        size_t budget = RAY_SLAB_BUDGET;
-        const char* b = getenv("RAY_SLAB_BUDGET");
-        if (b && *b) {
-            char* end = NULL;
-            unsigned long long bv = strtoull(b, &end, 10);
-            if (end && *end == '\0' && bv > 0) budget = (size_t)bv;
-        }
+        size_t budget = env->slab_budget;
         for (int i = 0; i < RAY_SLAB_ORDERS; i++) {
             size_t bsize = BSIZEOF(RAY_SLAB_MIN + i);
             size_t cap = budget / bsize;
@@ -3551,8 +3577,8 @@ void ray_heap_init(void) {
      * swap files carry the pid so they never collide.  A trailing slash is
      * always ensured so heap_add_pool can concatenate `<swap_path><filename>`
      * unconditionally.  An empty / over-long value is rejected in favour of
-     * the next option. */
-    heap_swap_dir(h->swap_path, sizeof(h->swap_path));
+     * the next option (heap_swap_dir, via ray_heap_env_read). */
+    memcpy(h->swap_path, env->swap_path, sizeof(h->swap_path));
 
     ray_heap_set_tl(h);
 }
@@ -3691,28 +3717,29 @@ void ray_heap_destroy(void) {
  * blocks — so the whole pass is gone. */
 
 #ifdef DEBUG
-static void dfd_validate_freelists(void) {
-    if (!dfd_enabled()) return;
-    for (int hid = 0; hid < RAY_HEAP_REGISTRY_SIZE; hid++) {
-        ray_heap_t* gh = ray_heap_registry[hid];
-        if (!gh) continue;
-        for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
-            ray_fl_head_t* fh = &gh->freelist[ord];
-            ray_t* blk = fh->fl_next;
-            int64_t steps = 0;
-            while (blk != (ray_t*)fh) {
-                if (!blk) {
-                    fprintf(stderr, "\n=== DFD: NULL link in heap %u freelist order %d ===\n",
-                            gh->id, ord);
-                    dfd_report("freelist NULL link", NULL);
-                }
-                if (++steps > (int64_t)1e8) {
-                    fprintf(stderr, "\n=== DFD: cycle in heap %u freelist order %d ===\n",
-                            gh->id, ord);
-                    dfd_report("freelist cycle", blk);
-                }
-                blk = blk->fl_next;
+/* Walk every freelist of `gh`; abort on NULL links or cycles.  Run at GC
+ * entry on the heaps the collection works on (heap_each_owned), so
+ * corruption is caught at the same point the release build crashes (issue
+ * #240), but deterministically.  Not on every registered heap: another
+ * may be its owner's to allocate from right now. */
+static void dfd_validate_freelists(ray_heap_t* gh, void* ctx) {
+    (void)ctx;
+    for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
+        ray_fl_head_t* fh = &gh->freelist[ord];
+        ray_t* blk = fh->fl_next;
+        int64_t steps = 0;
+        while (blk != (ray_t*)fh) {
+            if (!blk) {
+                fprintf(stderr, "\n=== DFD: NULL link in heap %u freelist order %d ===\n",
+                        gh->id, ord);
+                dfd_report("freelist NULL link", NULL);
             }
+            if (++steps > (int64_t)1e8) {
+                fprintf(stderr, "\n=== DFD: cycle in heap %u freelist order %d ===\n",
+                        gh->id, ord);
+                dfd_report("freelist cycle", blk);
+            }
+            blk = blk->fl_next;
         }
     }
 }
@@ -4418,12 +4445,12 @@ void ray_heap_gc(void) {
     ray_parted_cache_prune();
     ray_heap_t* h = ray_tl_heap;
     if (!h) return;
-#ifdef DEBUG
-    dfd_validate_freelists();
-#endif
 
     bool safe = (atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) == 0);
     bool workers = safe && heap_make_room_workers_ok();
+#ifdef DEBUG
+    if (dfd_enabled()) heap_each_owned(workers, dfd_validate_freelists, NULL);
+#endif
 
     /* Pass 1: take back whatever other threads freed to us, and fold the
      * slab caches back into the freelists.  The drain needs no idle-worker

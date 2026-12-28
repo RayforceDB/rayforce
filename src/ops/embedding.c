@@ -48,24 +48,34 @@ static bool rayvec_is_numeric(ray_t* v) {
         || v->type == RAY_I32 || v->type == RAY_I64;
 }
 
+/* A coordinate as a double.  An integer null (0Ni, 0Nl) is missing, as a
+ * float null is: NaN, not its sentinel's value near -9.2e18 (#3346). */
 static double rayvec_at_f64(ray_t* v, int64_t i) {
     void* d = ray_data(v);
     switch (v->type) {
         case RAY_F32: return (double)((float*)d)[i];
         case RAY_F64: return ((double*)d)[i];
-        case RAY_I32: return (double)((int32_t*)d)[i];
-        case RAY_I64: return (double)((int64_t*)d)[i];
+        case RAY_I32: { int32_t x = ((int32_t*)d)[i]; return x == NULL_I32 ? NULL_F64 : (double)x; }
+        case RAY_I64: { int64_t x = ((int64_t*)d)[i]; return x == NULL_I64 ? NULL_F64 : (double)x; }
         default:      return 0.0;
     }
 }
 
-/* Copy a numeric vector into a float buffer.  Assumes v->len == dim. */
+/* Copy a numeric vector into a float buffer, for the HNSW index and its
+ * search.  Assumes v->len == dim.  An integer null goes in as its sentinel's
+ * value, as it always has: the index compares distances as they are and has
+ * no rank for a missing one, so it does not get one here (#3346). */
 static void rayvec_to_floats(ray_t* v, float* dst, int32_t dim) {
-    if (v->type == RAY_F32) {
-        memcpy(dst, ray_data(v), (size_t)dim * sizeof(float));
-        return;
+    void* d = ray_data(v);
+    switch (v->type) {
+        case RAY_F32: memcpy(dst, d, (size_t)dim * sizeof(float)); return;
+        case RAY_F64: for (int32_t i = 0; i < dim; i++) dst[i] = (float)((double*)d)[i]; return;
+        /* through double, as before: a direct I64 -> float cast rounds once,
+         * through double twice, and the index keeps the old values */
+        case RAY_I32: for (int32_t i = 0; i < dim; i++) dst[i] = (float)(double)((int32_t*)d)[i]; return;
+        case RAY_I64: for (int32_t i = 0; i < dim; i++) dst[i] = (float)(double)((int64_t*)d)[i]; return;
+        default:      for (int32_t i = 0; i < dim; i++) dst[i] = 0.0f; return;
     }
-    for (int32_t i = 0; i < dim; i++) dst[i] = (float)rayvec_at_f64(v, i);
 }
 
 /* Validate list of numeric vectors, set *out_dim to the common length.
@@ -106,6 +116,17 @@ static float* list_flatten_floats(ray_t* list, int32_t dim, int64_t* out_n) {
  * These are the values returned by .emb.cos-dist / .emb.inner-prod / .emb.l2-dist builtins. */
 typedef enum { MET_COS_DIST, MET_INNER_PROD, MET_L2_DIST } metric_kind_t;
 
+/* The cosine distance from the sums of a row: its dot with the query, its
+ * squared norm, and the query's norm.  A null coordinate on either side makes
+ * a sum NaN, and the distance is then missing, even when the other vector is
+ * all zeros; a zero vector with every coordinate present is orthogonal to
+ * everything, at 1.0.  Squares of numbers are never NaN, so a NaN norm comes
+ * from a null coordinate only, never from overflow. */
+static inline double cos_dist_of(double acc, double nn, double q_norm, double denom) {
+    if (nn != nn || q_norm != q_norm) return NULL_F64;
+    return 1.0 - (denom > 0.0 ? acc / denom : 0.0);
+}
+
 /* The distance kernels, one for each float width, in the width of the rows:
  * plain loops over two arrays, which is the shape that turns into SIMD.  Out
  * of line, so that the row loop around them is not what gets vectorized. */
@@ -125,20 +146,12 @@ static __attribute__((noinline)) double score_##SUF(metric_kind_t k, const T* a,
     T acc = 0, nn = 0;                                                        \
     for (int32_t j = 0; j < dim; j++) { acc += a[j] * q[j]; nn += a[j] * a[j]; } \
     double denom = q_norm * sqrt((double)nn);                                 \
-    return 1.0 - (denom > 0.0 ? (double)acc / denom : 0.0);                   \
+    return cos_dist_of((double)acc, (double)nn, q_norm, denom);               \
 }
 DEF_SCORE(f64, double)
 DEF_SCORE(f32, float)
 
-/* A query, laid out once for whatever width a row turns out to have. */
-typedef struct {
-    double* d;      /* dim doubles; owns the block the floats are in too */
-    float*  f;      /* the same as floats */
-    double  norm;
-    int32_t dim;
-} emb_query_t;
-
-static bool emb_query_init(emb_query_t* q, ray_t* v, int32_t dim) {
+bool emb_query_init(emb_query_t* q, ray_t* v, int32_t dim) {
     q->d = (double*)ray_calloc_raw((size_t)(dim > 0 ? dim : 1) * (sizeof(double) + sizeof(float)));
     if (!q->d) return false;
     q->f = (float*)(void*)(q->d + dim);
@@ -153,7 +166,7 @@ static bool emb_query_init(emb_query_t* q, ray_t* v, int32_t dim) {
     return true;
 }
 
-static void emb_query_drop(emb_query_t* q) { if (q->d) ray_free_raw(q->d); q->d = NULL; }
+void emb_query_drop(emb_query_t* q) { if (q->d) ray_free_raw(q->d); q->d = NULL; }
 
 /* The distance of one row from the query.  A float row is computed in its
  * own width; an integer one element by element, as doubles. */
@@ -176,7 +189,7 @@ static double row_score(metric_kind_t k, ray_t* row, const emb_query_t* q) {
     }
     if (k == MET_INNER_PROD) return acc;
     double denom = q->norm * sqrt(r_norm_sq);
-    return 1.0 - (denom > 0.0 ? acc / denom : 0.0);
+    return cos_dist_of(acc, r_norm_sq, q->norm, denom);
 }
 
 /* The rows of an embedding column go to the pool in runs; below this many
@@ -288,6 +301,13 @@ static ray_t* vec_binary_metric(metric_kind_t kind, ray_t* a, ray_t* b) {
                          op, (long long)a->len, (long long)b->len);
     int32_t dim = (int32_t)a->len;
 
+    /* A standalone pair has no preferred row width. Let the wider
+     * operand select the double kernel in either argument order. */
+    if (a->type == RAY_F32 && b->type != RAY_F32) {
+        ray_t* tmp = a;
+        a = b;
+        b = tmp;
+    }
     emb_query_t q;
     if (!emb_query_init(&q, b, dim)) return ray_error("oom", NULL);
     double v = row_score(kind, a, &q);
@@ -361,11 +381,20 @@ static bool atom_is_int(ray_t* a) {
 }
 
 /* One of the nearest so far.  Nearer is better, and of two as near, the
- * earlier row: so the answer does not depend on how the rows were shared out. */
+ * earlier row: so the answer does not depend on how the rows were shared out.
+ * A missing distance (a null coordinate, or a value out of the F64 range) is
+ * kept as +Inf, which no distance there is can be: it is worse than all of
+ * them, and missing ones go by row too.  It comes out as 0Nf. */
 typedef struct { double d; int64_t id; } knn_ent_t;
 
 static inline bool knn_worse(knn_ent_t a, knn_ent_t b) {
     return a.d > b.d || (a.d == b.d && a.id > b.id);
+}
+
+/* The heap's key for a distance: itself when finite, else +Inf (as
+ * ray_f64_fin, a compare and a select). */
+static inline double knn_key(double d) {
+    return __builtin_fabs(d) <= DBL_MAX ? d : __builtin_inf();
 }
 
 static inline void knn_sift_down(knn_ent_t* heap, int64_t hsz, int64_t j) {
@@ -431,7 +460,12 @@ static void knn_task(void* vctx, uint32_t worker, int64_t start, int64_t end) {
         /* a partition without this column, or holding something else than vectors, has no row to give */
         ray_t* row = seg && seg->type == RAY_LIST ? ray_list_get(seg, i - c->off[sg]) : NULL;
         if (!rayvec_is_numeric(row) || row->len != c->q->dim) { atomic_store(&c->bad_row, i); atomic_store(&c->bad, 1); return; }
-        knn_push(heap, &hsz, c->kk, (knn_ent_t){ sign * row_score(kind, row, c->q), i });
+        double d = sign * row_score(kind, row, c->q);
+        /* Once the heap is full, a row strictly farther than the worst kept
+         * cannot get in: skip it before making its key.  A tie goes on to
+         * compare rows; NaN and -Inf fail the test and get their key. */
+        if (hsz == c->kk && d > heap[0].d) continue;
+        knn_push(heap, &hsz, c->kk, (knn_ent_t){ knn_key(d), i });
     }
     c->sizes[start] = hsz;
 }
@@ -440,9 +474,9 @@ static void knn_task(void* vctx, uint32_t worker, int64_t start, int64_t end) {
  * k nearest of the rows of `col` (all, or the n listed in `only`) to the
  * query, into ids and dists, nearest first.  Returns how many, or one of the
  * codes below; *bad_row is then the row that is no vector of the dimension. */
-static int64_t knn_scan(ray_t* col, const int64_t* part_rows, int64_t n_parts, const int64_t* only, int64_t n,
-                        const emb_query_t* q, ray_hnsw_metric_t metric, int64_t k, int64_t* ids, double* dists,
-                        int64_t* bad_row) {
+int64_t ray_emb_knn_scan_prepared(ray_t* col, const int64_t* part_rows, int64_t n_parts,
+                                  const int64_t* only, int64_t n, const emb_query_t* q,
+                                  ray_hnsw_metric_t metric, int64_t k, int64_t* ids, double* dists, int64_t* bad_row) {
     if (k > n) k = n;
     if (k <= 0) return 0;
     /* The column as segments with the row each begins at: a list is one. */
@@ -489,7 +523,8 @@ static int64_t knn_scan(ray_t* col, const int64_t* part_rows, int64_t n_parts, c
                 knn_ent_t t = heap[0]; heap[0] = heap[i]; heap[i] = t;
                 knn_sift_down(heap, i, 0);
             }
-            for (int64_t i = 0; i < hsz; i++) { ids[i] = heap[i].id; dists[i] = heap[i].d; }
+            /* a missing distance is the one null, as in a column of distances */
+            for (int64_t i = 0; i < hsz; i++) { ids[i] = heap[i].id; dists[i] = ray_f64_fin(heap[i].d); }
             out = hsz;
         }
     }
@@ -510,7 +545,7 @@ int64_t ray_emb_knn_scan(ray_t* col, const int64_t* part_rows, int64_t n_parts, 
     double ns = 0.0;
     for (int32_t j = 0; j < dim; j++) { q.f[j] = query[j]; q.d[j] = (double)query[j]; ns += q.d[j] * q.d[j]; }
     q.norm = sqrt(ns);
-    int64_t out = knn_scan(col, part_rows, n_parts, only, n, &q, (ray_hnsw_metric_t)metric, k, ids, dists, bad_row);
+    int64_t out = ray_emb_knn_scan_prepared(col, part_rows, n_parts, only, n, &q, (ray_hnsw_metric_t)metric, k, ids, dists, bad_row);
     emb_query_drop(&q);
     return out;
 }
@@ -564,7 +599,7 @@ ray_t* ray_knn_fn(ray_t** args, int64_t n) {
         if (dv && !RAY_IS_ERR(dv)) ray_release(dv);
         return ray_error("oom", NULL);
     }
-    int64_t got = knn_scan(col, NULL, 0, NULL, nrows, &q, metric, k, (int64_t*)ray_data(rv), (double*)ray_data(dv), NULL);
+    int64_t got = ray_emb_knn_scan_prepared(col, NULL, 0, NULL, nrows, &q, metric, k, (int64_t*)ray_data(rv), (double*)ray_data(dv), NULL);
     emb_query_drop(&q);
     if (got < 0) {
         ray_release(rv); ray_release(dv);
@@ -574,6 +609,9 @@ ray_t* ray_knn_fn(ray_t** args, int64_t n) {
     }
     rv->len = got;
     dv->len = got;
+    /* the missing distances are the last ones, so the last tells */
+    if (got > 0 && ((double*)ray_data(dv))[got - 1] != ((double*)ray_data(dv))[got - 1])
+        dv->attrs |= RAY_ATTR_HAS_NULLS;
 
     ray_t* tbl = ray_table_new(2);
     if (!tbl || RAY_IS_ERR(tbl)) { ray_release(rv); ray_release(dv); return ray_error("oom", NULL); }

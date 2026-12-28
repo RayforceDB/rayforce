@@ -1519,6 +1519,18 @@ void ray_sem_signal(ray_sem_t* s) {
 
 #endif /* macOS vs Linux semaphore */
 
+#if defined(RAY_OS_LINUX)
+#include <linux/futex.h>
+void ray_word_wait(_Atomic(uint32_t)* w, uint32_t v) {
+    (void)syscall(SYS_futex, (uint32_t*)w, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
+}
+
+void ray_word_wake(_Atomic(uint32_t)* w, uint32_t n) {
+    if (n > INT32_MAX) n = INT32_MAX;
+    (void)syscall(SYS_futex, (uint32_t*)w, FUTEX_WAKE_PRIVATE, (int)n, NULL, NULL, 0);
+}
+#endif
+
 /* ==========================================================================
  * Windows
  * ========================================================================== */

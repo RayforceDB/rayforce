@@ -5175,11 +5175,15 @@ static int run_cli_capture(const char* command, char* output, size_t capacity,
 /* /proc/self/task observes the exact process-wide total, so this catches both
  * the ordinary off-by-one and the -c 1 collision with the pool's auto mode. */
 static int run_cli_task_count(const char* cores, long* out_count, bool* warned) {
-    char command[256], output[1024];
+    char command[512], output[1024];
     int status;
+    /* The pool's workers start after it is handed out: the probe counts
+     * until the threads -c asks for are there (30 s at most), then once more. */
+    long want = strtol(cores, NULL, 10);
     snprintf(command, sizeof(command),
-             "printf '(count (.fs.list \"/proc/self/task\"))\\n'"
-             " | ./rayforce -c %s -i 2>&1", cores);
+             "printf '(do (set t0 (.time.mono)) (while (and (< (count (.fs.list \"/proc/self/task\")) %ld)"
+             " (< (- (.time.mono) t0) 30000)) 0) (count (.fs.list \"/proc/self/task\")))\\n'"
+             " | ./rayforce -c %s -i 2>&1", want, cores);
     if (run_cli_capture(command, output, sizeof(output), &status) != 0 ||
         !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
         strstr(output, "ray_pool_init_total") != NULL ||

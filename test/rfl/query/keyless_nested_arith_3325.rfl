@@ -333,3 +333,46 @@
 (set stats (.mem.ts (select {r: (sum (+ (sum f) (sum (enlist 1)))) k: 7 from: mid})))
 (at stats 'result) -- (table [r k] (list [5000050000.0] [7]))
 (< (at stats 'allocated-bytes) 8000000) -- true
+
+;; Every operand is still checked in order when another one is not
+;; carried in bulk, also when no row is kept: an I32 column, a SYM
+;; column and a DATE column seen through a singleton.
+(set ti (table [v] (list (as 'I32 [1 2 3 4]))))
+(select {r: (sum (+ (sum v) (sum (enlist 'x)))) k: 7 from: ti where: (> v 9)}) !- type
+(select {r: (sum (+ (sum v) (sum (enlist unknown)))) k: 7 from: ti where: (> v 9)}) !- name
+(select {r: (sum (+ (sum (enlist 'x)) (sum v))) k: 7 from: ti where: (> v 9)}) !- type
+(select {r: (sum (+ (sum v) (sum (enlist 'x)))) k: 7 from: ti}) !- type
+(at (select {r: (sum (+ (sum v) (sum (enlist 1)))) k: 7 from: ti where: (> v 9)}) 'r) -- [0]
+(set ts (table [v n] (list ['a 'b 'c 'd] [1 2 3 4])))
+(select {r: (sum (+ (sum v) (sum (enlist unknown)))) k: 7 from: ts}) !- type
+(select {r: (sum (+ (sum v) (sum (enlist unknown)))) k: 7 from: ts where: (> n 9)}) !- type
+(select {r: (sum (+ (sum (enlist unknown)) (sum v))) k: 7 from: ts}) !- name
+(set td (table [d n] (list (as 'DATE [1 2 3 4]) [1 2 3 4])))
+(select {r: (sum (+ (sum (first (enlist d))) (sum (enlist unknown)))) k: 7 from: td where: (> n 9)}) !- type
+(select {r: (sum (+ (sum (first (enlist n))) (sum (enlist 'x)))) k: 7 from: td where: (> n 9)}) !- type
+
+;; Other numeric widths give each row's own value, as the lone output does.
+(set tw (table [v i h u e] (list [1 0Nl 3 -4 5] (as 'I32 [1 0Nl 3 2147483647 -5]) (as 'I16 [1 0Nl 3 32767 5]) (as 'U8 [1 0 3 255 5]) (as 'F32 [1.5 0Nf 3.0 -4.0 5.0]))))
+(at (select {r: (sum (+ (sum i) (sum (enlist 1)))) from: tw}) 'r) -- [2147483650]
+(at (select {r: (sum (+ (sum i) (sum (enlist 1)))) k: 7 from: tw}) 'r) -- [2147483650]
+(at (select {r: (sum (* (sum i) (sum (first (enlist i))))) from: tw}) 'r) -- [36]
+(at (select {r: (sum (* (sum i) (sum (first (enlist i))))) k: 7 from: tw}) 'r) -- [36]
+(at (select {r: (sum (+ (sum h) (sum (enlist 1)))) k: 7 from: tw}) 'r) -- (at (select {r: (sum (+ (sum h) (sum (enlist 1)))) from: tw}) 'r)
+(at (select {r: (sum (+ (sum (enlist h)) (sum (enlist 1)))) from: tw}) 'r) -- [32781]
+(at (select {r: (sum (+ (sum (enlist h)) (sum (enlist 1)))) k: 7 from: tw}) 'r) -- [32781]
+(at (select {r: (sum (* (sum u) (sum (first (enlist u))))) k: 7 from: tw}) 'r) -- (at (select {r: (sum (* (sum u) (sum (first (enlist u))))) from: tw}) 'r)
+(at (select {r: (sum (+ (sum e) (sum (enlist 1)))) k: 7 from: tw}) 'r) -- (at (select {r: (sum (+ (sum e) (sum (enlist 1)))) from: tw}) 'r)
+(at (select {r: (sum (+ (sum i) (sum (enlist (as 'I16 0Nl))))) k: 7 from: tw where: (> v 2)}) 'r) -- [-2]
+
+;; Bulk execution: the documented first-of-enlist form and an I32 column
+;; allocate a few bytes at any row count, an I16 column about two columns.
+(set wide (table [v i h] (list (til 1000000) (as 'I32 (til 1000000)) (as 'I16 (% (til 1000000) 1000)))))
+(set stats (.mem.ts (select {r: (sum (+ 0 (sum (first (enlist v))))) k: 7 from: wide})))
+(at stats 'result) -- (table [r k] (list [499999500000] [7]))
+(< (at stats 'allocated-bytes) 65536) -- true
+(set stats (.mem.ts (select {r: (sum (+ (sum i) (sum (enlist 1)))) k: 7 from: wide})))
+(at stats 'result) -- (table [r k] (list [500000500000] [7]))
+(< (at stats 'allocated-bytes) 65536) -- true
+(set stats (.mem.ts (select {r: (sum (+ (sum h) (sum (enlist 1)))) k: 7 from: wide})))
+(at stats 'result) -- (table [r k] (list [500500000] [7]))
+(< (at stats 'allocated-bytes) 40000000) -- true

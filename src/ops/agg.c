@@ -127,8 +127,42 @@ static void nth_element_i64(int64_t* a, int64_t lo, int64_t hi, int64_t k) {
  * Aggregation builtins
  * ══════════════════════════════════════════ */
 
-/* Build a one-op DAG over a single input vector and execute it. */
-#define AGG_VEC_VIA_DAG(x, ctor) do {                       \
+static int agg_parted_numeric_base(int8_t t) {
+    return t == RAY_BOOL || t == RAY_U8 || t == RAY_I16 ||
+           t == RAY_I32 || t == RAY_I64 || t == RAY_F32 || t == RAY_F64 ||
+           t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP || t == RAY_TIMESPAN;
+}
+
+/* The answer the one-op DAG below gives for a plain numeric vector too
+ * short to dispatch (fewer than RAY_PARALLEL_THRESHOLD rows), or NULL when
+ * the vector must take the DAG.  Below that threshold the DAG's reduction
+ * node is this same serial exec_reduction call over the same vector, with
+ * the result type its constructor (ray_sum, ray_avg, ...) assigns; calling
+ * it directly skips the graph's fixed node array, the optimizer and the
+ * executor, which cost about 130 KB of allocation per call.  Types the DAG
+ * would refuse (agg_type_admitted) still take it, for its error. */
+static ray_t* agg_vec_serial(ray_t* x, uint16_t opcode) {
+    int8_t t = x->type;
+    if (x->len >= RAY_PARALLEL_THRESHOLD || !agg_parted_numeric_base(t) ||
+        !agg_type_admitted(opcode, t))
+        return NULL;
+    bool flt = t == RAY_F64 || t == RAY_F32;
+    int8_t out;
+    switch (opcode) {
+    case OP_SUM:  out = flt ? RAY_F64 : t == RAY_TIMESPAN ? RAY_TIMESPAN : RAY_I64; break;
+    case OP_PROD: out = flt ? RAY_F64 : RAY_I64; break;
+    case OP_AVG:  out = mean_out_type(t); break;
+    default:      out = t; break;   /* OP_MIN, OP_MAX */
+    }
+    ray_op_t op = { .opcode = opcode, .out_type = out };
+    return exec_reduction(NULL, &op, x);
+}
+
+/* Build a one-op DAG over a single input vector and execute it — after
+ * the serial answer for a short numeric vector (agg_vec_serial). */
+#define AGG_VEC_VIA_DAG(x, ctor, opcode) do {               \
+    ray_t* small_ = agg_vec_serial(x, opcode);              \
+    if (small_) return small_;                              \
     ray_graph_t* g = ray_graph_new_small(NULL);              \
     if (!g) return ray_error("oom", NULL);                  \
     ray_op_t* in = ray_graph_input_vec(g, x);              \
@@ -141,12 +175,6 @@ static void nth_element_i64(int64_t* a, int64_t lo, int64_t hi, int64_t k) {
     }                                                       \
     return ray_lazy_wrap(g, op);                            \
 } while(0)
-
-static int agg_parted_numeric_base(int8_t t) {
-    return t == RAY_BOOL || t == RAY_U8 || t == RAY_I16 ||
-           t == RAY_I32 || t == RAY_I64 || t == RAY_F32 || t == RAY_F64 ||
-           t == RAY_DATE || t == RAY_TIME || t == RAY_TIMESTAMP || t == RAY_TIMESPAN;
-}
 
 static int64_t agg_read_i64(ray_t* v, int64_t i) {
     void* d = ray_data(v);
@@ -1071,7 +1099,7 @@ ray_t* ray_sum_fn(ray_t* x) {
             }
         }
         /* I64/F64: parallel morsel-driven reduction via DAG executor */
-        AGG_VEC_VIA_DAG(x, ray_sum);
+        AGG_VEC_VIA_DAG(x, ray_sum, OP_SUM);
     }
     if (!is_list(x)) return ray_error("type", "sum expects a numeric vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);
@@ -1107,7 +1135,7 @@ ray_t* ray_prod_fn(ray_t* x) {
     if (ray_is_vec(x)) {
         ray_t* bad = agg_input_error(OP_PROD, x->type);
         if (bad) return bad;
-        AGG_VEC_VIA_DAG(x, ray_prod);
+        AGG_VEC_VIA_DAG(x, ray_prod, OP_PROD);
     }
     if (!is_list(x)) return ray_error("type", "prod expects a numeric vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);
@@ -1314,7 +1342,7 @@ ray_t* ray_avg_fn(ray_t* x) {
                 return make_f64(ray_i128_to_f64(zh, zl) / (double)zn);
             }
         }
-        AGG_VEC_VIA_DAG(x, ray_avg);
+        AGG_VEC_VIA_DAG(x, ray_avg, OP_AVG);
     }
     if (!is_list(x)) return ray_error("type", "avg expects a numeric vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);
@@ -1396,7 +1424,7 @@ ray_t* ray_min_fn(ray_t* x) {
                 }
             }
         }
-        AGG_VEC_VIA_DAG(x, ray_min_op);
+        AGG_VEC_VIA_DAG(x, ray_min_op, OP_MIN);
     }
     if (!is_list(x)) return ray_error("type", "min expects a vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);
@@ -1472,7 +1500,7 @@ ray_t* ray_max_fn(ray_t* x) {
                 }
             }
         }
-        AGG_VEC_VIA_DAG(x, ray_max_op);
+        AGG_VEC_VIA_DAG(x, ray_max_op, OP_MAX);
     }
     if (!is_list(x)) return ray_error("type", "max expects a vector, atom, or list, got %s", ray_type_name(x->type));
     int64_t len = ray_len(x);

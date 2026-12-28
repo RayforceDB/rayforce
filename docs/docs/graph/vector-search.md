@@ -50,6 +50,8 @@ Four direct builtins. All accept either *two vectors* (returning a scalar) or *a
 ; └────────┴───────┘
 ```
 
+Exact `nearest: (.emb.knn …)` uses the same query precision as standalone `.emb.knn`, including after a filter. F64 and integer rows use double-precision query values. F32 rows use the float kernel. Casting the query to F32 rounds its values before the search and can change which row is closest.
+
 ## HNSW Indexes
 
 Build a hierarchical navigable small-world graph over an embedding column for sub-linear nearest-neighbour queries. All three metrics are indexed natively and the chosen metric persists through save/load.
@@ -79,6 +81,8 @@ Defaults: `metric='cosine`, `M=16`, `ef_construction=200`. The returned handle i
 
 ### Persistence & Lifecycle
 
+Rayforce builds the base layer in row ID order so it can locate each row's neighbours directly. During construction, a temporary map locates rows in the upper layers. Queries use binary search in those layers. Saved indexes with a different slot order remain readable and may require a linear scan when looking up a row.
+
 ```lisp
 (.emb.hnsw.set "/tmp/rayforce-docs-hnsw" idx)
 (set idx2 (.emb.hnsw.get "/tmp/rayforce-docs-hnsw"))
@@ -107,6 +111,8 @@ Brute-force variant on a column reference (no pre-built index needed):
          nearest: (.emb.knn emb [1.0 0.0 0.0])
          take: 3})
 ```
+
+In `nearest: (.emb.knn column query [metric])`, the metric defaults to cosine. Supply `cosine`, `l2`, or `ip` as a bare or quoted symbol (for example, `l2` or `'l2`). Unknown symbols and non-symbols raise a `domain` error. Metric expressions are never evaluated. If you relied on a non-symbol silently selecting cosine, omit the metric or pass `'cosine`.
 
 The source may be a partitioned table (`.db.parted.get`): a column that is a list of vectors in every partition is searched as one column, on disk and in a day inserted in memory alike, and a `where:` on the partition key or on any other column narrows the rows first. The answer is a flat table, the partition key among its columns.
 

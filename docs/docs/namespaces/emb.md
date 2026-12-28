@@ -23,13 +23,22 @@ These functions were global names (`cos-dist`, `knn`, `hnsw-build`, …) before 
 | [`.emb.tokens`](#emb-tokens) | binary | — | The token ids a model cuts a text into |
 | [`.emb.encode`](#emb-encode) | variadic | — | The vector of a text, or of each of many |
 
+For two standalone vectors, `.emb.cos-dist`, `.emb.inner-prod` and
+`.emb.l2-dist` use the F32 kernel only when both inputs are F32. Mixed
+pairs use double precision in either order. For a column of vectors,
+the row type still determines the precision, as in [`.emb.knn`](#emb-knn).
+
 ## `.emb.cos-dist` { #emb-cos-dist }
 
 Signature: `(.emb.cos-dist a b)`. Cosine distance, `1 - cos(a, b)`: lower is closer. Both operands are numeric vectors of the same length.
 
 ```lisp
 (.emb.cos-dist [1.0 0.0] [0.0 1.0])   ;; => 1.0
+(.emb.cos-dist [0.0 0.0] [1.0 0.0])   ;; => 1.0, a zero vector is orthogonal to everything
+(.emb.cos-dist [0Nf 1.0] [1.0 0.0])   ;; => 0Nf
 ```
+
+A null coordinate in either vector makes the distance missing, `0Nf`, even when the other vector is all zeros; this holds in either argument order, for F32 and F64, and for each row of a column. Up to 3.6 such a pair gave `1.0`, as if the vectors were orthogonal; to get that value back, fill the missing distances, `(fill 1.0 (.emb.cos-dist col q))`. An integer null, `0Ni` or `0Nl`, is a null coordinate too, in every metric here, in `.emb.knn`, in the query of `nearest: (.emb.knn …)` and in `norm`; up to 3.6 it counted as its sentinel, about -2.1e9 for `0Ni` and -9.2e18 for `0Nl`, so `(.emb.l2-dist [0Ni 1i] [1.0 0.0])` was `2.14748e+09`, `(.emb.l2-dist [0Nl 1] [1.0 0.0])` was `9.22337e+18` and `(.emb.cos-dist [0Ni 1i] [1.0 0.0])` was `2.0`. The HNSW index, `.emb.hnsw.build` and `.emb.ann` (also under `nearest:`), still reads an integer null as its sentinel.
 
 ## `.emb.inner-prod` { #emb-inner-prod }
 
@@ -45,8 +54,11 @@ Signature: `(.emb.knn col query k [metric])`. Scans every vector of `col` and re
 
 The scan is exact and runs on the worker pool: a column of F32 or F64 vectors is computed in its own width, a run of rows to a worker, each keeping its own best. Of rows as near as each other the earlier comes first, so the answer does not depend on the number of workers. The same scan serves `nearest: (.emb.knn …)` in `select`, with or without a `where:`, over a table in memory or a partitioned one, and a distance over a whole column (`(.emb.cos-dist col query)`) is shared out the same way.
 
+A row whose distance is missing (a null coordinate in the row or in the query, or a distance out of the F64 range) still counts: it ranks after every row that has a distance, missing rows among themselves by row, and its `_dist` is `0Nf`. So `k` rows come back whenever the column has `k`, and with a null query they are the first `k` rows, each at `0Nf`. Up to 3.6 a missing distance could take any place in the answer, also ahead of an exact match, depending on the order of the rows and the number of workers, and `_dist` showed it as `nan` or `-nan`. To leave such rows out, filter them in `where:` or drop the `0Nf` rows of the answer.
+
 ```lisp
 (.emb.knn vecs [0.1 0.2 0.3 0.4] 2)
+(at (.emb.knn (list [0Nf 1.0] [1.0 0.0] [2.0 0.0]) [1.0 0.0] 3 'l2) '_rowid)   ;; => [1 2 0]
 ```
 
 ## `.emb.hnsw.build` { #emb-hnsw-build }

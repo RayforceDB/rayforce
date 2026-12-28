@@ -76,12 +76,15 @@ static ray_t* empty_result_with_dist(ray_t* src) {
 }
 
 /* Gather k rows from `tbl` at dense `rowids[]`, appending a `_dist` F64
- * column with the parallel distances.  Caller owns the returned table.
+ * column with the parallel distances.  `exact`: they come from the exact
+ * scan, which already wrote a missing distance as 0Nf and put the missing
+ * ones last, so the last tells whether the column has nulls (#3346); the
+ * HNSW search's distances go in as they are.  Caller owns the returned table.
  * Returns NULL on OOM, or an error object (unsupported column, a column that
  * fails to load). */
 static ray_t* gather_rows_with_dist(ray_t* tbl,
                                      const int64_t* rowids, const double* dists,
-                                     int64_t k) {
+                                     int64_t k, bool exact) {
     int64_t ncols = ray_table_ncols(tbl);
     ray_t* result = ray_table_new(ncols + 1);
     if (!result || RAY_IS_ERR(result)) return NULL;
@@ -170,6 +173,7 @@ static ray_t* gather_rows_with_dist(ray_t* tbl,
     dist_vec->len = k;
     double* dd = (double*)ray_data(dist_vec);
     for (int64_t i = 0; i < k; i++) dd[i] = dists[i];
+    if (exact && k > 0 && dd[k - 1] != dd[k - 1]) dist_vec->attrs |= RAY_ATTR_HAS_NULLS;
     ray_t* prev = result;
     result = ray_table_add_col(result, sym_intern_safe("_dist", 5), dist_vec);
     ray_release(dist_vec);
@@ -331,7 +335,7 @@ ray_t* exec_ann_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src) {
         return ray_error("oom", NULL);
     }
 
-    ray_t* result = gather_rows_with_dist(src, out_ids, out_ds, n_found);
+    ray_t* result = gather_rows_with_dist(src, out_ids, out_ds, n_found, false);
     ray_free_raw(out_ids);
     ray_free_raw(out_ds);
     if (!result) return ray_error("oom", NULL);
@@ -413,8 +417,11 @@ ray_t* exec_knn_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src) {
     int64_t bad_row = -1;
     int64_t n_parts = 0;
     const int64_t* part_rows = parted ? parted_table_counts(src, &n_parts) : NULL;
-    int64_t heap_size = ray_emb_knn_scan(col, part_rows, n_parts, accepted, accepted_count, query, dim,
-                                         ext->rerank.metric, k_eff, out_ids, out_ds, &bad_row);
+    int64_t heap_size = ext->rerank.prepared
+        ? ray_emb_knn_scan_prepared(col, part_rows, n_parts, accepted, accepted_count, ext->rerank.prepared,
+                                    ext->rerank.metric, k_eff, out_ids, out_ds, &bad_row)
+        : ray_emb_knn_scan(col, part_rows, n_parts, accepted, accepted_count, query, dim,
+                           ext->rerank.metric, k_eff, out_ids, out_ds, &bad_row);
     if (accepted) ray_free_raw(accepted);
     if (heap_size < 0) {
         ray_free_raw(out_ids); ray_free_raw(out_ds);
@@ -444,7 +451,7 @@ ray_t* exec_knn_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src) {
             for (int64_t j = 0; j < heap_size; j++) { asc[j] = by_row[j].row; at[by_row[j].found] = j; }
             ray_t* flat = ray_table_gather_rows(src, asc, heap_size);
             if (flat && !RAY_IS_ERR(flat)) {
-                result = gather_rows_with_dist(flat, at, out_ds, heap_size);
+                result = gather_rows_with_dist(flat, at, out_ds, heap_size, true);
                 ray_release(flat);
             } else {
                 result = flat;
@@ -453,7 +460,7 @@ ray_t* exec_knn_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src) {
         if (asc) ray_free_raw(asc);
         if (by_row) ray_free_raw(by_row);
     } else {
-        result = gather_rows_with_dist(src, out_ids, out_ds, heap_size);
+        result = gather_rows_with_dist(src, out_ids, out_ds, heap_size, true);
     }
     if (out_ids) ray_free_raw(out_ids);
     if (out_ds)  ray_free_raw(out_ds);

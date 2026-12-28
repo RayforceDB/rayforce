@@ -509,7 +509,7 @@ static test_result_t test_null_image_shapes(void) {
             TEST_ASSERT_EQ_I((int64_t)ray_enccol_own_bytes(v), (int64_t)size);
             ray_col_meta_t m;
             ray_enccol_meta(v, &m);
-            TEST_ASSERT_EQ_I(m.null_count, (ty == RAY_BOOL) ? 0 : n);
+            TEST_ASSERT_EQ_I(ray_col_meta_nulls(&m), (ty == RAY_BOOL) ? 0 : n);
             ray_t* pv = ray_enccol_materialize(v);
             TEST_ASSERT_FMT(pv && !RAY_IS_ERR(pv) && pv->type == ty && pv->len == n,
                             "type %d len %lld: materializes", (int)ty, (long long)n);
