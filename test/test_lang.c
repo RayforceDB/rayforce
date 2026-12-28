@@ -17983,6 +17983,161 @@ static test_result_t test_select_derived_key_two_pass(void) {
     PASS();
 }
 
+/* The fused passes of the two-pass grouping (one dispatch a chunk in pass
+ * A, one in pass B) answer byte for byte as its steps do (the seam keeps
+ * it on them), which (.sys.mem)'s dkey-fused-runs tells apart.  Keys: the
+ * per-value program's view of the value, a literal arm, a slice past
+ * where a value's key offset is kept (so pass B runs the program again),
+ * few keys, and a key only the chunk DAG computes (never fused).  Tables:
+ * a FILE vocabulary, the runtime domain, and the FILE vocabulary with
+ * entries appended past its snapshot (read through the domain: their
+ * chunk goes step by step and pass B leaves them to the serial pass).
+ * Values: empty, null, 5 kB long.  Cuts some keys pass, every key passes,
+ * none passes; full and two-bit hashes; one chunk and many. */
+#define DF_PAD_KEY "(substr ref 5121 6)"
+static const char* const df_keys[] = {
+    D2_KEY0,
+    "(if (== (str-find ref \"https\") 0) \"secure\" (substr ref 1 9))",
+    DF_PAD_KEY,
+    "(substr ref 1 4)",
+    D2_KEY2,
+};
+static const bool df_prog[] = { true, true, true, true, false };
+
+/* 1 when the armed query by key ki over t under cut n answers the same
+ * bytes fused and on the steps, and the fused passes ran (*ran) — and not
+ * with the seam on; 0 on a difference or an error. */
+static int df_same(const char* t, int ki, int64_t n, bool* ran) {
+    char q[4096];
+    int64_t d[2] = { -1, -1 };
+    for (int off = 0; off < 2; off++) {
+        ray_derived_key_fused_off_for_test(off != 0);
+        snprintf(q, sizeof(q), "(do (set __df_f0 (at (.sys.mem) 'dkey-fused-runs)) "
+                 "(set __df_%c (ser (select {from: (select {from: %s by: %s " D2_AGGS "}) where: (> c %lld)}))) "
+                 "(- (at (.sys.mem) 'dkey-fused-runs) __df_f0))",
+                 off ? 'y' : 'x', t, df_keys[ki], (long long)n);
+        ray_t* r = ray_eval_str(q);
+        if (r && !RAY_IS_ERR(r)) d[off] = r->i64;
+        if (r) { if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r); }
+    }
+    ray_derived_key_fused_off_for_test(false);
+    ray_t* same = ray_eval_str("(and (== (count __df_x) (count __df_y)) (all (== __df_x __df_y)))");
+    bool ok = same && !RAY_IS_ERR(same) && same->type == -RAY_BOOL && same->b8;
+    if (same) { if (RAY_IS_ERR(same)) ray_error_free(same); else ray_release(same); }
+    *ran = d[0] > 0;
+    return ok && d[0] >= 0 && d[1] == 0;
+}
+
+static test_result_t test_select_derived_key_fused_passes(void) {
+    ray_t* r = ray_eval_str(
+        ray_test_tmp("(do (set __df_i (til 70000)) "
+        "    (set __df_p \"xxxxxxxxxx\") "
+        "    (set __df_p (format \"%%\" __df_p __df_p)) (set __df_p (format \"%%\" __df_p __df_p)) "
+        "    (set __df_p (format \"%%\" __df_p __df_p)) (set __df_p (format \"%%\" __df_p __df_p)) "
+        "    (set __df_p (format \"%%\" __df_p __df_p)) (set __df_p (format \"%%\" __df_p __df_p)) "
+        "    (set __df_p (format \"%%\" __df_p __df_p)) (set __df_p (format \"%%\" __df_p __df_p)) "
+        "    (set __df_p (format \"%%\" __df_p __df_p)) "
+        "    (set __df_hosts (map (fn [k] (format \"h%.example.com\" k)) (til 23))) "
+        "    (set __df_mk (fn [k] ((fn [j] (if (== 0 (% j 11)) \"\" (if (== 0 (% j 7)) "
+        "        (format \"https://www.%/p/%\" (at __df_hosts (% (* 31 j) 23)) (% j 13)) "
+        "        (if (== 0 (% j 5)) (format \"%h%/q/%\" __df_p (% j 17) j) "
+        "        (format \"http://%/a/%\" (at __df_hosts (% (* 31 j) 23)) j))))) (% (* k 7919) 2000)))) "
+        "    (set __df_T (table [ref] (list (as 'SYMBOL (map __df_mk __df_i))))) "
+        "    (.sys.exec \"rm -rf /tmp/rf_test_df/\") "
+        "    (.db.splayed.set \"/tmp/rf_test_df/\" __df_T) "
+        "    (set __df_F (.db.splayed.get \"/tmp/rf_test_df/\")) "
+        "    (list (count __df_p) (count (distinct (at __df_F 'ref)))))"));
+    TEST_ASSERT_NOT_NULL(r);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(ray_len(r), 2);
+    TEST_ASSERT_EQ_I(ray_list_get(r, 0)->i64, 5120);   /* the padding of the long values */
+    int64_t nv = ray_list_get(r, 1)->i64;
+    ray_release(r);
+    TEST_ASSERT_TRUE(nv > 1000);
+
+    /* __df_G: __df_F's rows and 3000 more over five entries appended to its
+     * FILE vocabulary (past the snapshot the grouping reads) */
+    ray_t* F = ray_eval_str("__df_F");
+    TEST_ASSERT_NOT_NULL(F); TEST_ASSERT_FALSE(RAY_IS_ERR(F));
+    ray_t* refs = ray_table_get_col_idx(F, 0);
+    TEST_ASSERT_NOT_NULL(refs);
+    TEST_ASSERT_TRUE(RAY_IS_SYM(refs->type));
+    ray_sym_domain_t* dom = ray_sym_vec_domain(refs);
+    TEST_ASSERT_NOT_NULL(dom);
+    int64_t base = ray_sym_domain_count(dom), late[5];
+    for (int k = 0; k < 5; k++) {
+        char sv[64];
+        int l = snprintf(sv, sizeof(sv), k == 4 ? "https://www.late%d.example.com/x" : "http://late%d.example.com/a/%d", k, k);
+        late[k] = ray_sym_domain_intern(dom, sv, (size_t)l);
+        TEST_ASSERT_TRUE(late[k] >= base);
+    }
+    int64_t n0 = refs->len, n1 = n0 + 3000;
+    ray_t* gv = ray_sym_vec_new(RAY_SYM_W32, n1);
+    TEST_ASSERT_NOT_NULL(gv); TEST_ASSERT_FALSE(RAY_IS_ERR(gv));
+    ray_sym_vec_adopt_domain(gv, refs);
+    gv->len = n1;
+    uint32_t* gd = (uint32_t*)ray_data(gv);
+    for (int64_t i = 0; i < n0; i++) {
+        gd[i] = (uint32_t)ray_read_sym(ray_data(refs), i, RAY_SYM, refs->attrs);
+        if (!gd[i]) gv->attrs |= RAY_ATTR_HAS_NULLS;
+    }
+    for (int64_t i = n0; i < n1; i++) gd[i] = (uint32_t)late[i % 5];
+    ray_t* G = ray_table_new(1);
+    G = ray_table_add_col(G, ray_sym_intern("ref", 3), gv);
+    ray_release(gv);
+    TEST_ASSERT_NOT_NULL(G); TEST_ASSERT_FALSE(RAY_IS_ERR(G));
+    ray_env_set(ray_sym_intern("__df_G", 6), G);
+    ray_release(G);
+    ray_release(F);
+
+    int bad = 0;
+    char at[96] = "";
+    int at_b = 0, at_c = 0, at_k = 0, at_t = 0, at_n = 0;
+    #define DF_CHECK(x) do { if (!(x) && !bad) { bad = __LINE__; \
+        snprintf(at, sizeof(at), "bits %d chunked %d key %d table %d cut %d", at_b, at_c, at_k, at_t, at_n); } } while (0)
+    static const char* const tabs[] = { "__df_F", "__df_T", "__df_G" };
+    static const int64_t cuts[] = { 300, 1, 1000000 };
+    bool ran = false;
+    for (int bits = 0; bits <= 2 && !bad; bits += 2) {
+        ray_derived_key_hash_bits_set_for_test(bits);
+        for (int chunked = 0; chunked < 2 && !bad; chunked++) {
+            ray_derived_key_chunk_set_for_test(chunked ? 7 : 0);
+            for (int ki = 0; ki < 5 && !bad; ki++)
+                for (int ti = 0; ti < 3 && !bad; ti++)
+                    for (int ci = 0; ci < 3 && !bad; ci++) {
+                        at_b = bits; at_c = chunked; at_k = ki; at_t = ti; at_n = ci;
+                        DF_CHECK(df_same(tabs[ti], ki, cuts[ci], &ran) == 1);
+                        /* one chunk of __df_G holds the appended entries: it
+                         * goes step by step, and so the whole of it when
+                         * unchunked */
+                        DF_CHECK(ran == (df_prog[ki] && (ti < 2 || chunked)));
+                    }
+        }
+    }
+    ray_derived_key_chunk_set_for_test(0);
+    ray_derived_key_hash_bits_set_for_test(0);
+    /* and the row path's answer, for a cut some keys pass */
+    for (int ki = 0; ki < 5 && !bad; ki++)
+        for (int ti = 0; ti < 3 && !bad; ti++) {
+            char q[4096];
+            at_b = -1; at_c = -1; at_k = ki; at_t = ti; at_n = 0;
+            snprintf(q, sizeof(q),
+                "(do (set __df_c (fn [r] (ser (xasc (table [k c l sl mn mx] (list (as 'STR (at (value r) 0)) (at r 'c) "
+                "(at r 'l) (at r 'sl) (as 'STR (at r 'mn)) (as 'STR (at r 'mx)))) 'k)))) "
+                "(all (== (__df_c (select {from: (select {from: %s by: %s " D2_AGGS "}) where: (> c 300)})) "
+                "(__df_c (select {from: (select {from: (select {from: %s p: %s ref: ref}) by: p " D2_AGGS "}) where: (> c 300)})))))",
+                tabs[ti], df_keys[ki], tabs[ti], df_keys[ki]);
+            ray_t* same = ray_eval_str(q);
+            DF_CHECK(same && !RAY_IS_ERR(same) && same->type == -RAY_BOOL && same->b8);
+            if (same) { if (RAY_IS_ERR(same)) ray_error_free(same); else ray_release(same); }
+        }
+    #undef DF_CHECK
+    ray_t* cleanup = ray_eval_str(ray_test_tmp("(.sys.exec \"rm -rf /tmp/rf_test_df/\")"));
+    ray_release(cleanup);
+    if (bad) FAILF("check at line %d failed (%s)", bad, at);
+    PASS();
+}
+
 static test_result_t test_builtin_group_empty_and_list(void) {
     /* Empty group */
     ASSERT_EQ("(count (key (group [])))", "0");
@@ -21913,6 +22068,7 @@ const test_entry_t lang_entries[] = {
     { "lang/select/derived_key_where_on_values", test_select_derived_key_where_on_values, lang_setup, lang_teardown },
     { "lang/select/derived_key_two_pass_empty_keys", test_select_derived_key_two_pass_empty_keys, lang_setup, lang_teardown },
     { "lang/select/derived_key_two_pass", test_select_derived_key_two_pass, lang_setup, lang_teardown },
+    { "lang/select/derived_key_fused_passes", test_select_derived_key_fused_passes, lang_setup, lang_teardown },
     { "lang/select/derived_key_gen2_no_decode", test_select_derived_key_gen2_no_decode, lang_setup, lang_teardown },
     { "lang/select/gen2_ranged_no_decode", test_select_gen2_ranged_no_decode, lang_setup, lang_teardown },
     { "lang/select/agg_expr_decodes_read_columns", test_select_agg_expr_decodes_read_columns, lang_setup, lang_teardown },
