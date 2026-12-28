@@ -4545,13 +4545,27 @@ row reads `20`. `(count (H))` still counts the kept rows, `4`, `2` or `0`,
 where `(count 5)` is `1`. `by:`, `update`, a helper whose body calls an
 aggregate (above), a helper giving a vector, and a helper with an effect or
 that the planner leaves as a call keep their rules. A helper giving text or a
-symbol, or reading a global such as `(fn [] g)`, is not covered yet: beside
-another output its outer aggregate is still lost, `(count (S)) k: 7` with
-`S` giving `"ab"` reads `[2 2 2 2]`. Until
+symbol is not covered yet: beside another output its outer aggregate is still
+lost, `(count (S)) k: 7` with `S` giving `"ab"` reads `[2 2 2 2]`. Until
 2026-12, beside another output or under arithmetic, the outer aggregate was
 lost: `(sum (H)) k: 7` gave `[5 5 5 5]`, one row per kept row, `(count (H))`
 gave `[1 1 1 1]` and no kept row gave no row. For that per-row value, write
 the helper's call without the aggregate, `r: (H) k: 7`.
+
+A helper that reads a global holding a number, such as `(fn [] (neg abc))`
+with `(set abc 4)`, answers the same way, as the number the global holds when
+the `select` runs written in place: `(first (N))` and `(min (N))` give one row
+`-4` alone and beside `k: 7`, and `0Nl` when no rows remain or on an empty
+table, as `(first (neg abc))` does
+([#3393](https://github.com/RayforceDB/rayforce/issues/3393)). After
+`(set abc 9)` the next `select` reads `-9`. A global holding a vector, a
+source column of the same name, which is read in its place, a helper with an
+effect, and a global holding text or a symbol keep their rules. Previously,
+beside another output, the value was repeated on every kept row, `[-4 -4 -4
+-4]` beside `[7 7 7 7]`, with no row when none was kept; `(count (N)) k: 7`
+gave `[1 1 1 1]` and `(sum (N)) k: 7` `[-4 -4 -4 -4]`, now `[4]` and `[-16]`.
+For the old per-row value, write the helper's call without the aggregate,
+`r: (N) k: 7`.
 
 A helper the planner leaves as a call (one with an effect, or with
 statements it does not open), held by a global, by a local such as a
