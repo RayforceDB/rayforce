@@ -38590,6 +38590,125 @@ static bool select_arith_spread(ray_t* e, ray_t* tbl) {
 static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
                                   bool opaque_sum);
 
+/* #3365. Keyless (agg (h a ...)) whose helper h the planner leaves as a
+ * call and whose arguments only read the rows: no aggregate, no helper, no
+ * effect and no vector written as a value in them, at least one reading a
+ * column.  h runs once over the kept columns, alone, beside another output
+ * and under arithmetic alike, as a pure helper's whole call does (#1576),
+ * whatever its effects: they never choose between a call per row and one
+ * call.  Nullary helpers (#3179), aggregate arguments and first/last keep
+ * their own rules. */
+static bool select_row_helper_agg(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* a = es[1];
+    if (!es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) ||
+        query_head_bound(es[0]->i64) || query_head_col_hides(tbl, es[0]->i64) ||
+        !row_reduction_outer(agg_kernel_of_fn(agg_head_fn(es[0]->i64))))
+        return false;
+    if (!a || a->type != RAY_LIST || a->len < 2 || (a->attrs & ATTR_QUOTED)) return false;
+    ray_t** as = (ray_t**)ray_data(a);
+    ray_t* h = as[0];
+    /* a helper by name, global or local (a parameter holding E1), or a
+     * lambda written in the call; any other computed head keeps its route */
+    if (!h || !head_calls_user_fn(h)) return false;
+    if (h->type == RAY_LIST ? !key_literal_is_fn(h)
+                            : query_head_bound(h->i64) || query_head_col_hides(tbl, h->i64)) return false;
+    bool reads = false;
+    for (int64_t i = 1; i < a->len; i++) {
+        ray_t* x = as[i];
+        if (expr_contains_agg(x) || query_expr_has_helper(x) || !query_expr_effect_free(x) ||
+            expr_holds_vector_const(x, tbl)) return false;
+        if (expr_refs_row_column(x, tbl)) reads = true;
+    }
+    if (!reads) return false;
+    /* a helper the planner writes in place keeps its expansion's route */
+    ray_t* x = query_inline_helpers(a, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
+    bool kept = x == a || query_expr_has_helper(x);
+    ray_release(x);
+    return kept;
+}
+
+/* The reduction of select_row_helper_agg's call over the `nrows` kept rows
+ * of `tbl`: a vector, of any length, is reduced as it stands; an atom the
+ * aggregate admits stands for every kept row, as 1 does in (sum 1); any
+ * other atom is the aggregate's type error, not its identity. */
+static ray_t* select_row_helper_reduce(ray_t* e, ray_t* tbl, int64_t nrows) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* fn = agg_head_fn(es[0]->i64);
+    if (!fn || fn->type != RAY_UNARY) return ray_error("type", "select: aggregate must be a unary function");
+    uint16_t op = agg_kernel_of_fn(fn);
+    ray_t* x = eval_expr_whole_column_impl(es[1], tbl);
+    if (x && !RAY_IS_ERR(x) && ray_is_lazy(x)) x = ray_lazy_materialize(x);
+    if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+    if (RAY_IS_NULL(x) || x->type < 0) {
+        if (RAY_IS_NULL(x) || !agg_type_admitted(op, -x->type)) {
+            /* the generic null is no argument of an aggregate (#2333) */
+            ray_t* err = RAY_IS_NULL(x)
+                ? ray_error("type", "%s: the generic null is not an argument; only nil?, type and ser take it",
+                            ray_fn_name(fn))
+                : ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-x->type));
+            ray_release(x);
+            return err;
+        }
+        bool spreads = row_reduction_spreads(op);
+        /* a count of any admitted atom is the kept rows, text too: never
+         * a column of copies */
+        ray_t* r = spreads && op == OP_COUNT ? ray_i64(nrows)
+                 : spreads ? select_nested_reduce(op, x, nrows) : NULL;
+        if (r) { ray_release(x); return r; }
+        /* text, and avg, med, min and max of one value over the kept rows:
+         * the value over the rows (of it once, over no rows of an empty
+         * vector, #3340) */
+        x = scalar_atom_rows(x, spreads ? nrows : nrows ? 1 : 0);
+        if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+    }
+    ray_t* r = ray_sig_note(ray_fn_name(fn), ((ray_unary_fn)(uintptr_t)fn->i64)(x));
+    if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    ray_release(x);
+    return r ? r : ray_error("oom", NULL);
+}
+
+/* `e` (borrowed), a keyless output, with each select_row_helper_agg
+ * aggregate it reaches through arithmetic alone (no if, no other call)
+ * replaced by the value of its one call over the `nrows` kept rows:
+ * (+ 0 (sum (F v))) reads as (+ 0 4) when F gives 1, as (sum (F v)) does
+ * alone.  `e` itself, retained, when nothing is replaced. */
+static ray_t* select_row_helper_operands(ray_t* e, ray_t* tbl, int64_t nrows, bool operand, int depth) {
+    if (!e || e->type != RAY_LIST || e->len < 2 || (e->attrs & ATTR_QUOTED) || depth > 64) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    if (operand && select_row_helper_agg(e, tbl)) {
+        ray_t* v = select_row_helper_reduce(e, tbl, nrows);
+        if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
+        return query_value_literal(v, tbl, NULL);
+    }
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* f = fv_head_builtin(e, tbl);
+    const void* fp = f && es[0]->type == -RAY_SYM && !query_head_bound(es[0]->i64) ? (const void*)(uintptr_t)f->i64 : NULL;
+    if (!fp || ray_is_cond_fn(fp) || sum_arg_scope(SUM_OUTPUT, fp, 1, e->len) != SUM_OPERAND) {
+        ray_retain(e);
+        return e;
+    }
+    ray_t* out = NULL;
+    for (int64_t i = 1; i < e->len; i++) {
+        ray_t* c = select_row_helper_operands(es[i], tbl, nrows, true, depth + 1);
+        if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
+        if (!out && c != es[i]) {
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append(out, es[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, c);
+        ray_release(c);
+        if (out && RAY_IS_ERR(out)) return out;
+    }
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+
 static ray_t* keyless_avg_first_row_if(ray_graph_t* g, ray_t* prior, const uint32_t* scalars,
                                        ray_t* e, ray_t* tbl, int64_t nrows);
 
@@ -38654,6 +38773,15 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             if (!agg_value || RAY_IS_ERR(agg_value)) {
                 ray_release(result);
                 return agg_value ? agg_value : ray_error("domain", "select: scalar aggregate evaluation failed");
+            }
+            goto emit;
+        }
+
+        if (select_row_helper_agg(val_expr, tbl)) {
+            agg_value = select_row_helper_reduce(val_expr, tbl, nrows);
+            if (!agg_value || RAY_IS_ERR(agg_value)) {
+                ray_release(result);
+                return agg_value ? agg_value : ray_error("oom", NULL);
             }
             goto emit;
         }
@@ -58269,11 +58397,19 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
             return r ? r : ray_error("oom", NULL);
         }
     }
+    /* #3365: one call of a row-only helper, as when alone */
+    if (!computed && select_row_helper_agg(e, tbl)) return select_row_helper_reduce(e, tbl, nrows);
     bool opaque = !computed && select_opaque_call(e, tbl);
     bool opaque_sum = !computed && !opaque && select_opaque_sum(e, tbl);
     if (!computed && !opaque && !opaque_sum && !select_arith_spread(src, tbl) &&
-        (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl))))
-        return eval_whole_edge_skip_v(e, tbl, true);
+        (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl)))) {
+        /* and under arithmetic: (+ 0 (sum (F v))) */
+        ray_t* w = select_row_helper_operands(e, tbl, nrows, false, 0);
+        if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
+        ray_t* r = eval_whole_edge_skip_v(w, tbl, true);
+        ray_release(w);
+        return r;
+    }
     return select_reduce_whole(e, tbl, nrows, computed, opaque, opaque_sum);
 }
 
