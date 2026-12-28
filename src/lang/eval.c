@@ -4834,6 +4834,16 @@ static ray_t* special_form_value_error(const ray_t* fn) {
                              "so it cannot be applied to values", ray_fn_name(fn));
 }
 
+ray_t* ray_check_value_callback(ray_t* fn) {
+    if (!fn || fn->type < RAY_LAMBDA || fn->type > RAY_VARY)
+        return ray_error("type", "call: expected a callable function, got %s",
+                         ray_type_name(fn ? fn->type : 0));
+    if (fn->type != RAY_LAMBDA && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
+        !fn_is_vary(fn, ray_and_vary_fn) && !fn_is_vary(fn, ray_or_vary_fn))
+        return special_form_value_error(fn);
+    return NULL;
+}
+
 /* An ordinary variadic builtin applied to `n` borrowed values. */
 static ray_t* call_vary_values(ray_t* fn, ray_t* const* args, int64_t n) {
     if (fn->attrs & RAY_FN_SPECIAL_FORM) return special_form_value_error(fn);
@@ -4891,12 +4901,13 @@ ray_t* call_fn1(ray_t* fn, ray_t* arg) {
 }
 
 /* Helper: call a function object with 2 args. Does not release fn or args. */
-ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
+static ray_t* call_fn2_impl(ray_t* fn, ray_t* a, ray_t* b, bool strict) {
     if (fn_is_restricted(fn)) return ray_error("access", "restricted");
     ray_binary_fn bin = NULL;
-    if (fn->type == RAY_BINARY)                  bin = (ray_binary_fn)(uintptr_t)fn->i64;
-    else if (fn_is_vary(fn, ray_and_vary_fn))    bin = ray_and_fn;
-    else if (fn_is_vary(fn, ray_or_vary_fn))     bin = ray_or_fn;
+    uint16_t dag_op = 0;
+    if (fn->type == RAY_BINARY)                  { bin = (ray_binary_fn)(uintptr_t)fn->i64; dag_op = RAY_FN_OPCODE(fn); }
+    else if (fn_is_vary(fn, ray_and_vary_fn))    { bin = ray_and_fn; dag_op = OP_AND; }
+    else if (fn_is_vary(fn, ray_or_vary_fn))     { bin = ray_or_fn;  dag_op = OP_OR; }
     if (bin) {
         ray_t* la = a;
         ray_t* lb = b;
@@ -4920,7 +4931,7 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
         }
         ray_t* r;
         if ((fn->attrs & RAY_FN_ATOMIC) && (is_collection(la) || is_collection(lb)))
-            r = atomic_map_binary(bin, la, lb);
+            r = atomic_map_binary_op(bin, dag_op, la, lb);
         else
             r = bin(la, lb);
         if (owned_a) ray_release(la);
@@ -4959,6 +4970,7 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
             if (owned_b) ray_release(lb);
             return out;
         }
+        if (strict) return ray_error("arity", "call: unary function expects one argument");
         /* Legacy helper behavior for unary functions without an overload. */
         return f(a);
     }
@@ -4967,6 +4979,15 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
         return call_vary_values(fn, args, 2);
     }
     return ray_error("type", "call: expected a callable function, got %s", ray_type_name(fn->type));
+}
+
+
+ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
+    return call_fn2_impl(fn, a, b, false);
+}
+
+ray_t* call_fn2_strict(ray_t* fn, ray_t* a, ray_t* b) {
+    return call_fn2_impl(fn, a, b, true);
 }
 
 
