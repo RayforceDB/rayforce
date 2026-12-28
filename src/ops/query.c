@@ -5391,11 +5391,8 @@ static bool dag_ast_mentions_sym_uncond(ray_t* e, int64_t sym_id, int depth) {
             if (hl == 5 && memcmp(hp, "quote", 5) == 0) return false;
             if (hl == 2 && memcmp(hp, "fn", 2) == 0) return false;
             if (hl == 2 && memcmp(hp, "if", 2) == 0) {
-                /* Only the condition(s) of an if are unconditionally evaluated. */
-                for (int64_t i = 1; i + 1 < n; i += 2) {
-                    if (dag_ast_mentions_sym_uncond(es[i], sym_id, depth + 1)) return true;
-                }
-                return false;
+                /* Later conditions are skipped when an earlier one succeeds. */
+                return n >= 3 && dag_ast_mentions_sym_uncond(es[1], sym_id, depth + 1);
             }
             if ((hl == 3 && memcmp(hp, "and", 3) == 0) ||
                 (hl == 2 && memcmp(hp, "or", 2) == 0)) {

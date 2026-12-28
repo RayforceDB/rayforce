@@ -89,6 +89,11 @@
 (set pcl_cond_bad2 (fn [x] (let y (+ [1 2] [1 2 3])) (if false y (+ x 1))))
 (select {v: v from: pcl_t3 where: (> (pcl_cond_bad2 v) 2)}) !- length
 
+(set pcl_cond_bad3 (fn [x] (let y (+ [1 2] [1 2 3])) (if true x y 5 6)))
+(select {v: v from: pcl_t3 where: (> (pcl_cond_bad3 v) 2)}) !- length
+(set pcl_cond_bad4 (fn [x] (let y (+ [1 2] [1 2 3])) (if true x (> y 0) 5 6)))
+(select {v: v from: pcl_t3 where: (> (pcl_cond_bad4 v) 2)}) !- length
+
 ;; Aliases of running/shift builtins must not bypass safety checks.
 (set pcl_run_sums sums)
 (set pcl_run_fn (fn [x] (let y x) (pcl_run_sums y)))
