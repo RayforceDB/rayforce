@@ -23,6 +23,11 @@ These functions were global names (`cos-dist`, `knn`, `hnsw-build`, …) before 
 | [`.emb.tokens`](#emb-tokens) | binary | — | The token ids a model cuts a text into |
 | [`.emb.encode`](#emb-encode) | variadic | — | The vector of a text, or of each of many |
 
+For two standalone vectors, `.emb.cos-dist`, `.emb.inner-prod` and
+`.emb.l2-dist` use the F32 kernel only when both inputs are F32. Mixed
+pairs use double precision in either order. For a column of vectors,
+the row type still determines the precision, as in [`.emb.knn`](#emb-knn).
+
 ## `.emb.cos-dist` { #emb-cos-dist }
 
 Signature: `(.emb.cos-dist a b)`. Cosine distance, `1 - cos(a, b)`: lower is closer. Both operands are numeric vectors of the same length.

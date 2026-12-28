@@ -37,6 +37,7 @@
 #include "ops/agg_engine.h"   /* --census: agg_route_stats */
 #include "core/pool.h"         /* ray_pool_test_ring_fail */
 #include "core/platform.h"     /* ray_file_writeback_test_hold */
+#include "core/profile.h"      /* ray_profile_now_ns: ray_test_pool_settle */
 #include "mem/heap.h"          /* ray_alloc_fail_set_for_test */
 #include "test_rfl.h"
 
@@ -853,9 +854,13 @@ static int run_one(const test_entry_t* e, int* pass, int* fail, int* skip) {
 
     char** env = env_snapshot();
     if (e->setup) e->setup();
+    /* the workers of a pool made by an earlier test or by the setup start
+     * after it is handed out: none still starting under this test */
+    bool settled = ray_test_pool_settle(ray_pool_live());
 
     clock_t t0 = clock();
-    test_result_t r = run_guarded(e);
+    test_result_t r = settled ? run_guarded(e)
+        : (test_result_t){ TEST_FAIL, "a pool worker never came up (no heap published in 30 s)" };
 
     double ms = (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC;
 
@@ -873,6 +878,17 @@ static int run_one(const test_entry_t* e, int* pass, int* fail, int* skip) {
 static int name_matches_filter(const char* name, const char* filter) {
     if (!filter || !*filter) return 1;
     return strstr(name, filter) != NULL;
+}
+
+bool ray_test_pool_settle(ray_pool_t* pool) {
+    if (!pool) return true;
+    int64_t until = ray_profile_now_ns() + (int64_t)30 * 1000000000;
+    for (uint32_t i = 0; i < pool->n_workers; i++)
+        while (!atomic_load_explicit(&pool->worker_heaps[i], memory_order_acquire)) {
+            if (ray_profile_now_ns() > until) return false;
+            RAY_CPU_RELAX();
+        }
+    return true;
 }
 
 /* ---- Shell-free filesystem helpers (declared in test.h) ---- */
@@ -1775,6 +1791,7 @@ int jrn_child_open_stage(int argc, char** argv);
 int pq_child_sk_huge_raw(int argc, char** argv);
 int pool_child_spawn_fails(int argc, char** argv);
 int heap_child_dfd_churn(int argc, char** argv);
+int pool_child_early_gc(int argc, char** argv);
 int store_child_builtin_registry_oom(int argc, char** argv);
 static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "store/col_close_failure",         store_child_col_close_failure },
@@ -1789,6 +1806,7 @@ static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "parquet/sk_huge_raw",             pq_child_sk_huge_raw },
     { "pool/spawn_fails",                pool_child_spawn_fails },
     { "heap/dfd_churn",                  heap_child_dfd_churn },
+    { "pool/early_gc",                   pool_child_early_gc },
     { "store/builtin_registry_oom",      store_child_builtin_registry_oom },
 };
 

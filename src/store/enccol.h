@@ -64,7 +64,9 @@ typedef struct ray_enccol_s {
     uint64_t        size;
     ray_enc_hdr_t   hdr;            /* the header's copy */
     int64_t         n_chunks;
-    int64_t         null_count;     /* sum of the directory null counts */
+    _Atomic(int8_t)  parted_nulls;  /* parted: a segment holds a null (enc_parted_nulls) */
+    _Atomic(int64_t) null_count;    /* sum of the directory null counts, -1 until summed
+                                     * (ray_enccol_null_count) */
     struct ray_sym_domain_s* dom;   /* SYM: the domain ids resolve over (retained unless runtime) */
     bool            dom_owned;
     bool            synthetic;      /* an in-memory stand-in (a ragged partition's absent
@@ -131,6 +133,8 @@ static inline void ray_enc_sdict_entry(const ray_enc_sdict_t* d, uint32_t k, con
 }
 
 ray_enccol_t* ray_enccol_of(ray_t* v);
+/* The column's null rows: the directory's null counts summed on first use. */
+int64_t ray_enccol_null_count(ray_enccol_t* e);
 ray_t*  ray_enccol_open(void* mapped, size_t size, const char* path,
                         struct ray_sym_domain_s* dom, bool require_dom);
 ray_t*  ray_enccol_wrap(ray_enccol_t* e);
@@ -141,8 +145,15 @@ size_t  ray_enccol_own_bytes(ray_t* v);
 int     ray_enccol_children(ray_t* v, ray_t* out[3]);
 
 /* Chunk c's 64 descriptors, in place in the mapping (valid while the
- * column is).  The file is ours: they are read as written. */
+ * column is).  The file is ours: they are read as written.  NULL when the
+ * chunk's directory entry places them outside the file or off 8-byte
+ * alignment (checked here, not at open): a reader with an error path
+ * fails with ray_enccol_chunk_corrupt, any other takes its general path,
+ * whose read fails. */
 const ray_enc_desc_t* ray_enccol_descs(const ray_enccol_t* e, int64_t c);
+/* The owned `corrupt` error for chunk c, whose directory entry
+ * ray_enccol_descs refused. */
+ray_t* ray_enccol_chunk_corrupt(const ray_enccol_t* e, int64_t c);
 /* Vector j of chunk c read in place: the mapped payload of a RAW vector
  * with no nulls and no trailer (F32, F64 and the integer types, SYM
  * included), whose bits equal its decode.  NULL: decode it instead. */
@@ -502,7 +513,8 @@ void ray_enccol_dir_totals(ray_enccol_t* e, ray_enc_col_totals_t* out);
 /* File byte range holding rows [lo, hi): from the first touched chunk's
  * descriptors to the end of the last touched chunk.  Precondition:
  * 0 <= lo < hi <= e->len (a row past the end would read a directory entry
- * past the last chunk). */
+ * past the last chunk).  An empty range when either entry lies outside the
+ * file (ray_enccol_descs). */
 void ray_enccol_byte_range(const ray_enccol_t* e, int64_t lo, int64_t hi,
                            uint64_t* off, uint64_t* len);
 

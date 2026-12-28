@@ -240,9 +240,9 @@ ray_t*    ray_col_mmap_splayed_cold(const char* path, struct ray_sym_domain_s* d
  * empty, or (Linux) is on a filesystem that cannot answer such a read. */
 bool      ray_col_file_cold(const char* path);
 /* Bring what ray_col_mmap_splayed_dom reads of the file at `path` (its
- * header, a generation-2 file's directory and side table) into the page
- * cache, its reads requested without waiting for them past the header's.
- * Best effort, no error: for many files at once, ahead of their opens. */
+ * header, a generation-2 file's side table) into the page cache, the
+ * side table's read requested without waiting.  Best effort, no error:
+ * for many files at once, ahead of their opens. */
 void      ray_col_warm(const char* path);
 
 /* Scattered reads of a mapped column.  A sampler or a gather that reads

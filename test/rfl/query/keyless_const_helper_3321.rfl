@@ -1,0 +1,71 @@
+;; @also-unfused
+;; #3321. A helper the planner writes in place whose value is a number
+;; written out, reading no column and calling no aggregate, answers as that
+;; number written in place: (sum (H)) is (sum 5), one row, alone as beside
+;; another output or under arithmetic.  (count (H)) counts the kept rows.
+(set t (table [v] (list [1 2 3 4])))
+(set H (fn [] 5))
+(list (at (select {r: (sum (H)) from: t}) 'r) (at (select {r: (sum (H)) k: 7 from: t}) 'r) (at (select {r: (+ 0 (sum (H))) from: t}) 'r) (at (select {r: (sum 5) k: 7 from: t}) 'r)) -- (list [20] [20] [20] [20])
+(count (select {r: (sum (H)) k: 7 from: t})) -- 1
+(count (select {r: (+ 0 (sum (H))) from: t})) -- 1
+(at (select {r: (sum (H)) k: 7 from: t}) 'k) -- [7]
+;; Kept rows: two, none, an empty table.
+(at (select {r: (sum (H)) from: t where: (> v 2)}) 'r) -- [10]
+(at (select {r: (sum (H)) k: 7 from: t where: (> v 2)}) 'r) -- [10]
+(at (select {r: (+ 0 (sum (H))) from: t where: (> v 2)}) 'r) -- [10]
+(at (select {r: (sum (H)) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (H)) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (+ 0 (sum (H))) from: t where: (> v 9)}) 'r) -- [0]
+(count (select {r: (sum (H)) k: 7 from: t where: (> v 9)})) -- 1
+(set e (take t 0))
+(at (select {r: (sum (H)) from: e}) 'r) -- [0]
+(at (select {r: (sum (H)) k: 7 from: e}) 'r) -- [0]
+(at (select {r: (+ 0 (sum (H))) from: e}) 'r) -- [0]
+;; Beside a column, other aggregates, as the literal does.
+(at (select {r: (sum (H)) k: v from: t}) 'r) -- [20 20 20 20]
+(at (select {r: (sum 5) k: v from: t}) 'r) -- [20 20 20 20]
+(at (select {r: (prod (H)) k: 7 from: t}) 'r) -- [625]
+(at (select {r: (prod 5) k: 7 from: t}) 'r) -- [625]
+(at (select {r: (max (H)) k: 7 from: t}) 'r) -- [5]
+(at (select {r: (avg (H)) k: 7 from: t}) 'r) -- [5.0]
+(at (select {r: (* 2 (sum (H))) from: t where: (> v 2)}) 'r) -- [20]
+(value (select {r: (sum (H)) m: (max v) from: t where: (> v 2)})) -- (list [10] [4])
+;; count counts the kept rows, unlike (count 5).
+(at (select {r: (count (H)) from: t}) 'r) -- [4]
+(at (select {r: (count (H)) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (+ 0 (count (H))) from: t}) 'r) -- [4]
+(at (select {r: (count (H)) from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (count (H)) k: 7 from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (+ 0 (count (H))) from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (count (H)) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (count (H)) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (+ 0 (count (H))) from: e}) 'r) -- [0]
+(at (select {r: (count 5) k: 7 from: t}) 'r) -- [1]
+;; A literal fn, an argument, an atomic body, a float.
+(at (select {r: (sum ((fn [] 5))) k: 7 from: t}) 'r) -- [20]
+(set A (fn [x] (* x 2)))
+(at (select {r: (sum (A 3)) k: 7 from: t}) 'r) -- [24]
+(at (select {r: (count (A 3)) k: 7 from: t where: (> v 2)}) 'r) -- [2]
+(set F (fn [] 2.5))
+(at (select {r: (sum (F)) k: 7 from: t}) 'r) -- [10.0]
+;; Unchanged: by:, update, a helper calling an aggregate, an effect and a
+;; vector.  A text or symbol helper is not written in place here: beside
+;; another output it still loses its outer aggregate, a known gap, so only
+;; the answers alone are pinned.
+(at (select {r: (sum (H)) from: t by: v}) 'r) -- [5 5 5 5]
+(at (update {r: (sum (H)) from: t}) 'r) -- [20 20 20 20]
+(set I (fn [] (sum [2 3])))
+(at (select {r: (sum (I)) k: 7 from: t}) 'r) -- [5]
+(set n 0)
+(set E (fn [] (set n (+ n 1)) 5))
+(at (select {r: (sum (E)) k: 7 from: t}) 'r) -- [20]
+n -- 1
+(at (select {r: (+ 0 (sum (E))) from: t}) 'r) -- [20]
+n -- 2
+(set S (fn [] "ab"))
+(at (select {r: (count (S)) from: t}) 'r) -- [4]
+(set Y (fn [] 'ab))
+(select {r: (sum (Y)) from: t}) !- type
+(set V (fn [] [1 2 3]))
+(at (select {r: (sum (V)) k: 7 from: t}) 'r) -- [6]
+(at (select {r: (count (V)) k: 7 from: t}) 'r) -- [3]

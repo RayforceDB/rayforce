@@ -99,6 +99,8 @@ _Static_assert(TASK_GRAIN % RAY_MORSEL_ELEMS == 0, "TASK_GRAIN is a whole number
 typedef struct {
     ray_pool_t* pool;
     uint32_t   worker_id;   /* 1-based (0 = main thread) */
+    bool       up;          /* its thread was created (read once `spawned` says so) */
+    ray_heap_t* heap;       /* an abandoned heap the creator readied for it, or NULL */
 } worker_ctx_t;
 
 /* Claim the next ticket in the current window via a bounded CAS.  Returns true
@@ -527,12 +529,206 @@ void ray_pool_windows_arm(bool on) {
     atomic_fetch_add_explicit(&g_pool_windows_armed, on ? 1 : -1, memory_order_relaxed);
 }
 
+/* --------------------------------------------------------------------------
+ * Waking the workers
+ *
+ * One window used to cost the dispatcher a semaphore post per helper, and
+ * every worker went back to sleep the moment a window drained, so each
+ * window of a query paid the full sleep/wake cycle again: on a wide pool
+ * the wake alone (a syscall and a remote wake-up per worker) outweighed
+ * the small windows it opened.  Now:
+ *
+ *   - Workers sleep on one word, wake_seq, which the dispatcher bumps once
+ *     per window that wants helpers.  A sleeper is counted in `sleepers`
+ *     before it reads wake_seq for the last time; the dispatcher bumps
+ *     wake_seq before it reads `sleepers` (both sequentially consistent),
+ *     so either the sleeper sees the bump and does not sleep, or the
+ *     dispatcher sees the sleeper and wakes it — and the word wait itself
+ *     returns at once on a word that has moved on.
+ *   - The dispatcher wakes at most `fanout` sleepers itself; each worker
+ *     woken from sleep wakes up to `fanout` more out of wake_tok before
+ *     it runs, so the dispatcher's cost per window does not grow with the
+ *     pool and the wake spreads over the woken threads.
+ *   - A worker sleeps as soon as a window has drained.  Polling the word
+ *     for a while first (a bounded spin) saved the wake of back-to-back
+ *     empty windows but made no query faster on a 48-thread box, some
+ *     slower: the spinning thread takes issue slots from the dispatcher's
+ *     serial work on the same core.
+ *   - Only as many workers as the window has tickets for help with it
+ *     (join_tok): awake workers past that go back to waiting.
+ *   - The wake budget (wake_tok) and the helper count (join_tok) carry
+ *     the number of the window they belong to: a worker woken late, or
+ *     still on the previous window's number, neither passes on wakes of a
+ *     window that wanted none nor counts twice against the next one.
+ *   - Only workers that are up (n_up) count as awake: a worker still
+ *     starting, or one whose thread could not be made, is not one the
+ *     window can do without waking someone else.
+ *
+ * None of this decides completion: the dispatcher waits on `pending` and
+ * drains whatever range no helper took (pool_main_run_steal), so a wake
+ * that comes late, or never, costs time, never a ticket.
+ * -------------------------------------------------------------------------- */
+
+/* wake_tok / join_tok: window number in the high half, count in the low. */
+#define POOL_TOK(seq, n)   (((uint64_t)(uint32_t)(seq) << 32) | (uint32_t)(n))
+#define POOL_TOK_SEQ(t)    ((uint32_t)((t) >> 32))
+#define POOL_TOK_N(t)      ((uint32_t)(t))
+#define POOL_JOIN_ALL      UINT32_MAX
+/* Sleepers a woken thread wakes (RAY_POOL_FANOUT overrides). */
+#define POOL_FANOUT_DEFAULT  2u
+
+static inline void pool_sleep(ray_pool_t* pool, uint32_t seen) {
+#if RAY_HAVE_WORD_WAIT
+    ray_word_wait(&pool->wake_seq, seen);
+#else
+    (void)seen;
+    ray_sem_wait(&pool->work_ready);
+#endif
+}
+
+static inline void pool_unpark(ray_pool_t* pool, uint32_t n) {
+#if RAY_HAVE_WORD_WAIT
+    ray_word_wake(&pool->wake_seq, n);
+#else
+    for (uint32_t i = 0; i < n; i++) ray_sem_signal(&pool->work_ready);
+#endif
+}
+
+/* A thread woken from sleep passes the wake on: up to `fanout` more
+ * sleepers, out of what window `seq` still wants woken. */
+static inline void pool_pass_wake(ray_pool_t* pool, uint32_t seq) {
+    uint64_t t = atomic_load_explicit(&pool->wake_tok, memory_order_acquire);
+    while (POOL_TOK_SEQ(t) == seq && POOL_TOK_N(t) > 0) {
+        uint32_t left = POOL_TOK_N(t);
+        uint32_t take = left < pool->fanout ? left : pool->fanout;
+        if (atomic_compare_exchange_weak_explicit(&pool->wake_tok, &t, POOL_TOK(seq, left - take),
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+            pool_unpark(pool, take);
+            return;
+        }
+    }
+}
+
+/* Dispatcher: the window just published wants `want` helpers.  The only
+ * thread that bumps wake_seq while the pool runs (the other is the
+ * shutdown), so the window's number is known before the bump. */
+static void pool_wake(ray_pool_t* pool, uint32_t want) {
+    uint32_t n = pool->n_workers;
+    uint32_t seq = atomic_load_explicit(&pool->wake_seq, memory_order_relaxed) + 1;
+    atomic_store_explicit(&pool->join_tok, POOL_TOK(seq, want < n ? want : POOL_JOIN_ALL),
+                          memory_order_relaxed);
+    atomic_store_explicit(&pool->wake_tok, POOL_TOK(seq, 0), memory_order_relaxed);
+    /* publishes both tokens to whoever sees the bump */
+    atomic_fetch_add_explicit(&pool->wake_seq, 1, memory_order_seq_cst);
+    uint32_t parked = atomic_load_explicit(&pool->sleepers, memory_order_seq_cst);
+    uint32_t up = atomic_load_explicit(&pool->n_up, memory_order_relaxed);
+    if (parked > up) parked = up;
+    uint32_t awake = up - parked;
+    if (awake >= want || parked == 0) return;
+    uint32_t k = want - awake;
+    if (k > parked) k = parked;
+    uint32_t first = k < pool->fanout ? k : pool->fanout;
+    atomic_store_explicit(&pool->wake_tok, POOL_TOK(seq, k - first), memory_order_release);
+    pool_unpark(pool, first);
+}
+
+/* Worker: wait for a window after the one numbered *seen, and say whether
+ * to help with it (false: the window has the helpers it wants — wait for
+ * the next).  Returns at once on shutdown, which bumps wake_seq. */
+static bool pool_wait(ray_pool_t* pool, uint32_t* seen) {
+    uint32_t s = *seen, cur;
+    bool woken = false;
+    for (;;) {
+        atomic_fetch_add_explicit(&pool->sleepers, 1, memory_order_seq_cst);
+        cur = atomic_load_explicit(&pool->wake_seq, memory_order_seq_cst);
+        if (cur != s) {
+            atomic_fetch_sub_explicit(&pool->sleepers, 1, memory_order_relaxed);
+            break;
+        }
+        pool_sleep(pool, s);
+        atomic_fetch_sub_explicit(&pool->sleepers, 1, memory_order_relaxed);
+        cur = atomic_load_explicit(&pool->wake_seq, memory_order_acquire);
+        if (cur != s) { woken = true; break; }
+    }
+    if (woken) pool_pass_wake(pool, cur);
+    /* Join window `cur`, or the later one already out (its tokens were
+     * stored before its bump, so a token older than the bump seen can only
+     * be the shutdown's, which stores none). */
+    for (;;) {
+        *seen = cur;
+        if (atomic_load_explicit(&pool->shutdown, memory_order_acquire)) return false;
+        uint64_t t = atomic_load_explicit(&pool->join_tok, memory_order_acquire);
+        if (POOL_TOK_SEQ(t) != cur) {
+            uint32_t now = atomic_load_explicit(&pool->wake_seq, memory_order_acquire);
+            if (now == cur) return false;
+            cur = now;
+            continue;
+        }
+        uint32_t left = POOL_TOK_N(t);
+        if (left == POOL_JOIN_ALL) return true;
+        if (left == 0) return false;
+        if (atomic_compare_exchange_weak_explicit(&pool->join_tok, &t, POOL_TOK(cur, left - 1),
+                                                  memory_order_acq_rel, memory_order_acquire))
+            return true;
+    }
+}
+
+/* --------------------------------------------------------------------------
+ * Starting the workers
+ *
+ * Creating a thread costs its creator far more than the clone: the new
+ * thread starts beside it and moves away (ray_thread_start_at), and the
+ * creations of a wide pool took tens of milliseconds of the creator's time
+ * when made one after another.  So the creator makes worker 1 only, and
+ * worker k makes workers 2k and 2k+1 as its first step: the pool comes up
+ * as a binary tree, in about log2(n) creation times, while the creator goes
+ * on.  A worker whose thread cannot be created takes its subtree with it:
+ * the pool runs with the workers that are up (a window's ranges are
+ * drained by whoever is).  `spawned` counts the workers settled either
+ * way; the pool is torn down only once it reaches n_workers.
+ * -------------------------------------------------------------------------- */
+
+static void worker_loop(void* arg);
+
+/* Workers in the subtree of worker k (k, 2k, 2k+1, 4k, ...) up to n. */
+static uint32_t pool_subtree(uint32_t k, uint32_t n) {
+    uint32_t c = 0;
+    for (uint64_t lo = k, hi = k; lo <= n; lo = 2 * lo, hi = 2 * hi + 1)
+        c += (uint32_t)((hi < n ? hi : n) - lo + 1);
+    return c;
+}
+
+/* The heaps the creator readied for the workers of k's subtree, which
+ * will not start: back to the idle list. */
+static void pool_give_back_subtree(ray_pool_t* pool, uint32_t k) {
+    uint32_t n = pool->n_workers;
+    worker_ctx_t* c = (worker_ctx_t*)pool->wctx;
+    for (uint64_t lo = k, hi = k; lo <= n; lo = 2 * lo, hi = 2 * hi + 1)
+        for (uint64_t id = lo; id <= hi && id <= n; id++)
+            if (c[id - 1].heap) { ray_heap_give_back(c[id - 1].heap); c[id - 1].heap = NULL; }
+}
+
+static bool pool_spawn(ray_pool_t* pool, uint32_t id) {
+    uint32_t n = pool->n_workers;
+    if (id > n) return true;
+    worker_ctx_t* c = &((worker_ctx_t*)pool->wctx)[id - 1];
+    bool ok = ray_thread_create(&pool->threads[id - 1], worker_loop, c) == RAY_OK;
+    c->up = ok;
+    if (!ok) pool_give_back_subtree(pool, id);
+    atomic_fetch_add_explicit(&pool->spawned, ok ? 1 : pool_subtree(id, n),
+                              memory_order_release);
+    return ok;
+}
+
 static void worker_loop(void* arg) {
-    worker_ctx_t wctx = *(worker_ctx_t*)arg;
+    /* not `up`: the creator's, written as this starts */
+    const worker_ctx_t* ctx = (const worker_ctx_t*)arg;
+    worker_ctx_t wctx = { .pool = ctx->pool, .worker_id = ctx->worker_id, .heap = ctx->heap };
     t_pool_worker = true;
-    ray_sys_free(arg);
 
     ray_pool_t* pool = wctx.pool;
+    pool_spawn(pool, 2 * wctx.worker_id);
+    pool_spawn(pool, 2 * wctx.worker_id + 1);
 
     /* Workers start spread over the CPUs the process may use.  A new thread
      * starts beside its creator, so a pool made by a query's first dispatch
@@ -544,23 +740,29 @@ static void worker_loop(void* arg) {
      * ran on keeps them where they are. */
     (void)ray_thread_start_at(wctx.worker_id, pool->n_workers + 1);
 
-    /* Each worker thread gets its own heap — a fresh one, or one abandoned
-     * by an earlier worker (pools and slab caches intact). */
-    ray_heap_init();
+    /* Each worker thread gets its own heap — one abandoned by an earlier
+     * worker (pools and slab caches intact), which the creator readied
+     * before it handed the pool out, or a fresh one — from the environment
+     * the creator read.  The pool is handed out before its workers are up:
+     * a getenv here could race a caller's setenv, and the walk of an
+     * abandoned heap's blocks the caller's frees into them. */
+    ray_heap_init_env(&pool->heap_env, wctx.heap);
     ray_rc_sync = true;  /* workers always use atomic refcounting */
     /* Publish the heap for the dispatcher's post-dispatch reclaim (release
      * pairs with its acquire: the heap is fully initialised when seen). */
     atomic_store_explicit(&pool->worker_heaps[wctx.worker_id - 1], ray_tl_heap,
                           memory_order_release);
-    /* started: no getenv of this thread's start runs after this (the
-     * creator waits for it, ray_pool_create_impl) */
-    ray_sem_signal(&pool->started);
+    atomic_fetch_add_explicit(&pool->n_up, 1, memory_order_relaxed);
 
+    /* A worker that comes up while a window is open joins it: its range
+     * is drained by the others until then, and from here on. */
+    uint32_t seen = 0;
     for (;;) {
-        ray_sem_wait(&pool->work_ready);
+        bool help = pool_wait(pool, &seen);
 
         if (atomic_load_explicit(&pool->shutdown, memory_order_acquire))
             break;
+        if (!help) continue;
 
         if (pool->steal) {
             pool_run_steal(pool, wctx.worker_id, false);
@@ -589,9 +791,10 @@ static void worker_loop(void* arg) {
         }
 
         /* No ray_heap_gc() here — a worker that neither allocates nor frees
-         * between its last pending-- and sem_wait is what lets the
-         * dispatcher drain worker foreign lists (ray_heap_reclaim_workers)
-         * and the idle decay walk worker heaps once the flag is clear. */
+         * between its last pending-- and the next window (in pool_wait)
+         * is what lets the dispatcher drain worker
+         * foreign lists (ray_heap_reclaim_workers) and the idle decay walk
+         * worker heaps once the flag is clear. */
     }
 
     /* Abandon, do not destroy.  Another thread may still hold — and later
@@ -605,10 +808,28 @@ static void worker_loop(void* arg) {
     ray_heap_abandon();
 }
 
+/* Stop and join the workers: shutdown, a bump every waiter sees (a worker
+ * still starting sees it too), a wake for every sleeper; then, once every
+ * spawn has settled, join the threads that were made. */
+static void pool_stop_workers(ray_pool_t* pool) {
+    uint32_t n = pool->n_workers;
+    atomic_store_explicit(&pool->shutdown, 1, memory_order_release);
+    atomic_fetch_add_explicit(&pool->wake_seq, 1, memory_order_seq_cst);
+#if RAY_HAVE_WORD_WAIT
+    ray_word_wake(&pool->wake_seq, UINT32_MAX);
+#else
+    pool_unpark(pool, n);   /* one token each: a token is not lost */
+#endif
+    while (atomic_load_explicit(&pool->spawned, memory_order_acquire) < n) sched_yield();
+    worker_ctx_t* c = (worker_ctx_t*)pool->wctx;
+    for (uint32_t i = 0; i < n; i++)
+        if (c[i].up) ray_thread_join(pool->threads[i]);
+}
+
 /* End of a parallel region: hand every worker the blocks other threads
  * freed to it since the last dispatch, so the next round reuses them
  * instead of cutting fresh pool space (issue #619).  Workers only — they
- * are parked on the semaphore and touch nothing of their own until the
+ * wait for the next window (pool_wait) and touch nothing of their own until the
  * next dispatch; any other registered heap may belong to a live thread.
  * The dispatcher's own list is drained too, on its own thread. */
 static void pool_reclaim_worker_heaps(ray_pool_t* pool) {
@@ -639,6 +860,11 @@ static ray_err_t ray_pool_create_impl(ray_pool_t* pool, uint32_t n_workers,
     atomic_init(&pool->cancelled, 0);
     atomic_init(&pool->skipped, 0);
     atomic_init(&pool->win_state, 0);
+    atomic_init(&pool->wake_seq, 0);
+    atomic_init(&pool->sleepers, 0);
+    atomic_init(&pool->wake_tok, 0);
+    atomic_init(&pool->join_tok, 0);
+    atomic_init(&pool->n_up, 0);
 
     /* Claiming mode and tracing, read once here so one binary can be A/B'd:
      * RAY_POOL_STEAL=0 keeps the shared cursor, anything else (or unset)
@@ -651,7 +877,13 @@ static ray_err_t ray_pool_create_impl(ray_pool_t* pool, uint32_t n_workers,
         pool->scan_bytes = kib > 0 ? (size_t)(kib > (1L << 20) ? (1L << 20) : kib) << 10 : 0;
         e = getenv("RAY_POOL_TRACE");
         pool->trace = (e && *e && strtol(e, NULL, 10) != 0);
+        e = getenv("RAY_POOL_FANOUT");
+        long fan = (e && *e) ? strtol(e, NULL, 10) : (long)POOL_FANOUT_DEFAULT;
+        pool->fanout = (uint32_t)(fan > 0 && fan < INT32_MAX ? fan : INT32_MAX);   /* 0: all at once */
     }
+    /* What each worker's heap takes from the environment, read here: the
+     * workers start after the pool is handed out (worker_loop). */
+    ray_heap_env_read(&pool->heap_env);
 
     if (auto_size) {
         n_workers = pool_default_workers();
@@ -698,19 +930,12 @@ static ray_err_t ray_pool_create_impl(ray_pool_t* pool, uint32_t n_workers,
         ray_sys_free(pool->tasks);
         return err;
     }
-    err = ray_sem_init(&pool->started, 0);
-    if (err != RAY_OK) {
-        ray_sem_destroy(&pool->work_ready);
-        ray_sys_free(pool->slots_raw);
-        ray_sys_free(pool->tasks);
-        return err;
-    }
 
     /* Spawn worker threads */
     if (n_workers > 0) {
         pool->threads = (ray_thread_t*)ray_sys_alloc(n_workers * sizeof(ray_thread_t));
         if (!pool->threads) {
-            ray_sem_destroy(&pool->work_ready); ray_sem_destroy(&pool->started);
+            ray_sem_destroy(&pool->work_ready);
             ray_sys_free(pool->slots_raw);
             ray_sys_free(pool->tasks);
             return RAY_ERR_OOM;
@@ -718,7 +943,7 @@ static ray_err_t ray_pool_create_impl(ray_pool_t* pool, uint32_t n_workers,
         pool->worker_heaps = ray_sys_alloc(n_workers * sizeof(*pool->worker_heaps));
         if (!pool->worker_heaps) {
             ray_sys_free(pool->threads);
-            ray_sem_destroy(&pool->work_ready); ray_sem_destroy(&pool->started);
+            ray_sem_destroy(&pool->work_ready);
             ray_sys_free(pool->slots_raw);
             ray_sys_free(pool->tasks);
             return RAY_ERR_OOM;
@@ -726,50 +951,39 @@ static ray_err_t ray_pool_create_impl(ray_pool_t* pool, uint32_t n_workers,
         for (uint32_t i = 0; i < n_workers; i++)
             atomic_store_explicit(&pool->worker_heaps[i], NULL, memory_order_relaxed);
 
-        for (uint32_t i = 0; i < n_workers; i++) {
-            worker_ctx_t* wctx = (worker_ctx_t*)ray_sys_alloc(sizeof(worker_ctx_t));
-            if (!wctx) {
-                /* Partial cleanup: shut down already-started threads */
-                atomic_store_explicit(&pool->shutdown, 1, memory_order_release);
-                for (uint32_t j = 0; j < i; j++) {
-                    ray_sem_signal(&pool->work_ready);
-                }
-                for (uint32_t j = 0; j < i; j++) {
-                    ray_thread_join(pool->threads[j]);
-                }
-                ray_sys_free(pool->worker_heaps);
-                ray_sys_free(pool->threads);
-                ray_sem_destroy(&pool->work_ready); ray_sem_destroy(&pool->started);
-                ray_sys_free(pool->slots_raw);
-                ray_sys_free(pool->tasks);
-                return RAY_ERR_OOM;
-            }
-            wctx->pool = pool;
-            wctx->worker_id = i + 1;  /* 0 = main thread */
-
-            err = ray_thread_create(&pool->threads[i], worker_loop, wctx);
-            if (err != RAY_OK) {
-                ray_sys_free(wctx);
-                atomic_store_explicit(&pool->shutdown, 1, memory_order_release);
-                for (uint32_t j = 0; j < i; j++) {
-                    ray_sem_signal(&pool->work_ready);
-                }
-                for (uint32_t j = 0; j < i; j++) {
-                    ray_thread_join(pool->threads[j]);
-                }
-                ray_sys_free(pool->worker_heaps);
-                ray_sys_free(pool->threads);
-                ray_sem_destroy(&pool->work_ready); ray_sem_destroy(&pool->started);
-                ray_sys_free(pool->slots_raw);
-                ray_sys_free(pool->tasks);
-                return err;
-            }
+        pool->wctx = ray_sys_alloc(n_workers * sizeof(worker_ctx_t));
+        if (!pool->wctx) {
+            ray_sys_free(pool->worker_heaps);
+            ray_sys_free(pool->threads);
+            ray_sem_destroy(&pool->work_ready);
+            ray_sys_free(pool->slots_raw);
+            ray_sys_free(pool->tasks);
+            return RAY_ERR_OOM;
         }
-        /* Every worker through its start before the pool is handed out:
-         * ray_heap_init reads the environment (getenv), and a caller's
-         * setenv right after this returns could otherwise free the
-         * environment array under one of those reads. */
-        for (uint32_t i = 0; i < n_workers; i++) ray_sem_wait(&pool->started);
+        atomic_init(&pool->spawned, 0);
+        worker_ctx_t* wc = (worker_ctx_t*)pool->wctx;
+        for (uint32_t i = 0; i < n_workers; i++)
+            wc[i] = (worker_ctx_t){ .pool = pool, .worker_id = i + 1, .up = false, .heap = NULL };
+        /* Abandoned heaps (an earlier pool's workers', ended threads') are
+         * readied for adoption here, on this thread, before the pool is
+         * handed out: a starting worker that walked one's blocks could
+         * overlap this thread's work freeing into them. */
+        for (uint32_t i = 0; i < n_workers; i++)
+            if (!(wc[i].heap = ray_heap_take_idle(&pool->heap_env))) break;
+        /* Worker 1, which starts the rest (pool_spawn).  When not even it
+         * can be made, there is no pool. */
+        if (!pool_spawn(pool, 1)) {
+            ray_sys_free(pool->wctx);
+            ray_sys_free(pool->worker_heaps);
+            ray_sys_free(pool->threads);
+            ray_sem_destroy(&pool->work_ready);
+            ray_sys_free(pool->slots_raw);
+            ray_sys_free(pool->tasks);
+            return RAY_ERR_OOM;
+        }
+        /* No wait for the workers to come up: each joins the pool as it
+         * arrives (a window's ranges are drained by whoever is up), and
+         * reads nothing from the environment (heap_env, read above). */
     }
 
     return RAY_OK;
@@ -786,22 +1000,15 @@ ray_err_t ray_pool_create(ray_pool_t* pool, uint32_t n_workers) {
 void ray_pool_free(ray_pool_t* pool) {
     if (!pool) return;
 
-    /* Signal shutdown and wake all workers */
-    atomic_store_explicit(&pool->shutdown, 1, memory_order_release);
-    for (uint32_t i = 0; i < pool->n_workers; i++) {
-        ray_sem_signal(&pool->work_ready);
-    }
-
-    /* Join all worker threads */
-    for (uint32_t i = 0; i < pool->n_workers; i++) {
-        ray_thread_join(pool->threads[i]);
-    }
+    /* Signal shutdown, wake all workers and join them */
+    if (pool->n_workers) pool_stop_workers(pool);
 
     if (pool->trace && pool->slots) pool_trace_dump(pool);
 
+    ray_sys_free(pool->wctx);
     ray_sys_free(pool->worker_heaps);
     ray_sys_free(pool->threads);
-    ray_sem_destroy(&pool->work_ready); ray_sem_destroy(&pool->started);
+    ray_sem_destroy(&pool->work_ready);
     ray_sys_free(pool->slots_raw);
     ray_sys_free(pool->tasks);
     memset(pool, 0, sizeof(*pool));
@@ -928,8 +1135,9 @@ static void pool_run_window(ray_pool_t* pool, uint64_t base, uint32_t n_tasks, b
      * run, cross-heap freelist modification is unsafe until spin-wait
      * completes, and a graph executed from a task must see a dispatch in
      * flight (ray_execute resets the cancel flag at the outermost call
-     * only).  A worker holding a surplus token from an earlier window may
-     * claim a ticket the moment it is published, so the flag goes first. */
+     * only).  A worker still awake from an earlier window (late off a
+     * wake) may claim a ticket the moment it is published, so
+     * the flag goes first. */
     atomic_store_explicit(&ray_parallel_flag, 1, memory_order_release);
     /* The dispatch is the calling thread's: a cancel addressed to it stops
      * the workers, one addressed elsewhere does not (#1623). */
@@ -961,9 +1169,7 @@ static void pool_run_window(ray_pool_t* pool, uint64_t base, uint32_t n_tasks, b
     if (wake > pool->n_workers) wake = pool->n_workers;
     if (RAY_UNLIKELY(atomic_load_explicit(&g_pool_windows_armed, memory_order_relaxed)) && wake)
         atomic_fetch_add_explicit(&g_pool_windows, 1, memory_order_relaxed);
-    for (uint32_t i = 0; i < wake; i++) {
-        ray_sem_signal(&pool->work_ready);
-    }
+    if (wake) pool_wake(pool, wake);
 
     /* Main thread participates as worker 0 */
     if (pool->steal) {
@@ -986,14 +1192,14 @@ static void pool_run_window(ray_pool_t* pool, uint64_t base, uint32_t n_tasks, b
 
     pool_scan_end(pool);
 
-    /* All tasks done, workers heading to sem_wait (no GC in loop).
+    /* All tasks done, workers heading to pool_wait (no GC in loop).
      * Safe for main to modify worker heaps between dispatches. */
     ray_cancel_dispatch(false);
     atomic_store_explicit(&ray_parallel_flag, 0, memory_order_release);
 
     /* Memory fence ensures all worker RC operations are visible before
      * main thread switches to non-atomic refcounting.  Workers may still
-     * be between pending-- and sem_wait. */
+     * be between pending-- and pool_wait. */
     atomic_thread_fence(memory_order_seq_cst);
     ray_rc_sync = false;
 
