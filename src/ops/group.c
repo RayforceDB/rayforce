@@ -5293,6 +5293,34 @@ static ray_t* exec_reduction_impl(ray_graph_t* g, ray_op_t* op, ray_t* input, bo
     if (op->opcode == OP_COUNT)
         return ray_i64(scan_n);
 
+    /* Boxed LIST inputs (e.g. computed dictionary arithmetic) cannot use
+     * numeric accumulators; route OP_SUM through ray_sum_fn directly. */
+    if (in_type == RAY_LIST) {
+        if (op->opcode == OP_SUM) {
+            ray_t* target = input;
+            ray_t* gathered = NULL;
+            if (sel_idx != NULL) {
+                gathered = ray_group_gather(input, sel_idx, scan_n);
+                if (!gathered || RAY_IS_ERR(gathered)) {
+                    if (sel_idx_block) ray_release(sel_idx_block);
+                    return gathered ? gathered : ray_error("oom", NULL);
+                }
+                target = gathered;
+            }
+            ray_t* r = ray_sum_fn(target);
+            if (gathered) ray_release(gathered);
+            if (sel_idx_block) ray_release(sel_idx_block);
+            return r;
+        }
+        if (agg_needs_row_gather(in_type, op->opcode)) {
+            ray_t* r = agg_wide_reduce(input, op->opcode, sel_idx, scan_n, has_nulls);
+            if (sel_idx_block) ray_release(sel_idx_block);
+            return r;
+        }
+        if (sel_idx_block) ray_release(sel_idx_block);
+        return ray_error("type", "reduction: %s does not accept list", ray_opcode_name(op->opcode));
+    }
+
     /* Wide elements and boxed LIST cells cannot use the 8-byte reduce
      * accumulators; resolve their supported operations by materialising the
      * winning row instead.  COUNT keeps the generic length-based path. */

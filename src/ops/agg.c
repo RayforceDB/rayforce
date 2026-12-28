@@ -1028,19 +1028,66 @@ static ray_t* sum_list_cell_error(ray_t* el) {
     return ray_error("type", "sum: list elements must be numeric, got %s", ray_type_name(el->type));
 }
 
+/* Validate recursively that a singleton dictionary's values are summable
+ * without invoking arithmetic (preserving narrow element types). */
+static ray_t* dict_sum_value_ok(ray_t* v, int depth) {
+    if (depth > 1024)
+        return ray_error("limit", "sum: dictionary nesting too deep");
+    if (!v)
+        return ray_error("type", "sum: missing value in dictionary");
+    if (is_numeric(v) || is_temporal(v) || v->type == -RAY_TIMESPAN)
+        return NULL;
+    if (agg_numeric_flat_type(v->type) || v->type == RAY_DATE ||
+        v->type == RAY_TIME || v->type == RAY_TIMESTAMP || v->type == RAY_TIMESPAN)
+        return NULL;
+    if (v->type == RAY_DICT)
+        return dict_sum_value_ok(ray_dict_vals(v), depth + 1);
+    if (v->type == RAY_LIST) {
+        ray_t** items = (ray_t**)ray_data(v);
+        for (int64_t i = 0; i < v->len; i++) {
+            ray_t* err = dict_sum_value_ok(items[i], depth + 1);
+            if (err) return err;
+        }
+        return NULL;
+    }
+    return ray_error("type", "sum: cannot add %s", ray_type_name(v->type));
+}
+
 /* Fold scalar dictionary values by key. Missing inputs add I64 zero,
  * which can promote a value; within a gap, every further zero is redundant. */
 static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
     int64_t total = 0;
     int8_t type = 0;
+    bool all_typed = true;
+    bool all_aligned = true;
+    ray_t* first_k = NULL;
     for (int64_t i = 0; i < n; i++) {
         ray_t* k = ray_dict_keys(dicts[i]);
         ray_t* v = ray_dict_vals(dicts[i]);
         if (k->len == 0) continue;
+        bool is_typed = agg_numeric_flat_type(v->type);
         if ((k->type != RAY_I64 && k->type != RAY_SYM) ||
-            (type && k->type != type) || v->type != RAY_LIST ||
+            (type && k->type != type) ||
+            (v->type != RAY_LIST && !is_typed) ||
             (k->type == RAY_SYM && ray_sym_vec_domain(k) != ray_sym_runtime_domain()))
             return NULL;
+        if (!is_typed) all_typed = false;
+        if (!first_k) {
+            first_k = k;
+        } else if (all_aligned) {
+            if (k->len != first_k->len) {
+                all_aligned = false;
+            } else {
+                ray_t* same = ray_identical_fn(first_k, k);
+                if (!same || RAY_IS_ERR(same)) {
+                    if (same) ray_error_free(same);
+                    all_aligned = false;
+                } else {
+                    all_aligned = same->b8 != 0;
+                    ray_release(same);
+                }
+            }
+        }
         type = k->type;
         if (k->len > INT64_MAX - total) return ray_error("oom", NULL);
         total += k->len;
@@ -1071,20 +1118,35 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
         ray_t* k = ray_dict_keys(dicts[i]);
         ray_t* v = ray_dict_vals(dicts[i]);
         const int64_t* raw_keys = ray_data(k);
-        ray_t** values = ray_data(v);
+        bool v_is_list = (v->type == RAY_LIST);
+        ray_t** list_vals = v_is_list ? (ray_t**)ray_data(v) : NULL;
         for (int64_t j = 0; j < k->len; j++) {
             int64_t key = type == RAY_SYM ? ray_read_sym(raw_keys, j, type, k->attrs)
                                           : raw_keys[j];
             int64_t pos = ray_sympos_find(&index, key, NULL);
-            ray_t* val = values[j];
-            if (!val || !is_numeric(val) || (pos >= 0 && last[pos] == i)) {
+            int alloc = 0;
+            ray_t* val = v_is_list ? list_vals[j] : collection_elem(v, j, &alloc);
+            if (!val || RAY_IS_ERR(val)) {
+                err = val ? val : ray_error("oom", NULL);
+                break;
+            }
+            if (!is_numeric(val) || (pos >= 0 && last[pos] == i)) {
+                if (alloc) ray_release(val);
                 fallback = true;
                 break;
             }
             ray_t* next;
             if (pos < 0) {
                 pos = keys->len;
-                next = i ? ray_add_fn(&zero, val) : (ray_retain(val), val);
+                if (i) {
+                    next = ray_add_fn(&zero, val);
+                    if (alloc) ray_release(val);
+                } else if (alloc) {
+                    next = val;
+                } else {
+                    ray_retain(val);
+                    next = val;
+                }
                 if (!next || RAY_IS_ERR(next)) { err = next ? next : ray_error("oom", NULL); break; }
                 ray_sympos_add(&index, key, pos);
                 output_keys[keys->len++] = key;
@@ -1093,8 +1155,13 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
             } else {
                 ray_t* prev = output_vals[pos];
                 ray_t* promoted = last[pos] + 1 == i ? NULL : ray_add_fn(prev, &zero);
-                if (RAY_IS_ERR(promoted)) { err = promoted; break; }
+                if (RAY_IS_ERR(promoted)) {
+                    if (alloc) ray_release(val);
+                    err = promoted;
+                    break;
+                }
                 next = ray_add_fn(promoted ? promoted : prev, val);
+                if (alloc) ray_release(val);
                 ray_release(promoted);
                 if (!next || RAY_IS_ERR(next)) { err = next ? next : ray_error("oom", NULL); break; }
                 output_vals[pos] = next;
@@ -1118,6 +1185,15 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
         ray_release(vals);
         return err;
     }
+    if (all_typed && all_aligned) {
+        ray_t* narrow = ray_atoms_uniform_vec(output_vals, vals->len);
+        if (narrow && !RAY_IS_ERR(narrow)) {
+            ray_release(vals);
+            vals = narrow;
+        } else if (narrow && RAY_IS_ERR(narrow)) {
+            ray_error_free(narrow);
+        }
+    }
     return ray_dict_new(keys, vals);
 }
 
@@ -1128,11 +1204,10 @@ static ray_t* sum_dict_list(ray_t** e, int64_t n) {
                              e[i] ? ray_type_name(e[i]->type) : "null");
     }
     if (n == 1) {
-        ray_t* zero = ray_i64(0);
-        if (!zero || RAY_IS_ERR(zero)) return zero ? zero : ray_error("oom", NULL);
-        ray_t* r = ray_add_fn(e[0], zero);
-        ray_release(zero);
-        return r;
+        ray_t* err = dict_sum_value_ok(e[0], 0);
+        if (err) return err;
+        ray_retain(e[0]);
+        return e[0];
     }
     ray_t* indexed = sum_dict_indexed(e, n);
     if (indexed) return indexed;

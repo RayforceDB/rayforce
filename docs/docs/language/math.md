@@ -9,13 +9,15 @@ Arithmetic operations work on scalars and auto-map element-wise over vectors. Nu
 ### Dictionary arithmetic
 
 `+`, `-`, `*`, `/`, `div`, and `%` operate on dictionary values by key in $O(n)$
-time. The result contains the left keys in order, followed by keys found only
-on the right. Missing values use `0` for `+` and `-`, and `1` for `*`, `/`,
-`div`, and `%`. Compatible scalars apply to every value on either side. Values
-use the usual arithmetic and null rules, including nested collections.
+time. Nonempty dictionaries must have matching key types. The result contains
+the left keys in order, followed by keys found only on the right. Missing values
+use `0` for `+` and `-`, and `1` for `*`, `/`, `div`, and `%`. Compatible
+scalars apply to every value on either side. Values use the usual arithmetic
+and null rules, including nested collections.
 
-`wsum` computes the weighted sum over matching keys of two dictionaries (skipping
-null pairs), and `sum` reduces a non-empty list of dictionaries with `+`.
+`wsum` requires two dictionaries (with matching key types) or two numeric
+vectors and computes the weighted sum over matching keys (skipping null pairs).
+`sum` reduces a non-empty list of dictionaries with `+`.
 
 ```lisp
 (+ (dict [a b] [1 2]) (dict [b c] [4 3]))     ;; {a:1 b:6 c:3}

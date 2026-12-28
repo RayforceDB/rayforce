@@ -4137,6 +4137,30 @@ compile_if_typed(ray_graph_t* g, ray_t** a, int64_t nargs, ray_op_t* c, ray_op_t
     return r;
 }
 
+static bool dag_op_is_list_result_at(ray_graph_t* g, ray_op_t* op, int depth) {
+    if (!g || !op || depth > 64) return false;
+    if (if_branch_is_list_shift(g, op)) return true;
+    if ((op->opcode == OP_SCAN || op->opcode == OP_CONST) && op->out_type == RAY_LIST) return true;
+    switch (op->opcode) {
+    case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_IDIV: case OP_MOD:
+        return (op->arity >= 1 && dag_op_is_list_result_at(g, &g->nodes[op->in_id[0]], depth + 1)) ||
+               (op->arity >= 2 && dag_op_is_list_result_at(g, &g->nodes[op->in_id[1]], depth + 1));
+    case OP_IF: {
+        if (op->arity >= 2 && dag_op_is_list_result_at(g, &g->nodes[op->in_id[1]], depth + 1))
+            return true;
+        ray_op_ext_t* x = find_ext(g, op->id);
+        return x && x->third_in < g->node_count &&
+               dag_op_is_list_result_at(g, &g->nodes[x->third_in], depth + 1);
+    }
+    default:
+        return false;
+    }
+}
+
+static bool dag_op_is_list_result(ray_graph_t* g, ray_op_t* op) {
+    return dag_op_is_list_result_at(g, op, 0);
+}
+
 static ray_op_t* compile_if_chain_dag(ray_graph_t* g, ray_t** a, int64_t nargs) {
     if (nargs == 1) return compile_expr_dag(g, a[0]);
     ray_op_t* c = compile_expr_dag(g, a[0]);
@@ -6457,7 +6481,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 if (arg_t > 0 && !agg_type_admitted(agg_op, arg_t))
                     return NULL;
                 if (!agg_list_on_dag(agg_op) &&
-                    (elems[1]->type == RAY_LIST ? if_branch_is_list_shift(g, arg) : agg_arg_is_list_col(elems[1], g->table)))
+                    (elems[1]->type == RAY_LIST ? dag_op_is_list_result(g, arg) : agg_arg_is_list_col(elems[1], g->table)))
                     return NULL;   /* #1283, #2424: the builtin sums or raises */
                 switch (agg_op) {
                     case OP_SUM:         return ray_sum(g, arg);
@@ -15754,18 +15778,18 @@ static bool expr_may_shift(ray_t* e, int* left) {
  * helper or an alias is what it does.  Planning runs no code. */
 static __attribute__((noinline, cold)) bool agg_arg_shifts_list(ray_t* arg, ray_t* tbl) {
     int left = 1024;
-    if (!expr_may_shift(arg, &left)) return false;
+    if (!expr_may_shift(arg, &left) && !expr_reads_list_col(arg, tbl, 0)) return false;
     ray_graph_t* g = ray_graph_new(tbl);
     if (!g) { g_plan_oom = true; return false; }
     ray_op_t* op = compile_agg_arg_dag(g, arg);
-    bool shifts = op && if_branch_is_list_shift(g, op);
+    bool is_list = op && dag_op_is_list_result(g, op);
     ray_t* err = graph_take_compile_err(g);
     if (err) {
         if (strcmp(ray_err_code(err), "oom") == 0) g_plan_oom = true;
         ray_error_free(err);
     }
     ray_graph_free(g);
-    return shifts;
+    return is_list;
 }
 
 /* Whether an aggregate's argument is a LIST column, or a lag or lead of

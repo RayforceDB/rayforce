@@ -318,59 +318,196 @@ static ray_t* dict_arith_scalar(ray_binary_fn fn, uint16_t dag_op,
     return ray_dict_new(keys, out_vals);
 }
 
-/* Gather the right values in union order. Replace only absent keys with
- * the identity; a null at a matched key remains a null. */
+static bool dict_num_vec_type(int8_t t) {
+    switch (t) {
+    case RAY_BOOL: case RAY_U8: case RAY_I16: case RAY_I32:
+    case RAY_I64: case RAY_F32: case RAY_F64:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void fill_vec_identity_at_misses(ray_t* vec, const int64_t* indices, int64_t len, int64_t identity) {
+    switch (vec->type) {
+    case RAY_BOOL: case RAY_U8: {
+        uint8_t* dst = (uint8_t*)ray_data(vec);
+        uint8_t v = (uint8_t)identity;
+        for (int64_t i = 0; i < len; i++)
+            if (indices[i] == NULL_I64) dst[i] = v;
+        break;
+    }
+    case RAY_I16: {
+        int16_t* dst = (int16_t*)ray_data(vec);
+        int16_t v = (int16_t)identity;
+        for (int64_t i = 0; i < len; i++)
+            if (indices[i] == NULL_I64) dst[i] = v;
+        break;
+    }
+    case RAY_I32: {
+        int32_t* dst = (int32_t*)ray_data(vec);
+        int32_t v = (int32_t)identity;
+        for (int64_t i = 0; i < len; i++)
+            if (indices[i] == NULL_I64) dst[i] = v;
+        break;
+    }
+    case RAY_I64: {
+        int64_t* dst = (int64_t*)ray_data(vec);
+        for (int64_t i = 0; i < len; i++)
+            if (indices[i] == NULL_I64) dst[i] = identity;
+        break;
+    }
+    case RAY_F32: {
+        float* dst = (float*)ray_data(vec);
+        float v = (float)identity;
+        for (int64_t i = 0; i < len; i++)
+            if (indices[i] == NULL_I64) dst[i] = v;
+        break;
+    }
+    case RAY_F64: {
+        double* dst = (double*)ray_data(vec);
+        double v = (double)identity;
+        for (int64_t i = 0; i < len; i++)
+            if (indices[i] == NULL_I64) dst[i] = v;
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/* Gather the right values in union order using bulk promotion-aware vector
+ * kernels. Replace only absent keys with the identity; a null at a matched
+ * key remains a null. Preserve per-position promotion when left misses have
+ * a different type from av op bv. */
 static ray_t* dict_partial_numeric(ray_binary_fn fn, uint16_t op, int64_t identity,
-                                   ray_t* av, ray_t* bv, ray_t* matches, ray_t* added) {
+                                   ray_t* av, ray_t* bv, ray_t* matches, int64_t matched,
+                                   ray_t* added) {
+    int64_t an = matches->len;
     int64_t extra = added ? added->len : 0;
-    ray_t* positions = matches;
-    if (extra) {
-        positions = ray_concat_fn(matches, added);
-        if (!positions || RAY_IS_ERR(positions))
-            return positions ? positions : ray_error("oom", NULL);
+    const int64_t* indices = (const int64_t*)ray_data(matches);
+
+    ray_t* right_prefix = ray_at_fn(bv, matches);
+    if (!right_prefix || RAY_IS_ERR(right_prefix))
+        return right_prefix ? right_prefix : ray_error("oom", NULL);
+    if (matched < an)
+        fill_vec_identity_at_misses(right_prefix, indices, an, identity);
+
+    ray_t* prefix_res = atomic_map_binary_op(fn, op, av, right_prefix);
+    ray_release(right_prefix);
+    if (!prefix_res || RAY_IS_ERR(prefix_res))
+        return prefix_res ? prefix_res : ray_error("oom", NULL);
+
+    bool left_miss_differs = (matched < an) && op != OP_DIV &&
+                             av->type != RAY_F64 && bv->type != RAY_I64;
+    if (!left_miss_differs && extra == 0) {
+        ray_t* boxed = to_boxed_list(prefix_res);
+        ray_release(prefix_res);
+        return boxed ? boxed : ray_error("oom", NULL);
     }
-    ray_t* right = ray_at_fn(bv, positions);
-    if (extra) ray_release(positions);
-    if (!right || RAY_IS_ERR(right)) return right ? right : ray_error("oom", NULL);
-    const int64_t* indices = ray_data(matches);
-    if (right->type == RAY_I64) {
-        int64_t* values = ray_data(right);
-        for (int64_t i = 0; i < matches->len; i++)
-            if (indices[i] == NULL_I64) values[i] = identity;
-    } else {
-        double* values = ray_data(right);
-        for (int64_t i = 0; i < matches->len; i++)
-            if (indices[i] == NULL_I64) values[i] = (double)identity;
+
+    ray_t* id_atom = ray_i64(identity);
+    if (!id_atom || RAY_IS_ERR(id_atom)) {
+        ray_release(prefix_res);
+        return id_atom ? id_atom : ray_error("oom", NULL);
     }
-    ray_t* left = av;
-    if (extra) {
-        ray_t* tail = ray_vec_new(av->type, extra);
-        if (!tail || RAY_IS_ERR(tail)) {
-            ray_release(right);
-            return tail ? tail : ray_error("oom", NULL);
+
+    ray_t* miss_res = NULL;
+    if (left_miss_differs) {
+        int64_t n_miss = an - matched;
+        ray_t* miss_idx = ray_vec_new(RAY_I64, n_miss);
+        if (!miss_idx || RAY_IS_ERR(miss_idx)) {
+            ray_release(id_atom);
+            ray_release(prefix_res);
+            return miss_idx ? miss_idx : ray_error("oom", NULL);
         }
-        tail->len = extra;
-        if (tail->type == RAY_I64) {
-            int64_t* data = ray_data(tail);
-            for (int64_t i = 0; i < extra; i++) data[i] = identity;
-        } else {
-            double* data = ray_data(tail);
-            for (int64_t i = 0; i < extra; i++) data[i] = (double)identity;
+        int64_t* md = (int64_t*)ray_data(miss_idx);
+        for (int64_t i = 0; i < an; i++)
+            if (indices[i] == NULL_I64) md[miss_idx->len++] = i;
+        ray_t* av_miss = ray_at_fn(av, miss_idx);
+        ray_release(miss_idx);
+        if (!av_miss || RAY_IS_ERR(av_miss)) {
+            ray_release(id_atom);
+            ray_release(prefix_res);
+            return av_miss ? av_miss : ray_error("oom", NULL);
         }
-        left = ray_concat_fn(av, tail);
-        ray_release(tail);
-        if (!left || RAY_IS_ERR(left)) {
-            ray_release(right);
-            return left ? left : ray_error("oom", NULL);
+        miss_res = atomic_map_binary_op(fn, op, av_miss, id_atom);
+        ray_release(av_miss);
+        if (!miss_res || RAY_IS_ERR(miss_res)) {
+            ray_release(id_atom);
+            ray_release(prefix_res);
+            return miss_res ? miss_res : ray_error("oom", NULL);
         }
     }
-    ray_t* values = atomic_map_binary_op(fn, op, left, right);
-    if (extra) ray_release(left);
-    ray_release(right);
-    if (!values || RAY_IS_ERR(values)) return values ? values : ray_error("oom", NULL);
-    ray_t* boxed = to_boxed_list(values);
-    ray_release(values);
-    return boxed ? boxed : ray_error("oom", NULL);
+
+    ray_t* extra_res = NULL;
+    if (extra > 0) {
+        ray_t* bv_extra = ray_at_fn(bv, added);
+        if (!bv_extra || RAY_IS_ERR(bv_extra)) {
+            if (miss_res) ray_release(miss_res);
+            ray_release(id_atom);
+            ray_release(prefix_res);
+            return bv_extra ? bv_extra : ray_error("oom", NULL);
+        }
+        extra_res = atomic_map_binary_op(fn, op, id_atom, bv_extra);
+        ray_release(bv_extra);
+        if (!extra_res || RAY_IS_ERR(extra_res)) {
+            if (miss_res) ray_release(miss_res);
+            ray_release(id_atom);
+            ray_release(prefix_res);
+            return extra_res ? extra_res : ray_error("oom", NULL);
+        }
+    }
+    ray_release(id_atom);
+
+    int64_t out_n = an + extra;
+    ray_t* out_vals = ray_alloc((size_t)out_n * sizeof(ray_t*));
+    if (!out_vals || RAY_IS_ERR(out_vals)) {
+        if (extra_res) ray_release(extra_res);
+        if (miss_res) ray_release(miss_res);
+        ray_release(prefix_res);
+        return out_vals ? out_vals : ray_error("oom", NULL);
+    }
+    out_vals->type = RAY_LIST;
+    out_vals->len = 0;
+    ray_t** dst = (ray_t**)ray_data(out_vals);
+    int64_t mpos = 0;
+    int64_t filled = 0;
+    for (int64_t i = 0; i < an; i++) {
+        int alloc = 0;
+        ray_t* el = (miss_res && indices[i] == NULL_I64)
+                  ? collection_elem(miss_res, mpos++, &alloc)
+                  : collection_elem(prefix_res, i, &alloc);
+        if (!el || RAY_IS_ERR(el)) {
+            out_vals->len = filled;
+            ray_release(out_vals);
+            if (extra_res) ray_release(extra_res);
+            if (miss_res) ray_release(miss_res);
+            ray_release(prefix_res);
+            return el ? el : ray_error("oom", NULL);
+        }
+        if (!alloc) ray_retain(el);
+        dst[filled++] = el;
+    }
+    for (int64_t k = 0; k < extra; k++) {
+        int alloc = 0;
+        ray_t* el = collection_elem(extra_res, k, &alloc);
+        if (!el || RAY_IS_ERR(el)) {
+            out_vals->len = filled;
+            ray_release(out_vals);
+            ray_release(extra_res);
+            if (miss_res) ray_release(miss_res);
+            ray_release(prefix_res);
+            return el ? el : ray_error("oom", NULL);
+        }
+        if (!alloc) ray_retain(el);
+        dst[filled++] = el;
+    }
+    out_vals->len = out_n;
+    if (extra_res) ray_release(extra_res);
+    if (miss_res) ray_release(miss_res);
+    ray_release(prefix_res);
+    return out_vals;
 }
 
 static ray_t* dict_binary_op(ray_binary_fn fn, uint16_t dag_op, const char* opname,
@@ -381,6 +518,10 @@ static ray_t* dict_binary_op(ray_binary_fn fn, uint16_t dag_op, const char* opna
         return ray_error("type", "cannot %s missing operand", opname);
     bool left_dict = a->type == RAY_DICT;
     bool right_dict = b->type == RAY_DICT;
+    if (!ray_map_memo_active() &&
+        ((left_dict && ray_dict_vals(a)->type == RAY_LIST) ||
+         (right_dict && ray_dict_vals(b)->type == RAY_LIST)))
+        return atomic_map_binary_op_memo_run(fn, dag_op, a, b);
     if (!left_dict || !right_dict) {
         ray_t* scalar = left_dict ? b : a;
         if (!dict_arith_scalar_ok(scalar, allow_temporal))
@@ -539,8 +680,8 @@ static ray_t* dict_binary_op(ray_binary_fn fn, uint16_t dag_op, const char* opna
         return ray_dict_new(out_keys, out_vals);
     }
 
-    if (av->type == bv->type && (av->type == RAY_I64 || av->type == RAY_F64)) {
-        ray_t* values = dict_partial_numeric(fn, dag_op, identity, av, bv, matches, added);
+    if (dict_num_vec_type(av->type) && dict_num_vec_type(bv->type)) {
+        ray_t* values = dict_partial_numeric(fn, dag_op, identity, av, bv, matches, matched, added);
         if (added) ray_release(added);
         ray_free(seen_blk);
         ray_release(matches);

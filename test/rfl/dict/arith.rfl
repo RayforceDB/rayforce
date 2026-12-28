@@ -63,10 +63,26 @@
 ;; Grouped aggregation and arithmetic on columns containing dictionaries.
 (set da_rows (table [g d] (list [1 1 2] (list {a:1} {a:2} {b:3}))))
 (at (select {s: (sum d) from: da_rows by: g}) 's) -- (list {a:3} {b:3})
+(at (select {s: (sum (* d 2)) from: da_rows by: g}) 's) -- (list {a:6} {b:6})
+(at (select {s: (sum (* d 2)) from: da_rows}) 's) -- (list {a:6 b:6})
+(at (select {s: (sum (* d 2)) from: da_rows where: (> g 1)}) 's) -- (list {b:6})
+(at (select {s: (sum (* d 2)) from: da_rows by: g where: (> g 1)}) 's) -- (list {b:6})
 (at (select {s: (* d 2) from: da_rows}) 's) -- (list {a:2} {a:4} {b:6})
 (at (select {s: (* d 2) from: da_rows where: (> g 1)}) 's) -- (list {b:6})
-(count (at (select {s: (* d 2) from: da_rows where: (> g 2)}) 's)) -- 0
-(count (at (select {s: (sum d) from: da_rows by: g where: (> g 2)}) 's)) -- 0
+(set da_empty_mul (at (select {s: (* d 2) from: da_rows where: (> g 2)}) 's))
+(count da_empty_mul) -- 0
+(type da_empty_mul) -- 'I64
+(set da_empty_sum (at (select {s: (sum d) from: da_rows by: g where: (> g 2)}) 's))
+(count da_empty_sum) -- 0
+(type da_empty_sum) -- 'I64
+(set da_empty_csum (at (select {s: (sum (* d 2)) from: da_rows by: g where: (> g 2)}) 's))
+(count da_empty_csum) -- 0
+(type da_empty_csum) -- 'I64
+
+;; Singleton dict sum preserves narrow types without extra arithmetic.
+(identical (sum (list {a:2h})) {a:2h}) -- true
+(identical (sum (list {a:2e})) {a:2e}) -- true
+(sum (list {a:"bad"})) !- type
 
 ;; Typed alignment preserves present nulls and supplies identities for misses.
 (set da_typed_left (read-value "(dict [1 2 3] [2 3 0Nl])"))
@@ -75,10 +91,38 @@
 (wsum da_typed_left da_typed_right) -- 0.0
 (wsum da_typed_left da_typed_left) -- 13.0
 
+;; Mixed typed partial alignment stays bulk and preserves per-position promotion.
+(set da_mxl (dict [a b] [1 2]))
+(set da_mxr (dict [b c] [3.5 4.5]))
+(set da_mxres (+ da_mxl da_mxr))
+(type (at da_mxres 'a)) -- 'i64
+(type (at da_mxres 'b)) -- 'f64
+(type (at da_mxres 'c)) -- 'f64
+(at da_mxres 'a) -- 1
+(at da_mxres 'b) -- 5.5
+(at da_mxres 'c) -- 4.5
+(set da_i16l (dict [a b] [1h 2h]))
+(set da_i16r (dict [b] [3h]))
+(set da_i16res (+ da_i16l da_i16r))
+(type (at da_i16res 'a)) -- 'i64
+(type (at da_i16res 'b)) -- 'i16
+(set da_big_f64 (dict (til 50000) (as 'F64 (til 50000))))
+(set da_big_i64 (dict (til 49999) (til 49999)))
+(set da_big_mix (+ da_big_f64 da_big_i64))
+(count da_big_mix) -- 50000
+(at da_big_mix 49999) -- 49999.0
+(< (at (.mem.ts (+ da_big_f64 da_big_i64)) 'alloc-count) 60000) -- true
+
 ;; Shared nested dictionary arithmetic should visit each child once.
 (set da_shared {a:1})
 (set da_shared (fold (fn [d i] (dict [a b] (list d d))) da_shared (til 14)))
 (< (at (.mem.ts (* da_shared 2)) 'alloc-count) 300) -- true
+
+;; Wide sharing of scalar-valued dictionary leaves should compute the leaf once.
+(set da_leaf (dict (til 4096) (til 4096)))
+(set da_wide (dict (map (fn [i] (as 'sym (concat "k" (as 'str i)))) (til 64)) (take (list da_leaf) 64)))
+(at (at (* da_wide 2) 'k63) 4095) -- 8190
+(< (at (.mem.ts (* da_wide 2)) 'alloc-count) 10000) -- true
 
 ;; Building a growing key union should allocate in proportion to input size.
 (set da_singletons (map (fn [x] (dict (as 'I64 (list x)) [1])) (til 2000)))
@@ -86,3 +130,16 @@
 (count da_union) -- 2000
 (at da_union 1999) -- 1
 (< (at (.mem.ts (sum da_singletons)) 'alloc-count) 10000) -- true
+
+;; Typed-value dictionary singletons also accumulate linearly.
+(set da_typed_sing (map (fn [x] (read-value (concat "(dict [" (concat (as 'str x) "] [1])")))) (til 1000)))
+(set da_typed_union (sum da_typed_sing))
+(count da_typed_union) -- 1000
+(at da_typed_union 999) -- 1
+(identical da_typed_union (sum (map (fn [d] (dict (key d) (enlist (first (value d))))) da_typed_sing))) -- true
+(< (at (.mem.ts (sum da_typed_sing)) 'alloc-count) 15000) -- true
+
+;; Aligned typed-value dict sum preserves typed output matching +.
+(set da_ta (read-value "(dict [a b] [1 2])"))
+(set da_tb (read-value "(dict [a b] [3 4])"))
+(identical (sum (list da_ta da_tb)) (+ da_ta da_tb)) -- true
