@@ -39174,6 +39174,11 @@ static ray_t* select_row_helper_operands(ray_t* e, ray_t* tbl, bool operand, int
 static ray_t* keyless_avg_first_row_if(ray_graph_t* g, ray_t* prior, const uint32_t* scalars,
                                        ray_t* e, ray_t* tbl, int64_t nrows);
 
+enum { NESTED_NONE, NESTED_SPREAD, NESTED_ROWS };
+static int select_nested_written_kind(ray_t* src, ray_t* tbl, ray_t* written, int64_t kid);
+static ray_t* nested_row_sum(ray_t* arg, ray_t* tbl, int64_t nrows);
+static bool nested_bulk_covers(ray_t* e, ray_t* tbl, int64_t nrows, int depth);
+
 /* `tbl` holds the rows where: keeps; `src_tbl` and `sel`, when where: ran
  * over a flat table, the rows before it and the selection that keeps them
  * (NULL otherwise). */
@@ -39281,6 +39286,21 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
                              fn_obj ? ray_type_name(fn_obj->type) : "null");
         }
 
+        /* #3350. Use the same retained-row sum as beside a literal or
+         * column, before the general evaluator builds a call per cell,
+         * when every operand reading a column is one it takes in bulk. */
+        ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn_obj->i64;
+        if (uf == ray_sum_fn && agg_elems[1]->type == RAY_LIST &&
+            select_nested_written_kind(val_expr, tbl, written, kid) == NESTED_ROWS &&
+            nested_bulk_covers(agg_elems[1], tbl, nrows, 0)) {
+            agg_value = nested_row_sum(agg_elems[1], tbl, nrows);
+            if (!agg_value || RAY_IS_ERR(agg_value)) {
+                ray_release(result);
+                return agg_value ? agg_value : ray_error("oom", NULL);
+            }
+            goto emit;
+        }
+
         /* A whole-column verb (distinct/asc/desc/reverse) at the head of the
          * aggregate's argument consumes the entire column — per-row scatter
          * would feed it one scalar cell at a time, making `count` report the
@@ -39319,7 +39339,6 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
         int64_t n_read = 0;
         bool column_free = false;
         bool if_rows = false;   /* edge_literal_if_rows: off the column-free route */
-        ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn_obj->i64;
         bool edge = uf == ray_first_fn || uf == ray_last_fn;
         bool empty_group_whole = nrows == 0 && !edge &&
             (expr_reads_group_whole(agg_src_expr, tbl) || helper_reads_group_whole(agg_src_expr, tbl));
@@ -58817,7 +58836,6 @@ static bool select_nested_inner(ray_t* a, ray_t* tbl, int depth, nested_source_t
  * that the planner may later replace by one. The column and the
  * constructor can occur on opposite sides of the arithmetic. Judge
  * purity as deep as the query text may nest. */
-enum { NESTED_NONE, NESTED_SPREAD, NESTED_ROWS };
 static int select_nested_kind(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return NESTED_NONE;
     ray_t** es = (ray_t**)ray_data(e);
@@ -58876,13 +58894,17 @@ static ray_t* select_with_free_vectors(ray_t* dict, ray_t* engine, unsigned plan
 }
 
 /* Both the written output and its expansion must be direct reductions. */
-static int select_nested_output_kind(ray_t* src, ray_t* tbl, unsigned plan, int64_t kid) {
+static int select_nested_written_kind(ray_t* src, ray_t* tbl, ray_t* written, int64_t kid) {
     int kind = select_nested_kind(src, tbl);
-    if (kind && (plan & SELECT_FREE_VECS_PLANNED)) {
-        ray_t* original = ray_dict_probe_sym_borrowed(g_fv_source, kid);
+    if (kind && written) {
+        ray_t* original = ray_dict_probe_sym_borrowed(written, kid);
         if (original && original != src && select_nested_kind(original, tbl) != kind) return NESTED_NONE;
     }
     return kind;
+}
+
+static int select_nested_output_kind(ray_t* src, ray_t* tbl, unsigned plan, int64_t kid) {
+    return select_nested_written_kind(src, tbl, plan & SELECT_FREE_VECS_PLANNED ? g_fv_source : NULL, kid);
 }
 
 static bool select_nested_spread(ray_t* e, ray_t* tbl) {
@@ -59182,6 +59204,40 @@ static ray_t* nested_bulk(ray_t* e, ray_t* tbl, int64_t nrows, int depth) {
     ray_t* z = nested_bulk_skip(v, nrows);
     ray_release(v);
     return z;
+}
+
+/* Whether nested_bulk takes every operand of `e` that reads a column,
+ * without evaluating anything: a numeric column of the kept rows, the
+ * arithmetic, sum, count, first and last it carries, and operands that
+ * read no column, which it evaluates once. The lone and aggregate-only
+ * outputs (#3350) take only these, so a column operand of another type,
+ * a conditional or another call stays with the row evaluator, which
+ * checks it and reports its error in order. */
+static bool nested_bulk_covers(ray_t* e, ray_t* tbl, int64_t nrows, int depth) {
+    if (!e || depth > QUERY_MAX_NEST || (e->attrs & ATTR_QUOTED)) return false;
+    if (expr_reads_no_column(e, tbl)) return true;
+    if (e->type == -RAY_SYM) {
+        if (ray_env_has_lexical_local(e->i64)) return false;
+        ray_t* col = ray_table_slot(tbl, e->i64);
+        return col && col->type > 0 && nested_bulk_type(col) && col->len == nrows;
+    }
+    if (e->type != RAY_LIST || (e->len != 2 && e->len != 3)) return false;
+    ray_t** es = ray_data(e);
+    ray_t* fn = fv_head_builtin(e, tbl);
+    if (!fn || query_head_bound(es[0]->i64)) return false;
+    if (e->len == 3)
+        return (head_is_builtin_binary(fn, ray_add_fn) || head_is_builtin_binary(fn, ray_sub_fn) ||
+                head_is_builtin_binary(fn, ray_mul_fn) || head_is_builtin_binary(fn, ray_div_fn)) &&
+               nested_bulk_covers(es[1], tbl, nrows, depth + 1) &&
+               nested_bulk_covers(es[2], tbl, nrows, depth + 1);
+    if (fn->type != RAY_UNARY) return false;
+    ray_t* x = es[1];
+    bool one = expr_is_enlist_call(x, tbl) && x->len == 2;
+    ray_t* inner = one ? ((ray_t**)ray_data(x))[1] : x;   /* not-a-table */
+    if (head_is_builtin_unary(fn, ray_first_fn) || head_is_builtin_unary(fn, ray_last_fn))
+        return one && nested_bulk_covers(inner, tbl, nrows, depth + 1);
+    return (head_is_builtin_unary(fn, ray_sum_fn) || head_is_builtin_unary(fn, ray_count_fn)) &&
+           nested_bulk_covers(inner, tbl, nrows, depth + 1);
 }
 
 static ray_t* nested_row_sum(ray_t* arg, ray_t* tbl, int64_t nrows) {

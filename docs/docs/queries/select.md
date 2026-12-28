@@ -3424,16 +3424,32 @@ literal or column it previously gave `11` and `8`; for those, write
 `(+ (sum B) 1)`. A free vector of any other length is one value for every
 row. With `[7 8 9]` in place of `B`, the result is `25` per kept row.
 
-Beside a literal or column, the operands of such an expression are
-checked in order, for any column type, even when no row is kept. A part
-that reads no column is evaluated once, and the sum of a column that
-cannot be summed, such as SYM or DATE, raises `type` as before. With
-`where: (> v 9)` beside `k: 7`, `(sum (+ (sum v) (sum (enlist 'x))))`
-raises `type` and an unknown name raises `name`, as they do with kept
-rows. With a SYM column `v`, `(sum (+ (sum v) (sum (enlist unknown))))`
-raises `type`, the first operand's error. When the `sum` is the only
-output, or sits only beside other aggregates, an empty selection
-currently gives `0` instead, and the SYM example raises `name`.
+Beside a literal or column, these operands are checked from left to
+right, for any column type, even on an empty table or when `where:`
+keeps no rows. Each operand that reads no column is evaluated once.
+With `where: (> v 9)` on the four integers above,
+`(sum (+ (sum v) (sum (enlist 'x))))` raises `type`. Replacing `'x`
+with an undefined name raises `name`. If `v` itself is a SYM column,
+its sum raises `type` before the undefined name is reached. Valid inputs
+still sum to `0` when no rows are kept.
+
+When the `sum` is the only output, or sits only beside other aggregates,
+the same checks apply as long as every part that reads a column is a
+numeric column, combined only by `+ - * /`, `sum`, `count`, and `first`
+or `last` of an `enlist`. That covers both examples above. Any other
+part, such as a SYM or DATE column, an `if`, or another function of a
+column, keeps the row-by-row evaluation. Its errors then appear in row
+order, as before, and an empty selection still gives `0`. The SYM
+example above still raises `name` there, as before. For example,
+`(sum (+ (count (sum s)) (sum (enlist 1))))` over a four-row SYM column
+`s` gives `8` alone, as before.
+
+**Migration for lone and aggregate-only sums (#3350).** These queries
+over numeric columns could previously return `0` on an empty selection
+or report a later error first. Bind missing names and supply numeric
+values to `sum`. If the operands should only run when rows remain, check
+the filtered row count first. Then use `if` to return `0` without
+running the select when that count is zero.
 
 An explicit singleton vector such as the result of `(first (enlist [2]))`
 stays a vector, so `(sum (+ 0 (first (enlist [2]))))` gives `2`.
