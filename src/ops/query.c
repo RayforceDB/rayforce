@@ -38328,13 +38328,53 @@ static int64_t select_arith_walk(ray_t* e, int64_t arithmetic, void* arg) {
     return flags;
 }
 
+/* #3341. Does a helper called in `e`, named or written literally, have a
+ * body that reduces (select_helper_body_reduces)?  Such a call keeps its
+ * own rule (#3320); only an argument's reduction is the caller's.  When
+ * its own budget check runs out it answers yes, unlike
+ * select_helper_body_reduces: a call too deep to see through keeps its
+ * one value, as before. */
+static bool select_called_body_reduces(ray_t* e, ray_t* tbl, int* budget) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return false;
+    if (--*budget < 0) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (h->type == RAY_LIST && key_literal_is_fn(h)) {
+        for (int64_t i = 2; i < h->len; i++)
+            if (select_helper_body_reduces(((ray_t**)ray_data(h))[i], tbl, budget)) return true;
+    } else if (h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !query_head_bound(h->i64) &&
+               !query_head_col_hides(tbl, h->i64)) {
+        ray_t* lam = ray_env_get_head(h->i64);
+        if (lam && lam->type == RAY_LAMBDA &&
+            (LAMBDA_CLOSURE(lam) || select_helper_body_reduces(LAMBDA_BODY(lam), tbl, budget)))
+            return true;
+    } else if (select_called_body_reduces(h, tbl, budget)) {
+        return true;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (select_called_body_reduces(es[i], tbl, budget)) return true;
+    return false;
+}
+
 static bool select_arith_spread(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
     ray_t** es = ray_data(e);
     uint16_t op = agg_kernel_of_fn(fv_head_builtin(e, tbl));
     if ((op != OP_COUNT && op != OP_PROD) || query_head_bound(es[0]->i64)) return false;
     ray_t* a = es[1];
-    return a->type == RAY_LIST && !is_agg_expr(a) && select_arith_walk(a, true, tbl) == ARITH_REDUCTION;
+    if (a->type != RAY_LIST || is_agg_expr(a)) return false;
+    if (!query_expr_has_helper(a)) return select_arith_walk(a, true, tbl) == ARITH_REDUCTION;
+    /* #3341. A pure helper written in place whose body reduces nothing
+     * reads as its expansion: (h (sum v)), h=(fn [x] (+ x 1)), is
+     * (+ (sum v) 1).  A helper left as a call keeps its rule. */
+    int budget = 4096;
+    if (select_called_body_reduces(a, tbl, &budget)) return false;
+    ray_t* x = query_inline_helpers(a, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
+    bool r = x != a && !query_expr_has_helper(x) && x->type == RAY_LIST && !is_agg_expr(x) &&
+             select_arith_walk(x, true, tbl) == ARITH_REDUCTION;
+    ray_release(x);
+    return r;
 }
 
 static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed);

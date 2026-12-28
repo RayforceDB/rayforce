@@ -3375,6 +3375,32 @@ For the old answers beside a literal, use `(count 7)` for a constant
 to two rows, `8`). For the old standalone products `120` and `20`, use
 `(prod (+ v 1))` to add one to each kept cell before multiplying.
 
+The same applies when the inner reduction is the **argument** of a
+helper the planner writes in place, when what it writes is the
+arithmetic above: a named or literal `fn` whose body is one expression
+of arithmetic over its arguments, with no side effects and no aggregate
+([#3341](https://github.com/RayforceDB/rayforce/issues/3341)). Only
+the argument decides. With `(set h (fn [x] (+ x 1)))`,
+`(prod (h (sum v)))` and `(prod ((fn [x] (+ x 1)) (sum v)))` read as
+`(prod (+ (sum v) 1))`. Each gives `14641` alone, beside `k: 7` or
+another aggregate, and on each kept row beside `w: v`. With
+`where: (> v 2)` it gives `64`. With no kept rows, or on an empty table,
+it gives `1`, even for a helper that adds `2`. `count` gives `4`, `2` and
+`0`. Previously, beside a literal, the product was `11` (`8` when
+filtered, `2` on an empty table with the `+ 2` helper) and the count was
+`1`. For the old value, select `(h (sum v))` directly. A helper whose body
+calls an aggregate keeps its one value (see below). A helper the
+planner leaves as a call, such as one with an effect, is unchanged: it
+runs once a query, also under `by:`, where the nested product is still
+refused with `domain`.
+
+Only such arithmetic spreads. A pure body of several statements, a
+`let` or an `if`, such as `(fn [x] (let y (+ x 1)) y)` or
+`(fn [x] (if (> x 5) (+ x 1) 0))`, is not followed: its product gives
+`14641` alone but still `11` beside `k: 7`, as a direct `let` or `if`
+around `(sum v)` does. Write the arithmetic as one expression, or
+`(prod (+ (sum v) 1))` directly, for the spread value.
+
 The direct nesting rule does not extend to arithmetic **outside** the
 reduction, an `if` or a helper. For example, `(+ 1 (sum (sum v)))` gives `11` over those
 four rows. With `(set tot (fn [x] (sum x)))` and a sibling `k: 7`,

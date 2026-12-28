@@ -1,0 +1,141 @@
+;; @also-unfused
+;; #3341. A pure helper written in place whose body reduces nothing, given
+;; an inner reduction as its argument, reads as its expansion: under
+;; keyless count and prod, (h (sum v)) with h=(fn [x] (+ x 1)) is
+;; (+ (sum v) 1), whose atom repeats once per kept row (#3337).
+(set t (table [v g] (list [1 2 3 4] [0 0 1 1])))
+(set h (fn [x] (+ x 1)))
+(set h2 (fn [x] (+ x 2)))
+(at (select {r: (prod (h (sum v))) from: t}) 'r) -- [14641]
+(at (select {r: (prod (h (sum v))) k: 7 from: t}) 'r) -- [14641]
+(at (select {r: (prod (h (sum v))) m: (max v) from: t}) 'r) -- [14641]
+(at (select {r: (prod (h (sum v))) w: v from: t}) 'r) -- [14641 14641 14641 14641]
+(at (select {r: (prod ((fn [x] (+ x 1)) (sum v))) from: t}) 'r) -- [14641]
+(at (select {r: (prod ((fn [x] (+ x 1)) (sum v))) k: 7 from: t}) 'r) -- [14641]
+(at (select {r: (prod ((fn [x] (+ x 1)) (sum v))) m: (max v) from: t}) 'r) -- [14641]
+(at (select {r: (prod ((fn [x] (+ x 1)) (sum v))) w: v from: t}) 'r) -- [14641 14641 14641 14641]
+(value (select {r: (prod (h (sum v))) k: 7 m: (max v) from: t})) -- (list [14641] [7] [4])
+;; As written directly.
+(at (select {r: (prod (+ (sum v) 1)) from: t}) 'r) -- [14641]
+(at (select {r: (prod (+ (sum v) 1)) k: 7 from: t}) 'r) -- [14641]
+
+;; Over the last two rows.
+(at (select {r: (prod (h (sum v))) from: t where: (> v 2)}) 'r) -- [64]
+(at (select {r: (prod (h (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [64]
+(at (select {r: (prod (h (sum v))) m: (max v) from: t where: (> v 2)}) 'r) -- [64]
+(at (select {r: (prod (h (sum v))) w: v from: t where: (> v 2)}) 'r) -- [64 64]
+(at (select {r: (prod ((fn [x] (+ x 1)) (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [64]
+(at (select {r: (prod ((fn [x] (+ x 1)) (sum v))) w: v from: t where: (> v 2)}) 'r) -- [64 64]
+
+;; No row kept, or no row at all: the product's identity.
+(at (select {r: (prod (h2 (sum v))) from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (prod (h2 (sum v))) k: 7 from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (prod (h2 (sum v))) m: (max v) from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (prod (h2 (sum v))) w: v from: t where: (> v 9)}) 'r) -- []
+(at (select {r: (prod (h2 (sum v))) from: (take t 0)}) 'r) -- [1]
+(at (select {r: (prod (h2 (sum v))) k: 7 from: (take t 0)}) 'r) -- [1]
+(at (select {r: (prod ((fn [x] (+ x 2)) (sum v))) k: 7 from: (take t 0)}) 'r) -- [1]
+
+;; count reads the same rows.
+(at (select {r: (count (h (sum v))) from: t}) 'r) -- [4]
+(at (select {r: (count (h (sum v))) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (h (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (count (h (sum v))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (count ((fn [x] (+ x 1)) (sum v))) w: v from: t}) 'r) -- [4 4 4 4]
+
+;; A vector the helper makes is as long as it is, as written directly.
+(set hv (fn [x] (+ x [1 2])))
+(try (select {r: (prod (hv (sum v))) k: 7 from: t}) (fn [e] (get e 'code))) -- 'length
+(try (select {r: (prod (+ (sum v) [1 2])) k: 7 from: t}) (fn [e] (get e 'code))) -- 'length
+(set hr (fn [x] (+ x v)))
+(at (select {r: (prod (hr (sum v))) from: t}) 'r) -- [24024]
+(at (select {r: (prod (hr (sum v))) k: 7 from: t}) 'r) -- [24024]
+(at (select {r: (prod (+ (sum v) v)) k: 7 from: t}) 'r) -- [24024]
+
+;; A body that reduces keeps its one value (#3320), and a body that
+;; reduces nothing and reads no argument still stands for each row.
+(set H (fn [] (+ 1 (sum v))))
+(at (select {r: (count (H)) from: t}) 'r) -- [1]
+(at (select {r: (count (H)) k: 7 from: t}) 'r) -- [1]
+(at (select {r: (prod (H)) k: 7 from: t}) 'r) -- [11]
+(set A (fn [x] (+ x (sum v))))
+(at (select {r: (count (A (sum v))) k: 7 from: t}) 'r) -- [1]
+(at (select {r: (prod (A (sum v))) k: 7 from: t}) 'r) -- [20]
+(set K (fn [] 5))
+(at (select {r: (prod (K)) from: t}) 'r) -- [625]
+
+;; A helper left as a call keeps its rule and its effects: one a query.
+(set n 0)
+(set O (fn [x] (set n (+ n 1)) (+ x 1)))
+(at (select {r: (prod (O (sum v))) from: t}) 'r) -- [14641]
+n -- 1
+(at (select {r: (prod (O (sum v))) k: 7 from: t}) 'r) -- [14641]
+n -- 2
+(at (select {r: (prod (O (sum v))) from: t where: (> v 9)}) 'r) -- [1]
+n -- 3
+(at (select {r: (prod (O (sum v))) k: 7 from: (take t 0)}) 'r) -- [1]
+n -- 4
+(at (select {r: (prod (O (sum v))) w: v from: t}) 'r) -- [14641 14641 14641 14641]
+n -- 5
+
+;; Under by: the nested product is still refused.
+(select {r: (prod (h (sum v))) by: g from: t}) !- domain
+(select {r: (prod ((fn [x] (+ x 1)) (sum v))) by: g from: t}) !- domain
+(select {r: (prod (+ (sum v) 1)) by: g from: t}) !- domain
+;; A helper with an effect is refused too. O's leading set reads no
+;; argument, so the select hoists it ahead of planning: n counts that
+;; hoisted effect, once a query as before, not a call of O's body.
+(set n 0)
+(try (select {r: (prod (O (sum v))) by: g from: t}) (fn [e] (get e 'code))) -- 'domain
+n -- 1
+(try (select {r: (prod (O (sum v))) k: 7 by: g from: t}) (fn [e] (get e 'code))) -- 'domain
+n -- 2
+(try (select {r: (count (O (sum v))) by: g from: t}) (fn [e] (get e 'code))) -- 'domain
+n -- 3
+;; An effect that reads the argument is not hoisted, and the helper is
+;; never called: refused with n unchanged.  Keyless, it stays one call a
+;; query with its own values, as before.
+(set n 0)
+(set P (fn [x] (set n (+ n x)) (+ x 1)))
+(try (select {r: (prod (P (sum v))) by: g from: t}) (fn [e] (get e 'code))) -- 'domain
+(try (select {r: (count (P (sum v))) by: g from: t}) (fn [e] (get e 'code))) -- 'domain
+n -- 0
+(at (select {r: (prod (P (sum v))) from: t}) 'r) -- [120]
+n -- 10
+(at (select {r: (prod (P (sum v))) k: 7 from: t}) 'r) -- [11]
+n -- 20
+(at (select {r: (prod (P (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [8]
+n -- 27
+
+;; Only arithmetic spreads: a body of several statements, a let or an if
+;; is not followed, as a direct let or if is not.
+(set hd (fn [x] (+ x 1) (+ x 1)))
+(set hl (fn [x] (let y (+ x 1)) y))
+(set hi (fn [x] (if (> x 5) (+ x 1) 0)))
+(at (select {r: (prod (hd (sum v))) from: t}) 'r) -- [14641]
+(at (select {r: (prod (hd (sum v))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (prod (hl (sum v))) from: t}) 'r) -- [14641]
+(at (select {r: (prod (hl (sum v))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (prod ((fn [x] (let y (+ x 1)) y) (sum v))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (prod (let y (+ (sum v) 1))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (prod (hi (sum v))) from: t}) 'r) -- [14641]
+(at (select {r: (prod (hi (sum v))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (prod (if (> (sum v) 5) (+ (sum v) 1) 0)) k: 7 from: t}) 'r) -- [11]
+;; Arithmetic of several operators, arguments or helpers still spreads.
+(set m2 (fn [x] (* 2 (+ x 1))))
+(set a2 (fn [x y] (+ x y)))
+(set hh (fn [x] (h x)))
+(at (select {r: (prod (m2 (sum v))) k: 7 from: t}) 'r) -- [234256]
+(at (select {r: (prod (a2 (sum v) 1)) k: 7 from: t}) 'r) -- [14641]
+(at (select {r: (prod (hh (sum v))) k: 7 from: t}) 'r) -- [14641]
+
+;; Migration: the former mixed answer is the helper's value, selected
+;; directly beside the literal.
+(value (select {a: (count 7) b: (h (sum v)) from: t})) -- (list [1] [11])
+
+;; Under where: the helper costs what the direct arithmetic does.
+(set pN 100000)
+(set wt (table [c0 c1 c2 c3] (list (til pN) (til pN) (til pN) (til pN))))
+(at (select {r: (count (h (sum c1))) k: 7 from: wt where: (> c0 9)}) 'r) -- [99990]
+(<= (at (.mem.ts (select {r: (count (h (sum c1))) k: 7 from: wt where: (> c0 9)})) 'peak-live-bytes) (at (.mem.ts (select {r: (count (+ (sum c1) 1)) k: 7 from: wt where: (> c0 9)})) 'peak-live-bytes)) -- true
+(< (at (.mem.ts (select {r: (count (h (sum c1))) from: wt where: (> c0 9)})) 'peak-live-bytes) (* 4 (* 8 pN))) -- true
