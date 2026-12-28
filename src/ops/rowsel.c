@@ -289,22 +289,39 @@ void rowsel_builder_init(rowsel_builder_t* b, uint32_t n_segs) {
     b->seg_off[0] = 0;
 }
 
+/* Builder i's segments [*s0, s1) of n, grain_segs a builder or an even split */
+static uint32_t rowsel_builder_span(uint32_t i, uint32_t n, int64_t n_segs,
+                                    uint32_t grain_segs, int64_t* s0) {
+    int64_t s1 = grain_segs ? *s0 + grain_segs : n_segs * (int64_t)(i + 1) / n;
+    if (s1 > n_segs || i + 1 == n) s1 = n_segs;
+    const uint32_t segs = (uint32_t)(s1 - *s0);
+    *s0 = s1;
+    return segs;
+}
+
+/* A builder's flags and offsets in the slab: whole cache lines of its own,
+ * as neighbouring builders are written by different workers at once. */
+static size_t rowsel_builder_lines(uint32_t segs) {
+    return ((((size_t)segs + 3) & ~(size_t)3) + ((size_t)segs + 1) * sizeof(uint32_t) + 63) & ~(size_t)63;
+}
+
 void rowsel_builders_init(rowsel_builder_t* b, uint32_t n, int64_t n_segs,
                           uint32_t grain_segs) {
-    /* seg_flags of all builders, then their seg_off: n_segs + n entries */
-    const size_t fl = ((size_t)n_segs + 7) & ~(size_t)7;
-    uint8_t* slab = (uint8_t*)ray_calloc_raw(fl + ((size_t)n_segs + n) * sizeof(uint32_t));
-    uint8_t*  fp = slab;
-    uint32_t* op = slab ? (uint32_t*)(slab + fl) : NULL;
+    size_t bytes = 64;                       /* room to align the first line */
     int64_t s0 = 0;
+    for (uint32_t i = 0; i < n; i++)
+        bytes += rowsel_builder_lines(rowsel_builder_span(i, n, n_segs, grain_segs, &s0));
+    uint8_t* slab = (uint8_t*)ray_calloc_raw(bytes);
+    uint8_t* p = slab ? (uint8_t*)(((uintptr_t)slab + 63) & ~(uintptr_t)63) : NULL;
+    s0 = 0;
     for (uint32_t i = 0; i < n; i++) {
-        int64_t s1 = grain_segs ? s0 + grain_segs : n_segs * (int64_t)(i + 1) / n;
-        if (s1 > n_segs || i + 1 == n) s1 = n_segs;
-        const uint32_t segs = (uint32_t)(s1 - s0);
-        b[i] = (rowsel_builder_t){ .n_segs = segs, .in_slab = true, .oom = !slab,
-                                   .seg_flags = slab ? fp : NULL, .seg_off = op };
-        if (slab) { fp += segs; op += segs + 1; }
-        s0 = s1;
+        const uint32_t segs = rowsel_builder_span(i, n, n_segs, grain_segs, &s0);
+        b[i] = (rowsel_builder_t){ .n_segs = segs, .in_slab = true, .oom = !slab };
+        if (slab) {
+            b[i].seg_flags = p;
+            b[i].seg_off   = (uint32_t*)(p + (((size_t)segs + 3) & ~(size_t)3));
+            p += rowsel_builder_lines(segs);
+        }
     }
     if (n) b[0].slab = slab;
 }
@@ -484,8 +501,9 @@ static void rowsel_builders_release(rowsel_builder_t* b, uint32_t lo, uint32_t h
     }
 }
 
-/* Indices from which the builders are stitched in parallel. */
-#define ROWSEL_STITCH_PAR_MIN (1 << 18)
+/* Indices from which the builders are stitched in parallel: below them
+ * the copy on the caller costs less than waking the workers. */
+#define ROWSEL_STITCH_PAR_MIN (1 << 22)
 
 ray_t* rowsel_builder_finish(rowsel_builder_t* builders, uint32_t n_workers,
                              int64_t nrows) {
