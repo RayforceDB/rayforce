@@ -38282,6 +38282,15 @@ static bool select_opaque_call(ray_t* e, ray_t* tbl) {
     return !query_expr_effect_free_over(a, tbl);
 }
 
+/* A vector falls through to the builtin. A rejected atom must not:
+ * the direct sum(atom) would silently return it (#3363). */
+static ray_t* select_opaque_sum_reduce(ray_t* x, int64_t nrows) {
+    ray_t* r = select_nested_reduce(OP_SUM, x, nrows);
+    if (!r && x->type < 0)
+        return ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-x->type));
+    return r;
+}
+
 /* Whether a helper body `e` reduces: it calls an aggregate itself, or
  * calls a helper whose body does, however deep (H2=(fn [] (G)), #3320).
  * `budget` bounds the forms read and the bodies entered (a recursive
@@ -38578,7 +38587,8 @@ static bool select_arith_spread(ray_t* e, ray_t* tbl) {
     return r;
 }
 
-static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque);
+static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
+                                  bool opaque_sum);
 
 static ray_t* keyless_avg_first_row_if(ray_graph_t* g, ray_t* prior, const uint32_t* scalars,
                                        ray_t* e, ray_t* tbl, int64_t nrows);
@@ -38666,7 +38676,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
 
         bool opaque = select_opaque_call(val_expr, tbl);
         if (opaque || select_arith_spread(val_expr, tbl)) {
-            agg_value = select_reduce_whole(val_expr, tbl, nrows, 0, opaque);
+            agg_value = select_reduce_whole(val_expr, tbl, nrows, 0, opaque, false);
             if (!agg_value || RAY_IS_ERR(agg_value)) {
                 ray_release(result);
                 return agg_value ? agg_value : ray_error("oom", NULL);
@@ -38939,11 +38949,8 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             agg_value = nrows ? temporal_reduction_f64(src) : ray_typed_null(-RAY_F64);
         /* The computed scalar represents a column. avg(atom) alone would accept any type. */
         else if (computed && uf == ray_avg_fn && src->type < 0) agg_value = agg_input_error(OP_AVG, -src->type);
-        else agg_value = opaque_sum ? select_nested_reduce(OP_SUM, src, nrows)
+        else agg_value = opaque_sum ? select_opaque_sum_reduce(src, nrows)
                   : edge && !column_free ? scalar_edge_skip_nulls(src, uf == ray_last_fn) : NULL;
-        /* An unsupported scalar is not a vector reduction: sum(atom) would silently return it. */
-        if (opaque_sum && !agg_value && src->type < 0)
-            agg_value = ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-src->type));
         if (!agg_value) agg_value = ray_sig_note(ray_fn_name(fn_obj), uf(src));
         ray_release(src);
         if (agg_value && !RAY_IS_ERR(agg_value) && ray_is_lazy(agg_value))
@@ -58263,15 +58270,17 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
         }
     }
     bool opaque = !computed && select_opaque_call(e, tbl);
-    if (!computed && !opaque && !select_opaque_sum(e, tbl) && !select_arith_spread(src, tbl) &&
+    bool opaque_sum = !computed && !opaque && select_opaque_sum(e, tbl);
+    if (!computed && !opaque && !opaque_sum && !select_arith_spread(src, tbl) &&
         (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl))))
         return eval_whole_edge_skip_v(e, tbl, true);
-    return select_reduce_whole(e, tbl, nrows, computed, opaque);
+    return select_reduce_whole(e, tbl, nrows, computed, opaque, opaque_sum);
 }
 
-/* `opaque`: select_opaque_call(e), as the caller classified it before the
- * argument runs. */
-static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque) {
+/* `opaque`: select_opaque_call(e), and `opaque_sum`: select_opaque_sum(e),
+ * as the caller classified them before the argument runs. */
+static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
+                                  bool opaque_sum) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* fn = agg_head_fn(es[0]->i64);
     ray_retain(fn);
@@ -58292,6 +58301,7 @@ static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t 
         uint16_t op = agg_kernel_of_fn(fn);
         r = NULL;
         if (computed) r = dag_type_is_temporal(-x->type) ? temporal_reduction_f64(x) : NULL;
+        else if (opaque_sum) r = select_opaque_sum_reduce(x, nrows);
         else if (row_reduction_spreads(op)) r = select_nested_reduce(op, x, nrows);
         else if (x->type < 0 && x->type != -RAY_STR && agg_type_admitted(op, -x->type)) {
             /* #3340. avg, med, min, max, first and last of one value
@@ -78110,6 +78120,7 @@ typedef struct {
     ray_t* selection;   /* the WHERE selection kept past the graph that owns
                          * it: count(distinct) scatter or fallback first/last */
     group_filter_t filter;
+    emb_query_t exact_query;  /* borrowed by the KNN node until execution finishes */
     ray_t* by_syms;     /* by: rewritten into an owned symbol vector (a by-dict,
                          * a quoted key symbol); by_expr points into it */
     /* The rewritten wrappers of a select by:'s outputs that call around an
@@ -80299,6 +80310,7 @@ static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
         ray_release(own.filter.compact);
     }
     if (own.filter.capture.selection) ray_release(own.filter.capture.selection);
+    if (own.exact_query.d) emb_query_drop(&own.exact_query);
     if (own.selection) ray_release(own.selection);
     if (own.by_syms) ray_release(own.by_syms);
     if (own.deferred) ray_release(own.deferred);
@@ -82419,7 +82431,7 @@ by_dict_done:
      * filter feeds the rerank executor directly.  `take k` becomes the
      * target result count; the rerank executor handles the take internally
      * so the bottom-of-function take block is skipped when nearest is set. */
-    float* nearest_query_owned = NULL;   /* freed after ray_execute below */
+    float* nearest_query_owned = NULL;   /* ANN only, freed after ray_execute below */
     ray_t* nearest_handle_owned = NULL;  /* HNSW handle kept alive for the
                                           * DAG's lifetime; released after
                                           * ray_execute.  Without this, an
@@ -82487,32 +82499,40 @@ by_dict_done:
             scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("length", "nearest: query vector is empty");
         }
 
-        /* Copy query into a fresh float[] that the DAG op borrows; freed
-         * after ray_execute completes. */
-        nearest_query_owned = (float*)ray_calloc_raw((size_t)dim * sizeof(float));
-        if (!nearest_query_owned) {
-            ray_release(qvec);
-            ray_graph_free(g); ray_release(tbl);
-            scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
-        }
-        switch (qvec->type) {
-            case RAY_F32:
-                memcpy(nearest_query_owned, ray_data(qvec), (size_t)dim * sizeof(float));
-                break;
-            case RAY_F64: {
-                double* s = (double*)ray_data(qvec);
-                for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
-                break;
+        /* Prepare both widths once for exact search. The select owns the
+         * backing block on every exit, including errors building the plan. */
+        if (head->i64 == knn_sym_id) {
+            if (!emb_query_init(&own->exact_query, qvec, dim)) {
+                ray_release(qvec);
+                ray_graph_free(g); ray_release(tbl);
+                scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
             }
-            case RAY_I32: {
-                int32_t* s = (int32_t*)ray_data(qvec);
-                for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
-                break;
+        } else if (head->i64 == ann_sym_id) {
+            nearest_query_owned = (float*)ray_calloc_raw((size_t)dim * sizeof(float));
+            if (!nearest_query_owned) {
+                ray_release(qvec);
+                ray_graph_free(g); ray_release(tbl);
+                scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
             }
-            case RAY_I64: {
-                int64_t* s = (int64_t*)ray_data(qvec);
-                for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
-                break;
+            switch (qvec->type) {
+                case RAY_F32:
+                    memcpy(nearest_query_owned, ray_data(qvec), (size_t)dim * sizeof(float));
+                    break;
+                case RAY_F64: {
+                    double* s = (double*)ray_data(qvec);
+                    for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
+                    break;
+                }
+                case RAY_I32: {
+                    int32_t* s = (int32_t*)ray_data(qvec);
+                    for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
+                    break;
+                }
+                case RAY_I64: {
+                    int64_t* s = (int64_t*)ray_data(qvec);
+                    for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
+                    break;
+                }
             }
         }
         ray_release(qvec);
@@ -82573,7 +82593,6 @@ by_dict_done:
         } else if (head->i64 == knn_sym_id) {
             ray_t* col_expr = nlist[1];
             if (col_expr->type != -RAY_SYM) {
-                ray_free_raw(nearest_query_owned);
                 ray_graph_free(g); ray_release(tbl);
                 scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("type",
                     "nearest (.emb.knn): first arg must be an unquoted column name");
@@ -82588,16 +82607,14 @@ by_dict_done:
                     else if (mid == ray_sym_find("ip", 2))     metric = RAY_HNSW_IP;
                     else if (mid == ray_sym_find("cosine", 6)) metric = RAY_HNSW_COSINE;
                     else {
-                        ray_free_raw(nearest_query_owned);
                         ray_graph_free(g); ray_release(tbl);
                         scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("domain",
                             "nearest (.emb.knn): metric must be 'cosine, 'l2, or 'ip");
                     }
                 }
             }
-            root = ray_knn_rerank(g, root, col_sym, nearest_query_owned, dim, k_req, metric);
+            root = ray_knn_rerank_prepared(g, root, col_sym, &own->exact_query, k_req, metric);
         } else {
-            ray_free_raw(nearest_query_owned);
             ray_graph_free(g); ray_release(tbl);
             scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("domain",
                 "nearest: expected `.emb.ann` or `.emb.knn` as the first element");

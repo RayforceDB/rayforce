@@ -2306,9 +2306,9 @@ ray_op_t* ray_ann_rerank(ray_graph_t* g, ray_op_t* src,
     return &g->nodes[ext->base.id];
 }
 
-ray_op_t* ray_knn_rerank(ray_graph_t* g, ray_op_t* src,
-                         int64_t col_sym, const float* query_vec,
-                         int32_t dim, int64_t k, ray_hnsw_metric_t metric) {
+static ray_op_t* knn_rerank(ray_graph_t* g, ray_op_t* src, int64_t col_sym,
+                            const float* query_vec, int32_t dim, int64_t k, ray_hnsw_metric_t metric,
+                            const emb_query_t* prepared) {
     if (!g || !src || !query_vec || dim <= 0 || k <= 0 || col_sym <= 0) return NULL;
 
     uint32_t src_id = src->id;
@@ -2324,6 +2324,7 @@ ray_op_t* ray_knn_rerank(ray_graph_t* g, ray_op_t* src,
     ext->rerank.hnsw_idx  = NULL;
     ext->rerank.col_sym   = col_sym;
     ext->rerank.query_vec = (float*)query_vec;
+    ext->rerank.prepared  = prepared;
     ext->rerank.dim       = dim;
     ext->rerank.metric    = (int32_t)metric;
     ext->rerank.k         = k;
@@ -2331,6 +2332,18 @@ ray_op_t* ray_knn_rerank(ray_graph_t* g, ray_op_t* src,
 
     g->nodes[ext->base.id] = ext->base;
     return &g->nodes[ext->base.id];
+}
+
+ray_op_t* ray_knn_rerank(ray_graph_t* g, ray_op_t* src,
+                         int64_t col_sym, const float* query_vec,
+                         int32_t dim, int64_t k, ray_hnsw_metric_t metric) {
+    return knn_rerank(g, src, col_sym, query_vec, dim, k, metric, NULL);
+}
+
+ray_op_t* ray_knn_rerank_prepared(ray_graph_t* g, ray_op_t* src, int64_t col_sym,
+                                  const emb_query_t* query, int64_t k, ray_hnsw_metric_t metric) {
+    if (!query) return NULL;
+    return knn_rerank(g, src, col_sym, query->f, query->dim, k, metric, query);
 }
 
 /* --------------------------------------------------------------------------
