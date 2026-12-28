@@ -38097,6 +38097,191 @@ static bool select_opaque_sum(ray_t* e, ray_t* tbl) {
            agg_kernel_of_fn(agg_head_fn(es[0]->i64)) == OP_SUM;
 }
 
+/* min, max, avg, med, first and last: the aggregates whose answer for one
+ * value standing for every row is their answer for one cell of it. */
+static bool select_agg_keeps_value(uint16_t op) {
+    return op == OP_MIN || op == OP_MAX || op == OP_AVG || op == OP_MEDIAN ||
+           op == OP_FIRST || op == OP_LAST;
+}
+
+/* What the aggregate `fn` gives of the atom `x` (borrowed) a helper left
+ * as a call gave (select_opaque_call), standing for each of `rows` kept
+ * rows: what it gives of a column of it, and the type error such a column
+ * raises (#3348).  count counts the rows; sum, prod and the deviations
+ * fold them (select_nested_reduce) or refuse the type; min, max, avg, med,
+ * first and last give their answer for one cell of it, even over no rows.
+ * No column of the rows is made. */
+static ray_t* select_opaque_atom(ray_t* fn, ray_t* x, int64_t rows) {
+    uint16_t op = agg_kernel_of_fn(fn);
+    if (op == OP_COUNT) return ray_i64(rows);
+    if (!select_agg_keeps_value(op)) {
+        ray_t* r = select_nested_reduce(op, x, rows);
+        if (r) return r;
+        r = agg_input_error(op, (int8_t)-x->type);
+        return r ? r : ray_error("type", "select: aggregation does not admit input type %s",
+                                 ray_type_name((int8_t)-x->type));
+    }
+    ray_retain(x);
+    ray_t* cell = scalar_atom_rows(x, 1);   /* consumes the retain */
+    if (RAY_IS_ERR(cell)) return cell;
+    ray_t* r = ((ray_unary_fn)(uintptr_t)fn->i64)(cell);
+    ray_release(cell);
+    if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    return r ? r : ray_error("oom", NULL);
+}
+
+static bool select_alias_skip_form(ray_t* head);
+static bool sym_is_row_global(ray_t* e, ray_t* tbl);
+static bool head_reads_rows_elementwise(ray_t* e);
+static bool upd_gv_binder(ray_t* h);
+
+/* The walk of a helper's arguments in the order they run (#3348): does
+ * one run an aggregate (or a first or last edge_skip_walk wrote), and does
+ * one read a row outside every aggregate, as expr_reads_rows_outside_agg
+ * judges it, less the names the arguments assign before they read them.
+ * A name a set assigns where it surely runs (in order, in a do or a call's
+ * arguments) stands for its new value from there on: no row read, not even
+ * of a global as long as the table.  One assigned only where it may not run
+ * (an arm of if, and, or, try, while, or an aggregate's argument) is read as
+ * it is bound when the walk meets it, unless it is bound nowhere: then the
+ * read finds the assignment or fails on its own, never a row.  Quoted data,
+ * a lambda and a let are not run by the arguments and are not entered.  An
+ * aggregate in an arm counts as run.  No depth cutoff: the walk is bounded
+ * by this thread's stack (walk_short), and a query it runs out raises limit
+ * (query_stack_spent); a form the text shares is walked once per state of
+ * the names (form_once). */
+typedef struct { int64_t sym; bool sure; } opaque_name_t;
+typedef struct {
+    ray_t*         tbl;
+    opaque_name_t* names;
+    ray_t*         hdr;
+    int64_t        n, cap;
+    uint64_t       state;    /* the names and how surely each is assigned, hashed */
+    bool           fail;     /* stack or memory ran out: nothing is decided */
+} opaque_walk_t;
+#define OPAQUE_READS   1
+#define OPAQUE_REDUCES 2
+#define OPAQUE_BINDS   4     /* the walk assigned a name or made one sure */
+#define OPAQUE_EW      1     /* at: read elementwise */
+#define OPAQUE_MAYBE   2     /* at: may not run */
+#define OPAQUE_IN_AGG  4     /* at: an aggregate's argument, reads not judged */
+
+static uint64_t opaque_name_hash(int64_t sym, bool sure) {
+    return ray_hash_i64(sym * 2 + (sure ? 1 : 0));
+}
+static opaque_name_t* opaque_name_find(opaque_walk_t* w, int64_t sym) {
+    for (int64_t i = 0; i < w->n; i++) if (w->names[i].sym == sym) return &w->names[i];
+    return NULL;
+}
+/* `sym` assigned, surely or not; OPAQUE_BINDS when that is news. */
+static int64_t opaque_name_bind(opaque_walk_t* w, int64_t sym, bool sure) {
+    opaque_name_t* t = opaque_name_find(w, sym);
+    if (t) {
+        if (t->sure || !sure) return 0;
+        w->state ^= opaque_name_hash(sym, false) ^ opaque_name_hash(sym, true);
+        t->sure = true;
+        return OPAQUE_BINDS;
+    }
+    if (w->n == w->cap) {
+        int64_t cap = w->cap ? w->cap * 2 : 8;
+        ray_t* hdr = NULL;
+        opaque_name_t* nn = (opaque_name_t*)scratch_alloc(&hdr, (size_t)cap * sizeof(opaque_name_t));
+        if (!nn) { w->fail = true; return 0; }
+        if (w->n) memcpy(nn, w->names, (size_t)w->n * sizeof(opaque_name_t));
+        if (w->hdr) scratch_free(w->hdr);
+        w->names = nn; w->hdr = hdr; w->cap = cap;
+    }
+    w->names[w->n++] = (opaque_name_t){ sym, sure };
+    w->state ^= opaque_name_hash(sym, sure);
+    return OPAQUE_BINDS;
+}
+/* Does the name `e` read a row? */
+static bool opaque_sym_reads(opaque_walk_t* w, ray_t* e, bool elementwise) {
+    if (e->attrs & ATTR_QUOTED) return false;
+    int64_t s = e->i64;
+    if ((ray_sym_is_dotted(s) && qt_dotted_reads_row(s, w->tbl)) || tbl_has_col(w->tbl, s)) return true;
+    opaque_name_t* t = opaque_name_find(w, s);
+    if (t && t->sure) return false;
+    if (elementwise && sym_is_row_global(e, w->tbl)) return true;
+    if (ray_env_get_lexical_local(s) || ray_env_get(s)) return false;
+    return !t;
+}
+/* Does the head `h` run each of its arguments, in order? */
+static bool opaque_head_runs_all(ray_t* h) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return true;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->attrs & RAY_FN_SPECIAL_FORM)) return true;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    return f == (const void*)ray_do_fn || f == (const void*)ray_set_fn;
+}
+static int64_t opaque_walk_form(ray_t* e, int64_t at, void* arg);
+static int64_t opaque_walk(opaque_walk_t* w, ray_t* e, int64_t at) {
+    if (w->fail || !e) return 0;
+    if (e->type == -RAY_SYM)
+        return !(at & OPAQUE_IN_AGG) && opaque_sym_reads(w, e, at & OPAQUE_EW) ? OPAQUE_READS : 0;
+    /* a vector as long as the table, (quote vec) too, read elementwise */
+    if ((at & (OPAQUE_EW | OPAQUE_IN_AGG)) == OPAQUE_EW && sym_is_row_global(e, w->tbl)) return OPAQUE_READS;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return 0;
+    if (walk_short()) { w->fail = true; return 0; }
+    if (!form_shared(e)) return opaque_walk_form(e, at, w);
+    /* A note is found by the state of the names too; one whose walk
+     * assigned a name is walked again, so the names are assigned anew. */
+    int64_t v = form_once(e, (const void*)(uintptr_t)w->state, at, opaque_walk_form, w);
+    return (v & OPAQUE_BINDS) ? opaque_walk_form(e, at, w) : v;
+}
+static int64_t opaque_walk_form(ray_t* e, int64_t at, void* arg) {
+    opaque_walk_t* w = (opaque_walk_t*)arg;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (select_alias_skip_form(el[0])) return 0;
+    int64_t r = 0;
+    if (is_agg_expr(e) || edge_skip_call(e)) {
+        r = OPAQUE_REDUCES;
+        at |= OPAQUE_IN_AGG | OPAQUE_MAYBE;
+    }
+    if (el[0] && el[0]->type == RAY_LIST) r |= opaque_walk(w, el[0], at);
+    int64_t sub = (at & ~(int64_t)OPAQUE_EW) | (head_reads_rows_elementwise(e) ? OPAQUE_EW : 0);
+    if (!opaque_head_runs_all(el[0])) sub |= OPAQUE_MAYBE;
+    if (e->len == 3 && el[1] && el[1]->type == -RAY_SYM && !(el[1]->attrs & ATTR_QUOTED) && upd_gv_binder(el[0])) {
+        r |= opaque_walk(w, el[2], sub);
+        return r | opaque_name_bind(w, el[1]->i64, !(at & OPAQUE_MAYBE));
+    }
+    for (int64_t i = 1; i < e->len && !w->fail; i++) r |= opaque_walk(w, el[i], sub);
+    return r;
+}
+
+/* Keyless (agg (E (sum v))): a helper left as a call, given an argument
+ * that reduces the kept rows and reads none outside an aggregate (#3348).
+ * Like (sum (E)), E runs once, even over no row, on the inner values over
+ * the kept rows, as alone, beside another output and under arithmetic. An
+ * atom it gives stands for every kept row of a spreading aggregate
+ * (update_spread_kind); min, max, avg, med, first and last give their
+ * answer for one cell of it, admitted as a column of it is
+ * (select_opaque_atom). */
+static bool select_opaque_call(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* a = es[1];
+    if (!a || a->type != RAY_LIST || a->len < 2 || (a->attrs & ATTR_QUOTED)) return false;
+    ray_t** as = (ray_t**)ray_data(a);
+    ray_t* h = as[0];
+    if (!head_calls_user_fn(h) || (h->type == RAY_LIST && !key_literal_is_fn(h)) ||
+        (h->type == -RAY_SYM && (query_head_bound(h->i64) || query_head_col_hides(tbl, h->i64))))
+        return false;
+    if (es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || query_head_bound(es[0]->i64) ||
+        query_head_col_hides(tbl, es[0]->i64) ||
+        (update_spread_kind(e, NULL) != 1 && !select_agg_keeps_value(resolve_agg_opcode(es[0]->i64))))
+        return false;
+    opaque_walk_t w = { .tbl = tbl };
+    int64_t r = 0;
+    for (int64_t i = 1; i < a->len && !w.fail; i++) r |= opaque_walk(&w, as[i], OPAQUE_EW);
+    if (w.hdr) scratch_free(w.hdr);
+    /* Out of stack the query raises limit (query_stack_spent); out of
+     * memory it is not decided here either. */
+    if (w.fail || (r & OPAQUE_READS) || !(r & OPAQUE_REDUCES)) return false;
+    /* A pure helper is written in place (#3341 keeps that route). */
+    return !query_expr_effect_free_over(a, tbl);
+}
+
 /* A vector falls through to the builtin. A rejected atom must not:
  * the direct sum(atom) would silently return it (#3363). */
 static ray_t* select_opaque_sum_reduce(ray_t* x, int64_t nrows) {
@@ -38402,7 +38587,8 @@ static bool select_arith_spread(ray_t* e, ray_t* tbl) {
     return r;
 }
 
-static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque_sum);
+static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
+                                  bool opaque_sum);
 
 /* #3365. Keyless (agg (h a ...)) whose helper h the planner leaves as a
  * call and whose arguments only read the rows: no aggregate, no helper, no
@@ -38616,8 +38802,9 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             goto emit;
         }
 
-        if (select_arith_spread(val_expr, tbl)) {
-            agg_value = select_reduce_whole(val_expr, tbl, nrows, 0, false);
+        bool opaque = select_opaque_call(val_expr, tbl);
+        if (opaque || select_arith_spread(val_expr, tbl)) {
+            agg_value = select_reduce_whole(val_expr, tbl, nrows, 0, opaque, false);
             if (!agg_value || RAY_IS_ERR(agg_value)) {
                 ray_release(result);
                 return agg_value ? agg_value : ray_error("oom", NULL);
@@ -43197,7 +43384,7 @@ static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
     ray_t* expanded = query_inline_helpers(expr, c->tbl);
     /* In (+ v (sum (E))) the sum reaches us alone, before the scatter. */
     ray_t* v = !expanded || RAY_IS_ERR(expanded) ? expanded
-             : c->output == SUM_OPERAND && select_opaque_sum(expanded, c->tbl)
+             : c->output == SUM_OPERAND && (select_opaque_sum(expanded, c->tbl) || select_opaque_call(expanded, c->tbl))
              ? eval_agg_whole_column(expanded, c->tbl, SUM_OPERAND)
              : eval_whole_edge_skip(expanded, c->tbl);
     if (expanded && !RAY_IS_ERR(expanded)) ray_release(expanded);
@@ -48120,7 +48307,8 @@ static int64_t eval_agg_scan_form(ray_t* e, ray_t* tbl, sum_scope_t output) {
     } else if (fp == (const void*)ray_count_fn && e->len == 2 && eval_agg_quoted_sym(es[1], tbl) &&
                eval_agg_kind(e, tbl) == 3) {
         return EVAL_AGG_QUOTED;
-    } else if (output == SUM_OPERAND && fp == (const void*)ray_sum_fn && select_opaque_sum(e, tbl)) {
+    } else if (output == SUM_OPERAND && ((fp == (const void*)ray_sum_fn && select_opaque_sum(e, tbl)) ||
+                                         select_opaque_call(e, tbl))) {
         /* (sum (E)) has no other calls to scan. Never enter E's body. */
         return EVAL_AGG_OPAQUE_SUM;
     }
@@ -48234,7 +48422,10 @@ static ray_t* eval_agg_repeat(const void* fp, ray_t* x, int64_t n) {
  * the `eval` gives without reading a row is read by the group's rows, as
  * the bare (count (eval V)) reads it: its count is the group's row count,
  * rows past its end read as null (#3220). */
-enum { EVAL_AGG_BY = 1, EVAL_AGG_KEEP_NULL = 2, EVAL_AGG_ALWAYS = 4, EVAL_AGG_ROWS = 8, EVAL_AGG_OPAQUE = 16 };
+/* EVAL_AGG_OPAQUE: bare (sum (E)) (select_opaque_sum); EVAL_AGG_OPAQUE_CALL
+ * with it: a helper given an aggregate (select_opaque_call) */
+enum { EVAL_AGG_BY = 1, EVAL_AGG_KEEP_NULL = 2, EVAL_AGG_ALWAYS = 4, EVAL_AGG_ROWS = 8, EVAL_AGG_OPAQUE = 16,
+       EVAL_AGG_OPAQUE_CALL = 32 };
 /* `r`, an error noted with the call shape of the builtin `fn`, as the
  * evaluator notes one a builtin it calls raises. */
 static ray_t* eval_agg_noted(ray_t* fn, ray_t* r) {
@@ -48243,6 +48434,13 @@ static ray_t* eval_agg_noted(ray_t* fn, ray_t* r) {
     char nm[16];
     memcpy(nm, ray_fn_name(fn), 14); nm[14] = '\0';   /* inline name: 13 characters and a NUL */
     return ray_sig_note_err(nm, r);
+}
+/* The evaluator's refusal of the generic null as the argument of the
+ * builtin aggregate `fn`, noted as eval_agg_noted notes it. */
+static ray_t* eval_agg_null_arg(ray_t* fn) {
+    char nm[16];
+    memcpy(nm, ray_fn_name(fn), 14); nm[14] = '\0';
+    return eval_agg_noted(fn, ray_error("type", "%s: the generic null is not an argument; only nil?, type and ser take it", nm));
 }
 /* The name a head of a call the rewrite wrote stands for: the name itself,
  * or the builtin's own name of a head edge_skip_walk swapped in; -1. */
@@ -48291,19 +48489,24 @@ static ray_t* eval_agg_form_fn(ray_t** args, int64_t n) {
     if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
     /* the evaluator's refusal of the generic null as an argument */
     if (RAY_IS_NULL(x)) {
-        char nm[16];
-        memcpy(nm, ray_fn_name(args[1]), 14); nm[14] = '\0';
         ray_release(x);
-        return eval_agg_noted(args[1], ray_error("type", "%s: the generic null is not an argument; only nil?, type and ser take it", nm));
+        return eval_agg_null_arg(args[1]);
     }
     ray_t* r = NULL;
     bool count = f == ray_count_fn;
     /* a written atom in sum, prod or a deviation already stands for every
      * row; only count counts one an arm gave that ran none of them as 1 */
-    if (ran || !count || (mode & EVAL_AGG_ALWAYS)) {
+    if (ran || !count || (mode & (EVAL_AGG_ALWAYS | EVAL_AGG_OPAQUE))) {
         if (ray_is_lazy(x)) {
             x = ray_lazy_materialize(x);
             if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+        }
+        /* an atom of a helper given an aggregate, as alone (#3348) */
+        if ((mode & EVAL_AGG_OPAQUE_CALL) && x->type < 0) {
+            r = select_opaque_atom(args[1], x, eval_agg_rows(mode & EVAL_AGG_BY));
+            ray_release(x);
+            ray_eval_set_rows(0);
+            return eval_agg_noted(args[1], r);
         }
         /* a collection the `eval` gave whole: the group's rows (#3220) */
         bool sliced = count && ran && !read_rows && (mode & EVAL_AGG_ROWS) &&
@@ -48614,6 +48817,30 @@ static ray_t* eval_agg_form(ray_t* e, int kind, ray_t* x, eval_agg_ctx_t* c, int
  * with `once` (under by:) each one that reads no row run once
  * (eval_once_fn).  `e` itself when nothing is written. */
 static ray_t* eval_agg_text_at(ray_t* e, eval_agg_ctx_t* c, bool count_rows, sum_scope_t scope);
+/* The helper call (E x...) of an opaque aggregate, owned: each argument
+ * written as an aggregate's argument is, (count 'ab) and (sum (eval 1))
+ * the rows' as alone, E itself left as written, its body not entered
+ * (#3348).  `a` itself when nothing is written. */
+static ray_t* eval_agg_opaque_args(ray_t* a, eval_agg_ctx_t* c) {
+    if (!a || a->type != RAY_LIST || a->len < 2) { if (a) ray_retain(a); return a; }
+    ray_t** as = (ray_t**)ray_data(a);
+    ray_t* out = NULL;
+    for (int64_t i = 1; i < a->len; i++) {
+        ray_t* x = eval_agg_text_at(as[i], c, false, SUM_BLOCKED);
+        if (!x || RAY_IS_ERR(x)) { if (out) ray_release(out); return x ? x : ray_error("oom", NULL); }
+        if (!out && x != as[i]) {
+            out = ray_list_new((int32_t)a->len);
+            if (!out) out = ray_error("oom", NULL);
+            for (int64_t j = 0; j < i && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, as[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append_take(out, x);
+        ray_release(x);
+        if (out && RAY_IS_ERR(out)) return out;
+    }
+    if (!out) { ray_retain(a); return a; }
+    out->attrs = a->attrs;
+    return out;
+}
 static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c, bool count_rows, sum_scope_t scope) {
     ray_t** es = (ray_t**)ray_data(e);
     if (group_value_keeps(es[0]) || walk_short()) { ray_retain(e); return e; }
@@ -48632,8 +48859,15 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c, bool count_rows, s
         const void* f = fn && (fn->type == RAY_UNARY || fn->type == RAY_BINARY) ? (const void*)(uintptr_t)fn->i64 : NULL;
         c->in_take = f && (f == (const void*)ray_take_fn || f == (const void*)ray_til_fn);
     }
-    if (kind && scope == SUM_OPERAND && select_opaque_sum(e, c->tbl))
-        return eval_agg_form(e, kind, es[1], c, EVAL_AGG_OPAQUE);
+    bool opaque_call = false;
+    if (kind && scope == SUM_OPERAND &&
+        (select_opaque_sum(e, c->tbl) || (opaque_call = select_opaque_call(e, c->tbl)))) {
+        ray_t* x = eval_agg_opaque_args(es[1], c);
+        if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+        ray_t* out = eval_agg_form(e, kind, x, c, EVAL_AGG_OPAQUE | (opaque_call ? EVAL_AGG_OPAQUE_CALL : 0));
+        ray_release(x);
+        return out;
+    }
     if (kind && !(eval_agg_scan_at(es[1], c->tbl) & (EVAL_AGG_EVAL | EVAL_AGG_RANDOM | EVAL_AGG_RANDOM_CALL)) &&
         !(kind == 3 && eval_agg_quoted_sym(es[1], c->tbl))) kind = 0;
     if (kind) {
@@ -58165,8 +58399,9 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
     }
     /* #3365: one call of a row-only helper, as when alone */
     if (!computed && select_row_helper_agg(e, tbl)) return select_row_helper_reduce(e, tbl, nrows);
-    bool opaque_sum = !computed && select_opaque_sum(e, tbl);
-    if (!computed && !opaque_sum && !select_arith_spread(src, tbl) &&
+    bool opaque = !computed && select_opaque_call(e, tbl);
+    bool opaque_sum = !computed && !opaque && select_opaque_sum(e, tbl);
+    if (!computed && !opaque && !opaque_sum && !select_arith_spread(src, tbl) &&
         (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl)))) {
         /* and under arithmetic: (+ 0 (sum (F v))) */
         ray_t* w = select_row_helper_operands(e, tbl, nrows, false, 0);
@@ -58175,16 +58410,28 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
         ray_release(w);
         return r;
     }
-    return select_reduce_whole(e, tbl, nrows, computed, opaque_sum);
+    return select_reduce_whole(e, tbl, nrows, computed, opaque, opaque_sum);
 }
 
-static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque_sum) {
+/* `opaque`: select_opaque_call(e), and `opaque_sum`: select_opaque_sum(e),
+ * as the caller classified them before the argument runs. */
+static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
+                                  bool opaque_sum) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* fn = agg_head_fn(es[0]->i64);
     ray_retain(fn);
+    /* (min (E (sum v))) gives its answer for one cell of E's value, even
+     * over no rows (#3348), not #3340's empty answer. */
     ray_t* x = eval_whole_edge_skip(es[1], tbl);
     ray_t* r = x;
-    if (x && !RAY_IS_ERR(x)) {
+    if (opaque && x && !RAY_IS_ERR(x) && RAY_IS_NULL(x)) {
+        /* E gave the generic null: refused as the evaluator refuses it */
+        ray_release(x);
+        r = eval_agg_null_arg(fn);
+    } else if (opaque && x && !RAY_IS_ERR(x) && x->type < 0) {
+        r = ray_sig_note(ray_fn_name(fn), select_opaque_atom(fn, x, nrows));
+        ray_release(x);
+    } else if (x && !RAY_IS_ERR(x)) {
         /* Inspect the computed inner value before med can reject a temporal
          * atom or avg can pass it through. Other types keep the direct call. */
         uint16_t op = agg_kernel_of_fn(fn);
