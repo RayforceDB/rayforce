@@ -247,3 +247,31 @@
 (count (select {from: TEmpty where: (ilike s "*abc")}))   -- 0
 (count (select {from: TEmpty where: (ilike s "*abc*")}))  -- 0
 (count (select {from: TEmpty where: (ilike s "*")}))      -- 1   ;; SHAPE_ANY ci
+
+;; *lit* tests its candidate starts a vector at a time (first and last byte,
+;; then the bytes between) and the starts past the last whole vector one by
+;; one: every answer is str-find's (memmem), over strings of 0 to 99 bytes
+;; (NUL bytes included), literals that start, end or straddle a vector, and
+;; strings that end where a vector does.
+(set LA (list "a" "b" "\000" "c"))
+(set LR (map (fn [k] (raze (concat (list "") (map (fn [j] (at LA (% (* (* (+ k 7) (+ j 3)) 2654435761) (if (== 0 (% k 5)) 2 4)))) (til (% k 100)))))) (til 3000)))
+(set LRS (as 'STR LR))
+(set LCHK (fn [lit] (identical (like LRS (format "*%*" lit)) (map (fn [x] (not (nil? (str-find x lit)))) LR))))
+(LCHK "ab") -- true
+(LCHK "ba") -- true
+(LCHK "aab") -- true
+(LCHK "ba\000") -- true
+(LCHK "\000\000") -- true
+(LCHK "\000a\000") -- true
+(LCHK "abcab") -- true
+(LCHK "aaaaaaaa") -- true
+(LCHK "abababababababab") -- true
+(LCHK "ababababababababa") -- true
+(LCHK "abababababababababababababababab") -- true
+(LCHK "abababababababababababababababa\000b") -- true
+(sum (as 'I64 (like LRS "*ab*"))) -- (sum (as 'I64 (map (fn [x] (not (nil? (str-find x "ab")))) LR)))
+;; a literal at the very start and the very end of strings of 15, 16, 17,
+;; 31, 32 and 33 bytes
+(set LE (list "googlexxxxxxxxx" "xxxxxxxxxxgoogle" "xxxxxxxxxxxgoogle" "googlexxxxxxxxxxxxxxxxxxxxxxxxx" "xxxxxxxxxxxxxxxxxxxxxxxxxxgoogle" "xxxxxxxxxxxxxxxxxxxxxxxxxxxgoogle" "xxxxxxxxxxxxxxxxxxxxxxxxxxxgoogl" "oogle" ""))
+(like (as 'STR LE) "*google*") -- [true true true true true true false false false]
+(like (as 'SYMBOL LE) "*google*") -- [true true true true true true false false false]
