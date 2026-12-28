@@ -1,6 +1,6 @@
 ;; lag and lead called with a row count: (lag x n) and (lead x n) move x by n
-;; rows, n a positive integer, as they do in a window's funcs:.  One argument
-;; moves by one row, as before.
+;; rows, n a non-negative integer (0 returns x unchanged), as they do in a
+;; window's funcs:.  One argument moves by one row, as before.
 (lag [10 20 30 40]) -- [0Nl 10 20 30]
 (lead [10 20 30 40]) -- [20 30 40 0Nl]
 (lag [10 20 30 40] 1) -- [0Nl 10 20 30]
@@ -54,6 +54,12 @@
 (lag [1 2 3] 0) -- [1 2 3]
 (lead [1 2 3] 0) -- [1 2 3]
 (lag 5 0) !- type
+(lag (sum (til 65535)) 0) !- type
+(lag (sum (til 65536)) 0) !- type
+(lead (sum (til 65536)) 0) !- type
+(lag (sum (lag [1 2 3])) 0) !- type
+(count (lag (sums (til 100000)) 0)) -- 100000
+(first (lead (reverse (til 100000)) 0)) -- 99999
 (lag ["a" "b"] 0) -- ["a" "b"]
 (lag (list 1 "a") 0) -- (list 1 "a")
 (at (select {from: T x: (lag v 0)}) 'x) -- [1 2 3 4 5]

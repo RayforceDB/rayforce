@@ -88,8 +88,9 @@
 (map nil? (at Y 'p2)) -- (list true true true true [false])
 ;; the window form's row count is evaluated once, as the direct call's
 ;; argument is: a global, a call, a cast, a helper and a lambda's
-;; parameter, each beside the direct call over the column; the same errors
-;; at 0, -1 and a null count, and three arguments are an arity error.  A
+;; parameter, each beside the direct call over the column; the same identity
+;; at 0, the same errors at -1 and a null count, and three arguments are an
+;; arity error.  A
 ;; count that reads a column of the table, by its name or in a helper, is
 ;; refused; a name the helper or a do binds itself is no column.
 (set V (table [k i] (list ['a 'a 'a 'b 'b] [5 0Nl 7 8 9])))
