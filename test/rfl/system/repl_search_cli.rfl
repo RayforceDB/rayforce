@@ -13,7 +13,7 @@
 ;; The pipe accepts quoted and unquoted phrases and prints ranked summaries.
 (write "/tmp/rftest_repl_search.rfl" ":search \"Correlation\"\n:search mean\n:search shift\n:search moving average\n:search \"sample covariance\"\n(.repl.search \"shift\")\n")
 (.sys.exec file_stdin) -- 0
-(read "/tmp/rftest_repl_search.out") -- "pearson_corr — Pearson correlation over paired non-null numeric inputs\navg — Arithmetic mean\nlag — Shift values one row back, or `n` rows; the first rows are null/sentinel\nlead — Shift values one row forward, or `n` rows; the last rows are null/sentinel\nmavg — Moving average over trailing N rows and non-null values\nscov — Sample covariance over paired non-null numeric inputs\n[lag lead]\n"
+(read "/tmp/rftest_repl_search.out") -- "pearson_corr — Pearson correlation over paired non-null numeric inputs\navg — Arithmetic mean\nlag — Shift values one row back, or `n` rows (0 returns the input unchanged); the first rows are null/sentinel\nlead — Shift values one row forward, or `n` rows (0 returns the input unchanged); the last rows are null/sentinel\nmavg — Moving average over trailing N rows and non-null values\nscov — Sample covariance over paired non-null numeric inputs\n[lag lead]\n"
 
 (write "/tmp/rftest_repl_search.rfl" ":search\n:search \"\"\n:search \"broken\n:search xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n:search zzz_missing\n")
 (.sys.exec file_stdin) -- 0
