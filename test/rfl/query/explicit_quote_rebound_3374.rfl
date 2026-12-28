@@ -1,0 +1,142 @@
+;; #3374: inside a select, an explicit (quote X) is a call of what the name
+;; quote holds now, as the direct call is: after (set quote neg),
+;; (quote abc) is (neg abc), in a helper the select inlines and written
+;; inline, under first / min and the other aggregates, beside k: 7 and
+;; under by:.  Restored to the builtin it is the symbol again.  The
+;; (quote v) the planner writes itself is untouched (#2617).
+(set t (table [v k] (list [1 2 3 4] ['a 'b 'a 'b])))
+(set abc 4)
+(set Q (fn [] (quote abc)))
+(set oq quote)
+
+;; Q0 is first called with quote rebound. Check that the query also
+;; sees the restored builtin. Use Q below for the full three-stage cycle.
+(set Q0 (fn [] (quote abc)))
+(set quote neg)
+(Q0) -- -4
+(at (select {r: (first (Q0)) from: t}) 'r) -- [-4]
+(at (select {r: (min (Q0)) from: t}) 'r) -- [-4]
+(at (select {r: (Q0) from: t}) 'r) -- [-4 -4 -4 -4]
+(at (select {r: (first (quote abc)) from: t}) 'r) -- [-4]
+;; Check the value and the whole result against neg without fixing the
+;; height of a helper reduction beside a literal.
+(set N (fn [] (neg abc)))
+(set fq (select {r: (first (Q0)) k: 7 from: t}))
+(set mq (select {r: (min (Q0)) k: 7 from: t}))
+(distinct (at fq 'r)) -- [-4]
+(distinct (at mq 'r)) -- [-4]
+(identical fq (select {r: (first (N)) k: 7 from: t})) -- true
+(identical mq (select {r: (min (N)) k: 7 from: t})) -- true
+(at (select {r: (first (quote abc)) k: 7 from: t}) 'r) -- [-4]
+(at (select {r: (first (Q0)) from: t by: k}) 'r) -- [-4 -4]
+(at (select {r: (min (Q0)) from: t by: k}) 'r) -- [-4 -4]
+(at (select {r: (first (quote abc)) from: t by: k}) 'r) -- [-4 -4]
+(set quote oq)
+(at (select {r: (first (Q0)) from: t}) 'r) -- ['abc]
+
+;; before, rebound and restored in one process, through helpers the
+;; select's plan is cached for: each time the answer of the direct call
+(set F (fn [] (at (select {r: (first (Q)) from: t}) 'r)))
+(set M (fn [] (at (select {r: (min (Q)) from: t}) 'r)))
+(set R (fn [] (at (select {r: (Q) from: t}) 'r)))
+(set I (fn [] (at (select {r: (first (quote abc)) from: t}) 'r)))
+(set B (fn [] (at (select {r: (min (Q)) from: t by: k}) 'r)))
+(set K (fn [] (at (select {r: (min (quote abc)) k: 7 from: t}) 'r)))
+(Q) -- 'abc
+(F) -- ['abc]
+(M) -- ['abc]
+(R) -- ['abc 'abc 'abc 'abc]
+(I) -- ['abc]
+(B) -- ['abc 'abc]
+(K) -- ['abc]
+(set quote neg)
+(Q) -- -4
+(F) -- [-4]
+(M) -- [-4]
+(R) -- [-4 -4 -4 -4]
+(I) -- [-4]
+(B) -- [-4 -4]
+(K) -- [-4]
+(set quote oq)
+(Q) -- 'abc
+(F) -- ['abc]
+(M) -- ['abc]
+(R) -- ['abc 'abc 'abc 'abc]
+(I) -- ['abc]
+(B) -- ['abc 'abc]
+(K) -- ['abc]
+
+;; Keep the symbol with 'abc, or use a variable if abc names a column.
+(set quote neg)
+(at (select {r: (first 'abc) from: t}) 'r) -- ['abc]
+(at (select {r: (min 'abc) k: 7 from: t}) 'r) -- ['abc]
+(set s 'abc)
+(set c (table [abc] (list [1 2 3 4])))
+(at (select {r: (first s) from: c}) 'r) -- ['abc]
+(set quote oq)
+
+;; the other aggregates, arithmetic, update and where: as the direct call
+(set quote neg)
+(at (select {r: (last (Q)) from: t}) 'r) -- [-4]
+(at (select {r: (max (Q)) from: t}) 'r) -- [-4]
+(at (select {r: (sum (Q)) from: t}) 'r) -- [-16]
+(identical (select {r: (+ 0 (first (Q))) from: t}) (select {r: (+ 0 (first (N))) from: t})) -- true
+(at (select {r: (quote abc) from: t}) 'r) -- [-4 -4 -4 -4]
+(at (update {r: (Q) from: t}) 'r) -- [-4 -4 -4 -4]
+(at (update {r: (first (quote abc)) from: t}) 'r) -- [-4 -4 -4 -4]
+(at (select {from: t where: (== v (neg (quote abc)))}) 'v) -- [4]
+(at (select {r: (+ v (quote 10)) from: t}) 'r) -- [-9 -8 -7 -6]
+(select {from: t where: (== k (Q))}) !- type
+(set quote oq)
+(at (select {from: t where: (== k (quote a))}) 'v) -- [1 3]
+(at (select {r: (+ v (quote 10)) from: t}) 'r) -- [11 12 13 14]
+
+;; a lambda in quote's place: the unit trunc is given is what it returns
+(set month 0)
+(set d (table [d] (list [2024.05.17 2023.11.02])))
+(set quote (fn [x] 'year))
+(trunc (quote month) 2024.05.17) -- 2024.01.01
+(at (select {r: (trunc (quote month) d) from: d}) 'r) -- (trunc (quote month) [2024.05.17 2023.11.02])
+(at (select {r: (trunc (quote month) d) from: d}) 'r) -- [2024.01.01 2023.01.01]
+(set quote oq)
+(at (select {r: (trunc (quote month) d) from: d}) 'r) -- [2024.05.01 2023.11.01]
+
+;; the planner's own quoting: a helper's global symbol stays that symbol
+(set g 'abc)
+(set G (fn [] g))
+(set quote neg)
+(at (select {r: (first (G)) from: t}) 'r) -- ['abc]
+(at (select {r: (G) from: t}) 'r) -- ['abc 'abc 'abc 'abc]
+(set quote oq)
+(at (select {r: (first (G)) from: t}) 'r) -- ['abc]
+
+;; a local or a parameter named quote is the binding it holds, with quote
+;; global the builtin or rebound alike
+(set H (fn [quote] (quote abc)))
+(do (let quote neg) (at (select {r: (first (quote abc)) from: t}) 'r)) -- [-4]
+((fn [quote] (at (select {r: (first (quote abc)) from: t}) 'r)) neg) -- [-4]
+((fn [quote] (at (select {r: (first (quote abc)) from: t}) 'r)) oq) -- ['abc]
+(at (select {r: (first (H neg)) from: t}) 'r) -- [-4]
+(set quote neg)
+(do (let quote oq) (at (select {r: (first (quote abc)) from: t}) 'r)) -- ['abc]
+((fn [quote] (at (select {r: (first (quote abc)) from: t}) 'r)) oq) -- ['abc]
+(at (select {r: (first (H neg)) from: t}) 'r) -- [-4]
+(set quote oq)
+
+;; A rebound call reads a table-length vector as rows, even in a helper.
+;; Keep the call around a literal vector too, so neg runs before first.
+(set A [10 20 30 40])
+(set QA (fn [] (quote A)))
+(set FA (fn [] (at (select {from: t r: (first (QA)) where: (> v 1)}) 'r)))
+(FA) -- ['A]
+(at (select {from: t r: (first (quote [10 20 30 40]))}) 'r) -- [10]
+(set quote neg)
+(FA) -- [-20]
+(identical (select {from: t r: (count (quote A)) where: (> v 1)}) (select {from: t r: (count (neg A)) where: (> v 1)})) -- true
+(identical (select {from: t r: (count (QA)) where: (> v 1)}) (select {from: t r: (count (neg A)) where: (> v 1)})) -- true
+(identical (select {from: t r: (count (quote A)) where: (> v 4)}) (select {from: t r: (count (neg A)) where: (> v 4)})) -- true
+(identical (select {from: t r: (count (quote A)) by: k}) (select {from: t r: (count (neg A)) by: k})) -- true
+(identical (select {from: t r: (first (quote A)) by: {a: (% v 2)} where: (> v 1)}) (select {from: t r: (first (neg A)) by: {a: (% v 2)} where: (> v 1)})) -- true
+(at (select {from: t r: (first (quote [10 20 30 40]))}) 'r) -- [-10]
+(set quote oq)
+(FA) -- ['A]

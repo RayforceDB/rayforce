@@ -4184,14 +4184,23 @@ static bool dag_lit_local_builtin(ray_t* lv, int64_t id) {
     return !key_impure_builtin(lv, id) && !key_hof_builtin(lv);
 }
 
-/* The symbol X of a call (quote X), as written or as the query
- * writes a value (query_value_fn), or -1 for anything else. */
+/* Does the name `quote`, whose id is `id`, hold the builtin now?  Rebound,
+ * (quote X) is a call of what the name holds (#3374). */
+static bool quote_name_builtin(int64_t id) {
+    ray_t* fn = dag_head_fn(id);
+    return fn && fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_quote_fn;
+}
+
+/* The symbol X of a call (quote X), as written while `quote` holds the
+ * builtin or as the query writes a value (query_value_fn), or -1 for
+ * anything else. */
 static int64_t quote_call_sym(ray_t* e) {
     if (!e || e->type != RAY_LIST || ray_len(e) != 2 || (e->attrs & ATTR_QUOTED)) return -1;
     ray_t** q = (ray_t**)ray_data(e);   /* not-a-table */
     if (value_fn_head(q[0])) return q[1] && q[1]->type == -RAY_SYM ? q[1]->i64 : -1;
     if (!q[0] || q[0]->type != -RAY_SYM || (q[0]->attrs & ATTR_QUOTED) ||
-        q[0]->i64 != ray_sym_intern("quote", 5) || !q[1] || q[1]->type != -RAY_SYM) return -1;
+        q[0]->i64 != ray_sym_intern("quote", 5) || !q[1] || q[1]->type != -RAY_SYM ||
+        !quote_name_builtin(q[0]->i64)) return -1;
     return q[1]->i64;
 }
 
@@ -5653,8 +5662,10 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * unwraps a literal -RAY_SYM atom, not a (quote …) call node).  So a
          * quoted symbol always folds to a const atom; vector / atom data folds
          * to a const node; non-foldable quoted data (e.g. a quoted list)
-         * returns NULL. */
-        if (fname_len == 5 && memcmp(fname, "quote", 5) == 0) {
+         * returns NULL.  A `quote` rebound to something else is no quote:
+         * the call lowers as any other head does (#3374). */
+        if (fname_len == 5 && memcmp(fname, "quote", 5) == 0 &&
+            (value_fn_head(head) || quote_name_builtin(fn_sym))) {
             if (n != 2) return NULL;
             ray_t* q = elems[1];
             if (!q) return NULL;
@@ -40727,7 +40738,7 @@ static int collect_col_refs_walk_form(ray_t* expr, ray_t* tbl, int64_t* out_syms
         int64_t cnt = ray_len(expr);
         if (cnt == 2 && elems[0] && elems[0]->type == -RAY_SYM &&
             !(elems[0]->attrs & ATTR_QUOTED) &&
-            elems[0]->i64 == ray_sym_intern("quote", 5))
+            elems[0]->i64 == ray_sym_intern("quote", 5) && quote_name_builtin(elems[0]->i64))
             return n;
         if (cnt == 2 && RAY_UNLIKELY(value_fn_head(elems[0]))) return n;
         /* (select D) with a table the planner sees: D's clauses in its
@@ -41101,11 +41112,8 @@ static int collect_sym_lits(ray_t* e, int64_t* out, int max, int n);
 static int64_t count_sym_lits(ray_t* e);
 static int collect_sym_lit_cols(ray_t* e, ray_t* tbl, int64_t* out, int max, int n);
 /* Does `e` hold a form spelled `(quote x)` whose head is not the quote
- * builtin (a user rebound the name, (set quote f))?  The collectors skip a
- * quote-spelled form by its spelling, so the column binding cannot see the
- * columns such a rebound call reads; the clause then declines to the
- * full-column path, as the first judgement did, rather than read a global
- * of a column's name (#2274 review). */
+ * builtin (a user rebound the name, (set quote f))?  Keep the conservative
+ * full-column path for such clauses (#2274 review). */
 static bool clause_has_foreign_quote(ray_t* e, ray_t* tbl, int depth) {
     /* a form too deep to classify is treated as foreign, so the clause
      * declines to the full-column path rather than risk reading a global
@@ -42001,7 +42009,7 @@ static int group_literal_refs(ray_t* e, ray_t* tbl, ray_t* params,
     ray_t* h = el[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
         whole_verb_is_param(params, h->i64) || query_head_col_hides(tbl, h->i64)) return -1;
-    /* The collector skips (quote x) by name even if quote was rebound. */
+    /* Keep the conservative fallback for a possibly rebound quote. */
     if (e->len == 2 && h->i64 == ray_sym_intern("quote", 5)) return -1;
     ray_t* fn = lit_named_builtin(h);
     if (!fn || lit_call_declines(fn) || lit_call_hof_args(fn) ||
@@ -42334,7 +42342,7 @@ static bool select_alias_skip_form(ray_t* head) {
     size_t l = ray_str_len(s);
     return (l == 2 && memcmp(p, "fn", 2) == 0) ||
            (l == 3 && memcmp(p, "let", 3) == 0) ||
-           (l == 5 && memcmp(p, "quote", 5) == 0);
+           (l == 5 && memcmp(p, "quote", 5) == 0 && quote_name_builtin(head->i64));
 }
 
 /* expr_contains_agg for the eval fallback's one-value rule: an aggregate
@@ -44990,7 +44998,8 @@ static bool select_sym_in(int64_t sym, const int64_t* syms, int n) {
  * column has (#2701), which names no column. */
 static bool select_is_quote_form(ray_t* e) {
     ray_t* h = e && e->type == RAY_LIST && e->len == 2 ? ((ray_t**)ray_data(e))[0] : NULL;
-    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && h->i64 == lead_form_ids()[LF_QUOTE];
+    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
+           h->i64 == lead_form_ids()[LF_QUOTE] && quote_name_builtin(h->i64);
 }
 
 /* Is `id` the name of an output of the query (`outs`)? */
@@ -57165,11 +57174,8 @@ static ray_t* fv_value(ray_t* e, ray_t* tbl, const fv_cols_t* fc) {
         }
     } else if (e->type > 0 && e->type != RAY_LIST) {
         b = e;
-    } else if (e->type == RAY_LIST && e->len == 2 && !(e->attrs & ATTR_QUOTED)) {
-        ray_t** el = (ray_t**)ray_data(e);   /* (quote vec), as inlining writes a global */
-        if (el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
-            el[0]->i64 == ray_sym_intern("quote", 5) && el[1])
-            b = el[1];
+    } else if (!(e->attrs & ATTR_QUOTED) && select_is_quote_form(e)) {
+        b = ((ray_t**)ray_data(e))[1];   /* not-a-table */
     }
     return b && ray_is_vec(b) ? b : NULL;
 }
@@ -59303,12 +59309,9 @@ static ray_t* row_global_value(ray_t* e, ray_t* tbl) {
         }
     } else if (e->type > 0 && e->type != RAY_LIST) {
         b = e;
-    } else if (e->type == RAY_LIST && e->len == 2) {
-        ray_t** el = (ray_t**)ray_data(e);   /* (quote vec), as inlining writes a global */
-        if (el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
-            el[0]->i64 == ray_sym_intern("quote", 5) && el[1] && el[1]->type > 0 &&
-            el[1]->type != RAY_LIST)
-            b = el[1];
+    } else if (select_is_quote_form(e)) {
+        ray_t* v = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+        if (v && v->type > 0 && v->type != RAY_LIST) b = v;
     }
     int64_t nr = ray_table_nrows(tbl);
     return b && ray_is_vec(b) && nr > 1 && ray_len(b) == nr ? b : NULL;
@@ -60498,12 +60501,9 @@ static bool free_vec_in(ray_t* e, ray_t* tbl, int depth, bool arms) {
         return !(e->attrs & ATTR_QUOTED) && name_holds_free_vec(e->i64, tbl);
     else if (e->type > 0 && e->type != RAY_LIST) {
         b = e;
-    } else if (e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len == 2) {
-        ray_t** el = (ray_t**)ray_data(e);   /* (quote vec), as inlining writes a global */
-        if (el[1] && el[1]->type > 0 && el[1]->type != RAY_LIST &&
-            el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
-            el[0]->i64 == ray_sym_intern("quote", 5))
-            b = el[1];
+    } else if (!(e->attrs & ATTR_QUOTED) && select_is_quote_form(e)) {
+        ray_t* v = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+        if (v && v->type > 0 && v->type != RAY_LIST) b = v;
     }
     if (b) return ray_is_vec(b) && ray_len(b) != 1;
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
@@ -78189,11 +78189,7 @@ static bool expr_holds_vector_const(ray_t* expr, ray_t* tbl) {
     if (expr->type == RAY_LIST) {
         ray_t** el = (ray_t**)ray_data(expr);
         int64_t n = ray_len(expr);
-        if (n == 2 && el[0] && el[0]->type == -RAY_SYM &&
-            !(el[0]->attrs & ATTR_QUOTED) &&
-            el[0]->i64 == ray_sym_intern("quote", 5))
-            return false;
-        if (n == 2 && value_fn_head(el[0])) return false;
+        if (n == 2 && (value_fn_head(el[0]) || select_is_quote_form(expr))) return false;
         for (int64_t i = 0; i < n; i++)
             if (expr_holds_vector_const(el[i], tbl)) return true;
         return false;
