@@ -24297,9 +24297,13 @@ static bool whole_agg_andor_name(int64_t own) {
  * deep for this thread's stack is the query's limit (walk_short), read here
  * as WA_KEEPS, the route it had. */
 enum { WA_IMPURE = 1, WA_KEEPS = 2 };
+/* WA_QUOTED: it holds an eval of quoted code nested in it (#3311), read
+ * by whole_agg_arg_runs against the whole argument. */
+enum { WA_QUOTED = 4 };
 static int whole_agg_arg_scan(ray_t* e, int depth);
 static int whole_agg_arg_scan_form(ray_t* e, int depth);
 static bool whole_agg_quoted_code(ray_t* x);
+static bool whole_agg_quoted_runs(ray_t* x, ray_t* tbl);
 /* form_once checks the stack for a shared form itself */
 static int64_t whole_agg_arg_scan_walk(ray_t* e, int64_t at, void* arg) {
     (void)at; (void)arg;
@@ -24311,7 +24315,8 @@ static int whole_agg_arg_scan_form(ray_t* e, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (update_spread_kind(e, NULL) == 0) return 0;   /* fn, quote, a nested query */
-    if (whole_agg_quoted_code(e)) return 0;           /* eval of quoted code (#3175) */
+    /* eval of quoted code (#3175), noted for whole_agg_quoted_runs (#3311) */
+    if (whole_agg_quoted_code(e)) return WA_QUOTED;
     const void* hf = walk_head_form(h);
     if (hf && ray_is_cond_fn(hf)) return WA_KEEPS;
     int r = 0;
@@ -24356,13 +24361,19 @@ static int whole_agg_arg_scan(ray_t* e, int depth) {
 /* Is `x`, the argument of a one-argument aggregate, one whose value only
  * its run shows: it calls such a builtin and holds no if and no dotted
  * name (whole_agg_arg_scan)? */
-static bool whole_agg_arg_runs(ray_t* x) {
-    return x && x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && whole_agg_arg_scan(x, 0) == WA_IMPURE;
+static bool whole_agg_arg_runs(ray_t* x, ray_t* tbl) {
+    /* the argument itself an eval of quoted code keeps its route, (count
+     * (eval X)) (#3274) */
+    if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || whole_agg_quoted_code(x)) return false;
+    int r = whole_agg_arg_scan(x, 0);
+    if (r & WA_KEEPS) return false;
+    if (r & WA_IMPURE) return true;
+    return (r & WA_QUOTED) && whole_agg_quoted_runs(x, tbl);
 }
 /* Is `e` a one-argument aggregate of such an argument? */
-static bool whole_agg_out_runs(ray_t* e) {
+static bool whole_agg_out_runs(ray_t* e, ray_t* tbl) {
     return e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len == 2 && is_agg_expr(e) &&
-           whole_agg_arg_runs(((ray_t**)ray_data(e))[1]);   /* not-a-table */
+           whole_agg_arg_runs(((ray_t**)ray_data(e))[1], tbl);   /* not-a-table */
 }
 /* The symbol a literal operand of eval or resolve names: 'c or (quote c),
  * -1 for anything else (a form, text, a name read at run time). */
@@ -24530,7 +24541,7 @@ static ray_t* whole_agg_spread_walk_form(ray_t* e, ray_t** sp, int depth) {
     int hop = head_sym && is_agg ? resolve_agg_opcode(h->i64) : 0;
     bool one = hop == OP_AVG || hop == OP_MEDIAN;   /* one row: whole_agg_one_fn */
     bool empty = g_whole_agg_rows == 0;
-    bool runs = is_agg && whole_agg_arg_runs(es[1]);
+    bool runs = is_agg && whole_agg_arg_runs(es[1], sp[4]);
     if (runs && empty && eval_fixed_runs_whole(es[1], sp[4])) runs = false;
     /* spread only an argument that reads no row of the table by name
      * outside an aggregate in it: one through a helper, (fold + (G v)), is
@@ -24602,6 +24613,25 @@ static bool eval_call(ray_t* e, ray_t* tbl);
  * followed (#3274) */
 enum { AW_WHOLE = 0, AW_AGG = 1, AW_DYNAMIC = 2 };
 static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols);
+/* Is `x`, an aggregate's argument holding an eval of quoted code
+ * (whole_agg_quoted_code) nested in it, one whose value only its run
+ * shows, as a parsed text's is?  Yes when the whole argument, read ahead
+ * once, its quoted code and what binds a name beside it included, calls no
+ * aggregate by any name it reaches (eval_code_reads AW_WHOLE):
+ * (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) runs it
+ * once over the kept rows, alone as beside another output, and not at all
+ * over no row, its effect, error or draw included (#3311).  An argument
+ * that can call an aggregate, in its code or through a name one call sets
+ * and another calls, (+ (eval (quote (do (set H count) 0))) (eval (quote
+ * (H v)))), or that reads ahead as dynamic keeps the route it had (#3298). */
+static bool whole_agg_quoted_runs(ray_t* x, ray_t* tbl) {
+    if (!tbl || tbl->type != RAY_TABLE) return false;
+    int64_t* ids = NULL;
+    int64_t n = 0;
+    int r = eval_code_reads(x, tbl, &ids, &n);
+    if (ids) ray_free_raw(ids);
+    return r == AW_WHOLE;
+}
 static bool eval_code_reads_none(ray_t* e, ray_t* tbl);
 static bool aw_cols_have(const int64_t* ids, int64_t n, int64_t id);
 /* The columns the per-row pass of the keyless aggregate's argument `expr`
@@ -38832,7 +38862,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
          * over the rows, so another output never changes it (#3164): an
          * atom stands for every row, a vector is read whole.  enlist of a
          * row's value stays the per-row constructor (#2735). */
-        if (whole_agg_arg_runs(agg_src_expr) &&
+        if (whole_agg_arg_runs(agg_src_expr, tbl) &&
             !(expr_calls_enlist(agg_src_expr, tbl) && expr_refs_row_column(agg_src_expr, tbl)) &&
             !(nrows == 0 && eval_fixed_runs_whole(agg_src_expr, tbl))) {
             ray_t* call = ray_list_new(2);
@@ -87600,7 +87630,7 @@ by_dict_done:
                                     ? first_empty_effect(empty_inner, eval_tbl)
                                     : at_row0 ? eval_expr_per_row_impl(expr, eval_tbl, 1)
                                     : nested ||
-                                      (nrows == 0 && expr_agg && whole_agg_out_runs(expr))   /* not run over no row (#3164) */
+                                      (nrows == 0 && expr_agg && whole_agg_out_runs(expr, eval_tbl))   /* not run over no row (#3164) */
                                     ? (RAY_UNLIKELY(one_value && expr_agg) && (col = agg_call_if_one_whole(expr, eval_tbl, nrows))
                                        ? col : select_nested_whole(dict_elems[i + 1], expr, eval_tbl, nrows, plan, kid, computed, rowop))   /* #1674, #1673, #2512 */
                                     : (whole_verb || one_value || (prior_whole && nrows > 0))
