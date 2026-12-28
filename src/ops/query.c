@@ -38454,13 +38454,21 @@ static ray_t* query_dict_upsert_key(ray_t* d, ray_t* k, ray_t* v);
 
 /* Is `x` a number written out: an atom that is no text, symbol or generic
  * null, or an atomic builtin's call of such numbers, whose value is so
- * one such atom?  Text and symbols keep their route (#3321). */
+ * one such atom?  Text and symbols keep their route (#3321).  A free
+ * global the expansion read is written as (quote value), with the
+ * query's own quote object or the name quote still bound to the builtin:
+ * a number so wrapped is that number, as read now (#3393).  A vector or
+ * any other value keeps its route. */
 static bool keyless_const_number(ray_t* x, ray_t* tbl, int depth) {
     if (!x || depth > 32 || RAY_IS_NULL(x) || (x->attrs & ATTR_QUOTED)) return false;
     if (x->type < 0) return x->type != -RAY_STR && x->type != -RAY_SYM;
     if (x->type != RAY_LIST || x->len < 2) return false;
     ray_t** xs = (ray_t**)ray_data(x);
     ray_t* h = xs[0];
+    if (x->len == 2 && (value_fn_head(h) || (lit_is_quote_head(h) && !query_head_bound(h->i64) &&
+                                            !ray_env_has_lexical_local(h->i64) &&
+                                            !query_head_col_hides(tbl, h->i64))))
+        return xs[1] && xs[1]->type < 0 && keyless_const_number(xs[1], tbl, depth + 1);
     if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
         ray_env_has_lexical_local(h->i64) || query_head_col_hides(tbl, h->i64)) return false;
     ray_t* fn = ray_env_get_head(h->i64);

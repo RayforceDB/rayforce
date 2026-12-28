@@ -1,0 +1,80 @@
+;; @also-unfused
+;; #3393. A helper the planner writes in place that reads a numeric global,
+;; (fn [] (neg abc)), answers as the number it reads now written in place,
+;; as (neg abc) does: one row for first and min, alone as beside k: 7.
+(set t (table [v] (list [1 2 3 4])))
+(set e (take t 0))
+(set abc 4)
+(set N (fn [] (neg abc)))
+
+;; Full and nonempty filtered input, alone and beside a literal.
+(at (select {r: (first (N)) from: t}) 'r) -- [-4]
+(at (select {r: (min (N)) from: t}) 'r) -- [-4]
+(value (select {r: (first (N)) k: 7 from: t})) -- (list [-4] [7])
+(value (select {r: (min (N)) k: 7 from: t})) -- (list [-4] [7])
+(value (select {r: (first (neg abc)) k: 7 from: t})) -- (list [-4] [7])
+(value (select {r: (min (neg abc)) k: 7 from: t})) -- (list [-4] [7])
+(at (select {r: (first (N)) from: t where: (> v 2)}) 'r) -- [-4]
+(at (select {r: (min (N)) from: t where: (> v 2)}) 'r) -- [-4]
+(value (select {r: (first (N)) k: 7 from: t where: (> v 2)})) -- (list [-4] [7])
+(value (select {r: (min (N)) k: 7 from: t where: (> v 2)})) -- (list [-4] [7])
+
+;; No kept rows, filtered or a physically empty table: one row of the
+;; typed null, as the direct (neg abc) gives.
+(at (select {r: (first (N)) from: t where: (> v 9)}) 'r) -- [0Nl]
+(at (select {r: (min (N)) from: t where: (> v 9)}) 'r) -- [0Nl]
+(value (select {r: (first (N)) k: 7 from: t where: (> v 9)})) -- (list [0Nl] [7])
+(value (select {r: (min (N)) k: 7 from: t where: (> v 9)})) -- (list [0Nl] [7])
+(value (select {r: (first (neg abc)) k: 7 from: t where: (> v 9)})) -- (list [0Nl] [7])
+(value (select {r: (min (neg abc)) k: 7 from: t where: (> v 9)})) -- (list [0Nl] [7])
+(at (select {r: (first (N)) from: e}) 'r) -- [0Nl]
+(at (select {r: (min (N)) from: e}) 'r) -- [0Nl]
+(value (select {r: (first (N)) k: 7 from: e})) -- (list [0Nl] [7])
+(value (select {r: (min (N)) k: 7 from: e})) -- (list [0Nl] [7])
+(value (select {r: (min (neg abc)) k: 7 from: e})) -- (list [0Nl] [7])
+
+;; The global is read as it is bound now, on each select.
+(set abc 9)
+(value (select {r: (first (N)) k: 7 from: t})) -- (list [-9] [7])
+(value (select {r: (min (N)) k: 7 from: t})) -- (list [-9] [7])
+(set abc 6.5)
+(value (select {r: (min (N)) k: 7 from: t})) -- (list [-6.5] [7])
+(set abc 0Nl)
+(value (select {r: (first (N)) k: 7 from: t})) -- (list [0Nl] [7])
+;; A vector keeps its rows: first and min reduce the helper's vector.
+(set abc [8 3 12 5])
+(value (select {r: (first (N)) k: 7 from: t})) -- (list [-8] [7])
+(value (select {r: (min (N)) k: 7 from: t})) -- (list [-12] [7])
+(at (select {r: (min (N)) k: 7 from: t where: (> v 2)}) 'r) -- [-12]
+(at (select {r: (first (N)) from: t}) 'r) -- [-8]
+(set abc 4)
+(value (select {r: (first (N)) k: 7 from: t})) -- (list [-4] [7])
+
+;; A source column of the same name takes precedence over the global.
+(set u (table [v abc] (list [1 2 3 4] [8 3 12 5])))
+(value (select {r: (first (N)) k: 7 from: u})) -- (list [-8] [7])
+(value (select {r: (min (N)) k: 7 from: u})) -- (list [-12] [7])
+
+;; Beside a column the input's kept height stays.
+(value (select {r: (first (N)) k: v from: t})) -- (list [-4 -4 -4 -4] [1 2 3 4])
+(value (select {r: (min (N)) k: v from: t where: (> v 2)})) -- (list [-4 -4] [3 4])
+(count (select {r: (min (N)) k: v from: e})) -- 0
+
+;; Other reducers read the number in place too, as with (fn [] 5) (#3321).
+(at (select {r: (sum (N)) k: 7 from: t}) 'r) -- [-16]
+(at (select {r: (count (N)) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (count (N)) k: 7 from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (max (N)) k: 7 from: e}) 'r) -- [0Nl]
+
+;; An effectful helper keeps its call counts and errors (#3369).
+(set F (fn [] (do (set n (+ n 1)) (neg abc))))
+(set n 0)
+(value (select {r: (first (F)) k: 7 from: t})) -- (list [-4] [7])
+n -- 1
+(at (select {r: (first (F)) from: t}) 'r) -- [-4]
+n -- 5
+;; one call even on no rows, its atom as given (unchanged, #3369)
+(value (select {r: (min (F)) k: 7 from: e})) -- (list [-4] [7])
+n -- 6
+(try (select {r: (min (F)) from: e}) (fn [x] (get x 'code))) -- 'domain
+n -- 6
