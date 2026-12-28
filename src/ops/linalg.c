@@ -935,9 +935,20 @@ ray_t* ray_flip_mat_fn(ray_t* x) {
     if (x && x->type == RAY_DICT)
         return ray_table_fn(ray_dict_keys(x), ray_dict_vals(x));
     if (x && x->type == RAY_TABLE) {
-        ray_t* keys = ray_key_fn(x);
-        if (!keys || RAY_IS_ERR(keys)) return keys ? keys : ray_error("oom", NULL);
-        ray_t* vals = ray_value_fn(x);
+        /* Materialize partitioned/MAPCOMMON columns into flat vectors so the
+         * resulting dictionary holds ordinary indexable columns (and round-
+         * trips through flip). Encoded columns are eagerly decoded by
+         * ray_value_fn. */
+        ray_t* flat = exec_flatten_parted_table(x);
+        if (RAY_IS_ERR(flat)) return flat;
+        ray_t* src = flat ? flat : x;
+        ray_t* keys = ray_key_fn(src);
+        if (!keys || RAY_IS_ERR(keys)) {
+            if (flat) ray_release(flat);
+            return keys ? keys : ray_error("oom", NULL);
+        }
+        ray_t* vals = ray_value_fn(src);
+        if (flat) ray_release(flat);
         if (!vals || RAY_IS_ERR(vals)) {
             ray_release(keys);
             return vals ? vals : ray_error("oom", NULL);
