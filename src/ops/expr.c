@@ -6790,32 +6790,28 @@ static ray_t* exec_binary_odd_operands(ray_op_t* op, ray_t* lhs, ray_t* rhs,
 static bool ew_dict_list(ray_t* value) {
     if (value->type != RAY_LIST) return false;
     ray_t** cells = ray_data(value);
-    return value->len == 0 || (cells[0] && cells[0]->type == RAY_DICT);
+    return value->len > 0 && cells[0] && cells[0]->type == RAY_DICT;
 }
 
-static ray_t* ew_dict_binary(uint16_t opcode, ray_t* lhs, ray_t* rhs) {
-    ray_binary_fn fn;
+static ray_binary_fn ew_arithmetic_fn(uint16_t opcode) {
     switch (opcode) {
-    case OP_ADD: fn = ray_add_fn; break;
-    case OP_SUB: fn = ray_sub_fn; break;
-    case OP_MUL: fn = ray_mul_fn; break;
-    case OP_DIV: fn = ray_div_fn; break;
-    case OP_IDIV: fn = ray_idiv_fn; break;
-    case OP_MOD: fn = ray_mod_fn; break;
+    case OP_ADD: return ray_add_fn;
+    case OP_SUB: return ray_sub_fn;
+    case OP_MUL: return ray_mul_fn;
+    case OP_DIV: return ray_div_fn;
+    case OP_IDIV: return ray_idiv_fn;
+    case OP_MOD: return ray_mod_fn;
     default: return NULL;
     }
-    if ((lhs->type == RAY_LIST && lhs->len == 0) ||
-        (rhs->type == RAY_LIST && rhs->len == 0))
-        return ray_list_new(0);
-    return atomic_map_binary_op(fn, opcode, lhs, rhs);
 }
 
 ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* rhs) {
     if (!lhs || RAY_IS_ERR(lhs)) return lhs;
     if (!rhs || RAY_IS_ERR(rhs)) return rhs;
-    if (RAY_UNLIKELY(ew_dict_list(lhs) || ew_dict_list(rhs))) {
-        ray_t* mapped = ew_dict_binary(op->opcode, lhs, rhs);
-        if (mapped) return mapped;
+    if (RAY_UNLIKELY(lhs->type == RAY_LIST || rhs->type == RAY_LIST)) {
+        ray_binary_fn fn = ew_arithmetic_fn(op->opcode);
+        if (fn && (ew_dict_list(lhs) || ew_dict_list(rhs)))
+            return atomic_map_binary_op(fn, op->opcode, lhs, rhs);
     }
     int8_t left_type = g->nodes[op->in_id[0]].out_type;
     int8_t right_type = g->nodes[op->in_id[1]].out_type;
@@ -7007,6 +7003,12 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
             return result;
         }
     }
+
+    /* An empty LIST has no dictionary cells to map. Keep the planner's
+     * arithmetic result type for empty arithmetic, including if conditions. */
+    if (len == 0 && (lhs->type == RAY_LIST || rhs->type == RAY_LIST) &&
+        ew_arithmetic_fn(op->opcode))
+        return result;
 
     /* Gate vector operands on the types the numeric loops can read.
      * Anything else (RAY_LIST from a legacy STRL splayed load, nested
