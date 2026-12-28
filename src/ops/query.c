@@ -82253,7 +82253,10 @@ by_dict_done:
         }
 
         /* Prepare both widths once for exact search. The select owns the
-         * backing block on every exit, including errors building the plan. */
+         * backing block on every exit, including errors building the plan.
+         * An integer null is a missing coordinate for the exact search, as
+         * in .emb.knn; the HNSW index has no rank for a missing distance, so
+         * .emb.ann keeps the sentinel's value (#3346). */
         if (head->i64 == knn_sym_id) {
             if (!emb_query_init(&own->exact_query, qvec, dim)) {
                 ray_release(qvec);
