@@ -155,7 +155,7 @@ static const ray_sig_entry_t sigs[] = {
     {"wavg", "(wavg <weights: numeric vector> <values: numeric vector>)",
      "Weighted average, `wsum / sum(weights)`; null for zero total weight"},
     {"wsum", "(wsum <weights: numeric vector or dict> <values: numeric vector or dict>)",
-     "Weighted sum, `sum(weights * values)`, skipping null pairs"},
+     "Weighted sum over paired vector entries or matching dictionary keys, skipping null pairs"},
     {"percentile", "(percentile <x: numeric vector> <p: num in 0..100>)",
      "Exact linear-interpolated percentile; probability is `0..100`"},
     {"quantile", "(quantile <x: numeric vector> <p: num in 0..1>)",

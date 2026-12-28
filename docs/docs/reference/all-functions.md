@@ -272,7 +272,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `within` | Check which elements fall within an inclusive `[lo hi]` range: `(and (>= x lo) (<= x hi))`, for every pair of types the comparisons accept, nulls ranked as they rank them |
 | `write` | Write a string to a file |
 | `write-bytes` | Write a `U8` byte vector to a file |
-| `wsum` | Weighted sum, `sum(weights * values)`, skipping null pairs |
+| `wsum` | Weighted sum over paired vector entries or matching dictionary keys, skipping null pairs |
 | `xasc` | Sort table ascending by column(s) |
 | `xbar` | Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744)) |
 | `xcol` | Rename all table columns; names must match column count |
@@ -556,7 +556,7 @@ Aggregation functions reduce vectors to scalar values. Functions marked **aggr**
 | `pearson_corr` | binary | aggr | Pearson correlation over paired non-null numeric inputs | `(pearson_corr [1 2 3] [2 4 6])` → `1.0` |
 | `cov` | binary | aggr | Population covariance over paired non-null numeric inputs | `(cov [1 3] [2 6])` → `2.0` |
 | `scov` | binary | aggr | Sample covariance over paired non-null numeric inputs | `(scov [1 3] [2 6])` → `4.0` |
-| `wsum` | binary | aggr | Weighted sum, `sum(weights * values)`, skipping null pairs | `(wsum [1 3] [10 20])` → `70.0` |
+| `wsum` | binary | aggr | Weighted sum over paired vector entries or matching dictionary keys, skipping null pairs | `(wsum [1 3] [10 20])` → `70.0` |
 | `wavg` | binary | aggr | Weighted average, `wsum / sum(weights)`; null for zero total weight | `(wavg [1 3] [10 20])` → `17.5` |
 | `quantile` | binary | aggr | Exact linear-interpolated quantile; probability is `0.0..1.0`; a vector of another type than numbers and temporals is a type error, empty or not | `(quantile [1 2 3 4] 0.5)` → `2.5` |
 | `percentile` | binary | aggr | Exact linear-interpolated percentile; probability is `0..100` | `(percentile [1 2 3 4] 50)` → `2.5` |

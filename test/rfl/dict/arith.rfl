@@ -52,3 +52,37 @@
 (at da_rs 0) -- 4098
 (at da_rs 4095) -- 4098
 (wsum da_d (dict (reverse da_k) (take [1] da_n))) -- 8390656.0
+
+;; LIST-backed date and timestamp keys are distinct under dictionary equality.
+(set da_date (read-value "(dict (list 2000.01.01) [2])"))
+(set da_stamp (read-value "(dict (list 2000.01.01D00:00:00.000000000) [5])"))
+(count (* da_date da_stamp)) -- 2
+(value (* da_date da_stamp)) -- (list 2 5)
+(wsum da_date da_stamp) -- 0.0
+
+;; Grouped aggregation and arithmetic on columns containing dictionaries.
+(set da_rows (table [g d] (list [1 1 2] (list {a:1} {a:2} {b:3}))))
+(at (select {s: (sum d) from: da_rows by: g}) 's) -- (list {a:3} {b:3})
+(at (select {s: (* d 2) from: da_rows}) 's) -- (list {a:2} {a:4} {b:6})
+(at (select {s: (* d 2) from: da_rows where: (> g 1)}) 's) -- (list {b:6})
+(count (at (select {s: (* d 2) from: da_rows where: (> g 2)}) 's)) -- 0
+(count (at (select {s: (sum d) from: da_rows by: g where: (> g 2)}) 's)) -- 0
+
+;; Typed alignment preserves present nulls and supplies identities for misses.
+(set da_typed_left (read-value "(dict [1 2 3] [2 3 0Nl])"))
+(set da_typed_right (read-value "(dict [2 4] [0Nl 5])"))
+(value (* da_typed_left da_typed_right)) -- (list 2 0Nl 0Nl 5)
+(wsum da_typed_left da_typed_right) -- 0.0
+(wsum da_typed_left da_typed_left) -- 13.0
+
+;; Shared nested dictionary arithmetic should visit each child once.
+(set da_shared {a:1})
+(set da_shared (fold (fn [d i] (dict [a b] (list d d))) da_shared (til 14)))
+(< (at (.mem.ts (* da_shared 2)) 'alloc-count) 300) -- true
+
+;; Building a growing key union should allocate in proportion to input size.
+(set da_singletons (map (fn [x] (dict (as 'I64 (list x)) [1])) (til 2000)))
+(set da_union (sum da_singletons))
+(count da_union) -- 2000
+(at da_union 1999) -- 1
+(< (at (.mem.ts (sum da_singletons)) 'alloc-count) 10000) -- true

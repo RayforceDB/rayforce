@@ -49,6 +49,8 @@ static inline ray_t** ray_dict_slots(ray_t* d) {
 
 /* Lookup index of `key_atom` in `keys` vector, or -1 if not found.
  * `key_atom` may be of any atom type matching the keys vector. */
+/* Find positions using dictionary key equality for LIST keys. */
+ray_t* ray_dict_find_keys(ray_t* keys, ray_t* probes);
 int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom);
 
 /* ray_dict_upsert written into d itself, for a dict every reference to which

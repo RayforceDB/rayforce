@@ -258,7 +258,8 @@ static bool dict_arith_scalar_ok(ray_t* x, bool allow_temporal) {
 
 static inline ray_t* dict_arith_cell(ray_binary_fn fn, uint16_t dag_op, ray_t* left, ray_t* right) {
     if (!left || !right) return ray_error("type", "cannot apply arithmetic to missing value");
-    if (is_collection(left) || is_collection(right))
+    if (is_collection(left) || is_collection(right) ||
+        left->type == RAY_DICT || right->type == RAY_DICT)
         return atomic_map_binary_op(fn, dag_op, left, right);
     return fn(left, right);
 }
@@ -315,6 +316,61 @@ static ray_t* dict_arith_scalar(ray_binary_fn fn, uint16_t dag_op,
     out_vals->len = n;
     ray_retain(keys);
     return ray_dict_new(keys, out_vals);
+}
+
+/* Gather the right values in union order. Replace only absent keys with
+ * the identity; a null at a matched key remains a null. */
+static ray_t* dict_partial_numeric(ray_binary_fn fn, uint16_t op, int64_t identity,
+                                   ray_t* av, ray_t* bv, ray_t* matches, ray_t* added) {
+    int64_t extra = added ? added->len : 0;
+    ray_t* positions = matches;
+    if (extra) {
+        positions = ray_concat_fn(matches, added);
+        if (!positions || RAY_IS_ERR(positions))
+            return positions ? positions : ray_error("oom", NULL);
+    }
+    ray_t* right = ray_at_fn(bv, positions);
+    if (extra) ray_release(positions);
+    if (!right || RAY_IS_ERR(right)) return right ? right : ray_error("oom", NULL);
+    const int64_t* indices = ray_data(matches);
+    if (right->type == RAY_I64) {
+        int64_t* values = ray_data(right);
+        for (int64_t i = 0; i < matches->len; i++)
+            if (indices[i] == NULL_I64) values[i] = identity;
+    } else {
+        double* values = ray_data(right);
+        for (int64_t i = 0; i < matches->len; i++)
+            if (indices[i] == NULL_I64) values[i] = (double)identity;
+    }
+    ray_t* left = av;
+    if (extra) {
+        ray_t* tail = ray_vec_new(av->type, extra);
+        if (!tail || RAY_IS_ERR(tail)) {
+            ray_release(right);
+            return tail ? tail : ray_error("oom", NULL);
+        }
+        tail->len = extra;
+        if (tail->type == RAY_I64) {
+            int64_t* data = ray_data(tail);
+            for (int64_t i = 0; i < extra; i++) data[i] = identity;
+        } else {
+            double* data = ray_data(tail);
+            for (int64_t i = 0; i < extra; i++) data[i] = (double)identity;
+        }
+        left = ray_concat_fn(av, tail);
+        ray_release(tail);
+        if (!left || RAY_IS_ERR(left)) {
+            ray_release(right);
+            return left ? left : ray_error("oom", NULL);
+        }
+    }
+    ray_t* values = atomic_map_binary_op(fn, op, left, right);
+    if (extra) ray_release(left);
+    ray_release(right);
+    if (!values || RAY_IS_ERR(values)) return values ? values : ray_error("oom", NULL);
+    ray_t* boxed = to_boxed_list(values);
+    ray_release(values);
+    return boxed ? boxed : ray_error("oom", NULL);
 }
 
 static ray_t* dict_binary_op(ray_binary_fn fn, uint16_t dag_op, const char* opname,
@@ -411,7 +467,7 @@ static ray_t* dict_binary_op(ray_binary_fn fn, uint16_t dag_op, const char* opna
         }
     }
 
-    ray_t* matches = ray_find_fn(bk, ak);
+    ray_t* matches = ray_dict_find_keys(bk, ak);
     if (!matches || RAY_IS_ERR(matches)) return matches ? matches : ray_error("oom", NULL);
     ray_t* seen_blk = ray_alloc_zeroed((size_t)bn);
     if (!seen_blk || RAY_IS_ERR(seen_blk)) {
@@ -481,6 +537,15 @@ static ray_t* dict_binary_op(ray_binary_fn fn, uint16_t dag_op, const char* opna
             return out_vals ? out_vals : ray_error("oom", NULL);
         }
         return ray_dict_new(out_keys, out_vals);
+    }
+
+    if (av->type == bv->type && (av->type == RAY_I64 || av->type == RAY_F64)) {
+        ray_t* values = dict_partial_numeric(fn, dag_op, identity, av, bv, matches, added);
+        if (added) ray_release(added);
+        ray_free(seen_blk);
+        ray_release(matches);
+        if (RAY_IS_ERR(values)) { ray_release(out_keys); return values; }
+        return ray_dict_new(out_keys, values);
     }
 
     ray_t* out_vals = ray_alloc((size_t)out_n * sizeof(ray_t*));

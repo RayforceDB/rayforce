@@ -6787,9 +6787,36 @@ static ray_t* exec_binary_odd_operands(ray_op_t* op, ray_t* lhs, ray_t* rhs,
     return ray_error("type", by ? "cannot %s %s by %s" : "cannot %s %s and %s", verb, ln, rn);
 }
 
+static bool ew_dict_list(ray_t* value) {
+    if (value->type != RAY_LIST) return false;
+    ray_t** cells = ray_data(value);
+    return value->len == 0 || (cells[0] && cells[0]->type == RAY_DICT);
+}
+
+static ray_t* ew_dict_binary(uint16_t opcode, ray_t* lhs, ray_t* rhs) {
+    ray_binary_fn fn;
+    switch (opcode) {
+    case OP_ADD: fn = ray_add_fn; break;
+    case OP_SUB: fn = ray_sub_fn; break;
+    case OP_MUL: fn = ray_mul_fn; break;
+    case OP_DIV: fn = ray_div_fn; break;
+    case OP_IDIV: fn = ray_idiv_fn; break;
+    case OP_MOD: fn = ray_mod_fn; break;
+    default: return NULL;
+    }
+    if ((lhs->type == RAY_LIST && lhs->len == 0) ||
+        (rhs->type == RAY_LIST && rhs->len == 0))
+        return ray_list_new(0);
+    return atomic_map_binary_op(fn, opcode, lhs, rhs);
+}
+
 ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* rhs) {
     if (!lhs || RAY_IS_ERR(lhs)) return lhs;
     if (!rhs || RAY_IS_ERR(rhs)) return rhs;
+    if (RAY_UNLIKELY(ew_dict_list(lhs) || ew_dict_list(rhs))) {
+        ray_t* mapped = ew_dict_binary(op->opcode, lhs, rhs);
+        if (mapped) return mapped;
+    }
     int8_t left_type = g->nodes[op->in_id[0]].out_type;
     int8_t right_type = g->nodes[op->in_id[1]].out_type;
     if (ew_date_time_pair(op->opcode, left_type, right_type)) {

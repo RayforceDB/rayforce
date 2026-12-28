@@ -32636,6 +32636,21 @@ static ray_t* aggr_unary_per_group_src(ray_t* expr, ray_t* tbl, ray_t* given, bo
             return agg_val ? agg_val : ray_error("oom", NULL);
         }
 
+        if (!agg_vec && agg_val->type == RAY_DICT)
+            agg_vec = ray_list_new(n_groups);
+        if (agg_vec && !RAY_IS_ERR(agg_vec) && agg_vec->type == RAY_LIST) {
+            agg_vec = ray_list_append_take(agg_vec, agg_val);
+            ray_release(agg_val);
+            if (!agg_vec || RAY_IS_ERR(agg_vec)) {
+                ray_release(idx_vec); ray_release(src);
+                return agg_vec ? agg_vec : ray_error("oom", NULL);
+            }
+            continue;
+        }
+        if (agg_vec && RAY_IS_ERR(agg_vec)) {
+            ray_release(agg_val); ray_release(idx_vec); ray_release(src);
+            return agg_vec;
+        }
         if (!agg_vec) {
             agg_atom_t = agg_val->type;
             int8_t vt = (int8_t)(-agg_atom_t);
