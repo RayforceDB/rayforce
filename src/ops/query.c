@@ -5599,59 +5599,92 @@ static bool dag_all_reachable(ray_graph_t* g, uint32_t root_id,
     return ok;
 }
 
-/* Restrict eager initializers to operations that cannot raise a type or
- * length error. A scalar literal or a plain column of the bound table has
- * a known shape, and numeric element-wise operations preserve that shape.
- * The optimizer may eliminate or reorder any of these operations. */
-static bool dag_initializer_safe(ray_graph_t* g, uint32_t id, unsigned* budget) {
-    if (*budget == 0 || id >= g->node_count) return false;
+/* Restrict eager initializers and newly lowered call arguments to
+ * operations that cannot raise a type or length error (scalar constants,
+ * plain numeric table columns, + - * /, abs/neg on signed/float, sqrt,
+ * log, exp, and casts to F64; comparisons and vectors are excluded).
+ * Memoize per node ID so shared subexpressions (e.g. doubling let chains)
+ * are visited at most once. */
+static bool dag_initializer_safe(ray_graph_t* g, uint32_t id,
+                                 uint8_t* memo, uint32_t memo_cap,
+                                 unsigned* budget) {
+    if (id >= g->node_count) return false;
+    if (id < memo_cap && memo[id]) return memo[id] == 1;
+    if (*budget == 0) return false;
     --*budget;
     ray_op_t* op = &g->nodes[id];
+    bool ok = false;
     switch (op->opcode) {
     case OP_CONST: {
         ray_op_ext_t* ext = find_ext(g, id);
-        return ext && ext->literal && ray_is_atom(ext->literal);
+        ok = ext && ext->literal && ray_is_atom(ext->literal);
+        goto done;
     }
     case OP_SCAN: {
         if (!g->table || op->pad[0] || op->pad[1] ||
             (op->flags & OP_FLAG_INVALID_SCAN) || !xbar_dag_num(op->out_type))
-            return false;
+            goto done;
         ray_op_ext_t* ext = find_ext(g, id);
         ray_t* col = ext ? ray_table_slot(g->table, ext->sym) : NULL;
-        return col && col->type == op->out_type && col->len == ray_table_nrows(g->table);
+        ok = col && col->type == op->out_type && col->len == ray_table_nrows(g->table);
+        goto done;
     }
     case OP_CAST:
-        if (op->out_type != RAY_F64) return false;
+        if (op->out_type != RAY_F64) goto done;
         break;
     case OP_ABS: case OP_NEG: case OP_SQRT: case OP_LOG: case OP_EXP:
     case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
         break;
     default:
-        return false;
+        goto done;
     }
-    if (!xbar_dag_num(op->out_type)) return false;
+    if (!xbar_dag_num(op->out_type)) goto done;
+    ok = true;
     for (uint8_t i = 0; i < op->arity; i++) {
         uint32_t in = op->in_id[i];
         if (in >= id || !xbar_dag_num(g->nodes[in].out_type) ||
-            !dag_initializer_safe(g, in, budget))
-            return false;
+            !dag_initializer_safe(g, in, memo, memo_cap, budget)) {
+            ok = false;
+            break;
+        }
         if ((op->opcode == OP_ABS || op->opcode == OP_NEG) &&
-            (g->nodes[in].out_type == RAY_BOOL || g->nodes[in].out_type == RAY_U8))
-            return false;
+            (g->nodes[in].out_type == RAY_BOOL || g->nodes[in].out_type == RAY_U8)) {
+            ok = false;
+            break;
+        }
     }
-    return true;
+done:
+    if (id < memo_cap) memo[id] = ok ? 1 : 2;
+    return ok;
 }
 
 /* Inspect newly compiled nodes even if an inlined callee discarded one of
  * its arguments. The source would still evaluate that argument eagerly. */
 static bool dag_initializer_range_safe(ray_graph_t* g, uint32_t first, uint32_t root) {
-    unsigned budget = 256;
-    if (!dag_initializer_safe(g, root, &budget)) return false;
-    for (uint32_t id = first; id < g->node_count; id++) {
-        if (id != root && !dag_initializer_safe(g, id, &budget)) return false;
+    uint32_t n = g->node_count;
+    if (n == 0 || root >= n) return false;
+    uint8_t stack_memo[256];
+    uint8_t* memo = stack_memo;
+    if (n <= sizeof(stack_memo)) {
+        memset(stack_memo, 0, n);
+    } else if (n <= 4096) {
+        memo = (uint8_t*)ray_sys_alloc(n);
+        if (!memo) return false;
+        memset(memo, 0, n);
+    } else {
+        return false;
     }
-    return true;
+    unsigned budget = 1024;
+    bool ok = dag_initializer_safe(g, root, memo, n, &budget);
+    for (uint32_t id = first; ok && id < n; id++) {
+        if (id != root && !dag_initializer_safe(g, id, memo, n, &budget))
+            ok = false;
+    }
+    if (memo != stack_memo) ray_sys_free(memo);
+    return ok;
 }
+
+static _Thread_local int g_eager_arg_depth = 0;
 
 /* Compile a sequence of `(let var val)` statements followed by a tail expr. */
 static ray_op_t* compile_let_seq_dag(ray_graph_t* g, ray_t** stmts, int64_t nstmts) {
@@ -5676,7 +5709,9 @@ static ray_op_t* compile_let_seq_dag(ray_graph_t* g, ray_t** stmts, int64_t nstm
         }
         val_ids[pushed++] = val_op->id;
     }
+    g_eager_arg_depth++;
     ray_op_t* res = compile_expr_dag(g, stmts[nstmts - 1]);
+    g_eager_arg_depth--;
     cexpr_env_pop(g, pushed);
     if (!res) return NULL;
     /* Ensure every initializer contributes to the compiled DAG (dead ones
@@ -6025,10 +6060,12 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
              * outputs as in the body before pushing the new formals. */
             uint32_t actual_ids[16];
             for (int64_t i = 0; i < nf; i++) {
+                uint32_t arg_first = g->node_count;
                 g->cexpr_lit_depth++;
                 ray_op_t* a = compile_expr_dag(g, elems[i + 1]);
                 g->cexpr_lit_depth--;
-                if (!a) return NULL;
+                if (!a || (g_eager_arg_depth > 0 && !dag_initializer_range_safe(g, arg_first, a->id)))
+                    return NULL;
                 actual_ids[i] = a->id;
             }
             int64_t* fids = (int64_t*)ray_data(formals);
@@ -6098,12 +6135,15 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                                                      (ray_t**)ray_data(body_lst),
                                                      ray_len(body_lst)))
                                 return NULL;
+                            bool is_new = (LAMBDA_CLOSURE(gv) != NULL || ray_len(body_lst) > 1);
                             uint32_t actual_ids[16];
                             for (int64_t i = 0; i < nf; i++) {
+                                uint32_t arg_first = g->node_count;
                                 ray_t* ai = elems[i + 1];
                                 ray_op_t* a = g == g_upd_dag_syms && ai->type == -RAY_SYM && (ai->attrs & ATTR_QUOTED)
                                             ? ray_const_atom(g, ai) : compile_expr_dag(g, ai);
-                                if (!a) return NULL;
+                                if (!a || ((g_eager_arg_depth > 0 || is_new) && !dag_initializer_range_safe(g, arg_first, a->id)))
+                                    return NULL;
                                 actual_ids[i] = a->id;
                             }
                             int64_t* fids = (int64_t*)ray_data(formals);
@@ -6129,8 +6169,10 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                             g->cexpr_closure = LAMBDA_CLOSURE(gv);
                             g->cexpr_helper_depth++;
                             g_active_helpers[g_active_helpers_top++] = gv;
+                            if (is_new) g_eager_arg_depth++;
                             ray_op_t* result = compile_let_seq_dag(
                                 g, (ray_t**)ray_data(body_lst), ray_len(body_lst));
+                            if (is_new) g_eager_arg_depth--;
                             g_active_helpers_top--;
                             g->cexpr_helper_depth--;
                             g->cexpr_closure = saved_closure;

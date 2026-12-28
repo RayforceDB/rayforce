@@ -105,6 +105,27 @@
 (set pcl_arg_in_init (fn [x] (let y (pcl_choose x (+ [1 2] [1 2 3]))) (+ y 1)))
 (select {v: v from: pcl_t3 where: (> (pcl_arg_in_init v) 2)}) !- length
 
+;; Tail-call eager argument errors must not be dropped in where:, update, or select.
+(set pcl_tail_named (fn [x] (let y (+ x 1)) (pcl_choose y (+ x [1 2]))))
+(select {v: v from: pcl_t3 where: (> (pcl_tail_named v) 2)}) !- length
+(update {r: (pcl_tail_named v) from: pcl_t3}) !- length
+(at (select {r: (pcl_tail_named v) from: pcl_t3}) 'r) -- [2 3 4]
+(set pcl_tail_do (fn [x] (do (let y (+ x 1)) (pcl_choose y (+ x [1 2])))))
+(select {v: v from: pcl_t3 where: (> (pcl_tail_do v) 2)}) !- length
+(update {r: (pcl_tail_do v) from: pcl_t3}) !- length
+(set pcl_tail_inline (fn [x] (let y (+ x 1)) ((fn [a b] (if true a b)) y (+ x [1 2]))))
+(select {v: v from: pcl_t3 where: (> (pcl_tail_inline v) 2)}) !- length
+(update {r: (pcl_tail_inline v) from: pcl_t3}) !- length
+(set pcl_tail_cap (do (let ch (fn [a b] (if true a b))) (fn [x] (let y (+ x 1)) (ch y (+ x [1 2])))))
+(select {v: v from: pcl_t3 where: (> (pcl_tail_cap v) 2)}) !- length
+(update {r: (pcl_tail_cap v) from: pcl_t3}) !- length
+(set pcl_tail_clo1 (do (let ch (fn [a b] (if true a b))) (fn [x] (ch x (+ x [1 2])))))
+(select {v: v from: pcl_t3 where: (> (pcl_tail_clo1 v) 2)}) !- length
+(update {r: (pcl_tail_clo1 v) from: pcl_t3}) !- length
+(set pcl_clo_drop (do (let k 1) (fn [x y] (if true (+ x k) y))))
+(select {v: v from: pcl_t3 where: (> (pcl_clo_drop v (+ v [1 2])) 2)}) !- length
+(update {r: (pcl_clo_drop v (+ v [1 2])) from: pcl_t3}) !- length
+
 ;; The first failing initializer wins in each query context.
 (set pcl_len_first (fn [x] (let y (+ [1 2] [1 2 3])) (let z (+ x 'a)) (+ y z)))
 (set pcl_type_first (fn [x] (let z (+ x 'a)) (let y (+ [1 2] [1 2 3])) (+ y z)))
@@ -157,3 +178,9 @@
 (set pcl_c17 (fn [x] (pcl_c16 x)))
 (set _ (select {r: (pcl_c17 v) from: pcl_big_i}))
 (< (at (.mem.ts (select {r: (pcl_c17 v) from: pcl_big_i})) 'alloc-count) 200) -- true
+
+;; Nine doubling lets share DAG nodes; memoized safety walk keeps bulk execution.
+(set pcl_dbl9 (fn [x] (let a (+ x x)) (let b (+ a a)) (let c (+ b b)) (let d (+ c c)) (let e (+ d d)) (let f (+ e e)) (let g (+ f f)) (let h (+ g g)) (let i (+ h h)) (+ i 1)))
+(at (select {r: (pcl_dbl9 v) from: pcl_t3}) 'r) -- [513 1025 1537]
+(set _ (select {r: (pcl_dbl9 v) from: pcl_big_i}))
+(< (at (.mem.ts (select {r: (pcl_dbl9 v) from: pcl_big_i})) 'alloc-count) 200) -- true
