@@ -33,6 +33,7 @@
 #include "lang/syscmd.h"   /* ray_shell_exit_code */
 #include "ops/ops.h"    /* ray_is_lazy, ray_lazy_materialize */
 #include "ops/internal.h"   /* ray_group_perpart_runs — (.sys.mem) counter */
+#include "ops/cdfuse.h"     /* ray_cd_small_runs — (.sys.mem) counter */
 #include "mem/heap.h"
 #include "mem/sys.h"
 #include "core/block.h"
@@ -1680,6 +1681,9 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
         /* the like conjuncts of a filter matched straight into its
          * selection (ray_like_sym_sel) */
         { "like-sel-runs",       13, ray_string_like_sel_runs() },
+        /* the grouped count-distincts over a selection of few rows that
+         * gathered its rows' pairs (cdfuse.c) */
+        { "cd-small-runs",       13, ray_cd_small_runs() },
         { "sym-map-row-runs",    16, ray_string_sym_map_row_runs() },
         { "sym-map-same-runs",   17, ray_string_sym_map_same_runs() },
         /* the per-code evaluations of a string value of one SYM column and

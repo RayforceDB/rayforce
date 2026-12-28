@@ -1971,6 +1971,208 @@ ray_t* ray_cd_bounded_all(ray_t* val_col, int64_t nrows) {
     return ray_i64(cnt);
 }
 
+/* A row map over the kept rows: the rank of each segment's first kept row
+ * (sel_nsegs + 1 of them), set as c->sel_pre; NULL when memory ran out. */
+static int64_t* cdb_sel_ranks(cdb_ctx_t* c) {
+    int64_t* selpre = (int64_t*)ray_alloc_raw((size_t)(c->sel_nsegs + 1) * sizeof(int64_t));
+    if (!selpre) return NULL;
+    int64_t run = 0;
+    for (int64_t s = 0; s < c->sel_nsegs; s++) {
+        selpre[s] = run;
+        if (c->sel_flg[s] == RAY_SEL_ALL) {
+            int64_t lo = s * RAY_MORSEL_ELEMS;
+            run += c->nrows - lo < RAY_MORSEL_ELEMS ? c->nrows - lo : RAY_MORSEL_ELEMS;
+        } else if (c->sel_flg[s] != RAY_SEL_NONE) {
+            run += c->sel_offs[s + 1] - c->sel_offs[s];
+        }
+    }
+    selpre[c->sel_nsegs] = run;
+    c->sel_pre = selpre;
+    return selpre;
+}
+
+/* The key -> group map over the result's keys grp_keys[0, n_groups), in
+ * khdr (zeroed, kcap keys then kcap tags; kcap a power of two at least
+ * twice n_groups); a repeated key keeps its first group. */
+static void cdb_key_map(cdb_ctx_t* c, void* khdr, uint64_t kcap, ray_t* grp_keys) {
+    int64_t* kk = (int64_t*)khdr;
+    uint32_t* kt = (uint32_t*)(kk + kcap);
+    uint64_t kmask = kcap - 1;
+    const void* gd = ray_data(grp_keys);
+    for (int64_t gi = 0; gi < c->n_groups; gi++) {
+        int64_t k = read_col_i64(gd, gi, grp_keys->type, grp_keys->attrs);
+        uint64_t h = (uint64_t)k * 0x9E3779B97F4A7C15ULL;
+        h ^= h >> 33;
+        uint64_t s = h & kmask;
+        while (kt[s] && kk[s] != k) s = (s + 1) & kmask;
+        if (!kt[s]) { kt[s] = (uint32_t)(gi + 1); kk[s] = k; }   /* a repeat keeps the first */
+    }
+    c->kkeys = kk;
+    c->ktag = kt;
+    c->kmask = kmask;
+}
+
+/* ---- A selection of few rows: gathered, then counted at once ----
+ *
+ * When a selection keeps at most CDB_SMALL_SEL rows, the kernel's
+ * geometry (chunks, tasks and partitions sized by the table's rows) costs
+ * a round of dispatches every chunk over rows it does not keep.  Instead
+ * one dispatch gathers each kept row's group and value (each task its
+ * segments' rows, at their rank), and the pairs are counted in one hash
+ * set: the counts the kernel gives, as it keys the pairs alike. */
+#define CDB_SMALL_SEL 65536
+
+static _Atomic(int64_t) cdb_small_runs_ctr = 0;
+int64_t ray_cd_small_runs(void) {
+    return atomic_load_explicit(&cdb_small_runs_ctr, memory_order_relaxed);
+}
+/* RAY_CD_SMALL=0 (tests) leaves every selection to the kernel. */
+static bool cdb_small_on(void) {
+    const char* e = getenv("RAY_CD_SMALL");
+    return !(e && e[0] == '0');
+}
+
+typedef struct {
+    cdb_ctx_t*     c;
+    const int64_t* tpre;     /* [ntask + 1] kept rows before each task's segments */
+    uint32_t       ntask;
+    int64_t        n_segs;
+    int64_t*       gx;       /* a pair a kept row: group + 1 (0: none), value */
+} cdb_small_ctx_t;
+
+static void cdb_small_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    cdb_small_ctx_t* s = (cdb_small_ctx_t*)vctx;
+    cdb_ctx_t* c = s->c;
+    int64_t kbuf[RAY_MORSEL_ELEMS], xbuf[RAY_MORSEL_ELEMS];
+    static const int64_t zero_gid[RAY_MORSEL_ELEMS];   /* one_group: every row's group */
+    const uint64_t vmask = c->vmask, ng = (uint64_t)c->n_groups;
+    const bool by_key = !c->row_gid && !c->one_group && !c->gid_fn;
+    ray_col_fixed_t kfix, xfix;
+    ray_col_cursor_t kcur, xcur;
+    const bool kenc = by_key && c->key.bound, xenc = c->val.bound;
+    if (kenc) ray_col_cursor_init_lent(&kcur, &c->key.own, &kfix);
+    if (xenc) ray_col_cursor_init_lent(&xcur, &c->val.own, &xfix);
+    for (int64_t t = start; t < end; t++) {
+        const int64_t s0 = s->n_segs * t / s->ntask, s1 = s->n_segs * (t + 1) / s->ntask;
+        if (s0 >= s1 || s->tpre[t] == s->tpre[t + 1]) continue;
+        int64_t* out = s->gx + 2 * s->tpre[t];
+        ray_t* rerr = NULL;
+        int64_t ksi = by_key ? cdb_seek(&c->key, s0 * RAY_MORSEL_ELEMS) : 0;
+        int64_t xsi = cdb_seek(&c->val, s0 * RAY_MORSEL_ELEMS);
+        int64_t klast = 0, glast = -2;
+        for (int64_t seg = s0; seg < s1 && !rerr; seg++) {
+            const uint8_t f = c->sel_flg[seg];
+            if (f == RAY_SEL_NONE) continue;
+            const int64_t m0 = seg * RAY_MORSEL_ELEMS;
+            const int64_t mn = c->nrows - m0 < RAY_MORSEL_ELEMS ? c->nrows - m0 : RAY_MORSEL_ELEMS;
+            const uint16_t* idx = NULL;
+            int64_t ni = mn;
+            if (f != RAY_SEL_ALL) {
+                idx = c->sel_idx + c->sel_offs[seg];
+                ni = c->sel_offs[seg + 1] - c->sel_offs[seg];
+            }
+            /* the kept rows' groups, as cdb_scatter_fn maps them */
+            const int64_t* gb;
+            bool gb_rank = c->sel_pre != NULL;
+            if (c->one_group) {
+                gb = zero_gid;
+            } else if (c->gid_fn) {
+                c->gid_fn(c->gid_ctx, m0, idx, ni, kbuf);
+                gb = kbuf;
+                gb_rank = true;
+            } else if (c->row_gid) {
+                gb = c->sel_pre ? c->row_gid + c->sel_pre[seg] : c->row_gid + m0;
+            } else {
+                if ((rerr = cdb_decode(&c->key, &ksi, m0, mn, kbuf, kenc ? &kcur : NULL)) != NULL) break;
+                for (int64_t j = 0; j < ni; j++) {
+                    int64_t i = idx ? idx[j] : j;
+                    int64_t k = kbuf[i];
+                    if (k != klast || glast == -2) { klast = k; glast = cdb_gid(c, k); }
+                    kbuf[i] = glast;
+                }
+                gb = kbuf;
+            }
+            if ((rerr = cdb_decode(&c->val, &xsi, m0, mn, xbuf, xenc ? &xcur : NULL)) != NULL) break;
+            for (int64_t j = 0; j < ni; j++) {
+                int64_t i = idx ? idx[j] : j;
+                uint64_t g = (uint64_t)(gb_rank ? gb[j] : gb[i]);
+                *out++ = g < ng ? (int64_t)(g + 1) : 0;     /* no group (negative too): 0 */
+                *out++ = (int64_t)((uint64_t)xbuf[i] & vmask);
+            }
+        }
+        if (rerr) ray_scan_fail_note(&c->fail, s0 * RAY_MORSEL_ELEMS, rerr);
+    }
+    if (kenc) ray_col_cursor_free(&kcur);
+    if (xenc) ray_col_cursor_free(&xcur);
+}
+
+/* The small route over `c` (columns open, the key map built, the row map's
+ * ranks set): the counts into odata[n_groups].  NULL, or an owned error. */
+static ray_t* cdb_small_run(cdb_ctx_t* c, int64_t* odata) {
+    ray_pool_t* pool = ray_pool_get();
+    const int64_t n_segs = c->sel_nsegs;
+    const bool par = ray_pool_par_dispatch_ok(pool, c->nrows, 2 * CDB_TASK_ROWS);
+    int64_t ntask = par ? (int64_t)ray_pool_total_workers(pool) * 4 : 1;
+    if (ntask > n_segs) ntask = n_segs;
+    if (ntask < 1) ntask = 1;
+    cdb_small_ctx_t s = { .c = c, .ntask = (uint32_t)ntask, .n_segs = n_segs };
+    int64_t* tpre = (int64_t*)ray_alloc_raw((size_t)(ntask + 1) * sizeof(int64_t));
+    int64_t* gx = NULL;
+    int64_t* hx = NULL;
+    uint64_t* hg = NULL;
+    ray_t* err = NULL;
+    if (!tpre) return ray_error("oom", NULL);
+    /* each task's first kept row */
+    for (int64_t t = 0, run = 0; t <= ntask; t++) {
+        tpre[t] = run;
+        if (t == ntask) break;
+        for (int64_t seg = n_segs * t / ntask; seg < n_segs * (t + 1) / ntask; seg++) {
+            if (c->sel_flg[seg] == RAY_SEL_ALL) {
+                int64_t lo = seg * RAY_MORSEL_ELEMS;
+                run += c->nrows - lo < RAY_MORSEL_ELEMS ? c->nrows - lo : RAY_MORSEL_ELEMS;
+            } else if (c->sel_flg[seg] != RAY_SEL_NONE) {
+                run += c->sel_offs[seg + 1] - c->sel_offs[seg];
+            }
+        }
+    }
+    const int64_t kept = tpre[ntask];
+    uint64_t cap = 16;
+    while (cap < (uint64_t)kept * 2) cap <<= 1;
+    gx = (int64_t*)ray_alloc_raw((size_t)(kept > 0 ? kept : 1) * 2 * sizeof(int64_t));
+    hx = (int64_t*)ray_alloc_raw((size_t)cap * sizeof(int64_t));
+    hg = (uint64_t*)ray_calloc_raw((size_t)cap * sizeof(uint64_t));
+    if (!gx || !hx || !hg) { err = ray_error("oom", NULL); goto out; }
+    s.tpre = tpre;
+    s.gx = gx;
+    atomic_fetch_add_explicit(&cdb_small_runs_ctr, 1, memory_order_relaxed);
+    ray_profile_tick("count-distinct: small selection");
+    uint64_t skips = ray_pool_skips(pool);
+    if (par) ray_pool_dispatch_n(pool, cdb_small_fn, &s, (uint32_t)ntask);
+    else cdb_small_fn(&s, 0, 0, ntask);
+    if (ray_scan_failed(&c->fail)) { err = ray_scan_fail_finish(&c->fail, NULL); goto out; }
+    if (par && ray_pool_skipped(pool, skips)) { err = ray_error("cancel", "interrupted"); goto out; }
+    /* the distinct (value, group) pairs, each counted to its group once */
+    const uint64_t mask = cap - 1;
+    for (int64_t i = 0; i < kept; i++) {
+        const uint64_t g = (uint64_t)gx[2 * i];
+        if (!g) continue;
+        const int64_t x = gx[2 * i + 1];
+        uint64_t h = cdb_hash(x, g) & mask;
+        while (hg[h] && (hg[h] != g || hx[h] != x)) h = (h + 1) & mask;
+        if (hg[h]) continue;
+        hg[h] = g;
+        hx[h] = x;
+        odata[g - 1]++;
+    }
+out:
+    ray_free_raw(tpre);
+    ray_free_raw(gx);
+    ray_free_raw(hx);
+    ray_free_raw(hg);
+    return err;
+}
+
 static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
                         const int64_t* row_gid, ray_cd_gid_fn gid_fn, const void* gid_ctx,
                         ray_t* const* keys, int nkeys,
@@ -2005,6 +2207,38 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
     if (n_groups > 0) memset(odata, 0, (size_t)n_groups * sizeof(int64_t));
     if (n_groups == 0 || nrows == 0) {
         cdb_col_close(&c.key); cdb_col_close(&c.val);
+        return out;
+    }
+
+    if (sel && ray_rowsel_meta(sel)->total_pass <= CDB_SMALL_SEL && cdb_small_on()) {
+        ray_rowsel_t* sm = ray_rowsel_meta(sel);
+        int64_t sn = (nrows + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS;
+        c.row_gid = row_gid;
+        c.gid_fn = gid_fn;
+        c.gid_ctx = gid_ctx;
+        c.n_groups = n_groups;
+        c.nrows = nrows;
+        c.vmask = c.val.narrow ? UINT32_MAX : UINT64_MAX;
+        c.sel_flg = ray_rowsel_flags(sel);
+        c.sel_offs = ray_rowsel_offsets(sel);
+        c.sel_idx = ray_rowsel_idx(sel);
+        c.sel_nsegs = sm->n_segs < sn ? sm->n_segs : sn;
+        bool by_key = !row_gid && !gid_fn && !one_group;
+        uint64_t kcap = 16;
+        if (by_key) while (kcap < (uint64_t)n_groups * 2) kcap <<= 1;
+        void* khdr = by_key ? ray_calloc_raw((size_t)kcap * (sizeof(int64_t) + sizeof(uint32_t))) : NULL;
+        int64_t* selpre = row_gid ? cdb_sel_ranks(&c) : NULL;
+        ray_t* serr = NULL;
+        if ((by_key && !khdr) || (row_gid && !selpre)) serr = ray_error("oom", NULL);
+        else {
+            if (by_key) cdb_key_map(&c, khdr, kcap, grp_keys);
+            serr = cdb_small_run(&c, odata);
+        }
+        ray_free_raw(khdr);
+        ray_free_raw(selpre);
+        cdb_col_close(&c.key);
+        cdb_col_close(&c.val);
+        if (serr) { ray_release(out); return serr; }
         return out;
     }
 
@@ -2089,39 +2323,10 @@ static ray_t* cdb_bounded_run(ray_t* tbl, ray_t* key_col, ray_t* grp_keys,
     }
     c.plist = plist;
     if (row_gid && c.sel_flg) {
-        /* a row map over the kept rows: rank of the first kept row of each segment */
-        selpre = (int64_t*)ray_alloc_raw((size_t)(c.sel_nsegs + 1) * sizeof(int64_t));
+        selpre = cdb_sel_ranks(&c);
         if (!selpre) { err = ray_error("oom", NULL); goto done; }
-        int64_t run = 0;
-        for (int64_t s = 0; s < c.sel_nsegs; s++) {
-            selpre[s] = run;
-            if (c.sel_flg[s] == RAY_SEL_ALL) {
-                int64_t lo = s * RAY_MORSEL_ELEMS;
-                run += nrows - lo < RAY_MORSEL_ELEMS ? nrows - lo : RAY_MORSEL_ELEMS;
-            } else if (c.sel_flg[s] != RAY_SEL_NONE) {
-                run += c.sel_offs[s + 1] - c.sel_offs[s];
-            }
-        }
-        selpre[c.sel_nsegs] = run;
-        c.sel_pre = selpre;
     }
-    if (by_key) {
-        int64_t* kk = (int64_t*)khdr;
-        uint32_t* kt = (uint32_t*)(kk + kcap);
-        uint64_t kmask = kcap - 1;
-        const void* gd = ray_data(grp_keys);
-        for (int64_t gi = 0; gi < n_groups; gi++) {
-            int64_t k = read_col_i64(gd, gi, grp_keys->type, grp_keys->attrs);
-            uint64_t h = (uint64_t)k * 0x9E3779B97F4A7C15ULL;
-            h ^= h >> 33;
-            uint64_t s = h & kmask;
-            while (kt[s] && kk[s] != k) s = (s + 1) & kmask;
-            if (!kt[s]) { kt[s] = (uint32_t)(gi + 1); kk[s] = k; }   /* a repeat keeps the first */
-        }
-        c.kkeys = kk;
-        c.ktag = kt;
-        c.kmask = kmask;
-    }
+    if (by_key) cdb_key_map(&c, khdr, kcap, grp_keys);
 
     if (nkeys > 0) {   /* the map's key columns, for the read-ahead */
         c.gkeys = (cdb_col_t*)ray_calloc_raw((size_t)nkeys * sizeof(cdb_col_t));
