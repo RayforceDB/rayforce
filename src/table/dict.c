@@ -855,6 +855,31 @@ ray_t* ray_dict_upsert(ray_t* d, ray_t* key_atom, ray_t* val) {
     return d;
 }
 
+ray_t* ray_dict_set_at(ray_t* d, int64_t idx, ray_t* val) {
+    if (!d || RAY_IS_ERR(d) || d->type != RAY_DICT) {
+        if (d && !RAY_IS_ERR(d)) ray_release(d);
+        return d && RAY_IS_ERR(d) ? d : ray_error("type", "dict set: target must be a dict");
+    }
+    if (!val || RAY_IS_ERR(val)) {
+        ray_release(d);
+        return val ? val : ray_error("type", "dict set: value is null");
+    }
+    ray_t* vals = ray_dict_vals(d);
+    if (!vals || idx < 0 || idx >= vals->len) {
+        ray_release(d);
+        return ray_error("domain", "dict set: index out of range");
+    }
+    ray_t* dc = ray_cow(d);
+    if (!dc || RAY_IS_ERR(dc)) {
+        ray_release(d);
+        return dc ? dc : ray_error("oom", NULL);
+    }
+    d = dc;
+    ray_t* err = dict_write_at(d, NULL, val, idx);
+    if (err) { ray_release(d); return err; }
+    return d;
+}
+
 /* --------------------------------------------------------------------------
  * ray_dict_upsert_sole — ray_dict_upsert into the dict itself.
  *

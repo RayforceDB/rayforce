@@ -51,6 +51,9 @@ static inline ray_t** ray_dict_slots(ray_t* d) {
  * `key_atom` may be of any atom type matching the keys vector. */
 int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom);
 
+/* Replace the value at an existing dictionary index (COW; consumes d; val retained). */
+ray_t* ray_dict_set_at(ray_t* d, int64_t idx, ray_t* val);
+
 /* ray_dict_upsert written into d itself, for a dict every reference to which
  * is the caller's (shown alone by the caller): never copied, never consumed.
  * NULL on success; an owned error otherwise, d holding the pairs it held. */

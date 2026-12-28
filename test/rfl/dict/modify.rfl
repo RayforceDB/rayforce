@@ -17,3 +17,24 @@
 (modify 42 'a + 1) !- type
 (modify dm_d 'a) !- arity
 (modify dm_d 'a + 1 2) !- arity
+;; Repeated keys, missing key after valid update, callback error, empty key vector
+(modify dm_d [a a] + 10) -- {a:21 b:2 c:3}
+(modify dm_d [a missing] + 1) !- domain
+(at dm_d 'a) -- 1
+(try (modify dm_d [a b] (fn [x y] (if (== x 2) (raise "boom") (+ x y))) 10) (fn [e] e)) -- "boom"
+(at dm_d 'a) -- 1
+(modify dm_d (as 'SYM []) + 1) -- {a:1 b:2 c:3}
+(modify dm_d (as 'SYM []) 42) !- type
+;; Table callback shape validation
+(modify dm_t 'v take 1) !- domain
+(modify dm_t 'v concat [30 40]) !- domain
+(modify dm_t 'v sum) !- type
+;; Direct binary callback stays vectorized on large tables
+(set dm_big (table [k v] (list (til 65536) (til 65536))))
+(set _ (modify dm_big 'v + 5))
+(sum (at (modify dm_big 'v + 5) 'v)) -- (sum (+ (til 65536) 5))
+(< (at (.mem.ts (modify dm_big 'v + 5)) 'alloc-count) 200) -- true
+;; Full update on a 4,096-key dictionary
+(set dm_k (til 4096))
+(set dm_4k (dict dm_k (til 4096)))
+(sum (value (modify dm_4k dm_k + 1))) -- (sum (+ (til 4096) 1))
