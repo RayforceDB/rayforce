@@ -35,8 +35,8 @@
 (set exp pcl_saved_exp)
 (at (select {v: v from: (table [exp v] (list [9 9 9] [-1.0 0.0 1.0])) where: (> (pcl_exp_clo v) 1.5)}) 'v) -- [1.0]
 
-;; 3. Static (type x) / (== ...) / (in ...) / constant-if folding inside helpers.
-(set pcl_lift (do (let ty type) (let eq ==) (let mem in) (let cast as) (let isnull nil?) (let err raise) (let core (fn [x] (let a (abs x)) (let h (exp (* 0.5 a))) (let he (* (* 0.5 h) h)) (+ he (/ 0.25 he)))) (fn [x] (let kind (ty x)) (if (mem kind ['f64 'F64]) (if (isnull x) 0Nf (core x)) (if (mem kind ['b8 'u8 'i16 'i32 'i64 'f32 'B8 'U8 'I16 'I32 'I64 'F32]) (do (let fx (cast 'F64 x)) (if (isnull fx) 0Nf (core fx))) (err "expected numeric"))))))
+;; 3. Shape-invariant (type x) folding inside helpers (only when scalar and vector agree).
+(set pcl_lift (do (let ty type) (let eq ==) (let mem in) (let cast as) (let isnull nil?) (let err raise) (let core (fn [x] (let a (abs x)) (let h (exp (* 0.5 a))) (let he (* (* 0.5 h) h)) (+ he (/ 0.25 he)))) (fn [x] (if (mem (ty x) ['f64 'F64]) (if (isnull x) 0Nf (core x)) (if (mem (ty x) ['b8 'u8 'i16 'i32 'i64 'f32 'B8 'U8 'I16 'I32 'I64 'F32]) (do (let fx (cast 'F64 x)) (if (isnull fx) 0Nf (core fx))) (err "expected numeric"))))))
 (nil? (at (select {r: (pcl_lift v) from: (table [v] (enlist [0.0 0Nf]))}) 'r)) -- [false true]
 (at (select {r: (pcl_lift v) from: (table [v] (enlist (as 'I32 [0 0Ni])))}) 'r) -- [1.0 0Nf]
 (at (select {r: (pcl_lift v) from: (table [v] (enlist (as 'F32 [0.0 0Ne])))}) 'r) -- [1.0 0Nf]
@@ -44,7 +44,37 @@
 (at (select {v: v from: (table [v] (enlist [0.0 1.0 -1.0])) where: (> (pcl_lift v) 1.2)}) 'v) -- [1.0 -1.0]
 (try (select {r: (pcl_lift v) from: (table [v] (enlist ["a" "b"]))}) (fn [e] e)) -- "expected numeric"
 
+;; Scalar-vs-vector type dispatch must NOT be conflated by static folding.
+(set pcl_tv (fn [x] (if (== (type x) 'I64) (+ x 10) (+ x 20))))
+(at (update {r: (pcl_tv v) from: (table [v] (enlist [1 2 3]))}) 'r) -- [11 12 13]
+(at (select {v: v from: (table [v] (enlist [1 2 3])) where: (> (pcl_tv v) 15)}) 'v) -- []
+
+;; Unused initializer with error must run eagerly (not be dropped by DAG lowering).
+(set pcl_bad (fn [x] (let check (+ [1 2] [1 2 3])) (+ x 1)))
+(select {v: v from: (table [v] (enlist [1 2 3])) where: (> (pcl_bad v) 2)}) !- length
+
+;; Non-callable capture shadowing a global builtin must error, never call the global.
+(set pcl_shadow_abs (do (let abs 5) (fn [x] (abs x))))
+(select {v: v from: (table [v] (enlist [1 2 3])) where: (> (pcl_shadow_abs v) 1)}) !- type
+
+;; Rebinding a captured alias itself must not affect the closure.
+(set pcl_alias_e exp)
+(set pcl_alias_clo (do (let e pcl_alias_e) (fn [x] (e x))))
+(set pcl_alias_e neg)
+(at (select {v: v from: (table [v] (enlist [-1.0 0.0 1.0])) where: (> (pcl_alias_clo v) 1.5)}) 'v) -- [1.0]
+
 ;; 4. Non-inlinable closure capturing a vector falls back cleanly.
 (set pcl_vec_clo (do (let arr [10 20]) (fn [x] (+ x (first arr)))))
 (at (select {r: (pcl_vec_clo v) from: (table [v] (enlist [1 2 3]))}) 'r) -- [11 12 13]
 (at (select {v: v from: (table [v] (enlist [1 2 3])) where: (> (pcl_vec_clo v) 11)}) 'v) -- [2 3]
+
+;; 5. Allocation guards proving DAG lowering occurs (including dotted helpers).
+(set pcl_big (table [v] (enlist (* 0.0001 (as 'F64 (til 10000))))))
+(set pcl_big_i (table [v] (enlist (til 10000))))
+(set mathh.zz (fn [x] (+ x 1)))
+(set _ (select {r: (pcl_cosh v) from: pcl_big}))
+(< (at (.mem.ts (select {r: (pcl_cosh v) from: pcl_big})) 'alloc-count) 500) -- true
+(set _ (select {v: v from: pcl_big where: (> (pcl_lift v) 1.2)}))
+(< (at (.mem.ts (select {v: v from: pcl_big where: (> (pcl_lift v) 1.2)})) 'alloc-count) 500) -- true
+(set _ (select {r: (mathh.zz v) from: pcl_big_i}))
+(< (at (.mem.ts (select {r: (mathh.zz v) from: pcl_big_i})) 'alloc-count) 500) -- true

@@ -2170,12 +2170,9 @@ static const dag_binary_entry_t* binary_entry_of_clo(ray_t* fn) {
 
 static inline __attribute__((always_inline))
 const dag_binary_entry_t* binary_entry_of(ray_t* fn, int64_t sym_id, ray_t* tbl) {
-    if (!fn || (fn->type != RAY_BINARY && fn->type != RAY_VARY)) return NULL;
-    /* a variadic builtin's unary place reads past every binary place; the
-     * mark 0 wraps past them too */
-    size_t i = (size_t)fn->aux[15] >> RAY_FNQ_LOWER_SHIFT;
-    if (i - 1 >= (size_t)DAG_N_BINARY - 1) return NULL;
-    const dag_binary_entry_t* e = &k_dag_binary[i];
+    const dag_binary_entry_t* e = binary_entry_of_clo(fn);
+    if (!e) return NULL;
+    size_t i = (size_t)(e - k_dag_binary);
     return dag_head_lowers(sym_id, tbl, i, false) ? e : NULL;
 }
 
@@ -2198,37 +2195,29 @@ static dag_binary_ctor resolve_binary_dag(int64_t sym_id, ray_t* tbl) {
 
 /* resolve_unary_entry_fn for a head that holds no unary builtin: a
  * variadic builtin's place, when it is marked RAY_FNQ_LOWER_UNARY. */
-static __attribute__((noinline, cold))
-const dag_unary_entry_t* resolve_vary_unary_entry(ray_t* fn, int64_t sym_id, ray_t* tbl) {
-    if (fn->type != RAY_VARY || !(fn->aux[15] & RAY_FNQ_LOWER_UNARY)) return NULL;
-    int i = (fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT;
-    if (!i || i >= DAG_N_UNARY) return NULL;
-    return dag_head_lowers(sym_id, tbl, i, true) ? &k_dag_unary[i] : NULL;
-}
-
-/* binary_entry_of for a head of one argument (k_dag_unary): a unary
- * builtin, or a variadic one marked RAY_FNQ_LOWER_UNARY.  Its callers ask
- * only of a call of one argument. */
 static const dag_unary_entry_t* unary_entry_of_clo(ray_t* fn) {
     if (!fn) return NULL;
-    if (fn->type != RAY_UNARY) {
-        if (fn->type != RAY_VARY || !(fn->aux[15] & RAY_FNQ_LOWER_UNARY)) return NULL;
-        int i = (fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT;
-        if (!i || i >= DAG_N_UNARY) return NULL;
-        return &k_dag_unary[i];
-    }
+    if (fn->type != RAY_UNARY &&
+        (fn->type != RAY_VARY || !(fn->aux[15] & RAY_FNQ_LOWER_UNARY)))
+        return NULL;
     int i = (fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT;
     if (!i || i >= DAG_N_UNARY) return NULL;
     return &k_dag_unary[i];
 }
 
+static __attribute__((noinline, cold))
+const dag_unary_entry_t* resolve_vary_unary_entry(ray_t* fn, int64_t sym_id, ray_t* tbl) {
+    const dag_unary_entry_t* e = unary_entry_of_clo(fn);
+    if (!e) return NULL;
+    return dag_head_lowers(sym_id, tbl, (size_t)(e - k_dag_unary), true) ? e : NULL;
+}
+
 static const dag_unary_entry_t* resolve_unary_entry_fn(ray_t* fn, int64_t sym_id, ray_t* tbl) {
     if (!fn) return NULL;
     if (fn->type != RAY_UNARY) return resolve_vary_unary_entry(fn, sym_id, tbl);
-    int i = (fn->aux[15] & RAY_FNQ_LOWER) >> RAY_FNQ_LOWER_SHIFT;
-    if (!i || i >= DAG_N_UNARY) return NULL;
-    const dag_unary_entry_t* e = &k_dag_unary[i];
-    return dag_head_lowers(sym_id, tbl, i, true) ? e : NULL;
+    const dag_unary_entry_t* e = unary_entry_of_clo(fn);
+    if (!e) return NULL;
+    return dag_head_lowers(sym_id, tbl, (size_t)(e - k_dag_unary), true) ? e : NULL;
 }
 
 static const dag_unary_entry_t* resolve_unary_entry(int64_t sym_id, ray_t* tbl) {
@@ -3523,7 +3512,7 @@ static ray_op_t* cexpr_env_lookup(ray_graph_t* g, int64_t sym) {
     return NULL;
 }
 
-#define CEXPR_ENV_MAX 64
+#define CEXPR_ENV_MAX 32
 
 static bool cexpr_env_push(ray_graph_t* g, int64_t sym, ray_op_t* node) {
     if (g->cexpr_env_top >= CEXPR_ENV_MAX) return false;
@@ -4159,21 +4148,15 @@ compile_if_typed(ray_graph_t* g, ray_t** a, int64_t nargs, ray_op_t* c, ray_op_t
     return r;
 }
 
-static bool op_const_bool_val(ray_graph_t* g, ray_op_t* op, bool* out) {
-    if (!op || op->opcode != OP_CONST || op->out_type != RAY_BOOL) return false;
-    ray_op_ext_t* x = find_ext(g, op->id);
-    if (!x || !x->literal || x->literal->type != -RAY_BOOL) return false;
-    *out = x->literal->b8 != 0;
-    return true;
-}
+static bool try_fold_shape_invariant_type_test(ray_graph_t* g, ray_t* cond, bool* out);
 
 static ray_op_t* compile_if_chain_dag(ray_graph_t* g, ray_t** a, int64_t nargs) {
     if (nargs == 1) return compile_expr_dag(g, a[0]);
+    bool tval = false;
+    if (g->cexpr_helper_depth > 0 && try_fold_shape_invariant_type_test(g, a[0], &tval))
+        return tval ? compile_expr_dag(g, a[1]) : compile_if_chain_dag(g, a + 2, nargs - 2);
     ray_op_t* c = compile_expr_dag(g, a[0]);
     if (!c) return NULL;
-    bool cval = false;
-    if (g->cexpr_helper_depth > 0 && op_const_bool_val(g, c, &cval))
-        return cval ? compile_expr_dag(g, a[1]) : compile_if_chain_dag(g, a + 2, nargs - 2);
     uint32_t c_id = c->id;
     if_cond_link_t** conds = &g_if_conds;
     if_cond_link_t link = { a[0], g->table, *conds };
@@ -5271,42 +5254,301 @@ static bool dag_closure_inlinable(ray_t* gv) {
     return true;
 }
 
-/* Compile a sequence of `(let var val)` statements followed by a tail expr. */
+/* Resolve a call head inside a helper/closure body for safety checks and
+ * shape-invariant type-test folding. */
+static ray_t* dag_let_seq_head_fn(ray_t* closure, int64_t sym_id) {
+    if (closure) {
+        ray_t* cv = ray_dict_probe_sym_borrowed(closure, sym_id);
+        if (cv) {
+            if (!(cv->type >= RAY_LAMBDA && cv->type <= RAY_VARY) ||
+                (cv->attrs & RAY_FN_SPECIAL_FORM))
+                return NULL;
+            return cv;
+        }
+    }
+    return ray_env_get_compiled(sym_id);
+}
+
+static bool dag_let_seq_is_type_call(ray_t* closure, ray_t* expr, int64_t* sym_out) {
+    if (!expr || expr->type != RAY_LIST || ray_len(expr) != 2) return false;
+    ray_t** e = (ray_t**)ray_data(expr);
+    if (!e[0] || e[0]->type != -RAY_SYM || (e[0]->attrs & ATTR_QUOTED)) return false;
+    if (!e[1] || e[1]->type != -RAY_SYM || (e[1]->attrs & ATTR_QUOTED) ||
+        ray_sym_is_reserved(e[1]->i64))
+        return false;
+    ray_t* fn = dag_let_seq_head_fn(closure, e[0]->i64);
+    if (!fn || fn->type != RAY_UNARY ||
+        (const void*)(uintptr_t)fn->i64 != (const void*)ray_type_fn)
+        return false;
+    *sym_out = e[1]->i64;
+    return true;
+}
+
+static bool dag_let_seq_is_type_test(ray_t* closure, ray_t* expr,
+                                     int64_t* sym_out, bool* is_eq_out, ray_t** rhs_out) {
+    if (!expr || expr->type != RAY_LIST || ray_len(expr) != 3) return false;
+    ray_t** e = (ray_t**)ray_data(expr);
+    if (!e[0] || e[0]->type != -RAY_SYM || (e[0]->attrs & ATTR_QUOTED)) return false;
+    ray_t* fn = dag_let_seq_head_fn(closure, e[0]->i64);
+    if (!fn || fn->type != RAY_BINARY) return false;
+    const void* fp = (const void*)(uintptr_t)fn->i64;
+    if (fp == (const void*)ray_eq_fn) {
+        if (dag_let_seq_is_type_call(closure, e[1], sym_out) &&
+            e[2] && e[2]->type == -RAY_SYM && (e[2]->attrs & ATTR_QUOTED)) {
+            *is_eq_out = true;
+            *rhs_out = e[2];
+            return true;
+        }
+        if (dag_let_seq_is_type_call(closure, e[2], sym_out) &&
+            e[1] && e[1]->type == -RAY_SYM && (e[1]->attrs & ATTR_QUOTED)) {
+            *is_eq_out = true;
+            *rhs_out = e[1];
+            return true;
+        }
+        return false;
+    }
+    if (fp == (const void*)ray_in_eval_fn) {
+        if (dag_let_seq_is_type_call(closure, e[1], sym_out) &&
+            e[2] && e[2]->type == RAY_SYM) {
+            *is_eq_out = false;
+            *rhs_out = e[2];
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+static bool try_fold_shape_invariant_type_test(ray_graph_t* g, ray_t* cond, bool* out) {
+    int64_t sym_id = 0;
+    bool is_eq = false;
+    ray_t* rhs = NULL;
+    if (!dag_let_seq_is_type_test(g->cexpr_closure, cond, &sym_id, &is_eq, &rhs))
+        return false;
+    ray_op_t* env_node = cexpr_env_lookup(g, sym_id);
+    if (!env_node) return false;
+    int8_t t = dag_operand_type(g, env_node);
+    if (RAY_IS_PARTED(t)) t = (int8_t)RAY_PARTED_BASETYPE(t);
+    switch (t) {
+    case RAY_BOOL: case RAY_U8: case RAY_I16: case RAY_I32: case RAY_I64:
+    case RAY_F32: case RAY_F64:
+    case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_TIMESPAN:
+    case RAY_SYM: case RAY_STR: case RAY_GUID:
+        break;
+    default:
+        return false;
+    }
+    const char* sname = ray_type_name((int8_t)-t);
+    const char* vname = ray_type_name(t);
+    int64_t sid = ray_sym_find(sname, strlen(sname));
+    int64_t vid = ray_sym_find(vname, strlen(vname));
+    if (sid < 0 || vid < 0) return false;
+    bool res_s = false, res_v = false;
+    if (is_eq) {
+        res_s = (rhs->i64 == sid);
+        res_v = (rhs->i64 == vid);
+    } else {
+        for (int64_t i = 0; i < rhs->len; i++) {
+            int64_t x = ray_read_sym(ray_data(rhs), i, RAY_SYM, rhs->attrs);
+            if (x == sid) res_s = true;
+            if (x == vid) res_v = true;
+        }
+    }
+    /* Only fold when scalar and vector evaluation agree completely. */
+    if (res_s != res_v) return false;
+    *out = res_s;
+    return true;
+}
+
+static bool dag_ast_mentions_sym(ray_t* e, int64_t sym_id, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) return !(e->attrs & ATTR_QUOTED) && e->i64 == sym_id;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    int64_t n = ray_len(e);
+    ray_t** es = (ray_t**)ray_data(e);
+    if (n >= 1 && es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
+        ray_t* hs = ray_sym_str(es[0]->i64);
+        if (hs && ray_str_len(hs) == 5 && memcmp(ray_str_ptr(hs), "quote", 5) == 0)
+            return false;
+        if (hs && ray_str_len(hs) == 2 && memcmp(ray_str_ptr(hs), "fn", 2) == 0)
+            return false;
+    }
+    for (int64_t i = 0; i < n; i++) {
+        if (dag_ast_mentions_sym(es[i], sym_id, depth + 1)) return true;
+    }
+    return false;
+}
+
+static bool dag_let_seq_head_unsafe(ray_t* closure, int64_t sym_id) {
+    static const char* const unsafe[] = {
+        "in", "not-in", "lag", "lead", "deltas", "ratios", "fills",
+        "sums", "avgs", "mins", "maxs", "prds", "differ",
+        "msum", "mavg", "mmin", "mmax", "mcount", "mvar", "mdev",
+        "rank", "xrank", "reverse", "asc", "desc", "iasc", "idesc",
+        "distinct", "first", "last", "at", "take", "drop", "rotate",
+        "cut", "where", "group", "concat", "raze", "til", "count",
+        "bin", "binr", "within", "filter", "map", "pmap",
+        "fold", "fold-left", "fold-right", "fold-while",
+        "scan", "scan-left", "scan-right", "prior", "apply",
+        "set", "alter", "raise", "try", "eval", "while", "times", "return",
+    };
+    ray_t* hs = ray_sym_str(sym_id);
+    if (hs) {
+        size_t hl = ray_str_len(hs);
+        const char* hp = ray_str_ptr(hs);
+        for (size_t i = 0; i < sizeof unsafe / sizeof *unsafe; i++) {
+            if (strlen(unsafe[i]) == hl && memcmp(hp, unsafe[i], hl) == 0)
+                return true;
+        }
+    }
+    ray_t* fn = dag_let_seq_head_fn(closure, sym_id);
+    if (fn && fn->type == RAY_BINARY) {
+        const void* fp = (const void*)(uintptr_t)fn->i64;
+        if (fp == (const void*)ray_in_eval_fn || fp == (const void*)ray_not_in_fn)
+            return true;
+    }
+    return false;
+}
+
 static int expr_contains_agg(ray_t* expr);
+static bool dag_let_seq_expr_safe(ray_t* closure, ray_t* e, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return true;
+    int64_t n = ray_len(e);
+    if (n == 0) return true;
+    if (expr_contains_agg(e)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
+        ray_t* hs = ray_sym_str(es[0]->i64);
+        if (hs && ray_str_len(hs) == 5 && memcmp(ray_str_ptr(hs), "quote", 5) == 0)
+            return true;
+        if (hs && ray_str_len(hs) == 2 && memcmp(ray_str_ptr(hs), "fn", 2) == 0)
+            return false;
+        int64_t dummy_sym = 0;
+        bool dummy_eq = false;
+        ray_t* dummy_rhs = NULL;
+        if (dag_let_seq_is_type_test(closure, e, &dummy_sym, &dummy_eq, &dummy_rhs))
+            return true;
+        if (dag_let_seq_head_unsafe(closure, es[0]->i64))
+            return false;
+        if (hs && ray_str_len(hs) == 2 && memcmp(ray_str_ptr(hs), "do", 2) == 0 && n > 2) {
+            for (int64_t i = 1; i < n - 1; i++) {
+                ray_t* st = es[i];
+                if (!st || st->type != RAY_LIST || ray_len(st) != 3) return false;
+                ray_t** se = (ray_t**)ray_data(st);
+                if (!se[0] || se[0]->type != -RAY_SYM || (se[0]->attrs & ATTR_QUOTED)) return false;
+                ray_t* ls = ray_sym_str(se[0]->i64);
+                if (!ls || ray_str_len(ls) != 3 || memcmp(ray_str_ptr(ls), "let", 3) != 0)
+                    return false;
+                if (!se[1] || se[1]->type != -RAY_SYM || (se[1]->attrs & ATTR_QUOTED) ||
+                    ray_sym_is_reserved(se[1]->i64))
+                    return false;
+                if (!dag_let_seq_expr_safe(closure, se[2], depth + 1)) return false;
+                bool used = false;
+                for (int64_t j = i + 1; j < n && !used; j++)
+                    used = dag_ast_mentions_sym(es[j], se[1]->i64, 0);
+                if (!used) return false;
+            }
+            return dag_let_seq_expr_safe(closure, es[n - 1], depth + 1);
+        }
+        ray_t* fn = dag_let_seq_head_fn(closure, es[0]->i64);
+        if (fn && fn->type == RAY_LAMBDA && !LAMBDA_TRUSTED(fn)) {
+            ray_t* body = QBODY(fn);
+            if (!body || body->type != RAY_LIST || ray_len(body) < 1) return false;
+            ray_t** bs = (ray_t**)ray_data(body);
+            int64_t bn = ray_len(body);
+            ray_t* sub_clo = LAMBDA_CLOSURE(fn);
+            for (int64_t i = 0; i < bn - 1; i++) {
+                ray_t* st = bs[i];
+                if (!st || st->type != RAY_LIST || ray_len(st) != 3) return false;
+                ray_t** se = (ray_t**)ray_data(st);
+                if (!se[0] || se[0]->type != -RAY_SYM || (se[0]->attrs & ATTR_QUOTED)) return false;
+                ray_t* ls = ray_sym_str(se[0]->i64);
+                if (!ls || ray_str_len(ls) != 3 || memcmp(ray_str_ptr(ls), "let", 3) != 0)
+                    return false;
+                if (!dag_let_seq_expr_safe(sub_clo, se[2], depth + 1)) return false;
+            }
+            if (!dag_let_seq_expr_safe(sub_clo, bs[bn - 1], depth + 1)) return false;
+        }
+    }
+    for (int64_t i = 1; i < n; i++) {
+        if (!dag_let_seq_expr_safe(closure, es[i], depth + 1)) return false;
+    }
+    return true;
+}
+
+static bool dag_let_seq_body_ok(ray_t* closure, ray_t** stmts, int64_t nstmts) {
+    if (nstmts <= 0) return false;
+    if (nstmts == 1) return dag_let_seq_expr_safe(closure, stmts[0], 0);
+    for (int64_t i = 0; i < nstmts - 1; i++) {
+        ray_t* s = stmts[i];
+        if (!s || s->type != RAY_LIST || ray_len(s) != 3) return false;
+        ray_t** se = (ray_t**)ray_data(s);
+        if (!se[0] || se[0]->type != -RAY_SYM || (se[0]->attrs & ATTR_QUOTED)) return false;
+        ray_t* hs = ray_sym_str(se[0]->i64);
+        if (!hs || ray_str_len(hs) != 3 || memcmp(ray_str_ptr(hs), "let", 3) != 0)
+            return false;
+        if (closure && ray_dict_probe_sym_borrowed(closure, se[0]->i64))
+            return false;
+        if (!se[1] || se[1]->type != -RAY_SYM || (se[1]->attrs & ATTR_QUOTED) ||
+            ray_sym_is_reserved(se[1]->i64))
+            return false;
+        if (!dag_let_seq_expr_safe(closure, se[2], 0)) return false;
+        bool used = false;
+        for (int64_t j = i + 1; j < nstmts && !used; j++)
+            used = dag_ast_mentions_sym(stmts[j], se[1]->i64, 0);
+        if (!used) return false;
+    }
+    return dag_let_seq_expr_safe(closure, stmts[nstmts - 1], 0);
+}
+
+static void dag_mark_reachable(ray_graph_t* g, uint32_t id, uint8_t* seen) {
+    if (id == RAY_OP_NONE || id >= g->node_count || seen[id]) return;
+    seen[id] = 1;
+    ray_op_t* op = &g->nodes[id];
+    if (op->arity >= 1) dag_mark_reachable(g, op->in_id[0], seen);
+    if (op->arity >= 2) dag_mark_reachable(g, op->in_id[1], seen);
+    ray_op_ext_t* x = find_ext(g, id);
+    if (x && x->third_in != RAY_OP_NONE) dag_mark_reachable(g, x->third_in, seen);
+}
+
+static bool dag_all_reachable(ray_graph_t* g, uint32_t root_id,
+                              const uint32_t* ids, int count) {
+    if (count <= 0) return true;
+    uint32_t n = g->node_count;
+    uint8_t stack_buf[256];
+    ray_t* hdr = NULL;
+    uint8_t* seen = stack_buf;
+    if (n <= sizeof(stack_buf)) {
+        memset(stack_buf, 0, n);
+    } else {
+        hdr = ray_alloc_zeroed(n);
+        if (!hdr || RAY_IS_ERR(hdr)) {
+            if (hdr) ray_error_free(hdr);
+            return false;
+        }
+        seen = (uint8_t*)ray_data(hdr);
+    }
+    dag_mark_reachable(g, root_id, seen);
+    bool ok = true;
+    for (int i = 0; i < count; i++) {
+        if (ids[i] >= n || !seen[ids[i]]) { ok = false; break; }
+    }
+    if (hdr) ray_free(hdr);
+    return ok;
+}
+
+/* Compile a sequence of `(let var val)` statements followed by a tail expr. */
 static ray_op_t* compile_let_seq_dag(ray_graph_t* g, ray_t** stmts, int64_t nstmts) {
     if (nstmts <= 0) return NULL;
     if (nstmts == 1) return compile_expr_dag(g, stmts[0]);
+    if (!dag_let_seq_body_ok(g->cexpr_closure, stmts, nstmts)) return NULL;
+    uint32_t val_ids[CEXPR_ENV_MAX];
     int pushed = 0;
     for (int64_t i = 0; i < nstmts - 1; i++) {
-        ray_t* s = stmts[i];
-        if (!s || s->type != RAY_LIST || ray_len(s) != 3) {
-            cexpr_env_pop(g, pushed);
-            return NULL;
-        }
-        ray_t** se = (ray_t**)ray_data(s);
-        if (!se[0] || se[0]->type != -RAY_SYM || (se[0]->attrs & ATTR_QUOTED)) {
-            cexpr_env_pop(g, pushed);
-            return NULL;
-        }
-        ray_t* hs = ray_sym_str(se[0]->i64);
-        if (!hs || ray_str_len(hs) != 3 || memcmp(ray_str_ptr(hs), "let", 3) != 0) {
-            cexpr_env_pop(g, pushed);
-            return NULL;
-        }
+        ray_t** se = (ray_t**)ray_data(stmts[i]);
         if (cexpr_env_lookup(g, se[0]->i64) ||
-            (g->cexpr_closure && ray_dict_probe_sym_borrowed(g->cexpr_closure, se[0]->i64)) ||
             (g->cexpr_helper_depth > 0 && ray_env_get_lexical_local_callee(se[0]->i64))) {
-            cexpr_env_pop(g, pushed);
-            return NULL;
-        }
-        if (!se[1] || se[1]->type != -RAY_SYM || (se[1]->attrs & ATTR_QUOTED) ||
-            ray_sym_is_reserved(se[1]->i64)) {
-            cexpr_env_pop(g, pushed);
-            return NULL;
-        }
-        /* Keep multi-statement helpers that aggregate inside `let` on the
-         * existing evaluator/spread path (#1576, #2263, #3180). */
-        if (expr_contains_agg(se[2])) {
             cexpr_env_pop(g, pushed);
             return NULL;
         }
@@ -5315,10 +5557,14 @@ static ray_op_t* compile_let_seq_dag(ray_graph_t* g, ray_t** stmts, int64_t nstm
             cexpr_env_pop(g, pushed);
             return NULL;
         }
-        pushed++;
+        val_ids[pushed++] = val_op->id;
     }
     ray_op_t* res = compile_expr_dag(g, stmts[nstmts - 1]);
     cexpr_env_pop(g, pushed);
+    if (!res) return NULL;
+    /* Ensure every initializer contributes to the compiled DAG (dead ones
+     * must fall back to the evaluator so errors are preserved eagerly). */
+    if (!dag_all_reachable(g, res->id, val_ids, pushed)) return NULL;
     return res;
 }
 
@@ -5596,7 +5842,14 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             if (cexpr_env_lookup(g, head->i64)) return NULL;
             if (g->cexpr_closure) {
                 ray_t* cv = ray_dict_probe_sym_borrowed(g->cexpr_closure, head->i64);
-                if (cv && !(cv->attrs & RAY_FN_SPECIAL_FORM)) clo_head = cv;
+                if (cv) {
+                    /* Once a capture owns the call head, never fall through
+                     * to a global builtin of the same name. */
+                    if (!(cv->type >= RAY_LAMBDA && cv->type <= RAY_VARY) ||
+                        (cv->attrs & RAY_FN_SPECIAL_FORM))
+                        return NULL;
+                    clo_head = cv;
+                }
             }
             if (RAY_UNLIKELY((n == 2 || n == 3) && concat_type_own_name(head->i64)) &&
                 !clo_head &&
@@ -5621,7 +5874,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 return NULL;
         }
 
-        /* Lambda invocation: `((fn [formals] body...) a1 a2 …)`.
+        /* Lambda invocation: `((fn [formals] body) a1 a2 …)`.
          * β-reduce at the DAG-node level — compile each actual
          * arg into its own op (in the current env), push the
          * {formal_i → actual_op_i} frame, recurse into the body
@@ -5632,7 +5885,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * it is resolved below. */
         if (head->type == RAY_LIST && quote_call_sym(head) < 0) {
             int64_t hn = ray_len(head);
-            if (hn < 3) return NULL;
+            if (hn != 3) return NULL;
             ray_t** hel = (ray_t**)ray_data(head);
             if (hel[0]->type != -RAY_SYM) return NULL;
             ray_t* hname_str = ray_sym_str(hel[0]->i64);
@@ -5640,6 +5893,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 memcmp(ray_str_ptr(hname_str), "fn", 2) != 0) return NULL;
 
             ray_t* formals = hel[1];
+            ray_t* body    = hel[2];
             if (!ray_is_vec(formals) || formals->type != RAY_SYM) {
                 formals = query_lambda_params(formals);
                 if (formals != &query_no_params) return NULL;
@@ -5673,7 +5927,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 pushed++;
             }
             g->cexpr_lit_depth++;
-            ray_op_t* result = compile_let_seq_dag(g, hel + 2, hn - 2);
+            ray_op_t* result = compile_expr_dag(g, body);
             g->cexpr_lit_depth--;
             cexpr_env_pop(g, pushed);
             return result;
@@ -5691,7 +5945,6 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * evaluator reads the name (#2728) */
         if (head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED) &&
             cexpr_env_lookup(g, head->i64) == NULL &&
-            (clo_head || !ray_sym_is_dotted(head->i64)) &&
             (clo_head || lv_helper || !(g->table && g->table->type == RAY_TABLE &&
                                         ray_table_col_meta(g->table, head->i64, &hcm)))) {
             ray_t* gv = clo_head ? clo_head
@@ -5711,6 +5964,14 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                     int64_t nf = formals->len;
                     if (n - 1 == nf && nf <= 16 &&
                         g->cexpr_env_top + (int)nf <= CEXPR_ENV_MAX) {
+                        /* Pre-validate multi-statement bodies BEFORE compiling
+                         * actual arguments so rejected helpers never alter
+                         * argument error contracts (#3231). */
+                        if (ray_len(body_lst) > 1 &&
+                            !dag_let_seq_body_ok(LAMBDA_CLOSURE(gv),
+                                                 (ray_t**)ray_data(body_lst),
+                                                 ray_len(body_lst)))
+                            return NULL;
                         uint32_t actual_ids[16];
                         for (int64_t i = 0; i < nf; i++) {
                             ray_t* ai = elems[i + 1];
@@ -6484,24 +6745,6 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 if (!right) right = compile_expr_dag(g, elems[2]);
                 if (!right) return NULL;
                 left = &g->nodes[left_id];
-                if (g->cexpr_helper_depth > 0 && left->opcode == OP_CONST && right->opcode == OP_CONST) {
-                    ray_op_ext_t* lx = find_ext(g, left->id);
-                    ray_op_ext_t* rx = find_ext(g, right->id);
-                    ray_t* ll = lx ? lx->literal : NULL;
-                    ray_t* rl = rx ? rx->literal : NULL;
-                    if (ctor == ray_eq && ll && rl && ll->type == -RAY_SYM && rl->type == -RAY_SYM)
-                        return ray_const_bool(g, ll->i64 == rl->i64);
-                    if (ctor == ray_in && ll && rl && ll->type == -RAY_SYM && rl->type == RAY_SYM) {
-                        bool found = false;
-                        for (int64_t i = 0; i < rl->len; i++) {
-                            if (ray_read_sym(ray_data(rl), i, RAY_SYM, rl->attrs) == ll->i64) {
-                                found = true;
-                                break;
-                            }
-                        }
-                        return ray_const_bool(g, found);
-                    }
-                }
                 if (ctor == ray_and || ctor == ray_or) {
                     uint32_t right_id = right->id;
                     left = dag_bool_operand(g, left, ctor == ray_and);
@@ -6575,30 +6818,6 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
 
         /* Unary op or aggregation? */
         if (n == 2) {
-            if (g->cexpr_helper_depth > 0 && hfn && hfn->type == RAY_UNARY &&
-                (const void*)(uintptr_t)hfn->i64 == (const void*)ray_type_fn &&
-                (clo_bound || (!hframed && !member_col_hides(g->table, fn_sym)))) {
-                ray_op_t* arg = compile_expr_dag(g, elems[1]);
-                if (!arg) return NULL;
-                int8_t t = dag_operand_type(g, arg);
-                if (RAY_IS_PARTED(t)) t = (int8_t)RAY_PARTED_BASETYPE(t);
-                switch (t) {
-                case RAY_BOOL: case RAY_U8: case RAY_I16: case RAY_I32: case RAY_I64:
-                case RAY_F32: case RAY_F64:
-                case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_TIMESPAN:
-                case RAY_SYM: case RAY_STR: case RAY_GUID: {
-                    const char* tname = ray_type_name((int8_t)-t);
-                    int64_t tid = ray_sym_intern(tname, strlen(tname));
-                    ray_t* sa = tid >= 0 ? ray_sym(tid) : NULL;
-                    ray_op_t* c = sa && !RAY_IS_ERR(sa) ? ray_const_atom(g, sa) : NULL;
-                    if (sa && !RAY_IS_ERR(sa)) ray_release(sa);
-                    else if (sa) ray_error_free(sa);
-                    return c;
-                }
-                default:
-                    return NULL;
-                }
-            }
             /* Check for unary DAG ops */
             const dag_unary_entry_t* ue = clo_bound
                                         ? unary_entry_of_clo(hfn)

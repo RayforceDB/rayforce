@@ -880,7 +880,7 @@ typedef struct ray_graph {
     struct {
         int64_t    sym;
         uint32_t   node_id;
-    } cexpr_env[64];
+    } cexpr_env[32];
     int             cexpr_env_top;
     /* Lookups stop above this slot while a named helper's body compiles:
      * its free names are lexical (globals or columns), never the formals
