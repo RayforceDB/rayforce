@@ -927,10 +927,25 @@ static ray_t* lin_flip_same(ray_t* x, int64_t r, int64_t c) {
     return L;
 }
 
-/* (flip m): transpose of a matrix (list of rows -> list of columns).  A
+/* (flip x): transpose of a matrix (list of rows -> list of columns), turn a
+ * dict of columns into a table, or turn a table into a dict.  A matrix
  * transpose does no arithmetic, so rows of one type keep it; rows of mixed
  * types widen to F64. */
 ray_t* ray_flip_mat_fn(ray_t* x) {
+    if (x && x->type == RAY_DICT)
+        return ray_table_fn(ray_dict_keys(x), ray_dict_vals(x));
+    if (x && x->type == RAY_TABLE) {
+        ray_t* keys = ray_key_fn(x);
+        if (!keys || RAY_IS_ERR(keys)) return keys ? keys : ray_error("oom", NULL);
+        ray_t* vals = ray_value_fn(x);
+        if (!vals || RAY_IS_ERR(vals)) {
+            ray_release(keys);
+            return vals ? vals : ray_error("oom", NULL);
+        }
+        return ray_dict_new(keys, vals);
+    }
+    if (!x || (x->type != RAY_LIST && !ray_is_vec(x)))
+        return ray_error("type", "flip: expects a matrix (list of numeric rows), dict, or table");
     lin_t A;
     ray_t* e;
     if ((e = lin_load("flip", x, &A, false))) return e;
