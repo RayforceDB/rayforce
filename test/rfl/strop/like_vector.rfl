@@ -99,4 +99,20 @@
 (CMP "*google*") -- (list true true true)
 (CMP "*гугл*") -- (list true true true)
 (.os.setenv "RAY_SYM_COLD" "") -- ""
+;; compressed columns under a selection of one row: the route decodes no
+;; more of the columns than the BOOL path over another copy of the table
+(.sys.exec "rm -rf /tmp/rfl_like_sel_c1/ /tmp/rfl_like_sel_c1.sym /tmp/rfl_like_sel_c2/ /tmp/rfl_like_sel_c2.sym") -- 0
+(.db.splayed.set "/tmp/rfl_like_sel_c1/" (table [v w] (list i w)) "/tmp/rfl_like_sel_c1.sym" {compress: true})
+(.db.splayed.set "/tmp/rfl_like_sel_c2/" (table [v w] (list i w)) "/tmp/rfl_like_sel_c2.sym" {compress: true})
+(set C1 (.db.splayed.get "/tmp/rfl_like_sel_c1/" "/tmp/rfl_like_sel_c1.sym"))
+(set C2 (.db.splayed.get "/tmp/rfl_like_sel_c2/" "/tmp/rfl_like_sel_c2.sym"))
+(set DC (fn [] (at (.sys.mem) 'decode-cache-bytes)))
+(set SP (fn [X] (at (select {from: X where: (and (== v 1023) (like w "*google*"))}) 'v)))
+(.os.setenv "RAY_LIKE_SEL" "0") -- "0"
+(do (set d0 (DC)) (set off (SP C1)) (set d0 (- (DC) d0)) (set n0 (LS)) 0) -- 0
+(.os.setenv "RAY_LIKE_SEL" "") -- ""
+(do (set d1 (DC)) (set on (SP C2)) (set d1 (- (DC) d1)) (list (identical on off) (- (LS) n0) (<= d1 d0))) -- (list true 1 true)
+(set C1 0)
+(set C2 0)
+(.sys.exec "rm -rf /tmp/rfl_like_sel_c1/ /tmp/rfl_like_sel_c1.sym /tmp/rfl_like_sel_c2/ /tmp/rfl_like_sel_c2.sym") -- 0
 (.sys.exec "rm -rf /tmp/rfl_like_sel/") -- 0
