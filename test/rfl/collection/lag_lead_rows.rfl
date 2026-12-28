@@ -58,6 +58,12 @@
 (lag (sum (til 65536)) 0) !- type
 (lead (sum (til 65536)) 0) !- type
 (lag (sum (lag [1 2 3])) 0) !- type
+(lag (reverse (sum (til 65536))) 0) !- type
+(lead (asc (sum (til 65536))) 0) !- type
+(lead (desc (sum (til 65536))) 0) !- type
+(lag (reverse (sum (lag [1 2 3]))) 0) !- type
+(lag (asc (sum (lag [1 2 3]))) 0) !- type
+(lead (desc (sum (lag [1 2 3]))) 0) !- type
 (count (lag (sums (til 100000)) 0)) -- 100000
 (first (lead (reverse (til 100000)) 0)) -- 99999
 (lag ["a" "b"] 0) -- ["a" "b"]

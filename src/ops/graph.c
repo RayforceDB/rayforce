@@ -2713,12 +2713,10 @@ ray_t* ray_lazy_append_param(ray_t* lazy, uint16_t opcode, int64_t param) {
 }
 
 static bool lazy_op_is_vec_like(uint16_t opc) {
+    /* Sort and reverse can pass scalars through, so validate their results. */
     switch (opc) {
         case OP_SCAN:
         case OP_DISTINCT:
-        case OP_ASC:
-        case OP_DESC:
-        case OP_REVERSE:
         case OP_LAG:
         case OP_LEAD:
         case OP_DELTAS:
