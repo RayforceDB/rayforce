@@ -3017,11 +3017,25 @@ ray_t* exec_flatten_parted_table(ray_t* tbl);
 ray_t* pivot_col_names(ray_t* pcol, int64_t* rows, int64_t n, ray_t* tbl);
 
 /* ── embedding.c / rerank.c ── */
-/* A query, laid out once for whatever width a row turns out to have. */
+/* How the cosine of a row of one width is to be taken against the query:
+ * EMB_Q_IN, by the kernels against cd / cf, the query scaled by a power of
+ * two when its own sum of squares is out of range in that width; KEEP, the
+ * kernel's answer stands for every row, as for a query of zeros (at 1 from
+ * all), a missing coordinate or one past the width, which no scaling helps. */
+enum { EMB_Q_IN, EMB_Q_KEEP };
+
+/* A query, laid out once for whatever width a row turns out to have;
+ * emb_query_init fills every field. */
 typedef struct emb_query {
     double* d;      /* dim doubles; owns the block the floats are in too */
     float*  f;      /* the same as floats */
     double  norm;
+    double* cd;     /* the query a cosine sees in doubles: d, or d scaled into range */
+    float*  cf;     /* and in floats: f, or f scaled into range */
+    void*   cbuf;   /* the block of a scaled cd / cf, NULL when neither is */
+    double  cnorm64, cnorm32; /* the norms of cd and cf */
+    double  big64, big32; /* near the largest of d, of f: emb_cos_redo scales by its power of two */
+    uint8_t cos64, cos32; /* EMB_Q_* for rows of doubles (and integers), of floats */
     int32_t dim;
 } emb_query_t;
 
