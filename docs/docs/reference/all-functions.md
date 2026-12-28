@@ -118,7 +118,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `fills` | Forward-fill nullable vectors, or every column of a table |
 | `first` | First element of a vector |
 | `fkeys` | Inspect linked-column metadata as `column -> target table` |
-| `flip` | Transpose of a matrix; rows of one type keep it, mixed rows widen to F64 |
+| `flip` | Transpose a matrix (rows of one type keep it, mixed rows widen to F64), turn a dict of columns into a table, or turn a table into a dict |
 | `floor` | Floor (round down) |
 | `gram` | `x mmu flip x` without forming the transpose; symmetric, computed on the upper triangle |
 | `group` | Group indices by value (returns dict) |
@@ -601,7 +601,7 @@ A matrix is a list of equal-length numeric vectors, one per row. F64 and F32 row
 | `mmu` | binary | — | Matrix product: matrix × matrix, matrix × vector, vector × matrix; two vectors give their dot product (an F64 atom) | `(mmu (list [1.0 2.0] [3.0 4.0]) [1.0 1.0])` → `[3.0 7.0]` |
 | `inv` | unary | — | Inverse of a square matrix; a singular matrix raises `domain` | `(inv (list [1.0 2.0] [3.0 4.0]))` → `[[-2.0 1.0] [1.5 -0.5]]` |
 | `lsq` | binary | — | `(lsq b a)` is `b mmu inv a` for a square `a`; for an `a` with more columns than rows, the least-squares solution; a rank-deficient `a` raises `domain` | `(lsq [1.0 2.0] (list [2.0 1.0] [1.0 3.0]))` → `[0.2 0.6]` |
-| `flip` | unary | — | Transpose of a matrix; rows of one type keep it, mixed rows widen to F64 | `(flip (list [1 2 3] [4 5 6]))` → `[[1 4] [2 5] [3 6]]` |
+| `flip` | unary | — | Transpose a matrix (rows of one type keep it, mixed rows widen to F64), turn a dict of columns into a table, or turn a table into a dict | `(flip (list [1 2 3] [4 5 6]))` → `[[1 4] [2 5] [3 6]]` |
 | `gram` | unary | — | `x mmu flip x` without forming the transpose; symmetric, computed on the upper triangle | `(gram (list [1.0 2.0 3.0] [4.0 5.0 6.0]))` → `[[14.0 32.0] [32.0 77.0]]` |
 
 ## Higher-Order Functions { #higher-order }
