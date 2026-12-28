@@ -3401,6 +3401,35 @@ Only such arithmetic spreads. A pure body of several statements, a
 around `(sum v)` does. Write the arithmetic as one expression, or
 `(prod (+ (sum v) 1))` directly, for the spread value.
 
+Every other outer reducer except `sum` follows the same rule
+([#3340](https://github.com/RayforceDB/rayforce/issues/3340)). This covers
+`avg`, `med`, `min`, `max`, `first`, `last`, `var`, `var_pop`, `stddev`
+and `dev`, and it applies to plain arithmetic such as `(+ (sum v) 1)` as
+well as to constructors, over a column or a global vector. The answer is
+the same alone, beside `k: 7` and beside `m: (max v)`. With the same four
+rows, `avg` and `med` of `(+ (sum v) (sum (enlist 1)))` give `11.0`, and
+`min`, `max`, `first` and `last` give `11`. `var`, `stddev` and `dev`
+give `0.0`, because the four copies are equal. With `where: (> v 2)` the
+values are `8.0` and `8`. With no kept rows, these reducers give what they
+give for an empty vector: `0Nf` for `avg`, `med`, `var`, `stddev` and
+`dev`, and the value's own null (`0Nl` here) for the others. A vector
+keeps its own length, so `avg`, `max` and `med` of
+`(+ (sum v) (enlist 1 2 3))` give `12.0`, `13` and `12.0`. `avg` and `med`
+of a date or timestamp give a float on every route, as `(avg ts)` does:
+with a TIMESTAMP column `ts`, `(avg (+ (max ts) (as 'TIMESPAN 1)))` is a
+float beside `k: 7` too. A time duration stays a duration.
+
+Before this change, the standalone constructor answers reduced `v + 1`
+row by row, for example `3.5` for `avg`, `5` for `max`, `2` for `min` and
+`1.67` for `var`. To get them now, write `(avg (+ v 1))`, `(max (+ v 1))`
+and so on. Beside `k: 7`, the old answer with no kept rows was the
+arithmetic's own value, `1` for `(+ (sum v) 1)`, and `0.0` for `dev`. To
+get it now, select `(+ (sum v) 1)` directly. The old `var` and `stddev`
+beside `k: 7` or `w: v` were `0Nf`, the sample variance of one value, and
+`avg` there kept a date or timestamp type (`med` failed on it). To get
+those now, select the arithmetic alone and apply the reducer to the
+one-element column, or use the selected value itself.
+
 The direct nesting rule does not extend to arithmetic **outside** the
 reduction, an `if` or a helper. For example, `(+ 1 (sum (sum v)))` gives `11` over those
 four rows. With `(set tot (fn [x] (sum x)))` and a sibling `k: 7`,
