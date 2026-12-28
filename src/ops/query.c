@@ -38341,6 +38341,50 @@ static bool select_helper_body_reduces(ray_t* e, ray_t* tbl, int* budget) {
     return false;
 }
 
+/* Is `a` a call of a helper whose body reduces (select_helper_body_reduces),
+ * named or written literally: (g c1), (G), ((fn [x] (sum x)) c1)? */
+static bool select_helper_call_reduces(ray_t* a, ray_t* tbl, int* budget) {
+    if (!a || a->type != RAY_LIST || a->len < 1 || (a->attrs & ATTR_QUOTED)) return false;
+    ray_t* h = ((ray_t**)ray_data(a))[0];
+    if (h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED)) {           /* ((fn [x] (sum x)) c1) */
+        if (!key_literal_is_fn(h) || h->len < 3) return false;
+        for (int64_t i = 2; i < h->len; i++)
+            if (select_helper_body_reduces(((ray_t**)ray_data(h))[i], tbl, budget)) return true;
+        return false;
+    }
+    if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
+        query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* lam = ray_env_get_head(h->i64);
+    return lam && lam->type == RAY_LAMBDA && !LAMBDA_CLOSURE(lam) &&
+           select_helper_body_reduces(LAMBDA_BODY(lam), tbl, budget);
+}
+
+static bool hoist_wl_num(int8_t t);   /* defined below */
+/* An aggregate's argument that is such a helper call, or arithmetic
+ * (+ - * / div) over numeric literals and such calls (#3377): (+ 0 (g v)) is
+ * the helper's one value plus zero, as a body (+ (sum x) 0) is (#3320).
+ * *helper is set once a helper call is read.  A direct aggregate, a column,
+ * a name or any other form leaves the argument to its own rule: a direct
+ * (+ 0 (sum v)) still spreads its inner value over the rows (#3325). */
+static bool select_helper_arith(ray_t* a, ray_t* tbl, int depth, bool* helper, int* budget) {
+    if (!a || (a->attrs & ATTR_QUOTED) || depth > QUERY_MAX_NEST) return false;
+    if (a->type < 0) return depth && hoist_wl_num(-a->type) && !(a->attrs & RAY_HANDLE_ATTRS);
+    if (a->type != RAY_LIST || a->len < 1) return false;
+    ray_t** es = (ray_t**)ray_data(a);
+    if (a->len == 3 && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
+        ray_t* fn = fv_head_builtin(a, tbl);
+        if (fn && !query_head_bound(es[0]->i64) &&
+            (head_is_builtin_binary(fn, ray_add_fn) || head_is_builtin_binary(fn, ray_sub_fn) ||
+             head_is_builtin_binary(fn, ray_mul_fn) || head_is_builtin_binary(fn, ray_div_fn) ||
+             head_is_builtin_binary(fn, ray_idiv_fn)))
+            return select_helper_arith(es[1], tbl, depth + 1, helper, budget) &&
+                   select_helper_arith(es[2], tbl, depth + 1, helper, budget);
+    }
+    if (!select_helper_call_reduces(a, tbl, budget)) return false;
+    *helper = true;
+    return true;
+}
+
 /* Keyless (agg (h ...)) whose helper h the planner writes in place and
  * whose body reduces, itself or through the helpers it calls (#3320): the
  * outer aggregate reduces the helper's one value once over the kept rows,
@@ -38363,23 +38407,9 @@ static ray_t* select_helper_reduced(ray_t* e, ray_t* tbl, ray_t* written, int64_
         query_head_col_hides(tbl, es[0]->i64)) return NULL;
     ray_t* fn = agg_head_fn(es[0]->i64);
     if (!fn || fn->type != RAY_UNARY || !agg_kernel_of_fn(fn)) return NULL;
-    if (!a || a->type != RAY_LIST || a->len < 1 || (a->attrs & ATTR_QUOTED)) return NULL;
-    ray_t* h = ((ray_t**)ray_data(a))[0];
     int budget = 4096;
-    if (h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED)) {           /* ((fn [x] (sum x)) c1) */
-        if (!key_literal_is_fn(h) || h->len < 3) return NULL;
-        bool reduces = false;
-        for (int64_t i = 2; i < h->len && !reduces; i++)
-            reduces = select_helper_body_reduces(((ray_t**)ray_data(h))[i], tbl, &budget);
-        if (!reduces) return NULL;
-    } else {
-        if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
-            query_head_col_hides(tbl, h->i64)) return NULL;
-        ray_t* lam = ray_env_get_head(h->i64);
-        if (!lam || lam->type != RAY_LAMBDA || LAMBDA_CLOSURE(lam) ||
-            !select_helper_body_reduces(LAMBDA_BODY(lam), tbl, &budget))
-            return NULL;
-    }
+    bool helper = false;
+    if (!select_helper_arith(a, tbl, 0, &helper, &budget) || !helper) return NULL;
     /* The written output says whose value it is; the planned one, its
      * free vectors read as the kept rows of private columns, is what is
      * evaluated (fv_expr inlined its helpers first). */
