@@ -21,6 +21,7 @@
  *   SOFTWARE.
  */
 
+#include <float.h>
 #include "ops/internal.h"
 #include "lang/internal.h"
 #include "mem/sys.h"
@@ -319,6 +320,91 @@ ray_t* ray_cos_dist_fn   (ray_t* a, ray_t* b) { return vec_binary_metric(MET_COS
 ray_t* ray_inner_prod_fn (ray_t* a, ray_t* b) { return vec_binary_metric(MET_INNER_PROD, a, b); }
 ray_t* ray_l2_dist_fn    (ray_t* a, ray_t* b) { return vec_binary_metric(MET_L2_DIST,    a, b); }
 
+/* Decide whether the length of finite x rounds to DBL_MAX or overflows.
+ * The last bit of the smallest square can decide the answer. Add the
+ * squares exactly in fixed point, with bit 0 at 2^-2252, twice the lowest
+ * exponent for a 53-bit integer. The rounding limit is the square of
+ * 2^1024 - 2^970. The sum starts at 2^2048 minus that square, so reaching the
+ * limit carries into bit 2252 + 2048 = 4300. */
+static double norm_near_limit(const double* x, int64_t n, double length) {
+    uint64_t sum[68] = { [65] = 0xFFFFFFFF00000000u, [66] = 0x7FFFFF };
+    for (int64_t i = 0; i < n; i++) {
+        int e;
+        uint64_t m = (uint64_t)ldexp(frexp(fabs(x[i]), &e), DBL_MANT_DIG);
+        if (m == 0) continue;
+        unsigned __int128 sq = (unsigned __int128)m * m;
+        int bit = 2 * (e - DBL_MANT_DIG + 1126);
+        int k = bit / 64, shift = bit % 64;
+        unsigned __int128 low = (unsigned __int128)(uint64_t)sq << shift;
+        unsigned __int128 high = (sq >> 64) << shift;
+        unsigned __int128 t = (unsigned __int128)sum[k] + (uint64_t)low;
+        sum[k++] = (uint64_t)t;
+        t = (t >> 64) + sum[k] + (low >> 64) + (uint64_t)high;
+        sum[k++] = (uint64_t)t;
+        for (t = (t >> 64) + (high >> 64); t != 0; t >>= 64) {
+            t += sum[k];
+            sum[k++] = (uint64_t)t;
+        }
+        if (sum[67] >> (4300 - 67 * 64)) return INFINITY;
+    }
+
+    /* The lower midpoint of DBL_MAX is 2^1024 - 3 * 2^970. Its square
+     * with the same bias is 2^2048 - 2^1996 + 2^1943. A tie rounds to
+     * even, so it stays below DBL_MAX, as does any smaller sum. */
+    static const uint64_t lower[68] = {
+        [65] = UINT64_C(1) << 35, [66] = UINT64_MAX << 24, [67] = 0xfff
+    };
+    for (int k = 67; k >= 0; k--) {
+        if (sum[k] > lower[k]) return DBL_MAX;
+        if (sum[k] < lower[k]) break;
+    }
+    return length < DBL_MAX ? length : nextafter(DBL_MAX, 0.0);
+}
+
+static double vector_norm(ray_t* v) {
+    int64_t n = v->len;
+    double sum = 0.0;
+    /* Squares of F32 and integer values neither overflow nor underflow F64. */
+    if (v->type == RAY_F32) {
+        const float* f = (const float*)ray_data(v);
+        for (int64_t i = 0; i < n; i++) sum += (double)f[i] * (double)f[i];
+        return sqrt(sum);
+    }
+    if (v->type != RAY_F64) {
+        for (int64_t i = 0; i < n; i++) {
+            double e = rayvec_at_f64(v, i);
+            sum += e * e;
+        }
+        return sqrt(sum);
+    }
+    const double* x = (const double*)ray_data(v);
+    for (int64_t i = 0; i < n; i++) sum += x[i] * x[i];
+    /* A null stays null. Below DBL_MIN / DBL_EPSILON the squares may have
+     * lost low bits, so only a sum above it is used as is. */
+    if (isnan(sum) || (sum >= DBL_MIN / DBL_EPSILON && sum <= DBL_MAX))
+        return sqrt(sum);
+
+    /* A square can overflow or underflow even when the norm fits. Divide by
+     * the largest magnitude first. It is zero only for an all-zero vector. */
+    double peak = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        double e = fabs(x[i]);
+        peak = e > peak ? e : peak;
+    }
+    if (peak == 0.0 || isinf(peak)) return peak;
+    sum = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        double e = x[i] / peak;
+        sum += e * e;
+    }
+    double length = peak * sqrt(sum);
+    /* A sum of n rounded squares is off by at most about n + 3 roundings, and
+     * its root by half that. Closer to the limit, rounding may have picked the
+     * wrong side. */
+    if (length < DBL_MAX * (1.0 - ((double)n + 8.0) * DBL_EPSILON)) return length;
+    return norm_near_limit(x, n, length);
+}
+
 /* (norm x): x is numeric vec → F64 scalar; x is LIST of numeric vecs → F64 vector. */
 ray_t* ray_norm_fn(ray_t* x) {
     /* x is NULL here, so no type name available. */
@@ -332,27 +418,15 @@ ray_t* ray_norm_fn(ray_t* x) {
         if (!result || RAY_IS_ERR(result)) return ray_error("oom", NULL);
         result->len = n;
         double* out = (double*)ray_data(result);
-        for (int64_t i = 0; i < n; i++) {
-            ray_t* v = ray_list_get(x, i);
-            double s = 0.0;
-            for (int32_t j = 0; j < dim; j++) {
-                double e = rayvec_at_f64(v, j);
-                s += e * e;
-            }
-            out[i] = ray_f64_fin(sqrt(s));
-        }
+        for (int64_t i = 0; i < n; i++)
+            out[i] = ray_f64_fin(vector_norm(ray_list_get(x, i)));
         mark_f64_nonfinite_as_null(result, 0, n);
         return result;
     }
     if (!rayvec_is_numeric(x))
         return ray_error("type", "norm: expects a numeric vector (f32, f64, i32 or i64) or list thereof, got %s",
                          ray_type_name(x->type));
-    double s = 0.0;
-    for (int64_t i = 0; i < x->len; i++) {
-        double e = rayvec_at_f64(x, i);
-        s += e * e;
-    }
-    return make_f64(sqrt(s));
+    return make_f64(vector_norm(x));
 }
 
 /* Parse a metric symbol.  Accepted: 'cosine, 'l2, 'ip.  Matches the three
