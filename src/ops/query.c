@@ -58798,6 +58798,13 @@ static ray_t* nested_row_sum(ray_t* arg, ray_t* tbl, int64_t nrows) {
     return sum ? sum : ray_error("oom", NULL);
 }
 
+/* #3331. sum of one DATE or TIMESTAMP value standing for the kept rows:
+ * the direct sum of the atom would return it unchanged, where the lone
+ * output refuses it. */
+static bool select_sum_absolute_time(uint16_t op, ray_t* x) {
+    return op == OP_SUM && x && !RAY_IS_ERR(x) && (x->type == -RAY_DATE || x->type == -RAY_TIMESTAMP);
+}
+
 static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrows,
                                   unsigned plan, int64_t kid, uint16_t computed, uint16_t rowop) {
     if (fv_late_enlist(e, tbl)) return ray_i64(nrows);
@@ -58832,8 +58839,16 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
         /* and under arithmetic: (+ 0 (sum (F v))) */
         ray_t* w = select_row_helper_operands(e, tbl, false, 0);
         if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
+        ray_t* h = e->type == RAY_LIST && e->len == 2 ? ((ray_t**)ray_data(e))[0] : NULL;
+        uint16_t op = h && h->type == -RAY_SYM ? agg_kernel_of_fn(agg_head_fn(h->i64)) : 0;
         ray_t* r = eval_whole_edge_skip_v(w, tbl, true);
         ray_release(w);
+        /* a helper's DATE result: sum's own error, as alone (#3331) */
+        if (select_sum_absolute_time(op, r)) {
+            int8_t t = (int8_t)-r->type;
+            ray_release(r);
+            r = ray_sig_note("sum", agg_input_error(OP_SUM, t));
+        }
         return r;
     }
     return select_reduce_whole(e, tbl, nrows, computed, opaque, nullary);
@@ -58864,8 +58879,16 @@ static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t 
         r = NULL;
         if (computed) r = dag_type_is_temporal(-x->type) ? temporal_reduction_f64(x) : NULL;
         else if (nullary) r = select_nullary_reduce(op, x, nrows);
-        else if (row_reduction_spreads(op)) r = select_nested_reduce(op, x, nrows);
-        else if (x->type < 0 && x->type != -RAY_STR && agg_type_admitted(op, -x->type)) {
+        else if (row_reduction_spreads(op)) {
+            r = select_nested_reduce(op, x, nrows);
+            /* #3331: refused as the lone output refuses it, with its
+             * message: select's for an aggregate argument, sum's own for
+             * arithmetic. */
+            if (!r && select_sum_absolute_time(op, x))
+                r = is_agg_expr(es[1])
+                  ? ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-x->type))
+                  : ray_sig_note("sum", agg_input_error(op, (int8_t)-x->type));
+        } else if (x->type < 0 && x->type != -RAY_STR && agg_type_admitted(op, -x->type)) {
             /* #3340. avg, med, min, max, first and last of one value
              * repeated over the kept rows give what they give of it once,
              * and of no rows what they give of an empty vector. */

@@ -3385,6 +3385,27 @@ inner `(sum 1)` contributes `1`, so the outer sum gives `44` even beside
 For the previous result of `11` beside `k: 7`, write `(+ (sum v) 1)`.
 For the previous `14` beside `w: v`, write `(+ (sum v) (count v))`.
 
+A keyless `sum` refuses an absolute time in its argument the same way in
+every layout ([#3331](https://github.com/RayforceDB/rayforce/issues/3331)).
+With a DATE column `d`, `(sum (+ 0 (first d)))` raises `type` (`sum
+expects a numeric or time-duration vector, got DATE`) alone, beside
+`k: 7` and beside `w: d`, with one kept row, with no kept rows and on an
+empty table. A helper that returns the date, as in `(sum (H (first d)))`
+with `(set H (fn [x] (+ 0 x)))`, raises the same error. `(sum (first d))`
+raises `type` too, with `select: aggregation does not admit input type
+DATE`. Arithmetic that gives a TIMESTAMP is refused the same way. A TIME
+or TIMESPAN result is still a duration: with a TIMESPAN column `s`,
+`(sum (+ 0 (first s)))` is twice the first span over two rows in every
+layout. An error in an earlier output or in the argument wins, and a
+later output cannot replace this one. This covers the argument of the
+`sum` only: arithmetic outside it, as in `(+ 1 (sum (H (first d))))`,
+follows its own rules.
+
+**BREAKING CHANGE (#3331).** Beside a literal like `k: 7` or a column like
+`w: d`, these sums previously returned the first date or timestamp
+unchanged. For that value, drop the outer sum and write `(first d)`,
+`(+ 0 (first d))` or `(H (first d))`.
+
 When the arithmetic under an outer `sum` contains an `enlist` constructor
 and reads a column, the **whole expression** runs on each kept row, as it
 does when the `sum` is the only output.
