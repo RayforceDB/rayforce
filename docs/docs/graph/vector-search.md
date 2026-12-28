@@ -79,6 +79,8 @@ Defaults: `metric='cosine`, `M=16`, `ef_construction=200`. The returned handle i
 
 ### Persistence & Lifecycle
 
+Rayforce builds the base layer in row ID order so it can locate each row's neighbours directly. During construction, a temporary map locates rows in the upper layers. Queries use binary search in those layers. Saved indexes with a different slot order remain readable and may require a linear scan when looking up a row.
+
 ```lisp
 (.emb.hnsw.set "/tmp/rayforce-docs-hnsw" idx)
 (set idx2 (.emb.hnsw.get "/tmp/rayforce-docs-hnsw"))
