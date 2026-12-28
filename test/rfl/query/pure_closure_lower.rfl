@@ -94,6 +94,33 @@
 (set pcl_cond_bad4 (fn [x] (let y (+ [1 2] [1 2 3])) (if true x (> y 0) 5 6)))
 (select {v: v from: pcl_t3 where: (> (pcl_cond_bad4 v) 2)}) !- length
 
+;; Inlining must not make an eager argument conditional.
+(set pcl_choose (fn [x y] (if true x y)))
+(set pcl_arg_named (fn [x] (let y (+ [1 2] [1 2 3])) (pcl_choose x y)))
+(select {v: v from: pcl_t3 where: (> (pcl_arg_named v) 2)}) !- length
+(set pcl_arg_inline (fn [x] (let y (+ [1 2] [1 2 3])) ((fn [a b] (if true a b)) x y)))
+(select {v: v from: pcl_t3 where: (> (pcl_arg_inline v) 2)}) !- length
+(set pcl_arg_capture (do (let choose (fn [x y] (if true x y))) (fn [x] (let y (+ [1 2] [1 2 3])) (choose x y))))
+(select {v: v from: pcl_t3 where: (> (pcl_arg_capture v) 1)}) !- length
+(set pcl_arg_in_init (fn [x] (let y (pcl_choose x (+ [1 2] [1 2 3]))) (+ y 1)))
+(select {v: v from: pcl_t3 where: (> (pcl_arg_in_init v) 2)}) !- length
+
+;; The first failing initializer wins in each query context.
+(set pcl_len_first (fn [x] (let y (+ [1 2] [1 2 3])) (let z (+ x 'a)) (+ y z)))
+(set pcl_type_first (fn [x] (let z (+ x 'a)) (let y (+ [1 2] [1 2 3])) (+ y z)))
+(select {r: (pcl_len_first v) from: pcl_t3}) !- length
+(update {r: (pcl_len_first v) from: pcl_t3}) !- length
+(select {v: v from: pcl_t3 where: (> (pcl_len_first v) 1)}) !- length
+(select {r: (pcl_type_first v) from: pcl_t3}) !- type
+(update {r: (pcl_type_first v) from: pcl_t3}) !- type
+(select {v: v from: pcl_t3 where: (> (pcl_type_first v) 1)}) !- type
+(set pcl_len_only (fn [x] (let y (+ [1 2] [1 2 3])) (+ y x)))
+(set pcl_type_only (fn [x] (let z (+ x 'a)) (+ z x)))
+(select {r: (pcl_len_only v) from: pcl_t3}) !- length
+(select {r: (pcl_type_only v) from: pcl_t3}) !- type
+(set pcl_do_order (fn [x] (do (let y (+ [1 2] [1 2 3])) (let z (+ x 'a)) (+ z y))))
+(select {r: (pcl_do_order v) from: pcl_t3}) !- length
+
 ;; Aliases of running/shift builtins must not bypass safety checks.
 (set pcl_run_sums sums)
 (set pcl_run_fn (fn [x] (let y x) (pcl_run_sums y)))

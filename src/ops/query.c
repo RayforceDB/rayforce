@@ -5599,6 +5599,60 @@ static bool dag_all_reachable(ray_graph_t* g, uint32_t root_id,
     return ok;
 }
 
+/* Restrict eager initializers to operations that cannot raise a type or
+ * length error. A scalar literal or a plain column of the bound table has
+ * a known shape, and numeric element-wise operations preserve that shape.
+ * The optimizer may eliminate or reorder any of these operations. */
+static bool dag_initializer_safe(ray_graph_t* g, uint32_t id, unsigned* budget) {
+    if (*budget == 0 || id >= g->node_count) return false;
+    --*budget;
+    ray_op_t* op = &g->nodes[id];
+    switch (op->opcode) {
+    case OP_CONST: {
+        ray_op_ext_t* ext = find_ext(g, id);
+        return ext && ext->literal && ray_is_atom(ext->literal);
+    }
+    case OP_SCAN: {
+        if (!g->table || op->pad[0] || op->pad[1] ||
+            (op->flags & OP_FLAG_INVALID_SCAN) || !xbar_dag_num(op->out_type))
+            return false;
+        ray_op_ext_t* ext = find_ext(g, id);
+        ray_t* col = ext ? ray_table_slot(g->table, ext->sym) : NULL;
+        return col && col->type == op->out_type && col->len == ray_table_nrows(g->table);
+    }
+    case OP_CAST:
+        if (op->out_type != RAY_F64) return false;
+        break;
+    case OP_ABS: case OP_NEG: case OP_SQRT: case OP_LOG: case OP_EXP:
+    case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+        break;
+    default:
+        return false;
+    }
+    if (!xbar_dag_num(op->out_type)) return false;
+    for (uint8_t i = 0; i < op->arity; i++) {
+        uint32_t in = op->in_id[i];
+        if (in >= id || !xbar_dag_num(g->nodes[in].out_type) ||
+            !dag_initializer_safe(g, in, budget))
+            return false;
+        if ((op->opcode == OP_ABS || op->opcode == OP_NEG) &&
+            (g->nodes[in].out_type == RAY_BOOL || g->nodes[in].out_type == RAY_U8))
+            return false;
+    }
+    return true;
+}
+
+/* Inspect newly compiled nodes even if an inlined callee discarded one of
+ * its arguments. The source would still evaluate that argument eagerly. */
+static bool dag_initializer_range_safe(ray_graph_t* g, uint32_t first, uint32_t root) {
+    unsigned budget = 256;
+    if (!dag_initializer_safe(g, root, &budget)) return false;
+    for (uint32_t id = first; id < g->node_count; id++) {
+        if (id != root && !dag_initializer_safe(g, id, &budget)) return false;
+    }
+    return true;
+}
+
 /* Compile a sequence of `(let var val)` statements followed by a tail expr. */
 static ray_op_t* compile_let_seq_dag(ray_graph_t* g, ray_t** stmts, int64_t nstmts) {
     if (nstmts <= 0) return NULL;
@@ -5613,8 +5667,10 @@ static ray_op_t* compile_let_seq_dag(ray_graph_t* g, ray_t** stmts, int64_t nstm
             cexpr_env_pop(g, pushed);
             return NULL;
         }
+        uint32_t first = g->node_count;
         ray_op_t* val_op = compile_expr_dag(g, se[2]);
-        if (!val_op || !cexpr_env_push(g, se[1]->i64, val_op)) {
+        if (!val_op || !dag_initializer_range_safe(g, first, val_op->id) ||
+            !cexpr_env_push(g, se[1]->i64, val_op)) {
             cexpr_env_pop(g, pushed);
             return NULL;
         }
