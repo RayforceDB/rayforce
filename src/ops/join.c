@@ -2123,8 +2123,7 @@ static double join_lookup_scratch(ray_graph_t* g, ray_op_ext_t* ext, ray_t* righ
     for (int64_t c = 0; c < rnc; c++) {
         if (join_is_right_key(g, ext, ray_table_col_name(right_table, c)) ||
             !ray_table_col_meta_idx(right_table, c, &m)) continue;
-        int8_t t = RAY_IS_PARTED(m.type) ? (int8_t)RAY_PARTED_BASETYPE(m.type) : m.type;
-        bytes += (double)(right_rows + 1) * (ray_sym_elem_size(t, m.attrs) + 1);
+        bytes += (double)(right_rows + 1) * (ray_sym_elem_size(m.type, m.attrs) + 1);
     }
     return bytes;
 }
@@ -2862,10 +2861,10 @@ chained_ht_fallback:;
     /* A left join over distinct right keys: the lookup, with no count pass
      * and no pair arrays (join_left_lookup); NULL from it runs the pairs.
      * Its cell tables copy every right payload cell once, serially, and
-     * live together; it runs when they take no more bytes than the two
-     * 8-byte row numbers a left row the pairs write: then they cost no
-     * more memory than those arrays, and no more time to fill. */
-    if (join_type == 1 && n_cand < 0 &&
+     * live together; it runs when the left rows it fills are at least as
+     * many as the right rows it copies, and the tables take no more bytes
+     * than the two 8-byte row numbers a left row the pairs write. */
+    if (join_type == 1 && n_cand < 0 && left_rows >= right_rows &&
         join_lookup_scratch(g, ext, right_table, right_rows) <= 16.0 * (double)left_rows) {
         bool vecs = true;
         for (uint32_t k = 0; k < n_keys && vecs; k++)

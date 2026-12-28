@@ -1749,13 +1749,16 @@ static test_result_t test_jb_left_lookup(void) {
 
 /* ── Entry table ─────────────────────────────────────────────────────────── */
 
-/* The lookup's cell tables (per right payload column, right_rows + 1
- * cells and as many null bytes, all alive together) must take no more
- * bytes than the pair path's two 8-byte row numbers a left row.  65536
- * left rows against 65536 distinct right keys: one I64 payload column is
- * 65537 * 9 bytes, under 16 * 65536, and is a lookup; two are past it and
- * take the pairs, as do 32 (an equal-cardinality wide right side).  The
- * answers: column z<k> is key + k on every row. */
+/* The lookup runs when its left rows are at least its right rows and its
+ * cell tables (per right payload column, right_rows + 1 cells and as many
+ * null bytes, all alive together) take no more bytes than the pair path's
+ * two 8-byte row numbers a left row.  65536 left rows against 65536
+ * distinct right keys: one I64 payload column is 65537 * 9 bytes, under
+ * 16 * 65536, and is a lookup; two are past it and take the pairs, as do
+ * 32 (an equal-cardinality wide right side).  The answers: column z<k> is
+ * key + k on every row.  Then 49152 left rows against the same right side
+ * with its one column: under the byte bound, yet fewer left rows than
+ * right ones, so the pairs. */
 static test_result_t test_jb_left_lookup_scratch(void) {
     ray_heap_init();
     (void)ray_sym_init();
@@ -1792,6 +1795,22 @@ static test_result_t test_jb_left_lookup_scratch(void) {
         ray_release(got);
         ray_release(rt);
     }
+    ray_t* rt = jb_table1("rk", kv, N);
+    for (int64_t i = 0; i < N; i++) zv[i] = i;
+    ray_t* z = ray_vec_from_raw(RAY_I64, zv, N);
+    rt = ray_table_add_col(rt, ray_sym_intern("z0", 2), z);
+    ray_release(z);
+    ray_t* lt3 = jb_table1("lk", kv, 3 * N / 4);
+    uint64_t before = ray_join_left_lookups;
+    ray_t* got = jb_join(lt3, "lk", rt, "rk", 1);
+    TEST_ASSERT(got && !RAY_IS_ERR(got), "left join, fewer left rows");
+    TEST_ASSERT(ray_join_left_lookups == before, "fewer left rows than right ones take the pairs");
+    TEST_ASSERT_EQ_I(ray_table_nrows(got), 3 * N / 4);
+    for (int64_t i = 0; i < 3 * N / 4; i++)
+        TEST_ASSERT(((const int64_t*)ray_data(ray_table_col_idx(got, 1)))[i] == i, "z0 is the key");
+    ray_release(got);
+    ray_release(lt3);
+    ray_release(rt);
     ray_release(lt);
     ray_sym_destroy();
     ray_heap_destroy();
