@@ -205,6 +205,11 @@ bool agg_v2_parallel_wide(ray_graph_t* g, ray_op_t* op, ray_t* tbl, const int8_t
     return floating && !indexed;
 }
 
+/* Is agg a's input a U8 that stands for an I64 (ext->agg_i64_bytes)? */
+static inline bool agg_in_i64_bytes(const ray_op_ext_t* ext, uint32_t a) {
+    return a < 64 && ((ext->agg_i64_bytes >> a) & 1);
+}
+
 /* The accumulator of agg_kind over in_type for execution g: the checked
  * 64-bit variance ones on g's second run (exec_group_v2, #1670). */
 static inline const agg_vtable_t* agg_vt(const ray_graph_t* g, uint16_t agg_kind, int8_t in_type) {
@@ -2331,7 +2336,9 @@ static bool agg_vo_init(agg_vo_t* vo, ray_graph_t* g, ray_op_ext_t* ext, ray_t* 
         ray_col_meta_t vm;
         bool vh = ext->agg_ops[a] != OP_COUNT && ie && agg_col_meta(g, tbl, ie->sym, &vm);
         int8_t in_type = vh ? vm.type : RAY_I64;
-        vo->vts[a] = agg_vt(g, ext->agg_ops[a], in_type);
+        bool i64_bytes = vh && in_type == RAY_U8 && agg_in_i64_bytes(ext, a);
+        vo->vts[a] = i64_bytes && ext->agg_ops[a] == OP_SUM ? agg_resolve_sum_u8_i64()
+                                                            : agg_vt(g, ext->agg_ops[a], in_type);
         uint32_t b = 0;
         for (; b < a; b++)
             if (vo->vts[a] && vo->vts[b] && vo->vts[b]->init != agg_alias_init &&
@@ -5215,23 +5222,36 @@ static void agg_dense_partition_merge(void* raw, uint32_t wid, int64_t start, in
     }
 }
 
+/* An input field's bytes in the partition record: its native width, but
+ * eight for a U8 that stands for an I64 (`i64_bytes`, the group's
+ * agg_i64_bytes when planning, 0 for the layout itself). */
+static uint8_t agg_partition_width(const agg_desc_t* d, uint32_t f, uint64_t i64_bytes) {
+    uint32_t a = f / 2;
+    uint8_t width = f % 2 ? d->val2_esz[a] : d->val_esz[a];
+    if (!(f % 2) && width == 1 && a < 64 && ((i64_bytes >> a) & 1)) width = 8;
+    return width;
+}
+
 /* Pack each input column once, even when several unary/binary aggregates
- * consume it. Planning and execution use the same native-byte layout. */
+ * consume it. Planning and execution use the same native-byte layout,
+ * except that the plan counts a U8 standing for an I64 (i64_bytes, the
+ * group's agg_i64_bytes) at eight bytes, as the I64 would: the route is
+ * the I64 input's. */
 static size_t agg_partition_record(const agg_desc_t* d, uint32_t n,
-        size_t* x_offsets, size_t* y_offsets) {
+        size_t* x_offsets, size_t* y_offsets, uint64_t i64_bytes) {
     size_t bytes = sizeof(uint32_t);
     /* An input's identity: its plain pointer, or its staged source (one
      * source per column and table: ray_graph_bind_col deduplicates). */
     for (uint32_t f = 0; f < 2 * n; f++) {
         uint32_t a = f / 2;
         const void* data = f % 2 ? d->val2_id[a] : d->val_id[a];
-        uint8_t width = f % 2 ? d->val2_esz[a] : d->val_esz[a];
+        uint8_t width = agg_partition_width(d, f, i64_bytes);
         size_t offset = bytes;
         bool found = false;
         for (uint32_t prev = 0; data && prev < f; prev++) {
             uint32_t b = prev / 2;
             const void* other = prev % 2 ? d->val2_id[b] : d->val_id[b];
-            uint8_t size = prev % 2 ? d->val2_esz[b] : d->val_esz[b];
+            uint8_t size = agg_partition_width(d, prev, i64_bytes);
             if (other == data && size == width) {
                 if (x_offsets) offset = prev % 2 ? y_offsets[b] : x_offsets[b];
                 found = true; break;
@@ -5305,7 +5325,7 @@ static ray_t* agg_dense_partitioned(ray_t** key_cols, int64_t* key_syms, ray_op_
     c.value_offsets = ray_alloc_raw((size_t)ext->n_aggs * 2 * sizeof(size_t));
     if (!c.value_offsets) goto failed;
     c.value2_offsets = c.value_offsets + ext->n_aggs;
-    c.record_size = agg_partition_record(d, ext->n_aggs, c.value_offsets, c.value2_offsets);
+    c.record_size = agg_partition_record(d, ext->n_aggs, c.value_offsets, c.value2_offsets, 0);
     c.payload = ray_alloc_raw((size_t)rows * c.record_size);
     c.tasks = ray_alloc_raw((size_t)(parts + split_budget) * sizeof(*c.tasks));
     if (!c.counts || !c.gids || !c.tasks || !c.payload) goto failed;
@@ -14179,7 +14199,7 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             double record_size = (double)SIZE_MAX;
             ray_t* perr = NULL;
             if (agg_desc_init(&payload, g, ext, tbl, key_cols, &perr)) {
-                record_size = agg_partition_record(&payload, ext->n_aggs, NULL, NULL);
+                record_size = agg_partition_record(&payload, ext->n_aggs, NULL, NULL, ext->agg_i64_bytes);
                 agg_desc_free(&payload);
             } else if (perr) {            /* a failed column bind */
                 agg_vo_free(&vo); agg_dense_plan_free(&dp);
