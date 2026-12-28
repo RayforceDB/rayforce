@@ -4230,6 +4230,14 @@ count, compute `(E)` outside the query if it needs no columns and use that
 value directly. For a separate effect per row, map the helper explicitly
 over the filtered rows before summing.
 
+If this helper returns an atom that `sum` does not admit, such as a
+`SYM`, `STR`, `DATE` or `GUID`, the query raises `type` after that one call,
+even on empty input ([#3363](https://github.com/RayforceDB/rayforce/issues/3363)).
+Previously, adding `k: 7` or `w: v` could return the atom instead. If `E`
+needs no columns and you want its value, call `(E)` directly. To keep the
+one-row result with `k: 7`, use `(table [r k] (list (enlist (E)) [7]))`.
+A literal `(sum 'abc)` still gives `[abc]` in a keyless projection.
+
 A keyless arithmetic output around `(sum (E))` follows the same rule
 ([#3323](https://github.com/RayforceDB/rayforce/issues/3323)). With the same
 helper returning `5` or `(eval 5)`, `(+ 0 (sum (E)))` gives `20`, `10` or `0`

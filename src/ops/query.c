@@ -38097,6 +38097,15 @@ static bool select_opaque_sum(ray_t* e, ray_t* tbl) {
            agg_kernel_of_fn(agg_head_fn(es[0]->i64)) == OP_SUM;
 }
 
+/* A vector falls through to the builtin. A rejected atom must not:
+ * the direct sum(atom) would silently return it (#3363). */
+static ray_t* select_opaque_sum_reduce(ray_t* x, int64_t nrows) {
+    ray_t* r = select_nested_reduce(OP_SUM, x, nrows);
+    if (!r && x->type < 0)
+        return ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-x->type));
+    return r;
+}
+
 /* Whether a helper body `e` reduces: it calls an aggregate itself, or
  * calls a helper whose body does, however deep (H2=(fn [] (G)), #3320).
  * `budget` bounds the forms read and the bodies entered (a recursive
@@ -38393,7 +38402,7 @@ static bool select_arith_spread(ray_t* e, ray_t* tbl) {
     return r;
 }
 
-static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed);
+static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque_sum);
 
 static ray_t* keyless_avg_first_row_if(ray_graph_t* g, ray_t* prior, const uint32_t* scalars,
                                        ray_t* e, ray_t* tbl, int64_t nrows);
@@ -38480,7 +38489,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
         }
 
         if (select_arith_spread(val_expr, tbl)) {
-            agg_value = select_reduce_whole(val_expr, tbl, nrows, 0);
+            agg_value = select_reduce_whole(val_expr, tbl, nrows, 0, false);
             if (!agg_value || RAY_IS_ERR(agg_value)) {
                 ray_release(result);
                 return agg_value ? agg_value : ray_error("oom", NULL);
@@ -38753,11 +38762,8 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             agg_value = nrows ? temporal_reduction_f64(src) : ray_typed_null(-RAY_F64);
         /* The computed scalar represents a column. avg(atom) alone would accept any type. */
         else if (computed && uf == ray_avg_fn && src->type < 0) agg_value = agg_input_error(OP_AVG, -src->type);
-        else agg_value = opaque_sum ? select_nested_reduce(OP_SUM, src, nrows)
+        else agg_value = opaque_sum ? select_opaque_sum_reduce(src, nrows)
                   : edge && !column_free ? scalar_edge_skip_nulls(src, uf == ray_last_fn) : NULL;
-        /* An unsupported scalar is not a vector reduction: sum(atom) would silently return it. */
-        if (opaque_sum && !agg_value && src->type < 0)
-            agg_value = ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-src->type));
         if (!agg_value) agg_value = ray_sig_note(ray_fn_name(fn_obj), uf(src));
         ray_release(src);
         if (agg_value && !RAY_IS_ERR(agg_value) && ray_is_lazy(agg_value))
@@ -58029,13 +58035,14 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
             return r ? r : ray_error("oom", NULL);
         }
     }
-    if (!computed && !select_opaque_sum(e, tbl) && !select_arith_spread(src, tbl) &&
+    bool opaque_sum = !computed && select_opaque_sum(e, tbl);
+    if (!computed && !opaque_sum && !select_arith_spread(src, tbl) &&
         (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl))))
         return eval_whole_edge_skip_v(e, tbl, true);
-    return select_reduce_whole(e, tbl, nrows, computed);
+    return select_reduce_whole(e, tbl, nrows, computed, opaque_sum);
 }
 
-static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed) {
+static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque_sum) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* fn = agg_head_fn(es[0]->i64);
     ray_retain(fn);
@@ -58047,6 +58054,7 @@ static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t 
         uint16_t op = agg_kernel_of_fn(fn);
         r = NULL;
         if (computed) r = dag_type_is_temporal(-x->type) ? temporal_reduction_f64(x) : NULL;
+        else if (opaque_sum) r = select_opaque_sum_reduce(x, nrows);
         else if (row_reduction_spreads(op)) r = select_nested_reduce(op, x, nrows);
         else if (x->type < 0 && x->type != -RAY_STR && agg_type_admitted(op, -x->type)) {
             /* #3340. avg, med, min, max, first and last of one value
