@@ -24987,6 +24987,7 @@ static bool eval_call(ray_t* e, ray_t* tbl);
  * followed (#3274) */
 enum { AW_WHOLE = 0, AW_AGG = 1, AW_DYNAMIC = 2 };
 static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols);
+static int eval_code_reads_quoted(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols);
 /* Is `x`, an aggregate's argument holding an eval of quoted code
  * (whole_agg_quoted_code) nested in it, one whose value only its run
  * shows, as a parsed text's is?  Yes when the whole argument, read ahead
@@ -24997,12 +24998,16 @@ static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols)
  * over no row, its effect, error or draw included (#3311).  An argument
  * that can call an aggregate, in its code or through a name one call sets
  * and another calls, (+ (eval (quote (do (set H count) 0))) (eval (quote
- * (H v)))), or that reads ahead as dynamic keeps the route it had (#3298). */
+ * (H v)))), or that reads ahead as dynamic keeps the route it had (#3298).
+ * A count of a quoted symbol naming no column in a take or a til of the
+ * text, (take w (+ (count 'ab) (eval (quote ...)))), is the rows kept
+ * (eval_agg_quoted_text), not an aggregate call: the bound is not run over
+ * no row beside another output either (#3378). */
 static bool whole_agg_quoted_runs(ray_t* x, ray_t* tbl) {
     if (!tbl || tbl->type != RAY_TABLE) return false;
     int64_t* ids = NULL;
     int64_t n = 0;
-    int r = eval_code_reads(x, tbl, &ids, &n);
+    int r = eval_code_reads_quoted(x, tbl, &ids, &n);
     if (ids) ray_free_raw(ids);
     return r == AW_WHOLE;
 }
@@ -72635,6 +72640,9 @@ typedef struct {
     bool bind;             /* the binding's judgement (bind_eval_reads_note): a
                             * list of literals builds known code (aw_list), a
                             * symbol called is dynamic (aw_call_val) */
+    bool qcount;           /* whole_agg_quoted_runs: a quoted count in a take
+                            * or a til of the text is the rows kept (#3378) */
+    bool in_take;          /* the text read is inside such a take or til */
 } aw_t;
 
 static void aw_dynamic(aw_t* w) { w->status = AW_DYNAMIC; w->stop = true; }
@@ -72905,6 +72913,8 @@ static void aw_call_val(aw_t* w, aw_val_t* f, aw_val_t** args, int64_t n, aw_sco
  * name is read; anything else is given back. */
 static void aw_eval(aw_t* w, aw_val_t* x, aw_scope_t* s) {
     if (x == AW_TOP) { aw_dynamic(w); return; }
+    bool take0 = w->in_take;
+    w->in_take = false;   /* code eval runs is not the text */
     for (int32_t i = 0; x && i < x->n && !w->stop; i++) {
         ray_t* c = x->it[i].v;
         if (!c || x->it[i].env) continue;   /* data, a lambda: itself */
@@ -72916,6 +72926,7 @@ static void aw_eval(aw_t* w, aw_val_t* x, aw_scope_t* s) {
                 aw_eval(w, aw_one(w, ((ray_t**)ray_data(vals))[k], NULL), s);
         }
     }
+    w->in_take = take0;
 }
 
 /* A lambda called with args[0..n) (n < 0: any arguments): its frame's
@@ -72937,13 +72948,16 @@ static void aw_enter(aw_t* w, ray_t* lam, ray_t* form, aw_scope_t* def, aw_val_t
     }
     if (f->walked == w->pass || w->stop) return;
     f->walked = w->pass;
+    bool take0 = w->in_take;
+    w->in_take = false;   /* a body a call runs is not the text */
     if (form) {
         for (int64_t i = 2; i < form->len && !w->stop; i++) aw_expr(w, ((ray_t**)ray_data(form))[i], f);
-        return;
+    } else {
+        ray_t* body = QBODY(lam);
+        if (!body || body->type != RAY_LIST) aw_dynamic(w);
+        else for (int64_t i = 0; i < body->len && !w->stop; i++) aw_expr(w, ((ray_t**)ray_data(body))[i], f);
     }
-    ray_t* body = QBODY(lam);
-    if (!body || body->type != RAY_LIST) { aw_dynamic(w); return; }
-    for (int64_t i = 0; i < body->len && !w->stop; i++) aw_expr(w, ((ray_t**)ray_data(body))[i], f);
+    w->in_take = take0;
 }
 
 /* The builtin `f`, not a special form, called with args[0..n) (n < 0: any)
@@ -73109,6 +73123,12 @@ static aw_val_t* aw_call(aw_t* w, ray_t* e, aw_scope_t* s) {
     for (int32_t i = 0; f && !b && i < f->n; i++)
         if (f->it[i].v && !f->it[i].env && f->it[i].v->type >= RAY_UNARY && f->it[i].v->type <= RAY_VARY &&
             (f->it[i].v->attrs & RAY_FN_SPECIAL_FORM)) { aw_dynamic(w); return AW_TOP; }
+    /* (count 'ab) in a take or a til of the text, ab no column and count
+     * the builtin whatever the code sets: the rows kept, as
+     * eval_agg_quoted_text writes it, no aggregate the code calls (#3378) */
+    if (w->qcount && w->in_take && fp == (const void*)ray_count_fn && e->len == 2 &&
+        eval_agg_kind(e, w->tbl) == 3 && eval_agg_quoted_sym(es[1], w->tbl))
+        return AW_TOP;
     /* the values a form gives, read again or not */
     if (fp == (const void*)ray_quote_fn) {
         if (e->len != 2) { aw_dynamic(w); return AW_TOP; }
@@ -73161,7 +73181,10 @@ static aw_val_t* aw_call(aw_t* w, ray_t* e, aw_scope_t* s) {
     aw_val_t** args = e->len > 1 ? aw_alloc(w, (size_t)(e->len - 1) * sizeof *args) : NULL;
     if (e->len > 1 && !args) return AW_TOP;
     w->fixed_form = NULL;
+    bool take0 = w->in_take;
+    if (w->qcount && (fp == (const void*)ray_take_fn || fp == (const void*)ray_til_fn)) w->in_take = true;
     for (int64_t i = 1; i < e->len && !w->stop; i++) args[i - 1] = aw_expr(w, es[i], s);
+    w->in_take = take0;
     /* an eval of code the text fixes: its argument read as a quote, a
      * parse of a literal string or a list of literals (aw_list) */
     if (!w->stop && fp == (const void*)ray_eval_builtin_fn && e->len == 2 && w->fixed_form == es[1]) w->fixed++;
@@ -73199,8 +73222,8 @@ static int aw_id_qcmp(const void* a, const void* b) {
  * as one, in one scope, and with `fixed` as the binding's judgement does
  * (bind_eval_reads_note). */
 static int eval_code_reads_v(ray_t* const* es, int64_t ne, ray_t* tbl, int64_t** cols, int64_t* ncols,
-                             int64_t* evals, int64_t* fixed) {
-    aw_t w = { .tbl = tbl, .bind = fixed != NULL };
+                             int64_t* evals, int64_t* fixed, bool qcount) {
+    aw_t w = { .tbl = tbl, .bind = fixed != NULL, .qcount = qcount };
     *cols = NULL;
     *ncols = 0;
     for (w.pass = 1; !w.stop; w.pass++) {
@@ -73240,7 +73263,12 @@ static int eval_code_reads_v(ray_t* const* es, int64_t ne, ray_t* tbl, int64_t**
     return status;
 }
 static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols) {
-    return eval_code_reads_v(&e, 1, tbl, cols, ncols, NULL, NULL);
+    return eval_code_reads_v(&e, 1, tbl, cols, ncols, NULL, NULL, false);
+}
+/* eval_code_reads of an aggregate's argument whose quoted counts in a take
+ * or a til are the rows kept (whole_agg_quoted_runs) */
+static int eval_code_reads_quoted(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols) {
+    return eval_code_reads_v(&e, 1, tbl, cols, ncols, NULL, NULL, true);
 }
 
 /* bind_referenced_columns' judgement of (eval X), X code the text fixes:
@@ -73261,7 +73289,7 @@ static bool bind_eval_reads_note(ray_t* e, ray_t* tbl) {
     int64_t* ids = NULL;
     int64_t n = 0, evals = 0, fixed = 0;
     bool ok = b->nroots > 0 &&
-              eval_code_reads_v(b->roots, b->nroots, tbl, &ids, &n, &evals, &fixed) != AW_DYNAMIC &&
+              eval_code_reads_v(b->roots, b->nroots, tbl, &ids, &n, &evals, &fixed, false) != AW_DYNAMIC &&
               evals == fixed;
     if (ok && b->n + n > b->cap) {
         int64_t c = b->cap ? b->cap : 8;

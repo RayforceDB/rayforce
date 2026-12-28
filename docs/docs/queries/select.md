@@ -4200,6 +4200,19 @@ before, and `3` with `n` grown by one beside `k: 7`. Code the read ahead
 cannot follow, a call of a computed function for one, also reads as
 before.
 
+A count of a quoted symbol that names no column, written in the `take` or
+`til` itself, counts the kept rows (see above) and is no aggregate the
+code calls: `(count (take w (+ (count 'ab) E)))` is `4` with `n` grown by
+one, alone, beside `k: 7` or a sum (`3` under `where: (> w 5)`), and over
+`(take t 0)` or a `where:` that keeps no row it is `0` and `E` does not
+run, a quoted `(raise 'boom)` included. Until 2026-12, beside `k: 7` only,
+it ran `E` once over no row and raised its error
+([#3378](https://github.com/RayforceDB/rayforce/issues/3378)). To run the
+code whatever the rows, run it before the select and use its value: `(set
+b (eval (quote (do (set n (+ n 1)) 0))))`, then `(count (take w (+ (count
+'ab) b)))`. With a column `ab` the count is an aggregate written in the
+argument and reads as before.
+
 Until 2026-12 the aggregate written as the output ran such code once per
 kept row when the output stood alone or beside a sum: the counts were `4`
 with `n` grown by `4`, or `3` with `n` grown by `3` under `where: (> w
