@@ -168,6 +168,7 @@ Functions that take other functions as arguments.
 | `fold` | variadic | Reduce with a function, from an initial value or else the first element | `(fold + 0 [1 2 3])` → `6` |
 | `fold-left` | variadic | Left-associative fold | `(fold-left - 10 [1 2 3])` → `4` |
 | `fold-while` | variadic | Fold that stops when the accumulator fails pred | `(fold-while (fn [a] (< a 100)) + 0 (til 1000))` → `105` |
+| `converge` | variadic | Iterate fn from x until fixed point, for n steps, or while pred holds | `(converge 5 (fn [x] (* x 2)) 1)` → `32` |
 | `fold-right` | variadic | Right-associative fold | `(fold-right - 10 [1 2 3])` → `-8` |
 | `scan` | variadic | Running fold (all intermediate results) | `(scan + (enlist 1 2 3))` → `[1 3 6]` |
 | `scan-left` | variadic | Left-to-right running fold | `(scan-left + (enlist 1 2 3))` → `[1 3 6]` |

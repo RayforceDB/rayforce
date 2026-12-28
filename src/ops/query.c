@@ -7181,6 +7181,7 @@ static const struct { void* fn; uint8_t calls; uint8_t shortcut; } key_hof_table
     { (void*)ray_fold_fn,       1, HOF_ACC },   { (void*)ray_scan_fn,       1, HOF_ACC },
     { (void*)ray_fold_left_fn,  1, 0 },         { (void*)ray_fold_right_fn, 1, 0 },
     { (void*)ray_fold_while_fn, 3, 0 },         { (void*)ray_scan_left_fn,  1, 0 },
+    { (void*)ray_converge_fn,   3, 0 },
     { (void*)ray_scan_right_fn, 1, 0 },         { (void*)ray_prior_fn,      1, 0 },
     { (void*)ray_apply_fn,      1, 0 },         { (void*)ray_map_left_fn,   1, 0 },
     { (void*)ray_map_right_fn,  1, 0 },
@@ -78137,7 +78138,7 @@ enum { MARK_NONE, MARK_ALL, MARK_PATTERN, MARK_CMP, MARK_IN };
 static int builtin_mark_args(const ray_t* b, bool str_col) {
     static const char* const all[] = {
         "map", "pmap", "map-left", "map-right", "apply",
-        "fold", "fold-left", "fold-right", "fold-while", "scan", "scan-left", "scan-right",
+        "fold", "fold-left", "fold-right", "fold-while", "converge", "scan", "scan-left", "scan-right",
         "prior", "alter", "modify", "pivot", "try", "set", "let" };
     static const char* const cmp[] = { "==", "!=", "<", "<=", ">", ">=" };
     static const char* const pat[] = { "str-find" };

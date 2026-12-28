@@ -19314,7 +19314,7 @@ static const char* const k_rs_pure[] = {
 static const char* const k_rs_skip[] = {
     "set", "let", "do", "while", "times", "fn", "raise", "try", "quote", "return",
     "map", "pmap", "fold", "scan", "filter", "apply", "map-left", "map-right",
-    "fold-left", "fold-while", "fold-right", "scan-left", "scan-right", "select",
+    "fold-left", "fold-while", "converge", "fold-right", "scan-left", "scan-right", "select",
     "window", "update", "insert", "upsert", "delete", "alter", "modify", "pivot",
     "left-join", "inner-join", "full-join", "anti-join", "semi-mask", "anti-mask",
     "window-join", "window-join1", "asof-join", "xasc", "xdesc", "xkey", "xcol",
