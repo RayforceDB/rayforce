@@ -3770,6 +3770,28 @@ static __attribute__((noinline)) ray_t* fill_other_type(uint16_t dag_opcode, ray
 }
 
 
+/* == or != of a SYM vector and the string "": one cell against "" is
+ * equal when the cell is the null symbol (ray_eq_fn / ray_neq_fn read both
+ * atoms as null), as against the null SYM atom.  So the pair is mapped as
+ * the vector against that atom, which the SYM-atom fast path (R7) answers
+ * on the vector's raw ids, pool-parallel, instead of a boxed atom a row.
+ * Outside a query "" is the only string the cells answer; any other one
+ * is a type error.  NULL when the pair is not that shape.  Kept out of
+ * line: the common SYM-atom compare does not pay for it. */
+__attribute__((noinline))
+static ray_t* map_sym_vec_empty_str(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
+    bool lv = ray_is_vec(left) && left->type == RAY_SYM;
+    bool rv = ray_is_vec(right) && right->type == RAY_SYM;
+    ray_t* s = lv ? right : rv ? left : NULL;
+    if (!s || s->type != -RAY_STR || !RAY_ATOM_IS_NULL(s)) return NULL;
+    ray_t* ns = ray_sym(0);
+    if (!ns || RAY_IS_ERR(ns)) return ns ? ns : ray_error("oom", NULL);
+    ray_t* r = lv ? atomic_map_binary_op(fn, dag_opcode, left, ns)
+                  : atomic_map_binary_op(fn, dag_opcode, ns, right);
+    ray_release(ns);
+    return r;
+}
+
 ray_t* atomic_map_binary_op(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
     if (RAY_UNLIKELY(map_memo_wanted(left) || map_memo_wanted(right)))
         return atomic_map_binary_op_memo(fn, dag_opcode, left, right);
@@ -3824,6 +3846,10 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         if (sop) {
             ray_t* r = ray_cmp_sym_text(sop, left, right);
             if (r) return r;
+            if ((sop == OP_EQ || sop == OP_NE) && (left->type == -RAY_STR || right->type == -RAY_STR)) {
+                r = map_sym_vec_empty_str(fn, dag_opcode, left, right);
+                if (r) return r;
+            }
         }
     }
     /* A list's cells are mapped through here again (atomic_map_unary). */
