@@ -57,24 +57,71 @@
 (set pcl_shadow_abs (do (let abs 5) (fn [x] (abs x))))
 (select {v: v from: (table [v] (enlist [1 2 3])) where: (> (pcl_shadow_abs v) 1)}) !- type
 
-;; Rebinding a captured alias itself must not affect the closure.
-(set pcl_alias_e exp)
-(set pcl_alias_clo (do (let e pcl_alias_e) (fn [x] (e x))))
-(set pcl_alias_e neg)
-(at (select {v: v from: (table [v] (enlist [-1.0 0.0 1.0])) where: (> (pcl_alias_clo v) 1.5)}) 'v) -- [1.0]
+;; Rebinding a captured alias name and having a column of the same name must
+;; not affect the closure.
+(set e exp)
+(set pcl_alias_clo (do (let e e) (fn [x] (e x))))
+(set e neg)
+(at (select {v: v from: (table [e v] (list [9 9 9] [-1.0 0.0 1.0])) where: (> (pcl_alias_clo v) 1.5)}) 'v) -- [1.0]
+
+;; Captured incompatible lambda, aggregate alias, and temporal accessor alias.
+(set pcl_t3 (table [v] (enlist [1 2 3])))
+(set pcl_cap_arity (do (let abs (fn [x y] (+ x y))) (fn [x] (abs x))))
+(select {v: v from: pcl_t3 where: (> (pcl_cap_arity v) 1)}) !- arity
+(set pcl_cap_sum_avg (do (let sum avg) (fn [x] (sum x))))
+(at (select {v: v from: pcl_t3 where: (> (pcl_cap_sum_avg v) 4)}) 'v) -- []
+(set pcl_cap_avg_sum (do (let avg sum) (fn [x] (avg x))))
+(at (select {v: v from: pcl_t3 where: (> (pcl_cap_avg_sum v) 4)}) 'v) -- [1 2 3]
+(set pcl_cap_dd_neg (do (let dd neg) (fn [x] (dd x))))
+(at (select {v: v from: pcl_t3 where: (< (pcl_cap_dd_neg v) 0)}) 'v) -- [1 2 3]
+
+;; Shadowed type/in operators must never be statically folded.
+(set pcl_sh_ty_arg (fn [type x] (if (in (type x) ['i64 'I64]) (+ x 10) (+ x 20))))
+(update {r: (pcl_sh_ty_arg 5 v) from: pcl_t3}) !- type
+(set pcl_sh_ty_let (fn [x] (let type 5) (if (in (type x) ['i64 'I64]) (+ x 10) (+ x 20))))
+(update {r: (pcl_sh_ty_let v) from: pcl_t3}) !- type
+(set pcl_sh_in_let (fn [x] (let in 5) (if (in (type x) ['i64 'I64]) (+ x 10) (+ x 20))))
+(update {r: (pcl_sh_in_let v) from: pcl_t3}) !- type
+
+;; Initializers referenced only inside conditional arms must still run eagerly.
+(set pcl_cond_bad1 (fn [x] (let y (+ [1 2] [1 2 3])) (if true x y)))
+(select {v: v from: pcl_t3 where: (> (pcl_cond_bad1 v) 2)}) !- length
+(set pcl_cond_bad2 (fn [x] (let y (+ [1 2] [1 2 3])) (if false y (+ x 1))))
+(select {v: v from: pcl_t3 where: (> (pcl_cond_bad2 v) 2)}) !- length
+
+;; Aliases of running/shift builtins must not bypass safety checks.
+(set pcl_run_sums sums)
+(set pcl_run_fn (fn [x] (let y x) (pcl_run_sums y)))
+(select {r: (pcl_run_fn v) from: pcl_t3}) !- type
+(set pcl_run_lag lag)
+(set pcl_lag_fn (fn [x] (let y x) (pcl_run_lag y)))
+(select {r: (pcl_lag_fn v) from: pcl_t3}) !- type
 
 ;; 4. Non-inlinable closure capturing a vector falls back cleanly.
 (set pcl_vec_clo (do (let arr [10 20]) (fn [x] (+ x (first arr)))))
 (at (select {r: (pcl_vec_clo v) from: (table [v] (enlist [1 2 3]))}) 'r) -- [11 12 13]
 (at (select {v: v from: (table [v] (enlist [1 2 3])) where: (> (pcl_vec_clo v) 11)}) 'v) -- [2 3]
 
-;; 5. Allocation guards proving DAG lowering occurs (including dotted helpers).
+;; 5. Allocation guards proving DAG lowering occurs (including dotted helpers
+;;    and acyclic helper chains past depth 16).
 (set pcl_big (table [v] (enlist (* 0.0001 (as 'F64 (til 10000))))))
 (set pcl_big_i (table [v] (enlist (til 10000))))
 (set mathh.zz (fn [x] (+ x 1)))
 (set _ (select {r: (pcl_cosh v) from: pcl_big}))
 (< (at (.mem.ts (select {r: (pcl_cosh v) from: pcl_big})) 'alloc-count) 500) -- true
 (set _ (select {v: v from: pcl_big where: (> (pcl_lift v) 1.2)}))
-(< (at (.mem.ts (select {v: v from: pcl_big where: (> (pcl_lift v) 1.2)})) 'alloc-count) 500) -- true
+(< (at (.mem.ts (select {v: v from: pcl_big where: (> (pcl_lift v) 1.2)})) 'alloc-count) 100) -- true
 (set _ (select {r: (mathh.zz v) from: pcl_big_i}))
 (< (at (.mem.ts (select {r: (mathh.zz v) from: pcl_big_i})) 'alloc-count) 500) -- true
+(set pcl_c0 (fn [x] (+ x 1)))
+(set pcl_c1 (fn [x] (pcl_c0 x))) (set pcl_c2 (fn [x] (pcl_c1 x)))
+(set pcl_c3 (fn [x] (pcl_c2 x))) (set pcl_c4 (fn [x] (pcl_c3 x)))
+(set pcl_c5 (fn [x] (pcl_c4 x))) (set pcl_c6 (fn [x] (pcl_c5 x)))
+(set pcl_c7 (fn [x] (pcl_c6 x))) (set pcl_c8 (fn [x] (pcl_c7 x)))
+(set pcl_c9 (fn [x] (pcl_c8 x))) (set pcl_c10 (fn [x] (pcl_c9 x)))
+(set pcl_c11 (fn [x] (pcl_c10 x))) (set pcl_c12 (fn [x] (pcl_c11 x)))
+(set pcl_c13 (fn [x] (pcl_c12 x))) (set pcl_c14 (fn [x] (pcl_c13 x)))
+(set pcl_c15 (fn [x] (pcl_c14 x))) (set pcl_c16 (fn [x] (pcl_c15 x)))
+(set pcl_c17 (fn [x] (pcl_c16 x)))
+(set _ (select {r: (pcl_c17 v) from: pcl_big_i}))
+(< (at (.mem.ts (select {r: (pcl_c17 v) from: pcl_big_i})) 'alloc-count) 200) -- true
