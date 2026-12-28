@@ -49,6 +49,8 @@ static inline ray_t** ray_dict_slots(ray_t* d) {
 
 /* Lookup index of `key_atom` in `keys` vector, or -1 if not found.
  * `key_atom` may be of any atom type matching the keys vector. */
+/* Owned I64 positions or error, NULL when callers should probe individually. */
+ray_t* ray_dict_find_vector(ray_t* dict, ray_t* probes);
 int64_t ray_dict_find_idx(ray_t* d, ray_t* key_atom);
 
 /* Replace the value at an existing dictionary index (COW; consumes d; val retained). */

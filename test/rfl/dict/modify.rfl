@@ -50,3 +50,22 @@
 (sum (value (modify dm_nested [a b] (fn [x] (count (distinct x)))))) -- 5
 (sum (value (modify dm_nested [a b] (fn [x y] (+ y (count (distinct x)))) 1))) -- 7
 (at (modify dm_t 'v (fn [x y] (reverse (+ x y))) 5) 'v) -- [25 15]
+
+;; Special forms that require syntax are rejected, even for an empty batch.
+(modify dm_d 'a try 9) !- type
+(modify dm_t 'v try 9) !- type
+(modify dm_d (as 'SYM []) if) !- type
+(modify dm_d (as 'SYM []) neg 5) -- {a:1 b:2 c:3}
+(modify {a: true} 'a and false) -- {a:false}
+(modify {a: false} 'a or true) -- {a:true}
+
+;; Cross-type probes follow scalar dictionary equality, preserving the
+;; first match and applying repeated updates in vector order.
+(modify (dict [0Nl 0 2] [10 20 30]) [0Nf -0.0] + 1) -- (dict [0Nl 0 2] [11 21 30])
+(modify (dict [0Nl 0 2] [10 20 30]) [2.5] + 1) !- domain
+(modify (dict [9007199254740993 9007199254740992] [10 20]) [9007199254740992.0 9007199254740992.0] + 1) -- (dict [9007199254740993 9007199254740992] [12 20])
+(set dm_float_keys (as 'F64 dm_k))
+(value (modify dm_4k dm_float_keys + 1)) -- (value (modify dm_4k dm_k + 1))
+(set dm_mixed_allocs (at (.mem.ts (modify dm_4k dm_float_keys + 1)) 'alloc-count))
+(set dm_same_allocs (at (.mem.ts (modify dm_4k dm_k + 1)) 'alloc-count))
+(< dm_mixed_allocs (+ dm_same_allocs 32)) -- true

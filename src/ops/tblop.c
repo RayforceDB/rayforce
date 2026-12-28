@@ -1768,25 +1768,21 @@ ray_t* ray_modify_fn(ray_t** args, int64_t n) {
     ray_t* fn = args[2];
     ray_t* extra = (n == 4) ? args[3] : NULL;
 
+    if (tbl->type != RAY_TABLE && tbl->type != RAY_DICT)
+        return ray_error("type", "modify: first arg must be a table or dict, got %s", ray_type_name(tbl->type));
+    ray_t* callback_err = ray_check_value_callback(fn);
+    if (callback_err) return callback_err;
+
     if (tbl->type == RAY_DICT) {
-        if (!fn || fn->type < RAY_LAMBDA || fn->type > RAY_VARY)
-            return ray_error("type", "modify: expected a callable function, got %s",
-                             ray_type_name(fn ? fn->type : 0));
         if (ray_is_vec(col_name)) {
             int64_t kn = col_name->len;
             if (kn == 0) {
                 ray_retain(tbl);
                 return tbl;
             }
-            ray_t* keys = ray_dict_keys(tbl);
-            ray_t* idxs = NULL;
-            const int64_t* ip = NULL;
-            if (keys->type == col_name->type &&
-                !((keys->attrs & RAY_ATTR_SLICE) && (col_name->attrs & RAY_ATTR_HAS_NULLS))) {
-                idxs = ray_find_fn(keys, col_name);
-                if (!idxs || RAY_IS_ERR(idxs)) return idxs ? idxs : ray_error("oom", NULL);
-                ip = (const int64_t*)ray_data(idxs);
-            }
+            ray_t* idxs = ray_dict_find_vector(tbl, col_name);
+            if (RAY_IS_ERR(idxs)) return idxs;
+            const int64_t* ip = idxs ? ray_data(idxs) : NULL;
             ray_retain(tbl);
             ray_t* out = tbl;
             for (int64_t i = 0; i < kn; i++) {
@@ -1849,8 +1845,6 @@ ray_t* ray_modify_fn(ray_t** args, int64_t n) {
         return out;
     }
 
-    if (tbl->type != RAY_TABLE)
-        return ray_error("type", "modify: first arg must be a table or dict, got %s", ray_type_name(tbl->type));
     if (col_name->type != -RAY_SYM)
         return ray_error("type", "modify: second arg must be a symbol, got %s", ray_type_name(col_name->type));
 

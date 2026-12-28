@@ -4809,6 +4809,16 @@ static ray_t* special_form_value_error(const ray_t* fn) {
                              "so it cannot be applied to values", ray_fn_name(fn));
 }
 
+ray_t* ray_check_value_callback(ray_t* fn) {
+    if (!fn || fn->type < RAY_LAMBDA || fn->type > RAY_VARY)
+        return ray_error("type", "call: expected a callable function, got %s",
+                         ray_type_name(fn ? fn->type : 0));
+    if (fn->type != RAY_LAMBDA && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
+        !fn_is_vary(fn, ray_and_vary_fn) && !fn_is_vary(fn, ray_or_vary_fn))
+        return special_form_value_error(fn);
+    return NULL;
+}
+
 /* An ordinary variadic builtin applied to `n` borrowed values. */
 static ray_t* call_vary_values(ray_t* fn, ray_t* const* args, int64_t n) {
     if (fn->attrs & RAY_FN_SPECIAL_FORM) return special_form_value_error(fn);
