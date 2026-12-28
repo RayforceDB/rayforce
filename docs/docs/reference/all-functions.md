@@ -409,7 +409,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `map` | `(map f v)` applies `f` to each element of `v`; `(map f val v)` calls `f(val, elem)` for each element, passing `val` whole each time |
 | `map-left` | Map each element of the left over the whole right |
 | `map-right` | Map the whole left over each element of the right |
-| `modify` | Functional table update (returns new table) |
+| `modify` | Apply fn (optionally with arg) to a table column or dict entry, returning a new table or dict |
 | `or` | Logical OR; element-wise on vectors and lists, each element by its truthiness, in a query too (lengths must match) |
 | `pivot` | Pivot table — reshape long to wide format |
 | `pmap` | `map` with the calls run in parallel on the pool's workers when the function is proven pure and the calls are worth it; the same result, result types, error and 2 or 3 arguments as `map` |
@@ -865,7 +865,7 @@ Create and manipulate tables, dictionaries, and their metadata.
 | `fkeys` | unary | — | Inspect linked-column metadata as `column -> target table` | `(fkeys fact)` |
 | `union-all` | binary | — | Concatenate two tables (all rows, no dedup). A parted operand (`.db.parted.get`) is read into memory first: the result is a plain table, and the partition key becomes a column | `(union-all t1 t2)` |
 | `unify` | binary | — | A two-element list of both values, as given (no merge, no type coercion) | `(unify d1 d2)` |
-| `modify` | variadic | restricted | Functional table update (returns new table) | `(modify trades 'price (fn [p] (* p 1.1)))` |
+| `modify` | variadic | restricted | Apply fn (optionally with arg) to a table column or dict entry, returning a new table or dict | `(modify trades 'price (fn [p] (* p 1.1)))` |
 | `delete` | unary | special, restricted (named target) | Remove the rows a predicate matches: `{from: 't where: p}` removes them in place, `{from: t where: p}` returns a new table. Both clauses are required | `(delete {from: 'trades where: (> price 100)})` |
 | `ungroup` | unary | — | Flatten a grouped table's nested list columns into one row per element | `(ungroup gt)` |
 | `pivot` | variadic | — | Pivot table — reshape long to wide format | `(pivot trades 'sym 'date 'price sum)` |

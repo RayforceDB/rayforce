@@ -1,0 +1,19 @@
+;; Functional modify on dictionaries and optional 4th argument
+(set dm_d (dict [a b c] [1 2 3]))
+(modify dm_d 'a (fn [x] (* x 10))) -- {a:10 b:2 c:3}
+(modify dm_d 'a + 10) -- {a:11 b:2 c:3}
+(modify dm_d [a c] * 3) -- {a:3 b:2 c:9}
+;; Original dict is not mutated
+(at dm_d 'a) -- 1
+(at dm_d 'c) -- 3
+;; Missing key and integer-keyed dicts
+(modify dm_d 'missing + 1) !- domain
+(modify (dict [1 2] [10 20]) 2 + 5) -- (dict [1 2] [10 25])
+;; Table with optional 4th argument
+(set dm_t (table [k v] (list ['a 'b] [10 20])))
+(at (modify dm_t 'v + 5) 'v) -- [15 25]
+(at dm_t 'v) -- [10 20]
+;; Errors
+(modify 42 'a + 1) !- type
+(modify dm_d 'a) !- arity
+(modify dm_d 'a + 1 2) !- arity

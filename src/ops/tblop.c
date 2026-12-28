@@ -1753,15 +1753,62 @@ ray_t* ray_fkeys_fn(ray_t* tbl) {
  * modify
  * ══════════════════════════════════════════ */
 
-/* (modify tbl col_name fn) — apply fn to the named column, return new table */
+/* (modify target key fn [arg]) — apply fn (optionally with arg) to a table
+ * column or dict entry/entries, returning a new table or dict. */
 ray_t* ray_modify_fn(ray_t** args, int64_t n) {
-    if (n < 3) return ray_error("arity", "modify expects 3 arguments: table, column, function, got %lld", (long long)n);
+    if (n < 3 || n > 4)
+        return ray_error("arity", "modify expects 3 or 4 arguments: target, col-or-key, function [, arg], got %lld", (long long)n);
     ray_t* tbl = args[0];
     ray_t* col_name = args[1];
     ray_t* fn = args[2];
+    ray_t* extra = (n == 4) ? args[3] : NULL;
+
+    if (tbl->type == RAY_DICT) {
+        if (ray_is_vec(col_name)) {
+            ray_retain(tbl);
+            ray_t* out = tbl;
+            int64_t kn = col_name->len;
+            for (int64_t i = 0; i < kn; i++) {
+                int alloc = 0;
+                ray_t* k = collection_elem(col_name, i, &alloc);
+                if (!k || RAY_IS_ERR(k)) {
+                    ray_release(out);
+                    return k ? k : ray_error("oom", NULL);
+                }
+                ray_t* old = ray_dict_get(out, k);
+                if (!old || RAY_IS_ERR(old)) {
+                    if (alloc) ray_release(k);
+                    ray_release(out);
+                    return old ? old : ray_error("domain", "modify: key not found");
+                }
+                ray_t* nv = extra ? call_fn2(fn, old, extra) : call_fn1(fn, old);
+                ray_release(old);
+                if (!nv || RAY_IS_ERR(nv)) {
+                    if (alloc) ray_release(k);
+                    ray_release(out);
+                    return nv ? nv : ray_error("oom", NULL);
+                }
+                out = ray_dict_upsert(out, k, nv);
+                ray_release(nv);
+                if (alloc) ray_release(k);
+                if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+            }
+            return out;
+        }
+        ray_t* old = ray_dict_get(tbl, col_name);
+        if (!old || RAY_IS_ERR(old))
+            return old ? old : ray_error("domain", "modify: key not found");
+        ray_t* nv = extra ? call_fn2(fn, old, extra) : call_fn1(fn, old);
+        ray_release(old);
+        if (!nv || RAY_IS_ERR(nv)) return nv ? nv : ray_error("oom", NULL);
+        ray_retain(tbl);
+        ray_t* out = ray_dict_upsert(tbl, col_name, nv);
+        ray_release(nv);
+        return out;
+    }
 
     if (tbl->type != RAY_TABLE)
-        return ray_error("type", "modify: first arg must be a table, got %s", ray_type_name(tbl->type));
+        return ray_error("type", "modify: first arg must be a table or dict, got %s", ray_type_name(tbl->type));
     if (col_name->type != -RAY_SYM)
         return ray_error("type", "modify: second arg must be a symbol, got %s", ray_type_name(col_name->type));
 
@@ -1771,8 +1818,8 @@ ray_t* ray_modify_fn(ray_t** args, int64_t n) {
     if (!col) return ray_error("domain", "modify: column not found");
 
     /* Apply fn to the entire column vector (atomic fns will map element-wise) */
-    ray_t* new_col = call_fn1(fn, col);
-    if (RAY_IS_ERR(new_col)) return new_col;
+    ray_t* new_col = extra ? call_fn2(fn, col, extra) : call_fn1(fn, col);
+    if (!new_col || RAY_IS_ERR(new_col)) return new_col ? new_col : ray_error("oom", NULL);
 
     /* Build new table: copy all columns, replacing the target */
     int64_t ncols = ray_table_ncols(tbl);
