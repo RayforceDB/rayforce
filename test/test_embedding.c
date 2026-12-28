@@ -36,6 +36,7 @@
 #include "lang/internal.h"
 #include "lang/format.h"
 #include "core/platform.h"
+#include "core/pool.h"
 #include "store/hnsw.h"
 #include "store/fileio.h"
 #include <math.h>
@@ -2122,6 +2123,72 @@ static test_result_t test_knn_heap_patterns(void) {
     PASS();
 }
 
+/* A missing distance (a row with a null coordinate) ranks after every
+ * distance there is, at any number of workers, in each worker's heap and in
+ * the merge of them (#3346).  30000 rows [30000-i 0 0 0], row 29078 null:
+ * the three nearest to zero are the last three rows, and the whole order is
+ * the distances sorted with the missing one last; nearest: with and without
+ * a filter agrees.  On the base, eight workers answered [29080 29079 29077]. */
+static int64_t knn_missing_i64(const char* expr) {
+    /* not eval_i64: its failure jumps out past the pool's restore */
+    ray_t* r = ray_eval_str(expr);
+    if (!r || RAY_IS_ERR(r) || r->type != -RAY_I64) {
+        if (r && RAY_IS_ERR(r)) ray_error_free(r);
+        else if (r) ray_release(r);
+        return INT64_MIN;
+    }
+    int64_t v = r->i64;
+    ray_release(r);
+    return v;
+}
+
+static const char* knn_missing_check(void) {
+    if (knn_missing_i64("(sum (== (at (.emb.knn V Z 3 'l2) '_rowid) [29999 29998 29997]))") != 3)
+        return "l2 k=3 is not [29999 29998 29997]";
+    if (knn_missing_i64("(sum (== (at (.emb.knn V Z 30000 'l2) '_rowid) ORD))") != 30000)
+        return "l2 k=30000 is not the finite-first sort of .emb.l2-dist";
+    if (knn_missing_i64("(sum (nil? (at (.emb.knn V Z 30000 'l2) '_dist)))") != 1)
+        return "l2 _dist does not hold exactly one 0Nf";
+    if (knn_missing_i64("(last (at (.emb.knn V Z 30000 'cosine) '_rowid))") != 29078)
+        return "cosine: the missing row is not last";
+    if (knn_missing_i64("(sum (== (at (.emb.knn V Z 3 'ip) '_rowid) [0 1 2]))") != 3)
+        return "ip k=3 is not [0 1 2]";
+    if (knn_missing_i64("(sum (== (at (select {from: TV nearest: (.emb.knn vec Z 'l2) take: 3}) 'id) [29999 29998 29997]))") != 3)
+        return "nearest: k=3 is not [29999 29998 29997]";
+    if (knn_missing_i64("(sum (== (at (select {from: TV where: (> id 28000) nearest: (.emb.knn vec Z 'l2) take: 2000}) 'id) "
+                        "(at ORD (where (> ORD 28000)))))") != 1999)
+        return "filtered nearest: is not the finite-first sort";
+    return NULL;
+}
+
+static test_result_t test_knn_missing_any_workers(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set V (map (fn [i] (if (== i 29078) [0Nf 0.0 0.0 0.0] (as 'F64 (concat (- 30000 i) [0 0 0])))) (til 30000)))"
+        "    (set Z [0.0 0.0 0.0 0.0])"
+        "    (set D (.emb.l2-dist V Z))"
+        "    (set F (where (not (nil? D))))"
+        "    (set ORD (concat (at F (iasc (at D F))) (where (nil? D))))"
+        "    (set TV (table [id vec] (list (til 30000) V))) 0)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    ray_pool_t* p = ray_pool_get();
+    uint32_t cores = p ? ray_pool_total_workers(p) : 1;
+    static const uint32_t totals[] = { 1, 2, 3, 4, 8 };
+    const char* bad = NULL;
+    uint32_t at = 0;
+    for (size_t i = 0; i < sizeof totals / sizeof totals[0] && !bad; i++) {
+        ray_pool_destroy();
+        at = totals[i];
+        if (ray_pool_init_total(at) != RAY_OK) bad = "no pool of that size";
+        else bad = knn_missing_check();
+    }
+    /* the tests after it in this process get the pool they had */
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(cores), RAY_OK);
+    if (bad) FAILF("%u workers: %s", (unsigned)at, bad);
+    PASS();
+}
+
 /* ============ Suite table ============ */
 
 #ifdef DEBUG
@@ -2295,6 +2362,7 @@ const test_entry_t embedding_entries[] = {
     { "embedding/ann_efs_out_of_range", test_ann_efs_out_of_range, emb_setup, emb_teardown },
     { "embedding/hnsw_info_all_metrics", test_hnsw_info_all_metrics, emb_setup, emb_teardown },
     { "embedding/knn_heap_patterns", test_knn_heap_patterns, emb_setup, emb_teardown },
+    { "embedding/knn_missing_any_workers", test_knn_missing_any_workers, emb_setup, emb_teardown },
 #ifdef DEBUG
     { "embedding/leftover_alloc_fail", test_leftover_alloc_fail, emb_setup, emb_teardown },
 #endif

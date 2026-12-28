@@ -81742,6 +81742,7 @@ by_dict_done:
             ray_graph_free(g); ray_release(tbl);
             scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
         }
+        bool is_ann = head->i64 == ann_sym_id;
         switch (qvec->type) {
             case RAY_F32:
                 memcpy(nearest_query_owned, ray_data(qvec), (size_t)dim * sizeof(float));
@@ -81751,14 +81752,17 @@ by_dict_done:
                 for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
                 break;
             }
+            /* An integer null is a missing coordinate for the exact search,
+             * as in .emb.knn; the HNSW index has no rank for a missing
+             * distance, so .emb.ann keeps the sentinel's value (#3346). */
             case RAY_I32: {
                 int32_t* s = (int32_t*)ray_data(qvec);
-                for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
+                for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = s[j] == NULL_I32 && !is_ann ? NULL_F32 : (float)s[j];
                 break;
             }
             case RAY_I64: {
                 int64_t* s = (int64_t*)ray_data(qvec);
-                for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
+                for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = s[j] == NULL_I64 && !is_ann ? NULL_F32 : (float)s[j];
                 break;
             }
         }
