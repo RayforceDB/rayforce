@@ -3543,6 +3543,36 @@ whole argument, such as `(sum (+ (K) (sum c1)))`, and a helper the planner
 does not inline keep the rule of
 [an aggregate of a helper call](#an-aggregate-of-a-helper-call) below.
 
+Arithmetic around such a helper call keeps its one value too
+([#3377](https://github.com/RayforceDB/rayforce/issues/3377)). When the
+aggregate's argument is `+`, `-`, `*`, `/` or `div` over numeric literals
+and calls of helpers whose bodies reduce, as above, the arithmetic is
+applied once to the helpers' values and the outer aggregate reads the
+result as one value, as it would read a helper whose body is that
+arithmetic. With `v` = `[1 2 3 4]` and `(set g (fn [x] (sum x)))`,
+`(sum (+ 0 (g v)))` gives `10` alone, beside `s: (sum v)` and beside
+`k: 7`, and `10` on each row beside `w: v`. `(sum (* 2 (g v)))` gives
+`20`, `(sum (+ 1 (g v)))` `11` and `(sum (div (g v) 2))` `5`; with
+`where: (> v 2)` they give `14`, `8` and `3`, and with no row kept `0`,
+`1` and `0`, the arithmetic on the helper's sum of nothing.
+`(count (+ 0 (g v)))` gives `1` and `(prod (+ 0 (g v)))` gives `10`. A literal
+`((fn [x] (sum x)) v)`, a nullary `(fn [] (sum v))`, a helper that calls
+`g`, and a helper passed as a lambda's parameter behave the same. The
+direct `(sum (+ 0 (sum v)))` still gives `40` in every layout. A column or
+direct aggregate in another operand, a name such as a global `c` in
+`(+ c (g v))`, a helper the planner leaves as a call, such as
+`(fn [x] (let q 1) (sum x))`, and a helper whose body reduces nothing keep
+their own rules. A local of a helper's or operator's name is read as its
+value: a parameter `g` bound to `inc` sums `(+ 0 (inc v))` row by row.
+
+**BREAKING CHANGE (#3377).** When such an output was the select's only
+output, or sat only beside other aggregates, the helper's value was
+spread over the kept rows: `(sum (+ 0 (g v)))` gave `40`,
+`(sum (* 2 (g v)))` `80`, `(count (+ 0 (g v)))` `4` and
+`(prod (+ 0 (g v)))` `10000` (`14` for the sum with `where: (> v 2)`).
+Beside `k: 7` or a column it already gave `10`. For the spread total, write
+the inner reduction directly: `(sum (+ 0 (sum v)))` gives `40`.
+
 For floating-point results, a mixed projection can multiply the inner
 value by the row count for `sum` or raise it to that power for `prod`.
 Rounding can differ from repeated addition or multiplication. Near
