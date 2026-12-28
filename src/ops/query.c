@@ -82337,17 +82337,15 @@ by_dict_done:
             ray_hnsw_metric_t metric = RAY_HNSW_COSINE;
             if (nlen >= 4) {
                 ray_t* mv = nlist[3];
-                if (mv && mv->type == -RAY_SYM) {
-                    int64_t mid = mv->i64;
-                    if (mid == ray_sym_find("l2", 2))          metric = RAY_HNSW_L2;
-                    else if (mid == ray_sym_find("ip", 2))     metric = RAY_HNSW_IP;
-                    else if (mid == ray_sym_find("cosine", 6)) metric = RAY_HNSW_COSINE;
-                    else {
-                        ray_free_raw(nearest_query_owned);
-                        ray_graph_free(g); ray_release(tbl);
-                        scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("domain",
-                            "nearest (.emb.knn): metric must be 'cosine, 'l2, or 'ip");
-                    }
+                bool is_sym = mv && mv->type == -RAY_SYM;
+                if (is_sym && mv->i64 == ray_sym_find("l2", 2))          metric = RAY_HNSW_L2;
+                else if (is_sym && mv->i64 == ray_sym_find("ip", 2))     metric = RAY_HNSW_IP;
+                else if (is_sym && mv->i64 == ray_sym_find("cosine", 6)) metric = RAY_HNSW_COSINE;
+                else {
+                    ray_free_raw(nearest_query_owned);
+                    ray_graph_free(g); ray_release(tbl);
+                    scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("domain",
+                        "nearest (.emb.knn): metric must be 'cosine, 'l2, or 'ip");
                 }
             }
             root = ray_knn_rerank(g, root, col_sym, nearest_query_owned, dim, k_req, metric);
