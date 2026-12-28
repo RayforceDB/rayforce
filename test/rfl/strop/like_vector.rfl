@@ -72,7 +72,7 @@
 (> (count (distinct w)) 65536) -- true
 (set LS (fn [] (at (.sys.mem) 'like-sel-runs)))
 ;; the shapes of a query over table X, the pattern the global P
-(set QS (fn [X] (list (at (select {from: X where: (like w P)}) 'v) (at (select {from: X where: (not (like w P))}) 'v) (at (select {from: X where: (and (within v [1000 3100]) (like w P))}) 'v) (at (select {from: X where: (and (within v [1000 3100]) (not (like w P)))}) 'v) (at (select {from: X where: (and (== v 1023) (like w P))}) 'v) (at (select {from: X where: (and (== v 1024) (not (like w P)))}) 'v) (at (select {from: X where: (and (< v 0) (like w P))}) 'v) (at (select {from: X where: (and (== m 1) (like w P))}) 'v) (at (select {from: X where: (and (== m 1) (not (like w P)) (!= w ""))}) 'v) (select {from: X by: m c: (count v) s: (sum v) where: (and (== (% v 5) 0) (like w P)) asc: m}))))
+(set QS (fn [X] (list (at (select {from: X where: (like w P)}) 'v) (at (select {from: X where: (not (like w P))}) 'v) (at (select {from: X where: (and (within v [1000 3100]) (like w P))}) 'v) (at (select {from: X where: (and (within v [1000 3100]) (not (like w P)))}) 'v) (at (select {from: X where: (and (== v 1023) (like w P))}) 'v) (at (select {from: X where: (and (== v 1024) (not (like w P)))}) 'v) (at (select {from: X where: (and (< v 0) (like w P))}) 'v) (at (select {from: X where: (and (== m 1) (like w P))}) 'v) (at (select {from: X where: (and (== m 1) (not (like w P)) (!= w ""))}) 'v) (select {from: X by: m c: (count v) s: (sum v) where: (and (== (% v 5) 0) (like w P)) asc: m}) (count (select {from: X where: (like w P)})) (count (select {from: X where: (not (like w P))})))))
 ;; route on, route off, for one pattern: equal answers, and the route taken
 (set CMP (fn [p] (do (set P p) (set n0 (LS)) (set on (list (QS F) (QS T))) (set n1 (LS)) (.os.setenv "RAY_LIKE_SEL" "0") (set off (list (QS F) (QS T))) (set n2 (LS)) (.os.setenv "RAY_LIKE_SEL" "") (list (identical on off) (> n1 n0) (== n2 n1)))))
 (CMP "*google*") -- (list true true true)
@@ -90,8 +90,9 @@
 (CMP "*abcdefghij/1*") -- (list true true true)
 ;; the answers themselves, against the strings
 (set WS (as 'STR w))
-(count (select {from: F where: (like w "*google*")})) -- (sum (as 'I64 (like WS "*google*")))
-(count (select {from: F where: (not (like w "*google*"))})) -- (- N (sum (as 'I64 (like WS "*google*"))))
+;; a count of a like (or its negation) alone counts the selection: one run
+(do (set n0 (LS)) (set cn (count (select {from: F where: (like w "*google*")}))) (list cn (- (LS) n0))) -- (list (sum (as 'I64 (like WS "*google*"))) 1)
+(do (set n0 (LS)) (set cn (count (select {from: F where: (not (like w "*google*"))}))) (list cn (- (LS) n0))) -- (list (- N (sum (as 'I64 (like WS "*google*")))) 1)
 (at (select {from: F where: (and (within v [1000 3100]) (like w "*.google.*"))}) 'v) -- (+ 1000 (where (like (at WS (+ 1000 (til 2101))) "*.google.*")))
 ;; a cold dictionary: its entries marked and swept first, then the rows
 (.os.setenv "RAY_SYM_COLD" "1") -- "1"

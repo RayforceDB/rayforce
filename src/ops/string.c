@@ -1302,8 +1302,16 @@ ray_t* exec_like(ray_graph_t* g, ray_op_t* op) {
     return exec_like_with(g, input, pat_v);
 }
 
-ray_t* exec_like_selection(ray_graph_t* g, ray_op_t* op, bool neg, ray_t* sel, bool* all_pass) {
+ray_t* exec_like_selection(ray_graph_t* g, ray_op_t* op, ray_t* sel, bool* all_pass) {
     *all_pass = false;
+    bool neg = false;
+    while (op && op->opcode == OP_ALIAS && op->arity == 1) op = op_child(g, op, 0);
+    if (op && op->opcode == OP_NOT && op->arity == 1) {
+        neg = true;
+        op = op_child(g, op, 0);
+        while (op && op->opcode == OP_ALIAS && op->arity == 1) op = op_child(g, op, 0);
+    }
+    if (!op || op->opcode != OP_LIKE) return NULL;
     ray_t* st = NULL;
     int64_t ssym = 0;
     ray_op_t* pop = op_child(g, op, 1);

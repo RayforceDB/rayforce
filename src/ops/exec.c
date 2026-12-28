@@ -6255,23 +6255,13 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
              * selection is built (or refined) by the workers as they match,
              * with no BOOL of the table's rows (ray_like_sym_sel). */
             if (input->type == RAY_TABLE && input == g->table) {
-                ray_op_t* lp = op_child(g, op, 1);
-                bool lneg = false;
-                while (lp && lp->opcode == OP_ALIAS && lp->arity == 1) lp = op_child(g, lp, 0);
-                if (lp && lp->opcode == OP_NOT && lp->arity == 1) {
-                    lneg = true;
-                    lp = op_child(g, lp, 0);
-                    while (lp && lp->opcode == OP_ALIAS && lp->arity == 1) lp = op_child(g, lp, 0);
-                }
-                if (lp && lp->opcode == OP_LIKE) {
-                    bool lap = false;
-                    ray_t* ls = exec_like_selection(g, lp, lneg, g->selection, &lap);
-                    if (ls && RAY_IS_ERR(ls)) { ray_release(input); return ls; }
-                    if (ls || lap) {
-                        if (g->selection) ray_rowsel_release(g->selection);
-                        g->selection = ls;           /* NULL: every row passes */
-                        return input;
-                    }
+                bool lap = false;
+                ray_t* ls = exec_like_selection(g, op_child(g, op, 1), g->selection, &lap);
+                if (ls && RAY_IS_ERR(ls)) { ray_release(input); return ls; }
+                if (ls || lap) {
+                    if (g->selection) ray_rowsel_release(g->selection);
+                    g->selection = ls;           /* NULL: every row passes */
+                    return input;
                 }
             }
 
