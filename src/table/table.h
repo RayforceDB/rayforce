@@ -46,6 +46,7 @@ int64_t ray_parted_nrows(ray_t* parted_col);
 
 /* Logical rows of any column object (plain, parted wrapper, MAPCOMMON,
  * RAY_ENCCOL) without decoding. */
+bool ray_table_col_is_valid(ray_t* col);
 int64_t ray_table_col_nrows(ray_t* col);
 
 typedef struct {

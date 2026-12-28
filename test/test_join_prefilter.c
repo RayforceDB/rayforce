@@ -543,7 +543,8 @@ static test_result_t test_jp_knob(void) {
 
 /* #599: run `src` with the probe floor at `floor`; *probes gets the number of
  * chained-probe passes that went to the pool: 2 (count and fill) for a
- * dispatched join with matches, 0 for a serial one. */
+ * dispatched join with matches, 1 for a left join over distinct right keys
+ * (the lookup's one pass), 0 for a serial one. */
 static ray_t* jp_at_floor(const char* src, int64_t floor, uint64_t* probes) {
     ray_join_set_par_min(floor);
     uint64_t p0 = atomic_load(&ray_join_par_probes);
@@ -572,7 +573,9 @@ static test_result_t test_jp_par_min(void) {
         "(full-join [venue instrument] L R)",
     };
     /* floor -> dispatched passes.  JP_NL is 40000 rows, five morsels; every
-     * join here has matches, so a dispatched one sends both count and fill. */
+     * join here has matches, so a dispatched one sends both count and fill;
+     * the left join's right keys are distinct, so it is one lookup pass. */
+    static const uint64_t passes[] = { 2, 1, 2 };
     static const struct { int64_t floor; uint64_t want; } cases[] = {
         { RAY_JOIN_PAR_MIN_DEFAULT, 2 }, { 0, 2 }, { JP_NL, 2 },
         { JP_NL + 1, 0 }, { 65536, 0 }, { INT64_MAX, 0 },
@@ -582,18 +585,19 @@ static test_result_t test_jp_par_min(void) {
         ray_join_no_prefilter = false;
         ray_t* want = jp_at_floor(srcs[s], RAY_JOIN_PAR_MIN_DEFAULT, &probes);
         TEST_ASSERT(want && !RAY_IS_ERR(want), "default join");
-        TEST_ASSERT_EQ_I((int64_t)probes, 2);
+        TEST_ASSERT_EQ_I((int64_t)probes, (int64_t)passes[s]);
         for (size_t c = 0; c < sizeof cases / sizeof cases[0]; c++) {
             ray_t* got = jp_at_floor(srcs[s], cases[c].floor, &probes);
             test_result_t r = jp_tables_equal(got, want);
             ray_release(got);
             if (r.status != TEST_PASS) { ray_release(want); return r; }
-            if (probes != cases[c].want) {
+            uint64_t want_probes = cases[c].want ? passes[s] : 0;
+            if (probes != want_probes) {
                 ray_release(want);
                 snprintf(ray_test_fail_buf, sizeof ray_test_fail_buf,
                          "floor %lld: %llu dispatched probes, want %llu: %s",
                          (long long)cases[c].floor, (unsigned long long)probes,
-                         (unsigned long long)cases[c].want, srcs[s]);
+                         (unsigned long long)want_probes, srcs[s]);
                 return (test_result_t){ TEST_FAIL, ray_test_fail_buf };
             }
         }

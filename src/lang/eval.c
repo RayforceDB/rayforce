@@ -3770,6 +3770,27 @@ static __attribute__((noinline)) ray_t* fill_other_type(uint16_t dag_opcode, ray
 }
 
 
+/* == or != of a SYM vector and the string "": one cell against "" is
+ * equal when the cell is the null symbol (ray_eq_fn / ray_neq_fn read both
+ * atoms as null), as against the null SYM atom.  So the pair is mapped as
+ * the vector against that atom, which the SYM-atom fast path (R7) answers
+ * on the vector's raw ids, pool-parallel, instead of a boxed atom a row.
+ * Outside a query a non-null cell against any other string is a type
+ * error.  The caller passes a SYM vector and a string atom (two atoms
+ * were answered before); NULL when the string is not "".  Kept out of
+ * line: the common SYM-atom compare does not pay for it. */
+__attribute__((noinline))
+static ray_t* map_sym_vec_empty_str(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
+    bool lv = left->type == RAY_SYM;
+    if (!RAY_ATOM_IS_NULL(lv ? right : left)) return NULL;
+    ray_t* ns = ray_sym(0);
+    if (RAY_IS_ERR(ns)) return ns;
+    ray_t* r = lv ? atomic_map_binary_op(fn, dag_opcode, left, ns)
+                  : atomic_map_binary_op(fn, dag_opcode, ns, right);
+    ray_release(ns);
+    return r;
+}
+
 ray_t* atomic_map_binary_op(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
     if (RAY_UNLIKELY(map_memo_wanted(left) || map_memo_wanted(right)))
         return atomic_map_binary_op_memo(fn, dag_opcode, left, right);
@@ -3829,6 +3850,10 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         if (sop) {
             ray_t* r = ray_cmp_sym_text(sop, left, right);
             if (r) return r;
+            if ((sop == OP_EQ || sop == OP_NE) && (left->type == -RAY_STR || right->type == -RAY_STR)) {
+                r = map_sym_vec_empty_str(fn, dag_opcode, left, right);
+                if (r) return r;
+            }
         }
     }
     /* A list's cells are mapped through here again (atomic_map_unary). */
@@ -4814,6 +4839,16 @@ static ray_t* special_form_value_error(const ray_t* fn) {
                              "so it cannot be applied to values", ray_fn_name(fn));
 }
 
+ray_t* ray_check_value_callback(ray_t* fn) {
+    if (!fn || fn->type < RAY_LAMBDA || fn->type > RAY_VARY)
+        return ray_error("type", "call: expected a callable function, got %s",
+                         ray_type_name(fn ? fn->type : 0));
+    if (fn->type != RAY_LAMBDA && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
+        !fn_is_vary(fn, ray_and_vary_fn) && !fn_is_vary(fn, ray_or_vary_fn))
+        return special_form_value_error(fn);
+    return NULL;
+}
+
 /* An ordinary variadic builtin applied to `n` borrowed values. */
 static ray_t* call_vary_values(ray_t* fn, ray_t* const* args, int64_t n) {
     if (fn->attrs & RAY_FN_SPECIAL_FORM) return special_form_value_error(fn);
@@ -4871,12 +4906,13 @@ ray_t* call_fn1(ray_t* fn, ray_t* arg) {
 }
 
 /* Helper: call a function object with 2 args. Does not release fn or args. */
-ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
+static ray_t* call_fn2_impl(ray_t* fn, ray_t* a, ray_t* b, bool strict) {
     if (fn_is_restricted(fn)) return ray_error("access", "restricted");
     ray_binary_fn bin = NULL;
-    if (fn->type == RAY_BINARY)                  bin = (ray_binary_fn)(uintptr_t)fn->i64;
-    else if (fn_is_vary(fn, ray_and_vary_fn))    bin = ray_and_fn;
-    else if (fn_is_vary(fn, ray_or_vary_fn))     bin = ray_or_fn;
+    uint16_t dag_op = 0;
+    if (fn->type == RAY_BINARY)                  { bin = (ray_binary_fn)(uintptr_t)fn->i64; dag_op = RAY_FN_OPCODE(fn); }
+    else if (fn_is_vary(fn, ray_and_vary_fn))    { bin = ray_and_fn; dag_op = OP_AND; }
+    else if (fn_is_vary(fn, ray_or_vary_fn))     { bin = ray_or_fn;  dag_op = OP_OR; }
     if (bin) {
         ray_t* la = a;
         ray_t* lb = b;
@@ -4900,7 +4936,7 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
         }
         ray_t* r;
         if ((fn->attrs & RAY_FN_ATOMIC) && (is_collection(la) || is_collection(lb)))
-            r = atomic_map_binary(bin, la, lb);
+            r = atomic_map_binary_op(bin, dag_op, la, lb);
         else
             r = bin(la, lb);
         if (owned_a) ray_release(la);
@@ -4939,6 +4975,7 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
             if (owned_b) ray_release(lb);
             return out;
         }
+        if (strict) return ray_error("arity", "call: unary function expects one argument");
         /* Legacy helper behavior for unary functions without an overload. */
         return f(a);
     }
@@ -4947,6 +4984,15 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
         return call_vary_values(fn, args, 2);
     }
     return ray_error("type", "call: expected a callable function, got %s", ray_type_name(fn->type));
+}
+
+
+ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
+    return call_fn2_impl(fn, a, b, false);
+}
+
+ray_t* call_fn2_strict(ray_t* fn, ray_t* a, ray_t* b) {
+    return call_fn2_impl(fn, a, b, true);
 }
 
 
@@ -9748,6 +9794,7 @@ static void ray_register_builtins(void) {
     register_unary("value",    RAY_FN_NONE, ray_value_fn);
     register_unary("cols",     RAY_FN_NONE, ray_cols_fn);
     register_binary("xcol",    RAY_FN_NONE, ray_xcol_fn);
+    register_binary("hconcat", RAY_FN_NONE, ray_hconcat_fn);
     register_binary("xcols",   RAY_FN_NONE, ray_xcols_fn);
     register_binary("xkey",    RAY_FN_NONE, ray_xkey_fn);
     register_binary("xgroup",  RAY_FN_NONE, ray_xgroup_fn);
@@ -10063,6 +10110,7 @@ static void ray_register_builtins(void) {
     /* Directional fold/scan variants */
     register_vary("fold-left",   RAY_FN_NONE, ray_fold_left_fn);
     register_vary("fold-while",  RAY_FN_NONE, ray_fold_while_fn);
+    register_vary("converge",    RAY_FN_NONE, ray_converge_fn);
     register_vary("fold-right",  RAY_FN_NONE, ray_fold_right_fn);
     register_vary("scan-left",   RAY_FN_NONE, ray_scan_left_fn);
     register_vary("scan-right",  RAY_FN_NONE, ray_scan_right_fn);

@@ -118,7 +118,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `fills` | Forward-fill nullable vectors, or every column of a table |
 | `first` | First element of a vector |
 | `fkeys` | Inspect linked-column metadata as `column -> target table` |
-| `flip` | Transpose of a matrix; rows of one type keep it, mixed rows widen to F64 |
+| `flip` | Transpose a matrix (rows of one type keep it, mixed rows widen to F64), turn a dict of columns into a table, or turn a table into a dict |
 | `floor` | Floor (round down) |
 | `gram` | `x mmu flip x` without forming the transpose; symmetric, computed on the upper triangle |
 | `group` | Group indices by value (returns dict) |
@@ -230,6 +230,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `filter` | Keep elements where boolean mask is true |
 | `find` | Find index of first occurrence; a date, time or timestamp finds one of another of those types by its instant, as `==` meets them |
 | `get` | Lookup key in dict or column in table |
+| `hconcat` | Combine two flat, equal-height tables side by side (horizontal concat) |
 | `identical` | Whole-value equality: same type, shape and contents; returns one boolean |
 | `in` | Membership test; a string in a list is one whole value; a date, time or timestamp meets one of another of those types by its instant, as `==` does |
 | `let` | Bind value to local variable (lexical scope); at the top level it binds a global, refused for a restricted caller |
@@ -251,7 +252,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `pow` | Power (x^y, returns f64; lowers in query expressions) |
 | `quantile` | Exact linear-interpolated quantile; probability is `0.0..1.0`; a vector of another type than numbers and temporals is a type error, empty or not |
 | `rand` | N random integers, uniform from 0 up to, not including, `max` (any positive I64); **deterministic**: the same sequence in every process, on every platform |
-| `remove` | Remove key from dictionary |
+| `remove` | Remove a dictionary key or table columns named by a symbol, symbol vector, or symbol list |
 | `rotate` | Rotate left by N positions (negative rotates right) |
 | `row` | Extract single row from table as dict |
 | `scov` | Sample covariance over paired non-null numeric inputs |
@@ -275,7 +276,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `wsum` | Weighted sum over paired vector entries or matching dictionary keys, skipping null pairs |
 | `xasc` | Sort table ascending by column(s) |
 | `xbar` | Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744)) |
-| `xcol` | Rename all table columns; names must match column count |
+| `xcol` | Rename table columns by full vector or {old: new} dict |
 | `xcols` | Project/reorder named columns |
 | `xdesc` | Sort table descending by column(s) |
 | `xgroup` | Group rows by column value(s), returning dict key -> table slice |
@@ -385,6 +386,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `apply` | `(apply f a b)` calls `f` on the elements of two collections taken in step, `f(a_0, b_0)`, `f(a_1, b_1)`, ...; the result is as long as the shorter one |
 | `asof-join` | As-of join — match most recent preceding value. Keys come first, last key is the time key |
 | `assert-fact` | Append a triple (e, a, v) to the EAV table |
+| `converge` | Iterate fn from x until fixed point, for n steps, or while pred holds |
 | `datoms` | Create an empty EAV table |
 | `del` | Unbind one variable or dotted-path leaf and return `0`; deleting the last leaf of a dotted path removes the intermediate dicts too. Extra arguments raise `arity` |
 | `delete` | Remove the rows a predicate matches: `{from: 't where: p}` removes them in place, `{from: t where: p}` returns a new table. Both clauses are required |
@@ -402,14 +404,14 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `if` | Conditional: (if c1 r1 c2 r2 ... else?) — first truthy condition wins |
 | `inner-join` | Inner join — only matching rows from both sides |
 | `insert` | Append rows, or grow a parted table's in-memory live tail with an explicit partition key |
-| `lag` | Shift values one row back, or `n` rows; the first rows are null/sentinel |
-| `lead` | Shift values one row forward, or `n` rows; the last rows are null/sentinel |
+| `lag` | Shift values one row back, or `n` rows (0 returns the input unchanged); the first rows are null/sentinel |
+| `lead` | Shift values one row forward, or `n` rows (0 returns the input unchanged); the last rows are null/sentinel |
 | `left-join` | Left join — all left rows, unmatched filled with null. Keys are a symbol list |
 | `list` | A list of its arguments, of any types |
 | `map` | `(map f v)` applies `f` to each element of `v`; `(map f val v)` calls `f(val, elem)` for each element, passing `val` whole each time |
 | `map-left` | Map each element of the left over the whole right |
 | `map-right` | Map the whole left over each element of the right |
-| `modify` | Functional table update (returns new table) |
+| `modify` | Apply fn (optionally with arg) to a table column or dict entry, returning a new table or dict |
 | `or` | Logical OR; element-wise on vectors and lists, each element by its truthiness, in a query too (lengths must match) |
 | `pivot` | Pivot table — reshape long to wide format |
 | `pmap` | `map` with the calls run in parallel on the pool's workers when the function is proven pure and the calls are worth it; the same result, result types, error and 2 or 3 arguments as `map` |
@@ -601,7 +603,7 @@ A matrix is a list of equal-length numeric vectors, one per row. F64 and F32 row
 | `mmu` | binary | — | Matrix product: matrix × matrix, matrix × vector, vector × matrix; two vectors give their dot product (an F64 atom) | `(mmu (list [1.0 2.0] [3.0 4.0]) [1.0 1.0])` → `[3.0 7.0]` |
 | `inv` | unary | — | Inverse of a square matrix; a singular matrix raises `domain` | `(inv (list [1.0 2.0] [3.0 4.0]))` → `[[-2.0 1.0] [1.5 -0.5]]` |
 | `lsq` | binary | — | `(lsq b a)` is `b mmu inv a` for a square `a`; for an `a` with more columns than rows, the least-squares solution; a rank-deficient `a` raises `domain` | `(lsq [1.0 2.0] (list [2.0 1.0] [1.0 3.0]))` → `[0.2 0.6]` |
-| `flip` | unary | — | Transpose of a matrix; rows of one type keep it, mixed rows widen to F64 | `(flip (list [1 2 3] [4 5 6]))` → `[[1 4] [2 5] [3 6]]` |
+| `flip` | unary | — | Transpose a matrix (rows of one type keep it, mixed rows widen to F64), turn a dict of columns into a table, or turn a table into a dict | `(flip (list [1 2 3] [4 5 6]))` → `[[1 4] [2 5] [3 6]]` |
 | `gram` | unary | — | `x mmu flip x` without forming the transpose; symmetric, computed on the upper triangle | `(gram (list [1.0 2.0 3.0] [4.0 5.0 6.0]))` → `[[14.0 32.0] [32.0 77.0]]` |
 
 ## Higher-Order Functions { #higher-order }
@@ -615,6 +617,7 @@ Functions that take other functions as arguments for mapping, folding, and filte
 | `fold` | variadic | — | Reduce with a function, from an initial value or else the first element | `(fold + 0 [1 2 3])` → `6` |
 | `fold-left` | variadic | — | Left-associative fold | `(fold-left - 10 [1 2 3])` → `4` |
 | `fold-while` | variadic | — | Fold that stops when the accumulator fails pred | `(fold-while (fn [a] (< a 100)) + 0 (til 1000))` → `105` |
+| `converge` | variadic | — | Iterate fn from x until fixed point, for n steps, or while pred holds | `(converge 5 (fn [x] (* x 2)) 1)` → `32` |
 | `fold-right` | variadic | — | Right-associative fold | `(fold-right - 10 [1 2 3])` → `-8` |
 | `scan` | variadic | — | Running fold (all intermediate results) | `(scan + (enlist 1 2 3))` → `[1 3 6]` |
 | `scan-left` | variadic | — | Left-to-right running fold | `(scan-left + (enlist 1 2 3))` → `[1 3 6]` |
@@ -716,8 +719,8 @@ Query `concat` joins strings row by row when an operand comes from a source colu
 | `fill` | binary | atomic | Replace null values; the replacement is the first argument; f32 input stays f32. A replacement of another numeric or temporal type is cast to the vector's type first, as `(as 'T r)` casts it, so the result is the vector's type whichever cell comes first: `(fill 3 [0Nf 1.5])` is `[3.0 1.5]`, `(fill 2.5 [0N 1])` is `[2 1]` (a float casts to an integer, DATE, TIME or TIMESTAMP toward zero, and to a TIMESPAN to the nearest nanosecond, half away from zero), and `(fill true [0N 1 2])` is `[1 1 2]`. A null atom follows the same rule: `(fill 2.5 0N)` is `2`, so a select projection that fills row by row answers as the vector does. A replacement `as` cannot cast to the vector's type (a DATE into a TIMESPAN vector or a TIMESPAN into a DATE, TIME or TIMESTAMP one; `as` casts a TIME or TIMESTAMP into a TIMESPAN), or one of another kind (a number with a GUID, symbol or string), gives the `LIST` of each cell, whichever comes first: `(fill 3 ["" "ab"])` is `(list 3 "ab")` | `(fill 0 [1 0Nl 3])` → `[1 0 3]` |
 | `reverse` | unary | — | Reverse element order; a table reverses its rows (columns and types kept), a dictionary its entries (keys and values together) | `(reverse [1 2 3])` → `[3 2 1]` |
 | `til` | unary | — | Generate range [0..n) | `(til 5)` → `[0 1 2 3 4]` |
-| `lag` | variadic | lazy/DAG | Shift values one row back, or `n` rows; the first rows are null/sentinel | `(lag [10 20 30])` → `[0Nl 10 20]`, `(lag [10 20 30] 2)` → `[0Nl 0Nl 10]` |
-| `lead` | variadic | lazy/DAG | Shift values one row forward, or `n` rows; the last rows are null/sentinel | `(lead [10 20 30])` → `[20 30 0Nl]`, `(lead [10 20 30] 2)` → `[30 0Nl 0Nl]` |
+| `lag` | variadic | lazy/DAG | Shift values one row back, or `n` rows (0 returns the input unchanged); the first rows are null/sentinel | `(lag [10 20 30])` → `[0Nl 10 20]`, `(lag [10 20 30] 2)` → `[0Nl 0Nl 10]` |
+| `lead` | variadic | lazy/DAG | Shift values one row forward, or `n` rows (0 returns the input unchanged); the last rows are null/sentinel | `(lead [10 20 30])` → `[20 30 0Nl]`, `(lead [10 20 30] 2)` → `[30 0Nl 0Nl]` |
 | `deltas` | unary | lazy/DAG | Adjacent differences, of the type `-` gives: TIMESTAMP → TIMESPAN, TIME → TIMESPAN, DATE → I32 (days), TIMESPAN → TIMESPAN, other integers → I64, floats → F64; first row is null | `(deltas [10 15 13])` → `[0Nl 5 -2]` |
 | `ratios` | unary | lazy/DAG | Adjacent ratios as f64; first row is null | `(ratios [2 4 8])` → `[0Nf 2.0 2.0]` |
 | `fills` | unary | lazy/DAG | Forward-fill nullable vectors, or every column of a table | `(fills (as 'I64 (list 0N 2 0N)))` → `[0Nl 2 2]` |
@@ -855,17 +858,18 @@ Create and manipulate tables, dictionaries, and their metadata.
 | `cols` | unary | — | Get table column names | `(cols trades)` → `[sym price size time date]` |
 | `value` | unary | — | Get column data (table) or values (dict) | `(value d)` |
 | `get` | binary | — | Lookup key in dict or column in table | `(get d 'a)` → `1` |
-| `remove` | binary | — | Remove key from dictionary | `(remove d 'a)` |
+| `remove` | binary | — | Remove a dictionary key or table columns named by a symbol, symbol vector, or symbol list | `(remove d 'a)` |
+| `hconcat` | binary | — | Combine two flat, equal-height tables side by side (horizontal concat) | `(hconcat t1 t2)` |
 | `row` | binary | — | Extract single row from table as dict | `(row trades 0)` |
 | `meta` | unary | — | Table metadata as a dict: its type and its column count | `(meta trades)` |
-| `xcol` | binary | — | Rename all table columns; names must match column count | `(xcol trades [ticker px sz tm dt])` |
+| `xcol` | binary | — | Rename table columns by full vector or {old: new} dict | `(xcol trades [ticker px sz tm dt])` |
 | `xcols` | binary | — | Project/reorder named columns | `(xcols trades [size sym])` |
 | `xkey` | binary | — | Build a dict keyed by unique column value(s), with row dict values for remaining columns | `(xkey trades 'time)` |
 | `xgroup` | binary | — | Group rows by column value(s), returning dict key -> table slice | `(xgroup trades 'sym)` |
 | `fkeys` | unary | — | Inspect linked-column metadata as `column -> target table` | `(fkeys fact)` |
 | `union-all` | binary | — | Concatenate two tables (all rows, no dedup). A parted operand (`.db.parted.get`) is read into memory first: the result is a plain table, and the partition key becomes a column | `(union-all t1 t2)` |
 | `unify` | binary | — | A two-element list of both values, as given (no merge, no type coercion) | `(unify d1 d2)` |
-| `modify` | variadic | restricted | Functional table update (returns new table) | `(modify trades 'price (fn [p] (* p 1.1)))` |
+| `modify` | variadic | restricted | Apply fn (optionally with arg) to a table column or dict entry, returning a new table or dict. For a dict with a key vector, `fn` is applied sequentially to each key with the same optional `arg`, so repeated keys see earlier updates (e.g., `(modify {a: 1 b: 2} [a b] + 10)` → `{a:11 b:12}`). Missing keys raise `domain` without mutating the original dict, and `fn` must accept evaluated values even for an empty key vector. An empty batch does not invoke the callback or check its arity. For a multi-column table, the callback must return a valid column with the same logical row count (`type` / `domain` otherwise) | `(modify trades 'price (fn [p] (* p 1.1)))` |
 | `delete` | unary | special, restricted (named target) | Remove the rows a predicate matches: `{from: 't where: p}` removes them in place, `{from: t where: p}` returns a new table. Both clauses are required | `(delete {from: 'trades where: (> price 100)})` |
 | `ungroup` | unary | — | Flatten a grouped table's nested list columns into one row per element | `(ungroup gt)` |
 | `pivot` | variadic | — | Pivot table — reshape long to wide format | `(pivot trades 'sym 'date 'price sum)` |
@@ -909,7 +913,7 @@ Special forms that bridge to the Rayforce DAG executor for high-performance colu
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
 | `select` | variadic | special | Query table with optional filter, projection, grouping, and aggregation. A `by:` key whose value is one atom, such as `(at [5 6] 0)`, `(if true 5 6)` or a name holding `5`, is the key of every row: the rows form one group, written bare or as a by-dict value ([#2149](https://github.com/RayforceDB/rayforce/issues/2149)) . Under `by:`, an output whose groups each give an atom of one type is a column of that type, decided from the values whatever expression gives them, `(+ 3 4)` or a name holding 7 as `7`; over no group a computed output stays an empty LIST ([#2163](https://github.com/RayforceDB/rayforce/issues/2163)) | `(select {from: t a: a})` |
-| `window` | variadic | special | Partitioned window query. `frame:` is `'whole`, `'running`, or a positive trailing row count. The result keeps every input column and adds the `funcs:` outputs; an output named like an input column or another output is a `domain` error. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window. `asc:` and `desc:` name the sort columns in the order written: `asc:` sorts ascending, `desc:` descending. `(lag col)` and `(lead col)` give the value one row back or ahead in the partition's order, `(lag col n)` and `(lead col n)` the value `n` rows away, in the value column's type and null where the partition has no such row; `n` is evaluated once, as the direct call's argument is, and a count that reads a column of the table is a `domain` error; `frame:` does not bear on them. The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is the key `0.0` ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)), every null or NaN float is one key, and two GUIDs are one key when their bytes are ([#2169](https://github.com/RayforceDB/rayforce/issues/2169)). `(rank col)` is the builtin `rank` over each partition's rows, read in the partition's order: a row's 0-based place in the ascending order of `col` within its partition; `frame:` does not bear on it | `(window {from: t part: [sym] asc: [time] frame: 5 funcs: {avg5: (avg price)}})` |
+| `window` | variadic | special | Partitioned window query. `frame:` is `'whole`, `'running`, or a positive trailing row count. The result keeps every input column and adds the `funcs:` outputs; an output named like an input column or another output is a `domain` error. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window. `asc:` and `desc:` name the sort columns in the order written: `asc:` sorts ascending, `desc:` descending. `(lag col)` and `(lead col)` give the value one row back or ahead in the partition's order, `(lag col n)` and `(lead col n)` the value `n` rows away (0 returns the column unchanged), in the value column's type and null where the partition has no such row; `n` is evaluated once, as the direct call's argument is, and a count that reads a column of the table is a `domain` error; `frame:` does not bear on them. The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is the key `0.0` ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)), every null or NaN float is one key, and two GUIDs are one key when their bytes are ([#2169](https://github.com/RayforceDB/rayforce/issues/2169)). `(rank col)` is the builtin `rank` over each partition's rows, read in the partition's order: a row's 0-based place in the ascending order of `col` within its partition; `frame:` does not bear on it | `(window {from: t part: [sym] asc: [time] frame: 5 funcs: {avg5: (avg price)}})` |
 | `update` | variadic | special, restricted (named target) | Add or modify columns: `{from: 't …}` updates the named table in place, `{from: t …}` returns a new table | `(update {from: t b: (* a 2)})` |
 | `insert` | variadic | special, restricted (named target) | Append rows, or grow a parted table's in-memory live tail with an explicit partition key; every column of the payload adds the same number of rows (`length` otherwise, and a named table keeps its value); a quoted target names the innermost visible local or parameter before a global, through a literal `insert` head or a global alias of it | `(insert 't 2024.01.16 rows)` |
 | `upsert` | variadic | special, restricted (named target) | Insert or update flat-table rows by key match (target, key, row); a null key matches a null-keyed row for every key type, and a key value the key column cannot hold is a `domain` error | `(upsert t 'x {x: 10 y: 20})` |

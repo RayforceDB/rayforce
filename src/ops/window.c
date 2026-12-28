@@ -453,7 +453,8 @@ static void win_compute_partition(
         case RAY_WIN_LAG: {
             if (!fvec) break;
             int64_t offset = func_params[f];
-            if (offset <= 0) offset = 1;
+            if (offset == RAY_WIN_SHIFT_ZERO) offset = 0;
+            else if (offset <= 0) offset = 1;
             if (is_f64[f]) {
                 double* out = (double*)ray_data(rvec);
                 for (int64_t i = ps; i < pe; i++) {
@@ -486,7 +487,8 @@ static void win_compute_partition(
         case RAY_WIN_LEAD: {
             if (!fvec) break;
             int64_t offset = func_params[f];
-            if (offset <= 0) offset = 1;
+            if (offset == RAY_WIN_SHIFT_ZERO) offset = 0;
+            else if (offset <= 0) offset = 1;
             if (is_f64[f]) {
                 double* out = (double*)ray_data(rvec);
                 for (int64_t i = ps; i < pe; i++) {

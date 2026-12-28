@@ -2712,6 +2712,68 @@ ray_t* ray_lazy_append_param(ray_t* lazy, uint16_t opcode, int64_t param) {
     return lazy;
 }
 
+static bool lazy_op_is_vec_like(uint16_t opc) {
+    /* Sort, reverse and distinct can return atoms, so validate their results. */
+    switch (opc) {
+        case OP_SCAN:
+        case OP_LAG:
+        case OP_LEAD:
+        case OP_DELTAS:
+        case OP_RATIOS:
+        case OP_FILLS:
+        case OP_SUMS:
+        case OP_AVGS:
+        case OP_MINS:
+        case OP_MAXS:
+        case OP_PRDS:
+        case OP_DIFFER:
+        case OP_MSUM:
+        case OP_MAVG:
+        case OP_MMIN:
+        case OP_MMAX:
+        case OP_MCOUNT:
+        case OP_MVAR:
+        case OP_MDEV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+ray_t* ray_lazy_shift_zero(ray_t* lazy, const char* name) {
+    if (lazy->attrs & RAY_LAZY_COLREF) {
+        ray_retain(lazy);
+        return lazy;
+    }
+    ray_graph_t* g = __atomic_load_n(&RAY_LAZY_GRAPH(lazy), __ATOMIC_ACQUIRE);
+    if (g == RAY_LAZY_G_SETTLED) {
+        ray_t* v = (ray_t*)RAY_LAZY_OP(lazy);
+        if (v && (ray_is_vec(v) || v->type == RAY_LIST)) {
+            ray_retain(lazy);
+            return lazy;
+        }
+        return ray_error("type", "%s expects a vector input, got %s",
+                         name, ray_type_name(v ? v->type : 0));
+    }
+    if (g == RAY_LAZY_G_FAILED)
+        return lazy_error_copy((ray_t*)RAY_LAZY_OP(lazy));
+    if (!lazy_needs_settle(lazy)) {
+        ray_op_t* op = RAY_LAZY_OP(lazy);
+        if (g && op && lazy_op_is_vec_like(op->opcode)) {
+            ray_retain(lazy);
+            return lazy;
+        }
+    }
+    ray_retain(lazy);
+    ray_t* v = ray_lazy_materialize(lazy);   /* consumes the ref */
+    if (!v || RAY_IS_ERR(v))
+        return v ? v : ray_error("type", "%s: a lazy argument answered no value", name);
+    if (ray_is_vec(v) || v->type == RAY_LIST) return v;
+    ray_t* err = ray_error("type", "%s expects a vector input, got %s", name, ray_type_name(v->type));
+    ray_release(v);
+    return err;
+}
+
 ray_t* ray_lazy_materialize(ray_t* val) {
     if (!ray_is_lazy(val)) return val;
 
