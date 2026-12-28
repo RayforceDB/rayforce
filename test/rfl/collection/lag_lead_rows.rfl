@@ -64,6 +64,9 @@
 (lag (reverse (sum (lag [1 2 3]))) 0) !- type
 (lag (asc (sum (lag [1 2 3]))) 0) !- type
 (lead (desc (sum (lag [1 2 3]))) 0) !- type
+(lag (distinct (first (distinct ["tset" "banana"]))) 0) !- type
+(lead (distinct (last (distinct ["tset" "banana"]))) 0) !- type
+(lag (distinct ["tset" "banana" "tset"]) 0) -- ["tset" "banana"]
 (count (lag (sums (til 100000)) 0)) -- 100000
 (first (lead (reverse (til 100000)) 0)) -- 99999
 (lag ["a" "b"] 0) -- ["a" "b"]
