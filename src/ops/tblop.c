@@ -1119,6 +1119,34 @@ ray_t* ray_pivot_fn(ray_t** args, int64_t n) {
  * table schema utilities
  * ══════════════════════════════════════════ */
 
+ray_t* ray_table_read_symbols(ray_t* arg, const char* fn, int64_t* syms) {
+    int64_t n = arg->type == -RAY_SYM ? 1 : arg->len;
+    if (arg->type == RAY_SYM) {
+        int64_t bad;
+        if (!ray_sym_domain_runtime_ids(ray_sym_vec_domain(arg), ray_data(arg),
+                                        arg->attrs, n, syms, &bad))
+            return ray_error("oom", NULL);
+        if (bad >= 0)
+            return ray_error("domain", "%s: invalid symbol at index %lld", fn, (long long)bad);
+    } else if (arg->type == -RAY_SYM) {
+        syms[0] = arg->i64;
+    } else {
+        ray_t* const* elems = ray_data(arg);
+        for (int64_t i = 0; i < n; i++) {
+            ray_t* e = elems[i];
+            if (!e || e->type != -RAY_SYM)
+                return ray_error("type", "%s: expected symbol at index %lld, got %s",
+                                 fn, (long long)i, ray_type_name(e ? e->type : 0));
+            syms[i] = e->i64;
+        }
+    }
+    uint32_t count = ray_sym_count();
+    for (int64_t i = 0; i < n; i++)
+        if ((uint64_t)syms[i] >= count)
+            return ray_error("domain", "%s: invalid symbol at index %lld", fn, (long long)i);
+    return NULL;
+}
+
 static ray_t* table_sym_arg(ray_t* arg, const char* fn,
                             int64_t** out_syms, int64_t* out_n) {
     *out_syms = NULL;
@@ -1139,27 +1167,10 @@ static ray_t* table_sym_arg(ray_t* arg, const char* fn,
     int64_t* syms = (int64_t*)ray_alloc_raw((size_t)(n > 0 ? n : 1) * sizeof(int64_t));
     if (!syms) return ray_error("oom", NULL);
 
-    if (arg->type == -RAY_SYM) {
-        syms[0] = arg->i64;
-    } else {
-        for (int64_t i = 0; i < n; i++) {
-            int alloc = 0;
-            ray_t* e = collection_elem(arg, i, &alloc);
-            if (!e || RAY_IS_ERR(e)) {
-                ray_free_raw(syms);
-                return e ? e : ray_error("type", "%s: invalid symbol at index %lld",
-                                         fn, (long long)i);
-            }
-            if (e->type != -RAY_SYM) {
-                int8_t et = e->type;
-                if (alloc) ray_release(e);
-                ray_free_raw(syms);
-                return ray_error("type", "%s: expected symbol at index %lld, got %s",
-                                 fn, (long long)i, ray_type_name(et));
-            }
-            syms[i] = e->i64;
-            if (alloc) ray_release(e);
-        }
+    ray_t* err = ray_table_read_symbols(arg, fn, syms);
+    if (err) {
+        ray_free_raw(syms);
+        return err;
     }
 
     *out_syms = syms;
@@ -1258,17 +1269,83 @@ ray_t* ray_cols_fn(ray_t* tbl) {
     return ray_key_fn(tbl);
 }
 
-/* (xcol table names) — rename all columns, preserving order and data. */
+/* (xcol table names) — rename all columns by symbol vector, or rename
+ * selected columns by {old: new} dict, preserving order and data. */
 ray_t* ray_xcol_fn(ray_t* tbl, ray_t* names) {
     if (!tbl || tbl->type != RAY_TABLE)
         return ray_error("type", "xcol: first arg must be a table, got %s",
                          tbl ? ray_type_name(tbl->type) : "null");
+    int64_t ncols = ray_table_ncols(tbl);
+    if (names && names->type == RAY_DICT) {
+        ray_t* dk = ray_dict_keys(names);
+        ray_t* dv = ray_dict_vals(names);
+        int64_t dn = dk ? dk->len : 0;
+        if (dn == 0) { ray_retain(tbl); return tbl; }
+        if (dk->type != RAY_SYM || !dv ||
+            (dv->type != RAY_SYM && dv->type != RAY_LIST))
+            return ray_error("type", "xcol: rename dict keys and values must be symbols");
+
+        int64_t inline_ids[2 * RAY_SYMPOS_SCAN];
+        int64_t* ids = dn <= RAY_SYMPOS_SCAN ? inline_ids
+                       : ray_alloc_raw((size_t)dn * 2 * sizeof(*ids));
+        if (!ids) return ray_error("oom", NULL);
+        int64_t* new_ids = ids + dn;
+        ray_t* err = ray_table_read_symbols(dk, "xcol", ids);
+        if (!err) err = ray_table_read_symbols(dv, "xcol", new_ids);
+        int64_t* syms = NULL;
+        if (err) goto rename_done;
+
+        syms = ray_alloc_raw((size_t)(ncols > 0 ? ncols : 1) * sizeof(*syms));
+        if (!syms) { err = ray_error("oom", NULL); goto rename_done; }
+        for (int64_t c = 0; c < ncols; c++) syms[c] = ray_table_col_name(tbl, c);
+        bool use_map = (dn > 4 && ncols > RAY_SYMPOS_SCAN);
+        ray_sympos_t col_map;
+        if (use_map) {
+            if (!ray_sympos_init(&col_map, ncols)) {
+                err = ray_error("oom", NULL);
+                goto rename_done;
+            }
+            for (int64_t c = 0; c < ncols; c++)
+                ray_sympos_add(&col_map, syms[c], c);
+        }
+        for (int64_t i = 0; i < dn; i++) {
+            int64_t old_id = ids[i];
+            int64_t idx = -1;
+            if (use_map) {
+                idx = ray_sympos_find(&col_map, old_id, NULL);
+            } else {
+                for (int64_t c = 0; c < ncols; c++) {
+                    if (ray_table_col_name(tbl, c) == old_id) { idx = c; break; }
+                }
+            }
+            if (idx < 0) {
+                err = ray_error("domain", "xcol: unknown table column");
+                break;
+            }
+            syms[idx] = new_ids[i];
+        }
+        if (use_map) ray_sympos_free(&col_map);
+        if (!err) err = ray_names_check(syms, ncols, "xcol");
+rename_done:
+        if (ids != inline_ids) ray_free_raw(ids);
+        if (err) { if (syms) ray_free_raw(syms); return err; }
+        ray_t* out = ray_table_new(ncols);
+        if (!out || RAY_IS_ERR(out)) { ray_free_raw(syms); return out ? out : ray_error("oom", NULL); }
+        for (int64_t c = 0; c < ncols; c++) {
+            ray_t* col = ray_table_slot_idx(tbl, c);
+            out = ray_table_add_col(out, syms[c], col);
+            if (!out || RAY_IS_ERR(out)) { ray_free_raw(syms); return out ? out : ray_error("oom", NULL); }
+        }
+        ray_free_raw(syms);
+        ray_table_carry_order_notes(out, tbl);
+        return out;
+    }
+
     int64_t* syms = NULL;
     int64_t n = 0;
     ray_t* err = table_sym_arg(names, "xcol", &syms, &n);
     if (err) return err;
 
-    int64_t ncols = ray_table_ncols(tbl);
     if (n != ncols) {
         ray_free_raw(syms);
         return ray_error("length", "xcol: expected %lld names, got %lld",
@@ -1289,6 +1366,55 @@ ray_t* ray_xcol_fn(ray_t* tbl, ray_t* names) {
      * whatever column now has that name, so the result keeps the source's
      * mark only when no name moved (ray_table_carry_order_notes). */
     ray_table_carry_order_notes(out, tbl);
+    return out;
+}
+
+static bool tbl_has_parted_col(ray_t* t) {
+    int64_t n = ray_table_ncols(t);
+    for (int64_t c = 0; c < n; c++) {
+        ray_col_meta_t m;
+        if (ray_table_col_meta_idx(t, c, &m) &&
+            (m.type == RAY_MAPCOMMON || RAY_IS_PARTED(m.type)))
+            return true;
+    }
+    return false;
+}
+
+/* (hconcat left right) — combine two equal-height tables side by side. */
+ray_t* ray_hconcat_fn(ray_t* a, ray_t* b) {
+    if (!a || !b || a->type != RAY_TABLE || b->type != RAY_TABLE)
+        return ray_error("type", "hconcat: expects two tables, got %s and %s",
+                         a ? ray_type_name(a->type) : "null",
+                         b ? ray_type_name(b->type) : "null");
+    if (tbl_has_parted_col(a) || tbl_has_parted_col(b))
+        return ray_error("type", "hconcat: parted tables are not supported");
+    int64_t na = ray_table_ncols(a);
+    int64_t nb = ray_table_ncols(b);
+    if (na == 0) { ray_retain(b); return b; }
+    if (nb == 0) { ray_retain(a); return a; }
+    int64_t ra = ray_table_nrows(a);
+    int64_t rb = ray_table_nrows(b);
+    if (ra != rb)
+        return ray_error("length", "hconcat: table row counts must match, got %lld and %lld",
+                         (long long)ra, (long long)rb);
+    int64_t total = na + nb;
+    int64_t* syms = (int64_t*)ray_alloc_raw((size_t)total * sizeof(int64_t));
+    if (!syms) return ray_error("oom", NULL);
+    for (int64_t c = 0; c < na; c++) syms[c] = ray_table_col_name(a, c);
+    for (int64_t c = 0; c < nb; c++) syms[na + c] = ray_table_col_name(b, c);
+    ray_t* err = ray_names_check(syms, total, "hconcat");
+    if (err) { ray_free_raw(syms); return err; }
+    ray_t* out = ray_table_new(total);
+    if (!out || RAY_IS_ERR(out)) { ray_free_raw(syms); return out ? out : ray_error("oom", NULL); }
+    for (int64_t c = 0; c < na; c++) {
+        out = ray_table_add_col(out, syms[c], ray_table_slot_idx(a, c));
+        if (!out || RAY_IS_ERR(out)) { ray_free_raw(syms); return out ? out : ray_error("oom", NULL); }
+    }
+    for (int64_t c = 0; c < nb; c++) {
+        out = ray_table_add_col(out, syms[na + c], ray_table_slot_idx(b, c));
+        if (!out || RAY_IS_ERR(out)) { ray_free_raw(syms); return out ? out : ray_error("oom", NULL); }
+    }
+    ray_free_raw(syms);
     return out;
 }
 

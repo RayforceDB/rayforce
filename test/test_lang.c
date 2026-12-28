@@ -3411,6 +3411,104 @@ static test_result_t test_pmap_proof_identity(void) {
     PASS();
 }
 
+static test_result_t test_table_col_ops_symbol_domains(void) {
+    ray_t* column = ray_eval_str("[1 2]");
+    TEST_ASSERT(column && !RAY_IS_ERR(column), "test column");
+    for (int64_t ncols = 8; ncols <= 17; ncols += 9) {
+        ray_t* tbl = ray_table_new(ncols);
+        ray_t* keys = ray_sym_vec_new(RAY_SYM_W8, 5);
+        ray_t* vals = ray_sym_vec_new(RAY_SYM_W8, 5);
+        TEST_ASSERT(tbl && !RAY_IS_ERR(tbl) && keys && !RAY_IS_ERR(keys) &&
+                    vals && !RAY_IS_ERR(vals), "test table and rename vectors");
+        ray_sym_domain_t* dom = ray_sym_domain_new();
+        TEST_ASSERT_NOT_NULL(dom);
+        keys->sym_domain = dom;
+        ray_sym_domain_retain(dom);
+        vals->sym_domain = dom;
+        uint8_t* key_ids = ray_data(keys);
+        uint8_t* val_ids = ray_data(vals);
+        for (int64_t i = 0; i < ncols; i++) {
+            char name[48];
+            int len = snprintf(name, sizeof name, "table_cols_input_%lld", (long long)i);
+            int64_t id = ray_sym_intern(name, (size_t)len);
+            TEST_ASSERT_TRUE(id > 0);
+            tbl = ray_table_add_col(tbl, id, column);
+            TEST_ASSERT(tbl && !RAY_IS_ERR(tbl), "add test column");
+            if (i < 5) {
+                int64_t pos = ray_sym_domain_intern(dom, name, (size_t)len);
+                TEST_ASSERT_TRUE(pos > 0 && pos < UINT8_MAX);
+                key_ids[i] = (uint8_t)pos;
+                len = snprintf(name, sizeof name, "table_cols_output_%lld", (long long)i);
+                pos = ray_sym_domain_intern(dom, name, (size_t)len);
+                TEST_ASSERT_TRUE(pos > 0 && pos < UINT8_MAX);
+                val_ids[i] = (uint8_t)pos;
+            }
+        }
+        keys->len = vals->len = 5;
+        ray_t* renames = ray_dict_new(keys, vals);
+        TEST_ASSERT(renames && !RAY_IS_ERR(renames), "test rename dictionary");
+
+        /* The private names are not yet interned globally. */
+        const char* new_name = ncols == 8 ? "table_cols_private_eight" : "table_cols_private_seventeen";
+        int64_t missing = ray_sym_domain_intern(dom, new_name, strlen(new_name));
+        TEST_ASSERT_TRUE(missing > 0 && missing < UINT8_MAX);
+        uint8_t old_key = key_ids[0];
+        key_ids[0] = (uint8_t)missing;
+        bool frozen = ray_sym_freeze(true);
+        ray_t* removed = ray_remove_fn(tbl, keys);
+        ray_t* renamed = ray_xcol_fn(tbl, renames);
+        ray_sym_freeze(frozen);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(removed) && RAY_IS_ERR(renamed));
+        TEST_ASSERT_STR_EQ(ray_err_code(removed), "oom");
+        TEST_ASSERT_STR_EQ(ray_err_code(renamed), "oom");
+        ray_error_free(removed);
+        ray_error_free(renamed);
+
+        key_ids[0] = UINT8_MAX;
+        removed = ray_remove_fn(tbl, keys);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(removed));
+        TEST_ASSERT_STR_EQ(ray_err_code(removed), "domain");
+        ray_error_free(removed);
+        key_ids[0] = old_key;
+        uint8_t old_value = val_ids[0];
+        val_ids[0] = UINT8_MAX;
+        renamed = ray_xcol_fn(tbl, renames);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(renamed));
+        TEST_ASSERT_STR_EQ(ray_err_code(renamed), "domain");
+        ray_error_free(renamed);
+        val_ids[0] = old_value;
+
+        removed = ray_remove_fn(tbl, keys);
+        TEST_ASSERT(removed && !RAY_IS_ERR(removed), "remove private-domain symbols");
+        TEST_ASSERT_EQ_I(ray_table_ncols(removed), ncols - 5);
+        TEST_ASSERT_EQ_PTR(ray_table_slot_idx(removed, 0), column);
+        ray_release(removed);
+        renamed = ray_xcol_fn(tbl, renames);
+        TEST_ASSERT(renamed && !RAY_IS_ERR(renamed), "rename private-domain symbols");
+        TEST_ASSERT_EQ_I(ray_table_col_name(renamed, 0), ray_sym_intern("table_cols_output_0", 19));
+        TEST_ASSERT_EQ_PTR(ray_table_slot_idx(renamed, 0), column);
+        ray_release(renamed);
+
+        ray_t* boxed = ray_list_new(5);
+        TEST_ASSERT(boxed && !RAY_IS_ERR(boxed), "boxed rename values");
+        ray_t* invalid = ray_sym(-1);
+        for (int i = 0; i < 5; i++) boxed = ray_list_append_take(boxed, invalid);
+        ray_release(invalid);
+        ray_retain(keys);
+        ray_t* boxed_renames = ray_dict_new(keys, boxed);
+        TEST_ASSERT(boxed_renames && !RAY_IS_ERR(boxed_renames), "boxed rename dictionary");
+        renamed = ray_xcol_fn(tbl, boxed_renames);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(renamed));
+        TEST_ASSERT_STR_EQ(ray_err_code(renamed), "domain");
+        ray_error_free(renamed);
+        ray_release(boxed_renames);
+        ray_release(renames);
+        ray_release(tbl);
+    }
+    ray_release(column);
+    PASS();
+}
+
 /* Private symbol positions must become runtime ids in map's output, and
  * a native BOOL/U8 typed-null must stay boxed (their vectors have no null). */
 static test_result_t test_map_typed_domains_and_nulls(void) {
@@ -19473,7 +19571,7 @@ static const char* const k_rs_skip[] = {
     "window", "update", "insert", "upsert", "delete", "alter", "modify", "pivot",
     "left-join", "inner-join", "full-join", "anti-join", "semi-mask", "anti-mask",
     "window-join", "window-join1", "asof-join", "xasc", "xdesc", "xkey", "xcol",
-    "xcols", "xgroup", "ungroup", "fkeys", "unify", "datoms", "assert-fact",
+    "xcols", "xgroup", "ungroup", "fkeys", "unify", "hconcat", "datoms", "assert-fact",
     "retract-fact", "scan-eav", "pull", "rule", "query", "dl-program", "dl-add-edb",
     "dl-stratify", "dl-eval", "dl-query", "dl-provenance", "dl-free", "println", "show",
     "print", "read", "write", "read-bytes", "write-bytes", "load", "require", "exit",
@@ -21584,6 +21682,7 @@ const test_entry_t lang_entries[] = {
     { "lang/eval/avg", test_eval_avg, lang_setup, lang_teardown },
     { "lang/eval/min_max", test_eval_min_max, lang_setup, lang_teardown },
     { "lang/eval/first_last", test_eval_first_last, lang_setup, lang_teardown },
+    { "lang/eval/table_col_ops_symbol_domains", test_table_col_ops_symbol_domains, lang_setup, lang_teardown },
     { "lang/eval/map_typed_domains_nulls", test_map_typed_domains_and_nulls, lang_setup, lang_teardown },
     { "lang/eval/map", test_eval_map, lang_setup, lang_teardown },
     { "lang/eval/map_whole_vector", test_map_whole_vector, lang_setup, lang_teardown },
