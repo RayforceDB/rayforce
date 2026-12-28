@@ -24670,9 +24670,13 @@ static bool whole_agg_andor_name(int64_t own) {
  * deep for this thread's stack is the query's limit (walk_short), read here
  * as WA_KEEPS, the route it had. */
 enum { WA_IMPURE = 1, WA_KEEPS = 2 };
+/* WA_QUOTED: it holds an eval of quoted code nested in it (#3311), read
+ * by whole_agg_arg_runs against the whole argument. */
+enum { WA_QUOTED = 4 };
 static int whole_agg_arg_scan(ray_t* e, int depth);
 static int whole_agg_arg_scan_form(ray_t* e, int depth);
 static bool whole_agg_quoted_code(ray_t* x);
+static bool whole_agg_quoted_runs(ray_t* x, ray_t* tbl);
 /* form_once checks the stack for a shared form itself */
 static int64_t whole_agg_arg_scan_walk(ray_t* e, int64_t at, void* arg) {
     (void)at; (void)arg;
@@ -24684,7 +24688,8 @@ static int whole_agg_arg_scan_form(ray_t* e, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (update_spread_kind(e, NULL) == 0) return 0;   /* fn, quote, a nested query */
-    if (whole_agg_quoted_code(e)) return 0;           /* eval of quoted code (#3175) */
+    /* eval of quoted code (#3175), noted for whole_agg_quoted_runs (#3311) */
+    if (whole_agg_quoted_code(e)) return WA_QUOTED;
     const void* hf = walk_head_form(h);
     if (hf && ray_is_cond_fn(hf)) return WA_KEEPS;
     int r = 0;
@@ -24729,13 +24734,19 @@ static int whole_agg_arg_scan(ray_t* e, int depth) {
 /* Is `x`, the argument of a one-argument aggregate, one whose value only
  * its run shows: it calls such a builtin and holds no if and no dotted
  * name (whole_agg_arg_scan)? */
-static bool whole_agg_arg_runs(ray_t* x) {
-    return x && x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && whole_agg_arg_scan(x, 0) == WA_IMPURE;
+static bool whole_agg_arg_runs(ray_t* x, ray_t* tbl) {
+    /* the argument itself an eval of quoted code keeps its route, (count
+     * (eval X)) (#3274) */
+    if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || whole_agg_quoted_code(x)) return false;
+    int r = whole_agg_arg_scan(x, 0);
+    if (r & WA_KEEPS) return false;
+    if (r & WA_IMPURE) return true;
+    return (r & WA_QUOTED) && whole_agg_quoted_runs(x, tbl);
 }
 /* Is `e` a one-argument aggregate of such an argument? */
-static bool whole_agg_out_runs(ray_t* e) {
+static bool whole_agg_out_runs(ray_t* e, ray_t* tbl) {
     return e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len == 2 && is_agg_expr(e) &&
-           whole_agg_arg_runs(((ray_t**)ray_data(e))[1]);   /* not-a-table */
+           whole_agg_arg_runs(((ray_t**)ray_data(e))[1], tbl);   /* not-a-table */
 }
 /* The symbol a literal operand of eval or resolve names: 'c or (quote c),
  * -1 for anything else (a form, text, a name read at run time). */
@@ -24903,7 +24914,7 @@ static ray_t* whole_agg_spread_walk_form(ray_t* e, ray_t** sp, int depth) {
     int hop = head_sym && is_agg ? resolve_agg_opcode(h->i64) : 0;
     bool one = hop == OP_AVG || hop == OP_MEDIAN;   /* one row: whole_agg_one_fn */
     bool empty = g_whole_agg_rows == 0;
-    bool runs = is_agg && whole_agg_arg_runs(es[1]);
+    bool runs = is_agg && whole_agg_arg_runs(es[1], sp[4]);
     if (runs && empty && eval_fixed_runs_whole(es[1], sp[4])) runs = false;
     /* spread only an argument that reads no row of the table by name
      * outside an aggregate in it: one through a helper, (fold + (G v)), is
@@ -24959,7 +24970,7 @@ static ray_t* whole_agg_spread_walk_form(ray_t* e, ray_t** sp, int depth) {
 
 /* An aggregate over `eval` or a random value, or a count of a quoted
  * symbol, in an output the evaluator reads (#3175); see eval_agg_text. */
-enum { EVAL_AGG_EVAL = 1, EVAL_AGG_QUOTED = 2, EVAL_AGG_RANDOM = 4, EVAL_AGG_RANDOM_CALL = 8, EVAL_AGG_OPAQUE_SUM = 16 };
+enum { EVAL_AGG_EVAL = 1, EVAL_AGG_QUOTED = 2, EVAL_AGG_RANDOM = 4, EVAL_AGG_RANDOM_CALL = 8, EVAL_AGG_HELPER = 16 };
 typedef enum { SUM_OFF, SUM_OUTPUT, SUM_OPERAND, SUM_BLOCKED } sum_scope_t;
 typedef struct eval_once_s eval_once_t;
 static int64_t eval_agg_scan(ray_t* e, ray_t* tbl);
@@ -24975,6 +24986,25 @@ static bool eval_call(ray_t* e, ray_t* tbl);
  * followed (#3274) */
 enum { AW_WHOLE = 0, AW_AGG = 1, AW_DYNAMIC = 2 };
 static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols);
+/* Is `x`, an aggregate's argument holding an eval of quoted code
+ * (whole_agg_quoted_code) nested in it, one whose value only its run
+ * shows, as a parsed text's is?  Yes when the whole argument, read ahead
+ * once, its quoted code and what binds a name beside it included, calls no
+ * aggregate by any name it reaches (eval_code_reads AW_WHOLE):
+ * (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) runs it
+ * once over the kept rows, alone as beside another output, and not at all
+ * over no row, its effect, error or draw included (#3311).  An argument
+ * that can call an aggregate, in its code or through a name one call sets
+ * and another calls, (+ (eval (quote (do (set H count) 0))) (eval (quote
+ * (H v)))), or that reads ahead as dynamic keeps the route it had (#3298). */
+static bool whole_agg_quoted_runs(ray_t* x, ray_t* tbl) {
+    if (!tbl || tbl->type != RAY_TABLE) return false;
+    int64_t* ids = NULL;
+    int64_t n = 0;
+    int r = eval_code_reads(x, tbl, &ids, &n);
+    if (ids) ray_free_raw(ids);
+    return r == AW_WHOLE;
+}
 static bool eval_code_reads_none(ray_t* e, ray_t* tbl);
 static bool aw_cols_have(const int64_t* ids, int64_t n, int64_t id);
 /* The columns the per-row pass of the keyless aggregate's argument `expr`
@@ -24989,7 +25019,7 @@ static int per_row_more_cols(ray_t* expr, ray_t* tbl, int64_t* out, int max, int
 static bool eval_agg_out_plain(ray_t* expr, ray_t* tbl) {
     return eval_agg_kind(expr, tbl) && !agg_over_eval(((ray_t**)ray_data(expr))[1], tbl);   /* not-a-table */
 }
-/* Only a keyless output can spread a nested opaque sum (#3323). */
+/* Only a keyless output can spread a nested opaque reduction (#3323). */
 static ray_t* eval_whole_edge_skip_v(ray_t* expr, ray_t* tbl, bool output) {
     bool plain = output && eval_agg_out_plain(expr, tbl);
     ray_t* fsk = ray_fn_core_unary("first", RAY_FN_NONE, first_skip_fn);
@@ -29753,7 +29783,7 @@ static ray_t* eval_expr_whole_column_bound(ray_t* expr, ray_t* bind, ray_t* tbl)
 static ray_t* eval_agg_whole_column(ray_t* expr, ray_t* tbl, sum_scope_t output) {
     int64_t flags = eval_agg_scan_at_v(expr, tbl, output);
     if (RAY_LIKELY(!(flags & ~EVAL_AGG_RANDOM_CALL))) return eval_expr_whole_column_impl(expr, tbl);
-    ray_t* text = flags & EVAL_AGG_OPAQUE_SUM ? eval_agg_output_text(expr, tbl, output) : eval_agg_text(expr, tbl, NULL);
+    ray_t* text = flags & EVAL_AGG_HELPER ? eval_agg_output_text(expr, tbl, output) : eval_agg_text(expr, tbl, NULL);
     if (!text || RAY_IS_ERR(text)) return text ? text : ray_error("oom", NULL);
     /* the text only notes the aggregates and evals the output runs: the
      * columns bound are those the output reads (#3315) */
@@ -38454,20 +38484,26 @@ static ray_t* eval_temporal_reduction(ray_t* inner_arg, ray_t* tbl) {
     return r;
 }
 
-/* Direct keyless (sum (E)), after helper expansion (#3179). A named
- * nullary helper left opaque can read the kept columns through eval or
- * have effects. Run it once even for zero rows, never as a shape probe. */
-static bool select_opaque_sum(ray_t* e, ray_t* tbl) {
-    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
+/* Direct keyless reduction after helper expansion (#3179, #3369). A
+ * named nullary helper left opaque can read the kept columns or have
+ * effects. Inspect the binding only, never run it as a shape probe. */
+static uint16_t select_nullary_op(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return 0;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* a = es[1];
-    if (!a || a->type != RAY_LIST || a->len != 1 || (a->attrs & ATTR_QUOTED)) return false;
+    if (!a || a->type != RAY_LIST || a->len != 1 || (a->attrs & ATTR_QUOTED)) return 0;
     ray_t* h = ((ray_t**)ray_data(a))[0];
-    return h && h->type == -RAY_SYM && head_calls_user_fn(h) &&
-           !query_head_bound(h->i64) && !query_head_col_hides(tbl, h->i64) &&
-           es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
-           !query_head_bound(es[0]->i64) && !query_head_col_hides(tbl, es[0]->i64) &&
-           agg_kernel_of_fn(agg_head_fn(es[0]->i64)) == OP_SUM;
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
+        query_head_bound(h->i64) || query_head_col_hides(tbl, h->i64) ||
+        !es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) ||
+        query_head_bound(es[0]->i64) || query_head_col_hides(tbl, es[0]->i64)) return 0;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type != RAY_LAMBDA) return 0;
+    uint16_t op = agg_kernel_of_fn(agg_head_fn(es[0]->i64));
+    if (op == OP_SUM) return op;
+    if (op != OP_COUNT && op != OP_PROD && op != OP_AVG) return 0;
+    ray_t* ps = query_lambda_params(LAMBDA_PARAMS(fn));
+    return !LAMBDA_CLOSURE(fn) && ps && ps->type == RAY_SYM && !ps->len ? op : 0;
 }
 
 /* min, max, avg, med, first and last: the aggregates whose answer for one
@@ -38655,13 +38691,31 @@ static bool select_opaque_call(ray_t* e, ray_t* tbl) {
     return !query_expr_effect_free_over(a, tbl);
 }
 
-/* A vector falls through to the builtin. A rejected atom must not:
- * the direct sum(atom) would silently return it (#3363). */
-static ray_t* select_opaque_sum_reduce(ray_t* x, int64_t nrows) {
-    ray_t* r = select_nested_reduce(OP_SUM, x, nrows);
-    if (!r && x->type < 0)
+/* Borrow x. Collections keep the direct builtin. An average needs just
+ * one copy or an empty input, never the deviation fold. */
+static ray_t* select_nullary_reduce(uint16_t op, ray_t* x, int64_t nrows) {
+    /* Generic null has a positive tag but represents one cell per row.
+     * Keep sum's existing direct call and broadcast rules (#3363). */
+    if (op == OP_COUNT && (x->type < 0 || RAY_IS_NULL(x))) return ray_i64(nrows);
+    if (RAY_IS_NULL(x) && op != OP_SUM)
+        return ray_error("type", "select: aggregation does not admit generic null");
+    if (x->type >= 0) return NULL;
+    /* Scalar builtins can pass rejected atoms through unchanged. */
+    if (op == OP_SUM && !agg_type_admitted(op, -x->type))
         return ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-x->type));
-    return r;
+    if (op != OP_SUM) {
+        ray_t* err = agg_input_error(op, -x->type);
+        if (err) return err;
+    }
+    if (op == OP_AVG) {
+        ray_retain(x);
+        ray_t* cells = scalar_atom_rows(x, nrows ? 1 : 0);
+        if (RAY_IS_ERR(cells)) return cells;
+        ray_t* r = ray_avg_fn(cells);
+        ray_release(cells);
+        return r;
+    }
+    return select_nested_reduce(op, x, nrows);
 }
 
 /* Whether a helper body `e` reduces: it calls an aggregate itself, or
@@ -38684,12 +38738,56 @@ static bool select_helper_body_reduces(ray_t* e, ray_t* tbl, int* budget) {
     return false;
 }
 
+/* Is `a` a call of a helper whose body reduces (select_helper_body_reduces),
+ * named or written literally: (g c1), (G), ((fn [x] (sum x)) c1)? */
+static bool select_helper_call_reduces(ray_t* a, ray_t* tbl, int* budget) {
+    if (!a || a->type != RAY_LIST || a->len < 1 || (a->attrs & ATTR_QUOTED)) return false;
+    ray_t* h = ((ray_t**)ray_data(a))[0];
+    if (h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED)) {           /* ((fn [x] (sum x)) c1) */
+        if (!key_literal_is_fn(h) || h->len < 3) return false;
+        for (int64_t i = 2; i < h->len; i++)
+            if (select_helper_body_reduces(((ray_t**)ray_data(h))[i], tbl, budget)) return true;
+        return false;
+    }
+    if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
+        query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* lam = ray_env_get_head(h->i64);
+    return lam && lam->type == RAY_LAMBDA && !LAMBDA_CLOSURE(lam) &&
+           select_helper_body_reduces(LAMBDA_BODY(lam), tbl, budget);
+}
+
+static bool hoist_wl_num(int8_t t);   /* defined below */
+/* An aggregate's argument that is such a helper call, or arithmetic
+ * (+ - * / div) over numeric literals and such calls (#3377): (+ 0 (g v)) is
+ * the helper's one value plus zero, as a body (+ (sum x) 0) is (#3320).
+ * *helper is set once a helper call is read.  A direct aggregate, a column,
+ * a name or any other form leaves the argument to its own rule: a direct
+ * (+ 0 (sum v)) still spreads its inner value over the rows (#3325). */
+static bool select_helper_arith(ray_t* a, ray_t* tbl, int depth, bool* helper, int* budget) {
+    if (!a || (a->attrs & ATTR_QUOTED) || depth > QUERY_MAX_NEST) return false;
+    if (a->type < 0) return depth && hoist_wl_num(-a->type) && !(a->attrs & RAY_HANDLE_ATTRS);
+    if (a->type != RAY_LIST || a->len < 1) return false;
+    ray_t** es = (ray_t**)ray_data(a);
+    if (a->len == 3 && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
+        ray_t* fn = fv_head_builtin(a, tbl);
+        if (fn && !query_head_bound(es[0]->i64) &&
+            (head_is_builtin_binary(fn, ray_add_fn) || head_is_builtin_binary(fn, ray_sub_fn) ||
+             head_is_builtin_binary(fn, ray_mul_fn) || head_is_builtin_binary(fn, ray_div_fn) ||
+             head_is_builtin_binary(fn, ray_idiv_fn)))
+            return select_helper_arith(es[1], tbl, depth + 1, helper, budget) &&
+                   select_helper_arith(es[2], tbl, depth + 1, helper, budget);
+    }
+    if (!select_helper_call_reduces(a, tbl, budget)) return false;
+    *helper = true;
+    return true;
+}
+
 /* Keyless (agg (h ...)) whose helper h the planner writes in place and
  * whose body reduces, itself or through the helpers it calls (#3320): the
  * outer aggregate reduces the helper's one value once over the kept rows,
  * alone as beside another output or under arithmetic, though the
  * expansion reads (sum (sum c1)).  The expansion (owned), else NULL: a
- * direct nesting, a helper left as a call (select_opaque_sum), a body that
+ * direct nesting, a helper left as a call (select_nullary_op), a body that
  * reduces nothing ((inc (sum c1)), the aggregate an argument's) keep their
  * own rule.  Told from the written output (`written`, the outputs before
  * free vectors were replaced, or NULL), whose helper the planned `e` has
@@ -38706,23 +38804,9 @@ static ray_t* select_helper_reduced(ray_t* e, ray_t* tbl, ray_t* written, int64_
         query_head_col_hides(tbl, es[0]->i64)) return NULL;
     ray_t* fn = agg_head_fn(es[0]->i64);
     if (!fn || fn->type != RAY_UNARY || !agg_kernel_of_fn(fn)) return NULL;
-    if (!a || a->type != RAY_LIST || a->len < 1 || (a->attrs & ATTR_QUOTED)) return NULL;
-    ray_t* h = ((ray_t**)ray_data(a))[0];
     int budget = 4096;
-    if (h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED)) {           /* ((fn [x] (sum x)) c1) */
-        if (!key_literal_is_fn(h) || h->len < 3) return NULL;
-        bool reduces = false;
-        for (int64_t i = 2; i < h->len && !reduces; i++)
-            reduces = select_helper_body_reduces(((ray_t**)ray_data(h))[i], tbl, &budget);
-        if (!reduces) return NULL;
-    } else {
-        if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
-            query_head_col_hides(tbl, h->i64)) return NULL;
-        ray_t* lam = ray_env_get_head(h->i64);
-        if (!lam || lam->type != RAY_LAMBDA || LAMBDA_CLOSURE(lam) ||
-            !select_helper_body_reduces(LAMBDA_BODY(lam), tbl, &budget))
-            return NULL;
-    }
+    bool helper = false;
+    if (!select_helper_arith(a, tbl, 0, &helper, &budget) || !helper) return NULL;
     /* The written output says whose value it is; the planned one, its
      * free vectors read as the kept rows of private columns, is what is
      * evaluated (fv_expr inlined its helpers first). */
@@ -38861,7 +38945,7 @@ static ray_t* select_const_helper_aggs(ray_t* dict, ray_t* tbl) {
     return engine;
 }
 
-/* Follow only arithmetic from a keyless output to (sum (E)). An if
+/* Follow arithmetic from a keyless output to an opaque reduction. An if
  * passes its result context to its arms, never its tests. Keep blocked
  * subtrees in the shared-form memo for the ordinary eval scan (#3323). */
 static sum_scope_t sum_arg_scope(sum_scope_t scope, const void* fp, int64_t i, int64_t len) {
@@ -38961,7 +39045,7 @@ static bool select_arith_spread(ray_t* e, ray_t* tbl) {
 }
 
 static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
-                                  bool opaque_sum);
+                                  bool nullary);
 
 /* #3365. Keyless (agg (h a ...)) whose helper h the planner leaves as a
  * call and whose arguments only read the rows: no aggregate, no helper, no
@@ -39007,12 +39091,8 @@ static bool select_row_helper_agg(ray_t* e, ray_t* tbl) {
  * of `tbl`: a vector, of any length, is reduced as it stands; an atom the
  * aggregate admits stands for every kept row, as 1 does in (sum 1); any
  * other atom is the aggregate's type error, not its identity. */
-static ray_t* select_row_helper_reduce(ray_t* e, ray_t* tbl, int64_t nrows) {
-    ray_t** es = (ray_t**)ray_data(e);
-    ray_t* fn = agg_head_fn(es[0]->i64);
-    if (!fn || fn->type != RAY_UNARY) return ray_error("type", "select: aggregate must be a unary function");
+static ray_t* select_row_helper_value(ray_t* fn, ray_t* x, int64_t nrows) {
     uint16_t op = agg_kernel_of_fn(fn);
-    ray_t* x = eval_expr_whole_column_impl(es[1], tbl);
     if (x && !RAY_IS_ERR(x) && ray_is_lazy(x)) x = ray_lazy_materialize(x);
     if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
     if (RAY_IS_NULL(x) || x->type < 0) {
@@ -39043,21 +39123,24 @@ static ray_t* select_row_helper_reduce(ray_t* e, ray_t* tbl, int64_t nrows) {
     return r ? r : ray_error("oom", NULL);
 }
 
-/* `e` (borrowed), a keyless output, with each select_row_helper_agg
- * aggregate it reaches through arithmetic alone (no if, no other call)
- * replaced by the value of its one call over the `nrows` kept rows:
- * (+ 0 (sum (F v))) reads as (+ 0 4) when F gives 1, as (sum (F v)) does
- * alone.  `e` itself, retained, when nothing is replaced. */
-static ray_t* select_row_helper_operands(ray_t* e, ray_t* tbl, int64_t nrows, bool operand, int depth) {
+static ray_t* select_row_helper_reduce(ray_t* e, ray_t* tbl, int64_t nrows) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* fn = agg_head_fn(es[0]->i64);
+    if (!fn || fn->type != RAY_UNARY) return ray_error("type", "select: aggregate must be a unary function");
+    return select_row_helper_value(fn, eval_expr_whole_column_impl(es[1], tbl), nrows);
+}
+
+static ray_t* select_row_helper_form(ray_t* e, ray_t* tbl);
+
+/* Wrap row-only operands without running them. The evaluator must reach
+ * each call in order, after any earlier operand (including a nullary
+ * reduction) succeeds. Keep the arithmetic-only boundary of #3365. */
+static ray_t* select_row_helper_operands(ray_t* e, ray_t* tbl, bool operand, int depth) {
     if (!e || e->type != RAY_LIST || e->len < 2 || (e->attrs & ATTR_QUOTED) || depth > 64) {
         if (e) ray_retain(e);
         return e;
     }
-    if (operand && select_row_helper_agg(e, tbl)) {
-        ray_t* v = select_row_helper_reduce(e, tbl, nrows);
-        if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
-        return query_value_literal(v, tbl, NULL);
-    }
+    if (operand && select_row_helper_agg(e, tbl)) return select_row_helper_form(e, tbl);
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* f = fv_head_builtin(e, tbl);
     const void* fp = f && es[0]->type == -RAY_SYM && !query_head_bound(es[0]->i64) ? (const void*)(uintptr_t)f->i64 : NULL;
@@ -39067,7 +39150,7 @@ static ray_t* select_row_helper_operands(ray_t* e, ray_t* tbl, int64_t nrows, bo
     }
     ray_t* out = NULL;
     for (int64_t i = 1; i < e->len; i++) {
-        ray_t* c = select_row_helper_operands(es[i], tbl, nrows, true, depth + 1);
+        ray_t* c = select_row_helper_operands(es[i], tbl, true, depth + 1);
         if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c != es[i]) {
             out = ray_list_new((int32_t)e->len);
@@ -39205,7 +39288,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
          * over the rows, so another output never changes it (#3164): an
          * atom stands for every row, a vector is read whole.  enlist of a
          * row's value stays the per-row constructor (#2735). */
-        if (whole_agg_arg_runs(agg_src_expr) &&
+        if (whole_agg_arg_runs(agg_src_expr, tbl) &&
             !(expr_calls_enlist(agg_src_expr, tbl) && expr_refs_row_column(agg_src_expr, tbl)) &&
             !(nrows == 0 && eval_fixed_runs_whole(agg_src_expr, tbl))) {
             ray_t* call = ray_list_new(2);
@@ -39243,11 +39326,11 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
          * rows in order, as sel_compact reads them) */
         int64_t pre_rows = src_tbl ? ray_table_nrows(src_tbl)
                          : sel ? (int64_t)ray_rowsel_meta(sel)->nrows : nrows;
-        bool opaque_sum = uf == ray_sum_fn && agg_src_expr == agg_elems[1] && select_opaque_sum(val_expr, tbl);
+        uint16_t nullary_op = agg_src_expr == agg_elems[1] ? select_nullary_op(val_expr, tbl) : 0;
         if (uf == ray_count_fn && (val_expr->attrs & FV_LATE_ENLIST)) {
             src = eval_expr_whole_column_impl(expr_is_enlist_call(agg_elems[1], tbl)
                                                ? ((ray_t**)ray_data(agg_elems[1]))[1] : agg_src_expr, tbl);   /* not-a-table */
-        } else if (opaque_sum) {
+        } else if (nullary_op) {
             src = eval_expr_whole_column_impl(agg_src_expr, tbl);
         } else if (cell_r == 1 || (cell_r == 2 && (src = if_cell_direct(agg_src_expr, tbl)))) {
             column_free = true;
@@ -39450,7 +39533,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             agg_value = nrows ? temporal_reduction_f64(src) : ray_typed_null(-RAY_F64);
         /* The computed scalar represents a column. avg(atom) alone would accept any type. */
         else if (computed && uf == ray_avg_fn && src->type < 0) agg_value = agg_input_error(OP_AVG, -src->type);
-        else agg_value = opaque_sum ? select_opaque_sum_reduce(src, nrows)
+        else agg_value = nullary_op ? select_nullary_reduce(nullary_op, src, nrows)
                   : edge && !column_free ? scalar_edge_skip_nulls(src, uf == ray_last_fn) : NULL;
         if (!agg_value) agg_value = ray_sig_note(ray_fn_name(fn_obj), uf(src));
         ray_release(src);
@@ -43757,7 +43840,7 @@ static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
     ray_t* expanded = query_inline_helpers(expr, c->tbl);
     /* In (+ v (sum (E))) the sum reaches us alone, before the scatter. */
     ray_t* v = !expanded || RAY_IS_ERR(expanded) ? expanded
-             : c->output == SUM_OPERAND && (select_opaque_sum(expanded, c->tbl) || select_opaque_call(expanded, c->tbl))
+             : c->output == SUM_OPERAND && (select_nullary_op(expanded, c->tbl) || select_opaque_call(expanded, c->tbl))
              ? eval_agg_whole_column(expanded, c->tbl, SUM_OPERAND)
              : eval_whole_edge_skip(expanded, c->tbl);
     if (expanded && !RAY_IS_ERR(expanded)) ray_release(expanded);
@@ -48655,7 +48738,7 @@ static inline bool eval_agg_shared(ray_t* e, bool output) {
  * symbol, EVAL_AGG_RANDOM a call of rand or guid in an aggregate's argument;
  * given only beside one of them, EVAL_AGG_RANDOM_CALL a call of rand or guid
  * that no aggregate of `e` reads. Only a keyless output also asks for
- * EVAL_AGG_OPAQUE_SUM. Share the scan, keyed by that choice (#3323). */
+ * EVAL_AGG_HELPER. Share the scan, keyed by that choice (#3323). */
 static bool eval_arg_fixed(ray_t* x, ray_t* tbl, int depth);
 static int64_t eval_agg_scan_form(ray_t* e, ray_t* tbl, sum_scope_t output);
 static int64_t eval_agg_scan_walk(ray_t* e, int64_t at, void* arg) { return eval_agg_scan_form(e, (ray_t*)arg, at); }
@@ -48680,10 +48763,9 @@ static int64_t eval_agg_scan_form(ray_t* e, ray_t* tbl, sum_scope_t output) {
     } else if (fp == (const void*)ray_count_fn && e->len == 2 && eval_agg_quoted_sym(es[1], tbl) &&
                eval_agg_kind(e, tbl) == 3) {
         return EVAL_AGG_QUOTED;
-    } else if (output == SUM_OPERAND && ((fp == (const void*)ray_sum_fn && select_opaque_sum(e, tbl)) ||
+    } else if (output == SUM_OPERAND && ((fp && (f->attrs & RAY_FN_AGGR) && select_nullary_op(e, tbl)) ||
                                          select_opaque_call(e, tbl))) {
-        /* (sum (E)) has no other calls to scan. Never enter E's body. */
-        return EVAL_AGG_OPAQUE_SUM;
+        return EVAL_AGG_HELPER;
     }
     for (int64_t i = 0; i < e->len; i++)
         if (es[i] && es[i]->type == RAY_LIST)
@@ -48795,10 +48877,10 @@ static ray_t* eval_agg_repeat(const void* fp, ray_t* x, int64_t n) {
  * the `eval` gives without reading a row is read by the group's rows, as
  * the bare (count (eval V)) reads it: its count is the group's row count,
  * rows past its end read as null (#3220). */
-/* EVAL_AGG_OPAQUE: bare (sum (E)) (select_opaque_sum); EVAL_AGG_OPAQUE_CALL
+/* EVAL_AGG_OPAQUE: a nullary reduction (select_nullary_op); EVAL_AGG_OPAQUE_CALL
  * with it: a helper given an aggregate (select_opaque_call) */
 enum { EVAL_AGG_BY = 1, EVAL_AGG_KEEP_NULL = 2, EVAL_AGG_ALWAYS = 4, EVAL_AGG_ROWS = 8, EVAL_AGG_OPAQUE = 16,
-       EVAL_AGG_OPAQUE_CALL = 32 };
+       EVAL_AGG_OPAQUE_CALL = 32, EVAL_AGG_ROW_HELPER = 64 };
 /* `r`, an error noted with the call shape of the builtin `fn`, as the
  * evaluator notes one a builtin it calls raises. */
 static ray_t* eval_agg_noted(ray_t* fn, ray_t* r) {
@@ -48860,8 +48942,11 @@ static ray_t* eval_agg_form_fn(ray_t** args, int64_t n) {
     g_eval_agg_ran = up || ran;
     g_eval_reads_rows = rows_up || read_rows;
     if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
-    /* the evaluator's refusal of the generic null as an argument */
-    if (RAY_IS_NULL(x)) {
+    if (mode & EVAL_AGG_ROW_HELPER)
+        return select_row_helper_value(args[1], x, eval_agg_rows(false));
+    /* Only a nullary count accepts generic null as a cell (#3369). */
+    bool nullary = (mode & EVAL_AGG_OPAQUE) && !(mode & EVAL_AGG_OPAQUE_CALL);
+    if (RAY_IS_NULL(x) && !(nullary && f == ray_count_fn)) {
         ray_release(x);
         return eval_agg_null_arg(args[1]);
     }
@@ -48881,14 +48966,19 @@ static ray_t* eval_agg_form_fn(ray_t** args, int64_t n) {
             ray_eval_set_rows(0);
             return eval_agg_noted(args[1], r);
         }
+        if (nullary && f != ray_sum_fn && (x->type < 0 || RAY_IS_NULL(x))) {
+            r = select_nullary_reduce(agg_kernel_of_fn(args[1]), x, eval_agg_rows(mode & EVAL_AGG_BY));
+            ray_release(x);
+            ray_eval_set_rows(0);
+            return eval_agg_noted(args[1], r);
+        }
         /* a collection the `eval` gave whole: the group's rows (#3220) */
         bool sliced = count && ran && !read_rows && (mode & EVAL_AGG_ROWS) &&
                       (x->type == RAY_LIST || ray_is_vec(x));
         bool keep = (x->type >= 0 && !sliced) || x->type == -RAY_STR ||
                     (!count && (x->type == -RAY_SYM || ((mode & EVAL_AGG_KEEP_NULL) && ray_atom_is_null_fn(x))));
         int64_t rows = keep ? -1 : eval_agg_rows(mode & EVAL_AGG_BY);
-        /* Match bare (sum (E)) for rounding and type admission. If the
-         * atom is not admitted, fall through to the direct call (#3323). */
+        /* Keep sum's direct fallback for unsupported atoms (#3323). */
         if (rows >= 0 && (mode & EVAL_AGG_OPAQUE)) {
             r = select_nested_reduce(OP_SUM, x, rows);
         } else if (rows >= 0) {
@@ -49184,6 +49274,11 @@ static ray_t* eval_agg_form(ray_t* e, int kind, ray_t* x, eval_agg_ctx_t* c, int
     return out ? out : ray_error("oom", NULL);
 }
 
+static ray_t* select_row_helper_form(ray_t* e, ray_t* tbl) {
+    ray_t** es = (ray_t**)ray_data(e);
+    return eval_agg_form(e, 0, es[1], &(eval_agg_ctx_t){ .tbl = tbl }, EVAL_AGG_ROW_HELPER);
+}
+
 /* `e`, owned, with each aggregate eval_agg_scan finds an AGG form
  * (eval_agg_form_fn) over its argument, and each `eval`, rand and guid
  * noting that it ran:
@@ -49232,12 +49327,13 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c, bool count_rows, s
         const void* f = fn && (fn->type == RAY_UNARY || fn->type == RAY_BINARY) ? (const void*)(uintptr_t)fn->i64 : NULL;
         c->in_take = f && (f == (const void*)ray_take_fn || f == (const void*)ray_til_fn);
     }
-    bool opaque_call = false;
-    if (kind && scope == SUM_OPERAND &&
-        (select_opaque_sum(e, c->tbl) || (opaque_call = select_opaque_call(e, c->tbl)))) {
+    /* avg has no eval_agg_kind. Only wrap it here for an opaque operand. */
+    if (scope == SUM_OPERAND && select_nullary_op(e, c->tbl))
+        return eval_agg_form(e, kind, es[1], c, EVAL_AGG_OPAQUE);
+    if (kind && scope == SUM_OPERAND && select_opaque_call(e, c->tbl)) {
         ray_t* x = eval_agg_opaque_args(es[1], c);
         if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
-        ray_t* out = eval_agg_form(e, kind, x, c, EVAL_AGG_OPAQUE | (opaque_call ? EVAL_AGG_OPAQUE_CALL : 0));
+        ray_t* out = eval_agg_form(e, kind, x, c, EVAL_AGG_OPAQUE | EVAL_AGG_OPAQUE_CALL);
         ray_release(x);
         return out;
     }
@@ -58677,24 +58773,55 @@ static int update_spread_kind(ray_t* e, const int64_t* ids) {
     }
 }
 
-/* A mixed keyless projection reduces a direct inner aggregate's atom
- * once per kept row (#3179). The scalar bind may already have taken the
- * inner aggregate (e.g. count of a free vector beside a row column). */
-static bool select_nested_spread(ray_t* e, ray_t* tbl) {
-    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
-    ray_t** es = (ray_t**)ray_data(e);
-    ray_t* a = es[1];
-    if (a->type == RAY_LIST && a->len == 2 && !(a->attrs & ATTR_QUOTED)) {
+/* Between reductions allow only arithmetic over numeric literals and
+ * direct aggregates (#3325). Track the aggregate separately so a constant
+ * subtree is fine but a wholly constant expression keeps its own rules. */
+typedef struct { bool agg, enlist; } nested_source_t;
+static bool select_nested_inner(ray_t* a, ray_t* tbl, int depth, nested_source_t* src) {
+    if (!a || (a->attrs & ATTR_QUOTED) || depth > QUERY_MAX_NEST) return false;
+    if (a->type == RAY_LIST && a->len == 3) {
+        ray_t** es = (ray_t**)ray_data(a);
+        ray_t* fn = fv_head_builtin(a, tbl);
+        if (!fn || query_head_bound(es[0]->i64) ||
+            !(head_is_builtin_binary(fn, ray_add_fn) || head_is_builtin_binary(fn, ray_sub_fn) ||
+              head_is_builtin_binary(fn, ray_mul_fn) || head_is_builtin_binary(fn, ray_div_fn))) return false;
+        return select_nested_inner(es[1], tbl, depth + 1, src) &&
+               select_nested_inner(es[2], tbl, depth + 1, src);
+    }
+    if (a->type == RAY_LIST && a->len == 2) {
         ray_t* h = ((ray_t**)ray_data(a))[0];
         if (!is_agg_expr(a) || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
             query_head_col_hides(tbl, h->i64)) return false;
-    } else {
-        if (!g_n_bound_aggs || a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED)) return false;
+    } else if (g_n_bound_aggs && a->type == -RAY_SYM) {
+        /* The scalar bind may already have taken a direct aggregate. */
         ray_t* call = bound_agg_call(a->i64);
         if (!call || call->len != 2) return false;
+        a = call;
+    } else {
+        return a->type < 0 && hoist_wl_num(-a->type) && !(a->attrs & RAY_HANDLE_ATTRS);
     }
-    return update_spread_kind(e, NULL) == 1 && !query_head_bound(es[0]->i64) &&
-           !query_head_col_hides(tbl, es[0]->i64);
+    src->agg = true;
+    if (depth && !src->enlist) src->enlist = expr_calls_enlist(a, tbl);
+    return true;
+}
+
+/* As in the aggregate-only path (#2735), enlist is a row constructor
+ * when the complete arithmetic source reads a column, or a free vector
+ * that the planner may later replace by one. The column and the
+ * constructor can occur on opposite sides of the arithmetic. Judge
+ * purity as deep as the query text may nest. */
+enum { NESTED_NONE, NESTED_SPREAD, NESTED_ROWS };
+static int select_nested_kind(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return NESTED_NONE;
+    ray_t** es = (ray_t**)ray_data(e);
+    nested_source_t src = {0};
+    if (!select_nested_inner(es[1], tbl, 0, &src) || !src.agg ||
+        update_spread_kind(e, NULL) != 1 || query_head_bound(es[0]->i64) ||
+        query_head_col_hides(tbl, es[0]->i64)) return NESTED_NONE;
+    if (src.enlist && (!expr_reads_no_column(es[1], tbl) || expr_holds_vector_const(es[1], tbl)))
+        return resolve_agg_opcode(es[0]->i64) == OP_SUM && query_text_effect_free(es[1]) &&
+               !query_expr_has_helper(es[1]) ? NESTED_ROWS : NESTED_NONE;
+    return NESTED_SPREAD;
 }
 
 /* Borrow x. Collections, text and functions keep the direct call's rules.
@@ -58742,11 +58869,336 @@ static ray_t* select_with_free_vectors(ray_t* dict, ray_t* engine, unsigned plan
 }
 
 /* Both the written output and its expansion must be direct reductions. */
+static int select_nested_output_kind(ray_t* src, ray_t* tbl, unsigned plan, int64_t kid) {
+    int kind = select_nested_kind(src, tbl);
+    if (kind && (plan & SELECT_FREE_VECS_PLANNED)) {
+        ray_t* original = ray_dict_probe_sym_borrowed(g_fv_source, kid);
+        if (original && original != src && select_nested_kind(original, tbl) != kind) return NESTED_NONE;
+    }
+    return kind;
+}
+
+static bool select_nested_spread(ray_t* e, ray_t* tbl) {
+    return select_nested_kind(e, tbl) == NESTED_SPREAD;
+}
+
 static bool select_nested_output(ray_t* src, ray_t* tbl, unsigned plan, int64_t kid) {
-    if (!select_nested_spread(src, tbl)) return false;
-    if (!(plan & SELECT_FREE_VECS_PLANNED)) return true;
-    ray_t* original = ray_dict_probe_sym_borrowed(g_fv_source, kid);
-    return !original || original == src || select_nested_spread(original, tbl);
+    return select_nested_output_kind(src, tbl, plan, kid) == NESTED_SPREAD;
+}
+
+/* Avoid a column of intermediate values (and one enlist allocation per
+ * row) for integer arithmetic over I64 and I32 cells. Record operands in
+ * evaluation order. A larger tree, another type, division or a
+ * nonresident column goes to nested_bulk below. */
+enum { NESTED_I64_MAX = 32 };
+typedef struct {
+    const void* col;   /* I64 cells, or I32 cells with read32 */
+    int64_t value;
+    int op, left, right;
+    bool read32;       /* the column's cells are I32 */
+    bool i32;          /* the row value is an I32: it wraps and nulls in 32 bits */
+    bool skip;         /* sum of a singleton: a null row adds zero */
+} nested_i64_term_t;
+typedef struct {
+    nested_i64_term_t terms[NESTED_I64_MAX];
+    int n;
+    _Atomic uint64_t sum;
+} nested_i64_t;
+
+/* The row value of a leaf: an I64 literal or an I64 or I32 column, seen
+ * through the singleton constructions a row leaves transparent. */
+static bool nested_i64_leaf(ray_t* x, ray_t* tbl, int64_t nrows, int depth, nested_i64_term_t* t) {
+    if (depth >= NESTED_I64_MAX || (x->attrs & ATTR_QUOTED)) return false;
+    if (x->type == -RAY_I64 && !(x->attrs & RAY_HANDLE_ATTRS)) {
+        t->value = x->i64;
+        return true;
+    }
+    if (x->type == -RAY_SYM) {
+        if (ray_env_has_lexical_local(x->i64)) return false;
+        ray_t* col = ray_table_slot(tbl, x->i64);
+        if (!col || (col->type != RAY_I64 && col->type != RAY_I32) || col->len != nrows) return false;
+        t->col = ray_data(col);
+        t->read32 = t->i32 = col->type == RAY_I32;
+        return true;
+    }
+    if (x->type != RAY_LIST || x->len != 2) return false;
+    ray_t** es = ray_data(x);
+    ray_t* fn = fv_head_builtin(x, tbl);
+    if (!fn || fn->type != RAY_UNARY || query_head_bound(es[0]->i64)) return false;
+    ray_t* y = es[1];
+    bool one = expr_is_enlist_call(y, tbl) && y->len == 2;
+    if (head_is_builtin_unary(fn, ray_first_fn) || head_is_builtin_unary(fn, ray_last_fn))
+        return one && nested_i64_leaf(((ray_t**)ray_data(y))[1], tbl, nrows, depth + 1, t);   /* not-a-table */
+    if (!head_is_builtin_unary(fn, ray_sum_fn)) return false;
+    /* sum of an I64 or I32 atom is that atom, even a null */
+    if (!one) return nested_i64_leaf(y, tbl, nrows, depth + 1, t);
+    /* sum of a singleton skips a null and widens to I64 */
+    if (!nested_i64_leaf(((ray_t**)ray_data(y))[1], tbl, nrows, depth + 1, t)) return false;   /* not-a-table */
+    if (!t->col && t->value == NULL_I64) t->value = 0;
+    t->skip = t->col != NULL;
+    t->i32 = false;
+    return true;
+}
+
+static int nested_i64_term(nested_i64_t* c, ray_t* e, ray_t* tbl, int64_t nrows, int depth) {
+    if (depth >= NESTED_I64_MAX || (e->attrs & ATTR_QUOTED)) return -1;
+    nested_i64_term_t t = {0};
+    if (e->type == RAY_LIST && e->len == 3) {
+        ray_t** es = ray_data(e);
+        ray_t* fn = fv_head_builtin(e, tbl);
+        if (!fn || query_head_bound(es[0]->i64)) return -1;
+        if (head_is_builtin_binary(fn, ray_add_fn)) t.op = OP_ADD;
+        else if (head_is_builtin_binary(fn, ray_sub_fn)) t.op = OP_SUB;
+        else if (head_is_builtin_binary(fn, ray_mul_fn)) t.op = OP_MUL;
+        else return -1;
+        t.left = nested_i64_term(c, es[1], tbl, nrows, depth + 1);
+        if (t.left < 0) return -1;
+        t.right = nested_i64_term(c, es[2], tbl, nrows, depth + 1);
+        if (t.right < 0) return -1;
+        t.i32 = c->terms[t.left].i32 && c->terms[t.right].i32;
+    } else if (e->type == RAY_LIST && e->len == 2 && fv_head_builtin(e, tbl) &&
+               head_is_builtin_unary(fv_head_builtin(e, tbl), ray_count_fn)) {
+        ray_t** es = ray_data(e);
+        ray_t* x = es[1];   /* not-a-table */
+        if (query_head_bound(es[0]->i64) || nested_i64_term(c, x, tbl, nrows, depth + 1) < 0) return -1;
+        t.value = 1;   /* count of an atom, including null */
+    } else if (!nested_i64_leaf(e, tbl, nrows, depth, &t)) return -1;
+    if (c->n == NESTED_I64_MAX) return -1;
+    c->terms[c->n] = t;
+    return c->n++;
+}
+
+static inline int64_t nested_i64_read(const nested_i64_term_t* t, int64_t row) {
+    if (!t->col) return t->value;
+    int64_t x;
+    if (t->read32) {
+        int32_t y = ((const int32_t*)t->col)[row];
+        x = y == NULL_I32 ? NULL_I64 : y;
+    } else x = ((const int64_t*)t->col)[row];
+    return t->skip && x == NULL_I64 ? 0 : x;
+}
+
+static void nested_i64_sum(void* ctx, uint32_t wid, int64_t lo, int64_t hi) {
+    (void)wid;
+    nested_i64_t* c = ctx;
+    uint64_t sum = 0;
+    for (int64_t row = lo; row < hi; row++) {
+        /* Terms are in evaluation order: the first is always a leaf and
+         * the last is the result, kept in a scalar as it is computed. */
+        int64_t v[NESTED_I64_MAX];
+        int64_t last = v[0] = nested_i64_read(&c->terms[0], row);
+        for (int i = 1; i < c->n; i++) {
+            const nested_i64_term_t* t = &c->terms[i];
+            if (!t->op) last = nested_i64_read(t, row);
+            else {
+                int64_t a = v[t->left], b = v[t->right];
+                /* As in arith.c, wrap in unsigned arithmetic, in 32 bits
+                 * for two I32 operands. A wrapped null propagates through
+                 * the rest of the expression. */
+                if (a == NULL_I64 || b == NULL_I64) last = NULL_I64;
+                else {
+                    uint64_t r = t->op == OP_ADD ? (uint64_t)a + (uint64_t)b :
+                                 t->op == OP_SUB ? (uint64_t)a - (uint64_t)b : (uint64_t)a * (uint64_t)b;
+                    if (!t->i32) last = (int64_t)r;
+                    else {
+                        int32_t y = (int32_t)(uint32_t)r;
+                        last = y == NULL_I32 ? NULL_I64 : y;
+                    }
+                }
+            }
+            v[i] = last;
+        }
+        if (last != NULL_I64) sum += (uint64_t)last;
+    }
+    atomic_fetch_add_explicit(&c->sum, sum, memory_order_relaxed);
+}
+
+/* The numeric types nested_bulk carries. */
+static bool nested_bulk_type(ray_t* x) {
+    return hoist_wl_num(x->type < 0 ? (int8_t)-x->type : x->type) &&
+           !(x->type < 0 && (x->attrs & RAY_HANDLE_ATTRS));
+}
+
+/* The sum of each cell of v as an atom: the cell itself, but an I16 or U8
+ * widens to I64 as it is, as ray_sum_fn widens such an atom. */
+static ray_t* nested_bulk_widen(ray_t* v, int64_t nrows) {
+    if (v->type != RAY_I16 && v->type != RAY_U8) return v;
+    ray_t* z = ray_vec_new(RAY_I64, nrows);
+    if (!z || RAY_IS_ERR(z)) { ray_release(v); return z ? z : ray_error("oom", NULL); }
+    z->len = nrows;
+    int64_t* out = ray_data(z);
+    if (v->type == RAY_I16) {
+        const int16_t* in = ray_data(v);
+        for (int64_t i = 0; i < nrows; i++) out[i] = in[i];
+    } else {
+        const uint8_t* in = ray_data(v);
+        for (int64_t i = 0; i < nrows; i++) out[i] = in[i];
+    }
+    ray_release(v);
+    return z;
+}
+
+/* The sum of each cell of v as a singleton: I64 or F64, a null adding zero. */
+static ray_t* nested_bulk_skip(ray_t* v, int64_t nrows) {
+    bool fp = v->type == RAY_F64 || v->type == RAY_F32;
+    ray_t* z = ray_vec_new(fp ? RAY_F64 : RAY_I64, nrows);
+    if (!z || RAY_IS_ERR(z)) return z ? z : ray_error("oom", NULL);
+    z->len = nrows;
+    if (fp) {
+        double* out = ray_data(z);
+        if (v->type == RAY_F64) {
+            const double* in = ray_data(v);
+            for (int64_t i = 0; i < nrows; i++) out[i] = in[i] == in[i] ? in[i] : 0.0;
+        } else {
+            const float* in = ray_data(v);
+            for (int64_t i = 0; i < nrows; i++) out[i] = in[i] == in[i] ? (double)in[i] : 0.0;
+        }
+    } else {
+        int64_t* out = ray_data(z);
+        if (v->type == RAY_I64) {
+            const int64_t* in = ray_data(v);
+            for (int64_t i = 0; i < nrows; i++) out[i] = in[i] == NULL_I64 ? 0 : in[i];
+        } else if (v->type == RAY_I32) {
+            const int32_t* in = ray_data(v);
+            for (int64_t i = 0; i < nrows; i++) out[i] = in[i] == NULL_I32 ? 0 : in[i];
+        } else if (v->type == RAY_I16) {
+            const int16_t* in = ray_data(v);
+            for (int64_t i = 0; i < nrows; i++) out[i] = in[i] == NULL_I16 ? 0 : in[i];
+        } else {
+            const uint8_t* in = ray_data(v);
+            for (int64_t i = 0; i < nrows; i++) out[i] = in[i];
+        }
+    }
+    return z;
+}
+
+/* The row evaluator's value of `e` for every kept row at once: an atom
+ * that every row shares, or a numeric vector of one value per row.
+ * NULL is a shape this does not cover, left to the row evaluator; an
+ * error is returned as such. Every operand is still checked in order
+ * when another is not covered: one reading no column is evaluated once,
+ * as each row would, and the sum of a column of another type is taken
+ * whole, as before (#3325). So their errors remain, in the same order,
+ * even when no row is kept. Row operands use the vector arithmetic
+ * kernels rather than one evaluation per row. */
+static ray_t* nested_bulk(ray_t* e, ray_t* tbl, int64_t nrows, int depth) {
+    if (!e || depth > QUERY_MAX_NEST || (e->attrs & ATTR_QUOTED)) return NULL;
+    if (expr_reads_no_column(e, tbl)) {
+        /* a free vector as long as the table is read as rows */
+        if (expr_holds_vector_const(e, tbl)) return NULL;
+        ray_t* x = eval_expr_whole_column_impl(e, tbl);
+        if (x && !RAY_IS_ERR(x) && ray_is_lazy(x)) x = ray_lazy_materialize(x);
+        if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+        if (ray_is_atom(x) && nested_bulk_type(x)) return x;
+        ray_release(x);
+        return NULL;
+    }
+    if (e->type == -RAY_SYM) {
+        if (ray_env_has_lexical_local(e->i64)) return NULL;
+        ray_t* col = ray_table_slot(tbl, e->i64);
+        if (!col || col->type <= 0 || !nested_bulk_type(col) || col->len != nrows) return NULL;
+        ray_retain(col);
+        return col;
+    }
+    if (e->type != RAY_LIST || (e->len != 2 && e->len != 3)) return NULL;
+    ray_t** es = ray_data(e);
+    ray_t* fn = fv_head_builtin(e, tbl);
+    if (!fn || query_head_bound(es[0]->i64)) return NULL;
+    if (e->len == 3) {
+        bool arith = head_is_builtin_binary(fn, ray_add_fn) || head_is_builtin_binary(fn, ray_sub_fn) ||
+                     head_is_builtin_binary(fn, ray_mul_fn) || head_is_builtin_binary(fn, ray_div_fn);
+        ray_t* a = arith ? nested_bulk(es[1], tbl, nrows, depth + 1) : NULL;
+        if (a && RAY_IS_ERR(a)) return a;
+        ray_t* b = arith ? nested_bulk(es[2], tbl, nrows, depth + 1) : NULL;
+        if (!a || !b || RAY_IS_ERR(b)) {
+            if (a) ray_release(a);
+            if (b && !RAY_IS_ERR(b)) { ray_release(b); b = NULL; }
+            return b;
+        }
+        ray_binary_fn f = (ray_binary_fn)(uintptr_t)fn->i64;
+        ray_t* r = ray_sig_note(ray_fn_name(fn), a->type >= 0 || b->type >= 0
+                                                 ? atomic_map_binary_op(f, RAY_FN_OPCODE(fn), a, b) : f(a, b));
+        ray_release(a);
+        ray_release(b);
+        if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+        if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
+        if (nested_bulk_type(r) && (r->type < 0 || r->len == nrows)) return r;
+        ray_release(r);
+        return NULL;
+    }
+    if (fn->type != RAY_UNARY) return NULL;
+    ray_t* x = es[1];
+    bool one = expr_is_enlist_call(x, tbl) && x->len == 2;
+    ray_t* inner = one ? ((ray_t**)ray_data(x))[1] : x;   /* not-a-table */
+    if (head_is_builtin_unary(fn, ray_first_fn) || head_is_builtin_unary(fn, ray_last_fn))
+        return one ? nested_bulk(inner, tbl, nrows, depth + 1) : NULL;   /* the one cell */
+    bool count = head_is_builtin_unary(fn, ray_count_fn);
+    if (!count && !head_is_builtin_unary(fn, ray_sum_fn)) return NULL;
+    ray_t* v = nested_bulk(inner, tbl, nrows, depth + 1);
+    if (!v && !count) {
+        /* A column of another type, seen through singletons: the sum of
+         * the column, as the select took it, keeps its error. */
+        ray_t* y = inner;
+        for (int d = depth; d <= QUERY_MAX_NEST && y->type == RAY_LIST && y->len == 2 && !(y->attrs & ATTR_QUOTED); d++) {
+            ray_t* yf = fv_head_builtin(y, tbl);
+            ray_t* z = ((ray_t**)ray_data(y))[1];   /* not-a-table */
+            if (yf && (head_is_builtin_unary(yf, ray_first_fn) || head_is_builtin_unary(yf, ray_last_fn)) &&
+                !query_head_bound(((ray_t**)ray_data(y))[0]->i64) && expr_is_enlist_call(z, tbl) && z->len == 2)
+                y = ((ray_t**)ray_data(z))[1];   /* not-a-table */
+            else break;
+        }
+        ray_t* col = y->type == -RAY_SYM && !(y->attrs & ATTR_QUOTED) && !ray_env_has_lexical_local(y->i64)
+                   ? ray_table_slot(tbl, y->i64) : NULL;
+        ray_t* s = col && col->type >= 0 ? ray_sig_note("sum", ray_sum_fn(col)) : NULL;
+        if (s && RAY_IS_ERR(s)) return s;
+        if (s) ray_release(s);
+        return NULL;
+    }
+    if (!v || RAY_IS_ERR(v)) return v;
+    if (count) { ray_release(v); return ray_i64(1); }   /* of an atom or a singleton */
+    if (v->type < 0) {
+        /* an atom every row shares: its sum, or the sum of its singleton,
+         * which skips a null and widens to I64 or F64 */
+        bool null = ray_atom_is_null_fn(v);
+        ray_t* s = !one ? ray_sig_note("sum", ray_sum_fn(v))
+                 : v->type == -RAY_F64 ? ray_f64(null ? 0.0 : v->f64)
+                 : v->type == -RAY_F32 ? ray_f64(null ? 0.0 : (double)(float)v->f64)
+                 : ray_i64(null ? 0 : v->type == -RAY_I64 ? v->i64 : v->type == -RAY_I32 ? (int64_t)v->i32
+                                    : v->type == -RAY_I16 ? (int64_t)v->i16 : (int64_t)v->u8);
+        ray_release(v);
+        if (!s || RAY_IS_ERR(s)) return s ? s : ray_error("oom", NULL);
+        if (nested_bulk_type(s)) return s;
+        ray_release(s);
+        return NULL;
+    }
+    if (!one) return nested_bulk_widen(v, nrows);
+    ray_t* z = nested_bulk_skip(v, nrows);
+    ray_release(v);
+    return z;
+}
+
+static ray_t* nested_row_sum(ray_t* arg, ray_t* tbl, int64_t nrows) {
+    nested_i64_t c = {0};
+    if (nested_i64_term(&c, arg, tbl, nrows, 0) >= 0) {
+        ray_pool_t* pool = ray_pool_get();
+        if (ray_pool_par_dispatch_ok(pool, nrows, RAY_PARALLEL_THRESHOLD))
+            ray_pool_dispatch(pool, nested_i64_sum, &c, nrows);
+        else nested_i64_sum(&c, 0, 0, nrows);
+        return ray_i64((int64_t)atomic_load_explicit(&c.sum, memory_order_relaxed));
+    }
+    /* Match eval_scalar_agg_outputs: reduce only after the complete
+     * source has propagated nulls and combined all operands. */
+    ray_t* cells = nested_bulk(arg, tbl, nrows, 0);
+    if (cells && !RAY_IS_ERR(cells) && !nrows) {
+        ray_release(cells);   /* validated; the empty sum's type is the row evaluator's */
+        cells = NULL;
+    }
+    if (cells && !RAY_IS_ERR(cells) && ray_is_atom(cells)) cells = scalar_agg_rows(cells, nrows);
+    if (!cells) cells = eval_expr_per_row_impl(arg, tbl, nrows);
+    if (!cells || RAY_IS_ERR(cells)) return cells ? cells : ray_error("oom", NULL);
+    ray_t* sum = rw_force(ray_sig_note("sum", ray_sum_fn(cells)));
+    ray_release(cells);
+    return sum ? sum : ray_error("oom", NULL);
 }
 
 static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrows,
@@ -58772,24 +59224,28 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
     }
     /* #3365: one call of a row-only helper, as when alone */
     if (!computed && select_row_helper_agg(e, tbl)) return select_row_helper_reduce(e, tbl, nrows);
+    if (!computed && expr_calls_enlist(src, tbl) &&
+        select_nested_output_kind(src, tbl, plan, kid) == NESTED_ROWS &&
+        (src == e || select_nested_kind(e, tbl) == NESTED_ROWS))
+        return nested_row_sum(((ray_t**)ray_data(e))[1], tbl, nrows);   /* not-a-table */
     bool opaque = !computed && select_opaque_call(e, tbl);
-    bool opaque_sum = !computed && !opaque && select_opaque_sum(e, tbl);
-    if (!computed && !opaque && !opaque_sum && !select_arith_spread(src, tbl) &&
+    bool nullary = !computed && !opaque && select_nullary_op(e, tbl);
+    if (!computed && !opaque && !nullary && !select_arith_spread(src, tbl) &&
         (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl)))) {
         /* and under arithmetic: (+ 0 (sum (F v))) */
-        ray_t* w = select_row_helper_operands(e, tbl, nrows, false, 0);
+        ray_t* w = select_row_helper_operands(e, tbl, false, 0);
         if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
         ray_t* r = eval_whole_edge_skip_v(w, tbl, true);
         ray_release(w);
         return r;
     }
-    return select_reduce_whole(e, tbl, nrows, computed, opaque, opaque_sum);
+    return select_reduce_whole(e, tbl, nrows, computed, opaque, nullary);
 }
 
-/* `opaque`: select_opaque_call(e), and `opaque_sum`: select_opaque_sum(e),
+/* `opaque`: select_opaque_call(e), and `nullary`: select_nullary_op(e),
  * as the caller classified them before the argument runs. */
 static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
-                                  bool opaque_sum) {
+                                  bool nullary) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* fn = agg_head_fn(es[0]->i64);
     ray_retain(fn);
@@ -58810,7 +59266,7 @@ static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t 
         uint16_t op = agg_kernel_of_fn(fn);
         r = NULL;
         if (computed) r = dag_type_is_temporal(-x->type) ? temporal_reduction_f64(x) : NULL;
-        else if (opaque_sum) r = select_opaque_sum_reduce(x, nrows);
+        else if (nullary) r = select_nullary_reduce(op, x, nrows);
         else if (row_reduction_spreads(op)) r = select_nested_reduce(op, x, nrows);
         else if (x->type < 0 && x->type != -RAY_STR && agg_type_admitted(op, -x->type)) {
             /* #3340. avg, med, min, max, first and last of one value
@@ -65770,16 +66226,20 @@ enum { SCALAR_AGG_BIND_INLINE = 64 };
 typedef struct {
     ray_t**  hx;       /* borrowed from the query dict */
     int64_t* hn;
+    bool*    nested;   /* the outer reduction handles multiplicity (#3325) */
     int      n, cap;
     int64_t  next;     /* the first k scalar_agg_bind_id has not tried */
+    bool     row_arith; /* constructor in arithmetic reading a column */
     bool     local;    /* a local hides an output (#3153): preserve sibling shapes */
     ray_t*   ix[SCALAR_AGG_BIND_INLINE];
     int64_t  in[SCALAR_AGG_BIND_INLINE];
+    bool     in_nested[SCALAR_AGG_BIND_INLINE];
 } scalar_agg_binds_t;
 
 static void scalar_agg_binds_init(scalar_agg_binds_t* b) {
     b->hx = b->ix;
     b->hn = b->in;
+    b->nested = b->in_nested;
     b->n = 0;
     b->cap = SCALAR_AGG_BIND_INLINE;
     b->next = 0;
@@ -65803,14 +66263,17 @@ static bool scalar_agg_binds_reserve(scalar_agg_binds_t* b) {
     if (RAY_UNLIKELY(g_bind_grow_fail_at > 0) && --g_bind_grow_fail_at == 0) return false;
     int cap = b->cap * 2;
     ray_t** hx = (ray_t**)ray_sys_alloc((size_t)cap * sizeof(ray_t*));
-    int64_t* hn = hx ? (int64_t*)ray_sys_alloc((size_t)cap * sizeof(int64_t)) : NULL;
+    int64_t* hn = hx ? (int64_t*)ray_sys_alloc((size_t)cap * (sizeof(int64_t) + sizeof(bool))) : NULL;
     if (!hn) { if (hx) ray_sys_free(hx); return false; }
     memcpy(hx, b->hx, (size_t)b->n * sizeof(ray_t*));
     memcpy(hn, b->hn, (size_t)b->n * sizeof(int64_t));
+    bool* nested = (bool*)(hn + cap);
+    memcpy(nested, b->nested, (size_t)b->n * sizeof(bool));
     if (b->hx != b->ix) ray_sys_free(b->hx);
     if (b->hn != b->in) ray_sys_free(b->hn);
     b->hx = hx;
     b->hn = hn;
+    b->nested = nested;
     b->cap = cap;
     return true;
 }
@@ -65864,6 +66327,10 @@ static ray_t* scalar_agg_bind_walk(ray_t* e, ray_t* tbl, ray_t* outs, ray_t* val
                 if (id < 0) return ray_error("oom", NULL);
                 b->hx[b->n] = e;            /* borrowed from the query dict */
                 b->hn[b->n++] = id;
+                /* Validate in the usual order, but leave the aggregate to
+                 * the row evaluator, which reads a free vector as long as
+                 * the table as rows, as the lone output does (#3325). */
+                if (b->row_arith) { ray_retain(e); return e; }
                 return ray_sym(id);
             }
         }
@@ -66102,6 +66569,7 @@ static ray_t* range_test_bind_aggs(ray_t* t, range_test_bind_t* c, int depth) {
         ray_t* k = ray_list_append(c->keep, t);
         if (!k || RAY_IS_ERR(k)) { if (k) ray_error_free(k); return NULL; }
         c->keep = k;
+        b->nested[b->n] = false;
         b->hx[b->n] = t;   /* held by c->keep */
         b->hn[b->n++] = id;
         return ray_sym(id);
@@ -66298,10 +66766,21 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
         int64_t kid = sym_cell_runtime_id(keys, i);
         ray_t* v = ((ray_t**)ray_data(vals))[i];
         bool keep = kid == rid[0] || select_clause_key(rid, kid);
+        int start = b->n;
+        int kind = keep ? NESTED_NONE : select_nested_output_kind(v, tbl, plan, kid);
+        b->row_arith = kind == NESTED_ROWS;
         ray_t* w = kid == rid[0] ? (ray_retain(tbl), tbl)
                  : keep ? (ray_retain(v), v)
                  : scalar_agg_bind_walk(v, tbl, keys, vals, i, b);
         if (!w || RAY_IS_ERR(w)) { ray_release(nv); return w ? w : ray_error("oom", NULL); }
+        /* Keep the normal binding and validation order. Only arithmetic
+         * between reductions needs the unspread inner values (#3325). */
+        if (b->n > start) {
+            ray_t* arg = kind ? ((ray_t**)ray_data(v))[1] : NULL;   /* not-a-table */
+            bool nested = arg && arg->type == RAY_LIST && arg->len == 3;
+            for (int h = start; h < b->n; h++)
+                b->nested[h] = nested;
+        }
         /* the select reads the rows outside its aggregates: an output, not
          * an aggregate, that names a column (the outputs are then one value
          * per row, an aggregate's broadcast).  One that only runs a helper
@@ -66635,6 +67114,18 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
      * reads the other slots' literal and global vectors as it would */
     for (int h = 0; good && h < b->n; h++) {
         if (n_rstub && rstub[h]) continue;   /* bound once the tests reach it */
+        /* First of a scalar reduction keeps its one value in this slot,
+         * so (sum 1) is not multiplied twice. Use the private head to
+         * avoid capture, and leave known range slots on their fast path. */
+        if (b->nested[h] && (!rv || !rv[h]) && update_spread_kind(b->hx[h], NULL) == 1) {
+            ray_t* head = ray_sym(RAY_FIRST_HEAD_ID);
+            ray_t* call = builtin_call1(head, b->hx[h]);
+            if (head && RAY_IS_ERR(head)) ray_error_free(head);
+            else if (head) ray_release(head);
+            good = call && split_push(ik, &iv, &ni, b->hn[h], call);
+            if (call) ray_release(call);
+            continue;
+        }
         if (!rv || !rv[h]) { good = split_push(ik, &iv, &ni, b->hn[h], b->hx[h]); continue; }
         if (!nleft) continue;
         ray_t* stub = scalar_agg_range_stub(b->hx[h]);
@@ -66738,6 +67229,19 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
             }
         }
         if (a->type < 0 && a->type != -RAY_SYM) {
+            /* A local hiding an output normally inlines this atom. Inside
+             * arithmetic between reductions keep its private name instead,
+             * so bound_agg_call still identifies the reduction (#3325). */
+            if (b->nested[h]) {
+                if (ray_env_set_local(b->hn[h], a) != RAY_OK) result = ray_error("oom", NULL);
+                if (alloc) ray_release(a);
+                if (result) break;
+                ray_t* name = ray_sym(b->hn[h]);
+                if (!name || RAY_IS_ERR(name)) { result = name ? name : ray_error("oom", NULL); break; }
+                lit[h] = name;
+                bound = true;
+                continue;
+            }
             if (!alloc) ray_retain(a);
             lit[h] = a;
             continue;
@@ -86734,8 +87238,12 @@ by_dict_done:
                 }
                 alias_syms[na] = kid;
                 alias_ids[na]  = cop->id;
-                if (cop->arity == 1 && select_nested_output(dict_elems[i + 1], g->table, plan, kid))
+                if (cop->arity == 1 && select_nested_output(dict_elems[i + 1], g->table, plan, kid)) {
                     OP_NESTED_SPREAD(cop) = 1;
+                    ray_op_t* arg = &g->nodes[cop->in_id[0]];
+                    if (arg->opcode >= OP_ADD && arg->opcode <= OP_DIV)
+                        OP_NESTED_SPREAD(arg) = 1;
+                }
                 na++;
                 g->sel_alias_n = na;
                 bool read = pk && select_pushdown_keeps(kid);
@@ -87561,7 +88069,7 @@ by_dict_done:
                                     ? first_empty_effect(empty_inner, eval_tbl)
                                     : at_row0 ? eval_expr_per_row_impl(expr, eval_tbl, 1)
                                     : nested ||
-                                      (nrows == 0 && expr_agg && whole_agg_out_runs(expr))   /* not run over no row (#3164) */
+                                      (nrows == 0 && expr_agg && whole_agg_out_runs(expr, eval_tbl))   /* not run over no row (#3164) */
                                     ? (RAY_UNLIKELY(one_value && expr_agg) && (col = agg_call_if_one_whole(expr, eval_tbl, nrows))
                                        ? col : select_nested_whole(dict_elems[i + 1], expr, eval_tbl, nrows, plan, kid, computed, rowop))   /* #1674, #1673, #2512 */
                                     : (whole_verb || one_value || (prior_whole && nrows > 0))

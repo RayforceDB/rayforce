@@ -3359,6 +3359,67 @@ case. Use `(count 7)` for a single value of `1`.
 To reduce the inner value only once, you can also select it alone and
 apply the outer function to the resulting one-element column.
 
+Arithmetic **between** the two reductions spreads the same way
+([#3325](https://github.com/RayforceDB/rayforce/issues/3325)). The inner
+expression can combine direct aggregates and numeric literals with
+`+`, `-`, `*` and `/`. The outer reduction sees a scalar result once per
+kept row.
+
+For example, over `v` = `[1 2 3 4]`, `(sum (+ 0 (sum v)))` gives
+`40` and `(sum (* 2 (sum v)))` gives `80`, alone or beside `k: 7`.
+With `where: (> v 2)` they give `14` and `28`. Both sums give `0` when
+no rows pass. Beside a column like `w: v`, each kept row gets the same
+answer and an empty selection has no output rows. A row-dependent
+operand still reads each row's value. For example, `(sum (+ (sum v) v))`
+adds `10` to each of the four values and gives `50`.
+
+**BREAKING CHANGE (#3325).** Beside a literal like `k: 7` or a column like
+`w: v`, these sums previously gave `10` and `20`. Beside another aggregate
+like `s: (sum v)`, they already gave `40` and `80`.
+To keep `10` and `20`, drop the outer sum and write `(+ 0 (sum v))` or
+`(* 2 (sum v))`.
+
+The row count applies only once. In `(sum (+ (sum v) (sum 1)))`, the
+inner `(sum 1)` contributes `1`, so the outer sum gives `44` even beside
+`w: v`. The same holds for `(sum [1])` in place of `(sum 1)`.
+For the previous result of `11` beside `k: 7`, write `(+ (sum v) 1)`.
+For the previous `14` beside `w: v`, write `(+ (sum v) (count v))`.
+
+When the arithmetic under an outer `sum` contains an `enlist` constructor
+and reads a column, the **whole expression** runs on each kept row, as it
+does when the `sum` is the only output.
+For example, `(sum (+ 0 (sum (first (enlist v)))))` sums `v` once.
+In `(sum (+ (sum v) (sum (enlist 1))))`, each row contributes its
+value of `v` plus one. A null plus one is null, so the outer sum skips
+that row. With `v` = `[0Nl 0Nl 0Nl 4]` the result is `5`. With
+`[1 2 3 4]` it is `14`, or `9` with `where: (> v 2)`. Beside a literal
+or column the latter two results were previously `11` and `8`.
+To add one just once, write `(+ (sum v) 1)`.
+
+A free vector as long as the table counts as a column here, one value
+per row. With `B` = `[1 2 3 4]`, `(sum (+ (sum (enlist 1)) (sum B)))`
+gives `14`, or `9` with `where: (> v 2)`, in every layout. Beside a
+literal or column it previously gave `11` and `8`; for those, write
+`(+ (sum B) 1)`. A free vector of any other length is one value for every
+row. With `[7 8 9]` in place of `B`, the result is `25` per kept row.
+
+Beside a literal or column, the operands of such an expression are
+checked in order, for any column type, even when no row is kept. A part
+that reads no column is evaluated once, and the sum of a column that
+cannot be summed, such as SYM or DATE, raises `type` as before. With
+`where: (> v 9)` beside `k: 7`, `(sum (+ (sum v) (sum (enlist 'x))))`
+raises `type` and an unknown name raises `name`, as they do with kept
+rows. With a SYM column `v`, `(sum (+ (sum v) (sum (enlist unknown))))`
+raises `type`, the first operand's error. When the `sum` is the only
+output, or sits only beside other aggregates, an empty selection
+currently gives `0` instead, and the SYM example raises `name`.
+
+An explicit singleton vector such as the result of `(first (enlist [2]))`
+stays a vector, so `(sum (+ 0 (first (enlist [2]))))` gives `2`.
+This does not generalize to a singleton cell read from a LIST column.
+With `l` = `(list [2] [3 4] [4] [5])`, `(sum (+ 0 (first l)))` currently
+gives `8` alone and `2` beside `k: 7`.
+
 For outer `count` and `prod`, arithmetic **inside** the reduction also
 spreads an atom when it combines inner reductions
 ([#3337](https://github.com/RayforceDB/rayforce/issues/3337)).
@@ -3431,9 +3492,10 @@ beside `k: 7` or `w: v` were `0Nf`, the sample variance of one value, and
 those now, select the arithmetic alone and apply the reducer to the
 one-element column, or use the selected value itself.
 
-The direct nesting rule does not extend to arithmetic **outside** the
-reduction, an `if` or a helper. For example, `(+ 1 (sum (sum v)))` gives `11` over those
-four rows. With `(set tot (fn [x] (sum x)))` and a sibling `k: 7`,
+These rules do not extend to arithmetic **outside** both reductions, an
+`if` or a helper. For example, `(+ 1 (sum (sum v)))` gives `11` and
+`(+ 0 (sum (sum v)))` gives `10` over those four rows. With
+`(set tot (fn [x] (sum x)))` and a sibling `k: 7`,
 `(sum (tot [2 3]))` and `(tot (sum [2 3]))` both give `5`, while
 `(sum (sum [2 3]))` gives `20`.
 
@@ -3481,6 +3543,36 @@ whole argument, such as `(sum (+ (K) (sum c1)))`, and a helper the planner
 does not inline keep the rule of
 [an aggregate of a helper call](#an-aggregate-of-a-helper-call) below.
 
+Arithmetic around such a helper call keeps its one value too
+([#3377](https://github.com/RayforceDB/rayforce/issues/3377)). When the
+aggregate's argument is `+`, `-`, `*`, `/` or `div` over numeric literals
+and calls of helpers whose bodies reduce, as above, the arithmetic is
+applied once to the helpers' values and the outer aggregate reads the
+result as one value, as it would read a helper whose body is that
+arithmetic. With `v` = `[1 2 3 4]` and `(set g (fn [x] (sum x)))`,
+`(sum (+ 0 (g v)))` gives `10` alone, beside `s: (sum v)` and beside
+`k: 7`, and `10` on each row beside `w: v`. `(sum (* 2 (g v)))` gives
+`20`, `(sum (+ 1 (g v)))` `11` and `(sum (div (g v) 2))` `5`; with
+`where: (> v 2)` they give `14`, `8` and `3`, and with no row kept `0`,
+`1` and `0`, the arithmetic on the helper's sum of nothing.
+`(count (+ 0 (g v)))` gives `1` and `(prod (+ 0 (g v)))` gives `10`. A literal
+`((fn [x] (sum x)) v)`, a nullary `(fn [] (sum v))`, a helper that calls
+`g`, and a helper passed as a lambda's parameter behave the same. The
+direct `(sum (+ 0 (sum v)))` still gives `40` in every layout. A column or
+direct aggregate in another operand, a name such as a global `c` in
+`(+ c (g v))`, a helper the planner leaves as a call, such as
+`(fn [x] (let q 1) (sum x))`, and a helper whose body reduces nothing keep
+their own rules. A local of a helper's or operator's name is read as its
+value: a parameter `g` bound to `inc` sums `(+ 0 (inc v))` row by row.
+
+**BREAKING CHANGE (#3377).** When such an output was the select's only
+output, or sat only beside other aggregates, the helper's value was
+spread over the kept rows: `(sum (+ 0 (g v)))` gave `40`,
+`(sum (* 2 (g v)))` `80`, `(count (+ 0 (g v)))` `4` and
+`(prod (+ 0 (g v)))` `10000` (`14` for the sum with `where: (> v 2)`).
+Beside `k: 7` or a column it already gave `10`. For the spread total, write
+the inner reduction directly: `(sum (+ 0 (sum v)))` gives `40`.
+
 For floating-point results, a mixed projection can multiply the inner
 value by the row count for `sum` or raise it to that power for `prod`.
 Rounding can differ from repeated addition or multiplication. Near
@@ -3491,7 +3583,8 @@ When no rows pass, `(max (count v))` alone gives `0Nl`, but beside
 `k: 7` it gives `0`. Likewise, `avg` and `first` of that count give
 `0.0` and `0` beside the scalar instead of their empty-column nulls.
 
-A scalar argument such as `1` in `(sum 1)` stands for every kept row.
+Outside the arithmetic between reductions described above, a scalar
+argument such as `1` in `(sum 1)` stands for every kept row.
 Such a plain scalar still spreads inside arithmetic or an `if` and beside
 outputs that read the rows
 ([#2005](https://github.com/RayforceDB/rayforce/issues/2005)): with `c`
@@ -4077,6 +4170,49 @@ beside a lexical `v`
 ([#3274](https://github.com/RayforceDB/rayforce/issues/3274)). To count the
 kept rows, count a column, `(count v)`.
 
+When the aggregate itself is the output, an `eval` of quoted code inside
+the aggregate's computed argument, not the argument itself, runs as the
+parsed text does when nothing the argument can run calls an aggregate:
+once over the kept rows, alone or beside any other output, and not at all
+over no row, so its effect, its error and a random draw in it stay dormant
+there. With `w` `[5 6 7 8]` and `E` `(eval (quote (do (set n (+ n 1))
+0)))`, `(count (take w (+ 0 E)))` is `0` and `n` grows by one, alone,
+beside `k: 7` or a sum and under `where: (> w 5)`; `(count (take w (+ 1
+E)))` is `1`; `(sum (take w (+ 1 (eval (quote (do (set n (+ n 1))
+1))))))` is `11` (`13` under the `where:`), and `(count (til (eval (quote
+(do (set n (+ n 1)) 2)))))` is `2`. Over `(take t 0)` or a `where:` that
+keeps no row the count is `0` and nothing runs, a quoted `(raise 'boom)`
+included, beside `k: 7` too. This does not extend to an aggregate inside
+arithmetic: `(+ 0 (count (take w (+ 0 E))))` still gives `0` over no rows
+but runs `E` once, with quoted or parsed code. The argument's other known
+limitations above still apply: with an `if` in it, `(count (take w (+ (if
+true 0 1) E)))` is still `4` with `n` grown by `4` alone and `0` with `n`
+grown by one beside `k: 7`, quoted or parsed.
+
+The whole argument is read ahead once, so a name one part of it sets and
+another calls counts. When it can call an aggregate anywhere, written in
+it, `(count 'ab)` over a table with a column `ab`, in quoted code, `(eval
+(quote (- (count v) 1)))`, or through a name set beside the call, `(+
+(eval (quote (do (set H count) 0))) (eval (quote (do (set n (+ n 1)) (-
+(H v) 1)))))`, every quoted call in it reads as before. The last gives
+`4` with `n` grown by `4` alone, on the first run as on a repeated one and whatever `H` held
+before, and `3` with `n` grown by one beside `k: 7`. Code the read ahead
+cannot follow, a call of a computed function for one, also reads as
+before.
+
+Until 2026-12 the aggregate written as the output ran such code once per
+kept row when the output stood alone or beside a sum: the counts were `4`
+with `n` grown by `4`, or `3` with `n` grown by `3` under `where: (> w
+5)`, the `sum` raised `type`, the `til` count was `4`, and `(sum (+ v E))`
+ran `E` four times; beside `k: 7` it ran once, but also once over no row,
+where an error in it was raised
+([#3311](https://github.com/RayforceDB/rayforce/issues/3311)). To run code
+once per row, write it in a projection, `(+ 0 E)`, which still runs it
+once a kept row and not over no row; an inline `(do …)` in the argument
+runs once, over no row too. To keep the old count, count a column,
+`(count w)`. The parsed spelling, by: and an argument that can call an
+aggregate read as before.
+
 A dictionary lookup can now run fewer times even when its count is unchanged.
 For example, set `E` to `(quote (do (set n (+ n 1)) (get D 'a)))`, where
 `D` holds `[1 2 3 4]` at `a`. With the three groups above and unchanged `D`,
@@ -4230,6 +4366,52 @@ just once beside another output. For one contribution regardless of row
 count, compute `(E)` outside the query if it needs no columns and use that
 value directly. For a separate effect per row, map the helper explicitly
 over the filtered rows before summing.
+
+The same call frequency applies to `count`, `prod` and `avg`
+([#3369](https://github.com/RayforceDB/rayforce/issues/3369)). Each occurrence
+that runs calls the helper once, including under arithmetic such as
+`(+ 0 (prod (E)))`. A skipped `if` arm makes no call. Arithmetic operands
+run left to right, including when one helper takes a column argument. An
+error stops the remaining calls. This rule applies
+to calls left intact after helper expansion. For example, use an explicit
+`do` as in `(set E (fn [] (do (set n (+ n 1)) 5)))` with `n` initialized
+to zero. Separate expressions in the function body can be inlined.
+The answers alone and beside `k: 7` are
+
+| Kept rows | `(count (E))` | `(prod (E))` | `(avg (E))` | `(sum (E))` |
+| --- | --- | --- | --- | --- |
+| 4 | 4 | 625 | 5.0 | 20 |
+| 2 | 2 | 25 | 5.0 | 10 |
+| 0 (filtered or empty table) | 0 | 1 | 0Nf | 0 |
+
+Beside `w: v` the answer repeats on each kept row. A returned vector
+is now reduced once as supplied. For example, if `E` returns `[3]`,
+`(prod (E))` gives `3` even over four rows. Return the atom `3` to
+contribute it once per kept row.
+
+`count` counts one cell per kept row for an atom, including a string or
+generic null. `prod` requires numeric atoms and `avg` also admits temporal atoms.
+For `DATE`, `TIME` and `TIMESTAMP`, the average is a float or `0Nf` on
+empty input. For example, if `E` returns `2024.01.01`, `(avg (E))` beside `k: 7` used to
+pass the date through. It now gives `8766.0` on nonempty input.
+A `TIMESPAN` average stays a span. For `(as 'TIMESPAN 5)`, the result
+is five nanoseconds on nonempty input and `0Nn` on empty input.
+To keep the original atom, call `(E)` outside `select` if it needs no columns.
+
+Both `prod` and `avg` reject symbols, strings and generic null with `type`
+after the call, even on empty input. If you relied on a sibling output to pass an
+unsupported atom through, call `(E)` directly outside the query when it
+needs no columns.
+
+Previously the helper could run once per row alone, and a scalar could
+contribute just once beside another output or under arithmetic. To keep one effect per row,
+select the rows first and map explicitly. With `v` equal to `[1 2 3 4]`,
+this calls `E` twice and gives `25` for a helper returning `5`.
+
+```lisp
+(set kept (at (select {v: v from: t where: (> v 2)}) 'v))
+(prod (map (fn [x] (E)) kept))
+```
 
 If this helper returns an atom that `sum` does not admit, such as a
 `SYM`, `STR`, `DATE` or `GUID`, the query raises `type` after that one call,

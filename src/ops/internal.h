@@ -1193,7 +1193,8 @@ ray_op_t* graph_alloc_node(ray_graph_t* g);
  * predicate without going through the full select planner. */
 ray_op_t* compile_expr_dag(ray_graph_t* g, ray_t* expr);
 
-/* Only a mixed keyless projection can mark its outer unary reduction.
+/* A mixed keyless projection marks its outer reduction and, when present,
+ * the arithmetic root whose scalar result it needs (#3325).
  * pad[0] holds OP_RUN_TYPE. Nodes start zeroed. */
 #define OP_NESTED_SPREAD(op) ((op)->pad[1])
 ray_t* select_nested_reduce(uint16_t op, ray_t* x, int64_t n);
@@ -1413,6 +1414,8 @@ extern _Atomic(uint64_t) ray_join_prefilter_skips;
 int64_t  ray_join_par_min(void);
 void     ray_join_set_par_min(int64_t rows);
 extern _Atomic(uint64_t) ray_join_par_probes; /* count + fill dispatches */
+extern _Atomic(uint64_t) ray_join_left_lookups; /* left joins run as a lookup over distinct right keys */
+extern _Atomic(uint64_t) ray_group_if_bytes;    /* grouped sum/mean inputs (if c a b) taken as bytes */
 extern bool     ray_agg_engine_v2; /* route OP_GROUP through v2 agg engine; default ON (agg_engine.c) */
 void ray_expr_stats_init(void);
 
@@ -3024,11 +3027,25 @@ ray_t* exec_flatten_parted_table(ray_t* tbl);
 ray_t* pivot_col_names(ray_t* pcol, int64_t* rows, int64_t n, ray_t* tbl);
 
 /* ── embedding.c / rerank.c ── */
-/* A query, laid out once for whatever width a row turns out to have. */
+/* How the cosine of a row of one width is to be taken against the query:
+ * EMB_Q_IN, by the kernels against cd / cf, the query scaled by a power of
+ * two when its own sum of squares is out of range in that width; KEEP, the
+ * kernel's answer stands for every row, as for a query of zeros (at 1 from
+ * all), a missing coordinate or one past the width, which no scaling helps. */
+enum { EMB_Q_IN, EMB_Q_KEEP };
+
+/* A query, laid out once for whatever width a row turns out to have;
+ * emb_query_init fills every field. */
 typedef struct emb_query {
     double* d;      /* dim doubles; owns the block the floats are in too */
     float*  f;      /* the same as floats */
     double  norm;
+    double* cd;     /* the query a cosine sees in doubles: d, or d scaled into range */
+    float*  cf;     /* and in floats: f, or f scaled into range */
+    void*   cbuf;   /* the block of a scaled cd / cf, NULL when neither is */
+    double  cnorm64, cnorm32; /* the norms of cd and cf */
+    double  big64, big32; /* near the largest of d, of f: emb_cos_redo scales by its power of two */
+    uint8_t cos64, cos32; /* EMB_Q_* for rows of doubles (and integers), of floats */
     int32_t dim;
 } emb_query_t;
 

@@ -2713,6 +2713,54 @@ static test_result_t test_parted_flatten_parallel(void) {
     PASS();
 }
 
+/* A grouped sum of a byte-armed if reads the condition as a U8 a row
+ * (grp_if_byte_input), yet plans as the I64 if it stands for: two keys over
+ * 1000 x 1000 slots, one row each, under anonymous watermarks whose quarter
+ * is the partitioned dense strategy's budget.  Its payload is a record of
+ * 4 + 8 bytes a row for the I64, 4 + 1 for the U8, so the I64 form takes
+ * that strategy from a watermark between 180 and 184 MB and a U8 counted
+ * as its own width would from 28 MB lower: at 160 and 172 MB the two would
+ * part.  At every watermark the route, the dense strategy and the answer
+ * in its order (ascending by key when partitioned, first seen otherwise)
+ * are the I64 column's, and both strategies are seen. */
+static test_result_t test_group_if_bytes_plan_as_i64(void) {
+    ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    ae_eval_ok("(set i (til 1000000))");
+    ae_eval_ok("(set T (table [a b x y] (list (% (* 7 i) 1000) (% (div i 1000) 1000) (% i 13) (% i 7))))");
+    ae_eval_ok("(set Tz (update {from: T z: (if (> x y) 1 0)}))");
+    static const char* const qa = "(select {from: T by: [a b] q: (sum (if (> x y) 1 0))})";
+    static const char* const qb = "(select {from: Tz by: [a b] q: (sum z)})";
+    static const int64_t wms[] = { 120, 160, 172, 200 };   /* MB */
+    int64_t prev = ray_heap_anon_watermark();
+    uint64_t bytes0 = ray_group_if_bytes;
+    int runs = 0, part = 0, other = 0;
+    char msg[160] = "";
+    for (size_t w = 0; w < sizeof wms / sizeof wms[0] && !msg[0]; w++, runs++) {
+        int64_t mb = wms[w];
+        ray_heap_set_anon_watermark(mb << 20);
+        size_t na = 0, nb = 0;
+        agg_route_reset();
+        char* ca = ae_csv(qa, &na);
+        agg_route_stats_t sa = agg_route_stats();
+        agg_route_reset();
+        char* cb = ae_csv(qb, &nb);
+        agg_route_stats_t sb = agg_route_stats();
+        bool same = ca && cb && na == nb && memcmp(ca, cb, na) == 0 && sa.dense_strategy == sb.dense_strategy;
+        for (int r = 0; r < AGG_ROUTE_COUNT; r++) same = same && sa.routes[r] == sb.routes[r];
+        if (!same)
+            snprintf(msg, sizeof msg, "watermark %lld MB: byte if strategy %d, I64 %d (or routes/answers differ)",
+                     (long long)mb, (int)sa.dense_strategy, (int)sb.dense_strategy);
+        if (sa.dense_strategy == AGG_DENSE_PARTITIONED) part++; else other++;
+        free(ca); free(cb);
+    }
+    ray_heap_set_anon_watermark(prev);
+    TEST_ASSERT_FMT(!msg[0], "%s", msg);
+    TEST_ASSERT_FMT(ray_group_if_bytes - bytes0 == (uint64_t)runs, "%llu byte inputs over %d runs",
+                    (unsigned long long)(ray_group_if_bytes - bytes0), runs);
+    TEST_ASSERT_FMT(part > 0 && other > 0, "partitioned %d, other %d: the sweep missed the gate", part, other);
+    PASS();
+}
+
 /* Cancellation under the dense output stage.  The pool skips every ticket
  * of a cancelled query, so a dispatch the cancel lands before writes none
  * of its per-task output: the occupancy bitmap made of the first-row array,
@@ -3242,6 +3290,7 @@ const test_entry_t agg_engine_entries[] = {
     { "radix_fused_capped_below_half", test_radix_fused_capped_below_half, ae_rt_setup, ae_rt_teardown },
     { "parted_flatten_parallel",     test_parted_flatten_parallel,     ae_rt_setup, ae_rt_teardown },
     { "dense_partitioned_cancel_at_dispatch", test_dense_partitioned_cancel_at_dispatch, ae_rt_setup, ae_rt_teardown },
+    { "group_if_bytes_plan_as_i64",  test_group_if_bytes_plan_as_i64,  ae_rt_setup, ae_rt_teardown },
     { "parted_flatten_in_place",     test_parted_flatten_in_place,     ae_rt_setup, ae_rt_teardown },
     { "var_checked_parallel_two_threads", test_var_checked_parallel_two_threads, ae_rt_setup, ae_rt_teardown },
     { "parted_flatten_into_bounds",  test_parted_flatten_into_bounds,  ae_rt_setup, ae_rt_teardown },

@@ -1,0 +1,233 @@
+;; .emb.l2-dist / .emb.cos-dist / .emb.knn on finite numbers whose squares
+;; overflow or underflow the width of the row (#3345): the distance is the true
+;; one, scaled, not null, zero or 1.
+
+;; a missing answer is not near anything: (abs 0Nf) is below every bound
+(set near (fn [e t] (and (not (nil? e)) (< (abs e) t))))
+
+;; l2, F64: the squares overflow / underflow, the distance does not
+1 -- (as 'I64 (near (- (/ (.emb.l2-dist [3e200 4e200] [0.0 0.0]) 1e200) 5.0) 1e-12))
+1 -- (as 'I64 (near (- (/ (.emb.l2-dist [3e-200 4e-200] [0.0 0.0]) 1e-200) 5.0) 1e-12))
+1 -- (as 'I64 (near (- (/ (.emb.l2-dist [0.0 0.0] [3e200 4e200]) 1e200) 5.0) 1e-12))
+;; a difference whose square overflows, the distance still finite
+1 -- (as 'I64 (near (- (/ (.emb.l2-dist [1e308 0.0] [-1e307 0.0]) 1.1e308) 1.0) 1e-12))
+;; a tiny difference beside a huge coordinate
+1 -- (as 'I64 (near (- (/ (.emb.l2-dist [1e200 3e-300] [1e200 -1e-300]) 1e-300) 4.0) 1e-12))
+
+;; cosine, F64: identical extreme vectors are at distance 0
+1 -- (as 'I64 (near (.emb.cos-dist [3e200 4e200] [3e200 4e200]) 1e-12))
+1 -- (as 'I64 (near (.emb.cos-dist [3e-200 4e-200] [3e-200 4e-200]) 1e-12))
+;; one huge, one tiny: the product of their norms is inf * 0
+1 -- (as 'I64 (near (.emb.cos-dist [3e-200 4e-200] [3e200 4e200]) 1e-12))
+1 -- (as 'I64 (near (- (.emb.cos-dist [1e200 0.0] [0.0 1e-200]) 1.0) 1e-12))
+1 -- (as 'I64 (near (- (.emb.cos-dist [1e200 0.0] [-1e-200 0.0]) 2.0) 1e-12))
+
+;; the column form, F64
+(set L (.emb.l2-dist (list [3e200 4e200] [3e-200 4e-200] [0.0 0.0] [1.0 0Nf]) [0.0 0.0]))
+1 -- (as 'I64 (near (- (/ (at L 0) 1e200) 5.0) 1e-12))
+1 -- (as 'I64 (near (- (/ (at L 1) 1e-200) 5.0) 1e-12))
+(at L 2) -- 0.0
+1 -- (as 'I64 (nil? (at L 3)))
+(set C (.emb.cos-dist (list [3e200 4e200] [3e-200 4e-200]) [3.0 4.0]))
+1 -- (as 'I64 (near (at C 0) 1e-12))
+1 -- (as 'I64 (near (at C 1) 1e-12))
+
+;; F32 rows at F32 extremes, alone and in a column
+1 -- (as 'I64 (near (- (/ (.emb.l2-dist (as 'F32 [3e30 4e30]) (as 'F32 [0.0 0.0])) 1e30) 5.0) 1e-6))
+1 -- (as 'I64 (near (- (/ (.emb.l2-dist (as 'F32 [3e-30 4e-30]) (as 'F32 [0.0 0.0])) 1e-30) 5.0) 1e-6))
+1 -- (as 'I64 (near (.emb.cos-dist (as 'F32 [3e30 4e30]) (as 'F32 [3e30 4e30])) 1e-6))
+1 -- (as 'I64 (near (.emb.cos-dist (as 'F32 [3e-30 4e-30]) (as 'F32 [3e-30 4e-30])) 1e-6))
+(set L (.emb.l2-dist (list (as 'F32 [3e30 4e30]) (as 'F32 [3e-30 4e-30]) (as 'F32 [0.0 0.0])) (as 'F32 [0.0 0.0])))
+1 -- (as 'I64 (near (- (/ (at L 0) 1e30) 5.0) 1e-6))
+1 -- (as 'I64 (near (- (/ (at L 1) 1e-30) 5.0) 1e-6))
+(at L 2) -- 0.0
+(set C (.emb.cos-dist (list (as 'F32 [3e30 4e30]) (as 'F32 [3e-30 4e-30])) (as 'F32 [3.0 4.0])))
+1 -- (as 'I64 (near (at C 0) 1e-6))
+1 -- (as 'I64 (near (at C 1) 1e-6))
+
+;; I64 rows against an extreme F64 query
+1 -- (as 'I64 (near (- (/ (.emb.l2-dist [3 4] [3e200 4e200]) 1e200) 5.0) 1e-12))
+1 -- (as 'I64 (near (- (/ (.emb.l2-dist [0 0] [3e-200 4e-200]) 1e-200) 5.0) 1e-12))
+1 -- (as 'I64 (near (.emb.cos-dist [3 4] [3e200 4e200]) 1e-12))
+1 -- (as 'I64 (near (.emb.cos-dist [3 4] [3e-200 4e-200]) 1e-12))
+(set L (.emb.l2-dist (list [3 4] [0 0]) [3e-200 4e-200]))
+1 -- (as 'I64 (near (- (/ (at L 0) 5.0) 1.0) 1e-12))
+1 -- (as 'I64 (near (- (/ (at L 1) 1e-200) 5.0) 1e-12))
+
+;; the contracts that stay: zero vectors, missing coordinates, past DBL_MAX
+(.emb.l2-dist [0.0 0.0] [0.0 0.0]) -- 0.0
+(.emb.cos-dist [0.0 0.0] [0.0 0.0]) -- 1.0
+(.emb.cos-dist [0.0 0.0] [3e200 4e200]) -- 1.0
+(.emb.cos-dist [3e-200 4e-200] [0.0 0.0]) -- 1.0
+(.emb.cos-dist [0 0] [3e200 4e200]) -- 1.0
+1 -- (as 'I64 (nil? (.emb.l2-dist [1.0 0Nf] [1.0 2.0])))
+1 -- (as 'I64 (nil? (.emb.l2-dist [3e200 0Nf] [1.0 2.0])))
+1 -- (as 'I64 (nil? (.emb.l2-dist [1e308 1e308] [-1e308 -1e308])))
+1 -- (as 'I64 (nil? (at (.emb.l2-dist (list [1e308 1e308]) [-1e308 -1e308]) 0)))
+;; DBL_MAX and eight 1e300: just past DBL_MAX, though each 1e300 alone is lost
+;; beside DBL_MAX; null whichever comes first, alone and in a column
+(set big (concat [1.7976931348623157e308] (take 1e300 8)))
+(set bigr (concat (take 1e300 8) [1.7976931348623157e308]))
+(set z (take 0.0 9))
+1 -- (as 'I64 (nil? (.emb.l2-dist big z)))
+1 -- (as 'I64 (nil? (.emb.l2-dist bigr z)))
+1 -- (as 'I64 (nil? (.emb.l2-dist z big)))
+[1 1] -- (as 'I64 (nil? (.emb.l2-dist (list big bigr) z)))
+;; with one 1e300 it rounds to DBL_MAX, whichever comes first
+(.emb.l2-dist [1.7976931348623157e308 1e300] [0.0 0.0]) -- 1.7976931348623157e308
+(.emb.l2-dist [1e300 1.7976931348623157e308] [0.0 0.0]) -- 1.7976931348623157e308
+;; the rounding of a difference decides it too: DBL_MAX - -9e291 rounds to
+;; DBL_MAX, but with 1e300 beside it the true distance is past the last F64
+;; before infinity, and the next row's is not, so it ranks first
+(set rows (list [1.7976931348623157e308 1e300] [1.7976931348623155e308 1.93e300]))
+(set q [-9e291 0.0])
+(set L (.emb.l2-dist rows q))
+1 -- (as 'I64 (nil? (at L 0)))
+(at L 1) -- 1.7976931348623157e308
+(at (.emb.knn rows q 2 'l2) '_rowid) -- [1 0]
+(at (.emb.knn rows q 2 'l2) '_dist) -- [1.7976931348623157e308 0Nf]
+(.emb.l2-dist (at rows 0) q) -- 0Nf
+(.emb.l2-dist (at rows 1) q) -- 1.7976931348623157e308
+;; and the other way: each difference rounds up to its row coordinate, which
+;; alone would overflow, but the true distance is just below DBL_MAX
+(set a [7.550311166421726e307 1.6314498521355704e308])
+(set b [4.8898087583600634e291 9.779617516720127e291])
+(.emb.l2-dist a b) -- 1.7976931348623157e308
+(.emb.l2-dist b a) -- 1.7976931348623157e308
+(.emb.l2-dist (list a) b) -- [1.7976931348623157e308]
+;; cosine of a missing coordinate: beside extreme ones, the answer it has at
+;; ordinary magnitudes, whatever that answer is
+(set cn (.emb.cos-dist [1.0 0Nf] [1.0 2.0]))
+(.emb.cos-dist [3e200 0Nf] [3e200 4e200]) -- cn
+(.emb.cos-dist [3e-200 0Nf] [3e-200 4e-200]) -- cn
+(.emb.cos-dist (list [3e200 0Nf] [1.0 0Nf]) [3e200 4e200]) -- (.emb.cos-dist (list [1.0 0Nf] [1.0 0Nf]) [1.0 2.0])
+(.emb.cos-dist (list (as 'F32 [3e30 0Nf])) (as 'F32 [3e30 4e30])) -- (.emb.cos-dist (list (as 'F32 [1.0 0Nf])) (as 'F32 [1.0 2.0]))
+
+;; knn: the extreme query finds itself first, at distance 0
+(set K (.emb.knn (list [3e200 4e200] [1 1] [3e-200 4e-200]) [3e200 4e200] 3))
+(at (at K '_rowid) 0) -- 0
+1 -- (as 'I64 (near (at (at K '_dist) 0) 1e-12))
+(set K (.emb.knn (list [3e200 4e200] [1 1] [3e-200 4e-200]) [3e200 4e200] 3 'l2))
+(at (at K '_rowid) 0) -- 0
+(at (at K '_dist) 0) -- 0.0
+
+;; select ... nearest: prepares its query through emb_query_init, and so ranks
+;; as .emb.knn does, with or without a where:
+(set T (table [id vec] (list [0 1 2] (list [3e200 4e200] [1 1] [3e-200 4e-200]))))
+(at (select {from: T nearest: (.emb.knn vec [3e200 4e200]) take: 3}) 'id) -- [0 2 1]
+(set R (select {from: T nearest: (.emb.knn vec [3e200 4e200] 'l2) take: 1 id: id d: _dist}))
+(at R 'id) -- [0]
+(at R 'd) -- [0.0]
+(at (select {from: T where: (< id 2) nearest: (.emb.knn vec [3e-200 4e-200] 'l2) take: 2}) 'id) -- [1 0]
+(set R (select {from: T where: (> id 0) nearest: (.emb.knn vec [3e-200 4e-200] 'l2) take: 1 id: id d: _dist}))
+(at R 'id) -- [2]
+(at R 'd) -- [0.0]
+
+;; an F32 row is still scored against the query in F32, also when the kernel
+;; sends it back (a distance of 0 is below FLT_MIN / FLT_EPSILON): 2^24 + 1
+;; rounds to 2^24
+(set f (as 'F32 [16777216.0]))
+(.emb.l2-dist (list f f) [16777217.0]) -- [0.0 0.0]
+(at (.emb.knn (list f f) [16777217.0] 2 'l2) '_dist) -- [0.0 0.0]
+(set g (as 'F32 [1e-30 0.0]))
+(.emb.cos-dist (list g) [1e-50 0.0]) -- [1.0]
+;; rows equal to the query, rows of zeros: the answer the kernel had
+(.emb.l2-dist (list [3.0 4.0] [3.0 4.0]) [3.0 4.0]) -- [0.0 0.0]
+(.emb.cos-dist (list [0.0 0.0] (as 'F64 [0 0])) [3.0 4.0]) -- [1.0 1.0]
+(.emb.cos-dist (list (as 'F32 [0.0 0.0])) [3.0 4.0]) -- [1.0]
+(.emb.cos-dist (list [3e200 4e200] [3.0 4.0]) [0.0 0.0]) -- [1.0 1.0]
+
+;; a query whose squares all underflow is not a query of zeros, though its
+;; sum is 0
+(set C (.emb.cos-dist (list [1.0 2.0] [1e-200 0.0]) [1e-200 0.0]))
+1 -- (as 'I64 (near (- (at C 0) (- 1.0 (/ 1.0 (sqrt 5.0)))) 1e-12))
+1 -- (as 'I64 (near (at C 1) 1e-12))
+1 -- (as 'I64 (near (- (at (.emb.cos-dist (list [1.0 2.0]) [1e-170 0.0]) 0) (- 1.0 (/ 1.0 (sqrt 5.0)))) 1e-12))
+;; one whose floats are all zero, though its doubles are not, is at 1 from an F32 row
+(.emb.cos-dist (list (as 'F32 [1.0 2.0])) [1e-50 0.0]) -- [1.0]
+;; one past the floats keeps for an F32 row the answer it always had
+(.emb.cos-dist (list (as 'F32 [1.0 0.0]) (as 'F32 [0.0 0.0])) [1e300 0.0]) -- [0Nf 1.0]
+;; as does a row whose squares all round to 0 in F32, though it is not zeros
+(.emb.cos-dist (list (as 'F32 [1e-30 0.0])) [1e300 0.0]) -- [1.0]
+;; l2 of an F32 row against a query past the floats: null in a column, where
+;; the row is compared in F32, but the true distance for the pair alone, which
+;; is computed in F64
+(.emb.l2-dist (list (as 'F32 [1.0 1.0])) [1e300 0.0]) -- [0Nf]
+(.emb.l2-dist (as 'F32 [1.0 1.0]) [1e300 0.0]) -- 1e300
+
+;; a query whose sum of squares is within a factor of four of DBL_MAX (eight of
+;; FLT_MAX for an F32 row): a row's dot product with it could overflow, so each
+;; row is worked out scaled
+(set C (.emb.cos-dist (list [1.0 0.0] [0.0 1.0] [1e154 1e154] [-1e154 0.0]) [1e154 0.0]))
+1 -- (as 'I64 (near (at C 0) 1e-12))
+1 -- (as 'I64 (near (- (at C 1) 1.0) 1e-12))
+1 -- (as 'I64 (near (- (at C 2) (- 1.0 (/ 1.0 (sqrt 2.0)))) 1e-12))
+1 -- (as 'I64 (near (- (at C 3) 2.0) 1e-12))
+(set C (.emb.cos-dist (list (as 'F32 [1.0 0.0]) (as 'F32 [0.0 1e19])) [1e19 0.0]))
+1 -- (as 'I64 (near (at C 0) 1e-6))
+1 -- (as 'I64 (near (- (at C 1) 1.0) 1e-6))
+
+;; a query whose sum of squares is out of range, though the rows' are not: it
+;; is scaled once, by a power of two, for the cosine only, so the rows give the
+;; answers they give against the query at ordinary scale, in F32, F64 and
+;; integers, small or large, with the same knn order, and l2 and the inner
+;; product see the query as it is
+(set rows (list [0.25 0.5 0.75] [0.9 0.1 0.3] [0.2 0.8 0.4] [0.6 0.6 0.1]))
+(set rows32 (map (fn [r] (as 'F32 r)) rows))
+(set irows (list [1 2 3] [9 1 3] [2 8 4] [6 6 1]))
+(set q [0.3 0.7 0.2])
+;; a missing answer is not close to anything, as with near
+(set close (fn [a b t] (and (not (any (nil? a))) (all (< (abs (- a b)) t)))))
+0 -- (as 'I64 (close [0Nf 0.0] [0.0 0.0] 1.0))
+1 -- (as 'I64 (close (.emb.cos-dist rows32 (* q 1e-17)) (.emb.cos-dist rows32 q) 1e-6))
+1 -- (as 'I64 (close (.emb.cos-dist rows32 (* q 1e20)) (.emb.cos-dist rows32 q) 1e-6))
+1 -- (as 'I64 (close (.emb.cos-dist rows (* q 1e-150)) (.emb.cos-dist rows q) 1e-12))
+1 -- (as 'I64 (close (.emb.cos-dist rows (* q 1e160)) (.emb.cos-dist rows q) 1e-12))
+1 -- (as 'I64 (close (.emb.cos-dist irows (* q 1e-150)) (.emb.cos-dist irows q) 1e-12))
+(at (.emb.knn rows32 (* q 1e-17) 4) '_rowid) -- (at (.emb.knn rows32 q 4) '_rowid)
+(at (.emb.knn rows (* q 1e-150) 4) '_rowid) -- (at (.emb.knn rows q 4) '_rowid)
+1 -- (as 'I64 (near (- (at (.emb.l2-dist (list (as 'F32 [3.0 4.0])) [3e-17 4e-17]) 0) 5.0) 1e-6))
+1 -- (as 'I64 (near (- (/ (at (.emb.inner-prod (list (as 'F32 [3.0 4.0])) [3e-17 4e-17]) 0) 2.5e-16) 1.0) 1e-6))
+1 -- (as 'I64 (near (- (/ (at (.emb.inner-prod (list [3.0 4.0]) [3e-150 4e-150]) 0) 2.5e-149) 1.0) 1e-12))
+;; the rows still out of range against it are worked out scaled
+(set C (.emb.cos-dist (list (as 'F32 [3e-30 4e-30]) (as 'F32 [0.0 0.0]) (as 'F32 [3.0 4.0])) [3e-17 4e-17]))
+1 -- (as 'I64 (near (at C 0) 1e-6))
+(at C 1) -- 1.0
+1 -- (as 'I64 (near (at C 2) 1e-6))
+;; a missing coordinate in such a query: null for every row
+1 -- (as 'I64 (all (nil? (.emb.cos-dist rows32 [3e-17 0Nf 1e-17]))))
+
+;; rows the kernel sends back that are not equal to the query, nor zeros,
+;; though the sum of their squares rounds to 0: the true distance, not the
+;; kernel's 0 or 1, alone, in a column, past the first few coordinates, in F32
+;; and beside rows of the other width
+(.emb.l2-dist [1e-200 0.0] [2e-200 0.0]) -- 1e-200
+(.emb.l2-dist (list [1e-200 0.0] [2e-200 0.0]) [2e-200 0.0]) -- [1e-200 0.0]
+(set w (concat (take 0.0 35) (concat [1e-200] (take 0.0 4))))
+(.emb.l2-dist (list w (take 0.0 40)) (take 0.0 40)) -- [1e-200 0.0]
+(.emb.l2-dist (list w w) w) -- [0.0 0.0]
+1 -- (as 'I64 (near (- (/ (.emb.l2-dist (as 'F32 [1e-30 0.0]) [2e-30 0.0]) 1e-30) 1.0) 1e-6))
+(set L (.emb.l2-dist (list (as 'F32 [1e-30 0.0]) [1e-200 0.0] (as 'F32 [2e-30 0.0]) [2e-200 0.0]) [2e-200 0.0]))
+1 -- (as 'I64 (near (- (/ (at L 0) 1e-30) 1.0) 1e-6))
+(at L 1) -- 1e-200
+;; to an F32 row the query is in F32, where 2e-200 is 0
+1 -- (as 'I64 (near (- (/ (at L 2) 2e-30) 1.0) 1e-6))
+(at L 3) -- 0.0
+(at (.emb.knn (list (as 'F32 [1e-30 0.0]) [1e-200 0.0] [2e-200 0.0]) [2e-200 0.0] 3 'l2) '_rowid) -- [2 1 0]
+(set C (.emb.cos-dist (list (as 'F32 [0.0 0.0]) [0.0 0.0] (as 'F32 [1e-30 0.0]) [1e-200 0.0] (as 'F32 [0.0 1e-30])) [3.0 0.0]))
+(take C 2) -- [1.0 1.0]
+1 -- (as 'I64 (near (at C 2) 1e-6))
+1 -- (as 'I64 (near (at C 3) 1e-12))
+1 -- (as 'I64 (near (- (at C 4) 1.0) 1e-6))
+;; signed zeros are zeros: equal to the query, or a row of zeros
+(.emb.l2-dist [-0.0 0.0] [0.0 -0.0]) -- 0.0
+(.emb.l2-dist (list [-0.0 0.0] (as 'F32 [0.0 -0.0])) [0.0 -0.0]) -- [0.0 0.0]
+(.emb.cos-dist (list [-0.0 -0.0] (as 'F32 [-0.0 0.0])) [3.0 4.0]) -- [1.0 1.0]
+
+;; the migration in docs/docs/namespaces/emb.md: rows of extreme magnitude
+;; kept out by bounds of the application's own, rows of zeros kept
+(set rows (list [3e200 4e200] [1.0 2.0] [3e-200 4e-200] [0.0 0.0]))
+(set m (map (fn [r] (max (abs r))) rows))
+(set keep (where (or (== m 0.0) (and (>= m 1e-100) (<= m 1e100)))))
+keep -- [1 3]
+(at (at keep (at (.emb.knn (at rows keep) [1.0 2.0] 2 'l2) '_rowid)) 0) -- 1
