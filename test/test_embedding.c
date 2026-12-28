@@ -34,6 +34,7 @@
 #include "table/sym.h"
 #include "lang/eval.h"
 #include "lang/internal.h"
+#include "ops/internal.h"
 #include "lang/format.h"
 #include "core/platform.h"
 #include "core/pool.h"
@@ -211,6 +212,45 @@ static test_result_t test_norm_list(void) {
 
 /* Helper: common 5-row test column built in-script. */
 #define FIVE_VECS "(list [1.0 0.0 0.0] [0.0 1.0 0.0] [0.0 0.0 1.0] [1.0 1.0 0.0] [1.0 0.0 1.0])"
+
+/* A prepared node borrows both widths. The original float constructor
+ * must still search for the rounded value, even over double rows. */
+static test_result_t test_knn_query_lifetime(void) {
+    ray_t* tbl = ray_eval_str("(table [id vec] (list [0 1] (list [1.0 0.0] [1.00000001 0.0])))");
+    ray_t* v = ray_eval_str("[1.00000001 0.0]");
+    TEST_ASSERT(tbl && !RAY_IS_ERR(tbl) && v && !RAY_IS_ERR(v), "knn fixture");
+    int64_t sym = ray_sym_intern("vec", 3);
+    emb_query_t q;
+    TEST_ASSERT_TRUE(emb_query_init(&q, v, 2));
+    ray_release(v);
+    TEST_ASSERT_EQ_PTR(q.f, (float*)(void*)(q.d + 2));
+    for (int prepared = 0; prepared <= 1; prepared++) {
+        ray_graph_t* g = ray_graph_new(tbl);
+        TEST_ASSERT_NOT_NULL(g);
+        ray_op_t* src = ray_const_table(g, tbl);
+        ray_op_t* op = prepared ? ray_knn_rerank_prepared(g, src, sym, &q, 1, RAY_HNSW_L2)
+                                : ray_knn_rerank(g, src, sym, q.f, 2, 1, RAY_HNSW_L2);
+        TEST_ASSERT_NOT_NULL(op);
+        ray_t* r = ray_execute(g, op);
+        ray_graph_free(g);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "knn rerank");
+        ray_t* ids = ray_table_get_col(r, ray_sym_intern("id", 2));
+        TEST_ASSERT(ids && ids->len == 1, "one winner");
+        TEST_ASSERT_EQ_I(((int64_t*)ray_data(ids))[0], prepared);
+        ray_release(r);
+    }
+    /* The caller can still scan with the query after graph teardown. */
+    int64_t id;
+    double d;
+    int64_t got = ray_emb_knn_scan_prepared(ray_table_get_col(tbl, sym), NULL, 0, NULL, 2, &q,
+                                            RAY_HNSW_L2, 1, &id, &d, NULL);
+    TEST_ASSERT_EQ_I(got, 1);
+    TEST_ASSERT_EQ_I(id, 1);
+    TEST_ASSERT_TRUE(d == 0.0);
+    emb_query_drop(&q);
+    ray_release(tbl);
+    PASS();
+}
 
 static test_result_t test_knn_cosine(void) {
     /* Top-3 nearest to [1,0,0] by cosine distance: row 0 (dist 0), then rows 3 and 4 (both 1-1/√2). */
@@ -938,6 +978,67 @@ static test_result_t test_hnsw_search_filter_null_accept(void) {
     TEST_ASSERT_EQ_I(ids[0], 0);
     TEST_ASSERT_EQ_F(dists[0], 0.0, 1e-6);
 
+    ray_hnsw_free(idx);
+    PASS();
+}
+
+/* Layer slots can be permuted on disk. Edges name global ids, so only
+ * the neighbor blocks move with their owners, never the ids within them. */
+static test_result_t test_hnsw_permuted_layers(void) {
+    const char* dir = ray_test_tmp("/tmp/ray_hnsw_permuted");
+    enum { N = 256, K = 5 };
+    float vecs[N * 2];
+    for (int i = 0; i < N; i++) {
+        vecs[2 * i] = (float)i;
+        vecs[2 * i + 1] = (float)(i % 7);
+    }
+
+    ray_hnsw_t* idx = ray_hnsw_build(vecs, N, 2, RAY_HNSW_L2, 4, 50);
+    TEST_ASSERT_NOT_NULL(idx);
+    TEST_ASSERT_TRUE(idx->n_layers > 1 && idx->layers[1].n_nodes > 1);
+    ray_hnsw_t* ordinary_copy = ray_hnsw_clone(idx);
+    TEST_ASSERT_NOT_NULL(ordinary_copy);
+    const char* ordinary_dir = ray_test_tmp("/tmp/ray_hnsw_ordinary");
+    TEST_ASSERT_EQ_I(ray_hnsw_save(idx, ordinary_dir), RAY_OK);
+    ray_hnsw_t* ordinary_loaded = ray_hnsw_load(ordinary_dir);
+    TEST_ASSERT_NOT_NULL(ordinary_loaded);
+
+    ray_hnsw_t* reversed = ray_hnsw_clone(idx);
+    TEST_ASSERT_NOT_NULL(reversed);
+    for (int32_t l = 0; l < idx->n_layers; l++) {
+        const ray_hnsw_layer_t* src = &idx->layers[l];
+        ray_hnsw_layer_t* dst = &reversed->layers[l];
+        for (int64_t i = 0; i < src->n_nodes; i++) {
+            int64_t j = src->n_nodes - 1 - i;
+            dst->node_ids[j] = src->node_ids[i];
+            memcpy(&dst->neighbors[j * src->M_max], &src->neighbors[i * src->M_max],
+                   (size_t)src->M_max * sizeof(int64_t));
+        }
+    }
+
+    TEST_ASSERT_EQ_I(ray_hnsw_save(reversed, dir), RAY_OK);
+    ray_hnsw_t* loaded = ray_hnsw_load(dir);
+    TEST_ASSERT_NOT_NULL(loaded);
+    ray_hnsw_t* copy = ray_hnsw_clone(loaded);
+    TEST_ASSERT_NOT_NULL(copy);
+    ray_hnsw_t* variants[] = { ordinary_copy, ordinary_loaded, reversed, loaded, copy };
+    for (int i = 0; i < N; i += 17) {
+        const float* q = &vecs[2 * i];
+        int64_t expected[K], ids[K];
+        double distances[K], dists[K];
+        TEST_ASSERT_EQ_I(ray_hnsw_search(idx, q, 2, K, 10, expected, distances), K);
+        for (size_t j = 0; j < sizeof(variants) / sizeof(variants[0]); j++) {
+            TEST_ASSERT_EQ_I(ray_hnsw_search(variants[j], q, 2, K, 10, ids, dists), K);
+            TEST_ASSERT_EQ_I(memcmp(ids, expected, sizeof(ids)), 0);
+            TEST_ASSERT_EQ_I(memcmp(dists, distances, sizeof(dists)), 0);
+        }
+    }
+
+    ray_hnsw_free(copy);
+    ray_hnsw_free(loaded);
+    ray_hnsw_free(reversed);
+    ray_hnsw_free(ordinary_loaded);
+    ray_hnsw_free(ordinary_copy);
     ray_hnsw_free(idx);
     PASS();
 }
@@ -2189,6 +2290,42 @@ static test_result_t test_knn_missing_any_workers(void) {
     PASS();
 }
 
+/* Once a worker's heap is full, a row strictly farther than its worst is
+ * skipped before its key is made; a tie still goes on to the row compare,
+ * and a missing distance still gets its key (#3346).  The candidate rows are
+ * given out of order, so a later row may be an earlier one: of equal
+ * distances the lowest row wins whatever the order they come in, and a
+ * missing distance (NaN, or -Inf from an overflowing inner product) never
+ * displaces a distance there is. */
+static test_result_t test_knn_full_heap_ties(void) {
+    ray_t* col = ray_eval_str(
+        "(list [1.0 0.0] [1.0 0.0] [1.0 0.0] [1.0 0.0] [1.0 0.0] [0Nf 0.0] [1.0 0.0] [1.0 0.0] [1.0 0.0] [1.0 0.0])");
+    TEST_ASSERT_TRUE(col && !RAY_IS_ERR(col));
+    const float q[2] = { 0.0f, 0.0f };
+    static const int64_t only[] = { 9, 7, 5, 8, 6, 4, 3, 2, 1, 0 };
+    int64_t ids[10];
+    double ds[10];
+    int64_t got = ray_emb_knn_scan(col, NULL, 0, only, 10, q, 2, RAY_HNSW_L2, 3, ids, ds, NULL);
+    int ok = got == 3 && ids[0] == 0 && ids[1] == 1 && ids[2] == 2 && ds[0] == 1.0 && ds[2] == 1.0;
+    /* k = n: every row, the missing one last */
+    int64_t all = ray_emb_knn_scan(col, NULL, 0, only, 10, q, 2, RAY_HNSW_L2, 10, ids, ds, NULL);
+    int ok_all = all == 10 && ids[0] == 0 && ids[8] == 9 && ids[9] == 5 && ds[9] != ds[9];
+    ray_release(col);
+    TEST_ASSERT_TRUE(ok);
+    TEST_ASSERT_TRUE(ok_all);
+
+    /* A heap full of missing distances, then -Inf ones: the earlier rows. */
+    col = ray_eval_str("(list [1e300 1e300] [0Nf 0.0] [1e300 1e300] [0Nf 0.0])");
+    TEST_ASSERT_TRUE(col && !RAY_IS_ERR(col));
+    const float qi[2] = { 1e30f, 1e30f };
+    static const int64_t only4[] = { 3, 1, 2, 0 };
+    got = ray_emb_knn_scan(col, NULL, 0, only4, 4, qi, 2, RAY_HNSW_IP, 2, ids, ds, NULL);
+    ok = got == 2 && ids[0] == 0 && ids[1] == 1 && ds[0] != ds[0] && ds[1] != ds[1];
+    ray_release(col);
+    TEST_ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* ============ Suite table ============ */
 
 #ifdef DEBUG
@@ -2281,6 +2418,7 @@ const test_entry_t embedding_entries[] = {
     { "embedding/l2_dist_list", test_l2_dist_list, emb_setup, emb_teardown },
     { "embedding/inner_prod_list", test_inner_prod_list, emb_setup, emb_teardown },
     { "embedding/norm_list", test_norm_list, emb_setup, emb_teardown },
+    { "embedding/knn_query_lifetime", test_knn_query_lifetime, emb_setup, emb_teardown },
     { "embedding/knn_cosine", test_knn_cosine, emb_setup, emb_teardown },
     { "embedding/knn_l2", test_knn_l2, emb_setup, emb_teardown },
     { "embedding/knn_ip", test_knn_ip, emb_setup, emb_teardown },
@@ -2312,6 +2450,7 @@ const test_entry_t embedding_entries[] = {
     { "embedding/select_nearest_recall", test_select_nearest_recall, emb_setup, emb_teardown },
     { "embedding/hnsw_dim_accessor", test_hnsw_dim_accessor, emb_setup, emb_teardown },
     { "embedding/hnsw_search_filter_null_accept", test_hnsw_search_filter_null_accept, emb_setup, emb_teardown },
+    { "embedding/hnsw_permuted_layers", test_hnsw_permuted_layers, emb_setup, emb_teardown },
     { "embedding/hnsw_mmap_load", test_hnsw_mmap_load, emb_setup, emb_teardown },
     { "embedding/hnsw_build_overflow_rejected", test_hnsw_build_overflow_rejected, emb_setup, emb_teardown },
     { "embedding/hnsw_vec_size_valid_guard", test_hnsw_vec_size_valid_guard, emb_setup, emb_teardown },
@@ -2363,6 +2502,7 @@ const test_entry_t embedding_entries[] = {
     { "embedding/hnsw_info_all_metrics", test_hnsw_info_all_metrics, emb_setup, emb_teardown },
     { "embedding/knn_heap_patterns", test_knn_heap_patterns, emb_setup, emb_teardown },
     { "embedding/knn_missing_any_workers", test_knn_missing_any_workers, emb_setup, emb_teardown },
+    { "embedding/knn_full_heap_ties", test_knn_full_heap_ties, emb_setup, emb_teardown },
 #ifdef DEBUG
     { "embedding/leftover_alloc_fail", test_leftover_alloc_fail, emb_setup, emb_teardown },
 #endif

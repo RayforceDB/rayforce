@@ -885,32 +885,95 @@ static test_result_t test_pool_init_total(void) {
 }
 
 /* --------------------------------------------------------------------------
- * Test: a new pool's workers are all started when it is handed out.
+ * Test: a new pool's workers read nothing from the environment as they start.
  *
- * A worker reads the environment as it starts (ray_heap_init's getenv); a
- * caller's setenv right after the pool is made must not race those reads
- * (glibc may free the environment array under a getenv).  So every worker
- * has published its heap by the time ray_pool_init_total returns, pool
- * after pool.
+ * The pool is handed out before its workers are up.  A worker reading the
+ * environment then (a heap's start reads its spill directory and slab
+ * budget) could race a caller's setenv — glibc may free the environment
+ * array under a getenv.  So each worker's heap starts from what the creator
+ * read: a setenv right after the pool is made reaches no worker, pool after
+ * pool, fresh heaps and adopted ones alike.
  * -------------------------------------------------------------------------- */
 
 static test_result_t test_pool_workers_started(void) {
-    int missing = 0;
+#if defined(__linux__) || defined(__APPLE__)
+    int wrong = 0, missing = 0;
     for (int round = 0; round < 20; round++) {
         ray_pool_destroy();
-        TEST_ASSERT_EQ_I(ray_pool_init_total(8), RAY_OK);
+        setenv("RAY_HEAP_SWAP", "/tmp/rf_pool_env_a", 1);
+        ray_err_t err = ray_pool_init_total(8);
+        setenv("RAY_HEAP_SWAP", "/tmp/rf_pool_env_b", 1);
+        TEST_ASSERT_EQ_I(err, RAY_OK);
         ray_pool_t* pool = ray_pool_get();
         TEST_ASSERT_NOT_NULL(pool);
-        for (uint32_t i = 0; i < pool->n_workers; i++)
-            if (!atomic_load_explicit(&pool->worker_heaps[i], memory_order_acquire)) missing++;
-#if defined(__linux__) || defined(__APPLE__)
-        setenv("RAY_TEST_POOL_STARTED", round & 1 ? "1" : "0", 1);
-        unsetenv("RAY_TEST_POOL_STARTED");
-#endif
+        int64_t until = ray_profile_now_ns() + (int64_t)30 * 1000000000;
+        for (uint32_t i = 0; i < pool->n_workers; i++) {
+            ray_heap_t* h;
+            while (!(h = atomic_load_explicit(&pool->worker_heaps[i], memory_order_acquire))
+                   && ray_profile_now_ns() < until)
+                RAY_CPU_RELAX();
+            if (!h) missing++;
+            else if (strcmp(h->swap_path, "/tmp/rf_pool_env_a/") != 0) wrong++;
+        }
     }
+    unsetenv("RAY_HEAP_SWAP");
     TEST_ASSERT_EQ_I(missing, 0);
+    TEST_ASSERT_EQ_I(wrong, 0);
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init(0), RAY_OK);
+#endif
+    PASS();
+}
+
+/* --------------------------------------------------------------------------
+ * Test: an abandoned heap a new pool's worker takes is readied before the
+ * pool is handed out.
+ *
+ * A pool's workers start after it is returned, and a worker adopting an
+ * abandoned heap walks that heap's blocks (their counts and orders).  The
+ * heaps an earlier pool's workers left hold blocks the caller still owns:
+ * here 32768 small vectors allocated on the workers, released by the caller
+ * right after the new pool is made, for longer than a worker takes to
+ * start.  Were the walk on the worker it would overlap those releases
+ * (ThreadSanitizer reports it); the creator does it first.
+ * -------------------------------------------------------------------------- */
+
+#define POOL_ADOPT_PER 512
+typedef struct { ray_t* v[64][POOL_ADOPT_PER]; uint32_t owner[64]; } pool_adopt_ctx_t;
+static void pool_adopt_alloc_fn(void* raw, uint32_t worker_id, int64_t start, int64_t end) {
+    pool_adopt_ctx_t* c = raw;
+    for (int64_t i = start; i < end && i < 64; i++) {
+        for (int k = 0; k < POOL_ADOPT_PER; k++) c->v[i][k] = ray_vec_new(RAY_I64, 16);
+        c->owner[i] = worker_id;
+    }
+}
+
+static test_result_t test_pool_start_adopts_before_handout(void) {
+    ray_heap_init();
+    uint32_t prev = ray_pool_live() ? ray_pool_size() : 0;
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(5), RAY_OK);
+    TEST_ASSERT_TRUE(ray_test_pool_settle(ray_pool_get()));
+    static pool_adopt_ctx_t c;
+    memset(&c, 0, sizeof c);
+    ray_pool_dispatch_n(ray_pool_get(), pool_adopt_alloc_fn, &c, 64);
+    int on_workers = 0, made = 0;
+    for (int i = 0; i < 64; i++) {
+        for (int k = 0; k < POOL_ADOPT_PER; k++) made += c.v[i][k] && !RAY_IS_ERR(c.v[i][k]);
+        on_workers += c.owner[i] != 0;
+    }
+    ray_pool_destroy();                       /* the workers' heaps go idle, blocks live */
+    ray_err_t err = ray_pool_init_total(5);   /* its workers take those heaps */
+    for (int i = 0; i < 64; i++)              /* released while they start */
+        for (int k = 0; k < POOL_ADOPT_PER; k++)
+            if (c.v[i][k] && !RAY_IS_ERR(c.v[i][k])) ray_release(c.v[i][k]);
+    bool up = err == RAY_OK && ray_test_pool_settle(ray_pool_get());
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(prev ? ray_pool_init_total(prev) : ray_pool_init(0), RAY_OK);
+    TEST_ASSERT_EQ_I(err, RAY_OK);
+    TEST_ASSERT_EQ_I(made, 64 * POOL_ADOPT_PER);
+    TEST_ASSERT(on_workers > 0, "some vectors were allocated on workers");
+    TEST_ASSERT_TRUE(up);
     PASS();
 }
 
@@ -953,6 +1016,76 @@ static test_result_t test_pool_sk_spawn_fails(void) {
 #if !defined(_WIN32) && !defined(__linux__)
 int pool_child_spawn_fails(int argc, char** argv) { (void)argc; (void)argv; return 125; }
 #endif
+
+/* --------------------------------------------------------------------------
+ * Test: a collection right after a pool is made, before its workers are up,
+ * under the freed-block detector (RAY_DFD=1, debug builds).
+ *
+ * The pool is handed out before its workers start, and a worker starting on
+ * a fresh heap used to register it before its freelists were set up, while
+ * the detector's freelist walk at GC entry visited every registered heap:
+ * a collection in that window read a zeroed freelist head and reported a
+ * NULL link.  A heap is registered once initialised now, and the walk keeps
+ * to the heaps the collection works on: this thread's, and the workers'
+ * once they are published.
+ * -------------------------------------------------------------------------- */
+
+#if !defined(_WIN32)
+/* Child (test_child_spawn, RAY_DFD=1): rounds of a global pool whose workers
+ * start on fresh heaps (the heaps the last round's workers left go to a pool
+ * held to the end), collected again and again from the moment it is made
+ * until every worker has published its heap.  0 when nothing was reported
+ * (a report aborts), 25 when a worker's thread was not made. */
+int pool_child_early_gc(int argc, char** argv) {
+    (void)argc; (void)argv;
+    if (!getenv("RAY_DFD")) return 20;
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    if (!rt) return 21;
+    enum { ROUNDS = 48, W = 8 };
+    static ray_pool_t held[ROUNDS];
+    int made = 0, rc = 0;
+    for (int r = 0; r < ROUNDS && rc == 0; r++) {
+        ray_pool_destroy();
+        if (ray_pool_create(&held[made], W) != RAY_OK) { rc = 22; break; }
+        made++;
+        if (ray_pool_init_total(W + 1) != RAY_OK) { rc = 23; break; }
+        ray_pool_t* p = ray_pool_get();
+        /* Until every worker's heap is published (n_up).  A worker whose
+         * thread was not made never publishes; which ones those are is the
+         * pool's own (worker_ctx_t), so the wait ends 30 s after every spawn
+         * has settled (`spawned`) and the parent skips. */
+        int64_t settled_at = 0;
+        while (atomic_load_explicit(&p->n_up, memory_order_acquire) < p->n_workers) {
+            ray_heap_gc();
+            if (!settled_at) {
+                if (atomic_load_explicit(&p->spawned, memory_order_acquire) == p->n_workers)
+                    settled_at = ray_profile_now_ns();
+            } else if (ray_profile_now_ns() - settled_at > (int64_t)30 * 1000000000) {
+                rc = 25;
+                break;
+            }
+        }
+        ray_heap_gc();
+    }
+    ray_pool_destroy();
+    for (int i = 0; i < made; i++) ray_pool_free(&held[i]);
+    ray_runtime_destroy(rt);
+    return rc;
+}
+#endif
+
+static test_result_t test_pool_early_gc(void) {
+#if defined(_WIN32) || !defined(DEBUG)
+    SKIP("the detector is in POSIX debug builds");
+#else
+    setenv("RAY_DFD", "1", 1);
+    int rc = test_child_run("pool/early_gc", NULL);
+    unsetenv("RAY_DFD");
+    if (rc == 25) SKIP("a pool worker's thread was not made");
+    TEST_ASSERT_FMT(rc == 0, "early collection: child status %d (134: the detector aborted)", rc);
+    PASS();
+#endif
+}
 
 /* --------------------------------------------------------------------------
  * Test: ray_pool_free(NULL) is a no-op (covers the early-return guard).
@@ -1965,8 +2098,8 @@ static int pool_task_ids(int* tids, int cap) {
     return n;
 }
 /* A pool's workers start spread (ray_thread_start_at) but unpinned: each
- * has the creator's affinity mask once the pool is up, here a mask
- * narrowed to two CPUs. */
+ * has the creator's affinity mask once it is up, here a mask narrowed to
+ * two CPUs — the workers that start others included. */
 static test_result_t test_workers_keep_creator_mask(void) {
     cpu_set_t before, two, got;
     CPU_ZERO(&before);
@@ -1981,6 +2114,7 @@ static test_result_t test_workers_keep_creator_mask(void) {
     int set_rc = sched_setaffinity(0, sizeof(two), &two);
     ray_pool_t local;
     ray_err_t rc = set_rc == 0 ? ray_pool_create(&local, 4) : RAY_ERR_IO;
+    bool up = rc == RAY_OK && ray_test_pool_settle(&local);   /* workers start after it returns */
     int npost = rc == RAY_OK ? pool_task_ids(post, 4096) : -1;
     int fresh = 0, same = 0;
     for (int i = 0; i < npost; i++) {
@@ -1994,6 +2128,7 @@ static test_result_t test_workers_keep_creator_mask(void) {
     (void)sched_setaffinity(0, sizeof(before), &before);
     TEST_ASSERT_EQ_I(set_rc, 0);
     TEST_ASSERT_EQ_I(rc, RAY_OK);
+    TEST_ASSERT_TRUE(up);
     TEST_ASSERT_TRUE(npre > 0);
     TEST_ASSERT_EQ_I(fresh, 4);
     TEST_ASSERT_EQ_I(same, 4);
@@ -3077,6 +3212,8 @@ const test_entry_t pool_entries[] = {
     { "pool/total_workers",         test_pool_total_workers,    NULL, NULL },
     { "pool/init_total",            test_pool_init_total,       NULL, NULL },
     { "pool/workers_started",       test_pool_workers_started,  NULL, NULL },
+    { "pool/start_adopts_before_handout", test_pool_start_adopts_before_handout, NULL, NULL },
+    { "pool/early_gc",              test_pool_early_gc,         NULL, NULL },
 #if defined(__linux__)
     { "pool/sk_spawn_fails",        test_pool_sk_spawn_fails,   NULL, NULL },
 #endif

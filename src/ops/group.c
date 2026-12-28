@@ -10411,6 +10411,15 @@ int32_t ray_group_first_seen_set(int32_t depth) {
 bool ray_group_first_seen_active(void) {
     return tl_group_first_seen >= 0 && (!__VM || __VM->eval_depth == tl_group_first_seen);
 }
+static _Thread_local int32_t tl_group_slots_off = -1;
+int32_t ray_group_slot_order_off_set(int32_t depth) {
+    int32_t prev = tl_group_slots_off;
+    tl_group_slots_off = depth;
+    return prev;
+}
+bool ray_group_slot_order_off_active(void) {
+    return tl_group_slots_off >= 0 && (!__VM || __VM->eval_depth == tl_group_slots_off);
+}
 ray_group_emit_filter_t ray_group_emit_filter_active(void) {
     ray_group_emit_filter_t f = ray_group_emit_filter_get();
     if (!f.enabled) return f;
@@ -12188,7 +12197,9 @@ static bool sc_vec_answer(const sc_chunk_ctx_t* cc, da_accum_t* acc, uint32_t a,
     if (cc->rule[a] == SC_RULE_SUM) {
         /* only the encodings with a sum rule build a view: a DICT view would
          * check every code against its dictionary and then decode as well */
-        const ray_enc_desc_t* d = &ray_enccol_descs(e, u->chunk)[j];
+        const ray_enc_desc_t* d = ray_enccol_descs(e, u->chunk);
+        if (!d) return false;                       /* the vector read reports it */
+        d += j;
         if (!(d->encoding == RAY_ENC_CONST || d->encoding == RAY_ENC_FOR_BP ||
               (d->encoding == RAY_ENC_RLE && d->n_nulls == 0))) return false;
         int rc = ray_col_src_vview(s, v, vv, &err);      /* 0 for a materialized column: read in place */
@@ -13906,7 +13917,8 @@ static void parted_seg_scan(ray_t* col, int64_t n_segs, uint8_t* width, bool* nu
         ray_col_meta_t sm;
         ray_col_meta_of(sg, &sm);
         if ((sm.attrs & RAY_SYM_W_MASK) > *width) *width = sm.attrs & RAY_SYM_W_MASK;
-        if (sg->type == RAY_ENCCOL ? (sm.null_count >= 0 ? sm.null_count > 0 : (sm.attrs & RAY_ATTR_HAS_NULLS) != 0)
+        int64_t nc = sg->type == RAY_ENCCOL ? ray_col_meta_nulls(&sm) : -1;
+        if (sg->type == RAY_ENCCOL ? (nc >= 0 ? nc > 0 : (sm.attrs & RAY_ATTR_HAS_NULLS) != 0)
                                    : (sg->attrs & RAY_ATTR_HAS_NULLS) != 0)
             *nulls = true;
     }
@@ -19942,7 +19954,8 @@ da_path:;
          * agg).  Wider agg lists route to the hash (HT) path instead, which
          * carries per-agg arrays rather than a fixed-width bitmask. */
         bool da_eligible = (n_scan > 0 && n_keys > 0 && n_keys <= 8 &&
-                             n_aggs <= 64) && g_group_test_route < 2;
+                             n_aggs <= 64) && g_group_test_route < 2 &&
+                           !ray_group_slot_order_off_active();
         /* Selection-sparse gate (restored from the pre-#326 routing): with a
          * bitmap rowsel and no flattened match_idx, both DA scans (min/max
          * prescan and accumulate) visit every input row and test the bitmap
@@ -24401,7 +24414,8 @@ static bool pp_input_null_free(ray_t* parted_tbl, int64_t sym, int32_t n_parts) 
         ray_t* seg = ray_table_parted_seg(parted_tbl, sym, p);
         ray_col_meta_t m;
         if (!seg || !ray_col_meta_of(seg, &m)) return false;
-        if (m.null_count >= 0) { if (m.null_count > 0) return false; continue; }
+        int64_t nc = ray_col_meta_nulls(&m);
+        if (nc >= 0) { if (nc > 0) return false; continue; }
         if (m.enc || ray_vec_may_have_nulls(seg)) return false;
     }
     return true;

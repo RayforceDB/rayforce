@@ -1,0 +1,286 @@
+;; @also-unfused
+;; #3340. Every outer reducer but sum reads arithmetic on inner reductions
+;; as count and prod do (#3337): the value once per kept row.
+(set t (table [v x] (list [1 2 3 4] ['a 'b 'c 'd])))
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [11.0]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [11.0]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [11.0]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [11.0 11.0 11.0 11.0]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [11.0]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [11.0]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [11.0]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [11.0 11.0 11.0 11.0]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [11]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [11]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [11 11 11 11]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [11]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [11]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [11 11 11 11]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [11]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [11]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [11 11 11 11]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [11]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [11]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [11 11 11 11]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [0.0]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [0.0]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [0.0]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [0.0 0.0 0.0 0.0]
+(at (select {r: (dev (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [0.0]
+(at (select {r: (dev (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [0.0]
+(at (select {r: (dev (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [0.0]
+(at (select {r: (dev (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [0.0 0.0 0.0 0.0]
+
+;; Filtered to two rows.
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) from: t where: (> v 2)}) 'r) -- [8.0]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 2)}) 'r) -- [8.0]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 2)}) 'r) -- [8.0]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 2)}) 'r) -- [8.0 8.0]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) from: t where: (> v 2)}) 'r) -- [8.0]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 2)}) 'r) -- [8.0]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 2)}) 'r) -- [8.0]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 2)}) 'r) -- [8.0 8.0]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 2)}) 'r) -- [8 8]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 2)}) 'r) -- [8 8]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 2)}) 'r) -- [8 8]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 2)}) 'r) -- [8 8]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) from: t where: (> v 2)}) 'r) -- [0.0]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 2)}) 'r) -- [0.0]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 2)}) 'r) -- [0.0]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 2)}) 'r) -- [0.0 0.0]
+(at (select {r: (dev (+ (sum v) (sum (enlist 1)))) from: t where: (> v 2)}) 'r) -- [0.0]
+(at (select {r: (dev (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 2)}) 'r) -- [0.0]
+(at (select {r: (dev (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 2)}) 'r) -- [0.0]
+(at (select {r: (dev (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 2)}) 'r) -- [0.0 0.0]
+
+;; No kept rows: the reducer of an empty vector, never 1 or an error.
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 4)}) 'r) -- []
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 4)}) 'r) -- []
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 4)}) 'r) -- []
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 4)}) 'r) -- []
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 4)}) 'r) -- []
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 4)}) 'r) -- []
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 4)}) 'r) -- []
+(at (select {r: (dev (+ (sum v) (sum (enlist 1)))) from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (dev (+ (sum v) (sum (enlist 1)))) k: 7 from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (dev (+ (sum v) (sum (enlist 1)))) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (dev (+ (sum v) (sum (enlist 1)))) w: v from: t where: (> v 4)}) 'r) -- []
+
+;; Plain arithmetic follows the same rule on every route.
+(at (select {r: (avg (+ (sum v) 1)) from: t}) 'r) -- [11.0]
+(at (select {r: (avg (+ (sum v) 1)) k: 7 from: t}) 'r) -- [11.0]
+(at (select {r: (avg (+ (sum v) 1)) m: (max v) from: t}) 'r) -- [11.0]
+(at (select {r: (avg (+ (sum v) 1)) w: v from: t}) 'r) -- [11.0 11.0 11.0 11.0]
+(at (select {r: (var (+ (sum v) 1)) from: t}) 'r) -- [0.0]
+(at (select {r: (var (+ (sum v) 1)) k: 7 from: t}) 'r) -- [0.0]
+(at (select {r: (var (+ (sum v) 1)) m: (max v) from: t}) 'r) -- [0.0]
+(at (select {r: (var (+ (sum v) 1)) w: v from: t}) 'r) -- [0.0 0.0 0.0 0.0]
+(at (select {r: (avg (+ (sum v) 1)) k: 7 from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (avg (+ (sum v) 1)) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (avg (+ (sum v) 1)) from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (max (+ (sum v) 1)) k: 7 from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (max (+ (sum v) 1)) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (max (+ (sum v) 1)) from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (first (+ (sum v) 1)) k: 7 from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (first (+ (sum v) 1)) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (first (+ (sum v) 1)) from: t where: (> v 4)}) 'r) -- [0Nl]
+(at (select {r: (dev (+ (sum v) 1)) k: 7 from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (dev (+ (sum v) 1)) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (dev (+ (sum v) 1)) from: t where: (> v 4)}) 'r) -- [0Nf]
+
+;; A vector keeps its own length.
+(at (select {r: (avg (+ (sum v) (enlist 1 2 3))) from: t}) 'r) -- [12.0]
+(at (select {r: (avg (+ (sum v) (enlist 1 2 3))) k: 7 from: t}) 'r) -- [12.0]
+(at (select {r: (avg (+ (sum v) (enlist 1 2 3))) m: (max v) from: t}) 'r) -- [12.0]
+(at (select {r: (max (+ (sum v) (enlist 1 2 3))) from: t}) 'r) -- [13]
+(at (select {r: (max (+ (sum v) (enlist 1 2 3))) k: 7 from: t}) 'r) -- [13]
+(at (select {r: (max (+ (sum v) (enlist 1 2 3))) m: (max v) from: t}) 'r) -- [13]
+(at (select {r: (med (+ (sum v) (enlist 1 2 3))) from: t}) 'r) -- [12.0]
+(at (select {r: (med (+ (sum v) (enlist 1 2 3))) k: 7 from: t}) 'r) -- [12.0]
+(at (select {r: (med (+ (sum v) (enlist 1 2 3))) m: (max v) from: t}) 'r) -- [12.0]
+(at (select {r: (min (+ (sum v) (enlist 1 2 3))) from: t}) 'r) -- [11]
+(at (select {r: (min (+ (sum v) (enlist 1 2 3))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (min (+ (sum v) (enlist 1 2 3))) m: (max v) from: t}) 'r) -- [11]
+(at (select {r: (var (+ (sum v) (enlist 1 2 3))) from: t}) 'r) -- [1.0]
+(at (select {r: (var (+ (sum v) (enlist 1 2 3))) k: 7 from: t}) 'r) -- [1.0]
+(at (select {r: (var (+ (sum v) (enlist 1 2 3))) m: (max v) from: t}) 'r) -- [1.0]
+(at (select {r: (avg (+ (sum v) (enlist 1 2 3))) w: v from: t}) 'r) -- [12.0 12.0 12.0 12.0]
+(at (select {r: (max (+ (sum v) (enlist 1 2 3))) from: t where: (> v 4)}) 'r) -- [3]
+(at (select {r: (max (+ (sum v) (enlist 1 2 3))) k: 7 from: t where: (> v 4)}) 'r) -- [3]
+
+;; The first error belongs to sum.
+(try (select {r: (avg (+ (sum x) (sum (enlist 1)))) from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (select {r: (avg (+ (sum x) (sum (enlist 1)))) k: 7 from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (select {r: (avg (+ (sum x) (sum (enlist 1)))) m: (max v) from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (select {r: (max (+ (sum x) (sum (enlist 1)))) from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (select {r: (max (+ (sum x) (sum (enlist 1)))) k: 7 from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (select {r: (max (+ (sum x) (sum (enlist 1)))) m: (max v) from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (select {r: (med (+ (sum x) (sum (enlist 1)))) from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (select {r: (med (+ (sum x) (sum (enlist 1)))) k: 7 from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (select {r: (med (+ (sum x) (sum (enlist 1)))) m: (max v) from: t}) (fn [e] (get e 'msg))) -- "sum expects a numeric or time-duration vector, got SYM"
+
+;; One effect per occurrence, including an empty selection.
+(set Z 0)
+(at (select {r: (avg (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) from: t}) 'r) -- [11.0]
+Z -- 1
+(at (select {r: (max (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) k: 7 from: t}) 'r) -- [11]
+Z -- 2
+(at (select {r: (med (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) m: (max v) from: t}) 'r) -- [11.0]
+Z -- 3
+(at (select {r: (min (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) w: v from: t}) 'r) -- [11 11 11 11]
+Z -- 4
+(at (select {r: (avg (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) from: t where: (> v 4)}) 'r) -- [0Nf]
+Z -- 5
+(at (select {r: (max (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) k: 7 from: t where: (> v 4)}) 'r) -- [0Nl]
+Z -- 6
+(at (select {r: (var (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) m: (max v) from: t where: (> v 4)}) 'r) -- [0Nf]
+Z -- 7
+(at (select {r: (first (+ (sum v) (sum (enlist (do (set Z (+ Z 1)) 1))))) w: v from: t where: (> v 4)}) 'r) -- []
+Z -- 8
+
+;; Sum, a direct nesting and a row reduction keep their answers.
+(at (select {r: (sum (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [14]
+(at (select {r: (count (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (avg (sum v)) k: 7 from: t}) 'r) -- [10.0]
+(at (select {r: (avg (+ v (sum v))) k: 7 from: t}) 'r) -- [12.5]
+(at (select {r: (max (+ v 1)) k: 7 from: t}) 'r) -- [5]
+
+;; Migration for the old standalone and mixed answers.
+(value (select {a: (avg (+ v 1)) b: (max (+ v 1)) c: (min (+ v 1)) d: (med (+ v 1)) from: t})) -- (list [3.5] [5] [2] [3.5])
+(value (select {a: (+ (sum v) 1) k: 7 from: t where: (> v 4)})) -- (list [1] [7])
+(var (at (select {a: (+ (sum v) 1) from: t}) 'a)) -- 0Nf
+
+(at (select {r: (stddev (+ (sum v) 1)) from: t}) 'r) -- [0.0]
+(at (select {r: (stddev (+ (sum v) 1)) k: 7 from: t}) 'r) -- [0.0]
+(at (select {r: (stddev (+ (sum v) 1)) m: (max v) from: t}) 'r) -- [0.0]
+(at (select {r: (stddev (+ (sum v) 1)) w: v from: t}) 'r) -- [0.0 0.0 0.0 0.0]
+(at (select {r: (stddev (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [0.0]
+(at (select {r: (stddev (+ (sum v) 1)) k: 7 from: t where: (> v 4)}) 'r) -- [0Nf]
+(at (select {r: (var (+ (sum v) 1)) k: 7 from: t where: (> v 4)}) 'r) -- [0Nf]
+
+;; A global vector under the inner reduction reads the same.
+(set gv [1 2 3 4])
+(at (select {r: (avg (+ (sum gv) (sum (enlist 1)))) from: t}) 'r) -- [11.0]
+(at (select {r: (avg (+ (sum gv) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [11.0]
+(at (select {r: (avg (+ (sum gv) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [11.0]
+
+;; Nulls in the column: the same as plain arithmetic.
+(set t (table [v] (list [1 0N 3 4])))
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [9.0]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [9.0]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [9.0]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [9.0 9.0 9.0 9.0]
+(at (select {r: (avg (+ (sum v) 1)) from: t}) 'r) -- [9.0]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [9]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [9]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [9]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [9 9 9 9]
+(at (select {r: (max (+ (sum v) 1)) from: t}) 'r) -- [9]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [0.0]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [0.0]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [0.0]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- [0.0 0.0 0.0 0.0]
+(at (select {r: (var (+ (sum v) 1)) from: t}) 'r) -- [0.0]
+
+;; A time duration stays one.
+(set t (table [d] (list (as 'TIMESPAN [10 20 30 40]))))
+(at (select {r: (avg (+ (sum d) (sum (enlist (as 'TIMESPAN 1))))) from: t}) 'r) -- (as 'TIMESPAN [101])
+(at (select {r: (max (+ (sum d) (sum (enlist (as 'TIMESPAN 1))))) from: t where: (> d 100)}) 'r) -- [0Nn]
+(at (select {r: (avg (+ (sum d) (sum (enlist (as 'TIMESPAN 1))))) k: 7 from: t}) 'r) -- (as 'TIMESPAN [101])
+(at (select {r: (max (+ (sum d) (sum (enlist (as 'TIMESPAN 1))))) k: 7 from: t where: (> d 100)}) 'r) -- [0Nn]
+(at (select {r: (avg (+ (sum d) (sum (enlist (as 'TIMESPAN 1))))) m: (max d) from: t}) 'r) -- (as 'TIMESPAN [101])
+(at (select {r: (max (+ (sum d) (sum (enlist (as 'TIMESPAN 1))))) m: (max d) from: t where: (> d 100)}) 'r) -- [0Nn]
+(at (select {r: (avg (+ (sum d) (as 'TIMESPAN 1))) from: t}) 'r) -- (as 'TIMESPAN [101])
+
+;; avg and med of a date or timestamp give a float on every route, as
+;; (avg ts) does; max keeps the type.
+(set t (table [v ts dt] (list [1 2 3 4] (as 'TIMESTAMP [1 2 3 4]) (as 'DATE [1 2 3 4]))))
+(at (select {r: (avg ts) from: t}) 'r) -- [2.5]
+(at (select {r: (avg (+ (max ts) (as 'TIMESPAN 1))) from: t}) 'r) -- [5.0]
+(at (select {r: (avg (+ (max ts) (as 'TIMESPAN 1))) k: 7 from: t}) 'r) -- [5.0]
+(at (select {r: (avg (+ (max ts) (as 'TIMESPAN 1))) m: (max v) from: t}) 'r) -- [5.0]
+(at (select {r: (avg (+ (max ts) (as 'TIMESPAN 1))) w: v from: t}) 'r) -- [5.0 5.0 5.0 5.0]
+(at (select {r: (med (+ (max ts) (as 'TIMESPAN 1))) from: t}) 'r) -- [5.0]
+(at (select {r: (med (+ (max ts) (as 'TIMESPAN 1))) k: 7 from: t}) 'r) -- [5.0]
+(at (select {r: (med (+ (max ts) (as 'TIMESPAN 1))) w: v from: t}) 'r) -- [5.0 5.0 5.0 5.0]
+(at (select {r: (avg (+ (max dt) 1)) from: t}) 'r) -- [5.0]
+(at (select {r: (avg (+ (max dt) 1)) k: 7 from: t}) 'r) -- [5.0]
+(at (select {r: (avg (+ (max dt) 1)) w: v from: t}) 'r) -- [5.0 5.0 5.0 5.0]
+(at (select {r: (med (+ (max dt) 1)) k: 7 from: t}) 'r) -- [5.0]
+(at (select {r: (max (+ (max dt) 1)) k: 7 from: t}) 'r) -- [2000.01.06]
+(at (select {r: (max (+ (max ts) (as 'TIMESPAN 1))) k: 7 from: t}) 'r) -- (as 'TIMESTAMP [5])
+;; Migration: the selected value keeps its type.
+(at (select {r: (+ (max dt) 1) k: 7 from: t}) 'r) -- [2000.01.06]
+(at (select {r: (+ (max ts) (as 'TIMESPAN 1)) k: 7 from: t}) 'r) -- (as 'TIMESTAMP [5])
+
+;; A table with no rows answers as an empty where: does.
+(set t (table [v] (list (as 'I64 []))))
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [0Nf]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [0Nf]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [0Nf]
+(at (select {r: (avg (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- []
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [0Nf]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [0Nf]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [0Nf]
+(at (select {r: (med (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- []
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [0Nl]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [0Nl]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [0Nl]
+(at (select {r: (max (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- []
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [0Nl]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [0Nl]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [0Nl]
+(at (select {r: (min (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- []
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [0Nl]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [0Nl]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [0Nl]
+(at (select {r: (first (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- []
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [0Nl]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [0Nl]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [0Nl]
+(at (select {r: (last (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- []
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) from: t}) 'r) -- [0Nf]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [0Nf]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) m: (max v) from: t}) 'r) -- [0Nf]
+(at (select {r: (var (+ (sum v) (sum (enlist 1)))) w: v from: t}) 'r) -- []
+(at (select {r: (last (+ (sum v) 1)) from: t}) 'r) -- [0Nl]
+(at (select {r: (last (+ (sum v) 1)) k: 7 from: t}) 'r) -- [0Nl]
+(at (select {r: (avg (+ (sum v) 1)) from: t}) 'r) -- [0Nf]
+(at (select {r: (avg (+ (sum v) 1)) k: 7 from: t}) 'r) -- [0Nf]

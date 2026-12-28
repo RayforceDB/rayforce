@@ -883,7 +883,7 @@ static bool idx_same(const ray_index_t* a, const ray_index_t* b) {
  * groups cover every non-null row exactly once. */
 static test_result_t test_index_hash_part_invariant(void) {
     ray_heap_init();
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     ray_t* cols[3];
     for (int c = 0; c < 3; c++) {
         cols[c] = idx_part_col();
@@ -1151,7 +1151,7 @@ static const idx_reg_shape_t idx_reg_shapes[] = {
  * the attached index's region. */
 static test_result_t test_index_hash_region_bytes(void) {
     ray_heap_init();
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     int64_t bad = 0;
     for (int plan = 0; plan < 3; plan++) {
         if (plan == 1) atomic_store(&ray_parallel_flag, 1);
@@ -1184,7 +1184,7 @@ static test_result_t test_index_hash_region_bytes(void) {
  * anonymous, they are left alone. */
 static test_result_t test_index_hash_region_discard(void) {
     ray_heap_init();
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     ray_t* v = idx_reg_col(RAY_I64, 2200000, 2200000, 0);
     TEST_ASSERT_FALSE(RAY_IS_ERR(v));
     int64_t bad = 0;
@@ -1238,7 +1238,7 @@ static test_result_t test_index_hash_region_capacity(void) {
 static test_result_t test_index_hash_region_wide(void) {
 #if defined(DEBUG)
     ray_heap_init();
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     TEST_ASSERT_EQ_I(setenv("RAY_HASH_WIDE_ROWS", "100", 1), 0);
     int64_t bad = 0;
     for (int plan = 0; plan < 2; plan++) {
@@ -1276,7 +1276,7 @@ static test_result_t test_index_hash_region_wide(void) {
  * A failed build leaves nothing allocated. */
 static test_result_t test_index_hash_region_guards(void) {
     ray_heap_init();
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     idx_region_ctx_t c = {0};
     ray_t* s = ray_vec_new(RAY_STR, 4);
     s = ray_str_vec_append(s, "a", 1);
