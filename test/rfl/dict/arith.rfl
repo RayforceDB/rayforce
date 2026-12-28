@@ -1,0 +1,54 @@
+;; Dictionary arithmetic: +, -, /, div, %, wsum, and sum over list-of-dicts
+(set da_a (dict [a b] [1 2]))
+(set da_b (dict [b c] [4 3]))
+(+ da_a da_b) -- {a:1 b:6 c:3}
+(- da_a da_b) -- {a:1 b:-2 c:-3}
+(+ 10 da_a) -- {a:11 b:12}
+(+ da_a 10) -- {a:11 b:12}
+(- 10 da_a) -- {a:9 b:8}
+(- da_a 1) -- {a:0 b:1}
+(+ (dict [] []) da_a) -- {a:1 b:2}
+(- (dict [] []) da_a) -- {a:-1 b:-2}
+(+ (dict [a] [0Nl]) (dict [a] [2])) -- {a:0Nl}
+(+ (dict [a] (enlist [1 2])) (dict [a] (enlist [3 4]))) -- (dict [a] (enlist [4 6]))
+(+ (dict [a] (enlist {x:1})) (dict [a] (enlist {x:2}))) -- {a:{x:3}}
+(+ (dict [a] [1]) (dict [1] [2])) !- type
+(+ da_a "bad") !- type
+
+(/ (dict [a b] [10 8]) (dict [b c] [2 4])) -- {a:10.0 b:4.0 c:0.25}
+(/ (dict [a b] [10 8]) 2) -- {a:5.0 b:4.0}
+(/ 20 (dict [a b] [4 5])) -- {a:5.0 b:4.0}
+(div (dict [a b] [7 9]) (dict [b c] [2 3])) -- {a:7 b:4 c:0}
+(div (dict [a b] [7 9]) 2) -- {a:3 b:4}
+(% (dict [a b] [7 9]) (dict [b c] [4 5])) -- {a:0 b:1 c:1}
+(% (dict [a b] [7 9]) 4) -- {a:3 b:1}
+
+;; Indirect calls and queries
+(do (let f +) (f da_a da_b)) -- {a:1 b:6 c:3}
+(set da_t (table [v] (enlist [1 2])))
+(at (select {r: (+ da_a da_b) from: da_t}) 'r) -- (list {a:1 b:6 c:3} {a:1 b:6 c:3})
+
+;; wsum on dicts
+(wsum (dict [a b] [2 3]) (dict [b c] [4 5])) -- 12.0
+(wsum (dict [a b] [2 3]) (dict [b a] [4 5])) -- 22.0
+(wsum (dict [a] [1]) (dict [b] [2])) -- 0.0
+(wsum (dict [] []) (dict [a] [2])) -- 0.0
+(wsum (dict [a b] [2 0Nl]) (dict [a b] [5 7])) -- 10.0
+(wsum (dict [a] [1]) [1]) !- type
+(wsum (dict [a] [1]) (dict [1] [2])) !- type
+
+;; sum over list of dicts
+(sum (list {a:1 b:2})) -- {a:1 b:2}
+(sum (list {a:1 b:2} {b:3 c:4} {a:5 c:-1})) -- {a:6 b:5 c:3}
+(sum (list {a:1} 2)) !- type
+
+;; 4,096-key linear scaling checks
+(set da_n 4096)
+(set da_k (til da_n))
+(set da_d (dict da_k (+ da_k 1)))
+(set da_e (dict (reverse da_k) (+ (til da_n) 2)))
+(set da_rs (+ da_d da_e))
+(count da_rs) -- 4096
+(at da_rs 0) -- 4098
+(at da_rs 4095) -- 4098
+(wsum da_d (dict (reverse da_k) (take [1] da_n))) -- 8390656.0

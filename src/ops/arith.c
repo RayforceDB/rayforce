@@ -82,10 +82,15 @@ static inline int64_t ts_time_ns(int64_t ns, int64_t ms, bool add) {
 /* Test seam: ray_add_fn calls on two atoms (#3290). */
 _Thread_local uint64_t ray_add_atom_calls_for_test;
 #endif
+static ray_t* dict_binary_op(ray_binary_fn fn, uint16_t dag_op, const char* opname,
+                             ray_t* a, ray_t* b, int64_t identity, bool allow_temporal);
+
 ray_t* ray_add_fn(ray_t* a, ray_t* b) {
 #ifdef DEBUG
     if (a && b && ray_is_atom(a) && ray_is_atom(b)) ray_add_atom_calls_for_test++;
 #endif
+    if ((a && a->type == RAY_DICT) || (b && b->type == RAY_DICT))
+        return dict_binary_op(ray_add_fn, OP_ADD, "add", a, b, 0, true);
     if (ray_has_timespan(a) || ray_has_timespan(b)) return ray_timespan_binary(OP_ADD, a, b);
     if ((a && RAY_IS_PARTED(a->type)) || (b && RAY_IS_PARTED(b->type)))
         return atomic_map_binary_op(ray_add_fn, OP_ADD, a, b);
@@ -162,6 +167,8 @@ ray_t* ray_add_fn(ray_t* a, ray_t* b) {
 }
 
 ray_t* ray_sub_fn(ray_t* a, ray_t* b) {
+    if ((a && a->type == RAY_DICT) || (b && b->type == RAY_DICT))
+        return dict_binary_op(ray_sub_fn, OP_SUB, "subtract", a, b, 0, true);
     if (ray_has_timespan(a) || ray_has_timespan(b) || ray_point_diff(a, b))
         return ray_timespan_binary(OP_SUB, a, b);
     if ((a && RAY_IS_PARTED(a->type)) || (b && RAY_IS_PARTED(b->type)))
@@ -244,18 +251,19 @@ ray_t* ray_sub_fn(ray_t* a, ray_t* b) {
     return make_typed_int(rt, (int64_t)((uint64_t)la - (uint64_t)lb));
 }
 
-static bool dict_mul_scalar_ok(ray_t* x) {
-    return is_numeric(x) || x->type == -RAY_TIMESPAN || x->type == -RAY_TIME;
+static bool dict_arith_scalar_ok(ray_t* x, bool allow_temporal) {
+    return is_numeric(x) || x->type == -RAY_TIMESPAN || x->type == -RAY_TIME ||
+           (allow_temporal && is_temporal(x));
 }
 
-static inline ray_t* mul_dict_cell(ray_t* left, ray_t* right) {
-    if (!left || !right) return ray_error("type", "cannot multiply missing value");
+static inline ray_t* dict_arith_cell(ray_binary_fn fn, uint16_t dag_op, ray_t* left, ray_t* right) {
+    if (!left || !right) return ray_error("type", "cannot apply arithmetic to missing value");
     if (is_collection(left) || is_collection(right))
-        return atomic_map_binary_op(ray_mul_fn, OP_MUL, left, right);
-    return ray_mul_fn(left, right);
+        return atomic_map_binary_op(fn, dag_op, left, right);
+    return fn(left, right);
 }
 
-static inline ray_t* mul_dict_elem(ray_t* vals, int64_t idx, int* alloc) {
+static inline ray_t* dict_arith_elem(ray_t* vals, int64_t idx, int* alloc) {
     if (vals->type == RAY_LIST) {
         *alloc = 0;
         return ((ray_t**)ray_data(vals))[idx];
@@ -263,7 +271,8 @@ static inline ray_t* mul_dict_elem(ray_t* vals, int64_t idx, int* alloc) {
     return collection_elem(vals, idx, alloc);
 }
 
-static ray_t* multiply_dict_scalar(ray_t* dict, ray_t* scalar, bool left_dict) {
+static ray_t* dict_arith_scalar(ray_binary_fn fn, uint16_t dag_op,
+                                ray_t* dict, ray_t* scalar, bool left_dict) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     int64_t n = keys->len;
@@ -273,8 +282,8 @@ static ray_t* multiply_dict_scalar(ray_t* dict, ray_t* scalar, bool left_dict) {
     }
     if (vals->type != RAY_LIST) {
         ray_t* out_vals = left_dict
-            ? atomic_map_binary_op(ray_mul_fn, OP_MUL, vals, scalar)
-            : atomic_map_binary_op(ray_mul_fn, OP_MUL, scalar, vals);
+            ? atomic_map_binary_op(fn, dag_op, vals, scalar)
+            : atomic_map_binary_op(fn, dag_op, scalar, vals);
         if (!out_vals || RAY_IS_ERR(out_vals))
             return out_vals ? out_vals : ray_error("oom", NULL);
         ray_retain(keys);
@@ -295,7 +304,7 @@ static ray_t* multiply_dict_scalar(ray_t* dict, ray_t* scalar, bool left_dict) {
         }
         ray_t* left = left_dict ? vslots[i] : scalar;
         ray_t* right = left_dict ? scalar : vslots[i];
-        ray_t* r = mul_dict_cell(left, right);
+        ray_t* r = dict_arith_cell(fn, dag_op, left, right);
         if (!r || RAY_IS_ERR(r)) {
             out_vals->len = i;
             ray_release(out_vals);
@@ -308,18 +317,19 @@ static ray_t* multiply_dict_scalar(ray_t* dict, ray_t* scalar, bool left_dict) {
     return ray_dict_new(keys, out_vals);
 }
 
-static ray_t* multiply_dict(ray_t* a, ray_t* b) {
+static ray_t* dict_binary_op(ray_binary_fn fn, uint16_t dag_op, const char* opname,
+                             ray_t* a, ray_t* b, int64_t identity, bool allow_temporal) {
     if (RAY_UNLIKELY(ray_stack_short()))
         return ray_error("limit", "value nested too deep for this thread's stack");
     if (!a || !b)
-        return ray_error("type", "cannot multiply missing operand");
+        return ray_error("type", "cannot %s missing operand", opname);
     bool left_dict = a->type == RAY_DICT;
     bool right_dict = b->type == RAY_DICT;
     if (!left_dict || !right_dict) {
         ray_t* scalar = left_dict ? b : a;
-        if (!dict_mul_scalar_ok(scalar))
-            return ray_error("type", "multiply: dictionary operand requires a numeric, time, or timespan scalar or dictionary");
-        return multiply_dict_scalar(left_dict ? a : b, scalar, left_dict);
+        if (!dict_arith_scalar_ok(scalar, allow_temporal))
+            return ray_error("type", "%s: dictionary operand requires a compatible scalar or dictionary", opname);
+        return dict_arith_scalar(fn, dag_op, left_dict ? a : b, scalar, left_dict);
     }
 
     ray_t* ak = ray_dict_keys(a);
@@ -334,15 +344,15 @@ static ray_t* multiply_dict(ray_t* a, ray_t* b) {
         return a;
     }
     if (an == 0 || bn == 0) {
-        ray_t* one = ray_i64(1);
-        if (!one || RAY_IS_ERR(one)) return one ? one : ray_error("oom", NULL);
-        ray_t* r = multiply_dict_scalar(an == 0 ? b : a, one, bn == 0);
-        ray_release(one);
+        ray_t* id_atom = ray_i64(identity);
+        if (!id_atom || RAY_IS_ERR(id_atom)) return id_atom ? id_atom : ray_error("oom", NULL);
+        ray_t* r = dict_arith_scalar(fn, dag_op, an == 0 ? b : a, id_atom, bn == 0);
+        ray_release(id_atom);
         return r;
     }
     if (ak->type != bk->type)
-        return ray_error("type", "multiply: dictionary key types must match, got %s and %s",
-                         ray_type_name(ak->type), ray_type_name(bk->type));
+        return ray_error("type", "%s: dictionary key types must match, got %s and %s",
+                         opname, ray_type_name(ak->type), ray_type_name(bk->type));
 
     if (an == bn) {
         ray_t* same = ray_identical_fn(ak, bk);
@@ -351,7 +361,7 @@ static ray_t* multiply_dict(ray_t* a, ray_t* b) {
         ray_release(same);
         if (aligned) {
             if (av->type != RAY_LIST && bv->type != RAY_LIST) {
-                ray_t* out_vals = atomic_map_binary_op(ray_mul_fn, OP_MUL, av, bv);
+                ray_t* out_vals = atomic_map_binary_op(fn, dag_op, av, bv);
                 if (!out_vals || RAY_IS_ERR(out_vals))
                     return out_vals ? out_vals : ray_error("oom", NULL);
                 ray_retain(ak);
@@ -370,8 +380,8 @@ static ray_t* multiply_dict(ray_t* a, ray_t* b) {
                     return ray_error("cancel", "interrupted");
                 }
                 int la = 0, ra = 0;
-                ray_t* left = mul_dict_elem(av, i, &la);
-                ray_t* right = mul_dict_elem(bv, i, &ra);
+                ray_t* left = dict_arith_elem(av, i, &la);
+                ray_t* right = dict_arith_elem(bv, i, &ra);
                 if (!left || RAY_IS_ERR(left) || !right || RAY_IS_ERR(right)) {
                     ray_t* err = (left && RAY_IS_ERR(left)) ? left
                                : (right && RAY_IS_ERR(right)) ? right
@@ -385,7 +395,7 @@ static ray_t* multiply_dict(ray_t* a, ray_t* b) {
                     ray_release(out_vals);
                     return err;
                 }
-                ray_t* r = mul_dict_cell(left, right);
+                ray_t* r = dict_arith_cell(fn, dag_op, left, right);
                 if (la) ray_release(left);
                 if (ra) ray_release(right);
                 if (!r || RAY_IS_ERR(r)) {
@@ -462,7 +472,7 @@ static ray_t* multiply_dict(ray_t* a, ray_t* b) {
             ray_release(matches);
             return bv_aligned ? bv_aligned : ray_error("oom", NULL);
         }
-        ray_t* out_vals = atomic_map_binary_op(ray_mul_fn, OP_MUL, av, bv_aligned);
+        ray_t* out_vals = atomic_map_binary_op(fn, dag_op, av, bv_aligned);
         ray_release(bv_aligned);
         ray_free(seen_blk);
         ray_release(matches);
@@ -484,14 +494,14 @@ static ray_t* multiply_dict(ray_t* a, ray_t* b) {
     out_vals->type = RAY_LIST;
     out_vals->len = 0;
 
-    ray_t* one = (matched < an || extra_n > 0) ? ray_i64(1) : NULL;
-    if ((matched < an || extra_n > 0) && (!one || RAY_IS_ERR(one))) {
+    ray_t* id_atom = (matched < an || extra_n > 0) ? ray_i64(identity) : NULL;
+    if ((matched < an || extra_n > 0) && (!id_atom || RAY_IS_ERR(id_atom))) {
         ray_release(out_vals);
         ray_release(out_keys);
         if (added) ray_release(added);
         ray_free(seen_blk);
         ray_release(matches);
-        return one ? one : ray_error("oom", NULL);
+        return id_atom ? id_atom : ray_error("oom", NULL);
     }
 
     ray_t** dst = (ray_t**)ray_data(out_vals);
@@ -503,9 +513,9 @@ static ray_t* multiply_dict(ray_t* a, ray_t* b) {
             break;
         }
         int la = 0, ra = 0;
-        ray_t* left = mul_dict_elem(av, i, &la);
+        ray_t* left = dict_arith_elem(av, i, &la);
         int64_t j = mdata[i];
-        ray_t* right = (j != NULL_I64) ? mul_dict_elem(bv, j, &ra) : one;
+        ray_t* right = (j != NULL_I64) ? dict_arith_elem(bv, j, &ra) : id_atom;
         if (!left || RAY_IS_ERR(left) || !right || RAY_IS_ERR(right)) {
             err = (left && RAY_IS_ERR(left)) ? left
                 : (right && RAY_IS_ERR(right)) ? right
@@ -517,7 +527,7 @@ static ray_t* multiply_dict(ray_t* a, ray_t* b) {
             }
             break;
         }
-        ray_t* r = mul_dict_cell(left, right);
+        ray_t* r = dict_arith_cell(fn, dag_op, left, right);
         if (la) ray_release(left);
         if (ra) ray_release(right);
         if (!r || RAY_IS_ERR(r)) {
@@ -535,12 +545,12 @@ static ray_t* multiply_dict(ray_t* a, ray_t* b) {
                 break;
             }
             int ra = 0;
-            ray_t* right = mul_dict_elem(bv, added_idx[k], &ra);
+            ray_t* right = dict_arith_elem(bv, added_idx[k], &ra);
             if (!right || RAY_IS_ERR(right)) {
                 err = right ? right : ray_error("oom", NULL);
                 break;
             }
-            ray_t* r = mul_dict_cell(one, right);
+            ray_t* r = dict_arith_cell(fn, dag_op, id_atom, right);
             if (ra) ray_release(right);
             if (!r || RAY_IS_ERR(r)) {
                 err = r ? r : ray_error("oom", NULL);
@@ -550,7 +560,7 @@ static ray_t* multiply_dict(ray_t* a, ray_t* b) {
         }
     }
 
-    if (one) ray_release(one);
+    if (id_atom) ray_release(id_atom);
     if (added) ray_release(added);
     ray_free(seen_blk);
     ray_release(matches);
@@ -566,7 +576,8 @@ static ray_t* multiply_dict(ray_t* a, ray_t* b) {
 }
 
 ray_t* ray_mul_fn(ray_t* a, ray_t* b) {
-    if ((a && a->type == RAY_DICT) || (b && b->type == RAY_DICT)) return multiply_dict(a, b);
+    if ((a && a->type == RAY_DICT) || (b && b->type == RAY_DICT))
+        return dict_binary_op(ray_mul_fn, OP_MUL, "multiply", a, b, 1, false);
     if (ray_has_timespan(a) || ray_has_timespan(b)) return ray_timespan_binary(OP_MUL, a, b);
     if ((a && RAY_IS_PARTED(a->type)) || (b && RAY_IS_PARTED(b->type)))
         return atomic_map_binary_op(ray_mul_fn, OP_MUL, a, b);
@@ -604,6 +615,8 @@ ray_t* ray_mul_fn(ray_t* a, ray_t* b) {
 }
 
 ray_t* ray_div_fn(ray_t* a, ray_t* b) {
+    if ((a && a->type == RAY_DICT) || (b && b->type == RAY_DICT))
+        return dict_binary_op(ray_div_fn, OP_DIV, "divide", a, b, 1, false);
     if (ray_has_timespan(a) || ray_has_timespan(b)) return ray_timespan_binary(OP_DIV, a, b);
     if ((a && RAY_IS_PARTED(a->type)) || (b && RAY_IS_PARTED(b->type)))
         return atomic_map_binary_op(ray_div_fn, OP_DIV, a, b);
@@ -619,6 +632,8 @@ ray_t* ray_div_fn(ray_t* a, ray_t* b) {
 }
 
 ray_t* ray_idiv_fn(ray_t* a, ray_t* b) {
+    if ((a && a->type == RAY_DICT) || (b && b->type == RAY_DICT))
+        return dict_binary_op(ray_idiv_fn, OP_IDIV, "div", a, b, 1, false);
     if (ray_has_timespan(a) || ray_has_timespan(b)) return ray_timespan_binary(OP_IDIV, a, b);
     if (!is_numeric(a) || !is_numeric(b))
         return ray_error("type", "cannot div %s by %s",
@@ -655,6 +670,8 @@ ray_t* ray_idiv_fn(ray_t* a, ray_t* b) {
 }
 
 ray_t* ray_mod_fn(ray_t* a, ray_t* b) {
+    if ((a && a->type == RAY_DICT) || (b && b->type == RAY_DICT))
+        return dict_binary_op(ray_mod_fn, OP_MOD, "mod", a, b, 1, false);
     if (ray_has_timespan(a) || ray_has_timespan(b)) return ray_timespan_binary(OP_MOD, a, b);
     if ((a && RAY_IS_PARTED(a->type)) || (b && RAY_IS_PARTED(b->type)))
         return atomic_map_binary_op(ray_mod_fn, OP_MOD, a, b);

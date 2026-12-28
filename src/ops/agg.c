@@ -29,6 +29,7 @@
 #include "store/enccol.h"  /* directory twins of the zone answers */
 #include "store/encw.h"    /* ray_encw_type_summable */
 #include "mem/heap.h"
+#include "table/dict.h"
 
 #include <stdlib.h>  /* qsort (introselect fallback) */
 
@@ -1030,7 +1031,36 @@ static ray_t* sum_list_cell_error(ray_t* el) {
  * list of temporal atoms, so it is named at once; any other cell goes to
  * the shared temporal fallback, which answers or raises its own error. */
 __attribute__((noinline, cold))
+static ray_t* sum_dict_list(ray_t** e, int64_t n) {
+    for (int64_t i = 1; i < n; i++) {
+        if (!e[i] || e[i]->type != RAY_DICT)
+            return ray_error("type", "sum: list of dicts cannot mix with %s",
+                             e[i] ? ray_type_name(e[i]->type) : "null");
+    }
+    if (n == 1) {
+        ray_t* zero = ray_i64(0);
+        if (!zero || RAY_IS_ERR(zero)) return zero ? zero : ray_error("oom", NULL);
+        ray_t* r = ray_add_fn(e[0], zero);
+        ray_release(zero);
+        return r;
+    }
+    ray_t* acc = ray_add_fn(e[0], e[1]);
+    if (!acc || RAY_IS_ERR(acc)) return acc ? acc : ray_error("oom", NULL);
+    for (int64_t i = 2; i < n; i++) {
+        if ((i & 0xFFFF) == 0 && ray_interrupted()) {
+            ray_release(acc);
+            return ray_error("cancel", "interrupted");
+        }
+        ray_t* next = ray_add_fn(acc, e[i]);
+        ray_release(acc);
+        if (!next || RAY_IS_ERR(next)) return next ? next : ray_error("oom", NULL);
+        acc = next;
+    }
+    return acc;
+}
+
 static ray_t* sum_list_first_not_numeric(ray_t** e, int64_t n) {
+    if (e[0]->type == RAY_DICT) return sum_dict_list(e, n);
     if (sum_list_cell_is_num_vec(e[0])) return sum_list_cell_error(e[0]);
     return agg_list_not_numeric(e, n, e[0], ray_sum_fn, "sum");
 }
@@ -2159,5 +2189,68 @@ ray_t* ray_pearson_corr_fn(ray_t* x, ray_t* y) {
 
 ray_t* ray_cov_fn(ray_t* x, ray_t* y)  { return agg_pair_vec(x, y, OP_COV); }
 ray_t* ray_scov_fn(ray_t* x, ray_t* y) { return agg_pair_vec(x, y, OP_SCOV); }
-ray_t* ray_wsum_fn(ray_t* x, ray_t* y) { return agg_pair_vec(x, y, OP_WSUM); }
+static ray_t* wsum_dict(ray_t* a, ray_t* b) {
+    if (!a || !b || a->type != RAY_DICT || b->type != RAY_DICT)
+        return ray_error("type", "wsum expects two numeric vectors or two dicts, got %s and %s",
+                         a ? ray_type_name(a->type) : "null",
+                         b ? ray_type_name(b->type) : "null");
+    ray_t* ak = ray_dict_keys(a);
+    ray_t* av = ray_dict_vals(a);
+    int64_t an = ak->len;
+    ray_t* bk = ray_dict_keys(b);
+    ray_t* bv = ray_dict_vals(b);
+    int64_t bn = bk->len;
+    if (an == 0 || bn == 0) return ray_f64(0.0);
+    if (ak->type != bk->type)
+        return ray_error("type", "wsum: dictionary key types must match, got %s and %s",
+                         ray_type_name(ak->type), ray_type_name(bk->type));
+    bool aligned = false;
+    if (an == bn) {
+        ray_t* same = ray_identical_fn(ak, bk);
+        if (!same || RAY_IS_ERR(same)) return same ? same : ray_error("oom", NULL);
+        aligned = same->b8;
+        ray_release(same);
+    }
+    ray_t* matches = aligned ? NULL : ray_find_fn(bk, ak);
+    if (!aligned && (!matches || RAY_IS_ERR(matches)))
+        return matches ? matches : ray_error("oom", NULL);
+    const int64_t* mdata = matches ? (const int64_t*)ray_data(matches) : NULL;
+    double sxy = 0.0;
+    for (int64_t i = 0; i < an; i++) {
+        if ((i & 0xFFFF) == 0 && ray_interrupted()) {
+            if (matches) ray_release(matches);
+            return ray_error("cancel", "interrupted");
+        }
+        int64_t j = aligned ? i : mdata[i];
+        if (j == NULL_I64) continue;
+        int la = 0, ra = 0;
+        ray_t* lv = (av->type == RAY_LIST) ? ((ray_t**)ray_data(av))[i] : collection_elem(av, i, &la);
+        ray_t* rv = (bv->type == RAY_LIST) ? ((ray_t**)ray_data(bv))[j] : collection_elem(bv, j, &ra);
+        if (!lv || RAY_IS_ERR(lv) || !rv || RAY_IS_ERR(rv)) {
+            ray_t* e = (lv && RAY_IS_ERR(lv)) ? lv : (rv && RAY_IS_ERR(rv)) ? rv : ray_error("oom", NULL);
+            if (lv && lv != e && la) ray_release(lv);
+            if (rv && rv != e) { if (RAY_IS_ERR(rv)) ray_error_free(rv); else if (ra) ray_release(rv); }
+            if (matches) ray_release(matches);
+            return e;
+        }
+        if (!is_numeric(lv) || !is_numeric(rv)) {
+            const char* bad = ray_type_name(!is_numeric(lv) ? lv->type : rv->type);
+            if (la) ray_release(lv);
+            if (ra) ray_release(rv);
+            if (matches) ray_release(matches);
+            return ray_error("type", "wsum: dict values must be numeric, got %s", bad);
+        }
+        if (!RAY_ATOM_IS_NULL(lv) && !RAY_ATOM_IS_NULL(rv))
+            sxy += as_f64(lv) * as_f64(rv);
+        if (la) ray_release(lv);
+        if (ra) ray_release(rv);
+    }
+    if (matches) ray_release(matches);
+    return ray_f64(ray_f64_fin(sxy));
+}
+
+ray_t* ray_wsum_fn(ray_t* x, ray_t* y) {
+    if ((x && x->type == RAY_DICT) || (y && y->type == RAY_DICT)) return wsum_dict(x, y);
+    return agg_pair_vec(x, y, OP_WSUM);
+}
 ray_t* ray_wavg_fn(ray_t* x, ray_t* y) { return agg_pair_vec(x, y, OP_WAVG); }

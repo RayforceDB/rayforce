@@ -6,16 +6,24 @@ All numeric, logical, aggregation, ordering, generation, and higher-order operat
 
 Arithmetic operations work on scalars and auto-map element-wise over vectors. Numeric typed-vector calls and query expressions lower to morsel-based DAG kernels where available.
 
-### Dictionary multiplication
+### Dictionary arithmetic
 
-`*` multiplies dictionary values by key. The result contains the left keys in
-order, followed by keys found only on the right. A missing value is treated as
-`1`. A numeric, time, or timespan scalar multiplies every value on either side. Values use the
-usual multiplication and null rules, including nested collections.
+`+`, `-`, `*`, `/`, `div`, and `%` operate on dictionary values by key in $O(n)$
+time. The result contains the left keys in order, followed by keys found only
+on the right. Missing values use `0` for `+` and `-`, and `1` for `*`, `/`,
+`div`, and `%`. Compatible scalars apply to every value on either side. Values
+use the usual arithmetic and null rules, including nested collections.
+
+`wsum` computes the weighted sum over matching keys of two dictionaries (skipping
+null pairs), and `sum` reduces a non-empty list of dictionaries with `+`.
 
 ```lisp
-(* (dict [a b] [1 2]) (dict [b c] [4 3]))  ;; {a:1 b:8 c:3}
-(* 2 (dict [a b] [1 2]))                    ;; {a:2 b:4}
+(+ (dict [a b] [1 2]) (dict [b c] [4 3]))     ;; {a:1 b:6 c:3}
+(- (dict [a b] [1 2]) (dict [b c] [4 3]))     ;; {a:1 b:-2 c:-3}
+(* (dict [a b] [1 2]) (dict [b c] [4 3]))     ;; {a:1 b:8 c:3}
+(* 2 (dict [a b] [1 2]))                       ;; {a:2 b:4}
+(wsum (dict [a b] [2 3]) (dict [b c] [4 5]))  ;; 12.0
+(sum (list {a:1 b:2} {b:3 c:4}))              ;; {a:1 b:5 c:4}
 ```
 
 ### Result types { #result-types }

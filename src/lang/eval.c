@@ -3776,7 +3776,9 @@ ray_t* atomic_map_binary_op(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, 
     return atomic_map_binary_op_c(fn, dag_opcode, left, right);
 }
 static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
-    if (fn == ray_mul_fn && left && right && !RAY_IS_ERR(left) && !RAY_IS_ERR(right) &&
+    if ((fn == ray_add_fn || fn == ray_sub_fn || fn == ray_mul_fn ||
+         fn == ray_div_fn || fn == ray_idiv_fn || fn == ray_mod_fn) &&
+        left && right && !RAY_IS_ERR(left) && !RAY_IS_ERR(right) &&
         (left->type == RAY_DICT || right->type == RAY_DICT))
         return fn(left, right);
     if (fn == ray_eq_fn && left && right && !RAY_IS_ERR(left) && !RAY_IS_ERR(right) &&
