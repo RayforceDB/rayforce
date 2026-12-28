@@ -3359,6 +3359,67 @@ case. Use `(count 7)` for a single value of `1`.
 To reduce the inner value only once, you can also select it alone and
 apply the outer function to the resulting one-element column.
 
+Arithmetic **between** the two reductions spreads the same way
+([#3325](https://github.com/RayforceDB/rayforce/issues/3325)). The inner
+expression can combine direct aggregates and numeric literals with
+`+`, `-`, `*` and `/`. The outer reduction sees a scalar result once per
+kept row.
+
+For example, over `v` = `[1 2 3 4]`, `(sum (+ 0 (sum v)))` gives
+`40` and `(sum (* 2 (sum v)))` gives `80`, alone or beside `k: 7`.
+With `where: (> v 2)` they give `14` and `28`. Both sums give `0` when
+no rows pass. Beside a column like `w: v`, each kept row gets the same
+answer and an empty selection has no output rows. A row-dependent
+operand still reads each row's value. For example, `(sum (+ (sum v) v))`
+adds `10` to each of the four values and gives `50`.
+
+**BREAKING CHANGE (#3325).** Beside a literal like `k: 7` or a column like
+`w: v`, these sums previously gave `10` and `20`. Beside another aggregate
+like `s: (sum v)`, they already gave `40` and `80`.
+To keep `10` and `20`, drop the outer sum and write `(+ 0 (sum v))` or
+`(* 2 (sum v))`.
+
+The row count applies only once. In `(sum (+ (sum v) (sum 1)))`, the
+inner `(sum 1)` contributes `1`, so the outer sum gives `44` even beside
+`w: v`. The same holds for `(sum [1])` in place of `(sum 1)`.
+For the previous result of `11` beside `k: 7`, write `(+ (sum v) 1)`.
+For the previous `14` beside `w: v`, write `(+ (sum v) (count v))`.
+
+When the arithmetic under an outer `sum` contains an `enlist` constructor
+and reads a column, the **whole expression** runs on each kept row, as it
+does when the `sum` is the only output.
+For example, `(sum (+ 0 (sum (first (enlist v)))))` sums `v` once.
+In `(sum (+ (sum v) (sum (enlist 1))))`, each row contributes its
+value of `v` plus one. A null plus one is null, so the outer sum skips
+that row. With `v` = `[0Nl 0Nl 0Nl 4]` the result is `5`. With
+`[1 2 3 4]` it is `14`, or `9` with `where: (> v 2)`. Beside a literal
+or column the latter two results were previously `11` and `8`.
+To add one just once, write `(+ (sum v) 1)`.
+
+A free vector as long as the table counts as a column here, one value
+per row. With `B` = `[1 2 3 4]`, `(sum (+ (sum (enlist 1)) (sum B)))`
+gives `14`, or `9` with `where: (> v 2)`, in every layout. Beside a
+literal or column it previously gave `11` and `8`; for those, write
+`(+ (sum B) 1)`. A free vector of any other length is one value for every
+row. With `[7 8 9]` in place of `B`, the result is `25` per kept row.
+
+Beside a literal or column, the operands of such an expression are
+checked in order, for any column type, even when no row is kept. A part
+that reads no column is evaluated once, and the sum of a column that
+cannot be summed, such as SYM or DATE, raises `type` as before. With
+`where: (> v 9)` beside `k: 7`, `(sum (+ (sum v) (sum (enlist 'x))))`
+raises `type` and an unknown name raises `name`, as they do with kept
+rows. With a SYM column `v`, `(sum (+ (sum v) (sum (enlist unknown))))`
+raises `type`, the first operand's error. When the `sum` is the only
+output, or sits only beside other aggregates, an empty selection
+currently gives `0` instead, and the SYM example raises `name`.
+
+An explicit singleton vector such as the result of `(first (enlist [2]))`
+stays a vector, so `(sum (+ 0 (first (enlist [2]))))` gives `2`.
+This does not generalize to a singleton cell read from a LIST column.
+With `l` = `(list [2] [3 4] [4] [5])`, `(sum (+ 0 (first l)))` currently
+gives `8` alone and `2` beside `k: 7`.
+
 For outer `count` and `prod`, arithmetic **inside** the reduction also
 spreads an atom when it combines inner reductions
 ([#3337](https://github.com/RayforceDB/rayforce/issues/3337)).
@@ -3431,9 +3492,10 @@ beside `k: 7` or `w: v` were `0Nf`, the sample variance of one value, and
 those now, select the arithmetic alone and apply the reducer to the
 one-element column, or use the selected value itself.
 
-The direct nesting rule does not extend to arithmetic **outside** the
-reduction, an `if` or a helper. For example, `(+ 1 (sum (sum v)))` gives `11` over those
-four rows. With `(set tot (fn [x] (sum x)))` and a sibling `k: 7`,
+These rules do not extend to arithmetic **outside** both reductions, an
+`if` or a helper. For example, `(+ 1 (sum (sum v)))` gives `11` and
+`(+ 0 (sum (sum v)))` gives `10` over those four rows. With
+`(set tot (fn [x] (sum x)))` and a sibling `k: 7`,
 `(sum (tot [2 3]))` and `(tot (sum [2 3]))` both give `5`, while
 `(sum (sum [2 3]))` gives `20`.
 
@@ -3491,7 +3553,8 @@ When no rows pass, `(max (count v))` alone gives `0Nl`, but beside
 `k: 7` it gives `0`. Likewise, `avg` and `first` of that count give
 `0.0` and `0` beside the scalar instead of their empty-column nulls.
 
-A scalar argument such as `1` in `(sum 1)` stands for every kept row.
+Outside the arithmetic between reductions described above, a scalar
+argument such as `1` in `(sum 1)` stands for every kept row.
 Such a plain scalar still spreads inside arithmetic or an `if` and beside
 outputs that read the rows
 ([#2005](https://github.com/RayforceDB/rayforce/issues/2005)): with `c`

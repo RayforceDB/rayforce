@@ -1193,7 +1193,8 @@ ray_op_t* graph_alloc_node(ray_graph_t* g);
  * predicate without going through the full select planner. */
 ray_op_t* compile_expr_dag(ray_graph_t* g, ray_t* expr);
 
-/* Only a mixed keyless projection can mark its outer unary reduction.
+/* A mixed keyless projection marks its outer reduction and, when present,
+ * the arithmetic root whose scalar result it needs (#3325).
  * pad[0] holds OP_RUN_TYPE. Nodes start zeroed. */
 #define OP_NESTED_SPREAD(op) ((op)->pad[1])
 ray_t* select_nested_reduce(uint16_t op, ray_t* x, int64_t n);
