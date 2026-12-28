@@ -157,8 +157,10 @@
 (rm "[-9223372036854775808 1h]") -- "read-value: literal out of range for its type at byte 1"
 ;; without a suffix it stays the existing I64 null
 (repr [-9223372036854775808 1]) -- "[0Nl 1]"
-;; nested containers name their type
-(em "[(list 1) 1h]") -- "parse: vector element 0 (LIST) conflicts with suffix 'h'"
+;; non-atoms get list/enlist guidance before suffix conversion
+(em "[(cos 0) 2h]") -- "parse: vector literal holds unevaluated atoms only; use (list ...) or (enlist ...) for expressions or nested values"
+(em "[[1 2] 2i]") -- "parse: vector literal holds unevaluated atoms only; use (list ...) or (enlist ...) for expressions or nested values"
+(em "[{a:1} 2e]") -- "parse: vector literal holds unevaluated atoms only; use (list ...) or (enlist ...) for expressions or nested values"
 ;; read-value names the offending element's byte
 (rm "[1 2 1.5 3h]") -- "read-value: vector element 2 is a float literal; suffix 'h' needs integers at byte 5"
 (rm "[1 2 1e39 3e]") -- "read-value: vector element 2 out of range for suffix 'e' at byte 5"
