@@ -1,0 +1,50 @@
+;; Multi-statement pure functions, pure closures, and static type folding in DAG queries.
+
+;; 1. Sequential `let` statements in pure helpers (select, where:, update, by:).
+(set pcl_cosh (fn [x] (let a (abs x)) (let h (exp (* 0.5 a))) (let he (* (* 0.5 h) h)) (+ he (/ 0.25 he))))
+(set pcl_t (table [k v] (list [1 1 2 2] [0.0 1.0 -1.0 0Nf])))
+(set pcl_want (map pcl_cosh [0.0 1.0 -1.0 0Nf]))
+(at (select {r: (pcl_cosh v) from: pcl_t}) 'r) -- (as 'F64 pcl_want)
+(at (update {r: (pcl_cosh v) from: pcl_t}) 'r) -- (as 'F64 pcl_want)
+(at (select {v: v from: pcl_t where: (> (pcl_cosh v) 1.2)}) 'v) -- [1.0 -1.0]
+(set pcl_t_n (table [k v] (list [1 1 2] [0.0 1.0 -1.0])))
+(< (abs (- (at (xasc (select {s: (sum (pcl_cosh v)) from: pcl_t_n by: k}) 'k) 's) (as 'F64 (list (+ 1.0 (pcl_cosh 1.0)) (pcl_cosh -1.0))))) 1e-14) -- [true true]
+
+;; Sequential `let` shadowing the same local name.
+(set pcl_shadow (fn [x] (let y (+ x 1)) (let y (* y 2)) (+ y 1)))
+(at (select {r: (pcl_shadow v) from: (table [v] (enlist [0 1 5]))}) 'r) -- [3 5 13]
+
+;; Inline multi-statement lambda in select and where:.
+(at (select {r: ((fn [x] (let y (+ x 1)) (* y y)) v) from: (table [v] (enlist [1 2 3]))}) 'r) -- [4 9 16]
+(at (select {v: v from: (table [v] (enlist [1 2 3])) where: (> ((fn [x] (let y (+ x 1)) (* y y)) v) 5)}) 'v) -- [2 3]
+
+;; Multi-statement `(do (let ...) ... expr)` inside a helper.
+(set pcl_do_helper (fn [x] (do (let a (* x 2)) (let b (+ a 3)) (* b b))))
+(at (select {r: (pcl_do_helper v) from: (table [v] (enlist [0 1 2]))}) 'r) -- [9 25 49]
+
+;; 2. Pure closures in where: and select, including captured builtins beating
+;;    global rebinding and table columns of the same name.
+(set pcl_clo (do (let k 2.0) (let mul *) (fn [x] (let y (+ x k)) (mul y y))))
+(at (select {r: (pcl_clo v) from: (table [v] (enlist [1.0 2.0 3.0]))}) 'r) -- [9.0 16.0 25.0]
+(at (select {v: v from: (table [v] (enlist [1.0 2.0 3.0])) where: (> (pcl_clo v) 10.0)}) 'v) -- [2.0 3.0]
+
+(set pcl_exp_clo (do (let e exp) (fn [x] (e x))))
+(set pcl_saved_exp exp)
+(set exp neg)
+(at (select {v: v from: (table [v] (enlist [-1.0 0.0 1.0])) where: (> (pcl_exp_clo v) 1.5)}) 'v) -- [1.0]
+(set exp pcl_saved_exp)
+(at (select {v: v from: (table [exp v] (list [9 9 9] [-1.0 0.0 1.0])) where: (> (pcl_exp_clo v) 1.5)}) 'v) -- [1.0]
+
+;; 3. Static (type x) / (== ...) / (in ...) / constant-if folding inside helpers.
+(set pcl_lift (do (let ty type) (let eq ==) (let mem in) (let cast as) (let isnull nil?) (let err raise) (let core (fn [x] (let a (abs x)) (let h (exp (* 0.5 a))) (let he (* (* 0.5 h) h)) (+ he (/ 0.25 he)))) (fn [x] (let kind (ty x)) (if (mem kind ['f64 'F64]) (if (isnull x) 0Nf (core x)) (if (mem kind ['b8 'u8 'i16 'i32 'i64 'f32 'B8 'U8 'I16 'I32 'I64 'F32]) (do (let fx (cast 'F64 x)) (if (isnull fx) 0Nf (core fx))) (err "expected numeric"))))))
+(nil? (at (select {r: (pcl_lift v) from: (table [v] (enlist [0.0 0Nf]))}) 'r)) -- [false true]
+(at (select {r: (pcl_lift v) from: (table [v] (enlist (as 'I32 [0 0Ni])))}) 'r) -- [1.0 0Nf]
+(at (select {r: (pcl_lift v) from: (table [v] (enlist (as 'F32 [0.0 0Ne])))}) 'r) -- [1.0 0Nf]
+(< (abs (- (at (select {r: (pcl_lift v) from: (table [v] (enlist [false true]))}) 'r) (as 'F64 (list 1.0 (pcl_cosh 1.0))))) 1e-14) -- [true true]
+(at (select {v: v from: (table [v] (enlist [0.0 1.0 -1.0])) where: (> (pcl_lift v) 1.2)}) 'v) -- [1.0 -1.0]
+(try (select {r: (pcl_lift v) from: (table [v] (enlist ["a" "b"]))}) (fn [e] e)) -- "expected numeric"
+
+;; 4. Non-inlinable closure capturing a vector falls back cleanly.
+(set pcl_vec_clo (do (let arr [10 20]) (fn [x] (+ x (first arr)))))
+(at (select {r: (pcl_vec_clo v) from: (table [v] (enlist [1 2 3]))}) 'r) -- [11 12 13]
+(at (select {v: v from: (table [v] (enlist [1 2 3])) where: (> (pcl_vec_clo v) 11)}) 'v) -- [2 3]
