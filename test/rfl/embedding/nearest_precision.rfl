@@ -1,0 +1,53 @@
+;; The two distances sort identically even if rounding swaps their IDs.
+(set V (list [1.0 0.0] [1.00000001 0.0]))
+(set T (table [id vec] (list [0 1] V)))
+(set Q [1.00000001 0.0])
+(set K (.emb.knn V Q 2 'l2))
+(at K '_rowid) -- [1 0]
+(set R (select {from: T nearest: (.emb.knn vec Q 'l2) take: 2 id: id d: _dist}))
+(at R 'id) -- (at K '_rowid)
+(at R 'd) -- (at K '_dist)
+(at (at R 'd) 0) -- 0.0
+(> (at (at R 'd) 1) 0.0) -- true
+(at (at (select {from: T nearest: (.emb.knn vec Q 'l2) take: 1}) 'id) 0) -- 1
+
+;; Prepend a distant row so the filter keeps IDs 1 and 2.
+(set W (list [2.0 0.0] [1.0 0.0] [1.00000001 0.0]))
+(set U (table [id vec] (list [0 1 2] W)))
+(set K (.emb.knn W Q 2 'l2))
+(at K '_rowid) -- [2 1]
+(set R (select {from: U where: (> id 0) nearest: (.emb.knn vec Q 'l2) take: 2 id: id d: _dist}))
+(at R 'id) -- (at K '_rowid)
+(at R 'd) -- (at K '_dist)
+(at (at R 'd) 0) -- 0.0
+(> (at (at R 'd) 1) 0.0) -- true
+(at (at (select {from: U where: (> id 0) nearest: (.emb.knn vec Q 'l2) take: 1}) 'id) 0) -- 2
+
+;; Integer inputs also have a double representation. Only an explicit
+;; cast should lose the low bit at 2^24.
+(set I (table [id vec] (list [0 1] (list [16777216 0] [16777217 0]))))
+(set IQ [16777217 0])
+(at (select {from: I nearest: (.emb.knn vec IQ 'l2) take: 2}) 'id) -- [1 0]
+(at (select {from: I nearest: (.emb.knn vec (as 'I32 IQ) 'l2) take: 2}) 'id) -- [1 0]
+(at (select {from: I nearest: (.emb.knn vec (as 'F32 IQ) 'l2) take: 2}) 'id) -- [0 1]
+(at (select {from: T nearest: (.emb.knn vec (as 'F32 Q) 'l2) take: 2}) 'id) -- [0 1]
+(set F (table [id vec] (list [0 1] (map (fn [x] (as 'F32 x)) V))))
+(at (select {from: F nearest: (.emb.knn vec Q 'l2) take: 2 d: _dist}) 'd) -- [0.0 0.0]
+
+;; Errors after preparing a temporary query, during planning and execution.
+(select {from: T nearest: (.emb.knn vec (+ Q 0.0) 'bad)}) !- domain
+(select {from: T nearest: (.emb.knn vec [1.0 2.0 3.0] 'l2)}) !- type
+
+;; Cross the parallel scan threshold with the only exact match in the
+;; second partition, after 2048 rows that tie with it at float precision.
+(.sys.exec "rm -rf /tmp/rfl_nearest_precision")
+(set P0 (take [1.0 0.0] 32))
+(set P1 (take Q 32))
+(set A (table [id vec] (list (til 2048) (take (enlist P0) 2048))))
+(set B (table [id vec] (list [2048 2049] (list P1 P0))))
+(.db.splayed.set "/tmp/rfl_nearest_precision/2024.01.01/t/" A "/tmp/rfl_nearest_precision/.sym")
+(.db.splayed.set "/tmp/rfl_nearest_precision/2024.01.02/t/" B "/tmp/rfl_nearest_precision/.sym")
+(set P (.db.parted.get "/tmp/rfl_nearest_precision/" 't))
+(at (select {from: P nearest: (.emb.knn vec P1 'l2) take: 2}) 'id) -- [2048 0]
+(at (select {from: P where: (> id 0) nearest: (.emb.knn vec P1 'l2) take: 2}) 'id) -- [2048 1]
+(.sys.exec "rm -rf /tmp/rfl_nearest_precision")

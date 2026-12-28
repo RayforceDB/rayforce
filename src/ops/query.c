@@ -77865,6 +77865,7 @@ typedef struct {
     ray_t* selection;   /* the WHERE selection kept past the graph that owns
                          * it: count(distinct) scatter or fallback first/last */
     group_filter_t filter;
+    emb_query_t exact_query;  /* borrowed by the KNN node until execution finishes */
     ray_t* by_syms;     /* by: rewritten into an owned symbol vector (a by-dict,
                          * a quoted key symbol); by_expr points into it */
     /* The rewritten wrappers of a select by:'s outputs that call around an
@@ -80054,6 +80055,7 @@ static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
         ray_release(own.filter.compact);
     }
     if (own.filter.capture.selection) ray_release(own.filter.capture.selection);
+    if (own.exact_query.d) emb_query_drop(&own.exact_query);
     if (own.selection) ray_release(own.selection);
     if (own.by_syms) ray_release(own.by_syms);
     if (own.deferred) ray_release(own.deferred);
@@ -82174,7 +82176,7 @@ by_dict_done:
      * filter feeds the rerank executor directly.  `take k` becomes the
      * target result count; the rerank executor handles the take internally
      * so the bottom-of-function take block is skipped when nearest is set. */
-    float* nearest_query_owned = NULL;   /* freed after ray_execute below */
+    float* nearest_query_owned = NULL;   /* ANN only, freed after ray_execute below */
     ray_t* nearest_handle_owned = NULL;  /* HNSW handle kept alive for the
                                           * DAG's lifetime; released after
                                           * ray_execute.  Without this, an
@@ -82242,32 +82244,40 @@ by_dict_done:
             scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("length", "nearest: query vector is empty");
         }
 
-        /* Copy query into a fresh float[] that the DAG op borrows; freed
-         * after ray_execute completes. */
-        nearest_query_owned = (float*)ray_calloc_raw((size_t)dim * sizeof(float));
-        if (!nearest_query_owned) {
-            ray_release(qvec);
-            ray_graph_free(g); ray_release(tbl);
-            scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
-        }
-        switch (qvec->type) {
-            case RAY_F32:
-                memcpy(nearest_query_owned, ray_data(qvec), (size_t)dim * sizeof(float));
-                break;
-            case RAY_F64: {
-                double* s = (double*)ray_data(qvec);
-                for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
-                break;
+        /* Prepare both widths once for exact search. The select owns the
+         * backing block on every exit, including errors building the plan. */
+        if (head->i64 == knn_sym_id) {
+            if (!emb_query_init(&own->exact_query, qvec, dim)) {
+                ray_release(qvec);
+                ray_graph_free(g); ray_release(tbl);
+                scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
             }
-            case RAY_I32: {
-                int32_t* s = (int32_t*)ray_data(qvec);
-                for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
-                break;
+        } else if (head->i64 == ann_sym_id) {
+            nearest_query_owned = (float*)ray_calloc_raw((size_t)dim * sizeof(float));
+            if (!nearest_query_owned) {
+                ray_release(qvec);
+                ray_graph_free(g); ray_release(tbl);
+                scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("oom", NULL);
             }
-            case RAY_I64: {
-                int64_t* s = (int64_t*)ray_data(qvec);
-                for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
-                break;
+            switch (qvec->type) {
+                case RAY_F32:
+                    memcpy(nearest_query_owned, ray_data(qvec), (size_t)dim * sizeof(float));
+                    break;
+                case RAY_F64: {
+                    double* s = (double*)ray_data(qvec);
+                    for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
+                    break;
+                }
+                case RAY_I32: {
+                    int32_t* s = (int32_t*)ray_data(qvec);
+                    for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
+                    break;
+                }
+                case RAY_I64: {
+                    int64_t* s = (int64_t*)ray_data(qvec);
+                    for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
+                    break;
+                }
             }
         }
         ray_release(qvec);
@@ -82328,7 +82338,6 @@ by_dict_done:
         } else if (head->i64 == knn_sym_id) {
             ray_t* col_expr = nlist[1];
             if (col_expr->type != -RAY_SYM) {
-                ray_free_raw(nearest_query_owned);
                 ray_graph_free(g); ray_release(tbl);
                 scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("type",
                     "nearest (.emb.knn): first arg must be an unquoted column name");
@@ -82343,16 +82352,14 @@ by_dict_done:
                     else if (mid == ray_sym_find("ip", 2))     metric = RAY_HNSW_IP;
                     else if (mid == ray_sym_find("cosine", 6)) metric = RAY_HNSW_COSINE;
                     else {
-                        ray_free_raw(nearest_query_owned);
                         ray_graph_free(g); ray_release(tbl);
                         scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("domain",
                             "nearest (.emb.knn): metric must be 'cosine, 'l2, or 'ip");
                     }
                 }
             }
-            root = ray_knn_rerank(g, root, col_sym, nearest_query_owned, dim, k_req, metric);
+            root = ray_knn_rerank_prepared(g, root, col_sym, &own->exact_query, k_req, metric);
         } else {
-            ray_free_raw(nearest_query_owned);
             ray_graph_free(g); ray_release(tbl);
             scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("domain",
                 "nearest: expected `.emb.ann` or `.emb.knn` as the first element");

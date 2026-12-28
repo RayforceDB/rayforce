@@ -817,6 +817,7 @@ typedef struct ray_op_ext {
             int32_t   metric;         /* ray_hnsw_metric_t — KNN variant only */
             int64_t   k;              /* target result count from `take` */
             int32_t   ef_search;      /* ANN only */
+            const struct emb_query* prepared; /* borrowed for exact search, NULL for float callers */
         } rerank;
         struct {  /* OP_PIVOT */
             uint32_t*   index_cols;   /* OP_SCAN node ids for index columns */

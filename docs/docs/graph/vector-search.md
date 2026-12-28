@@ -50,6 +50,8 @@ Four direct builtins. All accept either *two vectors* (returning a scalar) or *a
 ; └────────┴───────┘
 ```
 
+Exact `nearest: (.emb.knn …)` uses the same query precision as standalone `.emb.knn`, including after a filter. F64 and integer rows use double-precision query values. F32 rows use the float kernel. Casting the query to F32 rounds its values before the search and can change which row is closest.
+
 ## HNSW Indexes
 
 Build a hierarchical navigable small-world graph over an embedding column for sub-linear nearest-neighbour queries. All three metrics are indexed natively and the chosen metric persists through save/load.
