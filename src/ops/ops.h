@@ -683,6 +683,7 @@ static inline bool agg_is_truth_agg(uint16_t op) {
 #define RAY_WIN_COUNT         8
 #define RAY_WIN_LAG           9
 #define RAY_WIN_LEAD         10
+#define RAY_WIN_SHIFT_ZERO  (-1)
 #define RAY_WIN_FIRST_VALUE  11
 #define RAY_WIN_LAST_VALUE   12
 #define RAY_WIN_NTH_VALUE   13

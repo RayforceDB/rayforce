@@ -50,8 +50,16 @@
 (set prev lag)
 (prev [10 20 30 40] 2) -- [0Nl 0Nl 10 20]
 
-;; the count is a positive integer; the arguments are one or two
-(lag [1 2 3] 0) !- range
+;; the count is a non-negative integer; zero returns the input unchanged
+(lag [1 2 3] 0) -- [1 2 3]
+(lead [1 2 3] 0) -- [1 2 3]
+(lag 5 0) !- type
+(lag ["a" "b"] 0) -- ["a" "b"]
+(lag (list 1 "a") 0) -- (list 1 "a")
+(at (select {from: T x: (lag v 0)}) 'x) -- [1 2 3 4 5]
+(at (select {from: T x: (lead v 0)}) 'x) -- [1 2 3 4 5]
+(at (window {from: T funcs: {x: (lag v 0)}}) 'x) -- [1 2 3 4 5]
+(at (window {from: T funcs: {x: (lead v 0)}}) 'x) -- [1 2 3 4 5]
 (lead [1 2 3] -1) !- range
 (lag [1 2 3] 1.5) !- domain
 (lag [1 2 3] 0Nl) !- domain
@@ -68,7 +76,7 @@
 (lead (list 1 "a" [2 3]) 2) -- (list [2 3] null null)
 (lag [10 20 30 40] (sum [1 1])) -- [0Nl 0Nl 10 20]
 (lead (reverse [10 20 30 40]) (first (reverse [1 2]))) -- [20 10 0Nl 0Nl]
-(lag [10 20 30 40] (sum [1 -1])) !- range
+(lag [10 20 30 40] (sum [1 -1])) -- [10 20 30 40]
 (lag [10 20 30 40] (reverse [1 2])) !- domain
 ;; a LIST column in a select, whole, under where: and under by:, as (lag (lag l))
 (set LT (table [k l] (list [1 1 2 2] (list [2 3] "x" 1 'q))))

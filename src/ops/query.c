@@ -39656,6 +39656,7 @@ static __attribute__((noinline)) ray_t* window_run(ray_t** args, int64_t n) {
                 ray_graph_free(g); ray_release(tbl);
                 return err;
             }
+            if (func_params[fi] == 0) func_params[fi] = RAY_WIN_SHIFT_ZERO;
         }
 
         /* Input column name */
