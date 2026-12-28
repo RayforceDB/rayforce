@@ -10,7 +10,7 @@ Arithmetic operations work on scalars and auto-map element-wise over vectors. Nu
 
 `*` multiplies dictionary values by key. The result contains the left keys in
 order, followed by keys found only on the right. A missing value is treated as
-`1`. A numeric scalar multiplies every value on either side. Values use the
+`1`. A numeric, time, or timespan scalar multiplies every value on either side. Values use the
 usual multiplication and null rules, including nested collections.
 
 ```lisp

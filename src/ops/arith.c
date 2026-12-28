@@ -244,84 +244,329 @@ ray_t* ray_sub_fn(ray_t* a, ray_t* b) {
     return make_typed_int(rt, (int64_t)((uint64_t)la - (uint64_t)lb));
 }
 
+static bool dict_mul_scalar_ok(ray_t* x) {
+    return is_numeric(x) || x->type == -RAY_TIMESPAN || x->type == -RAY_TIME;
+}
+
+static inline ray_t* mul_dict_cell(ray_t* left, ray_t* right) {
+    if (!left || !right) return ray_error("type", "cannot multiply missing value");
+    if (is_collection(left) || is_collection(right))
+        return atomic_map_binary_op(ray_mul_fn, OP_MUL, left, right);
+    return ray_mul_fn(left, right);
+}
+
+static inline ray_t* mul_dict_elem(ray_t* vals, int64_t idx, int* alloc) {
+    if (vals->type == RAY_LIST) {
+        *alloc = 0;
+        return ((ray_t**)ray_data(vals))[idx];
+    }
+    return collection_elem(vals, idx, alloc);
+}
+
+static ray_t* multiply_dict_scalar(ray_t* dict, ray_t* scalar, bool left_dict) {
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    int64_t n = keys->len;
+    if (n == 0) {
+        ray_retain(dict);
+        return dict;
+    }
+    if (vals->type != RAY_LIST) {
+        ray_t* out_vals = left_dict
+            ? atomic_map_binary_op(ray_mul_fn, OP_MUL, vals, scalar)
+            : atomic_map_binary_op(ray_mul_fn, OP_MUL, scalar, vals);
+        if (!out_vals || RAY_IS_ERR(out_vals))
+            return out_vals ? out_vals : ray_error("oom", NULL);
+        ray_retain(keys);
+        return ray_dict_new(keys, out_vals);
+    }
+    ray_t* out_vals = ray_alloc((size_t)n * sizeof(ray_t*));
+    if (!out_vals || RAY_IS_ERR(out_vals))
+        return out_vals ? out_vals : ray_error("oom", NULL);
+    out_vals->type = RAY_LIST;
+    out_vals->len = 0;
+    ray_t** vslots = (ray_t**)ray_data(vals);
+    ray_t** dst = (ray_t**)ray_data(out_vals);
+    for (int64_t i = 0; i < n; i++) {
+        if ((i & 0xFFFF) == 0 && ray_interrupted()) {
+            out_vals->len = i;
+            ray_release(out_vals);
+            return ray_error("cancel", "interrupted");
+        }
+        ray_t* left = left_dict ? vslots[i] : scalar;
+        ray_t* right = left_dict ? scalar : vslots[i];
+        ray_t* r = mul_dict_cell(left, right);
+        if (!r || RAY_IS_ERR(r)) {
+            out_vals->len = i;
+            ray_release(out_vals);
+            return r ? r : ray_error("oom", NULL);
+        }
+        dst[i] = r;
+    }
+    out_vals->len = n;
+    ray_retain(keys);
+    return ray_dict_new(keys, out_vals);
+}
+
 static ray_t* multiply_dict(ray_t* a, ray_t* b) {
     if (RAY_UNLIKELY(ray_stack_short()))
         return ray_error("limit", "value nested too deep for this thread's stack");
+    if (!a || !b)
+        return ray_error("type", "cannot multiply missing operand");
     bool left_dict = a->type == RAY_DICT;
     bool right_dict = b->type == RAY_DICT;
-    if ((!left_dict && !is_numeric(a)) || (!right_dict && !is_numeric(b)))
-        return ray_error("type", "multiply: dictionary operand requires a numeric scalar or dictionary");
-
-    ray_t* combined;
-    if (left_dict && right_dict) combined = ray_dict_merge(a, b);
-    else {
-        combined = left_dict ? a : b;
-        ray_retain(combined);
+    if (!left_dict || !right_dict) {
+        ray_t* scalar = left_dict ? b : a;
+        if (!dict_mul_scalar_ok(scalar))
+            return ray_error("type", "multiply: dictionary operand requires a numeric, time, or timespan scalar or dictionary");
+        return multiply_dict_scalar(left_dict ? a : b, scalar, left_dict);
     }
-    if (!combined || RAY_IS_ERR(combined)) return combined ? combined : ray_error("oom", NULL);
 
-    ray_t* keys = ray_dict_keys(combined);
-    ray_t* values = ray_list_new(keys->len);
-    if (!values || RAY_IS_ERR(values)) {
-        ray_release(combined);
-        return values ? values : ray_error("oom", NULL);
+    ray_t* ak = ray_dict_keys(a);
+    ray_t* av = ray_dict_vals(a);
+    int64_t an = ak->len;
+    ray_t* bk = ray_dict_keys(b);
+    ray_t* bv = ray_dict_vals(b);
+    int64_t bn = bk->len;
+
+    if (an == 0 && bn == 0) {
+        ray_retain(a);
+        return a;
     }
-    for (int64_t i = 0; i < keys->len; i++) {
-        int allocated = 0;
-        ray_t* key = collection_elem(keys, i, &allocated);
-        if (!key || RAY_IS_ERR(key)) {
-            ray_release(values);
-            ray_release(combined);
-            return key ? key : ray_error("oom", NULL);
+    if (an == 0 || bn == 0) {
+        ray_t* one = ray_i64(1);
+        if (!one || RAY_IS_ERR(one)) return one ? one : ray_error("oom", NULL);
+        ray_t* r = multiply_dict_scalar(an == 0 ? b : a, one, bn == 0);
+        ray_release(one);
+        return r;
+    }
+    if (ak->type != bk->type)
+        return ray_error("type", "multiply: dictionary key types must match, got %s and %s",
+                         ray_type_name(ak->type), ray_type_name(bk->type));
+
+    if (an == bn) {
+        ray_t* same = ray_identical_fn(ak, bk);
+        if (!same || RAY_IS_ERR(same)) return same ? same : ray_error("oom", NULL);
+        bool aligned = same->b8;
+        ray_release(same);
+        if (aligned) {
+            if (av->type != RAY_LIST && bv->type != RAY_LIST) {
+                ray_t* out_vals = atomic_map_binary_op(ray_mul_fn, OP_MUL, av, bv);
+                if (!out_vals || RAY_IS_ERR(out_vals))
+                    return out_vals ? out_vals : ray_error("oom", NULL);
+                ray_retain(ak);
+                return ray_dict_new(ak, out_vals);
+            }
+            ray_t* out_vals = ray_alloc((size_t)an * sizeof(ray_t*));
+            if (!out_vals || RAY_IS_ERR(out_vals))
+                return out_vals ? out_vals : ray_error("oom", NULL);
+            out_vals->type = RAY_LIST;
+            out_vals->len = 0;
+            ray_t** dst = (ray_t**)ray_data(out_vals);
+            for (int64_t i = 0; i < an; i++) {
+                if ((i & 0xFFFF) == 0 && ray_interrupted()) {
+                    out_vals->len = i;
+                    ray_release(out_vals);
+                    return ray_error("cancel", "interrupted");
+                }
+                int la = 0, ra = 0;
+                ray_t* left = mul_dict_elem(av, i, &la);
+                ray_t* right = mul_dict_elem(bv, i, &ra);
+                if (!left || RAY_IS_ERR(left) || !right || RAY_IS_ERR(right)) {
+                    ray_t* err = (left && RAY_IS_ERR(left)) ? left
+                               : (right && RAY_IS_ERR(right)) ? right
+                               : ray_error("oom", NULL);
+                    if (left && left != err && la) ray_release(left);
+                    if (right && right != err) {
+                        if (RAY_IS_ERR(right)) ray_error_free(right);
+                        else if (ra) ray_release(right);
+                    }
+                    out_vals->len = i;
+                    ray_release(out_vals);
+                    return err;
+                }
+                ray_t* r = mul_dict_cell(left, right);
+                if (la) ray_release(left);
+                if (ra) ray_release(right);
+                if (!r || RAY_IS_ERR(r)) {
+                    out_vals->len = i;
+                    ray_release(out_vals);
+                    return r ? r : ray_error("oom", NULL);
+                }
+                dst[i] = r;
+            }
+            out_vals->len = an;
+            ray_retain(ak);
+            return ray_dict_new(ak, out_vals);
         }
-        ray_t* left = left_dict ? ray_dict_get(a, key) : a;
-        ray_t* right = right_dict ? ray_dict_get(b, key) : b;
-        if (allocated) ray_release(key);
-        if ((left && RAY_IS_ERR(left)) || (right && RAY_IS_ERR(right))) {
-            ray_t* error = left && RAY_IS_ERR(left) ? left : right;
-            if (left_dict && left && left != error) ray_release(left);
-            if (right_dict && right && right != error) {
+    }
+
+    ray_t* matches = ray_find_fn(bk, ak);
+    if (!matches || RAY_IS_ERR(matches)) return matches ? matches : ray_error("oom", NULL);
+    ray_t* seen_blk = ray_alloc_zeroed((size_t)bn);
+    if (!seen_blk || RAY_IS_ERR(seen_blk)) {
+        ray_release(matches);
+        return seen_blk ? seen_blk : ray_error("oom", NULL);
+    }
+    uint8_t* seen = (uint8_t*)ray_data(seen_blk);
+    const int64_t* mdata = (const int64_t*)ray_data(matches);
+    int64_t matched = 0;
+    for (int64_t i = 0; i < an; i++) {
+        int64_t j = mdata[i];
+        if (j != NULL_I64 && j >= 0 && j < bn && !seen[j]) {
+            seen[j] = 1;
+            matched++;
+        }
+    }
+    int64_t extra_n = bn - matched;
+    int64_t out_n = an + extra_n;
+
+    ray_t* out_keys = NULL;
+    ray_t* added = NULL;
+    if (extra_n == 0) {
+        out_keys = ak;
+        ray_retain(out_keys);
+    } else {
+        added = ray_vec_new(RAY_I64, extra_n);
+        if (!added || RAY_IS_ERR(added)) {
+            ray_free(seen_blk);
+            ray_release(matches);
+            return added ? added : ray_error("oom", NULL);
+        }
+        int64_t* added_idx = (int64_t*)ray_data(added);
+        for (int64_t j = 0; j < bn; j++) {
+            if (!seen[j]) added_idx[added->len++] = j;
+        }
+        ray_t* extra_keys = ray_at_fn(bk, added);
+        if (!extra_keys || RAY_IS_ERR(extra_keys)) {
+            ray_release(added);
+            ray_free(seen_blk);
+            ray_release(matches);
+            return extra_keys ? extra_keys : ray_error("oom", NULL);
+        }
+        out_keys = ray_concat_fn(ak, extra_keys);
+        ray_release(extra_keys);
+        if (!out_keys || RAY_IS_ERR(out_keys)) {
+            ray_release(added);
+            ray_free(seen_blk);
+            ray_release(matches);
+            return out_keys ? out_keys : ray_error("oom", NULL);
+        }
+    }
+
+    if (matched == an && extra_n == 0 && av->type != RAY_LIST && bv->type != RAY_LIST) {
+        ray_t* bv_aligned = ray_at_fn(bv, matches);
+        if (!bv_aligned || RAY_IS_ERR(bv_aligned)) {
+            ray_release(out_keys);
+            ray_free(seen_blk);
+            ray_release(matches);
+            return bv_aligned ? bv_aligned : ray_error("oom", NULL);
+        }
+        ray_t* out_vals = atomic_map_binary_op(ray_mul_fn, OP_MUL, av, bv_aligned);
+        ray_release(bv_aligned);
+        ray_free(seen_blk);
+        ray_release(matches);
+        if (!out_vals || RAY_IS_ERR(out_vals)) {
+            ray_release(out_keys);
+            return out_vals ? out_vals : ray_error("oom", NULL);
+        }
+        return ray_dict_new(out_keys, out_vals);
+    }
+
+    ray_t* out_vals = ray_alloc((size_t)out_n * sizeof(ray_t*));
+    if (!out_vals || RAY_IS_ERR(out_vals)) {
+        ray_release(out_keys);
+        if (added) ray_release(added);
+        ray_free(seen_blk);
+        ray_release(matches);
+        return out_vals ? out_vals : ray_error("oom", NULL);
+    }
+    out_vals->type = RAY_LIST;
+    out_vals->len = 0;
+
+    ray_t* one = (matched < an || extra_n > 0) ? ray_i64(1) : NULL;
+    if ((matched < an || extra_n > 0) && (!one || RAY_IS_ERR(one))) {
+        ray_release(out_vals);
+        ray_release(out_keys);
+        if (added) ray_release(added);
+        ray_free(seen_blk);
+        ray_release(matches);
+        return one ? one : ray_error("oom", NULL);
+    }
+
+    ray_t** dst = (ray_t**)ray_data(out_vals);
+    ray_t* err = NULL;
+    int64_t filled = 0;
+    for (int64_t i = 0; i < an; i++) {
+        if ((i & 0xFFFF) == 0 && ray_interrupted()) {
+            err = ray_error("cancel", "interrupted");
+            break;
+        }
+        int la = 0, ra = 0;
+        ray_t* left = mul_dict_elem(av, i, &la);
+        int64_t j = mdata[i];
+        ray_t* right = (j != NULL_I64) ? mul_dict_elem(bv, j, &ra) : one;
+        if (!left || RAY_IS_ERR(left) || !right || RAY_IS_ERR(right)) {
+            err = (left && RAY_IS_ERR(left)) ? left
+                : (right && RAY_IS_ERR(right)) ? right
+                : ray_error("oom", NULL);
+            if (left && left != err && la) ray_release(left);
+            if (right && right != err) {
                 if (RAY_IS_ERR(right)) ray_error_free(right);
-                else ray_release(right);
+                else if (ra) ray_release(right);
             }
-            ray_release(values);
-            ray_release(combined);
-            return error;
+            break;
         }
-        ray_t* result;
-        if (!left || !right) {
-            ray_t* one = ray_i64(1);
-            if (!one || RAY_IS_ERR(one)) result = one;
-            else {
-                result = atomic_map_binary_op(ray_mul_fn, OP_MUL,
-                                              left ? left : one,
-                                              right ? right : one);
-                ray_release(one);
+        ray_t* r = mul_dict_cell(left, right);
+        if (la) ray_release(left);
+        if (ra) ray_release(right);
+        if (!r || RAY_IS_ERR(r)) {
+            err = r ? r : ray_error("oom", NULL);
+            break;
+        }
+        dst[filled++] = r;
+    }
+
+    if (!err && extra_n > 0) {
+        const int64_t* added_idx = (const int64_t*)ray_data(added);
+        for (int64_t k = 0; k < extra_n; k++) {
+            if ((k & 0xFFFF) == 0 && ray_interrupted()) {
+                err = ray_error("cancel", "interrupted");
+                break;
             }
-        } else {
-            result = atomic_map_binary_op(ray_mul_fn, OP_MUL, left, right);
-        }
-        if (left_dict && left) ray_release(left);
-        if (right_dict && right) ray_release(right);
-        if (!result || RAY_IS_ERR(result)) {
-            ray_release(values);
-            ray_release(combined);
-            return result ? result : ray_error("oom", NULL);
-        }
-        values = ray_list_append_take(values, result);
-        ray_release(result);
-        if (!values || RAY_IS_ERR(values)) {
-            ray_release(combined);
-            return values ? values : ray_error("oom", NULL);
+            int ra = 0;
+            ray_t* right = mul_dict_elem(bv, added_idx[k], &ra);
+            if (!right || RAY_IS_ERR(right)) {
+                err = right ? right : ray_error("oom", NULL);
+                break;
+            }
+            ray_t* r = mul_dict_cell(one, right);
+            if (ra) ray_release(right);
+            if (!r || RAY_IS_ERR(r)) {
+                err = r ? r : ray_error("oom", NULL);
+                break;
+            }
+            dst[filled++] = r;
         }
     }
-    ray_retain(keys);
-    ray_release(combined);
-    return ray_dict_new(keys, values);
+
+    if (one) ray_release(one);
+    if (added) ray_release(added);
+    ray_free(seen_blk);
+    ray_release(matches);
+
+    if (err) {
+        out_vals->len = filled;
+        ray_release(out_vals);
+        ray_release(out_keys);
+        return err;
+    }
+    out_vals->len = out_n;
+    return ray_dict_new(out_keys, out_vals);
 }
 
 ray_t* ray_mul_fn(ray_t* a, ray_t* b) {
-    if (a->type == RAY_DICT || b->type == RAY_DICT) return multiply_dict(a, b);
+    if ((a && a->type == RAY_DICT) || (b && b->type == RAY_DICT)) return multiply_dict(a, b);
     if (ray_has_timespan(a) || ray_has_timespan(b)) return ray_timespan_binary(OP_MUL, a, b);
     if ((a && RAY_IS_PARTED(a->type)) || (b && RAY_IS_PARTED(b->type)))
         return atomic_map_binary_op(ray_mul_fn, OP_MUL, a, b);
