@@ -1,0 +1,799 @@
+;; @also-unfused
+;; #3348. A helper left opaque that takes an aggregate of the kept rows runs
+;; once, even over no rows, on that aggregate; an atom it gives stands for
+;; every kept row, alone, beside another output and under arithmetic.
+(set t (table [v] (list [1 2 3 4])))
+(set E (fn [x] (do (set n (+ n 1)) (set a x) (+ x 1))))
+
+;; from: t
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) from: t}) 'r) -- [14641]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) k: 7 from: t}) 'r) -- [14641]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) s: (sum v) from: t}) 'r) -- [14641]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) w: v from: t}) 'r) -- [14641 14641 14641 14641]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (prod (E (sum v)))) from: t}) 'r) -- [14641]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (prod (E (sum v)))) from: t}) 'r) -- [29282]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (prod (E (sum v)))) k: 7 from: t}) 'r) -- [14641]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (prod (E (sum v)))) k: 7 from: t}) 'r) -- [29282]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) from: t}) 'r) -- [44]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) k: 7 from: t}) 'r) -- [44]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) s: (sum v) from: t}) 'r) -- [44]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) w: v from: t}) 'r) -- [44 44 44 44]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (sum (E (sum v)))) from: t}) 'r) -- [44]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (sum (E (sum v)))) from: t}) 'r) -- [88]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (sum (E (sum v)))) k: 7 from: t}) 'r) -- [44]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (sum (E (sum v)))) k: 7 from: t}) 'r) -- [88]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) from: t}) 'r) -- [4]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) k: 7 from: t}) 'r) -- [4]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) s: (sum v) from: t}) 'r) -- [4]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) w: v from: t}) 'r) -- [4 4 4 4]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (count (E (sum v)))) from: t}) 'r) -- [4]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (count (E (sum v)))) from: t}) 'r) -- [8]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (count (E (sum v)))) k: 7 from: t}) 'r) -- [4]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (count (E (sum v)))) k: 7 from: t}) 'r) -- [8]
+n -- 1
+a -- 10
+
+;; from: t where: (> v 2)
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) from: t where: (> v 2)}) 'r) -- [64]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [64]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) s: (sum v) from: t where: (> v 2)}) 'r) -- [64]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) w: v from: t where: (> v 2)}) 'r) -- [64 64]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (prod (E (sum v)))) from: t where: (> v 2)}) 'r) -- [64]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (prod (E (sum v)))) from: t where: (> v 2)}) 'r) -- [128]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (prod (E (sum v)))) k: 7 from: t where: (> v 2)}) 'r) -- [64]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (prod (E (sum v)))) k: 7 from: t where: (> v 2)}) 'r) -- [128]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) from: t where: (> v 2)}) 'r) -- [16]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [16]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) s: (sum v) from: t where: (> v 2)}) 'r) -- [16]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) w: v from: t where: (> v 2)}) 'r) -- [16 16]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (sum (E (sum v)))) from: t where: (> v 2)}) 'r) -- [16]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (sum (E (sum v)))) from: t where: (> v 2)}) 'r) -- [32]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (sum (E (sum v)))) k: 7 from: t where: (> v 2)}) 'r) -- [16]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (sum (E (sum v)))) k: 7 from: t where: (> v 2)}) 'r) -- [32]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) from: t where: (> v 2)}) 'r) -- [2]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [2]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) s: (sum v) from: t where: (> v 2)}) 'r) -- [2]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) w: v from: t where: (> v 2)}) 'r) -- [2 2]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (count (E (sum v)))) from: t where: (> v 2)}) 'r) -- [2]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (count (E (sum v)))) from: t where: (> v 2)}) 'r) -- [4]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (count (E (sum v)))) k: 7 from: t where: (> v 2)}) 'r) -- [2]
+n -- 1
+a -- 7
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (count (E (sum v)))) k: 7 from: t where: (> v 2)}) 'r) -- [4]
+n -- 1
+a -- 7
+
+;; from: t where: (> v 9)
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) from: t where: (> v 9)}) 'r) -- [1]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) k: 7 from: t where: (> v 9)}) 'r) -- [1]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) s: (sum v) from: t where: (> v 9)}) 'r) -- [1]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (prod (E (sum v)))) from: t where: (> v 9)}) 'r) -- [1]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (prod (E (sum v)))) from: t where: (> v 9)}) 'r) -- [2]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (prod (E (sum v)))) k: 7 from: t where: (> v 9)}) 'r) -- [1]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (prod (E (sum v)))) k: 7 from: t where: (> v 9)}) 'r) -- [2]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) s: (sum v) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (sum (E (sum v)))) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (sum (E (sum v)))) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (sum (E (sum v)))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (sum (E (sum v)))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) s: (sum v) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (count (E (sum v)))) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (count (E (sum v)))) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (count (E (sum v)))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (count (E (sum v)))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+a -- 0
+
+;; from: (take t 0)
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) from: (take t 0)}) 'r) -- [1]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) k: 7 from: (take t 0)}) 'r) -- [1]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (sum v))) s: (sum v) from: (take t 0)}) 'r) -- [1]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (prod (E (sum v)))) from: (take t 0)}) 'r) -- [1]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (prod (E (sum v)))) from: (take t 0)}) 'r) -- [2]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (prod (E (sum v)))) k: 7 from: (take t 0)}) 'r) -- [1]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (prod (E (sum v)))) k: 7 from: (take t 0)}) 'r) -- [2]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) k: 7 from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (sum (E (sum v))) s: (sum v) from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (sum (E (sum v)))) from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (sum (E (sum v)))) from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (sum (E (sum v)))) k: 7 from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (sum (E (sum v)))) k: 7 from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) k: 7 from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (count (E (sum v))) s: (sum v) from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (count (E (sum v)))) from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (count (E (sum v)))) from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (count (E (sum v)))) k: 7 from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+(set n 0)
+(set a -99)
+(at (select {r: (* 2 (count (E (sum v)))) k: 7 from: (take t 0)}) 'r) -- [0]
+n -- 1
+a -- 0
+
+;; The argument is evaluated over the kept rows as written: a count too.
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (count v))) from: t}) 'r) -- [625]
+n -- 1
+a -- 4
+(set n 0)
+(set a -99)
+(at (select {r: (prod (E (count v))) k: 7 from: t}) 'r) -- [625]
+n -- 1
+a -- 4
+
+;; Only an atom is spread; a returned vector is aggregated as it stands.
+(set H (fn [x] (do (set n (+ n 1)) (set a x) [2 3])))
+(set n 0)
+(set a -99)
+(at (select {r: (sum (H (sum v))) from: t}) 'r) -- [5]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (sum (H (sum v))) k: 7 from: t}) 'r) -- [5]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (+ 0 (sum (H (sum v)))) from: t}) 'r) -- [5]
+n -- 1
+a -- 10
+(set n 0)
+(set a -99)
+(at (select {r: (count (H (sum v))) k: 7 from: t}) 'r) -- [2]
+n -- 1
+a -- 10
+
+;; Under by: it still raises domain, before the helper runs.
+(set t (table [v g] (list [1 2 3 4] [0 0 1 1])))
+(set n 0)
+(try (select {r: (prod (E (sum v))) by: g from: t}) (fn [e] (at e 'code))) -- 'domain
+n -- 0
+
+;; The documented migrations: the old one value, and a call per kept row.
+(set n 0)
+(at (select {r: (E (sum v)) k: 7 from: t}) 'r) -- [11]
+n -- 1
+(set n 0)
+(at (select {r: (prod (map E v)) k: 7 from: t}) 'r) -- [120]
+n -- 4
+
+;; min, max, avg, med, first and last run it once too, every spelling, and
+;; are called on its one value: alone they no longer call it per row (their
+;; answer beside k: 7 before).  Over no rows they call it once and give its
+;; value; alone they called it never and min and max raised domain, avg and
+;; med gave 0Nf, first and last 0Nl.
+(set t (table [v] (list [1 2 3 4])))
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) from: t}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) k: 7 from: t}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (min (E (sum v)))) from: t}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) w: v from: t}) 'r) n a)) -- (list [11 11 11 11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) from: t where: (> v 2)}) 'r) n a)) -- (list [8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) k: 7 from: t where: (> v 2)}) 'r) n a)) -- (list [8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (min (E (sum v)))) from: t where: (> v 2)}) 'r) n a)) -- (list [8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) w: v from: t where: (> v 2)}) 'r) n a)) -- (list [8 8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) from: t where: (> v 9)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) k: 7 from: t where: (> v 9)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (min (E (sum v)))) from: t where: (> v 9)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) w: v from: t where: (> v 9)}) 'r) n a)) -- (list (take [1] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) from: (take t 0)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) k: 7 from: (take t 0)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (min (E (sum v)))) from: (take t 0)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) w: v from: (take t 0)}) 'r) n a)) -- (list (take [1] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (max (E (sum v))) from: t}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (max (E (sum v))) k: 7 from: t}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (max (E (sum v)))) from: t}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (max (E (sum v))) w: v from: t}) 'r) n a)) -- (list [11 11 11 11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (max (E (sum v))) from: t where: (> v 2)}) 'r) n a)) -- (list [8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (max (E (sum v))) k: 7 from: t where: (> v 2)}) 'r) n a)) -- (list [8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (max (E (sum v)))) from: t where: (> v 2)}) 'r) n a)) -- (list [8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (max (E (sum v))) w: v from: t where: (> v 2)}) 'r) n a)) -- (list [8 8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (max (E (sum v))) from: t where: (> v 9)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (max (E (sum v))) k: 7 from: t where: (> v 9)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (max (E (sum v)))) from: t where: (> v 9)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (max (E (sum v))) w: v from: t where: (> v 9)}) 'r) n a)) -- (list (take [1] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (max (E (sum v))) from: (take t 0)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (max (E (sum v))) k: 7 from: (take t 0)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (max (E (sum v)))) from: (take t 0)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (max (E (sum v))) w: v from: (take t 0)}) 'r) n a)) -- (list (take [1] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (avg (E (sum v))) from: t}) 'r) n a)) -- (list [11.0] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (avg (E (sum v))) k: 7 from: t}) 'r) n a)) -- (list [11.0] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (avg (E (sum v)))) from: t}) 'r) n a)) -- (list [11.0] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (avg (E (sum v))) w: v from: t}) 'r) n a)) -- (list [11.0 11.0 11.0 11.0] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (avg (E (sum v))) from: t where: (> v 2)}) 'r) n a)) -- (list [8.0] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (avg (E (sum v))) k: 7 from: t where: (> v 2)}) 'r) n a)) -- (list [8.0] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (avg (E (sum v)))) from: t where: (> v 2)}) 'r) n a)) -- (list [8.0] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (avg (E (sum v))) w: v from: t where: (> v 2)}) 'r) n a)) -- (list [8.0 8.0] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (avg (E (sum v))) from: t where: (> v 9)}) 'r) n a)) -- (list [1.0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (avg (E (sum v))) k: 7 from: t where: (> v 9)}) 'r) n a)) -- (list [1.0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (avg (E (sum v)))) from: t where: (> v 9)}) 'r) n a)) -- (list [1.0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (avg (E (sum v))) w: v from: t where: (> v 9)}) 'r) n a)) -- (list (take [1.0] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (avg (E (sum v))) from: (take t 0)}) 'r) n a)) -- (list [1.0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (avg (E (sum v))) k: 7 from: (take t 0)}) 'r) n a)) -- (list [1.0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (avg (E (sum v)))) from: (take t 0)}) 'r) n a)) -- (list [1.0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (avg (E (sum v))) w: v from: (take t 0)}) 'r) n a)) -- (list (take [1.0] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (med (E (sum v))) from: t}) 'r) n a)) -- (list [11.0] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (med (E (sum v))) k: 7 from: t}) 'r) n a)) -- (list [11.0] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (med (E (sum v)))) from: t}) 'r) n a)) -- (list [11.0] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (med (E (sum v))) w: v from: t}) 'r) n a)) -- (list [11.0 11.0 11.0 11.0] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (med (E (sum v))) from: t where: (> v 2)}) 'r) n a)) -- (list [8.0] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (med (E (sum v))) k: 7 from: t where: (> v 2)}) 'r) n a)) -- (list [8.0] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (med (E (sum v)))) from: t where: (> v 2)}) 'r) n a)) -- (list [8.0] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (med (E (sum v))) w: v from: t where: (> v 2)}) 'r) n a)) -- (list [8.0 8.0] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (med (E (sum v))) from: t where: (> v 9)}) 'r) n a)) -- (list [1.0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (med (E (sum v))) k: 7 from: t where: (> v 9)}) 'r) n a)) -- (list [1.0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (med (E (sum v)))) from: t where: (> v 9)}) 'r) n a)) -- (list [1.0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (med (E (sum v))) w: v from: t where: (> v 9)}) 'r) n a)) -- (list (take [1.0] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (med (E (sum v))) from: (take t 0)}) 'r) n a)) -- (list [1.0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (med (E (sum v))) k: 7 from: (take t 0)}) 'r) n a)) -- (list [1.0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (med (E (sum v)))) from: (take t 0)}) 'r) n a)) -- (list [1.0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (med (E (sum v))) w: v from: (take t 0)}) 'r) n a)) -- (list (take [1.0] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (first (E (sum v))) from: t}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (first (E (sum v))) k: 7 from: t}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (first (E (sum v)))) from: t}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (first (E (sum v))) w: v from: t}) 'r) n a)) -- (list [11 11 11 11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (first (E (sum v))) from: t where: (> v 2)}) 'r) n a)) -- (list [8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (first (E (sum v))) k: 7 from: t where: (> v 2)}) 'r) n a)) -- (list [8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (first (E (sum v)))) from: t where: (> v 2)}) 'r) n a)) -- (list [8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (first (E (sum v))) w: v from: t where: (> v 2)}) 'r) n a)) -- (list [8 8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (first (E (sum v))) from: t where: (> v 9)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (first (E (sum v))) k: 7 from: t where: (> v 9)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (first (E (sum v)))) from: t where: (> v 9)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (first (E (sum v))) w: v from: t where: (> v 9)}) 'r) n a)) -- (list (take [1] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (first (E (sum v))) from: (take t 0)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (first (E (sum v))) k: 7 from: (take t 0)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (first (E (sum v)))) from: (take t 0)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (first (E (sum v))) w: v from: (take t 0)}) 'r) n a)) -- (list (take [1] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (last (E (sum v))) from: t}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (last (E (sum v))) k: 7 from: t}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (last (E (sum v)))) from: t}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (last (E (sum v))) w: v from: t}) 'r) n a)) -- (list [11 11 11 11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (last (E (sum v))) from: t where: (> v 2)}) 'r) n a)) -- (list [8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (last (E (sum v))) k: 7 from: t where: (> v 2)}) 'r) n a)) -- (list [8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (last (E (sum v)))) from: t where: (> v 2)}) 'r) n a)) -- (list [8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (last (E (sum v))) w: v from: t where: (> v 2)}) 'r) n a)) -- (list [8 8] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (last (E (sum v))) from: t where: (> v 9)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (last (E (sum v))) k: 7 from: t where: (> v 9)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (last (E (sum v)))) from: t where: (> v 9)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (last (E (sum v))) w: v from: t where: (> v 9)}) 'r) n a)) -- (list (take [1] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (last (E (sum v))) from: (take t 0)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (last (E (sum v))) k: 7 from: (take t 0)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (last (E (sum v)))) from: (take t 0)}) 'r) n a)) -- (list [1] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (last (E (sum v))) w: v from: (take t 0)}) 'r) n a)) -- (list (take [1] 0) 1 0)
+
+;; A returned vector: the aggregate of it as it stands.
+(set H (fn [x] (do (set n (+ n 1)) (set a x) [2 3])))
+(do (set n 0) (set a -99) (list (at (select {r: (min (H (sum v))) from: t}) 'r) n a)) -- (list [2] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (min (H (sum v))) k: 7 from: t}) 'r) n a)) -- (list [2] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (last (H (sum v))) from: t}) 'r) n a)) -- (list [3] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (last (H (sum v))) k: 7 from: t}) 'r) n a)) -- (list [3] 1 10)
+
+;; Under by: min still raises domain, before the helper runs.
+(set tg (table [v g] (list [1 2 3 4] [0 0 1 1])))
+(set n 0)
+(try (select {r: (min (E (sum v))) by: g from: tg}) (fn [e] (at e 'code))) -- 'domain
+n -- 0
+
+;; Beside a column, an empty filter or table keeps no row, after one call.
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (sum v))) w: v from: t where: (> v 9)}) 'r) n a)) -- (list (take [0] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (sum (E (sum v))) w: v from: t where: (> v 9)}) 'r) n a)) -- (list (take [0] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (count (E (sum v))) w: v from: t where: (> v 9)}) 'r) n a)) -- (list (take [0] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (sum v))) w: v from: (take t 0)}) 'r) n a)) -- (list (take [0] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (sum (E (sum v))) w: v from: (take t 0)}) 'r) n a)) -- (list (take [0] 0) 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (count (E (sum v))) w: v from: (take t 0)}) 'r) n a)) -- (list (take [0] 0) 1 0)
+
+;; Splayed and parted tables read the same kept rows.
+(.sys.exec "rm -rf rf_test_oha3348") -- 0
+(.db.splayed.set "rf_test_oha3348/sp/t/" t)
+(set S (.db.splayed.get "rf_test_oha3348/sp/t/"))
+(.db.splayed.set "rf_test_oha3348/p/2024.01.01/t/" (select {from: t where: (< v 3)}))
+(.db.splayed.set "rf_test_oha3348/p/2024.01.02/t/" (select {from: t where: (>= v 3)}))
+(set P (.db.parted.get "rf_test_oha3348/p/" 't))
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (sum v))) from: S}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (sum v))) k: 7 from: S}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (sum (E (sum v))) from: S}) 'r) n a)) -- (list [44] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (count (E (sum v))) k: 7 from: S}) 'r) n a)) -- (list [4] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) from: S}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (prod (E (sum v)))) from: S}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (sum v))) from: S where: (> v 2)}) 'r) n a)) -- (list [64] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (sum (E (sum v))) k: 7 from: S where: (> v 9)}) 'r) n a)) -- (list [0] 1 0)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (sum v))) from: P}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (sum v))) k: 7 from: P}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (sum (E (sum v))) from: P}) 'r) n a)) -- (list [44] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (count (E (sum v))) k: 7 from: P}) 'r) n a)) -- (list [4] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (min (E (sum v))) from: P}) 'r) n a)) -- (list [11] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (prod (E (sum v)))) from: P}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (sum v))) from: P where: (> v 2)}) 'r) n a)) -- (list [64] 1 7)
+(do (set n 0) (set a -99) (list (at (select {r: (sum (E (sum v))) k: 7 from: P where: (> v 9)}) 'r) n a)) -- (list [0] 1 0)
+(.sys.exec "rm -rf rf_test_oha3348") -- 0
+
+;; The documented migration for min: a call per kept row on that row's value.
+(do (set n 0) (list (at (select {r: (min (map E v)) from: t}) 'r) n)) -- (list [2] 4)
+(do (set n 0) (list (at (select {r: (min (map E v)) k: 7 from: t}) 'r) n)) -- (list [2] 4)
+;; The generic null a helper gives is refused as the evaluator refuses
+;; it, in every layout and over no rows, after its one call.
+(set N (fn [x] (do (set n (+ n 1)) (set a x) null)))
+(do (set n 0) (set a -99) (list (try (select {r: (prod (N (sum v))) from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (min (N (sum v))) from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (count (N (sum v))) k: 7 from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (+ 0 (prod (N (sum v)))) from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (prod (N (sum v))) from: t where: (> v 9)}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 0)
+(do (set n 0) (set a -99) (list (try (select {r: (min (N (sum v))) from: (take t 0)}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 0)
+
+;; An atom the helper gives is admitted as a column of it is, alone, beside
+;; k: 7, under arithmetic, filtered and over no rows, after its one call:
+;; sum, prod and avg refuse a symbol, sum a string and a date (#3348 review).
+(set Sy (fn [x] (do (set n (+ n 1)) (set a x) 'abc)))
+(set St (fn [x] (do (set n (+ n 1)) (set a x) "ab")))
+(set Sd (fn [x] (do (set n (+ n 1)) (set a x) 2024.01.01)))
+(set ts3348 (table [v s d] (list [1 2 3 4] (take 'abc 4) (take 2024.01.01 4))))
+(try (select {r: (sum s) from: ts3348}) (fn [e] (get e 'code))) -- 'type
+(try (select {r: (avg s) k: 7 from: ts3348}) (fn [e] (get e 'code))) -- 'type
+(try (select {r: (sum d) from: ts3348}) (fn [e] (get e 'code))) -- 'type
+(do (set n 0) (set a -99) (list (try (select {r: (sum (Sy (sum v))) from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (sum (Sy (sum v))) k: 7 from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (prod (Sy (sum v))) from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (prod (Sy (sum v))) k: 7 from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (avg (Sy (sum v))) from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (avg (Sy (sum v))) k: 7 from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (+ 0 (sum (Sy (sum v)))) from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (sum (Sy (sum v))) w: v from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (sum (Sy (sum v))) from: t where: (> v 2)}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 7)
+(do (set n 0) (set a -99) (list (try (select {r: (sum (Sy (sum v))) k: 7 from: t where: (> v 9)}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 0)
+(do (set n 0) (set a -99) (list (try (select {r: (avg (Sy (sum v))) from: (take t 0)}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 0)
+(do (set n 0) (set a -99) (list (try (select {r: (sum (St (sum v))) from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (sum (St (sum v))) k: 7 from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (sum (Sd (sum v))) from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (sum (Sd (sum v))) k: 7 from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+(do (set n 0) (set a -99) (list (try (select {r: (prod (Sd (sum v))) k: 7 from: t}) (fn [e] (get e 'code))) n a)) -- (list 'type 1 10)
+;; What a column of it admits is kept, with the column's answer: min, max,
+;; first, last and count of a symbol, avg and med of a date.
+(at (select {r: (min s) m: (count s) from: ts3348}) 'r) -- [abc]
+(at (select {r: (avg d) from: ts3348}) 'r) -- [8766.0]
+(at (select {r: (med d) k: 7 from: ts3348}) 'r) -- [8766.0]
+(do (set n 0) (list (at (select {r: (min (Sy (sum v))) from: t}) 'r) n)) -- (list [abc] 1)
+(do (set n 0) (list (at (select {r: (max (Sy (sum v))) k: 7 from: t}) 'r) n)) -- (list [abc] 1)
+(do (set n 0) (list (at (select {r: (first (Sy (sum v))) from: t where: (> v 2)}) 'r) n)) -- (list [abc] 1)
+(do (set n 0) (list (at (select {r: (last (Sy (sum v))) k: 7 from: t}) 'r) n)) -- (list [abc] 1)
+(do (set n 0) (list (at (select {r: (count (Sy (sum v))) from: t}) 'r) n)) -- (list [4] 1)
+(do (set n 0) (list (at (select {r: (count (Sy (sum v))) k: 7 from: t where: (> v 2)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {r: (count (Sy (sum v))) from: t where: (> v 9)}) 'r) n)) -- (list [0] 1)
+(do (set n 0) (list (at (select {r: (avg (Sd (sum v))) from: t}) 'r) n)) -- (list [8766.0] 1)
+(do (set n 0) (list (at (select {r: (avg (Sd (sum v))) k: 7 from: t}) 'r) n)) -- (list [8766.0] 1)
+(do (set n 0) (list (at (select {r: (med (Sd (sum v))) from: t}) 'r) n)) -- (list [8766.0] 1)
+(do (set n 0) (list (at (select {r: (med (Sd (sum v))) k: 7 from: t}) 'r) n)) -- (list [8766.0] 1)
+(do (set n 0) (list (at (select {r: (min (Sd (sum v))) k: 7 from: t}) 'r) n)) -- (list [2024.01.01] 1)
+
+;; The helper gets the same argument alone and under arithmetic: a count of
+;; a quoted symbol and an eval in the argument count the kept rows.
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (count 'ab))) from: t}) 'r) n a)) -- (list [625] 1 4)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (prod (E (count 'ab)))) from: t}) 'r) n a)) -- (list [625] 1 4)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (sum (eval 1)))) from: t}) 'r) n a)) -- (list [625] 1 4)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (prod (E (sum (eval 1))))) from: t}) 'r) n a)) -- (list [625] 1 4)
+
+;; An aggregate in quoted data or a lambda body is not run by the argument:
+;; the helper is called per row alone and its one value is used beside k: 7.
+(set Q (fn [x] (set n (+ n 1)) (set a x) 2))
+(do (set n 0) (set a -99) (list (at (select {r: (prod (Q (quote (sum v)))) from: t}) 'r) n a)) -- (list [16] 4 (quote (sum v)))
+(do (set n 0) (set a -99) (list (at (select {r: (prod (Q (quote (sum v)))) k: 7 from: t}) 'r) n a)) -- (list [2] 1 (quote (sum v)))
+(do (set n 0) (set a -99) (list (at (select {r: (prod (Q (quote (sum v)))) from: t where: (> v 9)}) 'r) n a)) -- (list [1] 0 -99)
+(do (set n 0) (list (at (select {r: (prod (Q (fn [] (sum v)))) from: t}) 'r) n)) -- (list [16] 4)
+(do (set n 0) (list (at (select {r: (prod (Q (fn [] (sum v)))) k: 7 from: t}) 'r) n)) -- (list [2] 1)
+
+;; An inner first or last spreads under arithmetic as alone.
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (first v))) from: t}) 'r) n a)) -- (list [16] 1 1)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (prod (E (first v)))) from: t}) 'r) n a)) -- (list [16] 1 1)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (last v))) from: t}) 'r) n a)) -- (list [625] 1 4)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (prod (E (last v)))) from: t}) 'r) n a)) -- (list [625] 1 4)
+
+;; A name the argument assigns is not a row read: the first run, before
+;; the name is bound, runs as the next.
+(set t3 (table [v] (list [2 3 4])))
+(set F (fn [x] (set n (+ n 1)) (+ x 3)))
+(do (set n 0) (list (at (select {r: (prod (F (do (set fresh3348 2) (sum v)))) from: t3}) 'r) n)) -- (list [1728] 1)
+(do (set n 0) (list (at (select {r: (prod (F (do (set fresh3348 2) (sum v)))) from: t3}) 'r) n)) -- (list [1728] 1)
+
+;; A name the argument assigns and then reads stands for its new value from
+;; the first run on, not a row read before the name is bound (#3348 review).
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (do (set temp3348 (sum v)) temp3348))) from: t}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (do (set temp3348 (sum v)) temp3348))) from: t}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (do (set tk3348 (sum v)) tk3348))) k: 7 from: t}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (+ 0 (prod (E (do (set tp3348 (sum v)) tp3348)))) from: t}) 'r) n a)) -- (list [14641] 1 10)
+;; An argument assigns a name the next one reads.
+(set E2 (fn [x y] (set n (+ n 1)) (+ x (+ y 1))))
+(do (set n 0) (list (at (select {r: (prod (E2 (set ts3348 (sum v)) ts3348)) from: t}) 'r) n)) -- (list [194481] 1)
+(do (set n 0) (list (at (select {r: (prod (E2 (set ts3348 (sum v)) ts3348)) from: t}) 'r) n)) -- (list [194481] 1)
+;; Assigned for sure, a global as long as the table is no row read either.
+(set gd3348 [5 6 7 8])
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (do (set gd3348 (sum v)) gd3348))) from: t}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (do (set gd3348 (sum v)) gd3348))) from: t}) 'r) n a)) -- (list [14641] 1 10)
+;; Assigned in an arm that may not run, a name bound nowhere is no row read
+;; (the read finds the assignment or fails), in every execution ...
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (do (if (> 1 0) (set cb3348 (sum v)) 0) cb3348))) from: t}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (do (if (> 1 0) (set cb3348 (sum v)) 0) cb3348))) from: t}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (list (try (select {r: (prod (E (do (if (> 0 1) (set cf3348 (sum v)) 0) cf3348))) from: t}) (fn [e] (get e 'code))) n)) -- (list 'name 0)
+;; ... but a global as long as the table it may leave alone is still read
+;; row by row, as is a name read before the argument assigns it.
+(set gc3348 [5 6 7 8])
+(set C1 (fn [x] (set n (+ n 1)) 1))
+(do (set n 0) (list (at (select {r: (prod (C1 (do (if (> 0 1) (set gc3348 0) 0) (+ gc3348 (sum v))))) from: t}) 'r) n)) -- (list [1] 4)
+(do (set n 0) (list (at (select {r: (prod (C1 (do (if (> 0 1) (set gc3348 0) 0) (+ gc3348 (sum v))))) k: 7 from: t}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (try (select {r: (prod (E (do (+ rb3348 0) (set rb3348 (sum v)) rb3348))) from: t}) (fn [e] (get e 'code))) n)) -- (list 'name 0)
+
+;; An aggregate in an arm counts though the arm is not taken: E runs once
+;; on the arm taken and its atom stands for every kept row.
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (if (> 0 1) (sum v) 2))) from: t}) 'r) n a)) -- (list [81] 1 2)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (if (> 0 1) (sum v) 2))) k: 7 from: t}) 'r) n a)) -- (list [81] 1 2)
+;; (sum 1) as the argument is the 1 written, not the 4 it gives alone.
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (sum 1))) from: t}) 'r) n a)) -- (list [16] 1 1)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (sum 1))) k: 7 from: t}) 'r) n a)) -- (list [16] 1 1)
+
+;; No depth cutoff: (sum v) under 64, 65, 66 and 80 additions of zero.
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (sum v))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: t}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (sum v)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: t}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (sum v))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: t}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (sum v))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) from: t}) 'r) n a)) -- (list [14641] 1 10)
+(do (set n 0) (set a -99) (list (at (select {r: (prod (E (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (+ 0 (sum v))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))) k: 7 from: t}) 'r) n a)) -- (list [14641] 1 10)
+
+;; A form the text shares, a pure helper's argument written in place at
+;; each read, is walked once: 40 levels of (+ x x) answer at once.
+;; 11 * 2^40 to the fourth power wraps in i64: prod folds as a vector of
+;; four such cells does.
+(set H (fn [x] (+ x x)))
+(do (set n 0) (list (at (select {r: (prod (E (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (sum v))))))))))))))))))))))))))))))))))))))))))) from: t}) 'r) n)) -- (list [43980465111041] 1)
+(do (set n 0) (list (at (select {r: (prod (E (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (sum v))))))))))))))))))))))))))))))))))))))))))) k: 7 from: t}) 'r) n)) -- (list [43980465111041] 1)
+(do (set n 0) (list (at (select {r: (prod (E (do (set sh3348 1) (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (H (sum v)))))))))))))))))))))))))))))))))))))))))))) from: t}) 'r) n)) -- (list [43980465111041] 1)

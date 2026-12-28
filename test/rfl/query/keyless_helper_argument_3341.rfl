@@ -93,18 +93,18 @@ n -- 2
 (try (select {r: (count (O (sum v))) by: g from: t}) (fn [e] (get e 'code))) -- 'domain
 n -- 3
 ;; An effect that reads the argument is not hoisted, and the helper is
-;; never called: refused with n unchanged.  Keyless, it stays one call a
-;; query with its own values, as before.
+;; never called: refused with n unchanged.  Keyless, it runs once on the
+;; aggregate and its atom stands for every kept row (#3348).
 (set n 0)
 (set P (fn [x] (set n (+ n x)) (+ x 1)))
 (try (select {r: (prod (P (sum v))) by: g from: t}) (fn [e] (get e 'code))) -- 'domain
 (try (select {r: (count (P (sum v))) by: g from: t}) (fn [e] (get e 'code))) -- 'domain
 n -- 0
-(at (select {r: (prod (P (sum v))) from: t}) 'r) -- [120]
+(at (select {r: (prod (P (sum v))) from: t}) 'r) -- [14641]
 n -- 10
-(at (select {r: (prod (P (sum v))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (prod (P (sum v))) k: 7 from: t}) 'r) -- [14641]
 n -- 20
-(at (select {r: (prod (P (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (prod (P (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [64]
 n -- 27
 
 ;; Only arithmetic spreads: a body of several statements, a let or an if
