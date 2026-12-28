@@ -130,15 +130,7 @@ static __attribute__((noinline)) double score_##SUF(metric_kind_t k, const T* a,
 DEF_SCORE(f64, double)
 DEF_SCORE(f32, float)
 
-/* A query, laid out once for whatever width a row turns out to have. */
-typedef struct {
-    double* d;      /* dim doubles; owns the block the floats are in too */
-    float*  f;      /* the same as floats */
-    double  norm;
-    int32_t dim;
-} emb_query_t;
-
-static bool emb_query_init(emb_query_t* q, ray_t* v, int32_t dim) {
+bool emb_query_init(emb_query_t* q, ray_t* v, int32_t dim) {
     q->d = (double*)ray_calloc_raw((size_t)(dim > 0 ? dim : 1) * (sizeof(double) + sizeof(float)));
     if (!q->d) return false;
     q->f = (float*)(void*)(q->d + dim);
@@ -153,7 +145,7 @@ static bool emb_query_init(emb_query_t* q, ray_t* v, int32_t dim) {
     return true;
 }
 
-static void emb_query_drop(emb_query_t* q) { if (q->d) ray_free_raw(q->d); q->d = NULL; }
+void emb_query_drop(emb_query_t* q) { if (q->d) ray_free_raw(q->d); q->d = NULL; }
 
 /* The distance of one row from the query.  A float row is computed in its
  * own width; an integer one element by element, as doubles. */
@@ -447,9 +439,9 @@ static void knn_task(void* vctx, uint32_t worker, int64_t start, int64_t end) {
  * k nearest of the rows of `col` (all, or the n listed in `only`) to the
  * query, into ids and dists, nearest first.  Returns how many, or one of the
  * codes below; *bad_row is then the row that is no vector of the dimension. */
-static int64_t knn_scan(ray_t* col, const int64_t* part_rows, int64_t n_parts, const int64_t* only, int64_t n,
-                        const emb_query_t* q, ray_hnsw_metric_t metric, int64_t k, int64_t* ids, double* dists,
-                        int64_t* bad_row) {
+int64_t ray_emb_knn_scan_prepared(ray_t* col, const int64_t* part_rows, int64_t n_parts,
+                                  const int64_t* only, int64_t n, const emb_query_t* q,
+                                  ray_hnsw_metric_t metric, int64_t k, int64_t* ids, double* dists, int64_t* bad_row) {
     if (k > n) k = n;
     if (k <= 0) return 0;
     /* The column as segments with the row each begins at: a list is one. */
@@ -517,7 +509,7 @@ int64_t ray_emb_knn_scan(ray_t* col, const int64_t* part_rows, int64_t n_parts, 
     double ns = 0.0;
     for (int32_t j = 0; j < dim; j++) { q.f[j] = query[j]; q.d[j] = (double)query[j]; ns += q.d[j] * q.d[j]; }
     q.norm = sqrt(ns);
-    int64_t out = knn_scan(col, part_rows, n_parts, only, n, &q, (ray_hnsw_metric_t)metric, k, ids, dists, bad_row);
+    int64_t out = ray_emb_knn_scan_prepared(col, part_rows, n_parts, only, n, &q, (ray_hnsw_metric_t)metric, k, ids, dists, bad_row);
     emb_query_drop(&q);
     return out;
 }
@@ -571,7 +563,7 @@ ray_t* ray_knn_fn(ray_t** args, int64_t n) {
         if (dv && !RAY_IS_ERR(dv)) ray_release(dv);
         return ray_error("oom", NULL);
     }
-    int64_t got = knn_scan(col, NULL, 0, NULL, nrows, &q, metric, k, (int64_t*)ray_data(rv), (double*)ray_data(dv), NULL);
+    int64_t got = ray_emb_knn_scan_prepared(col, NULL, 0, NULL, nrows, &q, metric, k, (int64_t*)ray_data(rv), (double*)ray_data(dv), NULL);
     emb_query_drop(&q);
     if (got < 0) {
         ray_release(rv); ray_release(dv);
