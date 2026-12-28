@@ -18631,7 +18631,7 @@ static void dk_chunk_scan_fn(void* vctx, uint32_t wid, int64_t start, int64_t en
                 c->ptr[i] = ray_sym_domain_raw_str(c->raw, pos, &sl);
                 c->len[i] = (uint32_t)sl;
             }
-            last = c->ptr[i] ? pos : -2;
+            last = pos;
         } else {
             c->ptr[i] = NULL;
             c->len[i] = UINT32_MAX;
@@ -21315,9 +21315,7 @@ static inline bool dk2_view(const dk2_t* c, dk2_cur_t* cur, int64_t v, const cha
         cur->l = n;
     } else {
         size_t n = 0;
-        const char* q = ray_sym_domain_raw_str(c->raw, pos, &n);
-        if (!q || n > UINT32_MAX) return false;
-        cur->p = q;
+        cur->p = ray_sym_domain_raw_str(c->raw, pos, &n);
         cur->l = (uint32_t)n;
     }
     cur->pos = pos;
@@ -21612,6 +21610,7 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
     ray_t *ord_hdr = NULL, *out_hdr = NULL, *sc_hdr = NULL, *khdr = NULL;
     ray_t* kc = NULL;
     ray_t* O = NULL;
+    bool fused_any = false;   /* a chunk of pass A ran fused */
     dk2_t* c = (dk2_t*)scratch_calloc(&chdr, sizeof(dk2_t));
     if (!c) return NULL;
     c->by_expr = by_expr; c->col = col;
@@ -21691,7 +21690,6 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
             }
 
     /* pass A: rows by hash */
-    bool fused_any = false;
     for (int64_t flo = 0; flo < du; ) {
         if (pool_cancelled(pool)) goto done;
         int64_t n = du - flo < fchunk ? du - flo : fchunk;
@@ -21714,7 +21712,6 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
         }
         flo += n;
     }
-    if (fused_any) atomic_fetch_add_explicit(&g_dk2_fused_runs, 1, memory_order_relaxed);
     ray_profile_tick("derived key: pass A, rows by hash");
 
     /* the candidates: hash and first value of every hash past the cut, in
@@ -21910,6 +21907,8 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
 #endif
     }
 done:
+    /* counted when the fused passes answered, not when a later step fell back */
+    if (O && fused_any) atomic_fetch_add_explicit(&g_dk2_fused_runs, 1, memory_order_relaxed);
     if (kc) ray_release(kc);
     scratch_free(khdr);
     for (int p = 0; p < DKH_NPART; p++) { scratch_free(c->part[p].hdr); scratch_free(c->part[p].nhdr); }
