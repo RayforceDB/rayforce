@@ -1677,6 +1677,9 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
         { "window-perpart-runs", 19, ray_window_perpart_runs() },
         { "join-perpart-runs",   17, ray_join_perpart_runs()   },
         { "sym-map-runs",        12, ray_string_sym_map_runs() },
+        /* the like conjuncts of a filter matched straight into its
+         * selection (ray_like_sym_sel) */
+        { "like-sel-runs",       13, ray_string_like_sel_runs() },
         { "sym-map-row-runs",    16, ray_string_sym_map_row_runs() },
         { "sym-map-same-runs",   17, ray_string_sym_map_same_runs() },
         /* the per-code evaluations of a string value of one SYM column and
