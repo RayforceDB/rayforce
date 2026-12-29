@@ -3413,6 +3413,62 @@ inner `(sum 1)` contributes `1`, so the outer sum gives `44` even beside
 For the previous result of `11` beside `k: 7`, write `(+ (sum v) 1)`.
 For the previous `14` beside `w: v`, write `(+ (sum v) (count v))`.
 
+**Weighted sums ([#3413](https://github.com/RayforceDB/rayforce/issues/3413)).**
+With `v` = `[1 2 3 4]` and `w` = `[10 20 30 40]`, the builtin
+`(wsum w v)` gives `300.0`. In a keyless select, `(sum (+ 0 (wsum w v)))`
+and `(sum (H (wsum w v)))` with `(set H (fn [x] (+ 0 x)))` both give
+`1200.0`. With `where: (> v 2)`, two rows remain and the total is
+`2 * 250.0 = 500.0`. Adding one instead of zero gives `1204.0` and
+`502.0`. With no kept rows the outer sum gives `0.0` even when adding
+one. Beside `c: v` each kept row gets the total, so an empty selection
+returns no rows. Both nested forms still raise `domain` with `by:`.
+
+**BREAKING CHANGE (#3413).** A keyless `sum` now counts scalar arithmetic
+(`+`, `-`, `*` or `/`) on `wsum` once per kept row, directly or through a
+pure arithmetic helper. This includes literal vectors, a second `wsum`
+and column aggregates. For example, `(sum (+ 0 (wsum [2] [3])))`
+beside `c: v` gives `24.0` on each of four rows. The pair contributes
+`6.0` once before the outer sum counts the rows.
+
+Previously, adding a literal (`k: 7`), a computed
+scalar (`s: (+ 1 (sum v))`) or a projected column (`c: v`) could change
+the first example from `1200.0` to `300.0`.
+
+For the single weighted value, select `(+ 0 (wsum w v))` or
+`(H (wsum w v))` directly. Similarly, `(* 2 (wsum w v))` gives `600.0`
+instead of `2400.0`, and `(+ (wsum w v) (sum v))` gives `310.0` instead
+of `1240.0`. Select `(+ 1 (wsum w v))` to keep `1.0` beside `k: 7` when
+no rows pass.
+
+**When another reduction acts on a constant**, dropping the outer
+`sum` can change that reduction's contribution. For example, in
+`(sum (+ (wsum w v) (sum 2)))` beside `k: 7`, the old result was `302.0`.
+Dropping the outer `sum` gives `300.0`, or `308.0` with `(sum [2])` and
+`316.0` with `(prod 2)`.
+
+For direct addition, choose the replacement by layout. Each pair of
+values below shows all four rows followed by `where: (> v 2)`. Beside
+`c: v`, each kept row gets the indicated value.
+
+| Second operand of `+` | New outer sum | Keep the old result beside `k: 7` | Keep the old result beside `c: v` |
+|---|---|---|---|
+| `(sum 1)` or `(sum [1])` | 1204 / 502 | `(+ 1 (wsum w v))` (301 / 251) | `(+ (wsum w v) (count v))` (304 / 252) |
+| `(sum 2)` or `(sum [2])` | 1208 / 504 | `(+ 2 (wsum w v))` (302 / 252) | `(+ (wsum w v) (* 2 (count v)))` (308 / 254) |
+| `(prod 2)` | 1208 / 504 | `(+ 2 (wsum w v))` (302 / 252) | `(+ (wsum w v) (pow 2 (count v)))` (316 / 254) |
+
+With `(set A (fn [x y] (+ x y)))`, `(sum (A (wsum w v) (sum 1)))`
+also gives `1204.0` or `502.0`. The helper previously added one even
+beside `c: v`. Select `(A (wsum w v) (sum 1))` directly to keep `301.0`
+or `251.0` per row.
+
+The rule for a reduction **inside** a helper stays the same. With
+`(set F (fn [x] (+ x (sum 1))))`, `(sum (F (wsum w v)))` beside `k: 7`
+still gives `301.0`, or `1.0` with no kept rows.
+
+With an empty filter result or table, the nested sums in the table give `0.0` beside
+`k: 7`, while the replacements there give the constant offset (`1.0` or
+`2.0`). Beside `c: v`, all these queries return no rows.
+
 A keyless `sum` refuses an absolute time in its argument the same way in
 every layout ([#3331](https://github.com/RayforceDB/rayforce/issues/3331)).
 With a DATE column `d`, `(sum (+ 0 (first d)))` raises `type` (`sum

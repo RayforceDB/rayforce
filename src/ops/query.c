@@ -39279,7 +39279,7 @@ static ray_t* select_row_helper_operands(ray_t* e, ray_t* tbl, bool operand, int
 static ray_t* keyless_avg_first_row_if(ray_graph_t* g, ray_t* prior, const uint32_t* scalars,
                                        ray_t* e, ray_t* tbl, int64_t nrows);
 
-enum { NESTED_NONE, NESTED_SPREAD, NESTED_ROWS };
+enum { NESTED_NONE, NESTED_SPREAD, NESTED_ROWS, NESTED_WSUM };
 static int select_nested_written_kind(ray_t* src, ray_t* tbl, ray_t* written, int64_t kid);
 static ray_t* nested_row_sum(ray_t* arg, ray_t* tbl, int64_t nrows);
 static bool nested_bulk_covers(ray_t* e, ray_t* tbl, int64_t nrows, int depth);
@@ -39395,10 +39395,14 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
          * column, before the general evaluator builds a call per cell,
          * when every operand reading a column is one it takes in bulk. */
         ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn_obj->i64;
-        if (uf == ray_sum_fn && agg_elems[1]->type == RAY_LIST &&
-            select_nested_written_kind(val_expr, tbl, written, kid) == NESTED_ROWS &&
-            nested_bulk_covers(agg_elems[1], tbl, nrows, 0)) {
-            agg_value = nested_row_sum(agg_elems[1], tbl, nrows);
+        int nested = uf == ray_sum_fn && agg_elems[1]->type == RAY_LIST
+                   ? select_nested_written_kind(val_expr, tbl, written, kid) : NESTED_NONE;
+        if (nested == NESTED_WSUM ||
+            (nested == NESTED_ROWS && nested_bulk_covers(agg_elems[1], tbl, nrows, 0))) {
+            /* Fold the weighted scalar before scalar_edge_src_whole would
+             * allocate one copy per kept row (#3413). */
+            agg_value = nested == NESTED_WSUM ? select_reduce_whole(val_expr, tbl, nrows, 0, false, false)
+                                              : nested_row_sum(agg_elems[1], tbl, nrows);
             if (!agg_value || RAY_IS_ERR(agg_value)) {
                 ray_release(result);
                 return agg_value ? agg_value : ray_error("oom", NULL);
@@ -52394,6 +52398,9 @@ static __attribute__((noinline, cold)) ray_t* query_frame_segs(ray_t* dict, bool
     return w.n ? query_frame_segs_rw(keys, vals, ids, pushed) : NULL;
 }
 
+/* Borrow the written outputs across early helper expansion (#3413). */
+static _Thread_local ray_t* g_lead_source;
+
 static bool query_local_form_head(ray_t* e);
 static inline __attribute__((always_inline))
 ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool entry) {
@@ -52444,7 +52451,10 @@ ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool 
             const gv_marks_t* gv_prev = g_gv_written;
             if (leads && scan.by) group_value_mark_dict(dict0, &gvm);
             g_gv_written = leads ? &gvm : NULL;
+            ray_t* prev_source = g_lead_source;
+            g_lead_source = leads && !scan.by ? dict0 : NULL;
             r = ray_select_lowered(hoisted ? &hoisted : args, n, scan.user ? 0 : SELECT_NO_USER_FN);
+            g_lead_source = prev_source;
             g_gv_written = gv_prev;
         } else {
             bool nodo_prev = g_hoist_nodo;
@@ -58906,10 +58916,39 @@ static int update_spread_kind(ray_t* e, const int64_t* ids) {
 /* Between reductions allow only arithmetic over numeric literals and
  * direct aggregates (#3325). Track the aggregate separately so a constant
  * subtree is fine but a wholly constant expression keeps its own rules. */
-typedef struct { bool agg, enlist; } nested_source_t;
+typedef struct { bool agg, enlist, weighted; } nested_source_t;
+
+/* A paired reduction is a leaf only under arithmetic in an outer sum
+ * (#3413). Check the original call even after scalar binding. */
+static bool select_nested_wsum(ray_t* a, ray_t* tbl) {
+    if (!a || a->type != RAY_LIST || a->len != 3 || (a->attrs & ATTR_QUOTED) ||
+        !head_is_builtin_binary(fv_head_builtin(a, tbl), ray_wsum_fn)) return false;
+    ray_t** es = ray_data(a);
+    if (query_head_bound(es[0]->i64)) return false;
+    /* Leave scalar broadcasting and validation of incompatible pairs
+     * to the original aggregate plan. Do not evaluate either input. */
+    int64_t len = -1;
+    for (int i = 1; i <= 2; i++) {
+        ray_t* x = es[i];
+        if (x->type == -RAY_SYM && !(x->attrs & ATTR_QUOTED)) {
+            if (tbl_has_col(tbl, x->i64)) continue;
+            x = ray_env_get(x->i64);
+            if (!x || RAY_IS_ERR(x)) return false;
+        }
+        if (ray_is_atom(x) || (x->type == RAY_LIST && query_inline_shape(x, tbl, 0) == INLINE_SCALAR))
+            return false;
+        if (!ray_is_vec(x)) continue;
+        if (!agg_type_admitted(OP_WSUM, x->type) || (len >= 0 && len != ray_len(x))) return false;
+        len = ray_len(x);
+    }
+    return true;
+}
+
 static bool select_nested_inner(ray_t* a, ray_t* tbl, int depth, nested_source_t* src) {
     if (!a || (a->attrs & ATTR_QUOTED) || depth > QUERY_MAX_NEST) return false;
-    if (a->type == RAY_LIST && a->len == 3) {
+    if (depth && select_nested_wsum(a, tbl)) {
+        src->weighted = true;
+    } else if (a->type == RAY_LIST && a->len == 3) {
         ray_t** es = (ray_t**)ray_data(a);
         ray_t* fn = fv_head_builtin(a, tbl);
         if (!fn || query_head_bound(es[0]->i64) ||
@@ -58917,15 +58956,15 @@ static bool select_nested_inner(ray_t* a, ray_t* tbl, int depth, nested_source_t
               head_is_builtin_binary(fn, ray_mul_fn) || head_is_builtin_binary(fn, ray_div_fn))) return false;
         return select_nested_inner(es[1], tbl, depth + 1, src) &&
                select_nested_inner(es[2], tbl, depth + 1, src);
-    }
-    if (a->type == RAY_LIST && a->len == 2) {
+    } else if (a->type == RAY_LIST && a->len == 2) {
         ray_t* h = ((ray_t**)ray_data(a))[0];
         if (!is_agg_expr(a) || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
             query_head_col_hides(tbl, h->i64)) return false;
     } else if (g_n_bound_aggs && a->type == -RAY_SYM) {
         /* The scalar bind may already have taken a direct aggregate. */
         ray_t* call = bound_agg_call(a->i64);
-        if (!call || call->len != 2) return false;
+        if (depth && select_nested_wsum(call, tbl)) src->weighted = true;
+        else if (!call || call->len != 2) return false;
         a = call;
     } else {
         return a->type < 0 && hoist_wl_num(-a->type) && !(a->attrs & RAY_HANDLE_ATTRS);
@@ -58935,7 +58974,7 @@ static bool select_nested_inner(ray_t* a, ray_t* tbl, int depth, nested_source_t
     return true;
 }
 
-static int select_nested_helper_kind(ray_t* e, ray_t* tbl);
+static int select_nested_helper_kind(ray_t* a, ray_t* tbl);
 
 /* As in the aggregate-only path (#2735), enlist is a row constructor
  * when the complete arithmetic source reads a column, or a free vector
@@ -58946,12 +58985,15 @@ static int select_nested_kind(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return NESTED_NONE;
     ray_t** es = (ray_t**)ray_data(e);
     nested_source_t src = {0};
-    if (!select_nested_inner(es[1], tbl, 0, &src)) return select_nested_helper_kind(e, tbl);
-    if (!src.agg ||
-        update_spread_kind(e, NULL) != 1 || query_head_bound(es[0]->i64) ||
+    if (update_spread_kind(e, NULL) != 1 || query_head_bound(es[0]->i64) ||
         query_head_col_hides(tbl, es[0]->i64)) return NESTED_NONE;
+    bool sum = resolve_agg_opcode(es[0]->i64) == OP_SUM;
+    if (!select_nested_inner(es[1], tbl, 0, &src))
+        return sum ? select_nested_helper_kind(es[1], tbl) : NESTED_NONE;
+    if (src.weighted) return sum && !src.enlist ? NESTED_WSUM : NESTED_NONE;
+    if (!src.agg) return NESTED_NONE;
     if (src.enlist && (!expr_reads_no_column(es[1], tbl) || expr_holds_vector_const(es[1], tbl)))
-        return resolve_agg_opcode(es[0]->i64) == OP_SUM && query_text_effect_free(es[1]) &&
+        return sum && query_text_effect_free(es[1]) &&
                !query_expr_has_helper(es[1]) ? NESTED_ROWS : NESTED_NONE;
     return NESTED_SPREAD;
 }
@@ -58965,12 +59007,8 @@ static int select_nested_kind(ray_t* e, ray_t* tbl) {
  * caller's: a body that reduces keeps its one value (#3320, #3377).  A
  * sum whose argument calls a helper but no reduction is not expanded to
  * find out. */
-static int select_nested_helper_kind(ray_t* e, ray_t* tbl) {
-    ray_t** es = (ray_t**)ray_data(e);
-    ray_t* a = es[1];
-    if (es[0]->type != -RAY_SYM || resolve_agg_opcode(es[0]->i64) != OP_SUM ||
-        query_head_bound(es[0]->i64) || query_head_col_hides(tbl, es[0]->i64) ||
-        a->type != RAY_LIST || is_agg_expr(a) || !query_expr_has_helper(a) || !expr_contains_agg(a))
+static int select_nested_helper_kind(ray_t* a, ray_t* tbl) {
+    if (a->type != RAY_LIST || is_agg_expr(a) || !query_expr_has_helper(a) || !expr_contains_agg(a))
         return NESTED_NONE;
     int budget = 4096;
     if (select_called_body_reduces(a, tbl, &budget)) return NESTED_NONE;
@@ -58981,10 +59019,13 @@ static int select_nested_helper_kind(ray_t* e, ray_t* tbl) {
      * reduction, as under an identity helper, keeps its one value, as in
      * select_arith_spread.  A row constructor under a helper keeps its
      * one value too. */
-    int kind = x != a && !query_expr_has_helper(x) && x->type == RAY_LIST && !is_agg_expr(x) &&
-               select_nested_inner(x, tbl, 0, &src) && src.agg &&
-               !(src.enlist && (!expr_reads_no_column(x, tbl) || expr_holds_vector_const(x, tbl)))
-               ? NESTED_SPREAD : NESTED_NONE;
+    int kind = NESTED_NONE;
+    if (x != a && !query_expr_has_helper(x) && x->type == RAY_LIST && !is_agg_expr(x) &&
+        select_nested_inner(x, tbl, 0, &src) && src.agg) {
+        if (src.weighted) kind = src.enlist ? NESTED_NONE : NESTED_WSUM;
+        else if (!src.enlist || (expr_reads_no_column(x, tbl) && !expr_holds_vector_const(x, tbl)))
+            kind = NESTED_SPREAD;
+    }
     ray_release(x);
     return kind;
 }
@@ -59036,6 +59077,12 @@ static ray_t* select_with_free_vectors(ray_t* dict, ray_t* engine, unsigned plan
 /* Both the written output and its expansion must be direct reductions. */
 static int select_nested_written_kind(ray_t* src, ray_t* tbl, ray_t* written, int64_t kid) {
     int kind = select_nested_kind(src, tbl);
+    /* A helper containing a constant reduction can be written in place
+     * even before the free-vector pass. It must qualify as written too. */
+    if (kind == NESTED_WSUM && g_lead_source) {
+        ray_t* original = ray_dict_probe_sym_borrowed(g_lead_source, kid);
+        if (original && original != src && select_nested_kind(original, tbl) != kind) return NESTED_NONE;
+    }
     if (kind && written) {
         ray_t* original = ray_dict_probe_sym_borrowed(written, kid);
         if (original && original != src && select_nested_kind(original, tbl) != kind) return NESTED_NONE;
@@ -59048,11 +59095,13 @@ static int select_nested_output_kind(ray_t* src, ray_t* tbl, unsigned plan, int6
 }
 
 static bool select_nested_spread(ray_t* e, ray_t* tbl) {
-    return select_nested_kind(e, tbl) == NESTED_SPREAD;
+    int kind = select_nested_kind(e, tbl);
+    return kind == NESTED_SPREAD || kind == NESTED_WSUM;
 }
 
 static bool select_nested_output(ray_t* src, ray_t* tbl, unsigned plan, int64_t kid) {
-    return select_nested_output_kind(src, tbl, plan, kid) == NESTED_SPREAD;
+    int kind = select_nested_output_kind(src, tbl, plan, kid);
+    return kind == NESTED_SPREAD || kind == NESTED_WSUM;
 }
 
 /* Avoid a column of intermediate values (and one enlist allocation per
@@ -67377,9 +67426,10 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
     for (int h = 0; good && h < b->n; h++) {
         if (n_rstub && rstub[h]) continue;   /* bound once the tests reach it */
         /* First of a scalar reduction keeps its one value in this slot,
-         * so (sum 1) is not multiplied twice. Use the private head to
+         * so neither (sum 1) nor a singleton wsum spreads twice. Use the private head to
          * avoid capture, and leave known range slots on their fast path. */
-        if (b->nested[h] && (!rv || !rv[h]) && update_spread_kind(b->hx[h], NULL) == 1) {
+        if (b->nested[h] && (!rv || !rv[h]) &&
+            (update_spread_kind(b->hx[h], NULL) == 1 || select_nested_wsum(b->hx[h], tbl))) {
             ray_t* head = ray_sym(RAY_FIRST_HEAD_ID);
             ray_t* call = builtin_call1(head, b->hx[h]);
             if (head && RAY_IS_ERR(head)) ray_error_free(head);
