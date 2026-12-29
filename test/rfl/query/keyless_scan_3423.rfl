@@ -101,6 +101,12 @@ n -- 1
 (try (select {s: (scan (fn [a b] (raise "boom")) v) k: 7 where: (> v 1) from: t}) (fn [e] e)) -- "boom"
 ;; and a grouped select after it reads as before
 (at (select {s: (scan + v) by: g from: t}) 's) -- (list [1 3] [6])
+;; and so do selects and an update whose scans the hoist does not take: an
+;; aggregate's, grouped and keyless, and update's, which reads the whole
+;; table itself
+(at (select {s: (sum (scan + v)) by: g where: (> v 1) from: t}) 's) -- [2 5]
+(at (select {s: (count (scan + v)) k: 7 where: (> v 1) from: t}) 's) -- [2]
+(at (update {s: (scan + v) from: t where: (> v 1)}) 's) -- [0Nl 3 6]
 ;; one that raises on its first call raises, and is not called again
 (set once (fn [a b] (set n (+ n 1)) (if (== n 1) (raise "first") (+ a b))))
 (set n 0)
@@ -164,9 +170,11 @@ n -- 0
 (at (select {s: (scan + (list v v v)) from: t}) 's) -- (list [1 2 3] [2 4 6] [3 6 9])
 (at (select {s: (scan + (til v)) from: t}) 's) -- (list [0] [0 1] [0 1 3])
 
-;; unchanged: grouped, column-free and LIST-column scans
+;; unchanged: grouped without where:, column-free and LIST-column scans
 (at (select {s: (scan + v) by: g from: t}) 's) -- (list [1 3] [6])
-(at (select {s: (scan + v) by: g where: (> v 1) from: t}) 's) -- (list [2] [5])
+;; grouped under where:, the whole table's scan at the kept rows, split by
+;; group, as sums (#3425)
+(at (select {s: (scan + v) by: g where: (> v 1) from: t}) 's) -- (list [3] [6])
 (at (select {s: (scan + [1 2 3]) from: t}) 's) -- (list [1 3 6] [1 3 6] [1 3 6])
 (at (select {s: (scan + l) from: (table [l] (list (list [1 2] [3 4])))}) 's) -- (list [1 3] [3 7])
 ;; update reads the whole table, as before
