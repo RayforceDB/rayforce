@@ -58839,6 +58839,8 @@ static bool select_nested_inner(ray_t* a, ray_t* tbl, int depth, nested_source_t
     return true;
 }
 
+static int select_nested_helper_kind(ray_t* e, ray_t* tbl);
+
 /* As in the aggregate-only path (#2735), enlist is a row constructor
  * when the complete arithmetic source reads a column, or a free vector
  * that the planner may later replace by one. The column and the
@@ -58848,13 +58850,47 @@ static int select_nested_kind(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return NESTED_NONE;
     ray_t** es = (ray_t**)ray_data(e);
     nested_source_t src = {0};
-    if (!select_nested_inner(es[1], tbl, 0, &src) || !src.agg ||
+    if (!select_nested_inner(es[1], tbl, 0, &src)) return select_nested_helper_kind(e, tbl);
+    if (!src.agg ||
         update_spread_kind(e, NULL) != 1 || query_head_bound(es[0]->i64) ||
         query_head_col_hides(tbl, es[0]->i64)) return NESTED_NONE;
     if (src.enlist && (!expr_reads_no_column(es[1], tbl) || expr_holds_vector_const(es[1], tbl)))
         return resolve_agg_opcode(es[0]->i64) == OP_SUM && query_text_effect_free(es[1]) &&
                !query_expr_has_helper(es[1]) ? NESTED_ROWS : NESTED_NONE;
     return NESTED_SPREAD;
+}
+
+/* #3403.  sum follows the #3341 argument rule, as select_arith_spread
+ * does for the other reducers: a pure helper written in place whose body
+ * reduces nothing reads as its expansion, so (sum (H (sum v))),
+ * H=(fn [x] (+ 0 x)), is (sum (+ 0 (sum v))), and (sum (+ 1 (H (sum v))))
+ * is (sum (+ 1 (+ 0 (sum v)))); each takes its direct route (#3325),
+ * alone as beside another output.  Only an argument's reduction is the
+ * caller's: a body that reduces keeps its one value (#3320, #3377).  A
+ * sum whose argument calls a helper but no reduction is not expanded to
+ * find out. */
+static int select_nested_helper_kind(ray_t* e, ray_t* tbl) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* a = es[1];
+    if (es[0]->type != -RAY_SYM || resolve_agg_opcode(es[0]->i64) != OP_SUM ||
+        query_head_bound(es[0]->i64) || query_head_col_hides(tbl, es[0]->i64) ||
+        a->type != RAY_LIST || is_agg_expr(a) || !query_expr_has_helper(a) || !expr_contains_agg(a))
+        return NESTED_NONE;
+    int budget = 4096;
+    if (select_called_body_reduces(a, tbl, &budget)) return NESTED_NONE;
+    ray_t* x = query_inline_helpers(a, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return NESTED_NONE; }
+    nested_source_t src = {0};
+    /* Only inlined arithmetic spreads: an expansion that is itself a
+     * reduction, as under an identity helper, keeps its one value, as in
+     * select_arith_spread.  A row constructor under a helper keeps its
+     * one value too. */
+    int kind = x != a && !query_expr_has_helper(x) && x->type == RAY_LIST && !is_agg_expr(x) &&
+               select_nested_inner(x, tbl, 0, &src) && src.agg &&
+               !(src.enlist && (!expr_reads_no_column(x, tbl) || expr_holds_vector_const(x, tbl)))
+               ? NESTED_SPREAD : NESTED_NONE;
+    ray_release(x);
+    return kind;
 }
 
 /* Borrow x. Collections, text and functions keep the direct call's rules.
