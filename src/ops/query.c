@@ -57765,8 +57765,10 @@ static ray_t* fv_value(ray_t* e, ray_t* tbl, const fv_cols_t* fc) {
         }
     } else if (e->type > 0 && e->type != RAY_LIST) {
         b = e;
-    } else if (!(e->attrs & ATTR_QUOTED) && select_is_quote_form(e)) {
-        b = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    } else if (e->type == RAY_LIST && e->len == 2 && !(e->attrs & ATTR_QUOTED)) {
+        /* Inlined globals use query_quote_head's private head when quote is rebound. */
+        ray_t** el = (ray_t**)ray_data(e);
+        if (value_fn_head(el[0]) || select_is_quote_form(e)) b = el[1];
     }
     return b && ray_is_vec(b) ? b : NULL;
 }
