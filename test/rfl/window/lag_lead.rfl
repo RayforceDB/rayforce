@@ -57,8 +57,9 @@
 (set prev lag)
 (at (window {from: T part: [k] asc: [o] funcs: {x: (prev o)}}) 'x) -- [2 0Nl 1 0Nl 1]
 
-;; the row count is a positive integer
-(window {from: T funcs: {x: (lag o 0)}}) !- range
+;; the row count is a non-negative integer (0 returns the column unchanged)
+(at (window {from: T funcs: {x: (lag o 0)}}) 'x) -- (at T 'o)
+(at (window {from: T funcs: {x: (lead o 0)}}) 'x) -- (at T 'o)
 (window {from: T funcs: {x: (lead o -1)}}) !- range
 (window {from: T funcs: {x: (lag o 1.5)}}) !- domain
 (window {from: T funcs: {x: (lag o 0Nl)}}) !- domain
@@ -87,8 +88,9 @@
 (map nil? (at Y 'p2)) -- (list true true true true [false])
 ;; the window form's row count is evaluated once, as the direct call's
 ;; argument is: a global, a call, a cast, a helper and a lambda's
-;; parameter, each beside the direct call over the column; the same errors
-;; at 0, -1 and a null count, and three arguments are an arity error.  A
+;; parameter, each beside the direct call over the column; the same identity
+;; at 0, the same errors at -1 and a null count, and three arguments are an
+;; arity error.  A
 ;; count that reads a column of the table, by its name or in a helper, is
 ;; refused; a name the helper or a do binds itself is no column.
 (set V (table [k i] (list ['a 'a 'a 'b 'b] [5 0Nl 7 8 9])))
@@ -105,7 +107,7 @@
 ((fn [m] (at (window {from: V part: [k] funcs: {r: (lead i m)}}) 'r)) 1) -- [0Nl 7 0Nl 9 0Nl]
 (lag (at V 'i) (- 0 1)) !- range
 (at (window {from: V funcs: {r: (lag i (- 0 1))}}) 'r) !- range
-(at (window {from: V funcs: {r: (lag i (- 1 1))}}) 'r) !- range
+(at (window {from: V funcs: {r: (lag i (- 1 1))}}) 'r) -- (at V 'i)
 (lag (at V 'i) Z) !- domain
 (at (window {from: V funcs: {r: (lag i Z)}}) 'r) !- domain
 (lag (at V 'i) 1 2) !- arity

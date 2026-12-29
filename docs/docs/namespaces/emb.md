@@ -38,6 +38,8 @@ Signature: `(.emb.cos-dist a b)`. Cosine distance, `1 - cos(a, b)`: lower is clo
 (.emb.cos-dist [0Nf 1.0] [1.0 0.0])   ;; => 0Nf
 ```
 
+Coordinates whose squares overflow or underflow (in F64, magnitudes beyond about `1e154`, or so small that the sum of squares is below about `1e-292`) are scaled by powers of two first, so `(.emb.cos-dist [3e200 4e200] [3e200 4e200])` is `0.0`. A vector of zeros, or one with a missing coordinate, gives the answer it gives at ordinary magnitudes.
+
 A null coordinate in either vector makes the distance missing, `0Nf`, even when the other vector is all zeros; this holds in either argument order, for F32 and F64, and for each row of a column. Up to 3.6 such a pair gave `1.0`, as if the vectors were orthogonal; to get that value back, fill the missing distances, `(fill 1.0 (.emb.cos-dist col q))`. An integer null, `0Ni` or `0Nl`, is a null coordinate too, in every metric here, in `.emb.knn`, in the query of `nearest: (.emb.knn …)` and in `norm`; up to 3.6 it counted as its sentinel, about -2.1e9 for `0Ni` and -9.2e18 for `0Nl`, so `(.emb.l2-dist [0Ni 1i] [1.0 0.0])` was `2.14748e+09`, `(.emb.l2-dist [0Nl 1] [1.0 0.0])` was `9.22337e+18` and `(.emb.cos-dist [0Ni 1i] [1.0 0.0])` was `2.0`. The HNSW index, `.emb.hnsw.build` and `.emb.ann` (also under `nearest:`), still reads an integer null as its sentinel.
 
 ## `.emb.inner-prod` { #emb-inner-prod }
@@ -48,17 +50,27 @@ Signature: `(.emb.inner-prod a b)`. The inner product: higher is closer.
 
 Signature: `(.emb.l2-dist a b)`. Euclidean distance: lower is closer.
 
+Differences whose squares overflow or underflow (in F64, magnitudes beyond about `1e154`, or so small that the sum of squares is below about `1e-292`) are scaled by powers of two first, so `(.emb.l2-dist [3e200 4e200] [0.0 0.0])` is `5e200`. The distance is null when a coordinate is missing or when the distance itself is past the largest F64. In a column of F32 rows each row is compared in F32, so to it a query coordinate past the F32 range (about `3.4e38`) is infinite and its distance null: `(.emb.l2-dist (list (as 'F32 [1.0 1.0])) [1e300 0.0])` is `[0Nf]`, though the pair alone, `(.emb.l2-dist (as 'F32 [1.0 1.0]) [1e300 0.0])`, is computed in F64 and is `1e300`.
+
 ## `.emb.knn` { #emb-knn }
 
 Signature: `(.emb.knn col query k [metric])`. Scans every vector of `col` and returns a table `{_rowid, _dist}` of the `k` nearest to `query`, ascending by distance. `metric` is `'cosine` (default), `'l2` or `'ip`. No index is needed; it is the right tool for small columns and one-off queries.
 
-The scan is exact and runs on the worker pool: a column of F32 or F64 vectors is computed in its own width, a run of rows to a worker, each keeping its own best. Of rows as near as each other the earlier comes first, so the answer does not depend on the number of workers. The same scan serves `nearest: (.emb.knn …)` in `select`, with or without a `where:`, over a table in memory or a partitioned one, and a distance over a whole column (`(.emb.cos-dist col query)`) is shared out the same way.
+The scan is exact and runs on the worker pool: a column of F32 or F64 vectors is computed in its own width, a run of rows to a worker, each keeping its own best. A row whose sums of squares overflow or underflow that width (in F64 beyond about `1e154` or with a sum of squares below about `1e-292`; in F32 beyond about `1e19` or with a sum of squares below about `1e-31`) is worked out again in F64, scaled by powers of two, against the query in that same width: an F32 row still sees the query rounded to F32, so a query coordinate past the F32 range is infinite to it: its `l2` is null, and so is its `cosine`, except that a row whose squares all round to zero in F32 (a row of zeros, or of coordinates below about `3e-23`) is at `1.0`. Of rows as near as each other the earlier comes first, so the answer does not depend on the number of workers. The same scan serves `nearest: (.emb.knn …)` in `select`, with or without a `where:`, over a table in memory or a partitioned one, and a distance over a whole column (`(.emb.cos-dist col query)`) is shared out the same way.
 
 A row whose distance is missing (a null coordinate in the row or in the query, or a distance out of the F64 range) still counts: it ranks after every row that has a distance, missing rows among themselves by row, and its `_dist` is `0Nf`. So `k` rows come back whenever the column has `k`, and with a null query they are the first `k` rows, each at `0Nf`. Up to 3.6 a missing distance could take any place in the answer, also ahead of an exact match, depending on the order of the rows and the number of workers, and `_dist` showed it as `nan` or `-nan`. To leave such rows out, filter them in `where:` or drop the `0Nf` rows of the answer.
 
 ```lisp
 (.emb.knn vecs [0.1 0.2 0.3 0.4] 2)
 (at (.emb.knn (list [0Nf 1.0] [1.0 0.0] [2.0 0.0]) [1.0 0.0] 3 'l2) '_rowid)   ;; => [1 2 0]
+```
+
+Earlier versions gave rows of extreme magnitude (as above, squares overflowing or underflowing their width) `0Nf`, `0` or `1` and ranked them by that. To keep such vectors out of a search, filter them first, by bounds your application chooses: no bound gives back the old answers exactly. Keep rows of zeros apart, as a lower bound would drop them too:
+
+```lisp
+(set m (map (fn [r] (max (abs r))) rows))
+(set keep (where (or (== m 0.0) (and (>= m 1e-100) (<= m 1e100)))))
+(.emb.knn (at rows keep) query 10)   ;; _rowid indexes `keep`
 ```
 
 ## `.emb.hnsw.build` { #emb-hnsw-build }

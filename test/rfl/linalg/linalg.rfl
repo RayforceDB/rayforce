@@ -154,3 +154,13 @@
 (< (mdiff (mmu (flip B64) (flip A64)) (flip P64)) 0.000000001) -- true
 ;; nulls in F32 rows come through as nulls
 (nil? (at (at (mmu (list (as 'F32 [1.0 0Nf]) (as 'F32 [3.0 4.0])) (list (as 'F32 [1.0 0.0]) (as 'F32 [0.0 1.0]))) 0) 1)) -- true
+
+;; flip converts between dicts and tables
+(flip {a: [1 2] b: [3 4]}) -- (table [a b] (list [1 2] [3 4]))
+(flip (table [a b] (list [1 2] [3 4]))) -- (dict [a b] (list [1 2] [3 4]))
+(identical (flip (flip (table [a b] (list [1 2] [3.5 4.5])))) (table [a b] (list [1 2] [3.5 4.5]))) -- true
+(identical (flip (flip (dict [a b] (list ["x" "y"] [1 2])))) (dict [a b] (list ["x" "y"] [1 2]))) -- true
+(flip (dict [] [])) -- (table [] [])
+(flip (table [] [])) -- (dict (as 'SYM []) (list))
+(flip {a: [1 2] b: [3 4 5]}) !- domain
+(flip (dict [1 2] (list [1 2] [3 4]))) !- type

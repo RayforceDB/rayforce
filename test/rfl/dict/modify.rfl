@@ -1,0 +1,71 @@
+;; Functional modify on dictionaries and optional 4th argument
+(set dm_d (dict [a b c] [1 2 3]))
+(modify dm_d 'a (fn [x] (* x 10))) -- {a:10 b:2 c:3}
+(modify dm_d 'a + 10) -- {a:11 b:2 c:3}
+(modify dm_d [a c] * 3) -- {a:3 b:2 c:9}
+;; Original dict is not mutated
+(at dm_d 'a) -- 1
+(at dm_d 'c) -- 3
+;; Missing key and integer-keyed dicts
+(modify dm_d 'missing + 1) !- domain
+(modify (dict [1 2] [10 20]) 2 + 5) -- (dict [1 2] [10 25])
+;; Table with optional 4th argument
+(set dm_t (table [k v] (list ['a 'b] [10 20])))
+(at (modify dm_t 'v + 5) 'v) -- [15 25]
+(at dm_t 'v) -- [10 20]
+;; Errors
+(modify 42 'a + 1) !- type
+(modify dm_d 'a) !- arity
+(modify dm_d 'a + 1 2) !- arity
+;; Repeated keys, missing key after valid update, callback error, empty key vector
+(modify dm_d [a a] + 10) -- {a:21 b:2 c:3}
+(modify dm_d [a missing] + 1) !- domain
+(at dm_d 'a) -- 1
+(try (modify dm_d [a b] (fn [x y] (if (== x 2) (raise "boom") (+ x y))) 10) (fn [e] e)) -- "boom"
+(at dm_d 'a) -- 1
+(modify dm_d (as 'SYM []) + 1) -- {a:1 b:2 c:3}
+(modify dm_d (as 'SYM []) 42) !- type
+;; Table callback shape validation
+(modify dm_t 'v take 1) !- domain
+(modify dm_t 'v concat [30 40]) !- domain
+(modify dm_t 'v sum) !- type
+;; Direct binary callback stays vectorized on large tables
+(set dm_big (table [k v] (list (til 65536) (til 65536))))
+(set _ (modify dm_big 'v + 5))
+(sum (at (modify dm_big 'v + 5) 'v)) -- (sum (+ (til 65536) 5))
+(< (at (.mem.ts (modify dm_big 'v + 5)) 'alloc-count) 200) -- true
+;; Full update on a 4,096-key dictionary
+(set dm_k (til 4096))
+(set dm_4k (dict dm_k (til 4096)))
+(sum (value (modify dm_4k dm_k + 1))) -- (sum (+ (til 4096) 1))
+;; Binary callbacks must accept both arguments.
+(modify dm_d 'a neg 5) !- arity
+(modify dm_d [a b] neg 5) !- arity
+(modify dm_t 'v neg 5) !- arity
+(modify dm_d 'a max 5) -- {a:5 b:2 c:3}
+;; Batch lookup uses the same numeric equality as scalar lookup.
+(modify (dict [1 2] [10 20]) [2.0] + 5) -- (dict [1 2] [10 25])
+;; Lazy callback results are materialized before being stored.
+(set dm_nested (dict [a b] (list [1 2 2] [2 3 4])))
+(sum (value (modify dm_nested [a b] (fn [x] (count (distinct x)))))) -- 5
+(sum (value (modify dm_nested [a b] (fn [x y] (+ y (count (distinct x)))) 1))) -- 7
+(at (modify dm_t 'v (fn [x y] (reverse (+ x y))) 5) 'v) -- [25 15]
+
+;; Special forms that require syntax are rejected, even for an empty batch.
+(modify dm_d 'a try 9) !- type
+(modify dm_t 'v try 9) !- type
+(modify dm_d (as 'SYM []) if) !- type
+(modify dm_d (as 'SYM []) neg 5) -- {a:1 b:2 c:3}
+(modify {a: true} 'a and false) -- {a:false}
+(modify {a: false} 'a or true) -- {a:true}
+
+;; Cross-type probes follow scalar dictionary equality, preserving the
+;; first match and applying repeated updates in vector order.
+(modify (dict [0Nl 0 2] [10 20 30]) [0Nf -0.0] + 1) -- (dict [0Nl 0 2] [11 21 30])
+(modify (dict [0Nl 0 2] [10 20 30]) [2.5] + 1) !- domain
+(modify (dict [9007199254740993 9007199254740992] [10 20]) [9007199254740992.0 9007199254740992.0] + 1) -- (dict [9007199254740993 9007199254740992] [12 20])
+(set dm_float_keys (as 'F64 dm_k))
+(value (modify dm_4k dm_float_keys + 1)) -- (value (modify dm_4k dm_k + 1))
+(set dm_mixed_allocs (at (.mem.ts (modify dm_4k dm_float_keys + 1)) 'alloc-count))
+(set dm_same_allocs (at (.mem.ts (modify dm_4k dm_k + 1)) 'alloc-count))
+(< dm_mixed_allocs (+ dm_same_allocs 32)) -- true

@@ -768,22 +768,26 @@ static ray_t* parse_vector(ray_parser_t *p) {
      * dereference them as ray_t*. */
     int8_t first_type = elems[0]->type;
     bool homogeneous = true;
+    bool has_non_atom = false;
     bool has_float = (first_type == -RAY_F64);
     bool has_int   = (first_type == -RAY_I64);
     bool all_numeric = (first_type == -RAY_I64 || first_type == -RAY_F64);
 
     for (int32_t i = 0; i < count; i++) {
         /* Inside [...], names are symbol literals, not variable references */
-        if (elems[i]->type == -RAY_SYM) {
+        int8_t t = elems[i]->type;
+        if (t >= 0) has_non_atom = true;
+        if (t == -RAY_SYM) {
             elems[i]->attrs |= ATTR_QUOTED;   /* names inside [...] are literal symbols */
         }
         if (i == 0) continue;
-        int8_t t = elems[i]->type;
         if (t != first_type) homogeneous = false;
         if (t == -RAY_F64)      has_float = true;
         else if (t == -RAY_I64) has_int = true;
         if (t != -RAY_I64 && t != -RAY_F64) all_numeric = false;
     }
+
+    if (has_non_atom) goto boxed_list;
 
     /* All same atom type -> typed vector */
     if (homogeneous && first_type < 0) {
@@ -918,10 +922,12 @@ static ray_t* parse_vector(ray_parser_t *p) {
         return vec;
     }
 
-boxed_list:
+boxed_list:;
     /* Mixed types in vector literal — domain error */
     for (int32_t i = 0; i < count; i++) ray_release(elems[i]);
     ray_free(elems_buf);
+    if (has_non_atom)
+        return ray_error("domain", "parse: vector literal holds unevaluated atoms only; use (list ...) or (enlist ...) for expressions or nested values");
     return ray_error("domain", "parse: vector literal mixes incompatible element types");
 }
 

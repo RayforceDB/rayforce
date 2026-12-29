@@ -4245,6 +4245,10 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
     typedef struct { uint32_t ix; uint8_t phase; } ew_ent_t;
     enum { EW_NEW = 0, EW_PENDING = 1, EW_DONE = 2 };
 
+    /* The binary kernels represent even atom arithmetic as a vector.
+     * Recover an atom for a nested reduction only if every input to this
+     * tree was an atom. A vector from first/last can also have length one. */
+    bool scalar = OP_NESTED_SPREAD(root);
     ew_index_t x;
     ray_t* hdr = NULL;
     ray_t** vals = NULL;
@@ -4336,6 +4340,7 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
                 if (expr_compile(g, g->table, n, &ex, &cerr)) {
                     ray_t* vec = expr_eval_full(&ex, nr);
                     if (vec && !RAY_IS_ERR(vec)) {
+                        scalar = false;
                         vals[e.ix]  = vec;
                         state[e.ix] = EW_DONE;
                         continue;
@@ -4371,6 +4376,7 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
                         in[k] = NULL;
                         goto emit_fail;
                     }
+                    if (scalar && !ray_is_atom(in[k])) scalar = false;
                 }
             }
 
@@ -4399,7 +4405,10 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
     }
 
     result = vals[0];
-    vals[0] = NULL;
+    if (scalar && ray_is_vec(result) && result->len == 1) {
+        result = ray_first_fn(vals[0]);
+        if (!result) result = ray_error("oom", NULL);
+    } else vals[0] = NULL;
 
 done:
     /* Release stragglers: partially-evaluated memo entries on the error

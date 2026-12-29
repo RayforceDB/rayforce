@@ -156,6 +156,26 @@
 (< 'kiwi "c") !- type
 (min 'kiwi "c") !- type
 (within (at F 's) ["c" "m"]) !- type
+;; ...and "" against a SYM vector is its null test there, as one cell
+;; against "" is: the select's answer, in memory and splayed, either side
+(!= (at D 's) "") -- [true true true true true true true true false true true true true true true true true true false true]
+(identical (!= (at D 's) "") (at (select {r: (!= s "") from: D}) 'r)) -- true
+(identical (== (at D 's) "") (at (select {r: (== s "") from: D}) 'r)) -- true
+(identical (== "" (at D 's)) (at (select {r: (== s "") from: D}) 'r)) -- true
+(identical (!= "" (at F 's)) (at (select {r: (!= s "") from: F}) 'r)) -- true
+(identical (== (at F 's) "") (at (select {r: (== s "") from: D}) 'r)) -- true
+(== (at D 's) "nosuch1936x") !- type
+(!= (at D 's) "kiwi") !- type
+;; on the symbol kernel: a 100 000-row column allocates a handful of
+;; blocks, not an atom a row
+(.db.splayed.set "/tmp/rfl_symstr_q/b/t/" (table [s] (list (take L 100000))) "/tmp/rfl_symstr_q/b/.sym")
+(set B (.db.splayed.get "/tmp/rfl_symstr_q/b/t/" "/tmp/rfl_symstr_q/b/.sym"))
+(set BM (take L 100000))
+(set allocs (fn [th] (get (.mem.ts (th)) (quote alloc-count))))
+(sum (!= (at B 's) "")) -- 90000
+(< (allocs (fn [] (!= (at B 's) ""))) 100) -- true
+(< (allocs (fn [] (== "" (at B 's)))) 100) -- true
+(< (allocs (fn [] (!= BM ""))) 100) -- true
 (ids (select {from: (table [id t] (list (til 3) (list "apple" "kiwi" "zoo"))) where: (>= (W t) "c")})) -- [1 2]
 ;; a list of strings: cell by cell, each string as the symbol it spells
 (ids (select {from: (table [id s] (list (til 4) ['apple 'kiwi 'banana 'zoo])) where: (>= (W s) (list "apple" "x" "c" "zoo"))})) -- [0 3]

@@ -1,0 +1,35 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; flip over a parted table handle (.db.parted.get) materializes partitioned
+;; columns and the virtual MAPCOMMON partition column into ordinary vectors
+;; so the returned dict is indexable, countable, and round-trips via flip.
+(.sys.exec "rm -rf /tmp/rfl_flip_parted")
+(.db.splayed.set "/tmp/rfl_flip_parted/2024.01.01/t/" (table [x s] (list [1 2] [a b])) "/tmp/rfl_flip_parted/.sym")
+(.db.splayed.set "/tmp/rfl_flip_parted/2024.01.02/t/" (table [x s] (list [3 4 5] [c d e])) "/tmp/rfl_flip_parted/.sym")
+(set _fp (.db.parted.get "/tmp/rfl_flip_parted/" 't))
+(set _fd (flip _fp))
+(type _fd) -- 'DICT
+(key _fd) -- ['date 'x 's]
+(type (at _fd 'date)) -- 'DATE
+(type (at _fd 'x)) -- 'I64
+(type (at _fd 's)) -- 'SYM
+(count (at _fd 'date)) -- 5
+(count (at _fd 'x)) -- 5
+(at _fd 'date) -- [2024.01.01 2024.01.01 2024.01.02 2024.01.02 2024.01.02]
+(at _fd 'x) -- [1 2 3 4 5]
+(at _fd 's) -- ['a 'b 'c 'd 'e]
+(set _fr (flip _fd))
+(type _fr) -- 'TABLE
+(count _fr) -- 5
+(at _fr 'date) -- [2024.01.01 2024.01.01 2024.01.02 2024.01.02 2024.01.02]
+(at _fr 'x) -- [1 2 3 4 5]
+(at _fr 's) -- ['a 'b 'c 'd 'e]
+;; Partition missing a column fills nulls cleanly.
+(.sys.exec "rm -rf /tmp/rfl_flip_parted_miss")
+(.db.splayed.set "/tmp/rfl_flip_parted_miss/2024.01.01/t/" (table [x y] (list [1 2] [10.0 20.0])))
+(.db.splayed.set "/tmp/rfl_flip_parted_miss/2024.01.02/t/" (table [x] (list [3 4 5])))
+(set _fpm (.db.parted.get "/tmp/rfl_flip_parted_miss/" 't))
+(set _fdm (flip _fpm))
+(type (at _fdm 'y)) -- 'F64
+(at _fdm 'y) -- [10.0 20.0 0Nf 0Nf 0Nf]
+(at (flip _fdm) 'y) -- [10.0 20.0 0Nf 0Nf 0Nf]
+(.sys.exec "rm -rf /tmp/rfl_flip_parted /tmp/rfl_flip_parted_miss")

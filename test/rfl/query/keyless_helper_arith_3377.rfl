@@ -1,0 +1,168 @@
+;; @also-unfused
+;; #3377. Arithmetic over numeric literals around a helper the planner
+;; writes in place whose body reduces keeps the helper's one value (#3320):
+;; the outer aggregate reduces it once, alone, beside another aggregate,
+;; beside a literal, and on each row beside a column.  A direct inner
+;; aggregate under the same arithmetic still spreads (#3325).
+(set t (table [v] (list [1 2 3 4])))
+(set g (fn [x] (sum x)))
+(at (select {r: (sum (+ 0 (g v))) from: t}) 'r) -- [10]
+(value (select {r: (sum (+ 0 (g v))) s: (sum v) from: t})) -- (list [10] [10])
+(value (select {s: (sum v) r: (sum (+ 0 (g v))) from: t})) -- (list [10] [10])
+(value (select {r: (sum (+ 0 (g v))) k: 7 from: t})) -- (list [10] [7])
+(value (select {r: (sum (+ 0 (g v))) w: v from: t})) -- (list [10 10 10 10] [1 2 3 4])
+(value (select {w: v r: (sum (+ 0 (g v))) from: t})) -- (list [1 2 3 4] [10 10 10 10])
+
+;; Other arithmetic, in either operand.
+(at (select {r: (sum (* 2 (g v))) from: t}) 'r) -- [20]
+(at (select {r: (sum (* 2 (g v))) s: (sum v) from: t}) 'r) -- [20]
+(at (select {r: (sum (* 2 (g v))) k: 7 from: t}) 'r) -- [20]
+(at (select {r: (sum (* 2 (g v))) w: v from: t}) 'r) -- [20 20 20 20]
+(at (select {r: (sum (+ 1 (g v))) from: t}) 'r) -- [11]
+(at (select {r: (sum (+ 1 (g v))) s: (sum v) from: t}) 'r) -- [11]
+(at (select {r: (sum (+ 1 (g v))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (sum (+ 1 (g v))) w: v from: t}) 'r) -- [11 11 11 11]
+(at (select {r: (sum (+ (g v) 0)) from: t}) 'r) -- [10]
+(at (select {r: (sum (+ (g v) 0)) s: (sum v) from: t}) 'r) -- [10]
+(at (select {r: (sum (+ (g v) 0)) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (- 0 (g v))) from: t}) 'r) -- [-10]
+(at (select {r: (sum (- 0 (g v))) k: 7 from: t}) 'r) -- [-10]
+(at (select {r: (sum (div (g v) 2)) from: t}) 'r) -- [5]
+(at (select {r: (sum (div (g v) 2)) s: (sum v) from: t}) 'r) -- [5]
+(at (select {r: (sum (div (g v) 2)) k: 7 from: t}) 'r) -- [5]
+(at (select {r: (sum (div (g v) 2)) w: v from: t}) 'r) -- [5 5 5 5]
+(at (select {r: (sum (/ (g v) 4)) from: t}) 'r) -- [2.5]
+(at (select {r: (sum (/ (g v) 4)) k: 7 from: t}) 'r) -- [2.5]
+(at (select {r: (sum (+ 1 (* 2 (g v)))) from: t}) 'r) -- [21]
+(at (select {r: (sum (+ 1 (* 2 (g v)))) k: 7 from: t}) 'r) -- [21]
+(at (select {r: (sum (+ (g v) (g v))) from: t}) 'r) -- [20]
+(at (select {r: (sum (+ (g v) (g v))) k: 7 from: t}) 'r) -- [20]
+
+;; Under where: the helper reduces the kept rows once.
+(at (select {r: (sum (+ 0 (g v))) from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (+ 0 (g v))) s: (sum v) from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (+ 0 (g v))) k: 7 from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (+ 0 (g v))) w: v from: t where: (> v 2)}) 'r) -- [7 7]
+(at (select {r: (sum (* 2 (g v))) from: t where: (> v 2)}) 'r) -- [14]
+(at (select {r: (sum (* 2 (g v))) k: 7 from: t where: (> v 2)}) 'r) -- [14]
+(at (select {r: (sum (+ 1 (g v))) from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (sum (+ 1 (g v))) k: 7 from: t where: (> v 2)}) 'r) -- [8]
+(at (select {r: (sum (div (g v) 2)) from: t where: (> v 2)}) 'r) -- [3]
+(at (select {r: (sum (div (g v) 2)) k: 7 from: t where: (> v 2)}) 'r) -- [3]
+
+;; With no row kept the helper's value is its sum of nothing, 0, as for
+;; (sum (G)) (#3320); the arithmetic still applies once.
+(at (select {r: (sum (+ 0 (g v))) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (+ 0 (g v))) s: (sum v) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (+ 0 (g v))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (+ 0 (g v))) w: v from: t where: (> v 9)}) 'r) -- (at (select {r: (sum (g v)) w: v from: t where: (> v 9)}) 'r)
+(at (select {r: (sum (+ 1 (g v))) from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (sum (+ 1 (g v))) k: 7 from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (sum (* 2 (g v))) from: (take t 0)}) 'r) -- [0]
+(at (select {r: (sum (* 2 (g v))) k: 7 from: (take t 0)}) 'r) -- [0]
+(at (select {r: (sum (+ 1 (g v))) from: (take t 0)}) 'r) -- [1]
+(at (select {r: (sum (+ 1 (g v))) k: 7 from: (take t 0)}) 'r) -- [1]
+
+;; Outer count and prod read the one value too.
+(at (select {r: (count (+ 0 (g v))) from: t}) 'r) -- [1]
+(at (select {r: (count (+ 0 (g v))) s: (sum v) from: t}) 'r) -- [1]
+(at (select {r: (count (+ 0 (g v))) k: 7 from: t}) 'r) -- [1]
+(at (select {r: (count (+ 0 (g v))) w: v from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (prod (+ 0 (g v))) from: t}) 'r) -- [10]
+(at (select {r: (prod (+ 0 (g v))) s: (sum v) from: t}) 'r) -- [10]
+(at (select {r: (prod (+ 0 (g v))) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (prod (+ 0 (g v))) w: v from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (count (* 2 (g v))) from: t where: (> v 2)}) 'r) -- [1]
+(at (select {r: (count (* 2 (g v))) k: 7 from: t where: (> v 2)}) 'r) -- [1]
+(at (select {r: (prod (* 2 (g v))) from: t where: (> v 2)}) 'r) -- [14]
+(at (select {r: (prod (* 2 (g v))) k: 7 from: t where: (> v 2)}) 'r) -- [14]
+(at (select {r: (count (+ 1 (g v))) from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (count (+ 1 (g v))) k: 7 from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (prod (+ 1 (g v))) from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (prod (+ 1 (g v))) k: 7 from: t where: (> v 9)}) 'r) -- [1]
+
+;; A literal, nullary, nested or parameter-bound helper as the named one.
+(at (select {r: (sum (+ 0 ((fn [x] (sum x)) v))) from: t}) 'r) -- [10]
+(at (select {r: (sum (+ 0 ((fn [x] (sum x)) v))) s: (sum v) from: t}) 'r) -- [10]
+(at (select {r: (sum (+ 0 ((fn [x] (sum x)) v))) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (+ 0 ((fn [x] (sum x)) v))) w: v from: t}) 'r) -- [10 10 10 10]
+(set G (fn [] (sum v)))
+(at (select {r: (sum (+ 0 (G))) from: t}) 'r) -- [10]
+(at (select {r: (sum (+ 0 (G))) s: (sum v) from: t}) 'r) -- [10]
+(at (select {r: (sum (+ 0 (G))) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (+ 0 (G))) w: v from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (sum (* 2 (G))) from: t where: (> v 2)}) 'r) -- [14]
+(set g2 (fn [x] (g x)))
+(at (select {r: (sum (+ 0 (g2 v))) from: t}) 'r) -- [10]
+(at (select {r: (sum (+ 0 (g2 v))) s: (sum v) from: t}) 'r) -- [10]
+(at (select {r: (sum (+ 0 (g2 v))) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (+ 0 (g2 v))) w: v from: t}) 'r) -- [10 10 10 10]
+(set P (fn [h] (at (select {r: (sum (+ 0 (h v))) from: t}) 'r)))
+(set Pk (fn [h] (at (select {r: (sum (+ 0 (h v))) k: 7 from: t}) 'r)))
+(set Pw (fn [h] (at (select {r: (sum (+ 0 (h v))) w: v from: t}) 'r)))
+(P g) -- [10]
+(Pk g) -- [10]
+(Pw g) -- [10 10 10 10]
+
+;; Direct arithmetic on (sum v) still spreads, in every layout (#3325).
+(at (select {r: (sum (+ 0 (sum v))) from: t}) 'r) -- [40]
+(at (select {r: (sum (+ 0 (sum v))) s: (sum v) from: t}) 'r) -- [40]
+(at (select {r: (sum (+ 0 (sum v))) k: 7 from: t}) 'r) -- [40]
+(at (select {r: (sum (+ 0 (sum v))) w: v from: t}) 'r) -- [40 40 40 40]
+(at (select {r: (sum (* 2 (sum v))) from: t}) 'r) -- [80]
+(at (select {r: (sum (* 2 (sum v))) k: 7 from: t}) 'r) -- [80]
+(at (select {r: (count (+ 0 (sum v))) from: t}) 'r) -- [4]
+(at (select {r: (count (+ 0 (sum v))) k: 7 from: t}) 'r) -- [4]
+
+;; A helper the planner leaves as a call keeps its spread rule.
+(set D (fn [x] (let q 1) (sum x)))
+(at (select {r: (sum (+ 0 (D v))) from: t}) 'r) -- [40]
+(at (select {r: (sum (+ 0 (D v))) s: (sum v) from: t}) 'r) -- [40]
+(at (select {r: (sum (+ 0 (D v))) k: 7 from: t}) 'r) -- [40]
+(at (select {r: (sum (+ 0 (D v))) w: v from: t}) 'r) -- [40 40 40 40]
+
+;; A body that reduces nothing, a column or a direct aggregate in another
+;; operand, and a local of the helper's name keep their rules.
+(set inc (fn [x] (+ x 1)))
+(at (select {r: (sum (+ 0 (inc v))) from: t}) 'r) -- [14]
+(at (select {r: (sum (+ 0 (inc v))) k: 7 from: t}) 'r) -- [14]
+(at (select {r: (sum (+ v (g v))) from: t}) 'r) -- [50]
+(at (select {r: (sum (+ v (g v))) k: 7 from: t}) 'r) -- [50]
+((fn [g] (at (select {r: (sum (+ 0 (g v))) from: t}) 'r)) inc) -- [14]
+((fn [g] (at (select {r: (sum (+ 0 (g v))) k: 7 from: t}) 'r)) inc) -- [14]
+;; A local + is that local, not addition: (- 0 10) once.
+((fn [] (let + -) (at (select {r: (sum (+ 0 (g v))) from: t}) 'r))) -- [-10]
+((fn [] (let + -) (at (select {r: (sum (+ 0 (g v))) k: 7 from: t}) 'r))) -- [-10]
+
+;; Every other outer aggregate reads the one value, as for (agg (g v)).
+(at (select {r: (avg (+ 0 (g v))) from: t}) 'r) -- [10.0]
+(at (select {r: (avg (+ 0 (g v))) k: 7 from: t}) 'r) -- [10.0]
+(at (select {r: (max (* 2 (g v))) from: t}) 'r) -- [20]
+(at (select {r: (max (* 2 (g v))) k: 7 from: t}) 'r) -- [20]
+(at (select {r: (var (+ 0 (g v))) from: t}) 'r) -- [0Nf]
+(at (select {r: (var (+ 0 (g v))) k: 7 from: t}) 'r) -- [0Nf]
+
+;; Floats keep their type.
+(set f (table [v] (list [1.5 2.5])))
+(at (select {r: (sum (* 2 (g v))) from: f}) 'r) -- [8.0]
+(at (select {r: (sum (* 2 (g v))) k: 7 from: f}) 'r) -- [8.0]
+
+;; Under by: the nested aggregate is refused as before.
+(select {r: (sum (+ 0 (g v))) from: t by: v}) !- domain
+
+;; The helper's value is computed once, not per row: the allocations do not
+;; grow with the rows, alone or beside a literal, as for (sum (g v)).
+(set small (table [v] (list (til 1000))))
+(set big (table [v] (list (til 1000000))))
+(set a1 (at (.mem.ts (select {r: (sum (+ 0 (g v))) from: small})) 'alloc-count))
+(set a2 (at (.mem.ts (select {r: (sum (+ 0 (g v))) from: big})) 'alloc-count))
+(< (- a2 a1) 50) -- true
+(set a1 (at (.mem.ts (select {r: (sum (+ 0 (g v))) k: 7 from: small})) 'alloc-count))
+(set a2 (at (.mem.ts (select {r: (sum (+ 0 (g v))) k: 7 from: big})) 'alloc-count))
+(< (- a2 a1) 50) -- true
+(set stats (.mem.ts (select {r: (sum (* 2 (g v))) from: big})))
+(at stats 'result) -- (table [r] (list [999999000000]))
+(< (at stats 'peak-live-bytes) 4000000) -- true
+(set stats (.mem.ts (select {r: (sum (* 2 (g v))) k: 7 from: big})))
+(at stats 'result) -- (table [r k] (list [999999000000] [7]))
+(< (at stats 'peak-live-bytes) 4000000) -- true
