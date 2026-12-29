@@ -531,3 +531,13 @@
 (.sys.exec "./rayforce -m 2M /tmp/rf_test_strcode_m/r.rfl </dev/null >/tmp/rf_test_strcode_m/r.out 2>&1; [ \"$(tr '\\n' ' ' < /tmp/rf_test_strcode_m/r.out)\" = '1 true true ' ]") -- 0
 (.sys.exec "printf '%s\n' '(set T (.db.splayed.get \"/tmp/rf_test_strcode_m/t/\" \"/tmp/rf_test_strcode_m/t.sym\"))' '(at (select {from: T by: {k: (if (like (lower u) \"*.html\") 1 0)} c: (count v) asc: k}) (quote c))' '(count (distinct (at (select {from: T l: (lower u)}) (quote l))))' | ./rayforce --query-mem 8M >/tmp/rf_test_strcode_m/q.out 2>&1; grep -q '^\\[70000 70000\\]$' /tmp/rf_test_strcode_m/q.out && [ $(grep -c 'exceeds --query-mem' /tmp/rf_test_strcode_m/q.out) -eq 1 ]") -- 0
 (.sys.exec "rm -rf /tmp/rf_test_strcode_m") -- 0
+;; a sum of per-code bytes over a wide single key (range past the row
+;; count): the U8 sum has no shared update, so the wide plan is not taken
+;; and the groups come as first seen (here: the row order, every key once)
+(set wn 300000)
+(set WU (table [k u] (list (* 5 (% (* 7919 (til wn)) wn)) (as 'SYM (at ['apple 'banana 'cherry 'avocado] (% (til wn) 4))))))
+(set n0 (nw))
+(set WA (select {from: WU by: k q: (sum (if (like u "a*") 1 0))}))
+(- (nw) n0) -- 1
+(at WA 'k) -- (at WU 'k)
+(sum (at WA 'q)) -- 150000

@@ -151,7 +151,7 @@ A matrix is a list of equal-length numeric vectors, one per row. F64 and F32 row
 | `mmu` | binary | Matrix product: matrix × matrix, matrix × vector, vector × matrix; two vectors give their dot product (an F64 atom) | `(mmu (list [1.0 2.0] [3.0 4.0]) [1.0 1.0])` → `[3.0 7.0]` |
 | `inv` | unary | Inverse of a square matrix; a singular matrix raises `domain` | `(inv (list [1.0 2.0] [3.0 4.0]))` → `[[-2.0 1.0] [1.5 -0.5]]` |
 | `lsq` | binary | `(lsq b a)` is `b mmu inv a` for a square `a`; for an `a` with more columns than rows, the least-squares solution; a rank-deficient `a` raises `domain` | `(lsq [1.0 2.0] (list [2.0 1.0] [1.0 3.0]))` → `[0.2 0.6]` |
-| `flip` | unary | Transpose of a matrix; rows of one type keep it, mixed rows widen to F64 | `(flip (list [1 2 3] [4 5 6]))` → `[[1 4] [2 5] [3 6]]` |
+| `flip` | unary | Transpose a matrix (rows of one type keep it, mixed rows widen to F64), turn a dict of columns into a table, or turn a table into a dict | `(flip (list [1 2 3] [4 5 6]))` → `[[1 4] [2 5] [3 6]]` |
 | `gram` | unary | `x mmu flip x` without forming the transpose; symmetric, computed on the upper triangle | `(gram (list [1.0 2.0 3.0] [4.0 5.0 6.0]))` → `[[14.0 32.0] [32.0 77.0]]` |
 
 The result is F32 when every operand is F32, otherwise F64 (the dot product of two vectors is always an F64 atom). `mmu` and `gram` compute in the operands' own precision: F32 rows multiply and sum in single precision, F64 rows in double. `inv` and `lsq` always solve in double. A result outside the range of its type is null. See the [analytics cookbook](../guides/analytics.md#linear-regression) for a regression with `lsq` and `gram`.
@@ -168,6 +168,7 @@ Functions that take other functions as arguments.
 | `fold` | variadic | Reduce with a function, from an initial value or else the first element | `(fold + 0 [1 2 3])` → `6` |
 | `fold-left` | variadic | Left-associative fold | `(fold-left - 10 [1 2 3])` → `4` |
 | `fold-while` | variadic | Fold that stops when the accumulator fails pred | `(fold-while (fn [a] (< a 100)) + 0 (til 1000))` → `105` |
+| `converge` | variadic | Iterate fn from x until fixed point, for n steps, or while pred holds | `(converge 5 (fn [x] (* x 2)) 1)` → `32` |
 | `fold-right` | variadic | Right-associative fold | `(fold-right - 10 [1 2 3])` → `-8` |
 | `scan` | variadic | Running fold (all intermediate results) | `(scan + (enlist 1 2 3))` → `[1 3 6]` |
 | `scan-left` | variadic | Left-to-right running fold | `(scan-left + (enlist 1 2 3))` → `[1 3 6]` |
@@ -256,8 +257,8 @@ Query `concat` joins strings row by row when every vector operand comes from a s
 | `fill` | binary, atomic | Replace null values; the replacement is the first argument; f32 input stays f32. A replacement of another numeric or temporal type is cast to the vector's type first, as `(as 'T r)` casts it, so the result is the vector's type whichever cell comes first: `(fill 3 [0Nf 1.5])` is `[3.0 1.5]`, `(fill 2.5 [0N 1])` is `[2 1]` (a float casts to an integer, DATE, TIME or TIMESTAMP toward zero, and to a TIMESPAN to the nearest nanosecond, half away from zero), and `(fill true [0N 1 2])` is `[1 1 2]`. A null atom follows the same rule: `(fill 2.5 0N)` is `2`, so a select projection that fills row by row answers as the vector does. A replacement `as` cannot cast to the vector's type (a DATE into a TIMESPAN vector or a TIMESPAN into a DATE, TIME or TIMESTAMP one; `as` casts a TIME or TIMESTAMP into a TIMESPAN), or one of another kind (a number with a GUID, symbol or string), gives the `LIST` of each cell, whichever comes first: `(fill 3 ["" "ab"])` is `(list 3 "ab")` | `(fill 0 [1 0Nl 3])` → `[1 0 3]` |
 | `reverse` | unary | Reverse element order; a table reverses its rows (columns and types kept), a dictionary its entries (keys and values together) | `(reverse [1 2 3])` → `[3 2 1]` |
 | `til` | unary | Generate range [0..n) | `(til 5)` → `[0 1 2 3 4]` |
-| `lag` | variadic | Shift values one row back, or `n` rows; the first rows are null/sentinel | `(lag [10 20 30])` → `[0Nl 10 20]`, `(lag [10 20 30] 2)` → `[0Nl 0Nl 10]` |
-| `lead` | variadic | Shift values one row forward, or `n` rows; the last rows are null/sentinel | `(lead [10 20 30])` → `[20 30 0Nl]`, `(lead [10 20 30] 2)` → `[30 0Nl 0Nl]` |
+| `lag` | variadic | Shift values one row back, or `n` rows (0 returns the input unchanged); the first rows are null/sentinel | `(lag [10 20 30])` → `[0Nl 10 20]`, `(lag [10 20 30] 2)` → `[0Nl 0Nl 10]` |
+| `lead` | variadic | Shift values one row forward, or `n` rows (0 returns the input unchanged); the last rows are null/sentinel | `(lead [10 20 30])` → `[20 30 0Nl]`, `(lead [10 20 30] 2)` → `[30 0Nl 0Nl]` |
 | `deltas` | unary | Adjacent differences, of the type `-` gives: TIMESTAMP → TIMESPAN, TIME → TIMESPAN, DATE → I32 (days), TIMESPAN → TIMESPAN, other integers → I64, floats → F64; first row is null | `(deltas [10 15 13])` → `[0Nl 5 -2]` |
 | `ratios` | unary | Adjacent ratios as f64; first row is null | `(ratios [2 4 8])` → `[0Nf 2.0 2.0]` |
 | `fills` | unary | Forward-fill nullable vectors, or every column of a table | `(fills (as 'I64 (list 0N 2 0N)))` → `[0Nl 2 2]` |
@@ -311,10 +312,11 @@ The time-series vector functions above are lazy-aware DAG operations for vector 
 | `value` | unary | Get column data (table) or values (dict) | `(value trades)` |
 | `dict` | binary | Create dictionary from evaluated keys and values vectors. A value vector needs a value for every key (`length` otherwise); a list leaves the rest null, and values past the last key are dropped | `(dict [a b] [1 2])` |
 | `get` | binary | Lookup key in dict or column in table | `(get d 'a)` → `1` |
-| `remove` | binary | Remove key from dictionary | `(remove d 'a)` |
+| `remove` | binary | Remove a dictionary key or table columns named by a symbol, symbol vector, or symbol list | `(remove d 'a)` |
+| `hconcat` | binary | Combine two flat, equal-height tables side by side (horizontal concat) | `(hconcat t1 t2)` |
 | `row` | binary | Extract single row from table as dict | `(row trades 0)` |
 | `meta` | unary | Table metadata as a dict: its type and its column count | `(meta trades)` |
-| `xcol` | binary | Rename all table columns; names must match column count | `(xcol trades [ticker px sz])` |
+| `xcol` | binary | Rename table columns by full vector or {old: new} dict | `(xcol trades [ticker px sz])` |
 | `xcols` | binary | Project/reorder named columns | `(xcols trades [size sym])` |
 | `xkey` | binary | Build a dict keyed by unique column value(s), with row dict values for remaining columns | `(xkey trades 'time)` |
 | `xgroup` | binary | Group rows by column value(s), returning dict key -> table slice | `(xgroup trades 'sym)` |
@@ -322,7 +324,7 @@ The time-series vector functions above are lazy-aware DAG operations for vector 
 | `alter` | variadic, special | Amend a named local or global binding and return its name: `(alter 'name set idx val)` writes `val` at an index or index vector (an integer atom or an integer vector, as `at` takes; a float, boolean or symbol index is a `type` error) (for a dict, `idx` is a key or a vector of keys: an existing key is replaced, a missing one is added), `(alter 'name concat vals)` appends, `(alter 'name remove idx)` drops list items, by the same integer index rule. On a typed vector `val` must be of the vector's kind: a number into a numeric vector (converted to the vector's type), otherwise a value of the vector's own type, and a null of any type, or a value vector of nulls only, writes the vector's null; anything else, or a value vector whose length is not the index count, is a `type` error and the vector is unchanged. A SYM vector read from a table saved with a symbol file takes any symbol, held by that file or not; the write stays in memory and the file is not changed. The innermost visible local or parameter takes precedence over a global, through a literal `alter` head or a global alias of it; shared values retain copy-on-write isolation | `(alter 'v set 0 99)` |
 | `del` | unary, special | Unbind one variable or dotted-path leaf and return `0`; deleting the last leaf of a dotted path removes the intermediate dicts too. Extra arguments raise `arity` | `(del cfg.db.host)` |
 | `delete` | unary, special | Remove the rows a predicate matches: `{from: 't where: p}` removes them in place, `{from: t where: p}` returns a new table. Both clauses are required | `(delete {from: 'trades where: (> price 100)})` |
-| `modify` | variadic | Functional table update (returns new table) | `(modify trades 'price (fn [p] (* p 1.1)))` |
+| `modify` | variadic | Apply fn (optionally with arg) to a table column or dict entry, returning a new table or dict. For a dict with a key vector, `fn` is applied sequentially to each key with the same optional `arg`, so repeated keys see earlier updates (e.g., `(modify {a: 1 b: 2} [a b] + 10)` → `{a:11 b:12}`). Missing keys raise `domain` without mutating the original dict, and `fn` must accept evaluated values even for an empty key vector. An empty batch does not invoke the callback or check its arity. For a multi-column table, the callback must return a valid column with the same logical row count (`type` / `domain` otherwise) | `(modify trades 'price (fn [p] (* p 1.1)))` |
 
 `xkey` returns a dictionary keyed by unique key column value(s). With one key column the keys are that column, a typed vector; with several, a list of key rows. As in any dictionary, a key of another numeric type finds the equal one (`2.0` or `2i` finds `2`; a duration and a number compare as nanoseconds). Duplicate keys are a domain error; use `xgroup` to get a dictionary whose values are grouped table slices. Passing a typed vector of keys to `at` performs a batch lookup and returns a list of the corresponding values.
 

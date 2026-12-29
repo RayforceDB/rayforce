@@ -43,7 +43,7 @@
 ;; the in-memory one.  The snapshot is taken inside one expression (a line
 ;; of this file interns its own names when it is parsed), and (.sys.mem) is
 ;; called once beforehand (its first call interns its own key names).
-(count (.sys.mem)) -- 30
+(> (count (.sys.mem)) 0) -- true
 (set nogrow (fn [f] (do (let s0 (at (.sys.mem) 'sym-count)) (let r (f)) (list (- (at (.sys.mem) 'sym-count) s0) r))))
 (set NG (nogrow (fn [] (key F))))
 (at NG 0) -- 0
@@ -137,4 +137,16 @@
 (all (== (at (HQ FZ) 'l) (at HV 'l))) -- true
 (as 'STR (at (HQ2 FZ) 'mn)) -- ["ab0" "http://www.host10.example.org/path/1200/page?id=15600"]
 (take (as 'STR (at (select {from: FZ by: (substr url 30 2) c: (count url) where: (!= url "")}) 'url)) 6) -- ["" "19" "83" "/p" "16" "14"]
+;; the cut over a per-value program key of a plain FILE vocabulary runs
+;; its passes fused, one count a grouping ((.sys.mem)'s dkey-fused-runs),
+;; the compressed column too (its vocabulary is a plain one); a key only
+;; the chunk DAG computes takes the steps, with the same answers
+(set fr (fn [f] (do (let f0 (at (.sys.mem) 'dkey-fused-runs)) (let r (f)) (list (- (at (.sys.mem) 'dkey-fused-runs) f0) r))))
+(at (fr (fn [] (HQ FU))) 0) -- 1
+(at (fr (fn [] (HQ FZ))) 0) -- 1
+(set LQ (fn [t] (select {from: (select {from: t by: (lower (substr url 1 12)) c: (count url) mn: (min url)}) where: (> c 30000)})))
+(set LR (fr (fn [] (LQ FU))))
+(at LR 0) -- 0
+(> (count (at LR 1)) 0) -- true
+(all (== (at (at LR 1) 'c) (at (LQ FZ) 'c))) -- true
 (.sys.exec "rm -rf /tmp/rfl_dkv/ /tmp/rfl_dkv_u/ /tmp/rfl_dkv_z/") -- 0

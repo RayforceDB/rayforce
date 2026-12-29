@@ -139,6 +139,8 @@ watermark, a few diagnostic counters and the symbol-table size, all `i64`:
 | `lock-failed` | Times the kernel refused a lock, or a page release could not lock its range again, since start. |
 | `lock-skipped` | Bytes, summed since start, that the heap mapped under the watermark but left unlocked: past the bound, past `RLIMIT_MEMLOCK`, or refused. The heap works on, unlocked. |
 | `group-perpart-runs` | Diagnostic: results served by the streaming parted `by:` (GROUP) kernel — one per query, not per partition; a run that falls back to the flatten path is not counted. |
+| `dkey-fused-runs` | Diagnostic: groupings by a key computed from one SYM column under a count cut (`where: (> c N)` over the grouped select) whose key compiled to a per-value program and whose per-value passes each ran as one parallel pass over the column's distinct values — one per grouping. |
+| `group-count-parts-runs` | Diagnostic: groupings whose every aggregate is a `count`, over a key range too large for per-worker tables, whose rows were partitioned by group and counted in place per partition — one per grouping. |
 | `group-boxed-i64-runs` | Diagnostic: serial `group` invocations over a LIST that hashed integer atoms by their exact value — a list of I64 atoms, or any list with no float atom and no TIMESPAN at any depth — one per invocation, not per key. |
 | `asof-perpart-runs` | Diagnostic: days processed by the streaming parted asof join — one per day in the union of both sides' partitions. |
 | `sort-perpart-runs` | Diagnostic: partitions processed by the streaming parted `asc:` / `desc:` paths (ordered concat of pre-sorted partitions, or per-partition top-k). |
@@ -177,7 +179,8 @@ symbol table where it found it.
 ;;     sys-mapped: 0, sys-mapped-peak: 0, anon-committed: 34795520,
 ;;     anon-peak: 34799616, anon-watermark: 50178081792,
 ;;     decode-cache-bytes: 0,
-;;     group-perpart-runs: 0, group-boxed-i64-runs: 0, asof-perpart-runs: 0,
+;;     group-perpart-runs: 0, dkey-fused-runs: 0, group-count-parts-runs: 0,
+;;     group-boxed-i64-runs: 0, asof-perpart-runs: 0,
 ;;     sort-perpart-runs: 0,
 ;;     window-perpart-runs: 0, join-perpart-runs: 0,
 ;;     sym-map-runs: 0, sym-map-row-runs: 0, sym-map-same-runs: 0,

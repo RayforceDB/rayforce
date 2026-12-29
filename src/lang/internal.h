@@ -506,6 +506,8 @@ ray_t* ray_try_handle(ray_t* handler, ray_t* err_val);
  * cannot be built.  The callback of `.ipc.send.cb` gets an error so. */
 ray_t* ray_error_value(ray_t* err);
 ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b);
+ray_t* ray_check_value_callback(ray_t* fn);
+ray_t* call_fn2_strict(ray_t* fn, ray_t* a, ray_t* b);
 ray_t* gather_by_idx(ray_t* vec, int64_t* idx, int64_t n);
 ray_t* ray_sort(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
                 uint8_t n_cols, int64_t nrows);
@@ -627,6 +629,7 @@ ray_t* ray_map_left_fn(ray_t** args, int64_t n);
 ray_t* ray_map_right_fn(ray_t** args, int64_t n);
 ray_t* ray_fold_left_fn(ray_t** args, int64_t n);
 ray_t* ray_fold_while_fn(ray_t** args, int64_t n);
+ray_t* ray_converge_fn(ray_t** args, int64_t n);
 ray_t* ray_fold_right_fn(ray_t** args, int64_t n);
 ray_t* ray_scan_left_fn(ray_t** args, int64_t n);
 ray_t* ray_scan_right_fn(ray_t** args, int64_t n);
@@ -664,6 +667,7 @@ ray_t* ray_union_all_fn(ray_t* t1, ray_t* t2);
 ray_t* ray_table_distinct_fn(ray_t* tbl);
 ray_t* ray_cols_fn(ray_t* tbl);
 ray_t* ray_xcol_fn(ray_t* tbl, ray_t* names);
+ray_t* ray_hconcat_fn(ray_t* a, ray_t* b);
 ray_t* ray_xcols_fn(ray_t* tbl, ray_t* cols);
 ray_t* ray_xkey_fn(ray_t* tbl, ray_t* keys);
 ray_t* ray_xgroup_fn(ray_t* tbl, ray_t* keys);
@@ -884,6 +888,9 @@ void ray_key_range_rows_set_for_test(int64_t rows);
 /* Bits kept of the derived-key grouping's key hash (ops/query.c dkh_hash),
  * so distinct keys collide; 0 restores the full 64 bits. */
 void ray_derived_key_hash_bits_set_for_test(int bits);
+/* The two-pass derived-key grouping kept on its steps, the fused passes
+ * (ops/query.c dk2_fuse_*) off, until reset. */
+void ray_derived_key_fused_off_for_test(bool off);
 void ray_derived_key_slot_budget_set_for_test(uint64_t bytes);
 void ray_derived_key_mem_budget_set_for_test(int64_t bytes);
 void ray_select_if_coded_off_for_test(bool off);

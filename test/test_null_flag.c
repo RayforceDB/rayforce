@@ -120,7 +120,7 @@ static const nf_input_t NF_INPUTS[] = {
 /* Run every form ('@' stands for the operand) over every
  * input on the three routes.  Fails on the first disagreement. */
 static test_result_t nf_matrix(const char* const* forms, int nforms, int min_checked) {
-    char src[1024], expr[512], why[1024];
+    char src[1024], expr[512], why[sizeof src + 4 + 160];
     int checked = 0, errs = 0;
     for (int k = 0; k < NF_NINPUTS; k++) {
         const char* lit = NF_INPUTS[k].lit;

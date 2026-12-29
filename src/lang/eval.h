@@ -581,6 +581,7 @@ ray_t* ray_map_fn(ray_t** args, int64_t n);
 ray_t* ray_pmap_fn(ray_t** args, int64_t n);
 ray_t* ray_fold_fn(ray_t** args, int64_t n);
 ray_t* ray_scan_fn(ray_t** args, int64_t n);
+ray_t* ray_converge_fn(ray_t** args, int64_t n);
 ray_t* ray_prior_fn(ray_t** args, int64_t n);
 ray_t* ray_filter_fn(ray_t* vec, ray_t* mask);
 ray_t* ray_apply_fn(ray_t** args, int64_t n);
@@ -647,6 +648,7 @@ ray_t* ray_mdev_fn(ray_t* n, ray_t* x);
 /* Table construction */
 ray_t* ray_list_fn(ray_t** args, int64_t n);
 ray_t* ray_table_fn(ray_t* names, ray_t* cols);
+ray_t* ray_hconcat_fn(ray_t* a, ray_t* b);
 ray_t* ray_key_fn(ray_t* x);
 ray_t* ray_value_fn(ray_t* x);
 

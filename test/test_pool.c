@@ -936,12 +936,32 @@ static test_result_t test_pool_workers_started(void) {
  * right after the new pool is made, for longer than a worker takes to
  * start.  Were the walk on the worker it would overlap those releases
  * (ThreadSanitizer reports it); the creator does it first.
+ *
+ * The calling thread takes tasks of a dispatch too (as worker 0), and may
+ * legally run all 64 before a starved worker wakes, leaving no block on a
+ * worker's heap.  So its tasks wait until a worker has entered one (or a
+ * single deadline, 30 s after the dispatch starts, passes): some task then
+ * runs on a worker; the caller may still run others after it.
  * -------------------------------------------------------------------------- */
 
+#include <sched.h>   /* sched_yield: the caller's task waiting for a worker */
+
 #define POOL_ADOPT_PER 512
-typedef struct { ray_t* v[64][POOL_ADOPT_PER]; uint32_t owner[64]; } pool_adopt_ctx_t;
+typedef struct {
+    ray_t* v[64][POOL_ADOPT_PER];
+    uint32_t owner[64];
+    _Atomic(int) worker_in;    /* a worker (id > 0) has entered a task */
+    int64_t until;             /* the caller's wait ends here, for all its tasks */
+} pool_adopt_ctx_t;
 static void pool_adopt_alloc_fn(void* raw, uint32_t worker_id, int64_t start, int64_t end) {
     pool_adopt_ctx_t* c = raw;
+    if (worker_id != 0) {
+        atomic_store_explicit(&c->worker_in, 1, memory_order_release);
+    } else {
+        while (!atomic_load_explicit(&c->worker_in, memory_order_acquire)
+               && ray_profile_now_ns() < c->until)
+            sched_yield();
+    }
     for (int64_t i = start; i < end && i < 64; i++) {
         for (int k = 0; k < POOL_ADOPT_PER; k++) c->v[i][k] = ray_vec_new(RAY_I64, 16);
         c->owner[i] = worker_id;
@@ -956,6 +976,7 @@ static test_result_t test_pool_start_adopts_before_handout(void) {
     TEST_ASSERT_TRUE(ray_test_pool_settle(ray_pool_get()));
     static pool_adopt_ctx_t c;
     memset(&c, 0, sizeof c);
+    c.until = ray_profile_now_ns() + (int64_t)30 * 1000000000;
     ray_pool_dispatch_n(ray_pool_get(), pool_adopt_alloc_fn, &c, 64);
     int on_workers = 0, made = 0;
     for (int i = 0; i < 64; i++) {
