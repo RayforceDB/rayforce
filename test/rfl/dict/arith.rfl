@@ -257,6 +257,50 @@
 (identical (sum da_emp_u) (fold + da_emp_u)) -- true
 (identical (sum (list da_f64_a da_f64_b (dict [] []))) (fold + (list da_f64_a da_f64_b (dict [] [])))) -- true
 
+;; Regressions for task:4966 Blockers 1-4:
+;; 1. Empty dict promotes narrow I16 immediately (no wrap-around before promotion).
+(set da_ov_a (read-value "(dict [a b] [30000h 1h])"))
+(set da_ov_b (read-value "(dict [a b] [10000h 2h])"))
+(set da_ov_br (read-value "(dict [b a] [2h 10000h])"))
+(set da_ov_z (dict [] []))
+(identical (sum (list da_ov_a da_ov_z da_ov_b)) (fold + (list da_ov_a da_ov_z da_ov_b))) -- true
+(at (sum (list da_ov_a da_ov_z da_ov_b)) 'a) -- 40000
+(identical (sum (list da_ov_z da_ov_a da_ov_b)) (fold + (list da_ov_z da_ov_a da_ov_b))) -- true
+(identical (sum (list da_ov_a da_ov_b da_ov_z)) (fold + (list da_ov_a da_ov_b da_ov_z))) -- true
+(identical (sum (list da_ov_a da_ov_z da_ov_br)) (fold + (list da_ov_a da_ov_z da_ov_br))) -- true
+(at (sum (list da_ov_a da_ov_z da_ov_br)) 'a) -- 40000
+(identical (sum (list da_ov_z da_ov_a da_ov_br)) (fold + (list da_ov_z da_ov_a da_ov_br))) -- true
+
+;; 2. Typed F64 union normalizes overflow to 0Nf (not inf) and propagates it.
+(set da_f_ov1 (read-value "(dict [a b] [1e308 1.0])"))
+(set da_f_ov2 (read-value "(dict [b a] [2.0 1e308])"))
+(set da_f_ov3 (read-value "(dict [a b] [1.0 1.0])"))
+(identical (sum (list da_f_ov1 da_f_ov2)) (fold + (list da_f_ov1 da_f_ov2))) -- true
+(nil? (at (sum (list da_f_ov1 da_f_ov2)) 'a)) -- true
+(identical (sum (list da_f_ov1 da_f_ov2 da_f_ov3)) (fold + (list da_f_ov1 da_f_ov2 da_f_ov3))) -- true
+(nil? (at (sum (list da_f_ov1 da_f_ov2 da_f_ov3)) 'a)) -- true
+
+;; 3. Reordered typed I64 sum keeps typed vector even when an empty dict is present.
+(identical (sum (list da_ra da_rb da_ov_z)) (fold + (list da_ra da_rb da_ov_z))) -- true
+(type (value (sum (list da_ra da_rb da_ov_z)))) -- 'I64
+(wsum (value (sum (list da_ra da_rb da_ov_z))) [1 2]) -- 15.0
+(identical (sum (list da_ra da_ov_z da_rb)) (fold + (list da_ra da_ov_z da_rb))) -- true
+(type (value (sum (list da_ra da_ov_z da_rb)))) -- 'I64
+(identical (sum (list da_ov_z da_ra da_rb)) (fold + (list da_ov_z da_ra da_rb))) -- true
+(type (value (sum (list da_ov_z da_ra da_rb)))) -- 'I64
+
+;; 4. 33 typed I16 dicts (32 aligned + 1 shifted, and differing-length) stay bulk.
+(set da_i16_mk (fn [off len] (read-value (concat "(dict [" (concat (fold concat "" (map (fn [x] (concat (as 'str (+ x off)) " ")) (til len))) (concat "] [" (concat (fold concat "" (map (fn [x] (concat (as 'str 1) "h ")) (til len))) "])")))))))
+(set da_i16_a (da_i16_mk 0 2000))
+(set da_i16_s (da_i16_mk 1 2000))
+(set da_i16_33 (concat (take (list da_i16_a) 32) (list da_i16_s)))
+(identical (sum da_i16_33) (fold + da_i16_33)) -- true
+(< (at (.mem.ts (sum da_i16_33)) 'alloc-count) 5000) -- true
+(set da_i16_sh (da_i16_mk 0 1999))
+(set da_i16_33d (concat (take (list da_i16_a) 32) (list da_i16_sh)))
+(identical (sum da_i16_33d) (fold + da_i16_33d)) -- true
+(< (at (.mem.ts (sum da_i16_33d)) 'alloc-count) 5000) -- true
+
 ;; Failing grouped sum over ordinary non-dict LIST column stays cheap (no per-group fallback).
 (set da_nondict_s (map (fn [i] (enlist i)) (til 10000)))
 (set da_nondict_g (as 'I64 (map (fn [i] (- i (* 100 (div i 100)))) (til 10000))))
