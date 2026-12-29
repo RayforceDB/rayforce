@@ -4184,14 +4184,23 @@ static bool dag_lit_local_builtin(ray_t* lv, int64_t id) {
     return !key_impure_builtin(lv, id) && !key_hof_builtin(lv);
 }
 
-/* The symbol X of a call (quote X), as written or as the query
- * writes a value (query_value_fn), or -1 for anything else. */
+/* Does the name `quote`, whose id is `id`, hold the builtin now?  Rebound,
+ * (quote X) is a call of what the name holds (#3374). */
+static bool quote_name_builtin(int64_t id) {
+    ray_t* fn = dag_head_fn(id);
+    return fn && fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_quote_fn;
+}
+
+/* The symbol X of a call (quote X), as written while `quote` holds the
+ * builtin or as the query writes a value (query_value_fn), or -1 for
+ * anything else. */
 static int64_t quote_call_sym(ray_t* e) {
     if (!e || e->type != RAY_LIST || ray_len(e) != 2 || (e->attrs & ATTR_QUOTED)) return -1;
     ray_t** q = (ray_t**)ray_data(e);   /* not-a-table */
     if (value_fn_head(q[0])) return q[1] && q[1]->type == -RAY_SYM ? q[1]->i64 : -1;
     if (!q[0] || q[0]->type != -RAY_SYM || (q[0]->attrs & ATTR_QUOTED) ||
-        q[0]->i64 != ray_sym_intern("quote", 5) || !q[1] || q[1]->type != -RAY_SYM) return -1;
+        q[0]->i64 != ray_sym_intern("quote", 5) || !q[1] || q[1]->type != -RAY_SYM ||
+        !quote_name_builtin(q[0]->i64)) return -1;
     return q[1]->i64;
 }
 
@@ -5653,8 +5662,10 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * unwraps a literal -RAY_SYM atom, not a (quote …) call node).  So a
          * quoted symbol always folds to a const atom; vector / atom data folds
          * to a const node; non-foldable quoted data (e.g. a quoted list)
-         * returns NULL. */
-        if (fname_len == 5 && memcmp(fname, "quote", 5) == 0) {
+         * returns NULL.  A `quote` rebound to something else is no quote:
+         * the call lowers as any other head does (#3374). */
+        if (fname_len == 5 && memcmp(fname, "quote", 5) == 0 &&
+            (value_fn_head(head) || quote_name_builtin(fn_sym))) {
             if (n != 2) return NULL;
             ray_t* q = elems[1];
             if (!q) return NULL;
@@ -38862,6 +38873,32 @@ static bool keyless_const_number(ray_t* x, ray_t* tbl, int depth) {
     return true;
 }
 
+/* The expansion of a helper whose body is (quote g) while the name quote
+ * holds something else, f: the expansion leaves the call as written, so
+ * g is still a name.  Where g is a global holding a number, no column and
+ * no local, the call is (f (quote value)), the number read now as for
+ * (neg g) (#3374).  Owned; `x` itself, retained, otherwise; NULL on oom. */
+static ray_t* keyless_rebound_quote_read(ray_t* x, ray_t* tbl) {
+    ray_retain(x);
+    if (x->type != RAY_LIST || x->len != 2 || (x->attrs & ATTR_QUOTED)) return x;
+    ray_t** xs = (ray_t**)ray_data(x);
+    ray_t* h = xs[0], *g = xs[1];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || h->i64 != lead_form_ids()[LF_QUOTE] ||
+        quote_name_builtin(h->i64) || !g || g->type != -RAY_SYM || (g->attrs & ATTR_QUOTED) ||
+        ray_env_has_lexical_local(g->i64) || tbl_has_col(tbl, g->i64)) return x;
+    ray_t* v = ray_env_get_global(g->i64);
+    if (!v || v->type >= 0 || !keyless_const_number(v, tbl, 1)) return x;
+    ray_t* q = query_quote_value(v);
+    if (!q) { ray_release(x); return NULL; }
+    ray_t* out = ray_list_new(2);
+    if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, h);
+    if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, q);
+    ray_release(q);
+    ray_release(x);
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    return out;
+}
+
 /* A keyless output with each aggregate of a helper call whose expansion
  * is a number written out (keyless_const_number), pure, reading no column
  * and calling no aggregate, written as the aggregate of that expansion:
@@ -38894,6 +38931,12 @@ static ray_t* keyless_const_helper_agg_walk(ray_t* e, ray_t* tbl, int depth, int
         }
         ray_t* x = query_inline_helpers(a, tbl);
         if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+        if (x != a) {
+            ray_t* r = keyless_rebound_quote_read(x, tbl);
+            ray_release(x);
+            if (!r) return ray_error("oom", NULL);
+            x = r;
+        }
         if (x == a || query_expr_has_helper(x) || !keyless_const_number(x, tbl, 0) ||
             expr_contains_agg(x) || !expr_reads_no_column(x, tbl) || !query_expr_effect_free(x)) {
             ray_release(x);
@@ -41275,7 +41318,7 @@ static int collect_col_refs_walk_form(ray_t* expr, ray_t* tbl, int64_t* out_syms
         int64_t cnt = ray_len(expr);
         if (cnt == 2 && elems[0] && elems[0]->type == -RAY_SYM &&
             !(elems[0]->attrs & ATTR_QUOTED) &&
-            elems[0]->i64 == ray_sym_intern("quote", 5))
+            elems[0]->i64 == ray_sym_intern("quote", 5) && quote_name_builtin(elems[0]->i64))
             return n;
         if (cnt == 2 && RAY_UNLIKELY(value_fn_head(elems[0]))) return n;
         /* (select D) with a table the planner sees: D's clauses in its
@@ -41649,11 +41692,8 @@ static int collect_sym_lits(ray_t* e, int64_t* out, int max, int n);
 static int64_t count_sym_lits(ray_t* e);
 static int collect_sym_lit_cols(ray_t* e, ray_t* tbl, int64_t* out, int max, int n);
 /* Does `e` hold a form spelled `(quote x)` whose head is not the quote
- * builtin (a user rebound the name, (set quote f))?  The collectors skip a
- * quote-spelled form by its spelling, so the column binding cannot see the
- * columns such a rebound call reads; the clause then declines to the
- * full-column path, as the first judgement did, rather than read a global
- * of a column's name (#2274 review). */
+ * builtin (a user rebound the name, (set quote f))?  Keep the conservative
+ * full-column path for such clauses (#2274 review). */
 static bool clause_has_foreign_quote(ray_t* e, ray_t* tbl, int depth) {
     /* a form too deep to classify is treated as foreign, so the clause
      * declines to the full-column path rather than risk reading a global
@@ -42549,7 +42589,7 @@ static int group_literal_refs(ray_t* e, ray_t* tbl, ray_t* params,
     ray_t* h = el[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
         whole_verb_is_param(params, h->i64) || query_head_col_hides(tbl, h->i64)) return -1;
-    /* The collector skips (quote x) by name even if quote was rebound. */
+    /* Keep the conservative fallback for a possibly rebound quote. */
     if (e->len == 2 && h->i64 == ray_sym_intern("quote", 5)) return -1;
     ray_t* fn = lit_named_builtin(h);
     if (!fn || lit_call_declines(fn) || lit_call_hof_args(fn) ||
@@ -42882,7 +42922,7 @@ static bool select_alias_skip_form(ray_t* head) {
     size_t l = ray_str_len(s);
     return (l == 2 && memcmp(p, "fn", 2) == 0) ||
            (l == 3 && memcmp(p, "let", 3) == 0) ||
-           (l == 5 && memcmp(p, "quote", 5) == 0);
+           (l == 5 && memcmp(p, "quote", 5) == 0 && quote_name_builtin(head->i64));
 }
 
 /* expr_contains_agg for the eval fallback's one-value rule: an aggregate
@@ -45538,7 +45578,8 @@ static bool select_sym_in(int64_t sym, const int64_t* syms, int n) {
  * column has (#2701), which names no column. */
 static bool select_is_quote_form(ray_t* e) {
     ray_t* h = e && e->type == RAY_LIST && e->len == 2 ? ((ray_t**)ray_data(e))[0] : NULL;
-    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && h->i64 == lead_form_ids()[LF_QUOTE];
+    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
+           h->i64 == lead_form_ids()[LF_QUOTE] && quote_name_builtin(h->i64);
 }
 
 /* Is `id` the name of an output of the query (`outs`)? */
@@ -57735,10 +57776,9 @@ static ray_t* fv_value(ray_t* e, ray_t* tbl, const fv_cols_t* fc) {
     } else if (e->type > 0 && e->type != RAY_LIST) {
         b = e;
     } else if (e->type == RAY_LIST && e->len == 2 && !(e->attrs & ATTR_QUOTED)) {
-        ray_t** el = (ray_t**)ray_data(e);   /* (quote vec), as inlining writes a global */
-        if (el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
-            el[0]->i64 == ray_sym_intern("quote", 5) && el[1])
-            b = el[1];
+        /* Inlined globals use query_quote_head's private head when quote is rebound. */
+        ray_t** el = (ray_t**)ray_data(e);
+        if (value_fn_head(el[0]) || select_is_quote_form(e)) b = el[1];
     }
     return b && ray_is_vec(b) ? b : NULL;
 }
@@ -58934,6 +58974,8 @@ static bool select_nested_inner(ray_t* a, ray_t* tbl, int depth, nested_source_t
     return true;
 }
 
+static int select_nested_helper_kind(ray_t* a, ray_t* tbl);
+
 /* As in the aggregate-only path (#2735), enlist is a row constructor
  * when the complete arithmetic source reads a column, or a free vector
  * that the planner may later replace by one. The column and the
@@ -58946,26 +58988,46 @@ static int select_nested_kind(ray_t* e, ray_t* tbl) {
     if (update_spread_kind(e, NULL) != 1 || query_head_bound(es[0]->i64) ||
         query_head_col_hides(tbl, es[0]->i64)) return NESTED_NONE;
     bool sum = resolve_agg_opcode(es[0]->i64) == OP_SUM;
-    if (!select_nested_inner(es[1], tbl, 0, &src)) {
-        /* On this path only an arithmetic helper around wsum qualifies.
-         * As in #3341, a reduction in the body keeps its own rule. */
-        ray_t* a = es[1];
-        int budget = 4096;
-        if (!sum || !query_expr_has_helper(a) || select_called_body_reduces(a, tbl, &budget)) return NESTED_NONE;
-        ray_t* x = query_inline_helpers(a, tbl);
-        if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return NESTED_NONE; }
-        src = (nested_source_t){0};
-        bool spread = x != a && x->type == RAY_LIST && !is_agg_expr(x) && !query_expr_has_helper(x) &&
-                      select_nested_inner(x, tbl, 0, &src) && src.weighted && !src.enlist;
-        ray_release(x);
-        return spread ? NESTED_WSUM : NESTED_NONE;
-    }
+    if (!select_nested_inner(es[1], tbl, 0, &src))
+        return sum ? select_nested_helper_kind(es[1], tbl) : NESTED_NONE;
     if (src.weighted) return sum && !src.enlist ? NESTED_WSUM : NESTED_NONE;
     if (!src.agg) return NESTED_NONE;
     if (src.enlist && (!expr_reads_no_column(es[1], tbl) || expr_holds_vector_const(es[1], tbl)))
         return sum && query_text_effect_free(es[1]) &&
                !query_expr_has_helper(es[1]) ? NESTED_ROWS : NESTED_NONE;
     return NESTED_SPREAD;
+}
+
+/* #3403.  sum follows the #3341 argument rule, as select_arith_spread
+ * does for the other reducers: a pure helper written in place whose body
+ * reduces nothing reads as its expansion, so (sum (H (sum v))),
+ * H=(fn [x] (+ 0 x)), is (sum (+ 0 (sum v))), and (sum (+ 1 (H (sum v))))
+ * is (sum (+ 1 (+ 0 (sum v)))); each takes its direct route (#3325),
+ * alone as beside another output.  Only an argument's reduction is the
+ * caller's: a body that reduces keeps its one value (#3320, #3377).  A
+ * sum whose argument calls a helper but no reduction is not expanded to
+ * find out. */
+static int select_nested_helper_kind(ray_t* a, ray_t* tbl) {
+    if (a->type != RAY_LIST || is_agg_expr(a) || !query_expr_has_helper(a) || !expr_contains_agg(a))
+        return NESTED_NONE;
+    int budget = 4096;
+    if (select_called_body_reduces(a, tbl, &budget)) return NESTED_NONE;
+    ray_t* x = query_inline_helpers(a, tbl);
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return NESTED_NONE; }
+    nested_source_t src = {0};
+    /* Only inlined arithmetic spreads: an expansion that is itself a
+     * reduction, as under an identity helper, keeps its one value, as in
+     * select_arith_spread.  A row constructor under a helper keeps its
+     * one value too. */
+    int kind = NESTED_NONE;
+    if (x != a && !query_expr_has_helper(x) && x->type == RAY_LIST && !is_agg_expr(x) &&
+        select_nested_inner(x, tbl, 0, &src) && src.agg) {
+        if (src.weighted) kind = src.enlist ? NESTED_NONE : NESTED_WSUM;
+        else if (!src.enlist || (expr_reads_no_column(x, tbl) && !expr_holds_vector_const(x, tbl)))
+            kind = NESTED_SPREAD;
+    }
+    ray_release(x);
+    return kind;
 }
 
 /* Borrow x. Collections, text and functions keep the direct call's rules.
@@ -59391,6 +59453,39 @@ static ray_t* nested_row_sum(ray_t* arg, ray_t* tbl, int64_t nrows) {
     return sum ? sum : ray_error("oom", NULL);
 }
 
+/* A literal sibling sends a keyless count through whole-column evaluation.
+ * Check the argument after pure expansion, at this output's turn so earlier
+ * effects can rebind any head. The count itself must be written outside
+ * the helper, and only a bare source column can end the chain (#3399). */
+static bool select_count_enlist(ray_t* src, ray_t* e, ray_t* tbl) {
+    if (e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED) ||
+        agg_kernel_of_fn(fv_head_builtin(e, tbl)) != OP_COUNT) return false;
+    ray_t* a = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    if (!expr_is_enlist_call(a, tbl)) return false;
+    if (src != e && (src->type != RAY_LIST || src->len != 2 || (src->attrs & ATTR_QUOTED) ||
+                     agg_kernel_of_fn(fv_head_builtin(src, tbl)) != OP_COUNT)) return false;
+    int depth = 0;
+    do {
+        ray_t** args = (ray_t**)ray_data(a);
+        if (++depth > QUERY_MAX_NEST || a->len != 2 || tbl_has_col(tbl, args[0]->i64)) return false;
+        a = args[1];
+    } while (expr_is_enlist_call(a, tbl));
+    /* The evaluation table also holds prior outputs. A same-name
+     * passthrough still refers to the source column. */
+    const agg_literal_scope_t* scope = g_agg_literals;
+    if (scope && scope->owner != tbl) scope = NULL;
+    if (a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(a->i64) ||
+        !tbl_has_col(scope ? scope->source : tbl, a->i64)) return false;
+    if (scope) {
+        for (int64_t j = 0; j < scope->at; j += 2) {
+            if (scope->pairs[j]->i64 != a->i64) continue;
+            ray_t* prior = scope->pairs[j + 1];
+            if (prior->type != -RAY_SYM || (prior->attrs & ATTR_QUOTED) || prior->i64 != a->i64) return false;
+        }
+    }
+    return true;
+}
+
 /* #3331. sum of one DATE or TIMESTAMP value standing for the kept rows:
  * the direct sum of the atom would return it unchanged, where the lone
  * output refuses it. */
@@ -59400,7 +59495,7 @@ static bool select_sum_absolute_time(uint16_t op, ray_t* x) {
 
 static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrows,
                                   unsigned plan, int64_t kid, uint16_t computed, uint16_t rowop) {
-    if (fv_late_enlist(e, tbl)) return ray_i64(nrows);
+    if (fv_late_enlist(e, tbl) || select_count_enlist(src, e, tbl)) return ray_i64(nrows);
     if (rowop) {
         /* #3269: the inner value of the selected cells, then the outer
          * reduction of it standing for every retained row. */
@@ -59985,12 +60080,9 @@ static ray_t* row_global_value(ray_t* e, ray_t* tbl) {
         }
     } else if (e->type > 0 && e->type != RAY_LIST) {
         b = e;
-    } else if (e->type == RAY_LIST && e->len == 2) {
-        ray_t** el = (ray_t**)ray_data(e);   /* (quote vec), as inlining writes a global */
-        if (el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
-            el[0]->i64 == ray_sym_intern("quote", 5) && el[1] && el[1]->type > 0 &&
-            el[1]->type != RAY_LIST)
-            b = el[1];
+    } else if (select_is_quote_form(e)) {
+        ray_t* v = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+        if (v && v->type > 0 && v->type != RAY_LIST) b = v;
     }
     int64_t nr = ray_table_nrows(tbl);
     return b && ray_is_vec(b) && nr > 1 && ray_len(b) == nr ? b : NULL;
@@ -61180,12 +61272,9 @@ static bool free_vec_in(ray_t* e, ray_t* tbl, int depth, bool arms) {
         return !(e->attrs & ATTR_QUOTED) && name_holds_free_vec(e->i64, tbl);
     else if (e->type > 0 && e->type != RAY_LIST) {
         b = e;
-    } else if (e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len == 2) {
-        ray_t** el = (ray_t**)ray_data(e);   /* (quote vec), as inlining writes a global */
-        if (el[1] && el[1]->type > 0 && el[1]->type != RAY_LIST &&
-            el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
-            el[0]->i64 == ray_sym_intern("quote", 5))
-            b = el[1];
+    } else if (!(e->attrs & ATTR_QUOTED) && select_is_quote_form(e)) {
+        ray_t* v = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+        if (v && v->type > 0 && v->type != RAY_LIST) b = v;
     }
     if (b) return ray_is_vec(b) && ray_len(b) != 1;
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
@@ -78904,11 +78993,7 @@ static bool expr_holds_vector_const(ray_t* expr, ray_t* tbl) {
     if (expr->type == RAY_LIST) {
         ray_t** el = (ray_t**)ray_data(expr);
         int64_t n = ray_len(expr);
-        if (n == 2 && el[0] && el[0]->type == -RAY_SYM &&
-            !(el[0]->attrs & ATTR_QUOTED) &&
-            el[0]->i64 == ray_sym_intern("quote", 5))
-            return false;
-        if (n == 2 && value_fn_head(el[0])) return false;
+        if (n == 2 && (value_fn_head(el[0]) || select_is_quote_form(expr))) return false;
         for (int64_t i = 0; i < n; i++)
             if (expr_holds_vector_const(el[i], tbl)) return true;
         return false;
