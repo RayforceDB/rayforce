@@ -201,6 +201,16 @@
 (identical (sum (list da_aln_a da_aln_b)) (+ da_aln_a da_aln_b)) -- true
 (< (at (.mem.ts (sum (list da_aln_a da_aln_b))) 'alloc-count) 200) -- true
 
+;; Reordered typed dictionary sum also uses bulk vector gather + add.
+(set da_rev_body (fold concat "" (map (fn [x] (concat (as 'str x) " ")) (reverse (til 2000)))))
+(set da_rev_text (concat "(dict [" (concat da_rev_body (concat "] [" (concat da_rev_body "])")))))
+(set da_rev_b (read-value da_rev_text))
+(identical (sum (list da_aln_a da_rev_b)) (+ da_aln_a da_rev_b)) -- true
+(< (at (.mem.ts (sum (list da_aln_a da_rev_b))) 'alloc-count) 200) -- true
+(set da_rev_10 (list da_aln_a da_rev_b da_aln_a da_rev_b da_aln_a da_rev_b da_aln_a da_rev_b da_aln_a da_rev_b))
+(identical (sum da_rev_10) (fold + da_rev_10)) -- true
+(< (at (.mem.ts (sum da_rev_10)) 'alloc-count) 200) -- true
+
 ;; Empty dict beside narrow aligned typed dict still promotes like +.
 (identical (sum (list (dict [] []) da_ti16l)) (+ (dict [] []) da_ti16l)) -- true
 

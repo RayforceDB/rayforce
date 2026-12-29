@@ -1140,6 +1140,109 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
         ray_retain(first_k);
         return ray_dict_new(first_k, acc);
     }
+    if (all_typed && all_same_len) {
+        int64_t len = first_k->len;
+        const int64_t* first_raw = ray_data(first_k);
+        ray_sympos_t idx;
+        if (!ray_sympos_init(&idx, len)) return ray_error("oom", NULL);
+        bool first_unique = true;
+        for (int64_t j = 0; j < len; j++) {
+            int64_t key = type == RAY_SYM ? ray_read_sym(first_raw, j, type, first_k->attrs)
+                                          : first_raw[j];
+            if (ray_sympos_find(&idx, key, NULL) >= 0) { first_unique = false; break; }
+            ray_sympos_add(&idx, key, j);
+        }
+        int64_t* seen = first_unique ? (int64_t*)ray_alloc_raw((size_t)len * sizeof(*seen)) : NULL;
+        ray_t* perm_vec = seen ? ray_vec_new(RAY_I64, len) : NULL;
+        if (!first_unique || !seen || !perm_vec || RAY_IS_ERR(perm_vec)) {
+            if (perm_vec && RAY_IS_ERR(perm_vec)) ray_error_free(perm_vec);
+            else if (perm_vec) ray_release(perm_vec);
+            if (seen) ray_free_raw(seen);
+            ray_sympos_free(&idx);
+        } else {
+            memset(seen, 0, (size_t)len * sizeof(*seen));
+            perm_vec->len = len;
+            int64_t* perm = ray_data(perm_vec);
+            ray_t* acc = NULL;
+            ray_t* rerr = NULL;
+            bool same_set = true;
+            bool first_seen = false;
+            for (int64_t i = 0; i < n && same_set && !rerr; i++) {
+                if (ray_interrupted()) { rerr = ray_error("cancel", "interrupted"); break; }
+                ray_t* k = ray_dict_keys(dicts[i]);
+                if (k->len == 0) continue;
+                ray_t* v = ray_dict_vals(dicts[i]);
+                if (!first_seen) {
+                    /* First non-empty dict IS first_k. */
+                    first_seen = true;
+                    ray_retain(v);
+                    acc = v;
+                    continue;
+                }
+                bool aligned = false;
+                ray_t* same = ray_identical_fn(first_k, k);
+                if (same && !RAY_IS_ERR(same)) {
+                    aligned = same->b8 != 0;
+                    ray_release(same);
+                } else if (same) {
+                    ray_error_free(same);
+                }
+                ray_t* src = v;
+                ray_t* gathered = NULL;
+                if (!aligned) {
+                    const int64_t* raw_keys = ray_data(k);
+                    int64_t tag = i + 1;
+                    for (int64_t j = 0; j < len; j++) {
+                        int64_t key = type == RAY_SYM ? ray_read_sym(raw_keys, j, type, k->attrs)
+                                                      : raw_keys[j];
+                        int64_t pos = ray_sympos_find(&idx, key, NULL);
+                        if (pos < 0 || seen[pos] == tag) { same_set = false; break; }
+                        seen[pos] = tag;
+                        perm[pos] = j;
+                    }
+                    if (!same_set) break;
+                    gathered = ray_at_fn(v, perm_vec);
+                    if (!gathered || RAY_IS_ERR(gathered)) {
+                        rerr = gathered ? gathered : ray_error("oom", NULL);
+                        break;
+                    }
+                    src = gathered;
+                }
+                ray_t* next = atomic_map_binary_op(ray_add_fn, OP_ADD, acc, src);
+                if (gathered) ray_release(gathered);
+                ray_release(acc);
+                if (!next || RAY_IS_ERR(next)) {
+                    acc = NULL;
+                    rerr = next ? next : ray_error("oom", NULL);
+                    break;
+                }
+                acc = next;
+            }
+            if (!rerr && same_set && has_empty && acc) {
+                ray_t zero = {.type = -RAY_I64, .i64 = 0};
+                ray_t* promoted = atomic_map_binary_op(ray_add_fn, OP_ADD, acc, &zero);
+                ray_release(acc);
+                if (!promoted || RAY_IS_ERR(promoted)) {
+                    acc = NULL;
+                    rerr = promoted ? promoted : ray_error("oom", NULL);
+                } else {
+                    acc = promoted;
+                }
+            }
+            ray_release(perm_vec);
+            ray_free_raw(seen);
+            ray_sympos_free(&idx);
+            if (rerr) {
+                if (acc) ray_release(acc);
+                return rerr;
+            }
+            if (same_set && acc) {
+                ray_retain(first_k);
+                return ray_dict_new(first_k, acc);
+            }
+            if (acc) ray_release(acc);
+        }
+    }
     ray_t* keys = type == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W64, total)
                                  : ray_vec_new(RAY_I64, total);
     if (!keys || RAY_IS_ERR(keys)) return keys ? keys : ray_error("oom", NULL);
