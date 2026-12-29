@@ -2,8 +2,8 @@
 
 ## Breaking changes and migration
 
-- every select and update binds its outputs in written order (#2806) (#2806)
-- resolve earlier dotted outputs in keyless reducers (#2808) (#2808)
+- every select and update binds its outputs in written order: a name, an at or a dotted path whose name an output written after it holds reads its global or column, keyless and under by: and update by:, where it read the later output (a value, or the type, name or length error). (#2806)
+- A dotted reducer argument in a keyless select now reads an earlier output instead of a same-named global. Rename the output to retain access to the global. (#2808)
 - .parquet.splayed writes a `.<column>.sym` per SYM column by default; pass {symfile: 'shared} for one .sym, and append to such tables without a symbol-file path. With symfile 'column and compress: true the symbol files are now written plain, not FSST-coded. (#3008)
 - Explicit BOOL/B8 casts of numeric and temporal nulls now return false. To keep null rows in a mask, use (or (nil? x) (as 'B8 x)). (#3040)
 - Captured native functions in filtered updates now read filtered columns instead of same-named globals after rebinding. Pass global values explicitly if needed. (#3047)
@@ -184,7 +184,7 @@
 - In a select without by:, a bare aggregate of eval of code that can call an aggregate (or that the read-ahead cannot follow) now runs the code once over the kept rows, as beside k: 7: (count (eval (quote (take w (- (count v) 1))))) is 3 not 4, its effect runs once; (prod (eval (quote (sum v)))) is 10 not 24, count 1 not 4, avg 10.0 not 2.5; parsed or named such code also runs once over no row. To aggregate per-row values write the output directly, e.g. (prod v); count kept rows with (count v). (#3452)
 - In a select without by:, an atom an eval of code that can call an aggregate (or that the read-ahead cannot follow) gives after reading a column is one value on every route, under (+ 0 ...) too: (+ 0 (prod (eval (quote (sum v))))) is 10 not 10000, (+ 0 (sum ...)) 10 not 40, (+ 1 (count (eval (parse "(sum v)")))) 2 not 5; bare, (sum (eval (quote (max v)))) is 4 not 10, (sum (eval (quote (+ 1 (sum v))))) 11 not 14. Other code is unchanged. To weigh by rows multiply by (count v). (#3452)
 - In a select without by:, inline quoted code that can call an aggregate now also runs once over no row (filtered to none or an empty table), as parsed and named code do: (count (eval (quote (take w (- (count v) 1))))) over an empty table is 1 not 0 and its effect or error happens once; (sum (eval (quote (max v)))) over no row is 0Nl not 0. Guard code that must not run over no row with (if (> (count v) 0) ...). (#3452)
-- Row verbs on `.parquet.scan` now read the file and `count` reads its footer. For the path use `(at scan (quote .parquet.source))` instead of `(first scan)`; for descriptor size use `(count (key scan))` instead of `(count scan)`. (#3129)
+- Row verbs on `.parquet.scan` now read the file and `count` reads its footer. `(first scan)` previously raised a type error; it now reads the file and returns the first row. For the path use `(at scan (quote .parquet.source))`; for descriptor size use `(count (key scan))` instead of `(count scan)`. (#3129)
 
 ## Features
 
