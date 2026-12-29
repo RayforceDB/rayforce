@@ -38594,6 +38594,8 @@ typedef struct {
 #define OPAQUE_EW      1     /* at: read elementwise */
 #define OPAQUE_MAYBE   2     /* at: may not run */
 #define OPAQUE_IN_AGG  4     /* at: an aggregate's argument, reads not judged */
+#define OPAQUE_PLAIN   8     /* at: under a helper call whose expansion was
+                              * tried (opaque_helper_reduces): none tried */
 
 static uint64_t opaque_name_hash(int64_t sym, bool sure) {
     return ray_hash_i64(sym * 2 + (sure ? 1 : 0));
@@ -38659,10 +38661,42 @@ static int64_t opaque_walk(opaque_walk_t* w, ray_t* e, int64_t at) {
     int64_t v = form_once(e, (const void*)(uintptr_t)w->state, at, opaque_walk_form, w);
     return (v & OPAQUE_BINDS) ? opaque_walk_form(e, at, w) : v;
 }
+/* #3373. A call of a pure helper, named by a global or written in place,
+ * given arguments, whose expansion (query_inline_helpers) only reduces:
+ * (gs v) with gs (fn [y] (sum y)) is (sum v) here, as the whole
+ * expression is where the helper it is given to is pure, and as beside
+ * k: 7 the call runs on the kept rows.  1 when it is so, -1 when the
+ * expansion was tried and is not (a row read in it, (fn [y] (+ y (sum y)))
+ * among them, or no expansion: an effect, a closure), 0 when the call is
+ * no such helper's.  A local,
+ * a do's binding or a column of the name is not the global, so is not
+ * read.  A call is expanded once: the forms under one tried are not
+ * (OPAQUE_PLAIN), and inside an aggregate nothing is. */
+static int opaque_helper_reduces(opaque_walk_t* w, ray_t* e, int64_t at) {
+    if ((at & (OPAQUE_IN_AGG | OPAQUE_PLAIN)) || e->len < 2) return 0;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || !head_calls_user_fn(h) ||
+        (h->type == RAY_LIST ? !key_literal_is_fn(h)
+                             : query_head_bound(h->i64) || ray_env_has_lexical_local(h->i64) ||
+                               query_head_col_hides(w->tbl, h->i64)))
+        return 0;
+    ray_t* x = query_inline_helpers(e, w->tbl);
+    if (!x || RAY_IS_ERR(x)) {
+        if (x) ray_error_free(x);
+        return -1;
+    }
+    int64_t r = x != e && !query_expr_has_helper(x) ? opaque_walk(w, x, at | OPAQUE_PLAIN) : 0;
+    ray_release(x);
+    return r == OPAQUE_REDUCES ? 1 : -1;
+}
+
 static int64_t opaque_walk_form(ray_t* e, int64_t at, void* arg) {
     opaque_walk_t* w = (opaque_walk_t*)arg;
     ray_t** el = (ray_t**)ray_data(e);
     if (select_alias_skip_form(el[0])) return 0;
+    int tried = opaque_helper_reduces(w, e, at);
+    if (tried > 0) return OPAQUE_REDUCES;
+    if (tried < 0) at |= OPAQUE_PLAIN;
     int64_t r = 0;
     if (is_agg_expr(e) || edge_skip_call(e)) {
         r = OPAQUE_REDUCES;
