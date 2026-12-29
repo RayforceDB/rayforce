@@ -3980,9 +3980,174 @@ beside `k: 7` or `w: v` were `0Nf`, the sample variance of one value, and
 those now, select the arithmetic alone and apply the reducer to the
 one-element column, or use the selected value itself.
 
-These rules do not extend to arithmetic **outside** both reductions, an
-`if` or a helper. For example, `(+ 1 (sum (sum v)))` gives `11` and
-`(+ 0 (sum (sum v)))` gives `10` over those four rows. With
+**Migration for arithmetic with enlisted rows
+([#3342](https://github.com/RayforceDB/rayforce/issues/3342)).**
+With `v = [1 2 3 4]`, both `(count (+ (sum v) (sum (enlist v))))` and
+its `prod` counterpart now raise `type` even as the only output.
+The same applies to arithmetic such as `(sum (enlist (+ v 0)))`.
+Each enlisted row holds a vector, which `sum` cannot add as a numeric atom.
+With no kept rows, the outer `count` gives `0` and `prod` gives `1`.
+For the former standalone answers, use `(count v)` for `4` and
+`(prod (+ v v))` for `384`.
+
+An inner `(count (enlist v))` counts kept rows, including through an alias
+of `enlist`. So `(prod (+ (sum v) (count (enlist v))))` now gives
+`(10 + 4)⁴ = 38416`. With `where: (> v 2)`, it gives `(7 + 2)² = 81`.
+An `update` of `v` with that filtered product writes `[1 2 81 81]`.
+For the former standalone product of `120`, use `(prod (+ v 1))`.
+Beside a column operand the count is four too: `(prod (+ v (count (enlist v))))`
+now gives `5 × 6 × 7 × 8 = 1680` (formerly `120`, from a count of one); use
+`(prod (+ v 1))` for that answer.
+Beside `k: 7`, the outer count and product used to give `1` and `11`.
+Use `(count 7)` and `(+ (sum v) 1)` to keep those answers.
+To keep the former update calculation that added one to the sum, use
+`(prod (+ (sum v) 1))`.
+
+With either inner reduction, `(floor v)`, `(reverse v)`, `(asc v)` and
+`(desc v)` read the kept column. Passing `v` through an identity function
+first gives the same answer, even if the function has side effects.
+For example, replacing `v` inside `enlist` with `(floor v)` still gives
+`type` for the inner sum and a product of `38416` for the inner count.
+A fixed `take` counts the rows it returns, so `(take v 2)` gives a
+product of `(10 + 2)⁴ = 20736`.
+
+In this arithmetic, an effectful helper in `(sum (enlist (F v)))`
+runs once on the kept column, even when it is empty. This also applies
+inside arithmetic such as `(sum (enlist (+ (F v) 0)))`, under
+`(reverse (F v))` or `(floor (F v))`, and to a literal `fn` called on
+`v`. An inner count sees all four rows even if `reverse`, `asc` or
+`desc` defers computing the vector. In `(at (F v) 0)`, the helper
+receives the kept column before `at` picks one cell. Use `(map F v)`
+to call it once per cell instead.
+
+The once-per-query rule excludes an additional reduction over the
+column **inside** the enlisted argument, such as `(+ (F v) (sum v))`.
+Here the standalone query can still call `F` per row: with
+`F = (fn [x] x)` in `(prod (+ (sum v) (count (enlist (+ (F v) (sum v))))))`
+it gives `120` alone and `11` beside a literal. An argument that
+needs a cell also runs per row. For example, with `F = (fn [x] x)` the product
+`(prod (+ (sum v) (count (enlist (F (til v))))))` gives `120`,
+just as it does without `F`. With a literal identity function in
+`(count (enlist ((fn [x] x) v)))`, the inner count is now four.
+For the former standalone product of `120`, use `(prod (+ v 1))`.
+For `11` beside a literal, select `(+ (sum v) 1)` directly. For the
+former update value of `14641`, use `(prod (+ (sum v) (count 7)))`.
+
+A reduction over such a cell, as in `(count (enlist (til v)))`, keeps
+its per-cell value beside an independent bound reduction, which still
+reads the kept column once. With an effectful identity `F`,
+`(prod (+ (count (enlist (F v))) (count (enlist (til v)))))` now gives
+`(4 + 1)⁴ = 625` alone, beside a literal or another aggregate and in
+`update`, with one call of `F`, and `9` with `where: (> v 2)`. Over no
+kept rows it gives `1` and still calls `F` once. It formerly gave `16`
+alone with one call of `F` per row (`4` with that filter), and raised
+`til`'s `type` error beside a literal. For the former standalone
+answers, use `(prod (+ 1 (count (enlist (til v)))))`. An unbound
+reduction of a column beside them, as in
+`(+ (+ (sum v) (count (enlist (F v)))) (count (enlist (til v))))`,
+keeps the ordinary per-row route.
+
+A pure arithmetic helper receives the same count. With
+`h = (fn [x] (+ x 1))`, `(prod (h (count (enlist v))))` gives
+`625` alone, beside a literal and in `update`. For the former standalone
+product of `16`, use `(prod (h (count 7)))` in a select. Beside a literal
+it formerly gave `2`, and beside `w: v` the column `[2 2 2 2]`; select
+`(+ (count 7) 1)` for either. Likewise `(count (h (count (enlist v))))`
+beside a literal or `w: v` now gives `4` per row (formerly `1`); select
+`(count 7)` for the former answer. In an `update`, where
+`(count 7)` also counts the kept rows, use `(prod (h 1))` or `(prod 2)`. The two counts in
+`(prod (+ (count (enlist v)) (h (count (enlist v)))))` both give
+four, so the product is `(4 + 5)⁴ = 6561`. Use `(prod 3)` for the
+former standalone and update product of `81`. Beside a literal, select
+`(+ (count 7) (h (count 7)))` for the former result of `3`.
+
+An index such as
+`(at v 0)` picks one cell, so `(prod (+ (sum v) (count (enlist (at v 0)))))`
+now gives `14641` both alone (formerly an indexing error) and beside a
+literal or `w: v`. The same holds if a helper returns that cell or receives it
+and passes it through. For the former answer of `11` beside a literal
+or `w: v`, select `(+ (sum v) (count (enlist (at v 0))))` directly.
+
+If `(L)` returns `7` and changes `S` from `sum` to `count`,
+`(prod (+ (L) (S (enlist v))))` uses the new binding immediately and
+gives `14641`. This also holds when `S` changes from `max` to `count`,
+from `list` or a lambda to `enlist` in `(prod (+ (L) (count (S v))))`,
+or when one call to `L` changes `R` from `max` or a lambda such as
+`(fn [x] x)` to `count` and `S` from `list` to `enlist` in
+`(prod (+ (L) (R (S v))))`, on the first call as on later ones. Each head is resolved where the call runs.
+For the former standalone result of `4096`, use `(prod (+ (L) (count 7)))`.
+For the former result of `8` beside a literal, select `(+ (L) (count 7))` directly.
+
+When such an alias is the only output, the query keeps the route of its
+direct spelling. If the direct `(count (list v))` spelling runs per row,
+as when `L` ends in an opaque call such as `(eval 7)` or its body is a
+single `do` form such as `(fn [] (do (set S enlist) 7))`, the rebound
+query runs per row too. Then `L` runs once per
+row and the other operands read their own cells. Only the rebound
+reduction reads every kept row, evaluating its enlisted argument once.
+The reducer is still resolved on each row: if `L` changes `S` from
+`count` to `sum` after its first call, `(prod (+ (L) (S (enlist (take v 2)))))`
+raises `sum`'s `type` error on the second row.
+So with `S` changed from `list` to `enlist`,
+`(prod (+ (sum v) (+ (L) (count (S v)))))` gives
+`(1 + 11)(2 + 11)(3 + 11)(4 + 11) = 32760` alone, while beside a
+literal, or written as `(count (enlist v))`, `(sum v)` reads the
+column and the product is `(10 + 11)⁴ = 194481`. Beside a literal and in
+`update`, `L` runs once. Such an `L` formerly gave
+`(1 + 8)(2 + 8)(3 + 8)(4 + 8) = 11880` alone, `18` beside a literal and
+`104976` in `update`. To keep those answers and the same number of calls
+to `L` (four alone, one otherwise), count one row in place of `S`:
+select `(prod (+ v (+ (L) (count 7))))` alone, `(+ (sum v) (+ (L) (count 7)))`
+beside a literal, and use `(prod (+ (sum v) (+ (L) 1)))` in `update`.
+
+If `L` is plain, with its forms written in sequence as in
+`(fn [] (set S enlist) 7)`, the direct spelling
+reads whole columns: `(prod (+ (sum v) (+ (L) (count (list v)))))` gives
+`(10 + 7 + 1)⁴ = 104976` with one call. The rebound query now counts
+the kept rows and gives `(10 + 7 + 4)⁴ = 194481` alone, beside a literal
+and in `update`, still with one call of `L`. It formerly gave
+`(1 + 8)(2 + 8)(3 + 8)(4 + 8) = 11880` alone; for that answer select
+`(prod (+ v (+ (L) (count 7))))`. For the former `18` beside a literal,
+select `(+ (sum v) (+ (L) (count 7)))`, and for the former update value
+of `104976`, use `(prod (+ (sum v) (+ (L) 1)))`.
+
+When `S` keeps its ordinary meaning, the answer and the number of calls
+to `L` are those of the direct spelling. With `S` as `list`, its count is
+still one, and an `L` that ends in `(eval 7)` runs per row alone. With
+such an `L` and `S` as `til`,
+`(prod (+ (sum v) (+ (L) (count (S v)))))` gives `19305`, as
+`(til v)` does. If `S` starts as `til` and the filter keeps no rows, the
+standalone product returns `1` without calling such an `L`: no cell
+reaches the call that would change `S`. A plain `L` is called once
+there. If `(L)` binds `S` to `max`, `(S (enlist v))` reads as `(max (enlist v))`: the standalone product is
+`7920`, and beside a literal or in `update` it raises `type`. Use
+`(prod (+ (L) v))` for `7920` in every placement.
+
+On an empty table or when a filter keeps no rows, a direct
+`(sum (enlist v))` over a column `sum` admits gives `0` alone and beside a
+literal or another aggregate. A projection beside `w: v` stays empty and an
+update leaves the column unchanged. To reject empty input explicitly, check
+`(count v)` with the same filter before running the query.
+
+A column `sum` refuses, such as a SYM column `x` or a DATE column, is
+another matter, and there a physically empty table and a filter that
+keeps no rows differ. Inside arithmetic, `(prod (+ 1 (sum (enlist x))))`
+raises `type` in every placement: over `(take t 0)`, under a `where:`
+that keeps no rows alone or beside another aggregate (formerly `1`
+there), beside a literal, beside `w: v` and in an update. A computed
+argument such as `(reverse x)`, `(asc x)`, `(desc x)`, `(take x 2)` or a
+helper call runs once and is checked the same way, so
+`(prod (+ 1 (sum (enlist (reverse x)))))` raises `type` too. A direct
+`(sum (enlist x))` output is unchanged: under a `where:` that keeps no
+rows it gives `[0]` alone or beside another aggregate such as
+`m: (max v)`, as does `(sum (enlist (reverse x)))`, while over
+`(take t 0)`, beside a literal, beside `w: v` and in an update it raises
+`type`. To tell an empty selection apart before running such a query,
+check `(count x)` with the same filter, which gives `0` there.
+
+The direct nesting rules do not extend to arithmetic **outside** both
+reductions, an `if` or a helper. For example, `(+ 1 (sum (sum v)))` gives
+`11` and `(+ 0 (sum (sum v)))` gives `10` over those four rows. With
 `(set tot (fn [x] (sum x)))` and a sibling `k: 7`,
 `(sum (tot [2 3]))` and `(tot (sum [2 3]))` both give `5`, while
 `(sum (sum [2 3]))` gives `20`.

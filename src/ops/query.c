@@ -40136,24 +40136,173 @@ static sum_scope_t sum_arg_scope(sum_scope_t scope, const void* fp, int64_t i, i
     return SUM_BLOCKED;
 }
 
-/* #3337. Follow arithmetic to an inner reduction. A constructor reading
- * a row still belongs to the per-row evaluator (#2735), even underneath
- * an inner aggregate. Do not look through helpers for reductions. */
-enum { ARITH_REDUCTION = 1, ROW_ENLIST = 2, ARITH_COLUMN = 8 };
-static int64_t select_arith_walk(ray_t* e, int64_t arithmetic, void* arg) {
-    if (!e || e->type != RAY_LIST || e->len < 2 || (e->attrs & ATTR_QUOTED)) return 0;
-    ray_t* tbl = arg;
-    ray_t** es = ray_data(e);
+/* #3342. A direct inner sum or count of enlisted rows binds its own
+ * input. An enlist outside that reduction still needs row evaluation
+ * (#2735). Resolve aliases by the builtin, respecting shadowing. */
+static ray_t* select_arith_head(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len < 2 || (e->attrs & ATTR_QUOTED)) return NULL;
     ray_t* fn = fv_head_builtin(e, tbl);
-    if (!fn || query_head_bound(es[0]->i64)) return 0;
-    const void* fp = (const void*)(uintptr_t)fn->i64;
+    return fn && !query_head_bound(((ray_t**)ray_data(e))[0]->i64) ? fn : NULL;
+}
+
+/* Follow auto-mapped arguments and whole-column inputs regardless of
+ * helper inlining. A cell consumer such as (til v), or another reduction
+ * reading the column inside enlist, keeps its own evaluation (#2735). */
+static int64_t select_enlist_operand(ray_t* e, int64_t at, void* tbl) {
+    if (!e || e->type != RAY_LIST || !e->len || (e->attrs & ATTR_QUOTED))
+        return expr_refs_row_column(e, tbl);
+    ray_t** es = ray_data(e);
+    ray_t* fn = select_arith_head(e, tbl);
+    /* Inspect arguments, never the helper body. A scalar index already
+     * consumes its column whole, even when passed to a helper. */
+    bool index = head_is_builtin_binary(fn, ray_at_fn) && e->len == 3;
+    if (index && expr_reads_group_whole(e, tbl)) return 1;
+    bool helper = es[0]->type == RAY_LIST ? key_literal_is_fn(es[0]) : head_calls_user_fn(es[0]);
+    bool take = head_is_builtin_binary(fn, ray_take_fn) && e->len == 3 && es[2]->type == -RAY_I64;
+    bool whole = index || take || fn_reorders_rows(fn);
+    int64_t rows = 0;
+    for (int64_t i = 1; i < e->len; i++) {
+        int64_t child = form_shared(es[i]) ? form_once(es[i], tbl, 0, select_enlist_operand, tbl)
+                                           : select_enlist_operand(es[i], 0, tbl);
+        if (child < 0) return child;
+        if (child && !helper && !(whole && i == 1) &&
+            (!fn || !(fn->attrs & RAY_FN_ATOMIC) || !ray_fn_row_arg(fn, e->len - 1, i))) return -1;
+        rows |= child;
+    }
+    return rows;
+}
+
+/* A global call can change before it runs, even if it currently holds
+ * a lambda. A lexical binding or column is never a global alias. */
+static bool select_dynamic_head(ray_t* e, ray_t* fn, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    return h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !query_head_bound(h->i64) &&
+           !ray_env_has_lexical_local(h->i64) && !query_head_col_hides(tbl, h->i64) &&
+           ray_env_builtin_own_sym(fn) != h->i64;
+}
+
+static bool select_enlisted_rows(ray_t* a, ray_t* tbl, bool arithmetic, bool late) {
+    ray_t* fn = select_arith_head(a, tbl);
+    if (!(fn && a->len == 2 && (const void*)(uintptr_t)fn->i64 == (const void*)ray_enlist_fn) &&
+        !(late && select_dynamic_head(a, fn, tbl))) return false;
+    ray_t* v = ((ray_t**)ray_data(a))[1];   /* not-a-table */
+    if (arithmetic && v->type == RAY_LIST) return select_enlist_operand(v, 0, tbl) > 0;
+    return v->type == -RAY_SYM && !(v->attrs & ATTR_QUOTED) && !ray_env_has_lexical_local(v->i64) &&
+           tbl_has_col(tbl, v->i64);
+}
+
+/* Whether sum admits the column `v` names. Over no kept rows an enlisted
+ * column bound here sums to zero only then; any other column (SYM, DATE,
+ * ...) keeps the type error the evaluated query raises. A direct output
+ * the planner never binds here keeps its own answer: alone or beside an
+ * aggregate under a filter that keeps no rows it is still [0]. */
+static bool select_enlist_col_sums(ray_t* v, ray_t* tbl) {
+    ray_col_meta_t m;
+    return v->type == -RAY_SYM && ray_table_col_meta(tbl, v->i64, &m) && agg_type_admitted(OP_SUM, m.type);
+}
+
+static bool select_enlist_sum(ray_t* e, ray_t* tbl) {
+    if (e->type != RAY_LIST || e->len != 2 || agg_kernel_of_fn(select_arith_head(e, tbl)) != OP_SUM) return false;
+    ray_t* a = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    return select_enlisted_rows(a, tbl, false, false) &&
+           select_enlist_col_sums(((ray_t**)ray_data(a))[1], tbl);   /* not-a-table */
+}
+
+/* An earlier operand can change a global alias on either side of the
+ * reduction/constructor pair. Only the evaluator knows the final heads. */
+static bool select_bind_enlist(ray_t* e, ray_t* fn, ray_t* tbl, bool late) {
+    if (!e || e->type != RAY_LIST || e->len != 2) return false;
+    ray_t** es = ray_data(e);
+    uint16_t op = agg_kernel_of_fn(fn);
+    if (op == OP_SUM || op == OP_COUNT) return select_enlisted_rows(es[1], tbl, true, late);
+    /* Both heads may change together (R max or a lambda to count, S list
+     * to enlist). Each global head is resolved only when the call runs, so
+     * the first query after the change binds as every later one does. */
+    return late && select_dynamic_head(e, fn, tbl) &&
+           (select_enlisted_rows(es[1], tbl, true, false) || select_enlisted_rows(es[1], tbl, true, true));
+}
+
+/* Whether either head of a bound pair is a global alias, resolved only
+ * when the call runs. Builtin spellings cannot change. */
+static bool select_late_head(ray_t* e, ray_t* fn, ray_t* tbl) {
+    ray_t* a = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    return select_dynamic_head(e, fn, tbl) || select_dynamic_head(a, select_arith_head(a, tbl), tbl);
+}
+
+static bool select_enlist_empty(int64_t nrows);
+
+enum {
+    ARITH_REDUCTION = 1, ROW_ENLIST = 2, BOUND_ENLIST = 4, ARITH_COLUMN = 8, MIXED_ENLIST = 16, INLINE_ENLIST = 32,
+    SCALAR_ENLIST = 64, UPDATE_ENLIST = 128, LATE_ENLIST = 256, ORDINARY_SPREAD = 512,
+    /* A reduction over a row constructor, (count (enlist (til v))): it
+     * keeps its per-cell value beside an independent bound reduction. */
+    ROW_CELL = 2048
+};
+/* Set while asking what the ordinary route, binding nothing, would do. */
+static _Thread_local bool g_arith_unbound;
+/* A helper with an effectful argument cannot be inlined. For a pure
+ * arithmetic body we can still bind the caller's reductions in place,
+ * without copying or running the argument. */
+static bool select_arith_helper(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len < 2 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    ray_t* body;
+    if (h->type == RAY_LIST && h->len == 3 && key_literal_is_fn(h)) {
+        key_pure_ctx_t ctx = {0};
+        if (!key_literal_call_pure(h, NULL, 0, 0, &ctx)) return false;
+        body = ((ray_t**)ray_data(h))[2];
+    } else {
+        if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
+            query_head_col_hides(tbl, h->i64)) return false;
+        ray_t* lam = ray_env_get_head(h->i64);
+        if (!lam || lam->type != RAY_LAMBDA || LAMBDA_CLOSURE(lam) || !key_lambda_call_pure(lam, NULL, 0, 0, NULL))
+            return false;
+        ray_t* forms = QBODY(lam);
+        if (forms->len != 1) return false;
+        body = ((ray_t**)ray_data(forms))[0];
+    }
+    ray_t* fn = select_arith_head(body, tbl);
+    int budget = 4096;
+    return fn && sum_arg_scope(SUM_OUTPUT, (const void*)(uintptr_t)fn->i64, 1, body->len) == SUM_OPERAND &&
+           !select_helper_body_reduces(body, tbl, &budget) && budget >= 0;
+}
+
+/* Only count and prod bind enlisted rows. Other outer reducers follow
+ * the ordinary column-reading rule (#3340). */
+enum { ARITH_DIRECT = 1, ARITH_AFTER_EFFECT = 2, ARITH_COLUMN_ONLY = 3 };
+static int64_t select_arith_walk(ray_t* e, int64_t arithmetic, void* arg) {
+    ray_t* tbl = arg;
+    ray_t* fn = select_arith_head(e, tbl);
+    /* No row reaches a potential rebinding on an empty scalar pass.
+     * An already enlisted argument still validates over the empty input. */
+    bool late = arithmetic == ARITH_AFTER_EFFECT && !select_enlist_empty(ray_table_nrows(tbl));
+    bool bind = arithmetic && arithmetic != ARITH_COLUMN_ONLY && !g_arith_unbound;
+    if (bind && select_bind_enlist(e, fn, tbl, late))
+        return ARITH_REDUCTION | BOUND_ENLIST | (late && select_late_head(e, fn, tbl) ? LATE_ENLIST : 0);
+    if (!fn && (!bind || !select_arith_helper(e, tbl))) return 0;
+    ray_t** es = ray_data(e);
+    const void* fp = fn ? (const void*)(uintptr_t)fn->i64 : NULL;
     if (fp == (const void*)ray_enlist_fn && expr_refs_row_column(e, tbl)) return ROW_ENLIST;
-    bool follow = arithmetic && select_arith_fn(fp);
-    int flags = arithmetic && e->len == 2 && agg_kernel_of_fn(fn) ? ARITH_REDUCTION : 0;
+    int follow = !fn || select_arith_fn(fp) ? arithmetic : 0;
+    uint16_t op = arithmetic && e->len == 2 ? agg_kernel_of_fn(fn) : 0;
+    if (bind && (op == OP_COUNT || op == OP_SUM)) {
+        /* An index into the column consumes it whole. Keep its actual
+         * result, while row constructors such as (til v) stay per row. */
+        if (expr_is_enlist_call(es[1], tbl) && es[1]->len == 2 && expr_reads_group_whole(es[1], tbl))
+            return ARITH_REDUCTION | ARITH_COLUMN;
+    }
+    int flags = op ? ARITH_REDUCTION : 0;
     if (flags && expr_refs_any_column(es[1], tbl)) flags |= ARITH_COLUMN;
-    for (int64_t i = 1; i < e->len; i++)
+    for (int64_t i = 1; i < e->len; i++) {
         flags |= form_shared(es[i]) ? form_once(es[i], tbl, follow, select_arith_walk, tbl)
                                     : select_arith_walk(es[i], follow, tbl);
+        if (follow == ARITH_DIRECT && i + 1 < e->len && !query_expr_effect_free(es[i]))
+            follow = ARITH_AFTER_EFFECT;
+    }
+    /* Inside it nothing reads the kept rows whole: ARITH_COLUMN is left
+     * to a sibling reduction that does. */
+    if (op && (flags & ROW_ENLIST)) flags = (flags & ~(ROW_ENLIST | ARITH_COLUMN)) | ROW_CELL;
     return flags;
 }
 
@@ -40246,29 +40395,57 @@ static bool select_called_body_reduces(ray_t* e, ray_t* tbl, int* budget) {
 /* #3340. Arithmetic over an inner reduction and no row-reading enlist;
  * beyond count and prod, an inner reduction must read a column. */
 static bool select_arith_reads(uint16_t op, int64_t flags) {
-    if ((flags & ROW_ENLIST) || !(flags & ARITH_REDUCTION)) return false;
+    if ((flags & (ROW_ENLIST | ROW_CELL)) || !(flags & ARITH_REDUCTION)) return false;
     return op == OP_COUNT || op == OP_PROD || (flags & ARITH_COLUMN);
 }
 
-static bool select_arith_spread(ray_t* e, ray_t* tbl) {
-    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
+static int select_arith_spread_as(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return 0;
     ray_t** es = ray_data(e);
     uint16_t op = agg_kernel_of_fn(fv_head_builtin(e, tbl));
-    if (!select_arith_outer(op) || query_head_bound(es[0]->i64)) return false;
+    if (!select_arith_outer(op) || query_head_bound(es[0]->i64)) return 0;
     ray_t* a = es[1];
-    if (a->type != RAY_LIST || is_agg_expr(a)) return false;
-    if (!query_expr_has_helper(a)) return select_arith_reads(op, select_arith_walk(a, true, tbl));
+    if (a->type != RAY_LIST || is_agg_expr(a)) return 0;
+    int mode = op == OP_COUNT || op == OP_PROD ? ARITH_DIRECT : ARITH_COLUMN_ONLY;
+    int flags = select_arith_walk(a, mode, tbl);
+    int written = select_arith_reads(op, flags) ? flags : 0;
+    /* #3342 review: (count (enlist (til v))) stays per cell on the row pass
+     * and does not cancel an independent bound reduction beside it. An
+     * unbound reduction of a column would read a cell there: no route. */
+    if ((flags & BOUND_ENLIST) && (flags & ROW_CELL) && !(flags & (ROW_ENLIST | ARITH_COLUMN)) &&
+        (op == OP_COUNT || op == OP_PROD))
+        written = flags;
+    if (!query_expr_has_helper(a)) return written;
+    /* A direct binding can coexist with a second one inside a pure
+     * arithmetic helper. Opaque calls must still run as written. */
+    int fallback = written & BOUND_ENLIST ? written : 0;
     /* #3341. A pure helper written in place whose body reduces nothing
      * reads as its expansion: (h (sum v)), h=(fn [x] (+ x 1)), is
      * (+ (sum v) 1).  A helper left as a call keeps its rule. */
     int budget = 4096;
-    if (select_called_body_reduces(a, tbl, &budget)) return false;
+    if (select_called_body_reduces(a, tbl, &budget)) return fallback;
     ray_t* x = query_inline_helpers(a, tbl);
-    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }
-    bool r = x != a && !query_expr_has_helper(x) && x->type == RAY_LIST && !is_agg_expr(x) &&
-             select_arith_reads(op, select_arith_walk(x, true, tbl));
+    if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return fallback; }
+    flags = x != a && !query_expr_has_helper(x) && x->type == RAY_LIST && !is_agg_expr(x)
+                ? select_arith_walk(x, mode, tbl) : 0;
     ray_release(x);
-    return r;
+    if (flags & (ROW_ENLIST | ROW_CELL)) return 0;
+    if (!select_arith_reads(op, flags)) return fallback;
+    if (flags & BOUND_ENLIST) return flags | INLINE_ENLIST;
+    return fallback ? fallback : flags;
+}
+
+/* A late binding also records whether the ordinary route, binding
+ * nothing, would read whole columns and spread the result. */
+static int select_arith_spread(ray_t* e, ray_t* tbl) {
+    int flags = select_arith_spread_as(e, tbl);
+    if (flags & LATE_ENLIST) {
+        bool saved = g_arith_unbound;
+        g_arith_unbound = true;
+        if (select_arith_spread_as(e, tbl)) flags |= ORDINARY_SPREAD;
+        g_arith_unbound = saved;
+    }
+    return flags;
 }
 
 /* #3364. Keyless (agg (H a ...)) where H is a helper left as a call, named
@@ -40464,8 +40641,8 @@ static ray_t* select_mixed_helper_reduce(ray_t* e, ray_t* tbl, int64_t nrows, in
     return r;
 }
 
-static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
-                                  bool nullary);
+static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, int arith,
+                                  bool opaque, uint16_t nullary);
 
 /* #3365. Keyless (agg (h a ...)) whose helper h the planner leaves as a
  * call and whose arguments only read the rows: no aggregate, no helper, no
@@ -40695,9 +40872,14 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             goto emit;
         }
 
+        /* #3348's opaque helper keeps its own route; #3342's arithmetic
+         * binding applies to every other spread output. */
         bool opaque = select_opaque_reduction(val_expr, tbl);
-        if (opaque || select_arith_spread(val_expr, tbl)) {
-            agg_value = select_reduce_whole(val_expr, tbl, nrows, 0, opaque, false);
+        int arith = opaque ? 0 : select_arith_spread(val_expr, tbl);
+        if (opaque || arith || (select_enlist_empty(nrows) && select_enlist_sum(val_expr, tbl))) {
+            agg_value = opaque || arith
+                ? select_reduce_whole(val_expr, tbl, nrows, 0, arith ? arith | SCALAR_ENLIST : 0, opaque, 0)
+                : ray_i64(0);
             if (!agg_value || RAY_IS_ERR(agg_value)) {
                 ray_release(result);
                 return agg_value ? agg_value : ray_error("oom", NULL);
@@ -40722,7 +40904,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             (nested == NESTED_ROWS && nested_bulk_covers(agg_elems[1], tbl, nrows, 0))) {
             /* Fold the weighted scalar before scalar_edge_src_whole would
              * allocate one copy per kept row (#3413). */
-            agg_value = nested == NESTED_WSUM ? select_reduce_whole(val_expr, tbl, nrows, 0, false, false)
+            agg_value = nested == NESTED_WSUM ? select_reduce_whole(val_expr, tbl, nrows, 0, 0, false, 0)
                                               : nested_row_sum(agg_elems[1], tbl, nrows);
             if (!agg_value || RAY_IS_ERR(agg_value)) {
                 ray_release(result);
@@ -61239,6 +61421,12 @@ static ray_t* nested_row_sum(ray_t* arg, ray_t* tbl, int64_t nrows) {
     return sum ? sum : ray_error("oom", NULL);
 }
 
+/* Validation rows test input errors, but cannot supply elements to an
+ * empty keyless sum. Grouped queries keep their own binding. */
+static bool select_enlist_empty(int64_t nrows) {
+    return !nrows || (g_norows_probe_depth && !g_probe_grouped);
+}
+
 /* A pure helper's row source (select_nested_helper_kind) sums as its
  * expansion, in bulk where nested_row_sum can (#3351). */
 static ray_t* nested_row_sum_expanded(ray_t* arg, ray_t* tbl, int64_t nrows) {
@@ -61293,6 +61481,7 @@ static bool select_sum_absolute_time(uint16_t op, ray_t* x) {
 static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrows,
                                   unsigned plan, int64_t kid, uint16_t computed, uint16_t rowop) {
     if (fv_late_enlist(e, tbl) || select_count_enlist(src, e, tbl)) return ray_i64(nrows);
+    if (select_enlist_empty(nrows) && select_enlist_sum(e, tbl)) return ray_i64(0);
     int mixed = select_mixed_helper_agg(e, tbl);   /* #3364 */
     if (mixed) return select_mixed_helper_reduce(e, tbl, nrows, mixed);
     if (rowop) {
@@ -61320,8 +61509,9 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
         (src == e || select_nested_kind(e, tbl) == NESTED_ROWS))
         return nested_row_sum_expanded(((ray_t**)ray_data(e))[1], tbl, nrows);   /* not-a-table */
     bool opaque = !computed && select_opaque_reduction(e, tbl);
-    bool nullary = !computed && !opaque && select_nullary_op(e, tbl);
-    if (!computed && !opaque && !nullary && !select_arith_spread(src, tbl) &&
+    uint16_t nullary = !computed && !opaque ? select_nullary_op(e, tbl) : 0;
+    int arith = opaque ? 0 : select_arith_spread(src, tbl);
+    if (!computed && !opaque && !nullary && !arith &&
         (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl)))) {
         /* and under arithmetic: (+ 0 (sum (F v))) */
         ray_t* w = select_row_helper_operands(e, tbl, false, 0);
@@ -61338,19 +61528,234 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
         }
         return r;
     }
-    return select_reduce_whole(e, tbl, nrows, computed, opaque, nullary);
+    if (arith & BOUND_ENLIST) arith |= MIXED_ENLIST;
+    return select_reduce_whole(e, tbl, nrows, computed, arith, opaque, nullary);
 }
 
-/* `opaque`: select_opaque_reduction(e), and `nullary`: select_nullary_op(e),
- * as the caller classified them before the argument runs. */
-static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
-                                  bool nullary) {
+/* A mixed output spreads only when the runtime call bound enlisted rows.
+ * Save and restore across nested queries in select_reduce_whole. On the
+ * row pass (ROWS_ENLIST) each bound reduction is kept once per query. */
+enum { ROWS_ENLIST = 1024 };
+static _Thread_local struct enlist_eval {
+    int route;
+    bool bound;
+    ray_t* tbl;
+    int64_t rows;
+    int kept, cap;
+    ray_t** key;   /* kept pairs, ray_sys_alloc'd, grown as needed */
+    ray_t** val;
+} g_enlist_eval;
+
+static ray_t* update_spread_walk(ray_t* e, ray_t* tbl, ray_t** sp, int depth, bool bind);
+
+/* The enlisted operand of the bound reduction `e`, evaluated once per
+ * query over the kept rows on the row pass, then kept. Only the operand is
+ * kept: an earlier operand may still rebind the reducer between rows. */
+static ray_t* select_enlisted_operand(ray_t* e) {
+    struct enlist_eval* ev = &g_enlist_eval;
+    for (int i = 0; i < ev->kept; i++)
+        if (ev->key[i] == e) { ray_retain(ev->val[i]); return ev->val[i]; }
+    ray_t* v = ((ray_t**)ray_data(((ray_t**)ray_data(e))[1]))[1];   /* not-a-table */
+    ray_t* r = eval_expr_whole_column_impl(v, ev->tbl);
+    if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    if (r && !RAY_IS_ERR(r) && ev->kept == ev->cap) {
+        int cap = ev->cap ? ev->cap * 2 : 8;
+        ray_t** key = (ray_t**)ray_sys_alloc((size_t)cap * sizeof(ray_t*));
+        ray_t** val = key ? (ray_t**)ray_sys_alloc((size_t)cap * sizeof(ray_t*)) : NULL;
+        if (!val) {
+            if (key) ray_sys_free(key);
+            ray_release(r);
+            return ray_error("oom", NULL);
+        }
+        if (ev->kept) {
+            memcpy(key, ev->key, (size_t)ev->kept * sizeof(ray_t*));
+            memcpy(val, ev->val, (size_t)ev->kept * sizeof(ray_t*));
+            ray_sys_free(ev->key);
+            ray_sys_free(ev->val);
+        }
+        ev->key = key;
+        ev->val = val;
+        ev->cap = cap;
+    }
+    if (r && !RAY_IS_ERR(r)) {
+        ev->key[ev->kept] = e;
+        ev->val[ev->kept++] = r;
+        ray_retain(r);
+    }
+    return r ? r : ray_error("oom", NULL);
+}
+
+/* The rows of an enlisted operand's value: one for an atom. */
+static int64_t select_enlisted_rows_of(ray_t* value) {
+    return ray_is_vec(value) || value->type == RAY_LIST ? ray_len(value) : 1;
+}
+
+/* The sum `fn` resolved to, called on (enlist value), as the evaluator
+ * calls it: its own error for a vector or a non-numeric value. */
+static ray_t* select_enlisted_sum(ray_t* fn, ray_t* value) {
+    ray_t* l = ray_enlist_fn(&value, 1);
+    if (!l || RAY_IS_ERR(l)) return l ? l : ray_error("oom", NULL);
+    ray_t* r = ray_sig_note(ray_fn_name(fn), ((ray_unary_fn)(uintptr_t)fn->i64)(l));
+    if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    ray_release(l);
+    return r ? r : ray_error("oom", NULL);
+}
+
+/* An empty sum of enlisted rows is zero only for a value sum admits; any
+ * other (SYM, DATE, ...) keeps the error the evaluated query raises. */
+static ray_t* select_enlisted_empty_sum(ray_t* fn, ray_t* value) {
+    bool ok = value->type == RAY_LIST ? ray_len(value) == 0
+            : agg_type_admitted(OP_SUM, (int8_t)(value->type < 0 ? -value->type : value->type));
+    return ok ? ray_i64(0) : select_enlisted_sum(fn, value);
+}
+
+/* A reduction that resolved to enlisted rows on the row pass still reads
+ * every kept row. Its siblings keep their own cells, and the enlisted
+ * operand runs once, however many rows reach the call; the reducer `fn`
+ * is the one the call resolved to now. */
+static ray_t* select_enlisted_whole(ray_t* e, ray_t* fn, uint16_t op) {
+    ray_t* value = select_enlisted_operand(e);
+    if (RAY_IS_ERR(value)) return value;
+    ray_t* r = op == OP_COUNT ? ray_i64(select_enlisted_rows_of(value)) : select_enlisted_sum(fn, value);
+    ray_release(value);
+    return r;
+}
+
+/* An earlier operand may have rebound either head (#3257). Resolve
+ * both at the point of the call and leave a changed call intact. */
+static ray_t* select_enlisted_reduce(ray_t** args, int64_t n) {
+    ray_t* e = args[0];
+    ray_t* a = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    ray_t* fn = fv_head_fn(e);
+    uint16_t op = agg_kernel_of_fn(fn);
+    bool enlisted = expr_is_enlist_call(a, g_enlist_eval.tbl);
+    if ((op == OP_COUNT || (op == OP_SUM && fn->type == RAY_UNARY)) && enlisted) {
+        g_enlist_eval.bound = true;
+        if (g_enlist_eval.route & ROWS_ENLIST) return select_enlisted_whole(e, fn, op);
+        if (op == OP_COUNT || select_enlist_empty(g_whole_agg_rows)) {
+            /* A helper may select a single cell. Evaluate its operand
+             * once, even for an empty sum, and count the returned rows. */
+            ray_t* v = ((ray_t**)ray_data(a))[1];   /* not-a-table */
+            if (v->type == RAY_LIST) {
+                ray_t* value = rw_force(ray_eval(v));
+                if (RAY_IS_ERR(value)) return value;
+                ray_t* r = op == OP_COUNT ? ray_i64(select_enlisted_rows_of(value))
+                                          : select_enlisted_empty_sum(fn, value);
+                ray_release(value);
+                return r;
+            }
+            if (op == OP_COUNT || select_enlist_col_sums(v, g_enlist_eval.tbl))
+                return ray_i64(op == OP_COUNT ? g_whole_agg_rows : 0);
+        }
+    } else if (!enlisted) {
+        /* No enlist after all. Whole and row passes already evaluate the
+         * call as written; an update still spreads its own aggregates. */
+        ray_t* tbl = g_enlist_eval.tbl;
+        if (g_enlist_eval.route & UPDATE_ENLIST) {
+            ray_t* sp[5] = {0};
+            ray_t* call = update_spread_walk(e, tbl, sp, 0, false);
+            for (int i = 0; i < 5; i++) {
+                if (RAY_IS_ERR(sp[i])) ray_error_free(sp[i]);
+                else if (sp[i]) ray_release(sp[i]);
+            }
+            if (!call || RAY_IS_ERR(call)) return call;
+            ray_t* value = ray_eval(call);
+            ray_release(call);
+            return value;
+        }
+    }
+    return ray_eval(e);
+}
+
+/* Each bound call in `e`, run once in order on no rows: NULL when all
+ * succeed, else the first error. */
+static ray_t* select_enlisted_once(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return NULL;
     ray_t** es = (ray_t**)ray_data(e);
+    if (e->len == 2 && es[0] && es[0]->type == RAY_VARY &&
+        (const void*)(uintptr_t)es[0]->i64 == (const void*)select_enlisted_reduce) {
+        ray_t* r = eval_whole_edge_skip(e, tbl);
+        if (!r || RAY_IS_ERR(r)) return r ? r : ray_error("oom", NULL);
+        ray_release(r);
+        return NULL;
+    }
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* r = select_enlisted_once(es[i], tbl);
+        if (r) return r;
+    }
+    return NULL;
+}
+
+static ray_t* select_arith_bind(ray_t* e, void* arg);
+static int64_t select_arith_bind_walk(ray_t* e, int64_t at, void* arg) {
+    (void)at;
+    ray_t* tbl = arg;
+    ray_t* fn = select_arith_head(e, tbl);
+    if (select_bind_enlist(e, fn, tbl, true)) {
+        ray_t* f = ray_fn_core_vary("spread", RAY_FN_SPECIAL_FORM, select_enlisted_reduce);
+        if (!f || RAY_IS_ERR(f)) return (intptr_t)f;
+        ray_t* call = builtin_call1(f, e);
+        ray_release(f);
+        return (intptr_t)call;
+    }
+    if (fn ? sum_arg_scope(SUM_OUTPUT, (const void*)(uintptr_t)fn->i64, 1, e->len) == SUM_OPERAND
+           : select_arith_helper(e, tbl))
+        return (intptr_t)select_alias_map_list(e, 1, select_arith_bind, tbl);
+    ray_retain(e);
+    return (intptr_t)e;
+}
+
+static ray_t* select_arith_bind(ray_t* e, void* arg) {
+    return form_shared(e) ? form_once_text(e, arg, 0, select_arith_bind_walk, arg)
+                          : (ray_t*)(intptr_t)select_arith_bind_walk(e, 0, arg);
+}
+
+/* `arith`: select_arith_spread's flags, `opaque`: select_opaque_reduction(e),
+ * and `nullary`: select_nullary_op(e)'s opcode, as the caller classified
+ * them before the argument runs. */
+static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, int arith,
+                                  bool opaque, uint16_t nullary) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* bound = NULL;
+    if (arith & BOUND_ENLIST) {
+        /* #3341: bind inside the pure expansion that established the
+         * spread. Opaque calls stay as written and run only at eval. */
+        ray_t* inlined = arith & INLINE_ENLIST ? query_inline_helpers(es[1], tbl) : NULL;
+        if ((arith & INLINE_ENLIST) && (!inlined || RAY_IS_ERR(inlined)))
+            return inlined ? inlined : ray_error("oom", NULL);
+        bound = select_arith_bind(inlined ? inlined : es[1], tbl);
+        if (inlined) ray_release(inlined);
+        if (!bound || RAY_IS_ERR(bound)) return bound ? bound : ray_error("oom", NULL);
+    }
     ray_t* fn = agg_head_fn(es[0]->i64);
     ray_retain(fn);
+    /* An alias an earlier effect may rebind is resolved where it runs.
+     * When the ordinary route would evaluate a standalone output per row,
+     * keep that row pass: siblings see their cells and effects run per row. */
+    bool rows = ((arith & SCALAR_ENLIST) && (arith & LATE_ENLIST) && !(arith & ORDINARY_SPREAD)) ||
+                ((arith & BOUND_ENLIST) && (arith & ROW_CELL));
+    struct enlist_eval saved = g_enlist_eval;
+    g_enlist_eval = (struct enlist_eval){ .route = arith | (rows ? ROWS_ENLIST : 0), .tbl = tbl, .rows = nrows };
     /* (min (E (sum v))) gives its answer for one cell of E's value, even
      * over no rows (#3348), not #3340's empty answer. */
-    ray_t* x = eval_whole_edge_skip(es[1], tbl);
+    ray_t* x = NULL;
+    if (rows && select_enlist_empty(nrows)) {
+        /* No row runs the row pass: each bound operand still runs once
+         * and validates, as beside a literal. */
+        g_enlist_eval.route &= ~ROWS_ENLIST;
+        x = select_enlisted_once(bound, tbl);
+        g_enlist_eval.route |= ROWS_ENLIST;
+    }
+    if (!x) x = rows ? eval_expr_per_row_impl(bound, tbl, nrows) : eval_whole_edge_skip(bound ? bound : es[1], tbl);
+    if (rows && x && !RAY_IS_ERR(x) && ray_is_lazy(x)) x = ray_lazy_materialize(x);
+    bool spread = !rows && (!(arith & MIXED_ENLIST) || (arith & ORDINARY_SPREAD) || g_enlist_eval.bound);
+    for (int i = 0; i < g_enlist_eval.kept; i++) ray_release(g_enlist_eval.val[i]);
+    if (g_enlist_eval.cap) {
+        ray_sys_free(g_enlist_eval.key);
+        ray_sys_free(g_enlist_eval.val);
+    }
+    g_enlist_eval = saved;
+    if (bound) ray_release(bound);
     ray_t* r = x;
     if (opaque && x && !RAY_IS_ERR(x) && RAY_IS_NULL(x)) {
         /* E gave the generic null: refused as the evaluator refuses it */
@@ -61365,8 +61770,8 @@ static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t 
         uint16_t op = agg_kernel_of_fn(fn);
         r = NULL;
         if (computed) r = dag_type_is_temporal(-x->type) ? temporal_reduction_f64(x) : NULL;
-        else if (nullary) r = select_nullary_reduce(op, x, nrows);
-        else if (row_reduction_spreads(op)) {
+        else if (nullary) r = select_nullary_reduce(nullary, x, nrows);
+        else if (spread && row_reduction_spreads(op)) {
             r = select_nested_reduce(op, x, nrows);
             /* #3331: refused as the lone output refuses it, with its
              * message: select's for an aggregate argument, sum's own for
@@ -61661,7 +62066,7 @@ static ray_t* update_spread_vec_keep_null_fn(ray_t* x) {
  * wrapped as (spread arg); `e` itself (retained) when none is.  A
  * lambda, a quoted form or a nested query keeps its own rule.  `*sp` is
  * made on first use. */
-static ray_t* update_spread_walk(ray_t* e, ray_t* tbl, ray_t** sp, int depth) {
+static ray_t* update_spread_walk(ray_t* e, ray_t* tbl, ray_t** sp, int depth, bool bind) {
     /* sp[0]: update_spread_fn; sp[1]: its grouped-prod form; sp[2] non-NULL
      * when the update is grouped; sp[3], sp[4]: the forms for a written
      * value (update_spread_vec_fn) */
@@ -61676,12 +62081,15 @@ static ray_t* update_spread_walk(ray_t* e, ray_t* tbl, ray_t** sp, int depth) {
         return e;
     }
     bool agg = update_spread_kind(e, ids) == 1 && !ray_env_has_lexical_local(es[0]->i64);
+    /* select_reduce_whole spreads the outer result and binds enlisted
+     * operands. Other aggregates still need their own scalar spread. */
+    if (bind && agg && (!depth || select_bind_enlist(e, select_arith_head(e, tbl), tbl, true))) agg = false;
     ray_t* out = ray_list_new(e->len);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     ray_t** os = (ray_t**)ray_data(out);
     bool changed = false;
     for (int64_t k = 0; k < e->len; k++) {
-        ray_t* c = k == 0 ? (ray_retain(es[0]), es[0]) : update_spread_walk(es[k], tbl, sp, depth + 1);
+        ray_t* c = k == 0 ? (ray_retain(es[0]), es[0]) : update_spread_walk(es[k], tbl, sp, depth + 1, bind);
         bool keep_null = agg && sp[2] && resolve_agg_opcode(es[0]->i64) == OP_PROD;   /* grouped prod */
         if (c && !RAY_IS_ERR(c) && k == 1 && agg && update_spread_arg(es[1], tbl) &&
             !(sp[2] && helper_aggs_param(es[1], tbl))) {   /* under by:, as select's (#2263) */
@@ -61743,7 +62151,8 @@ static ray_t* update_spread_dict(ray_t* dict, ray_t* tbl, bool grouped) {
         ray_t* v = ((ray_t**)ray_data(vals))[i];
         if (!v || v->type != RAY_LIST || select_clause_key(rid, sym_cell_runtime_id(keys, i)) ||
             !update_spread_needed(v, tbl, ids, 0)) continue;
-        ray_t* nv = update_spread_walk(v, tbl, sp, 0);
+        bool bind = !grouped && (select_arith_spread(v, tbl) & BOUND_ENLIST);
+        ray_t* nv = update_spread_walk(v, tbl, sp, 0, bind);
         if (nv == v) { ray_release(nv); continue; }
         if (!nv || RAY_IS_ERR(nv)) { if (out) ray_release(out); out = nv ? nv : ray_error("oom", NULL); break; }
         if (!out) { out = dict; ray_retain(out); }
@@ -94016,6 +94425,13 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
          * not found`) — to report if the interpreter fails as well. */
         if (out) { if (cerr) ray_error_free(cerr); cerr = out; out = NULL; }
         int64_t nrows = ray_table_nrows(sub);
+        /* Use the same kept table and reduction order as a keyless select. */
+        if (expand && !g_if_mix.by && !cerr) {
+            if (select_enlist_empty(nrows) && select_enlist_sum(expr, sub)) return ray_i64(0);
+            int arith = select_arith_spread(expr, sub);
+            if (arith & BOUND_ENLIST)
+                return update_scalar_vec(select_reduce_whole(expr, sub, nrows, 0, arith | UPDATE_ENLIST, false, 0), nrows);
+        }
         /* The interpreter's vector builtins are elementwise over whole
          * columns, and whole-column verbs (.idx.hash, distinct, ...) and
          * aggregates need the whole column; only `if` is not — it tests one
@@ -94977,8 +95393,9 @@ static ray_t* update_where_value_c(ray_t* tbl, ray_t* expr, ray_t* mask, bool ce
     int64_t k = kept->len;
     /* No kept row: nothing is written, and the expression is evaluated
      * over the table as before, so its errors still surface (over no row
-     * `(max (+ w 'x))` would raise nothing). */
-    if (k == 0) {
+     * `(max (+ w 'x))` would raise nothing). An enlisted column must
+     * see the kept table even here, or sum sees a spurious vector. */
+    if (k == 0 && !select_enlist_sum(expr, tbl) && !(select_arith_spread(expr, tbl) & BOUND_ENLIST)) {
         ray_release(kept);
         /* first/last of a LIST column is one cell, which no row takes */
         ray_t* w = update_eval_where(tbl, expr, mask);
