@@ -978,8 +978,20 @@ static void repl_print_name_hint(FILE* fp, ray_t* err, bool use_color) {
     if (strcmp(ray_err_code(err), "name") != 0 || n <= tlen + 1 || msg[0] != '\'' ||
         memcmp(msg + n - tlen, tail, tlen) != 0) return;
 
+    const char* u = msg + 1;
+    size_t ulen = n - tlen - 1;
+    if ((ulen == 4 && memcmp(u, "help", 4) == 0) ||
+        (ulen == 1 && u[0] == '?') ||
+        (ulen == 3 && memcmp(u, "doc", 3) == 0)) {
+        if (use_color) fprintf(fp, "\033[90m");
+        fprintf(fp, "hint: type :? for REPL commands, :h NAME for builtin help");
+        if (use_color) fprintf(fp, "\033[0m");
+        fprintf(fp, "\n");
+        return;
+    }
+
     const char* to[RAY_SIG_HINT_N];
-    int k = ray_sig_name_hints(msg + 1, n - tlen - 1, to);
+    int k = ray_sig_name_hints(u, ulen, to);
     if (k == 0) return;
     if (use_color) fprintf(fp, "\033[90m");
     if (k == 1) {

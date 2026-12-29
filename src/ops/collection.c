@@ -2157,7 +2157,7 @@ ray_t* ray_fold_fn(ray_t** args, int64_t n) {
  * ints — same-width wrap-truncate arithmetic (make_typed_int), null
  * sentinel propagation is sticky, and a wrap that lands on the
  * sentinel reads as null downstream exactly like the boxed path. */
-static ray_t* scan_typed_arith(ray_t* fn, ray_t* vec) {
+static ray_t* scan_typed_arith(ray_t* fn, ray_t* init, ray_t* vec) {
     if (fn->type != RAY_BINARY || !vec || !ray_is_vec(vec) || vec->len <= 0)
         return NULL;
     ray_binary_fn bf = (ray_binary_fn)(uintptr_t)fn->i64;
@@ -2166,6 +2166,7 @@ static ray_t* scan_typed_arith(ray_t* fn, ray_t* vec) {
     int8_t t = vec->type;
     if (t != RAY_F64 && t != RAY_I64 && t != RAY_I32 && t != RAY_I16)
         return NULL;
+    if (init && init->type != -t) return NULL;
     int64_t len = vec->len;
     ray_t* out = ray_vec_new(t, len);
     if (!out || RAY_IS_ERR(out)) { if (out) ray_release(out); return NULL; }
@@ -2176,19 +2177,34 @@ static ray_t* scan_typed_arith(ray_t* fn, ray_t* vec) {
     if (t == RAY_F64) {
         const double* restrict v = (const double*)ray_data(vec);
         double* restrict o = (double*)ray_data(out);
-        double acc = v[0];
-        o[0] = acc;
-        if (is_add) for (int64_t i = 1; i < len; i++) { acc += v[i]; o[i] = acc; }
-        else        for (int64_t i = 1; i < len; i++) { acc *= v[i]; o[i] = acc; }
+        if (init) {
+            double acc = RAY_ATOM_IS_NULL(init) ? NULL_F64 : init->f64;
+            if (is_add) for (int64_t i = 0; i < len; i++) { acc += v[i]; o[i] = acc; }
+            else        for (int64_t i = 0; i < len; i++) { acc *= v[i]; o[i] = acc; }
+            if (acc != acc) out->attrs |= RAY_ATTR_HAS_NULLS;
+        } else {
+            double acc = v[0];
+            o[0] = acc;
+            if (is_add) for (int64_t i = 1; i < len; i++) { acc += v[i]; o[i] = acc; }
+            else        for (int64_t i = 1; i < len; i++) { acc *= v[i]; o[i] = acc; }
+        }
         return out;
     }
-    #define SCAN_INT_LOOP(CT, SENT)                                           \
+    #define SCAN_INT_LOOP(CT, SENT, IVAL)                                     \
         do {                                                                  \
             const CT* restrict v = (const CT*)ray_data(vec);                  \
             CT* restrict o = (CT*)ray_data(out);                              \
-            CT acc = v[0];                                                    \
-            o[0] = acc;                                                       \
-            for (int64_t i = 1; i < len; i++) {                               \
+            CT acc;                                                           \
+            int64_t start;                                                    \
+            if (init) {                                                       \
+                acc = RAY_ATOM_IS_NULL(init) ? (SENT) : (IVAL);               \
+                start = 0;                                                    \
+            } else {                                                          \
+                acc = v[0];                                                   \
+                o[0] = acc;                                                   \
+                start = 1;                                                    \
+            }                                                                 \
+            for (int64_t i = start; i < len; i++) {                           \
                 CT x = v[i];                                                  \
                 if (acc == (SENT) || x == (SENT)) acc = (SENT);               \
                 else acc = is_add                                             \
@@ -2198,9 +2214,9 @@ static ray_t* scan_typed_arith(ray_t* fn, ray_t* vec) {
             }                                                                 \
             if (acc == (SENT)) out->attrs |= RAY_ATTR_HAS_NULLS;              \
         } while (0)
-    if (t == RAY_I64)      SCAN_INT_LOOP(int64_t, NULL_I64);
-    else if (t == RAY_I32) SCAN_INT_LOOP(int32_t, NULL_I32);
-    else                   SCAN_INT_LOOP(int16_t, NULL_I16);
+    if (t == RAY_I64)      SCAN_INT_LOOP(int64_t, NULL_I64, init->i64);
+    else if (t == RAY_I32) SCAN_INT_LOOP(int32_t, NULL_I32, init->i32);
+    else                   SCAN_INT_LOOP(int16_t, NULL_I16, init->i16);
     #undef SCAN_INT_LOOP
     return out;
 }
@@ -2376,19 +2392,20 @@ ray_t* ray_prior_fn(ray_t** args, int64_t n) {
     return result;
 }
 
-/* (scan fn vec) — running fold, returns vector of partial results */
+/* (scan fn vec) or (scan fn init vec) — running fold, returns vector/list of partial results */
 ray_t* ray_scan_fn(ray_t** args, int64_t n) {
-    if (n < 2) return ray_error("domain", "scan: requires at least 2 args (fn and vec), got %lld", (long long)n);
+    if (n < 2 || n > 3) return ray_error("domain", "scan: requires 2 or 3 args (fn [init] vec), got %lld", (long long)n);
     for (int64_t i = 0; i < n; i++)
         if (ray_is_lazy(args[i])) args[i] = ray_lazy_materialize(args[i]);
 
     ray_t* fn = args[0];
+    ray_t* init = (n == 3) ? args[1] : NULL;
+    ray_t* coll = args[n == 2 ? 1 : 2];
+    if (RAY_IS_ERR(coll)) return coll;
     {
-        ray_t* fast = scan_typed_arith(fn, args[1]);
+        ray_t* fast = scan_typed_arith(fn, init, coll);
         if (fast) return fast;
     }
-    ray_t* coll = args[1];
-    if (RAY_IS_ERR(coll)) return coll;
     if (!is_collection(coll)) return ray_error("type", "scan: vec arg must be a list, got %s", ray_type_name(coll->type));
     int64_t len = ray_len(coll);
 
@@ -2399,8 +2416,17 @@ ray_t* ray_scan_fn(ray_t** args, int64_t n) {
     if (len == 0) return result;
     ray_t** out = (ray_t**)ray_data(result);
 
-    out[0] = iter_elem_owned(coll, 0);
-    if (RAY_IS_ERR(out[0])) { ray_t* err = out[0]; ray_release(result); return err; }
+    if (init) {
+        int owned = 0;
+        ray_t* elem = iter_elem(coll, 0, &owned);
+        ray_t* first = RAY_IS_ERR(elem) ? elem : call_fn2(fn, init, elem);
+        if (owned) ray_release(elem);
+        if (RAY_IS_ERR(first)) { ray_release(result); return first; }
+        out[0] = first;
+    } else {
+        out[0] = iter_elem_owned(coll, 0);
+        if (RAY_IS_ERR(out[0])) { ray_t* err = out[0]; ray_release(result); return err; }
+    }
     result->len = 1;
     for (int64_t i = 1; i < len; i++) {
         if (WALK_CANCELLED(i)) { ray_release(result); return WALK_CANCEL_ERR(); }
@@ -9315,7 +9341,7 @@ ray_t* ts_moving_fn(ray_t* n, ray_t* x, uint16_t opcode) {
 }
 
 /* The row count of lag and lead, as a call or a window's funcs: gives it: an
- * I64, I32 or I16 atom, not null, 1 or more; a lazy one is worked out first.
+ * I64, I32 or I16 atom, not null, 0 or more; a lazy one is worked out first.
  * NULL with *out set, or the error, which names the caller `who`. */
 ray_t* ray_shift_rows_arg(ray_t* c, const char* who, int64_t* out) {
     ray_t* own = NULL;
@@ -9333,15 +9359,16 @@ ray_t* ray_shift_rows_arg(ray_t* c, const char* who, int64_t* out) {
         default: ok = false;
     }
     if (own) ray_release(own);
-    if (!ok) return ray_error("domain", "%s takes a positive integer row count", who);
-    if (rows < 1) return ray_error("range", "%s moves by 1 row or more", who);
+    if (!ok) return ray_error("domain", "%s takes a non-negative integer row count", who);
+    if (rows < 0) return ray_error("range", "%s moves by 0 rows or more", who);
     *out = rows;
     return NULL;
 }
 
 /* (lag x) and (lead x) move x one row; (lag x n) and (lead x n) move it n
- * rows, n a positive integer.  One row starts or extends a lazy chain; any
- * other count is answered at once. */
+ * rows, n a non-negative integer (0 returns the input unchanged).  One row
+ * starts or extends a lazy chain; any other non-zero count is answered at
+ * once. */
 static ray_t* ts_shift_fn(ray_t** args, int64_t n, bool lead) {
     const char* name = lead ? "lead" : "lag";
     if (n < 1 || n > 2) return ray_sig_arity(name, "1 or 2", (int)n);
@@ -9350,6 +9377,14 @@ static ray_t* ts_shift_fn(ray_t** args, int64_t n, bool lead) {
     if (n == 2) {
         ray_t* err = ray_shift_rows_arg(args[1], name, &rows);
         if (err) return err;
+    }
+    if (rows == 0) {
+        if (ray_is_lazy(x)) return ray_lazy_shift_zero(x, name);
+        if (ray_is_vec(x) || (x && x->type == RAY_LIST)) {
+            ray_retain(x);
+            return x;
+        }
+        return ray_error("type", "%s expects a vector input, got %s", name, ray_type_name(x ? x->type : 0));
     }
     if (rows == 1) {
         if (ray_is_lazy(x)) return ray_lazy_append(x, lead ? OP_LEAD : OP_LAG);
@@ -9845,19 +9880,117 @@ ray_t* ray_fold_right_fn(ray_t** args, int64_t n) {
     return acc;
 }
 
-/* (scan-left fn vec) — running left fold (same as scan) */
+/* (converge fn x) or (converge n-or-pred fn x) — iterate unary fn from x
+ * until fixed point (or cycle back to initial value), for n steps, or while
+ * pred holds (matching q's f/[x], n f/[x], and pred f/[x]). */
+ray_t* ray_converge_fn(ray_t** args, int64_t n) {
+    if (n < 2 || n > 3)
+        return ray_error("domain", "converge: requires 2 or 3 args (fn x) or (n-or-pred fn x), got %lld", (long long)n);
+    for (int64_t i = 0; i < n; i++)
+        if (ray_is_lazy(args[i])) args[i] = ray_lazy_materialize(args[i]);
+
+    if (n == 2) {
+        ray_t* fn = args[0];
+        ray_t* init = args[1];
+        ray_retain(init);
+        ray_t* cur = init;
+        for (int64_t step = 0; ; step++) {
+            if (WALK_CANCELLED(step)) { ray_release(cur); return WALK_CANCEL_ERR(); }
+            ray_t* next = call_fn1(fn, cur);
+            if (ray_is_lazy(next)) next = ray_lazy_materialize(next);
+            if (!next || RAY_IS_ERR(next)) {
+                ray_release(cur);
+                return next ? next : ray_error("oom", NULL);
+            }
+            ray_t* same_cur = ray_identical_fn(next, cur);
+            if (!same_cur || RAY_IS_ERR(same_cur)) {
+                ray_release(next);
+                ray_release(cur);
+                return same_cur ? same_cur : ray_error("oom", NULL);
+            }
+            bool hit = same_cur->b8;
+            ray_release(same_cur);
+            if (hit) {
+                ray_release(next);
+                return cur;
+            }
+            if (step > 0) {
+                ray_t* same_init = ray_identical_fn(next, init);
+                if (!same_init || RAY_IS_ERR(same_init)) {
+                    ray_release(next);
+                    ray_release(cur);
+                    return same_init ? same_init : ray_error("oom", NULL);
+                }
+                bool cycled = same_init->b8;
+                ray_release(same_init);
+                if (cycled) {
+                    ray_release(next);
+                    return cur;
+                }
+            }
+            ray_release(cur);
+            cur = next;
+        }
+    }
+
+    ray_t* ctl = args[0];
+    ray_t* fn = args[1];
+    ray_t* start = args[2];
+    if (ctl && (ctl->type == -RAY_I64 || ctl->type == -RAY_I32 || ctl->type == -RAY_I16) &&
+        !RAY_ATOM_IS_NULL(ctl)) {
+        int64_t count = as_i64(ctl);
+        if (count < 0)
+            return ray_error("range", "converge: iteration count must be non-negative");
+        ray_retain(start);
+        ray_t* cur = start;
+        for (int64_t i = 0; i < count; i++) {
+            if (WALK_CANCELLED(i)) { ray_release(cur); return WALK_CANCEL_ERR(); }
+            ray_t* next = call_fn1(fn, cur);
+            if (ray_is_lazy(next)) next = ray_lazy_materialize(next);
+            ray_release(cur);
+            if (!next || RAY_IS_ERR(next))
+                return next ? next : ray_error("oom", NULL);
+            cur = next;
+        }
+        return cur;
+    }
+
+    ray_retain(start);
+    ray_t* cur = start;
+    for (int64_t step = 0; ; step++) {
+        if (WALK_CANCELLED(step)) { ray_release(cur); return WALK_CANCEL_ERR(); }
+        ray_t* keep = call_fn1(ctl, cur);
+        if (ray_is_lazy(keep)) keep = ray_lazy_materialize(keep);
+        if (!keep || RAY_IS_ERR(keep)) {
+            ray_release(cur);
+            return keep ? keep : ray_error("oom", NULL);
+        }
+        int go = is_truthy(keep);
+        ray_release(keep);
+        if (!go) return cur;
+        ray_t* next = call_fn1(fn, cur);
+        if (ray_is_lazy(next)) next = ray_lazy_materialize(next);
+        ray_release(cur);
+        if (!next || RAY_IS_ERR(next))
+            return next ? next : ray_error("oom", NULL);
+        cur = next;
+    }
+}
+
+/* (scan-left fn vec) or (scan-left fn init vec) — running left fold (same as scan) */
 ray_t* ray_scan_left_fn(ray_t** args, int64_t n) {
     return ray_scan_fn(args, n);
 }
 
-/* (scan-right fn vec) — running right fold, returns vector of partial results */
+/* (scan-right fn vec) or (scan-right fn init vec) — running right fold, returns list of partial results */
 ray_t* ray_scan_right_fn(ray_t** args, int64_t n) {
-    if (n < 2) return ray_error("domain", "scan-right: requires at least 2 args (fn and vec), got %lld", (long long)n);
+    if (n < 2 || n > 3) return ray_error("domain", "scan-right: requires 2 or 3 args (fn [init] vec), got %lld", (long long)n);
     for (int64_t i = 0; i < n; i++)
         if (ray_is_lazy(args[i])) args[i] = ray_lazy_materialize(args[i]);
 
     ray_t* fn = args[0];
-    ray_t* coll = args[1];
+    ray_t* init = (n == 3) ? args[1] : NULL;
+    ray_t* coll = args[n == 2 ? 1 : 2];
     if (RAY_IS_ERR(coll)) return coll;
     if (!is_collection(coll)) return ray_error("type", "scan-right: vec arg must be a list, got %s", ray_type_name(coll->type));
     int64_t len = ray_len(coll);
@@ -9870,8 +10003,17 @@ ray_t* ray_scan_right_fn(ray_t** args, int64_t n) {
     ray_t** out = (ray_t**)ray_data(result);
 
     /* Filled from the end, so the error path releases the tail by hand. */
-    out[len - 1] = iter_elem_owned(coll, len - 1);
-    if (RAY_IS_ERR(out[len - 1])) { ray_t* err = out[len - 1]; ray_release(result); return err; }
+    if (init) {
+        int owned = 0;
+        ray_t* elem = iter_elem(coll, len - 1, &owned);
+        ray_t* last = RAY_IS_ERR(elem) ? elem : call_fn2(fn, elem, init);
+        if (owned) ray_release(elem);
+        if (RAY_IS_ERR(last)) { ray_release(result); return last; }
+        out[len - 1] = last;
+    } else {
+        out[len - 1] = iter_elem_owned(coll, len - 1);
+        if (RAY_IS_ERR(out[len - 1])) { ray_t* err = out[len - 1]; ray_release(result); return err; }
+    }
     for (int64_t i = len - 2; i >= 0; i--) {
         if (WALK_CANCELLED(i)) {
             for (int64_t j = i + 1; j < len; j++) ray_release(out[j]);

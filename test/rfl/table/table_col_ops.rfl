@@ -1,0 +1,55 @@
+;; Table column operations: remove, dict-based xcol rename, and hconcat
+(set Tco (table [a b c] (list [1 2 3] [10 20 30] ['x 'y 'z])))
+
+;; remove drops single or multiple columns from a table
+(cols (remove Tco 'b)) -- [a c]
+(at (remove Tco 'b) 'c) -- ['x 'y 'z]
+(cols (remove Tco [a c])) -- [b]
+(cols (remove Tco [a a c missing])) -- [b]
+(cols (remove Tco (list 'a 'c))) -- [b]
+(cols (remove Tco 'missing)) -- [a b c]
+(cols (remove Tco [a b c])) -- []
+(remove Tco 42) !- type
+
+;; xcol with {old: new} dict renames only the named columns
+(cols (xcol Tco {b: beta})) -- [a beta c]
+(at (xcol Tco {b: beta}) 'beta) -- [10 20 30]
+(cols (xcol Tco {a: x c: z})) -- [x b z]
+(cols (xcol Tco {a: b b: a})) -- [b a c]
+(cols (xcol Tco (dict [] []))) -- [a b c]
+(xcol Tco {a: b}) !- domain
+(xcol Tco {missing: z}) !- domain
+(xcol Tco {a: 1}) !- type
+
+;; hconcat combines equal-height tables side by side
+(set Tco2 (table [d e] (list [4 5 6] ["p" "q" "r"])))
+(set Tch (hconcat Tco Tco2))
+(cols Tch) -- [a b c d e]
+(at Tch 'd) -- [4 5 6]
+(at Tch 'e) -- ["p" "q" "r"]
+(cols (hconcat (table [] []) Tco2)) -- [d e]
+(cols (hconcat Tco (table [] []))) -- [a b c]
+(hconcat Tco (table [d] (enlist [1 2]))) !- length
+(hconcat Tco (table [a] (enlist [1 2 3]))) !- domain
+(hconcat Tco 42) !- type
+
+;; Wide table (64 columns): indexed remove and dict xcol preserve order and errors
+(set TcoW_names (map (fn [i] (as 'SYM (concat "c" (as 'STR i)))) (til 64)))
+(set TcoW (table TcoW_names (map (fn [i] (as 'I64 (list i (+ i 100)))) (til 64))))
+(set TcoW_drop (map (fn [i] (as 'SYM (concat "c" (as 'STR (* 2 i))))) (til 32)))
+(set TcoW_kept (map (fn [i] (as 'SYM (concat "c" (as 'STR (+ 1 (* 2 i)))))) (til 32)))
+(cols (remove TcoW TcoW_drop)) -- TcoW_kept
+(at (remove TcoW TcoW_drop) 'c3) -- [3 103]
+(set TcoW_new (map (fn [i] (as 'SYM (concat "r" (as 'STR (* 2 i))))) (til 32)))
+(set TcoW_rn (xcol TcoW (dict TcoW_drop TcoW_new)))
+(count (cols TcoW_rn)) -- 64
+(at TcoW_rn 'r4) -- [4 104]
+(at TcoW_rn 'c5) -- [5 105]
+(first (cols TcoW_rn)) -- 'r0
+(last (cols TcoW_rn)) -- 'c63
+(xcol TcoW (dict (concat TcoW_drop ['missing]) (concat TcoW_new ['z]))) !- domain
+
+;; Prebuilt vector arguments should not allocate an atom per name.
+(set TcoW_rename (dict TcoW_drop TcoW_new))
+(< (at (.mem.ts (remove TcoW TcoW_drop)) 'alloc-count) 24) -- true
+(< (at (.mem.ts (xcol TcoW TcoW_rename)) 'alloc-count) 24) -- true

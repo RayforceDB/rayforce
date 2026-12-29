@@ -7192,6 +7192,7 @@ static const struct { void* fn; uint8_t calls; uint8_t shortcut; } key_hof_table
     { (void*)ray_fold_fn,       1, HOF_ACC },   { (void*)ray_scan_fn,       1, HOF_ACC },
     { (void*)ray_fold_left_fn,  1, 0 },         { (void*)ray_fold_right_fn, 1, 0 },
     { (void*)ray_fold_while_fn, 3, 0 },         { (void*)ray_scan_left_fn,  1, 0 },
+    { (void*)ray_converge_fn,   3, 0 },
     { (void*)ray_scan_right_fn, 1, 0 },         { (void*)ray_prior_fn,      1, 0 },
     { (void*)ray_apply_fn,      1, 0 },         { (void*)ray_map_left_fn,   1, 0 },
     { (void*)ray_map_right_fn,  1, 0 },
@@ -18609,7 +18610,10 @@ static void dk_chunk_scan_fn(void* vctx, uint32_t wid, int64_t start, int64_t en
     (void)wid;
     dk_chunk_ctx_t* c = (dk_chunk_ctx_t*)vctx;
     int late = 0;
+    int64_t last = -2;   /* value i - 1's position when its record was read, else -2 */
     for (int64_t i = start; i < end; i++) {
+        int64_t prev = last;
+        last = -2;
         if (c->want && !c->want[i]) { c->ptr[i] = ""; c->len[i] = 0; continue; }
         int64_t pos = ray_read_sym(c->dv, c->lo + i, RAY_SYM, c->dattrs);
         if (c->rstr) {
@@ -18626,9 +18630,20 @@ static void dk_chunk_scan_fn(void* vctx, uint32_t wid, int64_t start, int64_t en
                 late++;
             }
         } else if (pos >= 0 && pos < c->raw->count) {
-            size_t sl = 0;
-            c->ptr[i] = ray_sym_domain_raw_str(c->raw, pos, &sl);
-            c->len[i] = (uint32_t)sl;
+            if (pos == prev + 1 && !c->raw->z) {
+                /* a plain file's records lie one after another: a run of
+                 * consecutive positions walks no index block */
+                const char* r = c->ptr[i - 1] + c->len[i - 1];
+                uint32_t n;
+                memcpy(&n, r, 4);
+                c->ptr[i] = r + 4;
+                c->len[i] = n;
+            } else {
+                size_t sl = 0;
+                c->ptr[i] = ray_sym_domain_raw_str(c->raw, pos, &sl);
+                c->len[i] = (uint32_t)sl;
+            }
+            last = pos;
         } else {
             c->ptr[i] = NULL;
             c->len[i] = UINT32_MAX;
@@ -18857,7 +18872,7 @@ enum {
     DKO_COL, DKO_LSTR, DKO_LIT,
     DKO_EQ, DKO_NE, DKO_LT, DKO_LE, DKO_GT, DKO_GE, DKO_SEQ, DKO_SNE,
     DKO_ADD, DKO_SUB, DKO_MUL, DKO_AND, DKO_OR, DKO_NOT,
-    DKO_NILS, DKO_NILI, DKO_IF, DKO_FIND, DKO_SUBSTR, DKO_STRLEN,
+    DKO_NILS, DKO_NILI, DKO_IF, DKO_FIND, DKO_SUBSTR, DKO_STRLEN, DKO_PFX,
 };
 #define DKP_MAX_INS  128
 #define DKP_MAX_PATS 16
@@ -19025,6 +19040,19 @@ static int dkp_compile(dkp_prog_t* P, ray_t* e, int64_t col, int64_t* bsym, int*
         return dkp_emit(P, bop == DKO_EQ ? DKO_SEQ : DKO_SNE, DKP_BOOL, a, b, 0);
     }
     if (DKP_K(a) != DKP_I64) return -1;
+    /* (== (str-find s lit) 0): s starts with lit, a compare of its first
+     * bytes rather than a search through s (the find itself is dropped
+     * when nothing else reads it, dkp_build) */
+    if (bop == DKO_EQ || bop == DKO_NE) {
+        int f = P->ins[a].op == DKO_FIND ? a : P->ins[b].op == DKO_FIND ? b : -1;
+        int z = f == a ? b : a;
+        if (f >= 0 && P->ins[z].op == DKO_LIT && P->ins[z].imm == 0) {
+            int r = dkp_emit(P, DKO_PFX, DKP_BOOL, P->ins[f].a, 0, 0);
+            if (r >= 0) P->ins[r].imm = P->ins[f].imm;
+            if (r >= 0 && bop == DKO_NE) r = dkp_emit(P, DKO_NOT, DKP_BOOL, r, 0, 0);
+            return r;
+        }
+    }
     return dkp_emit(P, bop, bop >= DKO_ADD ? DKP_I64 : DKP_BOOL, a, b, 0);
     #undef DKP_ARG
     #undef DKP_IS
@@ -19041,9 +19069,28 @@ static bool dkp_build(dkp_prog_t* P, ray_t* by_expr, int64_t col_sym) {
     int r = dkp_compile(P, by_expr, col_sym, bsym, breg, 0);
 
     P->res = r;
+    if (r < 0) return false;
+    /* only the instructions the result reads run (an operand always comes
+     * before the instruction that reads it) */
+    bool live[DKP_MAX_INS];
+    memset(live, 0, sizeof(live));
+    live[r] = true;
+    for (int k = P->n - 1; k >= 0; k--) {
+        if (!live[k]) continue;
+        const dkp_ins_t* x = &P->ins[k];
+        switch (x->op) {
+        case DKO_COL: case DKO_LSTR: case DKO_LIT: break;
+        case DKO_NOT: case DKO_NILS: case DKO_NILI: case DKO_FIND: case DKO_STRLEN: case DKO_PFX:
+            live[x->a] = true; break;
+        case DKO_IF: case DKO_SUBSTR:
+            live[x->a] = live[x->b] = live[x->c] = true; break;
+        default:
+            live[x->a] = live[x->b] = true; break;
+        }
+    }
     for (int k = 0; k < P->n; k++)
-        if (P->ins[k].op != DKO_LIT && P->ins[k].op != DKO_LSTR) P->ex[P->nex++] = (uint8_t)k;
-    return r >= 0 && P->ins[r].kind == DKP_STR;
+        if (live[k] && P->ins[k].op != DKO_LIT && P->ins[k].op != DKO_LSTR) P->ex[P->nex++] = (uint8_t)k;
+    return P->ins[r].kind == DKP_STR;
 }
 
 /* The first occurrence of a literal needle (str-find), found by
@@ -19139,6 +19186,13 @@ static void dkp_run_batch(const dkp_prog_t* P, dkp_reg_t* R, const char* const* 
             }
             break;
         case DKO_STRLEN: for (int t = 0; t < m; t++) o[t].v = a[t].v ? a[t].v : NULL_I64; break;
+        case DKO_PFX: {
+            const char* nd = P->pat[x->imm].p;
+            size_t nl = P->pat[x->imm].n;
+            for (int t = 0; t < m; t++)
+                o[t].v = (size_t)a[t].v >= nl && (nl == 0 || memcmp(a[t].p, nd, nl) == 0);
+            break;
+        }
         default: break;
         }
     }
@@ -19174,12 +19228,9 @@ typedef struct {
     dkp_reg_t*         regs;
 } dkp_run_ctx_t;
 
-static void dkp_run_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
-    const dkp_run_ctx_t* c = (const dkp_run_ctx_t*)vctx;
-    const dkp_prog_t* P = c->prog;
-    dkp_reg_t* R = c->regs + (size_t)wid * (size_t)P->n * DKP_BATCH;
-    const dkp_reg_t* res = R + (size_t)P->res * DKP_BATCH;
-    /* literals once: the batches run the other instructions only */
+/* A register file's literal registers, filled once: the batches run the
+ * other instructions only. */
+static void dkp_regs_init(const dkp_prog_t* P, dkp_reg_t* R) {
     for (int k = 0; k < P->n; k++) {
         dkp_reg_t* o = R + (size_t)k * DKP_BATCH;
         if (P->ins[k].op == DKO_LIT)
@@ -19187,6 +19238,14 @@ static void dkp_run_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
         else if (P->ins[k].op == DKO_LSTR)
             for (int t = 0; t < DKP_BATCH; t++) { o[t].p = P->ins[k].sp; o[t].v = P->ins[k].sl; }
     }
+}
+
+static void dkp_run_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    const dkp_run_ctx_t* c = (const dkp_run_ctx_t*)vctx;
+    const dkp_prog_t* P = c->prog;
+    dkp_reg_t* R = c->regs + (size_t)wid * (size_t)P->n * DKP_BATCH;
+    const dkp_reg_t* res = R + (size_t)P->res * DKP_BATCH;
+    dkp_regs_init(P, R);
     for (int64_t i = start; i < end; i += DKP_BATCH) {
         int m = end - i < DKP_BATCH ? (int)(end - i) : DKP_BATCH;
         dkp_run_batch(P, R, c->sp + i, c->sl + i, m);
@@ -20845,7 +20904,6 @@ typedef struct {
     dkp_reg_t*                  regs;
     /* chunk state */
     int64_t                     lo, n, nt, m, at;
-    int                         mode;     /* pass B selection: 0 a candidate's low bits, 1 marked */
     const char**                sp;  uint32_t* sl;
     const char**                kp;  uint32_t* kl;  uint64_t* kh;
     dk2_item_t*                 items;
@@ -20865,6 +20923,17 @@ typedef struct {
     int64_t                     null_g, null_cnt;
     dkh_zr_t                    zr;       /* min / max of a compressed vocabulary, by position */
     const dkh_zr_t*             zp;
+    /* the fused passes (dk2_fuse_*): the values' bytes read on the workers,
+     * off the runtime domain's atoms (rstr) or the raw snapshot */
+    bool                        fused;
+    bool                        placed;   /* the chunk's h32 / slices written by the fused pass */
+    ray_t* const*               rstr;
+    uint32_t                    rcnt;
+    atomic_int                  late;     /* values of the chunk past the atoms / the snapshot */
+    int64_t                     ncand;    /* candidates: per partition, then their offsets */
+    int64_t*                    pcand;
+    uint64_t*                   ch;
+    uint32_t*                   cv;
 } dk2_t;
 
 static inline uint32_t dk2_sc(const dk2_t* c, int64_t v) {
@@ -20938,6 +21007,7 @@ static void dk2_scatter_fn(void* vctx, uint32_t wid, int64_t t0, int64_t t1) {
             it->h = h;
             it->k = cnt;
             it->i = (uint32_t)i;
+            if (c->placed) continue;
             c->h32[v] = (uint32_t)h;
             uint32_t sc = dk2_sc_of(c, c->sp[i], c->sl[i], c->kp[i], c->kl[i]);
             if (c->sc) c->sc[v] = sc;
@@ -21152,7 +21222,7 @@ static void dk2_mark_fn(void* vctx, uint32_t wid, int64_t t0, int64_t t1) {
         int64_t lo = c->n * t / c->nt, hi = c->n * (t + 1) / c->nt, k = 0;
         for (int64_t i = lo; i < hi; i++) {
             int64_t v = c->lo + i;
-            bool w = c->mode ? ((c->unres[v >> 6] >> (v & 63)) & 1) != 0 : dk2_want(c, c->h32[v]);
+            bool w = dk2_want(c, c->h32[v]);
             c->want[i] = w;
             k += w;
         }
@@ -21206,7 +21276,227 @@ static void dk2_acc_fn(void* vctx, uint32_t wid, int64_t t0, int64_t t1) {
     }
 }
 
-/* The selected values of chunk [lo, lo + n) (c->mode): marked, their bytes
+/* ---- the fused passes ----------------------------------------------------
+ * When the key runs as the per-value program and the values' bytes can be
+ * read on the workers (the raw snapshot of a plain FILE vocabulary, or the
+ * runtime domain's atoms), a pass costs one dispatch where the steps above
+ * cost one each: pass A's task reads its values' bytes, runs the program,
+ * hashes the keys, writes the values' low hash bits and slices and counts
+ * the keys by partition, over chunks of DERIVED_KEY_CHUNK values (the place
+ * and group steps follow); pass B is one dispatch over all values, whose
+ * tasks read the values under a candidate's low 32 bits, take their keys
+ * off them by their slices (the program runs again for those without
+ * one) and add them to the accumulators of their worker.  A value past
+ * the snapshot (a runtime-appended entry) is resolved through the domain
+ * on the calling thread: pass A then takes its chunk step by step, pass B
+ * marks it for the serial pass.  The keys, hashes and groups are the
+ * steps' own: only the dispatches differ. */
+#ifdef DEBUG
+static bool g_dk2_fused_off_test = false;
+/* Test seam: true keeps the two-pass grouping on its steps (the route the
+ * fused passes must answer exactly as) until reset. */
+void ray_derived_key_fused_off_for_test(bool off) { g_dk2_fused_off_test = off; }
+#endif
+static _Atomic(int64_t) g_dk2_fused_runs;
+/* Two-pass groupings that took the fused passes: (.sys.mem)'s
+ * dkey-fused-runs. */
+int64_t ray_derived_key_fused_runs(void) {
+    return atomic_load_explicit(&g_dk2_fused_runs, memory_order_relaxed);
+}
+
+typedef struct { int64_t pos; const char* p; uint32_t l; } dk2_cur_t;   /* the last value read */
+
+/* Value v's bytes; false past the atoms / the snapshot.  A plain file's
+ * records lie one after another, so a run of consecutive positions (a
+ * vocabulary in position order) walks no index block. */
+static inline bool dk2_view(const dk2_t* c, dk2_cur_t* cur, int64_t v, const char** p, uint32_t* l) {
+    int64_t pos = ray_read_sym(c->dv, v, RAY_SYM, c->dattrs);
+    if (c->rstr) {
+        ray_t* a = pos >= 0 && pos < (int64_t)c->rcnt ? c->rstr[pos] : NULL;
+        if (!a || ray_str_len(a) > UINT32_MAX) return false;
+        *p = ray_str_ptr(a);
+        *l = (uint32_t)ray_str_len(a);
+        return true;
+    }
+    if (pos < 0 || pos >= c->raw->count) return false;
+    if (pos == cur->pos + 1) {
+        const char* r = cur->p + cur->l;
+        uint32_t n;
+        memcpy(&n, r, 4);
+        cur->p = r + 4;
+        cur->l = n;
+    } else {
+        size_t n = 0;
+        cur->p = ray_sym_domain_raw_str(c->raw, pos, &n);
+        cur->l = (uint32_t)n;
+    }
+    cur->pos = pos;
+    *p = cur->p;
+    *l = cur->l;
+    return true;
+}
+
+/* pass A, fused: per task its share of the chunk's values (as
+ * dk2_count_fn), their keys' hashes (kh), low bits, slices and counts by
+ * partition.  A value past the snapshot stops the task (c->late). */
+static void dk2_fuse_a_fn(void* vctx, uint32_t wid, int64_t t0, int64_t t1) {
+    dk2_t* c = (dk2_t*)vctx;
+    const dkp_prog_t* P = c->prog;
+    dkp_reg_t* R = c->regs + (size_t)wid * (size_t)P->n * DKP_BATCH;
+    const dkp_reg_t* res = R + (size_t)P->res * DKP_BATCH;
+    dkp_regs_init(P, R);
+    const char* sp[DKP_BATCH];
+    uint32_t sl[DKP_BATCH];
+    for (int64_t t = t0; t < t1; t++) {
+        int64_t* k = c->tcnt + t * DKH_NPART;
+        memset(k, 0, DKH_NPART * sizeof(int64_t));
+        int64_t lo = c->n * t / c->nt, hi = c->n * (t + 1) / c->nt;
+        dk2_cur_t cur = { -2, NULL, 0 };
+        for (int64_t i = lo; i < hi; i += DKP_BATCH) {
+            int m = hi - i < DKP_BATCH ? (int)(hi - i) : DKP_BATCH;
+            for (int j = 0; j < m; j++)
+                if (!dk2_view(c, &cur, c->lo + i + j, &sp[j], &sl[j])) {
+                    atomic_fetch_add_explicit(&c->late, 1, memory_order_relaxed);
+                    return;
+                }
+            dkp_run_batch(P, R, sp, sl, m);
+            for (int j = 0; j < m; j++) {
+                const char* kp = res[j].v ? res[j].p : "";
+                uint32_t kl = (uint32_t)res[j].v;
+                uint64_t h = dkh_hash(kp, kl);
+                int64_t v = c->lo + i + j;
+                c->kh[i + j] = h;
+                k[dkh_part_of(h)]++;
+                c->h32[v] = (uint32_t)h;
+                uint32_t sc = dk2_sc_of(c, sp[j], sl[j], kp, kl);
+                if (c->sc) c->sc[v] = sc;
+                else       c->hn[v] = (int64_t)((uint64_t)sc << 32 | (uint32_t)c->hn[v]);
+            }
+        }
+    }
+}
+
+/* Pass A's fused task over chunk [lo, lo + n): 1 counted, 0 a value of it
+ * is past the snapshot (the chunk goes step by step), -1 cancelled. */
+static int dk2_fuse_a(dk2_t* c, int64_t lo, int64_t n, int64_t nt_max) {
+    ray_pool_t* pool = ray_pool_get();
+    c->lo = lo; c->n = n;
+    int64_t nt = 1;
+    if (ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD)) {
+        nt = nt_max;
+        if (nt > n / 4096) nt = n / 4096;
+        if (nt < 1) nt = 1;
+    }
+    c->nt = nt;
+    atomic_store_explicit(&c->late, 0, memory_order_relaxed);
+    if (nt > 1) ray_pool_dispatch_n(pool, dk2_fuse_a_fn, c, (uint32_t)nt);
+    else        dk2_fuse_a_fn(c, 0, 0, 1);
+    if (pool_cancelled(pool)) return -1;
+    return atomic_load_explicit(&c->late, memory_order_relaxed) ? 0 : 1;
+}
+
+/* pass B: value v (bytes p, l) of key (kp, kl) into its group's
+ * accumulator of A, or marked when its key is no group's */
+static inline void dk2_fuse_b_one(dk2_t* c, dk2_acc_t* A, int64_t v, const char* p, uint32_t l,
+                                  const char* kp, uint32_t kl, int* marked) {
+    int64_t g = dk2_find(c, c->h32[v], kp, kl);
+    if (g < 0) {
+        atomic_fetch_or_explicit((_Atomic(uint64_t)*)&c->unres[v >> 6],
+                                 (uint64_t)1 << (v & 63), memory_order_relaxed);
+        (*marked)++;
+        return;
+    }
+    dk2_add(c, &A[g], g, v, p, l);
+}
+
+/* pass B, fused: the values [s, e) under a candidate's low 32 bits into
+ * the accumulators A. */
+static void dk2_fuse_b_range(dk2_t* c, dk2_acc_t* A, uint32_t wid, int64_t s, int64_t e) {
+    const dkp_prog_t* P = c->prog;
+    dkp_reg_t* R = c->regs + (size_t)wid * (size_t)P->n * DKP_BATCH;
+    const dkp_reg_t* res = R + (size_t)P->res * DKP_BATCH;
+    bool init = false;
+    const char* bp[DKP_BATCH];
+    uint32_t bl[DKP_BATCH];
+    int64_t bv[DKP_BATCH];
+    int nb = 0, marked = 0;
+    dk2_cur_t cur = { -2, NULL, 0 };
+    for (int64_t v = s; v < e || nb > 0; v++) {
+        if (v < e) {
+            if (!dk2_want(c, c->h32[v])) continue;
+            const char* p;
+            uint32_t l;
+            if (!dk2_view(c, &cur, v, &p, &l)) {
+                /* past the snapshot: the serial pass resolves it */
+                atomic_fetch_or_explicit((_Atomic(uint64_t)*)&c->unres[v >> 6],
+                                         (uint64_t)1 << (v & 63), memory_order_relaxed);
+                marked++;
+                continue;
+            }
+            uint32_t sc = dk2_sc(c, v);
+            if (sc != DK2_SC_NONE) {
+                uint32_t kl;
+                const char* kp = dk2_sc_key(c, sc, p, &kl);
+                dk2_fuse_b_one(c, A, v, p, l, kp, kl, &marked);
+                continue;
+            }
+            bp[nb] = p; bl[nb] = l; bv[nb] = v; nb++;
+            if (nb < DKP_BATCH) continue;
+        }
+        /* a full batch of values without a slice, or the last one: their
+         * keys again */
+        if (!init) { dkp_regs_init(P, R); init = true; }
+        dkp_run_batch(P, R, bp, bl, nb);
+        for (int j = 0; j < nb; j++)
+            dk2_fuse_b_one(c, A, bv[j], bp[j], bl[j], res[j].v ? res[j].p : "", (uint32_t)res[j].v, &marked);
+        nb = 0;
+        if (v >= e) break;
+    }
+    if (marked) atomic_fetch_add_explicit(&c->n_unres, marked, memory_order_relaxed);
+}
+
+/* pass B's ranges: the pool's grains into the worker's accumulators, or
+ * (fewer accumulator sets than workers) a range of its own per set */
+static void dk2_fuse_b_fn(void* vctx, uint32_t wid, int64_t s, int64_t e) {
+    dk2_t* c = (dk2_t*)vctx;
+    dk2_fuse_b_range(c, c->acc + (size_t)wid * (size_t)c->ng0, wid, s, e);
+}
+static void dk2_fuse_bn_fn(void* vctx, uint32_t wid, int64_t t0, int64_t t1) {
+    dk2_t* c = (dk2_t*)vctx;
+    for (int64_t t = t0; t < t1; t++)
+        dk2_fuse_b_range(c, c->acc + (size_t)t * (size_t)c->ng0, wid,
+                         c->du * t / c->nacc, c->du * (t + 1) / c->nacc);
+}
+
+/* The candidates, per partition: the hashes past the cut counted, then
+ * their hashes and first values written from the partition's offset. */
+static void dk2_cand_count_fn(void* vctx, uint32_t wid, int64_t p0, int64_t p1) {
+    (void)wid;
+    dk2_t* c = (dk2_t*)vctx;
+    for (int64_t p = p0; p < p1; p++) {
+        const dk2_part_t* P = &c->part[p];
+        int64_t n = 0;
+        for (int64_t s = 0; s < P->cap; s++)
+            n += P->t[s].f1 && (int64_t)P->t[s].cnt > c->having;
+        c->pcand[p] = n;
+    }
+}
+static void dk2_cand_fill_fn(void* vctx, uint32_t wid, int64_t p0, int64_t p1) {
+    (void)wid;
+    dk2_t* c = (dk2_t*)vctx;
+    for (int64_t p = p0; p < p1; p++) {
+        const dk2_part_t* P = &c->part[p];
+        int64_t j = c->pcand[p];
+        for (int64_t s = 0; s < P->cap; s++)
+            if (P->t[s].f1 && (int64_t)P->t[s].cnt > c->having) {
+                c->ch[j] = P->t[s].h;
+                c->cv[j] = P->t[s].f1 - 1;
+                j++;
+            }
+    }
+}
+
+/* The values of chunk [lo, lo + n) under a candidate's low 32 bits: their bytes
  * read, compacted (c->m of them) and their keys taken off the values by
  * their slices; the keys of the values without one computed again (*kc as
  * dkh_keys_of leaves it, *khdr the buffers of that). */
@@ -21256,6 +21546,60 @@ static bool dk2_select(dk2_t* c, int64_t lo, int64_t n, int64_t nt_max, ray_t** 
     return true;
 }
 
+/* The counted chunk [c->lo, c->lo + c->n) (tcnt per task): its items
+ * placed by partition, then grouped; *kc (the chunk DAG's keys, which the
+ * slices read) released once placed.  False on OOM or cancel. */
+static bool dk2_place_group(dk2_t* c, bool par, ray_t** kc) {
+    ray_pool_t* pool = ray_pool_get();
+    int64_t nt = c->nt, run = 0;
+    for (int p = 0; p < DKH_NPART; p++) {
+        dk2_part_t* P = &c->part[p];
+        P->cur = run;
+        for (int64_t t = 0; t < nt; t++) {
+            int64_t k = c->tcnt[t * DKH_NPART + p];
+            c->tcnt[t * DKH_NPART + p] = run;
+            run += k;
+        }
+        P->end = run;
+    }
+    if (nt > 1) ray_pool_dispatch_n(pool, dk2_scatter_fn, c, (uint32_t)nt);
+    else        dk2_scatter_fn(c, 0, 0, 1);
+    if (*kc) { ray_release(*kc); *kc = NULL; }   /* the slices are taken: hashes only from here */
+    if (pool_cancelled(pool)) return false;
+    bool ok = dk2_grow(c, par);
+    while (ok) {
+        if (par) ray_pool_dispatch_n(pool, dk2_group_fn, c, DKH_NPART);
+        else     dk2_group_fn(c, 0, 0, DKH_NPART);
+        if (pool_cancelled(pool)) { ok = false; break; }
+        bool pending = false;
+        for (int p = 0; p < DKH_NPART; p++) if (c->part[p].cur < c->part[p].end) pending = true;
+        if (!pending) break;
+        ok = dk2_grow(c, par);
+    }
+    return ok;
+}
+
+/* Pass A over chunk [lo, lo + n) step by step: views, keys, counts, then
+ * placed and grouped.  False on failure. */
+static bool dk2_step_a(dk2_t* c, int64_t lo, int64_t n, int64_t nt_max, ray_t** kc) {
+    ray_pool_t* pool = ray_pool_get();
+    c->lo = lo; c->n = n;
+    bool par = ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD);
+    if (!dk_chunk_views(c->dv, c->dattrs, lo, n, c->raw, c->dom, NULL, c->sp, c->sl, true)) return false;
+    if (!dkh_keys_of(c->by_expr, c->col, c->prog, c->regs, c->sp, c->sl, n, c->kp, c->kl, c->kh, kc)) return false;
+    int64_t nt = 1;
+    if (par) {
+        nt = nt_max;
+        if (nt > n / 4096) nt = n / 4096;
+        if (nt < 1) nt = 1;
+    }
+    c->nt = nt;
+    if (nt > 1) ray_pool_dispatch_n(pool, dk2_count_fn, c, (uint32_t)nt);
+    else        dk2_count_fn(c, 0, 0, 1);
+    if (pool_cancelled(pool)) return false;
+    return dk2_place_group(c, par, kc);
+}
+
 typedef struct { int64_t key; int64_t g; } dk2_ord_t;
 static int dk2_ord_cmp(const void* a, const void* b) {
     int64_t x = ((const dk2_ord_t*)a)->key, y = ((const dk2_ord_t*)b)->key;
@@ -21278,6 +21622,7 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
     ray_t *ord_hdr = NULL, *out_hdr = NULL, *sc_hdr = NULL, *khdr = NULL;
     ray_t* kc = NULL;
     ray_t* O = NULL;
+    bool fused_any = false;   /* a chunk of pass A ran fused */
     dk2_t* c = (dk2_t*)scratch_calloc(&chdr, sizeof(dk2_t));
     if (!c) return NULL;
     c->by_expr = by_expr; c->col = col;
@@ -21305,20 +21650,39 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
     const int64_t chunk = derived_key_chunk_rows(!use_prog);
     int64_t cn = du < chunk ? du : chunk;
     int64_t nt_max = (int64_t)nwork * 4;
+    /* the fused passes: the program, and every value's bytes readable on
+     * the workers (a position past them sends its chunk step by step) */
+    if (use_prog) {
+        if (dom == ray_sym_runtime_domain()) {
+            ray_t** rs = NULL; uint32_t rc = 0;
+            ray_sym_strings_borrow(&rs, &rc);
+            c->rstr = rs; c->rcnt = rc;
+            c->fused = rs != NULL;
+        } else {
+            c->fused = raw && raw->ib && raw->count > 0 && !raw->z;
+        }
+#ifdef DEBUG
+        if (g_dk2_fused_off_test) c->fused = false;
+#endif
+    }
+    /* a fused chunk is DERIVED_KEY_CHUNK values: their hashes and items */
+    const int64_t fchunk = c->fused ? derived_key_chunk_rows(true) : chunk;
+    int64_t fn = du < fchunk ? du : fchunk;
+    if (fn < cn) fn = cn;
     {
-        size_t per = 2 * sizeof(const char*) + 2 * sizeof(uint32_t) + sizeof(uint64_t) +
-                     sizeof(dk2_item_t) + 1;
-        char* mem = (char*)scratch_alloc(&mem_hdr, (size_t)cn * per);
+        size_t per = 2 * sizeof(const char*) + 2 * sizeof(uint32_t) + 1;
+        size_t fper = sizeof(uint64_t) + sizeof(dk2_item_t);
+        char* mem = (char*)scratch_alloc(&mem_hdr, (size_t)cn * per + (size_t)fn * fper);
         c->tcnt = (int64_t*)scratch_alloc(&tm_hdr, (size_t)nt_max * DKH_NPART * sizeof(int64_t));
         if (!mem || !c->tcnt) goto done;
         c->items = (dk2_item_t*)mem;
         c->wsp = (const char**)mem;                         /* pass B: the item array again */
         c->wsl = (uint32_t*)(mem + (size_t)cn * sizeof(const char*));
         c->wix = (uint32_t*)(mem + (size_t)cn * (sizeof(const char*) + sizeof(uint32_t)));
-        mem += (size_t)cn * sizeof(dk2_item_t);
+        mem += (size_t)fn * sizeof(dk2_item_t);
+        c->kh = (uint64_t*)mem;     mem += (size_t)fn * sizeof(uint64_t);
         c->sp = (const char**)mem;  mem += (size_t)cn * sizeof(const char*);
         c->kp = (const char**)mem;  mem += (size_t)cn * sizeof(const char*);
-        c->kh = (uint64_t*)mem;     mem += (size_t)cn * sizeof(uint64_t);
         c->sl = (uint32_t*)mem;     mem += (size_t)cn * sizeof(uint32_t);
         c->kl = (uint32_t*)mem;     mem += (size_t)cn * sizeof(uint32_t);
         c->want = (uint8_t*)mem;
@@ -21338,72 +21702,55 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
             }
 
     /* pass A: rows by hash */
-    for (int64_t lo = 0; lo < du; lo += chunk) {
+    for (int64_t flo = 0; flo < du; ) {
         if (pool_cancelled(pool)) goto done;
-        int64_t n = du - lo < chunk ? du - lo : chunk;
-        c->lo = lo; c->n = n;
-        bool par = ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD);
-        if (!dk_chunk_views(c->dv, c->dattrs, lo, n, raw, dom, NULL, c->sp, c->sl, true)) goto done;
-        if (!dkh_keys_of(by_expr, col, c->prog, c->regs, c->sp, c->sl, n, c->kp, c->kl, c->kh, &kc)) goto done;
-        int64_t nt = 1;
-        if (par) {
-            nt = nt_max;
-            if (nt > n / 4096) nt = n / 4096;
-            if (nt < 1) nt = 1;
-        }
-        c->nt = nt;
-        if (nt > 1) ray_pool_dispatch_n(pool, dk2_count_fn, c, (uint32_t)nt);
-        else        dk2_count_fn(c, 0, 0, 1);
-        if (pool_cancelled(pool)) { if (kc) ray_release(kc); kc = NULL; goto done; }
-        int64_t run = 0;
-        for (int p = 0; p < DKH_NPART; p++) {
-            dk2_part_t* P = &c->part[p];
-            P->cur = run;
-            for (int64_t t = 0; t < nt; t++) {
-                int64_t k = c->tcnt[t * DKH_NPART + p];
-                c->tcnt[t * DKH_NPART + p] = run;
-                run += k;
+        int64_t n = du - flo < fchunk ? du - flo : fchunk;
+        int r = c->fused ? dk2_fuse_a(c, flo, n, nt_max) : 0;
+        if (r < 0) goto done;
+        if (r > 0) {
+            fused_any = true;
+            c->placed = true;
+            bool ok = dk2_place_group(c, ray_pool_par_dispatch_ok(pool, n, RAY_PARALLEL_THRESHOLD), &kc);
+            c->placed = false;
+            if (!ok) goto done;
+        } else {
+            for (int64_t lo = flo; lo < flo + n; lo += chunk) {
+                if (pool_cancelled(pool)) goto done;
+                int64_t m = flo + n - lo < chunk ? flo + n - lo : chunk;
+                bool ok = dk2_step_a(c, lo, m, nt_max, &kc);
+                if (kc) { ray_release(kc); kc = NULL; }
+                if (!ok) goto done;
             }
-            P->end = run;
         }
-        if (nt > 1) ray_pool_dispatch_n(pool, dk2_scatter_fn, c, (uint32_t)nt);
-        else        dk2_scatter_fn(c, 0, 0, 1);
-        if (kc) { ray_release(kc); kc = NULL; }   /* the slices are taken: hashes only from here */
-        if (pool_cancelled(pool)) goto done;
-        bool ok = dk2_grow(c, par);
-        while (ok) {
-            if (par) ray_pool_dispatch_n(pool, dk2_group_fn, c, DKH_NPART);
-            else     dk2_group_fn(c, 0, 0, DKH_NPART);
-            if (pool_cancelled(pool)) { ok = false; break; }
-            bool pending = false;
-            for (int p = 0; p < DKH_NPART; p++) if (c->part[p].cur < c->part[p].end) pending = true;
-            if (!pending) break;
-            ok = dk2_grow(c, par);
-        }
-        if (!ok) goto done;
+        flo += n;
     }
     ray_profile_tick("derived key: pass A, rows by hash");
 
-    /* the candidates: hash and first value of every hash past the cut */
+    /* the candidates: hash and first value of every hash past the cut, in
+     * partition and slot order (the partitions on the workers) */
     int64_t NC = 0;
-    for (int p = 0; p < DKH_NPART; p++) {
-        const dk2_part_t* P = &c->part[p];
-        for (int64_t s = 0; s < P->cap; s++)
-            if (P->t[s].f1 && (int64_t)P->t[s].cnt > having) NC++;
-    }
     uint64_t* ch = NULL;
     uint32_t* cv = NULL;
-    if (NC > 0) {
-        char* m = (char*)scratch_alloc(&cand_hdr, (size_t)NC * (sizeof(uint64_t) + sizeof(uint32_t)));
-        if (!m) goto done;
-        ch = (uint64_t*)m;
-        cv = (uint32_t*)(m + (size_t)NC * sizeof(uint64_t));
-        int64_t j = 0;
-        for (int p = 0; p < DKH_NPART; p++) {
-            const dk2_part_t* P = &c->part[p];
-            for (int64_t s = 0; s < P->cap; s++)
-                if (P->t[s].f1 && (int64_t)P->t[s].cnt > having) { ch[j] = P->t[s].h; cv[j] = P->t[s].f1 - 1; j++; }
+    {
+        ray_t* pc_hdr = NULL;
+        c->pcand = (int64_t*)scratch_alloc(&pc_hdr, DKH_NPART * sizeof(int64_t));
+        if (!c->pcand) goto done;
+        bool par = nwork > 1;
+        if (par) ray_pool_dispatch_n(pool, dk2_cand_count_fn, c, DKH_NPART);
+        else     dk2_cand_count_fn(c, 0, 0, DKH_NPART);
+        if (pool_cancelled(pool)) { scratch_free(pc_hdr); goto done; }
+        for (int p = 0; p < DKH_NPART; p++) { int64_t k = c->pcand[p]; c->pcand[p] = NC; NC += k; }
+        if (NC > 0) {
+            char* m = (char*)scratch_alloc(&cand_hdr, (size_t)NC * (sizeof(uint64_t) + sizeof(uint32_t)));
+            if (!m) { scratch_free(pc_hdr); goto done; }
+            ch = c->ch = (uint64_t*)m;
+            cv = c->cv = (uint32_t*)(m + (size_t)NC * sizeof(uint64_t));
+            if (par) ray_pool_dispatch_n(pool, dk2_cand_fill_fn, c, DKH_NPART);
+            else     dk2_cand_fill_fn(c, 0, 0, DKH_NPART);
+            if (pool_cancelled(pool)) { scratch_free(pc_hdr); goto done; }
         }
+        scratch_free(pc_hdr);
+        c->pcand = NULL;
     }
     for (int p = 0; p < DKH_NPART; p++) {
         scratch_free(c->part[p].hdr);
@@ -21440,48 +21787,73 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
         for (int64_t s = 0; s < c->nacc * NC; s++) dk2_acc_init(&c->acc[s]);
 
         /* the values under a candidate's low 32 bits, on the workers */
-        c->mode = 0;
-        for (int64_t lo = 0; lo < du; lo += chunk) {
-            if (pool_cancelled(pool)) goto done;
-            int64_t n = du - lo < chunk ? du - lo : chunk;
-            if (!dk2_select(c, lo, n, nt_max, &kc, &khdr)) goto done;
-            if (c->m > 0) {
-                bool par = ray_pool_par_dispatch_ok(pool, c->m, RAY_PARALLEL_THRESHOLD);
-                c->at = par ? c->nacc : 1;
-                if (c->at > 1) ray_pool_dispatch_n(pool, dk2_acc_fn, c, (uint32_t)c->at);
-                else           dk2_acc_fn(c, 0, 0, 1);
+        if (c->fused) {
+            if (c->rstr) {
+                ray_t** rs = NULL; uint32_t rc = 0;
+                ray_sym_strings_borrow(&rs, &rc);
+                c->rstr = rs; c->rcnt = rc;
             }
-            if (kc) { ray_release(kc); kc = NULL; }
-            scratch_free(khdr); khdr = NULL;
+            if (!ray_pool_par_dispatch_ok(pool, du, RAY_PARALLEL_THRESHOLD))
+                dk2_fuse_b_range(c, c->acc, 0, 0, du);
+            else if (c->nacc == (int64_t)nwork)
+                ray_pool_dispatch(pool, dk2_fuse_b_fn, c, du);
+            else
+                ray_pool_dispatch_n(pool, dk2_fuse_bn_fn, c, (uint32_t)c->nacc);
             if (pool_cancelled(pool)) goto done;
+        } else {
+            for (int64_t lo = 0; lo < du; lo += chunk) {
+                if (pool_cancelled(pool)) goto done;
+                int64_t n = du - lo < chunk ? du - lo : chunk;
+                if (!dk2_select(c, lo, n, nt_max, &kc, &khdr)) goto done;
+                if (c->m > 0) {
+                    bool par = ray_pool_par_dispatch_ok(pool, c->m, RAY_PARALLEL_THRESHOLD);
+                    c->at = par ? c->nacc : 1;
+                    if (c->at > 1) ray_pool_dispatch_n(pool, dk2_acc_fn, c, (uint32_t)c->at);
+                    else           dk2_acc_fn(c, 0, 0, 1);
+                }
+                if (kc) { ray_release(kc); kc = NULL; }
+                scratch_free(khdr); khdr = NULL;
+                if (pool_cancelled(pool)) goto done;
+            }
         }
         for (int64_t g = 0; g < NC; g++)
             for (int64_t t = 0; t < c->nacc; t++) dk2_acc_merge(c->zp, &c->grp[g].a, &c->acc[t * NC + g]);
         scratch_free(acc_hdr); acc_hdr = NULL; c->acc = NULL;
         ray_profile_tick("derived key: pass B, candidate keys");
 
-        /* the marked values: other keys under a candidate hash, grouped
-         * here exactly */
+        /* the marked values: other keys under a candidate hash (and, fused,
+         * the values past the snapshot), gathered off their bits a batch
+         * at a time and grouped here exactly */
         if (atomic_load_explicit(&c->n_unres, memory_order_relaxed) > 0) {
-            c->mode = 1;
-            for (int64_t lo = 0; lo < du; lo += chunk) {
+            int64_t nw = (du + 63) / 64, w = 0;
+            uint64_t bits = 0;
+            for (;;) {
                 if (pool_cancelled(pool)) goto done;
-                int64_t n = du - lo < chunk ? du - lo : chunk;
-                if (!dk2_select(c, lo, n, nt_max, &kc, &khdr)) goto done;
-                for (int64_t j = 0; j < c->m; j++) {
-                    int64_t v = lo + c->wix[j];
+                int64_t m = 0;
+                while (m < cn) {
+                    while (!bits && w < nw) bits = c->unres[w++];
+                    if (!bits) break;
+                    int64_t v = (w - 1) * 64 + __builtin_ctzll(bits);
+                    bits &= bits - 1;
+                    if (!dk_chunk_views(c->dv, c->dattrs, v, 1, raw, dom, NULL, &c->sp[m], &c->sl[m], m == 0))
+                        goto done;
+                    c->wix[m++] = (uint32_t)v;
+                }
+                if (m == 0) break;
+                if (!dkh_keys_of(by_expr, col, c->prog, c->regs, c->sp, c->sl, m, c->kp, c->kl, c->kh, &kc))
+                    goto done;
+                for (int64_t j = 0; j < m; j++) {
+                    int64_t v = c->wix[j];
                     int64_t g = dk2_find(c, c->h32[v], c->kp[j], c->kl[j]);
                     if (g < 0) {
-                        uint64_t h = dkh_hash(c->kp[j], c->kl[j]);
                         /* the same bytes: pass A's hash */
-                        if ((uint32_t)h != c->h32[v]) goto done;
-                        g = dk2_insert(c, h, c->kp[j], c->kl[j]);
+                        if ((uint32_t)c->kh[j] != c->h32[v]) goto done;
+                        g = dk2_insert(c, c->kh[j], c->kp[j], c->kl[j]);
                     }
                     if (g < 0) goto done;
-                    dk2_add(c, &c->grp[g].a, g, v, c->wsp[j], c->wsl[j]);
+                    dk2_add(c, &c->grp[g].a, g, v, c->sp[j], c->sl[j]);
                 }
                 if (kc) { ray_release(kc); kc = NULL; }
-                scratch_free(khdr); khdr = NULL;
             }
             ray_profile_tick("derived key: pass B, colliding keys");
         }
@@ -21547,6 +21919,8 @@ static ray_t* dk2_run(ray_t* by_expr, int64_t col, ray_t* Hc, ray_t* Hn, bool pa
 #endif
     }
 done:
+    /* counted when the fused passes answered, not when a later step fell back */
+    if (O && fused_any) atomic_fetch_add_explicit(&g_dk2_fused_runs, 1, memory_order_relaxed);
     if (kc) ray_release(kc);
     scratch_free(khdr);
     for (int p = 0; p < DKH_NPART; p++) { scratch_free(c->part[p].hdr); scratch_free(c->part[p].nhdr); }
@@ -24308,9 +24682,13 @@ static bool whole_agg_andor_name(int64_t own) {
  * deep for this thread's stack is the query's limit (walk_short), read here
  * as WA_KEEPS, the route it had. */
 enum { WA_IMPURE = 1, WA_KEEPS = 2 };
+/* WA_QUOTED: it holds an eval of quoted code nested in it (#3311), read
+ * by whole_agg_arg_runs against the whole argument. */
+enum { WA_QUOTED = 4 };
 static int whole_agg_arg_scan(ray_t* e, int depth);
 static int whole_agg_arg_scan_form(ray_t* e, int depth);
 static bool whole_agg_quoted_code(ray_t* x);
+static bool whole_agg_quoted_runs(ray_t* x, ray_t* tbl);
 /* form_once checks the stack for a shared form itself */
 static int64_t whole_agg_arg_scan_walk(ray_t* e, int64_t at, void* arg) {
     (void)at; (void)arg;
@@ -24322,7 +24700,8 @@ static int whole_agg_arg_scan_form(ray_t* e, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (update_spread_kind(e, NULL) == 0) return 0;   /* fn, quote, a nested query */
-    if (whole_agg_quoted_code(e)) return 0;           /* eval of quoted code (#3175) */
+    /* eval of quoted code (#3175), noted for whole_agg_quoted_runs (#3311) */
+    if (whole_agg_quoted_code(e)) return WA_QUOTED;
     const void* hf = walk_head_form(h);
     if (hf && ray_is_cond_fn(hf)) return WA_KEEPS;
     int r = 0;
@@ -24367,13 +24746,19 @@ static int whole_agg_arg_scan(ray_t* e, int depth) {
 /* Is `x`, the argument of a one-argument aggregate, one whose value only
  * its run shows: it calls such a builtin and holds no if and no dotted
  * name (whole_agg_arg_scan)? */
-static bool whole_agg_arg_runs(ray_t* x) {
-    return x && x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && whole_agg_arg_scan(x, 0) == WA_IMPURE;
+static bool whole_agg_arg_runs(ray_t* x, ray_t* tbl) {
+    /* the argument itself an eval of quoted code keeps its route, (count
+     * (eval X)) (#3274) */
+    if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || whole_agg_quoted_code(x)) return false;
+    int r = whole_agg_arg_scan(x, 0);
+    if (r & WA_KEEPS) return false;
+    if (r & WA_IMPURE) return true;
+    return (r & WA_QUOTED) && whole_agg_quoted_runs(x, tbl);
 }
 /* Is `e` a one-argument aggregate of such an argument? */
-static bool whole_agg_out_runs(ray_t* e) {
+static bool whole_agg_out_runs(ray_t* e, ray_t* tbl) {
     return e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len == 2 && is_agg_expr(e) &&
-           whole_agg_arg_runs(((ray_t**)ray_data(e))[1]);   /* not-a-table */
+           whole_agg_arg_runs(((ray_t**)ray_data(e))[1], tbl);   /* not-a-table */
 }
 /* The symbol a literal operand of eval or resolve names: 'c or (quote c),
  * -1 for anything else (a form, text, a name read at run time). */
@@ -24541,7 +24926,7 @@ static ray_t* whole_agg_spread_walk_form(ray_t* e, ray_t** sp, int depth) {
     int hop = head_sym && is_agg ? resolve_agg_opcode(h->i64) : 0;
     bool one = hop == OP_AVG || hop == OP_MEDIAN;   /* one row: whole_agg_one_fn */
     bool empty = g_whole_agg_rows == 0;
-    bool runs = is_agg && whole_agg_arg_runs(es[1]);
+    bool runs = is_agg && whole_agg_arg_runs(es[1], sp[4]);
     if (runs && empty && eval_fixed_runs_whole(es[1], sp[4])) runs = false;
     /* spread only an argument that reads no row of the table by name
      * outside an aggregate in it: one through a helper, (fold + (G v)), is
@@ -24597,7 +24982,7 @@ static ray_t* whole_agg_spread_walk_form(ray_t* e, ray_t** sp, int depth) {
 
 /* An aggregate over `eval` or a random value, or a count of a quoted
  * symbol, in an output the evaluator reads (#3175); see eval_agg_text. */
-enum { EVAL_AGG_EVAL = 1, EVAL_AGG_QUOTED = 2, EVAL_AGG_RANDOM = 4, EVAL_AGG_RANDOM_CALL = 8, EVAL_AGG_OPAQUE_SUM = 16 };
+enum { EVAL_AGG_EVAL = 1, EVAL_AGG_QUOTED = 2, EVAL_AGG_RANDOM = 4, EVAL_AGG_RANDOM_CALL = 8, EVAL_AGG_HELPER = 16 };
 typedef enum { SUM_OFF, SUM_OUTPUT, SUM_OPERAND, SUM_BLOCKED } sum_scope_t;
 typedef struct eval_once_s eval_once_t;
 static int64_t eval_agg_scan(ray_t* e, ray_t* tbl);
@@ -24613,6 +24998,30 @@ static bool eval_call(ray_t* e, ray_t* tbl);
  * followed (#3274) */
 enum { AW_WHOLE = 0, AW_AGG = 1, AW_DYNAMIC = 2 };
 static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols);
+static int eval_code_reads_quoted(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols);
+/* Is `x`, an aggregate's argument holding an eval of quoted code
+ * (whole_agg_quoted_code) nested in it, one whose value only its run
+ * shows, as a parsed text's is?  Yes when the whole argument, read ahead
+ * once, its quoted code and what binds a name beside it included, calls no
+ * aggregate by any name it reaches (eval_code_reads AW_WHOLE):
+ * (count (take w (+ 0 (eval (quote (do (set n (+ n 1)) 0)))))) runs it
+ * once over the kept rows, alone as beside another output, and not at all
+ * over no row, its effect, error or draw included (#3311).  An argument
+ * that can call an aggregate, in its code or through a name one call sets
+ * and another calls, (+ (eval (quote (do (set H count) 0))) (eval (quote
+ * (H v)))), or that reads ahead as dynamic keeps the route it had (#3298).
+ * A count of a quoted symbol naming no column in a take or a til of the
+ * text, (take w (+ (count 'ab) (eval (quote ...)))), is the rows kept
+ * (eval_agg_quoted_text), not an aggregate call: the bound is not run over
+ * no row beside another output either (#3378). */
+static bool whole_agg_quoted_runs(ray_t* x, ray_t* tbl) {
+    if (!tbl || tbl->type != RAY_TABLE) return false;
+    int64_t* ids = NULL;
+    int64_t n = 0;
+    int r = eval_code_reads_quoted(x, tbl, &ids, &n);
+    if (ids) ray_free_raw(ids);
+    return r == AW_WHOLE;
+}
 static bool eval_code_reads_none(ray_t* e, ray_t* tbl);
 static bool aw_cols_have(const int64_t* ids, int64_t n, int64_t id);
 /* The columns the per-row pass of the keyless aggregate's argument `expr`
@@ -24627,7 +25036,7 @@ static int per_row_more_cols(ray_t* expr, ray_t* tbl, int64_t* out, int max, int
 static bool eval_agg_out_plain(ray_t* expr, ray_t* tbl) {
     return eval_agg_kind(expr, tbl) && !agg_over_eval(((ray_t**)ray_data(expr))[1], tbl);   /* not-a-table */
 }
-/* Only a keyless output can spread a nested opaque sum (#3323). */
+/* Only a keyless output can spread a nested opaque reduction (#3323). */
 static ray_t* eval_whole_edge_skip_v(ray_t* expr, ray_t* tbl, bool output) {
     bool plain = output && eval_agg_out_plain(expr, tbl);
     ray_t* fsk = ray_fn_core_unary("first", RAY_FN_NONE, first_skip_fn);
@@ -29391,7 +29800,7 @@ static ray_t* eval_expr_whole_column_bound(ray_t* expr, ray_t* bind, ray_t* tbl)
 static ray_t* eval_agg_whole_column(ray_t* expr, ray_t* tbl, sum_scope_t output) {
     int64_t flags = eval_agg_scan_at_v(expr, tbl, output);
     if (RAY_LIKELY(!(flags & ~EVAL_AGG_RANDOM_CALL))) return eval_expr_whole_column_impl(expr, tbl);
-    ray_t* text = flags & EVAL_AGG_OPAQUE_SUM ? eval_agg_output_text(expr, tbl, output) : eval_agg_text(expr, tbl, NULL);
+    ray_t* text = flags & EVAL_AGG_HELPER ? eval_agg_output_text(expr, tbl, output) : eval_agg_text(expr, tbl, NULL);
     if (!text || RAY_IS_ERR(text)) return text ? text : ray_error("oom", NULL);
     /* the text only notes the aggregates and evals the output runs: the
      * columns bound are those the output reads (#3315) */
@@ -38092,20 +38501,26 @@ static ray_t* eval_temporal_reduction(ray_t* inner_arg, ray_t* tbl) {
     return r;
 }
 
-/* Direct keyless (sum (E)), after helper expansion (#3179). A named
- * nullary helper left opaque can read the kept columns through eval or
- * have effects. Run it once even for zero rows, never as a shape probe. */
-static bool select_opaque_sum(ray_t* e, ray_t* tbl) {
-    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
+/* Direct keyless reduction after helper expansion (#3179, #3369). A
+ * named nullary helper left opaque can read the kept columns or have
+ * effects. Inspect the binding only, never run it as a shape probe. */
+static uint16_t select_nullary_op(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return 0;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* a = es[1];
-    if (!a || a->type != RAY_LIST || a->len != 1 || (a->attrs & ATTR_QUOTED)) return false;
+    if (!a || a->type != RAY_LIST || a->len != 1 || (a->attrs & ATTR_QUOTED)) return 0;
     ray_t* h = ((ray_t**)ray_data(a))[0];
-    return h && h->type == -RAY_SYM && head_calls_user_fn(h) &&
-           !query_head_bound(h->i64) && !query_head_col_hides(tbl, h->i64) &&
-           es[0] && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED) &&
-           !query_head_bound(es[0]->i64) && !query_head_col_hides(tbl, es[0]->i64) &&
-           agg_kernel_of_fn(agg_head_fn(es[0]->i64)) == OP_SUM;
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) ||
+        query_head_bound(h->i64) || query_head_col_hides(tbl, h->i64) ||
+        !es[0] || es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) ||
+        query_head_bound(es[0]->i64) || query_head_col_hides(tbl, es[0]->i64)) return 0;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type != RAY_LAMBDA) return 0;
+    uint16_t op = agg_kernel_of_fn(agg_head_fn(es[0]->i64));
+    if (op == OP_SUM) return op;
+    if (op != OP_COUNT && op != OP_PROD && op != OP_AVG) return 0;
+    ray_t* ps = query_lambda_params(LAMBDA_PARAMS(fn));
+    return !LAMBDA_CLOSURE(fn) && ps && ps->type == RAY_SYM && !ps->len ? op : 0;
 }
 
 /* min, max, avg, med, first and last: the aggregates whose answer for one
@@ -38293,13 +38708,31 @@ static bool select_opaque_call(ray_t* e, ray_t* tbl) {
     return !query_expr_effect_free_over(a, tbl);
 }
 
-/* A vector falls through to the builtin. A rejected atom must not:
- * the direct sum(atom) would silently return it (#3363). */
-static ray_t* select_opaque_sum_reduce(ray_t* x, int64_t nrows) {
-    ray_t* r = select_nested_reduce(OP_SUM, x, nrows);
-    if (!r && x->type < 0)
+/* Borrow x. Collections keep the direct builtin. An average needs just
+ * one copy or an empty input, never the deviation fold. */
+static ray_t* select_nullary_reduce(uint16_t op, ray_t* x, int64_t nrows) {
+    /* Generic null has a positive tag but represents one cell per row.
+     * Keep sum's existing direct call and broadcast rules (#3363). */
+    if (op == OP_COUNT && (x->type < 0 || RAY_IS_NULL(x))) return ray_i64(nrows);
+    if (RAY_IS_NULL(x) && op != OP_SUM)
+        return ray_error("type", "select: aggregation does not admit generic null");
+    if (x->type >= 0) return NULL;
+    /* Scalar builtins can pass rejected atoms through unchanged. */
+    if (op == OP_SUM && !agg_type_admitted(op, -x->type))
         return ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-x->type));
-    return r;
+    if (op != OP_SUM) {
+        ray_t* err = agg_input_error(op, -x->type);
+        if (err) return err;
+    }
+    if (op == OP_AVG) {
+        ray_retain(x);
+        ray_t* cells = scalar_atom_rows(x, nrows ? 1 : 0);
+        if (RAY_IS_ERR(cells)) return cells;
+        ray_t* r = ray_avg_fn(cells);
+        ray_release(cells);
+        return r;
+    }
+    return select_nested_reduce(op, x, nrows);
 }
 
 /* Whether a helper body `e` reduces: it calls an aggregate itself, or
@@ -38322,12 +38755,56 @@ static bool select_helper_body_reduces(ray_t* e, ray_t* tbl, int* budget) {
     return false;
 }
 
+/* Is `a` a call of a helper whose body reduces (select_helper_body_reduces),
+ * named or written literally: (g c1), (G), ((fn [x] (sum x)) c1)? */
+static bool select_helper_call_reduces(ray_t* a, ray_t* tbl, int* budget) {
+    if (!a || a->type != RAY_LIST || a->len < 1 || (a->attrs & ATTR_QUOTED)) return false;
+    ray_t* h = ((ray_t**)ray_data(a))[0];
+    if (h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED)) {           /* ((fn [x] (sum x)) c1) */
+        if (!key_literal_is_fn(h) || h->len < 3) return false;
+        for (int64_t i = 2; i < h->len; i++)
+            if (select_helper_body_reduces(((ray_t**)ray_data(h))[i], tbl, budget)) return true;
+        return false;
+    }
+    if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
+        query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* lam = ray_env_get_head(h->i64);
+    return lam && lam->type == RAY_LAMBDA && !LAMBDA_CLOSURE(lam) &&
+           select_helper_body_reduces(LAMBDA_BODY(lam), tbl, budget);
+}
+
+static bool hoist_wl_num(int8_t t);   /* defined below */
+/* An aggregate's argument that is such a helper call, or arithmetic
+ * (+ - * / div) over numeric literals and such calls (#3377): (+ 0 (g v)) is
+ * the helper's one value plus zero, as a body (+ (sum x) 0) is (#3320).
+ * *helper is set once a helper call is read.  A direct aggregate, a column,
+ * a name or any other form leaves the argument to its own rule: a direct
+ * (+ 0 (sum v)) still spreads its inner value over the rows (#3325). */
+static bool select_helper_arith(ray_t* a, ray_t* tbl, int depth, bool* helper, int* budget) {
+    if (!a || (a->attrs & ATTR_QUOTED) || depth > QUERY_MAX_NEST) return false;
+    if (a->type < 0) return depth && hoist_wl_num(-a->type) && !(a->attrs & RAY_HANDLE_ATTRS);
+    if (a->type != RAY_LIST || a->len < 1) return false;
+    ray_t** es = (ray_t**)ray_data(a);
+    if (a->len == 3 && es[0]->type == -RAY_SYM && !(es[0]->attrs & ATTR_QUOTED)) {
+        ray_t* fn = fv_head_builtin(a, tbl);
+        if (fn && !query_head_bound(es[0]->i64) &&
+            (head_is_builtin_binary(fn, ray_add_fn) || head_is_builtin_binary(fn, ray_sub_fn) ||
+             head_is_builtin_binary(fn, ray_mul_fn) || head_is_builtin_binary(fn, ray_div_fn) ||
+             head_is_builtin_binary(fn, ray_idiv_fn)))
+            return select_helper_arith(es[1], tbl, depth + 1, helper, budget) &&
+                   select_helper_arith(es[2], tbl, depth + 1, helper, budget);
+    }
+    if (!select_helper_call_reduces(a, tbl, budget)) return false;
+    *helper = true;
+    return true;
+}
+
 /* Keyless (agg (h ...)) whose helper h the planner writes in place and
  * whose body reduces, itself or through the helpers it calls (#3320): the
  * outer aggregate reduces the helper's one value once over the kept rows,
  * alone as beside another output or under arithmetic, though the
  * expansion reads (sum (sum c1)).  The expansion (owned), else NULL: a
- * direct nesting, a helper left as a call (select_opaque_sum), a body that
+ * direct nesting, a helper left as a call (select_nullary_op), a body that
  * reduces nothing ((inc (sum c1)), the aggregate an argument's) keep their
  * own rule.  Told from the written output (`written`, the outputs before
  * free vectors were replaced, or NULL), whose helper the planned `e` has
@@ -38344,23 +38821,9 @@ static ray_t* select_helper_reduced(ray_t* e, ray_t* tbl, ray_t* written, int64_
         query_head_col_hides(tbl, es[0]->i64)) return NULL;
     ray_t* fn = agg_head_fn(es[0]->i64);
     if (!fn || fn->type != RAY_UNARY || !agg_kernel_of_fn(fn)) return NULL;
-    if (!a || a->type != RAY_LIST || a->len < 1 || (a->attrs & ATTR_QUOTED)) return NULL;
-    ray_t* h = ((ray_t**)ray_data(a))[0];
     int budget = 4096;
-    if (h->type == RAY_LIST && !(h->attrs & ATTR_QUOTED)) {           /* ((fn [x] (sum x)) c1) */
-        if (!key_literal_is_fn(h) || h->len < 3) return NULL;
-        bool reduces = false;
-        for (int64_t i = 2; i < h->len && !reduces; i++)
-            reduces = select_helper_body_reduces(((ray_t**)ray_data(h))[i], tbl, &budget);
-        if (!reduces) return NULL;
-    } else {
-        if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
-            query_head_col_hides(tbl, h->i64)) return NULL;
-        ray_t* lam = ray_env_get_head(h->i64);
-        if (!lam || lam->type != RAY_LAMBDA || LAMBDA_CLOSURE(lam) ||
-            !select_helper_body_reduces(LAMBDA_BODY(lam), tbl, &budget))
-            return NULL;
-    }
+    bool helper = false;
+    if (!select_helper_arith(a, tbl, 0, &helper, &budget) || !helper) return NULL;
     /* The written output says whose value it is; the planned one, its
      * free vectors read as the kept rows of private columns, is what is
      * evaluated (fv_expr inlined its helpers first). */
@@ -38381,13 +38844,21 @@ static ray_t* query_dict_upsert_key(ray_t* d, ray_t* k, ray_t* v);
 
 /* Is `x` a number written out: an atom that is no text, symbol or generic
  * null, or an atomic builtin's call of such numbers, whose value is so
- * one such atom?  Text and symbols keep their route (#3321). */
+ * one such atom?  Text and symbols keep their route (#3321).  A free
+ * global the expansion read is written as (quote value), with the
+ * query's own quote object or the name quote still bound to the builtin:
+ * a number so wrapped is that number, as read now (#3393).  A vector or
+ * any other value keeps its route. */
 static bool keyless_const_number(ray_t* x, ray_t* tbl, int depth) {
     if (!x || depth > 32 || RAY_IS_NULL(x) || (x->attrs & ATTR_QUOTED)) return false;
     if (x->type < 0) return x->type != -RAY_STR && x->type != -RAY_SYM;
     if (x->type != RAY_LIST || x->len < 2) return false;
     ray_t** xs = (ray_t**)ray_data(x);
     ray_t* h = xs[0];
+    if (x->len == 2 && (value_fn_head(h) || (lit_is_quote_head(h) && !query_head_bound(h->i64) &&
+                                            !ray_env_has_lexical_local(h->i64) &&
+                                            !query_head_col_hides(tbl, h->i64))))
+        return xs[1] && xs[1]->type < 0 && keyless_const_number(xs[1], tbl, depth + 1);
     if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
         ray_env_has_lexical_local(h->i64) || query_head_col_hides(tbl, h->i64)) return false;
     ray_t* fn = ray_env_get_head(h->i64);
@@ -38396,6 +38867,32 @@ static bool keyless_const_number(ray_t* x, ray_t* tbl, int depth) {
     for (int64_t i = 1; i < x->len; i++)
         if (!keyless_const_number(xs[i], tbl, depth + 1)) return false;
     return true;
+}
+
+/* The expansion of a helper whose body is (quote g) while the name quote
+ * holds something else, f: the expansion leaves the call as written, so
+ * g is still a name.  Where g is a global holding a number, no column and
+ * no local, the call is (f (quote value)), the number read now as for
+ * (neg g) (#3374).  Owned; `x` itself, retained, otherwise; NULL on oom. */
+static ray_t* keyless_rebound_quote_read(ray_t* x, ray_t* tbl) {
+    ray_retain(x);
+    if (x->type != RAY_LIST || x->len != 2 || (x->attrs & ATTR_QUOTED)) return x;
+    ray_t** xs = (ray_t**)ray_data(x);
+    ray_t* h = xs[0], *g = xs[1];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || h->i64 != lead_form_ids()[LF_QUOTE] ||
+        quote_name_builtin(h->i64) || !g || g->type != -RAY_SYM || (g->attrs & ATTR_QUOTED) ||
+        ray_env_has_lexical_local(g->i64) || tbl_has_col(tbl, g->i64)) return x;
+    ray_t* v = ray_env_get_global(g->i64);
+    if (!v || v->type >= 0 || !keyless_const_number(v, tbl, 1)) return x;
+    ray_t* q = query_quote_value(v);
+    if (!q) { ray_release(x); return NULL; }
+    ray_t* out = ray_list_new(2);
+    if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, h);
+    if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, q);
+    ray_release(q);
+    ray_release(x);
+    if (!out || RAY_IS_ERR(out)) { if (out) ray_error_free(out); return NULL; }
+    return out;
 }
 
 /* A keyless output with each aggregate of a helper call whose expansion
@@ -38430,6 +38927,12 @@ static ray_t* keyless_const_helper_agg_walk(ray_t* e, ray_t* tbl, int depth, int
         }
         ray_t* x = query_inline_helpers(a, tbl);
         if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+        if (x != a) {
+            ray_t* r = keyless_rebound_quote_read(x, tbl);
+            ray_release(x);
+            if (!r) return ray_error("oom", NULL);
+            x = r;
+        }
         if (x == a || query_expr_has_helper(x) || !keyless_const_number(x, tbl, 0) ||
             expr_contains_agg(x) || !expr_reads_no_column(x, tbl) || !query_expr_effect_free(x)) {
             ray_release(x);
@@ -38499,7 +39002,7 @@ static ray_t* select_const_helper_aggs(ray_t* dict, ray_t* tbl) {
     return engine;
 }
 
-/* Follow only arithmetic from a keyless output to (sum (E)). An if
+/* Follow arithmetic from a keyless output to an opaque reduction. An if
  * passes its result context to its arms, never its tests. Keep blocked
  * subtrees in the shared-form memo for the ordinary eval scan (#3323). */
 static sum_scope_t sum_arg_scope(sum_scope_t scope, const void* fp, int64_t i, int64_t len) {
@@ -38599,7 +39102,7 @@ static bool select_arith_spread(ray_t* e, ray_t* tbl) {
 }
 
 static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
-                                  bool opaque_sum);
+                                  bool nullary);
 
 /* #3365. Keyless (agg (h a ...)) whose helper h the planner leaves as a
  * call and whose arguments only read the rows: no aggregate, no helper, no
@@ -38645,12 +39148,8 @@ static bool select_row_helper_agg(ray_t* e, ray_t* tbl) {
  * of `tbl`: a vector, of any length, is reduced as it stands; an atom the
  * aggregate admits stands for every kept row, as 1 does in (sum 1); any
  * other atom is the aggregate's type error, not its identity. */
-static ray_t* select_row_helper_reduce(ray_t* e, ray_t* tbl, int64_t nrows) {
-    ray_t** es = (ray_t**)ray_data(e);
-    ray_t* fn = agg_head_fn(es[0]->i64);
-    if (!fn || fn->type != RAY_UNARY) return ray_error("type", "select: aggregate must be a unary function");
+static ray_t* select_row_helper_value(ray_t* fn, ray_t* x, int64_t nrows) {
     uint16_t op = agg_kernel_of_fn(fn);
-    ray_t* x = eval_expr_whole_column_impl(es[1], tbl);
     if (x && !RAY_IS_ERR(x) && ray_is_lazy(x)) x = ray_lazy_materialize(x);
     if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
     if (RAY_IS_NULL(x) || x->type < 0) {
@@ -38681,21 +39180,24 @@ static ray_t* select_row_helper_reduce(ray_t* e, ray_t* tbl, int64_t nrows) {
     return r ? r : ray_error("oom", NULL);
 }
 
-/* `e` (borrowed), a keyless output, with each select_row_helper_agg
- * aggregate it reaches through arithmetic alone (no if, no other call)
- * replaced by the value of its one call over the `nrows` kept rows:
- * (+ 0 (sum (F v))) reads as (+ 0 4) when F gives 1, as (sum (F v)) does
- * alone.  `e` itself, retained, when nothing is replaced. */
-static ray_t* select_row_helper_operands(ray_t* e, ray_t* tbl, int64_t nrows, bool operand, int depth) {
+static ray_t* select_row_helper_reduce(ray_t* e, ray_t* tbl, int64_t nrows) {
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* fn = agg_head_fn(es[0]->i64);
+    if (!fn || fn->type != RAY_UNARY) return ray_error("type", "select: aggregate must be a unary function");
+    return select_row_helper_value(fn, eval_expr_whole_column_impl(es[1], tbl), nrows);
+}
+
+static ray_t* select_row_helper_form(ray_t* e, ray_t* tbl);
+
+/* Wrap row-only operands without running them. The evaluator must reach
+ * each call in order, after any earlier operand (including a nullary
+ * reduction) succeeds. Keep the arithmetic-only boundary of #3365. */
+static ray_t* select_row_helper_operands(ray_t* e, ray_t* tbl, bool operand, int depth) {
     if (!e || e->type != RAY_LIST || e->len < 2 || (e->attrs & ATTR_QUOTED) || depth > 64) {
         if (e) ray_retain(e);
         return e;
     }
-    if (operand && select_row_helper_agg(e, tbl)) {
-        ray_t* v = select_row_helper_reduce(e, tbl, nrows);
-        if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
-        return query_value_literal(v, tbl, NULL);
-    }
+    if (operand && select_row_helper_agg(e, tbl)) return select_row_helper_form(e, tbl);
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* f = fv_head_builtin(e, tbl);
     const void* fp = f && es[0]->type == -RAY_SYM && !query_head_bound(es[0]->i64) ? (const void*)(uintptr_t)f->i64 : NULL;
@@ -38705,7 +39207,7 @@ static ray_t* select_row_helper_operands(ray_t* e, ray_t* tbl, int64_t nrows, bo
     }
     ray_t* out = NULL;
     for (int64_t i = 1; i < e->len; i++) {
-        ray_t* c = select_row_helper_operands(es[i], tbl, nrows, true, depth + 1);
+        ray_t* c = select_row_helper_operands(es[i], tbl, true, depth + 1);
         if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c != es[i]) {
             out = ray_list_new((int32_t)e->len);
@@ -38722,6 +39224,11 @@ static ray_t* select_row_helper_operands(ray_t* e, ray_t* tbl, int64_t nrows, bo
 
 static ray_t* keyless_avg_first_row_if(ray_graph_t* g, ray_t* prior, const uint32_t* scalars,
                                        ray_t* e, ray_t* tbl, int64_t nrows);
+
+enum { NESTED_NONE, NESTED_SPREAD, NESTED_ROWS };
+static int select_nested_written_kind(ray_t* src, ray_t* tbl, ray_t* written, int64_t kid);
+static ray_t* nested_row_sum(ray_t* arg, ray_t* tbl, int64_t nrows);
+static bool nested_bulk_covers(ray_t* e, ray_t* tbl, int64_t nrows, int depth);
 
 /* `tbl` holds the rows where: keeps; `src_tbl` and `sel`, when where: ran
  * over a flat table, the rows before it and the selection that keeps them
@@ -38830,6 +39337,21 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
                              fn_obj ? ray_type_name(fn_obj->type) : "null");
         }
 
+        /* #3350. Use the same retained-row sum as beside a literal or
+         * column, before the general evaluator builds a call per cell,
+         * when every operand reading a column is one it takes in bulk. */
+        ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn_obj->i64;
+        if (uf == ray_sum_fn && agg_elems[1]->type == RAY_LIST &&
+            select_nested_written_kind(val_expr, tbl, written, kid) == NESTED_ROWS &&
+            nested_bulk_covers(agg_elems[1], tbl, nrows, 0)) {
+            agg_value = nested_row_sum(agg_elems[1], tbl, nrows);
+            if (!agg_value || RAY_IS_ERR(agg_value)) {
+                ray_release(result);
+                return agg_value ? agg_value : ray_error("oom", NULL);
+            }
+            goto emit;
+        }
+
         /* A whole-column verb (distinct/asc/desc/reverse) at the head of the
          * aggregate's argument consumes the entire column — per-row scatter
          * would feed it one scalar cell at a time, making `count` report the
@@ -38843,7 +39365,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
          * over the rows, so another output never changes it (#3164): an
          * atom stands for every row, a vector is read whole.  enlist of a
          * row's value stays the per-row constructor (#2735). */
-        if (whole_agg_arg_runs(agg_src_expr) &&
+        if (whole_agg_arg_runs(agg_src_expr, tbl) &&
             !(expr_calls_enlist(agg_src_expr, tbl) && expr_refs_row_column(agg_src_expr, tbl)) &&
             !(nrows == 0 && eval_fixed_runs_whole(agg_src_expr, tbl))) {
             ray_t* call = ray_list_new(2);
@@ -38868,7 +39390,6 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
         int64_t n_read = 0;
         bool column_free = false;
         bool if_rows = false;   /* edge_literal_if_rows: off the column-free route */
-        ray_unary_fn uf = (ray_unary_fn)(uintptr_t)fn_obj->i64;
         bool edge = uf == ray_first_fn || uf == ray_last_fn;
         bool empty_group_whole = nrows == 0 && !edge &&
             (expr_reads_group_whole(agg_src_expr, tbl) || helper_reads_group_whole(agg_src_expr, tbl));
@@ -38881,11 +39402,11 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
          * rows in order, as sel_compact reads them) */
         int64_t pre_rows = src_tbl ? ray_table_nrows(src_tbl)
                          : sel ? (int64_t)ray_rowsel_meta(sel)->nrows : nrows;
-        bool opaque_sum = uf == ray_sum_fn && agg_src_expr == agg_elems[1] && select_opaque_sum(val_expr, tbl);
+        uint16_t nullary_op = agg_src_expr == agg_elems[1] ? select_nullary_op(val_expr, tbl) : 0;
         if (uf == ray_count_fn && (val_expr->attrs & FV_LATE_ENLIST)) {
             src = eval_expr_whole_column_impl(expr_is_enlist_call(agg_elems[1], tbl)
                                                ? ((ray_t**)ray_data(agg_elems[1]))[1] : agg_src_expr, tbl);   /* not-a-table */
-        } else if (opaque_sum) {
+        } else if (nullary_op) {
             src = eval_expr_whole_column_impl(agg_src_expr, tbl);
         } else if (cell_r == 1 || (cell_r == 2 && (src = if_cell_direct(agg_src_expr, tbl)))) {
             column_free = true;
@@ -39088,7 +39609,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             agg_value = nrows ? temporal_reduction_f64(src) : ray_typed_null(-RAY_F64);
         /* The computed scalar represents a column. avg(atom) alone would accept any type. */
         else if (computed && uf == ray_avg_fn && src->type < 0) agg_value = agg_input_error(OP_AVG, -src->type);
-        else agg_value = opaque_sum ? select_opaque_sum_reduce(src, nrows)
+        else agg_value = nullary_op ? select_nullary_reduce(nullary_op, src, nrows)
                   : edge && !column_free ? scalar_edge_skip_nulls(src, uf == ray_last_fn) : NULL;
         if (!agg_value) agg_value = ray_sig_note(ray_fn_name(fn_obj), uf(src));
         ray_release(src);
@@ -39614,6 +40135,7 @@ static __attribute__((noinline)) ray_t* window_run(ray_t** args, int64_t n) {
                 ray_graph_free(g); ray_release(tbl);
                 return err;
             }
+            if (func_params[fi] == 0) func_params[fi] = RAY_WIN_SHIFT_ZERO;
         }
 
         /* Input column name */
@@ -43392,7 +43914,7 @@ static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
     ray_t* expanded = query_inline_helpers(expr, c->tbl);
     /* In (+ v (sum (E))) the sum reaches us alone, before the scatter. */
     ray_t* v = !expanded || RAY_IS_ERR(expanded) ? expanded
-             : c->output == SUM_OPERAND && (select_opaque_sum(expanded, c->tbl) || select_opaque_call(expanded, c->tbl))
+             : c->output == SUM_OPERAND && (select_nullary_op(expanded, c->tbl) || select_opaque_call(expanded, c->tbl))
              ? eval_agg_whole_column(expanded, c->tbl, SUM_OPERAND)
              : eval_whole_edge_skip(expanded, c->tbl);
     if (expanded && !RAY_IS_ERR(expanded)) ray_release(expanded);
@@ -48291,7 +48813,7 @@ static inline bool eval_agg_shared(ray_t* e, bool output) {
  * symbol, EVAL_AGG_RANDOM a call of rand or guid in an aggregate's argument;
  * given only beside one of them, EVAL_AGG_RANDOM_CALL a call of rand or guid
  * that no aggregate of `e` reads. Only a keyless output also asks for
- * EVAL_AGG_OPAQUE_SUM. Share the scan, keyed by that choice (#3323). */
+ * EVAL_AGG_HELPER. Share the scan, keyed by that choice (#3323). */
 static bool eval_arg_fixed(ray_t* x, ray_t* tbl, int depth);
 static int64_t eval_agg_scan_form(ray_t* e, ray_t* tbl, sum_scope_t output);
 static int64_t eval_agg_scan_walk(ray_t* e, int64_t at, void* arg) { return eval_agg_scan_form(e, (ray_t*)arg, at); }
@@ -48316,10 +48838,9 @@ static int64_t eval_agg_scan_form(ray_t* e, ray_t* tbl, sum_scope_t output) {
     } else if (fp == (const void*)ray_count_fn && e->len == 2 && eval_agg_quoted_sym(es[1], tbl) &&
                eval_agg_kind(e, tbl) == 3) {
         return EVAL_AGG_QUOTED;
-    } else if (output == SUM_OPERAND && ((fp == (const void*)ray_sum_fn && select_opaque_sum(e, tbl)) ||
+    } else if (output == SUM_OPERAND && ((fp && (f->attrs & RAY_FN_AGGR) && select_nullary_op(e, tbl)) ||
                                          select_opaque_call(e, tbl))) {
-        /* (sum (E)) has no other calls to scan. Never enter E's body. */
-        return EVAL_AGG_OPAQUE_SUM;
+        return EVAL_AGG_HELPER;
     }
     for (int64_t i = 0; i < e->len; i++)
         if (es[i] && es[i]->type == RAY_LIST)
@@ -48431,10 +48952,10 @@ static ray_t* eval_agg_repeat(const void* fp, ray_t* x, int64_t n) {
  * the `eval` gives without reading a row is read by the group's rows, as
  * the bare (count (eval V)) reads it: its count is the group's row count,
  * rows past its end read as null (#3220). */
-/* EVAL_AGG_OPAQUE: bare (sum (E)) (select_opaque_sum); EVAL_AGG_OPAQUE_CALL
+/* EVAL_AGG_OPAQUE: a nullary reduction (select_nullary_op); EVAL_AGG_OPAQUE_CALL
  * with it: a helper given an aggregate (select_opaque_call) */
 enum { EVAL_AGG_BY = 1, EVAL_AGG_KEEP_NULL = 2, EVAL_AGG_ALWAYS = 4, EVAL_AGG_ROWS = 8, EVAL_AGG_OPAQUE = 16,
-       EVAL_AGG_OPAQUE_CALL = 32 };
+       EVAL_AGG_OPAQUE_CALL = 32, EVAL_AGG_ROW_HELPER = 64 };
 /* `r`, an error noted with the call shape of the builtin `fn`, as the
  * evaluator notes one a builtin it calls raises. */
 static ray_t* eval_agg_noted(ray_t* fn, ray_t* r) {
@@ -48496,8 +49017,11 @@ static ray_t* eval_agg_form_fn(ray_t** args, int64_t n) {
     g_eval_agg_ran = up || ran;
     g_eval_reads_rows = rows_up || read_rows;
     if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
-    /* the evaluator's refusal of the generic null as an argument */
-    if (RAY_IS_NULL(x)) {
+    if (mode & EVAL_AGG_ROW_HELPER)
+        return select_row_helper_value(args[1], x, eval_agg_rows(false));
+    /* Only a nullary count accepts generic null as a cell (#3369). */
+    bool nullary = (mode & EVAL_AGG_OPAQUE) && !(mode & EVAL_AGG_OPAQUE_CALL);
+    if (RAY_IS_NULL(x) && !(nullary && f == ray_count_fn)) {
         ray_release(x);
         return eval_agg_null_arg(args[1]);
     }
@@ -48517,14 +49041,19 @@ static ray_t* eval_agg_form_fn(ray_t** args, int64_t n) {
             ray_eval_set_rows(0);
             return eval_agg_noted(args[1], r);
         }
+        if (nullary && f != ray_sum_fn && (x->type < 0 || RAY_IS_NULL(x))) {
+            r = select_nullary_reduce(agg_kernel_of_fn(args[1]), x, eval_agg_rows(mode & EVAL_AGG_BY));
+            ray_release(x);
+            ray_eval_set_rows(0);
+            return eval_agg_noted(args[1], r);
+        }
         /* a collection the `eval` gave whole: the group's rows (#3220) */
         bool sliced = count && ran && !read_rows && (mode & EVAL_AGG_ROWS) &&
                       (x->type == RAY_LIST || ray_is_vec(x));
         bool keep = (x->type >= 0 && !sliced) || x->type == -RAY_STR ||
                     (!count && (x->type == -RAY_SYM || ((mode & EVAL_AGG_KEEP_NULL) && ray_atom_is_null_fn(x))));
         int64_t rows = keep ? -1 : eval_agg_rows(mode & EVAL_AGG_BY);
-        /* Match bare (sum (E)) for rounding and type admission. If the
-         * atom is not admitted, fall through to the direct call (#3323). */
+        /* Keep sum's direct fallback for unsupported atoms (#3323). */
         if (rows >= 0 && (mode & EVAL_AGG_OPAQUE)) {
             r = select_nested_reduce(OP_SUM, x, rows);
         } else if (rows >= 0) {
@@ -48820,6 +49349,11 @@ static ray_t* eval_agg_form(ray_t* e, int kind, ray_t* x, eval_agg_ctx_t* c, int
     return out ? out : ray_error("oom", NULL);
 }
 
+static ray_t* select_row_helper_form(ray_t* e, ray_t* tbl) {
+    ray_t** es = (ray_t**)ray_data(e);
+    return eval_agg_form(e, 0, es[1], &(eval_agg_ctx_t){ .tbl = tbl }, EVAL_AGG_ROW_HELPER);
+}
+
 /* `e`, owned, with each aggregate eval_agg_scan finds an AGG form
  * (eval_agg_form_fn) over its argument, and each `eval`, rand and guid
  * noting that it ran:
@@ -48868,12 +49402,13 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c, bool count_rows, s
         const void* f = fn && (fn->type == RAY_UNARY || fn->type == RAY_BINARY) ? (const void*)(uintptr_t)fn->i64 : NULL;
         c->in_take = f && (f == (const void*)ray_take_fn || f == (const void*)ray_til_fn);
     }
-    bool opaque_call = false;
-    if (kind && scope == SUM_OPERAND &&
-        (select_opaque_sum(e, c->tbl) || (opaque_call = select_opaque_call(e, c->tbl)))) {
+    /* avg has no eval_agg_kind. Only wrap it here for an opaque operand. */
+    if (scope == SUM_OPERAND && select_nullary_op(e, c->tbl))
+        return eval_agg_form(e, kind, es[1], c, EVAL_AGG_OPAQUE);
+    if (kind && scope == SUM_OPERAND && select_opaque_call(e, c->tbl)) {
         ray_t* x = eval_agg_opaque_args(es[1], c);
         if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
-        ray_t* out = eval_agg_form(e, kind, x, c, EVAL_AGG_OPAQUE | (opaque_call ? EVAL_AGG_OPAQUE_CALL : 0));
+        ray_t* out = eval_agg_form(e, kind, x, c, EVAL_AGG_OPAQUE | EVAL_AGG_OPAQUE_CALL);
         ray_release(x);
         return out;
     }
@@ -58347,7 +58882,6 @@ static bool select_nested_inner(ray_t* a, ray_t* tbl, int depth, nested_source_t
  * that the planner may later replace by one. The column and the
  * constructor can occur on opposite sides of the arithmetic. Judge
  * purity as deep as the query text may nest. */
-enum { NESTED_NONE, NESTED_SPREAD, NESTED_ROWS };
 static int select_nested_kind(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return NESTED_NONE;
     ray_t** es = (ray_t**)ray_data(e);
@@ -58406,13 +58940,17 @@ static ray_t* select_with_free_vectors(ray_t* dict, ray_t* engine, unsigned plan
 }
 
 /* Both the written output and its expansion must be direct reductions. */
-static int select_nested_output_kind(ray_t* src, ray_t* tbl, unsigned plan, int64_t kid) {
+static int select_nested_written_kind(ray_t* src, ray_t* tbl, ray_t* written, int64_t kid) {
     int kind = select_nested_kind(src, tbl);
-    if (kind && (plan & SELECT_FREE_VECS_PLANNED)) {
-        ray_t* original = ray_dict_probe_sym_borrowed(g_fv_source, kid);
+    if (kind && written) {
+        ray_t* original = ray_dict_probe_sym_borrowed(written, kid);
         if (original && original != src && select_nested_kind(original, tbl) != kind) return NESTED_NONE;
     }
     return kind;
+}
+
+static int select_nested_output_kind(ray_t* src, ray_t* tbl, unsigned plan, int64_t kid) {
+    return select_nested_written_kind(src, tbl, plan & SELECT_FREE_VECS_PLANNED ? g_fv_source : NULL, kid);
 }
 
 static bool select_nested_spread(ray_t* e, ray_t* tbl) {
@@ -58714,6 +59252,40 @@ static ray_t* nested_bulk(ray_t* e, ray_t* tbl, int64_t nrows, int depth) {
     return z;
 }
 
+/* Whether nested_bulk takes every operand of `e` that reads a column,
+ * without evaluating anything: a numeric column of the kept rows, the
+ * arithmetic, sum, count, first and last it carries, and operands that
+ * read no column, which it evaluates once. The lone and aggregate-only
+ * outputs (#3350) take only these, so a column operand of another type,
+ * a conditional or another call stays with the row evaluator, which
+ * checks it and reports its error in order. */
+static bool nested_bulk_covers(ray_t* e, ray_t* tbl, int64_t nrows, int depth) {
+    if (!e || depth > QUERY_MAX_NEST || (e->attrs & ATTR_QUOTED)) return false;
+    if (expr_reads_no_column(e, tbl)) return true;
+    if (e->type == -RAY_SYM) {
+        if (ray_env_has_lexical_local(e->i64)) return false;
+        ray_t* col = ray_table_slot(tbl, e->i64);
+        return col && col->type > 0 && nested_bulk_type(col) && col->len == nrows;
+    }
+    if (e->type != RAY_LIST || (e->len != 2 && e->len != 3)) return false;
+    ray_t** es = ray_data(e);
+    ray_t* fn = fv_head_builtin(e, tbl);
+    if (!fn || query_head_bound(es[0]->i64)) return false;
+    if (e->len == 3)
+        return (head_is_builtin_binary(fn, ray_add_fn) || head_is_builtin_binary(fn, ray_sub_fn) ||
+                head_is_builtin_binary(fn, ray_mul_fn) || head_is_builtin_binary(fn, ray_div_fn)) &&
+               nested_bulk_covers(es[1], tbl, nrows, depth + 1) &&
+               nested_bulk_covers(es[2], tbl, nrows, depth + 1);
+    if (fn->type != RAY_UNARY) return false;
+    ray_t* x = es[1];
+    bool one = expr_is_enlist_call(x, tbl) && x->len == 2;
+    ray_t* inner = one ? ((ray_t**)ray_data(x))[1] : x;   /* not-a-table */
+    if (head_is_builtin_unary(fn, ray_first_fn) || head_is_builtin_unary(fn, ray_last_fn))
+        return one && nested_bulk_covers(inner, tbl, nrows, depth + 1);
+    return (head_is_builtin_unary(fn, ray_sum_fn) || head_is_builtin_unary(fn, ray_count_fn)) &&
+           nested_bulk_covers(inner, tbl, nrows, depth + 1);
+}
+
 static ray_t* nested_row_sum(ray_t* arg, ray_t* tbl, int64_t nrows) {
     nested_i64_t c = {0};
     if (nested_i64_term(&c, arg, tbl, nrows, 0) >= 0) {
@@ -58736,6 +59308,13 @@ static ray_t* nested_row_sum(ray_t* arg, ray_t* tbl, int64_t nrows) {
     ray_t* sum = rw_force(ray_sig_note("sum", ray_sum_fn(cells)));
     ray_release(cells);
     return sum ? sum : ray_error("oom", NULL);
+}
+
+/* #3331. sum of one DATE or TIMESTAMP value standing for the kept rows:
+ * the direct sum of the atom would return it unchanged, where the lone
+ * output refuses it. */
+static bool select_sum_absolute_time(uint16_t op, ray_t* x) {
+    return op == OP_SUM && x && !RAY_IS_ERR(x) && (x->type == -RAY_DATE || x->type == -RAY_TIMESTAMP);
 }
 
 static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrows,
@@ -58766,23 +59345,31 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
         (src == e || select_nested_kind(e, tbl) == NESTED_ROWS))
         return nested_row_sum(((ray_t**)ray_data(e))[1], tbl, nrows);   /* not-a-table */
     bool opaque = !computed && select_opaque_call(e, tbl);
-    bool opaque_sum = !computed && !opaque && select_opaque_sum(e, tbl);
-    if (!computed && !opaque && !opaque_sum && !select_arith_spread(src, tbl) &&
+    bool nullary = !computed && !opaque && select_nullary_op(e, tbl);
+    if (!computed && !opaque && !nullary && !select_arith_spread(src, tbl) &&
         (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl)))) {
         /* and under arithmetic: (+ 0 (sum (F v))) */
-        ray_t* w = select_row_helper_operands(e, tbl, nrows, false, 0);
+        ray_t* w = select_row_helper_operands(e, tbl, false, 0);
         if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
+        ray_t* h = e->type == RAY_LIST && e->len == 2 ? ((ray_t**)ray_data(e))[0] : NULL;
+        uint16_t op = h && h->type == -RAY_SYM ? agg_kernel_of_fn(agg_head_fn(h->i64)) : 0;
         ray_t* r = eval_whole_edge_skip_v(w, tbl, true);
         ray_release(w);
+        /* a helper's DATE result: sum's own error, as alone (#3331) */
+        if (select_sum_absolute_time(op, r)) {
+            int8_t t = (int8_t)-r->type;
+            ray_release(r);
+            r = ray_sig_note("sum", agg_input_error(OP_SUM, t));
+        }
         return r;
     }
-    return select_reduce_whole(e, tbl, nrows, computed, opaque, opaque_sum);
+    return select_reduce_whole(e, tbl, nrows, computed, opaque, nullary);
 }
 
-/* `opaque`: select_opaque_call(e), and `opaque_sum`: select_opaque_sum(e),
+/* `opaque`: select_opaque_call(e), and `nullary`: select_nullary_op(e),
  * as the caller classified them before the argument runs. */
 static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
-                                  bool opaque_sum) {
+                                  bool nullary) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* fn = agg_head_fn(es[0]->i64);
     ray_retain(fn);
@@ -58803,9 +59390,17 @@ static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t 
         uint16_t op = agg_kernel_of_fn(fn);
         r = NULL;
         if (computed) r = dag_type_is_temporal(-x->type) ? temporal_reduction_f64(x) : NULL;
-        else if (opaque_sum) r = select_opaque_sum_reduce(x, nrows);
-        else if (row_reduction_spreads(op)) r = select_nested_reduce(op, x, nrows);
-        else if (x->type < 0 && x->type != -RAY_STR && agg_type_admitted(op, -x->type)) {
+        else if (nullary) r = select_nullary_reduce(op, x, nrows);
+        else if (row_reduction_spreads(op)) {
+            r = select_nested_reduce(op, x, nrows);
+            /* #3331: refused as the lone output refuses it, with its
+             * message: select's for an aggregate argument, sum's own for
+             * arithmetic. */
+            if (!r && select_sum_absolute_time(op, x))
+                r = is_agg_expr(es[1])
+                  ? ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-x->type))
+                  : ray_sig_note("sum", agg_input_error(op, (int8_t)-x->type));
+        } else if (x->type < 0 && x->type != -RAY_STR && agg_type_admitted(op, -x->type)) {
             /* #3340. avg, med, min, max, first and last of one value
              * repeated over the kept rows give what they give of it once,
              * and of no rows what they give of an empty vector. */
@@ -72165,6 +72760,9 @@ typedef struct {
     bool bind;             /* the binding's judgement (bind_eval_reads_note): a
                             * list of literals builds known code (aw_list), a
                             * symbol called is dynamic (aw_call_val) */
+    bool qcount;           /* whole_agg_quoted_runs: a quoted count in a take
+                            * or a til of the text is the rows kept (#3378) */
+    bool in_take;          /* the text read is inside such a take or til */
 } aw_t;
 
 static void aw_dynamic(aw_t* w) { w->status = AW_DYNAMIC; w->stop = true; }
@@ -72435,6 +73033,8 @@ static void aw_call_val(aw_t* w, aw_val_t* f, aw_val_t** args, int64_t n, aw_sco
  * name is read; anything else is given back. */
 static void aw_eval(aw_t* w, aw_val_t* x, aw_scope_t* s) {
     if (x == AW_TOP) { aw_dynamic(w); return; }
+    bool take0 = w->in_take;
+    w->in_take = false;   /* code eval runs is not the text */
     for (int32_t i = 0; x && i < x->n && !w->stop; i++) {
         ray_t* c = x->it[i].v;
         if (!c || x->it[i].env) continue;   /* data, a lambda: itself */
@@ -72446,6 +73046,7 @@ static void aw_eval(aw_t* w, aw_val_t* x, aw_scope_t* s) {
                 aw_eval(w, aw_one(w, ((ray_t**)ray_data(vals))[k], NULL), s);
         }
     }
+    w->in_take = take0;
 }
 
 /* A lambda called with args[0..n) (n < 0: any arguments): its frame's
@@ -72467,13 +73068,16 @@ static void aw_enter(aw_t* w, ray_t* lam, ray_t* form, aw_scope_t* def, aw_val_t
     }
     if (f->walked == w->pass || w->stop) return;
     f->walked = w->pass;
+    bool take0 = w->in_take;
+    w->in_take = false;   /* a body a call runs is not the text */
     if (form) {
         for (int64_t i = 2; i < form->len && !w->stop; i++) aw_expr(w, ((ray_t**)ray_data(form))[i], f);
-        return;
+    } else {
+        ray_t* body = QBODY(lam);
+        if (!body || body->type != RAY_LIST) aw_dynamic(w);
+        else for (int64_t i = 0; i < body->len && !w->stop; i++) aw_expr(w, ((ray_t**)ray_data(body))[i], f);
     }
-    ray_t* body = QBODY(lam);
-    if (!body || body->type != RAY_LIST) { aw_dynamic(w); return; }
-    for (int64_t i = 0; i < body->len && !w->stop; i++) aw_expr(w, ((ray_t**)ray_data(body))[i], f);
+    w->in_take = take0;
 }
 
 /* The builtin `f`, not a special form, called with args[0..n) (n < 0: any)
@@ -72639,6 +73243,12 @@ static aw_val_t* aw_call(aw_t* w, ray_t* e, aw_scope_t* s) {
     for (int32_t i = 0; f && !b && i < f->n; i++)
         if (f->it[i].v && !f->it[i].env && f->it[i].v->type >= RAY_UNARY && f->it[i].v->type <= RAY_VARY &&
             (f->it[i].v->attrs & RAY_FN_SPECIAL_FORM)) { aw_dynamic(w); return AW_TOP; }
+    /* (count 'ab) in a take or a til of the text, ab no column and count
+     * the builtin whatever the code sets: the rows kept, as
+     * eval_agg_quoted_text writes it, no aggregate the code calls (#3378) */
+    if (w->qcount && w->in_take && fp == (const void*)ray_count_fn && e->len == 2 &&
+        eval_agg_kind(e, w->tbl) == 3 && eval_agg_quoted_sym(es[1], w->tbl))
+        return AW_TOP;
     /* the values a form gives, read again or not */
     if (fp == (const void*)ray_quote_fn) {
         if (e->len != 2) { aw_dynamic(w); return AW_TOP; }
@@ -72691,7 +73301,10 @@ static aw_val_t* aw_call(aw_t* w, ray_t* e, aw_scope_t* s) {
     aw_val_t** args = e->len > 1 ? aw_alloc(w, (size_t)(e->len - 1) * sizeof *args) : NULL;
     if (e->len > 1 && !args) return AW_TOP;
     w->fixed_form = NULL;
+    bool take0 = w->in_take;
+    if (w->qcount && (fp == (const void*)ray_take_fn || fp == (const void*)ray_til_fn)) w->in_take = true;
     for (int64_t i = 1; i < e->len && !w->stop; i++) args[i - 1] = aw_expr(w, es[i], s);
+    w->in_take = take0;
     /* an eval of code the text fixes: its argument read as a quote, a
      * parse of a literal string or a list of literals (aw_list) */
     if (!w->stop && fp == (const void*)ray_eval_builtin_fn && e->len == 2 && w->fixed_form == es[1]) w->fixed++;
@@ -72729,8 +73342,8 @@ static int aw_id_qcmp(const void* a, const void* b) {
  * as one, in one scope, and with `fixed` as the binding's judgement does
  * (bind_eval_reads_note). */
 static int eval_code_reads_v(ray_t* const* es, int64_t ne, ray_t* tbl, int64_t** cols, int64_t* ncols,
-                             int64_t* evals, int64_t* fixed) {
-    aw_t w = { .tbl = tbl, .bind = fixed != NULL };
+                             int64_t* evals, int64_t* fixed, bool qcount) {
+    aw_t w = { .tbl = tbl, .bind = fixed != NULL, .qcount = qcount };
     *cols = NULL;
     *ncols = 0;
     for (w.pass = 1; !w.stop; w.pass++) {
@@ -72770,7 +73383,12 @@ static int eval_code_reads_v(ray_t* const* es, int64_t ne, ray_t* tbl, int64_t**
     return status;
 }
 static int eval_code_reads(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols) {
-    return eval_code_reads_v(&e, 1, tbl, cols, ncols, NULL, NULL);
+    return eval_code_reads_v(&e, 1, tbl, cols, ncols, NULL, NULL, false);
+}
+/* eval_code_reads of an aggregate's argument whose quoted counts in a take
+ * or a til are the rows kept (whole_agg_quoted_runs) */
+static int eval_code_reads_quoted(ray_t* e, ray_t* tbl, int64_t** cols, int64_t* ncols) {
+    return eval_code_reads_v(&e, 1, tbl, cols, ncols, NULL, NULL, true);
 }
 
 /* bind_referenced_columns' judgement of (eval X), X code the text fixes:
@@ -72791,7 +73409,7 @@ static bool bind_eval_reads_note(ray_t* e, ray_t* tbl) {
     int64_t* ids = NULL;
     int64_t n = 0, evals = 0, fixed = 0;
     bool ok = b->nroots > 0 &&
-              eval_code_reads_v(b->roots, b->nroots, tbl, &ids, &n, &evals, &fixed) != AW_DYNAMIC &&
+              eval_code_reads_v(b->roots, b->nroots, tbl, &ids, &n, &evals, &fixed, false) != AW_DYNAMIC &&
               evals == fixed;
     if (ok && b->n + n > b->cap) {
         int64_t c = b->cap ? b->cap : 8;
@@ -78041,7 +78659,7 @@ enum { MARK_NONE, MARK_ALL, MARK_PATTERN, MARK_CMP, MARK_IN };
 static int builtin_mark_args(const ray_t* b, bool str_col) {
     static const char* const all[] = {
         "map", "pmap", "map-left", "map-right", "apply",
-        "fold", "fold-left", "fold-right", "fold-while", "scan", "scan-left", "scan-right",
+        "fold", "fold-left", "fold-right", "fold-while", "converge", "scan", "scan-left", "scan-right",
         "prior", "alter", "modify", "pivot", "try", "set", "let" };
     static const char* const cmp[] = { "==", "!=", "<", "<=", ">", ">=" };
     static const char* const pat[] = { "str-find" };
@@ -87596,7 +88214,7 @@ by_dict_done:
                                     ? first_empty_effect(empty_inner, eval_tbl)
                                     : at_row0 ? eval_expr_per_row_impl(expr, eval_tbl, 1)
                                     : nested ||
-                                      (nrows == 0 && expr_agg && whole_agg_out_runs(expr))   /* not run over no row (#3164) */
+                                      (nrows == 0 && expr_agg && whole_agg_out_runs(expr, eval_tbl))   /* not run over no row (#3164) */
                                     ? (RAY_UNLIKELY(one_value && expr_agg) && (col = agg_call_if_one_whole(expr, eval_tbl, nrows))
                                        ? col : select_nested_whole(dict_elems[i + 1], expr, eval_tbl, nrows, plan, kid, computed, rowop))   /* #1674, #1673, #2512 */
                                     : (whole_verb || one_value || (prior_whole && nrows > 0))

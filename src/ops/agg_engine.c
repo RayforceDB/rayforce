@@ -46,8 +46,14 @@ int64_t ray_agg_radix_wave_bytes = 0;   /* knob; 0 = heap-derived wave bound, <0
 int ray_agg_radix_spill = 0;            /* knob; 0 = by bytes, 1 = never, 2 = always, 3..6 = always with a fault */
 static bool agg_force_smallhash;    /* test hook (agg_test_force_smallhash) */
 static bool agg_no_wide_dense;      /* test hook (agg_test_no_wide_dense) */
+static bool agg_no_count_parts;     /* test hook (agg_test_no_count_parts) */
 void agg_test_force_smallhash(bool on) { agg_force_smallhash = on; }
 void agg_test_no_wide_dense(bool on) { agg_no_wide_dense = on; }
+void agg_test_no_count_parts(bool on) { agg_no_count_parts = on; }
+static _Atomic(int64_t) agg_count_parts_runs;
+int64_t ray_group_count_parts_runs(void) {
+    return atomic_load_explicit(&agg_count_parts_runs, memory_order_relaxed);
+}
 
 static _Thread_local agg_route_stats_t route_stats;
 void agg_route_reset(void) { memset(&route_stats, 0, sizeof(route_stats)); }
@@ -203,6 +209,11 @@ bool agg_v2_parallel_wide(ray_graph_t* g, ray_op_t* op, ray_t* tbl, const int8_t
         if (agg_indexed_supported(ext->agg_ops[a], t)) indexed = true;
     }
     return floating && !indexed;
+}
+
+/* Is agg a's input a U8 that stands for an I64 (ext->agg_i64_bytes)? */
+static inline bool agg_in_i64_bytes(const ray_op_ext_t* ext, uint32_t a) {
+    return a < 64 && ((ext->agg_i64_bytes >> a) & 1);
 }
 
 /* The accumulator of agg_kind over in_type for execution g: the checked
@@ -2331,7 +2342,9 @@ static bool agg_vo_init(agg_vo_t* vo, ray_graph_t* g, ray_op_ext_t* ext, ray_t* 
         ray_col_meta_t vm;
         bool vh = ext->agg_ops[a] != OP_COUNT && ie && agg_col_meta(g, tbl, ie->sym, &vm);
         int8_t in_type = vh ? vm.type : RAY_I64;
-        vo->vts[a] = agg_vt(g, ext->agg_ops[a], in_type);
+        bool i64_bytes = vh && in_type == RAY_U8 && agg_in_i64_bytes(ext, a);
+        vo->vts[a] = i64_bytes && ext->agg_ops[a] == OP_SUM ? agg_resolve_sum_u8_i64()
+                                                            : agg_vt(g, ext->agg_ops[a], in_type);
         uint32_t b = 0;
         for (; b < a; b++)
             if (vo->vts[a] && vo->vts[b] && vo->vts[b]->init != agg_alias_init &&
@@ -3962,16 +3975,35 @@ typedef struct {
     ray_t* out;
     uint32_t component;
 } agg_dense_key_emit_t;
+/* n / d for n < 2^32 by a multiply (d in [2, 2^32)): m = floor((2^64 - 1)
+ * / d) + 1 leaves an error below n / 2^64 < 1 / d, too small to cross the
+ * next multiple of d. */
+static inline uint64_t agg_div32(uint64_t n, uint64_t m) {
+    return (uint64_t)(((unsigned __int128)n * m) >> 64);
+}
 static void agg_dense_key_emit(void* raw, uint32_t wid, int64_t start, int64_t end) {
     (void)wid;
     agg_dense_key_emit_t* c = raw;
     void* data = ray_data(c->out);
+    uint32_t k = c->component;
+    const dense_plan_t* p = c->plan;
+    /* the one key of a plan is the slot itself (stride 1, range past every
+     * slot); a partitioned slab's index splits by a multiply when it and
+     * the partition length stay within 32 bits */
+    bool one = p->n_keys == 1;
+    uint64_t ps = (uint64_t)c->part_slots;
+    bool fast = c->bits && ps >= 2 && ps < ((uint64_t)1 << 32);
+    uint64_t m = fast ? UINT64_MAX / ps + 1 : 0;
     for (int64_t r = start; r < end; r++) {
         int64_t index = c->occupied[r];
-        int64_t slot = c->bits ? ((index % c->part_slots) << c->bits) + index / c->part_slots : index;
-        uint32_t k = c->component;
-        int64_t component = (slot / c->plan->strides[k]) % c->plan->ranges[k];
-        write_col_i64(data, r, agg_dense_code(c->plan, k, component), c->out->type, c->out->attrs);
+        int64_t slot;
+        if (!c->bits) slot = index;
+        else if (fast && (uint64_t)index < ((uint64_t)1 << 32)) {
+            uint64_t q = agg_div32((uint64_t)index, m);
+            slot = (int64_t)(((uint64_t)index - q * ps) << c->bits) + (int64_t)q;
+        } else slot = ((index % c->part_slots) << c->bits) + index / c->part_slots;
+        int64_t component = one ? slot : (slot / p->strides[k]) % p->ranges[k];
+        write_col_i64(data, r, agg_dense_code(p, k, component), c->out->type, c->out->attrs);
     }
 }
 
@@ -4923,6 +4955,7 @@ typedef struct {
     size_t* value2_offsets;
     char* states;
     int64_t* first;
+    uint64_t* occ;               /* count-only: the occupancy bitmap, else NULL */
     _Atomic(bool) failed;
     const agg_rr_t* rr;          /* sources; staged ones are read by range */
     const agg_view_t* whole;
@@ -5215,23 +5248,87 @@ static void agg_dense_partition_merge(void* raw, uint32_t wid, int64_t start, in
     }
 }
 
+/* Count-only partitions (every aggregate a COUNT, so a record is its group
+ * alone): a task counts its records into its partition's counters in place
+ * — no first row a slot, no per-slot init but the zeroing — and the merge
+ * adds a split partition's counters into its own, copies them to the other
+ * COUNTs and writes the partition's words of the occupancy bitmap the
+ * finish reads (part_slots is a multiple of 64 here, so a partition owns
+ * its words).  The groups and their counts are the generic reduce's. */
+static void agg_dense_partition_count_reduce(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    agg_dense_partition_ctx_t* c = raw;
+    size_t block = c->values.block, off = c->values.off[0];
+    const uint32_t* gids = (const uint32_t*)c->payload;
+    for (int64_t task = start; task < end && !agg_cancelled(); task++) {
+        const agg_dense_partition_task_t* work = &c->tasks[task];
+        char* states = c->states + (size_t)work->base * block;
+        memset(states, 0, (size_t)c->part_slots * block);
+        if (block == sizeof(int64_t)) {
+            int64_t* n = (int64_t*)states;
+            for (uint64_t at = work->begin; at < work->end; at++) n[gids[at]]++;
+        } else {
+            for (uint64_t at = work->begin; at < work->end; at++)
+                (*(int64_t*)(states + (size_t)gids[at] * block + off))++;
+        }
+    }
+}
+
+static void agg_dense_partition_count_merge(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    agg_dense_partition_ctx_t* c = raw;
+    const agg_valdesc_t* vd = &c->values;
+    size_t block = vd->block, off = vd->off[0];
+    #define CNT_AT(i) (*(int64_t*)(c->states + (size_t)(i) * block + off))
+    for (int64_t part = start; part < end; part++) {
+        int64_t dst = part * c->part_slots;
+        for (uint32_t task = 0; task < c->n_tasks; task++) {
+            const agg_dense_partition_task_t* work = &c->tasks[task];
+            if (work->part != part || work->base == dst) continue;
+            for (int64_t slot = 0; slot < c->part_slots; slot++) CNT_AT(dst + slot) += CNT_AT(work->base + slot);
+        }
+        for (uint32_t a = 1; a < vd->n_aggs; a++)
+            for (int64_t slot = 0; slot < c->part_slots; slot++)
+                *(int64_t*)(c->states + (size_t)(dst + slot) * block + vd->off[a]) = CNT_AT(dst + slot);
+        for (int64_t w = dst / 64; w < (dst + c->part_slots) / 64; w++) {
+            uint64_t bits = 0;
+            for (int b = 0; b < 64; b++) bits |= (uint64_t)(CNT_AT(w * 64 + b) != 0) << b;
+            c->occ[w] = bits;
+        }
+    }
+    #undef CNT_AT
+}
+
+/* An input field's bytes in the partition record: its native width, but
+ * eight for a U8 that stands for an I64 (`i64_bytes`, the group's
+ * agg_i64_bytes when planning, 0 for the layout itself). */
+static uint8_t agg_partition_width(const agg_desc_t* d, uint32_t f, uint64_t i64_bytes) {
+    uint32_t a = f / 2;
+    uint8_t width = f % 2 ? d->val2_esz[a] : d->val_esz[a];
+    if (!(f % 2) && width == 1 && a < 64 && ((i64_bytes >> a) & 1)) width = 8;
+    return width;
+}
+
 /* Pack each input column once, even when several unary/binary aggregates
- * consume it. Planning and execution use the same native-byte layout. */
+ * consume it. Planning and execution use the same native-byte layout,
+ * except that the plan counts a U8 standing for an I64 (i64_bytes, the
+ * group's agg_i64_bytes) at eight bytes, as the I64 would: the route is
+ * the I64 input's. */
 static size_t agg_partition_record(const agg_desc_t* d, uint32_t n,
-        size_t* x_offsets, size_t* y_offsets) {
+        size_t* x_offsets, size_t* y_offsets, uint64_t i64_bytes) {
     size_t bytes = sizeof(uint32_t);
     /* An input's identity: its plain pointer, or its staged source (one
      * source per column and table: ray_graph_bind_col deduplicates). */
     for (uint32_t f = 0; f < 2 * n; f++) {
         uint32_t a = f / 2;
         const void* data = f % 2 ? d->val2_id[a] : d->val_id[a];
-        uint8_t width = f % 2 ? d->val2_esz[a] : d->val_esz[a];
+        uint8_t width = agg_partition_width(d, f, i64_bytes);
         size_t offset = bytes;
         bool found = false;
         for (uint32_t prev = 0; data && prev < f; prev++) {
             uint32_t b = prev / 2;
             const void* other = prev % 2 ? d->val2_id[b] : d->val_id[b];
-            uint8_t size = prev % 2 ? d->val2_esz[b] : d->val_esz[b];
+            uint8_t size = agg_partition_width(d, prev, i64_bytes);
             if (other == data && size == width) {
                 if (x_offsets) offset = prev % 2 ? y_offsets[b] : x_offsets[b];
                 found = true; break;
@@ -5265,7 +5362,12 @@ static ray_t* agg_dense_partitioned(ray_t** key_cols, int64_t* key_syms, ray_op_
     uint32_t parts = agg_dense_partition_parts(workers, plan->total_slots);
     uint32_t bits = (uint32_t)__builtin_ctz(parts);
     uint32_t split_budget = sources * 4 < parts ? sources * 4 : parts;
+    /* every aggregate a COUNT and the payload the group alone: counted in
+     * place (agg_dense_partition_count_reduce) */
+    bool cnt_only = !agg_no_count_parts && agg_count32_slab(vo->vts, ext->n_aggs, rows) &&
+                    agg_partition_record(d, ext->n_aggs, NULL, NULL, 0) == sizeof(uint32_t);
     int64_t part_slots = ((plan->total_slots + parts - 1) / parts + 7) & ~INT64_C(7);
+    if (cnt_only) part_slots = (part_slots + 63) & ~INT64_C(63);
     int64_t slots = part_slots * parts;
     agg_dense_partition_ctx_t c = {
         .key = key_cols[0], .keys = key_cols, .key_data = d->key_data,
@@ -5305,7 +5407,7 @@ static ray_t* agg_dense_partitioned(ray_t** key_cols, int64_t* key_syms, ray_op_
     c.value_offsets = ray_alloc_raw((size_t)ext->n_aggs * 2 * sizeof(size_t));
     if (!c.value_offsets) goto failed;
     c.value2_offsets = c.value_offsets + ext->n_aggs;
-    c.record_size = agg_partition_record(d, ext->n_aggs, c.value_offsets, c.value2_offsets);
+    c.record_size = agg_partition_record(d, ext->n_aggs, c.value_offsets, c.value2_offsets, 0);
     c.payload = ray_alloc_raw((size_t)rows * c.record_size);
     c.tasks = ray_alloc_raw((size_t)(parts + split_budget) * sizeof(*c.tasks));
     if (!c.counts || !c.gids || !c.tasks || !c.payload) goto failed;
@@ -5337,17 +5439,18 @@ static ray_t* agg_dense_partitioned(ray_t** key_cols, int64_t* key_syms, ray_op_
         } while (begin < end);
     }
     c.states = ray_alloc_raw((size_t)(slots + extra_slots) * vo->block);
-    c.first = ray_alloc_raw((size_t)(slots + extra_slots) * sizeof(int64_t));
-    if (!c.states || !c.first) goto failed;
+    if (cnt_only) c.occ = ray_alloc_raw((size_t)(slots / 64) * sizeof(uint64_t));
+    else          c.first = ray_alloc_raw((size_t)(slots + extra_slots) * sizeof(int64_t));
+    if (!c.states || (cnt_only ? !c.occ : !c.first)) goto failed;
     ray_profile_tick("dense partition: histogram");
     ray_pool_dispatch_n(pool, agg_dense_partition_scatter, &c, sources);
     if (d->staged && (ferr = ray_scan_fail_finish(&d->fail, pool)) != NULL) goto failed;
     if (agg_cancelled()) goto failed;
     ray_profile_tick("dense partition: scattered rows");
-    ray_pool_dispatch_n(pool, agg_dense_partition_reduce, &c, c.n_tasks);
+    ray_pool_dispatch_n(pool, cnt_only ? agg_dense_partition_count_reduce : agg_dense_partition_reduce, &c, c.n_tasks);
     if (agg_cancelled() || atomic_load_explicit(&c.failed, memory_order_relaxed)) goto failed;
     ray_profile_tick("dense partition: reduced groups");
-    ray_pool_dispatch_n(pool, agg_dense_partition_merge, &c, parts);
+    ray_pool_dispatch_n(pool, cnt_only ? agg_dense_partition_count_merge : agg_dense_partition_merge, &c, parts);
     if (agg_cancelled()) goto failed;
     ray_profile_tick("dense partition: merged split partitions");
     ray_free_raw(c.counts); ray_free_raw(c.gids); ray_free_raw(c.tasks);
@@ -5356,10 +5459,13 @@ static ray_t* agg_dense_partitioned(ray_t** key_cols, int64_t* key_syms, ray_op_
     route_stats.dense_strategy = AGG_DENSE_PARTITIONED;
     route_stats.dense_tasks = c.n_tasks;
     route_stats.dense_local_slots = slots + extra_slots;
-    return agg_dense_finish(key_cols, key_syms, ext, pool, vo, d, slots, c.states, c.first, NULL, plan, part_slots, bits, ef, 0, plan, false, NULL, -1);
+    route_stats.dense_count_parts = cnt_only;
+    if (cnt_only) atomic_fetch_add_explicit(&agg_count_parts_runs, 1, memory_order_relaxed);
+    return agg_dense_finish(key_cols, key_syms, ext, pool, vo, d, slots, c.states, c.first, c.occ, plan, part_slots, bits, ef, 0, plan, false, NULL, -1);
 failed:
     ray_free_raw(c.counts); ray_free_raw(c.gids); ray_free_raw(c.tasks);
     ray_free_raw(c.payload); ray_free_raw(c.value_offsets); ray_release(c.selection_indices); ray_free_raw(c.states); ray_free_raw(c.first);
+    ray_free_raw(c.occ);
     ray_free_raw(pass_srcs);
     return ferr ? ferr : ray_error(agg_cancelled() ? "cancel" : "oom", NULL);
 }
@@ -14179,7 +14285,7 @@ static ray_t* exec_group_v2_run_keys(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             double record_size = (double)SIZE_MAX;
             ray_t* perr = NULL;
             if (agg_desc_init(&payload, g, ext, tbl, key_cols, &perr)) {
-                record_size = agg_partition_record(&payload, ext->n_aggs, NULL, NULL);
+                record_size = agg_partition_record(&payload, ext->n_aggs, NULL, NULL, ext->agg_i64_bytes);
                 agg_desc_free(&payload);
             } else if (perr) {            /* a failed column bind */
                 agg_vo_free(&vo); agg_dense_plan_free(&dp);

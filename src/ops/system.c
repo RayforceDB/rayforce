@@ -43,6 +43,7 @@
 #include "core/qlog.h"      /* g_qlog — (.sys.querylog) */
 #include "lang/callprof.h"  /* (.sys.profile) */
 #include "store/serde.h"
+#include "table/dict.h"   /* ray_sympos_t — indexed lookup in wide table remove */
 #include "store/enccol.h"
 #include "store/splay.h"
 #include "store/col.h"     /* ray_col_limit_msg: why a save refused */
@@ -1451,10 +1452,92 @@ ray_t* ray_get_fn(ray_t* dict, ray_t* key) {
     return ray_at_fn(dict, key);
 }
 
-/* (remove dict key) -- remove key from dict, return new dict */
+/* (remove dict key) or (remove table col-or-cols) -- remove key from dict or
+ * column(s) from table, returning a new dict/table. */
 ray_t* ray_remove_fn(ray_t* dict, ray_t* key) {
+    if (dict && dict->type == RAY_TABLE) {
+        int64_t ncols = ray_table_ncols(dict);
+        if (key && key->type == -RAY_SYM) {
+            if ((uint64_t)key->i64 >= ray_sym_count())
+                return ray_error("domain", "remove: invalid symbol");
+            int64_t drop_idx = -1;
+            for (int64_t c = 0; c < ncols; c++) {
+                if (ray_table_col_name(dict, c) == key->i64) { drop_idx = c; break; }
+            }
+            if (drop_idx < 0) {
+                ray_retain(dict);
+                return dict;
+            }
+            ray_t* out = ray_table_new(ncols - 1);
+            if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+            for (int64_t c = 0; c < ncols; c++) {
+                if (c == drop_idx) continue;
+                ray_t* col = ray_table_slot_idx(dict, c);
+                out = ray_table_add_col(out, ray_table_col_name(dict, c), col);
+                if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+            }
+            ray_table_carry_order_notes(out, dict);
+            return out;
+        }
+        if (!key || (key->type != RAY_SYM && key->type != RAY_LIST))
+            return ray_error("type", "remove: table column(s) must be a symbol or symbol vector");
+        int64_t dn = key->len;
+        if (dn == 0) {
+            ray_retain(dict);
+            return dict;
+        }
+        int64_t inline_ids[RAY_SYMPOS_SCAN];
+        int64_t* ids = dn <= RAY_SYMPOS_SCAN ? inline_ids
+                       : ray_alloc_raw((size_t)dn * sizeof(*ids));
+        if (!ids) return ray_error("oom", NULL);
+        ray_t* err = ray_table_read_symbols(key, "remove", ids);
+        ray_sympos_t drop_set;
+        if (!err) {
+            if (ray_sympos_init(&drop_set, dn)) {
+                for (int64_t i = 0; i < dn; i++) ray_sympos_add(&drop_set, ids[i], i);
+            } else {
+                err = ray_error("oom", NULL);
+            }
+        }
+        if (ids != inline_ids) ray_free_raw(ids);
+        if (err) return err;
+        uint8_t* dropped = (uint8_t*)ray_alloc_raw((size_t)(ncols > 0 ? ncols : 1));
+        if (!dropped) {
+            ray_sympos_free(&drop_set);
+            return ray_error("oom", NULL);
+        }
+        int64_t keep = 0;
+        for (int64_t c = 0; c < ncols; c++) {
+            uint8_t d = (uint8_t)(ray_sympos_find(&drop_set, ray_table_col_name(dict, c), NULL) >= 0);
+            dropped[c] = d;
+            if (!d) keep++;
+        }
+        ray_sympos_free(&drop_set);
+        if (keep == ncols) {
+            ray_free_raw(dropped);
+            ray_retain(dict);
+            return dict;
+        }
+        ray_t* out = ray_table_new(keep);
+        if (!out || RAY_IS_ERR(out)) {
+            ray_free_raw(dropped);
+            return out ? out : ray_error("oom", NULL);
+        }
+        for (int64_t c = 0; c < ncols; c++) {
+            if (dropped[c]) continue;
+            ray_t* col = ray_table_slot_idx(dict, c);
+            out = ray_table_add_col(out, ray_table_col_name(dict, c), col);
+            if (!out || RAY_IS_ERR(out)) {
+                ray_free_raw(dropped);
+                return out ? out : ray_error("oom", NULL);
+            }
+        }
+        ray_free_raw(dropped);
+        ray_table_carry_order_notes(out, dict);
+        return out;
+    }
     if (!dict || dict->type != RAY_DICT)
-        return ray_error("type", "remove expects a dict");
+        return ray_error("type", "remove expects a dict or table");
     ray_retain(dict);
     return ray_dict_remove(dict, key);
 }
@@ -1671,11 +1754,19 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
         { "lock-failed",     11, ray_heap_lock_failures()      },
         { "lock-skipped",    12, ray_heap_lock_skipped()       },
         { "group-perpart-runs", 18, ray_group_perpart_runs()   },
+        /* the two-pass derived-key groupings that ran fused */
+        { "dkey-fused-runs",    15, ray_derived_key_fused_runs() },
+        /* the partitioned dense groupings counted in place (COUNT only) */
+        { "group-count-parts-runs", 22, ray_group_count_parts_runs() },
         { "group-boxed-i64-runs", sizeof("group-boxed-i64-runs") - 1, ray_group_boxed_i64_runs() },
         { "asof-perpart-runs",  17, ray_asof_perpart_runs()    },
         { "sort-perpart-runs",  17, ray_sort_perpart_runs()    },
         { "window-perpart-runs", 19, ray_window_perpart_runs() },
         { "join-perpart-runs",   17, ray_join_perpart_runs()   },
+        /* left joins answered as a lookup over distinct right keys, and
+         * grouped sum / mean inputs (if c a b) taken a byte a row */
+        { "join-left-lookups",   17, (int64_t)ray_join_left_lookups },
+        { "group-if-bytes",      14, (int64_t)ray_group_if_bytes },
         { "sym-map-runs",        12, ray_string_sym_map_runs() },
         { "sym-map-row-runs",    16, ray_string_sym_map_row_runs() },
         { "sym-map-same-runs",   17, ray_string_sym_map_same_runs() },

@@ -18,21 +18,32 @@
 (at (select {r: (min (Q0)) from: t}) 'r) -- [-4]
 (at (select {r: (Q0) from: t}) 'r) -- [-4 -4 -4 -4]
 (at (select {r: (first (quote abc)) from: t}) 'r) -- [-4]
-;; Check the value and the whole result against neg without fixing the
-;; height of a helper reduction beside a literal.
+;; Beside k: 7 the helper's free global is read now, as in N (#3393):
+;; one row, [0Nl] with no kept rows, and the whole result as N's.
 (set N (fn [] (neg abc)))
 (set fq (select {r: (first (Q0)) k: 7 from: t}))
 (set mq (select {r: (min (Q0)) k: 7 from: t}))
-(distinct (at fq 'r)) -- [-4]
-(distinct (at mq 'r)) -- [-4]
+(at fq 'r) -- [-4]
+(at mq 'r) -- [-4]
+(at (select {r: (first (Q0)) k: 7 from: t where: (> v 9)}) 'r) -- [0Nl]
+(at (select {r: (min (Q0)) k: 7 from: t where: (> v 9)}) 'r) -- [0Nl]
+(at (select {r: (count (Q0)) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (sum (Q0)) k: 7 from: t}) 'r) -- [-16]
 (identical fq (select {r: (first (N)) k: 7 from: t})) -- true
 (identical mq (select {r: (min (N)) k: 7 from: t})) -- true
+(identical (select {r: (first (Q0)) k: 7 from: t where: (> v 9)}) (select {r: (first (N)) k: 7 from: t where: (> v 9)})) -- true
+(identical (select {r: (min (Q0)) k: 7 from: t where: (> v 9)}) (select {r: (min (N)) k: 7 from: t where: (> v 9)})) -- true
+(identical (select {r: (count (Q0)) k: 7 from: t}) (select {r: (count (N)) k: 7 from: t})) -- true
+(identical (select {r: (sum (Q0)) k: 7 from: t}) (select {r: (sum (N)) k: 7 from: t})) -- true
 (at (select {r: (first (quote abc)) k: 7 from: t}) 'r) -- [-4]
 (at (select {r: (first (Q0)) from: t by: k}) 'r) -- [-4 -4]
 (at (select {r: (min (Q0)) from: t by: k}) 'r) -- [-4 -4]
 (at (select {r: (first (quote abc)) from: t by: k}) 'r) -- [-4 -4]
 (set quote oq)
 (at (select {r: (first (Q0)) from: t}) 'r) -- ['abc]
+;; restored, a symbol keeps its route beside k: 7, as before (#3321)
+(at (select {r: (first (Q0)) k: 7 from: t}) 'r) -- ['abc 'abc 'abc 'abc]
+(at (select {r: (count (Q0)) k: 7 from: t}) 'r) -- [1 1 1 1]
 
 ;; before, rebound and restored in one process, through helpers the
 ;; select's plan is cached for: each time the answer of the direct call
@@ -138,5 +149,17 @@
 (identical (select {from: t r: (count (quote A)) by: k}) (select {from: t r: (count (neg A)) by: k})) -- true
 (identical (select {from: t r: (first (quote A)) by: {a: (% v 2)} where: (> v 1)}) (select {from: t r: (first (neg A)) by: {a: (% v 2)} where: (> v 1)})) -- true
 (at (select {from: t r: (first (quote [10 20 30 40]))}) 'r) -- [-10]
+;; beside k: 7 too the helper's vector is the kept rows, as inline neg A
+(identical (select {from: t r: (count (QA)) k: 7 where: (> v 1)}) (select {from: t r: (count (neg A)) k: 7 where: (> v 1)})) -- true
+(identical (select {from: t r: (first (QA)) k: 7 where: (> v 1)}) (select {from: t r: (first (neg A)) k: 7 where: (> v 1)})) -- true
+(identical (select {from: t r: (sum (QA)) k: 7 where: (> v 1)}) (select {from: t r: (sum (neg A)) k: 7 where: (> v 1)})) -- true
+(at (select {from: t r: (first (QA)) k: 7 where: (> v 1)}) 'r) -- [-20]
+;; a global number is read in place only where nothing hides its name:
+;; a column abc is read as the query's column rule reads it, as for N,
+;; and a let abc is the value the direct call reads
+(at (select {from: c r: (first (Q0)) k: 7}) 'r) -- [-1]
+(identical (select {from: c r: (first (Q0)) k: 7}) (select {from: c r: (first (N)) k: 7})) -- true
+(do (let abc 100) (Q0)) -- -100
+(distinct (at (do (let abc 100) (select {from: t r: (first (Q0)) k: 7})) 'r)) -- [-100]
 (set quote oq)
 (FA) -- ['A]
