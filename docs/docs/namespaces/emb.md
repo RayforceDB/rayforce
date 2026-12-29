@@ -40,7 +40,7 @@ Signature: `(.emb.cos-dist a b)`. Cosine distance, `1 - cos(a, b)`: lower is clo
 
 Coordinates whose squares overflow or underflow (in F64, magnitudes beyond about `1e154`, or so small that the sum of squares is below about `1e-292`) are scaled by powers of two first, so `(.emb.cos-dist [3e200 4e200] [3e200 4e200])` is `0.0`. A vector of zeros, or one with a missing coordinate, gives the answer it gives at ordinary magnitudes.
 
-A null coordinate in either vector makes the distance missing, `0Nf`, even when the other vector is all zeros; this holds in either argument order, for F32 and F64, and for each row of a column. Up to 3.6 such a pair gave `1.0`, as if the vectors were orthogonal; to get that value back, fill the missing distances, `(fill 1.0 (.emb.cos-dist col q))`. An integer null, `0Ni` or `0Nl`, is a null coordinate too, in every metric here, in `.emb.knn`, in the query of `nearest: (.emb.knn …)` and in `norm`; up to 3.6 it counted as its sentinel, about -2.1e9 for `0Ni` and -9.2e18 for `0Nl`, so `(.emb.l2-dist [0Ni 1i] [1.0 0.0])` was `2.14748e+09`, `(.emb.l2-dist [0Nl 1] [1.0 0.0])` was `9.22337e+18` and `(.emb.cos-dist [0Ni 1i] [1.0 0.0])` was `2.0`. The HNSW index, `.emb.hnsw.build` and `.emb.ann` (also under `nearest:`), still reads an integer null as its sentinel.
+A null coordinate in either vector makes the distance missing, `0Nf`, even when the other vector is all zeros; this holds in either argument order, for F32 and F64, and for each row of a column. Up to 3.6 such a pair gave `1.0`, as if the vectors were orthogonal; to get that value back, fill the missing distances, `(fill 1.0 (.emb.cos-dist col q))`. An integer null, `0Ni` or `0Nl`, is a null coordinate too, in every metric here, in `.emb.knn`, in the query of `nearest: (.emb.knn …)` and in `norm`; up to 3.6 it counted as its sentinel, about -2.1e9 for `0Ni` and -9.2e18 for `0Nl`, so `(.emb.l2-dist [0Ni 1i] [1.0 0.0])` was `2.14748e+09`, `(.emb.l2-dist [0Nl 1] [1.0 0.0])` was `9.22337e+18` and `(.emb.cos-dist [0Ni 1i] [1.0 0.0])` was `2.0`.
 
 ## `.emb.inner-prod` { #emb-inner-prod }
 
@@ -80,6 +80,12 @@ Signature: `(.emb.hnsw.build col [metric] [M] [ef_construction])`. Returns an in
 ## `.emb.ann` { #emb-ann }
 
 Signature: `(.emb.ann handle query k [ef_search])`. Returns `{_rowid, _dist}` for the approximately `k` nearest, ascending by distance. A positive `k` above the index size is treated as the number of indexed rows.
+
+For all three metrics, a null coordinate makes the distance `0Nf`, including for cosine against a zero vector. Among candidates reached by the graph, missing distances rank after all numeric distances, including infinity. Search is approximate and can return fewer than `k` rows, even when every indexed row has a null coordinate.
+
+If the **query** contains a null, every distance is `0Nf`. Search skips the graph and returns the first `k` rows in row ID order, or all eligible rows if fewer qualify. Under `nearest: (.emb.ann …)`, only rows passing `where:` count.
+
+Integer nulls (`0Ni`, `0Nl`) also count as missing in queries and newly built indexes. Older indexes stored them as numbers. Rebuild from the original column to recover those nulls.
 
 ```lisp
 (set h (.emb.hnsw.build vecs 'cosine 16 200))

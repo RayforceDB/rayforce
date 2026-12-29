@@ -63,9 +63,7 @@ static double rayvec_at_f64(ray_t* v, int64_t i) {
 }
 
 /* Copy a numeric vector into a float buffer, for the HNSW index and its
- * search.  Assumes v->len == dim.  An integer null goes in as its sentinel's
- * value, as it always has: the index compares distances as they are and has
- * no rank for a missing one, so it does not get one here (#3346). */
+ * search.  Assumes v->len == dim. */
 static void rayvec_to_floats(ray_t* v, float* dst, int32_t dim) {
     void* d = ray_data(v);
     switch (v->type) {
@@ -73,8 +71,10 @@ static void rayvec_to_floats(ray_t* v, float* dst, int32_t dim) {
         case RAY_F64: for (int32_t i = 0; i < dim; i++) dst[i] = (float)((double*)d)[i]; return;
         /* through double, as before: a direct I64 -> float cast rounds once,
          * through double twice, and the index keeps the old values */
-        case RAY_I32: for (int32_t i = 0; i < dim; i++) dst[i] = (float)(double)((int32_t*)d)[i]; return;
-        case RAY_I64: for (int32_t i = 0; i < dim; i++) dst[i] = (float)(double)((int64_t*)d)[i]; return;
+        case RAY_I32:
+        case RAY_I64:
+            for (int32_t i = 0; i < dim; i++) dst[i] = (float)rayvec_at_f64(v, i);
+            return;
         default:      for (int32_t i = 0; i < dim; i++) dst[i] = 0.0f; return;
     }
 }
@@ -1086,6 +1086,7 @@ ray_t* ray_ann_fn(ray_t** args, int64_t n) {
     for (int64_t i = 0; i < found; i++) { rd[i] = out_ids[i]; dd[i] = out_ds[i]; }
     rv->len = found;
     dv->len = found;
+    if (found > 0 && isnan(dd[found - 1])) dv->attrs |= RAY_ATTR_HAS_NULLS;
     ray_free_raw(qbuf); ray_free_raw(out_ids); ray_free_raw(out_ds);
 
     ray_t* tbl = ray_table_new(2);

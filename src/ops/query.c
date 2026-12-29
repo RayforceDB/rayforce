@@ -86260,9 +86260,7 @@ by_dict_done:
 
         /* Prepare both widths once for exact search. The select owns the
          * backing block on every exit, including errors building the plan.
-         * An integer null is a missing coordinate for the exact search, as
-         * in .emb.knn; the HNSW index has no rank for a missing distance, so
-         * .emb.ann keeps the sentinel's value (#3346). */
+         * Both searches treat integer nulls as missing coordinates. */
         if (head->i64 == knn_sym_id) {
             if (!emb_query_init(&own->exact_query, qvec, dim)) {
                 ray_release(qvec);
@@ -86287,12 +86285,14 @@ by_dict_done:
                 }
                 case RAY_I32: {
                     int32_t* s = (int32_t*)ray_data(qvec);
-                    for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
+                    for (int32_t j = 0; j < dim; j++)
+                        nearest_query_owned[j] = s[j] == NULL_I32 ? NULL_F32 : (float)s[j];
                     break;
                 }
                 case RAY_I64: {
                     int64_t* s = (int64_t*)ray_data(qvec);
-                    for (int32_t j = 0; j < dim; j++) nearest_query_owned[j] = (float)s[j];
+                    for (int32_t j = 0; j < dim; j++)
+                        nearest_query_owned[j] = s[j] == NULL_I64 ? NULL_F32 : (float)s[j];
                     break;
                 }
             }
