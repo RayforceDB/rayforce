@@ -1,0 +1,93 @@
+;; @also-unfused
+;; #3448. In a select without by:, an aggregate of a scan whose collection
+;; reorders a column, (scan F (reverse v)), or maps it by a builtin that
+;; gives an atom for an atom without being atomic ((sin v), (signum v),
+;; (not v)), reads the kept rows' vector, as beside `k: 7`, not each row's
+;; cell, which scan refused with "vec arg must be a list".
+(set t (table [v w] (list [1 2 3 4] [40 10 30 20])))
+(set C (fn [a b] (+ a b)))
+
+;; the issue: where: keeps [1 3], reverse gives [3 1], prefixes [3 4]
+(at (select {r: (sum (scan C (reverse v))) from: t where: (> w 20)}) 'r) -- [7]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse v))) from: t where: (> w 20)}) 'r) -- [7]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse v))) k: 7 from: t where: (> w 20)}) 'r) -- [7]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (asc v))) from: t where: (> w 20)}) 'r) -- [5]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (asc v))) k: 7 from: t where: (> w 20)}) 'r) -- [5]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (desc v))) from: t where: (> w 20)}) 'r) -- [7]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (desc v))) k: 7 from: t where: (> w 20)}) 'r) -- [7]
+(at (select {r: (sum (scan-left (fn [a b] (+ a b)) (asc v))) from: t where: (> w 20)}) 'r) -- [5]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) 0 (reverse v))) from: t where: (> w 20)}) 'r) -- [7]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) 0 (reverse v))) k: 7 from: t where: (> w 20)}) 'r) -- [7]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse (+ v 1)))) from: t where: (> w 20)}) 'r) -- [10]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (+ (reverse v) w))) from: t where: (> w 20)}) 'r) -- [117]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (+ (reverse v) w))) k: 7 from: t where: (> w 20)}) 'r) -- [117]
+
+;; a nested inline scan over the reversed column: second prefixes [3 7]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) (reverse v)))) from: t where: (> w 20)}) 'r) -- [10]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) (reverse v)))) k: 7 from: t where: (> w 20)}) 'r) -- [10]
+
+;; elementwise builtins that are not atomic
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (sin v))) from: t where: (> w 20)}) 'r) -- (at (select {r: (sum (scan (fn [a b] (+ a b)) (sin v))) k: 7 from: t where: (> w 20)}) 'r)
+(round (* 100 (first (at (select {r: (sum (scan (fn [a b] (+ a b)) (sin v))) from: t where: (> w 20)}) 'r)))) -- 182.0
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (signum v))) from: t where: (> w 20)}) 'r) -- [3]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (signum v))) k: 7 from: t where: (> w 20)}) 'r) -- [3]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (not v))) from: t where: (> w 20)}) 'r) -- [0]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (not v))) k: 7 from: t where: (> w 20)}) 'r) -- [0]
+
+;; no where: and a where: keeping no row
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse v))) from: t}) 'r) -- [30]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse v))) k: 7 from: t}) 'r) -- [30]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (desc v))) from: t}) 'r) -- [30]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (desc v))) k: 7 from: t}) 'r) -- [30]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (not v))) from: t}) 'r) -- [0]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (not v))) k: 7 from: t}) 'r) -- [0]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse v))) from: t where: (> w 99)}) 'r) -- [0]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse v))) k: 7 from: t where: (> w 99)}) 'r) -- [0]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (sin v))) from: t where: (> w 99)}) 'r) -- [0]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (sin v))) k: 7 from: t where: (> w 99)}) 'r) -- [0]
+
+;; a local or a global of the name, or a column of it beside such a global,
+;; keeps its own reading
+((fn [] (let reverse (fn [x] (enlist x x))) (try (at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse v))) from: t where: (> w 20)}) 'r) (fn [e] (get e 'msg))))) -- "sum: list elements must be numeric, got LIST"
+(set u (table [v w reverse] (list [1 2 3 4] [40 10 30 20] [1 1 1 1])))
+(set savedReverse reverse)
+(set savedSin sin)
+(set reverse (fn [x] (enlist x x)))
+(set sin (fn [x] (enlist x x)))
+(try (at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse v))) from: u where: (> w 20)}) 'r) (fn [e] (get e 'msg))) -- "head is not callable, got i64"
+(try (at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse v))) from: t where: (> w 20)}) 'r) (fn [e] (get e 'msg))) -- "sum: list elements must be numeric, got LIST"
+(try (at (select {r: (sum (scan (fn [a b] (+ a b)) (sin v))) from: t where: (> w 20)}) 'r) (fn [e] (get e 'msg))) -- "sum: list elements must be numeric, got LIST"
+(set reverse savedReverse)
+(set sin savedSin)
+
+;; a column of a builtin's name does not hide the builtin in head position
+;; (#2072): the call is reverse's, read whole as beside `k: 7`
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse v))) from: u where: (> w 20)}) 'r) -- [7]
+(at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse v))) k: 7 from: u where: (> w 20)}) 'r) -- [7]
+
+;; unchanged: row-built collections, a LIST column, a scan or reorder that
+;; is an output on its own, and grade/set builtins giving a row a collection
+(at (select {r: (count (scan (fn [a b] (+ a b)) (concat v v))) from: t where: (> w 20)}) 'r) -- [2]
+(at (select {r: (count (scan (fn [a b] (+ a b)) (enlist v))) from: t where: (> w 20)}) 'r) -- [2]
+(at (select {r: (count (scan (fn [a b] (+ a b)) (til v))) from: t where: (> w 20)}) 'r) -- [2]
+(set m (table [w l] (list [40 10 30 20] (list [1 2] [3] [4 5] [6]))))
+(try (at (select {r: (sum (scan (fn [a b] (+ a b)) (reverse l))) from: m where: (> w 20)}) 'r) (fn [e] (get e 'msg))) -- "sum: list elements must be numeric, got LIST"
+(at (select {r: (scan (fn [a b] (+ a b)) (reverse v)) from: t where: (> w 20)}) 'r) -- [3 4]
+(at (select {r: (reverse v) from: t where: (> w 20)}) 'r) -- [3 1]
+(try (at (select {r: (sum (scan (fn [a b] (+ a b)) (iasc v))) from: t where: (> w 20)}) 'r) (fn [e] (get e 'msg))) -- "iasc expects a vector"
+(try (at (select {r: (sum (scan (fn [a b] (+ a b)) (idesc v))) from: t where: (> w 20)}) 'r) (fn [e] (get e 'msg))) -- "idesc expects a vector"
+(try (at (select {r: (sum (scan (fn [a b] (+ a b)) (distinct v))) from: t where: (> w 20)}) 'r) (fn [e] (get e 'msg))) -- "distinct: argument must be a list, got i64"
+(try (at (select {r: (sum (scan (fn [a b] (+ a b)) (rank v))) from: t where: (> w 20)}) 'r) (fn [e] (get e 'msg))) -- "rank expects a vector"
+(try (at (select {r: (sum (scan (fn [a b] (+ a b)) (raze v))) from: t where: (> w 20)}) 'r) (fn [e] (get e 'msg))) -- "scan: vec arg must be a list, got i64"
+
+;; unchanged: beside a vector of the table's length, written or named, a
+;; row's cell is a vector, which the per-row pass scans
+(set g [1 2 3 4])
+(at (select {r: (first (scan (fn [a b] (+ a b)) (reverse (+ v [1 2 3 4])))) from: t where: (> w 20)}) 'r) -- (list [5 9 12 14])
+(at (select {r: (first (scan (fn [a b] (+ a b)) (reverse (+ v g)))) from: t where: (> w 20)}) 'r) -- (list [5 9 12 14])
+(at (select {r: (first (scan (fn [a b] (+ a b)) (+ (reverse v) [1 2 3 4]))) from: t where: (> w 20)}) 'r) -- (list [2 5 9 14])
+(at (select {r: (last (scan (fn [a b] (+ a b)) (asc (+ v [4 3 2 1])))) from: t where: (> w 20)}) 'r) -- (list [4 9 15 22])
+(at (select {r: (first (scan (fn [a b] (+ a b)) (not (> v [1 2 3 4])))) from: t where: (> w 20)}) 'r) -- (list (list true 2 3 4))
+(round (* 100 (at (select {r: (first (scan (fn [a b] (+ a b)) (sin (+ v [1 2 3 4])))) from: t where: (> w 20)}) 'r))) -- (list [91.0 105.0 29.0 -67.0])
+(try (at (select {r: (sum (scan (fn [a b] (+ a b)) (sin (+ v [1 2 3 4])))) from: t where: (> w 20)}) 'r) (fn [e] (get e 'msg))) -- "sum: list elements must be numeric, got LIST"
+(at (select {r: (first (scan (fn [a b] (+ a b)) (reverse (+ v [1 2 3 4])))) from: t}) 'r) -- (list [5 9 12 14])

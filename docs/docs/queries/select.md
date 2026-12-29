@@ -3079,7 +3079,20 @@ that an aggregate is taken of (`count`, `sum`, `first`, `last`, ...) in a
 effect, scans its collection once over the rows the query keeps when each
 row's cell of the collection is an atom, which a scan refuses: a column
 (not a LIST column), or atomic builtins over columns and atoms (`(* v 2)`,
-`(neg v)`). A collection that reads no column (`(til 3)`, `[1 2 3]`,
+`(neg v)`), or the builtins `reverse`, `asc` and `desc` and the elementwise
+`not`, `signum`, `reciprocal`, `sin`, `cos`, `tan`, `asin`, `acos` and
+`atan` over such. With `v` `[1 2 3 4]` and `w` `[40 10 30 20]`,
+`(sum (scan (fn [a b] (+ a b)) (reverse v)))` under `where: (> w 20)`
+reverses the kept `[1 3]` to `[3 1]`, scans it to `[3 4]` and gives `7`,
+alone and beside `k: 7`, where alone it raised `type: scan: vec arg must
+be a list` ([#3448](https://github.com/RayforceDB/rayforce/issues/3448));
+`asc` gives `5`. A name of these held by a local or a global other than
+the builtin keeps its earlier reading, and so does a collection that
+calls one of them beside a vector as long as the table, written or named
+(`(reverse (+ v [1 2 3 4]))`, `(+ (reverse v) [1 2 3 4])`): each row's
+cell of it is a vector, scanned row by row as before. `iasc`, `idesc`, `distinct`, `rank`
+and `raze` over a column are not read so: they still hand the scan each
+row's value, and raise as before. A collection that reads no column (`(til 3)`, `[1 2 3]`,
 `(list)`, a helper without an effect whose body is one such expression,
 `(fn [] (til 4))`, or a global or local `w` that no column names, holding a
 vector or a list) is scanned once too, even when `where:` keeps no row, as
