@@ -31,6 +31,7 @@
 #include "store/enccol.h"  /* directory twins of the zone answers */
 #include "store/encw.h"    /* ray_encw_type_summable */
 #include "mem/heap.h"
+#include "io/parquet.h"   /* ray_parquet_source_table, _dict_source_rows */
 #include "table/dict.h"
 #include "table/domain.h"
 
@@ -1931,7 +1932,16 @@ ray_t* ray_timespan_of_f64_vec(ray_t* col) {
 ray_t* ray_count_fn(ray_t* x) {
     if (ray_is_lazy(x)) AGG_LAZY(x, OP_COUNT);
     if (x->type == RAY_TABLE) return make_i64(ray_table_nrows(x));
-    if (x->type == RAY_DICT)  return make_i64(ray_dict_len(x));
+    if (x->type == RAY_DICT) {
+        /* A .parquet.scan source counts the rows it reads, from the footer;
+         * only a dict of one or two keys can be one. */
+        int64_t n = ray_dict_len(x);
+        if (n == 1 || n == 2) {
+            ray_t* scan = ray_parquet_dict_source_rows(x);
+            if (scan) return scan;
+        }
+        return make_i64(n);
+    }
     /* String atom: count = string length */
     if (ray_is_atom(x) && (-x->type) == RAY_STR)
         return make_i64((int64_t)ray_str_len(x));
@@ -2275,6 +2285,12 @@ static ray_t* edge_of_lazy(ray_t* x, bool last) {
 
 ray_t* ray_first_fn(ray_t* x) {
     if (ray_is_lazy(x)) return edge_of_lazy(x, false);
+    /* A .parquet.scan source is the table it reads: its first row. */
+    ray_t* scan = ray_parquet_source_table(x);
+    if (scan) {
+        if (RAY_IS_ERR(scan)) return scan;
+        ray_t* r = ray_first_fn(scan); ray_release(scan); return r;
+    }
     /* String first: return first char */
     if (ray_is_atom(x) && (-x->type) == RAY_STR) {
         size_t slen = ray_str_len(x);
@@ -2307,6 +2323,12 @@ ray_t* ray_first_fn(ray_t* x) {
 
 ray_t* ray_last_fn(ray_t* x) {
     if (ray_is_lazy(x)) return edge_of_lazy(x, true);
+    /* A .parquet.scan source is the table it reads: its last row. */
+    ray_t* scan = ray_parquet_source_table(x);
+    if (scan) {
+        if (RAY_IS_ERR(scan)) return scan;
+        ray_t* r = ray_last_fn(scan); ray_release(scan); return r;
+    }
     /* String last: return last char */
     if (ray_is_atom(x) && (-x->type) == RAY_STR) {
         size_t slen = ray_str_len(x);

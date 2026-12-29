@@ -519,6 +519,11 @@ and `del` refuse them with `error: reserve`. The five designated `.ipc.on.*`
 install a hook and `del` can clear it. Parameters still cannot use reserved
 names.
 
+The reservation covers dict keys under a system namespace too: the system gives
+them meaning, as a dict holding `.parquet.source` is a
+[`.parquet.scan`](../namespaces/parquet.md#parquet-scan) descriptor, so user
+dicts must not use such keys.
+
 ```text
 (set .os.foo 1)        ; error: reserve
 (let .sys.gc 99)       ; error: reserve
