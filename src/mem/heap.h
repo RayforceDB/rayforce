@@ -134,8 +134,6 @@
  * that has it.  A save of a table without it writes no note.
  * Never on the wire (RAY_SERDE_ATTR_WIRE_MASK). */
 #define RAY_ATTR_ORDER_NOTES  0x01
-/* The table's column-list aux bitmap classifies dictionary-free LIST slots. */
-#define RAY_ATTR_LIST_COLS_CLASSIFIED 0x02
 #define RAY_ATTR_GRAPH        0x02
 
 /* I64 atom carries an owning ray_hnsw_t* in its .i64 slot.

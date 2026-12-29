@@ -704,16 +704,20 @@ static test_result_t test_table_list_col_classification(void) {
     ray_t* with_dict = ray_list_append(ray_list_new(2), NULL);
     with_dict = ray_list_append(with_dict, dict);
     ray_t* tbl = ray_table_add_col(ray_table_new(1), name, ordinary);
-    TEST_ASSERT_TRUE(ray_table_list_col_excludes_dict(tbl, name, ordinary));
-    TEST_ASSERT_FALSE(ray_table_list_col_excludes_dict(tbl, name, with_dict));
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(tbl, name, ordinary, false), -1);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(tbl, name, ordinary, true), 0);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(tbl, name, ordinary, false), 0);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(tbl, name, with_dict, true), -1);
 
     ray_t* copy = ray_alloc_copy(tbl);
     TEST_ASSERT_EQ_I(ray_table_set_col_idx(copy, 0, with_dict), RAY_OK);
-    TEST_ASSERT_FALSE(ray_table_list_col_excludes_dict(copy, name, with_dict));
-    TEST_ASSERT_TRUE(ray_table_list_col_excludes_dict(tbl, name, ordinary));
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(copy, name, with_dict, false), -1);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(copy, name, with_dict, true), 1);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(copy, name, with_dict, false), 1);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(tbl, name, ordinary, true), 0);
 
     TEST_ASSERT_NOT_NULL(ray_table_cols_inplace(tbl));
-    TEST_ASSERT_FALSE(ray_table_list_col_excludes_dict(tbl, name, ordinary));
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(tbl, name, ordinary, true), -1);
     ray_release(copy);
     ray_release(tbl);
     ray_release(with_dict);

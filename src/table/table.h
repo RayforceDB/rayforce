@@ -86,8 +86,10 @@ ray_t*  ray_table_get_col_enc_idx(ray_t* tbl, int64_t idx);
 ray_t*  ray_table_slot(ray_t* tbl, int64_t name_id);
 ray_t*  ray_table_slot_idx(ray_t* tbl, int64_t idx);
 
-/* True when the exact LIST slot was classified as dictionary-free. */
-bool ray_table_list_col_excludes_dict(ray_t* tbl, int64_t sym, ray_t* col);
+/* Read the cached classification of the exact LIST slot, scanning on a
+ * miss when classify is true. Returns 1 for dictionaries, 0 for none,
+ * and -1 when unknown. */
+int ray_table_list_col_has_dict(ray_t* tbl, int64_t sym, ray_t* col, bool classify);
 
 /* The first slot of `tbl`, which must be a RAY_TABLE, read inline from its
  * {schema, cols} payload (table.c), or NULL when it has no column: for a

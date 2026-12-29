@@ -6789,13 +6789,11 @@ static ray_t* exec_binary_odd_operands(ray_op_t* op, ray_t* lhs, ray_t* rhs,
 
 static bool ew_list_has_dict(ray_graph_t* g, uint32_t input, ray_t* value) {
     if (!value || value->type != RAY_LIST) return false;
-    if (g->nodes[input].opcode == OP_SCAN) {
-        ray_op_ext_t* scan = find_ext(g, input);
-        if (scan && ray_table_list_col_excludes_dict(g->table, scan->sym, value))
-            return false;
-    }
-    ray_t** cells = ray_data(value);
     ray_t* sel = xbar_row_domain(g, value->len);
+    ray_op_ext_t* scan = g->nodes[input].opcode == OP_SCAN ? find_ext(g, input) : NULL;
+    int has_dict = scan ? ray_table_list_col_has_dict(g->table, scan->sym, value, !sel) : -1;
+    if (has_dict == 0) return false;
+    ray_t** cells = ray_data(value);
     if (sel) {
         ray_rowsel_t* sm = ray_rowsel_meta(sel);
         const uint8_t* fl = ray_rowsel_flags(sel);
@@ -6823,7 +6821,12 @@ static bool ew_list_has_dict(ray_graph_t* g, uint32_t input, ray_t* value) {
             }
         }
         if (!all_null) return false;
+        /* An all-null selection falls back to the full column so that a
+         * dictionary elsewhere still determines the result's semantics. */
+        if (has_dict < 0 && scan)
+            has_dict = ray_table_list_col_has_dict(g->table, scan->sym, value, true);
     }
+    if (has_dict >= 0) return has_dict != 0;
     for (int64_t i = 0; i < value->len; i++) {
         if (cells[i] && cells[i]->type == RAY_DICT) return true;
     }
