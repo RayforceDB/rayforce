@@ -8838,6 +8838,7 @@ typedef struct {
      * that named a source column means its global binding, as it does
      * when the helper runs as bytecode. */
     bool globals_for_source;
+    bool* keyless_local;         /* set if a keyless aggregate reads a frame value */
     bool projection;             /* walking a complete ungrouped select output */
     /* A condition written beside effects (query_if_cond_written): a free
      * global is written as its name, read when the condition runs. */
@@ -9704,10 +9705,18 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
         /* a column a helper reads, which a local of the caller would hide */
         if (lead_walk && source_col && query_local_hides(expr->i64)) return NULL;
         if (named_body && !source_col) {
-            /* A named helper's free name belongs to its global scope, not
-             * to an earlier select alias. Quote the value so a SYM or LIST
-             * constant cannot be reinterpreted as a column or a call. */
-            ray_t* value = ray_env_get_global(expr->i64);
+            /* A keyless aggregate substitutes a value before the DAG can
+             * resolve it. Read the frame visible to the helper here too,
+             * skipping the caller's private locals (#3411). A nonnumeric
+             * binding must still hide the global. */
+            ray_t* value = scope && scope->keyless_local ? ray_env_get_lexical_local_callee(expr->i64) : NULL;
+            if (value && (RAY_IS_ERR(value) || ray_is_lazy(value))) return NULL;
+            if (value) {
+                *scope->keyless_local = true;
+                /* g_inline_quoted tracks substituted globals only. */
+                return query_quote_value(value);
+            }
+            value = ray_env_get_global(expr->i64);
             if (!value && RAY_UNLIKELY(g_inline_dotted_globals) && ray_sym_is_dotted(expr->i64)) {
                 /* where the by: alias route writes a helper in place, a
                  * member path of a global dict (my.U) is written as it
@@ -38846,14 +38855,14 @@ static ray_t* select_helper_reduced(ray_t* e, ray_t* tbl, ray_t* written, int64_
 static ray_t* select_dict_with_from(ray_t* dict, ray_t* tbl);
 static ray_t* query_dict_upsert_key(ray_t* d, ray_t* k, ray_t* v);
 
-/* Is `x` a number written out: an atom that is no text, symbol or generic
- * null, or an atomic builtin's call of such numbers, whose value is so
- * one such atom?  Text and symbols keep their route (#3321).  A free
- * global the expansion read is written as (quote value), with the
- * query's own quote object or the name quote still bound to the builtin:
- * a number so wrapped is that number, as read now (#3393).  A vector or
- * any other value keeps its route. */
-static bool keyless_const_number(ray_t* x, ray_t* tbl, int depth) {
+/* A number written out, possibly wrapped in quote (#3393), or atomic
+ * calls over such numbers. When the helper read a frame value (#3411),
+ * keep quoted operands of those calls even when nonnumeric: the ordinary
+ * reduction then aligns vectors with kept rows or raises the operand's
+ * type error. An atomic call on atoms can give a scalar even for
+ * text or symbol arguments. Count folds that result as a row value.
+ * Bare text and symbol helpers keep their own route (#3321). */
+static bool keyless_const_expr(ray_t* x, ray_t* tbl, int depth, bool* scalar) {
     if (!x || depth > 32 || RAY_IS_NULL(x) || (x->attrs & ATTR_QUOTED)) return false;
     if (x->type < 0) return x->type != -RAY_STR && x->type != -RAY_SYM;
     if (x->type != RAY_LIST || x->len < 2) return false;
@@ -38861,15 +38870,20 @@ static bool keyless_const_number(ray_t* x, ray_t* tbl, int depth) {
     ray_t* h = xs[0];
     if (x->len == 2 && (value_fn_head(h) || (lit_is_quote_head(h) && !query_head_bound(h->i64) &&
                                             !ray_env_has_lexical_local(h->i64) &&
-                                            !query_head_col_hides(tbl, h->i64))))
-        return xs[1] && xs[1]->type < 0 && keyless_const_number(xs[1], tbl, depth + 1);
+                                            !query_head_col_hides(tbl, h->i64)))) {
+        ray_t* v = xs[1];
+        if (v && v->type < 0 && keyless_const_expr(v, tbl, depth + 1, NULL)) return true;
+        if (!scalar || !v || (!depth && !ray_is_vec(v))) return false;
+        if (!ray_is_atom(v)) *scalar = false;
+        return true;
+    }
     if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
         ray_env_has_lexical_local(h->i64) || query_head_col_hides(tbl, h->i64)) return false;
     ray_t* fn = ray_env_get_head(h->i64);
     if (!fn || RAY_IS_ERR(fn) || (fn->type != RAY_UNARY && fn->type != RAY_BINARY) ||
         !(fn->attrs & RAY_FN_ATOMIC) || (fn->attrs & RAY_FN_SPECIAL_FORM)) return false;
     for (int64_t i = 1; i < x->len; i++)
-        if (!keyless_const_number(xs[i], tbl, depth + 1)) return false;
+        if (!keyless_const_expr(xs[i], tbl, depth + 1, scalar)) return false;
     return true;
 }
 
@@ -38887,7 +38901,7 @@ static ray_t* keyless_rebound_quote_read(ray_t* x, ray_t* tbl) {
         quote_name_builtin(h->i64) || !g || g->type != -RAY_SYM || (g->attrs & ATTR_QUOTED) ||
         ray_env_has_lexical_local(g->i64) || tbl_has_col(tbl, g->i64)) return x;
     ray_t* v = ray_env_get_global(g->i64);
-    if (!v || v->type >= 0 || !keyless_const_number(v, tbl, 1)) return x;
+    if (!v || v->type >= 0 || !keyless_const_expr(v, tbl, 1, NULL)) return x;
     ray_t* q = query_quote_value(v);
     if (!q) { ray_release(x); return NULL; }
     ray_t* out = ray_list_new(2);
@@ -38900,8 +38914,8 @@ static ray_t* keyless_rebound_quote_read(ray_t* x, ray_t* tbl) {
 }
 
 /* A keyless output with each aggregate of a helper call whose expansion
- * is a number written out (keyless_const_number), pure, reading no column
- * and calling no aggregate, written as the aggregate of that expansion:
+ * passes keyless_const_expr, is pure, reads no column
+ * and calls no aggregate, written as the aggregate of that expansion:
  * (sum (H)) with H (fn [] 5) is (sum 5), one value standing for each
  * kept row, alone as beside k: 7 or under arithmetic (#3321).  A count
  * of it keeps counting the kept rows (QUERY_COUNT_ROWS), as (count (H))
@@ -38929,7 +38943,9 @@ static ray_t* keyless_const_helper_agg_walk(ray_t* e, ray_t* tbl, int depth, int
             ray_retain(e);
             return e;
         }
-        ray_t* x = query_inline_helpers(a, tbl);
+        bool local = false;
+        query_inline_scope_t scope = { .keyless_local = &local };
+        ray_t* x = query_inline_helpers_in(a, tbl, &scope);
         if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
         if (x != a) {
             ray_t* r = keyless_rebound_quote_read(x, tbl);
@@ -38937,7 +38953,8 @@ static ray_t* keyless_const_helper_agg_walk(ray_t* e, ray_t* tbl, int depth, int
             if (!r) return ray_error("oom", NULL);
             x = r;
         }
-        if (x == a || query_expr_has_helper(x) || !keyless_const_number(x, tbl, 0) ||
+        bool scalar = true;
+        if (x == a || query_expr_has_helper(x) || !keyless_const_expr(x, tbl, 0, local ? &scalar : NULL) ||
             expr_contains_agg(x) || !expr_reads_no_column(x, tbl) || !query_expr_effect_free(x)) {
             ray_release(x);
             ray_retain(e);
@@ -38949,7 +38966,7 @@ static ray_t* keyless_const_helper_agg_walk(ray_t* e, ray_t* tbl, int depth, int
         ray_release(x);
         if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
         out->attrs = e->attrs;
-        if (resolve_agg_opcode(h->i64) == OP_COUNT) out->attrs |= QUERY_COUNT_ROWS;
+        if (scalar && resolve_agg_opcode(h->i64) == OP_COUNT) out->attrs |= QUERY_COUNT_ROWS;
         (*n)++;
         return out;
     }
