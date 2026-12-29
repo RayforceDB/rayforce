@@ -767,13 +767,17 @@ Over groups 300, 100 and 200 `(fn [x] (reverse (+ x [10 20 30])))` gives
 another length is the `length` error, as written
 ([#2150](https://github.com/RayforceDB/rayforce/issues/2150)). The planner
 writes such a helper in place, its free names the globals they name, so a
-column of the same name does not capture one. A helper it does not write in
-place keeps its route, as before: read once over the groups, one with
-statements before its value, an `if`, a `try`, a cast or an effect in a
-`do`, one called beside a `let` of a name its body reads, and one whose
-collection a builtin makes, which a group reads whole as written,
-`(fn [x] (+ (asc x) (til 3)))` and `(fn [x] (+ (asc x) (at [10 20] 0)))`,
-which gives `[110 210 310]`; and a closure is each group's direct call
+column of the same name does not capture one. Pure multi-statement
+`let`-sequence helpers in numeric code are also inlined and lowered as bulk
+expressions; callers who want per-row results from a length-changing expression
+should write `(map F v)`. A helper the planner still does not inline keeps its
+route, as before: read once over the groups — those using order- or
+shape-dependent verbs, comparisons in `let` initializers, non-`let` statements,
+an `if`, a `try`, a cast or an effect in a `do`, one called beside a `let` of a
+name its body reads, and one whose collection a builtin makes, which a group
+reads whole as written, `(fn [x] (+ (asc x) (til 3)))` and
+`(fn [x] (+ (asc x) (at [10 20] 0)))`, which gives `[110 210 310]`; and a
+closure in a projection is each group's direct call
 ([#2202](https://github.com/RayforceDB/rayforce/issues/2202)).
 
 A `where:` clause is applied first, so the verb only sees the surviving rows.
@@ -830,9 +834,17 @@ whole table's ranks, not the running sum of each group's ranks.
 
 Without `by:` the verb also reads the whole column when it sits under a call
 (`(+ 1 (reverse v))`) or is the last form of a `do`, as it does in `update` and
-under `by:`. A helper the planner does not inline (one whose body has more than one
-statement, `(fn [x] (let y 1) (reverse x))`, named or written in place as a
-lambda literal) is called with the column, not a row, when its body applies a
+under `by:`. Pure multi-statement `let`-sequence helpers in numeric code
+(without order- or shape-dependent verbs or comparisons in `let` initializers)
+are now inlined and lowered as bulk expressions, matching single-expression
+helpers: a length-changing expression such as
+`(fn [x] (let y (+ x 1)) (+ y [1 2]))` evaluates over the whole column and
+raises `length` when column lengths differ; callers who want the old per-row
+results should write `(map F v)`. A helper the planner does not inline (one
+using order- or shape-dependent verbs such as
+`(fn [x] (let y 1) (reverse x))`, comparisons in `let` initializers, effects,
+or a closure in a projection — named or written in place as a lambda literal) is
+called with the column, not a row, when its body applies a
 whole-column verb to its argument: to a parameter, or to a value the body
 derives from one through `let`s and calls (the latest `let` of a name decides,
 so a parameter rebound to a constant no longer counts, nor does a name rebound
@@ -853,8 +865,10 @@ or a scan, or as the head of the call: `(callf (fn [q] (sum q)) h)` and
 `((fn [z] (let q 1) (sum h)) 0)` run once, as outside a query. In a `select`
 projection such a helper receives the whole column (the rows `where:` keeps),
 as it does in `update` and under `by:`, so it gives what the verb written in
-place gives; an effect in it happens once, not once per row. Otherwise the
-helper keeps its per-row call, and a verb in it sees one cell: a
+place gives; an effect in it happens once, not once per row. Otherwise a
+helper the planner does not inline (one using order- or shape-dependent verbs,
+comparisons in `let` initializers, effects, or a closure in a projection) keeps
+its per-row call, and a verb in it sees one cell: a
 verb only reached through an `if` arm whose test reads a row, a verb applied
 to a constant or a global (`(fn [x] (let k (reverse [1 2])) (+ x (count k)))`
 adds 2 to each row's cell), a verb passed in as an argument, a lambda taken
