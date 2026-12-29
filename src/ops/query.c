@@ -37687,6 +37687,71 @@ static bool keyless_scan_column(ray_t* e, ray_t* tbl, int64_t nrows, ray_t** out
            (keyless_scan_no_column(es[e->len - 1], tbl) && (e->len == 3 || keyless_scan_no_column(es[2], tbl)));
 }
 
+static int row_globals_of(ray_t* e, ray_t* tbl, ray_t** out, int cap, bool arms);
+static ray_t* row_globals_subst(ray_t* e, ray_t* tbl, ray_t* const* syms, const int64_t* names, int n);
+static ray_t* scalar_edge_keep_rows(ray_t* src, int64_t nrows, ray_t* sel);
+
+/* `e`, a scan keyless_scan_column reads once, whose collection reads
+ * elementwise a vector as long as the rows before the where: (`src_tbl`,
+ * whose rows `sel` keeps), `(scan + (+ v [10 20 30]))`: that vector is a
+ * column of the table it was written against, as beside `k: 7`, where the
+ * fallback binds it so (select_fallback_row_vecs, #2443).  Each such vector
+ * at the kept rows, a private column of the kept table `tbl`, and the scan
+ * with the collection reading it, into *out_tbl (owned).  Read over the kept
+ * rows, the vector as written raised length, 2 against 3 (#3424).  Only the
+ * collection: the callback and an initial value are left as written.  A
+ * vector of another length (the kept rows', or none) is no column and stays
+ * the value it is, its answer or its length error as before.  NULL when
+ * there is no such vector or the scan is not read once. */
+static ray_t* keyless_scan_kept_rows(ray_t* e, ray_t* tbl, ray_t* src_tbl, ray_t* sel, ray_t** outs, int64_t nouts,
+                                     ray_t** out_tbl) {
+    *out_tbl = NULL;
+    if (!sel || !src_tbl || src_tbl->type != RAY_TABLE || !e || e->type != RAY_LIST ||
+        (e->attrs & ATTR_QUOTED) || (e->len != 3 && e->len != 4))
+        return NULL;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return NULL;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return NULL;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (f != (const void*)ray_scan_fn && f != (const void*)ray_scan_left_fn && f != (const void*)ray_scan_right_fn)
+        return NULL;
+    ray_t* x = ((ray_t**)ray_data(e))[e->len - 1];
+    if (!x || x->type != RAY_LIST || !expr_holds_vector_const(x, tbl)) return NULL;
+    int64_t sn = ray_table_nrows(src_tbl);
+    ray_t* vecs[16];
+    int n = row_globals_of(x, src_tbl, vecs, 16, false);
+    if (n <= 0 || n >= 16) return NULL;
+    ray_t* base = tbl;
+    ray_retain(base);
+    int64_t names[16];
+    int64_t k = 0;
+    for (int i = 0; i < n; i++) {
+        do { names[i] = query_hidden_id(QH_IFCOL, k++); } while (tbl_has_col(base, names[i]));
+        ray_retain(vecs[i]);
+        ray_t* col = scalar_edge_keep_rows(vecs[i], sn, sel);
+        if (!col || RAY_IS_ERR(col)) { ray_release(base); return col ? col : ray_error("oom", NULL); }
+        base = ray_table_add_col(base, names[i], col);
+        ray_release(col);
+        if (!base || RAY_IS_ERR(base)) return base ? base : ray_error("oom", NULL);
+    }
+    ray_t* xs = row_globals_subst(x, src_tbl, vecs, names, n);
+    if (!xs || RAY_IS_ERR(xs)) { ray_release(base); return xs ? xs : ray_error("oom", NULL); }
+    ray_t* es = ray_alloc_copy(e);
+    if (es && !RAY_IS_ERR(es)) es = ray_list_set(es, e->len - 1, xs);
+    ray_release(xs);
+    if (!es || RAY_IS_ERR(es)) { ray_release(base); return es ? es : ray_error("oom", NULL); }
+    /* over no kept row as over some: the vector's kept rows are none, the
+     * collection empty, as beside `k: 7` */
+    if (!keyless_scan_column(es, base, 1, outs, nouts)) {
+        ray_release(es);
+        ray_release(base);
+        return NULL;
+    }
+    *out_tbl = base;
+    return es;
+}
+
 static ray_t* scalar_edge_src_run(ray_t* e, ray_t* tbl, int64_t nrows, bool spread, bool computed_reduction,
                                   bool elementwise) {
     /* eval_expr_whole_column_impl, the DAG tried before the evaluator over
@@ -39940,11 +40005,25 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
                                               helper_reads_group_whole(agg_src_expr, tbl));
             bool vconst = sel && expr_holds_vector_const(agg_src_expr, tbl) &&
                           expr_vconst_on_rows(agg_src_expr, tbl, true, 0);
+            ray_t* kept_tbl = NULL;
+            ray_t* kept_scan = !vconst && !empty_whole
+                             ? keyless_scan_kept_rows(agg_src_expr, tbl, src_tbl, sel, dict_elems, i, &kept_tbl)
+                             : NULL;
             if (vconst) {
                 if (src_tbl) {
                     int64_t sn = ray_table_nrows(src_tbl);
                     src = scalar_edge_src_whole(agg_src_expr, src_tbl, sn, spread, computed);
                     if (src) src = scalar_edge_keep_rows(src, sn, sel);
+                }
+            } else if (kept_scan) {
+                /* a scan whose collection reads a vector as long as the
+                 * rows before the where:, at the kept rows, once, as
+                 * beside `k: 7` (keyless_scan_kept_rows, #3424) */
+                if (RAY_IS_ERR(kept_scan)) src = kept_scan;
+                else {
+                    src = scalar_edge_src_run(kept_scan, kept_tbl, nrows, spread, computed, false);
+                    ray_release(kept_scan);
+                    ray_release(kept_tbl);
                 }
             } else if (!empty_whole && (edge || !expr_calls_enlist(agg_src_expr, tbl))) {
                 /* enlist stays the per-row constructor it is in a query,

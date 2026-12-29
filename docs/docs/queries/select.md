@@ -3046,6 +3046,20 @@ and `4`, where they gave `0Nl`, `0Nl` and `0`; over an empty collection
 `0Nl` and `count` is `0`, where each row used to get its own empty scan:
 `(list [])`, and a count of the rows.
 
+A vector as long as the table that such a scan's collection reads
+elementwise, `[10 20 30]` in `(scan + (+ v [10 20 30]))` or a global `W`
+holding it, is read at the rows `where:` keeps, as a column is and as
+beside `k: 7`, and the scan runs once over them. With `v` `[1 2 3]`,
+under `where: (> v 1)` the collection is `[22 33]`, its scan `[22 55]`, so
+`first`, `last` and `sum` give `22`, `55` and `77`; under `where: (!= v 2)`
+the scan is `[11 44]` and `sum` gives `55`; when `where:` keeps no row the
+scan is empty: `sum` is `0`, `first` `0Nl`. Without `k: 7` this raised
+`length`, `2` against `3`
+([#3424](https://github.com/RayforceDB/rayforce/issues/3424)). A vector of
+another length is read as written: `[10 20]` under `(> v 1)` gives `47`,
+and `[10 20 30 40]` raises `length`, in both layouts. A collection reading
+no column, such as `(+ [1 2 3] [10 20 30])`, is scanned whole as above.
+
 **Migration for `count (enlist v)` ([#3179](https://github.com/RayforceDB/rayforce/issues/3179)).**
 Without `by:`, `(count (enlist v))` as a `select` output beside a scalar
 or column, or as an `update` value, used to give `1`. It now counts kept
