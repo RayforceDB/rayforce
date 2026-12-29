@@ -10362,8 +10362,14 @@ typedef struct eval_outer_s {
     struct eval_outer_s* parent;
     int32_t depth;
     bool read;
+    ray_vm_t* vm;
+    ray_t* callback_block;
 } eval_outer_t;
 static _Thread_local eval_outer_t* g_eval_outer;
+
+ray_t** ray_query_callback_spare(void) {
+    return g_eval_outer && g_eval_outer->vm == __VM ? &g_eval_outer->callback_block : NULL;
+}
 
 void ray_query_eval_bound_read(int32_t frame) {
     if (g_active_query_group_idx && frame + 1 == g_active_query_group_depth) g_eval_reads_rows = true;
@@ -26552,7 +26558,7 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
         edged = text;
     }
     eval_once_t* once_up = g_eval_once;
-    eval_outer_t outer = { g_eval_outer, g_active_query_group_depth, g_eval_reads_rows };
+    eval_outer_t outer = { g_eval_outer, g_active_query_group_depth, g_eval_reads_rows, __VM, NULL };
     g_eval_outer = &outer;
     g_eval_reads_rows = false;
     g_eval_once = &once;
@@ -26567,6 +26573,7 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
     g_eval_once = once_up;
     g_eval_reads_rows = outer.read;
     g_eval_outer = outer.parent;
+    if (outer.callback_block) ray_free(outer.callback_block);
     group_reads_free(cache.reads);
     if (edged && !RAY_IS_ERR(edged)) ray_release(edged);
     eval_once_free(&once);

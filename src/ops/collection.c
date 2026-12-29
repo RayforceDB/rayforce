@@ -1725,6 +1725,43 @@ static inline ray_t* call_fn2_elem(ray_t* fn, ray_t* left, ray_t* right, int ele
     return elem_is_left ? call_fn2_view_l(fn, left, right, slot, dp) : call_fn2_view_r(fn, left, right, slot, dp);
 }
 
+/* A compiled caller already occupies the VM's execution area. Lend the
+ * iterator one area for all its calls, with the usual busy guard for
+ * reentry. Restore the caller even on cancellation or a callback error. */
+typedef struct {
+    void* saved;
+    ray_t* block;
+} callback_area_t;
+
+static inline void restore_callback_area(callback_area_t* area) {
+    if (!area->block) return;
+    __VM->exec_area = area->saved;
+    __VM->exec_busy = true;
+    ray_t** spare = ray_query_callback_spare();
+    if (spare && !*spare) *spare = area->block;
+    else ray_free(area->block);
+}
+
+/* Private compilation takes about four interpreted calls. Require enough
+ * calls to amortize it even for a fresh lambda in every group (#3418). */
+static inline callback_area_t prepare_callback(ray_t* fn, int64_t calls) {
+    callback_area_t area = {0};
+    if (RAY_UNLIKELY(calls >= QUERY_CALLBACK_MIN_CALLS && fn->type == RAY_LAMBDA && LAMBDA_CAPQ(fn)) &&
+        ray_prepare_query_callback(fn, calls) && __VM->exec_busy) {
+        /* Remove the block while in use so reentry cannot alias it. */
+        ray_t** spare = ray_query_callback_spare();
+        ray_t* block = spare && *spare ? *spare : ray_alloc(sizeof(ray_exec_t));
+        if (spare) *spare = NULL;
+        if (block && !RAY_IS_ERR(block)) {
+            area.saved = __VM->exec_area;
+            area.block = block;
+            __VM->exec_area = ray_data(block);
+            __VM->exec_busy = false;
+        }
+    }
+    return area;
+}
+
 ray_t* ray_map_fn(ray_t** args, int64_t n) {
     if (n < 2 || n > 3) return ray_error("domain", "map: requires 2 or 3 args (fn and vec, or fn, val and vec), got %lld", (long long)n);
     for (int64_t i = 0; i < n; i++)
@@ -1754,6 +1791,8 @@ ray_t* ray_map_fn(ray_t** args, int64_t n) {
         ray_t* w = map_whole(fn, coll, len);
         if (w) return w;
     }
+    callback_area_t area __attribute__((cleanup(restore_callback_area))) =
+        prepare_callback(fn, len);
     ray_t* result = NULL;
     ray_dup_copy_t dup;
     ray_dup_copy_begin(&dup);
@@ -2132,6 +2171,8 @@ ray_t* ray_fold_fn(ray_t** args, int64_t n) {
         acc = args[1];
         start = 0;
     }
+    callback_area_t area __attribute__((cleanup(restore_callback_area))) =
+        prepare_callback(fn, len - start);
     for (int64_t i = start; i < len; i++) {
         if (WALK_CANCELLED(i)) { ray_release(acc); return WALK_CANCEL_ERR(); }
         int owned = 0;
@@ -2416,6 +2457,8 @@ ray_t* ray_scan_fn(ray_t** args, int64_t n) {
     if (len == 0) return result;
     ray_t** out = (ray_t**)ray_data(result);
 
+    callback_area_t area __attribute__((cleanup(restore_callback_area))) =
+        prepare_callback(fn, len - (init ? 0 : 1));
     if (init) {
         int owned = 0;
         ray_t* elem = iter_elem(coll, 0, &owned);

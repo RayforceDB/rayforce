@@ -20023,6 +20023,123 @@ static test_result_t test_col_private_sym_cell(void) {
     PASS();
 }
 
+#ifdef DEBUG
+/* A query literal retains its captures, but an independent callback need
+ * not replay them on each call. Exercise the very same object across a
+ * global rebind and a different source table. */
+static test_result_t test_query_callback(void) {
+    ray_t* t = ray_eval_str("(table [v] (list [1 2]))");
+    ray_t* other = ray_eval_str("(table [v cb3418] (list [1 2] [3 4]))");
+    TEST_ASSERT_TRUE(t && t->type == RAY_TABLE && other && other->type == RAY_TABLE);
+    ray_t* op = ray_eval_str("(set cb3418 +)");
+    TEST_ASSERT_TRUE(op && !RAY_IS_ERR(op));
+    ray_release(op);
+    TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
+    ray_t* v = ray_i64(3);
+    TEST_ASSERT_EQ_I(ray_env_set_query_local(ray_sym_intern("v", 1), v), RAY_OK);
+    ray_t* fn = ray_eval_str("(fn [a b] (cb3418 a b))");
+    TEST_ASSERT_TRUE(fn && fn->type == RAY_LAMBDA);
+    ray_t* cap = LAMBDA_CLOSURE(fn);
+    uint32_t serial = LAMBDA_CAPQ(fn);
+    TEST_ASSERT_TRUE(cap && serial);
+    ray_t* saved = g_active_query_table;
+    /* Five calls just exceed the old warmup. Even nineteen calls don't
+     * justify scanning two thousand columns for a fresh group. */
+    ray_t* wide = ray_eval_str("(table (as 'SYM (map (fn [i] (concat \"c\" (as 'STR i))) (til 2000)))"
+                               " (map (fn [i] (til 2)) (til 2000)))");
+    TEST_ASSERT_TRUE(wide && wide->type == RAY_TABLE);
+    for (int i = 0; i < 2; i++) {
+        ray_t* xs = ray_eval_str(i ? "(til 20)" : "(til 6)");
+        ray_t* fold[] = {fn, xs};
+        uint64_t before = ray_env_closure_stats_for_test.replays;
+        g_active_query_table = i ? wide : t;
+        ray_t* r = ray_fold_fn(fold, 2);
+        g_active_query_table = saved;
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_I64);
+        TEST_ASSERT_EQ_I(r->i64, i ? 190 : 15);
+        TEST_ASSERT_TRUE(!LAMBDA_CONSTS(fn));
+        TEST_ASSERT_EQ_U(ray_env_closure_stats_for_test.replays, before + (i ? 19 : 5));
+        ray_release(r);
+        ray_release(xs);
+    }
+    ray_release(wide);
+    ray_t* xs = ray_eval_str("[1 1 1 1 1 1 1 1 2 3]");
+    ray_t* fold[] = {fn, xs};
+    ray_t* first = NULL;
+    for (int i = 0; i < 4; i++) {
+        if (i == 2) {
+            op = ray_eval_str("(set cb3418 *)");
+            TEST_ASSERT_TRUE(op && !RAY_IS_ERR(op));
+            ray_release(op);
+        }
+        g_active_query_table = i == 3 ? other : t;
+        uint64_t before = ray_env_closure_stats_for_test.replays;
+        ray_t* r = ray_fold_fn(fold, 2);
+        g_active_query_table = saved;
+        /* Hold one reference across the rebind to distinguish reuse from
+         * a fresh allocation at the same address, then check eviction. */
+        if (i == 0) {
+            first = LAMBDA_CONSTS(fn);
+            TEST_ASSERT_TRUE(first && first->type == RAY_LAMBDA && LAMBDA_IS_COMPILED(first));
+            ray_retain(first);
+        }
+        if (i == 1) {
+            TEST_ASSERT_TRUE(LAMBDA_CONSTS(fn) == first);
+            /* A warm copy must still respect the caller's remaining depth. */
+            int32_t depth = __VM->eval_depth;
+            __VM->eval_depth = 512;
+            g_active_query_table = t;
+            ray_t* err = ray_fold_fn(fold, 2);
+            g_active_query_table = saved;
+            __VM->eval_depth = depth;
+            TEST_ASSERT_TRUE(err && RAY_IS_ERR(err));
+            TEST_ASSERT_TRUE(strcmp(ray_err_code(err), "limit") == 0);
+            TEST_ASSERT_TRUE(strcmp(ray_err_msg(err), "eval depth exceeded") == 0);
+            ray_error_free(err);
+        }
+        if (i == 2) TEST_ASSERT_EQ_I(ray_atomic_load(&first->rc), 1);
+        if (i == 3) TEST_ASSERT_TRUE(!LAMBDA_CONSTS(fn));
+        TEST_ASSERT_EQ_U(ray_env_closure_stats_for_test.replays, before + (i == 3 ? 9 : i == 1 ? 1 : 0));
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == -RAY_I64);
+        TEST_ASSERT_EQ_I(r->i64, i < 2 ? 13 : 6);
+        ray_release(r);
+        TEST_ASSERT_EQ_U(LAMBDA_CAPQ(fn), serial);
+        TEST_ASSERT_TRUE(LAMBDA_CLOSURE(fn) == cap);
+        TEST_ASSERT_TRUE(!LAMBDA_IS_COMPILED(fn));
+    }
+    ray_release(first);
+    ray_release(fn);
+
+    const char* dependent[] = {
+        "(fn [x] (+ x v))", "(fn [x] (let y x) y)",
+        "(fn [x] (if (> x 0) x 0))", "(fn [x] (set hit3418 x))"
+    };
+    for (size_t i = 0; i < sizeof dependent / sizeof *dependent; i++) {
+        fn = ray_eval_str(dependent[i]);
+        TEST_ASSERT_TRUE(fn && fn->type == RAY_LAMBDA);
+        cap = LAMBDA_CLOSURE(fn);
+        ray_t* map[] = {fn, xs};
+        uint64_t before = ray_env_closure_stats_for_test.replays;
+        g_active_query_table = t;
+        ray_t* r = ray_map_fn(map, 2);
+        g_active_query_table = saved;
+        TEST_ASSERT_EQ_U(ray_env_closure_stats_for_test.replays, before + 10);
+        TEST_ASSERT_TRUE(cap && cap == LAMBDA_CLOSURE(fn));
+        TEST_ASSERT_EQ_U(LAMBDA_CAPQ(fn), serial);
+        TEST_ASSERT_TRUE(!LAMBDA_IS_COMPILED(fn) && !LAMBDA_CONSTS(fn));
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        ray_release(r);
+        ray_release(fn);
+    }
+    ray_release(xs);
+    ray_env_pop_scope();
+    ray_release(v);
+    ray_release(t);
+    ray_release(other);
+    PASS();
+}
+#endif
+
 /* Even a let of the same value changes the binding's origin. */
 static test_result_t test_query_let_origin(void) {
     TEST_ASSERT_EQ_I(ray_env_push_query_scope(), RAY_OK);
@@ -22208,6 +22325,9 @@ const test_entry_t lang_entries[] = {
     { "lang/sym_private_range", test_sym_private_range, lang_setup, lang_teardown },
     { "lang/serde_private_schema_id", test_serde_private_schema_id, lang_setup, lang_teardown },
     { "lang/col_private_sym_cell", test_col_private_sym_cell, lang_setup, lang_teardown },
+#ifdef DEBUG
+    { "lang/query_callback", test_query_callback, lang_setup, lang_teardown },
+#endif
     { "lang/query_let_origin", test_query_let_origin, lang_setup, lang_teardown },
     { "lang/capture_skips_private", test_capture_skips_private, lang_setup, lang_teardown },
     { "lang/closure/wide_query", test_closure_wide_query, lang_setup, lang_teardown },
