@@ -635,6 +635,17 @@ with no rows `(quote zz)` can come out a `LIST` where `'zz` keeps `SYM`.  Write
 (select {from: t x: (== sym (quote price))})   ; x: [false false true]
 ```
 
+`(quote name)` uses the current binding of `quote`, including in helpers
+that a query inlines. With `abc` set to `4`, after `(set quote neg)` a
+projection such as `r: (first (quote abc))` gives `[-4]` where it used to give
+`[abc]` ([#3374](https://github.com/RayforceDB/rayforce/issues/3374)).
+A helper `Q` that is `(fn [] (quote abc))` answers as `(fn [] (neg abc))`
+does: beside `k: 7`, `r: (first (Q))` is one row `[-4]` (`[0Nl]` with no
+kept rows).
+To keep the symbol while `quote` is rebound, write `'abc`. If a column named
+`abc` would hide it, write `(set s 'abc)` outside the query and use
+`r: (first s)`. A helper that returns a global symbol still returns that symbol.
+
 ### Whole-column projections
 
 A projection may be a whole-column verb — `distinct`, `asc`, `desc`,
