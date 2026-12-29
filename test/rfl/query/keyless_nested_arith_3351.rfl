@@ -1,0 +1,472 @@
+;; @also-unfused
+;; #3351. A scalar between reductions contributes once per kept row.
+(set t (table [v] (list [1 2 3 4])))
+(set c 0)
+(at (select {r: (sum (+ c (sum v))) from: t}) 'r) -- [40]
+(at (select {r: (sum (+ c (sum v))) k: 7 from: t}) 'r) -- [40]
+(at (select {r: (sum (+ c (sum v))) s: (sum v) from: t}) 'r) -- [40]
+(at (select {r: (sum (+ c (sum v))) w: v from: t}) 'r) -- [40 40 40 40]
+(at (select {r: (sum (+ c (sum v))) from: t where: (> v 2)}) 'r) -- [14]
+(at (select {r: (sum (+ c (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [14]
+(at (select {r: (sum (+ c (sum v))) s: (sum v) from: t where: (> v 2)}) 'r) -- [14]
+(at (select {r: (sum (+ c (sum v))) w: v from: t where: (> v 2)}) 'r) -- [14 14]
+
+(at (select {r: (sum (div (sum v) 3)) from: t}) 'r) -- [12]
+(at (select {r: (sum (div (sum v) 3)) k: 7 from: t}) 'r) -- [12]
+(at (select {r: (sum (div (sum v) 3)) from: t where: (> v 2)}) 'r) -- [4]
+(at (select {r: (sum (div (sum v) 3)) k: 7 from: t where: (> v 2)}) 'r) -- [4]
+(at (select {r: (sum (% (sum v) 3)) from: t}) 'r) -- [4]
+(at (select {r: (sum (% (sum v) 3)) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (sum (pow (sum v) 2)) from: t}) 'r) -- [400.0]
+(at (select {r: (sum (pow (sum v) 2)) k: 7 from: t}) 'r) -- [400.0]
+(at (select {r: (sum (neg (sum v))) from: t}) 'r) -- [-40]
+(at (select {r: (sum (neg (sum v))) k: 7 from: t}) 'r) -- [-40]
+(at (select {r: (sum (abs (neg (sum v)))) from: t}) 'r) -- [40]
+(at (select {r: (sum (abs (neg (sum v)))) k: 7 from: t}) 'r) -- [40]
+
+;; A column sibling repeats the filtered total on each surviving row.
+(at (select {r: (sum (div (sum v) 3)) w: v from: t where: (> v 2)}) 'r) -- [4 4]
+(at (select {r: (sum (% (sum v) 3)) w: v from: t where: (> v 2)}) 'r) -- [2 2]
+(at (select {r: (sum (pow (sum v) 2)) w: v from: t where: (> v 2)}) 'r) -- [98.0 98.0]
+(at (select {r: (sum (neg (sum v))) w: v from: t where: (> v 2)}) 'r) -- [-14 -14]
+(at (select {r: (sum (abs (sum v))) w: v from: t where: (> v 2)}) 'r) -- [14 14]
+
+;; Locals hide columns, columns hide globals.
+(set tc (table [v c] (list [1 2 3 4] [10 20 30 40])))
+((fn [c] (at (select {r: (sum (+ c (sum v))) from: tc}) 'r)) 0) -- [40]
+((fn [c] (at (select {r: (sum (+ c (sum v))) k: 7 from: tc}) 'r)) 0) -- [40]
+(at (select {r: (sum (+ c (sum v))) from: tc}) 'r) -- [140]
+(at (select {r: (sum (+ c (sum v))) k: 7 from: tc}) 'r) -- [140]
+((fn [p] (at (select {r: (sum (+ p (sum v))) from: t}) 'r)) 0) -- [40]
+((fn [p] (at (select {r: (sum (+ p (sum v))) k: 7 from: t}) 'r)) 0) -- [40]
+((fn [] (let z 0) (at (select {r: (sum (+ z (sum v))) from: t where: (> v 2)}) 'r))) -- [14]
+((fn [] (let z 0) (at (select {r: (sum (+ z (sum v))) k: 7 from: t where: (> v 2)}) 'r))) -- [14]
+
+((fn [p] (at (select {r: (sum (+ p (sum v))) from: t where: (> v 2)}) 'r)) 0) -- [14]
+((fn [p] (at (select {r: (sum (+ p (sum v))) k: 7 from: t where: (> v 2)}) 'r)) 0) -- [14]
+((fn [] (let z 0) (at (select {r: (sum (+ z (sum v))) from: t}) 'r))) -- [40]
+((fn [] (let z 0) (at (select {r: (sum (+ z (sum v))) k: 7 from: t}) 'r))) -- [40]
+
+;; Empty selections still evaluate the operands.
+(at (select {r: (sum (+ c (sum v))) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (+ c (sum v))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (div (sum v) 3)) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (div (sum v) 3)) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+(set bad 'x)
+(select {r: (sum (+ bad (sum v))) from: t}) !- type
+(select {r: (sum (+ bad (sum v))) k: 7 from: t}) !- type
+(select {r: (sum (+ bad (sum v))) from: t where: (> v 9)}) !- type
+(select {r: (sum (+ bad (sum v))) k: 7 from: t where: (> v 9)}) !- type
+(select {r: (sum (+ missing3351 (sum v))) from: t}) !- schema
+(select {r: (sum (+ missing3351 (sum v))) k: 7 from: t}) !- schema
+(select {r: (sum (+ missing3351 (sum v))) from: t where: (> v 9)}) !- schema
+(select {r: (sum (+ missing3351 (sum v))) k: 7 from: t where: (> v 9)}) !- schema
+(select {r: (sum (div (sum v) 'x)) from: t}) !- type
+(select {r: (sum (div (sum v) 'x)) k: 7 from: t}) !- type
+(at (select {r: (sum (div (sum v) 0)) from: t}) 'r) -- [0]
+(at (select {r: (sum (div (sum v) 0)) k: 7 from: t}) 'r) -- [0]
+(select {r: (sum (div (sum v) 'x)) from: t where: (> v 9)}) !- type
+(select {r: (sum (div (sum v) 'x)) k: 7 from: t where: (> v 9)}) !- type
+
+(select {r: (sum (div (sum ['x 'y]) 3)) s: (sum unknown) k: 7 from: t}) !- type
+(select {s: (sum unknown) r: (sum (div (sum ['x 'y]) 3)) k: 7 from: t}) !- name
+
+;; Arithmetic outside both reductions retains its single value.
+(at (select {r: (+ c (sum (sum v))) from: t}) 'r) -- [10]
+(at (select {r: (+ c (sum (sum v))) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (div (sum (sum v)) 3) from: t}) 'r) -- [3]
+(at (select {r: (div (sum (sum v)) 3) k: 7 from: t}) 'r) -- [3]
+
+;; A call is not a named scalar. Classification must never run it.
+(set hits 0)
+(set tick (fn [] (set hits (+ hits 1)) 0))
+(select {r: (sum (+ (tick) (sum v))) from: t})
+hits -- 1
+(select {r: (sum (+ (tick) (sum v))) k: 7 from: t})
+hits -- 2
+
+;; Arithmetic on an actual vector from first retains its length.
+(at (select {r: (sum (neg (first (enlist [2])))) from: t}) 'r) -- [-2]
+(at (select {r: (sum (neg (first (enlist [2])))) k: 7 from: t}) 'r) -- [-2]
+(at (select {r: (sum (div (first (enlist [6 9])) 3)) k: 7 from: t}) 'r) -- [5]
+
+;; A singleton vector in the mixed projection stays one element.
+;; A mismatched vector still raises length in either layout.
+(set B [2])
+(at (select {r: (sum (+ B (sum v))) k: 7 from: t}) 'r) -- [12]
+(set B [2 3])
+(at (select {r: (sum (+ B (sum v))) from: t}) 'r) !- length
+(at (select {r: (sum (+ B (sum v))) k: 7 from: t}) 'r) !- length
+
+;; An enlist constructor with a row source still reads each row.
+(at (select {r: (sum (neg (sum (first (enlist v))))) from: t}) 'r) -- [-10]
+(at (select {r: (sum (neg (sum (first (enlist v))))) k: 7 from: t}) 'r) -- [-10]
+
+;; No column of repeated scalars. A million I64s would cost 8 MB.
+(set big (table [v] (list (til 1000000))))
+(set stats (.mem.ts (select {r: (sum (+ c (sum v))) k: 7 from: big})))
+(at stats 'result) -- (table [r k] (list [499999500000000000] [7]))
+(< (at stats 'allocated-bytes) 4000000) -- true
+(set stats (.mem.ts (select {r: (sum (div (sum v) 3)) k: 7 from: big})))
+(at stats 'result) -- (table [r k] (list [166666500000000000] [7]))
+(< (at stats 'allocated-bytes) 4000000) -- true
+
+;; Only the outer sum spreads, even through unary arithmetic.
+(at (select {r: (sum (sum 1)) w: v from: t}) 'r) -- [16 16 16 16]
+(at (select {r: (sum (neg (sum 1))) from: t}) 'r) -- [-4]
+(at (select {r: (sum (neg (sum 1))) k: 7 from: t}) 'r) -- [-4 -4 -4 -4]
+(at (select {r: (sum (neg (sum 1))) w: v from: t}) 'r) -- [-4 -4 -4 -4]
+(at (select {r: (sum (neg (sum [1]))) w: v from: t}) 'r) -- [-4 -4 -4 -4]
+(at (select {r: (sum (neg (+ (sum v) (sum 1)))) w: v from: t}) 'r) -- [-44 -44 -44 -44]
+(at (select {r: (sum (abs (+ (sum v) (sum 1)))) w: v from: t}) 'r) -- [44 44 44 44]
+(at (select {r: (sum (neg (+ (sum v) (sum 1)))) w: v from: t where: (> v 2)}) 'r) -- [-16 -16]
+((fn [a] (at (select {a: (sum v) r: (sum (neg (sum a))) w: v from: t}) 'r)) [7 8 9]) -- [-96 -96 -96 -96]
+((fn [b] (at (select {a: (sum v) r: (sum (neg (sum b))) w: v from: t}) 'r)) [7 8 9]) -- [-96 -96 -96 -96]
+
+;; With enlist and a column, apply arithmetic before summing the rows.
+(at (select {r: (sum (+ c (+ (sum v) (sum (enlist 1))))) from: t}) 'r) -- [14]
+(at (select {r: (sum (+ c (+ (sum v) (sum (enlist 1))))) k: 7 from: t}) 'r) -- [14]
+(at (select {r: (sum (+ c (+ (sum v) (sum (enlist 1))))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (neg (+ (sum v) (sum (enlist 1))))) from: t}) 'r) -- [-14]
+(at (select {r: (sum (neg (+ (sum v) (sum (enlist 1))))) k: 7 from: t}) 'r) -- [-14]
+(at (select {r: (sum (neg (+ (sum v) (sum (enlist 1))))) w: v from: t where: (> v 2)}) 'r) -- [-9 -9]
+(at (select {r: (sum (div (sum (first (enlist v))) 3)) from: t}) 'r) -- [2]
+(at (select {r: (sum (div (sum (first (enlist v))) 3)) k: 7 from: t}) 'r) -- [2]
+(at (select {r: (sum (% (sum (first (enlist v))) 3)) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (sum (pow (sum (first (enlist v))) 2)) k: 7 from: t}) 'r) -- [30.0]
+(at (select {r: (sum (abs (- (sum v) (sum (enlist 3))))) k: 7 from: t}) 'r) -- [4]
+
+;; A vector read as rows differs from a vector returned by first.
+(set F [1 2 3 4])
+(at (select {r: (sum (neg (+ (sum F) (sum (enlist 1))))) k: 7 from: t}) 'r) -- [-14]
+(at (select {r: (sum (div (first (enlist [6 9])) 3)) from: t}) 'r) -- [5]
+
+;; Bulk arithmetic still validates operands from left to right on empty input.
+(set ts (table [v n] (list ['a 'b 'c 'd] [1 2 3 4])))
+(select {r: (sum (div (sum v) (sum (enlist unknown)))) k: 7 from: ts where: (> n 9)}) !- type
+(select {r: (sum (div (sum (enlist unknown)) (sum v))) k: 7 from: ts where: (> n 9)}) !- name
+(select {r: (sum (neg (+ (sum (sum v 1)) (sum (enlist 1))))) k: 7 from: t}) !- arity
+
+;; One vector kernel per operator, without per-row constructor allocation.
+(set many (table [v] (list (til 10000))))
+(set stats (.mem.ts (select {r: (sum (neg (+ (sum v) (sum (enlist 1))))) k: 7 from: many})))
+(at stats 'result) -- (table [r k] (list [-50005000] [7]))
+(< (at stats 'allocated-bytes) 4000000) -- true
+
+;; A computed or malformed left operand fails before the constructor on
+;; the right, even when there are no rows for the row evaluator.
+(select {r: (sum (div (sum (abs v)) (sum (enlist unknown)))) k: 7 from: ts}) !- type
+(select {r: (sum (div (sum (abs v)) (sum (enlist 1)))) k: 7 from: ts}) !- type
+(select {r: (sum (div (sum (abs v)) (sum (enlist unknown)))) k: 7 from: ts where: (> n 9)}) !- type
+(select {r: (sum (div (sum (abs v)) (sum (enlist 1)))) k: 7 from: ts where: (> n 9)}) !- type
+(select {r: (sum (div (sum (sum v 1)) (sum (enlist unknown)))) k: 7 from: t}) !- arity
+(select {r: (sum (div (sum (sum v 1)) (sum (enlist 1)))) k: 7 from: t}) !- arity
+(select {r: (sum (div (sum (sum v 1)) (sum (enlist unknown)))) k: 7 from: t where: (> v 9)}) !- arity
+(select {r: (sum (div (sum (sum v 1)) (sum (enlist 1)))) k: 7 from: t where: (> v 9)}) !- arity
+
+;; The column reduction does not turn an enlisted vector cell into rows.
+(at (select {r: (sum (neg (+ (first (enlist [2])) (sum v)))) k: 7 from: t}) 'r) -- [-12]
+(at (select {r: (sum (neg (+ (first (enlist [2])) (sum v)))) w: v from: t}) 'r) -- [-12 -12 -12 -12]
+(at (select {r: (sum (div (sum v) (first (enlist [2])))) k: 7 from: t}) 'r) -- [5]
+(at (select {r: (sum (div (sum v) (first (enlist [2])))) w: v from: t}) 'r) -- [5 5 5 5]
+
+(set cell [2])
+(at (select {r: (sum (neg (+ (last (enlist cell)) (sum v)))) k: 7 from: t}) 'r) -- [-12]
+((fn [p] (at (select {r: (sum (neg (+ (first (enlist p)) (sum v)))) k: 7 from: t}) 'r)) [2]) -- [-12]
+
+;; Computed operands run in bulk both inside and alongside enlist.
+(set smallN (at (.mem.ts (select {r: (sum (neg (+ (sum (floor v)) (sum (enlist 0))))) k: 7 from: t})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (+ (sum (floor v)) (sum (enlist 0))))) k: 7 from: many})))
+(at stats 'result) -- (table [r k] (list [-49995000] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+(set frac (table [v] (list (- (til 10000) 0.5))))
+(set stats (.mem.ts (select {r: (sum (neg (first (enlist (floor v))))) k: 7 from: frac})))
+(at stats 'result) -- (table [r k] (list [-49985000.0] [7]))
+(< (at stats 'alloc-count) 1000) -- true
+
+;; til takes a row's scalar. Passing it the entire column raises type.
+(at (select {r: (sum (+ (sum (til v)) (sum (enlist 0)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (+ (sum (til v)) (sum (enlist 0)))) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (+ (sum (til v)) (sum (enlist 0)))) w: v from: t}) 'r) -- [10 10 10 10]
+(at (select {r: (sum (neg (+ (sum (til v)) (sum (enlist 0))))) k: 7 from: t}) 'r) -- [-10]
+
+;; abs preserves a singleton vector. sum returns a scalar, even when
+;; its operand is a free vector that supplies one value per row.
+(at (select {r: (sum (neg (+ (first (enlist (abs [-2]))) (sum v)))) k: 7 from: t}) 'r) -- [-12]
+(at (select {r: (sum (neg (+ (first (enlist (abs [-2]))) (sum v)))) w: v from: t}) 'r) -- [-12 -12 -12 -12]
+(at (select {r: (sum (neg (+ (first (enlist (sum F))) (sum v)))) from: t}) 'r) -- [-20]
+(at (select {r: (sum (neg (+ (first (enlist (sum F))) (sum v)))) k: 7 from: t}) 'r) -- [-20]
+(at (select {r: (sum (neg (+ (first (enlist (sum F))) (sum v)))) w: v from: t}) 'r) -- [-20 -20 -20 -20]
+(at (select {r: (sum (neg (+ (first (enlist (sum [1 1]))) (sum v)))) from: t}) 'r) -- [-18]
+(at (select {r: (sum (neg (+ (first (enlist (sum [1 1]))) (sum v)))) k: 7 from: t}) 'r) -- [-18]
+(at (select {r: (sum (neg (+ (first (enlist (sum [1 1]))) (sum v)))) w: v from: t}) 'r) -- [-18 -18 -18 -18]
+
+(at (select {r: (sum (neg (+ (first (enlist (first v))) (sum v)))) k: 7 from: t}) 'r) -- [-20]
+(at (select {r: (sum (neg (+ (first (enlist (first [1 1]))) (sum v)))) k: 7 from: t}) 'r) -- [-14]
+
+;; Numeric casts and singleton extrema stay in bulk as the row count grows.
+(set smallN (at (.mem.ts (select {r: (sum (neg (+ (sum (as 'F64 v)) (sum (enlist 0))))) k: 7 from: t})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (+ (sum (as 'F64 v)) (sum (enlist 0))))) k: 7 from: many})))
+(at stats 'result) -- (table [r k] (list [-49995000.0] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+(set smallN (at (.mem.ts (select {r: (sum (neg (+ (sum (as 'I64 v)) (sum (enlist 0))))) k: 7 from: t})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (+ (sum (as 'I64 v)) (sum (enlist 0))))) k: 7 from: many})))
+(at stats 'result) -- (table [r k] (list [-49995000] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+(set smallN (at (.mem.ts (select {r: (sum (neg (+ (min v) (sum (enlist 0))))) k: 7 from: t})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (+ (min v) (sum (enlist 0))))) k: 7 from: many})))
+(at stats 'result) -- (table [r k] (list [-49995000] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+(set smallN (at (.mem.ts (select {r: (sum (neg (+ (max (enlist v)) (sum (enlist 0))))) k: 7 from: t})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (+ (max (enlist v)) (sum (enlist 0))))) k: 7 from: many})))
+(at stats 'result) -- (table [r k] (list [-49995000] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+
+;; A computed operand of another type keeps its sum's type error, before
+;; the operand on its right runs, even when no rows are kept.
+(select {r: (sum (div (sum (as 'SYM v)) (sum (enlist 1)))) from: t}) !- type
+(select {r: (sum (+ (sum (as 'SYM v)) (sum (enlist 1)))) k: 7 from: t where: (> v 9)}) !- type
+(select {r: (sum (div (sum (as 'SYM v)) (sum (enlist 1)))) k: 7 from: t}) !- type
+(select {r: (sum (div (sum (as 'SYM v)) (sum (enlist unknown)))) k: 7 from: t}) !- type
+(select {r: (sum (div (sum (as 'SYM v)) (sum (enlist 1)))) k: 7 from: t where: (> v 9)}) !- type
+(select {r: (sum (div (sum (as 'SYM v)) (sum (enlist unknown)))) k: 7 from: t where: (> v 9)}) !- type
+
+;; first, last, prod and avg of a row's cell stay in bulk as rows grow.
+(set mk (fn [n] (table [v] (list (concat [7] (take [2 -2] (- n 1)))))))
+(set t101 (mk 101))
+(set t20k (mk 20001))
+(set smallN (at (.mem.ts (select {r: (sum (neg (+ (first v) (sum (enlist 0))))) k: 7 from: t101})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (+ (first v) (sum (enlist 0))))) k: 7 from: t20k})))
+(at stats 'result) -- (table [r k] (list [-7] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+(set smallN (at (.mem.ts (select {r: (sum (neg (+ (last v) (sum (enlist 0))))) k: 7 from: t101})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (+ (last v) (sum (enlist 0))))) k: 7 from: t20k})))
+(at stats 'result) -- (table [r k] (list [-7] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+(set smallN (at (.mem.ts (select {r: (sum (neg (+ (prod v) (sum (enlist 0))))) k: 7 from: t101})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (+ (prod v) (sum (enlist 0))))) k: 7 from: t20k})))
+(at stats 'result) -- (table [r k] (list [-7] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+(set smallN (at (.mem.ts (select {r: (sum (neg (+ (avg v) (sum (enlist 0))))) k: 7 from: t101})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (+ (avg v) (sum (enlist 0))))) k: 7 from: t20k})))
+(at stats 'result) -- (table [r k] (list [-7.0] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+(at (select {r: (sum (neg (+ (avg v) (sum (enlist 0))))) from: t20k}) 'r) -- [-7.0]
+
+;; Nulls and narrow types match the row evaluator.
+(set nt (table [v] (list [1 0Nl 3 4])))
+(at (select {r: (sum (neg (+ (avg v) (sum (enlist 0))))) from: nt}) 'r) -- [-8.0]
+(at (select {r: (sum (neg (+ (avg v) (sum (enlist 0))))) k: 7 from: nt}) 'r) -- [-8.0]
+(at (select {r: (sum (neg (+ (prod v) (sum (enlist 0))))) k: 7 from: nt}) 'r) -- [-8]
+(at (select {r: (sum (neg (+ (first v) (sum (enlist 0))))) k: 7 from: nt}) 'r) -- [-8]
+(set ht (table [v] (list [1h 0Nh 3h])))
+(at (select {r: (sum (neg (+ (avg v) (sum (enlist 0))))) from: ht}) 'r) -- [-4.0]
+(at (select {r: (sum (neg (+ (avg v) (sum (enlist 0))))) k: 7 from: ht}) 'r) -- [-4.0]
+(at (select {r: (sum (neg (+ (last v) (sum (enlist 0))))) from: ht}) 'r) -- [-4]
+(at (select {r: (sum (neg (+ (last v) (sum (enlist 0))))) k: 7 from: ht}) 'r) -- [-4]
+
+;; A conditional or indexed cell is not known to be a vector. It stays
+;; with the row evaluator in every layout.
+(at (select {r: (sum (neg (+ (first (enlist (if (> v 2) 2 3))) (sum v)))) from: t}) 'r) -- [-20]
+(at (select {r: (sum (neg (+ (first (enlist (if (> v 2) 2 3))) (sum v)))) k: 7 from: t}) 'r) -- [-20]
+(at (select {r: (sum (neg (+ (first (enlist (if (> v 2) 2 3))) (sum v)))) w: v from: t}) 'r) -- [-20 -20 -20 -20]
+(at (select {r: (sum (neg (+ (first (enlist (if true 2 3))) (sum v)))) from: t}) 'r) -- [-18]
+(at (select {r: (sum (neg (+ (first (enlist (if true 2 3))) (sum v)))) k: 7 from: t}) 'r) -- [-18]
+(at (select {r: (sum (neg (+ (first (enlist (at [2 3] 0))) (sum v)))) from: t}) 'r) -- [-18]
+(at (select {r: (sum (neg (+ (first (enlist (at [2 3] 0))) (sum v)))) k: 7 from: t}) 'r) -- [-18]
+(at (select {r: (sum (neg (+ (first (enlist (at [2 3] 0))) (sum v)))) w: v from: t}) 'r) -- [-18 -18 -18 -18]
+
+;; A computed vector as long as the table stays one cell when the
+;; fallback makes its literal a column: it is not read as rows.
+(at (select {r: (sum (neg (+ (first (enlist (abs [-2 -3 -4 -5]))) (sum v)))) k: 7 from: t}) 'r) -- [-54]
+(at (select {r: (sum (neg (+ (first (enlist (abs [-2 -3 -4 -5]))) (sum v)))) w: v from: t}) 'r) -- [-54 -54 -54 -54]
+(at (select {r: (sum (neg (+ (first (enlist (abs [-2 -3 -4 -5]))) (sum v)))) k: 7 from: t where: (> v 2)}) 'r) -- [-23]
+(at (select {r: (sum (neg (+ (first (enlist (abs [-2 -3 -4 -5]))) (sum v)))) w: v from: t where: (> v 2)}) 'r) -- [-23 -23]
+(at (select {r: (sum (neg (+ (first (enlist (neg [-2 -3 -4 -5]))) (sum v)))) k: 7 from: t}) 'r) -- [-54]
+(at (select {r: (sum (neg (+ (first (enlist (+ 0 [2 3 4 5]))) (sum v)))) k: 7 from: t}) 'r) -- [-54]
+(at (select {r: (sum (neg (+ (first (enlist (+ 0 [2 3 4 5]))) (sum v)))) w: v from: t where: (> v 2)}) 'r) -- [-23 -23]
+(set NV [-2 -3 -4 -5])
+(at (select {r: (sum (neg (+ (first (enlist (abs NV))) (sum v)))) k: 7 from: t}) 'r) -- [-54]
+(at (select {r: (sum (neg (+ (first (enlist (abs NV))) (sum v)))) k: 7 from: t where: (> v 2)}) 'r) -- [-23]
+(at (select {r: (sum (neg (+ (first (enlist (abs NV))) (sum v)))) w: v from: t}) 'r) -- [-54 -54 -54 -54]
+
+;; A declined operand is still checked whole, in source order, before
+;; the operand on its right runs, with or without kept rows.
+(set tsv (table [s v] (list ['a 'b 'c 'd] [1 2 3 4])))
+(select {r: (sum (div (sum (first (enlist (as 'SYM v)))) 3)) k: 7 from: t}) !- type
+(select {r: (sum (div (sum (first (enlist (as 'SYM v)))) 3)) k: 7 from: t where: (> v 9)}) !- type
+(select {r: (sum (div (sum (first (enlist (as 'SYM v)))) (sum (enlist unknown)))) k: 7 from: t}) !- type
+(select {r: (sum (div (sum (first (enlist (as 'SYM v)))) (sum (enlist unknown)))) k: 7 from: t where: (> v 9)}) !- type
+(select {r: (sum (div (avg s) (sum (enlist unknown)))) k: 7 from: tsv}) !- type
+(select {r: (sum (div (avg s) (sum (enlist unknown)))) k: 7 from: tsv where: (> v 9)}) !- type
+(select {r: (sum (div (avg s) (sum (enlist 1)))) k: 7 from: tsv where: (> v 9)}) !- type
+(select {r: (sum (div (sum (if true (abs s) v)) (sum (enlist unknown)))) k: 7 from: tsv}) !- type
+(select {r: (sum (div (sum (if true (abs s) v)) (sum (enlist unknown)))) k: 7 from: tsv where: (> v 9)}) !- type
+(select {r: (sum (div (sum (if true (abs s) v)) (sum (enlist 1)))) k: 7 from: tsv where: (> v 9)}) !- type
+(select {r: (sum (div (first s) (sum (enlist 1)))) k: 7 from: tsv where: (> v 9)}) !- type
+(select {r: (sum (div (first s) (sum (enlist 1)))) k: 7 from: tsv}) !- type
+
+;; A row-tested operand on the right does not hide the left operand's
+;; error, with or without kept rows.
+(select {r: (sum (div (avg s) (first (enlist (if (> v 0) 1 1))))) k: 7 from: tsv where: (> v 9)}) !- type
+(select {r: (sum (div (avg s) (first (enlist (if (> v 0) 1 1))))) k: 7 from: tsv}) !- type
+(select {r: (sum (div (avg s) (first (enlist (if (> v 0) unknown 1))))) k: 7 from: tsv}) !- type
+(select {r: (sum (div (avg s) (first (enlist (if (> v 0) unknown 1))))) k: 7 from: tsv where: (> v 9)}) !- type
+(select {r: (sum (div (first (enlist (if (> v 0) unknown 1))) (avg s))) k: 7 from: tsv}) !- name
+
+;; A row test keeps its arms lazy: the arm no row takes never fails.
+;; til still takes each row's scalar.
+(at (select {r: (sum (neg (first (enlist (if (> v 0) v (abs s)))))) from: tsv}) 'r) -- [-10]
+(at (select {r: (sum (neg (first (enlist (if (> v 0) v (abs s)))))) k: 7 from: tsv}) 'r) -- [-10]
+(at (select {r: (sum (neg (first (enlist (if (> v 0) v (abs s)))))) k: 7 from: tsv where: (> v 9)}) 'r) -- [0]
+(select {r: (sum (neg (first (enlist (if (> v 2) v (abs s)))))) k: 7 from: tsv}) !- type
+(at (select {r: (sum (neg (+ (sum (til v)) (sum (enlist 0))))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+
+;; Arms of one numeric type are picked per row in bulk, nulls included.
+;; Arms of two types keep the row evaluator's cells.
+(at (select {r: (sum (neg (first (enlist (if (> v 2) v 0Nl))))) from: t}) 'r) -- [-7]
+(at (select {r: (sum (neg (first (enlist (if (> v 2) v 0Nl))))) k: 7 from: t}) 'r) -- [-7]
+(at (select {r: (sum (neg (first (enlist (if (> v 2) (as 'I16 v) 1h))))) k: 7 from: t}) 'r) -- [-9]
+(at (select {r: (sum (neg (first (enlist (if (> v 2) (as 'F64 v) 0.5))))) k: 7 from: t}) 'r) -- [-8.0]
+(at (select {r: (sum (neg (first (enlist (if (> v 2) v 0.5))))) from: t}) 'r) -- [-8.0]
+(at (select {r: (sum (neg (first (enlist (if (> v 2) v 0.5))))) k: 7 from: t}) 'r) -- [-8.0]
+(at (select {r: (sum (neg (first (enlist (if (> v 2) v 1))))) w: v from: t}) 'r) -- [-9 -9 -9 -9]
+(at (select {r: (sum (neg (+ (med v) (sum (enlist 0))))) from: nt}) 'r) -- [-8.0]
+(at (select {r: (sum (neg (+ (med v) (sum (enlist 0))))) k: 7 from: nt}) 'r) -- [-8.0]
+(at (select {r: (sum (neg (+ (med v) (sum (enlist 0))))) k: 7 from: ht}) 'r) -- [-4.0]
+
+;; A row-tested if and med stay in bulk as the row count grows, as plain sum does.
+(set smallN (at (.mem.ts (select {r: (sum (neg (first (enlist (if (> v 0) v 0))))) k: 7 from: t101})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (first (enlist (if (> v 0) v 0))))) k: 7 from: t20k})))
+(at stats 'result) -- (table [r k] (list [-20007] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+(set smallN (at (.mem.ts (select {r: (sum (neg (+ (med v) (sum (enlist 0))))) k: 7 from: t101})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (+ (med v) (sum (enlist 0))))) k: 7 from: t20k})))
+(at stats 'result) -- (table [r k] (list [-7.0] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+(set smallN (at (.mem.ts (select {r: (sum v) k: 7 from: t101})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum v) k: 7 from: t20k})))
+(at stats 'result) -- (table [r k] (list [7] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+
+;; Computed arms and a constant test stay in bulk as rows grow.
+(set mt (fn [n] (table [v] (list (til n)))))
+(set u101 (mt 101))
+(set u20k (mt 20001))
+(set smallN (at (.mem.ts (select {r: (sum (neg (+ (sum (if (> v 50) (floor v) 0)) (sum (enlist 0))))) k: 7 from: u101})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (+ (sum (if (> v 50) (floor v) 0)) (sum (enlist 0))))) k: 7 from: u20k})))
+(at stats 'result) -- (table [r k] (list [-200008725] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+(set smallN (at (.mem.ts (select {r: (sum (neg (+ (sum (if true v 0)) (sum (enlist 0))))) k: 7 from: u101})) 'alloc-count))
+(set stats (.mem.ts (select {r: (sum (neg (+ (sum (if true v 0)) (sum (enlist 0))))) k: 7 from: u20k})))
+(at stats 'result) -- (table [r k] (list [-200010000] [7]))
+(< (at stats 'alloc-count) (+ smallN 200)) -- true
+(at (select {r: (sum (neg (+ (sum (if false v 1)) (sum (enlist 0))))) k: 7 from: t}) 'r) -- [-4]
+(at (select {r: (sum (neg (+ (sum (if (> v 2) (floor v) 0)) (sum (enlist 0))))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+(select {r: (sum (neg (+ (sum (if true (abs s) v)) (sum (enlist 0))))) k: 7 from: tsv}) !- type
+(at (select {r: (sum (neg (+ (sum (if false (abs s) v)) (sum (enlist 0))))) k: 7 from: tsv}) 'r) -- [-10]
+
+;; A constant test over vector arms keeps its vector cell.
+(at (select {r: (sum (neg (+ (first (enlist (if true [2] [3]))) (sum v)))) k: 7 from: t}) 'r) -- [-12]
+(at (select {r: (sum (neg (+ (first (enlist (if true [2] [3]))) (sum v)))) w: v from: t}) 'r) -- [-12 -12 -12 -12]
+(at (select {r: (sum (neg (+ (first (enlist (if false [2] [3]))) (sum v)))) k: 7 from: t where: (> v 2)}) 'r) -- [-10]
+
+;; Any other call's vector is a row's cell, which sum refuses. Drop
+;; first and enlist to keep the old results: -12, -27 and -10.
+(select {r: (sum (neg (+ (first (enlist (at (list [2] [3]) 0))) (sum v)))) k: 7 from: t}) !- type
+(select {r: (sum (neg (+ (first (enlist (at (list [2] [3]) 0))) (sum v)))) from: t}) !- type
+(at (select {r: (neg (+ (at (list [2] [3]) 0) (sum v))) k: 7 from: t}) 'r) -- [-12]
+(at (select {r: (neg (+ (at (list [2] [3]) 0) (sum v))) w: v from: t}) 'r) -- [-12 -12 -12 -12]
+(select {r: (sum (neg (+ (first (enlist (reverse [2]))) (sum v)))) k: 7 from: t}) !- type
+(select {r: (sum (neg (+ (first (enlist (reverse [2]))) (sum v)))) w: v from: t}) !- type
+(select {r: (sum (neg (+ (first (enlist (reverse [2]))) (sum v)))) from: t}) !- type
+(select {r: (sum (abs (+ (last (enlist (reverse [2]))) (sum v)))) w: v from: t}) !- type
+(select {r: (sum (neg (+ (first (enlist (til 1))) (sum v)))) k: 7 from: t}) !- type
+(set D (dict [a] (list [2])))
+(select {r: (sum (neg (+ (first (enlist (at D 'a))) (sum v)))) k: 7 from: t}) !- type
+(at (select {r: (sum (neg (+ (reverse [2]) (sum v)))) k: 7 from: t}) 'r) -- [-12]
+(at (select {r: (sum (neg (+ (reverse [2]) (sum v)))) w: v from: t}) 'r) -- [-12 -12 -12 -12]
+(at (select {r: (sum (neg (+ (reverse [2]) (sum v)))) from: t}) 'r) -- [-12]
+(at (select {r: (sum (abs (+ (reverse [2]) (sum v)))) w: v from: t}) 'r) -- [12 12 12 12]
+(at (select {r: (sum (neg (+ (at (list [2 5] [3]) 0) (sum v)))) k: 7 from: t}) 'r) -- [-27]
+(at (select {r: (sum (neg (+ (at (list [2 5] [3]) 0) (sum v)))) w: v from: t}) 'r) -- [-27 -27 -27 -27]
+(at (select {r: (sum (neg (+ (til 1) (sum v)))) k: 7 from: t}) 'r) -- [-10]
+(at (select {r: (sum (neg (+ (at D 'a) (sum v)))) k: 7 from: t}) 'r) -- [-12]
+(select {r: (sum (neg (+ (first (enlist (distinct [2 2]))) (sum v)))) k: 7 from: t}) !- type
+(set d (distinct [2 2]))
+(at (select {r: (sum (neg (+ d (sum v)))) k: 7 from: t}) 'r) -- [-12]
+(at (select {r: (sum (neg (+ d (sum v)))) w: v from: t}) 'r) -- [-12 -12 -12 -12]
+;; A pure helper reads as its expansion here too, in either output order:
+;; its row source raises type as the written form does, alone or not.
+(set N (fn [x] (neg x)))
+(set H (fn [x] (+ 0 x)))
+(set Dv (fn [x] (div x 3)))
+(select {r: (sum (N (+ (first (enlist (reverse [2]))) (sum v)))) from: t}) !- type
+(select {r: (sum (N (+ (first (enlist (reverse [2]))) (sum v)))) k: 7 from: t}) !- type
+(select {k: 7 r: (sum (N (+ (first (enlist (reverse [2]))) (sum v)))) from: t}) !- type
+(select {r: (sum (N (+ (first (enlist (reverse [2]))) (sum v)))) w: v from: t}) !- type
+(select {w: v r: (sum (N (+ (first (enlist (reverse [2]))) (sum v)))) from: t}) !- type
+(select {r: (sum (H (neg (+ (first (enlist (reverse [2]))) (sum v))))) k: 7 from: t}) !- type
+(select {k: 7 r: (sum (H (neg (+ (first (enlist (reverse [2]))) (sum v))))) from: t}) !- type
+(select {r: (sum (H (neg (+ (first (enlist (reverse [2]))) (sum v))))) w: v from: t}) !- type
+(select {w: v r: (sum (H (neg (+ (first (enlist (reverse [2]))) (sum v))))) from: t}) !- type
+(select {r: (sum (neg (H (+ (first (enlist (reverse [2]))) (sum v))))) k: 7 from: t}) !- type
+(select {r: (sum (neg (H (+ (first (enlist (reverse [2]))) (sum v))))) w: v from: t}) !- type
+(select {r: (sum (H (+ (first (enlist (reverse [2]))) (sum v)))) k: 7 from: t}) !- type
+(select {r: (sum (H (neg (+ (first (enlist (at (list [2] [3]) 0))) (sum v))))) k: 7 from: t}) !- type
+(at (select {r: (sum (N (+ (first (enlist (abs [-2 -3 -4 -5]))) (sum v)))) k: 7 from: t}) 'r) -- [-54]
+(at (select {r: (sum (Dv (sum (first (enlist v))))) from: t}) 'r) -- [2]
+(at (select {r: (sum (Dv (sum (first (enlist v))))) k: 7 from: t}) 'r) -- [2]
+(at (select {k: 7 r: (sum (Dv (sum (first (enlist v))))) from: t}) 'r) -- [2]
+(at (select {r: (sum (Dv (sum (first (enlist v))))) w: v from: t}) 'r) -- [2 2 2 2]
+(at (select {r: (sum (H (div (sum (first (enlist v))) 3))) k: 7 from: t}) 'r) -- [2]
+(at (select {r: (sum (Dv (sum (first (enlist v))))) k: 7 from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (sum (N (sum v))) k: 7 from: t}) 'r) -- [-40]
+(at (select {r: (sum (Dv (sum v))) w: v from: t}) 'r) -- [12 12 12 12]
+
+;; A paired reduction takes the full set too (#3413).
+(at (select {r: (sum (neg (wsum v v))) from: t}) 'r) -- [-120.0]
+(at (select {r: (sum (neg (wsum v v))) k: 7 from: t}) 'r) -- [-120.0]
+(at (select {k: 7 r: (sum (neg (wsum v v))) from: t}) 'r) -- [-120.0]
+(at (select {r: (sum (neg (wsum v v))) w: v from: t}) 'r) -- [-120.0 -120.0 -120.0 -120.0]
+(at (select {r: (sum (+ c (wsum v v))) k: 7 from: t}) 'r) -- [120.0]
+(at (select {r: (sum (div (wsum v v) 2)) k: 7 from: t}) 'r) -- [60.0]
+(at (select {r: (sum (div (wsum v v) 2)) k: 7 from: t where: (> v 2)}) 'r) -- [24.0]
+(at (select {r: (sum (N (wsum v v))) k: 7 from: t}) 'r) -- [-120.0]
+(at (select {r: (sum (N (wsum v v))) w: v from: t where: (> v 2)}) 'r) -- [-50.0 -50.0]
+
+;; Migration: these keep the previous results beside a literal.
+(at (select {r: (+ c (sum v)) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (div (sum v) 3) k: 7 from: t}) 'r) -- [3]
+(at (select {r: (neg 1) k: 7 from: t}) 'r) -- [-1 -1 -1 -1]
+(at (select {r: (neg (sum 1)) k: 7 from: t}) 'r) -- [-4]
+(at (select {r: (neg (+ (sum v) 1)) k: 7 from: t}) 'r) -- [-11]
+(at (select {r: (neg (+ (sum v) (sum 1))) k: 7 from: t}) 'r) -- [-14]
+(at (select {r: (N (+ (reverse [2]) (sum v))) k: 7 from: t}) 'r) -- [-12]
+(at (select {r: (N (+ (reverse [2]) (sum v))) w: v from: t}) 'r) -- [-12 -12 -12 -12]
+(at (select {r: (Dv (sum v)) k: 7 from: t}) 'r) -- [3]
+(at (select {r: (neg (wsum v v)) k: 7 from: t}) 'r) -- [-30.0]
+(at (select {r: (neg (wsum v v)) w: v from: t}) 'r) -- [-30.0 -30.0 -30.0 -30.0]
+
+;; neg, abs and if over integer cells sum the rows in parallel, without
+;; a column of cells, and give the row evaluator's answers.
+(set stats (.mem.ts (select {r: (sum (neg (+ (sum (if (> v 50) (floor v) 0)) (sum (enlist 0))))) k: 7 from: big})))
+(at stats 'result) -- (table [r k] (list [-499999498725] [7]))
+(< (at stats 'allocated-bytes) 4000000) -- true
+(set stats (.mem.ts (select {r: (sum (neg (first (enlist (if (> v 2) v 0))))) k: 7 from: big})))
+(at stats 'result) -- (table [r k] (list [-499999499997] [7]))
+(< (at stats 'allocated-bytes) 4000000) -- true
+(set stats (.mem.ts (select {r: (sum (neg (+ (sum (if true v 0)) (sum (enlist 0))))) k: 7 from: big})))
+(at stats 'result) -- (table [r k] (list [-499999500000] [7]))
+(< (at stats 'allocated-bytes) 4000000) -- true
+(set stats (.mem.ts (select {r: (sum (abs (- (sum (ceil v)) (sum (enlist 3))))) k: 7 from: big})))
+(at stats 'result) -- (table [r k] (list [499996500012] [7]))
+(< (at stats 'allocated-bytes) 4000000) -- true
+(set it (table [v] (list [1i 0Ni -3i 4i])))
+(at (select {r: (sum (abs (first (enlist (if (> v 2) v -5i))))) from: it}) 'r) -- [19]
+(at (select {r: (sum (abs (first (enlist (if (> v 2) v -5i))))) k: 7 from: it}) 'r) -- [19]
+(at (select {r: (sum (abs (first (enlist (if (> v 2) v -5))))) k: 7 from: it}) 'r) -- [19]
+(at (select {r: (sum (neg (first (enlist (if (> v 0) v 0i))))) k: 7 from: it}) 'r) -- [-5]
+(at (select {r: (sum (neg (first (enlist (if (> v 0) v 0i))))) w: v from: it where: (> v 9)}) 'r) -- []
+(at (select {r: (sum (neg (+ (sum (if (> v 2) (neg v) (abs v))) (sum (enlist 0))))) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (sum (neg (+ (sum (if (> v 2) (neg v) (abs v))) (sum (enlist 0))))) k: 7 from: it}) 'r) -- [0]

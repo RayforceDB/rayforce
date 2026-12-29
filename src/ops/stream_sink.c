@@ -59,6 +59,7 @@
 static int64_t g_ss_chunk_rows;         /* ray_stream_test_chunk_rows */
 static int64_t g_ss_max_groups;         /* ray_stream_test_max_groups */
 static int64_t g_ss_sink_room;          /* ray_stream_test_sink_room */
+static int64_t g_ss_memo_room;          /* ray_stream_test_memo_room */
 static _Atomic(uint64_t) g_ss_runs;
 
 void ray_stream_test_chunk_rows(int64_t rows) { g_ss_chunk_rows = rows > 0 ? rows : 0; }
@@ -67,6 +68,8 @@ void ray_stream_test_max_groups(int64_t groups) { g_ss_max_groups = groups > 0 ?
 int64_t ray_stream_test_max_groups_get(void) { return g_ss_max_groups; }
 void ray_stream_test_sink_room(int64_t bytes) { g_ss_sink_room = bytes > 0 ? bytes : 0; }
 int64_t ray_stream_test_sink_room_get(void) { return g_ss_sink_room; }
+void ray_stream_test_memo_room(int64_t bytes) { g_ss_memo_room = bytes > 0 ? bytes : 0; }
+int64_t ray_stream_test_memo_room_get(void) { return g_ss_memo_room; }
 uint64_t ray_stream_test_runs(void) { return atomic_load_explicit(&g_ss_runs, memory_order_relaxed); }
 void ray_stream_test_note_run(void) { atomic_fetch_add_explicit(&g_ss_runs, 1, memory_order_relaxed); }
 

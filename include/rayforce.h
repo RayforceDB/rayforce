@@ -60,8 +60,8 @@ extern "C" {
  *     (ray_vec_get, ray_list_get, ray_table_col, ray_table_get_col,
  *     ray_table_schema, ray_dict_keys, ray_dict_vals, ray_dict_get) answer
  *     NULL.  Functions marked otherwise (ray_table_validate_rectangular,
- *     ray_fmt, the IPC sends) treat it as their comment says.  In every case
- *     the caller still frees its own error once.
+ *     ray_fmt, ray_ser, the IPC sends) treat it as their comment says.  In
+ *     every case the caller still frees its own error once.
  *   - A const char* result points into the value it was read from (valid
  *     while that lives and is unchanged), or into static or thread-local
  *     storage, as each comment says.  It is never freed, and it is not
@@ -535,6 +535,26 @@ bool     ray_interrupted(void);
  * each.  The engine's --query-time MS sets it. */
 void     ray_query_time_set_limit(int64_t ms);   /* < 0 is 0 */
 int64_t  ray_query_time_limit(void);
+
+/* Stop a sync IPC request whose client hung up (#2505): off by default,
+ * and back to off in a new runtime; Rayfall's .ipc.hangup sets it too.
+ * On, a sync request served by ray_poll_run (string or expression, its
+ * .ipc.on.sync hook included) whose client has closed its connection,
+ * reset it, or only shut down its sending side (a half-close: the client
+ * may still be reading, and is taken as gone all the same) stops at its
+ * next cancel checkpoint and answers a "cancel" error, "the client of
+ * this request hung up", which the query log records.  A sync send it
+ * waits in forwards a cancel to its server.  Only the thread evaluating
+ * the request looks, at most once every 10 ms and with a peek that reads
+ * nothing off the socket; pool workers never do, and stop through the
+ * request cancel.  An async request, a REPL line, the startup script,
+ * timers, ray_eval_str and a journaled request are never stopped by it.
+ * A request served while another waits in a sync send is watched on its
+ * own; the outer one's watch comes back after it.  It applies from the
+ * next request.  Off, .time.sleep still ends when the client of the sync
+ * request it runs in hangs up, as it always has. */
+void     ray_ipc_hangup_cancel_set(bool on);
+bool     ray_ipc_hangup_cancel(void);
 
 /* ===== Progress API =====
  * Pull-based, main-thread only. Worker threads never touch progress
@@ -1157,7 +1177,7 @@ ray_t*  ray_dict_remove(ray_t* d, ray_t* key_atom);             /* COW; consumes
  * runtime owns their lifetime.
  *
  * What a builtin set ends with the runtime too: .ipc.txlimit,
- * .ipc.transport, .ipc.rxtime, .log.posts, .sys.join.par.min, .idx.uses, the
+ * .ipc.transport, .ipc.rxtime, .ipc.hangup, .log.posts, .sys.join.par.min, .idx.uses, the
  * query log and the profiler start from their defaults in the next runtime, which has
  * no journal open, no .repl.connect session and no interrupt pending.  These
  * belong to the process and carry over: rand's stream, guid's state and the
@@ -1177,7 +1197,7 @@ typedef struct ray_runtime_s ray_runtime_t;
  * ray_poll_destroy, ray_ipc_close and ray_runtime_destroy with a poll still
  * attached (close hooks); ray_ipc_connect and a sync send, which evaluate
  * what the server sends meanwhile, and the close hook if the connection
- * ends; and any send of a lazy value, which is evaluated first.  The
+ * ends; and sending or serializing a lazy value, which evaluates it.  The
  * engine's own worker threads are its affair.  Another thread may stop an
  * evaluation with ray_request_interrupt. */
 ray_runtime_t* ray_runtime_create(int argc, char** argv);
@@ -1389,6 +1409,16 @@ void* ray_runtime_get_poll(void);
  * value with ray_release, free an error with ray_error_free. */
 ray_t* ray_eval_str(const char* source);
 
+/* The refusals of the IPC request being served on this thread (#1962): the
+ * `access` errors made while it ran restricted (-U), counted when each is
+ * made, so one a `try` caught counts as one that escaped.  Zeroed as each
+ * request begins and written to its query-log row (.sys.querylog.refusals);
+ * a hook that evaluates the request itself reads it inside the hook, after
+ * its evaluation: leaving the request restores the enclosing count (0 at top
+ * level), so a read after the request ends no longer sees this one's.
+ * 0 outside a request, and on a thread with no runtime. */
+int64_t ray_eval_refused(void);
+
 /* The special forms behind Rayfall's select, update, insert, upsert and
  * delete, for a live runtime: args are the call's n unevaluated forms (for
  * select, a query dict such as `(quote {s: (sum x) from: t})` evaluates to),
@@ -1407,6 +1437,15 @@ ray_t* ray_delete(ray_t** args, int64_t n);
  *         an error for a value it cannot write that way.
  * Other values are not defined. */
 ray_t* ray_fmt(ray_t* obj, int mode);
+
+/* Serialize borrowed obj (including NULL or an error) as a complete ser
+ * frame.  A lazy input is materialized once per call, reusing any cached
+ * result or failure.  The caller keeps its input on every path.
+ * Release the owned RAY_U8 vector with ray_release.  On failure inspect
+ * the owned error with ray_err_code and ray_err_msg (its message survives
+ * ray_error_clear and later errors), then free it with ray_error_free.
+ * Frame compatibility across revisions is not guaranteed. */
+ray_t* ray_ser(ray_t* obj);
 
 /* ===== IPC Client API =====
  *
@@ -1474,6 +1513,31 @@ int64_t   ray_ipc_connect(const char* host, uint16_t port,
                           const char* user, const char* password,
                           int timeout_ms);
 void      ray_ipc_close(int64_t handle);
+/* A handle is a slot number: once its connection is closed, by either side
+ * or by an expired deadline, the next connection opened or accepted may take
+ * the same number.  A handle kept for later is told from that newer
+ * connection by its serial:
+ *
+ *     uint64_t s = ray_ipc_handle_serial(h);   // while h is open
+ *     ...
+ *     ray_ipc_close_serial(h, s);              // closes h only if still s
+ *
+ * ray_ipc_handle_serial answers the serial of the open IPC connection at
+ * handle, inbound or outbound, looked up in the same poll as ray_ipc_send
+ * (the hook's or request's poll on this thread, otherwise the runtime's
+ * attached poll).  It is never 0 for a connection, stays the same for the
+ * connection's whole life and is not given to another connection in this
+ * process.  It answers 0 when handle names no open IPC connection there: a
+ * closed or unused handle, a listener, no poll attached.  A serial is a plain
+ * number: nothing to free, and keeping it does not keep the connection open.
+ *
+ * ray_ipc_close_serial closes handle as ray_ipc_close does (the close hook
+ * runs), but only when ray_ipc_handle_serial(handle) is serial at the time of
+ * the call.  Otherwise, and always for serial 0, it does nothing: a serial
+ * kept from a closed connection never closes a newer one on the same handle.
+ * Call both on the thread that runs the handle's poll, as ray_ipc_close. */
+uint64_t  ray_ipc_handle_serial(int64_t handle);
+void      ray_ipc_close_serial(int64_t handle, uint64_t serial);
 /* Every send borrows msg (a lazy value is materialised on a copy): the
  * caller releases it after the call, whatever the answer.  An error given
  * as msg is sent or refused like any value, never answered: free it too.  The synchronous

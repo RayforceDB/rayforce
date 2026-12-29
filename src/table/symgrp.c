@@ -650,16 +650,6 @@ int64_t ray_symgrp_task_off(const ray_symgrp_t* g, int64_t t, bool again) {
     return g->offb && t >= 0 && t < g->ntasks ? g->offb[2 * t + (again ? 1 : 0)] : -1;
 }
 
-void ray_symgrp_task_written(ray_symgrp_t* g, int64_t t) {
-    if (t < 0 || t >= g->ntasks || !sg_rows(g) || !g->offb || !g->nown) return;
-    /* its two runs by position (sg_rank_pos: a task's base in each is its
-     * first rank word) */
-    ray_symimp_final(g->imp, g->pos0 + g->tasks[t].arank[0],
-                     g->pos0 + (t + 1 < g->ntasks ? (int64_t)g->tasks[t + 1].arank[0] : g->pagain));
-    ray_symimp_final(g->imp, g->pos0 + g->tasks[t].rank[0],
-                     g->pos0 + (t + 1 < g->ntasks ? (int64_t)g->tasks[t + 1].rank[0] : g->nown));
-}
-
 int64_t ray_symgrp_window(const ray_symgrp_t* g, int64_t ta, int64_t budget) {
     int64_t tb = ta, sum = 0;
     while (tb < g->ntasks && (tb == ta || sum + g->tasks[tb].cand <= budget)) sum += g->tasks[tb++].cand;
@@ -928,7 +918,6 @@ static int64_t sg_collide(ray_symgrp_t* g, uint64_t h, const char* s, uint32_t l
         if (ray_symimp_reserve(g->imp, 1, 4 + (int64_t)len, &p0, &o0) &&
             (x = (sg_ent_t*)sg_push(&g->logs[sg_log(h)], sizeof(sg_ent_t)))) {
             ray_symimp_put(g->imp, p0, o0, s, len);
-            ray_symimp_final(g->imp, p0, p0 + 1);
             if (g->chi <= g->clo) g->clo = o0;
             g->chi = o0 + 4 + (int64_t)len;
             g->st.rec_bytes += 4 + (int64_t)len;
@@ -1056,7 +1045,6 @@ bool ray_symgrp_task(const ray_symgrp_t* g, int64_t t, ray_symgrp_res_t* res) { 
 int64_t ray_symgrp_task_off(const ray_symgrp_t* g, int64_t t, bool again) { (void)g; (void)t; (void)again; return -1; }
 int64_t ray_symgrp_window(const ray_symgrp_t* g, int64_t ta, int64_t budget) { (void)g; (void)budget; return ta + 1; }
 void ray_symgrp_writeback(ray_symgrp_t* g, int64_t ta, int64_t tb) { (void)g; (void)ta; (void)tb; }
-void ray_symgrp_task_written(ray_symgrp_t* g, int64_t t) { (void)g; (void)t; }
 bool ray_symgrp_load(ray_symgrp_t* g, int64_t ta, int64_t tb) { (void)g; (void)ta; (void)tb; return false; }
 bool ray_symgrp_same(ray_symgrp_t* g, uint32_t pos, const char* s, uint32_t len) { (void)g; (void)pos; (void)s; (void)len; return false; }
 bool ray_symgrp_defer(ray_symgrp_t* g, uint32_t worker, int64_t t, uint32_t local, uint64_t h, uint32_t pos, const char* s, uint32_t len) {

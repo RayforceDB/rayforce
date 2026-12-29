@@ -1,0 +1,254 @@
+;; @also-unfused
+;; @requires: posix  (parted fixture under /tmp, cleaned through a POSIX shell via .sys.exec)
+;; #3365. A keyless aggregate of a helper the planner leaves as a call, its
+;; arguments reading only the rows: the helper runs once over the kept
+;; columns, alone, beside a literal or a column and under arithmetic, as a
+;; pure helper's call does; its effects never choose one call per row.  A
+;; vector it gives is reduced as it stands, an atom stands for every kept row.
+(set t (table [v] (list [1 2 3 4])))
+(set n 0)
+(set E1 (fn [x] (do (set n (+ n 1)) (+ x n))))
+(at (select {r: (sum (E1 v)) from: t}) 'r) -- [14]
+n -- 1
+(set n 0)
+(at (select {r: (sum (E1 v)) k: 7 from: t}) 'r) -- [14]
+n -- 1
+(set n 0)
+(at (select {r: (sum (E1 v)) w: v from: t}) 'r) -- [14 14 14 14]
+n -- 1
+(set n 0)
+(at (select {r: (+ 0 (sum (E1 v))) from: t}) 'r) -- [14]
+n -- 1
+;; the helper sees the column whole: one call on the kept rows
+(set seen ())
+(set W (fn [x] (do (set seen (concat seen (list x))) (+ x 0))))
+(at (select {r: (sum (W v)) from: t}) 'r) -- [10]
+(at (select {r: (sum (W v)) k: 7 from: t}) 'r) -- [10]
+seen -- (list [1 2 3 4] [1 2 3 4])
+
+;; where: one call on the rows it keeps, over none on the empty column
+(set n 0)
+(at (select {r: (sum (E1 v)) from: t where: (> v 2)}) 'r) -- [9]
+n -- 1
+(set n 0)
+(at (select {r: (sum (E1 v)) k: 7 from: t where: (> v 2)}) 'r) -- [9]
+n -- 1
+(set seen ())
+(at (select {r: (sum (W v)) from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (W v)) k: 7 from: t where: (> v 2)}) 'r) -- [7]
+seen -- (list [3 4] [3 4])
+(set n 0)
+(at (select {r: (sum (E1 v)) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+(set n 0)
+(at (select {r: (sum (E1 v)) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+(set n 0)
+(at (select {r: (sum (E1 v)) from: (take t 0)}) 'r) -- [0]
+n -- 1
+(set n 0)
+(at (select {r: (sum (E1 v)) k: 7 from: (take t 0)}) 'r) -- [0]
+n -- 1
+(set seen ())
+(at (select {r: (sum (W v)) from: t where: (> v 9)}) 'r) -- [0]
+(count seen) -- 1
+(count (first seen)) -- 0
+
+;; an atom stands for every kept row, with an effect as without one
+(set n 0)
+(set F (fn [x] (do (set n (+ n 1)) (first x))))
+(set PF (fn [x] (do (let y (first x)) y)))
+(at (select {r: (sum (F v)) from: t}) 'r) -- [4]
+n -- 1
+(at (select {r: (sum (F v)) k: 7 from: t}) 'r) -- [4]
+n -- 2
+(at (select {r: (sum (PF v)) from: t}) 'r) -- [4]
+(at (select {r: (sum (PF v)) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (sum (F v)) from: t where: (> v 2)}) 'r) -- [6]
+(at (select {r: (sum (F v)) k: 7 from: t where: (> v 2)}) 'r) -- [6]
+(at (select {r: (sum (F v)) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (count (F v)) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (avg (F v)) from: t}) 'r) -- [1.0]
+(at (select {r: (max (F v)) k: 7 from: t}) 'r) -- [1]
+;; prod, avg and max reduce the one vector the call gives
+(set n 0)
+(at (select {r: (prod (E1 v)) from: t}) 'r) -- [120]
+n -- 1
+(set n 0)
+(at (select {r: (prod (E1 v)) k: 7 from: t}) 'r) -- [120]
+n -- 1
+(set n 0)
+(at (select {r: (avg (E1 v)) from: t}) 'r) -- [3.5]
+n -- 1
+(set n 0)
+(at (select {r: (avg (E1 v)) k: 7 from: t}) 'r) -- [3.5]
+n -- 1
+(set n 0)
+(at (select {r: (max (E1 v)) from: t}) 'r) -- [5]
+n -- 1
+(set n 0)
+(at (select {r: (max (E1 v)) k: 7 from: t}) 'r) -- [5]
+n -- 1
+;; filtered prod: one call on [3 4] on both routes
+(set n 0)
+(at (select {r: (prod (E1 v)) from: t where: (> v 2)}) 'r) -- [20]
+n -- 1
+(set n 0)
+(at (select {r: (prod (E1 v)) k: 7 from: t where: (> v 2)}) 'r) -- [20]
+n -- 1
+;; a vector of another length is reduced as it stands
+(set L (fn [x] (do (set n (+ n 1)) (til 3))))
+(set n 0)
+(at (select {r: (sum (L v)) from: t}) 'r) -- [3]
+(at (select {r: (sum (L v)) k: 7 from: t}) 'r) -- [3]
+n -- 2
+;; two outputs: one call each
+(set n 0)
+(at (select {r: (sum (E1 v)) s: (sum (E1 v)) from: t}) 's) -- [18]
+n -- 2
+
+;; errors: the helper's own after one call, an atom the aggregate does not
+;; admit is its type error, not its identity
+(set code (fn [e] (at e 'code)))
+(set R (fn [x] (do (set n (+ n 1)) (+ x 'a))))
+(set n 0)
+(try (select {r: (sum (R v)) from: t}) code) -- 'type
+n -- 1
+(try (select {r: (sum (R v)) k: 7 from: t}) code) -- 'type
+n -- 2
+(set S (fn [x] (do (set n (+ n 1)) 'a)))
+(set n 0)
+(try (select {r: (sum (S v)) from: t}) code) -- 'type
+(try (select {r: (sum (S v)) k: 7 from: t}) code) -- 'type
+(try (select {r: (sum (S v)) from: t where: (> v 9)}) code) -- 'type
+n -- 3
+(set ST (fn [x] (do (set n (+ n 1)) "ab")))
+(try (select {r: (sum (ST v)) from: t}) code) -- 'type
+(try (select {r: (sum (ST v)) k: 7 from: t}) code) -- 'type
+(at (select {r: (count (ST v)) from: t}) 'r) -- [4]
+(at (select {r: (count (ST v)) k: 7 from: t}) 'r) -- [4]
+
+;; under arithmetic the atom stands for every kept row too, one call
+(set n 0)
+(at (select {r: (+ 0 (sum (F v))) from: t}) 'r) -- [4]
+n -- 1
+(at (select {r: (+ 0 (sum (F v))) k: 7 from: t}) 'r) -- [4]
+n -- 2
+(at (select {r: (+ 0 (sum (F v))) w: v from: t}) 'r) -- [4 4 4 4]
+n -- 3
+(at (select {r: (* 2 (sum (F v))) from: t where: (> v 2)}) 'r) -- [12]
+(at (select {r: (* 2 (sum (F v))) k: 7 from: t where: (> v 2)}) 'r) -- [12]
+n -- 5
+(at (select {r: (+ 0 (sum (F v))) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (+ 0 (sum (F v))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 7
+(at (select {r: (+ 0 (count (ST v))) from: t}) 'r) -- [4]
+(at (select {r: (+ 0 (count (ST v))) k: 7 from: t}) 'r) -- [4]
+(set n 0)
+(at (select {r: (+ (sum (F v)) (sum (E1 v))) from: t}) 'r) -- [22]
+n -- 2
+(set n 0)
+(at (select {r: (neg (max (E1 v))) k: 7 from: t}) 'r) -- [-5]
+n -- 1
+(try (select {r: (+ 0 (sum (R v))) from: t}) code) -- 'type
+(try (select {r: (+ 0 (sum (S v))) k: 7 from: t}) code) -- 'type
+
+;; a helper held by a local, or written in the call, is the same helper
+(set n 0)
+((fn [L] (at (select {r: (sum (L v)) from: t}) 'r)) E1) -- [14]
+n -- 1
+(set n 0)
+((fn [L] (at (select {r: (sum (L v)) k: 7 from: t}) 'r)) E1) -- [14]
+n -- 1
+(set n 0)
+((fn [L] (at (select {r: (sum (L v)) from: t where: (> v 2)}) 'r)) E1) -- [9]
+n -- 1
+(set n 0)
+((fn [L] (at (select {r: (+ 0 (sum (L v))) from: t}) 'r)) F) -- [4]
+((fn [L] (at (select {r: (+ 0 (sum (L v))) k: 7 from: t}) 'r)) F) -- [4]
+n -- 2
+(set n 0)
+(at (select {r: (sum ((fn [x] (do (set n (+ n 1)) (+ x n))) v)) from: t}) 'r) -- [14]
+n -- 1
+(set n 0)
+(at (select {r: (sum ((fn [x] (do (set n (+ n 1)) (+ x n))) v)) k: 7 from: t}) 'r) -- [14]
+n -- 1
+(set n 0)
+(at (select {r: (sum ((fn [x] (do (set n (+ n 1)) (+ x n))) v)) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+(set n 0)
+(at (select {r: (+ 0 (sum ((fn [x] (do (set n (+ n 1)) (first x))) v))) from: t}) 'r) -- [4]
+(at (select {r: (sum ((fn [x] (do (set n (+ n 1)) (first x))) v)) k: 7 from: t}) 'r) -- [4]
+n -- 2
+;; a local named like a column wins as in a projection; a global loses
+(set tl (table [v L] (list [1 2 3 4] [10 20 30 40])))
+(set n 0)
+((fn [L] (at (select {r: (sum (L v)) from: tl}) 'r)) E1) -- [14]
+n -- 1
+(set n 0)
+((fn [L] (at (select {r: (sum (L v)) k: 7 from: tl}) 'r)) E1) -- [14]
+n -- 1
+(set L E1)
+(try (select {r: (sum (L v)) from: tl}) code) -- 'type
+(try (select {r: (sum (L v)) k: 7 from: tl}) code) -- 'type
+n -- 1
+
+;; a count of the text a helper gives is the kept rows, no column of it
+(set W4 (table [v] (list (til 32))))
+(set W (table [v] (list (til 32768))))
+(at (select {r: (count (ST v)) k: 7 from: W}) 'r) -- [32768]
+(at (select {r: (+ 0 (count (ST v))) from: W}) 'r) -- [32768]
+(set narrow (at (.mem.ts (select {r: (count (ST v)) k: 7 from: W4})) 'allocated-bytes))
+(< (at (.mem.ts (select {r: (count (ST v)) k: 7 from: W})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (count (ST v)) from: W})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (+ 0 (count (ST v))) from: W})) 'allocated-bytes) (* 4 narrow)) -- true
+
+;; map asks for one call per row: the old answer, on every route
+(set n 0)
+(at (select {r: (sum (map E1 v)) from: t}) 'r) -- [20]
+n -- 4
+(set n 0)
+(at (select {r: (sum (map E1 v)) k: 7 from: t}) 'r) -- [20]
+n -- 4
+(set n 0)
+(at (select {r: (+ 0 (sum (map E1 v))) from: t}) 'r) -- [20]
+n -- 4
+(at (select {r: (sum (map F v)) from: t}) 'r) -- [10]
+(at (select {r: (sum (map F v)) k: 7 from: t}) 'r) -- [10]
+
+;; unchanged: a helper written in place, by:, update
+(set I (fn [x] (first x)))
+(at (select {r: (sum (I v)) from: t}) 'r) -- [1]
+(at (select {r: (sum (I v)) k: 7 from: t}) 'r) -- [1]
+(set tg (table [v g] (list [1 2 3 4] [a a b b])))
+(set n 0)
+(at (select {r: (sum (E1 v)) by: g from: tg}) 'r) -- [5 11]
+n -- 2
+(set n 0)
+(at (update {r: (sum (E1 v)) from: t}) 'r) -- [14 14 14 14]
+n -- 1
+
+;; the generic null is no argument of an aggregate (#2333)
+(set GN (fn [x] (do (set n (+ n 1)) null)))
+(try (select {r: (sum (GN v)) from: t}) code) -- 'type
+(try (select {r: (count (GN v)) k: 7 from: t}) code) -- 'type
+(try (select {r: (+ 0 (count (GN v))) from: t}) code) -- 'type
+
+;; a parted table reads the same
+(set PR (format "/tmp/rfl_keyless_row_helper_3365_%" (get (.sys.info) 'pid)))
+(.sys.exec (format "rm -rf %" PR)) -- 0
+(.db.splayed.set (format "%/2024.01.01/t/" PR) (table [v] (list [1 2])) (format "%/.sym" PR))
+(.db.splayed.set (format "%/2024.01.02/t/" PR) (table [v] (list [3 4])) (format "%/.sym" PR))
+(set P (.db.parted.get (format "%/" PR) 't))
+(set n 0)
+(at (select {r: (sum (E1 v)) from: P}) 'r) -- [14]
+n -- 1
+(set n 0)
+(at (select {r: (sum (E1 v)) k: 7 from: P}) 'r) -- [14]
+n -- 1
+(set n 0)
+(at (select {r: (sum (F v)) from: P}) 'r) -- [4]
+(at (select {r: (+ 0 (sum (F v))) from: P}) 'r) -- [4]
+(at (select {r: (+ 0 (sum (F v))) k: 7 from: P where: (> v 2)}) 'r) -- [6]
+n -- 3
+(.sys.exec (format "rm -rf %" PR)) -- 0

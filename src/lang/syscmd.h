@@ -91,6 +91,9 @@ const ray_syscmd_t* ray_syscmd_lookup(const char* name, size_t name_len);
  * for a command a signal killed.  .sys.exec and .sys.cmd's shell fallback. */
 int64_t ray_shell_exit_code(int status);
 
+/* Also used for malformed search lines rejected before dispatch. */
+void ray_syscmd_search_usage(void);
+
 /* Walk the table.  Returns the entry array + count. */
 const ray_syscmd_t* ray_syscmd_table(size_t* out_count);
 

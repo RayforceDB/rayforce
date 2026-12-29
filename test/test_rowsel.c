@@ -622,6 +622,73 @@ static test_result_t test_rowsel_emit_runs_equiv(void) {
     PASS();
 }
 
+/* Builders from rowsel_builders_init (arrays allocated at their first
+ * kept row; grain 8 segments, and an even split) stitch to the selection
+ * one builder makes of the same bools: over 2^22 indices, so the stitch
+ * runs in parallel, each task copying and freeing its builders' indices; a
+ * cancel at that dispatch stitches on the caller instead.  NONE, ALL and
+ * MIX segments, a short last morsel, a builder of no kept row (no arrays)
+ * and one of no index. */
+static test_result_t test_rowsel_builders_stitch(void) {
+    ray_heap_init();
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    const int64_t nrows = (int64_t)RAY_MORSEL_ELEMS * 7400 + 77;
+    const uint32_t n_segs = (uint32_t)((nrows + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS);
+    ray_t* buf = ray_alloc((size_t)nrows);
+    uint8_t* p = (uint8_t*)ray_data(buf);
+    for (int64_t i = 0; i < nrows; i++) {
+        uint32_t seg = (uint32_t)(i / RAY_MORSEL_ELEMS);
+        p[i] = seg % 50 == 7 ? 1 : (seg >= 16 && seg < 24) || seg % 50 == 9 ? 0
+             : (uint8_t)(i % 3 != 0 && (i * 7919) % 11 != 4);
+    }
+    rowsel_builder_t one;
+    rowsel_builder_init(&one, n_segs);
+    for (uint32_t s = 0; s < n_segs; s++) {
+        int64_t lo = (int64_t)s * RAY_MORSEL_ELEMS;
+        rowsel_emit_segment(&one, s, p + lo, nrows - lo < RAY_MORSEL_ELEMS ? nrows - lo : RAY_MORSEL_ELEMS);
+    }
+    ray_t* ref = rowsel_builder_finish(&one, 1, nrows);
+    TEST_ASSERT_NOT_NULL(ref);
+    const int64_t ic = ray_rowsel_offsets(ref)[n_segs];
+    TEST_ASSERT_FMT(ic >= (1 << 22), "%lld indices: the stitch would not run in parallel", (long long)ic);
+    static const struct { uint32_t n, grain; uint32_t cancel; } cfg[] = {
+        { 926, 8, 0 }, { 37, 0, 0 }, { 926, 8, 1 }, { 5, 0, 1 },
+    };
+    ray_t* bh = ray_alloc(926 * sizeof(rowsel_builder_t));
+    TEST_ASSERT_NOT_NULL(bh);
+    rowsel_builder_t* b = (rowsel_builder_t*)ray_data(bh);
+    for (size_t k = 0; k < sizeof(cfg) / sizeof(cfg[0]); k++) {
+        rowsel_builders_init(b, cfg[k].n, n_segs, cfg[k].grain);
+        uint32_t s = 0;
+        for (uint32_t w = 0; w < cfg[k].n; w++)
+            for (uint32_t l = 0; l < b[w].n_segs; l++, s++) {
+                int64_t lo = (int64_t)s * RAY_MORSEL_ELEMS;
+                rowsel_emit_segment(&b[w], l, p + lo, nrows - lo < RAY_MORSEL_ELEMS ? nrows - lo : RAY_MORSEL_ELEMS);
+            }
+        TEST_ASSERT_EQ_I(s, n_segs);
+        if (cfg[k].cancel) ray_pool_test_cancel_at(1, true);
+        ray_t* got = rowsel_builder_finish(b, cfg[k].n, nrows);
+        ray_pool_test_cancel_at(0, false);
+        ray_clear_interrupt();
+        TEST_ASSERT_NOT_NULL(got);
+        TEST_ASSERT_FMT(ray_rowsel_meta(got)->total_pass == ray_rowsel_meta(ref)->total_pass, "cfg %zu total_pass", k);
+        TEST_ASSERT_FMT(memcmp(ray_rowsel_flags(got), ray_rowsel_flags(ref), n_segs) == 0, "cfg %zu flags", k);
+        TEST_ASSERT_FMT(memcmp(ray_rowsel_offsets(got), ray_rowsel_offsets(ref),
+                               (size_t)(n_segs + 1) * sizeof(uint32_t)) == 0, "cfg %zu offsets", k);
+        TEST_ASSERT_FMT(memcmp(ray_rowsel_idx(got), ray_rowsel_idx(ref), (size_t)ic * sizeof(uint16_t)) == 0,
+                        "cfg %zu idx", k);
+        for (uint32_t w = 0; w < cfg[k].n; w++)
+            TEST_ASSERT_FMT(!b[w].idx && !b[w].seg_flags, "cfg %zu builder %u kept an array", k, w);
+        ray_rowsel_release(got);
+    }
+    ray_release(bh);
+    ray_rowsel_release(ref);
+    ray_release(buf);
+    ray_heap_destroy();
+    PASS();
+}
+
 /* ray_rowsel_head keeps the first `limit` rows of a selection, in order:
  * whole segments before the cut as they are, the cut segment MIX (an ALL
  * one too), NONE after it.  Segments: MIX, ALL, NONE, a partial MIX. */
@@ -731,6 +798,7 @@ const test_entry_t rowsel_entries[] = {
     { "rowsel/intersect_mixed_reused_block", test_rowsel_intersect_mixed_reused_block, NULL, NULL },
     { "rowsel/emit_equiv", test_rowsel_emit_equiv, NULL, NULL },
     { "rowsel/emit_runs_equiv", test_rowsel_emit_runs_equiv, NULL, NULL },
+    { "rowsel/builders_stitch", test_rowsel_builders_stitch, NULL, NULL },
     { "rowsel/head", test_rowsel_head, NULL, NULL },
     { "rowsel/to_indices_cancel", test_rowsel_to_indices_cancel, NULL, rs_cancel_teardown },
     { NULL, NULL, NULL, NULL },

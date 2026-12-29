@@ -1,0 +1,20 @@
+;; @also-unfused
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set b true)
+(set m false)
+(list (at (select {r: (+ 0 (count (set m b))) from: t by: w}) 'r) m) -- (list [2 1 1] true)
+(list (at (select {r: (+ 0 (count (set m (not true)))) from: t by: w}) 'r) m) -- (list [2 1 1] false)
+(set m true)
+(list (at (select {r: (+ 0 (count (set m (== true false)))) from: t by: w}) 'r) m) -- (list [2 1 1] false)
+(list (at (select {r: (+ 0 (count (set m (== b (not false))))) from: t by: w}) 'r) m) -- (list [2 1 1] true)
+(list (at (select {r: (+ 0 (count (set m (!= b (== 1 1))))) from: t by: w}) 'r) m) -- (list [2 1 1] false)
+
+;; The same global holding a boolean vector must keep its own count.
+(set b [true false])
+(list (at (select {r: (+ 0 (count (set m b))) from: t by: w}) 'r) m) -- (list [2 2 2] b)
+(list (at (select {r: (+ 0 (count (set m (not b)))) from: t by: w}) 'r) m) -- (list [2 2 2] [false true])
+
+;; A rejected query must not perform the deferred assignment.
+(set m true)
+(try (select {r: (+ 0 (count (set m (not m)))) from: t by: w take: missing}) (fn [e] (at e 'code))) -- 'name
+m -- true

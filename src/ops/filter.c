@@ -771,7 +771,7 @@ ray_t* ray_table_gather_rows(ray_t* input, const int64_t* match_idx, int64_t fou
     const int64_t* cnt = parted_table_counts(input, &ncnt);   /* ragged partitions */
     int64_t ncols = ray_table_ncols(input);
     ray_t* tbl = ray_table_new(ncols);
-    if (!tbl || RAY_IS_ERR(tbl)) return tbl;
+    if (!tbl || RAY_IS_ERR(tbl)) return tbl ? tbl : ray_error("oom", NULL);
 
     for (int64_t c = 0; c < ncols; c++) {
         int64_t name_id = ray_table_col_name(input, c);
@@ -787,16 +787,16 @@ ray_t* ray_table_gather_rows(ray_t* input, const int64_t* match_idx, int64_t fou
             continue;
         }
         ray_t* col = ray_table_col_idx(input, c);
-        if (col && RAY_IS_ERR(col)) { ray_release(tbl); return col; }
-        if (!col) continue;
+        if (!col || RAY_IS_ERR(col)) { ray_release(tbl); return col ? col : ray_error("oom", NULL); }
         if (col->type == RAY_MAPCOMMON) {
             ray_t* mc = materialize_mapcommon_gather(col, match_idx, found);
             if (!mc || RAY_IS_ERR(mc)) {
                 ray_release(tbl);
-                return mc;
+                return mc ? mc : ray_error("oom", NULL);
             }
             tbl = ray_table_add_col(tbl, name_id, mc);
             ray_release(mc);
+            if (!tbl || RAY_IS_ERR(tbl)) return tbl ? tbl : ray_error("oom", NULL);
             continue;
         }
         int8_t out_type = RAY_IS_PARTED(col->type)
@@ -837,19 +837,21 @@ ray_t* ray_table_gather_rows(ray_t* input, const int64_t* match_idx, int64_t fou
                     if (!RAY_IS_ERR(lcol)) lcol->len = found;
                 }
             }
-            if (!lcol) continue;
-            if (RAY_IS_ERR(lcol) && strcmp(ray_err_code(lcol), "cancel") == 0) {
+            if (!lcol || RAY_IS_ERR(lcol)) {
                 ray_release(tbl);
-                return lcol;
+                return lcol ? lcol : ray_error("oom", NULL);
             }
-            if (RAY_IS_ERR(lcol)) { ray_error_free(lcol); continue; }
             tbl = ray_table_add_col(tbl, name_id, lcol);
             ray_release(lcol);
+            if (!tbl || RAY_IS_ERR(tbl)) return tbl ? tbl : ray_error("oom", NULL);
             continue;
         }
         uint8_t esz = ray_sym_elem_size(out_type, out_attrs);
         ray_t* new_col = typed_vec_new(out_type, out_attrs, found);
-        if (!new_col || RAY_IS_ERR(new_col)) continue;
+        if (!new_col || RAY_IS_ERR(new_col)) {
+            ray_release(tbl);
+            return new_col ? new_col : ray_error("oom", NULL);
+        }
         new_col->len = found;
         char* dst = (char*)ray_data(new_col);
         memset(dst, 0, (size_t)found * esz);
@@ -894,6 +896,7 @@ ray_t* ray_table_gather_rows(ray_t* input, const int64_t* match_idx, int64_t fou
             ray_sym_vec_adopt_domain(new_col, sym_domain_rep(col));
         tbl = ray_table_add_col(tbl, name_id, new_col);
         ray_release(new_col);
+        if (!tbl || RAY_IS_ERR(tbl)) return tbl ? tbl : ray_error("oom", NULL);
     }
 
     return tbl;
@@ -944,9 +947,6 @@ ray_t* exec_filter_head(ray_t* input, ray_t* pred, int64_t limit) {
         limit = 0;   /* a parted table takes no `take`: gather no rows */
     }
     if (limit > nrows) limit = nrows;
-
-    /* VLA guard */
-    if (ncols > 256) return ray_error("limit", "table exceeds 256 columns");
 
     /* Collect up to `limit` matching row indices, stopping early */
     ray_t* idx_hdr = NULL;
@@ -1464,12 +1464,22 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
      * Handled here for safety.) */
     if (pass_count == nrows) { ray_retain(tbl); return tbl; }
 
+    /* Bound scratch by the projection. Count matches on wide inputs:
+     * a name may occur more than once, so keep_n alone is not a bound. */
+    enum { STACK_COLS = 256 };
+    int64_t width = ray_table_ncols(tbl);
+    int64_t capacity = width;
+    if (use_keep && width > STACK_COLS) {
+        capacity = 0;
+        for (int64_t c = 0; c < width; c++)
+            capacity += sel_compact_keep(ray_table_col_name(tbl, c), keep_syms, keep_n);
+    }
+
     /* None-pass: return empty table with same schema */
     if (pass_count == 0) {
-        int64_t ncols = ray_table_ncols(tbl);
-        ray_t* empty = ray_table_new(ncols);
+        ray_t* empty = ray_table_new(capacity);
         if (!empty || RAY_IS_ERR(empty)) return empty ? empty : ray_error("oom", NULL);
-        for (int64_t c = 0; c < ncols; c++) {
+        for (int64_t c = 0; c < width; c++) {
             if (use_keep &&
                 !sel_compact_keep(ray_table_col_name(tbl, c), keep_syms, keep_n))
                 continue;
@@ -1502,8 +1512,8 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
         return empty;
     }
 
-    int64_t ncols = ray_table_ncols(tbl);
-    if (ncols <= 0) { ray_retain(tbl); return tbl; }
+    if (width <= 0) { ray_retain(tbl); return tbl; }
+    if (!capacity) return ray_table_new(0);
 
     /* Gather by runs only when it pays for its setup a column and its walk
      * of the morsels: SEL_RUNS_MIN kept rows at least, and as many on
@@ -1532,16 +1542,31 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
 
     /* Parallel multi-column gather (same pattern as exec_filter) */
     ray_pool_t* pool = ray_pool_get();
-    ray_t* out = ray_table_new(ncols);
+    ray_t* out = ray_table_new(capacity);
     if (!out || RAY_IS_ERR(out)) { scratch_free(idx_hdr); return out ? out : ray_error("oom", NULL); }
 
-    /* VLA guard: 256 cols max for stack arrays */
-    if (ncols > 256) { scratch_free(idx_hdr); ray_release(out); return ray_error("limit", "table exceeds 256 columns"); }
-
-    ray_t* new_cols[ncols];
-    ray_t* src_cols[ncols];   /* borrowed: the plain kept columns */
-    int64_t col_names[ncols];
-    bool by_runs[ncols];      /* gathered from the selection's morsels (sel_runs_gather): read only when any_runs */
+    /* Keep the small gather on the stack. For larger results carve one
+     * block, with the most strictly aligned array first. */
+    int64_t local = capacity <= STACK_COLS ? capacity : 1;
+    int64_t names[local];
+    ray_t* cols[2 * local];
+    bool runs[local];
+    int64_t* col_names = names;
+    ray_t** new_cols = cols;
+    bool* by_runs = runs;
+    ray_t* cols_hdr = NULL;
+    if (capacity > STACK_COLS) {
+        size_t stride = sizeof(int64_t) + 2 * sizeof(ray_t*) + sizeof(bool);
+        if ((uint64_t)capacity > SIZE_MAX / stride ||
+            !(col_names = scratch_alloc(&cols_hdr, (size_t)capacity * stride))) {
+            scratch_free(idx_hdr);
+            ray_release(out);
+            return ray_error("oom", NULL);
+        }
+        new_cols = (ray_t**)(col_names + capacity);
+        by_runs = (bool*)(new_cols + 2 * capacity);
+    }
+    ray_t** src_cols = new_cols + capacity;
     bool has_parted = false;
     bool need_idx = false;    /* a column reads the kept rows as match_idx */
     bool any_runs = false;    /* a column gathers by runs */
@@ -1549,57 +1574,39 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
     int64_t max_segs = 0;
     /* A failure from here on is the answer (sc_fail), never a table short
      * of a column or the rows unselected (#1818). */
-    memset(new_cols, 0, sizeof new_cols);
     ray_t* plan_hdr = NULL;
     ray_t* sc_err = NULL;
-    /* The generation-2 slots, at once when the pool takes them a column a
-     * task (#2279); the loop below gathers any left NULL */
-    {
-        ray_t* encs[ncols];
-        bool any_enc = false;
-        for (int64_t c = 0; c < ncols; c++) {
-            encs[c] = use_keep && !sel_compact_keep(ray_table_col_name(tbl, c), keep_syms, keep_n) ? NULL
-                    : ray_col_gather_slot(ray_table_get_col_enc_idx(tbl, c));
-            any_enc |= encs[c] != NULL;
-        }
-        if (any_enc && (sc_err = ray_col_gather_sel_cols(encs, ncols, sel, new_cols)) != NULL) goto sc_fail;
-    }
 
+    /* Pack in schema order. Until the parallel encoded gather finishes,
+     * col_names holds source indices and src_cols the encoded slots. */
+    int64_t ncols = 0;
+    bool any_enc = false;
+    for (int64_t i = 0; i < width; i++) {
+        if (use_keep && !sel_compact_keep(ray_table_col_name(tbl, i), keep_syms, keep_n)) continue;
+        col_names[ncols] = i;
+        src_cols[ncols] = ray_col_gather_slot(ray_table_get_col_enc_idx(tbl, i));
+        any_enc |= src_cols[ncols] != NULL;
+        ncols++;
+    }
+    memset(new_cols, 0, (size_t)ncols * sizeof(*new_cols));
+    if (any_enc && (sc_err = ray_col_gather_sel_cols(src_cols, ncols, sel, new_cols)) != NULL) goto sc_fail;
 
     for (int64_t c = 0; c < ncols; c++) {
-        col_names[c] = ray_table_col_name(tbl, c);
-        src_cols[c] = NULL;
-        if (use_keep && !sel_compact_keep(col_names[c], keep_syms, keep_n)) {
-            new_cols[c] = NULL; continue;
-        }
+        int64_t i = col_names[c];
+        col_names[c] = ray_table_col_name(tbl, i);
 #ifdef DEBUG
         atomic_fetch_add_explicit(&g_cols_gathered, 1, memory_order_relaxed);
 #endif
-        /* A generation-2 slot (single file or parted) gathers under the
-         * selection into its finished column; src_cols[c] stays NULL, so
-         * the batch gather, the LIST and parted passes and the fix-ups
-         * below skip it. */
-        ray_t* enc = ray_col_gather_slot(ray_table_get_col_enc_idx(tbl, c));
+        ray_t* enc = src_cols[c];
         if (enc) {
-            if (new_cols[c]) continue;           /* gathered with the others */
-            ray_t* ge = ray_col_gather_enc(enc, sel, false, NULL, 0, &new_cols[c]);
-            if (ge) {
-                for (int64_t k = 0; k < ncols; k++)
-                    if (new_cols[k]) ray_release(new_cols[k]);
-                scratch_free(idx_hdr);
-                ray_release(out);
-                return ge;
-            }
+            src_cols[c] = NULL;   /* skip the plain-column passes below */
+            if (new_cols[c]) continue;
+            sc_err = ray_col_gather_enc(enc, sel, false, NULL, 0, &new_cols[c]);
+            if (sc_err) goto sc_fail;
             continue;
         }
-        ray_t* col = ray_table_col_idx(tbl, c);
-        if (col && RAY_IS_ERR(col)) {
-            for (int64_t k = 0; k < ncols; k++)
-                if (new_cols[k]) ray_release(new_cols[k]);
-            scratch_free(idx_hdr);
-            ray_release(out);
-            return col;
-        }
+        ray_t* col = ray_table_col_idx(tbl, i);
+        if (col && RAY_IS_ERR(col)) { sc_err = col; goto sc_fail; }
         if (!col) { new_cols[c] = NULL; continue; }
         src_cols[c] = col;
         if (col->type == RAY_MAPCOMMON) {
@@ -1830,14 +1837,7 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
         }
     }
 
-    if (cancelled) {
-        for (int64_t c = 0; c < ncols; c++)
-            if (new_cols[c]) ray_release(new_cols[c]);
-        ray_release(out);
-        scratch_free(idx_hdr);
-        scratch_free(plan_hdr);
-        return ray_error("cancel", NULL);
-    }
+    if (cancelled) { sc_err = ray_error("cancel", NULL); goto sc_fail; }
 
     for (int64_t c = 0; c < ncols; c++) {
         if (!new_cols[c]) continue;
@@ -1868,10 +1868,16 @@ ray_t* sel_compact(ray_graph_t* g, ray_t* tbl, ray_t* sel,
         out = ray_table_add_col(out, col_names[c], new_cols[c]);
         ray_release(new_cols[c]);
         new_cols[c] = NULL;
+        if (!out || RAY_IS_ERR(out)) {
+            sc_err = out ? out : ray_error("oom", NULL);
+            out = NULL;
+            goto sc_fail;
+        }
     }
 
     scratch_free(idx_hdr);
     scratch_free(plan_hdr);
+    scratch_free(cols_hdr);
     return out;
 
 sc_fail:
@@ -1880,5 +1886,6 @@ sc_fail:
     if (out) ray_release(out);
     scratch_free(idx_hdr);
     scratch_free(plan_hdr);
+    scratch_free(cols_hdr);
     return sc_err;
 }

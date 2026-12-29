@@ -1,0 +1,180 @@
+;; #3220: under by:, arithmetic or an `if` around count of a vector or a list
+;; `eval` gives reads it by each group's rows, as the bare count does: over
+;; groups of 2, 1 and 1 rows (+ 0 (count (eval V))) is [2 1 1], was [4 4 4]
+;; (and [3 3 3] for three elements: rows past the end read as null).
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set V [1 2 3 4])
+(set V3 [1 2 3])
+(set L (quote (list 1 "a" 'b 2.0)))
+(set L3 (quote (list 1 "a" 'b)))
+
+;; bare and in arithmetic, four and three elements, vectors and lists
+(at (select {r: (count (eval V)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval V))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (eval V3)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval V3))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (eval [1 2 3])) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval [1 2 3]))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (eval L)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval L))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (eval L3)) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval L3))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval (quote (list 1 2 3))))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval (quote (til 3))))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval [1 2 3 4 5 6]))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval []))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (* 10 (count (eval V3))) from: t by: w}) 'r) -- [20 10 10]
+(at (select {r: (- (count v) (count (eval V3))) from: t by: w}) 'r) -- [0 0 0]
+(at (select {r: (if (> (count (eval V3)) 1) 1 0) from: t by: w}) 'r) -- [1 0 0]
+(at (select {r: (+ v (count (eval V3))) from: t by: w}) 'r) -- (list [3 4] [4] [5])
+;; evaluated lambda parameters
+(set f (fn [x] (at (select {r: (count (eval x)) from: t by: w}) 'r)))
+(set g (fn [x] (at (select {r: (+ 0 (count (eval x))) from: t by: w}) 'r)))
+(f V) -- [2 1 1]
+(g V) -- [2 1 1]
+(f V3) -- [2 1 1]
+(g V3) -- [2 1 1]
+(f L) -- [2 1 1]
+(g L) -- [2 1 1]
+(f L3) -- [2 1 1]
+(g L3) -- [2 1 1]
+
+;; where: is applied once: the groups' rows of the kept rows
+(at (select {r: (count (eval V)) from: t where: (!= v 3) by: w}) 'r) -- [2 1]
+(at (select {r: (+ 0 (count (eval V))) from: t where: (!= v 3) by: w}) 'r) -- [2 1]
+(at (select {r: (count (eval L3)) from: t where: (!= v 3) by: w}) 'r) -- [2 1]
+(at (select {r: (+ 0 (count (eval L3))) from: t where: (!= v 3) by: w}) 'r) -- [2 1]
+(at (select {r: (count (eval V)) from: t where: (> v 1) by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval V))) from: t where: (> v 1) by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval L3)) from: t where: (> v 1) by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval L3))) from: t where: (> v 1) by: w}) 'r) -- [1 1 1]
+
+;; a LIST key, several keys, beside a (reverse v) sibling
+(set l (table [v k] (list [1 2 3 4] (list [1] [1] [2 3] [4]))))
+(at (select {r: (count (eval V3)) from: l by: k}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval V3))) from: l by: k}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval L))) from: l by: k}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval V))) from: l where: (!= v 3) by: k}) 'r) -- [2 1]
+(at (select {r: (+ 0 (count (eval V))) from: l where: (> v 1) by: k}) 'r) -- [1 1 1]
+(at (select {q: (reverse v) r: (count (eval V3)) from: l by: k}) 'r) -- [2 1 1]
+(at (select {q: (reverse v) r: (+ 0 (count (eval V3))) from: l by: k}) 'r) -- [2 1 1]
+(at (select {q: (reverse v) r: (+ 0 (count (eval L3))) from: l by: k}) 'r) -- [2 1 1]
+(set u (table [v w x] (list [1 2 3 4] [1 1 2 2] [5 5 5 6])))
+(at (select {r: (count (eval V3)) from: u by: [w x]}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval V3))) from: u by: [w x]}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval L))) from: u by: [w x]}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval V))) from: u where: (!= v 3) by: [w x]}) 'r) -- [2 1]
+(at (select {r: (+ 0 (count (eval V))) from: u where: (> v 1) by: [w x]}) 'r) -- [1 1 1]
+(at (select {q: (reverse v) r: (+ 0 (count (eval V3))) from: u by: [w x]}) 'r) -- [2 1 1]
+(at (select {q: (reverse v) r: (+ 0 (count (eval V3))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {q: (reverse v) r: (+ 0 (count (eval V))) from: t where: (> v 1) by: w}) 'r) -- [1 1 1]
+
+;; the bare count changes too: a collection the `eval`'s code computes
+;; without reading a row is read by the group's rows, was counted whole
+(at (select {r: (count (eval (quote (reverse V)))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (eval (quote (reverse V3)))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (eval (quote (reverse V)))) from: t where: (!= v 3) by: w}) 'r) -- [2 1]
+(at (select {r: (count (eval (quote (reverse V)))) from: t where: (> v 1) by: w}) 'r) -- [1 1 1]
+(at (select {s: (count v) r: (count (eval (quote (reverse V)))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (count (eval (quote (reverse V)))) from: l by: k}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval (quote (reverse V))))) from: t by: w}) 'r) -- [2 1 1]
+;; its migration: count the whole collection before the query
+(set nR (count (eval (quote (reverse V)))))
+(at (select {r: (+ 0 nR) from: t by: w}) 'r) -- [4 4 4]
+(at (select {r: nR from: t by: w}) 'r) -- [4 4 4]
+;; without by: it is counted whole, as before
+(at (select {r: (count (eval (quote (reverse V)))) from: t}) 'r) -- [4]
+
+;; not changed in arithmetic: an `eval` inside another `eval`'s code or in a
+;; `do` is counted whole there, though the bare count reads the group's rows
+(at (select {r: (count (eval (quote (eval V)))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval (quote (eval V))))) from: t by: w}) 'r) -- [4 4 4]
+(at (select {r: (count (do (eval V))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (do (eval V)))) from: t by: w}) 'r) -- [4 4 4]
+
+;; an evaluated collection that reads no row runs once a query, in
+;; arithmetic as bare; in arithmetic over no group it does not run, and the
+;; column is the count's I64 (#3175)
+(set n 0)
+(set E (quote (do (set n (+ n 1)) [1 2 3])))
+(at (select {r: (+ 0 (count (eval E))) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (count (eval E)) from: t by: w}) 'r) -- [2 1 1]
+n -- 2
+(at (select {r: (+ 0 (count (eval E))) from: l by: k}) 'r) -- [2 1 1]
+n -- 3
+(at (select {r: (+ 0 (count (eval E))) from: t where: (> v 1) by: w}) 'r) -- [1 1 1]
+n -- 4
+(at (select {r: (+ 0 (count (eval E))) from: t where: (> v 10) by: w}) 'r) -- (as 'I64 [])
+n -- 4
+(at (select {r: (+ 0 (count (eval E))) from: l where: (> v 10) by: k}) 'r) -- (as 'I64 [])
+n -- 4
+(set E2 (quote (do (set n (+ n 1)) (reverse V))))
+(at (select {r: (+ 0 (count (eval E2))) from: t where: (> v 10) by: w}) 'r) -- (as 'I64 [])
+n -- 4
+(at (select {r: (+ 0 (count (eval E2))) from: t by: w}) 'r) -- [2 1 1]
+n -- 5
+
+;; a dict lookup (get is at) reads no row: read by the group's rows and
+;; run once a query, in arithmetic as bare
+(set D (dict [a] (list V)))
+(set n 0)
+(set E3 (quote (do (set n (+ n 1)) (get D 'a))))
+(at (select {r: (count (eval E3)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+(at (select {r: (+ 0 (count (eval E3))) from: t by: w}) 'r) -- [2 1 1]
+n -- 2
+(at (select {r: (+ 0 (count (eval E3))) from: t where: (!= v 3) by: w}) 'r) -- [2 1]
+n -- 3
+(at (select {r: (+ 0 (count (eval E3))) from: t where: (> v 10) by: w}) 'r) -- (as 'I64 [])
+n -- 3
+(at (select {r: (count (eval (quote (get D 'a)))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval (quote (get D 'a))))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval (get D 'a)))) from: t by: w}) 'r) -- [2 1 1]
+;; its migration: code that reads the group's rows runs in each group
+(set n 0)
+(at (select {r: (+ 0 (count (eval (quote (do (count v) (set n (+ n 1)) (get D 'a)))))) from: t by: w}) 'r) -- [4 4 4]
+n -- 3
+
+;; unchanged: what the `eval`'s argument computes from the group's columns
+;; is the group's already, counted as it is, not by the rows again
+(set d (table [v w] (list [1 1 1 2 3] [1 1 1 2 2])))
+(at (select {r: (count (eval (take v 1))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval (take v 1)))) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (count (eval (take v 0))) from: t by: w}) 'r) -- [0 0 0]
+(at (select {r: (+ 0 (count (eval (take v 0)))) from: t by: w}) 'r) -- [0 0 0]
+(at (select {r: (+ 0 (count (eval (take v 1)))) from: t where: (!= v 3) by: w}) 'r) -- [1 1]
+(at (select {r: (count (eval (distinct v))) from: d by: w}) 'r) -- [1 2]
+(at (select {r: (+ 0 (count (eval (distinct v)))) from: d by: w}) 'r) -- [1 2]
+(at (select {r: (count (eval (quote (distinct v)))) from: d by: w}) 'r) -- [1 2]
+(at (select {r: (+ 0 (count (eval (quote (distinct v))))) from: d by: w}) 'r) -- [1 2]
+(at (select {r: (+ 0 (count (eval (quote (take v 1))))) from: t by: w}) 'r) -- [1 1 1]
+;; but a global's vector the argument computes reads no row: bare too,
+;; was [1 1 1]
+(at (select {r: (count (eval (take V 1))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval (take V 1)))) from: t by: w}) 'r) -- [2 1 1]
+
+;; unchanged: what eval gives after reading the group's rows is the
+;; group's, counted as it is; a collection computed around the eval, a
+;; direct short vector, an ordinary computed collection, a string and a
+;; written atom
+(at (select {r: (+ 0 (count (eval (quote (+ v 0))))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (eval (quote (distinct (+ v 0)))))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (+ 0 (count (reverse (eval V)))) from: t by: w}) 'r) -- [4 4 4]
+(at (select {r: (+ 0 (count [1 2 3])) from: t by: w}) 'r) -- [3 3 3]
+(at (select {r: (count [1 2 3]) from: t by: w}) 'r) -- [3 3 3]
+(at (select {r: (+ 0 (count (til 4))) from: t by: w}) 'r) -- [4 4 4]
+(at (select {r: (+ 0 (count (til 3))) from: t by: w}) 'r) -- [3 3 3]
+(at (select {r: (+ 0 (count (eval "abcd"))) from: t by: w}) 'r) -- [4 4 4]
+(at (select {r: (+ 0 (count (eval "zz"))) from: t by: w}) 'r) -- [2 2 2]
+(at (select {r: (+ 0 (count "abc")) from: t by: w}) 'r) -- [3 3 3]
+(at (select {r: (+ 0 (count 5)) from: t by: w}) 'r) -- [1 1 1]
+(at (select {r: (+ 0 (count (eval 'zz))) from: t by: w}) 'r) -- [2 1 1]
+;; sum keeps aggregating the collection whole; without by: a count is whole
+(at (select {r: (+ 0 (sum (eval V3))) from: t by: w}) 'r) -- [6 6 6]
+(at (select {r: (+ 0 (count (eval V3))) from: t}) 'r) -- [3]
+;; an `eval` rebound by a let is the function called, its value counted whole
+(at (select {r: (+ 0 (count (do (let eval (fn [x] x)) (eval V3)))) from: t by: w}) 'r) -- [3 3 3]
+;; the documented migration: count the whole collection before the query
+(set nV (count (eval V3)))
+(at (select {r: (+ 0 nV) from: t by: w}) 'r) -- [3 3 3]

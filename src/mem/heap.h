@@ -57,6 +57,7 @@
  *   Bit  0x01       -RAY_STR atoms:  RAY_ATTR_STR_CELL (a string column's cell bound for a row)
  *   Bit  0x02       -RAY_STR atoms:  RAY_ATTR_STR_COLCELL (that cell's column is a STR vector)
  *   Bit  0x01       -RAY_SYM atoms:  RAY_ATTR_SYM_COLCELL (a SYM column's cell bound for a row)
+ *   Bit  0x02       internal RAY_LIST expressions: FV_LATE_ENLIST (query.c)
  *   Bit  0x02       -RAY_I64 atoms:  RAY_ATTR_GRAPH (ray_rel_t* CSR handle in .i64)
  *   Bit  0x04       -RAY_I64 atoms:  RAY_ATTR_HNSW (HNSW handle in .i64)
  *   Bit  0x08       vectors:         RAY_ATTR_HAS_INDEX (index ray_t* in aux[0..7])
@@ -312,6 +313,25 @@ typedef struct ray_dispatch  ray_dispatch_t;
 void     ray_heap_init(void);
 void     ray_heap_destroy(void);
 
+/* What a heap's start takes from the environment (the slab budget,
+ * RAY_SLAB_BUDGET; the spill directory, RAY_HEAP_SWAP / TMPDIR), read once
+ * by ray_heap_env_read.  A thread pool reads it as it is made and starts
+ * each worker's heap from it (ray_heap_init_env), so a worker coming up
+ * after the pool is handed out calls no getenv a caller's setenv could
+ * race.  ray_heap_take_idle pops an abandoned heap and makes it ready for
+ * adoption (on the calling thread); ray_heap_init_env binds it to the
+ * calling thread, or maps a fresh heap when `taken` is NULL;
+ * ray_heap_give_back returns a taken heap nobody bound.  ray_heap_init()
+ * is all of it for the calling thread. */
+typedef struct {
+    size_t slab_budget;
+    char   swap_path[256];
+} ray_heap_env_t;
+void     ray_heap_env_read(ray_heap_env_t* env);
+ray_heap_t* ray_heap_take_idle(const ray_heap_env_t* env);
+void     ray_heap_init_env(const ray_heap_env_t* env, ray_heap_t* taken);
+void     ray_heap_give_back(ray_heap_t* h);
+
 /* Detach the calling thread from its heap WITHOUT tearing the heap down:
  * the heap stays registered and is handed to the next thread that calls
  * ray_heap_init().  It keeps the pools that hold a live block; its empty
@@ -357,6 +377,13 @@ void    ray_query_mem_set_limit(int64_t bytes);
 int64_t ray_query_mem_limit(void);
 void    ray_query_mem_begin(void);
 int64_t ray_query_mem_end(void);
+/* suspend stops the count of the request being evaluated, if one is counted,
+ * for code that runs inside it and is not part of it (a callback of
+ * .ipc.send.cb run by a close); resume gives it back as it was: the bytes,
+ * and the crossing if it had crossed the limit. */
+typedef struct { bool armed; int64_t live, over; } ray_query_mem_save_t;
+void    ray_query_mem_suspend(ray_query_mem_save_t* save);
+void    ray_query_mem_resume(const ray_query_mem_save_t* save);
 
 void ray_heap_gc(void);
 /* Whether a statement boundary is one for the aging of free blocks

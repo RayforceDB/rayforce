@@ -1,0 +1,38 @@
+;; @requires: posix
+(.sys.exec "rm -rf /tmp/rftest_dfcb_srv /tmp/rftest_dfcb && mkdir -p /tmp/rftest_dfcb")
+(.sys.exec "test/serve.sh /tmp/rftest_dfcb_srv") -- 0
+(set dfcb_h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rftest_dfcb_srv/port")))))
+(.ipc.send dfcb_h "(set dfcb_ran 0)" 3000)
+(.ipc.send dfcb_h "(set .ipc.on.sync (fn [m] (if (== m \"slow\") (do (set dfcb_hs (.ipc.handle)) (set dfcb_pre (.ipc.send dfcb_hs \"before\" 2000)) (set dfcb_tok (.ipc.defer 20000)) (set dfcb_in (try (.ipc.send dfcb_hs \"inhook\" 2000) (fn [e] (format \"% %\" (get e 'code) (get e 'msg))))) (set dfcb_ran 1) 0) (eval (parse m)))))" 3000)
+(set dfcb_file (fn [p] (.sys.exec (format "for i in $(seq 100); do [ -s % ] && exit 0; sleep 0.05; done; exit 1" p))))
+
+;; A callback works before deferring, in the same hook too.  From
+;; .ipc.defer on, a sync send on the handle is refused before anything is
+;; written, inside the deferring hook (its wait would read and answer the
+;; client's next pipelined request ahead of the deferred reply) and after
+;; it, while reads are paused, even with a timeout.
+;; Record each callback before answering it, including any stray request
+;; ahead of the deferred response in the stream.
+(write "/tmp/rftest_dfcb/back.rfl" "(set h (.ipc.open (format \"127.0.0.1:%\" (trim (read \"/tmp/rftest_dfcb_srv/port\"))))) (set .ipc.on.sync (fn [m] (do (write \"/tmp/rftest_dfcb/seen\" m) 42))) (write \"/tmp/rftest_dfcb/ordinary\" (format \"%\" (.ipc.send h \"(.ipc.send (.ipc.handle) \\\"ordinary\\\" 2000)\" 5000))) (write \"/tmp/rftest_dfcb/result\" (format \"%\" (try (.ipc.send h \"slow\" 15000) (fn [e] (get e 'code))))) (write \"/tmp/rftest_dfcb/reuse\" (format \"%\" (try (.ipc.send h \"(+ 3 4)\" 3000) (fn [e] (get e 'code))))) (.ipc.close h)")
+(.sys.exec "./rayforce -f /tmp/rftest_dfcb/back.rfl >/dev/null 2>&1 &")
+(set dfcb_i 0)
+(while (and (< dfcb_i 100) (== (.ipc.send dfcb_h "(* (.ipc.deferred) dfcb_ran)" 3000) 0)) (do (.time.sleep 50) (set dfcb_i (+ dfcb_i 1))))
+(read "/tmp/rftest_dfcb/ordinary") -- "42"
+(.ipc.send dfcb_h "dfcb_pre" 3000) -- 42
+(.ipc.send dfcb_h "dfcb_in" 3000) -- "io sync send on handle with deferred reply"
+(read "/tmp/rftest_dfcb/seen") -- "before"
+(set dfcb_back (.ipc.send dfcb_h "(try (.ipc.send dfcb_hs \"unexpected\" 1000) (fn [e] (format \"% %\" (get e 'code) (get e 'msg))))" 4000))
+(set dfcb_pending (.ipc.send dfcb_h "(.ipc.deferred)" 3000))
+(set dfcb_done (try (.ipc.send dfcb_h "(.ipc.reply dfcb_tok 99)" 3000) (fn [e] false)))
+(dfcb_file "/tmp/rftest_dfcb/reuse") -- 0
+(read "/tmp/rftest_dfcb/seen") -- "before"
+dfcb_back -- "io sync send on handle with deferred reply"
+dfcb_pending -- 1
+dfcb_done -- true
+(try (.ipc.send dfcb_h "(.ipc.reply dfcb_tok 98)" 3000) (fn [e] (get e 'code))) -- 'domain
+(read "/tmp/rftest_dfcb/result") -- "99"
+(read "/tmp/rftest_dfcb/reuse") -- "7"
+(.ipc.send dfcb_h "(.ipc.deferred)" 3000) -- 0
+
+(.ipc.close dfcb_h)
+(.sys.exec "test/serve.sh --stop /tmp/rftest_dfcb_srv") -- 0

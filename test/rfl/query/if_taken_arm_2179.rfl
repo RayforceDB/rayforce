@@ -53,9 +53,11 @@
 (at (select {r: (if (> (sum i) 50) (sum s) (> i 2) i 0) from: T}) 'r) !- type
 (at (select {r: (if (> (sum i) 50) (sum s) (> (sum i) 60) i) from: T}) 'r) !- type
 
-;; an arm with an effect: as before, and the effect does not run
+;; an arm with an effect: not run either, its aggregate and its error
+;; included, as the direct call (#3157)
 (set cnt 0)
-(at (select {r: (if (> (sum i) 5) i (do (set cnt (+ cnt 1)) (sum s))) from: T}) 'r) !- type
+(if (> (sum (at T 'i)) 5) (at T 'i) (do (set cnt (+ cnt 1)) (sum (at T 's)))) -- [3 1 4 1]
+(at (select {r: (if (> (sum i) 5) i (do (set cnt (+ cnt 1)) (sum s))) from: T}) 'r) -- [3 1 4 1]
 cnt -- 0
 
 ;; a condition giving a vector: as before

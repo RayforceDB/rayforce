@@ -19,17 +19,29 @@
 ;; ---- the startup script is not limited; IPC requests after it are ----
 ;; both payload shapes: a string, and an expression list
 (.sys.exec "rm -rf /tmp/rfl_cqts; mkdir -p /tmp/rfl_cqts; printf '(.time.sleep 400)\\n(set big 42)\\n' > /tmp/rfl_cqts/start.rfl") -- 0
-(.sys.exec "test/serve.sh /tmp/rfl_cqts/s --query-time 200 /tmp/rfl_cqts/start.rfl") -- 0
+(.sys.exec "test/serve.sh /tmp/rfl_cqts/s -Q 1 --query-time 200 /tmp/rfl_cqts/start.rfl") -- 0
 (set h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rfl_cqts/s/port")))))
 (.ipc.send h "big") -- 42
 (set e (try (.ipc.send h "(.time.sleep 60000)") (fn [e] e)))
 (like (format "%" e) "*query time * ms exceeds --query-time 200 ms*") -- true
 (set e (try (.ipc.send h (list (quote .time.sleep) 60000)) (fn [e] e)))
 (like (format "%" e) "*query time * ms exceeds --query-time 200 ms*") -- true
+;; Unlike .time.sleep, .sys.exec does not poll while it waits (#3070).
+(set late (try (.ipc.send h "(.sys.exec \"sleep 1\")" 5000) (fn [e] e)))
+(set logged (.ipc.send h "(last (at (.sys.querylog) 'status))"))
 ;; the next request has a fresh budget
 (.ipc.send h "(do (.time.sleep 100) (+ 1 2))") -- 3
 (.ipc.close h)
 (.sys.exec "test/serve.sh --stop /tmp/rfl_cqts/s") -- 0
+
+(get late 'code) -- 'limit
+(set elapsed (as 'i64 (at (split (get late 'msg) " ") 2)))
+(>= elapsed 200) -- true
+(get late 'msg) -- (format "query time % ms exceeds --query-time 200 ms" elapsed)
+logged -- 'limit
+
+;; The same final builtin at the REPL, with its query log status.
+(.sys.exec "printf '(.sys.exec \"sleep 1\")\\n(last (at (.sys.querylog) (quote status)))\\n' | ./rayforce -Q 1 --query-time 200 >/tmp/rfl_cqt.out 2>&1; grep -Eq 'limit: query time [0-9]+ ms exceeds --query-time 200 ms' /tmp/rfl_cqt.out && grep -qx limit /tmp/rfl_cqt.out") -- 0
 
 ;; ---- a request waiting in a sync send on a slow peer: no checkpoint runs
 ;; while it waits, so the wait looks at the deadline itself, forwards a

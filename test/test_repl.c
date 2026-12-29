@@ -4463,6 +4463,11 @@ static test_result_t check_pty_name_hint(const char* variant) {
         { "cor",   NAME_ERR("cor")   NAME_HINT("'pearson_corr'?") PTY_PROMPT },
         { "mean",  NAME_ERR("mean")  NAME_HINT("'avg'?") PTY_PROMPT },
         { "shift", NAME_ERR("shift") NAME_HINT("'lag'?") PTY_PROMPT },
+        { "prev",  NAME_ERR("prev")  NAME_HINT("'lag'?") PTY_PROMPT },
+        { "next",  NAME_ERR("next")  NAME_HINT("'lead'?") PTY_PROMPT },
+        { "help",  NAME_ERR("help")  "\033[90mhint: type :? for REPL commands, :h NAME for builtin help\033[0m\r\n" PTY_PROMPT },
+        { "?",     NAME_ERR("?")     "\033[90mhint: type :? for REPL commands, :h NAME for builtin help\033[0m\r\n" PTY_PROMPT },
+        { "doc",   NAME_ERR("doc")   "\033[90mhint: type :? for REPL commands, :h NAME for builtin help\033[0m\r\n" PTY_PROMPT },
         { "keys",  NAME_ERR("keys")  NAME_HINT("'key'?") PTY_PROMPT },
         { "join",  NAME_ERR("join")  NAME_HINT("one of these?\r\n"
             "  left-join: Left join \xe2\x80\x94 all left rows, unmatched filled with null\r\n"
@@ -4939,8 +4944,8 @@ static test_result_t test_repl_pty_plain_session(void) {
         { ":h sum\n",      ":h sum\r\n" },
         { "",              "sum" },
         { "",              "\r\n" PLAIN_PROMPT },
-        { "help\n",        "help\r\nerror: name: 'help' undefined\r\n" PLAIN_PROMPT },
-        { "?\n",           "?\r\nerror: name: '?' undefined\r\n" PLAIN_PROMPT },
+        { "help\n",        "help\r\nerror: name: 'help' undefined\r\nhint: type :? for REPL commands, :h NAME for builtin help\r\n" PLAIN_PROMPT },
+        { "?\n",           "?\r\nerror: name: '?' undefined\r\nhint: type :? for REPL commands, :h NAME for builtin help\r\n" PLAIN_PROMPT },
         { ":zz\n",         ":zz\r\n. Unknown command: :zz.\r\nType :? for help.\r\n" PLAIN_PROMPT },
         { PTY_LONG_QUERY,  "\r\n100\r\n" PLAIN_PROMPT },
         { ":clear\n",      ":clear\r\n" PLAIN_PROMPT },
@@ -5175,11 +5180,15 @@ static int run_cli_capture(const char* command, char* output, size_t capacity,
 /* /proc/self/task observes the exact process-wide total, so this catches both
  * the ordinary off-by-one and the -c 1 collision with the pool's auto mode. */
 static int run_cli_task_count(const char* cores, long* out_count, bool* warned) {
-    char command[256], output[1024];
+    char command[512], output[1024];
     int status;
+    /* The pool's workers start after it is handed out: the probe counts
+     * until the threads -c asks for are there (30 s at most), then once more. */
+    long want = strtol(cores, NULL, 10);
     snprintf(command, sizeof(command),
-             "printf '(count (.fs.list \"/proc/self/task\"))\\n'"
-             " | ./rayforce -c %s -i 2>&1", cores);
+             "printf '(do (set t0 (.time.mono)) (while (and (< (count (.fs.list \"/proc/self/task\")) %ld)"
+             " (< (- (.time.mono) t0) 30000)) 0) (count (.fs.list \"/proc/self/task\")))\\n'"
+             " | ./rayforce -c %s -i 2>&1", want, cores);
     if (run_cli_capture(command, output, sizeof(output), &status) != 0 ||
         !WIFEXITED(status) || WEXITSTATUS(status) != 0 ||
         strstr(output, "ray_pool_init_total") != NULL ||

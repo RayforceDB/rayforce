@@ -1,0 +1,5 @@
+;; @also-unfused
+(set t (table [k o v] (list [a b a] [2 1 1] [1 10 2])))
+(at (window {from: t part: 'k funcs: {s: (sum v)}}) 's) -- [3 10 3]
+(at (window {from: t part: k asc: 'o frame: 'running funcs: {s: (sum v)}}) 's) -- [3 10 2]
+(at (window {from: t part: 'k desc: 'o funcs: {s: (first v)}}) 's) -- [1 10 1]

@@ -97,10 +97,10 @@ static test_result_t test_meta_without_decode(void) {
     TEST_ASSERT_EQ_I(m.type, RAY_I64);
     TEST_ASSERT_EQ_I(m.len, 3000);
     TEST_ASSERT_TRUE(m.enc != NULL);
-    TEST_ASSERT_EQ_I(m.null_count, 0);
+    TEST_ASSERT_EQ_I(ray_col_meta_nulls(&m), 0);
     TEST_ASSERT_TRUE(ray_table_col_meta(t, ray_sym_intern("b", 1), &m));
     TEST_ASSERT_TRUE(m.enc == NULL);
-    TEST_ASSERT_EQ_I(m.null_count, -1);
+    TEST_ASSERT_EQ_I(ray_col_meta_nulls(&m), -1);
     TEST_ASSERT_FALSE(ray_table_col_meta(t, ray_sym_intern("zz", 2), &m));
     ray_t* ix = (ray_t*)1;
     TEST_ASSERT_NULL(ray_table_col_index(t, ray_sym_intern("a", 1), &ix));
@@ -582,10 +582,17 @@ static uint8_t file_gen(const char* path) {
     return g < 0 ? 254 : (uint8_t)g;
 }
 
+/* NULL with *n == 0 when the file is missing or cannot be read whole: callers
+ * must check it, that is a failure and not an empty file.  An empty file is a
+ * non-NULL buffer with *n == 0. */
 static uint8_t* slurp(const char* path, size_t* n) {
+    *n = 0;
     FILE* f = fopen(path, "rb"); if (!f) return NULL;
-    fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    uint8_t* b = malloc((size_t)sz + 1); *n = fread(b, 1, (size_t)sz, f); fclose(f);
+    long sz = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    uint8_t* b = sz >= 0 && fseek(f, 0, SEEK_SET) == 0 ? malloc((size_t)sz + 1) : NULL;
+    if (b && fread(b, 1, (size_t)sz, f) != (size_t)sz) { free(b); b = NULL; }
+    fclose(f);
+    if (b) *n = (size_t)sz;
     return b;
 }
 
@@ -605,7 +612,7 @@ static test_result_t test_matrix_flat(void) {
     TEST_ASSERT_EQ_I(save_ctx(v, ray_test_tmp(CS_TMP "/p0"), 0, NULL), RAY_OK);
     TEST_ASSERT_EQ_I(ray_col_save_bulk(v, ray_test_tmp(CS_TMP "/ref0")), RAY_OK);
     size_t na, nb; uint8_t* a = slurp(ray_test_tmp(CS_TMP "/p0"), &na); uint8_t* b = slurp(ray_test_tmp(CS_TMP "/ref0"), &nb);
-    TEST_ASSERT_TRUE(na == nb && memcmp(a, b, na) == 0); free(a); free(b);
+    TEST_ASSERT_TRUE(a && b && na == nb && memcmp(a, b, na) == 0); free(a); free(b);
     /* plain -> 2 */
     TEST_ASSERT_EQ_I(save_ctx(v, ray_test_tmp(CS_TMP "/p2"), 2, NULL), RAY_OK);
     TEST_ASSERT_EQ_I(file_gen(ray_test_tmp(CS_TMP "/p2")), 2);
@@ -616,14 +623,14 @@ static test_result_t test_matrix_flat(void) {
     ray_enc_counters_t k; ray_enc_counters_get(&k);
     TEST_ASSERT_EQ_U(k.materialized, 0);
     a = slurp(ray_test_tmp(CS_TMP "/p2"), &na); b = slurp(ray_test_tmp(CS_TMP "/e2"), &nb);
-    TEST_ASSERT_TRUE(na == nb && memcmp(a, b, na) == 0); free(a); free(b);
+    TEST_ASSERT_TRUE(a && b && na == nb && memcmp(a, b, na) == 0); free(a); free(b);
     /* encoded -> 0: materializes once, then today's writer */
     TEST_ASSERT_EQ_I(save_ctx(enc, ray_test_tmp(CS_TMP "/e0"), 0, NULL), RAY_OK);
     ray_enc_counters_get(&k);
     TEST_ASSERT_EQ_U(k.materialized, 1);
     TEST_ASSERT_EQ_I(file_gen(ray_test_tmp(CS_TMP "/e0")), 0);
     a = slurp(ray_test_tmp(CS_TMP "/e0"), &na); b = slurp(ray_test_tmp(CS_TMP "/ref0"), &nb);
-    TEST_ASSERT_TRUE(na == nb && memcmp(a, b, na) == 0); free(a); free(b);
+    TEST_ASSERT_TRUE(a && b && na == nb && memcmp(a, b, na) == 0); free(a); free(b);
     ray_release(enc); ray_release(v);
     PASS();
 }
@@ -3971,6 +3978,47 @@ static test_result_t test_tblop_sites_gen2_equal(void) {
     PASS();
 }
 
+/* A left join that keeps the left rows in place passes the encoded column
+ * a through as the same encoded object, nothing decoded, with the right
+ * column beside it: over distinct right keys the lookup, and over a right
+ * side with a duplicate key no left row holds the pairs (every left row
+ * one pair, in order: the identity case). */
+static test_result_t test_left_join_lookup_encoded(void) {
+    ray_t* t = bind_mixed_table();
+    TEST_ASSERT_TRUE(t != NULL && !RAY_IS_ERR(t));
+    int64_t sa = ray_sym_intern("a", 1);
+    static const struct { const char* q; uint64_t lookups; } qs[] = {
+        { "(left-join [b] t (table [b w] (list [10 0 15 5] [8 7 6 9])))", 1 },
+        { "(left-join [b] t (table [b w] (list [10 0 -1 15 5 -1] [8 7 1 6 9 2])))", 0 },
+    };
+    for (size_t q = 0; q < sizeof qs / sizeof qs[0]; q++) {
+        ray_error_clear();
+        ray_enc_counters_reset();
+        uint64_t before = ray_join_left_lookups;
+        ray_t* r = ray_eval_str(qs[q].q);
+        ray_enc_counters_t c; ray_enc_counters_get(&c);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->type == RAY_TABLE, "%s", qs[q].q);
+        TEST_ASSERT_FMT(ray_join_left_lookups == before + qs[q].lookups, "%s: lookups", qs[q].q);
+        TEST_ASSERT_FMT(c.materialized == 0, "%s: decoded a", qs[q].q);
+        TEST_ASSERT_TRUE(ray_table_get_col_enc(r, sa) != NULL);
+        TEST_ASSERT_TRUE(ray_table_slot(r, sa) == ray_table_slot(t, sa));
+        TEST_ASSERT_EQ_I(ray_table_nrows(r), 3000);
+        /* b = 5i meets w for i in 0..3 (b 0 5 10 15: w 7 9 8 6), the rest null */
+        ray_t* w = ray_table_col(r, ray_sym_intern("w", 1));
+        ray_t* a = ray_table_col(r, sa);
+        TEST_ASSERT_TRUE(w && a && !RAY_IS_ERR(w) && !RAY_IS_ERR(a));
+        static const int64_t wv[4] = { 7, 9, 8, 6 };
+        for (int64_t i = 0; i < 3000; i++) {
+            TEST_ASSERT_EQ_I(((int64_t*)ray_data(a))[i], 3 * i);
+            TEST_ASSERT_TRUE(ray_vec_is_null(w, i) == (i >= 4));
+            if (i < 4) TEST_ASSERT_EQ_I(((int64_t*)ray_data(w))[i], wv[i]);
+        }
+        ray_release(r);
+    }
+    ray_release(t);
+    PASS();
+}
+
 /* Builtins that never read the encoded column a do not decode it. */
 static test_result_t test_tblop_sites_lazy(void) {
     ray_t* t = bind_mixed_table();
@@ -6477,6 +6525,7 @@ const test_entry_t compress_entries[] = {
     { "compress/join_sites_gen2_equal",      test_join_sites_gen2_equal,      rt_setup, rt_teardown },
     { "compress/tblop_sites_gen2_equal",     test_tblop_sites_gen2_equal,     rt_setup, rt_teardown },
     { "compress/tblop_sites_lazy",           test_tblop_sites_lazy,           rt_setup, rt_teardown },
+    { "compress/left_join_lookup_encoded",   test_left_join_lookup_encoded,   rt_setup, rt_teardown },
     { "compress/datalog_sites_gen2_equal",   test_datalog_sites_gen2_equal,   rt_setup, rt_teardown },
     { "compress/join_sites_parted",          test_join_sites_parted,          rt_setup, rt_teardown },
     { "compress/dml_parted_gen2",            test_dml_parted_gen2,            rt_setup, rt_teardown },

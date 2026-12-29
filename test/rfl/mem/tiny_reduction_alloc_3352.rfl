@@ -1,0 +1,49 @@
+;; #3352: sum / avg / min / max / prod of a short I64 or F64 vector (fewer
+;; than 65536 rows) reduce it at once: the result atom is the one
+;; allocation.  They built a one-op graph (a 4096-node array, 132800 bytes
+;; in 7 allocations) for every call.  The answers are the plan's: type,
+;; value and typed null alike.
+(set tiny (fn [f x] (let m (.mem.ts (f x))) (and (<= (at m 'allocated-bytes) 128) (== (at m 'alloc-count) 1))))
+(set tiny5 (fn [x] (map (fn [f] (tiny f x)) (list sum avg min max prod))))
+(set v [1 2 3])
+(tiny5 v) -- [true true true true true]
+(tiny5 [1 2 3]) -- [true true true true true]
+(tiny5 (as 'I64 [])) -- [true true true true true]
+(tiny5 [7]) -- [true true true true true]
+(tiny5 [1 0Nl 3]) -- [true true true true true]
+(tiny5 [0Nl 0Nl]) -- [true true true true true]
+(tiny5 (drop [9 0Nl 7 6 5] 1)) -- [true true true true true]
+(tiny5 (as 'F64 [])) -- [true true true true true]
+(tiny5 [2.5]) -- [true true true true true]
+(tiny5 [1.5 0Nf 2.25]) -- [true true true true true]
+(tiny5 [0Nf 0Nf]) -- [true true true true true]
+(tiny5 (take [1.5 2.5 3.5 4.5] 3)) -- [true true true true true]
+(tiny5 (til 65535)) -- [true true true true true]
+
+;; the answers
+(sum [1 2 3]) -- 6
+(avg [1 2 3]) -- 2.0
+(min [1 0Nl 3]) -- 1
+(max [1 0Nl 3]) -- 3
+(prod [1 0Nl 3]) -- 3
+(sum (as 'I64 [])) -- 0
+(prod (as 'I64 [])) -- 1
+(avg (as 'I64 [])) -- 0Nf
+(min (as 'I64 [])) -- 0Nl
+(max [0Nl 0Nl]) -- 0Nl
+(avg [0Nl 0Nl]) -- 0Nf
+(type (min (as 'F64 []))) -- 'f64
+(max [0Nf 0Nf]) -- 0Nf
+(sum [0Nf 0Nf]) -- 0.0
+(sum [0.1 0.2 0.3]) -- (+ (+ 0.1 0.2) 0.3)
+(sum (drop [9 0Nl 7 6 5] 1)) -- 18
+(max (take [1.5 2.5 3.5 4.5] 3)) -- 3.5
+(sum (til 65535)) -- 2147385345
+(max (til 65535)) -- 65534
+
+;; from 65536 rows up the plan runs, as before
+(sum (til 65536)) -- 2147450880
+(avg (til 65536)) -- 32767.5
+(min (til 100000)) -- 0
+(max (til 100000)) -- 99999
+(sum (til 100000)) -- 4999950000

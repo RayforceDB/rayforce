@@ -1,0 +1,69 @@
+;; The filter never names v. Its retained groups have v=[2 7] and v=[5].
+(set t (table [v w keep] (list [2 100 5 7] [1 2 2 1] [1 0 1 1])))
+(set EV (parse "(sum v)"))
+(set VCODE (parse "v"))
+(at (select {r: (+ 1 (sum (eval VCODE))) from: t where: (== keep 1) by: w asc: w}) 'r) -- [10 6]
+(at (select {r: (+ (sum w) (eval EV)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [11 7]
+(at (select {r: (+ 1 (count (eval VCODE))) from: t where: (== keep 1) by: w asc: w}) 'r) -- [3 2]
+;; A column named like a builtin does not take its place as a call's head.
+(set z (table [v w keep sum] (list [2 100 5 7] [1 2 2 1] [1 0 1 1] [4 8 6 3])))
+(at (select {r: (+ (max v) (eval EV)) from: z where: (== keep 1) by: w asc: w}) 'r) -- [16 10]
+
+(set v [90 91 92 93])
+(at (select {r: (+ 1 (sum (eval VCODE))) from: t where: (== keep 1) by: w asc: w}) 'r) -- [10 6]
+(at (select {r: (+ (sum w) (eval EV)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [11 7]
+(at (select {r: (+ 1 (count (eval VCODE))) from: t where: (== keep 1) by: w asc: w}) 'r) -- [3 2]
+(at (select {r: (+ 1 (eval EV)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [10 6]
+(at (select {r: (eval EV) from: t by: w asc: w}) 'r) -- [9 105]
+
+(set n 0)
+(set effect (parse "(do (set n (+ n 1)) (sum v))"))
+(at (select {r: (+ (sum w) (if false (eval effect) 0)) from: t by: w asc: w}) 'r) -- [2 4]
+(count (select {r: (+ (sum w) (eval effect)) from: t where: (== keep 9) by: w asc: w})) -- 0
+n -- 0
+(at (select {r: (+ (sum w) (eval effect)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [11 7]
+n -- 2
+
+;; Lexical bindings still win. The inner query sees all of u, and the
+;; outer read resumes on the current group after the inner one exits.
+((fn [v] (at (select {r: (+ (sum w) (eval EV)) from: t by: w asc: w}) 'r)) [8 9]) -- [19 21]
+(set u (select {from: t where: (== keep 1)}))
+(set inside (parse "(+ (sum (at (select {z: (sum v) from: u by: w asc: w}) 'z)) (sum v))"))
+(at (select {r: (+ (sum w) (eval inside)) from: t by: w asc: w}) 'r) -- [25 123]
+(set bad (parse "(+ (sum v) missing3184)"))
+(select {r: (+ (sum w) (eval bad)) from: t where: (== keep 1) by: w asc: w}) !- name
+(eval EV) -- 366
+(at (select {r: (+ (sum w) (eval EV)) from: t by: w asc: w}) 'r) -- [11 109]
+
+;; Controls for the separate evaluated-atom count rule.
+(at (select {r: (+ 1 (count (eval EV))) from: u}) 'r) -- [4]
+(at (update {r: (+ 1 (count (eval EV))) from: u by: w}) 'r) -- [3 2 3]
+
+;; A literal column name is still shorthand, whereas quote returns data.
+(at (select {r: (+ (sum w) (eval (parse "(sum 'v)"))) from: t where: (== keep 1) by: w asc: w}) 'r) -- [11 7]
+(at (select {r: (+ (sum w) (count (eval (parse "(quote v)")))) from: t where: (== keep 1) by: w asc: w}) 'r) -- [4 3]
+(at (select {r: (+ 1 (count (eval (parse "v")))) from: t where: (== keep 1) by: [w keep] asc: w}) 'r) -- [3 2]
+
+;; Each arm runs only for its own groups, with no discovery pass.
+(set n 0)
+(at (select {r: (+ (sum w) (if (> (sum w) 2) (eval effect) 0)) from: t by: w asc: w}) 'r) -- [2 109]
+n -- 1
+(at (select {r: (+ (sum w) (eval (if (> (sum w) 2) EV (parse "(sum keep)")))) from: t by: w asc: w}) 'r) -- [4 109]
+
+;; Both filtered scopes need the hidden column. The inner sums total 14.
+(set inner (parse "(+ (sum (at (select {z: (sum (eval VCODE)) from: t where: (== keep 1) by: w asc: w}) 'z)) (sum v))"))
+(at (select {r: (+ (sum w) (eval inner)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [25 21]
+
+;; Row-shaped code also runs once for each surviving group.
+(set n 0)
+(set rows (parse "(do (set n (+ n 1)) v)"))
+(at (select {r: (+ 1 (eval rows)) from: t by: w asc: w}) 'r) -- (list [3 8] [101 6])
+n -- 2
+
+;; A column named like a builtin reads as the column only as a value: in
+;; call position the builtin wins, as in the direct expression.
+(at (select {r: (+ (max v) (eval EV)) from: z where: (== keep 1) by: w asc: w}) 'r) -- [16 10]
+(at (select {r: (+ (max v) (sum v)) from: z where: (== keep 1) by: w asc: w}) 'r) -- [16 10]
+(at (select {r: (+ (max v) (eval EV)) from: z by: w asc: w}) 'r) -- [16 205]
+(at (select {r: (+ 1 (eval (parse "sum"))) from: z where: (== keep 1) by: w asc: w}) 'r) -- (list [5 4] [7])
+(at (select {r: (+ 1 sum) from: z where: (== keep 1) by: w asc: w}) 'r) -- (list [5 4] [7])

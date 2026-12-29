@@ -22,6 +22,7 @@
  */
 
 #include "csr.h"
+#include "mem/cow.h"
 #include "store/col.h"
 #include "store/enccol.h"
 #include "mem/sys.h"
@@ -33,8 +34,9 @@
 #include <errno.h>
 #include "core/pool.h"
 
-/* Forward declaration */
+/* Forward declarations */
 static void csr_free(ray_csr_t* csr);
+static void csr_hold(ray_t** slot, ray_t* v);
 
 /* --------------------------------------------------------------------------
  * CSR construction helpers
@@ -346,6 +348,15 @@ static int csr_build_parallel(const int64_t* keys, const int64_t* vals,
     return ok ? 1 : 0;
 }
 
+/* The arrays are filled: sort the lists, and note that the rowmap holds
+ * indices of the n_edges input rows only. */
+static void csr_built(ray_csr_t* out, int64_t n_edges, bool sort_targets) {
+    csr_sort_adjacency_lists(out);
+    out->sorted = sort_targets;
+    out->row_end = n_edges;
+    csr_hold(&out->rows_ok, out->rowmap);
+}
+
 /* Build one CSR direction straight from the edge columns by counting sort:
  * degree count, prefix sum, scatter in row order, then sort each list.
  *
@@ -365,8 +376,7 @@ static ray_err_t csr_build_direct(const int64_t* keys, const int64_t* vals,
     int par = csr_build_parallel(keys, vals, n_edges, n_nodes, out);
     if (par < 0) return RAY_ERR_CANCEL;
     if (par > 0) {
-        csr_sort_adjacency_lists(out);
-        out->sorted = sort_targets;
+        csr_built(out, n_edges, sort_targets);
         return RAY_OK;
     }
 
@@ -427,8 +437,7 @@ static ray_err_t csr_build_direct(const int64_t* keys, const int64_t* vals,
     }
     ray_free(pos_hdr);
 
-    csr_sort_adjacency_lists(out);
-    out->sorted = sort_targets;
+    csr_built(out, n_edges, sort_targets);
     return RAY_OK;
 }
 
@@ -551,7 +560,30 @@ ray_rel_t* ray_rel_build(ray_t* from_table, const char* fk_col,
  * CSR free
  * -------------------------------------------------------------------------- */
 
+/* Does a reference to v keep others from writing its cells? */
+static bool csr_ref_freezes(const ray_t* v) {
+    if (v->attrs & RAY_ATTR_SLICE) v = v->slice_parent;
+    return v->mmod != 2 && !(v->attrs & RAY_ATTR_ARENA);
+}
+
+static void csr_hold(ray_t** slot, ray_t* v) {
+    ray_retain(v);
+    ray_release(*slot);
+    *slot = v;
+}
+
+void ray_csr_set_weights_ok(ray_csr_t* csr, ray_t* col) {
+    if (ray_rc_sync || !csr_ref_freezes(col) || !csr_ref_freezes(csr->rowmap)) return;
+    if (csr->rows_ok != csr->rowmap) {
+        csr_hold(&csr->rows_ok, csr->rowmap);
+        csr->row_end = 0;   /* they fit this column, maybe not another */
+    }
+    csr_hold(&csr->weights_ok, col);
+}
+
 static void csr_free(ray_csr_t* csr) {
+    csr_hold(&csr->weights_ok, NULL);
+    csr_hold(&csr->rows_ok, NULL);
     if (csr->offsets) ray_release(csr->offsets);
     if (csr->targets) ray_release(csr->targets);
     if (csr->rowmap) ray_release(csr->rowmap);
@@ -568,6 +600,7 @@ void ray_rel_set_props(ray_rel_t* rel, ray_t* props) {
      * and csr_free() releases each independently. */
     ray_retain(props);
     ray_retain(props);
+    csr_hold(&rel->fwd.weights_ok, NULL);   /* the new props are not checked */
     if (rel->fwd.props) ray_release(rel->fwd.props);
     if (rel->rev.props) ray_release(rel->rev.props);
     rel->fwd.props = props;

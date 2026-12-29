@@ -33,6 +33,7 @@
 #include "lang/syscmd.h"   /* ray_shell_exit_code */
 #include "ops/ops.h"    /* ray_is_lazy, ray_lazy_materialize */
 #include "ops/internal.h"   /* ray_group_perpart_runs — (.sys.mem) counter */
+#include "ops/cdfuse.h"     /* ray_cd_small_runs — (.sys.mem) counter */
 #include "mem/heap.h"
 #include "mem/sys.h"
 #include "core/block.h"
@@ -43,6 +44,7 @@
 #include "core/qlog.h"      /* g_qlog — (.sys.querylog) */
 #include "lang/callprof.h"  /* (.sys.profile) */
 #include "store/serde.h"
+#include "table/dict.h"   /* ray_sympos_t — indexed lookup in wide table remove */
 #include "store/enccol.h"
 #include "store/splay.h"
 #include "store/col.h"     /* ray_col_limit_msg: why a save refused */
@@ -775,12 +777,21 @@ ray_t* ray_guid_fn(ray_t* n_arg) {
  * Eval, parse, print, system, env builtins
  * ══════════════════════════════════════════ */
 
+_Thread_local int32_t ray_eval_text_depth;
+_Thread_local int64_t ray_eval_head_sym = -1;
+
 /* (eval expr) -- evaluate a parsed expression */
 ray_t* ray_eval_builtin_fn(ray_t* x) {
     /* the text reads names given at run time: a narrow window binds every
      * local first (#2757) */
     ray_env_widen_windows();
-    return ray_eval(x);
+    int32_t saved = ray_eval_text_depth;
+    /* Only a query running now can lend the text a column (#3184); with
+     * none, lookups in the text take the ordinary walk. */
+    ray_eval_text_depth = g_active_query_table ? ray_env_scope_depth() : 0;
+    ray_t* result = ray_eval(x);
+    ray_eval_text_depth = saved;
+    return result;
 }
 
 /* (parse str) -- parse a string into an AST */
@@ -1442,10 +1453,92 @@ ray_t* ray_get_fn(ray_t* dict, ray_t* key) {
     return ray_at_fn(dict, key);
 }
 
-/* (remove dict key) -- remove key from dict, return new dict */
+/* (remove dict key) or (remove table col-or-cols) -- remove key from dict or
+ * column(s) from table, returning a new dict/table. */
 ray_t* ray_remove_fn(ray_t* dict, ray_t* key) {
+    if (dict && dict->type == RAY_TABLE) {
+        int64_t ncols = ray_table_ncols(dict);
+        if (key && key->type == -RAY_SYM) {
+            if ((uint64_t)key->i64 >= ray_sym_count())
+                return ray_error("domain", "remove: invalid symbol");
+            int64_t drop_idx = -1;
+            for (int64_t c = 0; c < ncols; c++) {
+                if (ray_table_col_name(dict, c) == key->i64) { drop_idx = c; break; }
+            }
+            if (drop_idx < 0) {
+                ray_retain(dict);
+                return dict;
+            }
+            ray_t* out = ray_table_new(ncols - 1);
+            if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+            for (int64_t c = 0; c < ncols; c++) {
+                if (c == drop_idx) continue;
+                ray_t* col = ray_table_slot_idx(dict, c);
+                out = ray_table_add_col(out, ray_table_col_name(dict, c), col);
+                if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+            }
+            ray_table_carry_order_notes(out, dict);
+            return out;
+        }
+        if (!key || (key->type != RAY_SYM && key->type != RAY_LIST))
+            return ray_error("type", "remove: table column(s) must be a symbol or symbol vector");
+        int64_t dn = key->len;
+        if (dn == 0) {
+            ray_retain(dict);
+            return dict;
+        }
+        int64_t inline_ids[RAY_SYMPOS_SCAN];
+        int64_t* ids = dn <= RAY_SYMPOS_SCAN ? inline_ids
+                       : ray_alloc_raw((size_t)dn * sizeof(*ids));
+        if (!ids) return ray_error("oom", NULL);
+        ray_t* err = ray_table_read_symbols(key, "remove", ids);
+        ray_sympos_t drop_set;
+        if (!err) {
+            if (ray_sympos_init(&drop_set, dn)) {
+                for (int64_t i = 0; i < dn; i++) ray_sympos_add(&drop_set, ids[i], i);
+            } else {
+                err = ray_error("oom", NULL);
+            }
+        }
+        if (ids != inline_ids) ray_free_raw(ids);
+        if (err) return err;
+        uint8_t* dropped = (uint8_t*)ray_alloc_raw((size_t)(ncols > 0 ? ncols : 1));
+        if (!dropped) {
+            ray_sympos_free(&drop_set);
+            return ray_error("oom", NULL);
+        }
+        int64_t keep = 0;
+        for (int64_t c = 0; c < ncols; c++) {
+            uint8_t d = (uint8_t)(ray_sympos_find(&drop_set, ray_table_col_name(dict, c), NULL) >= 0);
+            dropped[c] = d;
+            if (!d) keep++;
+        }
+        ray_sympos_free(&drop_set);
+        if (keep == ncols) {
+            ray_free_raw(dropped);
+            ray_retain(dict);
+            return dict;
+        }
+        ray_t* out = ray_table_new(keep);
+        if (!out || RAY_IS_ERR(out)) {
+            ray_free_raw(dropped);
+            return out ? out : ray_error("oom", NULL);
+        }
+        for (int64_t c = 0; c < ncols; c++) {
+            if (dropped[c]) continue;
+            ray_t* col = ray_table_slot_idx(dict, c);
+            out = ray_table_add_col(out, ray_table_col_name(dict, c), col);
+            if (!out || RAY_IS_ERR(out)) {
+                ray_free_raw(dropped);
+                return out ? out : ray_error("oom", NULL);
+            }
+        }
+        ray_free_raw(dropped);
+        ray_table_carry_order_notes(out, dict);
+        return out;
+    }
     if (!dict || dict->type != RAY_DICT)
-        return ray_error("type", "remove expects a dict");
+        return ray_error("type", "remove expects a dict or table");
     ray_retain(dict);
     return ray_dict_remove(dict, key);
 }
@@ -1495,7 +1588,8 @@ ray_t* ray_time_timer_del_fn(ray_t* id) {
     if (!id || id->type != -RAY_I64) return ray_error("type", "id must be i64");
     ray_poll_t* poll = (ray_poll_t*)ray_runtime_get_poll();
     if (!poll || !poll->timers) return RAY_NULL_OBJ;
-    ray_timers_del((ray_timers_t*)poll->timers, id->i64);
+    /* not a timer the runtime keeps for itself (an .ipc.send.cb deadline) */
+    ray_timers_del_user((ray_timers_t*)poll->timers, id->i64);
     return RAY_NULL_OBJ;
 }
 
@@ -1661,12 +1755,26 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n) {
         { "lock-failed",     11, ray_heap_lock_failures()      },
         { "lock-skipped",    12, ray_heap_lock_skipped()       },
         { "group-perpart-runs", 18, ray_group_perpart_runs()   },
+        /* the two-pass derived-key groupings that ran fused */
+        { "dkey-fused-runs",    15, ray_derived_key_fused_runs() },
+        /* the partitioned dense groupings counted in place (COUNT only) */
+        { "group-count-parts-runs", 22, ray_group_count_parts_runs() },
         { "group-boxed-i64-runs", sizeof("group-boxed-i64-runs") - 1, ray_group_boxed_i64_runs() },
         { "asof-perpart-runs",  17, ray_asof_perpart_runs()    },
         { "sort-perpart-runs",  17, ray_sort_perpart_runs()    },
         { "window-perpart-runs", 19, ray_window_perpart_runs() },
         { "join-perpart-runs",   17, ray_join_perpart_runs()   },
+        /* left joins answered as a lookup over distinct right keys, and
+         * grouped sum / mean inputs (if c a b) taken a byte a row */
+        { "join-left-lookups",   17, (int64_t)ray_join_left_lookups },
+        { "group-if-bytes",      14, (int64_t)ray_group_if_bytes },
         { "sym-map-runs",        12, ray_string_sym_map_runs() },
+        /* the like conjuncts of a filter matched straight into its
+         * selection (ray_like_sym_sel) */
+        { "like-sel-runs",       13, ray_string_like_sel_runs() },
+        /* the grouped count-distincts over a selection of few rows that
+         * gathered its rows' pairs (cdfuse.c) */
+        { "cd-small-runs",       13, ray_cd_small_runs() },
         { "sym-map-row-runs",    16, ray_string_sym_map_row_runs() },
         { "sym-map-same-runs",   17, ray_string_sym_map_same_runs() },
         /* the per-code evaluations of a string value of one SYM column and
@@ -1870,6 +1978,19 @@ ray_t* ray_qlog_fn(ray_t** args, int64_t n) {
     if (args[0]->i64 < 0)
         return ray_error("domain", ".sys.querylog: from must be >= 0, got %lld", (long long)args[0]->i64);
     return ray_qlog_table(args[0]->i64);
+}
+
+/* (.sys.querylog.refusals [from]) — {seq refused} for the rows
+ * (.sys.querylog from) answers, in its order (#1962): the `access` errors
+ * each request made while restricted, caught or not, 0 for none. */
+ray_t* ray_qlog_refusals_fn(ray_t** args, int64_t n) {
+    if (n == 0) return ray_qlog_refusals_table(1);
+    if (n != 1) return ray_error("domain", ".sys.querylog.refusals takes 0 or 1 arguments");
+    if (args[0]->type != -RAY_I64)
+        return ray_error("type", ".sys.querylog.refusals: from must be i64, got %s", ray_type_name(args[0]->type));
+    if (args[0]->i64 < 0)
+        return ray_error("domain", ".sys.querylog.refusals: from must be >= 0, got %lld", (long long)args[0]->i64);
+    return ray_qlog_refusals_table(args[0]->i64);
 }
 
 /* (.sys.querylog.timing [from]) — {seq arrived queued-ms} for the rows
@@ -2440,6 +2561,45 @@ ray_t* ray_hsend_fn(ray_t** args, int64_t n) {
     return ray_ipc_send_timeout(h, msg, timeout_ms);
 }
 
+/* (.ipc.send.cb handle msg fn [timeout-ms]) → null (#3167)
+ *
+ * Sends `msg` as a sync request and returns once it is written or queued;
+ * `fn`, a lambda of one argument, gets the reply later from the poll loop
+ * (an error as the dict `try` gives), or an `io` error at the timeout or
+ * when the connection closes first.  See ray_ipc_send_cb (core/ipc.h). */
+ray_t* ray_hsend_cb_fn(ray_t** args, int64_t n) {
+    if (n < 3 || n > 4)
+        return ray_error("rank", ".ipc.send.cb expects 3 or 4 arguments: handle msg fn [timeout-ms]");
+    ray_t* handle = args[0];
+    ray_t* msg    = args[1];
+    ray_t* fn     = args[2];
+    if (!ray_is_atom(handle) || (handle->type != -RAY_I64 && handle->type != -RAY_I32))
+        return ray_error("type", ".ipc.send.cb expects an i64 or i32 handle, got %s", ray_type_name(handle->type));
+    int64_t h = (handle->type == -RAY_I64) ? handle->i64 : handle->i32;
+    if (!fn || fn->type != RAY_LAMBDA)
+        return ray_error("type", ".ipc.send.cb expects a lambda of one argument as its callback, got %s",
+                         fn ? ray_type_name(fn->type) : "nothing");
+    ray_t* params = LAMBDA_PARAMS(fn);
+    if (!params || ray_len(params) != 1)
+        return ray_error("domain", ".ipc.send.cb: the callback must take exactly 1 argument");
+
+    int64_t timeout_ms = 0;
+    if (n == 4) {
+        ray_t* t = args[3];
+        if (!ray_is_atom(t) || (t->type != -RAY_I64 && t->type != -RAY_I32))
+            return ray_error("type", ".ipc.send.cb timeout must be an integer (ms), got %s", ray_type_name(t->type));
+        int64_t tv = (t->type == -RAY_I64) ? t->i64
+                   : (t->i32 == NULL_I32 ? NULL_I64 : (int64_t)t->i32);
+        if (tv != NULL_I64) {
+            if (tv <= 0)
+                return ray_error("domain", ".ipc.send.cb timeout must be > 0 or 0N (none), got %lld", (long long)tv);
+            timeout_ms = tv;
+        }
+    }
+
+    return ray_ipc_send_cb(h, msg, fn, timeout_ms);
+}
+
 /* (.ipc.post handle msg) → null on local send, error on failure.
  * Async fire-and-forget counterpart to (.ipc.send ...): the server runs
  * the message through `.ipc.on.async` (or default eval) and sends NO
@@ -2522,6 +2682,49 @@ ray_t* ray_ipc_handle_fn(ray_t** args, int64_t n) {
         if (ray_ipc_tx_info(h, &ti) == RAY_OK) return ipc_tx_info_dict(h, &ti);
     }
     return make_i64(ray_ipc_current_handle());
+}
+
+/* (.ipc.defer [timeout-ms]) -> token (#2334).  Inside `.ipc.on.sync`, defer
+ * the reply of the sync request it handles: the hook's value is not sent,
+ * reads on the connection pause, and the reply goes out on (.ipc.reply token
+ * v), (.ipc.reply.err token msg), or a `limit` error at the timeout (default
+ * RAY_IPC_DEFER_DEFAULT_MS).  See core/ipc.c, "Deferred sync replies". */
+ray_t* ray_ipc_defer_fn(ray_t** args, int64_t n) {
+    if (n > 1) return ray_error("rank", ".ipc.defer expects 0 or 1 arguments: [timeout-ms], got %lld", (long long)n);
+    int64_t ms = RAY_IPC_DEFER_DEFAULT_MS;
+    if (n == 1 && !ipc_arg_i64(args[0], &ms))
+        return ray_error("type", ".ipc.defer expects an i64 or i32 timeout in ms, got %s", ray_type_name(args[0]->type));
+    return ray_ipc_defer(ms);
+}
+
+/* (.ipc.reply token value) -> true: send `value` as the reply of the deferred
+ * request `token` names, and resume reading its connection. */
+ray_t* ray_ipc_reply_fn(ray_t* token, ray_t* val) {
+    int64_t t;
+    if (!ipc_arg_i64(token, &t))
+        return ray_error("type", ".ipc.reply expects an i64 token from .ipc.defer, got %s", ray_type_name(token->type));
+    return ray_ipc_defer_reply(t, val);
+}
+
+/* (.ipc.reply.err token message) -> true: answer the deferred request with an
+ * error, the one (raise message) in the hook would have sent. */
+ray_t* ray_ipc_reply_err_fn(ray_t* token, ray_t* msg) {
+    int64_t t;
+    if (!ipc_arg_i64(token, &t))
+        return ray_error("type", ".ipc.reply.err expects an i64 token from .ipc.defer, got %s", ray_type_name(token->type));
+    if (!msg || msg->type != -RAY_STR)
+        return ray_error("type", ".ipc.reply.err expects a string message, got %s", msg ? ray_type_name(msg->type) : "null");
+    ray_t* err = ray_error("domain", "%.*s", (int)ray_str_len(msg), ray_str_ptr(msg));
+    ray_t* r = ray_ipc_defer_reply(t, err);
+    if (err && RAY_IS_ERR(err)) ray_error_free(err);
+    return r;
+}
+
+/* (.ipc.deferred) -> how many deferred sync requests are outstanding. */
+ray_t* ray_ipc_deferred_fn(ray_t** args, int64_t n) {
+    (void)args;
+    if (n != 0) return ray_error("rank", ".ipc.deferred takes no arguments, got %lld", (long long)n);
+    return make_i64(ray_ipc_deferred_count());
 }
 
 /* (.ipc.handles) -> a table, one row per open IPC connection of the active
@@ -2672,6 +2875,21 @@ ray_t* ray_ipc_rxtime_fn(ray_t** args, int64_t n) {
         if (!ray_journal_in_replay()) ray_ipc_rxtime_set(args[0]->i64 != 0);
     }
     return make_i64(ray_ipc_rxtime_on() ? 1 : 0);
+}
+
+/* (.ipc.hangup [flag]) — stop a sync request whose client hung up (#2505):
+ * no arg reads it, 0 turns it off, non-zero on.  Answers the setting now
+ * in force as i64 (0/1).  Off by default (ray_ipc_hangup_cancel_set).
+ * Restricted: it changes how the server treats every client.  A journaled
+ * call keeps the live setting during replay, as .ipc.rxtime does. */
+ray_t* ray_ipc_hangup_fn(ray_t** args, int64_t n) {
+    if (n > 1) return ray_error("rank", ".ipc.hangup takes 0 or 1 argument, got %lld", (long long)n);
+    if (n == 1) {
+        if (args[0]->type != -RAY_I64)
+            return ray_error("type", ".ipc.hangup: flag must be i64, got %s", ray_type_name(args[0]->type));
+        if (!ray_journal_in_replay()) ray_ipc_hangup_cancel_set(args[0]->i64 != 0);
+    }
+    return make_i64(ray_ipc_hangup_cancel() ? 1 : 0);
 }
 
 /* (.ipc.arrived) — when the IPC request being served arrived: the kernel's

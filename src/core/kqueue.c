@@ -90,6 +90,21 @@ void ray_poll_tx_cancel(ray_poll_t* poll, ray_selector_t* sel)
     kqueue_set_write(poll, sel, EV_DELETE);
 }
 
+/* The read filter is disabled, not deleted, while paused: nothing of the
+ * socket is reported meanwhile (no spin on a level-triggered EOF), and a FIN
+ * or reset that comes after the pause is noticed on resume -- at the reply
+ * or at the deferral's deadline.  One reported in the same event as the
+ * request that paused it is sorted in ray_poll_run_for. */
+void ray_poll_rx_pause(ray_poll_t* poll, ray_selector_t* sel, bool paused)
+{
+    if (!poll || !sel || sel->rx_paused == paused) return;
+    sel->rx_paused = paused;
+    struct kevent kev;
+    EV_SET(&kev, (uintptr_t)sel->fd, EVFILT_READ, paused ? EV_DISABLE : EV_ENABLE, 0, 0,
+           (void*)(uintptr_t)sel->id);
+    kevent((int)poll->fd, &kev, 1, NULL, 0, NULL);
+}
+
 int64_t ray_poll_register(ray_poll_t* poll, ray_poll_reg_t* reg)
 {
     if (!poll || !reg) return -1;
@@ -253,7 +268,10 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
 
             /* The peer may have written before it went, and that is an event
              * of its own, which can come after this one: read it before the
-             * connection ends. */
+             * connection ends.  EV_EOF on the write filter says this side can
+             * send no more: a deferred reply could not go out either, so it
+             * ends the connection even while one is outstanding.  The peer's
+             * half-close is the read filter's EOF, sorted below. */
             if (events[i].filter == EVFILT_WRITE) {
                 if (ray_poll_tx_flush(poll, sel) >= 0 && !(events[i].flags & EV_EOF))
                     goto next_event;
@@ -268,6 +286,15 @@ int64_t ray_poll_run_for(ray_poll_t* poll, int timeout_ms)
             /* EOF / error — after data is drained */
             if (events[i].flags & (EV_EOF | EV_ERROR)) {
                 sel = ray_poll_event_sel(poll, eid);
+                /* The data read above paused the selector (its reply is
+                 * deferred): an EOF with no socket error is the peer's
+                 * half-close (SHUT_WR), and the peer may still read the
+                 * reply, so it ends nothing.  The read filter is disabled
+                 * now, so this EOF is not reported again until reads resume.
+                 * A reset or socket error (EV_ERROR, or its errno in fflags)
+                 * still ends the connection here. */
+                if (ray_poll_hangup_spared(sel, (events[i].flags & EV_ERROR) || events[i].fflags != 0))
+                    goto next_event;
                 if (sel) {
                     if (sel->type == RAY_SEL_STDIN) goto next_event; /* Ctrl-D handled by read_fn */
                     if (sel->error_fn)

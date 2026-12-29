@@ -1,0 +1,93 @@
+;; Paired #3174 cases: only the capture changes name. q still reads the sum.
+(set t (table [v] (list [1 2 3 4])))
+(set ident (fn [x] x))
+(set forward (fn [x] (ident x)))
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (take a (count a))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (take zz (count zz))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (take a (count [1 2 3]))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (take zz (count [1 2 3]))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (take a (sum [1 2]))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (take zz (sum [1 2]))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (take a (first [3]))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (take zz (first [3]))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (take a (count (take a 3)))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (take zz (count (take zz 3)))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (except a 0)) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (except zz 0)) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (+ a 0)) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (+ zz 0)) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (til (count a))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (til (count zz))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (where (> a 0))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (where (> zz 0))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (concat a [])) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (concat zz [])) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (union a a)) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (union zz zz)) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (raze (list a))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (raze (list zz))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [x] (+ x 0)) a)) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [x] (+ x 0)) zz)) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+;; A pure short result must leave the thunk dead.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (where (> a 7))) 2) (forward (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [4 4 4 4])
+hits -- 0
+;; Choosing the arm does not run it before an earlier error.
+(try ((fn [a] (value (select {a: (sum v) q: (raise 8) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (+ a 0)) 2) (forward (f)) 0))) from: t}))) [7 8 9]) 99) -- 99
+hits -- 0
+;; Nor may the proof execute an impure helper in the guard.
+(set noisy (fn [x] (set hits (+ hits 10)) x))
+(try ((fn [a] (value (select {a: (sum v) q: (raise 8) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (noisy a)) 2) (forward (f)) 0))) from: t}))) [7 8 9]) 99) -- 99
+hits -- 0

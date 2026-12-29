@@ -50,17 +50,17 @@ typedef struct { const char* name; const char* usage; const char* summary; } ray
 
 static const ray_sig_entry_t sigs[] = {
     /* arithmetic and comparison */
-    {"+", "(+ <left: num, date, time, timestamp or timespan> <right: the same kinds>)",
+    {"+", "(+ <left: num, date, time, timestamp, timespan or dict> <right: the same kinds>)",
      "Addition"},
-    {"-", "(- <left: num, date, time, timestamp or timespan> <right: the same kinds>)",
+    {"-", "(- <left: num, date, time, timestamp, timespan or dict> <right: the same kinds>)",
      "Subtraction"},
-    {"*", "(* <left: num or timespan> <right: num or timespan>)",
+    {"*", "(* <left: num, timespan or dict> <right: num, timespan or dict>)",
      "Multiplication"},
-    {"/", "(/ <left: num or timespan> <right: num>)",
+    {"/", "(/ <left: num, timespan or dict> <right: num or dict>)",
      "Float division (always returns f64)"},
-    {"%", "(% <left: num> <right: num>)",
+    {"%", "(% <left: num or dict> <right: num or dict>)",
      "Modulo (remainder)"},
-    {"div", "(div <left: num> <right: num>)",
+    {"div", "(div <left: num or dict> <right: num or dict>)",
      "Floor division, promoted type"},
     {"pow", "(pow <base: num> <exponent: num>)",
      "Power (x^y, returns f64; lowers in query expressions)"},
@@ -112,7 +112,7 @@ static const ray_sig_entry_t sigs[] = {
      "Round to nearest integer"},
     /* aggregates over a vector */
     {"sum", "(sum <x: num, atom, vector or list>)",
-     "Sum of all elements"},
+     "Sum of all elements, or key-aligned sum over a nonempty list of dictionaries"},
     {"prod", "(prod <x: num, atom, vector or list>)",
      "Product of all non-null numeric elements; empty/all-null returns `1`"},
     {"avg", "(avg <x: num, atom, vector or list>)",
@@ -154,8 +154,8 @@ static const ray_sig_entry_t sigs[] = {
      "Pearson correlation over paired non-null numeric inputs"},
     {"wavg", "(wavg <weights: numeric vector> <values: numeric vector>)",
      "Weighted average, `wsum / sum(weights)`; null for zero total weight"},
-    {"wsum", "(wsum <weights: numeric vector> <values: numeric vector>)",
-     "Weighted sum, `sum(weights * values)`, skipping null pairs"},
+    {"wsum", "(wsum <weights: numeric vector or dict> <values: numeric vector or dict>)",
+     "Weighted sum over paired vector entries or matching dictionary keys, skipping null pairs"},
     {"percentile", "(percentile <x: numeric vector> <p: num in 0..100>)",
      "Exact linear-interpolated percentile; probability is `0..100`"},
     {"quantile", "(quantile <x: numeric vector> <p: num in 0..1>)",
@@ -192,9 +192,9 @@ static const ray_sig_entry_t sigs[] = {
     {"xrank", "(xrank <buckets: int> <x: numeric vector>)",
      "Assign N rank buckets (quantile ranking)"},
     {"lag", "(lag <x: vector> [<n: int>])",
-     "Shift values one row back, or `n` rows; the first rows are null/sentinel"},
+     "Shift values one row back, or `n` rows (0 returns the input unchanged); the first rows are null/sentinel"},
     {"lead", "(lead <x: vector> [<n: int>])",
-     "Shift values one row forward, or `n` rows; the last rows are null/sentinel"},
+     "Shift values one row forward, or `n` rows (0 returns the input unchanged); the last rows are null/sentinel"},
     {"deltas", "(deltas <x: numeric vector>)",
      "Adjacent differences, of the type `-` gives: TIMESTAMP → TIMESPAN, TIME → TIMESPAN, DATE → I32 (days), TIMESPAN → TIMESPAN, other integers → I64, floats → F64; first row is null"},
     {"ratios", "(ratios <x: numeric vector>)",
@@ -320,8 +320,10 @@ static const ray_sig_entry_t sigs[] = {
     {"dict", "(dict <keys: vector> <values: vector or list>)",
      "Create dictionary from evaluated keys and values vectors"},
     /* docs: . A value vector needs a value for every key (`length` otherwise); a list leaves the rest null, and values past the last key are dropped */
-    {"remove", "(remove <d: dict> <key>)",
-     "Remove key from dictionary"},
+    {"remove", "(remove <target: dict or table> <key: dict key, or a symbol, symbol vector, or symbol list for tables>)",
+     "Remove a dictionary key or table columns named by a symbol, symbol vector, or symbol list"},
+    {"hconcat", "(hconcat <left: flat table> <right: flat table>)",
+     "Combine two flat, equal-height tables side by side (horizontal concat)"},
     {"unify", "(unify <a: dict or table> <b: dict or table>)",
      "A two-element list of both values, as given (no merge, no type coercion)"},
     {"union-all", "(union-all <a: table> <b: table>)",
@@ -337,8 +339,8 @@ static const ray_sig_entry_t sigs[] = {
      "Group rows by column value(s), returning dict key -> table slice"},
     {"xkey", "(xkey <t: table> <columns: sym or sym vector>)",
      "Build a dict keyed by unique column value(s), with row dict values for remaining columns"},
-    {"xcol", "(xcol <t: table> <names: sym vector, one per column>)",
-     "Rename all table columns; names must match column count"},
+    {"xcol", "(xcol <t: table> <names: sym vector of all columns, or {old: new} rename dict>)",
+     "Rename table columns by full vector or {old: new} dict"},
     {"xcols", "(xcols <t: table> <columns: sym vector>)",
      "Project/reorder named columns"},
     {"split", "(split <text: str or sym> <delimiter: str>)",
@@ -410,6 +412,9 @@ static const ray_sig_entry_t sigs[] = {
     {".repl.complete", "(.repl.complete <prefix: str>)",
      "Sorted names (builtins, keywords, session bindings) that start with a prefix"},
     /* docs: . See [`.repl.complete`](../namespaces/repl.md#repl-complete) */
+    {".repl.search", "(.repl.search <text: str>)",
+     "Find public builtins by name, summary or usage"},
+    /* docs: . See [`.repl.search`](../namespaces/repl.md#repl-search) */
     {".repl.signature", "(.repl.signature <name: sym>)",
      "How a named global is called: kind, calling convention, special form, lambda parameters, documented usage; calls nothing"},
     /* docs: . See [`.repl.signature`](../namespaces/repl.md#repl-signature) */
@@ -479,8 +484,8 @@ static const ray_sig_entry_t sigs[] = {
      "File size in bytes"},
     {".os.getenv", "(.os.getenv <name: str>)",
      "Get environment variable value"},
-    {"flip", "(flip <x: numeric vector or non-empty list of numeric rows>)",
-     "Transpose of a matrix; rows of one type keep it, mixed rows widen to F64"},
+    {"flip", "(flip <x: matrix, dict or table>)",
+     "Transpose a matrix (rows of one type keep it, mixed rows widen to F64), turn a dict of columns into a table, or turn a table into a dict"},
     {"gram", "(gram <x: numeric vector or non-empty list of numeric rows>)",
      "`x mmu flip x` without forming the transpose; symmetric, computed on the upper triangle"},
     {"inv", "(inv <x: numeric vector or non-empty list of numeric rows>)",
@@ -557,11 +562,13 @@ static const ray_sig_entry_t own_sigs[] = {
      "Right-associative fold"},
     {"fold-while", "(fold-while <pred: fn> <fn: fn> <init: any> <x: vector or list>)",
      "Fold that stops when the accumulator fails pred"},
-    {"scan", "(scan <fn: fn> <x: vector or list>)",
+    {"converge", "(converge <fn: fn> <x: any>) or (converge <n-or-pred: int or fn> <fn: fn> <x: any>)",
+     "Iterate fn from x until fixed point, for n steps, or while pred holds"},
+    {"scan", "(scan <fn: fn> <init: any> <x: vector or list>) or (scan <fn: fn> <x: vector or list>)",
      "Running fold (all intermediate results)"},
-    {"scan-left", "(scan-left <fn: fn> <x: vector or list>)",
+    {"scan-left", "(scan-left <fn: fn> <init: any> <x: vector or list>) or (scan-left <fn: fn> <x: vector or list>)",
      "Left-to-right running fold"},
-    {"scan-right", "(scan-right <fn: fn> <x: vector or list>)",
+    {"scan-right", "(scan-right <fn: fn> <init: any> <x: vector or list>) or (scan-right <fn: fn> <x: vector or list>)",
      "Right-to-left running fold (returns a list)"},
     {"prior", "(prior <fn: fn> <x: vector or list>)",
      "Apply a binary fn to each element and its predecessor (first paired with itself)"},
@@ -583,8 +590,9 @@ static const ray_sig_entry_t own_sigs[] = {
     {"alter", "(alter <name: quoted sym> set <index: int or int vector, or a dict's key or keys> <value: any>) or (alter <name: quoted sym> concat <value: any>) or (alter <name: quoted sym of a list> remove <index: int or int vector>)",
      "Amend a named local or global binding and return its name"},
     /* docs: : `(alter 'name set idx val)` writes `val` at an index or index vector (an integer atom or an integer vector, as `at` takes; a float, boolean or symbol index is a `type` error) (for a dict, `idx` is a key or a vector of keys: an existing key is replaced, a missing one is added), `(alter 'name concat vals)` appends, `(alter 'name remove idx)` drops list items, by the same integer index rule. On a typed vector `val` must be of the vector's kind: a number into a numeric vector (converted to the vector's type), otherwise a value of the vector's own type, and a null of any type, or a value vector of nulls only, writes the vector's null; anything else, or a value vector whose length is not the index count, is a `type` error and the vector is unchanged. A SYM vector read from a table saved with a symbol file takes any symbol, held by that file or not; the write stays in memory and the file is not changed. The innermost visible local or parameter takes precedence over a global, through a literal `alter` head or a global alias of it; shared values retain copy-on-write isolation */
-    {"modify", "(modify <t: table> <column: sym> <fn: fn>)",
-     "Functional table update (returns new table)"},
+    {"modify", "(modify <target: table or dict> <col-or-key: sym, key, or key vector> <fn: fn> [<arg: any>])",
+     "Apply fn (optionally with arg) to a table column or dict entry, returning a new table or dict"},
+    /* docs: . For a dict with a key vector, `fn` is applied sequentially to each key with the same optional `arg`, so repeated keys see earlier updates (e.g., `(modify {a: 1 b: 2} [a b] + 10)` → `{a:11 b:12}`). Missing keys raise `domain` without mutating the original dict, and `fn` must accept evaluated values even for an empty key vector. An empty batch does not invoke the callback or check its arity. For a multi-column table, the callback must return a valid column with the same logical row count (`type` / `domain` otherwise) */
     {"pivot", "(pivot <t: table> <index: sym> <pivot: sym> <value: sym> <agg: fn>)",
      "Pivot table — reshape long to wide format"},
     {"insert", "(insert <target: a table, list or vector, or the quoted name of one> <value: row or values>) or (insert <target: list or vector, or the quoted name of one> <index: i64 atom or I64 vector> <value: any>) or (insert <target: parted table, or the quoted name of one> <partition-key: atom> <rows: list, table or dict>)",
@@ -599,7 +607,7 @@ static const ray_sig_entry_t own_sigs[] = {
      "Add or modify columns: `{from: 't …}` updates the named table in place, `{from: t …}` returns a new table"},
     {"window", "(window <query: dict with from:, part:, asc:, desc:, frame: and funcs:>)",
      "Partitioned window query"},
-    /* docs: . `frame:` is `'whole`, `'running`, or a positive trailing row count. The result keeps every input column and adds the `funcs:` outputs; an output named like an input column or another output is a `domain` error. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window. `asc:` and `desc:` name the sort columns in the order written: `asc:` sorts ascending, `desc:` descending. `(lag col)` and `(lead col)` give the value one row back or ahead in the partition's order, `(lag col n)` and `(lead col n)` the value `n` rows away, in the value column's type and null where the partition has no such row; `n` is evaluated once, as the direct call's argument is, and a count that reads a column of the table is a `domain` error; `frame:` does not bear on them. The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is the key `0.0` ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)), every null or NaN float is one key, and two GUIDs are one key when their bytes are ([#2169](https://github.com/RayforceDB/rayforce/issues/2169)). `(rank col)` is the builtin `rank` over each partition's rows, read in the partition's order: a row's 0-based place in the ascending order of `col` within its partition; `frame:` does not bear on it */
+    /* docs: . `frame:` is `'whole`, `'running`, or a positive trailing row count. The result keeps every input column and adds the `funcs:` outputs; an output named like an input column or another output is a `domain` error. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window. `asc:` and `desc:` name the sort columns in the order written: `asc:` sorts ascending, `desc:` descending. `(lag col)` and `(lead col)` give the value one row back or ahead in the partition's order, `(lag col n)` and `(lead col n)` the value `n` rows away (0 returns the column unchanged), in the value column's type and null where the partition has no such row; `n` is evaluated once, as the direct call's argument is, and a count that reads a column of the table is a `domain` error; `frame:` does not bear on them. The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is the key `0.0` ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)), every null or NaN float is one key, and two GUIDs are one key when their bytes are ([#2169](https://github.com/RayforceDB/rayforce/issues/2169)). `(rank col)` is the builtin `rank` over each partition's rows, read in the partition's order: a row's 0-based place in the ascending order of `col` within its partition; `frame:` does not bear on it */
     {"inner-join", "(inner-join <keys: sym vector> <left: table> <right: table>)",
      "Inner join — only matching rows from both sides"},
     {"left-join", "(left-join <keys: sym vector> <left: table> <right: table>)",
@@ -698,7 +706,7 @@ static const ray_sig_entry_t own_sigs[] = {
     {".ipc.open", "(.ipc.open <address: str, \"host:port[:user:password]\"> [<timeout-ms: int, or options: dict of timeout, compress, keepalive, transport>])",
      "Open a connection to host:port (optional connect timeout in ms, or an options dict with `timeout`, `compress`, `keepalive`, `transport`), returns handle"},
     {".ipc.handle", "(.ipc.handle [<handle: i32 or i64>])",
-     "Current connection handle inside any `.ipc.on.*` hook, `-1` outside"},
+     "Current connection handle inside any `.ipc.on.*` hook or `.ipc.send.cb` callback, `-1` outside"},
     /* docs: ; given a live connection handle, that connection's view (`inbound`, `transport`, `limit_bytes`, `limit_frames`, `queued_bytes`, `queued_frames`, `hwm_bytes`) */
     {".ipc.handles", "(.ipc.handles)",
      "Every open IPC connection of this process as a table, one row per connection in handle order: the columns of `(.ipc.handle h)` and `opened`, when it was accepted or opened. Allowed under `-U`"},
@@ -709,8 +717,18 @@ static const ray_sig_entry_t own_sigs[] = {
     /* docs: ; a frame that would exceed a connection's limit is refused and a multicast subscriber is dropped and closed */
     {".ipc.transport", "(.ipc.transport [<policy: sym, 'auto, 'tcp, 'shm or 'rdma>])",
      "Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client"},
+    {".ipc.defer", "(.ipc.defer [<timeout-ms: int>])",
+     "Inside `.ipc.on.sync`, defer the reply to the sync request being handled: returns its token, the hook's value is not sent, and once the hook returns reads on its connection pause until `.ipc.reply` or `.ipc.reply.err` answers the token, or a `limit` error is sent at the timeout (default 30000 ms, at most 86400000)"},
+    {".ipc.reply", "(.ipc.reply <token: i64> <value>)",
+     "Complete deferred request `token` with `value`; returns `true`. If an earlier reply is pending, transmission and read resumption wait for it"},
+    {".ipc.reply.err", "(.ipc.reply.err <token: i64> <message: str>)",
+     "Complete deferred request `token` with an error carrying `message`; returns `true`. If an earlier reply is pending, transmission and read resumption wait for it"},
+    {".ipc.deferred", "(.ipc.deferred)",
+     "How many deferred sync requests are outstanding on the calling thread (its poll loop). Allowed under `-U`"},
     {".ipc.rxtime", "(.ipc.rxtime [<on: i64, 0 or 1>])",
      "Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force"},
+    {".ipc.hangup", "(.ipc.hangup [<on: i64, 0 or 1>])",
+     "Read or set whether a sync request whose client hung up (closed, reset or half-closed its connection) stops at its next checkpoint with a cancel error (off by default); returns the setting in force"},
     {".ipc.arrived", "(.ipc.arrived)",
      "When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known"},
     {".mc.sub", "(.mc.sub <topic: sym or str> [<filter: null>])",
@@ -757,6 +775,8 @@ static const ray_sig_entry_t own_sigs[] = {
      "The query-statistics ring's counters: `next` seq, rows `dropped` by the wrap, `capacity`"},
     {".sys.querylog.timing", "(.sys.querylog.timing [<from: i64, a seq>])",
      "Receive timing of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `arrived` (timestamp) and `queued-ms` (wait before the server took the request up), null where not known (see `.ipc.rxtime`)"},
+    {".sys.querylog.refusals", "(.sys.querylog.refusals [<from: i64, a seq>])",
+     "Refusals of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `refused`, the `access` errors the request made while restricted (`-U`), counted whether or not a `try` caught them, 0 for none"},
     {".graph.build", "(.graph.build <edges: table> <src: sym> <dst: sym> [<weight: sym>])",
      "Build a graph handle from an edge table"},
     {".graph.pagerank", "(.graph.pagerank <graph: graph handle> [<iterations: int>] [<damping: f64>])",
@@ -837,6 +857,14 @@ static const ray_sig_entry_t own_sigs[] = {
      "Current wall-clock timestamp in UTC, at the system clock's full resolution (nanoseconds on Linux)"},
     {".time.local", "(.time.local)",
      "Current wall-clock timestamp in local time (a timestamp carries no zone), at the system clock's full resolution"},
+    {".time.tz.local", "(.time.tz.local <zone: sym, an IANA name> <x: timestamp>)",
+     "A UTC timestamp on a time zone's wall clock, as a timestamp"},
+    {".time.tz.offset", "(.time.tz.offset <zone: sym, an IANA name> <x: timestamp>)",
+     "A time zone's offset from UTC at a timestamp, as a timespan"},
+    {".time.tz.utc", "(.time.tz.utc <zone: sym, an IANA name> <choice: sym, earlier or later> <wall: timestamp>)",
+     "The UTC timestamp at which a time zone's wall clock read `wall`; `'earlier` or `'later` picks between the two candidates of a repeated or skipped hour"},
+    {".time.tz.version", "(.time.tz.version)",
+     "Release of the IANA time zone database built in"},
     {"datoms", "(datoms)",
      "Create an empty EAV table"},
     {"assert-fact", "(assert-fact <db: datoms table> <entity> <attr: sym> <value>)",
@@ -860,6 +888,8 @@ static const ray_sig_entry_t own_sigs[] = {
      "Evaluate an expression and return the elapsed time in milliseconds"},
     {".ipc.send", "(.ipc.send <handle: i32 or i64> <message: any serializable value> [<timeout-ms: int, > 0 or 0N>])",
      "Send a value over an IPC handle (sync request); optional third argument is a deadline in ms"},
+    {".ipc.send.cb", "(.ipc.send.cb <handle: i32 or i64> <message: any serializable value> <fn: lambda of one argument> [<timeout-ms: int, > 0 or 0N>])",
+     "Send a sync request without waiting: returns null at once, and fn gets the reply later from the poll loop (an error as the dict try gives), or an io error at the deadline or when the connection closes first"},
     {"do", "(do <expr>...)",
      "Sequential execution, returns last value"},
     /* docs: . Inside a query the earlier forms run once per query, over the selected rows, and the last form is planned as if alone, seeing their `let`s; under `by:` a `do` holding a `let` of a group's value (an aggregate of the rows) answers as the direct call over each group's rows ([`do` inside a query](../language/control-flow.md#do-inside-a-query)) */
@@ -945,6 +975,72 @@ typedef struct { char key[SIG_KEY_LEN]; const ray_sig_entry_t* e; bool own; } si
 static sig_item_t sig_items[SIG_NITEMS];
 static uint16_t sig_slots[SIG_IDX_SIZE];     /* item index + 1; 0 is empty */
 static _Atomic int sig_idx_state;            /* 0 not built, 1 building, 2 ready */
+
+static char search_fold(char c) {
+    return c >= 'A' && c <= 'Z' ? (char)(c + 'a' - 'A') : c;
+}
+
+static const char* search_find(const char* field, const char* query, size_t len) {
+    for (; *field; field++) {
+        size_t i = 0;
+        while (i < len && search_fold(field[i]) == query[i]) i++;
+        if (i == len) return field;
+    }
+    return NULL;
+}
+
+int ray_sig_search(const char* text, size_t len, ray_search_hit_t out[RAY_SEARCH_LIMIT]) {
+    if (!len || len > RAY_SEARCH_MAX_BYTES || memchr(text, 0, len)) return -1;
+    char query[RAY_SEARCH_MAX_BYTES];
+    bool blank = true;
+    for (size_t i = 0; i < len; i++) {
+        query[i] = search_fold(text[i]);
+        if (!strchr(" \t\r\n\v\f", text[i])) blank = false;
+    }
+    if (blank) return -1;
+
+    int total = 0;
+    const size_t nsigs = sizeof sigs / sizeof *sigs;
+    for (size_t i = 0; i < SIG_NITEMS; i++) {
+        const ray_sig_entry_t* e = i < nsigs ? &sigs[i] : &own_sigs[i - nsigs];
+        const char* match = search_find(e->name, query, len);
+        int rank;
+        if (match == e->name) rank = e->name[len] ? 1 : 0;
+        else if (match) rank = 2;
+        else if (search_find(e->summary, query, len)) rank = 3;
+        else if (search_find(e->usage, query, len)) rank = 4;
+        else continue;
+
+        int64_t sym = ray_sym_find(e->name, strlen(e->name));
+        if (!ray_env_global_builtin(sym)) continue;
+
+        /* Keep only the best hits in order, even for a one-byte query. */
+        int j = total < RAY_SEARCH_LIMIT ? total : RAY_SEARCH_LIMIT;
+        total++;
+        while (j > 0 && (out[j - 1].rank > rank ||
+               (out[j - 1].rank == rank && strcmp(out[j - 1].name, e->name) > 0))) {
+            if (j < RAY_SEARCH_LIMIT) out[j] = out[j - 1];
+            j--;
+        }
+        if (j < RAY_SEARCH_LIMIT) out[j] = (ray_search_hit_t){e->name, e->summary, sym, rank};
+    }
+    return total;
+}
+
+ray_t* ray_repl_search_fn(ray_t* text) {
+    if (text->type != -RAY_STR) return ray_error("type", ".repl.search expects a string");
+    ray_search_hit_t hits[RAY_SEARCH_LIMIT];
+    int n = ray_sig_search(ray_str_ptr(text), ray_str_len(text), hits);
+    if (n < 0) return ray_error("domain", ".repl.search expects nonblank text of 1 to %d bytes without NUL",
+                                RAY_SEARCH_MAX_BYTES);
+    if (n > RAY_SEARCH_LIMIT) n = RAY_SEARCH_LIMIT;
+    ray_t* out = ray_vec_new(RAY_SYM, n);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = n;
+    int64_t* ids = ray_data(out);
+    for (int i = 0; i < n; i++) ids[i] = hits[i].sym;
+    return out;
+}
 
 static void sig_key(const char* name, char out[SIG_KEY_LEN]) {
     size_t n = strlen(name);
@@ -1052,6 +1148,8 @@ static const struct { const char* name; const char* to[RAY_SIG_HINT_N]; } sig_sy
     {"cor",   {"pearson_corr", NULL}},
     {"mean",  {"avg", NULL}},
     {"shift", {"lag", NULL}},
+    {"prev",  {"lag", NULL}},
+    {"next",  {"lead", NULL}},
     {"keys",  {"key", NULL}},
     {"join",  {"left-join", "inner-join"}},
     {"index", {"at", "find"}},

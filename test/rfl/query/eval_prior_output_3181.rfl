@@ -1,0 +1,79 @@
+;; #3181. An earlier aggregate binds a plain name, never quoted data.
+;; Keep the two selects separate so n alone changes the plan.
+(set t (table [v] (list [1 2 3 4])))
+(eval 'b) -- 'b
+((fn [b] (eval 'b)) [7 8 9]) -- 'b
+(at (select {b: (sum v) r: (first (eval 'b)) from: t}) 'r) -- ['b]
+(at (select {b: (sum v) r: (first (eval 'b)) n: 7 from: t}) 'r) -- ['b]
+(at (select {b: (sum v) r: (first (type (eval 'b))) from: t}) 'r) -- ['sym]
+(at (select {b: (sum v) r: (first (type (eval 'b))) n: 7 from: t}) 'r) -- ['sym]
+(at (select {b: (sum v) r: (first 'b) n: 7 from: t}) 'r) -- ['b]
+(at (select {b: (sum v) r: (first (quote b)) n: 7 from: t}) 'r) -- ['b]
+(at (select {b: (sum v) r: (first (eval (quote b))) n: 7 from: t}) 'r) -- ['b]
+
+;; Direct quotes count the kept rows. A vector sibling broadcasts the
+;; aggregate result, while til keeps the same height as the renamed case.
+(at (select {b: (sum v) r: (count 'b) from: t}) 'r) -- [4]
+(at (select {b: (sum v) r: (count 'b) n: 7 from: t}) 'r) -- [4]
+(at (select {b: (sum v) r: (count (quote b)) n: 7 from: t}) 'r) -- [4]
+(at (select {b: (sum v) r: (count 'b) n: v from: t}) 'r) -- [4 4 4 4]
+(at (select {b: (sum v) r: (count (quote b)) n: v from: t}) 'r) -- [4 4 4 4]
+(at (select {b: (sum v) r: (count 'b) n: (reverse v) from: t}) 'r) -- [4 4 4 4]
+(at (select {b: (sum v) r: (count (quote b)) n: (reverse v) from: t}) 'r) -- [4 4 4 4]
+(at (select {b: (sum v) r: (count 'b) n: (til 4) from: t}) 'r) -- [4]
+(at (select {b: (sum v) r: (count 'b) n: 7 from: t where: (> v 2)}) 'r) -- [2]
+(at (select {b: (sum v) r: (count (quote b)) n: (reverse v) from: t where: (> v 2)}) 'r) -- [2 2]
+(at (select {b: (sum v) r: (count 'b) n: 7 from: t where: (> v 4)}) 'r) -- [0]
+(try (select {b: (sum v) r: (avg 'b) n: 7 from: t}) (fn [e] (at e 'code))) -- 'type
+
+;; The collision must count like a renamed output. Spreading the atom
+;; beside n is independent (#3164).
+(at (select {b: (sum v) r: (count (eval 'b)) from: t}) 'r) -- [4]
+(at (select {b: (sum v) r: (count (eval 'b)) n: 7 from: t}) 'r) -- (at (select {z: (sum v) r: (count (eval 'b)) n: 7 from: t}) 'r)
+(at (select {b: (sum v) r: (count (eval 'b)) n: v from: t}) 'r) -- (at (select {z: (sum v) r: (count (eval 'b)) n: v from: t}) 'r)
+((fn [b] (at (select {b: (sum v) r: (count (eval 'b)) n: 7 from: t}) 'r)) [7 8 9]) -- (at (select {z: (sum v) r: (count (eval 'b)) n: 7 from: t}) 'r)
+
+;; A genuine reference still reads the one sum.
+(at (select {b: (sum v) r: (count b) from: t}) 'r) -- [1]
+(at (select {b: (sum v) r: (count b) n: 7 from: t}) 'r) -- [1]
+(at (select {b: (sum v) r: (first b) n: 7 from: t}) 'r) -- [10]
+
+(set t (table [v] (list [1 2 3 40])))
+((fn [b] (at (select {b: (sum v) r: (first (eval 'b)) from: t}) 'r)) [7 8 9]) -- ['b]
+((fn [b] (at (select {b: (sum v) r: (first (eval 'b)) n: 7 from: t}) 'r)) [7 8 9]) -- ['b]
+((fn [b] (at (select {b: (sum v) r: (first (type (eval 'b))) n: 7 from: t}) 'r)) [7 8 9]) -- ['sym]
+((fn [b] (at (select {b: (sum v) r: (first (eval (quote b))) n: 7 from: t}) 'r)) [7 8 9]) -- ['b]
+(at (select {b: (sum v) r: (first b) from: t}) 'r) -- [46]
+(at (select {b: (sum v) r: (first b) n: 7 from: t}) 'r) -- [46]
+(at (select {b: (sum v) r: (first (as 'sym "b")) n: 7 from: t}) 'r) -- ['b]
+(at (select {b: (sum v) r: (count (eval 'v)) n: 7 from: t}) 'r) -- [4]
+;; A computed name passed to eval and a projection outside an aggregate
+;; retain their existing alias lookup.
+(at (select {b: (sum v) r: (first (eval (as 'sym "b"))) n: 7 from: t}) 'r) -- [46]
+(at (select {b: (sum v) r: 'b n: 7 from: t}) 'r) -- [46]
+
+;; An intervening scalar must not change the direct quote's row count.
+(set t (table [v] (list [300 100 200 400 500 600])))
+(at (select {my: (sum v) r: (count 'my) from: t}) 'r) -- [6]
+(at (select {my: (sum v) n: 7 r: (count 'my) from: t}) 'r) -- [6]
+(at (select {other: (sum v) n: 7 r: (count 'my) from: t}) 'r) -- [6]
+
+;; Filtering keeps the aggregate's empty symbol and runs a sibling once.
+(at (select {my: (sum v) n: 7 r: (first 'my) from: t where: (> v 600)}) 'r) -- (at (select {r: (first 'other) from: t where: (> v 600)}) 'r)
+(set hits 0)
+(set bump (fn [x] (set hits (+ hits 1)) x))
+(at (select {my: (sum v) r: (count 'my) n: (bump 7) from: t where: (> v 400)}) 'r) -- [2]
+hits -- 1
+
+;; A repeated symbol needs no temporary column, even for first. Allow
+;; small differences in planning and reduction scratch across table sizes.
+(set bytes3181 (fn [t] (at (.mem.ts (select {b: (sum v) n: 7 r: (count 'b) f: (first (quote b)) from: t})) 'allocated-bytes)))
+(set small3181 (bytes3181 (table [v] (list (til 16)))))
+(< (- (bytes3181 (table [v] (list (til 65536)))) small3181) 65536) -- true
+
+;; Multiple literal slots share the same selection and keep their positions.
+(set edges (select {my: (sum v) a: (last 'my) x: (min 'xtra) y: (max (quote my)) from: t where: (> v 400)}))
+(at edges 'a) -- ['my]
+(at edges 'x) -- ['xtra]
+(at edges 'y) -- ['my]
+(at edges 'my) -- [1100]

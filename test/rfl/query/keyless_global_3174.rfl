@@ -1,0 +1,13 @@
+;; #3174: counting a bound value must not change the free read of a
+;; when q makes the output take a private name.
+(set t (table [v] (list [1 2 3 4])))
+(set z 33)
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count z) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14] [1 1 1 1])
+(set tally count)
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (tally z) from: t where: (> v 1)}) 'r)) 1000) -- [11 12 13]
+((fn [a z] (at (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count z) from: t}) 'r)) 1000 2) -- [11 12 13 14]
+(set z [7 8 9])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (+ x a)) v) s: (count z) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [11 12 13 14] [3 3 3 3])
+(set tally 0)
+(set z 0)
+(set t 0)

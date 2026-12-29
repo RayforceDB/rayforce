@@ -13,7 +13,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
   <a href="include/rayforce.h"><img src="https://img.shields.io/badge/header-rayforce.h-informational" alt="Single Header"></a>
-  <a href="https://rayforcedb.github.io/rayforce/"><img src="https://img.shields.io/badge/docs-website-e9a033" alt="Docs"></a>
+  <a href="https://rayforcedb.com/"><img src="https://img.shields.io/badge/docs-website-e9a033" alt="Docs"></a>
   <img src="https://img.shields.io/badge/lang-C-blue" alt="C">
   <img src="https://img.shields.io/badge/deps-zero-brightgreen" alt="Zero Dependencies">
   <img src="https://img.shields.io/badge/allocator-custom-purple" alt="Custom Allocator">
@@ -326,15 +326,15 @@ website/                    Documentation site (GitHub Pages)
 
 ## Documentation
 
-Full docs: **[rayforcedb.github.io/rayforce](https://rayforcedb.github.io/rayforce/)**
+Full docs: **[rayforcedb.com](https://rayforcedb.com/)**
 
-- [Quick Start](https://rayforcedb.github.io/rayforce/docs/quick-start.html) — build, REPL, first query
-- [Rayfall Language](https://rayforcedb.github.io/rayforce/docs/rayfall-syntax.html) — syntax and builtins
-- [Data Types](https://rayforcedb.github.io/rayforce/docs/data-types.html) — types and collections
-- [Queries](https://rayforcedb.github.io/rayforce/docs/queries-select.html) — select, joins, pivot, window
-- [C API](https://rayforcedb.github.io/rayforce/docs/c-api-core.html) — full API reference
-- [Graph Engine](https://rayforcedb.github.io/rayforce/docs/graph-algorithms.html) — algorithms
-- [Architecture](https://rayforcedb.github.io/rayforce/docs/architecture-pipeline.html) — DAG, optimizer, memory
+- [Quick Start](https://rayforcedb.com/docs/getting-started/quick-start/) — build, REPL, first query
+- [Rayfall Language](https://rayforcedb.com/docs/language/syntax/) — syntax and builtins
+- [Data Types](https://rayforcedb.com/docs/data-types/) — types and collections
+- [Queries](https://rayforcedb.com/docs/queries/select/) — select, joins, pivot, window
+- [C API](https://rayforcedb.com/docs/c-api/core/) — full API reference
+- [Graph Engine](https://rayforcedb.com/docs/graph/algorithms/) — algorithms
+- [Architecture](https://rayforcedb.com/docs/architecture/pipeline/) — DAG, optimizer, memory
 
 ## Python bindings
 

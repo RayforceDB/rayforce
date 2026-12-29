@@ -1,7 +1,7 @@
 # Core C API Reference
 
 !!! note "Headers and include paths"
-    Include `<rayforce.h>` for the bulk of the public API. A few internal helpers documented here live in their own headers — in particular `ray_cow` and the `ray_heap_init` / `ray_heap_destroy` lifecycle calls are declared in `"mem/heap.h"`, not in `<rayforce.h>`. Some names this page mentions only to describe engine behaviour are internal declarations, not public API: the serialization calls `ray_ser`, `ray_de` and `ray_serde_size` (`src/store/serde.h`, listed in [IPC: C API](../storage/ipc.md#c-api)), the journal's `ray_journal_replay` and its `RAY_JREPLAY_*` statuses (`src/store/journal.h`), and the construction and registration of native functions: `ray_fn_unary`, `ray_fn_binary`, `ray_fn_vary`, `ray_env_bind` and `ray_env_bind_flat` (`src/lang/env.h`). `<rayforce.h>` defines the function type codes `RAY_UNARY`, `RAY_BINARY` and `RAY_VARY`, but declares none of these calls; its binding call is `ray_env_set`. The Makefile builds the static archive `librayforce.a` (`make lib`) and, for hosts that load the engine at run time, the shared library `librayforce.so` / `librayforce.dylib` (`make shared`); the release archives carry the shared library next to `rayforce.h`. Neither promises an ABI across revisions: use the header of the commit the library was built from. On Linux, link the archive with `-Wl,--gc-sections -lm -lpthread` so the linker can discard unused function and data sections.
+    Include `<rayforce.h>` for the bulk of the public API. A few internal helpers documented here live in their own headers — in particular `ray_cow` and the `ray_heap_init` / `ray_heap_destroy` lifecycle calls are declared in `"mem/heap.h"`, not in `<rayforce.h>`. Some names this page mentions only to describe engine behaviour are internal declarations, not public API: the journal's `ray_journal_replay` and its `RAY_JREPLAY_*` statuses (`src/store/journal.h`), and the construction and registration of native functions: `ray_fn_unary`, `ray_fn_binary`, `ray_fn_vary`, `ray_env_bind` and `ray_env_bind_flat` (`src/lang/env.h`). `<rayforce.h>` defines the function type codes `RAY_UNARY`, `RAY_BINARY` and `RAY_VARY`, but declares none of these calls; its binding call is `ray_env_set`. The Makefile builds the static archive `librayforce.a` (`make lib`) and, for hosts that load the engine at run time, the shared library `librayforce.so` / `librayforce.dylib` (`make shared`); the release archives carry the shared library next to `rayforce.h`. Neither promises an ABI across revisions: use the header of the commit the library was built from. On Linux, link the archive with `-Wl,--gc-sections -lm -lpthread` so the linker can discard unused function and data sections.
 
     Building against a source checkout uses two include roots, `cc -Iinclude -Isrc ...`. Building against a staged install (`make install-headers`) uses the staged pair instead: `cc -Iinstall/include -Iinstall/include/rayforce/src ...` - the quoted, `src/`-relative includes of `ops.h`, `parquet.h` and `heap.h` do not resolve from a flat directory. The target fails loudly on a failed copy, so a successful run leaves a complete staged tree. Staging is a convenience, not an SDK contract: it promises the header contents at the commit that staged them, no ABI stability and no API stability, so stage from the same engine revision you built the archive against.
 
@@ -21,9 +21,10 @@ Every value is a reference-counted `ray_t`. `include/rayforce.h` states, next to
 
 - **Arguments are borrowed.** The function neither keeps nor releases the caller's reference. A function that stores the value (a list item, a table column, an environment binding) takes a reference of its own, so the caller still releases its own. An argument marked *consumes* is taken: the caller does not use or release it afterwards. The growing writes take theirs on success only, and leave it untouched on failure: `ray_vec_append`, `ray_vec_append_raw`, `ray_vec_reserve`, `ray_vec_set`, `ray_vec_insert_at`, `ray_str_vec_append`, `ray_str_vec_set`, `ray_str_vec_insert_at`, `ray_str_vec_compact`, `ray_list_append`, `ray_list_set` and `ray_list_insert_at`. Release their answer, not the input, and keep the input until the answer is checked.
 - **Results are owned.** The caller holds one reference and ends it with `ray_release`. A result marked *borrowed* points into a value the caller already holds, or into process state. It is not released, and it is valid while what it points into lives and is not changed; `ray_retain` keeps it longer. Each such comment says what it points into.
-- **Errors are owned and freed with `ray_error_free`.** `ray_release` is a no-op on an error. `RAY_OOM_OBJ`, the error made when there is no memory for one, needs no freeing, and `ray_error_free` ignores it. Given an error where they expect a value, the writes and the functions that answer an owned value built from their argument (`ray_vec_slice`, `ray_vec_concat`, the inserts, `ray_table_add_col`, `ray_dict_new`, `ray_dict_upsert`, `ray_dict_remove`) answer that same error, not a copy: free it once. The getters (`ray_vec_get`, `ray_list_get`, `ray_table_col`, `ray_table_get_col`, `ray_table_schema`, `ray_dict_keys`, `ray_dict_vals`, `ray_dict_get`) answer `NULL`. In every case the caller still frees its own error once. Three treat it otherwise, as their comments say:
+- **Errors are owned and freed with `ray_error_free`.** `ray_release` is a no-op on an error. `RAY_OOM_OBJ`, the error made when there is no memory for one, needs no freeing, and `ray_error_free` ignores it. Given an error where they expect a value, the writes and the functions that answer an owned value built from their argument (`ray_vec_slice`, `ray_vec_concat`, the inserts, `ray_table_add_col`, `ray_dict_new`, `ray_dict_upsert`, `ray_dict_remove`) answer that same error, not a copy: free it once. The getters (`ray_vec_get`, `ray_list_get`, `ray_table_col`, `ray_table_get_col`, `ray_table_schema`, `ray_dict_keys`, `ray_dict_vals`, `ray_dict_get`) answer `NULL`. In every case the caller still frees its own error once. These calls treat it otherwise, as their comments describe.
     - `ray_table_validate_rectangular` answers a new error with the input's code, so both are freed;
-    - `ray_fmt` formats the error like any value;
+    - `ray_fmt` formats the error like any value.
+    - `ray_ser` serializes the error like any value.
     - the IPC sends send or refuse it like any value.
 - **`const char*` results** point into the value they were read from, or into static or thread-local storage, as each comment says. They are never freed, and they are not NUL-terminated unless the comment says so.
 - **`const char*` and byte arguments** are read during the call, or copied, unless the comment says they are kept (the progress API keeps its labels).
@@ -87,7 +88,7 @@ One thread evaluates in a runtime at a time. Evaluating is `ray_eval_str`, `ray_
 - `ray_poll_run` and `ray_poll_run_for`, which serve requests, hooks and timers;
 - `ray_poll_destroy`, `ray_ipc_close`, and `ray_runtime_destroy` with a poll still attached, which run close hooks;
 - `ray_ipc_connect` and a sync send (`ray_ipc_send`), which evaluate what the server sends meanwhile, and the close hook if the connection ends;
-- any send of a lazy value, sync or async, which is evaluated first.
+- sending a lazy value (sync or async) or serializing it with `ray_ser`, which evaluates it first.
 
 The engine's own worker threads are its affair. Another thread may stop an evaluation with `ray_request_interrupt`.
 
@@ -203,13 +204,34 @@ int64_t ray_query_time_limit(void);             /* the limit in force */
 - **What is limited:** a REPL line, or an IPC message, sync or async, a string or an expression. The startup script, timers, `ray_eval_str` and requests written to the journal are not limited (a journaled request is run to its end on replay, as with `--query-mem`).
 - **What is measured:** the monotonic time from when the request starts evaluating, not from when it arrived. Time spent queued behind other requests is not counted; a client that wants an end-to-end bound has `.ipc.send`'s timeout.
 - **How it stops:** at the next cancel checkpoint past the deadline, on the pool's workers too, as a cancel stops it. A sync send the request is waiting in forwards a cancel to its server, as for a client's cancel, and waits for that server's answer. The request answers a `limit` error, `query time N ms exceeds --query-time M ms`, where N is how long it had run when it was stopped. A client's own cancel still answers `cancel`.
-- **Not a rollback:** what the request had bound stays bound. A request that passed its deadline but met no checkpoint after it runs to its end, keeps its writes and still answers `limit`.
+- **Not a rollback:** what the request had bound stays bound. A request that passed its deadline but met no checkpoint after it runs to its end, keeps its writes and still answers `limit`. Check for those writes before retrying.
 - **Nested requests:** a request served while another waits in a sync send gets a fresh budget. The outer request's deadline keeps running meanwhile and is restored when the inner one returns; if it passed meanwhile, the outer request stops at its first checkpoint back.
 - **When it applies:** the limit belongs to the process. Set it from the evaluating thread (for example before `ray_poll_run`, or from a native function running on that thread) at any time; it applies from the next request. The calls that construct and register native functions are internal; see the note on headers at the top of this page.
-- **Cost:** with no limit, no checkpoint reads a clock. With a limit, each request reads the clock when it starts, interpreter checkpoints (a compiled call, a loop's jump back) read it every 64th time, and row-block and worker checkpoints read it each time. On a loop of 3 million interpreted calls, nearly all checkpoints, this measured up to about 4% slower than with no limit; parallel row work measured the same ([#2505](https://github.com/RayforceDB/rayforce/issues/2505)).
+- **Cost:** with no limit, deadline checks read no clock. A limited request reads the clock when it starts and checks its deadline once more when it ends, unless a checkpoint already found it late or the request returned `cancel` in response to its own cancellation. Interpreter checkpoints (a compiled call, a loop's jump back) read it every 64th time, and row-block and worker checkpoints read it each time. On a loop of 3 million interpreted calls, nearly all checkpoints, this measured up to about 4% slower than with no limit; parallel row work measured the same ([#2505](https://github.com/RayforceDB/rayforce/issues/2505)).
 
 ```c
 ray_query_time_set_limit(2000);   /* as --query-time 2000 */
+ray_poll_run(poll);
+```
+
+### ray_ipc_hangup_cancel_set / ray_ipc_hangup_cancel
+
+Whether a sync request served by `ray_poll_run` stops when its client hangs up, as Rayfall's [`.ipc.hangup`](../namespaces/ipc.md#ipc-hangup) sets it. **Off by default**, and back to off in a new runtime, so an embedding that does not call it serves exactly as before.
+
+```c
+void ray_ipc_hangup_cancel_set(bool on);
+bool ray_ipc_hangup_cancel(void);         /* the setting in force */
+```
+
+- **What stops:** with it on, a sync request whose client closed, reset or **half-closed** its connection stops at its next cancel checkpoint and answers `cancel`, `the client of this request hung up`; the query log records `cancel`. A sync send it waits in forwards a cancel to its server.
+- **Half-close:** a client that shuts down its sending side and still waits to read the answer is taken as gone, and gets the cancel. Leave the setting off for such clients.
+- **Never stopped by it:** async requests, REPL lines, the startup script, timers, `ray_eval_str` and journaled requests.
+- **Who looks:** only the thread evaluating the request, at its checkpoints, at most every 10 ms, with a peek that consumes nothing; never a pool worker. A request served while another waits in a sync send is watched for its own client, and the outer request's watch comes back after it.
+- **Off:** a request whose client hung up runs to its end or to `--query-time`. `.time.sleep` in a sync request ends on its client's hang-up in both settings, as it always has.
+- **When it applies:** the setting belongs to the process; set it from the evaluating thread, for example before `ray_poll_run`. It applies from the next request.
+
+```c
+ray_ipc_hangup_cancel_set(true);   /* as (.ipc.hangup 1) */
 ray_poll_run(poll);
 ```
 
@@ -852,7 +874,7 @@ const char* ray_err_code(ray_t* err);
 const char* ray_err_msg(ray_t* err);
 ```
 
-Serialization (IPC, the journal, and the internal `ray_ser`) writes each error's own message, so a list holding several errors writes each one's text. Deserialization (an IPC reply, and the internal `ray_de`) stops at a list's first error cell: the list reads back as that error alone, with its own code and message, and the other cells are lost. Journal replay drops that error: the internal `ray_journal_replay` stops at the frame with `RAY_JREPLAY_DESER` (after replaying the entries before it), and `.log.replay` fails with `deser`, not with the cell's code or message. A Rayfall program never builds such a list (a caught error is the dict `{code msg}`), so this arises only for lists built in C or read from the wire, such as the `[captured, result]` reply to a `RAY_IPC_FLAG_VERBOSE` request whose result is an error. To send errors as cells, carry each one in the form `try` gives it: a dict with the keys `code` (the symbol of `ray_err_code(err)`) and `msg` (a string of `ray_err_msg(err)`), and free the error object with `ray_error_free`. A list of such dicts round-trips whole. See [A list holding an error value](../storage/ipc.md#a-list-holding-an-error-value).
+Serialization (IPC, the journal, and `ray_ser`) writes each error's own message, so a list holding several errors writes each one's text. Deserialization (an IPC reply, and the internal `ray_de`) stops at a list's first error cell: the list reads back as that error alone, with its own code and message, and the other cells are lost. Journal replay drops that error: the internal `ray_journal_replay` stops at the frame with `RAY_JREPLAY_DESER` (after replaying the entries before it), and `.log.replay` fails with `deser`, not with the cell's code or message. A Rayfall program never builds such a list (a caught error is the dict `{code msg}`), so this arises only for lists built in C or read from the wire, such as the `[captured, result]` reply to a `RAY_IPC_FLAG_VERBOSE` request whose result is an error. To send errors as cells, carry each one in the form `try` gives it: a dict with the keys `code` (the symbol of `ray_err_code(err)`) and `msg` (a string of `ray_err_msg(err)`), and free the error object with `ray_error_free`. A list of such dicts round-trips whole. See [A list holding an error value](../storage/ipc.md#a-list-holding-an-error-value).
 
 `ray_error_msg()` is the message of the last error made on the calling thread; for an error object at hand, use `ray_err_msg(err)`.
 
@@ -886,6 +908,20 @@ ray_t* got = ray_env_get(ray_sym_intern("t", 1));   /* borrowed: not released */
 ```
 
 Neither is safe against a concurrent call on another thread without the caller's own lock.
+
+## Serialization
+
+### ray_ser
+
+```c
+ray_t* ray_ser(ray_t* obj);
+```
+
+`ray_ser` borrows `obj`, including `NULL` or an error value. The caller can reuse or release the input after the call, even on failure. Free an input error separately with `ray_error_free`. For a lazy value each call requests materialization once, reusing a cached result or failure when available.
+
+On success the caller owns a `RAY_U8` vector containing the complete frame produced by `ser` in this build. The bytes remain valid after the input is released. Release the vector with `ray_release`. Frame compatibility across revisions is not guaranteed.
+
+If serialization or materialization fails, `RAY_IS_ERR(result)` is true. Read the owned error with `ray_err_code(result)` and `ray_err_msg(result)`, then free it with `ray_error_free(result)`. The error keeps its own message, if any, even after later errors or `ray_error_clear()`. The thread's last message can change independently.
 
 ## Formatting
 
@@ -961,6 +997,23 @@ ray_t* r = ray_ipc_send(h, q);
 ray_release(q);                              /* borrowed by the send */
 if (RAY_IS_ERR(r)) { ray_error_free(r); return; }
 ray_release(r);
+```
+
+### ray_ipc_handle_serial / ray_ipc_close_serial
+
+A handle is a slot number. Once its connection is closed, by either side or by an expired deadline, the next connection opened or accepted may take the same number. A handle kept for later, in a table of subscribers for example, is told from that newer connection by its serial.
+
+`ray_ipc_handle_serial` answers the serial of the open IPC connection at `handle`, inbound or outbound. The handle is looked up in the same poll as for `ray_ipc_send`: the poll of the hook or request running on this thread, otherwise the poll attached to the runtime. A connection's serial is never 0. It stays the same for the connection's whole life, and no other connection in the process gets it. The call answers 0 when `handle` names no open IPC connection there: a closed or unused handle, a listener, or no poll attached. A serial is a plain number. There is nothing to free, and keeping it does not keep the connection open.
+
+`ray_ipc_close_serial` closes `handle` as `ray_ipc_close` does, and the close hook runs. It does so only when `ray_ipc_handle_serial(handle)` equals `serial` at the time of the call. Otherwise it does nothing, and it always does nothing for serial 0. So a serial kept from a closed connection never closes a newer connection on the same handle. Call both functions on the thread that runs the handle's poll, as for `ray_ipc_close`.
+
+```c
+uint64_t ray_ipc_handle_serial(int64_t handle);
+void     ray_ipc_close_serial(int64_t handle, uint64_t serial);
+
+uint64_t s = ray_ipc_handle_serial(h);       /* while h is open; 0 if not */
+/* ... h may close, and a new connection may take its number ... */
+ray_ipc_close_serial(h, s);                  /* closes h only if it is still s */
 ```
 
 ### RAY_IS_ERR(p)

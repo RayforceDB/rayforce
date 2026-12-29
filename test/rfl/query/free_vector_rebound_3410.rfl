@@ -1,0 +1,37 @@
+;; #3410: inlining NA must keep A visible to the free-vector pass even
+;; when the planner has to wrap the value with its own quote function.
+(set t (table [v g] (list [1 2 3 4] [1 1 1 2])))
+(set A [10 20 30 40])
+(set NA (fn [] (neg A)))
+(set B [11 22])
+(set NB (fn [] (neg B)))
+(set P (fn [] (first (list A))))
+(set oq quote)
+(at (select {r: (first (NB)) from: t where: (> v 1)}) 'r) -- [-11]
+(set quote neg)
+
+(at (select {r: (count (NA)) from: t where: (> v 1)}) 'r) -- [3]
+(at (select {r: (count (NA)) k: 7 from: t where: (> v 1)}) 'r) -- [3]
+(at (select {r: (count (neg A)) k: 7 from: t where: (> v 1)}) 'r) -- [3]
+(at (select {r: (first (NA)) from: t where: (> v 1)}) 'r) -- [-20]
+(at (select {r: (first (NA)) k: 7 from: t where: (> v 1)}) 'r) -- [-20]
+(at (select {r: (sum (NA)) from: t where: (> v 1)}) 'r) -- [-90]
+(at (select {r: (sum (NA)) k: 7 from: t where: (> v 1)}) 'r) -- [-90]
+
+(at (select {r: (count (NA)) from: t by: g where: (> v 1)}) 'r) -- [2 1]
+(value (select {by: g f: (first (NA)) s: (sum (NA)) from: t where: (> v 1)})) -- (list [1 2] [-20 -40] [-50 -40])
+(at (update {w: (sum (NA)) from: t where: (> v 2)}) 'w) -- [0Nl 0Nl -70 -70]
+(at (update {w: (first (NA)) from: t where: (> v 2)}) 'w) -- [0Nl 0Nl -30 -30]
+(at (update {w: (count (NA)) from: t where: (> v 2)}) 'w) -- [0Nl 0Nl 2 2]
+
+;; A short vector stays whole, as does a vector picked as a single cell.
+(at (select {r: (first (NB)) from: t where: (> v 1)}) 'r) -- [-11]
+(at (select {r: (first (NB)) k: 7 from: t where: (> v 1)}) 'r) -- [-11]
+(at (select {c: v q: (P) from: t where: (> v 1)}) 'q) -- (list A A A)
+
+;; A column still wins over the global. An explicit quote still calls neg.
+(set u (table [v A] (list [1 2 3 4] [5 6 7 8])))
+(at (select {r: (sum (NA)) from: u where: (> v 1)}) 'r) -- [-21]
+(at (select {r: (sum (quote [10 20 30 40])) from: t where: (> v 1)}) 'r) -- [-90]
+(at (select {r: (sum (quote [10 20 30 40])) k: 7 from: t where: (> v 1)}) 'r) -- [-90]
+(set quote oq)

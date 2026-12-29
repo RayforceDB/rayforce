@@ -1,0 +1,25 @@
+;; #3233 A later test runs after the effect, over the actual kept rows.
+;; The synthetic error check must not build the skipped range either.
+(set T (table [x] (list [1 2 3 4])))
+(set E (take T 0))
+(set N 100000)
+(set f (fn [v] (do (set n (+ n 1)) (> (count v) 9))))
+(set n 0)
+(set b (.mem.ts (select {r: (if (f x) [1 2 3] 0) s: (if (> (count x) 9) (til N) 1) q: x from: E where: (> x 9)})))
+(value (at b 'result)) -- (list [] [] [])
+n -- 1
+(< (at b 'allocated-bytes) 500000) -- true
+(set n 0)
+(set c (.mem.ts (select {r: (if (f x) [1 2 3] 0) s: (if (>= (count x) n) (til N) 1) q: x from: T where: (> x 9)})))
+(value (at c 'result)) -- (list [] [] [])
+n -- 1
+(< (at c 'allocated-bytes) 500000) -- true
+
+;; A selected singleton still spreads beside empty rows; a longer
+;; selected range sets the height when there is no row projection.
+(set n 0)
+(value (select {r: (if (f x) [1 2 3] 0) s: (if (< (count x) n) (til 1) 1) q: x from: T where: (> x 9)})) -- (list [] [] [])
+n -- 1
+(set n 0)
+(value (select {r: (if (f x) [1 2 3] 0) s: (if (< (count x) n) (til 3) 1) from: E where: (> x 9)})) -- (list [0 0 0] [0 1 2])
+n -- 1

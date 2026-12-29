@@ -73,8 +73,9 @@
 (set deepw (fold (fn [acc i] (concat (concat "(+ 0 " acc) ")")) "(quote (+ b 0))" (til 70)))
 (set mkq (fn [tn] (eval (parse (concat (concat (concat "(count (select {from: " tn) (concat " where: (or (== g G) (> " (concat deepw " -1000))}))"))) "")))))
 (== (mkq "CSP") (mkq "VSP")) -- true
-;; the parted GUID equality with this clause raises type, on a compressed
-;; and an uncompressed parted table alike, as dev does
-(select {from: B where: (or (== g G) (> (quote (+ b 0)) -500))}) !- type
-(select {from: U where: (or (== g G) (> (quote (+ b 0)) -500))}) !- type
+;; the parted GUID equality with this clause calls the rebound quote, as
+;; the direct call does (#3374), so a compressed parted table answers as
+;; the uncompressed one, the rows of the clause written with neg
+(identical (select {from: B where: (or (== g G) (> (quote (+ b 0)) -500))}) (select {from: U where: (or (== g G) (> (quote (+ b 0)) -500))})) -- true
+(identical (select {from: B where: (or (== g G) (> (quote (+ b 0)) -500))}) (select {from: U where: (or (== g G) (> (neg (+ b 0)) -500))})) -- true
 (.sys.exec "rm -rf rf_test_encwhere_a rf_test_encwhere_b rf_test_encwhere_c rf_test_encwhere_u rf_test_encwhere_csp rf_test_encwhere_vsp rf_test_encwhere_csp1 rf_test_encwhere_vsp1") -- 0

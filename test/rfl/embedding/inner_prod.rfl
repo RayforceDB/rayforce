@@ -7,5 +7,10 @@
 ;; symmetric
 (.emb.inner-prod [1.0 2.0 3.0] [4.0 5.0 6.0]) -- (.emb.inner-prod [4.0 5.0 6.0] [1.0 2.0 3.0])
 
+;; The integer coordinate would round down if the query were narrowed to F32.
+(set f (as 'F32 [1.0]))
+(as 'I64 (.emb.inner-prod [16777217] f)) -- 16777217
+(as 'I64 (.emb.inner-prod f [16777217])) -- 16777217
+
 ;; self inner product = |v|^2 (related to norm)
 (.emb.inner-prod [3.0 4.0] [3.0 4.0]) -- 25.0

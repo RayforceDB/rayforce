@@ -73,6 +73,38 @@
  * 0 not, -1 unknown (an interpreted closure's result).  Read by the caller
  * right after the ray_eval that produced it. */
 static _Thread_local int8_t g_eval_rows = -1;
+/* A scalar selected by a row condition still represents one cell per
+ * group row. Carry this through the selected arm, row-wise calls and the
+ * names such a value is bound to (RAY_ROWS_IF) only. */
+static _Thread_local bool g_eval_row_if;
+/* The last value was made of no row's data: one vector for every row, not a
+ * vector a row's list cell holds or one computed from a row (#3041).  Known
+ * only in a grouped update's row pass; false when in doubt. */
+static _Thread_local bool g_eval_free;
+/* The last value was taken out of one a row holds, by at or an aggregate:
+ * an atom of the row's alone, not the row's share of a group's vector. */
+static _Thread_local bool g_eval_own;
+static inline void eval_marks_clear(void) { g_eval_row_if = g_eval_free = g_eval_own = false; }
+/* The arithmetic call around what a grouped update's row pass evaluates now,
+ * the outermost with no `if` or aggregate in between; RAY_UPDATE_NO_OUTER in
+ * that pass outside one, NULL in any other evaluation (#3041). */
+_Thread_local const ray_t* ray_update_row_outer;
+static inline uint8_t eval_marks(void) {
+    return (g_eval_row_if ? RAY_ROWS_IF : 0) | (g_eval_free ? RAY_ROWS_FREE : 0) | (g_eval_own ? RAY_ROWS_OWN : 0);
+}
+/* A call's value is free when its operands are, unless one could name data
+ * or code to read. */
+static inline bool free_operand(ray_t* v) {
+    return g_eval_free && v && !RAY_IS_ERR(v) && v->type != RAY_LIST &&
+           v->type != RAY_SYM && v->type != -RAY_SYM && (ray_is_vec(v) || ray_is_atom(v) || ray_is_lazy(v));
+}
+/* The two calls whose symbol names neither: a cast's type, and the key of a
+ * table or a dict. */
+static inline bool free_name_operand(ray_binary_fn fn, ray_t* left, bool left_free, ray_t* right, bool right_free) {
+    if (fn == ray_cast_fn) return left_free && right_free && left && left->type == -RAY_SYM;
+    return fn == ray_at_fn && left_free && right_free && left && (left->type == RAY_TABLE || left->type == RAY_DICT) &&
+           right && right->type == -RAY_SYM;
+}
 
 /* Tri-state combination: a row operand makes the result rows; otherwise an
  * unknown operand makes it unknown. */
@@ -194,6 +226,13 @@ static void affine_sum_cache_clear(void) {
 #define CANCEL_ARMED   4u
 #define CANCEL_LIMIT   8u
 #define CANCEL_DEADLINE (CANCEL_ARMED | CANCEL_LIMIT)
+/* WATCH: a request whose client's hang-up stops it is running (#2505, off
+ * unless ray_ipc_hangup_cancel_set turned it on).  Like ARMED it is no
+ * cancel: it only sends the checkpoints to the slow path, where the
+ * thread evaluating that request looks at its client's socket now and
+ * then (see hangup_due). */
+#define CANCEL_WATCH  16u
+#define CANCEL_PASSIVE (CANCEL_ARMED | CANCEL_WATCH)
 static _Atomic unsigned g_eval_interrupted = 0;
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2,
                "the interrupt flag is set from signal handlers: it must be lock-free");
@@ -273,26 +312,70 @@ static bool query_time_due(unsigned w, bool sparse) {
     return true;
 }
 
-/* Whether the cancels pending in `w` are addressed to the calling thread.
- * `sparse`: an interpreter checkpoint, which reads the clock less often. */
-static bool cancel_applies_at(unsigned w, bool sparse) {
+/* ── The hang-up watch (#2505, opt-in) ──
+ * While a sync IPC request runs with ray_ipc_hangup_cancel on, the thread
+ * evaluating it holds a probe (src/core/ipc.c) that answers whether that
+ * request's client has gone: it peeks at the socket published for the
+ * request, never reads from it.  All of it is the thread's own, so a pool
+ * worker, which never begins a watch, has none and never probes; neither
+ * does a client thread of the same process.  The probe runs at most once
+ * every HANGUP_PROBE_NS on a checkpoint (interpreter ones look at the
+ * clock every QT_SPARSE-th visit), and a hang-up found raises the request
+ * cancel, which stops the request and its dispatch as a client's cancel
+ * byte does.  Saved and given back around a nested request, as the
+ * request cancel is. */
+#define HANGUP_PROBE_NS (10 * 1000000LL)
+static _Thread_local bool    (*t_hu_probe)(void);   /* NULL: no watch */
+static _Thread_local bool    t_hu_fired;
+static _Thread_local int64_t t_hu_next_ns;
+static _Thread_local uint32_t t_hu_skip;
+
+static void hangup_fire(void) {
+    t_hu_fired = true;
+    ray_cancel_request();
+}
+
+/* The calling thread's watch found, or finds now, its client gone. */
+static bool hangup_due(unsigned w, bool sparse) {
+    if (!(w & CANCEL_WATCH) || !t_hu_probe || ray_pool_on_worker()) return false;
+    if (t_hu_fired) return true;
+    if (sparse && (t_hu_skip++ % QT_SPARSE) != 0) return false;
+    int64_t now = ray_time_now_ns();
+    if (now < t_hu_next_ns) return false;
+    t_hu_next_ns = now + HANGUP_PROBE_NS;
+    if (!t_hu_probe()) return false;
+    hangup_fire();
+    return true;
+}
+
+/* Whether a pending request or process cancel is for the calling thread. */
+static bool cancel_pending_for_thread(unsigned w) {
     bool req = cancel_on_request_thread();
     if ((w & CANCEL_REQUEST) && req) return true;
     if ((w & CANCEL_PROCESS) &&
         !(req && atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) > 0))
         return true;
-    return query_time_due(w, sparse);
+    return false;
+}
+
+/* `sparse`: an interpreter checkpoint, which reads the clock less often. */
+static bool cancel_applies_at(unsigned w, bool sparse) {
+    if (cancel_pending_for_thread(w)) return true;
+    if (query_time_due(w, sparse)) return true;
+    return hangup_due(w, sparse);
 }
 static bool cancel_applies(unsigned w) { return cancel_applies_at(w, false); }
 
-/* The checkpoint's slow path, taken only while some cancel is pending or a
- * deadline is armed. */
+/* The checkpoint's slow path, taken only while some cancel is pending, a
+ * deadline is armed or a hang-up watched. */
 __attribute__((noinline, cold)) static bool cancel_applies_now(void) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
-    /* An armed deadline and nothing else, the case of every checkpoint of a
-     * limited request: only every QT_SPARSE-th visit looks further. */
-    if (w == CANCEL_ARMED && (t_qt_skip++ % QT_SPARSE) != 0) return false;
-    return cancel_applies_at(w, w != CANCEL_ARMED);
+    /* An armed deadline or a watch and nothing else, the case of every
+     * checkpoint of a limited or watched request: only every QT_SPARSE-th
+     * visit looks further. */
+    bool passive = !(w & ~CANCEL_PASSIVE);
+    if (passive && (t_qt_skip++ % QT_SPARSE) != 0) return false;
+    return cancel_applies_at(w, !passive);
 }
 
 /* The hot-path read: a plain load on every target, ordering nothing; a
@@ -334,6 +417,9 @@ static _Atomic(uint32_t) g_cancel_poll_at;
 void ray_test_cancel_at_poll(uint32_t nth) {
     atomic_store_explicit(&g_cancel_poll_at, nth, memory_order_relaxed);
 }
+/* Test seam (#2505): put the calling thread's interpreter-checkpoint
+ * counter at `n`, as earlier requests leave it. */
+void ray_test_checkpoint_skip_set(uint32_t n) { t_qt_skip = n; }
 bool ray_cancel_poll(void) {
     if (RAY_UNLIKELY(atomic_load_explicit(&g_cancel_poll_at, memory_order_relaxed)) &&
         atomic_fetch_sub_explicit(&g_cancel_poll_at, 1, memory_order_relaxed) == 1)
@@ -385,8 +471,9 @@ void ray_cancel_request_begin(ray_cancel_save_t* save) {
                                              memory_order_acq_rel);
     save->cancelled = (old & CANCEL_REQUEST) != 0;
     atomic_store_explicit(&g_cancel_req_thread, CANCEL_SELF(), memory_order_release);
-    if (atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) == 0)
-        atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PROCESS, memory_order_acq_rel);
+    save->process = atomic_load_explicit(&g_cancel_waiters, memory_order_acquire) == 0 &&
+                    (atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_PROCESS,
+                                               memory_order_acq_rel) & CANCEL_PROCESS) != 0;
     ray_cancel_reset();
 }
 /* The request has returned: its cancel ends with it, and an outer
@@ -421,7 +508,7 @@ void ray_cancel_dispatch(bool open) {
     unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
     if (!w) return;
     if (cancel_applies(w)) ray_cancel();
-    else if (w & ~CANCEL_ARMED) ray_cancel_reset();   /* an armed deadline alone is no cancel */
+    else if (w & ~CANCEL_PASSIVE) ray_cancel_reset();   /* a deadline or a watch alone is no cancel */
 }
 
 /* ── --query-time (#2505) ── */
@@ -473,6 +560,13 @@ void ray_query_time_begin(ray_query_time_save_t* save, bool limited) {
 ray_t* ray_query_time_end(const ray_query_time_save_t* save, ray_t* result) {
     if (!save->thread && !atomic_load_explicit(&g_qt_thread, memory_order_relaxed))
         return result;
+    /* The last builtin may have run past the deadline without a poll.
+     * Check before restoring the outer deadline. Only a cancel error
+     * from this request's own cancellation takes precedence (#3070). */
+    unsigned w = atomic_load_explicit(&g_eval_interrupted, memory_order_acquire);
+    bool cancelled = (w & (CANCEL_PROCESS | CANCEL_REQUEST)) && RAY_IS_ERR(result) &&
+                     cancel_pending_for_thread(w) && strcmp(ray_err_code(result), "cancel") == 0;
+    if (!cancelled) (void)query_time_due(w, false);
     unsigned old = atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_DEADLINE,
                                              memory_order_acq_rel);
     int64_t elapsed = atomic_load_explicit(&g_qt_elapsed_ns, memory_order_relaxed);
@@ -491,8 +585,6 @@ ray_t* ray_query_time_end(const ray_query_time_save_t* save, ray_t* result) {
     if (!(old & CANCEL_LIMIT)) return result;
     if (!(old & (CANCEL_PROCESS | CANCEL_REQUEST)) && !(save->bits & CANCEL_LIMIT))
         ray_cancel_reset();
-    /* Whatever it answered: a request that met no checkpoint after the one
-     * that found the deadline past finished, and is refused all the same. */
     if (result && !RAY_IS_ERR(result)) ray_release(result);
     else if (result && result != RAY_OOM_OBJ) ray_error_free(result);
     return ray_error("limit", "query time %lld ms exceeds --query-time %lld ms",
@@ -506,14 +598,79 @@ bool ray_query_time_expired(void) {
     return (w & CANCEL_DEADLINE) && query_time_due(w, false);
 }
 
-/* Test hook: no request owner, no waiter, no cancel, no deadline. */
+/* ── The hang-up watch (#2505) ── */
+
+/* A request starts on the calling thread: it is watched with `probe`, or
+ * not at all with NULL.  The watch of an outer request it is nested in is
+ * saved whole (watched or not, and whether it found its client gone): the
+ * nested request neither inherits nor clears it. */
+void ray_hangup_watch_begin(ray_hangup_save_t* save, bool (*probe)(void)) {
+    save->probe   = t_hu_probe;
+    save->fired   = t_hu_fired;
+    t_hu_probe    = probe;
+    t_hu_fired    = false;
+    t_hu_next_ns  = 0;
+    t_hu_skip     = 0;
+    /* The passive slow path picks its visits by t_qt_skip, which earlier
+     * requests left anywhere: realign it so the first interpreter
+     * checkpoint probes, with or without a deadline armed. */
+    if (probe) {
+        t_qt_skip = 0;
+        atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_WATCH, memory_order_release);
+    } else if (save->probe)
+        atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_WATCH, memory_order_acq_rel);
+}
+
+/* The request being evaluated is no longer watched (a journaled one: replay
+ * runs it to its end).  Its begin's save still gives the outer watch back. */
+void ray_hangup_watch_stop(void) {
+    if (!t_hu_probe) return;
+    t_hu_probe = NULL;
+    atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_WATCH, memory_order_acq_rel);
+}
+
+/* The request has returned: its watch ends with it and an outer one comes
+ * back.  The outer one's first checkpoint back probes at once, so a client
+ * that left while the nested request ran stops it there. */
+void ray_hangup_watch_end(const ray_hangup_save_t* save) {
+    t_hu_probe   = save->probe;
+    t_hu_fired   = save->fired;
+    t_hu_next_ns = 0;
+    t_hu_skip    = 0;
+    if (save->probe) {
+        t_qt_skip = 0;   /* as at begin: the first checkpoint back probes */
+        atomic_fetch_or_explicit(&g_eval_interrupted, CANCEL_WATCH, memory_order_release);
+    } else
+        atomic_fetch_and_explicit(&g_eval_interrupted, ~CANCEL_WATCH, memory_order_acq_rel);
+}
+
+/* The calling thread's request was stopped because its client hung up. */
+bool ray_hangup_fired(void) { return t_hu_fired; }
+
+/* For a wait no checkpoint bounds (a sync send's for its reply): probe now,
+ * whatever the time since the last probe, and raise the request cancel if
+ * the client has gone. */
+bool ray_hangup_check(void) {
+    if (!t_hu_probe || ray_pool_on_worker()) return false;
+    if (t_hu_fired) return true;
+    if (!t_hu_probe()) return false;
+    t_hu_next_ns = ray_time_now_ns() + HANGUP_PROBE_NS;
+    hangup_fire();
+    return true;
+}
+
+/* Test hook: no request owner, no waiter, no cancel, no deadline, no watch
+ * (on any thread: the calling thread's own is cleared). */
 void ray_cancel_state_reset_for_test(void) {
     atomic_store_explicit(&g_cancel_req_thread, NULL, memory_order_release);
     atomic_store_explicit(&g_cancel_dispatcher, NULL, memory_order_release);
     atomic_store_explicit(&g_cancel_waiters, 0, memory_order_release);
     atomic_store_explicit(&g_qt_thread, NULL, memory_order_release);
-    atomic_fetch_and_explicit(&g_eval_interrupted, ~(CANCEL_REQUEST | CANCEL_DEADLINE),
+    atomic_fetch_and_explicit(&g_eval_interrupted,
+                              ~(CANCEL_REQUEST | CANCEL_DEADLINE | CANCEL_WATCH),
                               memory_order_acq_rel);
+    t_hu_probe = NULL;
+    t_hu_fired = false;
 }
 
 /* Legacy internal names — thin wrappers kept for existing callers. */
@@ -590,22 +747,43 @@ bool ray_raise_render(char* buf, size_t cap) {
 void ray_eval_set_restricted(bool on) { if (__VM) __VM->restricted = on; }
 bool ray_eval_get_restricted(void)    { return __VM && __VM->restricted; }
 
+/* The refusals of the request being served (#1962), see rayforce.h. */
+int64_t ray_eval_refused(void) { return __VM ? __VM->refused : 0; }
+
 /* A request is evaluated in the restriction of the connection it came on.
  * It may arrive while server code is inside a frame (a request a peer
  * pushes back during a sync send), so the frames already open are recorded
  * as not the request's own: env.c refuses a restricted binding into them
- * as it does into the global frame.  Restores both on leave. */
+ * as it does into the global frame.  Its refusals (#1962) are counted
+ * from 0, apart from those of the request it may be nested in, and none
+ * of an earlier request carries over.  Restores all three on leave.
+ *
+ * A refusal is counted only while restricted (runtime.c), so where neither
+ * the request nor what it is nested in is restricted the count stays as it
+ * is entered.  That is 0 at top level and in any request entered from a
+ * restricted one, and then nothing is saved, zeroed or restored: a server
+ * with no -U never touches the count.  It is not 0 in a request a peer
+ * pushes back while a trusted lambda, lifted out of a restricted request
+ * that already refused, waits on a sync send: that count is the outer
+ * request's, so it is saved and zeroed there too. */
 void ray_eval_restrict_enter(bool on, ray_restrict_save_t* s) {
     s->restricted = __VM && __VM->restricted;
     s->base = __VM ? __VM->restricted_base : 0;
+    s->counted = false;
     if (!__VM) return;
     __VM->restricted = on;
     __VM->restricted_base = __VM->scope_depth;
+    if (on || s->restricted || __VM->refused) {
+        s->counted = true;
+        s->refused = __VM->refused;
+        __VM->refused = 0;
+    }
 }
 void ray_eval_restrict_leave(const ray_restrict_save_t* s) {
     if (!__VM) return;
     __VM->restricted = s->restricted;
     __VM->restricted_base = s->base;
+    if (s->counted) __VM->refused = s->refused;
 }
 
 /* The lift log of the request in progress on this thread (see eval.h),
@@ -1947,6 +2125,11 @@ ray_t* ray_try_error_value_for_test(const char* code, const char* msg) {
 }
 #endif
 
+ray_t* ray_error_value(ray_t* err) {
+    if (!err || !RAY_IS_ERR(err)) return RAY_NULL_OBJ;
+    return try_error_value(ray_err_code(err), ray_err_msg(err), NULL, NULL, ray_err_trace(err));
+}
+
 /* True when a `try` handler expression is a plain value: not a name or a
  * symbol (either can resolve to a function), not a call, not a function.
  * Such a handler is the result as it stands, so the error value it would
@@ -1970,7 +2153,7 @@ bool ray_try_handler_is_value(ray_t* h) {
  *
  * Borrows both `handler` and `err_val`; returns a new owned ref. */
 static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
-                               bool query, uint64_t row_args, bool named,
+                               bool query, uint64_t row_args, const uint8_t* marks, bool named,
                                int8_t* out_rows);
 
 ray_t* ray_try_handle(ray_t* handler, ray_t* err_val) {
@@ -1987,12 +2170,49 @@ static ray_t* try_handle_rows(ray_t* handler, ray_t* err_val, int8_t fallback_ro
     *rows = -1;
     if (handler->type == RAY_LAMBDA) {
         ray_t* args[1] = { err_val };
-        return call_lambda_impl(handler, args, 1, ray_active_query_table() != NULL, 0, true, rows);
+        return call_lambda_impl(handler, args, 1, ray_active_query_table() != NULL, 0, NULL, true, rows);
     }
-    if (handler->type == RAY_UNARY) return call_fn1(handler, err_val);
+    if (handler->type == RAY_UNARY) {
+        ray_t* v = call_fn1(handler, err_val);
+        eval_marks_clear();
+        return v;
+    }
+    g_eval_free = false;
     *rows = fallback_rows;
     ray_retain(handler);
     return handler;
+}
+
+/* The reads a compiled `try`'s failed body made, kept from its trap's
+ * unwind (vm_error_cleanup) to its handler's call (OP_TRYH), which drops
+ * them unless the handler reads the error (#3164). */
+static _Thread_local uint64_t g_vm_try_drop;
+static void try_drop_body_reads(ray_t* handler, uint64_t drop);
+/* The VM's part, kept out of line so its dispatch loop touches none of
+ * this thread-local state.  OP_TRAP's mark: the count and the global epoch,
+ * their 32 low bits. */
+static __attribute__((noinline)) uint64_t vm_trap_mark(void) {
+    return (uint64_t)(uint32_t)ray_env_row_reads |
+           (uint64_t)(uint32_t)atomic_load_explicit(&g_global_epoch, memory_order_relaxed) << 32;
+}
+/* vm_error_cleanup's: what the failed body read since `mark`
+ * (ray_try_body_reads); a plain value handler (`value`) drops it at once,
+ * any other at OP_TRYH. */
+static __attribute__((noinline, cold)) void vm_trap_drop(uint64_t mark, bool value) {
+    g_vm_try_drop = 0;
+    if (RAY_LIKELY(ray_env_row_track_frame < 0)) return;
+    if ((uint32_t)atomic_load_explicit(&g_global_epoch, memory_order_relaxed) != (uint32_t)(mark >> 32)) return;
+    uint64_t drop = (uint32_t)((uint32_t)ray_env_row_reads - (uint32_t)mark);
+    if (drop > ray_env_row_reads) return;
+    if (value) ray_env_row_reads -= drop;
+    else g_vm_try_drop = drop;
+}
+/* OP_TRYH's: `handler` drops the reads kept unless it reads the error. */
+static __attribute__((noinline)) void vm_tryh_drop(ray_t* handler) {
+    uint64_t drop = g_vm_try_drop;
+    if (RAY_LIKELY(drop == 0)) return;
+    g_vm_try_drop = 0;
+    try_drop_body_reads(handler, drop);
 }
 
 /* (try expr handler) — evaluate expr; on error, dispatch the (evaluated)
@@ -2000,7 +2220,83 @@ static ray_t* try_handle_rows(ray_t* handler, ray_t* err_val, int8_t fallback_ro
  * otherwise returned as a fallback value).
  * Special form: receives unevaluated args. */
 ray_t* ray_try_fn(ray_t* expr, ray_t* handler_expr) {
-    return ray_try_finish(ray_eval(expr), handler_expr);
+    uint64_t reads = ray_env_row_reads;
+    uint64_t ge = atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
+    ray_t* r = ray_eval(expr);
+    if (RAY_UNLIKELY(r && RAY_IS_ERR(r)) && !is_return_marker(r))
+        return ray_try_finish_reads(r, handler_expr, ray_try_body_reads(reads, ge));
+    return ray_try_finish(r, handler_expr);
+}
+
+/* What a failed `try` body read of the counted frame (ray_env_row_reads,
+ * #3164), given the count and the global epoch when it began: the reads
+ * its handler drops when it never sees what the body raised
+ * (try_drop_body_reads).  None when nothing is counted, or when the body
+ * wrote a global: a value it kept there, (set N (sum (eval 'v))), carries
+ * what it read on to the handler. */
+uint64_t ray_try_body_reads(uint64_t reads, uint64_t ge) {
+    if (RAY_LIKELY(ray_env_row_track_frame < 0)) return 0;
+    if (atomic_load_explicit(&g_global_epoch, memory_order_relaxed) != ge) return 0;
+    return ray_env_row_reads > reads ? ray_env_row_reads - reads : 0;
+}
+
+/* What try_body_scan finds in a handler lambda's body: one of its
+ * parameters named, quoted or not (or a parameter it cannot read, or a
+ * body deeper than it goes); text, a string or a symbol vector, which code
+ * reading names at run time may turn into a parameter's name; and a name
+ * that may be such code: one bound to eval or resolve (vm_fn_reads_names),
+ * to a lambda, or to nothing the walk sees (a local of the body). */
+enum { TRY_NAMES = 1, TRY_TEXT = 2, TRY_EVALS = 4 };
+static int try_body_scan(ray_t* e, ray_t* params, int depth) {
+    if (!e) return 0;
+    if (depth > 64) return TRY_NAMES;
+    if (e->type == -RAY_SYM) {
+        for (int64_t i = 0; i < ray_len(params); i++) {
+            int64_t p = params->type == RAY_SYM ? ray_read_sym(ray_data(params), i, RAY_SYM, params->attrs)
+                      : ((ray_t**)ray_data(params))[i] && ((ray_t**)ray_data(params))[i]->type == -RAY_SYM
+                      ? ((ray_t**)ray_data(params))[i]->i64 : -1;
+            if (p == e->i64 || p < 0) return TRY_NAMES;
+        }
+        if (e->attrs & ATTR_QUOTED) return 0;
+        ray_t* v = ray_env_get(e->i64);
+        if (!v || RAY_IS_ERR(v) || v->type == RAY_LAMBDA) return TRY_EVALS;
+        return (v->type == RAY_UNARY || v->type == RAY_VARY) && vm_fn_reads_names(v) ? TRY_EVALS : 0;
+    }
+    if (e->type == -RAY_STR || e->type == RAY_STR || e->type == RAY_SYM) return TRY_TEXT;
+    if (e->type != RAY_LIST) return 0;
+    int r = 0;
+    for (int64_t i = 0; i < e->len && !(r & TRY_NAMES); i++)
+        r |= try_body_scan(((ray_t**)ray_data(e))[i], params, depth + 1);
+    return r;
+}
+
+/* Does `e`, a handler lambda's body, read one of `params`: name it, or
+ * hold text that code reading names at run time may read it by,
+ * (fn [x] (eval (parse "x")))?  Text no such code reads is data:
+ * (fn [x] (count "hello")) never sees the error.  Unsure is yes. */
+static bool try_body_names(ray_t* e, ray_t* params, int depth) {
+    int r = try_body_scan(e, params, depth);
+    return (r & TRY_NAMES) || ((r & TRY_TEXT) && (r & TRY_EVALS));
+}
+
+/* A failed `try` body's reads `drop` (ray_try_body_reads) are dropped once
+ * its handler `handler` (the value) is known not to see what the body
+ * raised: a plain fallback value, or a lambda whose body never names its
+ * parameter.  The handler's own value is then the answer, so what the body
+ * read decides nothing: (try (+ (eval 'v) (raise 'z)) (fn [x] 5)) reads no
+ * row (#3164).  A builtin handler, or a lambda that reads its parameter,
+ * (fn [x] (fold + x)) of (raise (eval 'v)), takes the body's value: its
+ * reads stand. */
+static void try_drop_body_reads(ray_t* handler, uint64_t drop) {
+    if (RAY_LIKELY(drop == 0) || !handler) return;
+    if (handler->type == RAY_UNARY || handler->type == RAY_BINARY || handler->type == RAY_VARY) return;
+    if (handler->type == RAY_LAMBDA) {
+        ray_t* params = LAMBDA_PARAMS(handler);
+        if (!params || (params->type != RAY_SYM && params->type != RAY_LIST) ||
+            try_body_names(LAMBDA_BODY(handler), params, 0))
+            return;
+    }
+    ray_env_row_reads = ray_env_row_reads > drop ? ray_env_row_reads - drop : 0;
 }
 
 /* The rest of `(try expr handler)` once `expr` has been evaluated to
@@ -2008,6 +2304,12 @@ ray_t* ray_try_fn(ray_t* expr, ray_t* handler_expr) {
  * query's per-row pass evaluates `expr` its own way and finishes here, so
  * the two agree on what is caught and how (query.c rw_eval_try). */
 ray_t* ray_try_finish(ray_t* result, ray_t* handler_expr) {
+    return ray_try_finish_reads(result, handler_expr, 0);
+}
+
+/* ray_try_finish of a body whose failure read `drop` (ray_try_body_reads):
+ * dropped when the handler does not see the error (try_drop_body_reads). */
+ray_t* ray_try_finish_reads(ray_t* result, ray_t* handler_expr, uint64_t drop) {
     /* A lazy value (lag, sums, mavg ...) checks its input when it runs:
      * it runs here, so its error is this try's to catch (#2053). */
     if (RAY_UNLIKELY(ray_is_lazy(result))) {
@@ -2044,6 +2346,7 @@ ray_t* ray_try_finish(ray_t* result, ray_t* handler_expr) {
         ray_release(err_val);
         return handler;
     }
+    try_drop_body_reads(handler, drop);
 
     /* A lambda handler reports its result's provenance; a fallback value
      * keeps the one its expression had (g_eval_rows after evaluating it). */
@@ -3467,12 +3770,64 @@ static __attribute__((noinline)) ray_t* fill_other_type(uint16_t dag_opcode, ray
 }
 
 
+/* == or != of a SYM vector and the string "": one cell against "" is
+ * equal when the cell is the null symbol (ray_eq_fn / ray_neq_fn read both
+ * atoms as null), as against the null SYM atom.  So the pair is mapped as
+ * the vector against that atom, which the SYM-atom fast path (R7) answers
+ * on the vector's raw ids, pool-parallel, instead of a boxed atom a row.
+ * Outside a query a non-null cell against any other string is a type
+ * error.  The caller passes a SYM vector and a string atom (two atoms
+ * were answered before); NULL when the string is not "".  Kept out of
+ * line: the common SYM-atom compare does not pay for it. */
+__attribute__((noinline))
+static ray_t* map_sym_vec_empty_str(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
+    bool lv = left->type == RAY_SYM;
+    if (!RAY_ATOM_IS_NULL(lv ? right : left)) return NULL;
+    ray_t* ns = ray_sym(0);
+    if (RAY_IS_ERR(ns)) return ns;
+    ray_t* r = lv ? atomic_map_binary_op(fn, dag_opcode, left, ns)
+                  : atomic_map_binary_op(fn, dag_opcode, ns, right);
+    ray_release(ns);
+    return r;
+}
+
+static bool map_memo_dict_op(ray_binary_fn fn) {
+    return fn == ray_add_fn || fn == ray_sub_fn || fn == ray_mul_fn ||
+           fn == ray_div_fn || fn == ray_idiv_fn || fn == ray_mod_fn;
+}
+
+static bool map_memo_wanted_binary(ray_binary_fn fn, const ray_t* x) {
+    if (!x || RAY_IS_ERR(x)) return false;
+    if (map_memo_wanted(x)) return true;
+    if (map_memo_dict_op(fn)) {
+        if (x->type == RAY_DICT) {
+            if (g_map_memo.active) return ray_wm_rc(x) > 1;
+            return ray_dict_vals((ray_t*)x)->type == RAY_LIST;
+        }
+    }
+    return false;
+}
+
+bool ray_map_memo_active(void) {
+    return g_map_memo.active;
+}
+
+ray_t* atomic_map_binary_op_memo_run(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
+    return atomic_map_binary_op_memo(fn, dag_opcode, left, right);
+}
+
 ray_t* atomic_map_binary_op(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
-    if (RAY_UNLIKELY(map_memo_wanted(left) || map_memo_wanted(right)))
+    if (RAY_UNLIKELY(map_memo_wanted_binary(fn, left) || map_memo_wanted_binary(fn, right)))
         return atomic_map_binary_op_memo(fn, dag_opcode, left, right);
     return atomic_map_binary_op_c(fn, dag_opcode, left, right);
 }
 static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
+    if ((fn == ray_add_fn || fn == ray_sub_fn || fn == ray_mul_fn ||
+         fn == ray_div_fn || fn == ray_idiv_fn || fn == ray_mod_fn) &&
+        left && right && !RAY_IS_ERR(left) && !RAY_IS_ERR(right) &&
+        left->type != RAY_LIST && right->type != RAY_LIST &&
+        (left->type == RAY_DICT || right->type == RAY_DICT))
+        return fn(left, right);
     if (fn == ray_eq_fn && left && right && !RAY_IS_ERR(left) && !RAY_IS_ERR(right) &&
         (left->type == RAY_DICT || right->type == RAY_DICT ||
                             left->type == RAY_TABLE || right->type == RAY_TABLE))
@@ -3521,6 +3876,10 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         if (sop) {
             ray_t* r = ray_cmp_sym_text(sop, left, right);
             if (r) return r;
+            if ((sop == OP_EQ || sop == OP_NE) && (left->type == -RAY_STR || right->type == -RAY_STR)) {
+                r = map_sym_vec_empty_str(fn, dag_opcode, left, right);
+                if (r) return r;
+            }
         }
     }
     /* A list's cells are mapped through here again (atomic_map_unary). */
@@ -4506,6 +4865,16 @@ static ray_t* special_form_value_error(const ray_t* fn) {
                              "so it cannot be applied to values", ray_fn_name(fn));
 }
 
+ray_t* ray_check_value_callback(ray_t* fn) {
+    if (!fn || fn->type < RAY_LAMBDA || fn->type > RAY_VARY)
+        return ray_error("type", "call: expected a callable function, got %s",
+                         ray_type_name(fn ? fn->type : 0));
+    if (fn->type != RAY_LAMBDA && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
+        !fn_is_vary(fn, ray_and_vary_fn) && !fn_is_vary(fn, ray_or_vary_fn))
+        return special_form_value_error(fn);
+    return NULL;
+}
+
 /* An ordinary variadic builtin applied to `n` borrowed values. */
 static ray_t* call_vary_values(ray_t* fn, ray_t* const* args, int64_t n) {
     if (fn->attrs & RAY_FN_SPECIAL_FORM) return special_form_value_error(fn);
@@ -4563,12 +4932,13 @@ ray_t* call_fn1(ray_t* fn, ray_t* arg) {
 }
 
 /* Helper: call a function object with 2 args. Does not release fn or args. */
-ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
+static ray_t* call_fn2_impl(ray_t* fn, ray_t* a, ray_t* b, bool strict) {
     if (fn_is_restricted(fn)) return ray_error("access", "restricted");
     ray_binary_fn bin = NULL;
-    if (fn->type == RAY_BINARY)                  bin = (ray_binary_fn)(uintptr_t)fn->i64;
-    else if (fn_is_vary(fn, ray_and_vary_fn))    bin = ray_and_fn;
-    else if (fn_is_vary(fn, ray_or_vary_fn))     bin = ray_or_fn;
+    uint16_t dag_op = 0;
+    if (fn->type == RAY_BINARY)                  { bin = (ray_binary_fn)(uintptr_t)fn->i64; dag_op = RAY_FN_OPCODE(fn); }
+    else if (fn_is_vary(fn, ray_and_vary_fn))    { bin = ray_and_fn; dag_op = OP_AND; }
+    else if (fn_is_vary(fn, ray_or_vary_fn))     { bin = ray_or_fn;  dag_op = OP_OR; }
     if (bin) {
         ray_t* la = a;
         ray_t* lb = b;
@@ -4592,7 +4962,7 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
         }
         ray_t* r;
         if ((fn->attrs & RAY_FN_ATOMIC) && (is_collection(la) || is_collection(lb)))
-            r = atomic_map_binary(bin, la, lb);
+            r = atomic_map_binary_op(bin, dag_op, la, lb);
         else
             r = bin(la, lb);
         if (owned_a) ray_release(la);
@@ -4631,6 +5001,7 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
             if (owned_b) ray_release(lb);
             return out;
         }
+        if (strict) return ray_error("arity", "call: unary function expects one argument");
         /* Legacy helper behavior for unary functions without an overload. */
         return f(a);
     }
@@ -4639,6 +5010,15 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
         return call_vary_values(fn, args, 2);
     }
     return ray_error("type", "call: expected a callable function, got %s", ray_type_name(fn->type));
+}
+
+
+ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
+    return call_fn2_impl(fn, a, b, false);
+}
+
+ray_t* call_fn2_strict(ray_t* fn, ray_t* a, ray_t* b) {
+    return call_fn2_impl(fn, a, b, true);
 }
 
 
@@ -5251,17 +5631,43 @@ ray_t* ray_set_fn(ray_t* name_obj, ray_t* val_expr) {
     return val;  /* set returns the value */
 }
 
+/* Is `b` what `a` is, for g_let_epoch: the same object, or an atom of the
+ * same type, attributes and bits.  Anything else counts as another value. */
+static bool let_same_value(const ray_t* a, const ray_t* b) {
+    if (a == b) return true;
+    if (!a || !b || a->type != b->type || a->attrs != b->attrs) return false;
+    switch (a->type) {
+    case -RAY_I64: case -RAY_SYM: case -RAY_TIMESTAMP: case -RAY_TIMESPAN: return a->i64 == b->i64;
+    case -RAY_F64: return memcmp(&a->f64, &b->f64, sizeof a->f64) == 0;
+    case -RAY_I32: case -RAY_DATE: case -RAY_TIME: return a->i32 == b->i32;
+    case -RAY_I16: return a->i16 == b->i16;
+    case -RAY_U8: return a->u8 == b->u8;
+    case -RAY_BOOL: return (a->b8 != 0) == (b->b8 != 0);
+    default: return false;
+    }
+}
+/* A `let` (or a `times` index) is about to bind `name` to `val`: while a
+ * query keeps what an `eval` gave, g_let_epoch moves if that is another
+ * value than the name holds (#3175). */
+static inline void let_note(int64_t name, const ray_t* val) {
+    if (RAY_LIKELY(!g_let_watch) || ray_env_scope_depth() > g_let_watch) return;
+    ray_t* was = ray_env_get(name);
+    if (!let_same_value(was && !RAY_IS_ERR(was) ? was : NULL, val)) g_let_epoch++;
+}
+
 /* (let name value) — bind in local scope. Receives unevaluated args. */
 ray_t* ray_let_fn(ray_t* name_obj, ray_t* val_expr) {
     if (name_obj->type != -RAY_SYM)
         return ray_error("type", "let: name must be a symbol, got %s", ray_type_name(name_obj->type));
     ray_t* val = ray_eval(val_expr);
     if (RAY_IS_ERR(val)) return val;
-    uint8_t rows = vrows_from(g_eval_rows);   /* the local keeps its value's provenance */
+    /* the local keeps its value's provenance */
+    uint8_t rows = vrows_from(g_eval_rows) | (ray_update_row_outer ? eval_marks() : 0);
     /* Materialize lazy handles before binding */
     if (ray_is_lazy(val))
         val = ray_lazy_materialize(val);
     if (RAY_IS_ERR(val)) return val;
+    let_note(name_obj->i64, val);
     ray_err_t err = ray_env_let_local_rows(name_obj->i64, val, rows);
     if (err != RAY_OK) {
         ray_release(val);
@@ -5585,10 +5991,12 @@ static __attribute__((noinline, cold)) void tw_drop_names(ray_t** post, int64_t 
  * check at all. */
 static inline __attribute__((always_inline))
 ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
+    bool row_cond = false;
     int64_t i = 0;
     for (; i + 1 < n; i += 2) {
         ray_t* cond = ray_eval(args[i]);
         if (RAY_IS_ERR(cond)) return cond;
+        row_cond |= g_eval_rows == 1 || g_eval_row_if;
         /* Materialize lazy handles before testing truthiness */
         if (ray_is_lazy(cond))
             cond = ray_lazy_materialize(cond);
@@ -5649,7 +6057,10 @@ ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
                 ray_t* e = ray_query_rowif_check(args, i + 1);
                 if (e) return e;
             }
-            return ray_eval(args[i + 1]);
+            ray_t* arm = ray_eval(args[i + 1]);
+            g_eval_row_if |= row_cond;
+            g_eval_free &= !row_cond;
+            return arm;
         }
     }
     if (i < n) {
@@ -5657,14 +6068,26 @@ ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
             ray_t* e = ray_query_rowif_check(args, i);
             if (e) return e;
         }
-        return ray_eval(args[i]);
+        ray_t* arm = ray_eval(args[i]);
+        g_eval_row_if |= row_cond;
+        g_eval_free &= !row_cond;
+        return arm;
     }
     /* No else branch: return 0 */
+    eval_marks_clear();
+    g_eval_row_if = row_cond;
     return make_i64(0);
 }
 
 ray_t* ray_cond_fn(ray_t** args, int64_t n) {
     if (n < 2) return ray_error("domain", "if: expected at least 2 args (cond then), got %lld", (long long)n);
+    const ray_t* outer = ray_update_row_outer;
+    if (RAY_UNLIKELY(outer != NULL)) {
+        ray_update_row_outer = RAY_UPDATE_NO_OUTER;
+        ray_t* r = cond_body(args, n, false);
+        ray_update_row_outer = outer;
+        return r;
+    }
     return cond_body(args, n, false);
 }
 
@@ -5677,7 +6100,11 @@ static ray_t* cond_rowif_fn(ray_t** args, int64_t n) {
     if (n < 2 || !ray_rowif_active) return ray_cond_fn(args, n);
     ray_t* e = ray_query_rowif_check(args, -1);
     if (e) return e;
-    return cond_body(args, n, true);
+    const ray_t* outer = ray_update_row_outer;
+    if (outer) ray_update_row_outer = RAY_UPDATE_NO_OUTER;
+    ray_t* r = cond_body(args, n, true);
+    ray_update_row_outer = outer;
+    return r;
 }
 
 bool ray_is_cond_fn(const void* f) {
@@ -5904,6 +6331,7 @@ ray_t* ray_times_fn(ray_t** args, int64_t n) {
         if (name >= 0) {
             ray_t* idx = make_i64(r);
             if (RAY_IS_ERR(idx)) return idx;
+            let_note(name, idx);
             ray_err_t e = ray_env_let_local_rows(name, idx, 0);
             ray_release(idx);
             if (e == RAY_ERR_ACCESS) return ray_error("access", "restricted");
@@ -6516,11 +6944,15 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
     }
     ray_t* caprows = NULL;
     uint32_t capq = 0;
-    ray_t* closure = ray_env_capture_locals_rows(&caprows, &capq);
+    ray_t* source = RAY_UNLIKELY(g_active_query_table != NULL) ? ray_query_do_literal(args, n) : NULL;
+    if (source && RAY_IS_ERR(source)) return source;
+    if (source) args = (ray_t**)ray_data(source) + 1;
+    ray_t* closure = ray_env_capture_locals_rows(&caprows, &capq, args + 1, n - 1);
+    if (source) ray_env_pop_scope();
     if (closure && RAY_IS_ERR(closure)) return closure;
-    /* A lambda made inside a query is query text: it keeps the query's
-     * literal rule by running on the tree walker, so it is never compiled.
-     * The serial of the query frame marks it. */
+    /* The query frame's serial marks query text. The original stays
+     * interpreted for query literal rules. An iterator may compile a
+     * private copy of a body independent of those rules (#3418). */
     if (!capq) capq = ray_env_query_serial();
     /* it captures every local it can see, those a narrow window has not
      * bound included, as a window binding them all gave it (#2757) */
@@ -6805,7 +7237,7 @@ static inline bool lambda_wants_compile(ray_t* lambda) {
 }
 
 static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
-                               bool query, uint64_t row_args, bool named,
+                               bool query, uint64_t row_args, const uint8_t* marks, bool named,
                                int8_t* out_rows) {
     if (out_rows) *out_rows = -1;
     if (RAY_UNLIKELY(lambda_lifts(lambda)) && lift_permitted(lambda)) {
@@ -6818,7 +7250,7 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
         int32_t scope_base = ray_env_isolate_begin();
         bool restricted = __VM->restricted;
         __VM->restricted = false;
-        ray_t* result = call_lambda_impl(lambda, call_args, argc, false, 0, false, NULL);
+        ray_t* result = call_lambda_impl(lambda, call_args, argc, false, 0, NULL, false, NULL);
         __VM->restricted = restricted;
         ray_env_isolate_end(scope_base);
         ray_query_resume(&query_state);
@@ -6830,8 +7262,17 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
      * become locals of its body (OP_BINDCAPS). */
     if (lambda_wants_compile(lambda))
         lambda_compile(lambda);
-    if (LAMBDA_IS_COMPILED(lambda)) {
-        if (!query) return vm_exec(lambda, call_args, argc);
+    /* The VM carries row bits but cannot distinguish a selected if cell.
+     * Keep row arguments and captures on the tree walker during grouped row
+     * fallback.  Collection callbacks (map) receive ordinary cells without
+     * row bits. */
+    bool walk = query && (row_args || marks || LAMBDA_CAPROWS(lambda)) && ray_update_group_row_active();
+    if (LAMBDA_IS_COMPILED(lambda) && !walk) {
+        if (!query) {
+            ray_t* result = vm_exec(lambda, call_args, argc);
+            eval_marks_clear();
+            return result;
+        }
         /* Row provenance rides on the VM stack.  The call frame hides the
          * query's aliases and locals; source columns stay visible through
          * its table, then the globals, as in a body the planner inlines. */
@@ -6840,6 +7281,7 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
         uint8_t result_rows = 0;
         ray_t* result = vm_exec_counted(lambda, call_args, argc, row_args, &result_rows);
         ray_env_pop_scope();
+        eval_marks_clear();
         if (out_rows) *out_rows = vrows_to(result_rows);
         return result;
     }
@@ -6897,6 +7339,7 @@ static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
         }
         /* Parameters carry the arguments' row provenance into the body. */
         uint8_t rows = query && i < 64 ? (uint8_t)((row_args >> i) & 1) : 0;
+        if (query && marks && i < 64) rows |= marks[i];
         (void)ray_env_set_local_rows(param_ids[i], arg, rows);
         if (arg != call_args[i]) ray_release(arg);
     }
@@ -7029,9 +7472,124 @@ static __attribute__((noinline)) bool lambda_query_plain(ray_t* lambda, ray_t* t
     return ok;
 }
 
+/* Query text has different literal and name rules. Admit only parameters,
+ * scalar constants and calls of first-order atomic operators. In particular
+ * a builtin-looking head can be a parameter, a capture or a source column. */
+typedef struct {
+    int64_t names[8];
+    int count;
+    int eval_depth;
+} callback_ops_t;
+
+static bool callback_expr(ray_t* e, ray_t* params, ray_t* cap, callback_ops_t* ops, int depth) {
+    if (!e || depth > 64 || (e->attrs & ATTR_QUOTED)) return false;
+    /* The walker calls ray_eval on the root and each nested operand. */
+    if (ops->eval_depth < depth + 1) ops->eval_depth = depth + 1;
+    int64_t* ids = ray_data(params);
+    if (e->type == -RAY_SYM) {
+        for (int64_t i = 0; i < params->len; i++)
+            if (ids[i] == e->i64) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST) return e->type < 0;
+    if (e->len != 2 && e->len != 3) return false;
+    ray_t** el = ray_data(e);
+    ray_t* h = el[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    int64_t id = h->i64;
+    if (ray_compile_special_name(id) || ray_sym_is_dotted(id)) return false;
+    for (int64_t i = 0; i < params->len; i++)
+        if (ids[i] == id) return false;
+    if ((cap && ray_dict_find_sym(cap, id) >= 0) || ray_env_get_local(id)) return false;
+    ray_t* op = ray_env_get_global(id);
+    if (!op || op->type != (e->len == 2 ? RAY_UNARY : RAY_BINARY) ||
+        !(op->attrs & RAY_FN_ATOMIC) || !RAY_FN_OPCODE(op) ||
+        (op->attrs & (RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED)) ||
+        ray_env_get_compiled(id) != op) return false;
+    int j = 0;
+    while (j < ops->count && ops->names[j] != id) j++;
+    if (j == ops->count) {
+        if (j == (int)(sizeof ops->names / sizeof *ops->names)) return false;
+        ops->names[ops->count++] = id;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (!callback_expr(el[i], params, cap, ops, depth + 1)) return false;
+    return true;
+}
+
+/* Only the private copy carries this trailer. No table or parent reference:
+ * frame changes invalidate even a table address reused in a later query. */
+typedef struct {
+    uint64_t globals, frames;
+    uintptr_t table;
+    int max_entry_depth;
+} callback_key_t;
+
+static inline callback_key_t* callback_key(ray_t* copy) {
+    return (callback_key_t*)((ray_t**)ray_data(copy) + LAMBDA_SLOTS);
+}
+
+static inline bool callback_current(ray_t* copy, ray_t* tbl) {
+    callback_key_t* key = callback_key(copy);
+    return key->frames == g_frame_epoch && key->table == (uintptr_t)tbl &&
+           key->globals == atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
+}
+
+/* Once per iterator, before the first call. Budget for schema lookup as
+ * well as compilation: a wide source can dwarf a small group's work. */
+bool ray_prepare_query_callback(ray_t* lambda, int64_t calls) {
+    if (!g_active_query_table || lambda_lifts(lambda) || LAMBDA_IS_COMPILED(lambda)) return false;
+    ray_t* tbl = g_query_source_table ? g_query_source_table : g_active_query_table;
+    ray_t* copy = LAMBDA_CONSTS(lambda);
+    if (copy) {
+        if (callback_current(copy, tbl)) return true;
+        LAMBDA_CONSTS(lambda) = NULL;
+        ray_release(copy);
+    }
+    if (tbl->type != RAY_TABLE || calls < QUERY_CALLBACK_MIN_CALLS + ray_table_ncols(tbl) / 32) return false;
+    uint64_t ge = atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
+    ray_t* params = LAMBDA_PARAMS(lambda);
+    ray_t* body = LAMBDA_BODY(lambda);
+    if (!params || params->type != RAY_SYM || (params->len != 1 && params->len != 2) ||
+        !body || body->type != RAY_LIST || body->len != 1) return false;
+    /* In particular, null is a keyword even in parameter position. */
+    int64_t* ids = ray_data(params);
+    for (int64_t i = 0; i < params->len; i++) {
+        if (ray_compile_special_name(ids[i]) || ray_sym_is_dotted(ids[i])) return false;
+        for (int64_t j = 0; j < i; j++) if (ids[i] == ids[j]) return false;
+    }
+    callback_ops_t ops = {0};
+    if (!callback_expr(*(ray_t**)ray_data(body), params, LAMBDA_CLOSURE(lambda), &ops, 0)) return false;
+    /* A source column shadows even a builtin. Check each distinct head
+     * only once, without fetching or decoding any columns. */
+    ray_t* schema = ray_table_schema(tbl);
+    if (!schema) return false;
+    int64_t* names = ray_data(schema);
+    for (int j = 0; j < ops.count; j++)
+        for (int64_t i = 0; i < schema->len; i++)
+            if (names[i] == ops.names[j]) return false;
+
+    copy = ray_alloc(LAMBDA_SLOTS * sizeof(ray_t*) + sizeof(callback_key_t));
+    if (!copy) return false;
+    copy->type = RAY_LAMBDA;
+    copy->attrs = 0;
+    copy->len = 0;
+    memset(ray_data(copy), 0, LAMBDA_SLOTS * sizeof(ray_t*));
+    ray_retain(params);
+    ray_retain(body);
+    LAMBDA_PARAMS(copy) = params;
+    LAMBDA_BODY(copy) = body;
+    ray_compile(copy);
+    if (!LAMBDA_IS_COMPILED(copy)) { ray_release(copy); return false; }
+    *callback_key(copy) = (callback_key_t){ge, g_frame_epoch, (uintptr_t)tbl,
+                                           RAY_EVAL_MAX_DEPTH - ops.eval_depth};
+    LAMBDA_CONSTS(lambda) = copy;
+    return true;
+}
+
 ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc) {
     if (RAY_UNLIKELY(lambda_lifts(lambda)))
-        return call_lambda_impl(lambda, call_args, argc, false, 0, false, NULL);
+        return call_lambda_impl(lambda, call_args, argc, false, 0, NULL, false, NULL);
     /* A helper a builtin calls inside a query, (map f ..), (fold g ..),
      * however it was reached (a name, (at (env 0) ..)), sees the source
      * columns as the direct call (f a) does: through the query's call
@@ -7039,18 +7597,32 @@ ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc) {
      * query's rows.  A lambda made inside the query is query text and
      * keeps its own path, which already sees the columns; a body that can
      * reach no column (lambda_query_plain) needs no frame. */
-    if (RAY_UNLIKELY(g_active_query_table != NULL) && !LAMBDA_CAPQ(lambda)) {
+    if (RAY_UNLIKELY(g_active_query_table != NULL)) {
+        if (LAMBDA_CAPQ(lambda)) {
+            if (LAMBDA_IS_COMPILED(lambda)) return vm_exec(lambda, call_args, argc);
+            /* The walker forces even unused lazy arguments and reports
+             * generic nulls differently from the VM. Check on cache hits too. */
+            ray_t* copy = LAMBDA_CONSTS(lambda);
+            if (copy && (argc == 1 || argc == 2) &&
+                !RAY_IS_NULL(call_args[0]) && !ray_is_lazy(call_args[0]) &&
+                (argc == 1 || (!RAY_IS_NULL(call_args[1]) && !ray_is_lazy(call_args[1]))) &&
+                argc == ray_len(LAMBDA_PARAMS(lambda)) && __VM->scope_depth <= RAY_SCOPE_CAP - 2 &&
+                __VM->eval_depth <= callback_key(copy)->max_entry_depth &&
+                callback_current(copy, g_query_source_table ? g_query_source_table : g_active_query_table))
+                return vm_exec(copy, call_args, argc);
+            return call_lambda_impl(lambda, call_args, argc, false, 0, NULL, false, NULL);
+        }
         ray_t* tbl = g_query_source_table ? g_query_source_table : g_active_query_table;
         /* The cached answer first, inline: a plain body checked against
          * this table under this global epoch (lambda_query_plain). */
         bool plain = LAMBDA_QPLAIN(lambda) == ((lambda_query_epoch() << 2) | 3u) &&
                      LAMBDA_QTBL(lambda) == (lambda_query_tag(tbl) | 1u);
         if (!plain && !lambda_query_plain(lambda, tbl))
-            return call_lambda_impl(lambda, call_args, argc, true, 0, true, NULL);
+            return call_lambda_impl(lambda, call_args, argc, true, 0, NULL, true, NULL);
     }
     if (lambda_wants_compile(lambda)) lambda_compile(lambda);
     if (LAMBDA_IS_COMPILED(lambda)) return vm_exec(lambda, call_args, argc);
-    return call_lambda_impl(lambda, call_args, argc, false, 0, false, NULL);
+    return call_lambda_impl(lambda, call_args, argc, false, 0, NULL, false, NULL);
 }
 
 /* ══════════════════════════════════════════
@@ -7582,6 +8154,7 @@ static ray_t* vm_exec_rows(ray_t* lambda, ray_t** call_args, int64_t argc,
     uint8_t cf_n = 0;     /* the general call's argument count (op_callf_n) */
     int32_t cf_at = 0;    /* and the offset of the call opcode it serves */
     int32_t c1_at = 0;    /* the offset of the OP_CALL1 or OP_CALL1R running */
+    uint32_t self_calls = 1;
 
 #define DISPATCH() goto *dispatch[code[ip++]]
 #define PUSH(v)    do { if (vm.sp >= VM_STACK_SIZE) goto vm_error_limit; vm.rows[vm.sp] = 0; vm.ps[vm.sp++] = (v); } while(0)
@@ -8364,7 +8937,7 @@ unary_done:
              * arguments' row provenance when a query is active.  A trusted
              * lambda under restriction also comes here, compiled or not. */
             bool in_query = ray_active_query_table() != NULL;
-            result = call_lambda_impl(fn_obj, fn_args, n, in_query, args_bits, true, &lambda_rows);
+            result = call_lambda_impl(fn_obj, fn_args, n, in_query, args_bits, NULL, true, &lambda_rows);
             for (int32_t i = 0; i < n; i++) ray_release(fn_args[i]);
             break;
         }
@@ -8404,6 +8977,14 @@ unary_done:
 }
 
 op_calls: {
+    /* Pure self-recursion can bypass every other checkpoint. Check the
+     * first call and every 64th thereafter, counting calls so even a
+     * shallow tree checks regularly. Args are still on the caller's stack. */
+    if (RAY_UNLIKELY(--self_calls == 0)) {
+        self_calls = 64;
+        if (EVAL_INTERRUPTED()) goto vm_error_cancel;
+    }
+
     /* Self-recursive call — lean path matching rayforce 1.
      * No fn object on stack. Args are already at sp-argc..sp.
      * Push return frame, set fp so args become locals, extend for extra locals. */
@@ -8526,7 +9107,8 @@ op_trap: {
     vm.ts[vm.tp++] = (vm_trap_t){
         .rp = vm.rp, .sp = vm.sp, .handler_ip = ip + offset,
         .fn = vm.fn, .fp = vm.fp, .n_locals = n_locals,
-        .scope_depth = ray_env_scope_depth(), .value = value
+        .scope_depth = ray_env_scope_depth(), .value = value,
+        .row_reads = vm_trap_mark()
     };
     ray_retain(vm.fn);
     DISPATCH();
@@ -8557,6 +9139,9 @@ op_tryh: {
     ray_t* handler = POP();
     uint8_t handler_rows = POPPED_ROWS();
     int8_t result_rows = -1;
+    /* the failed body's reads, dropped when the handler does not see the
+     * error (vm_error_cleanup) */
+    vm_tryh_drop(handler);
     ray_t* result = try_handle_rows(handler, err_val, vrows_to(handler_rows), &result_rows);  /* borrows both */
     ray_release(err_val);
     ray_release(handler);
@@ -8902,6 +9487,11 @@ vm_error_cleanup: {
          * OP_SCOPE_END) */
         while (ray_env_scope_depth() > trap.scope_depth)
             ray_env_pop_scope();
+        /* What the failed body read: dropped at once for a plain fallback
+         * value, which sees no error; a handler that is a function drops
+         * it at OP_TRYH, once it is known not to read the error
+         * (try_drop_body_reads, #3164). */
+        vm_trap_drop(trap.row_reads, trap.value);
 
         /* Get error value.  If __VM->raise_val is set, a user (raise x)
          * just ran — its value is the real payload the handler must
@@ -9359,6 +9949,7 @@ static void ray_register_builtins(void) {
     register_unary("value",    RAY_FN_NONE, ray_value_fn);
     register_unary("cols",     RAY_FN_NONE, ray_cols_fn);
     register_binary("xcol",    RAY_FN_NONE, ray_xcol_fn);
+    register_binary("hconcat", RAY_FN_NONE, ray_hconcat_fn);
     register_binary("xcols",   RAY_FN_NONE, ray_xcols_fn);
     register_binary("xkey",    RAY_FN_NONE, ray_xkey_fn);
     register_binary("xgroup",  RAY_FN_NONE, ray_xgroup_fn);
@@ -9554,12 +10145,24 @@ static void ray_register_builtins(void) {
     register_vary(  ".ipc.open",  RAY_FN_RESTRICTED,  ray_hopen_fn);
     register_unary( ".ipc.close", RAY_FN_RESTRICTED,  ray_hclose_fn);
     register_vary(  ".ipc.send",  RAY_FN_RESTRICTED,  ray_hsend_fn);
+    /* A sync request whose reply goes to a callback from the poll loop
+     * (#3167): restricted, as .ipc.send is. */
+    register_vary(  ".ipc.send.cb", RAY_FN_RESTRICTED, ray_hsend_cb_fn);
     register_binary(".ipc.post",  RAY_FN_RESTRICTED,  ray_hpost_fn);
-    /* Current connection handle inside any `.ipc.on.*` hook, -1 otherwise.
+    /* Current connection handle inside any `.ipc.on.*` hook or .ipc.send.cb
+     * callback, -1 otherwise.
      * Variadic for the `(.ipc.handle)` / `(.ipc.handle 0)` convention. */
     register_vary(  ".ipc.handle", RAY_FN_NONE,       ray_ipc_handle_fn);
     /* Every open connection as a table: read-only, so allowed under -U. */
     register_vary(  ".ipc.handles", RAY_FN_NONE,      ray_ipc_handles_fn);
+    /* Deferred sync replies (#2334): defer the reply of the request
+     * `.ipc.on.sync` handles, answer it later.  Privileged, as .ipc.send is:
+     * a reply speaks for the server on another client's connection. */
+    register_vary(  ".ipc.defer",  RAY_FN_RESTRICTED, ray_ipc_defer_fn);
+    register_binary(".ipc.reply",  RAY_FN_RESTRICTED, ray_ipc_reply_fn);
+    register_binary(".ipc.reply.err", RAY_FN_RESTRICTED, ray_ipc_reply_err_fn);
+    /* How many are outstanding: read-only, allowed under -U. */
+    register_vary(  ".ipc.deferred", RAY_FN_NONE,     ray_ipc_deferred_fn);
     /* True while evaluating inside an auto-journaled IPC request, where
      * the request itself is the journal entry and `.log.write` refuses. */
     register_vary(  ".ipc.auto_journal_eval", RAY_FN_NONE, ray_ipc_auto_journal_eval_fn);
@@ -9572,6 +10175,7 @@ static void ray_register_builtins(void) {
     /* Receive timing (#2810): privileged to set; the arrival of the request
      * being served is anyone's to read. */
     register_vary(  ".ipc.rxtime", RAY_FN_RESTRICTED, ray_ipc_rxtime_fn);
+    register_vary(  ".ipc.hangup", RAY_FN_RESTRICTED, ray_ipc_hangup_fn);
     register_vary(  ".ipc.arrived", RAY_FN_NONE, ray_ipc_arrived_fn);
 
     /* Multicast/pub-sub over IPC.  Subscriptions are allowed under
@@ -9587,6 +10191,7 @@ static void ray_register_builtins(void) {
      * src/app/repl_remote.c for the state model. */
     register_unary(".repl.connect",    RAY_FN_RESTRICTED, ray_repl_connect_fn);
     register_vary( ".repl.disconnect", RAY_FN_RESTRICTED, ray_repl_disconnect_fn);
+    register_unary(".repl.search",     RAY_FN_NONE,       ray_repl_search_fn);
     /* Read-only namespace completion (issue #441): builtins + keywords +
      * user bindings whose name begins with the given prefix.  RAY_FN_NONE
      * so remote editor clients can query it over IPC. */
@@ -9648,6 +10253,11 @@ static void ray_register_builtins(void) {
     /* Restricted: a sleep stops the whole single-threaded server, and a
      * restricted peer may not occupy it at will (as with .sys.exec). */
     register_unary(".time.sleep",     RAY_FN_RESTRICTED, ray_time_sleep_fn);
+    /* .time.tz.* — a UTC instant on a zone's wall clock */
+    register_binary(".time.tz.local",   RAY_FN_NONE, ray_tz_local_fn);
+    register_binary(".time.tz.offset",  RAY_FN_NONE, ray_tz_offset_fn);
+    register_vary  (".time.tz.utc",     RAY_FN_NONE, ray_tz_utc_fn);
+    register_vary  (".time.tz.version", RAY_FN_NONE, ray_tz_version_fn);
 
     /* env — list all global environment bindings */
     register_unary("env",        RAY_FN_NONE, ray_env_fn);
@@ -9655,6 +10265,7 @@ static void ray_register_builtins(void) {
     /* Directional fold/scan variants */
     register_vary("fold-left",   RAY_FN_NONE, ray_fold_left_fn);
     register_vary("fold-while",  RAY_FN_NONE, ray_fold_while_fn);
+    register_vary("converge",    RAY_FN_NONE, ray_converge_fn);
     register_vary("fold-right",  RAY_FN_NONE, ray_fold_right_fn);
     register_vary("scan-left",   RAY_FN_NONE, ray_scan_left_fn);
     register_vary("scan-right",  RAY_FN_NONE, ray_scan_right_fn);
@@ -9669,6 +10280,7 @@ static void ray_register_builtins(void) {
     register_vary(".sys.querylog",        RAY_FN_NONE,       ray_qlog_fn);
     register_vary(".sys.querylog.stats",  RAY_FN_NONE,       ray_qlog_stats_fn);
     register_vary(".sys.querylog.timing", RAY_FN_NONE,       ray_qlog_timing_fn);
+    register_vary(".sys.querylog.refusals", RAY_FN_NONE,     ray_qlog_refusals_fn);
     register_vary(".sys.querylog.enable", RAY_FN_RESTRICTED, ray_qlog_enable_fn);
     register_vary(".sys.join.par.min",    RAY_FN_RESTRICTED, ray_join_par_min_fn);
     register_vary(".sys.profile",         RAY_FN_NONE,       ray_callprof_fn);
@@ -9804,6 +10416,7 @@ void ray_lang_destroy(void) {
     closure_tmpl_reset();
     tw_cache_clear();
     ray_callprof_destroy();
+    ray_temporal_tz_reset();
     /* Reset global Datalog rule storage */
     ray_dl_reset_rules();
     if (g_at_builtin) { ray_release(g_at_builtin); g_at_builtin = NULL; }
@@ -9994,6 +10607,7 @@ static __attribute__((noinline)) ray_t* eval_concat_fold(ray_t* head, ray_t** el
         ? ray_error("arity", "concat: expected 2 to 255 arguments, got %lld", (long long)(n - 1))
         : eval_concat_fold_steps(head, elems, n, &rows);
     ray_release(head);
+    eval_marks_clear();
     g_eval_rows = rows;
     return ret;
 }
@@ -10036,6 +10650,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
     }
 
     ray_t* ret;
+    bool row_if = false, free_v = false, own = false;   /* published as g_eval_row_if, g_eval_free, g_eval_own */
     int8_t rows = -1;   /* provenance of ret; published as g_eval_rows at out: */
 
     /* Direct-builtin profiling span: opened just before the head-dispatch
@@ -10076,7 +10691,12 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
              * it directly rather than treating it as a found value. */
             if (RAY_IS_ERR(val)) { ret = val; goto out; }
             /* env_resolve hands back an owned ref; no extra retain. */
-            rows = vrows_to(val_rows);
+            row_if = (val_rows & RAY_ROWS_IF) != 0;
+            free_v = (val_rows & RAY_ROWS_FREE) != 0;
+            own = (val_rows & RAY_ROWS_OWN) != 0;
+            rows = vrows_to(val_rows & (uint8_t)~RAY_ROWS_MARKS);
+            if (RAY_UNLIKELY(ray_update_row_outer && (val_rows & RAY_ROWS_OUTER)))
+                free_v = ray_update_group_row_active();
             ret = val; goto out;
         }
         /* Literal symbol (ATTR_QUOTED set).  Inside a query, a literal that
@@ -10095,6 +10715,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
             if (v) { ret = v; rows = 1; goto out; }
         }
         ray_retain(obj);
+        free_v = true;
         ret = obj; rows = 0; goto out;
     }
 
@@ -10109,6 +10730,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
             ray_t* bad = ray_dict_keys_check(ray_dict_slots(obj)[0], "dict");
             if (bad) { ret = bad; rows = 0; goto out; }
         }
+        free_v = true;
         ray_retain(obj); ret = obj; rows = 0; goto out;
     }
 
@@ -10118,7 +10740,17 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
     /* List: evaluate first element, dispatch by type */
     ray_t** elems = (ray_t**)ray_data(obj);
     int literal_fallback = (obj->attrs & RAY_EVAL_LITERAL_FALLBACK) != 0;
-    ray_t* head = ray_eval(elems[0]);
+    ray_t* head;
+    if (RAY_UNLIKELY(ray_eval_text_depth > 0) && elems[0]->type == -RAY_SYM) {
+        /* a call head in eval's text: a column it would lose to the
+         * builtin of its name is not loaded for it (#3184) */
+        int64_t was = ray_eval_head_sym;
+        ray_eval_head_sym = elems[0]->i64;
+        head = ray_eval(elems[0]);
+        ray_eval_head_sym = was;
+    } else {
+        head = ray_eval(elems[0]);
+    }
     if (RAY_IS_ERR(head) && elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED)) {
         /* a query-only builtin is reached as a call head only (#1970) */
         ray_t* q = ray_env_query_only_head(elems[0]->i64);
@@ -10238,9 +10870,15 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 }
             }
             bool fused = false;
+            const ray_t* outer = ray_update_row_outer;
+            if (RAY_UNLIKELY(outer && (fn_attrs & RAY_FN_AGGR))) ray_update_row_outer = RAY_UPDATE_NO_OUTER;
             ray_t* arg = eval_impl(elems[1], fn == (ray_unary_fn)ray_sum_fn ? &fused : NULL);
+            ray_update_row_outer = outer;
             if (fused) { ray_release(head); ret = arg; rows = 0; goto out; }
             int8_t arg_rows = g_eval_rows;
+            row_if = rowwise && g_eval_row_if;
+            free_v = free_operand(arg);
+            own = g_eval_own || ((fn_attrs & RAY_FN_AGGR) && !g_eval_free);
             rows = rowwise ? g_eval_rows : 0;
             ray_release(head);
             if (arg && RAY_IS_ERR(arg)) { ret = arg; goto out; }
@@ -10305,6 +10943,9 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 bool inherits = form_inherits_rows(head);
                 ray_release(head);
                 ret = ray_sig_note(nm, fn(elems[1], elems[2]));
+                row_if = inherits && g_eval_row_if;
+                own = inherits && g_eval_own;
+                free_v = inherits && g_eval_free;
                 rows = inherits ? g_eval_rows : 0;
                 goto out;
             }
@@ -10331,14 +10972,31 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 if (nv) ray_release(nv);
             }
             bool rowwise = ray_active_query_table() && vm_fn_rowwise(head);
+            uint16_t fn_opcode = RAY_FN_OPCODE(head);
+            bool arith = (fn_opcode >= OP_ADD && fn_opcode <= OP_MOD) || fn_opcode == OP_POW || fn == ray_idiv_fn;
+            const ray_t* outer0 = ray_update_row_outer, *outer = outer0;
+            if (RAY_UNLIKELY(outer != NULL)) {
+                if (fn_attrs & RAY_FN_AGGR) outer = RAY_UPDATE_NO_OUTER;
+                else if (arith && outer == RAY_UPDATE_NO_OUTER) outer = obj;
+                ray_update_row_outer = outer;
+            }
             ray_t* left = ray_eval(elems[1]);
             int8_t left_rows = g_eval_rows;
+            bool left_if = g_eval_row_if, left_given = g_eval_free, left_free = free_operand(left), left_own = g_eval_own;
             if (left && RAY_IS_ERR(left)) {
+                ray_update_row_outer = outer0;
                 ray_release(head);
                 ret = left; goto out;
             }
             ray_t* right = ray_eval(elems[2]);
             int8_t right_rows = g_eval_rows;
+            bool right_if = g_eval_row_if, right_free = free_operand(right), right_own = g_eval_own;
+            /* at reads the place, the row's own when the index is the row's */
+            own = left_own || right_own || (!left_given && ((fn_attrs & RAY_FN_AGGR) || fn == ray_at_fn));
+            ray_update_row_outer = outer0;
+            free_v = (left_free && right_free) ||
+                     (RAY_UNLIKELY(outer != NULL) && free_name_operand(fn, left, left_given, right, g_eval_free));
+            row_if = rowwise && (left_if || right_if);
             if (right && RAY_IS_ERR(right)) {
                 ray_release(head); if (left) ray_release(left);
                 ret = right; goto out;
@@ -10378,7 +11036,6 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 ray_release(right);
                 ret = ray_error("type", "binary op: null operand not supported, got %s and %s", ray_type_name(lt), ray_type_name(rt)); goto out;
             }
-            uint16_t fn_opcode = RAY_FN_OPCODE(head);
             ray_release(head);
             ray_t* result;
             rows = rowwise ? rows_join(left_rows, right_rows) : 0;
@@ -10390,6 +11047,18 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                     ray_release(left);
                     ray_release(right);
                     ret = result; goto out;
+                }
+            }
+            /* a row's atom against one vector for every row: selected by an
+             * `if`, or a column's inside arithmetic that holds one */
+            if (RAY_UNLIKELY(outer != NULL) && arith &&
+                ((ray_is_atom(left) && right_free && ray_is_vec(right) && !left_own && (left_if || left_rows == 1)) ||
+                 (ray_is_atom(right) && left_free && ray_is_vec(left) && !right_own && (right_if || right_rows == 1)))) {
+                ret = ray_update_group_arith_error(left, right, left_if || right_if ? NULL : outer);
+                if (ret) {
+                    ray_release(left);
+                    ray_release(right);
+                    goto out;
                 }
             }
             if ((fn_attrs & RAY_FN_ATOMIC) && (is_collection(left) || is_collection(right)))
@@ -10438,8 +11107,13 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 /* A control form returns one of its operands; any other
                  * form (a query, a table op) builds a new value. */
                 bool inherits = form_inherits_rows(head);
+                /* data, as a global an inlined helper reads is written */
+                bool quoted = ray_update_group_row_active() && strcmp(ray_fn_core_name(head), "quote") == 0;
                 ray_release(head);
                 ret = ray_sig_note(nm, fn(elems + 1, n - 1));
+                row_if = inherits && g_eval_row_if;
+                own = inherits && g_eval_own;
+                free_v = quoted || (inherits && g_eval_free);
                 rows = inherits ? g_eval_rows : 0;
                 goto out;
             }
@@ -10455,6 +11129,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 if (!args) { ray_release(head); ret = ray_error("oom", NULL); goto out; }
             }
             int8_t any_rows = 0;
+            free_v = argc > 0;
             uint8_t argv_rows[64];   /* each argument's flag, for a row-wise builtin */
             for (int64_t i = 0; i < argc; i++) {
                 /* .json.get's type, a quoted symbol after the path, names a
@@ -10468,6 +11143,7 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                     continue;
                 }
                 args[i] = ray_eval(ai);
+                free_v = free_v && free_operand(args[i]);
                 any_rows = rows_join(any_rows, g_eval_rows);
                 if (i < 64) argv_rows[i] = vrows_from(g_eval_rows);
                 if (!args[i] || RAY_IS_ERR(args[i])) {
@@ -10502,6 +11178,8 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
             if (argc > 64) { ray_release(head); ret = ray_error("domain", "call: too many args, max 64, got %lld", (long long)argc); goto out; }
             ray_t* args[64];
             int8_t arg_rows[64];
+            uint8_t marks[64];
+            bool by_if = false;
             bool named = elems[0]->type == -RAY_SYM && !(elems[0]->attrs & ATTR_QUOTED);
             for (int64_t i = 0; i < argc; i++) {
                 /* an update's output hands a named helper a literal symbol
@@ -10512,10 +11190,13 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                     ray_retain(ai);
                     args[i] = ai;
                     arg_rows[i] = 0;
+                    marks[i] = 0;
                     continue;
                 }
                 args[i] = ray_eval(ai);
                 arg_rows[i] = g_eval_rows;
+                marks[i] = eval_marks();
+                by_if |= g_eval_row_if;
                 if (!args[i] || RAY_IS_ERR(args[i])) {
                     ray_t* err = (!args[i]) ? ray_error("type", "call: an argument answered no value") : args[i];
                     for (int64_t j = 0; j < i; j++) ray_release(args[j]);
@@ -10532,7 +11213,12 @@ static ray_t* eval_impl(ray_t* obj, bool* summed) {
                 if (r) row_args |= UINT64_C(1) << i;
             }
             int8_t result_rows = -1;
-            ray_t* result = call_lambda_impl(head, args, argc, query, row_args, named, &result_rows);
+            ray_t* result = call_lambda_impl(head, args, argc, query, row_args,
+                                             ray_update_row_outer && argc && (row_args || by_if || LAMBDA_CAPROWS(head)) ? marks : NULL,
+                                             named, &result_rows);
+            row_if = query && g_eval_row_if;
+            free_v = query && g_eval_free;
+            own = query && g_eval_own;
             rows = result_rows;
             for (int64_t i = 0; i < argc; i++) ray_release(args[i]);
             ray_release(head);
@@ -10574,6 +11260,9 @@ out:
             }
         }
     }
+    g_eval_row_if = row_if;
+    g_eval_free = free_v;
+    g_eval_own = own;
     g_eval_rows = rows;
     __VM->eval_depth--;
     /* End-of-top-level-expression cleanup hook. Every path that

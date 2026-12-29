@@ -110,6 +110,11 @@ typedef struct {
      * or its group's rows (a capture flag's RAY_CAP_COLUMN), which a
      * builtin of its name wins over in head position (#2072). */
     uint64_t colcap;
+    /* Bit i: keys[i] is a compiled closure's capture of a query's column
+     * that its window binds (ray_env_scope_bind): that column, never a
+     * caller's local hiding a column of its name from a query nested in
+     * the closure's body (#3164). */
+    uint64_t wincap;
     /* A compiled scope's spill frame only (#2081), the one lexical frame
      * with a serial (its spill id), and unset on any other: the slots of
      * the bytecode frame whose windows spill into it.  A `return` the tree
@@ -161,6 +166,12 @@ typedef struct {
     int64_t          ipc_handle; /* connection handle of the hook/eval on this stack; -1 = none */
     uint64_t         ipc_serial; /* that connection's serial: the handle may be another's by now */
     void            *ipc_poll;   /* opaque ray_poll_t* that dispatched it; NULL = none */
+    /* `access` errors made while restricted, in the request being served
+     * (#1962): ray_eval_restrict_enter zeroes it per request and _leave
+     * restores the enclosing one's; ipc.c logs it, ray_eval_refused reads
+     * it.  Counted where the error is made, so a refusal a `try`
+     * catches is counted like one that escapes. */
+    int64_t          refused;
     /* ── projection-pushdown hint (query eval): a consuming select publishes the
      * column syms it references before evaluating its `from:`; the first nested
      * `select {by:}` distinct consumes them and drops the rest.  Consume-once;

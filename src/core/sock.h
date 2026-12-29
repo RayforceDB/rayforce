@@ -85,12 +85,35 @@ ray_sock_t ray_sock_accept(ray_sock_t srv);
  * RAY_INVALID_SOCK is returned. */
 ray_sock_t ray_sock_connect(const char* host, uint16_t port, int timeout_ms);
 int64_t    ray_sock_send(ray_sock_t s, const void* buf, size_t len);
-/* As ray_sock_send, but gives up once the monotonic clock
- * (ray_time_now_ms) reaches deadline_ms, returning -1 with errno
- * ETIMEDOUT.  The frame may then be partly written, so the caller must
- * treat the stream as unusable.  deadline_ms < 0 = no deadline. */
+/* As ray_sock_send, but bounded by deadline_ms (monotonic, ray_time_now_ms):
+ *   - < 0: no deadline, waits for room as long as it takes;
+ *   - 0: no waiting: writes go on while the socket takes bytes, and the
+ *     first that would wait fails;
+ *   - > 0: no write starts once the clock reaches it — the first, one after
+ *     a short write, one after a wait for room and the retry of a write a
+ *     signal interrupted alike — and a wait ends by it.  Room appearing at
+ *     or after the deadline takes nothing.
+ * A failure returns -1 with errno (ETIMEDOUT for the deadline); the frame
+ * may then be partly written, so the caller must treat the stream as
+ * unusable. */
 int64_t    ray_sock_send_until(ray_sock_t s, const void* buf, size_t len,
                                int64_t deadline_ms);
+/* The same write loop over any byte stream, with its clock supplied (the
+ * IPC transports use it; tests drive it with a simulated clock). */
+typedef struct ray_send_io {
+    /* Bytes taken now: > 0; 0 when none fits now; -1 a failure (errno set).
+     * -1 with errno EINTR: interrupted with nothing taken; the loop retries
+     * at once, after its deadline check (so never at or past a positive
+     * deadline), without a wait or, for deadline 0 or none, a clock read. */
+    int64_t (*write)(void* ctx, const uint8_t* buf, size_t len);
+    /* Wait up to wait_ms (-1: unbounded) for room; -1 a failure (errno set)
+     * ends the send.  Waking early is allowed: the loop looks again. */
+    int     (*wait)(void* ctx, int wait_ms);
+    int64_t (*now)(void* ctx);           /* monotonic ms */
+    void*   ctx;
+} ray_send_io_t;
+int64_t    ray_send_until(const ray_send_io_t* io, const void* buf, size_t len,
+                          int64_t deadline_ms);
 int64_t    ray_sock_recv(ray_sock_t s, void* buf, size_t len);
 /* Block until s is readable (or hung up).  timeout_ms < 0 = no timeout.
  * Returns 1 readable, 0 timed out, -1 error. */

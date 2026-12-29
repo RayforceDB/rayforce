@@ -4593,7 +4593,7 @@ static bool store_in_place(const char* dir) {
  * the index loads and answers.  Where the in-place build does not apply,
  * the same through the in-memory route (store_hash_routed). */
 static test_result_t test_col_build_hash_index_bytes(void) {
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     char name[16];
     for (int i = 0; i < 2000; i++) {   /* SYM ids below the interned count */
         int l = snprintf(name, sizeof(name), "hx%d", i);
@@ -5004,6 +5004,7 @@ static test_result_t test_splay_save_cancel_leaks(void) {
     char yp[220]; snprintf(yp, sizeof(yp), "%s/t.sym", dir);   /* the SYM columns' symfile */
     ray_pool_destroy();
     TEST_ASSERT_EQ_I(ray_pool_init_total(2), RAY_OK);   /* one worker */
+    (void)ray_test_pool_settle(ray_pool_live());   /* its workers up, their heaps taken */
     ray_t* t = store_cancel_table();
     TEST_ASSERT_EQ_I(ray_splay_save_mode(t, sd, yp, RAY_COMPRESS_OFF), RAY_OK);
     size_t base = 0;

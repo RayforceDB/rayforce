@@ -24,6 +24,7 @@
 #include "ops/internal.h"
 #include "ops/rand.h"     /* the engine's random stream: random walk */
 #include "core/numparse.h"   /* ray_snprintf_c */
+#include "mem/sys.h"         /* ray_sys_alloc: the MST sort buffer */
 
 /* ============================================================================
  * Graph execution functions
@@ -913,52 +914,179 @@ static dijk_entry_t dijk_heap_pop(dijk_entry_t* heap, int64_t* size) {
     return top;
 }
 
-/* Reusable Dijkstra with optional node/edge masks (for Yen's k-shortest) */
-static double dijkstra_masked(
+#ifdef DEBUG
+/* Test seam of k-shortest (ops/internal.h). */
+_Thread_local int64_t ray_kshort_work_for_test[RAY_KSHORT_NWORK];
+_Thread_local int64_t ray_kshort_cancel_at_for_test[RAY_KSHORT_NWORK];
+static void kshort_count(int kind, int64_t units) {
+    int64_t was = ray_kshort_work_for_test[kind];
+    int64_t at  = ray_kshort_cancel_at_for_test[kind];
+    ray_kshort_work_for_test[kind] = was + units;
+    if (was < at && was + units >= at) ray_request_interrupt();
+}
+#define KSHORT_COUNT(kind, units) kshort_count((kind), (units))
+#else
+#define KSHORT_COUNT(kind, units) ((void)0)
+#endif
+
+/* k-shortest polls for a cancel by the work done, not per pop or per edge:
+ * an array element or an edge costs 1, a heap pop
+ * KSHORT_POP_COST, and a poll comes once RAY_CANCEL_ROWS are spent, so a
+ * search pops at most 64 entries between two.  Elements and edges are paid
+ * for before a run of at most RAY_CANCEL_ROWS of them.  True: cancelled. */
+#define KSHORT_POP_COST (RAY_CANCEL_ROWS / 64)
+static inline bool kshort_spend(int64_t* budget, int64_t cost) {
+    *budget -= cost;
+    if (RAY_LIKELY(*budget > 0)) return false;
+    *budget = RAY_CANCEL_ROWS;
+    return ray_cancel_poll();
+}
+
+/* The end of the run of at most RAY_CANCEL_ROWS that starts at lo. */
+static inline int64_t kshort_run_end(int64_t lo, int64_t end) {
+    return end - lo > RAY_CANCEL_ROWS ? lo + RAY_CANCEL_ROWS : end;
+}
+
+/* Clear a mask.  False: cancelled. */
+static bool kshort_mask_clear(bool* mask, int64_t len, int64_t* budget) {
+    for (int64_t lo = 0, hi; lo < len; lo = hi) {
+        hi = kshort_run_end(lo, len);
+        if (kshort_spend(budget, hi - lo)) return false;
+        KSHORT_COUNT(RAY_KSHORT_SETUP, hi - lo);
+        memset(mask + lo, 0, (size_t)(hi - lo) * sizeof(bool));
+    }
+    return true;
+}
+
+/* Reusable Dijkstra with optional masks (for Yen's k-shortest), starting
+ * at distance `start`.  Of parallel edges it takes the cheapest; a null
+ * (NaN) weight never improves a distance, so such an edge is not used.
+ * No edge from src_id to one of the n_next nodes `next` is used: while
+ * src_id's edges are scanned their distance is -inf, which no edge
+ * improves, so the scan needs no test of its own (a hub's parallel
+ * edges to a blocked node all reach it).
+ * False: cancelled, the arrays hold a partial search.  True: dist[dst_id]
+ * is the distance, +inf when dst is not reachable (or only at a cost past
+ * the largest double), and parent_edge[v] the CSR position of the edge into
+ * v on the way to it. */
+static bool dijkstra_masked(
     int64_t* fwd_off, int64_t* fwd_tgt, int64_t* fwd_row,
     double* weights, int64_t n,
-    int64_t src_id, int64_t dst_id,
+    int64_t src_id, int64_t dst_id, double start,
     bool* node_mask,    /* NULL or bool[n]: true = blocked */
-    bool* edge_mask,    /* NULL or bool[m]: true = blocked */
+    const int64_t* next, int64_t n_next,   /* no edge src_id -> next[b] */
     double* dist,       /* pre-allocated double[n] */
     int64_t* parent,    /* pre-allocated int64_t[n] */
+    int64_t* parent_edge, /* pre-allocated int64_t[n] */
     dijk_entry_t* heap, /* pre-allocated */
     bool* visited)      /* pre-allocated bool[n] */
 {
-    for (int64_t i = 0; i < n; i++) {
-        dist[i] = 1e308;
-        parent[i] = -1;
-        visited[i] = false;
+    int64_t budget = RAY_CANCEL_ROWS;   /* work left before the next cancel poll */
+    KSHORT_COUNT(RAY_KSHORT_SEARCHES, 1);
+    for (int64_t lo = 0, hi; lo < n; lo = hi) {
+        hi = kshort_run_end(lo, n);
+        if (kshort_spend(&budget, hi - lo)) return false;
+        KSHORT_COUNT(RAY_KSHORT_SETUP, hi - lo);
+        for (int64_t i = lo; i < hi; i++) {
+            dist[i] = INFINITY;
+            parent[i] = -1;
+            visited[i] = false;
+        }
     }
 
-    dist[src_id] = 0.0;
+    dist[src_id] = start;
+    for (int64_t b = 0; b < n_next; b++) dist[next[b]] = -INFINITY;
     int64_t heap_size = 0;
-    dijk_heap_push(heap, &heap_size, 0.0, src_id);
+    dijk_heap_push(heap, &heap_size, start, src_id);
 
     while (heap_size > 0) {
+        KSHORT_COUNT(RAY_KSHORT_POPS, 1);
         dijk_entry_t top = dijk_heap_pop(heap, &heap_size);
         int64_t u = top.node;
-        if (visited[u]) continue;
+        if (visited[u]) {
+            if (kshort_spend(&budget, KSHORT_POP_COST)) return false;
+            continue;
+        }
         visited[u] = true;
 
         if (u == dst_id) break;
 
-        for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++) {
-            if (edge_mask && edge_mask[j]) continue;
-            int64_t v = fwd_tgt[j];
-            if (node_mask && node_mask[v]) continue;
-            int64_t edge_row = fwd_row[j];
-            double w = weights[edge_row];
-            double new_dist = dist[u] + w;
-            if (new_dist < dist[v]) {
-                dist[v] = new_dist;
-                parent[v] = u;
-                dijk_heap_push(heap, &heap_size, new_dist, v);
+        int64_t lo = fwd_off[u], hi, end = fwd_off[u + 1];
+        int64_t pop_cost = KSHORT_POP_COST;   /* paid with the first run */
+        do {
+            hi = kshort_run_end(lo, end);
+            if (kshort_spend(&budget, pop_cost + hi - lo)) return false;
+            pop_cost = 0;
+            KSHORT_COUNT(RAY_KSHORT_EDGES, hi - lo);
+            for (int64_t j = lo; j < hi; j++) {
+                int64_t v = fwd_tgt[j];
+                int64_t edge_row = fwd_row[j];
+                double w = weights[edge_row];
+                double new_dist = dist[u] + w;
+                if (new_dist < dist[v]) {
+                    /* the masks last: tested first, gcc 14 ran the loop 10% slower */
+                    if (node_mask && node_mask[v]) continue;
+                    dist[v] = new_dist;
+                    parent[v] = u;
+                    parent_edge[v] = j;
+                    dijk_heap_push(heap, &heap_size, new_dist, v);
+                }
+            }
+            lo = hi;
+        } while (lo < end);
+        if (u == src_id)   /* the first pop: src_id's edges are done */
+            for (int64_t b = 0; b < n_next; b++) dist[next[b]] = INFINITY;
+    }
+
+    return true;
+}
+
+static bool kshort_check_weights(const double* w, int64_t nw, const int64_t* rows,
+                                 int64_t m, int64_t row_end, int64_t* budget,
+                                 int64_t* at, bool* neg);
+
+/* The first of the m weights w[0..m) that is negative, into *at (-1: none).
+ * Paid for and polled by the run of at most RAY_CANCEL_ROWS; read by a flag
+ * per DIJK_FLAG_ROWS, so that the loop vectorizes and a negative weight near
+ * the start ends the scan there.  False: cancelled. */
+#define DIJK_FLAG_ROWS 1024
+static bool dijk_first_negative(const double* w, int64_t m, int64_t* budget, int64_t* at) {
+    *at = -1;
+    for (int64_t lo = 0, hi; lo < m; lo = hi) {
+        hi = kshort_run_end(lo, m);
+        if (kshort_spend(budget, hi - lo)) return false;
+        KSHORT_COUNT(RAY_KSHORT_SETUP, hi - lo);
+        for (int64_t c = lo, ce; c < hi; c = ce) {
+            ce = hi - c > DIJK_FLAG_ROWS ? c + DIJK_FLAG_ROWS : hi;
+            uint64_t bad = 0;
+            for (int64_t i = c; i < ce; i++) bad |= (uint64_t)(w[i] < 0.0);
+            if (RAY_UNLIKELY(bad)) {
+                for (int64_t i = c; i < ce; i++)
+                    if (w[i] < 0.0) { *at = i; return true; }
             }
         }
     }
+    return true;
+}
 
-    return dist[dst_id];
+/* *row is the row of a kept edge whose weight is negative, and the edges
+ * before `from` read rows that hold no negative weight: lowers *row to the
+ * lowest negative row that the edges from..m-1 read.  Stops at row 0, below
+ * which there is none.  False: cancelled. */
+static bool dijk_lowest_negative(const double* w, int64_t nw, const int64_t* rows,
+                                 int64_t from, int64_t m, int64_t* budget, int64_t* row) {
+    for (int64_t lo = from, hi; lo < m && *row > 0; lo = hi) {
+        hi = kshort_run_end(lo, m);
+        if (kshort_spend(budget, hi - lo)) return false;
+        KSHORT_COUNT(RAY_KSHORT_SETUP, hi - lo);
+        int64_t low = *row;
+        for (int64_t i = lo; i < hi; i++) {
+            int64_t r = rows[i];
+            if (r < low && (uint64_t)r < (uint64_t)nw && w[r] < 0.0) low = r;
+        }
+        *row = low;
+    }
+    return true;
 }
 
 ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
@@ -987,14 +1115,45 @@ ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
     if (!weight_vec) return ray_error("schema", "dijkstra: the edge properties have no weight column");
     if (weight_vec->type != RAY_F64) return ray_error("schema", "dijkstra: the weight column must be F64");
     double* weights = (double*)ray_data(weight_vec);
+    int64_t n_weights = weight_vec->len;
 
-    /* Dijkstra requires non-negative edge weights */
-    for (int64_t i = 0; i < m; i++) {
-        if (weights[i] < 0.0) {
-            char t[32];
-            ray_snprintf_c(t, sizeof t, "%g", weights[i]);
-            return ray_error("domain", "graph.dijkstra: edge weights must be non-negative, got %s at edge %lld", t, (long long)i);
+    /* a saved CSR may come back without its rowmap (src/store/csr.c) */
+    if (!rel->fwd.rowmap || rel->fwd.rowmap->type != RAY_I64 || rel->fwd.rowmap->len < m)
+        return ray_error("schema", "dijkstra: the graph has no I64 edge row map for its %lld edges", (long long)m);
+    int64_t* fwd_row = (int64_t*)ray_data(rel->fwd.rowmap);
+
+    /* Dijkstra requires non-negative edge weights: those of the edges the
+     * graph kept, which read the weight rows the rowmap names, not the
+     * first m rows once the build dropped some.  A negative one is named by
+     * its row of the table, the lowest when there are several.  Once per
+     * column that passes, remembered with k-shortest's (csr.h). */
+    if (!ray_csr_weights_ok(&rel->fwd, weight_vec)) {
+        int64_t budget = RAY_CANCEL_ROWS, bad = -1, row = -1;
+        bool neg = false;
+        if (m > 0 && ray_csr_row_end(&rel->fwd) == m && m <= n_weights) {
+            /* the build kept all of its m rows, each once (csr.c): the
+             * edges read rows 0..m-1, and the first negative is the lowest */
+            if (!dijk_first_negative(weights, m, &budget, &row))
+                return ray_error("cancel", NULL);
+        } else {
+            if (!kshort_check_weights(weights, n_weights, fwd_row, m, ray_csr_row_end(&rel->fwd),
+                                      &budget, &bad, &neg))
+                return ray_error("cancel", NULL);
+            if (bad >= 0 && !neg)
+                return ray_error("schema", "dijkstra: edge %lld reads weight row %lld, the column has %lld rows",
+                                 (long long)bad, (long long)fwd_row[bad], (long long)n_weights);
+            /* bad is the first edge, in storage order, of a negative weight:
+             * the ones before it read none */
+            row = bad >= 0 ? fwd_row[bad] : -1;
+            if (row > 0 && !dijk_lowest_negative(weights, n_weights, fwd_row, bad + 1, m, &budget, &row))
+                return ray_error("cancel", NULL);
         }
+        if (row >= 0) {
+            char t[32];
+            ray_snprintf_c(t, sizeof t, "%g", weights[row]);
+            return ray_error("domain", "graph.dijkstra: edge weights must be non-negative, got %s at edge %lld", t, (long long)row);
+        }
+        ray_csr_set_weights_ok(&rel->fwd, weight_vec);
     }
 
     /* Allocate working arrays.
@@ -1028,7 +1187,6 @@ ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
 
     int64_t* fwd_off = (int64_t*)ray_data(rel->fwd.offsets);
     int64_t* fwd_tgt = (int64_t*)ray_data(rel->fwd.targets);
-    int64_t* fwd_row = (int64_t*)ray_data(rel->fwd.rowmap);
 
     while (heap_size > 0) {
         if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
@@ -1956,13 +2114,143 @@ ray_t* exec_closeness(ray_graph_t* g, ray_op_t* op) {
  * exec_mst: Minimum Spanning Tree / Forest via Kruskal's algorithm.
  * Collects weighted edges from forward CSR, sorts by weight, builds MST
  * using union-find with path compression and union by rank.
+ *
+ * A null (NaN) weight means the edge is missing: the fill leaves it out, so
+ * the sort sees no NaN, and components joined only by null edges stay apart.
+ *
+ * Every stretch of the work polls for a cancel at least once per
+ * RAY_CANCEL_ROWS edges or nodes (#3130): the edge fill, the sort, the
+ * union-find init and the Kruskal scan.
  * -------------------------------------------------------------------------- */
 typedef struct { double w; int64_t src; int64_t dst; } mst_edge_t;
 
-static int mst_edge_cmp(const void* a, const void* b) {
-    double da = ((const mst_edge_t*)a)->w;
-    double db = ((const mst_edge_t*)b)->w;
-    return (da > db) - (da < db);
+/* The edge sort is a top-down merge sort with glibc's msort split (the
+ * first n/2 edges left, sorted before the rest) and its merge rule (the
+ * left edge goes first unless its weight is greater: ties keep CSR order),
+ * so it gives the same edges in the same order as the qsort it replaces
+ * did on glibc.  A merge compares each left edge with the first right one
+ * until one is greater: those it passes stay where they are, and only the
+ * rest of the left run is copied to tmp and merged back in place, so tmp
+ * holds n/2 edges and sorted runs (equal weights) are not copied at all.
+ * A run of at most MST_SORT_PIECE edges is sorted whole between two polls;
+ * above that the merge's scan, copy and merge poll every MST_SORT_PIECE
+ * edges. */
+#define MST_SORT_PIECE RAY_CANCEL_ROWS
+#define MST_SORT_STACK 256   /* tmp edges on the stack: graphs of up to 513 edges */
+
+/* A merge takes its edges in blocks of MST_MERGE_BLOCK and picks the
+ * loop for each block.  Random weights send it to either side
+ * unpredictably, so there the side is a select, not a branch.  Few
+ * distinct weights, or runs already in order, take long stretches from
+ * one side, where a select makes each edge wait for the comparison before
+ * it and a branch is predicted: a block whose first MST_MERGE_RUN edges
+ * all come from one side (two comparisons tell, the runs being sorted)
+ * copies each side's stretch in a loop of its own.  Both loops place the
+ * same edges.  A merge with fewer than MST_MERGE_RUN edges left on a side
+ * ends in the select loop.
+ *
+ * The select: clang makes it a branch unless its condition is marked
+ * unpredictable; gcc, which has no such mark, makes it a branch in some
+ * loops, so there the side's address comes from arithmetic. */
+#define MST_MERGE_BLOCK 64
+#define MST_MERGE_RUN   8
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_unpredictable)
+#define MST_MERGE_SELECT() do {                                                 \
+        bool right = tmp[l].w > b[r].w;                                         \
+        b[o++] = *(__builtin_unpredictable(tmp[l].w > b[r].w) ? &b[r] : &tmp[l]); \
+        r += right; l += !right;                                                \
+    } while (0)
+#endif
+#endif
+#ifndef MST_MERGE_SELECT
+#define MST_MERGE_SELECT() do {                                                 \
+        uintptr_t pl = (uintptr_t)&tmp[l], pr = (uintptr_t)&b[r];               \
+        bool right = tmp[l].w > b[r].w;                                         \
+        b[o++] = *(const mst_edge_t*)(pl ^ ((pl ^ pr) & (0 - (uintptr_t)right))); \
+        r += right; l += !right;                                                \
+    } while (0)
+#endif
+
+/* Merge the nl left edges in tmp with the sorted right run b[r..n) into
+ * b[o..), up to b[stop) or the end; o, l (into tmp) and r move on. */
+RAY_INLINE void mst_merge_run(mst_edge_t* b, int64_t* io, const mst_edge_t* tmp,
+                              int64_t* il, int64_t nl, int64_t* ir, int64_t n,
+                              int64_t stop) {
+    int64_t o = *io, l = *il, r = *ir;
+    for (;;) {
+        /* k edges from here leave neither run used up */
+        int64_t k = stop - o;
+        if (nl - l < k) k = nl - l;
+        if (n - r < k) k = n - r;
+        if (k <= 0) break;
+        if (k < MST_MERGE_RUN) {   /* a small merge, or the end of one */
+            while (o < stop && l < nl && r < n) MST_MERGE_SELECT();
+            break;
+        }
+        if (k > MST_MERGE_BLOCK) k = MST_MERGE_BLOCK;
+        int64_t end = o + k;
+        if (!(tmp[l + MST_MERGE_RUN - 1].w > b[r].w) || tmp[l].w > b[r + MST_MERGE_RUN - 1].w) {
+            for (;;) {
+                while (o < end && !(tmp[l].w > b[r].w)) b[o++] = tmp[l++];
+                if (o == end) break;
+                while (o < end && tmp[l].w > b[r].w) b[o++] = b[r++];
+                if (o == end) break;
+            }
+        } else {
+            while (o < end) MST_MERGE_SELECT();
+        }
+    }
+    /* Right run used up: the rest of the left one goes last.  Left run used
+     * up: the rest of the right one is in place already. */
+    if (r == n) while (o < stop && l < nl) b[o++] = tmp[l++];
+    if (l == nl) o = r = n;
+    *io = o; *il = l; *ir = r;
+}
+
+static void mst_sort_piece(mst_edge_t* b, int64_t n, mst_edge_t* tmp) {
+    if (n <= 1) return;
+    int64_t n1 = n / 2;
+    mst_sort_piece(b, n1, tmp);
+    mst_sort_piece(b + n1, n - n1, tmp);
+    double w0 = b[n1].w;
+    int64_t p = 0;
+    while (p < n1 && !(b[p].w > w0)) p++;
+    memcpy(tmp, b + p, (size_t)(n1 - p) * sizeof(mst_edge_t));
+    int64_t o = p, l = 0, r = n1;
+    mst_merge_run(b, &o, tmp, &l, n1 - p, &r, n, n);
+}
+
+/* false when a cancel was seen. */
+static bool mst_sort(mst_edge_t* b, int64_t n, mst_edge_t* tmp) {
+    if (n <= MST_SORT_PIECE) {
+        if (ray_cancel_poll()) return false;
+        mst_sort_piece(b, n, tmp);
+        return true;
+    }
+    int64_t n1 = n / 2;
+    if (!mst_sort(b, n1, tmp) || !mst_sort(b + n1, n - n1, tmp)) return false;
+    double w0 = b[n1].w;
+    int64_t p = 0;
+    for (;;) {
+        if (ray_cancel_poll()) return false;
+        int64_t e = n1 - p < MST_SORT_PIECE ? n1 : p + MST_SORT_PIECE;
+        while (p < e && !(b[p].w > w0)) p++;
+        if (p < e || p == n1) break;
+    }
+    int64_t nl = n1 - p;
+    for (int64_t i = 0; i < nl; i += MST_SORT_PIECE) {
+        if (ray_cancel_poll()) return false;
+        int64_t k = nl - i < MST_SORT_PIECE ? nl - i : MST_SORT_PIECE;
+        memcpy(tmp + i, b + p + i, (size_t)k * sizeof(mst_edge_t));
+    }
+    int64_t o = p, l = 0, r = n1;
+    while (o < n) {
+        if (ray_cancel_poll()) return false;
+        int64_t stop = n - o < MST_SORT_PIECE ? n : o + MST_SORT_PIECE;
+        mst_merge_run(b, &o, tmp, &l, nl, &r, n, stop);
+    }
+    return true;
 }
 
 static int64_t uf_find(int64_t* parent, int64_t x) {
@@ -2011,23 +2299,54 @@ ray_t* exec_mst(ray_graph_t* g, ray_op_t* op) {
         return ray_error("oom", NULL);
     }
 
-    /* Fill edge array from forward CSR */
+    /* Fill edge array from forward CSR, polling once per RAY_CANCEL_ROWS
+     * nodes and edges together, so neither a run of empty nodes nor one
+     * node's many edges goes unpolled.  A null edge is skipped, but counts
+     * as work too. */
     int64_t ei = 0;
+    int64_t work = RAY_CANCEL_ROWS;   /* polls before the first node */
     for (int64_t u = 0; u < n; u++) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
-        for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++) {
-            edges_arr[ei].src = u;
-            edges_arr[ei].dst = fwd_tgt[j];
-            edges_arr[ei].w   = weights[fwd_row[j]];
-            ei++;
+        int64_t j = fwd_off[u], je = fwd_off[u + 1];
+        for (;;) {
+            if (work >= RAY_CANCEL_ROWS) {
+                if (ray_cancel_poll()) goto cancelled;
+                work = 0;
+            }
+            int64_t k = je - j < RAY_CANCEL_ROWS - work ? je - j : RAY_CANCEL_ROWS - work;
+            for (int64_t e = j + k; j < e; j++) {
+                double w = weights[fwd_row[j]];
+                if (w != w) continue;   /* a null edge is no edge */
+                edges_arr[ei].src = u;
+                edges_arr[ei].dst = fwd_tgt[j];
+                edges_arr[ei].w   = w;
+                ei++;
+            }
+            work += k;
+            if (j == je) break;
         }
+        work++;
     }
 
-    /* Sort edges by weight */
-    qsort(edges_arr, (size_t)ei, sizeof(mst_edge_t), mst_edge_cmp);
+    /* Sort edges by weight.  tmp holds n/2 edges, half of qsort's buffer:
+     * on the stack for a small graph, as qsort's was, else off the heap
+     * (ray_sys_alloc), as qsort's malloc buffer was, so --query-mem counts
+     * the request as it did. */
+    if (ei > 1) {
+        mst_edge_t small[MST_SORT_STACK];
+        mst_edge_t* tmp = ei / 2 <= MST_SORT_STACK ? small
+                        : (mst_edge_t*)ray_sys_alloc((size_t)(ei / 2) * sizeof(mst_edge_t));
+        if (!tmp) { ray_scratch_arena_reset(&arena); return ray_error("oom", NULL); }
+        bool sorted = mst_sort(edges_arr, ei, tmp);
+        if (tmp != small) ray_sys_free(tmp);
+        if (!sorted) goto cancelled;
+    }
 
     /* Initialize union-find */
-    for (int64_t i = 0; i < n; i++) { uf_parent[i] = i; uf_rank[i] = 0; }
+    for (int64_t i0 = 0; i0 < n; i0 += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) goto cancelled;
+        int64_t i1 = n - i0 < RAY_CANCEL_ROWS ? n : i0 + RAY_CANCEL_ROWS;
+        for (int64_t i = i0; i < i1; i++) { uf_parent[i] = i; uf_rank[i] = 0; }
+    }
 
     /* Build MST */
     int64_t max_mst = n - 1;
@@ -2049,12 +2368,19 @@ ray_t* exec_mst(ray_graph_t* g, ray_op_t* op) {
     int64_t* ddata = (int64_t*)ray_data(dst_vec);
     double*  wdata = (double*)ray_data(wt_vec);
 
-    for (int64_t i = 0; i < ei && mst_count < max_mst; i++) {
-        if (uf_union(uf_parent, uf_rank, edges_arr[i].src, edges_arr[i].dst)) {
-            sdata[mst_count] = edges_arr[i].src;
-            ddata[mst_count] = edges_arr[i].dst;
-            wdata[mst_count] = edges_arr[i].w;
-            mst_count++;
+    for (int64_t i0 = 0; i0 < ei && mst_count < max_mst; i0 += RAY_CANCEL_ROWS) {
+        if (ray_cancel_poll()) {
+            ray_release(src_vec); ray_release(dst_vec); ray_release(wt_vec);
+            goto cancelled;
+        }
+        int64_t i1 = ei - i0 < RAY_CANCEL_ROWS ? ei : i0 + RAY_CANCEL_ROWS;
+        for (int64_t i = i0; i < i1 && mst_count < max_mst; i++) {
+            if (uf_union(uf_parent, uf_rank, edges_arr[i].src, edges_arr[i].dst)) {
+                sdata[mst_count] = edges_arr[i].src;
+                ddata[mst_count] = edges_arr[i].dst;
+                wdata[mst_count] = edges_arr[i].w;
+                mst_count++;
+            }
         }
     }
 
@@ -2076,6 +2402,10 @@ ray_t* exec_mst(ray_graph_t* g, ray_op_t* op) {
     result = ray_table_add_col(result, sym_intern_safe("_weight", 7), wt_vec);
     ray_release(wt_vec);
     return result;
+
+cancelled:
+    ray_scratch_arena_reset(&arena);
+    return ray_error("cancel", NULL);
 }
 
 /* --------------------------------------------------------------------------
@@ -2428,6 +2758,179 @@ ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
     return result;
 }
 
+/* A path of k-shortest is its source node, then per hop the CSR position
+ * of the edge taken, so that its cost is read, not looked up again: of
+ * parallel edges that is the cheapest, which the search took.  Node j of
+ * path p: */
+static inline int64_t kshort_node(const int64_t* fwd_tgt, const int64_t* p, int64_t j) {
+    return j ? fwd_tgt[p[j]] : p[0];
+}
+
+/* True: the paths a and b, from the same source, visit the same nodes
+ * from..to-1.  Paths are told apart by their nodes, not by which parallel
+ * edge they take. */
+static inline bool kshort_same_nodes(const int64_t* fwd_tgt, const int64_t* a,
+                                     const int64_t* b, int64_t from, int64_t to) {
+    for (int64_t r = from; r < to; r++)
+        if (a[r] != b[r] && fwd_tgt[a[r]] != fwd_tgt[b[r]]) return false;
+    return true;
+}
+
+/* Scans of found and pending paths are paid for from the cancel budget: a
+ * path looked at costs 1, and its nodes compared their number.  When a path
+ * and its nodes cost at most RAY_CANCEL_ROWS, a run of whole paths is paid
+ * for before it is compared (kshort_scan_step paths, all at the full price);
+ * a longer path is compared by kshort_same_paid, which pays for a run of at
+ * most RAY_CANCEL_ROWS nodes before it compares them, so that no comparison
+ * holds off a cancel. */
+static inline int64_t kshort_scan_step(int64_t len) {
+    return len < RAY_CANCEL_ROWS ? RAY_CANCEL_ROWS / (1 + len) : 1;
+}
+
+/* 1: the paths a and b, from the same source, visit the same len nodes, 0:
+ * not, -1: cancelled.  Counted as RAY_KSHORT_PREFIX for the root path of a
+ * spur, else as RAY_KSHORT_POOL. */
+static int kshort_same_paid(const int64_t* fwd_tgt, const int64_t* a, const int64_t* b,
+                            int64_t len, bool prefix, int64_t* budget) {
+    (void)prefix;
+    for (int64_t lo = 0, hi; lo < len; lo = hi) {
+        hi = kshort_run_end(lo, len);
+        if (kshort_spend(budget, hi - lo)) return -1;
+        KSHORT_COUNT(prefix ? RAY_KSHORT_PREFIX : RAY_KSHORT_POOL, hi - lo);
+        if (!kshort_same_nodes(fwd_tgt, a, b, lo ? lo : 1, hi)) return 0;
+    }
+    return 1;
+}
+
+#ifdef DEBUG
+int ray_kshort_same_for_test(const int64_t* fwd_tgt, const int64_t* a, const int64_t* b,
+                             int64_t len, int64_t* budget) {
+    return kshort_same_paid(fwd_tgt, a, b, len, false, budget);
+}
+#endif
+
+/* The edges of a search's path from `from` to dst, in order, into out[0..cap);
+ * returns their count, -1 when more than cap (parent links that cycle). */
+static int64_t kshort_trace(const int64_t* parent, const int64_t* parent_edge,
+                            int64_t from, int64_t dst, int64_t* out, int64_t cap) {
+    int64_t hops = 0;
+    for (int64_t v = dst; v != from; v = parent[v]) {
+        if (v < 0 || hops >= cap) return -1;
+        out[hops++] = parent_edge[v];
+    }
+    for (int64_t a = 0, z = hops - 1; a < z; a++, z--) {
+        int64_t t = out[a]; out[a] = out[z]; out[z] = t;
+    }
+    return hops;
+}
+
+/* Checks the weight of each of the m kept edges, which edge e reads at row
+ * rows[e] of the nw weights.  row_end: every row is known to lie below it,
+ * 0 when that is not known.  *at is the first edge whose row is past the
+ * column (*neg false) or whose weight is negative (*neg true), -1 if none.
+ * Rows and weights are first read in storage order, each run of the rows
+ * with the same run of the weights: when no row is past the column and no
+ * weight is negative, all kept edges pass without a read through rows.
+ * Otherwise, as a negative weight may be on a row the CSR dropped, the
+ * weights are read by row.  The rows are not in the first pass when row_end
+ * already puts them in the column.  Out of line, so that it does not change
+ * how the spur loop of exec_k_shortest compiles.  False: cancelled. */
+static __attribute__((noinline)) bool kshort_check_weights(const double* w, int64_t nw,
+                                                           const int64_t* rows, int64_t m,
+                                                           int64_t row_end, int64_t* budget,
+                                                           int64_t* at, bool* neg) {
+    *at = -1;
+    if (m <= 0) return true;
+    if (nw <= 0) { *at = 0; *neg = false; return true; }
+    /* integer flags and unsigned compares (a corrupt row cannot wrap), so
+     * that the loops vectorize */
+    uint64_t bad = 0;
+    bool rows_ok = row_end > 0 && row_end <= nw;
+    int64_t nr = rows_ok ? 0 : m, ns = rows_ok ? row_end : nw;   /* rows, weights to read */
+    int64_t len = nr > ns ? nr : ns;
+    for (int64_t lo = 0, hi; lo < len && !bad; lo = hi) {
+        hi = kshort_run_end(lo, len);
+        if (kshort_spend(budget, hi - lo)) return false;
+        KSHORT_COUNT(RAY_KSHORT_SETUP, hi - lo);
+        int64_t both = hi < nr ? hi : nr, i = lo;
+        if (both > ns) both = ns;
+        for (; i < both; i++)
+            bad |= (uint64_t)((uint64_t)rows[i] >= (uint64_t)nw) | (uint64_t)(w[i] < 0.0);
+        for (int64_t e = hi < nr ? hi : nr; i < e; i++)  /* past the weights: rows only */
+            bad |= (uint64_t)((uint64_t)rows[i] >= (uint64_t)nw);
+        for (; i < hi; i++)                              /* past the rows: weights only */
+            bad |= (uint64_t)(w[i] < 0.0);
+    }
+    if (RAY_LIKELY(!bad)) return true;
+    for (int64_t lo = 0, hi; lo < m; lo = hi) {
+        hi = kshort_run_end(lo, m);
+        if (kshort_spend(budget, hi - lo)) return false;
+        KSHORT_COUNT(RAY_KSHORT_SETUP, hi - lo);
+        for (int64_t i = lo; i < hi; i++) {
+            *neg = (uint64_t)rows[i] < (uint64_t)nw;
+            if (!*neg || w[rows[i]] < 0.0) { *at = i; return true; }
+        }
+    }
+    return true;
+}
+
+/* The pool of k-shortest: K rows of n, found paths and pending candidates
+ * together.  Rows [0, found) hold the found paths, in order, and rows
+ * [found, found+pending) the pending ones; a row's nodes, length and cost
+ * are indexed by the row, so they move together.  Its scans are paid for
+ * as above kshort_scan_step. */
+
+/* 1: the path p of len nodes visits the same nodes as one of the paths in
+ * rows [from, to), 0: none, -1: cancelled. */
+static int kshort_pool_has(const int64_t* fwd_tgt, const int64_t* rows, int64_t n,
+                           const int64_t* lens, int64_t from, int64_t to,
+                           const int64_t* p, int64_t len, int64_t* budget) {
+    bool whole = len < RAY_CANCEL_ROWS;   /* paths paid for with their nodes */
+    int64_t per = whole ? 1 + len : 1, step = kshort_scan_step(len);
+    for (int64_t lo = from, hi; lo < to; lo = hi) {
+        hi = to - lo > step ? lo + step : to;
+        if (kshort_spend(budget, (hi - lo) * per)) return -1;
+        KSHORT_COUNT(RAY_KSHORT_POOL, (hi - lo) * per);
+        for (int64_t c = lo; c < hi; c++) {
+            if (lens[c] != len) continue;
+            const int64_t* q = &rows[c * n];
+            if (whole) {
+                if (kshort_same_nodes(fwd_tgt, q, p, 1, len)) return 1;
+            } else {
+                int same = kshort_same_paid(fwd_tgt, q, p, len, false, budget);
+                if (same) return same;
+            }
+        }
+    }
+    return 0;
+}
+
+/* The row in [from, to) (not empty) of the cheapest path (dearest false) or
+ * the dearest (true), into *at; of equal costs, any.  False: cancelled. */
+static bool kshort_pool_pick(const double* costs, int64_t from, int64_t to,
+                             bool dearest, int64_t* budget, int64_t* at) {
+    int64_t best = from;
+    for (int64_t lo = from, hi; lo < to; lo = hi) {
+        hi = kshort_run_end(lo, to);
+        if (kshort_spend(budget, hi - lo)) return false;
+        KSHORT_COUNT(RAY_KSHORT_POOL, hi - lo);
+        for (int64_t c = lo; c < hi; c++)
+            if (dearest ? costs[c] > costs[best] : costs[c] < costs[best]) best = c;
+    }
+    *at = best;
+    return true;
+}
+
+/* Swaps rows a and b of the pool, through tmp (n nodes). */
+static void kshort_pool_swap(int64_t* rows, int64_t n, int64_t* lens, double* costs,
+                             int64_t a, int64_t b, int64_t* tmp) {
+    memcpy(tmp, &rows[a * n], (size_t)lens[a] * sizeof(int64_t));
+    memcpy(&rows[a * n], &rows[b * n], (size_t)lens[b] * sizeof(int64_t));
+    memcpy(&rows[b * n], tmp, (size_t)lens[a] * sizeof(int64_t));
+    int64_t l = lens[a]; lens[a] = lens[b]; lens[b] = l;
+    double c = costs[a]; costs[a] = costs[b]; costs[b] = c;
+}
+
 /* exec_k_shortest: Yen's k-shortest paths via iterative masked Dijkstra */
 ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
                                ray_t* src_val, ray_t* dst_val) {
@@ -2450,10 +2953,19 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
     ray_t* weight_vec = ray_table_col(rel->fwd.props, weight_sym);
     if (weight_vec && RAY_IS_ERR(weight_vec)) return weight_vec;
     if (!weight_vec) return ray_error("schema", "k shortest paths: the edge properties have no weight column");
+    /* ray_rel_set_props takes any table: the column must be F64, and each
+     * kept edge's row (by rowmap, past m when the CSR dropped edges) is
+     * checked to lie in it below */
+    if (weight_vec->type != RAY_F64) return ray_error("schema", "k shortest paths: the weight column must be F64");
+    int64_t n_weights = weight_vec->len;
     double* weights_k = (double*)ray_data(weight_vec);
 
     int64_t* fwd_off = (int64_t*)ray_data(rel->fwd.offsets);
     int64_t* fwd_tgt = (int64_t*)ray_data(rel->fwd.targets);
+    /* a saved CSR may come back without its rowmap, or with a file of another
+     * type or length in its place (src/store/csr.c) */
+    if (!rel->fwd.rowmap || rel->fwd.rowmap->type != RAY_I64 || rel->fwd.rowmap->len < m)
+        return ray_error("schema", "k shortest paths: the graph has no I64 edge row map for its %lld edges", (long long)m);
     int64_t* fwd_row = (int64_t*)ray_data(rel->fwd.rowmap);
 
     int64_t heap_cap = (m > n ? m : n) + 1;
@@ -2464,43 +2976,75 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
     /* Dijkstra working arrays */
     double*       dist_arr  = (double*)ray_scratch_arena_push(&arena, (size_t)n * sizeof(double));
     int64_t*      parent    = (int64_t*)ray_scratch_arena_push(&arena, (size_t)n * sizeof(int64_t));
+    int64_t*      par_edge  = (int64_t*)ray_scratch_arena_push(&arena, (size_t)n * sizeof(int64_t));
     bool*         vis       = (bool*)ray_scratch_arena_push(&arena, (size_t)n * sizeof(bool));
     dijk_entry_t* heap      = (dijk_entry_t*)ray_scratch_arena_push(&arena,
                                     (size_t)heap_cap * sizeof(dijk_entry_t));
     bool*         node_mask = (bool*)ray_scratch_arena_push(&arena, (size_t)n * sizeof(bool));
-    bool*         edge_mask = (bool*)ray_scratch_arena_push(&arena, (size_t)m * sizeof(bool));
+    /* Next nodes a spur search may not step to from its spur node, one per
+     * found path */
+    int64_t*      next_set  = (int64_t*)ray_scratch_arena_push(&arena, (size_t)K * sizeof(int64_t));
 
-    /* Path storage: K paths, each up to n nodes */
+    /* The pool (above kshort_pool_has): K rows of up to n nodes (as
+     * kshort_node() reads them), for the found paths and the pending
+     * candidates, never more than K together.  With k paths found only K-k
+     * more are returned, so a candidate that costs at least as much as K-k
+     * pending ones is never needed: once the pool is full, a new candidate
+     * takes the row of the dearest pending one if it is cheaper, and is
+     * dropped if not.  Which of equal-cost paths is kept is unspecified. */
     int64_t* paths_data = (int64_t*)ray_scratch_arena_push(&arena, (size_t)K * (size_t)n * sizeof(int64_t));
     int64_t* path_lens  = (int64_t*)ray_scratch_arena_push(&arena, (size_t)K * sizeof(int64_t));
     double*  path_costs = (double*)ray_scratch_arena_push(&arena, (size_t)K * sizeof(double));
 
-    /* Candidate storage */
-    int64_t max_cand = (int64_t)K * n;
-    if (max_cand > 4096) max_cand = 4096;
-    int64_t* cand_data  = (int64_t*)ray_scratch_arena_push(&arena, (size_t)max_cand * (size_t)n * sizeof(int64_t));
-    int64_t* cand_lens  = (int64_t*)ray_scratch_arena_push(&arena, (size_t)max_cand * sizeof(int64_t));
-    double*  cand_costs = (double*)ray_scratch_arena_push(&arena, (size_t)max_cand * sizeof(double));
-
     /* Temp buffer for path reconstruction */
     int64_t* tmp_path = (int64_t*)ray_scratch_arena_push(&arena, (size_t)n * sizeof(int64_t));
 
-    if (!dist_arr || !parent || !vis || !heap || !node_mask || !edge_mask ||
-        !paths_data || !path_lens || !path_costs ||
-        !cand_data || !cand_lens || !cand_costs || !tmp_path) {
+    if (!dist_arr || !parent || !par_edge || !vis || !heap || !node_mask ||
+        !next_set ||
+        !paths_data || !path_lens || !path_costs || !tmp_path) {
         ray_scratch_arena_reset(&arena);
         return ray_error("oom", NULL);
     }
 
     int64_t num_found = 0;
     int64_t num_cand  = 0;
+    int64_t dearest   = -1;   /* the row of the dearest pending path, -1: not known */
+    int64_t budget    = RAY_CANCEL_ROWS;   /* work left before the next cancel poll */
+
+    /* Every kept edge, reached or not, must have a weight row; like
+     * Dijkstra, a negative weight is an error: it could make the parent
+     * links of a search cycle.  Once per column attached (csr.h). */
+    int64_t bad = -1;
+    bool bad_neg = false;
+    if (!ray_csr_weights_ok(&rel->fwd, weight_vec)) {
+        if (!kshort_check_weights(weights_k, n_weights, fwd_row, m, ray_csr_row_end(&rel->fwd),
+                                  &budget, &bad, &bad_neg))
+            goto cancelled;
+        if (bad < 0) ray_csr_set_weights_ok(&rel->fwd, weight_vec);
+    }
+    if (bad >= 0) {
+        int64_t row = fwd_row[bad];
+        ray_scratch_arena_reset(&arena);
+        if (!bad_neg)
+            return ray_error("schema", "k shortest paths: edge %lld reads weight row %lld, the column has %lld rows",
+                             (long long)bad, (long long)row, (long long)n_weights);
+        char t[32];
+        ray_snprintf_c(t, sizeof t, "%g", weights_k[row]);
+        return ray_error("domain", "graph.k-shortest: edge weights must be non-negative, got %s at edge %lld", t, (long long)row);
+    }
 
     /* Step 1: Find shortest path P[0] */
-    double d = dijkstra_masked(fwd_off, fwd_tgt, fwd_row, weights_k, n,
-                                src_id, dst_id, NULL, NULL,
-                                dist_arr, parent, heap, vis);
+    if (!dijkstra_masked(fwd_off, fwd_tgt, fwd_row, weights_k, n,
+                         src_id, dst_id, 0.0, NULL, NULL, 0,
+                         dist_arr, parent, par_edge, heap, vis)) goto cancelled;
+    double d = dist_arr[dst_id];
+    int64_t hops = -1;
+    if (d < INFINITY) {
+        tmp_path[0] = src_id;
+        hops = kshort_trace(parent, par_edge, src_id, dst_id, tmp_path + 1, n - 1);
+    }
 
-    if (d >= 1e308) {
+    if (hops < 0) {
         ray_scratch_arena_reset(&arena);
         ray_t* nv = ray_vec_new(RAY_I64, 0); nv->len = 0;
         ray_t* dv = ray_vec_new(RAY_F64, 0); dv->len = 0;
@@ -2512,153 +3056,109 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
         return result;
     }
 
-    /* Reconstruct P[0] from parent array (reverse then flip) */
-    int64_t plen = 0;
-    for (int64_t v = dst_id; v != -1; v = parent[v]) {
-        tmp_path[plen++] = v;
-        if (plen > n) break;  /* safety: avoid infinite loop on corrupt parent */
-    }
-    for (int64_t i = 0; i < plen / 2; i++) {
-        int64_t tmp = tmp_path[i];
-        tmp_path[i] = tmp_path[plen - 1 - i];
-        tmp_path[plen - 1 - i] = tmp;
-    }
-
-    memcpy(&paths_data[0], tmp_path, (size_t)plen * sizeof(int64_t));
-    path_lens[0] = plen;
+    memcpy(&paths_data[0], tmp_path, (size_t)(hops + 1) * sizeof(int64_t));
+    path_lens[0] = hops + 1;
     path_costs[0] = d;
     num_found = 1;
 
     /* Step 2: Iteratively find paths P[1]..P[K-1] */
     for (uint16_t k = 1; k < K; k++) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
         int64_t* prev_path = &paths_data[(int64_t)(k - 1) * n];
         int64_t prev_len = path_lens[k - 1];
+        double root_cost = 0.0;   /* cost of prev_path[0..i] */
+
+        /* The root path nodes before the spur node are masked; the root
+         * path only grows along the spur loop, so clear once per path */
+        if (!kshort_mask_clear(node_mask, n, &budget)) goto cancelled;
 
         for (int64_t i = 0; i < prev_len - 1; i++) {
-            int64_t spur_node = prev_path[i];
+            if (ray_cancel_poll()) goto cancelled;
+            int64_t spur_node = kshort_node(fwd_tgt, prev_path, i);
 
-            /* Compute root path cost */
-            double root_cost = 0.0;
-            for (int64_t r = 0; r < i; r++) {
-                int64_t from = prev_path[r];
-                int64_t to   = prev_path[r + 1];
-                for (int64_t e = fwd_off[from]; e < fwd_off[from + 1]; e++) {
-                    if (fwd_tgt[e] == to) {
-                        root_cost += weights_k[fwd_row[e]];
-                        break;
+            /* The root path grew by one edge since the last spur node */
+            if (i > 0) {
+                root_cost += weights_k[fwd_row[prev_path[i]]];
+                node_mask[kshort_node(fwd_tgt, prev_path, i - 1)] = true;
+            }
+
+            /* Forbid the next node of each found path sharing the root
+             * path: every parallel edge to it, so the search cannot find
+             * the same nodes again over another of them */
+            int64_t n_next = 0;
+            bool whole = i + 1 < RAY_CANCEL_ROWS;   /* as in kshort_pool_has */
+            int64_t per = whole ? i + 2 : 1, step = kshort_scan_step(i + 1);
+            for (int64_t lo = 0, hi; lo < num_found; lo = hi) {
+                hi = num_found - lo > step ? lo + step : num_found;
+                if (kshort_spend(&budget, (hi - lo) * per)) goto cancelled;
+                KSHORT_COUNT(RAY_KSHORT_PREFIX, (hi - lo) * per);
+                for (int64_t j = lo; j < hi; j++) {
+                    int64_t* pj = &paths_data[j * n];
+                    if (path_lens[j] <= i + 1) continue;
+                    if (pj != prev_path) {
+                        if (whole) {
+                            if (!kshort_same_nodes(fwd_tgt, pj, prev_path, 1, i + 1)) continue;
+                        } else {
+                            int same = kshort_same_paid(fwd_tgt, pj, prev_path, i + 1, true,
+                                                        &budget);
+                            if (same < 0) goto cancelled;
+                            if (!same) continue;
+                        }
                     }
+                    next_set[n_next++] = fwd_tgt[pj[i + 1]];
                 }
             }
 
-            /* Mask edges used by found paths sharing the root prefix */
-            memset(edge_mask, 0, (size_t)m * sizeof(bool));
-            memset(node_mask, 0, (size_t)n * sizeof(bool));
+            /* Dijkstra from spur to dst with masks, from the root path's
+             * cost, so that dist[dst] sums the hops as the output does */
+            if (!dijkstra_masked(fwd_off, fwd_tgt, fwd_row, weights_k, n,
+                                 spur_node, dst_id, root_cost, node_mask, next_set, n_next,
+                                 dist_arr, parent, par_edge, heap, vis)) goto cancelled;
+            double total_cost = dist_arr[dst_id];
+            if (total_cost == INFINITY) continue;
 
-            for (int64_t j = 0; j < num_found; j++) {
-                int64_t* pj = &paths_data[j * n];
-                int64_t pj_len = path_lens[j];
-                if (pj_len <= i) continue;
-
-                bool same_prefix = true;
-                for (int64_t r = 0; r <= i; r++) {
-                    if (pj[r] != prev_path[r]) { same_prefix = false; break; }
-                }
-                if (!same_prefix) continue;
-
-                int64_t from = pj[i];
-                int64_t to   = pj[i + 1];
-                for (int64_t e = fwd_off[from]; e < fwd_off[from + 1]; e++) {
-                    if (fwd_tgt[e] == to) { edge_mask[e] = true; break; }
-                }
+            /* The row it goes to: a free one, else the dearest pending
+             * one's, if it costs more */
+            int64_t at = num_found + num_cand;
+            if (at == K) {
+                if (dearest < 0 &&
+                    !kshort_pool_pick(path_costs, num_found, K, true, &budget, &dearest))
+                    goto cancelled;
+                if (!(total_cost < path_costs[dearest])) continue;
+                at = dearest;
             }
 
-            /* Mask root path nodes except spur node */
-            for (int64_t r = 0; r < i; r++) {
-                node_mask[prev_path[r]] = true;
-            }
+            /* Candidate: root path prev_path[0..i], then the spur path */
+            memcpy(tmp_path, prev_path, (size_t)(i + 1) * sizeof(int64_t));
+            int64_t spur_hops = kshort_trace(parent, par_edge, spur_node, dst_id,
+                                             tmp_path + i + 1, n - 1 - i);
+            if (spur_hops < 0) continue;
+            int64_t total_len = i + 1 + spur_hops;
 
-            /* Dijkstra from spur to dst with masks */
-            double spur_dist = dijkstra_masked(fwd_off, fwd_tgt, fwd_row, weights_k, n,
-                                                spur_node, dst_id, node_mask, edge_mask,
-                                                dist_arr, parent, heap, vis);
-            if (spur_dist >= 1e308) continue;
-
-            /* Reconstruct spur path */
-            int64_t spur_len = 0;
-            for (int64_t v = dst_id; v != -1; v = parent[v]) {
-                tmp_path[spur_len++] = v;
-                if (spur_len > n) break;
-            }
-            for (int64_t a = 0; a < spur_len / 2; a++) {
-                int64_t tmp = tmp_path[a];
-                tmp_path[a] = tmp_path[spur_len - 1 - a];
-                tmp_path[spur_len - 1 - a] = tmp;
-            }
-
-            double total_cost = root_cost + spur_dist;
-            int64_t total_len = i + spur_len;
-            if (total_len > n || num_cand >= max_cand) continue;
-
-            /* Check for duplicate candidates */
-            bool dup = false;
-            for (int64_t c = 0; c < num_cand && !dup; c++) {
-                if (cand_lens[c] != total_len) continue;
-                bool same = true;
-                int64_t* cp = &cand_data[c * n];
-                for (int64_t r = 0; r < i && same; r++) {
-                    if (cp[r] != prev_path[r]) same = false;
-                }
-                for (int64_t r = 0; r < spur_len && same; r++) {
-                    if (cp[i + r] != tmp_path[r]) same = false;
-                }
-                if (same) dup = true;
-            }
-            /* Check against already-found paths */
-            for (int64_t f = 0; f < num_found && !dup; f++) {
-                if (path_lens[f] != total_len) continue;
-                bool same = true;
-                int64_t* fp = &paths_data[f * n];
-                for (int64_t r = 0; r < i && same; r++) {
-                    if (fp[r] != prev_path[r]) same = false;
-                }
-                for (int64_t r = 0; r < spur_len && same; r++) {
-                    if (fp[i + r] != tmp_path[r]) same = false;
-                }
-                if (same) dup = true;
-            }
+            /* Not a pending or found path again */
+            int dup = kshort_pool_has(fwd_tgt, paths_data, n, path_lens, 0,
+                                      num_found + num_cand, tmp_path, total_len, &budget);
+            if (dup < 0) goto cancelled;
             if (dup) continue;
 
-            /* Store candidate: root_path[0..i-1] + spur_path */
-            int64_t* cp = &cand_data[num_cand * n];
-            memcpy(cp, prev_path, (size_t)i * sizeof(int64_t));
-            memcpy(cp + i, tmp_path, (size_t)spur_len * sizeof(int64_t));
-            cand_lens[num_cand] = total_len;
-            cand_costs[num_cand] = total_cost;
-            num_cand++;
+            memcpy(&paths_data[at * n], tmp_path, (size_t)total_len * sizeof(int64_t));
+            path_lens[at] = total_len;
+            path_costs[at] = total_cost;
+            if (at == num_found + num_cand) num_cand++;
+            else dearest = -1;
         }
 
         if (num_cand == 0) break;
 
-        /* Pick cheapest candidate */
-        int64_t best = 0;
-        for (int64_t c = 1; c < num_cand; c++) {
-            if (cand_costs[c] < cand_costs[best]) best = c;
-        }
-
-        memcpy(&paths_data[(int64_t)k * n], &cand_data[best * n],
-               (size_t)cand_lens[best] * sizeof(int64_t));
-        path_lens[k] = cand_lens[best];
-        path_costs[k] = cand_costs[best];
+        /* The cheapest pending path is path k: it trades rows with the
+         * pending path in row k */
+        int64_t best;
+        if (!kshort_pool_pick(path_costs, num_found, num_found + num_cand, false,
+                              &budget, &best))
+            goto cancelled;
+        if (best != num_found)
+            kshort_pool_swap(paths_data, n, path_lens, path_costs, best, num_found, tmp_path);
+        dearest = -1;
         num_found++;
-
-        /* Remove used candidate (swap with last) */
-        if (best < num_cand - 1) {
-            memcpy(&cand_data[best * n], &cand_data[(num_cand - 1) * n],
-                   (size_t)cand_lens[num_cand - 1] * sizeof(int64_t));
-            cand_lens[best] = cand_lens[num_cand - 1];
-            cand_costs[best] = cand_costs[num_cand - 1];
-        }
         num_cand--;
     }
 
@@ -2690,17 +3190,8 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
         double running = 0.0;
         for (int64_t j = 0; j < pk_len; j++) {
             pids[row]  = k;
-            nodes_k[row] = path[j];
-            if (j > 0) {
-                int64_t from = path[j - 1];
-                int64_t to   = path[j];
-                for (int64_t e = fwd_off[from]; e < fwd_off[from + 1]; e++) {
-                    if (fwd_tgt[e] == to) {
-                        running += weights_k[fwd_row[e]];
-                        break;
-                    }
-                }
-            }
+            nodes_k[row] = kshort_node(fwd_tgt, path, j);
+            if (j > 0) running += weights_k[fwd_row[path[j]]];
             dists[row] = running;
             row++;
         }
@@ -2724,4 +3215,8 @@ ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
     result = ray_table_add_col(result, sym_intern_safe("_dist", 5), dist_vec);
     ray_release(dist_vec);
     return result;
+
+cancelled:
+    ray_scratch_arena_reset(&arena);
+    return ray_error("cancel", NULL);
 }

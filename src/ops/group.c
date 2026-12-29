@@ -460,7 +460,7 @@ static inline bool agg_is_wide_type(int8_t t) {
  * MIN/MAX remain limited to comparable STR/GUID elements. */
 static inline bool agg_needs_row_gather(int8_t t, uint16_t op) {
     if (t == RAY_LIST)
-        return op == OP_FIRST || op == OP_LAST;
+        return op == OP_FIRST || op == OP_LAST || op == OP_SUM;
     return agg_is_wide_type(t) &&
            (op == OP_MIN || op == OP_MAX || op == OP_FIRST || op == OP_LAST);
 }
@@ -645,7 +645,7 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
             if ((NEEDS) & RED_NEED_LAST) { \
                 (acc)->last_i = v; (acc)->has_first = true; /* a value seen */ \
             } \
-            if ((NEEDS) & RED_NEED_COUNT) (acc)->cnt++; \
+            if ((NEEDS) & RED_NEED_COUNT || ((HAS_NULLS) && ((NEEDS) & RED_NEED_PROD))) (acc)->cnt++; \
         } \
     } while (0)
 
@@ -724,7 +724,7 @@ static ray_t* agg_wide_reduce(ray_t* input, uint16_t op,
             if ((NEEDS) & RED_NEED_LAST) { \
                 (acc)->last_f = v; (acc)->has_first = true; /* a value seen */ \
             } \
-            if ((NEEDS) & RED_NEED_COUNT) cn_++; \
+            if ((NEEDS) & RED_NEED_COUNT || ((HAS_NULLS) && ((NEEDS) & RED_NEED_PROD))) cn_++; \
         } \
         (acc)->sum_c = sc_; (acc)->sum_sq_c = sq_; (acc)->cnt = cn_; \
     } while (0)
@@ -1010,6 +1010,7 @@ static void reduce_merge(reduce_acc_t* dst, const reduce_acc_t* src, int8_t in_t
         else dst->sum_i = (int64_t)((uint64_t)dst->sum_i + (uint64_t)src->sum_i);
         break;
     case OP_PROD:
+        dst->cnt += src->cnt;
         if (fp) dst->prod_f *= src->prod_f;
         else dst->prod_i = (int64_t)((uint64_t)dst->prod_i * (uint64_t)src->prod_i);
         break;
@@ -5087,6 +5088,48 @@ ray_t* ray_wide_minmax_per_group_buf(ray_t* src, uint16_t op,
     return out;
 }
 
+static ray_t* ray_list_sum_per_group_buf(ray_t* src,
+                                         const int64_t* idx_buf,
+                                         const int64_t* offsets,
+                                         const int64_t* grp_cnt,
+                                         int64_t n_groups) {
+    if (!src || RAY_IS_ERR(src) || src->type != RAY_LIST || n_groups < 0) return NULL;
+    ray_t* out = ray_list_new(n_groups);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = 0;
+    ray_t** cells = (ray_t**)ray_data(out);
+    for (int64_t gi = 0; gi < n_groups; gi++) {
+        if ((gi & 255) == 0 && ray_interrupted()) {
+            ray_release(out);
+            return ray_error("cancel", "interrupted");
+        }
+        int64_t cnt = grp_cnt[gi];
+        ray_t* grp = cnt > 0 ? ray_group_gather(src, idx_buf + offsets[gi], cnt) : ray_list_new(0);
+        if (!grp || RAY_IS_ERR(grp)) {
+            ray_release(out);
+            return grp ? grp : ray_error("oom", NULL);
+        }
+        ray_t* s = ray_sum_fn(grp);
+        ray_release(grp);
+        if (!s || RAY_IS_ERR(s)) {
+            ray_release(out);
+            return s ? s : ray_error("oom", NULL);
+        }
+        cells[gi] = s;
+        out->len = gi + 1;
+    }
+    if (n_groups > 0) {
+        ray_t* narrow = ray_atoms_uniform_vec(cells, n_groups);
+        if (narrow && !RAY_IS_ERR(narrow)) {
+            ray_release(out);
+            out = narrow;
+        } else if (narrow && RAY_IS_ERR(narrow)) {
+            ray_error_free(narrow);
+        }
+    }
+    return out;
+}
+
 /* Result type of an integer-lane SUM over a column of `src_t`: TIME and
  * TIMESPAN keep their type (a total of durations is a duration, as the scalar
  * ray_sum_fn answers); every other integer family widens to I64.  DATE and
@@ -5133,7 +5176,7 @@ static ray_t* reduce_result(uint16_t opcode, int8_t op_out_type, int8_t in_type,
     bool fp = in_type == RAY_F64 || in_type == RAY_F32;
     ray_t* sym_src = in_type == RAY_SYM ? input : NULL;
     switch (opcode) {
-        case OP_SUM:   return fp ? ray_f64(ray_f64_fin(m->sum_f)) : (in_type == RAY_TIME ? ray_time(m->sum_i) : ray_i64(m->sum_i));
+        case OP_SUM:   return fp ? ray_f64(ray_f64_fin(m->sum_f)) : reduction_i64_result(m->sum_i, sum_int_out_type(in_type), NULL);
         case OP_PROD:  return fp ? ray_f64(ray_f64_fin(m->prod_f)) : ray_i64(m->prod_i);
         case OP_ALL:   return ray_bool(m->zero_count == 0);
         case OP_ANY:   return ray_bool(m->cnt > m->zero_count);
@@ -5142,7 +5185,12 @@ static ray_t* reduce_result(uint16_t opcode, int8_t op_out_type, int8_t in_type,
         /* COUNT returns total length including nulls — matches ray_count_fn's
          * "count all elements" semantics, not SQL's COUNT(col) non-null count. */
         case OP_COUNT: return ray_i64(scan_n);
-        case OP_AVG:   return m->cnt > 0 ? ray_f64(ray_f64_fin(fp ? m->sum_f / m->cnt : ray_i128_to_f64(m->sum_hi, (uint64_t)m->sum_i) / m->cnt)) : ray_typed_null(-RAY_F64);
+        /* the mean of durations is a duration, rounded to the nanosecond
+         * from the exact total as ray_avg_fn answers */
+        case OP_AVG:   if (in_type == RAY_TIMESPAN)
+                           return m->cnt > 0 ? ray_timespan(ray_i128_div_round(m->sum_hi, (uint64_t)m->sum_i, m->cnt))
+                                             : ray_typed_null(-RAY_TIMESPAN);
+                       return m->cnt > 0 ? ray_f64(ray_f64_fin(fp ? m->sum_f / m->cnt : ray_i128_to_f64(m->sum_hi, (uint64_t)m->sum_i) / m->cnt)) : ray_typed_null(-RAY_F64);
         case OP_FIRST: return m->has_first ? (group_fp_type(in_type) ? ray_f64(m->first_f) : reduction_i64_result(m->first_i, in_type, sym_src)) : ray_typed_null(-(op_out_type ? op_out_type : in_type));
         case OP_LAST:  return m->has_first ? (group_fp_type(in_type) ? ray_f64(m->last_f) : reduction_i64_result(m->last_i, in_type, sym_src)) : ray_typed_null(-(op_out_type ? op_out_type : in_type));
         case OP_VAR: case OP_VAR_POP:
@@ -5163,15 +5211,47 @@ static ray_t* reduce_result(uint16_t opcode, int8_t op_out_type, int8_t in_type,
     }
 }
 
-ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
-    if (input && input->type == RAY_TIMESPAN) {
+/* Borrow the selection for this reduction only. Feed each passing morsel
+ * directly to the integer kernels so siblings need neither a compacted
+ * column nor a fresh array of global row indices. */
+static ray_t* reduce_selected_timespan(ray_t* input, ray_t* sel, uint16_t opcode) {
+    const ray_rowsel_t* sm = ray_rowsel_meta(sel);
+    const uint8_t* flags = ray_rowsel_flags(sel);
+    const uint32_t* off = ray_rowsel_offsets(sel);
+    const uint16_t* ids = ray_rowsel_idx(sel);
+    const int64_t* data = ray_data(input);
+    bool has_nulls = ray_vec_may_have_nulls(input);
+    reduce_acc_t acc;
+    reduce_acc_init(&acc);
+    for (uint32_t seg = 0; seg < sm->n_segs && sm->total_pass; seg++) {
+        if (flags[seg] == RAY_SEL_NONE) continue;
+        int64_t start = (int64_t)seg * RAY_MORSEL_ELEMS;
+        int64_t n = sm->nrows - start;
+        if (n > RAY_MORSEL_ELEMS) n = RAY_MORSEL_ELEMS;
+        const uint16_t* idx = NULL;
+        if (flags[seg] == RAY_SEL_MIX) {
+            idx = ids + off[seg];
+            n = off[seg + 1] - off[seg];
+        }
+        DISPATCH_I_OPCODE(int64_t, NULL_I64, data + start, 0, n, &acc, has_nulls, idx, opcode);
+    }
+    return reduce_result(opcode, RAY_TIMESPAN, RAY_TIMESPAN, &acc, sm->total_pass, input);
+}
+
+static ray_t* exec_reduction_impl(ray_graph_t* g, ray_op_t* op, ray_t* input, bool grouped_prod) {
+    if (!input || RAY_IS_ERR(input)) return input;
+    if (input->type == RAY_TIMESPAN) {
+        if (g && g->selection && (op->opcode == OP_SUM || op->opcode == OP_AVG ||
+                                  op->opcode == OP_MIN || op->opcode == OP_MAX)) {
+            const ray_rowsel_t* sm = ray_rowsel_meta(g->selection);
+            if (sm->nrows == input->len && sm->total_pass < sm->nrows)
+                return reduce_selected_timespan(input, g->selection, op->opcode);
+        }
         if (op->opcode == OP_SUM) return ray_sum_fn(input);
         if (op->opcode == OP_AVG) return ray_avg_fn(input);
         if (op->opcode == OP_MIN) return ray_min_fn(input);
         if (op->opcode == OP_MAX) return ray_max_fn(input);
     }
-
-    if (!input || RAY_IS_ERR(input)) return input;
 
     /* TABLE input: COUNT returns row count, others need a column */
     if (input->type == RAY_TABLE) {
@@ -5254,6 +5334,34 @@ ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
 
     if (op->opcode == OP_COUNT)
         return ray_i64(scan_n);
+
+    /* Boxed LIST inputs (e.g. computed dictionary arithmetic) cannot use
+     * numeric accumulators; route OP_SUM through ray_sum_fn directly. */
+    if (in_type == RAY_LIST) {
+        if (op->opcode == OP_SUM) {
+            ray_t* target = input;
+            ray_t* gathered = NULL;
+            if (sel_idx != NULL) {
+                gathered = ray_group_gather(input, sel_idx, scan_n);
+                if (!gathered || RAY_IS_ERR(gathered)) {
+                    if (sel_idx_block) ray_release(sel_idx_block);
+                    return gathered ? gathered : ray_error("oom", NULL);
+                }
+                target = gathered;
+            }
+            ray_t* r = ray_sum_fn(target);
+            if (gathered) ray_release(gathered);
+            if (sel_idx_block) ray_release(sel_idx_block);
+            return r;
+        }
+        if (agg_needs_row_gather(in_type, op->opcode)) {
+            ray_t* r = agg_wide_reduce(input, op->opcode, sel_idx, scan_n, has_nulls);
+            if (sel_idx_block) ray_release(sel_idx_block);
+            return r;
+        }
+        if (sel_idx_block) ray_release(sel_idx_block);
+        return ray_error("type", "reduction: %s does not accept list", ray_opcode_name(op->opcode));
+    }
 
     /* Wide elements and boxed LIST cells cannot use the 8-byte reduce
      * accumulators; resolve their supported operations by materialising the
@@ -5338,7 +5446,66 @@ ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
     }
     if (sel_idx_block) ray_release(sel_idx_block);
 
+    /* Nullable product loops count valid factors in the same pass. Only
+     * by: distinguishes a nonempty all-null slice from the empty product. */
+    if (grouped_prod && has_nulls && scan_n && !acc.cnt)
+        return ray_typed_null(in_type == RAY_F32 || in_type == RAY_F64 ? -RAY_F64 : -RAY_I64);
     return reduce_result(op->opcode, op->out_type, in_type, &acc, scan_n, input);
+}
+
+ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input) {
+    return exec_reduction_impl(g, op, input, false);
+}
+
+/* Match exec_reduction_impl's call boundaries. Below the threshold even
+ * PROD's association can depend on passing the entire range in one call.
+ * Otherwise each chunk carries one accumulator across RED_BLOCK calls.
+ * Scratch always starts at zero. Only the lane key is a logical row, and
+ * there is no mapped input to prefetch. */
+ray_t* ray_reduce_repeat_f64(uint16_t opcode, double x, int64_t n, ray_t** scratch) {
+    int64_t block = n < RAY_PARALLEL_THRESHOLD ? n : RED_BLOCK;
+    if (ray_cancel_poll()) return ray_error("cancel", NULL);
+    ray_t* col = *scratch;
+    if (!col || ray_atomic_load(&col->rc) != 1 || col->len < block) {
+        col = ray_vec_new(RAY_F64, block);
+        if (!col || RAY_IS_ERR(col)) return col ? col : ray_error("oom", NULL);
+        col->len = block;
+        if (*scratch) ray_release(*scratch);
+        *scratch = col;
+    }
+    double* d = (double*)ray_data(col);
+    for (int64_t i = 0; i < block; i++) d[i] = x;
+
+    int64_t rows = red_chunk_rows(n);
+    reduce_acc_t acc, part;
+    for (int64_t lo = 0; lo < n; ) {
+        if (ray_cancel_poll()) return ray_error("cancel", NULL);
+        int64_t len = n - lo < rows ? n - lo : rows;
+        /* All complete chunks have the same lane alignment and values.
+         * Replay the first partial in order, then reduce any short tail. */
+        if (!lo || len < rows) {
+            reduce_acc_init(&part);
+            for (int64_t off = 0; off < len; off += block) {
+                if (off && ray_cancel_poll()) return ray_error("cancel", NULL);
+                int64_t count = len - off < block ? len - off : block;
+                reduce_range_raw(RAY_F64, 0, d, NULL, NULL, 0, count, lo + off,
+                                 &part, false, NULL, opcode);
+            }
+            reduce_lanes_fold(&part, RAY_F64, opcode);
+        }
+        if (!lo) acc = part;
+        else reduce_merge(&acc, &part, RAY_F64, NULL, opcode);
+        lo += len;
+    }
+    if (ray_cancel_poll()) return ray_error("cancel", NULL);
+    return reduce_result(opcode, RAY_F64, RAY_F64, &acc, n, NULL);
+}
+
+ray_t* ray_group_prod(ray_t* input) {
+    if (input->type < RAY_I16 || input->type > RAY_F64)
+        return ray_prod_fn(input);
+    ray_op_t op = { .opcode = OP_PROD };
+    return exec_reduction_impl(NULL, &op, input, true);
 }
 
 /* ---- Reductions over a bound encoded source (P2) ----
@@ -10314,6 +10481,15 @@ int32_t ray_group_first_seen_set(int32_t depth) {
 bool ray_group_first_seen_active(void) {
     return tl_group_first_seen >= 0 && (!__VM || __VM->eval_depth == tl_group_first_seen);
 }
+static _Thread_local int32_t tl_group_slots_off = -1;
+int32_t ray_group_slot_order_off_set(int32_t depth) {
+    int32_t prev = tl_group_slots_off;
+    tl_group_slots_off = depth;
+    return prev;
+}
+bool ray_group_slot_order_off_active(void) {
+    return tl_group_slots_off >= 0 && (!__VM || __VM->eval_depth == tl_group_slots_off);
+}
 ray_group_emit_filter_t ray_group_emit_filter_active(void) {
     ray_group_emit_filter_t f = ray_group_emit_filter_get();
     if (!f.enabled) return f;
@@ -10732,7 +10908,8 @@ static ray_t* materialize_broadcast_input_fill(ray_t* src, int64_t nrows) {
         }
         case -RAY_I64:
         case -RAY_SYM:
-        case -RAY_TIMESTAMP: {
+        case -RAY_TIMESTAMP:
+        case -RAY_TIMESPAN: {
             int64_t v = src->i64;
             for (int64_t i = 0; i < nrows; i++) ((int64_t*)ray_data(out))[i] = v;
             return out;
@@ -12090,7 +12267,9 @@ static bool sc_vec_answer(const sc_chunk_ctx_t* cc, da_accum_t* acc, uint32_t a,
     if (cc->rule[a] == SC_RULE_SUM) {
         /* only the encodings with a sum rule build a view: a DICT view would
          * check every code against its dictionary and then decode as well */
-        const ray_enc_desc_t* d = &ray_enccol_descs(e, u->chunk)[j];
+        const ray_enc_desc_t* d = ray_enccol_descs(e, u->chunk);
+        if (!d) return false;                       /* the vector read reports it */
+        d += j;
         if (!(d->encoding == RAY_ENC_CONST || d->encoding == RAY_ENC_FOR_BP ||
               (d->encoding == RAY_ENC_RLE && d->n_nulls == 0))) return false;
         int rc = ray_col_src_vview(s, v, vv, &err);      /* 0 for a materialized column: read in place */
@@ -13607,7 +13786,8 @@ static ray_t* exec_group_per_partition(ray_graph_t* g, ray_t* parted_tbl,
  * graph.  A -1 result means "decline per-partition streaming for this key". */
 static inline bool group_expr_rowlocal_opcode(uint16_t opcode) {
     return (opcode >= OP_ROUND && opcode <= OP_IDIV) ||
-           (opcode >= OP_SIN && opcode <= OP_SIGNUM);
+           (opcode >= OP_SIN && opcode <= OP_SIGNUM) ||
+           opcode == OP_TZ_SHIFT;   /* one zone table for every partition */
 }
 
 static int group_expr_src_syms(ray_graph_t* g, uint32_t root_id,
@@ -13807,7 +13987,8 @@ static void parted_seg_scan(ray_t* col, int64_t n_segs, uint8_t* width, bool* nu
         ray_col_meta_t sm;
         ray_col_meta_of(sg, &sm);
         if ((sm.attrs & RAY_SYM_W_MASK) > *width) *width = sm.attrs & RAY_SYM_W_MASK;
-        if (sg->type == RAY_ENCCOL ? (sm.null_count >= 0 ? sm.null_count > 0 : (sm.attrs & RAY_ATTR_HAS_NULLS) != 0)
+        int64_t nc = sg->type == RAY_ENCCOL ? ray_col_meta_nulls(&sm) : -1;
+        if (sg->type == RAY_ENCCOL ? (nc >= 0 ? nc > 0 : (sm.attrs & RAY_ATTR_HAS_NULLS) != 0)
                                    : (sg->attrs & RAY_ATTR_HAS_NULLS) != 0)
             *nulls = true;
     }
@@ -14466,6 +14647,14 @@ static ray_t* exec_group_parted(ray_graph_t* g, ray_op_t* op, ray_t* parted_tbl,
             aop == OP_VAR || aop == OP_VAR_POP) has_stddev = 1;
         ray_op_ext_t* ae = find_ext(g, ext->agg_ins[a]);
         if (ae && ae->base.opcode == OP_SCAN) {
+            if (aop == OP_SUM) {
+                ray_col_meta_t sm_;
+                if (ray_table_col_meta(parted_tbl, ae->sym, &sm_) &&
+                    (sm_.type == RAY_LIST ||
+                     (RAY_IS_PARTED(sm_.type) && RAY_PARTED_BASETYPE(sm_.type) == RAY_LIST))) {
+                    can_partition = 0; break;
+                }
+            }
             agg_syms[a] = ae->sym;
             agg_is_expr[a] = 0;
             GP_BORROW_ADD(ae->sym);
@@ -14474,6 +14663,16 @@ static ray_t* exec_group_parted(ray_graph_t* g, ray_op_t* op, ray_t* parted_tbl,
              * row-local scalar exprs and record its source columns. */
             int ns = group_expr_src_syms(g, ext->agg_ins[a], esrc, (int)bsz);
             if (ns <= 0) { can_partition = 0; break; }
+            if (aop == OP_SUM) {
+                for (int s = 0; s < ns && can_partition; s++) {
+                    ray_col_meta_t sm_;
+                    if (ray_table_col_meta(parted_tbl, esrc[s], &sm_) &&
+                        (sm_.type == RAY_LIST ||
+                         (RAY_IS_PARTED(sm_.type) && RAY_PARTED_BASETYPE(sm_.type) == RAY_LIST)))
+                        can_partition = 0;
+                }
+                if (!can_partition) break;
+            }
             /* Keyless, an in / not-in of a set read from the rows tests the
              * whole (kept) column, not one partition's: the concat path */
             if (n_keys == 0 && group_expr_in_row_set(g, ext->agg_ins[a])) { can_partition = 0; break; }
@@ -17110,6 +17309,73 @@ static ray_t* exec_group_v2_exprs(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     return r;
 }
 
+/* A literal byte arm of an `if`: an I64 constant within 0..255, in *v. */
+static bool grp_if_byte_arm(ray_graph_t* g, uint32_t id, uint8_t* v) {
+    ray_op_t* n = op_node(g, id);
+    ray_op_ext_t* x = n && n->opcode == OP_CONST ? find_ext(g, n->id) : NULL;
+    ray_t* lit = x ? x->literal : NULL;
+    if (!lit || RAY_IS_ERR(lit) || lit->type != -RAY_I64 || lit->i64 < 0 || lit->i64 > 255)
+        return false;
+    *v = (uint8_t)lit->i64;
+    return true;
+}
+
+/* The input of a sum that is `(if c a b)`, a and b I64 constants within a
+ * byte (a count-where, `(sum (if (> x y) 1 0))`): the condition's BOOL
+ * mapped to a U8 of a and b, in place when the vector is ours alone.  A
+ * byte per row where the if's I64 took eight.  The U8 sum keeps the I64
+ * sum's state and its shared update, so the grouping takes the same route
+ * and emits its groups in the same order; a mean is left alone (its U8
+ * state is narrower than the I64 one, which can move the route).
+ * 1 done (*out), 0 not such an input (or a condition the bridge leaves to
+ * the legacy route with no error: the if as a whole is tried as before),
+ * -1 the condition's error in *cerr.  ray_group_if_bytes counts the
+ * groupings v2 ran with such an input. */
+_Atomic(uint64_t) ray_group_if_bytes = 0;
+
+typedef struct { const uint8_t* src; uint8_t* dst; uint8_t tv, ev; } grp_if_byte_ctx_t;
+
+static void grp_if_byte_fn(void* raw, uint32_t wid, int64_t lo, int64_t hi) {
+    (void)wid;
+    const grp_if_byte_ctx_t* c = (const grp_if_byte_ctx_t*)raw;
+    for (int64_t i = lo; i < hi; i++) c->dst[i] = c->src[i] ? c->tv : c->ev;
+}
+
+static int grp_if_byte_input(ray_graph_t* g, ray_t* tbl, ray_op_t* in, int64_t nrows,
+                             ray_t** out, ray_t** cerr) {
+    *out = NULL;
+    uint8_t tv, ev;
+    if (in->opcode != OP_IF || in->out_type != RAY_I64 || in->arity < 2) return 0;
+    /* an if of one SYM column's per-code values is already a byte a row
+     * there (ray_str_code_exec), the codes read once */
+    if (ray_str_code_ok(g, in)) return 0;
+    ray_op_ext_t* ix = find_ext(g, in->id);
+    ray_op_t* cond = op_node(g, in->in_id[0]);
+    if (!ix || !cond || cond->out_type != RAY_BOOL ||
+        !grp_if_byte_arm(g, in->in_id[1], &tv) || !grp_if_byte_arm(g, ix->third_in, &ev))
+        return 0;
+    ray_t* c = NULL;
+    if (!grp_expr_materialize(g, tbl, cond, nrows, false, &c, cerr)) return *cerr ? -1 : 0;
+    if (c->type != RAY_BOOL) { ray_release(c); return 0; }
+    ray_t* u = c;
+    if (ray_atomic_load(&c->rc) != 1 || c->mmod != 0 || (c->attrs & RAY_ATTR_SLICE)) {
+        u = ray_vec_new(RAY_U8, nrows);
+        if (!u || RAY_IS_ERR(u)) { ray_release(c); *cerr = u ? u : ray_error("oom", NULL); return -1; }
+        u->len = nrows;
+    }
+    grp_if_byte_ctx_t bc = { .src = (const uint8_t*)ray_data(c), .dst = (uint8_t*)ray_data(u),
+                             .tv = tv, .ev = ev };
+    ray_pool_t* pool = ray_pool_get();
+    if (pool && nrows >= RAY_PARALLEL_THRESHOLD) ray_pool_dispatch(pool, grp_if_byte_fn, &bc, nrows);
+    else grp_if_byte_fn(&bc, 0, 0, nrows);
+    if (u != c) ray_release(c);
+    if (pool_cancelled(pool)) { ray_release(u); *cerr = ray_error("cancel", NULL); return -1; }
+    u->type = RAY_U8;
+    u->attrs &= (uint8_t)~RAY_ATTR_SORTED;
+    *out = u;
+    return 1;
+}
+
 static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                                       int64_t group_limit, bool xbar_q, bool* xbar_bad) {
     *xbar_bad = false;
@@ -17184,6 +17450,8 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (fp && agg_v2_parallel_wide(g, op, tbl, kt, it)) return NULL;
     }
     bool ok = true;
+    uint64_t i64_bytes = 0;   /* sum inputs taken as bytes (grp_if_byte_input) */
+    uint32_t n_bytes = 0;
     for (uint32_t k = 0; k < nkk && ok; k++) {
         ray_op_t* kn = op_node(g, ext->keys[k]);
         if (kn->opcode == OP_SCAN) continue;
@@ -17220,8 +17488,16 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (grp_synth_name(tbl, "_e", a, names[a], sizeof(names[a])) < 0) { ok = false; break; }
         /* the input of a sum or a mean: a per-code value of constants
          * within a byte as a U8, as the legacy path takes it
-         * (ray_str_code_narrow_set) */
+         * (ray_str_code_narrow_set); a sum's byte-armed if as a U8 */
         uint16_t ak = ext->agg_ops[a];
+        /* (marked on the shadow group's agg_i64_bytes: the first 64) */
+        int byte = ak == OP_SUM && a < 64 ? grp_if_byte_input(g, tbl, in, nrows, &synth[a], &cerr) : 0;
+        if (byte) {
+            ok = byte > 0;
+            if (ok) { i64_bytes |= UINT64_C(1) << a; n_bytes++; }
+            continue;
+        }
+        in = op_node(g, ext->agg_ins[a]);   /* node creation may move g->nodes */
         ray_str_code_narrow_set(ak == OP_SUM || ak == OP_AVG ? in : NULL);
         ok = grp_expr_materialize(g, tbl, in, nrows, false, &synth[a], &cerr);
         ray_str_code_narrow_set(NULL);
@@ -17296,12 +17572,16 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
             else
                 op2 = ray_group(g, keys, ext->n_keys, ext->agg_ops, ins,
                                 ext->n_aggs);
-            if (!op2) ok = false;
+            /* the byte inputs plan as the I64 ones they stand for */
+            ray_op_ext_t* x2 = op2 ? find_ext(g, op2->id) : NULL;
+            if (x2) x2->agg_i64_bytes = i64_bytes;
+            else ok = false;
         }
     }
     ray_t* result = NULL;
-    if (ok && agg_v2_can_handle(g, op2, sub))
+    if (ok && agg_v2_can_handle(g, op2, sub)) {
         result = exec_group_v2(g, op2, sub, group_limit);
+    }
     /* an xbar key grouped on its quotient comes back as its buckets */
     for (uint32_t k = 0; k < nkk && result && !RAY_IS_ERR(result); k++) {
         if (!kxb[k]) continue;
@@ -17331,6 +17611,10 @@ static ray_t* exec_group_v2_exprs_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
         if (ksynth[k]) ray_release(ksynth[k]);
     if (sub) { ray_graph_unbind_table(g, sub); ray_release(sub); }
     if (cerr) return cerr;
+    /* counted once, on the run whose answer stands (an xbar key sent back
+     * to be grouped as written runs again) */
+    if (n_bytes && result && !RAY_IS_ERR(result))
+        atomic_fetch_add_explicit(&ray_group_if_bytes, n_bytes, memory_order_relaxed);
     return result;   /* NULL → legacy path */
 }
 
@@ -19695,7 +19979,21 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                 }
             }
             bool hn = ray_vec_may_have_nulls(agg_vecs[a]);
-            ray_t* atom = agg_wide_reduce(agg_vecs[a], aop, wsel, wscan, hn);
+            ray_t* atom;
+            if (agg_vecs[a]->type == RAY_LIST && aop == OP_SUM) {
+                ray_t* gathered = wsel != NULL
+                    ? (wscan > 0 ? ray_group_gather(agg_vecs[a], wsel, wscan) : ray_list_new(0))
+                    : NULL;
+                if (wsel != NULL && (!gathered || RAY_IS_ERR(gathered))) {
+                    if (wsel_blk) ray_release(wsel_blk);
+                    recompute_err = gathered ? gathered : ray_error("oom", NULL);
+                    break;
+                }
+                atom = ray_sum_fn(gathered ? gathered : agg_vecs[a]);
+                if (gathered) ray_release(gathered);
+            } else {
+                atom = agg_wide_reduce(agg_vecs[a], aop, wsel, wscan, hn);
+            }
             if (wsel_blk) ray_release(wsel_blk);
             if (!atom || RAY_IS_ERR(atom)) { recompute_err = atom ? atom : ray_error("oom", NULL); break; }
             ray_t* col = agg_vecs[a]->type == RAY_LIST
@@ -19843,7 +20141,8 @@ da_path:;
          * agg).  Wider agg lists route to the hash (HT) path instead, which
          * carries per-agg arrays rather than a fixed-width bitmask. */
         bool da_eligible = (n_scan > 0 && n_keys > 0 && n_keys <= 8 &&
-                             n_aggs <= 64) && g_group_test_route < 2;
+                             n_aggs <= 64) && g_group_test_route < 2 &&
+                           !ray_group_slot_order_off_active();
         /* Selection-sparse gate (restored from the pre-#326 routing): with a
          * bitmap rowsel and no flattened match_idx, both DA scans (min/max
          * prescan and accumulate) visit every input row and test the bitmap
@@ -21054,7 +21353,9 @@ da_path:;
                  * accum_from_entry inherits the same nullable-agg gap.) */
                 ray_col_src_t* ssrc = (!agg_vecs[a] && agg_srcs[a]) ? agg_srcs[a] : NULL;
                 int8_t at = agg_vecs[a] ? agg_vecs[a]->type : ssrc ? ssrc->type : 0;
-                if (agg_vecs[a] && ray_vec_may_have_nulls(agg_vecs[a]))
+                if (agg_needs_row_gather(at, op))
+                    sp_eligible = false;
+                else if (agg_vecs[a] && ray_vec_may_have_nulls(agg_vecs[a]))
                     sp_eligible = false;
                 else if (ssrc && (ssrc->may_null || at == RAY_SYM || at == RAY_STR))
                     sp_eligible = false;          /* staged: as ray_vec_may_have_nulls */
@@ -23223,6 +23524,10 @@ v2_emit:;
                             aop == OP_TOP_N ? 1 : 0,
                             idx_buf, offsets, grp_cnt, n_groups);
                         err_tag = "top/bot: type";
+                    } else if (aop == OP_SUM && agg_vecs[a]->type == RAY_LIST) {
+                        hol_vec = ray_list_sum_per_group_buf(
+                            agg_vecs[a], idx_buf, offsets, grp_cnt, n_groups);
+                        err_tag = "sum: type";
                     } else if (aop == OP_MIN || aop == OP_MAX ||
                                aop == OP_FIRST || aop == OP_LAST) {
                         hol_vec = ray_wide_minmax_per_group_buf(
@@ -23614,6 +23919,10 @@ sequential_fallback:;
                                 aop == OP_TOP_N ? 1 : 0,
                                 idx_buf_s, offsets_s, grp_cnt_s,
                                 (int64_t)grp_count);
+                        } else if (aop == OP_SUM && agg_vecs[a]->type == RAY_LIST) {
+                            hol_vec = ray_list_sum_per_group_buf(
+                                agg_vecs[a], idx_buf_s, offsets_s,
+                                grp_cnt_s, (int64_t)grp_count);
                         } else if (aop == OP_MIN || aop == OP_MAX ||
                                    aop == OP_FIRST || aop == OP_LAST) {
                             hol_vec = ray_wide_minmax_per_group_buf(
@@ -24302,7 +24611,8 @@ static bool pp_input_null_free(ray_t* parted_tbl, int64_t sym, int32_t n_parts) 
         ray_t* seg = ray_table_parted_seg(parted_tbl, sym, p);
         ray_col_meta_t m;
         if (!seg || !ray_col_meta_of(seg, &m)) return false;
-        if (m.null_count >= 0) { if (m.null_count > 0) return false; continue; }
+        int64_t nc = ray_col_meta_nulls(&m);
+        if (nc >= 0) { if (nc > 0) return false; continue; }
         if (m.enc || ray_vec_may_have_nulls(seg)) return false;
     }
     return true;

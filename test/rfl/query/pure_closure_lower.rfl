@@ -1,0 +1,310 @@
+;; Multi-statement pure functions, pure closures, and static type folding in DAG queries.
+
+;; 1. Sequential `let` statements in pure helpers (select, where:, update, by:).
+(set pcl_cosh (fn [x] (let a (abs x)) (let h (exp (* 0.5 a))) (let he (* (* 0.5 h) h)) (+ he (/ 0.25 he))))
+(set pcl_t (table [k v] (list [1 1 2 2] [0.0 1.0 -1.0 0Nf])))
+(set pcl_want (map pcl_cosh [0.0 1.0 -1.0 0Nf]))
+(at (select {r: (pcl_cosh v) from: pcl_t}) 'r) -- (as 'F64 pcl_want)
+(at (update {r: (pcl_cosh v) from: pcl_t}) 'r) -- (as 'F64 pcl_want)
+(at (select {v: v from: pcl_t where: (> (pcl_cosh v) 1.2)}) 'v) -- [1.0 -1.0]
+(set pcl_t_n (table [k v] (list [1 1 2] [0.0 1.0 -1.0])))
+(< (abs (- (at (xasc (select {s: (sum (pcl_cosh v)) from: pcl_t_n by: k}) 'k) 's) (as 'F64 (list (+ 1.0 (pcl_cosh 1.0)) (pcl_cosh -1.0))))) 1e-14) -- [true true]
+
+;; Sequential `let` shadowing the same local name.
+(set pcl_shadow (fn [x] (let y (+ x 1)) (let y (* y 2)) (+ y 1)))
+(at (select {r: (pcl_shadow v) from: (table [v] (enlist [0 1 5]))}) 'r) -- [3 5 13]
+
+;; Inline multi-statement lambda in select and where:.
+(at (select {r: ((fn [x] (let y (+ x 1)) (* y y)) v) from: (table [v] (enlist [1 2 3]))}) 'r) -- [4 9 16]
+(at (select {v: v from: (table [v] (enlist [1 2 3])) where: (> ((fn [x] (let y (+ x 1)) (* y y)) v) 5)}) 'v) -- [2 3]
+
+;; Multi-statement `(do (let ...) ... expr)` inside a helper.
+(set pcl_do_helper (fn [x] (do (let a (* x 2)) (let b (+ a 3)) (* b b))))
+(at (select {r: (pcl_do_helper v) from: (table [v] (enlist [0 1 2]))}) 'r) -- [9 25 49]
+
+;; 2. Pure closures in where: and select, including captured builtins beating
+;;    global rebinding and table columns of the same name.
+(set pcl_clo (do (let k 2.0) (let mul *) (fn [x] (let y (+ x k)) (mul y y))))
+(at (select {r: (pcl_clo v) from: (table [v] (enlist [1.0 2.0 3.0]))}) 'r) -- [9.0 16.0 25.0]
+(at (select {v: v from: (table [v] (enlist [1.0 2.0 3.0])) where: (> (pcl_clo v) 10.0)}) 'v) -- [2.0 3.0]
+
+(set pcl_exp_clo (do (let e exp) (fn [x] (e x))))
+(set pcl_saved_exp exp)
+(set exp neg)
+(at (select {v: v from: (table [v] (enlist [-1.0 0.0 1.0])) where: (> (pcl_exp_clo v) 1.5)}) 'v) -- [1.0]
+(set exp pcl_saved_exp)
+(at (select {v: v from: (table [exp v] (list [9 9 9] [-1.0 0.0 1.0])) where: (> (pcl_exp_clo v) 1.5)}) 'v) -- [1.0]
+
+;; 3. Shape-invariant (type x) folding inside helpers (only when scalar and vector agree).
+(set pcl_lift (do (let ty type) (let eq ==) (let mem in) (let cast as) (let isnull nil?) (let err raise) (let core (fn [x] (let a (abs x)) (let h (exp (* 0.5 a))) (let he (* (* 0.5 h) h)) (+ he (/ 0.25 he)))) (fn [x] (if (mem (ty x) ['f64 'F64]) (if (isnull x) 0Nf (core x)) (if (mem (ty x) ['b8 'u8 'i16 'i32 'i64 'f32 'B8 'U8 'I16 'I32 'I64 'F32]) (do (let fx (cast 'F64 x)) (if (isnull fx) 0Nf (core fx))) (err "expected numeric"))))))
+(nil? (at (select {r: (pcl_lift v) from: (table [v] (enlist [0.0 0Nf]))}) 'r)) -- [false true]
+(at (select {r: (pcl_lift v) from: (table [v] (enlist (as 'I32 [0 0Ni])))}) 'r) -- [1.0 0Nf]
+(at (select {r: (pcl_lift v) from: (table [v] (enlist (as 'F32 [0.0 0Ne])))}) 'r) -- [1.0 0Nf]
+(< (abs (- (at (select {r: (pcl_lift v) from: (table [v] (enlist [false true]))}) 'r) (as 'F64 (list 1.0 (pcl_cosh 1.0))))) 1e-14) -- [true true]
+(at (select {v: v from: (table [v] (enlist [0.0 1.0 -1.0])) where: (> (pcl_lift v) 1.2)}) 'v) -- [1.0 -1.0]
+(try (select {r: (pcl_lift v) from: (table [v] (enlist ["a" "b"]))}) (fn [e] e)) -- "expected numeric"
+
+;; Scalar-vs-vector type dispatch must NOT be conflated by static folding.
+(set pcl_tv (fn [x] (if (== (type x) 'I64) (+ x 10) (+ x 20))))
+(at (update {r: (pcl_tv v) from: (table [v] (enlist [1 2 3]))}) 'r) -- [11 12 13]
+(at (select {v: v from: (table [v] (enlist [1 2 3])) where: (> (pcl_tv v) 15)}) 'v) -- []
+
+;; Unused initializer with error must run eagerly (not be dropped by DAG lowering).
+(set pcl_bad (fn [x] (let check (+ [1 2] [1 2 3])) (+ x 1)))
+(select {v: v from: (table [v] (enlist [1 2 3])) where: (> (pcl_bad v) 2)}) !- length
+
+;; Non-callable capture shadowing a global builtin must error, never call the global.
+(set pcl_shadow_abs (do (let abs 5) (fn [x] (abs x))))
+(select {v: v from: (table [v] (enlist [1 2 3])) where: (> (pcl_shadow_abs v) 1)}) !- type
+
+;; Rebinding a captured alias name and having a column of the same name must
+;; not affect the closure.
+(set e exp)
+(set pcl_alias_clo (do (let e e) (fn [x] (e x))))
+(set e neg)
+(at (select {v: v from: (table [e v] (list [9 9 9] [-1.0 0.0 1.0])) where: (> (pcl_alias_clo v) 1.5)}) 'v) -- [1.0]
+
+;; Captured incompatible lambda, aggregate alias, and temporal accessor alias.
+(set pcl_t3 (table [v] (enlist [1 2 3])))
+(set pcl_cap_arity (do (let abs (fn [x y] (+ x y))) (fn [x] (abs x))))
+(select {v: v from: pcl_t3 where: (> (pcl_cap_arity v) 1)}) !- arity
+(set pcl_cap_sum_avg (do (let sum avg) (fn [x] (sum x))))
+(at (select {v: v from: pcl_t3 where: (> (pcl_cap_sum_avg v) 4)}) 'v) -- []
+(set pcl_cap_avg_sum (do (let avg sum) (fn [x] (avg x))))
+(at (select {v: v from: pcl_t3 where: (> (pcl_cap_avg_sum v) 4)}) 'v) -- [1 2 3]
+(set pcl_cap_dd_neg (do (let dd neg) (fn [x] (dd x))))
+(at (select {v: v from: pcl_t3 where: (< (pcl_cap_dd_neg v) 0)}) 'v) -- [1 2 3]
+
+;; Shadowed type/in operators must never be statically folded.
+(set pcl_sh_ty_arg (fn [type x] (if (in (type x) ['i64 'I64]) (+ x 10) (+ x 20))))
+(update {r: (pcl_sh_ty_arg 5 v) from: pcl_t3}) !- type
+(set pcl_sh_ty_let (fn [x] (let type 5) (if (in (type x) ['i64 'I64]) (+ x 10) (+ x 20))))
+(update {r: (pcl_sh_ty_let v) from: pcl_t3}) !- type
+(set pcl_sh_in_let (fn [x] (let in 5) (if (in (type x) ['i64 'I64]) (+ x 10) (+ x 20))))
+(update {r: (pcl_sh_in_let v) from: pcl_t3}) !- type
+
+;; Initializers referenced only inside conditional arms must still run eagerly.
+(set pcl_cond_bad1 (fn [x] (let y (+ [1 2] [1 2 3])) (if true x y)))
+(select {v: v from: pcl_t3 where: (> (pcl_cond_bad1 v) 2)}) !- length
+(set pcl_cond_bad2 (fn [x] (let y (+ [1 2] [1 2 3])) (if false y (+ x 1))))
+(select {v: v from: pcl_t3 where: (> (pcl_cond_bad2 v) 2)}) !- length
+
+(set pcl_cond_bad3 (fn [x] (let y (+ [1 2] [1 2 3])) (if true x y 5 6)))
+(select {v: v from: pcl_t3 where: (> (pcl_cond_bad3 v) 2)}) !- length
+(set pcl_cond_bad4 (fn [x] (let y (+ [1 2] [1 2 3])) (if true x (> y 0) 5 6)))
+(select {v: v from: pcl_t3 where: (> (pcl_cond_bad4 v) 2)}) !- length
+
+;; Inlining must not make an eager argument conditional.
+(set pcl_choose (fn [x y] (if true x y)))
+(set pcl_arg_named (fn [x] (let y (+ [1 2] [1 2 3])) (pcl_choose x y)))
+(select {v: v from: pcl_t3 where: (> (pcl_arg_named v) 2)}) !- length
+(set pcl_arg_inline (fn [x] (let y (+ [1 2] [1 2 3])) ((fn [a b] (if true a b)) x y)))
+(select {v: v from: pcl_t3 where: (> (pcl_arg_inline v) 2)}) !- length
+(set pcl_arg_capture (do (let choose (fn [x y] (if true x y))) (fn [x] (let y (+ [1 2] [1 2 3])) (choose x y))))
+(select {v: v from: pcl_t3 where: (> (pcl_arg_capture v) 1)}) !- length
+(set pcl_arg_in_init (fn [x] (let y (pcl_choose x (+ [1 2] [1 2 3]))) (+ y 1)))
+(select {v: v from: pcl_t3 where: (> (pcl_arg_in_init v) 2)}) !- length
+
+;; Tail-call eager argument errors must not be dropped in where:, update, or select.
+(set pcl_tail_named (fn [x] (let y (+ x 1)) (pcl_choose y (+ x [1 2]))))
+(select {v: v from: pcl_t3 where: (> (pcl_tail_named v) 2)}) !- length
+(update {r: (pcl_tail_named v) from: pcl_t3}) !- length
+(at (select {r: (pcl_tail_named v) from: pcl_t3}) 'r) -- [2 3 4]
+(set pcl_tail_do (fn [x] (do (let y (+ x 1)) (pcl_choose y (+ x [1 2])))))
+(select {v: v from: pcl_t3 where: (> (pcl_tail_do v) 2)}) !- length
+(update {r: (pcl_tail_do v) from: pcl_t3}) !- length
+(set pcl_tail_inline (fn [x] (let y (+ x 1)) ((fn [a b] (if true a b)) y (+ x [1 2]))))
+(select {v: v from: pcl_t3 where: (> (pcl_tail_inline v) 2)}) !- length
+(update {r: (pcl_tail_inline v) from: pcl_t3}) !- length
+(set pcl_tail_cap (do (let ch (fn [a b] (if true a b))) (fn [x] (let y (+ x 1)) (ch y (+ x [1 2])))))
+(select {v: v from: pcl_t3 where: (> (pcl_tail_cap v) 2)}) !- length
+(update {r: (pcl_tail_cap v) from: pcl_t3}) !- length
+(set pcl_tail_clo1 (do (let ch (fn [a b] (if true a b))) (fn [x] (ch x (+ x [1 2])))))
+(select {v: v from: pcl_t3 where: (> (pcl_tail_clo1 v) 2)}) !- length
+(update {r: (pcl_tail_clo1 v) from: pcl_t3}) !- length
+(set pcl_clo_drop (do (let k 1) (fn [x y] (if true (+ x k) y))))
+(select {v: v from: pcl_t3 where: (> (pcl_clo_drop v (+ v [1 2])) 2)}) !- length
+(update {r: (pcl_clo_drop v (+ v [1 2])) from: pcl_t3}) !- length
+
+;; The first failing initializer wins in each query context.
+(set pcl_len_first (fn [x] (let y (+ [1 2] [1 2 3])) (let z (+ x 'a)) (+ y z)))
+(set pcl_type_first (fn [x] (let z (+ x 'a)) (let y (+ [1 2] [1 2 3])) (+ y z)))
+(select {r: (pcl_len_first v) from: pcl_t3}) !- length
+(update {r: (pcl_len_first v) from: pcl_t3}) !- length
+(select {v: v from: pcl_t3 where: (> (pcl_len_first v) 1)}) !- length
+(select {r: (pcl_type_first v) from: pcl_t3}) !- type
+(update {r: (pcl_type_first v) from: pcl_t3}) !- type
+(select {v: v from: pcl_t3 where: (> (pcl_type_first v) 1)}) !- type
+(set pcl_len_only (fn [x] (let y (+ [1 2] [1 2 3])) (+ y x)))
+(set pcl_type_only (fn [x] (let z (+ x 'a)) (+ z x)))
+(select {r: (pcl_len_only v) from: pcl_t3}) !- length
+(select {r: (pcl_type_only v) from: pcl_t3}) !- type
+(set pcl_do_order (fn [x] (do (let y (+ [1 2] [1 2 3])) (let z (+ x 'a)) (+ z y))))
+(select {r: (pcl_do_order v) from: pcl_t3}) !- length
+
+;; Aliases of running/shift builtins must not bypass safety checks.
+(set pcl_run_sums sums)
+(set pcl_run_fn (fn [x] (let y x) (pcl_run_sums y)))
+(select {r: (pcl_run_fn v) from: pcl_t3}) !- type
+(set pcl_run_lag lag)
+(set pcl_lag_fn (fn [x] (let y x) (pcl_run_lag y)))
+(select {r: (pcl_lag_fn v) from: pcl_t3}) !- type
+
+;; 4. Non-inlinable closure capturing a vector falls back cleanly.
+(set pcl_vec_clo (do (let arr [10 20]) (fn [x] (+ x (first arr)))))
+(at (select {r: (pcl_vec_clo v) from: (table [v] (enlist [1 2 3]))}) 'r) -- [11 12 13]
+(at (select {v: v from: (table [v] (enlist [1 2 3])) where: (> (pcl_vec_clo v) 11)}) 'v) -- [2 3]
+
+;; 5. Allocation guards proving DAG lowering occurs (including dotted helpers
+;;    and acyclic helper chains past depth 16).
+(set pcl_big (table [v] (enlist (* 0.0001 (as 'F64 (til 10000))))))
+(set pcl_big_i (table [v] (enlist (til 10000))))
+(set mathh.zz (fn [x] (+ x 1)))
+(set _ (select {r: (pcl_cosh v) from: pcl_big}))
+(< (at (.mem.ts (select {r: (pcl_cosh v) from: pcl_big})) 'alloc-count) 500) -- true
+(set _ (select {v: v from: pcl_big where: (> (pcl_lift v) 1.2)}))
+(< (at (.mem.ts (select {v: v from: pcl_big where: (> (pcl_lift v) 1.2)})) 'alloc-count) 100) -- true
+(set _ (select {r: (mathh.zz v) from: pcl_big_i}))
+(< (at (.mem.ts (select {r: (mathh.zz v) from: pcl_big_i})) 'alloc-count) 500) -- true
+(set pcl_c0 (fn [x] (+ x 1)))
+(set pcl_c1 (fn [x] (pcl_c0 x))) (set pcl_c2 (fn [x] (pcl_c1 x)))
+(set pcl_c3 (fn [x] (pcl_c2 x))) (set pcl_c4 (fn [x] (pcl_c3 x)))
+(set pcl_c5 (fn [x] (pcl_c4 x))) (set pcl_c6 (fn [x] (pcl_c5 x)))
+(set pcl_c7 (fn [x] (pcl_c6 x))) (set pcl_c8 (fn [x] (pcl_c7 x)))
+(set pcl_c9 (fn [x] (pcl_c8 x))) (set pcl_c10 (fn [x] (pcl_c9 x)))
+(set pcl_c11 (fn [x] (pcl_c10 x))) (set pcl_c12 (fn [x] (pcl_c11 x)))
+(set pcl_c13 (fn [x] (pcl_c12 x))) (set pcl_c14 (fn [x] (pcl_c13 x)))
+(set pcl_c15 (fn [x] (pcl_c14 x))) (set pcl_c16 (fn [x] (pcl_c15 x)))
+(set pcl_c17 (fn [x] (pcl_c16 x)))
+(set _ (select {r: (pcl_c17 v) from: pcl_big_i}))
+(< (at (.mem.ts (select {r: (pcl_c17 v) from: pcl_big_i})) 'alloc-count) 200) -- true
+
+;; Nine doubling lets share DAG nodes; memoized safety walk keeps bulk execution.
+(set pcl_dbl9 (fn [x] (let a (+ x x)) (let b (+ a a)) (let c (+ b b)) (let d (+ c c)) (let e (+ d d)) (let f (+ e e)) (let g (+ f f)) (let h (+ g g)) (let i (+ h h)) (+ i 1)))
+(at (select {r: (pcl_dbl9 v) from: pcl_t3}) 'r) -- [513 1025 1537]
+(set _ (select {r: (pcl_dbl9 v) from: pcl_big_i}))
+(< (at (.mem.ts (select {r: (pcl_dbl9 v) from: pcl_big_i})) 'alloc-count) 200) -- true
+
+;; 6. Regressions from review task:4925.
+;; Single-statement (do (let ...) ...) helper must keep eager outer arg checks.
+(set pcl_do_drop (fn [x y] (do (let a (+ x 1)) (+ a 1))))
+(at (select {r: (pcl_do_drop v (+ v [1 2])) from: pcl_t3}) 'r) -- [3 4 5]
+(update {r: (pcl_do_drop v (+ v [1 2])) from: pcl_t3}) !- length
+(select {v: v from: pcl_t3 where: (> (pcl_do_drop v (+ v [1 2])) 2)}) !- length
+
+;; Shape-invariant type folding must not discard a failing argument.
+(set pcl_type_drop (fn [x y] (if (in (type y) ['i64 'I64]) (+ x 1) (+ x 2))))
+(select {v: v from: pcl_t3 where: (> (pcl_type_drop v (+ v [1 2])) 2)}) !- length
+(at (select {r: (pcl_type_drop v (+ v [1 2])) from: pcl_t3}) 'r) -- [2 3 4]
+(set pcl_type_drop2 (fn [x y] (let z (+ x 0)) (if (in (type y) ['i64 'I64]) (+ z 1) (+ z 2))))
+(select {v: v from: pcl_t3 where: (> (pcl_type_drop2 v (+ v [1 2])) 2)}) !- length
+(update {r: (pcl_type_drop2 v (+ v [1 2])) from: pcl_t3}) !- length
+
+;; Invalid 3-arg (let z val body) in lowered helpers must raise arity.
+(set pcl_bad_let3 (fn [x] (let y (+ x 1)) (let z (+ y 1) (+ z y))))
+(select {r: (pcl_bad_let3 v) from: pcl_t3}) !- arity
+(update {r: (pcl_bad_let3 v) from: pcl_t3}) !- arity
+(select {v: v from: pcl_t3 where: (> (pcl_bad_let3 v) 1)}) !- arity
+(set pcl_bad_let3_clo (do (let k 1) (fn [x] (let z (+ x k) (+ z x)))))
+(select {r: (pcl_bad_let3_clo v) from: pcl_t3}) !- arity
+(update {r: (pcl_bad_let3_clo v) from: pcl_t3}) !- arity
+(select {v: v from: pcl_t3 where: (> (pcl_bad_let3_clo v) 1)}) !- arity
+
+;; Literal-bool if arms skip unreachable missing names; reachable missing names raise name.
+(set pcl_if_true_missing (fn [x] (let a (+ x 1)) (+ a (if true x missing))))
+(at (select {r: (pcl_if_true_missing v) from: pcl_t3}) 'r) -- [3 5 7]
+(set pcl_if_false_missing (fn [x] (let a (+ x 1)) (+ a (if false missing x))))
+(at (select {r: (pcl_if_false_missing v) from: pcl_t3}) 'r) -- [3 5 7]
+(set pcl_missing_free (fn [x] (let a (+ x 1)) (+ a missing)))
+(select {r: (pcl_missing_free v) from: pcl_t3}) !- name
+(update {r: (pcl_missing_free v) from: pcl_t3}) !- name
+(select {v: v from: pcl_t3 where: (> (pcl_missing_free v) 1)}) !- name
+
+;; Taken literal-bool if arm keeps unconditional-use bulk lowering.
+(set pcl_if_lit_bulk (fn [x] (let y (+ x 1)) (if true (* y 2) (abs y))))
+(set _ (select {r: (pcl_if_lit_bulk v) from: pcl_big_i}))
+(< (at (.mem.ts (select {r: (pcl_if_lit_bulk v) from: pcl_big_i})) 'alloc-count) 500) -- true
+
+;; Regression for task:4961 Blocker 1: wrappers calling newly lowered helpers
+;; must still validate discarded eager arguments.
+(set pcl_wrap_h (fn [x] (let y (+ x 1)) (+ y 1)))
+(set pcl_wrap_w (fn [x z] (pcl_wrap_h x)))
+(update {r: (pcl_wrap_w v (+ v [1 2])) from: pcl_t3}) !- length
+(select {v: v from: pcl_t3 where: (> (pcl_wrap_w v (+ v [1 2])) 2)}) !- length
+(update {r: ((fn [x z] (pcl_wrap_h x)) v (+ v [1 2])) from: pcl_t3}) !- length
+(set _ (select {r: (pcl_wrap_w v (+ v 1)) from: pcl_big_i}))
+(< (at (.mem.ts (select {r: (pcl_wrap_w v (+ v 1)) from: pcl_big_i})) 'alloc-count) 500) -- true
+
+;; Regression for task:4961 Blocker 2: or-to-in rewrite must respect captured ==.
+(set pcl_or_gt (do (let == >) (fn [x] (or (== v 1) (== v 2)))))
+(at (select {v: v from: pcl_t3 where: (pcl_or_gt v)}) 'v) -- [2 3]
+
+;; Regression for task:4961 Blocker 3: membership helpers must respect closures.
+(set pcl_mem_s (table [v s] (list [1 2 3] ['a 'b 'c])))
+(set pcl_mem_ps (list "b" "c"))
+(set pcl_mem_clo (do (let pcl_mem_ps 'a) (fn [x] (in s pcl_mem_ps))))
+(at (select {v: v from: pcl_mem_s where: (pcl_mem_clo v)}) 'v) -- [1]
+(set pcl_mem_ps (list "a" "c"))
+(at (select {v: v from: pcl_mem_s where: (pcl_mem_clo v)}) 'v) -- [1]
+
+;; Regression for task:4961 Blocker 4: immediately invoked literal lambdas do
+;; not bypass the order-dependent operation guard.
+(set pcl_iife_sums (fn [x] (let y (+ x 1)) ((fn [z] (sums z)) y)))
+(set pcl_iife_lag (fn [x] (let y (+ x 1)) ((fn [z] (lag z)) y)))
+(set pcl_iife_deltas (fn [x] (let y (+ x 1)) ((fn [z] (deltas z)) y)))
+(select {r: (pcl_iife_sums v) from: pcl_t3}) !- type
+(select {r: (pcl_iife_lag v) from: pcl_t3}) !- type
+(select {r: (pcl_iife_deltas v) from: pcl_t3}) !- type
+
+;; Regression for task:4961 Blocker 5: newly lowered dynamic conditionals do
+;; not suppress evaluator errors in untaken arms.
+(set pcl_dyn_if_bad (fn [x] (let y (+ x 1)) (+ y (if (> x 0) 1 (+ x 's)))))
+(update {r: (pcl_dyn_if_bad v) from: pcl_t3}) !- type
+(select {v: v from: pcl_t3 where: (> (pcl_dyn_if_bad v) 0)}) !- type
+(set pcl_dyn_if_len (fn [x] (let y (+ x 1)) (+ y (if (> x 0) 1 (+ x [1 2])))))
+(update {r: (pcl_dyn_if_len v) from: pcl_t3}) !- length
+(select {v: v from: pcl_t3 where: (> (pcl_dyn_if_len v) 0)}) !- length
+
+;; Lowering may start in an actual or a folded arm, and still owes eager errors.
+(set pcl_first (fn [x z] x))
+(update {r: (pcl_first (pcl_wrap_h v) (+ v [1 2])) from: pcl_t3}) !- length
+(update {r: (pcl_first v (+ (pcl_wrap_h v) [1 2])) from: pcl_t3}) !- length
+(select {v: v from: pcl_t3 where: (> (pcl_first (pcl_wrap_h v) (+ v [1 2])) 2)}) !- length
+(set pcl_bad_tail (fn [x] (let y (+ x 1)) (+ y 's)))
+(set pcl_bad_wrap (fn [x z] (pcl_bad_tail x)))
+(update {r: (pcl_bad_wrap v (+ v [1 2])) from: pcl_t3}) !- length
+(set pcl_bad_order (fn [x] (let y (+ x 1)) (+ (+ y [1 2]) 's)))
+(update {r: (pcl_bad_order v) from: pcl_t3}) !- length
+(set pcl_fold_arity (fn [x] (if (in (type x) ['i64 'I64]) (let y (+ x 1) (+ y 1)) 0)))
+(update {r: (pcl_fold_arity v) from: pcl_t3}) !- arity
+(set pcl_fold_name (fn [x] (if (in (type x) ['i64 'I64]) (+ x missing) 0)))
+(select {r: (pcl_fold_name v) from: pcl_t3}) !- name
+
+;; Constructor and cast recognition must respect captured bindings.
+(set pcl_range_clo (do (let list (fn [a b] [2 3])) (fn [x] (within x (list 1 2)))))
+(at (select {v: v from: pcl_t3 where: (pcl_range_clo v)}) 'v) -- [2 3]
+(set pcl_fractional (table [v] (enlist [1.5 2.5 3.5])))
+(set pcl_cast_clo (do (let F64 'I64) (fn [x] (as F64 x))))
+(at (select {v: v from: pcl_fractional where: (> (pcl_cast_clo v) 2.2)}) 'v) -- [3.5]
+(set pcl_quote_clo (do (let quote (fn [x] 'I64)) (fn [x] (as (quote 'F64) x))))
+(at (select {v: v from: pcl_fractional where: (> (pcl_quote_clo v) 2.2)}) 'v) -- [3.5]
+(set pcl_quote_sum (fn [x] (let y (+ x 1)) (+ y (quote x))))
+(set pcl_saved_quote quote)
+(set quote sums)
+(select {r: (pcl_quote_sum v) from: pcl_t3}) !- type
+(set quote pcl_saved_quote)
+
+;; Speculative branches must include validation of later conditions.
+(set pcl_if_chain (fn [x] (let y (+ x 1)) (+ y (if (> x 0) 1 (> (+ x [1 2]) 0) 2 3))))
+(at (select {r: (pcl_if_chain v) from: pcl_t3}) 'r) -- [3 4 5]
+
+;; The wrapper result is outside its argument ranges.
+(set pcl_cmp (fn [x] (let y (+ x 1)) (> y 1)))
+(set pcl_cond (fn [x] (let y (+ x 1)) (if (> y 1) y 0)))
+(set pcl_mod (fn [x] (let y (+ x 1)) (% y 2)))
+(set pcl_wrap_cmp (fn [x] (pcl_cmp x)))
+(set pcl_wrap_cond (fn [x] (pcl_cond x)))
+(set pcl_wrap_mod (fn [x] (pcl_mod x)))
+(< (at (.mem.ts (select {r: (pcl_wrap_cmp v) from: pcl_big_i})) 'alloc-count) 500) -- true
+(< (at (.mem.ts (select {r: (pcl_wrap_cond v) from: pcl_big_i})) 'alloc-count) 500) -- true
+(< (at (.mem.ts (select {r: (pcl_wrap_mod v) from: pcl_big_i})) 'alloc-count) 500) -- true

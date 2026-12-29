@@ -721,6 +721,298 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
     return result;
 }
 
+/* ---- LIKE over a SYM column straight into a row selection ----
+ *
+ * A `where:` conjunct (like col pat), or (not (like col pat)), over a flat
+ * SYM column: the rows a selection keeps (or every row) are tested and
+ * the passing ones written into the selection's builders by the workers,
+ * morsel by morsel, so neither a BOOL of the table's rows nor a second
+ * pass over it (ray_rowsel_from_pred / ray_rowsel_refine, serial) is made.
+ * A MIX morsel is walked by its index list.  Each morsel's codes not yet
+ * resolved are resolved together: their index blocks, then their records,
+ * are asked for ahead of the matching, so the misses of a batch overlap
+ * instead of one dependent chain a code.  The selection is the one the
+ * BOOL path builds from the same answers, byte for byte. */
+
+/* Selections ray_like_sym_sel built ((.sys.mem)'s like-sel-runs), and the
+ * route's switch: RAY_LIKE_SEL=0 (tests) leaves every like to the BOOL
+ * path. */
+static _Atomic(int64_t) ray_like_sel_runs_ctr = 0;
+int64_t ray_string_like_sel_runs(void) {
+    return atomic_load_explicit(&ray_like_sel_runs_ctr, memory_order_relaxed);
+}
+
+#define LIKE_LUT_PENDING 4      /* lut: in a batch of a worker, not yet published */
+#define LIKE_BATCH       32     /* entries located, then matched, together */
+
+/* Entry sid's answer, read now, published in the LUT. */
+static uint8_t like_entry_match(const like_rows_ctx_t* x, uint64_t sid) {
+    const char* sp = NULL;
+    size_t sl = 0;
+    if (x->raw_ok && (int64_t)sid < x->raw.count) {
+        sp = ray_sym_domain_raw_str(&x->raw, (int64_t)sid, &sl);
+    } else {
+        ray_t* str = x->sym_strings ? x->sym_strings[sid]
+                                    : ray_sym_domain_str(x->dom, (int64_t)sid);
+        if (str) { sp = ray_str_ptr(str); sl = ray_str_len(str); }
+    }
+    uint8_t m = x->empty_match;
+    if (sp)
+        m = (x->use_simple ? ray_glob_match_compiled(x->pc, sp, sl)
+                           : ray_glob_match(sp, sl, x->pat_str, x->pat_len)) ? 1 : 0;
+    __atomic_store_n(&x->lut[sid], (uint8_t)(m + 1), __ATOMIC_RELAXED);
+    return m;
+}
+
+/* Whether a string of sl bytes is answered by its length alone. */
+static inline bool like_len_decides(const like_rows_ctx_t* x, size_t sl) {
+    if (!x->use_simple) return false;
+    switch (x->pc->shape) {
+    case RAY_GLOB_SHAPE_ANY:   return true;
+    case RAY_GLOB_SHAPE_EXACT: return sl != x->pc->lit_len;
+    default:                   return sl < x->pc->lit_len;
+    }
+}
+
+/* Resolves the entries sids[0, k) (all below dict_n, each once), and
+ * publishes their answers: from a plain FILE dictionary a batch at a time
+ * (index blocks asked for, then the records the lengths do not decide,
+ * then matched); any other entry one by one. */
+static void like_sel_resolve(const like_rows_ctx_t* x, const uint32_t* sids, uint32_t k) {
+    if (!x->raw_ok || x->raw.z || !x->raw.ib) {
+        for (uint32_t j = 0; j < k; j++) like_entry_match(x, sids[j]);
+        return;
+    }
+    const ray_sym_domain_raw_t* r = &x->raw;
+    const char* sp[LIKE_BATCH];
+    uint32_t sl[LIKE_BATCH];
+    for (uint32_t b0 = 0; b0 < k; b0 += LIKE_BATCH) {
+        const uint32_t bn = k - b0 < LIKE_BATCH ? k - b0 : LIKE_BATCH;
+        const uint32_t* q = sids + b0;
+        for (uint32_t j = 0; j < bn; j++)
+            if ((int64_t)q[j] < r->count) __builtin_prefetch(&r->ib[q[j] / RAY_SYM_INDEX_STRIDE]);
+        for (uint32_t j = 0; j < bn; j++) {
+            sp[j] = NULL;
+            if ((int64_t)q[j] >= r->count) continue;
+            sp[j] = ray_sym_domain_raw_loc(r, q[j], &sl[j]);
+            if (sl[j] == 65535 || !like_len_decides(x, sl[j])) {
+                __builtin_prefetch(sp[j] - 4);
+                if (sl[j] > 60) __builtin_prefetch(sp[j] + 60);
+            }
+        }
+        for (uint32_t j = 0; j < bn; j++) {
+            if (!sp[j]) { like_entry_match(x, q[j]); continue; }
+            uint32_t l = sl[j];
+            if (l == 65535) memcpy(&l, sp[j] - 4, 4);
+            uint8_t m = (x->use_simple ? ray_glob_match_compiled(x->pc, sp[j], l)
+                                       : ray_glob_match(sp[j], l, x->pat_str, x->pat_len)) ? 1 : 0;
+            __atomic_store_n(&x->lut[q[j]], (uint8_t)(m + 1), __ATOMIC_RELAXED);
+        }
+    }
+}
+
+typedef struct {
+    like_rows_ctx_t   x;            /* the LUT, the dictionary, the pattern */
+    const uint8_t*    sflg;         /* the selection refined, or NULL: every row */
+    const uint32_t*   soffs;
+    const uint16_t*   sidx;
+    rowsel_builder_t* b;            /* one a task, over its segments */
+    uint32_t          nb;
+    int64_t           nrows, n_segs;
+    uint8_t           neg;          /* (not (like ...)) */
+    uint8_t           mark;         /* sweep pass 1: only mark the codes named */
+} like_sel_ctx_t;
+
+static void like_sel_task(const like_sel_ctx_t* c, uint32_t t) {
+    const like_rows_ctx_t* x = &c->x;
+    const int64_t s0 = c->n_segs * t / c->nb, s1 = c->n_segs * (t + 1) / c->nb;
+    rowsel_builder_t* sb = c->mark ? NULL : &c->b[t];
+    const uint64_t dict_n = x->dict_n;
+    uint8_t* lut = x->lut;
+    uint32_t codes[RAY_MORSEL_ELEMS], pend[RAY_MORSEL_ELEMS];
+    uint16_t keep[RAY_MORSEL_ELEMS];
+    uint8_t ans[RAY_MORSEL_ELEMS];
+    for (int64_t seg = s0; seg < s1; seg++) {
+        const uint32_t ls = (uint32_t)(seg - s0);
+        const int64_t lo = seg * RAY_MORSEL_ELEMS;
+        const int64_t n = c->nrows - lo < RAY_MORSEL_ELEMS ? c->nrows - lo : RAY_MORSEL_ELEMS;
+        const uint8_t f = c->sflg ? c->sflg[seg] : RAY_SEL_ALL;
+        if (f == RAY_SEL_NONE) { if (sb) rowsel_emit_uniform(sb, ls, 0, n); continue; }
+        const uint16_t* lix = NULL;
+        uint32_t cnt = (uint32_t)n;
+        if (f == RAY_SEL_MIX) {
+            lix = c->sidx + c->soffs[seg];
+            cnt = c->soffs[seg + 1] - c->soffs[seg];
+        }
+        /* the codes of the rows tested; one past the dictionary for an
+         * unknown one */
+#define LIKE_SEL_CODES(T) do {                                                  \
+            const T* d = (const T*)x->base + lo;                                  \
+            for (uint32_t i = 0; i < cnt; i++) {                                  \
+                uint64_t v = (uint64_t)d[lix ? lix[i] : i];                       \
+                codes[i] = v < dict_n ? (uint32_t)v : (uint32_t)dict_n;           \
+            }                                                                     \
+        } while (0)
+        switch (x->sym_w) {
+        case RAY_SYM_W8:  LIKE_SEL_CODES(uint8_t);  break;
+        case RAY_SYM_W16: LIKE_SEL_CODES(uint16_t); break;
+        case RAY_SYM_W32: LIKE_SEL_CODES(uint32_t); break;
+        default:          LIKE_SEL_CODES(int64_t);  break;
+        }
+#undef LIKE_SEL_CODES
+        if (c->mark) {
+            /* as like_rows_resolve's mark: the file's entries only */
+            for (uint32_t i = 0; i < cnt; i++) {
+                const uint32_t sid = codes[i];
+                if ((int64_t)sid < x->raw.count && __atomic_load_n(&lut[sid], __ATOMIC_RELAXED) == 0)
+                    __atomic_store_n(&lut[sid], (uint8_t)3, __ATOMIC_RELAXED);
+            }
+            continue;
+        }
+        /* each row's answer from the LUT, one load a row; a row whose
+         * entry is not resolved waits (2), and its entry, if no one has
+         * it yet, joins the batch */
+        uint32_t k = 0, nw = 0;
+        for (uint32_t i = 0; i < cnt; i++) {
+            const uint32_t sid = codes[i];
+            if (sid >= dict_n) { ans[i] = x->empty_match; continue; }
+            const uint8_t st = __atomic_load_n(&lut[sid], __ATOMIC_RELAXED);
+            if (st == 1 || st == 2) { ans[i] = (uint8_t)(st - 1); continue; }
+            if (st == 0) {
+                __atomic_store_n(&lut[sid], (uint8_t)LIKE_LUT_PENDING, __ATOMIC_RELAXED);
+                pend[k++] = sid;
+            }
+            ans[i] = 2;
+            nw++;
+        }
+        if (k) like_sel_resolve(x, pend, k);
+        /* the rows that waited; an entry another worker has pending is
+         * resolved here too (the same answer) */
+        for (uint32_t i = 0; nw && i < cnt; i++) {
+            if (ans[i] != 2) continue;
+            const uint8_t st = __atomic_load_n(&lut[codes[i]], __ATOMIC_RELAXED);
+            ans[i] = (st == 1 || st == 2) ? (uint8_t)(st - 1) : like_entry_match(x, codes[i]);
+            nw--;
+        }
+        /* the rows that pass */
+        uint32_t kp = 0;
+        for (uint32_t i = 0; i < cnt; i++) {
+            keep[kp] = lix ? lix[i] : (uint16_t)i;
+            kp += (uint32_t)(ans[i] ^ c->neg);
+        }
+        rowsel_emit_list(sb, ls, keep, kp, n);
+    }
+}
+
+static void like_sel_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)worker_id;
+    for (int64_t t = start; t < end; t++) like_sel_task((const like_sel_ctx_t*)vctx, (uint32_t)t);
+}
+
+/* (like input pat_v), or its negation when `neg`, over a flat SYM vector,
+ * as the selection of the rows `sel` keeps (NULL: every row) that pass:
+ * the selection ray_rowsel_refine (ray_rowsel_from_pred without `sel`)
+ * builds from ray_like_vec's answer.  Returns it; NULL with *all_pass set
+ * when every row passes; NULL without: not this kernel's input (the
+ * caller's BOOL path runs); or an owned error (oom, cancel).  Borrows
+ * every argument: input a SYM column of the table's rows (nrows > 0),
+ * pat_v a string and sel a selection over the rows (exec_like_selection,
+ * its one caller, checks); `par`: the pool runs the tasks. */
+static ray_t* ray_like_sym_sel(ray_t* input, ray_t* pat_v, ray_t* sel, bool neg, bool par,
+                               bool* all_pass) {
+    *all_pass = false;
+    const int64_t nrows = input->len;
+
+    const char* pat_str = ray_str_ptr(pat_v);
+    size_t pat_len = ray_str_len(pat_v);
+    ray_glob_compiled_t pc = ray_glob_compile(pat_str, pat_len);
+    bool use_simple = pc.shape != RAY_GLOB_SHAPE_NONE;
+    uint8_t empty_match = (use_simple ? ray_glob_match_compiled(&pc, "", 0)
+                                      : ray_glob_match("", 0, pat_str, pat_len)) ? 1 : 0;
+
+    struct ray_sym_domain_s* dom = ray_sym_vec_domain(input);
+    ray_t** sym_strings = NULL;
+    uint32_t dict_n = 0;
+    if (dom == ray_sym_runtime_domain()) {
+        dom = NULL;
+        ray_sym_strings_borrow(&sym_strings, &dict_n);
+    } else {
+        int64_t dn = ray_sym_domain_count(dom);
+        dict_n = (dn > 0 && dn <= (int64_t)UINT32_MAX) ? (uint32_t)dn : 0;
+    }
+    if (dict_n == 0) return NULL;
+    ray_t* lut_hdr = NULL;
+    uint8_t* lut = (uint8_t*)scratch_calloc(&lut_hdr, (size_t)dict_n);
+    if (!lut) return NULL;
+
+    like_sel_ctx_t c = {
+        .x = {
+            .base = ray_data(input), .lut = lut, .dict_n = (uint64_t)dict_n,
+            .sym_w = (int)(input->attrs & RAY_SYM_W_MASK),
+            .sym_strings = sym_strings, .dom = dom,
+            .pc = &pc, .use_simple = use_simple,
+            .pat_str = pat_str, .pat_len = pat_len,
+            .empty_match = empty_match,
+        },
+        .nrows = nrows,
+        .n_segs = (nrows + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS,
+        .neg = neg ? 1 : 0,
+    };
+    if (sel) {
+        c.sflg  = ray_rowsel_flags(sel);
+        c.soffs = ray_rowsel_offsets(sel);
+        c.sidx  = ray_rowsel_idx(sel);
+        c.x.sel_flg = c.sflg; c.x.sel_offs = c.soffs; c.x.sel_idx = c.sidx;
+        c.x.sel_n_segs = ray_rowsel_meta(sel)->n_segs;
+    }
+    const int64_t work = sel ? ray_rowsel_meta(sel)->total_pass : nrows;
+    c.x.raw_ok = dom ? ray_sym_domain_raw_pin(dom, &c.x.raw) : false;
+    ray_pool_t* pool = ray_pool_get();
+    const uint64_t skips = ray_pool_skips(pool);
+    /* A cold FILE dictionary: as ray_like_vec, the codes the rows name
+     * are marked and resolved in dictionary order first. */
+    bool sweep = c.x.raw_ok && dict_n >= 65536 && work >= LIKE_SWEEP_MIN_ROWS &&
+                 ray_sym_domain_raw_cold_rows(&c.x.raw, input, NULL, nrows);
+    if (c.x.raw_ok && !sweep) ray_sym_domain_raw_want_blind(&c.x.raw, work);
+    /* tasks over contiguous segment ranges, one builder each: eight a
+     * worker, as the first-seen entries cost far more than the rest */
+    int64_t ntask = par ? (int64_t)ray_pool_total_workers(pool) * 8 : 1;
+    if (ntask > c.n_segs) ntask = c.n_segs;
+    c.nb = (uint32_t)(ntask > 0 ? ntask : 1);
+    if (sweep) {
+        c.mark = 1;
+        if (par) ray_pool_dispatch_n(pool, like_sel_fn, &c, c.nb);
+        else like_sel_fn(&c, 0, 0, c.nb);
+        c.mark = 0;
+        ray_sym_domain_raw_want_lut(&c.x.raw, lut, 3, (int64_t)dict_n);
+        if (par) ray_pool_dispatch_grain(pool, like_sweep_fn, &c.x, dict_n, 8 * RAY_MORSEL_ELEMS);
+        else like_sweep_fn(&c.x, 0, 0, dict_n);
+    }
+    ray_t* out = NULL;
+    c.b = (rowsel_builder_t*)ray_alloc_raw((size_t)c.nb * sizeof(rowsel_builder_t));
+    if (!c.b) { out = ray_error("oom", NULL); goto done; }
+    rowsel_builders_init(c.b, c.nb, c.n_segs, 0);
+    atomic_fetch_add_explicit(&ray_like_sel_runs_ctr, 1, memory_order_relaxed);
+    if (par) ray_pool_dispatch_n(pool, like_sel_fn, &c, c.nb);
+    else like_sel_fn(&c, 0, 0, c.nb);
+    out = rowsel_builder_finish(c.b, c.nb, nrows);
+    ray_free_raw(c.b);
+    if (ray_pool_skipped(pool, skips)) {
+        if (out) ray_rowsel_release(out);
+        out = ray_error("cancel", NULL);
+    } else if (!out) {
+        out = ray_error("oom", NULL);
+    } else if (ray_rowsel_meta(out)->total_pass == nrows) {
+        ray_rowsel_release(out);
+        out = NULL;
+        *all_pass = true;
+    }
+done:
+    if (c.x.raw_ok) ray_sym_domain_raw_unpin(dom);
+    scratch_free(lut_hdr);
+    return out;
+}
+
 static ray_t* exec_like_with(ray_graph_t* g, ray_t* input, ray_t* pat_v);
 
 /* ---- LIKE over a generation-2 STR column, a vector at a time (#1645) ----
@@ -840,6 +1132,7 @@ static bool like_enc_dict_only(const ray_enccol_t* e) {
         if (rows > RAY_ENC_CHUNK) rows = RAY_ENC_CHUNK;
         int nv = (int)((rows + RAY_ENC_VEC - 1) / RAY_ENC_VEC);
         const ray_enc_desc_t* d = ray_enccol_descs(e, c);
+        if (!d) return false;                       /* the vector read reports it */
         for (int j = 0; j < nv; j++)
             if (d[j].encoding != RAY_ENC_STR_DICT && d[j].encoding != RAY_ENC_CONST) return false;
     }
@@ -1011,6 +1304,49 @@ ray_t* exec_like(ray_graph_t* g, ray_op_t* op) {
     ray_t* input = exec_like_input(g, op_child(g, op, 0));
     ray_t* pat_v = exec_node(g, op_child(g, op, 1));
     return exec_like_with(g, input, pat_v);
+}
+
+ray_t* exec_like_selection(ray_graph_t* g, ray_op_t* op, ray_t* sel, bool* all_pass) {
+    *all_pass = false;
+    bool neg = false;
+    while (op && op->opcode == OP_ALIAS && op->arity == 1) op = op_child(g, op, 0);
+    if (op && op->opcode == OP_NOT && op->arity == 1) {
+        neg = true;
+        op = op_child(g, op, 0);
+        while (op && op->opcode == OP_ALIAS && op->arity == 1) op = op_child(g, op, 0);
+    }
+    if (!op || op->opcode != OP_LIKE) return NULL;
+    ray_t* st = NULL;
+    int64_t ssym = 0;
+    ray_op_t* pop = op_child(g, op, 1);
+    if (op->arity != 2 || !pop || pop->opcode != OP_CONST ||
+        !like_scan_col(g, op_child(g, op, 0), &st, &ssym) || st != g->table)
+        return NULL;
+    ray_col_meta_t cm;
+    if (!ray_table_col_meta(st, ssym, &cm) || !RAY_IS_SYM(cm.type)) return NULL;
+    {
+        const char* e = getenv("RAY_LIKE_SEL");
+        if (e && e[0] == '0') return NULL;
+    }
+    /* With no worker and no selection to walk, the BOOL path's pass and
+     * count cost less than building the selection (a count over 20M rows
+     * of 1M distinct symbols: 84 against 90 ms). */
+    const int64_t nrows = ray_table_nrows(g->table);
+    const bool par = ray_pool_par_dispatch_ok(ray_pool_get(), nrows, LIKE_PAR_MIN_ROWS_SYM);
+    if (nrows <= 0 || (!par && !sel)) return NULL;
+    /* the declines that need no column come first: a decline leaves the
+     * caller to evaluate the predicate, the column again */
+    ray_t* pat = exec_node(g, pop);
+    if (!pat || RAY_IS_ERR(pat)) return pat;
+    if (pat->type != -RAY_STR) { ray_release(pat); return NULL; }
+    ray_t* input = exec_like_input(g, op_child(g, op, 0));
+    if (!input || RAY_IS_ERR(input)) { ray_release(pat); return input; }
+    ray_t* r = NULL;
+    if (input->len == nrows)
+        r = ray_like_sym_sel(input, pat, sel, neg, par, all_pass);
+    ray_release(input);
+    ray_release(pat);
+    return r;
 }
 
 /* exec_like over its evaluated operands; consumes both. */
@@ -2920,6 +3256,16 @@ typedef struct {
      * programs' roots (p their nodes joined), one slot each */
     int            nb;
     struct sc_bslot_s* bs;
+    /* a streamed select's memo of the program (ray_str_code_memo_open):
+     * its value of each code [0, mdn) some chunk evaluated (mdone), a byte
+     * as vals keeps it or an I64 as an I16 or I32 (mw bytes, the type's
+     * least value its null); a value an I16 cannot hold that an I32 can
+     * asks for the wider form (mwide) */
+    uint64_t*      mdone;
+    void*          mvals;
+    int64_t        mdn;
+    int            mw;
+    _Atomic(int)   mwide;
 } sc_run_t;
 
 /* One program of a batch sweep: its root in the joined nodes, how its value
@@ -2977,6 +3323,28 @@ static void sc_mark_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
 }
 
 #define SC_BATCH_MAX 16
+/* An I64 value v as a streamed select's memo keeps it in mw (2 or 4)
+ * bytes, the type's least value its null: whether it can. */
+static inline bool sc_memo_fits(int64_t v, int mw) {
+    return v == NULL_I64 || (mw == 2 ? v > INT16_MIN && v <= INT16_MAX : v > INT32_MIN && v <= INT32_MAX);
+}
+
+/* the entries evaluated (a program's value of one code), and the values a
+ * streamed select's memo gave instead */
+static _Atomic(int64_t) ray_string_str_code_evals_ctr = 0;
+static _Atomic(int64_t) ray_string_str_code_memo_hits_ctr = 0;
+static void sc_count(int64_t evals, int64_t hits) {
+    if (evals) atomic_fetch_add_explicit(&ray_string_str_code_evals_ctr, evals, memory_order_relaxed);
+    if (hits) atomic_fetch_add_explicit(&ray_string_str_code_memo_hits_ctr, hits, memory_order_relaxed);
+}
+
+/* The marked codes of words [w_lo, w_hi) the memo holds no value of. */
+static int64_t sc_memo_new(const sc_run_t* c, int64_t w_lo, int64_t w_hi) {
+    int64_t n = 0, mw = (c->mdn + 63) >> 6;
+    for (int64_t w = w_lo; w < w_hi; w++)
+        n += __builtin_popcountll(c->bits[w] & ~(w < mw ? c->mdone[w] : 0));
+    return n;
+}
 
 /* sc_sweep_fn of a batch: each marked entry read once, every program's
  * value of it written to its slot, kept as sc_sweep_fn keeps a single
@@ -2985,6 +3353,7 @@ static void sc_bsweep(sc_run_t* c, sc_eval_t* e, int64_t w_lo, int64_t w_hi) {
     const int nb = c->nb;
     int64_t mn[SC_BATCH_MAX], mx[SC_BATCH_MAX];
     bool nul[SC_BATCH_MAX];
+    int64_t evals = 0;
     for (int j = 0; j < nb; j++) { mn[j] = INT64_MAX; mx[j] = INT64_MIN; nul[j] = false; }
     for (int64_t w = w_lo; w < w_hi; w++) {
         if (((w - w_lo) & 63) == 0 && pool_cancelled(c->pool)) break;
@@ -2995,6 +3364,7 @@ static void sc_bsweep(sc_run_t* c, sc_eval_t* e, int64_t w_lo, int64_t w_hi) {
             e->code = w * 64 + __builtin_ctzll(bits);
             e->have = false;
             e->epoch++;
+            evals += nb;
             for (int j = 0; j < nb; j++) {
                 const sc_bslot_t* b = &c->bs[j];
                 if (b->vw == 1) {
@@ -3010,6 +3380,7 @@ static void sc_bsweep(sc_run_t* c, sc_eval_t* e, int64_t w_lo, int64_t w_hi) {
         }
         if (e->oom) break;
     }
+    sc_count(evals, 0);
     for (int j = 0; j < nb; j++) {
         sc_bslot_t* b = &c->bs[j];
         if (nul[j]) atomic_store_explicit(&b->vnull, 1, memory_order_relaxed);
@@ -3044,6 +3415,7 @@ static void sc_sweep_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
         int64_t first = w_lo * 64, last = w_hi * 64;
         if (last > c->raw.count) last = c->raw.count;
         int64_t need = (int64_t)c->prefix[w_hi] - (int64_t)c->prefix[w_lo];
+        if (c->mdone) need = sc_memo_new(c, w_lo, w_hi);
         int64_t kl = first / RAY_SYM_INDEX_STRIDE, kh = last > first ? (last - 1) / RAY_SYM_INDEX_STRIDE + 1 : kl;
         if (last > first && need * 32 >= last - first && kh * RAY_SYM_INDEX_STRIDE < c->raw.count)
             ray_vm_advise_willneed((void*)(c->raw.map + c->raw.ib[kl].off),
@@ -3055,15 +3427,32 @@ static void sc_sweep_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
         sc_bsweep(c, e, w_lo, w_hi);
         goto swept;
     }
+    int64_t evals = 0, hits = 0;
     for (int64_t w = w_lo; w < w_hi; w++) {
         if (((w - w_lo) & 63) == 0 && pool_cancelled(c->pool)) break;
         uint64_t bits = c->bits[w];
         if (!bits) continue;
         int64_t k = (int64_t)c->prefix[w] - c->r0;
+        /* the codes of the word a memo holds: their values from there (the
+         * task's words are its own, in the memo's done bits too) */
+        uint64_t held = c->mdone && w * 64 < c->mdn ? c->mdone[w] & bits : 0;
         for (; bits; bits &= bits - 1, k++) {
-            e->code = w * 64 + __builtin_ctzll(bits);
+            int b = __builtin_ctzll(bits);
+            e->code = w * 64 + b;
+            if (held >> b & 1) {
+                hits++;
+                if (c->vw == 1) { ((uint8_t*)c->vals)[k] = ((const uint8_t*)c->mvals)[e->code]; continue; }
+                int64_t v;
+                if (c->mw == 2) { int16_t x = ((const int16_t*)c->mvals)[e->code]; v = x == INT16_MIN ? NULL_I64 : x; }
+                else            { int32_t x = ((const int32_t*)c->mvals)[e->code]; v = x == INT32_MIN ? NULL_I64 : x; }
+                ((int64_t*)c->vals)[k] = v;
+                if (v == NULL_I64) any_null = true;
+                else { if (v < mn) mn = v; if (v > mx) mx = v; }
+                continue;
+            }
             e->have = false;
             e->epoch++;
+            evals++;
             if (c->vw == 1) {
                 uint8_t v;
                 if (p->chain) {
@@ -3076,15 +3465,31 @@ static void sc_sweep_fn(void* vctx, uint32_t wid, int64_t lo, int64_t hi) {
                     v = sc_bool(e, p->roots[0]) ? 1 : 0;
                 }
                 ((uint8_t*)c->vals)[k] = v;
+                if (c->mdone && e->code < c->mdn && !e->oom) {
+                    ((uint8_t*)c->mvals)[e->code] = v;
+                    c->mdone[w] |= (uint64_t)1 << b;
+                }
             } else {
                 int64_t v = sc_int(e, p->roots[0]);
                 ((int64_t*)c->vals)[k] = v;
                 if (v == NULL_I64) any_null = true;
                 else { if (v < mn) mn = v; if (v > mx) mx = v; }
+                /* a value the memo's form cannot hold is evaluated again
+                 * in each chunk (one an I32 holds: until it is widened) */
+                if (c->mdone && e->code < c->mdn && !e->oom) {
+                    if (sc_memo_fits(v, c->mw)) {
+                        if (c->mw == 2) ((int16_t*)c->mvals)[e->code] = v == NULL_I64 ? INT16_MIN : (int16_t)v;
+                        else            ((int32_t*)c->mvals)[e->code] = v == NULL_I64 ? INT32_MIN : (int32_t)v;
+                        c->mdone[w] |= (uint64_t)1 << b;
+                    } else if (c->mw == 2 && sc_memo_fits(v, 4)) {
+                        atomic_store_explicit(&c->mwide, 1, memory_order_relaxed);
+                    }
+                }
             }
         }
         if (e->oom) break;
     }
+    sc_count(evals, hits);
     if (e->oom) atomic_store_explicit(&c->voom, 1, memory_order_relaxed);
     if (any_null) atomic_store_explicit(&c->vnull, 1, memory_order_relaxed);
     if (mn != INT64_MAX) {
@@ -3526,6 +3931,151 @@ out:
     scratch_free(ph_hdr);
 }
 
+/* ---- a streamed select's memo: each program's values by code ----
+ *
+ * A streamed group-by (select_stream_group) runs its inner select chunk by
+ * chunk, and each chunk's run of a program marks the codes its rows use
+ * and sweeps them: a code its rows share with earlier chunks — a popular
+ * string — is read and evaluated again in every chunk.  The stream opens a
+ * memo before its first chunk (ray_str_code_memo_open): a program's run
+ * keeps there the value of each code it evaluated, by code, with a bit a
+ * code evaluated, and evaluates only the codes no earlier chunk did — the
+ * rest take their values from the memo, the rows as before.  A value
+ * depends on its code's string alone, so it is kept by the program and the
+ * domain, whatever column or plan named them.  At most the room the
+ * stream gives (a program's entry: a byte a code of its domain, or for an
+ * I64 value two, an I16, widened to an I32 once a value needs it and the
+ * room allows; a value its form cannot hold is evaluated again in each
+ * chunk), and a bit a code; a program past it runs chunk by chunk as
+ * before.
+ * Only within the stream: the close frees it, nothing outlives the query. */
+#define SC_MEMO_MAX 16
+
+typedef struct {
+    uint8_t*  key;             /* the program and its output type (sc_prog_key) */
+    int64_t   key_len;
+    ray_t*    key_hdr;
+    struct ray_sym_domain_s* dom;   /* retained */
+    int64_t   dn;              /* the codes it covers, [0, dn) */
+    uint8_t   vw;              /* the program's value: 1 (a byte) or 8 (an I64) */
+    uint8_t   mw;              /* its form here: a byte, or an I64 as an I16 (2) or I32 (4) */
+    uint64_t* done;            /* [(dn + 63) / 64] the codes evaluated */
+    ray_t*    d_hdr;
+    void*     vals;            /* [dn] their values */
+    ray_t*    v_hdr;
+    int64_t   bytes;
+} sc_ment_t;
+
+typedef struct {
+    ray_t*    hdr;
+    int64_t   room, used;
+    int       ne;
+    sc_ment_t e[SC_MEMO_MAX];
+} sc_memo_t;
+
+static _Thread_local sc_memo_t* g_sc_memo;   /* the open stream's (the thread that runs it) */
+static _Atomic(int64_t) ray_string_str_code_memo_bytes_ctr = 0;
+
+int64_t ray_string_str_code_evals(void) {
+    return atomic_load_explicit(&ray_string_str_code_evals_ctr, memory_order_relaxed);
+}
+int64_t ray_string_str_code_memo_hits(void) {
+    return atomic_load_explicit(&ray_string_str_code_memo_hits_ctr, memory_order_relaxed);
+}
+int64_t ray_string_str_code_memo_bytes(void) {
+    return atomic_load_explicit(&ray_string_str_code_memo_bytes_ctr, memory_order_relaxed);
+}
+
+static void sc_ment_free(sc_ment_t* m) {
+    if (m->v_hdr) scratch_free(m->v_hdr);
+    if (m->d_hdr) scratch_free(m->d_hdr);
+    if (m->key_hdr) scratch_free(m->key_hdr);
+    if (m->dom) ray_sym_domain_release(m->dom);
+    memset(m, 0, sizeof *m);
+}
+
+void* ray_str_code_memo_open(int64_t room) {
+    void* tok = g_sc_memo;
+    ray_t* hdr = NULL;
+    sc_memo_t* m = room > 0 ? (sc_memo_t*)scratch_calloc(&hdr, sizeof *m) : NULL;
+    if (m) { m->hdr = hdr; m->room = room; }
+    g_sc_memo = m;
+    return tok;
+}
+
+void ray_str_code_memo_close(void* tok) {
+    sc_memo_t* m = g_sc_memo;
+    if (m) {
+        if (m->ne && ray_env_flag("RAY_SYM_TRACE"))
+            ray_esc_fprintf(stderr, "str code memo: %d programs, %lld bytes of %lld\n", m->ne,
+                            (long long)m->used, (long long)m->room);
+        for (int i = 0; i < m->ne; i++) sc_ment_free(&m->e[i]);
+        atomic_fetch_sub_explicit(&ray_string_str_code_memo_bytes_ctr, m->used, memory_order_relaxed);
+        scratch_free(m->hdr);
+    }
+    g_sc_memo = (sc_memo_t*)tok;
+}
+
+/* The open memo's entry of program p (values `vw` bytes wide) over domain
+ * dom of dn codes: the one kept, or a new one within the room; NULL when
+ * no memo is open or it has no room for one. */
+static sc_ment_t* sc_memo_entry(const sc_prog_t* p, int8_t out_type, int vw, struct ray_sym_domain_s* dom,
+                                int64_t dn) {
+    sc_memo_t* M = g_sc_memo;
+    if (!M) return NULL;
+    uint8_t kb[4096];
+    int64_t kl = sc_prog_key(p, out_type, kb, (int64_t)sizeof kb);
+    if (kl < 0) return NULL;
+    for (int i = 0; i < M->ne; i++) {
+        sc_ment_t* m = &M->e[i];
+        if (m->dom == dom && m->vw == vw && m->key_len == kl && memcmp(m->key, kb, (size_t)kl) == 0) return m;
+    }
+    int64_t words = (dn + 63) >> 6, mw = vw == 1 ? 1 : 2;
+    int64_t bytes = words * 8 + dn * mw + kl;
+    if (M->ne >= SC_MEMO_MAX || bytes > M->room - M->used) return NULL;
+    sc_ment_t* m = &M->e[M->ne];
+    m->key = (uint8_t*)scratch_alloc(&m->key_hdr, (size_t)kl);
+    m->done = m->key ? (uint64_t*)scratch_calloc(&m->d_hdr, (size_t)words * 8) : NULL;
+    m->vals = m->done ? scratch_alloc(&m->v_hdr, (size_t)(dn * mw)) : NULL;
+    if (!m->vals) { sc_ment_free(m); return NULL; }
+    memcpy(m->key, kb, (size_t)kl);
+    m->key_len = kl;
+    ray_sym_domain_retain(dom);
+    m->dom = dom;
+    m->dn = dn;
+    m->vw = (uint8_t)vw;
+    m->mw = (uint8_t)mw;
+    m->bytes = bytes;
+    M->used += bytes;
+    M->ne++;
+    atomic_fetch_add_explicit(&ray_string_str_code_memo_bytes_ctr, bytes, memory_order_relaxed);
+    return m;
+}
+
+/* Entry m's I64 values as I32s, within the open memo's room (a value an
+ * I16 could not hold asked for it): the values kept so far carried over.
+ * As they were when there is no room. */
+static void sc_memo_widen(sc_ment_t* m) {
+    sc_memo_t* M = g_sc_memo;
+    if (!M || m->mw != 2 || m->dn * 2 > M->room - M->used) return;
+    ray_t* hdr = NULL;
+    int32_t* v = (int32_t*)scratch_alloc(&hdr, (size_t)(m->dn * 4));
+    if (!v) return;
+    const int16_t* o = (const int16_t*)m->vals;
+    for (int64_t w = 0, words = (m->dn + 63) >> 6; w < words; w++)
+        for (uint64_t bits = m->done[w]; bits; bits &= bits - 1) {
+            int64_t i = w * 64 + __builtin_ctzll(bits);
+            v[i] = o[i] == INT16_MIN ? INT32_MIN : o[i];
+        }
+    scratch_free(m->v_hdr);
+    m->v_hdr = hdr;
+    m->vals = v;
+    m->mw = 4;
+    m->bytes += m->dn * 2;
+    M->used += m->dn * 2;
+    atomic_fetch_add_explicit(&ray_string_str_code_memo_bytes_ctr, m->dn * 2, memory_order_relaxed);
+}
+
 /* Program p over the column it reads: the codes the rows name marked and
  * swept, and the rows filled, a BOOL or I64 vector of them.  NULL when not
  * served (the caller runs its operators), else the vector or an error. */
@@ -3556,12 +4106,18 @@ static ray_t* sc_run(ray_graph_t* g, const sc_prog_t* p, int8_t out_type) {
             c.sel_n_segs = sm->n_segs;
         }
     }
-    /* a domain of more than 64 positions a row read (a few rows of a large
-     * dictionary): its bitmap and the passes over it would outweigh the
-     * rows, which their operators read as before */
-    if (words > (c.sel_flg ? ray_rowsel_meta(sel)->total_pass : n)) goto out;
     /* swept already by the select's batch: its codes and values */
     const sc_bent_t* hit = sel ? NULL : sc_batch_find(p, out_type == RAY_U8 ? RAY_I64 : out_type, col, n, c.dn);
+    c.vw = out_type == RAY_I64 && !p->small ? 8 : 1;
+    /* a domain of more than 64 positions a row read (a few rows of a large
+     * dictionary): its bitmap and the passes over it would outweigh the
+     * rows, which their operators read as before — or, a streamed
+     * select's memo sparing the sweep all but the entries no earlier chunk
+     * evaluated, more than 512 */
+    int64_t rows_read = c.sel_flg ? ray_rowsel_meta(sel)->total_pass : n;
+    if (words > rows_read * 8) goto out;
+    sc_ment_t* memo = hit ? NULL : sc_memo_entry(p, out_type == RAY_U8 ? RAY_I64 : out_type, c.vw, dom, c.dn);
+    if (words > rows_read && !memo) goto out;
     uint64_t K = 0;
     if (hit) {
         c.bits = g_sc_batch->bits;
@@ -3588,11 +4144,12 @@ static ray_t* sc_run(ray_graph_t* g, const sc_prog_t* p, int8_t out_type) {
     res->len = n;
     c.out = ray_data(res);
     c.out_type = out_type;
-    c.vw = out_type == RAY_I64 && !p->small ? 8 : 1;
+    if (memo) { c.mdone = memo->done; c.mvals = memo->vals; c.mdn = memo->dn; c.mw = memo->mw; }
+    atomic_init(&c.mwide, 0);
     if (dom == ray_sym_runtime_domain()) ray_sym_strings_borrow(&c.rt, &c.rt_n);
     if (!c.rt) c.dom = dom;
     c.raw_ok = !hit && c.dom && dom != ray_sym_runtime_domain() ? ray_sym_domain_raw_pin(c.dom, &c.raw) : false;
-    if (c.raw_ok && p->reads_bytes) ray_sym_domain_raw_want(&c.raw, (int64_t)K);
+    if (c.raw_ok && p->reads_bytes) ray_sym_domain_raw_want(&c.raw, memo ? sc_memo_new(&c, 0, words) : (int64_t)K);
 
     /* rounds of codes: words [w0, w1) holding at most `cap` used codes (a
      * batch's values: all of them, one round) */
@@ -3659,6 +4216,8 @@ static ray_t* sc_run(ray_graph_t* g, const sc_prog_t* p, int8_t out_type) {
         w0 = w1;
     }
     if (any_null) res->attrs |= RAY_ATTR_HAS_NULLS;
+    /* values an I16 could not hold: the later chunks keep them as I32s */
+    if (memo && atomic_load_explicit(&c.mwide, memory_order_relaxed)) sc_memo_widen(memo);
     atomic_fetch_add_explicit(&ray_string_str_code_runs_ctr, 1, memory_order_relaxed);
 out:
     if (c.raw_ok) ray_sym_domain_raw_unpin(c.dom);

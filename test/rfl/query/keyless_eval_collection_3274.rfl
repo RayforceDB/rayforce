@@ -1,0 +1,328 @@
+;; #3274: in a select without by:, a bare aggregate of what `eval` gives,
+;; (count (eval E)), runs the code once over the kept rows, as the same
+;; output under (+ 0 ...), beside a scalar output and the direct text do.
+;; It ran once per row: a collection was counted by the rows, an effect ran
+;; once a row, and parsed code could not see a column.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set E (fn [e] (at e 'code)))
+
+;; the issue: quoted and parsed take, bare, wrapped, beside n: 7 and sum
+(at (select {r: (count (eval (quote (take v 1)))) from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval (quote (take v 1))))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (take v 1)))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (take v 1)))) s: (sum v) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (take v 1)))) s: (sum v) from: t}) 's) -- [10]
+(at (select {r: (count (eval (parse "(take v 1)"))) from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval (parse "(take v 1)")))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (parse "(take v 1)"))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (count (eval (parse "(take v 1)"))) s: (sum v) from: t}) 'r) -- [1]
+(at (select {r: (count (take v 1)) from: t}) 'r) -- [1]
+(at (select {r: (sum (eval (quote (take v 2)))) from: t}) 'r) -- [3]
+(at (select {r: (first (eval (quote (take v 2)))) from: t}) 'r) -- [1]
+(at (select {r: (sum (eval (parse "v"))) from: t}) 'r) -- [10]
+
+;; a global vector, a string, and an atom, which stands for every row
+(set V [10 20 30])
+(at (select {r: (count (eval V)) from: t}) 'r) -- [3]
+(at (select {r: (+ 0 (count (eval V))) from: t}) 'r) -- [3]
+(at (select {r: (count (eval "abc")) from: t}) 'r) -- [3]
+(at (select {r: (+ 0 (count (eval "abc"))) from: t}) 'r) -- [3]
+(at (select {r: (count (eval 'zz)) from: t}) 'r) -- [4]
+(at (select {r: (+ 0 (count (eval 'zz))) from: t}) 'r) -- [4]
+(at (select {r: (sum (eval 7)) from: t}) 'r) -- [28]
+(at (select {r: (count (eval (quote 0N))) from: t}) 'r) -- [4]
+
+;; also when the aggregate is in a function a name in the code holds, or in
+;; code computed as the query runs: bare as beside n: 7, either order.  Read
+;; per row, its rows see the columns the code reads, parsed or not.
+(set G (fn [x] (sum x)))
+(set H (fn [x] (G x)))
+(set Q (quote (G v)))
+(at (select {r: (sum (eval (quote (G v)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (G v)))) n: 7 from: t}) 'r) -- [10]
+(at (select {n: 7 r: (sum (eval (quote (G v)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (H v)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (H v)))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(G v)"))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(G v)"))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval Q)) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (eval Q)) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (list 'sum 'v))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (list 'sum 'v))) n: 7 from: t}) 'r) -- [10]
+(at (select {n: 7 r: (sum (eval (list 'sum 'v))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (list 'G 'v))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (list 'G 'v))) n: 7 from: t}) 'r) -- [10]
+;; a call stored as data, its head a symbol eval calls: G is found
+(set Q2 (list 'G 'v))
+(at (select {r: (sum (eval Q2)) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval Q2)) n: 7 from: t}) 'r) -- [10]
+;; code the fixed code computes as it runs is read per row too
+(at (select {r: (sum (eval (quote (eval (list 'sum 'v))))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (eval (list 'sum 'v))))) n: 7 from: t}) 'r) -- [10]
+;; an aggregate passed to a helper, captured by a closure, or given to map
+(set A (fn [f x] (f x)))
+(at (select {r: (sum (eval (quote (A sum v)))) from: t}) 'r) -- [10]
+(set C (A (fn [g] (fn [x] (g x))) sum))
+(at (select {r: (sum (eval (quote (C v)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (C v)))) n: 7 from: t}) 'r) -- [10]
+
+;; a function reached through a higher-order call: what map is given by
+;; apply, a builtin written into code the query built (#3274 review)
+(set FS (list sum))
+(at (select {r: (sum (eval (quote (at (at (apply map FS (list (list v))) 0) 0)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (at (at (apply map FS (list (list v))) 0) 0)))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (at (at (apply map FS (list (list v))) 0) 0)) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(at (at (apply map FS (list (list v))) 0) 0)"))) from: t}) 'r) -- [10]
+(set Q4 (list 'at (list 'map sum (quote (list v))) 0))
+(at (select {r: (sum (eval Q4)) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval Q4)) n: 7 from: t}) 'r) -- [10]
+
+;; a helper that calls no aggregate leaves the code whole
+(set K (fn [x] (take x 1)))
+(at (select {r: (count (eval (quote (K v)))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (K v)))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval (quote (K v))))) from: t}) 'r) -- [1]
+(set Q3 (list 'K 'v))
+(at (select {r: (count (eval Q3)) from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval Q3))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (map K (list v))))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote ((fn [y] (take y 1)) v)))) from: t}) 'r) -- [1]
+;; its parameter is the argument, whatever a global of its name holds; so
+;; is a parameter or a let of the code (#3274 review), the effect once
+(set x sum)
+(at (select {r: (count (eval (quote (K v)))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (K v)))) n: 7 from: t}) 'r) -- [1]
+(set n 0)
+(at (select {r: (count (eval (quote ((fn [x] (do (set n (+ n 1)) (take x 1))) v)))) from: t}) 'r) -- [1]
+n -- 1
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (let x v) (take x 1))))) from: t}) 'r) -- [1]
+n -- 2
+(at (select {r: (count (eval (parse "((fn [x] (do (set n (+ n 1)) (take x 1))) v)"))) from: t}) 'r) -- [1]
+n -- 3
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (let x v) (take x 1))"))) from: t}) 'r) -- [1]
+n -- 4
+(at (select {r: (count (eval (quote ((fn [x] (take x 1)) v)))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval (quote (do (let x v) (take x 1)))))) from: t}) 'r) -- [1]
+(set x 5)
+(at (select {r: (count (eval (quote ((fn [x] (take x 1)) v)))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (do (let x v) (take x 1))))) from: t}) 'r) -- [1]
+(set x 0)
+;; a function the code passes or binds that calls none: an argument, a
+;; parameter, a let, a set, code a let holds (#3274 review), the effect once
+(set A (fn [f u] (f u)))
+(set n 0)
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (A K v))))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) ((fn [h] (h v)) K))))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (let h K) (h v))))) from: t}) 'r) -- [1]
+(set g 5)
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (set g K) (g v))))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (let h (quote (take v 1))) (eval h))))) from: t}) 'r) -- [1]
+n -- 5
+(set g 5)
+(at (select {r: (count (eval (parse "(A K v)"))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (parse "((fn [h] (h v)) K)"))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (parse "(do (let h K) (h v))"))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (parse "(do (set g K) (g v))"))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (parse "(do (let h (quote (take v 1))) (eval h))"))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (A K v)))) n: 7 from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval (quote (A K v))))) from: t}) 'r) -- [1]
+(at (select {r: (count (A K v)) from: t}) 'r) -- [1]
+;; a name a fn written in the code binds, or a let or set rebinds, may be
+;; given an aggregate as it runs: called, the code is read per row, whatever
+;; a global of that name holds now (bare as beside n: 7 and as the text)
+(set FS (list sum))
+(at (select {r: (sum (eval (quote ((fn [h] (h v)) (at FS 0))))) from: t}) 'r) -- [10]
+(set h 5)
+(at (select {r: (sum (eval (quote ((fn [h] (h v)) (at FS 0))))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote ((fn [h] (h v)) (at FS 0))))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum ((fn [h] (h v)) (at FS 0))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "((fn [h] (h v)) (at FS 0))"))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote ((fn [take] (take v)) (at FS 0))))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "((fn [take] (take v)) (at FS 0))"))) from: t}) 'r) -- [10]
+(set g 5)
+(at (select {r: (sum (eval (quote (do (set g (at FS 0)) (g v))))) from: t}) 'r) -- [10]
+(set g 5)
+(at (select {r: (sum (eval (quote (do (set g (at FS 0)) (g v))))) n: 7 from: t}) 'r) -- [10]
+(set g 5)
+(at (select {r: (sum (eval (parse "(do (set g (at FS 0)) (g v))"))) n: 7 from: t}) 'r) -- [10]
+(set g 5)
+(at (select {r: (sum (eval (quote (do (let g (at FS 0)) (g v))))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (do (let g (at FS 0)) (g v))))) n: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (parse "(do (let g (at FS 0)) (g v))"))) n: 7 from: t}) 'r) -- [10]
+(set g 5)
+(at (select {r: (sum (eval (quote (do (set g (quote (sum v))) (eval g))))) from: t}) 'r) -- [10]
+;; or through a function the code calls; per row its rows see the column
+;; the code it reaches reads (#3274 review)
+(set change (fn [] (set g (at FS 0))))
+(set changeQ (fn [] (set g (quote (sum v)))))
+(set g 5)
+(at (select {r: (sum (eval (quote (do (change) (g v))))) from: t}) 'r) -- [10]
+(set g 5)
+(at (select {r: (sum (eval (parse "(do (change) (g v))"))) from: t}) 'r) -- [10]
+(set g 5)
+(at (select {r: (sum (eval (parse "(do (change) (g v))"))) n: 7 from: t}) 'r) -- [10]
+(set g 5)
+(at (select {r: (sum (eval (quote (do (changeQ) (eval g))))) from: t}) 'r) -- [10]
+(set g 5)
+(at (select {r: (sum (eval (parse "(do (changeQ) (eval g))"))) from: t}) 'r) -- [10]
+(set g 5)
+(at (select {r: (sum (eval (quote (do (changeQ) (eval g))))) n: 7 from: t}) 'r) -- [10]
+;; a column only the code such a function sets names, w, is bound too
+(set changeW (fn [] (set g (quote (sum w)))))
+(set g 5)
+(at (select {r: (sum (eval (quote (do (changeW) (eval g))))) from: t}) 'r) -- [7]
+(set g 5)
+(at (select {r: (sum (eval (parse "(do (changeW) (eval g))"))) from: t}) 'r) -- [7]
+;; code the read cannot follow: the columns the text names are bound
+(at (select {r: (sum (eval (quote (eval (list 'sum 'v))))) from: t}) 'r) -- [10]
+;; one bound and not called, or called and not bound, leaves the code whole
+(set n 0)
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (let k 2) (take v k))))) from: t}) 'r) -- [2]
+n -- 1
+(at (select {r: (count (eval (quote ((fn [y] (K y)) v)))) from: t}) 'r) -- [1]
+;; a quoted name is data, not a call; nesting does not change the answer
+(at (select {r: (count (eval (quote (do (quote sum) (take v 1))))) from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval (quote (do (quote sum) (take v 1)))))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (do (take v 1))))))))))))))))))))))))))))))))))))) from: t}) 'r) -- [1]
+;; data a name holds is not read as code: a list sharing itself 40 deep
+(set L (list 1 "a"))
+(set d 0)
+(while (< d 40) (do (set L (list L L)) (set d (+ d 1))))
+(at (select {r: (count (eval (quote (take L 1)))) from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval (quote (take L 1))))) from: t}) 'r) -- [1]
+
+;; a name in parsed code: a lexical binding, then the column, then a global
+((fn [v] (at (select {r: (sum (eval (parse "(take v 2)"))) from: t}) 'r)) [7 8 9]) -- [15]
+((fn [v] (at (select {r: (+ 0 (sum (eval (parse "(take v 2)")))) from: t}) 'r)) [7 8 9]) -- [15]
+(set u (table [w] (list [1 2 3 4])))
+(set v [50 60])
+(at (select {r: (sum (eval (parse "(take v 2)"))) from: t}) 'r) -- [3]
+(at (select {r: (sum (eval (parse "(take v 2)"))) from: u}) 'r) -- [110]
+(E (try (select {r: (count (eval (parse "(take qq3274 1)"))) from: t}) (fn [e] e))) -- 'name
+(E (try (select {r: (count (eval (parse "(take v \"x\")"))) from: t}) (fn [e] e))) -- 'type
+(E (try (select {r: (count (eval (quote (take v "x")))) from: t}) (fn [e] e))) -- 'type
+
+;; where:, keeping some rows and none; the effect runs once a query, not
+;; once a row, quoted, parsed or held by a name, over no row as well
+(at (select {r: (count (eval (quote (take v 1)))) from: t where: (> v 1)}) 'r) -- [1]
+(at (select {r: (count (eval (quote (take v 1)))) from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval (quote (take v 1))))) from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (count (take v 1)) from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (count (eval 'zz)) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (count (eval 'zz)) from: t where: (> v 1)}) 'r) -- [3]
+(set n 0)
+(set X (quote (do (set n (+ n 1)) (take v 1))))
+(at (select {r: (count (eval X)) from: t}) 'r) -- [1]
+n -- 1
+(at (select {r: (count (eval X)) from: t where: (> v 1)}) 'r) -- [1]
+n -- 2
+(at (select {r: (count (eval X)) n: 7 from: t}) 'r) -- [1]
+n -- 3
+(at (select {r: (+ 0 (count (eval X))) from: t}) 'r) -- [1]
+n -- 4
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) from: t}) 'r) -- [1]
+n -- 5
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (take v 1))))) from: t where: (> v 9)}) 'r) -- [1]
+n -- 6
+(at (select {r: (+ 0 (count (eval (quote (do (set n (+ n 1)) (take v 1)))))) from: t where: (> v 9)}) 'r) -- [1]
+n -- 7
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (take v 1))))) n: 7 from: t where: (> v 9)}) 'r) -- [1]
+n -- 8
+(at (select {r: (count (eval X)) from: t where: (> v 9)}) 'r) -- [1]
+n -- 9
+(at (select {r: (+ 0 (count (eval X))) from: t where: (> v 9)}) 'r) -- [1]
+n -- 10
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) from: t where: (> v 9)}) 'r) -- [1]
+n -- 11
+(at (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (take v 1))")))) from: t where: (> v 9)}) 'r) -- [1]
+n -- 12
+;; a table with no row, as a where: that keeps none
+(set t0 (table [v w] (list (take [1] 0) (take [1] 0))))
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (take v 1))))) from: t0}) 'r) -- [1]
+n -- 13
+(at (select {r: (count (eval X)) from: t0}) 'r) -- [1]
+n -- 14
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) from: t0}) 'r) -- [1]
+n -- 15
+(at (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (take v 1))")))) from: t0}) 'r) -- [1]
+n -- 16
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) from: t where: (> v 2)}) 'r) -- [1]
+n -- 17
+;; Fixed code runs once on empty inputs in the sibling spread path too.
+(at (select {k: 7 r: (count (eval X)) from: t0}) 'r) -- [1]
+n -- 18
+(at (select {r: (count (eval X)) k: 7 from: t0}) 'r) -- [1]
+n -- 19
+(at (select {k: 7 r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) from: t0}) 'r) -- [1]
+n -- 20
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) k: 7 from: t0}) 'r) -- [1]
+n -- 21
+(E (try (select {k: 7 r: (count (eval (parse "(take qq3274 1)"))) from: t0}) (fn [e] e))) -- 'name
+(E (try (select {k: 7 r: (count (eval (parse "(take v \"x\")"))) from: t0}) (fn [e] e))) -- 'type
+(at (select {k: 7 r: (count (eval X)) from: t where: (> v 9)}) 'r) -- [1]
+n -- 22
+(at (select {r: (count (eval X)) k: 7 from: t where: (> v 9)}) 'r) -- [1]
+n -- 23
+(at (select {k: 7 r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) from: t where: (> v 9)}) 'r) -- [1]
+n -- 24
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take v 1))"))) k: 7 from: t where: (> v 9)}) 'r) -- [1]
+n -- 25
+(E (try (select {k: 7 r: (count (eval (parse "(take qq3274 1)"))) from: t where: (> v 9)}) (fn [e] e))) -- 'name
+(E (try (select {k: 7 r: (count (eval (parse "(take v \"x\")"))) from: t where: (> v 9)}) (fn [e] e))) -- 'type
+;; A same-named local must not replace the empty retained column.
+((fn [v] (at (select {k: 7 r: (count (eval (parse "(take v (count v))"))) from: t0}) 'r)) [8 9]) -- [0]
+((fn [v] (at (select {r: (count (eval (parse "(take v (count v))"))) k: 7 from: t where: (> w 9)}) 'r)) [8 9]) -- [0]
+
+;; an earlier output of the same name is not what eval reads: the column
+;; is, as for the direct text; the one value fills the three rows
+(at (select {v: (take w 3) r: (count (eval (quote (take v 1)))) from: t}) 'r) -- [1 1 1]
+(at (select {v: (take w 3) r: (count (take v 1)) from: t}) 'r) -- [1 1 1]
+(at (select {v: (take w 3) r: (sum (eval (quote (take v 2)))) from: t}) 'r) -- [3 3 3]
+(at (select {v: (take w 3) r: (sum (take v 2)) from: t}) 'r) -- [3 3 3]
+
+;; a wide table: every column is visible to parsed code, once
+(set W (table (concat [v] (map (fn [i] (as 'sym (format "c%" i))) (til 999))) (concat (list [1 2 3 4]) (map (fn [i] (+ i [1 2 3 4])) (til 999)))))
+(count (key W)) -- 1000
+(at (select {r: (count (eval (parse "(take c998 1)"))) from: W}) 'r) -- [1]
+(at (select {r: (sum (eval (parse "(take c998 2)"))) from: W}) 'r) -- [1999]
+(set n 0)
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take c5 1))"))) from: W}) 'r) -- [1]
+n -- 1
+
+;; a compressed table: only the column the quoted code names is decoded
+(.sys.exec "rm -rf rf_test_3274_z") -- 0
+(set Z (table [v c0 c1] (list (til 4096) (+ 1 (til 4096)) (+ 2 (til 4096)))))
+(.db.splayed.set "rf_test_3274_z/t/" Z "rf_test_3274_z/.sym" {compress: true})
+(set Z (.db.splayed.get "rf_test_3274_z/t/" "rf_test_3274_z/.sym"))
+(at (select {r: (count (eval (quote (take v 1)))) from: Z}) 'r) -- [1]
+(at (select {r: (sum (eval (quote (take v 2)))) from: Z}) 'r) -- [1]
+(at (.idx.info Z 'c0) 'materialized) -- false
+(at (.idx.info Z 'c1) 'materialized) -- false
+(at (select {r: (sum (eval (parse "(take c1 2)"))) from: Z}) 'r) -- [5]
+(.sys.exec "rm -rf rf_test_3274_z") -- 0
+;; nor for a helper the code calls: the columns the code and the helper's
+;; body name, at any width, unmaterialized ones left so (#3274 review)
+(set K2 (fn [x] (take x 2)))
+(set M (fn [w] (do (.sys.exec "rm -rf rf_test_3274_m") (set Z (table (map (fn [i] (as 'sym (format "c%" i))) (til w)) (map (fn [i] (+ i (til 4096))) (til w)))) (.db.splayed.set "rf_test_3274_m/t/" Z "rf_test_3274_m/.sym" {compress: true}) (set Z (.db.splayed.get "rf_test_3274_m/t/" "rf_test_3274_m/.sym")) (list (at (select {r: (count (eval (quote (K2 c1)))) from: Z}) 'r) (sum (map (fn [c] (at (.idx.info Z c) 'materialized)) (key Z))) (at (.idx.info Z 'c0) 'materialized) (at (.idx.info Z 'c1) 'materialized) (at (select {r: (count (eval (parse "(K2 c1)"))) from: Z}) 'r)))))
+(M 10) -- (list [2] 1 false true [2])
+(M 100) -- (list [2] 1 false true [2])
+(.sys.exec "rm -rf rf_test_3274_m") -- 0
+
+;; its migration: per row the text counted the rows, (count v) does
+(at (select {r: (count v) from: t}) 'r) -- [4]
+
+;; unchanged: code that calls an aggregate is read per row, its aggregate
+;; over each row's cells (#3175)
+(at (select {r: (sum (eval (quote (sum v)))) from: t}) 'r) -- [10]
+(at (select {r: (prod (eval (quote (sum v)))) from: t}) 'r) -- [24]
+(at (select {r: (count (eval (quote (sum v)))) from: t where: (> v 1)}) 'r) -- [3]
+;; a parse error is raised once, as before
+(E (try (select {r: (count (eval (parse "(take v"))) from: t}) (fn [e] e))) -- 'parse
+;; code that evaluates more code is taken whole too
+(at (select {r: (count (eval (quote (eval V)))) from: t}) 'r) -- [3]
+(at (select {r: (+ 0 (count (eval (quote (eval V))))) from: t}) 'r) -- [3]
+
+;; unchanged: under by:, in update, and outside an aggregate
+(at (select {r: (count (eval (quote (take v 1)))) from: t by: w}) 'r) -- [1 1 1]
+(at (update {r: (count (eval (quote (take v 1)))) from: t}) 'r) -- [1 1 1 1]
+(at (select {r: (eval (quote (take v 2))) from: t}) 'r) -- (list [1 1] [2 2] [3 3] [4 4])

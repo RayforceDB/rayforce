@@ -229,6 +229,7 @@ static void stream_teardown(void) {
     ray_stream_test_chunk_rows(0);
     ray_stream_test_max_groups(0);
     ray_stream_test_sink_room(0);
+    ray_stream_test_memo_room(0);
     teardown();
 }
 
@@ -628,6 +629,152 @@ static test_result_t test_select_stream_spill(void) {
     PASS();
 }
 
+/* A streamed group-by's string values per code (ray_str_code_memo_open):
+ * kept across the chunks, so each code a value reads is evaluated once
+ * over the query, as the select run as written evaluates it, however many
+ * chunks name it; the answers the materialised ones (nulls of str-find,
+ * the null symbol, a where: per code, keys over such values); the memo
+ * freed at every exit, a cancel among them; and one past its room leaves
+ * the chunks to evaluate their codes each, as before. */
+static test_result_t test_select_stream_memo(void) {
+    ray_pool_destroy();
+    TEST_ASSERT(ray_pool_init_total(4) == RAY_OK, "a pool of four");
+    /* 700 URLs (the null symbol among them), each named in every chunk:
+     * none, two or four parameters */
+    ray_t* r = ray_eval_str(
+        "(do (set i (til 40000))"
+        " (set P (map (fn [k] (if (== 0 (% k 97)) \"\""
+        "   (== 0 (% k 3)) (format \"http://s%.com/p%\" (% k 37) k)"
+        "   (== 1 (% k 3)) (format \"http://s%.com/p%?a=%&b=%\" (% k 37) k (% k 11) k)"
+        "   (format \"http://s%.com/p%?a=%&b=%&c=%&d=%\" (% k 37) k k (% k 5) k (% k 7)))) (til 700)))"
+        " (set M (table [i u v] (list i (as 'SYM (at P (% (* i 7919) 700))) (% (* i 31) 1009)))) 0)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "memo fixture"); drop(r);
+    ray_stream_test_chunk_rows(4096);
+    static const char* const queries[] = {
+        /* parameters counted by a strlen of a replace, a where: of a
+         * str-find, a key of an `if` over them */
+        "{from: (select {from: M np: (+ (- (strlen u) (strlen (replace u \"&\" \"\"))) 1) v: v where: (not (nil? (str-find u \"?\")))}) by: {n: (if (>= np 3) 3 np)} c: (count v) s: (sum v) d: (count (distinct v)) asc: n}",
+        /* a null str-find (no "&", the null symbol) a key; lengths summed */
+        "{from: (select {from: M f: (str-find u \"&\") l: (strlen u) v: v}) by: f c: (count v) sl: (sum l) mn: (min l) asc: f}",
+        /* a key that is a predicate per code, of the inner output u */
+        "{from: (select {from: M u: u v: v}) by: {hq: (if (nil? (str-find u \"?\")) 0 1)} c: (count v) mx: (max v) asc: hq}",
+        "{from: (select {from: M v: v k: (% v 5) where: (like u \"*p1*\")}) by: k c: (count v) asc: k}",
+        /* few rows a chunk past the where: (a value of the rows it keeps) */
+        "{from: (select {from: M l: (strlen (replace u \"&\" \"\")) v: v where: (== 0 (% i 97))}) by: l c: (count v) asc: l}",
+        /* values past an I32 (evaluated again in each chunk) beside small ones */
+        "{from: (select {from: M w: (if (nil? (str-find u \"?\")) (strlen u) (* (strlen u) 4000000000)) v: v}) by: w c: (count v) asc: w}",
+        /* values an I16 holds and values it does not (the memo widened to
+         * I32 after the first chunk), nulls among them */
+        "{from: (select {from: M w: (* (str-find u \"&\") 1500) v: v}) by: w c: (count v) sv: (sum v) asc: w}",
+    };
+    static const bool streams[] = { true, true, true, true, true, true, true };
+    _Static_assert(sizeof(queries) / sizeof(queries[0]) == sizeof(streams) / sizeof(streams[0]), "cases");
+    test_result_t res = stream_cases(queries, streams, sizeof(queries) / sizeof(queries[0]));
+    if (res.status != TEST_PASS) return res;
+    TEST_ASSERT(ray_string_str_code_memo_bytes() == 0, "the memos freed");
+    /* each code evaluated once: as many entries as the select run as
+     * written evaluates, the memo serving the codes' later chunks */
+    const char* q1 = "(select {from: (select {from: M v: v k: (% v 5) where: (not (nil? (str-find u \"?\")))}) by: k c: (count v) asc: k})";
+    const char* q1m = "(select {from: (do (select {from: M v: v k: (% v 5) where: (not (nil? (str-find u \"?\")))})) by: k c: (count v) asc: k})";
+    int64_t e0 = ray_string_str_code_evals();
+    r = ray_eval_str(q1m);
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "as written"); drop(r);
+    int64_t e1 = ray_string_str_code_evals(), h1 = ray_string_str_code_memo_hits();
+    r = ray_eval_str(q1);
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "streamed"); drop(r);
+    int64_t e2 = ray_string_str_code_evals(), h2 = ray_string_str_code_memo_hits();
+    TEST_ASSERT_FMT(e1 - e0 > 0 && e2 - e1 == e1 - e0 && h2 - h1 > 0,
+                    "entries evaluated: %lld as written, %lld streamed, %lld from the memo", (long long)(e1 - e0),
+                    (long long)(e2 - e1), (long long)(h2 - h1));
+    /* and the same however the rows are chunked */
+    char q0[1024];
+    snprintf(q0, sizeof q0, "(select %s)", queries[0]);
+    int64_t ev[2];
+    for (int k = 0; k < 2; k++) {
+        ray_stream_test_chunk_rows(k ? 12288 : 4096);
+        int64_t a = ray_string_str_code_evals();
+        r = ray_eval_str(q0);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "chunked"); drop(r);
+        ev[k] = ray_string_str_code_evals() - a;
+    }
+    TEST_ASSERT_FMT(ev[0] == ev[1] && ev[0] > 0, "entries evaluated in chunks of 4096: %lld, of 12288: %lld",
+                    (long long)ev[0], (long long)ev[1]);
+    ray_stream_test_chunk_rows(4096);
+    /* a cancel before every second dispatch: a cancel error or the
+     * answer, and no memo left; some cancels after the memo served */
+    {
+        ray_t* want = ray_eval_str(q0);
+        TEST_ASSERT(want && !RAY_IS_ERR(want), "cancel reference");
+        ray_t* wb = ray_ser(want);
+        drop(want);
+        TEST_ASSERT(wb && !RAY_IS_ERR(wb), "cancel reference serialized");
+        int cancelled = 0, served = 0;
+        for (uint32_t k = 1; k <= 2000; k += 2) {
+            uint64_t skips = ray_pool_skips(ray_pool_get());
+            int64_t hits0 = ray_string_str_code_memo_hits();
+            ray_pool_test_cancel_at(k, false);
+            ray_t* got = ray_eval_str(q0);
+            ray_pool_test_cancel_at(0, false);
+            ray_clear_interrupt();
+            int64_t left = ray_string_str_code_memo_bytes();
+            if (left != 0) { drop(got); drop(wb); }
+            TEST_ASSERT_FMT(left == 0, "cancel at dispatch %u: %lld memo bytes left", k, (long long)left);
+            if (!got || RAY_IS_ERR(got)) {
+                bool is_cancel = got && strcmp(ray_err_code(got), "cancel") == 0;
+                drop(got);
+                if (!is_cancel) drop(wb);
+                TEST_ASSERT_FMT(is_cancel, "cancel at dispatch %u: an error other than cancel", k);
+                cancelled++;
+                served += ray_string_str_code_memo_hits() > hits0;
+                continue;
+            }
+            ray_t* gb = ray_ser(got);
+            drop(got);
+            bool same = gb && !RAY_IS_ERR(gb) && gb->len == wb->len && !memcmp(ray_data(gb), ray_data(wb), wb->len);
+            drop(gb);
+            if (!same) drop(wb);
+            TEST_ASSERT_FMT(same, "cancel at dispatch %u: not the answer", k);
+            if (!ray_pool_skipped(ray_pool_get(), skips)) break;
+        }
+        drop(wb);
+        TEST_ASSERT_FMT(cancelled > 0 && served > 0, "cancels %d, after the memo served %d", cancelled, served);
+    }
+    /* no room for a memo: each chunk evaluates its codes, the answers the
+     * same */
+    ray_stream_test_memo_room(1);
+    res = stream_cases(queries, streams, sizeof(queries) / sizeof(queries[0]));
+    if (res.status != TEST_PASS) return res;
+    {
+        int64_t a = ray_string_str_code_evals(), h = ray_string_str_code_memo_hits();
+        r = ray_eval_str(q1);
+        TEST_ASSERT(r && !RAY_IS_ERR(r), "streamed without a memo"); drop(r);
+        TEST_ASSERT_FMT(ray_string_str_code_evals() - a > e1 - e0 && ray_string_str_code_memo_hits() == h,
+                        "without a memo: %lld entries evaluated", (long long)(ray_string_str_code_evals() - a));
+    }
+    ray_stream_test_memo_room(0);
+#if !defined(_WIN32)
+    /* a file vocabulary: the memo holds its domain until the stream ends */
+    r = ray_eval_str("(do (.sys.exec \"rm -rf /tmp/rf_test_stream_memo\")"
+                     " (.db.splayed.set \"/tmp/rf_test_stream_memo/m/\" M {compress: true})"
+                     " (set MS (.db.splayed.get \"/tmp/rf_test_stream_memo/m/\")) 0)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "splayed memo fixture"); drop(r);
+    static const char* const splayed[] = {
+        "{from: (select {from: MS np: (+ (- (strlen u) (strlen (replace u \"&\" \"\"))) 1) v: v where: (not (nil? (str-find u \"?\")))}) by: {n: (if (>= np 3) 3 np)} c: (count v) s: (sum v) d: (count (distinct v)) asc: n}",
+        "{from: (select {from: MS f: (str-find u \"&\") l: (strlen u) v: v}) by: f c: (count v) sl: (sum l) mn: (min l) asc: f}",
+    };
+    static const bool splayed_streams[] = { true, true };
+    int64_t h0 = ray_string_str_code_memo_hits();
+    res = stream_cases(splayed, splayed_streams, 2);
+    int64_t hs = ray_string_str_code_memo_hits() - h0;
+    r = ray_eval_str("(.sys.exec \"rm -rf /tmp/rf_test_stream_memo\")");
+    drop(r);
+    if (res.status != TEST_PASS) return res;
+    TEST_ASSERT_FMT(hs > 0, "a file vocabulary's memo served %lld", (long long)hs);
+#endif
+    TEST_ASSERT(ray_string_str_code_memo_bytes() == 0, "the memos freed");
+    PASS();
+}
+
 static void stream_spill_teardown(void) {
     ray_pool_test_cancel_at(0, false);
     ray_clear_interrupt();
@@ -642,5 +789,6 @@ const test_entry_t select_merge_entries[] = {
     {"select_merge/review", test_select_merge_review, setup, teardown},
     {"select_merge/stream_group", test_select_stream_group, setup, stream_teardown},
     {"select_merge/stream_spill", test_select_stream_spill, setup, stream_spill_teardown},
+    {"select_merge/stream_memo", test_select_stream_memo, setup, stream_spill_teardown},
     {NULL, NULL, NULL, NULL},
 };

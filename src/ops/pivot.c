@@ -102,7 +102,7 @@ static bool if_op_rowwise(uint16_t opc) {
     case OP_LIKE: case OP_ILIKE: case OP_UPPER: case OP_LOWER:
     case OP_STRLEN: case OP_SUBSTR: case OP_REPLACE: case OP_TRIM:
     case OP_CONCAT: case OP_STR_FIND:
-    case OP_EXTRACT: case OP_DATE_TRUNC:
+    case OP_EXTRACT: case OP_DATE_TRUNC: case OP_TZ_SHIFT:
         return true;
     default:
         return false;
@@ -2676,6 +2676,29 @@ static bool if_arm_per_row(ray_graph_t* g, ray_op_t* n) {
     return r == 1;
 }
 
+/* An arm built only from constants (literals, globals, a helper's) and
+ * row-wise builtins over them: its length is its own, not the rows' (#3163).
+ * Narrower than "reads no column": an arm with a reduction, such as
+ * (+ (sum [1 2]) [1 2 3]), and one of more than *budget nodes answer false
+ * and keep the vector's length. */
+static bool if_arm_constant(ray_graph_t* g, ray_op_t* n, int* budget) {
+    if (!n || --*budget < 0) return false;
+    if (n->opcode == OP_CONST) return true;
+    if (n->opcode == OP_SCAN || !if_op_rowwise(n->opcode)) return false;
+    for (uint8_t i = 0; i < n->arity && i < 2; i++)
+        if (!if_arm_constant(g, op_child(g, n, i), budget)) return false;
+    ray_op_ext_t* ext = find_ext(g, n->id);
+    if (n->opcode == OP_IF || n->opcode == OP_SUBSTR || n->opcode == OP_REPLACE)
+        return ext && if_arm_constant(g, op_node(g, ext->third_in), budget);
+    if (n->opcode == OP_CONCAT) {
+        if (!ext) return false;
+        uint32_t* trail = (uint32_t*)((char*)(ext + 1));
+        for (int i = 2; i < (int)ext->sym; i++)
+            if (!if_arm_constant(g, op_node(g, trail[i - 2]), budget)) return false;
+    }
+    return true;
+}
+
 /* A plain column type: an arm of it stands for itself (#2536). */
 static bool if_own_type(int8_t t) {
     switch (t) {
@@ -2819,6 +2842,27 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
                 ray_release(*un);
                 ray_retain(*tk);
                 *un = *tk;
+            }
+        } else if (!un_raised && !ray_is_atom(*un) && (*un)->len != 1) {
+            /* One taken value beside a vector of the arm not taken built
+             * only from constants and elementwise builtins over them
+             * (if_arm_constant, within 256 nodes): its length plays no part
+             * and the answer is the one value, as with an atom in its place
+             * (#3163).  Any other arm, one that reads a column included,
+             * still sets the rows. */
+            int budget = 256;
+            ray_op_t* arm = untaken == 1 ? then_op : else_op;
+            if (if_arm_constant(g, arm, &budget)) {
+                ray_release(*un);
+                ray_retain(*tk);
+                *un = *tk;
+            } else if (g->if_filtered_empty && !(*un)->len) {
+                /* The empty vector already gives the shape. Unlike the
+                 * one-row check, we only need a path to a column outside
+                 * a reduction, as in (- x (avg x)). Spread the taken
+                 * value over zero rows only on a confirmed read (#3297). */
+                budget = 256;
+                if (if_cond_per_row(g, arm, &budget) && budget >= 0) taken_len = 0;
             }
         } else if (un_raised && g->table && ray_table_nrows(g->table) > 0) {
             /* One taken value in place of an arm that raised: spread over

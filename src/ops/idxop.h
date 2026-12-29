@@ -479,6 +479,22 @@ static inline double ray_i128_to_f64(int64_t hi, uint64_t lo) {
     double d = (double)h * 18446744073709551616.0 + (double)l;
     return neg ? -d : d;
 }
+/* The 128-bit total (hi, lo) divided by n (0 < n < 2^63), rounded half away
+ * from zero.  The quotient is a mean or a midpoint of int64 values, so it
+ * fits an int64: the TIMESPAN mean, to the nanosecond. */
+static inline int64_t ray_i128_div_round(int64_t hi, uint64_t lo, int64_t n) {
+    bool neg = hi < 0;
+    uint64_t mh = (uint64_t)hi, ml = lo;
+    if (neg) { ml = ~ml + 1; mh = ~mh + (ml == 0 ? 1 : 0); }
+    uint64_t un = (uint64_t)n, q = 0, r = 0;
+    for (int b = 127; b >= 0; b--) {
+        r = (r << 1) | (b >= 64 ? (mh >> (b - 64)) & 1 : (ml >> b) & 1);
+        q <<= 1;
+        if (r >= un) { r -= un; q |= 1; }
+    }
+    if (r >= un - r) q++;
+    return neg ? (int64_t)(0 - q) : (int64_t)q;
+}
 /* (hi, lo) += a * b, the 128-bit product of two int64 values: exact for
  * every pair (|a * b| < 2^126). */
 static inline void ray_i128_add_mul(int64_t* hi, uint64_t* lo, int64_t a, int64_t b) {

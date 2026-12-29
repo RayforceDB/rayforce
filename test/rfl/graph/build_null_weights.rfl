@@ -1,0 +1,90 @@
+;; .graph.build turns an integer weight column into F64.  An integer null must
+;; come out as 0Nf, as (as 'F64 w) gives, not as the number behind the null
+;; (-9.22e18 for 0Nl, -2.15e9 for 0Ni) (#3138).  A null edge is then missing to
+;; the weighted algorithms and stays in the graph for the others.
+;; A* has no builtin: graph_builtin/build_null_weights covers it.
+
+;; Edges 0->1, 0->2, 1->2; the tests null the weight of the direct edge 0->2.
+(set Bn (fn [w] (.graph.build (table [src dst w] (list [0 0 1] [1 2 2] w)) 'src 'dst 'w)))
+;; Every column of a result, so that two results compare whole.
+(set Cols (fn [t] (map (fn [c] (at t c)) (key t))))
+(set Dj (fn [w] (Cols (.graph.dijkstra (Bn w) 0))))
+(set Ks (fn [w] (Cols (.graph.k-shortest (Bn w) 0 2 3))))
+(set Ms (fn [w] (Cols (.graph.mst (Bn w)))))
+
+(set Wf [3.0 0Nf 1.0])
+(set Wl [3 0Nl 1])
+(set Wi (as 'I32 [3 0Nl 1]))
+(type Wl)                                       -- 'I64
+(type Wi)                                       -- 'I32
+
+;; --- dijkstra: no domain error, the null edge is not taken ---
+(at (.graph.dijkstra (Bn Wl) 0) '_node)         -- [0 1 2]
+(at (.graph.dijkstra (Bn Wl) 0) '_dist)         -- [0.0 3.0 4.0]
+(at (.graph.dijkstra (Bn Wi) 0) '_node)         -- [0 1 2]
+(at (.graph.dijkstra (Bn Wi) 0) '_dist)         -- [0.0 3.0 4.0]
+(identical (Dj Wl) (Dj Wf))                             -- true
+(identical (Dj Wi) (Dj Wf))                             -- true
+
+;; --- k-shortest: the one path 0-1-2, cost 4 ---
+(at (.graph.k-shortest (Bn Wl) 0 2 3) '_path_id) -- [0 0 0]
+(at (.graph.k-shortest (Bn Wl) 0 2 3) '_node)   -- [0 1 2]
+(at (.graph.k-shortest (Bn Wl) 0 2 3) '_dist)   -- [0.0 3.0 4.0]
+(at (.graph.k-shortest (Bn Wi) 0 2 3) '_node)   -- [0 1 2]
+(at (.graph.k-shortest (Bn Wi) 0 2 3) '_dist)   -- [0.0 3.0 4.0]
+(identical (Ks Wl) (Ks Wf))                             -- true
+(identical (Ks Wi) (Ks Wf))                             -- true
+
+;; --- mst: the null edge is left out ---
+(at (.graph.mst (Bn Wl)) '_src)                 -- [1 0]
+(at (.graph.mst (Bn Wl)) '_dst)                 -- [2 1]
+(at (.graph.mst (Bn Wl)) '_weight)              -- [1.0 3.0]
+(identical (Ms Wl) (Ms Wf))                             -- true
+(identical (Ms Wi) (Ms Wf))                             -- true
+
+;; A null edge parallel to finite ones: as a number it was the cheapest of the
+;; three, so the forest took it.  Edges 0->1 three times, then 1->2.
+(set Mp (fn [w] (Cols (.graph.mst (.graph.build (table [src dst w] (list [0 0 0 1] [1 1 1 2] w)) 'src 'dst 'w)))))
+(set Pf [3.0 0Nf 2.0 5.0])
+(at (Mp Pf) 2)                                  -- [2.0 5.0]
+(identical (Mp [3 0Nl 2 5]) (Mp Pf))                    -- true
+(identical (Mp (as 'I32 [3 0Nl 2 5])) (Mp Pf))          -- true
+;; Node 2 reached only through a null edge, and every weight null.
+(identical (Mp [3 0Nl 2 0Nl]) (Mp [3.0 0Nf 2.0 0Nf]))   -- true
+(count (.graph.mst (Bn [0Nl 0Nl 0Nl])))         -- 0
+(count (.graph.mst (Bn (as 'I32 [0Nl 0Nl 0Nl])))) -- 0
+
+;; --- weights that are computed, not literal ---
+;; Each is [3 null 1]; all three algorithms must give the F64 null's answer.
+(set Same (fn [w] (and (identical (Dj w) (Dj Wf)) (and (identical (Ks w) (Ks Wf)) (identical (Ms w) (Ms Wf))))))
+(Same (+ [2 0Nl 0] 1))                          -- true
+(Same (+ (as 'I32 [2 0Nl 0]) (as 'I32 1)))      -- true
+(Same (as 'I64 Wf))                             -- true
+(Same (as 'I32 Wf))                             -- true
+(Same (div [3 1 1] [1 0 1]))                    -- true
+(Same (if (== [3 9 1] 9) 0Nl [3 9 1]))          -- true
+(Same (map (fn [x] (if (== x 9) 0Nl x)) [3 9 1])) -- true
+(Same (concat [3 0Nl] [1]))                     -- true
+(Same (at [1 0Nl 3] [2 1 0]))                   -- true
+;; a slice whose null is not at its parent's index
+(Same (take [9 0Nl 3 0Nl 1] [2 3]))             -- true
+(Same (take (as 'I32 [9 0Nl 3 0Nl 1]) [2 3]))   -- true
+;; a slice without a null of a column that has one
+(at (.graph.dijkstra (Bn (take [0Nl 3 9 1] [1 3])) 0) '_dist) -- [0.0 3.0 4.0]
+;; columns of a query
+(set Tn (table [k w] (list [0 1 2] [2 0Nl 0])))
+(Same (at (select {x: (+ w 1) from: Tn}) 'x))   -- true
+(Same (at (select {x: (+ 1 (max w)) from: Tn by: k}) 'x)) -- true
+
+;; --- the null edge stays in the graph ---
+(at (.graph.info (Bn Wl)) 'n_edges)             -- 3
+(at (.graph.info (Bn Wi)) 'n_edges)             -- 3
+(count (.graph.expand (Bn Wl) 0 0))             -- 2
+
+;; --- finite weights are the numbers they were ---
+(at (.graph.mst (Bn [3 -7 1])) '_weight)        -- [-7.0 1.0]
+(at (.graph.mst (Bn (as 'I32 [3 -2147483647 1]))) '_weight) -- [-2147483647.0 1.0]
+(at (.graph.dijkstra (Bn [9007199254740993 9223372036854775807 0]) 0) '_dist) -- (as 'F64 [0 9007199254740993 9007199254740993])
+;; One above the null is a number, and negative.
+(.graph.dijkstra (Bn [3 -9223372036854775807 1]) 0) !- domain
+(.graph.dijkstra (Bn (as 'I32 [3 -2147483647 1])) 0) !- domain

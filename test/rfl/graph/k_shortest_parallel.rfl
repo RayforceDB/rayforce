@@ -1,0 +1,103 @@
+;; .graph.k-shortest on parallel edges (#3140).  A path is its node
+;; sequence; each hop costs the cheapest parallel edge whose weight is not
+;; null, as in Dijkstra.  Each case runs with the parallel edges in both
+;; orders.
+
+;; ====================================================================
+;; 0 -> 1 twice, 1 -> 2 (w=1): one path, 0 1 2, costing 2 then 3
+;; ====================================================================
+(set P1 (.graph.build (table [src dst w] (list [0 0 1] [1 1 2] [5.0 2.0 1.0])) 'src 'dst 'w))
+(set K (.graph.k-shortest P1 0 2 2))
+(at K '_path_id)                                   -- [0 0 0]
+(at K '_node)                                      -- [0 1 2]
+(at K '_dist)                                      -- [0.0 2.0 3.0]
+(at (.graph.dijkstra P1 0 2) '_dist)               -- [0.0 2.0 3.0]
+
+(set P2 (.graph.build (table [src dst w] (list [0 0 1] [1 1 2] [2.0 5.0 1.0])) 'src 'dst 'w))
+(set K (.graph.k-shortest P2 0 2 2))
+(at K '_path_id)                                   -- [0 0 0]
+(at K '_node)                                      -- [0 1 2]
+(at K '_dist)                                      -- [0.0 2.0 3.0]
+
+;; a null weight is no edge, wherever it is stored
+(set P3 (.graph.build (table [src dst w] (list [0 0 1] [1 1 2] [0Nf 2.0 1.0])) 'src 'dst 'w))
+(set K (.graph.k-shortest P3 0 2 2))
+(at K '_path_id)                                   -- [0 0 0]
+(at K '_node)                                      -- [0 1 2]
+(at K '_dist)                                      -- [0.0 2.0 3.0]
+(at (.graph.dijkstra P3 0 2) '_dist)               -- [0.0 2.0 3.0]
+
+(set P4 (.graph.build (table [src dst w] (list [0 0 1] [1 1 2] [2.0 0Nf 1.0])) 'src 'dst 'w))
+(set K (.graph.k-shortest P4 0 2 2))
+(at K '_path_id)                                   -- [0 0 0]
+(at K '_node)                                      -- [0 1 2]
+(at K '_dist)                                      -- [0.0 2.0 3.0]
+
+;; only null weights: no path
+(set P5 (.graph.build (table [src dst w] (list [0 0 1] [1 1 2] [0Nf 0Nf 1.0])) 'src 'dst 'w))
+(count (.graph.k-shortest P5 0 2 3))               -- 0
+
+;; ====================================================================
+;; Blocking the first path's hop 0 -> 1 blocks both of its edges, so the
+;; second path is found: 0-1-2 (3), then 0-3-2 (10)
+;; ====================================================================
+(set Q1 (.graph.build (table [src dst w] (list [0 0 1 0 3] [1 1 2 3 2] [5.0 2.0 1.0 4.0 6.0])) 'src 'dst 'w))
+(set K (.graph.k-shortest Q1 0 2 3))
+(at K '_path_id)                                   -- [0 0 0 1 1 1]
+(at K '_node)                                      -- [0 1 2 0 3 2]
+(at K '_dist)                                      -- [0.0 2.0 3.0 0.0 4.0 10.0]
+
+(set Q2 (.graph.build (table [src dst w] (list [0 0 1 0 3] [1 1 2 3 2] [2.0 5.0 1.0 4.0 6.0])) 'src 'dst 'w))
+(set K (.graph.k-shortest Q2 0 2 3))
+(at K '_path_id)                                   -- [0 0 0 1 1 1]
+(at K '_node)                                      -- [0 1 2 0 3 2]
+(at K '_dist)                                      -- [0.0 2.0 3.0 0.0 4.0 10.0]
+
+;; ====================================================================
+;; Spur paths after a parallel hop: 0-1-2 (3), 0-1-3-2 (4), 0-2 (5)
+;; ====================================================================
+(set R1 (.graph.build (table [src dst w] (list [0 0 1 1 3 0] [1 1 2 3 2 2] [5.0 2.0 1.0 1.0 1.0 5.0])) 'src 'dst 'w))
+(set K (.graph.k-shortest R1 0 2 3))
+(at K '_path_id)                                   -- [0 0 0 1 1 1 1 2 2]
+(at K '_node)                                      -- [0 1 2 0 1 3 2 0 2]
+(at K '_dist)                                      -- [0.0 2.0 3.0 0.0 2.0 3.0 4.0 0.0 5.0]
+
+(set R2 (.graph.build (table [src dst w] (list [0 0 1 1 3 0] [1 1 2 3 2 2] [2.0 5.0 1.0 1.0 1.0 5.0])) 'src 'dst 'w))
+(set K (.graph.k-shortest R2 0 2 3))
+(at K '_path_id)                                   -- [0 0 0 1 1 1 1 2 2]
+(at K '_node)                                      -- [0 1 2 0 1 3 2 0 2]
+(at K '_dist)                                      -- [0.0 2.0 3.0 0.0 2.0 3.0 4.0 0.0 5.0]
+
+;; ====================================================================
+;; A negative weight is a domain error, as in Dijkstra
+;; ====================================================================
+(set N1 (.graph.build (table [src dst w] (list [0 1 2 2] [1 2 1 3] [1.0 -5.0 1.0 1.0])) 'src 'dst 'w))
+(.graph.k-shortest N1 0 3 2)                       !- domain
+(.graph.dijkstra N1 0 3)                           !- domain
+
+;; ====================================================================
+;; A cost past 1e308 is still finite: 0-1-2 (8e307), 0-1-3-2 (1.1e308).
+;; One past the largest double is not: 0-1-4-2 is no path.
+;; ====================================================================
+(set F1 (.graph.build (table [src dst w] (list [0 1 1 3 1 4] [1 2 3 2 4 2] [8e307 1.0 3e307 1.0 9e307 9e307])) 'src 'dst 'w))
+(set K (.graph.k-shortest F1 0 2 3))
+(at K '_path_id)                                   -- [0 0 0 1 1 1 1]
+(at K '_node)                                      -- [0 1 2 0 1 3 2]
+(at K '_dist)                                      -- [0.0 8e307 8e307 0.0 8e307 1.1e308 1.1e308]
+(set F2 (.graph.build (table [src dst w] (list [0] [1] [1.2e308])) 'src 'dst 'w))
+(at (.graph.k-shortest F2 0 1 2) '_dist)           -- [0.0 1.2e308]
+
+;; ====================================================================
+;; The weights are checked once per graph: a negative on an edge no search
+;; reaches is an error every time, and the graph keeps the weights it was
+;; built with when the table is written after a query.
+;; ====================================================================
+(set D1 (.graph.build (table [src dst w] (list [0 1 3] [1 2 4] [2.0 3.0 -1.0])) 'src 'dst 'w))
+(.graph.k-shortest D1 0 2 1)                       !- domain
+(.graph.k-shortest D1 0 2 1)                       !- domain
+(set W [2.0 3.0])
+(set D2 (.graph.build (table [src dst w] (list [0 1] [1 2] W)) 'src 'dst 'w))
+(at (.graph.k-shortest D2 0 2 1) '_dist)           -- [0.0 2.0 5.0]
+(set W (- 0.0 W))
+(at (.graph.k-shortest D2 0 2 1) '_dist)           -- [0.0 2.0 5.0]
+(at (.graph.k-shortest (.graph.build (table [src dst w] (list [0 1] [1 2] [7.0 1.0])) 'src 'dst 'w) 0 2 1) '_dist) -- [0.0 7.0 8.0]

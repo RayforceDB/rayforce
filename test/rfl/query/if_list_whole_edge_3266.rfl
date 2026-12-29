@@ -1,0 +1,79 @@
+;; #3266: an `if` arm that reads no row and gives a LIST is one cell in
+;; every row, as the select row by row reads it, also when the LIST is as
+;; long as the rows.  first and last of the `if` read whole columns and
+;; split such a LIST by row: last of (if (> x V) L4 0) was 7, not L4.  They
+;; now agree with first and last of the projected column.  A typed vector
+;; arm and an arm that reads a column keep their per-row reading.
+
+(set S4 (table [x c k] (list [1 2 3 4] (list 4 5 6 7) ['a 'a 'b 'b])))
+(set S6 (table [x] (list [1 2 3 4 5 6])))
+(set V [1 9 9 2])
+(set L4 (list 4 5 6 7))
+(set P (at (select {r: (if (> x V) L4 0) from: S4}) 'r))
+(set PA (at (select {r: (if (> (sum x) V) L4 0) from: S4}) 'r))
+
+;; the issue's queries, against the projection
+P -- (list 0 0 0 L4)
+(at (select {s: (last (if (> x V) L4 0)) from: S4}) 's) -- (list (last P))
+(at (select {s: (first (if (> (sum x) V) L4 0)) from: S4}) 's) -- (list (first PA))
+(at (select {s: (last (if (> x V) L4 0)) from: S4}) 's) -- (list L4)
+(at (select {s: (first (if (> (sum x) V) L4 0)) from: S4}) 's) -- (list L4)
+
+;; a literal, a call of builtins on a global, the else arm
+(at (select {s: (last (if (> x V) (list 4 5 6 7) 0)) from: S4}) 's) -- (list L4)
+(at (select {s: (last (if (> x V) (reverse L4) 0)) from: S4}) 's) -- (list (reverse L4))
+(at (select {s: (last (if (<= x V) 0 L4)) from: S4}) 's) -- (list L4)
+(at (select {s: (first (if (> (sum x) V) 0 L4)) from: S4}) 's) -- [0]
+
+;; a let local bound to the LIST; one bound to a column stays per row
+(at (select {s: (do (let a L4) (last (if (> x V) a 0))) from: S4}) 's) -- (list L4)
+(at (select {s: (do (let a c) (last (if (> x V) a 0))) from: S4}) 's) -- [7]
+
+;; a nested if of one value in an arm, and a chain of three arms
+(at (select {s: (last (if (> x V) (if true L4 0) 0)) from: S4}) 's) -- (list L4)
+(at (select {s: (last (if (> x V) (if (> (count x) 1) L4 0) 0)) from: S4}) 's) -- (list L4)
+(at (select {s: (first (if (> x 3) L4 (> x 1) (reverse L4) 0)) from: S4}) 's) -- [0]
+(at (select {s: (last (if (> x 3) L4 (> x 1) (reverse L4) 0)) from: S4}) 's) -- (list L4)
+(at (select {s: (first (if (> x 3) 0 (> x 1) 1 L4)) from: S4}) 's) -- (list L4)
+(at (select {r: (if (> x 3) 0 (> x 1) 1 L4) from: S4}) 'r) -- (list L4 1 1 0)
+
+;; where: keeping as many rows as the LIST is long, and the same rows
+;; filtered before the select
+(at (select {r: (if (> x 4) L4 0) from: S6 where: (> x 2)}) 'r) -- (list 0 0 L4 L4)
+(at (select {s: (last (if (> x 4) L4 0)) from: S6 where: (> x 2)}) 's) -- (list L4)
+(at (select {s: (first (if (> x 4) 0 L4)) from: S6 where: (> x 2)}) 's) -- (list L4)
+(at (select {s: (last (if (> x 4) L4 0)) from: (select {from: S6 where: (> x 2)})}) 's) -- (list L4)
+(at (select {s: (first (if (> x 4) 0 L4)) from: (select {from: S6 where: (> x 2)})}) 's) -- (list L4)
+
+;; no rows: as before
+(at (select {s: (last (if (> x 4) L4 0)) from: S6 where: (> x 9)}) 's) -- [0Nl]
+(at (select {s: (last (if (> x 4) L4 0)) from: (take S4 0)}) 's) -- [0Nl]
+
+;; under by:, each group's rows, as the projection without by: has them;
+;; a LIST column (G's l) is still read row by row
+(at (select {r: (if (> x V) L4 0) from: S4 by: k}) 'r) -- (list [0 0] (list 0 L4))
+(at (at (select {r: (if (> x V) L4 0) from: S4 by: k}) 'r) 1) -- (list (at P 2) (at P 3))
+(at (select {s: (last (if (> x V) L4 0)) from: S4 by: k}) 's) -- (list 0 L4)
+(at (at (select {s: (last (if (> x V) L4 0)) from: S4 by: k}) 's) 1) -- (last P)
+(set G (table [x l k] (list [1 2 3 4] (list [1 2] "two" 'three [7 8 9]) ['a 'a 'b 'b])))
+(set PG (at (select {r: (if (> x V) l 0) from: G}) 'r))
+PG -- (list 0 0 0 [7 8 9])
+(at (select {s: (last (if (> x V) l 0)) from: G}) 's) -- (list (last PG))
+(at (select {s: (first (if (> (sum x) V) l 0)) from: G}) 's) -- (list [1 2])
+(at (select {r: (if (> x V) l 0) from: G by: k}) 'r) -- (list [0 0] (list 0 [7 8 9]))
+(at (select {s: (last (if (> x V) l 0)) from: G by: k}) 's) -- (list 0 [7 8 9])
+
+;; update places the value as it places any reducer's: L4, as long as the
+;; rows, is the column, as (last (list 1 L4)) gives it
+(at (update {r: (last (if (> x V) L4 0)) from: S4}) 'r) -- (at (update {r: (last (list 1 L4)) from: S4}) 'r)
+(at (update {r: (last (if (> x V) L4 0)) from: S4}) 'r) -- (list 4 5 6 7)
+
+;; controls: a typed vector arm and a column arm keep their per-row value
+(at (select {s: (last (if (> x V) [4 5 6 7] 0)) from: S4}) 's) -- [7]
+(at (select {s: (last (if (> x V) c 0)) from: S4}) 's) -- [7]
+(at (select {s: (first (if (> (sum x) V) c 0)) from: S4}) 's) -- [4]
+
+;; an arm with an effect runs once, as before
+(set N 0)
+(at (select {s: (last (if (> x V) (do (set N (+ N 1)) L4) 0)) from: S4}) 's) -- (list L4)
+N -- 1

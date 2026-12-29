@@ -32,8 +32,12 @@
 (at (select {from: P a: (sums n) r: (+ [1 2 3] (sum k)) where: (> n 1)}) 'r) -- [8 9]
 (at (select {from: P r: (* (sum k) 2) m: (+ [1 2 3] n) where: (> n 1)}) 'r) -- [12 12]
 (at (select {from: P s: (sum n) r: (* (sum k) 2) m: (sum (+ v3 n)) where: (> n 1)}) 'r) -- [12]
-;; and an if choosing between literals
-(at (select {from: P a: n r: (if (> (sum k) 1) [1 2 3] [4 5 6]) where: (> n 1)}) 'r) -- [2 3]
+;; and an if choosing between literals, whose arms read no row: the arm
+;; taken is whole over the kept rows (#3154), so beside two of them a
+;; literal of three raises, and one of two stands beside them
+(select {from: P a: n r: (if (> (sum k) 1) [1 2 3] [4 5 6]) where: (> n 1)}) !- domain
+(at (select {from: P a: n r: (if (> (sum k) 1) [1 2] [4 5]) where: (> n 1)}) 'r) -- [1 2]
+(at (select {from: P r: (if (> (sum k) 1) [1 2 3] [4 5 6]) where: (> n 1)}) 'r) -- [1 2 3]
 ;; a where: with an effect still runs once
 (do (set cnt 0) (list (at (select {from: P a: n r: (+ n (count v3)) where: (wk n)}) 'r) cnt)) -- (list [4 5] 1)
 ;; an output beside the aggregate that reads a free vector, under a where:
@@ -41,7 +45,8 @@
 (do (set cnt 0) (list (at (select {from: P a: (sums n) r: (+ [1 2 3] (sum k)) where: (wk n)}) 'r) cnt)) -- (list [8 9] 1)
 (do (set cnt 0) (list (at (select {from: P a: n r: (+ [1 2 3] (sum k)) where: (wk n)}) 'r) cnt)) -- (list [8 9] 1)
 (do (set cnt 0) (list (at (select {from: P m: (+ v3 n) r: (* (sum k) 2) where: (wk n)}) 'r) cnt)) -- (list [12 12] 1)
-(do (set cnt 0) (list (at (select {from: P a: n r: (if (> (sum k) 1) [1 2 3] [4 5 6]) where: (wk n)}) 'r) cnt)) -- (list [2 3] 1)
+(do (set cnt 0) (list (at (select {from: P a: n r: (if (> (sum k) 1) [1 2] [4 5]) where: (wk n)}) 'r) cnt)) -- (list [1 2] 1)
+(do (set cnt 0) (list (at (select {from: P r: (if (> (sum k) 1) [1 2 3] [4 5 6]) where: (wk n)}) 'r) cnt)) -- (list [1 2 3] 1)
 ;; with no where:, every row, as before
 (at (select {from: P a: n r: (take [1] (count v3))}) 'r) -- [1 1 1]
 (.sys.exec (format "rm -rf %" R)) -- 0

@@ -1,0 +1,29 @@
+;; Cosine ties these rows. L2 and inner product both favor the second.
+(set T (table [id vec] (list [0 1] (list [1.0 0.0] [2.0 0.0]))))
+(set Q [2.0 0.0])
+(at (select {from: T nearest: (.emb.knn vec Q) take: 1}) 'id) -- [0]
+(at (select {from: T nearest: (.emb.knn vec Q cosine) take: 1}) 'id) -- [0]
+(at (select {from: T nearest: (.emb.knn vec Q 'cosine) take: 1}) 'id) -- [0]
+(at (select {from: T nearest: (.emb.knn vec Q l2) take: 1}) 'id) -- [1]
+(at (select {from: T nearest: (.emb.knn vec Q 'l2) take: 1}) 'id) -- [1]
+(at (select {from: T nearest: (.emb.knn vec Q ip) take: 1}) 'id) -- [1]
+(set R (select {from: T nearest: (.emb.knn vec Q 'ip) take: 1 id: id d: _dist}))
+(at R 'id) -- [1]
+(at (at R 'd) 0) -- -4.0
+
+;; Metric syntax is inspected without evaluating it.
+(set diagnostic (fn [e] (list (at e 'code) (at e 'msg))))
+(set expected (list 'domain "nearest (.emb.knn): metric must be 'cosine, 'l2, or 'ip"))
+(try (select {from: T nearest: (.emb.knn vec Q 'bogus) take: 1}) diagnostic) -- expected
+(try (select {from: T nearest: (.emb.knn vec Q 42) take: 1}) diagnostic) -- expected
+(set calls 0)
+(try (select {from: T nearest: (.emb.knn vec Q (do (set calls (+ calls 1)) 'l2)) take: 1}) diagnostic) -- expected
+calls -- 0
+
+;; Each rejected query prepares a buffer larger than the allowed heap growth.
+(set bigQ (take Q 4096))
+(set reject (fn [i] (try (select {from: T nearest: (.emb.knn vec bigQ 42) take: 1}) (fn [e] (at e 'code)))))
+(map reject (til 32))
+(set before (at (.sys.mem) 'bytes-allocated))
+(map reject (til 32)) -- (take [domain] 32)
+(< (- (at (.sys.mem) 'bytes-allocated) before) 4096) -- true

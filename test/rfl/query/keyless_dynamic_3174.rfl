@@ -1,0 +1,19 @@
+;; #3174: a lexical read rewritten for an aggregate must not create a
+;; binding accessible by spelling its former alias, even after capture.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) x: (do (set saved (fn [] (eval (as 'SYMBOL "__hl 0")))) 1) s: (count a) from: t}))) [7 8 9])
+(saved) !- name
+((de (ser saved))) !- name
+((fn [a] (select {a: (sum v) s: (count a) q: (count (eval (as 'SYMBOL "__hl 0"))) from: t})) [7 8 9]) !- name
+;; A real binding of that spelling is still visible to both closures.
+(eval (list 'set (as 'SYMBOL "__hl 0") 44))
+(saved) -- 44
+((de (ser saved))) -- 44
+((fn [a] (value (select {a: (sum v) s: (count a) q: (first (eval (as 'SYMBOL "__hl 0"))) from: t}))) [7 8 9]) -- (list [10] [3] [44])
+(eval (list 'set (as 'SYMBOL "__hl 0") 0))
+;; The real parameter remains available by computed name.
+((fn [a] (value (select {a: (sum v) x: (do (set saved (fn [] (eval (as 'SYMBOL "a")))) 1) s: (count a) from: t}))) [7 8 9])
+(saved) -- [7 8 9]
+((de (ser saved))) -- [7 8 9]
+(set saved 0)
+(set t 0)

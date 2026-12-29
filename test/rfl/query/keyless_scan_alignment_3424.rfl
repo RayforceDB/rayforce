@@ -1,0 +1,85 @@
+;; @also-unfused
+;; #3424. In a select without by:, an aggregate of a scan whose collection
+;; reads elementwise a vector literal as long as the table, (+ v [10 20 30]),
+;; reads that vector at the rows where: keeps, as beside `k: 7`.  Alone it
+;; was read whole against the kept column and raised length 2 vs 3.
+(set t (table [g v] (list [1 1 2] [1 2 3])))
+
+;; the operands each filtered by hand: the kept rows' prefixes
+(scan + (+ [2 3] [20 30])) -- [22 55]
+(scan + (+ [1 3] [10 30])) -- [11 44]
+
+;; a contiguous where:, alone, beside another aggregate and beside k: 7
+(at (select {s: (first (scan + (+ v [10 20 30]))) from: t where: (> v 1)}) 's) -- [22]
+(at (select {s: (last (scan + (+ v [10 20 30]))) from: t where: (> v 1)}) 's) -- [55]
+(at (select {s: (sum (scan + (+ v [10 20 30]))) from: t where: (> v 1)}) 's) -- [77]
+(at (select {s: (count (scan + (+ v [10 20 30]))) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (sum (scan + (+ v [10 20 30]))) c: (sum v) from: t where: (> v 1)}) 's) -- [77]
+(at (select {s: (first (scan + (+ v [10 20 30]))) k: 7 from: t where: (> v 1)}) 's) -- [22]
+(at (select {s: (last (scan + (+ v [10 20 30]))) k: 7 from: t where: (> v 1)}) 's) -- [55]
+(at (select {s: (sum (scan + (+ v [10 20 30]))) k: 7 from: t where: (> v 1)}) 's) -- [77]
+
+;; a where: keeping rows apart: the same prefixes as filtering first
+(at (select {s: (first (scan + (+ v [10 20 30]))) from: t where: (!= v 2)}) 's) -- (enlist (first (scan + (+ [1 3] [10 30]))))
+(at (select {s: (last (scan + (+ v [10 20 30]))) from: t where: (!= v 2)}) 's) -- (enlist (last (scan + (+ [1 3] [10 30]))))
+(at (select {s: (sum (scan + (+ v [10 20 30]))) from: t where: (!= v 2)}) 's) -- [55]
+(at (select {s: (first (scan + (+ v [10 20 30]))) k: 7 from: t where: (!= v 2)}) 's) -- [11]
+(at (select {s: (last (scan + (+ v [10 20 30]))) k: 7 from: t where: (!= v 2)}) 's) -- [44]
+(at (select {s: (sum (scan + (+ v [10 20 30]))) k: 7 from: t where: (!= v 2)}) 's) -- [55]
+
+;; a global holding the vector, a lambda callback, an initial value,
+;; scan-right and an operand nested in another elementwise call
+(set W [10 20 30])
+(at (select {s: (sum (scan + (+ v W))) from: t where: (> v 1)}) 's) -- [77]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) (+ v [10 20 30]))) from: t where: (> v 1)}) 's) -- [77]
+(at (select {s: (sum (scan + 100 (+ v [10 20 30]))) from: t where: (> v 1)}) 's) -- [277]
+(at (select {s: (sum (scan + 100 (+ v [10 20 30]))) k: 7 from: t where: (> v 1)}) 's) -- [277]
+(at (select {s: (sum (scan-right + (+ v [10 20 30]))) from: t where: (> v 1)}) 's) -- [88]
+(at (select {s: (sum (scan-right + (+ v [10 20 30]))) k: 7 from: t where: (> v 1)}) 's) -- [88]
+(at (select {s: (sum (scan + (* 2 (+ v [10 20 30])))) from: t where: (> v 1)}) 's) -- [154]
+
+;; a callback with an effect runs once per step, as beside k: 7
+(set N 0)
+(set C (fn [a b] (set N (+ N 1)) (+ a b)))
+(do (set N 0) (list (at (select {s: (sum (scan C (+ v [10 20 30]))) from: t where: (> v 1)}) 's) N)) -- (list [77] 1)
+(do (set N 0) (list (at (select {s: (sum (scan C (+ v [10 20 30]))) k: 7 from: t where: (> v 1)}) 's) N)) -- (list [77] 1)
+
+;; no row kept: an empty scan in both layouts
+(at (select {s: (sum (scan + (+ v [10 20 30]))) from: t where: (> v 9)}) 's) -- [0]
+(at (select {s: (sum (scan + (+ v [10 20 30]))) k: 7 from: t where: (> v 9)}) 's) -- [0]
+(at (select {s: (count (scan + (+ v [10 20 30]))) from: t where: (> v 9)}) 's) -- [0]
+(at (select {s: (first (scan + (+ v [10 20 30]))) from: t where: (> v 9)}) 's) -- [0Nl]
+(at (select {s: (first (scan + (+ v [10 20 30]))) k: 7 from: t where: (> v 9)}) 's) -- [0Nl]
+(at (select {s: (last (scan + (+ v [10 20 30]))) from: t where: (> v 9)}) 's) -- [0Nl]
+
+;; no where:, or one keeping every row: the vector as written
+(at (select {s: (sum (scan + (+ v [10 20 30]))) from: t}) 's) -- [110]
+(at (select {s: (sum (scan + (+ v [10 20 30]))) from: t where: (> v 0)}) 's) -- [110]
+
+;; a vector as long as the kept rows is no column: read as written
+(at (select {s: (sum (scan + (+ v [10 20]))) from: t where: (> v 1)}) 's) -- [47]
+(at (select {s: (sum (scan + (+ v [10 20]))) k: 7 from: t where: (> v 1)}) 's) -- [47]
+(set W2 [10 20])
+(at (select {s: (sum (scan + (+ v W2))) from: t where: (> v 1)}) 's) -- [47]
+
+;; nor is one of another length: its length error stands in both layouts
+(at (select {s: (sum (scan + (+ v [10 20 30 40]))) from: t where: (> v 1)}) 's) !- length
+(at (select {s: (sum (scan + (+ v [10 20 30 40]))) k: 7 from: t where: (> v 1)}) 's) !- length
+(at (select {s: (first (scan + (+ v [10 20 30 40]))) from: t where: (> v 1)}) 's) !- length
+
+;; a vector read whole, not elementwise, is not aligned: as beside k: 7
+(at (select {s: (sum (scan + (+ v (reverse [10 20 30])))) from: t where: (> v 1)}) 's) !- length
+(at (select {s: (sum (scan + (+ v (reverse [10 20 30])))) k: 7 from: t where: (> v 1)}) 's) !- length
+
+;; a collection reading no column keeps its reading: scanned whole
+(at (select {s: (sum (scan + [10 20 30])) from: t where: (> v 1)}) 's) -- [100]
+(at (select {s: (sum (scan + [10 20 30])) k: 7 from: t where: (> v 1)}) 's) -- [100]
+(at (select {s: (sum (scan + (+ [1 2 3] [10 20 30]))) from: t where: (> v 1)}) 's) -- [110]
+(at (select {s: (sum (scan + (+ [1 2 3] [10 20 30]))) k: 7 from: t where: (> v 1)}) 's) -- [110]
+
+;; the documented #2101 readings of a literal beside no column stand
+(set u (table [a b] (list [10 20 30] [1 2 3])))
+(at (select {r: (+ [1 2 3] (count u)) from: u where: (> a 10)}) 'r) -- [4 5 6]
+(at (select {x: a r: (+ [1 2 3] (count u)) from: u where: (> a 10)}) 'r) -- [5 6]
+(at (select {r: (+ [1 2] (count u)) from: u where: (> a 10)}) 'r) -- [4 5]
+(at (select {x: a r: (+ [1 2] (count u)) from: u where: (> a 10)}) 'r) !- domain

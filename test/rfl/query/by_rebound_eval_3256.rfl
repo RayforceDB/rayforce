@@ -1,0 +1,126 @@
+;; The final call sees the global written by set. Reset it before each spelling.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set c (parse "(do (set n (+ n 1)) (set f take) (f v 1))"))
+(set f +)
+(set n 0)
+(at (select {r: (count (eval c)) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+(set f +)
+(set n 0)
+(at (select {r: (+ 0 (count (eval c))) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+(set f +)
+(set n 0)
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (set f take) (f v 1))"))) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+(set f +)
+(set n 0)
+(at (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (set f take) (f v 1))")))) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+
+(set bad (parse "(do (set n (+ n 1)) (set f take) (f v (if (== n 2) 'bad 1)))"))
+(set f (fn [x y] x))
+(set n 0)
+(select {r: (count (eval bad)) from: t by: w}) !- type
+n -- 2
+(set f (fn [x y] x))
+(set n 0)
+(select {r: (+ 0 (count (eval bad))) from: t by: w}) !- type
+n -- 2
+
+;; A global write cannot replace a lexical binding. A saved alias
+;; continues to hold the value it read before the next write.
+(set n 0)
+(set c (parse "(do (set n (+ n 1)) (let f take) (set f +) (f v 1))"))
+(at (select {r: (count (eval c)) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+(set f +)
+(set n 0)
+(set c (parse "(do (set n (+ n 1)) (set f take) (let g f) (set f +) (g v 1))"))
+(at (select {r: (count (eval c)) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+
+;; A helper or a selected branch can write the head of the final call.
+(set change (fn [] (set f take)))
+(set indirect (parse "(do (set n (+ n 1)) (change) (f v 1))"))
+(set reset (fn [] (set n 0) (set f +)))
+(reset)
+(at (select {r: (count (eval indirect)) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+(reset)
+(at (select {r: (+ 0 (count (eval indirect))) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+(reset)
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (change) (f v 1))))) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+(reset)
+(at (select {r: (count (eval (parse "(do (set n (+ n 1)) (change) (f v 1))"))) from: t by: w where: (< v 4)}) 'r) -- [1 1]
+n -- 2
+(reset)
+(set branch (parse "(do (set n (+ n 1)) (if true (set f take) 0) (f v 1))"))
+(at (select {r: (count (eval branch)) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+(reset)
+(set bad (parse "(do (set n (+ n 1)) (change) (f v (if (== n 2) 'bad 1)))"))
+(select {r: (count (eval bad)) from: t by: w}) !- type
+n -- 2
+(reset)
+(select {r: (+ 0 (count (eval bad))) from: t by: w}) !- type
+n -- 2
+
+;; The planner must not invoke the writer. Only its global survives,
+;; with the value read in the helper's own scope.
+(set hits 0)
+(set install (fn [op] (set hits (+ hits 1)) (let saved op) (set f saved)))
+(reset)
+(set c (parse "(do (set n (+ n 1)) (install take) (f v 1))"))
+(at (select {r: (count (eval c)) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+hits -- 3
+(reset)
+(set c (parse "(do (set n (+ n 1)) (let f +) (install take) (f v 1))"))
+(at (select {r: (count (eval c)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+hits -- 4
+
+;; The initializer runs before the final head is read, even when its
+;; return value is discarded. Count the writes separately from the rows.
+(set change (fn [] (set hits (+ hits 1)) (set f take)))
+(set reset (fn [] (set hits 0) (set n 0) (set f +)))
+(set init (parse "(do (set n (+ n 1)) (let ignored (change)) (f v 1))"))
+(reset)
+(at (select {r: (count (eval init)) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+hits -- 3
+(reset)
+(at (select {r: (+ 0 (count (eval init))) from: t by: w}) 'r) -- [1 1 1]
+n -- 3
+hits -- 3
+(reset)
+(at (select {r: (count (eval (quote (do (let ignored (change)) (f v 1))))) from: t by: w}) 'r) -- [1 1 1]
+hits -- 3
+(reset)
+(at (select {r: (count (eval (parse "(do (set ignored (change)) (f v 1))"))) from: t by: w}) 'r) -- [1 1 1]
+hits -- 3
+(reset)
+(set skipped (parse "(do (set n (+ n 1)) (let ignored (if (== 1 0) (change) 0)) (f v 1))"))
+(at (select {r: (count (eval skipped)) from: t by: w}) 'r) -- [2 1 1]
+n -- 1
+hits -- 0
+(reset)
+(at (select {r: (+ 0 (count (eval skipped))) from: t by: w}) 'r) -- [2 1 1]
+n -- 3
+hits -- 0
+(reset)
+(set selected (parse "(do (if (== 1 1) (change) 0) (f v 1))"))
+(at (select {r: (count (eval selected)) from: t by: w}) 'r) -- [1 1 1]
+hits -- 3
+
+;; Stop at the second surviving group, before any later write.
+(set bad (parse "(do (let ignored (change)) (f v (if (== hits 2) missing3256 1)))"))
+(reset)
+(select {r: (count (eval bad)) from: t by: w where: (< v 4)}) !- name
+hits -- 2
+(reset)
+(select {r: (+ 0 (count (eval bad))) from: t by: w where: (< v 4)}) !- name
+hits -- 2

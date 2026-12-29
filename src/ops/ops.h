@@ -100,7 +100,11 @@ bool     ray_interrupt_pending(void);
 /* The IPC request cancel (src/lang/eval.c, #1623): a client's cancel byte
  * for the request a server evaluates is honoured only on the thread
  * evaluating it, never consumed or cleared by a client thread. */
-typedef struct { const void* thread; bool cancelled; } ray_cancel_save_t;
+typedef struct {
+    const void* thread;
+    bool        cancelled;
+    bool        process;     /* begin cleared a process cancel; end leaves it cleared */
+} ray_cancel_save_t;
 void     ray_cancel_request(void);            /* async-signal-safe */
 bool     ray_request_cancelled(void);         /* for the calling thread */
 void     ray_cancel_request_begin(ray_cancel_save_t* save);
@@ -126,6 +130,26 @@ typedef struct {
 void     ray_query_time_begin(ray_query_time_save_t* save, bool limited);
 ray_t*   ray_query_time_end(const ray_query_time_save_t* save, ray_t* result);
 bool     ray_query_time_expired(void);
+/* The hang-up watch (#2505; ray_ipc_hangup_cancel_set in rayforce.h).
+ * begin starts watching the request the calling thread evaluates with
+ * `probe` (NULL: not watched) and saves an outer request's watch; end
+ * gives it back, and the outer request's next checkpoint probes at once.
+ * stop ends the watch of the running request early (it was journaled).
+ * The checkpoints of the thread that began a watch, never a pool
+ * worker's, call the probe now and then and, when it answers true, raise
+ * the request cancel; fired answers whether that happened to the running
+ * request.  check probes now, for a wait no checkpoint bounds. */
+typedef struct { bool (*probe)(void); bool fired; } ray_hangup_save_t;
+void     ray_hangup_watch_begin(ray_hangup_save_t* save, bool (*probe)(void));
+void     ray_hangup_watch_stop(void);
+void     ray_hangup_watch_end(const ray_hangup_save_t* save);
+bool     ray_hangup_fired(void);
+bool     ray_hangup_check(void);
+#ifdef DEBUG
+/* Test seam: the calling thread's interpreter-checkpoint counter, which
+ * picks the QT_SPARSE-th visits of a passive checkpoint (src/lang/eval.c). */
+void     ray_test_checkpoint_skip_set(uint32_t n);
+#endif
 /* The calling thread is one of the pool's workers (src/core/pool.c). */
 bool     ray_pool_on_worker(void);
 /* Pool windows that woke a worker while counting was armed (a counter),
@@ -258,6 +282,7 @@ static inline bool ray_has_timespan(const ray_t* x) {
 #define OP_RECIPROCAL   143  /* unary: reciprocal -> F64 */
 #define OP_SIGNUM       144  /* unary: signum -> I64 */
 #define OP_STR_FIND     146  /* binary: string search pattern -> I64 */
+#define OP_TZ_SHIFT     150  /* unary: a UTC instant on a zone's wall clock, its offset, or a wall clock's instant */
 
 /* EXTRACT / DATE_TRUNC field identifiers */
 #define RAY_EXTRACT_YEAR    0
@@ -658,6 +683,7 @@ static inline bool agg_is_truth_agg(uint16_t op) {
 #define RAY_WIN_COUNT         8
 #define RAY_WIN_LAG           9
 #define RAY_WIN_LEAD         10
+#define RAY_WIN_SHIFT_ZERO  (-1)
 #define RAY_WIN_FIRST_VALUE  11
 #define RAY_WIN_LAST_VALUE   12
 #define RAY_WIN_NTH_VALUE   13
@@ -730,6 +756,12 @@ typedef struct ray_op_ext {
              * probability bits in this int64 slot.  NULL for groups
              * whose aggs all take no scalar param. */
             int64_t*    agg_k;
+            /* Bit a set: agg a's input is a U8 that stands for an I64
+             * (the expression bridge's sum of a byte-armed if), whose
+             * plan is the I64 input's: its kernel features and, in the
+             * payload a route compares, eight bytes a row.  Aggs past
+             * the 64th are never so marked. */
+            uint64_t    agg_i64_bytes;
         };
         struct {               /* OP_SORT: multi-column sort */
             uint32_t*  columns;     /* node ids */
@@ -792,6 +824,7 @@ typedef struct ray_op_ext {
             int32_t   metric;         /* ray_hnsw_metric_t — KNN variant only */
             int64_t   k;              /* target result count from `take` */
             int32_t   ef_search;      /* ANN only */
+            const struct emb_query* prepared; /* borrowed for exact search, NULL for float callers */
         } rerank;
         struct {  /* OP_PIVOT */
             uint32_t*   index_cols;   /* OP_SCAN node ids for index columns */
@@ -860,6 +893,9 @@ typedef struct ray_graph {
      * its free names are lexical (globals or columns), never the formals
      * of the helper that called it. */
     int             cexpr_env_base;
+    /* Borrowed closure dictionary of the lambda currently being inlined in
+     * compile_expr_dag_node, or NULL. */
+    ray_t*          cexpr_closure;
     /* Depth of named-helper bodies being inlined.  Their text was written
      * outside the query, so a literal symbol in them is the symbol, as in
      * bytecode; a lambda written inline in the query keeps the query's
@@ -970,6 +1006,7 @@ typedef struct ray_graph {
      * key, a join, a count of a select, a delete, the window form) leaves
      * such an `if` to the evaluator from ray_if. */
     bool            if_cell_catch;
+    bool            if_filtered_empty; /* a select over already filtered rows, none kept (#3297) */
     /* The note of the taken-arm walk (if_arm_per_row, pivot.c): per node,
      * its answer and the levels below it, kept for the whole plan so the
      * walks of nested ifs that share an argument visit it once in all
@@ -1161,6 +1198,12 @@ extern _Thread_local uint32_t ray_graph_nodes_peak_for_test;
  * set them to 0 (#2729). */
 extern _Thread_local uint64_t ray_row_globals_visits_for_test;
 extern _Thread_local uint64_t ray_row_globals_arm_types_for_test;
+/* Test seam: the calls of split_output_one_value, whether a keyless
+ * select's output is one value over its aggregates' row, since the test
+ * last set it to 0 (#3153). */
+extern _Thread_local uint64_t ray_split_one_value_visits_for_test;
+/* Helper bodies inspected by rw_may_read_column (#3175). */
+extern _Thread_local uint64_t ray_rw_helper_visits_for_test;
 /* Test seam: the visits of the purity walk while a grouped update judges
  * an output's if conditions (update_cond_whole), the names among them, and
  * the forms it noted pure; with notes_off it takes no note (the walk as
@@ -1250,6 +1293,11 @@ ray_op_t* ray_str_find_op(ray_graph_t* g, ray_op_t* input, ray_op_t* pattern);
 /* Date/time extraction and truncation */
 ray_op_t* ray_extract(ray_graph_t* g, ray_op_t* col, int64_t field);
 ray_op_t* ray_date_trunc(ray_graph_t* g, ray_op_t* col, int64_t field);
+/* (.time.tz.local 'Zone col), (.time.tz.offset 'Zone col) or
+ * (.time.tz.utc 'Zone 'earlier|'later col), as `mode` says (RTE_TZ_*,
+ * temporal.h).  `zone` is the zone's index in the database, as
+ * ray_temporal_tz_index answered it. */
+ray_op_t* ray_tz_shift(ray_graph_t* g, ray_op_t* col, int32_t zone, int mode);
 
 /* Reduction ops */
 ray_op_t* ray_sum(ray_graph_t* g, ray_op_t* a);
@@ -1450,6 +1498,12 @@ ray_t* ray_execute(ray_graph_t* g, ray_op_t* root);
 #define RAY_LAZY_OP(p)    (*(ray_op_t**)(((p)->aux) + 8))
 
 ray_op_t* ray_graph_input_vec(ray_graph_t* g, ray_t* vec);
+/* Validate a lazy handle as the input to a zero-row lag/lead shift.
+ * Preserves known vector/list lazy handles without materializing; materializes
+ * unknown/scalar handles to reject non-vector results with a type error.
+ * Returns an owned value/handle or an owned error. */
+ray_t*    ray_lazy_shift_zero(ray_t* lazy, const char* name);
+
 ray_t*    ray_lazy_wrap(ray_graph_t* g, ray_op_t* op);
 ray_t*    ray_lazy_append(ray_t* lazy, uint16_t opcode);
 
@@ -1498,10 +1552,24 @@ ray_t* ray_query_edge_value(void* fnp, ray_t* arg, uint8_t rows);
 /* The table a helper called from a query may read columns from: the
  * source schema while a projection binds aliases, else the active table. */
 ray_t* ray_query_helper_table(void);
+/* A grouped output can keep one idle callback execution block between groups. */
+ray_t** ray_query_callback_spare(void);
 /* Whether `body` is the body of a lambda the last form of a query's `do`
  * writes, in a scope still open, and `sym` a name of that do's `let`s it
  * may read (hoist_note_fns). */
 bool   ray_query_let_hoisted(ray_t* body, int64_t sym);
+/* Borrowed source literal, with a scope to pop after capture, or NULL/error. */
+ray_t* ray_query_do_literal(ray_t** args, int64_t n);
+/* One literal's aggregate-local reads. Initialized lazily on the first
+ * candidate; the caller frees storage, if any, after the frame walk. */
+typedef struct {
+    ray_t* storage;
+    uint64_t first;
+    uint32_t words;
+    bool deep, failed;
+} ray_query_capture_t;
+bool   ray_query_captures_agg_local(ray_query_capture_t* reads, ray_t** body, int64_t nbody, int64_t sym);
+
 /* The two behind ray_active_query_table and ray_query_helper_table, for a
  * test paid per call of a lambda a builtin calls (call_lambda, #1762). */
 extern _Thread_local ray_t* g_active_query_table;
@@ -1583,6 +1651,14 @@ extern _Thread_local uint32_t ray_if_cell_seen;
  * cell by the plan's reduction of each group, which is not always the
  * direct call's cell (if_cell_check). */
 bool ray_if_in_update_by(void);
+/* Grouped update's row pass (#3041): is it reading a row now, and the length
+ * error of an atom standing for the group's rows against a vector free of them. */
+bool ray_update_group_row_active(void);
+ray_t* ray_update_group_arith_error(ray_t* left, ray_t* right, const ray_t* outer);
+/* The arithmetic call the row pass is in (eval.c): a column's cell inside
+ * one that holds an `if` stands for the group's rows too. */
+#define RAY_UPDATE_NO_OUTER ((const ray_t*)&ray_update_row_outer)
+extern _Thread_local const ray_t* ray_update_row_outer;
 /* A shared value kept with rows made from a stand-in (#2268): `mask`, a
  * BOOL vector of its rows or a BOOL atom for every row; t, out and side,
  * the cell's type, the `if`'s, the arm, for the error */

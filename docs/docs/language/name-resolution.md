@@ -74,8 +74,11 @@ top level of a script file, which runs as one `do`, is seen the same way by
 the calls made under that frame, and only by them. `pmap` called under the
 frame answers as `map` does: a function naming a hidden name runs its calls
 on the calling thread. Any other thread keeps calling what the global holds.
-A helper a query calls does not see the frame either: its free names are
-source columns and globals ([Names in queries](#names-in-queries)):
+In a query helper, distinguish the call head from a value it reads.
+The head keeps its query lookup. A free numeric argument such as `abc`
+in `(neg abc)` can see the interpreted frame even when a keyless aggregate
+inlines the helper. A calling function's own parameters and local bindings
+stay private (see [Names in queries](#names-in-queries)).
 
 ```lisp
 (set k count)
@@ -116,7 +119,14 @@ value subsequent reads see.
 
 A source column takes precedence over a global of the same name. To use a
 global, bind it to a different local name before the query, or pass it as a
-parameter to a helper. A local parameter or `let` named like a column hides
+parameter to a helper. This holds for a column whose whole name is dotted:
+over a table with a column `my.X`, `my.X` is that column, bare and in an
+aggregate, with `by:` or without, also beside a column `my` and when a global
+dict `my` has a member `X`; `(set myX my.X)` before the query keeps the member
+at hand as `myX`. An accessor still comes first: with a date column `d`, `d.dd`
+is the day, also beside a column named `d.dd`
+([#3132](https://github.com/RayforceDB/rayforce/issues/3132)).
+A local parameter or `let` named like a column hides
 that column. A column handed to a helper is the column whatever the global of
 its name holds: with `(set f (fn [x] x))`, a column `f` passed to a helper,
 `(h f x)`, answers as with no global `f`, where it was read row by row

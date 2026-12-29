@@ -10,7 +10,12 @@
 
 #include <rayforce.h>
 #include "core/qlog.h"
+#include "core/runtime.h"
 #include "table/sym.h"
+
+/* The refusal count (#1962) rides in bytes `status` never used: the ring's
+ * 4096 rows take no more memory than before it (344 bytes each). */
+_Static_assert(sizeof(ray_qlog_row_t) <= 344, "a query-log row grew");
 
 /* Single global instance.  Zero-initialised: disabled, empty ring. */
 ray_qlog_t g_qlog;
@@ -52,6 +57,7 @@ void ray_qlog_end(ray_qlog_ctx_t* c, const char* src, size_t src_len,
     bool timed = c->arrived_ns > 0 && c->started_ns >= c->arrived_ns;
     row->arrived_ns  = timed ? c->arrived_ns : 0;
     row->queued_ns   = timed ? c->started_ns - c->arrived_ns : 0;
+    row->refused     = __VM ? __VM->refused : 0;   /* ray_eval_refused */
 
     row->workers     = (int32_t)metrics.workers;
     row->parallelism = metrics.parallelism;
@@ -191,6 +197,78 @@ ray_t* ray_qlog_timing_table(int64_t from) {
         }
     }
     return tbl;
+}
+
+/* Release a view's columns: vectors, errors and NULLs alike. */
+static void qlog_drop_cols(int n, ray_t** cols) {
+    for (int i = 0; i < n; i++) {
+        if (!cols[i]) continue;
+        if (RAY_IS_ERR(cols[i])) ray_error_free(cols[i]);
+        else ray_release(cols[i]);
+        cols[i] = NULL;
+    }
+}
+
+ray_t* ray_qlog_view(int n, ray_t** cols, const char* const* names, const char* what) {
+    for (int i = 0; i < n; i++)
+        if (!cols[i] || RAY_IS_ERR(cols[i])) {
+            ray_t* err = cols[i];
+            cols[i] = NULL;                    /* answered, not dropped */
+            qlog_drop_cols(n, cols);
+            return err ? err : ray_error("oom", "%s: column alloc", what);
+        }
+    int64_t ids[8];
+    if (n > (int)(sizeof(ids) / sizeof(ids[0]))) {
+        qlog_drop_cols(n, cols);
+        return ray_error("domain", "%s: %d columns", what, n);
+    }
+    /* Every name before the table: a column is never added under -1. */
+    for (int i = 0; i < n; i++) {
+        ids[i] = ray_sym_intern(names[i], strlen(names[i]));
+        if (ids[i] < 0) {
+            qlog_drop_cols(n, cols);
+            return ray_sym_intern_error(names[i], strlen(names[i]));
+        }
+    }
+    ray_t* tbl = ray_table_new(n);
+    if (!tbl || RAY_IS_ERR(tbl)) {
+        qlog_drop_cols(n, cols);
+        return tbl ? tbl : ray_error("oom", "%s: table", what);
+    }
+    for (int i = 0; i < n; i++) {
+        tbl = ray_table_add_col(tbl, ids[i], cols[i]);
+        ray_release(cols[i]);
+        cols[i] = NULL;
+        if (RAY_IS_ERR(tbl)) {
+            qlog_drop_cols(n, cols);
+            return tbl;
+        }
+    }
+    return tbl;
+}
+
+/* {seq refused} for the kept rows from `from` on, oldest first: the rows
+ * ray_qlog_table answers, in the same order, a row with none included. */
+ray_t* ray_qlog_refusals_table(int64_t from) {
+    uint64_t logged = atomic_load_explicit(&g_qlog.logged, memory_order_relaxed);
+    uint64_t kept = logged < RAY_QLOG_CAP ? logged : RAY_QLOG_CAP;
+    uint64_t first = logged - kept + 1;
+    if (from > 0 && (uint64_t)from > first) first = (uint64_t)from;
+    int64_t n = first <= logged ? (int64_t)(logged - first + 1) : 0;
+
+    static const char* const names[] = { "seq", "refused" };
+    ray_t* cols[2] = { ray_vec_new(RAY_I64, n), ray_vec_new(RAY_I64, n) };
+    if (cols[0] && !RAY_IS_ERR(cols[0]) && cols[1] && !RAY_IS_ERR(cols[1])) {
+        int64_t* seqs = (int64_t*)ray_data(cols[0]);
+        int64_t* refs = (int64_t*)ray_data(cols[1]);
+        for (int i = 0; i < 2; i++) cols[i]->len = n;
+        for (int64_t i = 0; i < n; i++) {
+            const ray_qlog_row_t* r = &g_qlog.slot[(first - 1 + (uint64_t)i) & (RAY_QLOG_CAP - 1)];
+            seqs[i] = r->seq;
+            refs[i] = r->refused;
+        }
+    }
+    return ray_qlog_view(2, cols, names, "sys.querylog.refusals");
 }
 
 /* {next dropped capacity}: the seq the next logged row gets, the rows

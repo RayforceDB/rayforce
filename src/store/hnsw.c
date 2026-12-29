@@ -197,18 +197,48 @@ static void visited_set(hnsw_visited_t* v, int64_t id) {
  * -------------------------------------------------------------------------- */
 
 static int64_t layer_local_idx(const ray_hnsw_layer_t* layer, int64_t global_id) {
-    /* For layer 0, all nodes are present: local == global */
-    /* For higher layers, linear scan (small) or we could build a reverse map */
+    if (global_id < 0) return -1;
+
+    /* Build emits increasing ids, with every id present at layer zero. */
+    if (global_id < layer->n_nodes && layer->node_ids[global_id] == global_id)
+        return global_id;
+
+    int64_t lo = 0, hi = layer->n_nodes;
+    while (lo < hi) {
+        int64_t mid = lo + (hi - lo) / 2;
+        int64_t id = layer->node_ids[mid];
+        if (id == global_id) return mid;
+        if (id < global_id) lo = mid + 1;
+        else hi = mid;
+    }
+
+    /* Persisted layers allow arbitrary slot order, even at layer zero.
+     * A binary search miss cannot rule out membership in that case. */
     for (int64_t i = 0; i < layer->n_nodes; i++) {
         if (layer->node_ids[i] == global_id) return i;
     }
     return -1;
 }
 
+/* Construction only. For each block of 64 global ids, record how many
+ * members precede the block and which ids belong to this upper layer.
+ * Build visits only members, in layers whose slots follow global id order. */
+typedef struct {
+    int64_t first;
+    uint64_t members;
+} hnsw_rank_t;
+
+static int64_t layer_slot(const ray_hnsw_layer_t* layer, int64_t id, const hnsw_rank_t* ranks) {
+    if (!ranks) return layer_local_idx(layer, id);
+    const hnsw_rank_t* block = &ranks[id / 64];
+    uint64_t below = (UINT64_C(1) << (id % 64)) - 1;
+    return block->first + __builtin_popcountll(block->members & below);
+}
+
 /* Get neighbor list for a node in a layer (by global id) */
 static int64_t* layer_neighbors(const ray_hnsw_layer_t* layer, int64_t global_id,
-                                  int64_t* out_M_max) {
-    int64_t local = layer_local_idx(layer, global_id);
+                                  const hnsw_rank_t* ranks, int64_t* out_M_max) {
+    int64_t local = layer_slot(layer, global_id, ranks);
     if (local < 0) { *out_M_max = 0; return NULL; }
     *out_M_max = layer->M_max;
     return &layer->neighbors[local * layer->M_max];
@@ -254,7 +284,7 @@ static int64_t hnsw_search_layer(
     const ray_hnsw_t* idx,
     const float* query,
     const int64_t* entry_points, int64_t n_entries,
-    int32_t layer_idx,
+    int32_t layer_idx, const hnsw_rank_t* ranks,
     int32_t ef,
     hnsw_cand_t* results /* pre-allocated, ef entries */,
     ray_hnsw_accept_fn accept, void* accept_ctx)
@@ -267,7 +297,7 @@ static int64_t hnsw_search_layer(
     /* Candidate capacity.  Unfiltered: tight bound, standard HNSW.
      * Filtered: worst case is a full-graph scan, so budget n_nodes.
      * Memory: n_nodes * sizeof(hnsw_cand_t) = n_nodes * 16 bytes. */
-    int64_t cand_cap = ef * 2 + n_entries + 1;
+    int64_t cand_cap = (int64_t)ef * 2 + n_entries + 1;
     if (accept && idx->n_nodes > cand_cap) cand_cap = idx->n_nodes;
     hnsw_cand_t* candidates = (hnsw_cand_t*)ray_sys_alloc((size_t)cand_cap * sizeof(hnsw_cand_t));
     if (!candidates) { visited_free(&vis); return -1; }
@@ -309,7 +339,7 @@ static int64_t hnsw_search_layer(
         if (res_sz >= ef && closest.dist > results[0].dist) break;
 
         int64_t M_max;
-        int64_t* nb = layer_neighbors(layer, closest.id, &M_max);
+        int64_t* nb = layer_neighbors(layer, closest.id, ranks, &M_max);
         if (!nb) continue;
 
         for (int64_t i = 0; i < M_max; i++) {
@@ -368,7 +398,7 @@ static int64_t hnsw_search_layer(
  * -------------------------------------------------------------------------- */
 
 static int64_t hnsw_greedy_closest(const ray_hnsw_t* idx, const float* query,
-                                     int64_t ep, int32_t layer_idx) {
+                                     int64_t ep, int32_t layer_idx, const hnsw_rank_t* ranks) {
     const ray_hnsw_layer_t* layer = &idx->layers[layer_idx];
     double best_dist = hnsw_dist(idx, query, idx->vectors + ep * idx->dim);
     bool changed = true;
@@ -376,7 +406,7 @@ static int64_t hnsw_greedy_closest(const ray_hnsw_t* idx, const float* query,
     while (changed) {
         changed = false;
         int64_t M_max;
-        int64_t* nb = layer_neighbors(layer, ep, &M_max);
+        int64_t* nb = layer_neighbors(layer, ep, ranks, &M_max);
         if (!nb) break;
 
         for (int64_t i = 0; i < M_max; i++) {
@@ -509,6 +539,18 @@ ray_hnsw_t* ray_hnsw_build(const float* vectors, int64_t n_nodes, int32_t dim,
     }
     idx->n_layers = max_level + 1;
 
+    /* One zero-filled block per 64 rows per upper layer. If the optional
+     * map cannot be allocated, use the same ordered lookup as queries. */
+    size_t blocks = ((size_t)n_nodes + 63) / 64;
+    hnsw_rank_t* ranks[HNSW_MAX_LAYERS] = { NULL };
+    if (max_level > 0 && blocks <= SIZE_MAX / sizeof(hnsw_rank_t) / (size_t)max_level) {
+        ranks[1] = ray_sys_alloc(blocks * (size_t)max_level * sizeof(hnsw_rank_t));
+        if (ranks[1]) {
+            for (int32_t l = 2; l <= max_level; l++)
+                ranks[l] = ranks[1] + (l - 1) * blocks;
+        }
+    }
+
     /* Allocate layers */
     for (int32_t l = 0; l < idx->n_layers; l++) {
         ray_hnsw_layer_t* layer = &idx->layers[l];
@@ -526,8 +568,7 @@ ray_hnsw_t* ray_hnsw_build(const float* vectors, int64_t n_nodes, int32_t dim,
         layer->neighbors = (int64_t*)ray_sys_alloc(nb_size);
         layer->node_ids  = (int64_t*)ray_sys_alloc((size_t)count * sizeof(int64_t));
         if (!layer->neighbors || !layer->node_ids) {
-            ray_hnsw_free(idx);
-            return NULL;
+            goto fail;
         }
 
         /* Initialize neighbors to -1 (empty) */
@@ -537,6 +578,11 @@ ray_hnsw_t* ray_hnsw_build(const float* vectors, int64_t n_nodes, int32_t dim,
         int64_t j = 0;
         for (int64_t i = 0; i < n_nodes; i++) {
             if (idx->node_level[i] >= l) {
+                if (ranks[l]) {
+                    hnsw_rank_t* block = &ranks[l][i / 64];
+                    if (!block->members) block->first = j;
+                    block->members |= UINT64_C(1) << (i % 64);
+                }
                 layer->node_ids[j++] = i;
             }
         }
@@ -545,7 +591,7 @@ ray_hnsw_t* ray_hnsw_build(const float* vectors, int64_t n_nodes, int32_t dim,
     /* Temp buffer for search results during construction */
     int64_t max_ef = ef_construction > idx->M_max0 ? ef_construction : idx->M_max0;
     hnsw_cand_t* search_buf = (hnsw_cand_t*)ray_sys_alloc((size_t)(max_ef + 1) * sizeof(hnsw_cand_t));
-    if (!search_buf) { ray_hnsw_free(idx); return NULL; }
+    if (!search_buf) goto fail;
 
     /* Insert nodes one by one */
     for (int64_t i = 1; i < n_nodes; i++) {
@@ -553,9 +599,7 @@ ray_hnsw_t* ray_hnsw_build(const float* vectors, int64_t n_nodes, int32_t dim,
          * step).  Reuse the in-loop OOM unwind — free-and-return-NULL; the
          * caller surfaces ray_error("cancel", ...). */
         if (ray_interrupted()) {
-            ray_sys_free(search_buf);
-            ray_hnsw_free(idx);
-            return NULL;
+            goto fail_search;
         }
         const float* vec = vectors + i * dim;
         int32_t node_level = (uint8_t)idx->node_level[i];
@@ -565,7 +609,7 @@ ray_hnsw_t* ray_hnsw_build(const float* vectors, int64_t n_nodes, int32_t dim,
         int64_t ep = idx->entry_point;
         int32_t ep_level = (uint8_t)idx->node_level[ep];
         for (int32_t l = ep_level; l > node_level; l--) {
-            ep = hnsw_greedy_closest(idx, vec, ep, l);
+            ep = hnsw_greedy_closest(idx, vec, ep, l, ranks[l]);
         }
 
         /* Pass 2: Insert into layers [node_level ... 0] */
@@ -578,19 +622,17 @@ ray_hnsw_t* ray_hnsw_build(const float* vectors, int64_t n_nodes, int32_t dim,
             int64_t M_keep = (l == 0) ? idx->M_max0 : M;
 
             /* Search for ef_construction nearest neighbors at this layer */
-            int64_t n_found = hnsw_search_layer(idx, vec, &ep, 1, l,
+            int64_t n_found = hnsw_search_layer(idx, vec, &ep, 1, l, ranks[l],
                                                   ef_construction, search_buf,
                                                   NULL, NULL);
             if (n_found < 0) {
                 /* Allocation failed inside the beam — abort the build
                  * rather than producing a half-connected index. */
-                ray_sys_free(search_buf);
-                ray_hnsw_free(idx);
-                return NULL;
+                goto fail_search;
             }
 
             /* Connect node i to the M nearest found */
-            int64_t local_i = layer_local_idx(layer, i);
+            int64_t local_i = layer_slot(layer, i, ranks[l]);
             if (local_i < 0) continue;
 
             int64_t* my_nb = &layer->neighbors[local_i * M_max_l];
@@ -602,7 +644,7 @@ ray_hnsw_t* ray_hnsw_build(const float* vectors, int64_t n_nodes, int32_t dim,
             /* Add bidirectional edges: each neighbor also gets i */
             for (int64_t j = 0; j < n_connect; j++) {
                 int64_t nb_id = search_buf[j].id;
-                int64_t nb_local = layer_local_idx(layer, nb_id);
+                int64_t nb_local = layer_slot(layer, nb_id, ranks[l]);
                 if (nb_local < 0) continue;
 
                 int64_t* their_nb = &layer->neighbors[nb_local * M_max_l];
@@ -623,7 +665,15 @@ ray_hnsw_t* ray_hnsw_build(const float* vectors, int64_t n_nodes, int32_t dim,
     }
 
     ray_sys_free(search_buf);
+    ray_sys_free(ranks[1]);
     return idx;
+
+fail_search:
+    ray_sys_free(search_buf);
+fail:
+    ray_sys_free(ranks[1]);
+    ray_hnsw_free(idx);
+    return NULL;
 }
 
 /* --------------------------------------------------------------------------
@@ -715,7 +765,7 @@ int64_t ray_hnsw_search(const ray_hnsw_t* idx,
     /* Pass 1: Greedy descent from top layer to layer 1 */
     int64_t ep = idx->entry_point;
     for (int32_t l = idx->n_layers - 1; l >= 1; l--) {
-        ep = hnsw_greedy_closest(idx, query, ep, l);
+        ep = hnsw_greedy_closest(idx, query, ep, l, NULL);
     }
 
     /* Pass 2: Beam search on layer 0 with ef_search width */
@@ -723,7 +773,7 @@ int64_t ray_hnsw_search(const ray_hnsw_t* idx,
         (size_t)ef_search * sizeof(hnsw_cand_t));
     if (!results) return -1;  /* OOM — caller must propagate error. */
 
-    int64_t n_found = hnsw_search_layer(idx, query, &ep, 1, 0, ef_search, results,
+    int64_t n_found = hnsw_search_layer(idx, query, &ep, 1, 0, NULL, ef_search, results,
                                          NULL, NULL);
     if (n_found < 0) {
         ray_sys_free(results);
@@ -769,14 +819,14 @@ int64_t ray_hnsw_search_filter(const ray_hnsw_t* idx,
      * layer 0 where the result set is collected. */
     int64_t ep = idx->entry_point;
     for (int32_t l = idx->n_layers - 1; l >= 1; l--) {
-        ep = hnsw_greedy_closest(idx, query, ep, l);
+        ep = hnsw_greedy_closest(idx, query, ep, l, NULL);
     }
 
     hnsw_cand_t* results = (hnsw_cand_t*)ray_sys_alloc(
         (size_t)ef_search * sizeof(hnsw_cand_t));
     if (!results) return -1;  /* OOM */
 
-    int64_t n_found = hnsw_search_layer(idx, query, &ep, 1, 0, ef_search, results,
+    int64_t n_found = hnsw_search_layer(idx, query, &ep, 1, 0, NULL, ef_search, results,
                                          accept, ctx);
     if (n_found < 0) {
         ray_sys_free(results);

@@ -1,0 +1,9 @@
+;; @requires: posix
+(.sys.exec "rm -rf /tmp/rfl_modify_parted")
+(.db.splayed.set "/tmp/rfl_modify_parted/2024.01.01/t/" (table [v] (enlist [10 20])))
+(.db.splayed.set "/tmp/rfl_modify_parted/2024.01.02/t/" (table [v] (enlist [30 40 50 60])))
+(set mp (.db.parted.get "/tmp/rfl_modify_parted/" 't))
+(sum (at (modify mp 'v (fn [x] x)) 'v)) -- 210
+(sum (at (modify mp 'v (fn [x] (+ x 1))) 'v)) -- 216
+(sum (at (modify mp 'v + 1) 'v)) -- 216
+(.sys.exec "rm -rf /tmp/rfl_modify_parted")

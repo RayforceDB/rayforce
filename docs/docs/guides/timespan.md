@@ -73,7 +73,10 @@ taken from the integer values. The grouped aggregates, `avgs`, `mavg`,
 `mdev` and the deviations compute in F64 and round back, so they are exact
 up to 2^53 nanoseconds (about 104 days) per value.
 
-Inside a query the same functions give the same answers, nulls included.
+In a keyless `select`, `sum`, `avg`, `min` and `max` of a duration column
+use only rows that pass `where:`, even alongside a scalar output. If no
+non-null duration survives, `sum` returns `0D00:00:00` and the other three
+return `0Nn`.
 
 On empty or all-null duration vectors, `min` and `max` return `0Nn`, as
 every other type returns its null; this holds inside a query too, for a

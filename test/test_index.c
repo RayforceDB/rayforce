@@ -35,6 +35,7 @@
 #include "ops/idxop.h"
 #include "ops/rowsel.h"
 #include "store/col.h"
+#include "core/runtime.h"
 #include <string.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -883,7 +884,7 @@ static bool idx_same(const ray_index_t* a, const ray_index_t* b) {
  * groups cover every non-null row exactly once. */
 static test_result_t test_index_hash_part_invariant(void) {
     ray_heap_init();
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     ray_t* cols[3];
     for (int c = 0; c < 3; c++) {
         cols[c] = idx_part_col();
@@ -1151,7 +1152,7 @@ static const idx_reg_shape_t idx_reg_shapes[] = {
  * the attached index's region. */
 static test_result_t test_index_hash_region_bytes(void) {
     ray_heap_init();
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     int64_t bad = 0;
     for (int plan = 0; plan < 3; plan++) {
         if (plan == 1) atomic_store(&ray_parallel_flag, 1);
@@ -1184,7 +1185,7 @@ static test_result_t test_index_hash_region_bytes(void) {
  * anonymous, they are left alone. */
 static test_result_t test_index_hash_region_discard(void) {
     ray_heap_init();
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     ray_t* v = idx_reg_col(RAY_I64, 2200000, 2200000, 0);
     TEST_ASSERT_FALSE(RAY_IS_ERR(v));
     int64_t bad = 0;
@@ -1238,7 +1239,7 @@ static test_result_t test_index_hash_region_capacity(void) {
 static test_result_t test_index_hash_region_wide(void) {
 #if defined(DEBUG)
     ray_heap_init();
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     TEST_ASSERT_EQ_I(setenv("RAY_HASH_WIDE_ROWS", "100", 1), 0);
     int64_t bad = 0;
     for (int plan = 0; plan < 2; plan++) {
@@ -1276,7 +1277,7 @@ static test_result_t test_index_hash_region_wide(void) {
  * A failed build leaves nothing allocated. */
 static test_result_t test_index_hash_region_guards(void) {
     ray_heap_init();
-    (void)ray_pool_get();
+    (void)ray_test_pool_settle(ray_pool_get());   /* its workers up, their heaps taken */
     idx_region_ctx_t c = {0};
     ray_t* s = ray_vec_new(RAY_STR, 4);
     s = ray_str_vec_append(s, "a", 1);
@@ -1722,6 +1723,268 @@ static test_result_t test_index_insert_at_drops_index(void) {
     ray_heap_destroy();
     PASS();
 }
+
+/* ─── STR writers and an attached hash index (#3394) ──────────────── */
+
+/* ray_str_vec_set, _append and _compact used to leave an attached hash
+ * index on the vector they wrote: a lookup missed the value written, and
+ * the snapshot the index keeps of the vector's aux bytes (the str_pool
+ * pointer at bytes 8-15 included, held without a reference) was copied
+ * back over the pool the write had installed when the index was dropped,
+ * so the vector read a freed, reused pool. */
+
+static void str_idx_rt_setup(void) { ray_runtime_create(0, NULL); }
+static void str_idx_rt_teardown(void) { ray_runtime_destroy(__RUNTIME); }
+
+/* An owned STR vector of `n` strings with a hash index attached. */
+static ray_t* str_idx_make(const char* const* s, int64_t n) {
+    ray_t* v = ray_vec_new(RAY_STR, n);
+    for (int64_t i = 0; i < n && v && !RAY_IS_ERR(v); i++)
+        v = ray_str_vec_append(v, s[i], strlen(s[i]));
+    if (!v || RAY_IS_ERR(v)) return NULL;
+    ray_t* w = v;
+    ray_t* r = ray_index_attach_hash(&w);
+    if (!r || RAY_IS_ERR(r)) { if (r && RAY_IS_ERR(r)) ray_error_free(r); ray_release(w); return NULL; }
+    return w;
+}
+
+/* Rows [0, n) of v read `s`, byte for byte; -1 when they do, else the
+ * first row that does not. */
+static int64_t str_idx_mismatch(ray_t* v, const char* const* s, int64_t n) {
+    if (v->len != n) return v->len < n ? v->len : n;
+    for (int64_t i = 0; i < n; i++) {
+        size_t l = 0;
+        const char* p = ray_str_vec_get(v, i, &l);
+        size_t want = strlen(s[i]);
+        if (l != want || (want && (!p || memcmp(p, s[i], want) != 0))) return i;
+    }
+    return -1;
+}
+
+/* Pooled strings in fresh blocks, so a pool a dangling pointer still names
+ * is overwritten before it is read. */
+static ray_t* str_idx_churn(void) {
+    ray_t* junk = ray_vec_new(RAY_STR, 64);
+    for (int i = 0; i < 64 && junk && !RAY_IS_ERR(junk); i++)
+        junk = ray_str_vec_append(junk, "################################", 32);
+    return junk;
+}
+
+/* The index dropped from v leaves its pool and every string as they were. */
+#define STR_IDX_DROP_KEEPS(v, s, n) do {                                     \
+    ray_t* _pool = (v)->str_pool;                                            \
+    ray_t* _junk = str_idx_churn();                                          \
+    ray_t* _d = ray_index_drop(&(v));                                        \
+    TEST_ASSERT_FALSE(RAY_IS_ERR(_d));                                       \
+    TEST_ASSERT_FALSE((v)->attrs & RAY_ATTR_HAS_INDEX);                      \
+    TEST_ASSERT_EQ_PTR((v)->str_pool, _pool);                                \
+    TEST_ASSERT_EQ_I(str_idx_mismatch((v), (s), (n)), -1);                   \
+    if (_junk && !RAY_IS_ERR(_junk)) ray_release(_junk);                     \
+} while (0)
+
+/* The issue's case 1: a row rewritten on the only holder.  The index goes,
+ * and `find` sees the new value. */
+static test_result_t test_index_str_set_drops_hash(void) {
+    ray_t* v = ray_eval_str("(.idx.hash (as (quote str) (til 2000)))");
+    TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+    TEST_ASSERT_TRUE(v->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_EQ_I(v->rc, 1);
+    v = ray_str_vec_set(v, 5, "new", 3);
+    TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+    TEST_ASSERT_FALSE(v->attrs & RAY_ATTR_HAS_INDEX);
+
+    ray_env_set(ray_sym_intern("str_idx_n", 9), v);
+    ray_release(v);
+    ray_t* r = ray_eval_str("(find str_idx_n [\"new\" \"100\" \"5\"])");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->type, RAY_I64);
+    TEST_ASSERT_EQ_I(r->len, 3);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[0], 5);
+    TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[1], 100);
+    TEST_ASSERT_TRUE(ray_vec_is_null(r, 2));
+    ray_release(r);
+    r = ray_eval_str("(.idx.has? str_idx_n)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->type, -RAY_BOOL);
+    TEST_ASSERT_FALSE(r->b8);
+    ray_release(r);
+    r = ray_eval_str("(set str_idx_n 0)");
+    if (r && !RAY_IS_ERR(r)) ray_release(r);
+    PASS();
+}
+
+/* The issue's case 2 (a null written to a shared vector, as rayforce.h
+ * recommends) and a pooled string written to one.  The copy has no index;
+ * the alias that was retained keeps its own, its pool and its strings, and
+ * a drop on either leaves the text as it was after the alias goes. */
+static test_result_t test_index_str_set_shared_keeps_text(void) {
+    static const char* const s0[] = { "a", "a string past twelve", "c" };
+    static const char* const s1[] = { "", "a string past twelve", "c" };
+    static const char* const s2[] = { "a", "a string past twelve", "another string past twelve" };
+    const char* const* want[] = { s1, s2 };
+    for (int k = 0; k < 2; k++) {
+        ray_t* a = str_idx_make(s0, 3);
+        TEST_ASSERT_NOT_NULL(a);
+        ray_t* a_pool = a->str_pool;
+        ray_retain(a);                                   /* the alias */
+        ray_t* n = k == 0 ? ray_str_vec_set(a, 0, "", 0)
+                          : ray_str_vec_set(a, 2, s2[2], strlen(s2[2]));
+        TEST_ASSERT_TRUE(n && !RAY_IS_ERR(n));
+        TEST_ASSERT_TRUE(n != a);
+        TEST_ASSERT_FALSE(n->attrs & RAY_ATTR_HAS_INDEX);
+        TEST_ASSERT_EQ_I(str_idx_mismatch(n, want[k], 3), -1);
+        /* the alias, untouched */
+        TEST_ASSERT_TRUE(a->attrs & RAY_ATTR_HAS_INDEX);
+        TEST_ASSERT_EQ_PTR(a->str_pool, a_pool);
+        TEST_ASSERT_EQ_I(str_idx_mismatch(a, s0, 3), -1);
+        ray_t* a2 = a;
+        ray_retain(a2);
+        STR_IDX_DROP_KEEPS(a2, s0, 3);                   /* a copy of the alias */
+        ray_release(a2);
+        TEST_ASSERT_TRUE(a->attrs & RAY_ATTR_HAS_INDEX);
+        ray_release(a);                                  /* its pool goes */
+        STR_IDX_DROP_KEEPS(n, want[k], 3);
+        ray_release(n);
+    }
+    PASS();
+}
+
+/* The issue's case 3: a pooled string appended to a shared vector. */
+static test_result_t test_index_str_append_shared_keeps_text(void) {
+    static const char* const s0[] = { "a", "a string past twelve", "c" };
+    static const char* const s1[] = { "a", "a string past twelve", "c", "an appended string" };
+    ray_t* a = str_idx_make(s0, 3);
+    TEST_ASSERT_NOT_NULL(a);
+    ray_retain(a);
+    ray_t* n = ray_str_vec_append(a, s1[3], strlen(s1[3]));
+    TEST_ASSERT_TRUE(n && !RAY_IS_ERR(n));
+    TEST_ASSERT_TRUE(n != a);
+    TEST_ASSERT_FALSE(n->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_EQ_I(str_idx_mismatch(n, s1, 4), -1);
+    TEST_ASSERT_TRUE(a->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_EQ_I(str_idx_mismatch(a, s0, 3), -1);
+    ray_release(a);
+    STR_IDX_DROP_KEEPS(n, s1, 4);
+    ray_release(n);
+
+    /* the only holder, its pool grown past its block */
+    ray_t* v = str_idx_make(s0, 3);
+    TEST_ASSERT_NOT_NULL(v);
+    static char big[601];
+    memset(big, 'q', sizeof big - 1);
+    const char* const s2[] = { s0[0], s0[1], s0[2], big };
+    v = ray_str_vec_append(v, big, sizeof big - 1);
+    TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+    TEST_ASSERT_FALSE(v->attrs & RAY_ATTR_HAS_INDEX);
+    TEST_ASSERT_EQ_I(str_idx_mismatch(v, s2, 4), -1);
+    STR_IDX_DROP_KEEPS(v, s2, 4);
+    ray_release(v);
+    PASS();
+}
+
+/* The issue's case 4: a vector with dead pool bytes compacted, on its only
+ * holder and on a shared one. */
+static test_result_t test_index_str_compact_keeps_text(void) {
+    static const char* const s0[] = { "first string past twelve", "a string past twelve", "c" };
+    static const char* const s1[] = { "z", "a string past twelve", "c" };
+    for (int shared = 0; shared < 2; shared++) {
+        ray_t* v = ray_vec_new(RAY_STR, 3);
+        for (int i = 0; i < 3; i++) v = ray_str_vec_append(v, s0[i], strlen(s0[i]));
+        TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+        v = ray_str_vec_set(v, 0, "z", 1);               /* dead bytes */
+        TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+        ray_t* w = v;
+        ray_t* r = ray_index_attach_hash(&w);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        v = w;
+        ray_t* old_pool = v->str_pool;
+        if (shared) ray_retain(v);
+        ray_t* n = ray_str_vec_compact(v);
+        TEST_ASSERT_TRUE(n && !RAY_IS_ERR(n));
+        TEST_ASSERT_TRUE(n->str_pool != old_pool);
+        TEST_ASSERT_FALSE(n->attrs & RAY_ATTR_HAS_INDEX);
+        TEST_ASSERT_EQ_I(str_idx_mismatch(n, s1, 3), -1);
+        if (shared) {
+            TEST_ASSERT_TRUE(n != v);
+            TEST_ASSERT_TRUE(v->attrs & RAY_ATTR_HAS_INDEX);
+            TEST_ASSERT_EQ_PTR(v->str_pool, old_pool);
+            TEST_ASSERT_EQ_I(str_idx_mismatch(v, s1, 3), -1);
+            ray_release(v);
+        }
+        STR_IDX_DROP_KEEPS(n, s1, 3);
+        ray_release(n);
+    }
+    PASS();
+}
+
+#ifdef DEBUG
+/* Each writer with its nth allocation failing, for every n it reaches, on
+ * the only holder and on a shared vector: a failure answers an error and
+ * leaves the input's strings as they were; an index it still carries names
+ * the pool it holds, so a drop keeps the text. */
+static test_result_t test_index_str_writers_alloc_fail(void) {
+    static const char* const s0[] = { "first string past twelve", "a string past twelve", "c" };
+    static const char* const s1[] = { "z", "a string past twelve", "c" };
+    char big[600];
+    memset(big, 'q', sizeof big);
+    for (int op = 0; op < 4; op++) {
+        for (int shared = 0; shared < 2; shared++) {
+            int errs = 0, kept = 0;
+            for (int64_t nth = 1; nth < 16; nth++) {
+                ray_t* v = ray_vec_new(RAY_STR, 3);
+                for (int i = 0; i < 3; i++) v = ray_str_vec_append(v, s0[i], strlen(s0[i]));
+                TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+                v = ray_str_vec_set(v, 0, "z", 1);
+                TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+                ray_t* w = v;
+                ray_t* r = ray_index_attach_hash(&w);
+                TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+                v = w;
+                ray_t* pool0 = v->str_pool;
+                if (shared) ray_retain(v);
+                ray_alloc_fail_set_for_test(nth, 1);
+                ray_t* n = op == 0 ? ray_str_vec_set(v, 1, big, sizeof big)
+                         : op == 1 ? ray_str_vec_set(v, 1, "", 0)
+                         : op == 2 ? ray_str_vec_append(v, big, sizeof big)
+                         :           ray_str_vec_compact(v);
+                bool fired = ray_alloc_fail_armed_for_test() == 0;
+                ray_alloc_fail_set_for_test(0, 0);
+                TEST_ASSERT_NOT_NULL(n);
+                if (!RAY_IS_ERR(n)) {
+                    TEST_ASSERT_FALSE(n->attrs & RAY_ATTR_HAS_INDEX);
+                    if (shared) {
+                        TEST_ASSERT_TRUE(n != v);
+                        TEST_ASSERT_TRUE(v->attrs & RAY_ATTR_HAS_INDEX);
+                        TEST_ASSERT_EQ_I(str_idx_mismatch(v, s1, 3), -1);
+                        ray_release(v);
+                    }
+                    ray_release(n);
+                    if (!fired) break;   /* every allocation reached */
+                    continue;
+                }
+                ray_error_free(n);
+                errs++;
+                /* the input, the caller's still */
+                TEST_ASSERT_EQ_I(v->rc, shared ? 2 : 1);
+                TEST_ASSERT_EQ_I(str_idx_mismatch(v, s1, 3), -1);
+                if (v->str_pool == pool0) TEST_ASSERT_TRUE(v->attrs & RAY_ATTR_HAS_INDEX);
+                if (!shared && (v->attrs & RAY_ATTR_HAS_INDEX)) kept++;
+                if (shared) ray_release(v);
+                if (v->attrs & RAY_ATTR_HAS_INDEX) STR_IDX_DROP_KEEPS(v, s1, 3);
+                ray_release(v);
+            }
+            /* the only holder allocates nothing for an inline null, and a
+             * compact that cannot allocate its new pool keeps the old one */
+            if (shared || (op != 1 && op != 3))
+                TEST_ASSERT_FMT(errs > 0, "op %d shared %d: no failure", op, shared);
+            /* and keeps its index through a failed write */
+            if (!shared && (op == 0 || op == 2))
+                TEST_ASSERT_FMT(kept > 0, "op %d: index not kept", op);
+        }
+    }
+    PASS();
+}
+#endif
 
 /* ─── Null-aware reader correctness on indexed vec ─────────────────── */
 
@@ -5020,6 +5283,13 @@ const test_entry_t index_entries[] = {
     { "index/bloom_attach_drop",             test_index_bloom_attach_drop,             NULL, NULL },
     { "index/replace_cross_kind",            test_index_replace_cross_kind,            NULL, NULL },
     { "index/insert_at_drops_index",         test_index_insert_at_drops_index,         NULL, NULL },
+    { "index/str_set_drops_hash",            test_index_str_set_drops_hash,            str_idx_rt_setup, str_idx_rt_teardown },
+    { "index/str_set_shared_keeps_text",     test_index_str_set_shared_keeps_text,     str_idx_rt_setup, str_idx_rt_teardown },
+    { "index/str_append_shared_keeps_text",  test_index_str_append_shared_keeps_text,  str_idx_rt_setup, str_idx_rt_teardown },
+    { "index/str_compact_keeps_text",        test_index_str_compact_keeps_text,        str_idx_rt_setup, str_idx_rt_teardown },
+#ifdef DEBUG
+    { "index/str_writers_alloc_fail",        test_index_str_writers_alloc_fail,        str_idx_rt_setup, str_idx_rt_teardown },
+#endif
     { "index/null_readers_through_helper",   test_index_null_readers_through_helper,   NULL, NULL },
     { "index/aux_helper_slice",          test_index_aux_helper_slice,          NULL, NULL },
     { "index/drop_under_shared_cow",         test_index_drop_under_shared_cow,         NULL, NULL },

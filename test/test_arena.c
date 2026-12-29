@@ -545,7 +545,7 @@ static test_result_t test_arena_spills_after_worker_pools(void) {
     TEST_ASSERT_NOT_NULL(rt);
     uint32_t cores = ray_pool_total_workers(ray_pool_get());
     ray_pool_destroy();
-    bool pool = ray_pool_init_total(4) == RAY_OK;
+    bool pool = ray_pool_init_total(4) == RAY_OK && ray_test_pool_settle(ray_pool_get());
     _Atomic(bool) mapped = true;
     if (pool) ray_pool_dispatch_n(ray_pool_get(), arena_worker_pools_fn, (void*)&mapped, 64);
     arena_spill_t r = pool ? arena_spill_run() : (arena_spill_t){0};

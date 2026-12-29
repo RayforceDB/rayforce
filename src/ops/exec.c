@@ -1796,7 +1796,8 @@ static bool idx_lazy_meta_ok(const ray_col_meta_t* m) {
     if (m->index_kind != RAY_IDX_CHUNK_ZONE) return false;
     /* the lazy cost test admits 8-byte columns only */
     if (m->type != RAY_I64 && m->type != RAY_TIMESTAMP) return false;
-    return m->null_count >= 0 ? m->null_count == 0 : !(m->attrs & RAY_ATTR_HAS_NULLS);
+    int64_t nc = ray_col_meta_nulls(m);
+    return nc >= 0 ? nc == 0 : !(m->attrs & RAY_ATTR_HAS_NULLS);
 }
 
 /* The (kind, op, type) pairs the generation-0 single-compare block consults
@@ -1968,6 +1969,7 @@ static bool str_seg_fill(const str_sel_ctx_t* x, str_seg_sel_t* s, ray_col_scrat
             if (decided) { memset(o, miss, (size_t)piece); at += piece; continue; }
             if (s->code >= -1) {
                 const ray_enc_desc_t* d = ray_enccol_descs(s->e, c);
+                if (!d) { ray_scan_fail_note(x->fail, key, ray_enccol_chunk_corrupt(s->e, c)); return false; }
                 if (d[j].encoding == RAY_ENC_STR_DICT) {
                     ray_enc_vview_t vv;                 /* on this task's stack */
                     int vr = ray_enccol_vview(s->e, v, &vv, &err);
@@ -2202,7 +2204,7 @@ static int64_t idx_conj_sym(ray_graph_t* g, ray_op_t* pred) {
  * table: reading it decodes nothing). */
 static bool idx_conj_may_null(ray_graph_t* g, const ray_col_meta_t* m, int64_t sym) {
     if (m->type == RAY_SYM || m->type == RAY_STR) return true;
-    if (m->enc) return m->null_count != 0;
+    if (m->enc) return ray_col_meta_nulls(m) != 0;
     ray_t* c = g->table ? idx_decode_col(g->table, sym) : NULL;
     return !c || ray_vec_may_have_nulls(c);
 }
@@ -2245,7 +2247,7 @@ static bool idx_eqrange_meta_ok(ray_graph_t* g, ray_op_t** conj, int ncj) {
  * 1: every row passes; 2: *sel is the selection; 0: undecided (the fused
  * scan answers, by range); -1: *err owned.  Mirrors the generation-0 steps
  * of the OP_FILTER arm: the same counters in the same order, the same null
- * and float conditions (m->null_count is exact for generation 2). */
+ * and float conditions (ray_col_meta_nulls is exact for generation 2). */
 static int idx_filter_enc_consult(ray_t* enc, const ray_col_meta_t* m, uint16_t cmp_op,
                                   int64_t key_i, double key_f, int is_float,
                                   int64_t nrows, ray_t** sel, ray_t** err) {
@@ -2263,7 +2265,7 @@ static int idx_filter_enc_consult(ray_t* enc, const ray_col_meta_t* m, uint16_t 
         return *sel ? 2 : 0;
     default: break;
     }
-    if (cmp_op != OP_EQ || is_float || m->type == RAY_SYM || m->null_count != 0) return 0;
+    if (cmp_op != OP_EQ || is_float || m->type == RAY_SYM || ray_col_meta_nulls(m) != 0) return 0;
     if (ray_enc_zone_excludes(enc, key_i)) {
         ray_idx_consults[IDX_SITE_FILTER_ZONE]++;
         *sel = ray_index_empty_rowsel(nrows);
@@ -2285,7 +2287,7 @@ static int idx_filter_enc_consult(ray_t* enc, const ray_col_meta_t* m, uint16_t 
 static int idx_filter_enc_in_consult(ray_t* enc, const ray_col_meta_t* m, ray_t* set,
                                      int64_t nrows, ray_t** sel, ray_t** err) {
     *sel = NULL; *err = NULL;
-    if (m->type == RAY_F32 || m->type == RAY_F64 || m->null_count != 0) return 0;
+    if (m->type == RAY_F32 || m->type == RAY_F64 || ray_col_meta_nulls(m) != 0) return 0;
     if (ray_enc_zone_excludes_set(enc, set)) {
         ray_idx_consults[IDX_SITE_FILTER_ZONE]++;
         *sel = ray_index_empty_rowsel(nrows);
@@ -4243,6 +4245,10 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
     typedef struct { uint32_t ix; uint8_t phase; } ew_ent_t;
     enum { EW_NEW = 0, EW_PENDING = 1, EW_DONE = 2 };
 
+    /* The binary kernels represent even atom arithmetic as a vector.
+     * Recover an atom for a nested reduction only if every input to this
+     * tree was an atom. A vector from first/last can also have length one. */
+    bool scalar = OP_NESTED_SPREAD(root);
     ew_index_t x;
     ray_t* hdr = NULL;
     ray_t** vals = NULL;
@@ -4334,6 +4340,7 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
                 if (expr_compile(g, g->table, n, &ex, &cerr)) {
                     ray_t* vec = expr_eval_full(&ex, nr);
                     if (vec && !RAY_IS_ERR(vec)) {
+                        scalar = false;
                         vals[e.ix]  = vec;
                         state[e.ix] = EW_DONE;
                         continue;
@@ -4369,6 +4376,7 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
                         in[k] = NULL;
                         goto emit_fail;
                     }
+                    if (scalar && !ray_is_atom(in[k])) scalar = false;
                 }
             }
 
@@ -4397,7 +4405,10 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
     }
 
     result = vals[0];
-    vals[0] = NULL;
+    if (scalar && ray_is_vec(result) && result->len == 1) {
+        result = ray_first_fn(vals[0]);
+        if (!result) result = ray_error("oom", NULL);
+    } else vals[0] = NULL;
 
 done:
     /* Release stragglers: partially-evaluated memo entries on the error
@@ -4417,6 +4428,7 @@ static inline bool op_memoizable(uint16_t o) {
         case OP_IF: case OP_LIKE: case OP_ILIKE: case OP_UPPER: case OP_LOWER:
         case OP_STRLEN: case OP_SUBSTR: case OP_REPLACE: case OP_TRIM:
         case OP_CONCAT: case OP_STR_FIND: case OP_EXTRACT: case OP_DATE_TRUNC:
+        case OP_TZ_SHIFT:
         case OP_IN: case OP_NOT_IN:
             return true;
         default:
@@ -5434,7 +5446,11 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                     return ray_error("type", "aggregate: element type not admitted for this aggregation, got %s", ray_type_name(et));
                 }
             }
-            ray_t* result = exec_reduction(g, op, input);
+            ray_t* result = NULL;
+            if (RAY_UNLIKELY(OP_NESTED_SPREAD(op)))
+                result = select_nested_reduce(op->opcode, input, g->selection
+                         ? ray_rowsel_meta(g->selection)->total_pass : ray_table_nrows(g->table));
+            if (!result) result = exec_reduction(g, op, input);
             if (own_input) exec_release_tmp(g, input);
             return result;
         }
@@ -6241,6 +6257,20 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                         return input;
                     }
                     /* unsupported / OOM at runtime — fall through. */
+                }
+            }
+
+            /* (like col pat), or its negation, over a SYM column: the
+             * selection is built (or refined) by the workers as they match,
+             * with no BOOL of the table's rows (ray_like_sym_sel). */
+            if (input->type == RAY_TABLE && input == g->table) {
+                bool lap = false;
+                ray_t* ls = exec_like_selection(g, op_child(g, op, 1), g->selection, &lap);
+                if (ls && RAY_IS_ERR(ls)) { ray_release(input); return ls; }
+                if (ls || lap) {
+                    if (g->selection) ray_rowsel_release(g->selection);
+                    g->selection = ls;           /* NULL: every row passes */
+                    return input;
                 }
             }
 
@@ -7204,6 +7234,10 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
             return exec_date_trunc(g, op);
         }
 
+        case OP_TZ_SHIFT: {
+            return exec_tz_shift(g, op);
+        }
+
         case OP_ALIAS: {
             return exec_node(g, op_child(g, op, 0));
         }
@@ -7864,7 +7898,7 @@ static unsigned pointwise_layout(uint16_t opc) {
         case OP_TAN: case OP_ATAN: case OP_RECIPROCAL: case OP_SIGNUM:
         case OP_ISNULL: case OP_CAST:
         case OP_UPPER: case OP_LOWER: case OP_STRLEN: case OP_TRIM:
-        case OP_EXTRACT: case OP_DATE_TRUNC:
+        case OP_EXTRACT: case OP_DATE_TRUNC: case OP_TZ_SHIFT:
             return EXPR_UNARY;
         case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_IDIV: case OP_MOD:
         case OP_POW: case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
@@ -7995,7 +8029,8 @@ static uint8_t subset_visit(subset_proof_t* p, uint32_t id, unsigned depth) {
         if (shape == 1 && !op_is_elementwise(n->opcode) &&
             n->opcode != OP_UPPER && n->opcode != OP_LOWER &&
             n->opcode != OP_TRIM && n->opcode != OP_STRLEN &&
-            n->opcode != OP_EXTRACT && n->opcode != OP_DATE_TRUNC) return 0;
+            n->opcode != OP_EXTRACT && n->opcode != OP_DATE_TRUNC &&
+            n->opcode != OP_TZ_SHIFT) return 0;
     }
     p->state[id] = 2;
     return p->shape[id] = shape;

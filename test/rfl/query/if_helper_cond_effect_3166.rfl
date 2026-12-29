@@ -1,0 +1,143 @@
+;; A helper in an if's condition reads what the condition written in the
+;; query reads, even with an effect in an arm: an aggregate condition is
+;; one test of the whole (kept) column, its taken arm runs once and its
+;; untaken arm never; a row condition stays a test of each row (#3166).
+(set t (table [x] (list [1 2 3 4])))
+(set f (fn [v] (> (count v) 1)))
+(set g (fn [v] (> (max v) 3)))
+(set lt (fn [v] (< (count v) 2)))
+(set k (fn [v] (> v (avg v))))
+(set h (fn [v] (> v 2)))
+(set R (fn [q] (list (at q 'r) n)))
+
+;; an aggregate condition: the whole column, the effect once
+(set n 0)
+(R (select {r: (if (f x) (do (set n (+ n 1)) x) 0) from: t})) -- (list [1 2 3 4] 1)
+(set n 0)
+(R (select {r: (if (> (count x) 1) (do (set n (+ n 1)) x) 0) from: t})) -- (list [1 2 3 4] 1)
+(set n 0)
+(R (select {r: (if (g x) (do (set n (+ n 1)) x) 0) from: t})) -- (list [1 2 3 4] 1)
+(set n 0)
+(R (select {r: (if (f x) (do (set n (+ n 1)) x) 0) from: t where: (> x 0)})) -- (list [1 2 3 4] 1)
+(set n 0)
+(R (select {r: (if (f x) (do (set n (+ n 1)) x) 0) from: t where: (!= x 2)})) -- (list [1 3 4] 1)
+(set n 0)
+(R (select {r: (if (f x) (do (set n (+ n 1)) [7 8 9 10]) 0) from: t where: (!= x 2)})) -- (list [7 8 9 10] 1)
+(set n 0)
+(R (select {r: (if (> (count x) 1) (do (set n (+ n 1)) [7 8 9 10]) 0) from: t where: (!= x 2)})) -- (list [7 8 9 10] 1)
+
+;; an arm not taken is not run
+(set n 0)
+(R (select {r: (if (lt x) (do (set n (+ n 1)) x) 0) from: t})) -- (list [0 0 0 0] 0)
+(set n 0)
+(R (select {r: (if (f x) x (do (set n (+ n 1)) 0)) from: t})) -- (list [1 2 3 4] 0)
+
+;; a row condition stays one: the effect once per row taken
+(set n 0)
+(R (select {r: (if (k x) (do (set n (+ n 1)) x) 0) from: t})) -- (list [0 0 3 4] 2)
+(set n 0)
+(R (select {r: (if (k x) (do (set n (+ n 1)) x) 0) from: t where: (> x 1)})) -- (list [0 0 4] 1)
+(set n 0)
+(R (select {r: (if (h x) (do (set n (+ n 1)) x) 0) from: t})) -- (list [0 0 3 4] 2)
+(set n 0)
+(R (select {r: (if (and (f x) (> x 1)) (do (set n (+ n 1)) x) 0) from: t})) -- (list [0 2 3 4] 3)
+
+;; nested in a call, in another if, or in a do
+(set n 0)
+(R (select {r: (+ 1 (if (f x) (do (set n (+ n 1)) x) 0)) from: t})) -- (list [2 3 4 5] 1)
+(set n 0)
+(R (select {r: (if (f x) (if (g x) (do (set n (+ n 1)) x) 0) 9) from: t})) -- (list [1 2 3 4] 1)
+(set n 0)
+(R (select {r: (do (set n (+ n 1)) (if (f x) x 0)) from: t})) -- (list [1 2 3 4] 1)
+
+;; an effect in a helper called in the arm; beside other outputs
+(set bump (fn [v] (do (set n (+ n 1)) v)))
+(set n 0)
+(R (select {r: (if (f x) (bump x) 0) from: t})) -- (list [1 2 3 4] 1)
+(set n 0)
+(R (select {r: (if (f x) 0 (bump x)) from: t})) -- (list [0 0 0 0] 0)
+(set n 0)
+(R (select {a: x r: (if (f x) (do (set n (+ n 1)) x) 0) from: t})) -- (list [1 2 3 4] 1)
+(set n 0)
+(R (select {s: (sum x) r: (if (f x) (do (set n (+ n 1)) x) 0) from: t})) -- (list [1 2 3 4] 1)
+
+;; a parameter named as the column, or an earlier output of its name
+(set fx (fn [x] (> (count x) 1)))
+(set n 0)
+(R (select {r: (if (fx x) (do (set n (+ n 1)) x) 0) from: t})) -- (list [1 2 3 4] 1)
+(set n 0)
+(R (select {x: (* x 10) r: (if (f x) (do (set n (+ n 1)) x) 0) from: t})) -- (list [10 20 30 40] 1)
+
+;; a global the condition reads: once beside an aggregate, each row in a
+;; row test, after the arm changed it, as written in the query
+(set fl (fn [v] (> (count v) lim)))
+(set fr (fn [v] (> v lim)))
+(set lim 1)
+(set n 0)
+(R (select {r: (if (fl x) (do (set lim 100) (set n (+ n 1)) x) 0) from: t})) -- (list [1 2 3 4] 1)
+(set lim 1)
+(set n 0)
+(R (select {r: (if (fr x) (do (set lim 3) (set n (+ n 1)) x) 0) from: t})) -- (list [0 2 0 4] 2)
+(set lim 1)
+(set n 0)
+(R (select {r: (if (> x lim) (do (set lim 3) (set n (+ n 1)) x) 0) from: t})) -- (list [0 2 0 4] 2)
+
+;; a row test beside a global threshold and an aggregate
+(set c1 1.0)
+(set fk (fn [v] (> v (* c1 (avg v)))))
+(set n 0)
+(R (select {r: (if (fk x) (do (set n (+ n 1)) x) 0) from: t})) -- (list [0 0 3 4] 2)
+
+;; the global is read when the condition runs, after an effect that sets it
+(set lim 1)
+(R (select {r: (if (> (count x) 0) (do (set lim 100) (if (fl x) x 0)) 0) from: t})) -- (list [0 0 0 0] 2)
+(set lim 100)
+(R (select {r: (if (> (count x) 0) (do (set lim 1) (if (fl x) x 0)) 0) from: t})) -- (list [1 2 3 4] 2)
+(set lim 1)
+(R (select {r: (+ (if (fl x) (do (set lim 100) x) 0) (if (fl x) x 9)) from: t})) -- (list [10 11 12 13] 2)
+
+;; a name an earlier output, a let or the caller's local hides is still the
+;; helper's: the global, or the source column
+(set lim 1)
+(set n 0)
+(R (select {lim: (+ x 100) r: (if (fl x) (do (set n (+ n 1)) x) 0) from: t})) -- (list [1 2 3 4] 1)
+(set n 0)
+(R ((fn [lim] (select {r: (if (fl x) (do (set n (+ n 1)) x) 0) from: t})) 50)) -- (list [1 2 3 4] 1)
+(set t2 (table [x y] (list [1 2 3 4] [1 1 2 2])))
+(set fy (fn [v] (> (sum y) 5)))
+(set n 0)
+(R (select {y: (* y 0) r: (if (fy x) (do (set n (+ n 1)) x) 0) from: t2})) -- (list [1 2 3 4] 1)
+(set n 0)
+(R (select {y: (* y 0) r: (if (fy x) (do (set n (+ n 1)) x) 0) from: t2 where: (!= x 1)})) -- (list [0 0 0] 0)
+(key (select {y: (* y 0) r: (if (fy x) (do (set n (+ n 1)) x) 0) from: t2})) -- ['y 'r]
+
+;; a helper a clause rebinds is called, not written: the one it is then
+(set no (fn [v] (< (count v) 0)))
+(set fz f)
+(set n 0)
+(R (select {r: (if (> (count x) 0) (do (set fz no) (if (fz x) x 0)) 0) from: t})) -- (list [0 0 0 0] 0)
+
+;; one value where the condition written in the query gives one, inside an
+;; aggregate, and with the condition negated
+(set n 0)
+(R (select {r: (if (f x) (do (set n (+ n 1)) 5) 0) from: t})) -- (list [5] 1)
+(set n 0)
+(R (select {r: (sum (if (f x) (do (set n (+ n 1)) x) 0)) from: t})) -- (list [10] 1)
+(set n 0)
+(R (select {r: (if (not (f x)) 0 (do (set n (+ n 1)) x)) from: t})) -- (list [1 2 3 4] 1)
+
+;; other effects: an untaken raise is not raised, a taken one is
+(set n 0)
+(R (select {r: (if (f x) x (do (set n (+ n 1)) (raise "no"))) from: t})) -- (list [1 2 3 4] 0)
+(try (select {r: (if (f x) (raise "mid") 0) from: t}) (fn [e] e)) -- "mid"
+
+;; with no effect, through update and by:, as before
+(set n 0)
+(R (select {r: (if (f x) x 0) from: t})) -- (list [1 2 3 4] 0)
+(R (select {r: (+ 1 (if (f x) x 0)) from: t})) -- (list [2 3 4 5] 0)
+(at (update {r: (+ 1 (if (f x) (do (set n (+ n 1)) x) 0)) from: t}) 'r) -- [2 3 4 5]
+n -- 1
+(set tb (table [s x] (list [a a b b] [1 2 3 4])))
+(set n 0)
+(at (select {r: (+ 1 (if (f x) (do (set n (+ n 1)) x) 0)) from: tb by: s}) 'r) -- (list [2 3] [4 5])
+n -- 2
