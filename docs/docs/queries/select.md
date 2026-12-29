@@ -3558,6 +3558,104 @@ expression can combine direct aggregates and numeric literals with
 `+`, `-`, `*` and `/`. The outer reduction sees a scalar result once per
 kept row.
 
+For an outer `sum`, the full set is `+`, `-`, `*`, `/`, `%`, `div`, `pow`,
+`neg` and `abs`, as for `count` and `prod`. A global, parameter or `let`
+bound to a numeric scalar works like a literal. A local `c` hides a
+column named `c`, and the column takes precedence over a global `c`.
+A vector returned by an inner reduction keeps its length, even when
+it has one element. For example, beside `k: 7` or `w: v` with
+`v` = `[1 2 3 4]`, `(sum (neg (+ (first (enlist [2])) (sum v))))`
+gives `-12` per output row. Here `first` returns the vector `[2]` as
+one cell, so the row-wise constructor rule below does not apply.
+Computing the same vector with `(abs [-2])` also gives `-12` beside
+either sibling. In contrast, `(sum [1 1])` produces the atom `2`.
+Using that expression in place of `[2]` gives `-18` because each row
+contributes `(neg (+ 2 v))`.
+A free singleton vector is a separate case. With
+`B` = `[1]`, `(sum (+ B (sum v)))` over `[1 2 3 4]` still gives `44`
+alone and `11` beside `k: 7`.
+
+**BREAKING CHANGE (#3351).** With `v` = `[1 2 3 4]` and `c` = `0`,
+adding `k: 7` or `w: v` now preserves the standalone sums below.
+With `where: (> v 2)`, only two rows contribute. Where the inner
+reduction reads a column, as below, drop the outer `sum` to keep the
+previous single contribution beside a literal.
+
+| Expression | All rows | Filtered | For the previous result |
+|---|---:|---:|---|
+| `(sum (+ c (sum v)))` | 40 | 14 | `(+ c (sum v))` |
+| `(sum (div (sum v) 3))` | 12 | 4 | `(div (sum v) 3)` |
+| `(sum (% (sum v) 3))` | 4 | 2 | `(% (sum v) 3)` |
+| `(sum (pow (sum v) 2))` | 400.0 | 98.0 | `(pow (sum v) 2)` |
+| `(sum (neg (sum v)))` | -40 | -14 | `(neg (sum v))` |
+| `(sum (abs (sum v)))` | 40 | 14 | `(abs (sum v))` |
+
+The same operators follow the row-wise `enlist` rule below. For example,
+`(sum (div (sum (first (enlist v))) 3))` adds `0 + 0 + 1 + 1` and gives
+`2` even beside `k: 7`. For the previous `3`, write `(div (sum v) 3)`.
+
+Dropping the outer `sum` is not enough when the inner reduction is over
+a literal, because the result then changes height. Beside `k: 7`,
+`(sum (neg (sum 1)))` now gives `[-4 -4 -4 -4]` instead of
+`[-1 -1 -1 -1]`. Write `(neg 1)` for the previous rows, since
+`(neg (sum 1))` gives the single value `[-4]`. Similarly,
+`(sum (neg (+ (sum v) (sum 1))))` previously gave `[-11]`. Write
+`(neg (+ (sum v) 1))` to keep `[-11]`, since
+`(neg (+ (sum v) (sum 1)))` gives `[-14]`.
+
+A cell whose shape is known only when it runs, such as an `at` or an
+`if` with a row test, stays with the row evaluator in every layout. For
+example, `(sum (neg (+ (first (enlist (if true 2 3))) (sum v))))` gives
+`-18` alone and beside `k: 7`. An `if` with a row test only takes each
+row's arm, so an arm no row takes never fails. When both arms have the
+same numeric type, the rows are still picked without one call per row,
+also for computed arms such as `(floor v)`. A test that reads no column
+runs only the arm it picks, once for all rows. Its vector arms stay one
+cell: `(sum (neg (+ (first (enlist (if true [2] [3]))) (sum v))))`
+still gives `-12` beside `k: 7`.
+
+Any other call is a row's cell. That covers every call except a
+literal, atomic arithmetic on one, a numeric cast and an `if` with a
+constant test: for example `at`, `reverse`, `til`, `asc`, `distinct`,
+`concat`, `first` of a list or a dictionary lookup. When such a cell is
+a vector, `first` or `last` of its `enlist` passes that vector to the
+outer `sum`. That now raises `type` beside `k: 7` or `w: v`, as it already
+did alone. Before, `(sum (neg (+ (first (enlist (reverse [2]))) (sum v))))`
+gave `-12`, `(til 1)` in place of `(reverse [2])` gave `-10` and
+`(at (list [2 5] [3]) 0)` gave `-27`. To keep those results, drop `first`
+and `enlist` and keep the outer `sum`:
+`(sum (neg (+ (reverse [2]) (sum v))))` gives `-12` beside either
+sibling, and alone too. Where the call reads its own vector literal row
+by row, as `(distinct [2 2])` does there, bind its value to a name
+first: with `d` = `(distinct [2 2])`, `(sum (neg (+ d (sum v))))` gives
+`-12`.
+
+A pure helper written in place reads as its expansion here too. With
+`N` = `(fn [x] (neg x))` and `H` = `(fn [x] (+ 0 x))`,
+`(sum (N (+ (first (enlist (reverse [2]))) (sum v))))` and
+`(sum (H (+ (first (enlist (reverse [2]))) (sum v))))` raise `type`
+beside `k: 7` or `w: v` as alone, where they gave `-12` and `12`. With
+`Dv` = `(fn [x] (div x 3))`, `(sum (Dv (sum (first (enlist v)))))`
+gives `2` beside `k: 7`, as alone, not `3`. To keep the previous
+results, call the helper outside the outer `sum`, as in
+`(N (+ (reverse [2]) (sum v)))` or `(Dv (sum v))`.
+
+A weighted sum takes the same operators: `(sum (neg (wsum v v)))` gives
+`-120.0` and `(sum (div (wsum v v) 2))` gives `60.0` beside `k: 7` or
+`w: v`, as alone, where they gave `-30.0` and `15.0`. Drop the outer `sum`,
+as in `(neg (wsum v v))`, to keep the single contribution.
+
+A computed vector stays one cell even when it is as long as the table.
+Beside `k: 7`, `(sum (neg (+ (first (enlist (abs [-2 -3 -4 -5]))) (sum v))))`
+gives `-54`, and `-23` with `where: (> v 2)`. Beside `w: v` each kept row
+shows that total.
+
+Beside a literal or column, the operands are still checked from left to
+right, even when no rows are kept. With a symbol column `s`,
+`(sum (div (avg s) (sum (enlist unknown))))` raises `type` from `avg`
+before the name `unknown` is looked up. A row-tested `if` on the right,
+as in `(first (enlist (if (> v 0) unknown 1)))`, does not hide that error.
+
 For example, over `v` = `[1 2 3 4]`, `(sum (+ 0 (sum v)))` gives
 `40` and `(sum (* 2 (sum v)))` gives `80`, alone or beside `k: 7`.
 With `where: (> v 2)` they give `14` and `28`. Both sums give `0` when
