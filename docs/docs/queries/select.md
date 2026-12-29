@@ -3143,6 +3143,45 @@ another length is read as written: `[10 20]` under `(> v 1)` gives `47`,
 and `[10 20 30 40]` raises `length`, in both layouts. A collection reading
 no column, such as `(+ [1 2 3] [10 20 30])`, is scanned whole as above.
 
+The collection may itself be such a scan, `(scan F (scan G v))`, and so
+may the initial value: the nest is read once over the kept rows, as beside
+`k: 7`. With `v` `[1 2 3]`,
+`(count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v)))` is `3` alone
+and beside `k: 7`, `2`, `1` and `0` under `where:` keeping two, one and no
+row; with a named, an inline or an effectful callback in either place.
+An effect runs once per step, the inner scan's steps first: `(1,2)`, `(3,3)`,
+then `(1,3)`, `(4,6)`; under `where: (> v 1)` `(2,3)` then `(2,5)`; over one
+kept row or none, no call. The inner callback's first error is the query's,
+before any outer call; the outer callback's first error comes after the
+inner scan completed, and no step runs after it. Without `by:` and without
+a literal beside it, such a nest raised `type: scan: vec arg must be a
+list`, as its inner scan was handed each row's cell
+([#3417](https://github.com/RayforceDB/rayforce/issues/3417)). Each
+callback, inner or outer, is one value handed to its scan: what its body
+calls (`enlist` included) and the names of its parameters decide nothing;
+the collections and initial values are what is looked at, so `enlist` or an
+earlier output named there keeps the per-row reading.
+
+A nest over a collection of no column is read once too, even when `where:`
+keeps no row, as a single scan of it is. With `w` `[1 2 3 4]` and an
+effectful addition `C`, over three rows: `(count (scan C (scan C w)))` was
+`3` with the callbacks run eighteen times, now `4` with six;
+`(first (scan C (scan C w)))` and `(last …)` were the list
+`(list [1 4 10 20])`, or `0Nl` over no kept row, now `1` and `20`; and
+`(count (scan C (scan C w) w))`, a nest as the initial value, was `3` with
+21 calls, now `4` with seven: each as beside `k: 7`. For the old count use
+`(count v)`; for the whole vector compute `(scan C (scan C w))`, which is
+`[1 4 10 20]`, outside the `select`. A form written in several places of a
+nest is looked at once in each role it has there: the same form as a
+collection and as an initial value is looked at twice. A nest needing more
+than 32 such looks (an effectful or inline callback; builtin and pure named
+ones are read whole before this) keeps the per-row reading listed above, as
+do an initial value reading a column over a collection of no column and
+`enlist`. Only a nest an aggregate is taken of is read this way: one that
+is an output on its own is not changed here, so over a collection computed
+from a column, `(scan F (scan F (+ v 0)))`, it is still scanned per row and
+raises `type`. Under `by:` each group is scanned as before.
+
 **Migration for `count (enlist v)` ([#3179](https://github.com/RayforceDB/rayforce/issues/3179)).**
 Without `by:`, `(count (enlist v))` as a `select` output beside a scalar
 or column, or as an `update` value, used to give `1`. It now counts kept
