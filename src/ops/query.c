@@ -38584,6 +38584,9 @@ typedef struct {
     int64_t        n, cap;
     uint64_t       state;    /* the names and how surely each is assigned, hashed */
     bool           fail;     /* stack or memory ran out: nothing is decided */
+    bool           cols;     /* a read is of a column only, not of a global
+                              * as long as the table or a name bound nowhere
+                              * (select_mixed_call) */
 } opaque_walk_t;
 #define OPAQUE_READS   1
 #define OPAQUE_REDUCES 2
@@ -38626,6 +38629,7 @@ static bool opaque_sym_reads(opaque_walk_t* w, ray_t* e, bool elementwise) {
     if (e->attrs & ATTR_QUOTED) return false;
     int64_t s = e->i64;
     if ((ray_sym_is_dotted(s) && qt_dotted_reads_row(s, w->tbl)) || tbl_has_col(w->tbl, s)) return true;
+    if (w->cols) return false;
     opaque_name_t* t = opaque_name_find(w, s);
     if (t && t->sure) return false;
     if (elementwise && sym_is_row_global(e, w->tbl)) return true;
@@ -38646,7 +38650,7 @@ static int64_t opaque_walk(opaque_walk_t* w, ray_t* e, int64_t at) {
     if (e->type == -RAY_SYM)
         return !(at & OPAQUE_IN_AGG) && opaque_sym_reads(w, e, at & OPAQUE_EW) ? OPAQUE_READS : 0;
     /* a vector as long as the table, (quote vec) too, read elementwise */
-    if ((at & (OPAQUE_EW | OPAQUE_IN_AGG)) == OPAQUE_EW && sym_is_row_global(e, w->tbl)) return OPAQUE_READS;
+    if (!w->cols && (at & (OPAQUE_EW | OPAQUE_IN_AGG)) == OPAQUE_EW && sym_is_row_global(e, w->tbl)) return OPAQUE_READS;
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return 0;
     if (walk_short()) { w->fail = true; return 0; }
     if (!form_shared(e)) return opaque_walk_form(e, at, w);
@@ -39155,6 +39159,199 @@ static bool select_arith_spread(ray_t* e, ray_t* tbl) {
     return r;
 }
 
+/* #3364. Keyless (agg (H a ...)) where H is a helper left as a call, named
+ * or written in place, whose arguments both hold a reduction and read a row
+ * outside one: (E2 (sum v) v), in either order.  Its call runs once over
+ * the kept rows, as beside k: 7, under (+ 0 ...) and in update: per row,
+ * (sum v) was each cell.  An atom it gives stands for each kept row
+ * (MIXED_SPREAD), unless its body reduces (MIXED_ONE): then it is the one
+ * value #3320 keeps.  The call may also sit under element-wise builtins or
+ * inner aggregates, (sum (+ 1 (E2 (sum v) v))) or (max (sum (E2 ...))):
+ * the whole argument then runs once, as beside k: 7, its atom spread
+ * unless the body of the call reduces: (sum (+ 0 (B (sum v) v))) is the
+ * one value as (sum (B (sum v) v)) is.  Arguments that only reduce (#3348)
+ * or only read rows keep their routes; quoted data and lambdas count as
+ * neither, (Q (quote (sum v)) v) and (Q (sum v) (fn [] v)) among them. */
+enum { MIXED_SPREAD = 1, MIXED_ONE = 2 };
+
+/* Is `a` a call of a helper left as a call given a reduction and a row? */
+static bool select_mixed_call(ray_t* a, ray_t* tbl) {
+    if (!a || a->type != RAY_LIST || a->len < 2 || (a->attrs & ATTR_QUOTED) || is_agg_expr(a)) return false;
+    ray_t** as = (ray_t**)ray_data(a);
+    ray_t* h = as[0];
+    if (!head_calls_user_fn(h)) return false;
+    if (h->type == RAY_LIST ? !key_literal_is_fn(h)
+                            : query_head_bound(h->i64) || query_head_col_hides(tbl, h->i64)) return false;
+    /* The arguments as #3348 walks them (opaque_walk): quoted data and a
+     * lambda's body are not run, so they neither reduce nor read a row.
+     * The row read is of a column: a global as long as the table keeps
+     * #3348's route. */
+    opaque_walk_t w = { .tbl = tbl, .cols = true };
+    int64_t r = 0;
+    for (int64_t i = 1; i < a->len && !w.fail; i++) r |= opaque_walk(&w, as[i], OPAQUE_EW);
+    if (w.hdr) scratch_free(w.hdr);
+    return !w.fail && (r & OPAQUE_REDUCES) && (r & OPAQUE_READS);
+}
+
+/* Does `a` hold such a call under element-wise builtins and aggregates
+ * only?  Special forms, other builtins and helpers are not entered.
+ * MIXED_SPREAD when it does, MIXED_ONE when the body of one it holds
+ * reduces: the whole argument is then that one value, as beside k: 7.
+ * No depth cutoff: bounded by this thread's stack (walk_short; a query
+ * that runs it out raises limit), a form the text shares walked once
+ * (form_once). */
+static int64_t select_mixed_under_form(ray_t* a, int64_t at, void* tbl);
+static int64_t select_mixed_under(ray_t* a, ray_t* tbl) {
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 2) return 0;
+    if (walk_short()) return 0;
+    return form_shared(a) ? form_once(a, NULL, 0, select_mixed_under_form, tbl)
+                          : select_mixed_under_form(a, 0, tbl);
+}
+/* Does a statement `e` of a helper body run an aggregate itself, or call
+ * a helper whose body does, however deep (#3320, as
+ * select_helper_body_reduces)?  Quoted data and a lambda the body only
+ * writes are not run: (quote (sum v)) and (fn [z] (sum z)) reduce
+ * nothing, ((fn [z] (sum z)) y) does.  `budget` bounds the forms read
+ * and the bodies entered; once spent the answer is yes. */
+static bool select_mixed_stmts_reduce(ray_t* body, int64_t from, ray_t* tbl, int* budget);
+static bool select_mixed_stmt_reduces(ray_t* e, ray_t* tbl, int* budget) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || !e->len) return false;
+    if (--*budget < 0) return true;
+    if (walk_short()) return true;
+    if (is_agg_expr(e) || edge_skip_call(e)) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (value_fn_head(h)) return false;
+    if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
+        ray_t* s = ray_sym_str(h->i64);
+        const char* p = s ? ray_str_ptr(s) : NULL;
+        size_t l = s ? ray_str_len(s) : 0;
+        if ((l == 2 && memcmp(p, "fn", 2) == 0) ||
+            (l == 5 && memcmp(p, "quote", 5) == 0 && quote_name_builtin(h->i64))) return false;
+        if (!query_head_bound(h->i64) && !query_head_col_hides(tbl, h->i64)) {
+            ray_t* lam = ray_env_get_head(h->i64);
+            if (lam && lam->type == RAY_LAMBDA &&
+                (LAMBDA_CLOSURE(lam) || select_mixed_stmts_reduce(LAMBDA_BODY(lam), 0, tbl, budget)))
+                return true;
+        }
+    } else if (h && h->type == RAY_LIST && key_literal_is_fn(h)) {
+        if (select_mixed_stmts_reduce(h, 2, tbl, budget)) return true;   /* called in place */
+    } else if (select_mixed_stmt_reduces(h, tbl, budget)) {
+        return true;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (select_mixed_stmt_reduces(es[i], tbl, budget)) return true;
+    return false;
+}
+static bool select_mixed_stmts_reduce(ray_t* body, int64_t from, ray_t* tbl, int* budget) {
+    if (!body || body->type != RAY_LIST) return false;
+    ray_t** bs = (ray_t**)ray_data(body);
+    for (int64_t i = from; i < body->len; i++)
+        if (select_mixed_stmt_reduces(bs[i], tbl, budget)) return true;
+    return false;
+}
+
+/* Does the helper the mixed call `a` names, not one its arguments call,
+ * reduce in its body?  A closure is read as one that does. */
+static bool select_mixed_body_reduces(ray_t* a, ray_t* tbl) {
+    int budget = 4096;
+    ray_t* h = ((ray_t**)ray_data(a))[0];
+    if (h->type == RAY_LIST) return select_mixed_stmts_reduce(h, 2, tbl, &budget);
+    ray_t* lam = ray_env_get_head(h->i64);
+    return lam && lam->type == RAY_LAMBDA &&
+           (LAMBDA_CLOSURE(lam) || select_mixed_stmts_reduce(LAMBDA_BODY(lam), 0, tbl, &budget));
+}
+
+static int64_t select_mixed_under_form(ray_t* a, int64_t at, void* arg) {
+    (void)at;
+    ray_t* tbl = (ray_t*)arg;
+    if (select_mixed_call(a, tbl)) return select_mixed_body_reduces(a, tbl) ? MIXED_ONE : MIXED_SPREAD;
+    ray_t** as = (ray_t**)ray_data(a);
+    ray_t* h = as[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
+        query_head_col_hides(tbl, h->i64)) return 0;
+    ray_t* f = ray_env_get_head(h->i64);
+    if (!f || f->type < RAY_UNARY || f->type > RAY_VARY || (f->attrs & RAY_FN_SPECIAL_FORM) ||
+        !((f->attrs & RAY_FN_ATOMIC) || (f->type == RAY_UNARY && agg_kernel_of_fn(f)))) return 0;
+    int64_t r = 0;
+    for (int64_t i = 1; i < a->len && r != MIXED_ONE; i++) r |= select_mixed_under(as[i], tbl);
+    return r & MIXED_ONE ? MIXED_ONE : r;
+}
+
+/* The aggregate builtin the head of `e` names, or the first or last the
+ * whole-column walk swapped in for it (edge_skip_call) while its name
+ * still holds it; else NULL.  Borrowed. */
+static ray_t* select_mixed_head_fn(ray_t* e, ray_t* tbl) {
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h) return NULL;
+    if (h->type == -RAY_SYM) {
+        if ((h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) || query_head_col_hides(tbl, h->i64)) return NULL;
+        return agg_head_fn(h->i64);
+    }
+    if (!edge_skip_call(e)) return NULL;
+    int64_t id = ray_fn_own_sym(h);
+    ray_t* b = id >= 0 ? ray_env_registered_builtin(id) : NULL;
+    return b && b->type == RAY_UNARY && ray_env_get_head(id) == b ? b : NULL;
+}
+
+static int select_mixed_helper_agg(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return 0;
+    ray_t* fn = select_mixed_head_fn(e, tbl);
+    if (!fn || fn->type != RAY_UNARY || !agg_kernel_of_fn(fn)) return 0;
+    return (int)select_mixed_under(((ray_t**)ray_data(e))[1], tbl);   /* not-a-table */
+}
+
+/* What the aggregate `fn` gives of `x` (owned), the argument of a
+ * select_mixed_helper_agg output of `kind` run once over the `nrows` kept
+ * rows (even none): a vector reduced as it stands.  A spread atom the
+ * aggregate does not admit (text or a symbol under sum, prod, avg...) is
+ * refused, as the per-row pass refused it, never returned as it stands;
+ * one first, last, min or max admit is its value.  Alone, beside another
+ * output and as an operand of arithmetic alike. */
+static ray_t* select_mixed_helper_value(ray_t* fn, ray_t* x, int64_t nrows, int kind) {
+    uint16_t op = agg_kernel_of_fn(fn);
+    if (x && !RAY_IS_ERR(x) && ray_is_lazy(x)) x = ray_lazy_materialize(x);
+    if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+    ray_t* r = NULL;
+    if (RAY_IS_NULL(x) || (x->type < 0 && kind == MIXED_SPREAD && op != OP_COUNT &&
+                           !agg_type_admitted(op, -x->type))) {
+        r = ray_error("type", "select: aggregation does not admit input type %s",
+                      RAY_IS_NULL(x) ? "null" : ray_type_name(-x->type));
+    } else if (x->type < 0 && kind == MIXED_SPREAD && op == OP_COUNT) {
+        r = ray_i64(nrows);
+    } else if (x->type < 0 && kind == MIXED_SPREAD && row_reduction_spreads(op)) {
+        r = select_nested_reduce(op, x, nrows);
+    } else if (x->type < 0) {
+        /* avg, med, min, max, first, last: the value once, or no row; the
+         * one value of a body that reduces, once.  Text is one value too:
+         * first of "abc" is "abc", never its first character. */
+        x = scalar_atom_rows(x, kind == MIXED_ONE || nrows ? 1 : 0);   /* consumes x */
+        if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+    }
+    if (!r && (op == OP_FIRST || op == OP_LAST)) {
+        /* first and last in a query skip null cells (#1368) */
+        r = ray_sig_note(ray_fn_name(fn), edge_skip(x, op == OP_LAST));
+        if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    } else if (!r) {
+        r = ray_sig_note(ray_fn_name(fn), ((ray_unary_fn)(uintptr_t)fn->i64)(x));
+        if (r && !RAY_IS_ERR(r) && ray_is_lazy(r)) r = ray_lazy_materialize(r);
+    }
+    ray_release(x);
+    return r ? r : ray_error("oom", NULL);
+}
+
+static ray_t* select_mixed_helper_reduce(ray_t* e, ray_t* tbl, int64_t nrows, int kind) {
+    ray_t** es = (ray_t**)ray_data(e);
+    /* The aggregate the head names before the argument runs: the helper
+     * may set that name, and the aggregate written is the one applied. */
+    ray_t* fn = select_mixed_head_fn(e, tbl);
+    if (!fn || fn->type != RAY_UNARY) return ray_error("type", "aggregate: not a builtin");
+    ray_retain(fn);
+    ray_t* r = select_mixed_helper_value(fn, eval_whole_edge_skip(es[1], tbl), nrows, kind);
+    ray_release(fn);
+    return r;
+}
+
 static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
                                   bool nullary);
 
@@ -39345,6 +39542,18 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             if (!agg_value || RAY_IS_ERR(agg_value)) {
                 ray_release(result);
                 return agg_value ? agg_value : ray_error("domain", "select: scalar aggregate evaluation failed");
+            }
+            goto emit;
+        }
+
+        /* a helper given a reduction and a row (#3364): one call over the
+         * kept rows, as beside another output */
+        int mixed = select_mixed_helper_agg(val_expr, tbl);
+        if (mixed) {
+            agg_value = select_mixed_helper_reduce(val_expr, tbl, nrows, mixed);
+            if (!agg_value || RAY_IS_ERR(agg_value)) {
+                ray_release(result);
+                return agg_value ? agg_value : ray_error("oom", NULL);
             }
             goto emit;
         }
@@ -43972,7 +44181,8 @@ static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
     ray_t* expanded = query_inline_helpers(expr, c->tbl);
     /* In (+ v (sum (E))) the sum reaches us alone, before the scatter. */
     ray_t* v = !expanded || RAY_IS_ERR(expanded) ? expanded
-             : c->output == SUM_OPERAND && (select_nullary_op(expanded, c->tbl) || select_opaque_reduction(expanded, c->tbl))
+             : c->output == SUM_OPERAND && (select_nullary_op(expanded, c->tbl) || select_opaque_reduction(expanded, c->tbl) ||
+                                            select_mixed_helper_agg(expanded, c->tbl))
              ? eval_agg_whole_column(expanded, c->tbl, SUM_OPERAND)
              : eval_whole_edge_skip(expanded, c->tbl);
     if (expanded && !RAY_IS_ERR(expanded)) ray_release(expanded);
@@ -48897,7 +49107,7 @@ static int64_t eval_agg_scan_form(ray_t* e, ray_t* tbl, sum_scope_t output) {
                eval_agg_kind(e, tbl) == 3) {
         return EVAL_AGG_QUOTED;
     } else if (output == SUM_OPERAND && ((fp && (f->attrs & RAY_FN_AGGR) && select_nullary_op(e, tbl)) ||
-                                         select_opaque_reduction(e, tbl))) {
+                                         select_opaque_reduction(e, tbl) || select_mixed_helper_agg(e, tbl))) {
         return EVAL_AGG_HELPER;
     }
     for (int64_t i = 0; i < e->len; i++)
@@ -49011,9 +49221,11 @@ static ray_t* eval_agg_repeat(const void* fp, ray_t* x, int64_t n) {
  * the bare (count (eval V)) reads it: its count is the group's row count,
  * rows past its end read as null (#3220). */
 /* EVAL_AGG_OPAQUE: a nullary reduction (select_nullary_op); EVAL_AGG_OPAQUE_CALL
- * with it: a helper given an aggregate (select_opaque_call) */
+ * with it: a helper given an aggregate (select_opaque_call);
+ * EVAL_AGG_MIXED, EVAL_AGG_MIXED_ONE: a helper given a reduction and a row
+ * (select_mixed_helper_agg), its atom spread or kept once */
 enum { EVAL_AGG_BY = 1, EVAL_AGG_KEEP_NULL = 2, EVAL_AGG_ALWAYS = 4, EVAL_AGG_ROWS = 8, EVAL_AGG_OPAQUE = 16,
-       EVAL_AGG_OPAQUE_CALL = 32, EVAL_AGG_ROW_HELPER = 64 };
+       EVAL_AGG_OPAQUE_CALL = 32, EVAL_AGG_ROW_HELPER = 64, EVAL_AGG_MIXED = 128, EVAL_AGG_MIXED_ONE = 256 };
 /* `r`, an error noted with the call shape of the builtin `fn`, as the
  * evaluator notes one a builtin it calls raises. */
 static ray_t* eval_agg_noted(ray_t* fn, ray_t* r) {
@@ -49077,6 +49289,10 @@ static ray_t* eval_agg_form_fn(ray_t** args, int64_t n) {
     if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
     if (mode & EVAL_AGG_ROW_HELPER)
         return select_row_helper_value(args[1], x, eval_agg_rows(false));
+    /* a helper given a reduction and a row: as alone (#3364) */
+    if (mode & (EVAL_AGG_MIXED | EVAL_AGG_MIXED_ONE))
+        return select_mixed_helper_value(args[1], x, eval_agg_rows(false),
+                                         (mode & EVAL_AGG_MIXED_ONE) ? MIXED_ONE : MIXED_SPREAD);
     /* Only a nullary count accepts generic null as a cell (#3369). */
     bool nullary = (mode & EVAL_AGG_OPAQUE) && !(mode & EVAL_AGG_OPAQUE_CALL);
     if (RAY_IS_NULL(x) && !(nullary && f == ray_count_fn)) {
@@ -49463,6 +49679,15 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c, bool count_rows, s
     /* avg has no eval_agg_kind. Only wrap it here for an opaque operand. */
     if (scope == SUM_OPERAND && select_nullary_op(e, c->tbl))
         return eval_agg_form(e, kind, es[1], c, EVAL_AGG_OPAQUE);
+    /* a helper given a reduction and a row, any aggregate (#3364) */
+    int mixed = scope == SUM_OPERAND ? select_mixed_helper_agg(e, c->tbl) : 0;
+    if (mixed) {
+        ray_t* x = eval_agg_opaque_args(es[1], c);
+        if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+        ray_t* out = eval_agg_form(e, kind, x, c, mixed == MIXED_ONE ? EVAL_AGG_MIXED_ONE : EVAL_AGG_MIXED);
+        ray_release(x);
+        return out;
+    }
     if (kind && scope == SUM_OPERAND && select_opaque_reduction(e, c->tbl)) {
         /* #3375: arithmetic on such a call is written as an argument is */
         ray_t* x = select_opaque_call(e, c->tbl) ? eval_agg_opaque_args(es[1], c)
@@ -59496,6 +59721,8 @@ static bool select_sum_absolute_time(uint16_t op, ray_t* x) {
 static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrows,
                                   unsigned plan, int64_t kid, uint16_t computed, uint16_t rowop) {
     if (fv_late_enlist(e, tbl) || select_count_enlist(src, e, tbl)) return ray_i64(nrows);
+    int mixed = select_mixed_helper_agg(e, tbl);   /* #3364 */
+    if (mixed) return select_mixed_helper_reduce(e, tbl, nrows, mixed);
     if (rowop) {
         /* #3269: the inner value of the selected cells, then the outer
          * reduction of it standing for every retained row. */
