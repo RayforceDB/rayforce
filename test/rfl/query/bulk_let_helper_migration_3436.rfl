@@ -1,0 +1,6 @@
+;; This pure let helper runs on the whole column unless mapped over the rows.
+(set t (table [v] (enlist [1 2 3])))
+(set F (fn [x] (let y (+ x 1)) (+ y [1 2])))
+
+(select {r: (F v) from: t}) !- length
+(at (select {r: (map F v) from: t}) 'r) -- (list [3 4] [4 5] [5 6])

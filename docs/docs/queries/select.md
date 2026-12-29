@@ -837,11 +837,23 @@ Without `by:` the verb also reads the whole column when it sits under a call
 under `by:`. Pure named multi-statement `let`-sequence helpers in numeric code
 (without order- or shape-dependent verbs, immediately invoked lambda heads, or
 comparisons in `let` initializers) are now inlined and lowered as bulk
-expressions, matching single-expression helpers: a length-changing expression
-such as `(fn [x] (let y (+ x 1)) (+ y [1 2]))` evaluates over the whole column
-and raises `length` when column lengths differ; callers who want the old
-per-row results should write `(map F v)`. Inline multi-statement lambda literals
-still run per row. A helper the planner does not inline (one
+expressions, matching single-expression helpers. In this example, `F` now
+adds `[2 3 4]` to `[1 2]`, which raises `length`. To get the former per-row
+results, write `(map F v)`.
+
+```lisp
+(set t (table [v] (enlist [1 2 3])))
+(set F (fn [x] (let y (+ x 1)) (+ y [1 2])))
+
+(select {r: (F v) from: t})
+; error: length
+
+(at (select {r: (map F v) from: t}) 'r)
+; ([3 4] [4 5] [5 6])
+```
+
+Inline multi-statement lambda literals still run per row. A helper the
+planner does not inline (one
 using order- or shape-dependent verbs such as
 `(fn [x] (let y 1) (reverse x))`, comparisons in `let` initializers, effects,
 or a closure in a projection — named or written in place as a lambda literal) is
