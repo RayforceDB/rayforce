@@ -4917,10 +4917,40 @@ does not change the one applied to its result. The rule covers
 only a helper left as a call, such as one with an effect: a helper the
 planner inlines, such as `(fn [x y] (+ x (at y 0)))` with no effect, keeps
 its own rules, where an atom it returns is `44` alone and `11` beside
-`k: 7`. The aggregate must be written in the argument: one reached
-only through a helper the planner inlines, such as `(E2 (g v) v)` with
-`(set g (fn [y] (sum y)))`, is not covered and still gives `20` with four
-calls alone but `50` with one call beside `k: 7`; write `(sum v)` there.
+`k: 7`.
+
+An aggregate reached through a helper the planner inlines counts as one
+written in the argument
+([#3373](https://github.com/RayforceDB/rayforce/issues/3373)). With
+`(set gs (fn [y] (sum y)))`, `(gs v)` is `(sum v)` there:
+`(sum (E2 (gs v) v))` calls `E2` once with `10` and `[1 2 3 4]` and gives
+`50`, alone, beside `k: 7`, under `(+ 0 ...)` and in `update`; under
+`where: (> v 1)` it gives `36` with one call of `9` and `[2 3 4]`, and over
+no kept rows `0` with one call of `0` and an empty column. With a helper
+`E1` returning its argument after an effect, `(sum (E1 (gs v)))` gives `40`
+with one call, as `(sum (E1 (sum v)))` does under the rule for a helper
+given only aggregates above; `min` of it gives `10` and `count` `4`. The
+same holds for such a helper written in place, `((fn [y] (sum y)) v)`, and
+nested, `(gs (gs v))`. Only a call whose expansion does nothing but
+aggregate is read so. A helper with an effect, such as
+`(fn [y] (do (set m 1) (sum y)))`, is not expanded; one whose body also
+reads its argument outside an aggregate, such as `(fn [y] (+ y (sum y)))`,
+or only reads it, such as `(fn [y] (+ y 1))`, reads the row; a helper
+called with no arguments, a parameter or `let` of the query's caller
+that holds a lambda, and a column of the name are not read through. Each
+of these keeps the route it had.
+
+**Migration for a helper given an inlined aggregate ([#3373](https://github.com/RayforceDB/rayforce/issues/3373)).**
+Until 2026-12, alone in a keyless `select`, such a call ran once per kept
+row with the inlined aggregate of that row's one cell:
+`(sum (E2 (gs v) v))` gave `20` with four calls (`36` was `18` with three
+under `where: (> v 1)`, and `0` was made with no call), `(sum (E1 (gs v)))`
+`10`, `(min ...)` `1` and `(avg ...)` `2.5`, each with four calls, while
+beside `k: 7` the same output gave `50` and `10` with one. Both routes now
+agree, and `(sum (E1 (gs v)))` beside `k: 7` gives `40` where it gave `10`.
+For the old per-cell answer apply the helper to each cell, as in
+`(sum (apply E2 (map gs v) v))` (`20`, four calls); for the atom once, call
+the helper outside the query, `(E1 (gs (at t 'v)))`.
 
 **Migration for a helper given an aggregate and a row ([#3364](https://github.com/RayforceDB/rayforce/issues/3364)).**
 Until 2026-12, such an output alone in a keyless `select` called the helper
