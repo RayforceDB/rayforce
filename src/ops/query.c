@@ -5537,6 +5537,27 @@ static bool dag_let_seq_head_unsafe(ray_t* closure, int64_t sym_id) {
 }
 
 static int expr_contains_agg(ray_t* expr);
+static bool dag_let_seq_expr_safe(ray_t* closure, ray_t* e, int depth);
+
+static bool dag_nested_helper_body_safe(ray_t* fn, int depth) {
+    ray_t* body = QBODY(fn);
+    if (!body || body->type != RAY_LIST || ray_len(body) < 1) return false;
+    ray_t** bs = (ray_t**)ray_data(body);
+    int64_t bn = ray_len(body);
+    ray_t* sub_clo = LAMBDA_CLOSURE(fn);
+    for (int64_t i = 0; i < bn - 1; i++) {
+        ray_t* st = bs[i];
+        if (!st || st->type != RAY_LIST || ray_len(st) != 3) return false;
+        ray_t** se = (ray_t**)ray_data(st);
+        if (!se[0] || se[0]->type != -RAY_SYM || (se[0]->attrs & ATTR_QUOTED)) return false;
+        ray_t* ls = ray_sym_str(se[0]->i64);
+        if (!ls || ray_str_len(ls) != 3 || memcmp(ray_str_ptr(ls), "let", 3) != 0)
+            return false;
+        if (!dag_let_seq_expr_safe(sub_clo, se[2], depth + 1)) return false;
+    }
+    return dag_let_seq_expr_safe(sub_clo, bs[bn - 1], depth + 1);
+}
+
 static bool dag_let_seq_expr_safe(ray_t* closure, ray_t* e, int depth) {
     if (!e || depth > 32) return false;
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return true;
@@ -5591,23 +5612,11 @@ static bool dag_let_seq_expr_safe(ray_t* closure, ray_t* e, int depth) {
         }
         ray_t* fn = dag_let_seq_head_fn(closure, es[0]->i64);
         if (fn && fn->type == RAY_LAMBDA && !LAMBDA_TRUSTED(fn)) {
-            if (ray_lambda_lib_mismatch(fn)) return false;
-            ray_t* body = QBODY(fn);
-            if (!body || body->type != RAY_LIST || ray_len(body) < 1) return false;
-            ray_t** bs = (ray_t**)ray_data(body);
-            int64_t bn = ray_len(body);
-            ray_t* sub_clo = LAMBDA_CLOSURE(fn);
-            for (int64_t i = 0; i < bn - 1; i++) {
-                ray_t* st = bs[i];
-                if (!st || st->type != RAY_LIST || ray_len(st) != 3) return false;
-                ray_t** se = (ray_t**)ray_data(st);
-                if (!se[0] || se[0]->type != -RAY_SYM || (se[0]->attrs & ATTR_QUOTED)) return false;
-                ray_t* ls = ray_sym_str(se[0]->i64);
-                if (!ls || ray_str_len(ls) != 3 || memcmp(ray_str_ptr(ls), "let", 3) != 0)
-                    return false;
-                if (!dag_let_seq_expr_safe(sub_clo, se[2], depth + 1)) return false;
-            }
-            if (!dag_let_seq_expr_safe(sub_clo, bs[bn - 1], depth + 1)) return false;
+            bool prev_lib_clean = __VM && __VM->lib_clean;
+            if (__VM) __VM->lib_clean = (fn->attrs & RAY_FN_LIB_CLEAN) != 0;
+            bool safe = dag_nested_helper_body_safe(fn, depth);
+            if (__VM) __VM->lib_clean = prev_lib_clean;
+            if (!safe) return false;
         }
     } else {
         return false;

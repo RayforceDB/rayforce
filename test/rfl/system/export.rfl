@@ -345,5 +345,14 @@ exp_c1.val -- 1
 (< (at (.mem.ts (select {r: (exp_seq.twice_plus_one v) from: exp_big})) 'alloc-count) 500) -- true
 (set * exp_orig_mul_let)
 
+;; A multi-statement caller can lower a nested library helper after rebinding.
+(set exp_seq_helper exp_seq.twice_plus_one)
+(set exp_seq_wrapper (fn [x] (let y (exp_seq_helper x)) (- y 1)))
+(set * (fn [a b] 999))
+(at (select {r: (exp_seq_wrapper v) from: exp_tbl}) 'r) -- [2 4 6]
+(set _ (select {r: (exp_seq_wrapper v) from: exp_big}))
+(< (at (.mem.ts (select {r: (exp_seq_wrapper v) from: exp_big})) 'alloc-count) 500) -- true
+(set * exp_orig_mul_let)
+
 ;; Clean up scratch dir.
 (.sys.exec (format "rm -rf %; true" exp_dir)) -- 0
