@@ -817,8 +817,8 @@ call or inside an aggregate. A row of a column of numbers, symbols, times
 or strings holds an atom, which `map` refuses, so before
 [#2103](https://github.com/RayforceDB/rayforce/issues/2103) the select
 raised `type`. Under `by:` each group's rows are mapped, as before. A LIST
-column, whose row holds a collection, `map` of a value with a column
-(`(map + v w)`), and a source that is no element-wise call, such as a cast
+column, whose row holds a collection, a direct projection such as
+`(map + v w)`, and a source that is no element-wise call, such as a cast
 (`(map f (as 'F64 v))`), are still read row by row:
 
 ```lisp
@@ -826,6 +826,59 @@ column, whose row holds a collection, `map` of a value with a column
 (at (select {r: (map (fn [y] (+ y 1)) v) from: m}) 'r)              ; [11 21 31]
 (at (select {r: (map (fn [y] (+ y 1)) v) from: m where: (> k 1)}) 'r)  ; [31]
 ```
+
+In a keyless aggregate of `(map f a b)`, `(pmap f a b)` or
+`(map-right f a b)` whose arguments read the rows, the call runs once over
+the rows kept, as outside a select and as beside another output: `f` is
+evaluated first, then `a`, then `b`, and an error stops it there, so
+`(map (raise "fn") (raise "arg") w)` raises `"fn"`. Each call to `f` gets
+the whole retained value of `a` and one successive value of `b`, even when
+`where:` keeps just one row; `(map-left f a b)` passes the whole retained
+`b` with each value of `a`. The arguments are read as beside another
+output: a column such as `v`, an expression over columns such as
+`(neg w)`, and a `(count 'ab)` that counts the rows kept. A written vector
+an element-wise call takes as an operand, `[1 2 3 4]` in `(+ v [1 2 3 4])`
+or in `(reverse (+ v [1 2 3 4]))`, meets the rows before `where:` keeps
+them when it is as long as the table, and the rows kept otherwise, so
+`(+ w [1 2])` works when `where:` keeps two rows. A vector that is the
+argument itself, `(map f [1 2 3 4] w)`, or an operand of another call,
+`(reverse [1 2 3 4])`, is passed whole. An argument holding an aggregate
+keeps the dispatch it had before: with `E2` adding its arguments,
+`(sum (map E2 v (sum w)))` is `[110]` in four calls alone and `[410]` in
+one call beside `k: 7`, and `(sum (map E2 (sum v) w))` is `[110]` alone
+and `[140]` beside `k: 7`, in four calls each.
+
+What the aggregate gives depends on what `f` returns. When the operand
+iterated over (`b`, or `a` for `map-left`) is an atom, `(map f v 5)` is one
+call and the aggregate reads that call's result. With `C` returning
+`(count x)` and having effects, `(count (map C v 5))` as the only output
+was `[4]` in four calls and is `[1]` in one, the count of the one atom
+result; when `f` adds its arguments, `(sum (map f v 5))` is `[30]`,
+`(first ...)` `[6]` and `(count ...)` `[4]`, the sum, first value and
+length of the one vector result.
+Otherwise `count` gives the number of calls, the length of `b`:
+`(count (map f v (take w 2)))` is `[2]`. When each call returns a vector,
+`sum`, `avg`, `min`, `max`, `prod` and `med` raise `type` ("sum: list
+elements must be numeric atoms, got I64 vector"), and `first` and `last`
+give the first or last vector as a one-cell list (`(list [41 42 43 44])`).
+For pairwise calls use `apply`; for one call per row with a fixed operand,
+map a one-argument lambda:
+
+```lisp
+(set t (table [v w] (list [1 2 3 4] [40 10 30 20])))
+(set C (fn [x y] (count x)))
+(at (select {r: (sum (map C v w)) from: t}) 'r)                  ; [16]
+(at (select {r: (sum (map C v w)) from: t where: (> w 20)}) 'r)  ; [4]
+(at (select {r: (sum (apply + v w)) from: t}) 'r)                ; [110]
+(at (select {r: (sum (map (fn [x] (+ x 5)) v)) from: t}) 'r)     ; [30]
+```
+
+Only the written arguments are classified. When each argument is a lambda
+written in place around a column, as in
+`(map f ((fn [x] x) v) ((fn [x] x) w))`, the call is not recognized and,
+as the only output, is still read row by row when `f` has effects; a named
+helper that is inlined, `(map f (I v) (I w))` with `I` returning its
+argument, is read as `(map f v w)`.
 
 A verb inside a running function's argument runs with that function, over
 the whole table (see [running functions](#running-functions-under-where)):

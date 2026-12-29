@@ -25510,6 +25510,7 @@ static bool whole_agg_out_runs(ray_t* e, ray_t* tbl) {
 /* The symbol a literal operand of eval or resolve names: 'c or (quote c),
  * -1 for anything else (a form, text, a name read at run time). */
 static ray_t* lit_named_builtin(ray_t* h);
+static uint8_t lit_call_hof_args(const ray_t* fn);
 static bool lit_is_quote_head(ray_t* h);
 static int64_t lit_quoted_sym(ray_t* x) {
     if (!x) return -1;
@@ -39562,6 +39563,203 @@ static ray_t* eval_temporal_reduction(ray_t* inner_arg, ray_t* tbl) {
     return r;
 }
 
+/* An aggregate of (map f a b) must pass a whole to f for each cell of b,
+ * even when f has effects, as beside another output; so must pmap and
+ * map-right, its equals, and map-left, b whole for each cell of a.
+ * Evaluating the call per row would pair the cells (#3381). Either
+ * argument may be any expression over the rows, (neg w) as w. One that
+ * holds an aggregate, (map f v (sum w)), keeps the mixed route. */
+static bool select_map_columns(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 4 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t* fn = fv_head_builtin(e, tbl);
+    if (!fn || fn->type != RAY_VARY) return false;
+    ray_vary_fn vf = (ray_vary_fn)(uintptr_t)fn->i64;
+    if (vf != ray_map_fn && vf != ray_pmap_fn && vf != ray_map_right_fn && vf != ray_map_left_fn)
+        return false;
+    ray_t** es = ray_data(e);
+    if (query_head_bound(es[0]->i64) || expr_contains_agg(es[2]) || expr_contains_agg(es[3])) return false;
+    return expr_refs_row_column(es[2], tbl) || expr_refs_row_column(es[3], tbl);
+}
+
+/* A copy of the call `e` with its argument i set to `x`, which it takes:
+ * the copy owned, or the error, x released either way. */
+static ray_t* select_map_set_arg(ray_t* e, int64_t i, ray_t* x) {
+    ray_t* c = ray_list_new(e->len);
+    for (int64_t j = 0; j < e->len && c && !RAY_IS_ERR(c); j++)
+        c = ray_list_append_take(c, j == i ? x : ((ray_t**)ray_data(e))[j]);
+    ray_release(x);
+    if (!c || RAY_IS_ERR(c)) return c ? c : ray_error("oom", NULL);
+    c->attrs = e->attrs;
+    return c;
+}
+
+/* A vector written as a value in `e`, a map argument, that an elementwise
+ * call takes as an operand, as [1 2 3 4] in (+ v [1 2 3 4]) or in (reverse
+ * (+ w [1 2 3 4])), as long as the `pre` rows before a where:: it stands
+ * for a column of those rows, as beside another output, where the rows
+ * meet it.  A vector that is the argument itself, (map f [1 2 3 4] w), or
+ * an operand of another call, (reverse [1 2 3 4]), is a value, passed
+ * whole: `rows` says whether the call holding `e` is elementwise.  The
+ * copy of `e` with each such vector at the rows the where: keeps (`sel`,
+ * scalar_edge_keep_rows), else `e` itself.  No row is read.  The
+ * walk has no depth cutoff: a vector left whole below one would meet the
+ * kept rows and change the answer, so a form too deep for the thread's
+ * stack is the evaluator's own limit error, never a partial copy. */
+static bool select_alias_skip_form(ray_t* head);
+static bool row_globals_if_arms_agree(ray_t* e, ray_t* tbl);
+static ray_t* select_map_kept_vecs(ray_t* e, ray_t* tbl, ray_t* sel, int64_t pre, bool rows) {
+    if (!e || (e->attrs & ATTR_QUOTED)) return e;
+    if (RAY_UNLIKELY(ray_stack_short())) return ray_error("limit", "stack overflow");
+    if (e->type != RAY_LIST) {
+        if (!rows || !expr_holds_vector_const(e, tbl)) return e;
+        ray_t* v = e->type == -RAY_SYM ? ray_env_get(e->i64) : e;
+        if (!v || RAY_IS_ERR(v) || !ray_is_vec(v) || v->type == RAY_LIST || v->len != pre) return e;
+        ray_retain(v);
+        ray_t* kept = scalar_edge_keep_rows(v, pre, sel);
+        if (!kept || RAY_IS_ERR(kept)) return kept ? kept : ray_error("oom", NULL);
+        ray_t* q = query_quote_value(kept);
+        ray_release(kept);
+        return q ? q : ray_error("oom", NULL);
+    }
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len == 0 || select_alias_skip_form(es[0])) return e;
+    /* As in row_globals_walk, opaque arms take their vectors whole. */
+    bool cond = e->len == 4 && rw_if_kind(e, tbl);
+    bool ew = cond && row_globals_if_arms_agree(e, tbl);
+    if (!ew) {
+        ray_t* h = es[0];
+        ray_t* fn = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) &&
+                    !query_head_col_hides(tbl, h->i64) && !ray_env_has_lexical_local(h->i64)
+                  ? ray_env_get_head(h->i64) : NULL;
+        ew = fn && !RAY_IS_ERR(fn) && fn->type >= RAY_UNARY && fn->type <= RAY_VARY &&
+             (fn->attrs & RAY_FN_ATOMIC);
+    }
+    ray_t* copy = NULL;
+    for (int64_t i = 1; i < e->len; i++) {
+        if (cond && !ew && i >= 2) break;
+        ray_t* x = select_map_kept_vecs(es[i], tbl, sel, pre, ew);
+        if (x && RAY_IS_ERR(x)) { if (copy) ray_release(copy); return x; }
+        if (x == es[i]) continue;
+        ray_t* nc = select_map_set_arg(copy ? copy : e, i, x);
+        if (copy) ray_release(copy);
+        if (RAY_IS_ERR(nc)) return nc;
+        copy = nc;
+    }
+    return copy ? copy : e;
+}
+
+/* Is `f` a lambda written in place, (fn [x y] body..), its head the fn
+ * builtin and its parameters a symbol vector? */
+static bool select_map_fn_form(ray_t* f) {
+    if (!f || f->type != RAY_LIST || (f->attrs & ATTR_QUOTED) || f->len < 3) return false;
+    ray_t** fl = ray_data(f);
+    ray_t* h = lit_named_builtin(fl[0]);
+    return h && h->type == RAY_VARY && (ray_vary_fn)(uintptr_t)h->i64 == ray_fn &&
+           fl[1] && fl[1]->type == RAY_SYM;
+}
+
+/* Does `e`, a body of select_map_fn_form's lambda with parameters
+ * `params`, reach no column but those it names?  It may name a parameter
+ * (as data, never called), a column of `tbl`, appended to *bind so it is
+ * bound by name, a global numeric atom, a call of a global lambda
+ * (which binds columns through its own call frame), or a global unary or binary builtin that is neither a
+ * special form, restricted, eval nor higher-order, as lambda_body_plain
+ * judges a helper's body.  Anything else, a let, a quoted form, a nested
+ * fn or a name read at run time, declines: f then binds every
+ * column.  *bind is replaced by the error on a failed append. */
+static bool select_map_fn_reads(ray_t* e, ray_t* params, ray_t* tbl, ray_t** bind, bool head) {
+    if (!e) return true;
+    if (RAY_UNLIKELY(ray_stack_short())) return false;
+    const int64_t* ps = ray_data(params);
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        for (int64_t i = 0; i < params->len; i++)
+            if (ps[i] == e->i64) return true;
+        if (ray_env_has_lexical_local(e->i64) || ray_env_get_local(e->i64)) return false;
+        if (ray_table_has_col(tbl, e->i64)) {
+            *bind = ray_list_append_take(*bind, e);
+            return !RAY_IS_ERR(*bind);
+        }
+        ray_t* g = ray_env_get_global(e->i64);
+        if (g && (head ? g->type == RAY_LAMBDA : (g->type < 0 && is_numeric(g)))) return true;
+        if (!g || (g->type != RAY_UNARY && g->type != RAY_BINARY) ||
+            (g->attrs & (RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED)) || lit_call_hof_args(g))
+            return false;
+        return !(g->type == RAY_UNARY && (ray_unary_fn)(uintptr_t)g->i64 == ray_eval_builtin_fn);
+    }
+    if (e->type == RAY_LIST) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        ray_t** el = ray_data(e);
+        if (e->len > 0 && el[0] && el[0]->type == -RAY_SYM)
+            for (int64_t i = 0; i < params->len; i++)
+                if (ps[i] == el[0]->i64) return false;   /* a parameter called */
+        for (int64_t i = 0; i < e->len; i++)
+            if (!select_map_fn_reads(el[i], params, tbl, bind, i == 0)) return false;
+        return true;
+    }
+    if (e->type < 0) return true;                       /* a non-symbol atom */
+    return ray_is_vec(e) && e->type != RAY_LIST && e->type != RAY_SYM;   /* a literal vector */
+}
+
+/* The call of select_map_columns, (map f a b), evaluated once over the
+ * rows kept, as the evaluator reads it beside another output: f first,
+ * then a and b, in one binding of the columns the call reads, a quoted
+ * symbol's count in it the rows kept (quoted_count_whole_column), and,
+ * under a where: (`sel`, of the `pre` rows before it), a vector an
+ * argument reads as rows at the rows the where: keeps
+ * (select_map_kept_vecs). */
+static ray_t* select_map_whole(ray_t* e, ray_t* tbl, ray_t* sel, int64_t pre) {
+    ray_t** es = ray_data(e);
+    ray_t* text = e;
+    for (int i = 2; sel && i < 4; i++) {
+        ray_t* x = select_map_kept_vecs(es[i], tbl, sel, pre, false);
+        if (x && RAY_IS_ERR(x)) { if (text != e) ray_release(text); return x; }
+        if (x == es[i]) continue;
+        ray_t* nt = select_map_set_arg(text, i, x);
+        if (text != e) ray_release(text);
+        if (RAY_IS_ERR(nt)) return nt;
+        text = nt;
+    }
+    ray_t* q = eval_agg_scan(text, tbl) == EVAL_AGG_QUOTED ? eval_agg_text(text, tbl, NULL) : NULL;
+    if (q && RAY_IS_ERR(q)) { if (text != e) ray_release(text); return q; }
+    /* f named by a global lambda reads the columns through its own call
+     * frame (call_lambda, #1762), and f written in place, (fn [x y] y),
+     * reads at most the columns its body names (select_map_fn_reads): the
+     * columns bound are those (map a b) reads, with those, judged as a
+     * lone aggregate's argument is (g_bind_plain_narrow), not every column
+     * of a wide table.  Any other f binds every column, as before. */
+    ray_t* f = es[1];
+    ray_t* fv = f && f->type == -RAY_SYM && !(f->attrs & ATTR_QUOTED) && !ray_table_has_col(tbl, f->i64) &&
+                !ray_env_has_lexical_local(f->i64) ? ray_env_get(f->i64) : NULL;
+    ray_t* bind = NULL;
+    bool named = fv && !RAY_IS_ERR(fv) && fv->type == RAY_LAMBDA;
+    if (named || select_map_fn_form(f)) {
+        bind = ray_list_new(3);
+        if (!bind) bind = ray_error("oom", NULL);
+        for (int j = 0; j < 4 && !RAY_IS_ERR(bind); j++)
+            if (j != 1) bind = ray_list_append_take(bind, es[j]);
+        if (!named && !RAY_IS_ERR(bind)) {
+            ray_t** fl = ray_data(f);
+            bool ok = true;
+            for (int64_t j = 2; j < f->len && ok && !RAY_IS_ERR(bind); j++)
+                ok = select_map_fn_reads(fl[j], fl[1], tbl, &bind, false);
+            if (!ok && !RAY_IS_ERR(bind)) { ray_release(bind); bind = NULL; }
+        }
+        if (bind && RAY_IS_ERR(bind)) {
+            if (q) ray_release(q);
+            if (text != e) ray_release(text);
+            return bind;
+        }
+        g_bind_plain_narrow = bind != NULL;
+    }
+    ray_t* r = eval_expr_whole_column_bound(q ? q : text, bind ? bind : e, tbl);
+    g_bind_plain_narrow = false;
+    if (bind) ray_release(bind);
+    if (q) ray_release(q);
+    if (text != e) ray_release(text);
+    return r;
+}
+
 /* Direct keyless reduction after helper expansion (#3179, #3369). A
  * named nullary helper left opaque can read the kept columns or have
  * effects. Inspect the binding only, never run it as a shape probe. */
@@ -40787,6 +40985,8 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
                                                ? ((ray_t**)ray_data(agg_elems[1]))[1] : agg_src_expr, tbl);   /* not-a-table */
         } else if (nullary_op) {
             src = eval_expr_whole_column_impl(agg_src_expr, tbl);
+        } else if (select_map_columns(agg_src_expr, tbl)) {
+            src = select_map_whole(agg_src_expr, tbl, sel, pre_rows);
         } else if (cell_r == 1 || (cell_r == 2 && (src = if_cell_direct(agg_src_expr, tbl)))) {
             column_free = true;
         } else if (edge && nrows > 0 && pre_rows >= nrows &&
