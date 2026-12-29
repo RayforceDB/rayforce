@@ -25257,6 +25257,28 @@ static bool whole_agg_reads_uncounted(ray_t* e, ray_t* tbl, bool elementwise);
  * also when it raised inside a try the caller's argument holds. */
 static _Thread_local ray_t* g_whole_agg_track_tbl;
 static _Thread_local int g_whole_agg_in_arg;
+/* The read counting of a query frame `frame` over `tbl` (ray_env_row_reads,
+ * #3164): begun, the enclosing counted frame is listed (ray_env_row_outer)
+ * so a read of it is still the enclosing argument's; ended, the enclosing
+ * count is put back with what was read of its frame added. */
+typedef struct { int32_t frame; uint64_t reads, outer; ray_t* tbl; bool listed; } row_track_t;
+static row_track_t row_track_begin(int32_t frame, ray_t* tbl) {
+    row_track_t s = { ray_env_row_track_frame, ray_env_row_reads, ray_env_row_outer_reads,
+                      g_whole_agg_track_tbl, false };
+    if (s.frame >= 0 && ray_env_row_outer_n < RAY_ENV_ROW_OUTER_MAX) {
+        ray_env_row_outer[ray_env_row_outer_n++] = s.frame;
+        s.listed = true;
+    }
+    ray_env_row_track_frame = frame;
+    g_whole_agg_track_tbl = tbl;
+    return s;
+}
+static void row_track_end(const row_track_t* s) {
+    if (s->listed) ray_env_row_outer_n--;
+    ray_env_row_track_frame = s->frame;
+    ray_env_row_reads = s->reads + (s->frame >= 0 ? ray_env_row_outer_reads - s->outer : 0);
+    g_whole_agg_track_tbl = s->tbl;
+}
 /* `q` (select, update or delete) of `args`, nested in an argument whose
  * reads are counted: its own table's columns are its own, so a quoted name
  * it resolves to one of them, (eval 'v) over the outer query's own table,
@@ -25829,19 +25851,8 @@ static ray_t* eval_whole_edge_skip_v(ray_t* expr, ray_t* tbl, bool output) {
          * (sum (+ v (eval 0))) over a table holding no v, is the outer
          * argument's: the outer frame is listed (ray_env_row_outer) and
          * what was read of it added back */
-        int32_t frame0 = ray_env_row_track_frame;
-        uint64_t reads0 = ray_env_row_reads;
-        uint64_t outer0 = ray_env_row_outer_reads;
-        bool listed = false;
-        ray_t* ttbl0 = g_whole_agg_track_tbl;
-        if (track) {
-            if (frame0 >= 0 && ray_env_row_outer_n < RAY_ENV_ROW_OUTER_MAX) {
-                ray_env_row_outer[ray_env_row_outer_n++] = frame0;
-                listed = true;
-            }
-            ray_env_row_track_frame = ray_env_scope_depth();
-            g_whole_agg_track_tbl = tbl;
-        }
+        row_track_t saved = {0};
+        if (track) saved = row_track_begin(ray_env_scope_depth(), tbl);
         /* Only a count of a quoted symbol under a take or a til in it is
          * written (eval_agg_quoted_text): the rows kept,
          * as the rewrite reads it (#3310); an eval, a rand and a guid in it
@@ -25862,12 +25873,7 @@ static ray_t* eval_whole_edge_skip_v(ray_t* expr, ray_t* tbl, bool output) {
                                         : plain || track ? eval_expr_whole_column_impl(edged, tbl)
                                         : eval_agg_whole_column(edged, tbl, output ? SUM_OUTPUT : SUM_OFF);
         g_edge_skip_live--;
-        if (track) {
-            if (listed) ray_env_row_outer_n--;
-            ray_env_row_track_frame = frame0;
-            ray_env_row_reads = reads0 + (frame0 >= 0 ? ray_env_row_outer_reads - outer0 : 0);
-            g_whole_agg_track_tbl = ttbl0;
-        }
+        if (track) row_track_end(&saved);
         g_whole_agg_rows = rows0;
         if (edged && !RAY_IS_ERR(edged)) ray_release(edged);
     }
@@ -30552,22 +30558,10 @@ static ray_t* eval_agg_whole_column(ray_t* expr, ray_t* tbl, sum_scope_t output)
         /* the reads of the query frame eval_expr_whole_column_bound
          * pushes are counted, so an eval's atom tells whether its run read
          * a column (eval_noted, #3298); put back after, an enclosing
-         * count's frame listed, as eval_whole_edge_skip_v does */
-        int32_t frame0 = ray_env_row_track_frame;
-        uint64_t reads0 = ray_env_row_reads, outer0 = ray_env_row_outer_reads;
-        ray_t* ttbl0 = g_whole_agg_track_tbl;
-        bool listed = false;
-        if (frame0 >= 0 && ray_env_row_outer_n < RAY_ENV_ROW_OUTER_MAX) {
-            ray_env_row_outer[ray_env_row_outer_n++] = frame0;
-            listed = true;
-        }
-        ray_env_row_track_frame = ray_env_scope_depth();
-        g_whole_agg_track_tbl = tbl;
+         * count's frame listed (row_track_begin) */
+        row_track_t saved = row_track_begin(ray_env_scope_depth(), tbl);
         result = eval_expr_whole_column_bound(text, expr, tbl);
-        if (listed) ray_env_row_outer_n--;
-        ray_env_row_track_frame = frame0;
-        ray_env_row_reads = reads0 + (frame0 >= 0 ? ray_env_row_outer_reads - outer0 : 0);
-        g_whole_agg_track_tbl = ttbl0;
+        row_track_end(&saved);
     } else {
         result = eval_expr_whole_column_bound(text, expr, tbl);
     }
@@ -30624,26 +30618,13 @@ static ray_t* eval_reads_whole(ray_t* expr, ray_t* tbl, const int64_t* ids, int6
     int64_t aqr = g_active_query_row;
     g_active_query_row = -1;
     /* the reads counted in the frame pushed above; an enclosing count's
-     * frame listed, so a read of it is still that argument's */
-    int32_t frame0 = ray_env_row_track_frame;
-    uint64_t reads0 = ray_env_row_reads, outer0 = ray_env_row_outer_reads;
-    ray_t* ttbl0 = g_whole_agg_track_tbl;
-    bool listed = false;
-    if (read) {
-        if (frame0 >= 0 && ray_env_row_outer_n < RAY_ENV_ROW_OUTER_MAX) {
-            ray_env_row_outer[ray_env_row_outer_n++] = frame0;
-            listed = true;
-        }
-        ray_env_row_track_frame = ray_env_scope_depth() - 1;
-        g_whole_agg_track_tbl = tbl;
-    }
+     * frame listed, so a read of it is still that argument's (row_track_begin) */
+    row_track_t saved = {0};
+    if (read) saved = row_track_begin(ray_env_scope_depth() - 1, tbl);
     ray_t* result = err ? err : query_eval_bound(expr, tbl);
     if (read) {
-        *read = ray_env_row_reads != reads0;
-        if (listed) ray_env_row_outer_n--;
-        ray_env_row_track_frame = frame0;
-        ray_env_row_reads = reads0 + (frame0 >= 0 ? ray_env_row_outer_reads - outer0 : 0);
-        g_whole_agg_track_tbl = ttbl0;
+        *read = ray_env_row_reads != saved.reads;
+        row_track_end(&saved);
     }
     if (result && !RAY_IS_ERR(result)) result = ray_lazy_materialize(result);
     g_active_query_table = aqt;
