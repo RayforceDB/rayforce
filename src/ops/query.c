@@ -6975,7 +6975,22 @@ static bool key_impure_name(int64_t id) {
     return false;
 }
 
+/* Set while a pending clause is checked only for names it may set
+ * (#3370).  The core builtins below read state (a dict, a name, a string
+ * to parse) but bind no name; their operands still decide.  That walk may
+ * go deeper than a full purity check (KEY_PURE_DEPTH), each form it
+ * visits spending g_key_writes_budget, so it stays bounded. */
+static _Thread_local bool g_key_writes_only;
+static _Thread_local int32_t g_key_writes_budget;
+#define KEY_PURE_DEPTH (RAY_UNLIKELY(g_key_writes_only) ? 64 : 16)
+static bool key_reads_operands_only(const ray_t* fn) {
+    if (fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->attrs & RAY_FN_RESTRICTED)) return false;
+    const void* p = (const void*)(uintptr_t)fn->i64;
+    return p == (const void*)ray_get_fn || p == (const void*)ray_remove_fn ||
+           p == (const void*)ray_parse_builtin_fn || p == (const void*)ray_resolve_fn;
+}
 static bool key_impure_builtin(ray_t* fn, int64_t id) {
+    if (RAY_UNLIKELY(g_key_writes_only) && key_reads_operands_only(fn)) return false;
     if (fn->attrs & (RAY_FN_RESTRICTED | RAY_FN_SPECIAL_FORM)) return true;
     /* A native the core did not make (an embedder's, ray_fn_unary and its
      * kin) may read or write anything, whatever it is named or bound to
@@ -7132,7 +7147,7 @@ static _Thread_local ray_t* g_key_col_tbl;
 
 static bool key_name_pure(int64_t id, ray_t** args, int64_t nargs, int depth, const key_pure_ctx_t* ctx) {
     bool called = args != NULL;
-    if (depth > 16) return false;
+    if (depth > KEY_PURE_DEPTH) return false;
     for (int i = ctx->n - 1; i >= 0; i--) {
         const key_bind_t* b = &ctx->binds[i];
         if (b->name != id) continue;
@@ -8638,9 +8653,39 @@ static __attribute__((noinline)) void key_note_put(ray_t* expr, int depth, uintp
 #endif
 }
 
+/* Does the head `id` of a call in a body the walk reads call core select,
+ * no binding of the walk, closure or frame naming it otherwise? */
+static bool key_head_select(int64_t id, const key_pure_ctx_t* ctx) {
+    for (int i = 0; i < ctx->n; i++) if (ctx->binds[i].name == id) return false;
+    if (ctx->closure) {
+        ray_t* keys = ray_dict_keys(ctx->closure);
+        for (int64_t i = 0; keys && i < keys->len; i++)
+            if (ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs) == id) return false;
+    }
+    ray_t* v = ray_env_get_local(id);
+    if (!v) v = ray_env_get_global(id);
+    return v && v->type == RAY_VARY && (const void*)(uintptr_t)v->i64 == (const void*)ray_select;
+}
+/* A nested select written with its dict, while only names set are asked
+ * (g_key_writes_only): it sets none of its own, so each clause value
+ * decides, a by: dict's values too (#3370). */
+static bool key_select_dict_pure(ray_t* d, int depth, key_pure_ctx_t* ctx) {
+    if (depth > KEY_PURE_DEPTH) return false;
+    ray_t* vals = ray_dict_vals(d);
+    if (!vals) return false;
+    if (vals->type != RAY_LIST) return true;   /* atoms only */
+    for (int64_t i = 0; i < vals->len; i++) {
+        ray_t* v = ((ray_t**)ray_data(vals))[i];
+        if (v && v->type == RAY_DICT ? !key_select_dict_pure(v, depth + 1, ctx) : !key_expr_pure(v, depth, ctx))
+            return false;
+    }
+    return true;
+}
+
 static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
     if (!expr) return true;
-    if (depth > 16) return false;
+    if (depth > KEY_PURE_DEPTH) return false;
+    if (RAY_UNLIKELY(g_key_writes_only) && --g_key_writes_budget < 0) return false;
     if ((depth & 7) == 0 && walk_short()) return false;
     uintptr_t note = 0;
     if (RAY_UNLIKELY(g_key_pure_notes != NULL)) {
@@ -8694,6 +8739,9 @@ static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
                 return true;
             }
         } else {
+            if (RAY_UNLIKELY(g_key_writes_only) && expr->len == 2 && es[1] && es[1]->type == RAY_DICT &&
+                key_head_select(id, ctx))
+                return key_select_dict_pure(es[1], depth + 1, ctx);
             int ho = key_higher_order_pure(id, es, expr->len, depth, ctx);
             if (ho >= 0) return ho == 1;
             if (!key_name_pure(id, es + 1, expr->len - 1, depth, ctx)) return false;
@@ -38873,6 +38921,71 @@ static bool keyless_const_number(ray_t* x, ray_t* tbl, int depth) {
     return true;
 }
 
+/* A set of names, or `any`: the names a query's clauses may set before an
+ * output reads one, and the names an output reads ahead (#2772). */
+enum { FX_NAMES = 32 };
+typedef struct {
+    int64_t n[FX_NAMES]; int k;
+    bool any;
+} fx_names_t;
+static bool select_clauses_may_set(ray_t* vals, const fx_names_t* reads, fx_names_t* writes,
+                                   ray_t* after_from_keys);
+static void select_helper_reads(ray_t* e, ray_t* ps, fx_names_t* r, int depth);
+
+static inline bool pv_form_held(const ray_t* e);
+typedef struct {
+    ray_t* tbl;
+    ray_t* dict;
+    fx_names_t writes;
+    form_notes_t memo;
+    bool held_symbol;
+} const_helper_ctx_t;
+
+static ray_t* keyless_const_helper_agg_form(ray_t* e, const_helper_ctx_t* ctx, int depth);
+
+static bool query_literal_taken(int64_t id, ray_t* tbl, ray_t* outs);
+/* An argument whose count is the rows kept, for a count of a symbol a
+ * helper gives (#3370): a quoted symbol naming no column, output or
+ * lambda, the documented row count, which every later split, bind and
+ * whole evaluation counts so beside other aggregates and under
+ * arithmetic.  Its text is not read: the helper's symbol, else the first
+ * free of count, count1, count2, ...; there are more of these than
+ * columns and outputs to take them.  NULL only when each is taken (by
+ * lambdas); an error on oom. */
+static ray_t* keyless_count_rows_arg(int64_t sym, ray_t* tbl, ray_t* outs) {
+    int64_t tries = 2 + (tbl ? ray_table_ncols(tbl) : 0) + (outs ? ray_len(outs) : 0) + 64;
+    char name[32];
+    for (int64_t i = 0; i < tries; i++) {
+        int64_t id = sym;
+        if (i == 1) id = ray_sym_intern("count", 5);
+        else if (i > 1) id = ray_sym_intern(name, (size_t)snprintf(name, sizeof name, "count%lld", (long long)(i - 1)));
+        if (id < 0 || query_literal_taken(id, tbl, outs)) continue;
+        ray_t* v = ray_env_get(id);
+        if (v && v->type == RAY_LAMBDA) continue;
+        ray_t* q = ray_sym(id);
+        if (!q || RAY_IS_ERR(q)) return q ? q : ray_error("oom", NULL);
+        q->attrs |= ATTR_QUOTED;
+        return q;
+    }
+    return NULL;
+}
+
+/* Keep shared subexpressions shared when rebuilding an output. */
+static ray_t* keyless_const_helper_agg_walk(ray_t* e, const_helper_ctx_t* ctx, int depth) {
+    if (depth > QUERY_MAX_NEST || walk_short()) return query_stack_error("select");
+    if (!depth || !e || e->type != RAY_LIST || !pv_form_held(e))
+        return keyless_const_helper_agg_form(e, ctx, depth);
+    int64_t v;
+    if (form_note_get(&ctx->memo, e, 0, depth, &v)) {
+        ray_t* r = (ray_t*)(intptr_t)v;
+        ray_retain(r);
+        return r;
+    }
+    ray_t* r = keyless_const_helper_agg_form(e, ctx, depth);
+    if (r && !RAY_IS_ERR(r)) form_note_put(&ctx->memo, e, 0, depth, (int64_t)(intptr_t)r);
+    return r;
+}
+
 /* The expansion of a helper whose body is (quote g) while the name quote
  * holds something else, f: the expansion leaves the call as written, so
  * g is still a name.  Where g is a global holding a number, no column and
@@ -38905,15 +39018,17 @@ static ray_t* keyless_rebound_quote_read(ray_t* x, ray_t* tbl) {
  * (sum (H)) with H (fn [] 5) is (sum 5), one value standing for each
  * kept row, alone as beside k: 7 or under arithmetic (#3321).  A count
  * of it keeps counting the kept rows (QUERY_COUNT_ROWS), as (count (H))
- * does alone, unlike (count 5).  Only
- * builtin calls that are no special form are walked into; an aggregate's
- * own argument otherwise keeps its route.  `e` itself, retained, when
- * nothing is written; *n counts the aggregates written. */
-static ray_t* keyless_const_helper_agg_walk(ray_t* e, ray_t* tbl, int depth, int* n) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32) {
+ * does alone, unlike (count 5).  For count, first and min also keep a
+ * nullary helper's quoted symbol intact so a column or earlier output
+ * cannot capture it (#3370).  Only builtin calls that are no special
+ * form are walked into; an aggregate's own argument otherwise keeps its
+ * route.  `e` itself, retained, when nothing is written. */
+static ray_t* keyless_const_helper_agg_form(ray_t* e, const_helper_ctx_t* ctx, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) {
         if (e) ray_retain(e);
         return e;
     }
+    ray_t* tbl = ctx->tbl;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
@@ -38929,6 +39044,9 @@ static ray_t* keyless_const_helper_agg_walk(ray_t* e, ray_t* tbl, int depth, int
             ray_retain(e);
             return e;
         }
+        /* Inlining quotes a global's current value too. Leave those reads
+         * in place: where: can change the binding before reduction. */
+        unsigned quoted0 = g_inline_quoted;
         ray_t* x = query_inline_helpers(a, tbl);
         if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
         if (x != a) {
@@ -38937,20 +39055,53 @@ static ray_t* keyless_const_helper_agg_walk(ray_t* e, ray_t* tbl, int depth, int
             if (!r) return ray_error("oom", NULL);
             x = r;
         }
-        if (x == a || query_expr_has_helper(x) || !keyless_const_number(x, tbl, 0) ||
+        uint16_t op = resolve_agg_opcode(h->i64);
+        ray_t* symbol = NULL;
+        if (a->len == 1 && g_inline_quoted == quoted0 &&
+            (op == OP_COUNT || op == OP_FIRST || op == OP_MIN) && quote_call_sym(x) >= 0) {
+            ray_t** q = ray_data(x);   /* not-a-table */
+            if (value_fn_head(q[0]) || walk_head_form(q[0]) == (const void*)ray_quote_fn) {
+                /* A clause can replace the helper itself or one it calls.
+                 * Check the original call before holding its expansion. */
+                fx_names_t reads = { .k = 0 };
+                select_helper_reads(a, NULL, &reads, 0);
+                if (!select_clauses_may_set(ray_dict_vals(ctx->dict), &reads, &ctx->writes, ray_dict_keys(ctx->dict)))
+                    symbol = q[1];
+            }
+        }
+        /* Beyond 32 levels only a held symbol is written; a number there
+         * keeps its route, a pending clause's rebinding of H seen (#3370). */
+        if (x == a || query_expr_has_helper(x) ||
+            (!symbol && (depth > 32 || !keyless_const_number(x, tbl, 0))) ||
             expr_contains_agg(x) || !expr_reads_no_column(x, tbl) || !query_expr_effect_free(x)) {
             ray_release(x);
             ray_retain(e);
             return e;
         }
+        if (symbol) {
+            /* A count needs no value, only the rows kept: an argument
+             * every later route counts so (keyless_count_rows_arg).  first
+             * and min, or a count with no such name free, hold the value,
+             * which no column or output can capture; such a count is
+             * marked to count the rows kept, below. */
+            ray_t* held = op == OP_COUNT && symbol->type == -RAY_SYM
+                              ? keyless_count_rows_arg(symbol->i64, tbl, ray_dict_keys(ctx->dict)) : NULL;
+            if (held && RAY_IS_ERR(held)) { ray_release(x); return held; }
+            if (!held) held = query_quote_impl(symbol, true);
+            ray_release(x);
+            if (!held) return ray_error("oom", NULL);
+            x = held;
+            ctx->held_symbol = true;
+        }
+        /* A quoted symbol already counts the rows, as written. */
+        bool count_rows = op == OP_COUNT && x->type != -RAY_SYM;
         ray_t* out = ray_list_new(2);
         if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, h);
         if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, x);
         ray_release(x);
         if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
         out->attrs = e->attrs;
-        if (resolve_agg_opcode(h->i64) == OP_COUNT) out->attrs |= QUERY_COUNT_ROWS;
-        (*n)++;
+        if (count_rows) out->attrs |= QUERY_COUNT_ROWS;
         return out;
     }
     ray_t* fn = ray_env_get_head(h->i64);
@@ -38961,7 +39112,7 @@ static ray_t* keyless_const_helper_agg_walk(ray_t* e, ray_t* tbl, int depth, int
     }
     ray_t* out = NULL;
     for (int64_t i = 1; i < e->len; i++) {
-        ray_t* c = keyless_const_helper_agg_walk(es[i], tbl, depth + 1, n);
+        ray_t* c = keyless_const_helper_agg_walk(es[i], ctx, depth + 1);
         if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c != es[i]) {
             out = ray_list_new((int32_t)e->len);
@@ -38979,22 +39130,24 @@ static ray_t* keyless_const_helper_agg_walk(ray_t* e, ray_t* tbl, int depth, int
 /* The keyless select `dict` with keyless_const_helper_agg_walk over each
  * output, its from: the table already made; NULL when nothing is written
  * (#3321).  Run once per select: SELECT_CONST_HELPERS_WRITTEN. */
-static ray_t* select_const_helper_aggs(ray_t* dict, ray_t* tbl) {
+static ray_t* select_const_helper_aggs(ray_t* dict, ray_t* tbl, bool* held_symbol) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
     const int64_t* rid = select_clause_ids();
     int64_t nd = ray_dict_len(dict);
+    const_helper_ctx_t ctx = { .tbl = tbl, .dict = dict, .writes.k = -1 };   /* scan writes on demand */
     ray_t* engine = NULL;
     for (int64_t i = 0; i < nd; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
         ray_t* v = ((ray_t**)ray_data(vals))[i];
         if (!query_expr_has_helper(v)) continue;
-        int n = 0;
-        ray_t* w = keyless_const_helper_agg_walk(v, tbl, 0, &n);
+        ctx.memo = (form_notes_t){ .own = true };
+        ray_t* w = keyless_const_helper_agg_walk(v, &ctx, 0);
+        form_notes_free(&ctx.memo);
         if (!w || RAY_IS_ERR(w)) { if (engine) ray_release(engine); return w ? w : ray_error("oom", NULL); }
-        if (n == 0) { ray_release(w); continue; }
+        if (w == v) { ray_release(w); continue; }
         if (!engine) {
             engine = select_dict_with_from(dict, tbl);
             if (!engine || RAY_IS_ERR(engine)) { ray_release(w); return engine ? engine : ray_error("oom", NULL); }
@@ -39003,6 +39156,7 @@ static ray_t* select_const_helper_aggs(ray_t* dict, ray_t* tbl) {
         ray_release(w);
         if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
     }
+    *held_symbol = ctx.held_symbol;
     return engine;
 }
 
@@ -39288,6 +39442,7 @@ static bool nested_bulk_covers(ray_t* e, ray_t* tbl, int64_t nrows, int depth);
  * over a flat table, the rows before it and the selection that keeps them
  * (NULL otherwise). */
 #define FV_LATE_ENLIST 0x02
+static inline bool fv_late_enlist(ray_t* e, ray_t* tbl);
 static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_t dict_n,
                                       ray_t* tbl, ray_t* src_tbl, ray_t* sel,
                                       int64_t from_id, int64_t where_id,
@@ -39457,9 +39612,11 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
         int64_t pre_rows = src_tbl ? ray_table_nrows(src_tbl)
                          : sel ? (int64_t)ray_rowsel_meta(sel)->nrows : nrows;
         uint16_t nullary_op = agg_src_expr == agg_elems[1] ? select_nullary_op(val_expr, tbl) : 0;
-        if (uf == ray_count_fn && (val_expr->attrs & FV_LATE_ENLIST)) {
-            src = eval_expr_whole_column_impl(expr_is_enlist_call(agg_elems[1], tbl)
-                                               ? ((ray_t**)ray_data(agg_elems[1]))[1] : agg_src_expr, tbl);   /* not-a-table */
+        /* FV_LATE_ENLIST shares its bit with QUERY_COUNT_ROWS, the mark of
+         * a count of a helper's value: only a count of an enlist call is
+         * one of ours (#3370). */
+        if (uf == ray_count_fn && fv_late_enlist(val_expr, tbl)) {
+            src = eval_expr_whole_column_impl(((ray_t**)ray_data(agg_elems[1]))[1], tbl);   /* not-a-table */
         } else if (nullary_op) {
             src = eval_expr_whole_column_impl(agg_src_expr, tbl);
         } else if (cell_r == 1 || (cell_r == 2 && (src = if_cell_direct(agg_src_expr, tbl)))) {
@@ -39732,7 +39889,8 @@ enum {
     SELECT_IF_KEPT_ROWS        = 524288, /* an if whose arms read no row runs over the kept rows (#3154) */
     SELECT_AGG_LOCALS          = 262144, /* aggregates of no column bound beside an output a local hides (#3153) */
     SELECT_FILTERED_EMPTY      = 1048576, /* a parted where: removed every row before binding (#3297) */
-    SELECT_CONST_HELPERS_WRITTEN = 2097152, /* keyless aggregates of number helpers written in place (#3321) */
+    SELECT_CONST_HELPERS_WRITTEN = 2097152, /* keyless aggregates of constant helpers written in place (#3321) */
+    SELECT_HELD_SYMBOL_AGG = 4194304, /* a known column-free reduction (#3370) */
 };
 /* Each flag is one bit of its own: as many disjoint flags as low bits they
  * fill.  A new flag is added to both sums. */
@@ -39742,14 +39900,14 @@ _Static_assert((SELECT_ALIASES_RESOLVED + SELECT_COLUMN_FREE_PLANNED + SELECT_RU
                 + SELECT_IN_ATOMS + SELECT_AGG_ATOMS_FOLDED + SELECT_IN_BY + SELECT_IF_TWINS
                 + SELECT_NO_USER_FN + SELECT_ROW_VECS_COLS + SELECT_PROJ_VECS_FOLDED
                 + SELECT_MEMBERS_ALIGNED + SELECT_IF_CONDS_WRITTEN + SELECT_AGG_LOCALS + SELECT_IF_KEPT_ROWS
-                + SELECT_FILTERED_EMPTY + SELECT_CONST_HELPERS_WRITTEN) == (1 << 22) - 1 &&
+                + SELECT_FILTERED_EMPTY + SELECT_CONST_HELPERS_WRITTEN + SELECT_HELD_SYMBOL_AGG) == (1 << 23) - 1 &&
                (SELECT_ALIASES_RESOLVED | SELECT_COLUMN_FREE_PLANNED | SELECT_RUNNING_PLANNED
                 | SELECT_FREE_VECS_PLANNED | SELECT_NO_PRUNE | SELECT_HEADS_NAMED
                 | SELECT_CAST_BOUNDS_FOLDED | SELECT_SCALAR_AGGS_SPLIT | SELECT_COUNT_ATOMS
                 | SELECT_IN_ATOMS | SELECT_AGG_ATOMS_FOLDED | SELECT_IN_BY | SELECT_IF_TWINS
                 | SELECT_NO_USER_FN | SELECT_ROW_VECS_COLS | SELECT_PROJ_VECS_FOLDED
                 | SELECT_MEMBERS_ALIGNED | SELECT_IF_CONDS_WRITTEN | SELECT_AGG_LOCALS | SELECT_IF_KEPT_ROWS
-                | SELECT_FILTERED_EMPTY | SELECT_CONST_HELPERS_WRITTEN) == (1 << 22) - 1,
+                | SELECT_FILTERED_EMPTY | SELECT_CONST_HELPERS_WRITTEN | SELECT_HELD_SYMBOL_AGG) == (1 << 23) - 1,
                "select: two plan flags share a bit, or one is not a single bit");
 static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan);
 ray_t* ray_update(ray_t** args, int64_t n);
@@ -45675,14 +45833,6 @@ static int select_helper_free_col(ray_t* e, ray_t* ps, ray_t* tbl, ray_t* outs, 
  * are not written in place; owned otherwise. */
 __attribute__((noinline, cold))
 static bool query_value_effect_free(ray_t* v);
-/* A set of names, or `any`: the names a query's clauses may set before an
- * output reads one, and the names an output reads ahead (#2772). */
-enum { FX_NAMES = 32 };
-typedef struct {
-    int64_t n[FX_NAMES]; int k;
-    bool any;
-} fx_names_t;
-
 static void fx_add(fx_names_t* w, int64_t s) {
     for (int i = 0; i < w->k; i++) if (w->n[i] == s) return;
     if (w->k >= FX_NAMES) w->any = true;
@@ -45713,27 +45863,42 @@ static void fx_add_name(fx_names_t* w, int64_t s) {
  * set; quote nothing.  Any other call, a helper's included, sets
  * nothing when query_expr_effect_free reads it pure, else it may set any
  * name (`any`). */
-static void select_clause_writes(ray_t* e, fx_names_t* w, int depth) {
-    if (!e || w->any) return;
+static void select_clause_writes(ray_t* e, fx_names_t* w, int depth, bool inspect_select, form_notes_t* seen) {
+    if (!e || w->any || (e->type != RAY_DICT && e->type != RAY_LIST)) return;
+    if (depth > QUERY_MAX_NEST || walk_short()) { w->any = true; return; }
+    /* Writes only accumulate. A shared form contributes its names once. */
+    if (pv_form_held(e) && ++seen->met > 4) {
+        int64_t done;
+        if (form_note_get(seen, e, 0, 0, &done)) return;
+        form_note_put(seen, e, 0, 0, 1);
+    }
     if (e->type == RAY_DICT) {   /* a by-dict: its values */
         ray_t* sv = ray_dict_vals(e);
         for (int64_t j = 0; sv && sv->type == RAY_LIST && j < sv->len; j++)
-            select_clause_writes(((ray_t**)ray_data(sv))[j], w, depth + 1);
+            select_clause_writes(((ray_t**)ray_data(sv))[j], w, depth + 1, inspect_select, seen);
         return;
     }
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return;
-    if (depth > 32) { w->any = true; return; }
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     ray_t* f = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) ? ray_env_get_head(h->i64) : NULL;
     if (f && f->type >= RAY_UNARY && f->type <= RAY_VARY) {
         const void* p = (const void*)(uintptr_t)f->i64;
         if (p == (const void*)ray_quote_fn) return;
+        /* Only the outer from: has run. For a nested select in a pending
+         * clause, check every value in its dict, including its source.
+         * Unknown calls still fall through to the purity check (#3370). */
+        if (inspect_select && p == (const void*)ray_select && e->len == 2 &&
+            es[1] && es[1]->type == RAY_DICT &&
+            !ray_env_get_lexical_local(h->i64) && !ray_env_get_local(h->i64)) {
+            select_clause_writes(es[1], w, depth + 1, true, seen);
+            return;
+        }
         if (p == (const void*)ray_set_fn || p == (const void*)ray_let_fn) {
             /* a name written: its own; a computed one: any */
             if (e->len != 3 || !es[1] || es[1]->type != -RAY_SYM) { w->any = true; return; }
             fx_add_name(w, es[1]->i64);
-            select_clause_writes(es[2], w, depth + 1);
+            select_clause_writes(es[2], w, depth + 1, inspect_select, seen);
             return;
         }
         /* a core builtin mapped over its operands or aggregating them, or
@@ -45742,13 +45907,26 @@ static void select_clause_writes(ray_t* e, fx_names_t* w, int depth) {
         int64_t own = f->attrs & (RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED) ? -1 : ray_fn_own_sym(f);
         bool plain = own >= 0 &&
                      ((f->attrs & (RAY_FN_ATOMIC | RAY_FN_AGGR)) || (!key_impure_name(own) && !key_hof_builtin(f)));
+        /* Core get, remove, parse and resolve bind no name. Their
+         * operands can still write names. */
+        if (inspect_select && key_reads_operands_only(f)) plain = true;
         if (plain || p == (const void*)ray_do_fn || ray_is_cond_fn(p) || p == (const void*)ray_and_vary_fn ||
             p == (const void*)ray_or_vary_fn) {
-            for (int64_t i = 1; i < e->len; i++) select_clause_writes(es[i], w, depth + 1);
+            for (int64_t i = 1; i < e->len; i++) select_clause_writes(es[i], w, depth + 1, inspect_select, seen);
             return;
         }
     }
-    if (!query_expr_effect_free(e)) w->any = true;
+    /* A helper's body is read through the call: there too a core get sets
+     * no name.  No shared purity notes, which keep full purity. */
+    bool get_up = g_key_writes_only;
+    form_notes_t* notes_up = g_key_pure_notes;
+    int32_t budget_up = g_key_writes_budget;
+    if (inspect_select) { g_key_writes_only = true; g_key_pure_notes = NULL; g_key_writes_budget = 1 << 14; }
+    bool pure = query_expr_effect_free(e);
+    g_key_writes_only = get_up;
+    g_key_pure_notes = notes_up;
+    g_key_writes_budget = budget_up;
+    if (!pure) w->any = true;
 }
 
 /* May a clause of the query, its values `vals`, set a name of `reads`
@@ -45756,8 +45934,11 @@ static void select_clause_writes(ray_t* e, fx_names_t* w, int depth) {
  * (g_query_clauses), where the planner's rewrites (a hoisted let's path, a
  * marked output) are not yet in: an effect a helper it calls has is seen
  * through the call (#2772).  `writes`, when given, keeps the names the
- * clauses set across calls for one query: its `k` < 0 until asked. */
-static bool select_clauses_may_set(ray_t* vals, const fx_names_t* reads, fx_names_t* writes) {
+ * clauses set across calls for one query: its `k` < 0 until asked.
+ * Pass the matching keys in after_from_keys when from: has already run
+ * and its table is reused. Only pending clauses can still rebind a name. */
+static bool select_clauses_may_set(ray_t* vals, const fx_names_t* reads, fx_names_t* writes,
+                                   ray_t* after_from_keys) {
     if (!reads->any && reads->k == 0) return false;
     fx_names_t own;   /* its names are written as found: not cleared */
     own.k = -1;
@@ -45765,9 +45946,17 @@ static bool select_clauses_may_set(ray_t* vals, const fx_names_t* reads, fx_name
     fx_names_t* w = writes ? writes : &own;
     if (w->k < 0) {
         w->k = 0;
-        if (g_query_clauses && g_query_clauses->type == RAY_DICT) vals = ray_dict_vals(g_query_clauses);
-        for (int64_t i = 0; vals && vals->type == RAY_LIST && i < vals->len && !w->any; i++)
-            select_clause_writes(((ray_t**)ray_data(vals))[i], w, 0);
+        if (g_query_clauses && g_query_clauses->type == RAY_DICT) {
+            vals = ray_dict_vals(g_query_clauses);
+            if (after_from_keys) after_from_keys = ray_dict_keys(g_query_clauses);
+        }
+        form_notes_t seen = { 0 };
+        const int64_t from = after_from_keys ? select_clause_ids()[0] : -1;
+        for (int64_t i = 0; vals && vals->type == RAY_LIST && i < vals->len && !w->any; i++) {
+            if (after_from_keys && sym_cell_runtime_id(after_from_keys, i) == from) continue;
+            select_clause_writes(((ray_t**)ray_data(vals))[i], w, 0, after_from_keys != NULL, &seen);
+        }
+        form_notes_free(&seen);
     }
     if (w->any) return true;
     if (reads->any) return w->k > 0;
@@ -45821,7 +46010,7 @@ static ray_t* select_alias_helper_cols(ray_t* v, ray_t* tbl, ray_t* outs, ray_t*
          * through: a write of my meets a read of my.U (#2792) */
         fx_names_t reads = { .k = 0, .any = false };
         select_helper_reads(v, NULL, &reads, 0);
-        if (select_clauses_may_set(vals, &reads, NULL)) return NULL;
+        if (select_clauses_may_set(vals, &reads, NULL, NULL)) return NULL;
     }
     bool was = g_inline_dotted_globals;
     int wrote0 = g_inline_dotted_written;
@@ -60802,7 +60991,7 @@ static ray_t* select_fold_proj_vectors(ray_t* dict, ray_t* tbl) {
         /* computed here, before any clause runs: not when it reads a name
          * a clause, or a helper it calls, may set first (#2771), a dotted
          * name through any of its prefixes (#2792) */
-        if (select_clauses_may_set(vals, &c.reads, &writes)) {
+        if (select_clauses_may_set(vals, &c.reads, &writes, NULL)) {
             ray_release(w);
             continue;
         }
@@ -81829,10 +82018,12 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
      * aggregate is the aggregate of its expansion, (sum (H)) as (sum 5),
      * on every keyless route (#3321). */
     if (!by_expr && !(plan & (SELECT_NO_USER_FN | SELECT_CONST_HELPERS_WRITTEN))) {
-        ray_t* engine = select_const_helper_aggs(dict, tbl);
+        bool held_symbol = false;
+        ray_t* engine = select_const_helper_aggs(dict, tbl, &held_symbol);
         if (engine) {
             ray_release(tbl);
             if (RAY_IS_ERR(engine)) return engine;
+            if (held_symbol) plan |= SELECT_HELD_SYMBOL_AGG;
             ray_t* r = ray_select_impl(&engine, 1, plan | SELECT_CONST_HELPERS_WRITTEN);
             ray_release(engine);
             return r;
@@ -81981,7 +82172,9 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
     }
 
     /* An aggregate of one value spread over its rows (#2005). */
-    if (qt_seen & QT_FREE_AGG) {
+    /* query_text_scan stops looking for free aggregates after 64 levels.
+     * The helper pass already found one, even under deeper arithmetic. */
+    if ((qt_seen & QT_FREE_AGG) || (plan & SELECT_HELD_SYMBOL_AGG)) {
         ray_t* r = select_free_agg_passes(dict, &tbl, plan);
         if (r) return r;
     }

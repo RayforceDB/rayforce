@@ -49,9 +49,9 @@
 (set F (fn [] 2.5))
 (at (select {r: (sum (F)) k: 7 from: t}) 'r) -- [10.0]
 ;; Unchanged: by:, update, a helper calling an aggregate, an effect and a
-;; vector.  A text or symbol helper is not written in place here: beside
-;; another output it still loses its outer aggregate, a known gap, so only
-;; the answers alone are pinned.
+;; vector.  Count of a text helper and sum of a symbol helper still lose
+;; their aggregate beside another output, so only the answers alone are
+;; pinned here.  See #3370 for count, first and min of a symbol helper.
 (at (select {r: (sum (H)) from: t by: v}) 'r) -- [5 5 5 5]
 (at (update {r: (sum (H)) from: t}) 'r) -- [20 20 20 20]
 (set I (fn [] (sum [2 3])))

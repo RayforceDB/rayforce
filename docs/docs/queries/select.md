@@ -4656,9 +4656,57 @@ two rows and `0` when no rows remain or on an empty table, as `(sum 5)` does.
 row reads `20`. `(count (H))` still counts the kept rows, `4`, `2` or `0`,
 where `(count 5)` is `1`. `by:`, `update`, a helper whose body calls an
 aggregate (above), a helper giving a vector, and a helper with an effect or
-that the planner leaves as a call keep their rules. A helper giving text or a
-symbol is not covered yet: beside another output its outer aggregate is still
-lost, `(count (S)) k: 7` with `S` giving `"ab"` reads `[2 2 2 2]`. Until
+that the planner leaves as a call keep their rules.
+
+With `(set P0 (fn [] 'abc))`, a keyless `select` keeps one aggregate row
+alone, beside `k: 7`, inside arithmetic such as `(+ 0 (count (P0)))` or in a
+comparison with a quoted literal such as `(== (first (P0)) 'abc)`
+([#3370](https://github.com/RayforceDB/rayforce/issues/3370)). A comparison
+spelled `(== (first (P0)) (quote abc))` is not covered yet and still gives
+one boolean per row beside `k: 7`.
+`(count (P0))` counts retained rows like `(count 'abc)`, giving `4`, `2` or
+`0` above. With `(set b 'abc)`, `(count b)` still gives `1`, also in the same
+`select`: `{r: (count (P0)) k: 7 s: (count b) from: t}` gives `[4]`, `[7]`
+and `[1]`, and `r: (+ (count (P0)) (count b))` gives `[5]`. This holds even if
+a column, an output or a local is named `abc` or `count`. A numeric helper
+behaves the same way: with `(set H (fn [] 5))`,
+`{r: (count (H)) k: 7 s: (count b) from: t}` gives `[4]`, `[7]` and `[1]`.
+`(first (P0))` and `(min (P0))` give the symbol `abc` even if a column or
+earlier output is named `abc`. Both give a null symbol when `where:` keeps
+no rows or the table is empty. To keep the old shape with one row per retained
+input row, project `r: (P0) k: 7` for the symbol or `r: 1 k: 7` for the count.
+For the old per-row booleans from `r: (== (first (P0)) 'abc)`, use
+`r: (== (P0) 'abc)`.
+
+Beside a source column, `r: (count (P0)) k: v` repeats the retained-row
+count on each row. Over the same `v`, `r` is now `[4 4 4 4]`, or `[2 2]`
+with `where: (> v 2)`. Use `r: 1 k: v` to keep the old count of one per row.
+Both projections return no rows when none remain. Special forms such as
+`if` are unchanged. For example, `(if true (count (P0)) 0)` still gives
+`[1 1 1 1]` over the four rows.
+
+The planner uses the binding of `P0` after evaluating `from:` once. For
+example, `from: (select {from: t where: (> v 2)})` gives the same count
+`[2]` beside `k: 7` as filtering the four rows directly. With `(set D {x: 2})`,
+`where: (> v (get D 'x))` also gives `[2]` beside `[7]`, and so does a
+helper whose body is such a lookup, `(set K (fn [] (get {x: 2} 'x)))` with
+`where: (> v (K))`. With `(set D {x: 2 y: 3})`, `where: (> v (at (remove D 'y) 'x))`
+gives `[2]` too. A pure nested filter such as
+`where: (> v (count (select {from: t take: 2})))` also gives `[2]` beside
+`[7]`, written inline or in a helper's body. The planner checks the nested
+query's clauses, including its own `from:`, without running it. So do
+`where: (> v (parse "2"))` and `where: (> v (resolve 'threshold))` with
+`threshold` holding `2`, and a pure filter helper nested up to 64 levels
+deep. If a pending clause can rebind `P0` or a helper it calls, the planner
+leaves the call in place. This includes a `set` inside the operand of
+`parse` or `resolve`, a call it cannot inspect, and a filter helper nested
+more than 64 levels deep.
+
+A global read such as `(fn [] g)` is distinct from a literal
+symbol. If `where:` changes `g`, a standalone `first` or `min` sees the new value.
+A helper giving text is not covered yet: beside another output its outer
+aggregate is still lost, `(count (S)) k: 7` with `S` giving `"ab"` reads
+`[2 2 2 2]`. Until
 2026-12, beside another output or under arithmetic, the outer aggregate was
 lost: `(sum (H)) k: 7` gave `[5 5 5 5]`, one row per kept row, `(count (H))`
 gave `[1 1 1 1]` and no kept row gave no row. For that per-row value, write

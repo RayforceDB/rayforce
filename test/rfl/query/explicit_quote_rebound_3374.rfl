@@ -41,9 +41,9 @@
 (at (select {r: (first (quote abc)) from: t by: k}) 'r) -- [-4 -4]
 (set quote oq)
 (at (select {r: (first (Q0)) from: t}) 'r) -- ['abc]
-;; restored, a symbol keeps its route beside k: 7, as before (#3321)
-(at (select {r: (first (Q0)) k: 7 from: t}) 'r) -- ['abc 'abc 'abc 'abc]
-(at (select {r: (count (Q0)) k: 7 from: t}) 'r) -- [1 1 1 1]
+;; restored, the symbol is one aggregate row beside k: 7 (#3370)
+(at (select {r: (first (Q0)) k: 7 from: t}) 'r) -- ['abc]
+(at (select {r: (count (Q0)) k: 7 from: t}) 'r) -- [4]
 
 ;; before, rebound and restored in one process, through helpers the
 ;; select's plan is cached for: each time the answer of the direct call
