@@ -893,6 +893,9 @@ typedef struct ray_graph {
      * its free names are lexical (globals or columns), never the formals
      * of the helper that called it. */
     int             cexpr_env_base;
+    /* Borrowed closure dictionary of the lambda currently being inlined in
+     * compile_expr_dag_node, or NULL. */
+    ray_t*          cexpr_closure;
     /* Depth of named-helper bodies being inlined.  Their text was written
      * outside the query, so a literal symbol in them is the symbol, as in
      * bytecode; a lambda written inline in the query keeps the query's
