@@ -59208,6 +59208,39 @@ static ray_t* nested_row_sum(ray_t* arg, ray_t* tbl, int64_t nrows) {
     return sum ? sum : ray_error("oom", NULL);
 }
 
+/* A literal sibling sends a keyless count through whole-column evaluation.
+ * Check the argument after pure expansion, at this output's turn so earlier
+ * effects can rebind any head. The count itself must be written outside
+ * the helper, and only a bare source column can end the chain (#3399). */
+static bool select_count_enlist(ray_t* src, ray_t* e, ray_t* tbl) {
+    if (e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED) ||
+        agg_kernel_of_fn(fv_head_builtin(e, tbl)) != OP_COUNT) return false;
+    ray_t* a = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+    if (!expr_is_enlist_call(a, tbl)) return false;
+    if (src != e && (src->type != RAY_LIST || src->len != 2 || (src->attrs & ATTR_QUOTED) ||
+                     agg_kernel_of_fn(fv_head_builtin(src, tbl)) != OP_COUNT)) return false;
+    int depth = 0;
+    do {
+        ray_t** args = (ray_t**)ray_data(a);
+        if (++depth > QUERY_MAX_NEST || a->len != 2 || tbl_has_col(tbl, args[0]->i64)) return false;
+        a = args[1];
+    } while (expr_is_enlist_call(a, tbl));
+    /* The evaluation table also holds prior outputs. A same-name
+     * passthrough still refers to the source column. */
+    const agg_literal_scope_t* scope = g_agg_literals;
+    if (scope && scope->owner != tbl) scope = NULL;
+    if (a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(a->i64) ||
+        !tbl_has_col(scope ? scope->source : tbl, a->i64)) return false;
+    if (scope) {
+        for (int64_t j = 0; j < scope->at; j += 2) {
+            if (scope->pairs[j]->i64 != a->i64) continue;
+            ray_t* prior = scope->pairs[j + 1];
+            if (prior->type != -RAY_SYM || (prior->attrs & ATTR_QUOTED) || prior->i64 != a->i64) return false;
+        }
+    }
+    return true;
+}
+
 /* #3331. sum of one DATE or TIMESTAMP value standing for the kept rows:
  * the direct sum of the atom would return it unchanged, where the lone
  * output refuses it. */
@@ -59217,7 +59250,7 @@ static bool select_sum_absolute_time(uint16_t op, ray_t* x) {
 
 static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrows,
                                   unsigned plan, int64_t kid, uint16_t computed, uint16_t rowop) {
-    if (fv_late_enlist(e, tbl)) return ray_i64(nrows);
+    if (fv_late_enlist(e, tbl) || select_count_enlist(src, e, tbl)) return ray_i64(nrows);
     if (rowop) {
         /* #3269: the inner value of the selected cells, then the outer
          * reduction of it standing for every retained row. */
