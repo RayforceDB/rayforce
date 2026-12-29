@@ -1379,6 +1379,7 @@ static inline ray_t* env_global_lookup(int64_t sym_id) {
  * read the query's columns (src/ops/query.c, #3164). */
 _Thread_local int32_t ray_env_row_track_frame = -1;
 _Thread_local uint64_t ray_env_row_reads;
+_Thread_local uint64_t ray_env_row_let_reads;
 /* The frames of the enclosing counts, a query nested in an argument whose
  * reads are counted counting its own (ray_env_row_track_frame), and the
  * reads made of them meanwhile: still reads of the enclosing argument. */
@@ -1404,10 +1405,12 @@ static bool env_tracked_capture(const ray_scope_frame_t* f, int32_t i) {
 /* A value read of binding `i` of frame `d`, `f`, while reads are counted:
  * one of the counted frame's, or of a capture of its column; or one of an
  * enclosing count's frame (ray_env_row_outer). */
+static inline bool query_user_let(const ray_scope_frame_t* f, int32_t i);
 static __attribute__((noinline)) void env_count_read(const ray_scope_frame_t* f, int32_t d, int32_t i) {
     int32_t t = ray_env_row_track_frame;
     if (d == t || (d > t && env_tracked_capture(f, i))) {
         ray_env_row_reads++;
+        if (d == t && f->kind == RAY_SCOPE_QUERY && query_user_let(f, i)) ray_env_row_let_reads++;
         return;
     }
     for (int32_t k = 0; d < t && k < ray_env_row_outer_n; k++)

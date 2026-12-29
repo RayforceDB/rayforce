@@ -25770,12 +25770,8 @@ static bool whole_agg_quoted_runs(ray_t* x, ray_t* tbl) {
     return r == AW_WHOLE;
 }
 static bool eval_code_reads_none(ray_t* e, ray_t* tbl);
+static bool eval_may_call_agg(ray_t* e, ray_t* tbl);
 static bool aw_cols_have(const int64_t* ids, int64_t n, int64_t id);
-/* The columns the per-row pass of the keyless aggregate's argument `expr`
- * binds beside those its text names (eval_code_reads): ids[0..n). */
-typedef struct { ray_t* expr; const int64_t* ids; int64_t n; } per_row_more_t;
-static _Thread_local const per_row_more_t* g_per_row_more;
-static int per_row_more_cols(ray_t* expr, ray_t* tbl, int64_t* out, int max, int n);
 /* Is `expr`, a keyless output, an aggregate of its own whose argument runs
  * none around an eval: (sum (eval (quote (sum v)))) is evaluated as before,
  * the aggregate in the quoted code inside the eval; (sum (count (eval E)))
@@ -29490,7 +29486,6 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows, boo
     int64_t* col_syms = (int64_t*)scratch_alloc(&refs_hdr, (size_t)ncols_max * col_bytes + gv_bytes);
     if (!col_syms) return ray_error("oom", NULL);
     int n_cols = collect_col_refs(expr, tbl, col_syms, (int)ncols_max, 0);
-    if (RAY_UNLIKELY(g_per_row_more != NULL)) n_cols = per_row_more_cols(expr, tbl, col_syms, (int)ncols_max, n_cols);
     int n_named = n_cols;
     n_cols = collect_quoted_col_refs(expr, tbl, col_syms, (int)ncols_max, n_cols);
     ray_t** cols = (ray_t**)(col_syms + ncols_max);
@@ -30552,7 +30547,30 @@ static ray_t* eval_agg_whole_column(ray_t* expr, ray_t* tbl, sum_scope_t output)
     if (!text || RAY_IS_ERR(text)) return text ? text : ray_error("oom", NULL);
     /* the text only notes the aggregates and evals the output runs: the
      * columns bound are those the output reads (#3315) */
-    ray_t* result = eval_expr_whole_column_bound(text, expr, tbl);
+    ray_t* result;
+    if (flags & EVAL_AGG_EVAL) {
+        /* the reads of the query frame eval_expr_whole_column_bound
+         * pushes are counted, so an eval's atom tells whether its run read
+         * a column (eval_noted, #3298); put back after, an enclosing
+         * count's frame listed, as eval_whole_edge_skip_v does */
+        int32_t frame0 = ray_env_row_track_frame;
+        uint64_t reads0 = ray_env_row_reads, outer0 = ray_env_row_outer_reads;
+        ray_t* ttbl0 = g_whole_agg_track_tbl;
+        bool listed = false;
+        if (frame0 >= 0 && ray_env_row_outer_n < RAY_ENV_ROW_OUTER_MAX) {
+            ray_env_row_outer[ray_env_row_outer_n++] = frame0;
+            listed = true;
+        }
+        ray_env_row_track_frame = ray_env_scope_depth();
+        g_whole_agg_track_tbl = tbl;
+        result = eval_expr_whole_column_bound(text, expr, tbl);
+        if (listed) ray_env_row_outer_n--;
+        ray_env_row_track_frame = frame0;
+        ray_env_row_reads = reads0 + (frame0 >= 0 ? ray_env_row_outer_reads - outer0 : 0);
+        g_whole_agg_track_tbl = ttbl0;
+    } else {
+        result = eval_expr_whole_column_bound(text, expr, tbl);
+    }
     ray_release(text);
     return result;
 }
@@ -30575,28 +30593,58 @@ static ray_t* quoted_count_whole_column(ray_t* expr, ray_t* tbl) {
 /* The same of a keyless aggregate's argument `expr`, a call of eval whose
  * code eval_code_reads read ahead: of the encoded columns, only those its
  * names may read, ids[0..n), are bound, so a helper the code calls costs
- * the columns it reads, not every column of the table (#3274). */
-static ray_t* eval_reads_whole(ray_t* expr, ray_t* tbl, const int64_t* ids, int64_t n) {
+ * the columns it reads, not every column of the table (#3274).  With
+ * `all`, code the read could not follow, the columns are bound as for any
+ * output (bind_referenced_columns): those fixed code reads, a quote or a
+ * list of literals (#3315), else every column.  With
+ * `read`, it is set when the run read a column, as the route beside a
+ * scalar output counts the reads (ray_env_row_reads, #3164, #3298). */
+static ray_t* eval_reads_whole(ray_t* expr, ray_t* tbl, const int64_t* ids, int64_t n, bool all, bool* read) {
     if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* err = NULL;
-    int64_t nc = ray_table_ncols(tbl);
-    ray_query_bind_t index = ray_env_query_bind_begin();
-    for (int64_t c = 0; c < nc; c++) {
-        int64_t cn = ray_table_col_name(tbl, c);
-        if (ray_table_get_col_enc_idx(tbl, c) && !aw_cols_have(ids, n, cn)) continue;
-        ray_t* cv = ray_table_col_idx(tbl, c);
-        if (cv && RAY_IS_ERR(cv)) { err = cv; break; }
-        if (cv && ray_env_query_bind_column(&index, cn, cv) == RAY_ERR_OOM) {
-            err = ray_error("oom", NULL);
-            break;
+    if (all) {
+        err = bind_referenced_columns(tbl, &expr, 1);
+    } else {
+        int64_t nc = ray_table_ncols(tbl);
+        ray_query_bind_t index = ray_env_query_bind_begin();
+        for (int64_t c = 0; c < nc; c++) {
+            int64_t cn = ray_table_col_name(tbl, c);
+            if (ray_table_get_col_enc_idx(tbl, c) && !aw_cols_have(ids, n, cn)) continue;
+            ray_t* cv = ray_table_col_idx(tbl, c);
+            if (cv && RAY_IS_ERR(cv)) { err = cv; break; }
+            if (cv && ray_env_query_bind_column(&index, cn, cv) == RAY_ERR_OOM) {
+                err = ray_error("oom", NULL);
+                break;
+            }
         }
+        ray_env_query_bind_end(&index);
     }
-    ray_env_query_bind_end(&index);
     ray_t* aqt = g_active_query_table;
     g_active_query_table = tbl;
     int64_t aqr = g_active_query_row;
     g_active_query_row = -1;
+    /* the reads counted in the frame pushed above; an enclosing count's
+     * frame listed, so a read of it is still that argument's */
+    int32_t frame0 = ray_env_row_track_frame;
+    uint64_t reads0 = ray_env_row_reads, outer0 = ray_env_row_outer_reads;
+    ray_t* ttbl0 = g_whole_agg_track_tbl;
+    bool listed = false;
+    if (read) {
+        if (frame0 >= 0 && ray_env_row_outer_n < RAY_ENV_ROW_OUTER_MAX) {
+            ray_env_row_outer[ray_env_row_outer_n++] = frame0;
+            listed = true;
+        }
+        ray_env_row_track_frame = ray_env_scope_depth() - 1;
+        g_whole_agg_track_tbl = tbl;
+    }
     ray_t* result = err ? err : query_eval_bound(expr, tbl);
+    if (read) {
+        *read = ray_env_row_reads != reads0;
+        if (listed) ray_env_row_outer_n--;
+        ray_env_row_track_frame = frame0;
+        ray_env_row_reads = reads0 + (frame0 >= 0 ? ray_env_row_outer_reads - outer0 : 0);
+        g_whole_agg_track_tbl = ttbl0;
+    }
     if (result && !RAY_IS_ERR(result)) result = ray_lazy_materialize(result);
     g_active_query_table = aqt;
     g_active_query_row = aqr;
@@ -40946,7 +40994,6 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             goto emit;
         }
         ray_t* src = NULL;
-        int reads = -1;            /* eval_code_reads of an eval argument, once read */
         int64_t* read_ids = NULL;  /* the columns its code may read */
         int64_t n_read = 0;
         bool column_free = false;
@@ -41011,20 +41058,24 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             }
             if (src && !RAY_IS_ERR(src) && ray_is_atom(src))
                 src = scalar_agg_rows(src, nrows);
-        } else if (eval_call(agg_src_expr, tbl) &&
-                   (reads = eval_code_reads(agg_src_expr, tbl, &read_ids, &n_read)) == AW_WHOLE) {
+        } else if (eval_call(agg_src_expr, tbl)) {
             /* the aggregate of what an `eval` gives, (count (eval E)): the
              * code run once over the kept rows, as under (+ 0 ...), beside a
-             * scalar output and as the direct text (#3274).  Read per row it
-             * ran once a row, so its collection was counted by the rows, and
-             * parsed code saw no column the query text does not name.  A
-             * collection or a string is aggregated as it stands; any other
-             * atom stands for every row (#3175).  Code that can call an
-             * aggregate, by any name or function it reaches, is still read
-             * per row, the columns it reads bound (eval_code_reads); so is
-             * code the walk cannot follow, the columns it met bound. */
-            src = eval_reads_whole(agg_src_expr, tbl, read_ids, n_read);
-            if (src && !RAY_IS_ERR(src) && ray_is_atom(src) && src->type != -RAY_STR)
+             * scalar output and as the direct text (#3274), whatever the
+             * code can call (#3298).  Read per row it ran once a row, so its
+             * collection was counted by the rows, and parsed code saw no
+             * column the query text does not name.  A collection or a
+             * string is aggregated as it stands.  Any other atom stands for
+             * every row (#3175), but one that code which can call an
+             * aggregate gives after reading a column is reduced from the
+             * rows: one value, as beside a scalar output.  Code the walk
+             * cannot follow sees the columns any output's binding gives it
+             * (bind_referenced_columns, #3315). */
+            int reads = eval_code_reads(agg_src_expr, tbl, &read_ids, &n_read);
+            bool read = false;
+            src = eval_reads_whole(agg_src_expr, tbl, read_ids, n_read, reads == AW_DYNAMIC,
+                                   reads != AW_WHOLE ? &read : NULL);
+            if (src && !RAY_IS_ERR(src) && ray_is_atom(src) && src->type != -RAY_STR && !read)
                 src = scalar_agg_rows(src, nrows);
         } else if (nrows > 0 && agg_over_eval(agg_src_expr, tbl)) {
             /* an aggregate of `eval` inside the source, (max (+ v (count
@@ -41150,16 +41201,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             }
             if (!src) src = rw_if_mix_err(agg_src_expr, saved.tbl);
             if (!src) {
-                /* an eval whose code calls an aggregate, or one the walk
-                 * could not follow: its rows see the columns its names
-                 * read, as far as the walk got; not every column, a cost
-                 * of each row on a wide table, so a name only code
-                 * computed as it runs reads is bound by the text, as
-                 * before (#3274) */
-                per_row_more_t more = { agg_src_expr, read_ids, n_read };
-                if (reads > AW_WHOLE) g_per_row_more = &more;
                 src = eval_expr_per_row_impl(agg_src_expr, saved.tbl, nrows);
-                g_per_row_more = NULL;
                 /* A row-dependent helper left one temporal cell per row.
                  * Finish the inner reduction before the single cast below. */
                 if (computed && src && !RAY_IS_ERR(src) && dag_type_is_temporal(src->type)) {
@@ -50486,6 +50528,10 @@ static int64_t agg_over_eval_form(ray_t* e, ray_t* tbl) {
  * call gave, or was computed from it.  An arm an `if` did not take runs none,
  * so `(count (if true 7 (eval E)))` counts the 7 as written. */
 static _Thread_local bool g_eval_agg_ran;
+/* Set when an `eval` that ran there read a column of the keyless query,
+ * while its reads are counted (eval_agg_whole_column): the atom it gives
+ * is one value, not every row's (#3298). */
+static _Thread_local bool g_eval_agg_read;
 
 /* The rows an atom of an aggregate's argument stands for: the group's
  * (`by`) or the table's, whatever group of an outer select runs a keyless
@@ -50614,13 +50660,15 @@ static ray_t* eval_agg_form_fn(ray_t** args, int64_t n) {
     ray_unary_fn f = (ray_unary_fn)(uintptr_t)args[1]->i64;
     ray_unary_fn fc = args[0]->type == RAY_UNARY ? (ray_unary_fn)(uintptr_t)args[0]->i64 : f;
     int64_t mode = args[2]->i64;
-    bool up = g_eval_agg_ran, rows_up = g_eval_reads_rows;
+    bool up = g_eval_agg_ran, rows_up = g_eval_reads_rows, read_up = g_eval_agg_read;
     g_eval_agg_ran = false;
     g_eval_reads_rows = false;
+    g_eval_agg_read = false;
     ray_t* x = ray_eval(args[3]);
-    bool ran = g_eval_agg_ran, read_rows = g_eval_reads_rows;
+    bool ran = g_eval_agg_ran, read_rows = g_eval_reads_rows, read = g_eval_agg_read;
     g_eval_agg_ran = up || ran;
     g_eval_reads_rows = rows_up || read_rows;
+    g_eval_agg_read = read_up || read;
     if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
     if (mode & EVAL_AGG_ROW_HELPER)
         return select_row_helper_value(args[1], x, eval_agg_rows(false));
@@ -50659,7 +50707,12 @@ static ray_t* eval_agg_form_fn(ray_t** args, int64_t n) {
         /* a collection the `eval` gave whole: the group's rows (#3220) */
         bool sliced = count && ran && !read_rows && (mode & EVAL_AGG_ROWS) &&
                       (x->type == RAY_LIST || ray_is_vec(x));
+        /* an atom an `eval` gave after reading a column of the keyless
+         * query is one value, as on the bare route and beside a scalar
+         * output (#3298); one whose run read no column stands for every
+         * row (#3175) */
         bool keep = (x->type >= 0 && !sliced) || x->type == -RAY_STR ||
+                    (read && !(mode & EVAL_AGG_BY)) ||
                     (!count && (x->type == -RAY_SYM || ((mode & EVAL_AGG_KEEP_NULL) && ray_atom_is_null_fn(x))));
         int64_t rows = keep ? -1 : eval_agg_rows(mode & EVAL_AGG_BY);
         /* Keep sum's direct fallback for unsupported atoms (#3323). */
@@ -50715,6 +50768,19 @@ static bool eval_kept_group_count(ray_t* expr) {
  * is the same object and no global moved, not again in each group
  * (eval_once_t's `seen`). */
 static bool eval_group_result(ray_t* text, ray_t* tbl);
+static ray_t* eval_noted(ray_t* x, bool count, bool known_group);
+/* The same, of an `eval` whose code can call an aggregate (eval_may_call_agg)
+ * in a keyless output, noting whether its run read a column
+ * (g_eval_agg_read): only that code's atom is one value, as on the bare
+ * route (#3298); any other code's stands for every row as before (#3175). */
+static ray_t* eval_noted_read(ray_t* x, bool count) {
+    if (RAY_LIKELY(ray_env_row_track_frame < 0)) return eval_noted(x, count, false);
+    /* a read of a `let` the query bound is no column's */
+    uint64_t m = ray_env_row_reads, l = ray_env_row_let_reads;
+    ray_t* r = eval_noted(x, count, false);
+    if (ray_env_row_reads - m > ray_env_row_let_reads - l) g_eval_agg_read = true;
+    return r;
+}
 static ray_t* eval_noted(ray_t* x, bool count, bool known_group) {
     g_eval_agg_ran = true;
     eval_once_t* o = g_eval_once;
@@ -50751,6 +50817,8 @@ static ray_t* eval_noted(ray_t* x, bool count, bool known_group) {
 }
 static ray_t* eval_noted_fn(ray_t* x) { return eval_noted(x, false, false); }
 static ray_t* eval_count_noted_fn(ray_t* x) { return eval_noted(x, true, false); }
+static ray_t* eval_read_noted_fn(ray_t* x) { return eval_noted_read(x, false); }
+static ray_t* eval_count_read_noted_fn(ray_t* x) { return eval_noted_read(x, true); }
 /* rand and guid, noting that a random value was drawn for the aggregate
  * whose argument is being evaluated; each group draws its own. */
 static ray_t* rand_noted_fn(ray_t* a, ray_t* b) { g_eval_agg_ran = true; return ray_rand_fn(a, b); }
@@ -51048,8 +51116,12 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c, bool count_rows, s
     bool changed = false;
     ray_t* f = scope == SUM_OUTPUT || scope == SUM_OPERAND ? fv_head_builtin(e, c->tbl) : NULL;
     const void* fp = f ? (const void*)(uintptr_t)f->i64 : NULL;
+    /* keyless, code that can call an aggregate notes its column reads (#3298) */
+    bool agg_read = call && !c->once && eval_may_call_agg(e, c->tbl);
     for (int64_t k = 0; k < e->len; k++) {
-        ray_t* x = k == 0 && call ? ray_fn_core_unary("eval", RAY_FN_NONE, count_rows ? eval_count_noted_fn : eval_noted_fn)
+        ray_t* x = k == 0 && call ? ray_fn_core_unary("eval", RAY_FN_NONE,
+                                                      agg_read ? (count_rows ? eval_count_read_noted_fn : eval_read_noted_fn)
+                                                               : (count_rows ? eval_count_noted_fn : eval_noted_fn))
                  : k == 0 && random ? (random == RAY_BINARY ? ray_fn_core_binary("rand", RAY_FN_NONE, rand_noted_fn)
                                                             : ray_fn_core_unary("guid", RAY_FN_NONE, guid_noted_fn))
                  : eval_agg_text_at(es[k], c, false, sum_arg_scope(scope, fp, k, e->len));
@@ -75903,6 +75975,20 @@ static bool eval_code_reads_none(ray_t* e, ray_t* tbl) {
     return r != AW_DYNAMIC && n == 0;
 }
 
+/* Can the code of the eval call `e` call an aggregate, by any name or
+ * function it reaches, or can the walk not follow it (eval_code_reads)?
+ * The keyless routes take such code's atom as one value once its run read
+ * a column (#3298); any other code is left as it was. */
+static bool eval_may_call_agg(ray_t* e, ray_t* tbl) {
+    int64_t* ids = NULL;
+    int64_t n = 0;
+    int r = eval_code_reads(e, tbl, &ids, &n);
+    if (ids) ray_free_raw(ids);
+    return r != AW_WHOLE;
+}
+
+/* Is `e` eval of fixed code, a name holding data or (parse "text")?  Over
+ * no row it still runs once, whatever the code can call (#3274, #3298). */
 static bool eval_fixed_runs_whole(ray_t* e, ray_t* tbl) {
     if (!eval_call(e, tbl)) return false;
     ray_t* a = ((ray_t**)ray_data(e))[1];   /* not-a-table */
@@ -75919,32 +76005,12 @@ static bool eval_fixed_runs_whole(ray_t* e, ray_t* tbl) {
         fixed = f && f->type == RAY_UNARY && (const void*)(uintptr_t)f->i64 == (const void*)ray_parse_builtin_fn &&
                 as[1] && as[1]->type == -RAY_STR;
     }
-    if (!fixed) return false;
-    int64_t* ids = NULL; int64_t n = 0;
-    int r = eval_code_reads(e, tbl, &ids, &n);
-    if (ids) ray_free_raw(ids);
-    return r == AW_WHOLE;
+    return fixed;
 }
 
 /* Is `id` in the sorted ids[0..n)? */
 static bool aw_cols_have(const int64_t* ids, int64_t n, int64_t id) {
     return ids && n > 0 && bsearch(&id, ids, (size_t)n, sizeof *ids, aw_id_qcmp) != NULL;
-}
-
-/* The per-row pass of that argument binds, beside the columns its text
- * names, those the code may read (g_per_row_more). */
-static int per_row_more_cols(ray_t* expr, ray_t* tbl, int64_t* out, int max, int n) {
-    const per_row_more_t* m = g_per_row_more;
-    if (!m || m->expr != expr) return n;
-    int64_t nc = ray_table_ncols(tbl);
-    for (int64_t c = 0; c < nc && n < max; c++) {
-        int64_t id = ray_table_col_name(tbl, c);
-        if (!aw_cols_have(m->ids, m->n, id)) continue;
-        int i = 0;
-        while (i < n && out[i] != id) i++;
-        if (i == n) out[n++] = id;
-    }
-    return n;
 }
 
 /* Does the text of `e` name an aggregate (called, or passed as a value), a

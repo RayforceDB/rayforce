@@ -33,8 +33,8 @@
 (at (select {r: (count (eval (quote 0N))) from: t}) 'r) -- [4]
 
 ;; also when the aggregate is in a function a name in the code holds, or in
-;; code computed as the query runs: bare as beside n: 7, either order.  Read
-;; per row, its rows see the columns the code reads, parsed or not.
+;; code computed as the query runs: bare as beside n: 7, either order.  Run
+;; once (#3298), it sees the columns the code reads, parsed or not.
 (set G (fn [x] (sum x)))
 (set H (fn [x] (G x)))
 (set Q (quote (G v)))
@@ -56,7 +56,7 @@
 (set Q2 (list 'G 'v))
 (at (select {r: (sum (eval Q2)) from: t}) 'r) -- [10]
 (at (select {r: (sum (eval Q2)) n: 7 from: t}) 'r) -- [10]
-;; code the fixed code computes as it runs is read per row too
+;; code the fixed code computes as it runs is run once too
 (at (select {r: (sum (eval (quote (eval (list 'sum 'v))))) from: t}) 'r) -- [10]
 (at (select {r: (sum (eval (quote (eval (list 'sum 'v))))) n: 7 from: t}) 'r) -- [10]
 ;; an aggregate passed to a helper, captured by a closure, or given to map
@@ -128,7 +128,7 @@ n -- 5
 (at (select {r: (+ 0 (count (eval (quote (A K v))))) from: t}) 'r) -- [1]
 (at (select {r: (count (A K v)) from: t}) 'r) -- [1]
 ;; a name a fn written in the code binds, or a let or set rebinds, may be
-;; given an aggregate as it runs: called, the code is read per row, whatever
+;; given an aggregate as it runs: called, the code reads the column, whatever
 ;; a global of that name holds now (bare as beside n: 7 and as the text)
 (set FS (list sum))
 (at (select {r: (sum (eval (quote ((fn [h] (h v)) (at FS 0))))) from: t}) 'r) -- [10]
@@ -151,8 +151,8 @@ n -- 5
 (at (select {r: (sum (eval (parse "(do (let g (at FS 0)) (g v))"))) n: 7 from: t}) 'r) -- [10]
 (set g 5)
 (at (select {r: (sum (eval (quote (do (set g (quote (sum v))) (eval g))))) from: t}) 'r) -- [10]
-;; or through a function the code calls; per row its rows see the column
-;; the code it reaches reads (#3274 review)
+;; or through a function the code calls; it sees the column the code it
+;; reaches reads (#3274 review)
 (set change (fn [] (set g (at FS 0))))
 (set changeQ (fn [] (set g (quote (sum v)))))
 (set g 5)
@@ -173,7 +173,7 @@ n -- 5
 (at (select {r: (sum (eval (quote (do (changeW) (eval g))))) from: t}) 'r) -- [7]
 (set g 5)
 (at (select {r: (sum (eval (parse "(do (changeW) (eval g))"))) from: t}) 'r) -- [7]
-;; code the read cannot follow: the columns the text names are bound
+;; code the read cannot follow: every column is bound (#3298)
 (at (select {r: (sum (eval (quote (eval (list 'sum 'v))))) from: t}) 'r) -- [10]
 ;; one bound and not called, or called and not bound, leaves the code whole
 (set n 0)
@@ -269,9 +269,13 @@ n -- 24
 n -- 25
 (E (try (select {k: 7 r: (count (eval (parse "(take qq3274 1)"))) from: t where: (> v 9)}) (fn [e] e))) -- 'name
 (E (try (select {k: 7 r: (count (eval (parse "(take v \"x\")"))) from: t where: (> v 9)}) (fn [e] e))) -- 'type
-;; A same-named local must not replace the empty retained column.
-((fn [v] (at (select {k: 7 r: (count (eval (parse "(take v (count v))"))) from: t0}) 'r)) [8 9]) -- [0]
-((fn [v] (at (select {r: (count (eval (parse "(take v (count v))"))) k: 7 from: t where: (> w 9)}) 'r)) [8 9]) -- [0]
+;; Code that calls an aggregate runs once over no row too (#3298), its names
+;; read as over kept rows: a same-named local first, as with (take v 2).
+((fn [v] (at (select {k: 7 r: (count (eval (parse "(take v (count v))"))) from: t0}) 'r)) [8 9]) -- [2]
+((fn [v] (at (select {r: (count (eval (parse "(take v (count v))"))) k: 7 from: t where: (> w 9)}) 'r)) [8 9]) -- [2]
+((fn [v] (at (select {r: (count (eval (parse "(take v (count v))"))) from: t0}) 'r)) [8 9]) -- [2]
+((fn [v] (at (select {r: (count (eval (parse "(take v (count v))"))) from: t}) 'r)) [8 9]) -- [2]
+((fn [v] (at (select {r: (count (eval (parse "(take v 2)"))) k: 7 from: t0}) 'r)) [8 9]) -- [2]
 
 ;; an earlier output of the same name is not what eval reads: the column
 ;; is, as for the direct text; the one value fills the three rows
@@ -311,11 +315,21 @@ n -- 1
 ;; its migration: per row the text counted the rows, (count v) does
 (at (select {r: (count v) from: t}) 'r) -- [4]
 
-;; unchanged: code that calls an aggregate is read per row, its aggregate
-;; over each row's cells (#3175)
+;; code that calls an aggregate runs once too, as beside k: 7 (#3298): the
+;; atom it reduces from the kept rows is one value, not one a row (read per
+;; row, prod was 24 and count 4); under (+ 0 ...) too, where #3175 read it
+;; as every kept row's, 10 four times (#3298)
 (at (select {r: (sum (eval (quote (sum v)))) from: t}) 'r) -- [10]
-(at (select {r: (prod (eval (quote (sum v)))) from: t}) 'r) -- [24]
-(at (select {r: (count (eval (quote (sum v)))) from: t where: (> v 1)}) 'r) -- [3]
+(at (select {r: (prod (eval (quote (sum v)))) from: t}) 'r) -- [10]
+(at (select {r: (prod (eval (quote (sum v)))) k: 7 from: t}) 'r) -- [10]
+(at (select {k: 7 r: (prod (eval (quote (sum v)))) from: t}) 'r) -- [10]
+(at (select {r: (prod (eval (quote (sum v)))) s: (sum w) from: t}) 'r) -- [10]
+(at (select {r: (prod (eval (parse "(sum v)"))) from: t}) 'r) -- [10]
+(set Qs (quote (sum v)))
+(at (select {r: (prod (eval Qs)) from: t}) 'r) -- [10]
+(at (select {r: (+ 0 (prod (eval (quote (sum v))))) from: t}) 'r) -- [10]
+(at (select {r: (count (eval (quote (sum v)))) from: t where: (> v 1)}) 'r) -- [1]
+(at (select {r: (count (eval (quote (sum v)))) k: 7 from: t where: (> v 1)}) 'r) -- [1]
 ;; a parse error is raised once, as before
 (E (try (select {r: (count (eval (parse "(take v"))) from: t}) (fn [e] e))) -- 'parse
 ;; code that evaluates more code is taken whole too

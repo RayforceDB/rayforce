@@ -4750,9 +4750,14 @@ whole collection, count it before the query, `(set n (count (eval (quote
 In a select without `by:`, an aggregate whose argument is the `eval` itself,
 `(count (eval E))`, runs the code once over the kept rows, as the same
 output does inside arithmetic, beside a scalar output and as the direct
-text, when nothing the code can run calls an aggregate: a vector, a list or
-a string it gives is aggregated as it stands, and any other atom stands for
-every kept row. Over `v` `[1 2 3 4]`, `(count (eval (quote (take v 1))))` and
+text, whatever the code can call: a vector, a list or a string it gives is
+aggregated as it stands. An atom that code which can call an aggregate gives
+after its run read a column is one value (below); one from code that reads
+no column, `(eval (quote 5))` or `(eval (parse "(sum 7)"))`, stands for every
+kept row alone and under `(+ 0 ...)`. Code that nothing it can run calls an
+aggregate is left as it was: the `5` of `(count (eval (quote (do v 5))))`
+stands for every kept row, `4`, alone and under `(+ 0 ...)`.
+Over `v` `[1 2 3 4]`, `(count (eval (quote (take v 1))))` and
 `(count (eval (parse "(take v 1)")))` are `1`, also with a `where:` that
 keeps some rows; over no row, filtered or an empty table, code that is
 quoted, a parsed string or held by a name still runs once, as under `(+ 0
@@ -4770,8 +4775,8 @@ quoted code is evaluated as the whole columns, so `(count (eval (quote
 (enlist v))` still counts the rows.
 
 The code is read ahead, not run, to tell whether it can call an
-aggregate. A function it calls is followed into its body, with what the
-code gives its parameters: with `K` `(fn [x] (take x 1))` and `A` `(fn [f u]
+aggregate and which columns its names may read. A function it calls is
+followed into its body, with what the code gives its parameters: with `K` `(fn [x] (take x 1))` and `A` `(fn [f u]
 (f u))`, `(count (eval (quote (A K v))))`, `((fn [h] (h v)) K)`, `(do (let h
 K) (h v))`, `(do (set g K) (g v))` and `(do (let h (quote (take v 1))) (eval
 h))` are all `1`, quoted or parsed, and their effects run once. A parameter
@@ -4780,12 +4785,27 @@ its name holds: after `(set x sum)`, `((fn [x] (take x 1)) v)` and `(do (let
 x v) (take x 1))` count `1`. A `let` or a `set` gives a name every value it
 may bind beside the one the name held (the order they run in is not
 followed), so a name that held an aggregate and is called after a `let`
-reads the code per row.
+can call one.
 
-Code that can call an aggregate is read per row, as above, and the columns
-the code it reaches reads are bound for each row, quoted or parsed: one it
-calls or names, `(sum (eval (quote (sum v))))` is `10`, one in a function it
-calls, `(sum (eval (quote (G v))))` with `G` `(fn [x] (sum x))` is `10`, one
+Code that can call an aggregate runs once as well, over the kept rows and
+over none, quoted, parsed or held by a name, alone, beside `k: 7` in either
+order, beside `(sum w)` and under `(+ 0 ...)`: with `t` holding `v` `[1 2 3
+4]` and `w` `[1 1 2 3]`, `(count (eval (quote (take w (- (count v) 1)))))`
+is `3` and an effect in the code runs once, `2` with `where: (> v 1)`, and
+an error the code raises is raised once, over no row too. An atom such code
+gives after its run read a column is reduced from the kept rows, one value,
+not one a row: `(prod (eval (quote (sum v))))` is `10` alone, beside `k: 7`
+in either order, beside `(sum w)` and under `(+ 0 ...)`, as `(prod (eval
+(parse "(sum v)")))` is, and `(count (eval (quote (sum v))))` is `1`; with
+`where: (> v 1)` they are `9` and `1`. This is only of code that can call
+an aggregate, or that the read cannot follow: `(+ 0 (count (eval (quote (at
+v 0)))))` is `4` as before. An atom it gives without reading a column stands for every row:
+`(prod (eval (quote (sum 7))))` is `2401` alone and under `(+ 0 ...)`, and
+parsed or held by a name also beside `k: 7` (quoted beside `k: 7` it is `7`),
+as does one a lambda's `v` or a `let` the output binds gives. Under `by:` an atom still stands for each
+group's rows. The columns the code it reaches reads are bound,
+quoted or parsed: one it calls or names, `(sum (eval (quote (sum v))))` is
+`10`, one in a function it calls, `(sum (eval (quote (G v))))` with `G` `(fn [x] (sum x))` is `10`, one
 a closure captured or a helper is given, one a call stored as data names at
 its head, `(sum (eval Q))` with `Q` `(list 'G 'v)`, one written as a
 function into code the query built, `(sum (eval Q4))` with `Q4` `(list 'at
@@ -4793,8 +4813,9 @@ function into code the query built, `(sum (eval Q4))` with `Q4` `(list 'at
 calls gives a name: with `changeQ` `(fn [] (set g (quote (sum v))))`, `(sum
 (eval (quote (do (changeQ) (eval g)))))` is `10`, and with `changeW` `(fn []
 (set g (quote (sum w))))` it reads `w`, `7`. So is code the read cannot
-follow, with the columns the query text names and those the read met
-before it stopped bound for each row, not every column of a wide table:
+follow, run once with the columns bound as for any output: those code the
+text fixes reads, a quote or a list of literals evaluated again, else every
+column:
 code computed as the query runs, `(sum (eval (list 'sum 'v)))`, a value a call computes then called or
 given to `map`, `apply` or another higher-order builtin, `env`, `resolve`, a
 nested query, the restricted builtins but `set`, and code whose functions
@@ -4804,11 +4825,11 @@ the code to settle. With `FS` `(list sum)`,
 (eval (quote ((fn [h] (h v)) (at FS 0)))))` and, with `change` `(fn [] (set g
 (at FS 0)))`, `(sum (eval (parse "(do (change) (g v))")))` are `10`; a
 column only such code names, `(sum (eval (quote (eval (list 'sum (as 'sym
-"w")))))`, is not bound for the rows and raises `name` as before (beside a
-scalar output it reads `w`, `7`). A quoted
+"w")))))`, is read too, `7`, as beside a scalar output. A quoted
 form in the code, `(do (quote sum) (take v 1))`, is data, and data a name
 holds is not read as code. Over a compressed table the code run once decodes
-only the columns its names may read, a helper's body included: `(count
+only the columns its names may read, a helper's body included (code the
+read cannot follow and the text does not fix decodes every column): `(count
 (eval (quote (K2 c1))))` with `K2` `(fn [x] (take x 2))` decodes `c1` alone
 of a hundred columns.
 
@@ -4822,6 +4843,30 @@ v)")))` among them), and `(sum (eval (parse "(take v 2)")))` raised `type`
 beside a lexical `v`
 ([#3274](https://github.com/RayforceDB/rayforce/issues/3274)). To count the
 kept rows, count a column, `(count v)`.
+
+Until 2026-12 code that can call an aggregate, or that the read cannot
+follow, written inline as quoted code was still run once per kept row when
+the aggregate stood alone or beside a column aggregate such as `(sum w)`:
+`(count (eval (quote (take w (- (count v) 1)))))` was `4`, its effect ran
+four times (three with `where: (> v 1)`, none over no row), where beside
+`k: 7`, under `(+ 0 ...)`, parsed or held by a name the same code ran once
+and gave `3`. An atom it gave was each row's: `(prod (eval (quote (sum
+v))))` was `24`, `(avg ...)` `2.5`, `(max ...)` `4` and `(count ...)` `4`,
+now `10`, `10.0`, `10` and `1`; `(sum (eval (quote (max v))))` was `10`, now
+`4`, and `(sum (eval (quote (+ 1 (sum v)))))` `14`, now `11`. Under `(+ 0 ...)` or another call around
+the aggregate, and beside `k: 7` there, an atom an `eval` gave after reading
+a column stood for every kept row: `(+ 0 (prod (eval (quote (sum v)))))`
+was `10000`, `(+ 0 (sum ...))` `40`, `(+ 1 (count (eval (parse "(sum
+v)"))))` `5`, now `10`, `10` and `2`, and beside `k: 7` an `eval` of code another
+`eval` of the output set, `(+ (sum (eval (quote (do (set Q H) 0)))) (sum
+(eval (Q "(sum c1)"))))` with `H` giving `(parse "(sum c2)")`, adds the sum of
+`c2` once, not once a row. Over no row code that can call an aggregate, quoted,
+parsed or named, was not run, `0` and its effect and error dormant; it now
+runs once as under `(+ 0 ...)`: the issue's count is `1` with one effect,
+and `(sum (eval (quote (max v))))` is `0Nl`, the max of no value
+([#3298](https://github.com/RayforceDB/rayforce/issues/3298)). To aggregate
+each row's value, write the code as the output itself, `(prod v)`; to count
+the kept rows, `(count v)`.
 
 When the aggregate itself is the output, an `eval` of quoted code inside
 the aggregate's computed argument, not the argument itself, runs as the

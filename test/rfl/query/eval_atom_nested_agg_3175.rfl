@@ -188,10 +188,10 @@ n -- 4
 (at (select {r: (+ 1 (count (eval (quote (sum (+ v 0)))))) from: t by: w}) 'r) -- [3 2 2]
 (at (select {r: (+ 1 (count (eval (quote (sum v))))) from: t by: w where: (< v 4)}) 'r) -- [3 2]
 (at (select {r: (+ 1 (count (eval (quote (sum (+ v 0)))))) from: t by: w where: (< v 4)}) 'r) -- [3 2]
-(at (select {r: (+ 1 (count (eval (quote (sum v))))) from: t}) 'r) -- [5]
-(at (select {r: (+ 1 (count (eval (quote (sum (+ v 0)))))) from: t}) 'r) -- [5]
-(at (select {r: (+ 1 (count (eval (quote (sum v))))) from: t where: (< v 4)}) 'r) -- [4]
-(at (select {r: (+ 1 (count (eval (quote (sum (+ v 0)))))) from: t where: (< v 4)}) 'r) -- [4]
+(at (select {r: (+ 1 (count (eval (quote (sum v))))) from: t}) 'r) -- [2]
+(at (select {r: (+ 1 (count (eval (quote (sum (+ v 0)))))) from: t}) 'r) -- [2]
+(at (select {r: (+ 1 (count (eval (quote (sum v))))) from: t where: (< v 4)}) 'r) -- [2]
+(at (select {r: (+ 1 (count (eval (quote (sum (+ v 0)))))) from: t where: (< v 4)}) 'r) -- [2]
 (at (select {r: (+ 1 (sum (eval (quote (sum v))))) from: t by: w}) 'r) -- [7 4 5]
 (at (select {r: (+ 1 (count (eval (quote (distinct w))))) from: t}) 'r) -- [4]
 (at (select {r: (+ 1 (count (eval (quote (reverse v))))) from: t by: w}) 'r) -- [3 2 2]
@@ -403,33 +403,36 @@ n -- 1
 (at (update {r: (+ 1 (sum (eval 7))) from: t}) 'r) -- [29 29 29 29]
 
 ;; a plain aggregate of eval of quoted code runs the quoted aggregate inside
-;; the eval and reads no row count: as on dev, by inline code and beside
-;; another output, kept rows or none
+;; the eval and reads no row count: once over the kept rows, over none too,
+;; alone as beside another output; the atom it gives is one value (#3298:
+;; read per row it was each row's, prod 24, avg 2.5, max 4, count 4)
 (at (select {r: (sum (eval (quote (sum v)))) from: t}) 'r) -- [10]
-(at (select {r: (sum (eval (quote (max v)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (max v)))) from: t}) 'r) -- [4]
 (at (select {r: (sum (eval (quote (count v)))) from: t}) 'r) -- [4]
 (at (select {r: (sum (eval (quote (count v)))) from: t where: (> v 1)}) 'r) -- [3]
-(at (select {r: (prod (eval (quote (sum v)))) from: t}) 'r) -- [24]
-(at (select {r: (avg (eval (quote (sum v)))) from: t}) 'r) -- [2.5]
-(at (select {r: (max (eval (quote (sum v)))) from: t}) 'r) -- [4]
-(at (select {r: (count (eval (quote (sum v)))) from: t}) 'r) -- [4]
+(at (select {r: (prod (eval (quote (sum v)))) from: t}) 'r) -- [10]
+(at (select {r: (avg (eval (quote (sum v)))) from: t}) 'r) -- [10.0]
+(at (select {r: (max (eval (quote (sum v)))) from: t}) 'r) -- [10]
+(at (select {r: (count (eval (quote (sum v)))) from: t}) 'r) -- [1]
 (at (select {r: (sum (first (eval (quote (sum v))))) from: t}) 'r) -- [10]
-(at (select {r: (sum (eval (quote (sum v)))) s: (sum (eval (quote (max v)))) from: t}) 's) -- [10]
+(at (select {r: (sum (eval (quote (sum v)))) s: (sum (eval (quote (max v)))) from: t}) 's) -- [4]
 (at (select {r: (sum (eval (quote (sum v)))) from: t where: (> v 9)}) 'r) -- [0]
-(at (select {r: (sum (eval (quote (max v)))) from: t where: (> v 9)}) 'r) -- [0]
+;; over no row the code runs once: max of no value is null, as (sum (max []))
+(at (select {r: (sum (eval (quote (max v)))) from: t where: (> v 9)}) 'r) -- [0Nl]
 ;; nested arithmetic, inside the quoted code or around the eval
-(at (select {r: (sum (eval (quote (+ 1 (sum v))))) from: t}) 'r) -- [14]
-(at (select {r: (sum (eval (quote (+ (max v) (count v))))) from: t}) 'r) -- [14]
+(at (select {r: (sum (eval (quote (+ 1 (sum v))))) from: t}) 'r) -- [11]
+(at (select {r: (sum (eval (quote (+ (max v) (count v))))) from: t}) 'r) -- [8]
 (at (select {r: (sum (+ 1 (eval (quote (sum v))))) from: t}) 'r) -- [14]
 (at (select {r: (sum (eval (quote (sum (+ 1 (count (eval 'zz))))))) from: t}) 'r) -- [8]
 ;; an aggregate of eval below the output's aggregate reads the rows
 (at (select {r: (sum (count (eval 'zz))) from: t}) 'r) -- [16]
-(at (select {r: (+ 1 (sum (eval (quote (sum v))))) from: t}) 'r) -- [41]
+;; once it read a column the atom is one value, not every row's (#3298)
+(at (select {r: (+ 1 (sum (eval (quote (sum v))))) from: t}) 'r) -- [11]
 (at (select {r: (+ 0 (sum (eval (quote (sum v))))) from: t by: w}) 'r) -- [6 3 4]
 ;; a count of eval beside it reads the rows and leaves the quoted sum as it is
 (at (select {r: (+ 1 (count (eval 'zz))) s: (sum (eval (quote (sum v)))) from: t}) 's) -- [10]
 (at (select {r: (+ 1 (count (eval 'zz))) s: (sum (eval (quote (sum v)))) from: t}) 'r) -- [5]
-(at (select {r: (sum (count (eval 'zz))) s: (sum (eval (quote (max v)))) from: t}) 's) -- [10]
+(at (select {r: (sum (count (eval 'zz))) s: (sum (eval (quote (max v)))) from: t}) 's) -- [4]
 (at (select {r: (+ 1 (count (eval 'zz))) s: (+ 1 (sum (eval (quote (sum v))))) from: t by: w}) 's) -- [7 4 5]
 (at (select {r: (+ 1 (count (eval 'zz))) s: (+ 1 (sum (eval (quote (sum v))))) from: t by: w}) 'r) -- [3 2 2]
 (at (select {r: (+ 1 (count 7)) s: (sum (eval (quote (sum v)))) from: t}) 's) -- [10]
