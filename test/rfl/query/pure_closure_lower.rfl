@@ -224,3 +224,43 @@
 (set pcl_if_lit_bulk (fn [x] (let y (+ x 1)) (if true (* y 2) (abs y))))
 (set _ (select {r: (pcl_if_lit_bulk v) from: pcl_big_i}))
 (< (at (.mem.ts (select {r: (pcl_if_lit_bulk v) from: pcl_big_i})) 'alloc-count) 500) -- true
+
+;; Regression for task:4961 Blocker 1: wrappers calling newly lowered helpers
+;; must still validate discarded eager arguments.
+(set pcl_wrap_h (fn [x] (let y (+ x 1)) (+ y 1)))
+(set pcl_wrap_w (fn [x z] (pcl_wrap_h x)))
+(update {r: (pcl_wrap_w v (+ v [1 2])) from: pcl_t3}) !- length
+(select {v: v from: pcl_t3 where: (> (pcl_wrap_w v (+ v [1 2])) 2)}) !- length
+(update {r: ((fn [x z] (pcl_wrap_h x)) v (+ v [1 2])) from: pcl_t3}) !- length
+(set _ (select {r: (pcl_wrap_w v (+ v 1)) from: pcl_big_i}))
+(< (at (.mem.ts (select {r: (pcl_wrap_w v (+ v 1)) from: pcl_big_i})) 'alloc-count) 500) -- true
+
+;; Regression for task:4961 Blocker 2: or-to-in rewrite must respect captured ==.
+(set pcl_or_gt (do (let == >) (fn [x] (or (== v 1) (== v 2)))))
+(at (select {v: v from: pcl_t3 where: (pcl_or_gt v)}) 'v) -- [2 3]
+
+;; Regression for task:4961 Blocker 3: membership helpers must respect closures.
+(set pcl_mem_s (table [v s] (list [1 2 3] ['a 'b 'c])))
+(set pcl_mem_ps (list "b" "c"))
+(set pcl_mem_clo (do (let pcl_mem_ps 'a) (fn [x] (in s pcl_mem_ps))))
+(at (select {v: v from: pcl_mem_s where: (pcl_mem_clo v)}) 'v) -- [1]
+(set pcl_mem_ps (list "a" "c"))
+(at (select {v: v from: pcl_mem_s where: (pcl_mem_clo v)}) 'v) -- [1]
+
+;; Regression for task:4961 Blocker 4: immediately invoked literal lambdas do
+;; not bypass the order-dependent operation guard.
+(set pcl_iife_sums (fn [x] (let y (+ x 1)) ((fn [z] (sums z)) y)))
+(set pcl_iife_lag (fn [x] (let y (+ x 1)) ((fn [z] (lag z)) y)))
+(set pcl_iife_deltas (fn [x] (let y (+ x 1)) ((fn [z] (deltas z)) y)))
+(select {r: (pcl_iife_sums v) from: pcl_t3}) !- type
+(select {r: (pcl_iife_lag v) from: pcl_t3}) !- type
+(select {r: (pcl_iife_deltas v) from: pcl_t3}) !- type
+
+;; Regression for task:4961 Blocker 5: newly lowered dynamic conditionals do
+;; not suppress evaluator errors in untaken arms.
+(set pcl_dyn_if_bad (fn [x] (let y (+ x 1)) (+ y (if (> x 0) 1 (+ x 's)))))
+(update {r: (pcl_dyn_if_bad v) from: pcl_t3}) !- type
+(select {v: v from: pcl_t3 where: (> (pcl_dyn_if_bad v) 0)}) !- type
+(set pcl_dyn_if_len (fn [x] (let y (+ x 1)) (+ y (if (> x 0) 1 (+ x [1 2])))))
+(update {r: (pcl_dyn_if_len v) from: pcl_t3}) !- length
+(select {v: v from: pcl_t3 where: (> (pcl_dyn_if_len v) 0)}) !- length
