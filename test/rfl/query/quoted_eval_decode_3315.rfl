@@ -159,7 +159,7 @@ E -- 1
 (set setp (fn [T] (do (set Q parse) (select {r: (+ 0 (+ (sum (eval (quote (do (set Q H) 0)))) (sum (eval (Q "(sum c1)"))))) from: T}))))
 (set helpk (fn [T] (do (set Q parse) (select {r: (+ (sum (eval (quote (do (SQ) 0)))) (sum (eval (Q "(sum c1)")))) k: 7 from: T}))))
 (set inner (fn [T] (do (set Q parse) (select {r: (sum (+ (eval (quote (do (set Q H) 0))) (eval (Q "(sum c1)")))) k: 7 from: T}))))
-(at (setk (ld)) 'r) -- [141594334330880]
+(at (setk (ld)) 'r) -- [2160558080]
 (identical (setk (ld)) (setk X)) -- true
 (identical (setp (ld)) (setp X)) -- true
 (identical (helpk (ld)) (helpk X)) -- true

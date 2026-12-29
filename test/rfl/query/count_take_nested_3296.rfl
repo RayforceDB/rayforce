@@ -34,8 +34,8 @@ hits -- 1
 (select {r: (count (take w (sum ['a 'b]))) from: t}) !- type
 (select {r: (count (take w (sum [1.5 2.5]))) from: t}) !- type
 
-;; eval has its own rules for code that can run an aggregate (#3274).
-(at (select {r: (count (eval (quote (take w (sum [1 1]))))) from: t}) 'r) -- [4]
+;; eval of code that can run an aggregate runs it once, quoted as parsed (#3298).
+(at (select {r: (count (eval (quote (take w (sum [1 1]))))) from: t}) 'r) -- [2]
 (at (select {r: (count (eval (parse "(take w (sum [1 1]))"))) from: t}) 'r) -- [2]
 
 ;; No per-row evaluation of the source.

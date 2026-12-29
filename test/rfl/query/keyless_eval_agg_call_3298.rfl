@@ -1,0 +1,281 @@
+;; #3298: in a select without by:, a bare aggregate of what `eval` gives,
+;; (count (eval E)), runs the code once over the kept rows also when the code
+;; can call an aggregate, as beside `k: 7` (either order), beside (sum w) and
+;; under (+ 0 ...).  Inline quoted code ran once per row: 4 over four rows
+;; and its effect four times, where the same code gave 3 and one effect
+;; beside a literal.  Quoted, parsed or held by a name, over all rows, a
+;; where: that keeps some or none, and an empty table, the count, the
+;; effect and the first error agree on every route.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set t0 (table [v w] (list (take [1] 0) (take [1] 0))))
+(set n 0)
+(set Q (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))
+(set QE (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))
+
+;; the issue, as written
+(at (select {r: (count (eval (quote (take w (- (count v) 1))))) from: t}) 'r) -- [3]
+(at (select {r: (count (eval (quote (take w (- (count v) 1))))) k: 7 from: t}) 'r) -- [3]
+(at (select {r: (+ 0 (count (eval (quote (take w (- (count v) 1)))))) from: t}) 'r) -- [3]
+
+;; all four rows
+(do (set n 0) (list (at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) k: 7 from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {k: 7 r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1))))))) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) s: (sum w) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {s: (sum w) r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) k: 7 from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {k: 7 r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))")))) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) s: (sum w) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {s: (sum w) r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {r: (count (eval Q)) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {r: (count (eval Q)) k: 7 from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {k: 7 r: (count (eval Q)) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (count (eval Q))) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {r: (count (eval Q)) s: (sum w) from: t}) 'r) n)) -- (list [3] 1)
+(do (set n 0) (list (at (select {s: (sum w) r: (count (eval Q)) from: t}) 'r) n)) -- (list [3] 1)
+;; a where: that keeps three
+(do (set n 0) (list (at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) k: 7 from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {k: 7 r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1))))))) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) s: (sum w) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {s: (sum w) r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) k: 7 from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {k: 7 r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))")))) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) s: (sum w) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {s: (sum w) r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {r: (count (eval Q)) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {r: (count (eval Q)) k: 7 from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {k: 7 r: (count (eval Q)) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (count (eval Q))) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {r: (count (eval Q)) s: (sum w) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+(do (set n 0) (list (at (select {s: (sum w) r: (count (eval Q)) from: t where: (> v 1)}) 'r) n)) -- (list [2] 1)
+;; a where: that keeps none: (take [] -1) is one null
+(do (set n 0) (list (at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) k: 7 from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {k: 7 r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1))))))) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) s: (sum w) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {s: (sum w) r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) k: 7 from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {k: 7 r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))")))) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) s: (sum w) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {s: (sum w) r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval Q)) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval Q)) k: 7 from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {k: 7 r: (count (eval Q)) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (count (eval Q))) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval Q)) s: (sum w) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {s: (sum w) r: (count (eval Q)) from: t where: (> v 9)}) 'r) n)) -- (list [1] 1)
+;; an empty table
+(do (set n 0) (list (at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) k: 7 from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {k: 7 r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1))))))) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) s: (sum w) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {s: (sum w) r: (count (eval (quote (do (set n (+ n 1)) (take w (- (count v) 1)))))) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) k: 7 from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {k: 7 r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))")))) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) s: (sum w) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {s: (sum w) r: (count (eval (parse "(do (set n (+ n 1)) (take w (- (count v) 1)))"))) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval Q)) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval Q)) k: 7 from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {k: 7 r: (count (eval Q)) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (count (eval Q))) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {r: (count (eval Q)) s: (sum w) from: t0}) 'r) n)) -- (list [1] 1)
+(do (set n 0) (list (at (select {s: (sum w) r: (count (eval Q)) from: t0}) 'r) n)) -- (list [1] 1)
+
+;; an error the code raises after its effect: raised once on every route,
+;; over the kept rows or none
+(do (set n 0) (list (try (select {r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) k: 7 from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {k: 7 r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (+ 0 (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom))))))) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) s: (sum w) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) k: 7 from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {k: 7 r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))")))) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) s: (sum w) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval QE)) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval QE)) k: 7 from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {k: 7 r: (count (eval QE)) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (+ 0 (count (eval QE))) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval QE)) s: (sum w) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) k: 7 from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {k: 7 r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (+ 0 (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom))))))) from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) s: (sum w) from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) k: 7 from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {k: 7 r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))")))) from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) s: (sum w) from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval QE)) from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval QE)) k: 7 from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {k: 7 r: (count (eval QE)) from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (+ 0 (count (eval QE))) from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval QE)) s: (sum w) from: t where: (> v 1)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) k: 7 from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {k: 7 r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (+ 0 (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom))))))) from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) s: (sum w) from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) k: 7 from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {k: 7 r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))")))) from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) s: (sum w) from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval QE)) from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval QE)) k: 7 from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {k: 7 r: (count (eval QE)) from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (+ 0 (count (eval QE))) from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval QE)) s: (sum w) from: t where: (> v 9)}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) k: 7 from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {k: 7 r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (+ 0 (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom))))))) from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (quote (do (set n (+ n 1)) (sum v) (raise (quote boom)))))) s: (sum w) from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) k: 7 from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {k: 7 r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))")))) from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval (parse "(do (set n (+ n 1)) (sum v) (raise (quote boom)))"))) s: (sum w) from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval QE)) from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval QE)) k: 7 from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {k: 7 r: (count (eval QE)) from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (+ 0 (count (eval QE))) from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+(do (set n 0) (list (try (select {r: (count (eval QE)) s: (sum w) from: t0}) (fn [e] e)) n)) -- (list 'boom 1)
+
+;; an atom the code reduces from the rows is one value, as beside k: 7 and
+;; as parsed or named code gives it (read per row it was each row's: prod
+;; 24, count 4, avg 2.5); under (+ 0 ...) too, where it stood for every kept
+;; row (prod 10000, sum 40, count 4)
+(set Qs (quote (sum v)))
+(at (select {r: (prod (eval (quote (sum v)))) from: t}) 'r) -- [10]
+(at (select {r: (prod (eval (quote (sum v)))) k: 7 from: t}) 'r) -- [10]
+(at (select {k: 7 r: (prod (eval (quote (sum v)))) from: t}) 'r) -- [10]
+(at (select {r: (prod (eval (quote (sum v)))) s: (sum w) from: t}) 'r) -- [10]
+(at (select {r: (prod (eval (parse "(sum v)"))) from: t}) 'r) -- [10]
+(at (select {r: (prod (eval Qs)) from: t}) 'r) -- [10]
+(at (select {r: (+ 0 (prod (eval (quote (sum v))))) from: t}) 'r) -- [10]
+;; sum, prod and count agree on every route, quoted, parsed or named, over
+;; all rows, a where: that keeps some or none and an empty table; the code
+;; runs once on each
+(set Qn (quote (do (set n (+ n 1)) (sum v))))
+(set spc (fn [T] (do (set n 0) (list (value (first (select {a: (sum (eval Qn)) b: (prod (eval (quote (do (set n (+ n 1)) (sum v))))) c: (count (eval (parse "(do (set n (+ n 1)) (sum v))"))) from: T}))) n))))
+(set spck (fn [T] (do (set n 0) (list (value (first (select {a: (sum (eval Qn)) b: (prod (eval (quote (do (set n (+ n 1)) (sum v))))) c: (count (eval (parse "(do (set n (+ n 1)) (sum v))"))) k: 7 from: T}))) n))))
+(set kspc (fn [T] (do (set n 0) (list (value (first (select {k: 7 a: (sum (eval Qn)) b: (prod (eval (quote (do (set n (+ n 1)) (sum v))))) c: (count (eval (parse "(do (set n (+ n 1)) (sum v))"))) from: T}))) n))))
+(set spcp (fn [T] (do (set n 0) (list (value (first (select {a: (+ 0 (sum (eval Qn))) b: (+ 0 (prod (eval (quote (do (set n (+ n 1)) (sum v)))))) c: (+ 0 (count (eval (parse "(do (set n (+ n 1)) (sum v))")))) from: T}))) n))))
+(spc t) -- (list [10 10 1] 3)
+(spck t) -- (list [10 10 1 7] 3)
+(kspc t) -- (list [7 10 10 1] 3)
+(spcp t) -- (list [10 10 1] 3)
+(spc (select {from: t where: (> v 1)})) -- (list [9 9 1] 3)
+(spcp (select {from: t where: (> v 1)})) -- (list [9 9 1] 3)
+(do (set n 0) (list (at (select {r: (+ 0 (prod (eval Qn))) from: t where: (> v 1)}) 'r) n)) -- (list [9] 1)
+(do (set n 0) (list (at (select {r: (prod (eval Qn)) from: t where: (> v 1)}) 'r) n)) -- (list [9] 1)
+(do (set n 0) (list (at (select {r: (prod (eval Qn)) k: 7 from: t where: (> v 1)}) 'r) n)) -- (list [9] 1)
+(do (set n 0) (list (at (select {r: (+ 0 (prod (eval Qn))) from: t where: (> v 9)}) 'r) n)) -- (list [0] 1)
+(do (set n 0) (list (at (select {r: (prod (eval Qn)) from: t where: (> v 9)}) 'r) n)) -- (list [0] 1)
+(do (set n 0) (list (at (select {r: (prod (eval Qn)) k: 7 from: t where: (> v 9)}) 'r) n)) -- (list [0] 1)
+(spc t0) -- (list [0 0 1] 3)
+(spck t0) -- (list [0 0 1 7] 3)
+(spcp t0) -- (list [0 0 1] 3)
+(at (select {r: (+ 0 (sum (eval (quote (sum v))))) from: t}) 'r) -- [10]
+(at (select {r: (+ 1 (count (eval (parse "(sum v)")))) from: t}) 'r) -- [2]
+(at (select {r: (+ 0 (prod (eval (quote (sum v))))) s: (sum w) from: t}) 'r) -- [10]
+(at (select {r: (+ 0 (prod (eval (quote (sum v))))) k: 7 from: t}) 'r) -- [10]
+;; an error after the read is raised once under (+ 0 ...) too
+(do (set n 0) (list (try (select {r: (+ 0 (prod (eval QE))) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
+;; code that cannot call an aggregate is left as it was on each route:
+;; bare, beside k: 7 and under (+ 0 ...)
+(at (select {r: (count (eval (quote (at v 0)))) from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval (quote (at v 0))))) from: t}) 'r) -- [4]
+(at (select {r: (count (eval (quote (do v 5)))) from: t}) 'r) -- [4]
+(at (select {r: (count (eval (quote (do v 5)))) k: 7 from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval (quote (do v 5))))) from: t}) 'r) -- [4]
+(at (select {r: (sum (eval (quote (at v 0)))) from: t}) 'r) -- [1]
+(at (select {r: (sum (eval (quote (at v 0)))) k: 7 from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (sum (eval (quote (at v 0))))) from: t}) 'r) -- [4]
+(at (select {r: (count (eval (quote (do (set g v) 1)))) from: t}) 'r) -- [4]
+(at (select {r: (+ 0 (count (eval (quote (do (set g v) 1))))) from: t}) 'r) -- [4]
+(at (select {r: (sum (eval (quote (do v 5)))) from: t}) 'r) -- [20]
+(at (select {r: (+ 0 (sum (eval (quote (do v 5))))) from: t}) 'r) -- [20]
+(at (select {r: (+ 0 (count (eval (parse "(do v 5)")))) from: t}) 'r) -- [4]
+;; a read of a `let` the output binds is no column's: every row's still
+(set c 0)
+(at (select {r: (+ (let c (+ c 1)) (sum (eval (quote (+ c 0))))) from: t}) 'r) -- [5]
+(at (select {r: (+ 0 (prod (eval (quote (sum 7))))) from: t}) 'r) -- [2401]
+;; under by: unchanged, each group's rows
+(at (select {r: (+ 0 (sum (eval (quote (sum v))))) from: t by: w}) 'r) -- [6 3 4]
+(at (select {r: (count (eval (quote (sum v)))) from: t}) 'r) -- [1]
+(at (select {r: (avg (eval (quote (sum v)))) from: t}) 'r) -- [10.0]
+(at (select {r: (prod (eval (quote (sum v)))) from: t where: (> v 1)}) 'r) -- [9]
+(at (select {r: (prod (eval (quote (sum v)))) k: 7 from: t where: (> v 1)}) 'r) -- [9]
+;; over no row the code runs, its sum 0
+(at (select {r: (prod (eval (quote (sum v)))) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (prod (eval (quote (sum v)))) k: 7 from: t0}) 'r) -- [0]
+;; one that read no column stands for every row, quoted, parsed or named
+(set Q7 (quote (sum 7)))
+(at (select {r: (prod (eval (quote (sum 7)))) from: t}) 'r) -- [2401]
+(at (select {r: (prod (eval (parse "(sum 7)"))) from: t}) 'r) -- [2401]
+(at (select {r: (prod (eval Q7)) from: t}) 'r) -- [2401]
+;; through a helper; and a lexical v, which is no column
+(set G (fn [x] (sum x)))
+(at (select {r: (prod (eval (quote (G v)))) from: t}) 'r) -- [10]
+(at (select {r: (prod (eval (quote (G v)))) k: 7 from: t}) 'r) -- [10]
+((fn [v] (at (select {r: (prod (eval (quote (sum v)))) from: t}) 'r)) 5) -- [625]
+((fn [v] (at (select {r: (prod (eval (parse "(sum v)"))) from: t}) 'r)) 5) -- [625]
+
+;; code the read ahead cannot follow runs once too, every column bound: a
+;; column only it names is read, as beside k: 7
+(set n 0)
+(at (select {r: (prod (eval (quote (do (set n (+ n 1)) (eval (list 'sum 'v)))))) from: t}) 'r) -- [10]
+n -- 1
+(at (select {r: (prod (eval (quote (do (set n (+ n 1)) (eval (list 'sum 'v)))))) k: 7 from: t}) 'r) -- [10]
+n -- 2
+(at (select {r: (sum (eval (quote (eval (list 'sum (as 'sym "w")))))) from: t}) 'r) -- [7]
+(at (select {r: (sum (eval (quote (eval (list 'sum (as 'sym "w")))))) k: 7 from: t}) 'r) -- [7]
+
+;; unchanged: code that cannot call an aggregate, its effect once
+(set n 0)
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w 2))))) from: t}) 'r) -- [2]
+n -- 1
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w 2))))) k: 7 from: t}) 'r) -- [2]
+n -- 2
+(at (select {r: (+ 0 (count (eval (quote (do (set n (+ n 1)) (take w 2)))))) from: t}) 'r) -- [2]
+n -- 3
+(at (select {r: (count (eval (quote (do (set n (+ n 1)) (take w 2))))) from: t0}) 'r) -- [2]
+n -- 4
+
+;; unchanged: under by:, in update and outside an aggregate
+(set n 0)
+(at (select {r: (count (eval Q)) from: t by: w}) 'r) -- [1 0 0]
+n -- 3
+(at (update {r: (count (eval (quote (take w (- (count v) 1))))) from: t}) 'r) -- [3 3 3 3]
+(at (update {r: (prod (eval (quote (sum v)))) from: t}) 'r) -- [10000 10000 10000 10000]
+(at (select {r: (count (take w (- (count v) 1))) from: t}) 'r) -- [3]
+
+;; its migration: to count the kept rows, count a column
+(at (select {r: (count v) from: t}) 'r) -- [4]
+
+;; the code runs once whatever the rows: the work does not grow with them
+(set small (take t 256))
+(set big (take t 8192))
+(set a1 (at (.mem.ts (select {r: (count (eval (quote (take w (- (count v) 1))))) from: small})) 'alloc-count))
+(set a2 (at (.mem.ts (select {r: (count (eval (quote (take w (- (count v) 1))))) from: big})) 'alloc-count))
+(< a2 (+ a1 16)) -- true
+(set a1 (at (.mem.ts (select {r: (prod (eval (quote (eval (list 'sum 'v))))) from: small})) 'alloc-count))
+(set a2 (at (.mem.ts (select {r: (prod (eval (quote (eval (list 'sum 'v))))) from: big})) 'alloc-count))
+(< a2 (+ a1 16)) -- true

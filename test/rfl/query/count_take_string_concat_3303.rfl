@@ -106,8 +106,8 @@ hits -- 1
 (select {r: (count (take w (sum (concat [1] 'a)))) s: (sum v) from: t}) !- type
 (select {s: (sum v) r: (count (take w (sum (concat [1] 'a)))) from: t}) !- type
 
-;; eval keeps its own rules for code that can run an aggregate (#3298).
-(at (select {r: (count (eval (quote (take w (count "ab"))))) from: t}) 'r) -- [4]
+;; eval of code that can run an aggregate runs it once, quoted as parsed (#3298).
+(at (select {r: (count (eval (quote (take w (count "ab"))))) from: t}) 'r) -- [2]
 (at (select {r: (count (eval (parse "(take w (count \"ab\"))"))) from: t}) 'r) -- [2]
 
 ;; The source is read once, not once per row: the work does not grow

@@ -375,6 +375,9 @@ int       ray_env_binding_rows(int64_t sym_id);
  * counts nothing. */
 extern _Thread_local int32_t ray_env_row_track_frame;
 extern _Thread_local uint64_t ray_env_row_reads;
+/* Of those reads, the ones of a name a `let` the query ran bound in that
+ * frame: no column (#3298). */
+extern _Thread_local uint64_t ray_env_row_let_reads;
 /* The frames of the counts that enclose the current one (a query nested in
  * a counted argument counting its own), innermost last, and how many of the
  * reads made since were of them: ray_env_row_reads of the enclosing count
