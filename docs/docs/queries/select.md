@@ -2379,6 +2379,53 @@ select them first:
 (select {s: (sums (- score (avg score))) from: a}) ; s: [7.5 0.0]
 ```
 
+`scan`, `scan-left` and `scan-right` of a column, named as it stands, in a
+select without `by:` are such running calls: the direct call over the whole
+column, one value per row, whatever the function (a builtin, a named helper
+or one written in place, whose parameters hide the columns of their names)
+and with or without an initial value, alone, beside a literal such as
+`k: 7` or beside a row output. Over `v` `[1 2 3]`, `(scan + v)` is
+`[1 3 6]`, `(scan-right + v)` `[6 5 3]`, and with `where: (> v 1)`
+`(scan + v)` is `[3 6]`, the whole column's running sum at the kept rows,
+as `(sums v)` there. Before, such a scan was called row by row with one
+cell and raised `type`
+([#3423](https://github.com/RayforceDB/rayforce/issues/3423)). Only the
+column's own name is read so: a collection computed from it, even
+`(scan + (+ v 0))`, is still made and scanned row by row, and raises
+`type`. Write the column itself, or compute the collection in an output of
+a select used as `from:`.
+
+The function runs as the direct call over the whole column runs it, once
+per element, rows the `where:` drops included: a function that counts its
+calls is called twice there, with `1 2` and `3 3`. Its first error is the
+select's, with or without an effect, and it is not called again. Without
+`where:` the scan runs in its output's turn; under `where:` a scan whose
+function has an effect runs ahead of the outputs, so it is read this way
+only when it is an output on its own, the `where:` has no effect, and every
+output before it is a literal, a column or such a scan; an error of the
+`where:` comes first. A scan in an `if` arm no row takes is not called.
+
+For the scan of the kept rows alone, `[2 5]` with one call, select them
+first:
+
+```lisp
+(set t (table [v] (list [1 2 3])))
+(select {s: (scan + v) from: t where: (> v 1)})                    ; s: [3 6]
+(select {s: (scan + v) from: (select {from: t where: (> v 1)})})   ; s: [2 5]
+```
+
+Everything else is read as before: a scan of no column, `(scan + [1 2 3])`,
+is that one collection in every row; a collection made per row,
+`(scan + (til v))` or `(scan + (list v w))`, is scanned per row; a scan of
+a LIST column scans each row's cell; a scan inside an aggregate,
+`(count (scan + v))`, is read by the aggregate; and under `by:` the answer
+is unchanged. Not yet covered: a function that reads a column itself,
+`(fn [a b] (+ a b w))`; a scan whose function has an effect inside another
+call, `(+ 1 (scan f v))`; and under `where:`, a scan of an earlier output,
+`{v: (* v 10) s: (scan + v)}`, or one whose function has an effect after an
+output that computes, `{w: (+ v 1) s: (scan f v)}`. These still run row by
+row and raise `type`.
+
 A helper whose one statement is a running call over its parameters is that
 running call, named or written in place: `((fn [x] (prior - x)) score)` and
 `(pm score)` with `pm` set to `(fn [x] (prior - x))` give what

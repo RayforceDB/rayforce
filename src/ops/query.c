@@ -6551,6 +6551,14 @@ static _Thread_local bool g_inline_prior_if;
  * under an aggregate (#3154).  Nowhere else does it widen the list. */
 static _Thread_local bool g_inline_kept_running;
 static bool query_running_builtin(const ray_t* fn);
+static bool query_scan_reads_rows(ray_t* e, ray_t* tbl);
+/* Set by a keyless select's running hoist (select_plan_running_where)
+ * while it walks its outputs: 1 without where:, 2 with one; 0 elsewhere,
+ * where a scan of a column is no running call (query_scan_reads_rows,
+ * #3423).  g_scan_fx_ok: the output walked may run a scan with an effect
+ * in its function ahead of the plan (select_scan_fx_ok). */
+static _Thread_local int g_scan_hoist;
+static _Thread_local bool g_scan_fx_ok;
 
 /* A builtin whose call can move from a helper body into the query
  * expression without changing what the program does: deterministic, no
@@ -70945,6 +70953,79 @@ static ray_t* select_plan_computed_key(ray_t* dict, ray_t* tbl, int64_t* key_nam
  * group's rows.  Such calls are evaluated over the whole table into hidden
  * columns first, and the select reads those. */
 
+/* Does the body form `e` of a lambda written in place, with parameters
+ * `params`, read a row column of `tbl`?  A parameter hides the column of its
+ * name, (fn [v x] (+ v x)); a lambda nested in the body is read as if its
+ * own parameters were free, which only says yes more often. */
+static bool scan_lit_body_reads_row(ray_t* e, ray_t* params, ray_t* tbl, int depth) {
+    if (!e) return false;
+    if (depth > QUERY_MAX_NEST) return true;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED))
+        return !whole_verb_is_param(params, e->i64) &&
+               (expr_refs_row_column(e, tbl) || expr_helper_arg_reads_column(e, tbl, 0));
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);   /* not-a-table */
+    for (int64_t i = 0; i < e->len; i++)
+        if (scan_lit_body_reads_row(es[i], params, tbl, depth + 1)) return true;
+    return false;
+}
+
+/* Does `f`, the function a scan is given, read a row column of `tbl`: a
+ * column of its name, or a helper (#1772) or a lambda written in place
+ * whose body reads one its parameters do not hide? */
+static bool scan_fn_reads_row(ray_t* f, ray_t* tbl) {
+    if (!f) return true;
+    if (f->type == -RAY_SYM && !(f->attrs & ATTR_QUOTED)) {
+        if (expr_refs_row_column(f, tbl)) return true;
+        /* a helper: its body, its parameters hiding the columns (or the
+         * earlier outputs) of their names, (fn [a b] (+ a b)) beside a */
+        ray_t* fn = ray_env_get(f->i64);
+        if (!fn || fn->type != RAY_LAMBDA) return expr_helper_arg_reads_column(f, tbl, 0);
+        ray_t* body = QBODY(fn);
+        if (!body || body->type != RAY_LIST) return true;
+        for (int64_t i = 0; i < body->len; i++)
+            if (scan_lit_body_reads_row(((ray_t**)ray_data(body))[i], LAMBDA_PARAMS(fn), tbl, 0)) return true;
+        return false;
+    }
+    if (key_literal_is_fn(f)) {
+        ray_t** fs = (ray_t**)ray_data(f);   /* not-a-table */
+        for (int64_t i = 2; i < f->len; i++)
+            if (scan_lit_body_reads_row(fs[i], fs[1], tbl, 0)) return true;
+        return false;
+    }
+    return expr_refs_row_column(f, tbl) || expr_helper_arg_reads_column(f, tbl, 0);
+}
+
+/* Is `e` a call of scan, scan-left or scan-right, by the function object
+ * its head holds (a column of the name hides it), of a row column of `tbl`
+ * named as it stands, (scan + v) or (scan f 0 v), whose function and
+ * initial value read no row column?  It is a running fold of that column:
+ * one value per row, the direct call's over the whole column, not one call
+ * per cell, where scan saw an atom and raised type (#3423).  A collection
+ * made per row, (scan + (til v)) or (scan + (list v w)), a scan of no
+ * column, (scan + [1 2 3]), and a scan of a LIST column, whose cells are
+ * the collections, are read per row, as before. */
+static bool query_scan_reads_rows(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || (e->len != 3 && e->len != 4)) return false;
+    ray_t** es = (ray_t**)ray_data(e);   /* not-a-table */
+    ray_t* xs = es[e->len - 1];
+    if (!xs || xs->type != -RAY_SYM || (xs->attrs & ATTR_QUOTED) || !tbl_has_col(tbl, xs->i64) ||
+        ray_env_has_lexical_local(xs->i64)) return false;
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type != RAY_VARY) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (f != (const void*)ray_scan_fn && f != (const void*)ray_scan_left_fn && f != (const void*)ray_scan_right_fn)
+        return false;
+    if (scan_fn_reads_row(es[1], tbl)) return false;
+    if (e->len == 4 && (!es[2] || expr_refs_row_column(es[2], tbl) || expr_helper_arg_reads_column(es[2], tbl, 0)))
+        return false;
+    /* over a LIST column each row's cell is a collection: scanned per row,
+     * as before */
+    return !expr_reads_list_col(xs, tbl, 0);
+}
+
 /* Is `fn` one of the running, moving or shift builtins? */
 static bool query_running_builtin(const ray_t* fn) {
     static void* const run[] = {
@@ -74014,6 +74095,9 @@ static int query_running_call_kind_in(ray_t* e, ray_t* tbl, bool grouped, bool i
     ray_t* fn = ray_env_get_head(h->i64);
     if (!fn) return -1;
     if (query_running_builtin(fn)) return 1;
+    /* keyless, in the running hoist, a scan of a column is a running fold
+     * of it (#3423); grouped and elsewhere it is read as before */
+    if (RAY_UNLIKELY(g_scan_hoist) && !grouped && fn->type == RAY_VARY && query_scan_reads_rows(e, tbl)) return 1;
     if (!grouped && query_running_enters_form(fn)) return 0;
     if (fn->type == RAY_LAMBDA) {
         if (grouped && query_helper_call_hoists(e, tbl, fn)) return 1;
@@ -74038,6 +74122,21 @@ static inline int query_running_call_kind(ray_t* e, ray_t* tbl, bool grouped) {
     return query_running_call_kind_in(e, tbl, grouped, true);
 }
 
+/* Does the hoist take the running call `e`, at `depth` in its output?  A
+ * call with no effect, as before.  A scan of a column (#3423): an output
+ * that is that scan alone is read without where: in output order, once
+ * over the column, by the select's own evaluation, not hoisted (no hidden
+ * column, no re-entry); under where: it is hoisted, the whole table's fold
+ * the kept rows read, with an effect in its function too when nothing the
+ * select runs before it can raise or act (g_scan_fx_ok).  One with an
+ * effect anywhere else, in an if arm or another call, stays where it is. */
+static inline bool query_hoist_takes(ray_t* e, ray_t* tbl, int depth) {
+    if (RAY_LIKELY(!g_scan_hoist) || !query_scan_reads_rows(e, tbl)) return query_expr_effect_free(e);
+    if (depth == 0 && g_scan_hoist == 1) return false;
+    if (query_expr_effect_free(e)) return true;
+    return depth == 0 && g_scan_hoist == 2 && g_scan_fx_ok;
+}
+
 /* The outermost running calls of `e` the hoist takes (query_hoist_running
  * replaces exactly these). */
 static int64_t query_count_running_form(ray_t* e, ray_t* tbl, bool grouped, int depth);
@@ -74048,7 +74147,7 @@ static int64_t query_count_running(ray_t* e, ray_t* tbl, bool grouped, int depth
 }
 static int64_t query_count_running_form(ray_t* e, ray_t* tbl, bool grouped, int depth) {
     int k = depth > QUERY_MAX_NEST ? -1 : query_running_call_kind(e, tbl, grouped);
-    if (k > 0 && query_expr_effect_free(e)) return 1;
+    if (k > 0 && query_hoist_takes(e, tbl, depth)) return 1;
     if (k < 0) return 0;
     /* a call with an effect stays: the calls in its arguments are taken */
     ray_t** es = (ray_t**)ray_data(e);
@@ -74081,6 +74180,9 @@ static bool query_may_run_form(ray_t* e, ray_t* tbl, int depth) {
     /* a lambda written in place may run, whatever it is (below): not
      * looked into (query_inplace_running) */
     int k = depth > QUERY_MAX_NEST ? -1 : rw_if_kind(e, tbl) ? 0 : query_running_call_kind_in(e, tbl, false, false);
+    /* a scan of a column an output is alone, without where:, is no call
+     * the hoist takes (query_hoist_takes) */
+    if (RAY_UNLIKELY(k > 0 && g_scan_hoist == 1 && depth == 0) && query_scan_reads_rows(e, tbl)) k = 0;
     if (k > 0) return true;
     if (k < 0) return false;
     ray_t** es = (ray_t**)ray_data(e);
@@ -74145,6 +74247,9 @@ typedef struct {
     ray_t* const* excl;             /* calls left where they stand */
     int64_t  nexcl;
     bool*    inagg;                 /* per call: under an aggregate's argument */
+    bool*    ordered;               /* per call: an output's scan of a column run
+                                     * in output order, its error the select's
+                                     * (select_scan_fx_ok, #3423) */
     int      aggd;                  /* aggregates the walk is under */
 } run_hoist_t;
 
@@ -74181,7 +74286,10 @@ static ray_t* query_hoist_running(ray_t* e, run_hoist_t* h, int depth) {
      * arguments are taken */
     for (int64_t j = 0; k > 0 && j < h->nexcl; j++)
         if (h->excl[j] == e) k = 0;
-    if (k > 0 && !query_expr_effect_free(e)) k = 0;
+    if (k > 0 && !query_hoist_takes(e, h->tbl, depth)) k = 0;
+    /* a scan of a column under an aggregate is the aggregate's, read as
+     * before (#3398) */
+    if (k > 0 && !h->grouped && h->aggd > 0 && query_scan_reads_rows(e, h->tbl)) k = 0;
     if (k > 0) {
         /* sized by query_count_running over the same walk */
         if (h->n >= h->cap) { h->full = true; ray_retain(e); return e; }
@@ -74196,6 +74304,8 @@ static ray_t* query_hoist_running(ray_t* e, run_hoist_t* h, int depth) {
             if (!used) s = c;
         }
         if (h->inagg) h->inagg[h->n] = h->aggd > 0;
+        if (h->ordered) h->ordered[h->n] = depth == 0 && g_scan_hoist == 2 && g_scan_fx_ok &&
+                                           query_scan_reads_rows(e, h->tbl);
         h->calls[h->n] = e;
         h->syms[h->n++] = s;
         return ray_sym(s);
@@ -74265,7 +74375,42 @@ static bool query_call_ruled_out(ray_t* e, ray_t* c, ray_t* tbl, bool out) {
  * as before.  Grouped, such a call is left where it stands and the calls in
  * its arguments are taken; the same call spelled twice shares one column. */
 static ray_t* select_if_twins(ray_t* dict, ray_t* tbl, unsigned plan);
+
+/* May the output `i` of a keyless select under the where: `where` run a
+ * scan with an effect in its function in the hoist, ahead of the select's
+ * own reading of its where: and its outputs (#3423)?  Only when nothing the
+ * select reads before that output can raise or act: a where: with no
+ * effect (its errors are checked before such a scan runs), and outputs
+ * before it that are a literal, a source column, or such a scan, run
+ * before it in order. */
+static bool select_scan_fx_ok(ray_t* keys, ray_t** xs, ray_t** vs, int64_t i, ray_t* tbl, ray_t* where) {
+    if (!where || !query_expr_effect_free(where)) return false;
+    const int64_t* rid = select_clause_ids();
+    for (int64_t j = 0; j < i; j++) {
+        if (select_clause_key(rid, sym_cell_runtime_id(keys, j))) continue;
+        ray_t* v = vs[j];
+        if (!v) return false;
+        if (v->type == -RAY_SYM) {
+            if (!(v->attrs & ATTR_QUOTED) && (!tbl_has_col(tbl, v->i64) || ray_env_has_lexical_local(v->i64)))
+                return false;
+            continue;
+        }
+        if (ray_is_atom(v)) continue;
+        if (!xs[j] || !query_scan_reads_rows(xs[j], tbl)) return false;
+    }
+    return true;
+}
+
+static ray_t* select_plan_running_where_impl(ray_t* dict, ray_t* tbl, bool grouped, unsigned plan, ray_t** done);
 static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, unsigned plan, ray_t** done) {
+    int prev_mode = g_scan_hoist;
+    bool prev_ok = g_scan_fx_ok;
+    ray_t* r = select_plan_running_where_impl(dict, tbl, grouped, plan, done);
+    g_scan_hoist = prev_mode;
+    g_scan_fx_ok = prev_ok;
+    return r;
+}
+static ray_t* select_plan_running_where_impl(ray_t* dict, ray_t* tbl, bool grouped, unsigned plan, ray_t** done) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
@@ -74275,6 +74420,10 @@ static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, u
     /* by: and nearest: are keys too: one pass finds them and a candidate */
     bool cand = false;
     g_noarg_call = false;
+    ray_t* where = grouped ? NULL : dict_get(dict, "where");
+    const int scan_mode = grouped ? 0 : where ? 2 : 1;
+    g_scan_hoist = scan_mode;
+    g_scan_fx_ok = false;
     for (int64_t i = 0; i < nd; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if ((kid == rid[2] && !grouped) || kid == rid[6]) return NULL;
@@ -74284,6 +74433,7 @@ static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, u
     /* a helper is called, with or without arguments, or a running builtin:
      * a keyless select's helper may be an if of one value, run as written
      * in place (#2179) */
+    g_scan_hoist = 0;
     if ((cand || g_noarg_call) && !grouped && done && (*done = select_if_twins(dict, tbl, plan))) return NULL;
     if (!cand) return NULL;
 
@@ -74299,8 +74449,10 @@ static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, u
     ray_t* src = NULL;
     ray_t** cols = NULL;
     int64_t ncalls = 0, ncols = 0;
+    bool where_checked = false;
+    g_scan_hoist = scan_mode;
+    for (int64_t i = 0; i < nd; i++) xs[i] = NULL;
     for (int64_t i = 0; i < nd; i++) {
-        xs[i] = NULL;
         if (select_clause_key(rid, sym_cell_runtime_id(keys, i)) || !vs[i] || vs[i]->type != RAY_LIST) continue;
         /* grouped, an output each group evaluates as its direct call is
          * left where it stands (select_grouped_running_needed, #2358) */
@@ -74308,6 +74460,7 @@ static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, u
         ray_t* x = query_inline_helpers(vs[i], tbl);
         if (!x || RAY_IS_ERR(x)) { engine = x ? x : ray_error("oom", NULL); goto out; }
         xs[i] = x;
+        g_scan_fx_ok = scan_mode == 2 && select_scan_fx_ok(keys, xs, vs, i, tbl, where);
         /* grouped, a walk may take the calls under one it leaves */
         ncalls += grouped ? query_count_running_all(x, tbl, true, 0) : query_count_running(x, tbl, false, 0);
     }
@@ -74315,13 +74468,14 @@ static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, u
 
     /* a walk's calls and their names, then every call evaluated so far,
      * its column, and the calls left where they stand */
-    ray_t** calls = (ray_t**)scratch_alloc(&hdr2, (size_t)ncalls * (4 * sizeof(ray_t*) + sizeof(int64_t) + sizeof(bool)));
+    ray_t** calls = (ray_t**)scratch_alloc(&hdr2, (size_t)ncalls * (4 * sizeof(ray_t*) + sizeof(int64_t) + 2 * sizeof(bool)));
     if (!calls) { engine = ray_error("oom", NULL); goto out; }
     int64_t* syms = (int64_t*)(calls + ncalls);
     ray_t** first = (ray_t**)(syms + ncalls);
     cols = first + ncalls;
     ray_t** excl = cols + ncalls;
     bool* inagg = (bool*)(excl + ncalls);
+    bool* ordered = inagg + ncalls;
     int64_t nexcl = 0;
     if (table_has_parted_columns(tbl)) {
         src = parted_flatten_read_cols(dict, tbl, false, NULL);
@@ -74333,9 +74487,10 @@ static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, u
      * again, taking the calls in their arguments; each walk leaves one
      * more call, so the walks end. */
     for (;;) {
+        g_scan_hoist = scan_mode;
         h = (run_hoist_t){ .tbl = tbl, .src = src, .keys = keys, .calls = calls,
                            .syms = syms, .cap = ncalls, .grouped = grouped,
-                           .excl = excl, .nexcl = nexcl, .inagg = inagg };
+                           .excl = excl, .nexcl = nexcl, .inagg = inagg, .ordered = ordered };
         /* An output sees the outputs before it under their names; a call that
          * reads such a name cannot run over the source table.  Keyless that
          * stops the hoist; grouped only that call stays where it stands, and
@@ -74352,6 +74507,7 @@ static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, u
             int64_t before = h.n;
             ray_t* nv = NULL;
             if (x) {
+                g_scan_fx_ok = scan_mode == 2 && select_scan_fx_ok(keys, xs, vs, i, tbl, where);
                 nv = query_hoist_running(x, &h, 0);
                 if (!nv || RAY_IS_ERR(nv)) { ray_release(engine); engine = nv ? nv : ray_error("oom", NULL); goto out; }
             }
@@ -74378,13 +74534,39 @@ static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, u
         if (rebound && !h.full) { ray_release(engine); engine = NULL; continue; }
         if (h.full || h.n == 0) break;
         int64_t left = nexcl;
+        g_scan_hoist = 0;   /* the calls run: a query in them plans its own */
+        /* the other calls first: one that fails sends the select back to
+         * its plan before an output's scan of a column under where: has run
+         * (select_scan_fx_ok), those then in output order, each error the
+         * select's, an effect in the function or not (#3423) */
+        for (int pass = 0; pass < 2 && !h.full; pass++)
         for (int64_t j = 0; j < h.n; j++) {
+            bool fx = !grouped && h.ordered[j];
+            if (fx != (pass == 1)) continue;
+            /* the where: such a scan waits on: its error is the select's,
+             * raised by the plan before any such call runs */
+            if (RAY_UNLIKELY(fx) && !where_checked) {
+                where_checked = true;
+                ray_t* w = where ? eval_expr_whole_column_impl(where, src) : NULL;
+                if (w && RAY_IS_ERR(w)) {
+                    ray_error_free(w);
+                    if (__VM->raise_val) { ray_release(__VM->raise_val); __VM->raise_val = NULL; }
+                    if (__VM->return_val) { ray_release(__VM->return_val); __VM->return_val = NULL; }
+                    ray_clear_error_trace();
+                    ray_error_clear();
+                    h.full = true;
+                    break;
+                }
+                if (w) ray_release(w);
+            }
             int64_t f = 0;
             while (f < ncols && first[f] != h.calls[j]) f++;
             if (f < ncols) continue;                    /* evaluated by an earlier walk */
             if (ncols >= ncalls) { h.full = true; break; }   /* not reached: ncalls bounds them */
-            /* the same call spelled again shares its column */
-            for (f = 0; f < ncols && !query_expr_same(first[f], h.calls[j], 0); f++) {}
+            /* the same call spelled again shares its column; one with an
+             * effect runs where it is written */
+            for (f = 0; !fx && f < ncols && !query_expr_same(first[f], h.calls[j], 0); f++) {}
+            if (fx) f = ncols;
             if (f < ncols) {
                 first[ncols] = h.calls[j];
                 cols[ncols] = cols[f];
@@ -74403,13 +74585,28 @@ static ray_t* select_plan_running_where(ray_t* dict, ray_t* tbl, bool grouped, u
                 for (int64_t r = 1; r < col->len && one; r++) one = cs[r] && cs[r]->type == ct;
                 if (one) col = list_to_typed_vec(col, (int8_t)-ct);
             }
+            /* such a scan has run, once, as the direct call over the whole
+             * column: its error is the select's, raised as it stands, and
+             * its cells, of any type, are its column (#3423) */
+            if (RAY_UNLIKELY(fx)) {
+                if (!col || RAY_IS_ERR(col)) { ray_release(engine); engine = col ? col : ray_error("oom", NULL); goto out; }
+                if (col->len != nrows || !(ray_is_vec(col) || col->type == RAY_LIST)) {
+                    ray_release(col); ray_release(engine);
+                    engine = ray_error("length", "select: scan of a column gave another count of values than rows");
+                    goto out;
+                }
+                first[ncols] = h.calls[j];
+                cols[ncols++] = col;
+                continue;
+            }
             first[ncols] = h.calls[j];
             cols[ncols] = NULL;
             bool ruled_out = false;
             for (int64_t i = 0; col && col->type == RAY_LIST && i < nd && !ruled_out; i++)
                 ruled_out = query_call_ruled_out(xs[i], h.calls[j], tbl, false);
             if (col && !RAY_IS_ERR(col) && col->len == nrows &&
-                (col->type == RAY_LIST ? query_call_shifts(h.calls[j]) && !ruled_out : ray_is_vec(col))) {
+                (col->type == RAY_LIST ? (query_call_shifts(h.calls[j]) || query_scan_reads_rows(h.calls[j], tbl)) && !ruled_out
+                                       : ray_is_vec(col))) {
                 cols[ncols++] = col;
                 continue;
             }
@@ -88002,7 +88199,10 @@ by_dict_done:
                                      (!expr_sj && (select_fallback_bulk_minmax(expr, tbl, nrows) ||
                                                    (!(nrows == 0 && (expr_reads_group_whole(expr, tbl) ||
                                                                      helper_reads_group_whole(expr, tbl))) &&
-                                                    (is_whole_column_projection(expr, tbl) || nested_whole))));
+                                                    (is_whole_column_projection(expr, tbl) || nested_whole)))) ||
+                                     /* a scan of a column, keyless: once over the
+                                      * column, in output order (#3423) */
+                                     (!where_expr && RAY_UNLIKELY(query_scan_reads_rows(expr, tbl)));
                     /* a helper whose value is a whole enlist of one-value
                      * operands, (enlist (fold + x)): one element, as written
                      * alone, spread beside rows (#2221) */
@@ -88233,6 +88433,14 @@ by_dict_done:
                             if (!whole_verb && !(nrows == 0 && (expr_reads_group_whole(expr, eval_tbl) ||
                                                                 helper_reads_group_whole(expr, eval_tbl)))) {
                                 whole_verb = is_whole_column_projection(expr, eval_tbl);
+                                /* a scan of an earlier output, a column only
+                                 * the evaluation table has: once over it, in
+                                 * output order, as the direct call.  Under
+                                 * where: the hoist reads the whole table; the
+                                 * kept rows alone would give another value, so
+                                 * it stays (#3423) */
+                                if (!whole_verb && !where_expr && RAY_UNLIKELY(query_scan_reads_rows(expr, eval_tbl)))
+                                    whole_verb = 1;
                                 /* an `if` the same for every row whose arm
                                  * is such a projection: that arm (#2522).
                                  * Only on this keyless route: a select with
