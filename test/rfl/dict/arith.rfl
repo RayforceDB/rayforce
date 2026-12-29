@@ -143,3 +143,69 @@
 (set da_ta (read-value "(dict [a b] [1 2])"))
 (set da_tb (read-value "(dict [a b] [3 4])"))
 (identical (sum (list da_ta da_tb)) (+ da_ta da_tb)) -- true
+
+;; Typed-vector mixed partial alignment exercises dict_partial_numeric directly.
+(set da_tmxl (read-value "(dict [a b] [1 2])"))
+(set da_tmxr (read-value "(dict [b c] [3.5 4.5])"))
+(type (value da_tmxl)) -- 'I64
+(type (value da_tmxr)) -- 'F64
+(set da_tmxres (+ da_tmxl da_tmxr))
+(type (at da_tmxres 'a)) -- 'i64
+(type (at da_tmxres 'b)) -- 'f64
+(type (at da_tmxres 'c)) -- 'f64
+(at da_tmxres 'a) -- 1
+(at da_tmxres 'b) -- 5.5
+(at da_tmxres 'c) -- 4.5
+(set da_ti16l (read-value "(dict [a b] [1h 2h])"))
+(set da_ti16r (read-value "(dict [b] [3h])"))
+(type (value da_ti16l)) -- 'I16
+(type (value da_ti16r)) -- 'I16
+(set da_ti16res (+ da_ti16l da_ti16r))
+(type (at da_ti16res 'a)) -- 'i64
+(type (at da_ti16res 'b)) -- 'i16
+
+;; Dictionary constants inside computed sums map row-wise.
+(set da_qt (table [g d] (list [1 1 2] (list {a:1} {a:2} {b:3}))))
+(set da_tk {a:5})
+(at (xasc (select {s: (sum (+ d da_tk)) from: da_qt by: g}) 'g) 's) -- (list {a:13} {b:3 a:5})
+(at (select {s: (sum (+ d da_tk)) from: da_qt}) 's) -- (list {a:18 b:3})
+(at (xasc (select {s: (sum (+ da_tk d)) from: da_qt by: g}) 'g) 's) -- (list {a:13} {a:5 b:3})
+(at (xasc (select {s: (sum (+ d {a:5})) from: da_qt by: g}) 'g) 's) -- (list {a:13} {b:3 a:5})
+(at (select {s: (sum (+ d da_tk)) from: da_qt where: (== g 1) by: g}) 's) -- (list {a:13})
+
+;; Filtered projections must not evaluate discarded dictionary rows.
+(set da_ft (table [g d e] (list [1 2] (list {a:[1 2]} {a:[1 2 3]}) (list {a:[3 4]} {a:[3 4]}))))
+(at (select {s: (+ d e) from: da_ft where: (== g 1)}) 's) -- (list {a:[4 6]})
+(set da_ftk (table [g d e] (list [1 2] (list {a:1} (dict [1] [2])) (list {a:3} {a:4}))))
+(at (select {s: (+ d e) from: da_ftk where: (== g 1)}) 's) -- (list {a:4})
+
+;; Nullable dictionary column dispatch does not depend on row 0.
+(set da_nt (table [g d] (list [1 2] (list {a:1} 0Nl))))
+(at (select {s: (+ d 1) from: da_nt}) 's) -- (list {a:2} 0Nl)
+(at (select {s: (+ d 1) from: (reverse da_nt)}) 's) -- (list 0Nl {a:2})
+(at (select {s: (+ d 1) from: (reverse da_nt) where: (== g 1)}) 's) -- (list {a:2})
+(at (select {s: (+ d 1) from: da_nt where: (== g 2)}) 's) -- (list 0Nl)
+
+;; Reordered typed dictionaries keep typed values in sum (matching +).
+(set da_ra (read-value "(dict [a b] [1 2])"))
+(set da_rb (read-value "(dict [b a] [3 4])"))
+(identical (+ da_ra da_rb) (sum (list da_ra da_rb))) -- true
+(wsum (value (sum (list da_ra da_rb))) [1 2]) -- 15.0
+
+;; Aligned typed dictionary sum uses bulk vector arithmetic (not per-key boxing).
+(set da_aln_body (fold concat "" (map (fn [x] (concat (as 'str x) " ")) (til 2000))))
+(set da_aln_text (concat "(dict [" (concat da_aln_body (concat "] [" (concat da_aln_body "])")))))
+(set da_aln_a (read-value da_aln_text))
+(set da_aln_b (read-value da_aln_text))
+(type (value da_aln_a)) -- 'I64
+(identical (sum (list da_aln_a da_aln_b)) (+ da_aln_a da_aln_b)) -- true
+(< (at (.mem.ts (sum (list da_aln_a da_aln_b))) 'alloc-count) 200) -- true
+
+;; Empty dict beside narrow aligned typed dict still promotes like +.
+(identical (sum (list (dict [] []) da_ti16l)) (+ (dict [] []) da_ti16l)) -- true
+
+;; Singleton validation memoizes shared nested dictionaries (depth 22).
+(set da_s22 (fold (fn [d i] (dict [a b] (list d d))) {x:1} (til 22)))
+(identical (sum (list da_s22)) da_s22) -- true
+(set da_bad22 (fold (fn [d i] (dict [a b] (list d d))) {x:"bad"} (til 22)))
+(sum (list da_bad22)) !- type

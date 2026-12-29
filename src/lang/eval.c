@@ -3827,6 +3827,7 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
     if ((fn == ray_add_fn || fn == ray_sub_fn || fn == ray_mul_fn ||
          fn == ray_div_fn || fn == ray_idiv_fn || fn == ray_mod_fn) &&
         left && right && !RAY_IS_ERR(left) && !RAY_IS_ERR(right) &&
+        left->type != RAY_LIST && right->type != RAY_LIST &&
         (left->type == RAY_DICT || right->type == RAY_DICT))
         return fn(left, right);
     if (fn == ray_eq_fn && left && right && !RAY_IS_ERR(left) && !RAY_IS_ERR(right) &&

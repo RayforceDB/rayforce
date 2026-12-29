@@ -26,6 +26,7 @@
 #include "ops/internal.h"
 #include "ops/idxop.h"   /* RAY_IDX_CHUNK_ZONE fast path for min/max */
 #include "ops/colbind.h"   /* ray_col_bind_declines: column-reference lazies */
+#include "ops/walkmemo.h"  /* memoized validation for shared nested dicts */
 #include "store/enccol.h"  /* directory twins of the zone answers */
 #include "store/encw.h"    /* ray_encw_type_summable */
 #include "mem/heap.h"
@@ -1029,8 +1030,9 @@ static ray_t* sum_list_cell_error(ray_t* el) {
 }
 
 /* Validate recursively that a singleton dictionary's values are summable
- * without invoking arithmetic (preserving narrow element types). */
-static ray_t* dict_sum_value_ok(ray_t* v, int depth) {
+ * without invoking arithmetic (preserving narrow element types). Memoize
+ * shared containers so DAG-shared children are validated once. */
+static ray_t* dict_sum_value_ok(ray_t* v, int depth, ray_walk_memo_t* memo) {
     if (depth > 1024)
         return ray_error("limit", "sum: dictionary nesting too deep");
     if (!v)
@@ -1040,14 +1042,28 @@ static ray_t* dict_sum_value_ok(ray_t* v, int depth) {
     if (agg_numeric_flat_type(v->type) || v->type == RAY_DATE ||
         v->type == RAY_TIME || v->type == RAY_TIMESTAMP || v->type == RAY_TIMESPAN)
         return NULL;
-    if (v->type == RAY_DICT)
-        return dict_sum_value_ok(ray_dict_vals(v), depth + 1);
+    if (v->type == RAY_DICT) {
+        if (memo && ray_wm_shared(v)) {
+            uint64_t seen = 0;
+            if (ray_wm_get(memo, v, NULL, 1, &seen)) return NULL;
+        }
+        ray_t* err = dict_sum_value_ok(ray_dict_vals(v), depth + 1, memo);
+        if (!err && memo && ray_wm_shared(v))
+            (void)ray_wm_put(memo, v, NULL, 1, 1);
+        return err;
+    }
     if (v->type == RAY_LIST) {
+        if (memo && ray_wm_shared(v)) {
+            uint64_t seen = 0;
+            if (ray_wm_get(memo, v, NULL, 1, &seen)) return NULL;
+        }
         ray_t** items = (ray_t**)ray_data(v);
         for (int64_t i = 0; i < v->len; i++) {
-            ray_t* err = dict_sum_value_ok(items[i], depth + 1);
+            ray_t* err = dict_sum_value_ok(items[i], depth + 1, memo);
             if (err) return err;
         }
+        if (memo && ray_wm_shared(v))
+            (void)ray_wm_put(memo, v, NULL, 1, 1);
         return NULL;
     }
     return ray_error("type", "sum: cannot add %s", ray_type_name(v->type));
@@ -1060,11 +1076,13 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
     int8_t type = 0;
     bool all_typed = true;
     bool all_aligned = true;
+    bool all_same_len = true;
+    bool has_empty = false;
     ray_t* first_k = NULL;
     for (int64_t i = 0; i < n; i++) {
         ray_t* k = ray_dict_keys(dicts[i]);
         ray_t* v = ray_dict_vals(dicts[i]);
-        if (k->len == 0) continue;
+        if (k->len == 0) { has_empty = true; continue; }
         bool is_typed = agg_numeric_flat_type(v->type);
         if ((k->type != RAY_I64 && k->type != RAY_SYM) ||
             (type && k->type != type) ||
@@ -1074,10 +1092,11 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
         if (!is_typed) all_typed = false;
         if (!first_k) {
             first_k = k;
-        } else if (all_aligned) {
+        } else {
             if (k->len != first_k->len) {
+                all_same_len = false;
                 all_aligned = false;
-            } else {
+            } else if (all_aligned) {
                 ray_t* same = ray_identical_fn(first_k, k);
                 if (!same || RAY_IS_ERR(same)) {
                     if (same) ray_error_free(same);
@@ -1093,6 +1112,34 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
         total += k->len;
     }
     if (!total) return NULL;
+    if (all_typed && all_aligned) {
+        ray_t* acc = NULL;
+        ray_t zero = {.type = -RAY_I64, .i64 = 0};
+        for (int64_t i = 0; i < n; i++) {
+            ray_t* k = ray_dict_keys(dicts[i]);
+            if (k->len == 0) continue;
+            ray_t* v = ray_dict_vals(dicts[i]);
+            if (!acc) {
+                ray_retain(v);
+                acc = v;
+            } else {
+                ray_t* next = atomic_map_binary_op(ray_add_fn, OP_ADD, acc, v);
+                ray_release(acc);
+                if (!next || RAY_IS_ERR(next))
+                    return next ? next : ray_error("oom", NULL);
+                acc = next;
+            }
+        }
+        if (has_empty && acc) {
+            ray_t* promoted = atomic_map_binary_op(ray_add_fn, OP_ADD, acc, &zero);
+            ray_release(acc);
+            if (!promoted || RAY_IS_ERR(promoted))
+                return promoted ? promoted : ray_error("oom", NULL);
+            acc = promoted;
+        }
+        ray_retain(first_k);
+        return ray_dict_new(first_k, acc);
+    }
     ray_t* keys = type == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W64, total)
                                  : ray_vec_new(RAY_I64, total);
     if (!keys || RAY_IS_ERR(keys)) return keys ? keys : ray_error("oom", NULL);
@@ -1185,7 +1232,7 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
         ray_release(vals);
         return err;
     }
-    if (all_typed && all_aligned) {
+    if (all_typed && all_same_len && keys->len == first_k->len) {
         ray_t* narrow = ray_atoms_uniform_vec(output_vals, vals->len);
         if (narrow && !RAY_IS_ERR(narrow)) {
             ray_release(vals);
@@ -1204,7 +1251,10 @@ static ray_t* sum_dict_list(ray_t** e, int64_t n) {
                              e[i] ? ray_type_name(e[i]->type) : "null");
     }
     if (n == 1) {
-        ray_t* err = dict_sum_value_ok(e[0], 0);
+        ray_walk_memo_t memo = { 0 };
+        bool began = ray_wm_begin(&memo);
+        ray_t* err = dict_sum_value_ok(e[0], 0, began ? &memo : NULL);
+        if (began) ray_wm_end(&memo);
         if (err) return err;
         ray_retain(e[0]);
         return e[0];

@@ -6787,10 +6787,136 @@ static ray_t* exec_binary_odd_operands(ray_op_t* op, ray_t* lhs, ray_t* rhs,
     return ray_error("type", by ? "cannot %s %s by %s" : "cannot %s %s and %s", verb, ln, rn);
 }
 
-static bool ew_dict_list(ray_t* value) {
-    if (value->type != RAY_LIST) return false;
+static bool ew_list_has_dict(ray_t* value) {
+    if (!value || value->type != RAY_LIST) return false;
     ray_t** cells = ray_data(value);
-    return value->len > 0 && cells[0] && cells[0]->type == RAY_DICT;
+    for (int64_t i = 0; i < value->len; i++) {
+        if (cells[i] && cells[i]->type == RAY_DICT) return true;
+    }
+    return false;
+}
+
+static bool ew_has_dict(ray_t* lhs, ray_t* rhs) {
+    return lhs->type == RAY_DICT || rhs->type == RAY_DICT ||
+           ew_list_has_dict(lhs) || ew_list_has_dict(rhs);
+}
+
+static ray_t* ew_dict_binary(ray_graph_t* g, ray_op_t* op, ray_binary_fn fn,
+                             ray_t* lhs, ray_t* rhs) {
+    bool l_col = lhs->type == RAY_LIST ||
+                 (lhs->type > 0 && lhs->type != RAY_DICT && lhs->type != RAY_TABLE);
+    bool r_col = rhs->type == RAY_LIST ||
+                 (rhs->type > 0 && rhs->type != RAY_DICT && rhs->type != RAY_TABLE);
+    if (l_col && r_col && lhs->len != rhs->len)
+        return ray_error("length",
+                         "expr eval: binary op operand lengths must match, got %lld and %lld",
+                         (long long)lhs->len, (long long)rhs->len);
+    int64_t len = l_col ? lhs->len : (r_col ? rhs->len : 0);
+    ray_t* sel = xbar_row_domain(g, len);
+    if (!sel)
+        return atomic_map_binary_op(fn, op->opcode, lhs, rhs);
+
+    ray_rowsel_t* sm = ray_rowsel_meta(sel);
+    int64_t pass = sm->total_pass;
+    ray_t* out = ray_list_new(len);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    ray_t* pad = ray_i64(NULL_I64);
+    if (!pad || RAY_IS_ERR(pad)) {
+        ray_release(out);
+        return pad ? pad : ray_error("oom", NULL);
+    }
+    ray_t** out_cells = (ray_t**)ray_data(out);
+    if (pass == 0) {
+        for (int64_t r = 0; r < len; r++) {
+            ray_retain(pad);
+            out_cells[r] = pad;
+        }
+        out->len = len;
+        ray_release(pad);
+        return out;
+    }
+
+    ray_t* idx_vec = ray_vec_new(RAY_I64, pass);
+    if (!idx_vec || RAY_IS_ERR(idx_vec)) {
+        ray_release(pad);
+        ray_release(out);
+        return idx_vec ? idx_vec : ray_error("oom", NULL);
+    }
+    int64_t* sel_rows = (int64_t*)ray_data(idx_vec);
+    const uint8_t* fl = ray_rowsel_flags(sel);
+    const uint32_t* off = ray_rowsel_offsets(sel);
+    const uint16_t* ix = ray_rowsel_idx(sel);
+    int64_t written = 0;
+    for (uint32_t seg = 0; seg < sm->n_segs && written < pass; seg++) {
+        int64_t s0 = (int64_t)seg * RAY_MORSEL_ELEMS;
+        int64_t se = s0 + RAY_MORSEL_ELEMS < len ? s0 + RAY_MORSEL_ELEMS : len;
+        uint8_t f = fl[seg];
+        if (f == RAY_SEL_ALL) {
+            for (int64_t r = s0; r < se; r++) sel_rows[written++] = r;
+        } else if (f == RAY_SEL_MIX) {
+            for (uint32_t k = off[seg]; k < off[seg + 1]; k++) {
+                int64_t r = s0 + ix[k];
+                if (r >= se) break;
+                sel_rows[written++] = r;
+            }
+        }
+    }
+    idx_vec->len = written;
+
+    ray_t* lhs_sub = l_col ? ray_at_fn(lhs, idx_vec) : lhs;
+    if (!lhs_sub || RAY_IS_ERR(lhs_sub)) {
+        ray_release(idx_vec);
+        ray_release(pad);
+        ray_release(out);
+        return lhs_sub ? lhs_sub : ray_error("oom", NULL);
+    }
+    ray_t* rhs_sub = r_col ? ray_at_fn(rhs, idx_vec) : rhs;
+    if (!rhs_sub || RAY_IS_ERR(rhs_sub)) {
+        if (l_col) ray_release(lhs_sub);
+        ray_release(idx_vec);
+        ray_release(pad);
+        ray_release(out);
+        return rhs_sub ? rhs_sub : ray_error("oom", NULL);
+    }
+    ray_t* res_sub = atomic_map_binary_op(fn, op->opcode, lhs_sub, rhs_sub);
+    if (l_col) ray_release(lhs_sub);
+    if (r_col) ray_release(rhs_sub);
+    if (!res_sub || RAY_IS_ERR(res_sub)) {
+        ray_release(idx_vec);
+        ray_release(pad);
+        ray_release(out);
+        return res_sub ? res_sub : ray_error("oom", NULL);
+    }
+
+    memset(out_cells, 0, (size_t)len * sizeof(ray_t*));
+    for (int64_t k = 0; k < written; k++) {
+        int alloc = 0;
+        ray_t* el = collection_elem(res_sub, k, &alloc);
+        if (!el || RAY_IS_ERR(el)) {
+            for (int64_t r = 0; r < len; r++) {
+                if (out_cells[r]) ray_release(out_cells[r]);
+            }
+            out->len = 0;
+            ray_release(res_sub);
+            ray_release(idx_vec);
+            ray_release(pad);
+            ray_release(out);
+            return el ? el : ray_error("oom", NULL);
+        }
+        if (!alloc) ray_retain(el);
+        out_cells[sel_rows[k]] = el;
+    }
+    for (int64_t r = 0; r < len; r++) {
+        if (!out_cells[r]) {
+            ray_retain(pad);
+            out_cells[r] = pad;
+        }
+    }
+    out->len = len;
+    ray_release(res_sub);
+    ray_release(idx_vec);
+    ray_release(pad);
+    return out;
 }
 
 static ray_binary_fn ew_arithmetic_fn(uint16_t opcode) {
@@ -6808,10 +6934,11 @@ static ray_binary_fn ew_arithmetic_fn(uint16_t opcode) {
 ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* rhs) {
     if (!lhs || RAY_IS_ERR(lhs)) return lhs;
     if (!rhs || RAY_IS_ERR(rhs)) return rhs;
-    if (RAY_UNLIKELY(lhs->type == RAY_LIST || rhs->type == RAY_LIST)) {
+    if (RAY_UNLIKELY(lhs->type == RAY_LIST || rhs->type == RAY_LIST ||
+                     lhs->type == RAY_DICT || rhs->type == RAY_DICT)) {
         ray_binary_fn fn = ew_arithmetic_fn(op->opcode);
-        if (fn && (ew_dict_list(lhs) || ew_dict_list(rhs)))
-            return atomic_map_binary_op(fn, op->opcode, lhs, rhs);
+        if (fn && ew_has_dict(lhs, rhs))
+            return ew_dict_binary(g, op, fn, lhs, rhs);
     }
     int8_t left_type = g->nodes[op->in_id[0]].out_type;
     int8_t right_type = g->nodes[op->in_id[1]].out_type;

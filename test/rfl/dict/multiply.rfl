@@ -53,3 +53,5 @@
 (count dm_rd) -- 4096
 (at dm_rd 10) -- 121
 (at dm_rd 4095) -- 16777216
+(< (at (.mem.ts (* dm_d dm_e)) 'alloc-count) 20000) -- true
+(< (at (.mem.ts (* dm_d dm_f)) 'alloc-count) 20000) -- true

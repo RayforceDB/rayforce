@@ -166,7 +166,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `ss` | Second (0 to 59) of a time or timestamp |
 | `stddev` | Sample standard deviation (Bessel-corrected; not an alias of `dev`); a vector of another type than numbers and temporals is a type error, empty or not |
 | `strlen` | Length of each string. `""` is the STR/SYM null: `strlen` maps it to a null length, `sum` and `avg` skip it, and the `avg` of an all-empty group is null |
-| `sum` | Sum of all elements |
+| `sum` | Sum of all elements, or key-aligned sum over a nonempty list of dictionaries |
 | `sums` | Running sum; nulls are skipped |
 | `sym-name` | Resolve integer sym IDs to symbols (passthrough for sym atoms) |
 | `tan` | Tangent, radians; returns f64 |
@@ -539,7 +539,7 @@ Aggregation functions reduce vectors to scalar values. Functions marked **aggr**
 
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
-| `sum` | unary | aggr | Sum of all elements | `(sum [1 2 3])` → `6` |
+| `sum` | unary | aggr | Sum of all elements, or key-aligned sum over a nonempty list of dictionaries | `(sum [1 2 3])` → `6` |
 | `prod` | unary | aggr | Product of all non-null numeric elements; empty/all-null returns `1` | `(prod [2 3 4])` → `24` |
 | `all` | unary | aggr | True if every non-null numeric element is truthy; empty/all-null returns `true` | `(all [1 2 3])` → `true` |
 | `any` | unary | aggr | True if any non-null numeric element is truthy; empty/all-null returns `false` | `(any [0 0 3])` → `true` |

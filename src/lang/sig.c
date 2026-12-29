@@ -112,7 +112,7 @@ static const ray_sig_entry_t sigs[] = {
      "Round to nearest integer"},
     /* aggregates over a vector */
     {"sum", "(sum <x: num, atom, vector or list>)",
-     "Sum of all elements"},
+     "Sum of all elements, or key-aligned sum over a nonempty list of dictionaries"},
     {"prod", "(prod <x: num, atom, vector or list>)",
      "Product of all non-null numeric elements; empty/all-null returns `1`"},
     {"avg", "(avg <x: num, atom, vector or list>)",
