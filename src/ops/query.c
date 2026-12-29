@@ -6553,10 +6553,12 @@ static _Thread_local bool g_inline_kept_running;
 static bool query_running_builtin(const ray_t* fn);
 static bool query_scan_reads_rows(ray_t* e, ray_t* tbl);
 /* Set by a keyless select's running hoist (select_plan_running_where)
- * while it walks its outputs: 1 without where:, 2 with one; 0 elsewhere,
- * where a scan of a column is no running call (query_scan_reads_rows,
- * #3423).  g_scan_fx_ok: the output walked may run a scan with an effect
- * in its function ahead of the plan (select_scan_fx_ok). */
+ * while it walks its outputs: 1 without where:, 2 with one; 3 by a grouped
+ * select's with a where: (and select_grouped_running_needed), where only an
+ * output that is such a scan alone is one (#3425); 0 elsewhere, where a
+ * scan of a column is no running call (query_scan_reads_rows, #3423).
+ * g_scan_fx_ok: the output walked may run a scan with an effect in its
+ * function ahead of the plan (select_scan_fx_ok). */
 static _Thread_local int g_scan_hoist;
 static _Thread_local bool g_scan_fx_ok;
 
@@ -74564,8 +74566,10 @@ static int query_running_call_kind_in(ray_t* e, ray_t* tbl, bool grouped, bool i
     if (!fn) return -1;
     if (query_running_builtin(fn)) return 1;
     /* keyless, in the running hoist, a scan of a column is a running fold
-     * of it (#3423); grouped and elsewhere it is read as before */
-    if (RAY_UNLIKELY(g_scan_hoist) && !grouped && fn->type == RAY_VARY && query_scan_reads_rows(e, tbl)) return 1;
+     * of it (#3423); grouped under where: too, an output alone
+     * (query_hoist_takes, #3425); elsewhere it is read as before */
+    if (RAY_UNLIKELY(g_scan_hoist) && (!grouped || g_scan_hoist == 3) && fn->type == RAY_VARY &&
+        query_scan_reads_rows(e, tbl)) return 1;
     if (!grouped && query_running_enters_form(fn)) return 0;
     if (fn->type == RAY_LAMBDA) {
         if (grouped && query_helper_call_hoists(e, tbl, fn)) return 1;
@@ -74597,9 +74601,14 @@ static inline int query_running_call_kind(ray_t* e, ray_t* tbl, bool grouped) {
  * column, no re-entry); under where: it is hoisted, the whole table's fold
  * the kept rows read, with an effect in its function too when nothing the
  * select runs before it can raise or act (g_scan_fx_ok).  One with an
- * effect anywhere else, in an if arm or another call, stays where it is. */
+ * effect anywhere else, in an if arm or another call, stays where it is.
+ * Grouped under where: (#3425) such a scan with no effect, an output alone,
+ * is hoisted as sums is: the whole table's fold, its kept rows split by
+ * group; one in another call, an aggregate's included, or with an effect,
+ * is read over the kept rows as before. */
 static inline bool query_hoist_takes(ray_t* e, ray_t* tbl, int depth) {
     if (RAY_LIKELY(!g_scan_hoist) || !query_scan_reads_rows(e, tbl)) return query_expr_effect_free(e);
+    if (g_scan_hoist == 3) return depth == 0 && query_expr_effect_free(e);
     if (depth == 0 && g_scan_hoist == 1) return false;
     if (query_expr_effect_free(e)) return true;
     return depth == 0 && g_scan_hoist == 2 && g_scan_fx_ok;
@@ -74649,8 +74658,10 @@ static bool query_may_run_form(ray_t* e, ray_t* tbl, int depth) {
      * looked into (query_inplace_running) */
     int k = depth > QUERY_MAX_NEST ? -1 : rw_if_kind(e, tbl) ? 0 : query_running_call_kind_in(e, tbl, false, false);
     /* a scan of a column an output is alone, without where:, is no call
-     * the hoist takes (query_hoist_takes) */
-    if (RAY_UNLIKELY(k > 0 && g_scan_hoist == 1 && depth == 0) && query_scan_reads_rows(e, tbl)) k = 0;
+     * the hoist takes, nor grouped one inside another call
+     * (query_hoist_takes) */
+    if (RAY_UNLIKELY(k > 0 && ((g_scan_hoist == 1 && depth == 0) || (g_scan_hoist == 3 && depth > 0))) &&
+        query_scan_reads_rows(e, tbl)) k = 0;
     if (k > 0) return true;
     if (k < 0) return false;
     ray_t** es = (ray_t**)ray_data(e);
@@ -74889,7 +74900,7 @@ static ray_t* select_plan_running_where_impl(ray_t* dict, ray_t* tbl, bool group
     bool cand = false;
     g_noarg_call = false;
     ray_t* where = grouped ? NULL : dict_get(dict, "where");
-    const int scan_mode = grouped ? 0 : where ? 2 : 1;
+    const int scan_mode = grouped ? (dict_get(dict, "where") ? 3 : 0) : where ? 2 : 1;
     g_scan_hoist = scan_mode;
     g_scan_fx_ok = false;
     for (int64_t i = 0; i < nd; i++) {
@@ -77325,7 +77336,7 @@ static bool select_agg_arg_group_local(ray_t* a, ray_t* tbl, bool running) {
  * ray_select_body) or a by: that is no column name.  Then every call of the select is hoisted, so all of
  * them see the whole table.  A select without a running call or a helper
  * call pays one walk of its outputs. */
-static bool select_grouped_running_needed(ray_t* dict, ray_t* tbl, ray_t* by_expr) {
+static bool select_grouped_running_needed_impl(ray_t* dict, ray_t* tbl, ray_t* by_expr) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
     if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return false;
@@ -77364,6 +77375,15 @@ static bool select_grouped_running_needed(ray_t* dict, ray_t* tbl, ray_t* by_exp
             all_dag = false;
     }
     return any_run && !all_dag;
+}
+/* Under where:, an output that is a scan of a column alone is a running
+ * call too (query_hoist_takes, #3425). */
+static bool select_grouped_running_needed(ray_t* dict, ray_t* tbl, ray_t* by_expr) {
+    int prev = g_scan_hoist;
+    g_scan_hoist = dict_get(dict, "where") ? 3 : 0;
+    bool r = select_grouped_running_needed_impl(dict, tbl, by_expr);
+    g_scan_hoist = prev;
+    return r;
 }
 
 /* May a where: on the group key of the select `dict` run on the groups after

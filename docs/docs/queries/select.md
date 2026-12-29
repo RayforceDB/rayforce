@@ -2418,13 +2418,34 @@ Everything else is read as before: a scan of no column, `(scan + [1 2 3])`,
 is that one collection in every row; a collection made per row,
 `(scan + (til v))` or `(scan + (list v w))`, is scanned per row; a scan of
 a LIST column scans each row's cell; a scan inside an aggregate,
-`(count (scan + v))`, is read by the aggregate; and under `by:` the answer
-is unchanged. Not yet covered: a function that reads a column itself,
+`(count (scan + v))`, is read by the aggregate; and under `by:` without
+`where:` the answer is unchanged. Not yet covered: a function that reads a column itself,
 `(fn [a b] (+ a b w))`; a scan whose function has an effect inside another
 call, `(+ 1 (scan f v))`; and under `where:`, a scan of an earlier output,
 `{v: (* v 10) s: (scan + v)}`, or one whose function has an effect after an
 output that computes, `{w: (+ v 1) s: (scan f v)}`. These still run row by
 row and raise `type`.
+
+Under `by:` and `where:`, such a scan that is an output on its own, with a
+function that has no effect, is a running call as `sums` is: the whole
+column's fold, rows the `where:` drops included, computed once, then the
+kept rows split by group, in the order the groups are first kept. Over `g`
+`[1 2 1 2]` and `v` `[1 2 3 4]` with `where: (> v 1)`, `(scan + v)` gives
+`[[3 10] [6]]`, the groups' parts of `[1 3 6 10]`, as `(sums v)` does;
+`(scan + 100 v)` gives `[[103 110] [106]]`. Before, it folded the kept rows
+alone and gave `[[2 9] [5]]`
+([#3425](https://github.com/RayforceDB/rayforce/issues/3425)). For that
+answer, select the kept rows first:
+
+```lisp
+(set t (table [g v] (list [1 2 1 2] [1 2 3 4])))
+(select {by: g s: (scan + v) from: t where: (> v 1)})                    ; s: [[3 10] [6]]
+(select {by: g s: (scan + v) from: (select {from: t where: (> v 1)})})   ; s: [[2 9] [5]]
+```
+
+A function with an effect, a scan inside another call or an aggregate,
+`(sum (scan + v))`, and a grouped select without `where:` read the rows as
+before.
 
 A helper whose one statement is a running call over its parameters is that
 running call, named or written in place: `((fn [x] (prior - x)) score)` and
