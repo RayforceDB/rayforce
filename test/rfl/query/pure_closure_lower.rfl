@@ -264,3 +264,47 @@
 (set pcl_dyn_if_len (fn [x] (let y (+ x 1)) (+ y (if (> x 0) 1 (+ x [1 2])))))
 (update {r: (pcl_dyn_if_len v) from: pcl_t3}) !- length
 (select {v: v from: pcl_t3 where: (> (pcl_dyn_if_len v) 0)}) !- length
+
+;; Lowering may start in an actual or a folded arm, and still owes eager errors.
+(set pcl_first (fn [x z] x))
+(update {r: (pcl_first (pcl_wrap_h v) (+ v [1 2])) from: pcl_t3}) !- length
+(update {r: (pcl_first v (+ (pcl_wrap_h v) [1 2])) from: pcl_t3}) !- length
+(select {v: v from: pcl_t3 where: (> (pcl_first (pcl_wrap_h v) (+ v [1 2])) 2)}) !- length
+(set pcl_bad_tail (fn [x] (let y (+ x 1)) (+ y 's)))
+(set pcl_bad_wrap (fn [x z] (pcl_bad_tail x)))
+(update {r: (pcl_bad_wrap v (+ v [1 2])) from: pcl_t3}) !- length
+(set pcl_bad_order (fn [x] (let y (+ x 1)) (+ (+ y [1 2]) 's)))
+(update {r: (pcl_bad_order v) from: pcl_t3}) !- length
+(set pcl_fold_arity (fn [x] (if (in (type x) ['i64 'I64]) (let y (+ x 1) (+ y 1)) 0)))
+(update {r: (pcl_fold_arity v) from: pcl_t3}) !- arity
+(set pcl_fold_name (fn [x] (if (in (type x) ['i64 'I64]) (+ x missing) 0)))
+(select {r: (pcl_fold_name v) from: pcl_t3}) !- name
+
+;; Constructor and cast recognition must respect captured bindings.
+(set pcl_range_clo (do (let list (fn [a b] [2 3])) (fn [x] (within x (list 1 2)))))
+(at (select {v: v from: pcl_t3 where: (pcl_range_clo v)}) 'v) -- [2 3]
+(set pcl_fractional (table [v] (enlist [1.5 2.5 3.5])))
+(set pcl_cast_clo (do (let F64 'I64) (fn [x] (as F64 x))))
+(at (select {v: v from: pcl_fractional where: (> (pcl_cast_clo v) 2.2)}) 'v) -- [3.5]
+(set pcl_quote_clo (do (let quote (fn [x] 'I64)) (fn [x] (as (quote 'F64) x))))
+(at (select {v: v from: pcl_fractional where: (> (pcl_quote_clo v) 2.2)}) 'v) -- [3.5]
+(set pcl_quote_sum (fn [x] (let y (+ x 1)) (+ y (quote x))))
+(set pcl_saved_quote quote)
+(set quote sums)
+(select {r: (pcl_quote_sum v) from: pcl_t3}) !- type
+(set quote pcl_saved_quote)
+
+;; Speculative branches must include validation of later conditions.
+(set pcl_if_chain (fn [x] (let y (+ x 1)) (+ y (if (> x 0) 1 (> (+ x [1 2]) 0) 2 3))))
+(at (select {r: (pcl_if_chain v) from: pcl_t3}) 'r) -- [3 4 5]
+
+;; The wrapper result is outside its argument ranges.
+(set pcl_cmp (fn [x] (let y (+ x 1)) (> y 1)))
+(set pcl_cond (fn [x] (let y (+ x 1)) (if (> y 1) y 0)))
+(set pcl_mod (fn [x] (let y (+ x 1)) (% y 2)))
+(set pcl_wrap_cmp (fn [x] (pcl_cmp x)))
+(set pcl_wrap_cond (fn [x] (pcl_cond x)))
+(set pcl_wrap_mod (fn [x] (pcl_mod x)))
+(< (at (.mem.ts (select {r: (pcl_wrap_cmp v) from: pcl_big_i})) 'alloc-count) 500) -- true
+(< (at (.mem.ts (select {r: (pcl_wrap_cond v) from: pcl_big_i})) 'alloc-count) 500) -- true
+(< (at (.mem.ts (select {r: (pcl_wrap_mod v) from: pcl_big_i})) 'alloc-count) 500) -- true
