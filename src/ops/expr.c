@@ -6787,18 +6787,47 @@ static ray_t* exec_binary_odd_operands(ray_op_t* op, ray_t* lhs, ray_t* rhs,
     return ray_error("type", by ? "cannot %s %s by %s" : "cannot %s %s and %s", verb, ln, rn);
 }
 
-static bool ew_list_has_dict(ray_t* value) {
+static bool ew_list_has_dict(ray_graph_t* g, ray_t* value) {
     if (!value || value->type != RAY_LIST) return false;
     ray_t** cells = ray_data(value);
+    ray_t* sel = xbar_row_domain(g, value->len);
+    if (sel) {
+        ray_rowsel_t* sm = ray_rowsel_meta(sel);
+        const uint8_t* fl = ray_rowsel_flags(sel);
+        const uint32_t* off = ray_rowsel_offsets(sel);
+        const uint16_t* ix = ray_rowsel_idx(sel);
+        bool all_null = true;
+        for (uint32_t seg = 0; seg < sm->n_segs; seg++) {
+            int64_t s0 = (int64_t)seg * RAY_MORSEL_ELEMS;
+            int64_t se = s0 + RAY_MORSEL_ELEMS < value->len ? s0 + RAY_MORSEL_ELEMS : value->len;
+            uint8_t f = fl[seg];
+            if (f == RAY_SEL_ALL) {
+                for (int64_t r = s0; r < se; r++) {
+                    ray_t* c = cells[r];
+                    if (c && c->type == RAY_DICT) return true;
+                    if (c && !(RAY_IS_NULL(c) || (ray_is_atom(c) && RAY_ATOM_IS_NULL(c)))) all_null = false;
+                }
+            } else if (f == RAY_SEL_MIX) {
+                for (uint32_t k = off[seg]; k < off[seg + 1]; k++) {
+                    int64_t r = s0 + ix[k];
+                    if (r >= se) break;
+                    ray_t* c = cells[r];
+                    if (c && c->type == RAY_DICT) return true;
+                    if (c && !(RAY_IS_NULL(c) || (ray_is_atom(c) && RAY_ATOM_IS_NULL(c)))) all_null = false;
+                }
+            }
+        }
+        if (!all_null) return false;
+    }
     for (int64_t i = 0; i < value->len; i++) {
         if (cells[i] && cells[i]->type == RAY_DICT) return true;
     }
     return false;
 }
 
-static bool ew_has_dict(ray_t* lhs, ray_t* rhs) {
+static bool ew_has_dict(ray_graph_t* g, ray_t* lhs, ray_t* rhs) {
     return lhs->type == RAY_DICT || rhs->type == RAY_DICT ||
-           ew_list_has_dict(lhs) || ew_list_has_dict(rhs);
+           ew_list_has_dict(g, lhs) || ew_list_has_dict(g, rhs);
 }
 
 static ray_t* ew_dict_binary(ray_graph_t* g, ray_op_t* op, ray_binary_fn fn,
@@ -6937,7 +6966,7 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
     if (RAY_UNLIKELY(lhs->type == RAY_LIST || rhs->type == RAY_LIST ||
                      lhs->type == RAY_DICT || rhs->type == RAY_DICT)) {
         ray_binary_fn fn = ew_arithmetic_fn(op->opcode);
-        if (fn && ew_has_dict(lhs, rhs))
+        if (fn && ew_has_dict(g, lhs, rhs))
             return ew_dict_binary(g, op, fn, lhs, rhs);
     }
     int8_t left_type = g->nodes[op->in_id[0]].out_type;

@@ -3804,8 +3804,6 @@ static bool map_memo_wanted_binary(ray_binary_fn fn, const ray_t* x) {
             if (g_map_memo.active) return ray_wm_rc(x) > 1;
             return ray_dict_vals((ray_t*)x)->type == RAY_LIST;
         }
-        if (x->type == RAY_LIST && !g_map_memo.active && x->len > 1)
-            return ray_wm_list_nested(x);
     }
     return false;
 }

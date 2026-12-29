@@ -219,3 +219,24 @@
 (identical (sum (list da_s22)) da_s22) -- true
 (set da_bad22 (fold (fn [d i] (dict [a b] (list d d))) {x:"bad"} (til 22)))
 (sum (list da_bad22)) !- type
+
+;; Grouped dict sums handle leading nulls and all-null groups via holistic OP_SUM.
+(set da_lnt (reverse (table [g d] (list [2 2 1] (list {a:2} {a:1} 0Nl)))))
+(at (xasc (select {s: (sum (+ d 1)) from: da_lnt by: g}) 'g) 's) -- (list 0 {a:5})
+(set da_allnt (reverse (table [g d] (list [2 1 1] (list {a:1} 0Nl 0Nl)))))
+(at (xasc (select {s: (sum (+ d 1)) from: da_allnt by: g}) 'g) 's) -- (list 0 {a:2})
+
+;; Filtered update skips discarded dictionary rows.
+(set da_upd (update {d: (+ d e) from: da_ft where: (== g 1)}))
+(at da_upd 'd) -- (list {a:[4 6]} {a:[1 2 3]})
+
+;; Failing grouped sum over ordinary non-dict LIST column stays cheap (no per-group fallback).
+(set da_nondict_s (map (fn [i] (enlist i)) (til 10000)))
+(set da_nondict_g (as 'I64 (map (fn [i] (- i (* 100 (div i 100)))) (til 10000))))
+(set da_nondict_t (table [g s] (list da_nondict_g da_nondict_s)))
+(select {x: (sum (+ s 1)) from: da_nondict_t by: g}) !- type
+(< (at (.mem.ts (try (select {x: (sum (+ s 1)) from: da_nondict_t by: g}) (fn [e] e))) 'alloc-count) 500) -- true
+(set da_nondict_s2 (concat (map (fn [i] (enlist i)) (til 9999)) (list 0Nl)))
+(set da_nondict_t2 (reverse (table [g s] (list da_nondict_g da_nondict_s2))))
+(select {x: (sum (+ s 1)) from: da_nondict_t2 by: g}) !- type
+(< (at (.mem.ts (try (select {x: (sum (+ s 1)) from: da_nondict_t2 by: g}) (fn [e] e))) 'alloc-count) 500) -- true
