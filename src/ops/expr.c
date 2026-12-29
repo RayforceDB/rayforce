@@ -4379,17 +4379,9 @@ static rowsel_builder_t* pred_sel_builders_alloc(int64_t nrows, ray_pool_t* pool
         (rowsel_builder_t*)ray_alloc_raw((size_t)n_builders * sizeof(rowsel_builder_t));
     if (!builders) return NULL;
 
-    if (par) {
-        for (uint32_t i = 0; i < n_builders; i++) {
-            int64_t s = (int64_t)i * grain;
-            int64_t e = s + grain;
-            if (e > nrows) e = nrows;
-            uint32_t segs = (uint32_t)((e - s + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS);
-            rowsel_builder_init(&builders[i], segs);
-        }
-    } else {
-        rowsel_builder_init(&builders[0], (uint32_t)n_segs);
-    }
+    /* no allocation here (a large table has thousands): each builder's
+     * arrays are allocated by its task, at its first kept row */
+    rowsel_builders_init(builders, n_builders, n_segs, par ? (uint32_t)RAY_DISPATCH_MORSELS : 0);
 
     *parallel       = par;
     *n_builders_out = n_builders;
@@ -4590,29 +4582,15 @@ ray_t* exec_pred_to_selection(ray_graph_t* g, ray_op_t* pred, int64_t nrows,
  * the segment's n bools. */
 static ray_t* refine_emit_mix(rowsel_builder_t* b, uint32_t seg, const uint16_t* ix, uint32_t cnt,
                               const uint8_t* res, int64_t n) {
-    b->seg_off[seg] = b->idx_len;
-    b->seg_flags[seg] = RAY_SEL_NONE;
-    b->seg_off[seg + 1] = b->idx_len;
-    if (b->idx_len + cnt > b->idx_cap) {
-        uint32_t newcap = b->idx_cap ? b->idx_cap : 8u;
-        while (newcap < b->idx_len + cnt) newcap *= 2u;
-        uint16_t* ni = (uint16_t*)ray_realloc_raw(b->idx, (size_t)newcap * sizeof(uint16_t));
-        if (!ni) return ray_error("oom", "refinement selection");
-        b->idx = ni;
-        b->idx_cap = newcap;
-    }
+    uint16_t keep[RAY_MORSEL_ELEMS];
     uint32_t pc = 0;
     for (uint32_t k = 0; k < cnt; k++) {
         if (ix[k] >= n)                 /* as gsel_range reports it */
             return ray_error("corrupt", "refinement: selection row %u past its segment", (unsigned)ix[k]);
-        if (!res || res[ix[k]]) b->idx[b->idx_len + pc++] = ix[k];
+        if (!res || res[ix[k]]) keep[pc++] = ix[k];
     }
-    b->total_pass += pc;
-    if (pc == 0) b->seg_flags[seg] = RAY_SEL_NONE;
-    else if ((int64_t)pc == n) b->seg_flags[seg] = RAY_SEL_ALL;   /* ALL contributes nothing to idx[] */
-    else { b->seg_flags[seg] = RAY_SEL_MIX; b->idx_len += pc; }
-    b->seg_off[seg + 1] = b->idx_len;
-    return NULL;
+    rowsel_emit_list(b, seg, keep, pc, n);
+    return b->oom ? ray_error("oom", "refinement selection") : NULL;
 }
 
 typedef struct {
@@ -4638,7 +4616,7 @@ static void expr_refine_task(expr_refine_ctx_t* c, uint32_t t) {
     if (ray_scan_fail_skip(c->fail, start)) {
         for (int64_t seg = s0; seg < s1; seg++) {      /* the builder still covers its segments */
             const uint32_t ls = (uint32_t)(seg - s0);
-            sb->seg_off[ls] = sb->idx_len; sb->seg_flags[ls] = RAY_SEL_NONE; sb->seg_off[ls + 1] = sb->idx_len;
+            rowsel_emit_uniform(sb, ls, 0, 0);
         }
         return;
     }
@@ -4663,10 +4641,7 @@ static void expr_refine_task(expr_refine_ctx_t* c, uint32_t t) {
         const uint8_t f = c->flags[seg];
         if (f == RAY_SEL_NONE || failed) {
             /* rowsel_emit_segment's NONE outcome without scanning n bools */
-            const uint32_t ls = seg - base_seg;
-            sb->seg_off[ls] = sb->idx_len;
-            sb->seg_flags[ls] = RAY_SEL_NONE;
-            sb->seg_off[ls + 1] = sb->idx_len;
+            rowsel_emit_uniform(sb, seg - base_seg, 0, n);
             continue;
         }
         const uint8_t* res = NULL;
@@ -4677,9 +4652,7 @@ static void expr_refine_task(expr_refine_ctx_t* c, uint32_t t) {
         if (err) { ray_scan_fail_note(c->fail, start, err); failed = true; res = NULL; }
         const uint32_t ls = seg - base_seg;
         if (!res) {
-            sb->seg_off[ls] = sb->idx_len;
-            sb->seg_flags[ls] = RAY_SEL_NONE;
-            sb->seg_off[ls + 1] = sb->idx_len;
+            rowsel_emit_uniform(sb, ls, 0, n);
             continue;
         }
         if (f == RAY_SEL_MIX) {
@@ -4725,8 +4698,7 @@ ray_t* exec_pred_refine_selection(ray_graph_t* g, ray_op_t* pred, ray_t* sel, bo
     const uint32_t n_builders = (uint32_t)(ntask > 0 ? ntask : 1);
     rowsel_builder_t* builders = (rowsel_builder_t*)ray_alloc_raw((size_t)n_builders * sizeof(rowsel_builder_t));
     if (!builders) return NULL;
-    for (uint32_t t = 0; t < n_builders; t++)
-        rowsel_builder_init(&builders[t], (uint32_t)(n_segs * (t + 1) / n_builders - n_segs * t / n_builders));
+    rowsel_builders_init(builders, n_builders, n_segs, 0);
     ray_scan_fail_t fail; ray_scan_fail_init(&fail);
     expr_enc_plan_t plan;
     expr_refine_ctx_t ctx = { .expr = &ex, .plan = expr_enc_plan_build(&ex, &plan),
@@ -6787,9 +6759,196 @@ static ray_t* exec_binary_odd_operands(ray_op_t* op, ray_t* lhs, ray_t* rhs,
     return ray_error("type", by ? "cannot %s %s by %s" : "cannot %s %s and %s", verb, ln, rn);
 }
 
+static bool ew_list_has_dict(ray_graph_t* g, uint32_t input, ray_t* value) {
+    if (!value || value->type != RAY_LIST) return false;
+    ray_t* sel = xbar_row_domain(g, value->len);
+    ray_op_ext_t* scan = g->nodes[input].opcode == OP_SCAN ? find_ext(g, input) : NULL;
+    int has_dict = scan ? ray_table_list_col_has_dict(g->table, scan->sym, value, !sel) : -1;
+    if (has_dict == 0) return false;
+    ray_t** cells = ray_data(value);
+    if (sel) {
+        ray_rowsel_t* sm = ray_rowsel_meta(sel);
+        const uint8_t* fl = ray_rowsel_flags(sel);
+        const uint32_t* off = ray_rowsel_offsets(sel);
+        const uint16_t* ix = ray_rowsel_idx(sel);
+        bool all_null = true;
+        for (uint32_t seg = 0; seg < sm->n_segs; seg++) {
+            int64_t s0 = (int64_t)seg * RAY_MORSEL_ELEMS;
+            int64_t se = s0 + RAY_MORSEL_ELEMS < value->len ? s0 + RAY_MORSEL_ELEMS : value->len;
+            uint8_t f = fl[seg];
+            if (f == RAY_SEL_ALL) {
+                for (int64_t r = s0; r < se; r++) {
+                    ray_t* c = cells[r];
+                    if (c && c->type == RAY_DICT) return true;
+                    if (c && !(RAY_IS_NULL(c) || (ray_is_atom(c) && RAY_ATOM_IS_NULL(c)))) all_null = false;
+                }
+            } else if (f == RAY_SEL_MIX) {
+                for (uint32_t k = off[seg]; k < off[seg + 1]; k++) {
+                    int64_t r = s0 + ix[k];
+                    if (r >= se) break;
+                    ray_t* c = cells[r];
+                    if (c && c->type == RAY_DICT) return true;
+                    if (c && !(RAY_IS_NULL(c) || (ray_is_atom(c) && RAY_ATOM_IS_NULL(c)))) all_null = false;
+                }
+            }
+        }
+        if (!all_null) return false;
+        /* An all-null selection falls back to the full column so that a
+         * dictionary elsewhere still determines the result's semantics. */
+        if (has_dict < 0 && scan)
+            has_dict = ray_table_list_col_has_dict(g->table, scan->sym, value, true);
+    }
+    if (has_dict >= 0) return has_dict != 0;
+    for (int64_t i = 0; i < value->len; i++) {
+        if (cells[i] && cells[i]->type == RAY_DICT) return true;
+    }
+    return false;
+}
+
+static bool ew_has_dict(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* rhs) {
+    return lhs->type == RAY_DICT || rhs->type == RAY_DICT ||
+           ew_list_has_dict(g, op->in_id[0], lhs) || ew_list_has_dict(g, op->in_id[1], rhs);
+}
+
+static ray_t* ew_dict_binary(ray_graph_t* g, ray_op_t* op, ray_binary_fn fn,
+                             ray_t* lhs, ray_t* rhs) {
+    bool l_col = lhs->type == RAY_LIST ||
+                 (lhs->type > 0 && lhs->type != RAY_DICT && lhs->type != RAY_TABLE);
+    bool r_col = rhs->type == RAY_LIST ||
+                 (rhs->type > 0 && rhs->type != RAY_DICT && rhs->type != RAY_TABLE);
+    if (l_col && r_col && lhs->len != rhs->len)
+        return ray_error("length",
+                         "expr eval: binary op operand lengths must match, got %lld and %lld",
+                         (long long)lhs->len, (long long)rhs->len);
+    int64_t len = l_col ? lhs->len : (r_col ? rhs->len : 0);
+    ray_t* sel = xbar_row_domain(g, len);
+    if (!sel)
+        return atomic_map_binary_op(fn, op->opcode, lhs, rhs);
+
+    ray_rowsel_t* sm = ray_rowsel_meta(sel);
+    int64_t pass = sm->total_pass;
+    ray_t* out = ray_list_new(len);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    ray_t* pad = ray_i64(NULL_I64);
+    if (!pad || RAY_IS_ERR(pad)) {
+        ray_release(out);
+        return pad ? pad : ray_error("oom", NULL);
+    }
+    ray_t** out_cells = (ray_t**)ray_data(out);
+    if (pass == 0) {
+        for (int64_t r = 0; r < len; r++) {
+            ray_retain(pad);
+            out_cells[r] = pad;
+        }
+        out->len = len;
+        ray_release(pad);
+        return out;
+    }
+
+    ray_t* idx_vec = ray_vec_new(RAY_I64, pass);
+    if (!idx_vec || RAY_IS_ERR(idx_vec)) {
+        ray_release(pad);
+        ray_release(out);
+        return idx_vec ? idx_vec : ray_error("oom", NULL);
+    }
+    int64_t* sel_rows = (int64_t*)ray_data(idx_vec);
+    const uint8_t* fl = ray_rowsel_flags(sel);
+    const uint32_t* off = ray_rowsel_offsets(sel);
+    const uint16_t* ix = ray_rowsel_idx(sel);
+    int64_t written = 0;
+    for (uint32_t seg = 0; seg < sm->n_segs && written < pass; seg++) {
+        int64_t s0 = (int64_t)seg * RAY_MORSEL_ELEMS;
+        int64_t se = s0 + RAY_MORSEL_ELEMS < len ? s0 + RAY_MORSEL_ELEMS : len;
+        uint8_t f = fl[seg];
+        if (f == RAY_SEL_ALL) {
+            for (int64_t r = s0; r < se; r++) sel_rows[written++] = r;
+        } else if (f == RAY_SEL_MIX) {
+            for (uint32_t k = off[seg]; k < off[seg + 1]; k++) {
+                int64_t r = s0 + ix[k];
+                if (r >= se) break;
+                sel_rows[written++] = r;
+            }
+        }
+    }
+    idx_vec->len = written;
+
+    ray_t* lhs_sub = l_col ? ray_at_fn(lhs, idx_vec) : lhs;
+    if (!lhs_sub || RAY_IS_ERR(lhs_sub)) {
+        ray_release(idx_vec);
+        ray_release(pad);
+        ray_release(out);
+        return lhs_sub ? lhs_sub : ray_error("oom", NULL);
+    }
+    ray_t* rhs_sub = r_col ? ray_at_fn(rhs, idx_vec) : rhs;
+    if (!rhs_sub || RAY_IS_ERR(rhs_sub)) {
+        if (l_col) ray_release(lhs_sub);
+        ray_release(idx_vec);
+        ray_release(pad);
+        ray_release(out);
+        return rhs_sub ? rhs_sub : ray_error("oom", NULL);
+    }
+    ray_t* res_sub = atomic_map_binary_op(fn, op->opcode, lhs_sub, rhs_sub);
+    if (l_col) ray_release(lhs_sub);
+    if (r_col) ray_release(rhs_sub);
+    if (!res_sub || RAY_IS_ERR(res_sub)) {
+        ray_release(idx_vec);
+        ray_release(pad);
+        ray_release(out);
+        return res_sub ? res_sub : ray_error("oom", NULL);
+    }
+
+    memset(out_cells, 0, (size_t)len * sizeof(ray_t*));
+    for (int64_t k = 0; k < written; k++) {
+        int alloc = 0;
+        ray_t* el = collection_elem(res_sub, k, &alloc);
+        if (!el || RAY_IS_ERR(el)) {
+            for (int64_t r = 0; r < len; r++) {
+                if (out_cells[r]) ray_release(out_cells[r]);
+            }
+            out->len = 0;
+            ray_release(res_sub);
+            ray_release(idx_vec);
+            ray_release(pad);
+            ray_release(out);
+            return el ? el : ray_error("oom", NULL);
+        }
+        if (!alloc) ray_retain(el);
+        out_cells[sel_rows[k]] = el;
+    }
+    for (int64_t r = 0; r < len; r++) {
+        if (!out_cells[r]) {
+            ray_retain(pad);
+            out_cells[r] = pad;
+        }
+    }
+    out->len = len;
+    ray_release(res_sub);
+    ray_release(idx_vec);
+    ray_release(pad);
+    return out;
+}
+
+static ray_binary_fn ew_arithmetic_fn(uint16_t opcode) {
+    switch (opcode) {
+    case OP_ADD: return ray_add_fn;
+    case OP_SUB: return ray_sub_fn;
+    case OP_MUL: return ray_mul_fn;
+    case OP_DIV: return ray_div_fn;
+    case OP_IDIV: return ray_idiv_fn;
+    case OP_MOD: return ray_mod_fn;
+    default: return NULL;
+    }
+}
+
 ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* rhs) {
     if (!lhs || RAY_IS_ERR(lhs)) return lhs;
     if (!rhs || RAY_IS_ERR(rhs)) return rhs;
+    if (RAY_UNLIKELY(lhs->type == RAY_LIST || rhs->type == RAY_LIST ||
+                     lhs->type == RAY_DICT || rhs->type == RAY_DICT)) {
+        ray_binary_fn fn = ew_arithmetic_fn(op->opcode);
+        if (fn && ew_has_dict(g, op, lhs, rhs))
+            return ew_dict_binary(g, op, fn, lhs, rhs);
+    }
     int8_t left_type = g->nodes[op->in_id[0]].out_type;
     int8_t right_type = g->nodes[op->in_id[1]].out_type;
     if (ew_date_time_pair(op->opcode, left_type, right_type)) {
@@ -6980,6 +7139,12 @@ ray_t* exec_elementwise_binary(ray_graph_t* g, ray_op_t* op, ray_t* lhs, ray_t* 
             return result;
         }
     }
+
+    /* An empty LIST has no dictionary cells to map. Keep the planner's
+     * arithmetic result type for empty arithmetic, including if conditions. */
+    if (len == 0 && (lhs->type == RAY_LIST || rhs->type == RAY_LIST) &&
+        ew_arithmetic_fn(op->opcode))
+        return result;
 
     /* Gate vector operands on the types the numeric loops can read.
      * Anything else (RAY_LIST from a legacy STRL splayed load, nested

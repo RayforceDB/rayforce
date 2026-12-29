@@ -1,0 +1,204 @@
+;; @also-unfused
+;; #3413. The outer sum consumes the arithmetic result once per kept row.
+(set t (table [v w] (list [1 2 3 4] [10 20 30 40])))
+(set empty (take t 0))
+(set H (fn [x] (+ 0 x)))
+(set J (fn [x] (+ 1 x)))
+
+(at (select {r: (wsum w v) from: t}) 'r) -- [300.0]
+(at (select {r: (sum (+ 0 (wsum w v))) from: t}) 'r) -- [1200.0]
+(at (select {r: (sum (+ 0 (wsum w v))) s: (sum v) from: t}) 'r) -- [1200.0]
+(at (select {r: (sum (+ 0 (wsum w v))) k: 7 from: t}) 'r) -- [1200.0]
+(select {r: (sum (+ 0 (wsum w v))) c: v from: t}) -- (table [r c] (list [1200.0 1200.0 1200.0 1200.0] [1 2 3 4]))
+(at (select {r: (sum (H (wsum w v))) from: t}) 'r) -- [1200.0]
+(at (select {r: (sum (H (wsum w v))) s: (sum v) from: t}) 'r) -- [1200.0]
+(at (select {r: (sum (H (wsum w v))) k: 7 from: t}) 'r) -- [1200.0]
+(select {r: (sum (H (wsum w v))) c: v from: t}) -- (table [r c] (list [1200.0 1200.0 1200.0 1200.0] [1 2 3 4]))
+(at (select {r: (sum (+ 1 (wsum w v))) from: t}) 'r) -- [1204.0]
+(at (select {r: (sum (+ 1 (wsum w v))) s: (sum v) from: t}) 'r) -- [1204.0]
+(at (select {r: (sum (+ 1 (wsum w v))) k: 7 from: t}) 'r) -- [1204.0]
+(select {r: (sum (+ 1 (wsum w v))) c: v from: t}) -- (table [r c] (list [1204.0 1204.0 1204.0 1204.0] [1 2 3 4]))
+(at (select {r: (sum (J (wsum w v))) from: t}) 'r) -- [1204.0]
+(at (select {r: (sum (J (wsum w v))) s: (sum v) from: t}) 'r) -- [1204.0]
+(at (select {r: (sum (J (wsum w v))) k: 7 from: t}) 'r) -- [1204.0]
+(select {r: (sum (J (wsum w v))) c: v from: t}) -- (table [r c] (list [1204.0 1204.0 1204.0 1204.0] [1 2 3 4]))
+
+(at (select {r: (wsum w v) from: t where: (> v 2)}) 'r) -- [250.0]
+(at (select {r: (sum (+ 0 (wsum w v))) from: t where: (> v 2)}) 'r) -- [500.0]
+(at (select {r: (sum (+ 0 (wsum w v))) s: (sum v) from: t where: (> v 2)}) 'r) -- [500.0]
+(at (select {r: (sum (+ 0 (wsum w v))) k: 7 from: t where: (> v 2)}) 'r) -- [500.0]
+(select {r: (sum (+ 0 (wsum w v))) c: v from: t where: (> v 2)}) -- (table [r c] (list [500.0 500.0] [3 4]))
+(at (select {r: (sum (H (wsum w v))) from: t where: (> v 2)}) 'r) -- [500.0]
+(at (select {r: (sum (H (wsum w v))) s: (sum v) from: t where: (> v 2)}) 'r) -- [500.0]
+(at (select {r: (sum (H (wsum w v))) k: 7 from: t where: (> v 2)}) 'r) -- [500.0]
+(select {r: (sum (H (wsum w v))) c: v from: t where: (> v 2)}) -- (table [r c] (list [500.0 500.0] [3 4]))
+(at (select {r: (sum (+ 1 (wsum w v))) from: t where: (> v 2)}) 'r) -- [502.0]
+(at (select {r: (sum (+ 1 (wsum w v))) s: (sum v) from: t where: (> v 2)}) 'r) -- [502.0]
+(at (select {r: (sum (+ 1 (wsum w v))) k: 7 from: t where: (> v 2)}) 'r) -- [502.0]
+(select {r: (sum (+ 1 (wsum w v))) c: v from: t where: (> v 2)}) -- (table [r c] (list [502.0 502.0] [3 4]))
+(at (select {r: (sum (J (wsum w v))) from: t where: (> v 2)}) 'r) -- [502.0]
+(at (select {r: (sum (J (wsum w v))) s: (sum v) from: t where: (> v 2)}) 'r) -- [502.0]
+(at (select {r: (sum (J (wsum w v))) k: 7 from: t where: (> v 2)}) 'r) -- [502.0]
+(select {r: (sum (J (wsum w v))) c: v from: t where: (> v 2)}) -- (table [r c] (list [502.0 502.0] [3 4]))
+
+(at (select {r: (wsum w v) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (+ 0 (wsum w v))) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (+ 0 (wsum w v))) s: (sum v) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (+ 0 (wsum w v))) k: 7 from: t where: (> v 9)}) 'r) -- [0.0]
+(count (select {r: (sum (+ 0 (wsum w v))) c: v from: t where: (> v 9)})) -- 0
+(at (select {r: (sum (H (wsum w v))) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (H (wsum w v))) s: (sum v) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (H (wsum w v))) k: 7 from: t where: (> v 9)}) 'r) -- [0.0]
+(count (select {r: (sum (H (wsum w v))) c: v from: t where: (> v 9)})) -- 0
+(at (select {r: (sum (+ 1 (wsum w v))) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (+ 1 (wsum w v))) s: (sum v) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (+ 1 (wsum w v))) k: 7 from: t where: (> v 9)}) 'r) -- [0.0]
+(count (select {r: (sum (+ 1 (wsum w v))) c: v from: t where: (> v 9)})) -- 0
+(at (select {r: (sum (J (wsum w v))) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (J (wsum w v))) s: (sum v) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (J (wsum w v))) k: 7 from: t where: (> v 9)}) 'r) -- [0.0]
+(count (select {r: (sum (J (wsum w v))) c: v from: t where: (> v 9)})) -- 0
+
+(at (select {r: (wsum w v) from: empty}) 'r) -- [0.0]
+(at (select {r: (sum (+ 0 (wsum w v))) from: empty}) 'r) -- [0.0]
+(at (select {r: (sum (+ 0 (wsum w v))) s: (sum v) from: empty}) 'r) -- [0.0]
+(at (select {r: (sum (+ 0 (wsum w v))) k: 7 from: empty}) 'r) -- [0.0]
+(count (select {r: (sum (+ 0 (wsum w v))) c: v from: empty})) -- 0
+(at (select {r: (sum (H (wsum w v))) from: empty}) 'r) -- [0.0]
+(at (select {r: (sum (H (wsum w v))) s: (sum v) from: empty}) 'r) -- [0.0]
+(at (select {r: (sum (H (wsum w v))) k: 7 from: empty}) 'r) -- [0.0]
+(count (select {r: (sum (H (wsum w v))) c: v from: empty})) -- 0
+(at (select {r: (sum (+ 1 (wsum w v))) from: empty}) 'r) -- [0.0]
+(at (select {r: (sum (+ 1 (wsum w v))) s: (sum v) from: empty}) 'r) -- [0.0]
+(at (select {r: (sum (+ 1 (wsum w v))) k: 7 from: empty}) 'r) -- [0.0]
+(count (select {r: (sum (+ 1 (wsum w v))) c: v from: empty})) -- 0
+(at (select {r: (sum (J (wsum w v))) from: empty}) 'r) -- [0.0]
+(at (select {r: (sum (J (wsum w v))) s: (sum v) from: empty}) 'r) -- [0.0]
+(at (select {r: (sum (J (wsum w v))) k: 7 from: empty}) 'r) -- [0.0]
+(count (select {r: (sum (J (wsum w v))) c: v from: empty})) -- 0
+
+;; A column-free pair can already be bound to a scalar in a projection.
+(select {r: (sum (+ 1 (wsum [10 20] [1 2]))) c: v from: t}) -- (table [r c] (list [204.0 204.0 204.0 204.0] [1 2 3 4]))
+(select {r: (sum (+ 1 (wsum [10 20] [1 2]))) c: v from: t where: (> v 2)}) -- (table [r c] (list [102.0 102.0] [3 4]))
+
+;; Reject a second broadcast of the two singleton inputs during binding.
+(select {r: (sum (+ 0 (wsum [2] [3]))) c: v from: t}) -- (table [r c] (list [24.0 24.0 24.0 24.0] [1 2 3 4]))
+(select {r: (sum (+ 0 (wsum [2] [3]))) c: v from: t where: (> v 2)}) -- (table [r c] (list [12.0 12.0] [3 4]))
+(select {r: (sum (+ 0 (wsum [2] [3]))) s: (+ 1 (sum v)) from: t}) -- (table [r s] (list [24.0] [11]))
+(at (select {r: (sum (+ (wsum w v) (wsum [2] [3]))) c: v from: t}) 'r) -- [1224.0 1224.0 1224.0 1224.0]
+;; Scalar inputs and unequal lengths keep the existing binding rules.
+(at (select {r: (sum (+ 0 (wsum 2 3))) c: v from: t}) 'r) -- [24.0 24.0 24.0 24.0]
+(at (select {r: (sum (+ 0 (wsum (+ 1 1) [3]))) c: v from: t}) 'r) -- [24.0 24.0 24.0 24.0]
+(at (select {r: (sum (+ 0 (wsum [2] [1 2 3 4]))) c: v from: t}) 'r) -- [20.0 20.0 20.0 20.0]
+(select {r: (sum (+ 0 (wsum [2] [3 4]))) c: v from: t}) !- length
+(select {r: (sum (+ 0 (wsum [a] [3]))) c: v from: t}) !- type
+
+;; The resolved builtin, including an alias. A local helper reduces once.
+(set W wsum)
+(at (select {r: (sum (* 2 (W w v))) k: 7 from: t}) 'r) -- [2400.0]
+((fn [wsum] (at (select {r: (sum (+ 0 (wsum w v))) k: 7 from: t}) 'r)) (fn [x y] (sum y))) -- [10]
+
+;; No arithmetic, or the reduction comes from the body, or a different binary aggregate.
+(set I (fn [x] x))
+(set G (fn [x y] (+ 0 (wsum x y))))
+(at (select {r: (sum (wsum w v)) k: 7 from: t}) 'r) -- [300.0]
+(at (select {r: (sum (I (wsum w v))) k: 7 from: t}) 'r) -- [300.0]
+(at (select {r: (sum (G w v)) k: 7 from: t}) 'r) -- [300.0]
+(at (select {r: (sum (+ 0 (wavg w v))) k: 7 from: t}) 'r) -- [3.0]
+(select {r: (sum (+ 0 (wsum w v))) by: v from: t}) !- domain
+(select {r: (sum (H (wsum w v))) by: v from: t}) !- domain
+
+;; Drop the outer sum to keep the arithmetic result once (#3413).
+(at (select {r: (sum (- (wsum w v) 1)) k: 7 from: t}) 'r) -- [1196.0]
+(at (select {r: (- (wsum w v) 1) k: 7 from: t}) 'r) -- [299.0]
+(at (select {r: (sum (/ (wsum w v) 2)) k: 7 from: t}) 'r) -- [600.0]
+(at (select {r: (/ (wsum w v) 2) k: 7 from: t}) 'r) -- [150.0]
+(at (select {r: (sum (* 2 (wsum w v))) c: v from: t}) 'r) -- [2400.0 2400.0 2400.0 2400.0]
+(at (select {r: (* 2 (wsum w v)) c: v from: t}) 'r) -- [600.0 600.0 600.0 600.0]
+(at (select {r: (sum (+ (wsum w v) (wsum w v))) k: 7 from: t}) 'r) -- [2400.0]
+(at (select {r: (+ (wsum w v) (wsum w v)) k: 7 from: t}) 'r) -- [600.0]
+(at (select {r: (sum (+ (wsum w v) (sum v))) k: 7 from: t}) 'r) -- [1240.0]
+(at (select {r: (+ (wsum w v) (sum v)) k: 7 from: t}) 'r) -- [310.0]
+(at (select {r: (sum (+ 0 (wsum [1 2] [3 4]))) k: 7 from: t}) 'r) -- [44.0]
+(at (select {r: (+ 0 (wsum [1 2] [3 4])) k: 7 from: t}) 'r) -- [11.0]
+
+;; The second reduction contributes one before the outer sum counts rows.
+(at (select {r: (sum (+ (wsum w v) (sum 1))) k: 7 from: t}) 'r) -- [1204.0]
+(select {r: (sum (+ (wsum w v) (sum 1))) c: v from: t}) -- (table [r c] (list [1204.0 1204.0 1204.0 1204.0] [1 2 3 4]))
+(at (select {r: (sum (+ (wsum w v) (sum [1]))) k: 7 from: t}) 'r) -- [1204.0]
+(select {r: (sum (+ (wsum w v) (sum [1]))) c: v from: t}) -- (table [r c] (list [1204.0 1204.0 1204.0 1204.0] [1 2 3 4]))
+
+(at (select {r: (sum (+ (wsum w v) (sum 1))) k: 7 from: t where: (> v 2)}) 'r) -- [502.0]
+(select {r: (sum (+ (wsum w v) (sum 1))) c: v from: t where: (> v 2)}) -- (table [r c] (list [502.0 502.0] [3 4]))
+(at (select {r: (sum (+ (wsum w v) (sum [1]))) k: 7 from: t where: (> v 2)}) 'r) -- [502.0]
+(select {r: (sum (+ (wsum w v) (sum [1]))) c: v from: t where: (> v 2)}) -- (table [r c] (list [502.0 502.0] [3 4]))
+
+(at (select {r: (sum (+ (wsum w v) (sum 1))) k: 7 from: t where: (> v 9)}) 'r) -- [0.0]
+(count (select {r: (sum (+ (wsum w v) (sum 1))) c: v from: t where: (> v 9)})) -- 0
+(at (select {r: (sum (+ (wsum w v) (sum [1]))) k: 7 from: t where: (> v 9)}) 'r) -- [0.0]
+(count (select {r: (sum (+ (wsum w v) (sum [1]))) c: v from: t where: (> v 9)})) -- 0
+
+(at (select {r: (sum (+ (wsum w v) (sum 1))) k: 7 from: empty}) 'r) -- [0.0]
+(count (select {r: (sum (+ (wsum w v) (sum 1))) c: v from: empty})) -- 0
+(at (select {r: (sum (+ (wsum w v) (sum [1]))) k: 7 from: empty}) 'r) -- [0.0]
+(count (select {r: (sum (+ (wsum w v) (sum [1]))) c: v from: empty})) -- 0
+
+;; Restore the previous literal and projected results for either inner sum.
+(at (select {r: (+ 1 (wsum w v)) k: 7 from: t}) 'r) -- [301.0]
+(at (select {r: (+ 1 (wsum w v)) k: 7 from: t where: (> v 2)}) 'r) -- [251.0]
+(at (select {r: (+ 1 (wsum w v)) k: 7 from: t where: (> v 9)}) 'r) -- [1.0]
+(at (select {r: (+ 1 (wsum w v)) k: 7 from: empty}) 'r) -- [1.0]
+(select {r: (+ (wsum w v) (count v)) c: v from: t}) -- (table [r c] (list [304.0 304.0 304.0 304.0] [1 2 3 4]))
+(select {r: (+ (wsum w v) (count v)) c: v from: t where: (> v 2)}) -- (table [r c] (list [252.0 252.0] [3 4]))
+(count (select {r: (+ (wsum w v) (count v)) c: v from: t where: (> v 9)})) -- 0
+(count (select {r: (+ (wsum w v) (count v)) c: v from: empty})) -- 0
+
+;; A computed scalar sibling used to change the result just like a literal.
+(select {r: (sum (+ 0 (wsum w v))) s: (+ 1 (sum v)) from: t}) -- (table [r s] (list [1200.0] [11]))
+(at (select {r: (+ 0 (wsum w v)) s: (+ 1 (sum v)) from: t}) 'r) -- [300.0]
+
+;; A constant reduction contributes two here, even for prod.
+(at (select {r: (sum (+ (wsum w v) (sum 2))) k: 7 from: t}) 'r) -- [1208.0]
+(at (select {r: (sum (+ (wsum w v) (sum [2]))) k: 7 from: t}) 'r) -- [1208.0]
+(at (select {r: (sum (+ (wsum w v) (prod 2))) k: 7 from: t}) 'r) -- [1208.0]
+(at (select {r: (sum (+ (wsum w v) (prod 2))) k: 7 from: t where: (> v 2)}) 'r) -- [504.0]
+(at (select {r: (sum (+ (wsum w v) (prod 2))) k: 7 from: empty}) 'r) -- [0.0]
+(at (select {r: (+ 2 (wsum w v)) k: 7 from: t}) 'r) -- [302.0]
+(at (select {r: (+ 2 (wsum w v)) k: 7 from: t where: (> v 2)}) 'r) -- [252.0]
+(at (select {r: (+ 2 (wsum w v)) k: 7 from: empty}) 'r) -- [2.0]
+
+;; In the old projection, direct addition used the sum or product of a 2 for each row.
+(at (select {r: (sum (+ (wsum w v) (sum 2))) c: v from: t}) 'r) -- [1208.0 1208.0 1208.0 1208.0]
+(at (select {r: (sum (+ (wsum w v) (sum [2]))) c: v from: t where: (> v 2)}) 'r) -- [504.0 504.0]
+(at (select {r: (sum (+ (wsum w v) (prod 2))) c: v from: t}) 'r) -- [1208.0 1208.0 1208.0 1208.0]
+(at (select {r: (+ (wsum w v) (* 2 (count v))) c: v from: t}) 'r) -- [308.0 308.0 308.0 308.0]
+(at (select {r: (+ (wsum w v) (* 2 (count v))) c: v from: t where: (> v 2)}) 'r) -- [254.0 254.0]
+(at (select {r: (+ (wsum w v) (pow 2 (count v))) c: v from: t}) 'r) -- [316.0 316.0 316.0 316.0]
+(at (select {r: (+ (wsum w v) (pow 2 (count v))) c: v from: t where: (> v 2)}) 'r) -- [254.0 254.0]
+
+;; A reduction written in the body retains its own rule after early expansion.
+(set F (fn [x] (+ x (sum 1))))
+(set P (fn [x] (+ x (prod 2))))
+(at (select {r: (sum (F (wsum w v))) k: 7 from: t}) 'r) -- [301.0]
+(at (select {r: (sum (F (wsum w v))) k: 7 from: t where: (> v 2)}) 'r) -- [251.0]
+(at (select {r: (sum (F (wsum w v))) k: 7 from: t where: (> v 9)}) 'r) -- [1.0]
+(at (select {r: (sum (F (wsum w v))) k: 7 from: empty}) 'r) -- [1.0]
+(at (select {r: (sum (P (wsum w v))) k: 7 from: t}) 'r) -- [302.0]
+
+;; The helper previously added one even in a projection.
+(set A (fn [x y] (+ x y)))
+(at (select {r: (sum (A (wsum w v) (sum 1))) k: 7 from: t}) 'r) -- [1204.0]
+(at (select {r: (sum (A (wsum w v) (sum 1))) c: v from: t}) 'r) -- [1204.0 1204.0 1204.0 1204.0]
+(at (select {r: (sum (A (wsum w v) (sum 1))) c: v from: t where: (> v 2)}) 'r) -- [502.0 502.0]
+(at (select {r: (A (wsum w v) (sum 1)) c: v from: t}) 'r) -- [301.0 301.0 301.0 301.0]
+(at (select {r: (A (wsum w v) (sum 1)) c: v from: t where: (> v 2)}) 'r) -- [251.0 251.0]
+(count (select {r: (A (wsum w v) (sum 1)) c: v from: empty})) -- 0
+
+;; Drop the outer sum for a constant offset in the helper.
+(at (select {r: (H (wsum w v)) c: v from: t where: (> v 2)}) 'r) -- [250.0 250.0]
+
+;; A repeated F64 column alone would allocate 800,000 bytes.
+(set big (table [v w] (list (til 100000) (+ 1 (* 0 (til 100000))))))
+(set stats (.mem.ts (select {r: (sum (H (wsum w v))) from: big})))
+(== (first (at (at stats 'result) 'r)) 499995000000000.0) -- true
+(< (at stats 'allocated-bytes) 400000) -- true

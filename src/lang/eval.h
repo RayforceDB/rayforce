@@ -221,6 +221,7 @@ enum { PATHGETB_MAX = 16 };
  *   data[1] = ray_t* body          (parsed body, same as interpreted)
  *   data[2] = ray_t* bytecode      (RAY_U8 vector of opcodes)
  *   data[3] = ray_t* constants     (RAY_LIST of constant pool entries)
+ *              Uncompiled query text owns its optional callback copy here.
  *   data[4] = int32_t n_locals    (number of local slots needed)
  *   data[5] = ray_t* nfo          (source location info, NULL if absent)
  *   data[6] = ray_t* dbg          (debug metadata, NULL if absent)
@@ -348,6 +349,10 @@ ray_t* ray_eval_str_source(const char* source, ray_t** source_out);
 
 /* Compile a lambda's body to bytecode. Called lazily on first invocation. */
 void ray_compile(ray_t* lambda);
+bool ray_compile_special_name(int64_t id);
+/* Iterator setup only. True when a private compiled copy is ready. */
+enum { QUERY_CALLBACK_MIN_CALLS = 8 };
+bool ray_prepare_query_callback(ray_t* lambda, int64_t calls);
 /* ray_compile for a lambda with nothing captured, also handing back the
  * bindings its code depends on (see compile.c). */
 bool ray_compile_definition(ray_t* lambda, ray_t** deps);

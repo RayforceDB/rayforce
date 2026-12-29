@@ -21,6 +21,14 @@
  *   SOFTWARE.
  */
 
+/* clock_gettime(CLOCK_THREAD_CPUTIME_ID) for the walk timings. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "test.h"
 #include <rayforce.h>
 #include "mem/heap.h"
@@ -733,18 +741,41 @@ static void sr_seq(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_col_
     for (int64_t r = b; r < e; r++) if (((const int64_t*)p[0].data)[r - b] != r) t->bad++;
 }
 static double sr_now(void) { struct timespec ts; timespec_get(&ts, TIME_UTC); return (double)ts.tv_sec + ts.tv_nsec * 1e-9; }
-/* Best of 3 full walks; checks values and the piece count. */
-static double sr_walk_parted(ray_t* obj, int64_t nseg, int* ok) {
+/* The calling thread's CPU time in seconds, -1 where it cannot be read
+ * (then printed as a negative time). */
+static double sr_cpu_now(void) {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+#endif
+    return -1;
+}
+/* Every walk's wall and thread CPU time, for the failure message: CPU
+ * near wall means the walk itself was slow, CPU well below wall means the
+ * thread waited (descheduled, page faults). */
+typedef struct { double wall[3], cpu[3]; } sr_walk_times_t;
+static const char* sr_walk_times_fmt(char* buf, size_t cap, const char* label, const sr_walk_times_t* t) {
+    snprintf(buf, cap, "%s wall %.3f/%.3f/%.3f cpu %.3f/%.3f/%.3f ms", label,
+             t->wall[0] * 1e3, t->wall[1] * 1e3, t->wall[2] * 1e3,
+             t->cpu[0] * 1e3, t->cpu[1] * 1e3, t->cpu[2] * 1e3);
+    return buf;
+}
+/* Best of 3 full walks; checks values and the piece count; *times gets
+ * every walk's wall and CPU time. */
+static double sr_walk_parted(ray_t* obj, int64_t nseg, int* ok, sr_walk_times_t* times) {
     ray_col_src_t s; *ok = 0;
+    for (int k = 0; k < 3; k++) times->wall[k] = times->cpu[k] = -1;
     if (ray_col_src_bind(obj, &s)) return 0;
     ray_col_src_t* srcs[1] = { &s };
     const void* pl[1] = { ray_col_src_base(&s) };                   /* parted: NULL */
     double best = 1e9; int good = pl[0] == NULL;
     for (int k = 0; k < 3; k++) {
         sr_seq_t t = { 0, 0 };
-        double t0 = sr_now();
+        double c0 = sr_cpu_now(), t0 = sr_now();
         ray_t* e = ray_col_walk(srcs, pl, 1, 0, s.len, false, &t, 0, sr_seq);
-        double dt = sr_now() - t0;
+        double dt = sr_now() - t0, c1 = sr_cpu_now();
+        times->wall[k] = dt;
+        times->cpu[k] = c0 < 0 || c1 < 0 ? -1 : c1 - c0;
         if (e) { ray_error_free(e); good = 0; }
         if (t.bad || t.pieces != nseg) good = 0;
         if (dt < best) best = dt;
@@ -759,13 +790,22 @@ static test_result_t test_walk_parted_10k(void) {
     int ok;
     ray_t* w1 = sr_parted_i64(1000, 10);
     ray_t* w10 = sr_parted_i64(10000, 10);
-    double t1 = sr_walk_parted(w1, 1000, &ok);   TEST_ASSERT_TRUE(ok);
-    double t10 = sr_walk_parted(w10, 10000, &ok); TEST_ASSERT_TRUE(ok);
-    TEST_ASSERT_FMT(t10 < 40 * t1 + 0.005, "1k %.3f ms, 10k %.3f ms", t1 * 1e3, t10 * 1e3);   /* linear ~10x; quadratic ~100x */
+    sr_walk_times_t s1, s10, se;
+    double t1 = sr_walk_parted(w1, 1000, &ok, &s1);   TEST_ASSERT_TRUE(ok);
+    double t10 = sr_walk_parted(w10, 10000, &ok, &s10); TEST_ASSERT_TRUE(ok);
     ray_t* ep = ray_enccol_parted_new(w10);                         /* the RAY_ENCCOL_PARTED form */
     TEST_ASSERT_TRUE(ep && !RAY_IS_ERR(ep));
-    double te = sr_walk_parted(ep, 10000, &ok); TEST_ASSERT_TRUE(ok);
-    TEST_ASSERT_FMT(te < 40 * t1 + 0.005, "1k %.3f ms, enc 10k %.3f ms", t1 * 1e3, te * 1e3);
+    double te = sr_walk_parted(ep, 10000, &ok, &se); TEST_ASSERT_TRUE(ok);
+    /* Both bounds are checked after all three walks, so either failure
+     * reports every walk's samples. */
+    char m1[128], m10[128], me[128];
+    sr_walk_times_fmt(m1, sizeof m1, "1k", &s1);
+    sr_walk_times_fmt(m10, sizeof m10, "10k", &s10);
+    sr_walk_times_fmt(me, sizeof me, "enc 10k", &se);
+    TEST_ASSERT_FMT(t10 < 40 * t1 + 0.005, "1k %.3f ms, 10k %.3f ms (bound %.3f ms); %s; %s; %s",   /* linear ~10x; quadratic ~100x */
+                    t1 * 1e3, t10 * 1e3, (40 * t1 + 0.005) * 1e3, m1, m10, me);
+    TEST_ASSERT_FMT(te < 40 * t1 + 0.005, "1k %.3f ms, enc 10k %.3f ms (bound %.3f ms); %s; %s; %s",
+                    t1 * 1e3, te * 1e3, (40 * t1 + 0.005) * 1e3, m1, m10, me);
     /* Cursor jumps (backwards too) find the right segment. */
     ray_col_src_t s; TEST_ASSERT_NULL(ray_col_src_bind(ep, &s));
     ray_col_cursor_t c; ray_col_cursor_init(&c, &s);

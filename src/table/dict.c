@@ -196,6 +196,40 @@ ray_t* ray_container_probe_sym(ray_t* v, int64_t sym_id) {
     return NULL;
 }
 
+ray_t* ray_dict_find_keys(ray_t* keys, ray_t* probes) {
+    if (keys->type != RAY_LIST) return ray_find_fn(keys, probes);
+    int spans = ray_key_spans(keys) | ray_key_spans(probes);
+    int64_t cap = 8;
+    while (cap / 2 < keys->len) {
+        if (cap > INT64_MAX / 2) return ray_error("oom", NULL);
+        cap *= 2;
+    }
+    ray_t* slots = ray_vec_new(RAY_I64, cap);
+    if (!slots || RAY_IS_ERR(slots)) return slots;
+    int64_t* index = ray_data(slots);
+    for (int64_t i = 0; i < cap; i++) index[i] = -1;
+    ray_t** data = ray_data(keys);
+    for (int64_t i = 0; i < keys->len; i++) {
+        uint64_t at = ray_key_hash(data[i], spans) & (cap - 1);
+        while (index[at] >= 0 && !atom_eq(data[index[at]], data[i]))
+            at = (at + 1) & (cap - 1);
+        if (index[at] < 0) index[at] = i;
+    }
+    ray_t* out = ray_vec_new(RAY_I64, probes->len);
+    if (!out || RAY_IS_ERR(out)) { ray_release(slots); return out; }
+    out->len = probes->len;
+    int64_t* result = ray_data(out);
+    ray_t** needle = ray_data(probes);
+    for (int64_t i = 0; i < probes->len; i++) {
+        uint64_t at = ray_key_hash(needle[i], spans) & (cap - 1);
+        while (index[at] >= 0 && !atom_eq(data[index[at]], needle[i]))
+            at = (at + 1) & (cap - 1);
+        result[i] = index[at] < 0 ? NULL_I64 : index[at];
+    }
+    ray_release(slots);
+    return out;
+}
+
 /* --------------------------------------------------------------------------
  * ray_dict_find_idx — locate key index in keys vector; -1 if missing.
  *

@@ -1,0 +1,452 @@
+;; @also-unfused
+;; #3364. A helper left as a call, given an argument that reduces and one
+;; that reads the row, runs once over the kept rows: (sum v) is their
+;; total and v their column, in either order, alone as beside k: 7, under
+;; (+ 0 ...) and in update. Per row it ran once a row with each cell.
+(set t (table [v g] (list [1 2 3 4] [0 0 1 1])))
+(set E2 (fn [x y] (do (set n (+ n 1)) (set ax x) (set ay y) (+ x y))))
+(set E3 (fn [y x] (do (set n (+ n 1)) (set ax x) (set ay y) (+ y x))))
+
+(set n 0)
+(at (select {r: (sum (E2 (sum v) v)) from: t}) 'r) -- [50]
+n -- 1
+ax -- 10
+ay -- [1 2 3 4]
+(at (select {r: (sum (E2 (sum v) v)) k: 7 from: t}) 'r) -- [50]
+n -- 2
+ay -- [1 2 3 4]
+(at (select {r: (+ 0 (sum (E2 (sum v) v))) from: t}) 'r) -- [50]
+n -- 3
+ay -- [1 2 3 4]
+(at (update {r: (sum (E2 (sum v) v)) from: t}) 'r) -- [50 50 50 50]
+n -- 4
+
+;; The operands swapped.
+(set n 0)
+(at (select {r: (sum (E3 v (sum v))) from: t}) 'r) -- [50]
+n -- 1
+ax -- 10
+ay -- [1 2 3 4]
+(at (select {r: (sum (E3 v (sum v))) k: 7 from: t}) 'r) -- [50]
+n -- 2
+(at (select {r: (+ 0 (sum (E3 v (sum v)))) from: t}) 'r) -- [50]
+n -- 3
+
+;; The kept rows only, alone and beside k: 7.
+(set n 0)
+(at (select {r: (sum (E2 (sum v) v)) from: t where: (> v 2)}) 'r) -- [21]
+n -- 1
+ax -- 7
+ay -- [3 4]
+(at (select {r: (sum (E2 (sum v) v)) k: 7 from: t where: (> v 2)}) 'r) -- [21]
+n -- 2
+ax -- 7
+ay -- [3 4]
+(at (select {r: (sum (E3 v (sum v))) from: t where: (> v 2)}) 'r) -- [21]
+n -- 3
+
+;; No row kept, or no row at all: one call of (0, []).
+(set n 0)
+(set ax -1)
+(at (select {r: (sum (E2 (sum v) v)) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+ax -- 0
+(count ay) -- 0
+(set ax -1)
+(at (select {r: (sum (E2 (sum v) v)) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 2
+ax -- 0
+(count ay) -- 0
+(set ax -1)
+(at (select {r: (sum (E2 (sum v) v)) from: (take t 0)}) 'r) -- [0]
+n -- 3
+ax -- 0
+(count ay) -- 0
+(at (select {r: (sum (E2 (sum v) v)) k: 7 from: (take t 0)}) 'r) -- [0]
+n -- 4
+
+;; Other aggregates read the same one vector.
+(set n 0)
+(at (select {r: (prod (E2 (sum v) v)) from: t}) 'r) -- [24024]
+(at (select {r: (prod (E2 (sum v) v)) k: 7 from: t}) 'r) -- [24024]
+(at (select {r: (avg (E2 (sum v) v)) from: t}) 'r) -- [12.5]
+(at (select {r: (avg (E2 (sum v) v)) k: 7 from: t}) 'r) -- [12.5]
+n -- 4
+(at (select {r: (count (E2 (sum v) v)) from: t}) 'r) -- [4]
+(at (select {r: (max (E2 (sum v) v)) from: t}) 'r) -- [14]
+(at (select {r: (first (E2 (sum v) v)) from: t}) 'r) -- [11]
+(at (select {r: (first (E2 (sum v) v)) k: 7 from: t}) 'r) -- [11]
+n -- 8
+;; Written in place, or reading the row through an expression.
+(at (select {r: (sum ((fn [x y] (do (set n (+ n 1)) (+ x y))) (sum v) v)) from: t}) 'r) -- [50]
+n -- 9
+(at (select {r: (sum (E2 (sum v) (* 2 v))) from: t}) 'r) -- [60]
+n -- 10
+;; A pure helper and the arithmetic written out agree.
+(set a2 (fn [x y] (+ x y)))
+(at (select {r: (sum (a2 (sum v) v)) from: t}) 'r) -- [50]
+(at (select {r: (sum (+ (sum v) v)) from: t}) 'r) -- [50]
+
+;; An atom the helper gives stands for each kept row, on every route.
+(set S3 (fn [x y] (do (set n (+ n 1)) (+ x (at y 0)))))
+(set EA0 (fn [x y] (do (set n (+ n 1)) 5)))
+(set n 0)
+(at (select {r: (sum (S3 (sum v) v)) from: t}) 'r) -- [44]
+(at (select {r: (sum (S3 (sum v) v)) k: 7 from: t}) 'r) -- [44]
+(at (select {r: (+ 0 (sum (S3 (sum v) v))) from: t}) 'r) -- [44]
+(at (update {r: (sum (S3 (sum v) v)) from: t}) 'r) -- [44 44 44 44]
+n -- 4
+(at (select {r: (prod (S3 (sum v) v)) from: t}) 'r) -- [14641]
+(at (select {r: (avg (S3 (sum v) v)) from: t}) 'r) -- [11.0]
+(at (select {r: (count (S3 (sum v) v)) from: t}) 'r) -- [4]
+(at (select {r: (sum (S3 (sum v) v)) from: t where: (> v 2)}) 'r) -- [20]
+n -- 8
+;; prod, count and avg agree under (+ 0 ...) and beside k: 7 too.
+(set n 0)
+(at (select {r: (prod (S3 (sum v) v)) k: 7 from: t}) 'r) -- [14641]
+(at (select {r: (+ 0 (prod (S3 (sum v) v))) from: t}) 'r) -- [14641]
+(at (select {r: (count (S3 (sum v) v)) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (+ 0 (count (S3 (sum v) v))) from: t}) 'r) -- [4]
+(at (select {r: (avg (S3 (sum v) v)) k: 7 from: t}) 'r) -- [11.0]
+(at (select {r: (+ 0 (avg (S3 (sum v) v))) from: t}) 'r) -- [11.0]
+n -- 6
+(at (select {r: (+ 0 (prod (E2 (sum v) v))) from: t}) 'r) -- [24024]
+(at (select {r: (+ 0 (avg (E2 (sum v) v))) from: t}) 'r) -- [12.5]
+(at (select {r: (+ 0 (count (EA0 (sum v) v))) from: t where: (> v 9)}) 'r) -- [0]
+n -- 9
+;; A body that reduces keeps its one value (#3320).
+(set S2 (fn [x y] (do (set n (+ n 1)) (* x (count y)))))
+(set n 0)
+(at (select {r: (sum (S2 (sum v) v)) from: t}) 'r) -- [40]
+(at (select {r: (sum (S2 (sum v) v)) k: 7 from: t}) 'r) -- [40]
+(at (select {r: (+ 0 (sum (S2 (sum v) v))) from: t}) 'r) -- [40]
+n -- 3
+;; Through an arithmetic wrapper too: the one value, not 40 per row (160).
+(at (select {r: (sum (+ 0 (S2 (sum v) v))) from: t}) 'r) -- [40]
+(at (select {r: (sum (+ 0 (S2 (sum v) v))) k: 7 from: t}) 'r) -- [40]
+(at (select {r: (+ 0 (sum (+ 0 (S2 (sum v) v)))) from: t}) 'r) -- [40]
+(at (select {r: (sum (+ 1 (S2 (sum v) v))) from: t}) 'r) -- [41]
+(at (select {r: (sum (+ 1 (S2 (sum v) v))) k: 7 from: t}) 'r) -- [41]
+n -- 8
+;; A closure is read as one whose body reduces: its atom counts once,
+;; over no kept rows as well.
+(set mk (fn [c] (fn [x y] (do (set n (+ n 1)) c))))
+(set C5 (mk 5))
+(set n 0)
+(at (select {r: (sum (C5 (sum v) v)) from: t}) 'r) -- [5]
+(at (select {r: (sum (C5 (sum v) v)) k: 7 from: t}) 'r) -- [5]
+(at (select {r: (sum (C5 (sum v) v)) from: t where: (> v 9)}) 'r) -- [5]
+n -- 3
+
+;; The aggregate is the one its name holds before the call: a helper
+;; that sets the name does not change it, alone, beside k: 7 and under
+;; (+ 0 ...) alike (the alone route once read it after the call).
+(set ER (fn [x y] (do (set n (+ n 1)) (set red max) (+ x y))))
+(set red sum) (set n 0)
+(at (select {r: (red (ER (sum v) v)) from: t}) 'r) -- [50]
+n -- 1
+(identical red max) -- true
+(set red sum) (set n 0)
+(at (select {r: (red (ER (sum v) v)) k: 7 from: t}) 'r) -- [50]
+n -- 1
+(identical red max) -- true
+(set red sum) (set n 0)
+(at (select {r: (+ 0 (red (ER (sum v) v))) from: t}) 'r) -- [50]
+n -- 1
+(identical red max) -- true
+(set red sum) (set n 0)
+(at (select {r: (red (+ 0 (ER (sum v) v))) from: t}) 'r) -- [50]
+n -- 1
+(identical red max) -- true
+
+;; Errors: an atom sum does not admit, and the helper's own.
+(set ES (fn [x y] (do (set n (+ n 1)) 'a)))
+(set code (fn [e] (at e 'code)))
+(set n 0)
+(try (select {r: (sum (ES (sum v) v)) from: t}) code) -- 'type
+(try (select {r: (sum (ES (sum v) v)) k: 7 from: t}) code) -- 'type
+n -- 2
+(set ER (fn [x y] (do (set n (+ n 1)) (raise "boom") (+ x y))))
+(try (select {r: (sum (ER (sum v) v)) from: t}) (fn [e] e)) -- "boom"
+(try (select {r: (sum (ER (sum v) v)) k: 7 from: t}) (fn [e] e)) -- "boom"
+n -- 4
+(try (select {r: (sum (E2 (sum v) v)) from: (table [v] (list ['a 'b]))}) code) -- 'type
+
+;; One argument that both reduces and reads the row takes the same route.
+(set EZ (fn [x] (do (set n (+ n 1)) x)))
+(set n 0)
+(at (select {r: (sum (EZ (+ (sum v) v))) from: t}) 'r) -- [50]
+n -- 1
+(at (select {r: (sum (EZ (+ (sum v) v))) k: 7 from: t}) 'r) -- [50]
+n -- 2
+
+;; Atom edges: a null atom adds nothing, count counts the kept rows, and
+;; min, max, avg of an atom over no kept row are null, on both routes.
+(set EN (fn [x y] (do (set n (+ n 1)) 0Nl)))
+(set EA (fn [x y] (do (set n (+ n 1)) 5)))
+(set n 0)
+(at (select {r: (sum (EN (sum v) v)) from: t}) 'r) -- [0]
+(at (select {r: (sum (EN (sum v) v)) k: 7 from: t}) 'r) -- [0]
+(at (select {r: (count (EA (sum v) v)) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (count (EA (sum v) v)) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (min (EA (sum v) v)) from: t where: (> v 9)}) 'r) -- [0Nl]
+(at (select {r: (min (EA (sum v) v)) k: 7 from: t where: (> v 9)}) 'r) -- [0Nl]
+(at (select {r: (max (EA (sum v) v)) from: t where: (> v 9)}) 'r) -- [0Nl]
+(at (select {r: (avg (EA (sum v) v)) from: t where: (> v 9)}) 'r) -- [0Nf]
+n -- 8
+;; Beside k: 7 over no kept row these gave the atom (5, 5.0) before.
+(at (select {r: (max (EA (sum v) v)) k: 7 from: t where: (> v 9)}) 'r) -- [0Nl]
+(at (select {r: (avg (EA (sum v) v)) k: 7 from: t where: (> v 9)}) 'r) -- [0Nf]
+(at (select {r: (med (EA (sum v) v)) k: 7 from: t where: (> v 9)}) 'r) -- [0Nf]
+n -- 11
+
+;; Over no kept row: a helper given only an aggregate (#3348) gives its
+;; one-cell answer, a mixed helper's atom stands for each of no rows (null),
+;; and a mixed helper's one-element vector is reduced as it stands.
+(set E (fn [x] (do (set n (+ n 1)) 1)))
+(set EV (fn [x y] (do (set n (+ n 1)) (enlist 5))))
+(set n 0)
+(at (select {r: (min (E (sum v))) from: t where: (> v 9)}) 'r) -- [1]
+n -- 1
+(at (select {r: (min (EA (sum v) v)) from: t where: (> v 9)}) 'r) -- [0Nl]
+n -- 2
+(at (select {r: (min (EV (sum v) v)) from: t where: (> v 9)}) 'r) -- [5]
+n -- 3
+(at (select {r: (min (EV (sum v) v)) k: 7 from: t where: (> v 9)}) 'r) -- [5]
+n -- 4
+;; A vector is never spread: four rows, one 5.
+(at (select {r: (sum (EV (sum v) v)) from: t}) 'r) -- [5]
+(at (select {r: (sum (EA (sum v) v)) from: t}) 'r) -- [20]
+n -- 6
+
+;; Text: first, last, min and max admit it and give it once; sum refuses.
+(set ET (fn [x y] (do (set n (+ n 1)) "abc")))
+(set n 0)
+(at (select {r: (first (ET (sum v) v)) from: t}) 'r) -- ["abc"]
+(at (select {r: (first (ET (sum v) v)) k: 7 from: t}) 'r) -- ["abc"]
+(at (select {r: (last (ET (sum v) v)) from: t}) 'r) -- ["abc"]
+;; Beside k: 7 first and last gave one character ("a", "c") before.
+(at (select {r: (last (ET (sum v) v)) k: 7 from: t}) 'r) -- ["abc"]
+(at (select {r: (max (ET (sum v) v)) from: t}) 'r) -- ["abc"]
+(at (select {r: (count (ET (sum v) v)) from: t}) 'r) -- [4]
+n -- 6
+(try (select {r: (sum (ET (sum v) v)) from: t}) code) -- 'type
+(try (select {r: (avg (ET (sum v) v)) k: 7 from: t}) code) -- 'type
+
+;; The call under element-wise builtins or an inner aggregate: the whole
+;; argument once over the kept rows, alone as beside k: 7.
+(set n 0)
+(at (select {r: (sum (+ 1 (E2 (sum v) v))) from: t}) 'r) -- [54]
+n -- 1
+(at (select {r: (sum (+ 1 (E2 (sum v) v))) k: 7 from: t}) 'r) -- [54]
+(at (select {r: (+ 0 (sum (+ 1 (E2 (sum v) v)))) from: t}) 'r) -- [54]
+n -- 3
+(at (select {r: (max (sum (E2 (sum v) v))) from: t}) 'r) -- [50]
+(at (select {r: (max (sum (E2 (sum v) v))) k: 7 from: t}) 'r) -- [50]
+(at (select {r: (sum (sum (E2 (sum v) v))) from: t}) 'r) -- [200]
+(at (select {r: (sum (sum (E2 (sum v) v))) k: 7 from: t}) 'r) -- [200]
+n -- 7
+(at (select {r: (sum (+ 1 (E2 (sum v) v))) from: t where: (> v 2)}) 'r) -- [23]
+(at (select {r: (sum (+ 1 (E2 (sum v) v))) k: 7 from: t where: (> v 2)}) 'r) -- [23]
+(at (select {r: (sum (sum (E2 (sum v) v))) from: t where: (> v 2)}) 'r) -- [42]
+(at (select {r: (sum (+ 1 (E2 (sum v) v))) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (* v (E2 (sum v) v))) from: t}) 'r) -- [130]
+(at (update {r: (sum (+ 1 (E2 (sum v) v))) from: t}) 'r) -- [54 54 54 54]
+n -- 13
+(at (select {r: (sum (+ 1 (E2 (sum v) v))) by: g from: t}) 'r) -- [11 23]
+n -- 15
+
+;; No depth cutoff: a call under 40 nested wrappers is found alone as
+;; beside k: 7 (once a 34th wrapper sent it back per row alone).
+(set w40 "(E2 (sum v) v)")
+(do (set i 0) (while (< i 40) (set w40 (concat "(+ 0 " (concat w40 ")"))) (set i (+ i 1))))
+(set n 0)
+(at (eval (parse (concat "(select {r: (sum " (concat w40 ") from: t})")))) 'r) -- [50]
+n -- 1
+(at (eval (parse (concat "(select {r: (sum " (concat w40 ") k: 7 from: t})")))) 'r) -- [50]
+n -- 2
+
+;; Quoted data and a lambda are not run by the arguments: neither an
+;; aggregate nor a row read in one makes the call mixed, so each keeps the
+;; route it had (alone per row, once beside k: 7), in both directions and
+;; over no kept rows.
+(set Q (fn [x y] (do (set n (+ n 1)) 2)))
+(set n 0)
+(at (select {r: (prod (Q (quote (sum v)) v)) from: t}) 'r) -- [16]
+n -- 4
+(at (select {r: (prod (Q (quote (sum v)) v)) k: 7 from: t}) 'r) -- [2]
+n -- 5
+(at (select {r: (prod (Q (fn [] (sum v)) v)) from: t}) 'r) -- [16]
+n -- 9
+(at (select {r: (prod (Q (fn [] (sum v)) v)) k: 7 from: t}) 'r) -- [2]
+n -- 10
+(set n 0)
+(at (select {r: (min (Q (sum v) (quote v))) from: t where: (> v 9)}) 'r) -- [2]
+n -- 1
+(at (select {r: (min (Q (sum v) (quote v))) k: 7 from: t where: (> v 9)}) 'r) -- [2]
+n -- 2
+(at (select {r: (min (Q (sum v) (fn [] v))) from: t where: (> v 9)}) 'r) -- [2]
+n -- 3
+(at (select {r: (min (Q (sum v) (fn [] v))) k: 7 from: t where: (> v 9)}) 'r) -- [2]
+n -- 4
+(at (select {r: (min (Q (sum v) (quote v))) from: t}) 'r) -- [2]
+(at (select {r: (min (Q (sum v) (fn [] v))) from: t}) 'r) -- [2]
+n -- 6
+
+;; first and last of the vector the helper returns skip its null cells,
+;; as query first and last do, on every route with one call (review of
+;; revision 9: the positional builtin gave 0Nl).
+(set tn (table [v] (list [0Nl 2 3 0Nl])))
+(set EY (fn [x y] (do (set n (+ n 1)) y)))
+(set n 0)
+(at (select {r: (first (EY (sum v) v)) from: tn}) 'r) -- [2]
+n -- 1
+(at (select {r: (first (EY (sum v) v)) k: 7 from: tn}) 'r) -- [2]
+n -- 2
+(at (select {r: (+ 0 (first (EY (sum v) v))) from: tn}) 'r) -- [2]
+n -- 3
+(at (select {r: (last (EY (sum v) v)) from: tn}) 'r) -- [3]
+n -- 4
+(at (select {r: (last (EY (sum v) v)) k: 7 from: tn}) 'r) -- [3]
+n -- 5
+(at (select {r: (+ 0 (last (EY (sum v) v))) from: tn}) 'r) -- [3]
+n -- 6
+;; An atom over no kept rows is no cell: first and last give null on the
+;; arithmetic route too, as alone (it gave the atom 5 there).
+(set Q5 (fn [x y] (do (set n (+ n 1)) 5)))
+(set n 0)
+(at (select {r: (first (Q5 (sum v) v)) from: t where: (> v 9)}) 'r) -- [0Nl]
+n -- 1
+(at (select {r: (first (Q5 (sum v) v)) k: 7 from: t where: (> v 9)}) 'r) -- [0Nl]
+n -- 2
+(at (select {r: (+ 0 (first (Q5 (sum v) v))) from: t where: (> v 9)}) 'r) -- [0Nl]
+n -- 3
+(at (select {r: (+ 0 (last (Q5 (sum v) v))) from: t where: (> v 9)}) 'r) -- [0Nl]
+n -- 4
+(at (select {r: (+ 0 (first (Q5 (sum v) v))) from: t}) 'r) -- [5]
+n -- 5
+
+;; Only what the called helper's body runs makes it reduce: quoted data
+;; and a lambda it only writes do not, nor an aggregate a helper in its
+;; arguments runs. Each atom stands for every kept row, one call.
+(set QB (fn [x y] (do (set n (+ n 1)) (quote (sum v)) 5)))
+(set LB (fn [x y] (do (set n (+ n 1)) (fn [z] (sum z)) 5)))
+(set GS (fn [x] (sum x)))
+(set n 0)
+(at (select {r: (sum (QB (sum v) v)) from: t}) 'r) -- [20]
+n -- 1
+(at (select {r: (sum (QB (sum v) v)) k: 7 from: t}) 'r) -- [20]
+n -- 2
+(at (select {r: (sum (+ 0 (QB (sum v) v))) from: t}) 'r) -- [20]
+n -- 3
+(at (select {r: (sum (LB (sum v) v)) from: t}) 'r) -- [20]
+n -- 4
+(at (select {r: (sum (LB (sum v) v)) k: 7 from: t}) 'r) -- [20]
+n -- 5
+(at (select {r: (sum (Q5 (sum v) (+ v (GS v)))) from: t}) 'r) -- [20]
+n -- 6
+(at (select {r: (sum (Q5 (sum v) (+ v (sum v)))) from: t}) 'r) -- [20]
+n -- 7
+(at (select {r: (sum (Q5 (sum v) (+ v (GS v)))) k: 7 from: t}) 'r) -- [20]
+n -- 8
+;; Under an inner aggregate the atom is reduced as it stands, once: the
+;; inner sum of 5 is 5, not 20, then stands for each kept row.
+(set n 0)
+(at (select {r: (max (sum (Q5 (sum v) v))) from: t}) 'r) -- [5]
+(at (select {r: (max (sum (Q5 (sum v) v))) k: 7 from: t}) 'r) -- [5]
+(at (select {r: (sum (sum (Q5 (sum v) v))) from: t}) 'r) -- [20]
+(at (select {r: (sum (sum (Q5 (sum v) v))) k: 7 from: t}) 'r) -- [20]
+n -- 4
+;; A body that does reduce, through a lambda it calls in place or a helper
+;; it calls, keeps its one value (#3320), as a closure does.
+(set WB (fn [x y] (do (set n (+ n 1)) ((fn [z] (sum z)) y))))
+(set HB (fn [x y] (do (set n (+ n 1)) (GS y))))
+(set n 0)
+(at (select {r: (sum (WB (sum v) v)) from: t}) 'r) -- [10]
+n -- 1
+(at (select {r: (sum (WB (sum v) v)) k: 7 from: t}) 'r) -- [10]
+n -- 2
+(at (select {r: (sum (HB (sum v) v)) from: t}) 'r) -- [10]
+n -- 3
+(at (select {r: (sum (+ 0 (HB (sum v) v))) from: t}) 'r) -- [10]
+n -- 4
+
+;; Not covered: a helper the planner inlines keeps its own rules.
+(set P (fn [x y] (+ x (at y 0))))
+(at (select {r: (sum (P (sum v) v)) from: t}) 'r) -- [44]
+(at (select {r: (sum (P (sum v) v)) k: 7 from: t}) 'r) -- [11]
+;; Nor an aggregate reached only through an inlined helper (see select.md).
+(set gs (fn [y] (sum y)))
+(set n 0)
+(at (select {r: (sum (E2 (gs v) v)) k: 7 from: t}) 'r) -- [50]
+n -- 1
+
+;; Unchanged: under by: each group's call; a helper given only the row
+;; keeps its result (its calls are #3365's rule, not this one's).
+(set n 0)
+(at (select {r: (sum (E2 (sum v) v)) by: g from: t}) 'r) -- [9 21]
+n -- 2
+(set E1 (fn [y] (do (set n (+ n 1)) (+ y 1))))
+(at (select {r: (sum (E1 v)) from: t}) 'r) -- [14]
+
+;; A generic null or a dict is not an atom that spreads: null is refused
+;; by every aggregate, count included, and a dict is reduced as it stands,
+;; one call each, alone as beside k: 7. Alone, per row, count of either
+;; gave 4 and first gave null or the dict.
+(set EU (fn [x y] (do (set n (+ n 1)) null)))
+(set ED (fn [x y] (do (set n (+ n 1)) {a:1})))
+(set n 0)
+(try (select {r: (count (EU (sum v) v)) from: t}) code) -- 'type
+n -- 1
+(try (select {r: (first (EU (sum v) v)) from: t}) code) -- 'type
+n -- 2
+(try (select {r: (first (ED (sum v) v)) from: t}) code) -- 'type
+n -- 3
+(try (select {r: (count (EU (sum v) v)) k: 7 from: t}) code) -- 'type
+(try (select {r: (first (EU (sum v) v)) k: 7 from: t}) code) -- 'type
+(try (select {r: (first (ED (sum v) v)) k: 7 from: t}) code) -- 'type
+(try (select {r: (+ 0 (count (EU (sum v) v))) from: t}) code) -- 'type
+n -- 7
+(try (select {r: (last (ED (sum v) v)) from: t}) code) -- 'type
+(try (select {r: (sum (ED (sum v) v)) from: t}) code) -- 'type
+(at (select {r: (count (ED (sum v) v)) from: t}) 'r) -- [1]
+(at (select {r: (count (ED (sum v) v)) k: 7 from: t}) 'r) -- [1]
+n -- 11
+;; Migration: return the value in a vector, or call outside the query;
+;; the old count is (count v).
+(set EDL (fn [x y] (do (set n (+ n 1)) (enlist {a:1}))))
+(set EUL (fn [x y] (do (set n (+ n 1)) (enlist null))))
+(set n 0)
+(first (at (select {r: (first (EDL (sum v) v)) from: t}) 'r)) -- {a:1}
+(first (at (select {r: (first (EDL (sum v) v)) k: 7 from: t}) 'r)) -- {a:1}
+(first (at (select {r: (first (EUL (sum v) v)) from: t}) 'r)) -- null
+n -- 3
+(ED (sum (at t 'v)) (at t 'v)) -- {a:1}
+(EU (sum (at t 'v)) (at t 'v)) -- null
+n -- 5
+(at (select {r: (count v) from: t}) 'r) -- [4]
+
+;; Migration: the per-cell answer is the cell's own arithmetic, or the
+;; helper applied to the cells pairwise, alone as beside k: 7.
+(at (select {r: (sum (+ v v)) from: t}) 'r) -- [20]
+(set n 0)
+(at (select {r: (sum (apply E2 v v)) from: t}) 'r) -- [20]
+n -- 4
+(at (select {r: (sum (apply E2 v v)) k: 7 from: t}) 'r) -- [20]
+n -- 8
+
+;; One bulk call, no per-row work: without where: a wide unused column is
+;; not read; under where: the kept rows are gathered as beside k: 7.
+(set pN 100000)
+(set wt (table [c0 c1 w] (list (til pN) (til pN) (map (fn [i] "a wide unused string column") (til pN)))))
+(set n 0)
+(at (select {r: (sum (E2 (sum c1) c1)) from: wt where: (> c0 9)}) 'r) -- (at (select {r: (sum (+ (sum c1) c1)) from: wt where: (> c0 9)}) 'r)
+n -- 1
+(< (at (.mem.ts (select {r: (sum (E2 (sum c1) c1)) from: wt})) 'allocated-bytes) (* 4 (* 8 pN))) -- true
+(<= (at (.mem.ts (select {r: (sum (E2 (sum c1) c1)) from: wt})) 'allocated-bytes) (at (.mem.ts (select {r: (sum (E2 (sum c1) c1)) k: 7 from: wt})) 'allocated-bytes)) -- true
+;; Under where: no more bytes than beside k: 7, and a handful of
+;; allocations, not one a kept row.
+(<= (at (.mem.ts (select {r: (sum (E2 (sum c1) c1)) from: wt where: (> c0 9)})) 'allocated-bytes) (at (.mem.ts (select {r: (sum (E2 (sum c1) c1)) k: 7 from: wt where: (> c0 9)})) 'allocated-bytes)) -- true
+(< (at (.mem.ts (select {r: (sum (E2 (sum c1) c1)) from: wt where: (> c0 9)})) 'alloc-count) 1000) -- true
+(< (at (.mem.ts (select {r: (sum (E2 (sum c1) c1)) from: wt})) 'alloc-count) 1000) -- true
+n -- 8

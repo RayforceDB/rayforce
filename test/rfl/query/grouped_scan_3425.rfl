@@ -1,0 +1,78 @@
+;; @requires: posix
+;; Under by: and where:, an output that is a scan, scan-left or scan-right
+;; of a column alone is a running call, as sums is: the whole table's fold,
+;; rows the where: drops included, then the kept rows split by group
+;; (#3425).  Before, it folded the kept rows only.
+(set t (table [g v] (list [1 2 1 2] [1 2 3 4])))
+(set add (fn [a b] (+ a b)))
+
+;; builtin, named and inline callbacks, and scan-left: sums' answer
+(at (select {by: g s: (sums v) from: t where: (> v 1)}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (scan + v) from: t where: (> v 1)}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (scan add v) from: t where: (> v 1)}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (scan (fn [a b] (+ a b)) v) from: t where: (> v 1)}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (scan-left + v) from: t where: (> v 1)}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (scan-left add v) from: t where: (> v 1)}) 's) -- (list [3 10] [6])
+(at (select {s: (scan + v) by: g where: (> v 1) from: t}) 'g) -- [2 1]
+;; take: counts groups, as for sums
+(at (select {by: g s: (sums v) from: t where: (> v 1) take: 2}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (scan + v) from: t where: (> v 1) take: 2}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (scan add v) from: t where: (> v 1) take: 2}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (sums v) from: t where: (> v 1) take: 1}) 's) -- (list [3 10])
+(at (select {by: g s: (scan + v) from: t where: (> v 1) take: 1}) 's) -- (list [3 10])
+(at (select {by: g s: (scan (fn [a b] (+ a b)) v) from: t where: (> v 1) take: 1}) 's) -- (list [3 10])
+(at (select {by: g s: (scan + v) from: t where: (> v 1) take: -1}) 's) -- (list [6])
+;; an initial value and the other direction
+(at (select {by: g s: (scan + 100 v) from: t where: (> v 1)}) 's) -- (list [103 110] [106])
+(at (select {by: g s: (scan-right + v) from: t where: (< v 4)}) 's) -- (list [10 7] [9])
+(at (select {by: g s: (scan-right add v) from: t where: (< v 4)}) 's) -- (list [10 7] [9])
+;; one group kept, a singleton, and none
+(at (select {by: g s: (scan + v) from: t where: (> v 3)}) 's) -- (list [10])
+(count (select {by: g s: (scan + v) from: t where: (> v 5)})) -- 0
+(at (select {by: g s: (scan + v) from: (table [g v] (list [7] [5])) where: (> v 1)}) 's) -- (list [5])
+;; beside an aggregate and a column
+(at (select {by: g s: (scan + v) c: (count v) from: t where: (> v 1)}) 'c) -- [2 1]
+(at (select {by: g s: (scan + v) w: v from: t where: (> v 1)}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (scan + v) w: v from: t where: (> v 1)}) 'w) -- (list [2 4] [3])
+
+;; the kept rows alone: select them first
+(at (select {by: g s: (scan + v) from: (select {from: t where: (> v 1)})}) 's) -- (list [2 9] [5])
+(at (select {by: g s: (scan add v) from: (select {from: t where: (> v 1)})}) 's) -- (list [2 9] [5])
+
+;; a callback with an effect is called over the kept rows, as before
+(set n 0)
+(set seen (list))
+(set cnt (fn [a b] (set n (+ n 1)) (set seen (concat seen (list (list a b)))) (+ a b)))
+(at (select {by: g s: (scan cnt v) from: t where: (> v 1)}) 's) -- (list [2 9] [5])
+n -- 2
+seen -- (list (list 2 3) (list 5 4))
+(set n 0)
+(at (select {by: g s: (scan cnt v) from: (select {from: t where: (> v 1)})}) 's) -- (list [2 9] [5])
+n -- 2
+
+;; unchanged: no where:, an aggregate of a scan, a scan in another call, a
+;; scan of no column, and update
+(at (select {by: g s: (scan + v) from: t}) 's) -- (list [1 6] [3 10])
+(at (select {by: g s: (scan add v) from: t}) 's) -- (list [1 6] [3 10])
+(at (select {by: g s: (sum (scan + v)) from: t where: (> v 1)}) 's) -- [11 5]
+(at (select {by: g s: (sum (scan + v)) from: t}) 's) -- [7 13]
+(at (select {by: g s: (+ 1 (scan + v)) from: t where: (> v 1)}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (scan + [1 2 3]) from: t where: (> v 1)}) 's) -- (list [1 6] [3])
+(scan + [1 2 3]) -- [1 3 6]
+(at (update {s: (scan + v) from: t by: g}) 's) -- [1 2 4 6]
+(update {s: (scan + v) from: t by: g where: (> v 1)}) !- nyi
+;; keyless, as #3423 set
+(at (select {s: (scan + v) from: t where: (> v 1)}) 's) -- [3 6 10]
+
+;; over a parted table, the same
+(.sys.exec "rm -rf rf_test_scan3425")
+(.db.splayed.set "rf_test_scan3425/2024.01.01/t/" (table [g v] (list [1 2] [1 2])))
+(.db.splayed.set "rf_test_scan3425/2024.01.02/t/" (table [g v] (list [1 2] [3 4])))
+(set P (.db.parted.get "rf_test_scan3425/" 't))
+(at (select {by: g s: (scan + v) from: P where: (> v 1)}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (sums v) from: P where: (> v 1)}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (scan add v) from: P where: (> v 1)}) 's) -- (list [3 10] [6])
+(at (select {by: g s: (scan-right + v) from: P where: (< v 4)}) 's) -- (list [10 7] [9])
+(at (select {by: g s: (scan + v) from: P where: (> v 1) take: 1}) 's) -- (list [3 10])
+(at (select {by: g s: (scan + v) from: P}) 's) -- (list [1 6] [3 10])
+(.sys.exec "rm -rf rf_test_scan3425")

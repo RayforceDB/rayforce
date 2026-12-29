@@ -41,7 +41,8 @@
 (at (select {r: (+ v (at T2 'a)) from: t take: -2}) 'r) -- [33 44]
 
 ;; a literal symbol naming an output is that output (select.md): the call
-;; reads it, so it is left as written, here (at T2 v)
-(select {a: v r: (+ v (at T2 'a)) from: t}) !- type
+;; reads it, so it is left as written, here (at T2 v); dict + succeeds for
+;; rows 0-2 and row 3 hits out-of-bounds (at T2 4)
+(select {a: v r: (+ v (at T2 'a)) from: t}) !- domain
 ;; an output that reads no row by itself keeps its route
 (at (select {r: (til 4) from: t}) 'r) -- (list [0 1 2 3] [0 1 2 3] [0 1 2 3] [0 1 2 3])

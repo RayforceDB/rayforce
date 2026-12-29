@@ -74,8 +74,11 @@ top level of a script file, which runs as one `do`, is seen the same way by
 the calls made under that frame, and only by them. `pmap` called under the
 frame answers as `map` does: a function naming a hidden name runs its calls
 on the calling thread. Any other thread keeps calling what the global holds.
-A helper a query calls does not see the frame either: its free names are
-source columns and globals ([Names in queries](#names-in-queries)):
+In a query helper, distinguish the call head from a value it reads.
+The head keeps its query lookup. A free numeric argument such as `abc`
+in `(neg abc)` can see the interpreted frame even when a keyless aggregate
+inlines the helper. A calling function's own parameters and local bindings
+stay private (see [Names in queries](#names-in-queries)).
 
 ```lisp
 (set k count)

@@ -3791,12 +3791,43 @@ static ray_t* map_sym_vec_empty_str(ray_binary_fn fn, uint16_t dag_opcode, ray_t
     return r;
 }
 
+static bool map_memo_dict_op(ray_binary_fn fn) {
+    return fn == ray_add_fn || fn == ray_sub_fn || fn == ray_mul_fn ||
+           fn == ray_div_fn || fn == ray_idiv_fn || fn == ray_mod_fn;
+}
+
+static bool map_memo_wanted_binary(ray_binary_fn fn, const ray_t* x) {
+    if (!x || RAY_IS_ERR(x)) return false;
+    if (map_memo_wanted(x)) return true;
+    if (map_memo_dict_op(fn)) {
+        if (x->type == RAY_DICT) {
+            if (g_map_memo.active) return ray_wm_rc(x) > 1;
+            return ray_dict_vals((ray_t*)x)->type == RAY_LIST;
+        }
+    }
+    return false;
+}
+
+bool ray_map_memo_active(void) {
+    return g_map_memo.active;
+}
+
+ray_t* atomic_map_binary_op_memo_run(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
+    return atomic_map_binary_op_memo(fn, dag_opcode, left, right);
+}
+
 ray_t* atomic_map_binary_op(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
-    if (RAY_UNLIKELY(map_memo_wanted(left) || map_memo_wanted(right)))
+    if (RAY_UNLIKELY(map_memo_wanted_binary(fn, left) || map_memo_wanted_binary(fn, right)))
         return atomic_map_binary_op_memo(fn, dag_opcode, left, right);
     return atomic_map_binary_op_c(fn, dag_opcode, left, right);
 }
 static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
+    if ((fn == ray_add_fn || fn == ray_sub_fn || fn == ray_mul_fn ||
+         fn == ray_div_fn || fn == ray_idiv_fn || fn == ray_mod_fn) &&
+        left && right && !RAY_IS_ERR(left) && !RAY_IS_ERR(right) &&
+        left->type != RAY_LIST && right->type != RAY_LIST &&
+        (left->type == RAY_DICT || right->type == RAY_DICT))
+        return fn(left, right);
     if (fn == ray_eq_fn && left && right && !RAY_IS_ERR(left) && !RAY_IS_ERR(right) &&
         (left->type == RAY_DICT || right->type == RAY_DICT ||
                             left->type == RAY_TABLE || right->type == RAY_TABLE))
@@ -6919,9 +6950,9 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
     ray_t* closure = ray_env_capture_locals_rows(&caprows, &capq, args + 1, n - 1);
     if (source) ray_env_pop_scope();
     if (closure && RAY_IS_ERR(closure)) return closure;
-    /* A lambda made inside a query is query text: it keeps the query's
-     * literal rule by running on the tree walker, so it is never compiled.
-     * The serial of the query frame marks it. */
+    /* The query frame's serial marks query text. The original stays
+     * interpreted for query literal rules. An iterator may compile a
+     * private copy of a body independent of those rules (#3418). */
     if (!capq) capq = ray_env_query_serial();
     /* it captures every local it can see, those a narrow window has not
      * bound included, as a window binding them all gave it (#2757) */
@@ -7441,6 +7472,121 @@ static __attribute__((noinline)) bool lambda_query_plain(ray_t* lambda, ray_t* t
     return ok;
 }
 
+/* Query text has different literal and name rules. Admit only parameters,
+ * scalar constants and calls of first-order atomic operators. In particular
+ * a builtin-looking head can be a parameter, a capture or a source column. */
+typedef struct {
+    int64_t names[8];
+    int count;
+    int eval_depth;
+} callback_ops_t;
+
+static bool callback_expr(ray_t* e, ray_t* params, ray_t* cap, callback_ops_t* ops, int depth) {
+    if (!e || depth > 64 || (e->attrs & ATTR_QUOTED)) return false;
+    /* The walker calls ray_eval on the root and each nested operand. */
+    if (ops->eval_depth < depth + 1) ops->eval_depth = depth + 1;
+    int64_t* ids = ray_data(params);
+    if (e->type == -RAY_SYM) {
+        for (int64_t i = 0; i < params->len; i++)
+            if (ids[i] == e->i64) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST) return e->type < 0;
+    if (e->len != 2 && e->len != 3) return false;
+    ray_t** el = ray_data(e);
+    ray_t* h = el[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    int64_t id = h->i64;
+    if (ray_compile_special_name(id) || ray_sym_is_dotted(id)) return false;
+    for (int64_t i = 0; i < params->len; i++)
+        if (ids[i] == id) return false;
+    if ((cap && ray_dict_find_sym(cap, id) >= 0) || ray_env_get_local(id)) return false;
+    ray_t* op = ray_env_get_global(id);
+    if (!op || op->type != (e->len == 2 ? RAY_UNARY : RAY_BINARY) ||
+        !(op->attrs & RAY_FN_ATOMIC) || !RAY_FN_OPCODE(op) ||
+        (op->attrs & (RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED)) ||
+        ray_env_get_compiled(id) != op) return false;
+    int j = 0;
+    while (j < ops->count && ops->names[j] != id) j++;
+    if (j == ops->count) {
+        if (j == (int)(sizeof ops->names / sizeof *ops->names)) return false;
+        ops->names[ops->count++] = id;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (!callback_expr(el[i], params, cap, ops, depth + 1)) return false;
+    return true;
+}
+
+/* Only the private copy carries this trailer. No table or parent reference:
+ * frame changes invalidate even a table address reused in a later query. */
+typedef struct {
+    uint64_t globals, frames;
+    uintptr_t table;
+    int max_entry_depth;
+} callback_key_t;
+
+static inline callback_key_t* callback_key(ray_t* copy) {
+    return (callback_key_t*)((ray_t**)ray_data(copy) + LAMBDA_SLOTS);
+}
+
+static inline bool callback_current(ray_t* copy, ray_t* tbl) {
+    callback_key_t* key = callback_key(copy);
+    return key->frames == g_frame_epoch && key->table == (uintptr_t)tbl &&
+           key->globals == atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
+}
+
+/* Once per iterator, before the first call. Budget for schema lookup as
+ * well as compilation: a wide source can dwarf a small group's work. */
+bool ray_prepare_query_callback(ray_t* lambda, int64_t calls) {
+    if (!g_active_query_table || lambda_lifts(lambda) || LAMBDA_IS_COMPILED(lambda)) return false;
+    ray_t* tbl = g_query_source_table ? g_query_source_table : g_active_query_table;
+    ray_t* copy = LAMBDA_CONSTS(lambda);
+    if (copy) {
+        if (callback_current(copy, tbl)) return true;
+        LAMBDA_CONSTS(lambda) = NULL;
+        ray_release(copy);
+    }
+    if (tbl->type != RAY_TABLE || calls < QUERY_CALLBACK_MIN_CALLS + ray_table_ncols(tbl) / 32) return false;
+    uint64_t ge = atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
+    ray_t* params = LAMBDA_PARAMS(lambda);
+    ray_t* body = LAMBDA_BODY(lambda);
+    if (!params || params->type != RAY_SYM || (params->len != 1 && params->len != 2) ||
+        !body || body->type != RAY_LIST || body->len != 1) return false;
+    /* In particular, null is a keyword even in parameter position. */
+    int64_t* ids = ray_data(params);
+    for (int64_t i = 0; i < params->len; i++) {
+        if (ray_compile_special_name(ids[i]) || ray_sym_is_dotted(ids[i])) return false;
+        for (int64_t j = 0; j < i; j++) if (ids[i] == ids[j]) return false;
+    }
+    callback_ops_t ops = {0};
+    if (!callback_expr(*(ray_t**)ray_data(body), params, LAMBDA_CLOSURE(lambda), &ops, 0)) return false;
+    /* A source column shadows even a builtin. Check each distinct head
+     * only once, without fetching or decoding any columns. */
+    ray_t* schema = ray_table_schema(tbl);
+    if (!schema) return false;
+    int64_t* names = ray_data(schema);
+    for (int j = 0; j < ops.count; j++)
+        for (int64_t i = 0; i < schema->len; i++)
+            if (names[i] == ops.names[j]) return false;
+
+    copy = ray_alloc(LAMBDA_SLOTS * sizeof(ray_t*) + sizeof(callback_key_t));
+    if (!copy) return false;
+    copy->type = RAY_LAMBDA;
+    copy->attrs = 0;
+    copy->len = 0;
+    memset(ray_data(copy), 0, LAMBDA_SLOTS * sizeof(ray_t*));
+    ray_retain(params);
+    ray_retain(body);
+    LAMBDA_PARAMS(copy) = params;
+    LAMBDA_BODY(copy) = body;
+    ray_compile(copy);
+    if (!LAMBDA_IS_COMPILED(copy)) { ray_release(copy); return false; }
+    *callback_key(copy) = (callback_key_t){ge, g_frame_epoch, (uintptr_t)tbl,
+                                           RAY_EVAL_MAX_DEPTH - ops.eval_depth};
+    LAMBDA_CONSTS(lambda) = copy;
+    return true;
+}
+
 ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc) {
     if (RAY_UNLIKELY(lambda_lifts(lambda)))
         return call_lambda_impl(lambda, call_args, argc, false, 0, NULL, false, NULL);
@@ -7451,7 +7597,21 @@ ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc) {
      * query's rows.  A lambda made inside the query is query text and
      * keeps its own path, which already sees the columns; a body that can
      * reach no column (lambda_query_plain) needs no frame. */
-    if (RAY_UNLIKELY(g_active_query_table != NULL) && !LAMBDA_CAPQ(lambda)) {
+    if (RAY_UNLIKELY(g_active_query_table != NULL)) {
+        if (LAMBDA_CAPQ(lambda)) {
+            if (LAMBDA_IS_COMPILED(lambda)) return vm_exec(lambda, call_args, argc);
+            /* The walker forces even unused lazy arguments and reports
+             * generic nulls differently from the VM. Check on cache hits too. */
+            ray_t* copy = LAMBDA_CONSTS(lambda);
+            if (copy && (argc == 1 || argc == 2) &&
+                !RAY_IS_NULL(call_args[0]) && !ray_is_lazy(call_args[0]) &&
+                (argc == 1 || (!RAY_IS_NULL(call_args[1]) && !ray_is_lazy(call_args[1]))) &&
+                argc == ray_len(LAMBDA_PARAMS(lambda)) && __VM->scope_depth <= RAY_SCOPE_CAP - 2 &&
+                __VM->eval_depth <= callback_key(copy)->max_entry_depth &&
+                callback_current(copy, g_query_source_table ? g_query_source_table : g_active_query_table))
+                return vm_exec(copy, call_args, argc);
+            return call_lambda_impl(lambda, call_args, argc, false, 0, NULL, false, NULL);
+        }
         ray_t* tbl = g_query_source_table ? g_query_source_table : g_active_query_table;
         /* The cached answer first, inline: a plain body checked against
          * this table under this global epoch (lambda_query_plain). */

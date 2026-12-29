@@ -268,6 +268,25 @@ static inline const char* ray_sym_domain_raw_str(const ray_sym_domain_raw_t* r,
     *len = l;
     return (const char*)p + 4;
 }
+/* Where entry `pos` (below r->count) of a plain file (r->z NULL) starts: its
+ * string's first byte, and *len its length when the index holds it (below
+ * 65535), else 65535, and the 4 bytes before the string hold it.  Reads the
+ * index block and, for an entry of the block before `pos` of 65535 bytes or
+ * longer, that record's header; never the entry's own record, so a caller
+ * can ask for many entries' records ahead of reading any.  The position
+ * ray_sym_domain_raw_str answers, by the same walk. */
+static inline const char* ray_sym_domain_raw_loc(const ray_sym_domain_raw_t* r,
+                                                 int64_t pos, uint32_t* len) {
+    const int64_t k = pos / RAY_SYM_INDEX_STRIDE;
+    const unsigned char* p = r->map + r->ib[k].off;
+    for (int64_t i = k * RAY_SYM_INDEX_STRIDE; i < pos; i++) {
+        uint32_t l = r->ib[k].len[i - k * RAY_SYM_INDEX_STRIDE];
+        if (l == 65535) memcpy(&l, p, 4);
+        p += 4 + (size_t)l;
+    }
+    *len = r->ib[k].len[pos - k * RAY_SYM_INDEX_STRIDE];
+    return (const char*)p + 4;
+}
 /* The length of a compressed file's entry `pos` of 65535 bytes or longer
  * (below r->count): summed over its coded record's symbols, which are
  * read, not decoded. */

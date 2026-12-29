@@ -1,0 +1,182 @@
+;; A keyless select's scan, scan-left or scan-right of a column is a running
+;; fold of that column: the direct call over the whole column, one value per
+;; row, rows a where: drops included, and the where: rows of it kept (#3423).
+;; Before, it was called row by row, with one cell, and raised type.
+(set t (table [g v] (list [1 1 2] [1 2 3])))
+(set add (fn [a b] (+ a b)))
+
+;; builtin, named and inline callbacks, alone and beside a literal
+(at (select {s: (scan + v) from: t}) 's) -- [1 3 6]
+(at (select {s: (scan + v) k: 7 from: t}) 's) -- [1 3 6]
+(at (select {s: (scan add v) from: t}) 's) -- [1 3 6]
+(at (select {s: (scan add v) k: 7 from: t}) 's) -- [1 3 6]
+(at (select {s: (scan (fn [a b] (+ a b)) v) from: t}) 's) -- [1 3 6]
+(at (select {s: (scan (fn [a b] (+ a b)) v) k: 7 from: t}) 's) -- [1 3 6]
+(at (select {s: (scan + v) k: 7 from: t}) 'k) -- [7 7 7]
+;; an initial value and both directions
+(at (select {s: (scan + 0 v) from: t}) 's) -- [1 3 6]
+(at (select {s: (scan + 10 v) k: 7 from: t}) 's) -- [11 13 16]
+(at (select {s: (scan-left + v) from: t}) 's) -- [1 3 6]
+(at (select {s: (scan-left add v) k: 7 from: t}) 's) -- [1 3 6]
+(at (select {s: (scan-right + v) from: t}) 's) -- [6 5 3]
+(at (select {s: (scan-right (fn [a b] (+ a b)) v) k: 7 from: t}) 's) -- [6 5 3]
+;; a name bound to scan is scan
+(set sc scan)
+(at (select {s: (sc + v) from: t}) 's) -- [1 3 6]
+;; beside a row output: a table of the rows
+(count (select {s: (scan + v) w: v from: t})) -- 3
+(at (select {s: (scan + v) w: v from: t}) 's) -- [1 3 6]
+(at (select {s: (scan + v) w: v from: t}) 'w) -- [1 2 3]
+;; inside another call
+(at (select {s: (+ 1 (scan + v)) from: t}) 's) -- [2 4 7]
+(at (select {s: (count (scan + v)) k: 7 from: t}) 's) -- [3]
+
+;; under where: the whole table's scan at the kept rows, as sums there
+(at (select {s: (scan + v) where: (> v 1) from: t}) 's) -- [3 6]
+(at (select {s: (scan + v) k: 7 where: (> v 1) from: t}) 's) -- [3 6]
+(at (select {s: (scan add v) where: (> v 1) from: t}) 's) -- [3 6]
+(at (select {s: (scan (fn [a b] (+ a b)) v) where: (> v 1) from: t}) 's) -- [3 6]
+(at (select {s: (scan-right + v) where: (> v 1) from: t}) 's) -- [5 3]
+(at (select {s: (sums v) where: (> v 1) from: t}) 's) -- [3 6]
+(at (select {s: (+ 1 (scan + v)) where: (> v 1) from: t}) 's) -- [4 7]
+;; the kept rows alone: select them first
+(at (select {s: (scan + v) from: (select {from: t where: (> v 1)})}) 's) -- [2 5]
+;; no row kept, no row in the table
+(at (select {s: (scan + v) where: (> v 5) from: t}) 's) -- []
+(count (select {s: (scan + v) k: 7 where: (> v 5) from: t})) -- 0
+;; over no row, what the direct call gives over no element
+(at (select {s: (scan + v) from: (table [v] (list (til 0)))}) 's) -- (scan + (til 0))
+
+;; a callback with an effect: called as the direct call over the whole
+;; column calls it, once per pair, where: or not
+(set n 0)
+(set seen (list))
+(set cnt (fn [a b] (set n (+ n 1)) (set seen (concat seen (list (list a b)))) (+ a b)))
+(at (select {s: (scan cnt v) from: t}) 's) -- [1 3 6]
+n -- 2
+(set n 0)
+(at (select {s: (scan cnt v) k: 7 from: t}) 's) -- [1 3 6]
+n -- 2
+(set n 0)
+(set seen (list))
+(at (select {s: (scan cnt v) where: (> v 1) from: t}) 's) -- [3 6]
+n -- 2
+seen -- (list (list 1 2) (list 3 3))
+(set n 0)
+(at (select {s: (scan cnt v) k: 7 where: (> v 1) from: t}) 's) -- [3 6]
+n -- 2
+(set n 0)
+(set seen (list))
+(at (select {s: (scan cnt v) from: (select {from: t where: (> v 1)})}) 's) -- [2 5]
+n -- 1
+seen -- (list (list 2 3))
+(set n 0)
+(at (select {s: (scan (fn [a b] (set n (+ n 1)) (+ a b)) v) where: (> v 1) from: t}) 's) -- [3 6]
+n -- 2
+(set n 0)
+(set seen (list))
+(at (select {s: (scan-right cnt v) from: t}) 's) -- [6 5 3]
+seen -- (list (list 2 3) (list 1 5))
+;; written twice, it runs twice, as two direct calls do
+(set n 0)
+(at (select {a: (scan cnt v) b: (scan cnt v) from: t}) 'b) -- [1 3 6]
+n -- 4
+
+;; errors: the callback's own, raised once, as the direct call raises it,
+;; where: or not, and an earlier output's first
+(select {s: (scan (fn [a b] (raise "boom")) v) from: t}) !- domain
+(try (select {s: (scan (fn [a b] (raise "boom")) v) from: t}) (fn [e] e)) -- "boom"
+(set bang (fn [a b] (set n (+ n 1)) (raise "bang")))
+(set n 0)
+(try (select {s: (scan bang v) from: t}) (fn [e] e)) -- "bang"
+n -- 1
+(set n 0)
+(try (select {s: (scan bang v) where: (> v 1) from: t}) (fn [e] e)) -- "bang"
+n -- 1
+(set n 0)
+(try (select {s: (scan bang v) k: 7 where: (> v 1) from: t}) (fn [e] e)) -- "bang"
+n -- 1
+;; one with no effect of its own raises its error too, where: or not
+(try (select {s: (scan (fn [a b] (raise "boom")) v) where: (> v 1) from: t}) (fn [e] e)) -- "boom"
+(try (select {s: (scan (fn [a b] (raise "boom")) v) k: 7 where: (> v 1) from: t}) (fn [e] e)) -- "boom"
+;; and a grouped select after it reads as before
+(at (select {s: (scan + v) by: g from: t}) 's) -- (list [1 3] [6])
+;; and so do selects and an update whose scans the hoist does not take: an
+;; aggregate's, grouped and keyless, and update's, which reads the whole
+;; table itself
+(at (select {s: (sum (scan + v)) by: g where: (> v 1) from: t}) 's) -- [2 5]
+(at (select {s: (count (scan + v)) k: 7 where: (> v 1) from: t}) 's) -- [2]
+(at (update {s: (scan + v) from: t where: (> v 1)}) 's) -- [0Nl 3 6]
+;; one that raises on its first call raises, and is not called again
+(set once (fn [a b] (set n (+ n 1)) (if (== n 1) (raise "first") (+ a b))))
+(set n 0)
+(try (select {s: (scan once v) from: t}) (fn [e] e)) -- "first"
+n -- 1
+(set n 0)
+(try (select {s: (scan once v) where: (> v 1) from: t}) (fn [e] e)) -- "first"
+n -- 1
+(set n 0)
+(try (select {a: (raise "first") s: (scan (fn [a b] (set n 1) (raise "boom")) v) from: t}) (fn [e] e)) -- "first"
+n -- 0
+(set n 0)
+(try (select {a: (raise "x") s: (scan cnt v) from: t}) (fn [e] e)) -- "x"
+n -- 0
+(set n 0)
+(try (select {a: (raise "x") s: (scan cnt v) where: (> v 1) from: t}) (fn [e] e)) -- "x"
+n -- 0
+;; a where: that raises raises before the callback runs
+(set n 0)
+(select {s: (scan cnt v) where: (> v 'a) from: t}) !- type
+n -- 0
+
+;; a scan in an arm the select does not take is not called
+(set n 0)
+(at (select {s: (if false (scan cnt v) 7) from: t}) 's) -- [7 7 7]
+n -- 0
+(at (select {s: (if (> v 100) (scan cnt v) 7) from: t}) 's) -- [7 7 7]
+n -- 0
+(at (select {s: (if (> v 100) (scan cnt v) 7) where: (> v 1) from: t}) 's) -- [7 7]
+n -- 0
+
+;; a scan of an earlier output reads that output
+(at (select {v: (* v 10) s: (scan + v) from: t}) 's) -- [10 30 60]
+(at (select {w: (* v 10) s: (scan + w) from: t}) 's) -- [10 30 60]
+
+;; a callback's parameters hide the columns, and earlier outputs, of their
+;; names
+(at (select {s: (scan (fn [v x] (+ v x)) v) from: t}) 's) -- [1 3 6]
+(at (select {s: (scan (fn [a b] (+ a b)) v) from: (table [a v] (list [1 1 1] [1 2 3]))}) 's) -- [1 3 6]
+(set sh (fn [v x] (+ v x)))
+(at (select {s: (scan sh v) where: (> v 1) from: t}) 's) -- [3 6]
+(at (select {a: (scan + v) b: (scan add v) from: t}) 'b) -- [1 3 6]
+(at (select {a: (add v 1) b: (scan add v) from: t}) 'b) -- [1 3 6]
+
+;; a scan of a column whose cells are not numbers: one cell per row, of
+;; whatever type the callback gives, where: or not
+(set u (table [v] (list ['A 'B 'C])))
+(at (select {s: (scan (fn [a b] a) v) from: u}) 's) -- ['A 'A 'A]
+(at (select {s: (scan (fn [a b] a) v) where: (!= v 'A) from: u}) 's) -- ['A 'A]
+(at (select {s: (scan (fn [a b] (list a b)) v) where: (!= v 'A) from: u}) 's) -- (list ['A 'B] (list ['A 'B] 'C))
+
+;; only a column named as it stands is scanned whole: a collection
+;; computed from it, even (+ v 0), is made and scanned per row, as before
+(select {s: (scan + (+ v 0)) from: t}) !- type
+(select {s: (scan + (+ v 0)) where: (> v 1) from: t}) !- type
+;; a callback that reads a column itself is called per row, as before
+(select {s: (scan (fn [a b] (+ a b g)) v) from: t}) !- type
+;; a collection made per row is scanned per row, as before: one of
+;; another length than the table, and one of the same
+(at (select {s: (scan + (list v (+ v 10))) from: t}) 's) -- (list [1 12] [2 14] [3 16])
+(at (select {s: (scan + (list v v v)) from: t}) 's) -- (list [1 2 3] [2 4 6] [3 6 9])
+(at (select {s: (scan + (til v)) from: t}) 's) -- (list [0] [0 1] [0 1 3])
+
+;; unchanged: grouped without where:, column-free and LIST-column scans
+(at (select {s: (scan + v) by: g from: t}) 's) -- (list [1 3] [6])
+;; grouped under where:, the whole table's scan at the kept rows, split by
+;; group, as sums (#3425)
+(at (select {s: (scan + v) by: g where: (> v 1) from: t}) 's) -- (list [3] [6])
+(at (select {s: (scan + [1 2 3]) from: t}) 's) -- (list [1 3 6] [1 3 6] [1 3 6])
+(at (select {s: (scan + l) from: (table [l] (list (list [1 2] [3 4])))}) 's) -- (list [1 3] [3 7])
+;; update reads the whole table, as before
+(at (update {s: (scan + v) from: t}) 's) -- [1 3 6]
+(at (update {s: (scan + v) from: t where: (> v 1)}) 's) -- [0Nl 3 6]

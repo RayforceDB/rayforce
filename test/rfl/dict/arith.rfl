@@ -1,0 +1,343 @@
+;; Dictionary arithmetic: +, -, /, div, %, wsum, and sum over list-of-dicts
+(set da_a (dict [a b] [1 2]))
+(set da_b (dict [b c] [4 3]))
+(+ da_a da_b) -- {a:1 b:6 c:3}
+(- da_a da_b) -- {a:1 b:-2 c:-3}
+(+ 10 da_a) -- {a:11 b:12}
+(+ da_a 10) -- {a:11 b:12}
+(- 10 da_a) -- {a:9 b:8}
+(- da_a 1) -- {a:0 b:1}
+(+ (dict [] []) da_a) -- {a:1 b:2}
+(- (dict [] []) da_a) -- {a:-1 b:-2}
+(+ (dict [a] [0Nl]) (dict [a] [2])) -- {a:0Nl}
+(+ (dict [a] (enlist [1 2])) (dict [a] (enlist [3 4]))) -- (dict [a] (enlist [4 6]))
+(+ (dict [a] (enlist {x:1})) (dict [a] (enlist {x:2}))) -- {a:{x:3}}
+(+ (dict [a] [1]) (dict [1] [2])) !- type
+(+ da_a "bad") !- type
+
+(/ (dict [a b] [10 8]) (dict [b c] [2 4])) -- {a:10.0 b:4.0 c:0.25}
+(/ (dict [a b] [10 8]) 2) -- {a:5.0 b:4.0}
+(/ 20 (dict [a b] [4 5])) -- {a:5.0 b:4.0}
+(div (dict [a b] [7 9]) (dict [b c] [2 3])) -- {a:7 b:4 c:0}
+(div (dict [a b] [7 9]) 2) -- {a:3 b:4}
+(% (dict [a b] [7 9]) (dict [b c] [4 5])) -- {a:0 b:1 c:1}
+(% (dict [a b] [7 9]) 4) -- {a:3 b:1}
+
+;; Indirect calls and queries
+(do (let f +) (f da_a da_b)) -- {a:1 b:6 c:3}
+(set da_t (table [v] (enlist [1 2])))
+(at (select {r: (+ da_a da_b) from: da_t}) 'r) -- (list {a:1 b:6 c:3} {a:1 b:6 c:3})
+
+;; wsum on dicts
+(wsum (dict [a b] [2 3]) (dict [b c] [4 5])) -- 12.0
+(wsum (dict [a b] [2 3]) (dict [b a] [4 5])) -- 22.0
+(wsum (dict [a] [1]) (dict [b] [2])) -- 0.0
+(wsum (dict [] []) (dict [a] [2])) -- 0.0
+(wsum (dict [a b] [2 0Nl]) (dict [a b] [5 7])) -- 10.0
+(wsum (dict [a] [1]) [1]) !- type
+(wsum (dict [a] [1]) (dict [1] [2])) !- type
+
+;; sum over list of dicts
+(sum (list {a:1 b:2})) -- {a:1 b:2}
+(sum (list {a:1 b:2} {b:3 c:4} {a:5 c:-1})) -- {a:6 b:5 c:3}
+(sum (list {a:1} 2)) !- type
+
+;; 4,096-key linear scaling checks
+(set da_n 4096)
+(set da_k (til da_n))
+(set da_d (dict da_k (+ da_k 1)))
+(set da_e (dict (reverse da_k) (+ (til da_n) 2)))
+(set da_rs (+ da_d da_e))
+(count da_rs) -- 4096
+(at da_rs 0) -- 4098
+(at da_rs 4095) -- 4098
+(wsum da_d (dict (reverse da_k) (take [1] da_n))) -- 8390656.0
+
+;; LIST-backed date and timestamp keys are distinct under dictionary equality.
+(set da_date (read-value "(dict (list 2000.01.01) [2])"))
+(set da_stamp (read-value "(dict (list 2000.01.01D00:00:00.000000000) [5])"))
+(count (* da_date da_stamp)) -- 2
+(value (* da_date da_stamp)) -- (list 2 5)
+(wsum da_date da_stamp) -- 0.0
+
+;; Grouped aggregation and arithmetic on columns containing dictionaries.
+(set da_rows (table [g d] (list [1 1 2] (list {a:1} {a:2} {b:3}))))
+(at (select {s: (sum d) from: da_rows by: g}) 's) -- (list {a:3} {b:3})
+(at (select {s: (sum (* d 2)) from: da_rows by: g}) 's) -- (list {a:6} {b:6})
+(at (select {s: (sum (* d 2)) from: da_rows}) 's) -- (list {a:6 b:6})
+(at (select {s: (sum (* d 2)) from: da_rows where: (> g 1)}) 's) -- (list {b:6})
+(at (select {s: (sum (* d 2)) from: da_rows by: g where: (> g 1)}) 's) -- (list {b:6})
+(at (select {s: (* d 2) from: da_rows}) 's) -- (list {a:2} {a:4} {b:6})
+(at (select {s: (* d 2) from: da_rows where: (> g 1)}) 's) -- (list {b:6})
+(set da_empty_mul (at (select {s: (* d 2) from: da_rows where: (> g 2)}) 's))
+(count da_empty_mul) -- 0
+(type da_empty_mul) -- 'I64
+(set da_empty_sum (at (select {s: (sum d) from: da_rows by: g where: (> g 2)}) 's))
+(count da_empty_sum) -- 0
+(type da_empty_sum) -- 'I64
+(set da_empty_csum (at (select {s: (sum (* d 2)) from: da_rows by: g where: (> g 2)}) 's))
+(count da_empty_csum) -- 0
+(type da_empty_csum) -- 'I64
+
+;; Singleton dict sum preserves narrow types without extra arithmetic.
+(identical (sum (list {a:2h})) {a:2h}) -- true
+(identical (sum (list {a:2e})) {a:2e}) -- true
+(sum (list {a:"bad"})) !- type
+
+;; Typed alignment preserves present nulls and supplies identities for misses.
+(set da_typed_left (read-value "(dict [1 2 3] [2 3 0Nl])"))
+(set da_typed_right (read-value "(dict [2 4] [0Nl 5])"))
+(value (* da_typed_left da_typed_right)) -- (list 2 0Nl 0Nl 5)
+(wsum da_typed_left da_typed_right) -- 0.0
+(wsum da_typed_left da_typed_left) -- 13.0
+
+;; Mixed typed partial alignment stays bulk and preserves per-position promotion.
+(set da_mxl (dict [a b] [1 2]))
+(set da_mxr (dict [b c] [3.5 4.5]))
+(set da_mxres (+ da_mxl da_mxr))
+(type (at da_mxres 'a)) -- 'i64
+(type (at da_mxres 'b)) -- 'f64
+(type (at da_mxres 'c)) -- 'f64
+(at da_mxres 'a) -- 1
+(at da_mxres 'b) -- 5.5
+(at da_mxres 'c) -- 4.5
+(set da_i16l (dict [a b] [1h 2h]))
+(set da_i16r (dict [b] [3h]))
+(set da_i16res (+ da_i16l da_i16r))
+(type (at da_i16res 'a)) -- 'i64
+(type (at da_i16res 'b)) -- 'i16
+(set da_big_f64 (dict (til 50000) (as 'F64 (til 50000))))
+(set da_big_i64 (dict (til 49999) (til 49999)))
+(set da_big_mix (+ da_big_f64 da_big_i64))
+(count da_big_mix) -- 50000
+(at da_big_mix 49999) -- 49999.0
+(< (at (.mem.ts (+ da_big_f64 da_big_i64)) 'alloc-count) 60000) -- true
+
+;; Shared nested dictionary arithmetic should visit each child once.
+(set da_shared {a:1})
+(set da_shared (fold (fn [d i] (dict [a b] (list d d))) da_shared (til 14)))
+(< (at (.mem.ts (* da_shared 2)) 'alloc-count) 300) -- true
+
+;; Wide sharing of scalar-valued dictionary leaves should compute the leaf once.
+(set da_leaf (dict (til 4096) (til 4096)))
+(set da_wide (dict (map (fn [i] (as 'sym (concat "k" (as 'str i)))) (til 64)) (take (list da_leaf) 64)))
+(at (at (* da_wide 2) 'k63) 4095) -- 8190
+(< (at (.mem.ts (* da_wide 2)) 'alloc-count) 10000) -- true
+
+;; Building a growing key union should allocate in proportion to input size.
+(set da_singletons (map (fn [x] (dict (as 'I64 (list x)) [1])) (til 2000)))
+(set da_union (sum da_singletons))
+(count da_union) -- 2000
+(at da_union 1999) -- 1
+(< (at (.mem.ts (sum da_singletons)) 'alloc-count) 10000) -- true
+
+;; Typed-value dictionary singletons also accumulate linearly.
+(set da_typed_sing (map (fn [x] (read-value (concat "(dict [" (concat (as 'str x) "] [1])")))) (til 1000)))
+(set da_typed_union (sum da_typed_sing))
+(count da_typed_union) -- 1000
+(at da_typed_union 999) -- 1
+(identical da_typed_union (sum (map (fn [d] (dict (key d) (enlist (first (value d))))) da_typed_sing))) -- true
+(< (at (.mem.ts (sum da_typed_sing)) 'alloc-count) 15000) -- true
+
+;; Aligned typed-value dict sum preserves typed output matching +.
+(set da_ta (read-value "(dict [a b] [1 2])"))
+(set da_tb (read-value "(dict [a b] [3 4])"))
+(identical (sum (list da_ta da_tb)) (+ da_ta da_tb)) -- true
+
+;; Typed-vector mixed partial alignment exercises dict_partial_numeric directly.
+(set da_tmxl (read-value "(dict [a b] [1 2])"))
+(set da_tmxr (read-value "(dict [b c] [3.5 4.5])"))
+(type (value da_tmxl)) -- 'I64
+(type (value da_tmxr)) -- 'F64
+(set da_tmxres (+ da_tmxl da_tmxr))
+(type (at da_tmxres 'a)) -- 'i64
+(type (at da_tmxres 'b)) -- 'f64
+(type (at da_tmxres 'c)) -- 'f64
+(at da_tmxres 'a) -- 1
+(at da_tmxres 'b) -- 5.5
+(at da_tmxres 'c) -- 4.5
+(set da_ti16l (read-value "(dict [a b] [1h 2h])"))
+(set da_ti16r (read-value "(dict [b] [3h])"))
+(type (value da_ti16l)) -- 'I16
+(type (value da_ti16r)) -- 'I16
+(set da_ti16res (+ da_ti16l da_ti16r))
+(type (at da_ti16res 'a)) -- 'i64
+(type (at da_ti16res 'b)) -- 'i16
+
+;; Dictionary constants inside computed sums map row-wise.
+(set da_qt (table [g d] (list [1 1 2] (list {a:1} {a:2} {b:3}))))
+(set da_tk {a:5})
+(at (xasc (select {s: (sum (+ d da_tk)) from: da_qt by: g}) 'g) 's) -- (list {a:13} {b:3 a:5})
+(at (select {s: (sum (+ d da_tk)) from: da_qt}) 's) -- (list {a:18 b:3})
+(at (xasc (select {s: (sum (+ da_tk d)) from: da_qt by: g}) 'g) 's) -- (list {a:13} {a:5 b:3})
+(at (xasc (select {s: (sum (+ d {a:5})) from: da_qt by: g}) 'g) 's) -- (list {a:13} {b:3 a:5})
+(at (select {s: (sum (+ d da_tk)) from: da_qt where: (== g 1) by: g}) 's) -- (list {a:13})
+
+;; Filtered projections must not evaluate discarded dictionary rows.
+(set da_ft (table [g d e] (list [1 2] (list {a:[1 2]} {a:[1 2 3]}) (list {a:[3 4]} {a:[3 4]}))))
+(at (select {s: (+ d e) from: da_ft where: (== g 1)}) 's) -- (list {a:[4 6]})
+(set da_ftk (table [g d e] (list [1 2] (list {a:1} (dict [1] [2])) (list {a:3} {a:4}))))
+(at (select {s: (+ d e) from: da_ftk where: (== g 1)}) 's) -- (list {a:4})
+
+;; Nullable dictionary column dispatch does not depend on row 0.
+(set da_nt (table [g d] (list [1 2] (list {a:1} 0Nl))))
+(at (select {s: (+ d 1) from: da_nt}) 's) -- (list {a:2} 0Nl)
+(at (select {s: (+ d 1) from: (reverse da_nt)}) 's) -- (list 0Nl {a:2})
+(at (select {s: (+ d 1) from: (reverse da_nt) where: (== g 1)}) 's) -- (list {a:2})
+(at (select {s: (+ d 1) from: da_nt where: (== g 2)}) 's) -- (list 0Nl)
+
+;; Reordered typed dictionaries keep typed values in sum (matching +).
+(set da_ra (read-value "(dict [a b] [1 2])"))
+(set da_rb (read-value "(dict [b a] [3 4])"))
+(identical (+ da_ra da_rb) (sum (list da_ra da_rb))) -- true
+(wsum (value (sum (list da_ra da_rb))) [1 2]) -- 15.0
+
+;; Aligned typed dictionary sum uses bulk vector arithmetic (not per-key boxing).
+(set da_aln_body (fold concat "" (map (fn [x] (concat (as 'str x) " ")) (til 2000))))
+(set da_aln_text (concat "(dict [" (concat da_aln_body (concat "] [" (concat da_aln_body "])")))))
+(set da_aln_a (read-value da_aln_text))
+(set da_aln_b (read-value da_aln_text))
+(type (value da_aln_a)) -- 'I64
+(identical (sum (list da_aln_a da_aln_b)) (+ da_aln_a da_aln_b)) -- true
+(< (at (.mem.ts (sum (list da_aln_a da_aln_b))) 'alloc-count) 200) -- true
+
+;; Reordered typed dictionary sum also uses bulk vector gather + add.
+(set da_rev_body (fold concat "" (map (fn [x] (concat (as 'str x) " ")) (reverse (til 2000)))))
+(set da_rev_text (concat "(dict [" (concat da_rev_body (concat "] [" (concat da_rev_body "])")))))
+(set da_rev_b (read-value da_rev_text))
+(identical (sum (list da_aln_a da_rev_b)) (+ da_aln_a da_rev_b)) -- true
+(< (at (.mem.ts (sum (list da_aln_a da_rev_b))) 'alloc-count) 200) -- true
+(set da_rev_10 (list da_aln_a da_rev_b da_aln_a da_rev_b da_aln_a da_rev_b da_aln_a da_rev_b da_aln_a da_rev_b))
+(identical (sum da_rev_10) (fold + da_rev_10)) -- true
+(< (at (.mem.ts (sum da_rev_10)) 'alloc-count) 200) -- true
+
+;; Empty dict beside narrow aligned typed dict still promotes like +.
+(identical (sum (list (dict [] []) da_ti16l)) (+ (dict [] []) da_ti16l)) -- true
+
+;; Singleton validation memoizes shared nested dictionaries (depth 22).
+(set da_s22 (fold (fn [d i] (dict [a b] (list d d))) {x:1} (til 22)))
+(identical (sum (list da_s22)) da_s22) -- true
+(set da_bad22 (fold (fn [d i] (dict [a b] (list d d))) {x:"bad"} (til 22)))
+(sum (list da_bad22)) !- type
+
+;; Grouped dict sums handle leading nulls and all-null groups via holistic OP_SUM.
+(set da_lnt (reverse (table [g d] (list [2 2 1] (list {a:2} {a:1} 0Nl)))))
+(at (xasc (select {s: (sum (+ d 1)) from: da_lnt by: g}) 'g) 's) -- (list 0 {a:5})
+(set da_allnt (reverse (table [g d] (list [2 1 1] (list {a:1} 0Nl 0Nl)))))
+(at (xasc (select {s: (sum (+ d 1)) from: da_allnt by: g}) 'g) 's) -- (list 0 {a:2})
+
+;; Filtered update skips discarded dictionary rows across all arithmetic ops.
+(set da_upd (update {d: (+ d e) from: da_ft where: (== g 1)}))
+(at da_upd 'd) -- (list {a:[4 6]} {a:[1 2 3]})
+(set da_upd_sub (update {d: (- d e) from: da_ft where: (== g 1)}))
+(at da_upd_sub 'd) -- (list {a:[-2 -2]} {a:[1 2 3]})
+(set da_upd_mul (update {d: (* d e) from: da_ft where: (== g 1)}))
+(at da_upd_mul 'd) -- (list {a:[3 8]} {a:[1 2 3]})
+(set da_upd_div (update {d: (/ d e) from: da_ft where: (== g 1)}))
+(at da_upd_div 'd) -- (list {a:[0.3333333333333333 0.5]} {a:[1 2 3]})
+(set da_upd_idiv (update {d: (div d e) from: da_ft where: (== g 1)}))
+(at da_upd_idiv 'd) -- (list {a:[0 0]} {a:[1 2 3]})
+(set da_upd_mod (update {d: (% d e) from: da_ft where: (== g 1)}))
+(at da_upd_mod 'd) -- (list {a:[1 2]} {a:[1 2 3]})
+
+;; Near-aligned and offset typed I64/F64 dict sums stay on bulk unboxed paths.
+(set da_na_mk (fn [off len] (read-value (concat "(dict [" (concat (fold concat "" (map (fn [x] (concat (as 'str (+ x off)) " ")) (til len))) (concat "] [" (concat (fold concat "" (map (fn [x] (concat (as 'str x) " ")) (til len))) "])")))))))
+(set da_na_a (da_na_mk 0 2000))
+(set da_na_s (da_na_mk 1 2000))
+(set da_na_19 (concat (take (list da_na_a) 19) (list da_na_s)))
+(identical (sum da_na_19) (fold + da_na_19)) -- true
+(< (at (.mem.ts (sum da_na_19)) 'alloc-count) 4000) -- true
+(set da_off_20 (map (fn [i] (da_na_mk (* i 5) 2000)) (til 20)))
+(identical (sum da_off_20) (fold + da_off_20)) -- true
+(< (at (.mem.ts (sum da_off_20)) 'alloc-count) 4000) -- true
+(set da_f64_a (read-value "(dict [1 2 3] [0.0 -0.0 0Nf])"))
+(set da_f64_b (read-value "(dict [2 3 4] [-0.0 1.5 -0.0])"))
+(identical (sum (list da_f64_a da_f64_b)) (fold + (list da_f64_a da_f64_b))) -- true
+(set da_emp_u (list (dict [] []) da_na_a da_na_s))
+(identical (sum da_emp_u) (fold + da_emp_u)) -- true
+(identical (sum (list da_f64_a da_f64_b (dict [] []))) (fold + (list da_f64_a da_f64_b (dict [] [])))) -- true
+
+;; Regressions for task:4966 Blockers 1-4:
+;; 1. Empty dict promotes narrow I16 immediately (no wrap-around before promotion).
+(set da_ov_a (read-value "(dict [a b] [30000h 1h])"))
+(set da_ov_b (read-value "(dict [a b] [10000h 2h])"))
+(set da_ov_br (read-value "(dict [b a] [2h 10000h])"))
+(set da_ov_z (dict [] []))
+(identical (sum (list da_ov_a da_ov_z da_ov_b)) (fold + (list da_ov_a da_ov_z da_ov_b))) -- true
+(at (sum (list da_ov_a da_ov_z da_ov_b)) 'a) -- 40000
+(identical (sum (list da_ov_z da_ov_a da_ov_b)) (fold + (list da_ov_z da_ov_a da_ov_b))) -- true
+(identical (sum (list da_ov_a da_ov_b da_ov_z)) (fold + (list da_ov_a da_ov_b da_ov_z))) -- true
+(identical (sum (list da_ov_a da_ov_z da_ov_br)) (fold + (list da_ov_a da_ov_z da_ov_br))) -- true
+(at (sum (list da_ov_a da_ov_z da_ov_br)) 'a) -- 40000
+(identical (sum (list da_ov_z da_ov_a da_ov_br)) (fold + (list da_ov_z da_ov_a da_ov_br))) -- true
+
+;; 2. Typed F64 union normalizes overflow to 0Nf (not inf) and propagates it.
+(set da_f_ov1 (read-value "(dict [a b] [1e308 1.0])"))
+(set da_f_ov2 (read-value "(dict [b a] [2.0 1e308])"))
+(set da_f_ov3 (read-value "(dict [a b] [1.0 1.0])"))
+(identical (sum (list da_f_ov1 da_f_ov2)) (fold + (list da_f_ov1 da_f_ov2))) -- true
+(nil? (at (sum (list da_f_ov1 da_f_ov2)) 'a)) -- true
+(identical (sum (list da_f_ov1 da_f_ov2 da_f_ov3)) (fold + (list da_f_ov1 da_f_ov2 da_f_ov3))) -- true
+(nil? (at (sum (list da_f_ov1 da_f_ov2 da_f_ov3)) 'a)) -- true
+
+;; 3. Reordered typed I64 sum keeps typed vector even when an empty dict is present.
+(identical (sum (list da_ra da_rb da_ov_z)) (fold + (list da_ra da_rb da_ov_z))) -- true
+(type (value (sum (list da_ra da_rb da_ov_z)))) -- 'I64
+(wsum (value (sum (list da_ra da_rb da_ov_z))) [1 2]) -- 15.0
+(identical (sum (list da_ra da_ov_z da_rb)) (fold + (list da_ra da_ov_z da_rb))) -- true
+(type (value (sum (list da_ra da_ov_z da_rb)))) -- 'I64
+(identical (sum (list da_ov_z da_ra da_rb)) (fold + (list da_ov_z da_ra da_rb))) -- true
+(type (value (sum (list da_ov_z da_ra da_rb)))) -- 'I64
+
+;; 4. 33 typed I16 dicts (32 aligned + 1 shifted, and differing-length) stay bulk.
+(set da_i16_mk (fn [off len] (read-value (concat "(dict [" (concat (fold concat "" (map (fn [x] (concat (as 'str (+ x off)) " ")) (til len))) (concat "] [" (concat (fold concat "" (map (fn [x] (concat (as 'str 1) "h ")) (til len))) "])")))))))
+(set da_i16_a (da_i16_mk 0 2000))
+(set da_i16_s (da_i16_mk 1 2000))
+(set da_i16_33 (concat (take (list da_i16_a) 32) (list da_i16_s)))
+(identical (sum da_i16_33) (fold + da_i16_33)) -- true
+(< (at (.mem.ts (sum da_i16_33)) 'alloc-count) 5000) -- true
+(set da_i16_sh (da_i16_mk 0 1999))
+(set da_i16_33d (concat (take (list da_i16_a) 32) (list da_i16_sh)))
+(identical (sum da_i16_33d) (fold + da_i16_33d)) -- true
+(< (at (.mem.ts (sum da_i16_33d)) 'alloc-count) 5000) -- true
+
+;; Failing grouped sum over ordinary non-dict LIST column stays cheap (no per-group fallback).
+(set da_nondict_s (map (fn [i] (enlist i)) (til 10000)))
+(set da_nondict_g (as 'I64 (map (fn [i] (- i (* 100 (div i 100)))) (til 10000))))
+(set da_nondict_t (table [g s] (list da_nondict_g da_nondict_s)))
+(select {x: (sum (+ s 1)) from: da_nondict_t by: g}) !- type
+(< (at (.mem.ts (try (select {x: (sum (+ s 1)) from: da_nondict_t by: g}) (fn [e] e))) 'alloc-count) 500) -- true
+(set da_nondict_s2 (concat (map (fn [i] (enlist i)) (til 9999)) (list 0Nl)))
+(set da_nondict_t2 (reverse (table [g s] (list da_nondict_g da_nondict_s2))))
+(select {x: (sum (+ s 1)) from: da_nondict_t2 by: g}) !- type
+(< (at (.mem.ts (try (select {x: (sum (+ s 1)) from: da_nondict_t2 by: g}) (fn [e] e))) 'alloc-count) 500) -- true
+
+;; Wide disjoint unions use the index even when width equals input count.
+(set da_disjoint (map (fn [i] (da_i16_mk (* i 128) 128)) (til 128)))
+(type (value (first da_disjoint))) -- 'I16
+(identical (sum da_disjoint) (fold + da_disjoint)) -- true
+(< (at (.mem.ts (sum da_disjoint)) 'alloc-count) 60000) -- true
+
+;; A shorter or boxed suffix must not force cell-by-cell work on the prefix.
+(set da_prefix (take (list da_i16_a) 100))
+(set da_short_tail (concat da_prefix (list da_i16_sh)))
+(identical (sum da_short_tail) (fold + da_short_tail)) -- true
+(< (at (.mem.ts (sum da_short_tail)) 'alloc-count) 7000) -- true
+(set da_float_vals (fold concat "" (take (list "1.0 ") 2000)))
+(set da_float_dict (read-value (format "(dict [%] [%])" da_aln_body da_float_vals)))
+(type (value da_float_dict)) -- 'F64
+(set da_float_tail (concat da_prefix (list da_float_dict da_i16_sh)))
+(identical (sum da_float_tail) (fold + da_float_tail)) -- true
+(< (at (.mem.ts (sum da_float_tail)) 'alloc-count) 15000) -- true
+(set da_box_tail (concat da_prefix (list (dict (key da_i16_s) (as 'LIST (value da_i16_s))))))
+(identical (sum da_box_tail) (fold + da_box_tail)) -- true
+(< (at (.mem.ts (sum da_box_tail)) 'alloc-count) 15000) -- true
+(set da_indexed_tail (concat da_prefix (list da_ov_z da_i16_sh da_i16_s)))
+(identical (sum da_indexed_tail) (fold + da_indexed_tail)) -- true
+(< (at (.mem.ts (sum da_indexed_tail)) 'alloc-count) 25000) -- true
+
+(set da_threshold_wide (da_i16_mk 0 500))
+(set da_threshold_short (da_i16_mk 0 499))
+(set da_threshold (concat (take (list da_threshold_wide) 500) (list da_threshold_short)))
+(identical (sum da_threshold) (fold + da_threshold)) -- true
+(< (at (.mem.ts (sum da_threshold)) 'alloc-count) 15000) -- true
