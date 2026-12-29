@@ -126,9 +126,8 @@
 (at (.emb.knn oi [1e300 1e300] 3 'ip) '_dist) -- [-1e300 0Nf 0Nf]
 (at (.emb.knn (list [0Nf 0.0] [1e300 1e300] [1.0 0.0]) [1e300 1e300] 3 'ip) '_rowid) -- [2 0 1]
 
-;; ────────────── the HNSW index reads integers as before ──────────────
-;; It has no rank for a missing distance, so an integer null still goes in
-;; as its sentinel there: the exact match stays first.
+;; ────────────── the HNSW index ranks integer nulls last ──────────────
+;; The exact match stays first.
 (set G (.emb.hnsw.build (list [0Nl 1] [1 0] [2 0]) 'l2))
 (at (.emb.ann G [1 0] 1) '_rowid) -- [1]
 (at (.emb.ann G [1 0] 2) '_rowid) -- [1 2]

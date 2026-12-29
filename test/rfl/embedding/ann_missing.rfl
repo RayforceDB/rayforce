@@ -1,0 +1,45 @@
+;; Missing distances rank last in the graph and in the result (#3353).
+(set n [0Nf 1.0])
+(set a [1.0 0.0])
+(set b [2.0 0.0])
+(set checkAnn (fn [rows m] (set h (.emb.hnsw.build rows m)) (set hits (.emb.ann h [1.0 0.0] 3)) (list (at hits '_rowid) (at hits '_dist) (at (.emb.ann h [1.0 0.0] 1) '_rowid))))
+(checkAnn (list n a b) 'l2) -- (list [1 2 0] [0.0 1.0 0Nf] [1])
+(checkAnn (list n b a) 'l2) -- (list [2 1 0] [0.0 1.0 0Nf] [2])
+(checkAnn (list a n b) 'l2) -- (list [0 2 1] [0.0 1.0 0Nf] [0])
+(checkAnn (list a b n) 'l2) -- (list [0 1 2] [0.0 1.0 0Nf] [0])
+(checkAnn (list b n a) 'l2) -- (list [2 0 1] [0.0 1.0 0Nf] [2])
+(checkAnn (list b a n) 'l2) -- (list [1 0 2] [0.0 1.0 0Nf] [1])
+(checkAnn (list n a b) 'ip) -- (list [2 1 0] [-2.0 -1.0 0Nf] [2])
+(checkAnn (list n b a) 'ip) -- (list [1 2 0] [-2.0 -1.0 0Nf] [1])
+(checkAnn (list a n b) 'ip) -- (list [2 0 1] [-2.0 -1.0 0Nf] [2])
+(checkAnn (list a b n) 'ip) -- (list [1 0 2] [-2.0 -1.0 0Nf] [1])
+(checkAnn (list b n a) 'ip) -- (list [0 2 1] [-2.0 -1.0 0Nf] [0])
+(checkAnn (list b a n) 'ip) -- (list [0 1 2] [-2.0 -1.0 0Nf] [0])
+;; The two numeric cosine distances tie. Only the last id is fixed.
+(set orders (list (list n a b) (list n b a) (list a n b) (list a b n) (list b n a) (list b a n)))
+(map (fn [rows] (last (first (checkAnn rows 'cosine)))) orders) -- [0 0 1 2 1 2]
+(set co (.emb.hnsw.build (list n a b) 'cosine))
+(at (.emb.ann co a 3) '_dist) -- [0.0 0.0 0Nf]
+(last (at (.emb.ann co a 3) '_rowid)) -- 0
+(at (.emb.ann co [0.0 0.0] 3) '_dist) -- [1.0 1.0 0Nf]
+(set nn (.emb.hnsw.build (list n n n) 'cosine))
+(at (.emb.ann nn a 3) '_dist) -- [0Nf 0Nf 0Nf]
+
+(set T (table [id vec] (list [10 11 12] (list n a b))))
+(set G (.emb.hnsw.build (at T 'vec) 'l2))
+(nil? (at (.emb.ann G a 3) '_dist)) -- [false false true]
+(at (select {d: _dist from: T where: (!= id 11) nearest: (.emb.ann G a) take: 2}) 'd) -- [1.0 0Nf]
+;; Null queries take the first eligible rows, even beyond the graph's reach.
+(at (.emb.ann G n 2) '_rowid) -- [0 1]
+(at (.emb.ann G n 5) '_dist) -- [0Nf 0Nf 0Nf]
+(at (select {from: T where: (> id 10) nearest: (.emb.ann G n) take: 1}) 'id) -- [11]
+(at (select {d: _dist from: T where: (> id 10) nearest: (.emb.ann G n) take: 3}) 'd) -- [0Nf 0Nf]
+;; Narrowing to F32 can yield infinity. It still ranks before null.
+(set big (.emb.hnsw.build (list n [1e200 0.0] a) 'l2))
+(at (.emb.ann big a 3) '_rowid) -- [2 1 0]
+(> (at (at (.emb.ann big a 3) '_dist) 1) 1e308) -- true
+;; Integer nulls also denote missing coordinates.
+(set ints (.emb.hnsw.build (list [0Nl 1] [1 0] [2 0]) 'ip))
+(at (.emb.ann ints [1 0] 3) '_dist) -- [-2.0 -1.0 0Nf]
+(at (.emb.ann G [0Nl 0] 2) '_dist) -- [0Nf 0Nf]
+(at (select {d: _dist from: T where: (> id 10) nearest: (.emb.ann G [0Ni 0i]) take: 2}) 'd) -- [0Nf 0Nf]

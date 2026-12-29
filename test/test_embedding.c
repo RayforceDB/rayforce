@@ -327,6 +327,64 @@ static test_result_t test_ann_each_metric(void) {
     PASS();
 }
 
+/* Fresh threads start with the same HNSW level seed. Locate the entry on
+ * finite data, then rebuild with that same row missing from the start. */
+typedef struct {
+    float rows[5000];
+    ray_hnsw_t* idx;
+} ann_missing_fixture_t;
+
+static void build_missing_fixture(void* arg) {
+    ann_missing_fixture_t* f = arg;
+    f->idx = ray_hnsw_build(f->rows, 5000, 1, RAY_HNSW_L2, 8, 40);
+}
+
+static test_result_t test_ann_missing_entry(void) {
+    ann_missing_fixture_t f;
+    for (int i = 0; i < 5000; i++) f.rows[i] = (float)((i * 7919) % 5000);
+    int64_t entry = -1;
+    for (int pass = 0; pass < 2; pass++) {
+        ray_thread_t thread;
+        TEST_ASSERT_EQ_I(ray_thread_create(&thread, build_missing_fixture, &f), RAY_OK);
+        TEST_ASSERT_EQ_I(ray_thread_join(thread), RAY_OK);
+        TEST_ASSERT_NOT_NULL(f.idx);
+        if (pass == 0) {
+            entry = f.idx->entry_point;
+            ((float*)f.idx->vectors)[entry] = f.rows[entry] = NULL_F32;
+        }
+        TEST_ASSERT_EQ_I(f.idx->entry_point, entry);
+
+        float query = 0.0f;
+        int64_t ids[200];
+        double ds[200];
+        int64_t count = ray_hnsw_search(f.idx, &query, 1, 10, 50, ids, ds);
+        TEST_ASSERT_EQ_I(count, 10);
+        /* Exact scan in increasing distance order: each integer occurs once
+         * except the one replaced by null. */
+        int rank = 0;
+        for (int d = 0; rank < 10 && d <= 10; d++) {
+            for (int i = 0; i < 5000; i++) {
+                if (f.rows[i] != d) continue;
+                TEST_ASSERT_EQ_I(ids[rank], i);
+                TEST_ASSERT_TRUE(ds[rank] == d);
+                rank++;
+                break;
+            }
+        }
+        TEST_ASSERT_EQ_I(rank, 10);
+
+        query = NULL_F32;
+        count = ray_hnsw_search(f.idx, &query, 1, 200, 200, ids, ds);
+        ray_hnsw_free(f.idx);
+        TEST_ASSERT_EQ_I(count, 200);
+        for (int i = 0; i < count; i++) {
+            TEST_ASSERT_EQ_I(ids[i], i);
+            TEST_ASSERT_TRUE(isnan(ds[i]));
+        }
+    }
+    PASS();
+}
+
 /* Recall check — build a random 200×16 index, measure recall@5 vs exact knn. */
 static test_result_t test_ann_recall(void) {
     /* Use C random with fixed seed for reproducibility. */
@@ -2425,6 +2483,7 @@ const test_entry_t embedding_entries[] = {
     { "embedding/hnsw_info_metric", test_hnsw_info_and_metric, emb_setup, emb_teardown },
     { "embedding/ann_topk", test_ann_topk, emb_setup, emb_teardown },
     { "embedding/ann_each_metric", test_ann_each_metric, emb_setup, emb_teardown },
+    { "embedding/ann_missing_entry", test_ann_missing_entry, emb_setup, emb_teardown },
     { "embedding/ann_recall", test_ann_recall, emb_setup, emb_teardown },
     { "embedding/ann_recall_saturated", test_ann_recall_saturated, emb_setup, emb_teardown },
     { "embedding/hnsw_save_load", test_hnsw_save_load, emb_setup, emb_teardown },

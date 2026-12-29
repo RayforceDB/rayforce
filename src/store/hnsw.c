@@ -53,6 +53,7 @@ static double hnsw_cosine_dist(const float* a, const float* b, int32_t dim) {
         nb  += (double)b[i] * b[i];
     }
     double denom = sqrt(na) * sqrt(nb);
+    if (isnan(na) || isnan(nb)) return NULL_F64;
     return (denom > 0.0) ? 1.0 - dot / denom : 1.0;
 }
 
@@ -113,13 +114,19 @@ static int32_t hnsw_random_level(int32_t M) {
 
 typedef struct {
     int64_t id;     /* global node id */
-    double  dist;   /* cosine distance to query */
+    double  dist;   /* distance to query */
 } hnsw_cand_t;
+
+/* A missing distance loses even to +infinity (an F64 coordinate can
+ * overflow when stored as F32). Keep equal distances tied as before. */
+static inline bool closer(double a, double b) {
+    return a < b || (isnan(b) && !isnan(a));
+}
 
 static void heap_sift_up(hnsw_cand_t* h, int64_t i) {
     while (i > 0) {
         int64_t p = (i - 1) / 2;
-        if (h[p].dist <= h[i].dist) break;
+        if (!closer(h[i].dist, h[p].dist)) break;
         hnsw_cand_t tmp = h[p]; h[p] = h[i]; h[i] = tmp;
         i = p;
     }
@@ -129,8 +136,8 @@ static void heap_sift_down(hnsw_cand_t* h, int64_t n, int64_t i) {
     for (;;) {
         int64_t best = i;
         int64_t l = 2 * i + 1, r = 2 * i + 2;
-        if (l < n && h[l].dist < h[best].dist) best = l;
-        if (r < n && h[r].dist < h[best].dist) best = r;
+        if (l < n && closer(h[l].dist, h[best].dist)) best = l;
+        if (r < n && closer(h[r].dist, h[best].dist)) best = r;
         if (best == i) break;
         hnsw_cand_t tmp = h[best]; h[best] = h[i]; h[i] = tmp;
         i = best;
@@ -141,7 +148,7 @@ static void heap_sift_down(hnsw_cand_t* h, int64_t n, int64_t i) {
 static void maxheap_sift_up(hnsw_cand_t* h, int64_t i) {
     while (i > 0) {
         int64_t p = (i - 1) / 2;
-        if (h[p].dist >= h[i].dist) break;
+        if (!closer(h[p].dist, h[i].dist)) break;
         hnsw_cand_t tmp = h[p]; h[p] = h[i]; h[i] = tmp;
         i = p;
     }
@@ -151,8 +158,8 @@ static void maxheap_sift_down(hnsw_cand_t* h, int64_t n, int64_t i) {
     for (;;) {
         int64_t best = i;
         int64_t l = 2 * i + 1, r = 2 * i + 2;
-        if (l < n && h[l].dist > h[best].dist) best = l;
-        if (r < n && h[r].dist > h[best].dist) best = r;
+        if (l < n && closer(h[best].dist, h[l].dist)) best = l;
+        if (r < n && closer(h[best].dist, h[r].dist)) best = r;
         if (best == i) break;
         hnsw_cand_t tmp = h[best]; h[best] = h[i]; h[i] = tmp;
         i = best;
@@ -336,7 +343,7 @@ static int64_t hnsw_search_layer(
          * AND we already have ef accepted.  When filtering, `res_sz`
          * counts only accepted nodes, so this naturally delays stopping
          * until we've collected ef accepted results. */
-        if (res_sz >= ef && closest.dist > results[0].dist) break;
+        if (res_sz >= ef && closer(results[0].dist, closest.dist)) break;
 
         int64_t M_max;
         int64_t* nb = layer_neighbors(layer, closest.id, ranks, &M_max);
@@ -355,7 +362,7 @@ static int64_t hnsw_search_layer(
              * nodes remain pathways to accepted descendants. */
             bool should_explore = accept != NULL ||
                                   res_sz < ef ||
-                                  d < results[0].dist;
+                                  closer(d, results[0].dist);
             if (should_explore && cand_sz < cand_cap) {
                 candidates[cand_sz] = (hnsw_cand_t){ nid, d };
                 heap_sift_up(candidates, cand_sz);
@@ -369,7 +376,7 @@ static int64_t hnsw_search_layer(
                 results[res_sz] = (hnsw_cand_t){ nid, d };
                 maxheap_sift_up(results, res_sz);
                 res_sz++;
-            } else if (d < results[0].dist) {
+            } else if (closer(d, results[0].dist)) {
                 results[0] = (hnsw_cand_t){ nid, d };
                 maxheap_sift_down(results, res_sz, 0);
             }
@@ -383,7 +390,7 @@ static int64_t hnsw_search_layer(
     for (int64_t i = 1; i < res_sz; i++) {
         hnsw_cand_t key = results[i];
         int64_t j = i - 1;
-        while (j >= 0 && results[j].dist > key.dist) {
+        while (j >= 0 && closer(key.dist, results[j].dist)) {
             results[j + 1] = results[j];
             j--;
         }
@@ -413,7 +420,7 @@ static int64_t hnsw_greedy_closest(const ray_hnsw_t* idx, const float* query,
             int64_t nid = nb[i];
             if (nid < 0) break;
             double d = hnsw_dist(idx, query, idx->vectors + nid * idx->dim);
-            if (d < best_dist) {
+            if (closer(d, best_dist)) {
                 best_dist = d;
                 ep = nid;
                 changed = true;
@@ -465,7 +472,7 @@ static bool hnsw_connect_neighbor(const ray_hnsw_t* idx, int64_t node_id,
     for (int64_t i = 1; i < total; i++) {
         hnsw_cand_t key = ranked[i];
         int64_t j = i - 1;
-        while (j >= 0 && ranked[j].dist > key.dist) {
+        while (j >= 0 && closer(key.dist, ranked[j].dist)) {
             ranked[j + 1] = ranked[j];
             j--;
         }
@@ -758,37 +765,7 @@ int64_t ray_hnsw_search(const ray_hnsw_t* idx,
                          const float* query, int32_t dim,
                          int64_t k, int32_t ef_search,
                          int64_t* out_ids, double* out_dists) {
-    if (!idx || !query || dim != idx->dim || k <= 0) return 0;
-    if (ef_search < k) ef_search = (int32_t)k;
-    if (idx->n_nodes == 0) return 0;
-
-    /* Pass 1: Greedy descent from top layer to layer 1 */
-    int64_t ep = idx->entry_point;
-    for (int32_t l = idx->n_layers - 1; l >= 1; l--) {
-        ep = hnsw_greedy_closest(idx, query, ep, l, NULL);
-    }
-
-    /* Pass 2: Beam search on layer 0 with ef_search width */
-    hnsw_cand_t* results = (hnsw_cand_t*)ray_sys_alloc(
-        (size_t)ef_search * sizeof(hnsw_cand_t));
-    if (!results) return -1;  /* OOM — caller must propagate error. */
-
-    int64_t n_found = hnsw_search_layer(idx, query, &ep, 1, 0, NULL, ef_search, results,
-                                         NULL, NULL);
-    if (n_found < 0) {
-        ray_sys_free(results);
-        return -1;  /* OOM — caller must propagate error. */
-    }
-
-    /* Extract top-K from results (already sorted by distance ascending) */
-    int64_t result_count = (n_found < k) ? n_found : k;
-    for (int64_t i = 0; i < result_count; i++) {
-        out_ids[i]   = results[i].id;
-        out_dists[i] = results[i].dist;
-    }
-
-    ray_sys_free(results);
-    return result_count;
+    return ray_hnsw_search_filter(idx, query, dim, k, ef_search, NULL, NULL, out_ids, out_dists);
 }
 
 /* --------------------------------------------------------------------------
@@ -806,13 +783,21 @@ int64_t ray_hnsw_search_filter(const ray_hnsw_t* idx,
                                ray_hnsw_accept_fn accept, void* ctx,
                                int64_t* out_ids, double* out_dists) {
     if (!idx || !query || dim != idx->dim || k <= 0) return 0;
-    if (!accept) {
-        /* No predicate — fall through to the plain search so callers get
-         * zero overhead. */
-        return ray_hnsw_search(idx, query, dim, k, ef_search, out_ids, out_dists);
-    }
     if (ef_search < k) ef_search = (int32_t)k;
     if (idx->n_nodes == 0) return 0;
+
+    /* With a missing query coordinate every distance is missing. The
+     * graph may not reach k rows, so take eligible ids directly in order. */
+    for (int32_t j = 0; j < dim; j++) {
+        if (!isnan(query[j])) continue;
+        int64_t count = 0;
+        for (int64_t i = 0; i < idx->n_nodes && count < k; i++) {
+            if (accept && !accept(i, ctx)) continue;
+            out_ids[count] = i;
+            out_dists[count++] = NULL_F64;
+        }
+        return count;
+    }
 
     /* Descent through upper layers is filter-unaware — we only use those
      * layers to pick the layer-0 entry point.  The filter applies on
@@ -836,7 +821,7 @@ int64_t ray_hnsw_search_filter(const ray_hnsw_t* idx,
     int64_t result_count = (n_found < k) ? n_found : k;
     for (int64_t i = 0; i < result_count; i++) {
         out_ids[i]   = results[i].id;
-        out_dists[i] = results[i].dist;
+        out_dists[i] = isnan(results[i].dist) ? NULL_F64 : results[i].dist;
     }
 
     ray_sys_free(results);
