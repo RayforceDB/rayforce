@@ -3537,6 +3537,23 @@ With an empty filter result or table, the nested sums in the table give `0.0` be
 `k: 7`, while the replacements there give the constant offset (`1.0` or
 `2.0`). Beside `c: v`, all these queries return no rows.
 
+**A helper reading a numeric global
+([#3419](https://github.com/RayforceDB/rayforce/issues/3419)).** With
+`(set z 0)` and `(set L (fn [x] (+ z x)))`, the planner inlines `L` with
+the global's current value, so `(sum (L (wsum w v)))` reads as
+`(sum (+ 0 (wsum w v)))`: `1200.0` alone, beside `k: 7` or `s: (sum v)`
+and on each row beside `c: v`, and `500.0` with `where: (> v 2)`. `wsum`
+takes the kept vectors once. Previously, alone it raised `type` (`wsum
+expects two numeric vectors, got i64 and i64`) and beside `k: 7` it gave
+`300.0`. With `(set z 1)` it gives `1204.0` and `502.0`, as
+`(+ 1 (wsum w v))` does; with no kept rows it gives `0.0`. The same holds
+when `quote` is rebound, and for an inner `sum`: `(sum (L (sum v)))` gives
+`40` beside `k: 7` (was `10`), as `(sum (H (sum v)))` does (#3403).
+The global is the helper's: a caller's local `z` does not change it, a
+column `z` of the table is read per row (`1210.0`, `507.0`), and a helper
+closing over a `let` local is not inlined and keeps its one value
+(`300.0`, `250.0`). Select `(L (wsum w v))` directly for the single value.
+
 A keyless `sum` refuses an absolute time in its argument the same way in
 every layout ([#3331](https://github.com/RayforceDB/rayforce/issues/3331)).
 With a DATE column `d`, `(sum (+ 0 (first d)))` raises `type` (`sum
