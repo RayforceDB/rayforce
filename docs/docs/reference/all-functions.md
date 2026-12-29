@@ -166,7 +166,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `ss` | Second (0 to 59) of a time or timestamp |
 | `stddev` | Sample standard deviation (Bessel-corrected; not an alias of `dev`); a vector of another type than numbers and temporals is a type error, empty or not |
 | `strlen` | Length of each string. `""` is the STR/SYM null: `strlen` maps it to a null length, `sum` and `avg` skip it, and the `avg` of an all-empty group is null |
-| `sum` | Sum of all elements |
+| `sum` | Sum of all elements, or key-aligned sum over a nonempty list of dictionaries |
 | `sums` | Running sum; nulls are skipped |
 | `sym-name` | Resolve integer sym IDs to symbols (passthrough for sym atoms) |
 | `tan` | Tangent, radians; returns f64 |
@@ -273,7 +273,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `within` | Check which elements fall within an inclusive `[lo hi]` range: `(and (>= x lo) (<= x hi))`, for every pair of types the comparisons accept, nulls ranked as they rank them |
 | `write` | Write a string to a file |
 | `write-bytes` | Write a `U8` byte vector to a file |
-| `wsum` | Weighted sum, `sum(weights * values)`, skipping null pairs |
+| `wsum` | Weighted sum over paired vector entries or matching dictionary keys, skipping null pairs |
 | `xasc` | Sort table ascending by column(s) |
 | `xbar` | Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744)) |
 | `xcol` | Rename table columns by full vector or {old: new} dict |
@@ -539,7 +539,7 @@ Aggregation functions reduce vectors to scalar values. Functions marked **aggr**
 
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
-| `sum` | unary | aggr | Sum of all elements | `(sum [1 2 3])` → `6` |
+| `sum` | unary | aggr | Sum of all elements, or key-aligned sum over a nonempty list of dictionaries | `(sum [1 2 3])` → `6` |
 | `prod` | unary | aggr | Product of all non-null numeric elements; empty/all-null returns `1` | `(prod [2 3 4])` → `24` |
 | `all` | unary | aggr | True if every non-null numeric element is truthy; empty/all-null returns `true` | `(all [1 2 3])` → `true` |
 | `any` | unary | aggr | True if any non-null numeric element is truthy; empty/all-null returns `false` | `(any [0 0 3])` → `true` |
@@ -558,7 +558,7 @@ Aggregation functions reduce vectors to scalar values. Functions marked **aggr**
 | `pearson_corr` | binary | aggr | Pearson correlation over paired non-null numeric inputs | `(pearson_corr [1 2 3] [2 4 6])` → `1.0` |
 | `cov` | binary | aggr | Population covariance over paired non-null numeric inputs | `(cov [1 3] [2 6])` → `2.0` |
 | `scov` | binary | aggr | Sample covariance over paired non-null numeric inputs | `(scov [1 3] [2 6])` → `4.0` |
-| `wsum` | binary | aggr | Weighted sum, `sum(weights * values)`, skipping null pairs | `(wsum [1 3] [10 20])` → `70.0` |
+| `wsum` | binary | aggr | Weighted sum over paired vector entries or matching dictionary keys, skipping null pairs | `(wsum [1 3] [10 20])` → `70.0` |
 | `wavg` | binary | aggr | Weighted average, `wsum / sum(weights)`; null for zero total weight | `(wavg [1 3] [10 20])` → `17.5` |
 | `quantile` | binary | aggr | Exact linear-interpolated quantile; probability is `0.0..1.0`; a vector of another type than numbers and temporals is a type error, empty or not | `(quantile [1 2 3 4] 0.5)` → `2.5` |
 | `percentile` | binary | aggr | Exact linear-interpolated percentile; probability is `0..100` | `(percentile [1 2 3 4] 50)` → `2.5` |

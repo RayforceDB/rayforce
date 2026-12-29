@@ -721,6 +721,298 @@ ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection) {
     return result;
 }
 
+/* ---- LIKE over a SYM column straight into a row selection ----
+ *
+ * A `where:` conjunct (like col pat), or (not (like col pat)), over a flat
+ * SYM column: the rows a selection keeps (or every row) are tested and
+ * the passing ones written into the selection's builders by the workers,
+ * morsel by morsel, so neither a BOOL of the table's rows nor a second
+ * pass over it (ray_rowsel_from_pred / ray_rowsel_refine, serial) is made.
+ * A MIX morsel is walked by its index list.  Each morsel's codes not yet
+ * resolved are resolved together: their index blocks, then their records,
+ * are asked for ahead of the matching, so the misses of a batch overlap
+ * instead of one dependent chain a code.  The selection is the one the
+ * BOOL path builds from the same answers, byte for byte. */
+
+/* Selections ray_like_sym_sel built ((.sys.mem)'s like-sel-runs), and the
+ * route's switch: RAY_LIKE_SEL=0 (tests) leaves every like to the BOOL
+ * path. */
+static _Atomic(int64_t) ray_like_sel_runs_ctr = 0;
+int64_t ray_string_like_sel_runs(void) {
+    return atomic_load_explicit(&ray_like_sel_runs_ctr, memory_order_relaxed);
+}
+
+#define LIKE_LUT_PENDING 4      /* lut: in a batch of a worker, not yet published */
+#define LIKE_BATCH       32     /* entries located, then matched, together */
+
+/* Entry sid's answer, read now, published in the LUT. */
+static uint8_t like_entry_match(const like_rows_ctx_t* x, uint64_t sid) {
+    const char* sp = NULL;
+    size_t sl = 0;
+    if (x->raw_ok && (int64_t)sid < x->raw.count) {
+        sp = ray_sym_domain_raw_str(&x->raw, (int64_t)sid, &sl);
+    } else {
+        ray_t* str = x->sym_strings ? x->sym_strings[sid]
+                                    : ray_sym_domain_str(x->dom, (int64_t)sid);
+        if (str) { sp = ray_str_ptr(str); sl = ray_str_len(str); }
+    }
+    uint8_t m = x->empty_match;
+    if (sp)
+        m = (x->use_simple ? ray_glob_match_compiled(x->pc, sp, sl)
+                           : ray_glob_match(sp, sl, x->pat_str, x->pat_len)) ? 1 : 0;
+    __atomic_store_n(&x->lut[sid], (uint8_t)(m + 1), __ATOMIC_RELAXED);
+    return m;
+}
+
+/* Whether a string of sl bytes is answered by its length alone. */
+static inline bool like_len_decides(const like_rows_ctx_t* x, size_t sl) {
+    if (!x->use_simple) return false;
+    switch (x->pc->shape) {
+    case RAY_GLOB_SHAPE_ANY:   return true;
+    case RAY_GLOB_SHAPE_EXACT: return sl != x->pc->lit_len;
+    default:                   return sl < x->pc->lit_len;
+    }
+}
+
+/* Resolves the entries sids[0, k) (all below dict_n, each once), and
+ * publishes their answers: from a plain FILE dictionary a batch at a time
+ * (index blocks asked for, then the records the lengths do not decide,
+ * then matched); any other entry one by one. */
+static void like_sel_resolve(const like_rows_ctx_t* x, const uint32_t* sids, uint32_t k) {
+    if (!x->raw_ok || x->raw.z || !x->raw.ib) {
+        for (uint32_t j = 0; j < k; j++) like_entry_match(x, sids[j]);
+        return;
+    }
+    const ray_sym_domain_raw_t* r = &x->raw;
+    const char* sp[LIKE_BATCH];
+    uint32_t sl[LIKE_BATCH];
+    for (uint32_t b0 = 0; b0 < k; b0 += LIKE_BATCH) {
+        const uint32_t bn = k - b0 < LIKE_BATCH ? k - b0 : LIKE_BATCH;
+        const uint32_t* q = sids + b0;
+        for (uint32_t j = 0; j < bn; j++)
+            if ((int64_t)q[j] < r->count) __builtin_prefetch(&r->ib[q[j] / RAY_SYM_INDEX_STRIDE]);
+        for (uint32_t j = 0; j < bn; j++) {
+            sp[j] = NULL;
+            if ((int64_t)q[j] >= r->count) continue;
+            sp[j] = ray_sym_domain_raw_loc(r, q[j], &sl[j]);
+            if (sl[j] == 65535 || !like_len_decides(x, sl[j])) {
+                __builtin_prefetch(sp[j] - 4);
+                if (sl[j] > 60) __builtin_prefetch(sp[j] + 60);
+            }
+        }
+        for (uint32_t j = 0; j < bn; j++) {
+            if (!sp[j]) { like_entry_match(x, q[j]); continue; }
+            uint32_t l = sl[j];
+            if (l == 65535) memcpy(&l, sp[j] - 4, 4);
+            uint8_t m = (x->use_simple ? ray_glob_match_compiled(x->pc, sp[j], l)
+                                       : ray_glob_match(sp[j], l, x->pat_str, x->pat_len)) ? 1 : 0;
+            __atomic_store_n(&x->lut[q[j]], (uint8_t)(m + 1), __ATOMIC_RELAXED);
+        }
+    }
+}
+
+typedef struct {
+    like_rows_ctx_t   x;            /* the LUT, the dictionary, the pattern */
+    const uint8_t*    sflg;         /* the selection refined, or NULL: every row */
+    const uint32_t*   soffs;
+    const uint16_t*   sidx;
+    rowsel_builder_t* b;            /* one a task, over its segments */
+    uint32_t          nb;
+    int64_t           nrows, n_segs;
+    uint8_t           neg;          /* (not (like ...)) */
+    uint8_t           mark;         /* sweep pass 1: only mark the codes named */
+} like_sel_ctx_t;
+
+static void like_sel_task(const like_sel_ctx_t* c, uint32_t t) {
+    const like_rows_ctx_t* x = &c->x;
+    const int64_t s0 = c->n_segs * t / c->nb, s1 = c->n_segs * (t + 1) / c->nb;
+    rowsel_builder_t* sb = c->mark ? NULL : &c->b[t];
+    const uint64_t dict_n = x->dict_n;
+    uint8_t* lut = x->lut;
+    uint32_t codes[RAY_MORSEL_ELEMS], pend[RAY_MORSEL_ELEMS];
+    uint16_t keep[RAY_MORSEL_ELEMS];
+    uint8_t ans[RAY_MORSEL_ELEMS];
+    for (int64_t seg = s0; seg < s1; seg++) {
+        const uint32_t ls = (uint32_t)(seg - s0);
+        const int64_t lo = seg * RAY_MORSEL_ELEMS;
+        const int64_t n = c->nrows - lo < RAY_MORSEL_ELEMS ? c->nrows - lo : RAY_MORSEL_ELEMS;
+        const uint8_t f = c->sflg ? c->sflg[seg] : RAY_SEL_ALL;
+        if (f == RAY_SEL_NONE) { if (sb) rowsel_emit_uniform(sb, ls, 0, n); continue; }
+        const uint16_t* lix = NULL;
+        uint32_t cnt = (uint32_t)n;
+        if (f == RAY_SEL_MIX) {
+            lix = c->sidx + c->soffs[seg];
+            cnt = c->soffs[seg + 1] - c->soffs[seg];
+        }
+        /* the codes of the rows tested; one past the dictionary for an
+         * unknown one */
+#define LIKE_SEL_CODES(T) do {                                                  \
+            const T* d = (const T*)x->base + lo;                                  \
+            for (uint32_t i = 0; i < cnt; i++) {                                  \
+                uint64_t v = (uint64_t)d[lix ? lix[i] : i];                       \
+                codes[i] = v < dict_n ? (uint32_t)v : (uint32_t)dict_n;           \
+            }                                                                     \
+        } while (0)
+        switch (x->sym_w) {
+        case RAY_SYM_W8:  LIKE_SEL_CODES(uint8_t);  break;
+        case RAY_SYM_W16: LIKE_SEL_CODES(uint16_t); break;
+        case RAY_SYM_W32: LIKE_SEL_CODES(uint32_t); break;
+        default:          LIKE_SEL_CODES(int64_t);  break;
+        }
+#undef LIKE_SEL_CODES
+        if (c->mark) {
+            /* as like_rows_resolve's mark: the file's entries only */
+            for (uint32_t i = 0; i < cnt; i++) {
+                const uint32_t sid = codes[i];
+                if ((int64_t)sid < x->raw.count && __atomic_load_n(&lut[sid], __ATOMIC_RELAXED) == 0)
+                    __atomic_store_n(&lut[sid], (uint8_t)3, __ATOMIC_RELAXED);
+            }
+            continue;
+        }
+        /* each row's answer from the LUT, one load a row; a row whose
+         * entry is not resolved waits (2), and its entry, if no one has
+         * it yet, joins the batch */
+        uint32_t k = 0, nw = 0;
+        for (uint32_t i = 0; i < cnt; i++) {
+            const uint32_t sid = codes[i];
+            if (sid >= dict_n) { ans[i] = x->empty_match; continue; }
+            const uint8_t st = __atomic_load_n(&lut[sid], __ATOMIC_RELAXED);
+            if (st == 1 || st == 2) { ans[i] = (uint8_t)(st - 1); continue; }
+            if (st == 0) {
+                __atomic_store_n(&lut[sid], (uint8_t)LIKE_LUT_PENDING, __ATOMIC_RELAXED);
+                pend[k++] = sid;
+            }
+            ans[i] = 2;
+            nw++;
+        }
+        if (k) like_sel_resolve(x, pend, k);
+        /* the rows that waited; an entry another worker has pending is
+         * resolved here too (the same answer) */
+        for (uint32_t i = 0; nw && i < cnt; i++) {
+            if (ans[i] != 2) continue;
+            const uint8_t st = __atomic_load_n(&lut[codes[i]], __ATOMIC_RELAXED);
+            ans[i] = (st == 1 || st == 2) ? (uint8_t)(st - 1) : like_entry_match(x, codes[i]);
+            nw--;
+        }
+        /* the rows that pass */
+        uint32_t kp = 0;
+        for (uint32_t i = 0; i < cnt; i++) {
+            keep[kp] = lix ? lix[i] : (uint16_t)i;
+            kp += (uint32_t)(ans[i] ^ c->neg);
+        }
+        rowsel_emit_list(sb, ls, keep, kp, n);
+    }
+}
+
+static void like_sel_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)worker_id;
+    for (int64_t t = start; t < end; t++) like_sel_task((const like_sel_ctx_t*)vctx, (uint32_t)t);
+}
+
+/* (like input pat_v), or its negation when `neg`, over a flat SYM vector,
+ * as the selection of the rows `sel` keeps (NULL: every row) that pass:
+ * the selection ray_rowsel_refine (ray_rowsel_from_pred without `sel`)
+ * builds from ray_like_vec's answer.  Returns it; NULL with *all_pass set
+ * when every row passes; NULL without: not this kernel's input (the
+ * caller's BOOL path runs); or an owned error (oom, cancel).  Borrows
+ * every argument: input a SYM column of the table's rows (nrows > 0),
+ * pat_v a string and sel a selection over the rows (exec_like_selection,
+ * its one caller, checks); `par`: the pool runs the tasks. */
+static ray_t* ray_like_sym_sel(ray_t* input, ray_t* pat_v, ray_t* sel, bool neg, bool par,
+                               bool* all_pass) {
+    *all_pass = false;
+    const int64_t nrows = input->len;
+
+    const char* pat_str = ray_str_ptr(pat_v);
+    size_t pat_len = ray_str_len(pat_v);
+    ray_glob_compiled_t pc = ray_glob_compile(pat_str, pat_len);
+    bool use_simple = pc.shape != RAY_GLOB_SHAPE_NONE;
+    uint8_t empty_match = (use_simple ? ray_glob_match_compiled(&pc, "", 0)
+                                      : ray_glob_match("", 0, pat_str, pat_len)) ? 1 : 0;
+
+    struct ray_sym_domain_s* dom = ray_sym_vec_domain(input);
+    ray_t** sym_strings = NULL;
+    uint32_t dict_n = 0;
+    if (dom == ray_sym_runtime_domain()) {
+        dom = NULL;
+        ray_sym_strings_borrow(&sym_strings, &dict_n);
+    } else {
+        int64_t dn = ray_sym_domain_count(dom);
+        dict_n = (dn > 0 && dn <= (int64_t)UINT32_MAX) ? (uint32_t)dn : 0;
+    }
+    if (dict_n == 0) return NULL;
+    ray_t* lut_hdr = NULL;
+    uint8_t* lut = (uint8_t*)scratch_calloc(&lut_hdr, (size_t)dict_n);
+    if (!lut) return NULL;
+
+    like_sel_ctx_t c = {
+        .x = {
+            .base = ray_data(input), .lut = lut, .dict_n = (uint64_t)dict_n,
+            .sym_w = (int)(input->attrs & RAY_SYM_W_MASK),
+            .sym_strings = sym_strings, .dom = dom,
+            .pc = &pc, .use_simple = use_simple,
+            .pat_str = pat_str, .pat_len = pat_len,
+            .empty_match = empty_match,
+        },
+        .nrows = nrows,
+        .n_segs = (nrows + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS,
+        .neg = neg ? 1 : 0,
+    };
+    if (sel) {
+        c.sflg  = ray_rowsel_flags(sel);
+        c.soffs = ray_rowsel_offsets(sel);
+        c.sidx  = ray_rowsel_idx(sel);
+        c.x.sel_flg = c.sflg; c.x.sel_offs = c.soffs; c.x.sel_idx = c.sidx;
+        c.x.sel_n_segs = ray_rowsel_meta(sel)->n_segs;
+    }
+    const int64_t work = sel ? ray_rowsel_meta(sel)->total_pass : nrows;
+    c.x.raw_ok = dom ? ray_sym_domain_raw_pin(dom, &c.x.raw) : false;
+    ray_pool_t* pool = ray_pool_get();
+    const uint64_t skips = ray_pool_skips(pool);
+    /* A cold FILE dictionary: as ray_like_vec, the codes the rows name
+     * are marked and resolved in dictionary order first. */
+    bool sweep = c.x.raw_ok && dict_n >= 65536 && work >= LIKE_SWEEP_MIN_ROWS &&
+                 ray_sym_domain_raw_cold_rows(&c.x.raw, input, NULL, nrows);
+    if (c.x.raw_ok && !sweep) ray_sym_domain_raw_want_blind(&c.x.raw, work);
+    /* tasks over contiguous segment ranges, one builder each: eight a
+     * worker, as the first-seen entries cost far more than the rest */
+    int64_t ntask = par ? (int64_t)ray_pool_total_workers(pool) * 8 : 1;
+    if (ntask > c.n_segs) ntask = c.n_segs;
+    c.nb = (uint32_t)(ntask > 0 ? ntask : 1);
+    if (sweep) {
+        c.mark = 1;
+        if (par) ray_pool_dispatch_n(pool, like_sel_fn, &c, c.nb);
+        else like_sel_fn(&c, 0, 0, c.nb);
+        c.mark = 0;
+        ray_sym_domain_raw_want_lut(&c.x.raw, lut, 3, (int64_t)dict_n);
+        if (par) ray_pool_dispatch_grain(pool, like_sweep_fn, &c.x, dict_n, 8 * RAY_MORSEL_ELEMS);
+        else like_sweep_fn(&c.x, 0, 0, dict_n);
+    }
+    ray_t* out = NULL;
+    c.b = (rowsel_builder_t*)ray_alloc_raw((size_t)c.nb * sizeof(rowsel_builder_t));
+    if (!c.b) { out = ray_error("oom", NULL); goto done; }
+    rowsel_builders_init(c.b, c.nb, c.n_segs, 0);
+    atomic_fetch_add_explicit(&ray_like_sel_runs_ctr, 1, memory_order_relaxed);
+    if (par) ray_pool_dispatch_n(pool, like_sel_fn, &c, c.nb);
+    else like_sel_fn(&c, 0, 0, c.nb);
+    out = rowsel_builder_finish(c.b, c.nb, nrows);
+    ray_free_raw(c.b);
+    if (ray_pool_skipped(pool, skips)) {
+        if (out) ray_rowsel_release(out);
+        out = ray_error("cancel", NULL);
+    } else if (!out) {
+        out = ray_error("oom", NULL);
+    } else if (ray_rowsel_meta(out)->total_pass == nrows) {
+        ray_rowsel_release(out);
+        out = NULL;
+        *all_pass = true;
+    }
+done:
+    if (c.x.raw_ok) ray_sym_domain_raw_unpin(dom);
+    scratch_free(lut_hdr);
+    return out;
+}
+
 static ray_t* exec_like_with(ray_graph_t* g, ray_t* input, ray_t* pat_v);
 
 /* ---- LIKE over a generation-2 STR column, a vector at a time (#1645) ----
@@ -1012,6 +1304,49 @@ ray_t* exec_like(ray_graph_t* g, ray_op_t* op) {
     ray_t* input = exec_like_input(g, op_child(g, op, 0));
     ray_t* pat_v = exec_node(g, op_child(g, op, 1));
     return exec_like_with(g, input, pat_v);
+}
+
+ray_t* exec_like_selection(ray_graph_t* g, ray_op_t* op, ray_t* sel, bool* all_pass) {
+    *all_pass = false;
+    bool neg = false;
+    while (op && op->opcode == OP_ALIAS && op->arity == 1) op = op_child(g, op, 0);
+    if (op && op->opcode == OP_NOT && op->arity == 1) {
+        neg = true;
+        op = op_child(g, op, 0);
+        while (op && op->opcode == OP_ALIAS && op->arity == 1) op = op_child(g, op, 0);
+    }
+    if (!op || op->opcode != OP_LIKE) return NULL;
+    ray_t* st = NULL;
+    int64_t ssym = 0;
+    ray_op_t* pop = op_child(g, op, 1);
+    if (op->arity != 2 || !pop || pop->opcode != OP_CONST ||
+        !like_scan_col(g, op_child(g, op, 0), &st, &ssym) || st != g->table)
+        return NULL;
+    ray_col_meta_t cm;
+    if (!ray_table_col_meta(st, ssym, &cm) || !RAY_IS_SYM(cm.type)) return NULL;
+    {
+        const char* e = getenv("RAY_LIKE_SEL");
+        if (e && e[0] == '0') return NULL;
+    }
+    /* With no worker and no selection to walk, the BOOL path's pass and
+     * count cost less than building the selection (a count over 20M rows
+     * of 1M distinct symbols: 84 against 90 ms). */
+    const int64_t nrows = ray_table_nrows(g->table);
+    const bool par = ray_pool_par_dispatch_ok(ray_pool_get(), nrows, LIKE_PAR_MIN_ROWS_SYM);
+    if (nrows <= 0 || (!par && !sel)) return NULL;
+    /* the declines that need no column come first: a decline leaves the
+     * caller to evaluate the predicate, the column again */
+    ray_t* pat = exec_node(g, pop);
+    if (!pat || RAY_IS_ERR(pat)) return pat;
+    if (pat->type != -RAY_STR) { ray_release(pat); return NULL; }
+    ray_t* input = exec_like_input(g, op_child(g, op, 0));
+    if (!input || RAY_IS_ERR(input)) { ray_release(pat); return input; }
+    ray_t* r = NULL;
+    if (input->len == nrows)
+        r = ray_like_sym_sel(input, pat, sel, neg, par, all_pass);
+    ray_release(input);
+    ray_release(pat);
+    return r;
 }
 
 /* exec_like over its evaluated operands; consumes both. */

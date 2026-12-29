@@ -3224,7 +3224,13 @@ ray_t* ray_alloc_copy(ray_t* v) {
      * holders of a block shared across threads move its count atomically
      * while this copy runs, and a plain read of it is a data race.  mmod
      * and order stay the new block's own (allocator metadata). */
-    memcpy(copy->aux, v->aux, sizeof copy->aux);
+    if (v->type == RAY_LIST) {
+        /* Private table column lists can publish classification concurrently. */
+        for (size_t i = 0; i < sizeof copy->aux; i++)
+            copy->aux[i] = __atomic_load_n(&v->aux[i], __ATOMIC_RELAXED);
+    } else {
+        memcpy(copy->aux, v->aux, sizeof copy->aux);
+    }
     copy->type  = v->type;
     copy->attrs = v->attrs;
     _Static_assert(offsetof(ray_t, mmod) == sizeof(((ray_t*)0)->aux) &&

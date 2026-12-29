@@ -2227,6 +2227,9 @@ int64_t ray_string_sym_map_runs(void);
  * the result): (.sys.mem)'s sym-map-row-runs and sym-map-same-runs. */
 int64_t ray_string_sym_map_row_runs(void);
 int64_t ray_string_sym_map_same_runs(void);
+/* The like conjuncts of a filter matched straight into its selection
+ * (ray_like_sym_sel): (.sys.mem)'s like-sel-runs. */
+int64_t ray_string_like_sel_runs(void);
 /* A BOOL or I64 value of one SYM column's string evaluated once per code
  * the rows use (ops/string.c): the plan hook (NULL: not such a value, its
  * operators run), the same check with nothing run, and an if chain's
@@ -3071,6 +3074,10 @@ ray_t* exec_tz_shift(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_like(ray_graph_t* g, ray_op_t* op);
 /* Shared LIKE kernel over a STR/SYM column (see string.c); selection may be NULL. */
 ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection);
+/* A filter's predicate `op`, (like col pat) or (not (like col pat)) over
+ * a SYM column of g->table, as the selection refining `sel` (NULL: every
+ * row): NULL + !*all_pass for any other predicate (the BOOL path runs). */
+ray_t* exec_like_selection(ray_graph_t* g, ray_op_t* op, ray_t* sel, bool* all_pass);
 /* LIKE / ILIKE with a STR column as the pattern: row i against pattern i (#1615). */
 ray_t* ray_like_rows(ray_t* x, ray_t* pat, bool ci);
 /* Test hook: segments of a generation-2 STR column a like read by vector

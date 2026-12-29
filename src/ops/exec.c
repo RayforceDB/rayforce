@@ -6260,6 +6260,20 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                 }
             }
 
+            /* (like col pat), or its negation, over a SYM column: the
+             * selection is built (or refined) by the workers as they match,
+             * with no BOOL of the table's rows (ray_like_sym_sel). */
+            if (input->type == RAY_TABLE && input == g->table) {
+                bool lap = false;
+                ray_t* ls = exec_like_selection(g, op_child(g, op, 1), g->selection, &lap);
+                if (ls && RAY_IS_ERR(ls)) { ray_release(input); return ls; }
+                if (ls || lap) {
+                    if (g->selection) ray_rowsel_release(g->selection);
+                    g->selection = ls;           /* NULL: every row passes */
+                    return input;
+                }
+            }
+
             /* Sparse chained-filter refine: the optimizer splits compound
              * WHEREs selectivity-first, so a second FILTER arrives here
              * with the first filter's selection installed — and evaluating

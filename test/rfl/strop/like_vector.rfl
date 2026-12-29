@@ -46,3 +46,81 @@
 (sum (as 'I64 (like (at PT 's) "a*"))) -- 120000
 (sum (as 'I64 (like (at PT 's) "?3"))) -- 26666
 (sum (as 'I64 (like (at PT 's) "*"))) -- 240000
+
+;; A where conjunct (like col pat), or (not (like col pat)), over a SYM
+;; column is matched straight into the filter's selection by the workers
+;; (like-sel-runs): no BOOL of the table's rows, a selection's MIX morsels
+;; walked by their index lists, a morsel's new entries resolved together.
+;; The rows, and their order, are those of the BOOL path (RAY_LIKE_SEL=0),
+;; over a FILE domain (a splayed table read back) and the runtime one, for
+;; selections that keep no row, one, a run across morsel boundaries, every
+;; few rows, every row, and for none at all.  Over 65536 entries, so a cold
+;; dictionary is swept.
+(.sys.exec "rm -rf /tmp/rfl_like_sel/") -- 0
+(set N 150000)
+(set i (til N))
+(set LONGA "http://www.long-prefix-padding.example.org/very/long/path/segment/0123456789/abcdefghij/")
+;; entries of 65535 bytes and more: their lengths are in their records only
+(set BIG1 (format "%.google." (raze (take (list "abcdefghij") 7000))))
+(set BIG2 (format "google%" (raze (take (list "0123456789") 6600))))
+(set wcell (fn [k] (let r (% k 16)) (if (== r 0) "" (== r 1) "google" (== r 2) (format "x%google" k) (== r 3) (format "google%x" k) (== r 4) (format "%.google.%" k (% k 7)) (== r 5) (format "привіт % гугл google" k) (== r 6) (format "%%google" LONGA k) (== r 7) (format "goo%" k) (== r 8) (format "Google%" (% k 50)) (== r 9) (format "a*b?c[d]%" (% k 3)) (== r 10) (format "%%" LONGA k) (== r 11) (format "%" k) (== r 12) (format "%googl" k) (== r 13) (format "%gooGLE%" k LONGA) (== r 14) (format "%.google." LONGA) (== (% k 4096) 15) BIG1 (== (% k 4096) 31) BIG2 "g")))
+(set w (as 'SYMBOL (map wcell i)))
+(set T (table [w v m] (list w i (as 'I64 (% (* i 7919) 3)))))
+(.db.splayed.set "/tmp/rfl_like_sel/" T)
+(set F (.db.splayed.get "/tmp/rfl_like_sel/"))
+(count F) -- 150000
+(> (count (distinct w)) 65536) -- true
+(set LS (fn [] (at (.sys.mem) 'like-sel-runs)))
+;; the shapes of a query over table X, the pattern the global P
+(set QS (fn [X] (list (at (select {from: X where: (like w P)}) 'v) (at (select {from: X where: (not (like w P))}) 'v) (at (select {from: X where: (and (within v [1000 3100]) (like w P))}) 'v) (at (select {from: X where: (and (within v [1000 3100]) (not (like w P)))}) 'v) (at (select {from: X where: (and (== v 1023) (like w P))}) 'v) (at (select {from: X where: (and (== v 1024) (not (like w P)))}) 'v) (at (select {from: X where: (and (< v 0) (like w P))}) 'v) (at (select {from: X where: (and (== m 1) (like w P))}) 'v) (at (select {from: X where: (and (== m 1) (not (like w P)) (!= w ""))}) 'v) (select {from: X by: m c: (count v) s: (sum v) where: (and (== (% v 5) 0) (like w P)) asc: m}) (count (select {from: X where: (like w P)})) (count (select {from: X where: (not (like w P))})))))
+;; route on, route off, for one pattern: equal answers, and the route taken
+(set CMP (fn [p] (do (set P p) (set n0 (LS)) (set on (list (QS F) (QS T))) (set n1 (LS)) (.os.setenv "RAY_LIKE_SEL" "0") (set off (list (QS F) (QS T))) (set n2 (LS)) (.os.setenv "RAY_LIKE_SEL" "") (list (identical on off) (> n1 n0) (== n2 n1)))))
+(CMP "*google*") -- (list true true true)
+(CMP "google*") -- (list true true true)
+(CMP "*google") -- (list true true true)
+(CMP "google") -- (list true true true)
+(CMP "*.google.*") -- (list true true true)
+(CMP "*") -- (list true true true)
+(CMP "") -- (list true true true)
+(CMP "*g*") -- (list true true true)
+(CMP "g?ogle*") -- (list true true true)
+(CMP "[gG]oogle*") -- (list true true true)
+(CMP "*гугл google") -- (list true true true)
+(CMP "*[*]b[?]c[[]d]*") -- (list true true true)
+(CMP "*abcdefghij/1*") -- (list true true true)
+;; the answers themselves, against the strings
+(set WS (as 'STR w))
+;; a count of a like (or its negation) alone counts the selection: one run
+;; when the pool has workers, none on the main thread alone (BOOL path)
+(set R1 (if (> (at (.sys.info) 'workers) 1) 1 0))
+(do (set n0 (LS)) (set cn (count (select {from: F where: (like w "*google*")}))) (list cn (- (LS) n0))) -- (list (sum (as 'I64 (like WS "*google*"))) R1)
+(do (set n0 (LS)) (set cn (count (select {from: F where: (not (like w "*google*"))}))) (list cn (- (LS) n0))) -- (list (- N (sum (as 'I64 (like WS "*google*")))) R1)
+(at (select {from: F where: (and (within v [1000 3100]) (like w "*.google.*"))}) 'v) -- (+ 1000 (where (like (at WS (+ 1000 (til 2101))) "*.google.*")))
+;; a cold dictionary: its entries marked and swept first, then the rows
+(.os.setenv "RAY_SYM_COLD" "1") -- "1"
+(CMP "*google*") -- (list true true true)
+(CMP "*гугл*") -- (list true true true)
+(.os.setenv "RAY_SYM_COLD" "") -- ""
+;; compressed columns under a selection of one row: the route decodes no
+;; more of the columns than the BOOL path over another copy of the table
+(.sys.exec "rm -rf /tmp/rfl_like_sel_c1/ /tmp/rfl_like_sel_c1.sym /tmp/rfl_like_sel_c2/ /tmp/rfl_like_sel_c2.sym") -- 0
+(.db.splayed.set "/tmp/rfl_like_sel_c1/" (table [v w] (list i w)) "/tmp/rfl_like_sel_c1.sym" {compress: true})
+(.db.splayed.set "/tmp/rfl_like_sel_c2/" (table [v w] (list i w)) "/tmp/rfl_like_sel_c2.sym" {compress: true})
+(set C1 (.db.splayed.get "/tmp/rfl_like_sel_c1/" "/tmp/rfl_like_sel_c1.sym"))
+(set C2 (.db.splayed.get "/tmp/rfl_like_sel_c2/" "/tmp/rfl_like_sel_c2.sym"))
+(set DC (fn [] (at (.sys.mem) 'decode-cache-bytes)))
+(set SP (fn [X] (at (select {from: X where: (and (== v 1023) (like w "*google*"))}) 'v)))
+(.os.setenv "RAY_LIKE_SEL" "0") -- "0"
+(do (set d0 (DC)) (set off (SP C1)) (set d0 (- (DC) d0)) (set n0 (LS)) 0) -- 0
+(.os.setenv "RAY_LIKE_SEL" "") -- ""
+(do (set d1 (DC)) (set on (SP C2)) (set d1 (- (DC) d1)) (list (identical on off) (- (LS) n0) (<= d1 d0))) -- (list true 1 true)
+(set C1 0)
+(set C2 0)
+(.sys.exec "rm -rf /tmp/rfl_like_sel_c1/ /tmp/rfl_like_sel_c1.sym /tmp/rfl_like_sel_c2/ /tmp/rfl_like_sel_c2.sym") -- 0
+;; on one thread a like with no earlier conjunct is left to the BOOL path
+;; (no run), one after another conjunct walks its selection (one run); the
+;; counts are those of the strings
+(write "/tmp/rfl_like_sel_c1.rfl" "(set N 150000)\n(set ws (map (fn [k] (if (== (% k 3) 0) (format \"x%google\" (% k 1000)) (format \"y%\" (% k 1000)))) (til N)))\n(set T (table [w v] (list (as 'SYMBOL ws) (til N))))\n(set LS (fn [] (at (.sys.mem) 'like-sel-runs)))\n(set n0 (LS))\n(set c1 (count (select {from: T where: (like w \"*google*\")})))\n(set n1 (LS))\n(set c2 (count (select {from: T where: (and (> v 10) (like w \"*google*\"))})))\n(set n2 (LS))\n(set e1 (sum (as 'I64 (like (as 'STR ws) \"*google*\"))))\n(set e2 (sum (as 'I64 (and (> (til N) 10) (like (as 'STR ws) \"*google*\")))))\n(println (list (== c1 e1) (- n1 n0) (== c2 e2) (- n2 n1) c1 c2))\n") -- 0
+(.sys.exec "./rayforce -c 1 -f /tmp/rfl_like_sel_c1.rfl > /tmp/rfl_like_sel_c1.out 2>&1 && tail -1 /tmp/rfl_like_sel_c1.out | grep -qxF '[true 0 true 1 50000 49996]'") -- 0
+(.sys.exec "rm -f /tmp/rfl_like_sel_c1.rfl /tmp/rfl_like_sel_c1.out") -- 0
+(.sys.exec "rm -rf /tmp/rfl_like_sel/") -- 0

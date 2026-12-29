@@ -231,6 +231,8 @@ typedef struct {
     int64_t   total_pass;  /* passing rows (ALL + MIX) across segments  */
     bool      oom;         /* an array failed to allocate: the emits do
                             * nothing and finish answers NULL           */
+    bool      lazy;        /* seg_flags/seg_off are one allocation, made
+                            * at the first segment that keeps a row     */
 } rowsel_builder_t;
 
 /* Initialize a builder to cover `n_segs` segments.  Allocates
@@ -239,6 +241,15 @@ typedef struct {
  * that fails to allocate (here or as idx[] grows) marks the builder oom:
  * its emits then do nothing, and rowsel_builder_finish answers NULL. */
 void rowsel_builder_init(rowsel_builder_t* b, uint32_t n_segs);
+
+/* Initialize n builders over n_segs segments in order: builder i covers
+ * grain_segs segments (the last the rest), or, grain_segs 0, segments
+ * [n_segs*i/n, n_segs*(i+1)/n).  Nothing is allocated here: a builder's
+ * arrays are allocated by the task that emits its first segment keeping a
+ * row (its idx[] at its first MIX one), so a builder of no kept row costs
+ * no allocation, and thousands of builders none on the caller. */
+void rowsel_builders_init(rowsel_builder_t* b, uint32_t n, int64_t n_segs,
+                          uint32_t grain_segs);
 
 /* Classify one morsel's `n` bools (n <= RAY_MORSEL_ELEMS) into segment
  * `seg`: NONE if zero set, ALL if all set, else MIX with the
@@ -275,6 +286,11 @@ void rowsel_emit_uniform(rowsel_builder_t* b, uint32_t seg, uint8_t d, int64_t n
  * the runs' expanded bools. */
 void rowsel_emit_runs(rowsel_builder_t* b, uint32_t seg, const uint16_t* ends,
                       const uint8_t* pass, uint32_t n_runs, int64_t n);
+
+/* rowsel_emit_segment of a morsel given as the ascending morsel-local
+ * positions ix[0, cnt) of its passing rows (n rows in all). */
+void rowsel_emit_list(rowsel_builder_t* b, uint32_t seg, const uint16_t* ix,
+                      uint32_t cnt, int64_t n);
 
 /* Concatenate `n_workers` builders (segment ranges globally ordered by
  * worker index) into a fresh ray_rowsel_new(nrows, total_pass, idx_count)
