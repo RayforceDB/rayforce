@@ -5032,6 +5032,24 @@ gave `[1 1 1 1]` and `(sum (N)) k: 7` `[-4 -4 -4 -4]`, now `[4]` and `[-16]`.
 For the old per-row value, write the helper's call without the aggregate,
 `r: (N) k: 7`.
 
+With `N` defined as `(fn [] (neg abc))`, a surrounding interpreted
+`(do (let abc 100) ...)` makes `(first (N))` read `100`, just like `(N)`
+([#3411](https://github.com/RayforceDB/rayforce/issues/3411)).
+The aggregate still gives one row, `[-100]` alone or beside `k: 7`.
+Over four rows `(sum (N))` gives `[-400]`, or `[-300]` if three rows pass
+`where:`. With `abc` bound to `[10 20 30 40]` and `v` equal to `[1 2 3 4]`,
+`(first (N))` gives `[-10]`, or `[-20]` with `where: (> v 1)`, even beside
+`k: 7`. A helper returning that vector directly also reduces to one row.
+With `abc` bound to `(list 10 20 30 40)`, `(sum (N))` gives `[-100]`.
+A dictionary, symbol or string passed to `neg` raises `type` as in a direct
+call. A comparison such as `(fn [] (== abc abc))` on two symbols returns a
+Boolean, so counting its result counts the kept rows.
+A parameter or `let` inside a calling function stays private.
+Previously the aggregate could substitute the global `4` and give `[-4]`
+for `first`. To keep reading that global, rename the surrounding local
+and its uses, for example to `other` in
+`(do (let other 100) (select {r: (first (N)) k: 7 from: t}))`.
+
 A helper the planner leaves as a call (one with an effect, or with
 statements it does not open), held by a global, by a local such as a
 function's parameter, or written as a `fn` in the call, whose arguments only
