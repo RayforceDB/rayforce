@@ -200,6 +200,14 @@ Use `(concat (list) result)` to explicitly box a result for a list-only
 consumer, such as a positional row payload or `raze` joining string fragments.
 `raze` leaves an already typed vector unchanged.
 
+Inside a query, an iterator can run a frequently called callback such as
+`(scan (fn [a b] (+ a b)) v)` as bytecode when the expression uses only
+its parameters, scalar literals and unshadowed arithmetic or comparison
+operators. Each call still processes one element. Callbacks that read
+captured values or columns, bind locals or perform effects keep the
+query interpreter's binding and evaluation rules. The keyword `null`
+keeps its meaning even when listed as a parameter.
+
 A symbol result is packed as a name. A `SYM` vector holds only each cell's
 symbol, not a quote, so a quoted symbol (one `parse` returns for `'a`, or
 one a lambda returns as `'a`) loses its quote when `map` packs it beside

@@ -1549,6 +1549,8 @@ ray_t* ray_query_edge_value(void* fnp, ray_t* arg, uint8_t rows);
 /* The table a helper called from a query may read columns from: the
  * source schema while a projection binds aliases, else the active table. */
 ray_t* ray_query_helper_table(void);
+/* A grouped output can keep one idle callback execution block between groups. */
+ray_t** ray_query_callback_spare(void);
 /* Whether `body` is the body of a lambda the last form of a query's `do`
  * writes, in a scope still open, and `sym` a name of that do's `let`s it
  * may read (hoist_note_fns). */
