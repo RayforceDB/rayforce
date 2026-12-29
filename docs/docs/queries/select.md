@@ -2978,6 +2978,15 @@ With `v` = `[1 2 3 4]`, the count beside `k: 7` is `4`, `2` with
 `where: (> v 2)`, and `0` with `where: (> v 4)`. An `update` writes the
 count only to kept rows. For the former `1`, use `(count (list v))`.
 
+In a keyless `select`, the same rule applies to a chain of single-argument
+`enlist` calls on a column, including aliases and pure helpers that expand
+to that chain ([#3399](https://github.com/RayforceDB/rayforce/issues/3399)).
+With `v` = `[1 2 3]`, `(count (enlist (enlist v)))` beside `k: 7` used to
+give `1`. It now gives `3`, just as it does alone or beside `m: (sum v)`,
+and `0` when no rows pass the filter. Use `(count (list v))` to count one
+outer item. A helper that wraps the count itself, such as
+`((fn [a] (count (enlist (enlist a)))) v)`, still gives `1`.
+
 An argument that reads no column follows one of two rules, depending on
 whether it is written as a value or computed.
 
