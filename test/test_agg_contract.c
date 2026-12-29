@@ -6882,7 +6882,7 @@ static test_result_t test_cd_bounded_edges(void) {
  * composite key over STR values, which the kernel does not read: the row
  * map's slices are built for it (no kernel round), however short memory
  * is.  The first query counts in more than one round. */
-static test_result_t test_cd_bounded_select(void) {
+static test_result_t cd_bounded_select_run(void) {
     ray_t* setup = ray_eval_str(ray_test_tmp(
         "(do (set i (til 300000))"
         " (set T (table [k v s a] (list (at (concat [0N] (til 96)) (% i 97)) (at (concat [0N] (til 2999)) (% (* i 7919) 3000))"
@@ -6976,6 +6976,15 @@ static test_result_t test_cd_bounded_select(void) {
     PASS();
 }
 
+static test_result_t test_cd_bounded_select(void) {
+    /* the kernel's own selection path: few kept rows take the gather
+     * otherwise (test_cd_small_selection); unset however the run ends */
+    setenv("RAY_CD_SMALL", "0", 1);
+    test_result_t r = cd_bounded_select_run();
+    unsetenv("RAY_CD_SMALL");
+    return r;
+}
+
 static int cdb_ticks(const char* msg) {
     int n = 0;
     for (int32_t i = 0; i < g_ray_profile.n; i++)
@@ -6990,7 +6999,7 @@ static int cdb_ticks(const char* msg) {
  * row's group from the dense map of [k s] (cd_scatter_by_map) and no row
  * map is built.  The counts equal a group by [k s v] counted beforehand, at
  * a watermark a few MB above what is committed. */
-static test_result_t test_cd_bounded_filtered(void) {
+static test_result_t cd_bounded_filtered_run(void) {
     ray_t* setup = ray_eval_str(
         "(do (set i (til 300000))"
         " (set TF (table [k s v a] (list (% i 7) (at ['p 'q 'r 's 't 'u 'v] (% (* i 13) 7))"
@@ -7030,6 +7039,96 @@ static test_result_t test_cd_bounded_filtered(void) {
             TEST_ASSERT_FMT(((int64_t*)ray_data(got))[g] == ((int64_t*)ray_data(want))[g],
                             "query %zu group %lld", w, (long long)g);
         ray_release(got); ray_release(want);
+    }
+    PASS();
+}
+
+static test_result_t test_cd_bounded_filtered(void) {
+    setenv("RAY_CD_SMALL", "0", 1);   /* the kernel's selection path itself */
+    test_result_t r = cd_bounded_filtered_run();
+    unsetenv("RAY_CD_SMALL");
+    return r;
+}
+
+/* A selection of at most 65536 kept rows on the bounded kernel's route
+ * (the anon watermark a few MB above what is committed): its rows' groups
+ * and values are gathered in one dispatch and counted in one set
+ * (cd-small-runs, the tick "count-distinct: small selection"), with no
+ * kernel round; one row more and the kernel counts.  The counts equal the
+ * kernel's own (RAY_CD_SMALL=0) and a group by [k v] counted beforehand:
+ * no kept row, one, a morsel's last and next first, a run across morsels,
+ * mixed morsels, whole morsels, 65536 rows exactly and 65537; by a key
+ * (nulls in key and value), by a composite key (the row map of the kept
+ * rows). */
+static test_result_t test_cd_small_selection(void) {
+    ray_t* setup = ray_eval_str(
+        "(do (set i (til 300000))"
+        " (set TS (table [k s v a] (list (at (concat [0N] (til 96)) (% i 97)) (at ['p 'q 'r 's 't 'u 'v] (% (* i 13) 7))"
+        "   (at (concat [0N] (til 59)) (% (* i 7919) 60)) (% i 5)))) 0)");
+    TEST_ASSERT_TRUE(setup && !RAY_IS_ERR(setup)); ray_release(setup);
+    /* 60 values (one null) over each group's rows: a value seen many
+     * times in a group counts once */
+    static const struct { const char* where; int small; } wh[] = {
+        { "(< i 0)", 0 },                    /* no row: no group to count */
+        { "(== i 1023)", 1 },
+        { "(within i [1023 1024])", 1 },
+        { "(within i [1000 3100])", 1 },
+        { "(== (% (* i 13) 11) 3)", 1 },     /* mixed morsels */
+        { "(< i 65536)", 1 },                /* whole morsels */
+        { "(within i [5 65540])", 1 },       /* 65536 rows */
+        { "(within i [5 65541])", 0 },       /* 65537: the kernel */
+        { "(> i 299990)", 1 },
+    };
+    static const char* by[] = { "k", "[k s]" };
+    for (size_t b = 0; b < 2; b++) {
+        for (size_t w = 0; w < sizeof(wh) / sizeof(wh[0]); w++) {
+            char qs[512], os[512];
+            snprintf(qs, sizeof(qs),
+                     "(at (select {u: (count (distinct v)) c: (count a) from: TS where: %s by: %s asc: %s}) 'u)",
+                     wh[w].where, by[b], by[b]);
+            snprintf(os, sizeof(os),
+                     "(at (select {n: (count x) from: (select {x: (count a) from: TS where: %s by: %s}) by: %s asc: %s}) 'n)",
+                     wh[w].where, b ? "[k s v]" : "[k v]", by[b], by[b]);
+            ray_t* want = ray_eval_str(os);
+            TEST_ASSERT_FMT(want && !RAY_IS_ERR(want) && want->type == RAY_I64, "oracle %zu/%zu", b, w);
+            ray_t* got[2];
+            int rounds[2], ticks[2];
+            int64_t runs[2];
+            for (int off = 0; off < 2; off++) {
+                if (off) setenv("RAY_CD_SMALL", "0", 1);
+                int64_t watermark = ray_heap_anon_watermark();
+                ray_heap_set_anon_watermark(ray_heap_anon_committed() - ray_heap_anon_reusable() +
+                                            (INT64_C(4) << 20));
+                int64_t r0 = ray_cd_small_runs();
+                g_ray_profile.active = true;
+                got[off] = ray_eval_str(qs);
+                rounds[off] = cdb_rounds();
+                ticks[off] = cdb_ticks("count-distinct: small selection");
+                g_ray_profile.active = false;
+                g_ray_profile.n = 0;
+                runs[off] = ray_cd_small_runs() - r0;
+                ray_heap_set_anon_watermark(watermark);
+                if (off) unsetenv("RAY_CD_SMALL");
+                TEST_ASSERT_FMT(got[off] && !RAY_IS_ERR(got[off]) && got[off]->type == RAY_I64,
+                                "query %zu/%zu off %d", b, w, off);
+            }
+            const bool kept = want->len > 0;   /* else no group: neither counts */
+            TEST_ASSERT_FMT(runs[0] == wh[w].small && ticks[0] == wh[w].small &&
+                            (wh[w].small || !kept ? rounds[0] == 0 : rounds[0] >= 1),
+                            "query %zu/%zu: %lld small runs, %d ticks, %d rounds", b, w,
+                            (long long)runs[0], ticks[0], rounds[0]);
+            TEST_ASSERT_FMT(runs[1] == 0 && ticks[1] == 0 && (kept ? rounds[1] >= 1 : rounds[1] == 0),
+                            "query %zu/%zu route off: %lld small runs, %d rounds", b, w,
+                            (long long)runs[1], rounds[1]);
+            for (int off = 0; off < 2; off++) {
+                TEST_ASSERT_EQ_I(got[off]->len, want->len);
+                for (int64_t g = 0; g < want->len; g++)
+                    TEST_ASSERT_FMT(((int64_t*)ray_data(got[off]))[g] == ((int64_t*)ray_data(want))[g],
+                                    "query %zu/%zu off %d group %lld", b, w, off, (long long)g);
+                ray_release(got[off]);
+            }
+            ray_release(want);
+        }
     }
     PASS();
 }
@@ -9637,6 +9736,7 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/cd_bounded_hot_partition", test_cd_bounded_hot_partition, contract_setup, contract_teardown },
     { "agg_contract/cd_bounded_select", test_cd_bounded_select, contract_setup, contract_teardown },
     { "agg_contract/cd_bounded_filtered", test_cd_bounded_filtered, contract_setup, contract_teardown },
+    { "agg_contract/cd_small_selection", test_cd_small_selection, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_routes", test_cd_group_map_routes, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_lone_chunks", test_cd_group_map_lone_chunks, contract_setup, contract_teardown },
     { "agg_contract/cd_group_map_parted_value", test_cd_group_map_parted_value, contract_setup, contract_teardown },

@@ -41692,6 +41692,28 @@ static ray_t* count_select_on(ray_t* tbl, ray_t* where_expr, int* handled) {
         }
         /* unsupported / OOM — fall through to the bool path. */
     }
+    /* (like col pat), or its negation, over a SYM column: counted off the
+     * selection the workers build as they match, with no BOOL of the
+     * table's rows (ray_like_sym_sel) */
+    {
+        bool all_pass = false;
+        ray_t* lsel = exec_like_selection(g, pred, NULL, &all_pass);
+        if (lsel && RAY_IS_ERR(lsel)) {
+            /* as the BOOL path's error below: the select runs it again
+             * for its own error text */
+            ray_graph_free(g);
+            ray_release(tbl);
+            return lsel;
+        }
+        if (all_pass || lsel) {
+            int64_t nrows = lsel ? ray_rowsel_meta(lsel)->total_pass : pre_nrows;
+            if (lsel) ray_rowsel_release(lsel);
+            if (handled) *handled = 1;
+            ray_graph_free(g);
+            ray_release(tbl);
+            return ray_i64(nrows);
+        }
+    }
 
     ray_t* pred_vec = exec_node(g, pred);
     if (!pred_vec || RAY_IS_ERR(pred_vec)) {

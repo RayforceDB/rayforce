@@ -136,6 +136,9 @@ bool ray_cd_slices_fit(ray_t* key, ray_t* val, int64_t nrows, int64_t n_groups);
  * memory: ray_cd_bounded over one group (every row in it).  An I64 atom, an
  * error, or NULL when the column is not served. */
 ray_t* ray_cd_bounded_all(ray_t* val_col, int64_t nrows);
+/* Selections of few rows the bounded kernel counted by gathering their
+ * pairs ((.sys.mem)'s cd-small-runs). */
+int64_t ray_cd_small_runs(void);
 
 /* Whether ray_cd_bounded serves `col` as a key (is_val false) or a value:
  * a flat, parted or MAPCOMMON column, or a single-file encoded one (a
