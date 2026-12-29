@@ -5477,6 +5477,13 @@ static test_result_t test_refine_on_views(void) {
         "(select {n: (count v) from: T where: (and (>= c 40) (<= c 41) (> r 405) (< p 9)) by: g})",
         "(select {n: (count v) from: T where: (and (== c 7) (> q 2)) by: g})",
         "(select {n: (count v) from: T where: (and (== c 7) (== p 100)) by: g})",
+        /* the selection's MIX segments (186000-186367 of 181, 188416-188999
+         * of 184) refined to none of their rows (the segment's other rows
+         * pass), part of them, and every one */
+        "(select {n: (count v) s: (sum v) from: T where: (and (== c 62) (< r 620)) by: g})",
+        "(select {n: (count v) s: (sum v) from: T where: (and (== c 62) (< r 628)) by: g})",
+        "(select {n: (count v) s: (sum v) from: T where: (and (== c 62) (< r 629)) by: g})",
+        "(select {n: (count v) s: (sum v) from: T where: (and (== c 62) (>= r 620)) by: g})",
         NULL,
     };
     for (int64_t v = 0; v < 290; v += 37) {

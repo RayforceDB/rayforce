@@ -4589,7 +4589,8 @@ static ray_t* refine_emit_mix(rowsel_builder_t* b, uint32_t seg, const uint16_t*
             return ray_error("corrupt", "refinement: selection row %u past its segment", (unsigned)ix[k]);
         if (!res || res[ix[k]]) keep[pc++] = ix[k];
     }
-    rowsel_emit_list(b, seg, keep, pc, n);
+    /* keep[0, pc) is all that is set; with no row kept the list is not read */
+    rowsel_emit_list(b, seg, pc ? keep : NULL, pc, n);
     return b->oom ? ray_error("oom", "refinement selection") : NULL;
 }
 

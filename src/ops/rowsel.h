@@ -288,7 +288,8 @@ void rowsel_emit_runs(rowsel_builder_t* b, uint32_t seg, const uint16_t* ends,
                       const uint8_t* pass, uint32_t n_runs, int64_t n);
 
 /* rowsel_emit_segment of a morsel given as the ascending morsel-local
- * positions ix[0, cnt) of its passing rows (n rows in all). */
+ * positions ix[0, cnt) of its passing rows (n rows in all).  Only
+ * ix[0, cnt) is read: with cnt 0, ix is not read and may be NULL. */
 void rowsel_emit_list(rowsel_builder_t* b, uint32_t seg, const uint16_t* ix,
                       uint32_t cnt, int64_t n);
 
