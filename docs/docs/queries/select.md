@@ -4645,6 +4645,141 @@ beside `k: 7`, and `15` beside `w: v` or under `(+ 0 ...)`. For the
 former `18` write `(sum (+ (map E v) 1))` (four calls); for `12` select
 `(+ (E (sum v)) 1)` directly (one call).
 
+A helper the planner leaves as a call whose arguments both hold an
+aggregate and read the row outside one, such as `(E2 (sum v) v)` or
+`(E3 v (sum v))`, also runs once over the kept rows
+([#3364](https://github.com/RayforceDB/rayforce/issues/3364)). The
+aggregate argument is the total over those rows and the row argument is
+their column. With `(set E2 (fn [x y] (do (set n (+ n 1)) (+ x y))))` over
+`v` = `[1 2 3 4]`, `(sum (E2 (sum v) v))` calls `E2` once with `10` and
+`[1 2 3 4]` and gives `50`, alone, beside `k: 7`, under `(+ 0 ...)` and in
+`update`. A `where:` keeping `[3 4]` makes one call with `7` and `[3 4]` and
+gives `21`. No kept rows, or an empty table, make one call with `0` and an
+empty column and give `0`. `prod` gives `24024` and `avg` gives `12.5`. The
+aggregate reduces a vector the helper returns as it stands. An atom the
+helper returns, a number, temporal, symbol or text one, stands for each kept row, unless the helper's body itself
+calls an aggregate, which keeps its one value
+([#3320](https://github.com/RayforceDB/rayforce/issues/3320)). Only what
+the body runs counts: quoted data such as `(quote (sum v))` and a lambda
+the body only writes, such as `(fn [z] (sum z))`, do not make it aggregate,
+nor does an aggregate run by a helper called in the arguments, such as
+`(G v)` with `(set G (fn [x] (sum x)))` in `(A (sum v) (+ v (G v)))`; with
+`A` returning `5` after an effect, each of these gives `20` with one call.
+A lambda the body calls, `((fn [z] (sum z)) y)`, or a helper it calls
+whose body aggregates does count, and gives `10`. A closure,
+a helper that captured a value where it was made, such as `C5` from
+`(set mk (fn [c] (fn [x y] c)))` and `(set C5 (mk 5))`, is read as one
+whose body aggregates: `(sum (C5 (sum v) v))` gives `5`, over no kept rows
+too, not `5` for each row. An atom the aggregate
+does not admit, such as a symbol or text under `sum`, raises `type`; text
+under `first`, `last`, `min` or `max` is its one value, `"abc"`; a null atom
+adds nothing, so `sum` of `0Nl` gives `0`. `count` of an atom counts the
+kept rows, `0` over none, and `min`, `max`, `avg` and `med` of an atom over
+no kept rows give a null. This differs on purpose from a helper given only
+aggregates above: over no kept rows `(min (E (sum v)))` with `E` returning
+`1` gives `1`, the answer for one cell, because no argument reads a row and
+`E`'s one value stands for one cell. `(min (EA (sum v) v))` with `EA`
+returning the atom `5` gives `0Nl`, since the atom stands for each of the
+no kept rows, while `(min (EV (sum v) v))` with `EV` returning
+`(enlist 5)` gives `5`, the one-element vector reduced as it stands; each
+makes one call. A vector is never spread: `(sum (EV (sum v) v))` over four
+rows gives `5`. To have an atom count once, return it in a vector.
+`first` and `last` of a vector the helper returns skip its null cells, as
+`first` and `last` do elsewhere in a query: with `EY` returning its row
+argument over `v` = `[0N 2 3 0N]`, `(first (EY (sum v) v))` gives `2` and
+`(last ...)` `3`, alone, beside `k: 7` and under `(+ 0 ...)`, one call each.
+A generic `null` or a dict the helper returns is not such an atom: every
+aggregate refuses `null` with `type`, `count` included, and a dict is
+reduced as it stands, so `first`, `last` and `sum` of `{a:1}` raise `type`
+and `count` of it gives `1`, one call each, alone as beside `k: 7`. To keep
+such a value, return it in a vector: with `EDL` returning `(enlist {a:1})`,
+`(first (EDL (sum v) v))` gives `{a:1}` with one call, alone and beside
+`k: 7`; `(enlist null)` under `first` gives `null` alone, but beside
+`k: 7` raises `type`, so for a `null` call the helper outside the query.
+One argument that both reduces and reads the row,
+such as `(EZ (+ (sum v) v))` with `EZ` returning its argument after an
+effect, takes the same route: alone it gave `20` with four calls and now
+gives `50` with one call, as beside `k: 7`. The call may also sit under
+element-wise builtins or inner aggregates inside the aggregate: the whole
+argument then runs once over the kept rows, as beside `k: 7`, however
+deeply the call is nested.
+`(sum (+ 1 (E2 (sum v) v)))` gives `54`, `(max (sum (E2 (sum v) v)))`
+gives `50` and `(sum (sum (E2 (sum v) v)))` gives `200` (the inner `50`
+for each of the four rows), each with one call. An inner aggregate reduces
+the value the helper returns as it stands, an atom once: with `A`
+returning `5`, `(max (sum (A (sum v) v)))` gives `5` and
+`(sum (sum (A (sum v) v)))` `20` (the inner `5` for each row), as before
+but with one call instead of four; any other helper called in
+that argument, such as `(E1 v)` in `(sum (+ (E2 (sum v) v) (E1 v)))`, runs
+once over the kept rows with it. A helper whose body aggregates keeps its
+one value through such a wrapper too: with `(set S2 (fn [x y] (* x (count y))))`
+and an effect, `(sum (+ 0 (S2 (sum v) v)))` gives `40`, as
+`(sum (S2 (sum v) v))` does, not `40` for each of the four rows. A call under a special form such as `if`,
+or under a builtin that is not element-wise, is not covered. `by:` still calls the helper
+once per group. A helper given only row arguments, such as `(E1 v)`, or
+only aggregates, such as `(E (sum v))`, keeps its rules. Quoted data and
+lambdas are not run by the arguments, so an aggregate or a row read inside
+one counts for neither, and such a call keeps the route it had: with `Q`
+returning `2` after an effect, `(prod (Q (quote (sum v)) v))` gives `16`
+with four calls alone and `2` with one call beside `k: 7`, and
+`(min (Q (sum v) (fn [] v)))` over no kept rows gives `2` with one call. The aggregate
+applied is the one its name holds before the call: a helper that sets
+`red`, the name written as `(red (E2 (sum v) v))`, to another aggregate
+does not change the one applied to its result. The rule covers
+only a helper left as a call, such as one with an effect: a helper the
+planner inlines, such as `(fn [x y] (+ x (at y 0)))` with no effect, keeps
+its own rules, where an atom it returns is `44` alone and `11` beside
+`k: 7`. The aggregate must be written in the argument: one reached
+only through a helper the planner inlines, such as `(E2 (g v) v)` with
+`(set g (fn [y] (sum y)))`, is not covered and still gives `20` with four
+calls alone but `50` with one call beside `k: 7`; write `(sum v)` there.
+
+**Migration for a helper given an aggregate and a row ([#3364](https://github.com/RayforceDB/rayforce/issues/3364)).**
+Until 2026-12, such an output alone in a keyless `select` called the helper
+once per kept row with that row's cell for both arguments, because the
+inner `(sum v)` read one cell. `(sum (E2 (sum v) v))` gave `20` with four
+calls, `14` with two calls under `where: (> v 2)`, and made no call over no
+rows. `prod` and `avg` gave `384` and `5.0`. It now makes the one call
+described above and gives `50`, `21` and `0`. A helper that branches on a
+single cell now sees the whole column. Beside another output, a helper left as a
+call that returned an atom and does not aggregate in its body contributed
+it once. Now that atom stands for each kept row, as `update` already read
+it: with `(set S (fn [x y] (do (set z 1) (+ x (at y 0)))))`,
+`(sum (S (sum v) v))` beside `k: 7` or under `(+ 0 ...)` was `11` and is
+now `44`, and alone, where `at` raised `type` on a cell, it is `44` too. Every
+aggregate reads it so on every route: `prod` gives `14641` (was `11`
+beside `k: 7` and under `(+ 0 ...)`), `count` gives `4` (was `1` there)
+and `avg` gives `11.0`. A
+symbol atom returned there was the result as it stood and now raises
+`type`, as alone; a null atom gave a null beside `k: 7` and now gives `0`
+under `sum`, and `count` of an atom over no kept rows gave `1` there and
+now gives `0`. Beside `k: 7` over no kept rows, `min`, `max`, `avg` and
+`med` of an atom gave the atom (`5`, or `5.0` for `avg` and `med`) and now
+give a null (`0Nl`, `0Nf`); alone, `min` and `max` raised `domain` there
+and now give a null too, and under `(+ 0 ...)` `first` and `last` of the
+atom gave it (`5`) and now give `0Nl`, as alone. None of this applies to a
+helper whose body aggregates or to a closure, which keep their one value. Beside `k: 7`, `first` and `last` of a text atom
+gave its first or last character, `"a"` or `"c"` for `"abc"`, and now give
+the whole text `"abc"`, as alone. Wrapped forms alone changed the same way:
+`(sum (+ 1 (E2 (sum v) v)))` gave `24`, `(max (sum (E2 (sum v) v)))` `8`
+and `(sum (sum (E2 (sum v) v)))` `20`, each with four calls, and now give
+`54`, `50` and `200` with one. Alone, text returned under `first` or `last`
+gives the same `"abc"` with one call instead of one per row. A helper
+returning a generic `null` or a dict gave a value alone, one call per row,
+and now raises `type` after one call, as beside `k: 7` it already did:
+with `EU` returning `null`, `(count (EU (sum v) v))` gave `4` and
+`(first (EU (sum v) v))` `null`, and with `ED` returning `{a:1}`,
+`(first (ED (sum v) v))` gave `{a:1}` and `(count (ED (sum v) v))`, now
+`1`, gave `4`. To keep a dict, return it in a vector, `(enlist {a:1})`,
+which `first` gives back on both routes; for either value, call the
+helper outside the query, `(ED (sum (at t 'v)) (at t 'v))` or
+`(EU (sum (at t 'v)) (at t 'v))`; for the old `count`, use
+`(count v)`. For the old per-row
+answer, write the per-row arithmetic directly, as in `(sum (+ v v))`, or
+apply the helper to the cells pairwise, as in `(sum (apply E2 v v))`
+(`20`, four calls, alone and beside `k: 7`). For the atom once, call the helper outside the query on the column,
+`(S (sum (at t 'v)) (at t 'v))`.
+
 A helper the planner does inline whose value is a number written out, an
 atom or an atomic call such as `(* x 2)` of such atoms, reading no column
 and calling no aggregate, answers as that number written in place, on every
