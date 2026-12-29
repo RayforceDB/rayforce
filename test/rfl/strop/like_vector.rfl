@@ -115,4 +115,10 @@
 (set C1 0)
 (set C2 0)
 (.sys.exec "rm -rf /tmp/rfl_like_sel_c1/ /tmp/rfl_like_sel_c1.sym /tmp/rfl_like_sel_c2/ /tmp/rfl_like_sel_c2.sym") -- 0
+;; on one thread a like with no earlier conjunct is left to the BOOL path
+;; (no run), one after another conjunct walks its selection (one run); the
+;; counts are those of the strings
+(write "/tmp/rfl_like_sel_c1.rfl" "(set N 150000)\n(set ws (map (fn [k] (if (== (% k 3) 0) (format \"x%google\" (% k 1000)) (format \"y%\" (% k 1000)))) (til N)))\n(set T (table [w v] (list (as 'SYMBOL ws) (til N))))\n(set LS (fn [] (at (.sys.mem) 'like-sel-runs)))\n(set n0 (LS))\n(set c1 (count (select {from: T where: (like w \"*google*\")})))\n(set n1 (LS))\n(set c2 (count (select {from: T where: (and (> v 10) (like w \"*google*\"))})))\n(set n2 (LS))\n(set e1 (sum (as 'I64 (like (as 'STR ws) \"*google*\"))))\n(set e2 (sum (as 'I64 (and (> (til N) 10) (like (as 'STR ws) \"*google*\")))))\n(println (list (== c1 e1) (- n1 n0) (== c2 e2) (- n2 n1) c1 c2))\n") -- 0
+(.sys.exec "./rayforce -c 1 -f /tmp/rfl_like_sel_c1.rfl > /tmp/rfl_like_sel_c1.out 2>&1 && tail -1 /tmp/rfl_like_sel_c1.out | grep -qxF '[true 0 true 1 50000 49996]'") -- 0
+(.sys.exec "rm -f /tmp/rfl_like_sel_c1.rfl /tmp/rfl_like_sel_c1.out") -- 0
 (.sys.exec "rm -rf /tmp/rfl_like_sel/") -- 0

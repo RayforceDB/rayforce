@@ -907,17 +907,13 @@ static void like_sel_fn(void* vctx, uint32_t worker_id, int64_t start, int64_t e
  * builds from ray_like_vec's answer.  Returns it; NULL with *all_pass set
  * when every row passes; NULL without: not this kernel's input (the
  * caller's BOOL path runs); or an owned error (oom, cancel).  Borrows
- * every argument: input a SYM column of the table's rows and sel a
- * selection over them (exec_like_selection, its one caller, checks). */
-static ray_t* ray_like_sym_sel(ray_t* input, ray_t* pat_v, ray_t* sel, bool neg, bool* all_pass) {
+ * every argument: input a SYM column of the table's rows (nrows > 0),
+ * pat_v a string and sel a selection over the rows (exec_like_selection,
+ * its one caller, checks); `par`: the pool runs the tasks. */
+static ray_t* ray_like_sym_sel(ray_t* input, ray_t* pat_v, ray_t* sel, bool neg, bool par,
+                               bool* all_pass) {
     *all_pass = false;
-    if (pat_v->type != -RAY_STR) return NULL;
-    {
-        const char* e = getenv("RAY_LIKE_SEL");
-        if (e && e[0] == '0') return NULL;
-    }
     const int64_t nrows = input->len;
-    if (nrows <= 0) return NULL;
 
     const char* pat_str = ray_str_ptr(pat_v);
     size_t pat_len = ray_str_len(pat_v);
@@ -964,7 +960,6 @@ static ray_t* ray_like_sym_sel(ray_t* input, ray_t* pat_v, ray_t* sel, bool neg,
     const int64_t work = sel ? ray_rowsel_meta(sel)->total_pass : nrows;
     c.x.raw_ok = dom ? ray_sym_domain_raw_pin(dom, &c.x.raw) : false;
     ray_pool_t* pool = ray_pool_get();
-    const bool par = ray_pool_par_dispatch_ok(pool, nrows, LIKE_PAR_MIN_ROWS_SYM);
     const uint64_t skips = ray_pool_skips(pool);
     /* A cold FILE dictionary: as ray_like_vec, the codes the rows name
      * are marked and resolved in dictionary order first. */
@@ -1321,13 +1316,26 @@ ray_t* exec_like_selection(ray_graph_t* g, ray_op_t* op, ray_t* sel, bool* all_p
         return NULL;
     ray_col_meta_t cm;
     if (!ray_table_col_meta(st, ssym, &cm) || !RAY_IS_SYM(cm.type)) return NULL;
-    ray_t* input = exec_like_input(g, op_child(g, op, 0));
-    if (!input || RAY_IS_ERR(input)) return input;
+    {
+        const char* e = getenv("RAY_LIKE_SEL");
+        if (e && e[0] == '0') return NULL;
+    }
+    /* On one thread with no selection to walk, the BOOL path's per-entry
+     * table and count cost less than the per-row selection (20M rows, 1M
+     * distinct: 22 against 33 ms). */
+    const int64_t nrows = ray_table_nrows(g->table);
+    const bool par = ray_pool_par_dispatch_ok(ray_pool_get(), nrows, LIKE_PAR_MIN_ROWS_SYM);
+    if (nrows <= 0 || (!par && !sel)) return NULL;
+    /* the declines that need no column come first: a decline leaves the
+     * caller to evaluate the predicate, the column again */
     ray_t* pat = exec_node(g, pop);
-    if (!pat || RAY_IS_ERR(pat)) { ray_release(input); return pat; }
+    if (!pat || RAY_IS_ERR(pat)) return pat;
+    if (pat->type != -RAY_STR) { ray_release(pat); return NULL; }
+    ray_t* input = exec_like_input(g, op_child(g, op, 0));
+    if (!input || RAY_IS_ERR(input)) { ray_release(pat); return input; }
     ray_t* r = NULL;
-    if (input->len == ray_table_nrows(g->table))
-        r = ray_like_sym_sel(input, pat, sel, neg, all_pass);
+    if (input->len == nrows)
+        r = ray_like_sym_sel(input, pat, sel, neg, par, all_pass);
     ray_release(input);
     ray_release(pat);
     return r;
