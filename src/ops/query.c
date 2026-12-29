@@ -58958,6 +58958,13 @@ static bool select_nested_inner(ray_t* a, ray_t* tbl, int depth, nested_source_t
                select_nested_inner(es[2], tbl, depth + 1, src);
     } else if (a->type == RAY_LIST && a->len == 2) {
         ray_t* h = ((ray_t**)ray_data(a))[0];
+        /* An inlined helper's global reads as the value the planner
+         * quoted, whichever head it wrote, so a numeric one is the
+         * literal arithmetic it stands for (#3419). */
+        if (depth && (value_fn_head(h) || select_is_quote_form(a))) {
+            ray_t* v = ((ray_t**)ray_data(a))[1];   /* not-a-table */
+            return v && v->type < 0 && hoist_wl_num(-v->type) && !(v->attrs & RAY_HANDLE_ATTRS);
+        }
         if (!is_agg_expr(a) || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
             query_head_col_hides(tbl, h->i64)) return false;
     } else if (g_n_bound_aggs && a->type == -RAY_SYM) {
