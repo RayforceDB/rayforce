@@ -1,0 +1,266 @@
+;; @also-unfused
+;; #3398. In a select without by:, a scan of a column whose callback is
+;; written in place (or has an effect) scans the column the query keeps, as
+;; beside `k: 7` and under by:, not each row's cell, which every scan
+;; refused with "vec arg must be a list".
+(set t (table [g v] (list [1 1 2] [1 2 3])))
+(set add (fn [a b] (+ a b)))
+
+;; alone, beside another aggregate and beside a literal: the named pure
+;; callback's and the builtin's answer
+(at (select {s: (count (scan (fn [a b] (+ a b)) v)) from: t}) 's) -- [3]
+(at (select {s: (count (scan (fn [a b] (+ a b)) v)) c: (sum v) from: t}) 's) -- [3]
+(at (select {c: (sum v) s: (count (scan (fn [a b] (+ a b)) v)) from: t}) 's) -- [3]
+(at (select {s: (count (scan (fn [a b] (+ a b)) v)) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (scan add v)) from: t}) 's) -- [3]
+(at (select {s: (count (scan add v)) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (scan + v)) from: t}) 's) -- [3]
+(at (select {s: (count (scan + v)) k: 7 from: t}) 's) -- [3]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) v)) from: t}) 's) -- [10]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) v)) k: 7 from: t}) 's) -- [10]
+
+;; the initial-value form, scan-left and scan-right
+(at (select {s: (count (scan (fn [a b] (+ a b)) 10 v)) from: t}) 's) -- [3]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) 10 v)) from: t}) 's) -- [40]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) 10 v)) k: 7 from: t}) 's) -- [40]
+(at (select {s: (count (scan-left (fn [a b] (+ a b)) v)) from: t}) 's) -- [3]
+(at (select {s: (count (scan-right (fn [a b] (+ a b)) v)) from: t}) 's) -- [3]
+(at (select {s: (count (scan-right (fn [a b] (+ a b)) v)) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (scan-left (fn [a b] (+ a b)) v)) c: (sum v) from: t}) 's) -- [3]
+(at (select {s: (count (scan-left (fn [a b] (+ a b)) v)) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (scan-right (fn [a b] (+ a b)) v)) c: (sum v) from: t}) 's) -- [3]
+(at (select {s: (sum (scan-left (fn [a b] (+ a b)) v)) c: (sum v) from: t}) 's) -- (at (select {s: (sum (scan-left + v)) from: t}) 's)
+(at (select {s: (sum (scan-right (fn [a b] (+ a b)) v)) c: (sum v) from: t}) 's) -- (at (select {s: (sum (scan-right + v)) from: t}) 's)
+(at (select {s: (sum (scan-right (fn [a b] (+ a b)) v)) from: t}) 's) -- [14]
+(at (select {s: (count (scan-left (fn [a b] (+ a b)) v)) from: t by: g}) 's) -- [2 1]
+(at (select {s: (count (scan-right (fn [a b] (+ a b)) v)) from: t by: g where: (> v 1)}) 's) -- [1 1]
+
+;; a TIMESPAN column is a vector like the others: scanned whole too
+(set u (table [v] (list [1D 2D 3D])))
+(at (select {s: (count (scan (fn [a b] (+ a b)) v)) from: u}) 's) -- [3]
+(at (select {s: (count (scan (fn [a b] (+ a b)) v)) k: 7 from: u}) 's) -- [3]
+(at (select {s: (count (scan (fn [a b] (+ a b)) v)) c: (count v) from: u}) 's) -- [3]
+(at (select {s: (count (scan add v)) from: u}) 's) -- [3]
+(at (select {s: (count (scan + v)) from: u}) 's) -- [3]
+(at (select {s: (count (scan-left (fn [a b] (+ a b)) v)) from: u}) 's) -- [3]
+(at (select {s: (count (scan-left (fn [a b] (+ a b)) v)) k: 7 from: u}) 's) -- [3]
+(at (select {s: (count (scan-right (fn [a b] (+ a b)) v)) from: u}) 's) -- [3]
+(at (select {s: (count (scan-right (fn [a b] (+ a b)) v)) k: 7 from: u}) 's) -- [3]
+(at (select {s: (last (scan (fn [a b] (+ a b)) v)) from: u}) 's) -- (at (select {s: (last (scan + v)) from: u}) 's)
+(at (select {s: (count (scan (fn [a b] (+ a b)) v)) from: u where: (> v 1D)}) 's) -- [2]
+
+;; the rows where: keeps, each layout calling the callback the same times
+(set N 0)
+(set C (fn [a b] (set N (+ N 1)) (+ a b)))
+(do (set N 0) (list (at (select {s: (count (scan C v)) from: t where: (> v 1)}) 's) N)) -- (list [2] 1)
+(do (set N 0) (list (at (select {s: (count (scan C v)) k: 7 from: t where: (> v 1)}) 's) N)) -- (list [2] 1)
+(do (set N 0) (list (at (select {s: (count (scan C v)) from: t where: (> v 2)}) 's) N)) -- (list [1] 0)
+(do (set N 0) (list (at (select {s: (count (scan C v)) k: 7 from: t where: (> v 2)}) 's) N)) -- (list [1] 0)
+(do (set N 0) (list (at (select {s: (count (scan C v)) from: t where: (> v 9)}) 's) N)) -- (list [0] 0)
+(do (set N 0) (list (at (select {s: (count (scan C v)) k: 7 from: t where: (> v 9)}) 's) N)) -- (list [0] 0)
+(do (set N 0) (list (at (select {s: (count (scan (fn [a b] (set N (+ N 1)) (+ a b)) v)) from: t where: (> v 1)}) 's) N)) -- (list [2] 1)
+(do (set N 0) (list (at (select {s: (count (scan (fn [a b] (set N (+ N 1)) (+ a b)) v)) from: t where: (> v 2)}) 's) N)) -- (list [1] 0)
+(do (set N 0) (list (at (select {s: (count (scan (fn [a b] (set N (+ N 1)) (+ a b)) v)) from: t where: (> v 9)}) 's) N)) -- (list [0] 0)
+(at (select {s: (count (scan (fn [a b] (+ a b)) v)) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (scan (fn [a b] (+ a b)) v)) k: 7 from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (scan add v)) from: t where: (> v 2)}) 's) -- [1]
+
+;; an effect: each step once, in order, in both layouts
+(set L (list))
+(set E (fn [a b] (set L (concat L (list (list a b)))) (+ a b)))
+(do (set L (list)) (list (at (select {s: (count (scan E v)) from: t}) 's) L)) -- (list [3] (list [1 2] [3 3]))
+(do (set L (list)) (list (at (select {s: (count (scan E v)) k: 7 from: t}) 's) L)) -- (list [3] (list [1 2] [3 3]))
+(do (set L (list)) (list (at (select {s: (count (scan (fn [a b] (set L (concat L (list (list a b)))) (+ a b)) v)) from: t}) 's) L)) -- (list [3] (list [1 2] [3 3]))
+(do (set L (list)) (list (at (select {s: (count (scan (fn [a b] (set L (concat L (list (list a b)))) (+ a b)) v)) k: 7 from: t}) 's) L)) -- (list [3] (list [1 2] [3 3]))
+(do (set L (list)) (list (at (select {s: (count (scan E v)) c: (sum v) from: t}) 's) L)) -- (list [3] (list [1 2] [3 3]))
+(do (set L (list)) (list (at (select {s: (count (scan-left E v)) c: (sum v) from: t}) 's) L)) -- (list [3] (list [1 2] [3 3]))
+(do (set L (list)) (list (at (select {s: (count (scan-left E v)) k: 7 from: t}) 's) L)) -- (list [3] (list [1 2] [3 3]))
+(do (set L (list)) (list (at (select {s: (count (scan-right E v)) c: (sum v) from: t}) 's) L)) -- (list [3] (list [2 3] [1 5]))
+(do (set L (list)) (list (at (select {s: (count (scan-right E v)) k: 7 from: t}) 's) L)) -- (list [3] (list [2 3] [1 5]))
+
+;; a raising callback: its first error, raised once, not retried per row
+(set R (fn [a b] (set N (+ N 1)) (raise "boom")))
+(do (set N 0) (list (try (select {s: (count (scan R v)) from: t}) (fn [e] e)) N)) -- (list "boom" 1)
+(do (set N 0) (list (try (select {s: (count (scan R v)) k: 7 from: t}) (fn [e] e)) N)) -- (list "boom" 1)
+(do (set N 0) (list (try (select {s: (count (scan (fn [a b] (set N (+ N 1)) (raise "boom")) v)) from: t}) (fn [e] e)) N)) -- (list "boom" 1)
+
+;; a callback written in place sees the locals around the query
+(do (let K 100) (at (select {s: (sum (scan (fn [a b] (+ (+ a b) K)) v)) from: t}) 's)) -- (at (select {s: (sum (scan (fn [a b] (+ (+ a b) 100)) v)) from: t}) 's)
+
+;; a collection computed from a column by atomic builtins, whose every
+;; row's cell is an atom the per-row scan refused: read whole too
+(at (select {s: (count (scan (fn [a b] (+ a b)) (* v 2))) from: t}) 's) -- [3]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (* v 2))) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (scan add (* v 2))) from: t}) 's) -- [3]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) (neg v))) from: t}) 's) -- [-10]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) (neg v))) k: 7 from: t}) 's) -- [-10]
+(at (select {s: (count (scan-left (fn [a b] (+ a b)) (* v 2))) c: (sum v) from: t}) 's) -- [3]
+(at (select {s: (sum (scan-right (fn [a b] (+ a b)) (neg v))) from: t}) 's) -- [-14]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) 10 (* v 2))) from: t}) 's) -- [50]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (* v 2))) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) (* v 2))) from: t by: g}) 's) -- (at (select {s: (sum (scan + (* v 2))) from: t by: g}) 's)
+(do (set N 0) (list (at (select {s: (count (scan C (* v 2))) from: t}) 's) N)) -- (list [3] 2)
+(do (set N 0) (list (at (select {s: (count (scan C (* v 2))) k: 7 from: t}) 's) N)) -- (list [3] 2)
+(do (set N 0) (list (at (select {s: (count (scan C (neg v))) from: t where: (> v 2)}) 's) N)) -- (list [1] 0)
+(do (set L (list)) (list (at (select {s: (count (scan E (* v 2))) from: t}) 's) L)) -- (list [3] (list [2 4] [6 6]))
+(do (set L (list)) (list (at (select {s: (count (scan E (* v 2))) k: 7 from: t}) 's) L)) -- (list [3] (list [2 4] [6 6]))
+(do (set N 0) (list (try (select {s: (count (scan R (neg v))) from: t}) (fn [e] e)) N)) -- (list "boom" 1)
+
+;; one of no column, computed or written: scanned once, not once a row
+(at (select {s: (sum (scan (fn [a b] (+ a b)) (til 3))) from: t}) 's) -- [4]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) (til 3))) k: 7 from: t}) 's) -- [4]
+(at (select {s: (count (scan (fn [a b] (+ a b)) [1 2 3 4])) from: t}) 's) -- [4]
+(at (select {s: (count (scan (fn [a b] (+ a b)) [1 2 3 4])) k: 7 from: t}) 's) -- [4]
+(at (select {s: (count (scan add [1 2 3 4])) from: t}) 's) -- [4]
+(do (set N 0) (list (at (select {s: (count (scan C (til 4))) from: t}) 's) N)) -- (list [4] 3)
+(do (set N 0) (list (at (select {s: (count (scan C (til 4))) k: 7 from: t}) 's) N)) -- (list [4] 3)
+
+(do (set N 0) (list (at (select {s: (count (scan C (til 4))) from: t where: (> v 9)}) 's) N)) -- (list [4] 3)
+(do (set N 0) (list (at (select {s: (count (scan C (til 4))) k: 7 from: t where: (> v 9)}) 's) N)) -- (list [4] 3)
+(at (select {s: (count (scan add [1 2 3 4])) from: t where: (> v 9)}) 's) -- [4]
+(at (select {s: (count (scan (fn [a b] (+ a b)) 10 (til 4))) from: t where: (> v 9)}) 's) -- [4]
+;; one held by a name no column holds, a global or a local, a vector or a
+;; list: as the same value written in place, once, not once a row
+(set w [1 2 3 4])
+(at (select {s: (count (scan (fn [a b] (+ a b)) w)) from: t}) 's) -- [4]
+(at (select {s: (count (scan (fn [a b] (+ a b)) w)) k: 7 from: t}) 's) -- [4]
+(at (select {s: (count (scan (fn [a b] (+ a b)) w)) c: (sum v) from: t}) 's) -- [4]
+(at (select {s: (count (scan add w)) from: t}) 's) -- [4]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) w)) from: t}) 's) -- (at (select {s: (sum (scan + w)) k: 7 from: t}) 's)
+(do (set N 0) (list (at (select {s: (count (scan C w)) from: t}) 's) N)) -- (list [4] 3)
+(do (set N 0) (list (at (select {s: (count (scan C w)) k: 7 from: t}) 's) N)) -- (list [4] 3)
+(do (set N 0) (list (at (select {s: (count (scan-left C w)) from: t}) 's) N)) -- (list [4] 3)
+(do (set N 0) (list (at (select {s: (count (scan-right C w)) c: (sum v) from: t}) 's) N)) -- (list [4] 3)
+(do (set N 0) (list (at (select {s: (count (scan-right C w)) k: 7 from: t}) 's) N)) -- (list [4] 3)
+(do (set N 0) (list (at (select {s: (count (scan C w)) from: t where: (> v 1)}) 's) N)) -- (list [4] 3)
+(do (set N 0) (list (at (select {s: (count (scan C w)) from: t where: (> v 9)}) 's) N)) -- (list [4] 3)
+(do (set N 0) (list (at (select {s: (count (scan C w)) k: 7 from: t where: (> v 9)}) 's) N)) -- (list [4] 3)
+(do (set L (list)) (list (at (select {s: (count (scan E w)) from: t}) 's) L)) -- (list [4] (list [1 2] [3 3] [6 4]))
+(do (set N 0) (list (try (select {s: (count (scan R w)) from: t}) (fn [e] e)) N)) -- (list "boom" 1)
+(do (let w2 [1 2 3 4]) (set N 0) (list (at (select {s: (count (scan C w2)) from: t}) 's) N)) -- (list [4] 3)
+(do (let w2 [1 2 3 4]) (set N 0) (list (at (select {s: (count (scan C w2)) k: 7 from: t}) 's) N)) -- (list [4] 3)
+(do (let w2 [1 2 3 4]) (at (select {s: (count (scan (fn [a b] (+ a b)) w2)) from: t}) 's)) -- [4]
+((fn [x] (at (select {s: (count (scan (fn [a b] (+ a b)) x)) from: t}) 's)) [1 2 3 4 5]) -- [5]
+(set z 10)
+(do (set N 0) (list (at (select {s: (sum (scan C z w)) from: t}) 's) N)) -- (list [60] 4)
+(do (set N 0) (list (at (select {s: (sum (scan C z w)) k: 7 from: t}) 's) N)) -- (list [60] 4)
+(set wl (list [1 2] [3 4] [5 6] [7 8]))
+(do (set N 0) (list (at (select {s: (count (scan C wl)) from: t}) 's) N)) -- (list [4] 3)
+(do (set N 0) (list (at (select {s: (count (scan C wl)) k: 7 from: t}) 's) N)) -- (list [4] 3)
+;; an output named like the column: the output read, or one written after
+;; it, binds nothing; the column is read, as beside k: 7 (#3398 review)
+(at (select {v: (count (scan (fn [a b] (+ a b)) v)) from: t}) 'v) -- [3]
+(at (select {v: (count (scan (fn [a b] (+ a b)) v)) k: 7 from: t}) 'v) -- [3]
+(do (set N 0) (list (at (select {v: (count (scan C v)) from: t}) 'v) N)) -- (list [3] 2)
+(do (set N 0) (list (at (select {v: (count (scan C v)) k: 7 from: t}) 'v) N)) -- (list [3] 2)
+(do (set N 0) (list (try (select {v: (count (scan R v)) from: t}) (fn [e] e)) N)) -- (list "boom" 1)
+(do (set N 0) (list (try (select {v: (count (scan R v)) k: 7 from: t}) (fn [e] e)) N)) -- (list "boom" 1)
+(do (set N 0) (list (at (select {s: (count (scan C v)) v: (sum v) from: t}) 's) N)) -- (list [3] 2)
+(do (set N 0) (list (at (select {s: (count (scan C v)) v: (sum v) k: 7 from: t}) 's) N)) -- (list [3] 2)
+(do (set N 0) (list (at (select {s: (count (scan C (* v 2))) v: (sum v) from: t}) 's) N)) -- (list [3] 2)
+;; one written before it keeps the reading it had
+(select {v: (sum v) s: (count (scan C v)) from: t}) !- type
+(select {v: (sum v) s: (count (scan C (* v 2))) from: t}) !- type
+
+;; a collection built per row from a column by a call that may give a
+;; collection, or by a helper: per row as before, each row's own scanned
+(do (set N 0) (list (at (select {s: (count (scan C (til v))) from: t}) 's) N)) -- (list [3] 3)
+(do (set N 0) (list (at (select {s: (count (scan C (take w v))) from: t}) 's) N)) -- (list [3] 3)
+(do (set N 0) (list (at (select {s: (count (scan C (concat v v))) from: t}) 's) N)) -- (list [3] 3)
+(do (set N 0) (list (at (select {s: (count (scan C (list v g))) from: t}) 's) N)) -- (list [3] 3)
+(do (set N 0) (list (at (select {s: (count (scan C (concat v [4 5]))) from: t}) 's) N)) -- (list [3] 6)
+(do (set N 0) (list (at (select {s: (count (scan C (concat v [4 5]))) from: t where: (> v 2)}) 's) N)) -- (list [1] 2)
+(do (set N 0) (list (at (select {s: (count (scan C (concat v [4 5]))) from: t where: (> v 9)}) 's) N)) -- (list [0] 0)
+(do (set N 0) (list (try (select {s: (count (scan R (til v))) from: t}) (fn [e] e)) N)) -- (list "boom" 1)
+(select {s: (count (scan C (add v 1))) from: t}) !- type
+;; beside k: 7 these are read whole, as before: (til v) raises, (concat v v)
+;; is scanned once
+(select {s: (count (scan C (til v))) k: 7 from: t}) !- type
+(do (set N 0) (list (at (select {s: (count (scan C (concat v v))) k: 7 from: t}) 's) N)) -- (list [6] 5)
+(do (set N 0) (list (at (select {s: (count (scan C (add v 1))) k: 7 from: t}) 's) N)) -- (list [3] 2)
+;; a pure callback lets the query expand the helper: (+ v 1), read whole
+(at (select {s: (sum (scan (fn [a b] (+ a b)) (add v 1))) from: t}) 's) -- [16]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) (add v 1))) k: 7 from: t}) 's) -- [16]
+;; an initial value read per row over a collection of no column: per row
+(do (set N 0) (list (at (select {s: (count (scan C g w)) from: t}) 's) N)) -- (list [3] 12)
+
+;; an empty collection of no column, written or from a helper: scanned
+;; once, nothing, in both layouts
+(set mk (fn [] (list)))
+(do (set N 0) (list (at (select {s: (count (scan C (list))) from: t}) 's) N)) -- (list [0] 0)
+(do (set N 0) (list (at (select {s: (count (scan C (list))) k: 7 from: t}) 's) N)) -- (list [0] 0)
+(do (set N 0) (list (at (select {s: (count (scan C (mk))) from: t}) 's) N)) -- (list [0] 0)
+(do (set N 0) (list (at (select {s: (count (scan C (mk))) k: 7 from: t}) 's) N)) -- (list [0] 0)
+(do (set N 0) (list (at (select {s: (count (scan C [])) from: t}) 's) N)) -- (list [0] 0)
+
+;; first and last of the one scan, the migration's examples
+(do (set N 0) (list (at (select {s: (first (scan C w)) from: t}) 's) N)) -- (list [1] 3)
+(do (set N 0) (list (at (select {s: (last (scan C w)) from: t}) 's) N)) -- (list [10] 3)
+(do (set N 0) (list (at (select {s: (last (scan C w)) k: 7 from: t}) 's) N)) -- (list [10] 3)
+(do (set N 0) (list (scan C w) N)) -- (list [1 3 6 10] 3)
+(at (select {s: (first (scan C (til 0))) from: t}) 's) -- [0Nl]
+(at (select {s: (last (scan C [])) from: t}) 's) -- [0Nl]
+(at (select {s: (count (scan C (til 0))) from: t}) 's) -- [0]
+(do (set N 0) (list (at (select {s: (first (scan C w)) from: t where: (> v 9)}) 's) N)) -- (list [1] 3)
+(at (select {s: (count v) from: t}) 's) -- [3]
+;; the migration's exceptions: no aggregate, a helper not written in place
+(do (set N 0) (list (at (select {s: (scan C w) from: t}) 's) N)) -- (list (list [1 3 6 10] [1 3 6 10] [1 3 6 10]) 9)
+(set h4 (fn [] (til 4)))
+(set hd (fn [] (do (til 4))))
+(do (set N 0) (list (at (select {s: (count (scan C (h4))) from: t}) 's) N)) -- (list [4] 3)
+(do (set N 0) (list (at (select {s: (count (scan C (hd))) from: t}) 's) N)) -- (list [3] 9)
+(do (set N 0) (list (at (select {s: (count (scan C 10 w)) from: t}) 's) N)) -- (list [4] 4)
+
+;; a name the column holds reads the column, a global of its name or not;
+;; a local of its name, and an output of the select, keep their reading
+(set v [9 9 9 9 9])
+(do (set N 0) (list (at (select {s: (count (scan C v)) from: t}) 's) N)) -- (list [3] 2)
+(do (set N 0) (list (at (select {s: (count (scan C v)) k: 7 from: t}) 's) N)) -- (list [3] 2)
+(do (let v [9 9 9 9 9]) (at (select {s: (count (scan (fn [a b] (+ a b)) v)) from: t}) 's)) -- [3]
+(set x [1 2 3 4 5])
+(do (set N 0) (list (at (select {x: (sum v) s: (count (scan C x)) from: t}) 's) N)) -- (list [3] 12)
+;; over no kept row a column's scan scans nothing, the callback not called
+(do (set N 0) (list (at (select {s: (count (scan C (* v 2))) from: t where: (> v 9)}) 's) N)) -- (list [0] 0)
+(do (set N 0) (list (at (select {s: (count (scan C 10 v)) from: t where: (> v 9)}) 's) N)) -- (list [0] 0)
+
+;; a collection calling enlist, by its name or one holding it, keeps the
+;; per-row reading of enlist (#2735): the kept rows are counted as before
+(set el enlist)
+(at (select {s: (count (scan + (enlist v))) from: t}) 's) -- [3]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (enlist v))) from: t}) 's) -- [3]
+(at (select {s: (count (scan add (enlist v))) from: t}) 's) -- [3]
+(at (select {s: (count (scan add (el v))) from: t}) 's) -- [3]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (el v))) from: t}) 's) -- [3]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (enlist 1 2))) from: t}) 's) -- [3]
+(at (select {s: (count (scan-left (fn [a b] (+ a b)) (enlist v))) from: t}) 's) -- [3]
+;; a helper giving enlist's call, by its name or an alias, is the same per-row
+;; constructor: the kept rows counted, each row's own scanned, none over no row
+(set mke (fn [] (enlist 1 2)))
+(set mka (fn [] (el 1 2)))
+(do (set N 0) (list (at (select {s: (count (scan C (mke))) from: t}) 's) N)) -- (list [3] 3)
+(do (set N 0) (list (at (select {s: (count (scan C (mka))) from: t}) 's) N)) -- (list [3] 3)
+(do (set N 0) (list (at (select {s: (count (scan C (mke))) from: t where: (> v 2)}) 's) N)) -- (list [1] 1)
+(do (set N 0) (list (at (select {s: (count (scan C (mka))) from: t where: (> v 2)}) 's) N)) -- (list [1] 1)
+(do (set N 0) (list (at (select {s: (count (scan C (mke))) from: t where: (> v 9)}) 's) N)) -- (list [0] 0)
+(do (set N 0) (list (at (select {s: (count (scan C (mka))) from: t where: (> v 9)}) 's) N)) -- (list [0] 0)
+;; as initial value too, over a collection of no column or a column
+(do (set N 0) (list (at (select {s: (count (scan C (mke) (til 3))) from: t}) 's) N)) -- (list [3] 9)
+(do (set N 0) (list (at (select {s: (count (scan C (mka) (til 3))) from: t}) 's) N)) -- (list [3] 9)
+(do (set N 0) (list (at (select {s: (count (scan C (mke) (til 3))) from: t where: (> v 9)}) 's) N)) -- (list [0] 0)
+(do (set N 0) (list (at (select {s: (count (scan C 0 (mke))) from: t}) 's) N)) -- (list [3] 6)
+(do (set N 0) (list (at (select {s: (count (scan C 0 (mka))) from: t}) 's) N)) -- (list [3] 6)
+;; an initial value calling enlist too: per row, as the named callback reads it
+(try (at (select {s: (count (scan (fn [a b] (+ a b)) (enlist 0) v)) from: t}) 's) (fn [e] e)) -- (try (at (select {s: (count (scan add (enlist 0) v)) from: t}) 's) (fn [e] e))
+
+;; a callback or an initial value naming a column reads it as beside k: 7
+(try (at (select {s: (sum (scan (fn [a b] (+ a g)) v)) from: t}) 's) (fn [e] e)) -- (try (at (select {s: (sum (scan (fn [a b] (+ a g)) v)) k: 7 from: t}) 's) (fn [e] e))
+(try (at (select {s: (sum (scan (fn [a b] (+ a b)) g v)) from: t}) 's) (fn [e] e)) -- (try (at (select {s: (sum (scan (fn [a b] (+ a b)) g v)) k: 7 from: t}) 's) (fn [e] e))
+
+;; by: as before: the counts per group, filtered too, and the groups' sums
+(at (select {s: (count (scan (fn [a b] (+ a b)) v)) from: t by: g}) 's) -- [2 1]
+(at (select {s: (count (scan (fn [a b] (+ a b)) v)) from: t by: g where: (> v 1)}) 's) -- [1 1]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) v)) from: t by: g}) 's) -- [4 6]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) v)) from: t by: g where: (> v 1)}) 's) -- [2 5]
+
+;; a local named scan is called, not the builtin
+(do (let scan (fn [f x] (raise "local"))) (try (select {s: (count (scan (fn [a b] (+ a b)) v)) from: t}) (fn [e] e))) -- "local"

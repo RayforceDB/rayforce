@@ -37505,11 +37505,190 @@ static bool expr_deep_ok(ray_t* e, ray_t* tbl) {
  * no rows `(first (count d))` is the null the compiled route gives.  Over
  * rows text stays one value, as first takes its first character: `(first
  * (format "%" c))` is "[".  NULL leaves the argument to the per-row pass. */
+static ray_t* scalar_edge_src_run(ray_t* e, ray_t* tbl, int64_t nrows, bool spread, bool computed_reduction,
+                                  bool elementwise);
 static ray_t* scalar_edge_src_whole(ray_t* e, ray_t* tbl, int64_t nrows, bool spread, bool computed_reduction) {
     bool elementwise = scalar_edge_src_vectorizes(e, tbl, 0);
     if (!elementwise && !(scalar_edge_src_builtin(e, tbl, QUERY_MAX_NEST - 32) && query_expr_effect_free(e)) &&
         !(scalar_edge_src_builtin(e, tbl, 0) && expr_deep_ok(e, tbl)))
         return NULL;
+    return scalar_edge_src_run(e, tbl, nrows, spread, computed_reduction, elementwise);
+}
+
+static bool expr_holds_vector_const(ray_t* expr, ray_t* tbl);
+
+/* Does `e` name, unquoted, an output of the select written before the
+ * one read (`outs`, the dict's keys and values up to it)?  Beside `k: 7`
+ * such a name reads that output; left to that reading.  A later output
+ * of the name, or the one read itself, binds nothing here. */
+static bool keyless_scan_names_output(ray_t* e, ray_t** outs, int64_t nouts, int depth) {
+    if (!e || depth > 32 || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->type == -RAY_SYM) {
+        for (int64_t i = 0; i + 1 < nouts; i += 2)
+            if (outs[i] && outs[i]->i64 == e->i64) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (keyless_scan_names_output(es[i], outs, nouts, depth + 1)) return true;
+    return false;
+}
+
+/* Is every row's cell of `e`, which reads a column, an atom: a column of
+ * atoms (no LIST), an atom written in place or held by a name no column
+ * holds, or an atomic builtin's call over such (`(* v 2)`, `(neg v)`)?
+ * Per row a scan of it then raised "vec arg must be a list" before its
+ * callback ran, so reading it whole changes no answer the per-row pass
+ * gave.  A call of another builtin or of a helper may give a collection
+ * a row (`(til v)`, `(concat v v)`, `(list v g)`), which the per-row pass
+ * scans: left to it. */
+static bool keyless_scan_atom_cells(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
+        ray_col_meta_t m;
+        bool col = ray_table_col_meta(tbl, e->i64, &m);
+        if (ray_env_has_lexical_local(e->i64)) {
+            if (col) return false;
+            ray_t* l = ray_env_peek_lexical_local(e->i64);
+            return l && !RAY_IS_ERR(l) && ray_is_atom(l) && l->type != -RAY_SYM;
+        }
+        if (col) return ray_is_vector_type(m.type);
+        ray_t* gv = ray_env_get(e->i64);
+        return gv && !RAY_IS_ERR(gv) && ray_is_atom(gv) && gv->type != -RAY_SYM;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return ray_is_atom(e);
+    if (e->len < 2) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || RAY_IS_ERR(fn) || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->attrs & RAY_FN_ATOMIC) ||
+        (fn->attrs & RAY_FN_SPECIAL_FORM))
+        return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!keyless_scan_atom_cells(es[i], tbl, depth + 1)) return false;
+    return true;
+}
+
+/* Does `x` read no column: expr_reads_no_column, of `x` or else of `x`
+ * with its helpers expanded, so a helper whose body names no column,
+ * `(mk)` with mk (fn [] (list)), reads none as `(list)` reads none. */
+static bool keyless_scan_no_column(ray_t* x, ray_t* tbl) {
+    if (expr_reads_no_column(x, tbl)) return true;
+    if (!x || x->type != RAY_LIST || !query_expr_has_helper(x)) return false;
+    ray_t* xi = query_inline_helpers(x, tbl);
+    if (!xi || RAY_IS_ERR(xi)) {
+        ray_error_free(xi);
+        return false;
+    }
+    bool none = xi != x && !query_expr_has_helper(xi) && expr_reads_no_column(xi, tbl);
+    ray_release(xi);
+    return none;
+}
+
+/* Does `x`, with its helpers expanded, call enlist (by its name or one
+ * holding it) or keep a helper the expansion could not write in place?
+ * A helper giving (enlist 1 2) is enlist's per-row constructor as the
+ * same call written in place is, so it keeps the per-row reading too. */
+static bool keyless_scan_helper_enlist(ray_t* x, ray_t* tbl) {
+    if (!x || x->type != RAY_LIST || !query_expr_has_helper(x)) return false;
+    ray_t* xi = query_inline_helpers(x, tbl);
+    if (!xi || RAY_IS_ERR(xi)) {
+        ray_error_free(xi);
+        return true;
+    }
+    bool kept = xi == x || query_expr_has_helper(xi) || expr_calls_enlist(xi, tbl);
+    ray_release(xi);
+    return kept;
+}
+
+/* Is `x`, the collection a scan below is handed, read whole as
+ * scalar_edge_src_whole would read it were F not in the way?  One that
+ * reads a column only when each row's cell of it is an atom
+ * (keyless_scan_atom_cells), which the per-row pass could not scan.  One
+ * that reads no column: a vector written in place, a name no column holds
+ * (a global or a local) bound to a vector or a list, or builtin calls and
+ * helpers without an effect, of any argument count (`(til 3)`, `(list)`,
+ * a helper giving `(list)`): per row it was the same collection a row,
+ * scanned once a row, so the count was the rows'.  With `init`, the
+ * initial value: a value written in place or named, or such calls (a
+ * column's name too, as beside `k: 7`; the collection already made the
+ * per-row pass raise).  None calling enlist, by its name or one holding
+ * it, written in place or in a helper it calls (keyless_scan_helper_enlist):
+ * enlist stays the per-row constructor it is in a query, (count (scan
+ * + (enlist v))) counting the rows (#2735), so such a scan keeps the
+ * per-row reading. */
+static bool keyless_scan_data(ray_t* x, ray_t* tbl, bool init) {
+    if (!x || (x->attrs & ATTR_QUOTED) || expr_calls_enlist(x, tbl) || keyless_scan_helper_enlist(x, tbl))
+        return false;
+    if (x->type == -RAY_SYM) {
+        ray_col_meta_t m;
+        bool col = ray_table_col_meta(tbl, x->i64, &m);
+        /* a local of a column's name: left to the reading it had */
+        if (ray_env_has_lexical_local(x->i64)) {
+            if (col) return false;
+            x = ray_env_peek_lexical_local(x->i64);
+        } else if (col) {
+            return ray_is_vector_type(m.type);
+        } else {
+            x = ray_env_get(x->i64);
+        }
+        /* a local or a global no column hides: its value, as the same value
+         * written in place (#3398); a list too, as (list 1 2 3) reads whole */
+        if (!x || RAY_IS_ERR(x)) return false;
+        if (x->type == RAY_LIST) return true;
+    } else if (x->type == RAY_LIST) {
+        if (x->len < 1 || expr_reads_list_col(x, tbl, 0)) return false;
+        bool pure = scalar_edge_src_vectorizes(x, tbl, 0) ||
+                    (scalar_edge_src_builtin(x, tbl, QUERY_MAX_NEST - 32) && query_expr_effect_free(x));
+        if (!pure) return false;
+        return init || keyless_scan_no_column(x, tbl) ||
+               (!expr_holds_vector_const(x, tbl) && keyless_scan_atom_cells(x, tbl, 0));
+    }
+    return init ? ray_is_atom(x) || ray_is_vec(x) : ray_is_vec(x);
+}
+
+/* Is `e` (scan F x), (scan F init x), or the same of scan-left or
+ * scan-right, the builtin by what its head holds (a local or a column of
+ * the name keeps its own reading), over `x` read whole
+ * (keyless_scan_data), naming no output written before it (`outs`, the
+ * dict's elements up to the output read)?  Per row it is handed `x`'s
+ * cell, an atom, which every one of them refuses before calling F, so a
+ * select without by: failed with "vec arg must be a list" where beside
+ * `k: 7` or by: it scans the kept rows (#3398); an `x` of no column it
+ * scanned once a row.  An F written in place, or one with an effect, is
+ * what scalar_edge_src_whole declines: F decides nothing here, it is one
+ * value handed to the scan.  Read once over the rows, as the other
+ * layouts read it, F runs once per step and its first error is the
+ * query's. */
+static bool keyless_scan_column(ray_t* e, ray_t* tbl, int64_t nrows, ray_t** outs, int64_t nouts) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || (e->len != 3 && e->len != 4)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    if (f != (const void*)ray_scan_fn && f != (const void*)ray_scan_left_fn && f != (const void*)ray_scan_right_fn)
+        return false;
+    if (!keyless_scan_data(es[e->len - 1], tbl, false) ||
+        (e->len == 4 && !keyless_scan_data(es[2], tbl, true)))
+        return false;
+    /* an initial value reading a column over a collection of none: per row
+     * a scan from each row's cell, which succeeded; left to it */
+    if (e->len == 4 && keyless_scan_no_column(es[3], tbl) && !keyless_scan_no_column(es[2], tbl)) return false;
+    for (int64_t i = 2; i < e->len; i++)
+        if (keyless_scan_names_output(es[i], outs, nouts, 0)) return false;
+    /* over no kept row a scan of a column scans nothing, per row as whole;
+     * one of a collection reading no column scans it still, as beside
+     * `k: 7` and as (count (til 4)) counts it */
+    return nrows > 0 ||
+           (keyless_scan_no_column(es[e->len - 1], tbl) && (e->len == 3 || keyless_scan_no_column(es[2], tbl)));
+}
+
+static ray_t* scalar_edge_src_run(ray_t* e, ray_t* tbl, int64_t nrows, bool spread, bool computed_reduction,
+                                  bool elementwise) {
     /* eval_expr_whole_column_impl, the DAG tried before the evaluator over
      * a LIST column */
     bool dag = expr_reads_list_col(e, tbl, 0);
@@ -39775,6 +39954,11 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
                 row_reduced = rowop && src && !RAY_IS_ERR(src);
                 if (!src) src = scalar_edge_src_whole(agg_src_expr, tbl, nrows, spread, computed);
             }
+            /* a scan of a column, a computed one or one of no column, with
+             * a callback written in place or one with an effect: once over
+             * the kept rows, as beside `k: 7` (keyless_scan_column, #3398) */
+            if (!src && !vconst && keyless_scan_column(agg_src_expr, tbl, nrows, dict_elems, i))
+                src = scalar_edge_src_run(agg_src_expr, tbl, nrows, spread, computed, false);
             /* a `let`, or a `do` holding one, below a call (a helper's
              * argument): read per row it binds a row's value, so the source
              * is evaluated once over the column, as the direct call

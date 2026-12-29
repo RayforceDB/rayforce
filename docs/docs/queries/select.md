@@ -2978,6 +2978,74 @@ five rows `(count (+ v [1 2]))` raises `length`. Until
 2026-12 such a count, and one of a `list`, gave each group's row count
 ([#2250](https://github.com/RayforceDB/rayforce/issues/2250)).
 
+A `scan`, `scan-left` or `scan-right`, with or without an initial value,
+that an aggregate is taken of (`count`, `sum`, `first`, `last`, ...) in a
+`select` without `by:` and with a callback written in place or one with an
+effect, scans its collection once over the rows the query keeps when each
+row's cell of the collection is an atom, which a scan refuses: a column
+(not a LIST column), or atomic builtins over columns and atoms (`(* v 2)`,
+`(neg v)`). A collection that reads no column (`(til 3)`, `[1 2 3]`,
+`(list)`, a helper without an effect whose body is one such expression,
+`(fn [] (til 4))`, or a global or local `w` that no column names, holding a
+vector or a list) is scanned once too, even when `where:` keeps no row, as
+`(count (til 4))` counts it. A name that is a column reads the column, also
+when an output of the `select` has the name, unless that output is written
+before the scan's: `(select {v: (count (scan C v)) from: t})` reads the
+column `v`. A local of a column's name, or an earlier output's name, keeps
+its earlier reading. With `v` `[1 2 3]`,
+`(count (scan (fn [a b] (+ a b)) v))` is `3` alone, beside another
+aggregate and beside `k: 7`, `2` under `where: (> v 1)`, and the callback
+runs once per step, `(1,2)` then `(3,3)`; its first error is the query's.
+Under `by:` each group is scanned as before. Without `by:` and without a
+literal beside it, such a scan was handed each row's cell and raised
+`type: scan: vec arg must be a list`, and a collection of no column was
+scanned once per row, so `(count (scan (fn [a b] (+ a b)) [1 2 3 4]))` over
+three rows, or the same over `w` set to `[1 2 3 4]`, was `3` with the
+callback run nine times, and `0` when `where:` kept no row, now `4` with
+three calls, as beside `k: 7`; `(count (scan C (list)))` was `3`, now `0`
+([#3398](https://github.com/RayforceDB/rayforce/issues/3398)).
+
+These keep the per-row reading they had, each row scanning its own copy:
+
+- a scan that no aggregate is taken of, `(select {s: (scan C w) from: t})`,
+  one list per row, the callback run once per step of each row;
+- an initial value that reads a column over a collection of no column,
+  `(count (scan C g w))`, `3` with twelve calls;
+- a helper whose body is not one expression written in place, such as
+  `(fn [] (do (til 4)))`, or one the query does not write in place (one
+  with an effect): `(count (scan C (hd)))` is `3` with nine calls;
+- a collection or an initial value that calls `enlist`, by its name, by a
+  name holding it (`(set el enlist)`) or in a helper it calls
+  (`(fn [] (enlist 1 2))`, `(fn [] (el 1 2))`): enlist stays the per-row
+  constructor it is in a query, so `(count (scan C (enlist 1 2)))` and the
+  same through either helper count the kept rows, `3` with three calls,
+  `1` with one under `where: (> v 2)` and `0` with none when `where:`
+  keeps no row.
+
+A collection a row's cell may make a collection of, `(til v)`,
+`(take w v)`, `(concat v v)`, `(list v g)`, or a helper's call over a
+column beside a callback with an effect, is still built and scanned per
+row when nothing but aggregates is beside it: `(count (scan C (concat v
+v)))` is `3` with three calls, and `(count (scan C (concat v [4 5])))` is
+`3` with six calls, `1` with two under `where: (> v 2)` and `0` with none
+under `where: (> v 9)`. Beside `k: 7` the same is read once over the kept
+rows, as before: `(til v)` raises `type`, `(concat v v)` is `6` with five
+calls. Write the collection so each row's cell is an atom, or build it
+outside the `select`, to get the same answer in both layouts.
+
+Every aggregate of a scan read once applies to that one scan, not only
+`count`. With `w` `[1 2 3 4]` and an effectful addition `C`,
+`(first (scan C w))` is `1` and `(last (scan C w))` is `10`, an atom per
+query, where each was the list `(list [1 3 6 10])`, the whole scan from one
+row's run; the callback runs three times instead of nine. Only the shape and
+the number of calls change for the scan itself: `(scan C w)` outside the
+`select` is still `[1 3 6 10]` with three calls, so compute it there when
+the whole vector is wanted. When `where:` keeps no row, these give `1`, `10`
+and `4`, where they gave `0Nl`, `0Nl` and `0`; over an empty collection
+(`[]`, `(til 0)`, `(list)`) the callback never runs, `first` and `last` are
+`0Nl` and `count` is `0`, where each row used to get its own empty scan:
+`(list [])`, and a count of the rows.
+
 **Migration for `count (enlist v)` ([#3179](https://github.com/RayforceDB/rayforce/issues/3179)).**
 Without `by:`, `(count (enlist v))` as a `select` output beside a scalar
 or column, or as an `update` value, used to give `1`. It now counts kept
