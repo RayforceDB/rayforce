@@ -4453,6 +4453,42 @@ directly (`11`, one call); for a call per kept row on that row's value,
 write `(prod (map E v))` (`120`, four calls); to keep the old empty-input
 answer of `min` and the others, test `(count v)` first.
 
+Arithmetic **inside** a keyless `sum` follows the same rule when it combines
+such calls with atom constants, globals holding atoms or plain reductions
+([#3375](https://github.com/RayforceDB/rayforce/issues/3375)).
+For example, `(sum (+ 0 (E (sum v))))` and `(sum (* 2 (E (sum v))))`
+give `44` and `88`, alone or beside `k: 7`. Each query calls `E` once with
+the integer atom `10`. With `where: (> v 2)` the answers are `16` and `32`
+(one call with `7`). With no matching rows or an empty table both give
+`0` (one call with `0`). Only the final arithmetic result is spread if
+it is an atom. A vector is summed as it stands, and an error is raised
+before any operand to its right runs. As for the direct call, this holds
+under more arithmetic too: `(+ 0 (sum (+ 0 (E (sum v)))))` gives `44` and
+`(* 2 (sum (* 2 (E (sum v)))))` gives `176`, alone or beside `k: 7`, with
+one call on `10`. Other reducers of such arithmetic, a sibling reduction
+that reads a row through `enlist`, such as `(count (enlist v))`, and one
+with an effect of its own, such as `(sum (map M [1 2]))` with an `M` that
+sets a global, keep their existing evaluation rules: alone, each of `M`'s
+calls still runs once per row and an error it raises is still raised.
+
+Previously the `+ 0` example gave `14` alone (four calls) and `11` beside
+`k: 7` (one call); `(* 2 ...)` gave `28` and `22`, `neg` `-14` and `-11`.
+To call `E` once per cell and keep `14`, use `(sum (map E v))`. To keep
+the single result `11`, select `(E (sum v))` directly (one call on the
+total).
+
+A plain reduction beside the call keeps its one value, as between
+reductions: the row count applies once, to the final atom. In
+`(sum (+ (E (sum v)) (sum 1)))` the inner `(sum 1)` contributes `1`, so
+the outer sum gives `48`, (11 + 1) × 4, alone, beside `k: 7`, beside
+`w: v` (every row) and under `(+ 0 ...)`, with one call on `10`. With
+`where: (> v 2)` it gives `18`. `(sum [1])` gives the same, and
+`(sum (first v))` adds the first kept value: `48`, or `22` with that
+filter. Previously this example gave `18` alone (four calls), `12`
+beside `k: 7`, and `15` beside `w: v` or under `(+ 0 ...)`. For the
+former `18` write `(sum (+ (map E v) 1))` (four calls); for `12` select
+`(+ (E (sum v)) 1)` directly (one call).
+
 A helper the planner does inline whose value is a number written out, an
 atom or an atomic call such as `(* x 2)` of such atoms, reading no column
 and calling no aggregate, answers as that number written in place, on every
