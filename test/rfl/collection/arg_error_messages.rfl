@@ -33,7 +33,7 @@
 (at (try (strlen) (fn [e] e)) 'msg) -- "strlen: takes 1 argument, got 0"
 (at (try (strlen) (fn [e] e)) 'usage) -- "(strlen <x: str or sym>)"
 (at (try (+ 1) (fn [e] e)) 'msg) -- "+: takes 2 arguments, got 1"
-(at (try (+ 1) (fn [e] e)) 'usage) -- "(+ <left: num, date, time, timestamp or timespan> <right: the same kinds>)"
+(at (try (+ 1) (fn [e] e)) 'usage) -- "(+ <left: num, date, time, timestamp, timespan or dict> <right: the same kinds>)"
 (at (try (and) (fn [e] e)) 'msg) -- "and: expected at least 1 arg, got 0"
 (at (try (and) (fn [e] e)) 'usage) -- "(and <a: bool or num> <b: bool or num> ...)"
 
@@ -56,9 +56,9 @@
 ;; an error that comes from code a builtin runs is not that builtin's: it
 ;; keeps the usage of the builtin that failed, and gets no second one
 (at (try (map (fn [x] (+ x 'a)) [1]) (fn [e] e)) 'msg) -- "cannot add i64 and sym"
-(at (try (map (fn [x] (+ x 'a)) [1]) (fn [e] e)) 'usage) -- "(+ <left: num, date, time, timestamp or timespan> <right: the same kinds>)"
+(at (try (map (fn [x] (+ x 'a)) [1]) (fn [e] e)) 'usage) -- "(+ <left: num, date, time, timestamp, timespan or dict> <right: the same kinds>)"
 (at (try (eval (list '+ 1 'a)) (fn [e] e)) 'msg) -- "cannot add i64 and sym"
-(at (try (eval (list '+ 1 'a)) (fn [e] e)) 'usage) -- "(+ <left: num, date, time, timestamp or timespan> <right: the same kinds>)"
+(at (try (eval (list '+ 1 'a)) (fn [e] e)) 'usage) -- "(+ <left: num, date, time, timestamp, timespan or dict> <right: the same kinds>)"
 
 ;; an error that is not about the call is left as it is
 (at (try (quantile [1 2 3] 5.0) (fn [e] e)) 'msg) -- "quantile: probability out of range"

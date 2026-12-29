@@ -73,6 +73,57 @@ static inline ray_t* tbl_cols(ray_t* tbl) {
     return tbl_slots(tbl)[1];
 }
 
+/* The private column list uses two bits per slot for lazy LIST
+ * classification. A table with more slots still supports the uncached path.
+ * The final byte disables the cache once raw writable slots are exposed. */
+enum {
+    TBL_LIST_DICT_UNKNOWN = 0,
+    TBL_LIST_DICT_ABSENT = 1,
+    TBL_LIST_DICT_PRESENT = 2,
+    TBL_LIST_DICT_MASK = 3,
+    TBL_LIST_DICT_CACHE_BYTES = sizeof(((ray_t*)0)->aux) - 1,
+    TBL_LIST_DICT_CACHE_SLOTS = TBL_LIST_DICT_CACHE_BYTES * 4,
+};
+
+static void tbl_forget_list_col(ray_t* cols, int64_t idx) {
+    if (idx >= TBL_LIST_DICT_CACHE_SLOTS) return;
+    uint8_t mask = (uint8_t)(TBL_LIST_DICT_MASK << (2 * (idx % 4)));
+    __atomic_fetch_and(&cols->aux[idx / 4], (uint8_t)~mask, __ATOMIC_RELAXED);
+}
+
+int ray_table_list_col_has_dict(ray_t* tbl, int64_t sym, ray_t* col, bool classify) {
+    if (!tbl_is_table(tbl) || !col || col->type != RAY_LIST) return -1;
+    ray_t* cols = tbl_cols(tbl);
+    ray_t* schema = tbl_schema(tbl);
+    if (!cols || !schema || cols->len != schema->len ||
+        __atomic_load_n(&cols->aux[TBL_LIST_DICT_CACHE_BYTES], __ATOMIC_RELAXED))
+        return -1;
+
+    const int64_t* names = ray_data(schema);
+    ray_t** slots = ray_data(cols);
+    for (int64_t i = 0; i < cols->len && i < TBL_LIST_DICT_CACHE_SLOTS; i++) {
+        if (names[i] != sym) continue;
+        if (slots[i] != col) return -1;
+        unsigned shift = 2 * (i % 4);
+        uint8_t* cached = &cols->aux[i / 4];
+        int kind = (__atomic_load_n(cached, __ATOMIC_RELAXED) >> shift) & TBL_LIST_DICT_MASK;
+        if (kind == TBL_LIST_DICT_UNKNOWN) {
+            if (!classify) return -1;
+            kind = TBL_LIST_DICT_ABSENT;
+            ray_t** cells = ray_data(col);
+            for (int64_t j = 0; j < col->len; j++) {
+                if (cells[j] && cells[j]->type == RAY_DICT) {
+                    kind = TBL_LIST_DICT_PRESENT;
+                    break;
+                }
+            }
+            __atomic_fetch_or(cached, (uint8_t)(kind << shift), __ATOMIC_RELAXED);
+        }
+        return kind == TBL_LIST_DICT_PRESENT;
+    }
+    return -1;
+}
+
 bool ray_table_col_is_valid(ray_t* col) {
     if (!col || RAY_IS_ERR(col)) return false;
     return col->type == RAY_LIST ||
@@ -457,6 +508,7 @@ ray_err_t ray_table_set_col_idx(ray_t* tbl, int64_t idx, ray_t* col_vec) {
     ray_retain(col_vec);
     ray_release(cv[idx]);
     cv[idx] = col_vec;
+    tbl_forget_list_col(cols, idx);
     return RAY_OK;
 }
 
@@ -558,8 +610,9 @@ ray_t* ray_table_cols_inplace(ray_t* tbl) {
     ray_t** cv = (ray_t**)ray_data(cols);
     for (int64_t i = 0; i < cols->len; i++)
         if (cv[i] && cv[i]->type == RAY_ENCCOL) return NULL;
-    /* the caller may replace column objects in place */
+    /* The caller may mutate column objects or replace slots in place. */
     tbl->attrs &= (uint8_t)~RAY_ATTR_ORDER_NOTES;
+    __atomic_store_n(&cols->aux[TBL_LIST_DICT_CACHE_BYTES], 1, __ATOMIC_RELAXED);
     return cols;
 }
 

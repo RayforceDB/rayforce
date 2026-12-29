@@ -3791,12 +3791,43 @@ static ray_t* map_sym_vec_empty_str(ray_binary_fn fn, uint16_t dag_opcode, ray_t
     return r;
 }
 
+static bool map_memo_dict_op(ray_binary_fn fn) {
+    return fn == ray_add_fn || fn == ray_sub_fn || fn == ray_mul_fn ||
+           fn == ray_div_fn || fn == ray_idiv_fn || fn == ray_mod_fn;
+}
+
+static bool map_memo_wanted_binary(ray_binary_fn fn, const ray_t* x) {
+    if (!x || RAY_IS_ERR(x)) return false;
+    if (map_memo_wanted(x)) return true;
+    if (map_memo_dict_op(fn)) {
+        if (x->type == RAY_DICT) {
+            if (g_map_memo.active) return ray_wm_rc(x) > 1;
+            return ray_dict_vals((ray_t*)x)->type == RAY_LIST;
+        }
+    }
+    return false;
+}
+
+bool ray_map_memo_active(void) {
+    return g_map_memo.active;
+}
+
+ray_t* atomic_map_binary_op_memo_run(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
+    return atomic_map_binary_op_memo(fn, dag_opcode, left, right);
+}
+
 ray_t* atomic_map_binary_op(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
-    if (RAY_UNLIKELY(map_memo_wanted(left) || map_memo_wanted(right)))
+    if (RAY_UNLIKELY(map_memo_wanted_binary(fn, left) || map_memo_wanted_binary(fn, right)))
         return atomic_map_binary_op_memo(fn, dag_opcode, left, right);
     return atomic_map_binary_op_c(fn, dag_opcode, left, right);
 }
 static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
+    if ((fn == ray_add_fn || fn == ray_sub_fn || fn == ray_mul_fn ||
+         fn == ray_div_fn || fn == ray_idiv_fn || fn == ray_mod_fn) &&
+        left && right && !RAY_IS_ERR(left) && !RAY_IS_ERR(right) &&
+        left->type != RAY_LIST && right->type != RAY_LIST &&
+        (left->type == RAY_DICT || right->type == RAY_DICT))
+        return fn(left, right);
     if (fn == ray_eq_fn && left && right && !RAY_IS_ERR(left) && !RAY_IS_ERR(right) &&
         (left->type == RAY_DICT || right->type == RAY_DICT ||
                             left->type == RAY_TABLE || right->type == RAY_TABLE))

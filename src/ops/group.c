@@ -460,7 +460,7 @@ static inline bool agg_is_wide_type(int8_t t) {
  * MIN/MAX remain limited to comparable STR/GUID elements. */
 static inline bool agg_needs_row_gather(int8_t t, uint16_t op) {
     if (t == RAY_LIST)
-        return op == OP_FIRST || op == OP_LAST;
+        return op == OP_FIRST || op == OP_LAST || op == OP_SUM;
     return agg_is_wide_type(t) &&
            (op == OP_MIN || op == OP_MAX || op == OP_FIRST || op == OP_LAST);
 }
@@ -5088,6 +5088,48 @@ ray_t* ray_wide_minmax_per_group_buf(ray_t* src, uint16_t op,
     return out;
 }
 
+static ray_t* ray_list_sum_per_group_buf(ray_t* src,
+                                         const int64_t* idx_buf,
+                                         const int64_t* offsets,
+                                         const int64_t* grp_cnt,
+                                         int64_t n_groups) {
+    if (!src || RAY_IS_ERR(src) || src->type != RAY_LIST || n_groups < 0) return NULL;
+    ray_t* out = ray_list_new(n_groups);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = 0;
+    ray_t** cells = (ray_t**)ray_data(out);
+    for (int64_t gi = 0; gi < n_groups; gi++) {
+        if ((gi & 255) == 0 && ray_interrupted()) {
+            ray_release(out);
+            return ray_error("cancel", "interrupted");
+        }
+        int64_t cnt = grp_cnt[gi];
+        ray_t* grp = cnt > 0 ? ray_group_gather(src, idx_buf + offsets[gi], cnt) : ray_list_new(0);
+        if (!grp || RAY_IS_ERR(grp)) {
+            ray_release(out);
+            return grp ? grp : ray_error("oom", NULL);
+        }
+        ray_t* s = ray_sum_fn(grp);
+        ray_release(grp);
+        if (!s || RAY_IS_ERR(s)) {
+            ray_release(out);
+            return s ? s : ray_error("oom", NULL);
+        }
+        cells[gi] = s;
+        out->len = gi + 1;
+    }
+    if (n_groups > 0) {
+        ray_t* narrow = ray_atoms_uniform_vec(cells, n_groups);
+        if (narrow && !RAY_IS_ERR(narrow)) {
+            ray_release(out);
+            out = narrow;
+        } else if (narrow && RAY_IS_ERR(narrow)) {
+            ray_error_free(narrow);
+        }
+    }
+    return out;
+}
+
 /* Result type of an integer-lane SUM over a column of `src_t`: TIME and
  * TIMESPAN keep their type (a total of durations is a duration, as the scalar
  * ray_sum_fn answers); every other integer family widens to I64.  DATE and
@@ -5292,6 +5334,34 @@ static ray_t* exec_reduction_impl(ray_graph_t* g, ray_op_t* op, ray_t* input, bo
 
     if (op->opcode == OP_COUNT)
         return ray_i64(scan_n);
+
+    /* Boxed LIST inputs (e.g. computed dictionary arithmetic) cannot use
+     * numeric accumulators; route OP_SUM through ray_sum_fn directly. */
+    if (in_type == RAY_LIST) {
+        if (op->opcode == OP_SUM) {
+            ray_t* target = input;
+            ray_t* gathered = NULL;
+            if (sel_idx != NULL) {
+                gathered = ray_group_gather(input, sel_idx, scan_n);
+                if (!gathered || RAY_IS_ERR(gathered)) {
+                    if (sel_idx_block) ray_release(sel_idx_block);
+                    return gathered ? gathered : ray_error("oom", NULL);
+                }
+                target = gathered;
+            }
+            ray_t* r = ray_sum_fn(target);
+            if (gathered) ray_release(gathered);
+            if (sel_idx_block) ray_release(sel_idx_block);
+            return r;
+        }
+        if (agg_needs_row_gather(in_type, op->opcode)) {
+            ray_t* r = agg_wide_reduce(input, op->opcode, sel_idx, scan_n, has_nulls);
+            if (sel_idx_block) ray_release(sel_idx_block);
+            return r;
+        }
+        if (sel_idx_block) ray_release(sel_idx_block);
+        return ray_error("type", "reduction: %s does not accept list", ray_opcode_name(op->opcode));
+    }
 
     /* Wide elements and boxed LIST cells cannot use the 8-byte reduce
      * accumulators; resolve their supported operations by materialising the
@@ -14577,6 +14647,14 @@ static ray_t* exec_group_parted(ray_graph_t* g, ray_op_t* op, ray_t* parted_tbl,
             aop == OP_VAR || aop == OP_VAR_POP) has_stddev = 1;
         ray_op_ext_t* ae = find_ext(g, ext->agg_ins[a]);
         if (ae && ae->base.opcode == OP_SCAN) {
+            if (aop == OP_SUM) {
+                ray_col_meta_t sm_;
+                if (ray_table_col_meta(parted_tbl, ae->sym, &sm_) &&
+                    (sm_.type == RAY_LIST ||
+                     (RAY_IS_PARTED(sm_.type) && RAY_PARTED_BASETYPE(sm_.type) == RAY_LIST))) {
+                    can_partition = 0; break;
+                }
+            }
             agg_syms[a] = ae->sym;
             agg_is_expr[a] = 0;
             GP_BORROW_ADD(ae->sym);
@@ -14585,6 +14663,16 @@ static ray_t* exec_group_parted(ray_graph_t* g, ray_op_t* op, ray_t* parted_tbl,
              * row-local scalar exprs and record its source columns. */
             int ns = group_expr_src_syms(g, ext->agg_ins[a], esrc, (int)bsz);
             if (ns <= 0) { can_partition = 0; break; }
+            if (aop == OP_SUM) {
+                for (int s = 0; s < ns && can_partition; s++) {
+                    ray_col_meta_t sm_;
+                    if (ray_table_col_meta(parted_tbl, esrc[s], &sm_) &&
+                        (sm_.type == RAY_LIST ||
+                         (RAY_IS_PARTED(sm_.type) && RAY_PARTED_BASETYPE(sm_.type) == RAY_LIST)))
+                        can_partition = 0;
+                }
+                if (!can_partition) break;
+            }
             /* Keyless, an in / not-in of a set read from the rows tests the
              * whole (kept) column, not one partition's: the concat path */
             if (n_keys == 0 && group_expr_in_row_set(g, ext->agg_ins[a])) { can_partition = 0; break; }
@@ -19891,7 +19979,21 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                 }
             }
             bool hn = ray_vec_may_have_nulls(agg_vecs[a]);
-            ray_t* atom = agg_wide_reduce(agg_vecs[a], aop, wsel, wscan, hn);
+            ray_t* atom;
+            if (agg_vecs[a]->type == RAY_LIST && aop == OP_SUM) {
+                ray_t* gathered = wsel != NULL
+                    ? (wscan > 0 ? ray_group_gather(agg_vecs[a], wsel, wscan) : ray_list_new(0))
+                    : NULL;
+                if (wsel != NULL && (!gathered || RAY_IS_ERR(gathered))) {
+                    if (wsel_blk) ray_release(wsel_blk);
+                    recompute_err = gathered ? gathered : ray_error("oom", NULL);
+                    break;
+                }
+                atom = ray_sum_fn(gathered ? gathered : agg_vecs[a]);
+                if (gathered) ray_release(gathered);
+            } else {
+                atom = agg_wide_reduce(agg_vecs[a], aop, wsel, wscan, hn);
+            }
             if (wsel_blk) ray_release(wsel_blk);
             if (!atom || RAY_IS_ERR(atom)) { recompute_err = atom ? atom : ray_error("oom", NULL); break; }
             ray_t* col = agg_vecs[a]->type == RAY_LIST
@@ -21251,7 +21353,9 @@ da_path:;
                  * accum_from_entry inherits the same nullable-agg gap.) */
                 ray_col_src_t* ssrc = (!agg_vecs[a] && agg_srcs[a]) ? agg_srcs[a] : NULL;
                 int8_t at = agg_vecs[a] ? agg_vecs[a]->type : ssrc ? ssrc->type : 0;
-                if (agg_vecs[a] && ray_vec_may_have_nulls(agg_vecs[a]))
+                if (agg_needs_row_gather(at, op))
+                    sp_eligible = false;
+                else if (agg_vecs[a] && ray_vec_may_have_nulls(agg_vecs[a]))
                     sp_eligible = false;
                 else if (ssrc && (ssrc->may_null || at == RAY_SYM || at == RAY_STR))
                     sp_eligible = false;          /* staged: as ray_vec_may_have_nulls */
@@ -23420,6 +23524,10 @@ v2_emit:;
                             aop == OP_TOP_N ? 1 : 0,
                             idx_buf, offsets, grp_cnt, n_groups);
                         err_tag = "top/bot: type";
+                    } else if (aop == OP_SUM && agg_vecs[a]->type == RAY_LIST) {
+                        hol_vec = ray_list_sum_per_group_buf(
+                            agg_vecs[a], idx_buf, offsets, grp_cnt, n_groups);
+                        err_tag = "sum: type";
                     } else if (aop == OP_MIN || aop == OP_MAX ||
                                aop == OP_FIRST || aop == OP_LAST) {
                         hol_vec = ray_wide_minmax_per_group_buf(
@@ -23811,6 +23919,10 @@ sequential_fallback:;
                                 aop == OP_TOP_N ? 1 : 0,
                                 idx_buf_s, offsets_s, grp_cnt_s,
                                 (int64_t)grp_count);
+                        } else if (aop == OP_SUM && agg_vecs[a]->type == RAY_LIST) {
+                            hol_vec = ray_list_sum_per_group_buf(
+                                agg_vecs[a], idx_buf_s, offsets_s,
+                                grp_cnt_s, (int64_t)grp_count);
                         } else if (aop == OP_MIN || aop == OP_MAX ||
                                    aop == OP_FIRST || aop == OP_LAST) {
                             hol_vec = ray_wide_minmax_per_group_buf(

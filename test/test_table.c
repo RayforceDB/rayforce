@@ -694,11 +694,45 @@ static test_result_t test_table_nrows_empty_col(void) {
     PASS();
 }
 
+static test_result_t test_table_list_col_classification(void) {
+    int64_t name = ray_sym_intern("cells", 5);
+    int64_t raw[] = {1};
+    ray_t* vec = ray_vec_from_raw(RAY_I64, raw, 1);
+    ray_t* ordinary = ray_list_append(ray_list_new(1), vec);
+    ray_t* dict = ray_dict_new(ray_vec_from_raw(RAY_I64, raw, 1),
+                              ray_vec_from_raw(RAY_I64, raw, 1));
+    ray_t* with_dict = ray_list_append(ray_list_new(2), NULL);
+    with_dict = ray_list_append(with_dict, dict);
+    ray_t* tbl = ray_table_add_col(ray_table_new(1), name, ordinary);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(tbl, name, ordinary, false), -1);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(tbl, name, ordinary, true), 0);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(tbl, name, ordinary, false), 0);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(tbl, name, with_dict, true), -1);
+
+    ray_t* copy = ray_alloc_copy(tbl);
+    TEST_ASSERT_EQ_I(ray_table_set_col_idx(copy, 0, with_dict), RAY_OK);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(copy, name, with_dict, false), -1);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(copy, name, with_dict, true), 1);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(copy, name, with_dict, false), 1);
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(tbl, name, ordinary, true), 0);
+
+    TEST_ASSERT_NOT_NULL(ray_table_cols_inplace(tbl));
+    TEST_ASSERT_EQ_I(ray_table_list_col_has_dict(tbl, name, ordinary, true), -1);
+    ray_release(copy);
+    ray_release(tbl);
+    ray_release(with_dict);
+    ray_release(ordinary);
+    ray_release(dict);
+    ray_release(vec);
+    PASS();
+}
+
 /* ---- Suite definition -------------------------------------------------- */
 
 const test_entry_t table_entries[] = {
     { "table/new", test_table_new, table_setup, table_teardown },
     { "table/add_col", test_table_add_col, table_setup, table_teardown },
+    { "table/list_col_classification", test_table_list_col_classification, table_setup, table_teardown },
     { "table/get_col_by_name", test_table_get_col_by_name, table_setup, table_teardown },
     { "table/get_col_by_idx", test_table_get_col_by_idx, table_setup, table_teardown },
     { "table/col_name", test_table_col_name, table_setup, table_teardown },

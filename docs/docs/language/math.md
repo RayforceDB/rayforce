@@ -6,6 +6,28 @@ All numeric, logical, aggregation, ordering, generation, and higher-order operat
 
 Arithmetic operations work on scalars and auto-map element-wise over vectors. Numeric typed-vector calls and query expressions lower to morsel-based DAG kernels where available.
 
+### Dictionary arithmetic
+
+`+`, `-`, `*`, `/`, `div`, and `%` operate on dictionary values by key in $O(n)$
+time. Nonempty dictionaries must have matching key types. The result contains
+the left keys in order, followed by keys found only on the right. Missing values
+use `0` for `+` and `-`, and `1` for `*`, `/`, `div`, and `%`. Compatible
+scalars apply to every value on either side. Values use the usual arithmetic
+and null rules, including nested collections.
+
+`wsum` requires two dictionaries (with matching key types) or two numeric
+vectors and computes the weighted sum over matching keys (skipping null pairs).
+`sum` reduces a non-empty list of dictionaries with `+`.
+
+```lisp
+(+ (dict [a b] [1 2]) (dict [b c] [4 3]))     ;; {a:1 b:6 c:3}
+(- (dict [a b] [1 2]) (dict [b c] [4 3]))     ;; {a:1 b:-2 c:-3}
+(* (dict [a b] [1 2]) (dict [b c] [4 3]))     ;; {a:1 b:8 c:3}
+(* 2 (dict [a b] [1 2]))                       ;; {a:2 b:4}
+(wsum (dict [a b] [2 3]) (dict [b c] [4 5]))  ;; 12.0
+(sum (list {a:1 b:2} {b:3 c:4}))              ;; {a:1 b:5 c:4}
+```
+
 ### Result types { #result-types }
 
 `+`, `-`, `*`, `div`, `%` and the two-argument `min` and `max` take their result type from one promotion table. It depends only on the two operand types, so swapping the operands gives the same type, and so does every way of evaluating the call: atoms, vectors, an atom beside a vector, and columns in `select`, `select` with `where:`, `select` with `by:` (each group's vector), `update` and `update` with `by:`.
