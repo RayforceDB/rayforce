@@ -110,15 +110,36 @@ bool ray_glob_match_ci(const char* s, size_t sn, const char* p, size_t pn) {
     return glob_impl(s, sn, p, pn, true);
 }
 
-/* Whether the literal lit[0, L) (L >= 2) occurs in s[0, sn) (sn >= L).
- * The candidate starts are tested a vector at a time on their first and
- * last bytes, and only those that agree on both compare the bytes between;
- * the starts left past the last whole vector are tested one by one.  No
- * load reaches past s[sn - 1]. */
-static bool lit_contains(const char* s, size_t sn, const char* lit, size_t L) {
+static const char* strpat_memmem(const char* s, size_t sn,
+                                 const char* needle, size_t needle_len);
+
+static bool lit_contains_from(const char* s, size_t sn, const char* lit, size_t L, size_t i);
+
+/* Whether the literal lit[0, L) (L >= 2) occurs in s[0, sn) (sn >= L) at
+ * a start from i on.  The candidate starts are tested a vector at a time
+ * on their first and last bytes, and only those that agree on both compare
+ * the bytes between; the starts left past the last whole vector are tested
+ * one by one.  No load reaches past s[sn - 1].  On periodic data (a run of
+ * one byte, the literal that byte but one) nearly every start agrees on
+ * both ends and its compare runs long: the search would cost sn * L.  So
+ * the first compare that fails hands the rest to the `budget` instance
+ * (lit_contains_from, out of line, so the common search keeps its lean
+ * frame), which charges each failed compare L + LIT_MISS_COST and, once
+ * they have cost more than 2 * sn, leaves the rest of s to strpat_memmem
+ * (the libc's memmem, linear in sn, where there is one). */
+#define LIT_MISS_COST 16
+#define LIT_TRY(pos) do {                                                   \
+        if (memcmp(s + (pos) + 1, lit + 1, L - 2) == 0) return true;      \
+        if (!budget) return lit_contains_from(s, sn, lit, L, (pos) + 1);   \
+        spent += L + LIT_MISS_COST;                                        \
+        if (spent > cap) return strpat_memmem(s + i, sn - i, lit, L) != NULL; \
+    } while (0)
+static inline __attribute__((always_inline))
+bool lit_scan(const char* s, size_t sn, const char* lit, size_t L, size_t i, const bool budget) {
     const size_t last = sn - L;          /* the last candidate start */
     const char c0 = lit[0], c1 = lit[L - 1];
-    size_t i = 0;
+    const size_t cap = 2 * sn;
+    size_t spent = 0;
 #if defined(__AVX2__)
     {
         const __m256i f = _mm256_set1_epi8(c0), l = _mm256_set1_epi8(c1);
@@ -127,8 +148,7 @@ static bool lit_contains(const char* s, size_t sn, const char* lit, size_t L) {
             const __m256i b = _mm256_loadu_si256((const __m256i*)(const void*)(s + i + L - 1));
             uint32_t m = (uint32_t)_mm256_movemask_epi8(
                 _mm256_and_si256(_mm256_cmpeq_epi8(a, f), _mm256_cmpeq_epi8(b, l)));
-            for (; m; m &= m - 1)
-                if (memcmp(s + i + (unsigned)__builtin_ctz(m) + 1, lit + 1, L - 2) == 0) return true;
+            for (; m; m &= m - 1) LIT_TRY(i + (unsigned)__builtin_ctz(m));
         }
     }
 #endif
@@ -140,8 +160,7 @@ static bool lit_contains(const char* s, size_t sn, const char* lit, size_t L) {
             const __m128i b = _mm_loadu_si128((const __m128i*)(const void*)(s + i + L - 1));
             uint32_t m = (uint32_t)_mm_movemask_epi8(
                 _mm_and_si128(_mm_cmpeq_epi8(a, f), _mm_cmpeq_epi8(b, l)));
-            for (; m; m &= m - 1)
-                if (memcmp(s + i + (unsigned)__builtin_ctz(m) + 1, lit + 1, L - 2) == 0) return true;
+            for (; m; m &= m - 1) LIT_TRY(i + (unsigned)__builtin_ctz(m));
         }
     }
 #elif defined(__aarch64__)
@@ -156,14 +175,24 @@ static bool lit_contains(const char* s, size_t sn, const char* lit, size_t L) {
             while (m) {
                 const unsigned k = (unsigned)__builtin_ctzll(m) >> 2;
                 m &= ~(0xFULL << (4 * k));
-                if (memcmp(s + i + k + 1, lit + 1, L - 2) == 0) return true;
+                LIT_TRY(i + k);
             }
         }
     }
 #endif
     for (; i <= last; i++)
-        if (s[i] == c0 && s[i + L - 1] == c1 && memcmp(s + i + 1, lit + 1, L - 2) == 0) return true;
+        if (s[i] == c0 && s[i + L - 1] == c1) LIT_TRY(i);
     return false;
+}
+#undef LIT_TRY
+
+static __attribute__((noinline))
+bool lit_contains_from(const char* s, size_t sn, const char* lit, size_t L, size_t i) {
+    return lit_scan(s, sn, lit, L, i, true);
+}
+
+static bool lit_contains(const char* s, size_t sn, const char* lit, size_t L) {
+    return lit_scan(s, sn, lit, L, 0, false);
 }
 
 ray_glob_compiled_t ray_glob_compile(const char* p, size_t pn) {
