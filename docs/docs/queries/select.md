@@ -3809,6 +3809,32 @@ follows its own rules.
 unchanged. For that value, drop the outer sum and write `(first d)`,
 `(+ 0 (first d))` or `(H (first d))`.
 
+A boolean or duration literal between the reductions spreads like a
+number ([#3420](https://github.com/RayforceDB/rayforce/issues/3420)).
+Direct arithmetic promotes a boolean to `I64` and keeps a TIME or
+TIMESPAN a duration, and the outer `sum` adds that result once per kept
+row, alone and beside a literal or column. Over `v` = `[1 2 3 4]`:
+
+| Expression | All rows | `where: (> v 2)` | No rows |
+|---|---:|---:|---:|
+| `(sum (+ true (sum v)))` | 44 | 16 | 0 |
+| `(sum (* true (sum v)))` | 40 | 14 | 0 |
+| `(sum (+ 10:00:00.000 (sum v)))` | 40:00:00.040 | 20:00:00.014 | 00:00:00.000 |
+| `(sum (+ 1D00:00:00.000000000 (sum v)))` | 4D00:00:00.000000040 | 2D00:00:00.000000014 | 0D00:00:00.000000000 |
+
+Operand order does not matter, and beside `w: v` each kept row shows the
+total. A null duration is skipped as alone: `(sum (+ 0Nt (sum v)))` gives
+`00:00:00.000`. A TIME sum wraps at its 32-bit range the same way in every
+layout. A DATE or TIMESTAMP literal is still refused as above. A name
+bound to a boolean or duration is not covered by this rule yet.
+
+**BREAKING CHANGE (#3420).** Beside a literal like `k: 7` or a column like
+`w: v`, these sums previously counted the literal arithmetic once:
+`11`, `10`, `10:00:00.010` and `1D00:00:00.000000010` above, and the
+literal alone (`1`, `10:00:00.000`) when no rows were kept. To keep the
+single value, drop the outer sum: `(+ true (sum v))`,
+`(+ 10:00:00.000 (sum v))` or `(+ 1D00:00:00.000000000 (sum v))`.
+
 When the arithmetic under an outer `sum` contains an `enlist` constructor
 and reads a column, the **whole expression** runs on each kept row, as it
 does when the `sum` is the only output.

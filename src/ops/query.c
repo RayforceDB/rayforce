@@ -60370,6 +60370,14 @@ static bool select_nested_wsum(ray_t* a, ray_t* tbl) {
     return true;
 }
 
+/* A literal operand is a number, a boolean or a duration: direct
+ * arithmetic promotes BOOL to I64 and keeps TIME or TIMESPAN, and the
+ * sum admits each result once per retained row, as alone. DATE and
+ * TIMESTAMP stay out, so the sum still refuses them (#3331, #3420). */
+static bool select_nested_literal(int8_t t) {
+    return hoist_wl_num(t) || t == RAY_BOOL || t == RAY_TIME || t == RAY_TIMESPAN;
+}
+
 /* Arithmetic beyond #3325's never takes a proven vector cell: every
  * caller, a helper's expansion as well as the written output, refuses
  * it (#3351). */
@@ -60417,7 +60425,7 @@ static bool select_nested_operands(ray_t* a, ray_t* tbl, int depth, nested_sourc
         }
         a = call;
     } else {
-        return a->type < 0 && hoist_wl_num(-a->type) && !(a->attrs & RAY_HANDLE_ATTRS);
+        return a->type < 0 && select_nested_literal((int8_t)-a->type) && !(a->attrs & RAY_HANDLE_ATTRS);
     }
     src->agg = true;
     if (depth && !src->enlist) src->enlist = expr_calls_enlist(a, tbl);
