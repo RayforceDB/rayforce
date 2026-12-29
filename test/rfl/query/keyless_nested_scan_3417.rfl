@@ -1,0 +1,146 @@
+;; @also-unfused
+;; #3417. In a select without by:, an aggregate of a scan whose collection
+;; is itself a scan, (scan F (scan G v)), reads the inner scan's result as
+;; the outer one's collection, as beside `k: 7`, not each row's cell, which
+;; the inner scan refused with "vec arg must be a list".
+(set t (table [g v] (list [1 1 2] [1 2 3])))
+(set add (fn [a b] (+ a b)))
+
+;; the four named/inline combinations, all rows and filters keeping two, one
+;; and no row, alone and beside a literal
+(at (select {s: (count (scan add (scan add v))) from: t}) 's) -- [3]
+(at (select {s: (count (scan add (scan add v))) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (scan add (scan add v))) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (scan add (scan add v))) k: 7 from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (scan add (scan add v))) from: t where: (> v 2)}) 's) -- [1]
+(at (select {s: (count (scan add (scan add v))) k: 7 from: t where: (> v 2)}) 's) -- [1]
+(at (select {s: (count (scan add (scan add v))) from: t where: (> v 9)}) 's) -- [0]
+(at (select {s: (count (scan add (scan add v))) k: 7 from: t where: (> v 9)}) 's) -- [0]
+(at (select {s: (count (scan add (scan (fn [a b] (+ a b)) v))) from: t}) 's) -- [3]
+(at (select {s: (count (scan add (scan (fn [a b] (+ a b)) v))) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (scan add (scan (fn [a b] (+ a b)) v))) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (scan add (scan (fn [a b] (+ a b)) v))) k: 7 from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (scan add (scan (fn [a b] (+ a b)) v))) from: t where: (> v 2)}) 's) -- [1]
+(at (select {s: (count (scan add (scan (fn [a b] (+ a b)) v))) k: 7 from: t where: (> v 2)}) 's) -- [1]
+(at (select {s: (count (scan add (scan (fn [a b] (+ a b)) v))) from: t where: (> v 9)}) 's) -- [0]
+(at (select {s: (count (scan add (scan (fn [a b] (+ a b)) v))) k: 7 from: t where: (> v 9)}) 's) -- [0]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan add v))) from: t}) 's) -- [3]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan add v))) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan add v))) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan add v))) k: 7 from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan add v))) from: t where: (> v 2)}) 's) -- [1]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan add v))) k: 7 from: t where: (> v 2)}) 's) -- [1]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan add v))) from: t where: (> v 9)}) 's) -- [0]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan add v))) k: 7 from: t where: (> v 9)}) 's) -- [0]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v))) from: t}) 's) -- [3]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v))) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v))) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v))) k: 7 from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v))) from: t where: (> v 2)}) 's) -- [1]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v))) k: 7 from: t where: (> v 2)}) 's) -- [1]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v))) from: t where: (> v 9)}) 's) -- [0]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v))) k: 7 from: t where: (> v 9)}) 's) -- [0]
+
+;; scan-left, scan-right, an initial value, the builtin and a deeper nest
+(at (select {s: (count (scan-left (fn [a b] (+ a b)) (scan-right (fn [a b] (+ a b)) v))) from: t}) 's) -- [3]
+(at (select {s: (count (scan-right (fn [a b] (+ a b)) (scan-left (fn [a b] (+ a b)) v))) from: t}) 's) -- [3]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) 10 (scan (fn [a b] (+ a b)) v))) from: t}) 's) -- [45]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) 10 (scan (fn [a b] (+ a b)) v))) k: 7 from: t}) 's) -- [45]
+(at (select {s: (count (scan + (scan + v))) from: t}) 's) -- [3]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v)))) from: t}) 's) -- [21]
+(at (select {s: (sum (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v)))) k: 7 from: t}) 's) -- [21]
+
+;; an effect: the inner scan's steps, then the outer's, once each, over the
+;; kept rows in both layouts; none over one row or none
+(set L (list))
+(set E (fn [a b] (set L (concat L (list (list a b)))) (+ a b)))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E v))) from: t}) 's) L)) -- (list [3] (list [1 2] [3 3] [1 3] [4 6]))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E v))) k: 7 from: t}) 's) L)) -- (list [3] (list [1 2] [3 3] [1 3] [4 6]))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E v))) from: t where: (> v 1)}) 's) L)) -- (list [2] (list [2 3] [2 5]))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E v))) k: 7 from: t where: (> v 1)}) 's) L)) -- (list [2] (list [2 3] [2 5]))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E v))) from: t where: (> v 2)}) 's) L)) -- (list [1] (list))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E v))) k: 7 from: t where: (> v 2)}) 's) L)) -- (list [1] (list))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E v))) from: t where: (> v 9)}) 's) L)) -- (list [0] (list))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E v))) k: 7 from: t where: (> v 9)}) 's) L)) -- (list [0] (list))
+(do (set L (list)) (list (at (select {s: (count (scan (fn [a b] (set L (concat L (list (list a b)))) (+ a b)) (scan E v))) from: t}) 's) L)) -- (list [3] (list [1 2] [3 3] [1 3] [4 6]))
+(do (set L (list)) (list (at (select {s: (count (scan-right E (scan-right E v))) from: t}) 's) L)) -- (list [3] (list [2 3] [1 5] [5 3] [6 8]))
+(do (set L (list)) (list (at (select {s: (count (scan (fn [a b] (set L (concat L (list (list a b)))) (+ a b)) (scan E v))) k: 7 from: t}) 's) L)) -- (list [3] (list [1 2] [3 3] [1 3] [4 6]))
+(do (set L (list)) (list (at (select {s: (count (scan-right E (scan-right E v))) k: 7 from: t}) 's) L)) -- (list [3] (list [2 3] [1 5] [5 3] [6 8]))
+
+;; the first inner error stops before any outer call; the first outer error
+;; comes after the inner scan completed; nothing retried per row
+(set Fi (fn [a b] (set L (concat L (list (list 'i a b)))) (if (== b 2) (raise "inner") (+ a b))))
+(set Fo (fn [a b] (set L (concat L (list (list 'o a b)))) (if (== b 6) (raise "outer") (+ a b))))
+(do (set L (list)) (list (try (select {s: (count (scan Fo (scan Fi v))) from: t}) (fn [e] e)) L)) -- (list "inner" (list (list 'i 1 2)))
+(do (set L (list)) (list (try (select {s: (count (scan Fo (scan E v))) from: t}) (fn [e] e)) L)) -- (list "outer" (list [1 2] [3 3] (list 'o 1 3) (list 'o 4 6)))
+(do (set L (list)) (list (try (select {s: (count (scan Fo (scan Fi v))) k: 7 from: t}) (fn [e] e)) L)) -- (list "inner" (list (list 'i 1 2)))
+(do (set L (list)) (list (try (select {s: (count (scan Fo (scan E v))) k: 7 from: t}) (fn [e] e)) L)) -- (list "outer" (list [1 2] [3 3] (list 'o 1 3) (list 'o 4 6)))
+
+;; the outer callback failing on its first step: no further step runs
+(set Fo1 (fn [a b] (set L (concat L (list (list 'o a b)))) (if (== b 3) (raise "outer") (+ a b))))
+(do (set L (list)) (list (try (select {s: (count (scan Fo1 (scan E v))) from: t}) (fn [e] e)) L)) -- (list "outer" (list [1 2] [3 3] (list 'o 1 3)))
+(do (set L (list)) (list (try (select {s: (count (scan Fo1 (scan E v))) k: 7 from: t}) (fn [e] e)) L)) -- (list "outer" (list [1 2] [3 3] (list 'o 1 3)))
+
+;; the inner callback is one value handed to its scan, as the outer one is:
+;; enlist in its body, or a parameter named as an earlier output, keeps no
+;; per-row reading; an earlier output read by the collection still does
+(do (set L (list)) (list (at (select {s: (count (scan E (scan (fn [a b] (set L (concat L (enlist (list a b)))) (+ a b)) v))) from: t}) 's) L)) -- (list [3] (list [1 2] [3 3] [1 3] [4 6]))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan (fn [a b] (set L (concat L (enlist (list a b)))) (+ a b)) v))) k: 7 from: t}) 's) L)) -- (list [3] (list [1 2] [3 3] [1 3] [4 6]))
+(at (select {a: (sum v) s: (count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v))) from: t}) 's) -- [3]
+(at (select {a: (sum v) s: (count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v))) k: 7 from: t}) 's) -- [3]
+(try (select {q: (sum v) s: (count (scan E (scan E q))) from: t}) (fn [e] (at e 'msg))) -- "'q' undefined"
+
+;; a nested scan as the initial value over a collection reading a column is
+;; read whole too; per row its outer scan raised after the inner one ran
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E g [1 2 3 4]) v)) from: t}) 's) (count L))) -- (list [3] 7)
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E g [1 2 3 4]) v)) k: 7 from: t}) 's) (count L))) -- (list [3] 7)
+
+;; a nest over a collection of no column is scanned once, even over no kept
+;; row, as the direct scan of it (#3398) and as beside k: 7
+(set w [1 2 3 4])
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E w))) from: t}) 's) L)) -- (list [4] (list [1 2] [3 3] [6 4] [1 3] [4 6] [10 10]))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E w))) k: 7 from: t}) 's) L)) -- (list [4] (list [1 2] [3 3] [6 4] [1 3] [4 6] [10 10]))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E w))) from: t where: (> v 9)}) 's) L)) -- (list [4] (list [1 2] [3 3] [6 4] [1 3] [4 6] [10 10]))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E w))) k: 7 from: t where: (> v 9)}) 's) L)) -- (list [4] (list [1 2] [3 3] [6 4] [1 3] [4 6] [10 10]))
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E []))) from: t}) 's) L)) -- (list [0] (list))
+
+(set N 0)
+(set C (fn [a b] (set N (+ N 1)) (+ a b)))
+;; every aggregate of such a nest reads it once, its first and last steps
+;; too, and so does a nest as the initial value over it, as beside k: 7
+(do (set N 0) (list (at (select {s: (first (scan C (scan C w))) from: t}) 's) N)) -- (list [1] 6)
+(do (set N 0) (list (at (select {s: (first (scan C (scan C w))) k: 7 from: t}) 's) N)) -- (list [1] 6)
+(do (set N 0) (list (at (select {s: (last (scan C (scan C w))) from: t where: (> v 9)}) 's) N)) -- (list [20] 6)
+(do (set N 0) (list (at (select {s: (last (scan C (scan C w))) k: 7 from: t where: (> v 9)}) 's) N)) -- (list [20] 6)
+(do (set N 0) (list (at (select {s: (count (scan C (scan C w) w)) from: t}) 's) N)) -- (list [4] 7)
+(do (set N 0) (list (at (select {s: (count (scan C (scan C w) w)) k: 7 from: t}) 's) N)) -- (list [4] 7)
+(do (set N 0) (list (at (select {s: (count (scan C (scan C w) w)) from: t where: (> v 9)}) 's) N)) -- (list [4] 7)
+(scan C (scan C w)) -- [1 4 10 20]
+
+;; unchanged: enlist's per-row constructor, an initial value reading a column,
+;; by:, and a scan no aggregate is taken of over a computed collection
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E (enlist 1 2)))) from: t}) 's) L)) -- (list [3] (list [1 2] [1 3] [1 2] [1 3] [1 2] [1 3]))
+(do (set L (list)) (list (at (select {s: (count (scan E g (scan E v))) from: t}) 's) L)) -- (list [3] (list [1 2] [3 3] (list [1 1 2] 1) (list [2 2 3] 3) (list [5 5 6] 6)))
+(do (set L (list)) (list (at (select {s: (count (scan E g (scan E w))) from: t}) 's) (count L))) -- (list [3] 21)
+(do (set L (list)) (list (at (select {s: (count (scan E (scan E g w))) from: t}) 's) (count L))) -- (list [3] 21)
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v))) from: t by: g}) 's) -- [2 1]
+(at (select {s: (count (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) v))) from: t by: g where: (> v 1)}) 's) -- [1 1]
+(try (select {s: (scan (fn [a b] (+ a b)) (scan (fn [a b] (+ a b)) (+ v 0))) from: t}) (fn [e] (at e 'msg))) -- "scan: vec arg must be a list, got i64"
+
+;; 32 nested scans are read whole, each callback step once, as beside k: 7;
+;; a deeper nest keeps the per-row reading, classified without a call
+(do (set N 0) (list (at (select {s: (count (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C v))))))))))))))))))))))))))))))))) from: t}) 's) N)) -- (do (set N 0) (list (at (select {s: (count (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C v))))))))))))))))))))))))))))))))) k: 7 from: t}) 's) N))
+(do (set N 0) (list (at (select {s: (count (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C v))))))))))))))))))))))))))))))))) from: t}) 's) N)) -- (list [3] 64)
+(do (set N 0) (list (try (select {s: (count (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C (scan C v)))))))))))))))))))))))))))))))))) from: t}) (fn [e] (at e 'msg))) N)) -- (list "scan: vec arg must be a list, got i64" 0)
+;; a form shared by several places of the nest is classified once: five
+;; levels of (scan C X X) are 63 scans written out but 11 forms, read whole
+;; as beside k: 7; sixteen levels, 33 forms, keep the per-row reading,
+;; classified without a call
+(set Sc (parse "scan"))
+(set Fc (parse "C"))
+(set sh (fn [n] (do (set X (parse "(scan C v)")) (set j 0) (while (< j n) (set X (list Sc Fc X X)) (set j (+ j 1))) X)))
+(set Q (fn [n] (do (set N 0) (list (try (at (eval (list 'select (dict ['s 'from] (list (list 'count (sh n)) t)))) 's) (fn [e] (at e 'msg))) N))))
+(set Qk (fn [n] (do (set N 0) (list (at (eval (list 'select (dict ['s 'k 'from] (list (list 'count (sh n)) 7 t)))) 's) N))))
+(Q 5) -- (list [3] 157)
+(Qk 5) -- (list [3] 157)
+(Q 16) -- (list "scan: vec arg must be a list, got i64" 0)
