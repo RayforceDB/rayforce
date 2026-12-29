@@ -15758,14 +15758,14 @@ static __attribute__((noinline, cold)) bool agg_arg_shifts_list(ray_t* arg, ray_
     ray_graph_t* g = ray_graph_new(tbl);
     if (!g) { g_plan_oom = true; return false; }
     ray_op_t* op = compile_agg_arg_dag(g, arg);
-    bool is_list = op && if_branch_is_list_shift(g, op);
+    bool shifts = op && if_branch_is_list_shift(g, op);
     ray_t* err = graph_take_compile_err(g);
     if (err) {
         if (strcmp(ray_err_code(err), "oom") == 0) g_plan_oom = true;
         ray_error_free(err);
     }
     ray_graph_free(g);
-    return is_list;
+    return shifts;
 }
 
 /* Whether an aggregate's argument is a LIST column, or a lag or lead of
@@ -91670,7 +91670,8 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
                     ray_op_t* n = &g->nodes[i];
                     if ((n->flags & OP_FLAG_XBAR) ||
                         ((n->opcode == OP_ADD || n->opcode == OP_SUB ||
-                          n->opcode == OP_MUL || n->opcode == OP_DIV) &&
+                          n->opcode == OP_MUL || n->opcode == OP_DIV ||
+                          n->opcode == OP_IDIV || n->opcode == OP_MOD) &&
                          ((n->arity >= 1 && (g->nodes[n->in_id[0]].out_type == RAY_LIST ||
                                              g->nodes[n->in_id[0]].out_type == RAY_DICT)) ||
                           (n->arity >= 2 && (g->nodes[n->in_id[1]].out_type == RAY_LIST ||

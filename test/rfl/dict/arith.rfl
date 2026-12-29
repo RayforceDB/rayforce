@@ -226,9 +226,36 @@
 (set da_allnt (reverse (table [g d] (list [2 1 1] (list {a:1} 0Nl 0Nl)))))
 (at (xasc (select {s: (sum (+ d 1)) from: da_allnt by: g}) 'g) 's) -- (list 0 {a:2})
 
-;; Filtered update skips discarded dictionary rows.
+;; Filtered update skips discarded dictionary rows across all arithmetic ops.
 (set da_upd (update {d: (+ d e) from: da_ft where: (== g 1)}))
 (at da_upd 'd) -- (list {a:[4 6]} {a:[1 2 3]})
+(set da_upd_sub (update {d: (- d e) from: da_ft where: (== g 1)}))
+(at da_upd_sub 'd) -- (list {a:[-2 -2]} {a:[1 2 3]})
+(set da_upd_mul (update {d: (* d e) from: da_ft where: (== g 1)}))
+(at da_upd_mul 'd) -- (list {a:[3 8]} {a:[1 2 3]})
+(set da_upd_div (update {d: (/ d e) from: da_ft where: (== g 1)}))
+(at da_upd_div 'd) -- (list {a:[0.3333333333333333 0.5]} {a:[1 2 3]})
+(set da_upd_idiv (update {d: (div d e) from: da_ft where: (== g 1)}))
+(at da_upd_idiv 'd) -- (list {a:[0 0]} {a:[1 2 3]})
+(set da_upd_mod (update {d: (% d e) from: da_ft where: (== g 1)}))
+(at da_upd_mod 'd) -- (list {a:[1 2]} {a:[1 2 3]})
+
+;; Near-aligned and offset typed I64/F64 dict sums stay on bulk unboxed paths.
+(set da_na_mk (fn [off len] (read-value (concat "(dict [" (concat (fold concat "" (map (fn [x] (concat (as 'str (+ x off)) " ")) (til len))) (concat "] [" (concat (fold concat "" (map (fn [x] (concat (as 'str x) " ")) (til len))) "])")))))))
+(set da_na_a (da_na_mk 0 2000))
+(set da_na_s (da_na_mk 1 2000))
+(set da_na_19 (concat (take (list da_na_a) 19) (list da_na_s)))
+(identical (sum da_na_19) (fold + da_na_19)) -- true
+(< (at (.mem.ts (sum da_na_19)) 'alloc-count) 4000) -- true
+(set da_off_20 (map (fn [i] (da_na_mk (* i 5) 2000)) (til 20)))
+(identical (sum da_off_20) (fold + da_off_20)) -- true
+(< (at (.mem.ts (sum da_off_20)) 'alloc-count) 4000) -- true
+(set da_f64_a (read-value "(dict [1 2 3] [0.0 -0.0 0Nf])"))
+(set da_f64_b (read-value "(dict [2 3 4] [-0.0 1.5 -0.0])"))
+(identical (sum (list da_f64_a da_f64_b)) (fold + (list da_f64_a da_f64_b))) -- true
+(set da_emp_u (list (dict [] []) da_na_a da_na_s))
+(identical (sum da_emp_u) (fold + da_emp_u)) -- true
+(identical (sum (list da_f64_a da_f64_b (dict [] []))) (fold + (list da_f64_a da_f64_b (dict [] [])))) -- true
 
 ;; Failing grouped sum over ordinary non-dict LIST column stays cheap (no per-group fallback).
 (set da_nondict_s (map (fn [i] (enlist i)) (til 10000)))

@@ -27,6 +27,7 @@
 #include "ops/idxop.h"   /* RAY_IDX_CHUNK_ZONE fast path for min/max */
 #include "ops/colbind.h"   /* ray_col_bind_declines: column-reference lazies */
 #include "ops/walkmemo.h"  /* memoized validation for shared nested dicts */
+#include "ops/hash.h"      /* ray_hash_i64 */
 #include "store/enccol.h"  /* directory twins of the zone answers */
 #include "store/encw.h"    /* ray_encw_type_summable */
 #include "mem/heap.h"
@@ -1069,12 +1070,299 @@ static ray_t* dict_sum_value_ok(ray_t* v, int depth, ray_walk_memo_t* memo) {
     return ray_error("type", "sum: cannot add %s", ray_type_name(v->type));
 }
 
+/* Growable raw-buffer helper for sum_dict_typed_union. */
+static void* sum_dict_grow_buf(void* old, int64_t old_n, int64_t new_n, size_t elem_sz) {
+    void* buf = ray_alloc_raw((size_t)new_n * elem_sz);
+    if (!buf) return NULL;
+    if (old && old_n > 0) memcpy(buf, old, (size_t)old_n * elem_sz);
+    if (old) ray_free_raw(old);
+    return buf;
+}
+
+static bool sum_dict_rehash(int64_t** slots_p, uint64_t* cap_p,
+                            const int64_t* out_keys, int64_t len, uint64_t new_cap) {
+    int64_t* ns = (int64_t*)ray_alloc_raw((size_t)new_cap * sizeof(*ns));
+    if (!ns) return false;
+    memset(ns, 0xff, (size_t)new_cap * sizeof(*ns));
+    uint64_t mask = new_cap - 1;
+    for (int64_t pos = 0; pos < len; pos++) {
+        uint64_t h = ray_hash_i64(out_keys[pos]) & mask;
+        while (ns[h] >= 0) {
+            if (out_keys[ns[h]] == out_keys[pos]) {
+                ray_free_raw(ns);
+                return false; /* duplicate key in seed dict */
+            }
+            h = (h + 1) & mask;
+        }
+        ns[h] = pos;
+    }
+    if (*slots_p) ray_free_raw(*slots_p);
+    *slots_p = ns;
+    *cap_p = new_cap;
+    return true;
+}
+
+/* Unboxed union-and-accumulate for uniform typed I64/F64 dict lists.
+ * Aligned dicts skip hashing completely; non-aligned dicts lazily build a
+ * single open-addressing index over the union. Returns NULL on duplicate keys
+ * so the caller falls back to pairwise ray_add_fn. */
+static ray_t* sum_dict_typed_union(ray_t** dicts, int64_t n, int8_t key_type, int8_t val_type,
+                                   ray_t* first_k, bool has_empty, bool all_same_len) {
+    int64_t first_i = -1;
+    for (int64_t i = 0; i < n; i++) {
+        if (ray_dict_keys(dicts[i])->len > 0) { first_i = i; break; }
+    }
+    if (first_i < 0) return NULL;
+    ray_t* first_v = ray_dict_vals(dicts[first_i]);
+    int64_t first_len = first_k->len;
+    int64_t cap = first_len < 16 ? 16 : first_len;
+    bool is_f64 = (val_type == RAY_F64);
+
+    int64_t* out_keys = (int64_t*)ray_alloc_raw((size_t)cap * sizeof(*out_keys));
+    int64_t* acc_i64 = is_f64 ? NULL : (int64_t*)ray_alloc_raw((size_t)cap * sizeof(*acc_i64));
+    double* acc_f64 = is_f64 ? (double*)ray_alloc_raw((size_t)cap * sizeof(*acc_f64)) : NULL;
+    int64_t* last = NULL;
+    int64_t* hits = NULL;
+    int64_t* slots = NULL;
+    uint64_t slot_cap = 0;
+    if (!out_keys || (!is_f64 && !acc_i64) || (is_f64 && !acc_f64)) {
+        if (out_keys) ray_free_raw(out_keys);
+        if (acc_i64) ray_free_raw(acc_i64);
+        if (acc_f64) ray_free_raw(acc_f64);
+        return ray_error("oom", NULL);
+    }
+
+    bool has_null_key = false;
+    const int64_t* fk_raw = ray_data(first_k);
+    for (int64_t j = 0; j < first_len; j++) {
+        int64_t key = key_type == RAY_SYM ? ray_read_sym(fk_raw, j, key_type, first_k->attrs)
+                                          : fk_raw[j];
+        out_keys[j] = key;
+        if (key == (key_type == RAY_SYM ? 0 : NULL_I64)) has_null_key = true;
+    }
+    if (is_f64) memcpy(acc_f64, ray_data(first_v), (size_t)first_len * sizeof(double));
+    else memcpy(acc_i64, ray_data(first_v), (size_t)first_len * sizeof(int64_t));
+
+    int64_t len = first_len;
+    int64_t non_empty_n = 1;
+    int64_t aligned_hits = 1;
+    bool fallback = false;
+    ray_t* err = NULL;
+
+    for (int64_t i = first_i + 1; i < n && !fallback && !err; i++) {
+        if ((i & 0xFF) == 0 && ray_interrupted()) {
+            err = ray_error("cancel", "interrupted");
+            break;
+        }
+        ray_t* k = ray_dict_keys(dicts[i]);
+        if (k->len == 0) continue;
+        ray_t* v = ray_dict_vals(dicts[i]);
+        non_empty_n++;
+
+        bool aligned = false;
+        if (k->len == first_len) {
+            ray_t* same = ray_identical_fn(first_k, k);
+            if (same && !RAY_IS_ERR(same)) {
+                aligned = same->b8 != 0;
+                ray_release(same);
+            } else if (same) {
+                ray_error_free(same);
+            }
+        }
+        if (aligned) {
+            if (is_f64) {
+                const double* src = (const double*)ray_data(v);
+                for (int64_t j = 0; j < first_len; j++) acc_f64[j] += src[j];
+            } else {
+                const int64_t* src = (const int64_t*)ray_data(v);
+                for (int64_t j = 0; j < first_len; j++) {
+                    int64_t a = acc_i64[j], b = src[j];
+                    acc_i64[j] = (a == NULL_I64 || b == NULL_I64)
+                               ? NULL_I64
+                               : (int64_t)((uint64_t)a + (uint64_t)b);
+                }
+            }
+            aligned_hits++;
+            continue;
+        }
+
+        if (!slots) {
+            last = (int64_t*)ray_alloc_raw((size_t)cap * sizeof(*last));
+            if (is_f64) hits = (int64_t*)ray_alloc_raw((size_t)cap * sizeof(*hits));
+            if (!last || (is_f64 && !hits)) { err = ray_error("oom", NULL); break; }
+            memset(last, 0xff, (size_t)cap * sizeof(*last));
+            if (hits) memset(hits, 0, (size_t)cap * sizeof(*hits));
+            uint64_t init_cap = 16;
+            while (init_cap < (uint64_t)len * 2) init_cap <<= 1;
+            if (!sum_dict_rehash(&slots, &slot_cap, out_keys, len, init_cap)) {
+                /* Either OOM or duplicate key in first_k: fall back to pairwise fold. */
+                fallback = true;
+                break;
+            }
+        }
+
+        const int64_t* raw_keys = ray_data(k);
+        const int64_t* src_i64 = is_f64 ? NULL : (const int64_t*)ray_data(v);
+        const double* src_f64 = is_f64 ? (const double*)ray_data(v) : NULL;
+        for (int64_t j = 0; j < k->len; j++) {
+            int64_t key = key_type == RAY_SYM ? ray_read_sym(raw_keys, j, key_type, k->attrs)
+                                              : raw_keys[j];
+            uint64_t mask = slot_cap - 1;
+            uint64_t h = ray_hash_i64(key) & mask;
+            int64_t pos = -1;
+            while (slots[h] >= 0) {
+                if (out_keys[slots[h]] == key) { pos = slots[h]; break; }
+                h = (h + 1) & mask;
+            }
+            if (pos >= 0) {
+                if (last[pos] == i) { fallback = true; break; }
+                last[pos] = i;
+                if (is_f64) {
+                    hits[pos]++;
+                    acc_f64[pos] += src_f64[j];
+                } else {
+                    int64_t a = acc_i64[pos], b = src_i64[j];
+                    acc_i64[pos] = (a == NULL_I64 || b == NULL_I64)
+                                 ? NULL_I64
+                                 : (int64_t)((uint64_t)a + (uint64_t)b);
+                }
+            } else {
+                if (len == cap) {
+                    if (cap > INT64_MAX / 2) { err = ray_error("oom", NULL); break; }
+                    int64_t ncap = cap * 2;
+                    int64_t* nk = (int64_t*)sum_dict_grow_buf(out_keys, len, ncap, sizeof(*nk));
+                    if (!nk) { err = ray_error("oom", NULL); break; }
+                    out_keys = nk;
+                    if (is_f64) {
+                        double* na = (double*)sum_dict_grow_buf(acc_f64, len, ncap, sizeof(*na));
+                        int64_t* nh = (int64_t*)sum_dict_grow_buf(hits, len, ncap, sizeof(*nh));
+                        if (!na || !nh) {
+                            if (na) acc_f64 = na;
+                            if (nh) hits = nh;
+                            err = ray_error("oom", NULL);
+                            break;
+                        }
+                        acc_f64 = na;
+                        hits = nh;
+                        memset(hits + len, 0, (size_t)(ncap - len) * sizeof(*hits));
+                    } else {
+                        int64_t* na = (int64_t*)sum_dict_grow_buf(acc_i64, len, ncap, sizeof(*na));
+                        if (!na) { err = ray_error("oom", NULL); break; }
+                        acc_i64 = na;
+                    }
+                    int64_t* nl = (int64_t*)sum_dict_grow_buf(last, len, ncap, sizeof(*nl));
+                    if (!nl) { err = ray_error("oom", NULL); break; }
+                    last = nl;
+                    memset(last + len, 0xff, (size_t)(ncap - len) * sizeof(*last));
+                    cap = ncap;
+                }
+                if ((uint64_t)(len + 1) * 2 > slot_cap) {
+                    if (slot_cap > ((uint64_t)1 << 62) ||
+                        !sum_dict_rehash(&slots, &slot_cap, out_keys, len, slot_cap * 2)) {
+                        err = ray_error("oom", NULL);
+                        break;
+                    }
+                    mask = slot_cap - 1;
+                    h = ray_hash_i64(key) & mask;
+                    while (slots[h] >= 0) h = (h + 1) & mask;
+                }
+                pos = len++;
+                out_keys[pos] = key;
+                if (key == (key_type == RAY_SYM ? 0 : NULL_I64)) has_null_key = true;
+                slots[h] = pos;
+                last[pos] = i;
+                if (is_f64) {
+                    double val = src_f64[j];
+                    acc_f64[pos] = (val == 0.0) ? 0.0 : val;
+                    hits[pos] = 1;
+                } else {
+                    acc_i64[pos] = src_i64[j];
+                }
+            }
+        }
+    }
+
+    ray_t* res = NULL;
+    if (!err && !fallback) {
+        if (is_f64) {
+            for (int64_t pos = 0; pos < len; pos++) {
+                int64_t seen_total = hits ? (hits[pos] + (pos < first_len ? aligned_hits : 0))
+                                          : aligned_hits;
+                if ((has_empty || seen_total < non_empty_n) && acc_f64[pos] == 0.0)
+                    acc_f64[pos] = 0.0;
+            }
+        }
+        ray_t* keys = key_type == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W64, len)
+                                          : ray_vec_new(RAY_I64, len);
+        if (!keys || RAY_IS_ERR(keys)) {
+            err = keys ? keys : ray_error("oom", NULL);
+        } else {
+            memcpy(ray_data(keys), out_keys, (size_t)len * sizeof(int64_t));
+            keys->len = len;
+            if (has_null_key) keys->attrs |= RAY_ATTR_HAS_NULLS;
+            ray_t* vals = NULL;
+            if (len == first_len && all_same_len && !has_empty) {
+                if (is_f64) {
+                    vals = ray_vec_from_raw(RAY_F64, acc_f64, len);
+                    if (vals && !RAY_IS_ERR(vals)) {
+                        for (int64_t pos = 0; pos < len; pos++) {
+                            if (acc_f64[pos] != acc_f64[pos]) {
+                                vals->attrs |= RAY_ATTR_HAS_NULLS;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    vals = ray_vec_from_raw(RAY_I64, acc_i64, len);
+                    if (vals && !RAY_IS_ERR(vals)) {
+                        for (int64_t pos = 0; pos < len; pos++) {
+                            if (acc_i64[pos] == NULL_I64) {
+                                vals->attrs |= RAY_ATTR_HAS_NULLS;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                vals = ray_list_new(len);
+                if (vals && !RAY_IS_ERR(vals)) {
+                    ray_t** dst = (ray_t**)ray_data(vals);
+                    vals->len = 0;
+                    for (int64_t pos = 0; pos < len; pos++) {
+                        ray_t* atom = is_f64 ? ray_f64(acc_f64[pos]) : ray_i64(acc_i64[pos]);
+                        if (!atom || RAY_IS_ERR(atom)) {
+                            err = atom ? atom : ray_error("oom", NULL);
+                            break;
+                        }
+                        dst[vals->len++] = atom;
+                    }
+                    if (err) { ray_release(vals); vals = NULL; }
+                }
+            }
+            if (!err && (!vals || RAY_IS_ERR(vals)))
+                err = vals ? vals : ray_error("oom", NULL);
+            if (err) ray_release(keys);
+            else res = ray_dict_new(keys, vals);
+        }
+    }
+
+    if (slots) ray_free_raw(slots);
+    if (hits) ray_free_raw(hits);
+    if (last) ray_free_raw(last);
+    if (acc_f64) ray_free_raw(acc_f64);
+    if (acc_i64) ray_free_raw(acc_i64);
+    ray_free_raw(out_keys);
+    return err ? err : res;
+}
+
 /* Fold scalar dictionary values by key. Missing inputs add I64 zero,
  * which can promote a value; within a gap, every further zero is redundant. */
 static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
     int64_t total = 0;
     int8_t type = 0;
+    int8_t val_type = 0;
     bool all_typed = true;
+    bool same_val_type = true;
     bool all_aligned = true;
     bool all_same_len = true;
     bool has_empty = false;
@@ -1090,6 +1378,8 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
             (k->type == RAY_SYM && ray_sym_vec_domain(k) != ray_sym_runtime_domain()))
             return NULL;
         if (!is_typed) all_typed = false;
+        else if (!val_type) val_type = v->type;
+        else if (v->type != val_type) same_val_type = false;
         if (!first_k) {
             first_k = k;
         } else {
@@ -1112,6 +1402,7 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
         total += k->len;
     }
     if (!total) return NULL;
+    if (all_aligned && !all_typed) return NULL;
     if (all_typed && all_aligned) {
         ray_t* acc = NULL;
         ray_t zero = {.type = -RAY_I64, .i64 = 0};
@@ -1139,6 +1430,10 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
         }
         ray_retain(first_k);
         return ray_dict_new(first_k, acc);
+    }
+    if (all_typed && same_val_type && (val_type == RAY_I64 || val_type == RAY_F64)) {
+        ray_t* u = sum_dict_typed_union(dicts, n, type, val_type, first_k, has_empty, all_same_len);
+        if (u) return u;
     }
     if (all_typed && all_same_len) {
         int64_t len = first_k->len;
@@ -1243,6 +1538,7 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
             if (acc) ray_release(acc);
         }
     }
+    if (all_typed && n <= 32) return NULL;
     ray_t* keys = type == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W64, total)
                                  : ray_vec_new(RAY_I64, total);
     if (!keys || RAY_IS_ERR(keys)) return keys ? keys : ray_error("oom", NULL);
@@ -2540,6 +2836,16 @@ static ray_t* wsum_dict(ray_t* a, ray_t* b) {
     ray_t* matches = aligned ? NULL : ray_dict_find_keys(bk, ak);
     if (!aligned && (!matches || RAY_IS_ERR(matches)))
         return matches ? matches : ray_error("oom", NULL);
+    if (typed && !aligned && bv->type != RAY_U8 && bv->type != RAY_BOOL) {
+        ray_t* bv_aligned = ray_at_fn(bv, matches);
+        ray_release(matches);
+        if (!bv_aligned || RAY_IS_ERR(bv_aligned))
+            return bv_aligned ? bv_aligned : ray_error("oom", NULL);
+        if (bv_aligned != bv) bv_aligned->attrs |= RAY_ATTR_HAS_NULLS;
+        ray_t* res = agg_pair_vec(av, bv_aligned, OP_WSUM);
+        ray_release(bv_aligned);
+        return res;
+    }
     const int64_t* mdata = matches ? (const int64_t*)ray_data(matches) : NULL;
     double sxy = 0.0;
     for (int64_t i = 0; i < an; i++) {
