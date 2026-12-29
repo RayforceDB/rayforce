@@ -5735,7 +5735,20 @@ body reads elementwise, a literal or a global, is read the same way when
 another output leaves the select to the evaluator: beside `(enlist v)`,
 `(h v)` with `h` bound to `(fn [x] (+ x V))` is `(+ v V)` written there, a
 value per row, where each row read the whole vector
-([#2754](https://github.com/RayforceDB/rayforce/issues/2754)). A vector
+([#2754](https://github.com/RayforceDB/rayforce/issues/2754)). How deep
+the vector sits in the output does not matter: with `v` `[1 2 3 4]`, `w`
+`[40 10 30 20]` and `Y` bound to `(fn [x y] y)`, beside `k: 7` under
+`where: (> w 20)`, `(sum (map Y v B))` with `B` `(+ 1 [1 2 3 4])` or a
+global `[2 3 4 5]` under 200 `(neg ...)` wrappers is `[6]` in two calls of
+`Y`, as under two wrappers, where from 62 wrappers on (63 around the
+global) it read every row, `[14]` in four calls
+([#3444](https://github.com/RayforceDB/rayforce/issues/3444)). A query
+nested deeper than the evaluator has room for raises `limit`. However many
+such vectors the outputs read, each is read so: from 16 in one output, or
+17 across the outputs, every output read every row, a shallow one beside
+them included. Over a
+parted table each is read partition by partition, as a column of it, so
+the columns no clause reads are not flattened first. A vector
 `reverse`, `asc`, `desc` or `distinct` makes counts as such a computed
 vector: `(+ v (reverse V))` under `where:` reads the kept rows of it, where
 it raised `length`. A helper reading a global vector elementwise answers

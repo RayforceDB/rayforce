@@ -62499,14 +62499,17 @@ static void row_globals_walk(ray_t* e, ray_t* tbl, bool elementwise, bool arms, 
                          elem, ne, other, no, cap, seen);
 }
 
-/* The row globals `e` reads only elementwise, into out[0..cap). */
-static int row_globals_of(ray_t* e, ray_t* tbl, ray_t** out, int cap, bool arms) {
-    ray_t* other[16];
+/* The row globals `e` reads only elementwise, into out[0..cap), `other`
+ * (cap more) the walk's room for those it reads otherwise.  *full when
+ * either filled up: more may have been left out. */
+static int row_globals_collect(ray_t* e, ray_t* tbl, ray_t** out, ray_t** other, int cap, bool arms,
+                               bool* full) {
     int ne = 0, no = 0;
     form_notes_t seen = { 0 };
     int helpers = arms && query_expr_has_helper(e) && query_expr_effect_free(e) ? ROW_ARG_CALLS : ROW_ARG_NONE;
-    row_globals_walk(e, tbl, false, arms, false, helpers, out, &ne, other, &no, cap < 16 ? cap : 16, &seen);
+    row_globals_walk(e, tbl, false, arms, false, helpers, out, &ne, other, &no, cap, &seen);
     form_notes_free(&seen);
+    *full = ne == cap || no == cap;
     int n = 0;
     for (int i = 0; i < ne; i++) {
         bool clash = false;
@@ -62514,6 +62517,12 @@ static int row_globals_of(ray_t* e, ray_t* tbl, ray_t** out, int cap, bool arms)
         if (!clash) out[n++] = out[i];
     }
     return n;
+}
+/* The row globals `e` reads only elementwise, into out[0..cap). */
+static int row_globals_of(ray_t* e, ray_t* tbl, ray_t** out, int cap, bool arms) {
+    ray_t* other[16];
+    bool full;
+    return row_globals_collect(e, tbl, out, other, cap < 16 ? cap : 16, arms, &full);
 }
 
 /* Each read of the vector vecs[i] (a name bound to it, or the value
@@ -72513,9 +72522,12 @@ static ray_t* select_plan_row_globals(ray_t* dict, ray_t* tbl) {
  * which the where: filters, and each output reading its column.  NULL when
  * no output reads one. */
 /* Does `e` read a vector as long as the table (row_global_value), outside
- * a quoted form?  The cheap test before the walk that types the arms. */
+ * a quoted form?  The cheap test before the walk that types the arms, so it
+ * may only say no where the walk would find none: past its depth it cannot
+ * tell, and leaves the answer to the walk (#3444). */
 static bool fallback_reads_row_vec(ray_t* e, ray_t* tbl, int depth) {
-    if (!e || depth > 64) return false;
+    if (!e) return false;
+    if (depth > 64) return true;
     if (row_global_value(e, tbl)) return true;
     if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 ||
         select_alias_skip_form(((ray_t**)ray_data(e))[0])) return false;
@@ -72680,6 +72692,57 @@ static bool fallback_late_arm(ray_t* v, ray_t* tbl, ray_t* dict, int64_t i, int6
     return *first_effect < i;
 }
 
+/* The vectors the fallback binds: in place while 16 hold them, in scratch
+ * that grows past that, so no count of them leaves any output unbound
+ * (#3444). */
+typedef struct {
+    ray_t** p;
+    int n, cap;
+    ray_t* hdr;
+    ray_t* local[32];
+} fallback_vecs_t;
+static void fallback_vecs_free(fallback_vecs_t* b) {
+    scratch_free(b->hdr);
+    b->hdr = NULL; b->p = NULL; b->n = b->cap = 0;
+}
+/* Room for `cap` (a power of 2 from 16 on) and as many again; what it held
+ * is dropped.  False on no memory. */
+static bool fallback_vecs_room(fallback_vecs_t* b, int cap) {
+    scratch_free(b->hdr);
+    b->hdr = NULL;
+    b->n = 0;
+    if (cap <= 16) { b->p = b->local; b->cap = 16; return true; }
+    b->p = (ray_t**)scratch_alloc(&b->hdr, 2 * (size_t)cap * sizeof(ray_t*));
+    b->cap = b->p ? cap : 0;
+    return b->p != NULL;
+}
+static bool fallback_vecs_push(fallback_vecs_t* b, ray_t* v) {
+    if (!b->p && !fallback_vecs_room(b, 16)) return false;
+    if (b->n == b->cap) {
+        if (b->cap > (1 << 26)) return false;
+        ray_t* hdr = NULL;
+        ray_t** p = (ray_t**)scratch_alloc(&hdr, 2 * (size_t)b->cap * sizeof(ray_t*));
+        if (!p) return false;
+        memcpy(p, b->p, (size_t)b->n * sizeof(ray_t*));
+        scratch_free(b->hdr);
+        b->hdr = hdr; b->p = p; b->cap *= 2;
+    }
+    b->p[b->n++] = v;
+    return true;
+}
+/* The vectors `v` reads only elementwise (row_globals_of, arms typed) into
+ * b->p[0..n), every one: a walk that fills its room is walked again with
+ * more.  -1 on no memory. */
+static int fallback_row_globals(ray_t* v, ray_t* tbl, fallback_vecs_t* b) {
+    for (int cap = 16;; cap *= 4) {
+        if (cap > (1 << 26) || !fallback_vecs_room(b, cap)) return -1;
+        bool full;
+        int n = row_globals_collect(v, tbl, b->p, b->p + b->cap, b->cap, true, &full);
+        if (!full) { b->n = n; return n; }
+    }
+}
+static ray_t* closure_part_vec(ray_t* v, ray_t* tbl, const uint64_t* keep);
+
 static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* dict, ray_t* tbl, unsigned plan) {
     ray_t* keys = ray_dict_keys(dict);
     ray_t* vals = ray_dict_vals(dict);
@@ -72687,8 +72750,7 @@ static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* di
         tbl->type != RAY_TABLE || ray_table_nrows(tbl) < 2) return NULL;
     const int64_t* rid = select_clause_ids();
     int64_t nd = ray_dict_len(dict);
-    ray_t* vecs[16];
-    int nv = 0;
+    fallback_vecs_t all = { 0 }, rv = { 0 };   /* every output's vectors; one output's */
     int64_t first_effect = -1;
     int64_t saved_reader = g_dotted_reader;
     for (int64_t i = 0; i < nd; i++) {
@@ -72706,40 +72768,62 @@ static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* di
             !fallback_reads_row_vec(v, tbl, 0)) {
             ray_release(v); g_dotted_reader = saved_reader; continue;
         }
-        ray_t* rg[16];
         g_row_globals_static = true;
-        int n = row_globals_of(v, tbl, rg, 16, true);
+        int n = fallback_row_globals(v, tbl, &rv);
         g_row_globals_static = false;
-        if (n && fallback_late_arm(v, tbl, dict, i, &first_effect)) n = 0;
+        if (n > 0 && fallback_late_arm(v, tbl, dict, i, &first_effect)) n = 0;
         g_dotted_reader = saved_reader;
         ray_release(v);   /* the vectors it holds are the globals' or the dict's */
-        /* at 16 more may have been left out: the select keeps its route */
-        if (n == 16) return NULL;
+        if (n < 0) { fallback_vecs_free(&rv); fallback_vecs_free(&all); return NULL; }
         for (int j = 0; j < n; j++) {
             bool seen = false;
-            for (int k = 0; k < nv; k++) seen |= vecs[k] == rg[j];
-            if (seen) continue;
-            if (nv == 16) return NULL;
-            vecs[nv++] = rg[j];
+            for (int k = 0; k < all.n; k++) seen |= all.p[k] == rv.p[j];
+            if (!seen && !fallback_vecs_push(&all, rv.p[j])) {
+                fallback_vecs_free(&rv); fallback_vecs_free(&all); return ray_error("oom", NULL);
+            }
         }
     }
-    if (nv == 0) return NULL;
-    ray_t* base = table_has_parted_columns(tbl) ? query_materialize_parted_table(tbl)
-                                                : (ray_retain(tbl), tbl);
-    if (!base || RAY_IS_ERR(base)) return base ? base : ray_error("oom", NULL);
+    fallback_vecs_free(&rv);
+    int nv = all.n;
+    ray_t** vecs = all.p;
+    if (nv == 0) { fallback_vecs_free(&all); return NULL; }
+    /* Each vector a column of the parted table cut into its partitions, so
+     * the where: still reads it partition by partition and leaves the
+     * table's other columns unread; flat only where one cannot be cut. */
+    bool parted = table_has_parted_columns(tbl);
+    ray_t* base = tbl;
+    ray_retain(base);
     /* Private ids (table/sym.h): no name a program writes, casts or evals
      * can read or shadow one.  Their slots are kept in kinds of 1 << 24:
      * 0 the free vectors (fv_subst), 1 to 5 and 7 the planner's hidden
      * names (#2361), 6 the if cells (#2462), and 8, these, which skip any
      * the table holds. */
-    int64_t names[16];
+    ray_t* names_hdr = NULL;
+    int64_t* names = (int64_t*)scratch_alloc(&names_hdr, (size_t)nv * sizeof(int64_t));
+    if (!names) { ray_release(base); fallback_vecs_free(&all); return ray_error("oom", NULL); }
     int64_t k = (int64_t)8 << 24;
     for (int i = 0; i < nv && base && !RAY_IS_ERR(base); i++) {
         while (tbl_has_col(base, ray_sym_private(k))) k++;
         names[i] = ray_sym_private(k++);
-        base = ray_table_add_col(base, names[i], vecs[i]);
+        ray_t* col = NULL;
+        if (parted && table_has_parted_columns(base)) {
+            col = closure_part_vec(vecs[i], base, NULL);
+            if (!col) {
+                ray_t* flat = query_materialize_parted_table(base);
+                ray_release(base);
+                base = flat;
+                if (!base || RAY_IS_ERR(base)) break;
+            }
+        }
+        if (!col) { ray_retain(vecs[i]); col = vecs[i]; }
+        if (RAY_IS_ERR(col)) { ray_release(base); base = col; break; }
+        base = ray_table_add_col(base, names[i], col);
+        ray_release(col);
     }
-    if (!base || RAY_IS_ERR(base)) return base ? base : ray_error("oom", NULL);
+    if (!base || RAY_IS_ERR(base)) {
+        scratch_free(names_hdr); fallback_vecs_free(&all);
+        return base ? base : ray_error("oom", NULL);
+    }
     ray_t* engine = dict;
     ray_retain(engine);
     for (int64_t i = 0; i < nd && engine && !RAY_IS_ERR(engine); i++) {
@@ -72757,24 +72841,34 @@ static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* di
             !fallback_reads_row_vec(v, tbl, 0)) {
             ray_release(v); g_dotted_reader = saved_reader; continue;
         }
-        ray_t* rg[16];
-        int64_t nm[16] = { 0 };   /* each is set: the first walk found every vector */
         g_row_globals_static = true;
-        int n = row_globals_of(v, tbl, rg, 16, true);
+        int n = fallback_row_globals(v, tbl, &rv);
         g_row_globals_static = false;
-        if (n && fallback_late_arm(v, tbl, dict, i, &first_effect)) n = 0;
-        if (n == 0) { ray_release(v); g_dotted_reader = saved_reader; continue; }
+        if (n > 0 && fallback_late_arm(v, tbl, dict, i, &first_effect)) n = 0;
+        if (n <= 0) {
+            ray_release(v); g_dotted_reader = saved_reader;
+            if (n == 0) continue;
+            ray_release(engine); engine = ray_error("oom", NULL); break;
+        }
+        /* each is set: the first walk found every vector */
+        ray_t* nm_hdr = NULL;
+        int64_t* nm = (int64_t*)scratch_calloc(&nm_hdr, (size_t)n * sizeof(int64_t));
+        if (!nm) { ray_release(v); g_dotted_reader = saved_reader; ray_release(engine); engine = ray_error("oom", NULL); break; }
         for (int j = 0; j < n; j++)
-            for (int q = 0; q < nv; q++) if (vecs[q] == rg[j]) nm[j] = names[q];
-        ray_t* x = row_globals_subst(v, tbl, rg, nm, n);
+            for (int q = 0; q < nv; q++) if (vecs[q] == rv.p[j]) nm[j] = names[q];
+        ray_t* x = row_globals_subst(v, tbl, rv.p, nm, n);
+        scratch_free(nm_hdr);
         g_dotted_reader = saved_reader;
         ray_release(v);
         if (!x || RAY_IS_ERR(x)) { ray_release(engine); engine = x ? x : ray_error("oom", NULL); break; }
         engine = query_dict_upsert_key(engine, ray_sym(kid), x);
         ray_release(x);
     }
+    fallback_vecs_free(&rv);
+    scratch_free(names_hdr);
     if (engine && !RAY_IS_ERR(engine))
         engine = query_dict_upsert_key(engine, ray_sym(rid[0]), base);
+    fallback_vecs_free(&all);
     ray_release(base);
     return engine ? engine : ray_error("oom", NULL);
 }
