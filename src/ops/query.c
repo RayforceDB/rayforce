@@ -38664,6 +38664,25 @@ static int64_t opaque_walk_form(ray_t* e, int64_t at, void* arg) {
     return r;
 }
 
+/* A helper left as a call with aggregate-only arguments (#3348). */
+static bool select_opaque_helper(ray_t* a, ray_t* tbl) {
+    if (!a || a->type != RAY_LIST || a->len < 2 || (a->attrs & ATTR_QUOTED)) return false;
+    ray_t** as = (ray_t**)ray_data(a);
+    ray_t* h = as[0];
+    if (!head_calls_user_fn(h) || (h->type == RAY_LIST && !key_literal_is_fn(h)) ||
+        (h->type == -RAY_SYM && (query_head_bound(h->i64) || query_head_col_hides(tbl, h->i64))))
+        return false;
+    opaque_walk_t w = { .tbl = tbl };
+    int64_t r = 0;
+    for (int64_t i = 1; i < a->len && !w.fail; i++) r |= opaque_walk(&w, as[i], OPAQUE_EW);
+    if (w.hdr) scratch_free(w.hdr);
+    /* Out of stack the query raises limit (query_stack_spent); out of
+     * memory it is not decided here either. */
+    if (w.fail || (r & OPAQUE_READS) || !(r & OPAQUE_REDUCES)) return false;
+    /* A pure helper is written in place (#3341 keeps that route). */
+    return !query_expr_effect_free_over(a, tbl);
+}
+
 /* Keyless (agg (E (sum v))): a helper left as a call, given an argument
  * that reduces the kept rows and reads none outside an aggregate (#3348).
  * Like (sum (E)), E runs once, even over no row, on the inner values over
@@ -38675,26 +38694,11 @@ static int64_t opaque_walk_form(ray_t* e, int64_t at, void* arg) {
 static bool select_opaque_call(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
     ray_t** es = (ray_t**)ray_data(e);
-    ray_t* a = es[1];
-    if (!a || a->type != RAY_LIST || a->len < 2 || (a->attrs & ATTR_QUOTED)) return false;
-    ray_t** as = (ray_t**)ray_data(a);
-    ray_t* h = as[0];
-    if (!head_calls_user_fn(h) || (h->type == RAY_LIST && !key_literal_is_fn(h)) ||
-        (h->type == -RAY_SYM && (query_head_bound(h->i64) || query_head_col_hides(tbl, h->i64))))
-        return false;
-    if (es[0]->type != -RAY_SYM || (es[0]->attrs & ATTR_QUOTED) || query_head_bound(es[0]->i64) ||
-        query_head_col_hides(tbl, es[0]->i64) ||
+    if (!es[1] || es[1]->type != RAY_LIST || !es[0] || es[0]->type != -RAY_SYM ||
+        (es[0]->attrs & ATTR_QUOTED) || query_head_bound(es[0]->i64) || query_head_col_hides(tbl, es[0]->i64) ||
         (update_spread_kind(e, NULL) != 1 && !select_agg_keeps_value(resolve_agg_opcode(es[0]->i64))))
         return false;
-    opaque_walk_t w = { .tbl = tbl };
-    int64_t r = 0;
-    for (int64_t i = 1; i < a->len && !w.fail; i++) r |= opaque_walk(&w, as[i], OPAQUE_EW);
-    if (w.hdr) scratch_free(w.hdr);
-    /* Out of stack the query raises limit (query_stack_spent); out of
-     * memory it is not decided here either. */
-    if (w.fail || (r & OPAQUE_READS) || !(r & OPAQUE_REDUCES)) return false;
-    /* A pure helper is written in place (#3341 keeps that route). */
-    return !query_expr_effect_free_over(a, tbl);
+    return select_opaque_helper(es[1], tbl);
 }
 
 /* Borrow x. Collections keep the direct builtin. An average needs just
@@ -38994,6 +38998,56 @@ static int64_t select_arith_walk(ray_t* e, int64_t arithmetic, void* arg) {
     return flags;
 }
 
+/* #3375. Follow arithmetic only, stopping at each helper. Require at
+ * least one #3348 call and reject the entire expression if another operand
+ * needs its own row or call rules. Leave evaluation order to the evaluator. */
+enum { OPAQUE_HELPER = 1, OPAQUE_BLOCKED = 2 };
+static int64_t select_opaque_arith_walk(ray_t* e, int64_t root, void* arg) {
+    ray_t* tbl = arg;
+    if (!e || walk_short()) return OPAQUE_BLOCKED;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) {
+        opaque_walk_t w = { .tbl = tbl };
+        return e->type < 0 && (e->type != -RAY_SYM || !opaque_sym_reads(&w, e, true)) ? 0 : OPAQUE_BLOCKED;
+    }
+    if (edge_skip_call(e)) {
+        /* (first v) the whole-column walk swapped a head into: judged as
+         * written, as before the swap */
+        ray_t* u = edge_skip_unwrap(e, 0);
+        int64_t r = u && u != e ? select_opaque_arith_walk(u, root, arg) : OPAQUE_BLOCKED;
+        if (u) ray_release(u);
+        return r;
+    }
+    ray_t** es = ray_data(e);
+    ray_t* fn = fv_head_builtin(e, tbl);
+    if (!fn) return !root && select_opaque_helper(e, tbl) ? OPAQUE_HELPER : OPAQUE_BLOCKED;
+    if (query_head_bound(es[0]->i64)) return OPAQUE_BLOCKED;
+    const void* fp = (const void*)(uintptr_t)fn->i64;
+    if (sum_arg_scope(SUM_OUTPUT, fp, 1, e->len) != SUM_OPERAND) {
+        /* A sibling reduction runs once here, so it must have no effect,
+         * a callback handed to map or another builtin included. Judge
+         * (sum (first v)) as written, before the walk swapped first. */
+        if (root || !is_agg_expr(e)) return OPAQUE_BLOCKED;
+        ray_t* u = edge_skip_unwrap(e, 0);
+        int64_t r = !u || query_expr_has_helper(u) || !query_expr_effect_free_over(u, tbl) ||
+                    (select_arith_walk(u, false, tbl) & ROW_ENLIST) ? OPAQUE_BLOCKED : 0;
+        if (u) ray_release(u);
+        return r;
+    }
+    int64_t flags = 0;
+    for (int64_t i = 1; i < e->len && !(flags & OPAQUE_BLOCKED); i++)
+        flags |= form_shared(es[i]) ? form_once(es[i], tbl, 0, select_opaque_arith_walk, tbl)
+                                    : select_opaque_arith_walk(es[i], 0, tbl);
+    return flags;
+}
+
+static bool select_opaque_reduction(ray_t* e, ray_t* tbl) {
+    if (select_opaque_call(e, tbl)) return true;
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = ray_data(e);
+    return es[1] && es[1]->type == RAY_LIST && agg_kernel_of_fn(fv_head_builtin(e, tbl)) == OP_SUM &&
+           !query_head_bound(es[0]->i64) && select_opaque_arith_walk(es[1], 1, tbl) == OPAQUE_HELPER;
+}
+
 /* #3340. Every other outer reducer but sum (#3325) reads the retained
  * value once per kept row too, when an inner reduction reads a column.
  * One of a literal alone keeps the per-row pass: (count 'ab) is 1 there
@@ -39277,7 +39331,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             goto emit;
         }
 
-        bool opaque = select_opaque_call(val_expr, tbl);
+        bool opaque = select_opaque_reduction(val_expr, tbl);
         if (opaque || select_arith_spread(val_expr, tbl)) {
             agg_value = select_reduce_whole(val_expr, tbl, nrows, 0, opaque, false);
             if (!agg_value || RAY_IS_ERR(agg_value)) {
@@ -43874,7 +43928,7 @@ static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
     ray_t* expanded = query_inline_helpers(expr, c->tbl);
     /* In (+ v (sum (E))) the sum reaches us alone, before the scatter. */
     ray_t* v = !expanded || RAY_IS_ERR(expanded) ? expanded
-             : c->output == SUM_OPERAND && (select_nullary_op(expanded, c->tbl) || select_opaque_call(expanded, c->tbl))
+             : c->output == SUM_OPERAND && (select_nullary_op(expanded, c->tbl) || select_opaque_reduction(expanded, c->tbl))
              ? eval_agg_whole_column(expanded, c->tbl, SUM_OPERAND)
              : eval_whole_edge_skip(expanded, c->tbl);
     if (expanded && !RAY_IS_ERR(expanded)) ray_release(expanded);
@@ -48798,7 +48852,7 @@ static int64_t eval_agg_scan_form(ray_t* e, ray_t* tbl, sum_scope_t output) {
                eval_agg_kind(e, tbl) == 3) {
         return EVAL_AGG_QUOTED;
     } else if (output == SUM_OPERAND && ((fp && (f->attrs & RAY_FN_AGGR) && select_nullary_op(e, tbl)) ||
-                                         select_opaque_call(e, tbl))) {
+                                         select_opaque_reduction(e, tbl))) {
         return EVAL_AGG_HELPER;
     }
     for (int64_t i = 0; i < e->len; i++)
@@ -49364,8 +49418,10 @@ static ray_t* eval_agg_text_form(ray_t* e, eval_agg_ctx_t* c, bool count_rows, s
     /* avg has no eval_agg_kind. Only wrap it here for an opaque operand. */
     if (scope == SUM_OPERAND && select_nullary_op(e, c->tbl))
         return eval_agg_form(e, kind, es[1], c, EVAL_AGG_OPAQUE);
-    if (kind && scope == SUM_OPERAND && select_opaque_call(e, c->tbl)) {
-        ray_t* x = eval_agg_opaque_args(es[1], c);
+    if (kind && scope == SUM_OPERAND && select_opaque_reduction(e, c->tbl)) {
+        /* #3375: arithmetic on such a call is written as an argument is */
+        ray_t* x = select_opaque_call(e, c->tbl) ? eval_agg_opaque_args(es[1], c)
+                                                 : eval_agg_text_at(es[1], c, false, SUM_BLOCKED);
         if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
         ray_t* out = eval_agg_form(e, kind, x, c, EVAL_AGG_OPAQUE | EVAL_AGG_OPAQUE_CALL);
         ray_release(x);
@@ -59306,7 +59362,7 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
         select_nested_output_kind(src, tbl, plan, kid) == NESTED_ROWS &&
         (src == e || select_nested_kind(e, tbl) == NESTED_ROWS))
         return nested_row_sum(((ray_t**)ray_data(e))[1], tbl, nrows);   /* not-a-table */
-    bool opaque = !computed && select_opaque_call(e, tbl);
+    bool opaque = !computed && select_opaque_reduction(e, tbl);
     bool nullary = !computed && !opaque && select_nullary_op(e, tbl);
     if (!computed && !opaque && !nullary && !select_arith_spread(src, tbl) &&
         (!select_nested_output(src, tbl, plan, kid) || (src != e && !select_nested_spread(e, tbl)))) {
@@ -59328,7 +59384,7 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
     return select_reduce_whole(e, tbl, nrows, computed, opaque, nullary);
 }
 
-/* `opaque`: select_opaque_call(e), and `nullary`: select_nullary_op(e),
+/* `opaque`: select_opaque_reduction(e), and `nullary`: select_nullary_op(e),
  * as the caller classified them before the argument runs. */
 static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t computed, bool opaque,
                                   bool nullary) {
@@ -66324,6 +66380,7 @@ typedef struct {
     int      n, cap;
     int64_t  next;     /* the first k scalar_agg_bind_id has not tried */
     bool     row_arith; /* constructor in arithmetic reading a column */
+    bool     opaque;   /* inside arithmetic on an opaque helper call (#3375) */
     bool     local;    /* a local hides an output (#3153): preserve sibling shapes */
     ray_t*   ix[SCALAR_AGG_BIND_INLINE];
     int64_t  in[SCALAR_AGG_BIND_INLINE];
@@ -66338,6 +66395,7 @@ static void scalar_agg_binds_init(scalar_agg_binds_t* b) {
     b->cap = SCALAR_AGG_BIND_INLINE;
     b->next = 0;
     b->local = false;
+    b->opaque = false;
 }
 
 static void scalar_agg_binds_free(scalar_agg_binds_t* b) {
@@ -66419,6 +66477,7 @@ static ray_t* scalar_agg_bind_walk(ray_t* e, ray_t* tbl, ray_t* outs, ray_t* val
                 if (!scalar_agg_binds_reserve(b)) return ray_error("oom", NULL);
                 int64_t id = scalar_agg_bind_id(b, tbl, b->n);   /* no name the query holds */
                 if (id < 0) return ray_error("oom", NULL);
+                b->nested[b->n] = b->opaque;
                 b->hx[b->n] = e;            /* borrowed from the query dict */
                 b->hn[b->n++] = id;
                 /* Validate in the usual order, but leave the aggregate to
@@ -66429,18 +66488,24 @@ static ray_t* scalar_agg_bind_walk(ray_t* e, ray_t* tbl, ray_t* outs, ray_t* val
             }
         }
     }
+    /* #3375. The outer sum spreads the one value of the arithmetic, so a
+     * sibling reduction in it keeps its own one value, as between
+     * reductions (#3325): (sum 1) there is 1, not the kept rows. */
+    bool opaque0 = b->opaque;
+    b->opaque = opaque0 || (e->len == 2 && select_opaque_reduction(e, tbl));
     ray_t* out = NULL;
     for (int64_t i = 0; i < e->len; i++) {
         ray_t* c = scalar_agg_bind_walk(el[i], tbl, outs, NULL, before, b);
-        if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
+        if (!c || RAY_IS_ERR(c)) { b->opaque = opaque0; if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c != el[i]) {
             out = ray_list_new((int32_t)e->len);
             for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append(out, el[j]);
         }
         if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, c);
         ray_release(c);
-        if (out && RAY_IS_ERR(out)) return out;
+        if (out && RAY_IS_ERR(out)) { b->opaque = opaque0; return out; }
     }
+    b->opaque = opaque0;
     if (!out) { ray_retain(e); return e; }
     out->attrs = e->attrs;
     return out;
@@ -66873,7 +66938,7 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
             ray_t* arg = kind ? ((ray_t**)ray_data(v))[1] : NULL;   /* not-a-table */
             bool nested = arg && arg->type == RAY_LIST && arg->len == 3;
             for (int h = start; h < b->n; h++)
-                b->nested[h] = nested;
+                b->nested[h] = nested || b->nested[h];
         }
         /* the select reads the rows outside its aggregates: an output, not
          * an aggregate, that names a column (the outputs are then one value
