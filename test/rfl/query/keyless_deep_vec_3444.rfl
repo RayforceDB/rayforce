@@ -1,0 +1,133 @@
+;; #3444. In a select without by: beside a literal output (k: 7), a vector
+;; as long as the table written in place inside an output, (map Y v B) with B
+;; the vector under many (neg ...), is read as a private column that where:
+;; filters.  The cheap test before that walk stopped looking at 64 levels and
+;; then said the output read no such vector: from 62 neg wrappers around a
+;; computed vector (63 around a global) the select handed Y every row, 14 in
+;; four calls where where: (> w 20) keeps two rows (6 in two).  Past its
+;; depth the test now leaves the answer to the walk.  Depths at most 64, and
+;; the bare (map Y v G), answer as before; a query nested deeper than the
+;; evaluator has room for raises limit.  However many vectors the outputs
+;; read, each is bound (16 or more no longer leave every output unbound), and
+;; over a parted table each is cut into its partitions, so the table's other
+;; columns are not flattened.
+;; The deep queries are written as text and parsed, as a file holding them
+;; reads them, so a failing line stays short.  Fixtures use /tmp/rf_test_deepvec3444_.
+(set t (table [v w] (list [1 2 3 4] [40 10 30 20])))
+(set G [2 3 4 5])
+(set n 0)
+(set Y (fn [x y] (do (set n (+ n 1)) y)))
+;; dv_neg: the text b under k (neg ...); dv_q: the select over it as text
+(set dv_neg (fn [k b] (do (set dv_s b) (set dv_i 0) (while (< dv_i k) (do (set dv_s (format "(neg %)" dv_s)) (set dv_i (+ dv_i 1)))) dv_s)))
+(set dv_q (fn [b p] (format "(do (set n 0) (list (at (select {r: (sum (map Y v %)) k: 7 from: t where: %}) 'r) n))" b p)))
+(set dv_run (fn [k b p] (eval (parse (dv_q (dv_neg k b) p)))))
+(set B "(+ 1 [1 2 3 4])")
+
+;; written out: rows 0 and 2 kept, 2 + 4, the sign the parity of the wrappers
+(do (set n 0) (list (at (select {r: (sum (map Y v (+ 1 [1 2 3 4]))) k: 7 from: t where: (> w 20)}) 'r) n)) -- (list [6] 2)
+(do (set n 0) (list (at (select {r: (sum (map Y v (neg (+ 1 [1 2 3 4])))) k: 7 from: t where: (> w 20)}) 'r) n)) -- (list [-6] 2)
+(do (set n 0) (list (at (select {r: (sum (map Y v (neg (neg (+ 1 [1 2 3 4]))))) k: 7 from: t where: (> w 20)}) 'r) n)) -- (list [6] 2)
+;; the text builder reads as the written query
+(dv_neg 2 "G") -- "(neg (neg G))"
+(dv_run 2 B "(> w 20)") -- (list [6] 2)
+(dv_run 40 B "(> w 20)") -- (list [6] 2)
+(dv_run 61 B "(> w 20)") -- (list [-6] 2)
+(dv_run 62 B "(> w 20)") -- (list [6] 2)
+(dv_run 63 B "(> w 20)") -- (list [-6] 2)
+(dv_run 64 B "(> w 20)") -- (list [6] 2)
+(dv_run 65 B "(> w 20)") -- (list [-6] 2)
+(dv_run 200 B "(> w 20)") -- (list [6] 2)
+;; a global vector under the wrappers
+(do (set n 0) (list (at (select {r: (sum (map Y v (neg G))) k: 7 from: t where: (> w 20)}) 'r) n)) -- (list [-6] 2)
+(dv_run 62 "G" "(> w 20)") -- (list [6] 2)
+(dv_run 63 "G" "(> w 20)") -- (list [-6] 2)
+(dv_run 64 "G" "(> w 20)") -- (list [6] 2)
+(dv_run 65 "G" "(> w 20)") -- (list [-6] 2)
+(dv_run 200 "G" "(> w 20)") -- (list [6] 2)
+;; a quoted vector literal under the wrappers reads as a shallow one
+(do (set n 0) (list (at (select {r: (sum (map Y v (neg (neg (quote [2 3 4 5]))))) k: 7 from: t where: (> w 20)}) 'r) n)) -- (list [6] 2)
+(dv_run 200 "(quote [2 3 4 5])" "(> w 20)") -- (list [6] 2)
+;; the bare global keeps the reading it had before #3444 (every row);
+;; this pins only that the change leaves it alone
+(do (set n 0) (list (at (select {r: (sum (map Y v G)) k: 7 from: t where: (> w 20)}) 'r) n)) -- (list [14] 4)
+;; rows 1 and 3, no row and every row, noncontiguous rows, at an even and an odd depth
+(dv_run 200 B "(< w 25)") -- (list [8] 2)
+(dv_run 200 B "(> w 100)") -- (list [0] 0)
+(dv_run 200 B "(> w 0)") -- (list [14] 4)
+(dv_run 200 B "(in w [40 30])") -- (list [6] 2)
+(dv_run 199 B "(< w 25)") -- (list [-8] 2)
+(dv_run 199 B "(> w 100)") -- (list [0] 0)
+(dv_run 199 B "(> w 0)") -- (list [-14] 4)
+(dv_run 199 B "(in w [40 30])") -- (list [-6] 2)
+(dv_run 200 "G" "(< w 25)") -- (list [8] 2)
+(dv_run 200 "G" "(> w 100)") -- (list [0] 0)
+(dv_run 200 "G" "(> w 0)") -- (list [14] 4)
+;; the callback's arguments and their order are those of a shallow vector
+(set L (list))
+(set E (fn [x y] (do (set L (concat L (list (list x y)))) y)))
+(do (set L (list)) (list (at (select {r: (sum (map E v (neg (neg (+ 1 [1 2 3 4]))))) k: 7 from: t where: (> w 20)}) 'r) L)) -- (list [6] (list (list [1 3] 2) (list [1 3] 4)))
+(eval (parse (format "(do (set L (list)) (list (at (select {r: (sum (map E v %)) k: 7 from: t where: (> w 20)}) 'r) L))" (dv_neg 200 B)))) -- (list [6] (list (list [1 3] 2) (list [1 3] 4)))
+;; the same deep vector in two outputs, beside a deep atom reading none
+(set dv_two (fn [k] (format "(do (set n 0) (let s (select {r: (sum (map Y v %)) s: (sum (map Y w %)) c: (+ 0 %) k: 7 from: t where: (> w 20)})) (list (at s 'r) (at s 's) (first (at s 'c)) n))" (dv_neg k "G") (dv_neg k "G") (dv_neg k "7"))))
+(eval (parse (dv_two 120))) -- (list [6 6] [6 6] 7 4)
+(eval (parse (dv_two 200))) -- (list [6 6] [6 6] 7 4)
+;; deeper than the evaluator may have room for: the filtered answer or
+;; limit, never every row; much deeper, limit
+(in (format "%" (try (at (dv_run 310 B "(> w 20)") 0) (fn [e] (at e 'code)))) ["[6]" "limit"]) -- true
+(in (format "%" (try (at (dv_run 311 B "(> w 20)") 0) (fn [e] (at e 'code)))) ["[-6]" "limit"]) -- true
+(dv_run 600 B "(> w 20)") !- limit
+(dv_run 600 "G" "(> w 20)") !- limit
+
+;; Many vectors.  A shallow r beside an output reading 15, 16, 17 or 40
+;; literals under 100 wrappers: each read through the where:, where from 16
+;; on every output read every row (r [14] in four calls).
+(set Z (fn [x y] y))
+(set dv_lits (fn [m] (do (set dv_s "[2 3 4 5]") (set dv_i 1) (while (< dv_i m) (do (set dv_s (format "(+ [2 3 4 5] %)" dv_s)) (set dv_i (+ dv_i 1)))) dv_s)))
+(set dv_many (fn [m] (eval (parse (format "(do (set n 0) (let s (select {r: (sum (map Y v (neg (neg G)))) s: (sum (map Z w %)) k: 7 from: t where: (> w 20)})) (list (at s 'r) (at s 's) n))" (dv_neg 100 (dv_lits m)))))))
+(dv_many 15) -- (list [6] [90] 2)
+(dv_many 16) -- (list [6] [96] 2)
+(dv_many 17) -- (list [6] [102] 2)
+(dv_many 40) -- (list [6] [240] 2)
+;; ... and as many outputs, each its own literal beside G: from 17 together
+;; every output read every row
+(set dv_outs (fn [m] (do (set dv_s "") (set dv_i 0) (while (< dv_i m) (do (set dv_s (format "% s%: (sum (map Z w (neg (neg [2 3 4 %]))))" dv_s dv_i (+ 5 dv_i))) (set dv_i (+ dv_i 1)))) (eval (parse (format "(do (set n 0) (let s (select {r: (sum (map Y v (neg (neg G))))% k: 7 from: t where: (> w 20)})) (list (at s 'r) (sum (map (fn [c] (first (at s c))) (key (flip s)))) n))" dv_s))))))
+;; the sum is r, each s 6 and k 7
+(dv_outs 15) -- (list [6] 103 2)
+(dv_outs 16) -- (list [6] 109 2)
+(dv_outs 17) -- (list [6] 115 2)
+(dv_outs 20) -- (list [6] 133 2)
+
+;; over a compressed table: two calls, and no column decoded
+(.sys.exec "rm -rf /tmp/rf_test_deepvec3444_t /tmp/rf_test_deepvec3444_sym /tmp/rf_test_deepvec3444_p0 /tmp/rf_test_deepvec3444_p24")
+(set N 65536)
+(count (.db.splayed.set "/tmp/rf_test_deepvec3444_t/" (table [v w c] (list (til N) (til N) (til N))) "/tmp/rf_test_deepvec3444_sym" {compress: true})) -- 65536
+(set H (+ 1 (til N)))
+(set dv_comp (fn [k] (format "(do (set n 0) (list (at (select {r: (sum (map Y v %)) k: 7 from: T where: (< w 2)}) 'r) n (sum (map (fn [c] (at (.idx.info T c) 'materialized)) [v w c]))))" (dv_neg k "H"))))
+(set T (.db.splayed.get "/tmp/rf_test_deepvec3444_t/" "/tmp/rf_test_deepvec3444_sym"))
+(eval (parse (dv_comp 40))) -- (list [3] 2 0)
+(set T (.db.splayed.get "/tmp/rf_test_deepvec3444_t/" "/tmp/rf_test_deepvec3444_sym"))
+(eval (parse (dv_comp 200))) -- (list [3] 2 0)
+
+;; over a parted table: the vector cut into the partitions, so 24 columns
+;; the select does not read are not flattened before the where: (each
+;; 32768 rows, 6 MB of them); the query costs about what it does over a
+;; table without them, for the deep vector as for the shallow one
+(set PN 8192)
+(set dv_part (fn [root extra] (map (fn [p] (do (.db.splayed.set (format "%/2024.01.0%/t/" root (+ p 1)) (table (concat [v w] (take [c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23] extra)) (map (fn [i] (til PN)) (til (+ 2 extra)))) {compress: true}) 0)) (til 4))))
+(dv_part "/tmp/rf_test_deepvec3444_p0" 0) -- [0 0 0 0]
+(dv_part "/tmp/rf_test_deepvec3444_p24" 24) -- [0 0 0 0]
+(set P0 (.db.parted.get "/tmp/rf_test_deepvec3444_p0/" 't))
+(set P24 (.db.parted.get "/tmp/rf_test_deepvec3444_p24/" 't))
+(set GP (til (* 4 PN)))
+;; rows 0 and 1 of each partition: (0+1) + (8192+8193) + (16384+16385) + (24576+24577)
+(set dv_pq (fn [b P] (format "(do (set n 0) (let m (.mem.ts (select {r: (sum (map Y v %)) k: 7 from: % where: (< w 2)}))) (list (at (at m 'result) 'r) n (at m 'peak-live-bytes)))" b P)))
+(set dv_d0 (eval (parse (dv_pq (dv_neg 200 "GP") "P0"))))
+(set dv_d24 (eval (parse (dv_pq (dv_neg 200 "GP") "P24"))))
+(set dv_s0 (eval (parse (dv_pq "(neg (neg GP))" "P0"))))
+(set dv_s24 (eval (parse (dv_pq "(neg (neg GP))" "P24"))))
+(list (at dv_d24 0) (at dv_d24 1)) -- (list [98308] 8)
+(list (at dv_s24 0) (at dv_s24 1)) -- (list [98308] 8)
+(< (at dv_d24 2) (* 2 (at dv_d0 2))) -- true
+(< (at dv_s24 2) (* 2 (at dv_s0 2))) -- true
+(< (at dv_d24 2) 2000000) -- true
+(.sys.exec "rm -rf /tmp/rf_test_deepvec3444_t /tmp/rf_test_deepvec3444_sym /tmp/rf_test_deepvec3444_p0 /tmp/rf_test_deepvec3444_p24")
