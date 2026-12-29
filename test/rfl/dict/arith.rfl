@@ -311,3 +311,24 @@
 (set da_nondict_t2 (reverse (table [g s] (list da_nondict_g da_nondict_s2))))
 (select {x: (sum (+ s 1)) from: da_nondict_t2 by: g}) !- type
 (< (at (.mem.ts (try (select {x: (sum (+ s 1)) from: da_nondict_t2 by: g}) (fn [e] e))) 'alloc-count) 500) -- true
+
+;; Wide disjoint unions use the index even when width equals input count.
+(set da_short_values (take (value da_i16_a) 128))
+(set da_disjoint (map (fn [i] (dict (+ (til 128) (* i 128)) da_short_values)) (til 128)))
+(identical (sum da_disjoint) (fold + da_disjoint)) -- true
+(< (at (.mem.ts (sum da_disjoint)) 'alloc-count) 60000) -- true
+
+;; A shorter or boxed suffix must not force cell-by-cell work on the prefix.
+(set da_prefix (take (list da_i16_a) 100))
+(set da_short_tail (concat da_prefix (list da_i16_sh)))
+(identical (sum da_short_tail) (fold + da_short_tail)) -- true
+(< (at (.mem.ts (sum da_short_tail)) 'alloc-count) 7000) -- true
+(set da_float_tail (concat da_prefix (list (dict (key da_i16_a) (as 'F64 (value da_i16_a))) da_i16_sh)))
+(identical (sum da_float_tail) (fold + da_float_tail)) -- true
+(< (at (.mem.ts (sum da_float_tail)) 'alloc-count) 15000) -- true
+(set da_box_tail (concat da_prefix (list (dict (key da_i16_s) (as 'LIST (value da_i16_s))))))
+(identical (sum da_box_tail) (fold + da_box_tail)) -- true
+(< (at (.mem.ts (sum da_box_tail)) 'alloc-count) 15000) -- true
+(set da_indexed_tail (concat da_prefix (list da_ov_z da_i16_sh da_i16_s)))
+(identical (sum da_indexed_tail) (fold + da_indexed_tail)) -- true
+(< (at (.mem.ts (sum da_indexed_tail)) 'alloc-count) 25000) -- true

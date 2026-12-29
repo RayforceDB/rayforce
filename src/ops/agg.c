@@ -1338,6 +1338,21 @@ static ray_t* sum_dict_typed_union(ray_t** dicts, int64_t n, int8_t key_type, in
     return err ? err : res;
 }
 
+/* Continue an input-order fold, consuming the already accumulated value. */
+static ray_t* sum_dict_fold_tail(ray_t* acc, ray_t** dicts, int64_t first, int64_t n) {
+    for (int64_t i = first; i < n; i++) {
+        if ((i & 0xFFFF) == 0 && ray_interrupted()) {
+            ray_release(acc);
+            return ray_error("cancel", "interrupted");
+        }
+        ray_t* next = ray_add_fn(acc, dicts[i]);
+        ray_release(acc);
+        if (!next || RAY_IS_ERR(next)) return next ? next : ray_error("oom", NULL);
+        acc = next;
+    }
+    return acc;
+}
+
 /* Fold scalar dictionary values by key. Missing inputs add I64 zero,
  * which can promote a value; within a gap, every further zero is redundant. */
 static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
@@ -1385,7 +1400,6 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
         total += k->len;
     }
     if (!total) return NULL;
-    if (all_aligned && !all_typed) return NULL;
     if (all_typed && all_aligned) {
         ray_t* acc = NULL;
         bool leading_empty = false;
@@ -1433,7 +1447,9 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
         ray_t* u = sum_dict_typed_union(dicts, n, type, val_type, first_k, has_empty, all_same_len);
         if (u) return u;
     }
-    if (all_typed && all_same_len) {
+    ray_t* prefix = NULL;
+    int64_t prefix_end = 0;
+    if (val_type) {
         int64_t len = first_k->len;
         const int64_t* first_raw = ray_data(first_k);
         ray_sympos_t idx;
@@ -1483,6 +1499,11 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
                     continue;
                 }
                 ray_t* v = ray_dict_vals(dicts[i]);
+                if (!agg_numeric_flat_type(v->type) || k->len != len) {
+                    same_set = false;
+                    fail_i = i;
+                    break;
+                }
                 if (!acc) {
                     /* First non-empty dict IS first_k. */
                     if (leading_empty) {
@@ -1549,37 +1570,42 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
                 ray_retain(first_k);
                 return ray_dict_new(first_k, acc);
             }
-            if (!same_set && acc && fail_i >= 0 && (n - fail_i <= 32 || total / n >= n)) {
+            if (acc && (all_aligned || fail_i == n - 1)) {
+                /* Fixed keys do not grow the union. A single trailing
+                 * change also needs only one dictionary merge. */
                 ray_retain(first_k);
                 ray_t* cur = ray_dict_new(first_k, acc);
                 if (!cur || RAY_IS_ERR(cur)) return cur ? cur : ray_error("oom", NULL);
-                for (int64_t i = fail_i; i < n; i++) {
-                    if ((i & 0xFFFF) == 0 && ray_interrupted()) {
-                        ray_release(cur);
-                        return ray_error("cancel", "interrupted");
-                    }
-                    ray_t* next = ray_add_fn(cur, dicts[i]);
-                    ray_release(cur);
-                    if (!next || RAY_IS_ERR(next))
-                        return next ? next : ray_error("oom", NULL);
-                    cur = next;
-                }
-                return cur;
+                return sum_dict_fold_tail(cur, dicts, fail_i, n);
             }
-            if (acc) ray_release(acc);
+            if (acc) {
+                /* Seed the indexed union with the already folded prefix.
+                 * The next dictionary still applies missing-key zeroes at
+                 * its original position, including after a leading empty. */
+                prefix = acc;
+                prefix_end = fail_i;
+                for (int64_t i = 0; i < prefix_end; i++)
+                    total -= ray_dict_keys(dicts[i])->len;
+                total += len;
+            }
         }
     }
-    if (all_typed && (n <= 32 || total / n >= n)) return NULL;
+    if (!prefix && all_aligned) return NULL;
     ray_t* keys = type == RAY_SYM ? ray_sym_vec_new(RAY_SYM_W64, total)
                                  : ray_vec_new(RAY_I64, total);
-    if (!keys || RAY_IS_ERR(keys)) return keys ? keys : ray_error("oom", NULL);
+    if (!keys || RAY_IS_ERR(keys)) {
+        ray_release(prefix);
+        return keys ? keys : ray_error("oom", NULL);
+    }
     ray_t* vals = ray_list_new(total);
     if (!vals || RAY_IS_ERR(vals)) {
+        ray_release(prefix);
         ray_release(keys);
         return vals ? vals : ray_error("oom", NULL);
     }
     ray_sympos_t index;
     if (!ray_sympos_init(&index, total)) {
+        ray_release(prefix);
         ray_release(keys);
         ray_release(vals);
         return ray_error("oom", NULL);
@@ -1590,10 +1616,12 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
     ray_t zero = {.type = -RAY_I64, .i64 = 0};
     int64_t* output_keys = ray_data(keys);
     ray_t** output_vals = ray_data(vals);
-    for (int64_t i = 0; i < n && !err && !fallback; i++) {
+    int64_t start = prefix ? prefix_end - 1 : 0;
+    for (int64_t i = start; i < n && !err && !fallback; i++) {
         if (ray_interrupted()) { err = ray_error("cancel", "interrupted"); break; }
-        ray_t* k = ray_dict_keys(dicts[i]);
-        ray_t* v = ray_dict_vals(dicts[i]);
+        bool seed = prefix && i == start;
+        ray_t* k = seed ? first_k : ray_dict_keys(dicts[i]);
+        ray_t* v = seed ? prefix : ray_dict_vals(dicts[i]);
         const int64_t* raw_keys = ray_data(k);
         bool v_is_list = (v->type == RAY_LIST);
         ray_t** list_vals = v_is_list ? (ray_t**)ray_data(v) : NULL;
@@ -1615,7 +1643,7 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
             ray_t* next;
             if (pos < 0) {
                 pos = keys->len;
-                if (i) {
+                if (i && !seed) {
                     next = ray_add_fn(&zero, val);
                     if (alloc) ray_release(val);
                 } else if (alloc) {
@@ -1655,6 +1683,7 @@ static ray_t* sum_dict_indexed(ray_t** dicts, int64_t n) {
         output_vals[j] = next;
         ray_release(prev);
     }
+    ray_release(prefix);
     if (last) ray_free_raw(last);
     ray_sympos_free(&index);
     if (err || fallback) {
@@ -1691,19 +1720,8 @@ static ray_t* sum_dict_list(ray_t** e, int64_t n) {
     }
     ray_t* indexed = sum_dict_indexed(e, n);
     if (indexed) return indexed;
-    ray_t* acc = ray_add_fn(e[0], e[1]);
-    if (!acc || RAY_IS_ERR(acc)) return acc ? acc : ray_error("oom", NULL);
-    for (int64_t i = 2; i < n; i++) {
-        if ((i & 0xFFFF) == 0 && ray_interrupted()) {
-            ray_release(acc);
-            return ray_error("cancel", "interrupted");
-        }
-        ray_t* next = ray_add_fn(acc, e[i]);
-        ray_release(acc);
-        if (!next || RAY_IS_ERR(next)) return next ? next : ray_error("oom", NULL);
-        acc = next;
-    }
-    return acc;
+    ray_retain(e[0]);
+    return sum_dict_fold_tail(e[0], e, 1, n);
 }
 
 /* First cell of sum's LIST not a number.  A numeric vector cannot start a

@@ -73,6 +73,34 @@ static inline ray_t* tbl_cols(ray_t* tbl) {
     return tbl_slots(tbl)[1];
 }
 
+/* Track dictionary-free LIST columns in the existing column-list header.
+ * A clear bit means unknown or dictionary-bearing. Wider tables use the same
+ * fallback for columns outside the bitmap. */
+static void tbl_classify_list_col(ray_t* cols, int64_t idx, ray_t* col) {
+    if (idx >= 8 * (int64_t)sizeof(cols->aux)) return;
+    uint8_t mask = (uint8_t)(1u << (idx % 8));
+    cols->aux[idx / 8] &= (uint8_t)~mask;
+    if (col->type != RAY_LIST) return;
+    ray_t** cells = ray_data(col);
+    for (int64_t i = 0; i < col->len; i++)
+        if (cells[i] && cells[i]->type == RAY_DICT) return;
+    cols->aux[idx / 8] |= mask;
+}
+
+bool ray_table_list_col_excludes_dict(ray_t* tbl, int64_t sym, ray_t* col) {
+    if (!tbl_is_table(tbl) || !(tbl->attrs & RAY_ATTR_LIST_COLS_CLASSIFIED))
+        return false;
+    ray_t* cols = tbl_cols(tbl);
+    ray_t* schema = tbl_schema(tbl);
+    const int64_t* names = ray_data(schema);
+    ray_t** slots = ray_data(cols);
+    for (int64_t i = 0; i < schema->len && i < 8 * (int64_t)sizeof(cols->aux); i++) {
+        if (names[i] == sym)
+            return slots[i] == col && (cols->aux[i / 8] & (1u << (i % 8)));
+    }
+    return false;
+}
+
 bool ray_table_col_is_valid(ray_t* col) {
     if (!col || RAY_IS_ERR(col)) return false;
     return col->type == RAY_LIST ||
@@ -106,7 +134,7 @@ ray_t* ray_table_new(int64_t ncols) {
     if (!tbl) return ray_error("oom", "table_new(ncols=%lld)", (long long)ncols);
     if (RAY_IS_ERR(tbl)) return tbl;
     tbl->type  = RAY_TABLE;
-    tbl->attrs = 0;
+    tbl->attrs = RAY_ATTR_LIST_COLS_CLASSIFIED;
     tbl->len   = 2;
     memset(tbl->aux, 0, 16);
     memset(ray_data(tbl), 0, TBL_DATA_SIZE);
@@ -196,6 +224,8 @@ ray_t* ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec) {
     ray_release(col_vec);
     if (!new_cols || RAY_IS_ERR(new_cols)) { ray_release(tbl); return new_cols ? new_cols : ray_error("oom", NULL); }
     slots[1] = new_cols;
+    if (tbl->attrs & RAY_ATTR_LIST_COLS_CLASSIFIED)
+        tbl_classify_list_col(new_cols, new_cols->len - 1, col_vec);
 
     return tbl;
 }
@@ -457,6 +487,8 @@ ray_err_t ray_table_set_col_idx(ray_t* tbl, int64_t idx, ray_t* col_vec) {
     ray_retain(col_vec);
     ray_release(cv[idx]);
     cv[idx] = col_vec;
+    if (tbl->attrs & RAY_ATTR_LIST_COLS_CLASSIFIED)
+        tbl_classify_list_col(cols, idx, col_vec);
     return RAY_OK;
 }
 
@@ -558,8 +590,8 @@ ray_t* ray_table_cols_inplace(ray_t* tbl) {
     ray_t** cv = (ray_t**)ray_data(cols);
     for (int64_t i = 0; i < cols->len; i++)
         if (cv[i] && cv[i]->type == RAY_ENCCOL) return NULL;
-    /* the caller may replace column objects in place */
-    tbl->attrs &= (uint8_t)~RAY_ATTR_ORDER_NOTES;
+    /* The caller may mutate column objects or replace slots in place. */
+    tbl->attrs &= (uint8_t)~(RAY_ATTR_ORDER_NOTES | RAY_ATTR_LIST_COLS_CLASSIFIED);
     return cols;
 }
 

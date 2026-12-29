@@ -86,6 +86,9 @@ ray_t*  ray_table_get_col_enc_idx(ray_t* tbl, int64_t idx);
 ray_t*  ray_table_slot(ray_t* tbl, int64_t name_id);
 ray_t*  ray_table_slot_idx(ray_t* tbl, int64_t idx);
 
+/* True when the exact LIST slot was classified as dictionary-free. */
+bool ray_table_list_col_excludes_dict(ray_t* tbl, int64_t sym, ray_t* col);
+
 /* The first slot of `tbl`, which must be a RAY_TABLE, read inline from its
  * {schema, cols} payload (table.c), or NULL when it has no column: for a
  * check a hot route makes on every call. */
