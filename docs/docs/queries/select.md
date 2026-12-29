@@ -5412,13 +5412,34 @@ two rows and `0` when no rows remain or on an empty table, as `(sum 5)` does.
 row reads `20`. `(count (H))` still counts the kept rows, `4`, `2` or `0`,
 where `(count 5)` is `1`. `by:`, `update`, a helper whose body calls an
 aggregate (above), a helper giving a vector, and a helper with an effect or
-that the planner leaves as a call keep their rules. A helper giving text or a
-symbol is not covered yet: beside another output its outer aggregate is still
-lost, `(count (S)) k: 7` with `S` giving `"ab"` reads `[2 2 2 2]`. Until
+that the planner leaves as a call keep their rules. A helper giving text is
+not covered yet: beside another output its outer aggregate is still lost,
+`(count (S)) k: 7` with `S` giving `"ab"` reads `[2 2 2 2]`. Until
 2026-12, beside another output or under arithmetic, the outer aggregate was
 lost: `(sum (H)) k: 7` gave `[5 5 5 5]`, one row per kept row, `(count (H))`
 gave `[1 1 1 1]` and no kept row gave no row. For that per-row value, write
 the helper's call without the aggregate, `r: (H) k: 7`.
+
+A helper that takes no argument and whose body is a literal symbol, such as
+`(set P0 (fn [] 'abc))`, gives one aggregate row on every keyless spelling
+([#3370](https://github.com/RayforceDB/rayforce/issues/3370)): alone, beside
+`k: 7`, under arithmetic such as `(+ 0 (count (P0)))`, and in a comparison
+with a quoted symbol such as `(== (first (P0)) 'abc)`. Over the same `v`,
+`(count (P0))` counts the kept rows as `(count 'abc)` does: `4`, `2` with a
+`where:` keeping two rows, `0` when no rows remain or on an empty table.
+With `(set b 'abc)`, `(count b)` is still `1`, also in the same `select`:
+`{r: (+ (count (P0)) (count b)) k: 7 from: t}` gives `[5]` and `[7]`.
+`(first (P0))` and `(min (P0))` give the symbol `abc`, even when a column, an
+earlier output or a lambda is named `abc`, and a null symbol when no rows
+remain. The call runs once, after `from:` and `where:`, and no symbol is
+spread over the kept rows. A filter that rebinds `P0` is seen: its new value
+is reduced as the aggregate alone reduces it, and its error is raised. A body
+reading a global, such as `(fn [] g)`, keeps its route, and so does an output
+beside a source column, `r: (count (P0)) k: v`. Until 2026-12, beside `k: 7` or
+under arithmetic, `(count (P0))` gave `[1 1 1 1]`, `(first (P0))` gave
+`[abc abc abc abc]` and no kept row gave no row. For that per-row value,
+write `r: (P0) k: 7` for the symbol or `r: 1 k: 7` for the count, and
+`r: (== (P0) 'abc)` for the per-row comparison.
 
 A helper that reads a global holding a number, such as `(fn [] (neg abc))`
 with `(set abc 4)`, answers the same way, as the number the global holds when

@@ -12358,6 +12358,16 @@ static bool expr_names_output(ray_t* e, ray_t* outs, int depth);
 /* Start expr_names_output here to scan the full query nesting limit. */
 enum { QUERY_NAMES_DEPTH = 32 - QUERY_MAX_NEST };
 
+static bool keyless_sym_helper_agg(ray_t* e, ray_t* tbl);
+/* Is `a` (til n) of a literal n with the til builtin's own object at its
+ * head, as the count of an atom is written, (count b) as (count (til 1))
+ * (#3303)?  A vector known from its text. */
+static bool agg_arg_til_lit(ray_t* a) {
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len != 2) return false;
+    ray_t** as = (ray_t**)ray_data(a);
+    return as[0] && as[0]->type == RAY_UNARY && (ray_unary_fn)(uintptr_t)as[0]->i64 == ray_til_fn &&
+           as[1] && as[1]->type == -RAY_I64;
+}
 static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
                                 ray_t** hexprs, int64_t* hnames,
                                 int* n_hidden, int cap, int* ok, bool any_agg, ray_t* bound_keys) {
@@ -12371,8 +12381,15 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
             return expr;
         }
         ray_t** el = (ray_t**)ray_data(expr);
+        /* the split runs a symbol helper's aggregate as written, and the
+         * count of an atom beside it as the count pass wrote it (#3370) */
+        bool split = !bound_keys && g_agg_defer_on;
+        bool known = split && (keyless_sym_helper_agg(expr, tbl) || (ray_len(expr) == 2 && agg_arg_til_lit(el[1])));
         for (int64_t a = 1; a < ray_len(expr); a++)
-            if (expr_contains_agg(el[a]) || (!bound_keys && agg_arg_is_text(el[a]))) { *ok = 0; return NULL; }
+            if (expr_contains_agg(el[a]) || (!bound_keys && !known && agg_arg_is_text(el[a]))) {
+                *ok = 0;
+                return NULL;
+            }
         /* one an arm reads that is computed anyway, (sum c) of
          * (if (> (sum c) 1) (sum c) 0), is that slot: no second pass */
         if (g_agg_defer > 0 && query_inline_pure(expr, 0))
@@ -13388,7 +13405,11 @@ __attribute__((noinline))
 static void qt_free_agg(ray_t* e, qt_ctx_t* c) {
     if (!is_agg_expr(e)) return;
     ray_t** es = (ray_t**)ray_data(e);
-    for (int64_t a = 1; a < e->len; a++) if (!expr_reads_no_column(es[a], c->tbl)) return;
+    for (int64_t a = 1; a < e->len; a++)
+        if (!expr_reads_no_column(es[a], c->tbl)) {
+            if (!keyless_sym_helper_agg(e, c->tbl)) return;
+            break;
+        }
     qt_saw(c, QT_FREE_AGG);
 }
 
@@ -40141,6 +40162,38 @@ static ray_t* select_const_helper_aggs(ray_t* dict, ray_t* tbl) {
     return engine;
 }
 
+/* Is `e` a builtin count, first or min of a call (P) of a global helper
+ * that takes no argument and whose body is one literal symbol: (count
+ * (P0)) with P0 (fn [] 'abc), or (fn [] (quote abc)) while quote holds the
+ * builtin?  Its argument reads no column, yet runs a lambda, so
+ * expr_reads_no_column declines it.  The keyless split may still take the
+ * aggregate as one value standing for each kept row: its inner select runs
+ * the call as written, after from: and where:, so a filter that rebinds P
+ * meanwhile is seen (#3370).  The binding is only looked at, never run or
+ * kept.  A body reading a global, (fn [] g), keeps its route. */
+static bool keyless_sym_helper_agg(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0], *a = es[1];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64)) return false;
+    uint16_t op = resolve_agg_opcode(h->i64);
+    if (op != OP_COUNT && op != OP_FIRST && op != OP_MIN) return false;
+    if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len != 1) return false;
+    ray_t* p = ((ray_t**)ray_data(a))[0];
+    if (!p || p->type != -RAY_SYM || (p->attrs & ATTR_QUOTED) || query_head_bound(p->i64) ||
+        ray_env_has_lexical_local(p->i64) || ray_env_get_local(p->i64) || tbl_has_col(tbl, p->i64))
+        return false;
+    ray_t* fn = ray_env_get_global(p->i64);
+    if (!fn || RAY_IS_ERR(fn) || fn->type != RAY_LAMBDA) return false;
+    ray_t* ps = LAMBDA_PARAMS(fn);
+    ray_t* body = QBODY(fn);
+    if ((ps && ray_len(ps) != 0) || !body || body->type != RAY_LIST || body->len != 1) return false;
+    ray_t* x = ((ray_t**)ray_data(body))[0];
+    if (!x) return false;
+    if (x->type == -RAY_SYM) return (x->attrs & ATTR_QUOTED) != 0;
+    return quote_call_sym(x) >= 0 && !value_fn_head(((ray_t**)ray_data(x))[0]);
+}
+
 /* The original four binary operators also apply to other nested reducers
  * (#3325). Sum, count and prod share the full set (#3351). */
 static bool select_basic_arith(const void* fp) {
@@ -64708,6 +64761,32 @@ split_range_slots(ray_t** one, ray_t** rws, int n_rw, ray_t** hexprs, const int6
     return err;
 }
 
+/* Does `e`, the arithmetic over an output's aggregates, read no column
+ * once a quoted symbol naming no column of `tbl` is read as the literal
+ * it is there?  expr_reads_no_column takes 'abc for code when a global
+ * lambda is named abc; the select over the aggregates' row reads it as
+ * the symbol.  Every other part is judged as there.  `depth` bounds it. */
+static bool split_residual_reads_no_column(ray_t* e, ray_t* tbl, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM && (e->attrs & ATTR_QUOTED) && !ray_sym_is_dotted(e->i64))
+        return !tbl_has_col(tbl, e->i64);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return expr_reads_no_column(e, tbl);
+    ray_t** el = (ray_t**)ray_data(e);
+    if (!expr_reads_no_column(el[0], tbl)) return false;
+    for (int64_t i = 1; i < e->len; i++)
+        if (!split_residual_reads_no_column(el[i], tbl, depth + 1)) return false;
+    return true;
+}
+
+/* That, for an output one of whose aggregates, hexprs[h0..n), is a
+ * symbol helper's (keyless_sym_helper_agg, #3370): its comparison with
+ * the symbol, (== (first (P0)) 'abc), stays one value. */
+static bool split_sym_residual_one(ray_t* rw, ray_t* tbl, ray_t** hexprs, int h0, int n) {
+    bool sym = false;
+    for (int h = h0; h < n && !sym; h++) sym = keyless_sym_helper_agg(hexprs[h], tbl);
+    return sym && split_residual_reads_no_column(rw, tbl, 0);
+}
+
 /* `decided`: an if of the select was decided (split_decide_if), which so
  * reads its aggregates from the one row, as the select as written did. */
 static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
@@ -64790,7 +64869,7 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
             for (int64_t a = 1; a < ray_len(v); a++)
                 free_arg = free_arg && !expr_contains_agg(ae[a]) &&
                            expr_reads_no_column(ae[a], tbl) && !agg_arg_names_output(ae[a], tbl, keys, vals, i);
-            if (free_arg) plain_free = true;
+            if (free_arg || keyless_sym_helper_agg(v, tbl)) plain_free = true;
             aggs[n_agg++] = v;
             continue;
         }
@@ -64806,7 +64885,10 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
         if (!rw) { fits = false; break; }
         rws[n_rw] = rw; rw_kid[n_rw] = kid; n_rw++;
         /* outside its aggregates the output reads no row: one value */
-        if (!expr_reads_no_column(rw, tbl)) { fits = false; break; }
+        if (!expr_reads_no_column(rw, tbl) && !split_sym_residual_one(rw, tbl, hexprs, h0, n_hidden)) {
+            fits = false;
+            break;
+        }
         if (all_one) {
             bool one = split_output_one_value(v, keys, vals, i, tbl, 0, one_memo, NULL, &projections);
             one_memo[i] = one ? 1 : 2;
@@ -64818,7 +64900,7 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
             for (int64_t a = 1; a < ray_len(hexprs[h]); a++)
                 free_arg = free_arg && expr_reads_no_column(ae[a], tbl) &&
                            !expr_names_output(ae[a], keys, 0);
-            any_free = any_free || free_arg;
+            any_free = any_free || free_arg || keyless_sym_helper_agg(hexprs[h], tbl);
         }
     }
     form_notes_free(&projections);
@@ -89808,9 +89890,12 @@ by_dict_done:
                 /* Splitting a quoted argument out of a mixed select must
                  * not materialize a symbol per row (#3181). These reductions
                  * need only know whether any rows survive. Count the rows in
-                 * the same group and restore the literal in its result slot. */
+                 * the same group and restore the literal in its result slot.
+                 * So does the call of a helper whose body is that literal,
+                 * written in place here (keyless_sym_helper_agg, #3370). */
                 if ((op == OP_FIRST || op == OP_LAST || op == OP_MIN || op == OP_MAX) &&
-                    s_agg_ins[s_n_aggs]->opcode == OP_CONST && dag_quoted_sym(agg_elems[1]) >= 0) {
+                    s_agg_ins[s_n_aggs]->opcode == OP_CONST &&
+                    (dag_quoted_sym(agg_elems[1]) >= 0 || (!inner_arg && keyless_sym_helper_agg(val_expr, tbl)))) {
                     ray_op_ext_t* in = find_ext(g, agg_in_ids[s_n_aggs]);
                     if (in && in->literal && in->literal->type == -RAY_SYM && !RAY_ATOM_IS_NULL(in->literal)) {
                         compound_pos[n_sym_results] = s_n_aggs;
