@@ -184,3 +184,43 @@
 (at (select {r: (pcl_dbl9 v) from: pcl_t3}) 'r) -- [513 1025 1537]
 (set _ (select {r: (pcl_dbl9 v) from: pcl_big_i}))
 (< (at (.mem.ts (select {r: (pcl_dbl9 v) from: pcl_big_i})) 'alloc-count) 200) -- true
+
+;; 6. Regressions from review task:4925.
+;; Single-statement (do (let ...) ...) helper must keep eager outer arg checks.
+(set pcl_do_drop (fn [x y] (do (let a (+ x 1)) (+ a 1))))
+(at (select {r: (pcl_do_drop v (+ v [1 2])) from: pcl_t3}) 'r) -- [3 4 5]
+(update {r: (pcl_do_drop v (+ v [1 2])) from: pcl_t3}) !- length
+(select {v: v from: pcl_t3 where: (> (pcl_do_drop v (+ v [1 2])) 2)}) !- length
+
+;; Shape-invariant type folding must not discard a failing argument.
+(set pcl_type_drop (fn [x y] (if (in (type y) ['i64 'I64]) (+ x 1) (+ x 2))))
+(select {v: v from: pcl_t3 where: (> (pcl_type_drop v (+ v [1 2])) 2)}) !- length
+(at (select {r: (pcl_type_drop v (+ v [1 2])) from: pcl_t3}) 'r) -- [2 3 4]
+(set pcl_type_drop2 (fn [x y] (let z (+ x 0)) (if (in (type y) ['i64 'I64]) (+ z 1) (+ z 2))))
+(select {v: v from: pcl_t3 where: (> (pcl_type_drop2 v (+ v [1 2])) 2)}) !- length
+(update {r: (pcl_type_drop2 v (+ v [1 2])) from: pcl_t3}) !- length
+
+;; Invalid 3-arg (let z val body) in lowered helpers must raise arity.
+(set pcl_bad_let3 (fn [x] (let y (+ x 1)) (let z (+ y 1) (+ z y))))
+(select {r: (pcl_bad_let3 v) from: pcl_t3}) !- arity
+(update {r: (pcl_bad_let3 v) from: pcl_t3}) !- arity
+(select {v: v from: pcl_t3 where: (> (pcl_bad_let3 v) 1)}) !- arity
+(set pcl_bad_let3_clo (do (let k 1) (fn [x] (let z (+ x k) (+ z x)))))
+(select {r: (pcl_bad_let3_clo v) from: pcl_t3}) !- arity
+(update {r: (pcl_bad_let3_clo v) from: pcl_t3}) !- arity
+(select {v: v from: pcl_t3 where: (> (pcl_bad_let3_clo v) 1)}) !- arity
+
+;; Literal-bool if arms skip unreachable missing names; reachable missing names raise name.
+(set pcl_if_true_missing (fn [x] (let a (+ x 1)) (+ a (if true x missing))))
+(at (select {r: (pcl_if_true_missing v) from: pcl_t3}) 'r) -- [3 5 7]
+(set pcl_if_false_missing (fn [x] (let a (+ x 1)) (+ a (if false missing x))))
+(at (select {r: (pcl_if_false_missing v) from: pcl_t3}) 'r) -- [3 5 7]
+(set pcl_missing_free (fn [x] (let a (+ x 1)) (+ a missing)))
+(select {r: (pcl_missing_free v) from: pcl_t3}) !- name
+(update {r: (pcl_missing_free v) from: pcl_t3}) !- name
+(select {v: v from: pcl_t3 where: (> (pcl_missing_free v) 1)}) !- name
+
+;; Taken literal-bool if arm keeps unconditional-use bulk lowering.
+(set pcl_if_lit_bulk (fn [x] (let y (+ x 1)) (if true (* y 2) (abs y))))
+(set _ (select {r: (pcl_if_lit_bulk v) from: pcl_big_i}))
+(< (at (.mem.ts (select {r: (pcl_if_lit_bulk v) from: pcl_big_i})) 'alloc-count) 500) -- true
