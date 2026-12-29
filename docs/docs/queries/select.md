@@ -646,6 +646,14 @@ To keep the symbol while `quote` is rebound, write `'abc`. If a column named
 `abc` would hide it, write `(set s 'abc)` outside the query and use
 `r: (first s)`. A helper that returns a global symbol still returns that symbol.
 
+Rebinding `quote` does not change how a query filters a global vector in
+an inlined helper ([#3410](https://github.com/RayforceDB/rayforce/issues/3410)).
+With `v` equal to `[1 2 3 4]`, `A` set to `[10 20 30 40]` and `NA` defined
+as `(fn [] (neg A))`, `where: (> v 1)` leaves three values for
+`r: (count (NA))`. The result is `[3]` even beside `k: 7`. To count the
+whole vector, compute `(set n (count (NA)))` before the query and use
+`r: n` to repeat that count on each kept row.
+
 ### Whole-column projections
 
 A projection may be a whole-column verb — `distinct`, `asc`, `desc`,
