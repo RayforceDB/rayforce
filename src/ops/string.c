@@ -831,6 +831,7 @@ static void like_sel_task(const like_sel_ctx_t* c, uint32_t t) {
     uint8_t* lut = x->lut;
     uint32_t codes[RAY_MORSEL_ELEMS], pend[RAY_MORSEL_ELEMS];
     uint16_t keep[RAY_MORSEL_ELEMS];
+    uint8_t ans[RAY_MORSEL_ELEMS];
     for (int64_t seg = s0; seg < s1; seg++) {
         const uint32_t ls = (uint32_t)(seg - s0);
         const int64_t lo = seg * RAY_MORSEL_ELEMS;
@@ -868,29 +869,36 @@ static void like_sel_task(const like_sel_ctx_t* c, uint32_t t) {
             }
             continue;
         }
-        /* the entries not yet resolved, each once */
-        uint32_t k = 0;
+        /* each row's answer from the LUT, one load a row; a row whose
+         * entry is not resolved waits (2), and its entry, if no one has
+         * it yet, joins the batch */
+        uint32_t k = 0, nw = 0;
         for (uint32_t i = 0; i < cnt; i++) {
             const uint32_t sid = codes[i];
-            if (sid < dict_n && __atomic_load_n(&lut[sid], __ATOMIC_RELAXED) == 0) {
+            if (sid >= dict_n) { ans[i] = x->empty_match; continue; }
+            const uint8_t st = __atomic_load_n(&lut[sid], __ATOMIC_RELAXED);
+            if (st == 1 || st == 2) { ans[i] = (uint8_t)(st - 1); continue; }
+            if (st == 0) {
                 __atomic_store_n(&lut[sid], (uint8_t)LIKE_LUT_PENDING, __ATOMIC_RELAXED);
                 pend[k++] = sid;
             }
+            ans[i] = 2;
+            nw++;
         }
         if (k) like_sel_resolve(x, pend, k);
-        /* the rows that pass; an entry another worker has pending is
+        /* the rows that waited; an entry another worker has pending is
          * resolved here too (the same answer) */
+        for (uint32_t i = 0; nw && i < cnt; i++) {
+            if (ans[i] != 2) continue;
+            const uint8_t st = __atomic_load_n(&lut[codes[i]], __ATOMIC_RELAXED);
+            ans[i] = (st == 1 || st == 2) ? (uint8_t)(st - 1) : like_entry_match(x, codes[i]);
+            nw--;
+        }
+        /* the rows that pass */
         uint32_t kp = 0;
         for (uint32_t i = 0; i < cnt; i++) {
-            const uint32_t sid = codes[i];
-            uint8_t m;
-            if (sid >= dict_n) m = x->empty_match;
-            else {
-                const uint8_t st = __atomic_load_n(&lut[sid], __ATOMIC_RELAXED);
-                m = (st == 1 || st == 2) ? (uint8_t)(st - 1) : like_entry_match(x, sid);
-            }
             keep[kp] = lix ? lix[i] : (uint16_t)i;
-            kp += (uint32_t)(m ^ c->neg);
+            kp += (uint32_t)(ans[i] ^ c->neg);
         }
         rowsel_emit_list(sb, ls, keep, kp, n);
     }
@@ -1320,9 +1328,9 @@ ray_t* exec_like_selection(ray_graph_t* g, ray_op_t* op, ray_t* sel, bool* all_p
         const char* e = getenv("RAY_LIKE_SEL");
         if (e && e[0] == '0') return NULL;
     }
-    /* On one thread with no selection to walk, the BOOL path's per-entry
-     * table and count cost less than the per-row selection (20M rows, 1M
-     * distinct: 22 against 33 ms). */
+    /* With no worker and no selection to walk, the BOOL path's pass and
+     * count cost less than building the selection (a count over 20M rows
+     * of 1M distinct symbols: 84 against 90 ms). */
     const int64_t nrows = ray_table_nrows(g->table);
     const bool par = ray_pool_par_dispatch_ok(ray_pool_get(), nrows, LIKE_PAR_MIN_ROWS_SYM);
     if (nrows <= 0 || (!par && !sel)) return NULL;
