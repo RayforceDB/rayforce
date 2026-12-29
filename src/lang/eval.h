@@ -250,6 +250,10 @@ enum { PATHGETB_MAX = 16 };
  * (#2785).  Its compiled body binds every capture, as a body that calls
  * eval by its own name does. */
 #define RAY_FN_CAPALL    0x01
+/* A lambda created inside an export-based library file: unshadowed free
+ * names resolve to registered builtins before globals, without materializing
+ * builtins into closure captures. */
+#define RAY_FN_LIB_CLEAN 0x02
 
 #define LAMBDA_PARAMS(lam)    (((ray_t**)ray_data(lam))[0])
 #define LAMBDA_BODY(lam)      (((ray_t**)ray_data(lam))[1])   /* not-a-table */
@@ -445,12 +449,13 @@ extern _Thread_local uint64_t ray_eval_lists_for_test;
  * when the request made none).  Every entry point that parses and
  * evaluates text, or evaluates a received object, calls it. */
 void   ray_eval_request_end(void);
-/* The top-level forms of a script file: `list`, when it is the `do` the
- * parser wraps them in, has the decode cache trimmed between its forms as
- * a REPL line has after each (ray_enccol_cache_trim_form); NULL clears it.
- * A file is otherwise one statement, so the kept decodes and the text
- * keys' budget (ray_enccol_take_text_keys) would span all of it. */
-void   ray_eval_statement_forms(ray_t* list);
+/* Evaluate a flat RAY_LIST of top-level forms parsed from a file.  When any
+ * top-level form is (export ...), the file runs as an isolated library whose
+ * top-level lets stay private and whose unshadowed builtins resolve to their
+ * registered definitions, returning an export dict.  Otherwise it runs as a
+ * plain script file.  When trim_between_forms is true, the decode cache is
+ * trimmed between top-level forms (as for CLI script execution). */
+ray_t* ray_eval_file_forms(ray_t* forms, bool trim_between_forms);
 /* End a request's --query-mem scope (ray_query_mem_begin).  When the request
  * crossed the limit, the interrupt that stopped it is cleared and its result,
  * whatever it is, is released and a limit error returned; else `result`. */

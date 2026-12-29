@@ -2,6 +2,45 @@
 
 All numeric, logical, aggregation, ordering, generation, and higher-order operations available in Rayfall. Operations marked `FN_ATOMIC` auto-map over vectors element-wise.
 
+## Opt-in math library { #math-library }
+
+`stdlib/math.rfl` is an opt-in Rayfall library that is not loaded at startup
+and creates no global bindings on its own. Load it explicitly with `require`
+(cached per real path) or `load` (searches the working directory,
+`RAYFORCE_HOME`, and `RAYFORCE_PATH`):
+
+```lisp
+(set math (require "stdlib/math.rfl"))
+```
+
+The dictionary exports the Rayfall hyperbolic functions `sinh`, `cosh`, and
+`tanh`. They use the registered primitives even if application code has
+globally rebound those names (interpreted caller locals can still shadow
+uncaptured primitives under Rayfall's existing name-resolution rules). Call
+elementary builtins such as `sqrt` and `sin`
+directly to use their existing bulk query paths.
+
+The hyperbolic functions accept numeric atoms and vectors, return F64, and
+propagate nulls. Vector inputs use whole-vector arithmetic and return an F64
+vector of the same length. An out-of-range result is `0Nf`.
+
+| Function | Example | Result |
+|---|---|---|
+| `math.sinh` | `(math.sinh 0)` | `0.0` |
+| `math.cosh` | `(math.cosh [0 0Nl])` | `[1.0 0Nf]` |
+| `math.tanh` | `(math.tanh [-1000 0 1000])` | `[-1.0 0.0 1.0]` |
+
+For a shorter name within a scope, bind just the entry you use, or run
+`examples/rfl/math.rfl`:
+
+```lisp
+(do
+  (let sinh math.sinh)
+  (sinh 1.0))
+
+(select {r: (math.tanh v) from: (table [v] (enlist [-1000 0 1000]))})
+```
+
 ## Arithmetic
 
 Arithmetic operations work on scalars and auto-map element-wise over vectors. Numeric typed-vector calls and query expressions lower to morsel-based DAG kernels where available.

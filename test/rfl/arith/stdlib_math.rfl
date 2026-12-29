@@ -1,0 +1,97 @@
+;; Opt-in math library: nothing is loaded at startup or bound globally.
+(resolve 'sinh) -- null
+(resolve 'cosh) -- null
+(resolve 'tanh) -- null
+(resolve 'half-exp) -- null
+(resolve 'lift) -- null
+(resolve '.math) -- null
+
+;; Rebind globals and shadow a different primitive on the first require.
+(set math_original_exp exp)
+(set math_original_list list)
+(set exp neg)
+(set list (fn [a b c] (enlist 1 2 3)))
+(set math (do (let abs neg) (let dict (fn [k v] 42)) (require "stdlib/math.rfl")))
+(set list math_original_list)
+(< (abs (- (math.sinh 1.0) 1.1752011936438014)) 1e-14) -- true
+(set exp math_original_exp)
+(key math) -- ['sinh 'cosh 'tanh]
+(type math) -- 'DICT
+(identical (require "stdlib/math.rfl") math) -- true
+(set math_cached (require "stdlib/math.rfl"))
+(< (abs (- (math_cached.sinh 1.0) 1.1752011936438014)) 1e-14) -- true
+(type (load "stdlib/math.rfl")) -- 'DICT
+(resolve 'sinh) -- null
+(resolve 'cosh) -- null
+(resolve 'tanh) -- null
+(resolve 'half-exp) -- null
+(resolve 'lift) -- null
+(do (let sinh math.sinh) (sinh 0)) -- 0.0
+((fn [x] (math.sinh x)) 0.0) -- 0.0
+
+(math.sinh 0) -- 0.0
+(math.cosh 0) -- 1.0
+(math.tanh 0) -- 0.0
+(< (abs (- (math.sinh 1.0) 1.1752011936438014)) 1e-14) -- true
+(< (abs (- (math.cosh -1.0) 1.5430806348152437)) 1e-14) -- true
+(< (abs (- (math.tanh -1.0) -0.7615941559557649)) 1e-14) -- true
+(< (abs (- (math.sinh 1e-20) 1e-20)) 1e-35) -- true
+(< (abs (- (math.tanh -1e-20) -1e-20)) 1e-35) -- true
+(> (math.sinh 710.0) 1e308) -- true
+(> (math.cosh -710.0) 1e308) -- true
+(math.sinh 711.0) -- 0Nf
+(math.tanh [-1e300 0.0 1e300]) -- [-1.0 0.0 1.0]
+(math.sinh null) -- 0Nf
+(math.cosh [0 0Nl]) -- [1.0 0Nf]
+(type (math.tanh (as 'F64 []))) -- 'F64
+(count (math.sinh (as 'F64 []))) -- 0
+(type (math.sinh (as 'I64 []))) -- 'F64
+(count (math.cosh (as 'I64 []))) -- 0
+(type (math.cosh (as 'F64 []))) -- 'F64
+(count (math.tanh (as 'F64 []))) -- 0
+(try (math.sinh "1") (fn [e] e)) -- "expected a numeric atom or vector"
+
+;; Vector branches: all-small, all-large, all-saturated, mixed, nulls, overflow.
+(< (abs (- (math.sinh [-0.25 0.0 0.25]) [-0.2526123168081683 0.0 0.2526123168081683])) 1e-14) -- [true true true]
+(< (abs (- (math.sinh [-2.0 2.0]) [-3.626860407847019 3.626860407847019])) 1e-14) -- [true true]
+(math.tanh [-1000.0 1000.0]) -- [-1.0 1.0]
+(math.tanh [-0.25 0.0 0.25]) -- (as 'F64 (map (fn [x] (math.tanh x)) [-0.25 0.0 0.25]))
+(math.tanh [-2.0 2.0]) -- (as 'F64 (map (fn [x] (math.tanh x)) [-2.0 2.0]))
+(set math_mixed [-711.0 -710.0 -25.0 -1.0 -0.1 0.0 0.1 1.0 25.0 710.0 711.0 0Nf])
+(nil? (math.sinh math_mixed)) -- [true false false false false false false false false false true true]
+(nil? (math.cosh math_mixed)) -- [true false false false false false false false false false true true]
+(nil? (math.tanh math_mixed)) -- [false false false false false false false false false false false true]
+(last (math.tanh [-1e308 1e308])) -- 1.0
+(first (math.tanh [-1e308 1e308])) -- -1.0
+(math.sinh (as 'I32 [0 0Ni])) -- [0.0 0Nf]
+(math.cosh (as 'F32 [0.0 0Ne])) -- [1.0 0Nf]
+(math.tanh [true false]) -- (as 'F64 (list (math.tanh 1.0) 0.0))
+(math.tanh (as 'I32 [0 0Ni])) -- [0.0 0Nf]
+
+(set math_rows (table [v] (enlist [-1000 0 1000])))
+(at (select {r: (math.tanh v) from: math_rows}) 'r) -- [-1.0 0.0 1.0]
+(nil? (at (select {r: (math.sinh v) from: math_rows}) 'r)) -- [true false true]
+(nil? (at (select {r: (math.cosh v) from: math_rows}) 'r)) -- [true false true]
+
+;; Rebinding primitive globals does not affect the loaded library functions.
+(set math_sinh_at_one (math.sinh 1.0))
+(set math_saved_abs abs)
+(set math_saved_exp exp)
+(set math_saved_all all)
+(set math_saved_any any)
+(set exp neg)
+(set abs neg)
+(set all neg)
+(set any neg)
+(identical (math.sinh 1.0) math_sinh_at_one) -- true
+(identical (math.sinh [-2.0 0.0 2.0]) (as 'F64 (list (math.sinh -2.0) 0.0 (math.sinh 2.0)))) -- true
+(identical (math.tanh [-25.0 0.0 25.0]) [-1.0 0.0 1.0]) -- true
+(set abs math_saved_abs)
+(set exp math_saved_exp)
+(set all math_saved_all)
+(set any math_saved_any)
+
+;; Projection over a large column should not allocate per row.
+(set math_bulk_rows (table [v] (enlist (as 'F64 (til 10000)))))
+(set _ (select {r: (math.tanh v) from: math_bulk_rows}))
+(< (at (.mem.ts (select {r: (math.tanh v) from: math_bulk_rows})) 'alloc-count) 1000) -- true

@@ -1,0 +1,340 @@
+;; @requires: posix  (fixtures/checks run through a POSIX shell via .sys.exec)
+;; export.rfl — file-level `(export ...)` libraries: private top-level lets,
+;; alias dicts, isolated builtins, bulk query lowering, caching, and errors.
+(set exp_dir (format "/tmp/rfl_export_%" (get (.sys.info) 'pid)))
+(set exp_write (fn [name body] (.sys.exec (concat (concat (concat (concat "printf '%s\\n' " body) " > ") exp_dir) (concat "/" name)))))
+(.sys.exec (format "rm -rf % && mkdir -p %" exp_dir exp_dir))
+
+;; 1. Basic flat library: private helper stays hidden, public exports returned as dict.
+(exp_write "basic.rfl" "'(export [add2 mul2])' '(let helper (fn [x] (+ x 1)))' '(let add2 (fn [x] (helper (helper x))))' '(let mul2 (fn [x] (* 2 x)))'") -- 0
+(set exp_m (require (format "%/basic.rfl" exp_dir)))
+(type exp_m) -- 'DICT
+(key exp_m) -- ['add2 'mul2]
+(exp_m.add2 5) -- 7
+(exp_m.mul2 5) -- 10
+(resolve 'helper) -- null
+(resolve 'add2) -- null
+(resolve 'mul2) -- null
+
+;; 2. Multiple export forms (top and bottom), mixed vector + alias dict.
+(exp_write "multi.rfl" "'(export [a])' '(let a 10)' '(let inner_b 20)' '(let inner_c 30)' '(export [inner_b] {c: inner_c})'") -- 0
+(set exp_multi (require (format "%/multi.rfl" exp_dir)))
+(key exp_multi) -- ['a 'inner_b 'c]
+(exp_multi.a) !- type
+exp_multi.a -- 10
+exp_multi.inner_b -- 20
+exp_multi.c -- 30
+
+;; 3. Empty export specs return an empty dict.
+(exp_write "empty_vec.rfl" "'(export [])' '(let hidden 99)'") -- 0
+(set exp_ev (require (format "%/empty_vec.rfl" exp_dir)))
+(type exp_ev) -- 'DICT
+(count exp_ev) -- 0
+(resolve 'hidden) -- null
+
+(exp_write "empty_dict.rfl" "'(export {})' '(let hidden2 100)'") -- 0
+(set exp_ed (require (format "%/empty_dict.rfl" exp_dir)))
+(type exp_ed) -- 'DICT
+(count exp_ed) -- 0
+(resolve 'hidden2) -- null
+
+(exp_write "empty_both.rfl" "'(export [] {})'") -- 0
+(count (require (format "%/empty_both.rfl" exp_dir))) -- 0
+
+;; 4. Builtin auto-isolation: regular builtins and HOF arguments survive
+;;    caller global rebinding and caller local let-shadowing BEFORE load
+;;    AND rebinding AFTER load.
+(exp_write "iso.rfl" "'(export [calc map_abs add1 make_info apply1])' '(let calc (fn [x] (+ (abs x) (exp 0.0))))' '(let map_abs (fn [v] (map abs v)))' '(let add1 (fn [x] (+ (abs x) 1.0)))' '(let make_info (fn [x] (dict [v] (list (* x 2)))))' '(let apply1 (fn [cb x] (cb x)))'") -- 0
+(set exp_orig_exp exp)
+(set exp_orig_abs abs)
+(set exp_orig_plus +)
+(set exp_orig_mul *)
+(set exp_orig_dict dict)
+(set exp_orig_list list)
+(set exp_orig_map map)
+(set exp neg)
+(set abs neg)
+(set + -)
+(set * -)
+(set dict (fn [k v] 42))
+(set list (fn [x] 42))
+(set map (fn [f v] 42))
+(set exp_iso (do (let abs neg) (let dict (fn [k v] 99)) (require (format "%/iso.rfl" exp_dir))))
+(exp_iso.calc -5) -- 6.0
+(exp_iso.map_abs [-3 4 -5]) -- [3 4 5]
+(at (exp_iso.make_info 6) 'v) -- 12
+;; Restore and then rebind again after load to check post-load isolation.
+(set exp exp_orig_exp)
+(set abs exp_orig_abs)
+(set + exp_orig_plus)
+(set * exp_orig_mul)
+(set dict exp_orig_dict)
+(set list exp_orig_list)
+(set map exp_orig_map)
+(set abs (fn [x] 999))
+(set exp neg)
+(set + (fn [a b] 999))
+(exp_iso.calc -5) -- 6.0
+(exp_iso.map_abs [-3 4 -5]) -- [3 4 5]
+(map exp_iso.add1 [-3.0 4.0 -5.0]) -- [4.0 5.0 6.0]
+;; No leak into caller-supplied callback: callback sees caller's rebound abs.
+(exp_iso.apply1 (fn [x] (abs x)) -5) -- 999
+(set abs exp_orig_abs)
+(set exp exp_orig_exp)
+(set + exp_orig_plus)
+
+;; 5. Special-form isolation before require (let, fn, if, do, and, or, export).
+(exp_write "sf.rfl" "'(export [check])' '(let check (fn [x] (do (let y (if (and (> x 0) (or (== x 1) (== x 2))) 10 20)) y)))'") -- 0
+(set exp_orig_let let)
+(set exp_orig_fn fn)
+(set exp_orig_if if)
+(set exp_orig_do do)
+(set exp_orig_and and)
+(set exp_orig_or or)
+(set exp_orig_export export)
+(set let (fn [a b] 0))
+(set fn (fn [a b] 0))
+(set if (fn [a b c] 0))
+(set do (fn [a] 0))
+(set and (fn [a b] false))
+(set or (fn [a b] false))
+(set export (fn [a] 0))
+(set exp_sf (require (format "%/sf.rfl" exp_dir)))
+(set let exp_orig_let)
+(set fn exp_orig_fn)
+(set if exp_orig_if)
+(set do exp_orig_do)
+(set and exp_orig_and)
+(set or exp_orig_or)
+(set export exp_orig_export)
+(exp_sf.check 2) -- 10
+(exp_sf.check 3) -- 20
+
+;; 6. Library local shadowing a builtin name works for later defs, and
+;;    aliasing {exp: my_exp} does not shadow builtin exp inside helpers.
+(exp_write "alias_builtin.rfl" "'(export [use_builtin] {exp: my_exp})' '(let my_exp (fn [x] (+ 100.0 (exp x))))' '(let use_builtin (fn [x] (exp x)))'") -- 0
+(set exp_ab (require (format "%/alias_builtin.rfl" exp_dir)))
+(exp_ab.exp 0.0) -- 101.0
+(exp_ab.use_builtin 0.0) -- 1.0
+
+(exp_write "shadow_local.rfl" "'(export [f] {abs: abs})' '(let abs (fn [x] (+ x 10)))' '(let f (fn [x] (abs x)))'") -- 0
+(set exp_sl (require (format "%/shadow_local.rfl" exp_dir)))
+(exp_sl.abs 5) -- 15
+(exp_sl.f 5) -- 15
+
+;; 7. Regression for task:4926 Blocker 1: column shadowing inside library
+;;    functions that also call the builtin in the same top-level form.
+(exp_write "qry.rfl" "'(export [pick_count col_count col_type double_v fast_proj])' '(let pick_count (fn [t] (select {c: count from: t})))' '(let col_count (fn [t] (do (let n (count t)) (select {c: count from: t}))))' '(let col_type (fn [t] (do (let k (type t)) (select {v: v from: t where: (== type (quote buy))}))))' '(let double_v (fn [x] (* x 2)))' '(let fast_proj (fn [t] (select {r: (+ (abs v) 1.0) from: t})))' '(let _unused_count (count [1 2 3]))'") -- 0
+(set exp_q (require (format "%/qry.rfl" exp_dir)))
+(set exp_tbl (table [count v] (list [7 8 9] [1 2 3])))
+(set exp_tbl_ty (table [type v] (list ['buy 'sell 'buy] [10 20 30])))
+(at (exp_q.pick_count exp_tbl) 'c) -- [7 8 9]
+(at (exp_q.col_count exp_tbl) 'c) -- [7 8 9]
+(at (exp_q.col_type exp_tbl_ty) 'v) -- [10 30]
+(at (select {r: (exp_q.double_v v) from: exp_tbl}) 'r) -- [2 4 6]
+
+;; Rebinding count/type/abs/+ globally must not break library queries.
+(set exp_orig_count count)
+(set exp_orig_type type)
+(set count (fn [x] 999))
+(set type (fn [x] 'poison))
+(set abs (fn [x] 999))
+(set + (fn [a b] 999))
+(at (exp_q.col_count exp_tbl) 'c) -- [7 8 9]
+(at (exp_q.col_type exp_tbl_ty) 'v) -- [10 30]
+
+;; Regression for task:4926 Blocker 2: library queries keep bulk vector lowering.
+(set exp_big (table [v] (enlist (- (as 'F64 (til 20000)) 10000.0))))
+(set _ (exp_q.fast_proj exp_big))
+(< (at (.mem.ts (exp_q.fast_proj exp_big)) 'alloc-count) 500) -- true
+(set count exp_orig_count)
+(set type exp_orig_type)
+(set abs exp_orig_abs)
+(set + exp_orig_plus)
+(set _ (exp_q.fast_proj exp_big))
+(< (at (.mem.ts (exp_q.fast_proj exp_big)) 'alloc-count) 500) -- true
+
+;; 8. Nested require: lib A requires lib B (both export) and plain script C.
+(exp_write "nested_b.rfl" "'(export [inc])' '(let inc (fn [x] (+ x 1)))'") -- 0
+(exp_write "nested_c.rfl" "'(set exp_plain_c 42)' 'exp_plain_c'") -- 0
+(exp_write "nested_a.rfl" (format "'(export [combo plain])' '(let b (require \"%/nested_b.rfl\"))' '(let plain (require \"%/nested_c.rfl\"))' '(let combo (fn [x] (b.inc (b.inc x))))'" exp_dir exp_dir)) -- 0
+(set exp_na (require (format "%/nested_a.rfl" exp_dir)))
+(exp_na.combo 10) -- 12
+exp_na.plain -- 42
+exp_plain_c -- 42
+(resolve 'b) -- null
+(resolve 'inc) -- null
+
+;; 9. require caches export dict; load re-evaluates fresh; failed library is not cached.
+(exp_write "cache.rfl" "'(export [val])' '(set exp_cnt (+ 1 (if (nil? (resolve (quote exp_cnt))) 0 exp_cnt)))' '(let val exp_cnt)'") -- 0
+(set exp_c1 (require (format "%/cache.rfl" exp_dir)))
+(set exp_c2 (require (format "%/cache.rfl" exp_dir)))
+(identical exp_c1 exp_c2) -- true
+exp_c1.val -- 1
+(set exp_c3 (load (format "%/cache.rfl" exp_dir)))
+exp_c3.val -- 2
+exp_c1.val -- 1
+
+(exp_write "fail_once.rfl" "'(export [missing_sym])' '(let x 1)'") -- 0
+(require (format "%/fail_once.rfl" exp_dir)) !- name
+(exp_write "fail_once.rfl" "'(export [missing_sym])' '(let missing_sym 99)'") -- 0
+(at (require (format "%/fail_once.rfl" exp_dir)) 'missing_sym) -- 99
+
+;; 10. Direct CLI execution of a library file succeeds cleanly.
+(.sys.exec (format "./rayforce %/basic.rfl </dev/null >/dev/null 2>&1" exp_dir)) -- 0
+
+;; 11. Error cases.
+(export [a]) !- domain
+(do (export [a])) !- domain
+(if true (export [a]) 0) !- domain
+((fn [] (export [a]))) !- domain
+(eval (quote (export [a]))) !- domain
+
+(exp_write "err_arity.rfl" "'(export)'") -- 0
+(require (format "%/err_arity.rfl" exp_dir)) !- arity
+
+(exp_write "err_int.rfl" "'(export 42)'") -- 0
+(require (format "%/err_int.rfl" exp_dir)) !- type
+
+(exp_write "err_sym.rfl" "'(export (quote x))'") -- 0
+(require (format "%/err_sym.rfl" exp_dir)) !- type
+
+(exp_write "err_str.rfl" "'(export \"x\")'") -- 0
+(require (format "%/err_str.rfl" exp_dir)) !- type
+
+(exp_write "err_dkey.rfl" "'(export {\"a\": x})'") -- 0
+(require (format "%/err_dkey.rfl" exp_dir)) !- type
+
+(exp_write "err_dval.rfl" "'(export {a: 1})'") -- 0
+(require (format "%/err_dval.rfl" exp_dir)) !- type
+
+(exp_write "err_dotted.rfl" "'(export [a.b])'") -- 0
+(require (format "%/err_dotted.rfl" exp_dir)) !- domain
+
+(exp_write "err_res.rfl" "'(export [.sys.gc])'") -- 0
+(require (format "%/err_res.rfl" exp_dir)) !- reserve
+
+(exp_write "err_dup1.rfl" "'(export [a a])' '(let a 1)'") -- 0
+(require (format "%/err_dup1.rfl" exp_dir)) !- domain
+
+(exp_write "err_dup2.rfl" "'(export [a] {a: b})' '(let a 1)' '(let b 2)'") -- 0
+(require (format "%/err_dup2.rfl" exp_dir)) !- domain
+
+(exp_write "err_dup3.rfl" "'(export [a])' '(export [a])' '(let a 1)'") -- 0
+(require (format "%/err_dup3.rfl" exp_dir)) !- domain
+
+;; Unbound builtin name (not defined via let in lib_frame) raises name.
+(exp_write "err_unb_b.rfl" "'(export [exp])' '(let y (exp 0.0))'") -- 0
+(require (format "%/err_unb_b.rfl" exp_dir)) !- name
+
+;; 12. Breaking change: a top-level `(export ...)` intercepts even user-bound `export`.
+(exp_write "user_export.rfl" "'(set exp_user_log [])' '(set export (fn [x] (set exp_user_log (concat exp_user_log [x]))))' '(export 4)' '(export 5)' 'exp_user_log'") -- 0
+(set exp_saved_export export)
+(load (format "%/user_export.rfl" exp_dir)) !- type
+(set export exp_saved_export)
+
+;; 13. Plain scripts no longer have a 256 top-level form cap.
+(.sys.exec (format "seq 0 299 > %/many300.rfl" exp_dir)) -- 0
+(load (format "%/many300.rfl" exp_dir)) -- 299
+
+;; 14. Regression for task:4943 Blocker 1: first require inside select must
+;;     not see caller query columns during library initialization.
+(set exp_outside 99)
+(exp_write "qinit.rfl" "'(export [result])' '(let readcol (fn [] exp_outside))' '(let result (readcol))'") -- 0
+(set exp_qinit_tbl (table [exp_outside] (list [1 2 3])))
+(at (select {r: (at (require (format "%/qinit.rfl" exp_dir)) 'result) from: exp_qinit_tbl}) 'r) -- [99 99 99]
+(at (require (format "%/qinit.rfl" exp_dir)) 'result) -- 99
+
+;; 15. Regression for task:4943 Blocker 2: serde round-trip preserves
+;;     RAY_FN_LIB_CLEAN on both ordinary exported lambdas and closures.
+(exp_write "serde_lib.rfl" "'(export [plain clo])' '(let plain (fn [x] (abs x)))' '(let make_clo (fn [k] (fn [x] (+ (abs x) k))))' '(let clo (make_clo 10))'") -- 0
+(set exp_sl_rt (de (ser (require (format "%/serde_lib.rfl" exp_dir)))))
+(set exp_plain_fn (fn [x] (abs x)))
+(set exp_orig_abs_rt abs)
+(set abs (fn [x] 999))
+(exp_sl_rt.plain -3) -- 3
+(exp_sl_rt.clo -3) -- 13
+(exp_plain_fn -3) -- 999
+(set abs exp_orig_abs_rt)
+
+;; 16. Regression for task:4943 Blocker 3: exported arithmetic helper keeps
+;;     bulk vector lowering through both local binding and dict path, and stays
+;;     immune when caller poisons *.
+(set exp_dv exp_q.double_v)
+(set _ (select {r: (exp_dv v) from: exp_big}))
+(< (at (.mem.ts (select {r: (exp_dv v) from: exp_big})) 'alloc-count) 500) -- true
+(set _ (select {r: (exp_q.double_v v) from: exp_big}))
+(< (at (.mem.ts (select {r: (exp_q.double_v v) from: exp_big})) 'alloc-count) 500) -- true
+(set exp_orig_mul_b3 *)
+(set * (fn [a b] 999))
+(at (select {r: (exp_q.double_v v) from: exp_tbl}) 'r) -- [2 4 6]
+(at (select {r: (exp_dv v) from: exp_tbl}) 'r) -- [2 4 6]
+(set * exp_orig_mul_b3)
+
+;; 17. Regression for task:4943 Blocker 4: pure exported library function
+;;     works with pmap and survives post-load global rebinding.
+(exp_write "pmap_lib.rfl" "'(export [heavy])' '(let heavy (fn [x] (+ (* x x) (abs x))))'") -- 0
+(set exp_pm (require (format "%/pmap_lib.rfl" exp_dir)))
+(pmap exp_pm.heavy [-3 -2 -1 0 1 2 3]) -- [12 6 2 0 2 6 12]
+(set exp_pm_64 (as 'I64 (map (fn [i] (- i 32)) (til 64))))
+(set exp_pm_want (map (fn [x] (+ (* x x) (if (< x 0) (- 0 x) x))) exp_pm_64))
+(pmap exp_pm.heavy exp_pm_64) -- exp_pm_want
+(set exp_orig_abs_pm abs)
+(set exp_orig_mul_pm *)
+(set abs (fn [x] 999))
+(set * (fn [a b] 999))
+(pmap exp_pm.heavy [-3 -2 -1 0 1 2 3]) -- [12 6 2 0 2 6 12]
+(pmap exp_pm.heavy exp_pm_64) -- exp_pm_want
+(set abs exp_orig_abs_pm)
+(set * exp_orig_mul_pm)
+
+;; 18. Regression for task:4959 Blocker 1: whole-column analysis uses callee
+;;     lib_clean context so rebound reverse still reverses inside select.
+(exp_write "wv_lib.rfl" "'(export [r r2 rd rd2])' '(let r (fn [x] (reverse x)))' '(let r2 (fn [x] (r x)))' '(let rd (fn [x] (do (let y x) (reverse y))))' '(let rd2 (fn [x] (do (let y x) (let z y) (reverse z))))'") -- 0
+(set exp_wv (require (format "%/wv_lib.rfl" exp_dir)))
+(set exp_wv_fn exp_wv.r)
+(set exp_wv_tbl (table [v] (enlist [1 2 3])))
+(set exp_orig_rev reverse)
+(set reverse neg)
+(exp_wv.r exp_wv_tbl.v) -- [3 2 1]
+(at (select {r: (exp_wv.r v) from: exp_wv_tbl}) 'r) -- [3 2 1]
+(at (select {r: (exp_wv_fn v) from: exp_wv_tbl}) 'r) -- [3 2 1]
+(at (do (let rf exp_wv.r) (select {r: (rf v) from: exp_wv_tbl})) 'r) -- [3 2 1]
+(at (select {r: (exp_wv.r2 v) from: exp_wv_tbl}) 'r) -- [3 2 1]
+(exp_wv.rd exp_wv_tbl.v) -- [3 2 1]
+(at (select {r: (exp_wv.rd v) from: exp_wv_tbl}) 'r) -- [3 2 1]
+(at (select {r: (exp_wv.rd2 v) from: exp_wv_tbl}) 'r) -- [3 2 1]
+(set reverse exp_orig_rev)
+
+;; 19. Regression for task:4959 Blocker 2: dotted builtin accessors inside
+;;     libraries obey lib_clean both before and after require.
+(exp_write "acc_lib.rfl" "'(export [post direct])' '(let post (fn [x] x.abs))' '(let direct (fn [x] (abs x)))'") -- 0
+(set exp_orig_abs_acc abs)
+(set abs neg)
+(set exp_acc_pre (require (format "%/acc_lib.rfl" exp_dir)))
+(exp_acc_pre.post -3) -- 3
+(exp_acc_pre.direct -3) -- 3
+(set abs (fn [x] 999))
+(exp_acc_pre.post -3) -- 3
+(exp_acc_pre.direct -3) -- 3
+(set abs exp_orig_abs_acc)
+(set exp_acc_post (load (format "%/acc_lib.rfl" exp_dir)))
+(set abs neg)
+(exp_acc_post.post -3) -- 3
+(exp_acc_post.direct -3) -- 3
+(set abs (fn [x] 999))
+(exp_acc_post.post -3) -- 3
+(exp_acc_post.direct -3) -- 3
+(set abs exp_orig_abs_acc)
+
+;; 20. Regression for task:4959 Blocker 3: real let-bound library helper keeps
+;;     bulk vector lowering even after caller poisons *.
+(set exp_orig_mul_let *)
+(set * (fn [a b] 999))
+(at (do (let dv exp_q.double_v) (select {r: (dv v) from: exp_tbl})) 'r) -- [2 4 6]
+(set _ (do (let dv exp_q.double_v) (select {r: (dv v) from: exp_big})))
+(< (at (.mem.ts (do (let dv exp_q.double_v) (select {r: (dv v) from: exp_big}))) 'alloc-count) 500) -- true
+(set * exp_orig_mul_let)
+
+;; Clean up scratch dir.
+(.sys.exec (format "rm -rf %; true" exp_dir)) -- 0

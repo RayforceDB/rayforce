@@ -1,0 +1,16 @@
+;; Explicit load example for the opt-in Rayfall math library.
+;; Run from the repo root (or with RAYFORCE_HOME/RAYFORCE_PATH pointing here):
+;;   ./rayforce examples/rfl/math.rfl
+(set math (require "stdlib/math.rfl"))
+
+(println (sqrt 9.0))
+(println (math.sinh 1.0))
+(println (math.cosh [0 0Nl]))
+(println (math.tanh [-1000 0 1000]))
+
+;; Bind a single function locally for shorter calls.
+(println (do (let sinh math.sinh) (sinh 1.0)))
+
+;; Use inside select queries.
+(set rows (table [v] (enlist [-1000 0 1000])))
+(println (select {v: v th: (math.tanh v) from: rows}))

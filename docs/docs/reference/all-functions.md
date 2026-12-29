@@ -129,7 +129,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `inv` | Inverse of a square matrix |
 | `key` | Get column names (table) or keys (dict) |
 | `last` | Last element of a vector |
-| `load` | Load and evaluate a Rayfall script file and answer its last value. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set, then below each directory of `RAYFORCE_PATH` in order (`:`-separated, `;` on Windows; empty entries skipped); the first that exists is evaluated, and a failure other than a missing file stops the search; absolute paths are used as given; a failure names the paths tried, in order, counting those past the message's 255 bytes as `and N more` |
+| `load` | Load and evaluate a Rayfall script file and answer its last value, or its export dict when the file contains top-level `(export ...)` forms. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set, then below each directory of `RAYFORCE_PATH` in order (`:`-separated, `;` on Windows; empty entries skipped); the first that exists is evaluated, and a failure other than a missing file stops the search; absolute paths are used as given; a failure names the paths tried, in order, counting those past the message's 255 bytes as `and N more` |
 | `log` | Natural logarithm |
 | `lower` | Lowercase string or symbol atoms/vectors |
 | `max` | Reduce one vector, or choose the element-wise maximum of two values, in their promoted type (null lowest); f32 input answers f32 |
@@ -156,7 +156,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `read` | Read file contents as string, to EOF |
 | `read-bytes` | Read file contents as a `U8` byte vector, to EOF |
 | `reciprocal` | Reciprocal `1/x`; zero returns `0Nf` |
-| `require` | Load a Rayfall script once: the file is found as `load` finds it, evaluated the first time, and every later `require` of the same file (by its real path, so a relative or absolute name or a symlink is one file) answers the first call's value without evaluating it again; a failed evaluation is not kept, so the next call evaluates the file again; a file required again while it is being evaluated is a `domain` error `require: circular` naming it |
+| `require` | Load a Rayfall script once: the file is found as `load` finds it, evaluated the first time, and every later `require` of the same file (by its real path, so a relative or absolute name or a symlink is one file) answers the first call's value (its export dict for a library file with top-level `(export ...)`) without evaluating it again; a failed evaluation is not kept, so the next call evaluates the file again; a file required again while it is being evaluated is a `domain` error `require: circular` naming it |
 | `reverse` | Reverse element order; a table reverses its rows (columns and types kept), a dictionary its entries (keys and values together) |
 | `round` | Round to nearest integer |
 | `ser` | Serialize any value to binary format (byte vector) |
@@ -392,6 +392,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `dl-program` | Create an empty Datalog program |
 | `do` | Sequential execution, returns last value |
 | `enlist` | Wrap value(s) in a vector (list of atoms) |
+| `export` | Declare public exports of a loaded library file; top-level lets stay private and the file returns an export dict |
 | `fn` | Create lambda function |
 | `fold` | Reduce with a function, from an initial value or else the first element |
 | `fold-left` | Left-associative fold |
@@ -1090,8 +1091,8 @@ Printing, file I/O, CSV loading, and script execution.
 | `read-bytes` | unary | restricted | Read file contents as a `U8` byte vector, to EOF | `(read-bytes "file.bin")` |
 | `write` | binary | restricted | Write a string to a file | `(write "file.txt" "content")` |
 | `write-bytes` | binary | restricted | Write a `U8` byte vector to a file | `(write-bytes "file.bin" bytes)` |
-| `load` | unary | restricted | Load and evaluate a Rayfall script file and answer its last value. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set, then below each directory of `RAYFORCE_PATH` in order (`:`-separated, `;` on Windows; empty entries skipped); the first that exists is evaluated, and a failure other than a missing file stops the search; absolute paths are used as given; a failure names the paths tried, in order, counting those past the message's 255 bytes as `and N more` | `(load "lib.rfl")` |
-| `require` | unary | restricted | Load a Rayfall script once: the file is found as `load` finds it, evaluated the first time, and every later `require` of the same file (by its real path, so a relative or absolute name or a symlink is one file) answers the first call's value without evaluating it again; a failed evaluation is not kept, so the next call evaluates the file again; a file required again while it is being evaluated is a `domain` error `require: circular` naming it | `(require "lib.rfl")` |
+| `load` | unary | restricted | Load and evaluate a Rayfall script file and answer its last value, or its export dict when the file contains top-level `(export ...)` forms. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set, then below each directory of `RAYFORCE_PATH` in order (`:`-separated, `;` on Windows; empty entries skipped); the first that exists is evaluated, and a failure other than a missing file stops the search; absolute paths are used as given; a failure names the paths tried, in order, counting those past the message's 255 bytes as `and N more` | `(load "lib.rfl")` |
+| `require` | unary | restricted | Load a Rayfall script once: the file is found as `load` finds it, evaluated the first time, and every later `require` of the same file (by its real path, so a relative or absolute name or a symlink is one file) answers the first call's value (its export dict for a library file with top-level `(export ...)`) without evaluating it again; a failed evaluation is not kept, so the next call evaluates the file again; a file required again while it is being evaluated is a `domain` error `require: circular` naming it | `(require "lib.rfl")` |
 | `exit` | unary | restricted | Exit the process with status code | `(exit 0)` |
 | `resolve` | variadic | special | Resolve a symbol in the current scope | `(resolve 'x)` |
 | `timeit` | variadic | special | Evaluate an expression and return the elapsed time in milliseconds | `(timeit (sum (til 1000000)))` |

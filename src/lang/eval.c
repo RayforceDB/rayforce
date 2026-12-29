@@ -6062,21 +6062,7 @@ void ray_cond_rowif_hook(bool on) {
     __atomic_store_n(&g_cond_hook_lock, 0, __ATOMIC_RELEASE);
 }
 
-/* The forms of a script file's `do` (ray_eval_statement_forms); main
- * thread only, as a script runs there. */
-static ray_t** g_stmt_forms;
-
-void ray_eval_statement_forms(ray_t* list) {
-    g_stmt_forms = NULL;
-    if (!list || list->type != RAY_LIST || ray_len(list) < 3) return;
-    ray_t* head = ((ray_t**)ray_data(list))[0];
-    if (head && head->type == -RAY_SYM && head->i64 == ray_sym_intern("do", 2))
-        g_stmt_forms = (ray_t**)ray_data(list) + 1;
-}
-
-/* (do expr1 expr2 ...) — evaluate in sequence, return last. Pushes local scope. */
-ray_t* ray_do_fn(ray_t** args, int64_t n) {
-    if (n == 0) return make_i64(0);
+static ray_t* eval_seq_in_scope(ray_t** args, int64_t n, bool trim_between_forms) {
     if (ray_env_push_scope() != RAY_OK) return ray_env_scope_limit();
     /* in the frame of a query lambda's body, or of a `do` open in it: its
      * frame is one of them (g_tw_body) */
@@ -6093,7 +6079,7 @@ ray_t* ray_do_fn(ray_t** args, int64_t n) {
             ray_env_pop_scope();
             return result;
         }
-        if (RAY_UNLIKELY(args == g_stmt_forms) && i + 1 < n) {
+        if (trim_between_forms && i + 1 < n) {
             /* the inputs the affine sums kept for this form's root, which
              * a REPL line's next root would release, before the trim: a
              * decoded column among them is then the cache's alone */
@@ -6104,6 +6090,271 @@ ray_t* ray_do_fn(ray_t** args, int64_t n) {
     g_tw_dos -= tw;
     ray_env_pop_scope();
     return result;
+}
+
+/* (do expr1 expr2 ...) — evaluate in sequence, return last. Pushes local scope. */
+ray_t* ray_do_fn(ray_t** args, int64_t n) {
+    if (n == 0) return make_i64(0);
+    return eval_seq_in_scope(args, n, false);
+}
+
+/* (export spec...) — only intercepted at the top level of a loaded file
+ * (ray_eval_file_forms); calling it anywhere else is an error. */
+ray_t* ray_export_fn(ray_t** args, int64_t n) {
+    (void)args;
+    (void)n;
+    return ray_error("domain", "export: only valid at the top level of a loaded file");
+}
+
+static bool form_is_export(ray_t* f, int64_t sym_export) {
+    if (!f || f->type != RAY_LIST || f->len < 1) return false;
+    ray_t* h = ((ray_t**)ray_data(f))[0];
+    return h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && h->i64 == sym_export;
+}
+
+typedef struct {
+    int64_t* pub;
+    int64_t* loc;
+    int64_t  n;
+    int64_t  cap;
+} lib_export_vec_t;
+
+static void lib_export_vec_free(lib_export_vec_t* ev) {
+    ray_sys_free(ev->pub);
+    ray_sys_free(ev->loc);
+    ev->pub = NULL;
+    ev->loc = NULL;
+    ev->n = ev->cap = 0;
+}
+
+static ray_t* lib_sym_name_err(const char* code, const char* fmt, int64_t sym) {
+    ray_t* s = ray_sym_str(sym);
+    int len = s ? (int)ray_str_len(s) : 1;
+    const char* ptr = s ? ray_str_ptr(s) : "?";
+    return ray_error(code, fmt, len, ptr);
+}
+
+static ray_t* lib_validate_export_sym(int64_t sym) {
+    ray_t* s = ray_sym_str(sym);
+    if (!s || ray_str_len(s) == 0)
+        return ray_error("domain", "export: empty symbol is not a valid export name");
+    if (ray_sym_is_reserved(sym))
+        return lib_sym_name_err("reserve", "export: '%.*s' is in the reserved namespace", sym);
+    if (ray_sym_is_dotted(sym))
+        return lib_sym_name_err("domain", "export: name must be a single identifier, got '%.*s'", sym);
+    return NULL;
+}
+
+static ray_t* lib_export_vec_push(lib_export_vec_t* ev, int64_t pub, int64_t loc) {
+    for (int64_t i = 0; i < ev->n; i++) {
+        if (ev->pub[i] == pub)
+            return lib_sym_name_err("domain", "export: duplicate export '%.*s'", pub);
+    }
+    if (ev->n == ev->cap) {
+        int64_t cap = ev->cap ? ev->cap * 2 : 16;
+        int64_t* np = (int64_t*)ray_sys_realloc(ev->pub, (size_t)cap * sizeof(int64_t));
+        if (!np) return ray_error("oom", NULL);
+        ev->pub = np;
+        int64_t* nl = (int64_t*)ray_sys_realloc(ev->loc, (size_t)cap * sizeof(int64_t));
+        if (!nl) return ray_error("oom", NULL);
+        ev->loc = nl;
+        ev->cap = cap;
+    }
+    ev->pub[ev->n] = pub;
+    ev->loc[ev->n] = loc;
+    ev->n++;
+    return NULL;
+}
+
+static ray_t* lib_parse_export_form(ray_t* form, lib_export_vec_t* ev) {
+    int64_t flen = form->len;
+    if (flen < 2)
+        return ray_sig_arity("export", "at least 1", 0);
+    ray_t** fe = (ray_t**)ray_data(form);
+    for (int64_t i = 1; i < flen; i++) {
+        ray_t* a = fe[i];
+        if (!a) return ray_error("type", "export: expected a symbol vector or {public: local} dict, got null");
+        if (a->type == RAY_I64 && a->len == 0) {
+            continue; /* empty [] literal */
+        } else if (a->type == RAY_SYM) {
+            for (int64_t k = 0; k < a->len; k++) {
+                int64_t sym = ray_read_sym(ray_data(a), k, RAY_SYM, a->attrs);
+                ray_t* err = lib_validate_export_sym(sym);
+                if (err) return err;
+                err = lib_export_vec_push(ev, sym, sym);
+                if (err) return err;
+            }
+        } else if (a->type == RAY_DICT) {
+            ray_t* keys = ray_dict_keys(a);
+            ray_t* vals = ray_dict_vals(a);
+            if (!keys || ray_len(keys) == 0) continue; /* empty {} */
+            if (keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || keys->len != vals->len)
+                return ray_error("type", "export: alias dict must have symbol keys");
+            ray_t** ve = (ray_t**)ray_data(vals);
+            for (int64_t k = 0; k < keys->len; k++) {
+                int64_t pub = ray_read_sym(ray_data(keys), k, RAY_SYM, keys->attrs);
+                ray_t* err = lib_validate_export_sym(pub);
+                if (err) return err;
+                ray_t* tv = ve[k];
+                if (!tv || tv->type != -RAY_SYM)
+                    return lib_sym_name_err("type", "export: alias target for '%.*s' must be a symbol", pub);
+                int64_t loc = tv->i64;
+                err = lib_validate_export_sym(loc);
+                if (err) return err;
+                err = lib_export_vec_push(ev, pub, loc);
+                if (err) return err;
+            }
+        } else {
+            return ray_error("type", "export: expected a symbol vector or {public: local} dict, got %s",
+                             ray_type_name(a->type));
+        }
+    }
+    return NULL;
+}
+
+ray_t* ray_eval_file_forms(ray_t* forms, bool trim_between_forms) {
+    if (!forms || forms->type != RAY_LIST)
+        return ray_error("type", "eval-file: expected form list");
+    int64_t n = forms->len;
+    ray_t** elems = (ray_t**)ray_data(forms);
+    int64_t sym_export = ray_sym_intern("export", 6);
+
+    bool is_lib = false;
+    for (int64_t i = 0; i < n; i++) {
+        if (form_is_export(elems[i], sym_export)) {
+            is_lib = true;
+            break;
+        }
+    }
+
+    bool prev_clean = __VM->lib_clean;
+    if (!is_lib) {
+        __VM->lib_clean = false;
+        ray_t* result = NULL;
+        if (n == 0) {
+            result = ray_i64(0);
+        } else if (n == 1) {
+            ray_t* f0 = elems[0];
+            int64_t sym_do = trim_between_forms ? ray_sym_intern("do", 2) : -1;
+            if (trim_between_forms && f0 && f0->type == RAY_LIST && f0->len >= 3) {
+                ray_t** de = (ray_t**)ray_data(f0);
+                if (de[0] && de[0]->type == -RAY_SYM && !(de[0]->attrs & ATTR_QUOTED) &&
+                    de[0]->i64 == sym_do &&
+                    ray_env_get_head(sym_do) == ray_env_registered_builtin(sym_do)) {
+                    result = eval_seq_in_scope(de + 1, f0->len - 1, true);
+                }
+            }
+            if (!result) result = ray_eval(f0);
+        } else {
+            result = eval_seq_in_scope(elems, n, trim_between_forms);
+        }
+        __VM->lib_clean = prev_clean;
+        return result;
+    }
+
+    /* Library path: parse & validate all top-level (export ...) forms first. */
+    lib_export_vec_t ev = { 0 };
+    for (int64_t i = 0; i < n; i++) {
+        if (!form_is_export(elems[i], sym_export)) continue;
+        ray_t* err = lib_parse_export_form(elems[i], &ev);
+        if (err) {
+            lib_export_vec_free(&ev);
+            return err;
+        }
+    }
+
+    /* Evaluate in a single isolated lib_frame with __VM->lib_clean enabled:
+     * unshadowed free names resolve to registered builtins before globals
+     * without materializing builtins as closure captures. */
+    ray_query_state_t query_state;
+    ray_query_suspend(&query_state);
+    int32_t saved_base = ray_env_isolate_begin();
+    if (ray_env_push_scope() != RAY_OK) {
+        ray_env_isolate_end(saved_base);
+        ray_query_resume(&query_state);
+        lib_export_vec_free(&ev);
+        return ray_env_scope_limit();
+    }
+    int32_t lib_depth = ray_env_scope_depth() - 1;
+    __VM->lib_clean = true;
+
+    for (int64_t i = 0; i < n; i++) {
+        if (form_is_export(elems[i], sym_export)) continue;
+        ray_t* v = ray_eval(elems[i]);
+        if (!v || RAY_IS_ERR(v)) {
+            __VM->lib_clean = prev_clean;
+            ray_env_isolate_end(saved_base);
+            ray_query_resume(&query_state);
+            lib_export_vec_free(&ev);
+            return v ? v : ray_error("type", "export: form evaluated to no value");
+        }
+        ray_release(v);
+        if (trim_between_forms && i + 1 < n) {
+            affine_sum_cache_clear();
+            ray_enccol_cache_trim_form();
+        }
+    }
+
+    /* Assemble export dict strictly from lib_frame. */
+    ray_t* keys = ev.n > 0 ? ray_sym_vec_new(RAY_SYM_W64, ev.n) : ray_vec_new(RAY_SYM, 0);
+    ray_t* vals = ray_list_new(ev.n > 0 ? ev.n : 0);
+    if (!keys || RAY_IS_ERR(keys) || !vals || RAY_IS_ERR(vals)) {
+        if (keys && RAY_IS_ERR(keys)) ray_error_free(keys); else if (keys) ray_release(keys);
+        if (vals && RAY_IS_ERR(vals)) ray_error_free(vals); else if (vals) ray_release(vals);
+        __VM->lib_clean = prev_clean;
+        ray_env_isolate_end(saved_base);
+        ray_query_resume(&query_state);
+        lib_export_vec_free(&ev);
+        return ray_error("oom", NULL);
+    }
+    keys->len = 0;
+    for (int64_t i = 0; i < ev.n; i++) {
+        ray_t* v = ray_env_frame_value(lib_depth, ev.loc[i]);
+        if (!v) {
+            ray_release(keys);
+            ray_release(vals);
+            __VM->lib_clean = prev_clean;
+            ray_env_isolate_end(saved_base);
+            ray_query_resume(&query_state);
+            ray_t* err = lib_sym_name_err("name", "export: '%.*s' is not bound in library", ev.loc[i]);
+            lib_export_vec_free(&ev);
+            return err;
+        }
+        ray_t* owned = NULL;
+        if (ray_is_lazy(v)) {
+            ray_retain(v);
+            owned = ray_lazy_materialize(v);
+            if (!owned || RAY_IS_ERR(owned)) {
+                ray_release(keys);
+                ray_release(vals);
+                __VM->lib_clean = prev_clean;
+                ray_env_isolate_end(saved_base);
+                ray_query_resume(&query_state);
+                lib_export_vec_free(&ev);
+                return owned ? owned : ray_error("type", "export: lazy binding answered no value");
+            }
+            v = owned;
+        }
+        ((int64_t*)ray_data(keys))[keys->len++] = ev.pub[i];
+        ray_t* grown = ray_list_append(vals, v);
+        if (owned) ray_release(owned);
+        if (!grown || RAY_IS_ERR(grown)) {
+            ray_release(keys);
+            ray_release(vals);
+            __VM->lib_clean = prev_clean;
+            ray_env_isolate_end(saved_base);
+            ray_query_resume(&query_state);
+            lib_export_vec_free(&ev);
+            return grown ? grown : ray_error("oom", NULL);
+        }
+        vals = grown;
+    }
+
+    __VM->lib_clean = prev_clean;
+    ray_env_isolate_end(saved_base);
+    ray_query_resume(&query_state);
+    lib_export_vec_free(&ev);
+    return ray_dict_new(keys, vals);
 }
 
 /* (while cond body...) — iterate while cond is truthy.  Receives
@@ -6302,6 +6553,7 @@ typedef struct {
     bool    dynamic;   /* the body uses eval or resolve, or a mutator with a
                         * computed target: every capture counts */
     bool    failed;    /* the body did not compile: its closures stay interpreted */
+    bool    lib_clean; /* compiled under __VM->lib_clean (RAY_FN_LIB_CLEAN) */
     ray_t*  names;     /* capture names (SYM vector) or NULL */
     ray_t*  tmpl;      /* the compiled template, or NULL when `failed` */
     int64_t bytes;     /* what the literal's text holds (ray_closure_mentioned_syms) */
@@ -6497,9 +6749,10 @@ static void closure_share_template(ray_t* lambda) {
     if (g_call_self_sym < 0) g_call_self_sym = ray_sym_intern("self", 4);
     /* a closure keeping every capture binds every one (#2785) */
     bool capall = (lambda->attrs & RAY_FN_CAPALL) != 0;
+    bool lc = (lambda->attrs & RAY_FN_LIB_CLEAN) != 0;
     for (int i = 0; i < CLOSURE_TMPL_SLOTS; i++) {
         closure_tmpl_t* e = &g_closure_tmpl[i];
-        if ((!e->tmpl && !e->failed) || e->deps || e->params != params || e->nbody != body->len) continue;
+        if ((!e->tmpl && !e->failed) || e->deps || e->lib_clean != lc || e->params != params || e->nbody != body->len) continue;
         bool same = true;
         for (int64_t k = 0; k < body->len && same; k++) same = e->body[k] == bn[k];
         if (same && closure_entry_names_match(e, LAMBDA_CLOSURE(lambda), capall)) {
@@ -6524,7 +6777,7 @@ static void closure_share_template(ray_t* lambda) {
     ray_t* tmpl = ray_alloc(LAMBDA_SLOTS * sizeof(ray_t*));
     if (!tmpl || RAY_IS_ERR(tmpl)) { if (names) ray_release(names); ray_release(mentioned); return; }
     tmpl->type = RAY_LAMBDA;
-    tmpl->attrs = 0;
+    tmpl->attrs = lc ? RAY_FN_LIB_CLEAN : 0;
     tmpl->len = 0;
     memset(ray_data(tmpl), 0, LAMBDA_SLOTS * sizeof(ray_t*));
     ray_retain(params); LAMBDA_PARAMS(tmpl) = params;
@@ -6534,7 +6787,10 @@ static void closure_share_template(ray_t* lambda) {
     /* A closure body: its free names resolve when it runs, as the tree
      * walker resolves them, so one template serves every closure of the
      * literal whatever is rebound in between. */
+    bool prev_lc = __VM->lib_clean;
+    __VM->lib_clean = lc;
     bool compiled = ray_compile_with_captures(tmpl, names, true);
+    __VM->lib_clean = prev_lc;
     if (!compiled) {
         /* Not compilable: the closure stays interpreted, and the entry
          * remembers that so later closures from the literal skip the
@@ -6555,6 +6811,7 @@ static void closure_share_template(ray_t* lambda) {
     e->mentioned = mentioned;   /* owned */
     e->dynamic = dynamic;
     e->failed = !compiled;
+    e->lib_clean = lc;
     e->bytes = weight;
     g_closure_tmpl_bytes += weight;
     e->names = names;   /* owned, may be NULL */
@@ -6588,10 +6845,11 @@ static void definition_compile(ray_t* lambda) {
         if (g_closure_tmpl_epoch) closure_tmpl_forget();
         g_closure_tmpl_epoch = ray_sym_epoch();
     }
+    bool lc = (lambda->attrs & RAY_FN_LIB_CLEAN) != 0;
     ray_t** bn = (ray_t**)ray_data(body);
     for (int i = 0; i < CLOSURE_TMPL_SLOTS; i++) {
         closure_tmpl_t* e = &g_closure_tmpl[i];
-        if (!e->deps || e->params != params || e->nbody != body->len) continue;
+        if (!e->deps || e->lib_clean != lc || e->params != params || e->nbody != body->len) continue;
         bool same = true;
         for (int64_t k = 0; k < body->len && same; k++) same = e->body[k] == bn[k];
         if (!same) continue;
@@ -6621,6 +6879,7 @@ static void definition_compile(ray_t* lambda) {
     e->nbody = body->len;
     e->mentioned = mentioned;   /* owned */
     e->bytes = weight;
+    e->lib_clean = lc;
     g_closure_tmpl_bytes += weight;
     ray_retain(lambda); e->tmpl = lambda;   /* its bytecode is the template's */
     e->deps = deps;             /* owned */
@@ -6629,8 +6888,11 @@ static void definition_compile(ray_t* lambda) {
 
 /* Compile a lambda on its first call (see lambda_wants_compile). */
 static void lambda_compile(ray_t* lambda) {
+    bool prev_lc = __VM->lib_clean;
+    __VM->lib_clean = (lambda->attrs & RAY_FN_LIB_CLEAN) != 0;
     if (LAMBDA_CLOSURE(lambda)) ray_compile(lambda);
     else definition_compile(lambda);
+    __VM->lib_clean = prev_lc;
 }
 
 /* `closure` (a captures dict, consumed) with only the keys `body` (a lambda's
@@ -6889,7 +7151,7 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
     ray_t* lambda = ray_alloc(LAMBDA_SLOTS * sizeof(ray_t*));
     if (!lambda) { ray_release(closure); if (caprows) ray_release(caprows); return ray_error("oom", NULL); }
     lambda->type = RAY_LAMBDA;
-    lambda->attrs = 0;
+    lambda->attrs = (__VM && __VM->lib_clean) ? RAY_FN_LIB_CLEAN : 0;
     lambda->len = 0;
     memset(ray_data(lambda), 0, LAMBDA_SLOTS * sizeof(ray_t*));
     LAMBDA_CAPROWS(lambda) = caprows;   /* owned */
@@ -7000,13 +7262,17 @@ static __attribute__((noinline, cold)) void vm_mkclosure_compile(ray_t* lam, ray
         ray_t* t = ray_alloc(LAMBDA_SLOTS * sizeof(ray_t*));
         if (t && !RAY_IS_ERR(t)) {
             t->type = RAY_LAMBDA;
-            t->attrs = 0;
+            t->attrs = lam->attrs & RAY_FN_LIB_CLEAN;
             t->len = 0;
             memset(ray_data(t), 0, LAMBDA_SLOTS * sizeof(ray_t*));
             ray_retain(LAMBDA_PARAMS(lam)); LAMBDA_PARAMS(t) = LAMBDA_PARAMS(lam);
             ray_retain(LAMBDA_BODY(lam));   LAMBDA_BODY(t)   = LAMBDA_BODY(lam);
             if (LAMBDA_NFO(lam)) { ray_retain(LAMBDA_NFO(lam)); LAMBDA_NFO(t) = LAMBDA_NFO(lam); }
-            if (ray_compile_with_captures(t, pe[1]->len ? pe[1] : NULL, true)) {
+            bool prev_lc = __VM->lib_clean;
+            __VM->lib_clean = (lam->attrs & RAY_FN_LIB_CLEAN) != 0;
+            bool ok = ray_compile_with_captures(t, pe[1]->len ? pe[1] : NULL, true);
+            __VM->lib_clean = prev_lc;
+            if (ok) {
                 ray_t* none = NULL;
                 if (__atomic_compare_exchange_n(&pe[4], &none, t, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) all = t;
                 else { ray_release(t); all = none; }
@@ -7159,7 +7425,21 @@ static inline bool lambda_wants_compile(ray_t* lambda) {
     return !LAMBDA_IS_COMPILED(lambda) && !LAMBDA_CAPQ(lambda) && LAMBDA_NLOCALS(lambda) != -1;
 }
 
+static ray_t* call_lambda_body(ray_t* lambda, ray_t** call_args, int64_t argc,
+                               bool query, uint64_t row_args, const uint8_t* marks, bool named,
+                               int8_t* out_rows);
+
 static ray_t* call_lambda_impl(ray_t* lambda, ray_t** call_args, int64_t argc,
+                               bool query, uint64_t row_args, const uint8_t* marks, bool named,
+                               int8_t* out_rows) {
+    bool prev_lib_clean = __VM->lib_clean;
+    __VM->lib_clean = (lambda->attrs & RAY_FN_LIB_CLEAN) != 0;
+    ray_t* result = call_lambda_body(lambda, call_args, argc, query, row_args, marks, named, out_rows);
+    __VM->lib_clean = prev_lib_clean;
+    return result;
+}
+
+static ray_t* call_lambda_body(ray_t* lambda, ray_t** call_args, int64_t argc,
                                bool query, uint64_t row_args, const uint8_t* marks, bool named,
                                int8_t* out_rows) {
     if (out_rows) *out_rows = -1;
@@ -7443,9 +7723,12 @@ static ray_t* vm_exec_counted(ray_t* lambda, ray_t** call_args, int64_t argc,
                               uint64_t row_args, uint8_t* out_rows) {
     if (RAY_UNLIKELY(__VM->vm_reentry >= RAY_VM_REENTRY_MAX))
         return ray_error("limit", "stack overflow");
+    bool prev_lib_clean = __VM->lib_clean;
+    __VM->lib_clean = (lambda->attrs & RAY_FN_LIB_CLEAN) != 0;
     __VM->vm_reentry++;
     ray_t* r = vm_exec_rows(lambda, call_args, argc, row_args, out_rows);
     __VM->vm_reentry--;
+    __VM->lib_clean = prev_lib_clean;
     return r;
 }
 
@@ -8031,7 +8314,7 @@ op_resolve: {
     uint8_t idx = code[ip++];
     ray_t *name_obj = cpool[idx];
     uint8_t val_rows = 0;   /* set when a query helper reads a source column */
-    {
+    if (RAY_LIKELY(!__VM->lib_clean)) {
         /* The answer cached for this name while nothing it was read from
          * has moved (ray_env_resolve_compiled). */
         ray_resolve_cache_t *e = &g_resolve_cache[ray_resolve_cache_slot(name_obj->i64)];
@@ -8570,6 +8853,7 @@ op_callf_n: {
 
             /* Set up new frame */
             vm.fn = fn_obj;  /* takes ownership of stack ref */
+            __VM->lib_clean = (fn_obj->attrs & RAY_FN_LIB_CLEAN) != 0;
             vm.fp = vm.sp;
             vm.sp += callee_locals;
             n_locals = callee_locals;
@@ -8883,6 +9167,7 @@ op_ret: {
         /* Normal call: restore caller's function */
         ray_release(vm.fn);
         vm.fn = vm.rs[vm.rp].fn;
+        __VM->lib_clean = (vm.fn->attrs & RAY_FN_LIB_CLEAN) != 0;
         code = (uint8_t *)ray_data(LAMBDA_BC(vm.fn));
         cpool = (ray_t **)ray_data(LAMBDA_CONSTS(vm.fn));
         n_locals = LAMBDA_NLOCALS(vm.fn);
@@ -9059,7 +9344,8 @@ op_mkclosure: {
         if (r) any_flag = true;
     }
     lam->type = RAY_LAMBDA;
-    lam->attrs = capall ? RAY_FN_CAPALL : tmpl->attrs;
+    lam->attrs = (capall ? RAY_FN_CAPALL : tmpl->attrs) | (tmpl->attrs & RAY_FN_LIB_CLEAN);
+    if (__VM && __VM->lib_clean) lam->attrs |= RAY_FN_LIB_CLEAN;
     lam->len = 0;
     memset(ray_data(lam), 0, LAMBDA_SLOTS * sizeof(ray_t*));
     ray_retain(LAMBDA_PARAMS(tmpl)); LAMBDA_PARAMS(lam) = LAMBDA_PARAMS(tmpl);
@@ -9319,6 +9605,7 @@ vm_error_cleanup: {
         /* Restore context and push error value */
         ray_release(vm.fn);
         vm.fn = trap.fn;  /* takes ownership from trap frame */
+        __VM->lib_clean = (vm.fn->attrs & RAY_FN_LIB_CLEAN) != 0;
         vm.fp = trap.fp;
         n_locals = trap.n_locals;
         code = (uint8_t *)ray_data(LAMBDA_BC(vm.fn));
@@ -9808,6 +10095,7 @@ static void ray_register_builtins(void) {
     register_binary("write-bytes", RAY_FN_RESTRICTED, ray_write_bytes_fn);
     register_unary("load",      RAY_FN_RESTRICTED, ray_load_file_fn);
     register_unary("require",   RAY_FN_RESTRICTED, ray_require_fn);
+    register_vary("export",     RAY_FN_SPECIAL_FORM, ray_export_fn);
     register_unary("exit",      RAY_FN_RESTRICTED, ray_exit_fn);
     register_vary("resolve",    RAY_FN_SPECIAL_FORM, ray_resolve_fn);
     register_vary("timeit",     RAY_FN_SPECIAL_FORM, ray_timeit_fn);

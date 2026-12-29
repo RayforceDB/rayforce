@@ -4675,6 +4675,31 @@ static bool compile_text_plain(ray_t* e, int64_t at, compile_plain_t* c) {
     }
     return form_shared(e) ? form_once(e, c->params, at, compile_text_plain_walk, c) != 0 : compile_text_plain_walk(e, at, c) != 0;
 }
+static bool ray_ast_builtins_unrebound(ray_t* e, ray_t* params, int depth) {
+    if (!e || depth > 64) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return true;
+        if (params && params->type == RAY_SYM) {
+            for (int64_t i = 0; i < params->len; i++)
+                if (sym_cell_runtime_id(params, i) == e->i64) return true;
+        }
+        ray_t* reg = ray_env_registered_builtin(e->i64);
+        if (reg && ray_env_get_global_raw(e->i64) != reg) return false;
+        return true;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (!ray_ast_builtins_unrebound(es[i], params, depth + 1)) return false;
+    return true;
+}
+
+static inline bool ray_lambda_lib_mismatch(ray_t* lam) {
+    if (!lam || lam->type != RAY_LAMBDA) return false;
+    if (((lam->attrs & RAY_FN_LIB_CLEAN) != 0) == (__VM && __VM->lib_clean)) return false;
+    return !ray_ast_builtins_unrebound(QBODY(lam), LAMBDA_PARAMS(lam), 0);
+}
+
 static int64_t compile_text_plain_walk(ray_t* e, int64_t at, void* arg) {
     compile_plain_t* c = (compile_plain_t*)arg;
     bool member = false, agg = false, cond = false;
@@ -4686,7 +4711,7 @@ static int64_t compile_text_plain_walk(ray_t* e, int64_t at, void* arg) {
         if (sym_cell_runtime_id(c->params, i) == es[0]->i64) return false;
     if (!compile_head_plain(es[0]->i64, &member, &agg, &cond)) {
         ray_t* f = ray_env_get_head(es[0]->i64);
-        if (!f || f->type != RAY_LAMBDA || f != ray_env_get_compiled(es[0]->i64) || LAMBDA_CLOSURE(f) || LAMBDA_TRUSTED(f) || at >= 4) return false;
+        if (!f || f->type != RAY_LAMBDA || f != ray_env_get_compiled(es[0]->i64) || LAMBDA_CLOSURE(f) || LAMBDA_TRUSTED(f) || ray_lambda_lib_mismatch(f) || at >= 4) return false;
         ray_t* ps = LAMBDA_PARAMS(f);
         ray_t* body = QBODY(f);
         if (!ps || ps->type != RAY_SYM || ps->len != e->len - 1 || !body || body->type != RAY_LIST || body->len != 1) return false;
@@ -4746,7 +4771,7 @@ static int64_t compile_class_join(int64_t a, int64_t b, int64_t rows) {
 static ray_t* compile_helper_params(ray_t* e, int64_t at) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* f = ray_env_get_head(es[0]->i64);
-    if (!f || f->type != RAY_LAMBDA || f != ray_env_get_compiled(es[0]->i64) || LAMBDA_CLOSURE(f) || LAMBDA_TRUSTED(f) || at >= 4)
+    if (!f || f->type != RAY_LAMBDA || f != ray_env_get_compiled(es[0]->i64) || LAMBDA_CLOSURE(f) || LAMBDA_TRUSTED(f) || ray_lambda_lib_mismatch(f) || at >= 4)
         return NULL;
     ray_t* ps = LAMBDA_PARAMS(f);
     ray_t* body = QBODY(f);
@@ -5087,7 +5112,7 @@ static bool query_zero_param_named_in(ray_t* fn, ray_t* tbl) {
  * every local of the frame, mentioned or not; one its body never names
  * (no eval or resolve in it) changes nothing it reads (#2750). */
 __attribute__((noinline, cold))
-static bool query_local_helper(ray_t* lv) {
+static bool query_local_helper_any_lib(ray_t* lv) {
     if (!lv || lv->type != RAY_LAMBDA || LAMBDA_TRUSTED(lv)) return false;
     ray_t* clo = LAMBDA_CLOSURE(lv);
     if (!clo) return true;
@@ -5105,6 +5130,10 @@ static bool query_local_helper(ray_t* lv) {
     }
     ray_release(m);
     return unread;
+}
+
+static bool query_local_helper(ray_t* lv) {
+    return query_local_helper_any_lib(lv) && !ray_lambda_lib_mismatch(lv);
 }
 
 /* The parameters of the named helper `fn`, its list not a symbol vector:
@@ -5489,7 +5518,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             /* in the query's own text, a local holding a helper
              * (query_local_helper) is that helper, written in place below
              * as a global bound to it is (#2750) */
-            if (lv && g->cexpr_helper_depth == 0 && query_local_helper(lv)) lv_helper = lv;
+            if (lv && g->cexpr_helper_depth == 0 && query_local_helper_any_lib(lv)) lv_helper = lv;
             if (lv && !lv_helper && !(g->cexpr_lit_depth > 0 && g->cexpr_helper_depth == 0 &&
                                       dag_lit_local_builtin(lv, head->i64)))
                 return NULL;
@@ -5613,7 +5642,10 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                         int saved_aliases = g->sel_alias_n;
                         g->sel_alias_n = 0;
                         g->cexpr_helper_depth++;
+                        bool prev_lib_clean = __VM && __VM->lib_clean;
+                        if (__VM) __VM->lib_clean = (gv->attrs & RAY_FN_LIB_CLEAN) != 0;
                         ray_op_t* result = compile_expr_dag(g, body);
+                        if (__VM) __VM->lib_clean = prev_lib_clean;
                         g->cexpr_helper_depth--;
                         g->sel_alias_n = saved_aliases;
                         cexpr_env_pop(g, pushed);
@@ -6792,12 +6824,16 @@ bool ray_pmap_fn_pure(ray_t* fn) {
     if (np > 0 && params->type != RAY_SYM) return false;
     for (int64_t i = 0; i < np; i++)
         if (!pmap_bind(&sc, ray_read_sym(ray_data(params), i, RAY_SYM, params->attrs))) return false;
+    bool prev_lib_clean = __VM && __VM->lib_clean;
+    if (__VM) __VM->lib_clean = (fn->attrs & RAY_FN_LIB_CLEAN) != 0;
+    bool ok = true;
     ray_t** es = (ray_t**)ray_data(body);
-    for (int64_t i = 0; i < body->len; i++)
-        if (!pmap_expr_ok(es[i], 0, &sc)) return false;
+    for (int64_t i = 0; ok && i < body->len; i++)
+        ok = pmap_expr_ok(es[i], 0, &sc);
     /* compiled: what the bytecode will call */
-    if (LAMBDA_IS_COMPILED(fn) && !pmap_consts_ok(LAMBDA_CONSTS(fn), 0)) return false;
-    return true;
+    if (ok && LAMBDA_IS_COMPILED(fn)) ok = pmap_consts_ok(LAMBDA_CONSTS(fn), 0);
+    if (__VM) __VM->lib_clean = prev_lib_clean;
+    return ok;
 }
 
 /* The symbols of the forms the inline walks look for, interned once per
@@ -7064,7 +7100,7 @@ static bool key_lambda_call_pure(ray_t* lam, ray_t** args, int64_t nargs, int de
      * it runs isolated from the query, so its body does not say what the
      * call reads.  An effect, which also keeps query_inline_walk from
      * expanding it into the query. */
-    if (LAMBDA_TRUSTED(lam)) return false;
+    if (LAMBDA_TRUSTED(lam) || ray_lambda_lib_mismatch(lam)) return false;
     ray_t* body = QBODY(lam);
     if (!body || body->type != RAY_LIST) return false;
     key_bind_t binds[KEY_PURE_MAX_BIND];
@@ -7553,7 +7589,7 @@ static clo_val_t clo_leave(clo_walk_t* w, clo_val_t v, int32_t id0, int depth) {
  * no call. */
 static bool clo_lambda(clo_val_t f, const clo_val_t* args, int64_t na, clo_walk_t* w, int depth, clo_val_t* out) {
     ray_t* body = QBODY(f.p);
-    if (LAMBDA_TRUSTED(f.p) || !body || body->type != RAY_LIST) return false;
+    if (LAMBDA_TRUSTED(f.p) || ray_lambda_lib_mismatch(f.p) || !body || body->type != RAY_LIST) return false;
     clo_sig_t sig[CLO_SIG] = { { NULL, 0, 0 } };
     bool plain = true;
     for (int64_t i = 0; i < na; i++) {
@@ -8034,7 +8070,7 @@ static clo_row_val_t clo_row_call(clo_row_val_t f, const clo_row_val_t* args, in
     if (f.fn) {
         ray_t* body = QBODY(f.fn);
         ray_t* held = LAMBDA_CLOSURE(f.fn);
-        if (LAMBDA_TRUSTED(f.fn) || LAMBDA_CAPQ(f.fn) || LAMBDA_CAPROWS(f.fn) || !body || body->type != RAY_LIST) return clo_row_not;
+        if (LAMBDA_TRUSTED(f.fn) || ray_lambda_lib_mismatch(f.fn) || LAMBDA_CAPQ(f.fn) || LAMBDA_CAPROWS(f.fn) || !body || body->type != RAY_LIST) return clo_row_not;
         ps = LAMBDA_PARAMS(f.fn);
         es = (ray_t**)ray_data(body);
         n = body->len;
@@ -9811,7 +9847,7 @@ ray_t* query_walk_impl(ray_t* expr, ray_t* tbl,
          * call an effect, and no expression with an effect is expanded.
          * A local's closure whose body reads none of its captures is the
          * helper it holds (query_local_helper). */
-        if (fn && fn->type == RAY_LAMBDA && (!LAMBDA_CLOSURE(fn) || (lv_helper && fn == lv))) {
+        if (fn && fn->type == RAY_LAMBDA && (!LAMBDA_CLOSURE(fn) || (lv_helper && fn == lv)) && !ray_lambda_lib_mismatch(fn)) {
             ray_t* bodies = QBODY(fn);
             if (bodies && bodies->type == RAY_LIST && bodies->len >= 1 &&
                 (bodies->len == 1 || (lead_walk && !LAMBDA_TRUSTED(fn) && !LAMBDA_CAPQ(fn)))) {
@@ -12525,7 +12561,7 @@ static ray_t* query_computed_head_fn(ray_t* h, ray_t* tbl, const head_binds_t* b
     ray_t* v = query_speculate(h);
     if (!v) return NULL;
     bool lambda = v->type == RAY_LAMBDA && !LAMBDA_CLOSURE(v) && !LAMBDA_CAPROWS(v) &&
-                  !LAMBDA_CAPQ(v) && !LAMBDA_TRUSTED(v) && LAMBDA_PARAMS(v) &&
+                  !LAMBDA_CAPQ(v) && !LAMBDA_TRUSTED(v) && !ray_lambda_lib_mismatch(v) && LAMBDA_PARAMS(v) &&
                   QBODY(v) && QBODY(v)->type == RAY_LIST && QBODY(v)->len > 0;
     bool builtin = v->type >= RAY_UNARY && v->type <= RAY_VARY && !(v->attrs & RAY_FN_SPECIAL_FORM);
     if (!lambda && !builtin) {
@@ -12917,7 +12953,7 @@ static bool in_lambda_free_name(int64_t id);
  * called as written, once over the rows (#2202), as the direct call: written
  * as its body it would read its arguments row by row (#2312). */
 static bool in_lambda_obj_parts(ray_t* f, ray_t** params, ray_t** body) {
-    if (!f || f->type != RAY_LAMBDA || LAMBDA_TRUSTED(f) || LAMBDA_CLOSURE(f)) return false;
+    if (!f || f->type != RAY_LAMBDA || LAMBDA_TRUSTED(f) || ray_lambda_lib_mismatch(f) || LAMBDA_CLOSURE(f)) return false;
     ray_t* p = LAMBDA_PARAMS(f);
     ray_t* b = LAMBDA_BODY(f);
     if (!p || (p->type != RAY_SYM && !(p->type >= 0 && ray_len(p) == 0))) return false;
@@ -13638,6 +13674,7 @@ struct wv_scope_s {
     const void* body_id;        /* the lambda walked, against re-entry */
     bool    passed;             /* its parameters were given the rows */
     bool    query_lex;          /* a literal written in the query itself */
+    bool    lib_clean;          /* library builtin-isolation context */
     int64_t let_sym1;           /* the symbol let, plus one; 0: not looked up */
     int64_t names[WV_MAX_NAMES];
     bool    derived[WV_MAX_NAMES];
@@ -13670,9 +13707,13 @@ static ray_t* wv_head_value(int64_t id, const wv_scope_t* sc) {
     for (const wv_scope_t* s = sc; s && !ql; s = s->up) ql = s->query_lex;
     if (ql && ray_env_has_lexical_local(id)) {
         ray_t* lv = ray_env_get_head(id);
-        if (g_if_calls_left || dag_lit_local_builtin(lv, id) || query_local_helper(lv)) return lv;
+        if (g_if_calls_left || dag_lit_local_builtin(lv, id) || query_local_helper_any_lib(lv)) return lv;
     }
-    return ray_env_get_global(id);
+    bool prev_lc = __VM && __VM->lib_clean;
+    if (__VM) __VM->lib_clean = sc->lib_clean;
+    ray_t* g = ray_env_get_global(id);
+    if (__VM) __VM->lib_clean = prev_lc;
+    return g;
 }
 
 /* In the walks of an if condition (#3180): what a local of the function
@@ -13694,7 +13735,7 @@ __attribute__((noinline, cold))
 static bool wv_local_helper_wins(int64_t id, const wv_scope_t* sc) {
     bool ql = false;
     for (const wv_scope_t* s = sc; s && !ql; s = s->up) ql = s->query_lex;
-    return ql && ray_env_has_lexical_local(id) && query_local_helper(ray_env_get_lexical_local(id));
+    return ql && ray_env_has_lexical_local(id) && query_local_helper_any_lib(ray_env_get_lexical_local(id));
 }
 
 static int64_t wv_let_sym(const wv_scope_t* sc);
@@ -13704,6 +13745,9 @@ static void wv_scope_begin(wv_scope_t* sc, ray_t* params, ray_t* tbl, const wv_s
                            const wv_scope_t* caller, const void* id) {
     sc->params = params; sc->tbl = tbl; sc->up = lex; sc->caller = caller; sc->body_id = id;
     sc->passed = false; sc->query_lex = false;
+    sc->lib_clean = (id && ((const ray_t*)id)->type == RAY_LAMBDA)
+                  ? ((((const ray_t*)id)->attrs & RAY_FN_LIB_CLEAN) != 0)
+                  : (lex ? lex->lib_clean : (__VM && __VM->lib_clean));
     sc->let_sym1 = wv_let_sym(caller) + 1;
     sc->n = 0;
 }
@@ -13748,6 +13792,7 @@ static bool wv_do_has_let(ray_t* e, const wv_scope_t* sc) {
 static void wv_scope_copy(wv_scope_t* d, const wv_scope_t* s) {
     d->params = s->params; d->tbl = s->tbl; d->up = s->up; d->caller = s->caller;
     d->body_id = s->body_id; d->passed = s->passed; d->query_lex = s->query_lex;
+    d->lib_clean = s->lib_clean;
     d->let_sym1 = s->let_sym1; d->n = s->n;
     for (int k = 0; k < s->n; k++) {
         d->names[k] = s->names[k]; d->derived[k] = s->derived[k]; d->rows[k] = s->rows[k]; d->unk[k] = s->unk[k];
@@ -14172,7 +14217,11 @@ static bool wv_walk_lambda(ray_t* fnv, const wv_scope_t* lex, ray_t* const* args
     } else if (!passed) {
         return false;
     }
-    return wv_walk_stmts(lbody, nlbody, tbl, depth, &inner, agg, false);
+    bool prev_lc = __VM && __VM->lib_clean;
+    if (__VM) __VM->lib_clean = inner.lib_clean;
+    bool res = wv_walk_stmts(lbody, nlbody, tbl, depth, &inner, agg, false);
+    if (__VM) __VM->lib_clean = prev_lc;
+    return res;
 }
 
 /* The statements `sts` of a body, in order, in the scope `inner`: does one
@@ -14324,7 +14373,11 @@ static wv_shape_t wv_arm_call(ray_t* e, const wv_scope_t* sc, int depth) {
             return WV_UNKNOWN;
     wv_scope_t inner;
     wv_scope_begin(&inner, ps, sc->tbl, NULL, sc, fv);
-    return wv_arm_shape(body[0], &inner, ps, es + 1, depth + 1);
+    bool prev_lc = __VM && __VM->lib_clean;
+    if (__VM) __VM->lib_clean = inner.lib_clean;
+    wv_shape_t res = wv_arm_shape(body[0], &inner, ps, es + 1, depth + 1);
+    if (__VM) __VM->lib_clean = prev_lc;
+    return res;
 }
 
 static wv_shape_t wv_arm_shape(ray_t* e, const wv_scope_t* sc, ray_t* params, ray_t** args, int depth) {
@@ -14947,7 +15000,11 @@ static bool hr_lambda_one_value(ray_t* fnv, const wv_scope_t* lex, ray_t* lparam
             for (int kk = 0; kk < inner.n; kk++)
                 if (inner.names[kk] == ps) { inner.fnv[kk] = fv; inner.fnsc[kk] = fl; }
     }
-    return hr_stmts_one_value(lbody, nlbody, tbl, &inner, depth);
+    bool prev_lc = __VM && __VM->lib_clean;
+    if (__VM) __VM->lib_clean = inner.lib_clean;
+    bool res = hr_stmts_one_value(lbody, nlbody, tbl, &inner, depth);
+    if (__VM) __VM->lib_clean = prev_lc;
+    return res;
 }
 
 /* The statements `sts` of a body (or the forms of a `do` in one): one value
@@ -36516,7 +36573,7 @@ static ray_t* grouped_dotted_agg_empty(ray_t* expr, ray_t* tbl) {
 static ray_t* eval_helper(ray_t* e) {
     if (!e || e->type != -RAY_SYM || (e->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(e->i64)) return NULL;
     ray_t* v = ray_env_get_global(e->i64);
-    if (!v || v->type != RAY_LAMBDA || LAMBDA_TRUSTED(v)) return NULL;
+    if (!v || v->type != RAY_LAMBDA || LAMBDA_TRUSTED(v) || ray_lambda_lib_mismatch(v)) return NULL;
     ray_t* body = QBODY(v);
     return body && body->type == RAY_LIST && LAMBDA_PARAMS(v) ? v : NULL;
 }
@@ -37560,8 +37617,10 @@ static bool first_helper_row_test(ray_t* e, ray_t* tbl, const wv_scope_t* sc, in
     wv_scope_begin(&local.scope, NULL, tbl, lex, sc, fn);
     local.scope.query_lex = fn->type == RAY_LIST && !lex;
     bool rows = true;
+    bool prev_lc = __VM && __VM->lib_clean;
     for (int64_t i = 0; i < ps->len; i++)
         if (!first_bind(&frame, sym_cell_runtime_id(ps, i), es[i + 1], sc)) goto done;
+    if (__VM) __VM->lib_clean = local.scope.lib_clean;
     for (int64_t i = 0; i < ns; i++) {
         ray_t* s = st[i];
         wv_scope_t* inner = &frame->scope;
@@ -37574,6 +37633,7 @@ static bool first_helper_row_test(ray_t* e, ray_t* tbl, const wv_scope_t* sc, in
     }
     rows = false;
 done:
+    if (__VM) __VM->lib_clean = prev_lc;
     while (frame != &local) {
         first_scope_t* prev = (first_scope_t*)frame->scope.up;
         ray_free_raw(frame);
@@ -54349,7 +54409,7 @@ static bool count_capture_notes(ray_t* e, hoist_ctx_t* c, form_notes_t* seen, bo
     }
     if (e->type != -RAY_SYM || !query_hidden_is(e->i64, QH_DO)) return true;
     ray_t* fn = ray_env_peek_lexical_local(e->i64);
-    if (!fn || fn->type != RAY_LAMBDA || !LAMBDA_CAPQ(fn) || LAMBDA_TRUSTED(fn) || !LAMBDA_CLOSURE(fn)) return true;
+    if (!fn || fn->type != RAY_LAMBDA || !LAMBDA_CAPQ(fn) || LAMBDA_TRUSTED(fn) || ray_lambda_lib_mismatch(fn) || !LAMBDA_CLOSURE(fn)) return true;
     ray_t* keys = ray_dict_keys(LAMBDA_CLOSURE(fn));
     ray_t* flags = LAMBDA_CAPROWS(fn);
     for (int64_t k = 0; k < keys->len; k++) {
@@ -54371,7 +54431,7 @@ static bool count_capture_thunk(ray_t* call, hoist_ctx_t* c, bool* collision, in
     ray_t** es = ray_data(call);
     ray_t* head = es[0];
     ray_t* fn = ray_env_peek_lexical_local(head->i64);
-    if (!fn || fn->type != RAY_LAMBDA || !LAMBDA_CAPQ(fn) || LAMBDA_TRUSTED(fn)) return false;
+    if (!fn || fn->type != RAY_LAMBDA || !LAMBDA_CAPQ(fn) || LAMBDA_TRUSTED(fn) || ray_lambda_lib_mismatch(fn)) return false;
     ray_t* params = query_lambda_params(LAMBDA_PARAMS(fn));
     ray_t* body = LAMBDA_BODY(fn);
     ray_t* cap = LAMBDA_CLOSURE(fn);
@@ -74562,7 +74622,7 @@ static ray_t* if_once_helper_stmt(ray_t* h, ray_t* tbl, const if_twin_frames_t* 
         bool may = in_call_gate(h->i64) || fr->n < 0;
         for (int i = 0; i < fr->n; i++) may |= fr->id[i] == h->i64;
         ray_t* f = may ? ray_env_get_head(h->i64) : NULL;
-        ray_t* b = f && f->type == RAY_LAMBDA && !LAMBDA_CLOSURE(f) && !LAMBDA_TRUSTED(f) ? QBODY(f) : NULL;
+        ray_t* b = f && f->type == RAY_LAMBDA && !LAMBDA_CLOSURE(f) && !LAMBDA_TRUSTED(f) && !ray_lambda_lib_mismatch(f) ? QBODY(f) : NULL;
         if (!b || b->type != RAY_LIST || b->len != 1) return NULL;
         *ps = LAMBDA_PARAMS(f);
         return ((ray_t**)ray_data(b))[0];

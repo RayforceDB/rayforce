@@ -365,10 +365,10 @@ void   ray_enccol_test_cache_drop_all(void);
  * (a request served from inside a statement's sync send) or a dispatch is in
  * flight, and without a watermark. */
 void   ray_enccol_cache_trim(void);
-/* The same between two top-level forms of a script file, which runs as
- * one `do` (ray_eval_statement_forms): the form before has returned, and
- * the `do`'s own frame is the only evaluation on the stack.  What its
- * locals hold is not the cache's alone and is not dropped. */
+/* The same between two top-level forms of a script or library file
+ * (ray_eval_file_forms): the form before has returned, and the file scope is
+ * the only evaluation on the stack.  What its locals hold is not the cache's
+ * alone and is not dropped. */
 void   ray_enccol_cache_trim_form(void);
 /* At ray_runtime_destroy, before the heap goes: no column the host did not
  * release stays on the trim's list. */
