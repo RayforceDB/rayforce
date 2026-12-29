@@ -1,0 +1,116 @@
+;; #3418. A query callback may skip replaying unused captures. The sibling
+;; keeps the keyless scan on its whole-column path.
+(set t (table [v g] (list [1 2 3 4] [0 0 1 1])))
+(at (select {s: (count (scan (fn [a b] (+ a b)) v)) k: 7 from: t}) 's) -- [4]
+
+;; At least eight calls per iterator, including after filtering or grouping.
+(set longt (table [v g] (list (+ 1 (til 20)) (< (til 20) 10))))
+(at (select {s: (last (scan (fn [v x] (+ v x)) v)) k: 7 from: longt}) 's) -- [210]
+(at (select {s: (last (scan (fn [a b] (+ a b)) v)) k: 7 from: longt where: (> v 10)}) 's) -- [155]
+(at (select {s: (fold (fn [a b] (+ a b)) v) from: longt by: g asc: g}) 's) -- [155 55]
+((fn [z] (at (select {s: (last (scan (fn [a x] (+ a (+ x z))) v)) k: 7 from: longt where: (> v 10)}) 's)) 10) -- [245]
+((fn [neg] (at (select {s: (sum (map (fn [x] (neg x)) v)) k: 7 from: longt}) 's)) (fn [x] (+ x 10))) -- [410]
+(at (select {s: (last (map (fn [x] (+ x (first v))) v)) k: 7 from: longt by: g asc: g}) 's) -- [31 11]
+
+;; Calls run in order and stop at the first error.
+(set hits 0)
+(at (select {s: (last (scan (fn [a b] (set hits (+ (* hits 10) b)) (+ a b)) v)) k: 7 from: t}) 's) -- [10]
+hits -- 234
+(set hits 0)
+(try (select {s: (sum (map (fn [x] (set hits (+ (* hits 10) x)) (if (> x 2) (raise x) x)) v)) k: 7 from: longt}) (fn [e] e)) -- 3
+hits -- 123
+(set err (try (select {s: (count (scan (fn [a b] (+ a "a")) v)) k: 7 from: longt}) (fn [e] e)))
+(at err 'code) -- 'type
+(at err 'msg) -- "cannot add i64 and str"
+
+(set wide (table [v] (list (+ 1 (til 10)))))
+(set oldneg neg)
+(at (select {s: (sum (map (fn [x] (neg x)) v)) k: 7 from: wide}) 's) -- [-55]
+(set neg abs)
+(at (select {s: (sum (map (fn [x] (neg x)) v)) k: 7 from: wide}) 's) -- [55]
+(set neg oldneg)
+
+;; Warm the callback before the generic null. Keep the walker's whole
+;; diagnostic, including the absence of a builtin usage hint.
+(set xs (list 1 2 3 4 5 6 7 8 9 10 null 4))
+(set err (try (select {s: (count (scan (fn [a b] (+ a b)) xs)) k: 7 from: t}) (fn [e] e)))
+(at err 'code) -- 'type
+(count err) -- 2
+(at err 'msg) -- "binary op: null operand not supported, got i64 and ?"
+(set err (try (select {s: (fold (fn [a b] (+ a b)) xs) k: 7 from: t where: (> v 1)}) (fn [e] e)))
+(at err 'code) -- 'type
+(count err) -- 2
+(at err 'msg) -- "binary op: null operand not supported, got i64 and ?"
+(set err (try (select {s: (count (map (fn [x] (+ x 1)) xs)) k: 7 from: t by: g}) (fn [e] e)))
+(at err 'code) -- 'type
+(count err) -- 2
+(at err 'msg) -- "binary op: null operand not supported, got ? and i64"
+
+;; The null keyword still wins over a parameter of the same name.
+(set err (try (select {s: (count (map (fn [null] (+ null 1)) v)) k: 7 from: wide}) (fn [e] e)))
+(at err 'code) -- 'type
+(count err) -- 2
+(at err 'msg) -- "binary op: null operand not supported, got ? and i64"
+
+;; A compiled caller occupies the VM's main execution area. A nested
+;; fold should not allocate another execution area for each element.
+(set nestedtable (table [v] (list (til 1000))))
+(set nestedfold (fn [] (at (select {s: (fold (fn [a b] (+ a b)) v) k: 7 from: nestedtable}) 's)))
+(nestedfold) -- [499500]
+(< (at (.mem.ts (nestedfold)) 'allocated-bytes) 4194304) -- true
+
+;; A compiled caller can also reuse the workspace across groups.
+(set grouped (table [v g] (list (til 9000) (% (til 9000) 1000))))
+(set groupfold (fn [] (sum (at (select {s: (fold (fn [a b] (+ a b)) v) from: grouped by: g}) 's))))
+(groupfold) -- 40495500
+(< (at (.mem.ts (groupfold)) 'allocated-bytes) 16777216) -- true
+
+;; The compiler recognizes special forms by name even after rebinding.
+(set oldif if)
+(set if +)
+(at (select {s: (last (scan (fn [a b] (if a b)) v)) k: 7 from: t}) 's) -- [10]
+(at (select {s: (fold (fn [a b] (if a b)) v) k: 7 from: wide}) 's) -- [55]
+(set if *)
+(at (select {s: (last (scan (fn [a b] (if a b)) v)) k: 7 from: t}) 's) -- [24]
+(at (select {s: (fold (fn [a b] (if a b)) v) k: 7 from: wide}) 's) -- [3628800]
+(set if oldif)
+(set a 99)
+(set oldset set)
+(set set +)
+(at (select {s: (last (scan (fn [a b] (set a b)) v)) k: 7 from: t}) 's) -- [10]
+(at (select {s: (fold (fn [a b] (set a b)) v) k: 7 from: wide}) 's) -- [55]
+a -- 99
+(oldset set oldset)
+
+;; The interpreter counts the body as part of the surrounding evaluation.
+;; Exercise both sides of the callback compilation threshold.
+(set rep (fn [s n] (str-join (map (fn [j] s) (til n)) "")))
+(set body (format "%x%" (rep "(neg " 48) (rep ")" 48)))
+(set deepq (fn [n] (parse (format "%(at (select {s: (sum (map (fn [x] %) v)) k: 7 from: t}) 's)%" (rep "(neg " n) body (rep ")" n)))))
+(set deep (deepq 470))
+(set t (table [v] (list (+ 1 (til 7)))))
+(set err (try (eval deep) (fn [e] e)))
+(at err 'code) -- 'limit
+(at err 'msg) -- "eval depth exceeded"
+(set t (table [v] (list (+ 1 (til 24)))))
+(set err (try (eval deep) (fn [e] e)))
+(at err 'code) -- 'limit
+(at err 'msg) -- "eval depth exceeded"
+
+;; Each outer depth fails on 24 rows exactly when it fails on 7 rows,
+;; one level either side of the interpreter's limit included.
+(set limited (fn [n] (try (do (eval (deepq n)) false) (fn [e] (== (at e 'code) 'limit)))))
+(set ns (+ 250 (til 260)))
+(set t (table [v] (list (+ 1 (til 7)))))
+(set small (map limited ns))
+(set smallr (map limited (reverse ns)))
+(set t (table [v] (list (+ 1 (til 24)))))
+(set large (map limited ns))
+(set larger (map limited (reverse ns)))
+(any small) -- true
+(all small) -- false
+(all (== small large)) -- true
+;; The same holds when the sweep starts from the failing side, and an
+;; ordinary compiled callback still runs after the depth errors.
+(all (== smallr larger)) -- true
+(at (select {s: (last (scan (fn [a b] (+ a b)) v)) k: 7 from: t}) 's) -- [300]

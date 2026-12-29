@@ -139,6 +139,8 @@ watermark, a few diagnostic counters and the symbol-table size, all `i64`:
 | `lock-failed` | Times the kernel refused a lock, or a page release could not lock its range again, since start. |
 | `lock-skipped` | Bytes, summed since start, that the heap mapped under the watermark but left unlocked: past the bound, past `RLIMIT_MEMLOCK`, or refused. The heap works on, unlocked. |
 | `group-perpart-runs` | Diagnostic: results served by the streaming parted `by:` (GROUP) kernel — one per query, not per partition; a run that falls back to the flatten path is not counted. |
+| `dkey-fused-runs` | Diagnostic: groupings by a key computed from one SYM column under a count cut (`where: (> c N)` over the grouped select) whose key compiled to a per-value program and whose per-value passes each ran as one parallel pass over the column's distinct values — one per grouping. |
+| `group-count-parts-runs` | Diagnostic: groupings whose every aggregate is a `count`, over a key range too large for per-worker tables, whose rows were partitioned by group and counted in place per partition — one per grouping. |
 | `group-boxed-i64-runs` | Diagnostic: serial `group` invocations over a LIST that hashed integer atoms by their exact value — a list of I64 atoms, or any list with no float atom and no TIMESPAN at any depth — one per invocation, not per key. |
 | `asof-perpart-runs` | Diagnostic: days processed by the streaming parted asof join — one per day in the union of both sides' partitions. |
 | `sort-perpart-runs` | Diagnostic: partitions processed by the streaming parted `asc:` / `desc:` paths (ordered concat of pre-sorted partitions, or per-partition top-k). |
@@ -147,6 +149,8 @@ watermark, a few diagnostic counters and the symbol-table size, all `i64`:
 | `sym-map-runs` | Diagnostic: calls of `upper` / `lower` / `trim`, `substr` at scalar bounds, `replace` with atom arguments or a `concat` of three or more operands with constants over a SYM column of 4096 rows or more that ran once per distinct symbol — one per call, not per symbol. |
 | `sym-map-row-runs` | Diagnostic: of those, the calls over a column whose dictionary has more than 64 entries per row (a few rows of a column over a large symbol table): the rows are transformed, no pass over the dictionary. |
 | `sym-map-same-runs` | Diagnostic: of those, the calls in which every symbol mapped to its own string (`trim` of trimmed text, `lower` of lowercase): the column is the result, nothing interned. |
+| `like-sel-runs` | Diagnostic: `where:` conjuncts `(like col pat)` or `(not (like col pat))` over a SYM column, the pattern a string, whose passing rows were written straight into the filter's row selection with no BOOL of the table's rows — one per conjunct. With no conjunct before it, a conjunct is taken this way only when the worker pool runs it (100000 rows or more, more than one thread). |
+| `cd-small-runs` | Diagnostic: grouped `count (distinct …)` aggregates over a selection of at most 65536 rows that gathered each kept row's group and value and counted the pairs at once, instead of a pass over the table's rows — one per aggregate. |
 | `str-code-runs` | Diagnostic: BOOL or I64 values computed from one SYM column's string alone (`like` of a `lower`, `strlen`, `str-find`, `replace` inside `strlen`, an `if` chain of such predicates with integer arms, and arithmetic or comparisons of them with constants) that ran once per symbol the rows use, in dictionary order, with nothing interned — one per value, not per symbol. A bare `like`, `==` or `!=` of the column keeps its own per-symbol kernel and is not counted. |
 | `str-code-rounds` | Diagnostic: the rounds of symbols those runs evaluated: one per run, more when the values of the symbols used would take more than an eighth of the memory the query may plan for. |
 | `str-code-batch-hits` | Diagnostic: those runs that took their values from one sweep of the column's dictionary shared by a grouped select's keys and outputs that read the same column's strings, instead of a sweep of their own. |
@@ -177,7 +181,8 @@ symbol table where it found it.
 ;;     sys-mapped: 0, sys-mapped-peak: 0, anon-committed: 34795520,
 ;;     anon-peak: 34799616, anon-watermark: 50178081792,
 ;;     decode-cache-bytes: 0,
-;;     group-perpart-runs: 0, group-boxed-i64-runs: 0, asof-perpart-runs: 0,
+;;     group-perpart-runs: 0, dkey-fused-runs: 0, group-count-parts-runs: 0,
+;;     group-boxed-i64-runs: 0, asof-perpart-runs: 0,
 ;;     sort-perpart-runs: 0,
 ;;     window-perpart-runs: 0, join-perpart-runs: 0,
 ;;     sym-map-runs: 0, sym-map-row-runs: 0, sym-map-same-runs: 0,

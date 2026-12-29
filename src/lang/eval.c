@@ -3770,6 +3770,27 @@ static __attribute__((noinline)) ray_t* fill_other_type(uint16_t dag_opcode, ray
 }
 
 
+/* == or != of a SYM vector and the string "": one cell against "" is
+ * equal when the cell is the null symbol (ray_eq_fn / ray_neq_fn read both
+ * atoms as null), as against the null SYM atom.  So the pair is mapped as
+ * the vector against that atom, which the SYM-atom fast path (R7) answers
+ * on the vector's raw ids, pool-parallel, instead of a boxed atom a row.
+ * Outside a query a non-null cell against any other string is a type
+ * error.  The caller passes a SYM vector and a string atom (two atoms
+ * were answered before); NULL when the string is not "".  Kept out of
+ * line: the common SYM-atom compare does not pay for it. */
+__attribute__((noinline))
+static ray_t* map_sym_vec_empty_str(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
+    bool lv = left->type == RAY_SYM;
+    if (!RAY_ATOM_IS_NULL(lv ? right : left)) return NULL;
+    ray_t* ns = ray_sym(0);
+    if (RAY_IS_ERR(ns)) return ns;
+    ray_t* r = lv ? atomic_map_binary_op(fn, dag_opcode, left, ns)
+                  : atomic_map_binary_op(fn, dag_opcode, ns, right);
+    ray_release(ns);
+    return r;
+}
+
 ray_t* atomic_map_binary_op(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right) {
     if (RAY_UNLIKELY(map_memo_wanted(left) || map_memo_wanted(right)))
         return atomic_map_binary_op_memo(fn, dag_opcode, left, right);
@@ -3824,6 +3845,10 @@ static inline __attribute__((always_inline)) ray_t* atomic_map_binary_op_c(ray_b
         if (sop) {
             ray_t* r = ray_cmp_sym_text(sop, left, right);
             if (r) return r;
+            if ((sop == OP_EQ || sop == OP_NE) && (left->type == -RAY_STR || right->type == -RAY_STR)) {
+                r = map_sym_vec_empty_str(fn, dag_opcode, left, right);
+                if (r) return r;
+            }
         }
     }
     /* A list's cells are mapped through here again (atomic_map_unary). */
@@ -4809,6 +4834,16 @@ static ray_t* special_form_value_error(const ray_t* fn) {
                              "so it cannot be applied to values", ray_fn_name(fn));
 }
 
+ray_t* ray_check_value_callback(ray_t* fn) {
+    if (!fn || fn->type < RAY_LAMBDA || fn->type > RAY_VARY)
+        return ray_error("type", "call: expected a callable function, got %s",
+                         ray_type_name(fn ? fn->type : 0));
+    if (fn->type != RAY_LAMBDA && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
+        !fn_is_vary(fn, ray_and_vary_fn) && !fn_is_vary(fn, ray_or_vary_fn))
+        return special_form_value_error(fn);
+    return NULL;
+}
+
 /* An ordinary variadic builtin applied to `n` borrowed values. */
 static ray_t* call_vary_values(ray_t* fn, ray_t* const* args, int64_t n) {
     if (fn->attrs & RAY_FN_SPECIAL_FORM) return special_form_value_error(fn);
@@ -4866,12 +4901,13 @@ ray_t* call_fn1(ray_t* fn, ray_t* arg) {
 }
 
 /* Helper: call a function object with 2 args. Does not release fn or args. */
-ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
+static ray_t* call_fn2_impl(ray_t* fn, ray_t* a, ray_t* b, bool strict) {
     if (fn_is_restricted(fn)) return ray_error("access", "restricted");
     ray_binary_fn bin = NULL;
-    if (fn->type == RAY_BINARY)                  bin = (ray_binary_fn)(uintptr_t)fn->i64;
-    else if (fn_is_vary(fn, ray_and_vary_fn))    bin = ray_and_fn;
-    else if (fn_is_vary(fn, ray_or_vary_fn))     bin = ray_or_fn;
+    uint16_t dag_op = 0;
+    if (fn->type == RAY_BINARY)                  { bin = (ray_binary_fn)(uintptr_t)fn->i64; dag_op = RAY_FN_OPCODE(fn); }
+    else if (fn_is_vary(fn, ray_and_vary_fn))    { bin = ray_and_fn; dag_op = OP_AND; }
+    else if (fn_is_vary(fn, ray_or_vary_fn))     { bin = ray_or_fn;  dag_op = OP_OR; }
     if (bin) {
         ray_t* la = a;
         ray_t* lb = b;
@@ -4895,7 +4931,7 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
         }
         ray_t* r;
         if ((fn->attrs & RAY_FN_ATOMIC) && (is_collection(la) || is_collection(lb)))
-            r = atomic_map_binary(bin, la, lb);
+            r = atomic_map_binary_op(bin, dag_op, la, lb);
         else
             r = bin(la, lb);
         if (owned_a) ray_release(la);
@@ -4934,6 +4970,7 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
             if (owned_b) ray_release(lb);
             return out;
         }
+        if (strict) return ray_error("arity", "call: unary function expects one argument");
         /* Legacy helper behavior for unary functions without an overload. */
         return f(a);
     }
@@ -4942,6 +4979,15 @@ ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
         return call_vary_values(fn, args, 2);
     }
     return ray_error("type", "call: expected a callable function, got %s", ray_type_name(fn->type));
+}
+
+
+ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b) {
+    return call_fn2_impl(fn, a, b, false);
+}
+
+ray_t* call_fn2_strict(ray_t* fn, ray_t* a, ray_t* b) {
+    return call_fn2_impl(fn, a, b, true);
 }
 
 
@@ -7135,9 +7181,9 @@ ray_t* ray_fn(ray_t** args, int64_t n) {
     ray_t* closure = ray_env_capture_locals_rows(&caprows, &capq, args + 1, n - 1);
     if (source) ray_env_pop_scope();
     if (closure && RAY_IS_ERR(closure)) return closure;
-    /* A lambda made inside a query is query text: it keeps the query's
-     * literal rule by running on the tree walker, so it is never compiled.
-     * The serial of the query frame marks it. */
+    /* The query frame's serial marks query text. The original stays
+     * interpreted for query literal rules. An iterator may compile a
+     * private copy of a body independent of those rules (#3418). */
     if (!capq) capq = ray_env_query_serial();
     /* it captures every local it can see, those a narrow window has not
      * bound included, as a window binding them all gave it (#2757) */
@@ -7675,6 +7721,121 @@ static __attribute__((noinline)) bool lambda_query_plain(ray_t* lambda, ray_t* t
     return ok;
 }
 
+/* Query text has different literal and name rules. Admit only parameters,
+ * scalar constants and calls of first-order atomic operators. In particular
+ * a builtin-looking head can be a parameter, a capture or a source column. */
+typedef struct {
+    int64_t names[8];
+    int count;
+    int eval_depth;
+} callback_ops_t;
+
+static bool callback_expr(ray_t* e, ray_t* params, ray_t* cap, callback_ops_t* ops, int depth) {
+    if (!e || depth > 64 || (e->attrs & ATTR_QUOTED)) return false;
+    /* The walker calls ray_eval on the root and each nested operand. */
+    if (ops->eval_depth < depth + 1) ops->eval_depth = depth + 1;
+    int64_t* ids = ray_data(params);
+    if (e->type == -RAY_SYM) {
+        for (int64_t i = 0; i < params->len; i++)
+            if (ids[i] == e->i64) return true;
+        return false;
+    }
+    if (e->type != RAY_LIST) return e->type < 0;
+    if (e->len != 2 && e->len != 3) return false;
+    ray_t** el = ray_data(e);
+    ray_t* h = el[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return false;
+    int64_t id = h->i64;
+    if (ray_compile_special_name(id) || ray_sym_is_dotted(id)) return false;
+    for (int64_t i = 0; i < params->len; i++)
+        if (ids[i] == id) return false;
+    if ((cap && ray_dict_find_sym(cap, id) >= 0) || ray_env_get_local(id)) return false;
+    ray_t* op = ray_env_get_global(id);
+    if (!op || op->type != (e->len == 2 ? RAY_UNARY : RAY_BINARY) ||
+        !(op->attrs & RAY_FN_ATOMIC) || !RAY_FN_OPCODE(op) ||
+        (op->attrs & (RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED)) ||
+        ray_env_get_compiled(id) != op) return false;
+    int j = 0;
+    while (j < ops->count && ops->names[j] != id) j++;
+    if (j == ops->count) {
+        if (j == (int)(sizeof ops->names / sizeof *ops->names)) return false;
+        ops->names[ops->count++] = id;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (!callback_expr(el[i], params, cap, ops, depth + 1)) return false;
+    return true;
+}
+
+/* Only the private copy carries this trailer. No table or parent reference:
+ * frame changes invalidate even a table address reused in a later query. */
+typedef struct {
+    uint64_t globals, frames;
+    uintptr_t table;
+    int max_entry_depth;
+} callback_key_t;
+
+static inline callback_key_t* callback_key(ray_t* copy) {
+    return (callback_key_t*)((ray_t**)ray_data(copy) + LAMBDA_SLOTS);
+}
+
+static inline bool callback_current(ray_t* copy, ray_t* tbl) {
+    callback_key_t* key = callback_key(copy);
+    return key->frames == g_frame_epoch && key->table == (uintptr_t)tbl &&
+           key->globals == atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
+}
+
+/* Once per iterator, before the first call. Budget for schema lookup as
+ * well as compilation: a wide source can dwarf a small group's work. */
+bool ray_prepare_query_callback(ray_t* lambda, int64_t calls) {
+    if (!g_active_query_table || lambda_lifts(lambda) || LAMBDA_IS_COMPILED(lambda)) return false;
+    ray_t* tbl = g_query_source_table ? g_query_source_table : g_active_query_table;
+    ray_t* copy = LAMBDA_CONSTS(lambda);
+    if (copy) {
+        if (callback_current(copy, tbl)) return true;
+        LAMBDA_CONSTS(lambda) = NULL;
+        ray_release(copy);
+    }
+    if (tbl->type != RAY_TABLE || calls < QUERY_CALLBACK_MIN_CALLS + ray_table_ncols(tbl) / 32) return false;
+    uint64_t ge = atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
+    ray_t* params = LAMBDA_PARAMS(lambda);
+    ray_t* body = LAMBDA_BODY(lambda);
+    if (!params || params->type != RAY_SYM || (params->len != 1 && params->len != 2) ||
+        !body || body->type != RAY_LIST || body->len != 1) return false;
+    /* In particular, null is a keyword even in parameter position. */
+    int64_t* ids = ray_data(params);
+    for (int64_t i = 0; i < params->len; i++) {
+        if (ray_compile_special_name(ids[i]) || ray_sym_is_dotted(ids[i])) return false;
+        for (int64_t j = 0; j < i; j++) if (ids[i] == ids[j]) return false;
+    }
+    callback_ops_t ops = {0};
+    if (!callback_expr(*(ray_t**)ray_data(body), params, LAMBDA_CLOSURE(lambda), &ops, 0)) return false;
+    /* A source column shadows even a builtin. Check each distinct head
+     * only once, without fetching or decoding any columns. */
+    ray_t* schema = ray_table_schema(tbl);
+    if (!schema) return false;
+    int64_t* names = ray_data(schema);
+    for (int j = 0; j < ops.count; j++)
+        for (int64_t i = 0; i < schema->len; i++)
+            if (names[i] == ops.names[j]) return false;
+
+    copy = ray_alloc(LAMBDA_SLOTS * sizeof(ray_t*) + sizeof(callback_key_t));
+    if (!copy) return false;
+    copy->type = RAY_LAMBDA;
+    copy->attrs = 0;
+    copy->len = 0;
+    memset(ray_data(copy), 0, LAMBDA_SLOTS * sizeof(ray_t*));
+    ray_retain(params);
+    ray_retain(body);
+    LAMBDA_PARAMS(copy) = params;
+    LAMBDA_BODY(copy) = body;
+    ray_compile(copy);
+    if (!LAMBDA_IS_COMPILED(copy)) { ray_release(copy); return false; }
+    *callback_key(copy) = (callback_key_t){ge, g_frame_epoch, (uintptr_t)tbl,
+                                           RAY_EVAL_MAX_DEPTH - ops.eval_depth};
+    LAMBDA_CONSTS(lambda) = copy;
+    return true;
+}
+
 ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc) {
     if (RAY_UNLIKELY(lambda_lifts(lambda)))
         return call_lambda_impl(lambda, call_args, argc, false, 0, NULL, false, NULL);
@@ -7685,7 +7846,21 @@ ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc) {
      * query's rows.  A lambda made inside the query is query text and
      * keeps its own path, which already sees the columns; a body that can
      * reach no column (lambda_query_plain) needs no frame. */
-    if (RAY_UNLIKELY(g_active_query_table != NULL) && !LAMBDA_CAPQ(lambda)) {
+    if (RAY_UNLIKELY(g_active_query_table != NULL)) {
+        if (LAMBDA_CAPQ(lambda)) {
+            if (LAMBDA_IS_COMPILED(lambda)) return vm_exec(lambda, call_args, argc);
+            /* The walker forces even unused lazy arguments and reports
+             * generic nulls differently from the VM. Check on cache hits too. */
+            ray_t* copy = LAMBDA_CONSTS(lambda);
+            if (copy && (argc == 1 || argc == 2) &&
+                !RAY_IS_NULL(call_args[0]) && !ray_is_lazy(call_args[0]) &&
+                (argc == 1 || (!RAY_IS_NULL(call_args[1]) && !ray_is_lazy(call_args[1]))) &&
+                argc == ray_len(LAMBDA_PARAMS(lambda)) && __VM->scope_depth <= RAY_SCOPE_CAP - 2 &&
+                __VM->eval_depth <= callback_key(copy)->max_entry_depth &&
+                callback_current(copy, g_query_source_table ? g_query_source_table : g_active_query_table))
+                return vm_exec(copy, call_args, argc);
+            return call_lambda_impl(lambda, call_args, argc, false, 0, NULL, false, NULL);
+        }
         ray_t* tbl = g_query_source_table ? g_query_source_table : g_active_query_table;
         /* The cached answer first, inline: a plain body checked against
          * this table under this global epoch (lambda_query_plain). */
@@ -10030,6 +10205,7 @@ static void ray_register_builtins(void) {
     register_unary("value",    RAY_FN_NONE, ray_value_fn);
     register_unary("cols",     RAY_FN_NONE, ray_cols_fn);
     register_binary("xcol",    RAY_FN_NONE, ray_xcol_fn);
+    register_binary("hconcat", RAY_FN_NONE, ray_hconcat_fn);
     register_binary("xcols",   RAY_FN_NONE, ray_xcols_fn);
     register_binary("xkey",    RAY_FN_NONE, ray_xkey_fn);
     register_binary("xgroup",  RAY_FN_NONE, ray_xgroup_fn);
@@ -10346,6 +10522,7 @@ static void ray_register_builtins(void) {
     /* Directional fold/scan variants */
     register_vary("fold-left",   RAY_FN_NONE, ray_fold_left_fn);
     register_vary("fold-while",  RAY_FN_NONE, ray_fold_while_fn);
+    register_vary("converge",    RAY_FN_NONE, ray_converge_fn);
     register_vary("fold-right",  RAY_FN_NONE, ray_fold_right_fn);
     register_vary("scan-left",   RAY_FN_NONE, ray_scan_left_fn);
     register_vary("scan-right",  RAY_FN_NONE, ray_scan_right_fn);

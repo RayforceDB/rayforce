@@ -1,0 +1,93 @@
+;; @also-unfused
+;; #3331. A keyless sum of arithmetic giving a DATE or TIMESTAMP raises
+;; the type error the lone output raises, beside a literal or a column
+;; too, whatever rows are kept. Durations keep their sums.
+(set t (table [d v] (list [2024.01.01 2024.01.02] [1 2])))
+(set e (table [d v] (list (as 'DATE []) (as 'I64 []))))
+(set M (fn [x] (at x 'msg)))
+(set dmsg "sum expects a numeric or time-duration vector, got DATE")
+(set pmsg "sum expects a numeric or time-duration vector, got TIMESTAMP")
+
+;; The reported expression, run separately in each layout.
+(try (select {r: (sum (+ 0 (first d))) from: t}) M) -- dmsg
+(try (select {r: (sum (+ 0 (first d))) k: 7 from: t}) M) -- dmsg
+(try (select {r: (sum (+ 0 (first d))) w: d from: t}) M) -- dmsg
+(try (select {k: 7 r: (sum (+ 0 (first d))) from: t}) M) -- dmsg
+(try (select {w: d r: (sum (+ 0 (first d))) from: t}) M) -- dmsg
+(try (select {r: (sum (+ (first d) 1)) k: 7 from: t}) M) -- dmsg
+(try (select {r: (sum (+ (first d) 0)) w: v from: t}) M) -- dmsg
+(select {r: (sum (+ 0 (first d))) k: 7 from: t}) !- type
+
+;; One kept row, no kept row, and an empty table.
+(try (select {r: (sum (+ 0 (first d))) from: t where: (> v 1)}) M) -- dmsg
+(try (select {r: (sum (+ 0 (first d))) k: 7 from: t where: (> v 1)}) M) -- dmsg
+(try (select {r: (sum (+ 0 (first d))) w: d from: t where: (> v 1)}) M) -- dmsg
+(try (select {r: (sum (+ 0 (first d))) from: t where: (> v 9)}) M) -- dmsg
+(try (select {r: (sum (+ 0 (first d))) k: 7 from: t where: (> v 9)}) M) -- dmsg
+(try (select {r: (sum (+ 0 (first d))) w: d from: t where: (> v 9)}) M) -- dmsg
+(try (select {r: (sum (+ 0 (first d))) from: e}) M) -- dmsg
+(try (select {r: (sum (+ 0 (first d))) k: 7 from: e}) M) -- dmsg
+(try (select {r: (sum (+ 0 (first d))) w: d from: e}) M) -- dmsg
+
+;; The inner aggregate alone keeps select's own message in every layout.
+(set amsg "select: aggregation does not admit input type DATE")
+(try (select {r: (sum (first d)) from: t}) M) -- amsg
+(try (select {r: (sum (first d)) k: 7 from: t}) M) -- amsg
+(try (select {r: (sum (first d)) w: v from: t where: (> v 9)}) M) -- amsg
+
+;; A helper giving the date is refused too, as alone.
+(set H (fn [x] (+ 0 x)))
+(try (select {r: (sum (H (first d))) from: t}) M) -- dmsg
+(try (select {r: (sum (H (first d))) k: 7 from: t}) M) -- dmsg
+(try (select {r: (sum (H (first d))) w: v from: t}) M) -- dmsg
+(try (select {r: (sum ((fn [x] (+ 0 x)) (first d))) k: 7 from: t}) M) -- dmsg
+(try (select {r: (sum (H (first d))) k: 7 from: t where: (> v 1)}) M) -- dmsg
+(try (select {r: (sum (H (first d))) w: v from: t where: (> v 9)}) M) -- dmsg
+(try (select {r: (sum (H (first d))) k: 7 from: e}) M) -- dmsg
+
+;; Arithmetic giving a TIMESTAMP is refused the same way.
+(set ts (table [p v] (list (as 'TIMESTAMP [1000 2000]) [1 2])))
+(try (select {r: (sum (+ 0 (first p))) from: ts}) M) -- pmsg
+(try (select {r: (sum (+ 0 (first p))) k: 7 from: ts}) M) -- pmsg
+(try (select {r: (sum (+ 0 (first p))) w: p from: ts}) M) -- pmsg
+(try (select {r: (sum (+ 0 (first p))) k: 7 from: ts where: (> v 1)}) M) -- pmsg
+(try (select {r: (sum (+ 0 (first p))) w: v from: ts where: (> v 9)}) M) -- pmsg
+(try (select {r: (sum (+ 0 (first p))) k: 7 from: (take ts 0)}) M) -- pmsg
+(try (select {r: (sum (H (first p))) w: v from: ts}) M) -- pmsg
+
+;; A duration, even one computed from two timestamps, keeps its sum.
+(set tm (table [m v] (list (as 'TIME [1000 2000]) [1 2])))
+(set sp (table [s v] (list (as 'TIMESPAN [1000 2000]) [1 2])))
+(at (select {r: (sum (+ 0 (first m))) from: tm}) 'r) -- (as 'TIME [2000])
+(at (select {r: (sum (+ 0 (first m))) k: 7 from: tm}) 'r) -- (as 'TIME [2000])
+(at (select {r: (sum (+ 0 (first m))) w: v from: tm}) 'r) -- (as 'TIME [2000 2000])
+(at (select {r: (sum (+ 0 (first m))) k: 7 from: tm where: (> v 1)}) 'r) -- (as 'TIME [2000])
+(at (select {r: (sum (+ 0 (first s))) from: sp}) 'r) -- (as 'TIMESPAN [2000])
+(at (select {r: (sum (+ 0 (first s))) k: 7 from: sp}) 'r) -- (as 'TIMESPAN [2000])
+(at (select {r: (sum (+ 0 (first s))) w: v from: sp}) 'r) -- (as 'TIMESPAN [2000 2000])
+(at (select {r: (sum (+ 0 (first s))) w: v from: sp where: (> v 1)}) 'r) -- (as 'TIMESPAN [2000])
+(at (select {r: (sum (- (first p) (first p))) k: 7 from: ts}) 'r) -- (as 'TIMESPAN [0])
+(at (select {r: (sum (- (first p) (first p))) w: v from: ts}) 'r) -- (as 'TIMESPAN [0 0])
+
+;; An earlier output's error and an error in the argument win; a later
+;; output that raises does not replace the DATE error.
+(set ty (table [d y v] (list [2024.01.01 2024.01.02] ['a 'b] [1 2])))
+(try (select {a: (+ y 1) r: (sum (+ 0 (first d))) k: 7 from: ty}) M) -- "cannot add sym and i64"
+(try (select {a: (sum y) r: (sum (+ 0 (first d))) w: d from: ty}) M) -- "sum expects a numeric or time-duration vector, got SYM"
+(try (select {r: (sum (+ 'x (first d))) k: 7 from: ty}) M) -- "cannot add sym and date"
+(try (select {r: (sum (+ 'x (first d))) w: d from: ty}) M) -- "cannot add sym and date"
+(try (select {r: (sum (+ 0 (first d))) k: 7 z: (sum y) from: ty}) M) -- dmsg
+(try (select {r: (sum (+ 0 (first d))) w: d z: (+ y 1) from: ty}) M) -- dmsg
+(try (select {r: (sum (+ 0 (first d))) z: (+ 'x 1) from: ty}) M) -- dmsg
+
+;; Numbers are unchanged: #3325's spread and a singleton read once.
+(set n (table [v] (list [1 2 3 4])))
+(set B [1])
+(at (select {r: (sum (+ 0 (sum v))) k: 7 from: n}) 'r) -- [40]
+(at (select {r: (sum (* 2 (sum v))) w: v from: n}) 'r) -- [80 80 80 80]
+(at (select {r: (sum (+ 0 (sum B))) w: v from: n}) 'r) -- [4 4 4 4]
+(at (select {r: (sum (+ 0 (sum B))) w: v from: n where: (> v 1)}) 'r) -- [3 3 3]
+(at (select {r: (sum (+ 0 (first v))) k: 7 from: n}) 'r) -- [4]
+(at (select {r: (sum (+ 0 (first v))) w: v from: n where: (> v 2)}) 'r) -- [6 6]
+;; The direct sum of an atom outside a query keeps its own rule.
+(sum 2024.01.01) -- 2024.01.01

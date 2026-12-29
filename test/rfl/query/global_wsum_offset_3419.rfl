@@ -1,0 +1,108 @@
+;; @also-unfused
+;; #3419. A helper reading a numeric global, L=(fn [x] (+ z x)), is inlined
+;; with the global's value quoted in: (sum (L (wsum w v))) reads as
+;; (sum (+ (quote 0) (wsum w v))), which is the literal (sum (+ 0 (wsum w v)))
+;; of #3413. wsum takes the retained vectors once and the outer sum counts
+;; the arithmetic once per kept row, alone as beside a literal or column.
+(set t (table [v w] (list [1 2 3 4] [10 20 30 40])))
+(set t1 (table [v w] (list [1] [1])))
+(set empty (take t 0))
+(set z 0)
+(set L (fn [x] (+ z x)))
+
+;; One row: alone it raised wsum's scalar-cell type error.
+(at (select {r: (sum (L (wsum w v))) from: t1}) 'r) -- [1.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: t1}) 'r) -- [1.0]
+
+;; The inner values over the retained rows.
+(at (select {r: (wsum w v) from: t}) 'r) -- [300.0]
+(at (select {r: (wsum w v) from: t where: (> v 2)}) 'r) -- [250.0]
+(at (select {r: (wsum w v) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (wsum w v) from: empty}) 'r) -- [0.0]
+
+(at (select {r: (sum (L (wsum w v))) from: t}) 'r) -- [1200.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: t}) 'r) -- [1200.0]
+(at (select {r: (sum (L (wsum w v))) s: (sum v) from: t}) 'r) -- [1200.0]
+(select {r: (sum (L (wsum w v))) c: v from: t}) -- (table [r c] (list [1200.0 1200.0 1200.0 1200.0] [1 2 3 4]))
+(at (select {r: (sum (+ 0 (wsum w v))) k: 7 from: t}) 'r) -- [1200.0]
+
+(at (select {r: (sum (L (wsum w v))) from: t where: (> v 2)}) 'r) -- [500.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: t where: (> v 2)}) 'r) -- [500.0]
+(at (select {r: (sum (L (wsum w v))) s: (sum v) from: t where: (> v 2)}) 'r) -- [500.0]
+(select {r: (sum (L (wsum w v))) c: v from: t where: (> v 2)}) -- (table [r c] (list [500.0 500.0] [3 4]))
+
+(at (select {r: (sum (L (wsum w v))) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: t where: (> v 9)}) 'r) -- [0.0]
+(count (select {r: (sum (L (wsum w v))) c: v from: t where: (> v 9)})) -- 0
+(at (select {r: (sum (L (wsum w v))) from: empty}) 'r) -- [0.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: empty}) 'r) -- [0.0]
+(count (select {r: (sum (L (wsum w v))) c: v from: empty})) -- 0
+
+;; Without the outer sum the helper keeps the single weighted value.
+(at (select {r: (L (wsum w v)) from: t}) 'r) -- [300.0]
+(at (select {r: (L (wsum w v)) k: 7 from: t}) 'r) -- [300.0]
+(at (select {r: (L (wsum w v)) k: 7 from: t where: (> v 2)}) 'r) -- [250.0]
+
+;; A nonzero global counts once per kept row, as the literal does.
+(set z 1)
+(at (select {r: (sum (L (wsum w v))) from: t}) 'r) -- [1204.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: t}) 'r) -- [1204.0]
+(at (select {r: (sum (+ 1 (wsum w v))) k: 7 from: t}) 'r) -- [1204.0]
+(at (select {r: (sum (L (wsum w v))) c: v from: t}) 'r) -- [1204.0 1204.0 1204.0 1204.0]
+(at (select {r: (sum (L (wsum w v))) from: t where: (> v 2)}) 'r) -- [502.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: t where: (> v 2)}) 'r) -- [502.0]
+(at (select {r: (sum (L (wsum w v))) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (L (wsum w v))) from: empty}) 'r) -- [0.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: empty}) 'r) -- [0.0]
+(set z 2.5)
+(at (select {r: (sum (L (wsum w v))) from: t}) 'r) -- [1210.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: t}) 'r) -- [1210.0]
+(set M (fn [x] (* z x)))
+(at (select {r: (sum (M (wsum w v))) from: t}) 'r) -- [3000.0]
+(at (select {r: (sum (M (wsum w v))) k: 7 from: t}) 'r) -- [3000.0]
+(set z 0)
+
+;; The global is the helper's, not a caller's local of the same name.
+(do (let z 5) (at (select {r: (sum (L (wsum w v))) from: t}) 'r)) -- [1200.0]
+(do (let z 5) (at (select {r: (sum (L (wsum w v))) k: 7 from: t}) 'r)) -- [1200.0]
+((fn [z] (at (select {r: (sum (L (wsum w v))) from: t}) 'r)) 5) -- [1200.0]
+((fn [z] (at (select {r: (sum (L (wsum w v))) k: 7 from: t}) 'r)) 5) -- [1200.0]
+
+;; A source column z is read per row: 10 + 1200 and 7 + 500.
+(set tz (table [v w z] (list [1 2 3 4] [10 20 30 40] [1 2 3 4])))
+(at (select {r: (sum (L (wsum w v))) from: tz}) 'r) -- [1210.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: tz}) 'r) -- [1210.0]
+(at (select {r: (sum (L (wsum w v))) from: tz where: (> v 2)}) 'r) -- [507.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: tz where: (> v 2)}) 'r) -- [507.0]
+
+;; A lexical closure is not inlined and keeps its one value.
+(do (let d 0) (let P (fn [x] (+ d x))) (at (select {r: (sum (P (wsum w v))) from: t}) 'r)) -- [300.0]
+(do (let d 0) (let P (fn [x] (+ d x))) (at (select {r: (sum (P (wsum w v))) k: 7 from: t}) 'r)) -- [300.0]
+(do (let d 0) (let P (fn [x] (+ d x))) (at (select {r: (sum (P (wsum w v))) from: t where: (> v 2)}) 'r)) -- [250.0]
+(do (let d 0) (let P (fn [x] (+ d x))) (at (select {r: (sum (P (wsum w v))) k: 7 from: t where: (> v 2)}) 'r)) -- [250.0]
+
+;; Scalar arguments are still wsum's own type error.
+(select {r: (sum (L (wsum 1 2))) from: t}) !- type
+(select {r: (sum (L (wsum 1 2))) k: 7 from: t}) !- type
+
+;; A non-numeric global keeps its own rules.
+(set z 'a)
+(select {r: (sum (L (wsum w v))) from: t}) !- type
+(select {r: (sum (L (wsum w v))) k: 7 from: t}) !- type
+(set z 0)
+
+;; Under an inner sum the global helper reads as its expansion too (#3403).
+(at (select {r: (sum (L (sum v))) from: t}) 'r) -- [40]
+(at (select {r: (sum (L (sum v))) k: 7 from: t}) 'r) -- [40]
+(at (select {r: (sum (L (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [14]
+
+;; Rebound quote: the planner quotes the global with its private head.
+(set quote (fn [x] 99))
+(at (select {r: (sum (L (wsum w v))) from: t}) 'r) -- [1200.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: t}) 'r) -- [1200.0]
+(at (select {r: (sum (L (wsum w v))) from: t where: (> v 2)}) 'r) -- [500.0]
+(at (select {r: (sum (L (wsum w v))) k: 7 from: t where: (> v 2)}) 'r) -- [500.0]
+(at (select {r: (sum (L (wsum w v))) c: v from: t}) 'r) -- [1200.0 1200.0 1200.0 1200.0]
+(set z 1)
+(at (select {r: (sum (L (wsum w v))) k: 7 from: t}) 'r) -- [1204.0]

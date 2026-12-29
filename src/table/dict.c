@@ -211,6 +211,47 @@ static inline bool dict_numeric_type(int8_t t) {
            t == RAY_BOOL || t == RAY_F64 || t == RAY_F32;
 }
 
+/* Normalize both sides of a mixed numeric probe before hashing. Distinct
+ * I64 keys can have the same double value, so the first of those rows must
+ * win, just as in the scalar cross-type scan. */
+static ray_t* dict_numeric_keys_as_f64(ray_t* keys) {
+    ray_t* vec = ray_vec_new(RAY_F64, keys->len);
+    if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);
+    vec->len = keys->len;
+    double* data = ray_data(vec);
+    for (int64_t i = 0; i < keys->len; i++) {
+        ray_t cell = ray_timespan_cell(keys, i);
+        if (RAY_ATOM_IS_NULL(&cell)) {
+            data[i] = NULL_F64;
+            vec->attrs |= RAY_ATTR_HAS_NULLS;
+        } else {
+            data[i] = as_f64(&cell);
+        }
+    }
+    return vec;
+}
+
+ray_t* ray_dict_find_vector(ray_t* dict, ray_t* probes) {
+    ray_t* keys = ray_dict_keys(dict);
+    if (keys->type == probes->type &&
+        !((keys->attrs & RAY_ATTR_SLICE) && (probes->attrs & RAY_ATTR_HAS_NULLS))) {
+        ray_t* pos = ray_find_fn(keys, probes);
+        return pos ? pos : ray_error("oom", NULL);
+    }
+    if (keys->type == probes->type ||
+        !dict_numeric_type(keys->type) || !dict_numeric_type(probes->type))
+        return NULL;
+
+    ray_t* haystack = dict_numeric_keys_as_f64(keys);
+    if (RAY_IS_ERR(haystack)) return haystack;
+    ray_t* needles = dict_numeric_keys_as_f64(probes);
+    if (RAY_IS_ERR(needles)) { ray_release(haystack); return needles; }
+    ray_t* pos = ray_find_fn(haystack, needles);
+    ray_release(needles);
+    ray_release(haystack);
+    return pos ? pos : ray_error("oom", NULL);
+}
+
 /* Typed `keys` probed by `key_atom` of another type: the first cell atom_eq
  * calls equal to it, as a scan of the boxed cells (a LIST of keys) finds.
  * Two numeric types: a null meets a null (one null class), and a value a
@@ -851,6 +892,31 @@ ray_t* ray_dict_upsert(ray_t* d, ray_t* key_atom, ray_t* val) {
      * See dict_sym_keys_to_runtime. */
     ray_t* err = dict_keys_to_runtime_in(d);
     if (!err) err = dict_write_at(d, key_atom, val, dict_find_idx_impl(d, key_atom, true));   /* keys runtime now */
+    if (err) { ray_release(d); return err; }
+    return d;
+}
+
+ray_t* ray_dict_set_at(ray_t* d, int64_t idx, ray_t* val) {
+    if (!d || RAY_IS_ERR(d) || d->type != RAY_DICT) {
+        if (d && !RAY_IS_ERR(d)) ray_release(d);
+        return d && RAY_IS_ERR(d) ? d : ray_error("type", "dict set: target must be a dict");
+    }
+    if (!val || RAY_IS_ERR(val)) {
+        ray_release(d);
+        return val ? val : ray_error("type", "dict set: value is null");
+    }
+    ray_t* vals = ray_dict_vals(d);
+    if (!vals || idx < 0 || idx >= vals->len) {
+        ray_release(d);
+        return ray_error("domain", "dict set: index out of range");
+    }
+    ray_t* dc = ray_cow(d);
+    if (!dc || RAY_IS_ERR(dc)) {
+        ray_release(d);
+        return dc ? dc : ray_error("oom", NULL);
+    }
+    d = dc;
+    ray_t* err = dict_write_at(d, NULL, val, idx);
     if (err) { ray_release(d); return err; }
     return d;
 }

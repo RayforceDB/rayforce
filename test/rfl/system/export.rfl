@@ -336,5 +336,14 @@ exp_c1.val -- 1
 (< (at (.mem.ts (do (let dv exp_q.double_v) (select {r: (dv v) from: exp_big}))) 'alloc-count) 500) -- true
 (set * exp_orig_mul_let)
 
+;; The DAG may lower a library helper with several statements under rebinding.
+(exp_write "seq_lib.rfl" "'(export [twice_plus_one])' '(let twice_plus_one (fn [x] (let y (* x 2)) (+ y 1)))'") -- 0
+(set exp_seq (require (format "%/seq_lib.rfl" exp_dir)))
+(set * (fn [a b] 999))
+(at (select {r: (exp_seq.twice_plus_one v) from: exp_tbl}) 'r) -- [3 5 7]
+(set _ (select {r: (exp_seq.twice_plus_one v) from: exp_big}))
+(< (at (.mem.ts (select {r: (exp_seq.twice_plus_one v) from: exp_big})) 'alloc-count) 500) -- true
+(set * exp_orig_mul_let)
+
 ;; Clean up scratch dir.
 (.sys.exec (format "rm -rf %; true" exp_dir)) -- 0

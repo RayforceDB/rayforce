@@ -1,0 +1,78 @@
+;; #3350. Validate column-free operands once in source order even when
+;; there are no cells to evaluate.
+(set t (table [v f] (list [1 2 3 4] [1.5 0Nf 2.5 4.0])))
+(set empty (take t 0))
+(select {r: (sum (+ (sum v) (sum (enlist 'x)))) from: t where: (> v 9)}) !- type
+(select {r: (sum (+ (sum v) (sum (enlist unknown)))) from: t where: (> v 9)}) !- name
+(select {r: (sum (+ (sum v) (sum (enlist 'x)))) s: (sum v) from: t where: (> v 9)}) !- type
+(select {s: (sum v) r: (sum (+ (sum v) (sum (enlist unknown)))) from: t where: (> v 9)}) !- name
+(select {r: (sum (+ (sum (enlist unknown)) (+ (sum v) (sum (enlist 'x))))) from: empty}) !- name
+(select {r: (sum (+ (sum (enlist 'x)) (+ (sum v) (sum (enlist unknown))))) s: (sum v) from: empty}) !- type
+
+(set syms (table [v] (list ['a 'b])))
+(select {r: (sum (+ (sum v) (sum (enlist unknown)))) k: 7 from: syms}) !- type
+;; Alone, a SYM column stays with the row evaluator, as before.
+(select {r: (sum (+ (sum v) (sum (enlist unknown)))) from: syms}) !- name
+(select {r: (sum (+ (sum (enlist unknown)) (sum v))) from: syms}) !- name
+
+;; Only numeric column operands go in bulk; any other column operand
+;; keeps the row evaluator, its checks and its error order.
+(set m (table [v s d] (list [1 2 3 4] ['a 'b 'c 'd] (as 'DATE [1 2 3 4]))))
+(select {r: (sum (+ (sum (if (> v 0) v d)) (sum (enlist 1)))) from: m}) !- type
+(select {r: (sum (+ (sum (if (> v 0) v d)) (sum (enlist 1)))) q: (sum v) from: m}) !- type
+(select {r: (sum (+ (sum (if (> v 0) v d)) (sum (enlist 1)))) from: m where: (> v 2)}) !- type
+(select {r: (sum (+ (sum (if (> v 0) v d)) (sum (enlist 1)))) from: m where: (> v 9)}) !- type
+(select {r: (sum (+ (sum (if (> v 0) v d)) (sum (enlist 1)))) q: (sum v) from: m where: (> v 9)}) !- type
+(select {r: (sum (+ (sum (+ s 1)) (sum (enlist unknown)))) from: m}) !- type
+(select {r: (sum (+ (sum (+ s 1)) (sum (enlist unknown)))) q: (sum v) from: m}) !- type
+(select {r: (sum (+ (sum (enlist unknown)) (sum (+ s 1)))) from: m}) !- name
+(select {r: (sum (+ (sum (enlist unknown)) (sum (+ s 1)))) q: (sum v) from: m}) !- name
+(at (select {r: (sum (+ (count (sum s)) (sum (enlist 1)))) from: m}) 'r) -- [8]
+(at (select {r: (sum (+ (count (sum s)) (sum (enlist 1)))) q: (sum v) from: m}) 'r) -- [8]
+(at (select {r: (sum (+ (count (sum d)) (sum (enlist 1)))) from: m}) 'r) -- [8]
+(at (select {r: (sum (+ (count (sum d)) (sum (enlist 1)))) q: (sum v) from: m}) 'r) -- [8]
+(at (select {r: (sum (+ (count (sum s)) (sum (enlist 1)))) from: m where: (> v 2)}) 'r) -- [4]
+(at (select {r: (sum (+ (count (sum s)) (sum (enlist 1)))) from: m where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (+ (sum (+ s 1)) (sum (enlist unknown)))) from: m where: (> v 9)}) 'r) -- [0]
+
+;; Check all four layouts against the sum of the retained cells.
+(set layouts (list "" "s: (sum v)" "k: 7" "w: v"))
+(set totals (fn [expr pred] (map (fn [sib] (at (eval (parse (format "(select {r: (sum %) % from: t %})" expr sib pred))) 'r)) layouts)))
+(set computed "(+ (sum v) (sum (enlist (+ 1 2))))")
+(totals computed "") -- (list [22] [22] [22] [22 22 22 22])
+(totals computed "where: (> v 2)") -- (list [13] [13] [13] [13 13])
+(totals computed "where: (> v 9)") -- (list [0] [0] [0] (take [0] 0))
+(totals "(+ (sum f) (sum (enlist 1)))" "where: (> v 2)") -- (list [8.5] [8.5] [8.5] [8.5 8.5])
+(at (select {r: (sum (+ (sum f) (sum (enlist 1)))) from: empty}) 'r) -- [0]
+(set B [1 2 3 4])
+(totals "(+ (sum (enlist 1)) (sum B))" "") -- (list [14] [14] [14] [14 14 14 14])
+(totals "(+ (sum (enlist 1)) (sum B))" "where: (> v 2)") -- (list [9] [9] [9] [9 9])
+(set n (table [v] (list [0Nl 0Nl 0Nl 4])))
+(map (fn [sib] (at (eval (parse (format "(select {r: (sum (+ (sum v) (sum (enlist 1)))) % from: n})" sib))) 'r)) layouts) -- (list [5] [5] [5] [5 5 5 5])
+(at (select {r: (sum (+ (sum v) (sum (enlist 1)))) s: (sum v) from: empty}) 'r) -- [0]
+
+;; A helper reading a row still runs only for retained rows.
+(set ticks 0)
+(set bump (fn [x] (do (set ticks (+ ticks 1)) x)))
+(at (select {r: (sum (+ (sum v) (sum (enlist (bump v))))) from: t where: (> v 9)}) 'r) -- [0]
+ticks -- 0
+(at (select {r: (sum (+ (sum v) (sum (enlist (bump v))))) from: t where: (> v 2)}) 'r) -- [14]
+ticks -- 2
+
+;; Bound cumulative allocation, including temporary reduction DAGs.
+(set big (table [v f] (list (til 10000) (as 'F64 (til 10000)))))
+(set stats (.mem.ts (select {r: (sum (+ (sum f) (sum (enlist 1)))) from: big})))
+(at stats 'result) -- (table [r] (list [50005000.0]))
+(< (at stats 'allocated-bytes) 2000000) -- true
+(set stats (.mem.ts (select {r: (sum (+ (sum v) (sum (enlist 1)))) s: (sum v) from: big})))
+(at stats 'result) -- (table [r s] (list [50005000] [49995000]))
+(< (at stats 'allocated-bytes) 2000000) -- true
+(set stats (.mem.ts (select {r: (sum (+ (sum v) (sum (enlist (+ 1 2))))) from: big})))
+(at stats 'result) -- (table [r] (list [50025000]))
+(< (at stats 'allocated-bytes) 2000000) -- true
+
+;; Above the parallel threshold the fused I64 sum needs no row vector.
+(set large (table [v] (list (til 200000))))
+(set stats (.mem.ts (select {r: (sum (+ (sum v) (sum (enlist 1)))) from: large})))
+(at stats 'result) -- (table [r] (list [20000100000]))
+(< (at stats 'allocated-bytes) 65536) -- true

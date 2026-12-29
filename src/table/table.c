@@ -73,7 +73,7 @@ static inline ray_t* tbl_cols(ray_t* tbl) {
     return tbl_slots(tbl)[1];
 }
 
-static bool table_col_is_valid(ray_t* col) {
+bool ray_table_col_is_valid(ray_t* col) {
     if (!col || RAY_IS_ERR(col)) return false;
     return col->type == RAY_LIST ||
            ray_is_vec(col) ||
@@ -165,7 +165,7 @@ ray_t* ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec) {
         ray_release(tbl);
         return err;
     }
-    if (!table_col_is_valid(col_vec)) {
+    if (!ray_table_col_is_valid(col_vec)) {
         ray_release(tbl);
         return ray_error("domain", "table add_col: column must be list/vector-like, got %s",
                          col_vec ? ray_type_name(col_vec->type) : "null");
@@ -222,7 +222,7 @@ ray_t* ray_table_validate_rectangular(ray_t* tbl, const char* context) {
     int64_t expected = 0;
     for (int64_t i = 0; i < cols->len; i++) {
         ray_t* col = col_ptrs[i];
-        if (!table_col_is_valid(col))
+        if (!ray_table_col_is_valid(col))
             return ray_error("domain", "%s: column must be list/vector-like, got %s",
                              where, col ? ray_type_name(col->type) : "null");
         int64_t got = table_col_nrows(col);

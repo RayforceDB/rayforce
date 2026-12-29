@@ -4379,17 +4379,9 @@ static rowsel_builder_t* pred_sel_builders_alloc(int64_t nrows, ray_pool_t* pool
         (rowsel_builder_t*)ray_alloc_raw((size_t)n_builders * sizeof(rowsel_builder_t));
     if (!builders) return NULL;
 
-    if (par) {
-        for (uint32_t i = 0; i < n_builders; i++) {
-            int64_t s = (int64_t)i * grain;
-            int64_t e = s + grain;
-            if (e > nrows) e = nrows;
-            uint32_t segs = (uint32_t)((e - s + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS);
-            rowsel_builder_init(&builders[i], segs);
-        }
-    } else {
-        rowsel_builder_init(&builders[0], (uint32_t)n_segs);
-    }
+    /* no allocation here (a large table has thousands): each builder's
+     * arrays are allocated by its task, at its first kept row */
+    rowsel_builders_init(builders, n_builders, n_segs, par ? (uint32_t)RAY_DISPATCH_MORSELS : 0);
 
     *parallel       = par;
     *n_builders_out = n_builders;
@@ -4590,29 +4582,15 @@ ray_t* exec_pred_to_selection(ray_graph_t* g, ray_op_t* pred, int64_t nrows,
  * the segment's n bools. */
 static ray_t* refine_emit_mix(rowsel_builder_t* b, uint32_t seg, const uint16_t* ix, uint32_t cnt,
                               const uint8_t* res, int64_t n) {
-    b->seg_off[seg] = b->idx_len;
-    b->seg_flags[seg] = RAY_SEL_NONE;
-    b->seg_off[seg + 1] = b->idx_len;
-    if (b->idx_len + cnt > b->idx_cap) {
-        uint32_t newcap = b->idx_cap ? b->idx_cap : 8u;
-        while (newcap < b->idx_len + cnt) newcap *= 2u;
-        uint16_t* ni = (uint16_t*)ray_realloc_raw(b->idx, (size_t)newcap * sizeof(uint16_t));
-        if (!ni) return ray_error("oom", "refinement selection");
-        b->idx = ni;
-        b->idx_cap = newcap;
-    }
+    uint16_t keep[RAY_MORSEL_ELEMS];
     uint32_t pc = 0;
     for (uint32_t k = 0; k < cnt; k++) {
         if (ix[k] >= n)                 /* as gsel_range reports it */
             return ray_error("corrupt", "refinement: selection row %u past its segment", (unsigned)ix[k]);
-        if (!res || res[ix[k]]) b->idx[b->idx_len + pc++] = ix[k];
+        if (!res || res[ix[k]]) keep[pc++] = ix[k];
     }
-    b->total_pass += pc;
-    if (pc == 0) b->seg_flags[seg] = RAY_SEL_NONE;
-    else if ((int64_t)pc == n) b->seg_flags[seg] = RAY_SEL_ALL;   /* ALL contributes nothing to idx[] */
-    else { b->seg_flags[seg] = RAY_SEL_MIX; b->idx_len += pc; }
-    b->seg_off[seg + 1] = b->idx_len;
-    return NULL;
+    rowsel_emit_list(b, seg, keep, pc, n);
+    return b->oom ? ray_error("oom", "refinement selection") : NULL;
 }
 
 typedef struct {
@@ -4638,7 +4616,7 @@ static void expr_refine_task(expr_refine_ctx_t* c, uint32_t t) {
     if (ray_scan_fail_skip(c->fail, start)) {
         for (int64_t seg = s0; seg < s1; seg++) {      /* the builder still covers its segments */
             const uint32_t ls = (uint32_t)(seg - s0);
-            sb->seg_off[ls] = sb->idx_len; sb->seg_flags[ls] = RAY_SEL_NONE; sb->seg_off[ls + 1] = sb->idx_len;
+            rowsel_emit_uniform(sb, ls, 0, 0);
         }
         return;
     }
@@ -4663,10 +4641,7 @@ static void expr_refine_task(expr_refine_ctx_t* c, uint32_t t) {
         const uint8_t f = c->flags[seg];
         if (f == RAY_SEL_NONE || failed) {
             /* rowsel_emit_segment's NONE outcome without scanning n bools */
-            const uint32_t ls = seg - base_seg;
-            sb->seg_off[ls] = sb->idx_len;
-            sb->seg_flags[ls] = RAY_SEL_NONE;
-            sb->seg_off[ls + 1] = sb->idx_len;
+            rowsel_emit_uniform(sb, seg - base_seg, 0, n);
             continue;
         }
         const uint8_t* res = NULL;
@@ -4677,9 +4652,7 @@ static void expr_refine_task(expr_refine_ctx_t* c, uint32_t t) {
         if (err) { ray_scan_fail_note(c->fail, start, err); failed = true; res = NULL; }
         const uint32_t ls = seg - base_seg;
         if (!res) {
-            sb->seg_off[ls] = sb->idx_len;
-            sb->seg_flags[ls] = RAY_SEL_NONE;
-            sb->seg_off[ls + 1] = sb->idx_len;
+            rowsel_emit_uniform(sb, ls, 0, n);
             continue;
         }
         if (f == RAY_SEL_MIX) {
@@ -4725,8 +4698,7 @@ ray_t* exec_pred_refine_selection(ray_graph_t* g, ray_op_t* pred, ray_t* sel, bo
     const uint32_t n_builders = (uint32_t)(ntask > 0 ? ntask : 1);
     rowsel_builder_t* builders = (rowsel_builder_t*)ray_alloc_raw((size_t)n_builders * sizeof(rowsel_builder_t));
     if (!builders) return NULL;
-    for (uint32_t t = 0; t < n_builders; t++)
-        rowsel_builder_init(&builders[t], (uint32_t)(n_segs * (t + 1) / n_builders - n_segs * t / n_builders));
+    rowsel_builders_init(builders, n_builders, n_segs, 0);
     ray_scan_fail_t fail; ray_scan_fail_init(&fail);
     expr_enc_plan_t plan;
     expr_refine_ctx_t ctx = { .expr = &ex, .plan = expr_enc_plan_build(&ex, &plan),

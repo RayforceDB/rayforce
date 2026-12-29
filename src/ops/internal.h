@@ -1414,6 +1414,8 @@ extern _Atomic(uint64_t) ray_join_prefilter_skips;
 int64_t  ray_join_par_min(void);
 void     ray_join_set_par_min(int64_t rows);
 extern _Atomic(uint64_t) ray_join_par_probes; /* count + fill dispatches */
+extern _Atomic(uint64_t) ray_join_left_lookups; /* left joins run as a lookup over distinct right keys */
+extern _Atomic(uint64_t) ray_group_if_bytes;    /* grouped sum/mean inputs (if c a b) taken as bytes */
 extern bool     ray_agg_engine_v2; /* route OP_GROUP through v2 agg engine; default ON (agg_engine.c) */
 void ray_expr_stats_init(void);
 
@@ -2210,6 +2212,13 @@ ray_t* exec_group(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t group_limit)
 /* Monotonic count of streaming parted-GROUP kernel (exec_group_per_partition)
  * entries.  O(1) per query; surfaced via (.sys.mem)'s "group-perpart-runs". */
 int64_t ray_group_perpart_runs(void);
+/* Runs of the two-pass derived-key grouping that took its fused passes
+ * (ops/query.c dk2_fuse_*): (.sys.mem)'s dkey-fused-runs. */
+int64_t ray_derived_key_fused_runs(void);
+/* Runs of the partitioned dense grouping that counted its groups in place,
+ * every aggregate a COUNT (ops/agg_engine.c): (.sys.mem)'s
+ * group-count-parts-runs. */
+int64_t ray_group_count_parts_runs(void);
 /* Runs of the per-distinct-code string path (ops/string.c, sym_map_by_code)
  * that served since process start: (.sys.mem)'s sym-map-runs. */
 int64_t ray_string_sym_map_runs(void);
@@ -2218,6 +2227,9 @@ int64_t ray_string_sym_map_runs(void);
  * the result): (.sys.mem)'s sym-map-row-runs and sym-map-same-runs. */
 int64_t ray_string_sym_map_row_runs(void);
 int64_t ray_string_sym_map_same_runs(void);
+/* The like conjuncts of a filter matched straight into its selection
+ * (ray_like_sym_sel): (.sys.mem)'s like-sel-runs. */
+int64_t ray_string_like_sel_runs(void);
 /* A BOOL or I64 value of one SYM column's string evaluated once per code
  * the rows use (ops/string.c): the plan hook (NULL: not such a value, its
  * operators run), the same check with nothing run, and an if chain's
@@ -3018,11 +3030,25 @@ ray_t* exec_flatten_parted_table(ray_t* tbl);
 ray_t* pivot_col_names(ray_t* pcol, int64_t* rows, int64_t n, ray_t* tbl);
 
 /* ── embedding.c / rerank.c ── */
-/* A query, laid out once for whatever width a row turns out to have. */
+/* How the cosine of a row of one width is to be taken against the query:
+ * EMB_Q_IN, by the kernels against cd / cf, the query scaled by a power of
+ * two when its own sum of squares is out of range in that width; KEEP, the
+ * kernel's answer stands for every row, as for a query of zeros (at 1 from
+ * all), a missing coordinate or one past the width, which no scaling helps. */
+enum { EMB_Q_IN, EMB_Q_KEEP };
+
+/* A query, laid out once for whatever width a row turns out to have;
+ * emb_query_init fills every field. */
 typedef struct emb_query {
     double* d;      /* dim doubles; owns the block the floats are in too */
     float*  f;      /* the same as floats */
     double  norm;
+    double* cd;     /* the query a cosine sees in doubles: d, or d scaled into range */
+    float*  cf;     /* and in floats: f, or f scaled into range */
+    void*   cbuf;   /* the block of a scaled cd / cf, NULL when neither is */
+    double  cnorm64, cnorm32; /* the norms of cd and cf */
+    double  big64, big32; /* near the largest of d, of f: emb_cos_redo scales by its power of two */
+    uint8_t cos64, cos32; /* EMB_Q_* for rows of doubles (and integers), of floats */
     int32_t dim;
 } emb_query_t;
 
@@ -3048,6 +3074,10 @@ ray_t* exec_tz_shift(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_like(ray_graph_t* g, ray_op_t* op);
 /* Shared LIKE kernel over a STR/SYM column (see string.c); selection may be NULL. */
 ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection);
+/* A filter's predicate `op`, (like col pat) or (not (like col pat)) over
+ * a SYM column of g->table, as the selection refining `sel` (NULL: every
+ * row): NULL + !*all_pass for any other predicate (the BOOL path runs). */
+ray_t* exec_like_selection(ray_graph_t* g, ray_op_t* op, ray_t* sel, bool* all_pass);
 /* LIKE / ILIKE with a STR column as the pattern: row i against pattern i (#1615). */
 ray_t* ray_like_rows(ray_t* x, ray_t* pat, bool ci);
 /* Test hook: segments of a generation-2 STR column a like read by vector
@@ -3244,5 +3274,8 @@ static inline bool ray_pred_atom_type_ok(int8_t t) {
 
 /* Owned merged query dict, or NULL when nested select composition is unsafe. */
 ray_t* ray_select_merge_plan(ray_t* dict);
+
+/* Read a symbol atom, vector, or list into caller-provided runtime IDs. */
+ray_t* ray_table_read_symbols(ray_t* arg, const char* fn, int64_t* syms);
 
 #endif /* RAY_EXEC_INTERNAL_H */

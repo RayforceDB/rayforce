@@ -1,0 +1,76 @@
+;; @also-unfused
+;; #3399. Leave the pure helpers uninstrumented so they can expand.
+(set t (table [g v] (list [1 1 2] [1 2 3])))
+(set GE enlist)
+(set E2 (fn [x] (enlist (enlist x))))
+
+(at (select {s: (count (enlist (enlist v))) from: t}) 's) -- [3]
+(at (select {s: (count (enlist (enlist v))) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (enlist (enlist v))) m: (sum v) from: t}) 's) -- [3]
+(at (select {s: (count (enlist (enlist v))) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (enlist (enlist v))) k: 7 from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (enlist (enlist v))) m: (sum v) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (enlist (enlist v))) from: t where: (> v 3)}) 's) -- [0]
+(at (select {s: (count (enlist (enlist v))) k: 7 from: t where: (> v 3)}) 's) -- [0]
+(at (select {s: (count (enlist (enlist v))) m: (sum v) from: t where: (> v 3)}) 's) -- [0]
+(at (select {s: (count (enlist (enlist v))) by: g from: t}) 's) -- [2 1]
+
+(at (select {s: (count (GE (GE v))) from: t}) 's) -- [3]
+(at (select {s: (count (GE (GE v))) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (GE (GE v))) m: (sum v) from: t}) 's) -- [3]
+(at (select {s: (count (GE (GE v))) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (GE (GE v))) k: 7 from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (GE (GE v))) m: (sum v) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (GE (GE v))) from: t where: (> v 3)}) 's) -- [0]
+(at (select {s: (count (GE (GE v))) k: 7 from: t where: (> v 3)}) 's) -- [0]
+(at (select {s: (count (GE (GE v))) m: (sum v) from: t where: (> v 3)}) 's) -- [0]
+(at (select {s: (count (GE (GE v))) by: g from: t}) 's) -- [2 1]
+
+(at (select {s: (count ((fn [x] (enlist (enlist x))) v)) from: t}) 's) -- [3]
+(at (select {s: (count ((fn [x] (enlist (enlist x))) v)) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count ((fn [x] (enlist (enlist x))) v)) m: (sum v) from: t}) 's) -- [3]
+(at (select {s: (count ((fn [x] (enlist (enlist x))) v)) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count ((fn [x] (enlist (enlist x))) v)) k: 7 from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count ((fn [x] (enlist (enlist x))) v)) m: (sum v) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count ((fn [x] (enlist (enlist x))) v)) from: t where: (> v 3)}) 's) -- [0]
+(at (select {s: (count ((fn [x] (enlist (enlist x))) v)) k: 7 from: t where: (> v 3)}) 's) -- [0]
+(at (select {s: (count ((fn [x] (enlist (enlist x))) v)) m: (sum v) from: t where: (> v 3)}) 's) -- [0]
+(at (select {s: (count ((fn [x] (enlist (enlist x))) v)) by: g from: t}) 's) -- [2 1]
+
+(at (select {s: (count (E2 v)) from: t}) 's) -- [3]
+(at (select {s: (count (E2 v)) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (E2 v)) m: (sum v) from: t}) 's) -- [3]
+(at (select {s: (count (E2 v)) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (E2 v)) k: 7 from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (E2 v)) m: (sum v) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (E2 v)) from: t where: (> v 3)}) 's) -- [0]
+(at (select {s: (count (E2 v)) k: 7 from: t where: (> v 3)}) 's) -- [0]
+(at (select {s: (count (E2 v)) m: (sum v) from: t where: (> v 3)}) 's) -- [0]
+(at (select {s: (count (E2 v)) by: g from: t}) 's) -- [2 1]
+
+(at (select {s: (count (enlist v)) from: t}) 's) -- [3]
+(at (select {s: (count (enlist v)) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (list v)) k: 7 from: t}) 's) -- [1]
+(at (select {s: ((fn [a] (count (enlist (enlist a)))) v) from: t}) 's) -- [1]
+(at (select {s: ((fn [a] (count (enlist (enlist a)))) v) k: 7 from: t}) 's) -- [1]
+(at (select {s: (count (enlist (GE (enlist v)))) k: 7 from: t}) 's) -- [3]
+(at (select {s: (count (enlist (enlist (+ v 1)))) k: 7 from: t}) 's) -- [1]
+(at (select {s: (count (enlist v g)) k: 7 from: t}) 's) -- [2]
+(at (select {v: 7 s: (count (GE (GE v))) from: t}) 's) -- [1]
+
+(at (select {s: (count (GE (GE v))) k: 7 from: (take t 0)}) 's) -- [0]
+(do (let L enlist) (at (select {s: (count (L (L v))) k: 7 from: t}) 's)) -- [3]
+(do (let v 7) (at (select {s: (count (GE (GE v))) k: 7 from: t}) 's)) -- [1]
+(at (select {s: (count (enlist (enlist (sum v)))) k: 7 from: t}) 's) -- [1]
+(at (select {s: (count (GE (GE v))) x: v from: t}) 's) -- [3 3 3]
+
+;; An effect prevents expansion. Preserve both the answers and call counts.
+(set n 0)
+(set Ef (fn [x] (set n (+ n 1)) (enlist (enlist x))))
+(at (select {s: (count (Ef v)) from: t}) 's) -- [1]
+n -- 1
+(at (select {s: (count (Ef v)) k: 7 from: t}) 's) -- [3]
+n -- 2
+(set change (fn [] (do (set GE Ef) (eval 7))))
+(at (select {s: (count (enlist (GE v))) k: 7 from: t where: (> (change) v)}) 's) -- [1]
+n -- 3

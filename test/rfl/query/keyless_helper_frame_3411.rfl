@@ -1,0 +1,80 @@
+;; @also-unfused
+;; #3411. A free value in a numeric helper sees the interpreted do frame.
+(set t (table [v] (list [1 2 3 4])))
+(set abc 4)
+(set N (fn [] (neg abc)))
+(set M (fn [] (+ abc 1)))
+(do (let abc 100) (N)) -- -100
+(at (do (let abc 100) (select {r: (first (neg abc)) k: 7 from: t})) 'r) -- [-100]
+(value (do (let abc 100) (select {r: (first (N)) k: 7 from: t}))) -- (list [-100] [7])
+(at (do (let abc 100) (select {r: (first (N)) from: t})) 'r) -- [-100]
+(value (do (let abc 100) (select {r: (min (N)) k: 7 from: t}))) -- (list [-100] [7])
+(at (do (let abc 100) (select {r: (sum (N)) from: t})) 'r) -- [-400]
+(at (do (let abc 100) (select {r: (sum (N)) from: t where: (> v 1)})) 'r) -- [-300]
+(at (do (let abc 100) (select {r: (+ 1 (first (N))) from: t})) 'r) -- [-99]
+(at (do (let abc 100) (select {r: (first (M)) from: t})) 'r) -- [101]
+(value (do (let abc 100) (select {r: (first (N)) k: 7 from: t where: (> v 9)}))) -- (list [0Nl] [7])
+
+;; A vector follows the kept rows and reduces to one row beside a literal.
+(value (do (let abc [10 20 30 40]) (select {r: (first (N)) k: 7 from: t}))) -- (list [-10] [7])
+(value (do (let abc [10 20 30 40]) (select {r: (first (N)) k: 7 from: t where: (> v 1)}))) -- (list [-20] [7])
+(value (do (let abc [10 20 30 40]) (select {r: (first (N)) k: 7 from: t where: (> v 9)}))) -- (list [0Nl] [7])
+(value (do (let abc [10 20 30 40]) (select {r: (sum (N)) k: 7 from: t where: (> v 1)}))) -- (list [-90] [7])
+(value (do (let abc [10 20]) (select {r: (count (N)) k: 7 from: t}))) -- (list [2] [7])
+(value (do (let abc 100) (select {r: (count (N)) k: 7 from: t}))) -- (list [4] [7])
+
+;; An invalid operand still hides the global.
+(do (let abc 'a) (select {r: (sum (N)) k: 7 from: t})) !- type
+(do (let abc 'a) (select {r: (sum (N)) from: t})) !- type
+(do (let abc "abc") (select {r: (sum (N)) k: 7 from: t})) !- type
+(do (let abc "abc") (select {r: (sum (N)) from: t})) !- type
+
+;; Atomic comparisons return a Boolean even for text and symbol operands.
+(set E (fn [] (== abc abc)))
+(do (let abc 'a) (E)) -- true
+(at (do (let abc 'a) (select {r: (count (E)) from: t})) 'r) -- [4]
+(at (do (let abc 'a) (select {r: (count (E)) from: t where: (> v 1)})) 'r) -- [3]
+(at (do (let abc 'a) (select {r: (count (E)) from: t where: (> v 9)})) 'r) -- [0]
+(value (do (let abc "abc") (select {r: (count (E)) k: 7 from: t}))) -- (list [4] [7])
+(do (let abc 'a) (select {r: (count (N)) k: 7 from: t})) !- type
+
+;; A directly returned vector reduces just like a computed vector.
+(set L (fn [] abc))
+(value (do (let abc [10 20 30 40]) (select {r: (first (L)) k: 7 from: t}))) -- (list [10] [7])
+(value (do (let abc [10 20 30 40]) (select {r: (sum (L)) k: 7 from: t where: (> v 1)}))) -- (list [90] [7])
+(value (do (let abc [10 20 30 40]) (select {r: (first (L)) k: 7 from: t where: (> v 9)}))) -- (list [0Nl] [7])
+
+;; A collection hides the global even when neg rejects it.
+(do (let abc (list 10 20 30 40)) (N)) -- [-10 -20 -30 -40]
+(value (do (let abc (list 10 20 30 40)) (select {r: (first (N)) k: 7 from: t}))) -- (list [-10] [7])
+(value (do (let abc (list 10 20 30 40)) (select {r: (sum (N)) k: 7 from: t}))) -- (list [-100] [7])
+(do (let abc {x: 2}) (N)) !- type
+(do (let abc {x: 2}) (select {r: (first (N)) k: 7 from: t})) !- type
+
+;; Reference paths and a source column named abc.
+(at (do (let abc 100) (select {r: (N) from: t})) 'r) -- [-100 -100 -100 -100]
+(at (do (let abc 100) (update {r: (N) from: t})) 'r) -- [-100 -100 -100 -100]
+(at (do (let abc 100) (select {r: (first (N)) by: v from: t})) 'r) -- [-100 -100 -100 -100]
+(set u (table [v abc] (list [1 2 3 4] [8 3 12 5])))
+(at (do (let abc 100) (select {r: (first (N)) from: u})) 'r) -- [-100]
+(at (do (let abc 100) (select {r: (N) from: u})) 'r) -- [-100 -100 -100 -100]
+(at (select {r: (first (N)) from: u}) 'r) -- [-8]
+
+;; A local call head keeps its existing query lookup.
+(at (do (let neg abs) (select {r: (first (N)) k: 7 from: t})) 'r) -- [-4]
+
+;; A calling function's own locals are private.
+((fn [abc] (N)) 100) -- -4
+(at ((fn [abc] (select {r: (first (N)) k: 7 from: t})) 100) 'r) -- [-4]
+((fn [] (do (let abc 100) (N)))) -- -4
+(at ((fn [] (do (let abc 100) (select {r: (first (N)) k: 7 from: t})))) 'r) -- [-4]
+
+;; Rename the local to keep reading the current global.
+(at (do (let other 100) (select {r: (first (N)) k: 7 from: t})) 'r) -- [-4]
+(at (select {r: (first (N)) k: 7 from: t}) 'r) -- [-4]
+(at (do (let other (list 10 20 30 40)) (select {r: (sum (N)) k: 7 from: t})) 'r) -- [-16]
+(at (do (let other {x: 2}) (select {r: (first (N)) k: 7 from: t})) 'r) -- [-4]
+(set abc 9)
+(at (do (let abc (list 10 20 30 40)) (select {r: (first (N)) k: 7 from: t})) 'r) -- [-10]
+(at (select {r: (first (N)) k: 7 from: t}) 'r) -- [-9]
+(at (select {r: (first (N)) k: 7 from: t where: (> v 9)}) 'r) -- [0Nl]

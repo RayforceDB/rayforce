@@ -18,7 +18,7 @@ An embedding column is a `RAY_LIST` whose entries are numeric vectors (preferabl
 
 ## Direct Distance & Similarity
 
-Four direct builtins. All accept either *two vectors* (returning a scalar) or *a LIST-of-vectors plus a query vector* (returning a vector of per-row results).
+The three binary metrics take two vectors and return a scalar, or a list of vectors and a query vector and return a score per row. `norm` takes one vector or list of vectors. It preserves representable lengths even when squaring the coordinates would overflow or underflow. `norm` returns null if a coordinate is missing or the length overflows when rounded to F64.
 
 | Function | Returns | Range |
 |---|---|---|

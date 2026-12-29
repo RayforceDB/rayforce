@@ -495,6 +495,17 @@ static void init_sf_syms(void) {
     sf_insert = ray_sym_intern("insert", 6);
 }
 
+/* The compiler recognizes these names independently of their current
+ * binding. A callback proved plain by value must also avoid these names. */
+bool ray_compile_special_name(int64_t id) {
+    init_sf_syms();
+    return id == sf_set || id == sf_let || id == sf_if || id == sf_do ||
+           id == sf_while || id == sf_times || id == sf_fn || id == sf_try ||
+           id == sf_return || id == sf_self || id == sf_null || id == sf_quote ||
+           id == sf_eval || id == sf_resolve || id == sf_select ||
+           id == sf_alter || id == sf_insert;
+}
+
 /* Does `ast` mention any of the current locals — or `self`, or a
  * dynamic resolver (`eval` / `resolve`) that could reach them by a
  * constructed name?  Decides whether a special-form call needs its

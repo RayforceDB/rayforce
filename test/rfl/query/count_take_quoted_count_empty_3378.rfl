@@ -1,0 +1,74 @@
+;; #3378: a take bound holding a count of a quoted symbol that names no
+;; column beside an eval of quoted code that calls no aggregate.  The
+;; quoted count is the rows kept (#3310), no aggregate the code calls, so
+;; over no row the eval does not run, beside k: 7 as alone or beside a
+;; sum; it ran once there beside k: 7, and its error was raised.
+(set t (table [v w] (list [1 1 1 2] [5 6 7 8])))
+
+;; Over no row: 0 and nothing run, in every arrangement.
+(set n 0)
+(at (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) from: (take t 0)}) 'r) -- [0]
+n -- 0
+(set n 0)
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: (take t 0)})) -- (list [0] [7])
+n -- 0
+(set n 0)
+(value (select {k: 7 r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) from: (take t 0)})) -- (list [7] [0])
+n -- 0
+(set n 0)
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) s: (sum v) from: (take t 0)})) -- (list [0] [0])
+n -- 0
+(set n 0)
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: t where: (> w 9)})) -- (list [0] [7])
+n -- 0
+(set n 0)
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) k: (+ 1 6) from: (take t 0)})) -- (list [] ())
+n -- 0
+(set n 0)
+(value (select {r: (count (take w (+ (count (quote ab)) (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: (take t 0)})) -- (list [0] [7])
+n -- 0
+(set n 0)
+(value (select {r: (sum (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: (take t 0)})) -- (list [0] [7])
+n -- 0
+
+;; An error in the code stays dormant over no row.
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (raise 'boom)))))) k: 7 from: (take t 0)})) -- (list [0] [7])
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (raise 'boom)))))) k: 7 from: t where: (> w 9)})) -- (list [0] [7])
+(at (select {r: (count (take w (+ (count 'ab) (eval (quote (raise 'boom)))))) from: (take t 0)}) 'r) -- [0]
+
+;; Over kept rows, unchanged: the count the rows kept, the code once, and
+;; its first error raised.
+(set n 0)
+(at (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: t})) -- (list [4] [7])
+n -- 1
+(set n 0)
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) s: (sum v) from: t})) -- (list [4] [5])
+n -- 1
+(set n 0)
+(at (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) from: t where: (> w 5)}) 'r) -- [3]
+n -- 1
+(set n 0)
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: t where: (> w 5)})) -- (list [3] [7])
+n -- 1
+(try (select {r: (count (take w (+ (count 'ab) (eval (quote (raise 'boom)))))) k: 7 from: t}) (fn [e] e)) -- 'boom
+(try (select {r: (count (take w (+ (count 'ab) (eval (quote (raise 'boom)))))) from: t}) (fn [e] e)) -- 'boom
+
+;; Unchanged: with a column ab, (count 'ab) is an aggregate written in the
+;; argument and keeps the route it had (#3311), once over no row beside k: 7.
+(set u (table [v w ab] (list [1 1 1 2] [5 6 7 8] [3 3 3 3])))
+(set n 0)
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: (take u 0)})) -- (list [0] [7])
+n -- 1
+(set n 0)
+(value (select {r: (count (take w (+ (count 'ab) (eval (quote (do (set n (+ n 1)) 0)))))) k: 7 from: u})) -- (list [4] [7])
+n -- 1
+
+;; Migration: to run the code whatever the rows, run it before the select
+;; and use its value in the bound.
+(set n 0)
+(set b (eval (quote (do (set n (+ n 1)) 0))))
+(value (select {r: (count (take w (+ (count 'ab) b))) k: 7 from: (take t 0)})) -- (list [0] [7])
+n -- 1
