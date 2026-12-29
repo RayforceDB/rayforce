@@ -38298,15 +38298,37 @@ static bool keyless_scan_names_output(ray_t* e, ray_t** outs, int64_t nouts, int
     return false;
 }
 
+/* Is `fn` a builtin of one argument that gives an atom for an atom: one
+ * reordering a vector (reverse, asc, desc), which leaves an atom as it is,
+ * or one elementwise without RAY_FN_ATOMIC (sin, signum, not, ...)?  Per
+ * row `(scan F (reverse v))` was handed that atom and raised "vec arg must
+ * be a list" as `(scan F v)` did, where beside `k: 7` the ordering reads
+ * the kept rows' vector (#3448).  Not iasc, idesc, distinct, rank or raze,
+ * which give a row a collection or an index the per-row pass scans. */
+static bool keyless_scan_atom_unary(ray_t* fn) {
+    if (fn->type != RAY_UNARY) return false;
+    static const void* const ops[] = {
+        (const void*)ray_reverse_fn, (const void*)ray_asc_fn,  (const void*)ray_desc_fn,
+        (const void*)ray_sin_fn,     (const void*)ray_asin_fn, (const void*)ray_cos_fn,
+        (const void*)ray_acos_fn,    (const void*)ray_tan_fn,  (const void*)ray_atan_fn,
+        (const void*)ray_reciprocal_fn, (const void*)ray_signum_fn, (const void*)ray_not_fn,
+    };
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++)
+        if (f == ops[i]) return true;
+    return false;
+}
+
 /* Is every row's cell of `e`, which reads a column, an atom: a column of
  * atoms (no LIST), an atom written in place or held by a name no column
- * holds, or an atomic builtin's call over such (`(* v 2)`, `(neg v)`)?
+ * holds, or an atomic builtin's call over such (`(* v 2)`, `(neg v)`) or
+ * with `unary`, one of keyless_scan_atom_unary's (`(reverse v)`, `(sin v)`)?
  * Per row a scan of it then raised "vec arg must be a list" before its
  * callback ran, so reading it whole changes no answer the per-row pass
  * gave.  A call of another builtin or of a helper may give a collection
  * a row (`(til v)`, `(concat v v)`, `(list v g)`), which the per-row pass
  * scans: left to it. */
-static bool keyless_scan_atom_cells(ray_t* e, ray_t* tbl, int depth) {
+static bool keyless_scan_atom_cells(ray_t* e, ray_t* tbl, bool unary, int depth) {
     if (!e || depth > 32) return false;
     if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
         ray_col_meta_t m;
@@ -38326,11 +38348,11 @@ static bool keyless_scan_atom_cells(ray_t* e, ray_t* tbl, int depth) {
     ray_t* h = es[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_col_hides(tbl, h->i64)) return false;
     ray_t* fn = ray_env_get_head(h->i64);
-    if (!fn || RAY_IS_ERR(fn) || fn->type < RAY_UNARY || fn->type > RAY_VARY || !(fn->attrs & RAY_FN_ATOMIC) ||
-        (fn->attrs & RAY_FN_SPECIAL_FORM))
+    if (!fn || RAY_IS_ERR(fn) || fn->type < RAY_UNARY || fn->type > RAY_VARY || (fn->attrs & RAY_FN_SPECIAL_FORM))
         return false;
+    if (!(fn->attrs & RAY_FN_ATOMIC) && !(unary && e->len == 2 && keyless_scan_atom_unary(fn))) return false;
     for (int64_t i = 1; i < e->len; i++)
-        if (!keyless_scan_atom_cells(es[i], tbl, depth + 1)) return false;
+        if (!keyless_scan_atom_cells(es[i], tbl, unary, depth + 1)) return false;
     return true;
 }
 
@@ -38381,6 +38403,7 @@ typedef struct {
     ray_t* tbl;
     ray_t** outs;
     int64_t nouts;
+    bool unary;
     int n;
     keyless_scan_seen_t seen[KEYLESS_SCAN_BUDGET];
 } keyless_scan_ctx_t;
@@ -38451,7 +38474,7 @@ static bool keyless_scan_data(ray_t* x, keyless_scan_ctx_t* c, bool init, bool* 
         bool pure = scalar_edge_src_vectorizes(x, tbl, 0) ||
                     (scalar_edge_src_builtin(x, tbl, QUERY_MAX_NEST - 32) && query_expr_effect_free(x));
         if (!pure) return false;
-        return init || *none || (!expr_holds_vector_const(x, tbl) && keyless_scan_atom_cells(x, tbl, 0));
+        return init || *none || (!expr_holds_vector_const(x, tbl) && keyless_scan_atom_cells(x, tbl, c->unary, 0));
     }
     return init ? ray_is_atom(x) || ray_is_vec(x) : ray_is_vec(x);
 }
@@ -38492,10 +38515,11 @@ static bool keyless_scan_form(ray_t* e, keyless_scan_ctx_t* c, bool coll, bool* 
 
 /* Is the output `e` such a scan (keyless_scan_form), naming no output
  * written before it (`outs`, the dict's elements up to the output read)
- * in its collections and initial values? */
-static bool keyless_scan_column(ray_t* e, ray_t* tbl, int64_t nrows, ray_t** outs, int64_t nouts) {
+ * in its collections and initial values?  `unary`: keyless_scan_atom_cells
+ * takes keyless_scan_atom_unary's calls too. */
+static bool keyless_scan_column(ray_t* e, ray_t* tbl, int64_t nrows, ray_t** outs, int64_t nouts, bool unary) {
     if (!keyless_scan_head(e, tbl)) return false;
-    keyless_scan_ctx_t c = { .tbl = tbl, .outs = outs, .nouts = nouts, .n = 0 };
+    keyless_scan_ctx_t c = { .tbl = tbl, .outs = outs, .nouts = nouts, .unary = unary, .n = 0 };
     bool none = false;
     if (!keyless_scan_form(e, &c, true, &none)) return false;
     /* over no kept row a scan of a column scans nothing, per row as whole;
@@ -38560,7 +38584,11 @@ static ray_t* keyless_scan_kept_rows(ray_t* e, ray_t* tbl, ray_t* src_tbl, ray_t
     if (!es || RAY_IS_ERR(es)) { ray_release(base); return es ? es : ray_error("oom", NULL); }
     /* over no kept row as over some: the vector's kept rows are none, the
      * collection empty, as beside `k: 7` */
-    if (!keyless_scan_column(es, base, 1, outs, nouts)) {
+    /* Not keyless_scan_atom_unary's calls: beside a vector of the table's
+     * length a row's cell of (reverse (+ v [1 2 3 4])) or of
+     * (+ (reverse v) [1 2 3 4]) is a vector, which the per-row pass scans
+     * (#3448); left to it. */
+    if (!keyless_scan_column(es, base, 1, outs, nouts, false)) {
         ray_release(es);
         ray_release(base);
         return NULL;
@@ -41086,7 +41114,7 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
             /* a scan of a column, a computed one or one of no column, with
              * a callback written in place or one with an effect: once over
              * the kept rows, as beside `k: 7` (keyless_scan_column, #3398) */
-            if (!src && !vconst && keyless_scan_column(agg_src_expr, tbl, nrows, dict_elems, i))
+            if (!src && !vconst && keyless_scan_column(agg_src_expr, tbl, nrows, dict_elems, i, true))
                 src = scalar_edge_src_run(agg_src_expr, tbl, nrows, spread, computed, false);
             /* a `let`, or a `do` holding one, below a call (a helper's
              * argument): read per row it binds a row's value, so the source
