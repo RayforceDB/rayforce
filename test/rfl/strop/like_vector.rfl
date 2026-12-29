@@ -91,8 +91,10 @@
 ;; the answers themselves, against the strings
 (set WS (as 'STR w))
 ;; a count of a like (or its negation) alone counts the selection: one run
-(do (set n0 (LS)) (set cn (count (select {from: F where: (like w "*google*")}))) (list cn (- (LS) n0))) -- (list (sum (as 'I64 (like WS "*google*"))) 1)
-(do (set n0 (LS)) (set cn (count (select {from: F where: (not (like w "*google*"))}))) (list cn (- (LS) n0))) -- (list (- N (sum (as 'I64 (like WS "*google*")))) 1)
+;; when the pool has workers, none on the main thread alone (BOOL path)
+(set R1 (if (> (at (.sys.info) 'workers) 1) 1 0))
+(do (set n0 (LS)) (set cn (count (select {from: F where: (like w "*google*")}))) (list cn (- (LS) n0))) -- (list (sum (as 'I64 (like WS "*google*"))) R1)
+(do (set n0 (LS)) (set cn (count (select {from: F where: (not (like w "*google*"))}))) (list cn (- (LS) n0))) -- (list (- N (sum (as 'I64 (like WS "*google*")))) R1)
 (at (select {from: F where: (and (within v [1000 3100]) (like w "*.google.*"))}) 'v) -- (+ 1000 (where (like (at WS (+ 1000 (til 2101))) "*.google.*")))
 ;; a cold dictionary: its entries marked and swept first, then the rows
 (.os.setenv "RAY_SYM_COLD" "1") -- "1"
