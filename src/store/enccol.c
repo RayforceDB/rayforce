@@ -547,6 +547,27 @@ ray_t* ray_enccol_chunk_corrupt(const ray_enccol_t* e, int64_t c) {
                      (long long)c, (unsigned long long)de.offset, (unsigned long long)de.bytes);
 }
 
+/* Whether descriptor d's payload lies inside its chunk (directory entry
+ * de, checked by dirent_at) and, where it starts with a null bitmap
+ * (payload_parts), holds it: the descriptor area is the chunk's, the
+ * payload extent is not checked anywhere else.  In the form that cannot
+ * overflow (offset first, then the length against what is left).  Once
+ * per vector, never per row; a reader with an error path answers
+ * payload_corrupt, any other declines to the path that does (#3504). */
+static inline bool payload_ok(const ray_enccol_t* e, const ray_enc_dirent_t* de, const ray_enc_desc_t* d) {
+    return d->payload_off <= de->bytes && d->payload_bytes <= de->bytes - d->payload_off &&
+           (d->payload_bytes >= 128 || d->n_nulls == 0 || !ray_enc_has_bitmap(e->type));
+}
+
+/* The owned `corrupt` error for descriptor d of chunk c, which payload_ok
+ * refused. */
+static ray_t* payload_corrupt(const ray_enccol_t* e, int64_t c, const ray_enc_desc_t* d) {
+    ray_enc_dirent_t de; (void)dirent_at(e, c, &de);
+    return ray_error("corrupt", "column %s: chunk %lld of %llu bytes: a vector's payload at %llu, %llu bytes, overruns it",
+                     EPATH(e->path), (long long)c, (unsigned long long)de.bytes,
+                     (unsigned long long)d->payload_off, (unsigned long long)d->payload_bytes);
+}
+
 /* Chunk c's 64 descriptors, in place in the mapping; NULL for a directory
  * entry that does not locate them (ray_enccol_chunk_corrupt). */
 const ray_enc_desc_t* ray_enccol_descs(const ray_enccol_t* e, int64_t c) {
@@ -1074,15 +1095,18 @@ static ray_t* dec_str(ray_enccol_t* e, const ray_enc_desc_t* d, int vlen,
     return NULL;
 }
 
-/* Split a payload into bitmap and body; shared by decode and pool sizing. */
-static void payload_parts(const ray_enccol_t* e, int64_t c, const ray_enc_desc_t* d,
+/* Split a payload into bitmap and body; shared by decode and pool sizing.
+ * false: the payload is outside its chunk (payload_ok), nothing is set. */
+static bool payload_parts(const ray_enccol_t* e, int64_t c, const ray_enc_desc_t* d,
                           const uint8_t** body, uint64_t* avail, const uint8_t** bm) {
     ray_enc_dirent_t de; (void)dirent_at(e, c, &de);    /* d is ray_enccol_descs': entry checked */
+    if (!payload_ok(e, &de, d)) return false;
     const uint8_t* p = e->base + de.offset + d->payload_off;
     uint64_t n = d->payload_bytes;
     *bm = NULL;
     if (d->n_nulls > 0 && ray_enc_has_bitmap(e->type)) { *bm = p; p += 128; n -= 128; }
     *body = p; *avail = n;
+    return true;
 }
 
 /* ---- Integer fast path: FOR_BP / DELTA_BP straight into the destination ----
@@ -1517,7 +1541,7 @@ const void* ray_enccol_raw_view(ray_enccol_t* e, int64_t c, int j, const ray_enc
         d->encoding != RAY_ENC_RAW || d->n_nulls != 0 || (d->flags & RAY_ENC_DESC_TRAILER))
         return NULL;
     ray_enc_dirent_t de;
-    if (!dirent_at(e, c, &de)) return NULL;               /* the caller's decode fails it */
+    if (!dirent_at(e, c, &de) || !payload_ok(e, &de, d)) return NULL;   /* the caller's decode fails it */
     if (e->touch_ok && !atomic_load_explicit(&e->touch_ok[c], memory_order_acquire)) {
         /* A chunk's RAW payloads are read through once, in order, when its
          * first vector is viewed.  A grouping that re-scans its input in
@@ -1528,7 +1552,7 @@ const void* ray_enccol_raw_view(ray_enccol_t* e, int64_t c, int j, const ray_enc
         int nv = (int)((chunk_rows(e, c) + RAY_ENC_VEC - 1) / RAY_ENC_VEC);
         uint64_t acc = 0;
         for (int v = 0; v < nv; v++) {
-            if (descs[v].encoding != RAY_ENC_RAW) continue;
+            if (descs[v].encoding != RAY_ENC_RAW || !payload_ok(e, &de, &descs[v])) continue;   /* its read fails it */
             const uint64_t* w = (const uint64_t*)(e->base + de.offset + descs[v].payload_off);
             for (uint64_t i = 0; i < descs[v].payload_bytes / 8; i++) acc ^= w[i];
         }
@@ -1552,7 +1576,7 @@ static ray_t* decode_vec(ray_enccol_t* e, int64_t c, int j, const ray_enc_desc_t
     int64_t rows = chunk_rows(e, c);
     int vlen = (int)(rows - (int64_t)j * RAY_ENC_VEC < RAY_ENC_VEC ? rows - (int64_t)j * RAY_ENC_VEC : RAY_ENC_VEC);
     const uint8_t* body = NULL; uint64_t avail = 0; const uint8_t* bm = NULL;
-    payload_parts(e, c, d, &body, &avail, &bm);
+    if (!payload_parts(e, c, d, &body, &avail, &bm)) return payload_corrupt(e, c, d);
     uint64_t pooled = 0;
     const size_t nbytes = (size_t)vlen * ray_enccol_esz(e);
     ray_t* err = NULL;
@@ -1584,7 +1608,7 @@ int ray_enccol_decode_wide(ray_enccol_t* e, int64_t c, int j, const ray_enc_desc
     int64_t rows = chunk_rows(e, c);
     int vlen = (int)(rows - (int64_t)j * RAY_ENC_VEC < RAY_ENC_VEC ? rows - (int64_t)j * RAY_ENC_VEC : RAY_ENC_VEC);
     const uint8_t* body = NULL; uint64_t avail = 0; const uint8_t* bm = NULL;
-    payload_parts(e, c, d, &body, &avail, &bm);
+    if (!payload_parts(e, c, d, &body, &avail, &bm)) return 0;   /* declined: the range read fails it */
     if (!dec_fast(e, d, vlen, body, avail, bm, wide, out)) return 0;
     *produced = (uint64_t)vlen * ray_enccol_esz(e);        /* counted as the generation-0 bytes */
     return 1;
@@ -1680,6 +1704,7 @@ int ray_enccol_point_i64(ray_enccol_t* e, int64_t row, int64_t* out, ray_t** err
     ray_enc_dirent_t de;
     if (!dirent_at(e, c, &de)) { *err = ray_enccol_chunk_corrupt(e, c); return -1; }
     const ray_enc_desc_t* d = (const ray_enc_desc_t*)(e->base + de.offset) + j;
+    if (!payload_ok(e, &de, d)) { *err = payload_corrupt(e, c, d); return -1; }
     const int64_t rows = chunk_rows(e, c);
     const int vlen = (int)(rows - (int64_t)j * RAY_ENC_VEC < RAY_ENC_VEC ? rows - (int64_t)j * RAY_ENC_VEC : RAY_ENC_VEC);
     /* A RAW vector's row in place: through the cursor, the vector's view
@@ -1702,8 +1727,9 @@ static bool enc_point_resident(const ray_enccol_t* e, int64_t r) {
     ray_enc_dirent_t de;
     if (!dirent_at(e, r / RAY_ENC_CHUNK, &de)) return true;   /* nothing to ask for: the read fails it */
     const ray_enc_desc_t* d = (const ray_enc_desc_t*)(e->base + de.offset) + r % RAY_ENC_CHUNK / RAY_ENC_VEC;
-    return ray_vm_resident(d, sizeof *d) &&
-           ray_vm_resident(e->base + de.offset + d->payload_off, (size_t)d->payload_bytes);
+    if (!ray_vm_resident(d, sizeof *d)) return false;
+    if (!payload_ok(e, &de, d)) return true;                   /* nothing to ask for: the read fails it */
+    return ray_vm_resident(e->base + de.offset + d->payload_off, (size_t)d->payload_bytes);
 }
 
 /* The pages point reads of rows[q] - base, q in [0, n), touch, asked for
@@ -1763,6 +1789,7 @@ void ray_enccol_want_points(const ray_enccol_t* e, const int64_t* rows, int64_t 
         int64_t c = r / RAY_ENC_CHUNK;
         if (!dirent_at(e, c, &de)) continue;
         const ray_enc_desc_t* d = (const ray_enc_desc_t*)(e->base + de.offset) + r % RAY_ENC_CHUNK / RAY_ENC_VEC;
+        if (!payload_ok(e, &de, d)) continue;                  /* the read fails it */
         enc_want(&w, de.offset + d->payload_off, d->payload_bytes);
     }
     enc_want_flush(&w);
@@ -1944,6 +1971,7 @@ static int points_core(ray_enccol_t* e, const int64_t* rows, int64_t n, int64_t 
     ray_enc_dirent_t de;
     if (!dirent_at(e, c, &de)) { *err = ray_enccol_chunk_corrupt(e, c); return -1; }
     const ray_enc_desc_t* d = (const ray_enc_desc_t*)(e->base + de.offset) + j;
+    if (!payload_ok(e, &de, d)) { *err = payload_corrupt(e, c, d); return -1; }
     const uint8_t* p = e->base + de.offset + d->payload_off;
     uint64_t avail = d->payload_bytes;
     pt_ctx_t t = { .e = e, .bm = NULL, .nul = nul, .k = k,
@@ -2132,7 +2160,7 @@ int ray_enccol_vview(ray_enccol_t* e, int64_t vec, ray_enc_vview_t* v, ray_t** e
             d->encoding != RAY_ENC_RLE && d->encoding != RAY_ENC_DICT) return 0;
     }
     const uint8_t* body; uint64_t avail; const uint8_t* bm;
-    payload_parts(e, c, d, &body, &avail, &bm);
+    if (!payload_parts(e, c, d, &body, &avail, &bm)) { *err = payload_corrupt(e, c, d); return -1; }
     if ((uintptr_t)body & 7) return 0;
     v->enc = d->encoding; v->n = n; v->n_nulls = d->n_nulls; v->nullmap = bm; v->type = e->type;
     v->cbits = 0; v->base = 0; v->width = 0; v->packed = NULL;
@@ -2279,7 +2307,7 @@ ray_t* ray_enccol_desc_pool_bytes(ray_enccol_t* e, int64_t c, int j, const ray_e
     int64_t rows = chunk_rows(e, c);
     int vlen = (int)(rows - (int64_t)j * RAY_ENC_VEC < RAY_ENC_VEC ? rows - (int64_t)j * RAY_ENC_VEC : RAY_ENC_VEC);
     const uint8_t* body = NULL; uint64_t avail = 0; const uint8_t* bm = NULL;
-    payload_parts(e, c, d, &body, &avail, &bm);
+    if (!payload_parts(e, c, d, &body, &avail, &bm)) return payload_corrupt(e, c, d);
     return dec_str(e, d, vlen, body, avail, NULL, NULL, 0, out, NULL);   /* vector scope */
 }
 
@@ -2318,8 +2346,9 @@ ray_t* ray_enccol_vec_pool_bytes(ray_enccol_t* e, int64_t vec, uint64_t* out) {
  * for the caller to compare lengths.
  * Checked: the row against the column's length and against its vector's
  * length (a `range` error); a STR_DICT or FSST table that fails to load is
- * the loader's error; a directory entry outside the file, `corrupt`.  The
- * descriptor's offsets and lengths are not checked against the mapping. */
+ * the loader's error; a directory entry outside the file or a payload
+ * outside its chunk (payload_ok), `corrupt`.  The offsets and lengths
+ * inside the payload are not checked against it. */
 static ray_t* enc_str_cell(ray_enccol_t* e, int64_t row, int64_t want, ray_enc_cellbuf_t* b,
                            const char** p, uint32_t* len) {
     *p = NULL; *len = 0;
@@ -2336,7 +2365,7 @@ static ray_t* enc_str_cell(ray_enccol_t* e, int64_t row, int64_t want, ray_enc_c
     const int vlen = (int)(rows - (int64_t)j * RAY_ENC_VEC < RAY_ENC_VEC ? rows - (int64_t)j * RAY_ENC_VEC : RAY_ENC_VEC);
     if (i >= vlen) return ray_error("range", "column %s: row %lld", EPATH(e->path), (long long)row);
     const uint8_t* body = NULL; uint64_t avail = 0; const uint8_t* bm = NULL;
-    payload_parts(e, c, d, &body, &avail, &bm);
+    if (!payload_parts(e, c, d, &body, &avail, &bm)) return payload_corrupt(e, c, d);
     if (bm && ((bm[i >> 3] >> (i & 7)) & 1)) { *p = ""; return NULL; }   /* a null: the empty string, as decoded */
     if (d->encoding == RAY_ENC_STR_DICT) {
         const ray_enc_sdict_t* sd;
