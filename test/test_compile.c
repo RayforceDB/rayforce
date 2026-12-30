@@ -1394,6 +1394,68 @@ static test_result_t test_compile_plan_depth_small_stack(void) {
 #endif
 }
 
+/* A projection reading an earlier output through 256 nested additions, on
+ * an 8 MB thread, as on Linux's default main stack: it answers from the
+ * output a, the sum 10, not the lexical a (1000), and never meets the
+ * stack's reserve.  A level of the planner's recursion (compile_expr_dag)
+ * took about 20 KB under ASan at -O0 with clang, more than the 16 KB a
+ * level query_plan_short plans for, and the query raised limit (#3456). */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+enum { DEEP_SUM_LEVELS = 256 };
+static void* deep_sum_worker(void* out) {
+    int* got = out;   /* 1 the answer, 0 limit, 2 another answer, -1 another error, -2 no VM */
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) { *got = -2; return NULL; }
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    static const char head[] = "((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x ";
+    static const char tail[] = ")) v) s: (count a) p: (sum (do 5)) from: pdS}) 'r)) 1000)";
+    char* text = malloc(sizeof head + sizeof tail + DEEP_SUM_LEVELS * 6 + 2);
+    *got = -1;
+    if (text) {
+        char* p = text + snprintf(text, sizeof head, "%s", head);
+        for (int i = 0; i < DEEP_SUM_LEVELS; i++, p += 3) memcpy(p, "(+ ", 3);
+        *p++ = 'a';
+        for (int i = 0; i < DEEP_SUM_LEVELS; i++, p += 3) memcpy(p, " 0)", 3);
+        memcpy(p, tail, sizeof tail);
+        ray_t* r = ray_eval_str(text);
+        free(text);
+        static const int64_t want[4] = { 11, 12, 13, 14 };
+        if (r && RAY_IS_ERR(r)) {
+            if (strcmp(ray_err_code(r), "limit") == 0) *got = 0;
+            ray_error_free(r);
+            ray_clear_error_trace();
+        } else if (r) {
+            *got = r->type == RAY_I64 && r->len == 4 && memcmp(ray_data(r), want, sizeof want) == 0 ? 1 : 2;
+            ray_release(r);
+        }
+    }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+static test_result_t test_compile_plan_deep_sum_8mb_stack(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set pdS (table [v] (list [1 2 3 4])))");
+    pthread_attr_t attr; pthread_t worker; int got = -3;
+    TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
+    int rc = pthread_attr_setstacksize(&attr, (size_t)8 << 20);
+    if (!rc) rc = pthread_create(&worker, &attr, deep_sum_worker, &got);
+    pthread_attr_destroy(&attr);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
+    TEST_ASSERT_FMT(got == 1, "256 nested additions on an 8 MB stack: %s (%d)",
+                    got == 0 ? "limit" : got == 2 ? "a wrong answer" : "another error", got);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
 /* A query nested deep, on stacks of 256 KB to 1 MB: every form below answers
  * or raises limit (or the parser refuses the text) and the thread ends.  The
  * evaluator goes down to the stack's reserve, and a walk over the rest of the
@@ -3622,6 +3684,7 @@ const test_entry_t compile_entries[] = {
     { "compile/depth_guard_small_stack", test_compile_depth_guard_small_stack, compile_setup, compile_teardown },
     { "compile/depth_guard_large_stack", test_compile_depth_guard_large_stack, compile_setup, compile_teardown },
     { "compile/plan_depth_small_stack", test_compile_plan_depth_small_stack, compile_setup, compile_teardown },
+    { "compile/plan_deep_sum_8mb_stack", test_compile_plan_deep_sum_8mb_stack, compile_setup, compile_teardown },
     { "compile/nest_walks_small_stack", test_compile_nest_walks_small_stack, compile_setup, compile_teardown },
     { "compile/effect_limit_cold_process", test_compile_effect_limit_cold_process, compile_setup, compile_teardown },
     { "compile/plan_depth_helpers", test_compile_plan_depth_helpers, compile_setup, compile_teardown },
