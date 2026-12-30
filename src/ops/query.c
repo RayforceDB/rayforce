@@ -94390,9 +94390,11 @@ ray_t* update_eval_cell_again(ray_t* sub, ray_t* expr, bool expand, update_decl_
  * by its tests, each in order, while no effect has run (#2571): the index
  * of the arm in the if, 0 when it takes none (its value 0), -1 when a test
  * is not known before the if runs.  The ifs are those along the arms taken,
- * through a do of literals, up to an if with no effect or a do with one. */
-#define UPD_IF_PATH_MAX 32
-typedef struct { int64_t arm[UPD_IF_PATH_MAX]; int n; } upd_if_path_t;
+ * through a do of literals, up to an if with no effect or a do with one,
+ * at any depth (#3479): the first UPD_IF_PATH_INL in `inl`, more in a
+ * buffer update_if_path takes and update_if_path_free releases. */
+#define UPD_IF_PATH_INL 32
+typedef struct { int64_t* arm; int64_t n, cap; int64_t inl[UPD_IF_PATH_INL]; } upd_if_path_t;
 
 /* What the test `c` of an if gives, evaluated now: 1 true, 0 false, -1 not
  * known (a test with an effect or a let, one that reads a row column, one
@@ -94433,21 +94435,37 @@ static bool update_do_literal_lead(ray_t* a) {
     return true;
 }
 
-/* The arms the ifs from `a` on take (upd_if_path_t), before `a` runs */
-static void update_if_path(ray_t* a, ray_t* tbl, upd_if_path_t* p) {
-    while (p->n < UPD_IF_PATH_MAX) {
-        if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 2) return;
+static void update_if_path_free(upd_if_path_t* p) {
+    if (p->arm != p->inl) ray_sys_free(p->arm);
+    p->arm = p->inl;
+    p->n = 0;
+    p->cap = UPD_IF_PATH_INL;
+}
+
+/* The arms the ifs from `a` on take (upd_if_path_t), before `a` runs;
+ * false when no memory is left for them */
+static bool update_if_path(ray_t* a, ray_t* tbl, upd_if_path_t* p) {
+    for (;;) {
+        if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 2) return true;
         const void* hf = walk_head_form(((ray_t**)ray_data(a))[0]);
         if (hf == (const void*)ray_do_fn) {
-            if (!update_do_literal_lead(a)) return;
+            if (!update_do_literal_lead(a)) return true;
             a = ((ray_t**)ray_data(a))[a->len - 1];
             continue;
         }
         /* an if with no effect is read by its tests after it has run */
-        if (!hf || !ray_is_cond_fn(hf) || a->len < 3 || query_expr_effect_free(a)) return;
+        if (!hf || !ray_is_cond_fn(hf) || a->len < 3 || query_expr_effect_free(a)) return true;
+        if (p->n == p->cap) {
+            int64_t* g = (int64_t*)ray_sys_alloc((size_t)p->cap * 2 * sizeof(int64_t));
+            if (!g) return false;
+            memcpy(g, p->arm, (size_t)p->n * sizeof(int64_t));
+            if (p->arm != p->inl) ray_sys_free(p->arm);
+            p->arm = g;
+            p->cap *= 2;
+        }
         int64_t arm = update_if_arm_now(a, tbl);
         p->arm[p->n++] = arm;
-        if (arm <= 0) return;
+        if (arm <= 0) return true;
         a = ((ray_t**)ray_data(a))[arm];
     }
 }
@@ -94528,10 +94546,14 @@ static int update_arm_join(int r, upd_arm_t s) { return r < 0 || r == (int)s ? (
  * effect by the arm `p` holds for it (update_if_path, `at` the next), one with none by its tests evaluated
  * now, after it has run, since nothing runs after it; a test not known
  * leaves each arm it may take to be read, all alike or UPD_ARM_UNKNOWN.
- * Any other call (reverse, at, sums, lead, distinct, a lambda), a column,
- * and a form deeper than 32 are UPD_ARM_UNKNOWN (#2571). */
-static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, int depth, const upd_if_path_t* p, int* at) {
-    if (!a || depth > 32) return UPD_ARM_UNKNOWN;
+ * Any other call (reverse, at, sums, lead, distinct, a lambda) and a
+ * column are UPD_ARM_UNKNOWN (#2571).  The arm taken and a do's last form
+ * are read in a loop, so a chain of ifs of any depth is read as one of a
+ * few (#3479); any other form is read once the stack is short as
+ * UPD_ARM_UNKNOWN. */
+static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, const upd_if_path_t* p, int64_t* at) {
+again:
+    if (!a || ray_stack_short()) return UPD_ARM_UNKNOWN;
     if (a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED))
         return !tbl_has_col(tbl, a->i64) || ray_env_has_lexical_local(a->i64) ? UPD_ARM_WRITTEN : UPD_ARM_UNKNOWN;
     if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED)) return UPD_ARM_WRITTEN;
@@ -94545,7 +94567,7 @@ static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, int depth, const upd_
         if (query_expr_effect_free(a)) arm = update_if_arm_now(a, tbl);
         else if (p && *at < p->n) arm = p->arm[(*at)++];
         if (arm == 0) return UPD_ARM_WRITTEN;   /* none taken: its value 0 */
-        if (arm > 0) return update_if_arm_reads(as[arm], tbl, depth + 1, p, at);
+        if (arm > 0) { a = as[arm]; goto again; }
         /* not known: each arm it may take, past the arms known.  An inner
          * if with no effect in an arm the run never took has its tests
          * evaluated here all the same (update_if_arm_now): no effect, an
@@ -94556,11 +94578,11 @@ static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, int depth, const upd_
             ray_t* c = as[j];
             bool lit = c && c->type == -RAY_BOOL && !(c->attrs & ATTR_QUOTED);
             if (lit && !c->b8) continue;
-            r = update_arm_join(r, update_if_arm_reads(as[j + 1], tbl, depth + 1, NULL, at));
+            r = update_arm_join(r, update_if_arm_reads(as[j + 1], tbl, NULL, at));
             if (r == UPD_ARM_UNKNOWN || lit) return (upd_arm_t)r;
         }
         return (upd_arm_t)update_arm_join(r, j >= a->len ? UPD_ARM_WRITTEN
-                                                         : update_if_arm_reads(as[j], tbl, depth + 1, NULL, at));
+                                                         : update_if_arm_reads(as[j], tbl, NULL, at));
     }
     if (hf == (const void*)ray_do_fn && a->len >= 2) {
         /* each earlier form a literal or an effect: a form the do keeps
@@ -94574,7 +94596,9 @@ static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, int depth, const upd_
             if (f->type == RAY_LIST && (query_expr_effect_free(f) || query_text_lets(f, 0))) return UPD_ARM_WHOLE;
         }
         /* past an effect no arm is known before it runs */
-        return update_if_arm_reads(as[a->len - 1], tbl, depth + 1, update_do_literal_lead(a) ? p : NULL, at);
+        if (!update_do_literal_lead(a)) p = NULL;
+        a = as[a->len - 1];
+        goto again;
     }
     if (hf || is_agg_expr(a)) return UPD_ARM_UNKNOWN;
     /* an elementwise builtin's call or a cast over written values and
@@ -94583,7 +94607,7 @@ static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, int depth, const upd_
     if (fn && ((fn->attrs & RAY_FN_ATOMIC) || (a->len == 3 && fn->i64 == (int64_t)(uintptr_t)ray_cast_fn))) {
         int64_t i = 1;
         while (i < a->len && (update_agg_one_value(as[i], tbl) ||
-                              update_if_arm_reads(as[i], tbl, depth + 1, NULL, at) == UPD_ARM_WRITTEN))
+                              update_if_arm_reads(as[i], tbl, NULL, at) == UPD_ARM_WRITTEN))
             i++;
         if (i == a->len) return UPD_ARM_WRITTEN;
     }
@@ -94619,12 +94643,18 @@ static __attribute__((noinline, cold)) ray_t* update_edge_if_one(ray_t* e, ray_t
     bool under = g_upd_where.sub == tbl && g_upd_where.kept;
     bool masked = !under && g_rw_kept && g_rw_kept_tbl == tbl && g_rw_kept->type == RAY_BOOL &&
                   g_rw_kept->len == ray_table_nrows(tbl);
-    upd_if_path_t path = { .n = 0 };
-    if (masked || under) update_if_path(x, tbl, &path);
+    upd_if_path_t path = { .n = 0, .cap = UPD_IF_PATH_INL };
+    path.arm = path.inl;
+    if ((masked || under) && !update_if_path(x, tbl, &path)) {
+        update_if_path_free(&path);
+        return ray_error("oom", NULL);
+    }
     ray_t* v = query_eval_bound(x, tbl);
-    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
-    /* text in every arm: one value in each row, as without the effect */
-    if (str && v->type == -RAY_STR) return v;
+    if (!v || RAY_IS_ERR(v) || (str && v->type == -RAY_STR)) {
+        update_if_path_free(&path);
+        /* text in every arm: one value in each row, as without the effect */
+        return v ? v : ray_error("oom", NULL);
+    }
     bool of_rows = ray_eval_last_rows() == 1;   /* the evaluator's row flag: a column's rows */
     /* the rows a literal of the free-vector rule is read against: the
      * table's, under a where: too, and then its kept rows, as the update
@@ -94636,9 +94666,10 @@ static __attribute__((noinline, cold)) ray_t* update_edge_if_one(ray_t* e, ray_t
      * vector at the kept rows, over the whole table from its mask, the
      * row flag an aggregate among its operands leaves aside; a value
      * computed from no vector of the rows whole */
-    int at = 0;
-    upd_arm_t how = (masked || under) && ray_is_vec(v) && v->len == rows ? update_if_arm_reads(x, tbl, 0, &path, &at)
+    int64_t at = 0;
+    upd_arm_t how = (masked || under) && ray_is_vec(v) && v->len == rows ? update_if_arm_reads(x, tbl, &path, &at)
                                                                          : UPD_ARM_UNKNOWN;
+    update_if_path_free(&path);
     if (how == UPD_ARM_WRITTEN) of_rows = false;
     if (how == UPD_ARM_WHOLE) kept = NULL;
     if (masked && how == UPD_ARM_WRITTEN) {
