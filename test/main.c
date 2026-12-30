@@ -1798,6 +1798,7 @@ int pool_child_spawn_fails(int argc, char** argv);
 int heap_child_dfd_churn(int argc, char** argv);
 int pool_child_early_gc(int argc, char** argv);
 int store_child_builtin_registry_oom(int argc, char** argv);
+int compile_child_effect_limit_cold(int argc, char** argv);
 static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "store/col_close_failure",         store_child_col_close_failure },
     { "store/col_append_index_rollback", store_child_col_append_index_rollback },
@@ -1813,6 +1814,7 @@ static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "heap/dfd_churn",                  heap_child_dfd_churn },
     { "pool/early_gc",                   pool_child_early_gc },
     { "store/builtin_registry_oom",      store_child_builtin_registry_oom },
+    { "compile/effect_limit_cold",       compile_child_effect_limit_cold },
 };
 
 int test_child_spawn(const char* name, const char* const* args) {

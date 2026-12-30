@@ -49210,10 +49210,25 @@ enum { QUERY_NEST_FREE = 64 };   /* levels the reserve covers */
 /* Levels of planning between a query's start and its first expression:
  * the verb's own frames down to the compiler's. */
 enum { QUERY_PLAN_LEAD = 4 };
+/* Levels of planning, at QUERY_PLAN_FRAME a level, that a query's frames
+ * take from where it hoists a `do` down to where it plans an output
+ * (query_plan_before_hoist), ray_select_body's frame most of them.  On
+ * x86-64 a select takes 116 KB there under clang ASan at -O0, and 45 KB
+ * under gcc's and at -O0 without a sanitizer; an update 47 and 11 KB
+ * (#3455): this is 192 and 96 KB.  An optimized build takes 27 KB (17 KB
+ * an update), which query_plan_short's estimate covers: it plans nothing
+ * first, and so refuses no query on that margin that answers there. */
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+enum { QUERY_PLAN_HOIST_LEAD = 12 };
+#else
+enum { QUERY_PLAN_HOIST_LEAD = 0 };
+#endif
 /* Does the query `args`, begun on a stack short of an ample reserve, nest
  * deeper than planning it can reach, at QUERY_PLAN_FRAME a level (the
- * compiler's: about 3.5 KB in an optimized build, 6 KB under ASan at -O0,
- * with room to spare), and hold an effect?
+ * compiler's: about 3.5 KB in an optimized build, 6 KB under gcc ASan at
+ * -O0, but some 20 KB under clang's: an estimate, which query_plan_first
+ * backs where a query would run an effect before planning), and hold an
+ * effect?
  * Its parts are not planned and run in turn: an update reads an output
  * with an insert, a select hoists a `do` (query_hoist_do_dict), before the
  * planner reaches a deep sibling and finds the stack spent.  A query with
@@ -49266,6 +49281,61 @@ static __attribute__((noinline)) ray_t* query_enter(ray_t** args, int64_t n, con
         g_query_cut_pure = pure;
     }
     return NULL;
+}
+
+/* A query reads parts of itself before it has planned all of it: an
+ * update reads its outputs in turn, each planned as it is read, and a
+ * select and an update run a `do` written in an output once, hoisted
+ * (query_hoist_do_dict), before the outputs are planned.  On a short stack
+ * the planner then met the stack's end in a deep output after an effect
+ * there had run (an insert), and the query raised limit with the insert
+ * kept (#3455).  query_plan_short refuses such a query at its entry by an
+ * estimate of the planner's frames, which a build with larger ones (ASan
+ * at -O0 under Clang) outgrows.  So, on a stack short of an ample reserve,
+ * a query with an effect in a clause plans each output that has none
+ * first, before the effect runs, into a graph it then frees, with `room`
+ * more kept: what the frames from here down to where the verb plans the
+ * output take.  An output that meets the stack's end refuses the query
+ * (query_stack_spent) before any of it runs; a decline or another error
+ * is met where the output is read, as before.  NULL when the outputs plan
+ * or the query has no effect.  `update` plans them as update_eval_on_impl
+ * does. */
+static __attribute__((noinline, cold)) ray_t* query_plan_first(ray_t* dict, ray_t* tbl, size_t room, bool update) {
+    const char* verb = update ? "update" : "select";
+    ray_t* keys = dict && dict->type == RAY_DICT ? ray_dict_keys(dict) : NULL;
+    ray_t* vals = keys ? ray_dict_vals(dict) : NULL;
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    const int64_t* rid = select_clause_ids();
+    ray_t** vs = (ray_t**)ray_data(vals);
+    int64_t nd = ray_dict_len(dict);
+    bool fx = false;
+    for (int64_t i = 0; i < nd && !fx; i++)
+        fx = sym_cell_runtime_id(keys, i) != rid[0] && !query_text_effect_free(vs[i]);
+    if (!fx) return NULL;
+    size_t was, kept;
+    ray_stack_keep(0, 0, &was);   /* what is kept already: the room is added to it */
+    if (!ray_stack_keep(was + room, 0, &kept)) return query_stack_error(verb);
+    for (int64_t i = 0; i < nd && !g_query_stack_short; i++) {
+        if (select_clause_key(rid, sym_cell_runtime_id(keys, i)) || !query_text_effect_free(vs[i])) continue;
+        ray_graph_t* g = ray_graph_new(tbl);
+        if (!g) { ray_stack_unkeep(kept); return ray_error("oom", NULL); }
+        const ray_graph_t* dg0 = g_upd_dag_syms;
+        if (update) g_upd_dag_syms = g;   /* as update_eval_on_impl plans it */
+        (void)compile_expr_dag(g, vs[i]);
+        g_upd_dag_syms = dg0;
+        ray_graph_free(g);
+    }
+    ray_stack_unkeep(kept);
+    return RAY_UNLIKELY(g_query_stack_short) ? query_stack_error(verb) : NULL;
+}
+/* query_plan_first before a hoisted `do` runs, on the dict as written and
+ * the table its `from:` names.  Only a name of a global table: another
+ * `from:` is evaluated where the query reads it, which may itself run an
+ * effect, and the query is left to query_plan_short as before. */
+static __attribute__((noinline, cold)) ray_t* query_plan_before_hoist(ray_t* dict, size_t room, bool update) {
+    ray_t* from = dict_get(dict, "from");
+    ray_t* tbl = from && from->type == -RAY_SYM && !(from->attrs & ATTR_QUOTED) ? ray_env_get(from->i64) : NULL;
+    return tbl && !RAY_IS_ERR(tbl) && tbl->type == RAY_TABLE ? query_plan_first(dict, tbl, room, update) : NULL;
 }
 
 /* ── A multi-form `do` written in a query (#1650) ─────────────────────────
@@ -54110,6 +54180,10 @@ ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool 
     if (leads) args = &leads;
     hoist_binding_t* bindings = NULL;
     count_captures_t* captures = NULL;
+    if (QUERY_PLAN_HOIST_LEAD != 0 && RAY_UNLIKELY(!ray_stack_ample()) && (has_do || leads)) {
+        ray_t* spent = query_plan_before_hoist(args[0], (size_t)QUERY_PLAN_HOIST_LEAD * QUERY_PLAN_FRAME, false);
+        if (RAY_UNLIKELY(spent != NULL)) { if (leads) ray_release(leads); return spent; }
+    }
     ray_t* hoisted = has_do || leads ? query_hoist_do_dict(args[0], &pushed, key_names, true, &bindings, &captures) : NULL;
     ray_t* r;
     /* a let of an output's do, hoisted into the frame, that holds a
@@ -96460,6 +96534,10 @@ static __attribute__((noinline)) ray_t* update_forms_run(ray_t** args, int64_t n
     ray_t* leads = lead ? query_write_lead_helpers(args[0], false) : NULL;
     if (leads && RAY_IS_ERR(leads)) return leads;
     if (leads) args = &leads;
+    if (QUERY_PLAN_HOIST_LEAD != 0 && RAY_UNLIKELY(!ray_stack_ample()) && (has_do || leads)) {
+        ray_t* spent = query_plan_before_hoist(args[0], (size_t)QUERY_PLAN_HOIST_LEAD * QUERY_PLAN_FRAME, true);
+        if (RAY_UNLIKELY(spent != NULL)) { if (leads) ray_release(leads); return spent; }
+    }
     ray_t* hoisted = has_do || leads ? query_hoist_do_dict(args[0], &pushed, NULL, false, NULL, NULL) : NULL;
     ray_t* r;
     if (hoisted && RAY_IS_ERR(hoisted)) r = hoisted;
@@ -97430,6 +97508,10 @@ static ray_t* ray_update_on(ray_t* dict, ray_t* tbl, int64_t inplace_sym) {
     if (by_expr && where_expr) {
         ray_release(tbl);
         return ray_error("nyi", "update does not support `by:` together with `where:`");
+    }
+    if (RAY_UNLIKELY(!ray_stack_ample())) {
+        ray_t* spent = query_plan_first(dict, tbl, (size_t)QUERY_PLAN_LEAD * QUERY_PLAN_FRAME, true);
+        if (RAY_UNLIKELY(spent != NULL)) { ray_release(tbl); return spent; }
     }
 
     /* UPDATE WITH BY: group, compute aggregate, broadcast back */

@@ -298,14 +298,19 @@ Lists are heterogeneous collections of vectors. Created with the `list` function
     it raises `limit` and its effect has not happened. The estimate errs
     on the safe side, so such a query is refused at a shallower depth than
     the same query without the effect, which runs on until the stack
-    actually runs out. In one optimized x86_64 build, a `select` with an
-    `insert` was refused past 14 levels on a 256 KB thread, where the
-    same `select` without it answered to 26 levels; on a 1 MB thread the
-    depths were 190 and 242. These figures change with the compiler, the
-    build flags and the architecture, so treat them as examples, not as
-    limits to rely on. The 8 MB main thread is not affected, and on a
-    platform that does not report a thread's stack bounds there is no
-    early check.
+    actually runs out. Where the query would run its effect before it has
+    planned the rest (an `update` reads its outputs one at a time, and a
+    `do` written in an output runs once before the outputs are planned),
+    its outputs without an effect are also planned first, so a build whose
+    frames outgrow the estimate still refuses the query before the effect
+    ([#3455](https://github.com/RayforceDB/rayforce/issues/3455)). In one
+    optimized x86_64 build, a `select` with an `insert` was refused past
+    14 levels on a 256 KB thread, where the same `select` without it
+    answered to 26 levels; on a 1 MB thread the depths were 190 and 242.
+    These figures change with the compiler, the build flags and the
+    architecture, so treat them as examples, not as limits to rely on.
+    The 8 MB main thread is not affected, and on a platform that does not
+    report a thread's stack bounds there is no early check.
 
     The check reads only the query's own text and the helpers it calls.
     It does not cover a query that a helper runs: if an outer query has
