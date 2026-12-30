@@ -783,6 +783,40 @@ static test_result_t test_query_name_computed_heads_oom(void) {
         }
     }
     ray_release(q);
+    /* #3477: 65 outputs before the call grow the set of bound names.  No
+     * output before the call allocates, so the first allocation is that
+     * growth: failed, it gives oom, never the query as written (NULL). */
+    char src[2048];
+    int at = snprintf(src, sizeof src, "{from: T1815");
+    for (int k = 0; k < 65; k++) at += snprintf(src + at, sizeof src - (size_t)at, " p%d: i", k);
+    snprintf(src + at, sizeof src - (size_t)at, " r: (first ((at D1815 'l) i))}");
+    q = ray_parse(src);
+    TEST_ASSERT(q && !RAY_IS_ERR(q) && q->type == RAY_DICT, "wide query dict");
+    plan = ray_select_plan_named_heads_for_test(q, tbl);
+    TEST_ASSERT(plan && !RAY_IS_ERR(plan) && plan->type == RAY_DICT, "wide: rewritten");
+    ray_release(plan);
+    for (int64_t nth = 1; nth <= 40; nth++) {
+        for (int64_t count = 1; count <= 2; count++) {
+            ray_heap_gc();
+            TEST_ASSERT_TRUE(ray_mem_trace_begin());
+            ray_alloc_fail_set_for_test(nth, count);
+            ray_t* r = ray_select_plan_named_heads_for_test(q, tbl);
+            ray_alloc_fail_set_for_test(0, 0);
+            bool oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
+            bool ok = nth == 1 ? oom : !r || oom || (!RAY_IS_ERR(r) && r->type == RAY_DICT);
+            if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+            ray_error_clear();
+            ray_heap_gc();
+            ray_mem_trace_t tr;
+            ray_mem_trace_end(&tr);
+            if (!ok || tr.net_bytes != 0)
+                fprintf(stderr, "  wide select: allocation %lld failed x%lld: %s, %lld bytes left\n",
+                        (long long)nth, (long long)count, ok ? "ok" : "wrong", (long long)tr.net_bytes);
+            TEST_ASSERT(ok, "a failed growth is oom; later: as written, rewritten or oom");
+            TEST_ASSERT(tr.net_bytes == 0, "nothing left behind");
+        }
+    }
+    ray_release(q);
     ray_release(tbl);
     PASS();
 }
