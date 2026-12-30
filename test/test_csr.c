@@ -1356,6 +1356,57 @@ static test_result_t test_rel_build(void) {
     PASS();
 }
 
+/* A node count past INT64_MAX / 8 - 1 cannot have its (n + 1) * 8-byte
+ * offsets: both constructors must decline it with NULL, on the serial and
+ * the parallel path (#3491).  It used to compute n_nodes + 1 with signed
+ * overflow for INT64_MAX and wrap n_nodes * 8 on the parallel path. */
+static test_result_t test_rel_huge_node_count(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    ray_t* edges = make_edge_table();
+    int64_t refs[] = {2, 0, 1, 2};
+    ray_t* ref_vec = ray_vec_from_raw(RAY_I64, refs, 4);
+    ray_t* tbl = ray_table_new(1);
+    tbl = ray_table_add_col(tbl, ray_sym_intern("ref", 3), ref_vec);
+    ray_release(ref_vec);
+
+    const int64_t huge[] = { INT64_MAX, INT64_MAX - 1, INT64_MAX / 8 };
+    const int64_t mins[] = { INT64_MAX, 0 };    /* serial, then parallel */
+    int64_t saved = ray_csr_par_min_edges;
+    for (int m = 0; m < 2; m++) {
+        ray_csr_par_min_edges = mins[m];
+        for (int h = 0; h < 3; h++) {
+            ray_rel_t* a = ray_rel_from_edges(edges, "src", "dst", huge[h], 4, false);
+            ray_rel_t* b = ray_rel_from_edges(edges, "src", "dst", 4, huge[h], false);
+            ray_rel_t* c = ray_rel_build(tbl, "ref", huge[h], false);
+            ray_rel_free(a); ray_rel_free(b); ray_rel_free(c);
+            if (a || b || c) {
+                ray_csr_par_min_edges = saved;
+                ray_release(tbl); ray_release(edges);
+                ray_sym_destroy(); ray_heap_destroy();
+                FAIL("a node count past INT64_MAX / 8 - 1 builds a relation");
+            }
+        }
+        /* An ordinary count still builds on the same path. */
+        ray_rel_t* ok = ray_rel_from_edges(edges, "src", "dst", 4, 4, false);
+        bool built = ok && ok->fwd.n_edges == 6 && ok->rev.n_edges == 6;
+        ray_rel_free(ok);
+        if (!built) {
+            ray_csr_par_min_edges = saved;
+            ray_release(tbl); ray_release(edges);
+            ray_sym_destroy(); ray_heap_destroy();
+            FAIL("an ordinary build fails");
+        }
+    }
+    ray_csr_par_min_edges = saved;
+
+    ray_release(tbl);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
 /* --------------------------------------------------------------------------
  * Test: OP_SHORTEST_PATH direction==2 (bidirectional BFS)
  * -------------------------------------------------------------------------- */
@@ -4107,6 +4158,7 @@ const test_entry_t csr_entries[] = {
     { "csr/load_no_offsets", test_load_missing_offsets, NULL, NULL },
     { "csr/multi_edge_rt", test_multi_edge_roundtrip, NULL, NULL },
     { "csr/single_edge_rt", test_single_edge_roundtrip, NULL, NULL },
+    { "csr/rel_huge_node_count", test_rel_huge_node_count, NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };
 
