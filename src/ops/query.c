@@ -5838,6 +5838,941 @@ static ray_op_t* compile_let_seq_dag(ray_graph_t* g, ray_t** stmts, int64_t nstm
     return res;
 }
 
+/* The cases of compile_expr_dag_node with the most code, each a function of
+ * its own.  Every level of an expression takes compile_expr_dag_node's frame,
+ * which in an unoptimized build holds a slot for each local and temporary of
+ * the whole function: as one function it took about 20 KB a level under ASan
+ * at -O0, past the QUERY_PLAN_FRAME a level the planner plans for (16 KB),
+ * and 256 nested additions met the reserve of an 8 MB stack (#3456).  Apart,
+ * a level of a binary call takes about 8.5 KB there.  Kept apart only where
+ * frames are that large, a sanitized or unoptimized build.  An optimized
+ * build joins them again, as one function, so its frames stay those the
+ * planner's depth tests in test_compile.c bound (plan_depth_helpers,
+ * plan_depth_small_stack): each is called from one place. */
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+#define CEXPR_DAG_APART __attribute__((noinline))
+#else
+#define CEXPR_DAG_APART inline __attribute__((always_inline))
+#endif
+static CEXPR_DAG_APART ray_op_t* compile_dag_name(ray_graph_t* g, ray_t* expr) {
+    ray_op_t* bound = cexpr_env_lookup(g, expr->i64);
+    if (bound) return bound;
+    if (g->cexpr_closure) {
+        ray_t* cv = ray_dict_probe_sym_borrowed(g->cexpr_closure, expr->i64);
+        if (cv) {
+            if (cv->type >= RAY_LAMBDA && cv->type <= RAY_VARY) return NULL;
+            if (ray_is_atom(cv) && !RAY_IS_NULL(cv)) return ray_const_atom(g, cv);
+            return NULL;
+        }
+    }
+    if (g->sel_alias_n && !g->cexpr_helper_depth) {
+        int64_t id = agg_alias_of(expr, g->cexpr_lit_depth != 0);
+        if (id >= 0) {
+            ray_op_t* renamed = sel_alias_lookup(g, id);
+            if (renamed) return renamed;
+        }
+    }
+    ray_op_t* alias = sel_alias_lookup(g, expr->i64);
+    if (alias) return alias;
+    ray_t* local = g->cexpr_helper_depth > 0 ? ray_env_get_lexical_local_callee(expr->i64)
+                                             : ray_env_get_lexical_local(expr->i64);
+    if (local && ray_is_lazy(local)) return compile_lazy_name(g, expr->i64, local);
+    if (local) {
+        if (local->type >= RAY_LAMBDA && local->type <= RAY_VARY) return NULL;   /* a function: as a global one, below */
+        if (RAY_IS_NULL(local)) return NULL;   /* the generic null: as the null keyword, below */
+        if (ray_is_atom(local)) return ray_const_atom(g, local);
+        if (ray_is_vec(local))  return ray_const_vec(g, local);
+        return NULL;
+    }
+    /* a query's private column (sym.h): scanned by its id, no string */
+    if (ray_sym_is_private(expr->i64)) {
+        ray_col_meta_t pm;
+        return g->table && g->table->type == RAY_TABLE &&
+               ray_table_col_meta(g->table, expr->i64, &pm) ? ray_scan_sym(g, expr->i64) : NULL;
+    }
+    ray_t* s = ray_sym_str(expr->i64);
+    if (!s) return NULL;
+
+    /* Dotted name — desugar at compile time by walking the
+     * segments: emit a scan for the head column, then for each
+     * subsequent segment look up the name's registered DAG-level
+     * emitter and chain it.  `col.ss` → scan(col) → extract(SS),
+     * `col.month` → scan(col) → date_trunc(MONTH), etc.  Segment
+     * resolution uses the same name table as the runtime
+     * `(ss col)` form, so adding a new accessor means registering
+     * one unary builtin (temporal or otherwise) — no bespoke sym
+     * → field map here.  Anything we can't lower returns NULL
+     * (compile error), avoiding the old crash path where unknown
+     * dotted names became scans of non-existent columns. */
+    if (ray_sym_is_dotted(expr->i64)) {
+        const int64_t* segs;
+        int nsegs = ray_sym_segs(expr->i64, &segs);
+        if (nsegs < 2) return NULL;
+        ray_col_meta_t hm;
+        if (!g->table || g->table->type != RAY_TABLE || !ray_table_col_meta(g->table, segs[0], &hm)) {
+            /* a path whose first segment is no column: the value the
+             * path holds, as a plain global holding it is read (a
+             * constant node, below); a first segment an inlined
+             * formal, a local, an output or a lambda's parameter
+             * binds is walked by the evaluator, as before (#2786) */
+            for (int i = 0; i < nsegs; i++)
+                if (cexpr_env_lookup(g, segs[i]) || (i == 0 && sel_alias_lookup(g, segs[0])) ||
+                    (g->cexpr_helper_depth > 0 && ray_env_get_lexical_local_callee(segs[i])))
+                    return NULL;
+            /* a column of the whole name, my.X, hides the global's
+             * member, as a column hides a global (#3132) */
+            if (g->table && g->table->type == RAY_TABLE && ray_table_col_meta(g->table, expr->i64, &hm))
+                return ray_scan_sym(g, expr->i64);
+            int64_t saved_reader = g_dotted_reader;
+            g_dotted_reader = -2;   /* an earlier output: sel_alias_lookup above */
+            ray_t* dv = dotted_dict_value(expr->i64, g->table);
+            g_dotted_reader = saved_reader;
+            if (!dv) return NULL;
+            ray_op_t* c = ray_is_atom(dv) ? ray_const_atom(g, dv) : ray_const_vec(g, dv);
+            ray_release(dv);
+            return c;
+        }
+        ray_t* head_name = ray_sym_str(segs[0]);
+        if (!head_name) return NULL;
+        ray_op_t* op = ray_scan(g, ray_str_ptr(head_name));
+        if (!op) return NULL;
+        for (int i = 1; i < nsegs; i++) {
+            /* a segment a lambda's parameter or a `let` in scope binds
+             * calls what it holds, as the walk does (#2559): not the
+             * accessor its spelling names, so no node, and the
+             * evaluator walks the name (#2567) */
+            if (cexpr_env_lookup(g, segs[i]) ||
+                (g->cexpr_helper_depth > 0 ? ray_env_get_lexical_local_callee(segs[i])
+                                           : ray_env_get_lexical_local(segs[i])))
+                return NULL;
+            int field = ray_temporal_field_from_sym(segs[i]);
+            if (field >= 0) {
+                op = ray_extract(g, op, field);
+                if (!op) return NULL;
+                continue;
+            }
+            int trunc_kind = ray_temporal_trunc_from_sym(segs[i]);
+            if (trunc_kind >= 0) {
+                op = ray_date_trunc(g, op, trunc_kind);
+                if (!op) return NULL;
+                continue;
+            }
+            /* `.date` / `.time` answer a DATE / TIME (not a truncation:
+             * the truncate op answers a TIMESTAMP). */
+            int64_t whole = ray_temporal_whole_from_sym(segs[i]);
+            if (whole >= 0) {
+                op = ray_extract(g, op, whole);
+                if (!op) return NULL;
+                continue;
+            }
+            /* no accessor: a column of the whole name, my.X beside a
+             * column my, is that column (#3132) */
+            if (ray_table_col_meta(g->table, expr->i64, &hm)) return ray_scan_sym(g, expr->i64);
+            return NULL;
+        }
+        return op;
+    }
+
+    /* Column names on the bound table shadow global env —
+     * matches eval-level name-resolution order. */
+    ray_col_meta_t cm;
+    if (g->table && g->table->type == RAY_TABLE &&
+        ray_table_col_meta(g->table, expr->i64, &cm))
+        return ray_scan(g, ray_str_ptr(s));
+    /* Global env: atom literals / typed vectors compile as
+     * const nodes.  Lambdas only make sense as call heads
+     * and are handled in the list branch below. */
+    /* Inside a helper's body a free name is the helper's: an `eval`
+     * window of whoever evaluated the query is not its scope. */
+    ray_t* gv = ray_env_get_read(expr->i64, g->cexpr_helper_depth > 0);   /* a read (#3164) */
+    if (gv && ray_is_lazy(gv)) return compile_lazy_name(g, expr->i64, gv);
+    if (gv) {
+        /* A function (a builtin such as `mm`, a lambda) is no data a
+         * node holds: the const read the function's own pointer as an
+         * I64.  No node, so the evaluator answers it, as it reads it. */
+        if (gv->type >= RAY_LAMBDA && gv->type <= RAY_VARY) return NULL;
+        /* A name holding the generic null is no node either, as the
+         * written null below is not: the evaluator answers it, and
+         * refuses it where a builtin takes it, as the direct call
+         * does (#2466). */
+        if (RAY_IS_NULL(gv)) return NULL;
+        if (ray_is_atom(gv)) return ray_const_atom(g, gv);
+        if (ray_is_vec(gv))  return ray_const_vec(g, gv);
+        /* A name bound to a table, a dict or a list is that global, one
+         * whole value, as the evaluator reads it, not a missing column
+         * (#1496, #1570): no node here, so the evaluator answers it.  A
+         * list is whole at any length; a vector is a const above, read
+         * by the free-vector rule (#1492). */
+        if (gv->type == RAY_TABLE || gv->type == RAY_DICT || gv->type == RAY_LIST) return NULL;
+    }
+    /* `null` naming no column is the null keyword, as the evaluator
+     * reads it (#1483): no column, and no node here, so the evaluator
+     * answers it. */
+    if (query_sym_is_null_keyword(expr->i64)) return NULL;
+    if (g_eager_arg_depth > 0) return NULL;
+    /* Unknown name — retain an explicit invalid-scan marker.  Optimizer
+     * shortcuts may make the scan dead (count/max/projection paths), but
+     * execution must still reject the original column reference. */
+    ray_op_t* missing = ray_scan(g, ray_str_ptr(s));
+    /* `_dist` is exempt, but only where it can legitimately appear: a
+     * rerank produces it during execution, so it is absent from the
+     * operand table at compile time.  Exempting it unconditionally let
+     * every symptom of an unknown column back in for that one name —
+     * a projection under `_dist` shifted the labels left, and an
+     * aggregate over it answered its neutral element — in queries with
+     * no nearest: clause at all. */
+    int64_t dist_sym = ray_sym_find("_dist", 5);
+    bool exempt = false;
+    if (missing && expr->i64 == dist_sym) {
+        for (uint32_t i = 0; i < g->node_count && !exempt; i++)
+            if (g->nodes[i].opcode == OP_ANN_RERANK ||
+                g->nodes[i].opcode == OP_KNN_RERANK)
+                exempt = true;
+    }
+    if (missing && !exempt) {
+        missing->flags |= OP_FLAG_INVALID_SCAN;
+        ray_op_ext_t* ext = find_ext(g, missing->id);
+        if (ext) ext->base.flags |= OP_FLAG_INVALID_SCAN;
+    }
+    return missing;
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_lambda_call(ray_graph_t* g, ray_t* head, ray_t** elems, int64_t n) {
+    int64_t hn = ray_len(head);
+    if (hn != 3) return NULL;
+    ray_t** hel = (ray_t**)ray_data(head);
+    if (hel[0]->type != -RAY_SYM) return NULL;
+    ray_t* hname_str = ray_sym_str(hel[0]->i64);
+    if (!hname_str || ray_str_len(hname_str) != 2 ||
+        memcmp(ray_str_ptr(hname_str), "fn", 2) != 0) return NULL;
+
+    ray_t* formals = hel[1];
+    ray_t* body    = hel[2];
+    if (!ray_is_vec(formals) || formals->type != RAY_SYM) {
+        formals = query_lambda_params(formals);
+        if (formals != &query_no_params) return NULL;
+    }
+    int64_t nf = formals->len;
+    if (n - 1 != nf) return NULL;              /* arity mismatch */
+    if (nf > 16) return NULL;                  /* too many formals */
+    if (g->cexpr_env_top + (int)nf > CEXPR_ENV_MAX) return NULL; /* env overflow */
+
+    /* Actuals use the caller's formal bindings, but are already
+     * part of the inlined projection. Resolve renamed earlier
+     * outputs as in the body before pushing the new formals. */
+    uint32_t actual_ids[16];
+    uint32_t arg_first[16], arg_end[16];
+    uint32_t new_seq0 = g_lowered_new_seq;
+    for (int64_t i = 0; i < nf; i++) {
+        arg_first[i] = g->node_count;
+        g->cexpr_lit_depth++;
+        ray_op_t* a = compile_expr_dag(g, elems[i + 1]);
+        g->cexpr_lit_depth--;
+        if (!a || (g_eager_arg_depth > 0 && !dag_initializer_range_safe(g, arg_first[i], g->node_count, a->id)))
+            return NULL;
+        actual_ids[i] = a->id;
+        arg_end[i] = g->node_count;
+    }
+    int64_t* fids = (int64_t*)ray_data(formals);
+    int pushed = 0;
+    for (int64_t i = 0; i < nf; i++) {
+        if (g->cexpr_env_top >= CEXPR_ENV_MAX) {
+            cexpr_env_pop(g, pushed);
+            return NULL;
+        }
+        g->cexpr_env[g->cexpr_env_top].sym     = fids[i];
+        g->cexpr_env[g->cexpr_env_top].node_id = actual_ids[i];
+        g->cexpr_env_top++;
+        pushed++;
+    }
+    g->cexpr_lit_depth++;
+    ray_op_t* result = compile_expr_dag(g, body);
+    g->cexpr_lit_depth--;
+    cexpr_env_pop(g, pushed);
+    if (result && g_lowered_new_seq != new_seq0) {
+        for (int64_t i = 0; i < nf; i++) {
+            if (!dag_initializer_range_safe(g, arg_first[i], arg_end[i], actual_ids[i]))
+                return NULL;
+        }
+    }
+    return result;
+}
+
+/* The named helpers being inlined, innermost last: one met again is
+ * recursing, and is not inlined. */
+static _Thread_local ray_t* g_active_helpers[CEXPR_ENV_MAX];
+static _Thread_local int g_active_helpers_top = 0;
+static CEXPR_DAG_APART ray_op_t* compile_dag_helper_call(ray_graph_t* g, ray_t* gv, ray_t* formals, ray_t* body_lst, ray_t** elems, int64_t nf) {
+    /* Pre-validate multi-statement bodies BEFORE compiling
+     * actual arguments so rejected helpers never alter
+     * argument error contracts (#3231). */
+    if (ray_len(body_lst) > 1 &&
+        !dag_let_seq_body_ok(LAMBDA_CLOSURE(gv),
+                             (ray_t**)ray_data(body_lst),
+                             ray_len(body_lst)))
+        return NULL;
+    bool is_new = (LAMBDA_CLOSURE(gv) != NULL ||
+                   ray_len(body_lst) > 1 ||
+                   dag_ast_has_multi_do(LAMBDA_CLOSURE(gv), ((ray_t**)ray_data(body_lst))[0], 0));
+    uint32_t actual_ids[16];
+    uint32_t arg_first[16], arg_end[16];
+    uint32_t new_seq0 = g_lowered_new_seq;
+    for (int64_t i = 0; i < nf; i++) {
+        arg_first[i] = g->node_count;
+        ray_t* ai = elems[i + 1];
+        ray_op_t* a = g == g_upd_dag_syms && ai->type == -RAY_SYM && (ai->attrs & ATTR_QUOTED)
+                    ? ray_const_atom(g, ai) : compile_expr_dag(g, ai);
+        if (!a || ((g_eager_arg_depth > 0 || is_new) && !dag_initializer_range_safe(g, arg_first[i], g->node_count, a->id)))
+            return NULL;
+        actual_ids[i] = a->id;
+        arg_end[i] = g->node_count;
+    }
+    int64_t* fids = (int64_t*)ray_data(formals);
+    /* The body was written outside this select and
+     * outside any helper that calls it: a free name in
+     * it is a global (or a column), never an output
+     * alias of the select nor a formal of the calling
+     * helper.  Hide both while the body compiles; the
+     * actuals above were compiled in the caller's scope
+     * and keep seeing aliases and formals. */
+    int saved_base = g->cexpr_env_base;
+    g->cexpr_env_base = g->cexpr_env_top;
+    int pushed = 0;
+    for (int64_t i = 0; i < nf; i++) {
+        g->cexpr_env[g->cexpr_env_top].sym     = fids[i];
+        g->cexpr_env[g->cexpr_env_top].node_id = actual_ids[i];
+        g->cexpr_env_top++;
+        pushed++;
+    }
+    int saved_aliases = g->sel_alias_n;
+    ray_t* saved_closure = g->cexpr_closure;
+    g->sel_alias_n = 0;
+    g->cexpr_closure = LAMBDA_CLOSURE(gv);
+    g->cexpr_helper_depth++;
+    g_active_helpers[g_active_helpers_top++] = gv;
+    if (is_new) g_eager_arg_depth++;
+    ray_op_t* result = compile_let_seq_dag(
+        g, (ray_t**)ray_data(body_lst), ray_len(body_lst));
+    if (is_new) g_eager_arg_depth--;
+    g_active_helpers_top--;
+    g->cexpr_helper_depth--;
+    g->cexpr_closure = saved_closure;
+    g->sel_alias_n = saved_aliases;
+    cexpr_env_pop(g, pushed);
+    g->cexpr_env_base = saved_base;
+    if (result) {
+        if (is_new) {
+            g_lowered_new_seq++;
+        } else if (g_lowered_new_seq != new_seq0) {
+            for (int64_t i = 0; i < nf; i++) {
+                if (!dag_initializer_range_safe(g, arg_first[i], arg_end[i], actual_ids[i]))
+                    return NULL;
+            }
+        }
+    }
+    return result;
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_xbar(ray_graph_t* g, ray_t** elems, int64_t n) {
+    if (n != 3) return NULL;
+    ray_op_t* col = compile_expr_dag(g, elems[1]);
+    if (!col) return NULL;
+    uint32_t col_id = col->id;
+    ray_op_t* bucket = compile_expr_dag(g, elems[2]);
+    if (!bucket) return NULL;
+    uint32_t bucket_id = bucket->id, lit_id = bucket->id;
+    col = &g->nodes[col_id];
+    /* xbar(x, b) = x - (x % b)  (stays in integer domain).
+     *
+     * A temporal column keeps its type (ray_xbar_fn returns the
+     * column's type, #669): `promote` folds TIMESTAMP into I64 and
+     * DATE / TIME into I32, so the bucketed result is cast back to
+     * the column's type — same width, so the cast is a retag (or a
+     * narrowing from an I64 bucket for DATE / TIME).  The eval path
+     * rejects a float bucket on a temporal column; declining here
+     * sends the projection to it for the same error.  A TIME bucket
+     * on a TIMESTAMP column is in milliseconds (ray_xbar_fn scales
+     * it to nanoseconds). */
+    /* The value types, a partition key's included: its wrapper
+     * (RAY_MAPCOMMON) holds the key's values, DATE for a date key
+     * (dag_operand_type).  The kernels below read it as those
+     * values, so the temporal arm casts the bucketed days back to
+     * DATE as for a DATE column; read as the wrapper it took
+     * neither arm, and gave day counts. */
+    int8_t col_t = dag_operand_type(g, col);
+    if (RAY_IS_PARTED(col_t)) col_t = (int8_t)RAY_PARTED_BASETYPE(col_t);
+    int8_t bucket_type = dag_operand_type(g, bucket);
+    if (RAY_IS_PARTED(bucket_type)) bucket_type = (int8_t)RAY_PARTED_BASETYPE(bucket_type);
+    if (col_t == RAY_TIMESPAN || bucket_type == RAY_TIMESPAN) return NULL;
+    /* The pairs ray_xbar_fn buckets: a number by a number, a
+     * temporal value by an integer or a temporal.  Any other (a
+     * symbol, a string, a date bucket on a number) is its type
+     * error, which the evaluator raises; lowered, the kernels
+     * bucketed the stored ids or day counts (#1973). */
+    if (!xbar_dag_pair_ok(col_t, bucket_type)) return NULL;
+    /* Over a partition key the kernels bucket the wrapper's values
+     * right by an I32, I64 or float bucket only: a narrower one
+     * (I16, U8, BOOL) gave garbage dates on a date key and U8 or
+     * BOOL cells on an integer key.  Those go to the evaluator,
+     * which buckets the key's values as a column's. */
+    if (dag_operand_type(g, col) != col->out_type &&
+        bucket_type != RAY_I64 && bucket_type != RAY_I32 &&
+        bucket_type != RAY_F64 && bucket_type != RAY_F32)
+        return NULL;
+    int8_t temporal = dag_type_is_temporal(col_t) ? col_t : 0;
+    if (temporal) {
+        int8_t bt = bucket_type;
+        if (bt == RAY_F64 || bt == RAY_F32) return NULL;
+        if (temporal == RAY_TIMESTAMP && bt == RAY_TIME) {
+            ray_op_t* scale = ray_const_i64(g, 1000000LL);
+            if (!scale) return NULL;
+            bucket = &g->nodes[bucket_id];
+            bucket = ray_mul(g, bucket, scale);
+            if (!bucket) return NULL;
+            bucket_id = bucket->id;
+            col = &g->nodes[col_id];
+        }
+    }
+    /* A zero or null bucket is ray_xbar_fn's domain error (#1355).
+     * A literal one the builtin rejects outright is decided here,
+     * once; every other one by the modulo kernels (OP_FLAG_XBAR),
+     * whose zero-divisor branch raises instead of writing a null.
+     * In an arm of an `if` only the rows that take the arm
+     * bucket, so the kernels decide there too. */
+    if (g->if_arm_depth == 0 &&
+        xbar_literal_bucket_bad(g, &g->nodes[lit_id], &g->nodes[col_id], col_t))
+        return NULL;
+    bool lit_ok = xbar_literal_bucket_ok(g, &g->nodes[lit_id]);
+    /* a float: floor(x / b) * b, as ray_xbar_fn computes it; the
+     * remainder x - x % b rounds otherwise, (xbar 0.5 0.1) 0.4 for
+     * the direct call's 0.5 (#2744).  A bucket that is no nonzero
+     * literal is tested by the division itself (OP_FLAG_XBAR),
+     * over the rows it reads, as the modulo was */
+    if (!temporal && (col_t == RAY_F64 || col_t == RAY_F32 ||
+                      bucket_type == RAY_F64 || bucket_type == RAY_F32)) {
+        ray_op_t* q = ray_div(g, &g->nodes[col_id], &g->nodes[bucket_id]);
+        if (!q) return NULL;
+        if (!lit_ok) q->flags |= OP_FLAG_XBAR;
+        q = ray_floor_op(g, q);
+        if (!q) return NULL;
+        return ray_mul(g, q, &g->nodes[bucket_id]);
+    }
+    ray_op_t* m = ray_mod(g, col, bucket);
+    if (!m) return NULL;
+    if (!lit_ok) m->flags |= OP_FLAG_XBAR;
+    col = &g->nodes[col_id];
+    ray_op_t* r = ray_sub(g, col, m);
+    if (!r || !temporal) return r;
+    return ray_cast(g, r, temporal);
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_fill(ray_graph_t* g, ray_t** elems, int64_t n, int64_t fn_sym) {
+    if (n != 3) return NULL;
+    /* A column or an earlier output named fill binds before the
+     * global on the evaluator, so the head is that value there. */
+    if ((g->table && g->table->type == RAY_TABLE &&
+         query_head_col_hides(g->table, fn_sym)) ||
+        (sel_alias_lookup(g, fn_sym) && !ray_env_global_builtin(fn_sym))) return NULL;
+    ray_op_t* k = compile_expr_dag(g, elems[1]);
+    if (!k) return NULL;
+    uint32_t k_id = k->id;
+    ray_op_t* x = compile_expr_dag(g, elems[2]);
+    if (!x) return NULL;
+    uint32_t x_id = x->id;
+    if (!op_tree_is_atom(g, k_id) || op_tree_is_scalar(g, x_id)) return NULL;
+    int8_t xt = x->out_type;
+    if (RAY_IS_PARTED(xt)) xt = (int8_t)RAY_PARTED_BASETYPE(xt);
+    if (g->nodes[k_id].out_type != xt) return NULL;
+    switch (xt) {
+        case RAY_I16: case RAY_I32: case RAY_I64:
+        case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_F64: break;
+        default: return NULL;
+    }
+    ray_op_t* isn = ray_isnull(g, &g->nodes[x_id]);
+    if (!isn) return NULL;
+    uint32_t isn_id = isn->id;
+    return ray_if(g, &g->nodes[isn_id], &g->nodes[k_id], &g->nodes[x_id]);
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_concat(ray_graph_t* g, ray_t* expr, ray_t** elems, int64_t n) {
+    ray_op_t* folded = compile_const_str_expr(g, expr);
+    if (folded) return folded;
+    if (g->compile_err) return NULL;
+    /* One node for up to 255 operands, the executor's limit. */
+    if (n < 2 || n - 1 > 255) return NULL;
+    uint32_t arg_ids[255];
+    for (int64_t i = 1; i < n; i++) {
+        ray_op_t* a = compile_expr_dag(g, elems[i]);
+        if (!a) return NULL;
+        arg_ids[i - 1] = a->id;
+    }
+    ray_op_t* args[255];
+    for (int64_t i = 0; i < n - 1; i++)
+        args[i] = &g->nodes[arg_ids[i]];
+    /* Constant collections keep ordinary concat semantics in a query.
+     * Scalar text expressions retain the existing string operation. */
+    if (n == 3 && args[0]->opcode == OP_CONST && args[1]->opcode == OP_CONST) {
+        ray_op_ext_t* a = find_ext(g, arg_ids[0]);
+        ray_op_ext_t* b = find_ext(g, arg_ids[1]);
+        if (a && b && a->literal && b->literal &&
+            (ray_is_vec(a->literal) || ray_is_vec(b->literal) ||
+             (args[0]->out_type != RAY_SYM && args[0]->out_type != RAY_STR) ||
+             (args[1]->out_type != RAY_SYM && args[1]->out_type != RAY_STR))) {
+            ray_t* value = ray_concat_fn(a->literal, b->literal);
+            if (!value || RAY_IS_ERR(value)) {
+                graph_compile_failure(g, value);
+                return NULL;
+            }
+            /* The typed membership executor cannot consume a boxed
+             * mixed-type probe. Leave it to evaluator membership. */
+            if (value->type == RAY_LIST) { ray_release(value); return NULL; }
+            ray_op_t* out = ray_is_atom(value) ? ray_const_atom(g, value)
+                                             : ray_const_vec(g, value);
+            ray_release(value);
+            return out;
+        }
+    }
+    /* OP_CONCAT is a string kernel, for strings only.  Numeric
+     * collection concatenation belongs to the whole-column evaluation
+     * fallback, and so does a symbol operand, column or atom, of a
+     * two-operand concat: it appends symbols and refuses a string
+     * there, as the direct call does on the same values.  Three or
+     * more operands still join row by row (#2051). */
+    for (int64_t i = 0; i < n - 1; i++) {
+        int8_t t = args[i]->out_type;
+        if (RAY_IS_PARTED(t)) t = (int8_t)RAY_PARTED_BASETYPE(t);
+        if (t == RAY_STR) continue;
+        if (t != RAY_SYM) return NULL;
+        /* a SYM node gives symbols unless it is text: a string
+         * written in place is, read from the text itself */
+        if (n == 3 && elems[i + 1]->type != -RAY_STR &&
+            concat_operand_sym(g, arg_ids[i], 0)) return NULL;
+    }
+    /* Every vector operand must carry source rows. A bound/literal
+     * vector beside a column is a collection append, not row text. */
+    for (int64_t i = 0; i < n - 1; i++)
+        if (op_tree_is_scalar(g, arg_ids[i]) &&
+            !op_tree_is_atom(g, arg_ids[i])) return NULL;
+    return ray_concat(g, args, (int)(n - 1));
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_as(ray_graph_t* g, ray_t** elems, int64_t n) {
+    if (n != 3) return NULL;
+    ray_t* type_expr = elems[1];
+    ray_t* type_head = type_expr;
+    if (type_expr->type == RAY_LIST && ray_len(type_expr) > 0)
+        type_head = ((ray_t**)ray_data(type_expr))[0];
+    if (type_head && type_head->type == -RAY_SYM && !(type_head->attrs & ATTR_QUOTED) &&
+        (cexpr_env_lookup(g, type_head->i64) ||
+         (g->cexpr_closure && ray_dict_probe_sym_borrowed(g->cexpr_closure, type_head->i64))))
+        return NULL;
+    int64_t type_sym = type_expr->type == -RAY_SYM ? type_expr->i64
+                     : quote_call_sym(type_expr);
+    if (type_sym < 0) return NULL;
+    int8_t tgt = -1;
+    ray_t* ts = ray_sym_str(type_sym);
+    if (ts) {
+        const char* tn = ray_str_ptr(ts);
+        size_t tl = ray_str_len(ts);
+        if (tl == 3 && memcmp(tn, "I64", 3) == 0)       tgt = RAY_I64;
+        else if (tl == 3 && memcmp(tn, "F64", 3) == 0)  tgt = RAY_F64;
+        else if (tl == 3 && memcmp(tn, "I32", 3) == 0)  tgt = RAY_I32;
+        else if (tl == 3 && memcmp(tn, "I16", 3) == 0)  tgt = RAY_I16;
+        else if (tl == 3 && memcmp(tn, "F32", 3) == 0)  tgt = RAY_F32;
+        else if (tl == 2 && memcmp(tn, "U8", 2) == 0)   tgt = RAY_U8;
+        else if (tl == 4 && memcmp(tn, "BOOL", 4) == 0) tgt = RAY_BOOL;
+    }
+    if (tgt < 0) return NULL;
+    ray_op_t* col = compile_expr_dag(g, elems[2]);
+    if (!col) return NULL;
+    /* A cast of one value that reads no column, (as 'F64 7), under
+     * an aggregate is one value, as the direct call gives it and the
+     * value written there is: the eager cast's atom, a constant.
+     * Elsewhere, an output's cast fills the rows as before.  Lowered it was read as
+     * a column of the rows, so its count was the row count (#2742).
+     * A cast that raises, or gives no atom, is left to eager as. */
+    if (g_dag_in_agg_arg > 0 && op_tree_is_const_atom(g, col->id)) {
+        /* the compiled operand's own value, never its text read
+         * again: a helper's parameter or an earlier output named
+         * like a global is what the node holds.  A constant tree
+         * of more than one node is left to eager as whole */
+        ray_op_ext_t* x = col->opcode == OP_CONST ? find_ext(g, col->id) : NULL;
+        ray_t* lit = x ? x->literal : NULL;
+        if (!lit || !ray_is_atom(lit)) return NULL;
+        ray_t* ts = ray_sym(type_sym);
+        ray_t* v = ts && !RAY_IS_ERR(ts) ? ray_cast_fn(ts, lit) : NULL;
+        if (ts && !RAY_IS_ERR(ts)) ray_release(ts); else if (ts) ray_error_free(ts);
+        if (!v || RAY_IS_ERR(v)) {   /* eager as raises it again */
+            if (v) ray_error_free(v);
+            return NULL;
+        }
+        ray_op_t* c = ray_is_atom(v) ? ray_const_atom(g, v) : NULL;
+        ray_release(v);
+        return c;
+    }
+    /* The DAG cast reads fixed-width numeric and temporal lanes
+     * (TIMESPAN hands its input to eager as).  Any other input, such
+     * as SYM intern ids, STR or GUID storage, or a LIST of cells
+     * (#1406), is left to eager as, which parses, casts as a whole
+     * or raises (#1573); reading it as lanes gave garbage. */
+    switch (col->out_type) {
+    case RAY_BOOL: case RAY_U8: case RAY_I16: case RAY_I32: case RAY_I64:
+    case RAY_F32: case RAY_F64:
+    case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_TIMESPAN:
+        break;
+    default:
+        return NULL;
+    }
+    ray_op_t* cast = ray_cast(g, col, tgt);
+    if (cast && (tgt == RAY_I16 || tgt == RAY_I32)) cast->flags |= OP_FLAG_NARROW_AS;
+    return cast;
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_within(ray_graph_t* g, ray_t** elems, int64_t n) {
+    if (n != 3) return NULL;
+    ray_op_t* col = compile_expr_dag(g, elems[1]);
+    if (!col) return NULL;
+    uint32_t col_id = col->id;
+
+    uint32_t lo_id = 0, hi_id = 0;
+    ray_t* range_ast = elems[2];
+    int handled = 0;
+
+    /* Form 1: 2-element (list …) / (enlist …) constructor. */
+    if (range_ast->type == RAY_LIST && ray_len(range_ast) == 3) {
+        ray_t** re = (ray_t**)ray_data(range_ast);
+        if (re[0]->type == -RAY_SYM && !(re[0]->attrs & ATTR_QUOTED)) {
+            if (cexpr_env_lookup(g, re[0]->i64) ||
+                (g->cexpr_closure && ray_dict_probe_sym_borrowed(g->cexpr_closure, re[0]->i64)))
+                return NULL;
+            bool ctor = dag_head_is_list_ctor(re[0]->i64, g->table);
+            /* over no rows within gives the same empty B8 for every
+             * bound, so a head spelled list or enlist types it even
+             * when the name holds another function; its value, which
+             * no row reads, stays what the bounds would give (#2458) */
+            if (!ctor && g->table && g->table->type == RAY_TABLE && ray_table_nrows(g->table) == 0) {
+                ray_t* hs = ray_sym_str(re[0]->i64);
+                size_t hl = hs ? ray_str_len(hs) : 0;
+                const char* hp = hs ? ray_str_ptr(hs) : NULL;
+                ctor = (hl == 4 && memcmp(hp, "list", 4) == 0) ||
+                       (hl == 6 && memcmp(hp, "enlist", 6) == 0);
+            }
+            if (ctor) {
+                ray_op_t* lo = compile_expr_dag(g, re[1]);
+                if (!lo) return NULL;
+                lo_id = lo->id;
+                ray_op_t* hi = compile_expr_dag(g, re[2]);
+                if (!hi) return NULL;
+                hi_id = hi->id;
+                handled = 1;
+            }
+        }
+    }
+
+    /* Form 2: constant 2-element vector literal.  Extract the two
+     * bounds as typed atoms via ray_at_fn so a DATE/TIME/I32 range
+     * keeps its element type for the comparison (ray_const_atom
+     * retains, so release ours). */
+    if (!handled) {
+        ray_op_t* rng = compile_expr_dag(g, range_ast);
+        if (!rng || rng->opcode != OP_CONST) return NULL;
+        ray_op_ext_t* rext = find_ext(g, rng->id);
+        if (!rext || !rext->literal) return NULL;
+        ray_t* rv = rext->literal;
+        if (!ray_is_vec(rv) || rv->len != 2) return NULL;
+        ray_t* lo_idx = ray_i64(0);
+        ray_t* hi_idx = ray_i64(1);
+        ray_t* lo_atom = ray_at_fn(rv, lo_idx);
+        ray_t* hi_atom = ray_at_fn(rv, hi_idx);
+        ray_release(lo_idx);
+        ray_release(hi_idx);
+        if (!lo_atom || RAY_IS_ERR(lo_atom) ||
+            !hi_atom || RAY_IS_ERR(hi_atom)) {
+            if (lo_atom) ray_release(lo_atom);
+            if (hi_atom) ray_release(hi_atom);
+            return NULL;
+        }
+        ray_op_t* lo = ray_const_atom(g, lo_atom);
+        ray_op_t* hi = ray_const_atom(g, hi_atom);
+        ray_release(lo_atom);
+        ray_release(hi_atom);
+        if (!lo || !hi) return NULL;
+        lo_id = lo->id;
+        hi_id = hi->id;
+    }
+
+    /* The two comparisons take the operand rule `>=` and `<=` take
+     * (dag_cmp_operands_ok): a pair they reject is rejected here
+     * with their error, as the evaluator's within does (#1931),
+     * rather than compared by stored value (a DATE's day count
+     * against an integer). */
+    {
+        ray_op_t* cn = &g->nodes[col_id];
+        int8_t cvt = dag_operand_type(g, cn);
+        if (!dag_cmp_operands_ok(g, ">=", 2, cn, &g->nodes[lo_id], cvt,
+                                 dag_operand_type(g, &g->nodes[lo_id]),
+                                 g->if_arm_depth > 0) ||
+            !dag_cmp_operands_ok(g, "<=", 2, &g->nodes[col_id], &g->nodes[hi_id], cvt,
+                                 dag_operand_type(g, &g->nodes[hi_id]),
+                                 g->if_arm_depth > 0))
+            return NULL;
+    }
+    /* Build (and (>= col lo) (<= col hi)).  Snapshot IDs and
+     * re-resolve after each graph alloc — the node array may
+     * realloc between constructor calls. */
+    ray_op_t* ge = ray_ge(g, &g->nodes[col_id], &g->nodes[lo_id]);
+    if (!ge) return NULL;
+    uint32_t ge_id = ge->id;
+    ray_op_t* le = ray_le(g, &g->nodes[col_id], &g->nodes[hi_id]);
+    if (!le) return NULL;
+    return ray_and(g, &g->nodes[ge_id], le);
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_and_or(ray_graph_t* g, ray_t** elems, int64_t n, bool is_and) {
+    int64_t k = n - 1;
+    if (k > 64) return NULL;          /* depth/space guard */
+    uint32_t arg_ids[64];
+    for (int64_t i = 0; i < k; i++) {
+        ray_op_t* a = compile_expr_dag(g, elems[i + 1]);
+        if (!a) return NULL;
+        a = dag_bool_operand(g, a, is_and);
+        if (!a) return NULL;
+        arg_ids[i] = a->id;
+    }
+    dag_binary_ctor ctor = is_and ? ray_and : ray_or;
+    /* Iterative pairwise reduction: at each round, fold
+     * adjacent pairs into a single node, halving the count.
+     * Equivalent to recursive bisect but avoids a helper. */
+    int64_t cnt = k;
+    while (cnt > 1) {
+        int64_t out = 0;
+        for (int64_t i = 0; i + 1 < cnt; i += 2) {
+            /* make_binary re-resolves both inputs via stored
+             * IDs after its own potential realloc, so the
+             * pointers we pass here are safe to use. */
+            ray_op_t* l = &g->nodes[arg_ids[i]];
+            ray_op_t* r = &g->nodes[arg_ids[i + 1]];
+            ray_op_t* combined = ctor(g, l, r);
+            if (!combined) return NULL;
+            arg_ids[out++] = combined->id;
+        }
+        if (cnt & 1)                    /* carry odd tail */
+            arg_ids[out++] = arg_ids[cnt - 1];
+        cnt = out;
+    }
+    return &g->nodes[arg_ids[0]];
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_binary(ray_graph_t* g, const dag_binary_entry_t* be, dag_binary_ctor ctor, ray_t** elems) {
+    /* the builtin's own name, whatever name called it */
+    const char* fname = be->name;
+    size_t fname_len = be->len;
+    ray_op_t* left = compile_expr_dag(g, elems[1]);
+    if (!left) return NULL;
+    uint32_t left_id = left->id;
+    ray_op_t* right = NULL;
+    int8_t lt = left->out_type;
+    if (RAY_IS_PARTED(lt)) lt = (int8_t)RAY_PARTED_BASETYPE(lt);
+    if ((ctor == ray_in || ctor == ray_not_in) &&
+        left->opcode != OP_CONST && lt == RAY_GUID &&
+        in_guid_set_has_str(g, elems[2])) {
+        /* Inside an if arm the pair is not raised here
+         * (the arm may never be selected): the evaluator takes
+         * the expression, as for a bad comparison pair. */
+        if (g->if_arm_depth > 0) return NULL;
+        graph_compile_failure(g, ray_error("type",
+            "in: a guid column against a string, got guid and str"));
+        return NULL;
+    }
+    if ((ctor == ray_in || ctor == ray_not_in) &&
+        left->opcode != OP_CONST && lt == RAY_SYM) {
+        bool has_empty = false;
+        ray_t* sv = in_sym_set_const(g, elems[2], &has_empty);
+        if (sv && RAY_IS_ERR(sv)) {
+            graph_compile_failure(g, sv);
+            return NULL;
+        }
+        if (sv) {
+            right = ray_const_vec(g, sv);
+            ray_release(sv);
+            if (!right) return NULL;
+            ray_op_t* m = ctor(g, &g->nodes[left_id], right);
+            if (!m || !has_empty) return m;
+            /* "" selects what (== col "") selects (the null
+             * symbol's rows), which membership masks out */
+            uint32_t m_id = m->id;
+            ray_t* es = ray_str("", 0);
+            if (!es || RAY_IS_ERR(es)) { ray_error_free(es); return NULL; }
+            ray_op_t* c = ray_const_atom(g, es);
+            ray_release(es);
+            if (!c) return NULL;
+            bool in = ctor == ray_in;
+            ray_op_t* q = in ? ray_eq(g, &g->nodes[left_id], c)
+                             : ray_ne(g, &g->nodes[left_id], c);
+            if (!q) return NULL;
+            return in ? ray_or(g, &g->nodes[m_id], q)
+                      : ray_and(g, &g->nodes[m_id], q);
+        }
+    }
+    if ((ctor == ray_in || ctor == ray_not_in) &&
+        left->opcode != OP_CONST && lt == RAY_STR) {
+        ray_t* sv = in_str_set_const(g, elems[2]);
+        if (sv && RAY_IS_ERR(sv)) {
+            graph_compile_failure(g, sv);
+            return NULL;
+        }
+        if (sv) { right = ray_const_vec(g, sv); ray_release(sv); if (!right) return NULL; }
+    }
+    /* A set held in a global list (or another value no const
+     * node holds) is the evaluator's to read: compiled, the
+     * name became a scan of a column that is not there, and
+     * `(in y S)` failed with "column 'S' not found". */
+    if (!right && (ctor == ray_in || ctor == ray_not_in) &&
+        in_set_names_global_value(g, elems[2]))
+        return NULL;
+    if (!right && (ctor == ray_like || ctor == ray_ilike))
+        right = like_pattern_const(g, elems[2]);
+    if (!right) right = compile_expr_dag(g, elems[2]);
+    if (!right) return NULL;
+    left = &g->nodes[left_id];
+    if (ctor == ray_and || ctor == ray_or) {
+        uint32_t right_id = right->id;
+        left = dag_bool_operand(g, left, ctor == ray_and);
+        if (!left) return NULL;
+        left_id = left->id;
+        right = dag_bool_operand(g, &g->nodes[right_id], ctor == ray_and);
+        if (!right) return NULL;
+        left = &g->nodes[left_id];
+    }
+    int8_t lvt = dag_operand_type(g, left);
+    int8_t rvt = dag_operand_type(g, right);
+    if ((ctor == ray_in || ctor == ray_not_in) &&
+        in_answer_not_per_row(g, left, right, lvt, rvt))
+        return NULL;
+    /* Inside an if arm the pair is not raised here (the arm may
+     * never be selected): the evaluator takes the expression. */
+    if (dag_arith_rejects_text(fname, fname_len, lvt, rvt)) {
+        /* pow of a null is the builtin's null per row, whatever
+         * the other operand: the evaluator gives it (#2007) */
+        if (dag_pow_of_null(g, ctor, left, right)) return NULL;
+        if (g->if_arm_depth == 0 && g_eager_arg_depth == 0 && !g->compile_err) {
+            int8_t lt = RAY_IS_PARTED(lvt) ? (int8_t)RAY_PARTED_BASETYPE(lvt) : lvt;
+            int8_t rt = RAY_IS_PARTED(rvt) ? (int8_t)RAY_PARTED_BASETYPE(rvt) : rvt;
+            g->compile_err = dag_arith_type_error(fname, fname_len, lt, rt);
+        }
+        return NULL;
+    }
+    if (dag_temporal_arith_needs_eval(fname, fname_len, lvt, rvt)) {
+        uint32_t lid = left->id, rid = right->id;
+        ray_op_t* tm = dag_temporal_time_arith(g, fname, fname_len,
+                                               left, right, lvt, rvt);
+        if (tm) return tm;
+        left = &g->nodes[lid];
+        right = &g->nodes[rid];
+        ray_op_t* td = dag_temporal_diff(g, fname, fname_len,
+                                         left, right, lvt, rvt);
+        if (td) return td;
+        left = &g->nodes[lid];
+        right = &g->nodes[rid];
+        ray_op_t* ti = dag_temporal_int_arith(g, fname, fname_len,
+                                              left, right, lvt, rvt);
+        if (ti) return ti;
+        return dag_temporal_mod(g, fname, fname_len,
+                                &g->nodes[lid], &g->nodes[rid], lvt);
+    }
+    if (dag_arith_rejects_sym(fname, fname_len, lvt, rvt) &&
+        (g->if_arm_depth == 0 || g_eager_arg_depth > 0)) {
+        if (dag_pow_of_null(g, ctor, left, right)) return NULL;
+        if (g->if_arm_depth == 0 && g_eager_arg_depth == 0 && !g->compile_err)
+            g->compile_err = ray_error("type", "cannot %s %s and %s",
+                dag_arith_verb(fname, fname_len),
+                ray_type_name((int8_t)-lvt),
+                ray_type_name((int8_t)-rvt));
+        return NULL;
+    }
+    /* Inside an if arm a bad pair is not raised here
+     * (the arm may never be selected) but is not compiled as a
+     * raw compare either: the evaluator takes the expression. */
+    if (!dag_cmp_operands_ok(g, fname, fname_len, left, right, lvt, rvt,
+                             g->if_arm_depth > 0 ||
+                             dag_is_date_time_node(left) ||
+                             dag_is_date_time_node(right)))
+        return NULL;
+    if (fname_len == 3 && memcmp(fname, "pow", 3) == 0 &&
+        (!dag_pow_type_admitted(left->out_type) ||
+         !dag_pow_type_admitted(right->out_type)))
+        return NULL;
+    return ctor(g, left, right);
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_unary(ray_graph_t* g, ray_t** elems, int64_t fn_sym, ray_t* hfn, bool clo_bound) {
+    const char* fname;
+    size_t fname_len;
+    /* Check for unary DAG ops */
+    const dag_unary_entry_t* ue = clo_bound
+                                ? unary_entry_of_clo(hfn)
+                                : resolve_unary_entry_fn(hfn, fn_sym, g->table);
+    dag_unary_ctor uctor = ue ? ue->ctor : NULL;
+    if (uctor) {
+        fname = ue->name;
+        fname_len = ue->len;
+        ray_op_t* arg = compile_expr_dag(g, elems[1]);
+        if (!arg) return NULL;
+        /* The partition key's wrapper holds one value per
+         * partition, which the unary kernels read as the rows:
+         * `(neg date)` came back as dates.  The evaluator applies
+         * the verb to the key's values, as over a flat column. */
+        if (dag_operand_type(g, arg) != arg->out_type) return NULL;
+        if (dag_unary_numeric_name(fname, fname_len) &&
+            !dag_numeric_type_admitted(arg->out_type))
+            return NULL;
+        ray_op_t* r = dag_int_rounding(g, fname, fname_len, arg);
+        if (r) return r;
+        if (!dag_unary_arith_type_admitted(fname, fname_len, arg->out_type))
+            return NULL;
+        return uctor(g, arg);
+    }
+    /* Aggregation functions return DAG agg nodes (never bypass a closure capture) */
+    uint16_t agg_op = clo_bound ? 0 : resolve_agg_opcode(fn_sym);
+    if (agg_op) {
+        g_dag_in_agg_arg++;
+        ray_op_t* arg = compile_expr_dag(g, elems[1]);
+        g_dag_in_agg_arg--;
+        if (!arg) return NULL;
+        /* Canonical aggregand type-admission (same table as the scalar
+         * builtins): reject non-numeric (SYM/STR/GUID) and, for sum,
+         * absolute-temporal (DATE/TIMESTAMP) inputs at plan time so the
+         * DAG path never silently aggregates raw symbol ids / string
+         * bytes / date counts.  Returning NULL routes the select to the
+         * eval-level path, where the scalar builtin raises `type`. */
+        int8_t arg_t = dag_operand_type(g, arg);   /* the partition key's values */
+        if (arg_t > 0 && !agg_type_admitted(agg_op, arg_t))
+            return NULL;
+        if (!agg_list_on_dag(agg_op) &&
+            (elems[1]->type == RAY_LIST ? if_branch_is_list_shift(g, arg) : agg_arg_is_list_col(elems[1], g->table)))
+            return NULL;   /* #1283, #2424: the builtin sums or raises */
+        switch (agg_op) {
+            case OP_SUM:         return ray_sum(g, arg);
+            case OP_AVG:         return ray_avg(g, arg);
+            case OP_MIN:         return ray_min_op(g, arg);
+            case OP_MAX:         return ray_max_op(g, arg);
+            case OP_COUNT:       return ray_count(g, arg);
+            case OP_ALL:         return ray_all(g, arg);
+            case OP_ANY:         return ray_any(g, arg);
+            case OP_FIRST:       return ray_first(g, arg);
+            case OP_LAST:        return ray_last(g, arg);
+            case OP_PROD:        return ray_prod(g, arg);
+            case OP_STDDEV:      return ray_stddev(g, arg);
+            case OP_STDDEV_POP:  return ray_stddev_pop(g, arg);
+            case OP_VAR:         return ray_var(g, arg);
+            case OP_VAR_POP:     return ray_var_pop(g, arg);
+            case OP_MEDIAN:      return ray_median(g, arg);
+            default: return NULL;
+        }
+    }
+    return NULL;
+}
+
 static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
     if (!expr) return NULL;
 
@@ -5864,188 +6799,8 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
      * / let bindings and takes precedence so formals shadow columns
      * naturally.  Global env is a last resort — it catches cases
      * like `(set threshold 50)` used inside a lambda body. */
-    if (expr->type == -RAY_SYM && !(expr->attrs & ATTR_QUOTED)) {
-        ray_op_t* bound = cexpr_env_lookup(g, expr->i64);
-        if (bound) return bound;
-        if (g->cexpr_closure) {
-            ray_t* cv = ray_dict_probe_sym_borrowed(g->cexpr_closure, expr->i64);
-            if (cv) {
-                if (cv->type >= RAY_LAMBDA && cv->type <= RAY_VARY) return NULL;
-                if (ray_is_atom(cv) && !RAY_IS_NULL(cv)) return ray_const_atom(g, cv);
-                return NULL;
-            }
-        }
-        if (g->sel_alias_n && !g->cexpr_helper_depth) {
-            int64_t id = agg_alias_of(expr, g->cexpr_lit_depth != 0);
-            if (id >= 0) {
-                ray_op_t* renamed = sel_alias_lookup(g, id);
-                if (renamed) return renamed;
-            }
-        }
-        ray_op_t* alias = sel_alias_lookup(g, expr->i64);
-        if (alias) return alias;
-        ray_t* local = g->cexpr_helper_depth > 0 ? ray_env_get_lexical_local_callee(expr->i64)
-                                                 : ray_env_get_lexical_local(expr->i64);
-        if (local && ray_is_lazy(local)) return compile_lazy_name(g, expr->i64, local);
-        if (local) {
-            if (local->type >= RAY_LAMBDA && local->type <= RAY_VARY) return NULL;   /* a function: as a global one, below */
-            if (RAY_IS_NULL(local)) return NULL;   /* the generic null: as the null keyword, below */
-            if (ray_is_atom(local)) return ray_const_atom(g, local);
-            if (ray_is_vec(local))  return ray_const_vec(g, local);
-            return NULL;
-        }
-        /* a query's private column (sym.h): scanned by its id, no string */
-        if (ray_sym_is_private(expr->i64)) {
-            ray_col_meta_t pm;
-            return g->table && g->table->type == RAY_TABLE &&
-                   ray_table_col_meta(g->table, expr->i64, &pm) ? ray_scan_sym(g, expr->i64) : NULL;
-        }
-        ray_t* s = ray_sym_str(expr->i64);
-        if (!s) return NULL;
-
-        /* Dotted name — desugar at compile time by walking the
-         * segments: emit a scan for the head column, then for each
-         * subsequent segment look up the name's registered DAG-level
-         * emitter and chain it.  `col.ss` → scan(col) → extract(SS),
-         * `col.month` → scan(col) → date_trunc(MONTH), etc.  Segment
-         * resolution uses the same name table as the runtime
-         * `(ss col)` form, so adding a new accessor means registering
-         * one unary builtin (temporal or otherwise) — no bespoke sym
-         * → field map here.  Anything we can't lower returns NULL
-         * (compile error), avoiding the old crash path where unknown
-         * dotted names became scans of non-existent columns. */
-        if (ray_sym_is_dotted(expr->i64)) {
-            const int64_t* segs;
-            int nsegs = ray_sym_segs(expr->i64, &segs);
-            if (nsegs < 2) return NULL;
-            ray_col_meta_t hm;
-            if (!g->table || g->table->type != RAY_TABLE || !ray_table_col_meta(g->table, segs[0], &hm)) {
-                /* a path whose first segment is no column: the value the
-                 * path holds, as a plain global holding it is read (a
-                 * constant node, below); a first segment an inlined
-                 * formal, a local, an output or a lambda's parameter
-                 * binds is walked by the evaluator, as before (#2786) */
-                for (int i = 0; i < nsegs; i++)
-                    if (cexpr_env_lookup(g, segs[i]) || (i == 0 && sel_alias_lookup(g, segs[0])) ||
-                        (g->cexpr_helper_depth > 0 && ray_env_get_lexical_local_callee(segs[i])))
-                        return NULL;
-                /* a column of the whole name, my.X, hides the global's
-                 * member, as a column hides a global (#3132) */
-                if (g->table && g->table->type == RAY_TABLE && ray_table_col_meta(g->table, expr->i64, &hm))
-                    return ray_scan_sym(g, expr->i64);
-                int64_t saved_reader = g_dotted_reader;
-                g_dotted_reader = -2;   /* an earlier output: sel_alias_lookup above */
-                ray_t* dv = dotted_dict_value(expr->i64, g->table);
-                g_dotted_reader = saved_reader;
-                if (!dv) return NULL;
-                ray_op_t* c = ray_is_atom(dv) ? ray_const_atom(g, dv) : ray_const_vec(g, dv);
-                ray_release(dv);
-                return c;
-            }
-            ray_t* head_name = ray_sym_str(segs[0]);
-            if (!head_name) return NULL;
-            ray_op_t* op = ray_scan(g, ray_str_ptr(head_name));
-            if (!op) return NULL;
-            for (int i = 1; i < nsegs; i++) {
-                /* a segment a lambda's parameter or a `let` in scope binds
-                 * calls what it holds, as the walk does (#2559): not the
-                 * accessor its spelling names, so no node, and the
-                 * evaluator walks the name (#2567) */
-                if (cexpr_env_lookup(g, segs[i]) ||
-                    (g->cexpr_helper_depth > 0 ? ray_env_get_lexical_local_callee(segs[i])
-                                               : ray_env_get_lexical_local(segs[i])))
-                    return NULL;
-                int field = ray_temporal_field_from_sym(segs[i]);
-                if (field >= 0) {
-                    op = ray_extract(g, op, field);
-                    if (!op) return NULL;
-                    continue;
-                }
-                int trunc_kind = ray_temporal_trunc_from_sym(segs[i]);
-                if (trunc_kind >= 0) {
-                    op = ray_date_trunc(g, op, trunc_kind);
-                    if (!op) return NULL;
-                    continue;
-                }
-                /* `.date` / `.time` answer a DATE / TIME (not a truncation:
-                 * the truncate op answers a TIMESTAMP). */
-                int64_t whole = ray_temporal_whole_from_sym(segs[i]);
-                if (whole >= 0) {
-                    op = ray_extract(g, op, whole);
-                    if (!op) return NULL;
-                    continue;
-                }
-                /* no accessor: a column of the whole name, my.X beside a
-                 * column my, is that column (#3132) */
-                if (ray_table_col_meta(g->table, expr->i64, &hm)) return ray_scan_sym(g, expr->i64);
-                return NULL;
-            }
-            return op;
-        }
-
-        /* Column names on the bound table shadow global env —
-         * matches eval-level name-resolution order. */
-        ray_col_meta_t cm;
-        if (g->table && g->table->type == RAY_TABLE &&
-            ray_table_col_meta(g->table, expr->i64, &cm))
-            return ray_scan(g, ray_str_ptr(s));
-        /* Global env: atom literals / typed vectors compile as
-         * const nodes.  Lambdas only make sense as call heads
-         * and are handled in the list branch below. */
-        /* Inside a helper's body a free name is the helper's: an `eval`
-         * window of whoever evaluated the query is not its scope. */
-        ray_t* gv = ray_env_get_read(expr->i64, g->cexpr_helper_depth > 0);   /* a read (#3164) */
-        if (gv && ray_is_lazy(gv)) return compile_lazy_name(g, expr->i64, gv);
-        if (gv) {
-            /* A function (a builtin such as `mm`, a lambda) is no data a
-             * node holds: the const read the function's own pointer as an
-             * I64.  No node, so the evaluator answers it, as it reads it. */
-            if (gv->type >= RAY_LAMBDA && gv->type <= RAY_VARY) return NULL;
-            /* A name holding the generic null is no node either, as the
-             * written null below is not: the evaluator answers it, and
-             * refuses it where a builtin takes it, as the direct call
-             * does (#2466). */
-            if (RAY_IS_NULL(gv)) return NULL;
-            if (ray_is_atom(gv)) return ray_const_atom(g, gv);
-            if (ray_is_vec(gv))  return ray_const_vec(g, gv);
-            /* A name bound to a table, a dict or a list is that global, one
-             * whole value, as the evaluator reads it, not a missing column
-             * (#1496, #1570): no node here, so the evaluator answers it.  A
-             * list is whole at any length; a vector is a const above, read
-             * by the free-vector rule (#1492). */
-            if (gv->type == RAY_TABLE || gv->type == RAY_DICT || gv->type == RAY_LIST) return NULL;
-        }
-        /* `null` naming no column is the null keyword, as the evaluator
-         * reads it (#1483): no column, and no node here, so the evaluator
-         * answers it. */
-        if (query_sym_is_null_keyword(expr->i64)) return NULL;
-        if (g_eager_arg_depth > 0) return NULL;
-        /* Unknown name — retain an explicit invalid-scan marker.  Optimizer
-         * shortcuts may make the scan dead (count/max/projection paths), but
-         * execution must still reject the original column reference. */
-        ray_op_t* missing = ray_scan(g, ray_str_ptr(s));
-        /* `_dist` is exempt, but only where it can legitimately appear: a
-         * rerank produces it during execution, so it is absent from the
-         * operand table at compile time.  Exempting it unconditionally let
-         * every symptom of an unknown column back in for that one name —
-         * a projection under `_dist` shifted the labels left, and an
-         * aggregate over it answered its neutral element — in queries with
-         * no nearest: clause at all. */
-        int64_t dist_sym = ray_sym_find("_dist", 5);
-        bool exempt = false;
-        if (missing && expr->i64 == dist_sym) {
-            for (uint32_t i = 0; i < g->node_count && !exempt; i++)
-                if (g->nodes[i].opcode == OP_ANN_RERANK ||
-                    g->nodes[i].opcode == OP_KNN_RERANK)
-                    exempt = true;
-        }
-        if (missing && !exempt) {
-            missing->flags |= OP_FLAG_INVALID_SCAN;
-            ray_op_ext_t* ext = find_ext(g, missing->id);
-            if (ext) ext->base.flags |= OP_FLAG_INVALID_SCAN;
-        }
-        return missing;
-    }
+    if (expr->type == -RAY_SYM && !(expr->attrs & ATTR_QUOTED))
+        return compile_dag_name(g, expr);
 
     /* Symbol literal (ATTR_QUOTED set; name refs handled above).  Inside a
      * query, a literal symbol that names a from-table COLUMN resolves to that
@@ -6154,66 +6909,8 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * automatic: multiple uses of a formal all resolve to the
          * single compiled actual op.  A (quote X) head is not a lambda;
          * it is resolved below. */
-        if (head->type == RAY_LIST && quote_call_sym(head) < 0) {
-            int64_t hn = ray_len(head);
-            if (hn != 3) return NULL;
-            ray_t** hel = (ray_t**)ray_data(head);
-            if (hel[0]->type != -RAY_SYM) return NULL;
-            ray_t* hname_str = ray_sym_str(hel[0]->i64);
-            if (!hname_str || ray_str_len(hname_str) != 2 ||
-                memcmp(ray_str_ptr(hname_str), "fn", 2) != 0) return NULL;
-
-            ray_t* formals = hel[1];
-            ray_t* body    = hel[2];
-            if (!ray_is_vec(formals) || formals->type != RAY_SYM) {
-                formals = query_lambda_params(formals);
-                if (formals != &query_no_params) return NULL;
-            }
-            int64_t nf = formals->len;
-            if (n - 1 != nf) return NULL;              /* arity mismatch */
-            if (nf > 16) return NULL;                  /* too many formals */
-            if (g->cexpr_env_top + (int)nf > CEXPR_ENV_MAX) return NULL; /* env overflow */
-
-            /* Actuals use the caller's formal bindings, but are already
-             * part of the inlined projection. Resolve renamed earlier
-             * outputs as in the body before pushing the new formals. */
-            uint32_t actual_ids[16];
-            uint32_t arg_first[16], arg_end[16];
-            uint32_t new_seq0 = g_lowered_new_seq;
-            for (int64_t i = 0; i < nf; i++) {
-                arg_first[i] = g->node_count;
-                g->cexpr_lit_depth++;
-                ray_op_t* a = compile_expr_dag(g, elems[i + 1]);
-                g->cexpr_lit_depth--;
-                if (!a || (g_eager_arg_depth > 0 && !dag_initializer_range_safe(g, arg_first[i], g->node_count, a->id)))
-                    return NULL;
-                actual_ids[i] = a->id;
-                arg_end[i] = g->node_count;
-            }
-            int64_t* fids = (int64_t*)ray_data(formals);
-            int pushed = 0;
-            for (int64_t i = 0; i < nf; i++) {
-                if (g->cexpr_env_top >= CEXPR_ENV_MAX) {
-                    cexpr_env_pop(g, pushed);
-                    return NULL;
-                }
-                g->cexpr_env[g->cexpr_env_top].sym     = fids[i];
-                g->cexpr_env[g->cexpr_env_top].node_id = actual_ids[i];
-                g->cexpr_env_top++;
-                pushed++;
-            }
-            g->cexpr_lit_depth++;
-            ray_op_t* result = compile_expr_dag(g, body);
-            g->cexpr_lit_depth--;
-            cexpr_env_pop(g, pushed);
-            if (result && g_lowered_new_seq != new_seq0) {
-                for (int64_t i = 0; i < nf; i++) {
-                    if (!dag_initializer_range_safe(g, arg_first[i], arg_end[i], actual_ids[i]))
-                        return NULL;
-                }
-            }
-            return result;
-        }
+        if (head->type == RAY_LIST && quote_call_sym(head) < 0)
+            return compile_dag_lambda_call(g, head, elems, n);
 
         /* Named-lambda call: `(f a1 a2 …)` where `f` is globally
          * bound to a RAY_LAMBDA (or a closure capture whose captures are all
@@ -6237,8 +6934,6 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             if (gv && gv->type == RAY_LAMBDA && !LAMBDA_TRUSTED(gv) &&
                 !ray_stack_short() &&
                 (gv == lv_helper || dag_closure_inlinable(gv))) {
-                static _Thread_local ray_t* g_active_helpers[CEXPR_ENV_MAX];
-                static _Thread_local int g_active_helpers_top = 0;
                 bool recursing = g_active_helpers_top >= CEXPR_ENV_MAX;
                 for (int i = 0; !recursing && i < g_active_helpers_top; i++) {
                     if (g_active_helpers[i] == gv) recursing = true;
@@ -6254,76 +6949,8 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                         ray_is_vec(formals) && formals->type == RAY_SYM) {
                         int64_t nf = formals->len;
                         if (n - 1 == nf && nf <= 16 &&
-                            g->cexpr_env_top + (int)nf <= CEXPR_ENV_MAX) {
-                            /* Pre-validate multi-statement bodies BEFORE compiling
-                             * actual arguments so rejected helpers never alter
-                             * argument error contracts (#3231). */
-                            if (ray_len(body_lst) > 1 &&
-                                !dag_let_seq_body_ok(LAMBDA_CLOSURE(gv),
-                                                     (ray_t**)ray_data(body_lst),
-                                                     ray_len(body_lst)))
-                                return NULL;
-                            bool is_new = (LAMBDA_CLOSURE(gv) != NULL ||
-                                           ray_len(body_lst) > 1 ||
-                                           dag_ast_has_multi_do(LAMBDA_CLOSURE(gv), ((ray_t**)ray_data(body_lst))[0], 0));
-                            uint32_t actual_ids[16];
-                            uint32_t arg_first[16], arg_end[16];
-                            uint32_t new_seq0 = g_lowered_new_seq;
-                            for (int64_t i = 0; i < nf; i++) {
-                                arg_first[i] = g->node_count;
-                                ray_t* ai = elems[i + 1];
-                                ray_op_t* a = g == g_upd_dag_syms && ai->type == -RAY_SYM && (ai->attrs & ATTR_QUOTED)
-                                            ? ray_const_atom(g, ai) : compile_expr_dag(g, ai);
-                                if (!a || ((g_eager_arg_depth > 0 || is_new) && !dag_initializer_range_safe(g, arg_first[i], g->node_count, a->id)))
-                                    return NULL;
-                                actual_ids[i] = a->id;
-                                arg_end[i] = g->node_count;
-                            }
-                            int64_t* fids = (int64_t*)ray_data(formals);
-                            /* The body was written outside this select and
-                             * outside any helper that calls it: a free name in
-                             * it is a global (or a column), never an output
-                             * alias of the select nor a formal of the calling
-                             * helper.  Hide both while the body compiles; the
-                             * actuals above were compiled in the caller's scope
-                             * and keep seeing aliases and formals. */
-                            int saved_base = g->cexpr_env_base;
-                            g->cexpr_env_base = g->cexpr_env_top;
-                            int pushed = 0;
-                            for (int64_t i = 0; i < nf; i++) {
-                                g->cexpr_env[g->cexpr_env_top].sym     = fids[i];
-                                g->cexpr_env[g->cexpr_env_top].node_id = actual_ids[i];
-                                g->cexpr_env_top++;
-                                pushed++;
-                            }
-                            int saved_aliases = g->sel_alias_n;
-                            ray_t* saved_closure = g->cexpr_closure;
-                            g->sel_alias_n = 0;
-                            g->cexpr_closure = LAMBDA_CLOSURE(gv);
-                            g->cexpr_helper_depth++;
-                            g_active_helpers[g_active_helpers_top++] = gv;
-                            if (is_new) g_eager_arg_depth++;
-                            ray_op_t* result = compile_let_seq_dag(
-                                g, (ray_t**)ray_data(body_lst), ray_len(body_lst));
-                            if (is_new) g_eager_arg_depth--;
-                            g_active_helpers_top--;
-                            g->cexpr_helper_depth--;
-                            g->cexpr_closure = saved_closure;
-                            g->sel_alias_n = saved_aliases;
-                            cexpr_env_pop(g, pushed);
-                            g->cexpr_env_base = saved_base;
-                            if (result) {
-                                if (is_new) {
-                                    g_lowered_new_seq++;
-                                } else if (g_lowered_new_seq != new_seq0) {
-                                    for (int64_t i = 0; i < nf; i++) {
-                                        if (!dag_initializer_range_safe(g, arg_first[i], arg_end[i], actual_ids[i]))
-                                            return NULL;
-                                    }
-                                }
-                            }
-                            return result;
-                        }
+                            g->cexpr_env_top + (int)nf <= CEXPR_ENV_MAX)
+                            return compile_dag_helper_call(g, gv, formals, body_lst, elems, nf);
                     }
                 }
             }
@@ -6401,98 +7028,8 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         if (RAY_UNLIKELY(!dnb) && !clo_bound && hfn && !hframed)
             dnb = dag_alias_builtin(hfn, fn_sym, g->table);
 
-        if (dnb == DNB_XBAR) {
-            if (n != 3) return NULL;
-            ray_op_t* col = compile_expr_dag(g, elems[1]);
-            if (!col) return NULL;
-            uint32_t col_id = col->id;
-            ray_op_t* bucket = compile_expr_dag(g, elems[2]);
-            if (!bucket) return NULL;
-            uint32_t bucket_id = bucket->id, lit_id = bucket->id;
-            col = &g->nodes[col_id];
-            /* xbar(x, b) = x - (x % b)  (stays in integer domain).
-             *
-             * A temporal column keeps its type (ray_xbar_fn returns the
-             * column's type, #669): `promote` folds TIMESTAMP into I64 and
-             * DATE / TIME into I32, so the bucketed result is cast back to
-             * the column's type — same width, so the cast is a retag (or a
-             * narrowing from an I64 bucket for DATE / TIME).  The eval path
-             * rejects a float bucket on a temporal column; declining here
-             * sends the projection to it for the same error.  A TIME bucket
-             * on a TIMESTAMP column is in milliseconds (ray_xbar_fn scales
-             * it to nanoseconds). */
-            /* The value types, a partition key's included: its wrapper
-             * (RAY_MAPCOMMON) holds the key's values, DATE for a date key
-             * (dag_operand_type).  The kernels below read it as those
-             * values, so the temporal arm casts the bucketed days back to
-             * DATE as for a DATE column; read as the wrapper it took
-             * neither arm, and gave day counts. */
-            int8_t col_t = dag_operand_type(g, col);
-            if (RAY_IS_PARTED(col_t)) col_t = (int8_t)RAY_PARTED_BASETYPE(col_t);
-            int8_t bucket_type = dag_operand_type(g, bucket);
-            if (RAY_IS_PARTED(bucket_type)) bucket_type = (int8_t)RAY_PARTED_BASETYPE(bucket_type);
-            if (col_t == RAY_TIMESPAN || bucket_type == RAY_TIMESPAN) return NULL;
-            /* The pairs ray_xbar_fn buckets: a number by a number, a
-             * temporal value by an integer or a temporal.  Any other (a
-             * symbol, a string, a date bucket on a number) is its type
-             * error, which the evaluator raises; lowered, the kernels
-             * bucketed the stored ids or day counts (#1973). */
-            if (!xbar_dag_pair_ok(col_t, bucket_type)) return NULL;
-            /* Over a partition key the kernels bucket the wrapper's values
-             * right by an I32, I64 or float bucket only: a narrower one
-             * (I16, U8, BOOL) gave garbage dates on a date key and U8 or
-             * BOOL cells on an integer key.  Those go to the evaluator,
-             * which buckets the key's values as a column's. */
-            if (dag_operand_type(g, col) != col->out_type &&
-                bucket_type != RAY_I64 && bucket_type != RAY_I32 &&
-                bucket_type != RAY_F64 && bucket_type != RAY_F32)
-                return NULL;
-            int8_t temporal = dag_type_is_temporal(col_t) ? col_t : 0;
-            if (temporal) {
-                int8_t bt = bucket_type;
-                if (bt == RAY_F64 || bt == RAY_F32) return NULL;
-                if (temporal == RAY_TIMESTAMP && bt == RAY_TIME) {
-                    ray_op_t* scale = ray_const_i64(g, 1000000LL);
-                    if (!scale) return NULL;
-                    bucket = &g->nodes[bucket_id];
-                    bucket = ray_mul(g, bucket, scale);
-                    if (!bucket) return NULL;
-                    bucket_id = bucket->id;
-                    col = &g->nodes[col_id];
-                }
-            }
-            /* A zero or null bucket is ray_xbar_fn's domain error (#1355).
-             * A literal one the builtin rejects outright is decided here,
-             * once; every other one by the modulo kernels (OP_FLAG_XBAR),
-             * whose zero-divisor branch raises instead of writing a null.
-             * In an arm of an `if` only the rows that take the arm
-             * bucket, so the kernels decide there too. */
-            if (g->if_arm_depth == 0 &&
-                xbar_literal_bucket_bad(g, &g->nodes[lit_id], &g->nodes[col_id], col_t))
-                return NULL;
-            bool lit_ok = xbar_literal_bucket_ok(g, &g->nodes[lit_id]);
-            /* a float: floor(x / b) * b, as ray_xbar_fn computes it; the
-             * remainder x - x % b rounds otherwise, (xbar 0.5 0.1) 0.4 for
-             * the direct call's 0.5 (#2744).  A bucket that is no nonzero
-             * literal is tested by the division itself (OP_FLAG_XBAR),
-             * over the rows it reads, as the modulo was */
-            if (!temporal && (col_t == RAY_F64 || col_t == RAY_F32 ||
-                              bucket_type == RAY_F64 || bucket_type == RAY_F32)) {
-                ray_op_t* q = ray_div(g, &g->nodes[col_id], &g->nodes[bucket_id]);
-                if (!q) return NULL;
-                if (!lit_ok) q->flags |= OP_FLAG_XBAR;
-                q = ray_floor_op(g, q);
-                if (!q) return NULL;
-                return ray_mul(g, q, &g->nodes[bucket_id]);
-            }
-            ray_op_t* m = ray_mod(g, col, bucket);
-            if (!m) return NULL;
-            if (!lit_ok) m->flags |= OP_FLAG_XBAR;
-            col = &g->nodes[col_id];
-            ray_op_t* r = ray_sub(g, col, m);
-            if (!r || !temporal) return r;
-            return ray_cast(g, r, temporal);
-        }
+        if (dnb == DNB_XBAR)
+            return compile_dag_xbar(g, elems, n);
 
         /* (.time.tz.local 'Zone x), (.time.tz.offset 'Zone x) — a UTC instant
          * on a zone's wall clock, or the zone's offset at it — and
@@ -6548,33 +7085,8 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * projection of a fill ran the per-row evaluator, one call a row.
          * Any other k (another type, which ray_fill_fn casts, or a vector)
          * is left to the evaluator. */
-        if (dnb == DNB_FILL) {
-            if (n != 3) return NULL;
-            /* A column or an earlier output named fill binds before the
-             * global on the evaluator, so the head is that value there. */
-            if ((g->table && g->table->type == RAY_TABLE &&
-                 query_head_col_hides(g->table, fn_sym)) ||
-                (sel_alias_lookup(g, fn_sym) && !ray_env_global_builtin(fn_sym))) return NULL;
-            ray_op_t* k = compile_expr_dag(g, elems[1]);
-            if (!k) return NULL;
-            uint32_t k_id = k->id;
-            ray_op_t* x = compile_expr_dag(g, elems[2]);
-            if (!x) return NULL;
-            uint32_t x_id = x->id;
-            if (!op_tree_is_atom(g, k_id) || op_tree_is_scalar(g, x_id)) return NULL;
-            int8_t xt = x->out_type;
-            if (RAY_IS_PARTED(xt)) xt = (int8_t)RAY_PARTED_BASETYPE(xt);
-            if (g->nodes[k_id].out_type != xt) return NULL;
-            switch (xt) {
-                case RAY_I16: case RAY_I32: case RAY_I64:
-                case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_F64: break;
-                default: return NULL;
-            }
-            ray_op_t* isn = ray_isnull(g, &g->nodes[x_id]);
-            if (!isn) return NULL;
-            uint32_t isn_id = isn->id;
-            return ray_if(g, &g->nodes[isn_id], &g->nodes[k_id], &g->nodes[x_id]);
-        }
+        if (dnb == DNB_FILL)
+            return compile_dag_fill(g, elems, n, fn_sym);
 
         /* (substr str start len) — 4 elements. */
         if (dnb == DNB_SUBSTR) {
@@ -6609,144 +7121,16 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         }
 
         /* (concat a b ...) — variadic string concat. */
-        if (dnb == DNB_CONCAT) {
-            ray_op_t* folded = compile_const_str_expr(g, expr);
-            if (folded) return folded;
-            if (g->compile_err) return NULL;
-            /* One node for up to 255 operands, the executor's limit. */
-            if (n < 2 || n - 1 > 255) return NULL;
-            uint32_t arg_ids[255];
-            for (int64_t i = 1; i < n; i++) {
-                ray_op_t* a = compile_expr_dag(g, elems[i]);
-                if (!a) return NULL;
-                arg_ids[i - 1] = a->id;
-            }
-            ray_op_t* args[255];
-            for (int64_t i = 0; i < n - 1; i++)
-                args[i] = &g->nodes[arg_ids[i]];
-            /* Constant collections keep ordinary concat semantics in a query.
-             * Scalar text expressions retain the existing string operation. */
-            if (n == 3 && args[0]->opcode == OP_CONST && args[1]->opcode == OP_CONST) {
-                ray_op_ext_t* a = find_ext(g, arg_ids[0]);
-                ray_op_ext_t* b = find_ext(g, arg_ids[1]);
-                if (a && b && a->literal && b->literal &&
-                    (ray_is_vec(a->literal) || ray_is_vec(b->literal) ||
-                     (args[0]->out_type != RAY_SYM && args[0]->out_type != RAY_STR) ||
-                     (args[1]->out_type != RAY_SYM && args[1]->out_type != RAY_STR))) {
-                    ray_t* value = ray_concat_fn(a->literal, b->literal);
-                    if (!value || RAY_IS_ERR(value)) {
-                        graph_compile_failure(g, value);
-                        return NULL;
-                    }
-                    /* The typed membership executor cannot consume a boxed
-                     * mixed-type probe. Leave it to evaluator membership. */
-                    if (value->type == RAY_LIST) { ray_release(value); return NULL; }
-                    ray_op_t* out = ray_is_atom(value) ? ray_const_atom(g, value)
-                                                     : ray_const_vec(g, value);
-                    ray_release(value);
-                    return out;
-                }
-            }
-            /* OP_CONCAT is a string kernel, for strings only.  Numeric
-             * collection concatenation belongs to the whole-column evaluation
-             * fallback, and so does a symbol operand, column or atom, of a
-             * two-operand concat: it appends symbols and refuses a string
-             * there, as the direct call does on the same values.  Three or
-             * more operands still join row by row (#2051). */
-            for (int64_t i = 0; i < n - 1; i++) {
-                int8_t t = args[i]->out_type;
-                if (RAY_IS_PARTED(t)) t = (int8_t)RAY_PARTED_BASETYPE(t);
-                if (t == RAY_STR) continue;
-                if (t != RAY_SYM) return NULL;
-                /* a SYM node gives symbols unless it is text: a string
-                 * written in place is, read from the text itself */
-                if (n == 3 && elems[i + 1]->type != -RAY_STR &&
-                    concat_operand_sym(g, arg_ids[i], 0)) return NULL;
-            }
-            /* Every vector operand must carry source rows. A bound/literal
-             * vector beside a column is a collection append, not row text. */
-            for (int64_t i = 0; i < n - 1; i++)
-                if (op_tree_is_scalar(g, arg_ids[i]) &&
-                    !op_tree_is_atom(g, arg_ids[i])) return NULL;
-            return ray_concat(g, args, (int)(n - 1));
-        }
+        if (dnb == DNB_CONCAT)
+            return compile_dag_concat(g, expr, elems, n);
 
         /* (as 'TYPE col) — cast.  The type is a sym literal like 'I64 / 'F64,
          * or the same spelled (quote I64) (#1243).  Both spellings lower from
          * the same inputs: the quote spelling, once kept to numeric inputs,
          * refused a temporal one to U8 on the per-row path where the eager
          * cast answers (#1586). */
-        if (dnb == DNB_AS) {
-            if (n != 3) return NULL;
-            ray_t* type_expr = elems[1];
-            ray_t* type_head = type_expr;
-            if (type_expr->type == RAY_LIST && ray_len(type_expr) > 0)
-                type_head = ((ray_t**)ray_data(type_expr))[0];
-            if (type_head && type_head->type == -RAY_SYM && !(type_head->attrs & ATTR_QUOTED) &&
-                (cexpr_env_lookup(g, type_head->i64) ||
-                 (g->cexpr_closure && ray_dict_probe_sym_borrowed(g->cexpr_closure, type_head->i64))))
-                return NULL;
-            int64_t type_sym = type_expr->type == -RAY_SYM ? type_expr->i64
-                             : quote_call_sym(type_expr);
-            if (type_sym < 0) return NULL;
-            int8_t tgt = -1;
-            ray_t* ts = ray_sym_str(type_sym);
-            if (ts) {
-                const char* tn = ray_str_ptr(ts);
-                size_t tl = ray_str_len(ts);
-                if (tl == 3 && memcmp(tn, "I64", 3) == 0)       tgt = RAY_I64;
-                else if (tl == 3 && memcmp(tn, "F64", 3) == 0)  tgt = RAY_F64;
-                else if (tl == 3 && memcmp(tn, "I32", 3) == 0)  tgt = RAY_I32;
-                else if (tl == 3 && memcmp(tn, "I16", 3) == 0)  tgt = RAY_I16;
-                else if (tl == 3 && memcmp(tn, "F32", 3) == 0)  tgt = RAY_F32;
-                else if (tl == 2 && memcmp(tn, "U8", 2) == 0)   tgt = RAY_U8;
-                else if (tl == 4 && memcmp(tn, "BOOL", 4) == 0) tgt = RAY_BOOL;
-            }
-            if (tgt < 0) return NULL;
-            ray_op_t* col = compile_expr_dag(g, elems[2]);
-            if (!col) return NULL;
-            /* A cast of one value that reads no column, (as 'F64 7), under
-             * an aggregate is one value, as the direct call gives it and the
-             * value written there is: the eager cast's atom, a constant.
-             * Elsewhere, an output's cast fills the rows as before.  Lowered it was read as
-             * a column of the rows, so its count was the row count (#2742).
-             * A cast that raises, or gives no atom, is left to eager as. */
-            if (g_dag_in_agg_arg > 0 && op_tree_is_const_atom(g, col->id)) {
-                /* the compiled operand's own value, never its text read
-                 * again: a helper's parameter or an earlier output named
-                 * like a global is what the node holds.  A constant tree
-                 * of more than one node is left to eager as whole */
-                ray_op_ext_t* x = col->opcode == OP_CONST ? find_ext(g, col->id) : NULL;
-                ray_t* lit = x ? x->literal : NULL;
-                if (!lit || !ray_is_atom(lit)) return NULL;
-                ray_t* ts = ray_sym(type_sym);
-                ray_t* v = ts && !RAY_IS_ERR(ts) ? ray_cast_fn(ts, lit) : NULL;
-                if (ts && !RAY_IS_ERR(ts)) ray_release(ts); else if (ts) ray_error_free(ts);
-                if (!v || RAY_IS_ERR(v)) {   /* eager as raises it again */
-                    if (v) ray_error_free(v);
-                    return NULL;
-                }
-                ray_op_t* c = ray_is_atom(v) ? ray_const_atom(g, v) : NULL;
-                ray_release(v);
-                return c;
-            }
-            /* The DAG cast reads fixed-width numeric and temporal lanes
-             * (TIMESPAN hands its input to eager as).  Any other input, such
-             * as SYM intern ids, STR or GUID storage, or a LIST of cells
-             * (#1406), is left to eager as, which parses, casts as a whole
-             * or raises (#1573); reading it as lanes gave garbage. */
-            switch (col->out_type) {
-            case RAY_BOOL: case RAY_U8: case RAY_I16: case RAY_I32: case RAY_I64:
-            case RAY_F32: case RAY_F64:
-            case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_TIMESPAN:
-                break;
-            default:
-                return NULL;
-            }
-            ray_op_t* cast = ray_cast(g, col, tgt);
-            if (cast && (tgt == RAY_I16 || tgt == RAY_I32)) cast->flags |= OP_FLAG_NARROW_AS;
-            return cast;
-        }
+        if (dnb == DNB_AS)
+            return compile_dag_as(g, elems, n);
 
         /* (within col range) — inclusive range membership.  Lowers to
          * `(and (>= col lo) (<= col hi))`, reusing the comparison
@@ -6760,105 +7144,8 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          *   2. a constant 2-element vector literal — e.g. `[2 4]`.
          * Anything else returns NULL so the select falls back to the
          * eval-level `within` builtin. */
-        if (dnb == DNB_WITHIN) {
-            if (n != 3) return NULL;
-            ray_op_t* col = compile_expr_dag(g, elems[1]);
-            if (!col) return NULL;
-            uint32_t col_id = col->id;
-
-            uint32_t lo_id = 0, hi_id = 0;
-            ray_t* range_ast = elems[2];
-            int handled = 0;
-
-            /* Form 1: 2-element (list …) / (enlist …) constructor. */
-            if (range_ast->type == RAY_LIST && ray_len(range_ast) == 3) {
-                ray_t** re = (ray_t**)ray_data(range_ast);
-                if (re[0]->type == -RAY_SYM && !(re[0]->attrs & ATTR_QUOTED)) {
-                    if (cexpr_env_lookup(g, re[0]->i64) ||
-                        (g->cexpr_closure && ray_dict_probe_sym_borrowed(g->cexpr_closure, re[0]->i64)))
-                        return NULL;
-                    bool ctor = dag_head_is_list_ctor(re[0]->i64, g->table);
-                    /* over no rows within gives the same empty B8 for every
-                     * bound, so a head spelled list or enlist types it even
-                     * when the name holds another function; its value, which
-                     * no row reads, stays what the bounds would give (#2458) */
-                    if (!ctor && g->table && g->table->type == RAY_TABLE && ray_table_nrows(g->table) == 0) {
-                        ray_t* hs = ray_sym_str(re[0]->i64);
-                        size_t hl = hs ? ray_str_len(hs) : 0;
-                        const char* hp = hs ? ray_str_ptr(hs) : NULL;
-                        ctor = (hl == 4 && memcmp(hp, "list", 4) == 0) ||
-                               (hl == 6 && memcmp(hp, "enlist", 6) == 0);
-                    }
-                    if (ctor) {
-                        ray_op_t* lo = compile_expr_dag(g, re[1]);
-                        if (!lo) return NULL;
-                        lo_id = lo->id;
-                        ray_op_t* hi = compile_expr_dag(g, re[2]);
-                        if (!hi) return NULL;
-                        hi_id = hi->id;
-                        handled = 1;
-                    }
-                }
-            }
-
-            /* Form 2: constant 2-element vector literal.  Extract the two
-             * bounds as typed atoms via ray_at_fn so a DATE/TIME/I32 range
-             * keeps its element type for the comparison (ray_const_atom
-             * retains, so release ours). */
-            if (!handled) {
-                ray_op_t* rng = compile_expr_dag(g, range_ast);
-                if (!rng || rng->opcode != OP_CONST) return NULL;
-                ray_op_ext_t* rext = find_ext(g, rng->id);
-                if (!rext || !rext->literal) return NULL;
-                ray_t* rv = rext->literal;
-                if (!ray_is_vec(rv) || rv->len != 2) return NULL;
-                ray_t* lo_idx = ray_i64(0);
-                ray_t* hi_idx = ray_i64(1);
-                ray_t* lo_atom = ray_at_fn(rv, lo_idx);
-                ray_t* hi_atom = ray_at_fn(rv, hi_idx);
-                ray_release(lo_idx);
-                ray_release(hi_idx);
-                if (!lo_atom || RAY_IS_ERR(lo_atom) ||
-                    !hi_atom || RAY_IS_ERR(hi_atom)) {
-                    if (lo_atom) ray_release(lo_atom);
-                    if (hi_atom) ray_release(hi_atom);
-                    return NULL;
-                }
-                ray_op_t* lo = ray_const_atom(g, lo_atom);
-                ray_op_t* hi = ray_const_atom(g, hi_atom);
-                ray_release(lo_atom);
-                ray_release(hi_atom);
-                if (!lo || !hi) return NULL;
-                lo_id = lo->id;
-                hi_id = hi->id;
-            }
-
-            /* The two comparisons take the operand rule `>=` and `<=` take
-             * (dag_cmp_operands_ok): a pair they reject is rejected here
-             * with their error, as the evaluator's within does (#1931),
-             * rather than compared by stored value (a DATE's day count
-             * against an integer). */
-            {
-                ray_op_t* cn = &g->nodes[col_id];
-                int8_t cvt = dag_operand_type(g, cn);
-                if (!dag_cmp_operands_ok(g, ">=", 2, cn, &g->nodes[lo_id], cvt,
-                                         dag_operand_type(g, &g->nodes[lo_id]),
-                                         g->if_arm_depth > 0) ||
-                    !dag_cmp_operands_ok(g, "<=", 2, &g->nodes[col_id], &g->nodes[hi_id], cvt,
-                                         dag_operand_type(g, &g->nodes[hi_id]),
-                                         g->if_arm_depth > 0))
-                    return NULL;
-            }
-            /* Build (and (>= col lo) (<= col hi)).  Snapshot IDs and
-             * re-resolve after each graph alloc — the node array may
-             * realloc between constructor calls. */
-            ray_op_t* ge = ray_ge(g, &g->nodes[col_id], &g->nodes[lo_id]);
-            if (!ge) return NULL;
-            uint32_t ge_id = ge->id;
-            ray_op_t* le = ray_le(g, &g->nodes[col_id], &g->nodes[hi_id]);
-            if (!le) return NULL;
-            return ray_and(g, &g->nodes[ge_id], le);
-        }
+        if (dnb == DNB_WITHIN)
+            return compile_dag_within(g, elems, n);
 
         /* Temporal extract: (yyyy col), (mm col), (dd col), ... by the
          * accessor builtins themselves: (dd col) is col.dd, unless a column
@@ -6944,40 +7231,8 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         }
         if (n >= 4) {
             bool is_and = head_and;
-            if (head_and || head_or) {
-                int64_t k = n - 1;
-                if (k > 64) return NULL;          /* depth/space guard */
-                uint32_t arg_ids[64];
-                for (int64_t i = 0; i < k; i++) {
-                    ray_op_t* a = compile_expr_dag(g, elems[i + 1]);
-                    if (!a) return NULL;
-                    a = dag_bool_operand(g, a, is_and);
-                    if (!a) return NULL;
-                    arg_ids[i] = a->id;
-                }
-                dag_binary_ctor ctor = is_and ? ray_and : ray_or;
-                /* Iterative pairwise reduction: at each round, fold
-                 * adjacent pairs into a single node, halving the count.
-                 * Equivalent to recursive bisect but avoids a helper. */
-                int64_t cnt = k;
-                while (cnt > 1) {
-                    int64_t out = 0;
-                    for (int64_t i = 0; i + 1 < cnt; i += 2) {
-                        /* make_binary re-resolves both inputs via stored
-                         * IDs after its own potential realloc, so the
-                         * pointers we pass here are safe to use. */
-                        ray_op_t* l = &g->nodes[arg_ids[i]];
-                        ray_op_t* r = &g->nodes[arg_ids[i + 1]];
-                        ray_op_t* combined = ctor(g, l, r);
-                        if (!combined) return NULL;
-                        arg_ids[out++] = combined->id;
-                    }
-                    if (cnt & 1)                    /* carry odd tail */
-                        arg_ids[out++] = arg_ids[cnt - 1];
-                    cnt = out;
-                }
-                return &g->nodes[arg_ids[0]];
-            }
+            if (head_and || head_or)
+                return compile_dag_and_or(g, elems, n, is_and);
         }
 
         /* Binary op? */
@@ -7004,214 +7259,13 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
                 }
             }
             dag_binary_ctor ctor = be ? be->ctor : NULL;
-            if (ctor) {
-                /* the builtin's own name, whatever name called it */
-                fname = be->name;
-                fname_len = be->len;
-                ray_op_t* left = compile_expr_dag(g, elems[1]);
-                if (!left) return NULL;
-                uint32_t left_id = left->id;
-                ray_op_t* right = NULL;
-                int8_t lt = left->out_type;
-                if (RAY_IS_PARTED(lt)) lt = (int8_t)RAY_PARTED_BASETYPE(lt);
-                if ((ctor == ray_in || ctor == ray_not_in) &&
-                    left->opcode != OP_CONST && lt == RAY_GUID &&
-                    in_guid_set_has_str(g, elems[2])) {
-                    /* Inside an if arm the pair is not raised here
-                     * (the arm may never be selected): the evaluator takes
-                     * the expression, as for a bad comparison pair. */
-                    if (g->if_arm_depth > 0) return NULL;
-                    graph_compile_failure(g, ray_error("type",
-                        "in: a guid column against a string, got guid and str"));
-                    return NULL;
-                }
-                if ((ctor == ray_in || ctor == ray_not_in) &&
-                    left->opcode != OP_CONST && lt == RAY_SYM) {
-                    bool has_empty = false;
-                    ray_t* sv = in_sym_set_const(g, elems[2], &has_empty);
-                    if (sv && RAY_IS_ERR(sv)) {
-                        graph_compile_failure(g, sv);
-                        return NULL;
-                    }
-                    if (sv) {
-                        right = ray_const_vec(g, sv);
-                        ray_release(sv);
-                        if (!right) return NULL;
-                        ray_op_t* m = ctor(g, &g->nodes[left_id], right);
-                        if (!m || !has_empty) return m;
-                        /* "" selects what (== col "") selects (the null
-                         * symbol's rows), which membership masks out */
-                        uint32_t m_id = m->id;
-                        ray_t* es = ray_str("", 0);
-                        if (!es || RAY_IS_ERR(es)) { ray_error_free(es); return NULL; }
-                        ray_op_t* c = ray_const_atom(g, es);
-                        ray_release(es);
-                        if (!c) return NULL;
-                        bool in = ctor == ray_in;
-                        ray_op_t* q = in ? ray_eq(g, &g->nodes[left_id], c)
-                                         : ray_ne(g, &g->nodes[left_id], c);
-                        if (!q) return NULL;
-                        return in ? ray_or(g, &g->nodes[m_id], q)
-                                  : ray_and(g, &g->nodes[m_id], q);
-                    }
-                }
-                if ((ctor == ray_in || ctor == ray_not_in) &&
-                    left->opcode != OP_CONST && lt == RAY_STR) {
-                    ray_t* sv = in_str_set_const(g, elems[2]);
-                    if (sv && RAY_IS_ERR(sv)) {
-                        graph_compile_failure(g, sv);
-                        return NULL;
-                    }
-                    if (sv) { right = ray_const_vec(g, sv); ray_release(sv); if (!right) return NULL; }
-                }
-                /* A set held in a global list (or another value no const
-                 * node holds) is the evaluator's to read: compiled, the
-                 * name became a scan of a column that is not there, and
-                 * `(in y S)` failed with "column 'S' not found". */
-                if (!right && (ctor == ray_in || ctor == ray_not_in) &&
-                    in_set_names_global_value(g, elems[2]))
-                    return NULL;
-                if (!right && (ctor == ray_like || ctor == ray_ilike))
-                    right = like_pattern_const(g, elems[2]);
-                if (!right) right = compile_expr_dag(g, elems[2]);
-                if (!right) return NULL;
-                left = &g->nodes[left_id];
-                if (ctor == ray_and || ctor == ray_or) {
-                    uint32_t right_id = right->id;
-                    left = dag_bool_operand(g, left, ctor == ray_and);
-                    if (!left) return NULL;
-                    left_id = left->id;
-                    right = dag_bool_operand(g, &g->nodes[right_id], ctor == ray_and);
-                    if (!right) return NULL;
-                    left = &g->nodes[left_id];
-                }
-                int8_t lvt = dag_operand_type(g, left);
-                int8_t rvt = dag_operand_type(g, right);
-                if ((ctor == ray_in || ctor == ray_not_in) &&
-                    in_answer_not_per_row(g, left, right, lvt, rvt))
-                    return NULL;
-                /* Inside an if arm the pair is not raised here (the arm may
-                 * never be selected): the evaluator takes the expression. */
-                if (dag_arith_rejects_text(fname, fname_len, lvt, rvt)) {
-                    /* pow of a null is the builtin's null per row, whatever
-                     * the other operand: the evaluator gives it (#2007) */
-                    if (dag_pow_of_null(g, ctor, left, right)) return NULL;
-                    if (g->if_arm_depth == 0 && g_eager_arg_depth == 0 && !g->compile_err) {
-                        int8_t lt = RAY_IS_PARTED(lvt) ? (int8_t)RAY_PARTED_BASETYPE(lvt) : lvt;
-                        int8_t rt = RAY_IS_PARTED(rvt) ? (int8_t)RAY_PARTED_BASETYPE(rvt) : rvt;
-                        g->compile_err = dag_arith_type_error(fname, fname_len, lt, rt);
-                    }
-                    return NULL;
-                }
-                if (dag_temporal_arith_needs_eval(fname, fname_len, lvt, rvt)) {
-                    uint32_t lid = left->id, rid = right->id;
-                    ray_op_t* tm = dag_temporal_time_arith(g, fname, fname_len,
-                                                           left, right, lvt, rvt);
-                    if (tm) return tm;
-                    left = &g->nodes[lid];
-                    right = &g->nodes[rid];
-                    ray_op_t* td = dag_temporal_diff(g, fname, fname_len,
-                                                     left, right, lvt, rvt);
-                    if (td) return td;
-                    left = &g->nodes[lid];
-                    right = &g->nodes[rid];
-                    ray_op_t* ti = dag_temporal_int_arith(g, fname, fname_len,
-                                                          left, right, lvt, rvt);
-                    if (ti) return ti;
-                    return dag_temporal_mod(g, fname, fname_len,
-                                            &g->nodes[lid], &g->nodes[rid], lvt);
-                }
-                if (dag_arith_rejects_sym(fname, fname_len, lvt, rvt) &&
-                    (g->if_arm_depth == 0 || g_eager_arg_depth > 0)) {
-                    if (dag_pow_of_null(g, ctor, left, right)) return NULL;
-                    if (g->if_arm_depth == 0 && g_eager_arg_depth == 0 && !g->compile_err)
-                        g->compile_err = ray_error("type", "cannot %s %s and %s",
-                            dag_arith_verb(fname, fname_len),
-                            ray_type_name((int8_t)-lvt),
-                            ray_type_name((int8_t)-rvt));
-                    return NULL;
-                }
-                /* Inside an if arm a bad pair is not raised here
-                 * (the arm may never be selected) but is not compiled as a
-                 * raw compare either: the evaluator takes the expression. */
-                if (!dag_cmp_operands_ok(g, fname, fname_len, left, right, lvt, rvt,
-                                         g->if_arm_depth > 0 ||
-                                         dag_is_date_time_node(left) ||
-                                         dag_is_date_time_node(right)))
-                    return NULL;
-                if (fname_len == 3 && memcmp(fname, "pow", 3) == 0 &&
-                    (!dag_pow_type_admitted(left->out_type) ||
-                     !dag_pow_type_admitted(right->out_type)))
-                    return NULL;
-                return ctor(g, left, right);
-            }
+            if (ctor)
+                return compile_dag_binary(g, be, ctor, elems);
         }
 
         /* Unary op or aggregation? */
-        if (n == 2) {
-            /* Check for unary DAG ops */
-            const dag_unary_entry_t* ue = clo_bound
-                                        ? unary_entry_of_clo(hfn)
-                                        : resolve_unary_entry_fn(hfn, fn_sym, g->table);
-            dag_unary_ctor uctor = ue ? ue->ctor : NULL;
-            if (uctor) {
-                fname = ue->name;
-                fname_len = ue->len;
-                ray_op_t* arg = compile_expr_dag(g, elems[1]);
-                if (!arg) return NULL;
-                /* The partition key's wrapper holds one value per
-                 * partition, which the unary kernels read as the rows:
-                 * `(neg date)` came back as dates.  The evaluator applies
-                 * the verb to the key's values, as over a flat column. */
-                if (dag_operand_type(g, arg) != arg->out_type) return NULL;
-                if (dag_unary_numeric_name(fname, fname_len) &&
-                    !dag_numeric_type_admitted(arg->out_type))
-                    return NULL;
-                ray_op_t* r = dag_int_rounding(g, fname, fname_len, arg);
-                if (r) return r;
-                if (!dag_unary_arith_type_admitted(fname, fname_len, arg->out_type))
-                    return NULL;
-                return uctor(g, arg);
-            }
-            /* Aggregation functions return DAG agg nodes (never bypass a closure capture) */
-            uint16_t agg_op = clo_bound ? 0 : resolve_agg_opcode(fn_sym);
-            if (agg_op) {
-                g_dag_in_agg_arg++;
-                ray_op_t* arg = compile_expr_dag(g, elems[1]);
-                g_dag_in_agg_arg--;
-                if (!arg) return NULL;
-                /* Canonical aggregand type-admission (same table as the scalar
-                 * builtins): reject non-numeric (SYM/STR/GUID) and, for sum,
-                 * absolute-temporal (DATE/TIMESTAMP) inputs at plan time so the
-                 * DAG path never silently aggregates raw symbol ids / string
-                 * bytes / date counts.  Returning NULL routes the select to the
-                 * eval-level path, where the scalar builtin raises `type`. */
-                int8_t arg_t = dag_operand_type(g, arg);   /* the partition key's values */
-                if (arg_t > 0 && !agg_type_admitted(agg_op, arg_t))
-                    return NULL;
-                if (!agg_list_on_dag(agg_op) &&
-                    (elems[1]->type == RAY_LIST ? if_branch_is_list_shift(g, arg) : agg_arg_is_list_col(elems[1], g->table)))
-                    return NULL;   /* #1283, #2424: the builtin sums or raises */
-                switch (agg_op) {
-                    case OP_SUM:         return ray_sum(g, arg);
-                    case OP_AVG:         return ray_avg(g, arg);
-                    case OP_MIN:         return ray_min_op(g, arg);
-                    case OP_MAX:         return ray_max_op(g, arg);
-                    case OP_COUNT:       return ray_count(g, arg);
-                    case OP_ALL:         return ray_all(g, arg);
-                    case OP_ANY:         return ray_any(g, arg);
-                    case OP_FIRST:       return ray_first(g, arg);
-                    case OP_LAST:        return ray_last(g, arg);
-                    case OP_PROD:        return ray_prod(g, arg);
-                    case OP_STDDEV:      return ray_stddev(g, arg);
-                    case OP_STDDEV_POP:  return ray_stddev_pop(g, arg);
-                    case OP_VAR:         return ray_var(g, arg);
-                    case OP_VAR_POP:     return ray_var_pop(g, arg);
-                    case OP_MEDIAN:      return ray_median(g, arg);
-                    default: return NULL;
-                }
-            }
-        }
+        if (n == 2)
+            return compile_dag_unary(g, elems, fn_sym, hfn, clo_bound);
     }
 
     return NULL;
@@ -49226,10 +49280,9 @@ enum { QUERY_PLAN_HOIST_LEAD = 0 };
 #endif
 /* Does the query `args`, begun on a stack short of an ample reserve, nest
  * deeper than planning it can reach, at QUERY_PLAN_FRAME a level (the
- * compiler's: about 3.5 KB in an optimized build, 6 KB under gcc ASan at
- * -O0, but some 20 KB under clang's: an estimate, which query_plan_first
- * backs where a query would run an effect before planning), and hold an
- * effect?
+ * compiler's: about 3.5 KB in an optimized build, 8.5 KB under ASan at -O0
+ * (#3456), with room to spare: an estimate, which query_plan_first backs
+ * where a query would run an effect before planning), and hold an effect?
  * Its parts are not planned and run in turn: an update reads an output
  * with an insert, a select hoists a `do` (query_hoist_do_dict), before the
  * planner reaches a deep sibling and finds the stack spent.  A query with
