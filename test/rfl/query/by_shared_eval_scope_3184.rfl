@@ -1,0 +1,79 @@
+;; Over no group, the analysis of parsed code neither runs an effect when
+;; it cannot finish nor loses a type when code is shared (#3184).
+(set t (table [v w keep] (list [2 100 5 7] [1 2 2 1] [1 0 1 1])))
+;; A balanced tree of n ones, as text.
+(set tree (fn [n] (if (== n 1) "1" (format "(+ % %)" (tree (div n 2)) (tree (- n (div n 2)))))))
+(set effect (parse "(do (set n (+ n 1)) v)"))
+(set ask (fn [n w] (format "(type (at (select {r: (sum (+ % (eval effect))) from: t where: (== keep %) by: w}) 'r))" (tree n) w)))
+;; Too large a text for the walk on one side, small enough on the other:
+;; neither runs the effect over no group.
+(set n 0)
+(eval (parse (ask 1364 9))) -- 'LIST
+n -- 0
+(eval (parse (ask 1365 9))) -- 'LIST
+n -- 0
+(eval (parse (ask 1366 9))) -- 'LIST
+n -- 0
+;; Kept rows run it.
+(eval (parse (ask 1365 1))) -- 'I64
+(> n 0) -- true
+;; Effect-free code beside an operand too large for the walk's budget
+;; keeps its type: the query's own text is read whole.
+(set VC (parse "v"))
+(set pure (fn [n w e] (format "(at (select {r: (sum (+ % %)) from: t where: (== keep %) by: w asc: w}) 'r)" (tree n) e w)))
+(type (eval (parse (pure 1364 9 "(eval VC)")))) -- 'I64
+(type (eval (parse (pure 1365 9 "(eval VC)")))) -- 'I64
+(type (eval (parse (pure 1365 9 "(eval (quote v))")))) -- 'I64
+(eval (parse (pure 1364 1 "(eval VC)"))) -- [2737 1369]
+(eval (parse (pure 1365 1 "(eval VC)"))) -- [2739 1370]
+;; Code that evals other code twice at every level keeps its type, ten
+;; levels deep, and a global of the column's name changes nothing.
+(set E0 (parse "v"))
+(set E1 (parse "(+ (eval E0) (eval E0))"))
+(set E2 (parse "(+ (eval E1) (eval E1))"))
+(set E3 (parse "(+ (eval E2) (eval E2))"))
+(set E4 (parse "(+ (eval E3) (eval E3))"))
+(set E5 (parse "(+ (eval E4) (eval E4))"))
+(set E6 (parse "(+ (eval E5) (eval E5))"))
+(set E7 (parse "(+ (eval E6) (eval E6))"))
+(set E8 (parse "(+ (eval E7) (eval E7))"))
+(set E9 (parse "(+ (eval E8) (eval E8))"))
+(set E10 (parse "(+ (eval E9) (eval E9))"))
+(set E11 (parse "(+ (eval E10) (eval E10))"))
+(set E12 (parse "(+ (eval E11) (eval E11))"))
+(set z (select {r: (sum (eval E9)) from: t where: (== keep 9) by: w asc: w}))
+(set y (select {r: (sum (eval E9)) from: t where: (== keep 1) by: w asc: w}))
+(type (at z 'r)) -- 'I64
+(at (concat z y) 'r) -- [4608 2560]
+(set z (select {r: (sum (eval E10)) from: t where: (== keep 9) by: w asc: w}))
+(set y (select {r: (sum (eval E10)) from: t where: (== keep 1) by: w asc: w}))
+(type (at z 'r)) -- 'I64
+(at y 'r) -- [9216 5120]
+(at (concat z y) 'r) -- [9216 5120]
+(set v [90 91 92 93])
+(type (eval (parse (pure 1364 9 "(eval VC)")))) -- 'I64
+(type (eval (parse (pure 1365 9 "(eval VC)")))) -- 'I64
+(eval (parse (pure 1365 1 "(eval VC)"))) -- [2739 1370]
+(set z (select {r: (sum (eval E10)) from: t where: (== keep 9) by: w asc: w}))
+(set y (select {r: (sum (eval E10)) from: t where: (== keep 1) by: w asc: w}))
+(type (at z 'r)) -- 'I64
+(at (concat z y) 'r) -- [9216 5120]
+;; Past the size read whole, each shared code is read once, apart.
+(set z (select {r: (sum (eval E12)) from: t where: (== keep 9) by: w asc: w}))
+(set y (select {r: (sum (eval E12)) from: t where: (== keep 1) by: w asc: w}))
+(type (at z 'r)) -- 'I64
+(at (concat z y) 'r) -- [36864 20480]
+;; Shared code under a name the output binds is not read apart.
+(type (at (select {r: (sum ((fn [E9] (eval E10)) E0)) from: t where: (== keep 9) by: w}) 'r)) -- 'LIST
+;; Code that evals itself is not known: no effect, no type.
+(set Loop (parse "(+ 1 (eval Loop))"))
+(type (at (select {r: (sum (eval Loop)) from: t where: (== keep 9) by: w}) 'r)) -- 'LIST
+;; Sharing the analysis runs every evaluation of an effect with rows: none
+;; over no group, all 1024 with them.
+(set n 0)
+(set E0 (parse "(do (set n (+ n 1)) v)"))
+(type (at (select {r: (sum (eval E12)) from: t where: (== keep 9) by: w asc: w}) 'r)) -- 'LIST
+(type (at (select {r: (sum (eval E10)) from: t where: (== keep 9) by: w asc: w}) 'r)) -- 'LIST
+n -- 0
+(at (select {r: (sum (eval E10)) from: t where: (== keep 1) by: w asc: w}) 'r) -- [9216 5120]
+n -- 1024

@@ -21,6 +21,14 @@
  *   SOFTWARE.
  */
 
+/* clock_gettime(CLOCK_THREAD_CPUTIME_ID) for the walk timings. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "test.h"
 #include <rayforce.h>
 #include "mem/heap.h"
@@ -28,11 +36,13 @@
 #include "table/sym.h"
 #include "table/domain.h"
 #include "table/table.h"
+#include "core/block.h"
 #include "core/runtime.h"
 #include "core/platform.h"
 #include "core/pool.h"
 #include "lang/eval.h"
 #include "lang/env.h"
+#include "lang/internal.h"
 #include "lang/format.h"
 #include "lang/parse.h"
 #include "store/col.h"
@@ -46,6 +56,7 @@
 #include "vec/vec.h"
 #include "ops/internal.h"
 #include "ops/rowsel.h"
+#include "ops/colgather.h"
 #include "ops/idxop.h"
 #include "ops/fused_pred.h"
 #include "ops/fused_topk.h"
@@ -730,18 +741,41 @@ static void sr_seq(void* ctx, uint32_t wid, int64_t b, int64_t e, const ray_col_
     for (int64_t r = b; r < e; r++) if (((const int64_t*)p[0].data)[r - b] != r) t->bad++;
 }
 static double sr_now(void) { struct timespec ts; timespec_get(&ts, TIME_UTC); return (double)ts.tv_sec + ts.tv_nsec * 1e-9; }
-/* Best of 3 full walks; checks values and the piece count. */
-static double sr_walk_parted(ray_t* obj, int64_t nseg, int* ok) {
+/* The calling thread's CPU time in seconds, -1 where it cannot be read
+ * (then printed as a negative time). */
+static double sr_cpu_now(void) {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+#endif
+    return -1;
+}
+/* Every walk's wall and thread CPU time, for the failure message: CPU
+ * near wall means the walk itself was slow, CPU well below wall means the
+ * thread waited (descheduled, page faults). */
+typedef struct { double wall[3], cpu[3]; } sr_walk_times_t;
+static const char* sr_walk_times_fmt(char* buf, size_t cap, const char* label, const sr_walk_times_t* t) {
+    snprintf(buf, cap, "%s wall %.3f/%.3f/%.3f cpu %.3f/%.3f/%.3f ms", label,
+             t->wall[0] * 1e3, t->wall[1] * 1e3, t->wall[2] * 1e3,
+             t->cpu[0] * 1e3, t->cpu[1] * 1e3, t->cpu[2] * 1e3);
+    return buf;
+}
+/* Best of 3 full walks; checks values and the piece count; *times gets
+ * every walk's wall and CPU time. */
+static double sr_walk_parted(ray_t* obj, int64_t nseg, int* ok, sr_walk_times_t* times) {
     ray_col_src_t s; *ok = 0;
+    for (int k = 0; k < 3; k++) times->wall[k] = times->cpu[k] = -1;
     if (ray_col_src_bind(obj, &s)) return 0;
     ray_col_src_t* srcs[1] = { &s };
     const void* pl[1] = { ray_col_src_base(&s) };                   /* parted: NULL */
     double best = 1e9; int good = pl[0] == NULL;
     for (int k = 0; k < 3; k++) {
         sr_seq_t t = { 0, 0 };
-        double t0 = sr_now();
+        double c0 = sr_cpu_now(), t0 = sr_now();
         ray_t* e = ray_col_walk(srcs, pl, 1, 0, s.len, false, &t, 0, sr_seq);
-        double dt = sr_now() - t0;
+        double dt = sr_now() - t0, c1 = sr_cpu_now();
+        times->wall[k] = dt;
+        times->cpu[k] = c0 < 0 || c1 < 0 ? -1 : c1 - c0;
         if (e) { ray_error_free(e); good = 0; }
         if (t.bad || t.pieces != nseg) good = 0;
         if (dt < best) best = dt;
@@ -756,13 +790,22 @@ static test_result_t test_walk_parted_10k(void) {
     int ok;
     ray_t* w1 = sr_parted_i64(1000, 10);
     ray_t* w10 = sr_parted_i64(10000, 10);
-    double t1 = sr_walk_parted(w1, 1000, &ok);   TEST_ASSERT_TRUE(ok);
-    double t10 = sr_walk_parted(w10, 10000, &ok); TEST_ASSERT_TRUE(ok);
-    TEST_ASSERT_FMT(t10 < 40 * t1 + 0.005, "1k %.3f ms, 10k %.3f ms", t1 * 1e3, t10 * 1e3);   /* linear ~10x; quadratic ~100x */
+    sr_walk_times_t s1, s10, se;
+    double t1 = sr_walk_parted(w1, 1000, &ok, &s1);   TEST_ASSERT_TRUE(ok);
+    double t10 = sr_walk_parted(w10, 10000, &ok, &s10); TEST_ASSERT_TRUE(ok);
     ray_t* ep = ray_enccol_parted_new(w10);                         /* the RAY_ENCCOL_PARTED form */
     TEST_ASSERT_TRUE(ep && !RAY_IS_ERR(ep));
-    double te = sr_walk_parted(ep, 10000, &ok); TEST_ASSERT_TRUE(ok);
-    TEST_ASSERT_FMT(te < 40 * t1 + 0.005, "1k %.3f ms, enc 10k %.3f ms", t1 * 1e3, te * 1e3);
+    double te = sr_walk_parted(ep, 10000, &ok, &se); TEST_ASSERT_TRUE(ok);
+    /* Both bounds are checked after all three walks, so either failure
+     * reports every walk's samples. */
+    char m1[128], m10[128], me[128];
+    sr_walk_times_fmt(m1, sizeof m1, "1k", &s1);
+    sr_walk_times_fmt(m10, sizeof m10, "10k", &s10);
+    sr_walk_times_fmt(me, sizeof me, "enc 10k", &se);
+    TEST_ASSERT_FMT(t10 < 40 * t1 + 0.005, "1k %.3f ms, 10k %.3f ms (bound %.3f ms); %s; %s; %s",   /* linear ~10x; quadratic ~100x */
+                    t1 * 1e3, t10 * 1e3, (40 * t1 + 0.005) * 1e3, m1, m10, me);
+    TEST_ASSERT_FMT(te < 40 * t1 + 0.005, "1k %.3f ms, enc 10k %.3f ms (bound %.3f ms); %s; %s; %s",
+                    t1 * 1e3, te * 1e3, (40 * t1 + 0.005) * 1e3, m1, m10, me);
     /* Cursor jumps (backwards too) find the right segment. */
     ray_col_src_t s; TEST_ASSERT_NULL(ray_col_src_bind(ep, &s));
     ray_col_cursor_t c; ray_col_cursor_init(&c, &s);
@@ -3954,7 +3997,12 @@ static test_result_t test_v2_sel_bounds(void) {
         if (r.status != TEST_PASS) return r;
     }
     /* the dense plan of the first: chunks 0, 1 and 2 are read for its bounds,
-     * not all ten (a full prescan reads the key once more than the pass) */
+     * not all ten (a full prescan reads the key once more than the pass).
+     * The pass decodes the key once plus at most one vector per task
+     * (test_v2_decode_once), and the task-local plan runs four tasks per
+     * worker: pinned at 4 workers (16 tasks, 0.025x) so the bound holds at
+     * any core count; srr_pool_teardown restores the pool. */
+    ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
     sr_eval_ok("(set T (.db.splayed.get \"" SR_TMP "/sb2/\"))");
     uint64_t k0 = sr_col_decoded("k");
     agg_route_reset();
@@ -3964,6 +4012,98 @@ static test_result_t test_v2_sel_bounds(void) {
     TEST_ASSERT_TRUE(agg_route_stats().dense_plan_available);
     double kdec = sr_col_decodes("k", k0);
     TEST_ASSERT_FMT(kdec < 1.5, "key decoded %.3fx", kdec);
+    PASS();
+}
+
+/* A computed key that reads the strings of an encoded SYM column whose
+ * decode is past the kept budget decodes it whole (key_range_plan) while
+ * the statement's text keys stay within twice that budget; the others,
+ * and a column the key reads for its codes only, are read by range.  The
+ * decode a text key took stays past the next boundary (it counts half its
+ * bytes in the trim).  Answers as generation 0. */
+static test_result_t test_v2_text_key_whole(void) {
+    const int64_t n = 140000;                       /* W16: 280000 bytes decoded a column */
+    const char* names[5] = { "a", "b", "c", "d", "e" };
+    for (int c = 0; c < 5; c++) {
+        ray_t* sv = ray_sym_vec_new(RAY_SYM_W64, n); sv->len = n;
+        for (int64_t i = 0; i < n; i++) {
+            char b[24]; int nb = c < 4 ? snprintf(b, sizeof b, "tk%lld", (long long)((i * (7 + 4 * c)) % 3000))
+                                       : snprintf(b, sizeof b, "te%lld", (long long)(i % 200));
+            ((int64_t*)ray_data(sv))[i] = ray_sym_intern(b, (size_t)nb);
+        }
+        char nm[8]; snprintf(nm, sizeof nm, "tkv%s", names[c]);
+        ray_env_set(ray_sym_intern(nm, strlen(nm)), sv); ray_release(sv);
+    }
+    sr_eval_ok("(set TK (table [a b c d e u] (list tkva tkvb tkvc tkvd tkve (til 140000))))");
+    sr_eval_ok("(.db.splayed.set \"" SR_TMP "/tk0/\" TK {compress: false})");
+    sr_eval_ok("(.db.splayed.set \"" SR_TMP "/tk2/\" TK {compress: true})");
+    const char* t0 = "(.db.splayed.get \"" SR_TMP "/tk0/\")";
+    const char* t2 = "(.db.splayed.get \"" SR_TMP "/tk2/\")";
+    sr_evalf_ok("(set T %s)", t2);
+    ray_t* T = sr_eval("T");
+    for (int c = 0; c < 5; c++) {
+        ray_col_meta_t m;
+        TEST_ASSERT_TRUE(T && ray_table_col_meta(T, ray_sym_intern(names[c], 1), &m) && m.enc &&
+                         (m.attrs & RAY_SYM_W_MASK) == RAY_SYM_W16);
+    }
+    sr_drop(T);
+    ray_enccol_test_kept_limit(200000);             /* each column past it, one within twice */
+    static const struct { const char* q; uint64_t mat; } qs[] = {
+        { "(select {from: T by: {k: (if (like a \"tk1*\") 1 2)} n: (count u)})", 1 },
+        /* four text keys: one decoded, three by range */
+        { "(select {from: T by: {ka: (if (like a \"tk1*\") 1 2) kb: (if (like b \"tk1*\") 1 2) "
+          "kc: (if (like c \"tk2*\") 1 2) kd: (if (like d \"*7\") 1 2)} n: (count u)})", 1 },
+    };
+    for (size_t i = 0; i < sizeof qs / sizeof qs[0]; i++) {
+        ray_enccol_cache_trim();                    /* a statement of its own */
+        test_result_t r = sr_same_on(t0, t2, qs[i].q, qs[i].mat);
+        if (r.status != TEST_PASS) return r;
+    }
+    /* b read for its codes, the strings read e's, decoded already: b is
+     * not decoded for them, and the key stays by range */
+    {
+        const char* q = "(select {from: T by: {k: (if (like e \"te1*\") 1 (== b \"tk7\") 2 3)} n: (count u)})";
+        ray_enccol_cache_trim();
+        sr_evalf_ok("(set T %s)", t0);
+        ray_t* r0 = sr_eval(q);
+        TEST_ASSERT_TRUE(r0 && !RAY_IS_ERR(r0));
+        sr_evalf_ok("(set T %s)", t2);
+        T = sr_eval("T");
+        ray_t* de = ray_table_col(T, ray_sym_intern("e", 1));   /* e decoded whole */
+        TEST_ASSERT_TRUE(de && !RAY_IS_ERR(de));
+        ray_t* ee = ray_table_get_col_enc(T, ray_sym_intern("e", 1));
+        TEST_ASSERT_TRUE(ee && ray_enccol_decoded_peek(ee) != NULL);
+        ray_enc_counters_reset();
+        ray_t* r2 = sr_eval(q);
+        TEST_ASSERT_TRUE(r2 && !RAY_IS_ERR(r2));
+        ray_enc_counters_t k; ray_enc_counters_get(&k);
+        TEST_ASSERT_EQ_U(k.materialized, 0);
+        ray_t* fa = ray_fmt(r0, 0); ray_t* fb = ray_fmt(r2, 0);
+        TEST_ASSERT_TRUE(ray_str_len(fa) == ray_str_len(fb) && memcmp(ray_str_ptr(fa), ray_str_ptr(fb), ray_str_len(fa)) == 0);
+        ray_release(fa); ray_release(fb); ray_release(r0); ray_release(r2);
+        sr_drop(T);
+    }
+    /* the decode the text key took stays past the next boundary, under an
+     * eighth of the watermark it is past but within twice */
+    ray_enccol_cache_trim();
+    sr_evalf_ok("(set T %s)", t2);
+    ray_t* r = sr_eval(qs[0].q);
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+    ray_release(r);
+    T = sr_eval("T");
+    ray_t* ea = ray_table_get_col_enc(T, ray_sym_intern("a", 1));
+    TEST_ASSERT_NOT_NULL(ea);
+    ray_t* da = ray_enccol_decoded_peek(ea);
+    TEST_ASSERT_NOT_NULL(da);
+    int64_t one = (int64_t)ray_block_size(da);
+    TEST_ASSERT_TRUE(one >= n * 2);
+    int64_t prev = ray_heap_anon_watermark();
+    ray_heap_set_anon_watermark(8 * (one * 3 / 4));
+    ray_enccol_cache_trim();
+    ray_heap_set_anon_watermark(prev);
+    TEST_ASSERT_EQ_PTR(ray_enccol_decoded_peek(ea), da);
+    sr_drop(T);
+    ray_enccol_test_kept_limit(0);
     PASS();
 }
 
@@ -5471,6 +5611,411 @@ static test_result_t test_no_materialization_parted(void) {
     return r;
 }
 
+static test_result_t sr_cold_undecoded(void) {
+    for (int i = 0; i < 96; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "cold%d", i);
+        uint64_t full, dec = sr_col_dec_any(name, &full);
+        TEST_ASSERT_FMT(full && !dec, "cold%d decoded %llu bytes", i, (unsigned long long)dec);
+    }
+    PASS();
+}
+
+/* A literal and a helper's free name in parsed code, columns or not, each
+ * search the schema once per output, not once per group: the searches of
+ * a query over 512 groups are those over 128, and over one no more (#3184). */
+static test_result_t sr_eval_scope_lookups(void) {
+#ifdef DEBUG
+    sr_eval_ok("(set mk (fn [n] (table [g v sum x] (list (% (til 8192) n) (% (til 8192) 8) (til 8192) (til 8192)))))");
+    sr_eval_ok("(set zz [1 2 3])");
+    sr_eval_ok("(set P1 (parse \"(sum 'v)\"))");
+    sr_eval_ok("(set P2 (parse \"((fn [] (sum v)))\"))");
+    sr_eval_ok("(set P3 (parse \"(count 'zz)\"))");
+    sr_eval_ok("(set P4 (parse \"((fn [] (count zz)))\"))");
+    static const char* const qs[] = {
+        "(count (at (select {r: (+ 1 (eval P1)) from: B by: g}) 'r))",
+        "(count (at (select {r: (+ 1 (eval P2)) from: B by: g}) 'r))",
+        "(count (at (select {r: (+ 1 (eval P3)) from: B by: g}) 'r))",
+        "(count (at (select {r: (+ 1 (eval P4)) from: B by: g}) 'r))",
+        "(count (at (select {r: (+ 1 (eval P1)) from: B where: (< x 8000) by: g}) 'r))",
+        "(count (at (select {r: (+ 1 (eval P4)) from: B where: (< x 8000) by: g}) 'r))",
+    };
+    static const int groups[] = { 1, 128, 512 };
+    for (int q = 0; q < (int)(sizeof qs / sizeof *qs); q++) {
+        uint64_t searches[3];
+        for (int k = 0; k < 3; k++) {
+            char mk[32];
+            snprintf(mk, sizeof mk, "(set B (mk %d))", groups[k]);
+            sr_eval_ok(mk);
+            uint64_t at = ray_table_name_lookups_for_test();
+            ray_t* r = sr_eval(qs[q]);
+            searches[k] = ray_table_name_lookups_for_test() - at;
+            TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == groups[k],
+                            "query %d, %d groups: wrong count", q, groups[k]);
+            ray_release(r);
+        }
+        /* one group may plan shorter; never more per group */
+        TEST_ASSERT_FMT(searches[0] <= searches[1] && searches[2] == searches[1],
+                        "query %d: %llu, %llu, %llu schema searches over 1, 128, 512 groups", q,
+                        (unsigned long long)searches[0], (unsigned long long)searches[1],
+                        (unsigned long long)searches[2]);
+    }
+#endif
+    PASS();
+}
+
+/* A late column and many groups. The filter cannot see which column
+ * eval will read, but must leave even the untaken arm's column cold. */
+static test_result_t test_by_eval_scope(void) {
+    ray_t* t = sr_eval("(table [g keep] (list (% (til 8192) 128) (< (til 8192) 4096)))");
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    ray_t* v = sr_eval("(% (til 8192) 8)");
+    TEST_ASSERT_TRUE(v && !RAY_IS_ERR(v));
+    for (int i = 0; i < 96; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "cold%d", i);
+        t = ray_table_add_col(t, ray_sym_intern(name, strlen(name)), v);
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    }
+    /* named after the builtin the parsed code calls */
+    t = ray_table_add_col(t, ray_sym_intern("sum", 3), v);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    t = ray_table_add_col(t, ray_sym_intern("v", 1), v);
+    ray_release(v);
+    TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+    ray_env_set(ray_sym_intern("T", 1), t);
+    ray_release(t);
+    sr_eval_ok("(.db.splayed.set \"" SR_G2 "\" T {compress: true})");
+    sr_eval_ok("(.db.splayed.set \"" SR_TMP "/ev/2024.01.01/t/\" T {compress: true})");
+    sr_eval_ok("(.db.splayed.set \"" SR_TMP "/ev/2024.01.02/t/\" T {compress: true})");
+    sr_eval_ok("(set T (.db.splayed.get \"" SR_G2 "\"))");
+    sr_eval_ok("(set EV (parse \"(sum v)\"))");
+    sr_eval_ok("(set unused (parse \"(sum cold0)\"))");
+    sr_eval_ok("(set VC (parse \"v\"))");
+    ray_t* r = sr_eval("(at (select {r: (sum (eval VC)) from: T where: (< g 0) by: g}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && !r->len);
+    ray_release(r);
+    /* A type read off no rows needs the column's metadata only. */
+    r = sr_eval("(at (select {r: ((fn [] (eval EV))) from: T where: (< g 0) by: [g keep]}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && !r->len);
+    ray_release(r);
+    uint64_t bytes;
+    TEST_ASSERT_EQ_I(sr_col_dec_any("v", &bytes), 0);
+    TEST_ASSERT_TRUE(bytes > 0);
+#ifdef DEBUG
+    uint64_t before = ray_query_test_group_read_lookups();
+#endif
+    r = sr_eval("(at (select {r: (+ (sum g) (if (< (sum g) 0) (eval unused) (eval EV))) "
+                "from: T where: keep by: g asc: g}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 128);
+    for (int i = 0; i < 128; i++)
+        TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], 32 * (i + i % 8));
+    ray_release(r);
+#ifdef DEBUG
+    /* One lookup, of v: the call head sum is the builtin, never read. */
+    TEST_ASSERT_EQ_I(ray_query_test_group_read_lookups() - before, 1);
+#endif
+    r = sr_eval("(at (select {r: (sum (eval VC)) from: T where: keep by: g asc: g}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 128);
+    for (int i = 0; i < 128; i++)
+        TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], 32 * (i % 8));
+    ray_release(r);
+    /* sum is only ever a call's head above: its column stays cold, read
+     * here before T is opened again */
+    TEST_ASSERT_EQ_I(sr_col_dec_any("sum", &bytes), 0);
+    test_result_t cold = sr_cold_undecoded();
+    if (cold.status != TEST_PASS) return cold;
+    /* The issue's two arithmetic outputs, each on a freshly opened T. */
+    static const char* const arith[] = {
+        "(at (select {r: (+ 1 (sum (eval VC))) from: T where: keep by: g asc: g}) 'r)",
+        "(at (select {r: (+ (sum g) (eval EV)) from: T where: keep by: g asc: g}) 'r)",
+    };
+    for (int q = 0; q < 2; q++) {
+        sr_eval_ok("(set T (.db.splayed.get \"" SR_G2 "\"))");
+        r = sr_eval(arith[q]);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 128, "arith %d: no 128 groups", q);
+        for (int i = 0; i < 128; i++)
+            TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], q ? 32 * (i + i % 8) : 1 + 32 * (i % 8));
+        ray_release(r);
+        uint64_t sum_dec = sr_col_dec_any("sum", &bytes);
+        TEST_ASSERT_FMT(sum_dec == 0, "arith %d: sum decoded %llu bytes", q, (unsigned long long)sum_dec);
+        cold = sr_cold_undecoded();
+        if (cold.status != TEST_PASS) return cold;
+    }
+
+    /* A filter that keeps every row of a parted table makes no selection,
+     * and flattens only the columns the query names. */
+    sr_eval_ok("(set T (.db.parted.get \"" SR_TMP "/ev\" 't))");
+    r = sr_eval("(at (select {r: ((fn [] (eval EV))) from: T where: (>= g 0) by: [g keep]}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 256);
+    int64_t total = 0;
+    for (int i = 0; i < 256; i++) total += ((int64_t*)ray_data(r))[i];
+    TEST_ASSERT_EQ_I(total, 2 * 1024 * 28);
+    ray_release(r);
+    test_result_t parted = sr_cold_undecoded();
+    if (parted.status != TEST_PASS) return parted;
+
+    /* A builtin's call in the text whose name is also an encoded column:
+     * the builtin wins in head position and the column is never decoded.
+     * Constant code is no group's: the output is evaluated once, as
+     * before, not once per group. */
+    sr_eval_ok("(set T (.db.splayed.get \"" SR_G2 "\"))");
+    sr_eval_ok("(set SB (parse \"(sum [1 2])\"))");
+    /* by any name eval is reached, inline, and however deep the code */
+    sr_eval_ok("(set ev eval)");
+    sr_eval_ok("(set nest (fn [k s] (if (== k 0) s (format \"(+ 0 %)\" (nest (- k 1) s)))))");
+    sr_eval_ok("(set S32 (parse (format \"(sum %)\" (nest 32 \"[1 2]\"))))");
+    const char* const by_sum[] = {
+        "(at (select {r: (+ 1 (eval SB)) from: T where: keep by: g}) 'r)",
+        "(at (select {r: (+ 1 (eval SB)) from: T by: g}) 'r)",
+        "(at (select {r: (+ 1 (ev SB)) from: T where: keep by: g}) 'r)",
+        "(at (select {r: (+ 1 (eval (parse \"(sum [1 2])\"))) from: T where: keep by: g}) 'r)",
+        "(at (select {r: (+ 1 (eval S32)) from: T where: keep by: g}) 'r)",
+    };
+    for (int q = 0; q < (int)(sizeof by_sum / sizeof *by_sum); q++) {
+#ifdef DEBUG
+        uint64_t evals = ray_query_test_group_evals();
+#endif
+        r = sr_eval(by_sum[q]);
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 128,
+                        "query %d: no 128 groups", q);
+        for (int i = 0; i < 128; i++) TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], 4);
+        ray_release(r);
+#ifdef DEBUG
+        TEST_ASSERT_FMT(ray_query_test_group_evals() == evals, "query %d: %llu group evaluations", q,
+                        (unsigned long long)(ray_query_test_group_evals() - evals));
+#endif
+    }
+    TEST_ASSERT_EQ_I(sr_col_dec_any("sum", &bytes), 0);
+    TEST_ASSERT_TRUE(bytes > 0);
+    cold = sr_cold_undecoded();
+    if (cold.status != TEST_PASS) return cold;
+    /* Code that reads a column still runs once per group. */
+#ifdef DEBUG
+    uint64_t evals = ray_query_test_group_evals();
+#endif
+    r = sr_eval("(at (select {r: (+ 1 (eval EV)) from: T where: keep by: g asc: g}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 128);
+    for (int i = 0; i < 128; i++) TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], 1 + 32 * (i % 8));
+    ray_release(r);
+#ifdef DEBUG
+    TEST_ASSERT_TRUE(ray_query_test_group_evals() > evals);
+#endif
+    TEST_ASSERT_EQ_I(sr_col_dec_any("sum", &bytes), 0);
+    /* In value position the name reads the column's rows. */
+    r = sr_eval("(at (select {r: (eval (parse \"(sum sum)\")) from: T where: keep by: g asc: g}) 'r)");
+    TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_I64 && r->len == 128);
+    for (int i = 0; i < 128; i++) TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], 32 * (i % 8));
+    ray_release(r);
+    return sr_eval_scope_lookups();
+}
+
+static void sr_wide_fixture(void) {
+    sr_eval_ok("(set i (til 8192))");
+    sr_eval_ok("(set mk (fn [n] (table "
+               "(concat (concat [g keep] (as 'SYMBOL (map (fn [j] (format \"c%\" j)) (til n)))) ['v]) "
+               "(concat (concat (list (% i 128) (< i 4096)) (map (fn [j] (+ j i)) (til n))) (list (% i 8))))))");
+}
+
+#ifdef DEBUG
+/* The index and output table take four allocations. Fail the first
+ * column, then the second with the first already owned by the table. */
+static test_result_t test_wide_filter_head_errors(void) {
+    sr_wide_fixture();
+    ray_t* pred = sr_eval("(< (% i 128) 64)");
+    TEST_ASSERT_TRUE(pred && pred->type == RAY_BOOL);
+    int failures = 0;
+    for (int width = 256; width <= 257; width++) {
+        ray_t* t = sr_eval(width == 256 ? "(mk 253)" : "(mk 254)");
+        TEST_ASSERT_TRUE(t && t->type == RAY_TABLE && ray_table_ncols(t) == width);
+        for (int nth = 5; nth <= 6; nth++) {
+            ray_alloc_fail_set_for_test(nth, 1);
+            ray_t* r = exec_filter_head(t, pred, 2);
+            ray_alloc_fail_set_for_test(0, 0);
+            if (!r || !RAY_IS_ERR(r) || strcmp(ray_err_code(r), "oom")) failures++;
+            sr_drop(r);
+        }
+        ray_table_add_col_fail_for_test(2);
+        ray_t* failed = exec_filter_head(t, pred, 2);
+        ray_table_add_col_fail_for_test(0);
+        TEST_ASSERT_TRUE(failed && RAY_IS_ERR(failed) && !strcmp(ray_err_code(failed), "oom"));
+        sr_drop(failed);
+        ray_t* r = exec_filter_head(t, pred, 2);
+        TEST_ASSERT_TRUE(r && r->type == RAY_TABLE);
+        TEST_ASSERT_EQ_I(ray_table_ncols(r), width);
+        TEST_ASSERT_EQ_I(ray_table_nrows(r), 2);
+        sr_drop(r);
+        sr_drop(t);
+    }
+    sr_drop(pred);
+    TEST_ASSERT_EQ_I(failures, 0);
+    PASS();
+}
+
+static test_result_t test_wide_filter_list_errors(void) {
+    ray_t* t = sr_eval("(table [a b] (list (list [1 2] [3 4]) (list [5 6] [7 8])))");
+    ray_t* pred = sr_eval("[true true]");
+    TEST_ASSERT_TRUE(t && t->type == RAY_TABLE && ray_table_col_idx(t, 0)->type == RAY_LIST);
+    TEST_ASSERT_TRUE(pred && pred->type == RAY_BOOL);
+    ray_test_cancel_at_poll(2);
+    ray_t* r = exec_filter_head(t, pred, 2);
+    ray_test_cancel_at_poll(0);
+    ray_clear_interrupt();
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "cancel"));
+    sr_drop(r);
+    ray_alloc_fail_set_for_test(6, 1);
+    r = exec_filter_head(t, pred, 2);
+    ray_alloc_fail_set_for_test(0, 0);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "oom"));
+    sr_drop(r);
+    ray_table_add_col_fail_for_test(2);
+    r = exec_filter_head(t, pred, 2);
+    ray_table_add_col_fail_for_test(0);
+    TEST_ASSERT_TRUE(r && RAY_IS_ERR(r) && !strcmp(ray_err_code(r), "oom"));
+    sr_drop(r);
+    sr_drop(pred);
+    sr_drop(t);
+    PASS();
+}
+#endif
+
+/* Sparse matches in 68 morsels trigger parallel gathering by column.
+ * Reuse three encoded sources to keep the wide fixture small. */
+static test_result_t test_wide_filter_parallel(void) {
+    sr_eval_ok("(set i (til 69632))");
+    sr_eval_ok("(.db.splayed.set \"" SR_TMP "/par/\" "
+               "(table [a b c] (list i (+ i 1) (+ i 2))) {compress: true})");
+    ray_t* src = sr_eval("(.db.splayed.get \"" SR_TMP "/par/\")");
+    TEST_ASSERT_TRUE(src && src->type == RAY_TABLE);
+    ray_t* t = ray_table_new(304);
+    for (int c = 0; c < 304; c++) {
+        char name[16];
+        int len = snprintf(name, sizeof name, "c%d", c);
+        t = ray_table_add_col(t, ray_sym_intern(name, len), ray_table_get_col_enc_idx(src, c % 3));
+        TEST_ASSERT_TRUE(t && t->type == RAY_TABLE);
+    }
+    ray_t* pred = sr_eval("(== (% i 128) 0)");
+    TEST_ASSERT_TRUE(pred && pred->type == RAY_BOOL);
+    ray_t* sel = ray_rowsel_from_pred(pred);
+    TEST_ASSERT_NOT_NULL(sel);
+    int idx[] = { 0, 256, 302 };
+    int64_t keep[3];
+    for (int k = 0; k < 3; k++) keep[k] = ray_table_col_name(t, idx[k]);
+    for (int narrow = 0; narrow <= 1; narrow++) {
+        uint64_t before = ray_col_test_gather_par();
+        ray_t* r = sel_compact(NULL, t, sel, narrow ? keep : NULL, narrow ? 3 : 0);
+        TEST_ASSERT_TRUE(r && r->type == RAY_TABLE);
+        if (ray_pool_par_dispatch_ok(ray_pool_get(), 544, 64))
+            TEST_ASSERT_EQ_U(ray_col_test_gather_par(), before + 1);
+        TEST_ASSERT_EQ_I(ray_table_ncols(r), narrow ? 3 : 304);
+        for (int c = 0; c < ray_table_ncols(r); c++) {
+            int source = narrow ? idx[c] : c;
+            TEST_ASSERT_EQ_I(ray_table_col_name(r, c), ray_table_col_name(t, source));
+            ray_t* col = ray_table_col_idx(r, c);
+            TEST_ASSERT_TRUE(col && col->type == RAY_I64 && col->len == 544);
+            for (int j = 0; j < 544; j++)
+                TEST_ASSERT_EQ_I(((int64_t*)ray_data(col))[j], j * 128 + source % 3);
+        }
+        sr_drop(r);
+    }
+    ray_rowsel_release(sel);
+    sr_drop(pred); sr_drop(t); sr_drop(src);
+    PASS();
+}
+
+/* #3205: the last column is the value, across the old 256-column boundary.
+ * Segment counters are cumulative, so finish the cold-column checks
+ * before running any fallback that intentionally gathers every column. */
+static test_result_t test_parted_wide_filter(void) {
+    sr_wide_fixture();
+    static const int widths[] = { 256, 257, 304 };
+    static const char* const pred[] = { "(< g 64)", "(>= g 0)", "(< g 0)" };
+    static const int want[] = { 28672, 57344, 0 };
+    static const struct { const char* expr; int fallback_sum; bool capture; } cases[] = {
+        { "(sum v)", 0, false }, { "((fn [] (sum v)))", 0, false }, { "((fn [x] (sum x)) v)", 0, false },
+        { "((fn [c0] (sum c0)) v)", 0, false }, { "((fn [c0] (sum (+ v c0))) 0)", 0, false },
+        { "((fn [] (sum (+ c0 v))))", 0, true },
+        { "((fn [x] (sum (+ x v))) c0)", 0, true },
+        { "((fn [x] (sum (+ x v))) (+ c0 0))", 0, true },
+        /* Unknown reads keep everything. A parameter can hide a builtin
+         * and a named helper reads v without the output mentioning it. */
+        { "((fn [sum] (sum v)) max)", 448, false }, { "((fn [] (eval 7)))", 896, false },
+        { "((fn [] (helper)))", 28672, false }, { "((fn [] (count (quote v))))", 128, false },
+    };
+    sr_eval_ok("(set helper (fn [] (sum v)))");
+    sr_eval_ok("(set v 999)");   /* a free v still reads the group's rows */
+    for (int w = 0; w < 3; w++) {
+        int width = widths[w];
+        for (int p = 1; p <= 2; p++)
+            sr_evalf_ok("(.db.splayed.set \"" SR_TMP "/w%d/2024.01.0%d/t/\" (mk %d) {compress: true})",
+                        width, p, width - 4);
+        sr_evalf_ok("(set T (.db.parted.get \"" SR_TMP "/w%d\" 't))", width);
+        for (size_t e = 0; e < sizeof cases / sizeof *cases; e++) for (int f = 0; f < 3; f++) {
+            int fallback = cases[e].fallback_sum;
+            if (fallback && (width != 257 || f != 0)) continue;
+            /* Reopen for each capture so a previous read cannot warm c0. */
+            if (cases[e].capture) {
+                ray_parted_cache_clear();
+                sr_evalf_ok("(set T (.db.parted.get \"" SR_TMP "/w%d\" 't))", width);
+            }
+            char q[160];
+            snprintf(q, sizeof q, "%s(sum (at (select {r: %s from: T where: %s by: [g keep]}) 'r))%s",
+                     cases[e].capture ? "((fn [c0] " : "", cases[e].expr, pred[f], cases[e].capture ? ") 0)" : "");
+#ifdef DEBUG
+            uint64_t before = ray_filter_test_cols_gathered();
+#endif
+            ray_t* r = sr_eval(q);
+            int expected = fallback ? fallback : want[f];
+            TEST_ASSERT_FMT(r && !RAY_IS_ERR(r) && r->type == -RAY_I64 && r->i64 == expected,
+                            "width %d, %.150s expected %d", width, q, expected);
+            sr_drop(r);
+#ifdef DEBUG
+            uint64_t gathered = ray_filter_test_cols_gathered() - before;
+            /* eval gathers only the keys: what its code names is read
+             * from the kept selection when evaluated (#3184). */
+            uint64_t want_gathered = !fallback ? 3 : strstr(cases[e].expr, "(eval ") ? 2 : (uint64_t)width;
+            TEST_ASSERT_FMT(f != 0 || gathered == want_gathered,
+                            "width %d, %.150s gathered %llu columns", width, q, (unsigned long long)gathered);
+#endif
+            if (fallback) continue;
+            for (int j = 0; j < width - 4; j++) {
+                char name[16];
+                snprintf(name, sizeof name, "c%d", j);
+                uint64_t full;
+                uint64_t dec = sr_col_dec_any(name, &full);
+                TEST_ASSERT_FMT(full && !dec, "width %d, %.150s decoded %llu bytes of %.15s",
+                                width, q, (unsigned long long)dec, name);
+            }
+        }
+        for (int limited = 0; limited < 2; limited++) {
+            ray_t* r = sr_eval(limited ? "(select {from: T where: (< g 64) take: 2})"
+                                       : "(select {from: T where: (< g 64)})");
+            TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r) && r->type == RAY_TABLE);
+            TEST_ASSERT_EQ_I(ray_table_ncols(r), width);
+            TEST_ASSERT_EQ_I(ray_table_nrows(r), limited ? 2 : 8192);
+            ray_t* t = sr_eval("T");
+            ray_t* dates = sr_eval("[2024.01.01 2024.01.02]");
+            TEST_ASSERT_TRUE(dates && dates->type == RAY_DATE && dates->len == 2);
+            for (int c = 0; c < width; c++) {
+                int64_t name = ray_table_col_name(t, c);
+                TEST_ASSERT_EQ_I(ray_table_col_name(r, c), name);
+                ray_t* col = ray_table_get_col(r, name);
+                TEST_ASSERT_TRUE(col && !RAY_IS_ERR(col));
+                TEST_ASSERT_EQ_I(col->len, ray_table_nrows(r));
+                TEST_ASSERT_EQ_I(col->type, c == 0 ? RAY_DATE : c == 2 ? RAY_BOOL : RAY_I64);
+                for (int j = 0; j < col->len; j++) {
+                    int i = j % 4096 / 64 * 128 + j % 64;
+                    if (c == 0) TEST_ASSERT_EQ_I(((int32_t*)ray_data(col))[j], ((int32_t*)ray_data(dates))[j / 4096]);
+                    else if (c == 2) TEST_ASSERT_EQ_I(((uint8_t*)ray_data(col))[j], i < 4096);
+                    else TEST_ASSERT_EQ_I(((int64_t*)ray_data(col))[j], c == 1 ? i % 128 : c == width - 1 ? i % 8 : i + c - 3);
+                }
+            }
+            sr_drop(dates); sr_drop(t); sr_drop(r);
+        }
+    }
+    PASS();
+}
+
 /* Task 17e (#769): a parted select that groups after a where: gathers the
  * selected rows of the columns its by: and outputs read, not of every
  * column.  The ClickBench q11, q14 and q23 shapes (a count(distinct)
@@ -6703,7 +7248,8 @@ const test_entry_t scanrange_entries[] = {
     { "scanrange/v2_shared_route",     test_v2_shared_route,     srr_setup, srr_pool_teardown },
     { "scanrange/v2_f64_bits",        test_v2_f64_bits,        srr_setup, srr_teardown },
     { "scanrange/v2_decode_once",     test_v2_decode_once,     srr_setup, srr_pool_teardown },
-    { "scanrange/v2_sel_bounds",      test_v2_sel_bounds,      srr_setup, srr_teardown },
+    { "scanrange/v2_sel_bounds",      test_v2_sel_bounds,      srr_setup, srr_pool_teardown },
+    { "scanrange/v2_text_key_whole",  test_v2_text_key_whole,  sr_rt_setup, sr_rt_teardown },
     { "scanrange/v2_consumers", test_v2_consumers, srr_setup, srr_teardown },
     { "scanrange/v2_points",    test_v2_points,    srr_setup, srr_teardown },
     { "scanrange/v2_run_points", test_v2_run_points, srr_setup, srr_teardown },
@@ -6718,6 +7264,13 @@ const test_entry_t scanrange_entries[] = {
     { "scanrange/idx_info_report",    test_idx_info_report,    srr_setup, srr_teardown },
     { "scanrange/no_materialization", test_no_materialization, srr_setup, srr_teardown },
     { "scanrange/no_materialization_parted", test_no_materialization_parted, srr_setup, srr_teardown },
+    { "scanrange/by_eval_scope", test_by_eval_scope, sr_rt_setup, srr_teardown },
+#ifdef DEBUG
+    { "scanrange/wide_filter_head_errors", test_wide_filter_head_errors, sr_rt_setup, sr_rt_teardown },
+    { "scanrange/wide_filter_list_errors", test_wide_filter_list_errors, sr_rt_setup, sr_rt_teardown },
+#endif
+    { "scanrange/wide_filter_parallel", test_wide_filter_parallel, sr_rt_setup, sr_rt_teardown },
+    { "scanrange/parted_wide_filter", test_parted_wide_filter, sr_rt_setup, sr_rt_teardown },
     { "scanrange/parted_eval_group_keep", test_parted_eval_group_keep, srr_setup, srr_teardown },
     { "scanrange/count_and",          test_count_and,          srr_setup, srr_teardown },
     { "scanrange/parted_nullable_stats", test_parted_nullable_stats, srr_setup, srr_teardown },

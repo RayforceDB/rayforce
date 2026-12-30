@@ -1519,6 +1519,18 @@ void ray_sem_signal(ray_sem_t* s) {
 
 #endif /* macOS vs Linux semaphore */
 
+#if defined(RAY_OS_LINUX)
+#include <linux/futex.h>
+void ray_word_wait(_Atomic(uint32_t)* w, uint32_t v) {
+    (void)syscall(SYS_futex, (uint32_t*)w, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
+}
+
+void ray_word_wake(_Atomic(uint32_t)* w, uint32_t n) {
+    if (n > INT32_MAX) n = INT32_MAX;
+    (void)syscall(SYS_futex, (uint32_t*)w, FUTEX_WAKE_PRIVATE, (int)n, NULL, NULL, 0);
+}
+#endif
+
 /* ==========================================================================
  * Windows
  * ========================================================================== */
@@ -2321,6 +2333,18 @@ bool ray_stack_has(size_t bytes) {
     uintptr_t pos = (uintptr_t)&here;
 #endif
     return pos > ray_stack_end_tl && pos - ray_stack_end_tl >= bytes;
+}
+size_t ray_stack_left(void) {
+    uintptr_t floor = ray_stack_floor_tl;
+    if (RAY_UNLIKELY(!floor)) floor = ray_stack_floor_read();
+    if (floor == 1) return SIZE_MAX;
+#if defined(__GNUC__) || defined(__clang__)
+    uintptr_t pos = (uintptr_t)__builtin_frame_address(0);
+#else
+    volatile char here = 0;
+    uintptr_t pos = (uintptr_t)&here;
+#endif
+    return pos > floor ? (size_t)(pos - floor) : 0;
 }
 void ray_stack_unkeep(size_t was) {
     if (RAY_LIKELY(ray_stack_kept_tl == was)) return;

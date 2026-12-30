@@ -1,0 +1,18 @@
+;; #3174: expanding a constant lead preserves both kinds of free read.
+(set t (table [v] (list [1 2 3 4])))
+;; A whole argument still reads the captured vector, even beside q.
+((fn [a] (at (select {a: (sum v) r: ((fn [x] 1 (+ x (at a 0))) v) from: t}) 'r)) [7 8 9]) -- [8 9 10 11]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] 1 (+ x (at a 0))) v) from: t}) 'r)) [7 8 9]) -- [8 9 10 11]
+;; A DAG read follows the earlier output instead.
+((fn [a] (at (select {a: (sum v) r: ((fn [x] 1 (+ x a)) v) from: t}) 'r)) [7 8 9]) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] 1 (+ x a)) v) from: t}) 'r)) [7 8 9]) -- [11 12 13 14]
+;; A row-dependent lead keeps the closure intact.
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] (+ x 1) (+ x a)) v) from: t}) 'r)) 1000) -- [1001 1002 1003 1004]
+;; When the DAG cannot lower the body, even the plain a remains captured.
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] 1 (+ (+ x a) (at a 0))) v) from: t}) 'r)) [7 8 9]) -- (list [15 16 17] [16 17 18] [17 18 19] [18 19 20])
+;; Scalar counts must not force per-row closure evaluation.
+((fn [a] (at (select {a: (sum v) r: ((fn [x] 1 (+ x a)) v) s: (count a) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) r: ((fn [x] 1 (+ x a)) v) s: (count 5) from: (select {v: v from: t}) where: (> v 1)}) 'r)) 1000) -- [11 12 13]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] 1 (+ x a)) v) s: (count a) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: ((fn [x] 1 (+ x a)) v) s: (count 5) from: (select {v: v from: t}) where: (> v 1)}) 'r)) 1000) -- [11 12 13]
+(set t 0)

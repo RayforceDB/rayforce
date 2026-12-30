@@ -1,0 +1,596 @@
+;; @also-unfused
+;; An update with an effect reads a global vector as long as the table
+;; one cell per row where the expression reads it elementwise (#2970).  A
+;; call of a pure global helper is read through as its body written in
+;; place (#3080): a parameter given such a value, and a local its body
+;; binds from one with a `let` statement, read elementwise there, so the
+;; call reads its argument per row too, as the expanded arithmetic does.
+;; Before, any helper call read the vector whole: each row answered a
+;; vector, the update a matrix, and under where: a type error.  A helper
+;; that reads its parameter whole, has an effect, or may be rebound keeps
+;; the whole vector, and so does a `let` written in the update itself.
+;; Every effectful update runs once, after `c` is reset.
+
+(set u3 (table [v k] (list [1 2 3] [0 0 0])))
+(set u4 (table [v k] (list [1 2 3] [0 1 0])))
+(set N [4 5 6])
+(set M (list [10 12 14] [12 14 16] [14 16 18]))
+(set h (fn [x] (let y (+ x x)) (if (> y 1) y x)))
+(set g (fn [x] (+ x x)))
+(set c 0)
+
+;; -- the reported update: the helper reads each row's cell of N --
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (h (+ v N))) 0) from: u3}) 'r) -- [10 14 18]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (h (+ v N))) 0) from: u3 by: k}) 'r) -- [10 14 18]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (g (+ v N))) 0) from: u3}) 'r) -- [10 14 18]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (g (+ v N))) 0) from: u3 by: k}) 'r) -- [10 14 18]
+c -- 3
+;; the expanded arithmetic, without the let, answers the same
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (+ (+ v N) (+ v N))) 0) from: u3}) 'r) -- [10 14 18]
+c -- 3
+
+;; -- where: masks the rows after the arm ran for every row taking it --
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (h (+ v N))) 0) from: u3 where: (> v 1)}) 'r) -- [0N 14 18]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (g (+ v N))) 0) from: u3 where: (> v 1)}) 'r) -- [0N 14 18]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (+ (+ v N) (+ v N))) 0) from: u3 where: (> v 1)}) 'r) -- [0N 14 18]
+c -- 3
+
+;; -- a helper in the condition: each row's own test, so row 1 skips the arm --
+(set c 0)
+(at (update {r: (if (> (g (+ v N)) 11) (do (set c (+ c 1)) v) 0) from: u3}) 'r) -- [0 2 3]
+c -- 2
+(set c 0)
+(at (update {r: (if (> (+ (+ v N) (+ v N)) 11) (do (set c (+ c 1)) v) 0) from: u3}) 'r) -- [0 2 3]
+c -- 2
+
+;; -- groups not as long as N: the expanded form's length error, after the
+;; first group's two effects, with the same message --
+(set c 0)
+(set E (try (update {r: (if (> v 0) (do (set c (+ c 1)) (+ (+ v N) (+ v N))) 0) from: u4 by: k}) (fn [e] e)))
+(at E 'code) -- 'length
+c -- 2
+(set c 0)
+(try (update {r: (if (> v 0) (do (set c (+ c 1)) (h (+ v N))) 0) from: u4 by: k}) (fn [e] e)) -- E
+c -- 2
+(set c 0)
+(try (update {r: (if (> v 0) (do (set c (+ c 1)) (g (+ v N))) 0) from: u4 by: k}) (fn [e] e)) -- E
+c -- 2
+
+;; -- a helper in a grouped condition: the expanded form's own error,
+;; message and all, after the same two effects --
+(set c 0)
+(set EC (try (update {r: (if (> (+ (+ v N) (+ v N)) 11) (do (set c (+ c 1)) v) 0) from: u4 by: k}) (fn [e] e)))
+(at EC 'code) -- 'length
+c -- 2
+(set c 0)
+(try (update {r: (if (> (g (+ v N)) 11) (do (set c (+ c 1)) v) 0) from: u4 by: k}) (fn [e] e)) -- EC
+c -- 2
+
+;; -- a second parameter read whole leaves the first read per row, and
+;; grouped, the first one's length error --
+(set xy (fn [x y] (+ x (sum y))))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (xy (+ v N) [1 2 3])) 0) from: u3}) 'r) -- [11 13 15]
+c -- 3
+(set c 0)
+(try (update {r: (if (> v 0) (do (set c (+ c 1)) (xy (+ v N) [1 2 3])) 0) from: u4 by: k}) (fn [e] e)) -- E
+c -- 2
+
+;; -- many elementwise builtins beside the call do not use up the helper
+;; calls read through --
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (+ v 1) (g (+ v N))) 0) from: u3}) 'r) -- [10 14 18]
+c -- 3
+
+;; -- an output beside the call binds nothing: still read through --
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (print "") (g (+ v N))) 0) from: u3}) 'r) -- [10 14 18]
+c -- 3
+
+;; -- inside the body: a let that rebinds a local to a value not read from
+;; the argument shadows it; helpers calling helpers are read through --
+(set sh (fn [x] (let y (+ x x)) (let y 5) (+ x y)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (sh (+ v N))) 0) from: u3}) 'r) -- [10 12 14]
+c -- 3
+(set gh (fn [x] (g (h x))))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (gh (+ v N))) 0) from: u3}) 'r) -- [20 28 36]
+c -- 3
+
+;; -- controls: the whole vector, as before --
+;; an aggregate of a derived local, or of a local bound after a shadow
+(set A (fn [x] (let y (+ x x)) (sum y)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (A (+ v N))) 0) from: u3}) 'r) -- [36 42 48]
+c -- 3
+(set A2 (fn [x] (let y 5) (let y (+ x x)) (sum y)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (A2 (+ v N))) 0) from: u3}) 'r) -- [36 42 48]
+c -- 3
+(set cn (fn [x] (count x)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cn (+ v N))) 0) from: u3}) 'r) -- [3 3 3]
+c -- 3
+(set dc (fn [x] (let y (+ x 1)) (count y)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (dc (+ v N))) 0) from: u3}) 'r) -- [3 3 3]
+c -- 3
+;; reverse, inline and in a helper; sum beside x; map
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (reverse (+ v N))) 0) from: u3}) 'r) -- (list [7 6 5] [8 7 6] [9 8 7])
+c -- 3
+(set rv (fn [x] (reverse x)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (rv (+ v N))) 0) from: u3}) 'r) -- (list [7 6 5] [8 7 6] [9 8 7])
+c -- 3
+(set sx (fn [x] (+ x (sum x))))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (sx (+ v N))) 0) from: u3}) 'r) -- (list [23 24 25] [27 28 29] [31 32 33])
+c -- 3
+(set mp (fn [x] (map (fn [y] (+ y 1)) x)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (mp (+ v N))) 0) from: u3}) 'r) -- (list [6 7 8] [7 8 9] [8 9 10])
+c -- 3
+;; a helper with an effect of its own
+(set st (fn [x] (set S2 x) (+ x x)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (st (+ v N))) 0) from: u3}) 'r) -- M
+c -- 3
+S2 -- [7 8 9]
+;; a helper reading the global itself whole, as written in place
+(set fr (fn [x] (+ x (reverse N))))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (fr (+ v N))) 0) from: u3}) 'r) -- (list [11 11 11] [12 12 12] [13 13 13])
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (+ (+ v N) (reverse N))) 0) from: u3}) 'r) -- (list [11 11 11] [12 12 12] [13 13 13])
+c -- 3
+;; a computed head, a lambda the update binds itself, a recursive helper,
+;; a parameter named as the vector
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) ((if 1 h g) (+ v N))) 0) from: u3}) 'r) -- M
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (let f (fn [x] (+ x x))) (f (+ v N))) 0) from: u3}) 'r) -- M
+c -- 3
+(set rh (fn [x] (if (> 0 1) (rh x) (+ x x))))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (rh (+ v N))) 0) from: u3}) 'r) -- M
+c -- 3
+(set hN (fn [N] (+ N N)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (hN (+ v N))) 0) from: u3}) 'r) -- M
+c -- 3
+;; and under by: on groups not as long as N, as before: no length error
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (hN (+ v N))) 0) from: u4 by: k}) 'r) -- M
+c -- 3
+;; h's body written in the update keeps its let: read whole, as before
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (let y (+ (+ v N) (+ v N))) (if (> y 1) y (+ v N))) 0) from: u3}) 'r) -- M
+c -- 3
+;; a set stores the whole vector
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (set S0 (+ v N)) v) 0) from: u3}) 'r) -- [1 2 3]
+c -- 3
+S0 -- [7 8 9]
+;; an arm that rebinds g before calling it: never read through
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (set g (fn [x] (sum x))) (g (+ v N))) 0) from: u3}) 'r) -- [18 21 24]
+c -- 3
+(set g (fn [x] (+ x x)))
+;; or a callback run by map that rebinds it
+(set swapg (fn [x] (set g (fn [z] (sum z))) x))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (map swapg [1 2]) (g (+ v N))) 0) from: u3}) 'r) -- [18 21 24]
+c -- 3
+(set g (fn [x] (+ x x)))
+;; or an eval that may
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (eval (parse "(set g (fn [z] (sum z)))")) (g (+ v N))) 0) from: u3}) 'r) -- [18 21 24]
+c -- 3
+(set g (fn [x] (+ x x)))
+;; a let of N in the update shadows the global
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (let N 100) (+ v N)) 0) from: u3}) 'r) -- [101 102 103]
+c -- 3
+N -- [4 5 6]
+
+;; -- a helper whose body reads a second global as long as the table: not
+;; read through, so no row reads its own cell of N beside the whole P;
+;; every name is read as before, in the condition, under where: and by:,
+;; and through a helper calling it --
+(set P [10 20 30])
+(set PW (list [15 26 37] [16 27 38] [17 28 39]))
+(set g2 (fn [x] (+ x P)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (g2 (+ v N))) 0) from: u3}) 'r) -- PW
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (g2 (+ v N))) 0) from: u3 by: k}) 'r) -- PW
+c -- 3
+(set c 0)
+(at (try (update {r: (if (> v 0) (do (set c (+ c 1)) (g2 (+ v N))) 0) from: u3 where: (> v 1)}) (fn [e] e)) 'code) -- 'type
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (g2 (+ v N))) 0) from: u4 by: k}) 'r) -- PW
+c -- 3
+(set c 0)
+(at (update {r: (if (> (g2 (+ v N)) 26) (do (set c (+ c 1)) v) 0) from: u3}) 'r) -- (list [0 0 1] [0 2 2] [0 3 3])
+c -- 3
+(set h2 (fn [x] (let y (+ x x)) (if (> y 1) (+ y P) x)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (h2 (+ v N))) 0) from: u3}) 'r) -- (list [20 32 44] [22 34 46] [24 36 48])
+c -- 3
+(set gg (fn [x] (g2 x)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (gg (+ v N))) 0) from: u3}) 'r) -- PW
+c -- 3
+;; P written in the update as well keeps its own row's cell, as before
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (+ (g2 (+ v N)) P)) 0) from: u3}) 'r) -- (list [25 36 47] [36 47 58] [47 58 69])
+c -- 3
+;; written in place, both are read per row
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (+ (+ v N) P)) 0) from: u3}) 'r) -- [15 27 39]
+c -- 3
+;; a helper reading only its argument, beside P in the update: per row
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (+ (g (+ v N)) P)) 0) from: u3}) 'r) -- [20 34 48]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (+ (g (+ v N)) P)) 0) from: u3 where: (> v 1)}) 'r) -- [0N 34 48]
+c -- 3
+
+;; -- a helper that reaches P through a helper it calls on another value:
+;; read as before too, and under by: no length error --
+(set gp (fn [x] (+ x (g2 0))))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (gp (+ v N))) 0) from: u3}) 'r) -- PW
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (gp (+ v N))) 0) from: u4 by: k}) 'r) -- PW
+c -- 3
+(set c 0)
+(at (try (update {r: (if (> v 0) (do (set c (+ c 1)) (gp (+ v N))) 0) from: u3 where: (> v 1)}) (fn [e] e)) 'code) -- 'type
+c -- 3
+;; -- names are bound in order and in their own function: a let after the
+;; read does not hide it, nor does a let of the caller, nor one in a `do`
+;; that has ended; a let before the read does --
+(set gl (fn [x] (let y (+ x P)) (let P 0) y))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (gl (+ v N))) 0) from: u3}) 'r) -- PW
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (gl (+ v N))) 0) from: u4 by: k}) 'r) -- PW
+c -- 3
+(set c 0)
+(at (try (update {r: (if (> v 0) (do (set c (+ c 1)) (gl (+ v N))) 0) from: u3 where: (> v 1)}) (fn [e] e)) 'code) -- 'type
+c -- 3
+(set gw (fn [x] (let P 5) (g2 x)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (gw (+ v N))) 0) from: u3}) 'r) -- PW
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (gw (+ v N))) 0) from: u4 by: k}) 'r) -- PW
+c -- 3
+(set c 0)
+(at (try (update {r: (if (> v 0) (do (set c (+ c 1)) (gw (+ v N))) 0) from: u3 where: (> v 1)}) (fn [e] e)) 'code) -- 'type
+c -- 3
+(set dq (fn [x] (do (let P 0) 1) (+ x P)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (dq (+ v N))) 0) from: u3}) 'r) -- PW
+c -- 3
+(set ps (fn [x] (let P 5) (+ x P)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (ps (+ v N))) 0) from: u3}) 'r) -- [10 12 14]
+c -- 3
+(set ps (fn [x] (do (let P 5) (+ x P))))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (ps (+ v N))) 0) from: u3}) 'r) -- [10 12 14]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (ps (+ v N))) 0) from: u3 where: (> v 1)}) 'r) -- [0N 12 14]
+c -- 3
+(set c 0)
+(try (update {r: (if (> v 0) (do (set c (+ c 1)) (ps (+ v N))) 0) from: u4 by: k}) (fn [e] e)) -- E
+c -- 2
+;; -- a global the update replaces before the call: read as before,
+;; directly, through a helper called on another value, and by a let --
+(set P 1)
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (set P [10 20 30]) (g2 (+ v N))) 0) from: u3}) 'r) -- PW
+c -- 3
+(set P 1)
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (set P [10 20 30]) (g2 (+ v N))) 0) from: u4 by: k}) 'r) -- PW
+c -- 3
+(set P 1)
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (set P [10 20 30]) (gp (+ v N))) 0) from: u3}) 'r) -- PW
+c -- 3
+(set P 1)
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (set P [10 20 30]) (gp (+ v N))) 0) from: u4 by: k}) 'r) -- PW
+c -- 3
+(set P 1)
+(set c 0)
+(at (try (update {r: (if (> v 0) (do (set c (+ c 1)) (set P [10 20 30]) (g2 (+ v N))) 0) from: u3 where: (> v 1)}) (fn [e] e)) 'code) -- 'type
+c -- 3
+(set P 1)
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (let P [10 20 30]) (g2 (+ v N))) 0) from: u3}) 'r) -- (list [6 7 8] [7 8 9] [8 9 10])
+c -- 3
+;; a dictionary holding the helper is replaced with it
+(set ns (dict [f] (list (fn [x] (+ x x)))))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (set ns (dict [f] (list (fn [x] (sum x))))) (ns.f (+ v N))) 0) from: u3}) 'r) -- [18 21 24]
+c -- 3
+;; a global holding a single value the update leaves alone: per row
+(set P 1)
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (g2 (+ v N))) 0) from: u3}) 'r) -- [6 8 10]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (gp (+ v N))) 0) from: u3}) 'r) -- [6 8 10]
+c -- 3
+;; -- a skipped arm runs nothing, whatever the helper reads --
+(set P [10 20 30])
+(set c 0)
+(at (update {r: (if (> v 9) (do (set c (+ c 1)) (gp (+ v N))) 0) from: u3}) 'r) -- [0 0 0]
+c -- 0
+;; -- the bounds: helpers eight deep, 256 calls and 32 names are read
+;; through; one more reads the whole vector --
+(set W1 (list [6 7 8] [7 8 9] [8 9 10]))
+(set w1 (fn [x] (+ x 1)))
+(set w2 (fn [x] (w1 x)))
+(set w3 (fn [x] (w2 x)))
+(set w4 (fn [x] (w3 x)))
+(set w5 (fn [x] (w4 x)))
+(set w6 (fn [x] (w5 x)))
+(set w7 (fn [x] (w6 x)))
+(set w8 (fn [x] (w7 x)))
+(set w9 (fn [x] (w8 x)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (w8 (+ v N))) 0) from: u3}) 'r) -- [6 8 10]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (w9 (+ v N))) 0) from: u3}) 'r) -- W1
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (w1 (+ v N))) 0) from: u3}) 'r) -- [6 8 10]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (g 0) (w1 (+ v N))) 0) from: u3}) 'r) -- W1
+c -- 3
+(set n32 (fn [x] (let a0 x) (let a1 x) (let a2 x) (let a3 x) (let a4 x) (let a5 x) (let a6 x) (let a7 x) (let a8 x) (let a9 x) (let a10 x) (let a11 x) (let a12 x) (let a13 x) (let a14 x) (let a15 x) (let a16 x) (let a17 x) (let a18 x) (let a19 x) (let a20 x) (let a21 x) (let a22 x) (let a23 x) (let a24 x) (let a25 x) (let a26 x) (let a27 x) (let a28 x) (let a29 x) (let a30 x) (+ x 1)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (n32 (+ v N))) 0) from: u3}) 'r) -- [6 8 10]
+c -- 3
+(set n33 (fn [x] (let a0 x) (let a1 x) (let a2 x) (let a3 x) (let a4 x) (let a5 x) (let a6 x) (let a7 x) (let a8 x) (let a9 x) (let a10 x) (let a11 x) (let a12 x) (let a13 x) (let a14 x) (let a15 x) (let a16 x) (let a17 x) (let a18 x) (let a19 x) (let a20 x) (let a21 x) (let a22 x) (let a23 x) (let a24 x) (let a25 x) (let a26 x) (let a27 x) (let a28 x) (let a29 x) (let a30 x) (let a31 x) (+ x 1)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (n33 (+ v N))) 0) from: u3}) 'r) -- W1
+c -- 3
+
+;; -- a let of the helper's name, or of a name it reads, in a nested do, an
+;; if or an argument: the local is what the update calls, as before --
+(set P [10 20 30])
+(set RV (list [7 6 5] [8 7 6] [9 8 7]))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (do (let g sum) (g (+ v N)))) 0) from: u3}) 'r) -- [18 21 24]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (do (let g sum) (g (+ v N)))) 0) from: u3 by: k}) 'r) -- [18 21 24]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (do (let g sum) (g (+ v N)))) 0) from: u4 by: k}) 'r) -- [18 21 24]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (do (let g sum) (g (+ v N)))) 0) from: u3 where: (> v 1)}) 'r) -- [0N 21 24]
+c -- 2
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (if 1 (let g sum) 0) (g (+ v N))) 0) from: u3}) 'r) -- [18 21 24]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (if 1 (let g sum) 0) (g (+ v N))) 0) from: u4 by: k}) 'r) -- [18 21 24]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (if 1 (let g sum) 0) (g (+ v N))) 0) from: u3 where: (> v 1)}) 'r) -- [0N 21 24]
+c -- 2
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (+ 0 (do (let g sum) (g (+ v N))))) 0) from: u3}) 'r) -- [18 21 24]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (+ 0 (do (let g sum) (g (+ v N))))) 0) from: u4 by: k}) 'r) -- [18 21 24]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (+ 0 (do (let g sum) (g (+ v N))))) 0) from: u3 where: (> v 1)}) 'r) -- [0N 21 24]
+c -- 2
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (do (let g reverse) (g (+ v N)))) 0) from: u4 by: k}) 'r) -- RV
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (do (let g (fn [x] (+ x P))) (g (+ v N)))) 0) from: u3}) 'r) -- PW
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (do (let + -) (g (+ v N)))) 0) from: u3}) 'r) -- (list [-6 -8 -10] [-4 -6 -8] [-2 -4 -6])
+c -- 3
+(set c 0)
+(at (update {r: (if (> (do (let g sum) (g (+ v N))) 20) (do (set c (+ c 1)) v) 0) from: u3}) 'r) -- [1 2 3]
+c -- 1
+;; a let of another name changes nothing
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (do (let z 3) (g (+ v N)))) 0) from: u3}) 'r) -- [10 14 18]
+c -- 3
+
+;; -- an argument the helper drops, or reads in one arm of an if only,
+;; raises no length error: the call answers as before --
+(set Q [1 2])
+(set seven (fn [x] 7))
+(set un (fn [x] (let y (+ x x)) 7))
+(set nx (fn [x] (seven (g x))))
+(set cx (fn [x y] (if (> y 5) x 0)))
+(set cy (fn [x y] (if (> y 1) x 0)))
+(set sm (fn [x y] (if (> (sum y) 0) 1 x)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (seven (+ v N))) 0) from: u4 by: k}) 'r) -- [7 7 7]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (seven (+ v Q))) 0) from: u3}) 'r) -- [7 7 7]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (seven (+ v Q))) 0) from: u3 where: (> v 1)}) 'r) -- [0N 7 7]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (un (+ v N))) 0) from: u4 by: k}) 'r) -- [7 7 7]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (+ (nx (+ v N)) 1)) 0) from: u4 by: k}) 'r) -- [8 8 8]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cx (+ v N) v)) 0) from: u4 by: k}) 'r) -- [0 0 0]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (sm (+ v N) [1 2])) 0) from: u3 where: (> v 1)}) 'r) -- [0N 1 1]
+c -- 2
+(set c 0)
+(at (update {r: (if (> (cx (+ v N) v) 11) (do (set c (+ c 1)) v) 0) from: u4 by: k}) 'r) -- [0 0 0]
+c -- 0
+;; read by some rows: per row over the whole table, whole over groups, also
+;; when a group is as long as the vector by chance
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cy (+ v N) v)) 0) from: u3 by: k}) 'r) -- [0 7 9]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cy (+ v N) v)) 0) from: u4 by: k}) 'r) -- (list 0 [6 7 8] [7 8 9])
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cy (+ v Q) v)) 0) from: u4 by: k}) 'r) -- (list 0 [3 4] [4 5])
+c -- 3
+;; a vector as long as the table over the rows a where: keeps (an
+;; aggregate in the helper): the error as before
+(set c 0)
+(at (try (update {r: (if (> v 0) (do (set c (+ c 1)) (xy (+ v N) [1 2 3])) 0) from: u3 where: (> v 1)}) (fn [e] e)) 'code) -- 'type
+c -- 2
+;; a vector the update reads whole elsewhere is whole in the helper too
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (set S0 (+ v N)) (g (+ v N))) 0) from: u4 by: k}) 'r) -- M
+c -- 3
+;; nor is one of the kept rows' length by chance read per row there
+(set c 0)
+(at (try (update {r: (if (> v 0) (do (set c (+ c 1)) (xy (+ v Q) [1 2 3])) 0) from: u3 where: (> v 1)}) (fn [e] e)) 'code) -- 'type
+c -- 2
+;; an if of a constant test, its arms both reading: as inline
+(set ct (fn [x] (+ (if (> 1 6) x x) 6)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (ct (+ v Q))) 0) from: u3}) 'r) -- (list [8 9] [9 10] [10 11])
+c -- 3
+;; so is a helper's test of the vector alone, which reads no row's value
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (h N)) 0) from: u4 by: k}) 'r) -- (list [8 10 12] [8 10 12] [8 10 12])
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (if (> (+ N N) 1) (+ N N) N)) 0) from: u4 by: k}) 'r) -- (list [8 10 12] [8 10 12] [8 10 12])
+c -- 3
+;; -- read by every row: the inline length error, also for a vector or a
+;; literal of another length than the table --
+(set c 0)
+(set EQ (try (update {r: (if (> v 0) (do (set c (+ c 1)) (+ (+ v Q) (+ v Q))) 0) from: u3}) (fn [e] e)))
+(at EQ 'code) -- 'length
+c -- 3
+(set c 0)
+(try (update {r: (if (> v 0) (do (set c (+ c 1)) (g (+ v Q))) 0) from: u3}) (fn [e] e)) -- EQ
+c -- 3
+(set c 0)
+(try (update {r: (if (> v 0) (do (set c (+ c 1)) (g (+ v [1 2]))) 0) from: u3}) (fn [e] e)) -- EQ
+c -- 3
+;; the workaround: a let in the update keeps the whole vector
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (let w (+ v N)) (g w)) 0) from: u4 by: k}) 'r) -- M
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (let w (+ v Q)) (g w)) 0) from: u3}) 'r) -- (list [4 6] [6 8] [8 10])
+c -- 3
+
+;; -- an `if` in a helper whose test reads only N is not per row, though
+;; another argument reads a column: no row is certain to read x, so groups
+;; and tables not as long as N read it whole, as before and as written in
+;; place, (if (> N 1) (+ v N) 0); inside another helper, in the update's
+;; test, and when the arm never returns x too --
+(set u6 (table [v k] (list [1 2 3 4 5 6] [0 0 0 0 0 0])))
+(set CL (list [5 6 7] [6 7 8] [7 8 9]))
+(set cl (fn [x lo] (if (> lo 1) x 0)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cl (+ v N) N)) 0) from: u4 by: k}) 'r) -- CL
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (if (> N 1) (+ v N) 0)) 0) from: u4 by: k}) 'r) -- CL
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cl (+ v N) N)) 0) from: u6}) 'r) -- (list [5 6 7] [6 7 8] [7 8 9] [8 9 10] [9 10 11] [10 11 12])
+c -- 6
+(set wcl (fn [x y] (cl x y)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (wcl (+ v N) N)) 0) from: u4 by: k}) 'r) -- CL
+c -- 3
+(set c 0)
+(at (update {r: (if (> (cl (+ v N) N) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) 'r) -- (list [0 0 1] [0 2 2] [3 3 3])
+c -- 3
+(set cl0 (fn [x lo] (if (> lo 1) 7 0)))
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cl0 (+ v N) N)) 0) from: u4 by: k}) 'r) -- (list [7 7 7] [7 7 7] [7 7 7])
+c -- 3
+;; on a table as long as N each row reads its own cell
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cl (+ v N) N)) 0) from: u3 by: k}) 'r) -- [5 7 9]
+c -- 3
+(set c 0)
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cl (+ v N) N)) 0) from: u3 where: (> v 1)}) 'r) -- [0N 7 9]
+c -- 3
+
+;; -- a test that reads a column only by an argument the helper drops is
+;; not per row, as (> (* N 2) 6) written in place is not: no length error
+;; on groups or a table not as long as N --
+(set f (fn [x y] (let z y) x))
+(set c 0)
+(at (update {r: (if (> (f (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) 'r) -- (list [1 1 1] [2 2 2] [3 3 3])
+c -- 3
+(set c 0)
+(at (update {r: (if (> (* N 2) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) 'r) -- (list [1 1 1] [2 2 2] [3 3 3])
+c -- 3
+(set c 0)
+(at (update {r: (if (> (f (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) 0) from: u6}) 'r) -- (list [1 1 1] [2 2 2] [3 3 3] [4 4 4] [5 5 5] [6 6 6])
+c -- 6
+(set c 0)
+(at (update {r: (if (> (f (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) 0) from: u3}) 'r) -- [1 2 3]
+c -- 3
+;; a helper whose value reads the column, or a second test that reads one,
+;; is per row: the length error of the form written in place
+(set fs (fn [x y] (+ x y)))
+(set c 0)
+(set EF (try (update {r: (if (> (+ (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) (fn [e] e)))
+(at EF 'code) -- 'length
+c -- 2
+(set c 0)
+(try (update {r: (if (> (fs (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) (fn [e] e)) -- EF
+c -- 2
+(set c 0)
+(set EM (try (update {r: (if (> (* N 2) 6) (do (set c (+ c 1)) v) (> v 1) 5 0) from: u4 by: k}) (fn [e] e)))
+(at EM 'code) -- 'length
+c -- 2
+(set c 0)
+(try (update {r: (if (> (f (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) (> v 1) 5 0) from: u4 by: k}) (fn [e] e)) -- EM
+c -- 2

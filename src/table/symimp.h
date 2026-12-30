@@ -44,8 +44,16 @@
 typedef struct ray_symimp_s ray_symimp_t;
 
 /* Create (truncating) the symbol file at `path`.  `count` receives the
- * number of entries as they are added. */
-ray_symimp_t* ray_symimp_create(const char* path, _Atomic(int64_t)* count);
+ * number of entries as they are added.  `bytes`: an upper bound on the
+ * file's bytes, which its first mapping covers (at least 1 MiB); 0 when
+ * none is known, then 1 GiB.  A file that outgrows its mapping is mapped
+ * again, 4 times as large, so a bound that falls short (an input's sizes
+ * that were wrong) costs a mapping, not the import. */
+ray_symimp_t* ray_symimp_create(const char* path, _Atomic(int64_t)* count, int64_t bytes);
+/* Whether opening, growing or mapping the file has failed: a failed
+ * intern, add or reservation was then the file's (an `io` error), not an
+ * allocation's. */
+bool ray_symimp_io_failed(const ray_symimp_t* m);
 /* Position of each string, adding the new ones; thread-safe.  hashes[i] is
  * ray_hash_bytes of strs[i], all 64 bits (shard, home slot and tag come
  * from separate bits).  False on allocation or file growth failure. */
@@ -87,6 +95,7 @@ typedef struct ray_symimp_stats_s {
     int64_t rec_bytes;   /* the file's records and header */
     int64_t tab_bytes;   /* the shard tables */
     int64_t off_bytes;   /* the record offsets */
+    int64_t map_bytes;   /* the file's mappings, the earlier ones kept included */
 } ray_symimp_stats_t;
 void ray_symimp_stats(ray_symimp_t* m, ray_symimp_stats_t* out);
 /* The shard tables' bytes now: none from the first ray_symimp_reserve on
@@ -112,12 +121,6 @@ bool ray_symimp_write(ray_symimp_t* m, int64_t off, const void* buf, size_t n);
 /* Start writing back file bytes [off, off + len): records the caller has
  * written, ray_symimp_sync covering everything reserved at once. */
 void ray_symimp_writeback(ray_symimp_t* m, int64_t off, int64_t len);
-/* Positions [lo, hi) hold their final records, written (a caller's
- * reserved run, or part of it, continuing the part reported before): the
- * hashes of their index blocks are taken now, from the pages just written,
- * for the file's hash sidecar.  Not reporting a run only leaves its blocks
- * to be read when the file is finished.  Thread-safe. */
-void ray_symimp_final(ray_symimp_t* m, int64_t lo, int64_t hi);
 /* Record `pos` of the file, written: its bytes (in the mapping) and length,
  * and the offset of its length prefix. */
 const char* ray_symimp_get(const ray_symimp_t* m, int64_t pos, uint32_t* len);

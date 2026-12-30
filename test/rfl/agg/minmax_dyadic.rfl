@@ -88,6 +88,17 @@
 (min [1.5 0Nf 2.5] 2.0) -- [1.5 0Nf 2.0]
 (max [1.5 0Nf 2.5] 2.0) -- [2.0 2.0 2.5]
 (max [0Nf 0Nf] [0Nf 1.0]) -- [0Nf 1.0]
+;; a long vector maps over the pool: each cell as the cell-wise if, and a
+;; null in the last task's cells still flags the result
+(set mw (if (== 0 (% (til 300000) 7)) 0Nl (% (* (til 300000) 13) 11)))
+(set ml (if (== (til 300000) 299999) 0Nl (til 300000)))
+(min mw 5) -- (if (nil? mw) 0Nl (if (< mw 5) mw 5))
+(max mw 5) -- (if (nil? mw) 5 (if (> mw 5) mw 5))
+(sum (nil? (min mw 5))) -- (sum (nil? mw))
+(sum (nil? (min ml 5))) -- 1
+(sum (nil? (min (as 'F64 ml) 5.0))) -- 1
+(min (as 'F64 mw) 5.0) -- (if (nil? mw) 0Nf (if (< mw 5) (as 'F64 mw) 5.0))
+(max mw (reverse mw)) -- (if (nil? mw) (reverse mw) (if (nil? (reverse mw)) mw (if (> mw (reverse mw)) mw (reverse mw))))
 (min [1.5 0Nf 2.5] 2) -- [1.5 0Nf 2.0]
 (max [1 0Nl 3] 2.5) -- (max (list 1 0Nl 3) 2.5)
 (max [1 0Nl 3] 2.5) -- [2.5 2.5 3.0]

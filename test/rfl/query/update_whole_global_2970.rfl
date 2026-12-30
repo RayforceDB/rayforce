@@ -1,0 +1,39 @@
+;; An elementwise call inside a whole-vector consumer must not make V
+;; a row binding in an effectful update (#2970, #2992).
+(set T (table [n x] (list [1 2 3 4] [10 20 30 40])))
+(set V [1 2 3 4])
+(set c 0)
+(at (update {r: (if (> x 15) (do (set c (+ c 1)) (at (reverse (+ V 0)) 0)) 0) from: T}) 'r) -- [0 4 4 4]
+c -- 3
+;; where masks the output after the arm runs for all three matching x.
+(set c 0)
+(at (update {r: (if (> x 15) (do (set c (+ c 1)) (at (reverse (+ V 0)) 0)) 0) from: T where: (> n 2)}) 'r) -- [0Nl 0Nl 4 4]
+c -- 3
+
+;; The binding stores the whole result, even if the other arm reads V
+;; elementwise. Each subsequent assignment sees the previous whole W.
+(set W 0)
+(at (update {r: (if (> n 2) (set W (* V 2)) (+ V 100)) from: T}) 'r) -- (list [101 102 103 104] [101 102 103 104] [2 4 6 8] [2 4 6 8])
+W -- [2 4 6 8]
+(set W [0 0 0 0])
+(at (update {r: (if (> n 2) (set W (+ W V)) 0) from: T}) 'r) -- (list 0 0 [1 2 3 4] [2 4 6 8])
+W -- [2 4 6 8]
+
+;; A local binding also needs its entire right-hand side.
+(set c 0)
+(at (update {r: (if (> n 2) (do (set c (+ c 1)) (let tmp (* V 2)) (at tmp 0)) 0) from: T}) 'r) -- [0 0 2 2]
+c -- 2
+
+;; The ninth row binding must not fall through to a whole-vector read.
+(set V1 [1 2 3 4])
+(set V2 [1 2 3 4])
+(set V3 [1 2 3 4])
+(set V4 [1 2 3 4])
+(set V5 [1 2 3 4])
+(set V6 [1 2 3 4])
+(set V7 [1 2 3 4])
+(set V8 [1 2 3 4])
+(set V9 [10 20 30 40])
+(set c 0)
+(at (update {r: (if (> n 1) (do (set c (+ c 1)) (+ (+ (+ V1 V2) (+ V3 V4)) (+ (+ V5 V6) (+ V7 (+ V8 V9))))) 0) from: T}) 'r) -- [0 36 54 72]
+c -- 3

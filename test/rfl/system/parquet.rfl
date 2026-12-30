@@ -154,6 +154,57 @@
 (all (== (as 'STR (at pq-typed-result 's)) (at (.parquet.read {columns: [s] range: {column: x min: 4999 max: 39012}} "test/data/parquet/row-groups.parquet") 's))) -- true
 (sum (at (select {from: pq-typed-source n: (count s) where: (and (>= x 4999) (< y 100000))}) 'n)) -- 29156
 (count (select {from: pq-typed-source by: s n: (count x)})) -- 44009
+;; A verb that selects rows reads a .parquet.scan source as the table it
+;; stands for, as over .parquet.read of the same file.  It once saw the
+;; descriptor dict: take past its one key was refused as a duplicate key
+;; `.parquet.source`, first answered the path.
+(take pqs 5) -- (take pq 5)
+(take pqs -3) -- (take pq -3)
+(take pqs 40) -- (take pq 40)
+(take pqs [16 5]) -- (take pq [16 5])
+(drop pqs 15) -- (drop pq 15)
+(drop pqs -15) -- (drop pq -15)
+(at pqs [0 3 17]) -- (at pq [0 3 17])
+(at pqs 0) -- (at pq 0)
+(at pqs (list 0 1)) -- (at pq (list 0 1))
+(at pqs 0.0) !- type
+(at pqs true) !- type
+(first pqs) -- (first pq)
+(last pqs) -- (last pq)
+(count pqs) -- 18
+(count pq-groups) -- 44009
+(filter pqs (> (at pq 'x) 4)) -- (filter pq (> (at pq 'x) 4))
+(reverse pqs) -- (reverse pq)
+(distinct pqs) -- (distinct pq)
+(xasc pqs 'x) -- (xasc pq 'x)
+(xdesc pqs 'x) -- (xdesc pq 'x)
+;; By symbol the descriptor is still the dict it is.
+(at pqs '.parquet.source) -- "test/data/parquet/flat-1-v2.parquet"
+(type (key pqs)) -- 'SYM
+;; A descriptor written out by hand is a source as the scan's own is.
+(count {.parquet.source: "test/data/parquet/flat-1-v2.parquet" .parquet.options: {strict: true}}) -- 18
+(select {from: pqs take: 5}) -- (select {from: pq take: 5})
+(select {from: pqs where: (> x 4) take: -2}) -- (select {from: pq where: (> x 4) take: -2})
+(take pq-groups 3) -- (take pq-groups-eager 3)
+(at pq-groups [0 30000 44008]) -- (at pq-groups-eager [0 30000 44008])
+(take (.parquet.scan {types: [UNIX_DATE UNIX_SECONDS SYM]} "test/data/parquet/unix.parquet") 4) -- (take pq-typed 4)
+(take (.parquet.scan "missing-rayforce.parquet") 5) !- io
+;; Any other dict is the dict it is: a third key, no .parquet.source key,
+;; or one whose value is no path, as a grouping over values that hold the
+;; symbol makes (with symbol keys, or LIST keys over a list).
+(count (group ['.parquet.source 'a])) -- 2
+(value (take (group ['.parquet.source 'a]) 1)) -- (value (take (group ['b 'a]) 1))
+(type (key (group (list '.parquet.source 1)))) -- 'LIST
+(count (group (list '.parquet.source 1))) -- 2
+(count {.parquet.source: 5}) -- 1
+(value (take (group (list '.parquet.source 1)) 1)) -- (value (take (group (list 'b 1)) 1))
+(count {a: 1}) -- 1
+(count {a: 1 b: 2}) -- 2
+(count {.parquet.options: {strict: true} b: 2}) -- 2
+(count {.parquet.source: "test/data/parquet/flat-1-v2.parquet" a: 1 b: 2}) -- 3
+(count (dict [1 2] (list "test/data/parquet/flat-1-v2.parquet" 3))) -- 2
+(take {a: 1 b: 2} 1) -- {a: 1}
+(first {a: 1 b: 2}) !- type
 (type (at (.parquet.read {types: [I32 I64 SYM] columns: [s] range: {column: x min: 10 max: 19}} "test/data/parquet/row-groups.parquet") 's)) -- 'SYM
 (.parquet.read {types: [I32]} "test/data/parquet/unix.parquet") !- parquet
 (.parquet.scan {columns: [s]} "test/data/parquet/unix.parquet") !- parquet
@@ -230,6 +281,30 @@
 (.parquet.splayed {types: [I32 I64 SYM]} "test/data/parquet/row-groups.parquet" "/tmp/rfl_pq_rep_d") -- 44009
 (all (== (as 'STR (at (.db.splayed.get "/tmp/rfl_pq_rep_c") 's)) (as 'STR (at (.db.splayed.get "/tmp/rfl_pq_rep_d") 's)))) -- true
 (.sys.exec "rm -rf /tmp/rfl_pq_rep_a /tmp/rfl_pq_rep_b /tmp/rfl_pq_rep_c /tmp/rfl_pq_rep_d") -- 0
+;; With no symfile option each SYM column gets a symbol file of its own,
+;; uncompressed under compress: true too.  An append and a live insert add
+;; their new strings through it; the rows already there keep theirs.
+(.sys.exec "rm -rf /tmp/rfl_pq_col /tmp/rfl_pq_col_s") -- 0
+(.parquet.splayed {types: [I32 I64 SYM] compress: true} "test/data/parquet/row-groups.parquet" "/tmp/rfl_pq_col") -- 44009
+(.sys.exec "cd /tmp/rfl_pq_col && test -f .s.sym && test ! -e .sym && [ $(head -c 4 .s.sym) = STRL ]") -- 0
+(set pq-col-src (at (.parquet.read "test/data/parquet/row-groups.parquet") 's))
+(all (== (as 'STR (at (.db.splayed.get "/tmp/rfl_pq_col") 's)) pq-col-src)) -- true
+(.db.splayed.append "/tmp/rfl_pq_col" (table [x y s] (list (as 'I32 [7 8]) [70 80] ['pq_new 'pq_new])))
+(set pqc (.db.splayed.get "/tmp/rfl_pq_col"))
+(count pqc) -- 44011
+(.sys.exec "test -z \"$(find /tmp/rfl_pq_col -name .sym)\"") -- 0
+(count (select {from: pqc where: (== s 'pq_new)})) -- 2
+(count (select {from: pqc where: (like s "pq_n*")})) -- 2
+(all (== (as 'STR (at (at pqc 's) (til 44009))) pq-col-src)) -- true
+(insert 'pqc (list (as 'I32 [9]) [90] ['pq_ins]))
+(count (select {from: pqc where: (like s "pq_*")})) -- 3
+(.db.splayed.set "/tmp/rfl_pq_col_s" pqc)
+(set pqs (.db.splayed.get "/tmp/rfl_pq_col_s"))
+(at (at pqs 's) [44009 44010 44011]) -- ['pq_new 'pq_new 'pq_ins]
+(all (== (as 'STR (at (at pqs 's) (til 44009))) pq-col-src)) -- true
+(set pqc 0)
+(set pqs 0)
+(.sys.exec "rm -rf /tmp/rfl_pq_col /tmp/rfl_pq_col_s") -- 0
 (.sys.exec "rm -rf /tmp/rfl_parquet_rows /tmp/rfl_parquet_strict /tmp/rfl_parquet_strict.parquet-partial")
 (.parquet.parted {rows: 3} "test/data/parquet/flat-1-v2.parquet" "/tmp/rfl_parquet_rows" 'hits) -- 18
 (count (.db.parted.get "/tmp/rfl_parquet_rows" 'hits)) -- 18

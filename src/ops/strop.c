@@ -71,6 +71,12 @@ static ray_t* strlen_vec(ray_t* x) {
     ray_t* out = ray_vec_new(RAY_I64, n);
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     out->len = n;
+    /* a SYM vector's lengths come from its domain's record index, in
+     * parallel, no string read and no atom made (ray_sym_strlen_into) */
+    if (x->type == RAY_SYM) {
+        ray_sym_strlen_into(x, out);
+        return out;
+    }
     int64_t* dst = (int64_t*)ray_data(out);
     for (int64_t i = 0; i < n; i++) {
         if (ray_vec_is_null(x, i)) {
@@ -127,6 +133,11 @@ static ray_t* strlen_parted(ray_t* x) {
     for (int64_t s = 0; s < x->len; s++) {
         ray_t* seg = segs[s];
         if (!seg || RAY_IS_ERR(seg)) continue;
+        if (seg->type == RAY_SYM) {
+            if (ray_sym_strlen_to(seg, dst + off)) out->attrs |= RAY_ATTR_HAS_NULLS;
+            off += seg->len;
+            continue;
+        }
         for (int64_t i = 0; i < seg->len; i++) {
             if (ray_vec_is_null(seg, i)) {
                 dst[off] = NULL_I64;

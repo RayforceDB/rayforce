@@ -1,0 +1,14 @@
+;; @requires: posix  (runs ./rayforce through a POSIX shell via .sys.exec)
+;; "did you mean" hints are for a person at a terminal (#3084): a pipe and a
+;; script print an undefined name's error exactly as before, and the error a
+;; program reads is unchanged.  The hints themselves need a pty and are in
+;; test/test_repl.c (repl/pty/name_hint).
+(.sys.exec "rm -rf /tmp/rftest_name_hints; mkdir -p /tmp/rftest_name_hints") -- 0
+(.sys.exec "for n in cor mean shift keys join index evla; do echo \"error: name: '$n' undefined\"; done > /tmp/rftest_name_hints/want") -- 0
+(.sys.exec "printf 'cor\\nmean\\nshift\\nkeys\\njoin\\nindex\\nevla\\n' | ./rayforce > /tmp/rftest_name_hints/pipe 2>&1; cmp /tmp/rftest_name_hints/want /tmp/rftest_name_hints/pipe") -- 0
+(write "/tmp/rftest_name_hints/s.rfl" "mean\n")
+(.sys.exec "./rayforce -f /tmp/rftest_name_hints/s.rfl > /tmp/rftest_name_hints/script 2>&1; test $? -eq 1 && grep -F -q \"'mean' undefined\" /tmp/rftest_name_hints/script && ! grep -q hint /tmp/rftest_name_hints/script") -- 0
+(.sys.exec "rm -rf /tmp/rftest_name_hints") -- 0
+(try (evla 1) (fn [e] (at e 'msg))) -- "'evla' undefined"
+mean !- name
+(count (.repl.complete "cor")) -- 0

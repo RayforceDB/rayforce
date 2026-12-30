@@ -1,0 +1,96 @@
+;; A keyless select of an `if` over aggregates computes an aggregate the
+;; `if` reaches only past its first test, in an arm or a later test, only
+;; when the `if` gets to it, as the direct call and the filtered select do
+;; (#2971).  It computed every aggregate first, so a skipped arm's (sum s)
+;; over a SYM column raised `type`.
+(set T (table [i s] (list [3 1 4 1] ['p 'q 'p 'q])))
+
+;; the direct call and the filtered select, the controls
+(if (> (sum [3 1 4 1]) 50) (+ (sum ['p 'q 'p 'q]) (sum [1 2])) (+ [1 2] 1)) -- [2 3]
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: T where: (> i 0)}) 'r) -- [2 3]
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: T where: (> i 1)}) 'r) -- [2 3]
+
+;; the arm not taken is not computed; the arm taken still raises
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: T}) 'r) -- [2 3]
+(at (select {r: (if (> (sum i) 8) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: T}) 'r) !- type
+(at (select {r: (if (> (sum i) 8) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: T where: (> i 0)}) 'r) !- type
+(at (select {r: (if (> (sum i) 8) (+ (sum i) (sum [1 2])) (+ [1 2] 1)) from: T}) 'r) -- [12]
+(at (select {r: (if (> (sum s) 8) (+ (sum i) (sum [1 2])) (+ [1 2] 1)) from: T}) 'r) !- type
+
+;; nested in arithmetic, and an if in an arm
+(at (select {r: (+ 1 (if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1))) from: T}) 'r) -- [3 4]
+(at (select {r: (+ (sum [1 2]) (if (> (sum i) 50) (sum s) (if (> (sum i) 5) (sum i) (sum s)))) from: T}) 'r) -- [12]
+(at (select {r: (+ [1 2] (if (> (sum i) 50) (+ (sum s) (sum [1 2])) (sum i))) from: T}) 'r) -- [10 11]
+
+;; a scalar arm, a vector arm, no else arm: as the direct call
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum [1 2])) 5) from: T}) 'r) -- [5]
+(at (select {r: (if (> (sum i) 8) (+ (sum s) (sum [1 2])) 5) from: T}) 'r) !- type
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum [1 2])) [7 8]) from: T}) 'r) -- [7 8]
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum [1 2]))) from: T}) 'r) -- [0]
+(at (select {r: (if (- (sum i) 9) (+ 1 (sum [1 2])) 2) from: T}) 'r) -- [2]
+(at (select {r: (if (- (sum i) 8) (+ 1 (sum [1 2])) 2) from: T}) 'r) -- [4]
+
+;; a chain: a later test runs only when the earlier ones fail
+(at (select {r: (if (> (sum i) 5) (+ 1 (sum [1 2])) (> (sum s) 1) 7 8) from: T}) 'r) -- [4]
+(at (select {r: (if (> (sum i) 50) (+ 1 (sum [1 2])) (> (sum s) 1) 7 8) from: T}) 'r) !- type
+(at (select {r: (if (> (sum i) 50) (sum s) (> (sum i) 5) (+ (sum i) (sum [1 2])) (sum s)) from: T}) 'r) -- [12]
+(at (select {r: (if (> (sum i) 50) (sum s) (> (sum i) 8) (+ (sum s) (sum [1 2])) 0) from: T}) 'r) !- type
+
+;; a test that names an earlier output reads its value
+(at (select {a: (sum i) r: (if (> a 50) (+ (sum s) (sum [1 2])) 7) from: T}) 'r) -- [7]
+(at (select {a: (sum i) r: (if (> a 50) (+ (sum s) (sum [1 2])) (+ a 1)) from: T}) 'r) -- [10]
+(at (select {a: (sum i) r: (if (> a 5) (+ (sum s) (sum [1 2])) 7) from: T}) 'r) !- type
+
+;; an answer keeps the arms' types together, as before
+(at (select {r: (if (> (sum i) 5) 7 (avg [1 2])) from: T}) 'r) -- [7.0]
+
+;; take:, a where: that keeps no row, as before
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: T take: 1}) 'r) -- [2]
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: T where: (> i 9)}) 'r) -- [2 3]
+(at (select {r: (if (> (count i) 0) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: T where: (> i 9)}) 'r) -- [2 3]
+(at (select {r: (if (> (sum i) 1) (+ (sum i) (sum [1 2])) (sum s)) from: T where: (> i 3)}) 'r) -- [7]
+
+;; a test that reads a row is per row, as before
+(at (select {r: (if (> i 2) 1 0) from: T}) 'r) -- [1 0 1 0]
+(at (select {r: (if (> i 2) (+ (sum s) (sum [1 2])) 0) from: T}) 'r) !- type
+
+;; the test runs once, and so does the where:; an arm's effect runs only
+;; when it is taken
+(set n 0)
+(set f (fn [x] (set n (+ n 1)) x))
+(at (select {r: (if (> (sum (f i)) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: T}) 'r) -- [2 3]
+n -- 1
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: T where: (f (> i 0))}) 'r) -- [2 3]
+n -- 2
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: T where: (do (set n (+ n 1)) (> i 0))}) 'r) -- [2 3]
+n -- 3
+(at (select {r: (if (> (sum i) 50) (+ (sum (f s)) (sum [1 2])) (+ [1 2] 1)) from: T}) 'r) -- [2 3]
+n -- 3
+(at (select {r: (if (> (sum i) 5) (+ (sum (f i)) (sum [1 2])) (+ [1 2] 1)) from: T}) 'r) -- [12]
+n -- 4
+
+;; once decided, what the if gives is decided again while it is an if whose
+;; test is one value, the rest of its chain or an if in the arm taken, as
+;; the direct call runs it: the 0 the chain gives is one value, never
+;; stretched to the length of the vector arm it skips
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0) from: T}) 'r) -- [2 3]
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0) from: T where: (> i 1)}) 'r) -- [2 3]
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0) from: (select {from: T where: (> i 1)})}) 'r) -- [2 3]
+(at (select {r: (if (> (sum i) 8) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0) from: T where: (> i 1)}) 'r) -- [2 3]
+(at (select {r: (if (> (sum i) 8) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0) from: T}) 'r) !- type
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0) from: T where: (< i 2)}) 'r) -- [0]
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0) from: T where: (> i 3)}) 'r) -- [0]
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2] 1) 0) from: T where: (> i 100)}) 'r) -- [0]
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum (til 128))) (> (sum i) 5) (+ [1 2 3] 1) 0) from: T where: (< i 2)}) 'r) -- [0]
+(at (select {r: (if (> (sum i) 5) (if (> (sum i) 50) (sum s) (+ [1 2] 1)) 0) from: T}) 'r) -- [2 3]
+(at (select {r: (if (> (sum i) 5) (if (> (sum i) 50) (sum s) (+ [1 2] 1)) 0) from: T where: (< i 2)}) 'r) -- [0]
+(at (select {r: (if (> (sum i) 5) (if (> (sum i) 8) (sum s) (+ [1 2] 1)) 0) from: T}) 'r) !- type
+(at (select {r: (if (> (sum i) 50) (sum s) (> (sum s) 5) (+ [1 2] 1) 0) from: T}) 'r) !- type
+(at (select {a: (sum i) r: (if (> (sum i) 50) (sum s) (> a 5) (+ [1 2] 1) 0) from: T where: (< i 2)}) 'r) -- [0]
+(at (select {a: (sum i) r: (if (> (sum i) 50) (sum s) (> a 5) (+ [1 2] 1) 0) from: T}) 'r) -- [2 3]
+;; an if in the arm taken whose test is one value is decided too
+(at (select {r: (if (> (sum i) 50) (sum s) (> (sum i) 5) (if (> (sum i) 20) 7 [8 9]) 0) from: T}) 'r) -- [8 9]
+;; a later test runs once
+(set n 0)
+(at (select {r: (if (> (sum i) 50) (sum s) (> (sum (f i)) 5) (+ [1 2] 1) 0) from: T where: (< i 2)}) 'r) -- [0]
+n -- 1

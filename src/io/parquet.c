@@ -18,6 +18,7 @@
 #include "mem/sys.h"        /* ray_sys_free: the grouped import's redo list */
 #include "table/sym.h"
 #include "table/domain.h"
+#include "table/dict.h"     /* ray_dict_find_sym: the scan descriptor key */
 #include "table/symimp.h"   /* ray_symimp_stats_t: RAY_CSV_TRACE */
 #include "table/symgrp.h"   /* the grouped symbol import */
 #include "vec/str.h"
@@ -875,7 +876,8 @@ struct ray_parquet {
     int64_t nexcluded, exclude_pos, group_rows, bloom_skipped, parallel_batches;
     bool failed, emitted, borrowed, filter_nulls;
     uint8_t compress;     /* the import's compress option (ray_compress_t; 0 = absent) */
-    bool symcol;          /* the import's symfile 'column option: a symbol file per column */
+    bool symcol;          /* a symbol file per column (symfile 'column) */
+    bool symfile;         /* the import gave a symfile option */
     bool reproducible;    /* the import's reproducible option: chunks with PLAIN pages seeded too (#1706) */
 };
 static bool pq_reserve(uint8_t** buf, size_t* cap, size_t n) {
@@ -902,6 +904,7 @@ static bool pq_utf8(const uint8_t* p, size_t n) {
     }
     return true;
 }
+bool ray_parquet_utf8_valid(const uint8_t* p, size_t n) { return pq_utf8(p,n); }
 /* Bytes of one PLAIN value of a fixed-width column (and of a dictionary entry). */
 /* A column read as strings (a byte-array DECIMAL is read as numbers). */
 #define PQ_STRCOL(s) ((s)->physical == 6 && (s)->type == RAY_STR)
@@ -2618,6 +2621,9 @@ static ray_t* pq_import_types(ray_parquet_t* r, ray_t* types) {
             ray_symfile_t layout;
             err = ray_symfile_opt_parse(types,&layout);
             if (!err) r->symcol = layout == RAY_SYMFILE_COLUMN;
+            ray_t* sf = err ? NULL : pq_option(types,"symfile");
+            if (sf && !RAY_IS_ERR(sf)) r->symfile = true;
+            pq_drop(sf);
         }
         ray_t* schema = pq_option(types,"types");
         if (schema && RAY_IS_ERR(schema)) {      /* the lookup itself failed */
@@ -4135,6 +4141,47 @@ static void pq_vocab_bounds(ray_parquet_t* r, const int64_t* order, int64_t from
         }
     ray_free_raw(cols);
 }
+/* An upper bound on the bytes of a symbol column's symbol file, from the
+ * footer: 12 of header and 4 of "" (position 0), then a record (4 bytes of
+ * length and the string) a distinct string, summed over the row groups
+ * with rows.  A dictionary page decodes to exactly such records (its
+ * header's uncompressed size) and holds a chunk's distinct strings; data
+ * pages count only when they may hold the values themselves (as in
+ * pq_chunk_vocab): PLAIN takes 4 + len a value, DELTA_LENGTH_BYTE_ARRAY
+ * less, so their uncompressed bytes and 4 a value bound them.  -1, no
+ * bound: a chunk naming DELTA_BYTE_ARRAY (a value's prefix is the previous
+ * value's, so its bytes can pass the pages'), a chunk of no size, or an
+ * `encodings` list that cannot be read.  The symbol file's mapping takes
+ * it (ray_sym_domain_create_import); one that falls short, for sizes the
+ * file got wrong, only maps the file again. */
+static void pq_symfile_bounds(ray_parquet_t* r, int64_t* bound) {
+    for (int64_t c = 0; c < r->ncols; c++) bound[c] = r->schema[c].native_symbol ? 16 : 0;
+    pq_span* cols = ray_calloc_raw((size_t)r->ncols*sizeof(*cols));
+    for (int64_t g = 0; g < r->ngroups; g++) {
+        int64_t rows = 0;
+        bool ok = cols && pq_group_columns(r,g,cols,&rows,NULL);
+        if (ok && rows == 0) continue;   /* nothing decoded (pq_start_group) */
+        for (int64_t c = 0; c < r->ncols; c++) {
+            if (!r->schema[c].native_symbol || bound[c] < 0) continue;
+            pq_span mf[17]; pq_cur ep; uint64_t ne;
+            if (!ok || !pq_fields(cols[c],mf,17) || !pq_meta_encodings(cols[c],&ep,&ne) || pq_meta_names(cols[c],7)) {
+                bound[c] = -1; continue;
+            }
+            int64_t raw = pq_get(mf[6],-1), values = pq_get(mf[5],-1);
+            int64_t data = pq_get(mf[9],-1), dict = pq_get(mf[11],-1), draw = 0, entries = 0;
+            if (raw <= 0) { bound[c] = -1; continue; }
+            if (values < 0 || values > raw) values = raw;
+            int64_t rest = raw, b = 0;
+            if (dict > 0 && dict < data && pq_dict_header(r,dict,&draw,&entries)) {
+                b = draw;
+                rest = pq_value_pages(mf[13]) == 0 ? 0 : raw > draw ? raw - draw : raw;
+            }
+            if (rest) b = pq_sat_add(b,pq_sat_add(rest,pq_sat_mul(4,values)));
+            bound[c] = pq_sat_add(bound[c],b);
+        }
+    }
+    ray_free_raw(cols);
+}
 /* A direct column of a grouped import: the dictionary pages of its chunks
  * interned in row-group order before its pass (its chunks are dictionary
  * pages and ids only, pq_vocab_bounds' dict_only), so the parallel pass
@@ -5202,7 +5249,6 @@ static void pq_g2_task(void* ptr, uint32_t worker, int64_t start, int64_t end) {
             if (err) bad = w->c;
         }
         if (!err && !pq_g_wflush(&k)) err = "symbol file write failed";
-        if (!err && !w->redo) ray_symgrp_task_written(w->g,g);
         if (!err) pq_g_bound_merge(&k);
         io2 = pq_tio_now(w->trace);
         if (!err && !pq_g_flush(&k)) err = "native column write failed";
@@ -5309,6 +5355,7 @@ static void pq_sym_grouped(pq_direct_work* dw, ray_symgrp_t* g, ray_symimp_t* im
     /* the verdicts, group by group */
     if (pq_g_inject("p2") || !ray_symgrp_resolve(g,par)) {
         dw->errors[0] = ray_pool_skipped(pool,skips) ? ray_error("cancel","parquet conversion interrupted")
+                      : ray_symimp_io_failed(imp) ? ray_error("io","parquet: symbol file growth failed")
                       : pq_g_error(dw->parent,"symbol dictionary allocation or file growth failed",-1);
         goto out;
     }
@@ -5334,7 +5381,11 @@ static void pq_sym_grouped(pq_direct_work* dw, ray_symgrp_t* g, ray_symimp_t* im
         if (ray_pool_skipped(pool,skips) || ray_interrupted()) { dw->errors[ta] = ray_error("cancel","parquet conversion interrupted"); goto out; }
         int64_t* redo = NULL; int64_t nredo = 0;
         pq_tio_t sa = pq_tio_now(trace);
-        if (pq_g_inject("settle") || !ray_symgrp_settle(g,&redo,&nredo)) { dw->errors[ta] = pq_g_error(dw->parent,"symbol comparison failed",-1); goto out; }
+        if (pq_g_inject("settle") || !ray_symgrp_settle(g,&redo,&nredo)) {
+            dw->errors[ta] = ray_symimp_io_failed(imp) ? ray_error("io","parquet: symbol file growth failed")
+                                                       : pq_g_error(dw->parent,"symbol comparison failed",-1);
+            goto out;
+        }
         pq_tio_add(&w,PQ_GS_SETTLE,sa,pq_tio_now(trace));
         /* the tasks whose deferred candidates did not match: their codes again */
         w.redo = true;
@@ -6017,12 +6068,13 @@ static ray_t* pq_write_direct(ray_parquet_t* r, ray_col_stream_t* writers) {
             if (symf.dom && ray_sym_domain_import_stats(symf.dom,&ist) && ist.strings)
                 fprintf(stderr,"parquet symimp: strings=%lld dedup=%lld probes=%lld hits=%lld added=%lld"
                         " slots=%lld false_tags=%lld grows=%lld grow_mb=%.1f"
-                        " entries=%lld rec_mb=%.1f tab_mb=%.1f offc_mb=%.1f\n",
+                        " entries=%lld rec_mb=%.1f tab_mb=%.1f offc_mb=%.1f map_mb=%.1f\n",
                         (long long)ist.strings,(long long)ist.dedup,(long long)ist.probes,
                         (long long)ist.hits,(long long)ist.added,(long long)ist.slots,
                         (long long)ist.false_tags,(long long)ist.grows,(double)ist.grow_bytes/1048576.0,
                         (long long)ist.count,(double)ist.rec_bytes/1048576.0,
-                        (double)ist.tab_bytes/1048576.0,(double)ist.off_bytes/1048576.0);
+                        (double)ist.tab_bytes/1048576.0,(double)ist.off_bytes/1048576.0,
+                        (double)ist.map_bytes/1048576.0);
         }
     }
     /* One pass: the columns finish side by side while the symbol file
@@ -6083,10 +6135,14 @@ ray_t* ray_parquet_splayed_typed(const char* path, const char* dir, ray_t* types
     ray_col_stream_t* writers = NULL; int64_t opened = 0, parts = 0;
     ray_err_t e = RAY_OK; ray_sym_domain_t* domain = NULL;
     ray_sym_domain_t** cdoms = NULL;   /* symfile 'column: column c's own domain, or NULL */
+    int64_t* sbound = NULL;            /* each symbol column's bound on its symbol file's bytes */
     bool staged = false;   /* this import made `staging` */
     int64_t wb_errs = ray_file_writeback_errors();   /* the write-behinds' failures before */
     err = pq_import_types(r,types);
     if (err) goto done;
+    /* a symbol file per column unless 'shared is asked: a scan of one
+     * column reads that column's strings, not every column's */
+    if (!r->symfile) r->symcol = true;
     err = pq_stage(r,dir,staging,sizeof(staging),false);
     if (err) goto done;
     staged = true;
@@ -6101,6 +6157,15 @@ ray_t* ray_parquet_splayed_typed(const char* path, const char* dir, ray_t* types
     bool str_cols = false;
     for (int64_t k = 0; k < r->ncols; k++)
         if (!r->schema[k].native_symbol && r->schema[k].type == RAY_STR) str_cols = true;
+    /* each symbol file's bound on its bytes, for its mapping: the column's,
+     * or under 'shared the sum of every symbol column's (0: none) */
+    sbound = str_cols ? NULL : ray_calloc_raw((size_t)(r->ncols > 0 ? r->ncols : 1)*sizeof(*sbound));
+    int64_t sall = 0;
+    if (sbound) {
+        pq_symfile_bounds(r,sbound);
+        for (int64_t c = 0; c < r->ncols && sall >= 0; c++)
+            if (r->schema[c].native_symbol) sall = sbound[c] < 0 ? -1 : pq_sat_add(sall,sbound[c]);
+    }
     for (int64_t c = 0; c < r->ncols; c++) if (r->schema[c].native_symbol && (cdoms || !domain)) {
         /* shared: one symbol file, `.sym`; symfile 'column: each symbol
          * column's own, `.<col>.sym` (ray_splay_col_sym_path) */
@@ -6109,7 +6174,12 @@ ray_t* ray_parquet_splayed_typed(const char* path, const char* dir, ray_t* types
         else if (!nm || !ray_splay_col_sym_path(file,sizeof(file),staging,ray_str_ptr(nm),ray_str_len(nm))) {
             err = pq_error("symbol file path is too long"); goto done;
         }
-        ray_sym_domain_t* d = str_cols ? NULL : ray_sym_domain_create_import(file);
+        int64_t sb = !sbound ? 0 : cdoms ? sbound[c] : sall;
+        if (sb < 0) sb = 0;
+        if (sbound && ray_env_flag("RAY_CSV_TRACE"))
+            ray_esc_fprintf(stderr,"parquet symfile: col=%.*s bound=%lld\n",cdoms && nm ? (int)ray_str_len(nm) : 4,
+                            cdoms && nm ? ray_str_ptr(nm) : ".sym",(long long)sb);
+        ray_sym_domain_t* d = str_cols ? NULL : ray_sym_domain_create_import(file,sb);
         if (!d) d = ray_sym_domain_open_or_create(file);
         if (!d) { err = ray_error("oom",NULL); goto done; }
         if (cdoms) cdoms[c] = d; else domain = d;
@@ -6188,23 +6258,11 @@ finish_columns:
      * and dictionary indexes were built inline while streaming). Drop the
      * ingestion hash tables and string arena before the schema is written;
      * reopening needs only the file-backed vocabulary. */
-    bool zsym = cdoms && r->compress == RAY_COMPRESS_ON;
     if (domain || cdoms) {
         if (domain) { ray_sym_domain_release(domain); domain = NULL; }
         pq_release_doms(cdoms,r->ncols); cdoms = NULL;
         for (int64_t c = 0; c < opened; c++) writers[c].dom = NULL;
     }
-    /* symfile 'column under compress: each column's vocabulary, written
-     * whole, is coded (FSST) now that no domain holds it open */
-    for (int64_t c = 0; zsym && c < r->ncols; c++) if (r->schema[c].native_symbol) {
-        ray_t* nm = ray_sym_str(r->schema[c].name);
-        if (!nm || !ray_splay_col_sym_path(file,sizeof(file),staging,ray_str_ptr(nm),ray_str_len(nm))) {
-            err = pq_error("symbol file path is too long"); goto done;
-        }
-        e = ray_sym_domain_compress(file);
-        if (e != RAY_OK) goto io_fail;
-    }
-    if (trace && zsym) { fprintf(stderr,"parquet phase: sym compress=%.1fms\n",(double)(ray_profile_now_ns()-tp)/1e6); tp = ray_profile_now_ns(); }
     if (trace) { fprintf(stderr,"parquet phase: close=%.1fms\n",(double)(ray_profile_now_ns()-tp)/1e6); tp = ray_profile_now_ns(); }
     ray_t* schema = ray_vec_new(RAY_STR,r->ncols);
     if (!schema || RAY_IS_ERR(schema)) { err = schema ? schema : ray_error("oom",NULL); goto done; }
@@ -6239,7 +6297,7 @@ io_fail:
     err = ray_error(ray_err_code_str(e),"parquet: splayed write failed");
 done:
     for (int64_t c = 0; c < opened; c++) ray_col_stream_abort(&writers[c]);
-    ray_free_raw(writers); if (domain) ray_sym_domain_release(domain);
+    ray_free_raw(writers); ray_free_raw(sbound); if (domain) ray_sym_domain_release(domain);
     pq_release_doms(cdoms,r ? r->ncols : 0); ray_parquet_close(r);
     if (err && RAY_IS_ERR(err) && staged) err = pq_unstage(err,staging);
     return err;
@@ -6706,12 +6764,64 @@ done:
     ray_free_raw(aggs); ray_free_raw(gids);
     return result;
 }
-ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
-    *complete = false;
-    if (!source || source->type != RAY_DICT || ray_dict_len(source) < 1 || ray_dict_len(source) > 2) return NULL;
-    ray_t* path = pq_option(source,".parquet.source");
-    if (!path) return NULL;
-    if (RAY_IS_ERR(path)) return path;   /* the lookup itself failed: its error */
+/* The runtime id of .parquet.source, interned once per symbol table
+ * (ray_sym_epoch) and per thread, with the runtime symbol domain; -1 when
+ * it cannot be interned (a frozen table that never held it, or out of
+ * memory), and then no dict holds it. */
+static _Thread_local int64_t  g_pq_source_id = -1;
+static _Thread_local uint64_t g_pq_source_epoch;
+static _Thread_local struct ray_sym_domain_s* g_pq_runtime_dom;
+static __attribute__((noinline)) int64_t pq_source_sym_intern(uint64_t epoch) {
+    int64_t id = ray_sym_intern(".parquet.source",15);
+    if (id >= 0) { g_pq_source_id = id; g_pq_runtime_dom = ray_sym_runtime_domain(); g_pq_source_epoch = epoch; }
+    return id;
+}
+static inline int64_t pq_source_sym(void) {
+    uint64_t epoch = ray_sym_epoch();
+    if (RAY_LIKELY(g_pq_source_epoch == epoch && epoch)) return g_pq_source_id;
+    return pq_source_sym_intern(epoch);
+}
+/* Do a dict's keys hold .parquet.source?  By id, with no atom made, no
+ * allocation and no call past the epoch check for an ordinary dict, so
+ * one passes through count, take and the rest at the cost of comparing
+ * one or two cells.  SYM keys are probed as ray_dict_get probes them: in
+ * place over the runtime's symbols, else (a slice, keys over a symbol
+ * file, probed by text) through ray_dict_find_sym; LIST keys hold atoms, a
+ * symbol one compared by id as atom_eq does; keys of any other type never
+ * equal a symbol. */
+static inline bool pq_source_key(ray_t* d, ray_t* keys) {
+    if (keys->type == RAY_SYM) {
+        int64_t id = pq_source_sym();
+        if (id < 0) return false;
+        if (keys->attrs & RAY_ATTR_SLICE || (keys->sym_domain && keys->sym_domain != g_pq_runtime_dom))
+            return ray_dict_find_sym(d,id) >= 0;
+        const void* cells = ray_data(keys);
+        for (int64_t i = 0; i < keys->len; i++)
+            if (ray_read_sym(cells,i,RAY_SYM,keys->attrs) == id) return true;
+        return false;
+    }
+    if (keys->type != RAY_LIST) return false;
+    int64_t id = pq_source_sym();
+    if (id < 0) return false;
+    ray_t** ks = (ray_t**)ray_data(keys);
+    for (int64_t i = 0; i < keys->len; i++)
+        if (ks[i]->type == -RAY_SYM && ks[i]->i64 == id) return true;
+    return false;
+}
+static __attribute__((noinline)) ray_t* pq_source_lookup(ray_t* source) {
+    return pq_option(source,".parquet.source");
+}
+/* The path a .parquet.scan descriptor names: NULL when source is no
+ * descriptor, an error when the lookup itself failed. */
+static inline ray_t* pq_source_path(ray_t* source) {
+    if (!source || source->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_slots(source)[0];
+    if (!keys || keys->len < 1 || keys->len > 2 || !pq_source_key(source,keys)) return NULL;
+    return pq_source_lookup(source);
+}
+/* The descriptor's file opened with its options applied; consumes path. */
+static ray_t* pq_open_source(ray_t* source, ray_t* path, ray_parquet_t** out) {
+    *out = NULL;
     if (ray_eval_get_restricted()) { ray_release(path); return ray_error("access","restricted"); }
     const char* p = pq_path_arg(path);
     if (!p) { ray_release(path); return pq_error("invalid lazy source path"); }
@@ -6729,6 +6839,51 @@ ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
         ray_release(options);
         if (err) { ray_parquet_close(r); return err; }
     }
+    *out = r; return NULL;
+}
+/* The rows and the table of a descriptor whose path is in hand, which
+ * they consume: apart, so a dict that is no descriptor returns from the
+ * entry points below before any of this.  A dict whose .parquet.source is
+ * no path (a grouping over symbols that hold the name, say) is no source
+ * but the dict it is: NULL. */
+static __attribute__((noinline)) ray_t* pq_source_rows(ray_t* source, ray_t* path) {
+    if (!pq_path_arg(path)) { ray_release(path); return NULL; }
+    ray_parquet_t* r = NULL;
+    ray_t* err = pq_open_source(source,path,&r);
+    if (err) return err;
+    int64_t rows = r->rows;
+    ray_parquet_close(r);
+    return ray_i64(rows);
+}
+static __attribute__((noinline)) ray_t* pq_source_table(ray_t* source, ray_t* path) {
+    if (!pq_path_arg(path)) { ray_release(path); return NULL; }
+    ray_parquet_t* r = NULL;
+    ray_t* err = pq_open_source(source,path,&r);
+    if (!err) err = pq_check_selected(r);
+    if (err) { if (r) ray_parquet_close(r); return err; }
+    return pq_materialize(r);
+}
+/* The number of rows a .parquet.scan descriptor stands for, from the
+ * file's footer: count of a scan.  NULL for any other value. */
+ray_t* ray_parquet_dict_source_rows(ray_t* source) {
+    ray_t* path = pq_source_path(source);
+    return !path || RAY_IS_ERR(path) ? path : pq_source_rows(source,path);
+}
+/* The table a .parquet.scan descriptor stands for, read whole: what a verb
+ * over its rows (take, drop, at by position, first, last, filter, reverse,
+ * distinct, xasc, xdesc) applies to, as it would to .parquet.read of the
+ * file.  NULL for any other value. */
+ray_t* ray_parquet_dict_source_table(ray_t* source) {
+    ray_t* path = pq_source_path(source);
+    return !path || RAY_IS_ERR(path) ? path : pq_source_table(source,path);
+}
+ray_t* ray_parquet_select_source(ray_t* source, ray_t* query, bool* complete) {
+    *complete = false;
+    ray_t* path = pq_source_path(source);
+    if (!path || RAY_IS_ERR(path)) return path;   /* no descriptor, or the lookup's error */
+    ray_parquet_t* r = NULL;
+    ray_t* err = pq_open_source(source,path,&r);
+    if (err) return err;
     uint8_t* keep = ray_calloc_raw((size_t)r->ncols);
     if (!keep) { ray_parquet_close(r); return ray_error("oom",NULL); }
     ray_t* keys = ray_dict_keys(query); ray_t* vals = ray_dict_vals(query);

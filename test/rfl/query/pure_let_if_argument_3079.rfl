@@ -1,0 +1,108 @@
+;; @also-unfused
+;; A pure helper the planner does not open (a body that binds a `let`),
+;; given an `if` over the rows, (h (if (> v 1) (+ v N) 0)), answers as when
+;; given (+ v N) and as its body written in place: the `if` gives one value
+;; per row, one arm each, before the helper is called (#3079).  An update
+;; called the helper once per row for the `if`: an aggregate in its body
+;; reduced one cell, and the global vector N was each row's whole vector,
+;; a matrix; a select read N so too, and raised an arm no row takes.
+
+(set u3 (table [v k g w] (list [1 2 3] [0 0 0] [0 1 0] [4 5 6])))
+(set N [4 5 6])
+(set h (fn [x] (let y (+ x x)) (if (> y 1) y x)))
+(set A (fn [x] (let y (+ x x)) (sum y)))
+
+;; -- the reported call: every row takes one arm --
+(at (update {r: (h (if (> (+ v N) 1) (+ v N) 0)) from: u3}) 'r) -- [10 14 18]
+(at (update {r: (h (if (> (+ v N) 1) (+ v N) 0)) from: u3}) 'r) -- (at (update {r: (h (+ v N)) from: u3}) 'r)
+(at (update {r: (h (if (> (+ v N) 1) (+ v N) 0)) from: u3 by: k}) 'r) -- [10 14 18]
+(at (select {r: (h (if (> (+ v N) 1) (+ v N) 0)) from: u3}) 'r) -- [10 14 18]
+(at (update {r: (h (if (> (+ v N) 1) (+ v N) 0)) from: u3 where: (> v 1)}) 'r) -- [0N 14 18]
+(at (select {r: (h (if (> (+ v N) 1) (+ v N) 0)) from: u3 where: (> v 1)}) 'r) -- [14 18]
+(type (at (update {r: (h (if (> (+ v N) 1) (+ v N) 0)) from: u3}) 'r)) -- 'I64
+(type (at (select {r: (h (if (> (+ v N) 1) (+ v N) 0)) from: u3}) 'r)) -- 'I64
+
+;; -- the helper aggregates: once over the rows, the kept rows, each group --
+(at (update {r: (A (if (> (+ v N) 1) (+ v N) 0)) from: u3}) 'r) -- [42 42 42]
+(at (update {r: (A (if (> (+ v N) 1) (+ v N) 0)) from: u3 by: k}) 'r) -- [42 42 42]
+(at (select {r: (A (if (> (+ v N) 1) (+ v N) 0)) from: u3}) 'r) -- [42]
+(at (update {r: (A (if (> (+ v N) 1) (+ v N) 0)) from: u3 where: (> v 1)}) 'r) -- [0N 32 32]
+(at (select {r: (A (if (> (+ v N) 1) (+ v N) 0)) from: u3 where: (> v 1)}) 'r) -- [32]
+;; no global vector in it
+(at (update {r: (A (if (> v 0) v 0)) from: u3}) 'r) -- [12 12 12]
+(at (update {r: (A (if (> v 0) v 0)) from: u3 by: g}) 'r) -- [8 4 8]
+
+;; -- groups of unequal size --
+(at (update {r: (h (if (> (+ v w) 1) (+ v w) 0)) from: u3 by: g}) 'r) -- [10 14 18]
+(at (update {r: (A (if (> (+ v w) 1) (+ v w) 0)) from: u3 by: g}) 'r) -- [28 14 28]
+(at (update {r: (A (if (> (+ v w) 1) (+ v w) 0)) from: u3 by: g}) 'r) -- (at (update {r: (A (+ v w)) from: u3 by: g}) 'r)
+;; a free vector read elementwise is not cut to the group: length, as before
+(update {r: (h (+ v N)) from: u3 by: g}) !- length
+(update {r: (h (if (> (+ v N) 1) (+ v N) 0)) from: u3 by: g}) !- length
+(update {r: (A (if (> (+ v N) 1) (+ v N) 0)) from: u3 by: g}) !- length
+(update {r: (h (+ (if (> v 1) v 0) N)) from: u3 by: g}) !- length
+
+;; -- rows taking either arm --
+(at (update {r: (h (if (> v 1) (+ v N) 0)) from: u3}) 'r) -- [0 14 18]
+(at (update {r: (h (if (> v 1) (+ v N) 0)) from: u3 by: k}) 'r) -- [0 14 18]
+(at (select {r: (h (if (> v 1) (+ v N) 0)) from: u3}) 'r) -- [0 14 18]
+(at (update {r: (h (if (> v 2) (+ v N) 0)) from: u3 where: (> v 1)}) 'r) -- [0N 0 18]
+(at (select {r: (h (if (> v 2) (+ v N) 0)) from: u3 where: (> v 1)}) 'r) -- [0 18]
+(at (update {r: (A (if (> v 1) (+ v N) 0)) from: u3}) 'r) -- [32 32 32]
+(at (select {r: (A (if (> v 1) (+ v N) 0)) from: u3}) 'r) -- [32]
+(at (update {r: (A (if (> v 1) (+ v w) 0)) from: u3 by: g}) 'r) -- [18 14 18]
+(at (update {r: (A (if (> v 1) (+ v w) 0)) from: u3 by: g}) 'r) -- (at (update {r: (sum (+ (if (> v 1) (+ v w) 0) (if (> v 1) (+ v w) 0))) from: u3 by: g}) 'r)
+;; a condition that reads N, a chain, a nested if, arms of two types
+(at (update {r: (h (if (> N 5) (+ v N) 0)) from: u3}) 'r) -- [0 0 18]
+(at (select {r: (h (if (> N 5) (+ v N) 0)) from: u3 where: (> v 1)}) 'r) -- [0 18]
+(at (update {r: (h (if (< v 2) N (> v 2) (+ v N) w)) from: u3}) 'r) -- [8 10 18]
+(at (select {r: (h (if (< v 2) N (> v 2) (+ v N) w)) from: u3 where: (> v 1)}) 'r) -- [10 18]
+(at (select {r: (h (if (> v 1) (if (> v 2) N w) 0)) from: u3}) 'r) -- [0 10 12]
+(at (update {r: (h (if (> v 1) (+ v N) 0.5)) from: u3}) 'r) -- [0.5 14.0 18.0]
+
+;; -- inside a larger expression, a helper of a helper, a lambda in place --
+(at (update {r: (+ (h (if (> v 1) (+ v N) 0)) v) from: u3}) 'r) -- [1 16 21]
+(at (select {r: (+ (h (if (> v 1) (+ v N) 0)) v) from: u3}) 'r) -- [1 16 21]
+(at (update {r: (+ (A (if (> v 1) v 0)) v) from: u3}) 'r) -- [11 12 13]
+(at (update {r: (h (+ (if (> v 1) v 0) N)) from: u3}) 'r) -- [8 14 18]
+(at (update {r: (A (reverse (if (> v 1) v 0))) from: u3}) 'r) -- [10 10 10]
+(at (update {r: (A (h (if (> v 1) (+ v w) 0))) from: u3}) 'r) -- [64 64 64]
+(at (select {r: (h (h (if (> v 1) (+ v N) 0))) from: u3 where: (> v 1)}) 'r) -- [28 36]
+(at (select {r: ((fn [x] (let y (+ x x)) (if (> y 1) y x)) (if (> v 1) (+ v N) 0)) from: u3}) 'r) -- [0 14 18]
+(at (update {r: (do (A (if (> v 1) v 0))) from: u3}) 'r) -- [10 10 10]
+;; beside another output the evaluator reads
+(at (select {r: (h (if (> v 1) (+ v N) 0)) q: (enlist v) from: u3}) 'r) -- [0 14 18]
+
+;; -- an arm no row takes is not run; one a row takes raises --
+(at (update {r: (A (if (> v 9) (raise "x") v)) from: u3}) 'r) -- [12 12 12]
+(at (select {r: (A (if (> v 9) (raise "x") v)) from: u3}) 'r) -- [12]
+(at (select {r: (A (if (< v 2) (raise "x") v)) from: u3 where: (> v 1)}) 'r) -- [10]
+(at (update {r: (h (if (> v 9) (raise "x") (+ v N))) from: u3}) 'r) -- [10 14 18]
+(at (select {r: (h (if (> v 9) (raise "x") (+ v N))) from: u3}) 'r) -- [10 14 18]
+(at (select {r: (h (if (< v 2) (raise "x") (+ v N))) from: u3 where: (> v 1)}) 'r) -- [14 18]
+(at (select {r: (A (if (> v 9) (raise "x") (+ v N))) from: u3 where: (> v 1)}) 'r) -- [32]
+(try (update {r: (h (if (> v 2) (raise "x") (+ v N))) from: u3}) (fn [e] e)) -- "x"
+(try (select {r: (A (if (> v 2) (raise "x") (+ v N))) from: u3}) (fn [e] e)) -- "x"
+
+;; -- unchanged: a vector an arm reads whole stays each row's value --
+(set I (fn [x] (let y x) y))
+(at (update {r: (I (if (> v 1) (reverse N) 0)) from: u3}) 'r) -- (list 0 [6 5 4] [6 5 4])
+(at (select {r: (I (if (> v 1) (reverse N) 0)) from: u3}) 'r) -- (list 0 [6 5 4] [6 5 4])
+(at (update {r: (I (if (> v 1) (at (reverse N) 0) 0)) from: u3}) 'r) -- [0 6 6]
+;; a helper that takes one value keeps the call per row in an update
+(set T (fn [x] (let y x) (count (til y))))
+(at (update {r: (T (if (> v 1) v 1)) from: u3}) 'r) -- [1 2 3]
+;; an aggregate in the if, in an update: refused, as before
+(update {r: (A (if (> v (avg v)) v 0)) from: u3}) !- nyi
+
+;; -- unchanged: an effect runs once per row that takes its arm --
+(set c 0)
+(at (update {r: (h (if (> v 1) (do (set c (+ c 1)) v) 0)) from: u3}) 'r) -- [0 4 6]
+c -- 2
+(set c 0)
+(set he (fn [x] (let y (+ x x)) (set c (+ c 1)) y))
+(at (update {r: (he (if (> v 1) v 0)) from: u3}) 'r) -- [0 4 6]
+c -- 3
+(set c 0)
+(at (update {r: (he (if (> v 1) v 0)) from: u3 where: (> v 1)}) 'r) -- [0N 4 6]
+c -- 3

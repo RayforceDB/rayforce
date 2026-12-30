@@ -280,7 +280,7 @@ ray_err_t ray_file_sync(ray_fd_t fd) {
 ray_err_t ray_file_sync_dir(const char* path) {
     if (!path) return RAY_ERR_IO;
     /* Extract parent directory from path */
-    char dir[1024];
+    char dir[RAY_PATH_MAX];
     size_t len = strlen(path);
     if (len >= sizeof(dir)) return RAY_ERR_IO;
     memcpy(dir, path, len + 1);

@@ -56,7 +56,12 @@ static inline int64_t agg_read_key_i64_raw(int8_t type, uint8_t attrs, const voi
         case RAY_I16: return ((const int16_t*)data)[i];
         case RAY_U8:  case RAY_BOOL: return ((const uint8_t*)data)[i];
         case RAY_SYM: return (int64_t)ray_read_sym(data, i, RAY_SYM, attrs);
-        default: return 0;  /* gate guarantees only the above reach here */
+        default:
+            /* a float key's bits, where no -0.0 or NaN is among them (the
+             * parallel strategies' gate, agg_f64_key_bits): equal bits are
+             * equal values.  Tested here, off the switch's table. */
+            if (type == RAY_F64) { int64_t b; memcpy(&b, (const double*)data + i, sizeof b); return b; }
+            return 0;  /* gate guarantees only the above reach here */
     }
 }
 /* Read element `row` of an integer/temporal/SYM column widened to int64. */
@@ -132,6 +137,7 @@ typedef struct {
     uint64_t key_domain_evals;      /* computed keys evaluated once per distinct symbol */
     uint64_t key_text_syms;         /* STR keys of those kept as positions of a text domain */
     uint64_t key_if_coded;          /* constant-arm if projections coded a byte a row (select_if_coded) */
+    uint64_t key_if_sym_codes;      /* by-dict keys evaluated as a SYM column's codes (select_if_sym_codes) */
     uint32_t key_slot_tasks;        /* tasks of the last slot coding over a bounded vocabulary */
     uint64_t key_vocab_order;       /* ...of which put back into vocabulary order on the pool */
     uint64_t da_lazy_merges;        /* legacy dense-array groupings merged over lazily seeded sets */
@@ -151,9 +157,16 @@ typedef struct {
     uint64_t radix_spill_bytes;     /* ...bytes written to (and read back from) its spill file */
     uint64_t radix_spill_buf;       /* ...bytes of its write and read-back buffers */
     bool dense_count32;             /* last shared dense run: the slab held u32 counters (count only) */
+    bool dense_count_parts;         /* last partitioned dense run: counted in place (count only) */
     uint64_t dense_emit_slots;      /* last dense finish: slot entries its emit allocated */
     uint8_t radix_phase1;           /* last radix run's phase 1: AGG_RADIX_P1_* */
+    uint8_t emit_order;             /* last partition emit's first-seen order: AGG_ORDER_* */
 } agg_route_stats_t;
+/* How a partition emit (radix, runs, table stack) put its full result in
+ * first-seen order: no full order (a top-N or bounded emit), sorting few
+ * groups, the map of every input position, merging the partitions' lists
+ * into an order array, or merging them straight into the output columns. */
+enum { AGG_ORDER_NONE = 0, AGG_ORDER_SORT, AGG_ORDER_MAP, AGG_ORDER_MERGE, AGG_ORDER_MERGE_EMIT };
 /* Phase 1 of a radix run: plain or staged two passes, the fused pass
  * staging whole records (sel mode), or the fused pass staging only the
  * sources it decodes (plain columns read in place by its scatter). */
@@ -162,6 +175,7 @@ void agg_route_reset(void);
 void agg_route_note_key_domain(void);
 void agg_route_note_key_text(void);
 void agg_route_note_key_if_coded(void);
+void agg_route_note_key_if_sym_codes(void);
 void agg_route_note_key_slot_tasks(uint32_t tasks);
 void agg_route_note_key_where_deferred(void);
 void agg_route_note_vocab_order(void);
@@ -178,6 +192,10 @@ void agg_test_force_smallhash(bool on);
 /* Test hook: a plan wider than the row count is dropped, so the grouping
  * takes the radix / table-stack routes.  Disarmed by ray_test_hooks_off. */
 void agg_test_no_wide_dense(bool on);
+/* Test hook: the count-only form of the partitioned dense strategy
+ * (agg_dense_partition_count_reduce) off, every aggregate reduced by its
+ * vtable.  Disarmed by ray_test_hooks_off. */
+void agg_test_no_count_parts(bool on);
 /* Test hook: dense plans over a selection that the row probe proved
  * impossible (agg_sel_bounds_impossible) since process start. */
 uint64_t ray_agg_test_sel_probe_hits(void);

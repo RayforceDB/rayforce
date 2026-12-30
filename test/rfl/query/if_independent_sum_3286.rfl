@@ -1,0 +1,81 @@
+;; An output that is an aggregate of the rows alone, a sibling s: (sum x)
+;; that no if test reduces, beside an if whose first test is bound ahead
+;; ((> (max x) 3)) and whose arm not taken aggregates a pure range: the
+;; sibling is reduced with the test's aggregate, once, in the same select,
+;; and the range the test leaves out is not made (#3286).  A sibling the
+;; test reduces too, s: (max x), keeps its route and makes the range.
+;; Values, types, empty and filtered shapes and effects are as before.
+(set t (table [x] (list [1 2 3 4])))
+(set t0 (table [x] (list (take [1] 0))))
+(set tf (table [x f] (list [1 2 3 4] [1.5 2.5 3.5 4.5])))
+(set bytes (fn [m] (at m 'allocated-bytes)))
+(set A 16)
+(set B 100000)
+
+;; the arm not taken: as many bytes for B = 16 as for 100000
+(set KB A)
+(set _p (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til KB))) s: (sum x) from: t}))))
+(set _w (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til KB))) s: (sum x) from: t where: (> x 2)}))))
+(set _o (bytes (.mem.ts (select {s: (sum x) r: (if (> (max x) 3) x (sum (til KB))) from: t}))))
+(set _v (bytes (.mem.ts (select {r: (if (> (max x) 3) x (avg (til KB))) s: (avg f) n: (count f) from: tf where: (> x 1)}))))
+(set KB B)
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til KB))) s: (sum x) from: t}))) _p) -- 0
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til KB))) s: (sum x) from: t where: (> x 2)}))) _w) -- 0
+(- (bytes (.mem.ts (select {s: (sum x) r: (if (> (max x) 3) x (sum (til KB))) from: t}))) _o) -- 0
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (avg (til KB))) s: (avg f) n: (count f) from: tf where: (> x 1)}))) _v) -- 0
+(value (select {r: (if (> (max x) 3) x (sum (til KB))) s: (sum x) from: t})) -- (list [1 2 3 4] [10 10 10 10])
+(value (select {r: (if (> (max x) 3) x (sum (til KB))) s: (sum x) from: t where: (> x 2)})) -- (list [3 4] [7 7])
+(value (select {s: (sum x) r: (if (> (max x) 3) x (sum (til KB))) from: t})) -- (list [10 10 10 10] [1 2 3 4])
+(value (select {r: (if (> (max x) 3) x (avg (til KB))) s: (avg f) n: (count f) from: tf where: (> x 1)})) -- (list [2 3 4] [3.5 3.5 3.5] [3 3 3])
+
+;; reached, the range made and read, its growth that of the range alone
+(set KB A)
+(set _c (bytes (.mem.ts (select {r: (+ x (sum (til KB))) from: t}))))
+(set _r (bytes (.mem.ts (select {r: (if (< (max x) 3) x (sum (til KB))) s: (sum x) from: t}))))
+(set _rw (bytes (.mem.ts (select {r: (if (< (max x) 3) x (sum (til KB))) s: (sum x) from: t where: (> x 2)}))))
+(set KB B)
+(set _c (- (bytes (.mem.ts (select {r: (+ x (sum (til KB))) from: t}))) _c))
+(> _c 0) -- true
+(- (bytes (.mem.ts (select {r: (if (< (max x) 3) x (sum (til KB))) s: (sum x) from: t}))) _r) -- _c
+(- (bytes (.mem.ts (select {r: (if (< (max x) 3) x (sum (til KB))) s: (sum x) from: t where: (> x 2)}))) _rw) -- _c
+(value (select {r: (if (< (max x) 3) x (sum (til KB))) s: (sum x) from: t where: (> x 2)})) -- (list [4999950000 4999950000] [7 7])
+(set KB A)
+(value (select {r: (if (< (max x) 3) x (sum (til KB))) s: (sum x) from: t})) -- (list [120 120 120 120] [10 10 10 10])
+(value (select {r: (if (< (max x) 3) x (avg (til KB))) s: (sum x) from: t})) -- (list [7.5 7.5 7.5 7.5] [10 10 10 10])
+;; the range read by another output too: its value, made
+(value (select {r: (if (> (max x) 3) x (sum (til KB))) s: (sum x) u: (sum (til KB)) from: t where: (> x 2)})) -- (list [3 4] [7 7] [120 120])
+
+;; a sibling the test reduces too, (max x): as before, the range made
+(set _m (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til A))) s: (max x) from: t}))))
+(> (- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til B))) s: (max x) from: t}))) _m) 0) -- true
+(value (select {r: (if (> (max x) 3) x (sum (til B))) s: (max x) from: t})) -- (list [1 2 3 4] [4 4 4 4])
+;; no sibling: as before, no growth
+(set _n (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til A))) from: t}))))
+(- (bytes (.mem.ts (select {r: (if (> (max x) 3) x (sum (til B))) from: t}))) _n) -- 0
+
+;; types: each column as before
+(set r (select {r: (if (> (max x) 3) x (avg (til A))) s: (sum x) a: (avg x) n: (count x) from: t}))
+(type (at r 'r)) -- 'I64
+(type (at r 's)) -- 'I64
+(type (at r 'a)) -- 'F64
+(value r) -- (list [1 2 3 4] [10 10 10 10] [2.5 2.5 2.5 2.5] [4 4 4 4])
+(type (at (select {r: (if (< (max x) 3) x (avg (til A))) s: (sum x) from: t}) 'r)) -- 'F64
+(type (at (select {r: (if (> (max x) 3) x (sum (til A))) s: (sum f) from: tf}) 's)) -- 'F64
+
+;; no row: an empty source gives one row, a where: that keeps none none
+(select {r: (if (> (max x) 3) x (sum (til A))) s: (sum x) from: t0}) -- (table [r s] (list [120] [0]))
+(set r (select {r: (if (> (max x) 3) x (sum (til A))) s: (sum x) from: t where: (> x 9)}))
+(count r) -- 0
+(type (at r 'r)) -- 'I64
+(type (at r 's)) -- 'I64
+(set r (select {r: (if (> (max x) 3) x (avg (til A))) s: (avg x) from: t where: (> x 9)}))
+(count r) -- 0
+(type (at r 's)) -- 'F64
+
+;; effects: the where: and the test each run once
+(set n 0)
+(value (select {r: (if (> (max x) 3) x (sum (til B))) s: (sum x) from: t where: (do (set n (+ n 1)) (> x 2))})) -- (list [3 4] [7 7])
+n -- 1
+(set n 0)
+(value (select {r: (if (do (set n (+ n 1)) (> (max x) 3)) x (sum (til B))) s: (sum x) from: t})) -- (list [1 2 3 4] [10 10 10 10])
+n -- 1

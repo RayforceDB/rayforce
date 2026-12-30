@@ -1,0 +1,41 @@
+;; @requires: posix  (the servers run through a POSIX shell via .sys.exec)
+;; A builtin is serialized and resolved by its registered identity, not by
+;; the global that happens to hold it (#3043).  The encoder wrote a builtin
+;; under the first global holding it, so after (set sum max) `max` went out
+;; as `sum`; the decoder looked the name up among the receiver's globals, so
+;; a rebinding on either side changed which function arrived.  Local ser/de
+;; and the exact bytes are in test/rfl/store/serde_builtin_identity.rfl.
+;; ── two peers: a client-only rebinding does not change what is sent ────
+(.sys.exec "rm -rf /tmp/rftest_serde_ident; mkdir -p /tmp/rftest_serde_ident; true") -- 0
+(.sys.exec "test/serve.sh /tmp/rftest_serde_ident/s") -- 0
+(set h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rftest_serde_ident/s/port")))))
+(>= h 0) -- true
+(set sum max)
+(.ipc.send h (list max [1 2 3])) -- 3
+(.ipc.send h (list sum [1 2 3])) -- 3
+;; the server rebinds max: the function object still names the builtin,
+;; while the text request follows the server's rebinding
+(.ipc.send h "(set max min)")
+(.ipc.send h (list max [1 2 3])) -- 3
+(.ipc.send h "(max [1 2 3])") -- 1
+(.ipc.send h "(set sum max)")
+(.ipc.send h (list max [1 2 3])) -- 3
+(.ipc.send h "(sum [1 2 3])") -- 1
+(try (.ipc.send h "(exit 0)") (fn [e] 0))
+(.sys.exec "test/serve.sh --stop /tmp/rftest_serde_ident/s; true") -- 0
+
+;; ── a restricted builtin sent as a function object is still refused ────
+(.sys.exec "test/serve.sh --listen /tmp/rftest_serde_ident/u -U pw") -- 0
+(set hu (.ipc.open (concat "127.0.0.1:" (concat (trim (read "/tmp/rftest_serde_ident/u/port")) ":u:pw"))))
+(.ipc.send hu (list .sys.exec "true")) !- access
+(.ipc.send hu (list max [1 2 3])) -- 3
+(.sys.exec "test/serve.sh --stop /tmp/rftest_serde_ident/u; true") -- 0
+
+;; ── snapshot and restart keep each binding's builtin ───────────────────
+(write "/tmp/rftest_serde_ident/a.rfl" "(set sum max)\n(set max min)\n(.log.snapshot)\n(exit 0)\n")
+(write "/tmp/rftest_serde_ident/b.rfl" "(write \"/tmp/rftest_serde_ident/out\" (format \"% %\" (sum [1 2 3]) (max [1 2 3])))\n(exit 0)\n")
+(.sys.exec "./rayforce -l /tmp/rftest_serde_ident/J /tmp/rftest_serde_ident/a.rfl </dev/null >/dev/null 2>&1") -- 0
+(.sys.exec "./rayforce -l /tmp/rftest_serde_ident/J /tmp/rftest_serde_ident/b.rfl </dev/null >/tmp/rftest_serde_ident/b.log 2>&1") -- 0
+(.sys.exec "grep -qx '3 1' /tmp/rftest_serde_ident/out") -- 0
+(.sys.exec "grep -q '0 errors' /tmp/rftest_serde_ident/b.log") -- 0
+(.sys.exec "rm -rf /tmp/rftest_serde_ident; true") -- 0

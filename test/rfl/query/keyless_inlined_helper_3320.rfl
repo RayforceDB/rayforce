@@ -1,0 +1,160 @@
+;; @also-unfused
+;; #3320. A helper the planner writes in place is not a direct nested
+;; aggregate: the outer aggregate reduces its one value once, alone as
+;; beside another output or under arithmetic.
+(set t (table [c0 c1] (list [1 2 3] [10 20 30])))
+(set G (fn [] (sum c1)))
+(at (select {r: (sum (G)) from: t}) 'r) -- [60]
+(at (select {r: (sum (G)) k: 7 from: t}) 'r) -- [60]
+(at (select {r: (+ 0 (sum (G))) from: t}) 'r) -- [60]
+(at (select {r: (sum (G)) from: t where: (> c0 1)}) 'r) -- [50]
+(at (select {r: (sum (G)) k: 7 from: t where: (> c0 1)}) 'r) -- [50]
+(at (select {r: (+ 0 (sum (G))) from: t where: (> c0 1)}) 'r) -- [50]
+(at (select {r: (sum (G)) from: t where: (> c0 9)}) 'r) -- [0]
+(at (select {r: (sum (G)) k: 7 from: t where: (> c0 9)}) 'r) -- [0]
+(at (select {r: (sum (G)) from: (take t 0)}) 'r) -- [0]
+(at (select {r: (sum (G)) k: 7 from: (take t 0)}) 'r) -- [0]
+(at (select {a: (sum (G)) b: (max c1) from: t}) 'a) -- [60]
+;; With an argument too.
+(set tot (fn [x] (sum x)))
+(at (select {r: (sum (tot c1)) from: t}) 'r) -- [60]
+(at (select {r: (sum (tot c1)) k: 7 from: t}) 'r) -- [60]
+(at (select {r: (sum (tot c1)) from: t where: (> c0 1)}) 'r) -- [50]
+;; Whatever the body wraps around its reduction.
+(set T (fn [x] (+ (sum x) 0)))
+(set M (fn [] (* 2 (sum c1))))
+(set H (fn [] (+ 1 (sum c1))))
+(at (select {r: (sum (T c1)) from: t}) 'r) -- [60]
+(at (select {r: (sum (T c1)) k: 7 from: t}) 'r) -- [60]
+(at (select {r: (sum (M)) from: t}) 'r) -- [120]
+(at (select {r: (sum (M)) k: 7 from: t}) 'r) -- [120]
+(at (select {r: (sum (H)) from: t}) 'r) -- [61]
+(at (select {r: (sum (H)) k: 7 from: t}) 'r) -- [61]
+(at (select {r: (count (H)) from: t}) 'r) -- [1]
+(at (select {r: (sum (H)) from: t where: (> c0 1)}) 'r) -- [51]
+;; A helper that calls such a helper, named or written literally.
+(set H2 (fn [] (G)))
+(at (select {r: (sum (H2)) from: t}) 'r) -- [60]
+(at (select {r: (sum (H2)) k: 7 from: t}) 'r) -- [60]
+(at (select {r: (+ 0 (sum (H2))) from: t}) 'r) -- [60]
+(at (select {r: (sum (H2)) from: t where: (> c0 1)}) 'r) -- [50]
+(at (select {r: (sum (H2)) k: 7 from: t where: (> c0 1)}) 'r) -- [50]
+(at (select {r: (count (H2)) from: t}) 'r) -- [1]
+(at (select {r: (count (H2)) k: 7 from: t}) 'r) -- [1]
+(at (select {r: (sum ((fn [] (G)))) from: t}) 'r) -- [60]
+(at (select {r: (sum ((fn [] (G)))) k: 7 from: t}) 'r) -- [60]
+(at (select {r: (sum ((fn [] (G)))) from: t where: (> c0 1)}) 'r) -- [50]
+(at (select {r: (count ((fn [] (G)))) from: t}) 'r) -- [1]
+(at (select {r: (count ((fn [] (G)))) k: 7 from: t}) 'r) -- [1]
+(value (select {a: (sum (H2)) m: (max c1) from: t where: (> c0 1)})) -- (list [50] [30])
+;; Beside another aggregate, under where: too.
+(value (select {a: (sum (G)) b: (max c1) s: (sum c1) from: t})) -- (list [60] [30] [60])
+(value (select {a: (sum (G)) s: (sum c1) from: t where: (> c0 1)})) -- (list [50] [50])
+;; Each other output keeps its own reduction, in either order and with
+;; no row kept.
+(value (select {a: (sum 5) p: (prod 2) r: (sum (G)) from: t})) -- (list [15] [8] [60])
+(value (select {r: (sum (G)) a: (sum 5) p: (prod 2) from: t})) -- (list [60] [15] [8])
+(value (select {a: (sum 5) p: (prod 2) r: (sum (G)) from: t where: (> c0 9)})) -- (list [0] [1] [0])
+(value (select {r: (sum (G)) a: (sum 5) p: (prod 2) from: (take t 0)})) -- (list [0] [0] [1])
+(set Z (fn [] (let q 1) 5))
+(value (select {a: (sum (Z)) r: (sum (G)) from: t})) -- (list [15] [60])
+;; Every outer aggregate reads the one value, alone as beside k: 7.
+(value (select {a: (var (G)) b: (stddev (G)) c: (var_pop (G)) d: (dev (G)) e: (avg (G)) g: (count (G)) h: (prod (G)) from: t})) -- (list [0Nf] [0Nf] [0.0] [0.0] [60.0] [1] [60])
+(value (select {a: (var (G)) b: (stddev (G)) c: (var_pop (G)) d: (dev (G)) e: (avg (G)) g: (count (G)) h: (prod (G)) k: 7 from: t})) -- (list [0Nf] [0Nf] [0.0] [0.0] [60.0] [1] [60] [7])
+(value (select {c: (var_pop (G)) d: (dev (G)) g: (count (G)) h: (prod (G)) from: t where: (> c0 9)})) -- (list [0.0] [0.0] [1] [0])
+(value (select {c: (var_pop (G)) d: (dev (G)) g: (count (G)) h: (prod (G)) k: 7 from: t where: (> c0 9)})) -- (list [0.0] [0.0] [1] [0] [7])
+;; The aggregate still checks the value's type, and the others' inputs.
+(set W (fn [] (first [a b])))
+(select {r: (sum (W)) from: t}) !- type
+(set S (fn [] (first (list "ab" "cd"))))
+(at (select {r: (sum (S)) from: t}) 'r) -- (at (select {r: (sum "ab") from: t}) 'r)
+(select {r: (sum 2024.01.01) s: (sum (G)) from: t}) !- type
+(select {s: (sum (G)) r: (sum 2024.01.01) from: t}) !- type
+;; A body that reduces nothing stands for each row, as a literal does, and
+;; so does an aggregate in another operand or in the helper's argument.
+(set K (fn [] 5))
+(at (select {r: (sum (K)) from: t}) 'r) -- [15]
+(at (select {r: (sum (+ (K) (sum c1))) from: t}) 'r) -- [195]
+(set inc (fn [x] (+ x 1)))
+(at (select {r: (sum (inc (sum c1))) from: t}) 'r) -- [183]
+;; Written directly, the inner atom still stands for every kept row.
+(at (select {r: (sum (sum c1)) from: t}) 'r) -- [180]
+(at (select {r: (sum (sum c1)) k: 7 from: t}) 'r) -- [180]
+(at (select {r: (sum (sum c1)) from: t where: (> c0 1)}) 'r) -- [100]
+;; A helper left as a call keeps its own rule (#3179): one value a row.
+(set D (fn [] (let q 1) (sum c1)))
+(at (select {r: (sum (D)) from: t}) 'r) -- [180]
+(at (select {r: (sum (D)) k: 7 from: t}) 'r) -- [180]
+;; An effect runs once per query.
+(set n 0)
+(set C (fn [] (set n (+ n 1)) (sum c1)))
+(at (select {r: (sum (C)) from: t}) 'r) -- [180]
+n -- 1
+(at (select {r: (sum (C)) k: 7 from: t}) 'r) -- [180]
+n -- 2
+;; Under by: the helper's aggregate is still refused.
+(select {r: (sum (G)) by: c0 from: t}) !- domain
+
+;; A body that reads no column, and other outer aggregates.
+(set u (table [v] (list [1 2 3 4])))
+(set I (fn [] (sum [2 3])))
+(set G (fn [] (sum v)))
+(at (select {r: (sum (I)) from: u}) 'r) -- [5]
+(at (select {r: (sum (I)) k: 7 from: u}) 'r) -- [5]
+(at (select {r: (sum (I)) from: u where: (> v 2)}) 'r) -- [5]
+(at (select {r: (count (G)) from: u}) 'r) -- [1]
+(at (select {r: (count (G)) k: 7 from: u}) 'r) -- [1]
+(at (select {r: (prod (G)) from: u}) 'r) -- [10]
+(at (select {r: (prod (G)) k: 7 from: u}) 'r) -- [10]
+(at (select {r: (sum (sum [2 3])) from: u}) 'r) -- [20]
+;; With no row kept or no row at all, the one value is still reduced once.
+(value (select {s: (sum (I)) c: (count (I)) p: (prod (I)) from: (take u 0)})) -- (list [5] [1] [5])
+(value (select {s: (sum (I)) c: (count (I)) p: (prod (I)) from: u where: (> v 9)})) -- (list [5] [1] [5])
+(at (select {r: (sum (I)) k: 7 from: u where: (> v 9)}) 'r) -- [5]
+(at (select {r: (sum (tot [2 3])) from: (take u 0)}) 'r) -- [5]
+(at (select {r: (sum ((fn [x] (sum x)) [2 3])) from: u}) 'r) -- [5]
+;; A vector as long as the table is read as its kept rows, as written
+;; directly: in an argument, in arithmetic with a column, in a body.
+(set tot (fn [x] (sum x)))
+(set Z (fn [] (sum [1 2 3 4])))
+(set Y (fn [] (sum (+ v [1 2 3 4]))))
+(set av [1 2 3 4])
+(at (select {r: (sum (tot [1 2 3 4])) from: u where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (tot [1 2 3 4])) k: 7 from: u where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (tot (+ v [1 2 3 4]))) from: u where: (> v 2)}) 'r) -- [14]
+(at (select {r: (sum (tot (+ v [1 2 3 4]))) k: 7 from: u where: (> v 2)}) 'r) -- [14]
+(at (select {r: (sum (tot av)) from: u where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (tot (+ v av))) from: u where: (> v 2)}) 'r) -- [14]
+(at (select {r: (sum (Z)) from: u where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (Z)) k: 7 from: u where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (Y)) from: u where: (> v 2)}) 'r) -- [14]
+(at (select {r: (sum (Y)) k: 7 from: u where: (> v 2)}) 'r) -- [14]
+(value (select {r: (sum (tot [1 2 3 4])) m: (max v) from: u where: (> v 2)})) -- (list [7] [4])
+(value (select {m: (max v) r: (sum (Y)) from: u where: (> v 2)})) -- (list [4] [14])
+(at (select {r: (sum (tot [1 2 3 4])) from: u where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (tot (+ v [1 2 3 4]))) from: u where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (tot (+ v [1 2 3 4]))) k: 7 from: u where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (Z)) from: u where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (Y)) from: u where: (> v 9)}) 'r) -- [0]
+(at (select {r: (sum (tot [1 2 3 4])) from: u}) 'r) -- [10]
+(at (select {r: (sum (tot (+ v [1 2 3 4]))) from: u}) 'r) -- [20]
+;; take: 0 leaves the group's row out, and the helper's value with it.
+(count (at (select {r: (sum (G)) m: (max v) from: u take: 0}) 'r)) -- 0
+(value (select {r: (sum (G)) m: (max v) from: u take: 1})) -- (list [10] [4])
+;; Under where: the kept rows of the columns the helper's expansion reads
+;; are gathered, not those of every column of a wide table.
+(set pN 100000)
+(set wt (table [c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15] (list (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN))))
+(set wG (fn [] (sum c1)))
+(at (select {r: (sum (wG)) from: wt where: (> c0 9)}) 'r) -- [4999949955]
+(< (at (.mem.ts (select {r: (sum (wG)) from: wt where: (> c0 9)})) 'peak-live-bytes) (* 4 (* 8 pN))) -- true
+(< (at (.mem.ts (select {r: (sum (wG)) s: (sum c1) from: wt where: (> c0 9)})) 'peak-live-bytes) (* 4 (* 8 pN))) -- true
+(< (at (.mem.ts (select {r: (sum (tot c1)) from: wt where: (> c0 9)})) 'peak-live-bytes) (* 4 (* 8 pN))) -- true
+;; Beside aggregates of other columns, in either order: those stay in the
+;; group, and only the helper's column is gathered.
+(at (select {r: (sum (wG)) a: (max c2) b: (max c3) c: (max c4) d: (max c5) from: wt where: (> c0 9)}) 'r) -- [4999949955]
+(value (select {a: (max c2) b: (max c3) r: (sum (wG)) from: wt where: (> c0 9)})) -- (list [99999] [99999] [4999949955])
+(< (at (.mem.ts (select {r: (sum (wG)) a: (max c2) b: (max c3) c: (max c4) d: (max c5) from: wt where: (> c0 9)})) 'peak-live-bytes) (* 2 (* 8 pN))) -- true
+(< (at (.mem.ts (select {a: (max c2) b: (max c3) c: (max c4) d: (max c5) r: (sum (wG)) from: wt where: (> c0 9)})) 'peak-live-bytes) (* 2 (* 8 pN))) -- true
+(set wH2 (fn [] (wG)))
+(< (at (.mem.ts (select {r: (sum (wH2)) a: (max c2) b: (max c3) c: (max c4) d: (max c5) from: wt where: (> c0 9)})) 'peak-live-bytes) (* 2 (* 8 pN))) -- true

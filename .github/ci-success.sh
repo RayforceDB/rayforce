@@ -2,12 +2,14 @@
 # The ci-success verdict (ci.yml).  Reads the needed jobs' results from
 # R_<job> and the tier from TIER (cheap | queue | release); exit 0 = pass.
 #
-# One tolerance, merge queue only: the macOS debug leg of build-and-test may
+# One tolerance, on a pull request into dev and in the merge queue: the macOS
+# debug leg of build-and-test may
 # be one GitHub never gave a runner (hosted macOS capacity: the job is
 # cancelled after three 5-minute acquisition attempts with no step run, and
 # its check run carries the annotation "The job was not acquired by Runner
 # ...").  Then the matrix reports a non-success result although no test ran
-# and failed; that leg runs again on the push to dev (macos-dev.yml).  The
+# and failed; that leg runs again in the queue and on the push to dev
+# (macos-dev.yml).  The
 # tolerance needs, in EVERY attempt of the run so far:
 #   - the jobs listing read whole (every page; jobs read == total_count);
 #   - its build-and-test legs exactly the queue matrix (QUEUE_LEGS below);
@@ -27,7 +29,7 @@
 #      "annotations": {"<job id>": [annotation, ...], ...}}
 set -uo pipefail
 
-# The queue tier's build-and-test legs, as ci.yml's matrix names them.  If
+# The cheap and queue tiers' build-and-test legs, as ci.yml's matrix names them.  If
 # the matrix changes and this does not, the tolerance never applies.
 MAC_LEG='build-and-test (macos-latest, debug, clang)'
 QUEUE_LEGS='["build-and-test (ubuntu-latest, debug, gcc)",
@@ -91,12 +93,12 @@ want() {   # job, the result its tier requires
   [ "$r" = "$2" ] || ok=0
 }
 bt=$(printenv R_build_and_test)
-if [ "$TIER" = queue ] && [ "$bt" != success ]; then
+if { [ "$TIER" = cheap ] || [ "$TIER" = queue ]; } && [ "$bt" != success ]; then
   d=$(mktemp -d)
   if collect "$d" > "$d/bundle"; then v=$(classify "$d/bundle"); else v="fail: could not read the run's jobs or annotations"; fi
   rm -rf "$d"
   if [ "$v" = tolerated ]; then
-    echo "ci-success: tolerated: the macOS debug leg was never given a runner (cancelled after the acquisition attempts, no step, in every attempt); it runs on the push to dev"
+    echo "ci-success: tolerated: the macOS debug leg was never given a runner (cancelled after the acquisition attempts, no step, in every attempt); it runs again in the queue and on the push to dev"
     R_build_and_test=success; export R_build_and_test
   else
     echo "ci-success: no tolerance: $v"

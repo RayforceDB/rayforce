@@ -60,8 +60,8 @@ extern "C" {
  *     (ray_vec_get, ray_list_get, ray_table_col, ray_table_get_col,
  *     ray_table_schema, ray_dict_keys, ray_dict_vals, ray_dict_get) answer
  *     NULL.  Functions marked otherwise (ray_table_validate_rectangular,
- *     ray_fmt, the IPC sends) treat it as their comment says.  In every case
- *     the caller still frees its own error once.
+ *     ray_fmt, ray_ser, the IPC sends) treat it as their comment says.  In
+ *     every case the caller still frees its own error once.
  *   - A const char* result points into the value it was read from (valid
  *     while that lives and is unchanged), or into static or thread-local
  *     storage, as each comment says.  It is never freed, and it is not
@@ -343,7 +343,9 @@ void ray_error_free(ray_t* err);
 /* Thread-local message of the last error made on this thread (NULL when
  * empty), and clearing it.  NUL-terminated, valid until the next error is
  * made or the message cleared on this thread.  For an error object at hand,
- * ray_err_msg(err) is its own message, whatever was raised since. */
+ * ray_err_msg(err) is its own message, whatever was raised since.  Both
+ * hold at most 255 bytes: a longer message is cut there, or before a UTF-8
+ * character the cut would split, so valid UTF-8 stays valid. */
 const char* ray_error_msg(void);
 /* The call shape of the builtin the thread's last error was raised against, NULL when
  * it was not a bad call of a builtin.  A separate field of the error, next to the message:
@@ -511,6 +513,48 @@ int64_t  ray_heap_anon_peak(void);
 void     ray_request_interrupt(void);
 void     ray_clear_interrupt(void);
 bool     ray_interrupted(void);
+
+/* ===== Request time limit (--query-time) =====
+ * The longest one request may evaluate, in milliseconds; 0 (the default)
+ * is no limit.  A request is a REPL line or an IPC message, sync or async,
+ * a string or an expression; the startup script, timers, ray_eval_str and
+ * journaled requests (as --query-mem) are not limited.  Its clock starts
+ * when it starts evaluating, not when it arrived, and is the monotonic
+ * clock.  Past it, the request stops at its next cancel checkpoint, on the
+ * pool's workers too, as at a cancel, and answers a "limit" error naming
+ * the time it had run and the limit, as --query-mem's does; a sync send
+ * it waits in forwards a cancel to its server.  A request that met no
+ * checkpoint after its deadline answers limit all the same, and keeps
+ * what it bound (it is not a rollback).  A request served while another
+ * waits in a sync send gets a fresh budget; the outer one's keeps running
+ * and, if it passed meanwhile, stops that request at its first
+ * checkpoint back.  The limit is set for the process, may be changed at
+ * any time from the evaluating thread, and applies from the next request.
+ * With no limit no checkpoint reads a clock; with one, interpreter
+ * checkpoints read it every 64th visit and row-block and worker ones at
+ * each.  The engine's --query-time MS sets it. */
+void     ray_query_time_set_limit(int64_t ms);   /* < 0 is 0 */
+int64_t  ray_query_time_limit(void);
+
+/* Stop a sync IPC request whose client hung up (#2505): off by default,
+ * and back to off in a new runtime; Rayfall's .ipc.hangup sets it too.
+ * On, a sync request served by ray_poll_run (string or expression, its
+ * .ipc.on.sync hook included) whose client has closed its connection,
+ * reset it, or only shut down its sending side (a half-close: the client
+ * may still be reading, and is taken as gone all the same) stops at its
+ * next cancel checkpoint and answers a "cancel" error, "the client of
+ * this request hung up", which the query log records.  A sync send it
+ * waits in forwards a cancel to its server.  Only the thread evaluating
+ * the request looks, at most once every 10 ms and with a peek that reads
+ * nothing off the socket; pool workers never do, and stop through the
+ * request cancel.  An async request, a REPL line, the startup script,
+ * timers, ray_eval_str and a journaled request are never stopped by it.
+ * A request served while another waits in a sync send is watched on its
+ * own; the outer one's watch comes back after it.  It applies from the
+ * next request.  Off, .time.sleep still ends when the client of the sync
+ * request it runs in hangs up, as it always has. */
+void     ray_ipc_hangup_cancel_set(bool on);
+bool     ray_ipc_hangup_cancel(void);
 
 /* ===== Progress API =====
  * Pull-based, main-thread only. Worker threads never touch progress
@@ -758,8 +802,8 @@ ray_t* ray_vec_new(int8_t type, int64_t capacity);   /* owned, length 0, or owne
 
 ray_t* ray_sym_vec_new(uint8_t sym_width, int64_t capacity);  /* RAY_SYM with adaptive width; owned */
 
-/* The growing writes: ray_vec_append, ray_vec_append_raw, ray_vec_set,
- * ray_vec_insert_at, ray_str_vec_append, ray_str_vec_set,
+/* The growing writes: ray_vec_append, ray_vec_append_raw, ray_vec_reserve,
+ * ray_vec_set, ray_vec_insert_at, ray_str_vec_append, ray_str_vec_set,
  * ray_str_vec_insert_at, ray_str_vec_compact, ray_list_append,
  * ray_list_set and ray_list_insert_at.
  *   On success they take the caller's reference to `vec` (or `list`) and
@@ -805,6 +849,19 @@ ray_t* ray_vec_append(ray_t* vec, const void* elem);   /* growing write; elem co
  * then on: the vector's null flag is raised when one is copied in, as
  * ray_vec_from_raw does, so the caller need not raise it (#2594). */
 ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count);
+/* Room in the payload block for `additional` more cells of a fixed-width
+ * (non-STR) vector, so that appends totalling that many cells do not
+ * regrow the cells; nothing more is promised (an attached hash index still
+ * allocates as an append extends it).  A growing write with
+ * ray_vec_append_raw's contract (a shared vector copied, a slice detached,
+ * the input untouched on failure).  Only the capacity changes: length,
+ * cells, index and attributes stay.  An index on a column file's mapping,
+ * of any kind, becomes the answer's own copy, also for an `additional` of
+ * 0; with no memory for it the reserve fails.  It may reserve more than
+ * asked (appends' amortized growth), and answers the caller's own vector
+ * also for an `additional` of 0.  Errors: type (not a vector, or STR),
+ * range (additional < 0), oom (too large, or no memory). */
+ray_t* ray_vec_reserve(ray_t* vec, int64_t additional);
 /* Growing write (it takes vec on success: release the answer, not vec);
  * elem copied.  A failure (type, range, oom) answers an owned error, vec
  * untouched and still the caller's. */
@@ -824,9 +881,12 @@ ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem);   /* growin
 ray_t* ray_vec_insert_vec_at(ray_t* vec, int64_t idx, ray_t* src);
 ray_t* ray_vec_insert_many(ray_t* vec, ray_t* idxs, ray_t* vals);
 
-/* Null bitmap ops.  The setters write vec in place, without a copy: the
+/* Null operations.  The setters below write vec in place, without a copy: the
  * caller holds its only reference.  A slice is refused: the checked form
- * answers RAY_ERR_TYPE, the void form does nothing. */
+ * answers RAY_ERR_TYPE, the void form does nothing.
+ * For a shared vector or a slice, use ray_vec_set(v, i, &cell) with the
+ * vector type's null sentinel, or ray_str_vec_set(v, i, "", 0) for STR.
+ * Both follow the growing write ownership rules above. */
 void     ray_vec_set_null(ray_t* vec, int64_t idx, bool is_null);
 ray_err_t ray_vec_set_null_checked(ray_t* vec, int64_t idx, bool is_null);
 bool     ray_vec_is_null(ray_t* vec, int64_t idx);   /* borrows vec */
@@ -993,11 +1053,17 @@ ray_err_t ray_env_set(int64_t sym_id, ray_t* val);
  *   ray_table_add_col                          -> typed "type" error
  *   ray_table_validate_rectangular             -> typed "type" error
  *
+ * except that NULL or an error given as tbl is not answered as a wrong tag by
+ * those two.  ray_table_add_col answers that same pointer: NULL, or the same
+ * error, freed once by the caller, so test its result for NULL as well as
+ * RAY_IS_ERR.  ray_table_validate_rectangular answers a "type" error for
+ * NULL, and for an error a new error carrying that error's code: free both.
+ *
  * ray_table_add_col consumes its `tbl` ref on every path, the error path
- * included, so a wrong tag releases the argument exactly as a bad column does,
- * and so does a failed copy: it is a consuming write, as the `_take` writes
- * are (#1864).  Its `col_vec` is retained: the caller keeps and releases its
- * own reference.
+ * included, so a wrong tag other than NULL or an error releases the argument
+ * exactly as a bad column does, and so does a failed copy: it is a consuming
+ * write, as the `_take` writes are (#1864).  Its `col_vec` is retained: the
+ * caller keeps and releases its own reference.
  *
  * ray_table_set_col_name and ray_table_set_col_idx write in place, without
  * copying the table: the caller holds its only reference.  set_col_idx
@@ -1012,9 +1078,13 @@ ray_err_t ray_env_set(int64_t sym_id, ray_t* val);
  */
 
 ray_t*       ray_table_new(int64_t ncols);   /* owned, no columns, or owned error */
-ray_t*       ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec);   /* consumes tbl; owned */
-/* Borrows tbl: NULL when it is a well-formed table, else a new owned error
- * whose message starts with `context`.  For an error given as tbl the
+ray_t*       ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec);   /* consumes tbl; owned, or tbl itself when it is NULL or an error */
+/* Borrows tbl: NULL when it is a well-formed table (every column list- or
+ * vector-like, as many names as columns, equal row counts), else a new owned
+ * error whose message starts with `context`.  It does not check column
+ * names: duplicate and empty names pass.  When memory runs short the error
+ * may be RAY_OOM_OBJ or an error with no message (ray_err_msg answers NULL;
+ * ray_err_code still answers its code).  For an error given as tbl the
  * answer is a new error with its code, not tbl: free both. */
 ray_t*       ray_table_validate_rectangular(ray_t* tbl, const char* context);
 /* Borrowed column (valid while the table lives and that column is not
@@ -1107,8 +1177,8 @@ ray_t*  ray_dict_remove(ray_t* d, ray_t* key_atom);             /* COW; consumes
  * runtime owns their lifetime.
  *
  * What a builtin set ends with the runtime too: .ipc.txlimit,
- * .ipc.transport, .log.posts, .sys.join.par.min, .idx.uses, the query log
- * and the profiler start from their defaults in the next runtime, which has
+ * .ipc.transport, .ipc.rxtime, .ipc.hangup, .log.posts, .sys.join.par.min, .idx.uses, the
+ * query log and the profiler start from their defaults in the next runtime, which has
  * no journal open, no .repl.connect session and no interrupt pending.  These
  * belong to the process and carry over: rand's stream, guid's state and the
  * random state HNSW indexes are built with, ray_heap_set_anon_watermark, the
@@ -1127,7 +1197,7 @@ typedef struct ray_runtime_s ray_runtime_t;
  * ray_poll_destroy, ray_ipc_close and ray_runtime_destroy with a poll still
  * attached (close hooks); ray_ipc_connect and a sync send, which evaluate
  * what the server sends meanwhile, and the close hook if the connection
- * ends; and any send of a lazy value, which is evaluated first.  The
+ * ends; and sending or serializing a lazy value, which evaluates it.  The
  * engine's own worker threads are its affair.  Another thread may stop an
  * evaluation with ray_request_interrupt. */
 ray_runtime_t* ray_runtime_create(int argc, char** argv);
@@ -1211,8 +1281,9 @@ void ray_poll_set_restricted(ray_poll_t* poll, bool restricted);
  * native handshake carries the credentials in one length byte, NUL
  * included, as "user:password" (at least ":password"), so 253 bytes. */
 #define RAY_POLL_PASSWORD_MAX 253
-/* Configure one optional password for every listener on the poll, native IPC
- * and embedder-provided wire protocols alike. A NULL/empty password disables
+/* Configure the poll default. Native IPC listeners without an override
+ * use it, as does an embedder-provided wire protocol that checks its
+ * logins with ray_poll_auth_check. A NULL/empty password disables default
  * authentication. A password longer than RAY_POLL_PASSWORD_MAX can never be
  * sent, so it is not cut to a prefix: the poll then refuses every login
  * (it fails closed), and the server's -u / -U refuse to start with one.
@@ -1237,8 +1308,11 @@ bool ray_poll_auth_restricted(const ray_poll_t* poll);
  * or -1 with errno set (EINVAL for a host that is not an address). */
 int64_t ray_ipc_listen_at(ray_poll_t* poll, const char* host, uint16_t port);
 /* The port the listener id is bound to (from getsockname), or -1 when id is
- * not a TCP listener of poll: this one, or one an embedder registered for
- * its own wire protocol. */
+ * not a TCP listener of poll.  A listener here is one ray_ipc_listen_at
+ * opened (as -p and .sys.listen do): that call marks the selector it
+ * registers.  This header has no call that registers a socket of an
+ * embedder's own wire protocol as a listener; a selector registered
+ * through internal headers counts only if it carries that same mark. */
 int  ray_poll_listener_port(ray_poll_t* poll, int64_t id);
 /* Stop listening: the listener id is closed and its port is free again.
  * The connections it accepted stay open; connections the kernel had queued
@@ -1246,6 +1320,68 @@ int  ray_poll_listener_port(ray_poll_t* poll, int64_t id);
  * poll is left as it is.  Ids are reused: an id kept after its listener was
  * closed may name a later listener. */
 void ray_poll_listener_close(ray_poll_t* poll, int64_t id);
+
+/* ----- Per-listener password and role -----
+ *
+ * One poll can serve, say, a read-only port with one password and a
+ * read-write port with another.  A listener here is what
+ * ray_poll_listener_port answers for: one ray_ipc_listen_at opened.  A
+ * socket an embedder registers for its own wire protocol is not one unless
+ * it carries the listener mark ray_ipc_listen_at sets, which this header
+ * gives no way to set.
+ *
+ * A listener with no setting of its own uses the poll's (ray_poll_auth_set,
+ * ray_poll_set_restricted), as before.  Outbound connections
+ * (ray_ipc_connect) never take a listener's role: they keep the poll's.
+ *
+ * Lifetime: the setting belongs to the listener and goes with it.  Closing
+ * the listener (ray_poll_listener_close, ray_poll_destroy) drops it (the
+ * password is wiped once no login pending on that listener still needs it);
+ * an id is then refused by these calls until a later listener takes it,
+ * and that listener starts with no setting of its own.  Ids are reused, so
+ * do not keep one past its listener's close.  A new setting applies to
+ * connections accepted from then on: native IPC reads it at accept, so a
+ * login already pending, or a connection already open, keeps the password
+ * and role it was accepted under even when the listener is closed meanwhile.
+ * An embedder wire that applies a listener's setting should do the same,
+ * passing an id these calls recognize (one ray_ipc_listen_at returned and
+ * not yet closed): read ray_poll_listener_auth_required and
+ * ray_poll_listener_restricted at accept, and check the login with
+ * ray_poll_listener_auth_check while the listener still exists.  Any other
+ * id fails closed.  Call from the thread that owns poll.
+ *
+ * Embedders can require this API with RAY_POLL_LISTENER_AUTH_API. */
+#define RAY_POLL_LISTENER_AUTH_API 1
+
+/* Give listener `listener_id` its own password and role, replacing any it
+ * had.  A NULL or empty password: no login is asked for on it, whatever the
+ * poll's.  Returns:
+ *   RAY_OK          set.
+ *   RAY_ERR_LIMIT   the password is longer than RAY_POLL_PASSWORD_MAX: it is
+ *                   set all the same, and like ray_poll_auth_set's it can
+ *                   never be matched, so the listener refuses every login
+ *                   (it fails closed) until a new setting.
+ *   RAY_ERR_OOM     no memory for the setting: the listener now refuses every
+ *                   login and its connections are restricted (it fails
+ *                   closed) until a setting succeeds.
+ *   RAY_ERR_DOMAIN  poll is NULL or listener_id is not one of its listeners:
+ *                   nothing changes.
+ * The password is copied; the caller may wipe its own copy at once.  It is
+ * never logged or returned. */
+ray_err_t ray_poll_listener_auth_set(ray_poll_t* poll, int64_t listener_id,
+                                     const char* password, bool restricted);
+/* Whether a connection to the listener must log in: its own setting, else
+ * the poll's (as ray_poll_auth_required).  True for an id that is not a
+ * listener of poll (fails closed). */
+bool ray_poll_listener_auth_required(const ray_poll_t* poll, int64_t listener_id);
+/* Check "user:password" against the listener's password, else the poll's,
+ * by the same rules and in constant time as ray_poll_auth_check.  False for
+ * an id that is not a listener of poll (fails closed). */
+bool ray_poll_listener_auth_check(const ray_poll_t* poll, int64_t listener_id,
+                                  const uint8_t* credentials, size_t len);
+/* The evaluation role of connections the listener accepts: its own, else
+ * the poll's.  True (restricted) for an id that is not a listener of poll. */
+bool ray_poll_listener_restricted(const ray_poll_t* poll, int64_t listener_id);
 
 /* Run until ray_poll_exit is called. */
 int64_t ray_poll_run(ray_poll_t* poll);
@@ -1273,6 +1409,16 @@ void* ray_runtime_get_poll(void);
  * value with ray_release, free an error with ray_error_free. */
 ray_t* ray_eval_str(const char* source);
 
+/* The refusals of the IPC request being served on this thread (#1962): the
+ * `access` errors made while it ran restricted (-U), counted when each is
+ * made, so one a `try` caught counts as one that escaped.  Zeroed as each
+ * request begins and written to its query-log row (.sys.querylog.refusals);
+ * a hook that evaluates the request itself reads it inside the hook, after
+ * its evaluation: leaving the request restores the enclosing count (0 at top
+ * level), so a read after the request ends no longer sees this one's.
+ * 0 outside a request, and on a thread with no runtime. */
+int64_t ray_eval_refused(void);
+
 /* The special forms behind Rayfall's select, update, insert, upsert and
  * delete, for a live runtime: args are the call's n unevaluated forms (for
  * select, a query dict such as `(quote {s: (sum x) from: t})` evaluates to),
@@ -1291,6 +1437,15 @@ ray_t* ray_delete(ray_t** args, int64_t n);
  *         an error for a value it cannot write that way.
  * Other values are not defined. */
 ray_t* ray_fmt(ray_t* obj, int mode);
+
+/* Serialize borrowed obj (including NULL or an error) as a complete ser
+ * frame.  A lazy input is materialized once per call, reusing any cached
+ * result or failure.  The caller keeps its input on every path.
+ * Release the owned RAY_U8 vector with ray_release.  On failure inspect
+ * the owned error with ray_err_code and ray_err_msg (its message survives
+ * ray_error_clear and later errors), then free it with ray_error_free.
+ * Frame compatibility across revisions is not guaranteed. */
+ray_t* ray_ser(ray_t* obj);
 
 /* ===== IPC Client API =====
  *
@@ -1358,22 +1513,152 @@ int64_t   ray_ipc_connect(const char* host, uint16_t port,
                           const char* user, const char* password,
                           int timeout_ms);
 void      ray_ipc_close(int64_t handle);
+/* A handle is a slot number: once its connection is closed, by either side
+ * or by an expired deadline, the next connection opened or accepted may take
+ * the same number.  A handle kept for later is told from that newer
+ * connection by its serial:
+ *
+ *     uint64_t s = ray_ipc_handle_serial(h);   // while h is open
+ *     ...
+ *     ray_ipc_close_serial(h, s);              // closes h only if still s
+ *
+ * ray_ipc_handle_serial answers the serial of the open IPC connection at
+ * handle, inbound or outbound, looked up in the same poll as ray_ipc_send
+ * (the hook's or request's poll on this thread, otherwise the runtime's
+ * attached poll).  It is never 0 for a connection, stays the same for the
+ * connection's whole life and is not given to another connection in this
+ * process.  It answers 0 when handle names no open IPC connection there: a
+ * closed or unused handle, a listener, no poll attached.  A serial is a plain
+ * number: nothing to free, and keeping it does not keep the connection open.
+ *
+ * ray_ipc_close_serial closes handle as ray_ipc_close does (the close hook
+ * runs), but only when ray_ipc_handle_serial(handle) is serial at the time of
+ * the call.  Otherwise, and always for serial 0, it does nothing: a serial
+ * kept from a closed connection never closes a newer one on the same handle.
+ * Call both on the thread that runs the handle's poll, as ray_ipc_close. */
+uint64_t  ray_ipc_handle_serial(int64_t handle);
+void      ray_ipc_close_serial(int64_t handle, uint64_t serial);
 /* Every send borrows msg (a lazy value is materialised on a copy): the
  * caller releases it after the call, whatever the answer.  An error given
  * as msg is sent or refused like any value, never answered: free it too.  The synchronous
  * sends answer an owned reply, or an owned error (a closed connection, a
- * timeout, or the server's error, its frames in ray_err_trace). */
+ * timeout, or the server's error, its frames in ray_err_trace).  In the
+ * close hook of a connection this side is closing (ray_ipc_close), and on
+ * any connection of a poll being torn down (ray_poll_destroy,
+ * ray_runtime_destroy), a send without a time limit answers an `io` error,
+ * `connection closing`, with nothing written: a peer that never answered
+ * would hold the close forever.  One with a limit still waits up to it. */
 ray_t*    ray_ipc_send(int64_t handle, ray_t* msg);
-/* As ray_ipc_send, bounded: timeout_ms > 0 caps the whole round trip.
- * On expiry the connection is closed (on.close fires) and an `io` error
- * is returned; timeout_ms <= 0 waits indefinitely, like ray_ipc_send. */
+/* As ray_ipc_send, with a deadline: timeout_ms > 0 bounds writing the
+ * request (after bytes already queued on the connection), cut off at the
+ * deadline, and waiting for the reply, checked only after a receive turn
+ * finds the connection empty.  A message from the peer being evaluated
+ * meanwhile is not interrupted, so the call can return later than timeout_ms
+ * (with the reply, if it arrived meanwhile); a peer that keeps every turn
+ * full, reaching the turn's bound each time, leaves no wall-clock bound at
+ * all.  On expiry the peer is sent a best-effort cancel, the connection is
+ * closed (on.close fires) and an `io` error is returned; timeout_ms <= 0
+ * waits indefinitely, like ray_ipc_send. */
 ray_t*    ray_ipc_send_timeout(int64_t handle, ray_t* msg, int64_t timeout_ms);
-ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);   /* borrows msg; nothing to free */
+/* Fire-and-forget: borrows msg, nothing to free.  RAY_ERR_IO when the handle
+ * names no open connection, the message cannot be framed, or the write fails
+ * (a lazy msg that fails to materialise answers its own code).  It has no
+ * deadline: after the bytes already queued on the connection, it blocks until
+ * the socket (or ring) takes the message, however long the peer takes to
+ * read.  Only in the close hook of a connection closed by anything other than
+ * ray_ipc_close or runtime shutdown (the peer, a full queue, or a local
+ * failure such as an expired deadline, a refused cancel or a failed write)
+ * does it return RAY_ERR_IO instead of waiting, when bytes are still queued
+ * or the message cannot go out at once. */
+ray_err_t ray_ipc_send_async(int64_t handle, ray_t* msg);
 /* As ray_ipc_send; the owned reply is a two-element list: the text the
  * server's evaluation printed, and its result (an error object when the
  * evaluation failed).  A server out of memory for the list answers the bare
  * result instead: check the reply's type. */
 ray_t*    ray_ipc_send_verbose(int64_t handle, ray_t* msg);
+
+/* ----- Connect options -----
+ *
+ * ray_ipc_connect_with is ray_ipc_connect with every option .ipc.open
+ * takes, in a ray_ipc_open_opts_t.  Start from RAY_IPC_OPEN_OPTS_DEFAULT
+ * and set the fields wanted: a zeroed struct is not the default, since a
+ * compress_threshold of 0 compresses every frame.
+ *
+ *     ray_ipc_open_opts_t o = RAY_IPC_OPEN_OPTS_DEFAULT;
+ *     o.keepalive_ms = 10000;
+ *     int64_t h = ray_ipc_connect_with("10.0.0.5", 5000, NULL, NULL, &o);
+ *
+ * timeout_ms          as ray_ipc_connect's: > 0 bounds the TCP connect,
+ *                     the handshake and a transport upgrade; <= 0 takes
+ *                     the default (5 s).
+ * compress_threshold  a frame whose payload is larger than this many bytes
+ *                     is sent compressed when that makes it smaller: 0
+ *                     compresses every frame, RAY_IPC_COMPRESS_NEVER none,
+ *                     RAY_IPC_COMPRESS_AUTO decides from the peer (a
+ *                     loopback or UNIX-domain peer never, any other above
+ *                     2000 bytes).  Only what this side sends.
+ * keepalive_ms        dead-peer detection, for a peer that vanishes
+ *                     without closing (a suspended host, a NAT or firewall
+ *                     that drops the flow): the connection is closed, and
+ *                     its close hook runs, instead of hanging.
+ *                       RAY_IPC_KEEPALIVE_AUTO  kernel keepalive with a
+ *                         budget of RAY_IPC_KEEPALIVE_DEFAULT_MS (60 s)
+ *                       RAY_IPC_KEEPALIVE_OFF (any value < 0)  none
+ *                       n > 0  kernel keepalive with a budget of n ms (the
+ *                         first probe after n/2 ms idle, then 3 probes n/6
+ *                         ms apart; each at least 1 s and at most 32767 s),
+ *                         plus a bound on data left unacknowledged
+ *                         (TCP_USER_TIMEOUT where the system has it), so a
+ *                         peer that stops reading for n ms counts as dead.
+ *                     Best effort: an option the system refuses is left
+ *                     unset, and the connection opens without it.
+ * transport           RAY_IPC_XPORT_AUTO takes the process policy
+ *                     (ray_ipc_xport_policy_set); RAY_IPC_XPORT_TCP stays on
+ *                     TCP; RAY_IPC_XPORT_SHM / RAY_IPC_XPORT_RDMA move the
+ *                     connection to shared memory / RDMA, or return
+ *                     RAY_IPC_ERR_TRANSPORT (the peer refused it, or it is
+ *                     not available here) with the connection closed
+ *                     rather than left on TCP.
+ *
+ * opts NULL is RAY_IPC_OPEN_OPTS_DEFAULT: the connection
+ * ray_ipc_connect(host, port, user, password, 0) opens.  A transport that
+ * is not one of RAY_IPC_XPORT_* returns RAY_IPC_ERR_TRANSPORT before any
+ * socket is opened.  Otherwise the answers are ray_ipc_connect's: the
+ * handle, or a RAY_IPC_ERR_* code.  opts is read during the call only. */
+#define RAY_IPC_COMPRESS_NEVER       ((size_t)-1)
+#define RAY_IPC_COMPRESS_AUTO        ((size_t)-2)
+
+#define RAY_IPC_KEEPALIVE_DEFAULT_MS 60000
+#define RAY_IPC_KEEPALIVE_AUTO       0
+#define RAY_IPC_KEEPALIVE_OFF        (-1)
+
+#define RAY_IPC_XPORT_AUTO           0
+#define RAY_IPC_XPORT_TCP            1
+#define RAY_IPC_XPORT_SHM            2
+#define RAY_IPC_XPORT_RDMA           3
+
+typedef struct {
+    int    timeout_ms;
+    size_t compress_threshold;
+    int    keepalive_ms;
+    int    transport;
+} ray_ipc_open_opts_t;
+
+/* Positional, in field order, so C++ before C++20 can use it too. */
+#define RAY_IPC_OPEN_OPTS_DEFAULT                                   \
+    { 0, RAY_IPC_COMPRESS_AUTO, RAY_IPC_KEEPALIVE_AUTO, RAY_IPC_XPORT_AUTO }
+
+int64_t   ray_ipc_connect_with(const char* host, uint16_t port,
+                               const char* user, const char* password,
+                               const ray_ipc_open_opts_t* opts);
+
+/* The process transport policy (.ipc.transport), one of RAY_IPC_XPORT_*:
+ * what a connection opened with RAY_IPC_XPORT_AUTO asks for, and what the
+ * listeners of this process offer their clients.  set returns false, and
+ * changes nothing, for a value that is not one of them.
+ * ray_runtime_destroy puts it back to RAY_IPC_XPORT_AUTO. */
+int       ray_ipc_xport_policy_get(void);
+bool      ray_ipc_xport_policy_set(int policy);
 
 /* ===== Append-Only Log (AOF) API =====
  *

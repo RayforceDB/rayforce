@@ -1,0 +1,57 @@
+;; Match keys rather than positions and preserve the left key order.
+(set dm_a (dict [a b] [1 2]))
+(set dm_b (dict [b a] [4 3]))
+(* dm_a dm_b) -- {a:3 b:8}
+(* dm_a (dict [b c] [4 3])) -- {a:1 b:8 c:3}
+(key (* dm_a (dict [b c] [4 3]))) -- [a b c]
+(* 2 dm_a) -- {a:2 b:4}
+(* dm_a 2) -- {a:2 b:4}
+(* (dict [] []) (dict [a] [3])) -- {a:3}
+(* (dict [a] [0Nl]) (dict [a] [2])) -- {a:0Nl}
+(* (dict [1 2] [2 3]) (dict [2 3] [5 7])) -- (dict [1 2 3] [2 15 7])
+(do (let f *) (f dm_a dm_b)) -- {a:3 b:8}
+(* (dict [a] (enlist [1 2])) (dict [a] (enlist [3 4]))) -- (dict [a] (enlist [3 8]))
+(* (dict [a] (enlist "bad")) (dict [] [])) !- type
+(* (dict [a] (enlist (dict [x] [2]))) (dict [a] (enlist (dict [x] [4])))) -- {a:{x:8}}
+((fn [x y] (* x y)) dm_a dm_b) -- {a:3 b:8}
+(* (dict [a] [2]) (dict [a] [0.5])) -- {a:1.0}
+(set dm_table (table [v] (enlist [1 2])))
+(at (select {r: (* dm_a dm_b) from: dm_table}) 'r) -- (list {a:3 b:8} {a:3 b:8})
+;; Temporal scalars, mixed key type error, null keys, empty dict, and narrow int promotion.
+(* dm_a (as 'TIMESPAN 1000)) -- (dict [a b] (list (as 'TIMESPAN 1000) (as 'TIMESPAN 2000)))
+(* (as 'TIMESPAN 1000) dm_a) -- (dict [a b] (list (as 'TIMESPAN 1000) (as 'TIMESPAN 2000)))
+(* dm_a 00:00:01.000) -- (dict [a b] [00:00:01.000 00:00:02.000])
+(* 00:00:01.000 dm_a) -- (dict [a b] [00:00:01.000 00:00:02.000])
+(try (* (dict [a] [2]) (dict [1] [3])) (fn [e] (at e 'msg))) -- "multiply: dictionary key types must match, got SYM and I64"
+(* (dict [0Nl 1] [2 3]) (dict [1 0Nl] [5 7])) -- (dict [0Nl 1] [14 15])
+(* (dict [0Nf 1.0] [2.0 3.0]) (dict [1.0 0Nf] [5.0 7.0])) -- (dict [0Nf 1.0] [14.0 15.0])
+(* (dict [] []) 2) -- (dict [] [])
+(* (dict [] []) "bad") !- type
+(* (dict [a] [100000]) 2h) -- {a:200000}
+(* (dict [a] [0Nl]) 2h) -- {a:0Nl}
+;; Multi-thousand-key alignment (guards against quadratic regressions).
+(set dm_n 4096)
+(set dm_k (til dm_n))
+(set dm_d (dict dm_k (+ dm_k 1)))
+(set dm_e (dict (reverse dm_k) (+ (til dm_n) 2)))
+(set dm_f (dict (+ (til dm_n) 2048) (take [3] dm_n)))
+(set dm_rs (* dm_d 2))
+(count dm_rs) -- 4096
+(at dm_rs 0) -- 2
+(at dm_rs 4095) -- 8192
+(set dm_rr (* dm_d dm_e))
+(count dm_rr) -- 4096
+(at dm_rr 0) -- 4097
+(at dm_rr 4095) -- 8192
+(set dm_rp (* dm_d dm_f))
+(count dm_rp) -- 6144
+(all (== (take (key dm_rp) dm_n) dm_k)) -- true
+(at dm_rp 0) -- 1
+(at dm_rp 2048) -- 6147
+(at dm_rp 6143) -- 3
+(set dm_rd (* dm_d dm_d))
+(count dm_rd) -- 4096
+(at dm_rd 10) -- 121
+(at dm_rd 4095) -- 16777216
+(< (at (.mem.ts (* dm_d dm_e)) 'alloc-count) 20000) -- true
+(< (at (.mem.ts (* dm_d dm_f)) 'alloc-count) 20000) -- true

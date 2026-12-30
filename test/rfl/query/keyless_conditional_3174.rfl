@@ -1,0 +1,47 @@
+;; #3174: a conditional let shadows the earlier output only if it ran.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (at (select {a: (sum v) r: (do (if true (let a 5) 0) (+ a v)) from: t}) 'r)) 1000) -- [6 7 8 9]
+((fn [a] (at (select {a: (sum v) r: (do (if false (let a 5) 0) (+ a v)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) r: (do (try (let a 5) 0) (+ a v)) from: t}) 'r)) 1000) -- [6 7 8 9]
+((fn [a] (at (select {a: (sum v) r: (do (try 0 (let a 5)) (+ a v)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) r: (do (try (raise 1) (let a 5)) (+ a v)) from: t}) 'r)) 1000) -- [6 7 8 9]
+((fn [a] (at (select {a: (sum v) q: a r: (do (if true (let a 5) 0) (+ a v)) from: t}) 'r)) 1000) -- [6 7 8 9]
+((fn [a] (at (select {a: (sum v) q: a r: (do (if false (let a 5) 0) (+ a v)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: (do (try (let a 5) 0) (+ a v)) from: t}) 'r)) 1000) -- [6 7 8 9]
+((fn [a] (at (select {a: (sum v) q: a r: (do (try 0 (let a 5)) (+ a v)) from: t}) 'r)) 1000) -- [11 12 13 14]
+((fn [a] (at (select {a: (sum v) q: a r: (do (try (raise 1) (let a 5)) (+ a v)) from: t}) 'r)) 1000) -- [6 7 8 9]
+;; A taken binding hides the outer vector, even through a nested do or an initializer.
+((fn [a] (value (select {a: (sum v) x: (do (if true (let a [1 2 3]) 0) (reverse a)) s: (sum 5) from: t}))) 0) !- length
+((fn [a] (value (select {a: (sum v) x: (do (if true (let a [1 2 3]) 0) (do (reverse a))) s: (sum 5) from: t}))) 0) !- length
+((fn [a] (value (select {a: (sum v) x: (do (if true (let a [1 2 3]) 0) (let b a) (reverse b)) s: (sum 5) from: t}))) 0) !- length
+((fn [a] (value (select {a: (sum v) x: (do (try (raise 1) (let a [1 2 3])) (reverse a)) s: (sum 5) from: t}))) 0) !- length
+((fn [a] (value (select {a: (sum v) x: (do (try 0 (let a [1 2 3])) (reverse a)) s: (sum 5) from: t}))) [7 8 9]) -- (list [10 10 10] [9 8 7] [20 20 20])
+;; The shape check must not repeat the guard.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) x: (do (if (do (set hits (+ hits 1)) true) (let a [1 2 3]) 0) (reverse a)) s: (sum 5) from: t}))) 0) !- length
+hits -- 1
+(set hits 0)
+
+;; q reads the private aggregate output. Only a live read of the outer
+;; local can set the length, not a dead arm or a newly bound local.
+((fn [a] (value (select {a: (sum v) q: a x: (do (if true (let a [1 2 3]) 0) (reverse a)) from: t}))) 0) !- length
+((fn [a] (value (select {a: (sum v) q: a x: (do (try (let a [1 2 3]) 0) (reverse a)) from: t}))) 0) !- length
+((fn [a] (value (select {a: (sum v) q: a x: (if false (reverse a) (reverse [1 2 3])) from: t}))) 0) !- length
+((fn [a] (value (select {a: (sum v) q: a x: (do (try 0 (let a [1 2 3])) (reverse a)) from: t}))) [7 8 9]) -- (list [10 10 10] [10 10 10] [9 8 7])
+((fn [a] (value (select {a: (sum v) q: a x: (if true (reverse a) (reverse [1 2 3])) from: t}))) [7 8 9]) -- (list [10 10 10] [10 10 10] [9 8 7])
+;; A whole-column projection beside a reduction has its own length. An
+;; index stays one cell on the aggregate row; take supplies its own height.
+((fn [a] (value (select {a: (sum v) q: a r: (reverse a) s: (sum a) from: t}))) [7 8 9]) -- (list [10 10 10] [10 10 10] [9 8 7] [24 24 24])
+((fn [a] (value (select {a: (sum v) q: a r: (reverse a) s: (first a) from: t}))) [7 8 9]) -- (list [10 10 10] [10 10 10] [9 8 7] [7 7 7])
+((fn [a] (value (select {a: (sum v) q: a r: (reverse a) s: (sum a) from: t where: (> v 2)}))) [7 8 9]) -- (list [7 7 7] [7 7 7] [9 8 7] [24 24 24])
+((fn [a] (value (select {a: (sum v) q: a x: (at a 0) s: (sum a) from: t}))) [7 8 9]) -- (list [10] [10] [7] [24])
+((fn [a] (value (select {a: (sum v) q: a x: (take a 2) s: (sum a) from: t}))) [7 8 9]) -- (list [10 10] [10 10] [7 8] [24 24])
+;; A statement closure captures the do's binding if taken, otherwise the
+;; enclosing parameter. Its sibling q still reads the aggregate.
+((fn [a] (value (select {a: (sum v) x: (do (if true (let a a) 0) ((fn [x] (let y x) (+ y a)) v)) from: t}))) 1000) -- (list [10 10 10 10] [1001 1002 1003 1004])
+((fn [a] (value (select {a: (sum v) x: (do (if false (let a a) 0) ((fn [x] (let y x) (+ y a)) v)) from: t}))) 1000) -- (list [10 10 10 10] [1001 1002 1003 1004])
+((fn [a] (value (select {a: (sum v) q: a x: (do (if true (let a a) 0) ((fn [x] (let y x) (+ y a)) v)) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [1001 1002 1003 1004])
+((fn [a] (at (select {a: (sum v) x: (do (if true (let a 5) 0) ((fn [x] (let y x) (+ y a)) v)) from: t}) 'x)) 1000) -- [6 7 8 9]
+((fn [a] (at (select {a: (sum v) x: (do (if false (let a 5) 0) ((fn [x] (let y x) (+ y a)) v)) from: t}) 'x)) 1000) -- [1001 1002 1003 1004]
+((fn [a] (value (select {a: (sum v) x: (do (if true (let a a) 0) ((fn [x] (let y x) (+ y a)) v)) s: (count (do (let f (fn [] a)) (f))) from: t}))) 1000) -- (list [10 10 10 10] [1001 1002 1003 1004] [1 1 1 1])
+(set t 0)

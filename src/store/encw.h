@@ -43,6 +43,11 @@ typedef struct {
     bool           fsst_used;   /* the vector is FSST */
 } ray_encw_vec_t;
 
+/* GUID_DICT (#2207) is tried on GUID vectors of at least this many rows
+ * only: a shorter one, a column's last, saves at most a kilobyte, and
+ * stays RAW or CONST as before. */
+#define RAY_ENCW_GUID_DICT_MIN_ROWS 64
+
 /* The STR_DICT accumulator (spec "Encoding selection"): entries in code
  * (first-occurrence) order, open addressing over code + 1 (0 empty). */
 #define RAY_ENCW_SDICT_CAP (1u << 20)        /* the STR_DICT entry limit (spec "Side data") */
@@ -78,7 +83,8 @@ bool      ray_encw_type_summable(int8_t type);
 bool      ray_encw_type_supported(int8_t type);
 /* Test hook: every following vector uses top-level encoding `enc` where it
  * is legal for the type and applicable to the values (all-null vectors stay
- * CONST; floats take RAW, CONST, RLE, DICT, ALP and ALP_RD); -1 restores
+ * CONST; floats take RAW, CONST, RLE, DICT, ALP and ALP_RD; GUID RAW, CONST
+ * and GUID_DICT, whatever the vector's length); -1 restores
  * selection.  A forced encoding that is not applicable fails the vector
  * with RAY_ERR_NYI. */
 void      ray_encw_test_force(int enc);
@@ -112,6 +118,7 @@ typedef struct {
     uint64_t str_pool_bytes;
     bool     any_bitmap_null;
     uint64_t* dict_v; uint32_t dict_n; bool dict_used;
+    bool     guid_dict_used;   /* some vector is GUID_DICT: header_version 2 */
     uint32_t* dict_ix; uint64_t dict_mask;   /* dict_v's hash index (ray_enc_dict_index), or NULL */
     ray_enc_buf_t  chunk;
     ray_encw_vec_t vec;

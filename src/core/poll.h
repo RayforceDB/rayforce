@@ -29,6 +29,7 @@
 /* Forward declarations */
 typedef struct ray_poll     ray_poll_t;
 typedef struct ray_selector ray_selector_t;
+typedef struct ray_poll_auth ray_poll_auth_t;
 
 /* ===== Selector types ===== */
 
@@ -150,6 +151,13 @@ struct ray_selector {
         ray_poll_buf_t* tail;
         int64_t         queued_bytes;
         int64_t         queued_frames;
+        /* The one queued node written under a deadline (core/ipc.c: the
+         * request of .ipc.send.cb on the wire), NULL for none: from
+         * `timed_until` (monotonic ms) nothing more of it is written
+         * (ray_poll_tx_expired).  Kept here rather than in every node, so
+         * an ordinary buffer is no larger for it. */
+        ray_poll_buf_t* timed;
+        int64_t         timed_until;
     } tx;
     /* The transport this connection moved to, or NULL while on its socket.
      * Owned by the selector: deregistering it destroys the transport and
@@ -167,6 +175,15 @@ struct ray_selector {
      * macOS refuses SO_ACCEPTCONN, and a socket's state alone does not
      * tell a listener from a connection being made or one reset. */
     bool             listener;
+    /* A listener's own password and role (ray_poll_listener_auth_set), or
+     * NULL: its connections then use the poll's.  Shared with the
+     * connections it accepted while their login is pending, so a new
+     * setting or the listener's close does not change it under them;
+     * released by ray_poll_close_end.  `auth_refuse`: a setting could not
+     * be stored (out of memory), so the listener refuses every login and
+     * its connections are restricted (it fails closed). */
+    ray_poll_auth_t* auth;
+    bool             auth_refuse;
     /* Being deregistered: its close_fn runs, and what that calls still finds
      * the selector in the table.  `gone` once it was deregistered again
      * meanwhile (a write or a read on it failed): ray_poll_get no longer
@@ -180,12 +197,62 @@ struct ray_selector {
      * upgrade_send and ray_ipc_try_send_frame. */
     bool             tx_cut;
     bool             peer_gone;        /* a write on its socket found the peer gone: the loop gets the hangup */
-    bool             by_us;            /* closed by this side's own choice, not over what the peer did */
+    /* Closed by ray_ipc_close or ray_poll_empty.  Every other close leaves it
+     * false: the peer's doing, and local failures (a sync deadline, a refused
+     * cancel, a failed write, a malformed frame) alike. */
+    bool             by_us;
     bool             rx_cut;           /* its last turn ended before its input did */
+    /* The receive phases it has had in pass `rx_round` of the loop
+     * (poll->round), over every read of it in that pass, partial turns
+     * included: ray_poll_serve_rx_left reads no more than what is left of
+     * one turn (RAY_POLL_RX_TURN) after them. */
+    uint64_t         rx_round;
+    int64_t          rx_used;
+    /* Reads stopped by its owner (core/ipc.c: a deferred sync reply is
+     * outstanding): the loop asks for none of its input until resumed, and
+     * the rx pump reads nothing.  A peer's half-close (SHUT_WR, a FIN with
+     * no socket error) is not a hangup: its reply can still be written
+     * (ray_poll_hangup_spared).  What each backend sees while paused:
+     *   epoll   a reset or socket error (EPOLLERR/EPOLLHUP) at once;
+     *   kqueue  a FIN or reset reported in the same event as the request
+     *           that paused it, sorted by the event's error (fflags); after
+     *           that the read filter is disabled, so a later FIN or reset
+     *           is seen only when reads resume (the reply or the deadline);
+     *   WSAPoll whatever it reports as POLLHUP/POLLERR ends the connection
+     *           at once: a half-close is not told apart from a reset there.
+     * Every case is bounded by the deferral's deadline. */
+    bool             rx_paused;
+    /* Called, while set, by whatever wrote some of the transmit queue
+     * (ray_poll_tx_flush, conn_tx_drain_blocking): its owner (core/ipc.c)
+     * paused reads while the queue is past its backlog limit, and resumes
+     * them as it drains. */
+    ray_event_fn     tx_room_fn;
     uint64_t         round;            /* poll->round when it was registered */
     uint64_t         serial;           /* this selector's alone, 1.. : its id and its memory are used again */
     uint64_t         xport_serial;     /* of the selector at xport_id */
 };
+
+/* ===== Per-listener authentication ===== */
+
+/* One password and role.  Reference-counted: a listener holds one
+ * reference, and each connection it accepted holds one until its login is
+ * decided.  The secret is wiped when the last reference goes.  Used on the
+ * poll's thread only. */
+struct ray_poll_auth {
+    uint32_t         rc;
+    bool             unmatchable;  /* the password was past RAY_POLL_PASSWORD_MAX */
+    bool             restricted;
+    char             secret[256];  /* empty = no password */
+};
+
+/* What a connection accepted by `listener` uses, read at accept: the
+ * listener's own setting (a new reference), or NULL with *refuse set when
+ * the listener fails closed, or NULL and *refuse clear for the poll's. */
+ray_poll_auth_t* ray_poll_auth_for_accept(const ray_selector_t* listener, bool* refuse);
+void             ray_poll_auth_release(ray_poll_auth_t* a);
+bool             ray_poll_auth_obj_required(const ray_poll_auth_t* a);
+bool             ray_poll_auth_obj_check(const ray_poll_auth_t* a,
+                                         const uint8_t* credentials, size_t len);
 
 /* ===== Registration ===== */
 
@@ -227,6 +294,20 @@ struct ray_poll {
     uint32_t         n_xport;          /* connections on a transport right now */
     uint64_t         round;            /* waits for events returned so far */
     bool             hooks_off;        /* ray_poll_empty: no close hook runs any more */
+    bool             emptying;         /* ray_poll_empty runs: every connection is being
+                                        * closed by this side, those not reached yet too */
+    /* Outbound requests sent with a callback (core/ipc.c, .ipc.send.cb):
+     * the connections of this poll that have some queued (its own list: the
+     * deadline timer of one poll ends nothing of another's), how many wait
+     * for their reply, how many of them have a deadline, and the one timer
+     * that enforces those deadlines (its id + 1, 0 for none) with the
+     * deadline it is armed for.  A script stays for the pending ones as for
+     * its timers (ray_poll_drain_timers). */
+    void*            cb_conns;
+    int64_t          cb_pending;
+    int64_t          cb_timed;
+    int64_t          cb_timer;
+    int64_t          cb_timer_at;
 };
 
 /* ===== API ===== */
@@ -235,10 +316,11 @@ ray_poll_t*     ray_poll_create(void);
 /* True when the loop has nothing to wait for: no registered selector and
  * no pending timer.  ray_poll_run returns instead of blocking forever. */
 bool            ray_poll_idle(ray_poll_t* poll);
-/* Run bounded passes until no timer is pending (or the loop was told to
- * exit).  Serves whatever selectors exist meanwhile, but does not stay
- * for them: a script's lingering client handle must not keep the
- * process alive once its timers are spent. */
+/* Run bounded passes until no timer is pending and no request sent with a
+ * callback waits for its reply (or the loop was told to exit).  Serves
+ * whatever selectors exist meanwhile, but does not stay for them: a
+ * script's lingering client handle must not keep the process alive once
+ * its timers and requests are done. */
 void            ray_poll_drain_timers(ray_poll_t* poll);
 void            ray_poll_destroy(ray_poll_t* poll);
 /* Close every connection and listener, running the close hooks, and drop
@@ -275,6 +357,9 @@ uint64_t        ray_poll_next_serial(void);
 
 ray_poll_buf_t* ray_poll_buf_new(int64_t size);
 void            ray_poll_buf_free(ray_poll_buf_t* buf);
+/* Whether `buf`, queued on `sel`, is its timed node (tx.timed) and its
+ * deadline has come: the queue stops at it. */
+bool            ray_poll_tx_expired(const ray_selector_t* sel, const ray_poll_buf_t* buf);
 void            ray_poll_rx_request(ray_poll_t* poll, ray_selector_t* sel,
                                     int64_t size);
 ray_poll_frame_t* ray_poll_frame_new(int64_t size);          /* rc = 1 */
@@ -283,6 +368,15 @@ void              ray_poll_frame_release(ray_poll_frame_t* f);
 ray_poll_buf_t*   ray_poll_buf_from_frame(ray_poll_frame_t* f); /* node holding a new ref */
 void            ray_poll_tx_request(ray_poll_t* poll, ray_selector_t* sel);
 void            ray_poll_tx_cancel(ray_poll_t* poll, ray_selector_t* sel);
+/* Stop (paused) or resume reading the selector: sets `rx_paused` and
+ * tells the backend.  Bytes the peer sends meanwhile wait in its socket. */
+void            ray_poll_rx_pause(ray_poll_t* poll, ray_selector_t* sel, bool paused);
+/* A hangup reported for `sel`: true when it ends nothing because reads are
+ * paused (a deferred reply is outstanding) and `fault` -- the backend's
+ * reset or socket-error indication -- is clear, i.e. the peer only
+ * half-closed and may still read its reply.  Shared by the epoll and kqueue
+ * backends so the rule is one, and testable on any host. */
+bool            ray_poll_hangup_spared(const ray_selector_t* sel, bool fault);
 int             ray_poll_tx_flush(ray_poll_t* poll, ray_selector_t* sel);
 /* Unlink and free the head of the transmit queue (which must not be
  * empty); whatever of it was not written leaves the queue's totals with it. */
@@ -303,8 +397,9 @@ int             ray_poll_xport_attach(ray_poll_t* poll, ray_selector_t* sel,
  * errno EAGAIN), -1 with errno (EAGAIN when nothing is there yet). */
 int64_t         ray_poll_sel_recv(ray_selector_t* sel, uint8_t* buf, int64_t len);
 int64_t         ray_poll_sel_send(ray_selector_t* sel, const uint8_t* buf, int64_t len);
-/* Connections take turns: one is read this many times (two to a message,
- * header and body) before the others are looked at.  The rest waits in its
+/* Connections take turns: one gets this many receive phases (a message is
+ * two, its header and its body) before the others are looked at.  A phase
+ * is counted per completed read_fn, not per recv call.  The rest waits in its
  * socket, whose event is raised again (no backend is edge-triggered), or in
  * its ring, which the loop looks into before it waits. */
 #define RAY_POLL_RX_TURN 128
@@ -314,6 +409,11 @@ int64_t         ray_poll_sel_send(ray_selector_t* sel, const uint8_t* buf, int64
  * -1 when the selector was deregistered (peer gone, protocol error).
  * The one rx pump: the poll backends and the sync-send wait share it. */
 int             ray_poll_serve_rx(ray_poll_t* poll, int64_t id);
+/* The same, for a read that shares the connection's turn with the loop's in
+ * this pass (the deadline timer of .ipc.send.cb): it runs only the phases
+ * the pass has not given it yet (rx_used), and returns 1 at once, with
+ * nothing read, when the pass gave it a whole turn. */
+int             ray_poll_serve_rx_left(ray_poll_t* poll, int64_t id);
 /* Reads on the connections whose last turn was cut, in turns, until each has
  * been found empty once: what a run without a wait, and one that ends
  * (ray_poll_exit), still owe them.  Takes up no other connection's input, so

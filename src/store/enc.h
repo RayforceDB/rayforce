@@ -113,8 +113,9 @@ void ray_enc_stats(const uint64_t* v, int n, ray_enc_kind_t k, ray_enc_stats_t* 
 typedef enum {
     RAY_ENC_RAW = 0, RAY_ENC_CONST = 1, RAY_ENC_FOR_BP = 2, RAY_ENC_DELTA_BP = 3,
     RAY_ENC_RLE = 4, RAY_ENC_DICT = 5, RAY_ENC_ALP = 6, RAY_ENC_ALP_RD = 7,
-    RAY_ENC_STR_DICT = 8, RAY_ENC_FSST = 9
+    RAY_ENC_STR_DICT = 8, RAY_ENC_FSST = 9, RAY_ENC_GUID_DICT = 10
 } ray_enc_code_t;
+#define RAY_ENC_N_CODES 11            /* encoding codes RAW .. GUID_DICT */
 
 /* Input contract for every encoder entry point (choose / write / widths):
  * values are T-bit patterns held in uint64_t (T in {8,16,32,64}), n in
@@ -261,5 +262,24 @@ bool    ray_enc_fsst_write(const uint64_t* clen, int n, const uint8_t* bytes, ui
 const uint8_t* ray_enc_fsst_lengths(const uint8_t* p, size_t avail, int n, uint64_t* clen);
 void    ray_enc_fsst_parse(const uint8_t* p, size_t avail, int n, const ray_fsst_table_t* t,
                            uint64_t* clen, uint64_t* xlen, const uint8_t** bytes);
+
+/* ---- GUID_DICT bodies (src/store/enc_guid.c), GUID vectors only, n in
+ * 1..1024: u32 n_entries, u32 0, n_entries x 16 bytes (the distinct values
+ * in first-occurrence order), child `codes` (U32). ---- */
+/* The distinct values of the n GUIDs at g into entries (room for
+ * max_entries x 16 bytes) and each row's code; the entry count, or -1 when
+ * there are more than max_entries (or n is out of range). */
+int     ray_enc_guiddict_build(const uint8_t* g, int n, uint32_t max_entries,
+                               uint8_t* entries, uint64_t* codes);
+int64_t ray_enc_guiddict_size(uint32_t n_entries, const uint64_t* codes, int n);
+/* Appends the body; false on bad arguments (a code not below n_entries,
+ * n_entries outside 1..n) or OOM (out->oom), with no partial body left. */
+bool    ray_enc_guiddict_write(const uint8_t* entries, uint32_t n_entries, const uint64_t* codes, int n,
+                               ray_enc_buf_t* out);
+/* Decodes a body of exactly avail bytes into n x 16 bytes at out; false,
+ * with nothing read past avail and nothing written, when the body is not
+ * one ray_enc_guiddict_write writes for n rows (wrong size, an illegal or
+ * malformed codes child, a code past the table). */
+bool    ray_enc_guiddict_read(const uint8_t* p, uint64_t avail, int n, uint8_t* out);
 
 #endif /* RAY_ENC_H */

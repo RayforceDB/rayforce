@@ -77,6 +77,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.repl.complete` | Sorted names (builtins, keywords, session bindings) that start with a prefix |
 | `.repl.connect` | Open an IPC session and route REPL input to it |
 | `.repl.definition` | Where the function a named global holds was written: file, `(fn …)` span, text, and a digest of the loaded source |
+| `.repl.search` | Find public builtins by name, summary or usage |
 | `.repl.signature` | How a named global is called: kind, calling convention, special form, lambda parameters, documented usage; calls nothing |
 | `.sys.cmd` | Run a system command by name (`env`, `timeit`, `listen`), or else the string as a shell command, returning its exit code (128 + the signal number for a command a signal killed) |
 | `.sys.listen` | Bind an IPC listener on a TCP port (0: a free one the kernel picks); returns the listener id |
@@ -117,7 +118,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `fills` | Forward-fill nullable vectors, or every column of a table |
 | `first` | First element of a vector |
 | `fkeys` | Inspect linked-column metadata as `column -> target table` |
-| `flip` | Transpose of a matrix; rows of one type keep it, mixed rows widen to F64 |
+| `flip` | Transpose a matrix (rows of one type keep it, mixed rows widen to F64), turn a dict of columns into a table, or turn a table into a dict |
 | `floor` | Floor (round down) |
 | `gram` | `x mmu flip x` without forming the transpose; symmetric, computed on the upper triangle |
 | `group` | Group indices by value (returns dict) |
@@ -128,7 +129,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `inv` | Inverse of a square matrix |
 | `key` | Get column names (table) or keys (dict) |
 | `last` | Last element of a vector |
-| `load` | Load and evaluate a Rayfall script file. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set; absolute paths are used as given; a failure names every path tried |
+| `load` | Load and evaluate a Rayfall script file and answer its last value. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set, then below each directory of `RAYFORCE_PATH` in order (`:`-separated, `;` on Windows; empty entries skipped); the first that exists is evaluated, and a failure other than a missing file stops the search; absolute paths are used as given; a failure names the paths tried, in order, counting those past the message's 255 bytes as `and N more` |
 | `log` | Natural logarithm |
 | `lower` | Lowercase string or symbol atoms/vectors |
 | `max` | Reduce one vector, or choose the element-wise maximum of two values, in their promoted type (null lowest); f32 input answers f32 |
@@ -155,6 +156,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `read` | Read file contents as string, to EOF |
 | `read-bytes` | Read file contents as a `U8` byte vector, to EOF |
 | `reciprocal` | Reciprocal `1/x`; zero returns `0Nf` |
+| `require` | Load a Rayfall script once: the file is found as `load` finds it, evaluated the first time, and every later `require` of the same file (by its real path, so a relative or absolute name or a symlink is one file) answers the first call's value without evaluating it again; a failed evaluation is not kept, so the next call evaluates the file again; a file required again while it is being evaluated is a `domain` error `require: circular` naming it |
 | `reverse` | Reverse element order; a table reverses its rows (columns and types kept), a dictionary its entries (keys and values together) |
 | `round` | Round to nearest integer |
 | `ser` | Serialize any value to binary format (byte vector) |
@@ -164,7 +166,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `ss` | Second (0 to 59) of a time or timestamp |
 | `stddev` | Sample standard deviation (Bessel-corrected; not an alias of `dev`); a vector of another type than numbers and temporals is a type error, empty or not |
 | `strlen` | Length of each string. `""` is the STR/SYM null: `strlen` maps it to a null length, `sum` and `avg` skip it, and the `avg` of an all-empty group is null |
-| `sum` | Sum of all elements |
+| `sum` | Sum of all elements, or key-aligned sum over a nonempty list of dictionaries |
 | `sums` | Running sum; nulls are skipped |
 | `sym-name` | Resolve integer sym IDs to symbols (passthrough for sym atoms) |
 | `tan` | Tangent, radians; returns f64 |
@@ -197,8 +199,12 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.emb.l2-dist` | Euclidean distance between two vectors |
 | `.emb.tokens` | The token ids a model cuts a text into |
 | `.ipc.post` | Send a message asynchronously (fire-and-forget); return the null object |
+| `.ipc.reply` | Complete deferred request `token` with `value`; returns `true`. If an earlier reply is pending, transmission and read resumption wait for it |
+| `.ipc.reply.err` | Complete deferred request `token` with an error carrying `message`; returns `true`. If an earlier reply is pending, transmission and read resumption wait for it |
 | `.mc.pub` | Publish a payload to every subscriber of a topic as an async `(upd topic seq payload)`; returns the sequence number, or `0` when the topic has no subscribers |
 | `.os.setenv` | Set environment variable |
+| `.time.tz.local` | A UTC timestamp on a time zone's wall clock, as a timestamp |
+| `.time.tz.offset` | A time zone's offset from UTC at a timestamp, as a timespan |
 | `/` | Float division (always returns f64) |
 | `<` | Less than |
 | `<=` | Less than or equal |
@@ -224,6 +230,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `filter` | Keep elements where boolean mask is true |
 | `find` | Find index of first occurrence; a date, time or timestamp finds one of another of those types by its instant, as `==` meets them |
 | `get` | Lookup key in dict or column in table |
+| `hconcat` | Combine two flat, equal-height tables side by side (horizontal concat) |
 | `identical` | Whole-value equality: same type, shape and contents; returns one boolean |
 | `in` | Membership test; a string in a list is one whole value; a date, time or timestamp meets one of another of those types by its instant, as `==` does |
 | `let` | Bind value to local variable (lexical scope); at the top level it binds a global, refused for a restricted caller |
@@ -245,7 +252,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `pow` | Power (x^y, returns f64; lowers in query expressions) |
 | `quantile` | Exact linear-interpolated quantile; probability is `0.0..1.0`; a vector of another type than numbers and temporals is a type error, empty or not |
 | `rand` | N random integers, uniform from 0 up to, not including, `max` (any positive I64); **deterministic**: the same sequence in every process, on every platform |
-| `remove` | Remove key from dictionary |
+| `remove` | Remove a dictionary key or table columns named by a symbol, symbol vector, or symbol list |
 | `rotate` | Rotate left by N positions (negative rotates right) |
 | `row` | Extract single row from table as dict |
 | `scov` | Sample covariance over paired non-null numeric inputs |
@@ -266,10 +273,10 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `within` | Check which elements fall within an inclusive `[lo hi]` range: `(and (>= x lo) (<= x hi))`, for every pair of types the comparisons accept, nulls ranked as they rank them |
 | `write` | Write a string to a file |
 | `write-bytes` | Write a `U8` byte vector to a file |
-| `wsum` | Weighted sum, `sum(weights * values)`, skipping null pairs |
+| `wsum` | Weighted sum over paired vector entries or matching dictionary keys, skipping null pairs |
 | `xasc` | Sort table ascending by column(s) |
 | `xbar` | Round down to nearest multiple (bucketing); with a float operand it is `floor(x / b) * b` in a query as in a direct call, `(xbar 0.5 0.1)` → `0.5` ([#2744](https://github.com/RayforceDB/rayforce/issues/2744)) |
-| `xcol` | Rename all table columns; names must match column count |
+| `xcol` | Rename table columns by full vector or {old: new} dict |
 | `xcols` | Project/reorder named columns |
 | `xdesc` | Sort table descending by column(s) |
 | `xgroup` | Group rows by column value(s), returning dict key -> table slice |
@@ -284,6 +291,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.csv.read` | Load CSV file into table (mmap, parallel parse) |
 | `.csv.splayed` | Stream a CSV directly into a splayed on-disk table; return it loaded |
 | `.csv.write` | Write table to CSV file |
+| `.db.parted.append` | Append a table's rows to one partition of a parted table on disk |
 | `.db.parted.fill` | Backfill missing tables across a parted db's partitions |
 | `.db.parted.get` | Load partitioned table from root directory |
 | `.db.parted.tables` | List table names under a parted root (from the most recent partition) |
@@ -310,13 +318,19 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.graph.random-walk` | Uniform random walk from a seed node |
 | `.graph.shortest-path` | BFS shortest path between two nodes |
 | `.graph.topsort` | Topological sort (Kahn) |
-| `.graph.var-expand` | BFS variable-depth expansion with optional path tracking |
+| `.graph.var-expand` | BFS variable-depth expansion; one (start, end, depth) row per node reached |
 | `.idx.info` | Dict describing the attached index, or a table column's format |
+| `.ipc.arrived` | When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known |
 | `.ipc.auto_journal_eval` | `true` while evaluating inside an auto-journaled IPC request (the request itself is the journal entry and `.log.write` refuses), `false` otherwise |
-| `.ipc.handle` | Current connection handle inside any `.ipc.on.*` hook, `-1` outside |
+| `.ipc.defer` | Inside `.ipc.on.sync`, defer the reply to the sync request being handled: returns its token, the hook's value is not sent, and once the hook returns reads on its connection pause until `.ipc.reply` or `.ipc.reply.err` answers the token, or a `limit` error is sent at the timeout (default 30000 ms, at most 86400000) |
+| `.ipc.deferred` | How many deferred sync requests are outstanding on the calling thread (its poll loop). Allowed under `-U` |
+| `.ipc.handle` | Current connection handle inside any `.ipc.on.*` hook or `.ipc.send.cb` callback, `-1` outside |
 | `.ipc.handles` | Every open IPC connection of this process as a table, one row per connection in handle order: the columns of `(.ipc.handle h)` and `opened`, when it was accepted or opened. Allowed under `-U` |
+| `.ipc.hangup` | Read or set whether a sync request whose client hung up (closed, reset or half-closed its connection) stops at its next checkpoint with a cancel error (off by default); returns the setting in force |
 | `.ipc.open` | Open a connection to host:port (optional connect timeout in ms, or an options dict with `timeout`, `compress`, `keepalive`, `transport`), returns handle |
+| `.ipc.rxtime` | Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force |
 | `.ipc.send` | Send a value over an IPC handle (sync request); optional third argument is a deadline in ms |
+| `.ipc.send.cb` | Send a sync request without waiting: returns null at once, and fn gets the reply later from the poll loop (an error as the dict try gives), or an io error at the deadline or when the connection closes first |
 | `.ipc.transport` | Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client |
 | `.ipc.txlimit` | Transmit backlog policy: `()` reads the process default, `(bytes [frames])` sets it, `(h bytes frames)` overrides one connection |
 | `.json.get` | One field of each JSON document by a dotted path (or one path per row), without building the rest |
@@ -336,7 +350,8 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.parquet.parted` | Import Parquet files into a partitioned table under a root; returns the row count; optional `{types: [...] rows: n strict: bool compress: bool reproducible: bool}` |
 | `.parquet.read` | Read a Parquet file into a table; optional projection or options before the path |
 | `.parquet.scan` | Reusable lazy `select` source over a Parquet file; optional options before the path |
-| `.parquet.splayed` | Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'shared/'column reproducible: bool}` |
+| `.parquet.splayed` | Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'column/'shared reproducible: bool}` |
+| `.parquet.write` | Write an I64/F64/STR table to an uncompressed Parquet file; returns the row count; optional `{rows: n page: n}` |
 | `.repl.disconnect` | Detach and close the active remote session |
 | `.repl.inspect` | Kind, type and length of a named global or member path, with its dict member or table column names and types, read from headers only |
 | `.sys.args` | Application arguments as a typed dict; `user` subdict holds post-`--` args |
@@ -354,11 +369,15 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `.sys.profile.reset` | Drop the call profiler's rows |
 | `.sys.querylog` | Ambient per-query statistics ring as a table (opt-in via `-Q` / `.sys.querylog.enable`); a `seq` column numbers every logged query from 1, and `(.sys.querylog n)` answers only the rows with `seq >= n` |
 | `.sys.querylog.enable` | Toggle query-statistics logging; returns new state |
+| `.sys.querylog.refusals` | Refusals of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `refused`, the `access` errors the request made while restricted (`-U`), counted whether or not a `try` caught them, 0 for none |
 | `.sys.querylog.stats` | The query-statistics ring's counters: `next` seq, rows `dropped` by the wrap, `capacity` |
+| `.sys.querylog.timing` | Receive timing of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `arrived` (timestamp) and `queued-ms` (wait before the server took the request up), null where not known (see `.ipc.rxtime`) |
 | `.sys.timeit` | Toggle / set the per-expression profiler |
 | `.time.local` | Current wall-clock timestamp in local time (a timestamp carries no zone), at the system clock's full resolution |
 | `.time.mono` | Monotonic clock in milliseconds from a platform-defined epoch, for intervals and timer deadlines |
 | `.time.timer.set` | Schedule callback every `ms`, `num` times (0 = forever); returns id |
+| `.time.tz.utc` | The UTC timestamp at which a time zone's wall clock read `wall`; `'earlier` or `'later` picks between the two candidates of a repeated or skipped hour |
+| `.time.tz.version` | Release of the IANA time zone database built in |
 | `.time.utc` | Current wall-clock timestamp in UTC, at the system clock's full resolution (nanoseconds on Linux) |
 | `alter` | Amend a named local or global binding and return its name |
 | `and` | Logical AND; element-wise on vectors and lists, each element by its truthiness (zero, null and NaN are false), in a query too (lengths must match) |
@@ -367,6 +386,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `apply` | `(apply f a b)` calls `f` on the elements of two collections taken in step, `f(a_0, b_0)`, `f(a_1, b_1)`, ...; the result is as long as the shorter one |
 | `asof-join` | As-of join — match most recent preceding value. Keys come first, last key is the time key |
 | `assert-fact` | Append a triple (e, a, v) to the EAV table |
+| `converge` | Iterate fn from x until fixed point, for n steps, or while pred holds |
 | `datoms` | Create an empty EAV table |
 | `del` | Unbind one variable or dotted-path leaf and return `0`; deleting the last leaf of a dotted path removes the intermediate dicts too. Extra arguments raise `arity` |
 | `delete` | Remove the rows a predicate matches: `{from: 't where: p}` removes them in place, `{from: t where: p}` returns a new table. Both clauses are required |
@@ -384,14 +404,14 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `if` | Conditional: (if c1 r1 c2 r2 ... else?) — first truthy condition wins |
 | `inner-join` | Inner join — only matching rows from both sides |
 | `insert` | Append rows, or grow a parted table's in-memory live tail with an explicit partition key |
-| `lag` | Shift values one row back, or `n` rows; the first rows are null/sentinel |
-| `lead` | Shift values one row forward, or `n` rows; the last rows are null/sentinel |
+| `lag` | Shift values one row back, or `n` rows (0 returns the input unchanged); the first rows are null/sentinel |
+| `lead` | Shift values one row forward, or `n` rows (0 returns the input unchanged); the last rows are null/sentinel |
 | `left-join` | Left join — all left rows, unmatched filled with null. Keys are a symbol list |
 | `list` | A list of its arguments, of any types |
 | `map` | `(map f v)` applies `f` to each element of `v`; `(map f val v)` calls `f(val, elem)` for each element, passing `val` whole each time |
 | `map-left` | Map each element of the left over the whole right |
 | `map-right` | Map the whole left over each element of the right |
-| `modify` | Functional table update (returns new table) |
+| `modify` | Apply fn (optionally with arg) to a table column or dict entry, returning a new table or dict |
 | `or` | Logical OR; element-wise on vectors and lists, each element by its truthiness, in a query too (lengths must match) |
 | `pivot` | Pivot table — reshape long to wide format |
 | `pmap` | `map` with the calls run in parallel on the pool's workers when the function is proven pure and the calls are worth it; the same result, result types, error and 2 or 3 arguments as `map` |
@@ -410,7 +430,7 @@ Every builtin registered in `src/` in this checkout, by arity, with its one-line
 | `return` | Early return from the enclosing lambda; with no argument it returns null |
 | `rule` | Define a Datalog rule (head + body clauses) |
 | `scan` | Running fold (all intermediate results) |
-| `scan-eav` | Query EAV by attribute, returns (e, v) table |
+| `scan-eav` | Query EAV by attribute, returns (e, v) table; with an entity before the attribute, returns that entity's value |
 | `scan-left` | Left-to-right running fold |
 | `scan-right` | Right-to-left running fold (returns a list) |
 | `select` | Query table with optional filter, projection, grouping, and aggregation |
@@ -519,7 +539,7 @@ Aggregation functions reduce vectors to scalar values. Functions marked **aggr**
 
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
-| `sum` | unary | aggr | Sum of all elements | `(sum [1 2 3])` → `6` |
+| `sum` | unary | aggr | Sum of all elements, or key-aligned sum over a nonempty list of dictionaries | `(sum [1 2 3])` → `6` |
 | `prod` | unary | aggr | Product of all non-null numeric elements; empty/all-null returns `1` | `(prod [2 3 4])` → `24` |
 | `all` | unary | aggr | True if every non-null numeric element is truthy; empty/all-null returns `true` | `(all [1 2 3])` → `true` |
 | `any` | unary | aggr | True if any non-null numeric element is truthy; empty/all-null returns `false` | `(any [0 0 3])` → `true` |
@@ -538,7 +558,7 @@ Aggregation functions reduce vectors to scalar values. Functions marked **aggr**
 | `pearson_corr` | binary | aggr | Pearson correlation over paired non-null numeric inputs | `(pearson_corr [1 2 3] [2 4 6])` → `1.0` |
 | `cov` | binary | aggr | Population covariance over paired non-null numeric inputs | `(cov [1 3] [2 6])` → `2.0` |
 | `scov` | binary | aggr | Sample covariance over paired non-null numeric inputs | `(scov [1 3] [2 6])` → `4.0` |
-| `wsum` | binary | aggr | Weighted sum, `sum(weights * values)`, skipping null pairs | `(wsum [1 3] [10 20])` → `70.0` |
+| `wsum` | binary | aggr | Weighted sum over paired vector entries or matching dictionary keys, skipping null pairs | `(wsum [1 3] [10 20])` → `70.0` |
 | `wavg` | binary | aggr | Weighted average, `wsum / sum(weights)`; null for zero total weight | `(wavg [1 3] [10 20])` → `17.5` |
 | `quantile` | binary | aggr | Exact linear-interpolated quantile; probability is `0.0..1.0`; a vector of another type than numbers and temporals is a type error, empty or not | `(quantile [1 2 3 4] 0.5)` → `2.5` |
 | `percentile` | binary | aggr | Exact linear-interpolated percentile; probability is `0..100` | `(percentile [1 2 3 4] 50)` → `2.5` |
@@ -583,7 +603,7 @@ A matrix is a list of equal-length numeric vectors, one per row. F64 and F32 row
 | `mmu` | binary | — | Matrix product: matrix × matrix, matrix × vector, vector × matrix; two vectors give their dot product (an F64 atom) | `(mmu (list [1.0 2.0] [3.0 4.0]) [1.0 1.0])` → `[3.0 7.0]` |
 | `inv` | unary | — | Inverse of a square matrix; a singular matrix raises `domain` | `(inv (list [1.0 2.0] [3.0 4.0]))` → `[[-2.0 1.0] [1.5 -0.5]]` |
 | `lsq` | binary | — | `(lsq b a)` is `b mmu inv a` for a square `a`; for an `a` with more columns than rows, the least-squares solution; a rank-deficient `a` raises `domain` | `(lsq [1.0 2.0] (list [2.0 1.0] [1.0 3.0]))` → `[0.2 0.6]` |
-| `flip` | unary | — | Transpose of a matrix; rows of one type keep it, mixed rows widen to F64 | `(flip (list [1 2 3] [4 5 6]))` → `[[1 4] [2 5] [3 6]]` |
+| `flip` | unary | — | Transpose a matrix (rows of one type keep it, mixed rows widen to F64), turn a dict of columns into a table, or turn a table into a dict | `(flip (list [1 2 3] [4 5 6]))` → `[[1 4] [2 5] [3 6]]` |
 | `gram` | unary | — | `x mmu flip x` without forming the transpose; symmetric, computed on the upper triangle | `(gram (list [1.0 2.0 3.0] [4.0 5.0 6.0]))` → `[[14.0 32.0] [32.0 77.0]]` |
 
 ## Higher-Order Functions { #higher-order }
@@ -597,6 +617,7 @@ Functions that take other functions as arguments for mapping, folding, and filte
 | `fold` | variadic | — | Reduce with a function, from an initial value or else the first element | `(fold + 0 [1 2 3])` → `6` |
 | `fold-left` | variadic | — | Left-associative fold | `(fold-left - 10 [1 2 3])` → `4` |
 | `fold-while` | variadic | — | Fold that stops when the accumulator fails pred | `(fold-while (fn [a] (< a 100)) + 0 (til 1000))` → `105` |
+| `converge` | variadic | — | Iterate fn from x until fixed point, for n steps, or while pred holds | `(converge 5 (fn [x] (* x 2)) 1)` → `32` |
 | `fold-right` | variadic | — | Right-associative fold | `(fold-right - 10 [1 2 3])` → `-8` |
 | `scan` | variadic | — | Running fold (all intermediate results) | `(scan + (enlist 1 2 3))` → `[1 3 6]` |
 | `scan-left` | variadic | — | Left-to-right running fold | `(scan-left + (enlist 1 2 3))` → `[1 3 6]` |
@@ -698,8 +719,8 @@ Query `concat` joins strings row by row when an operand comes from a source colu
 | `fill` | binary | atomic | Replace null values; the replacement is the first argument; f32 input stays f32. A replacement of another numeric or temporal type is cast to the vector's type first, as `(as 'T r)` casts it, so the result is the vector's type whichever cell comes first: `(fill 3 [0Nf 1.5])` is `[3.0 1.5]`, `(fill 2.5 [0N 1])` is `[2 1]` (a float casts to an integer, DATE, TIME or TIMESTAMP toward zero, and to a TIMESPAN to the nearest nanosecond, half away from zero), and `(fill true [0N 1 2])` is `[1 1 2]`. A null atom follows the same rule: `(fill 2.5 0N)` is `2`, so a select projection that fills row by row answers as the vector does. A replacement `as` cannot cast to the vector's type (a DATE into a TIMESPAN vector or a TIMESPAN into a DATE, TIME or TIMESTAMP one; `as` casts a TIME or TIMESTAMP into a TIMESPAN), or one of another kind (a number with a GUID, symbol or string), gives the `LIST` of each cell, whichever comes first: `(fill 3 ["" "ab"])` is `(list 3 "ab")` | `(fill 0 [1 0Nl 3])` → `[1 0 3]` |
 | `reverse` | unary | — | Reverse element order; a table reverses its rows (columns and types kept), a dictionary its entries (keys and values together) | `(reverse [1 2 3])` → `[3 2 1]` |
 | `til` | unary | — | Generate range [0..n) | `(til 5)` → `[0 1 2 3 4]` |
-| `lag` | variadic | lazy/DAG | Shift values one row back, or `n` rows; the first rows are null/sentinel | `(lag [10 20 30])` → `[0Nl 10 20]`, `(lag [10 20 30] 2)` → `[0Nl 0Nl 10]` |
-| `lead` | variadic | lazy/DAG | Shift values one row forward, or `n` rows; the last rows are null/sentinel | `(lead [10 20 30])` → `[20 30 0Nl]`, `(lead [10 20 30] 2)` → `[30 0Nl 0Nl]` |
+| `lag` | variadic | lazy/DAG | Shift values one row back, or `n` rows (0 returns the input unchanged); the first rows are null/sentinel | `(lag [10 20 30])` → `[0Nl 10 20]`, `(lag [10 20 30] 2)` → `[0Nl 0Nl 10]` |
+| `lead` | variadic | lazy/DAG | Shift values one row forward, or `n` rows (0 returns the input unchanged); the last rows are null/sentinel | `(lead [10 20 30])` → `[20 30 0Nl]`, `(lead [10 20 30] 2)` → `[30 0Nl 0Nl]` |
 | `deltas` | unary | lazy/DAG | Adjacent differences, of the type `-` gives: TIMESTAMP → TIMESPAN, TIME → TIMESPAN, DATE → I32 (days), TIMESPAN → TIMESPAN, other integers → I64, floats → F64; first row is null | `(deltas [10 15 13])` → `[0Nl 5 -2]` |
 | `ratios` | unary | lazy/DAG | Adjacent ratios as f64; first row is null | `(ratios [2 4 8])` → `[0Nf 2.0 2.0]` |
 | `fills` | unary | lazy/DAG | Forward-fill nullable vectors, or every column of a table | `(fills (as 'I64 (list 0N 2 0N)))` → `[0Nl 2 2]` |
@@ -837,17 +858,18 @@ Create and manipulate tables, dictionaries, and their metadata.
 | `cols` | unary | — | Get table column names | `(cols trades)` → `[sym price size time date]` |
 | `value` | unary | — | Get column data (table) or values (dict) | `(value d)` |
 | `get` | binary | — | Lookup key in dict or column in table | `(get d 'a)` → `1` |
-| `remove` | binary | — | Remove key from dictionary | `(remove d 'a)` |
+| `remove` | binary | — | Remove a dictionary key or table columns named by a symbol, symbol vector, or symbol list | `(remove d 'a)` |
+| `hconcat` | binary | — | Combine two flat, equal-height tables side by side (horizontal concat) | `(hconcat t1 t2)` |
 | `row` | binary | — | Extract single row from table as dict | `(row trades 0)` |
 | `meta` | unary | — | Table metadata as a dict: its type and its column count | `(meta trades)` |
-| `xcol` | binary | — | Rename all table columns; names must match column count | `(xcol trades [ticker px sz tm dt])` |
+| `xcol` | binary | — | Rename table columns by full vector or {old: new} dict | `(xcol trades [ticker px sz tm dt])` |
 | `xcols` | binary | — | Project/reorder named columns | `(xcols trades [size sym])` |
 | `xkey` | binary | — | Build a dict keyed by unique column value(s), with row dict values for remaining columns | `(xkey trades 'time)` |
 | `xgroup` | binary | — | Group rows by column value(s), returning dict key -> table slice | `(xgroup trades 'sym)` |
 | `fkeys` | unary | — | Inspect linked-column metadata as `column -> target table` | `(fkeys fact)` |
 | `union-all` | binary | — | Concatenate two tables (all rows, no dedup). A parted operand (`.db.parted.get`) is read into memory first: the result is a plain table, and the partition key becomes a column | `(union-all t1 t2)` |
 | `unify` | binary | — | A two-element list of both values, as given (no merge, no type coercion) | `(unify d1 d2)` |
-| `modify` | variadic | restricted | Functional table update (returns new table) | `(modify trades 'price (fn [p] (* p 1.1)))` |
+| `modify` | variadic | restricted | Apply fn (optionally with arg) to a table column or dict entry, returning a new table or dict. For a dict with a key vector, `fn` is applied sequentially to each key with the same optional `arg`, so repeated keys see earlier updates (e.g., `(modify {a: 1 b: 2} [a b] + 10)` → `{a:11 b:12}`). Missing keys raise `domain` without mutating the original dict, and `fn` must accept evaluated values even for an empty key vector. An empty batch does not invoke the callback or check its arity. For a multi-column table, the callback must return a valid column with the same logical row count (`type` / `domain` otherwise) | `(modify trades 'price (fn [p] (* p 1.1)))` |
 | `delete` | unary | special, restricted (named target) | Remove the rows a predicate matches: `{from: 't where: p}` removes them in place, `{from: t where: p}` returns a new table. Both clauses are required | `(delete {from: 'trades where: (> price 100)})` |
 | `ungroup` | unary | — | Flatten a grouped table's nested list columns into one row per element | `(ungroup gt)` |
 | `pivot` | variadic | — | Pivot table — reshape long to wide format | `(pivot trades 'sym 'date 'price sum)` |
@@ -891,7 +913,7 @@ Special forms that bridge to the Rayforce DAG executor for high-performance colu
 | Function | Type | Flags | Description | Example |
 |---|---|---|---|---|
 | `select` | variadic | special | Query table with optional filter, projection, grouping, and aggregation. A `by:` key whose value is one atom, such as `(at [5 6] 0)`, `(if true 5 6)` or a name holding `5`, is the key of every row: the rows form one group, written bare or as a by-dict value ([#2149](https://github.com/RayforceDB/rayforce/issues/2149)) . Under `by:`, an output whose groups each give an atom of one type is a column of that type, decided from the values whatever expression gives them, `(+ 3 4)` or a name holding 7 as `7`; over no group a computed output stays an empty LIST ([#2163](https://github.com/RayforceDB/rayforce/issues/2163)) | `(select {from: t a: a})` |
-| `window` | variadic | special | Partitioned window query. `frame:` is `'whole`, `'running`, or a positive trailing row count. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window. `asc:` and `desc:` name the sort columns in the order written: `asc:` sorts ascending, `desc:` descending. `(lag col)` and `(lead col)` give the value one row back or ahead in the partition's order, `(lag col n)` and `(lead col n)` the value `n` rows away, in the value column's type and null where the partition has no such row; `n` is evaluated once, as the direct call's argument is, and a count that reads a column of the table is a `domain` error; `frame:` does not bear on them. The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is the key `0.0` ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)), every null or NaN float is one key, and two GUIDs are one key when their bytes are ([#2169](https://github.com/RayforceDB/rayforce/issues/2169)). `(rank col)` is the builtin `rank` over each partition's rows, read in the partition's order: a row's 0-based place in the ascending order of `col` within its partition; `frame:` does not bear on it | `(window {from: t part: [sym] asc: [time] frame: 5 funcs: {avg5: (avg price)}})` |
+| `window` | variadic | special | Partitioned window query. `frame:` is `'whole`, `'running`, or a positive trailing row count. The result keeps every input column and adds the `funcs:` outputs; an output named like an input column or another output is a `domain` error. `first` and `last` give the frame's first or last row, a null included, in the value column's type; `min` and `max` skip nulls and keep the value column's type too, ordering SYM and STR by text and GUID by bytes, as `min` and `max` do outside a window. `asc:` and `desc:` name the sort columns in the order written: `asc:` sorts ascending, `desc:` descending. `(lag col)` and `(lead col)` give the value one row back or ahead in the partition's order, `(lag col n)` and `(lead col n)` the value `n` rows away (0 returns the column unchanged), in the value column's type and null where the partition has no such row; `n` is evaluated once, as the direct call's argument is, and a count that reads a column of the table is a `domain` error; `frame:` does not bear on them. The `part:` keys group rows as `select`'s `by:` does: a float `-0.0` is the key `0.0` ([#2170](https://github.com/RayforceDB/rayforce/issues/2170)), every null or NaN float is one key, and two GUIDs are one key when their bytes are ([#2169](https://github.com/RayforceDB/rayforce/issues/2169)). `(rank col)` is the builtin `rank` over each partition's rows, read in the partition's order: a row's 0-based place in the ascending order of `col` within its partition; `frame:` does not bear on it | `(window {from: t part: [sym] asc: [time] frame: 5 funcs: {avg5: (avg price)}})` |
 | `update` | variadic | special, restricted (named target) | Add or modify columns: `{from: 't …}` updates the named table in place, `{from: t …}` returns a new table | `(update {from: t b: (* a 2)})` |
 | `insert` | variadic | special, restricted (named target) | Append rows, or grow a parted table's in-memory live tail with an explicit partition key; every column of the payload adds the same number of rows (`length` otherwise, and a named table keeps its value); a quoted target names the innermost visible local or parameter before a global, through a literal `insert` head or a global alias of it | `(insert 't 2024.01.16 rows)` |
 | `upsert` | variadic | special, restricted (named target) | Insert or update flat-table rows by key match (target, key, row); a null key matches a null-keyed row for every key type, and a key value the key column cannot hold is a `domain` error | `(upsert t 'x {x: 10 y: 20})` |
@@ -1072,7 +1094,8 @@ Printing, file I/O, CSV loading, and script execution.
 | `read-bytes` | unary | restricted | Read file contents as a `U8` byte vector, to EOF | `(read-bytes "file.bin")` |
 | `write` | binary | restricted | Write a string to a file | `(write "file.txt" "content")` |
 | `write-bytes` | binary | restricted | Write a `U8` byte vector to a file | `(write-bytes "file.bin" bytes)` |
-| `load` | unary | restricted | Load and evaluate a Rayfall script file. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set; absolute paths are used as given; a failure names every path tried | `(load "lib.rfl")` |
+| `load` | unary | restricted | Load and evaluate a Rayfall script file and answer its last value. A relative path is tried against the working directory, then below `RAYFORCE_HOME` when set, then below each directory of `RAYFORCE_PATH` in order (`:`-separated, `;` on Windows; empty entries skipped); the first that exists is evaluated, and a failure other than a missing file stops the search; absolute paths are used as given; a failure names the paths tried, in order, counting those past the message's 255 bytes as `and N more` | `(load "lib.rfl")` |
+| `require` | unary | restricted | Load a Rayfall script once: the file is found as `load` finds it, evaluated the first time, and every later `require` of the same file (by its real path, so a relative or absolute name or a symlink is one file) answers the first call's value without evaluating it again; a failed evaluation is not kept, so the next call evaluates the file again; a file required again while it is being evaluated is a `domain` error `require: circular` naming it | `(require "lib.rfl")` |
 | `exit` | unary | restricted | Exit the process with status code | `(exit 0)` |
 | `resolve` | variadic | special | Resolve a symbol in the current scope | `(resolve 'x)` |
 | `timeit` | variadic | special | Evaluate an expression and return the elapsed time in milliseconds | `(timeit (sum (til 1000000)))` |
@@ -1120,11 +1143,14 @@ System interaction, metaprogramming, diagnostics, and runtime inspection.
 | `.sys.profile.reset` | nullary | restricted | Drop the call profiler's rows | `(.sys.profile.reset)` |
 | `.sys.querylog` | variadic | — | Ambient per-query statistics ring as a table (opt-in via `-Q` / `.sys.querylog.enable`); a `seq` column numbers every logged query from 1, and `(.sys.querylog n)` answers only the rows with `seq >= n` | `(.sys.querylog)`, `(.sys.querylog 4200)` |
 | `.sys.querylog.stats` | variadic | — | The query-statistics ring's counters: `next` seq, rows `dropped` by the wrap, `capacity` | `(.sys.querylog.stats)` |
+| `.sys.querylog.timing` | variadic | — | Receive timing of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `arrived` (timestamp) and `queued-ms` (wait before the server took the request up), null where not known (see `.ipc.rxtime`) | `(.sys.querylog.timing)`, `(.sys.querylog.timing 4200)` |
+| `.sys.querylog.refusals` | variadic | — | Refusals of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `refused`, the `access` errors the request made while restricted (`-U`), counted whether or not a `try` caught them, 0 for none | `(.sys.querylog.refusals)`, `(.sys.querylog.refusals 4200)` |
 | `.sys.querylog.enable` | variadic | restricted | Toggle query-statistics logging; returns new state | `(.sys.querylog.enable 1)` |
 | `.sys.join.par.min` | variadic | restricted | Read or set the probe-side rows from which a hash join's probe goes parallel; returns the value in effect | `(.sys.join.par.min 65536)` |
 | `.sys.info` | nullary | — | Host and process info (cores, page size, total memory, workers, pid, hostname) | `(.sys.info)` |
 | `.idx.uses` | unary | — | Per-column count of index hits since the previous call; the first call arms the counter. See [`.idx.uses`](../namespaces/idx.md#idx-uses) | `(.idx.uses t)` → `{a:1}` |
 | `.repl.complete` | unary | — | Sorted names (builtins, keywords, session bindings) that start with a prefix. See [`.repl.complete`](../namespaces/repl.md#repl-complete) | `(.repl.complete "xas")` → `[xasc]` |
+| `.repl.search` | unary | — | Find public builtins by name, summary or usage. See [`.repl.search`](../namespaces/repl.md#repl-search) | `(.repl.search "shift")` → `[lag lead]` |
 | `.repl.signature` | unary | — | How a named global is called: kind, calling convention, special form, lambda parameters, documented usage; calls nothing. See [`.repl.signature`](../namespaces/repl.md#repl-signature) | `(at (.repl.signature 'min) 'kind)` → `'unary` |
 | `.repl.definition` | unary | restricted | Where the function a named global holds was written: file, `(fn …)` span, text, and a digest of the loaded source. See [`.repl.definition`](../namespaces/repl.md#repl-definition) | `(at (.repl.definition 'add) 'start)` → `[0 9]` |
 | `.repl.inspect` | variadic | — | Kind, type and length of a named global or member path, with its dict member or table column names and types, read from headers only. See [`.repl.inspect`](../namespaces/repl.md#repl-inspect) | `(at (.repl.inspect 't) 'keys)` → `[a b]` |
@@ -1181,12 +1207,14 @@ Persistent columnar storage — splayed (one file per column) and partitioned ta
 | `.db.parted.get` | variadic | — | Load partitioned table from root directory | `(.db.parted.get "db" 'trades)` |
 | `.db.parted.tables` | variadic | — | List table names under a parted root (from the most recent partition) | `(.db.parted.tables "db")` |
 | `.db.parted.fill` | variadic | restricted | Backfill missing tables across a parted db's partitions | `(.db.parted.fill "db")` |
+| `.db.parted.append` | variadic | restricted | Append a table's rows to one partition of a parted table on disk; the key is the last partition's (it grows) or later (a new partition); `rows` has the physical columns, no virtual key; optional `{index: bool, durable: bool}`; a table already mounted keeps its rows until the next `.db.parted.get` | `(.db.parted.append "db" 'trades 2024.01.16 new_trades)` |
 | `.parquet.meta` | unary | restricted | Column-chunk metadata table of a Parquet file; see [`.parquet.*`](../namespaces/parquet.md) | `(.parquet.meta "t.parquet")` |
 | `.parquet.read` | variadic | restricted | Read a Parquet file into a table; optional projection or options before the path | `(.parquet.read "t.parquet")` |
 | `.parquet.scan` | variadic | restricted | Reusable lazy `select` source over a Parquet file; optional options before the path | `(select {from: (.parquet.scan "t.parquet") where: (> x 0)})` |
 | `.parquet.each` | variadic | restricted | Deliver a Parquet file to a callback in chunks; returns the number of rows delivered | `(.parquet.each "t.parquet" (fn [chunk] ...))` |
-| `.parquet.splayed` | variadic | restricted | Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'shared/'column reproducible: bool}` | `(.parquet.splayed "t.parquet" "db/t")` |
+| `.parquet.splayed` | variadic | restricted | Import a Parquet file as a splayed table; returns the row count; optional `{types: [...] strict: bool compress: bool symfile: 'column/'shared reproducible: bool}` | `(.parquet.splayed "t.parquet" "db/t")` |
 | `.parquet.parted` | variadic | restricted | Import Parquet files into a partitioned table under a root; returns the row count; optional `{types: [...] rows: n strict: bool compress: bool reproducible: bool}` | `(.parquet.parted "t.parquet" "db" 'trades)` |
+| `.parquet.write` | variadic | restricted | Write an I64/F64/STR table to an uncompressed Parquet file; returns the row count; optional `{rows: n page: n}` | `(.parquet.write t "t.parquet")` |
 
 ```lisp
 ; Save and reload a splayed table
@@ -1209,11 +1237,19 @@ IPC for connecting to remote Rayforce instances. Uses binary serialization on th
 | `.ipc.open` | variadic | restricted | Open a connection to host:port (optional connect timeout in ms, or an options dict with `timeout`, `compress`, `keepalive`, `transport`), returns handle | `(.ipc.open "localhost:5000" 2000)` |
 | `.ipc.close` | unary | restricted | Close an IPC connection handle | `(.ipc.close h)` |
 | `.ipc.send` | variadic | restricted | Send a value over an IPC handle (sync request); optional third argument is a deadline in ms | `(.ipc.send h "(sum (til 100))")`, `(.ipc.send h "(sum (til 100))" 2000)` |
-| `.ipc.handle` | variadic | — | Current connection handle inside any `.ipc.on.*` hook, `-1` outside; given a live connection handle, that connection's view (`inbound`, `transport`, `limit_bytes`, `limit_frames`, `queued_bytes`, `queued_frames`, `hwm_bytes`) | `(.ipc.handle)`, `(.ipc.handle h)` |
+| `.ipc.send.cb` | variadic | restricted | Send a sync request without waiting: returns null at once, and fn gets the reply later from the poll loop (an error as the dict try gives), or an io error at the deadline or when the connection closes first | `(.ipc.send.cb h "(count trades)" (fn [r] (set n r)) 2000)` |
+| `.ipc.handle` | variadic | — | Current connection handle inside any `.ipc.on.*` hook or `.ipc.send.cb` callback, `-1` outside; given a live connection handle, that connection's view (`inbound`, `transport`, `limit_bytes`, `limit_frames`, `queued_bytes`, `queued_frames`, `hwm_bytes`) | `(.ipc.handle)`, `(.ipc.handle h)` |
 | `.ipc.handles` | variadic | — | Every open IPC connection of this process as a table, one row per connection in handle order: the columns of `(.ipc.handle h)` and `opened`, when it was accepted or opened. Allowed under `-U` | `(.ipc.handles)` |
 | `.ipc.auto_journal_eval` | variadic | — | `true` while evaluating inside an auto-journaled IPC request (the request itself is the journal entry and `.log.write` refuses), `false` otherwise | `(if (.ipc.auto_journal_eval) null (.log.write x))` |
 | `.ipc.txlimit` | variadic | restricted | Transmit backlog policy: `()` reads the process default, `(bytes [frames])` sets it, `(h bytes frames)` overrides one connection; a frame that would exceed a connection's limit is refused and a multicast subscriber is dropped and closed | `(.ipc.txlimit 8388608 64)` |
 | `.ipc.transport` | variadic | restricted | Read or set the transport policy, `'auto`, `'tcp`, `'shm` or `'rdma`: what this process offers as a server and asks for as a client | `(.ipc.transport 'tcp)` |
+| `.ipc.defer` | variadic | restricted | Inside `.ipc.on.sync`, defer the reply to the sync request being handled: returns its token, the hook's value is not sent, and once the hook returns reads on its connection pause until `.ipc.reply` or `.ipc.reply.err` answers the token, or a `limit` error is sent at the timeout (default 30000 ms, at most 86400000) | `(set .ipc.on.sync (fn [m] (if (== m "slow") (do (set tok (.ipc.defer 5000)) 0) (eval (parse m)))))` |
+| `.ipc.reply` | binary | restricted | Complete deferred request `token` with `value`; returns `true`. If an earlier reply is pending, transmission and read resumption wait for it | `(.ipc.reply tok 42)` |
+| `.ipc.reply.err` | binary | restricted | Complete deferred request `token` with an error carrying `message`; returns `true`. If an earlier reply is pending, transmission and read resumption wait for it | `(.ipc.reply.err tok "not ready")` |
+| `.ipc.deferred` | variadic | — | How many deferred sync requests are outstanding on the calling thread (its poll loop). Allowed under `-U` | `(.ipc.deferred)` |
+| `.ipc.rxtime` | variadic | restricted | Read or set receive timing (Linux, plain TCP, off by default): inbound requests carry the kernel's receive time of their final byte, read by `.ipc.arrived` and `.sys.querylog.timing`; returns the setting in force | `(.ipc.rxtime 1)` |
+| `.ipc.hangup` | variadic | restricted | Read or set whether a sync request whose client hung up (closed, reset or half-closed its connection) stops at its next checkpoint with a cancel error (off by default); returns the setting in force | `(.ipc.hangup 1)` |
+| `.ipc.arrived` | variadic | — | When the IPC request being served arrived, as a timestamp (the kernel's receive time of its final byte, with `.ipc.rxtime` on); null outside a request or when not known | `(.ipc.arrived)` |
 | `.mc.sub` | variadic | — | Subscribe the calling connection to a multicast topic (symbol or string); the filter argument must be null. Returns the sequence number the next publication will carry. A non-null filter raises `nyi`. See [Multicast topics](../storage/ipc.md#multicast) | `(.ipc.send h (list '.mc.sub "depth" null))` |
 | `.mc.unsub` | unary | — | Remove the calling connection's subscription to a topic; null; an unknown topic is not an error | `(.mc.unsub "depth")` |
 | `.mc.pub` | binary | restricted | Publish a payload to every subscriber of a topic as an async `(upd topic seq payload)`; returns the sequence number, or `0` when the topic has no subscribers (nothing is sent and the sequence does not advance) | `(.mc.pub "depth" batch)` |
@@ -1241,7 +1277,7 @@ Built-in Entity-Attribute-Value store. The EAV table has three columns: `e` (ent
 | `datoms` | variadic | — | Create an empty EAV table | `(datoms)` |
 | `assert-fact` | variadic | — | Append a triple (e, a, v) to the EAV table | `(assert-fact db 1 'name 100)` |
 | `retract-fact` | variadic | — | Remove a triple from the EAV table | `(retract-fact db 1 'name 100)` |
-| `scan-eav` | variadic | — | Query EAV by attribute, returns (e, v) table | `(scan-eav db 'name)` |
+| `scan-eav` | variadic | — | Query EAV by attribute, returns (e, v) table; with an entity before the attribute, returns that entity's value | `(scan-eav db 'name)` |
 | `pull` | variadic | — | Entity-centric retrieval — returns all attributes as dict | `(pull db 1)` → `{name:100 age:30}` |
 
 ```lisp

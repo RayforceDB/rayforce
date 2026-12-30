@@ -29,6 +29,7 @@
 #include "table/table.h"
 #include "store/enccol.h"
 #include "table/sym.h"
+#include "table/domain.h"   /* ray_sym_domain_retain: an index child copied */
 #include "lang/eval.h"
 #include "ops/ops.h"
 #include "ops/rowsel.h"
@@ -3687,7 +3688,7 @@ static double enc_dbl(int64_t b) { double d; memcpy(&d, &b, 8); return d; }
 
 ray_zone_class_t ray_enc_zone_class(ray_t* encv, uint16_t cmp_op, int64_t key_i, double key_f) {
     ray_enccol_t* e = enc_zone_col(encv, RAY_IDX_ZONE);
-    if (!e || e->null_count != 0) return RAY_ZONE_UNKNOWN;       /* idx_fresh_nonull */
+    if (!e || ray_enccol_null_count(e) != 0) return RAY_ZONE_UNKNOWN;       /* idx_fresh_nonull */
     bool is_float = (e->type == RAY_F32 || e->type == RAY_F64);
     bool is_int   = !is_float && (numeric_elem_size(e->type) > 0);
     if (!is_float && !is_int) return RAY_ZONE_UNKNOWN;
@@ -5413,8 +5414,8 @@ ray_t* ray_idx_info_fn(ray_t* v) {
     return ray_index_info(v);
 }
 
-static const char* const k_enc_names[10] = {
-    "raw", "const", "for_bp", "delta_bp", "rle", "dict", "alp", "alp_rd", "str_dict", "fsst"
+static const char* const k_enc_names[RAY_ENC_N_CODES] = {
+    "raw", "const", "for_bp", "delta_bp", "rle", "dict", "alp", "alp_rd", "str_dict", "fsst", "guid_dict"
 };
 
 /* (.idx.info col) | (.idx.info table 'col): the column's format.  Reads
@@ -5463,15 +5464,15 @@ ray_t* ray_idx_info_vary_fn(ray_t** args, int64_t n) {
     r = dict_append_sym_i64(&keys, &vals, "gen", gen2 ? 2 : 0);
     if (RAY_IS_ERR(r)) goto fail;
 
-    ray_t* ek = ray_sym_vec_new(RAY_SYM_W64, 10);
-    ray_t* ev = RAY_IS_ERR(ek) ? ek : ray_list_new(10);
+    ray_t* ek = ray_sym_vec_new(RAY_SYM_W64, RAY_ENC_N_CODES);
+    ray_t* ev = RAY_IS_ERR(ek) ? ek : ray_list_new(RAY_ENC_N_CODES);
     if (RAY_IS_ERR(ek) || RAY_IS_ERR(ev)) {
         r = RAY_IS_ERR(ek) ? ek : ev;
         if (!RAY_IS_ERR(ek)) ray_release(ek);
         goto fail;
     }
     if (gen2) {
-        for (int k = 0; k < 10; k++) {
+        for (int k = 0; k < RAY_ENC_N_CODES; k++) {
             if (!ci.vectors[k]) continue;
             r = dict_append_sym_i64(&ek, &ev, k_enc_names[k], ci.vectors[k]);
             if (RAY_IS_ERR(r)) { if (!RAY_IS_ERR(ek)) ray_release(ek); if (!RAY_IS_ERR(ev)) ray_release(ev); goto fail; }
@@ -6151,7 +6152,8 @@ int ray_index_find_vec(ray_t* col, ray_t* nd, int64_t* out, bool* any_miss) {
 /* A heap copy of child vector `v` (same type and length). */
 static ray_t* hx_vec_copy(const ray_t* v) {
     ray_t* c = ray_vec_new(v->type, v->len > 0 ? v->len : 1);
-    if (!c || RAY_IS_ERR(c)) return NULL;
+    if (!c) return NULL;
+    if (RAY_IS_ERR(c)) { ray_error_free(c); return NULL; }
     memcpy(ray_data(c), ray_data((ray_t*)v), (size_t)v->len * (size_t)ray_elem_size(v->type));
     c->len = v->len;
     return c;
@@ -6557,6 +6559,81 @@ void ray_index_append_extend(ray_t* v, ray_t* idx, int64_t n0) {
         return;
     }
     attach_finalize(v, idx);
+}
+
+/* ---- An index of a vector's own, off a column file's mapping ------------- */
+
+static bool idx_child_mapped(const ray_t* c) {
+    return c && !RAY_IS_ERR(c) && c->mmod == 1;
+}
+
+bool ray_index_borrows_mapping(ray_t* idx) {
+    if (!idx || RAY_IS_ERR(idx)) return false;
+    if (idx->mmod == 1) return true;
+    ray_index_t* ix = ray_index_payload(idx);
+    if (ix->markers & RAY_MARK_MMAP) return true;
+    ray_t** slots[4];
+    int nch = idx_child_slots(ix, slots);
+    for (int i = 0; i < nch; i++)
+        if (idx_child_mapped(*slots[i])) return true;
+    return false;
+}
+
+/* A heap copy of an index's child vector `c`, its header as it was (type,
+ * attributes, length, aux: a SYM child's domain, if it names one, gets a
+ * reference of the copy's).  NULL on OOM, or for a child no index of a
+ * vector holds (a slice, an indexed or STR vector). */
+static ray_t* idx_child_copy(ray_t* c) {
+    if (!ray_is_vec(c) || c->type == RAY_STR || c->len < 0 ||
+        (c->attrs & (RAY_ATTR_SLICE | RAY_ATTR_HAS_INDEX)))
+        return NULL;
+    uint8_t esz = ray_sym_elem_size(c->type, c->attrs);
+    if (esz == 0 || (uint64_t)c->len > SIZE_MAX / esz) return NULL;
+    size_t bytes = (size_t)c->len * esz;
+    ray_t* d = ray_alloc(bytes ? bytes : esz);
+    if (!d || RAY_IS_ERR(d)) return NULL;
+    memcpy(d->aux, c->aux, sizeof d->aux);
+    d->type  = c->type;
+    d->attrs = c->attrs & (uint8_t)~RAY_ATTR_ARENA;
+    d->len   = c->len;
+    if (bytes) memcpy(ray_data(d), ray_data(c), bytes);
+    if (d->type == RAY_SYM && d->sym_domain) ray_sym_domain_retain(d->sym_domain);
+    return d;
+}
+
+ray_t* ray_index_own_copy(ray_t* idx) {
+    if (!idx || RAY_IS_ERR(idx) || idx->type != RAY_INDEX) return NULL;
+    ray_index_t* sx = ray_index_payload(idx);
+    switch ((ray_idx_kind_t)sx->kind) {
+    case RAY_IDX_HASH:
+        /* its delta too; one missing an array (a file holds no delta) is
+         * copied child for child below, as it is */
+        if ((sx->u.hash.table && sx->u.hash.gkeys && sx->u.hash.offs && sx->u.hash.rows) ||
+            ray_index_hash_delta(sx))
+            return hash_index_copy(sx);
+        break;
+    case RAY_IDX_UKEY:
+        return NULL;                  /* a table's, never a vector's */
+    default:
+        break;
+    }
+    ray_t* nb = ray_index_alloc((ray_idx_kind_t)sx->kind, sx->parent_type, sx->built_for_len);
+    if (!nb || RAY_IS_ERR(nb)) return NULL;
+    ray_index_t* dx = ray_index_payload(nb);
+    memcpy(dx, sx, sizeof(*dx));      /* kind, markers, saved aux, scalars */
+    dx->markers &= (uint8_t)~(RAY_MARK_MMAP | RAY_MARK_HASH_DELTA);
+    ray_t** ss[4];
+    ray_t** ds[4];
+    int nch = idx_child_slots(sx, ss);
+    idx_child_slots(dx, ds);
+    for (int i = 0; i < nch; i++) *ds[i] = NULL;   /* the block's release frees only copies */
+    for (int i = 0; i < nch; i++) {
+        ray_t* c = *ss[i];
+        if (!c || RAY_IS_ERR(c)) continue;
+        *ds[i] = idx_child_copy(c);
+        if (!*ds[i]) { ray_release(nb); return NULL; }
+    }
+    return nb;
 }
 
 /* Carry `src`'s hash index onto `dst`, a fresh vector holding src's rows

@@ -51,6 +51,7 @@ typedef struct _stat hist_stat_t;
 #else
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/select.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #define hist_open(p, f, m)  open((p), (f), (m))
@@ -374,6 +375,12 @@ int64_t ray_term_getc(ray_term_t* term) {
 
 #else /* Unix */
 
+/* Whether TERM names no terminal that understands escape sequences. */
+static int term_is_plain(void) {
+    const char* name = getenv("TERM");
+    return !name || !*name || strcmp(name, "dumb") == 0;
+}
+
 ray_term_t* ray_term_create(void) {
     ray_t* block = ray_alloc(sizeof(ray_term_t));
     if (!block) return NULL;
@@ -383,9 +390,19 @@ ray_term_t* ray_term_create(void) {
 
     tcgetattr(STDIN_FILENO, &term->oldattr);
     term->newattr = term->oldattr;
-    term->newattr.c_lflag &= ~(ICANON | ECHO | ISIG);
-    term->newattr.c_cc[VMIN]  = 1;
-    term->newattr.c_cc[VTIME] = 0;
+    term->plain = term_is_plain();
+    if (term->plain) {
+        /* Cooked: the tty echoes, edits and signals.  An ECHO switched off
+         * in cooked mode is its owner's choice; in raw mode it is only what
+         * the program before us left. */
+        if (!(term->newattr.c_lflag & ICANON))
+            term->newattr.c_lflag |= ICANON | ECHO;
+        term->newattr.c_lflag |= ISIG;
+    } else {
+        term->newattr.c_lflag &= ~(ICANON | ECHO | ISIG);
+        term->newattr.c_cc[VMIN]  = 1;
+        term->newattr.c_cc[VTIME] = 0;
+    }
     /* TCSADRAIN, not TCSAFLUSH: what was typed before the prompt appeared
      * is kept and read by the line editor, not discarded (#1685) */
     tcsetattr(STDIN_FILENO, TCSADRAIN, &term->newattr);
@@ -410,14 +427,46 @@ void ray_term_destroy(ray_term_t* term) {
 }
 
 int64_t ray_term_getc(ray_term_t* term) {
-    /* Simple blocking read — only called when poll confirms data ready,
-     * or in fallback mode where VMIN=1 provides blocking behavior. */
+    /* A blocking read of one byte, which a SIGINT ends with -2.  A signal
+     * fails a read() with EINTR only if it lands while that read is
+     * blocked: one handled earlier (after the prompt was written but before
+     * the read began) or in another thread leaves the read waiting, and a
+     * cooked tty has discarded what was queued when it sent the signal.  So
+     * the wait is on stdin and SIGINT's pipe together, after a look at the
+     * flag: the handler sets the flag before it writes the pipe, so a
+     * signal before the look is seen by it and one after it wakes the wait
+     * (#3108).  A byte of the pipe whose signal an evaluation answered (it
+     * clears the flag) is drained and the wait goes on. */
+    int sfd = ray_term_sigint_fd();
     for (;;) {
+        if (g_interrupted) {
+            ray_term_sigint_drain();
+            return -2;
+        }
+        if (sfd >= 0 && sfd < FD_SETSIZE) {
+            fd_set rd;
+            FD_ZERO(&rd);
+            FD_SET(STDIN_FILENO, &rd);
+            FD_SET(sfd, &rd);
+            int n = select((sfd > STDIN_FILENO ? sfd : STDIN_FILENO) + 1, &rd, NULL, NULL, NULL);
+            if (n < 0 && errno == EINTR) continue;
+            if (n > 0 && FD_ISSET(sfd, &rd)) {
+                ray_term_sigint_drain();
+                continue;
+            }
+            /* stdin is ready, or select failed: the read reports it */
+        }
         int64_t sz = (int64_t)read(STDIN_FILENO, term->input, 1);
         if (sz > 0) return sz;
         if (sz < 0 && errno == EINTR) {
             if (g_interrupted) return -2;
             continue;
+        }
+        if (sz == 0 && term->plain) {
+            /* A cooked tty reports Ctrl-D as an empty read: hand it on as
+             * the key, which the feed answers. */
+            term->input[0] = KEYCODE_CTRL_D;
+            return 1;
         }
         if (sz == 0) return -1;  /* EOF */
         return sz;  /* real error */
@@ -1577,11 +1626,16 @@ int32_t ray_term_count_unmatched(ray_term_t* term) {
 #define CONT_PROMPT_STR "\033[90m\xe2\x80\xa6\033[0m "  /* gray … (U+2026) */
 #define CONT_PROMPT_LEN 13  /* ESC[90m (5) + … (3) + ESC[0m (4) + space (1) = 13 bytes */
 #define CONT_PROMPT_VIS  2  /* visual: … + space */
+/* The same two on a plain terminal, which is never a Windows one. */
+#define PLAIN_PROMPT_STR      "\xe2\x80\xa3 "
+#define PLAIN_CONT_PROMPT_STR "\xe2\x80\xa6 "
+#define PLAIN_PROMPT_LEN 4  /* ‣ or … (3) + space (1) */
 
 void ray_term_prompt(ray_term_t* term) {
     if (term->prompt_prefix_len > 0)
         term_write(term->prompt_prefix, (size_t)term->prompt_prefix_len);
-    term_write(PROMPT_STR, PROMPT_LEN);
+    if (term->plain) term_write(PLAIN_PROMPT_STR, PLAIN_PROMPT_LEN);
+    else term_write(PROMPT_STR, PROMPT_LEN);
     term->prompt_len = term->prompt_prefix_vis + PROMPT_VIS;
 }
 
@@ -1590,7 +1644,8 @@ void ray_term_continuation_prompt(ray_term_t* term) {
      * stays visually aligned with the active session indicator. */
     if (term->prompt_prefix_len > 0)
         term_write(term->prompt_prefix, (size_t)term->prompt_prefix_len);
-    term_write(CONT_PROMPT_STR, CONT_PROMPT_LEN);
+    if (term->plain) term_write(PLAIN_CONT_PROMPT_STR, PLAIN_PROMPT_LEN);
+    else term_write(CONT_PROMPT_STR, CONT_PROMPT_LEN);
     term->prompt_len = term->prompt_prefix_vis + CONT_PROMPT_VIS;
 }
 
@@ -1607,7 +1662,7 @@ void ray_term_set_prompt_prefix(ray_term_t* term, const char* prefix) {
      * width is whatever ray_term_visual_width sees in the *plain*
      * bytes — the ANSI escapes themselves don't take columns. */
     int n = snprintf(term->prompt_prefix, sizeof(term->prompt_prefix),
-                     "\033[33m%s\033[0m ", prefix);
+                     term->plain ? "%s " : "\033[33m%s\033[0m ", prefix);
     if (n < 0 || n >= (int)sizeof(term->prompt_prefix)) {
         /* Fallback: prefix too long for the buffer — clear instead of
          * truncating mid-escape, which would leak ANSI state on screen. */
@@ -2389,12 +2444,64 @@ static ray_t* feed_normal(ray_term_t* term, int key) {
     }
 }
 
+/* The most bytes of one submission on a plain terminal.  Linux keeps 4095
+ * bytes of a cooked line and drops the rest unseen, so a line that long may
+ * be a cut one and is refused. */
+#define PLAIN_INPUT_MAX (TERM_BUF_SIZE - 2)
+
+/* One byte of a cooked line: the tty has echoed and edited it already, so
+ * there is nothing to draw.  Lines join into one submission by the editor's
+ * bracket rule. */
+static ray_t* feed_plain(ray_term_t* term, int byte) {
+    if (byte == KEYCODE_CTRL_D) {
+        /* After text it does not exit, as in the editor; a second one in a
+         * row does, which is also how a tty that hung up reads. */
+        if (term->buf_len > 0 && !term->plain_eof) {
+            term->plain_eof = 1;
+            return NULL;
+        }
+        term->plain_eof = 0;
+        putchar('\n');
+        fflush(stdout);
+        return RAY_TERM_EOF;
+    }
+    term->plain_eof = 0;
+
+    if (byte != KEYCODE_RETURN) {
+        if (term->buf_len < TERM_BUF_SIZE - 1)
+            term->buf[term->buf_len++] = (char)byte;
+        return NULL;
+    }
+
+    if (term->multiline_len + term->buf_len > PLAIN_INPUT_MAX) {
+        fprintf(stderr, "input too long (max %d bytes)\n", PLAIN_INPUT_MAX);
+        fflush(stderr);
+        ray_term_begin(term);
+        return NULL;
+    }
+    int32_t unmatched = ray_term_count_unmatched(term);
+    memcpy(term->multiline_buf + term->multiline_len, term->buf, (size_t)term->buf_len);
+    term->multiline_len += term->buf_len;
+    term->buf_len = 0;
+    if (unmatched > 0) {
+        term->multiline_buf[term->multiline_len++] = '\n';
+        ray_term_continuation_prompt(term);
+        return NULL;
+    }
+    ray_hist_add(&term->hist, term->multiline_buf, term->multiline_len);
+    ray_t* line = ray_str(term->multiline_buf, (size_t)term->multiline_len);
+    term->multiline_len = 0;
+    return RAY_IS_ERR(line) ? NULL : line;
+}
+
 /* Process one byte from term->input[0].
  * Returns a ray_t* string when a complete line is ready,
  * NULL when more input is needed,
  * RAY_TERM_EOF on EOF/Ctrl-D at empty buffer. */
 ray_t* ray_term_feed(ray_term_t* term) {
     int key = (unsigned char)term->input[0];
+
+    if (term->plain) return feed_plain(term, key);
 
     /* Escape sequence state machine */
     if (term->esc_state > 0)

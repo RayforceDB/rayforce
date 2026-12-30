@@ -110,5 +110,14 @@ void ray_fused_topk_test_pruned(uint64_t* chunks, uint64_t* vectors);
 /* Test hook: 1 when the last ray_fused_topk_select seeded its bound from
  * the directory's SYM prefix extrema before reading any row. */
 uint64_t ray_fused_topk_test_seeded(void);
+/* Test hook: rows of the last ray_fused_topk_select whose predicate was
+ * evaluated, those of them a like read (a like over an integer or temporal
+ * first key reads only the rows whose key can enter the top-k), and a sum
+ * of a hash of each evaluated morsel's rows and how many its like read
+ * (equal on runs that read the same rows). */
+void ray_fused_topk_test_rows(uint64_t* evaluated, uint64_t* like_read, uint64_t* hash);
+/* Test hook: the pruning bound the last ray_fused_topk_select ended with
+ * (a first key's value, or its prefix for a SYM key); false when none. */
+bool ray_fused_topk_test_bound(int64_t* bound);
 
 #endif /* RAY_OPS_FUSED_TOPK_H */

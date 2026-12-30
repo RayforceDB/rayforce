@@ -594,18 +594,23 @@ static bool fold_binary_const(ray_graph_t* g, ray_op_t* node) {
             break;
         }
         case RAY_BOOL: {
+            /* A double can round adjacent integers or timestamp nanoseconds
+             * together. Keep mixed comparisons on the existing numeric path. */
+            bool exact = le->literal->type == re->literal->type &&
+                         (le->literal->type == -RAY_I64 ||
+                          le->literal->type == -RAY_TIMESTAMP);
             /* NaN comparison follows IEEE 754; SQL NULL handled separately
                in executor. */
             double lv = l_is_f64 ? lf : (double)li;
             double rv = r_is_f64 ? rf : (double)ri;
             bool r = false;
             switch (node->opcode) {
-                case OP_EQ:  r = lv == rv; break;
-                case OP_NE:  r = lv != rv; break;
-                case OP_LT:  r = lv < rv; break;
-                case OP_LE:  r = lv <= rv; break;
-                case OP_GT:  r = lv > rv; break;
-                case OP_GE:  r = lv >= rv; break;
+                case OP_EQ:  r = exact ? li == ri : lv == rv; break;
+                case OP_NE:  r = exact ? li != ri : lv != rv; break;
+                case OP_LT:  r = exact ? li < ri : lv < rv; break;
+                case OP_LE:  r = exact ? li <= ri : lv <= rv; break;
+                case OP_GT:  r = exact ? li > ri : lv > rv; break;
+                case OP_GE:  r = exact ? li >= ri : lv >= rv; break;
                 case OP_AND: r = (lv != 0.0) && (rv != 0.0); break;
                 case OP_OR:  r = (lv != 0.0) || (rv != 0.0); break;
                 default: return false;

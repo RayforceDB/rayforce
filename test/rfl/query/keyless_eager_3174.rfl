@@ -1,0 +1,23 @@
+(set t (table [v u] (list [1 2 3 4] ["b" "c" "d" "e"])))
+(try ((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ a 1))) (+ v u)) s: (count a) p: (sum (do 5)) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
+(try ((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ a 1))) (+ v u)) s: (count a) p: (sum (do 5)) later: (raise 8) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
+(try ((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (if true a x))) (+ v u)) s: (count a) p: (sum (do 5)) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
+(try ((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (if true a x))) (+ v u)) s: (count a) p: (sum (do 5)) later: (raise 8) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
+(try ((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ a 1))) (+ v 1)) s: (count a) p: (sum (do 5)) from: t}))) 1000) (fn [e] (get e 'code))) -- (list [10 10 10 10] [10 10 10 10] [11.0 11.0 11.0 11.0] [1 1 1 1] [5 5 5 5])
+(try ((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (if true a x))) (+ v 1)) s: (count a) p: (sum (do 5)) from: t}))) 1000) (fn [e] (get e 'code))) -- (list [10 10 10 10] [10 10 10 10] [10.0 10.0 10.0 10.0] [1 1 1 1] [5 5 5 5])
+(try ((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ v a))) (+ v 1)) s: (count a) p: (sum (do 5)) from: t}))) 1000) (fn [e] (get e 'code))) -- (list [10 10 10 10] [10 10 10 10] [11.0 12.0 13.0 14.0] [1 1 1 1] [5 5 5 5])
+(try ((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ a 1))) (+ v 1)) s: (count a) p: (sum (do 5)) from: t}))) [1000 2000]) (fn [e] (get e 'code))) -- (list [10] [10] [11.0] [2] [5])
+(try ((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (if true a x))) (+ v 1)) s: (count a) p: (sum (do 5)) from: t}))) [1000 2000]) (fn [e] (get e 'code))) -- (list [10 10 10 10] [10 10 10 10] [10.0 10.0 10.0 10.0] [2 2 2 2] [5 5 5 5])
+(try ((fn [a] (value (select {a: (sum v) q: a r: ((fn [x] (as 'F64 (+ v a))) (+ v 1)) s: (count a) p: (sum (do 5)) from: t}))) [1000 2000]) (fn [e] (get e 'code))) -- (list [10 10 10 10] [10 10 10 10] [11.0 12.0 13.0 14.0] [2 2 2 2] [5 5 5 5])
+;; Computed arguments remain eager even if the inner helper never reads them.
+;; Its capture is still scalar, so the adjacent reduction sees one value.
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a 1)) (+ x 1))) a) m: (sum 1) from: t}))) 1000) -- (list [10] [11] [1])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (if true a y)) (+ x 1))) a) m: (sum 1) from: t}))) 1000) -- (list [10] [10] [1])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (as 'F64 (+ a 1))) (+ x 1))) a) m: (sum 1) from: t}))) 1000) -- (list [10] [11.0] [1])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (if true a y)) (+ x u))) a) m: (sum 1) from: t}))) 1000) !- type
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (if true a y)) (+ x "bad"))) a) m: (sum 1) from: t}))) 1000) !- type
+((fn [a] (value (select {a: (sum v) r: ((fn [x] (+ a 1)) (+ a 1)) m: (sum 1) from: t}))) 1000) -- (list [10] [11] [1])
+;; A vector sibling fixes the height, not the scope of the nested capture.
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a 1)) (+ x 1))) a) s: (count a) p: (+ (sum 1) 0) c: v from: t}))) 1000) -- (list [10 10 10 10] [11 11 11 11] [1 1 1 1] [4 4 4 4] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (if true a y)) (+ x 1))) a) s: (count a) p: (+ (sum 1) 0) c: v from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [1 1 1 1] [4 4 4 4] [1 2 3 4])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a 1)) (+ x "bad"))) a) s: (count a) p: (+ (sum 1) 0) c: v from: t}))) 1000) !- type

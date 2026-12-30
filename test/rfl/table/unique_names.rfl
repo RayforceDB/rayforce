@@ -43,6 +43,10 @@
 (try (select {x: a x: b from: t}) (fn [e] (at e 'msg))) -- "select: duplicate column name `x`"
 (try (select {x: (sum a) x: (sum b) from: t}) (fn [e] (at e 'msg))) -- "select: duplicate column name `x`"
 (try (select {s: (sum c) from: t by: [a a]}) (fn [e] (at e 'msg))) -- "select: duplicate column name `a`"
+(try (select {s: (sum c) from: t by: {g: a g: b}}) (fn [e] (at e 'msg))) -- "select: duplicate by: key `g`"
+(try (select {s: (sum c) from: t by: {a: a a: a}}) (fn [e] (at e 'msg))) -- "select: duplicate by: key `a`"
+(try (select {s: (sum c) from: t by: {g: a h: b g: c}}) (fn [e] (at e 'msg))) -- "select: duplicate by: key `g`"
+(try (select {s: (sum c) from: t by: {g: a g: b}}) (fn [e] (at e 'code))) -- 'domain
 (try (count (select {x: a x: b from: t})) (fn [e] (at e 'msg))) -- "select: duplicate column name `x`"
 (try (update {x: 1 x: 2 from: t}) (fn [e] (at e 'msg))) -- "update: duplicate column name `x`"
 ;; the query's clauses are not a dict built as a value: asc: and desc: may
@@ -54,6 +58,47 @@
 (at (select {s: (sum c) from: t by: a by: b}) 'a) -- [1 2]
 (count (select {s: (sum c) from: t by: a take: 1 take: 2})) -- 1
 (at (update {a: 7 a: 8 from: t}) 'a) -- [7 7]
+;; a grouped update has no first-wins: it added a second column of the name
+(set u (table [a b] (list [1 2] [3 4])))
+(try (update {a: (sum b) a: 0 from: u by: b}) (fn [e] (at e 'msg))) -- "update: duplicate column name `a`"
+(try (update {a: (sum b) a: 0 from: u by: b}) (fn [e] (at e 'code))) -- 'domain
+(try (update {a: 0 b: 1 a: (sum b) from: u by: a}) (fn [e] (at e 'msg))) -- "update: duplicate column name `a`"
+(try (update {a: 10 a: 20 from: u by: b}) (fn [e] (at e 'msg))) -- "update: duplicate column name `a`"
+(try (update {a: (sum b) a: 0 from: 'u by: b}) (fn [e] (at e 'msg))) -- "update: duplicate column name `a`"
+(cols u) -- [a b]
+(cols (update {a: (sum b) from: u by: b})) -- [a b]
+
+;; ─────────────────────────── window ────────────────────────────────────────
+;; window keeps every input column: an output named like one, or like another
+;; output, is refused (#3045)
+(set w (table [a b] (list [1 1 2] [10 20 30])))
+(set wm (fn [e] (at e 'msg)))
+(try (window {from: w asc: 'a funcs: {b: (sum a)}}) wm) -- "window: duplicate column name `b`"
+(try (window {from: w asc: 'a funcs: {b: (sum a)}}) (fn [e] (at e 'code))) -- 'domain
+(try (window {from: w funcs: {c: (sum a) c: (sum b)}}) wm) -- "window: duplicate column name `c`"
+(try (window {from: w funcs: {c: (sum a) c: (sum b)}}) (fn [e] (at e 'code))) -- 'domain
+(try (window {from: w funcs: {c: (sum a) d: (sum b) a: (max b)}}) wm) -- "window: duplicate column name `a`"
+(try (window {from: w funcs: {_w0: (sum a) _w0: (sum b)}}) wm) -- "window: duplicate column name `_w0`"
+;; every name is checked before the frame or any call is read
+(try (window {from: w frame: 0 funcs: {b: (sum a)}}) wm) -- "window: duplicate column name `b`"
+(try (window {from: w funcs: {q: (bogus a) b: (sum a)}}) wm) -- "window: duplicate column name `b`"
+(try (window {from: w funcs: {q: (bogus a) q: (sum a)}}) wm) -- "window: duplicate column name `q`"
+(try (window {from: w funcs: {q: (lag a wNoCount) b: (sum a)}}) wm) -- "window: duplicate column name `b`"
+(try (window {from: w funcs: {q: (lag a wNoCount) q: (sum a)}}) wm) -- "window: duplicate column name `q`"
+(set wseen 0)
+(try (window {from: w funcs: {q: (lag a (do (set wseen 1) 1)) q: (max a)}}) wm) -- "window: duplicate column name `q`"
+(try (window {from: w funcs: {q: (lag a (do (set wseen 1) 1)) b: (max a)}}) wm) -- "window: duplicate column name `b`"
+wseen -- 0
+;; distinct names: the input columns, then the outputs as written, and the
+;; errors of the frame and the calls as before
+(window {from: w part: [a] funcs: {d: (sum b) c: (max b)}}) -- (table [a b d c] (list [1 1 2] [10 20 30] [30 30 30] [20 20 30]))
+(window {from: w part: [a] funcs: {q: (sum b) _w0: (max b)}}) -- (table [a b q _w0] (list [1 1 2] [10 20 30] [30 30 30] [20 20 30]))
+(window {from: (table [_w0] (list [1 2])) funcs: {_w1: (sum _w0) q: (max _w0)}}) -- (table [_w0 _w1 q] (list [1 2] [3 3] [2 2]))
+(window {from: w frame: 0 funcs: {c: (sum a)}}) !- range
+(try (window {from: w funcs: {q: (bogus a) c: (sum a)}}) wm) -- "window: unsupported window function 'bogus'"
+(window {from: w funcs: {q: (lag a wNoCount) c: (sum a)}}) !- name
+(window {from: w funcs: {q: (lag a (do (set wseen 1) 1)) c: (max a)}}) -- (table [a b q c] (list [1 1 2] [10 20 30] [0Nl 1 1] [2 2 2]))
+wseen -- 1
 
 ;; ─────────────────────────── decoding ──────────────────────────────────────
 ;; a payload naming a key or a column twice: the last `c` made a `b`

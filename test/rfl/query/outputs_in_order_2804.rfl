@@ -1,0 +1,82 @@
+;; #2804: on every route an output reads only the outputs written before
+;; it: a name, (at name 'k) or a dotted path that an output written after it
+;; holds reads what it reads with that output named otherwise, its global
+;; or its column.
+(set t (table [v g k] (list [300 100 200 5 7 9] [0 1 0 1 0 1] [0 0 0 1 1 1])))
+(set N 7)
+(set V [10 20])
+(set my2 (dict ['U] (list [10 20])))
+;; keyless
+(at (select {s: (sum v) r: (count N) N: (sum v) from: t}) 'r) -- (at (select {s: (sum v) r: (count N) ZZ: (sum v) from: t}) 'r)
+(at (select {s: (sum v) r: (count N) N: (sum v) from: t}) 'r) -- [1]
+(select {s: (sum v) r: (+ (sum v) my2.U) my2: v from: t}) !- domain
+(select {s: (sum v) r: (+ (sum v) my2.U) ZZ: v from: t}) !- domain
+(at (select {s: (sum v) r: (+ (sum v) my2.U) my2: (sum v) from: t}) 'r) -- (at (select {s: (sum v) r: (+ (sum v) my2.U) from: t}) 'r)
+;; by:, by: with where:, by: [g k]
+(at (select {s: (sum v) r: (count N) N: (sum v) from: t by: g}) 'r) -- [1 1]
+(at (select {s: (sum v) r: (+ (sum v) my2.U) my2: (sum v) from: t by: g}) 'r) -- [517 134]
+(at (select {s: (sum v) r: (count N) N: (sum v) from: t by: g where: (> v 6)}) 'r) -- [1 1]
+(at (select {s: (sum v) r: (count N) N: 7 from: t by: [g k]}) 'r) -- [1 1 1 1]
+;; update by:
+(at (update {s: (sum v) r: (count N) N: (sum v) from: t by: g}) 'r) -- [1 1 1 1 1 1]
+(at (update {s: (sum v) r: (+ (sum v) N) N: 99 from: t by: g}) 'r) -- [514 121 514 121 514 121]
+;; an earlier output is read, as before
+(at (select {s: (sum v) N: (sum v) r: (+ s N) from: t by: g}) 'r) -- [1014 228]
+;; an output named like a column: an earlier read of the name reads the column
+(at (select {d: (dev v) v: (var v) from: t by: g}) 'd) -- (at (select {d: (dev v) from: t by: g}) 'd)
+;; a from: that is a nested select or update
+(at (select {s: (sum v) r: (count N) N: (sum v) from: (select {from: t v: v g: g}) by: g}) 'r) -- [1 1]
+(at (select {s: (sum v) r: (count N) N: (sum v) from: (update {w: v from: t}) by: g}) 'r) -- [1 1]
+;; many outputs
+(at (select {r: (count N) o1: (sum v) o2: (sum v) o3: (sum v) o4: (sum v) o5: (sum v) o6: (sum v) o7: (sum v) o8: (sum v) o9: (sum v) o10: (sum v) o11: (sum v) o12: (sum v) o13: (sum v) o14: (sum v) o15: (sum v) o16: (sum v) o17: (sum v) N: (sum v) from: t by: g}) 'r) -- [1 1]
+;; a message about a renamed output names it
+(select {r: (count N) N: (first (sum v)) from: t by: g}) !- domain
+(try (select {r: (count N) N: (first (sum v)) from: t by: g}) (fn [e] (at e 'msg))) -- "select by: output `N` aggregates an aggregate of the group"
+;; the renamed output's column keeps its name, and the name stays free
+(cols (select {s: (sum v) r: (count N) N: (sum v) from: t by: g})) -- [g s r N]
+;; a later output is still sorted on by its name
+(at (select {r: (+ 0 N) N: (sum v) from: t by: g desc: N}) 'r) -- [7 7]
+;; the renamed output's column is kept in every result shape
+(cols (select {s: (sum v) r: (count N) N: (sum v) from: t})) -- [s r N]
+(cols (update {r: (count N) N: v from: t})) -- [v g k r N]
+(cols (update {s: (sum v) r: (count N) N: (sum v) from: t by: g})) -- [v g k s r N]
+;; an error names the output, never the renamed id
+(try (select {s: (sum v) r: (+ (sum v) Q9) Q9: (sum v) from: t by: g}) (fn [e] (at e 'msg))) -- "'Q9' undefined"
+(try (select {s: (sum v) r: (count Q9) Q9: (sum v) from: t}) (fn [e] (at e 'msg))) -- "column 'Q9' not found"
+;; a by: key named like a later output is still refused
+(try (select {r: (count N) N: (sum v) from: t by: N}) (fn [e] (at e 'msg))) -- "select by: output `N` is named like a by: key but is not that key"
+;; a query that runs code by name is left as written
+(at (select {s: (sum v) r: (eval 'N) N: (sum v) from: t by: g}) 'r) -- (at (select {s: (sum v) r: (eval 'N) from: t by: g}) 'r)
+(at (select {s: (sum v) r: (resolve 'N) N: (sum v) from: t by: g}) 'r) -- (at (select {s: (sum v) r: (resolve 'N) from: t by: g}) 'r)
+;; In the same select, r reads the global and 'N reads the preceding output.
+(select {r: (count N) N: (sum v) b: 'N from: t}) -- (table [r N b] (list [1] [621] [621]))
+(select {r: (count N) N: (sum v) b: 'N from: t by: g}) -- (table [g r N b] (list [0 1] [1 1] [507 114] [507 114]))
+(select {r: (count N) N: (+ v 1) b: 'N from: t}) -- (table [r N b] (list [1 1 1 1 1 1] [301 101 201 6 8 10] [301 101 201 6 8 10]))
+(select {r: (count N) c: (count V) N: (sum v) V: (min v) b: (+ 'N 'V) from: t by: g}) -- (table [g r c N V b] (list [0 1] [1 1] [2 2] [507 114] [7 5] [514 119]))
+;; Only an exact alias is read. An explicit quote keeps its data, even by another name.
+(select {r: (count N) N: (sum v) b: (quote N) from: t}) -- (table [r N b] (list [1] [621] [N]))
+(select {r: (count N) N: (sum v) b: (+ 'N 1) c: (quote N) d: 'N.U from: t by: g}) -- (table [g r N b c d] (list [0 1] [1 1] [507 114] [508 115] [N N] [N.U N.U]))
+(set ordQuote quote)
+(select {r: (count N) N: (sum v) b: (ordQuote 'N) from: t by: g}) -- (table [g r N b] (list [0 1] [1 1] [507 114] [N N]))
+(set ordQuote 0)
+(try (select {r: (count N) N: (sum v) b: (count 'N) from: t by: g}) (fn [e] (at e 'msg))) -- "select by: `N` is an aggregate of the group and cannot be aggregated again"
+;; Reading the output does not replay its leading statement.
+(set ordCalls 0)
+(select {r: (count N) N: (do (set ordCalls (+ ordCalls 1)) (sum v)) b: 'N from: t by: g}) -- (table [g r N b] (list [0 1] [1 1] [507 114] [507 114]))
+ordCalls -- 1
+(set ordCalls 0)
+;; An update does not read its own outputs.
+(set ordUpdate (update {r: (count N) N: (sum v) b: 'N from: t}))
+(at ordUpdate 'r) -- [1 1 1 1 1 1]
+(at ordUpdate 'b) -- [N N N N N N]
+(set ordUpdate 0)
+;; an update over a select by: with no outputs writes the source column it keeps
+(set t1 (table [g v] (list [1] [10])))
+(cols (update {from: (select {from: t1 by: g}) r: v v: 99})) -- [g v r]
+(update {from: (select {from: t1 by: g}) r: v v: 99}) -- (table [g v r] (list [1] [99] [10]))
+(cols (update {r: (count v) v: 1 from: (select {from: t by: g})})) -- [g v k r]
+(set t1 0)
+(set t 0)
+(set N 0)
+(set V 0)
+(set my2 0)

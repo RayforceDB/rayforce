@@ -46,6 +46,7 @@ typedef struct {
     char created[1024];     /* shallowest directory of root begin created */
     char dir[1024];
     char generation[256];
+    bool made_generations;  /* begin created .generations; a failure removes it while empty, best effort: a secondary filesystem failure during removal is not reported */
     ray_compress_t mode;    /* the call's tri-state compress option */
     char cur[1024];         /* destination's current generation dir, "" when none (under the lock) */
     ray_err_t cur_err;      /* resolving cur failed: only an inheriting column fails on it */
@@ -80,8 +81,25 @@ ray_err_t ray_splay_write_table_ctx(ray_t* tbl, ray_splay_write_t* write,
  * of a read right after resolving, and resolve again if one is missing (the
  * splayed loaders and ray_splay_has_schema do). */
 ray_err_t ray_splay_resolve_dir(const char* dir, char* out, size_t out_sz);
+/* NULL when every regular, non-dot file in the published directory `cur`
+ * of table `tbl` is a column `tbl` lists or its `<col>.link`; otherwise an
+ * owned `corrupt` error naming `what` and the first other file (a .d
+ * shortened by hand, whose data an append would drop). */
+ray_t* ray_splay_check_unlisted(ray_t* tbl, const char* cur, const char* what);
 /* Does dir hold a published table (a schema in its selected generation)? */
 bool ray_splay_has_schema(const char* dir);
+/* The same question for a caller that must tell a missing table from one it
+ * cannot read: RAY_OK with *has set, false only for a directory with neither
+ * a .current manifest nor a .d schema.  Anything else (an unreadable or
+ * broken manifest, one naming a generation without a schema, a schema that
+ * stat cannot read or that is not a file) is an error, *has false. */
+ray_err_t ray_splay_probe_schema(const char* dir, bool* has);
+/* Is the schema (.d) of dir's selected generation readable as a load reads
+ * it: a string vector of readable, safe column names?  Reads no column.
+ * NULL when it is, else the owned error a load would answer for it.  A
+ * non-NULL `out` receives the schema read (an owned RAY_STR vector) when it
+ * is readable, NULL otherwise. */
+ray_t* ray_splay_check_schema(const char* dir, ray_t** out);
 
 /* Removes the directory tree `path`, best effort: a link is removed, never
  * what it points to.  Whether it went is the caller's to check. */
@@ -91,6 +109,20 @@ void ray_splay_remove_tree(const char* path);
  * 1024-byte buffers hold: which (0 the table directory, 1 the symfile) and
  * by how many bytes.  Reading clears it. */
 bool ray_splay_path_over(int* which, int64_t* over);
+/* By how many bytes the longest path a first save of tbl into dir (a
+ * directory that holds no table yet; it need not exist) builds would pass
+ * the store's 1023-byte limit, measured as that save measures it: its
+ * /.write.lock, /.d.tmp and each column's longest file.  *over <= 0: every
+ * path fits.  RAY_OK, or the error resolving a column's generation. */
+ray_err_t ray_splay_fresh_path_over(ray_t* tbl, const char* dir, ray_compress_t mode,
+                                    bool sym_col, int64_t* over);
+/* By how many bytes the longest path a reader of tbl, published at dir as a
+ * first save writes it (no generation: its files are in dir itself), opens
+ * would pass the store's 1023-byte limit: its /.current (looked up first),
+ * /.d, each column's /<column> and a linked column's /<column>.link (as
+ * store/col.c reads it).  A table published by a rename (its files written
+ * under a shorter name) is readable only where this is <= 0. */
+int64_t ray_splay_read_path_over(ray_t* tbl, const char* dir);
 /* Does tbl hold SYM data a shared symfile encodes? */
 bool ray_splay_has_sym_cols(ray_t* tbl);
 
@@ -150,6 +182,11 @@ ray_err_t ray_splay_save_layout(ray_t* tbl, const char* dir, const char* sym_pat
  * success, else an owned error. */
 ray_t*    ray_splay_append(ray_t* tbl, const char* dir, const char* sym_path, bool sym_given,
                            ray_index_opt_t index, bool durable);
+/* The same; *published (when given) is set once the rows are published,
+ * the .current rename (or a first write's schema) done: an error with it
+ * set came after the commit point, as a failed directory sync does. */
+ray_t*    ray_splay_append_ex(ray_t* tbl, const char* dir, const char* sym_path, bool sym_given,
+                              ray_index_opt_t index, bool durable, bool* published);
 /* The `symfile` option of an options dict (NULL or no key: SHARED): the
  * symbol 'shared or 'column, anything else a domain error.  Returns NULL or
  * an owned error. */
@@ -184,6 +221,9 @@ void      ray_splay_test_parted_reset(void);
  * directory sync after a durable publish's .current rename fails (io). */
 int64_t   ray_splay_test_link_syncs(void);
 void      ray_splay_test_fail_publish_sync(bool on);
+/* Is that hook set?  .db.parted.append fails its own sync after a publish
+ * (the directory that gained the partition or the table) by it too. */
+bool      ray_splay_test_publish_sync_fails(void);
 
 /* Loader accepting a shared FILE domain. It resolves the generation first,
  * then refreshes the cached domain to include any externally appended symbols. */

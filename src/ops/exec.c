@@ -1796,7 +1796,8 @@ static bool idx_lazy_meta_ok(const ray_col_meta_t* m) {
     if (m->index_kind != RAY_IDX_CHUNK_ZONE) return false;
     /* the lazy cost test admits 8-byte columns only */
     if (m->type != RAY_I64 && m->type != RAY_TIMESTAMP) return false;
-    return m->null_count >= 0 ? m->null_count == 0 : !(m->attrs & RAY_ATTR_HAS_NULLS);
+    int64_t nc = ray_col_meta_nulls(m);
+    return nc >= 0 ? nc == 0 : !(m->attrs & RAY_ATTR_HAS_NULLS);
 }
 
 /* The (kind, op, type) pairs the generation-0 single-compare block consults
@@ -1968,6 +1969,7 @@ static bool str_seg_fill(const str_sel_ctx_t* x, str_seg_sel_t* s, ray_col_scrat
             if (decided) { memset(o, miss, (size_t)piece); at += piece; continue; }
             if (s->code >= -1) {
                 const ray_enc_desc_t* d = ray_enccol_descs(s->e, c);
+                if (!d) { ray_scan_fail_note(x->fail, key, ray_enccol_chunk_corrupt(s->e, c)); return false; }
                 if (d[j].encoding == RAY_ENC_STR_DICT) {
                     ray_enc_vview_t vv;                 /* on this task's stack */
                     int vr = ray_enccol_vview(s->e, v, &vv, &err);
@@ -2202,7 +2204,7 @@ static int64_t idx_conj_sym(ray_graph_t* g, ray_op_t* pred) {
  * table: reading it decodes nothing). */
 static bool idx_conj_may_null(ray_graph_t* g, const ray_col_meta_t* m, int64_t sym) {
     if (m->type == RAY_SYM || m->type == RAY_STR) return true;
-    if (m->enc) return m->null_count != 0;
+    if (m->enc) return ray_col_meta_nulls(m) != 0;
     ray_t* c = g->table ? idx_decode_col(g->table, sym) : NULL;
     return !c || ray_vec_may_have_nulls(c);
 }
@@ -2245,7 +2247,7 @@ static bool idx_eqrange_meta_ok(ray_graph_t* g, ray_op_t** conj, int ncj) {
  * 1: every row passes; 2: *sel is the selection; 0: undecided (the fused
  * scan answers, by range); -1: *err owned.  Mirrors the generation-0 steps
  * of the OP_FILTER arm: the same counters in the same order, the same null
- * and float conditions (m->null_count is exact for generation 2). */
+ * and float conditions (ray_col_meta_nulls is exact for generation 2). */
 static int idx_filter_enc_consult(ray_t* enc, const ray_col_meta_t* m, uint16_t cmp_op,
                                   int64_t key_i, double key_f, int is_float,
                                   int64_t nrows, ray_t** sel, ray_t** err) {
@@ -2263,7 +2265,7 @@ static int idx_filter_enc_consult(ray_t* enc, const ray_col_meta_t* m, uint16_t 
         return *sel ? 2 : 0;
     default: break;
     }
-    if (cmp_op != OP_EQ || is_float || m->type == RAY_SYM || m->null_count != 0) return 0;
+    if (cmp_op != OP_EQ || is_float || m->type == RAY_SYM || ray_col_meta_nulls(m) != 0) return 0;
     if (ray_enc_zone_excludes(enc, key_i)) {
         ray_idx_consults[IDX_SITE_FILTER_ZONE]++;
         *sel = ray_index_empty_rowsel(nrows);
@@ -2285,7 +2287,7 @@ static int idx_filter_enc_consult(ray_t* enc, const ray_col_meta_t* m, uint16_t 
 static int idx_filter_enc_in_consult(ray_t* enc, const ray_col_meta_t* m, ray_t* set,
                                      int64_t nrows, ray_t** sel, ray_t** err) {
     *sel = NULL; *err = NULL;
-    if (m->type == RAY_F32 || m->type == RAY_F64 || m->null_count != 0) return 0;
+    if (m->type == RAY_F32 || m->type == RAY_F64 || ray_col_meta_nulls(m) != 0) return 0;
     if (ray_enc_zone_excludes_set(enc, set)) {
         ray_idx_consults[IDX_SITE_FILTER_ZONE]++;
         *sel = ray_index_empty_rowsel(nrows);
@@ -4085,6 +4087,140 @@ static inline bool op_is_heavy(uint16_t opc) {
 #define RAY_EXEC_MAX_DEPTH 64
 static _Thread_local int32_t tl_exec_depth = 0;
 
+/* Local index of the nodes an elementwise walk reaches (#2729).
+ *
+ * exec_elementwise_tree used to carve and zero maps indexed by node id,
+ * i.e. sized to the WHOLE plan, on every call.  exec_if evaluates each
+ * cond/arm through exec_node, so a plan with many ifs over small
+ * elementwise subtrees paid O(node_count) per if — quadratic in the plan
+ * (19.5 MB zeroed for a 1,316-node plan of three nested ifs).  This index
+ * maps node id -> dense slot 0..n-1 for only the reachable nodes, so the
+ * index and evaluation scratch are both O(reachable nodes).
+ *
+ * Two representations of the id -> slot map:
+ *  - sparse: open addressing, linear probing, load kept <= 1/2; an empty
+ *    slot has id == ix == RAY_OP_NONE.  Starts inline (no allocation).
+ *  - direct: a uint32_t per plan node (slot + 1, zero = absent).
+ * The map starts sparse and switches to direct when growing the hash
+ * table would clear at least as many bytes as the direct map. At that
+ * point nc <= 8 * n, so reserving nc uninitialized info entries still
+ * uses O(n) space.
+ *
+ * info[] doubles as the BFS worklist of the discovery pass and holds each
+ * node's in-tree consumer count and the slots of its elementwise
+ * children, so the evaluation walk never consults the map. */
+typedef struct { uint32_t id; uint32_t ix; } ew_slot_t;
+typedef struct { uint32_t id; uint32_t uses; uint32_t kid[2]; } ew_info_t;
+enum { EW_INLINE_LG = 5, EW_INLINE_CAP = 16 };
+typedef struct {
+    ew_slot_t* slots; ray_t* slots_hdr; uint32_t lg;   /* sparse: 1 << lg slots */
+    uint32_t*  direct;                                 /* direct: nc entries, or NULL */
+    uint32_t   nc;                                     /* plan node count */
+    ew_info_t* info;  ray_t* info_hdr;  uint32_t n, cap;
+    /* Small walks (the usual one reaches a single node) stay in these;
+     * a NULL hdr means the inline buffer is in use. */
+    ew_slot_t  slots0[1u << EW_INLINE_LG];
+    ew_info_t  info0[EW_INLINE_CAP];
+} ew_index_t;
+
+static inline uint32_t ew_probe(const ew_index_t* x, uint32_t id) {
+    uint32_t mask = (1u << x->lg) - 1u;
+    uint32_t h = (uint32_t)(id * 0x9E3779B1u) >> (32u - x->lg);
+    while (x->slots[h].id != id && x->slots[h].id != RAY_OP_NONE)
+        h = (h + 1u) & mask;
+    return h;
+}
+
+/* Replace the hash table by the direct map of all nc plan nodes, and give
+ * info[] its final capacity (a walk reaches at most nc distinct nodes), so
+ * no later add grows anything.  info is not cleared: only [0, n) is read. */
+static bool ew_go_direct(ew_index_t* x) {
+    ray_t* hdr = NULL;
+    uint32_t* d = (uint32_t*)scratch_calloc(&hdr, (size_t)x->nc * sizeof(uint32_t));
+    if (!d) return false;
+    if (x->cap < x->nc) {
+        ray_t* ihdr = NULL;
+        ew_info_t* ni = (ew_info_t*)scratch_alloc(&ihdr, (size_t)x->nc * sizeof(ew_info_t));
+        if (!ni) { scratch_free(hdr); return false; }
+        memcpy(ni, x->info, (size_t)x->n * sizeof(ew_info_t));
+        if (x->info_hdr) scratch_free(x->info_hdr);
+        x->info = ni; x->info_hdr = ihdr; x->cap = x->nc;
+    }
+    for (uint32_t i = 0; i < x->n; i++) d[x->info[i].id] = i + 1;
+    if (x->slots_hdr) scratch_free(x->slots_hdr);
+    x->slots = NULL; x->lg = 0;
+    x->direct = d; x->slots_hdr = hdr;              /* slots_hdr owns either */
+    return true;
+}
+
+static bool ew_slots_alloc(ew_index_t* x, uint32_t lg) {
+    if (lg > 30) return false;
+    ray_t* hdr = NULL;
+    ew_slot_t* sl = lg == EW_INLINE_LG ? x->slots0
+                  : (ew_slot_t*)scratch_alloc(&hdr, ((size_t)1 << lg) * sizeof(ew_slot_t));
+    if (!sl) return false;
+    memset(sl, 0xFF, ((size_t)1 << lg) * sizeof(ew_slot_t));
+    if (x->slots_hdr) scratch_free(x->slots_hdr);
+    x->slots = sl; x->slots_hdr = hdr; x->lg = lg;
+    for (uint32_t i = 0; i < x->n; i++)          /* rehash */
+        x->slots[ew_probe(x, x->info[i].id)] = (ew_slot_t){x->info[i].id, i};
+    return true;
+}
+
+static void ew_index_init(ew_index_t* x, uint32_t nc) {
+    x->slots_hdr = NULL; x->info_hdr = NULL; x->direct = NULL; x->nc = nc;
+    x->info = x->info0; x->cap = EW_INLINE_CAP; x->n = 0;
+    (void)ew_slots_alloc(x, EW_INLINE_LG);        /* inline: cannot fail */
+}
+
+static void ew_index_free(ew_index_t* x) {
+    if (x->slots_hdr) scratch_free(x->slots_hdr);
+    if (x->info_hdr)  scratch_free(x->info_hdr);
+}
+
+/* Append node `id` (< nc, not yet present); returns its slot or
+ * RAY_OP_NONE on oom.  Out of line: the sparse map and any growth. */
+static uint32_t ew_add_slow(ew_index_t* x, uint32_t id) {
+    /* The info capacity is half the hash capacity. Switch before
+     * allocating either larger buffer if direct indexing is cheaper. */
+    if (x->n == x->cap) {
+        size_t grown = (size_t)x->cap * 4 * sizeof(ew_slot_t);
+        if (grown >= (size_t)x->nc * sizeof(uint32_t)) {
+            if (!ew_go_direct(x)) return RAY_OP_NONE;
+        } else {
+            if (!ew_slots_alloc(x, x->lg + 1)) return RAY_OP_NONE;
+            ray_t* hdr = NULL;
+            size_t bytes = (size_t)x->cap * sizeof(ew_info_t);
+            ew_info_t* ni = (ew_info_t*)scratch_alloc(&hdr, bytes * 2);
+            if (!ni) return RAY_OP_NONE;
+            memcpy(ni, x->info, bytes);
+            if (x->info_hdr) scratch_free(x->info_hdr);
+            x->info = ni; x->info_hdr = hdr; x->cap *= 2;
+        }
+    }
+    uint32_t ix = x->n++;
+    x->info[ix] = (ew_info_t){id, 0, {RAY_OP_NONE, RAY_OP_NONE}};
+    if (x->direct) x->direct[id] = ix + 1;
+    else           x->slots[ew_probe(x, id)] = (ew_slot_t){id, ix};
+    return ix;
+}
+
+/* Slot of node `id` (< nc), adding it when the walk has not reached it
+ * yet; RAY_OP_NONE on oom.  The direct map, whose info[] never grows
+ * (ew_go_direct), takes the inline path: one load and two stores. */
+RAY_INLINE uint32_t ew_intern(ew_index_t* x, uint32_t id) {
+    if (x->direct) {
+        uint32_t ix = x->direct[id];
+        if (ix) return ix - 1;
+        ix = x->n++;
+        x->info[ix] = (ew_info_t){id, 0, {RAY_OP_NONE, RAY_OP_NONE}};
+        x->direct[id] = ix + 1;
+        return ix;
+    }
+    uint32_t ix = x->slots[ew_probe(x, id)].ix;
+    return ix != RAY_OP_NONE ? ix : ew_add_slow(x, id);
+}
+
 /* Iterative post-order evaluation of an elementwise subtree.
  *
  * Replaces the recursive per-child fallback, which burned one
@@ -4099,74 +4235,100 @@ static _Thread_local int32_t tl_exec_depth = 0;
  *  - each node still gets an expr_compile attempt on descent, so
  *    fuseable sub-windows (within the compiler's depth-64 DFS cap)
  *    run the fused kernels exactly as before — only the spine above
- *    them is interpreted node-by-node. */
+ *    them is interpreted node-by-node.
+ *
+ * All scratch is sized to the nodes reachable from root over
+ * elementwise edges (ew_index_t), not to g->node_count. */
 static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
-    uint32_t nc = g->node_count;
     int64_t  nr = g->table ? ray_table_nrows(g->table) : 0;
 
-    typedef struct { uint32_t id; uint8_t phase; } ew_ent_t;
-    enum { EW_NEW = 0, EW_PENDING = 1, EW_DONE = 2, EW_SEEN = 3 };
+    typedef struct { uint32_t ix; uint8_t phase; } ew_ent_t;
+    enum { EW_NEW = 0, EW_PENDING = 1, EW_DONE = 2 };
 
-    /* One carve for the id-indexed maps plus the walk stack.  Stack
-     * bound: one discover push per edge (≤ 2·nc) + one emit push per
-     * node (≤ nc).  The byte-wide state map goes last so every wider
-     * field stays naturally aligned. */
-    size_t vals_sz = (size_t)nc * sizeof(ray_t*);
-    size_t uses_sz = (size_t)nc * sizeof(uint32_t);
-    size_t stk_sz  = ((size_t)3 * nc + 2) * sizeof(ew_ent_t);
+    /* The binary kernels represent even atom arithmetic as a vector.
+     * Recover an atom for a nested reduction only if every input to this
+     * tree was an atom. A vector from first/last can also have length one. */
+    bool scalar = OP_NESTED_SPREAD(root);
+    ew_index_t x;
     ray_t* hdr = NULL;
-    char* mem = (char*)scratch_calloc(&hdr, vals_sz + uses_sz + stk_sz + (size_t)nc);
-    if (!mem) return ray_error("oom", NULL);
-    ray_t**   vals  = (ray_t**)mem;
-    uint32_t* uses  = (uint32_t*)(mem + vals_sz);
-    ew_ent_t* stk   = (ew_ent_t*)(mem + vals_sz + uses_sz);
-    uint8_t*  state = (uint8_t*)(mem + vals_sz + uses_sz + stk_sz);
-
+    ray_t** vals = NULL;
+    uint32_t m = 0;
     ray_t* result = NULL;
-    int64_t sp = 0;
+    ew_index_init(&x, g->node_count);
 
-    /* Prepass: count each node's in-tree consumers (parent edges from
-     * elementwise nodes, +1 for the root's return reference) BEFORE
-     * evaluating anything.  Counting lazily during the walk is wrong
-     * for diamond sharing: the first parent to emit would see the
-     * shared child at 1 use, drop it to 0 and free the value while a
-     * later parent still needs it.  Marks nodes EW_SEEN, which the
-     * evaluation walk below treats as unvisited. */
-    uses[root->id] = 1;
-    stk[sp++] = (ew_ent_t){root->id, 0};
-    while (sp > 0) {
-        uint32_t id = stk[--sp].id;
-        if (state[id] != EW_NEW) continue;
-        state[id] = EW_SEEN;
-        ray_op_t* n = op_node(g, id);
+    /* Discovery: index each reachable node and count its in-tree
+     * consumers (parent edges from elementwise nodes, +1 for the root's
+     * return reference) BEFORE evaluating anything.  Counting lazily
+     * during the walk is wrong for diamond sharing: the first parent to
+     * emit would see the shared child at 1 use, drop it to 0 and free
+     * the value while a later parent still needs it.  Each edge's child
+     * slot is kept in info[].kid so the walk below needs no lookups. */
+    if (root->id >= x.nc) { result = ray_error("nyi", "execute: a node of the expression is missing from the plan"); goto done; }
+    if (ew_intern(&x, root->id) == RAY_OP_NONE) { result = ray_error("oom", NULL); goto done; }
+    x.info[0].uses = 1;
+    for (uint32_t i = 0; i < x.n; i++) {
+        ray_op_t* n = op_node(g, x.info[i].id);
         if (!n) { result = ray_error("nyi", "execute: a node of the expression is missing from the plan"); goto done; }
+        if (n->arity > 2) {
+            result = ray_error("nyi", "execute: invalid element-wise node arity");
+            goto done;
+        }
         for (int k = 0; k < n->arity; k++) {
-            ray_op_t* c = op_child(g, n, k);
-            if (c && op_is_elementwise(c->opcode)) {
-                uses[c->id]++;                    /* one per edge */
-                stk[sp++] = (ew_ent_t){c->id, 0};
+            uint32_t id = n->in_id[k];
+            if (id == RAY_OP_NONE) continue;
+            if (id >= x.nc) {
+                result = ray_error("nyi", "execute: a node of the expression is missing from the plan");
+                goto done;
+            }
+            if (op_is_elementwise(g->nodes[id].opcode)) {
+                uint32_t cix = ew_intern(&x, id);
+                if (cix == RAY_OP_NONE) {
+                    result = ray_error("oom", NULL);
+                    goto done;
+                }
+                x.info[cix].uses++;               /* one per edge */
+                x.info[i].kid[k] = cix;           /* after ew_intern: info may move */
             }
         }
     }
 
-    stk[sp++] = (ew_ent_t){root->id, 0};
+    /* All child slots are cached. Retire the index before allocating
+     * evaluation scratch, including on the direct path. */
+    scratch_free(x.slots_hdr);
+    x.slots_hdr = NULL;
+
+    /* Start with one entry. Each first visit pops one and pushes at
+     * most three (emit and two children). Other visits only pop. */
+    m = x.n;
+    size_t vals_sz = (size_t)m * sizeof(ray_t*);
+    size_t stk_sz  = ((size_t)2 * m + 1) * sizeof(ew_ent_t);
+    char* mem = (char*)scratch_alloc(&hdr, vals_sz + stk_sz + (size_t)m);
+    if (!mem) { m = 0; result = ray_error("oom", NULL); goto done; }
+    vals = (ray_t**)mem;                          /* the stack needs no clearing */
+    memset(mem, 0, vals_sz);
+    memset(mem + vals_sz + stk_sz, 0, (size_t)m);
+    ew_ent_t* stk   = (ew_ent_t*)(mem + vals_sz);
+    uint8_t*  state = (uint8_t*)(mem + vals_sz + stk_sz);
+
+    int64_t sp = 0;
+    stk[sp++] = (ew_ent_t){0, 0};                 /* root is slot 0 */
 
     while (sp > 0) {
         ew_ent_t e = stk[--sp];
-        ray_op_t* n = op_node(g, e.id);
+        ray_op_t* n = op_node(g, x.info[e.ix].id);
         if (!n) { result = ray_error("nyi", "execute: a node of the expression is missing from the plan"); goto done; }
 
         if (e.phase == 0) {                       /* discover */
-            if (state[e.id] == EW_DONE)           /* shared node, evaluated */
+            if (state[e.ix] == EW_DONE)           /* shared node, evaluated */
                 continue;
-            if (state[e.id] == EW_PENDING) {
+            if (state[e.ix] == EW_PENDING) {
                 /* Re-discovering a node whose emit is still pending means
                  * the node is its own ancestor — a cyclic graph.  Refuse
                  * rather than read a missing value. */
                 result = ray_error("nyi", "execute: the expression's plan is cyclic");
                 goto done;
             }
-            state[e.id] = EW_PENDING;
+            state[e.ix] = EW_PENDING;
 
             /* Fusion attempt on descent (root's was just done by the
              * caller).  The recursion re-tried expr_compile at every
@@ -4178,8 +4340,9 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
                 if (expr_compile(g, g->table, n, &ex, &cerr)) {
                     ray_t* vec = expr_eval_full(&ex, nr);
                     if (vec && !RAY_IS_ERR(vec)) {
-                        vals[e.id]  = vec;
-                        state[e.id] = EW_DONE;
+                        scalar = false;
+                        vals[e.ix]  = vec;
+                        state[e.ix] = EW_DONE;
                         continue;
                     }
                     if (expr_eval_err_fatal(vec)) { result = vec; goto done; }
@@ -4190,29 +4353,30 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
                 }
             }
 
-            stk[sp++] = (ew_ent_t){e.id, 1};
-            for (int k = 0; k < n->arity; k++) {
-                ray_op_t* c = op_child(g, n, k);
-                if (c && op_is_elementwise(c->opcode))
-                    stk[sp++] = (ew_ent_t){c->id, 0};
-                /* non-elementwise children evaluate at emit time */
+            stk[sp++] = (ew_ent_t){e.ix, 1};
+            /* Unused and boundary inputs both have the sentinel slot. */
+            for (int k = 0; k < 2; k++) {
+                uint32_t child = x.info[e.ix].kid[k];
+                if (child != RAY_OP_NONE) stk[sp++] = (ew_ent_t){child, 0};
             }
         } else {                                  /* emit */
-            ray_t* in[2]    = {NULL, NULL};
-            bool   owned[2] = {false, false};     /* boundary refs to release */
+            ray_t*   in[2]    = {NULL, NULL};
+            bool     owned[2] = {false, false};   /* boundary refs to release */
+            uint32_t cix[2]   = {RAY_OP_NONE, RAY_OP_NONE};
             for (int k = 0; k < n->arity; k++) {
-                ray_op_t* c = op_child(g, n, k);
-                if (c && op_is_elementwise(c->opcode)) {
-                    in[k] = vals[c->id];
+                cix[k] = x.info[e.ix].kid[k];
+                if (cix[k] != RAY_OP_NONE) {
+                    in[k] = vals[cix[k]];
                     if (!in[k]) { result = ray_error("nyi", "execute: an input of an element-wise node has no value"); goto emit_fail; }
                 } else {
-                    in[k] = exec_node(g, c);      /* may recurse; depth-guarded */
+                    in[k] = exec_node(g, op_child(g, n, k));
                     owned[k] = true;
                     if (!in[k] || RAY_IS_ERR(in[k])) {
                         result = in[k];
                         in[k] = NULL;
                         goto emit_fail;
                     }
+                    if (scalar && !ray_is_atom(in[k])) scalar = false;
                 }
             }
 
@@ -4223,17 +4387,14 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
             for (int k = 0; k < n->arity; k++) {
                 if (owned[k]) {
                     ray_release(in[k]);
-                } else {
-                    uint32_t cid = op_child(g, n, k)->id;
-                    if (--uses[cid] == 0) {
-                        ray_release(vals[cid]);
-                        vals[cid] = NULL;
-                    }
+                } else if (--x.info[cix[k]].uses == 0) {
+                    ray_release(vals[cix[k]]);
+                    vals[cix[k]] = NULL;
                 }
             }
             if (!out || RAY_IS_ERR(out)) { result = out; goto done; }
-            vals[e.id]  = out;
-            state[e.id] = EW_DONE;
+            vals[e.ix]  = out;
+            state[e.ix] = EW_DONE;
             continue;
 
         emit_fail:
@@ -4243,15 +4404,19 @@ static ray_t* exec_elementwise_tree(ray_graph_t* g, ray_op_t* root) {
         }
     }
 
-    result = vals[root->id];
-    vals[root->id] = NULL;
+    result = vals[0];
+    if (scalar && ray_is_vec(result) && result->len == 1) {
+        result = ray_first_fn(vals[0]);
+        if (!result) result = ray_error("oom", NULL);
+    } else vals[0] = NULL;
 
 done:
     /* Release stragglers: partially-evaluated memo entries on the error
      * path (the success path has drained all consumers already). */
-    for (uint32_t i = 0; i < nc; i++)
+    for (uint32_t i = 0; i < m; i++)
         if (vals[i]) ray_release(vals[i]);
-    scratch_free(hdr);
+    if (hdr) scratch_free(hdr);
+    ew_index_free(&x);
     return result;
 }
 
@@ -4263,6 +4428,7 @@ static inline bool op_memoizable(uint16_t o) {
         case OP_IF: case OP_LIKE: case OP_ILIKE: case OP_UPPER: case OP_LOWER:
         case OP_STRLEN: case OP_SUBSTR: case OP_REPLACE: case OP_TRIM:
         case OP_CONCAT: case OP_STR_FIND: case OP_EXTRACT: case OP_DATE_TRUNC:
+        case OP_TZ_SHIFT:
         case OP_IN: case OP_NOT_IN:
             return true;
         default:
@@ -4654,6 +4820,12 @@ ray_t* exec_node(ray_graph_t* g, ray_op_t* op) {
     if (row_filter) tl_filter_depth++;
     ray_t* _prof_result = exec_node_inner(g, op);
     tl_exec_depth--;
+    if (row_filter && RAY_UNLIKELY(g->filter_capture) && g->filter_capture->filter == op &&
+        _prof_result == g->table && g->selection) {
+        ray_retain(g->selection);
+        g->filter_capture->selection = g->selection;
+        g->filter_capture = NULL;
+    }
     /* The outermost filter of a chain has the final selection: the
      * select's columns held back for it can be requested now. */
     if (row_filter && --tl_filter_depth == 0 && _prof_result && !RAY_IS_ERR(_prof_result))
@@ -5117,6 +5289,13 @@ static ray_t* exec_keep_cols(ray_t* tbl, const int64_t* keep, int keep_n) {
 static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
     if (!op) return ray_error("nyi", "execute: no plan node");
 
+    /* a predicate or an integer of one SYM column's string: once per code
+     * the rows use (ops/string.c) */
+    if (ray_str_code_root(op->opcode)) {
+        ray_t* r = ray_str_code_exec(g, op);
+        if (r) return r;
+    }
+
     switch (op->opcode) {
         case OP_SCAN: {
             ray_op_ext_t* ext = find_ext(g, op->id);
@@ -5267,7 +5446,11 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                     return ray_error("type", "aggregate: element type not admitted for this aggregation, got %s", ray_type_name(et));
                 }
             }
-            ray_t* result = exec_reduction(g, op, input);
+            ray_t* result = NULL;
+            if (RAY_UNLIKELY(OP_NESTED_SPREAD(op)))
+                result = select_nested_reduce(op->opcode, input, g->selection
+                         ? ray_rowsel_meta(g->selection)->total_pass : ray_table_nrows(g->table));
+            if (!result) result = exec_reduction(g, op, input);
             if (own_input) exec_release_tmp(g, input);
             return result;
         }
@@ -6074,6 +6257,20 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                         return input;
                     }
                     /* unsupported / OOM at runtime — fall through. */
+                }
+            }
+
+            /* (like col pat), or its negation, over a SYM column: the
+             * selection is built (or refined) by the workers as they match,
+             * with no BOOL of the table's rows (ray_like_sym_sel). */
+            if (input->type == RAY_TABLE && input == g->table) {
+                bool lap = false;
+                ray_t* ls = exec_like_selection(g, op_child(g, op, 1), g->selection, &lap);
+                if (ls && RAY_IS_ERR(ls)) { ray_release(input); return ls; }
+                if (ls || lap) {
+                    if (g->selection) ray_rowsel_release(g->selection);
+                    g->selection = ls;           /* NULL: every row passes */
+                    return input;
                 }
             }
 
@@ -7037,6 +7234,10 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
             return exec_date_trunc(g, op);
         }
 
+        case OP_TZ_SHIFT: {
+            return exec_tz_shift(g, op);
+        }
+
         case OP_ALIAS: {
             return exec_node(g, op_child(g, op, 0));
         }
@@ -7697,7 +7898,7 @@ static unsigned pointwise_layout(uint16_t opc) {
         case OP_TAN: case OP_ATAN: case OP_RECIPROCAL: case OP_SIGNUM:
         case OP_ISNULL: case OP_CAST:
         case OP_UPPER: case OP_LOWER: case OP_STRLEN: case OP_TRIM:
-        case OP_EXTRACT: case OP_DATE_TRUNC:
+        case OP_EXTRACT: case OP_DATE_TRUNC: case OP_TZ_SHIFT:
             return EXPR_UNARY;
         case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_IDIV: case OP_MOD:
         case OP_POW: case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
@@ -7828,7 +8029,8 @@ static uint8_t subset_visit(subset_proof_t* p, uint32_t id, unsigned depth) {
         if (shape == 1 && !op_is_elementwise(n->opcode) &&
             n->opcode != OP_UPPER && n->opcode != OP_LOWER &&
             n->opcode != OP_TRIM && n->opcode != OP_STRLEN &&
-            n->opcode != OP_EXTRACT && n->opcode != OP_DATE_TRUNC) return 0;
+            n->opcode != OP_EXTRACT && n->opcode != OP_DATE_TRUNC &&
+            n->opcode != OP_TZ_SHIFT) return 0;
     }
     p->state[id] = 2;
     return p->shape[id] = shape;

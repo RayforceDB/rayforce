@@ -22,6 +22,7 @@
  */
 
 #include "lang/internal.h"
+#include "table/dict.h"
 #include "ops/ops.h"   /* RAY_LAZY, ray_is_lazy, ray_lazy_materialize */
 #include "ops/internal.h" /* ray_table_col_value */
 #include "ops/walkmemo.h"
@@ -30,7 +31,6 @@
 #include "lang/env.h"       /* ray_env_query_scope_above */
 
 #include <assert.h>
-#include "ops/hash.h"
 
 /* Helper: compare char atom vs string atom.
  * Returns: -1 if no char/string pair, else memcmp-like result via *out. */
@@ -344,40 +344,6 @@ static ray_t* equality_column(ray_t* table, int64_t c) {
     return ray_table_col_value(table, ray_table_col_name(table, c));
 }
 
-static ray_t* eq_key_find(ray_t* keys, ray_t* probes) {
-    if (keys->type != RAY_LIST) return ray_find_fn(keys, probes);
-    int spans = ray_key_spans(keys) | ray_key_spans(probes);
-    int64_t cap = 8;
-    while (cap / 2 < keys->len) {
-        if (cap > INT64_MAX / 2) return ray_error("oom", NULL);
-        cap *= 2;
-    }
-    ray_t* slots = ray_vec_new(RAY_I64, cap);
-    if (!slots || RAY_IS_ERR(slots)) return slots;
-    int64_t* index = ray_data(slots);
-    for (int64_t i = 0; i < cap; i++) index[i] = -1;
-    ray_t** data = ray_data(keys);
-    for (int64_t i = 0; i < keys->len; i++) {
-        uint64_t at = ray_key_hash(data[i], spans) & (cap - 1);
-        while (index[at] >= 0 && !atom_eq(data[index[at]], data[i]))
-            at = (at + 1) & (cap - 1);
-        if (index[at] < 0) index[at] = i;
-    }
-    ray_t* out = ray_vec_new(RAY_I64, probes->len);
-    if (!out || RAY_IS_ERR(out)) { ray_release(slots); return out; }
-    out->len = probes->len;
-    int64_t* result = ray_data(out);
-    ray_t** needle = ray_data(probes);
-    for (int64_t i = 0; i < probes->len; i++) {
-        uint64_t at = ray_key_hash(needle[i], spans) & (cap - 1);
-        while (index[at] >= 0 && !atom_eq(data[index[at]], needle[i]))
-            at = (at + 1) & (cap - 1);
-        result[i] = index[at] < 0 ? NULL_I64 : index[at];
-    }
-    ray_release(slots);
-    return out;
-}
-
 /* The dict `d` with its keys boxed into a list of cells (retained as it is
  * when they already are one).  A new reference or an error. */
 static ray_t* eq_dict_boxed_keys(ray_t* d) {
@@ -477,9 +443,9 @@ static inline __attribute__((always_inline)) ray_t* eq_container(ray_t* a, ray_t
             return ray_dict_new(keys, values);
         }
     }
-    ray_t* matches = more ? eq_key_find(more, keys) : NULL;
+    ray_t* matches = more ? ray_dict_find_keys(more, keys) : NULL;
     if (matches && RAY_IS_ERR(matches)) return matches;
-    ray_t* reverse = more ? eq_key_find(keys, more) : NULL;
+    ray_t* reverse = more ? ray_dict_find_keys(keys, more) : NULL;
     if (reverse && RAY_IS_ERR(reverse)) { ray_release(matches); return reverse; }
     ray_t* result = ray_list_new(keys->len);
     ray_t* outkeys = keys;

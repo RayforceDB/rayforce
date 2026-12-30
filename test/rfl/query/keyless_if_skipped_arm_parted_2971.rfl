@@ -1,0 +1,15 @@
+;; @requires: posix
+;; keyless_if_skipped_arm_2971.rfl over a parted table: an aggregate the
+;; `if` does not reach is not computed, with or without a where: (#2971).
+;; Scratch paths are relative: the runner gives each .rfl a private working
+;; directory, so concurrent runs never share them (as #2944).
+(.sys.exec "rm -rf rf_if_skipped_2971")
+(.db.splayed.set "rf_if_skipped_2971/2024.01.01/t/" (table [i s] (list [3 1] ['p 'q])))
+(.db.splayed.set "rf_if_skipped_2971/2024.01.02/t/" (table [i s] (list [4 1] ['p 'q])))
+(set P (.db.parted.get "rf_if_skipped_2971/" 't))
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: P}) 'r) -- [2 3]
+(at (select {r: (if (> (sum i) 8) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: P}) 'r) !- type
+(at (select {r: (if (> (sum i) 50) (+ (sum s) (sum [1 2])) (+ [1 2] 1)) from: P where: (> i 1)}) 'r) -- [2 3]
+(at (select {r: (if (> (sum i) 5) (+ (sum i) (sum [1 2])) 0) from: P}) 'r) -- [12]
+(at (select {r: (if (> (sum i) 1) (+ (sum i) (sum [1 2])) (sum s)) from: P where: (> i 3)}) 'r) -- [7]
+(.sys.exec "rm -rf rf_if_skipped_2971")

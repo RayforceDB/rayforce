@@ -1,0 +1,21 @@
+;; @requires: posix
+;; An all-pass filter flattens only the visible columns, without a selection.
+(.sys.exec "rm -rf rf_test_eval3184")
+(.db.splayed.set "rf_test_eval3184/2024.01.01/t/" (table [v w s] (list [2 100 5] [1 2 2] [1 2 3])))
+(.db.splayed.set "rf_test_eval3184/2024.01.02/t/" (table [v w s] (list [7 4 8] [1 3 3] [4 5 6])))
+(set P (.db.parted.get "rf_test_eval3184/" 't))
+(set EV (parse "(sum v)"))
+(set VC (parse "v"))
+(at (select {r: ((fn [] (eval EV))) from: P where: (> w 0) by: [w s] asc: s}) 'r) -- [2 100 5 7 4 8]
+(at (select {r: (+ (sum w) (eval EV)) from: P where: (> w 0) by: [w s] asc: s}) 'r) -- [3 102 7 8 7 11]
+(at (select {r: ((fn [] (eval EV))) from: P where: (> w 1) by: [w s] asc: s}) 'r) -- [100 5 4 8]
+(set v [90 91 92 93 94 95])
+(at (select {r: ((fn [] (eval EV))) from: P where: (> w 0) by: [w s] asc: s}) 'r) -- [2 100 5 7 4 8]
+(at (select {r: (+ (sum w) (eval EV)) from: P where: (< w 100) by: [w s] asc: s}) 'r) -- [3 102 7 8 7 11]
+(at (select {r: (+ (sum w) (eval EV)) from: P where: true by: {a: w b: s} asc: b}) 'r) -- [3 102 7 8 7 11]
+(at (select {r: ((fn [] (eval EV))) from: P where: (> w 1) by: [w s] asc: s}) 'r) -- [100 5 4 8]
+(type (at (select {r: (sum (eval VC)) from: P where: (> w 9) by: [w s]}) 'r)) -- 'I64
+(type (at (select {r: (avg (eval VC)) from: P where: (> w 9) by: [w s]}) 'r)) -- 'F64
+(type (at (select {r: ((fn [] (eval EV))) from: P where: (> w 9) by: [w s]}) 'r)) -- 'I64
+(type (at (select {r: (+ (sum w) (eval EV)) from: P where: (> w 9) by: w}) 'r)) -- 'I64
+(.sys.exec "rm -rf rf_test_eval3184")

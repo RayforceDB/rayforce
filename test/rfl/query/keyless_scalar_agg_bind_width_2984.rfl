@@ -1,0 +1,116 @@
+;; @also-unfused
+;; A keyless select binds every aggregate of one value its outputs hold,
+;; however many there are (#2984).  The bind held 64: from the 65th
+;; aggregate on, each output read the aggregate of the lone value, so
+;; (+ (sum c) n) with c bound to 2 over n = [1 2 3] gave [3 4 5] where the
+;; outputs before it gave [7 8 9] (#2005).  The limit counted aggregates,
+;; not outputs: 33 outputs of two aggregates each lost the 65th.
+(set t (table [n] (list [1 2 3])))
+(set c 2)
+(set rn (fn [j] (as 'SYMBOL (format "r%" j))))
+(set hb (fn [k] (as 'SYMBOL (format "__hb %" k))))
+;; a select of `tb` with outputs `names`, each the expression text in `es`,
+;; and the clauses `ck` (names) and `cv` (their values)
+(set qd (fn [tb names es ck cv] (dict (concat (concat ['from] ck) names) (concat (concat (list tb) cv) (map (fn [e] (parse e)) es)))))
+(set run (fn [d] (eval (list 'select d))))
+;; no clause beside from:
+(set none (take ['x] 0))
+(set same (fn [w e] (map (fn [j] e) (til w))))
+;; the outputs' values, as one list of distinct values
+(set vals (fn [r] (distinct (value r))))
+
+;; one aggregate per output, every width around the old 64 and the
+;; 512 names the planner records (split_hidden_id), all [7 8 9]
+(set wide (fn [w] (run (qd t (map rn (til w)) (same w "(+ (sum c) n)") none (list)))))
+(count (key (wide 63))) -- 63
+(vals (wide 63)) -- (list [7 8 9])
+(vals (wide 64)) -- (list [7 8 9])
+(vals (wide 65)) -- (list [7 8 9])
+(at (wide 65) 'r64) -- [7 8 9]
+(vals (wide 66)) -- (list [7 8 9])
+(vals (wide 128)) -- (list [7 8 9])
+(vals (wide 511)) -- (list [7 8 9])
+(vals (wide 512)) -- (list [7 8 9])
+(vals (wide 513)) -- (list [7 8 9])
+(count (key (wide 600))) -- 600
+(vals (wide 600)) -- (list [7 8 9])
+(at (wide 600) 'r599) -- [7 8 9]
+;; written out as text, as the report has it
+(set wtext (fn [w] (eval (parse (concat "(select {" (concat (fold concat (map (fn [j] (format "r% : (+ (sum c) n) " j)) (til w))) "from: t})"))))))
+(vals (wtext 65)) -- (list [7 8 9])
+(at (wtext 65) 'r64) -- [7 8 9]
+
+;; two aggregates per output: 32 outputs hold 64, 33 hold 66 ((count c)
+;; of an atom is 1 before the bind sees it, so it is no aggregate here)
+(set two (fn [w] (run (qd t (map rn (til w)) (same w "(+ (+ (sum c) (prod c)) n)") none (list)))))
+(vals (two 32)) -- (list [15 16 17])
+(vals (two 33)) -- (list [15 16 17])
+(at (two 33) 'r32) -- [15 16 17]
+(at (two 33) 'r0) -- [15 16 17]
+(vals (two 256)) -- (list [15 16 17])
+(vals (two 257)) -- (list [15 16 17])
+
+;; mixed aggregates: each output as it answers alone
+(set kinds ["(+ (sum c) n)" "(+ (count c) n)" "(* (prod c) n)" "(- n (max c))" "(+ (first c) (* 0 n))" "(+ (avg c) n)"])
+(set mixed (fn [w] (map (fn [j] (at kinds (% j (count kinds)))) (til w))))
+(set alone (fn [es] (map (fn [e] (first (value (run (qd t ['r] (list e) none (list)))))) es)))
+(set differ (fn [a b] (sum (map (fn [j] (if (all (== (at a j) (at b j))) 0 1)) (til (count b))))))
+(set ak (alone kinds))
+(set agrees (fn [w] (do (let r (value (run (qd t (map rn (til w)) (mixed w) none (list))))) (and (== w (count r)) (== 0 (differ r (map (fn [j] (at ak (% j (count kinds)))) (til w))))))))
+(alone kinds) -- (list [7 8 9] [2 3 4] [8 16 24] [-1 0 1] [2 2 2] [3.0 4.0 5.0])
+(agrees 64) -- true
+(agrees 65) -- true
+(agrees 513) -- true
+
+;; filtered rows: the aggregates read the two kept rows, 4 + [2 3].  A
+;; select with a where: holds at most 256 outputs (the limit error past
+;; them, with or without aggregates), so three aggregates an output take
+;; the bind past 64 at 22 outputs and past 512 at 171: 4 + 4 + 2 + [2 3]
+(set wh (list (parse "(> n 1)")))
+(set three "(+ (+ (sum c) (prod c)) (+ (max c) n))")
+(set filt (fn [w e] (run (qd t (map rn (til w)) (same w e) ['where] wh))))
+(vals (filt 64 "(+ (sum c) n)")) -- (list [6 7])
+(vals (filt 65 "(+ (sum c) n)")) -- (list [6 7])
+(vals (filt 256 "(+ (sum c) n)")) -- (list [6 7])
+(at (filt 256 "(+ (sum c) n)") 'r255) -- [6 7]
+(vals (filt 21 three)) -- (list [12 13])
+(vals (filt 22 three)) -- (list [12 13])
+(vals (filt 171 three)) -- (list [12 13])
+(vals (filt 200 three)) -- (list [12 13])
+(at (filt 200 three) 'r199) -- [12 13]
+(vals (run (qd t (map rn (til 200)) (same 200 three) none (list)))) -- (list [17 18 19])
+
+;; reordered: the last name first, a column output before the aggregates
+(set rev (fn [w] (run (qd t (concat ['z] (reverse (map rn (til w)))) (concat ["n"] (same w "(+ (sum c) n)")) none (list)))))
+(at (rev 65) 'z) -- [1 2 3]
+(first (key (rev 65))) -- 'z
+(at (key (rev 65)) 1) -- 'r64
+(at (rev 65) 'r64) -- [7 8 9]
+(at (rev 65) 'r0) -- [7 8 9]
+(vals (rev 600)) -- (list [1 2 3] [7 8 9])
+
+;; the names the bind would give, held by the query and by the table:
+;; outputs named "__hb 0" .. "__hb 599", a table with columns of such
+;; names, and a where: (the mask has a hidden name too)
+(set tc (table (concat ['n] (map hb [0 64 65 200 512 513 600 601])) (concat (list [1 2 3]) (map (fn [k] [100 100 100]) (til 8)))))
+(set clash (fn [w e ck cv] (run (qd tc (map hb (til w)) (same w e) ck cv))))
+(vals (clash 65 "(+ (sum c) n)" none (list))) -- (list [7 8 9])
+(vals (clash 513 "(+ (sum c) n)" none (list))) -- (list [7 8 9])
+(vals (clash 600 "(+ (sum c) n)" none (list))) -- (list [7 8 9])
+(at (clash 600 "(+ (sum c) n)" none (list)) (hb 64)) -- [7 8 9]
+(vals (clash 256 "(+ (sum c) n)" ['where] wh)) -- (list [6 7])
+(vals (clash 200 three ['where] wh)) -- (list [12 13])
+(at (clash 200 three ['where] wh) (hb 199)) -- [12 13]
+
+;; an effect in an output and in the where: runs as often at any width
+(set k 0)
+(set bump (fn [x] (do (set k (+ k 1)) x)))
+(set runs (fn [w e ck cv] (do (set k 0) (let r (run (qd t (concat ['z] (map rn (til w))) (concat ["(bump n)"] (same w e)) ck cv))) (list k (vals r)))))
+(set once (first (runs 1 "(+ (sum c) n)" none (list))))
+(runs 64 "(+ (sum c) n)" none (list)) -- (list once (list [1 2 3] [7 8 9]))
+(runs 65 "(+ (sum c) n)" none (list)) -- (list once (list [1 2 3] [7 8 9]))
+(runs 600 "(+ (sum c) n)" none (list)) -- (list once (list [1 2 3] [7 8 9]))
+(set bw (list (parse "(bump (> n 1))")))
+(set wonce (first (runs 1 "(+ (sum c) n)" ['where] bw)))
+(runs 65 "(+ (sum c) n)" ['where] bw) -- (list wonce (list [2 3] [6 7]))
+(runs 200 three ['where] bw) -- (list wonce (list [2 3] [12 13]))

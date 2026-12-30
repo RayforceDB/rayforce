@@ -2042,6 +2042,138 @@ static test_result_t test_gather_compact_group(void) {
     PASS();
 }
 
+/* (count x) under by: is the group's row count, nulls included, and never
+ * reads x.  A computed by: key under a where: (here keeping 10% or 20% of
+ * the rows, spread over every vector) first filters a table narrowed to
+ * the columns the clauses name; x, a wide column without nulls, and xn, one
+ * with nulls, named only by count, are left out of it and decode nothing:
+ * the count counts a kept fixed-width column instead (m, k or xn, which
+ * holds nulls; never u, a STR column).  x and xn are stored encoded, so a
+ * gather of either decodes and shows in its counter.  With no fixed-width column kept (the key and the
+ * where: read only u) x is gathered and counted as written; so is an x
+ * another aggregate reads.  Every answer is checked against an oracle with
+ * no where: over the selected rows, or the same query unrewritten, row
+ * order included. */
+static bool aw_true(const char* q) {
+    ray_t* v = aw_eval(q);
+    const bool ok = v && !RAY_IS_ERR(v) && v->type == -RAY_BOOL && v->b8;
+    if (v && RAY_IS_ERR(v)) fprintf(stderr, "aw_true: %s: %s\n", q, ray_error_msg());
+    if (v) { if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v); }
+    return ok;
+}
+static test_result_t test_group_count_column_unread(void) {
+    aw_save("cu", "(table [k m v x xn u] (list (til 200000) (% (* (til 200000) 7) 10) (% (til 200000) 97) "
+                  "(% (* (til 200000) 2654435761) 1000000007) "
+                  "(+ (til 200000) (at [0 0Nl] (as 'I64 (== 0 (% (til 200000) 13))))) "
+                  "(reverse (at (map (fn [j] (format \"%%\" (at \"abcde\" j) j)) (til 5)) (reverse (% (til 200000) 5))))))", -1);
+    for (int64_t vec = 0; vec < 4; vec++) {
+        TEST_ASSERT_FMT(aw_vec_enc("cu", "x", vec) > RAY_ENC_RAW && aw_vec_enc("cu", "xn", vec) > RAY_ENC_RAW,
+                        "vector %lld: x %d xn %d, not encoded", (long long)vec,
+                        aw_vec_enc("cu", "x", vec), aw_vec_enc("cu", "xn", vec));
+    }
+    const char* qs[] = {
+        "(select {c: (count x) from: T where: (== m 1) by: {g: (% k 7)}})",
+        "(select {c: (count xn) from: T where: (== m 1) by: {g: (% k 7)}})",
+        "(select {c: (count x) d: (count xn) s: (sum (* v 2)) from: T where: (== m 1) by: {g: (% k 7)}})",
+    };
+    for (int i = 0; i < 3; i++) {
+        AW_SAME("cu", qs[i], 0);
+        TEST_ASSERT_FMT(aw_col_decoded("x") == 0 && aw_col_decoded("xn") == 0, "%s: x %llu xn %llu", qs[i],
+                        (unsigned long long)aw_col_decoded("x"), (unsigned long long)aw_col_decoded("xn"));
+    }
+    /* the counts: each group's selected rows, counted over the whole table */
+    aw_eval_ok("(set R (select {n: (sum (== m 1)) s: (sum (* 2 (* v (== m 1)))) from: W by: {g: (% k 7)}}))");
+    TEST_ASSERT_FMT(aw_true("(do (set A (select {c: (count x) d: (count xn) s: (sum (* v 2)) from: T where: (== m 1) "
+                            "by: {g: (% k 7)}})) (and (== (count A) 7) (all (== (at (xasc A 'g) 'g) (at (xasc R 'g) 'g))) "
+                            "(all (== (at (xasc A 'g) 'c) (at (xasc R 'g) 'n))) "
+                            "(all (== (at (xasc A 'g) 'd) (at (xasc R 'g) 'n))) (all (== (at (xasc A 'g) 's) (at (xasc R 'g) 's)))))"),
+                    "%s", "counts differ from the selected rows");
+    /* sanity: the count of the where: column itself.  m is kept, so this
+     * never reaches the rewrite (no fallback coverage): counted as written */
+    AW_SAME("cu", "(select {c: (count m) from: T where: (== m 1) by: {g: (% k 7)}})", 0);
+    TEST_ASSERT_TRUE(aw_true("(do (set A (xasc (select {c: (count m) from: T where: (== m 1) by: {g: (% k 7)}}) 'g)) "
+                             "(all (== (at A 'c) (at (xasc R 'g) 'n))))"));
+    /* many groups and two keys, against the same grouping of the selected
+     * rows taken out first (F, no where: left): every column, keys too */
+    aw_eval_ok("(set F (select {from: W where: (== m 1)}))");
+    const char* mq[][3] = {
+        { "(select {c: (count x) from: T where: (== m 1) by: {g: (% k 50000)}})",
+          "(select {c: (count k) from: F by: {g: (% k 50000)}})", "g c" },
+        { "(select {c: (count xn) n: (count x) from: T where: (== m 1) by: {a: (% k 7) b: (% v 5)}})",
+          "(select {c: (count k) n: (count k) from: F by: {a: (% k 7) b: (% v 5)}})", "a b c n" },
+    };
+    const char* ks[] = { "'g", "['a 'b]" };
+    for (int i = 0; i < 2; i++) {
+        AW_SAME("cu", mq[i][0], 0);
+        TEST_ASSERT_FMT(aw_col_decoded("x") == 0 && aw_col_decoded("xn") == 0, "%s: x %llu xn %llu", mq[i][0],
+                        (unsigned long long)aw_col_decoded("x"), (unsigned long long)aw_col_decoded("xn"));
+        char q[2048];
+        int w = snprintf(q, sizeof q, "(do (set A (xasc %s %s)) (set B (xasc %s %s)) (and (== (count A) (count B))",
+                         mq[i][0], ks[i], mq[i][1], ks[i]);
+        for (const char* c = mq[i][2]; *c; c++)              /* one-letter column names */
+            if (*c != ' ') w += snprintf(q + w, sizeof q - (size_t)w, " (all (== (at A '%c) (at B '%c)))", *c, *c);
+        snprintf(q + w, sizeof q - (size_t)w, "))");
+        TEST_ASSERT_FMT(aw_true(q), "%s differs", mq[i][0]);
+    }
+    /* a STR where: column first among the kept ones: the count takes k,
+     * the fixed-width one, though counting u gives this same answer and
+     * row order (checked: the answer cannot tell which it counts).  The
+     * key's first-seen order over the selected rows (k a multiple of 5:
+     * 3 1 6 4 2 0 5) is not its ascending one; the
+     * answer is compared with the unrewritten query (x also read by max),
+     * row order included, and with an oracle over the selected rows taken
+     * out first (Fu).  The no-fixed-width case below is the one where
+     * counting u instead would show: x would not be gathered. */
+    aw_eval_ok("(set Fu (select {from: W where: (like u \"a*\")}))");
+    const char* sq = "(select {c: (count x) from: T where: (like u \"a*\") by: {g: (% (+ k 3) 7)}})";
+    AW_SAME("cu", sq, 0);
+    TEST_ASSERT_FMT(aw_col_decoded("x") == 0, "%s: x %llu", sq, (unsigned long long)aw_col_decoded("x"));
+    TEST_ASSERT_TRUE(aw_true("(do (set A (select {c: (count x) from: T where: (like u \"a*\") by: {g: (% (+ k 3) 7)}})) "
+                             "(set B (select {c: (count x) mx: (max x) from: T where: (like u \"a*\") by: {g: (% (+ k 3) 7)}})) "
+                             "(set O (xasc (select {c: (count k) from: Fu by: {g: (% (+ k 3) 7)}}) 'g)) "
+                             "(and (== (count A) 7) (all (== (at A 'g) (at B 'g))) (all (== (at A 'c) (at B 'c))) "
+                             "(all (== (at (xasc A 'g) 'g) (at O 'g))) (all (== (at (xasc A 'g) 'c) (at O 'c)))))"));
+    /* the kept column the count takes holds nulls at kept rows: xn, the
+     * first fixed-width column among the where:'s, kept by it.  Its count
+     * still counts them, and x decodes nothing.  The answer cannot tell xn
+     * from m or k as the counted column: the where: reads xn anyway. */
+    aw_eval_ok("(set Fn (select {from: W where: (or (nil? xn) (== m 1))}))");
+    const char* zq = "(select {c: (count x) from: T where: (or (nil? xn) (== m 1)) by: {g: (% k 7)}})";
+    AW_SAME("cu", zq, 0);
+    TEST_ASSERT_FMT(aw_col_decoded("x") == 0, "%s: x %llu", zq, (unsigned long long)aw_col_decoded("x"));
+    TEST_ASSERT_TRUE(aw_true("(do (set A (xasc (select {c: (count x) from: T where: (or (nil? xn) (== m 1)) by: {g: (% k 7)}}) 'g)) "
+                             "(set O (xasc (select {c: (count k) from: Fn by: {g: (% k 7)}}) 'g)) "
+                             "(and (== (count A) (count O)) (> (sum (nil? (at Fn 'xn))) 0) "
+                             "(all (== (at A 'g) (at O 'g))) (all (== (at A 'c) (at O 'c)))))"));
+    /* no fixed-width column kept: x is gathered, the count as written */
+    const char* nq = "(select {c: (count x) from: T where: (like u \"a*\") by: {g: (strlen u)}})";
+    AW_SAME("cu", nq, 0);
+    TEST_ASSERT_FMT(aw_col_decoded("x") > 0, "%s: x not gathered", nq);
+    TEST_ASSERT_TRUE(aw_true("(do (set A (select {c: (count x) from: T where: (like u \"a*\") by: {g: (strlen u)}})) "
+                             "(and (== (count A) 1) (== (first (at A 'c)) 40000)))"));
+    /* x read by sum beside its count: gathered, the same answer */
+    AW_SAME("cu", "(select {c: (count x) s: (sum x) from: T where: (== m 1) by: {g: (% k 7)}})", 0);
+    TEST_ASSERT_TRUE(aw_col_decoded("x") > 0);
+    TEST_ASSERT_FMT(aw_true("(do (set A (select {c: (count x) s: (sum x) from: T where: (== m 1) by: {g: (% k 7)}})) "
+                            "(set B (select {s: (sum x) from: F by: {g: (% k 7)}})) "
+                            "(and (all (== (at (xasc A 'g) 'c) (at (xasc R 'g) 'n))) (all (== (at (xasc A 'g) 's) (at (xasc B 'g) 's)))))"),
+                    "%s", "count beside sum");
+    /* a by: key named as the counted column shadows it, as without where: */
+    const char* ec[][2] = { { "x", "" }, { "v", "" }, { "x", " desc: 'c" } };
+    const char* et[] = { "T", "W" };
+    for (int i = 0; i < 3; i++)
+        for (int t = 0; t < 2; t++) {
+            char q[256];
+            snprintf(q, sizeof q, "(select {c: (count %s) from: %s where: (== m 1) by: {%s: (%% k 7)}%s})",
+                     ec[i][0], et[t], ec[i][0], ec[i][1]);
+            ray_t* e = ray_eval_str(q);
+            const bool dom = e && RAY_IS_ERR(e) && strcmp(ray_err_code(e), "domain") == 0;
+            if (e) { if (RAY_IS_ERR(e)) ray_error_free(e); else ray_release(e); }
+            TEST_ASSERT_FMT(dom, "%s: not a domain error", q);
+        }
+    PASS();
+}
+
 /* q39's shape: a conjunction whose first conjunct passes <= 25% of the
  * rows; the later conjuncts refine its selection, compacting their
  * predicate columns (sel_compact). */
@@ -5345,6 +5477,13 @@ static test_result_t test_refine_on_views(void) {
         "(select {n: (count v) from: T where: (and (>= c 40) (<= c 41) (> r 405) (< p 9)) by: g})",
         "(select {n: (count v) from: T where: (and (== c 7) (> q 2)) by: g})",
         "(select {n: (count v) from: T where: (and (== c 7) (== p 100)) by: g})",
+        /* the selection's MIX segments (186000-186367 of 181, 188416-188999
+         * of 184) refined to none of their rows (the segment's other rows
+         * pass), part of them, and every one */
+        "(select {n: (count v) s: (sum v) from: T where: (and (== c 62) (< r 620)) by: g})",
+        "(select {n: (count v) s: (sum v) from: T where: (and (== c 62) (< r 628)) by: g})",
+        "(select {n: (count v) s: (sum v) from: T where: (and (== c 62) (< r 629)) by: g})",
+        "(select {n: (count v) s: (sum v) from: T where: (and (== c 62) (>= r 620)) by: g})",
         NULL,
     };
     for (int64_t v = 0; v < 290; v += 37) {
@@ -5794,6 +5933,101 @@ static uint64_t aw_parted_col_decoded(const char* tbl, const char* col) {
     }
     if (t && !RAY_IS_ERR(t)) ray_release(t);
     return b;
+}
+
+/* A balanced sum of 256 leaves, u0 .. u(n-1) padded with v. */
+static char* aw_wide_sum(char* p, int start, int len, int n) {
+    if (len == 1) {
+        if (start < n) return p + snprintf(p, 5, "u%d", start);
+        *p++ = 'v';
+        return p;
+    }
+    p += snprintf(p, 4, "(+ ");
+    p = aw_wide_sum(p, start, len / 2, n);
+    *p++ = ' ';
+    p = aw_wide_sum(p, start + len / 2, len / 2, n);
+    *p++ = ')';
+    return p;
+}
+
+/* Segment counters are cumulative, including across cache drops. */
+static test_result_t aw_wide_query(const char* q, int width, int n, int64_t want, bool repeat) {
+    uint64_t before[256];
+    for (int j = 0; j < width - 4; j++) {
+        char name[16]; snprintf(name, sizeof name, "u%d", j);
+        before[j] = aw_parted_col_decoded("T", name);
+    }
+    if (!repeat) ray_enccol_test_cache_drop_all();
+    ray_enc_counters_reset();
+    ray_t* r = aw_eval(q);
+    TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "width %d %.80s: %.120s", width, q, ray_error_msg());
+    ray_enc_counters_t k; ray_enc_counters_get(&k);
+    TEST_ASSERT_EQ_I(ray_table_nrows(r), 256);
+    ray_env_set(ray_sym_intern("R", 1), r);
+    ray_t* sum = aw_eval(width == 260 ? "(sum (at R 'r))" : "(sum (raze (at R 'r)))");
+    TEST_ASSERT_TRUE(sum && !RAY_IS_ERR(sum));
+    TEST_ASSERT_EQ_I(sum->i64, want);
+    ray_release(sum);
+    ray_release(r);
+    if (!n) TEST_ASSERT_EQ_U(k.decoded_bytes, repeat ? 0 : 278528);
+    for (int j = 0; j < width - 4; j++) {
+        char name[16]; snprintf(name, sizeof name, "u%d", j);
+        uint64_t bytes = aw_parted_col_decoded("T", name) - before[j];
+        TEST_ASSERT_FMT(bytes == (j < n ? 16384 * 8 : 0), "width %d %.80s u%d decoded %llu",
+                        width, q, j, (unsigned long long)bytes);
+    }
+    PASS();
+}
+
+static test_result_t test_grouped_parted_wide(void) {
+    /* Width includes the virtual date. Put v last, past the old cutoff. */
+    aw_eval_ok("(set I (til 8192))");
+    const int widths[] = {256, 257, 260};
+    for (int w = 0; w < 3; w++) {
+        int width = widths[w];
+        char q[4096];   /* at most 4 bytes per leaf and 5 per addition */
+        snprintf(q, sizeof q, "(set J (til %d))", width - 4);
+        aw_eval_ok(q);
+        aw_eval_ok("(set W (table (concat (concat [g keep] (as 'sym (map (fn [j] (format \"u%\" j)) J))) [v]) "
+                   "(concat (concat (list (% I 128) (< I 4096)) (map (fn [j] (+ I j)) J)) (list (% I 8)))))");
+        for (int part = 1; part <= 2; part++) {
+            snprintf(q, sizeof q, "(.db.splayed.set \"" AW_TMP "/w%d/2024.01.0%d/t/\" W {compress: true})", width, part);
+            aw_eval_ok(q);
+        }
+        snprintf(q, sizeof q, "(set T (.db.parted.get \"" AW_TMP "/w%d\" 't))", width);
+        aw_eval_ok(q);
+        ray_t* t = aw_eval("T");
+        TEST_ASSERT_TRUE(t && !RAY_IS_ERR(t));
+        TEST_ASSERT_EQ_I(ray_table_ncols(t), width);
+        ray_release(t);
+        if (width == 260) {
+            /* g, keep and v plus 253..255 distinct u columns. */
+            const int64_t sums[] = {17498931200LL, 17570119680LL, 17641324544LL};
+            for (int n = 253; n <= 255; n++) {
+                char* p = q + snprintf(q, sizeof q, "(select {r: (sum ");
+                p = aw_wide_sum(p, 0, 256, n);
+                snprintf(p, sizeof q - (p - q), ") s: v from: T by: [g keep]})");
+                test_result_t r = aw_wide_query(q, width, n, sums[n - 253], false);
+                if (r.status != TEST_PASS) return r;
+            }
+            continue;
+        }
+        const char* queries[] = {
+            "(select {r: v from: T by: [g keep]})",
+            "(select {r: v s: (+ v v) from: T by: [g keep]})",
+            "(select {r: v from: T by: {kk: keep gg: g}})",
+            "(select {r: v from: T by: {keep: keep g: g}})",
+            "(select {r: (eval (quote v)) from: T by: [g keep]})",
+        };
+        for (int i = 0; i < 5; i++) {
+            /* Only dynamic lookup requires all the u columns. */
+            test_result_t r = aw_wide_query(queries[i], width, i == 4 ? width - 4 : 0, 57344, false);
+            if (r.status != TEST_PASS) return r;
+            if (i == 0) r = aw_wide_query(queries[i], width, 0, 57344, true);
+            if (r.status != TEST_PASS) return r;
+        }
+    }
+    PASS();
 }
 
 /* Parted, every partition generation 2 (each runs the route on its own
@@ -6327,6 +6561,103 @@ static test_result_t test_topk_range_keys(void) {
     TEST_ASSERT_TRUE(g_aw_unaligned || pv > 0);
     /* a STR key keeps the materialized path: both keys */
     AW_SAME("tk", "(select {u: u v: v from: T where: (> v 990) asc: [u v] take: 6})", 2);
+    PASS();
+}
+
+/* The worker count test_topk_like_rounds set aside; its teardown puts it
+ * back whatever the test returned. */
+static uint32_t g_tl_cores;
+static void aw_tl_teardown(void) {
+    if (g_tl_cores) {
+        ray_pool_destroy();
+        (void)ray_pool_init_total(g_tl_cores);
+        g_tl_cores = 0;
+    }
+    aw_teardown();
+}
+
+/* A like under a top-k by an integer or temporal first key reads only the
+ * rows whose key can still enter it, and a query evaluates the same rows on
+ * every run: the scan goes in rounds, each pruned by the bound the rounds
+ * before it left, so the dictionary entries one run faulted in are the ones
+ * the next reads.  t spreads over every vector (a permutation, a null every
+ * 5003 rows), so no vector is pruned by its range: what the like reads is
+ * what the key lets it.  One "g.google.<i>" string every 101 rows; v ties
+ * (313 i mod 1000 over the matching rows); n is t with the first 39
+ * matching rows null instead (one task's rows: nulls that lead take
+ * places of the k best in that worker's heap alone); u is t without
+ * nulls. */
+static test_result_t test_topk_like_rounds(void) {
+    aw_eval_ok("(set LV (as 'SYMBOL (concat (map (fn [j] (format \"u%\" j)) (til 5000)) "
+               "(map (fn [j] (format \"g.google.%\" j)) (til 5941)))))");
+    aw_save("tl", "(table [t s v n u] (list "
+                  "(as 'TIMESTAMP (+ (* (% (* (til 600000) 7919) 600011) 1000000000) (at [0 0N] (+ 0 (== 0 (% (til 600000) 5003)))))) "
+                  "(at LV (+ (% (til 600000) 5000) (* (+ 0 (== 0 (% (til 600000) 101))) "
+                  "(- (+ 5000 (div (til 600000) 101)) (% (til 600000) 5000))))) "
+                  "(% (* (til 600000) 13) 1000) "
+                  "(as 'TIMESTAMP (+ (* (% (* (til 600000) 7919) 600011) 1000000000) "
+                  "(at [0 0N] (+ 0 (and (== 0 (% (til 600000) 101)) (< (til 600000) 3939)))))) "
+                  "(% (* (til 600000) 7919) 600011)))", -1);
+    AW_RULE("(at W 's)", "(as 'SYMBOL (map (fn [j] (if (== 0 (% j 101)) (format \"g.google.%\" (div j 101)) "
+            "(format \"u%\" (% j 5000)))) AWR))", "[0 1 101 5000 5050 505303 599999]");
+    AW_RULE("(at W 't)", "(as 'TIMESTAMP (map (fn [j] (if (== 0 (% j 5003)) 0N (* (% (* j 7919) 600011) 1000000000))) AWR))",
+            "[0 1 5003 505303 599999]");
+    AW_RULE("(at W 'n)", "(as 'TIMESTAMP (map (fn [j] (if (and (== 0 (% j 101)) (< j 3939)) 0N (* (% (* j 7919) 600011) 1000000000))) AWR))",
+            "[0 1 101 3838 3939 5003 599999]");
+    static const char* const q[] = {
+        "(select {n: n s: s from: T where: (like s \"*google*\") asc: n take: 40})",    /* 39 nulls lead */
+        "(select {u: u s: s from: T where: (like s \"*google*\") desc: u take: 10})",   /* no nulls */
+        "(select {t: t s: s from: T where: (like s \"*google*\") asc: t take: 10})",    /* two nulls lead */
+        "(select {t: t s: s from: T where: (like s \"*google*\") desc: t take: 10})",
+        "(select {t: t v: v from: T where: (and (like s \"*google*\") (> v 100)) asc: t take: 10})",
+        "(select {t: t v: v from: T where: (like s \"*google*\") asc: [t v] take: 25})",
+        "(select {v: v t: t from: T where: (like s \"*google*\") asc: v take: 12})",    /* ties at the bound */
+        "(select {v: v t: t from: T where: (like s \"*google*\") desc: v take: 12})",
+        "(select {n: n from: T where: (like s \"*google*\") asc: n take: 39})",         /* all null */
+        "(select {t: t from: T where: (like s \"*nomatch*\") desc: t take: 5})",
+        NULL,
+    };
+    for (int i = 0; q[i]; i++) AW_SAME("tl", q[i], 0);
+    /* four workers, as the suite's own runs would have: five runs of each
+     * of the first two queries evaluate the same rows and let the like
+     * read the same ones, a small part of them */
+    g_tl_cores = ray_pool_total_workers(ray_pool_get());
+    ray_pool_destroy();
+    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    aw_eval_ok("(set T (.db.splayed.get \"" AW_TMP "/tl2/\"))");
+    for (int qi = 0; qi < 2; qi++) {
+        uint64_t ev[5] = { 0 }, lr[5] = { 0 }, hs[5] = { 0 };
+        for (int i = 0; i < 5; i++) {
+            aw_eval_ok(q[qi]);
+            ray_fused_topk_test_rows(&ev[i], &lr[i], &hs[i]);
+        }
+        TEST_ASSERT_FMT(ev[0] > 0 && lr[0] * 4 < ev[0], "%s: like read %llu of %llu rows", q[qi],
+                        (unsigned long long)lr[0], (unsigned long long)ev[0]);
+        for (int i = 1; i < 5; i++)
+            TEST_ASSERT_FMT(ev[i] == ev[0] && lr[i] == lr[0] && hs[i] == hs[0],
+                            "%s run %d: %llu / %llu rows (hash %llx), run 0: %llu / %llu (hash %llx)", q[qi], i,
+                            (unsigned long long)ev[i], (unsigned long long)lr[i], (unsigned long long)hs[i],
+                            (unsigned long long)ev[0], (unsigned long long)lr[0], (unsigned long long)hs[0]);
+    }
+    /* the rounds end with the k-th best row's key as the bound, read off
+     * the rows read whichever worker holds them: the 39 leading nulls take
+     * their places, so it is the one non-null row's (the last), and the
+     * tenth row's descending */
+    static const char* const lastq[] = {
+        "(as 'I64 (at (at (select {n: n from: T where: (like s \"*google*\") asc: n take: 40}) 'n) 39))",
+        "(at (at (select {u: u from: T where: (like s \"*google*\") desc: u take: 10}) 'u) 9)",
+    };
+    for (int qi = 0; qi < 2; qi++) {
+        ray_t* want = aw_eval(lastq[qi]);
+        TEST_ASSERT_FMT(want && !RAY_IS_ERR(want) && want->type == -RAY_I64, "%s: %s", lastq[qi],
+                        want && RAY_IS_ERR(want) ? ray_error_msg() : "not an I64 atom");
+        int64_t b = 0;
+        bool set = ray_fused_topk_test_bound(&b);
+        int64_t w = want->i64;
+        ray_release(want);
+        TEST_ASSERT_FMT(set && b == w, "%s: bound %lld (set %d), want %lld", lastq[qi], (long long)b, (int)set,
+                        (long long)w);
+    }
     PASS();
 }
 
@@ -7895,6 +8226,29 @@ static test_result_t test_cell_box_alloc_fail(void) {
     PASS();
 }
 
+/* A grouped prod the evaluator runs, under a LIST key beside (reverse v):
+ * each group's all-null operand is a typed null.  With the nth allocation
+ * of the evaluation failed, one of them the first or last wrapper the
+ * per-group rewrite builds before it swaps prod, the run answers the
+ * nulls or `oom`, keeping nothing: never the original prod's identity,
+ * [-1.0 -1.0 -1.0] (#3194). */
+static test_result_t test_group_prod_null_alloc_fail(void) {
+    aw_eval_ok("(set TQ (table [l v f j] (list (list [1] [1] [2] [3]) [1 2 3 4] [0Nf 0Nf 0Nf 0Nf] [0Nl 0Nl 0Nl 0Nl])))");
+    static const char* const qs[] = {
+        "(at (select {from: TQ by: l p: (neg (prod f)) r: (reverse v)}) 'p)",
+        "(at (select {from: TQ by: l p: (+ 0 (prod j)) r: (reverse v)}) 'p)",
+    };
+    static const char* const cs[] = {
+        "(and (== (type Q) 'F64) (all (nil? Q)) (== (count Q) 3))",
+        "(and (== (type Q) 'I64) (all (nil? Q)) (== (count Q) 3))",
+    };
+    int failed = aw_sweep_eval(qs, cs, sizeof qs / sizeof *qs);
+    TEST_ASSERT_FMT(failed >= 0, "a failed allocation answered other than the nulls or oom keeping nothing");
+    TEST_ASSERT_FMT(failed > 0, "no allocation failure answered oom");
+    aw_eval_ok("(set TQ 0)"); aw_eval_ok("(set R0 0)"); aw_eval_ok("(set Q 0)");
+    PASS();
+}
+
 const test_entry_t aware_entries[] = {
     { "aware/vview_encodings", test_vview_encodings, aw_setup, aw_teardown },
     { "aware/vview_near_top",  test_vview_near_top,  aw_setup, aw_teardown },
@@ -7931,6 +8285,7 @@ const test_entry_t aware_entries[] = {
     { "aware/gather_index_rows", test_gather_index_rows, aw_setup, aw_teardown },
     { "aware/gather_list_cells", test_gather_list_cells, aw_setup, aw_teardown },
     { "aware/gather_compact_group", test_gather_compact_group, aw_setup, aw_teardown },
+    { "aware/group_count_column_unread", test_group_count_column_unread, aw_setup, aw_teardown },
     { "aware/gather_refine",     test_gather_refine,     aw_setup, aw_teardown },
     { "aware/gather_parted_sym", test_gather_parted_sym, aw_setup, aw_teardown },
     { "aware/gather_filter_ops", test_gather_filter_ops, aw_setup, aw_teardown },
@@ -7983,6 +8338,7 @@ const test_entry_t aware_entries[] = {
     { "aware/scalar_route_stats",  test_scalar_route_stats,  aw_setup, aw_teardown },
     { "aware/scalar_route_mixed",  test_scalar_route_mixed,  aw_setup, aw_teardown },
     { "aware/scalar_route_parted", test_scalar_route_parted, aw_setup, aw_teardown },
+    { "aware/grouped_parted_wide", test_grouped_parted_wide, aw_setup, aw_teardown },
     { "aware/scalar_route_parted_stats", test_scalar_route_parted_stats, aw_setup, aw_teardown },
     { "aware/scalar_route_time",   test_scalar_route_time,   aw_setup, aw_teardown },
     { "aware/scalar_route_float_inf", test_scalar_route_float_inf, aw_setup, aw_teardown },
@@ -7993,6 +8349,7 @@ const test_entry_t aware_entries[] = {
     { "aware/topk_prune_cases",    test_topk_prune_cases,    aw_setup, aw_teardown },
     { "aware/topk_sym_prefix_prune", test_topk_sym_prefix_prune, aw_setup, aw_teardown },
     { "aware/topk_range_keys",     test_topk_range_keys,     aw_setup, aw_teardown },
+    { "aware/topk_like_rounds",    test_topk_like_rounds,    aw_setup, aw_tl_teardown },
     { "aware/group_topn_ties",     test_group_topn_ties,     aw_setup, aw_teardown },
     { "aware/group_topn_nulls",    test_group_topn_nulls,    aw_setup, aw_teardown },
     { "aware/group_topn_affine",   test_group_topn_affine,   aw_setup, aw_teardown },
@@ -8019,5 +8376,6 @@ const test_entry_t aware_entries[] = {
     { "aware/plan_alloc_fail", test_plan_alloc_fail, aw_setup, aw_teardown },
     { "aware/filter_alloc_fail", test_filter_alloc_fail, aw_setup, aw_teardown },
     { "aware/cell_box_alloc_fail", test_cell_box_alloc_fail, aw_setup, aw_teardown },
+    { "aware/group_prod_null_alloc_fail", test_group_prod_null_alloc_fail, aw_setup, aw_teardown },
     { NULL, NULL, NULL, NULL },
 };

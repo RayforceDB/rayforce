@@ -1,0 +1,128 @@
+;; @also-unfused
+;; #3420. A BOOL, TIME or TIMESPAN literal between two reductions adds its
+;; arithmetic once per kept row, alone and beside a literal or a column,
+;; as a numeric literal does (#3325). DATE and TIMESTAMP stay refused.
+(set t (table [v] (list [1 2 3 4])))
+(set s (table [v] (list [5])))
+(set e (table [v] (list (as 'I64 []))))
+(set M (fn [x] (at x 'msg)))
+
+;; TIME stays a duration, in either operand order.
+(at (select {r: (sum (+ 10:00:00.000 (sum v))) from: t}) 'r) -- [40:00:00.040]
+(at (select {r: (sum (+ 10:00:00.000 (sum v))) k: 7 from: t}) 'r) -- [40:00:00.040]
+(at (select {k: 7 r: (sum (+ 10:00:00.000 (sum v))) from: t}) 'r) -- [40:00:00.040]
+(at (select {r: (sum (+ 10:00:00.000 (sum v))) w: v from: t}) 'r) -- [40:00:00.040 40:00:00.040 40:00:00.040 40:00:00.040]
+(at (select {r: (sum (+ 10:00:00.000 (sum v))) s: (sum v) from: t}) 'r) -- [40:00:00.040]
+(at (select {r: (sum (+ (sum v) 10:00:00.000)) k: 7 from: t}) 'r) -- [40:00:00.040]
+(at (select {r: (sum (+ (sum v) 10:00:00.000)) w: v from: t}) 'r) -- [40:00:00.040 40:00:00.040 40:00:00.040 40:00:00.040]
+(at (select {r: (sum (- 10:00:00.000 (sum v))) k: 7 from: t}) 'r) -- [39:59:59.960]
+(type (at (select {r: (sum (+ 10:00:00.000 (sum v))) k: 7 from: t}) 'r)) -- 'TIME
+(type (at (select {r: (sum (+ 10:00:00.000 (sum v))) w: v from: t}) 'r)) -- 'TIME
+
+(at (select {r: (sum (+ 10:00:00.000 (sum v))) from: t where: (> v 2)}) 'r) -- [20:00:00.014]
+(at (select {r: (sum (+ 10:00:00.000 (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [20:00:00.014]
+(at (select {r: (sum (+ 10:00:00.000 (sum v))) w: v from: t where: (> v 2)}) 'r) -- [20:00:00.014 20:00:00.014]
+(at (select {r: (sum (+ 10:00:00.000 (sum v))) k: 7 from: s}) 'r) -- [10:00:00.005]
+(at (select {r: (sum (+ 10:00:00.000 (sum v))) w: v from: s}) 'r) -- [10:00:00.005]
+
+;; No kept row adds nothing; beside a column there is no row at all.
+(at (select {r: (sum (+ 10:00:00.000 (sum v))) from: e}) 'r) -- [00:00:00.000]
+(at (select {r: (sum (+ 10:00:00.000 (sum v))) k: 7 from: e}) 'r) -- [00:00:00.000]
+(at (select {r: (sum (+ 10:00:00.000 (sum v))) k: 7 from: t where: (> v 9)}) 'r) -- [00:00:00.000]
+(count (select {r: (sum (+ 10:00:00.000 (sum v))) w: v from: e})) -- 0
+(type (at (select {r: (sum (+ 10:00:00.000 (sum v))) w: v from: e}) 'r)) -- 'TIME
+(type (at (select {r: (sum (+ 10:00:00.000 (sum v))) k: 7 from: e}) 'r)) -- 'TIME
+
+;; A null duration is skipped, as alone.
+(at (select {r: (sum (+ 0Nt (sum v))) from: t}) 'r) -- [00:00:00.000]
+(at (select {r: (sum (+ 0Nt (sum v))) k: 7 from: t}) 'r) -- [00:00:00.000]
+
+;; A TIME sum wraps at 32 bits the same way in every layout.
+(set big (table [v] (list (take [1] 100))))
+(set wrap (sum (take 23:00:00.100 100)))
+(at (select {r: (sum (+ 23:00:00.000 (sum v))) from: big}) 'r) -- (enlist wrap)
+(at (select {r: (sum (+ 23:00:00.000 (sum v))) k: 7 from: big}) 'r) -- (enlist wrap)
+(first (at (select {r: (sum (+ 23:00:00.000 (sum v))) w: v from: big}) 'r)) -- wrap
+
+;; BOOL promotes to I64, as direct arithmetic does.
+(type (+ true 10)) -- 'i64
+(at (select {r: (sum (+ true (sum v))) from: t}) 'r) -- [44]
+(at (select {r: (sum (+ true (sum v))) k: 7 from: t}) 'r) -- [44]
+(at (select {r: (sum (+ true (sum v))) w: v from: t}) 'r) -- [44 44 44 44]
+(at (select {r: (sum (+ (sum v) true)) from: t}) 'r) -- [44]
+(at (select {r: (sum (+ (sum v) true)) k: 7 from: t}) 'r) -- [44]
+(at (select {r: (sum (+ (sum v) true)) w: v from: t}) 'r) -- [44 44 44 44]
+(type (at (select {r: (sum (+ true (sum v))) k: 7 from: t}) 'r)) -- 'I64
+(at (select {r: (sum (* true (sum v))) from: t}) 'r) -- [40]
+(at (select {r: (sum (* true (sum v))) k: 7 from: t}) 'r) -- [40]
+(at (select {r: (sum (* true (sum v))) w: v from: t}) 'r) -- [40 40 40 40]
+(at (select {r: (sum (- false (sum v))) k: 7 from: t}) 'r) -- [-40]
+(at (select {r: (sum (div (sum v) true)) k: 7 from: t}) 'r) -- [40]
+(at (select {r: (sum (+ true (avg v))) k: 7 from: t}) 'r) -- [14.0]
+
+(at (select {r: (sum (+ true (sum v))) from: t where: (> v 2)}) 'r) -- [16]
+(at (select {r: (sum (+ true (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [16]
+(at (select {r: (sum (+ true (sum v))) w: v from: t where: (> v 2)}) 'r) -- [16 16]
+(at (select {r: (sum (+ true (sum v))) k: 7 from: s}) 'r) -- [6]
+(at (select {r: (sum (+ true (sum v))) from: e}) 'r) -- [0]
+(at (select {r: (sum (+ true (sum v))) k: 7 from: e}) 'r) -- [0]
+(at (select {r: (sum (+ true (sum v))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+(count (select {r: (sum (+ true (sum v))) w: v from: e})) -- 0
+
+;; A weighted sum and an enlisted row source keep their own routes.
+(at (select {r: (sum (+ true (wsum v v))) from: t}) 'r) -- [124.0]
+(at (select {r: (sum (+ true (wsum v v))) k: 7 from: t}) 'r) -- [124.0]
+(at (select {r: (sum (+ true (wsum v v))) k: 7 from: e}) 'r) -- [0.0]
+(at (select {r: (sum (+ true (sum (first (enlist v))))) from: t}) 'r) -- [14]
+(at (select {r: (sum (+ true (sum (first (enlist v))))) k: 7 from: t}) 'r) -- [14]
+(at (select {r: (sum (+ true (sum (first (enlist v))))) k: 7 from: e}) 'r) -- [0]
+(type (at (select {r: (sum (+ 10:00:00.000 (first (enlist v)))) k: 7 from: e}) 'r)) -- 'I64
+(type (at (select {r: (sum (+ 10:00:00.000 (first (enlist v)))) from: e}) 'r)) -- 'I64
+
+;; TIMESPAN behaves the same.
+(at (select {r: (sum (+ 1D00:00:00.000000000 (sum v))) from: t}) 'r) -- [4D00:00:00.000000040]
+(at (select {r: (sum (+ 1D00:00:00.000000000 (sum v))) k: 7 from: t}) 'r) -- [4D00:00:00.000000040]
+(at (select {r: (sum (+ 1D00:00:00.000000000 (sum v))) w: v from: t}) 'r) -- [4D00:00:00.000000040 4D00:00:00.000000040 4D00:00:00.000000040 4D00:00:00.000000040]
+(at (select {r: (sum (+ (sum v) 1D00:00:00.000000000)) k: 7 from: t}) 'r) -- [4D00:00:00.000000040]
+(at (select {r: (sum (+ 1D00:00:00.000000000 (sum v))) k: 7 from: t where: (> v 2)}) 'r) -- [2D00:00:00.000000014]
+(at (select {r: (sum (+ 1D00:00:00.000000000 (sum v))) k: 7 from: e}) 'r) -- [0D00:00:00.000000000]
+(type (at (select {r: (sum (+ 1D00:00:00.000000000 (sum v))) k: 7 from: t}) 'r)) -- 'TIMESPAN
+
+;; A mixed duration expression nests the same way.
+(at (select {r: (sum (+ 10:00:00.000 (+ true (sum v)))) k: 7 from: t}) 'r) -- [40:00:00.044]
+(at (select {r: (sum (+ 10:00:00.000 (+ true (sum v)))) k: 7 from: e}) 'r) -- [00:00:00.000]
+
+;; Errors keep their message and order in every layout.
+(set tmsg "add: temporal arithmetic requires integer offsets, got time and f64")
+(try (select {r: (sum (+ 10:00:00.000 (avg v))) from: t}) M) -- tmsg
+(try (select {r: (sum (+ 10:00:00.000 (avg v))) k: 7 from: t}) M) -- tmsg
+(try (select {r: (sum (+ 10:00:00.000 (avg v))) w: v from: t}) M) -- tmsg
+
+;; DATE and TIMESTAMP literals are refused as before.
+(set dmsg "sum expects a numeric or time-duration vector, got DATE")
+(set pmsg "sum expects a numeric or time-duration vector, got TIMESTAMP")
+(try (select {r: (sum (+ 2024.01.01 (sum v))) from: t}) M) -- dmsg
+(try (select {r: (sum (+ 2024.01.01 (sum v))) k: 7 from: t}) M) -- dmsg
+(try (select {r: (sum (+ 2024.01.01 (sum v))) w: v from: t}) M) -- dmsg
+(try (select {r: (sum (+ (sum v) 2024.01.01)) k: 7 from: t where: (> v 2)}) M) -- dmsg
+(try (select {r: (sum (+ 2024.01.01 (sum v))) k: 7 from: e}) M) -- dmsg
+(try (select {r: (sum (+ 2024.01.01 (sum v))) w: v from: e}) M) -- dmsg
+(try (select {r: (sum (+ 2024.01.01D00:00:00.000000000 (sum v))) from: t}) M) -- pmsg
+(try (select {r: (sum (+ 2024.01.01D00:00:00.000000000 (sum v))) k: 7 from: t}) M) -- pmsg
+(try (select {r: (sum (+ 2024.01.01D00:00:00.000000000 (sum v))) w: v from: t}) M) -- pmsg
+(try (select {r: (sum (+ 2024.01.01D00:00:00.000000000 (sum v))) k: 7 from: e}) M) -- pmsg
+
+;; Drop the outer sum for the previous single contribution.
+(at (select {r: (+ true (sum v)) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (+ 10:00:00.000 (sum v)) k: 7 from: t}) 'r) -- [10:00:00.010]
+
+;; No column of repeated values: the literal path allocates as the
+;; numeric one does.
+(set huge (table [v] (list (til 1000000))))
+(set c 5)
+(set base (at (.mem.ts (select {r: (sum (+ c (sum v))) k: 7 from: huge})) 'allocated-bytes))
+(set stats (.mem.ts (select {r: (sum (+ true (sum v))) k: 7 from: huge})))
+(at stats 'result) -- (table [r k] (list [499999500001000000] [7]))
+(< (at stats 'allocated-bytes) (+ base 4096)) -- true
+(set stats (.mem.ts (select {r: (sum (+ 1D00:00:00.000000000 (sum v))) k: 7 from: huge})))
+(< (at stats 'allocated-bytes) (+ base 4096)) -- true

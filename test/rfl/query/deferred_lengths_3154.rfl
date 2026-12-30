@@ -1,0 +1,32 @@
+;; The first output replaces an inline reducer with a row predicate.
+(set T (table [x] (list [1 2 3 4])))
+(set K (table [x] (list [1 3 4])))
+(set reducef (fn [v] (> (max v) 30)))
+(set rowf (fn [v] (> v 2)))
+(set calls 0)
+(set fe (fn [v] (do (set calls (+ calls 1)) (set fa rowf) (> (count v) 1))))
+
+;; Three cells fit a prefiltered table but not an arm written over T.
+(select {q: (if (> x 2) [1 2 3 4] [5 6 7]) from: T where: (!= x 2)}) !- length
+(at (select {q: (if (> x 2) [1 3 4] [5 6 7]) from: K}) 'q) -- [5 3 4]
+(set fa reducef)
+(try (select {r: (if (fe x) [7 8 9] 0) q: (if (fa x) [1 2 3 4] [5 6 7]) s: (if (fe x) [7 8 9] 0) from: T where: (!= x 2)}) (fn [e] (at e 'msg))) -- "if: condition has 4 rows, else arm has 3"
+calls -- 1
+
+;; A singleton is a cell, not a vector in a cell.
+(at (select {q: (if (> x 2) [1 2 3 4] [5]) from: T where: (!= x 2)}) 'q) -- [5 3 4]
+(set fa reducef)
+(at (select {r: (if (fe x) [7 8 9] 0) q: (if (fa x) [1 2 3 4] [5]) from: T where: (!= x 2)}) 'q) -- [5 3 4]
+calls -- 2
+
+;; The wrong-sized arm only raises if a kept row takes it.
+(set rowf (fn [v] (> v 0)))
+(set fa reducef)
+(at (select {r: (if (fe x) [7 8 9] 0) q: (if (fa x) [1 2 3 4] [5 6 7]) from: T where: (!= x 2)}) 'q) -- [1 3 4]
+calls -- 3
+
+;; Neither arm is source-sized; a named vector is subject to the same rule.
+(set bad [5 6 7])
+(set fa reducef)
+(select {r: (if (fe x) [7 8 9] 0) q: (if (fa x) bad [5]) from: T where: (!= x 2)}) !- length
+calls -- 4

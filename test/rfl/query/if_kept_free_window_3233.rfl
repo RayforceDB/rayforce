@@ -1,0 +1,34 @@
+;; #2088: count reads W over the kept rows. The synthetic error probe
+;; must not choose again against the original W and run the skipped window.
+(set T (table [x] (list [1 2 3 4])))
+(set W [1 2 3 4])
+(set N 100000)
+(value (select {n: (count W) from: T where: (> x 9)})) -- (list [0])
+(set a (.mem.ts (select {y: x r: (if (> (count W) 0) (msum 2 (til N)) 1) from: T where: (> x 9)})))
+(value (at a 'result)) -- (list [] [])
+(< (at a 'allocated-bytes) 2000000) -- true
+
+;; On a physically empty source W has a different length and stays whole.
+(set E (take T 0))
+(value (select {n: (count W) from: E where: (> x 9)})) -- (list [4])
+(select {y: x r: (if (> (count W) 0) (msum 2 (til N)) 1) from: E where: (> x 9)}) !- length
+
+;; The where-mask rewrite and the private column must compose without replay.
+(set calls 0)
+(set wk (fn [v] (set calls (+ calls 1)) (> v 9)))
+(set b (.mem.ts (select {y: x r: (if (> (count W) 0) (msum 2 (til N)) 1) from: T where: (wk x)})))
+(value (at b 'result)) -- (list [] [])
+calls -- 1
+(< (at b 'allocated-bytes) 2000000) -- true
+
+;; Inlining a helper before binding W must carry the chosen arm through
+;; both rewrites, including when where: has already become a mask.
+(set j (fn [v] (if (> (count W) 0) (msum 2 (til N)) 1)))
+(set c (.mem.ts (select {y: x r: (j x) from: T where: (> x 9)})))
+(value (at c 'result)) -- (list [] [])
+(< (at c 'allocated-bytes) 2000000) -- true
+(select {y: x r: (j x) from: E where: (> x 9)}) !- length
+(set d (.mem.ts (select {y: x r: (j x) from: T where: (wk x)})))
+(value (at d 'result)) -- (list [] [])
+calls -- 2
+(< (at d 'allocated-bytes) 2000000) -- true

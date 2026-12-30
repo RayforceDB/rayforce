@@ -3,7 +3,7 @@
 Process-level introspection (build, memory, host info) and command-style operations (shell-out, profiler toggle, IPC listener bind, env dump, GC trigger). The dotted `.sys.<name>` builtins are the typed entry points; `.sys.cmd` parses a colon-style command string and dispatches to the same handlers — used by the REPL's `:listen 5000` style commands.
 
 !!! note "Restricted under `-U`"
-    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.listeners`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change or read the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
+    `.sys.exec`, `.sys.cmd`, `.sys.listen`, `.sys.listeners`, `.sys.querylog.enable`, `.sys.join.par.min`, `.sys.profile.enable`, `.sys.profile.reset` and `.sys.trust` are `RAY_FN_RESTRICTED` — they can run arbitrary shell commands, change or read the process's network surface, change server-wide logging, profiling or execution behaviour, or hand restricted callers more rights. The introspection entries (`.sys.args`, `.sys.build`, `.sys.info`, `.sys.mem`, `.sys.prof`, `.sys.profile`, `.sys.querylog`, `.sys.querylog.stats`, `.sys.querylog.timing`, `.sys.querylog.refusals`, `.sys.gc`, `.sys.env`, `.sys.timeit`) are unrestricted.
 
 ## Reference
 
@@ -19,6 +19,8 @@ Process-level introspection (build, memory, host info) and command-style operati
 | [`.sys.profile.reset`](#sys-profile-reset) | nullary | restricted | Drop the call profiler's rows |
 | [`.sys.querylog`](#sys-querylog) | variadic (0–1) | — | Ambient per-query statistics ring as a table (opt-in via `-Q` / `.sys.querylog.enable`); a `seq` column numbers every logged query from 1, and `(.sys.querylog n)` answers only the rows with `seq >= n` |
 | [`.sys.querylog.stats`](#sys-querylog-stats) | nullary | — | The query-statistics ring's counters: `next` seq, rows `dropped` by the wrap, `capacity` |
+| [`.sys.querylog.timing`](#sys-querylog-timing) | variadic (0–1) | — | Receive timing of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `arrived` (timestamp) and `queued-ms` (wait before the server took the request up), null where not known (see `.ipc.rxtime`) |
+| [`.sys.querylog.refusals`](#sys-querylog-refusals) | variadic (0–1) | — | Refusals of the rows `(.sys.querylog from)` answers, as a table keyed by `seq`: `refused`, the `access` errors the request made while restricted (`-U`), counted whether or not a `try` caught them, 0 for none |
 | [`.sys.querylog.enable`](#sys-querylog-enable) | variadic | restricted | Toggle query-statistics logging; returns new state |
 | [`.sys.join.par.min`](#sys-join-par-min) | variadic (0–1) | restricted | Read or set the probe-side rows from which a hash join's probe goes parallel; returns the value in effect |
 | [`.sys.gc`](#sys-gc) | variadic (0–1) | — | Trigger GC / heap flush, returns `0`; mode `1` also releases free pages now, best effort |
@@ -46,7 +48,7 @@ Signature: `(.sys.args)`. Returns the process's command-line arguments as a dict
 | `source` | str | — | The file currently being evaluated: the innermost `load`, or the command-line script, by the path that was actually opened. Empty at the REPL, under a pipe, or in a hook or timer that runs outside any file. `file` is the script named on the command line (`$0`); `source` follows nested loads (`$BASH_SOURCE`). |
 | `user` | dict | after `--` | The application's own arguments. |
 
-The top-level schema is **stable** — every launcher key is always present with its effective value (the default when the flag wasn't passed), so `(get (.sys.args) 'port)` never misses. Auth passwords (`-u` / `-U`), the RAM budget (`-m` / `--mem`) and the per-request limit (`--query-mem`) are deliberately **not** exposed; the effective budget is [`anon-watermark`](#sys-mem) in `(.sys.mem)`.
+The top-level schema is **stable** — every launcher key is always present with its effective value (the default when the flag wasn't passed), so `(get (.sys.args) 'port)` never misses. Auth passwords (`-u` / `-U`), the RAM budget (`-m` / `--mem`) and the per-request limits (`--query-mem`, `--query-time`) are deliberately **not** exposed; the effective budget is [`anon-watermark`](#sys-mem) in `(.sys.mem)`.
 
 ```lisp
 ;; load a sibling of the running file, whichever directory it was started from
@@ -79,6 +81,8 @@ Signature: `(.sys.build)`. Returns a dict with `version` (string) and `build-dat
 (.sys.build)
 ;; => {version: "0.3.1", build-date: "2026-05-27"}
 ```
+
+From a shell, `rayforce --version` prints the same `version` string and a newline, then exits 0 without evaluating anything, opening a listener or reading stdin. A packaged build's full version, such as `3.0.1.r1283.g8a6548a09`, is printed whole; the REPL banner shows only its first three numbers.
 
 ## `.sys.info` { #sys-info }
 
@@ -130,11 +134,13 @@ watermark, a few diagnostic counters and the symbol-table size, all `i64`:
 | `anon-committed` | **Anonymous RAM** the heap has committed: buddy pools, direct blocks and sys blocks (off-heap tables such as the symbol arenas). Spill-file mappings are not counted. The figure checked against `anon-watermark`. |
 | `anon-peak` | High-watermark of `anon-committed` since process start — the peak RAM the workload demanded, spill excluded. |
 | `anon-watermark` | **Spill threshold** in bytes: a new pool, direct or sys block that would push `anon-committed` past it is mapped over a disk spill file instead of anonymous RAM. Set by `-m SIZE` / `--mem SIZE`; by default the RAM limit (physical RAM, or the cgroup memory limit when smaller) less a quarter of it, at least 3 GiB and at most half, left to the page cache. |
-| `decode-cache-bytes` | Bytes held by the decoded copies of compressed table columns kept from one statement to the next — a string column's pool and a parted column's segments included. The cache is trimmed to a quarter of `anon-watermark` at statement boundaries (after each IPC request and each REPL line; a script trims at its end). |
+| `decode-cache-bytes` | Bytes held by the decoded copies of compressed table columns kept from one statement to the next — a string column's pool and a parted column's segments included. The cache is trimmed to an eighth of `anon-watermark` at statement boundaries (after each IPC request and each REPL line; a script trims at its end); a symbol column whose strings a computed `by:` key reads counts half its bytes. |
 | `locked-bytes` | Bytes of the heap's mappings locked against swap-out (Linux): the mapped size, which is what `RLIMIT_MEMLOCK` counts, not the resident pages — a page is locked when it is first touched. At most the smaller of `anon-watermark` and half the RAM limit. |
 | `lock-failed` | Times the kernel refused a lock, or a page release could not lock its range again, since start. |
 | `lock-skipped` | Bytes, summed since start, that the heap mapped under the watermark but left unlocked: past the bound, past `RLIMIT_MEMLOCK`, or refused. The heap works on, unlocked. |
 | `group-perpart-runs` | Diagnostic: results served by the streaming parted `by:` (GROUP) kernel — one per query, not per partition; a run that falls back to the flatten path is not counted. |
+| `dkey-fused-runs` | Diagnostic: groupings by a key computed from one SYM column under a count cut (`where: (> c N)` over the grouped select) whose key compiled to a per-value program and whose per-value passes each ran as one parallel pass over the column's distinct values — one per grouping. |
+| `group-count-parts-runs` | Diagnostic: groupings whose every aggregate is a `count`, over a key range too large for per-worker tables, whose rows were partitioned by group and counted in place per partition — one per grouping. |
 | `group-boxed-i64-runs` | Diagnostic: serial `group` invocations over a LIST that hashed integer atoms by their exact value — a list of I64 atoms, or any list with no float atom and no TIMESPAN at any depth — one per invocation, not per key. |
 | `asof-perpart-runs` | Diagnostic: days processed by the streaming parted asof join — one per day in the union of both sides' partitions. |
 | `sort-perpart-runs` | Diagnostic: partitions processed by the streaming parted `asc:` / `desc:` paths (ordered concat of pre-sorted partitions, or per-partition top-k). |
@@ -143,6 +149,12 @@ watermark, a few diagnostic counters and the symbol-table size, all `i64`:
 | `sym-map-runs` | Diagnostic: calls of `upper` / `lower` / `trim`, `substr` at scalar bounds, `replace` with atom arguments or a `concat` of three or more operands with constants over a SYM column of 4096 rows or more that ran once per distinct symbol — one per call, not per symbol. |
 | `sym-map-row-runs` | Diagnostic: of those, the calls over a column whose dictionary has more than 64 entries per row (a few rows of a column over a large symbol table): the rows are transformed, no pass over the dictionary. |
 | `sym-map-same-runs` | Diagnostic: of those, the calls in which every symbol mapped to its own string (`trim` of trimmed text, `lower` of lowercase): the column is the result, nothing interned. |
+| `like-sel-runs` | Diagnostic: `where:` conjuncts `(like col pat)` or `(not (like col pat))` over a SYM column, the pattern a string, whose passing rows were written straight into the filter's row selection with no BOOL of the table's rows — one per conjunct. With no conjunct before it, a conjunct is taken this way only when the worker pool runs it (100000 rows or more, more than one thread). |
+| `cd-small-runs` | Diagnostic: grouped `count (distinct …)` aggregates over a selection of at most 65536 rows that gathered each kept row's group and value and counted the pairs at once, instead of a pass over the table's rows — one per aggregate. |
+| `str-code-runs` | Diagnostic: BOOL or I64 values computed from one SYM column's string alone (`like` of a `lower`, `strlen`, `str-find`, `replace` inside `strlen`, an `if` chain of such predicates with integer arms, and arithmetic or comparisons of them with constants) that ran once per symbol the rows use, in dictionary order, with nothing interned — one per value, not per symbol. A bare `like`, `==` or `!=` of the column keeps its own per-symbol kernel and is not counted. |
+| `str-code-rounds` | Diagnostic: the rounds of symbols those runs evaluated: one per run, more when the values of the symbols used would take more than an eighth of the memory the query may plan for. |
+| `str-code-batch-hits` | Diagnostic: those runs that took their values from one sweep of the column's dictionary shared by a grouped select's keys and outputs that read the same column's strings, instead of a sweep of their own. |
+| `str-code-narrowed` | Diagnostic: those runs whose value, an `if` of integer constants within a byte, was made a byte a row because only its values are read: a grouped select's key that no other clause reads (answered as I64), or the input of a `sum` or `avg`. |
 | `sym-count` | Entries in the global symbol table. |
 | `sym-bytes` | Bytes held by the symbol table's string arena (every interned name). |
 
@@ -169,10 +181,13 @@ symbol table where it found it.
 ;;     sys-mapped: 0, sys-mapped-peak: 0, anon-committed: 34795520,
 ;;     anon-peak: 34799616, anon-watermark: 50178081792,
 ;;     decode-cache-bytes: 0,
-;;     group-perpart-runs: 0, group-boxed-i64-runs: 0, asof-perpart-runs: 0,
+;;     group-perpart-runs: 0, dkey-fused-runs: 0, group-count-parts-runs: 0,
+;;     group-boxed-i64-runs: 0, asof-perpart-runs: 0,
 ;;     sort-perpart-runs: 0,
 ;;     window-perpart-runs: 0, join-perpart-runs: 0,
 ;;     sym-map-runs: 0, sym-map-row-runs: 0, sym-map-same-runs: 0,
+;;     str-code-runs: 0, str-code-rounds: 0, str-code-batch-hits: 0,
+;;     str-code-narrowed: 0,
 ;;     sym-count: 424, sym-bytes: 30336}
 ```
 
@@ -337,7 +352,7 @@ logging is enabled with the `-Q` startup flag or `(.sys.querylog.enable 1)`.
 | `memory-kib` | Net process allocation across the query, KiB. |
 | `workers` | Worker threads that ran a task. |
 | `parallelism` | Effective parallelism = worker busy time ÷ wall time. |
-| `status` | `ok`, or the error kind (e.g. `type`, `name`) on failure. |
+| `status` | `ok`, or the error kind (e.g. `type`, `name`, `access`) when the request ended in an error. It records how the request ended, not the errors raised along the way: see [What `status` records](#sys-querylog-status). |
 | `query` | Source text (truncated to 256 chars). |
 
 ```lisp
@@ -372,6 +387,99 @@ and the difference is the number of rows lost.
 (set upto (if (> (count rows) 0) (last (at rows 'seq)) upto))
 ```
 
+### What `status` records { #sys-querylog-status }
+
+A row's `status` is the outcome of the request: the code of the error it
+ended in, or `ok` when it ended in a value. It is not a history of the errors
+raised while the request ran. The refusals among them, caught or not, are
+counted in a view of their own, `.sys.querylog.refusals` (see
+[Refusals a request made](#sys-querylog-refusals-status) below).
+
+- **An error caught by `try` is not recorded.** If `try` inside the request
+  catches an error and the request then returns a value, the row is `ok`.
+  This holds for a refusal too: on a `-U` server, `(try (set x 1) 0)` answers
+  `0` and its row is `ok`, while `(set x 1)` alone fails and its row is
+  `access`.
+- **A request with no async hook** gets the code of the error it ended in,
+  sync or async: an async request has no reply, but its row still says
+  `access` or `type`.
+- **An `.ipc.on.async` hook that raises an error.** The server drops the error
+  (an async request has no reply) and prints
+  `ipc: .ipc.on.async hook raised an error (handle=3, code=access)` to
+  stderr, naming the connection and the error's code but not the request
+  text. The row still gets that error's code, as if the request
+  had run with no hook, and `result-rows` is 0. A hook that catches the error
+  itself, or returns a value, gives an `ok` row.
+- **An `.ipc.on.sync` hook that raises an error** sends it to the client as
+  the reply, and the row gets its code, as with no hook.
+
+Only the code is kept. The error's message and trace go to the client in a
+sync reply and are not in the ring; for a dropped async error they are kept
+nowhere.
+
+```lisp
+;; server: rayforce -p 5000 -U pw -Q 1
+;;         with a boot script holding (set .ipc.on.async (fn [p] (eval (parse p))))
+(set h (.ipc.open "127.0.0.1:5000:u:pw"))
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+(.ipc.post h "(set y 2)")   ;; the hook's error is dropped
+(.ipc.post h "(+ 1 1)")
+(.ipc.post h "(+ 1 'a)")
+(.ipc.send h "(set x 1)")   ;; sync: no async hook, error: access
+(.ipc.send h "(+ 2 2)")     ;; => 4
+(at (.ipc.send h (format "(.sys.querylog %)" s0)) 'status)
+;; => [access ok type access ok]
+```
+
+### Refusals a request made { #sys-querylog-refusals-status }
+
+`status` cannot tell a request that never touched a restricted form from one
+whose refusal a `try` caught: both end `ok`. `.sys.querylog.refusals` keeps,
+for each row, `refused`: how many `access` errors the request made while it
+ran restricted (`-U`), counted when each was made, so a refusal a `try`
+caught counts as one that escaped. A row with `status` `ok` and `refused`
+above 0 is a request that was refused something and carried on. It counts
+for sync and async requests alike, with or without an `.ipc.on.sync` or
+`.ipc.on.async` hook, and starts from 0 for each request: what an earlier
+request on the same connection was refused is not in it, nor is what the
+request it is nested in was refused (a request a peer pushes back during a
+sync `.ipc.send`, a trusted lambda's included, has its own row and count,
+and the outer request's count goes on once the send returns). A request stopped
+part way (`limit` at `--query-time`, `cancel` when `.ipc.hangup` finds its
+client gone) keeps the refusals it made before the stop. On an unrestricted
+connection nothing is a refusal, and `refused` is 0 even for a row whose
+`status` is `access` (an `access` error relayed from another server, for
+one). Only the count is kept, not the refused form or the error's message.
+In a parallel `pmap`, refusals made by elements the workers had already
+started when another element failed are counted too, though a sequential
+`map` would have stopped before them.
+An embedder's hook that evaluates the request itself reads the same count
+with `ray_eval_refused()` (`rayforce.h`) after its evaluation.
+
+What the count costs: nothing per row of a result, and with logging off the
+query log's path is still one branch, since the count is read only for a row
+that is written. A refusal is counted where the error is made, so making
+an error adds a test of the restricted flag (and a compare of its code
+while restricted). Without `-U`, starting and ending a request add three
+flag tests and a test that the count is 0 between them, and leave the count alone. On a `-U` connection,
+each request saves, zeroes and restores one 8-byte count. A parallel `pmap`
+task stores its count in its own slot and the caller sums the slots once
+they end, only when restricted; no atomic operation is added. The count takes 8 bytes of
+each ring row that `status` never used (an error's code is at most 7
+bytes), so the ring is no larger than without it.
+
+```lisp
+;; server: rayforce -p 5000 -U pw -Q 1
+(set h (.ipc.open "127.0.0.1:5000:u:pw"))
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+(.ipc.send h "(try (set x 1) 0)")   ;; => 0
+(.ipc.send h "(+ 2 2)")             ;; => 4
+(.ipc.send h "(set x 1)")           ;; error: access
+(set QR (.ipc.send h (format "(list (.sys.querylog %) (.sys.querylog.refusals %))" s0 s0)))
+(at (at QR 0) 'status)    ;; => [ok ok access]
+(at (at QR 1) 'refused)   ;; => [1 0 1]
+```
+
 ## `.sys.querylog.stats` { #sys-querylog-stats }
 
 Signature: `(.sys.querylog.stats)`. Returns the ring's counters as a dict:
@@ -382,6 +490,59 @@ overwritten since the process started (logged beyond the capacity); and
 ```lisp
 (.sys.querylog.stats)   ;; => {next:4201 dropped:104 capacity:4096}
 ```
+
+## `.sys.querylog.timing` { #sys-querylog-timing }
+
+Signature: `(.sys.querylog.timing)` or `(.sys.querylog.timing n)`. The receive
+timing of the rows `(.sys.querylog n)` answers, in the same order, as a table
+keyed by `seq`:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `seq` | i64 | The row's `seq` in `.sys.querylog`. |
+| `arrived` | timestamp | The kernel's receive time of the request's final byte (`.ipc.rxtime`). |
+| `queued-ms` | f64 | From `arrived` to the server taking the request up, before it is journaled and evaluated: its wait in the queue. |
+
+Both are null for a row whose arrival is not known: receive timing was off,
+the request did not come over an inbound plain-TCP connection (a REPL line, a
+connection moved to shared memory or RDMA), or the kernel gave no usable
+stamp (see `.ipc.rxtime`). `.sys.querylog` keeps its columns; join the two on
+`seq` to read them together. Unrestricted, like `.sys.querylog`.
+
+```lisp
+(.ipc.rxtime 1)
+(select {seq: seq queued-ms: queued-ms from: (.sys.querylog.timing) where: (> queued-ms 10.0)})
+```
+
+## `.sys.querylog.refusals` { #sys-querylog-refusals }
+
+Signature: `(.sys.querylog.refusals)` or `(.sys.querylog.refusals n)`. The
+refusals of the rows `(.sys.querylog n)` answers, in the same order, as a
+table keyed by `seq`, a row with none included:
+
+| Column | Type | Meaning |
+|---|---|---|
+| `seq` | i64 | The row's `seq` in `.sys.querylog`. |
+| `refused` | i64 | The `access` errors the request made while it ran restricted (`-U`), caught by a `try` or not; 0 for none. |
+
+`n` is read as by `.sys.querylog`: past the next `seq` the table is empty
+with the same columns, a negative `n` is a `domain` error and anything but
+an `i64` a `type` error. `.sys.querylog` keeps its columns; join the two on
+`seq` to read them together. See [Refusals a request made](#sys-querylog-refusals-status)
+for what is counted. Unrestricted, like `.sys.querylog`.
+
+```lisp
+;; the requests that were refused something and still ended ok
+(do (let S (at (select {seq: seq from: (.sys.querylog.refusals) where: (> refused 0)}) 'seq))
+    (select {seq: seq query: query from: (.sys.querylog) where: (and (== status 'ok) (in seq S))}))
+```
+
+Match the two views on `seq`, not by row position. Each read takes the ring
+as it is at that moment, so rows logged in between (a separate request's own
+row, another thread's) shift the window: two reads can hold different rows
+even when their lengths match. The filter above returns only the rows whose
+`seq` is in both reads, so it can miss a row that rolled out in between but
+never pairs a count with another request's row.
 
 ## `.sys.querylog.enable` { #sys-querylog-enable }
 

@@ -1,0 +1,124 @@
+;; #3303: a string's count or a concat under the size of take is one
+;; value. Count reads the vector take returns whole, as with a literal
+;; size or beside k: 7, in every arrangement.
+(set t (table [v w] (list [1 2 3 4] [5 6 7 8])))
+(at (select {r: (count (take w 2)) from: t}) 'r) -- [2]
+(at (select {r: (count (take w (count "ab"))) from: t}) 'r) -- [2]
+(value (select {r: (count (take w (count "ab"))) k: 7 from: t})) -- (list [2] [7])
+(value (select {k: 7 r: (count (take w (count "ab"))) from: t})) -- (list [7] [2])
+(value (select {r: (count (take w (count "ab"))) s: (sum v) from: t})) -- (list [2] [10])
+(value (select {s: (sum v) r: (count (take w (count "ab"))) from: t})) -- (list [10] [2])
+(at (select {r: (count (take w (sum (concat [1] [1])))) from: t}) 'r) -- [2]
+(value (select {r: (count (take w (sum (concat [1] [1])))) k: 7 from: t})) -- (list [2] [7])
+(value (select {k: 7 r: (count (take w (sum (concat [1] [1])))) from: t})) -- (list [7] [2])
+(value (select {r: (count (take w (sum (concat [1] [1])))) s: (sum v) from: t})) -- (list [2] [10])
+(value (select {s: (sum v) r: (count (take w (sum (concat [1] [1])))) from: t})) -- (list [10] [2])
+
+;; Locals, and a concat of another length than both.
+((fn [s] (at (select {r: (count (take w (count s))) from: t}) 'r)) "ab") -- [2]
+((fn [s] (value (select {r: (count (take w (count s))) k: 7 from: t}))) "ab") -- (list [2] [7])
+((fn [s] (value (select {s: (sum v) r: (count (take w (count s))) from: t}))) "ab") -- (list [10] [2])
+((fn [a] (at (select {r: (count (take w (sum (concat a a)))) from: t}) 'r)) [1]) -- [2]
+((fn [a] (value (select {k: 7 r: (count (take w (sum (concat a a)))) from: t}))) [1]) -- (list [7] [2])
+((fn [a] (value (select {r: (count (take w (sum (concat a a)))) s: (sum v) from: t}))) [1]) -- (list [2] [10])
+(at (select {r: (count (take w (count (concat [1] [1 1])))) from: t}) 'r) -- [3]
+(value (select {r: (count (take w (count (concat [1] [1 1])))) k: 7 from: t})) -- (list [3] [7])
+(value (select {k: 7 r: (count (take w (count (concat [1] [1 1])))) from: t})) -- (list [7] [3])
+(value (select {r: (count (take w (count (concat [1] [1 1])))) s: (sum v) from: t})) -- (list [3] [10])
+(value (select {s: (sum v) r: (count (take w (count (concat [1] [1 1])))) from: t})) -- (list [10] [3])
+
+;; The count of any atom is written the same way: a number's count is 1.
+(at (select {r: (count (take w (count 7))) from: t}) 'r) -- [1]
+(value (select {r: (count (take w (count 7))) k: 7 from: t})) -- (list [1] [7])
+(value (select {k: 7 r: (count (take w (count 7))) from: t})) -- (list [7] [1])
+(value (select {r: (count (take w (count 7))) s: (sum v) from: t})) -- (list [1] [10])
+(value (select {s: (sum v) r: (count (take w (count 7))) from: t})) -- (list [10] [1])
+(at (select {r: (count (take w (count 2.5))) from: t}) 'r) -- [1]
+(at (select {r: (count (take w 1)) from: t where: (> v 1)}) 'r) -- [1]
+(at (select {r: (count (take w (count 7))) from: t where: (> v 1)}) 'r) -- [1]
+(at (select {r: (count (take w (count 7))) from: t where: (> v 9)}) 'r) -- [1]
+(at (select {r: (count (take w 1)) from: (take t 0)}) 'r) -- [1]
+(at (select {r: (count (take w (count 7))) from: (take t 0)}) 'r) -- [1]
+(at (select {r: (sum (take w (count 7))) from: t}) 'r) -- [5]
+(value (select {s: (sum v) r: (sum (take w (count 7))) from: t})) -- (list [10] [5])
+
+;; A column named concat, a rebound callable and a local that shadows
+;; one give what the explicit whole read (k: 7) gives.
+(set tc (table [v w concat] (list [1 2 3 4] [5 6 7 8] [1 1 1 1])))
+(at (select {r: (count (take w (sum (concat [1] [1])))) from: tc}) 'r) -- [2]
+(value (select {r: (count (take w (sum (concat [1] [1])))) k: 7 from: tc})) -- (list [2] [7])
+(set cc concat)
+(set cnt count)
+(at (select {r: (count (take w (sum (cc [1] [1])))) from: t}) 'r) -- [2]
+(value (select {r: (count (take w (sum (cc [1] [1])))) k: 7 from: t})) -- (list [2] [7])
+(at (select {r: (count (take w (cnt "ab"))) from: t}) 'r) -- [2]
+(value (select {r: (count (take w (cnt "ab"))) k: 7 from: t})) -- (list [2] [7])
+((fn [concat] (at (select {r: (count (take w (sum (concat [1] [1])))) from: t}) 'r)) (fn [x y] [1 1 1])) -- [3]
+((fn [concat] (value (select {r: (count (take w (sum (concat [1] [1])))) k: 7 from: t}))) (fn [x y] [1 1 1])) -- (list [3] [7])
+((fn [count] (at (select {r: (sum (take w (count "ab"))) from: t}) 'r)) (fn [x] 3)) -- [18]
+((fn [count] (value (select {r: (sum (take w (count "ab"))) k: 7 from: t}))) (fn [x] 3)) -- (list [18] [7])
+
+;; Filtered and empty inputs, as the literal size.
+(at (select {r: (count (take w 2)) from: t where: (> v 1)}) 'r) -- [2]
+(at (select {r: (count (take w (count "ab"))) from: t where: (> v 1)}) 'r) -- [2]
+(at (select {r: (count (take w (sum (concat [1] [1])))) from: t where: (> v 1)}) 'r) -- [2]
+(at (select {r: (count (take w 2)) from: t where: (> v 9)}) 'r) -- [2]
+(at (select {r: (count (take w (count "ab"))) from: t where: (> v 9)}) 'r) -- [2]
+(at (select {r: (count (take w (sum (concat [1] [1])))) from: t where: (> v 9)}) 'r) -- [2]
+(at (select {r: (count (take w 2)) from: (take t 0)}) 'r) -- [2]
+(at (select {r: (count (take w (count "ab"))) from: (take t 0)}) 'r) -- [2]
+(at (select {r: (count (take w (sum (concat [1] [1])))) from: (take t 0)}) 'r) -- [2]
+
+;; An outer sum sums the two values taken.
+(at (select {r: (sum (take w (count "ab"))) from: t}) 'r) -- [11]
+(value (select {r: (sum (take w (count "ab"))) s: (sum v) from: t})) -- (list [11] [10])
+(value (select {s: (sum v) r: (sum (take w (count "ab"))) from: t})) -- (list [10] [11])
+(value (select {r: (sum (take w (count "ab"))) k: 7 from: t})) -- (list [11] [7])
+(at (select {r: (sum (take w (sum (concat [1] [1])))) from: t}) 'r) -- [11]
+(value (select {r: (sum (take w (sum (concat [1] [1])))) s: (sum v) from: t})) -- (list [11] [10])
+(value (select {s: (sum v) r: (sum (take w (sum (concat [1] [1])))) from: t})) -- (list [10] [11])
+(value (select {r: (sum (take w (sum (concat [1] [1])))) k: 7 from: t})) -- (list [11] [7])
+
+;; An effect in the source or the size runs once.
+(set hits 0)
+(set step (fn [x] (set hits (+ hits 1)) x))
+(at (select {r: (count (take (step w) (count "ab"))) from: t}) 'r) -- [2]
+hits -- 1
+(set hits 0)
+(at (select {r: (count (take (step w) (sum (concat [1] [1])))) from: t}) 'r) -- [2]
+hits -- 1
+(set hits 0)
+(at (select {r: (count (take w (step (count "ab")))) from: t}) 'r) -- [2]
+hits -- 1
+(set hits 0)
+(at (select {r: (count (take w (sum (concat (step [1]) [1])))) from: t}) 'r) -- [2]
+hits -- 1
+
+;; The size's own error is raised on every path.
+(select {r: (count (take w (med "ab"))) from: t}) !- type
+(select {r: (count (take w (med "ab"))) k: 7 from: t}) !- type
+(select {k: 7 r: (count (take w (med "ab"))) from: t}) !- type
+(select {r: (count (take w (med "ab"))) s: (sum v) from: t}) !- type
+(select {s: (sum v) r: (count (take w (med "ab"))) from: t}) !- type
+(select {r: (count (take w (sum (concat [1] 'a)))) from: t}) !- type
+(select {r: (count (take w (sum (concat [1] 'a)))) k: 7 from: t}) !- type
+(select {k: 7 r: (count (take w (sum (concat [1] 'a)))) from: t}) !- type
+(select {r: (count (take w (sum (concat [1] 'a)))) s: (sum v) from: t}) !- type
+(select {s: (sum v) r: (count (take w (sum (concat [1] 'a)))) from: t}) !- type
+
+;; eval of code that can run an aggregate runs it once, quoted as parsed (#3298).
+(at (select {r: (count (eval (quote (take w (count "ab"))))) from: t}) 'r) -- [2]
+(at (select {r: (count (eval (parse "(take w (count \"ab\"))"))) from: t}) 'r) -- [2]
+
+;; The source is read once, not once per row: the work does not grow
+;; with the rows.
+(set small (take t 256))
+(set big (take t 4096))
+(set n1 (at (.mem.ts (select {r: (count (take w (count "ab"))) from: small})) 'alloc-count))
+(set n2 (at (.mem.ts (select {r: (count (take w (count "ab"))) from: big})) 'alloc-count))
+(< n2 1000) -- true
+(< n2 (+ n1 16)) -- true
+(set n1 (at (.mem.ts (select {r: (count (take w (sum (concat [1] [1])))) from: small})) 'alloc-count))
+(set n2 (at (.mem.ts (select {r: (count (take w (sum (concat [1] [1])))) from: big})) 'alloc-count))
+(< n2 1000) -- true
+(< n2 (+ n1 16)) -- true

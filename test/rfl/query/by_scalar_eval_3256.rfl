@@ -1,0 +1,139 @@
+;; A bare scalar source runs once. A wrapped row-dependent one runs per group.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set both (fn [c] (set n 0) (let a (at (select {r: (count (eval c)) from: t by: w}) 'r)) (let before n) (set n 0) (let b (at (select {r: (+ 0 (count (eval c))) from: t by: w}) 'r)) (list a before b n)))
+(set expected (list [2 1 1] 1 [2 1 1] 3))
+(both (parse "(do (set n (+ n 1)) (sum v))")) -- expected
+(both (parse "(do (set n (+ n 1)) (first v))")) -- expected
+(both (parse "(do (set n (+ n 1)) (max v))")) -- expected
+(both (parse "(do (set n (+ n 1)) (count v))")) -- expected
+
+;; Follow a helper's returned value and evaluate its arguments in caller scope.
+(set aligned (fn [x] (set n (+ n 1)) (+ x 1)))
+(both (parse "(aligned v)")) -- expected
+(set inner (parse "(do (set n (+ n 1)) v)"))
+(both (parse "(eval inner)")) -- expected
+(set forward (fn [x] (set n (+ n 1)) x))
+(both (parse "(forward (take v 1))")) -- (list [1 1 1] 3 [1 1 1] 3)
+
+;; A reduction can consume an expression or supply a scalar operand.
+(both (parse "(do (set n (+ n 1)) (first (+ v 0)))")) -- expected
+(both (parse "(do (set n (+ n 1)) (+ (sum v) 0))")) -- expected
+(both (parse "(do (set n (+ n 1)) (+ v (first v)))")) -- expected
+(both (parse "(do (set n (+ n 1)) (+ v (sum v)))")) -- expected
+
+(set check (fn [c] (at (select {r: (count (eval c)) from: t by: w}) 'r)))
+(set wrapped (fn [c] (at (select {r: (+ 0 (count (eval c))) from: t by: w}) 'r)))
+(set a (parse "(do (set n (+ n 1)) (if (== n 2) missing3256 0) (first (+ v 0)))"))
+(set b (parse "(do (set n (+ n 1)) (if (== n 2) missing3256 0) (+ (sum v) 0))"))
+(set n 0)
+(check a) -- [2 1 1]
+n -- 1
+(set n 0)
+(check b) -- [2 1 1]
+n -- 1
+(set n 0)
+(wrapped a) !- name
+n -- 2
+(set n 0)
+(wrapped b) !- name
+n -- 2
+
+;; Rebuilding the source for each group would exceed this bound.
+(set xs (til 4096))
+(set many (table [v w] (list xs (% xs 256))))
+(set run (fn [c] (select {r: (count (eval c)) from: many by: w})))
+(set scalar (parse "(first (+ v 0))"))
+(set alignedCode (parse "(do (let z v) (+ z (first z)))"))
+(run scalar)
+(run alignedCode)
+(< (at (.mem.ts (run scalar)) 'allocated-bytes) 2000000) -- true
+(< (at (.mem.ts (run alignedCode)) 'allocated-bytes) 2000000) -- true
+
+;; First can also select a collection from a list.
+(both (parse "(do (set n (+ n 1)) (first (list (take v 1) v)))")) -- (list [1 1 1] 3 [1 1 1] 3)
+
+;; A call can return the original column, or reduce a shorter flat vector.
+(set id (fn [x] x))
+(set flag true)
+(both (parse "(do (set n (+ n 1)) ((fn [x] x) v))")) -- expected
+(both (quote (do (set n (+ n 1)) ((fn [x] x) v)))) -- expected
+(both (parse "(do (set n (+ n 1)) (id v))")) -- expected
+(both (parse "(do (set n (+ n 1)) (first (take v 1)))")) -- expected
+(both (parse "(do (set n (+ n 1)) (+ v (first (take v 1))))")) -- expected
+(both (parse "(do (set n (+ n 1)) (if flag v (take v 1)))")) -- expected
+(both (quote (do (set n (+ n 1)) (if flag v (take v 1))))) -- expected
+(set flag false)
+(both (parse "(do (set n (+ n 1)) (if flag v (take v 1)))")) -- (list [1 1 1] 3 [1 1 1] 3)
+(both (parse "(do (set n (+ n 1)) ((fn [x] (take x 1)) v))")) -- (list [1 1 1] 3 [1 1 1] 3)
+
+(set guarded (parse "(do (set n (+ n 1)) (if (== n 2) missing3256 0) ((fn [x] x) v))"))
+(set n 0)
+(check guarded) -- [2 1 1]
+n -- 1
+(set n 0)
+(wrapped guarded) !- name
+n -- 2
+
+;; An aligned operand should not rebuild the column in every group.
+(set reduced (parse "(+ v (first (take v 1)))"))
+(run reduced)
+(< (at (.mem.ts (run reduced)) 'allocated-bytes) 2000000) -- true
+
+;; Reordering or shortening a numeric vector still leaves scalar cells.
+(both (parse "(do (set n (+ n 1)) (first (reverse v)))")) -- expected
+(both (quote (do (set n (+ n 1)) (+ v (last (asc v)))))) -- expected
+(both (parse "(do (set n (+ n 1)) (last (distinct v)))")) -- expected
+(both (parse "(do (set n (+ n 1)) (first (drop v 0)))")) -- expected
+(both (parse "(do (set n (+ n 1)) (if (== 1 1) v (take v 1)))")) -- expected
+(both (parse "(do (set n (+ n 1)) (first (reverse (list v (take v 1)))))")) -- (list [1 1 1] 3 [1 1 1] 3)
+(set guarded (parse "(do (set n (+ n 1)) (if (== n 2) missing3256 0) (first (reverse v)))"))
+(set n 0)
+(check guarded) -- [2 1 1]
+n -- 1
+(set n 0)
+(wrapped guarded) !- name
+n -- 2
+(set reduced (parse "(+ v (first (reverse v)))"))
+(run reduced)
+(< (at (.mem.ts (run reduced)) 'allocated-bytes) 2000000) -- true
+(both (parse "(do (set n (+ n 1)) (first (concat v v)))")) -- expected
+(both (parse "(do (set n (+ n 1)) (first (where (> v 0))))")) -- expected
+(both (parse "(do (set n (+ n 1)) (first (til (first v))))")) -- expected
+(both (parse "(do (set n (+ n 1)) (first (rotate v 1)))")) -- expected
+
+;; A second execution is observable even when both counts give group sizes.
+(set guarded (parse "(do (set n (+ n 1)) (if (== n 2) missing3256 0) (at v 0))"))
+(set n 0)
+(check guarded) -- [2 1 1]
+n -- 1
+(set n 0)
+(wrapped guarded) !- name
+n -- 2
+(set guarded (parse "(do (set n (+ n 1)) (if (== n 2) missing3256 0) (at (reverse v) 0))"))
+(set n 0)
+(check guarded) -- [2 1 1]
+n -- 1
+(set n 0)
+(wrapped guarded) !- name
+n -- 2
+(set guarded (parse "(do (set n (+ n 1)) (if (== n 2) missing3256 0) (first (map id v)))"))
+(set n 0)
+(check guarded) -- [2 1 1]
+n -- 1
+(set n 0)
+(wrapped guarded) !- name
+n -- 2
+(set guarded (parse "(do (set n (+ n 1)) (if (== n 2) missing3256 0) (if (> 2 1) v (take v 1)))"))
+(set n 0)
+(check guarded) -- [2 1 1]
+n -- 1
+(set n 0)
+(wrapped guarded) !- name
+n -- 2
+
+;; A cell or callback can supply a collection instead of a numeric atom.
+(set perGroup (list [1 1 1] 3 [1 1 1] 3))
+(both (parse "(do (set n (+ n 1)) (at (list (take v 1) v) 0))")) -- perGroup
+(both (parse "(do (set n (+ n 1)) (if (> 1 2) v (take v 1)))")) -- perGroup
+(set id (fn [x] (take v 1)))
+(both (parse "(do (set n (+ n 1)) (first (map id v)))")) -- perGroup

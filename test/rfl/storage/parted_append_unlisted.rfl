@@ -1,0 +1,98 @@
+;; @requires: posix  (fixtures built and checked through .sys.exec)
+;; .db.parted.append and .db.splayed.append (#2797): a column file in the
+;; table's published directory (the generation .current selects, or the
+;; table directory itself) that its .d does not list is a .d shortened by
+;; hand.  No write leaves one: a save sweeps such files and a generation is
+;; written fresh.  An append used to take the short .d as the table, publish
+;; a generation without that column and prune the one holding it, so the
+;; column's data was lost.  It is refused now (`corrupt`, naming the
+;; partition and the column) before any column or symbol is written: every
+;; file under the root, .sym included, stays byte for byte as it was.  A
+;; table written genuinely narrower (no file for the missing column) and a
+;; listed column's .link file are not affected.
+(.sys.exec "rm -rf /tmp/rf_parted_append_unlisted && mkdir -p /tmp/rf_parted_append_unlisted") -- 0
+(set B "/tmp/rf_parted_append_unlisted")
+(set R (format "%/r" B))
+;; the root's listing, then every file's bytes (each .current, each
+;; generation's files, .sym), in a stable order
+(set snap (fn [f] (.sys.exec (format "cd % && (ls -AR; find . -type f | LC_ALL=C sort | xargs cksum) > ../%" R f))))
+(set same (fn [f] (.sys.exec (format "cd % && (ls -AR; find . -type f | LC_ALL=C sort | xargs cksum) | cmp -s - ../%" R f))))
+(set msg (fn [q] (at (try (q) (fn [e] e)) 'msg)))
+(set syms (fn [s] (.sys.exec (format "grep -aq % %/.sym" s R))))
+
+;; partition 2024.01.02 grew once: a generation selected by .current
+(.db.parted.append R 't 2024.01.01 (table [s q] (list ['a 'b] [1 2])))
+(.db.parted.append R 't 2024.01.02 (table [s q] (list ['c] [3])))
+(.db.parted.append R 't 2024.01.02 (table [s q] (list ['d] [4])))
+(count (.db.parted.get R 't)) -- 4
+
+;; Shorten the active .d of the last partition by hand: q's file stays.
+(.db.splayed.set (format "%/n" B) (table [s] (list ['a])))
+(.sys.exec (format "cd %/2024.01.02/t && cp %/n/.d $(cat .current)/.d && test -f $(cat .current)/q" R B)) -- 0
+(snap "s.short") -- 0
+(set same2 (fn [] (.db.parted.append R 't 2024.01.02 (table [s] (list ['zzrefused1])))))
+(set later3 (fn [] (.db.parted.append R 't 2024.01.03 (table [s] (list ['zzrefused2])))))
+(same2) !- corrupt
+(later3) !- corrupt
+(like (msg same2) "*table t in partition 2024.01.02*column 'q'*nothing was written*") -- true
+(like (msg later3) "*table t in partition 2024.01.02*column 'q'*nothing was written*") -- true
+;; nothing changed: listing, every .current, every generation, .sym
+(same "s.short") -- 0
+(.sys.exec (format "test ! -e %/2024.01.03" R)) -- 0
+(syms "zzrefused1") -- 1
+(syms "zzrefused2") -- 1
+;; with {durable: false} too
+(.db.parted.append R 't 2024.01.02 (table [s] (list ['zzrefused1])) {durable: false}) !- corrupt
+(same "s.short") -- 0
+
+;; The splayed writer refuses the same state under the table's .write.lock
+;; (a direct append to the partition's path), and changes nothing.
+(.db.splayed.append (format "%/2024.01.02/t" R) (table [s] (list ['zzrefused1])) (format "%/.sym" R)) !- corrupt
+(set direct (fn [] (.db.splayed.append (format "%/2024.01.02/t" R) (table [s] (list ['zzrefused1])) (format "%/.sym" R))))
+(like (msg direct) "*column 'q' has a file but is not in .d*") -- true
+(same "s.short") -- 0
+(syms "zzrefused1") -- 1
+
+;; .d put back: the data is all there, and a valid append after the refused
+;; ones adds its own symbol to .sym, not theirs.
+(.sys.exec (format "cd %/2024.01.02/t && cp %/2024.01.01/t/.d $(cat .current)/.d" R R)) -- 0
+(get (.db.parted.get R 't) 'q) -- [1 2 3 4]
+(.db.parted.append R 't 2024.01.02 (table [s q] (list ['zzvalid] [5])))
+(syms "zzvalid") -- 0
+(syms "zzrefused1") -- 1
+(syms "zzrefused2") -- 1
+(get (.db.parted.get R 't) 's) -- ['a 'b 'c 'd 'zzvalid]
+
+;; An in-place table (no .current) shortened by hand: refused as well.
+(set S (format "%/sp" B))
+(.db.splayed.set S (table [a b] (list [1 2] [3 4])))
+(.db.splayed.set (format "%/n2" B) (table [a] (list [1])))
+(.sys.exec (format "cp %/n2/.d %/.d && test ! -e %/.current" B S S)) -- 0
+(.db.splayed.append S (table [a] (list [5]))) !- corrupt
+(.sys.exec (format "test -f %/b && test ! -e %/.current && test ! -e %/.generations" S S S)) -- 0
+(.db.splayed.set (format "%/n3" B) (table [a b] (list [1] [1])))
+(.sys.exec (format "cp %/n3/.d %/.d" B S)) -- 0
+(.db.splayed.get S) -- (table [a b] (list [1 2] [3 4]))
+
+;; A listed column's .link file is part of the table: appends go on.
+(set custs (table [k] (list [10 20 30])))
+(set L (format "%/lk" B))
+(.db.splayed.set L (table [c v] (list (.col.link 'custs [0 1]) [10 20])))
+(.sys.exec (format "test -f %/c.link" L)) -- 0
+(count (.db.splayed.append L (table [c v] (list (.col.link 'custs [2]) [30])))) -- 1
+(count (.db.splayed.append L (table [c v] (list (.col.link 'custs [0]) [40])))) -- 1
+(get (.db.splayed.get L) 'v) -- [10 20 30 40]
+
+;; A partition written genuinely narrower (no file for q) takes same-key
+;; and later-key appends of its own columns and remounts q as nulls.
+(.sys.exec (format "rm -rf %/2024.01.02/t" R)) -- 0
+(.db.splayed.set (format "%/2024.01.02/t" R) (table [s] (list ['c])) (format "%/.sym" R))
+(.sys.exec (format "test ! -e %/2024.01.02/t/q" R)) -- 0
+(.db.parted.append R 't 2024.01.02 (table [s] (list ['e])))
+(.db.parted.append R 't 2024.01.02 (table [s] (list ['f])))
+(.db.parted.append R 't 2024.01.03 (table [s] (list ['g])))
+(set P (.db.parted.get R 't))
+(get P 's) -- ['a 'b 'c 'e 'f 'g]
+(sum (nil? (get P 'q))) -- 4
+(take (get P 'q) 2) -- [1 2]
+(.sys.exec (format "rm -rf %" B)) -- 0

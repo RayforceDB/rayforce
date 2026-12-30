@@ -1,7 +1,7 @@
 # Core C API Reference
 
 !!! note "Headers and include paths"
-    Include `<rayforce.h>` for the bulk of the public API. A few internal helpers documented here live in their own headers — in particular `ray_cow` and the `ray_heap_init` / `ray_heap_destroy` lifecycle calls are declared in `"mem/heap.h"`, not in `<rayforce.h>`. The Makefile builds the static archive `librayforce.a` (`make lib`) and, for hosts that load the engine at run time, the shared library `librayforce.so` / `librayforce.dylib` (`make shared`); the release archives carry the shared library next to `rayforce.h`. Neither promises an ABI across revisions: use the header of the commit the library was built from. On Linux, link the archive with `-Wl,--gc-sections -lm -lpthread` so the linker can discard unused function and data sections.
+    Include `<rayforce.h>` for the bulk of the public API. A few internal helpers documented here live in their own headers — in particular `ray_cow` and the `ray_heap_init` / `ray_heap_destroy` lifecycle calls are declared in `"mem/heap.h"`, not in `<rayforce.h>`. Some names this page mentions only to describe engine behaviour are internal declarations, not public API: the journal's `ray_journal_replay` and its `RAY_JREPLAY_*` statuses (`src/store/journal.h`), and the construction and registration of native functions: `ray_fn_unary`, `ray_fn_binary`, `ray_fn_vary`, `ray_env_bind` and `ray_env_bind_flat` (`src/lang/env.h`). `<rayforce.h>` defines the function type codes `RAY_UNARY`, `RAY_BINARY` and `RAY_VARY`, but declares none of these calls; its binding call is `ray_env_set`. The Makefile builds the static archive `librayforce.a` (`make lib`) and, for hosts that load the engine at run time, the shared library `librayforce.so` / `librayforce.dylib` (`make shared`); the release archives carry the shared library next to `rayforce.h`. Neither promises an ABI across revisions: use the header of the commit the library was built from. On Linux, link the archive with `-Wl,--gc-sections -lm -lpthread` so the linker can discard unused function and data sections.
 
     Building against a source checkout uses two include roots, `cc -Iinclude -Isrc ...`. Building against a staged install (`make install-headers`) uses the staged pair instead: `cc -Iinstall/include -Iinstall/include/rayforce/src ...` - the quoted, `src/`-relative includes of `ops.h`, `parquet.h` and `heap.h` do not resolve from a flat directory. The target fails loudly on a failed copy, so a successful run leaves a complete staged tree. Staging is a convenience, not an SDK contract: it promises the header contents at the commit that staged them, no ABI stability and no API stability, so stage from the same engine revision you built the archive against.
 
@@ -19,11 +19,12 @@ Use `ray_table_col` / `ray_table_col_idx` to obtain an owned `RAY_ERROR` on a fa
 
 Every value is a reference-counted `ray_t`. `include/rayforce.h` states, next to each function, who releases what; where a function's comment says nothing, these rules hold:
 
-- **Arguments are borrowed.** The function neither keeps nor releases the caller's reference. A function that stores the value (a list item, a table column, an environment binding) takes a reference of its own, so the caller still releases its own. An argument marked *consumes* is taken: the caller does not use or release it afterwards. The growing writes take theirs on success only, and leave it untouched on failure: `ray_vec_append`, `ray_vec_append_raw`, `ray_vec_set`, `ray_vec_insert_at`, `ray_str_vec_append`, `ray_str_vec_set`, `ray_str_vec_insert_at`, `ray_str_vec_compact`, `ray_list_append`, `ray_list_set` and `ray_list_insert_at`. Release their answer, not the input, and keep the input until the answer is checked.
+- **Arguments are borrowed.** The function neither keeps nor releases the caller's reference. A function that stores the value (a list item, a table column, an environment binding) takes a reference of its own, so the caller still releases its own. An argument marked *consumes* is taken: the caller does not use or release it afterwards. The growing writes take theirs on success only, and leave it untouched on failure: `ray_vec_append`, `ray_vec_append_raw`, `ray_vec_reserve`, `ray_vec_set`, `ray_vec_insert_at`, `ray_str_vec_append`, `ray_str_vec_set`, `ray_str_vec_insert_at`, `ray_str_vec_compact`, `ray_list_append`, `ray_list_set` and `ray_list_insert_at`. Release their answer, not the input, and keep the input until the answer is checked.
 - **Results are owned.** The caller holds one reference and ends it with `ray_release`. A result marked *borrowed* points into a value the caller already holds, or into process state. It is not released, and it is valid while what it points into lives and is not changed; `ray_retain` keeps it longer. Each such comment says what it points into.
-- **Errors are owned and freed with `ray_error_free`.** `ray_release` is a no-op on an error. `RAY_OOM_OBJ`, the error made when there is no memory for one, needs no freeing, and `ray_error_free` ignores it. Given an error where they expect a value, the writes and the functions that answer an owned value built from their argument (`ray_vec_slice`, `ray_vec_concat`, the inserts, `ray_table_add_col`, `ray_dict_new`, `ray_dict_upsert`, `ray_dict_remove`) answer that same error, not a copy: free it once. The getters (`ray_vec_get`, `ray_list_get`, `ray_table_col`, `ray_table_get_col`, `ray_table_schema`, `ray_dict_keys`, `ray_dict_vals`, `ray_dict_get`) answer `NULL`. In every case the caller still frees its own error once. Three treat it otherwise, as their comments say:
+- **Errors are owned and freed with `ray_error_free`.** `ray_release` is a no-op on an error. `RAY_OOM_OBJ`, the error made when there is no memory for one, needs no freeing, and `ray_error_free` ignores it. Given an error where they expect a value, the writes and the functions that answer an owned value built from their argument (`ray_vec_slice`, `ray_vec_concat`, the inserts, `ray_table_add_col`, `ray_dict_new`, `ray_dict_upsert`, `ray_dict_remove`) answer that same error, not a copy: free it once. The getters (`ray_vec_get`, `ray_list_get`, `ray_table_col`, `ray_table_get_col`, `ray_table_schema`, `ray_dict_keys`, `ray_dict_vals`, `ray_dict_get`) answer `NULL`. In every case the caller still frees its own error once. These calls treat it otherwise, as their comments describe.
     - `ray_table_validate_rectangular` answers a new error with the input's code, so both are freed;
-    - `ray_fmt` formats the error like any value;
+    - `ray_fmt` formats the error like any value.
+    - `ray_ser` serializes the error like any value.
     - the IPC sends send or refuse it like any value.
 - **`const char*` results** point into the value they were read from, or into static or thread-local storage, as each comment says. They are never freed, and they are not NUL-terminated unless the comment says so.
 - **`const char*` and byte arguments** are read during the call, or copied, unless the comment says they are kept (the progress API keeps its labels).
@@ -87,7 +88,7 @@ One thread evaluates in a runtime at a time. Evaluating is `ray_eval_str`, `ray_
 - `ray_poll_run` and `ray_poll_run_for`, which serve requests, hooks and timers;
 - `ray_poll_destroy`, `ray_ipc_close`, and `ray_runtime_destroy` with a poll still attached, which run close hooks;
 - `ray_ipc_connect` and a sync send (`ray_ipc_send`), which evaluate what the server sends meanwhile, and the close hook if the connection ends;
-- any send of a lazy value, sync or async, which is evaluated first.
+- sending a lazy value (sync or async) or serializing it with `ray_ser`, which evaluates it first.
 
 The engine's own worker threads are its affair. Another thread may stop an evaluation with `ray_request_interrupt`.
 
@@ -103,7 +104,7 @@ What a runtime gave out is valid until `ray_runtime_destroy`. Release everything
 - the array of `ray_sym_strings_borrow`;
 - symbol ids, unless the next runtime is created from this one's symbol table, saved with `ray_sym_save` (`ray_runtime_create_with_sym`): the saved ids are kept then.
 
-A poll, and the connection handles that live in it, inbound or outbound, end earlier: detach it with `ray_runtime_set_poll(NULL)` and destroy it with `ray_poll_destroy` before destroying the runtime. A poll still attached when `ray_runtime_destroy` is called is emptied by that call: its connections and listeners are closed, which runs the close hooks, and its timers and multicast subscriptions are dropped. `ray_poll_destroy` may then follow. In both calls, a connection that a close hook opens meanwhile is closed too, without a close hook of its own. A poll detached but not destroyed is not known to the runtime: destroy it before.
+A poll, and the connection handles that live in it, inbound or outbound, end earlier: detach it with `ray_runtime_set_poll(NULL)` and destroy it with `ray_poll_destroy` before destroying the runtime. A poll still attached when `ray_runtime_destroy` is called is emptied by that call: its connections and listeners are closed, which runs the close hooks, and its timers and multicast subscriptions are dropped. `ray_poll_destroy` may then follow. In both calls, a connection that a close hook opens meanwhile is closed too, without a close hook of its own. While either call runs, a synchronous send (`ray_ipc_send`) without a time limit, on any connection of that poll, answers an `io` error, `connection closing`, with nothing written, so that a peer that never answers cannot hold the teardown up; one with a limit still waits up to it. A poll detached but not destroyed is not known to the runtime: destroy it before.
 
 Still valid afterwards are the static `RAY_NULL_OBJ` and `RAY_OOM_OBJ`, the static texts of `ray_err_code`, `ray_err_code_str`, `ray_error_usage`, `ray_version_string` and `ray_git_commit`, and `ray_error_msg` under its own rule (until the next error on the thread, or `ray_error_clear`). A callback given to `ray_progress_set_callback` stays registered, in the next runtime too, until it is replaced: keep its `user` valid as long. Append-only logs (`ray_aof_*`) do not depend on a runtime.
 
@@ -189,6 +190,49 @@ On Linux the heap also locks the anonymous memory it maps under the watermark ag
 
 ```c
 ray_heap_set_anon_watermark(INT64_C(6) << 30);   /* as -m 6G */
+```
+
+### ray_query_time_set_limit / ray_query_time_limit
+
+The per-request time limit the engine's `--query-time MS` sets, for a program that embeds the library and serves requests with `ray_poll_run`. It is the longest one request may evaluate, in milliseconds; 0, the default, is no limit, and a negative value is 0.
+
+```c
+void    ray_query_time_set_limit(int64_t ms);   /* 0: no limit */
+int64_t ray_query_time_limit(void);             /* the limit in force */
+```
+
+- **What is limited:** a REPL line, or an IPC message, sync or async, a string or an expression. The startup script, timers, `ray_eval_str` and requests written to the journal are not limited (a journaled request is run to its end on replay, as with `--query-mem`).
+- **What is measured:** the monotonic time from when the request starts evaluating, not from when it arrived. Time spent queued behind other requests is not counted; a client that wants an end-to-end bound has `.ipc.send`'s timeout.
+- **How it stops:** at the next cancel checkpoint past the deadline, on the pool's workers too, as a cancel stops it. A sync send the request is waiting in forwards a cancel to its server, as for a client's cancel, and waits for that server's answer. The request answers a `limit` error, `query time N ms exceeds --query-time M ms`, where N is how long it had run when it was stopped. A client's own cancel still answers `cancel`.
+- **Not a rollback:** what the request had bound stays bound. A request that passed its deadline but met no checkpoint after it runs to its end, keeps its writes and still answers `limit`. Check for those writes before retrying.
+- **Nested requests:** a request served while another waits in a sync send gets a fresh budget. The outer request's deadline keeps running meanwhile and is restored when the inner one returns; if it passed meanwhile, the outer request stops at its first checkpoint back.
+- **When it applies:** the limit belongs to the process. Set it from the evaluating thread (for example before `ray_poll_run`, or from a native function running on that thread) at any time; it applies from the next request. The calls that construct and register native functions are internal; see the note on headers at the top of this page.
+- **Cost:** with no limit, deadline checks read no clock. A limited request reads the clock when it starts and checks its deadline once more when it ends, unless a checkpoint already found it late or the request returned `cancel` in response to its own cancellation. Interpreter checkpoints (a compiled call, a loop's jump back) read it every 64th time, and row-block and worker checkpoints read it each time. On a loop of 3 million interpreted calls, nearly all checkpoints, this measured up to about 4% slower than with no limit; parallel row work measured the same ([#2505](https://github.com/RayforceDB/rayforce/issues/2505)).
+
+```c
+ray_query_time_set_limit(2000);   /* as --query-time 2000 */
+ray_poll_run(poll);
+```
+
+### ray_ipc_hangup_cancel_set / ray_ipc_hangup_cancel
+
+Whether a sync request served by `ray_poll_run` stops when its client hangs up, as Rayfall's [`.ipc.hangup`](../namespaces/ipc.md#ipc-hangup) sets it. **Off by default**, and back to off in a new runtime, so an embedding that does not call it serves exactly as before.
+
+```c
+void ray_ipc_hangup_cancel_set(bool on);
+bool ray_ipc_hangup_cancel(void);         /* the setting in force */
+```
+
+- **What stops:** with it on, a sync request whose client closed, reset or **half-closed** its connection stops at its next cancel checkpoint and answers `cancel`, `the client of this request hung up`; the query log records `cancel`. A sync send it waits in forwards a cancel to its server.
+- **Half-close:** a client that shuts down its sending side and still waits to read the answer is taken as gone, and gets the cancel. Leave the setting off for such clients.
+- **Never stopped by it:** async requests, REPL lines, the startup script, timers, `ray_eval_str` and journaled requests.
+- **Who looks:** only the thread evaluating the request, at its checkpoints, at most every 10 ms, with a peek that consumes nothing; never a pool worker. A request served while another waits in a sync send is watched for its own client, and the outer request's watch comes back after it.
+- **Off:** a request whose client hung up runs to its end or to `--query-time`. `.time.sleep` in a sync request ends on its client's hang-up in both settings, as it always has.
+- **When it applies:** the setting belongs to the process; set it from the evaluating thread, for example before `ray_poll_run`. It applies from the next request.
+
+```c
+ray_ipc_hangup_cancel_set(true);   /* as (.ipc.hangup 1) */
+ray_poll_run(poll);
 ```
 
 ### ray_cow
@@ -360,6 +404,51 @@ ray_t* ray_vec_insert_at(ray_t* vec, int64_t idx, const void* elem);
 
 These are growing writes too: a successful operation, on a slice or a whole vector, consumes one input reference, and on a failure the caller still owns the original input. Keep its pointer until success, and free a returned owned error with `ray_error_free`. Raw append of zero elements remains an identity/no-op and permits a NULL source. `ray_vec_append_raw` copies the cells verbatim, and a null sentinel among them (`0Nl` for I64, NaN for F64 and so on) is a null from then on: the vector's null flag is raised when one is copied in, as `ray_vec_from_raw` does, so the caller need not raise it. The scan this needs costs about 1.4 instructions per 8-byte cell.
 
+### ray_vec_reserve
+
+Makes room in the payload block for `additional` more cells past the length of a fixed-width vector, so that appends totalling that many cells (`ray_vec_append`, `ray_vec_append_raw`) write into that block and do not regrow the cells. That is the whole promise: what else an append allocates, such as extending an attached hash index over the new rows, it still allocates. `ray_vec_new(type, capacity)` sets the capacity only at creation; this sets it later, for a caller that appends a count it knows in batches (a stream decoded in chunks, a binding's iterator with a size hint) and would otherwise pay a regrowth, and hold the old and the new block, at each doubling.
+
+```c
+ray_t* ray_vec_reserve(ray_t* vec, int64_t additional);
+
+/* Appends n cells from src to v in batches of 256 after one reserve.
+ * Takes v on every answer: an owned vector, or an owned error that the
+ * caller frees with ray_error_free. */
+static ray_t* append_batches(ray_t* v, const int64_t* src, int64_t n) {
+    ray_t* nv = ray_vec_reserve(v, n);
+    if (RAY_IS_ERR(nv)) { ray_release(v); return nv; }   /* failure: v is still ours */
+    v = nv;                                              /* success: v was taken, use the answer */
+    for (int64_t i = 0; i < n; i += 256) {
+        int64_t k = n - i < 256 ? n - i : 256;
+        nv = ray_vec_append_raw(v, src + i, k);          /* the cells do not regrow */
+        if (RAY_IS_ERR(nv)) { ray_release(v); return nv; }   /* still checked, as any append */
+        v = nv;
+    }
+    return v;
+}
+```
+
+Every answer replaces the input, including the answer to the reserve. Do not keep the pointer you passed in after a successful call: the answer may be a different block. Do not write `v = ray_vec_append_raw(v, ...)` without the check either. On a failure that loses `v`, which is still the caller's. For that form, use `ray_vec_append_raw_take`.
+
+What the reserve does to the input, by kind of vector:
+
+- **Held alone:** the answer is the same vector, or a grown block. The pointer may change.
+- **Shared** (another holder has a reference, `rc > 1`): the answer is a copy. Your reference to the input is taken, and the other holders keep the original, unchanged. This also happens when `additional` is 0. A reserve is never a way to grow a vector for another holder.
+- **Slice** (`ray_vec_slice`): the answer is a new heap vector that holds only the visible cells. The parent and other views are unchanged. The answer keeps the slice's null flag (the parent's flag counts as well), its symbol width and domain, and the slice's own sorted flag. A slice carries no index.
+- **Sorted:** the sorted flag is internal, with no public setter or test. The reserve keeps it, but the first append after it clears it, as any append does. A slice made by `ray_vec_slice` does not inherit its parent's sorted flag, so reserving that slice gives a vector without it.
+- **File-mapped:** the answer is a heap copy.
+
+Only the cells are guaranteed space. Appends totalling `additional` cells, through `ray_vec_append` or `ray_vec_append_raw`, write into the answer's payload block without reallocating it. Nothing else is guaranteed:
+
+- the reserve can give more room than asked, never less;
+- a hash index attached to the vector still allocates as appends extend it, and any other index is dropped by the first append;
+- a later write that copies (because the vector became shared again, or because it is a slice) allocates as usual;
+- `ray_vec_set`, `ray_vec_insert_at` and the `STR` writes are outside the promise.
+
+A growing write, with the contract of `ray_vec_append_raw`: on success it takes the caller's vector and answers it, its copy when it was shared, a vector of its own when it was a slice, or a grown block. On a failure it answers an owned error and the vector is untouched and still the caller's. Only the capacity changes: the length, the cells, an attached index and the attributes (the null flag, the sorted flag, a symbol vector's width and domain) stay. The answer is the caller's own, unshared, vector also when `additional` is 0. Growth follows the append rule, so it may reserve more than asked and a reserve before each batch stays amortized. A file-mapped vector is copied to the heap (held alone, the mapping is released; shared, the other holders keep it). An index that rides a column file's mapping, on the mapped vector or borrowed by a heap copy of it, is never carried over by reference and never dropped: the answer gets its own copy, of whatever kind it is (hash, sort, bloom, zone, chunk zone, part), also when `additional` is 0. That copy is an allocation, and when it fails the reserve answers `oom` with the input untouched and still indexed.
+
+Errors: `type` for a non-vector or a `STR` vector (its slots are fixed-width but its strings are not; appends go through `ray_str_vec_append`), `range` for a negative `additional`, `oom` when the size does not fit or the memory is not there.
+
 ### ray_vec_set
 
 Sets the element at index `idx`, copied from `elem`. The index must be in range `[0, len)`. A growing write: on success it takes the caller's vector and answers it or its copy, so release the answer and not the input. If the vector is shared (`rc > 1`), a copy is made first. On a failure (a wrong type, an index out of range, no memory) it answers an owned error, and the vector is untouched and still the caller's.
@@ -411,7 +500,7 @@ int64_t vals[] = {10, 20, 30};
 ray_t* v = ray_vec_from_raw(RAY_I64, vals, 3);
 ```
 
-#### Null bitmap operations
+#### Null operations
 
 ```c
 /* Set element at index 5 as null */
@@ -425,6 +514,90 @@ ray_err_t err = ray_vec_set_null_checked(vec, idx, true);
 ```
 
 The setters write the vector in place, without a copy: the caller holds its only reference. A slice is refused. `ray_vec_set_null_checked` answers `RAY_ERR_TYPE` for one, and `ray_vec_set_null` does nothing.
+
+For a **shared vector or a slice**, use a copy-on-write setter. Pass the
+address of a cell of the correct width to `ray_vec_set(v, i, &cell)`.
+For STR, use `ray_str_vec_set(v, i, "", 0)` instead. The empty string is
+the STR null. Calling `ray_vec_set` on STR returns a `type` error.
+
+| Vector type | C cell | Null value |
+|---|---|---|
+| I16 | `int16_t` | `NULL_I16` |
+| I32, DATE, TIME | `int32_t` | `NULL_I32` |
+| I64, TIMESTAMP, TIMESPAN | `int64_t` | `NULL_I64` |
+| F32 | `float` | `NULL_F32` |
+| F64 | `double` | `NULL_F64` |
+| GUID | `uint8_t[16]` | All zero bytes |
+| SYM | Match the vector's index width (8, 16, 32 or 64 bits) | Symbol ID 0 |
+| STR | `const char*` and `size_t` length | `""`, length 0 |
+
+BOOL and U8 vectors have no null. The checked null setter returns
+`RAY_ERR_TYPE` for them, and writing zero stores an ordinary zero.
+
+Use a setter to keep null metadata current. A store through `ray_data`
+can leave a null undetected. **Before casting**, test the source with
+`ray_vec_is_null(v, i)` for a vector cell or `RAY_ATOM_IS_NULL(x)` for an
+atom. A BOOL conversion cannot tell you whether the source was null.
+
+Both copying setters follow the growing write rules. On success, replace
+the input with the returned vector and release it once when finished.
+On error, free the error with `ray_error_free`. You still own the unchanged
+input. This example retries a failed write on a shared I64 vector and
+writes a null into a slice of a STR vector.
+
+```c
+#include <rayforce.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void check(int ok) {
+    if (!ok) abort();
+}
+
+int main(void) {
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    check(rt != NULL);
+    int64_t values[] = {10, 20};
+    int64_t missing = NULL_I64;
+    ray_t* original = ray_vec_from_raw(RAY_I64, values, 2);
+    check(!RAY_IS_ERR(original));
+    ray_t* v = original;
+    ray_retain(v);
+
+    ray_t* next = ray_vec_set(v, 2, &missing);
+    check(RAY_IS_ERR(next) && strcmp(ray_err_code(next), "range") == 0);
+    ray_error_free(next);
+    check(*(int64_t*)ray_vec_get(v, 1) == 20);
+
+    next = ray_vec_set(v, 1, &missing);
+    check(!RAY_IS_ERR(next));
+    v = next;
+    check(ray_vec_is_null(v, 1));
+    check(*(int64_t*)ray_vec_get(original, 1) == 20);
+    ray_release(v);
+    ray_release(original);
+
+    ray_t* parent = ray_vec_new(RAY_STR, 2);
+    check(!RAY_IS_ERR(parent));
+    parent = ray_str_vec_append_take(parent, "a", 1);
+    check(!RAY_IS_ERR(parent));
+    parent = ray_str_vec_append_take(parent, "b", 1);
+    check(!RAY_IS_ERR(parent));
+    ray_t* slice = ray_vec_slice(parent, 1, 1);
+    check(!RAY_IS_ERR(slice));
+    next = ray_str_vec_set(slice, 0, "", 0);
+    check(!RAY_IS_ERR(next));
+    slice = next;
+    check(ray_vec_is_null(slice, 0));
+    size_t len;
+    const char* str = ray_str_vec_get(parent, 1, &len);
+    check(len == 1 && str[0] == 'b');
+    ray_release(slice);
+    ray_release(parent);
+    ray_runtime_destroy(rt);
+    return 0;
+}
+```
 
 ## String Vector API
 
@@ -529,7 +702,7 @@ Tables are the primary data structure: a list of named columns (vectors) with a 
 
 ### ray_table_new
 
-Creates an empty table with capacity for `ncols` columns. Columns are added with `ray_table_add_col()`.
+Creates an empty table with capacity for `ncols` columns. Columns are added with `ray_table_add_col()`. A negative `ncols` answers a `range` error.
 
 ```c
 ray_t* ray_table_new(int64_t ncols);
@@ -537,7 +710,7 @@ ray_t* ray_table_new(int64_t ncols);
 
 ### ray_table_add_col
 
-Adds a named column to the table. The `name_id` is a symbol ID (from `ray_sym_intern()`). The column vector is retained: the caller keeps and releases its own reference. The table is consumed on every path: on success the answer is the table or its copy, and on failure (a wrong type, a bad column, a failed copy) the input is released and an owned error answered.
+Adds a named column to the table. The `name_id` is a symbol ID (from `ray_sym_intern()`). The column vector is retained: the caller keeps and releases its own reference. The table is consumed on every path that holds one: on success the answer is the table or its copy, and on failure (a wrong type, a bad column, a failed copy) the input is released and an owned error answered. A `NULL` or error `tbl` is answered unchanged.
 
 ```c
 ray_t* ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec);
@@ -545,6 +718,14 @@ ray_t* ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec);
 int64_t name = ray_sym_intern("price", 5);
 tbl = ray_table_add_col(tbl, name, price_vec);
 ```
+
+Unlike Rayfall's `table`, which refuses a repeated or empty name and columns of
+different lengths with a `domain` error, this function checks neither: it allows
+duplicate or empty names and columns of different lengths. The caller must
+ensure distinct, nonempty names and equal row counts before using the finished
+table; see [Caller obligations](#caller-obligations). See
+[Column Name Management](../data-types/collections.md#column-name-management)
+for renaming and serialization.
 
 ### ray_table_get_col
 
@@ -564,7 +745,7 @@ int64_t ray_table_ncols(ray_t* tbl);
 
 ### ray_table_nrows
 
-Returns the number of rows (length of the first column). Returns 0 if the table has no columns.
+Returns the number of rows (length of the first column). Returns 0 if the table has no columns. It reads the first column only and does not compare the others; see [Caller obligations](#caller-obligations).
 
 ```c
 int64_t ray_table_nrows(ray_t* tbl);
@@ -572,35 +753,99 @@ int64_t ray_table_nrows(ray_t* tbl);
 
 #### Complete table example
 
+This standalone program uses only the public header. The three column names
+are distinct and nonempty by construction. For names supplied at runtime,
+see [Caller obligations](#caller-obligations).
+
 ```c
-ray_heap_init();
-ray_sym_init();
+#include <rayforce.h>
+#include <stdio.h>
 
-/* Create a 3-column table */
-ray_t* ids    = ray_vec_from_raw(RAY_I64, (int64_t[]){1, 2, 3}, 3);
-ray_t* prices = ray_vec_from_raw(RAY_F64, (double[]){9.99, 19.99, 29.99}, 3);
+int main(int argc, char** argv) {
+    ray_runtime_t* runtime = ray_runtime_create(argc, argv);
+    if (!runtime) return 1;
 
-ray_t* names = ray_vec_new(RAY_STR, 3);
-names = ray_str_vec_append(names, "Widget", 6);
-names = ray_str_vec_append(names, "Gadget", 6);
-names = ray_str_vec_append(names, "Doohickey", 9);
+    int status = 1;
+    const char* products[] = {"Widget", "Gadget", "Doohickey"};
+    const uint32_t lengths[] = {6, 6, 9};  /* bytes per string */
+    ray_t* columns[] = {
+        ray_vec_from_raw(RAY_I64, (int64_t[]){1, 2, 3}, 3),
+        ray_vec_from_raw(RAY_F64, (double[]){9.99, 19.99, 29.99}, 3),
+        ray_str_vec_from_parts(products, lengths, NULL, 3)
+    };
+    int64_t names[] = {
+        ray_sym_intern("id", 2),
+        ray_sym_intern("price", 5),
+        ray_sym_intern("name", 4)
+    };
 
-ray_t* tbl = ray_table_new(3);
-tbl = ray_table_add_col(tbl, ray_sym_intern("id", 2), ids);
-tbl = ray_table_add_col(tbl, ray_sym_intern("price", 5), prices);
-tbl = ray_table_add_col(tbl, ray_sym_intern("name", 4), names);
+    ray_t* tbl = ray_table_new(3);
+    if (!tbl || RAY_IS_ERR(tbl)) goto cleanup;
+    for (int i = 0; i < 3; i++) {
+        if (names[i] <= 0 || !columns[i] || RAY_IS_ERR(columns[i]))
+            goto cleanup;
+        /* Consumes tbl even on failure. We still own each column. */
+        tbl = ray_table_add_col(tbl, names[i], columns[i]);
+        if (!tbl || RAY_IS_ERR(tbl)) goto cleanup;
+    }
 
-printf("cols: %lld, rows: %lld\n",
-       ray_table_ncols(tbl), ray_table_nrows(tbl));
-/* Output: cols: 3, rows: 3 */
+    {   /* Scoped so no goto above jumps past its initialization. */
+        ray_t* err = ray_table_validate_rectangular(tbl, "build_table");
+        if (err) {
+            ray_error_free(err);
+            goto cleanup;
+        }
+    }
+    printf("cols: %lld, rows: %lld\n",
+           (long long)ray_table_ncols(tbl), (long long)ray_table_nrows(tbl));
+    /* Output: cols: 3, rows: 3 */
+    status = 0;
 
-ray_release(ids);
-ray_release(prices);
-ray_release(names);
-ray_release(tbl);
+cleanup:
+    for (int i = 0; i < 3; i++) {
+        if (RAY_IS_ERR(columns[i])) ray_error_free(columns[i]);
+        else ray_release(columns[i]);
+    }
+    if (RAY_IS_ERR(tbl)) ray_error_free(tbl);
+    else ray_release(tbl);
+    ray_runtime_destroy(runtime);
+    return status;
+}
+```
 
-ray_sym_destroy();
-ray_heap_destroy();
+### Caller obligations
+
+The C builder checks less than Rayfall's constructors. Before a table built in C is queried, saved or shared, the caller must check two things:
+
+- **Column names are distinct and nonempty.** Symbol ID `0` is the empty name: `ray_sym_intern("", 0)` returns `0`. A lookup (`ray_table_get_col`, `ray_table_col`) answers the first column with a given ID, so a repeated name hides the others. No public function checks names. Check them with `ray_table_col_name`, as in the example below.
+- **Every column has the same row count.** `ray_table_validate_rectangular(tbl, context)` checks that each column is list- or vector-like, that the schema and column counts agree, and that the row counts are equal. It does not check names. It borrows `tbl`. A `NULL` answer means the table is well formed. Otherwise the answer is a new owned error whose message begins with `context`; free it with `ray_error_free`. When memory runs short the answer may be `RAY_OOM_OBJ` (`ray_err_code` answers `"oom"`) or an error made without its message; either way `ray_err_msg` answers `NULL`, so fall back to `ray_err_code`.
+
+Rayfall's `table` refuses both cases with a `domain` error. `xcol`, `xcols` and `xkey` refuse a repeated or empty name among the names they are given, also with a `domain` error, but do not compare row counts; see [Tables](../data-types/collections.md#tables).
+
+```c
+/* 1 when every column name is distinct and nonempty, else 0. */
+static int table_names_ok(ray_t* tbl) {
+    int64_t n = ray_table_ncols(tbl);
+    for (int64_t i = 0; i < n; i++) {
+        int64_t id = ray_table_col_name(tbl, i);
+        if (id == 0) return 0;                  /* the empty name */
+        for (int64_t j = 0; j < i; j++)
+            if (ray_table_col_name(tbl, j) == id) return 0;
+    }
+    return 1;
+}
+
+/* Before the finished table is queried, saved or shared: */
+ray_t* err = ray_table_validate_rectangular(tbl, "build_table");
+if (err) {
+    /* ray_err_msg is NULL for an error with no message and for RAY_OOM_OBJ;
+     * ray_err_code is never NULL for an error. */
+    const char* msg = ray_err_msg(err);
+    fprintf(stderr, "%s\n", msg ? msg : ray_err_code(err));
+    ray_error_free(err);  /* msg points into err: use it before this */
+} else if (!table_names_ok(tbl)) {
+    /* rebuild the table with distinct, nonempty names */
+}
 ```
 
 ## Error Handling
@@ -629,7 +874,7 @@ const char* ray_err_code(ray_t* err);
 const char* ray_err_msg(ray_t* err);
 ```
 
-Serialization (`ray_ser`, IPC, the journal) writes each error's own message, so a list holding several errors writes each one's text. Deserialization (`ray_de`, an IPC reply) stops at a list's first error cell: the list reads back as that error alone, with its own code and message, and the other cells are lost. Journal replay drops that error: `ray_journal_replay` stops at the frame with `RAY_JREPLAY_DESER` (after replaying the entries before it), and `.log.replay` fails with `deser`, not with the cell's code or message. A Rayfall program never builds such a list (a caught error is the dict `{code msg}`), so this arises only for lists built in C or read from the wire, such as the `[captured, result]` reply to a `RAY_IPC_FLAG_VERBOSE` request whose result is an error. To send errors as cells, carry each one in the form `try` gives it: a dict with the keys `code` (the symbol of `ray_err_code(err)`) and `msg` (a string of `ray_err_msg(err)`), and free the error object with `ray_error_free`. A list of such dicts round-trips whole. See [A list holding an error value](../storage/ipc.md#a-list-holding-an-error-value).
+Serialization (IPC, the journal, and `ray_ser`) writes each error's own message, so a list holding several errors writes each one's text. Deserialization (an IPC reply, and the internal `ray_de`) stops at a list's first error cell: the list reads back as that error alone, with its own code and message, and the other cells are lost. Journal replay drops that error: the internal `ray_journal_replay` stops at the frame with `RAY_JREPLAY_DESER` (after replaying the entries before it), and `.log.replay` fails with `deser`, not with the cell's code or message. A Rayfall program never builds such a list (a caught error is the dict `{code msg}`), so this arises only for lists built in C or read from the wire, such as the `[captured, result]` reply to a `RAY_IPC_FLAG_VERBOSE` request whose result is an error. To send errors as cells, carry each one in the form `try` gives it: a dict with the keys `code` (the symbol of `ray_err_code(err)`) and `msg` (a string of `ray_err_msg(err)`), and free the error object with `ray_error_free`. A list of such dicts round-trips whole. See [A list holding an error value](../storage/ipc.md#a-list-holding-an-error-value).
 
 `ray_error_msg()` is the message of the last error made on the calling thread; for an error object at hand, use `ray_err_msg(err)`.
 
@@ -664,6 +909,20 @@ ray_t* got = ray_env_get(ray_sym_intern("t", 1));   /* borrowed: not released */
 
 Neither is safe against a concurrent call on another thread without the caller's own lock.
 
+## Serialization
+
+### ray_ser
+
+```c
+ray_t* ray_ser(ray_t* obj);
+```
+
+`ray_ser` borrows `obj`, including `NULL` or an error value. The caller can reuse or release the input after the call, even on failure. Free an input error separately with `ray_error_free`. For a lazy value each call requests materialization once, reusing a cached result or failure when available.
+
+On success the caller owns a `RAY_U8` vector containing the complete frame produced by `ser` in this build. The bytes remain valid after the input is released. Release the vector with `ray_release`. Frame compatibility across revisions is not guaranteed.
+
+If serialization or materialization fails, `RAY_IS_ERR(result)` is true. Read the owned error with `ray_err_code(result)` and `ray_err_msg(result)`, then free it with `ray_error_free(result)`. The error keeps its own message, if any, even after later errors or `ray_error_clear()`. The thread's last message can change independently.
+
 ## Formatting
 
 ### ray_fmt
@@ -690,9 +949,42 @@ ray_release(s);
 
 ## IPC client
 
+### ray_ipc_connect_with
+
+`ray_ipc_connect` with every option `.ipc.open` takes. Start from `RAY_IPC_OPEN_OPTS_DEFAULT` and set the fields you want. A zeroed struct is not the default, because a `compress_threshold` of 0 compresses every frame. `opts` is read during the call only. `NULL` takes the defaults, which open the same connection as `ray_ipc_connect(host, port, user, password, 0)`. The return values are the same as for `ray_ipc_connect`: a handle, or a negative `RAY_IPC_ERR_*` code. A `transport` that is not one of `RAY_IPC_XPORT_*` returns `RAY_IPC_ERR_TRANSPORT` (-7) before any socket is opened.
+
+| Field | Meaning |
+|---|---|
+| `timeout_ms` | `> 0` bounds the TCP connect, the handshake and a transport upgrade. `<= 0` takes the default (5 s). |
+| `compress_threshold` | Frames this side sends with a payload over this many bytes go compressed when that makes them smaller. `0` compresses every frame and `RAY_IPC_COMPRESS_NEVER` none. `RAY_IPC_COMPRESS_AUTO` decides from the peer: never for a loopback or UNIX-domain peer, and above 2000 bytes for any other. |
+| `keepalive_ms` | Dead-peer detection. `RAY_IPC_KEEPALIVE_AUTO` sets kernel keepalive with a budget of `RAY_IPC_KEEPALIVE_DEFAULT_MS` (60 s). `RAY_IPC_KEEPALIVE_OFF` (or any value below 0) sets none. `n > 0` sets keepalive with a budget of `n` ms: the first probe after `n/2` ms idle, then 3 probes `n/6` ms apart, each between 1 s and 32767 s. It also bounds data left unacknowledged (`TCP_USER_TIMEOUT` where the system has it), so a peer that stops reading for `n` ms counts as dead. A peer found dead is closed and its close hook runs. If the system refuses an option, the connection opens without it. |
+| `transport` | `RAY_IPC_XPORT_AUTO` takes the process policy. `RAY_IPC_XPORT_TCP` stays on TCP. `RAY_IPC_XPORT_SHM` and `RAY_IPC_XPORT_RDMA` move the connection to shared memory or RDMA. If the peer refuses that transport or it is not available here, the call returns `RAY_IPC_ERR_TRANSPORT` and closes the connection instead of leaving it on TCP. |
+
+`ray_ipc_xport_policy_set(policy)` sets the process policy (`.ipc.transport`) to one of `RAY_IPC_XPORT_*`. That policy is what `RAY_IPC_XPORT_AUTO` connections ask for, and what this process's listeners offer their clients. The call returns `false` and changes nothing for any other value. `ray_ipc_xport_policy_get()` reads the policy back. `ray_runtime_destroy` resets it to `RAY_IPC_XPORT_AUTO`.
+
+```c
+typedef struct {
+    int    timeout_ms;
+    size_t compress_threshold;
+    int    keepalive_ms;
+    int    transport;
+} ray_ipc_open_opts_t;
+
+int64_t ray_ipc_connect_with(const char* host, uint16_t port,
+                             const char* user, const char* password,
+                             const ray_ipc_open_opts_t* opts);
+int     ray_ipc_xport_policy_get(void);
+bool    ray_ipc_xport_policy_set(int policy);
+
+ray_ipc_open_opts_t o = RAY_IPC_OPEN_OPTS_DEFAULT;
+o.keepalive_ms = 10000;                      /* a dead peer is noticed within ~10 s */
+int64_t h = ray_ipc_connect_with("10.0.0.5", 5000, NULL, NULL, &o);
+if (h < 0) { /* a RAY_IPC_ERR_* code */ }
+```
+
 ### ray_ipc_send / ray_ipc_send_timeout / ray_ipc_send_verbose / ray_ipc_send_async
 
-Every send borrows `msg`: the caller releases it after the call, whatever the answer. A lazy value is materialised on a copy. An error given as `msg` is sent or refused like any value, never answered, so the caller frees it too. The synchronous sends answer an owned reply, or an owned error: a closed connection, a timeout, or the server's own error, with its frames in `ray_err_trace`. `ray_ipc_send_timeout` closes the connection when `timeout_ms > 0` runs out. `ray_ipc_send_verbose` answers a two-element list: the text the server's evaluation printed, and its result (an error object when the evaluation failed). A server out of memory for the list answers the bare result instead, so check the reply's type. `ray_ipc_send_async` answers a `ray_err_t`, with nothing to free.
+Every send borrows `msg`: the caller releases it after the call, whatever the answer. A lazy value is materialised on a copy. An error given as `msg` is sent or refused like any value, never answered, so the caller frees it too. The synchronous sends answer an owned reply, or an owned error: a closed connection, a timeout, or the server's own error, with its frames in `ray_err_trace`. `ray_ipc_send_timeout` with `timeout_ms > 0` bounds writing the request (after any bytes already queued on the connection) and waiting for the reply, not the whole call. Writing is cut off at the deadline. The wait only checks it, after a turn of reading finds nothing more on the connection: a message from the peer evaluated meanwhile is not interrupted, so the call can return later than `timeout_ms`, with the reply if it arrived meanwhile. A turn that stops at its bound instead is followed by the next one without a check, so a peer that keeps the connection full leaves the call with no wall-clock bound. On expiry it sends the peer a best-effort cancel, closes the connection (`on.close` fires) and answers an `io` error. `timeout_ms <= 0` waits with no deadline, like `ray_ipc_send`. See the deadline under [`.ipc.send`](../namespaces/ipc.md#ipc-send). `ray_ipc_send_verbose` answers a two-element list: the text the server's evaluation printed, and its result (an error object when the evaluation failed). A server out of memory for the list answers the bare result instead, so check the reply's type. `ray_ipc_send_async` answers a `ray_err_t`, with nothing to free: `RAY_ERR_IO` when the handle names no open connection, the message cannot be framed, or the write fails, and the error's own code when a lazy `msg` fails to materialise. It has no deadline: after any bytes already queued on the connection, it blocks until the socket (or the ring of a shared-memory or RDMA connection) takes the message, however long the peer takes to read. `.ipc.post` does the same. The one exception is the close hook of a connection closed by anything other than `ray_ipc_close` (`.ipc.close`) or the runtime shutting down: by the peer, by a full queue, or by this side over a failure such as an expired `ray_ipc_send_timeout`, a refused cancel or a failed write. There it answers `RAY_ERR_IO` instead of waiting when bytes are still queued or the message cannot go out at once; see [`.ipc.close`](../namespaces/ipc.md#ipc-close).
 
 ```c
 ray_t*    ray_ipc_send(int64_t handle, ray_t* msg);
@@ -705,6 +997,23 @@ ray_t* r = ray_ipc_send(h, q);
 ray_release(q);                              /* borrowed by the send */
 if (RAY_IS_ERR(r)) { ray_error_free(r); return; }
 ray_release(r);
+```
+
+### ray_ipc_handle_serial / ray_ipc_close_serial
+
+A handle is a slot number. Once its connection is closed, by either side or by an expired deadline, the next connection opened or accepted may take the same number. A handle kept for later, in a table of subscribers for example, is told from that newer connection by its serial.
+
+`ray_ipc_handle_serial` answers the serial of the open IPC connection at `handle`, inbound or outbound. The handle is looked up in the same poll as for `ray_ipc_send`: the poll of the hook or request running on this thread, otherwise the poll attached to the runtime. A connection's serial is never 0. It stays the same for the connection's whole life, and no other connection in the process gets it. The call answers 0 when `handle` names no open IPC connection there: a closed or unused handle, a listener, or no poll attached. A serial is a plain number. There is nothing to free, and keeping it does not keep the connection open.
+
+`ray_ipc_close_serial` closes `handle` as `ray_ipc_close` does, and the close hook runs. It does so only when `ray_ipc_handle_serial(handle)` equals `serial` at the time of the call. Otherwise it does nothing, and it always does nothing for serial 0. So a serial kept from a closed connection never closes a newer connection on the same handle. Call both functions on the thread that runs the handle's poll, as for `ray_ipc_close`.
+
+```c
+uint64_t ray_ipc_handle_serial(int64_t handle);
+void     ray_ipc_close_serial(int64_t handle, uint64_t serial);
+
+uint64_t s = ray_ipc_handle_serial(h);       /* while h is open; 0 if not */
+/* ... h may close, and a new connection may take its number ... */
+ray_ipc_close_serial(h, s);                  /* closes h only if it is still s */
 ```
 
 ### RAY_IS_ERR(p)

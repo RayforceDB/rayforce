@@ -57,6 +57,7 @@
  *   Bit  0x01       -RAY_STR atoms:  RAY_ATTR_STR_CELL (a string column's cell bound for a row)
  *   Bit  0x02       -RAY_STR atoms:  RAY_ATTR_STR_COLCELL (that cell's column is a STR vector)
  *   Bit  0x01       -RAY_SYM atoms:  RAY_ATTR_SYM_COLCELL (a SYM column's cell bound for a row)
+ *   Bit  0x02       internal RAY_LIST expressions: FV_LATE_ENLIST (query.c)
  *   Bit  0x02       -RAY_I64 atoms:  RAY_ATTR_GRAPH (ray_rel_t* CSR handle in .i64)
  *   Bit  0x04       -RAY_I64 atoms:  RAY_ATTR_HNSW (HNSW handle in .i64)
  *   Bit  0x08       vectors:         RAY_ATTR_HAS_INDEX (index ray_t* in aux[0..7])
@@ -312,6 +313,25 @@ typedef struct ray_dispatch  ray_dispatch_t;
 void     ray_heap_init(void);
 void     ray_heap_destroy(void);
 
+/* What a heap's start takes from the environment (the slab budget,
+ * RAY_SLAB_BUDGET; the spill directory, RAY_HEAP_SWAP / TMPDIR), read once
+ * by ray_heap_env_read.  A thread pool reads it as it is made and starts
+ * each worker's heap from it (ray_heap_init_env), so a worker coming up
+ * after the pool is handed out calls no getenv a caller's setenv could
+ * race.  ray_heap_take_idle pops an abandoned heap and makes it ready for
+ * adoption (on the calling thread); ray_heap_init_env binds it to the
+ * calling thread, or maps a fresh heap when `taken` is NULL;
+ * ray_heap_give_back returns a taken heap nobody bound.  ray_heap_init()
+ * is all of it for the calling thread. */
+typedef struct {
+    size_t slab_budget;
+    char   swap_path[256];
+} ray_heap_env_t;
+void     ray_heap_env_read(ray_heap_env_t* env);
+ray_heap_t* ray_heap_take_idle(const ray_heap_env_t* env);
+void     ray_heap_init_env(const ray_heap_env_t* env, ray_heap_t* taken);
+void     ray_heap_give_back(ray_heap_t* h);
+
 /* Detach the calling thread from its heap WITHOUT tearing the heap down:
  * the heap stays registered and is handed to the next thread that calls
  * ray_heap_init().  It keeps the pools that hold a live block; its empty
@@ -357,8 +377,22 @@ void    ray_query_mem_set_limit(int64_t bytes);
 int64_t ray_query_mem_limit(void);
 void    ray_query_mem_begin(void);
 int64_t ray_query_mem_end(void);
+/* suspend stops the count of the request being evaluated, if one is counted,
+ * for code that runs inside it and is not part of it (a callback of
+ * .ipc.send.cb run by a close); resume gives it back as it was: the bytes,
+ * and the crossing if it had crossed the limit. */
+typedef struct { bool armed; int64_t live, over; } ray_query_mem_save_t;
+void    ray_query_mem_suspend(ray_query_mem_save_t* save);
+void    ray_query_mem_resume(const ray_query_mem_save_t* save);
 
 void ray_heap_gc(void);
+/* Whether a statement boundary is one for the aging of free blocks
+ * (ray_heap_gc's pass 5): the heaps it works on took a block of
+ * RAY_HEAP_BIG_ORDER or more since the last boundary that was.  A run of
+ * small requests (pings, a few rows inserted, a result fetched) then ages
+ * nothing, and a heavy query's scratch is not released before the next
+ * heavy query could take it again. */
+bool ray_heap_boundary_due(void);
 void ray_heap_release_pages(void);
 
 /* ===== Idle decay =====
@@ -440,6 +474,9 @@ int64_t ray_heap_direct_transient_count(void);
 /* The memory budget from which direct blocks take huge pages and an early
  * page release (48 GB; 0 restores it).  For tests. */
 void ray_heap_test_direct_huge_min_budget(int64_t bytes);
+/* The direct-block cache's budget, in bytes, in place of an eighth of the
+ * memory budget (0 restores it).  For tests. */
+void ray_heap_test_direct_cache_budget(int64_t bytes);
 /* Take transparent huge pages as on (1) or off (0) in the kernel, or ask
  * the kernel again (-1: ray_vm_thp_enabled).  For tests. */
 void ray_heap_test_direct_thp(int on);
@@ -769,6 +806,11 @@ typedef struct {
 /* --------------------------------------------------------------------------
  * Per-thread heap
  * -------------------------------------------------------------------------- */
+/* Blocks from 1 MB: what a statement takes that makes it one for the
+ * aging of free blocks (ray_heap_boundary_due); a parse, a small result
+ * and a message buffer take less (a request of one small expression takes
+ * blocks of 64 KB). */
+#define RAY_HEAP_BIG_ORDER 20
 typedef struct ray_heap {
     uint64_t        avail;                       /* bitmask: bit N set = freelist[N] non-empty */
     uint16_t        id;                          /* heap identity (for cross-thread free) */
@@ -791,6 +833,7 @@ typedef struct ray_heap {
     uint32_t        last_pool_idx;               /* MRU pool index for warm-first ray_free */
     uint32_t        parked;                      /* pools parked among them */
     uint32_t        spilled;                     /* a pool spilled since a boundary looked */
+    uint64_t        big_allocs;                  /* blocks of RAY_HEAP_BIG_ORDER or more taken (owner-written) */
     ray_pool_entry_t pools[RAY_MAX_POOLS];         /* pool tracking for destroy/merge */
     struct ray_heap* pending_next;                /* link for pending-merge LIFO queue */
     struct ray_heap* idle_next;                   /* link for the abandoned-heap LIFO */

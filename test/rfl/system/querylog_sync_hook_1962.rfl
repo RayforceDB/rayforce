@@ -1,0 +1,38 @@
+;; @requires: posix  (servers are started through a POSIX shell via .sys.exec)
+;; #1962: a `.ipc.on.sync` hook that raises a domain error answers it on the
+;; wire, and the request's own query-log row ends `domain`, not `ok`.  A
+;; successful request on the same connection after it ends `ok`.  The rows
+;; are picked by seq after the stats query, so the `.sys.querylog` call that
+;; reads them (introspection) is not among them.  Fixtures use the
+;; rf_test_qls1962 prefix.
+(.sys.exec "rm -rf rf_test_qls1962; mkdir -p rf_test_qls1962") -- 0
+;; The hook refuses a valid sum so bypassing it would return 18.  The log
+;; must retain the client's expression even when the hook runs another one.
+(write "rf_test_qls1962/boot.rfl" "(set .ipc.on.sync (fn [m] (if (== m \"(+ 9 9)\") (.sys.querylog -1) (eval (parse m)))))\n")
+
+;; ── restricted, with a sync hook that evaluates the request ─────────
+(.sys.exec "test/serve.sh --listen rf_test_qls1962/a -U pw -Q 1 rf_test_qls1962/boot.rfl") -- 0
+(set h (.ipc.open (concat "127.0.0.1:" (concat (trim (read "rf_test_qls1962/a/port")) ":u:pw"))))
+;; the stats query is logged under the seq it answers; the rows after it
+(set s0 (+ 1 (at (.ipc.send h "(.sys.querylog.stats)") 'next)))
+;; the hook's domain error is the answer
+(.ipc.send h "(+ 9 9)") !- domain
+(at (try (.ipc.send h "(+ 9 9)") (fn [e] e)) 'code) -- 'domain
+;; the same connection still answers, through the hook
+(.ipc.send h "(+ 2 2)") -- 4
+(set Q (.ipc.send h (format "(.sys.querylog %)" s0)))
+;; exactly those requests: the reading call is logged after it answers
+(at Q 'query) -- (list "(+ 9 9)" "(+ 9 9)" "(+ 2 2)")
+(at Q 'seq) -- (+ s0 (til 3))
+(at Q 'status) -- ['domain 'domain 'ok]
+;; a failed row counts no result rows; the ok atom counts one
+(at Q 'result-rows) -- [0 0 1]
+(key Q) -- ['seq 'time 'duration-ms 'result-rows 'memory-kib 'workers 'parallelism 'status 'query]
+;; the reading call is a row of its own, after them, and ends ok
+(set R (.ipc.send h (format "(.sys.querylog %)" (+ s0 3))))
+(at (at R 'query) 0) -- (format "(.sys.querylog %)" s0)
+(at (at R 'status) 0) -- 'ok
+(.ipc.close h)
+
+(.sys.exec "test/serve.sh --stop rf_test_qls1962/a") -- 0
+(.sys.exec "rm -rf rf_test_qls1962; true") -- 0

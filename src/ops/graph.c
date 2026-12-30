@@ -371,6 +371,11 @@ ray_op_t* ray_scan_sym(ray_graph_t* g, int64_t sym_id) {
     return &g->nodes[ext->base.id];
 }
 
+#ifdef DEBUG
+_Thread_local const ray_graph_t* g_zero_lit_fail_graph;
+_Thread_local bool g_zero_lit_fail_fired;
+#endif
+
 /* The ext stays tracked for graph_free, but must never own an error as
  * a literal or publish a successful OP_CONST with a missing value. */
 static bool graph_literal_ok(ray_graph_t* g, ray_op_ext_t* ext) {
@@ -402,7 +407,21 @@ ray_op_t* ray_const_i64(ray_graph_t* g, int64_t val) {
     ext->base.opcode = OP_CONST;
     ext->base.arity = 0;
     ext->base.out_type = RAY_I64;
+#ifdef DEBUG
+    /* the seam of internal.h: this graph's next zero literal fails */
+    bool inject = val == 0 && g_zero_lit_fail_graph == g;
+    if (inject) {
+        g_zero_lit_fail_graph = NULL;
+        ray_alloc_fail_set_for_test(1, 1);
+    }
+#endif
     ext->literal = ray_i64(val);
+#ifdef DEBUG
+    if (inject) {
+        g_zero_lit_fail_fired = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+    }
+#endif
     if (!graph_literal_ok(g, ext)) return NULL;
 
     g->nodes[ext->base.id] = ext->base;
@@ -1800,6 +1819,28 @@ ray_op_t* ray_date_trunc(ray_graph_t* g, ray_op_t* col, int64_t field) {
     return &g->nodes[ext->base.id];
 }
 
+/* The node holds the zone's index with the mode above it; out_type follows
+ * from the mode and is not what the executor reads.  A column that is not a TIMESTAMP is
+ * built anyway and fails at execution with the type error. */
+ray_op_t* ray_tz_shift(ray_graph_t* g, ray_op_t* col, int32_t zone, int mode) {
+    uint32_t col_id = col->id;
+    uint32_t est = col->est_rows;
+
+    ray_op_ext_t* ext = graph_alloc_ext_node(g);
+    if (!ext) return NULL;
+    col = &g->nodes[col_id];  /* re-resolve after potential realloc */
+
+    ext->base.opcode = OP_TZ_SHIFT;
+    ext->base.arity = 1;
+    ext->base.in_id[0] = col->id;
+    ext->base.out_type = mode == RTE_TZ_OFFSET ? RAY_TIMESPAN : RAY_TIMESTAMP;
+    ext->base.est_rows = est;
+    ext->sym = (int64_t)mode << 32 | zone;
+
+    g->nodes[ext->base.id] = ext->base;
+    return &g->nodes[ext->base.id];
+}
+
 /* --------------------------------------------------------------------------
  * Multi-table support
  * -------------------------------------------------------------------------- */
@@ -2265,9 +2306,9 @@ ray_op_t* ray_ann_rerank(ray_graph_t* g, ray_op_t* src,
     return &g->nodes[ext->base.id];
 }
 
-ray_op_t* ray_knn_rerank(ray_graph_t* g, ray_op_t* src,
-                         int64_t col_sym, const float* query_vec,
-                         int32_t dim, int64_t k, ray_hnsw_metric_t metric) {
+static ray_op_t* knn_rerank(ray_graph_t* g, ray_op_t* src, int64_t col_sym,
+                            const float* query_vec, int32_t dim, int64_t k, ray_hnsw_metric_t metric,
+                            const emb_query_t* prepared) {
     if (!g || !src || !query_vec || dim <= 0 || k <= 0 || col_sym <= 0) return NULL;
 
     uint32_t src_id = src->id;
@@ -2283,6 +2324,7 @@ ray_op_t* ray_knn_rerank(ray_graph_t* g, ray_op_t* src,
     ext->rerank.hnsw_idx  = NULL;
     ext->rerank.col_sym   = col_sym;
     ext->rerank.query_vec = (float*)query_vec;
+    ext->rerank.prepared  = prepared;
     ext->rerank.dim       = dim;
     ext->rerank.metric    = (int32_t)metric;
     ext->rerank.k         = k;
@@ -2290,6 +2332,18 @@ ray_op_t* ray_knn_rerank(ray_graph_t* g, ray_op_t* src,
 
     g->nodes[ext->base.id] = ext->base;
     return &g->nodes[ext->base.id];
+}
+
+ray_op_t* ray_knn_rerank(ray_graph_t* g, ray_op_t* src,
+                         int64_t col_sym, const float* query_vec,
+                         int32_t dim, int64_t k, ray_hnsw_metric_t metric) {
+    return knn_rerank(g, src, col_sym, query_vec, dim, k, metric, NULL);
+}
+
+ray_op_t* ray_knn_rerank_prepared(ray_graph_t* g, ray_op_t* src, int64_t col_sym,
+                                  const emb_query_t* query, int64_t k, ray_hnsw_metric_t metric) {
+    if (!query) return NULL;
+    return knn_rerank(g, src, col_sym, query->f, query->dim, k, metric, query);
 }
 
 /* --------------------------------------------------------------------------
@@ -2656,6 +2710,68 @@ ray_t* ray_lazy_append_param(ray_t* lazy, uint16_t opcode, int64_t param) {
     RAY_LAZY_OP(lazy) = op;
     ray_retain(lazy);
     return lazy;
+}
+
+static bool lazy_op_is_vec_like(uint16_t opc) {
+    /* Sort, reverse and distinct can return atoms, so validate their results. */
+    switch (opc) {
+        case OP_SCAN:
+        case OP_LAG:
+        case OP_LEAD:
+        case OP_DELTAS:
+        case OP_RATIOS:
+        case OP_FILLS:
+        case OP_SUMS:
+        case OP_AVGS:
+        case OP_MINS:
+        case OP_MAXS:
+        case OP_PRDS:
+        case OP_DIFFER:
+        case OP_MSUM:
+        case OP_MAVG:
+        case OP_MMIN:
+        case OP_MMAX:
+        case OP_MCOUNT:
+        case OP_MVAR:
+        case OP_MDEV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+ray_t* ray_lazy_shift_zero(ray_t* lazy, const char* name) {
+    if (lazy->attrs & RAY_LAZY_COLREF) {
+        ray_retain(lazy);
+        return lazy;
+    }
+    ray_graph_t* g = __atomic_load_n(&RAY_LAZY_GRAPH(lazy), __ATOMIC_ACQUIRE);
+    if (g == RAY_LAZY_G_SETTLED) {
+        ray_t* v = (ray_t*)RAY_LAZY_OP(lazy);
+        if (v && (ray_is_vec(v) || v->type == RAY_LIST)) {
+            ray_retain(lazy);
+            return lazy;
+        }
+        return ray_error("type", "%s expects a vector input, got %s",
+                         name, ray_type_name(v ? v->type : 0));
+    }
+    if (g == RAY_LAZY_G_FAILED)
+        return lazy_error_copy((ray_t*)RAY_LAZY_OP(lazy));
+    if (!lazy_needs_settle(lazy)) {
+        ray_op_t* op = RAY_LAZY_OP(lazy);
+        if (g && op && lazy_op_is_vec_like(op->opcode)) {
+            ray_retain(lazy);
+            return lazy;
+        }
+    }
+    ray_retain(lazy);
+    ray_t* v = ray_lazy_materialize(lazy);   /* consumes the ref */
+    if (!v || RAY_IS_ERR(v))
+        return v ? v : ray_error("type", "%s: a lazy argument answered no value", name);
+    if (ray_is_vec(v) || v->type == RAY_LIST) return v;
+    ray_t* err = ray_error("type", "%s expects a vector input, got %s", name, ray_type_name(v->type));
+    ray_release(v);
+    return err;
 }
 
 ray_t* ray_lazy_materialize(ray_t* val) {

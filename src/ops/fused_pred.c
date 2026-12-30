@@ -844,18 +844,36 @@ static ray_t* fp_bind_view(const fp_cmp_t* c, int64_t start, int64_t n,
     return NULL;
 }
 
-ray_t* fp_eval_pred_rs(const fp_pred_t* p, int64_t start, int64_t end,
-                       uint8_t* bits, fp_scratch_t* s) {
+/* A like evaluated on the wanted rows only (fp_eval_pred_want): rows
+ * whose mask m is 0 fail unread; cc's rows are base + r. */
+static void fp_eval_like_masked(const fp_cmp_t* cc, int64_t base, int64_t n,
+                                const uint8_t* m, uint8_t* dst) {
+    for (int64_t r = 0; r < n; r++) dst[r] = m[r] ? fp_eval_cmp_one(cc, base + r) : 0;
+}
+
+/* A child that fp_eval_pred_want evaluates on its wanted rows only. */
+static bool fp_like_wants(const fp_cmp_t* c) {
+    return c->op == FP_LIKE && !c->typed_compare && c->fold == FP_FOLD_NONE;
+}
+
+static ray_t* fp_eval_rs_impl(const fp_pred_t* p, int64_t start, int64_t end,
+                              uint8_t* bits, const uint8_t* want, fp_scratch_t* s) {
     int64_t n = end - start;
     assert(n <= RAY_MORSEL_ELEMS);
     bool any_enc = false;
     for (uint8_t i = 0; i < p->n_children; i++) any_enc |= p->children[i].enc;
-    if (!any_enc) { fp_eval_pred(p, start, end, bits); return NULL; }
+    if (!any_enc && !want) { fp_eval_pred(p, start, end, bits); return NULL; }
+    if (p->n_children == 0) {
+        if (want) memcpy(bits, want, (size_t)n);
+        else memset(bits, 1, (size_t)n);
+        return NULL;
+    }
     /* encoded children read one vector per call: split at vector boundaries */
     int64_t cut = ((start / RAY_ENC_VEC) + 1) * RAY_ENC_VEC;
-    if (cut < end) {
-        ray_t* e = fp_eval_pred_rs(p, start, cut, bits, s);
-        return e ? e : fp_eval_pred_rs(p, cut, end, bits + (cut - start), s);
+    if (any_enc && cut < end) {
+        ray_t* e = fp_eval_rs_impl(p, start, cut, bits, want, s);
+        return e ? e : fp_eval_rs_impl(p, cut, end, bits + (cut - start),
+                                       want ? want + (cut - start) : NULL, s);
     }
     /* Children AND into bits; once no row of the window passes, the rest
      * would only AND zeros, so they are not evaluated (nor their vectors
@@ -864,19 +882,27 @@ ray_t* fp_eval_pred_rs(const fp_pred_t* p, int64_t start, int64_t end,
     for (uint8_t i = 0; i < p->n_children; i++) {
         const fp_cmp_t* c = &p->children[i];
         uint8_t* dst = i == 0 ? bits : tmp;
+        /* a like on the wanted rows still passing only */
+        const uint8_t* m = want && fp_like_wants(c) ? (i == 0 ? want : bits) : NULL;
         if (c->enc && !fp_reads_nothing(c)) {
             fp_cmp_t local; int decided;
             ray_t* e = fp_bind_view(c, start, n, &s->sc[i], &s->vb, dst, &local, &decided);
             if (e) return e;
             if (decided == 0 || decided == 1) memset(dst, decided, (size_t)n);
-            else if (decided < 0) fp_eval_cmp(&local, 0, n, dst);   /* 2: written on the view */
+            else if (decided < 0) {                /* 2: written on the view */
+                if (m) fp_eval_like_masked(&local, 0, n, m, dst);
+                else fp_eval_cmp(&local, 0, n, dst);
+            }
         } else if (c->enc) {
             fp_eval_cmp(c, 0, n, dst);            /* reads no column */
+        } else if (m) {
+            fp_eval_like_masked(c, start, n, m, dst);
         } else {
             fp_eval_cmp(c, start, end, dst);
         }
         uint8_t any = 0;
-        if (i == 0) for (int64_t r = 0; r < n; r++) any |= bits[r];
+        if (i == 0 && want) for (int64_t r = 0; r < n; r++) { bits[r] &= want[r]; any |= bits[r]; }
+        else if (i == 0) for (int64_t r = 0; r < n; r++) any |= bits[r];
         else for (int64_t r = 0; r < n; r++) {
             /* Each non-error branch writes n bytes through dst == tmp:
              * memset, fp_eval_cmp, or fp_bind_view's decided==2 view. */
@@ -887,6 +913,16 @@ ray_t* fp_eval_pred_rs(const fp_pred_t* p, int64_t start, int64_t end,
         if (!any) break;                          /* the window is decided: all fail */
     }
     return NULL;
+}
+
+ray_t* fp_eval_pred_rs(const fp_pred_t* p, int64_t start, int64_t end,
+                       uint8_t* bits, fp_scratch_t* s) {
+    return fp_eval_rs_impl(p, start, end, bits, NULL, s);
+}
+
+ray_t* fp_eval_pred_want(const fp_pred_t* p, int64_t start, int64_t end,
+                         uint8_t* bits, const uint8_t* want, fp_scratch_t* s) {
+    return fp_eval_rs_impl(p, start, end, bits, want, s);
 }
 
 /* Nullability of a bound source.  Generation 0 keeps the exact payload
@@ -1064,8 +1100,10 @@ static int fp_compile_cmp(ray_graph_t* g, ray_op_t* pred_op, ray_t* tbl,
                 out->like_lut = lut;
                 out->like_lut_count = (uint32_t)dn;
                 out->like_sym_strings = NULL;  /* resolve via like_dom */
+                /* no read ahead of the entries: a top-k evaluates its like
+                 * on the rows its pruning leaves, often a few, and those
+                 * rows' entries are faulted as they are evaluated */
                 out->like_raw_ok = ray_sym_domain_raw_pin(out->like_dom, &out->like_raw) ? 1 : 0;
-                if (out->like_raw_ok) ray_sym_domain_raw_want(&out->like_raw, src->len);
             }
         }
         out->cval_in_dict = 1;

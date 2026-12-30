@@ -12,5 +12,10 @@
 ;; opposite: cos = -1, distance = 2
 (.emb.cos-dist [1.0 0.0] [-1.0 0.0]) -- 2.0
 
+;; Collinear vectors remain collinear when the F64 value is below the F32 range.
+(set f (as 'F32 [1.0]))
+(.emb.cos-dist [1e-50] f) -- 0.0
+(.emb.cos-dist f [1e-50]) -- 0.0
+
 ;; length mismatch errors
 (.emb.cos-dist [1.0 2.0 3.0] [1.0 2.0]) !- length

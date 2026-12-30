@@ -1,0 +1,14 @@
+[package]
+name = "parquet-writer-interop"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "arrow-rs reader for scripts/parquet-writer-interop.py: dumps a Parquet file's schema, metadata, pages and values as JSON"
+
+[dependencies]
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
+parquet = { version = "60.2.0", default-features = false, features = ["arrow"] }
+serde_json = "1.0.157"
+
+[workspace]

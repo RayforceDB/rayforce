@@ -5789,6 +5789,11 @@ static void csv_write_f64(csv_writer_t* w, double v) {
     int n = ray_snprintf_c(buf, sizeof(buf), "%.17g", v);
     if (n < 0 || (size_t)n >= sizeof(buf)) { cw_fail(w, 0); return; }
     cw_write(w, buf, (size_t)n);
+    /* A whole value prints as an integer ("150", "-0"); add ".0" so a
+     * schema-less read infers F64 again and -0.0 is written "-0.0".
+     * Exponent forms ("1e+17") already read back as F64. */
+    if (!memchr(buf, '.', (size_t)n) && !memchr(buf, 'e', (size_t)n))
+        cw_write(w, ".0", 2);
 }
 
 static void csv_write_guid(csv_writer_t* w, const uint8_t* g) {

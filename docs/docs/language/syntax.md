@@ -2,6 +2,8 @@
 
 Rayfall is a Lisp-like query language with prefix notation, rich scalar types, columnar vectors, and first-class tables. The parser produces `ray_t` objects directly with no separate AST.
 
+Runtime semantics that are not literal syntax — evaluation of vector literals, scoping (`set` vs `let`), null comparison rules, and the f64 print paths — are summarized in the REPL with `:syntax semantics`.
+
 ## Atoms
 
 Atoms are scalar values. Rayfall supports a wide range of types, each with a distinct literal syntax.
@@ -286,7 +288,44 @@ Lists are heterogeneous collections of vectors. Created with the `list` function
     first (a small secondary thread, or a sanitizer build, whose frames are
     larger), the parse stops earlier with `parse: nesting too deep for this
     thread's stack`. A query whose expression is nested past what the thread's
-    stack holds raises `limit` in the same way. Real queries never approach this.
+    stack holds raises `limit` in the same way. Real queries never
+    approach this.
+
+    On a thread whose stack is under about 6 MB (3 MB in a sanitizer
+    build), a query with an effect (an `insert`, a `set`, a call of a
+    helper that writes) is checked before any of it runs. If its text nests
+    deeper than a cautious estimate of what the rest of the stack can plan,
+    it raises `limit` and its effect has not happened. The estimate errs
+    on the safe side, so such a query is refused at a shallower depth than
+    the same query without the effect, which runs on until the stack
+    actually runs out. Where the query would run its effect before it has
+    planned the rest (an `update` reads its outputs one at a time, and a
+    `do` written in an output runs once before the outputs are planned),
+    its outputs without an effect are also planned first, so a build whose
+    frames outgrow the estimate still refuses the query before the effect
+    ([#3455](https://github.com/RayforceDB/rayforce/issues/3455)). In one
+    optimized x86_64 build, a `select` with an `insert` was refused past
+    14 levels on a 256 KB thread, where the same `select` without it
+    answered to 26 levels; on a 1 MB thread the depths were 190 and 242.
+    These figures change with the compiler, the build flags and the
+    architecture, so treat them as examples, not as limits to rely on.
+    The 8 MB main thread is not affected, and on a platform that does not
+    report a thread's stack bounds there is no early check.
+
+    The check reads only the query's own text and the helpers it calls.
+    It does not cover a query that a helper runs: if an outer query has
+    already run an effect and then calls a helper whose `select` is nested
+    too deep for the stack that is left, that inner `select` raises `limit`
+    after the effect, and the effect stays. For example, with `h` a helper
+    that runs a deeply nested `select`,
+    `(update {a: (count (insert 'L (list 9 9))) b: (h 0) from: T})`
+    can fail with `limit` on a small stack after the row has been inserted
+    into `L`. On a small thread, keep deep queries out of helpers that
+    effectful queries call, or run the effect separately.
+
+    The early check is about the stack alone. On any stack, an expression
+    nested past the evaluator's own limit of 512 nested evaluations raises
+    `limit` while it runs, in a query or not, after whatever ran before it.
 
 ## Tables
 
@@ -485,6 +524,11 @@ and `del` refuse them with `error: reserve`. The five designated `.ipc.on.*`
 install a hook and `del` can clear it. Parameters still cannot use reserved
 names.
 
+The reservation covers dict keys under a system namespace too: the system gives
+them meaning, as a dict holding `.parquet.source` is a
+[`.parquet.scan`](../namespaces/parquet.md#parquet-scan) descriptor, so user
+dicts must not use such keys.
+
 ```text
 (set .os.foo 1)        ; error: reserve
 (let .sys.gc 99)       ; error: reserve
@@ -524,7 +568,7 @@ User-defined functions are created with `fn`. Lambdas compile lazily to bytecode
 
 The VM supports trap frames for `try`/`raise` error handling, ensuring exceptions unwind cleanly through compiled code.
 
-A lambda made inside another function is a closure over the locals visible where it was made. A `fn` literal inside a compiled body is compiled once, as a template, when the enclosing function compiles; every closure made from it shares that bytecode and captures only the enclosing locals its body mentions (all of them when the body uses `eval` or `resolve`), so making a closure costs no compilation and its recursion depth does not shrink with the bindings in scope. Its captures are locals of its own body: a `let` of a captured name rebinds it for that call, a capture (or a parameter or `let`) named like a builtin or a special form is the callee, a parameter shadows a capture of its name, `self` inside a closure is the closure itself, and a caller's local of the same name never stands in for a capture. A `let` that has not run leaves its name unbound, in the body and in a closure made after it, so a read can find a visible interpreted caller's local, the global of that name, or raise a name error. Capture is lexical: a closure captures the bindings of the function it is written in, never a caller's locals. A closure body resolves the names it does not capture when it runs, so a global rebound after the closure was made is seen, and an ordinary local in an interpreted caller's frame can also be seen; a lambda made with nothing captured keeps the builtins it names as they were when it compiled. `eval` and `resolve` inside a compiled body see its locals and captures; their arguments run as part of the body. A lazy value is materialized when captured. A body nested deeper than 2048 levels (built at run time; parsed text stops at 1024), or deeper than what is left of the running thread's stack, is not compiled and runs on the interpreter, whose own depth limit of 512 nested evaluations applies. Every nested evaluation, and every call a builtin such as `map` makes back into a function, also stops with a `limit` error once the running thread's stack is nearly used up, so recursion through a builtin, which no level count covers, ends in that error instead of a crash. A closure made by interpreted code (at the top level, by `eval`, or inside a special form the compiler hands to the tree walker) captures, as a compiled one does, only the locals its body mentions (all of them when the body uses `eval` or `resolve`); a lambda that mentions none is no closure, so `(do (let a 1) (let f (fn [x] (+ x 1))) ...)` makes `f` a plain function, as the same `do` inside a function does ([#2750](https://github.com/RayforceDB/rayforce/issues/2750)). It shares a template too, kept per literal and capture set in a per-thread table of 256 entries, so it is born compiled as well. An entry holds the source text its literal was read from, such as the function that contains it, never the text of a request that only ran that function, and it is dropped when the request that read the literal ends (a string evaluated by the API, a REPL line, a script file, an IPC message), unless a function still holds the literal; one written inside a query stays on the tree walker and keeps the query's rule for quoted symbols.
+A lambda made inside another function is a closure over the locals visible where it was made. A `fn` literal inside a compiled body is compiled once, as a template, when the enclosing function compiles; every closure made from it shares that bytecode and captures only the enclosing locals its body mentions (all of them when the body uses `eval` or `resolve`), so making a closure costs no compilation and its recursion depth does not shrink with the bindings in scope. Its captures are locals of its own body: a `let` of a captured name rebinds it for that call, a capture (or a parameter or `let`) named like a builtin or a special form is the callee, a parameter shadows a capture of its name, `self` inside a closure is the closure itself, and a caller's local of the same name never stands in for a capture. A `let` that has not run leaves its name unbound, in the body and in a closure made after it, so a read can find a visible interpreted caller's local, the global of that name, or raise a name error. Capture is lexical: a closure captures the bindings of the function it is written in, never a caller's locals. A closure body resolves the names it does not capture when it runs, so a global rebound after the closure was made is seen, and an ordinary local in an interpreted caller's frame can also be seen; a lambda made with nothing captured keeps the builtins it names as they were when it compiled. `eval` and `resolve` inside a compiled body see its locals and captures; their arguments run as part of the body. A lazy value is materialized when captured. A body nested deeper than 2048 levels (built at run time; parsed text stops at 1024), or deeper than what is left of the running thread's stack, is not compiled and runs on the interpreter, whose own depth limit of 512 nested evaluations applies. Every nested evaluation, and every call a builtin such as `map` makes back into a function, also stops with a `limit` error once the running thread's stack is nearly used up, so recursion through a builtin, which no level count covers, ends in that error instead of a crash. A closure made by interpreted code (at the top level, by `eval`, or inside a special form the compiler hands to the tree walker) captures, as a compiled one does, only the locals its body mentions (all of them when the body uses `eval` or `resolve`); a lambda that mentions none is no closure, so `(do (let a 1) (let f (fn [x] (+ x 1))) ...)` makes `f` a plain function, as the same `do` inside a function does ([#2750](https://github.com/RayforceDB/rayforce/issues/2750)). It shares a template too, kept per literal and capture set in a per-thread table of 256 entries, so it is born compiled as well. An entry holds the source text its literal was read from, such as the function that contains it, never the text of a request that only ran that function, and it is dropped when the request that read the literal ends (a string evaluated by the API, a REPL line, a script file, an IPC message), unless a function still holds the literal. A lambda written inside a query keeps the query's rule for quoted symbols. The tree walker evaluates it unless an [iterator](functions.md) can run a private bytecode copy of a plain callback within the same evaluation depth limit.
 
 ## Select & Update
 

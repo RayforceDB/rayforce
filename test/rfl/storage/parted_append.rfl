@@ -1,0 +1,249 @@
+;; @requires: posix  (fixtures built and checked through .sys.exec)
+;; .db.parted.append (#2797): rows appended to one partition of a parted
+;; table on disk.  The key equals the last partition's (it grows, a new
+;; generation of that partition) or is strictly later (a new partition,
+;; built in a dot directory of the root and renamed in); an earlier key is
+;; refused before anything is written.  A table already mounted keeps its
+;; rows; the next .db.parted.get sees the new ones.
+(.sys.exec "rm -rf /tmp/rf_parted_append") -- 0
+(set R "/tmp/rf_parted_append/db")
+(set S (format "%/.sym" R))
+(set d15 (table [sym price qty] (list ['AAPL 'GOOG] [150.5 2800.0] [100 50])))
+(set q15 (table [sym bid] (list ['AAPL] [150.0])))
+(.db.splayed.set (format "%/2024.01.15/trades" R) d15 S)
+(.db.splayed.set (format "%/2024.01.15/quotes" R) q15 S)
+(set M (.db.parted.get R 'trades))
+
+;; The last partition grows; the columns may come in another order.  The
+;; call returns the rows.
+(set more (table [qty sym price] (list [75] ['MSFT] [410.0])))
+(.db.parted.append R 'trades 2024.01.15 more) -- more
+(count M) -- 2
+(set T (.db.parted.get R 'trades))
+(count T) -- 3
+(get T 'sym) -- ['AAPL 'GOOG 'MSFT]
+(get T 'qty) -- [100 50 75]
+(cols T) -- ['date 'sym 'price 'qty]
+
+;; A later key makes a new partition; the other tables of the last
+;; partition get an empty copy there, so they still mount.
+(.db.parted.append R 'trades 2024.01.16 (table [sym price qty] (list ['AAPL 'IBM] [151.0 190.0] [10 20]))) -- (table [sym price qty] (list ['AAPL 'IBM] [151.0 190.0] [10 20]))
+(set T (.db.parted.get R 'trades))
+(count T) -- 5
+(get T 'date) -- [2024.01.15 2024.01.15 2024.01.15 2024.01.16 2024.01.16]
+(get T 'sym) -- ['AAPL 'GOOG 'MSFT 'AAPL 'IBM]
+(select {n: (count sym) q: (sum qty) from: T by: date}) -- (table [date n q] (list [2024.01.15 2024.01.16] [3 2] [225 30]))
+(select {from: (.db.parted.get R 'quotes)}) -- (select {from: (.db.parted.get R 'quotes) where: (== date 2024.01.15)})
+(count (.db.parted.get R 'quotes)) -- 1
+(.db.parted.tables R) -- ['quotes 'trades]
+(count M) -- 2
+;; no staging directory is left behind; symbols share the root's .sym
+(.sys.exec (format "[ -z \"$(ls -A %/ | grep -v -e '^\\.sym' -e '^\\.parted.lock$' -e '^2024')\" ]" R)) -- 0
+(.sys.exec (format "[ ! -e %/2024.01.16/.sym ] && [ ! -e %/2024.01.16/trades/.sym ]" R R)) -- 0
+
+;; The new last partition grows in turn; the earlier one is history.
+(.db.parted.append R 'trades 2024.01.16 (table [sym price qty] (list ['GOOG] [2810.0] [5])))
+(count (.db.parted.get R 'trades)) -- 6
+
+;; Every refusal comes before anything is written.
+(.sys.exec (format "ls -laR %/ | grep -v '^total' | grep -v ' \\.\\.\\?$' | awk '{print $NF, $5}' > %/../before" R R)) -- 0
+(.db.parted.append R 'trades 2024.01.15 more) !- domain
+(.db.parted.append R 'trades 2024.01.14 more) !- domain
+(.db.parted.append R 'trades 2024.01.17 (table [sym price] (list ['A] [1.0]))) !- domain
+(.db.parted.append R 'trades 2024.01.17 (table [sym price qty cnt] (list ['A] [1.0] [1] [1]))) !- domain
+(.db.parted.append R 'trades 2024.01.17 (table [sym price qty] (list ['A] [1] [1]))) !- type
+(.db.parted.append R 'trades 2024.01.17 (table [sym price date] (list ['A] [1.0] [2024.01.17]))) !- domain
+(.db.parted.append R 'trades 2024.01.17 (table [date sym price qty] (list [2024.01.17] ['A] [1.0] [1]))) !- domain
+(.db.parted.append R 'trades 2024.01.17 T) !- nyi
+(.db.parted.append R 'trades 17 more) !- type
+(.db.parted.append R 'trades (as 'SYM "2024.01.17") more) !- type
+(.db.parted.append R 'trades 2024.01.17D00:00:00.000 more) !- type
+(.db.parted.append R 'trades 0Nd more) !- type
+(.db.parted.append R 'trades 2024.01.17 (list ['A] [1.0] [1])) !- type
+(.db.parted.append R "trades" 2024.01.17 more) !- type
+(.db.parted.append R '../x 2024.01.17 more) !- domain
+(.db.parted.append R 'trades 2024.01.17 more {compress: true}) !- domain
+(.db.parted.append R 'trades 2024.01.17 more {durable: 1}) !- domain
+(.db.parted.append R 'trades 2024.01.17 more 7) !- type
+(.db.parted.append R 'trades 2024.01.17) !- domain
+(.db.parted.append 'x 'trades 2024.01.17 more) !- type
+(.sys.exec (format "ls -laR %/ | grep -v '^total' | grep -v ' \\.\\.\\?$' | awk '{print $NF, $5}' | diff - %/../before" R R)) -- 0
+
+;; A table without rows writes nothing, and is checked as rows are.
+(.db.parted.append R 'trades 2024.01.20 (take more 0)) -- (take more 0)
+(.sys.exec (format "[ ! -e %/2024.01.20 ]" R)) -- 0
+(.db.parted.append R 'trades 2024.01.10 (take more 0)) !- domain
+(.db.parted.append "/tmp/rf_parted_append/none" 'trades 2024.01.20 (take more 0)) -- (take more 0)
+(.sys.exec "[ ! -e /tmp/rf_parted_append/none ]") -- 0
+
+;; {durable: false} and {index: false} are taken.
+(.db.parted.append R 'trades 2024.01.17 more {durable: false index: false})
+(count (.db.parted.get R 'trades)) -- 7
+
+;; No root yet: the first partition is written, the root made.
+(set R2 "/tmp/rf_parted_append/fresh")
+(.db.parted.append R2 'ev 2024.03.01 (table [k v] (list ['x 'y] [1 2])))
+(select {from: (.db.parted.get R2 'ev)}) -- (table [date k v] (list [2024.03.01 2024.03.01] ['x 'y] [1 2]))
+;; a table the root does not hold yet: an empty copy in every earlier
+;; partition, so it mounts across the root
+(.db.parted.append R2 'ev 2024.03.02 (table [k v] (list ['z] [3])))
+(.db.parted.append R2 'news 2024.03.02 (table [h] (list (list "up"))))
+(select {from: (.db.parted.get R2 'news)}) -- (table [date h] (list [2024.03.02] (list "up")))
+(.sys.exec (format "[ -e %/2024.03.01/news/.d ]" R2)) -- 0
+(.db.parted.tables R2) -- ['ev 'news]
+(.db.parted.append R2 'alerts 2024.03.03 (table [lvl] (list [1 2])))
+(count (.db.parted.get R2 'alerts)) -- 2
+(get (.db.parted.get R2 'alerts) 'date) -- [2024.03.03 2024.03.03]
+(count (.db.parted.get R2 'news)) -- 1
+(count (.db.parted.get R2 'ev)) -- 3
+;; a table some partitions lack cannot be appended to until it is filled
+(.sys.exec (format "rm -rf %/2024.03.01/alerts" R2)) -- 0
+(.db.parted.append R2 'alerts 2024.03.03 (table [lvl] (list [3]))) !- corrupt
+(.db.parted.fill R2) -- ['2024.03.01]
+(.db.parted.append R2 'alerts 2024.03.03 (table [lvl] (list [3])))
+(count (.db.parted.get R2 'alerts)) -- 3
+
+;; Integer keys: compared by value, spelled as the root spells them.
+(set R3 "/tmp/rf_parted_append/ints")
+(.db.splayed.set (format "%/1/t" R3) (table [v] (list [1])))
+(.db.splayed.set (format "%/02/t" R3) (table [v] (list [2])))
+(.db.parted.append R3 't 2 (table [v] (list [22])))
+(.sys.exec (format "[ ! -e %/2 ] && [ -d %/02 ]" R3 R3)) -- 0
+(.db.parted.append R3 't 10 (table [v] (list [10])))
+(.sys.exec (format "[ -d %/10 ]" R3)) -- 0
+(get (.db.parted.get R3 't) 'part) -- [1 2 2 10]
+(get (.db.parted.get R3 't) 'v) -- [1 2 22 10]
+(.db.parted.append R3 't 9 (table [v] (list [9]))) !- domain
+(.db.parted.append R3 't -1 (table [v] (list [9]))) !- domain
+(.db.parted.append R3 't 2024.01.01 (table [v] (list [9]))) !- type
+
+;; Timestamp keys: whole seconds, YYYY.MM.DD.HH.MM.SS.
+(set R4 "/tmp/rf_parted_append/ts")
+(.db.parted.append R4 't 2024.01.15D09:30:00.000000000 (table [v] (list [1])))
+(.sys.exec (format "[ -d %/2024.01.15.09.30.00 ]" R4)) -- 0
+(.db.parted.append R4 't 2024.01.15D16:00:00.000000000 (table [v] (list [2])))
+(get (.db.parted.get R4 't) 'part) -- [2024.01.15D09:30:00.000000000 2024.01.15D16:00:00.000000000]
+(.db.parted.append R4 't 2024.01.16D00:00:00.500000000 (table [v] (list [3]))) !- domain
+
+;; Symbol keys: digit and dot names the loader reads back as symbols.
+(set R5 "/tmp/rf_parted_append/syms")
+(.db.parted.append R5 't (as 'SYM "1.2") (table [v] (list [1])))
+(.db.parted.append R5 't (as 'SYM "1.3") (table [v] (list [2])))
+(get (.db.parted.get R5 't) 'part) -- (as 'SYM ["1.2" "1.3"])
+(.db.parted.append R5 't (as 'SYM "1.1") (table [v] (list [3]))) !- domain
+(.db.parted.append R5 't 'abc (table [v] (list [3]))) !- domain
+(.db.parted.append R5 't (as 'SYM ".9") (table [v] (list [3]))) !- domain
+;; a name another key type would read back is refused for a fresh root
+(.db.parted.append "/tmp/rf_parted_append/s2" 't (as 'SYM "5") (table [v] (list [3]))) !- type
+(.db.parted.append "/tmp/rf_parted_append/s2" 't (as 'SYM "2024.01.01") (table [v] (list [3]))) !- type
+(.sys.exec "[ ! -e /tmp/rf_parted_append/s2 ]") -- 0
+
+;; Long names: every path an append writes is at most 1023 bytes, checked
+;; before anything is written; a path too long is refused, never truncated.
+;; A table name of one directory entry (255 bytes) is taken.
+(set T255 (as 'SYM (take "t" 255)))
+(set R6 "/tmp/rf_parted_append/long")
+(.db.parted.append R6 T255 2024.01.15 (table [v] (list [1])))
+(.db.parted.append R6 T255 2024.01.16 (table [v] (list [2])))
+(get (.db.parted.get R6 T255) 'v) -- [1 2]
+(.db.parted.append R6 (as 'SYM (take "t" 256)) 2024.01.16 (table [v] (list [3]))) !- domain
+;; A root of 750 bytes (padded to it for a base B of 24..741 bytes):
+;; the table's path in its partition fits (1017 bytes), the staged one
+;; (in the root's dot directory, named by the pid) does not.  A fresh
+;; root is refused and not made; nothing is left behind.
+;; B is not the 21-byte literal below: test/main.c rewrites every "/tmp"
+;; path in this file to the process's scratch root (TMPDIR or /tmp, then
+;; /rayforce_t.<pid>) before evaluating it, so (count B) is the scratch
+;; root's length plus 17 ("/rf_parted_append").  The padding is three
+;; components of 1..240 bytes, Q = 744 - (count B) in total, so L is
+;; (count B) + 3 + Q = 747 bytes and R7 750 for any Q of 3..720: a base
+;; of 24..741 bytes, i.e. a scratch root of 7..724 bytes.  Each component
+;; stays under a directory entry's 255.  These are limits of Q's
+;; arithmetic only, not of the file: a scratch root inside them can still
+;; fail an earlier assertion first (the R6 appends above, whose paths grow
+;; with the root, were reported to fail with a 707-byte scratch root).  The
+;; range assertion below guards Q only.
+(set B "/tmp/rf_parted_append")
+(set Q (- 744 (count B)))
+(and (>= Q 3) (<= Q 720)) -- true
+(set QA (min 240 (- Q 2)))
+(set QB (min 240 (- Q (+ QA 1))))
+(set L (format "%/%/%/%" B (take "a" QA) (take "b" QB) (take "c" (- Q (+ QA QB)))))
+(count L) -- 747
+(.sys.exec (format "mkdir -p %" L)) -- 0
+(set R7 (format "%/db" L))
+(count R7) -- 750
+(.db.parted.append R7 T255 2024.01.15 (table [v] (list [1]))) !- domain
+(.sys.exec (format "[ -z \"$(ls -A %)\" ]" L)) -- 0
+;; a root that holds partitions: refused the same way, and nothing changes
+(.db.parted.append R7 't 2024.01.15 (table [v] (list [1])))
+(.sys.exec (format "ls -laR %/ | grep -v '^total' | grep -v ' \\.\\.\\?$' | awk '{print $NF, $5}' > %/../before" R7 R7)) -- 0
+;; a new table (an empty copy in each earlier partition), into the last
+;; partition and into a later one
+(.db.parted.append R7 (as 'SYM (take "u" 255)) 2024.01.15 (table [v] (list [2]))) !- domain
+(.db.parted.append R7 (as 'SYM (take "u" 255)) 2024.01.16 (table [v] (list [2]))) !- domain
+(.sys.exec (format "ls -laR %/ | grep -v '^total' | grep -v ' \\.\\.\\?$' | awk '{print $NF, $5}' | diff - %/../before" R7 R7)) -- 0
+;; short names still go through the staging directory of a deep root, and
+;; the last partition holding the table grows in place
+(.db.parted.append R7 't 2024.01.16 (table [v] (list [2])))
+(.db.parted.append R7 't 2024.01.16 (table [v] (list [3])))
+(get (.db.parted.get R7 't) 'v) -- [1 2 3]
+(.sys.exec (format "[ -z \"$(ls -A % | grep parted-append)\" ]" R7)) -- 0
+;; A short root with one component over a directory entry's 255 bytes is
+;; within the length check: the system refuses it (io, not domain) and
+;; nothing is made.
+(set R7io (format "/tmp/rf_parted_append/io/%/db" (take "n" 256)))
+(.sys.exec "mkdir -p /tmp/rf_parted_append/io") -- 0
+(.db.parted.append R7io 't 2024.01.15 (table [v] (list [1]))) !- io
+(.sys.exec "[ -z \"$(ls -A /tmp/rf_parted_append/io)\" ]") -- 0
+
+;; The virtual key column is named by the key's type, a first append
+;; included: a date root mounts it as `date`, any other as `part`.  Rows that
+;; carry it are refused before anything is written (no root is made); the
+;; other name is an ordinary column.
+(set R8 "/tmp/rf_parted_append/first")
+(.db.parted.append R8 't 2024.01.15 (table [date v] (list [2024.01.15] [1]))) !- domain
+(.db.parted.append R8 't 2024.01.15 (table [v date] (list [1] [2024.01.15]))) !- domain
+(.sys.exec (format "[ ! -e % ]" R8)) -- 0
+(.db.parted.append R8 't 2024.01.15 (table [part v] (list ['p] [1])))
+(.db.parted.append R8 't 2024.01.15 (table [part v] (list ['q] [2])))
+(.db.parted.append R8 't 2024.01.16 (table [part v] (list ['r] [3])))
+(.db.parted.append R8 't 2024.01.16 (table [date v] (list [2024.01.16] [4]))) !- domain
+(set T8 (.db.parted.get R8 't))
+(cols T8) -- ['date 'part 'v]
+(get T8 'date) -- [2024.01.15 2024.01.15 2024.01.16]
+(get T8 'part) -- ['p 'q 'r]
+(get T8 'v) -- [1 2 3]
+;; i64, timestamp and symbol first appends: `part` refused, `date` taken
+(set R9 "/tmp/rf_parted_append/first_i")
+(.db.parted.append R9 't 7 (table [part v] (list [7] [1]))) !- domain
+(.db.parted.append (format "%_ts" R9) 't 2024.01.15D09:30:00.000000000 (table [part v] (list [7] [1]))) !- domain
+(.db.parted.append (format "%_s" R9) 't (as 'SYM "1.2") (table [part v] (list [7] [1]))) !- domain
+(.sys.exec (format "[ ! -e % ] && [ ! -e %_ts ] && [ ! -e %_s ]" R9 R9 R9)) -- 0
+(.db.parted.append R9 't 7 (table [date v] (list [2024.01.15] [1])))
+(.db.parted.append R9 't 8 (table [date v] (list [2024.01.16] [2])))
+(.db.parted.append R9 't 8 (table [part v] (list [9] [3]))) !- domain
+(set T9 (.db.parted.get R9 't))
+(cols T9) -- ['part 'date 'v]
+(get T9 'part) -- [7 8]
+(get T9 'date) -- [2024.01.15 2024.01.16]
+;; a refused first append leaves the root free for the next one
+(set R10 "/tmp/rf_parted_append/first_r")
+(.db.parted.append R10 't 2024.02.01 (table [date v] (list [2024.02.01] [1]))) !- domain
+(.db.parted.append R10 't 2024.02.01 (table [v] (list [1])))
+(get (.db.parted.get R10 't) 'v) -- [1]
+(.sys.exec (format "[ -z \"$(ls -A % | grep -v -e '^\\.parted.lock$' -e '^2024.02.01$')\" ]" R10)) -- 0
+
+;; A 244-byte name fits a fresh save and an empty copy. An empty
+;; batch opens no stream, and a later key needs only fresh filenames.
+(set R11 "/tmp/rf_parted_append/names")
+(set C11 (as 'SYM (take "x" 244)))
+(set B11 (table (list C11) (list [1 2])))
+(.db.parted.append R11 't 1 B11)
+(.db.parted.append R11 't 1 (take B11 0))
+(.db.parted.append R11 'u 2 (table [v] (list [5])))
+(get (.db.parted.get R11 't) C11) -- [1 2]
+(.db.parted.append R11 't 3 B11)
+(get (.db.parted.get R11 't) C11) -- [1 2 1 2]
+
+(.sys.exec "rm -rf /tmp/rf_parted_append") -- 0

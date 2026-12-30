@@ -74,8 +74,11 @@ top level of a script file, which runs as one `do`, is seen the same way by
 the calls made under that frame, and only by them. `pmap` called under the
 frame answers as `map` does: a function naming a hidden name runs its calls
 on the calling thread. Any other thread keeps calling what the global holds.
-A helper a query calls does not see the frame either: its free names are
-source columns and globals ([Names in queries](#names-in-queries)):
+In a query helper, distinguish the call head from a value it reads.
+The head keeps its query lookup. A free numeric argument such as `abc`
+in `(neg abc)` can see the interpreted frame even when a keyless aggregate
+inlines the helper. A calling function's own parameters and local bindings
+stay private (see [Names in queries](#names-in-queries)).
 
 ```lisp
 (set k count)
@@ -116,7 +119,14 @@ value subsequent reads see.
 
 A source column takes precedence over a global of the same name. To use a
 global, bind it to a different local name before the query, or pass it as a
-parameter to a helper. A local parameter or `let` named like a column hides
+parameter to a helper. This holds for a column whose whole name is dotted:
+over a table with a column `my.X`, `my.X` is that column, bare and in an
+aggregate, with `by:` or without, also beside a column `my` and when a global
+dict `my` has a member `X`; `(set myX my.X)` before the query keeps the member
+at hand as `myX`. An accessor still comes first: with a date column `d`, `d.dd`
+is the day, also beside a column named `d.dd`
+([#3132](https://github.com/RayforceDB/rayforce/issues/3132)).
+A local parameter or `let` named like a column hides
 that column. A column handed to a helper is the column whatever the global of
 its name holds: with `(set f (fn [x] x))`, a column `f` passed to a helper,
 `(h f x)`, answers as with no global `f`, where it was read row by row
@@ -272,7 +282,10 @@ name stays in the result
 ## Closures
 
 A closure captures the local bindings visible where its `fn` is written
-that its body names (every one when the body uses `eval` or `resolve`). A
+that its body names. It captures every one when the body uses `eval` or
+`resolve`, or calls a name that holds `eval` or `resolve` when the closure
+is made: a global or local alias, or a dotted name
+([#2785](https://github.com/RayforceDB/rayforce/issues/2785)). A
 caller's local cannot replace a *captured* binding. An uncaptured name is
 resolved when the closure runs: it can see a later global `set`, or an ordinary
 local in an interpreted caller's frame.
@@ -301,10 +314,29 @@ a dotted name, as by their own names
 a query or another form the function evaluates, a lambda written there
 included, `eval` reached through another name reads the global of a name
 the text does not name itself, on every row. Inside a
-closure, `eval` by its own name sees every local of the frame the closure
-was made in, since the closure captures them all; reached through another
-name, it sees only what the closure captured (the locals its body names),
-and a name it captured nothing for reads the global. `(resolve 'x)` reads the currently visible binding of `x`; `eval`
+closure, `eval` sees every local of the frame the closure was made in,
+by its own name or through a name the closure calls that holds `eval` (or
+`resolve`) when the closure is made, since the closure then captures them
+all. What that name holds when the closure is made decides: a local of the
+name shadows a global alias, and a name bound to `eval` only after the
+closure was made, or the closure's own parameter called with `eval`, sees
+only what the closure captured (the locals its body names); a name it
+captured nothing for reads the global. A closure whose calls reach no
+`eval` or `resolve` keeps only the locals its body names.
+
+```lisp
+(set E eval)
+(set A1 99)
+(set mk (fn [] (let A1 6) (fn [] (E (parse "A1")))))
+((mk))                                    ; 6, as (eval (parse "A1"))
+(((fn [] (let A1 6) (fn [K] (K (parse "A1"))))) eval)  ; 99: K is a parameter
+(set L neg)
+(set c ((fn [] (let A1 6) (fn [] (L (parse "A1"))))))
+(set L eval)
+(c)                                       ; 99: L held neg when c was made
+```
+
+`(resolve 'x)` reads the currently visible binding of `x`; `eval`
 evaluates a parsed expression in the current context. A `let` in the
 evaluated text binds where a `let` written there would: in the innermost
 `do` around the `eval`, else in the function's frame. The code after it, a

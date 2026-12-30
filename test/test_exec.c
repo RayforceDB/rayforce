@@ -3892,7 +3892,8 @@ static test_result_t test_lazy_min_max_produce_typed_atoms(void) {
     ray_t* i16_vec = ray_vec_from_raw(RAY_I16, i16_raw, 3);
     ray_t* min_i16 = ray_min_fn(i16_vec);
     TEST_ASSERT_FALSE(RAY_IS_ERR(min_i16));
-    TEST_ASSERT_TRUE(ray_is_lazy(min_i16));
+    /* lazy or not (a short vector is reduced at once, #3352): the atom's
+     * type and value are what count */
     min_i16 = ray_lazy_materialize(min_i16);
     TEST_ASSERT_FALSE(RAY_IS_ERR(min_i16));
     TEST_ASSERT_EQ_I(min_i16->type, -RAY_I16);
@@ -3904,13 +3905,183 @@ static test_result_t test_lazy_min_max_produce_typed_atoms(void) {
     ray_t* date_vec = ray_vec_from_raw(RAY_DATE, date_raw, 3);
     ray_t* max_date = ray_max_fn(date_vec);
     TEST_ASSERT_FALSE(RAY_IS_ERR(max_date));
-    TEST_ASSERT_TRUE(ray_is_lazy(max_date));
     max_date = ray_lazy_materialize(max_date);
     TEST_ASSERT_FALSE(RAY_IS_ERR(max_date));
     TEST_ASSERT_EQ_I(max_date->type, -RAY_DATE);
     TEST_ASSERT_EQ_I(max_date->i64, 30);
     ray_release(max_date);
     ray_release(date_vec);
+
+    ray_heap_destroy();
+    PASS();
+}
+
+/* ---- #3352: a short numeric vector's sum/avg/min/max/prod ----
+ * Below RAY_PARALLEL_THRESHOLD rows the builtins reduce the vector at once
+ * (no graph): the same type and bits as the one-op graph ray_execute runs,
+ * one allocation (the atom).  From the threshold up they still answer the
+ * plan (a lazy handle). */
+typedef ray_t* (*tiny_red_fn_t)(ray_t*);
+typedef ray_op_t* (*tiny_red_ctor_t)(ray_graph_t*, ray_op_t*);
+
+static ray_t* tiny_red_via_graph(tiny_red_ctor_t ctor, ray_t* v) {
+    ray_graph_t* g = ray_graph_new_small(NULL);
+    if (!g) return NULL;
+    ray_op_t* op = ctor(g, ray_graph_input_vec(g, v));
+    op = ray_optimize(g, op);
+    ray_t* r = ray_execute(g, op);
+    ray_graph_free(g);
+    return r;
+}
+
+static test_result_t tiny_red_check(ray_t* v, const char* what) {
+    static const char* names[] = { "sum", "avg", "min", "max", "prod" };
+    tiny_red_fn_t fns[] = { ray_sum_fn, ray_avg_fn, ray_min_fn, ray_max_fn, ray_prod_fn };
+    tiny_red_ctor_t ctors[] = { ray_sum, ray_avg, ray_min_op, ray_max_op, ray_prod };
+    bool small = v->len < RAY_PARALLEL_THRESHOLD;
+    for (int k = 0; k < 5; k++) {
+        ray_t* want = tiny_red_via_graph(ctors[k], v);
+        TEST_ASSERT_FMT(want, "%s %s: the graph gave nothing", names[k], what);
+        ray_mem_trace_t mt;
+        TEST_ASSERT_TRUE(ray_mem_trace_begin());
+        ray_t* got = fns[k](v);
+        ray_mem_trace_end(&mt);
+        if (RAY_IS_ERR(want)) {
+            /* refused by the plan: refused by the builtin too, same code */
+            if (got && ray_is_lazy(got)) got = ray_lazy_materialize(got);
+            bool both = got && RAY_IS_ERR(got) && ray_err_code(got) == ray_err_code(want);
+            if (got) { if (RAY_IS_ERR(got)) ray_error_free(got); else ray_release(got); }
+            ray_error_free(want);
+            TEST_ASSERT_FMT(both, "%s %s: the graph's error is not the builtin's", names[k], what);
+            continue;
+        }
+        TEST_ASSERT_FMT(ray_is_atom(want), "%s %s: the graph gave no atom", names[k], what);
+        bool lazy = got && !RAY_IS_ERR(got) && ray_is_lazy(got);
+        /* the allocation bound is I64 / F64's: sum of a narrow width or a
+         * TIME has its own scalar loop, never the plan */
+        bool wide = v->type == RAY_I64 || v->type == RAY_F64;
+        if (small) {
+            TEST_ASSERT_FMT(!lazy && (!wide || (mt.alloc_count == 1 && mt.allocated_bytes <= 128)),
+                            "%s %s: lazy %d, %llu allocations of %llu bytes", names[k], what,
+                            (int)lazy, (unsigned long long)mt.alloc_count,
+                            (unsigned long long)mt.allocated_bytes);
+        } else {
+            /* the plan still runs: a handle the caller materializes */
+            TEST_ASSERT_FMT(lazy, "%s %s: not the plan", names[k], what);
+            got = ray_lazy_materialize(got);
+        }
+        TEST_ASSERT_FMT(got && !RAY_IS_ERR(got), "%s %s: an error", names[k], what);
+        bool same = got->type == want->type &&
+                    RAY_ATOM_IS_NULL(got) == RAY_ATOM_IS_NULL(want) &&
+                    memcmp(&got->i64, &want->i64, sizeof got->i64) == 0;
+        TEST_ASSERT_FMT(same, "%s %s: type %d bits %llx, the graph's type %d bits %llx",
+                        names[k], what, (int)got->type, (unsigned long long)got->i64,
+                        (int)want->type, (unsigned long long)want->i64);
+        ray_release(got);
+        ray_release(want);
+    }
+    return (test_result_t){ TEST_PASS, NULL };
+}
+
+#define TINY_RED_CHECK(v, what) do {                         \
+    ray_t* v_ = (v);                                         \
+    TEST_ASSERT_TRUE(v_ && !RAY_IS_ERR(v_));                 \
+    test_result_t r_ = tiny_red_check(v_, (what));           \
+    ray_release(v_);                                         \
+    if (r_.status != TEST_PASS) return r_;                   \
+} while (0)
+
+static test_result_t test_tiny_vec_reduce_matches_graph(void) {
+    ray_heap_init();
+
+    int64_t i3[] = { 1, 2, 3 }, in[] = { 1, NULL_I64, 3 }, iall[] = { NULL_I64, NULL_I64 };
+    int64_t i5[] = { 9, NULL_I64, 7, -6, 5 };
+    double f3[] = { 0.1, 0.2, 0.3 }, fn_[] = { 1.5, NULL_F64, 2.25 }, fall[] = { NULL_F64, NULL_F64 };
+    double f5[] = { 9.5, NULL_F64, 1e300, -0.0, 1e-300 };
+    TINY_RED_CHECK(ray_vec_new(RAY_I64, 0), "I64 empty");
+    TINY_RED_CHECK(ray_vec_from_raw(RAY_I64, i3, 1), "I64 singleton");
+    TINY_RED_CHECK(ray_vec_from_raw(RAY_I64, i3, 3), "I64 3");
+    TINY_RED_CHECK(ray_vec_from_raw(RAY_I64, in, 3), "I64 null");
+    TINY_RED_CHECK(ray_vec_from_raw(RAY_I64, iall, 2), "I64 all null");
+    TINY_RED_CHECK(ray_vec_new(RAY_F64, 0), "F64 empty");
+    TINY_RED_CHECK(ray_vec_from_raw(RAY_F64, f3, 1), "F64 singleton");
+    TINY_RED_CHECK(ray_vec_from_raw(RAY_F64, f3, 3), "F64 3");
+    TINY_RED_CHECK(ray_vec_from_raw(RAY_F64, fn_, 3), "F64 null");
+    TINY_RED_CHECK(ray_vec_from_raw(RAY_F64, fall, 2), "F64 all null");
+
+    /* slices: with a null, without, and empty */
+    ray_t* iv = ray_vec_from_raw(RAY_I64, i5, 5);
+    ray_t* fv = ray_vec_from_raw(RAY_F64, f5, 5);
+    TEST_ASSERT_TRUE(iv && !RAY_IS_ERR(iv) && fv && !RAY_IS_ERR(fv));
+    TINY_RED_CHECK(ray_vec_slice(iv, 1, 3), "I64 slice with a null");
+    TINY_RED_CHECK(ray_vec_slice(iv, 2, 3), "I64 slice");
+    TINY_RED_CHECK(ray_vec_slice(iv, 1, 1), "I64 slice all null");
+    TINY_RED_CHECK(ray_vec_slice(iv, 3, 0), "I64 slice empty");
+    TINY_RED_CHECK(ray_vec_slice(fv, 1, 4), "F64 slice with a null");
+    TINY_RED_CHECK(ray_vec_slice(fv, 2, 3), "F64 slice");
+    TINY_RED_CHECK(ray_vec_slice(fv, 1, 1), "F64 slice all null");
+    ray_release(iv);
+    ray_release(fv);
+
+    /* the other fixed-width numeric types reach the same reduction */
+    {
+        static const int8_t ts[] = { RAY_BOOL, RAY_U8, RAY_I16, RAY_I32, RAY_F32,
+                                     RAY_DATE, RAY_TIME, RAY_TIMESTAMP, RAY_TIMESPAN };
+        for (size_t j = 0; j < sizeof ts / sizeof ts[0]; j++) {
+            int8_t t = ts[j];
+            int64_t n = 5;
+            ray_t* w = ray_vec_new(t, n);
+            TEST_ASSERT_TRUE(w && !RAY_IS_ERR(w));
+            w->len = n;
+            uint8_t* d = (uint8_t*)ray_data(w);
+            size_t es = (size_t)ray_elem_size(t);
+            for (int64_t i = 0; i < n; i++) {
+                int64_t x = t == RAY_BOOL ? (i & 1) : (i * 37) % 11 + 1;
+                if (t == RAY_F32) { float f = (float)x / 3.0f; memcpy(d + (size_t)i * es, &f, es); }
+                else memcpy(d + (size_t)i * es, &x, es);   /* little-endian low bytes */
+            }
+            char what[48];
+            snprintf(what, sizeof what, "type %d", (int)t);
+            ray_retain(w);
+            TINY_RED_CHECK(w, what);
+            if (t != RAY_BOOL && t != RAY_U8) {   /* nullable widths */
+                ray_vec_set_null(w, 1, true);
+                ray_retain(w);
+                TINY_RED_CHECK(w, what);
+                for (int64_t i = 0; i < n; i++) ray_vec_set_null(w, i, true);
+                ray_retain(w);
+                TINY_RED_CHECK(w, what);
+            }
+            ray_release(w);
+        }
+    }
+
+    /* at the cutoff and on both sides of it, with nulls and with an
+     * accumulation order that rounds */
+    int64_t ns[] = { RAY_PARALLEL_THRESHOLD - 1, RAY_PARALLEL_THRESHOLD,
+                     RAY_PARALLEL_THRESHOLD + 1, 3 * RAY_PARALLEL_THRESHOLD + 7 };
+    for (int j = 0; j < 4; j++) {
+        int64_t n = ns[j];
+        ray_t* bi = ray_vec_new(RAY_I64, n);
+        ray_t* bf = ray_vec_new(RAY_F64, n);
+        TEST_ASSERT_TRUE(bi && !RAY_IS_ERR(bi) && bf && !RAY_IS_ERR(bf));
+        bi->len = bf->len = n;
+        int64_t* di = (int64_t*)ray_data(bi);
+        double* df = (double*)ray_data(bf);
+        for (int64_t i = 0; i < n; i++) {
+            di[i] = (i * 2654435761LL) % 1000003 - 500000;
+            df[i] = (double)di[i] / 7.0 + 0.1;
+        }
+        ray_t* ni = ray_vec_from_raw(RAY_I64, di, n);
+        ray_t* nf = ray_vec_from_raw(RAY_F64, df, n);
+        TEST_ASSERT_TRUE(ni && !RAY_IS_ERR(ni) && nf && !RAY_IS_ERR(nf));
+        for (int64_t i = 0; i < n; i += 97) { ray_vec_set_null(ni, i, true); ray_vec_set_null(nf, i, true); }
+        /* the products overflow / round: still the same bits */
+        TINY_RED_CHECK(bi, "I64 large");
+        TINY_RED_CHECK(bf, "F64 large");
+        TINY_RED_CHECK(ni, "I64 large with nulls");
+        TINY_RED_CHECK(nf, "F64 large with nulls");
+    }
 
     ray_heap_destroy();
     PASS();
@@ -10578,15 +10749,15 @@ static test_result_t test_expr_f64_to_narrow_cast(void) {
     ray_release(result);
     ray_graph_free(g);
 
-    /* F64→BOOL: only zero is false, so the NaN null sentinel is true.
-     * Input [1.7, 2.3, NaN, 4.9, 0.5] yields five true values. */
+    /* F64→BOOL: zero and the NaN null are false (#3029).
+     * Input [1.7, 2.3, NaN, 4.9, 0.5] yields four true values. */
     g = ray_graph_new(tbl);
     col = ray_scan(g, "v");
     ray_op_t* cbool = ray_cast(g, col, RAY_BOOL);
     s = ray_sum(g, cbool);
     result = ray_execute(g, s);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    TEST_ASSERT_EQ_I(result->i64, 5);
+    TEST_ASSERT_EQ_I(result->i64, 4);
     ray_release(result);
     ray_graph_free(g);
 
@@ -12381,8 +12552,8 @@ static test_result_t test_expr_unary_i64_to_bool_cast(void) {
     ray_op_t* s   = ray_sum(g, ca);
     ray_t* result = ray_execute(g, s);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result));
-    /* Only zero is false; the non-zero null sentinel also casts to true. */
-    TEST_ASSERT_EQ_I(result->i64, 3);
+    /* Zero and the null are false (#3029): only 5 and -3 are true. */
+    TEST_ASSERT_EQ_I(result->i64, 2);
     ray_release(result);
     ray_graph_free(g);
 
@@ -12403,8 +12574,9 @@ static test_result_t test_expr_typed_null_to_bool_cast(void) {
     const int64_t l[] = {NULL_I64, 0, -1};
     const float e[] = {NULL_F32, 0.0f, -1.0f};
     const double f[] = {NULL_F64, 0.0, -1.0};
-    const int8_t types[] = {RAY_I16, RAY_I32, RAY_I64, RAY_F32, RAY_F64};
-    const void* values[] = {h, i, l, e, f};
+    const int8_t types[] = {RAY_I16, RAY_I32, RAY_I64, RAY_F32, RAY_F64,
+                            RAY_DATE, RAY_TIME, RAY_TIMESTAMP};
+    const void* values[] = {h, i, l, e, f, i, i, l};
     ray_op_t op = {.opcode = OP_CAST, .out_type = RAY_BOOL};
 
     for (size_t k = 0; k < sizeof(types) / sizeof(types[0]); k++) {
@@ -12416,7 +12588,7 @@ static test_result_t test_expr_typed_null_to_bool_cast(void) {
         TEST_ASSERT_EQ_I(result->type, RAY_BOOL);
         TEST_ASSERT_EQ_I(result->len, 3);
         const uint8_t* data = (const uint8_t*)ray_data(result);
-        TEST_ASSERT_EQ_I(data[0], 1);
+        TEST_ASSERT_EQ_I(data[0], 0);   /* a null is not true (#3029) */
         TEST_ASSERT_EQ_I(data[1], 0);
         TEST_ASSERT_EQ_I(data[2], 1);
         TEST_ASSERT_FALSE(ray_vec_may_have_nulls(result));
@@ -18011,12 +18183,175 @@ static test_result_t test_exec_filter_vec_list(void) {
     PASS();
 }
 
+/* An element-wise DAG the fused compiler does not take (no table) runs
+ * node by node in exec_elementwise_tree, whose scratch is indexed over the
+ * nodes the walk reaches, not the whole plan (#2729).  Each level reads the
+ * one below three times, so the walk crosses the index's growth and rehash
+ * with shared children; the answer, and the error path's release of the
+ * values made before a length error, are as before. */
+static test_result_t test_exec_elementwise_tree_shared(void) {
+    ray_heap_init();
+    /* Exercise promotion at different sizes and a fully sparse walk. */
+    const int padding[] = {0, 200, 4096};
+    for (int mode = 0; mode < 3; mode++) {
+      for (int fail = 0; fail < 2; fail++) {
+        ray_graph_t* g = ray_graph_new(NULL);
+        TEST_ASSERT_NOT_NULL(g);
+        int64_t xs[] = {1, 2, 3}, ws[] = {1, 2, 3, 4};
+        ray_t* xv = ray_vec_from_raw(RAY_I64, xs, 3);
+        ray_t* wv = ray_vec_from_raw(RAY_I64, ws, 4);
+        /* plan nodes the walk never reaches */
+        for (int i = 0; i < padding[mode]; i++) TEST_ASSERT_NOT_NULL(ray_const_i64(g, i));
+        ray_op_t* a = ray_const_vec(g, xv);
+        for (int i = 0; i < 40; i++)                  /* (a + a) - a == a */
+            a = ray_sub(g, ray_add(g, a, ray_neg(g, ray_neg(g, a))), a);
+        if (fail) a = ray_add(g, a, ray_const_vec(g, wv));
+        TEST_ASSERT_NOT_NULL(a);
+#ifdef DEBUG
+        /* Fail successive allocations through rehash, promotion and
+         * evaluation. The outer memo is optional, so a failed allocation
+         * may still produce the right result. Retry normally below. */
+        if (!fail) {
+            int errors = 0;
+            for (int nth = 1; nth <= 12; nth++) {
+                ray_alloc_fail_set_for_test(nth, 1);
+                ray_t* attempt = ray_execute(g, a);
+                ray_alloc_fail_set_for_test(0, 0);
+                TEST_ASSERT_NOT_NULL(attempt);
+                if (RAY_IS_ERR(attempt)) {
+                    TEST_ASSERT_STR_EQ(ray_err_code(attempt), "oom");
+                    ray_error_free(attempt);
+                    errors++;
+                } else {
+                    TEST_ASSERT_EQ_I(attempt->type, RAY_I64);
+                    TEST_ASSERT_EQ_I(attempt->len, 3);
+                    TEST_ASSERT_EQ_I(memcmp(ray_data(attempt), xs, sizeof(xs)), 0);
+                    ray_release(attempt);
+                }
+            }
+            TEST_ASSERT_TRUE(errors > 0);
+        }
+#endif
+        ray_t* r = ray_execute(g, a);
+        if (fail) {
+            TEST_ASSERT_TRUE(RAY_IS_ERR(r));
+            TEST_ASSERT_STR_EQ(ray_err_code(r), "length");
+            ray_error_free(r);
+        } else {
+            TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+            TEST_ASSERT_EQ_I(r->len, 3);
+            for (int i = 0; i < 3; i++)
+                TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], xs[i]);
+            ray_release(r);
+        }
+        ray_graph_free(g);
+        ray_release(xv);
+        ray_release(wv);
+      }
+    }
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* Keep the same node ids for every intermediate, but alternate the
+ * input edge between two graph-owned constants. A stale shared slot
+ * would return the previous input's answer on the next execution. */
+static test_result_t test_exec_elementwise_tree_reuse(void) {
+    ray_heap_init();
+    const int64_t inputs[][3] = {{1, -3, 5}, {-11, 0, 7}};
+    for (int sparse = 0; sparse < 2; sparse++) {
+        ray_graph_t* g = ray_graph_new(NULL);
+        TEST_ASSERT_NOT_NULL(g);
+        if (sparse) {
+            for (int i = 0; i < 4096; i++) TEST_ASSERT_NOT_NULL(ray_const_i64(g, i));
+        }
+        ray_op_t* leaves[2];
+        for (int i = 0; i < 2; i++) {
+            ray_t* v = ray_vec_from_raw(RAY_I64, inputs[i], 3);
+            TEST_ASSERT_NOT_NULL(v);
+            leaves[i] = ray_const_vec(g, v);
+            ray_release(v);
+            TEST_ASSERT_NOT_NULL(leaves[i]);
+        }
+        ray_op_t* first = ray_neg(g, leaves[0]);
+        TEST_ASSERT_NOT_NULL(first);
+        ray_op_t* shared = first;
+        for (int i = 0; i < 40; i++) shared = ray_neg(g, shared);
+        ray_op_t* root = ray_add(g, shared, shared);
+        TEST_ASSERT_NOT_NULL(root);
+        for (int run = 0; run < 4; run++) {
+            int which = run % 2;
+            first->in_id[0] = leaves[which]->id;
+            ray_t* r = ray_execute(g, root);
+            TEST_ASSERT_NOT_NULL(r);
+            TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+            TEST_ASSERT_EQ_I(r->type, RAY_I64);
+            TEST_ASSERT_EQ_I(r->len, 3);
+            for (int i = 0; i < 3; i++)
+                TEST_ASSERT_EQ_I(((int64_t*)ray_data(r))[i], -2 * inputs[which][i]);
+            ray_release(r);
+        }
+        ray_graph_free(g);
+    }
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* A long unary spine exercises the direct map. A back edge must still
+ * fail on descent, and the same graph must be reusable after the error. */
+static test_result_t test_exec_elementwise_tree_dense(void) {
+    ray_heap_init();
+    ray_graph_t* g = ray_graph_new(NULL);
+    TEST_ASSERT_NOT_NULL(g);
+    int64_t xs[] = {1, 2, 3, 4, 5, 6, 7};
+    ray_t* v = ray_vec_from_raw(RAY_I64, xs, 7);
+    ray_op_t* a = ray_neg(g, ray_const_vec(g, v));
+    TEST_ASSERT_NOT_NULL(a);
+    uint32_t first = a->id;
+    for (int i = 1; i < 60000; i++) a = ray_neg(g, a);
+    TEST_ASSERT_NOT_NULL(a);
+    g->nodes[first].arity = 3;
+    ray_t* r = ray_execute(g, a);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "nyi");
+    ray_error_free(r);
+    g->nodes[first].arity = 1;
+    uint32_t leaf = g->nodes[first].in_id[0];
+    g->nodes[first].in_id[0] = g->node_count;
+    r = ray_execute(g, a);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "nyi");
+    ray_error_free(r);
+    g->nodes[first].in_id[0] = a->id;
+    r = ray_execute(g, a);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(r));
+    TEST_ASSERT_STR_EQ(ray_err_code(r), "nyi");
+    ray_error_free(r);
+    g->nodes[first].in_id[0] = leaf;
+    r = ray_execute(g, a);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+    TEST_ASSERT_EQ_I(r->type, RAY_I64);
+    TEST_ASSERT_EQ_I(r->len, 7);
+    TEST_ASSERT_EQ_I(memcmp(ray_data(r), xs, sizeof(xs)), 0);
+    ray_release(r);
+    ray_graph_free(g);
+    ray_release(v);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
 /* ======================================================================
  * Suite
  * ====================================================================== */
 
 const test_entry_t exec_entries[] = {
     { "exec/neg_i64", test_exec_neg_i64, NULL, NULL },
+    { "exec/elementwise_tree_reuse", test_exec_elementwise_tree_reuse, NULL, NULL },
+    { "exec/elementwise_tree_dense", test_exec_elementwise_tree_dense, NULL, NULL },
+    { "exec/elementwise_tree_shared", test_exec_elementwise_tree_shared, NULL, NULL },
     { "exec/neg_f64", test_exec_neg_f64, NULL, NULL },
     { "exec/abs", test_exec_abs, NULL, NULL },
     { "exec/not", test_exec_not, NULL, NULL },
@@ -18100,6 +18435,7 @@ const test_entry_t exec_entries[] = {
     { "exec/lazy_chain", test_lazy_chain, NULL, NULL },
     { "exec/count_atom_input", test_exec_count_atom_input, NULL, NULL },
     { "exec/lazy_min_max_produce_typed_atoms", test_lazy_min_max_produce_typed_atoms, NULL, NULL },
+    { "exec/tiny_vec_reduce_matches_graph", test_tiny_vec_reduce_matches_graph, NULL, NULL },
     { "exec/lazy_materialize_passthrough", test_lazy_materialize_passthrough, NULL, NULL },
     { "exec/lazy_release_no_materialize", test_lazy_release_no_materialize, NULL, NULL },
     /* expr.c coverage extension */

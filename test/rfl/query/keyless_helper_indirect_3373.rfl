@@ -1,0 +1,153 @@
+;; @also-unfused
+;; #3373. A pure helper whose expansion only reduces, (gs v) with gs
+;; (fn [y] (sum y)), is that reduction when it is the argument of a helper
+;; left as a call: (E2 (gs v) v) is (E2 (sum v) v) (#3364) and (E1 (gs v))
+;; is (E1 (sum v)) (#3348), alone as beside k: 7. Alone it ran E2 once a
+;; row with each cell twice, 20 after 4 calls.
+(set t (table [v] (list [1 2 3 4])))
+(set gs (fn [y] (sum y)))
+(set E2 (fn [x y] (do (set n (+ n 1)) (set ax x) (set ay y) (+ x y))))
+(set E1 (fn [x] (do (set n (+ n 1)) (set ax x) x)))
+
+(set n 0)
+(at (select {r: (sum (E2 (gs v) v)) from: t}) 'r) -- [50]
+n -- 1
+ax -- 10
+ay -- [1 2 3 4]
+(at (select {r: (sum (E2 (gs v) v)) k: 7 from: t}) 'r) -- [50]
+n -- 2
+ax -- 10
+ay -- [1 2 3 4]
+(at (select {r: (+ 0 (sum (E2 (gs v) v))) from: t}) 'r) -- [50]
+n -- 3
+(at (update {r: (sum (E2 (gs v) v)) from: t}) 'r) -- [50 50 50 50]
+n -- 4
+
+;; The kept rows only.
+(set n 0)
+(at (select {r: (sum (E2 (gs v) v)) from: t where: (> v 1)}) 'r) -- [36]
+n -- 1
+ax -- 9
+ay -- [2 3 4]
+(at (select {r: (sum (E2 (gs v) v)) k: 7 from: t where: (> v 1)}) 'r) -- [36]
+n -- 2
+ax -- 9
+ay -- [2 3 4]
+
+;; No row kept: one call of (0, []), as for (sum v) written out.
+(set n 0)
+(set ax -1)
+(at (select {r: (sum (E2 (gs v) v)) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+ax -- 0
+(count ay) -- 0
+(set ax -1)
+(at (select {r: (sum (E2 (gs v) v)) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 2
+ax -- 0
+(count ay) -- 0
+
+;; One argument: as (E1 (sum v)), the atom for each kept row.
+(set n 0)
+(at (select {r: (sum (E1 (gs v))) from: t}) 'r) -- [40]
+n -- 1
+ax -- 10
+(at (select {r: (sum (E1 (gs v))) k: 7 from: t}) 'r) -- [40]
+n -- 2
+(at (select {r: (sum (E1 (sum v))) from: t}) 'r) -- [40]
+(at (select {r: (sum (E1 (sum v))) k: 7 from: t}) 'r) -- [40]
+n -- 4
+(at (select {r: (+ 0 (sum (E1 (gs v)))) from: t}) 'r) -- [40]
+n -- 5
+(set n 0)
+(at (select {r: (min (E1 (gs v))) from: t}) 'r) -- [10]
+n -- 1
+(at (select {r: (min (E1 (gs v))) k: 7 from: t}) 'r) -- [10]
+n -- 2
+(at (select {r: (count (E1 (gs v))) from: t}) 'r) -- [4]
+n -- 3
+(at (select {r: (count (E1 (gs v))) k: 7 from: t}) 'r) -- [4]
+n -- 4
+(at (select {r: (max (E1 (gs v))) from: t}) 'r) -- [10]
+(at (select {r: (avg (E1 (gs v))) from: t}) 'r) -- [10.0]
+n -- 6
+
+;; Nested, under arithmetic, or written in place: as the reduction written.
+(set n 0)
+(at (select {r: (sum (E2 (gs (gs v)) v)) from: t}) 'r) -- [50]
+(at (select {r: (sum (E1 (+ 1 (gs v)))) from: t}) 'r) -- [44]
+(at (select {r: (sum (E1 (+ 1 (gs v)))) k: 7 from: t}) 'r) -- [44]
+(at (select {r: (sum (E2 ((fn [y] (sum y)) v) v)) from: t}) 'r) -- [50]
+(at (select {r: (sum (E2 ((fn [y] (sum y)) v) v)) k: 7 from: t}) 'r) -- [50]
+n -- 5
+
+;; A reducer helper with an effect is not expanded: it keeps its call
+;; per row alone, once beside k: 7, as before.
+(set gx (fn [y] (do (set m (+ m 1)) (sum y))))
+(set n 0)
+(set m 0)
+(at (select {r: (sum (E2 (gx v) v)) from: t}) 'r) -- [20]
+n -- 4
+m -- 4
+(at (select {r: (sum (E2 (gx v) v)) k: 7 from: t}) 'r) -- [50]
+n -- 5
+m -- 5
+(at (select {r: (sum (E1 (gx v))) from: t}) 'r) -- [10]
+n -- 9
+m -- 9
+
+;; A body that reads the row besides reducing is not a reduction: its
+;; call keeps its route, as before.
+(set gm (fn [y] (+ y (sum y))))
+(set n 0)
+(at (select {r: (sum (E2 (gm v) v)) from: t}) 'r) -- [30]
+n -- 4
+(at (select {r: (sum (E2 (gm v) v)) k: 7 from: t}) 'r) -- [60]
+n -- 5
+(at (select {r: (sum (E1 (gm v))) from: t}) 'r) -- [20]
+n -- 9
+;; Nor is one that only reads the row.
+(set gr (fn [y] (+ y 1)))
+(set n 0)
+(at (select {r: (sum (E2 (gr v) v)) from: t}) 'r) -- [24]
+n -- 4
+(at (select {r: (sum (E1 (gr v))) from: t}) 'r) -- [14]
+n -- 8
+;; A nullary helper keeps its route.
+(set g0 (fn [] (sum v)))
+(set n 0)
+(at (select {r: (sum (E2 (g0) v)) from: t}) 'r) -- [20]
+n -- 4
+(at (select {r: (sum (E1 (g0))) from: t}) 'r) -- [10]
+n -- 8
+
+;; A parameter or a let named gs is what it holds, not the global: as before.
+(set L (fn [gs] (at (select {r: (sum (E2 (gs v) v)) from: t}) 'r)))
+(set L1 (fn [gs] (at (select {r: (sum (E1 (gs v))) from: t}) 'r)))
+(set n 0)
+(L (fn [y] (+ y 1))) -- [24]
+n -- 4
+(L (fn [y] (sum y))) -- [20]
+n -- 8
+(L1 (fn [y] (sum y))) -- [10]
+n -- 12
+(set n 0)
+((fn [] (do (let gs (fn [y] (+ y 1))) (at (select {r: (sum (E2 (gs v) v)) from: t}) 'r)))) -- [24]
+n -- 4
+
+;; A column named gs hides the helper: its cell is no head, as before.
+(set tg (table [v gs] (list [1 2 3 4] [5 6 7 8])))
+(set n 0)
+(try (at (select {r: (sum (E2 (gs v) v)) from: tg}) 'r) (fn [e] (at e 'msg))) -- "head is not callable, got i64"
+(try (at (select {r: (sum (E1 (gs v))) from: tg}) 'r) (fn [e] (at e 'msg))) -- "head is not callable, got i64"
+(try (at (select {r: (sum (E2 (gs v) v)) k: 7 from: tg}) 'r) (fn [e] (at e 'msg))) -- "head is not callable, got I64"
+n -- 0
+
+;; Migration: the old per-cell answer, and the atom once outside the query.
+(set n 0)
+(at (select {r: (sum (apply E2 (map gs v) v)) from: t}) 'r) -- [20]
+n -- 4
+(at (select {r: (sum (apply E2 (map gs v) v)) k: 7 from: t}) 'r) -- [20]
+n -- 8
+(E1 (gs (at t 'v))) -- 10
+n -- 9

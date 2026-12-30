@@ -1,0 +1,59 @@
+;; @also-unfused
+;; Under by:, `med` of an evaluated source the median kernel declines - a
+;; LIST, or a vector shorter than the rows - fell back to the generic
+;; per-group path, which evaluated the source a second time: an effect in it
+;; ran twice (#3190).  Each group reads the value evaluated once.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set hits 0)
+(set bump (fn [x] (set hits (+ hits 1)) x))
+;; a LIST: each group's rows of it
+(at (select {r: (med (eval (quote (bump (list 1 2 3 4))))) from: t by: w}) 'r) -- [1.5 3.0 4.0]
+hits -- 1
+(set hits 0)
+(at (select {r: (med (eval (quote (bump (list 1 0N 3 4))))) from: t by: w}) 'r) -- [1.0 3.0 4.0]
+hits -- 1
+;; a vector shorter than the rows: the rows past its end read as null
+(set hits 0)
+(at (select {r: (med (eval (quote (bump [1 2])))) from: t by: w}) 'r) -- [1.5 0Nf 0Nf]
+hits -- 1
+(set hits 0)
+(at (select {r: (med (eval (quote (bump [])))) from: t by: w}) 'r) -- [0Nf 0Nf 0Nf]
+hits -- 1
+(set hits 0)
+(at (select {r: (med (eval (quote (bump (list))))) from: t by: w}) 'r) -- [0Nf 0Nf 0Nf]
+hits -- 1
+;; the kept rows of a where:
+(set hits 0)
+(at (select {r: (med (eval (quote (bump (list 2 3 4))))) from: t by: w where: (> v 1)}) 'r) -- [2.0 3.0 4.0]
+hits -- 1
+;; med's own error for a non-numeric element, once
+(set hits 0)
+(select {r: (med (eval (quote (bump (list 1 'a 3 4))))) from: t by: w}) !- type
+hits -- 1
+(set hits 0)
+(at (try (select {r: (med (eval (quote (bump (list 1 2 'a 4))))) from: t by: w}) (fn [e] e)) 'msg) -- "med: list elements must be numeric, got sym"
+hits -- 1
+;; an error evaluating the source is the query's, not retried
+(set hits 0)
+(try (select {r: (med (eval (quote (do (bump 1) (raise "boom"))))) from: t by: w}) (fn [e] e)) -- "boom"
+hits -- 1
+;; the full-length numeric source and an atom keep the median kernel, once
+(set hits 0)
+(at (select {r: (med (eval (quote (bump v)))) from: t by: w}) 'r) -- [1.5 3.0 4.0]
+hits -- 1
+(set hits 0)
+(at (select {r: (med (eval (quote (bump 5)))) from: t by: w}) 'r) -- [5.0 5.0 5.0]
+hits -- 1
+(at (select {r: (med v) from: t by: w}) 'r) -- [1.5 3.0 4.0]
+;; a LIST the call gives directly is one value in every group, as before
+(set hits 0)
+(at (select {r: (med (bump (list 1 2 3 4))) from: t by: w}) 'r) -- [2.5 2.5 2.5]
+hits -- 1
+;; Both declines release the source, including on a later group's error.
+(set check3190 (fn [] (do (select {r: (med (eval (quote (bump (list 1 2 3 4))))) from: t by: w}) (select {r: (med (eval (quote (bump [1 2])))) from: t by: w}) (try (select {r: (med (eval (quote (bump (list 1 2 'a 4))))) from: t by: w}) (fn [e] 0)))))
+(times 5 (check3190))
+(set hits 0)
+(set _m (.mem.ts (do (times 128 (check3190)) 0)))
+hits -- 384
+(< (abs (at _m 'net-bytes)) 4096) -- true
+(set _m 0)

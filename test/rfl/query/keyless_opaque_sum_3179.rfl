@@ -1,0 +1,67 @@
+;; @also-unfused
+;; #3179. A helper left opaque runs once on the kept table, even when empty.
+(set t (table [v] (list [1 2 3 4])))
+(set E (fn [] (do (set n (+ n 1)) (eval 5))))
+(set n 0)
+(at (select {r: (sum (E)) from: t}) 'r) -- [20]
+n -- 1
+(at (select {r: (sum (E)) k: 7 from: t}) 'r) -- [20]
+n -- 2
+(at (update {r: (sum (E)) from: t}) 'r) -- [20 20 20 20]
+n -- 3
+(at (select {r: (sum (E)) from: t where: (> v 2)}) 'r) -- [10]
+n -- 4
+(at (select {k: 7 r: (sum (E)) from: t where: (> v 2)}) 'r) -- [10]
+n -- 5
+(at (update {r: (sum (E)) from: t where: (> v 2)}) 'r) -- [0Nl 0Nl 10 10]
+n -- 6
+(at (select {r: (sum (E)) from: t where: (> v 4)}) 'r) -- [0]
+n -- 7
+(at (select {r: (sum (E)) k: 7 from: t where: (> v 4)}) 'r) -- [0]
+n -- 8
+(at (update {r: (sum (E)) from: t where: (> v 4)}) 'r) -- [0Nl 0Nl 0Nl 0Nl]
+n -- 9
+(at (select {r: (sum (E)) from: (take t 0)}) 'r) -- [0]
+n -- 10
+
+;; No probe, no replay. A returned vector is itself the input to sum.
+(set n 0)
+(set H (fn [] (do (set n (+ n 1)) (eval n))))
+(at (select {r: (sum (H)) from: t}) 'r) -- [4]
+n -- 1
+(set V (fn [] (do (set n (+ n 1)) (eval (quote (do v))))))
+(at (select {r: (sum (V)) from: t where: (> v 2)}) 'r) -- [7]
+n -- 2
+(at (select {r: (sum (V)) k: 7 from: t where: (> v 2)}) 'r) -- [7]
+n -- 3
+(set B (fn [] (do (set n (+ n 1)) (eval [8]))))
+(at (select {r: (sum (B)) from: t}) 'r) -- [8]
+n -- 4
+(at (select {r: (sum (B)) k: 7 from: t}) 'r) -- [8]
+n -- 5
+(set code (fn [e] (at e 'code)))
+(set F (fn [] (do (set n (+ n 1)) (eval (quote (med 2024.01.01))))))
+(try (select {r: (sum (F)) from: t where: (> v 4)}) code) -- 'type
+n -- 6
+(try (select {r: (sum (F)) k: 7 from: t}) code) -- 'type
+n -- 7
+
+;; The call must still be a helper after expansion.
+(set I (fn [] (sum [2 3])))
+(at (select {r: (sum (I)) k: 7 from: t}) 'r) -- [5]
+(set n 0)
+(at (select {r: (sum (E)) k: v from: t}) 'r) -- [20 20 20 20]
+n -- 1
+
+;; A rejected scalar must not fall through to the identity sum(atom).
+(set t (table [v] (list [1 2 3 4])))
+(set m 0)
+(set ES (fn [] (do (set m (+ m 1)) 'a)))
+(select {r: (sum (ES)) from: t}) !- type
+(select {r: (sum (ES)) from: t where: (> v 9)}) !- type
+m -- 2
+(set ED (fn [] (do (set m (+ m 1)) 2024.01.01)))
+(select {r: (sum (ED)) from: t}) !- type
+(set ET (fn [] (do (set m (+ m 1)) "ab")))
+(select {r: (sum (ET)) from: t}) !- type
+m -- 4

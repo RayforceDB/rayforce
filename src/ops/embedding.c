@@ -21,6 +21,7 @@
  *   SOFTWARE.
  */
 
+#include <float.h>
 #include "ops/internal.h"
 #include "lang/internal.h"
 #include "mem/sys.h"
@@ -48,24 +49,34 @@ static bool rayvec_is_numeric(ray_t* v) {
         || v->type == RAY_I32 || v->type == RAY_I64;
 }
 
+/* A coordinate as a double.  An integer null (0Ni, 0Nl) is missing, as a
+ * float null is: NaN, not its sentinel's value near -9.2e18 (#3346). */
 static double rayvec_at_f64(ray_t* v, int64_t i) {
     void* d = ray_data(v);
     switch (v->type) {
         case RAY_F32: return (double)((float*)d)[i];
         case RAY_F64: return ((double*)d)[i];
-        case RAY_I32: return (double)((int32_t*)d)[i];
-        case RAY_I64: return (double)((int64_t*)d)[i];
+        case RAY_I32: { int32_t x = ((int32_t*)d)[i]; return x == NULL_I32 ? NULL_F64 : (double)x; }
+        case RAY_I64: { int64_t x = ((int64_t*)d)[i]; return x == NULL_I64 ? NULL_F64 : (double)x; }
         default:      return 0.0;
     }
 }
 
-/* Copy a numeric vector into a float buffer.  Assumes v->len == dim. */
+/* Copy a numeric vector into a float buffer, for the HNSW index and its
+ * search.  Assumes v->len == dim. */
 static void rayvec_to_floats(ray_t* v, float* dst, int32_t dim) {
-    if (v->type == RAY_F32) {
-        memcpy(dst, ray_data(v), (size_t)dim * sizeof(float));
-        return;
+    void* d = ray_data(v);
+    switch (v->type) {
+        case RAY_F32: memcpy(dst, d, (size_t)dim * sizeof(float)); return;
+        case RAY_F64: for (int32_t i = 0; i < dim; i++) dst[i] = (float)((double*)d)[i]; return;
+        /* through double, as before: a direct I64 -> float cast rounds once,
+         * through double twice, and the index keeps the old values */
+        case RAY_I32:
+        case RAY_I64:
+            for (int32_t i = 0; i < dim; i++) dst[i] = (float)rayvec_at_f64(v, i);
+            return;
+        default:      for (int32_t i = 0; i < dim; i++) dst[i] = 0.0f; return;
     }
-    for (int32_t i = 0; i < dim; i++) dst[i] = (float)rayvec_at_f64(v, i);
 }
 
 /* Validate list of numeric vectors, set *out_dim to the common length.
@@ -106,15 +117,70 @@ static float* list_flatten_floats(ray_t* list, int32_t dim, int64_t* out_n) {
  * These are the values returned by .emb.cos-dist / .emb.inner-prod / .emb.l2-dist builtins. */
 typedef enum { MET_COS_DIST, MET_INNER_PROD, MET_L2_DIST } metric_kind_t;
 
+/* A row as emb_redo reads it: the numbers of an F32 or F64 row, or, for an
+ * integer one, the row itself (a ray_t*), element by element.  Two words, so
+ * that it goes in registers. */
+typedef struct { const void* p; int8_t type; } emb_row_t;
+
+static inline double emb_at(emb_row_t r, int64_t j) {
+    return r.type == RAY_F32 ? (double)((const float*)r.p)[j]
+         : r.type == RAY_F64 ? ((const double*)r.p)[j] : rayvec_at_f64((ray_t*)(uintptr_t)r.p, j);
+}
+
+/* Whether a sum of squares is out of the range in which it is kept: below
+ * MIN/EPSILON of the width (2^-970, 2^-103), past MAX, or NaN.  On the bits,
+ * as a sum of squares is not negative: one compare, not two. */
+static inline bool emb_out_f64(double x) {
+    uint64_t b; memcpy(&b, &x, sizeof b);
+    return b - ((uint64_t)53 << 52) > UINT64_C(0x7FEFFFFFFFFFFFFF) - ((uint64_t)53 << 52);
+}
+static inline bool emb_out_f32(float x) {
+    uint32_t b; memcpy(&b, &x, sizeof b);
+    return b - ((uint32_t)24 << 23) > UINT32_C(0x7F7FFFFF) - ((uint32_t)24 << 23);
+}
+
+static __attribute__((noinline, cold)) double emb_redo(metric_kind_t k, emb_row_t r, const emb_query_t* q);
+
+/* The cosine distance from the sums of a row: its dot with the query, its
+ * squared norm, and the query's norm.  A null coordinate on either side makes
+ * a sum NaN, and the distance is then missing, even when the other vector is
+ * all zeros; a zero vector with every coordinate present is orthogonal to
+ * everything, at 1.0.  Squares of numbers are never NaN, so a NaN norm comes
+ * from a null coordinate only, never from overflow. */
+static inline double cos_dist_of(double acc, double nn, double q_norm, double denom) {
+    if (nn != nn || q_norm != q_norm) return NULL_F64;
+    return 1.0 - (denom > 0.0 ? acc / denom : 0.0);
+}
+
 /* The distance kernels, one for each float width, in the width of the rows:
  * plain loops over two arrays, which is the shape that turns into SIMD.  Out
- * of line, so that the row loop around them is not what gets vectorized. */
-#define DEF_SCORE(SUF, T)                                                     \
-static __attribute__((noinline)) double score_##SUF(metric_kind_t k, const T* a, \
-                                                    const T* q, double q_norm, int32_t dim) { \
+ * of line, so that the row loop around them is not what gets vectorized.
+ *
+ * A sum of squares of finite numbers can overflow to infinity or lose every
+ * digit to underflow (#3345); the kernel then hands the row to emb_redo, out
+ * of line, so that row_score stays a jump to the kernel and the kernel's own
+ * path a leaf.  A sum at least MIN/EPSILON of the width, and finite, holds
+ * every term rounded to a subnormal or to zero to within a rounding of the
+ * whole, so it is kept: one compare after the loop (emb_out_*), which is all
+ * an ordinary row pays (an l2 of 0, a row equal to the query, is one pass
+ * more).  A cosine query is IN with a sum of squares at most a quarter of MAX
+ * (an eighth for floats) and at least MIN/EPSILON, scaled there once by
+ * emb_query_sums when it is not, so that a row's dot product with it can
+ * neither overflow nor lose the row's digits, and only the row's own sum
+ * sends it back.  A missing coordinate (NaN) gives null, as cos_dist_of
+ * does.  `q_mode` is the query's EMB_Q_* for the width; emb_cos_redo passes
+ * KEEP for the kernel's own answer.  No more than six integer arguments, so
+ * that on SysV x86-64 none is on the stack and row_score's call stays a
+ * jump (elsewhere, Win64, it only costs a little speed). */
+#define DEF_SCORE(SUF, T, TY)                                                 \
+static __attribute__((noinline)) double score_##SUF(metric_kind_t k, const T* a, const T* q, \
+                                                    double q_norm, int32_t dim, int q_mode, \
+                                                    const emb_query_t* qq) { \
     if (k == MET_L2_DIST) {                                                   \
         T acc = 0;                                                            \
         for (int32_t j = 0; j < dim; j++) { T d = a[j] - q[j]; acc += d * d; } \
+        if (RAY_UNLIKELY(emb_out_##SUF(acc)) && !isnan(acc))                  \
+            return emb_redo(k, (emb_row_t){ a, TY }, qq);                     \
         return sqrt((double)acc);                                             \
     }                                                                         \
     if (k == MET_INNER_PROD) {                                                \
@@ -124,59 +190,273 @@ static __attribute__((noinline)) double score_##SUF(metric_kind_t k, const T* a,
     }                                                                         \
     T acc = 0, nn = 0;                                                        \
     for (int32_t j = 0; j < dim; j++) { acc += a[j] * q[j]; nn += a[j] * a[j]; } \
+    if (RAY_UNLIKELY(emb_out_##SUF(nn)) && q_mode != EMB_Q_KEEP && !isnan(nn)) \
+        return emb_redo(k, (emb_row_t){ a, TY }, qq);                         \
     double denom = q_norm * sqrt((double)nn);                                 \
-    return 1.0 - (denom > 0.0 ? (double)acc / denom : 0.0);                   \
+    return cos_dist_of((double)acc, (double)nn, q_norm, denom);               \
 }
-DEF_SCORE(f64, double)
-DEF_SCORE(f32, float)
+DEF_SCORE(f64, double, RAY_F64)
+DEF_SCORE(f32, float,  RAY_F32)
 
-/* A query, laid out once for whatever width a row turns out to have. */
-typedef struct {
-    double* d;      /* dim doubles; owns the block the floats are in too */
-    float*  f;      /* the same as floats */
-    double  norm;
-    int32_t dim;
-} emb_query_t;
+/* hi + lo += x, the rounding of hi + x kept in lo.  Every step through a
+ * volatile, so that -fassociative-math (the release flags) cannot fold the
+ * error to 0. */
+static void emb_acc2(double* hi, double* lo, double x) {
+    volatile double s = *hi + x;
+    volatile double xb = s - *hi;
+    volatile double hb = s - xb;
+    volatile double ex = x - xb, eh = *hi - hb;
+    *lo += ex + eh;
+    *hi = s;
+}
 
-static bool emb_query_init(emb_query_t* q, ray_t* v, int32_t dim) {
+/* l2 of a row whose sum fell out of range, in one pass in doubles:
+ * each difference is squared in one of three bands, scaled into range by a
+ * power of two, which is exact (Blue's algorithm, as LAPACK's dnrm2), so that
+ * no square overflows or underflows.  The band of the largest is summed with
+ * its roundings kept, those of each difference too, as an l2 within a
+ * rounding of DBL_MAX is null or not on their account: past DBL_MAX it is
+ * infinite, and so null.  A difference that is not finite gives what the
+ * kernel's sum did: infinity, or NaN. */
+static double emb_l2_redo(emb_row_t r, const emb_query_t* q) {
+    const double TSML = 0x1p-511, TBIG = 0x1p486, SSML = 0x1p600, SBIG = 0x1p-538;
+    bool f32 = r.type == RAY_F32;
+    double sml = 0.0, med = 0.0, hi = 0.0, lo = 0.0, bad = 0.0;
+    for (int32_t j = 0; j < q->dim; j++) {
+        double a = emb_at(r, j), b = f32 ? (double)q->f[j] : q->d[j];
+        double d = fabs(a - b), y;
+        if (d < TSML) { y = d * SSML; sml += y * y; continue; }
+        if (d <= TBIG) { med += d * d; continue; }
+        /* a difference past DBL_MAX, or not a number: so is the answer */
+        if (!(d <= DBL_MAX)) { bad += d; continue; }
+        /* a - b is s + e exactly: the larger first, s - x is exact and
+         * cannot overflow (Fast2Sum), through volatiles as in emb_acc2 */
+        double x = a, w = -b;
+        if (fabs(w) > fabs(x)) { x = -b; w = a; }
+        volatile double s = x + w;
+        volatile double sx = s - x;
+        double e = w - sx;
+        y = s * SBIG;
+        double ye = e * SBIG;
+        volatile double p = y * y;
+        double pv = p;
+        emb_acc2(&hi, &lo, pv);
+        lo += fma(y, y, -pv) + 2.0 * y * ye;
+    }
+    if (bad != 0.0) return bad;
+    if (hi > 0.0) {
+        /* the middle band can matter beside the largest, the smallest cannot */
+        emb_acc2(&hi, &lo, scalbn(med, -1076));
+        double r = sqrt(hi);
+        r += (fma(-r, r, hi) + lo) / (2.0 * r);
+        return r * 0x1p538;
+    }
+    if (med > 0.0) return sml > 0.0 ? hypot(sqrt(med), sqrt(sml) * 0x1p-600) : sqrt(med);
+    return sqrt(sml) * 0x1p-600;
+}
+
+/* cosine of a row the kernel sent back: a row of zeros is at 1, which one pass
+ * finds; any other is taken again in doubles, the row and the query each
+ * scaled by a power of two to their largest, which the angle does not see. */
+static double emb_cos_redo(emb_row_t r, const emb_query_t* q) {
+    bool f32 = r.type == RAY_F32;
+    int32_t dim = q->dim;
+    double ma = 0.0;
+    for (int32_t j = 0; j < dim; j++) {
+        double a = fabs(emb_at(r, j));
+        ma = a > ma ? a : ma;
+    }
+    if (ma == 0.0) return 1.0;
+    /* infinite coordinates: the kernel's answer, as a query that is KEEP gets */
+    if (!isfinite(ma)) {
+        if (f32) return score_f32(MET_COS_DIST, (const float*)r.p, q->f, q->norm, dim, EMB_Q_KEEP, q);
+        if (r.type == RAY_F64) return score_f64(MET_COS_DIST, (const double*)r.p, q->d, q->norm, dim, EMB_Q_KEEP, q);
+    }
+    int ea = ilogb(ma), eq = ilogb(f32 ? q->big32 : q->big64);
+    double acc = 0.0, na = 0.0, nq = 0.0;
+    for (int32_t j = 0; j < dim; j++) {
+        double a = scalbn(emb_at(r, j), -ea);
+        double b = scalbn(f32 ? (double)q->f[j] : q->d[j], -eq);
+        acc += a * b; na += a * a; nq += b * b;
+    }
+    return 1.0 - acc / (sqrt(na) * sqrt(nq));
+}
+
+/* The rows the kernel sends back most often are not extreme: a row equal to
+ * the query (an l2 of 0) and a row of zeros (a cosine of 1).  Their answer is
+ * the kernel's, so before the passes above, a pass in the row's own width
+ * looks for them: in blocks of EMB_BLK, each a plain loop with no branch and
+ * a fixed count, its flags as wide as the numbers, the shape that turns into
+ * SIMD, and the first block that differs ends it, so
+ * that an extreme row pays little for it.  Not cold, so that they are
+ * compiled for speed.  Each tests exactly, not by a sum: a row whose
+ * differences are tiny but not 0 is not equal, though the sum of their
+ * squares rounds to 0, and goes on to emb_l2_redo. */
+#define EMB_BLK 32
+#define DEF_SAME(SUF, T, M)                                                   \
+static __attribute__((noinline, hot)) bool emb_same_##SUF(const T* a, const T* q, int32_t dim) { \
+    int32_t j0 = 0;                                                           \
+    for (; dim - j0 >= EMB_BLK; j0 += EMB_BLK) {                              \
+        M ne = 0;                                                             \
+        for (int32_t j = 0; j < EMB_BLK; j++) ne |= -(M)(a[j0 + j] != q[j0 + j]); \
+        if (ne) return false;                                                 \
+    }                                                                         \
+    M ne = 0;                                                                 \
+    for (int32_t j = j0; j < dim; j++) ne |= -(M)(a[j] != q[j]);              \
+    return !ne;                                                               \
+}                                                                             \
+static __attribute__((noinline, hot)) bool emb_zero_##SUF(const T* a, int32_t dim) { \
+    int32_t j0 = 0;                                                           \
+    for (; dim - j0 >= EMB_BLK; j0 += EMB_BLK) {                              \
+        M nz = 0;                                                             \
+        for (int32_t j = 0; j < EMB_BLK; j++) nz |= -(M)(a[j0 + j] != 0);     \
+        if (nz) return false;                                                 \
+    }                                                                         \
+    M nz = 0;                                                                 \
+    for (int32_t j = j0; j < dim; j++) nz |= -(M)(a[j] != 0);                 \
+    return !nz;                                                               \
+}
+DEF_SAME(f64, double, int64_t)
+DEF_SAME(f32, float,  int32_t)
+
+static __attribute__((noinline, cold)) double emb_redo(metric_kind_t k, emb_row_t r, const emb_query_t* q) {
+    if (k == MET_L2_DIST) {
+        if (r.type == RAY_F64 && emb_same_f64((const double*)r.p, q->d, q->dim)) return 0.0;
+        if (r.type == RAY_F32 && emb_same_f32((const float*)r.p, q->f, q->dim)) return 0.0;
+        return emb_l2_redo(r, q);
+    }
+    if (r.type == RAY_F64 && emb_zero_f64((const double*)r.p, q->dim)) return 1.0;
+    if (r.type == RAY_F32 && emb_zero_f32((const float*)r.p, q->dim)) return 1.0;
+    return emb_cos_redo(r, q);
+}
+
+/* Room for a query of `dim` numbers, doubles then floats, as before #3345;
+ * emb_query_sums once they are in, with the sum of their squares, which the
+ * loop filling them took on the way. */
+static bool emb_query_alloc(emb_query_t* q, int32_t dim) {
     q->d = (double*)ray_calloc_raw((size_t)(dim > 0 ? dim : 1) * (sizeof(double) + sizeof(float)));
     if (!q->d) return false;
     q->f = (float*)(void*)(q->d + dim);
+    q->cd = q->d;
+    q->cf = q->f;
+    q->cbuf = NULL;
     q->dim = dim;
+    return true;
+}
+
+/* How a cosine is taken against the query, in each width (EMB_Q_*), and a
+ * number whose power of two emb_cos_redo scales it by.  A sum of squares in
+ * range says all: its root is near enough the largest, and the kernels take
+ * the query as it is.  Only a sum out of range (a query past the width, of
+ * zeros, tiny, or with a missing coordinate) takes a pass to find the
+ * largest, once for the query, not for every row: a query of finite numbers
+ * not all zero is then scaled by a power of two to a largest in [1, 2), into
+ * a block of its own (cbuf), taken only then, which is exact but for
+ * coordinates under the width's smallest beside the largest, and which the
+ * angle does not see; l2 and the inner product keep d and f.  A NaN is in
+ * ns, though not in a largest; a sum of doubles can be 0 for doubles that
+ * are not, their largest cannot.  False, with the query dropped, when that
+ * block cannot be had. */
+static bool emb_query_sums(emb_query_t* q, double ns) {
+    int32_t dim = q->dim;
+    q->norm = sqrt(ns);
+    q->big64 = q->big32 = q->norm;
+    q->cd = q->d;
+    q->cf = q->f;
+    q->cnorm64 = q->cnorm32 = q->norm;
+    q->cos64 = q->cos32 = EMB_Q_IN;
+    bool missing = isnan(ns), s64 = false, s32 = false;
+    if (missing) q->cos64 = EMB_Q_KEEP;
+    else if (!(ns >= DBL_MIN / DBL_EPSILON && ns <= DBL_MAX / 4)) {
+        double m = 0.0;
+        for (int32_t j = 0; j < dim; j++) { double a = fabs(q->d[j]); m = a > m ? a : m; }
+        if (m == 0.0 || isinf(m)) q->cos64 = EMB_Q_KEEP;
+        else s64 = true;
+        q->big64 = m;
+    }
+    /* the floats' sum is the doubles' to within a rounding where it is in
+     * range: twice the margin, a query near the edge is looked at; past an
+     * eighth of FLT_MAX (a quarter of DBL_MAX above) a dot product with a
+     * row in range could overflow, so that is looked at too */
+    if (missing) q->cos32 = EMB_Q_KEEP;
+    else if (!(ns >= 2.0 * (FLT_MIN / FLT_EPSILON) && ns <= FLT_MAX / 8.0)) {
+        float m = 0.0f;
+        for (int32_t j = 0; j < dim; j++) { float a = fabsf(q->f[j]); m = a > m ? a : m; }
+        if (m == 0.0f || isinf(m)) q->cos32 = EMB_Q_KEEP;
+        else s32 = true;
+        q->big32 = m;
+    }
+    if (!s64 && !s32) return true;
+    /* doubles then floats, as in d */
+    q->cbuf = ray_alloc_raw((size_t)dim * (sizeof(double) + sizeof(float)));
+    if (!q->cbuf) { emb_query_drop(q); return false; }
+    if (s64) {
+        int e = ilogb(q->big64);
+        double* cd = (double*)q->cbuf, s = 0.0;
+        for (int32_t j = 0; j < dim; j++) { cd[j] = scalbn(q->d[j], -e); s += cd[j] * cd[j]; }
+        q->cd = cd;
+        q->cnorm64 = sqrt(s);
+    }
+    if (s32) {
+        int e = ilogbf((float)q->big32);
+        float* cf = (float*)(void*)((double*)q->cbuf + dim);
+        double s = 0.0;
+        for (int32_t j = 0; j < dim; j++) { cf[j] = scalbnf(q->f[j], -e); s += (double)cf[j] * cf[j]; }
+        q->cf = cf;
+        q->cnorm32 = sqrt(s);
+    }
+    return true;
+}
+
+bool emb_query_init(emb_query_t* q, ray_t* v, int32_t dim) {
+    if (!emb_query_alloc(q, dim)) return false;
     double ns = 0.0;
     for (int32_t j = 0; j < dim; j++) {
         q->d[j] = rayvec_at_f64(v, j);
         q->f[j] = (float)q->d[j];
         ns += q->d[j] * q->d[j];
     }
-    q->norm = sqrt(ns);
-    return true;
+    return emb_query_sums(q, ns);
 }
 
-static void emb_query_drop(emb_query_t* q) { if (q->d) ray_free_raw(q->d); q->d = NULL; }
+void emb_query_drop(emb_query_t* q) {
+    if (q->d) ray_free_raw(q->d);
+    if (q->cbuf) ray_free_raw(q->cbuf);
+    q->d = NULL;
+    q->cbuf = NULL;
+}
 
 /* The distance of one row from the query.  A float row is computed in its
- * own width; an integer one element by element, as doubles. */
+ * own width; an integer one element by element, as doubles.  One whose sums
+ * fell out of range is worked out again (emb_redo). */
 static double row_score(metric_kind_t k, ray_t* row, const emb_query_t* q) {
     int32_t dim = q->dim;
-    if (row->type == RAY_F32) return score_f32(k, (const float*)ray_data(row), q->f, q->norm, dim);
-    if (row->type == RAY_F64) return score_f64(k, (const double*)ray_data(row), q->d, q->norm, dim);
+    bool c = k == MET_COS_DIST;
+    if (row->type == RAY_F32)
+        return score_f32(k, (const float*)ray_data(row), c ? q->cf : q->f, c ? q->cnorm32 : q->norm, dim, q->cos32, q);
+    if (row->type == RAY_F64)
+        return score_f64(k, (const double*)ray_data(row), c ? q->cd : q->d, c ? q->cnorm64 : q->norm, dim, q->cos64, q);
     double acc = 0.0, r_norm_sq = 0.0;
     if (k == MET_L2_DIST) {
         for (int32_t j = 0; j < dim; j++) {
             double d = rayvec_at_f64(row, j) - q->d[j];
             acc += d * d;
         }
+        if (RAY_UNLIKELY(emb_out_f64(acc)) && !isnan(acc))
+            return emb_redo(k, (emb_row_t){ row, row->type }, q);
         return sqrt(acc);
     }
+    const double* qd = c ? q->cd : q->d;
     for (int32_t j = 0; j < dim; j++) {
         double a = rayvec_at_f64(row, j);
-        acc += a * q->d[j];
-        if (k == MET_COS_DIST) r_norm_sq += a * a;
+        acc += a * qd[j];
+        if (c) r_norm_sq += a * a;
     }
     if (k == MET_INNER_PROD) return acc;
-    double denom = q->norm * sqrt(r_norm_sq);
-    return 1.0 - (denom > 0.0 ? acc / denom : 0.0);
+    if (RAY_UNLIKELY(emb_out_f64(r_norm_sq)) && q->cos64 != EMB_Q_KEEP && !isnan(r_norm_sq))
+        return emb_redo(k, (emb_row_t){ row, row->type }, q);
+    double denom = q->cnorm64 * sqrt(r_norm_sq);
+    return cos_dist_of(acc, r_norm_sq, q->cnorm64, denom);
 }
 
 /* The rows of an embedding column go to the pool in runs; below this many
@@ -288,6 +568,13 @@ static ray_t* vec_binary_metric(metric_kind_t kind, ray_t* a, ray_t* b) {
                          op, (long long)a->len, (long long)b->len);
     int32_t dim = (int32_t)a->len;
 
+    /* A standalone pair has no preferred row width. Let the wider
+     * operand select the double kernel in either argument order. */
+    if (a->type == RAY_F32 && b->type != RAY_F32) {
+        ray_t* tmp = a;
+        a = b;
+        b = tmp;
+    }
     emb_query_t q;
     if (!emb_query_init(&q, b, dim)) return ray_error("oom", NULL);
     double v = row_score(kind, a, &q);
@@ -298,6 +585,91 @@ static ray_t* vec_binary_metric(metric_kind_t kind, ray_t* a, ray_t* b) {
 ray_t* ray_cos_dist_fn   (ray_t* a, ray_t* b) { return vec_binary_metric(MET_COS_DIST,   a, b); }
 ray_t* ray_inner_prod_fn (ray_t* a, ray_t* b) { return vec_binary_metric(MET_INNER_PROD, a, b); }
 ray_t* ray_l2_dist_fn    (ray_t* a, ray_t* b) { return vec_binary_metric(MET_L2_DIST,    a, b); }
+
+/* Decide whether the length of finite x rounds to DBL_MAX or overflows.
+ * The last bit of the smallest square can decide the answer. Add the
+ * squares exactly in fixed point, with bit 0 at 2^-2252, twice the lowest
+ * exponent for a 53-bit integer. The rounding limit is the square of
+ * 2^1024 - 2^970. The sum starts at 2^2048 minus that square, so reaching the
+ * limit carries into bit 2252 + 2048 = 4300. */
+static double norm_near_limit(const double* x, int64_t n, double length) {
+    uint64_t sum[68] = { [65] = 0xFFFFFFFF00000000u, [66] = 0x7FFFFF };
+    for (int64_t i = 0; i < n; i++) {
+        int e;
+        uint64_t m = (uint64_t)ldexp(frexp(fabs(x[i]), &e), DBL_MANT_DIG);
+        if (m == 0) continue;
+        unsigned __int128 sq = (unsigned __int128)m * m;
+        int bit = 2 * (e - DBL_MANT_DIG + 1126);
+        int k = bit / 64, shift = bit % 64;
+        unsigned __int128 low = (unsigned __int128)(uint64_t)sq << shift;
+        unsigned __int128 high = (sq >> 64) << shift;
+        unsigned __int128 t = (unsigned __int128)sum[k] + (uint64_t)low;
+        sum[k++] = (uint64_t)t;
+        t = (t >> 64) + sum[k] + (low >> 64) + (uint64_t)high;
+        sum[k++] = (uint64_t)t;
+        for (t = (t >> 64) + (high >> 64); t != 0; t >>= 64) {
+            t += sum[k];
+            sum[k++] = (uint64_t)t;
+        }
+        if (sum[67] >> (4300 - 67 * 64)) return INFINITY;
+    }
+
+    /* The lower midpoint of DBL_MAX is 2^1024 - 3 * 2^970. Its square
+     * with the same bias is 2^2048 - 2^1996 + 2^1943. A tie rounds to
+     * even, so it stays below DBL_MAX, as does any smaller sum. */
+    static const uint64_t lower[68] = {
+        [65] = UINT64_C(1) << 35, [66] = UINT64_MAX << 24, [67] = 0xfff
+    };
+    for (int k = 67; k >= 0; k--) {
+        if (sum[k] > lower[k]) return DBL_MAX;
+        if (sum[k] < lower[k]) break;
+    }
+    return length < DBL_MAX ? length : nextafter(DBL_MAX, 0.0);
+}
+
+static double vector_norm(ray_t* v) {
+    int64_t n = v->len;
+    double sum = 0.0;
+    /* Squares of F32 and integer values neither overflow nor underflow F64. */
+    if (v->type == RAY_F32) {
+        const float* f = (const float*)ray_data(v);
+        for (int64_t i = 0; i < n; i++) sum += (double)f[i] * (double)f[i];
+        return sqrt(sum);
+    }
+    if (v->type != RAY_F64) {
+        for (int64_t i = 0; i < n; i++) {
+            double e = rayvec_at_f64(v, i);
+            sum += e * e;
+        }
+        return sqrt(sum);
+    }
+    const double* x = (const double*)ray_data(v);
+    for (int64_t i = 0; i < n; i++) sum += x[i] * x[i];
+    /* A null stays null. Below DBL_MIN / DBL_EPSILON the squares may have
+     * lost low bits, so only a sum above it is used as is. */
+    if (isnan(sum) || (sum >= DBL_MIN / DBL_EPSILON && sum <= DBL_MAX))
+        return sqrt(sum);
+
+    /* A square can overflow or underflow even when the norm fits. Divide by
+     * the largest magnitude first. It is zero only for an all-zero vector. */
+    double peak = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        double e = fabs(x[i]);
+        peak = e > peak ? e : peak;
+    }
+    if (peak == 0.0 || isinf(peak)) return peak;
+    sum = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        double e = x[i] / peak;
+        sum += e * e;
+    }
+    double length = peak * sqrt(sum);
+    /* A sum of n rounded squares is off by at most about n + 3 roundings, and
+     * its root by half that. Closer to the limit, rounding may have picked the
+     * wrong side. */
+    if (length < DBL_MAX * (1.0 - ((double)n + 8.0) * DBL_EPSILON)) return length;
+    return norm_near_limit(x, n, length);
+}
 
 /* (norm x): x is numeric vec → F64 scalar; x is LIST of numeric vecs → F64 vector. */
 ray_t* ray_norm_fn(ray_t* x) {
@@ -312,27 +684,15 @@ ray_t* ray_norm_fn(ray_t* x) {
         if (!result || RAY_IS_ERR(result)) return ray_error("oom", NULL);
         result->len = n;
         double* out = (double*)ray_data(result);
-        for (int64_t i = 0; i < n; i++) {
-            ray_t* v = ray_list_get(x, i);
-            double s = 0.0;
-            for (int32_t j = 0; j < dim; j++) {
-                double e = rayvec_at_f64(v, j);
-                s += e * e;
-            }
-            out[i] = ray_f64_fin(sqrt(s));
-        }
+        for (int64_t i = 0; i < n; i++)
+            out[i] = ray_f64_fin(vector_norm(ray_list_get(x, i)));
         mark_f64_nonfinite_as_null(result, 0, n);
         return result;
     }
     if (!rayvec_is_numeric(x))
         return ray_error("type", "norm: expects a numeric vector (f32, f64, i32 or i64) or list thereof, got %s",
                          ray_type_name(x->type));
-    double s = 0.0;
-    for (int64_t i = 0; i < x->len; i++) {
-        double e = rayvec_at_f64(x, i);
-        s += e * e;
-    }
-    return make_f64(sqrt(s));
+    return make_f64(vector_norm(x));
 }
 
 /* Parse a metric symbol.  Accepted: 'cosine, 'l2, 'ip.  Matches the three
@@ -361,11 +721,20 @@ static bool atom_is_int(ray_t* a) {
 }
 
 /* One of the nearest so far.  Nearer is better, and of two as near, the
- * earlier row: so the answer does not depend on how the rows were shared out. */
+ * earlier row: so the answer does not depend on how the rows were shared out.
+ * A missing distance (a null coordinate, or a value out of the F64 range) is
+ * kept as +Inf, which no distance there is can be: it is worse than all of
+ * them, and missing ones go by row too.  It comes out as 0Nf. */
 typedef struct { double d; int64_t id; } knn_ent_t;
 
 static inline bool knn_worse(knn_ent_t a, knn_ent_t b) {
     return a.d > b.d || (a.d == b.d && a.id > b.id);
+}
+
+/* The heap's key for a distance: itself when finite, else +Inf (as
+ * ray_f64_fin, a compare and a select). */
+static inline double knn_key(double d) {
+    return __builtin_fabs(d) <= DBL_MAX ? d : __builtin_inf();
 }
 
 static inline void knn_sift_down(knn_ent_t* heap, int64_t hsz, int64_t j) {
@@ -431,7 +800,12 @@ static void knn_task(void* vctx, uint32_t worker, int64_t start, int64_t end) {
         /* a partition without this column, or holding something else than vectors, has no row to give */
         ray_t* row = seg && seg->type == RAY_LIST ? ray_list_get(seg, i - c->off[sg]) : NULL;
         if (!rayvec_is_numeric(row) || row->len != c->q->dim) { atomic_store(&c->bad_row, i); atomic_store(&c->bad, 1); return; }
-        knn_push(heap, &hsz, c->kk, (knn_ent_t){ sign * row_score(kind, row, c->q), i });
+        double d = sign * row_score(kind, row, c->q);
+        /* Once the heap is full, a row strictly farther than the worst kept
+         * cannot get in: skip it before making its key.  A tie goes on to
+         * compare rows; NaN and -Inf fail the test and get their key. */
+        if (hsz == c->kk && d > heap[0].d) continue;
+        knn_push(heap, &hsz, c->kk, (knn_ent_t){ knn_key(d), i });
     }
     c->sizes[start] = hsz;
 }
@@ -440,9 +814,9 @@ static void knn_task(void* vctx, uint32_t worker, int64_t start, int64_t end) {
  * k nearest of the rows of `col` (all, or the n listed in `only`) to the
  * query, into ids and dists, nearest first.  Returns how many, or one of the
  * codes below; *bad_row is then the row that is no vector of the dimension. */
-static int64_t knn_scan(ray_t* col, const int64_t* part_rows, int64_t n_parts, const int64_t* only, int64_t n,
-                        const emb_query_t* q, ray_hnsw_metric_t metric, int64_t k, int64_t* ids, double* dists,
-                        int64_t* bad_row) {
+int64_t ray_emb_knn_scan_prepared(ray_t* col, const int64_t* part_rows, int64_t n_parts,
+                                  const int64_t* only, int64_t n, const emb_query_t* q,
+                                  ray_hnsw_metric_t metric, int64_t k, int64_t* ids, double* dists, int64_t* bad_row) {
     if (k > n) k = n;
     if (k <= 0) return 0;
     /* The column as segments with the row each begins at: a list is one. */
@@ -489,7 +863,8 @@ static int64_t knn_scan(ray_t* col, const int64_t* part_rows, int64_t n_parts, c
                 knn_ent_t t = heap[0]; heap[0] = heap[i]; heap[i] = t;
                 knn_sift_down(heap, i, 0);
             }
-            for (int64_t i = 0; i < hsz; i++) { ids[i] = heap[i].id; dists[i] = heap[i].d; }
+            /* a missing distance is the one null, as in a column of distances */
+            for (int64_t i = 0; i < hsz; i++) { ids[i] = heap[i].id; dists[i] = ray_f64_fin(heap[i].d); }
             out = hsz;
         }
     }
@@ -503,14 +878,11 @@ static int64_t knn_scan(ray_t* col, const int64_t* part_rows, int64_t n_parts, c
 int64_t ray_emb_knn_scan(ray_t* col, const int64_t* part_rows, int64_t n_parts, const int64_t* only, int64_t n,
                          const float* query, int32_t dim, int metric, int64_t k, int64_t* ids, double* dists, int64_t* bad_row) {
     emb_query_t q;
-    q.d = (double*)ray_calloc_raw((size_t)(dim > 0 ? dim : 1) * (sizeof(double) + sizeof(float)));
-    if (!q.d) return RAY_EMB_KNN_OOM;
-    q.f = (float*)(void*)(q.d + dim);
-    q.dim = dim;
+    if (!emb_query_alloc(&q, dim)) return RAY_EMB_KNN_OOM;
     double ns = 0.0;
     for (int32_t j = 0; j < dim; j++) { q.f[j] = query[j]; q.d[j] = (double)query[j]; ns += q.d[j] * q.d[j]; }
-    q.norm = sqrt(ns);
-    int64_t out = knn_scan(col, part_rows, n_parts, only, n, &q, (ray_hnsw_metric_t)metric, k, ids, dists, bad_row);
+    if (!emb_query_sums(&q, ns)) return RAY_EMB_KNN_OOM;
+    int64_t out = ray_emb_knn_scan_prepared(col, part_rows, n_parts, only, n, &q, (ray_hnsw_metric_t)metric, k, ids, dists, bad_row);
     emb_query_drop(&q);
     return out;
 }
@@ -564,7 +936,7 @@ ray_t* ray_knn_fn(ray_t** args, int64_t n) {
         if (dv && !RAY_IS_ERR(dv)) ray_release(dv);
         return ray_error("oom", NULL);
     }
-    int64_t got = knn_scan(col, NULL, 0, NULL, nrows, &q, metric, k, (int64_t*)ray_data(rv), (double*)ray_data(dv), NULL);
+    int64_t got = ray_emb_knn_scan_prepared(col, NULL, 0, NULL, nrows, &q, metric, k, (int64_t*)ray_data(rv), (double*)ray_data(dv), NULL);
     emb_query_drop(&q);
     if (got < 0) {
         ray_release(rv); ray_release(dv);
@@ -574,6 +946,9 @@ ray_t* ray_knn_fn(ray_t** args, int64_t n) {
     }
     rv->len = got;
     dv->len = got;
+    /* the missing distances are the last ones, so the last tells */
+    if (got > 0 && ((double*)ray_data(dv))[got - 1] != ((double*)ray_data(dv))[got - 1])
+        dv->attrs |= RAY_ATTR_HAS_NULLS;
 
     ray_t* tbl = ray_table_new(2);
     if (!tbl || RAY_IS_ERR(tbl)) { ray_release(rv); ray_release(dv); return ray_error("oom", NULL); }
@@ -664,6 +1039,10 @@ ray_t* ray_ann_fn(ray_t** args, int64_t n) {
                          (long long)dim, (long long)args[1]->len);
     int64_t k = atom_to_i64(args[2]);
     if (k <= 0) return ray_error("domain", ".emb.ann: k must be positive, got %lld", (long long)k);
+    /* There cannot be more hits than indexed rows. Bound both the
+     * result buffers and the search width before converting k to int32. */
+    if (k > idx->n_nodes) k = idx->n_nodes;
+    if (k > INT32_MAX) return ray_error("limit", ".emb.ann: result count exceeds search width");
 
     int32_t ef = (int32_t)k;
     if (ef < HNSW_DEFAULT_EF_S) ef = HNSW_DEFAULT_EF_S;
@@ -707,6 +1086,7 @@ ray_t* ray_ann_fn(ray_t** args, int64_t n) {
     for (int64_t i = 0; i < found; i++) { rd[i] = out_ids[i]; dd[i] = out_ds[i]; }
     rv->len = found;
     dv->len = found;
+    if (found > 0 && isnan(dd[found - 1])) dv->attrs |= RAY_ATTR_HAS_NULLS;
     ray_free_raw(qbuf); ray_free_raw(out_ids); ray_free_raw(out_ds);
 
     ray_t* tbl = ray_table_new(2);

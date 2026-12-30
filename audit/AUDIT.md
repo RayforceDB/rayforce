@@ -46,7 +46,7 @@ GitHub policy/workflow files. Counts are planning estimates, not pass evidence.
 | N08 | `fuzz/README.md`, fuzz drivers, seed policy, and `Makefile` fuzz targets | Untrusted-input surfaces, sandbox restrictions, fuzz coverage, and crash-regression procedure. |
 | N09 | `RELEASE.md`, `packaging/*`, `.github/workflows/release.yml`, and `.github/release-notes.sh` | Version, release, artifact, packaging, and supported-platform contracts. |
 | N10 | `mkdocs.yml`, `docs/index.md`, and the tracked redirect/static shell files | Documentation navigation, published paths, exclusions, redirects, and site structure. |
-| N11 | `.github/workflows/{ci,nightly,version-guard,retarget-prs,pages,rayforce-audit}.yml` | Automated branch, CI, stability, documentation, and audit gates. |
+| N11 | `.github/workflows/{ci,nightly,version-guard,retarget-prs,pages}.yml` | Automated branch, CI, stability, and documentation gates. |
 | N12 | ISO C17 and the platform APIs selected by `Makefile`/`src/core/platform.h` | Language-level undefined behavior, integer/pointer rules, atomics, and declared POSIX/Windows portability. Use an exact clause or platform API contract in findings. |
 | N13 | Internal consistency | For contradictions not governed elsewhere, quote both conflicting passages as the norm and evidence. |
 

@@ -479,6 +479,22 @@ static inline double ray_i128_to_f64(int64_t hi, uint64_t lo) {
     double d = (double)h * 18446744073709551616.0 + (double)l;
     return neg ? -d : d;
 }
+/* The 128-bit total (hi, lo) divided by n (0 < n < 2^63), rounded half away
+ * from zero.  The quotient is a mean or a midpoint of int64 values, so it
+ * fits an int64: the TIMESPAN mean, to the nanosecond. */
+static inline int64_t ray_i128_div_round(int64_t hi, uint64_t lo, int64_t n) {
+    bool neg = hi < 0;
+    uint64_t mh = (uint64_t)hi, ml = lo;
+    if (neg) { ml = ~ml + 1; mh = ~mh + (ml == 0 ? 1 : 0); }
+    uint64_t un = (uint64_t)n, q = 0, r = 0;
+    for (int b = 127; b >= 0; b--) {
+        r = (r << 1) | (b >= 64 ? (mh >> (b - 64)) & 1 : (ml >> b) & 1);
+        q <<= 1;
+        if (r >= un) { r -= un; q |= 1; }
+    }
+    if (r >= un - r) q++;
+    return neg ? (int64_t)(0 - q) : (int64_t)q;
+}
 /* (hi, lo) += a * b, the 128-bit product of two int64 values: exact for
  * every pair (|a * b| < 2^126). */
 static inline void ray_i128_add_mul(int64_t* hi, uint64_t* lo, int64_t a, int64_t b) {
@@ -939,6 +955,21 @@ ray_err_t ray_index_carry_append(ray_t* src, ray_t* dst);
  * stays unindexed, as every append left it before).  Never fails the append. */
 ray_t* ray_index_append_take(ray_t* v);
 void   ray_index_append_extend(ray_t* v, ray_t* idx, int64_t n0);
+
+/* ===== An index of a vector's own, off a column file's mapping =====
+ *
+ * A column loaded by mmap carries its index in the file's mapping (the
+ * RAY_INDEX block, or only its child vectors, at mmod 1, or RAY_MARK_MMAP):
+ * a heap copy of the column borrows it without a reference, and the
+ * mapping's owner unmaps it.  ray_index_borrows_mapping says whether `idx`
+ * reads any byte of such a mapping.  ray_index_own_copy answers a
+ * sole-owned heap copy of `idx` of any kind a vector carries (HASH, with
+ * its delta; SORT, BLOOM, ZONE, CHUNK_ZONE, PART, DICT, and a marker-only
+ * NONE): its kind, markers (less RAY_MARK_MMAP), saved aux and scalars as
+ * they were, each child vector copied.  NULL on OOM, and for an index no
+ * vector carries (UKEY); `idx` is never changed. */
+bool   ray_index_borrows_mapping(ray_t* idx);
+ray_t* ray_index_own_copy(ray_t* idx);
 
 /* ===== An index kept through a write that may be undone (#2327) =====
  *

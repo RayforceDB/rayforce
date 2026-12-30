@@ -93,6 +93,32 @@ extern _Thread_local int64_t ray_plan_names_refused_for_test;
  * percentile or quantile of a membership under by: has rows to read. */
 extern int64_t ray_in_by_where_runs_for_test;
 extern int64_t ray_in_by_where_rows_for_test;   /* the rows those masks read */
+/* Test seam (query.c): the if conditions a keyless select asked over its
+ * rows, a run each, to find the arm a helper's if takes (#2342). */
+extern _Thread_local int64_t ray_if_twin_probes_for_test;
+/* Test seam (query.c): the selects whose if tests had their aggregates
+ * reduced ahead, with a pure range left out (#3161), and of those the
+ * ones whose outputs were put back as written, their tests' aggregates
+ * then reduced again. */
+extern _Thread_local int64_t ray_range_tests_bound_for_test;
+extern _Thread_local int64_t ray_range_tests_put_back_for_test;
+/* Test seam (collection.c): the ranges til made, of any length, on any
+ * route a select takes, its probes included (#3161). */
+extern _Thread_local int64_t ray_til_made_for_test;
+/* The calls written in the operands an update by: tried ahead of its `do`s
+ * (hoist_ahead_run, #3041). */
+extern _Thread_local int64_t ray_update_ahead_calls_for_test;
+/* Test seam (query.c, graph.c): the next graph an update output compiles
+ * (update_eval_on_impl) fails the allocation of its next integer zero
+ * literal (ray_const_i64), once; fired says whether it was reached.  The
+ * graph is g_zero_lit_fail_graph while it compiles. */
+void ray_update_zero_lit_fail_for_test(bool on);
+bool ray_update_zero_lit_fail_fired_for_test(void);
+extern _Thread_local const ray_graph_t* g_zero_lit_fail_graph;
+extern _Thread_local bool g_zero_lit_fail_fired;
+/* Test seam (query.c): the update outputs whose plan did not compile and
+ * went to the evaluator (update_eval_on_impl). */
+extern _Thread_local int64_t ray_update_compile_declines_for_test;
 #endif
 
 /* Test seam (DEBUG): a holistic aggregate's per-group buffers fail their
@@ -147,6 +173,8 @@ int parse_sys_int_arg(const char* s, bool nonnegative, bool core_count,
 /* Fail the first allocation in the nth temporary grouped-aggregate lowering
  * on this thread.  Zero resets/disarms both the target and allocator seam. */
 void ray_group_dag_probe_fail_set_for_test(int invocation);
+/* Fail the nth growth of the encoded query reference set. */
+extern _Thread_local int ray_query_refs_fail_for_test;
 #endif
 
 /* True if every leaf is constant or reduced to a scalar. */
@@ -372,7 +400,8 @@ static inline void write_col_i64(void* data, int64_t row, int64_t val,
     case RAY_F32: {
         uint32_t u = (uint32_t)val; memcpy((float*)data + row, &u, 4); return;
     }
-    default: /* RAY_BOOL, RAY_U8 */
+    default: /* RAY_BOOL, RAY_U8; a float key's bits (agg_f64_key_bits) */
+        if (type == RAY_F64) { memcpy((double*)data + row, &val, 8); return; }
         ((uint8_t*)data)[row] = (uint8_t)val; return;
     }
 }
@@ -1164,6 +1193,12 @@ ray_op_t* graph_alloc_node(ray_graph_t* g);
  * predicate without going through the full select planner. */
 ray_op_t* compile_expr_dag(ray_graph_t* g, ray_t* expr);
 
+/* A mixed keyless projection marks its outer reduction and, when present,
+ * the arithmetic root whose scalar result it needs (#3325).
+ * pad[0] holds OP_RUN_TYPE. Nodes start zeroed. */
+#define OP_NESTED_SPREAD(op) ((op)->pad[1])
+ray_t* select_nested_reduce(uint16_t op, ray_t* x, int64_t n);
+
 /* The rows a `where:` keeps, sampled for the distinct-count route gate
  * (query.c; exposed for the contract tests): the table rows surviving the
  * predicate among CD_GATE_WHERE_SAMPLE sampled ones in *rows, *nrows of
@@ -1379,6 +1414,8 @@ extern _Atomic(uint64_t) ray_join_prefilter_skips;
 int64_t  ray_join_par_min(void);
 void     ray_join_set_par_min(int64_t rows);
 extern _Atomic(uint64_t) ray_join_par_probes; /* count + fill dispatches */
+extern _Atomic(uint64_t) ray_join_left_lookups; /* left joins run as a lookup over distinct right keys */
+extern _Atomic(uint64_t) ray_group_if_bytes;    /* grouped sum/mean inputs (if c a b) taken as bytes */
 extern bool     ray_agg_engine_v2; /* route OP_GROUP through v2 agg engine; default ON (agg_engine.c) */
 void ray_expr_stats_init(void);
 
@@ -1796,6 +1833,8 @@ uint64_t ray_find_test_sorted_runs(bool reset);
 uint64_t ray_find_test_typed_scans(bool reset);
 /* Successful query-level narrowed-source constructions, not physical reads. */
 uint64_t ray_query_test_parted_pruned_sources(bool reset);
+/* One count normalization pass. Mark only a fresh helper call on entry. */
+ray_t* ray_query_test_count_atom(ray_t* e, ray_t* tbl, ray_t* outs, bool mark, int* changes);
 #endif
 /* exec.c test hook: later `in` conjuncts over a single-file generation-2
  * column answered by range (in_sel_single_within) since process start. */
@@ -1818,6 +1857,10 @@ void ray_query_test_cd_route(int route);
  * answers while the pool's dispatches were cancelled answers `cancel`), so a
  * test pins each stage's own check.  Disarmed by ray_test_hooks_off. */
 void ray_query_test_cancel_net_off(bool off);
+/* query.c test hook: the keyless bind (#2984) fails the nth growth of its
+ * aggregate arrays from now, past their first 64 (0 = off).  Disarmed by
+ * ray_test_hooks_off. */
+void ray_query_test_fail_bind_grow(int64_t nth);
 /* query.c test hook: the largest unordered take the rewrite's first-N pick
  * serves from its small set (CD_FIRSTN_SET_MAX); past it, every group's
  * first row is found.  Negative restores the default; disarmed by
@@ -1831,6 +1874,10 @@ void ray_query_test_part_prune(uint64_t* runs, uint64_t* pruned_parts);
 bool ray_query_test_plan_oom(void);
 /* Expressions a grouped select evaluated once per group (#1729; debug). */
 uint64_t ray_query_test_group_evals(void);
+#ifdef DEBUG
+/* Schema lookups for names discovered in grouped eval (#3184). */
+uint64_t ray_query_test_group_read_lookups(void);
+#endif
 /* outputs read as a row-aligned membership column, debug builds (#2704) */
 uint64_t ray_query_test_members_aligned(void);
 /* query.c test hook: rows of data[0, n) of `type` (BOOL, U8, I16, I32,
@@ -2004,6 +2051,11 @@ ray_t* ray_join_mask(ray_t* left_table, ray_t* right_table,
                      const int64_t* key_names, uint32_t n_keys, bool anti);
 
 /* ── group.c ── */
+/* Builtin prod over one evaluator group's operand (#3194). */
+ray_t* ray_group_prod(ray_t* input);
+/* SUM or PROD of n > 1 copies of a non-null F64. Caller owns *scratch
+ * (initially NULL), including on error, and may reuse it across groups. */
+ray_t* ray_reduce_repeat_f64(uint16_t opcode, double x, int64_t n, ray_t** scratch);
 ray_t* exec_reduction(ray_graph_t* g, ray_op_t* op, ray_t* input);
 /* Reduction `opcode` (out_type: the op's, 0 for the input's) over a bound
  * encoded source without a selection: the result exec_reduction gives over
@@ -2160,6 +2212,13 @@ ray_t* exec_group(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t group_limit)
 /* Monotonic count of streaming parted-GROUP kernel (exec_group_per_partition)
  * entries.  O(1) per query; surfaced via (.sys.mem)'s "group-perpart-runs". */
 int64_t ray_group_perpart_runs(void);
+/* Runs of the two-pass derived-key grouping that took its fused passes
+ * (ops/query.c dk2_fuse_*): (.sys.mem)'s dkey-fused-runs. */
+int64_t ray_derived_key_fused_runs(void);
+/* Runs of the partitioned dense grouping that counted its groups in place,
+ * every aggregate a COUNT (ops/agg_engine.c): (.sys.mem)'s
+ * group-count-parts-runs. */
+int64_t ray_group_count_parts_runs(void);
 /* Runs of the per-distinct-code string path (ops/string.c, sym_map_by_code)
  * that served since process start: (.sys.mem)'s sym-map-runs. */
 int64_t ray_string_sym_map_runs(void);
@@ -2168,6 +2227,64 @@ int64_t ray_string_sym_map_runs(void);
  * the result): (.sys.mem)'s sym-map-row-runs and sym-map-same-runs. */
 int64_t ray_string_sym_map_row_runs(void);
 int64_t ray_string_sym_map_same_runs(void);
+/* The like conjuncts of a filter matched straight into its selection
+ * (ray_like_sym_sel): (.sys.mem)'s like-sel-runs. */
+int64_t ray_string_like_sel_runs(void);
+/* A BOOL or I64 value of one SYM column's string evaluated once per code
+ * the rows use (ops/string.c): the plan hook (NULL: not such a value, its
+ * operators run), the same check with nothing run, and an if chain's
+ * conditions over the used codes of select_if_coded (1 served, 0 not, -1
+ * cancelled).  Runs that served and their rounds of codes: (.sys.mem)'s
+ * str-code-runs and str-code-rounds. */
+ray_t*  ray_str_code_exec(ray_graph_t* g, ray_op_t* op);
+bool    ray_str_code_ok(ray_graph_t* g, ray_op_t* op);
+int     ray_str_code_chain(ray_graph_t* g, ray_op_t* const* conds, int k, int64_t col_sym, ray_t* col,
+                           int64_t dn, const uint64_t* bits, const uint32_t* prefix, int64_t used,
+                           const uint8_t* map, uint8_t* out);
+int64_t ray_string_str_code_runs(void);
+int64_t ray_string_str_code_rounds(void);
+/* A select's values of one SYM column swept together (ops/string.c): the
+ * select opens a scope (the token restores the enclosing one at close),
+ * names its values' plans to the build — those that read the bytes of the
+ * column most of them read are evaluated in one sweep of its dictionary —
+ * and each value's own run takes its values from there.  Runs served so:
+ * (.sys.mem)'s str-code-batch-hits. */
+void*   ray_str_code_batch_open(void);
+void    ray_str_code_batch_close(void* tok);
+void    ray_str_code_batch_build(ray_graph_t* const* gs, ray_op_t* const* ops, int n);
+bool    ray_str_code_batch_candidate(ray_graph_t* g, ray_op_t* op);
+int64_t ray_string_str_code_batch_hits(void);
+/* A streamed select's values per code across its chunks (ops/string.c):
+ * the stream opens a memo of at most `room` bytes before its first chunk
+ * (the token restores the enclosing one at close, which frees it); each
+ * value's run then evaluates only the codes no earlier chunk did.  The
+ * entries evaluated and those a memo served, over all queries, and the
+ * bytes the open memos hold. */
+void*   ray_str_code_memo_open(int64_t room);
+void    ray_str_code_memo_close(void* tok);
+int64_t ray_string_str_code_evals(void);
+int64_t ray_string_str_code_memo_hits(void);
+int64_t ray_string_str_code_memo_bytes(void);
+/* The value `op` (NULL: none) is taken as a U8 by its caller when it is
+ * such a value of constants within a byte, an `if` of 0 and 1 (the caller
+ * reads the values, never the type: a grouping's key it gives back as I64,
+ * a sum or a mean); ray_str_code_narrowed: whether it was. */
+void    ray_str_code_narrow_set(const ray_op_t* op);
+bool    ray_str_code_narrowed(void);
+/* the values made so, over all queries: (.sys.mem)'s str-code-narrowed */
+int64_t ray_string_str_code_narrowed(void);
+/* The opcodes a value of ray_str_code_exec can have at its root. */
+static inline bool ray_str_code_root(uint16_t opc) {
+    switch (opc) {
+    case OP_LIKE: case OP_STRLEN: case OP_STR_FIND: case OP_ISNULL: case OP_NOT:
+    case OP_AND: case OP_OR: case OP_EQ: case OP_NE: case OP_LT: case OP_LE:
+    case OP_GT: case OP_GE: case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV:
+    case OP_IDIV: case OP_MIN2: case OP_MAX2: case OP_IF:
+        return true;
+    default:
+        return false;
+    }
+}
 /* Serial grouping invocations that used exact boxed-I64 hashing. */
 int64_t ray_group_boxed_i64_runs(void);
 /* Monotonic count of exec_group_per_partition runs that returned their
@@ -2316,6 +2433,8 @@ void ray_dict_cd_clear(void);
 /* Runtime teardown, before the heap goes: frees this thread's stash and
  * makes every other thread's stale (dropped, never freed: #865). */
 void ray_dict_cd_runtime_gone(void);
+/* Release what `require` kept (ops/builtins.c): its values and paths. */
+void ray_require_runtime_end(void);
 
 /* ── collection.c ── */
 ray_t* distinct_vec_eager(ray_t* x);
@@ -2725,6 +2844,12 @@ void ray_group_emit_filter_set(ray_group_emit_filter_t filter);
 int32_t ray_group_first_seen_set(int32_t depth);
 /* Whether the calling thread's eval depth is the armed depth. */
 bool ray_group_first_seen_active(void);
+/* Armed at a select's eval depth when a key's values are in no first-seen
+ * order (a SYM column's codes standing for a STR key): its group node takes
+ * no dense slot route, whose groups come in slot order.  -1 disarms;
+ * returns the previous depth. */
+int32_t ray_group_slot_order_off_set(int32_t depth);
+bool ray_group_slot_order_off_active(void);
 /* Hash-aggregate rows [start, end) into ht.
  *
  * When match_idx is non-NULL, the loop iterates `i` in [start, end)
@@ -2806,6 +2931,32 @@ ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
                   ray_t* src_val, ray_t* dst_val);
 ray_t* exec_k_shortest(ray_graph_t* g, ray_op_t* op,
                        ray_t* src_val, ray_t* dst_val);
+#ifdef DEBUG
+/* Test seam (traverse.c): the work k-shortest did on this thread since the
+ * test cleared it, by kind, and per kind the count that raises a cancel when
+ * the work reaches it (0: none).  Unlike ray_test_cancel_at_poll it does not
+ * need a poll there: it shows how much is still done after the cancel. */
+enum {
+    RAY_KSHORT_SEARCHES,   /* Dijkstra searches started */
+    RAY_KSHORT_POPS,       /* heap pops */
+    RAY_KSHORT_EDGES,      /* edges, counted as a run of them starts */
+    RAY_KSHORT_SETUP,      /* array and mask elements reset and weights
+                            * checked, likewise */
+    RAY_KSHORT_POOL,       /* found and pending paths scanned for a
+                            * duplicate or the cheapest or dearest, and
+                            * their nodes compared */
+    RAY_KSHORT_PREFIX,     /* found paths scanned for the root path of a
+                            * spur, and their nodes compared */
+    RAY_KSHORT_NWORK
+};
+extern _Thread_local int64_t ray_kshort_work_for_test[RAY_KSHORT_NWORK];
+/* kshort_same_paid (traverse.c), counted as RAY_KSHORT_POOL: 1 when the
+ * paths a and b visit the same len nodes, 0 when not, -1 when cancelled.
+ * *budget is the work left before the next cancel poll. */
+int ray_kshort_same_for_test(const int64_t* fwd_tgt, const int64_t* a, const int64_t* b,
+                             int64_t len, int64_t* budget);
+extern _Thread_local int64_t ray_kshort_cancel_at_for_test[RAY_KSHORT_NWORK];
+#endif
 
 /* ── pivot_exec.c ── */
 ray_t* exec_if(ray_graph_t* g, ray_op_t* op);
@@ -2878,7 +3029,37 @@ ray_t* pivot_flatten_parted(ray_t* tbl);
 ray_t* exec_flatten_parted_table(ray_t* tbl);
 ray_t* pivot_col_names(ray_t* pcol, int64_t* rows, int64_t n, ray_t* tbl);
 
-/* ── embedding_exec.c ── */
+/* ── embedding.c / rerank.c ── */
+/* How the cosine of a row of one width is to be taken against the query:
+ * EMB_Q_IN, by the kernels against cd / cf, the query scaled by a power of
+ * two when its own sum of squares is out of range in that width; KEEP, the
+ * kernel's answer stands for every row, as for a query of zeros (at 1 from
+ * all), a missing coordinate or one past the width, which no scaling helps. */
+enum { EMB_Q_IN, EMB_Q_KEEP };
+
+/* A query, laid out once for whatever width a row turns out to have;
+ * emb_query_init fills every field. */
+typedef struct emb_query {
+    double* d;      /* dim doubles; owns the block the floats are in too */
+    float*  f;      /* the same as floats */
+    double  norm;
+    double* cd;     /* the query a cosine sees in doubles: d, or d scaled into range */
+    float*  cf;     /* and in floats: f, or f scaled into range */
+    void*   cbuf;   /* the block of a scaled cd / cf, NULL when neither is */
+    double  cnorm64, cnorm32; /* the norms of cd and cf */
+    double  big64, big32; /* near the largest of d, of f: emb_cos_redo scales by its power of two */
+    uint8_t cos64, cos32; /* EMB_Q_* for rows of doubles (and integers), of floats */
+    int32_t dim;
+} emb_query_t;
+
+bool emb_query_init(emb_query_t* q, ray_t* v, int32_t dim);
+void emb_query_drop(emb_query_t* q);
+int64_t ray_emb_knn_scan_prepared(ray_t* col, const int64_t* part_rows, int64_t n_parts,
+                                  const int64_t* only, int64_t n, const emb_query_t* q,
+                                  ray_hnsw_metric_t metric, int64_t k, int64_t* ids, double* dists, int64_t* bad_row);
+/* The graph borrows the prepared query through execution. */
+ray_op_t* ray_knn_rerank_prepared(ray_graph_t* g, ray_op_t* src, int64_t col_sym,
+                                  const emb_query_t* query, int64_t k, ray_hnsw_metric_t metric);
 ray_t* exec_ann_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src);
 ray_t* exec_knn_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src);
 /* The rows idx[0, n) of `tbl`, ascending, as a flat table (ops/filter.c). */
@@ -2887,11 +3068,16 @@ ray_t* ray_table_gather_rows(ray_t* tbl, const int64_t* idx, int64_t n);
 /* ── temporal_exec.c ── */
 ray_t* exec_extract(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_date_trunc(ray_graph_t* g, ray_op_t* op);
+ray_t* exec_tz_shift(ray_graph_t* g, ray_op_t* op);
 
 /* ── string_exec.c ── */
 ray_t* exec_like(ray_graph_t* g, ray_op_t* op);
 /* Shared LIKE kernel over a STR/SYM column (see string.c); selection may be NULL. */
 ray_t* ray_like_vec(ray_t* input, ray_t* pat_v, ray_t* selection);
+/* A filter's predicate `op`, (like col pat) or (not (like col pat)) over
+ * a SYM column of g->table, as the selection refining `sel` (NULL: every
+ * row): NULL + !*all_pass for any other predicate (the BOOL path runs). */
+ray_t* exec_like_selection(ray_graph_t* g, ray_op_t* op, ray_t* sel, bool* all_pass);
 /* LIKE / ILIKE with a STR column as the pattern: row i against pattern i (#1615). */
 ray_t* ray_like_rows(ray_t* x, ray_t* pat, bool ci);
 /* Test hook: segments of a generation-2 STR column a like read by vector
@@ -2902,12 +3088,20 @@ ray_t* exec_ilike(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_string_unary(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_strlen(ray_graph_t* g, ray_op_t* op);
 void ray_sym_strlen_into(ray_t* input, ray_t* result);   /* string.c */
+/* The same into dst[0, input->len): whether a cell was null. */
+bool ray_sym_strlen_to(ray_t* input, int64_t* dst);   /* string.c */
 ray_t* exec_substr(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_replace(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_concat(ray_graph_t* g, ray_op_t* op);
 ray_t* exec_str_find(ray_graph_t* g, ray_op_t* op);
 
 /* ── exec.c ── */
+/* Save one filter's selection before compaction or reranking consumes it.
+ * The caller owns the returned reference. NULL means no selection. */
+struct ray_filter_capture {
+    ray_op_t* filter;
+    ray_t* selection;
+};
 ray_t* materialize_mapcommon(ray_t* mc);
 ray_t* materialize_mapcommon_head(ray_t* mc, int64_t n);
 ray_t* materialize_mapcommon_filter(ray_t* mc, ray_t* pred, int64_t pass_count);
@@ -3080,5 +3274,8 @@ static inline bool ray_pred_atom_type_ok(int8_t t) {
 
 /* Owned merged query dict, or NULL when nested select composition is unsafe. */
 ray_t* ray_select_merge_plan(ray_t* dict);
+
+/* Read a symbol atom, vector, or list into caller-provided runtime IDs. */
+ray_t* ray_table_read_symbols(ray_t* arg, const char* fn, int64_t* syms);
 
 #endif /* RAY_EXEC_INTERNAL_H */

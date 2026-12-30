@@ -32,9 +32,13 @@ A string column file written by the current engine stores the content hash of ev
 
 | Function | Description |
 |---|---|
-| `ray_col_save(vec, path)` | Write a vector to a column file. Handles slices, sentinel nulls, and string pools transparently. |
+| `ray_col_save(vec, path)` | Write a vector to a column file. Handles slices, sentinel nulls, and string pools transparently. A linked column's `<path>.link` sidecar is written with it, staged first as `<path>.link.tmp` (the path plus 9 bytes). If that name cannot be created, for instance because it is past the operating system's path limit (a column path of 1015 bytes or more where `PATH_MAX` is 1024, as on macOS), the save fails with `RAY_ERR_IO` and the existing column and sidecar are left unchanged. A path longer than 1019 bytes is refused the same way. |
 | `ray_col_load(path)` | Read a column file into a heap-allocated vector. The file is read entirely into memory. |
-| `ray_col_mmap(path)` | Memory-map a column file. A generation-0 file is zero-copy: the returned vector points directly into the mapped file pages. Ideal for large datasets that exceed available RAM. A compressed (generation-2) file is mapped too, but the column decodes into heap memory the first time it is read. |
+| `ray_col_mmap(path)` | Memory-map a column file. A generation-0 file is zero-copy: the returned vector points directly into the mapped file pages. Ideal for large datasets that exceed available RAM. A compressed (generation-2) file is mapped too, but the column decodes into heap memory the first time it is read. Opening a generation-2 file reads its headers and side table only: its chunk directory is read as chunks are. The extents the headers give (the file's end, its length, the side data and its entries, the index region) are held to the file's size at the open, and a chunk's directory entry when the chunk is read: a file cut short, or with a section placed outside it, fails with `corrupt`. The sections' contents are taken as written: a file damaged otherwise (power loss, bad media) is not detected; restore its root from its source or a backup, or import it again. |
+
+Staging a sidecar does not make the two renames atomic as a pair. The save replaces the column first. If the final rename to `<path>.link` fails, the save reports an error but does not roll back the new column. It tries to remove any stale sidecar file, so the new column may load without a link.
+
+Both `ray_col_load` and `ray_col_mmap` check `<path>.link` for I32 and I64 columns at any path length the filesystem can open. A missing or unreadable sidecar leaves the column unlinked. If there is not enough memory for the sidecar path, its contents, or the interned target name, the read fails with `RAY_ERR_OOM` instead: saving a seemingly unlinked column could otherwise erase its link.
 
 ```c
 // Save a vector
@@ -97,7 +101,9 @@ opens a column file for update. A process that already mounted the table
 does not notice such an edit until `.current` moves, and keeps reading what
 it mapped (see [Loading Partitioned Data](#loading-partitioned-data) below). To change a
 table, write it with `.db.splayed.set` or `.db.splayed.append`, or build a
-copy and switch to it as a whole.
+copy and switch to it as a whole. Copy, back up and restore a root as a
+whole, never a symbol file apart from its sidecars and columns (see
+[Append-Only .sym Files](#append-only-sym-files)).
 
 The table, partition and CSV entry points follow the same publication protocol.
 Indexes are built in the new generation before it is published. The CSV and
@@ -266,6 +272,10 @@ The cache holds at most 1024 partition tables per thread. GC, symbol-domain open
 
 A partition may hold fewer columns than the first one, as long as the columns it has come first in the same order with the same names and types; a column it lacks is a NULL segment for that partition. Such a ragged table reads as the flat table with typed nulls in the missing rows, wherever its rows are read: a select over it (projections, `where:`, `asc:`/`desc:`, `take:`, `by:` and aggregates), `(at table 'col)`, the standalone `take` verb, `xasc`/`xdesc`, printing and `show`, and `ser`, whose bytes equal those of the equivalent flat table. The partition-key column's row counts give the missing rows; `BOOL` and `U8`, which have no null, read as `false` and `0`. A parted column met away from its table (through `get` on a column value rather than a query) still contributes no rows for a partition that lacks it.
 
+A partition written with fewer columns holds no file for the ones it lacks. The first partition is the reference: each partition with fewer columns is compared with the first one's columns, not with the other partitions. If such a partition's `.d` names fewer columns than the first partition, but its directory (the generation `.current` names, or the table directory without one) still holds a regular file named after a missing column, the `.d` lost columns: `.db.parted.get` refuses the root with a `corrupt` error naming the partition and the column, rather than mounting that partition with fewer rows or with nulls in place of the data. Nothing on disk is changed. The check cannot detect a root whose partitions were all narrowed the same way (every `.d` naming the same columns while each directory still holds the rest), because no partition is left to compare with.
+
+A missing column's file is looked up by a path built in full, within the platform's path limit. Whether rows were lost cannot be told when that path does not fit, when the partition's generation or a column name or the `.d` cannot be read, or when the file cannot be examined (a link loop, an I/O error); each of these is an `io` error. An absent name or a dangling link is not that: it is a column not written. Only partitions with fewer columns are checked, so the lock file, metadata and unrelated files never count, and a partition with every column costs nothing extra. A later partition written without columns, a partition with zero rows and the whole schema, and a written prefix of the columns still mount as before, and a first partition without columns is still refused.
+
 !!! warning "`update` over a partitioned table materializes in memory"
     `update` on a partitioned table flattens the whole table into memory first — the parted/`MAPCOMMON` columns cannot be mutated in place — so the result is an ordinary in-memory table. It is **not** written back to the store: re-reading the root returns the original values, and the returned table loses its parted / memory-mapped identity.
 
@@ -327,16 +337,15 @@ The first write of a symbol file builds it under a temporary name and renames it
 
 A process that opens the file while another appends to it reads the symbols the header counted when it opened the file, never a count over records it cannot see. The records appended meanwhile are read at its next open of the file. An append cuts only bytes that no count covers: when the header no longer holds the count the process last read, its append fails with a `corrupt` error and leaves the file as it is.
 
-A symbol file can also be replaced at the same path, for example when another process rebuilds the root and moves it into place, or removes the file and writes it again. The next `.db.parted.get` or `.db.splayed.get` of the root then reads the new file, even while this process still holds tables read from the old one. Those tables keep the old file's symbols for as long as they live, after the old file's last link is gone too. Comparing or joining a symbol column of an old table with one of a new table matches by string. A symbol added in memory to an old table (a live `insert`) stays with that table; writing it out goes through the path's current file, as for any table. Before this change, such a mount failed with `corrupt` until every old table was released. A file is replaced when the path names another file (another inode). A file that changed in place other than by an append, and a replacement that is not a symbol file, still fail with `corrupt`. On Windows, which has no file identity here, a replaced file also still fails with `corrupt`.
+A symbol file can also be replaced at the same path, for example when another process rebuilds the root and moves it into place, or removes the file and writes it again. The next `.db.parted.get` or `.db.splayed.get` of the root then reads the new file, even while this process still holds tables read from the old one. Those tables keep the old file's symbols for as long as they live, after the old file's last link is gone too. Comparing or joining a symbol column of an old table with one of a new table matches by string. A symbol added in memory to an old table (a live `insert`) stays with that table; writing it out goes through the path's current file, as for any table. Before this change, such a mount failed with `corrupt` until every old table was released. A file is replaced when the path names another file (another inode). A new file that holds, at the same positions and byte for byte, every symbol the process holds from the old one, possibly followed by more, is taken as their growth instead, as a `.csv` import into an existing table writes it: this check reads those symbols of both files once, and only when the path names another file than the one the process read or last wrote. A file that changed in place other than by an append fails with `corrupt` when the change is one a holder sees (below), and a replacement that is not a symbol file still fails with `corrupt`. On Windows, which has no file identity here, a replaced file also still fails with `corrupt`.
 
-A symbol file changed **in place** (the same file, as `cp` over an existing file leaves it) is taken only when the change is an append. The symbols this process already read must still be there, byte for byte, whatever the lengths of the records written over them, including those in the last block of the index. Anything else fails with `corrupt`. The check compares content hashes taken when the symbols were read. It does not compare against the file's own mapping, which shows the rewritten bytes once the file has been written over. A table held while its files are overwritten in place is not supported. Its column and symbol bytes are mapped, so it may read other strings, other values or garbage until it is released. No read checks for this. To change a root that a process has mounted, write the new files elsewhere and rename them into place, as every Rayforce writer does. A held table then keeps the files it read, and the next mount reads the new ones.
+A symbol file changed **in place** (the same file, as `cp` over an existing file leaves it) is taken by a process that holds it only when the change looks like an append: the records it read must have the same offsets and lengths, and its first records (those on the header's page, held to a hash taken when it opened the file) the same bytes. Anything else it sees fails with `corrupt`. The file's own mapping shows the rewritten bytes once the file has been written over, so a rewrite in place that keeps those records and every length is not seen here, as damage from power loss or bad media is not. A table held while its files are overwritten in place is not supported. Its column and symbol bytes are mapped, so it may read other strings, other values or garbage until it is released. No read checks for this. To change a root that a process has mounted, write the new files elsewhere and rename them into place, as every Rayforce writer does. A held table then keeps the files it read, and the next mount reads the new ones.
 
-Next to a symbol file of 1 MiB or more, Rayforce keeps two cache files, never synced and rebuilt when missing:
+Next to a symbol file of 1 MiB or more, Rayforce keeps a cache file, never synced and rebuilt when missing: `<symfile>.ix`, the index of the records' offsets and lengths, so an open reads no records.
 
-- `<symfile>.ix`, the index of the records' offsets and lengths, so an open reads no records.
-- `<symfile>.ixh`, the content hash of each block of 28 records in that index, so the check above reads no records either.
+The index is used when its entry count and the end of the records it covers are the symbol file's; which file it was written for is not compared, so a root copied or restored keeps its index. An open during which the root is moved into place reads the records of the file it opened and leaves the new root's index as it is. Its header is read when the file is opened; its blocks are read as the symbols are. A damaged index is not detected by the open. Deleting `<symfile>.ix` makes the next open read the records once and write the index anew. Earlier releases also kept `<symfile>.ixh`, block hashes for the remount check; it is no longer written or read, and removing a table's index removes one left behind.
 
-Each is used only for the exact image of the symbol file it was written for: the same inode, modification and status-change times, entry count and size. An open reads the sidecar's hashes and holds them to the sum in its header, never the records. A sidecar that is missing, stale, truncated or that does not sum is never trusted, and it is never an error by itself: the open hashes the records once (about 37 ms for a 280 MB file in the page cache, 210 ms cold) and writes it anew. A bulk write (an import, a compression) takes the hashes as it writes the records, so it reads none back. An append writes into the sidecar in place: the hashes of the blocks it touched and then the header, at the cost of what was appended. When the sidecar has no room left, it is written whole to a new file renamed over it. A remount that sees the file grown holds the hashes the process opened to the sum it read: no append changes them. When they no longer sum, or the sidecar's size changed under the process, the sidecar was written over in place since the open (as a copy of a whole root over a live one does), and the remount fails with `corrupt`. A release without the sidecar keeps reading and writing `.ix` as before and leaves `.ixh` alone. After such a release appends, the next open by this one hashes the records once, and so does an open that finds a sidecar of the earlier format. Removing a table's index removes its sidecar too.
+**Copy a root whole.** A table root is copied, moved, backed up and restored as a whole. Never copy, move or replace a `.sym` apart from its `.ix` and from the column files that hold its ids: a root put together from files of different roots is not supported. Restore or import the whole root again. A deleted `.ix` is rebuilt at the next open of the symbol file, once the process has released it.
 
 The C functions below work on the runtime's global symbol table instead. `ray_sym_save` writes the whole table to a temporary file and renames it over the target, and `ray_sym_load` merges a file into the running table.
 
@@ -465,7 +474,9 @@ A compressed float column is lossless, and a `sum` or `avg` over it gives the sa
 
 A query that keeps a few rows of a compressed string column reads those cells where the file has them: the block of strings around each is not decoded, whether the block is a dictionary's codes or compressed text, and whether or not the filter also pruned partitions. Numbers and symbols are read the same way in most encodings. A point lookup such as `(select {from: t where: (== id 42) text: text})` therefore does not depend on a decoded copy of the column being kept in memory (`decode-cache-bytes` in [`(.sys.mem)`](../guides/memory.md)). What a column loads once, on its first read, it still loads once: a string dictionary or the table its compressed text is decoded with. A query that keeps many rows of a block decodes the block.
 
-A `select` whose `take:` keeps the first rows, up to 65 536 of them, with no `where:`, `by:`, `asc:` or `desc:`, reads from a compressed column, single-file or parted, only the vectors those rows lie in, when those rows decoded fit in 2 MiB with a string column's texts: `(select {from: t take: 10})` decodes none of the rest and leaves no decoded copy of the whole column behind. The rows it decoded stay with the column, and a later `take:` of as many rows or fewer copies from them without decoding again. Rows past 2 MiB (about 2 000 texts of 1 KB) are read as a whole decode of the column, as any read of it is: that decode is kept under the same rules, and a later `take:` of any length copies from it. Whether the rows fit is estimated from the column's size before it is read, and the read stops at 2 MiB, the rows with their texts counted as they are kept, whatever the estimate said: rows wider than the column's mean, or a few distinct long texts a dictionary stores once and the rows repeat, are found past 2 MiB as they are read, what was read is dropped, and the take reads the whole decode, as do later takes of as many rows. They count as a kept decode does: in `decode-cache-bytes` of `(.sys.mem)` and in the table's `.mem.objsize`, dropped at a statement boundary when the kept decodes pass a quarter of the anon watermark, dropped when a whole decode of the column is kept, and freed with the column. A negative `take:` (the last rows) or a longer one reads the column whole, as before; a `where:` with a `take:` already reads only the rows it keeps.
+A `select` whose `take:` keeps the first rows, up to 65 536 of them, with no `where:`, `by:`, `asc:` or `desc:`, reads from a compressed column, single-file or parted, only the vectors those rows lie in, when those rows decoded fit in 2 MiB with a string column's texts: `(select {from: t take: 10})` decodes none of the rest and leaves no decoded copy of the whole column behind. The rows it decoded stay with the column, and a later `take:` of as many rows or fewer copies from them without decoding again. Rows past 2 MiB (about 2 000 texts of 1 KB) are read as a whole decode of the column, as any read of it is: that decode is kept under the same rules, and a later `take:` of any length copies from it. Whether the rows fit is estimated from the column's size before it is read, and the read stops at 2 MiB, the rows with their texts counted as they are kept, whatever the estimate said: rows wider than the column's mean, or a few distinct long texts a dictionary stores once and the rows repeat, are found past 2 MiB as they are read, what was read is dropped, and the take reads the whole decode, as do later takes of as many rows. They count as a kept decode does: in `decode-cache-bytes` of `(.sys.mem)` and in the table's `.mem.objsize`, dropped at a statement boundary when the kept decodes pass an eighth of the anon watermark, dropped when a whole decode of the column is kept, and freed with the column. A negative `take:` (the last rows) or a longer one reads the column whole, as before; a `where:` with a `take:` already reads only the rows it keeps.
+
+On a compressed parted table, a grouped projection such as `(select {r: v from: t by: [g keep]})` without a `where:` decodes only the columns it reads, even when the table or its added group aliases span more than 256 columns. A dynamic lookup such as `(eval (quote v))` can still require decoding every column.
 
 A `where:` the planner does not compile, such as an equality on a GUID column, is evaluated over the columns it names, and of a compressed parted table only those are decoded. A symbol literal in it, `'ZZ` compared with a symbol column or the `'GUID` of `(as 'GUID "…")`, adds at most the column of its name, since inside a query a quoted name of a column reads that column, and adds nothing when no column has its name. A `where:` that can reach a column by a name computed at run time (`eval`, a helper function, a table read by name) decodes every column, as before.
 
@@ -540,6 +551,15 @@ For every table present in **any** partition, ensures **every** partition has it
 (count (.db.parted.get "db" 'news))     ; unchanged
 ```
 
+### `.db.parted.append` — Append Rows to a Partition on Disk
+
+Appends a table's rows to the partition of a given key: the last partition grows (a new generation of it, published by its `.current`), a strictly later key makes a new partition (built in a dot directory of the root and renamed into place, with an empty copy of the last partition's other tables), and an earlier key is refused before anything is written, as a parted `insert` refuses it. The root's partition-key type and its directory spelling are kept, symbols go to the root's `.sym`, and appends to one root are serialized by the root's `.parted.lock`. A table already mounted keeps its rows; mount it again to see the new ones. See [`.db.parted.append`](../namespaces/db.md#db-parted-append).
+
+```lisp
+(.db.parted.append "db" 'trades 2024.01.16 (table [sym price qty] (list ['AAPL] [151.0] [10])))
+(count (.db.parted.get "db" 'trades))   ; the rows on disk, the new ones included
+```
+
 ## Symbol Table Management
 
 Symbol tables are persisted automatically when you use `.db.splayed.set`. A `.sym` file is written into the table directory containing all interned symbol strings. When loading with `.db.splayed.get` or `.db.parted.get`, the symbol table is loaded first so that symbol columns decode correctly.
@@ -611,6 +631,43 @@ generation-2 storage, or save the column without its index
 (`.idx.drop`). Hash indexes on other column types, including one an
 append extended, keep the format older readers read. Existing column
 tags and format generations retain their meanings.
+
+## Compressed GUID columns
+
+`{compress: true}` stores each 1024-row vector of a GUID column in one of
+three encodings, which `.idx.info` reports under `enc`:
+
+- `const`: every row holds the same value, or every row is null.
+- `guid_dict`: a table of the vector's distinct GUIDs, in the order they
+  first occur, and a code per row into it ([#2207](https://github.com/RayforceDB/rayforce/issues/2207)).
+  The null GUID is an entry like any other value. The codes are stored
+  raw, bit-packed or as runs, whichever is smallest. A vector uses this
+  encoding when it is at most 7/8 of `raw` (the gain every encoding needs)
+  and has at least 64 rows; a shorter vector, only ever a column's last,
+  stays `raw` or `const`.
+- `raw`: 16 bytes a row.
+
+A column of ids that repeat, such as order ids on the rows of each order,
+therefore shrinks with its repeats: 102 400 rows with 10 rows per id take
+about a seventh of the plain column in runs of 10, and about a quarter
+interleaved. Random, unique GUIDs stay `raw` and vectors of one value stay
+`const`, at the same size as before.
+
+The format of a column file says which readers can read it. A GUID column
+with at least one `guid_dict` vector is written with header version 2.
+Every other compressed column is written with version 1, byte for byte as
+before. This build reads both versions. Readers built before `guid_dict`
+read only version 1. They refuse a table with a version-2 column with
+`version`, naming the column (`column 'g' failed to load: generation-2
+header version 2`), instead of returning wrong GUIDs. An append encodes
+the column again, so appending repeated GUIDs to a version-1 column can
+make it version 2. Upgrade readers before writing such columns to shared
+storage, or save the table with `{compress: false}`.
+
+A GUID vector stored with an encoding other than these three, or with a
+body shorter than its encoding needs, fails with `corrupt`, naming the
+column, and returns no data. The same applies to a `guid_dict` vector in a
+version-1 file.
 
 ## Float infinity compatibility
 

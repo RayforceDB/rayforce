@@ -1,0 +1,75 @@
+;; An update with by: and no aggregate, over (+ v N) with N a free vector of
+;; another length than a group's rows (#2729).  Each group's direct call,
+;; (g (+ [1 3] N)), raises length.  The update fell back to its per-row pass,
+;; where each row read N whole beside its one cell and the column became a
+;; list per row: [1 [6 7 8 9] ...] over two-row groups, and over groups of
+;; two and one rows a length error at 1 to 9 levels of a helper but a list
+;; per row at 10 to 14.  A taken arm, or the first condition, that reads such
+;; a vector through elementwise builtins now raises the length error of that
+;; read over the group's rows, the operand mismatch a plan raises, at every
+;; depth; an arm no row takes, a vector as long as the group, and a vector
+;; put in a list answer as before.
+(set N [4 5 6 7])
+(set N2 [10 20])
+(set N3 [4 5 6])
+(set u4 (table [v k] (list [1 2 3 4] [0 0 1 1])))
+(set u4i (table [v k] (list [1 2 3 4] [0 1 0 1])))
+(set u (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))
+(set g (fn [x] (if (> x 1) (+ x x) x)))
+(set E (fn [e] (list (at e (quote code)) (at e (quote msg)))))
+
+;; ── two two-row groups, contiguous and interleaved: length ──
+(update {r: (g (+ v N)) from: u4 by: k}) !- length
+(update {r: (g (+ v N)) from: u4i by: k}) !- length
+(update {r: (if (> v 1) (+ v N) v) from: u4 by: k}) !- length
+(update {r: (if (> v 1) (+ v N) v) from: u4i by: k}) !- length
+(update {r: (if (> v 1) (+ v [4 5 6]) v) from: u4i by: k}) !- length
+(update {r: (if (> v 1) (- (* v 2) N) v) from: u4i by: k}) !- length
+(update {r: (if (> v 1) v (+ v N)) from: u4i by: k}) !- length
+(update {r: (g (g (g (+ v N)))) from: u4i by: k}) !- length
+(try (at (update {r: (g (+ v N)) from: u4i by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4")
+(try (at (update {r: (if (> v 1) (+ v N) v) from: u4i by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4")
+;; the effect of a taken arm runs as the direct call runs it, once for the
+;; first group, which then raises the mismatch of the read, not the `do`
+(set C 0)
+(try (at (update {r: (if (> v 1) (do (set C (+ C 1)) (+ v N)) v) from: u4i by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4")
+C -- 1
+(set C 0)
+(try (at (update {a: (do (set C (+ C 1)) 1) r: (if (> v 1) (+ v N) v) from: u4i by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4")
+C -- 1
+;; a try around the if answers every row
+(at (update {r: (try (if (> v 1) (+ v N) v) (fn [e] -1)) from: u4i by: k}) 'r) -- [-1 -1 -1 -1]
+
+;; ── groups of two and one rows: the same mismatch at every depth ──
+(try (at (update {r: (g (+ v N3)) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+;; past 9 levels of g the plan stops at its node limit and the per-row pass
+;; finds the read, in an arm or in the condition of the inlined g; its
+;; mismatch is the answer, not the limit (2 and 3 at 1 to 16 levels)
+(try (at (update {r: (if (> v 1) (+ v [1 2 3]) (g (g (g (g (g (g (g (g (g (g (+ v N2)))))))))))) from: u4i by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (if (> v 1) (g (+ v [1 2 3])) (g (g (g (g (g (g (g (g (g (g (+ v N2)))))))))))) from: u4i by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+;; any other error the per-row pass raises still gives way to that limit
+(try (at (update {r: (+ (g (g (g (g (g (g (g (g (g (g (+ v N2))))))))))) 'a) from: u4i by: k}) 'r) E) -- (list 'limit "query plan holds more than 4194304 nodes")
+(try (at (update {r: (if (> v 1) [1 2 3] (g (g (g (g (g (g (g (g (g (g (+ v N2)))))))))))) from: u4i by: k}) 'r) E) -- (list 'limit "query plan holds more than 4194304 nodes")
+
+;; ── controls: answers as before ──
+;; an arm no row takes
+(at (update {r: (if (> v 10) (+ v N) v) from: u4i by: k}) 'r) -- [1 2 3 4]
+(set C 0)
+(at (update {r: (if (> v 10) (do (set C (+ C 1)) (+ v N)) v) from: u4i by: k}) 'r) -- [1 2 3 4]
+C -- 0
+;; a vector as long as each group
+(at (update {r: (if (> v 1) (+ v N2) v) from: u4i by: k}) 'r) -- [1 12 23 24]
+(at (update {r: (g (+ v N2)) from: u4i by: k}) 'r) -- [22 24 46 48]
+(at (update {r: (g (+ v N2)) from: u4 by: k}) 'r) -- [22 44 26 48]
+;; a list or a vector per row, as the arm writes it
+(at (update {r: (if (> v 1) (list v N) v) from: u4i by: k}) 'r) -- (list 1 (list 2 [4 5 6 7]) (list 3 [4 5 6 7]) (list 4 [4 5 6 7]))
+(at (update {r: (if (> v 1) (enlist v) v) from: u4i by: k}) 'r) -- (list 1 [2] [3] [4])
+;; a vector as long as the table, keyless and under where:
+(at (update {r: (if (> v 1) (+ v N) v) from: u4}) 'r) -- [1 7 9 11]
+(at (update {r: (if (> v 1) (+ v N) v) from: u4 where: (> v 1)}) 'r) -- [0Nl 7 9 11]
+(at (update {r: (g (+ v N)) from: u4 where: (> v 1)}) 'r) -- [0Nl 14 18 22]
+;; one of another length, keyless and under where:
+(update {r: (if (> v 1) (+ v N3) v) from: u4}) !- length
+(update {r: (if (> v 1) (+ v N3) v) from: u4 where: (> v 3)}) !- length
+;; select by: reads the expression per group, as before
+(at (select {r: (if (> v 1) (+ v N) v) from: u4 by: k}) 'r) -- (list [1 7] [9 11])

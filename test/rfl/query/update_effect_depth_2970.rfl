@@ -1,0 +1,20 @@
+;; The global-vector scans must accept an otherwise valid deep update,
+;; even when there is no vector to bind. Put the read under 70 additions.
+(set T (table [n] (list [1 2 3 4])))
+(set n 99)
+(set opens (str-join (take ["(+ 0 "] 70) ""))
+(set closes (str-join (take [")"] 70) ""))
+(set deep (fn [leaf] (parse (format "(update {r: (if (> n 1) (do (set tr (+ (* tr 10) n)) % % %) 0) from: T})" opens leaf closes))))
+
+;; The trace records each selected row exactly once, in order.
+(set tr 0)
+(at (eval (deep "n")) 'r) -- [0 2 3 4]
+tr -- 234
+n -- 99
+
+(set V [10 20 30 40])
+(set tr 0)
+(at (eval (deep "V")) 'r) -- [0 20 30 40]
+tr -- 234
+n -- 99
+V -- [10 20 30 40]

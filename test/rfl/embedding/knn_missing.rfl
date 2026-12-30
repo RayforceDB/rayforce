@@ -1,0 +1,188 @@
+;; A row or a query with a null coordinate has no distance: 0Nf, for every
+;; metric.  The exact search ranks every distance there is first, nearest
+;; first, then the missing ones by row, and still returns k rows when there
+;; are k.  The order does not depend on the order of the rows (#3346).
+
+;; ────────────── a missing distance never beats an exact match ──────────────
+(set vv (list [0Nf 1.0] [1.0 0.0] [2.0 0.0]))
+(.emb.l2-dist vv [1.0 0.0]) -- [0Nf 0.0 1.0]
+(at (.emb.knn vv [1.0 0.0] 1 'l2) '_rowid) -- [1]
+(at (.emb.knn vv [1.0 0.0] 2 'l2) '_rowid) -- [1 2]
+(at (.emb.knn vv [1.0 0.0] 3 'l2) '_rowid) -- [1 2 0]
+(at (.emb.knn vv [1.0 0.0] 3 'l2) '_dist) -- [0.0 1.0 0Nf]
+(nil? (at (.emb.knn vv [1.0 0.0] 3 'l2) '_dist)) -- [false false true]
+
+;; Every order of the same rows: the null row (n) is last, the others by distance.
+(set n [0Nf 1.0])
+(set a [1.0 0.0])
+(set b [2.0 0.0])
+(at (.emb.knn (list n a b) [1.0 0.0] 3 'l2) '_rowid) -- [1 2 0]
+(at (.emb.knn (list n b a) [1.0 0.0] 3 'l2) '_rowid) -- [2 1 0]
+(at (.emb.knn (list a n b) [1.0 0.0] 3 'l2) '_rowid) -- [0 2 1]
+(at (.emb.knn (list a b n) [1.0 0.0] 3 'l2) '_rowid) -- [0 1 2]
+(at (.emb.knn (list b n a) [1.0 0.0] 3 'l2) '_rowid) -- [2 0 1]
+(at (.emb.knn (list b a n) [1.0 0.0] 3 'l2) '_rowid) -- [1 0 2]
+(at (.emb.knn (list n a b) [1.0 0.0] 1 'l2) '_rowid) -- [1]
+(at (.emb.knn (list b n a) [1.0 0.0] 1 'l2) '_rowid) -- [2]
+(at (.emb.knn (list b a n) [1.0 0.0] 2 'l2) '_rowid) -- [1 0]
+
+;; ────────────── the missing distance is 0Nf under every metric ──────────────
+(at (.emb.knn vv [1.0 0.0] 3 'cosine) '_rowid) -- [1 2 0]
+(at (.emb.knn vv [1.0 0.0] 3 'cosine) '_dist) -- [0.0 0.0 0Nf]
+(at (.emb.knn vv [1.0 0.0] 3 'ip) '_rowid) -- [2 1 0]
+(at (.emb.knn vv [1.0 0.0] 3 'ip) '_dist) -- [-2.0 -1.0 0Nf]
+(nil? (at (.emb.knn vv [1.0 0.0] 3 'ip) '_dist)) -- [false false true]
+;; Rows of F32 are searched in their own width, with the same order.
+(set v32 (map (fn [r] (as 'F32 r)) vv))
+(at (.emb.knn v32 [1.0 0.0] 3 'l2) '_rowid) -- [1 2 0]
+(at (.emb.knn v32 [1.0 0.0] 3 'l2) '_dist) -- [0.0 1.0 0Nf]
+(at (.emb.knn v32 (as 'F32 [1.0 0.0]) 3 'cosine) '_dist) -- [0.0 0.0 0Nf]
+(at (.emb.knn v32 [1.0 0.0] 3 'ip) '_dist) -- [-2.0 -1.0 0Nf]
+
+;; ────────────── a null query: every distance missing, k rows by row ──────────────
+(at (.emb.knn vv [0Nf 0.0] 2 'l2) '_rowid) -- [0 1]
+(at (.emb.knn vv [0Nf 0.0] 2 'l2) '_dist) -- [0Nf 0Nf]
+(at (.emb.knn vv [0Nf 0.0] 5 'cosine) '_rowid) -- [0 1 2]
+(at (.emb.knn vv [0Nf 0.0] 5 'cosine) '_dist) -- [0Nf 0Nf 0Nf]
+(at (.emb.knn vv [0Nf 0.0] 3 'ip) '_rowid) -- [0 1 2]
+(at (.emb.knn vv [0Nf 0.0] 3 'ip) '_dist) -- [0Nf 0Nf 0Nf]
+(at (.emb.knn v32 (as 'F32 [0Nf 0.0]) 3 'l2) '_rowid) -- [0 1 2]
+;; Every row missing: k of them, by row.
+(set nn (list [0Nf 1.0] [1.0 0Nf] [0Nf 0Nf]))
+(at (.emb.knn nn [1.0 0.0] 2 'l2) '_rowid) -- [0 1]
+(at (.emb.knn nn [1.0 0.0] 3 'cosine) '_dist) -- [0Nf 0Nf 0Nf]
+
+;; ────────────── cosine with a null coordinate is missing, not orthogonal ──────────────
+(.emb.cos-dist [0Nf 1.0] [1.0 0.0]) -- 0Nf
+(.emb.cos-dist [1.0 0.0] [0Nf 1.0]) -- 0Nf
+;; even against a zero vector, on either side
+(.emb.cos-dist [0Nf 1.0] [0.0 0.0]) -- 0Nf
+(.emb.cos-dist [0.0 0.0] [0Nf 1.0]) -- 0Nf
+;; in F32, and with mixed widths in either order
+(.emb.cos-dist (as 'F32 [0Nf 1.0]) (as 'F32 [1.0 0.0])) -- 0Nf
+(.emb.cos-dist (as 'F32 [0.0 0.0]) (as 'F32 [0Nf 1.0])) -- 0Nf
+(.emb.cos-dist (as 'F32 [0Nf 1.0]) [1.0 0.0]) -- 0Nf
+(.emb.cos-dist [1.0 0.0] (as 'F32 [0Nf 1.0])) -- 0Nf
+;; a null query or integer rows: missing too
+(.emb.cos-dist [1 0] [0Nf 1.0]) -- 0Nf
+(.emb.cos-dist (list [1 0] [0 0]) [0Nf 1.0]) -- [0Nf 0Nf]
+;; the column form, in either order, F64 and F32 rows
+(.emb.cos-dist vv [1.0 0.0]) -- [0Nf 0.0 0.0]
+(.emb.cos-dist [1.0 0.0] vv) -- [0Nf 0.0 0.0]
+(.emb.cos-dist v32 [1.0 0.0]) -- [0Nf 0.0 0.0]
+(.emb.cos-dist (list [0Nf 1.0] [0.0 0.0]) [0.0 0.0]) -- [0Nf 1.0]
+(.emb.cos-dist (list (as 'F32 [0.0 0.0])) (as 'F32 [0Nf 0.0])) -- [0Nf]
+;; A zero vector with every coordinate present is still orthogonal: 1.0.
+(.emb.cos-dist [0.0 0.0] [1.0 0.0]) -- 1.0
+(.emb.cos-dist [1.0 0.0] [0.0 0.0]) -- 1.0
+(.emb.cos-dist [0.0 0.0] [0.0 0.0]) -- 1.0
+(.emb.cos-dist (as 'F32 [0.0 0.0]) (as 'F32 [1.0 0.0])) -- 1.0
+(.emb.cos-dist (list [0.0 0.0] [1.0 0.0]) [1.0 0.0]) -- [1.0 0.0]
+(.emb.cos-dist (list [0 0]) [1.0 0.0]) -- [1.0]
+;; l2 and the inner product were already missing for a null coordinate.
+(.emb.l2-dist [0Nf 1.0] [1.0 0.0]) -- 0Nf
+(.emb.inner-prod [1.0 0.0] [0Nf 1.0]) -- 0Nf
+
+;; ────────────── an integer null is missing too, not its sentinel ──────────────
+;; 0Ni and 0Nl are not numbers near -9.2e18: a row or query holding one has
+;; no distance, as with 0Nf, in every metric and in the exact search.
+(.emb.l2-dist (list [0Nl 1] [1 0] [2 0]) [1.0 0.0]) -- [0Nf 0.0 1.0]
+(.emb.l2-dist [1.0 0.0] (list [0Nl 1] [1 0] [2 0])) -- [0Nf 0.0 1.0]
+(.emb.cos-dist [0Ni 1i] [1.0 0.0]) -- 0Nf
+(.emb.cos-dist [1.0 0.0] [0Ni 1i]) -- 0Nf
+(.emb.cos-dist [0Nl 1] [0 0]) -- 0Nf
+(.emb.cos-dist (list [0Ni 1i] [0i 0i]) [1.0 0.0]) -- [0Nf 1.0]
+(.emb.inner-prod [0Nl 1] [1.0 0.0]) -- 0Nf
+(.emb.inner-prod (as 'F32 [1.0 0.0]) [0Ni 1i]) -- 0Nf
+(.emb.l2-dist (as 'F32 [1.0 0.0]) [0Nl 1]) -- 0Nf
+(set vi (list [0Nl 1] [1 0] [2 0]))
+(at (.emb.knn vi [1.0 0.0] 1 'l2) '_rowid) -- [1]
+(at (.emb.knn vi [1.0 0.0] 3 'l2) '_rowid) -- [1 2 0]
+(at (.emb.knn vi [1.0 0.0] 3 'l2) '_dist) -- [0.0 1.0 0Nf]
+(at (.emb.knn (list [0Ni 1i] [1i 0i]) [1.0 0.0] 2 'cosine) '_dist) -- [0.0 0Nf]
+(at (.emb.knn vi [1.0 0.0] 3 'ip) '_rowid) -- [2 1 0]
+;; an integer null query: every distance missing, k rows by row
+(at (.emb.knn vv [0Nl 0] 3 'l2) '_rowid) -- [0 1 2]
+(at (.emb.knn vv [0Nl 0] 3 'l2) '_dist) -- [0Nf 0Nf 0Nf]
+(at (.emb.knn v32 [0Ni 0i] 2 'cosine) '_dist) -- [0Nf 0Nf]
+;; norm reads them the same way
+(norm (list [0Nl 1] [3 4])) -- [0Nf 5.0]
+;; integers that are not null are numbers as before
+(.emb.l2-dist [3 4] [0 0]) -- 5.0
+(.emb.cos-dist [0i 0i] [1i 0i]) -- 1.0
+
+;; ────────────── a distance out of the F64 range is missing too ──────────────
+;; l2 past DBL_MAX (+inf) and a negated inner product past it (-inf, which
+;; would sort first) both rank with the null rows, by row, and show 0Nf.
+(set ov (list [1e308 0.0] [-1e308 1.0] [0Nf 0.0]))
+(.emb.l2-dist ov [-1e308 0.0]) -- [0Nf 1.0 0Nf]
+(at (.emb.knn ov [-1e308 0.0] 3 'l2) '_rowid) -- [1 0 2]
+(at (.emb.knn ov [-1e308 0.0] 3 'l2) '_dist) -- [1.0 0Nf 0Nf]
+(at (.emb.knn (list [0Nf 0.0] [1e308 0.0] [-1e308 1.0]) [-1e308 0.0] 3 'l2) '_rowid) -- [2 0 1]
+(at (.emb.knn (list [0Nf 0.0] [1e308 0.0] [-1e308 1.0]) [-1e308 0.0] 1 'l2) '_rowid) -- [2]
+(set oi (list [1e300 1e300] [0Nf 0.0] [1.0 0.0]))
+(at (.emb.knn oi [1e300 1e300] 1 'ip) '_rowid) -- [2]
+(at (.emb.knn oi [1e300 1e300] 3 'ip) '_rowid) -- [2 0 1]
+(at (.emb.knn oi [1e300 1e300] 3 'ip) '_dist) -- [-1e300 0Nf 0Nf]
+(at (.emb.knn (list [0Nf 0.0] [1e300 1e300] [1.0 0.0]) [1e300 1e300] 3 'ip) '_rowid) -- [2 0 1]
+
+;; ────────────── the HNSW index ranks integer nulls last ──────────────
+;; The exact match stays first.
+(set G (.emb.hnsw.build (list [0Nl 1] [1 0] [2 0]) 'l2))
+(at (.emb.ann G [1 0] 1) '_rowid) -- [1]
+(at (.emb.ann G [1 0] 2) '_rowid) -- [1 2]
+(set GI (.emb.hnsw.build (list [0Ni 1i] [1i 0i] [2i 0i]) 'l2))
+(at (.emb.ann GI [1i 0i] 1) '_rowid) -- [1]
+(set TH (table [id vec] (list [10 11 12] (list [0Nl 1] [1 0] [2 0]))))
+(set GH (.emb.hnsw.build (at TH 'vec) 'l2))
+(at (select {from: TH nearest: (.emb.ann GH [1 0]) take: 1}) 'id) -- [11]
+(at (select {from: TH nearest: (.emb.ann GH [1 0]) take: 2}) 'id) -- [11 12]
+;; An I64 coordinate goes into the index through double, as before: rounded
+;; straight to F32 this query would land nearer row 1.
+(set GR (.emb.hnsw.build (list [1152921504606846976 0] [1152921642045800448 0] [0Nl 0]) 'l2))
+(at (.emb.ann GR [1152921573326323713 0] 1) '_rowid) -- [0]
+;; The index's distances come out as they are, alone and under nearest:,
+;; an infinite one too: the exact search's 0Nf for it is not theirs.
+(set GF (.emb.hnsw.build (list [1.0 1.0] [2.0 1.0]) 'l2))
+(> (at (.emb.ann GF [1e200 1.0] 2) '_dist) 1e308) -- [true true]
+(set TF (table [id vec] (list [10 11] (list [1.0 1.0] [2.0 1.0]))))
+(> (at (select {d: _dist from: TF nearest: (.emb.ann GF [1e200 1.0]) take: 2}) 'd) 1e308) -- [true true]
+(nil? (at (select {d: _dist from: TF nearest: (.emb.ann GF [1e200 1.0]) take: 2}) 'd)) -- [false false]
+
+;; ────────────── nearest: in a query, with and without a filter ──────────────
+(set T (table [id vec] (list [10 11 12 13 14] (list [0Nf 1.0] [1.0 0.0] [2.0 0.0] [1.0 0Nf] [1.5 0.0]))))
+(at (select {from: T nearest: (.emb.knn vec [1.0 0.0] 'l2) take: 1}) 'id) -- [11]
+(at (select {from: T nearest: (.emb.knn vec [1.0 0.0] 'l2) take: 5}) 'id) -- [11 14 12 10 13]
+(at (select {d: _dist from: T nearest: (.emb.knn vec [1.0 0.0] 'l2) take: 5}) 'd) -- [0.0 0.5 1.0 0Nf 0Nf]
+(at (select {d: _dist from: T nearest: (.emb.knn vec [1.0 0.0] 'cosine) take: 5}) 'd) -- [0.0 0.0 0.0 0Nf 0Nf]
+(at (select {d: _dist from: T nearest: (.emb.knn vec [1.0 0.0] 'ip) take: 5}) 'd) -- [-2.0 -1.5 -1.0 0Nf 0Nf]
+(at (select {from: T where: (!= id 11) nearest: (.emb.knn vec [1.0 0.0] 'l2) take: 2}) 'id) -- [14 12]
+(at (select {from: T where: (in id [10 13 14]) nearest: (.emb.knn vec [1.0 0.0] 'l2) take: 3}) 'id) -- [14 10 13]
+(at (select {d: _dist from: T where: (in id [10 13 14]) nearest: (.emb.knn vec [1.0 0.0] 'l2) take: 3}) 'd) -- [0.5 0Nf 0Nf]
+(at (select {from: T where: (in id [13 10]) nearest: (.emb.knn vec [1.0 0.0] 'l2) take: 1}) 'id) -- [10]
+(at (select {from: T nearest: (.emb.knn vec [0Nf 0.0] 'l2) take: 3}) 'id) -- [10 11 12]
+(at (select {d: _dist from: T nearest: (.emb.knn vec [0Nf 0.0] 'l2) take: 3}) 'd) -- [0Nf 0Nf 0Nf]
+;; an integer null query is missing in nearest: too, as in .emb.knn
+(at (select {from: T nearest: (.emb.knn vec [0Nl 0] 'l2) take: 3}) 'id) -- [10 11 12]
+(at (select {d: _dist from: T nearest: (.emb.knn vec [0Nl 0] 'l2) take: 3}) 'd) -- [0Nf 0Nf 0Nf]
+(at (select {from: T where: (> id 10) nearest: (.emb.knn vec [0Ni 0i] 'cosine) take: 2}) 'id) -- [11 12]
+(at (select {d: _dist from: T where: (> id 10) nearest: (.emb.knn vec [0Ni 0i] 'cosine) take: 2}) 'd) -- [0Nf 0Nf]
+(at (select {d: _dist from: T nearest: (.emb.knn vec [0Nl 0] 'ip) take: 2}) 'd) -- [0Nf 0Nf]
+;; integers that are not null still search as numbers
+(at (select {from: T nearest: (.emb.knn vec [1 0] 'l2) take: 2}) 'id) -- [11 14]
+
+;; ────────────── a column big enough for the pool ──────────────
+;; One null row among 30000; whatever the workers, the three nearest are
+;; the three at distances 1, 2 and 3, and the whole order is the one of
+;; sorting the distances with the missing one last.
+(set V (map (fn [i] (if (== i 29078) [0Nf 0.0 0.0 0.0] (as 'F64 (concat (- 30000 i) [0 0 0])))) (til 30000)))
+(set Z [0.0 0.0 0.0 0.0])
+(set D (.emb.l2-dist V Z))
+(set F (where (not (nil? D))))
+(set ORD (concat (at F (iasc (at D F))) (where (nil? D))))
+(at (.emb.knn V Z 3 'l2) '_rowid) -- [29999 29998 29997]
+(at (.emb.knn V Z 30000 'l2) '_rowid) -- ORD
+(last (at (.emb.knn V Z 30000 'l2) '_rowid)) -- 29078
+(set TV (table [id vec] (list (til 30000) V)))
+(at (select {from: TV nearest: (.emb.knn vec Z 'l2) take: 3}) 'id) -- [29999 29998 29997]
+(at (select {from: TV where: (> id 20000) nearest: (.emb.knn vec Z 'l2) take: 3}) 'id) -- [29999 29998 29997]

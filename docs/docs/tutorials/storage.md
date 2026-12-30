@@ -335,7 +335,7 @@ Verify by reading it back:
 └─────────────────────────────────────┘
 ```
 
-Note: float values written without a fractional part (e.g. `280.0`) may be read back as `i64` since the CSV reader infers the narrowest fitting type. Use splayed tables when exact type preservation matters.
+Note: `.csv.write` writes whole float values with a `.0` (`280.0`), so they are read back as `f64`. A file written by an older version or another tool may have `280`, which is inferred as `i64`; pass the column types to read it as `f64`. Use splayed tables when exact type preservation matters.
 
 ## 8. Complete Example
 

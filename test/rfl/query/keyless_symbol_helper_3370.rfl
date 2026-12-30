@@ -1,0 +1,504 @@
+;; @also-unfused
+;; #3370. A named helper's literal symbol stands for each retained row.
+(set t (table [v] (list [1 2 3 4])))
+(set e (take t 0))
+(set P0 (fn [] 'abc))
+(set nullsym (as 'SYM (list "")))
+
+;; The core get reads the dictionary just like at. Check both retained heights.
+(set D {x: 2})
+(at (select {r: (count (P0)) from: t where: (> v (get D 'x))}) 'r) -- [2]
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (get D 'x))})) -- (list [2] [7])
+(at (select {r: (+ 0 (count (P0))) from: t where: (> v (get D 'x))}) 'r) -- [2]
+(value (select {r: (first (P0)) k: 7 from: t where: (> v (get D 'x))})) -- (list [abc] [7])
+(value (select {r: (min (P0)) k: 7 from: t where: (> v (get D 'x))})) -- (list [abc] [7])
+(at (select {r: (== (min (P0)) 'abc) from: t where: (> v (get D 'x))}) 'r) -- [true]
+(set D {x: 9})
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (get D 'x))})) -- (list [0] [7])
+(at (select {r: (+ 0 (count (P0))) from: t where: (> v (get D 'x))}) 'r) -- [0]
+(value (select {r: (first (P0)) k: 7 from: t where: (> v (get D 'x))})) -- (list nullsym [7])
+(value (select {r: (min (P0)) k: 7 from: t where: (> v (get D 'x))})) -- (list nullsym [7])
+(at (select {r: (== (first (P0)) 'abc) from: t where: (> v (get D 'x))}) 'r) -- [false]
+
+;; A helper whose body is a pure get, named or written inline, sets no name.
+(set K (fn [] (get {x: 2} 'x)))
+(set K9 (fn [] (get {x: 9} 'x)))
+(at (select {r: (count (P0)) from: t where: (> v (K))}) 'r) -- [2]
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (K))})) -- (list [2] [7])
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (get {x: 2} 'x))})) -- (list [2] [7])
+(value (select {r: (+ 0 (count (P0))) k: 7 from: t where: (> v (K))})) -- (list [2] [7])
+(value (select {r: (first (P0)) k: 7 from: t where: (> v (K))})) -- (list [abc] [7])
+(value (select {r: (min (P0)) k: 7 from: t where: (> v (K))})) -- (list [abc] [7])
+(value (select {r: (== (min (P0)) 'abc) k: 7 from: t where: (> v (K))})) -- (list [true] [7])
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (K9))})) -- (list [0] [7])
+(value (select {r: (first (P0)) k: 7 from: t where: (> v (K9))})) -- (list nullsym [7])
+(value (select {r: (min (P0)) k: 7 from: t where: (> v (K9))})) -- (list nullsym [7])
+(value (select {r: (== (first (P0)) 'abc) k: 7 from: t where: (> v (K9))})) -- (list [false] [7])
+(value (select {r: (count (P0)) k: 7 from: e where: (> v (K))})) -- (list [0] [7])
+;; A helper beside its get, a parameter or a local named get can still set P0.
+(set calls 0)
+(set KX (fn [] (do (set calls (+ calls 1)) (set P0 (fn [] 'xyz)) (get {x: 2} 'x))))
+(at (select {r: (first (P0)) from: t where: (> v (KX))}) 'r) -- [xyz]
+calls -- 1
+(set KF (fn [] (do (set P0 (fn [] (raise 42))) (get {x: 2} 'x))))
+(set P0 (fn [] 'abc))
+(try (at (select {r: (first (P0)) k: 7 from: t where: (> v (KF))}) 'r) neg) -- -42
+(set P0 (fn [] 'abc))
+(set KG (fn [get] (get {x: 2} 'x)))
+(at (select {r: (first (P0)) k: 7 from: t where: (> v (KG (fn [d k] (do (set P0 (fn [] 'xyz)) 2))))}) 'r) -- [xyz]
+(set P0 (fn [] 'abc))
+(set KL (fn [] (do (let get (fn [d k] (do (set P0 (fn [] 'xyz)) 2))) (get {x: 2} 'x))))
+(first (at (select {r: (first (P0)) k: 7 from: t where: (> v (KL))}) 'r)) -- 'xyz
+(set P0 (fn [] 'abc))
+
+;; An operand or a replacement for get can still change P0 before it runs.
+(set calls 0)
+(set change (fn [] (do (set calls (+ calls 1)) (set P0 (fn [] 'xyz)) 'x)))
+(set D {x: 2})
+(at (select {r: (first (P0)) from: t where: (> v (get D (change)))}) 'r) -- [xyz]
+calls -- 1
+(set P0 (fn [] 'abc))
+(set savedGet get)
+(set get (fn [d key] (do (change) 2)))
+(at (select {r: (min (P0)) from: t where: (> v (get D 'x))}) 'r) -- [xyz]
+calls -- 2
+(set get savedGet)
+(set P0 (fn [] 'abc))
+
+;; A remove makes a new value and a nested select in a helper sets no name
+;; of its own: both filters keep two rows, and the fix still applies.
+(set D {x: 2 y: 3})
+(set nested (fn [] (count (select {from: t take: 2}))))
+(at (select {r: (count (P0)) from: t where: (> v (at (remove D 'y) 'x))}) 'r) -- [2]
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (at (remove D 'y) 'x))})) -- (list [2] [7])
+(at (select {r: (+ 0 (count (P0))) from: t where: (> v (at (remove D 'y) 'x))}) 'r) -- [2]
+(value (select {r: (first (P0)) k: 7 from: t where: (> v (at (remove D 'y) 'x))})) -- (list [abc] [7])
+(value (select {r: (min (P0)) k: 7 from: t where: (> v (at (remove D 'y) 'x))})) -- (list [abc] [7])
+(value (select {r: (== (min (P0)) 'abc) k: 7 from: t where: (> v (at (remove D 'y) 'x))})) -- (list [true] [7])
+(at (select {r: (count (P0)) from: t where: (> v (nested))}) 'r) -- [2]
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (nested))})) -- (list [2] [7])
+(at (select {r: (+ 0 (count (P0))) from: t where: (> v (nested))}) 'r) -- [2]
+(value (select {r: (first (P0)) k: 7 from: t where: (> v (nested))})) -- (list [abc] [7])
+(value (select {r: (min (P0)) k: 7 from: t where: (> v (nested))})) -- (list [abc] [7])
+(value (select {r: (== (first (P0)) 'abc) k: 7 from: t where: (> v (nested))})) -- (list [true] [7])
+(set nested4 (fn [] (count (select {from: t}))))
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (nested4))})) -- (list [0] [7])
+(value (select {r: (first (P0)) k: 7 from: t where: (> v (nested4))})) -- (list nullsym [7])
+(value (select {r: (count (P0)) k: 7 from: e where: (> v (nested))})) -- (list [0] [7])
+;; Their operands, and clauses of the nested select, can still set P0.
+(set calls 0)
+(set changeD (fn [] (do (set calls (+ calls 1)) (set P0 (fn [] 'xyz)) D)))
+(at (select {r: (first (P0)) from: t where: (> v (at (remove (changeD) 'y) 'x))}) 'r) -- [xyz]
+calls -- 1
+(set P0 (fn [] 'abc))
+(set nestedW (fn [] (count (select {from: t where: (replaceP0) take: 2}))))
+(set replaceP0 (fn [] (do (set calls (+ calls 1)) (set P0 (fn [] 'xyz)) true)))
+(at (select {r: (first (P0)) from: t where: (> v (nestedW))}) 'r) -- [xyz]
+calls -- 2
+(set P0 (fn [] 'abc))
+(set nestedF (fn [] (count (select {from: t by: {g: (replaceP0)}}))))
+(at (select {r: (min (P0)) from: t where: (> v (nestedF))}) 'r) -- [xyz]
+(set P0 (fn [] 'abc))
+(set failNested (fn [] (count (select {from: t where: (do (set P0 (fn [] (raise 42))) true)}))))
+(try (at (select {r: (count (P0)) k: 7 from: t where: (> v (failNested))}) 'r) neg) -- -42
+(set P0 (fn [] 'abc))
+(set KS (fn [select] (count (select {from: t take: 2}))))
+(at (select {r: (first (P0)) from: t where: (> v (KS (fn [d] (do (set P0 (fn [] 'xyz)) [1 2]))))}) 'r) -- [xyz]
+(set P0 (fn [] 'abc))
+
+(set wrap (fn [n s] (format "% % %" (str-join (take ["(+ 0 "] n) "") s (str-join (take [")"] n) ""))))
+;; parse and resolve read their operand and set no name: one row beside
+;; k: 7, alone and wrapped, kept rows and none.
+(set threshold 2)
+(at (select {r: (count (P0)) from: t where: (> v (parse "2"))}) 'r) -- [2]
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (parse "2"))})) -- (list [2] [7])
+(value (select {r: (+ 0 (count (P0))) k: 7 from: t where: (> v (parse "2"))})) -- (list [2] [7])
+(value (select {r: (first (P0)) k: 7 from: t where: (> v (parse "2"))})) -- (list [abc] [7])
+(value (select {r: (min (P0)) k: 7 from: t where: (> v (parse "2"))})) -- (list [abc] [7])
+(value (select {r: (== (first (P0)) 'abc) k: 7 from: t where: (> v (parse "2"))})) -- (list [true] [7])
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (parse "9"))})) -- (list [0] [7])
+(value (select {r: (+ 0 (count (P0))) k: 7 from: t where: (> v (parse "9"))})) -- (list [0] [7])
+(value (select {r: (min (P0)) k: 7 from: t where: (> v (parse "9"))})) -- (list nullsym [7])
+(value (select {r: (== (min (P0)) 'abc) k: 7 from: t where: (> v (parse "9"))})) -- (list [false] [7])
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (resolve 'threshold))})) -- (list [2] [7])
+(value (select {r: (first (P0)) k: 7 from: t where: (> v (resolve 'threshold))})) -- (list [abc] [7])
+(set RT (fn [] (resolve 'threshold)))
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (RT))})) -- (list [2] [7])
+(value (select {r: (count (P0)) k: 7 from: e where: (> v (parse "2"))})) -- (list [0] [7])
+;; Their operands can still set P0.
+(at (select {r: (first (P0)) k: 7 from: t where: (> v (parse (do (set P0 (fn [] 'xyz)) "2")))}) 'r) -- [xyz]
+(set P0 (fn [] 'abc))
+(at (select {r: (first (P0)) k: 7 from: t where: (> v (resolve (do (set P0 (fn [] 'xyz)) 'threshold)))}) 'r) -- [xyz]
+(set P0 (fn [] 'abc))
+
+;; A pure filter helper with deeply nested arithmetic.
+(set deepH (fn [n] (eval (parse (format "(fn [] %)" (wrap n "2"))))))
+(set F (deepH 20))
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (F))})) -- (list [2] [7])
+(value (select {r: (first (P0)) k: 7 from: t where: (> v (F))})) -- (list [abc] [7])
+(set F (deepH 60))
+(value (select {r: (min (P0)) k: 7 from: t where: (> v (F))})) -- (list [abc] [7])
+;; A write that deep is still seen.
+(set F (eval (parse (format "(fn [] %)" (wrap 30 "(do (set P0 (fn [] 'xyz)) 2)")))))
+(at (select {r: (first (P0)) k: 7 from: t where: (> v (F))}) 'r) -- [xyz]
+(set P0 (fn [] 'abc))
+
+;; Deep arithmetic in the output and the pending filter, as (count 'abc).
+(set deepCount (fn [n] (eval (parse (format "(at (select {r: % from: t}) 'r)" (wrap n "(count (P0))"))))))
+(deepCount 31) -- [4]
+(deepCount 32) -- [4]
+(deepCount 64) -- [4]
+(set deepFilter (fn [n] (eval (parse (format "(value (select {r: (count (P0)) k: 7 from: t where: (> v %)}))" (wrap n "2"))))))
+(deepFilter 32) -- (list [2] [7])
+(deepFilter 33) -- (list [2] [7])
+
+;; Past 32 levels a number helper keeps its route: the filter's rebinding of
+;; H, a raise or a new value, is still seen (#3321 scope unchanged).
+(set H (fn [] 5))
+(set failH (fn [] (do (set H (fn [] (raise 42))) true)))
+(set sixH (fn [] (do (set H (fn [] 6)) true)))
+(set deepSum (fn [n k w] (eval (parse (format "(value (select {r: % % from: t where: (%)}))" (wrap n "(sum (H))") k w)))))
+(try (deepSum 33 "k: 7" "failH") neg) -- -42
+(set H (fn [] 5))
+(try (deepSum 40 "k: 7" "failH") neg) -- -42
+(set H (fn [] 5))
+(try (deepSum 33 "" "failH") neg) -- -42
+(set H (fn [] 5))
+(deepSum 33 "" "sixH") -- (list [6 6 6 6])
+(set H (fn [] 5))
+(deepSum 40 "k: 7" "sixH") -- (list [6 6 6 6] [7 7 7 7])
+(set H (fn [] 5))
+
+;; One shared count expression, used twice at each level.
+(set twice (fn [expr i] (list (as 'SYMBOL "+") expr expr)))
+(set shared (fold twice (parse "(count (P0))") (til 6)))
+(value (eval (list 'select (dict ['r 'k 'from] (list shared 7 t))))) -- (list [256] [7])
+
+;; A nested select in the filter runs once, with its clauses and source.
+(at (select {r: (count (P0)) from: t where: (> v (count (select {from: t take: 2})))}) 'r) -- [2]
+(value (select {r: (count (P0)) k: 7 from: t where: (> v (count (select {from: t take: 2})))})) -- (list [2] [7])
+(at (select {r: (+ 0 (count (P0))) from: t where: (> v (count (select {from: t take: 2})))}) 'r) -- [2]
+(value (select {r: (first (P0)) k: 7 from: t where: (> v (count (select {from: t where: (> v 2)})))})) -- (list [abc] [7])
+(at (select {r: (== (min (P0)) 'abc) from: t where: (> v (count (select {from: t take: 2})))}) 'r) -- [true]
+(value (select {r: (min (P0)) k: 7 from: t where: (> v (count (select {from: t})))})) -- (list nullsym [7])
+(value (select {r: (first (P0)) k: 7 from: e where: (> v (count (select {from: t take: 2})))})) -- (list nullsym [7])
+
+(set calls 0)
+(set replaceP (fn [] (do (set calls (+ calls 1)) (set P0 (fn [] 'xyz)) true)))
+(at (select {r: (first (P0)) from: t where: (> v (count (select {from: t where: (replaceP) take: 2})))}) 'r) -- [xyz]
+calls -- 1
+(set P0 (fn [] 'abc))
+
+;; The inner source is still pending. Its replacement must raise once.
+(set calls 0)
+(set failSource (fn [] (do (set calls (+ calls 1)) (set P0 (fn [] (raise 42))) t)))
+(try (at (select {r: (min (P0)) from: t where: (> v (count (select {from: (failSource) take: 2})))}) 'r) neg) -- -42
+calls -- 1
+(set P0 (fn [] 'abc))
+
+;; The source has already run. A nested select cannot rebind P0 later.
+(at (select {r: (count (P0)) from: (select {from: t where: (> v 2)})}) 'r) -- [2]
+(value (select {r: (count (P0)) k: 7 from: (select {from: t where: (> v 2)})})) -- (list [2] [7])
+(at (select {r: (+ 0 (count (P0))) from: (select {from: t where: (> v 2)})}) 'r) -- [2]
+(value (select {r: (first (P0)) k: 7 from: (select {from: t where: (> v 9)})})) -- (list nullsym [7])
+(value (select {r: (min (P0)) k: 7 from: (select {from: t where: (> v 9)})})) -- (list nullsym [7])
+
+;; A binding installed by from: is seen, and the source runs once.
+(set calls 0)
+(set source (fn [] (do (set calls (+ calls 1)) (set P0 (fn [] 'xyz)) t)))
+(value (select {r: (first (P0)) k: 7 from: (source)})) -- (list [xyz] [7])
+calls -- 1
+(set P0 (fn [] 'abc))
+
+(at (select {r: (count (P0)) from: t}) 'r) -- [4]
+(value (select {r: (count (P0)) k: 7 from: t})) -- (list [4] [7])
+(at (select {r: (+ 0 (count (P0))) from: t}) 'r) -- [4]
+(at (select {r: (first (P0)) from: t}) 'r) -- [abc]
+(value (select {r: (first (P0)) k: 7 from: t})) -- (list [abc] [7])
+(at (select {r: (== (first (P0)) 'abc) from: t}) 'r) -- [true]
+(at (select {r: (min (P0)) from: t}) 'r) -- [abc]
+(value (select {r: (min (P0)) k: 7 from: t})) -- (list [abc] [7])
+(at (select {r: (== (min (P0)) 'abc) from: t}) 'r) -- [true]
+
+(at (select {r: (count (P0)) from: t where: (> v 2)}) 'r) -- [2]
+(value (select {r: (count (P0)) k: 7 from: t where: (> v 2)})) -- (list [2] [7])
+(at (select {r: (+ 0 (count (P0))) from: t where: (> v 2)}) 'r) -- [2]
+(at (select {r: (first (P0)) from: t where: (> v 2)}) 'r) -- [abc]
+(value (select {r: (first (P0)) k: 7 from: t where: (> v 2)})) -- (list [abc] [7])
+(at (select {r: (== (first (P0)) 'abc) from: t where: (> v 2)}) 'r) -- [true]
+(at (select {r: (min (P0)) from: t where: (> v 2)}) 'r) -- [abc]
+(value (select {r: (min (P0)) k: 7 from: t where: (> v 2)})) -- (list [abc] [7])
+(at (select {r: (== (min (P0)) 'abc) from: t where: (> v 2)}) 'r) -- [true]
+
+(at (select {r: (count (P0)) from: t where: (> v 9)}) 'r) -- [0]
+(value (select {r: (count (P0)) k: 7 from: t where: (> v 9)})) -- (list [0] [7])
+(at (select {r: (+ 0 (count (P0))) from: t where: (> v 9)}) 'r) -- [0]
+(at (select {r: (first (P0)) from: t where: (> v 9)}) 'r) -- nullsym
+(value (select {r: (first (P0)) k: 7 from: t where: (> v 9)})) -- (list nullsym [7])
+(at (select {r: (== (first (P0)) 'abc) from: t where: (> v 9)}) 'r) -- [false]
+(at (select {r: (min (P0)) from: t where: (> v 9)}) 'r) -- nullsym
+(value (select {r: (min (P0)) k: 7 from: t where: (> v 9)})) -- (list nullsym [7])
+(at (select {r: (== (min (P0)) 'abc) from: t where: (> v 9)}) 'r) -- [false]
+
+(at (select {r: (count (P0)) from: e}) 'r) -- [0]
+(value (select {r: (count (P0)) k: 7 from: e})) -- (list [0] [7])
+(at (select {r: (+ 0 (count (P0))) from: e}) 'r) -- [0]
+(at (select {r: (first (P0)) from: e}) 'r) -- nullsym
+(value (select {r: (first (P0)) k: 7 from: e})) -- (list nullsym [7])
+(at (select {r: (== (first (P0)) 'abc) from: e}) 'r) -- [false]
+(at (select {r: (min (P0)) from: e}) 'r) -- nullsym
+(value (select {r: (min (P0)) k: 7 from: e})) -- (list nullsym [7])
+(at (select {r: (== (min (P0)) 'abc) from: e}) 'r) -- [false]
+
+;; Empty results retain their symbol type.
+(type (at (select {r: (first (P0)) k: 7 from: e}) 'r)) -- 'SYM
+(type (at (select {r: (min (P0)) k: 7 from: t where: (> v 9)}) 'r)) -- 'SYM
+
+;; Neither a source column nor a prior output captures the helper's symbol.
+(set c (table [abc] (list [8 9])))
+(value (select {r: (count (P0)) k: 7 from: c})) -- (list [2] [7])
+(value (select {abc: 7 r: (count (P0)) from: t})) -- (list [7] [4])
+(value (select {r: (first (P0)) k: 7 from: c})) -- (list [abc] [7])
+(value (select {r: (min (P0)) k: 7 from: c})) -- (list [abc] [7])
+(value (select {abc: 7 r: (first (P0)) from: t})) -- (list [7] [abc])
+(value (select {abc: 7 r: (min (P0)) from: t})) -- (list [7] [abc])
+
+;; A bound symbol counts once. A quoted symbol and a numeric helper count rows.
+(set b 'abc)
+(set H (fn [] 5))
+(value (select {r: (count 'abc) k: 7 from: t where: (> v 2)})) -- (list [2] [7])
+(value (select {r: (count b) k: 7 from: t where: (> v 2)})) -- (list [1] [7])
+(value (select {r: (count (H)) k: 7 from: t where: (> v 2)})) -- (list [2] [7])
+(value (select {r: (count 'abc) k: 7 from: e})) -- (list [0] [7])
+(value (select {r: (count b) k: 7 from: e})) -- (list [1] [7])
+
+;; Beside other aggregates the helper's count keeps counting retained rows
+;; and a bound symbol still counts once, in either order.
+(value (select {r: (count (P0)) k: 7 s: (count b) from: t})) -- (list [4] [7] [1])
+(value (select {s: (count b) r: (count (P0)) k: 7 from: t})) -- (list [1] [4] [7])
+(value (select {r: (count (P0)) k: 7 s: (count b) from: t where: (> v 2)})) -- (list [2] [7] [1])
+(value (select {r: (count (P0)) k: 7 s: (count b) from: t where: (> v 9)})) -- (list [0] [7] [1])
+(value (select {r: (count (P0)) k: 7 s: (count b) from: e})) -- (list [0] [7] [1])
+(value (select {r: (count (P0)) s: (count b) from: t})) -- (list [4] [1])
+(value (select {r: (count (P0)) k: 7 s: (count 7) from: t})) -- (list [4] [7] [1])
+(value (select {r: (count (P0)) k: 7 s: (count (til 3)) from: t})) -- (list [4] [7] [3])
+(value (select {r: (count (P0)) k: 7 s: (sum [3 5]) from: t})) -- (list [4] [7] [8])
+(value (select {r: (count (P0)) k: 7 s: (sum [3 5]) from: t where: (> v 2)})) -- (list [2] [7] [8])
+(value (select {r: (count (P0)) k: 7 s: (sum v) from: t})) -- (list [4] [7] [10])
+(value (select {r: (count (P0)) k: 7 s: (count v) from: t where: (> v 2)})) -- (list [2] [7] [2])
+(value (select {r: (+ (count (P0)) (count b)) k: 7 from: t})) -- (list [5] [7])
+(value (select {r: (+ (count (P0)) (count b)) k: 7 from: e})) -- (list [1] [7])
+(value (select {r: (first (P0)) k: 7 s: (count b) from: t})) -- (list [abc] [7] [1])
+(value (select {r: (min (P0)) k: 7 s: (sum [3 5]) from: t where: (> v 2)})) -- (list [abc] [7] [8])
+(value (select {r: (== (first (P0)) 'abc) k: 7 s: (count b) from: e})) -- (list [false] [7] [1])
+;; Even with the helper's symbol and the name count both columns.
+(set tc (table [abc count] (list [1 2 3 4] [5 6 7 8])))
+(set ec (take tc 0))
+(value (select {r: (count (P0)) k: 7 s: (count b) from: tc})) -- (list [4] [7] [1])
+(value (select {s: (count b) r: (count (P0)) k: 7 from: tc})) -- (list [1] [4] [7])
+(value (select {r: (count (P0)) k: 7 s: (count b) from: tc where: (> abc 2)})) -- (list [2] [7] [1])
+(value (select {r: (count (P0)) k: 7 s: (count b) from: tc where: (> abc 9)})) -- (list [0] [7] [1])
+(value (select {r: (count (P0)) k: 7 s: (count b) from: ec})) -- (list [0] [7] [1])
+(value (select {r: (count (P0)) k: 7 s: (count 5) from: tc})) -- (list [4] [7] [1])
+(value (select {r: (count (P0)) k: 7 s: (count (til 3)) from: tc})) -- (list [4] [7] [3])
+(value (select {r: (count (P0)) k: 7 s: (sum [1 2]) from: tc where: (> abc 2)})) -- (list [2] [7] [3])
+(value (select {r: (+ (count (P0)) (count b)) k: 7 from: tc})) -- (list [5] [7])
+(value (select {r: (+ (count (P0)) (count b)) k: 7 from: ec})) -- (list [1] [7])
+(value (select {count1: 1 count2: 2 r: (count (P0)) k: 7 s: (count b) from: tc where: (> abc 2)})) -- (list [1] [2] [2] [7] [1])
+(value (select {r: (first (P0)) k: 7 s: (count b) from: tc})) -- (list [abc] [7] [1])
+;; The renamed control: the same table with other column names.
+(set tr (table [x y] (list [1 2 3 4] [5 6 7 8])))
+(value (select {r: (count (P0)) from: tr})) -- (list [4])
+(value (select {r: (count (P0)) k: 7 from: tr})) -- (list [4] [7])
+(value (select {r: (count (P0)) k: 7 from: tr where: (> x 2)})) -- (list [2] [7])
+(value (select {r: (count (P0)) k: 7 s: (count b) from: tr})) -- (list [4] [7] [1])
+(value (select {r: (count (P0)) from: tc})) -- (list [4])
+(value (select {r: (count (P0)) k: 7 from: tc})) -- (list [4] [7])
+;; A column, an output or a local of that name does not change the count.
+(value (select {r: (count (P0)) k: 7 s: (count b) from: c})) -- (list [2] [7] [1])
+(value (select {abc: 5 r: (count (P0)) k: 7 s: (count b) from: t})) -- (list [5] [4] [7] [1])
+(value (select {v: 5 abc: 6 r: (count (P0)) k: 7 s: (count b) from: t})) -- (list [5] [6] [4] [7] [1])
+(at (do (let abc 100) (let v 9) (select {r: (count (P0)) k: 7 s: (count b) from: c})) 'r) -- [2]
+
+;; Beside a source column the output keeps its height rules, unchanged.
+;; An if's arm counts as (if true (count 'abc) 0) does.
+(value (select {r: (count (P0)) k: v from: t})) -- (list [1 1 1 1] [1 2 3 4])
+(value (select {r: (count (P0)) k: v from: t where: (> v 2)})) -- (list [1 1] [3 4])
+(count (select {r: (count (P0)) k: v from: t where: (> v 9)})) -- 0
+(count (select {r: (count (P0)) k: v from: e})) -- 0
+(at (select {r: (if true (count 'abc) 0) from: t}) 'r) -- [4]
+(at (select {r: (if true (count (P0)) 0) from: t}) 'r) -- [4]
+
+;; Direct projections retain the old per-row shape and values.
+(at (select {r: (== (P0) 'abc) from: t}) 'r) -- [true true true true]
+(at (select {r: (== (P0) 'abc) from: t where: (> v 2)}) 'r) -- [true true]
+(count (select {r: (== (P0) 'abc) from: t where: (> v 9)})) -- 0
+(count (select {r: (== (P0) 'abc) from: e})) -- 0
+;; The documented migration for the old per-row comparison beside a literal.
+(value (select {r: (== (P0) 'abc) k: 7 from: t})) -- (list [true true true true] [7 7 7 7])
+(value (select {r: (== (P0) 'abc) k: 7 from: t where: (> v 2)})) -- (list [true true] [7 7])
+(count (select {r: (== (P0) 'abc) k: 7 from: t where: (> v 9)})) -- 0
+(count (select {r: (== (P0) 'abc) k: 7 from: e})) -- 0
+(value (select {r: (== (first (P0)) 'abc) k: 7 from: t})) -- (list [true] [7])
+(value (select {r: (== (first (P0)) 'abc) k: 7 from: e})) -- (list [false] [7])
+(value (select {r: 1 k: v from: t})) -- (list [1 1 1 1] [1 2 3 4])
+(value (select {r: 1 k: v from: t where: (> v 2)})) -- (list [1 1] [3 4])
+(count (select {r: 1 k: v from: t where: (> v 9)})) -- 0
+(count (select {r: 1 k: v from: e})) -- 0
+(value (select {r: (P0) k: 7 from: t})) -- (list [abc abc abc abc] [7 7 7 7])
+(value (select {r: 1 k: 7 from: t where: (> v 2)})) -- (list [1 1] [7 7])
+(count (select {r: (P0) k: 7 from: e})) -- 0
+
+;; A global read is not a literal. The filter can change it before reduction.
+(set g 'abc)
+(set G (fn [] g))
+(set keep (fn [] (do (set g 'xyz) true)))
+(at (select {r: (first (G)) from: t where: (keep)}) 'r) -- [xyz]
+(set g 'abc)
+(at (select {r: (min (G)) from: t where: (keep)}) 'r) -- [xyz]
+(value (select {r: (count (G)) k: 7 from: t})) -- (list [1 1 1 1] [7 7 7 7])
+
+;; A rebound quote is a call (#3374). Only the literal keeps its internal quote.
+(set abc 4)
+(set Q (fn [] (quote abc)))
+(set savedQuote quote)
+(set quote neg)
+(Q) -- -4
+(value (select {r: (first (Q)) k: 7 from: t})) -- (list [-4] [7])
+(value (select {r: (min (Q)) k: 7 from: t})) -- (list [-4] [7])
+(value (select {r: (first (P0)) k: 7 from: t})) -- (list [abc] [7])
+(set quote savedQuote)
+
+;; The filter can replace a helper or one it calls before reduction.
+(set keep (fn [] (do (set P0 (fn [] 'xyz)) true)))
+(at (select {r: (first (P0)) from: t where: (keep)}) 'r) -- [xyz]
+(set P0 (fn [] 'abc))
+(at (select {r: (min (P0)) from: t where: (keep)}) 'r) -- [xyz]
+(set P0 (fn [] 'abc))
+(set outer (fn [] (P0)))
+(at (select {r: (first (outer)) from: t where: (keep)}) 'r) -- [xyz]
+
+;; A replacement that raises must still run.
+(set failKeep (fn [] (do (set P0 (fn [] (raise 42))) true)))
+(set P0 (fn [] 'abc))
+(try (at (select {r: (first (P0)) from: t where: (failKeep)}) 'r) neg) -- -42
+(set P0 (fn [] 'abc))
+(try (at (select {r: (min (P0)) from: t where: (failKeep)}) 'r) neg) -- -42
+(set P0 (fn [] 'abc))
+(try (at (select {r: (count (P0)) from: t where: (failKeep)}) 'r) neg) -- -42
+
+;; A local bound in the filter, then called, can replace the helper: its
+;; error or its new value is seen, alone and beside k: 7.
+(set P0 (fn [] 'abc))
+(set F (fn [] true))
+(set X (fn [] (do (set P0 (fn [] (raise 42))) true)))
+(set Y (fn [] (do (set P0 (fn [] 'xyz)) true)))
+(try (value (select {r: (first (P0)) k: 7 from: t where: (do (let F X) (F))})) neg) -- -42
+(set P0 (fn [] 'abc))
+(try (value (select {r: (min (P0)) from: t where: (do (let F X) (F))})) neg) -- -42
+(set P0 (fn [] 'abc))
+(try (value (select {r: (count (P0)) k: 7 from: t where: (do (let F X) (F))})) neg) -- -42
+(set P0 (fn [] 'abc))
+(try (value (select {r: (+ 0 (count (P0))) k: 7 from: t where: (do (let F X) (F))})) neg) -- -42
+(set P0 (fn [] 'abc))
+(value (select {r: (first (P0)) k: 7 from: t where: (do (let F Y) (F))})) -- (list [xyz] [7])
+(set P0 (fn [] 'abc))
+(value (select {r: (min (P0)) from: t where: (do (let F Y) (F))})) -- (list [xyz])
+(set P0 (fn [] 'abc))
+(value (select {r: (count (P0)) k: 7 from: t where: (do (let F Y) (F))})) -- (list [4] [7])
+(set P0 (fn [] 'abc))
+
+;; A lambda named abc changes neither the helper's symbol nor its height.
+(set abc (fn [] 8))
+(at (select {r: (count (P0)) from: t}) 'r) -- [4]
+(value (select {r: (count (P0)) k: 7 from: t})) -- (list [4] [7])
+(value (select {r: (count (P0)) k: 7 from: t where: (> v 2)})) -- (list [2] [7])
+(value (select {r: (count (P0)) k: 7 from: e})) -- (list [0] [7])
+(value (select {r: (+ 0 (count (P0))) k: 7 from: t})) -- (list [4] [7])
+(value (select {r: (first (P0)) k: 7 from: t})) -- (list [abc] [7])
+(value (select {r: (min (P0)) k: 7 from: t where: (> v 9)})) -- (list nullsym [7])
+(value (select {r: (== (first (P0)) 'abc) k: 7 from: t})) -- (list [true] [7])
+(value (select {r: (== (first (P0)) 'abc) k: 7 from: e})) -- (list [false] [7])
+(at (select {r: (== (min (P0)) 'abc) from: t where: (> v 2)}) 'r) -- [true]
+(at (select {r: (== (min (P0)) 'abc) from: t where: (> v 9)}) 'r) -- [false]
+(value (select {r: (count (P0)) k: 7 from: c})) -- (list [2] [7])
+(value (select {r: (count (P0)) k: 7 s: (count 5) from: tc})) -- (list [4] [7] [1])
+(set abc 0)
+
+;; Global lambdas named count1 to count69 beside columns abc and count.
+(do (map (fn [i] (eval (list 'set (as 'SYMBOL (format "count%" i)) (fn [] 1)))) (+ 1 (til 69))) 0)
+(value (select {r: (+ (count (P0)) (count b)) k: 7 from: tc})) -- (list [5] [7])
+(value (select {r: (+ (count (P0)) (count b)) k: 7 from: ec})) -- (list [1] [7])
+(value (select {r: (+ (count (P0)) (count b)) k: 7 from: tc where: (> abc 2)})) -- (list [3] [7])
+(value (select {r: (count (P0)) k: 7 s: (count b) from: tc})) -- (list [4] [7] [1])
+
+;; The helper runs once, after where:. A replacement it installs is called
+;; once, and neither the name count nor another binding is read for it.
+(set t1 (table [v] (list [1])))
+(set calls 0)
+(set tick (fn [] (do (set calls (+ calls 1)) (if (== calls 2) (raise 42) 'once))))
+(set keepTick (fn [] (do (set P0 tick) true)))
+(try (value (select {r: (first (P0)) k: 7 from: t1 where: (keepTick)})) neg) -- (list [once] [7])
+calls -- 1
+(set calls 0)
+(set P0 (fn [] 'abc))
+(try (value (select {r: (min (P0)) k: 7 from: t1 where: (keepTick)})) neg) -- (list [once] [7])
+calls -- 1
+(set calls 0)
+(set P0 (fn [] 'abc))
+(try (value (select {r: (== (first (P0)) 'once) k: 7 from: t1 where: (keepTick)})) neg) -- (list [true] [7])
+calls -- 1
+(set P0 (fn [] 'abc))
+(set savedCount count)
+(set changeCount (fn [] (do (set count (fn [x] 0)) true)))
+(value (select {r: (first (P0)) k: 7 from: t where: (changeCount)})) -- (list [abc] [7])
+(set count savedCount)
+(value (select {r: (min (P0)) k: 7 from: t where: (changeCount)})) -- (list [abc] [7])
+(set count savedCount)
+(at (do (let count (fn [x] 9)) (select {r: (first (P0)) k: 7 from: t})) 'r) -- [abc]
+
+;; A replacement giving a collection is reduced as the aggregate alone
+;; reduces it: a vector of the table's rows as a column, one value spread.
+(set vecKeep (fn [] (do (set P0 (fn [] [4 3 2 1])) true)))
+(value (select {r: (min (P0)) k: 7 from: t where: (vecKeep)})) -- (list [1] [7])
+(set P0 (fn [] 'abc))
+(at (select {r: (min (P0)) from: t where: (vecKeep)}) 'r) -- [1]
+(set P0 (fn [] 'abc))
+(value (select {r: (first (P0)) k: 7 from: t where: (and (vecKeep) (> v 2))})) -- (list [2] [7])
+(set P0 (fn [] 'abc))
+(at (select {r: (first (P0)) from: t where: (and (vecKeep) (> v 2))}) 'r) -- [2]
+(set oneDrop (fn [] (do (set P0 (fn [] [55])) false)))
+(set P0 (fn [] 'abc))
+(value (select {r: (min (P0)) k: 7 from: t where: (oneDrop)})) -- (list [0Nl] [7])
+(set P0 (fn [] 'abc))
+(at (select {r: (min (P0)) from: t where: (oneDrop)}) 'r) -- [0Nl]
+(set shortKeep (fn [] (do (set P0 (fn [] [4 3])) true)))
+(set P0 (fn [] 'abc))
+(try (value (select {r: (first (P0)) k: 7 from: t where: (shortKeep)})) (fn [x] (at x 'code))) -- 'length
+(set P0 (fn [] 'abc))
+
+;; first and min spread no symbol over the rows, alone or beside another
+;; output, however many outputs there are and with count shadowed.
+(set P0 (fn [] 'abc))
+(set bN 500000)
+(set bt (table [v] (list (til bN))))
+(value (select {r: (first (P0)) k: 7 from: bt})) -- (list [abc] [7])
+(value (select {r: (min (P0)) k: 7 from: bt where: (> v 10)})) -- (list [abc] [7])
+(value (select {r: (min (P0)) k: 7 from: bt where: (< v 0)})) -- (list nullsym [7])
+(< (at (.mem.ts (select {r: (first (P0)) k: 7 from: bt})) 'allocated-bytes) bN) -- true
+(< (at (.mem.ts (select {r: (min (P0)) k: 7 from: bt})) 'allocated-bytes) bN) -- true
+(< (at (.mem.ts (select {r: (== (first (P0)) 'abc) k: 7 from: bt})) 'allocated-bytes) bN) -- true
+(< (at (.mem.ts (select {r: (first (P0)) s: (+ 0 (count (P0))) from: bt})) 'allocated-bytes) bN) -- true
+(< (at (.mem.ts (select {r: (min (P0)) k: 7 from: bt where: (> v 10)})) 'allocated-bytes) (+ bN (at (.mem.ts (select {r: (count (P0)) k: 7 from: bt where: (> v 10)})) 'allocated-bytes))) -- true
+(< (at (.mem.ts (select {r: (first (P0)) from: bt})) 'allocated-bytes) bN) -- true
+(< (at (.mem.ts (select {r: (min (P0)) from: bt where: (> v 10)})) 'allocated-bytes) (+ bN (at (.mem.ts (select {r: (count (P0)) from: bt where: (> v 10)})) 'allocated-bytes))) -- true
+(set nine (fn [n] (eval (parse (format "(select {% k: 7 from: bt})" (str-join (map (fn [i] (format "r%: (first (P0))" i)) (til n)) " "))))))
+(count (value (nine 9))) -- 10
+(at (nine 9) 'r8) -- [abc]
+;; against the same outputs written as (first 'abc)
+(set nineLit (fn [n] (eval (parse (format "(select {% k: 7 from: bt})" (str-join (map (fn [i] (format "r%: (first 'abc)" i)) (til n)) " "))))))
+(< (at (.mem.ts (nine 8)) 'allocated-bytes) (+ bN (at (.mem.ts (nineLit 8)) 'allocated-bytes))) -- true
+(< (at (.mem.ts (nine 9)) 'allocated-bytes) (+ bN (at (.mem.ts (nineLit 9)) 'allocated-bytes))) -- true
+(< (at (.mem.ts (nine 12)) 'allocated-bytes) (+ bN (at (.mem.ts (nineLit 12)) 'allocated-bytes))) -- true
+(< (at (.mem.ts (do (let count (fn [x] 9)) (select {r: (first (P0)) k: 7 from: bt}))) 'allocated-bytes) bN) -- true
+(set bt 0)

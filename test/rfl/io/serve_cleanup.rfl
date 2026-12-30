@@ -57,3 +57,37 @@
 
 ;; owner2 is the one process still running (the others were waited for above)
 (.sys.exec "D=/tmp/rfl_serve_cleanup; kill $(cat $D/owner2) 2>/dev/null; rm -rf $D; exit 0") -- 0
+
+;; The optional waiter releases captured stdout on startup. A signal from
+;; outside has no serve.sh stop record.
+(get (.sys.exec "test/serve.sh --diagnose /tmp/rfl_serve_diag" 'out) 'code) -- 0
+(.sys.exec "D=/tmp/rfl_serve_diag; P=$(cat $D/pid); kill -9 $P && test/serve.sh --report $D | grep -q \"pid=$P: signal 9 (status 137); serve.sh signals sent: none recorded\"") -- 0
+(.sys.exec "D=/tmp/rfl_serve_diag; test/serve.sh --stop $D && test ! -e $D/watch") -- 0
+
+;; Reuse the directory immediately. Neither the old wait result nor an old
+;; log prefix should appear, nor an escape or binary byte. A stop request is separate from the exit cause.
+(.sys.exec "D=/tmp/rfl_serve_diag; test/serve.sh --diagnose $D && printf 'stale%300sa\\033[31mb\\001\\377END' ' ' >> $D/server.log && test/serve.sh --report $D > $D/report && grep -q 'still running' $D/report && grep -q 'a \\[31mb  END' $D/report && ! grep -q stale $D/report && [ $(LC_ALL=C tr -d '[:print:]\\n' < $D/report | wc -c) -eq 0 ]") -- 0
+(.sys.exec "D=/tmp/rfl_serve_diag; test/serve.sh --stop $D && test/serve.sh --report $D | grep -q 'serve.sh signals sent: --stop TERM'") -- 0
+
+;; A normal exit can have the same shell status as SIGKILL.
+(.sys.exec "test/serve.sh --diagnose /tmp/rfl_serve_diag") -- 0
+(set dh (.ipc.open (concat "127.0.0.1:" (trim (read "/tmp/rfl_serve_diag/port")))))
+(try (.ipc.send dh "(exit 137)") (fn [e] (get e 'code))) -- 'io
+(.ipc.close dh)
+(.sys.exec "test/serve.sh --report /tmp/rfl_serve_diag | grep -q 'exited 137; serve.sh signals sent: none recorded'") -- 0
+(.sys.exec "test/serve.sh --stop /tmp/rfl_serve_diag") -- 0
+
+;; shared_value_restricted.rfl reports an io error of a request and of the
+;; follow-up after a request that succeeded: run its own handler with its
+;; first request (1.rfl) and its first follow-up (2.rfl), each sent to an idle
+;; server killed just after it answered.
+(.sys.exec "D=/tmp/rfl_serve_diag; F=test/rfl/system/shared_value_restricted.rfl; sed -n \"/^(set ask /s#--report [^ ]*/s#--report $D#p\" $F > $D/ask.rfl; sed '1,/^(set ask /d' $F | grep -E '^[(](ask|[.]ipc[.]send) ' | sed 's/ -- .*//' > $D/requests; [ -s $D/ask.rfl ] && [ $(wc -l < $D/requests) -gt 2 ]") -- 0
+(.sys.exec "D=/tmp/rfl_serve_diag; for i in 1 2; do { echo \"(set h (.ipc.open (concat \\\"127.0.0.1:\\\" (trim (read \\\"$D/port\\\")))))\"; cat $D/ask.rfl; echo \"(println (ask \\\"(+ 1 2)\\\"))\"; echo \"(.sys.exec \\\"kill -9 \\$(cat $D/pid)\\\")\"; echo \"(println $(sed -n ${i}p $D/requests))\"; } > $D/$i.rfl; done") -- 0
+(.sys.exec "D=/tmp/rfl_serve_diag; for i in 1 2; do test/serve.sh --diagnose $D || exit 3; P=$(cat $D/pid); printf '\\033\\377END' >> $D/server.log; ./rayforce $D/$i.rfl </dev/null > $D/out$i 2>&1; test/serve.sh --stop $D; grep -qx 3 $D/out$i && grep -q '^ipc io: \"..*\"$' $D/out$i && grep -q \"pid=$P: signal 9 \" $D/out$i && grep -q '^server.log tail: .*  END$' $D/out$i && grep -qx \"'io\" $D/out$i || { cat $D/out$i; exit $i; }; done") -- 0
+(.sys.exec "D=/tmp/rfl_serve_diag; cat $D/out1 $D/out2 > $D/out; [ $(wc -c < $D/out) -lt 2048 ] && [ $(LC_ALL=C tr -d '[:print:]\\n' < $D/out | wc -c) -eq 0 ]") -- 0
+;; no request of that file goes around the handler
+(.sys.exec "! grep -q '^(.ipc.send ' test/rfl/system/shared_value_restricted.rfl") -- 0
+
+;; The server, waiter and watchdog all follow the owner.
+(.sys.exec "D=/tmp/rfl_serve_diag; sleep 120 </dev/null >/dev/null 2>&1 & O=$!; test/serve.sh --diagnose --owner $O $D || { kill $O; exit 1; }; read P S N < $D/.serve-child; W=$(head -n 1 $D/watch); kill $O; for i in $(seq 100); do kill -0 $P 2>/dev/null || kill -0 $S 2>/dev/null || kill -0 $W 2>/dev/null || exit 0; sleep 0.1; done; exit 1") -- 0
+(.sys.exec "D=/tmp/rfl_serve_diag; rm -rf $D && test/serve.sh --report $D | grep -q unknown") -- 0

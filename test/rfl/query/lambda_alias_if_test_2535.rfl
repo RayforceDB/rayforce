@@ -26,6 +26,8 @@
 ;; the arm not taken: the column, as before
 (at (select {r: ((fn [] (if (> (sum i) 50) (GR [7 7 3]) i))) from: T}) 'r) -- [3 1 4 1]
 ;; a local of at stays a call while its bare call is read row by row
-;; (#2529): these rows keep their earlier answers
-(do (let G at) (at (select {r: ((fn [] (if (> (sum i) 5) (G i [1 3]) i))) from: T}) 'r)) -- [3 1 4 1]
-((fn [G] (at (select {r: ((fn [] (if (> (sum i) 5) (G i [1 3]) i))) from: T}) 'r)) at) -- [3 1 4 1]
+;; (#2529): the lambda is left as written, and its if's condition, an
+;; aggregate of the rows, makes it the direct call, once: the arm it takes,
+;; (G i [1 3]), as the global alias gives it (#2335)
+(do (let G at) (at (select {r: ((fn [] (if (> (sum i) 5) (G i [1 3]) i))) from: T}) 'r)) -- [1 1]
+((fn [G] (at (select {r: ((fn [] (if (> (sum i) 5) (G i [1 3]) i))) from: T}) 'r)) at) -- [1 1]

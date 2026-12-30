@@ -1,0 +1,26 @@
+;; #3233 A helper with a local runs at its output. Its missing else over
+;; no rows leaves an empty LIST; neither the output nor the synthetic
+;; error-check rows should build the skipped window.
+(set T (table [x] (list [1 2 3 4])))
+(set E (take T 0))
+(set N 100000)
+(set f (fn [v] (let m (count v)) (> m 9)))
+(set a (.mem.ts (select {r: (if (f x) (msum 2 (til N))) from: E where: (> x 9)})))
+(set b (.mem.ts (select {y: x r: (if (f x) (msum 2 (til N))) from: T where: (> x 9)})))
+(count (at a 'result)) -- 0
+(type (at (at a 'result) 'r)) -- 'LIST
+(value (at b 'result)) -- (list (take [1] 0) (list))
+(type (at (at b 'result) 'r)) -- 'LIST
+(< (at a 'allocated-bytes) 500000) -- true
+(< (at b 'allocated-bytes) 500000) -- true
+
+;; Preserve a taken arm, an explicit else and a nonempty fallthrough.
+(set fe (fn [v] (do (set n (+ n 1)) (> (count v) 9))))
+(do (set n 0) (list (count (select {r: (if (fe x) (til N)) from: E where: (> x 9)})) n)) -- (list 0 1)
+(at (select {r: (if (f x) (til N) 0) from: E where: (> x 9)}) 'r) -- [0]
+(at (select {r: (if (f x) (til N)) from: T where: (> x 1)}) 'r) -- [0]
+(set g (fn [v] (let m (count v)) (< m 1)))
+(at (select {r: (if (g x) (til 3)) from: T where: (> x 9)}) 'r) -- [0 1 2]
+
+;; Other outputs still receive the no-rows error check.
+(select {r: (if (f x) (msum 2 (til 16))) y: (upper x) from: E where: (> x 9)}) !- type

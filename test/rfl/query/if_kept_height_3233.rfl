@@ -1,0 +1,29 @@
+;; A missing else keeps the whole taken vector as one cell beside this
+;; reduction, just as on the already filtered table, in either order.
+(set T (table [x] (list [1 2 3 4])))
+(set K (select {from: T where: (!= x 2)}))
+(value (select {a: (sum (til 3)) r: (if (> (count x) 0) [5 6 7]) from: K})) -- (list [3] (list [5 6 7]))
+(value (select {a: (sum (til 3)) r: (if (> (count x) 0) [5 6 7]) from: T where: (!= x 2)})) -- (list [3] (list [5 6 7]))
+(value (select {r: (if (> (count x) 0) [5 6 7]) a: (sum (til 3)) from: K})) -- (list (list [5 6 7]) [3])
+(value (select {r: (if (> (count x) 0) [5 6 7]) a: (sum (til 3)) from: T where: (!= x 2)})) -- (list (list [5 6 7]) [3])
+
+;; An explicit else, even zero, is not the same output shape.
+(select {a: (sum (til 3)) r: (if (> (count x) 0) [5 6 7] 0) from: K}) !- domain
+(select {a: (sum (til 3)) r: (if (> (count x) 0) [5 6 7] 0) from: T where: (!= x 2)}) !- domain
+(select {r: (if (> (count x) 0) [5 6 7] 42) a: (sum (til 3)) from: K}) !- domain
+(select {r: (if (> (count x) 0) [5 6 7] 42) a: (sum (til 3)) from: T where: (!= x 2)}) !- domain
+
+;; The rewritten test must still take the chosen arm at zero kept rows.
+(value (select {a: (sum (til 3)) r: (if (== (count x) 0) [5 6 7]) from: T where: (> x 9)})) -- (list [3] (list [5 6 7]))
+
+;; Over no rows, a column-free if with an explicit else still gives
+;; one scalar beside count, even when the skipped arm computes a vector.
+(set E (take T 0))
+(value (select {a: (count x) r: (if false (til 4) 42) from: E})) -- (list [0] [42])
+(value (select {a: (count x) r: (if false (til 4) 42) from: T where: (> x 9)})) -- (list [0] [42])
+(value (select {r: (if false (til 4) 42) a: (count x) from: E where: (> x 9)})) -- (list [42] [0])
+(value (select {r: (if false (til 4) 0) a: (count x) from: T where: (> x 9)})) -- (list [0] [0])
+(count (select {r: (if false (til 4)) a: (count x) from: E where: (> x 9)})) -- 0
+(set skip (.mem.ts (select {a: (count x) r: (if false (til 1000000) 42) from: T where: (> x 9)})))
+(value (at skip 'result)) -- (list [0] [42])
+(< (at skip 'allocated-bytes) 1000000) -- true

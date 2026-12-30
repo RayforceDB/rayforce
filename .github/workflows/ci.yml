@@ -4,11 +4,14 @@ on:
   # Three tiers.  Every change reaches dev through the merge queue and master
   # through a release pull request:
   #   • PR -> dev      : CHEAP (Linux gcc debug + the suite, Linux gcc release
-  #                      + library builds, the docs).  It gates entry to the
-  #                      queue; the queue re-tests the combination.
+  #                      + library builds, macOS debug + the suite, the
+  #                      docs).  It gates entry to the queue; the queue
+  #                      re-tests the combination.  macOS runs here so a
+  #                      macOS-only failure is found on the pull request,
+  #                      not by an ejection from the queue.
   #   • merge group    : QUEUE, on the queue's speculative branch (dev + the
-  #                      pull requests ahead + this one): CHEAP plus macOS
-  #                      debug, clang-current, gcc-12, tsan, a short
+  #                      pull requests ahead + this one): CHEAP plus
+  #                      clang-current, gcc-12, tsan, a short
   #                      fuzz-smoke and the advisory static-analysis.  Built for wall time: one macOS job,
   #                      every build on all cores.
   #   • PR -> master   : RELEASE, everything: QUEUE plus macOS release,
@@ -56,9 +59,9 @@ env:
   MAKEFLAGS: -j4
 
 jobs:
-  # The Linux legs on every event; macOS debug on QUEUE and RELEASE (one
-  # macOS job per merge-group build: the hosted macOS concurrency is small);
-  # macOS release on RELEASE only.  The matrix is chosen per event
+  # The Linux legs and macOS debug on every event (one macOS job per build:
+  # the hosted macOS concurrency is small; a new push cancels its PR's older
+  # run); macOS release on RELEASE only.  The matrix is chosen per event
   # (fromJSON), so the job name and the steps stay the same.  The queue's leg
   # names are listed in .github/ci-success.sh (QUEUE_LEGS); change both
   # together, or the macOS tolerance stops applying.
@@ -67,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(github.base_ref == 'master' && '[{"os":"ubuntu-latest","target":"debug","compiler":"gcc"},{"os":"ubuntu-latest","target":"release","compiler":"gcc"},{"os":"macos-latest","target":"debug","compiler":"clang"},{"os":"macos-latest","target":"release","compiler":"clang"}]' || (github.event_name == 'merge_group' && '[{"os":"ubuntu-latest","target":"debug","compiler":"gcc"},{"os":"ubuntu-latest","target":"release","compiler":"gcc"},{"os":"macos-latest","target":"debug","compiler":"clang"}]' || '[{"os":"ubuntu-latest","target":"debug","compiler":"gcc"},{"os":"ubuntu-latest","target":"release","compiler":"gcc"}]')) }}
+        include: ${{ fromJSON(github.base_ref == 'master' && '[{"os":"ubuntu-latest","target":"debug","compiler":"gcc"},{"os":"ubuntu-latest","target":"release","compiler":"gcc"},{"os":"macos-latest","target":"debug","compiler":"clang"},{"os":"macos-latest","target":"release","compiler":"clang"}]' || '[{"os":"ubuntu-latest","target":"debug","compiler":"gcc"},{"os":"ubuntu-latest","target":"release","compiler":"gcc"},{"os":"macos-latest","target":"debug","compiler":"clang"}]') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -347,11 +350,12 @@ jobs:
           sparse-checkout: .github/ci-success.sh
           sparse-checkout-cone-mode: false
       # The verdict is .github/ci-success.sh, so it can be run and tested
-      # outside a workflow.  In the merge queue only, it tolerates a macOS
-      # debug leg GitHub never gave a runner in any attempt of the run
-      # (cancelled after three acquisition attempts, about 15 minutes, with
-      # no step run and GitHub's not-acquired annotation); that leg runs on
-      # the push to dev (macos-dev.yml).  Every other result fails as before.
+      # outside a workflow.  On a pull request into dev and in the merge
+      # queue, it tolerates a macOS debug leg GitHub never gave a runner in
+      # any attempt of the run (cancelled after three acquisition attempts,
+      # about 15 minutes, with no step run and GitHub's not-acquired
+      # annotation); that leg runs again in the queue and on the push to dev
+      # (macos-dev.yml).  Every other result fails as before.
       - name: Verify the jobs this tier requires passed
         env:
           GH_TOKEN: ${{ github.token }}

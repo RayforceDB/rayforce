@@ -53,9 +53,11 @@
 (at (select {r: (if (> (sum i) 50) (sum s) (> i 2) i 0) from: T}) 'r) !- type
 (at (select {r: (if (> (sum i) 50) (sum s) (> (sum i) 60) i) from: T}) 'r) !- type
 
-;; an arm with an effect: as before, and the effect does not run
+;; an arm with an effect: not run either, its aggregate and its error
+;; included, as the direct call (#3157)
 (set cnt 0)
-(at (select {r: (if (> (sum i) 5) i (do (set cnt (+ cnt 1)) (sum s))) from: T}) 'r) !- type
+(if (> (sum (at T 'i)) 5) (at T 'i) (do (set cnt (+ cnt 1)) (sum (at T 's)))) -- [3 1 4 1]
+(at (select {r: (if (> (sum i) 5) i (do (set cnt (+ cnt 1)) (sum s))) from: T}) 'r) -- [3 1 4 1]
 cnt -- 0
 
 ;; a condition giving a vector: as before
@@ -110,7 +112,10 @@ cnt -- 0
 (Q 64 "(g0)" " where: (> i 99)") !- type
 (Q 65 "(g0)" " where: (> i 99)") !- type
 (Q 130 "(g0)" " where: (> i 99)") !- type
+;; a helper with a parameter is called with the rows it is handed: over no
+;; rows it is not called, and its column is empty (#2342)
 (count (Q 130 "(g1 i)" " where: (> i 99)")) -- 0
+(count (at (select {r: (g1 i) from: T where: (> i 99)}) 'r)) -- 0
 
 ;; a helper with no parameters whose taken arm raises raises it, as the if
 ;; written in place and the direct call do (#2223)

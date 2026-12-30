@@ -613,3 +613,118 @@
 (count Mk) -- 100000
 (all (== (at Mk 'u) (at Ok 'u))) -- true
 (sum (at Mk 'u)) -- (count (distinct (select {from: Tg k: k v: v})))
+
+;; ── every non-agg a count(distinct col): counted through a group map ───
+;; From 65536 kept rows the scatter counts each count(distinct col) with the
+;; bounded kernel, which reads each row's group from a map of the key
+;; columns — a dense cell table when the integer keys (SYM ids, dates
+;; included) span few cells together, else the composite key's tuple
+;; table — so no row map and no per-group slices are built, and a large
+;; group spreads over the workers.  A second output beside the
+;; count(distinct) keeps the select off the rewrites.  Oracle: the
+;; distinct (key, value) rows counted per key, which no count(distinct)
+;; kernel answers; for few groups also each group's rows deduplicated.
+(set rm (til 200000))
+(set vm (at (select {from: (table [i] (list rm)) x: (if (== (% i 97) 0) 0N (% (* i 7919) 50021))}) 'x))
+(set fm (at (select {from: (table [i] (list rm)) f: (if (== (% i 89) 0) 0Nf (as 'F64 (% (* i 13) 20011)))}) 'f))
+(set km (as 'I16 (% rm 3)))
+(set jm (% (* rm 7) 4))
+;; one group holds most rows: a large group the slices dedup serially
+(set hm (as 'I16 (if (< (% rm 10) 8) 0 (% rm 7))))
+(set sm (as 'SYMBOL (concat "g" (as 'STR (% (* rm 31) 5)))))
+(set Tm (table [k j h s m q v f i] (list km jm hm sm (% rm 1000) (% rm 7) vm fm rm)))
+;; two dense keys, 12 groups
+(set Mm (xasc (select {from: Tm by: [k j] n: (count v) u: (count (distinct v)) uf: (count (distinct f))}) [k j]))
+(set Om (xasc (select {from: (distinct (select {from: Tm k: k j: j v: v})) by: [k j] u: (count v)}) [k j]))
+(set Of (xasc (select {from: (distinct (select {from: Tm k: k j: j v: f})) by: [k j] u: (count v)}) [k j]))
+(count Mm) -- 12
+(at Mm 'u) -- (at Om 'u)
+(at Mm 'uf) -- (at Of 'u)
+(at Mm 'u) -- (map (fn [g] (count (distinct (at vm (where (and (== (% rm 3) (div g 4)) (== (% (* rm 7) 4) (% g 4)))))))) (til 12))
+(sum (at Mm 'n)) -- 200000
+;; under a where: the rows it drops are in no group
+(set Mw (xasc (select {from: Tm by: [k j] n: (count v) u: (count (distinct v)) where: (> (% i 10) 2)}) [k j]))
+(set Ow (xasc (select {from: (distinct (select {from: Tm k: k j: j v: v where: (> (% i 10) 2)})) by: [k j] u: (count v)}) [k j]))
+(at Mw 'u) -- (at Ow 'u)
+(sum (at Mw 'n)) -- 140000
+;; a skewed key: one group of 160000 rows beside six small ones
+(set Mh (xasc (select {from: Tm by: [h k] n: (count v) u: (count (distinct v))}) [h k]))
+(set Oh (xasc (select {from: (distinct (select {from: Tm h: h k: k v: v})) by: [h k] u: (count v)}) [h k]))
+(count Mh) -- (count Oh)
+(at Mh 'u) -- (at Oh 'u)
+(at Mh 'n) -- (at (xasc (select {from: Tm by: [h k] n: (count v)}) [h k]) 'n)
+;; a single dense key, the skewed one
+(set M1 (xasc (select {from: Tm by: h n: (count v) u: (count (distinct v))}) 'h))
+(at M1 'u) -- (map (fn [g] (count (distinct (at vm (where (== hm g)))))) (at M1 'h))
+;; derived keys (evaluated into columns first) and a SYM key
+(set Md2 (xasc (select {from: Tm by: {g: (% m 5) s: s} n: (count v) u: (count (distinct v))}) [g s]))
+(set Od2 (xasc (select {from: (distinct (select {from: Tm g: (% m 5) s: s v: v})) by: [g s] u: (count v)}) [g s]))
+(count Md2) -- (count Od2)
+(at Md2 'u) -- (at Od2 'u)
+;; many groups: 1000 x 7 keys over the dense map, and with a where
+(set Mg2 (xasc (select {from: Tm by: [m q] n: (count v) u: (count (distinct v))}) [m q]))
+(set Og2 (xasc (select {from: (distinct (select {from: Tm m: m q: q v: v})) by: [m q] u: (count v)}) [m q]))
+(count Mg2) -- 7000
+(at Mg2 'u) -- (at Og2 'u)
+(set Mg3 (xasc (select {from: Tm by: [m q] n: (count v) u: (count (distinct v)) where: (!= (% i 3) 1)}) [m q]))
+(set Og3 (xasc (select {from: (distinct (select {from: Tm m: m q: q v: v where: (!= (% i 3) 1)})) by: [m q] u: (count v)}) [m q]))
+(count Mg3) -- (count Og3)
+(at Mg3 'u) -- (at Og3 'u)
+;; null keys: an I16 null is a cell of the dense span; an I64 null whose
+;; values lie far apart and an F64 key leave it to the tuple table
+(set kh (as 'I16 (if (== (% rm 11) 0) 0N (% rm 5))))
+(set kl (if (== (% rm 13) 0) 0N (* (% rm 5) 1000000007)))
+(set Tn (table [a b c d v] (list kh kl (as 'F64 (% rm 3)) (% rm 4) vm)))
+(set Mn1 (xasc (select {from: Tn by: [a d] n: (count v) u: (count (distinct v))}) [a d]))
+(set On1 (xasc (select {from: (distinct (select {from: Tn a: a d: d v: v})) by: [a d] u: (count v)}) [a d]))
+(count Mn1) -- 24
+(at Mn1 'u) -- (at On1 'u)
+(set Mn2 (xasc (select {from: Tn by: [b a] n: (count v) u: (count (distinct v))}) [b a]))
+(set On2 (xasc (select {from: (distinct (select {from: Tn b: b a: a v: v})) by: [b a] u: (count v)}) [b a]))
+(count Mn2) -- (count On2)
+(at Mn2 'u) -- (at On2 'u)
+(set Mn3 (xasc (select {from: Tn by: [b c] n: (count v) u: (count (distinct v)) where: (> v 100)}) [b c]))
+(set On3 (xasc (select {from: (distinct (select {from: Tn b: b c: c v: v where: (> v 100)})) by: [b c] u: (count v)}) [b c]))
+(count Mn3) -- (count On3)
+(at Mn3 'u) -- (at On3 'u)
+(set Mn4 (xasc (select {from: Tn by: [c d] n: (count v) u: (count (distinct v))}) [c d]))
+(at Mn4 'u) -- (map (fn [g] (count (distinct (at vm (where (and (== (% rm 3) (div g 4)) (== (% rm 4) (% g 4)))))))) (til 12))
+;; a lone key that is not dense, of more than 50000 groups: an F64 key, and
+;; an I64 key with a null whose values lie far apart (over these 200000
+;; rows the row map and its kernel count them; past 16 M kept rows the group
+;; map's tuple table can)
+(set Tl (table [e f v] (list (as 'F64 (% rm 60000)) (if (== (% rm 13) 0) 0N (* (% rm 60000) 1000000007)) vm)))
+(set Ml1 (xasc (select {from: Tl by: e n: (count v) u: (count (distinct v))}) 'e))
+(set Ol1 (xasc (select {from: (distinct (select {from: Tl e: e v: v})) by: e u: (count v)}) 'e))
+(count Ml1) -- 60000
+(at Ml1 'u) -- (at Ol1 'u)
+(set Ml2 (xasc (select {from: Tl by: f n: (count v) u: (count (distinct v))}) 'f))
+(set Ol2 (xasc (select {from: (distinct (select {from: Tl f: f v: v})) by: f u: (count v)}) 'f))
+(count Ml2) -- 60001
+(at Ml2 'u) -- (at Ol2 'u)
+(at Ml2 'n) -- (at (xasc (select {from: Tl by: f n: (count v)}) 'f) 'n)
+;; a TIMESPAN key: counted under the map's 65536 rows (the scatter's
+;; routes) and over them (a lone key on the route its groups and workers
+;; take; the composite [k j] over the dense map)
+(set Ts1 (table [k v] (list (as 'TIMESPAN (% (til 1000) 7)) (% (til 1000) 13))))
+(at (xasc (select {from: Ts1 by: k u: (count (distinct v)) n: (count v)}) 'k) 'u) -- [13 13 13 13 13 13 13]
+(set Ts2 (table [k j v] (list (as 'TIMESPAN (% rm 7)) jm vm)))
+(at (xasc (select {from: Ts2 by: k u: (count (distinct v)) n: (count v)}) 'k) 'u) -- (map (fn [g] (count (distinct (at vm (where (== (% rm 7) g)))))) (til 7))
+(set Mts (xasc (select {from: Ts2 by: [k j] u: (count (distinct v)) n: (count v)}) [k j]))
+(set Ots (xasc (select {from: (distinct (select {from: Ts2 k: k j: j v: v})) by: [k j] u: (count v)}) [k j]))
+(count Mts) -- 28
+(at Mts 'u) -- (at Ots 'u)
+;; each count beside its own key, unsorted: a dense map and a tuple table
+;; joined by key to the oracle (the join keeps the result's row order)
+(set Mo1 (select {from: Tm by: [k j] n: (count v) u: (count (distinct v))}))
+(set Jo1 (left-join [k j] Mo1 (select {from: (distinct (select {from: Tm k: k j: j v: v})) by: [k j] w: (count v)})))
+(count Mo1) -- 12
+(at Jo1 'k) -- (at Mo1 'k)
+(at Jo1 'j) -- (at Mo1 'j)
+(at Jo1 'u) -- (at Jo1 'w)
+(set Mo2 (select {from: Tn by: [c d] n: (count v) u: (count (distinct v))}))
+(set Jo2 (left-join [c d] Mo2 (select {from: (distinct (select {from: Tn c: c d: d v: v})) by: [c d] w: (count v)})))
+(count Mo2) -- 12
+(at Jo2 'c) -- (at Mo2 'c)
+(at Jo2 'd) -- (at Mo2 'd)
+(at Jo2 'u) -- (at Jo2 'w)

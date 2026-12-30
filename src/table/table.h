@@ -46,6 +46,7 @@ int64_t ray_parted_nrows(ray_t* parted_col);
 
 /* Logical rows of any column object (plain, parted wrapper, MAPCOMMON,
  * RAY_ENCCOL) without decoding. */
+bool ray_table_col_is_valid(ray_t* col);
 int64_t ray_table_col_nrows(ray_t* col);
 
 typedef struct {
@@ -55,9 +56,14 @@ typedef struct {
     int64_t  n_segs;      /* parted: segment count; else 0 */
     uint8_t  index_kind;  /* attached (gen 0) or recorded (gen 2) ray_idx_kind_t */
     bool     unique;
-    int64_t  null_count;  /* generation 2: exact, from the directory; -1 when unknown */
+    int64_t  null_count;  /* -1 when unknown; generation 2: RAY_COL_NULLS_LAZY, exact by
+                           * ray_col_meta_nulls (its directory summed on first use) */
     ray_t*   enc;         /* borrowed RAY_ENCCOL, or NULL */
 } ray_col_meta_t;
+#define RAY_COL_NULLS_LAZY (-2)
+/* m->null_count, the directory of a generation-2 column summed for it on
+ * the column's first ask. */
+int64_t ray_col_meta_nulls(const ray_col_meta_t* m);
 
 bool    ray_col_meta_of(ray_t* col, ray_col_meta_t* m);          /* any slot object */
 bool    ray_table_col_meta(ray_t* tbl, int64_t name_id, ray_col_meta_t* m);
@@ -79,6 +85,11 @@ ray_t*  ray_table_get_col_enc_idx(ray_t* tbl, int64_t idx);
  * NULL when absent: for handing a column to another table unread. */
 ray_t*  ray_table_slot(ray_t* tbl, int64_t name_id);
 ray_t*  ray_table_slot_idx(ray_t* tbl, int64_t idx);
+
+/* Read the cached classification of the exact LIST slot, scanning on a
+ * miss when classify is true. Returns 1 for dictionaries, 0 for none,
+ * and -1 when unknown. */
+int ray_table_list_col_has_dict(ray_t* tbl, int64_t sym, ray_t* col, bool classify);
 
 /* The first slot of `tbl`, which must be a RAY_TABLE, read inline from its
  * {schema, cols} payload (table.c), or NULL when it has no column: for a

@@ -18,7 +18,7 @@
 (set cols (fn [n e] (fold concat "" (map (fn [j] (format "a%: % " j (format e j))) (til n)))))
 (at (eval (parse (format "(select {% from: u})" (cols 1000 "(+ v %)")))) 'a999) -- [1000 1001 2023]
 (at (eval (parse (format "(select {% from: u})" (cols 2100 "(+ v %)")))) 'a2099) -- [2100 2101 3123]
-(eval (parse (format "(select {% from: u where: (> v 1)})" (cols 2100 "(+ v %)")))) !- limit
+(at (eval (parse (format "(select {% from: u where: (> v 1)})" (cols 2100 "(+ v %)")))) 'a2099) -- [2101 3123]
 ;; a helper whose body is large
 (set hb (eval (parse (format "(fn [v] %)" (w 10)))))
 (at (select {a: (hb v) b: (hb k) c: (hb v) d: (hb k) e: (hb v) from: u where: (> v 1)}) 'e) -- [2048 1048576]

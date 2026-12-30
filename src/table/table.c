@@ -73,7 +73,58 @@ static inline ray_t* tbl_cols(ray_t* tbl) {
     return tbl_slots(tbl)[1];
 }
 
-static bool table_col_is_valid(ray_t* col) {
+/* The private column list uses two bits per slot for lazy LIST
+ * classification. A table with more slots still supports the uncached path.
+ * The final byte disables the cache once raw writable slots are exposed. */
+enum {
+    TBL_LIST_DICT_UNKNOWN = 0,
+    TBL_LIST_DICT_ABSENT = 1,
+    TBL_LIST_DICT_PRESENT = 2,
+    TBL_LIST_DICT_MASK = 3,
+    TBL_LIST_DICT_CACHE_BYTES = sizeof(((ray_t*)0)->aux) - 1,
+    TBL_LIST_DICT_CACHE_SLOTS = TBL_LIST_DICT_CACHE_BYTES * 4,
+};
+
+static void tbl_forget_list_col(ray_t* cols, int64_t idx) {
+    if (idx >= TBL_LIST_DICT_CACHE_SLOTS) return;
+    uint8_t mask = (uint8_t)(TBL_LIST_DICT_MASK << (2 * (idx % 4)));
+    __atomic_fetch_and(&cols->aux[idx / 4], (uint8_t)~mask, __ATOMIC_RELAXED);
+}
+
+int ray_table_list_col_has_dict(ray_t* tbl, int64_t sym, ray_t* col, bool classify) {
+    if (!tbl_is_table(tbl) || !col || col->type != RAY_LIST) return -1;
+    ray_t* cols = tbl_cols(tbl);
+    ray_t* schema = tbl_schema(tbl);
+    if (!cols || !schema || cols->len != schema->len ||
+        __atomic_load_n(&cols->aux[TBL_LIST_DICT_CACHE_BYTES], __ATOMIC_RELAXED))
+        return -1;
+
+    const int64_t* names = ray_data(schema);
+    ray_t** slots = ray_data(cols);
+    for (int64_t i = 0; i < cols->len && i < TBL_LIST_DICT_CACHE_SLOTS; i++) {
+        if (names[i] != sym) continue;
+        if (slots[i] != col) return -1;
+        unsigned shift = 2 * (i % 4);
+        uint8_t* cached = &cols->aux[i / 4];
+        int kind = (__atomic_load_n(cached, __ATOMIC_RELAXED) >> shift) & TBL_LIST_DICT_MASK;
+        if (kind == TBL_LIST_DICT_UNKNOWN) {
+            if (!classify) return -1;
+            kind = TBL_LIST_DICT_ABSENT;
+            ray_t** cells = ray_data(col);
+            for (int64_t j = 0; j < col->len; j++) {
+                if (cells[j] && cells[j]->type == RAY_DICT) {
+                    kind = TBL_LIST_DICT_PRESENT;
+                    break;
+                }
+            }
+            __atomic_fetch_or(cached, (uint8_t)(kind << shift), __ATOMIC_RELAXED);
+        }
+        return kind == TBL_LIST_DICT_PRESENT;
+    }
+    return -1;
+}
+
+bool ray_table_col_is_valid(ray_t* col) {
     if (!col || RAY_IS_ERR(col)) return false;
     return col->type == RAY_LIST ||
            ray_is_vec(col) ||
@@ -165,7 +216,7 @@ ray_t* ray_table_add_col(ray_t* tbl, int64_t name_id, ray_t* col_vec) {
         ray_release(tbl);
         return err;
     }
-    if (!table_col_is_valid(col_vec)) {
+    if (!ray_table_col_is_valid(col_vec)) {
         ray_release(tbl);
         return ray_error("domain", "table add_col: column must be list/vector-like, got %s",
                          col_vec ? ray_type_name(col_vec->type) : "null");
@@ -222,7 +273,7 @@ ray_t* ray_table_validate_rectangular(ray_t* tbl, const char* context) {
     int64_t expected = 0;
     for (int64_t i = 0; i < cols->len; i++) {
         ray_t* col = col_ptrs[i];
-        if (!table_col_is_valid(col))
+        if (!ray_table_col_is_valid(col))
             return ray_error("domain", "%s: column must be list/vector-like, got %s",
                              where, col ? ray_type_name(col->type) : "null");
         int64_t got = table_col_nrows(col);
@@ -245,8 +296,16 @@ ray_t* ray_table_validate_rectangular(ray_t* tbl, const char* context) {
  * getters.
  * -------------------------------------------------------------------------- */
 
+#ifdef DEBUG
+static uint64_t g_name_lookups;
+uint64_t ray_table_name_lookups_for_test(void) { return __atomic_load_n(&g_name_lookups, __ATOMIC_RELAXED); }
+#endif
+
 static ray_t* tbl_slot_by_name(ray_t* tbl, int64_t name_id) {
     if (!tbl_is_table(tbl)) return NULL;
+#ifdef DEBUG
+    __atomic_fetch_add(&g_name_lookups, 1, __ATOMIC_RELAXED);
+#endif
     ray_t* schema = tbl_schema(tbl);
     ray_t* cols   = tbl_cols(tbl);
     if (!schema || !cols) return NULL;
@@ -264,6 +323,12 @@ static ray_t* tbl_slot_by_idx(ray_t* tbl, int64_t idx) {
     if (!cols) return NULL;
     if (idx < 0 || idx >= cols->len) return NULL;
     return ((ray_t**)ray_data(cols))[idx];
+}
+
+int64_t ray_col_meta_nulls(const ray_col_meta_t* m) {
+    if (m->null_count != RAY_COL_NULLS_LAZY) return m->null_count;
+    ray_enccol_t* e = m->enc ? ray_enccol_of(m->enc) : NULL;
+    return e ? ray_enccol_null_count(e) : -1;
 }
 
 bool ray_col_meta_of(ray_t* c, ray_col_meta_t* m) {
@@ -359,7 +424,8 @@ bool ray_table_col_has_nulls(ray_t* tbl, int64_t name_id) {
     if (!c) return false;
     ray_col_meta_t m;
     ray_col_meta_of(c, &m);
-    if (m.null_count >= 0) return m.null_count > 0;          /* generation 2: directory */
+    int64_t nc = ray_col_meta_nulls(&m);
+    if (nc >= 0) return nc > 0;                              /* generation 2: directory */
     if (m.enc) return (m.attrs & RAY_ATTR_HAS_NULLS) != 0;
     if (RAY_IS_PARTED(c->type)) {             /* the wrapper carries no flag: ask each segment */
         /* A text wrapper caches its answer in aux[0] (PARTED_TEXT_NULLS_*):
@@ -381,7 +447,8 @@ bool ray_table_col_has_nulls(ray_t* tbl, int64_t name_id) {
             ray_col_meta_t sm;
             if (!ray_col_meta_of(segs[i], &sm)) continue;
             bool text = !sm.enc && (sm.type == RAY_SYM || sm.type == RAY_STR);
-            bool nulls = sm.null_count >= 0 ? sm.null_count > 0   /* an encoded segment's directory */
+            int64_t snc = ray_col_meta_nulls(&sm);
+            bool nulls = snc >= 0 ? snc > 0                      /* an encoded segment's directory */
                        /* a plain text segment: the exact check, which scans
                         * the payload (text nulls are in-band, no flag) */
                        : text ? ray_vec_has_nulls(segs[i])
@@ -441,6 +508,7 @@ ray_err_t ray_table_set_col_idx(ray_t* tbl, int64_t idx, ray_t* col_vec) {
     ray_retain(col_vec);
     ray_release(cv[idx]);
     cv[idx] = col_vec;
+    tbl_forget_list_col(cols, idx);
     return RAY_OK;
 }
 
@@ -542,8 +610,9 @@ ray_t* ray_table_cols_inplace(ray_t* tbl) {
     ray_t** cv = (ray_t**)ray_data(cols);
     for (int64_t i = 0; i < cols->len; i++)
         if (cv[i] && cv[i]->type == RAY_ENCCOL) return NULL;
-    /* the caller may replace column objects in place */
+    /* The caller may mutate column objects or replace slots in place. */
     tbl->attrs &= (uint8_t)~RAY_ATTR_ORDER_NOTES;
+    __atomic_store_n(&cols->aux[TBL_LIST_DICT_CACHE_BYTES], 1, __ATOMIC_RELAXED);
     return cols;
 }
 

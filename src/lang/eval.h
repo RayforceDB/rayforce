@@ -116,7 +116,12 @@ enum {
     OP_LOADSELF,      /* push the running lambda (bare `self` as a value) */
     OP_MKCLOSURE,     /* pop slots (I64), names (SYM), template (LAMBDA):
                        * push a closure sharing the template's bytecode,
-                       * capturing the current frame's named slots */
+                       * capturing the current frame's named slots.  The
+                       * template may be a LIST [template, every name,
+                       * every slot, heads, the template binding every
+                       * name, made on first use]: when a head holds eval or
+                       * resolve, every local is captured (#2785; heads
+                       * as RAY_CLO_HEAD_* describes) */
     OP_LOADENVG,      /* push local slot (1 byte) or, when the slot is still
                        * empty (a `let` that has not run), the global named
                        * by cpool[2-byte index], as the tree walker would */
@@ -216,6 +221,7 @@ enum { PATHGETB_MAX = 16 };
  *   data[1] = ray_t* body          (parsed body, same as interpreted)
  *   data[2] = ray_t* bytecode      (RAY_U8 vector of opcodes)
  *   data[3] = ray_t* constants     (RAY_LIST of constant pool entries)
+ *              Uncompiled query text owns its optional callback copy here.
  *   data[4] = int32_t n_locals    (number of local slots needed)
  *   data[5] = ray_t* nfo          (source location info, NULL if absent)
  *   data[6] = ray_t* dbg          (debug metadata, NULL if absent)
@@ -240,6 +246,11 @@ enum { PATHGETB_MAX = 16 };
 #define LAMBDA_SLOT_TRUSTED   10
 
 #define RAY_FN_COMPILED  0x40   /* lambda has been compiled to bytecode */
+/* A closure that keeps every local it could see where it was made, not only
+ * those its body names: a name its body calls held eval or resolve then
+ * (#2785).  Its compiled body binds every capture, as a body that calls
+ * eval by its own name does. */
+#define RAY_FN_CAPALL    0x01
 
 #define LAMBDA_PARAMS(lam)    (((ray_t**)ray_data(lam))[0])
 #define LAMBDA_BODY(lam)      (((ray_t**)ray_data(lam))[1])   /* not-a-table */
@@ -300,6 +311,9 @@ typedef struct {
                            * an OP_SCOPE_BEGIN..END window must unwind the
                            * materialized frame(s) before the handler runs */
     bool     value;     /* armed by OP_TRAPV: push no error value */
+    uint64_t row_reads; /* ray_env_row_reads and the global epoch at the
+                         * trap point, 32 low bits each (vm_trap_mark):
+                         * what a failed body read (#3164) */
 } vm_trap_t;
 
 #define VM_TRAP_SIZE 16
@@ -335,6 +349,10 @@ ray_t* ray_eval_str_source(const char* source, ray_t** source_out);
 
 /* Compile a lambda's body to bytecode. Called lazily on first invocation. */
 void ray_compile(ray_t* lambda);
+bool ray_compile_special_name(int64_t id);
+/* Iterator setup only. True when a private compiled copy is ready. */
+enum { QUERY_CALLBACK_MIN_CALLS = 8 };
+bool ray_prepare_query_callback(ray_t* lambda, int64_t calls);
 /* ray_compile for a lambda with nothing captured, also handing back the
  * bindings its code depends on (see compile.c). */
 bool ray_compile_definition(ray_t* lambda, ray_t** deps);
@@ -345,6 +363,16 @@ bool ray_compile_definition(ray_t* lambda, ray_t** deps);
  * mentions; all of them under eval/resolve), as a SYM vector or NULL. */
 ray_t* ray_closure_capture_names(ray_t* lambda);
 ray_t* ray_closure_mentioned_syms(ray_t* body, bool* dynamic, int64_t* weight);
+ray_t* ray_closure_mentioned_heads(ray_t* body, bool* dynamic, int64_t* weight, ray_t** heads);
+/* A closure's call heads (#2785) are kept as I64 tables [g_builtin_epoch,
+ * count, (slot or -1, name, flags)...]: flags mark a dotted name, and a
+ * plain name whose global was a builtin other than eval or resolve
+ * (ray_closure_head_stable) when the table was made, which need not be
+ * looked at again while the epoch stands; count is how many heads are not
+ * so marked alone. */
+#define RAY_CLO_HEAD_DOTTED 1
+#define RAY_CLO_HEAD_STABLE 2
+bool   ray_closure_head_stable(int64_t sym);
 ray_t* ray_closure_names_from(ray_t* closure, ray_t* mentioned, bool dynamic);
 /* The closure dict shape the compiled capture binding assumes: NULL, or SYM
  * keys with a LIST of values of the same length. */
@@ -382,10 +410,39 @@ void ray_eval_clear_interrupt(void);
 int  ray_eval_is_interrupted(void);
 /* Depth of the evaluation in progress on this thread: 0 between statements. */
 int  ray_eval_depth(void);
+/* Scope depth at entry to the innermost eval builtin, or 0 when no query
+ * was running then (lookups keep the ordinary walk). A query opened
+ * inside that text binds its own columns, as usual. */
+extern _Thread_local int32_t ray_eval_text_depth;
+/* The name of the call head the tree walker is looking up in that text,
+ * or -1. */
+extern _Thread_local int64_t ray_eval_head_sym;
 /* From `on` to off nothing is evaluated on this thread: each evaluation and
  * call raises limit.  For a query that is to raise limit and must not run
  * what is left of it. */
 void ray_eval_refuse(bool on);
+
+/* One evaluation of a text whose forms are shared (#2729): a helper written
+ * in place holds its argument at every read of its parameter, one form, so
+ * nested helpers evaluated it once per read, at every level.  Between
+ * ray_eval_share_begin and ray_eval_share_end the forms given to
+ * ray_eval_share_form are evaluated once each: a second read answers the
+ * value, and the row provenance, of the first.  The caller gives only forms
+ * whose value hangs on nothing that may change under the evaluation (no
+ * effect is in the text it evaluates, and no name is bound again in it).
+ * A form is answered from the first read only at the scope depth of the
+ * begin, and only while no profiler counts calls; an error and a lazy value
+ * are not kept.  The values are released at the end. */
+typedef struct ray_eval_share_s ray_eval_share_t;
+ray_eval_share_t* ray_eval_share_begin(void);
+/* True when the form was not given before (and is now kept). */
+bool ray_eval_share_form(ray_eval_share_t* s, ray_t* form);
+void ray_eval_share_end(ray_eval_share_t* s);
+#ifdef DEBUG
+/* Test seam: the lists ray_eval evaluated on this thread since the test
+ * last set it to 0; a form a share answers is not counted (#2729). */
+extern _Thread_local uint64_t ray_eval_lists_for_test;
+#endif
 
 /* Return the current eval context's nfo (source location) object, or NULL. */
 /* A top-level request has ended and released its parsed text: sweep the
@@ -393,6 +450,12 @@ void ray_eval_refuse(bool on);
  * when the request made none).  Every entry point that parses and
  * evaluates text, or evaluates a received object, calls it. */
 void   ray_eval_request_end(void);
+/* The top-level forms of a script file: `list`, when it is the `do` the
+ * parser wraps them in, has the decode cache trimmed between its forms as
+ * a REPL line has after each (ray_enccol_cache_trim_form); NULL clears it.
+ * A file is otherwise one statement, so the kept decodes and the text
+ * keys' budget (ray_enccol_take_text_keys) would span all of it. */
+void   ray_eval_statement_forms(ray_t* list);
 /* End a request's --query-mem scope (ray_query_mem_begin).  When the request
  * crossed the limit, the interrupt that stopped it is cleared and its result,
  * whatever it is, is released and a limit error returned; else `result`. */
@@ -427,7 +490,9 @@ void ray_eval_set_restricted(bool on);
  * names a binding; the value spelling runs (#1878). */
 bool ray_fn_restricted_named(const ray_t* fn);
 bool ray_eval_get_restricted(void);
-typedef struct { bool restricted; int32_t base; } ray_restrict_save_t;
+/* counted: enter saved and zeroed the refusal count (#1962), so leave
+ * restores `refused`; neither side restricted leaves it alone. */
+typedef struct { bool restricted; bool counted; int32_t base; int64_t refused; } ray_restrict_save_t;
 void ray_eval_restrict_enter(bool on, ray_restrict_save_t* s);
 void ray_eval_restrict_leave(const ray_restrict_save_t* s);
 
@@ -521,6 +586,7 @@ ray_t* ray_map_fn(ray_t** args, int64_t n);
 ray_t* ray_pmap_fn(ray_t** args, int64_t n);
 ray_t* ray_fold_fn(ray_t** args, int64_t n);
 ray_t* ray_scan_fn(ray_t** args, int64_t n);
+ray_t* ray_converge_fn(ray_t** args, int64_t n);
 ray_t* ray_prior_fn(ray_t** args, int64_t n);
 ray_t* ray_filter_fn(ray_t* vec, ray_t* mask);
 ray_t* ray_apply_fn(ray_t** args, int64_t n);
@@ -587,6 +653,7 @@ ray_t* ray_mdev_fn(ray_t* n, ray_t* x);
 /* Table construction */
 ray_t* ray_list_fn(ray_t** args, int64_t n);
 ray_t* ray_table_fn(ray_t* names, ray_t* cols);
+ray_t* ray_hconcat_fn(ray_t* a, ray_t* b);
 ray_t* ray_key_fn(ray_t* x);
 ray_t* ray_value_fn(ray_t* x);
 
@@ -706,6 +773,11 @@ ray_t* ray_fn(ray_t** args, int64_t n);
 ray_t* ray_raise_fn(ray_t* val);
 ray_t* ray_try_fn(ray_t* expr, ray_t* handler_expr);
 ray_t* ray_try_finish(ray_t* result, ray_t* handler_expr);
+/* ray_try_finish of a failed body that read `drop` of the counted frame
+ * (ray_try_body_reads of the count and global epoch at its start): dropped
+ * when the handler does not see the error (#3164). */
+ray_t* ray_try_finish_reads(ray_t* result, ray_t* handler_expr, uint64_t drop);
+uint64_t ray_try_body_reads(uint64_t reads, uint64_t ge);
 uint8_t ray_eval_last_rows(void);
 int8_t ray_eval_rows(void);
 void ray_eval_set_rows(int8_t rows);

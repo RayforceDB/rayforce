@@ -1,0 +1,35 @@
+;; sum of a LIST whose cell is a numeric vector raises a type error that
+;; names the cell as a vector, in the first slot or a later one, so it does
+;; not read as if the cell were not numeric (#3305).  Other cells, temporal
+;; lists and the other reducers keep their messages.
+(at (try (sum (list [7 8] [9 10])) (fn [e] e)) 'code) -- 'type
+(at (try (sum (list [7 8] [9 10])) (fn [e] e)) 'msg) -- "sum: list elements must be numeric atoms, got I64 vector"
+(at (try (sum (list 1 [9 10])) (fn [e] e)) 'code) -- 'type
+(at (try (sum (list 1 [9 10])) (fn [e] e)) 'msg) -- "sum: list elements must be numeric atoms, got I64 vector"
+(at (try (sum (list 1 2 [9 10])) (fn [e] e)) 'msg) -- "sum: list elements must be numeric atoms, got I64 vector"
+(at (try (sum (list [1.5 2.5] 1)) (fn [e] e)) 'msg) -- "sum: list elements must be numeric atoms, got F64 vector"
+(at (try (sum (list 1.5 [1.5 2.5])) (fn [e] e)) 'msg) -- "sum: list elements must be numeric atoms, got F64 vector"
+(at (try (sum (list [true false] 1)) (fn [e] e)) 'msg) -- "sum: list elements must be numeric atoms, got B8 vector"
+(at (try (sum (list 1 [true false])) (fn [e] e)) 'msg) -- "sum: list elements must be numeric atoms, got B8 vector"
+(at (try (sum (value (group [1 1 2]))) (fn [e] e)) 'msg) -- "sum: list elements must be numeric atoms, got I64 vector"
+
+;; a LIST column of vectors, direct and grouped
+(set t (table [g v] (list [1 1 2] (list [7 8] [9 10] [1 2]))))
+(at (try (select {s: (sum v) from: t}) (fn [e] e)) 'code) -- 'type
+(at (try (select {s: (sum v) from: t}) (fn [e] e)) 'msg) -- "sum: list elements must be numeric atoms, got I64 vector"
+(at (try (select {s: (sum v) from: t by: g}) (fn [e] e)) 'code) -- 'type
+(at (try (select {s: (sum v) from: t by: g}) (fn [e] e)) 'msg) -- "sum: list elements must be numeric atoms, got I64 vector"
+
+;; unchanged: numeric and temporal lists, other cells, other reducers
+(sum (list 1 2 3)) -- 6
+(sum (list 1 2.5)) -- 3.5
+(sum (list 00:00:01.000 00:00:02.000)) -- 00:00:03.000
+(at (try (sum (list 1 2024.01.01)) (fn [e] e)) 'msg) -- "sum: list elements must be numeric, got date"
+(at (try (sum (list 1 00:00:02.000)) (fn [e] e)) 'msg) -- "sum: list elements must be numeric, got time"
+(at (try (sum (list [2024.01.01] 1)) (fn [e] e)) 'msg) -- "sum: list elements must be numeric, got DATE"
+(at (try (sum (list 'a 1)) (fn [e] e)) 'msg) -- "sum: list elements must be numeric, got sym"
+(at (try (sum (list 1 'a)) (fn [e] e)) 'msg) -- "sum: list elements must be numeric, got sym"
+(at (try (sum (list (list 1) 1)) (fn [e] e)) 'msg) -- "sum: list elements must be numeric, got LIST"
+(at (try (avg (list [7 8] [9 10])) (fn [e] e)) 'msg) -- "avg: list elements must be numeric, got I64"
+(at (try (min (list 1 [9 10])) (fn [e] e)) 'msg) -- "min: list elements must be numeric, got I64"
+(at (try (max (list [7 8] 1)) (fn [e] e)) 'msg) -- "max: list elements must be numeric, got I64"

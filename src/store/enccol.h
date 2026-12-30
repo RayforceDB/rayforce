@@ -64,7 +64,9 @@ typedef struct ray_enccol_s {
     uint64_t        size;
     ray_enc_hdr_t   hdr;            /* the header's copy */
     int64_t         n_chunks;
-    int64_t         null_count;     /* sum of the directory null counts */
+    _Atomic(int8_t)  parted_nulls;  /* parted: a segment holds a null (enc_parted_nulls) */
+    _Atomic(int64_t) null_count;    /* sum of the directory null counts, -1 until summed
+                                     * (ray_enccol_null_count) */
     struct ray_sym_domain_s* dom;   /* SYM: the domain ids resolve over (retained unless runtime) */
     bool            dom_owned;
     bool            synthetic;      /* an in-memory stand-in (a ragged partition's absent
@@ -97,6 +99,8 @@ typedef struct ray_enccol_s {
     struct ray_enccol_s* dec_next;
     _Atomic(bool)   dec_listed;
     _Atomic(uint64_t) dec_used;     /* the statement that last asked for the decode */
+    _Atomic(bool)   text_key;       /* a key reads its strings (ray_enccol_take_text_keys) */
+    uint64_t        text_stmt;      /* the statement its text keys last took it in, + 1 (under the lock) */
     _Atomic(uint64_t) decoded_bytes;  /* bytes produced by this column's vector decodes */
     /* the first rows a take: read, whole vectors decoded (ray_enccol_head_put):
      * at most RAY_ENCCOL_HEAD_MAX rows and RAY_ENCCOL_HEAD_BYTES, under the
@@ -129,6 +133,8 @@ static inline void ray_enc_sdict_entry(const ray_enc_sdict_t* d, uint32_t k, con
 }
 
 ray_enccol_t* ray_enccol_of(ray_t* v);
+/* The column's null rows: the directory's null counts summed on first use. */
+int64_t ray_enccol_null_count(ray_enccol_t* e);
 ray_t*  ray_enccol_open(void* mapped, size_t size, const char* path,
                         struct ray_sym_domain_s* dom, bool require_dom);
 ray_t*  ray_enccol_wrap(ray_enccol_t* e);
@@ -139,8 +145,15 @@ size_t  ray_enccol_own_bytes(ray_t* v);
 int     ray_enccol_children(ray_t* v, ray_t* out[3]);
 
 /* Chunk c's 64 descriptors, in place in the mapping (valid while the
- * column is).  The file is ours: they are read as written. */
+ * column is).  The file is ours: they are read as written.  NULL when the
+ * chunk's directory entry places them outside the file or off 8-byte
+ * alignment (checked here, not at open): a reader with an error path
+ * fails with ray_enccol_chunk_corrupt, any other takes its general path,
+ * whose read fails. */
 const ray_enc_desc_t* ray_enccol_descs(const ray_enccol_t* e, int64_t c);
+/* The owned `corrupt` error for chunk c, whose directory entry
+ * ray_enccol_descs refused. */
+ray_t* ray_enccol_chunk_corrupt(const ray_enccol_t* e, int64_t c);
 /* Vector j of chunk c read in place: the mapped payload of a RAW vector
  * with no nulls and no trailer (F32, F64 and the integer types, SYM
  * included), whose bits equal its decode.  NULL: decode it instead. */
@@ -308,13 +321,34 @@ void ray_enccol_head_refuse(ray_t* encv, int64_t n);
 /* Whether a whole decode of the column would stay cached from one
  * statement to the next: its generation-0 bytes (a STR column's pool with
  * its slots; a parted column's segments summed) fit the budget
- * ray_enccol_cache_trim keeps (a quarter of the anonymous watermark; no
+ * ray_enccol_cache_trim keeps (an eighth of the anonymous watermark; no
  * watermark keeps everything).  A consumer that can read the column by
  * range does so when it would not: such a decode takes the column's whole
  * size at once and is dropped at the statement's end, so every query pays
  * it again.  Metadata only. */
 bool   ray_enccol_decode_kept(ray_t* encv);
-/* Test hook: a positive budget replaces the quarter of the watermark in
+/* The SYM columns n encs whose strings a key reads, each read by range
+ * otherwise (not decoded, past the kept budget): whether the key may
+ * decode them whole instead (key_range_plan), the per-code paths then
+ * reading each entry the rows use once, in dictionary order, where each
+ * range reads its own entries again.  Yes while the whole decodes the text
+ * keys of this statement took, these with them, stay within twice the kept
+ * budget (a quarter of the anonymous watermark): the trim that would drop
+ * them runs only at the statement's end.  Taken, each column is marked,
+ * and from then on ray_enccol_cache_trim counts its decode at half its
+ * bytes, so that one within twice the budget stays from one statement to
+ * the next and the next such key reads it from memory.  The other readers
+ * (ray_enccol_decode_kept) count it whole.  Metadata only.
+ *
+ * The peak, in real bytes: the kept decodes the trim left, up to twice the
+ * budget when all are text keys' (each counted at half), and the whole
+ * decodes this statement's text keys take, up to twice the budget again --
+ * four times the budget, half the anonymous watermark.  On a 32 GB box
+ * (24 GB watermark, a 3 GB budget) 12 GB of decodes, which leaves 12 GB
+ * under the watermark to the statement's other memory.  The 1B-row query
+ * this was made for holds one 4 GB decode. */
+bool   ray_enccol_take_text_keys(ray_t* const* encs, int n);
+/* Test hook: a positive budget replaces the eighth of the watermark in
  * ray_enccol_decode_kept until reset to 0. */
 void   ray_enccol_test_kept_limit(int64_t bytes);
 /* Test hook: drop every kept decode, whatever holds it, before a test
@@ -323,7 +357,7 @@ void   ray_enccol_test_kept_limit(int64_t bytes);
 void   ray_enccol_test_cache_drop_all(void);
 
 /* At a statement boundary: drop the whole-column decodes, least recently
- * asked for first, until those still kept fit a quarter of the anonymous
+ * asked for first, until those still kept fit an eighth of the anonymous
  * watermark.  A decode counts with what it holds: a STR decode's pool, a
  * parted decode's segments.  A decode something else retains is neither
  * counted nor dropped (dropping it would free nothing and the next read
@@ -331,6 +365,11 @@ void   ray_enccol_test_cache_drop_all(void);
  * (a request served from inside a statement's sync send) or a dispatch is in
  * flight, and without a watermark. */
 void   ray_enccol_cache_trim(void);
+/* The same between two top-level forms of a script file, which runs as
+ * one `do` (ray_eval_statement_forms): the form before has returned, and
+ * the `do`'s own frame is the only evaluation on the stack.  What its
+ * locals hold is not the cache's alone and is not dropped. */
+void   ray_enccol_cache_trim_form(void);
 /* At ray_runtime_destroy, before the heap goes: no column the host did not
  * release stays on the trim's list. */
 void   ray_enccol_runtime_end(void);
@@ -432,11 +471,11 @@ void   ray_enccol_set_synthetic(ray_t* encv);
 bool   ray_enccol_is_synthetic(ray_t* encv);
 
 /* A column's format, for .idx.info: vectors per encoding code (RAW ..
- * FSST), file bytes, generation-0 bytes, whether the plain column exists.
+ * GUID_DICT), file bytes, generation-0 bytes, whether the plain column exists.
  * Reads descriptors only (statistics are reported, never trusted to size
  * memory) and never decodes a payload. */
 typedef struct {
-    int64_t  vectors[10];
+    int64_t  vectors[RAY_ENC_N_CODES];
     uint64_t encoded_bytes;   /* file bytes (end_off) of real encoded files; a plain parted segment
                                * counts its raw bytes, a synthetic stand-in counts 0 */
     uint64_t raw_bytes;       /* materialized payload: len * width (+ the decoded STR pool, which
@@ -474,7 +513,8 @@ void ray_enccol_dir_totals(ray_enccol_t* e, ray_enc_col_totals_t* out);
 /* File byte range holding rows [lo, hi): from the first touched chunk's
  * descriptors to the end of the last touched chunk.  Precondition:
  * 0 <= lo < hi <= e->len (a row past the end would read a directory entry
- * past the last chunk). */
+ * past the last chunk).  An empty range when either entry lies outside the
+ * file (ray_enccol_descs). */
 void ray_enccol_byte_range(const ray_enccol_t* e, int64_t lo, int64_t hi,
                            uint64_t* off, uint64_t* len);
 

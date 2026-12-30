@@ -26,6 +26,7 @@
 #include "test.h"
 #include <rayforce.h>
 #include "lang/eval.h"
+#include "ops/ops.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,6 +39,90 @@ extern ray_runtime_t* __RUNTIME;
 
 static void public_api_setup(void)    { ray_runtime_create(0, NULL); }
 static void public_api_teardown(void) { ray_runtime_destroy(__RUNTIME); }
+
+static test_result_t test_public_ser_owned(void) {
+    ray_t* (*serialize)(ray_t*) = ray_ser;
+    int64_t data[] = { 7, -4, 22 };
+    ray_t* inputs[] = { NULL, ray_i64(42), ray_vec_from_raw(RAY_I64, data, 3),
+                        ray_error("type", "original message") };
+    for (size_t i = 0; i < sizeof inputs / sizeof inputs[0]; i++) {
+        ray_t* input = inputs[i];
+        ray_t* a = serialize(input);
+        ray_t* b = serialize(input);
+        TEST_ASSERT_TRUE(a && a->type == RAY_U8 && a->len > 0);
+        TEST_ASSERT_TRUE(b && b->type == RAY_U8);
+        if (RAY_IS_ERR(input)) ray_error_free(input);
+        else ray_release(input);
+        TEST_ASSERT_EQ_I(a->len, b->len);
+        TEST_ASSERT_MEM_EQ(a->len, ray_data(a), ray_data(b));
+        ray_release(a);
+        ray_release(b);
+    }
+    PASS();
+}
+
+static test_result_t test_public_ser_failure(void) {
+    ray_t* input = ray_i64(1);
+    for (int i = 0; i < 513; i++) {
+        ray_t* outer = ray_list_append(ray_list_new(1), input);
+        ray_release(input);
+        input = outer;
+    }
+    ray_t* err = ray_ser(input);
+    TEST_ASSERT_TRUE(RAY_IS_ERR(err));
+    TEST_ASSERT_EQ_I(input->rc, 1);
+    ray_release(input);
+    ray_error_free(ray_error("type", "later error"));
+    ray_error_clear();
+    ray_t* bytes = ray_ser(NULL);
+    TEST_ASSERT_TRUE(bytes && bytes->type == RAY_U8);
+    ray_release(bytes);
+    TEST_ASSERT_STR_EQ(ray_err_code(err), "limit");
+    TEST_ASSERT_NOT_NULL(ray_err_msg(err));
+    TEST_ASSERT_STR_EQ(ray_err_msg(err), "serialize: value nested deeper than 512 levels");
+    ray_error_free(err);
+    PASS();
+}
+
+/* A shared graph settles on the first read, even when execution fails. */
+static test_result_t test_public_ser_lazy(void) {
+    for (int fail = 0; fail <= 1; fail++) {
+        ray_t* x = ray_eval_str(fail ? "['a 'b 'a]" : "[1 2 1]");
+        ray_t* distinct = ray_distinct_fn(x);
+        ray_t* lazy = ray_sum_fn(distinct);
+        ray_release(distinct);
+        ray_release(x);
+        TEST_ASSERT_TRUE(ray_is_lazy(lazy));
+        ray_t* a = ray_ser(lazy);
+        TEST_ASSERT_EQ_I(lazy->rc, 1);
+        TEST_ASSERT_EQ_PTR(RAY_LAZY_GRAPH(lazy), fail ? RAY_LAZY_G_FAILED : RAY_LAZY_G_SETTLED);
+        ray_op_t* cached = RAY_LAZY_OP(lazy);
+        ray_t* b = ray_ser(lazy);
+        TEST_ASSERT_EQ_I(lazy->rc, 1);
+        TEST_ASSERT_EQ_PTR(RAY_LAZY_OP(lazy), cached);
+        ray_release(lazy);
+        if (fail) {
+            TEST_ASSERT_TRUE(RAY_IS_ERR(a) && RAY_IS_ERR(b) && a != b);
+            TEST_ASSERT_STR_EQ(ray_err_code(a), "type");
+            ray_error_free(a);
+            TEST_ASSERT_STR_EQ(ray_err_code(b), "type");
+            ray_error_free(b);
+        } else {
+            ray_t* sum = ray_i64(3);
+            ray_t* expected = ray_ser(sum);
+            ray_release(sum);
+            TEST_ASSERT_TRUE(a && b && a->type == RAY_U8 && b->type == RAY_U8);
+            TEST_ASSERT_EQ_I(a->len, expected->len);
+            TEST_ASSERT_EQ_I(b->len, expected->len);
+            TEST_ASSERT_MEM_EQ(a->len, ray_data(a), ray_data(expected));
+            TEST_ASSERT_MEM_EQ(b->len, ray_data(b), ray_data(expected));
+            ray_release(expected);
+            ray_release(a);
+            ray_release(b);
+        }
+    }
+    PASS();
+}
 
 static test_result_t test_public_ipc_client_symbols(void) {
     int64_t   (*connect_fn)(const char*, uint16_t, const char*, const char*, int) = ray_ipc_connect;
@@ -54,6 +139,59 @@ static test_result_t test_public_ipc_client_symbols(void) {
     PASS();
 }
 
+/* The connect options are reachable through rayforce.h alone (#2602):
+ * this file does not include core/ipc.h.  Their values are part of the
+ * API, so each keeps its number. */
+static test_result_t test_public_ipc_connect_options(void) {
+    int64_t (*with_fn)(const char*, uint16_t, const char*, const char*,
+                       const ray_ipc_open_opts_t*) = ray_ipc_connect_with;
+    int  (*pget_fn)(void) = ray_ipc_xport_policy_get;
+    bool (*pset_fn)(int)  = ray_ipc_xport_policy_set;
+    TEST_ASSERT_NOT_NULL((void*)with_fn);
+    TEST_ASSERT_NOT_NULL((void*)pget_fn);
+    TEST_ASSERT_NOT_NULL((void*)pset_fn);
+
+    TEST_ASSERT_EQ_U(RAY_IPC_COMPRESS_NEVER, SIZE_MAX);
+    TEST_ASSERT_EQ_U(RAY_IPC_COMPRESS_AUTO, SIZE_MAX - 1);
+    TEST_ASSERT_EQ_I(RAY_IPC_KEEPALIVE_DEFAULT_MS, 60000);
+    TEST_ASSERT_EQ_I(RAY_IPC_KEEPALIVE_AUTO, 0);
+    TEST_ASSERT_EQ_I(RAY_IPC_KEEPALIVE_OFF, -1);
+    TEST_ASSERT_EQ_I(RAY_IPC_XPORT_AUTO, 0);
+    TEST_ASSERT_EQ_I(RAY_IPC_XPORT_TCP, 1);
+    TEST_ASSERT_EQ_I(RAY_IPC_XPORT_SHM, 2);
+    TEST_ASSERT_EQ_I(RAY_IPC_XPORT_RDMA, 3);
+
+    ray_ipc_open_opts_t o = RAY_IPC_OPEN_OPTS_DEFAULT;
+    TEST_ASSERT_EQ_I(o.timeout_ms, 0);
+    TEST_ASSERT_EQ_U(o.compress_threshold, RAY_IPC_COMPRESS_AUTO);
+    TEST_ASSERT_EQ_I(o.keepalive_ms, RAY_IPC_KEEPALIVE_AUTO);
+    TEST_ASSERT_EQ_I(o.transport, RAY_IPC_XPORT_AUTO);
+
+    /* No poll attached (setup attaches none): NULL options go as far as
+     * ray_ipc_connect does, and a bad transport is refused before that. */
+    void* had = ray_runtime_get_poll();
+    ray_runtime_set_poll(NULL);
+    int64_t h_null = ray_ipc_connect_with("127.0.0.1", 1, NULL, NULL, NULL);
+    o.transport = 4;
+    int64_t h_bad = ray_ipc_connect_with("127.0.0.1", 1, NULL, NULL, &o);
+    ray_runtime_set_poll(had);
+    TEST_ASSERT_EQ_I(h_null, RAY_IPC_ERR_NO_POLL);
+    TEST_ASSERT_EQ_I(h_bad, RAY_IPC_ERR_TRANSPORT);
+
+    /* The process policy: a value outside RAY_IPC_XPORT_* changes nothing. */
+    int before = ray_ipc_xport_policy_get();
+    bool set_tcp = ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
+    int now = ray_ipc_xport_policy_get();
+    bool set_bad = ray_ipc_xport_policy_set(9);
+    int after_bad = ray_ipc_xport_policy_get();
+    ray_ipc_xport_policy_set(before);
+    TEST_ASSERT_TRUE(set_tcp);
+    TEST_ASSERT_EQ_I(now, RAY_IPC_XPORT_TCP);
+    TEST_ASSERT_FALSE(set_bad);
+    TEST_ASSERT_EQ_I(after_bad, RAY_IPC_XPORT_TCP);
+    PASS();
+}
+
 static test_result_t test_public_poll_symbols(void) {
     ray_poll_t* (*create_fn)(void) = ray_poll_create;
     void        (*destroy_fn)(ray_poll_t*) = ray_poll_destroy;
@@ -63,6 +201,16 @@ static test_result_t test_public_poll_symbols(void) {
     void        (*exit_fn)(ray_poll_t*, int64_t) = ray_poll_exit;
     void        (*set_fn)(void*) = ray_runtime_set_poll;
     void*       (*get_fn)(void) = ray_runtime_get_poll;
+    /* Per-listener password and role (#2601). */
+    ray_err_t   (*l_set_fn)(ray_poll_t*, int64_t, const char*, bool) = ray_poll_listener_auth_set;
+    bool        (*l_req_fn)(const ray_poll_t*, int64_t) = ray_poll_listener_auth_required;
+    bool        (*l_chk_fn)(const ray_poll_t*, int64_t, const uint8_t*, size_t) = ray_poll_listener_auth_check;
+    bool        (*l_ro_fn)(const ray_poll_t*, int64_t) = ray_poll_listener_restricted;
+    TEST_ASSERT_EQ_I(RAY_POLL_LISTENER_AUTH_API, 1);
+    TEST_ASSERT_NOT_NULL((void*)l_set_fn);
+    TEST_ASSERT_NOT_NULL((void*)l_req_fn);
+    TEST_ASSERT_NOT_NULL((void*)l_chk_fn);
+    TEST_ASSERT_NOT_NULL((void*)l_ro_fn);
 
     TEST_ASSERT_NOT_NULL((void*)create_fn);
     TEST_ASSERT_NOT_NULL((void*)destroy_fn);
@@ -745,6 +893,78 @@ static test_result_t test_public_raise_render(void) {
     PASS();
 }
 
+static test_result_t test_public_null_writes(void) {
+    int64_t values[] = {10, 20};
+    int64_t missing = NULL_I64;
+    for (int slice = 0; slice <= 1; ++slice) {
+        ray_t* numbers = ray_vec_from_raw(RAY_I64, values, 2);
+        ray_t* strings = ray_vec_new(RAY_STR, 2);
+        strings = ray_str_vec_append_take(strings, "a", 1);
+        strings = ray_str_vec_append_take(strings, "b", 1);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(numbers));
+        TEST_ASSERT_FALSE(RAY_IS_ERR(strings));
+
+        ray_t* v = numbers;
+        ray_t* s = strings;
+        if (slice) {
+            v = ray_vec_slice(numbers, 1, 1);
+            s = ray_vec_slice(strings, 1, 1);
+        } else {
+            ray_retain(v);
+            ray_retain(s);
+        }
+        int64_t i = slice ? 0 : 1;
+        ray_t* next = ray_vec_set(v, i + 1, &missing);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(next));
+        TEST_ASSERT_STR_EQ(ray_err_code(next), "range");
+        ray_error_free(next);
+        TEST_ASSERT_EQ_I(*(int64_t*)ray_vec_get(v, i), 20);
+
+        next = ray_vec_set(v, i, &missing);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(next));
+        v = next;
+        TEST_ASSERT_TRUE(ray_vec_is_null(v, i));
+        TEST_ASSERT_EQ_I(*(int64_t*)ray_vec_get(numbers, 1), 20);
+
+        next = ray_vec_set(s, i, &missing);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(next));
+        TEST_ASSERT_STR_EQ(ray_err_code(next), "type");
+        ray_error_free(next);
+        next = ray_str_vec_set(s, i + 1, "", 0);
+        TEST_ASSERT_TRUE(RAY_IS_ERR(next));
+        TEST_ASSERT_STR_EQ(ray_err_code(next), "range");
+        ray_error_free(next);
+        size_t len;
+        const char* str = ray_str_vec_get(s, i, &len);
+        TEST_ASSERT_TRUE(len == 1 && str[0] == 'b');
+
+        next = ray_str_vec_set(s, i, "", 0);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(next));
+        s = next;
+        TEST_ASSERT_TRUE(ray_vec_is_null(s, i));
+        str = ray_str_vec_get(strings, 1, &len);
+        TEST_ASSERT_TRUE(len == 1 && str[0] == 'b');
+        ray_release(s);
+        ray_release(v);
+        ray_release(strings);
+        ray_release(numbers);
+    }
+
+    int8_t types[] = {RAY_BOOL, RAY_U8};
+    for (int i = 0; i < 2; ++i) {
+        uint8_t one = 1, zero = 0;
+        ray_t* v = ray_vec_from_raw(types[i], &one, 1);
+        TEST_ASSERT_EQ_I(ray_vec_set_null_checked(v, 0, true), RAY_ERR_TYPE);
+        ray_t* next = ray_vec_set(v, 0, &zero);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(next));
+        v = next;
+        TEST_ASSERT_EQ_I(*(uint8_t*)ray_vec_get(v, 0), 0);
+        TEST_ASSERT_FALSE(ray_vec_is_null(v, 0));
+        ray_release(v);
+    }
+    PASS();
+}
+
 static test_result_t test_public_nullability_matrix(void) {
     ray_t* ordinary[] = {
         ray_sym(0),
@@ -776,8 +996,104 @@ static test_result_t test_public_nullability_matrix(void) {
     PASS();
 }
 
+/* A kept handle is told from a later connection on the same number through
+ * rayforce.h alone (#2628): ray_ipc_handle_serial and ray_ipc_close_serial.
+ * The server is a ./rayforce of its own, started by test/serve.sh as the IPC
+ * tests start theirs; everything on this side is a public call. */
+#if !defined(_WIN32)
+static int64_t public_send_i64(int64_t h, const char* q) {
+    ray_t* msg = ray_str(q, strlen(q));
+    ray_t* r = ray_ipc_send_timeout(h, msg, 20000);
+    ray_release(msg);
+    int64_t v = r && !RAY_IS_ERR(r) && ray_type(r) == -RAY_I64 ? r->i64 : INT64_MIN;
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return v;
+}
+
+static int64_t public_connect_retry(uint16_t port) {
+    int64_t h = -1;
+    for (int i = 0; i < 100 && h < 0; i++) {
+        h = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 1000);
+        if (h < 0) usleep(50 * 1000);
+    }
+    return h;
+}
+
+static test_result_t public_handle_serial_on(uint16_t port) {
+    uint64_t (*serial_fn)(int64_t) = ray_ipc_handle_serial;
+    void     (*close_fn)(int64_t, uint64_t) = ray_ipc_close_serial;
+    TEST_ASSERT_NOT_NULL((void*)serial_fn);
+    TEST_ASSERT_NOT_NULL((void*)close_fn);
+
+    /* 0 names no connection: a negative or unused handle answers 0, and a
+     * checked close of it does nothing. */
+    TEST_ASSERT_TRUE(ray_ipc_handle_serial(-1) == 0);
+    TEST_ASSERT_TRUE(ray_ipc_handle_serial(1000000) == 0);
+    ray_ipc_close_serial(-1, 0);
+    ray_ipc_close_serial(1000000, 1);
+
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_TCP);
+    int64_t h1 = public_connect_retry(port);
+    TEST_ASSERT_TRUE(h1 >= 0);
+    uint64_t s1 = ray_ipc_handle_serial(h1);
+    TEST_ASSERT_TRUE(s1 != 0);
+    TEST_ASSERT_EQ_I(public_send_i64(h1, "(+ 1 2)"), 3);
+    TEST_ASSERT_TRUE(ray_ipc_handle_serial(h1) == s1);      /* the same all its life */
+    ray_ipc_close_serial(h1, 0);                            /* 0 closes nothing */
+    TEST_ASSERT_TRUE(ray_ipc_handle_serial(h1) == s1);
+    TEST_ASSERT_EQ_I(public_send_i64(h1, "(+ 2 2)"), 4);
+    ray_ipc_close_serial(h1, s1);                           /* the current serial closes */
+    TEST_ASSERT_TRUE(ray_ipc_handle_serial(h1) == 0);
+    TEST_ASSERT_EQ_I(public_send_i64(h1, "(+ 1 1)"), INT64_MIN);
+
+    /* The next connection takes the freed number, with a serial of its own. */
+    int64_t h2 = public_connect_retry(port);
+    TEST_ASSERT_TRUE(h2 >= 0);
+    TEST_ASSERT_EQ_I(h2, h1);
+    uint64_t s2 = ray_ipc_handle_serial(h2);
+    TEST_ASSERT_TRUE(s2 != 0 && s2 != s1);
+    ray_ipc_close_serial(h2, s1);                           /* stale: closes nothing */
+    TEST_ASSERT_TRUE(ray_ipc_handle_serial(h2) == s2);
+    TEST_ASSERT_EQ_I(public_send_i64(h2, "(+ 3 4)"), 7);
+    ray_ipc_close_serial(h2, s2);
+    TEST_ASSERT_TRUE(ray_ipc_handle_serial(h2) == 0);
+    ray_ipc_close_serial(h2, s2);                           /* already closed: nothing */
+    TEST_ASSERT_TRUE(ray_ipc_handle_serial(h2) == 0);
+    PASS();
+}
+
+static test_result_t test_public_ipc_handle_serial(void) {
+    const char* dir = "/tmp/public_ipc_serial";
+    char cmd[1024], path[512];
+    snprintf(cmd, sizeof cmd, "rm -rf %s; test/serve.sh %s", dir, dir);
+    unsigned port = 0;
+    if (system(ray_test_tmp(cmd)) == 0) {
+        snprintf(path, sizeof path, "%s/port", dir);
+        FILE* f = fopen(ray_test_tmp(path), "r");
+        if (f) { if (fscanf(f, "%u", &port) != 1) port = 0; fclose(f); }
+    }
+    bool own_poll = ray_runtime_get_poll() == NULL;
+    ray_poll_t* poll = own_poll ? ray_poll_create() : NULL;
+    if (own_poll) ray_runtime_set_poll(poll);
+    test_result_t r = { TEST_FAIL, "the server did not come up" };
+    if (port) r = public_handle_serial_on((uint16_t)port);
+    ray_ipc_xport_policy_set(RAY_IPC_XPORT_AUTO);
+    if (own_poll) { ray_runtime_set_poll(NULL); ray_poll_destroy(poll); }
+    snprintf(cmd, sizeof cmd, "test/serve.sh --stop %s; rm -rf %s", dir, dir);
+    if (system(ray_test_tmp(cmd)) != 0) { /* left to serve.sh's watchdog */ }
+    return r;
+}
+#else
+static test_result_t test_public_ipc_handle_serial(void) { SKIP("test/serve.sh needs a POSIX shell"); }
+#endif
+
 const test_entry_t public_api_entries[] = {
+    { "public/ser_owned",               test_public_ser_owned,         public_api_setup, public_api_teardown },
+    { "public/ser_failure",             test_public_ser_failure,       public_api_setup, public_api_teardown },
+    { "public/ser_lazy",                test_public_ser_lazy,          public_api_setup, public_api_teardown },
     { "public/ipc_client_symbols",        test_public_ipc_client_symbols,        NULL, NULL },
+    { "public/ipc_connect_options",       test_public_ipc_connect_options,       public_api_setup, public_api_teardown },
+    { "public/ipc_handle_serial",         test_public_ipc_handle_serial,         public_api_setup, public_api_teardown },
     { "public/poll_symbols",              test_public_poll_symbols,              NULL, NULL },
     { "public/query_and_format_symbols",  test_public_query_and_format_symbols,  NULL, NULL },
 
@@ -827,6 +1143,7 @@ const test_entry_t public_api_entries[] = {
     { "public/get_error_trace_populated",      test_public_get_error_trace_populated,      public_api_setup, public_api_teardown },
     { "public/get_error_trace_cleared_on_eval",test_public_get_error_trace_cleared_on_eval,public_api_setup, public_api_teardown },
     { "public/raise_render",                   test_public_raise_render,                   public_api_setup, public_api_teardown },
+    { "public/null_writes",                    test_public_null_writes,                    public_api_setup, public_api_teardown },
     { "public/nullability_matrix",             test_public_nullability_matrix,             public_api_setup, public_api_teardown },
 
     { NULL, NULL, NULL, NULL },

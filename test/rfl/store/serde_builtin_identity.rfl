@@ -1,0 +1,34 @@
+;; A builtin is serialized and resolved by its registered identity, not by
+;; the global that happens to hold it (#3043): the encoder wrote a builtin
+;; under the first global holding it, so after (set sum max) `max` went out
+;; as `sum`, and the decoder returned whatever global of that name it found.
+;; The peer, restricted-mode and snapshot checks are in
+;; test/rfl/system/serde_builtin_identity.rfl.
+(set f0 max)
+(set sum max)
+
+((de (ser max)) [1 2 3]) -- 3
+((de (ser sum)) [1 2 3]) -- 3
+;; a rebound name follows the rebinding in text, not in a function value
+(set max min)
+(max [1 2 3]) -- 1
+((de (ser sum)) [1 2 3]) -- 3
+((de (ser max)) [1 2 3]) -- 1
+;; the registered object comes back after its own name is rebound to
+;; another builtin, a lambda or data
+(set B (ser f0))
+((de B) [1 2 3]) -- 3
+(set max (fn [x] 42))
+((de B) [1 2 3]) -- 3
+(set max 7)
+((de B) [1 2 3]) -- 3
+(identical (de B) f0) -- true
+(set m (de (ser (list f0 [1 2 3]))))
+((first m) (last m)) -- 3
+
+;; unaliased builtins keep their bytes (wire version 4): the type byte, the
+;; registered name and a NUL, as before
+(ser count) -- [0xfa 0xde 0xfa 0xce 0x04 0x00 0x00 0x00 0x07 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x65 0x63 0x6f 0x75 0x6e 0x74 0x00]
+(ser +) -- [0xfa 0xde 0xfa 0xce 0x04 0x00 0x00 0x00 0x03 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x66 0x2b 0x00]
+(ser .db.parted.tables) -- [0xfa 0xde 0xfa 0xce 0x04 0x00 0x00 0x00 0x13 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x67 0x2e 0x64 0x62 0x2e 0x70 0x61 0x72 0x74 0x65 0x64 0x2e 0x74 0x61 0x62 0x6c 0x65 0x73 0x00]
+

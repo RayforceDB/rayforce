@@ -350,6 +350,10 @@ void ray_stack_unkeep(size_t was);
 /* Are `bytes` left to the end of the stack, the reserve included?  For a
  * function whose own tables are on the stack. */
 bool ray_stack_has(size_t bytes);
+/* The bytes left above the reserve (and what ray_stack_keep keeps) here:
+ * what a recursion checking ray_stack_short may still take.  0 when the
+ * stack is short already, SIZE_MAX when the platform gives no bound. */
+size_t ray_stack_left(void);
 /* Is the reserve itself 384 KB or more, as on an 8 MB stack?  It then holds
  * what the engine's functions and the bounded walks take. */
 extern RAY_TLS bool ray_stack_ample_tl;        /* false until the floor is read */
@@ -437,5 +441,18 @@ ray_err_t ray_sem_init(ray_sem_t* s, uint32_t initial_value);
 void     ray_sem_destroy(ray_sem_t* s);
 void     ray_sem_wait(ray_sem_t* s);
 void     ray_sem_signal(ray_sem_t* s);
+
+/* A 32-bit word threads sleep on (Linux futex, process-private):
+ * ray_word_wait sleeps while *w == v and returns on a wake, on a signal, or
+ * at once when *w != v already; ray_word_wake wakes up to n sleepers of w
+ * in one call.  Elsewhere RAY_HAVE_WORD_WAIT is 0 and callers keep a
+ * semaphore. */
+#if defined(RAY_OS_LINUX)
+  #define RAY_HAVE_WORD_WAIT 1
+void     ray_word_wait(_Atomic(uint32_t)* w, uint32_t v);
+void     ray_word_wake(_Atomic(uint32_t)* w, uint32_t n);
+#else
+  #define RAY_HAVE_WORD_WAIT 0
+#endif
 
 #endif /* RAY_PLATFORM_H */

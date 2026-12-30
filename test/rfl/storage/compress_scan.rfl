@@ -47,12 +47,16 @@
 (at (.idx.info A 'f) 'materialized) -- false
 (.sys.exec "rm -rf /tmp/rf_test_cscan") -- 0
 ;; A computed key or a count distinct over a compressed column whose whole
-;; decode would not stay cached (past a quarter of the anon watermark, as
+;; decode would not stay cached (past an eighth of the anon watermark, as
 ;; every 4- and 8-byte column here is under -m 2M) reads it by range: in a
 ;; child run under that watermark the by-dict minute key, the computed key
 ;; beside a distinct output, the global count distinct and the grouped ones
 ;; answer as over the plain copy, with u, et and r left unmaterialized (read
 ;; in the query's own statement: the boundary drops a decode that size).
+;; A key that reads the strings of s, whose decode (2 bytes a row) is past
+;; that eighth but within a quarter, decodes s whole instead (s not decoded
+;; before it): the per-code paths then read each entry once, where each
+;; range read its own again.
 ;; Here, under the default watermark, they decode as before and answer the
 ;; same.
 (.sys.exec "rm -rf /tmp/rf_test_cscan_r") -- 0
@@ -61,8 +65,26 @@
 (set T (table [u et r s] (list (+ (at [0N 0 0 0 0 0 0] (% i 7)) (% (+ (* h 7919) i) 9000)) (+ 2013.07.01D00:00:00.000000000 (* 1000000000 (% (* h 13) 86400))) (as 'I32 (sqrt (as 'F64 (% (* h h) 2500)))) (at (as 'SYMBOL (map (fn [k] (format "p%" k)) (til 3000))) (% (* (% (* h h) 1009) 13) 3000)))))
 (.db.splayed.set "/tmp/rf_test_cscan_r/c/" T "/tmp/rf_test_cscan_r/c.sym" {compress: true})
 (.db.splayed.set "/tmp/rf_test_cscan_r/p/" T "/tmp/rf_test_cscan_r/p.sym")
-(.sys.exec "printf '%s\n' '(set C (.db.splayed.get \"/tmp/rf_test_cscan_r/c/\" \"/tmp/rf_test_cscan_r/c.sym\"))' '(set P (.db.splayed.get \"/tmp/rf_test_cscan_r/p/\" \"/tmp/rf_test_cscan_r/p.sym\"))' '(set nv (fn [v] (if (== (type v) (quote SYM)) (as (quote STR) v) v)))' '(set fp (fn [x] (if (== (type x) (quote TABLE)) (ser (xasc (table (cols x) (map (fn [c] (nv (at x c))) (cols x))) (cols x))) x)))' '(set eq (fn [a b] (if (== (count a) (count b)) (all (== a b)) false)))' '(set un (fn [c] (not (at (.idx.info C c) (quote materialized)))))' '(set chk (fn [f] (do (set a (fp (f C))) (set m (and (un (quote u)) (and (un (quote et)) (un (quote r))))) (and m (eq a (fp (f P)))))))' '(println (chk (fn [t] (select {from: t by: {u: u m: (minute et)} c: (count u)}))))' '(println (chk (fn [t] (select {from: t by: (hh et) d: (count (distinct u))}))))' '(println (chk (fn [t] (count (distinct (at t (quote u)))))))' '(println (chk (fn [t] (select {from: t by: r d: (count (distinct u))}))))' '(println (chk (fn [t] (select {from: t by: r c: (count u) d: (count (distinct u))}))))' '(println (chk (fn [t] (select {from: t by: s d: (count (distinct u)) where: (!= s \"p7\")}))))' > /tmp/rf_test_cscan_r/q.rfl") -- 0
-(.sys.exec "./rayforce -m 2M /tmp/rf_test_cscan_r/q.rfl </dev/null >/tmp/rf_test_cscan_r/q.out 2>&1; [ $(grep -c '^true$' /tmp/rf_test_cscan_r/q.out) -eq 6 ]") -- 0
+(.sys.exec "printf '%s\n' '(set C (.db.splayed.get \"/tmp/rf_test_cscan_r/c/\" \"/tmp/rf_test_cscan_r/c.sym\"))' '(set P (.db.splayed.get \"/tmp/rf_test_cscan_r/p/\" \"/tmp/rf_test_cscan_r/p.sym\"))' '(set nv (fn [v] (if (== (type v) (quote SYM)) (as (quote STR) v) v)))' '(set fp (fn [x] (if (== (type x) (quote TABLE)) (ser (xasc (table (cols x) (map (fn [c] (nv (at x c))) (cols x))) (cols x))) x)))' '(set eq (fn [a b] (if (== (count a) (count b)) (all (== a b)) false)))' '(set un (fn [c] (not (at (.idx.info C c) (quote materialized)))))' '(set chk (fn [f] (do (set a (fp (f C))) (set m (and (un (quote u)) (and (un (quote et)) (un (quote r))))) (and m (eq a (fp (f P)))))))' '(println (chk (fn [t] (select {from: t by: {u: u m: (minute et)} c: (count u)}))))' '(println (chk (fn [t] (select {from: t by: (hh et) d: (count (distinct u))}))))' '(println (chk (fn [t] (count (distinct (at t (quote u)))))))' '(println (chk (fn [t] (select {from: t by: r d: (count (distinct u))}))))' '(println (chk (fn [t] (select {from: t by: r c: (count u) d: (count (distinct u))}))))' '(set chs (fn [f] (do (set b (un (quote s))) (set a (fp (f C))) (and b (and (not (un (quote s))) (eq a (fp (f P))))))))' '(println (chs (fn [t] (select {from: t by: {k: (if (like s \"p1*\") 1 (like s \"*7\") 2 3)} c: (count u)}))))' '(println (chk (fn [t] (select {from: t by: s d: (count (distinct u)) where: (!= s \"p7\")}))))' > /tmp/rf_test_cscan_r/q.rfl") -- 0
+(.sys.exec "./rayforce -m 2M /tmp/rf_test_cscan_r/q.rfl </dev/null >/tmp/rf_test_cscan_r/q.out 2>&1; [ $(grep -c '^true$' /tmp/rf_test_cscan_r/q.out) -eq 7 ]") -- 0
+;; Two keys over the strings of two such columns, s1 and s2, together past
+;; a quarter of the watermark: in two top-level forms of a script each
+;; decodes its column whole (a form is a statement boundary, as a REPL line
+;; is); in one statement (one form) the first does, and the second reads
+;; its column by range.  A column an affine sum read whole is released at
+;; the next form's boundary too: its decode is the cache's alone then.
+(.sys.exec "rm -rf /tmp/rf_test_cscan_t") -- 0
+(set T2 (table [s1 s2 u] (list (at (as 'SYMBOL (map (fn [k] (format "p%" k)) (til 3000))) (% (* i 7) 3000)) (at (as 'SYMBOL (map (fn [k] (format "p%" k)) (til 3000))) (% (* i 11) 3000)) i)))
+(.db.splayed.set "/tmp/rf_test_cscan_t/c/" T2 "/tmp/rf_test_cscan_t/c.sym" {compress: true})
+(.db.splayed.set "/tmp/rf_test_cscan_t/p/" T2 "/tmp/rf_test_cscan_t/p.sym")
+(.sys.exec "printf '%s\n' '(set C (.db.splayed.get \"/tmp/rf_test_cscan_t/c/\" \"/tmp/rf_test_cscan_t/c.sym\"))' '(set P (.db.splayed.get \"/tmp/rf_test_cscan_t/p/\" \"/tmp/rf_test_cscan_t/p.sym\"))' '(set nv (fn [v] (if (== (type v) (quote SYM)) (as (quote STR) v) v)))' '(set fp (fn [x] (if (== (type x) (quote TABLE)) (ser (xasc (table (cols x) (map (fn [c] (nv (at x c))) (cols x))) (cols x))) x)))' '(set eq (fn [a b] (if (== (count a) (count b)) (all (== a b)) false)))' '(set un (fn [c] (not (at (.idx.info C c) (quote materialized)))))' '(set k1 (fn [t] (select {from: t by: {k: (if (like s1 \"p1*\") 1 2)} c: (count u)})))' '(set k2 (fn [t] (select {from: t by: {k: (if (like s2 \"p2*\") 1 2)} c: (count u)})))' '(println (do (set a (fp (k1 C))) (and (not (un (quote s1))) (eq a (fp (k1 P))))))' '(println (do (set a (fp (k2 C))) (and (not (un (quote s2))) (eq a (fp (k2 P))))))' '(set C (.db.splayed.get \"/tmp/rf_test_cscan_t/c/\" \"/tmp/rf_test_cscan_t/c.sym\"))' '(println (do (set a (fp (k1 C))) (set b (fp (k2 C))) (and (and (not (un (quote s1))) (un (quote s2))) (and (eq a (fp (k1 P))) (eq b (fp (k2 P)))))))' '(println (sum (+ (at C (quote u)) 1)))' '(println (un (quote u)))' > /tmp/rf_test_cscan_t/q.rfl") -- 0
+(.sys.exec "./rayforce -m 2M /tmp/rf_test_cscan_t/q.rfl </dev/null >/tmp/rf_test_cscan_t/q.out 2>&1; [ $(grep -c '^true$' /tmp/rf_test_cscan_t/q.out) -eq 4 ]") -- 0
+;; Two timers due in one pass of the poll loop (the first sleeps past the
+;; second's deadline), each a key over one of the two columns: each
+;; callback is a statement boundary, and each decodes its column whole.
+(.sys.exec "printf '%s\n' '(set C (.db.splayed.get \"/tmp/rf_test_cscan_t/c/\" \"/tmp/rf_test_cscan_t/c.sym\"))' '(set P (.db.splayed.get \"/tmp/rf_test_cscan_t/p/\" \"/tmp/rf_test_cscan_t/p.sym\"))' '(set nv (fn [v] (if (== (type v) (quote SYM)) (as (quote STR) v) v)))' '(set fp (fn [x] (if (== (type x) (quote TABLE)) (ser (xasc (table (cols x) (map (fn [c] (nv (at x c))) (cols x))) (cols x))) x)))' '(set eq (fn [a b] (if (== (count a) (count b)) (all (== a b)) false)))' '(set un (fn [c] (not (at (.idx.info C c) (quote materialized)))))' '(set k1 (fn [t] (select {from: t by: {k: (if (like s1 \"p1*\") 1 2)} c: (count u)})))' '(set k2 (fn [t] (select {from: t by: {k: (if (like s2 \"p2*\") 1 2)} c: (count u)})))' '(.time.timer.set 50 1 (fn [x] (do (.sys.exec \"sleep 0.1\") (println (do (set a (fp (k1 C))) (and (not (un (quote s1))) (eq a (fp (k1 P)))))))))' '(.time.timer.set 60 1 (fn [x] (println (do (set a (fp (k2 C))) (and (not (un (quote s2))) (eq a (fp (k2 P))))))))' > /tmp/rf_test_cscan_t/t.rfl") -- 0
+(.sys.exec "./rayforce -p 0 -m 2M /tmp/rf_test_cscan_t/t.rfl </dev/null >/tmp/rf_test_cscan_t/t.out 2>&1 & p=$!; for i in $(seq 3000); do [ $(grep -c '^true$' /tmp/rf_test_cscan_t/t.out) -ge 2 ] && break; grep -q '^false$' /tmp/rf_test_cscan_t/t.out && break; sleep 0.02; done; kill $p; wait $p 2>/dev/null; [ $(grep -c '^true$' /tmp/rf_test_cscan_t/t.out) -eq 2 ]") -- 0
+(.sys.exec "rm -rf /tmp/rf_test_cscan_t") -- 0
 (set A (.db.splayed.get "/tmp/rf_test_cscan_r/c/" "/tmp/rf_test_cscan_r/c.sym"))
 (set B (.db.splayed.get "/tmp/rf_test_cscan_r/p/" "/tmp/rf_test_cscan_r/p.sym"))
 (at (select {from: A by: {u: u m: (minute et)} c: (count u) desc: c take: 5}) 'c) -- (at (select {from: B by: {u: u m: (minute et)} c: (count u) desc: c take: 5}) 'c)

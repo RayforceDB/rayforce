@@ -1,0 +1,65 @@
+;; The helper reads the prior reduction through its actual, not a capture.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) a) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [20] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 1 1)) a) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [2] [1] [11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) (+ a 11)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (do ((fn [w] ((fn [u] (+ u u)) w)) (+ a 11))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [42] [1] [11])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [w] (+ w w)) a) p: (sum a) from: t}))) 1000) -- (list [10] [10] [20] [1000])
+;; Unused arguments must run; a skipped call must not.
+(try ((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ 1 1)) (+ a "bad")) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
+(first (at ((fn [a] (value (select {a: (sum v) r: (if false ((fn [w] (+ w w)) (+ a "bad")) a) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) 1)) -- 10
+(set t 0)
+;; Single-use projection: preserve renamed height and test one-row migration.
+(set t (table [v] (list [1 2 3 4])))
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [11 11 11 11] [1 1 1 1] [11 11 11 11])
+((fn [zz] (value (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count zz) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [11 11 11 11] [1 1 1 1] [11 11 11 11])
+((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [8 8] [1 1] [8 8])
+((fn [zz] (value (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count zz) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [8 8] [1 1] [8 8])
+((fn [a] (value (take (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count a) p: (+ (sum 1) a) from: t}) 1))) 1000) -- (list [10] [11] [1] [11])
+((fn [zz] (value (take (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count zz) p: (+ (sum 1) a) from: t}) 1))) 1000) -- (list [10] [11] [1] [11])
+((fn [a] (value (take (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}) 1))) 1000) -- (list [7] [8] [1] [8])
+((fn [zz] (value (take (select {a: (sum v) r: ((fn [w] (+ w 1)) a) s: (count zz) p: (+ (sum 1) a) where: (> v 2) from: t}) 1))) 1000) -- (list [7] [8] [1] [8])
+;; A cast of a constant fills the kept rows even in a shared actual.
+((fn [a] (value (select {a: (sum v) r: (+ (as 'I64 0) ((fn [w] (+ w w)) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [20 20 20 20] [1 1 1 1] [11 11 11 11])
+((fn [zz] (value (select {a: (sum v) r: (+ (as 'I64 0) ((fn [w] (+ w w)) a)) s: (count zz) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [20 20 20 20] [1 1 1 1] [11 11 11 11])
+((fn [a] (value (select {a: (sum v) r: (+ (as 'I64 0) ((fn [w] (+ w w)) a)) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [14 14] [1 1] [8 8])
+((fn [zz] (value (select {a: (sum v) r: (+ (as 'I64 0) ((fn [w] (+ w w)) a)) s: (count zz) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [14 14] [1 1] [8 8])
+;; A bare actual is substituted without a producer. Either operand can supply height.
+((fn [a] (value (select {a: (sum v) r: (+ ((fn [w] (+ w w)) a) (as 'I64 0)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [20 20 20 20] [1 1 1 1] [11 11 11 11])
+((fn [a] (value (select {a: (sum v) r: (+ (do (as 'I64 0)) ((fn [w] (+ w w)) a)) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [14 14] [1 1] [8 8])
+((fn [a] (value (select {a: (sum v) r: (+ 0 ((fn [w] (+ w w)) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [20] [1] [11])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [w] (+ w w)) (do (+ (as 'I64 0) a))) p: (+ (sum a) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [7 7] [14 14] [1007 1007])
+((fn [zz] (value (select {a: (sum v) q: a r: ((fn [w] (+ w w)) (do (+ (as 'I64 0) a))) p: (+ (sum zz) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [7 7] [14 14] [1007 1007])
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [w] (+ w w)) (do (+ (as 'I64 0) a))) p: (+ (sum a) a) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [20 20 20 20] [1010 1010 1010 1010])
+((fn [zz] (value (select {a: (sum v) q: a r: ((fn [w] (+ w w)) (do (+ (as 'I64 0) a))) p: (+ (sum zz) a) from: t}))) 1000) -- (list [10 10 10 10] [10 10 10 10] [20 20 20 20] [1010 1010 1010 1010])
+;; The projection's own cast fills rows even if the helper drops its actual.
+((fn [a] (value (select {a: (sum v) r: (+ (as 'I64 0) ((fn [w] (+ 1 1)) a)) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [2 2 2 2] [11 11 11 11])
+((fn [a] (value (select {a: (sum v) r: (+ (as 'I64 0) ((fn [w] (+ 1 1)) a)) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [2 2] [1 1] [8 8])
+((fn [zz] (value (select {a: (sum v) r: (+ (as 'I64 0) ((fn [w] (+ 1 1)) a)) s: (count zz) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [2 2] [1 1] [8 8])
+((fn [a] (value (select {a: (sum v) r: (+ 0 ((fn [w] (+ 1 1)) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [2] [1] [11])
+((fn [a] (value (select {a: (sum v) r: (+ ((fn [w] (+ 1 1)) a) (as 'F32 0)) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [2.0] [11])
+;; A non-numeric cast to the left still contributes rows. It need not
+;; be crossed to recognize the helper as a scalar projection.
+((fn [a] (value (select {a: (sum v) r: (+ (as 'B8 0) ((fn [w] (+ 1 1)) (do a))) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [2 2 2 2] [11 11 11 11])
+((fn [a] (at (select {a: (sum v) r: (do (+ (as 'DATE 0) ((fn [w] (+ w w)) (as 'I64 a)))) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}) 'p)) 1000) -- [8 8]
+(try ((fn [a] (at (select {a: (sum v) r: (+ (as 'TIME "bad") ((fn [w] (+ w w)) (+ a "bad"))) s: (count a) p: (+ (sum 1) a) c: v from: t}) 'r)) 1000) (fn [e] (get e 'code))) -- 'domain
+;; Only the DAG spelling F32 retains scalar height.
+((fn [a] (value (select {a: (sum v) r: (+ ((fn [w] (+ 1 1)) a) (as 'f32 0)) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [2.0 2.0 2.0 2.0] [11 11 11 11])
+;; Direct substitution, nested forwarding and private producers agree.
+((fn [a] (value (select {a: (sum v) r: (+ (as 'I64 0) ((fn [w] (+ w 1)) (+ a 1))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [12 12 12 12] [1 1 1 1] [11 11 11 11])
+((fn [a] (value (select {a: (sum v) r: (+ (as 'I64 0) ((fn [w] ((fn [u] (+ u u)) w)) a)) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [14 14] [1 1] [8 8])
+((fn [a] (value (select {a: (sum v) r: (+ (as 'I64 0) ((fn [w] (+ w w)) (do a))) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [20 20 20 20] [1 1 1 1] [11 11 11 11])
+((fn [a] (value (select {a: (sum v) r: (+ (as 'I64 0) ((fn [w] (+ w w)) (as 'I64 a))) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [14 14] [1 1] [8 8])
+;; An ignored actual still runs but does not set the result height.
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [w] (+ 1 1)) (do (+ (as 'I64 0) a))) p: (+ (sum a) a) where: (> v 2) from: t}))) 1000) -- (list [7] [7] [2] [1007])
+;; Casting the reduction itself does not change its scalar height.
+((fn [a] (value (select {a: (sum v) q: a r: ((fn [w] (+ w w)) (do (as 'I64 a))) p: (+ (sum a) a) where: (> v 2) from: t}))) 1000) -- (list [7] [7] [14] [1007])
+((fn [a] (value (select {a: (sum v) r: (+ (as 'U8 0) ((fn [w] (+ 1 1)) (do a))) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [2 2 2 2] [11 11 11 11])
+((fn [a] (value (select {a: (sum v) r: (+ (as 'BOOL 0) ((fn [w] (+ 1 1)) (do a))) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [2 2 2 2] [11 11 11 11])
+;; Preserve the existing count-sibling height exception for a lifted actual.
+;; Renaming repeats the same values; without count both projections stay scalar.
+((fn [a] (value (select {a: (sum v) r: (do (+ ((fn [w] (+ w w)) (+ a 1)) 0)) s: (count a) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7] [16] [1] [8])
+((fn [zz] (value (select {a: (sum v) r: (do (+ ((fn [w] (+ w w)) (+ a 1)) 0)) s: (count zz) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7 7] [16 16] [1 1] [8 8])
+((fn [a] (value (select {a: (sum v) r: (do (+ ((fn [w] (+ w w)) (+ a 1)) 0)) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7] [16] [8])
+((fn [zz] (value (select {a: (sum v) r: (do (+ ((fn [w] (+ w w)) (+ a 1)) 0)) p: (+ (sum 1) a) where: (> v 2) from: t}))) 1000) -- (list [7] [16] [8])
+(set t 0)

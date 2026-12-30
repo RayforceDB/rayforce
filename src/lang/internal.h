@@ -481,6 +481,8 @@ static inline int store_typed_elem(ray_t* vec, int64_t i, ray_t* elem) {
  * ══════════════════════════════════════════ */
 
 ray_t* atomic_map_binary_op(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right);
+bool    ray_map_memo_active(void);
+ray_t*  atomic_map_binary_op_memo_run(ray_binary_fn fn, uint16_t dag_opcode, ray_t* left, ray_t* right);
 /* Vectors the typed temporal +/- integer pass answered (eval.c, #1302):
  * a test counter, as ray_narrow_sum_routes. */
 extern _Atomic(uint64_t) ray_tempint_routes;
@@ -501,7 +503,13 @@ ray_t* call_fn1(ray_t* fn, ray_t* arg);
 bool   ray_fn_refused(ray_t* fn);
 void   ray_lambda_ready(ray_t* lambda);
 ray_t* ray_try_handle(ray_t* handler, ray_t* err_val);
+/* What a `try` handler receives for the error object `err` (borrowed): the
+ * {code msg} dict, with `remote` when it came from a server; null when it
+ * cannot be built.  The callback of `.ipc.send.cb` gets an error so. */
+ray_t* ray_error_value(ray_t* err);
 ray_t* call_fn2(ray_t* fn, ray_t* a, ray_t* b);
+ray_t* ray_check_value_callback(ray_t* fn);
+ray_t* call_fn2_strict(ray_t* fn, ray_t* a, ray_t* b);
 ray_t* gather_by_idx(ray_t* vec, int64_t* idx, int64_t n);
 ray_t* ray_sort(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
                 uint8_t n_cols, int64_t nrows);
@@ -623,6 +631,7 @@ ray_t* ray_map_left_fn(ray_t** args, int64_t n);
 ray_t* ray_map_right_fn(ray_t** args, int64_t n);
 ray_t* ray_fold_left_fn(ray_t** args, int64_t n);
 ray_t* ray_fold_while_fn(ray_t** args, int64_t n);
+ray_t* ray_converge_fn(ray_t** args, int64_t n);
 ray_t* ray_fold_right_fn(ray_t** args, int64_t n);
 ray_t* ray_scan_left_fn(ray_t** args, int64_t n);
 ray_t* ray_scan_right_fn(ray_t** args, int64_t n);
@@ -660,6 +669,7 @@ ray_t* ray_union_all_fn(ray_t* t1, ray_t* t2);
 ray_t* ray_table_distinct_fn(ray_t* tbl);
 ray_t* ray_cols_fn(ray_t* tbl);
 ray_t* ray_xcol_fn(ray_t* tbl, ray_t* names);
+ray_t* ray_hconcat_fn(ray_t* a, ray_t* b);
 ray_t* ray_xcols_fn(ray_t* tbl, ray_t* cols);
 ray_t* ray_xkey_fn(ray_t* tbl, ray_t* keys);
 ray_t* ray_xgroup_fn(ray_t* tbl, ray_t* keys);
@@ -757,6 +767,8 @@ ray_t* ray_memstat_fn(ray_t** args, int64_t n);
 ray_t* ray_prof_fn(ray_t** args, int64_t n);
 ray_t* ray_qlog_fn(ray_t** args, int64_t n);
 ray_t* ray_qlog_stats_fn(ray_t** args, int64_t n);
+ray_t* ray_qlog_timing_fn(ray_t** args, int64_t n);
+ray_t* ray_qlog_refusals_fn(ray_t** args, int64_t n);
 ray_t* ray_qlog_enable_fn(ray_t** args, int64_t n);
 ray_t* ray_join_par_min_fn(ray_t** args, int64_t n);
 ray_t* ray_callprof_fn(ray_t** args, int64_t n);
@@ -769,12 +781,20 @@ ray_t* ray_de_fn(ray_t* val);
 ray_t* ray_hopen_fn(ray_t** args, int64_t n);
 ray_t* ray_hclose_fn(ray_t* x);
 ray_t* ray_hsend_fn(ray_t** args, int64_t n);
+ray_t* ray_hsend_cb_fn(ray_t** args, int64_t n);
 ray_t* ray_hpost_fn(ray_t* handle, ray_t* msg);
 ray_t* ray_ipc_handle_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_handles_fn(ray_t** args, int64_t n);
+ray_t* ray_ipc_defer_fn(ray_t** args, int64_t n);
+ray_t* ray_ipc_reply_fn(ray_t* token, ray_t* val);
+ray_t* ray_ipc_reply_err_fn(ray_t* token, ray_t* msg);
+ray_t* ray_ipc_deferred_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_auto_journal_eval_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_txlimit_fn(ray_t** args, int64_t n);
 ray_t* ray_ipc_transport_fn(ray_t** args, int64_t n);
+ray_t* ray_ipc_rxtime_fn(ray_t** args, int64_t n);
+ray_t* ray_ipc_hangup_fn(ray_t** args, int64_t n);
+ray_t* ray_ipc_arrived_fn(ray_t** args, int64_t n);
 ray_t* ray_mc_sub_fn(ray_t** args, int64_t n);
 ray_t* ray_mc_unsub_fn(ray_t* topic);
 ray_t* ray_mc_pub_fn(ray_t* topic, ray_t* payload);
@@ -785,6 +805,7 @@ ray_t* ray_get_splayed_fn(ray_t** args, int64_t n);
 ray_t* ray_get_parted_fn(ray_t** args, int64_t n);
 ray_t* ray_get_parted_tables_fn(ray_t** args, int64_t n);
 ray_t* ray_fill_parted_fn(ray_t** args, int64_t n);
+ray_t* ray_append_parted_fn(ray_t** args, int64_t n);
 ray_t* ray_guid_fn(ray_t* n_arg);
 
 /* Transaction-log journaling (.log.*) — the -l/-L feature.
@@ -823,6 +844,7 @@ ray_t* ray_parquet_read_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_scan_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_metadata_fn(ray_t* path);
 ray_t* ray_parquet_each_fn(ray_t** args, int64_t n);
+ray_t* ray_parquet_write_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_splayed_fn(ray_t** args, int64_t n);
 ray_t* ray_parquet_parted_fn(ray_t** args, int64_t n);
 ray_t* ray_read_csv_parted_fn(ray_t** args, int64_t n);
@@ -832,6 +854,7 @@ ray_t* ray_type_fn(ray_t* val);
 ray_t* ray_read_file_fn(ray_t* path_obj);
 ray_t* ray_read_bytes_fn(ray_t* path_obj);
 ray_t* ray_load_file_fn(ray_t* path_obj);
+ray_t* ray_require_fn(ray_t* path_obj);
 ray_t* ray_write_file_fn(ray_t* path_obj, ray_t* content);
 ray_t* ray_write_bytes_fn(ray_t* path_obj, ray_t* content);
 
@@ -867,13 +890,26 @@ void ray_key_range_rows_set_for_test(int64_t rows);
 /* Bits kept of the derived-key grouping's key hash (ops/query.c dkh_hash),
  * so distinct keys collide; 0 restores the full 64 bits. */
 void ray_derived_key_hash_bits_set_for_test(int bits);
+/* The two-pass derived-key grouping kept on its steps, the fused passes
+ * (ops/query.c dk2_fuse_*) off, until reset. */
+void ray_derived_key_fused_off_for_test(bool off);
 void ray_derived_key_slot_budget_set_for_test(uint64_t bytes);
 void ray_derived_key_mem_budget_set_for_test(int64_t bytes);
 void ray_select_if_coded_off_for_test(bool off);
+/* The by-dict key of an if over a SYM column and "" evaluated as the
+ * column's codes (ops/query.c select_if_sym_codes) off until reset. */
+void ray_select_if_sym_codes_off_for_test(bool off);
+/* The per-code evaluation of a string value of one SYM column (ops/string.c)
+ * off until reset, and a positive cap on the codes one round of it
+ * evaluates (0: the memory budget's). */
+void ray_str_code_off_for_test(bool off);
+void ray_str_code_round_ranks_set_for_test(int64_t ranks);
 /* The nth next ray_table_add_col (table/table.c) fails as an allocation in
  * it would; 0 disarms.  The count left reads back: 0 once it ran. */
 void ray_table_add_col_fail_for_test(int nth);
 int  ray_table_add_col_fail_left_for_test(void);
+/* Searches of a table's schema by name (table/table.c), each process. */
+uint64_t ray_table_name_lookups_for_test(void);
 /* The two-pass grouping under a having cut (ops/query.c dk2_run): out[0]
  * its runs; of the last run, out[1] the groups emitted, out[2] the
  * candidate hashes, out[3] the groups made for colliding keys, out[4]

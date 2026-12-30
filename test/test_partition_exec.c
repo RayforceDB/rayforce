@@ -2113,18 +2113,15 @@ static test_result_t test_sel_compact_nrows_mismatch(void) {
 }
 
 /* --------------------------------------------------------------------------
- * Test 32: sel_compact — >16 flat columns (per-column gather path)
- *
- * Targets filter.c L643-652 (per-column gather when ncols > MGATHER_MAX_COLS
- * in sel_compact).  Builds a table with 17 flat I64 columns, creates a
- * rowsel, compacts.
+ * Test 32: sel_compact — 304 flat I64 columns, gathered by runs
+ * for both full and narrow projections.
  * -------------------------------------------------------------------------- */
 static test_result_t test_sel_compact_many_cols(void) {
     ray_heap_init();
     (void)ray_sym_init();
 
     const int64_t N     = 3072;  /* 3 morsels */
-    const int64_t NCOLS = 17;
+    enum { NCOLS = 304 };
 
     ray_t* cols2[NCOLS];
     int64_t cnames2[NCOLS];
@@ -2156,10 +2153,7 @@ static test_result_t test_sel_compact_many_cols(void) {
     TEST_ASSERT_EQ_I(result->type, RAY_TABLE);
     TEST_ASSERT_EQ_I(ray_table_nrows(result), 2048);
 
-    /* Per-column value check across the batch boundary: surviving rows are
-     * orig indices 1024..3071.  Columns 0-15 land in the first batch and
-     * column 16 in the second — a value mismatch in col 16 would flag a
-     * skipped/double-gathered batch. */
+    /* Check every column against the surviving source rows 1024..3071. */
     for (int64_t c = 0; c < NCOLS; c++) {
         ray_t* col = ray_table_get_col(result, cnames2[c]);
         TEST_ASSERT_NOT_NULL(col);
@@ -2169,10 +2163,8 @@ static test_result_t test_sel_compact_many_cols(void) {
     }
     ray_release(result);
 
-    /* Keep-set spanning the batch boundary: keep cols {2, 5, 16}.
-     * Cols 2 and 5 are in the first gather batch; col 16 is in the second.
-     * Asserts correct column projection AND correct values across batches. */
-    int64_t keep3[3] = { cnames2[2], cnames2[5], cnames2[16] };
+    /* Pack two early columns and the last column beyond the old limit. */
+    int64_t keep3[3] = { cnames2[2], cnames2[5], cnames2[NCOLS - 1] };
     ray_t* result2 = sel_compact(NULL, tbl, sel_mc3, keep3, 3);
     TEST_ASSERT_NOT_NULL(result2);
     TEST_ASSERT_FALSE(RAY_IS_ERR(result2));
@@ -2185,7 +2177,7 @@ static test_result_t test_sel_compact_many_cols(void) {
     TEST_ASSERT_NULL(ray_table_get_col(result2, cnames2[3]));
     /* Kept columns present with correct gathered values */
     {
-        int64_t kidxs[3] = { 2, 5, 16 };
+        int64_t kidxs[3] = { 2, 5, NCOLS - 1 };
         for (int k = 0; k < 3; k++) {
             int64_t c = kidxs[k];
             ray_t* col = ray_table_get_col(result2, cnames2[c]);

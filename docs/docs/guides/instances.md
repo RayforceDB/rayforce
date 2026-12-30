@@ -38,7 +38,7 @@ taskset -c 0-11 rayforce -m 40G -p 5001 &
 taskset -c 12-23 rayforce -m 40G -p 5002 &
 ```
 
-`-m` also bounds the freed memory an idle instance keeps for reuse (a sixteenth of SIZE).
+`-m` also bounds the freed memory an idle instance keeps for reuse (an eighth of SIZE).
 
 Instances that read the same tables share the operating system's page cache, so the sum of their resident sizes overstates the memory in use.
 
@@ -63,7 +63,7 @@ Instances that read the same tables share the operating system's page cache, so 
 (.sys.exec "mv /db/.stage/2026.10.02 /db/2026.10.02")
 ```
 
-**Files.** Never change table files in place: no `cp` over them, no `rsync --inplace`, no `truncate`, no editors. Instances that have the table open see the change at once, its stored statistics no longer match the data, and a shortened file crashes them with `SIGBUS`. Replace tables with `.db.splayed.set`, or write a new file and rename it over the old one. The same applies to files written with `write`, `write-bytes` and `.emb.hnsw.set`, which rewrite their target in place.
+**Files.** Never change table files in place: no `cp` over them, no `rsync --inplace`, no `truncate`, no editors. Instances that have the table open see the change at once, its stored statistics no longer match the data, and a shortened file crashes them with `SIGBUS`. Replace tables with `.db.splayed.set`, or write a new file and rename it over the old one. The same applies to files written with `write`, `write-bytes` and `.emb.hnsw.set`, which rewrite their target in place. Copy, back up and restore a table root as a whole, never a `.sym` file apart from its `.ix`/`.ixh` and its columns (see [Append-Only .sym Files](../storage/index.md#append-only-sym-files)).
 
 **Versions.** All instances that share a database must run the same rayforce version; upgrade them together.
 

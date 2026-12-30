@@ -86,6 +86,10 @@ typedef struct ray_term {
     struct termios oldattr;
     struct termios newattr;
 #endif
+    /* 1 when TERM is dumb, empty or unset (never on Windows): the tty stays
+     * in cooked mode and nothing the REPL prints holds an escape sequence. */
+    int32_t  plain;
+    int32_t  plain_eof;   /* an end of input came after unsubmitted text */
     int32_t  input_len;
     char     input[8];
     int32_t  buf_len;
@@ -168,7 +172,8 @@ void   ray_term_set_prompt_prefix(ray_term_t* term, const char* prefix);
  * ray_term_feed:  process one byte from term->input[0].
  *   Returns ray_t* string when a complete line is ready,
  *   NULL when more input is needed,
- *   RAY_TERM_EOF on EOF/Ctrl-D at empty buffer. */
+ *   RAY_TERM_EOF on EOF/Ctrl-D at empty buffer.
+ * A plain terminal (term->plain) goes through the same two calls. */
 #define RAY_TERM_EOF ((ray_t*)(uintptr_t)1)
 void    ray_term_begin(ray_term_t* term);
 ray_t*  ray_term_feed(ray_term_t* term);

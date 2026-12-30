@@ -27,6 +27,19 @@
 #include <rayforce.h>
 #include "core/platform.h"
 
+#define RAY_SEARCH_LIMIT 20
+#define RAY_SEARCH_MAX_BYTES 128
+typedef struct {
+    const char* name;
+    const char* summary;
+    int64_t sym;
+    int rank;
+} ray_search_hit_t;
+
+/* Total matches, including those past the output limit, or -1 for invalid input. */
+int ray_sig_search(const char* text, size_t len, ray_search_hit_t out[RAY_SEARCH_LIMIT]);
+ray_t* ray_repl_search_fn(ray_t* text);
+
 /* Usage line of a builtin: its call shape with each argument's name, type
  * and position, e.g. "(take <collection: ...> <count: ...>)".  NULL for a
  * builtin without an entry. */
@@ -35,6 +48,15 @@ const char* ray_sig_usage(const char* name);
 /* One-line summary of a builtin: what it does (#1737), e.g. "Count of
  * elements".  NULL for a name without an entry. */
 const char* ray_sig_summary(const char* name);
+
+/* The builtins an undefined `name` of `len` bytes was probably meant to be:
+ * up to RAY_SIG_HINT_N names in out[], and their count (#3084).  A few names
+ * other tools use have a fixed answer; any other gets the one builtin whose
+ * name is a single typo away, and nothing when several are.  Only builtins
+ * their own global still holds are answered.  It reads the static tables
+ * alone, never the globals' names. */
+#define RAY_SIG_HINT_N 2
+int ray_sig_name_hints(const char* name, size_t len, const char* out[RAY_SIG_HINT_N]);
 
 /* An error a builtin returned for a bad call gets the builtin's usage line in the
  * thread's error usage (ray_error_usage), a field of its own next to the message:

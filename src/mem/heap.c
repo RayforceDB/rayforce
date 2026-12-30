@@ -233,10 +233,6 @@ void ray_dfd_check_live(const void* p, const char* who) {
     if (p && dfd_contains(p)) dfd_report(who, p);
 }
 
-/* Walk every freelist of every registered heap; abort on NULL links or
- * cycles.  Called at GC entry so corruption is caught at the same point
- * the release build crashes (issue #240), but deterministically. */
-static void dfd_validate_freelists(void);
 #else
 #define dfd_add(p)              ((void)0)
 #define dfd_remove(p)           ((void)0)
@@ -430,6 +426,18 @@ void ray_query_mem_begin(void) {
 int64_t ray_query_mem_end(void) {
     atomic_store_explicit(&g_query_armed, 0, memory_order_release);
     return atomic_exchange_explicit(&g_query_over, 0, memory_order_relaxed);
+}
+void ray_query_mem_suspend(ray_query_mem_save_t* save) {
+    save->armed = atomic_exchange_explicit(&g_query_armed, 0, memory_order_acq_rel) != 0;
+    save->live  = atomic_load_explicit(&g_query_live, memory_order_relaxed);
+    save->over  = atomic_load_explicit(&g_query_over, memory_order_relaxed);
+}
+void ray_query_mem_resume(const ray_query_mem_save_t* save) {
+    if (!save->armed) return;
+    /* a request served meanwhile (a sync send's wait) counted its own */
+    atomic_store_explicit(&g_query_live, save->live, memory_order_relaxed);
+    atomic_store_explicit(&g_query_over, save->over, memory_order_relaxed);
+    atomic_store_explicit(&g_query_armed, 1, memory_order_release);
 }
 
 static inline void mem_trace_note_alloc(size_t bytes) {
@@ -2004,11 +2012,27 @@ static inline void direct_cache_unlock(void) {
     atomic_store_explicit(&g_direct_cache_spin, 0, memory_order_release);
 }
 
+#ifdef DEBUG
+static _Atomic(int64_t) g_direct_cache_budget_test;   /* test seam: > 0 replaces the budget */
+void ray_heap_test_direct_cache_budget(int64_t bytes) {
+    atomic_store_explicit(&g_direct_cache_budget_test, bytes > 0 ? bytes : 0, memory_order_relaxed);
+}
+#endif
 static size_t direct_cache_budget(void) {
+#ifdef DEBUG
+    int64_t tb = atomic_load_explicit(&g_direct_cache_budget_test, memory_order_relaxed);
+    if (tb > 0) return (size_t)tb;
+#endif
     int64_t wm = ray_heap_mem_budget();
-    size_t b = (wm > 0) ? (size_t)wm / 16 : 0;
-    /* 1/16 of the memory budget is the sole bound (1GB on a 16GB box, ~8GB
-     * on 128GB).  Earlier absolute caps (512MB, then 4GB) each turned
+    size_t b = (wm > 0) ? (size_t)wm / 8 : 0;
+    /* 1/8 of the memory budget is the sole bound (2GB on a 16GB box, 16GB
+     * on 128GB).  A sixteenth was too little once the server's request
+     * boundary hands free pool pages back (ray_heap_gc after a request):
+     * on a 32 GB box a 30-query replay of analytical requests then spent
+     * 199 s of system CPU, 55M page faults, in unmapping and refaulting
+     * its large scratch; an eighth cut that to 160 s and 45M and the
+     * replay's wall by 3%, at 3 GB more resident at its end.  Earlier
+     * absolute caps (512MB, then 4GB) each turned
      * out to exclude exactly the blocks whose kernel re-zeroing cost the
      * most at the next data scale: a 100M-row group query cycles several
      * GB-scale scratch blocks (order map ~800MB, per-partition gather
@@ -2449,6 +2473,7 @@ static ray_t* heap_alloc_impl(size_t data_size, bool* fresh) {
     }
 
     uint8_t order = ray_order_for_size(data_size);
+    if (order >= RAY_HEAP_BIG_ORDER) h->big_allocs++;
 
     /* Anything that would need a dedicated oversized pool goes direct — exact
      * size, no power-of-2 rounding, no order+1 pool.  This includes sizes
@@ -3199,7 +3224,13 @@ ray_t* ray_alloc_copy(ray_t* v) {
      * holders of a block shared across threads move its count atomically
      * while this copy runs, and a plain read of it is a data race.  mmod
      * and order stay the new block's own (allocator metadata). */
-    memcpy(copy->aux, v->aux, sizeof copy->aux);
+    if (v->type == RAY_LIST) {
+        /* Private table column lists can publish classification concurrently. */
+        for (size_t i = 0; i < sizeof copy->aux; i++)
+            copy->aux[i] = __atomic_load_n(&v->aux[i], __ATOMIC_RELAXED);
+    } else {
+        memcpy(copy->aux, v->aux, sizeof copy->aux);
+    }
     copy->type  = v->type;
     copy->attrs = v->attrs;
     _Static_assert(offsetof(ray_t, mmod) == sizeof(((ray_t*)0)->aux) &&
@@ -3435,29 +3466,63 @@ static void heap_adopt_forget(ray_heap_t* h);
 static void heap_adopt_carry(ray_heap_t* dst, ray_heap_t* src);
 static bool heap_destroy_hand_on(ray_heap_t* h);
 
+void ray_heap_env_read(ray_heap_env_t* env) {
+    env->slab_budget = RAY_SLAB_BUDGET;
+    const char* b = getenv("RAY_SLAB_BUDGET");
+    if (b && *b) {
+        char* end = NULL;
+        unsigned long long bv = strtoull(b, &end, 10);
+        if (end && *end == '\0' && bv > 0) env->slab_budget = (size_t)bv;
+    }
+    _Static_assert(sizeof(env->swap_path) == sizeof(((ray_heap_t*)0)->swap_path),
+                   "the snapshot holds a heap's swap path");
+    heap_swap_dir(env->swap_path, sizeof(env->swap_path));
+}
+
 void ray_heap_init(void) {
     if (ray_tl_heap) return;
+    ray_heap_env_t env;
+    ray_heap_env_read(&env);
+    ray_heap_init_env(&env, ray_heap_take_idle(&env));
+}
 
-    /* Adopt an abandoned heap before mapping a new one: a heap that is never
-     * destroyed can be looked up on the lock-free cross-thread free path
-     * without racing a munmap.  It comes with only the pools that still hold
-     * a live block (heap_abandon_pools). */
+/* Adopt an abandoned heap before mapping a new one: a heap that is never
+ * destroyed can be looked up on the lock-free cross-thread free path
+ * without racing a munmap.  It comes with only the pools that still hold a
+ * live block (heap_abandon_pools).  Made ready here, on the taker's thread,
+ * whichever thread binds it after: its walk of the old owner's blocks must
+ * not overlap work that frees into them on the taker's side (a pool's
+ * workers are handed theirs by the pool's creator for that reason). */
+ray_heap_t* ray_heap_take_idle(const ray_heap_env_t* env) {
     ray_registry_lock();
     ray_heap_t* reuse = g_heap_idle;
     if (reuse) g_heap_idle = reuse->idle_next;
     ray_registry_unlock();
-    if (reuse) {
-        reuse->idle_next = NULL;
-        /* Environment belongs to the adopting thread, not the old owner. */
-        heap_swap_dir(reuse->swap_path, sizeof(reuse->swap_path));
-        ray_heap_set_tl(reuse);
-        /* Blocks of this heap freed by other threads while it was idle sat
-         * on its foreign list, which only an owner drains: take them back
-         * now, as its thread did when it left, so the adopter starts with
-         * that memory on its freelists rather than queued (and with nothing
-         * of the old owner's pending, for code that reads the list). */
-        heap_drain_foreign(reuse);
-        heap_adopt_record(reuse);
+    if (!reuse) return NULL;
+    reuse->idle_next = NULL;
+    /* Environment belongs to the adopting thread, not the old owner. */
+    memcpy(reuse->swap_path, env->swap_path, sizeof(reuse->swap_path));
+    /* Blocks of this heap freed by other threads while it was idle sat on
+     * its foreign list, which only an owner drains: take them back now, as
+     * its thread did when it left, so the adopter starts with that memory
+     * on its freelists rather than queued (and with nothing of the old
+     * owner's pending, for code that reads the list). */
+    heap_drain_foreign(reuse);
+    heap_adopt_record(reuse);
+    return reuse;
+}
+
+void ray_heap_give_back(ray_heap_t* h) {
+    ray_registry_lock();
+    h->idle_next = g_heap_idle;
+    g_heap_idle = h;
+    ray_registry_unlock();
+}
+
+void ray_heap_init_env(const ray_heap_env_t* env, ray_heap_t* taken) {
+    if (ray_tl_heap) return;
+    if (taken) {
+        ray_heap_set_tl(taken);
         return;
     }
 
@@ -3485,27 +3550,23 @@ void ray_heap_init(void) {
     }
     h->id = (uint16_t)id;
 
-    /* Register in global heap registry (lock: serialize the slot write
-     * against a concurrent register / unregister). */
-    ray_registry_lock();
-    ray_heap_registry[h->id % RAY_HEAP_REGISTRY_SIZE] = h;
-    ray_registry_unlock();
-
     /* Initialize circular sentinel freelists */
     for (int i = 0; i < RAY_HEAP_FL_SIZE; i++)
         fl_init(&h->freelist[i]);
+
+    /* Register in global heap registry once the freelists are set up (lock:
+     * serialize the slot write against a concurrent register / unregister;
+     * its release makes the initialised heap what a reader that takes it
+     * sees). */
+    ray_registry_lock();
+    ray_heap_registry[h->id % RAY_HEAP_REGISTRY_SIZE] = h;
+    ray_registry_unlock();
 
     /* Per-order slab push caps from the byte budget (env-overridable).
      * cap[o] = clamp(budget / 2^o, 1, RAY_SLAB_CACHE_SIZE): large orders
      * keep fewer entries, giving a predictable per-thread RSS ceiling. */
     {
-        size_t budget = RAY_SLAB_BUDGET;
-        const char* b = getenv("RAY_SLAB_BUDGET");
-        if (b && *b) {
-            char* end = NULL;
-            unsigned long long bv = strtoull(b, &end, 10);
-            if (end && *end == '\0' && bv > 0) budget = (size_t)bv;
-        }
+        size_t budget = env->slab_budget;
         for (int i = 0; i < RAY_SLAB_ORDERS; i++) {
             size_t bsize = BSIZEOF(RAY_SLAB_MIN + i);
             size_t cap = budget / bsize;
@@ -3522,8 +3583,8 @@ void ray_heap_init(void) {
      * swap files carry the pid so they never collide.  A trailing slash is
      * always ensured so heap_add_pool can concatenate `<swap_path><filename>`
      * unconditionally.  An empty / over-long value is rejected in favour of
-     * the next option. */
-    heap_swap_dir(h->swap_path, sizeof(h->swap_path));
+     * the next option (heap_swap_dir, via ray_heap_env_read). */
+    memcpy(h->swap_path, env->swap_path, sizeof(h->swap_path));
 
     ray_heap_set_tl(h);
 }
@@ -3662,28 +3723,29 @@ void ray_heap_destroy(void) {
  * blocks — so the whole pass is gone. */
 
 #ifdef DEBUG
-static void dfd_validate_freelists(void) {
-    if (!dfd_enabled()) return;
-    for (int hid = 0; hid < RAY_HEAP_REGISTRY_SIZE; hid++) {
-        ray_heap_t* gh = ray_heap_registry[hid];
-        if (!gh) continue;
-        for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
-            ray_fl_head_t* fh = &gh->freelist[ord];
-            ray_t* blk = fh->fl_next;
-            int64_t steps = 0;
-            while (blk != (ray_t*)fh) {
-                if (!blk) {
-                    fprintf(stderr, "\n=== DFD: NULL link in heap %u freelist order %d ===\n",
-                            gh->id, ord);
-                    dfd_report("freelist NULL link", NULL);
-                }
-                if (++steps > (int64_t)1e8) {
-                    fprintf(stderr, "\n=== DFD: cycle in heap %u freelist order %d ===\n",
-                            gh->id, ord);
-                    dfd_report("freelist cycle", blk);
-                }
-                blk = blk->fl_next;
+/* Walk every freelist of `gh`; abort on NULL links or cycles.  Run at GC
+ * entry on the heaps the collection works on (heap_each_owned), so
+ * corruption is caught at the same point the release build crashes (issue
+ * #240), but deterministically.  Not on every registered heap: another
+ * may be its owner's to allocate from right now. */
+static void dfd_validate_freelists(ray_heap_t* gh, void* ctx) {
+    (void)ctx;
+    for (int ord = RAY_ORDER_MIN; ord < RAY_HEAP_FL_SIZE; ord++) {
+        ray_fl_head_t* fh = &gh->freelist[ord];
+        ray_t* blk = fh->fl_next;
+        int64_t steps = 0;
+        while (blk != (ray_t*)fh) {
+            if (!blk) {
+                fprintf(stderr, "\n=== DFD: NULL link in heap %u freelist order %d ===\n",
+                        gh->id, ord);
+                dfd_report("freelist NULL link", NULL);
             }
+            if (++steps > (int64_t)1e8) {
+                fprintf(stderr, "\n=== DFD: cycle in heap %u freelist order %d ===\n",
+                        gh->id, ord);
+                dfd_report("freelist cycle", blk);
+            }
+            blk = blk->fl_next;
         }
     }
 }
@@ -4338,20 +4400,63 @@ static void heap_each_quiescent(void (*fn)(ray_heap_t* h, void* ctx), void* ctx)
     ray_pool_each_worker_heap(fn, ctx);
 }
 
+static bool heap_make_room_workers_ok(void);
+
+/* The heaps the statement maintenance (ray_heap_gc) works on: this
+ * thread's, and the parked workers' only when they are this thread's to
+ * work on (heap_make_room_workers_ok: the runtime's main VM, no dispatch in
+ * flight).  An IPC server on a thread of its own, beside a client thread of
+ * the same process that dispatches (the IPC tests, an embedding), keeps to
+ * its own heap: a dispatch opened after its look at the flag would wake
+ * workers that allocate from the freelists it walks. */
+static void heap_each_owned(bool workers, void (*fn)(ray_heap_t* h, void* ctx), void* ctx) {
+    if (workers) heap_each_quiescent(fn, ctx);
+    else if (ray_tl_heap) fn(ray_tl_heap, ctx);
+}
+
+/* The big blocks (RAY_HEAP_BIG_ORDER and up) the heaps of a statement
+ * boundary have taken. */
+static void heap_sum_big(ray_heap_t* h, void* ctx) {
+    *(uint64_t*)ctx += h->big_allocs;
+}
+
+static RAY_TLS uint64_t t_boundary_big;   /* the sum at this thread's last boundary that counted */
+
+bool ray_heap_boundary_due(void) {
+    uint64_t big = 0;
+    heap_each_owned(heap_make_room_workers_ok(), heap_sum_big, &big);
+    if (big == t_boundary_big) return false;
+    t_boundary_big = big;
+    return true;
+}
+
 static void heap_reclaim_oversized(ray_heap_t* h, void* ctx) {
     (void)ctx;
     (void)heap_reclaim_empty_pools(h, RAY_RECLAIM_OVERSIZED);
+}
+
+static void heap_drain_foreign_each(ray_heap_t* h, void* ctx) {
+    (void)ctx;
+    heap_drain_foreign(h);
+}
+
+/* Registry slots of the quiescent heaps (heap_each_quiescent), by bit. */
+static void heap_mark_quiescent(ray_heap_t* h, void* ctx) {
+    uint64_t* q = (uint64_t*)ctx;
+    uint32_t i = h->id % RAY_HEAP_REGISTRY_SIZE;
+    q[i >> 6] |= (uint64_t)1 << (i & 63);
 }
 
 void ray_heap_gc(void) {
     ray_parted_cache_prune();
     ray_heap_t* h = ray_tl_heap;
     if (!h) return;
-#ifdef DEBUG
-    dfd_validate_freelists();
-#endif
 
     bool safe = (atomic_load_explicit(&ray_parallel_flag, memory_order_relaxed) == 0);
+    bool workers = safe && heap_make_room_workers_ok();
+#ifdef DEBUG
+    if (dfd_enabled()) heap_each_owned(workers, dfd_validate_freelists, NULL);
+#endif
 
     /* Pass 1: take back whatever other threads freed to us, and fold the
      * slab caches back into the freelists.  The drain needs no idle-worker
@@ -4384,10 +4489,27 @@ void ray_heap_gc(void) {
          * Emptiness is computed from the owning heap's freelists (see
          * heap_reclaim_empty_pools).  This avoids atomic live_count
          * operations on the alloc/free hot path.  Only our own heap and the
-         * parked workers' are visited (heap_each_quiescent); a worker's
+         * parked workers' are visited (heap_each_owned); a worker's
          * slab cache is not flushed here (pass 3), so a pool with a block
-         * still in it waits for a later pass. */
-        heap_each_quiescent(heap_reclaim_oversized, NULL);
+         * still in it waits for a later pass.
+         *
+         * The blocks the parked workers own that other threads freed (the
+         * results of a parallel query, freed by the caller) wait on their
+         * foreign lists, where neither pass sees them: a worker drains its
+         * list only when it next needs memory, which a warm heap never
+         * does.  Taken onto the freelists first (one exchange where
+         * empty). */
+        heap_each_owned(workers, heap_drain_foreign_each, NULL);
+        heap_each_owned(workers, heap_reclaim_oversized, NULL);
+
+        /* The heaps pass 5 may walk: the same ones.  Any other registered
+         * heap's freelists are its owner's, which may be allocating from
+         * them right now (an IPC server's thread beside the thread of its
+         * client, in one process). */
+        uint64_t quiet[RAY_HEAP_REGISTRY_SIZE / 64] = {0};
+        heap_each_owned(workers, heap_mark_quiescent, quiet);
+        int nquiet = 0;
+        for (int w = 0; w < RAY_HEAP_REGISTRY_SIZE / 64; w++) nquiet += __builtin_popcountll(quiet[w]);
 
         /* Pass 5: Release physical pages from free blocks in every
          * idle heap.  Pass 2 may have returned blocks to worker-owned
@@ -4428,10 +4550,16 @@ void ray_heap_gc(void) {
         static int s_p5_ord = RAY_RELEASE_MIN_ORDER;
         uint64_t large_orders_mask = ~((1ULL << 13) - 1);
         int64_t p5_visited = 0, p5_released = 0;
-        int p5_slots = RAY_HEAP_REGISTRY_SIZE * (RAY_HEAP_FL_SIZE - 13);
+        /* the slots of the quiescent heaps only: a cursor on another heap
+         * moves on to the next quiescent one */
+        int p5_slots = nquiet * (RAY_HEAP_FL_SIZE - 13);
         for (int step = 0; step < p5_slots; step++) {
             if (p5_visited >= RAY_P5_VISIT_BUDGET ||
                 p5_released >= RAY_P5_RELEASE_BUDGET) break;
+            while (!((quiet[s_p5_hid >> 6] >> (s_p5_hid & 63)) & 1)) {
+                s_p5_hid = (s_p5_hid + 1) % RAY_HEAP_REGISTRY_SIZE;
+                s_p5_ord = RAY_RELEASE_MIN_ORDER;
+            }
             int hid = s_p5_hid;
             int ord = s_p5_ord;
             if (++s_p5_ord >= RAY_HEAP_FL_SIZE) {

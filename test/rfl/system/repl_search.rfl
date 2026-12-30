@@ -1,0 +1,24 @@
+;; Content search covers public builtins, including usage-only matches.
+(.repl.search "CoRReLaTion") -- ['pearson_corr]
+(.repl.search "mean") -- ['avg]
+(.repl.search "shift") -- ['lag 'lead]
+(.repl.search "moving average") -- ['mavg]
+(.repl.search "sample covariance") -- ['scov]
+(.repl.search "<prefix:") -- ['.repl.complete]
+;; Exact, prefix, substring (byte order), then summary.
+(.repl.search "AVG") -- ['avg 'avgs 'mavg 'wavg 'strlen]
+;; Summary hits precede usage-only hits even when names sort the other way.
+(.repl.search "host") -- ['.ipc.open '.sys.info '.sys.listeners '.repl.connect '.sys.listen]
+(count (.repl.search "a")) -- 20
+(set zz_search_alias avg)
+(count (.repl.search "zz_search")) -- 0
+(type (.repl.search "zz_search")) -- 'SYM
+;; A user binding under a documented name is not the builtin either.
+(set avg 42)
+(count (.repl.search "mean")) -- 0
+(set avg zz_search_alias)
+(.repl.search 42) !- type
+(.repl.search "") !- domain
+(.repl.search "  ") !- domain
+(.repl.search "avg\000") !- domain
+(.repl.search "123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789") !- domain

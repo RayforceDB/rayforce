@@ -2165,6 +2165,82 @@ static test_result_t test_radix_matches_sequential_reference(void) {
     return res;
 }
 
+/* The legacy radix grouping numbers its groups by first row over the pool
+ * (group_order_dense_par) when they are many against the rows: 1.2 M rows
+ * in 400 000 groups of a sparse I64 key, with and without a selection, at
+ * 4 workers.  Keys in first-seen order and the I64 sum, count and min equal
+ * the sequential reference (the legacy engine's F64 sum adds its terms per
+ * partition, not in row order), and the order took the pool once. */
+static test_result_t rx_expect_order_ints(ray_t* out, const rx_ref_t* ref, int64_t ng) {
+    TEST_ASSERT_FMT(out && !RAY_IS_ERR(out), "legacy group failed");
+    TEST_ASSERT_FMT(ray_table_nrows(out) == ng, "groups %lld != reference %lld",
+                    (long long)ray_table_nrows(out), (long long)ng);
+    ray_t* key = ray_table_get_col_idx(out, 0);
+    const int64_t* sum = ray_data(ray_table_get_col_idx(out, 1));
+    const int64_t* cnt = ray_data(ray_table_get_col_idx(out, 2));
+    const int64_t* mn  = ray_data(ray_table_get_col_idx(out, 3));
+    for (int64_t r = 0; r < ng; r++) {
+        TEST_ASSERT_FMT(col_read_i64(key, r) == ref[r].k[0], "row %lld key out of first-seen order", (long long)r);
+        TEST_ASSERT_FMT(sum[r] == ref[r].sum && cnt[r] == ref[r].cnt && mn[r] == ref[r].min,
+                        "row %lld sum/count/min", (long long)r);
+    }
+    PASS();
+}
+
+static int rx_profile_ticks(const char* msg) {
+    int n = 0;
+    for (int32_t i = 0; i < g_ray_profile.n; i++)
+        if (g_ray_profile.spans[i].msg && !strcmp(g_ray_profile.spans[i].msg, msg)) n++;
+    return n;
+}
+
+static test_result_t test_legacy_radix_order_pool(void) {
+    ray_heap_init(); (void)ray_sym_init();
+    ray_pool_destroy();
+    if (ray_pool_init_total(4) != RAY_OK) {
+        ray_pool_init(0);
+        ray_sym_destroy(); ray_heap_destroy();
+        return (test_result_t){ TEST_FAIL, "no pool of 4 workers" };
+    }
+    const int64_t n = 1200000;
+    ray_t* tbl = rx_make_table(n);
+    ray_t* mask_hdr = ray_alloc((size_t)n);
+    uint8_t* mask = (uint8_t*)ray_data(mask_hdr);
+    for (int64_t i = 0; i < n; i++) mask[i] = (i % 5) != 2 && (i / 4096) % 7 != 3;
+    test_result_t res = (test_result_t){ TEST_PASS, NULL };
+    for (int selected = 0; selected < 2 && res.status == TEST_PASS; selected++) {
+        rx_ref_t* ref = NULL;
+        int64_t ng = rx_reference(tbl, "a", NULL, selected ? mask : NULL, &ref);
+        g_ray_profile.active = true;
+        ray_t* out;
+        if (selected) {
+            out = run_group_with_sel(tbl, gb_rx_a, mask, n, false);
+        } else {
+            ray_agg_engine_v2 = false;
+            ray_graph_t* g = ray_graph_new(tbl);
+            out = ray_execute(g, gb_rx_a(g));
+            if (out && ray_is_lazy(out)) out = ray_lazy_materialize(out);
+            ray_graph_free(g);
+        }
+        ray_agg_engine_v2 = true;
+        int pooled = rx_profile_ticks("group: first-seen order over the pool");
+        g_ray_profile.active = false;
+        g_ray_profile.n = 0;
+        if (pooled != 1)
+            res = (test_result_t){ TEST_FAIL, "the group order did not take the pool" };
+        else
+            res = rx_expect_order_ints(out, ref, ng);
+        if (out) ray_release(out);
+        free(ref);
+    }
+    ray_free(mask_hdr);
+    ray_release(tbl);
+    ray_pool_destroy();
+    ray_pool_init(0);
+    ray_sym_destroy(); ray_heap_destroy();
+    return res;
+}
+
 /* ══════════════════════════════════════════════════════════════════════
  * PEARSON r-vs-r² DISCOVERY + v2/old differential.
  *
@@ -2637,6 +2713,54 @@ static test_result_t test_parted_flatten_parallel(void) {
     PASS();
 }
 
+/* A grouped sum of a byte-armed if reads the condition as a U8 a row
+ * (grp_if_byte_input), yet plans as the I64 if it stands for: two keys over
+ * 1000 x 1000 slots, one row each, under anonymous watermarks whose quarter
+ * is the partitioned dense strategy's budget.  Its payload is a record of
+ * 4 + 8 bytes a row for the I64, 4 + 1 for the U8, so the I64 form takes
+ * that strategy from a watermark between 180 and 184 MB and a U8 counted
+ * as its own width would from 28 MB lower: at 160 and 172 MB the two would
+ * part.  At every watermark the route, the dense strategy and the answer
+ * in its order (ascending by key when partitioned, first seen otherwise)
+ * are the I64 column's, and both strategies are seen. */
+static test_result_t test_group_if_bytes_plan_as_i64(void) {
+    ray_pool_destroy(); TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
+    ae_eval_ok("(set i (til 1000000))");
+    ae_eval_ok("(set T (table [a b x y] (list (% (* 7 i) 1000) (% (div i 1000) 1000) (% i 13) (% i 7))))");
+    ae_eval_ok("(set Tz (update {from: T z: (if (> x y) 1 0)}))");
+    static const char* const qa = "(select {from: T by: [a b] q: (sum (if (> x y) 1 0))})";
+    static const char* const qb = "(select {from: Tz by: [a b] q: (sum z)})";
+    static const int64_t wms[] = { 120, 160, 172, 200 };   /* MB */
+    int64_t prev = ray_heap_anon_watermark();
+    uint64_t bytes0 = ray_group_if_bytes;
+    int runs = 0, part = 0, other = 0;
+    char msg[160] = "";
+    for (size_t w = 0; w < sizeof wms / sizeof wms[0] && !msg[0]; w++, runs++) {
+        int64_t mb = wms[w];
+        ray_heap_set_anon_watermark(mb << 20);
+        size_t na = 0, nb = 0;
+        agg_route_reset();
+        char* ca = ae_csv(qa, &na);
+        agg_route_stats_t sa = agg_route_stats();
+        agg_route_reset();
+        char* cb = ae_csv(qb, &nb);
+        agg_route_stats_t sb = agg_route_stats();
+        bool same = ca && cb && na == nb && memcmp(ca, cb, na) == 0 && sa.dense_strategy == sb.dense_strategy;
+        for (int r = 0; r < AGG_ROUTE_COUNT; r++) same = same && sa.routes[r] == sb.routes[r];
+        if (!same)
+            snprintf(msg, sizeof msg, "watermark %lld MB: byte if strategy %d, I64 %d (or routes/answers differ)",
+                     (long long)mb, (int)sa.dense_strategy, (int)sb.dense_strategy);
+        if (sa.dense_strategy == AGG_DENSE_PARTITIONED) part++; else other++;
+        free(ca); free(cb);
+    }
+    ray_heap_set_anon_watermark(prev);
+    TEST_ASSERT_FMT(!msg[0], "%s", msg);
+    TEST_ASSERT_FMT(ray_group_if_bytes - bytes0 == (uint64_t)runs, "%llu byte inputs over %d runs",
+                    (unsigned long long)(ray_group_if_bytes - bytes0), runs);
+    TEST_ASSERT_FMT(part > 0 && other > 0, "partitioned %d, other %d: the sweep missed the gate", part, other);
+    PASS();
+}
+
 /* Cancellation under the dense output stage.  The pool skips every ticket
  * of a cancelled query, so a dispatch the cancel lands before writes none
  * of its per-task output: the occupancy bitmap made of the first-row array,
@@ -2655,7 +2779,14 @@ static test_result_t test_dense_partitioned_cancel_at_dispatch(void) {
      * bitmap and collects from in parallel */
     ae_eval_ok("(set i (til 262144))");
     ae_eval_ok("(set T (table [k v] (list (as 'I32 (* 8 (- (% (div i 2) 8192) 4096))) (as 'F64 (- (% i 10007) 5000)))))");
-    static const char* const q = "(select {mn: (min v) mx: (max v) c: (count v) from: T by: k})";
+    /* and the count-only form, counted in place, whose merge writes the
+     * bitmap the finish collects from */
+    static const char* const qs[2] = {
+        "(select {mn: (min v) mx: (max v) c: (count v) from: T by: k})",
+        "(select {c: (count v) d: (count k) from: T by: k})",
+    };
+    for (int qi = 0; qi < 2; qi++) {
+    const char* q = qs[qi];
     agg_route_reset();
     size_t nr = 0;
     char* ref = ae_csv(q, &nr);
@@ -2663,11 +2794,11 @@ static test_result_t test_dense_partitioned_cancel_at_dispatch(void) {
     uint64_t ng = st.dense_emit_slots;
     bool shape = ref && nr > 0 && ng == 8192;
 #if ATOMIC_LLONG_LOCK_FREE == 2
-    shape = shape && st.dense_strategy == AGG_DENSE_PARTITIONED;
+    shape = shape && st.dense_strategy == AGG_DENSE_PARTITIONED && st.dense_count_parts == (qi == 1);
 #endif
     if (!shape) free(ref);
-    TEST_ASSERT_FMT(shape, "not the partitioned dense route (strategy %d, %llu slots)",
-                    (int)st.dense_strategy, (unsigned long long)ng);
+    TEST_ASSERT_FMT(shape, "query %d: not the partitioned dense route (strategy %d, %llu slots)",
+                    qi, (int)st.dense_strategy, (unsigned long long)ng);
     char setq[256];
     snprintf(setq, sizeof setq, "(set R %s)", q);
     /* fresh blocks hold 0xA5 rather than a previous run's values: a count
@@ -2726,6 +2857,7 @@ static test_result_t test_dense_partitioned_cancel_at_dispatch(void) {
     bool same = got && ngot == nr && memcmp(got, ref, nr) == 0;
     free(got); free(ref);
     TEST_ASSERT_TRUE(same);
+    }
     PASS();
 }
 
@@ -2913,8 +3045,9 @@ static int64_t ae_committed_outside_pools(void) {
  * are over the direct cache's budget has its workers drop their pages ahead
  * of the free (agg_free_input_sized) when the blocks are in small pages:
  * here with transparent huge pages on (a test seam) and no PMD pages free,
- * the shape of a fragmented box (a buddyinfo fixture).  On a 2 GB budget (a
- * 128 MB cache), taken for a big one by the test seam (48 GB and up
+ * the shape of a fragmented box (a buddyinfo fixture).  On a 2 GB budget with
+ * a 128 MB cache (a test seam: the blocks are just over it), taken for a big
+ * one by the test seam (48 GB and up
  * otherwise), 8M distinct keys take that path, and the answer is still
  * each row its own group, in first-seen order.  With PMD pages free the
  * blocks are advised for huge pages and go to the free alone.
@@ -2935,6 +3068,7 @@ static test_result_t test_group_radix_transient_release(void) {
     int64_t previous = ray_heap_anon_watermark();
     bool    was_lock = ray_heap_set_lock(false);   /* MADV_DONTNEED refuses a locked block */
     ray_heap_set_anon_watermark(INT64_C(2) << 30);
+    ray_heap_test_direct_cache_budget(INT64_C(128) << 20);
     ray_heap_test_direct_thp(1);
     /* a 2 GB budget leaves its blocks to the free... */
     int64_t t1 = ray_heap_direct_transient_count();
@@ -2965,6 +3099,7 @@ static test_result_t test_group_radix_transient_release(void) {
     int64_t committed_end = ae_committed_outside_pools();
     ray_vm_test_buddyinfo_path_set(NULL);
     ray_heap_test_direct_huge_min_budget(0);
+    ray_heap_test_direct_cache_budget(0);
     ray_heap_test_direct_thp(-1);
     ray_heap_set_lock(was_lock);
     ray_heap_set_anon_watermark(previous);
@@ -3123,6 +3258,7 @@ const test_entry_t agg_engine_entries[] = {
     { "diff_group_radix_top2",       test_diff_group_radix_top2,       NULL, NULL },
     { "diff_group_determinism_workers", test_diff_group_determinism_workers, NULL, NULL },
     { "radix_matches_sequential_reference", test_radix_matches_sequential_reference, NULL, NULL },
+    { "legacy_radix_order_pool", test_legacy_radix_order_pool, NULL, NULL },
     { "sel_i64_sum",                 test_sel_i64_sum,                 NULL, NULL },
     { "sel_i64_count",               test_sel_i64_count,               NULL, NULL },
     { "sel_i64_four",                test_sel_i64_four,                NULL, NULL },
@@ -3154,6 +3290,7 @@ const test_entry_t agg_engine_entries[] = {
     { "radix_fused_capped_below_half", test_radix_fused_capped_below_half, ae_rt_setup, ae_rt_teardown },
     { "parted_flatten_parallel",     test_parted_flatten_parallel,     ae_rt_setup, ae_rt_teardown },
     { "dense_partitioned_cancel_at_dispatch", test_dense_partitioned_cancel_at_dispatch, ae_rt_setup, ae_rt_teardown },
+    { "group_if_bytes_plan_as_i64",  test_group_if_bytes_plan_as_i64,  ae_rt_setup, ae_rt_teardown },
     { "parted_flatten_in_place",     test_parted_flatten_in_place,     ae_rt_setup, ae_rt_teardown },
     { "var_checked_parallel_two_threads", test_var_checked_parallel_two_threads, ae_rt_setup, ae_rt_teardown },
     { "parted_flatten_into_bounds",  test_parted_flatten_into_bounds,  ae_rt_setup, ae_rt_teardown },

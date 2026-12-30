@@ -1,0 +1,475 @@
+;; @also-unfused
+;; #3269. Record each selected scalar in order, independently for each query.
+(set t (table [i] (list [1 2 3 4])))
+(set two (table [i] (list [1 3])))
+(set tailnull (table [i] (list [1 2 3 4 0Nl])))
+(set nulls (table [i] (list [0Nl 0Nl])))
+(set calls 0)
+(set inc1 (fn [x] (if (!= (type x) (type 1)) (raise "expected scalar") 0) (set calls (+ (* calls 10) x)) (+ x 1)))
+(set fail (fn [x] (raise "unreachable")))
+(set mat (select {v: (if (> i 2) (inc1 i) i) from: t}))
+(at mat 'v) -- [1 2 4 5]
+calls -- 34
+(set low (select {r: (avg (min v)) from: mat}))
+(set high (select {r: (med (last v)) from: mat}))
+low -- (table [r] (list [1.0]))
+high -- (table [r] (list [5.0]))
+
+;; Parse separately so a sibling cannot affect the standalone plan.
+(set probe (fn [q c] (set calls 0) (let out (eval (parse q))) (list out (== calls c))))
+(set layouts (fn [op x src v lone paired] (let r (enlist v)) (let expr (format "r: (% %))" op x)) (let test (fn [fields expected c] (identical (probe (format "(select {% from: %})" fields src) c) (list expected true)))) (list (test expr (table [r] (list r)) lone) (test (format "% n: 7" expr) (table [r n] (list r [7])) paired) (test (format "n: 7 %" expr) (table [n r] (list [7] r)) paired))))
+(set orders (fn [op x src v c] (layouts op x src v c c)))
+(set allorders (fn [x src a b c] (list (orders "avg (min" x src a c) (orders "med (last" x src b c))))
+(set passed (list [true true true] [true true true]))
+(set check (fn [arm src a b c] (allorders (format "(if (> i 2) % i)" arm) src a b c)))
+(set both (fn [src a b c] (list (check "(+ i 1)" src a b 0) (check "(inc1 i)" src a b c))))
+(set allok (list passed passed))
+(both "t" (first (at low 'r)) (first (at high 'r)) 34) -- allok
+(both "two" 1.0 4.0 3) -- allok
+(both "t where: (< i 3)" 1.0 2.0 0) -- allok
+(check "(fail i)" "t where: (< i 3)" 1.0 2.0 0) -- passed
+(both "t where: (> i 1)" 2.0 5.0 34) -- allok
+(both "tailnull" 1.0 5.0 34) -- allok
+(both "nulls" 0Nf 0Nf 0) -- allok
+(both "(take t 0)" 0Nf 0Nf 0) -- allok
+(both "t where: (> i 4)" 0Nf 0Nf 0) -- allok
+
+(select {r: (med (last (if (> i 2) (raise "skipped") i))) n: 7 from: t where: (< i 3)}) -- (table [r n] (list [2.0] [7]))
+
+;; Both arms can be helpers. Preserve selected errors and leading literals.
+(set calls 0)
+(select {n: 7 r: (avg (min (if (> i 0) (inc1 i) (fail i)))) from: t}) -- (table [n r] (list [7] [2.0]))
+calls -- 1234
+(set calls 0)
+(select {n: 7 r: (med (last (if (> i 0) (inc1 i) (fail i)))) from: t}) -- (table [n r] (list [7] [5.0]))
+calls -- 1234
+(select {r: (avg (min (if (> i 2) (fail i) i))) from: t}) !- domain
+(select {r: (med (last (if (> i 2) (fail i) i))) n: 7 from: t}) !- domain
+
+;; A scalar guard still selects a whole-column call once.
+(set calls 0)
+(set bump (fn [x] (if (!= (count x) 4) (raise "expected column") 0) (set calls (+ calls 1)) (+ x 1)))
+(select {r: (avg (min (if true (bump i) (fail i)))) from: t}) -- (table [r] (list [2.0]))
+calls -- 1
+(select {r: (med (last (if true (bump i) (fail i)))) n: 7 from: t}) -- (table [r n] (list [5.0] [7]))
+calls -- 2
+
+;; Compare each output order to an actual projection. Aggregates in the
+;; other arm see all retained rows, including rows taking the helper.
+(set inc1 (fn [x] (set calls (+ calls 1)) (+ x 1)))
+(set keep1 (fn [x] (set calls (+ calls 1)) (+ x 0)))
+(set oracle (fn [x src vals c] (let projected (probe (format "(select {v: % from: %})" x src) c)) (let ref (table [v] (list vals))) (let a (first (at (select {r: (avg (min v)) from: ref}) 'r))) (let b (first (at (select {r: (med (last v)) from: ref}) 'r))) (list (identical projected (list ref true)) (orders "avg (min" x src a c) (orders "med (last" x src b c))))
+(set matchall (list true [true true true] [true true true]))
+(oracle "(if (> i 2) (inc1 i) (sum i))" "t" [10 10 4 5] 2) -- matchall
+(oracle "(if (< i 3) (inc1 i) (sum i))" "t" [2 3 10 10] 2) -- matchall
+(oracle "(if (< i 3) (inc1 i) (sum i))" "t where: (> i 1)" [3 9 9] 1) -- matchall
+(oracle "(if (> i 2) (inc1 i) (+ i 0))" "t" [1 2 4 5] 2) -- matchall
+(oracle "(if (> i 2) (inc1 i) 0Nl)" "t" [0Nl 0Nl 4 5] 2) -- matchall
+(oracle "(if (> i 2) (inc1 i) (keep1 (+ i 0)))" "t" [1 2 4 5] 4) -- matchall
+(oracle "(if (> i 2) (inc1 i) (max i))" "t" [4 4 4 5] 2) -- matchall
+(oracle "(if (> i 2) (inc1 i) (count i))" "t" [4 4 4 5] 2) -- matchall
+(oracle "(if (> i 2) (inc1 i) (last i))" "t" [4 4 4 5] 2) -- matchall
+(orders "avg (min" "(if (> i 2) (fail i) (+ i 0))" "t where: (< i 3)" 1.0 0) -- [true true true]
+(orders "med (last" "(if (> i 2) (inc1 i) (sum i))" "(take t 0)" 0Nf 0) -- [true true true]
+
+;; A numeric null can take its type from a temporal result (#3261).
+(set asdate (fn [x] (set calls (+ calls 1)) (as 'DATE x)))
+(set calls 0)
+(select {r: (med (last (if (> i 2) (asdate i) 0Nl))) n: 7 from: t}) -- (table [r n] (list [4.0] [7]))
+calls -- 1
+
+;; An aggregate is evaluated once over kept rows, only if reached.
+(oracle "(if (> i 2) (inc1 i) (if true i (sum (fail i))))" "t" [1 2 4 5] 2) -- matchall
+(oracle "(if (> i 2) (inc1 i) (if true i (sum (inc1 i))))" "t" [1 2 4 5] 2) -- matchall
+(allorders "(if (> i 2) (sum (fail i)) (inc1 i))" "t where: (< i 3)" 2.0 3.0 2) -- passed
+(allorders "(if (> i 2) (inc1 i) (sum (inc1 i)))" "t" 4.0 5.0 3) -- passed
+(allorders "(if (< i 3) (inc1 i) (sum (inc1 i)))" "t where: (> i 1)" 3.0 12.0 2) -- passed
+(select {r: (avg (min (if (> i 2) (sum (fail i)) i))) from: t}) !- domain
+
+;; Index the retained column. A projection with at can call the helper
+;; on a vector, but these reducers still call it on each selected row.
+(at (select {v: (if (> i 2) (inc1 i) (at i 3)) from: t}) 'v) -- [4 4 4 5]
+(allorders "(if (> i 2) (inc1 i) (at i 3))" "t" 4.0 5.0 2) -- passed
+(at (select {v: (if (> i 2) (inc1 i) (at i 1)) from: t where: (> i 1)}) 'v) -- [3 4 5]
+(allorders "(if (> i 2) (inc1 i) (at i 1))" "t where: (> i 1)" 3.0 5.0 2) -- passed
+
+;; A local result can shadow an unrelated global in either direction.
+(set znum (fn [x] (set calls (+ calls 1)) (let z (+ x 1)) z))
+(oracle "(if (> i 2) (znum i) 0Nl)" "t" [0Nl 0Nl 4 5] 2) -- matchall
+(set z 2000.01.01)
+(oracle "(if (> i 2) (znum i) i)" "t" [1 2 4 5] 2) -- matchall
+(set z 1)
+(set zdate (fn [x] (set calls (+ calls 1)) (let z (as 'DATE x)) z))
+(set dates "(if (> i 2) (zdate i) (zdate i))")
+(layouts "avg (min" dates "t" 1.0 4 2) -- [true true true]
+(layouts "med (last" dates "t" 4.0 4 2) -- [true true true]
+
+;; The first use of a whole operand can come after earlier scalar calls.
+(set kept "t where: (> i 1)")
+(oracle "(if (< i 3) (inc1 i) (do (let a i) (sum a)))" kept [3 9 9] 1) -- matchall
+(allorders "(if (> i 9) (do (let a i) (sum (fail a))) i)" kept 2.0 4.0 0) -- passed
+
+;; A scalar index broadcasts, a vector index must match the retained rows.
+(set shortarm (fn [fields] (eval (parse (format "(select {% from: %})" fields kept)))))
+(shortarm "r: (med (last (if (> i 2) (inc1 i) (at i [2 1]))))") !- length
+(shortarm "r: (med (last (if (> i 2) (inc1 i) (at i [2 1])))) n: 7") !- length
+(shortarm "n: 7 r: (med (last (if (> i 2) (inc1 i) (at i [2 1]))))") !- length
+(shortarm "r: (avg (min (if (> i 2) (inc1 i) (at i [1]))))") !- length
+(shortarm "r: (avg (min (if (> i 2) (inc1 i) (at i [1])))) n: 7") !- length
+(shortarm "n: 7 r: (avg (min (if (> i 2) (inc1 i) (at i [1]))))") !- length
+(allorders "(if (> i 1) (inc1 i) (at i [1]))" kept 3.0 5.0 3) -- passed
+(allorders "(if (> i 2) (inc1 i) (at i [2 1 0]))" kept 4.0 5.0 2) -- passed
+
+;; Infer numeric results without invoking a helper to discover its type.
+(set whole (fn [x] (if (!= (count x) 3) (raise "expected retained column") 0) (set calls (+ calls 1)) (+ x 1)))
+(oracle "(if (> i 2) (sum (whole i)) (at i 1))" kept [3 12 12] 1) -- matchall
+(allorders "(if (> i 9) (sum (whole i)) (at i 1))" kept 3.0 3.0 0) -- passed
+(allorders "(if (> i 9) (sum (fail i)) (at i 1))" kept 3.0 3.0 0) -- passed
+(allorders "(if (> i 9) (sum (fail i)) 0Nl)" kept 0Nf 0Nf 0) -- passed
+(allorders "(if (> i 2) (sum (whole i)) 0Nl)" kept 12.0 12.0 1) -- passed
+(set forward (fn [x] (inc1 x)))
+(oracle "(if (> i 2) (forward i) 0Nl)" kept [0Nl 4 5] 2) -- matchall
+
+;; A leading scalar test can leave a row test reachable.
+(oracle "(if false 99 (> i 2) (inc1 i) i)" kept [2 4 5] 2) -- matchall
+(allorders "(if (> i 9) (sum i) i)" kept 2.0 4.0 0) -- passed
+(allorders "(if (> i 2) (sum i) i)" kept 2.0 9.0 0) -- passed
+(allorders "(if (< i 3) (sum i) i)" kept 3.0 4.0 0) -- passed
+
+;; A wrapper around a reduction still needs the local's column binding.
+(oracle "(if (< i 3) (inc1 i) (do (let a i) (+ (sum a) 1)))" kept [3 10 10] 1) -- matchall
+(oracle "(if (< i 3) (inc1 i) (do (let a i) (+ (sum (whole a)) 1)))" kept [3 13 13] 2) -- matchall
+(allorders "(if (> i 1) (inc1 i) (do (let a i) (+ (sum (fail a)) 1)))" kept 3.0 5.0 3) -- passed
+
+;; A predicate over reverse selects from the original rows in column scope.
+(oracle "(if (> (reverse i) 2) (inc1 i) i)" "t" [2 3 3 4] 1) -- matchall
+(oracle "(if (> (reverse i) 2) (inc1 i) i)" kept [3 4 4] 1) -- matchall
+(oracle "(if (> 0 1) 99 (> i 2) (inc1 i) i)" "t" [1 2 4 5] 2) -- matchall
+(set opaque (fn [x] (set calls (+ calls 1)) (try (+ x 1) 0)))
+(oracle "(if (> i 2) (opaque i) 0Nl)" "t" [0Nl 0Nl 4 5] 2) -- matchall
+(set f1 (fn [x] (inc1 x)))
+(set f2 (fn [x] (f1 x)))
+(set f3 (fn [x] (f2 x)))
+(set f4 (fn [x] (f3 x)))
+(set f5 (fn [x] (f4 x)))
+(set f6 (fn [x] (f5 x)))
+(set f7 (fn [x] (f6 x)))
+(set f8 (fn [x] (f7 x)))
+(set f9 (fn [x] (f8 x)))
+(set f10 (fn [x] (f9 x)))
+(set f11 (fn [x] (f10 x)))
+(set f12 (fn [x] (f11 x)))
+(set f13 (fn [x] (f12 x)))
+(set f14 (fn [x] (f13 x)))
+(set f15 (fn [x] (f14 x)))
+(set f16 (fn [x] (f15 x)))
+(set f17 (fn [x] (f16 x)))
+(oracle "(if (> i 2) (f17 i) 0Nl)" "t" [0Nl 0Nl 4 5] 2) -- matchall
+(select {r: (avg (min (if (> i 0) (asdate i) i))) n: 7 from: t}) !- type
+(select {n: 7 r: (med (last (if (> i 0) (asdate i) i))) from: t}) !- type
+
+;; Validate the condition even when neither arm can run.
+(set calls 0)
+(select {r: (avg (min (if (> i missing) (inc1 i) i))) n: 7 from: (take t 0)}) !- name
+(select {r: (med (last (if (> i missing) (inc1 i) i))) from: (take t 0)}) !- name
+(select {r: (avg (min (if (> i missing) (inc1 i) i))) from: t where: (> i 4)}) !- name
+(select {n: 7 r: (med (last (if (> i missing) (inc1 i) i))) from: t where: (> i 4)}) !- schema
+calls -- 0
+
+;; With a fixed number of selected rows the allocation count stays flat.
+(set sparse (fn [size] (let big (table [i] (list (til size)))) (at (.mem.ts (select {r: (avg (min (if (< i 2) (inc1 i) i))) n: 7 from: big})) 'alloc-count)))
+(set small (sparse 2000))
+(< (- (sparse 100000) small) 64) -- true
+calls -- 4
+(set big (table [i] (list (til 100000))))
+(< (at (.mem.ts (select {n: 7 r: (med (last (if (< i 0) (inc1 i) i))) from: big})) 'alloc-count) (+ small 64)) -- true
+calls -- 4
+
+;; try does not hide a temporal result. No speculative scalar calls.
+(set dt (fn [x] (if (!= (count x) 4) (raise "needs column") 0) (try (as 'DATE x) 0Nd)))
+(allorders "(if (> i 2) (dt i) 0Nl)" "t" 3.0 4.0 0) -- passed
+(set dtcount (fn [x] (set calls (+ calls 1)) (try (as 'DATE x) 0Nd)))
+(set calls 0)
+(select {r: (avg (min (if (> i 2) (dtcount i) 0Nl))) from: t}) !- type
+calls -- 2
+(select {r: (med (last (if (> i 2) (dtcount i) 0Nl))) from: t}) !- type
+calls -- 4
+(select {r: (avg (min (if (> i 2) (dtcount i) 0Nl))) n: 7 from: t}) -- (table [r n] (list [3.0] [7]))
+calls -- 5
+(select {n: 7 r: (med (last (if (> i 2) (dtcount i) 0Nl))) from: t}) -- (table [n r] (list [7] [4.0]))
+calls -- 6
+
+;; A selected call changes the next test. An earlier error stops later calls.
+(set ones (table [i] (list [1 1 1 1])))
+(oracle "(if (> i calls) (inc1 i) i)" "ones" [2 1 1 1] 1) -- matchall
+(set calls 0)
+(select {r: (avg (min (if (> i 2) (inc1 i) (raise "first")))) from: t}) !- domain
+calls -- 0
+(select {r: (avg (min (if (> i 2) (inc1 i) (raise "first")))) n: 7 from: t}) !- domain
+calls -- 0
+(select {n: 7 r: (avg (min (if (> i 2) (inc1 i) (raise "first")))) from: t}) !- domain
+calls -- 0
+(select {r: (med (last (if (> i 2) (inc1 i) (raise "first")))) from: t}) !- domain
+calls -- 0
+(select {r: (med (last (if (> i 2) (inc1 i) (raise "first")))) n: 7 from: t}) !- domain
+calls -- 0
+(select {n: 7 r: (med (last (if (> i 2) (inc1 i) (raise "first")))) from: t}) !- domain
+calls -- 0
+
+;; The projection makes two column calls. Under the reducers the sum
+;; still reads all four cells, while its sibling reads a scalar per row.
+(at (select {v: (if (> i 2) (inc1 i) (do (let a i) (+ (sum a) (inc1 i)))) from: t}) 'v) -- [12 13 4 5]
+(at (select {v: (if (> i 2) (inc1 i) (do (let a i) (+ (sum a) (inc1 a)))) from: t}) 'v) -- [12 13 4 5]
+(allorders "(if (> i 2) (inc1 i) (do (let a i) (+ (sum a) (inc1 i))))" "t" 4.0 5.0 4) -- passed
+(allorders "(if (> i 2) (inc1 i) (do (let a i) (+ (sum a) (inc1 a))))" "t" 4.0 5.0 4) -- passed
+
+;; A half-selected arm must not gather unrelated columns.
+(set col (til 20000))
+(set narrow (table [i] (list col)))
+(set wide (table [i k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25 k26 k27 k28 k29 k30 k31 k32 k33 k34 k35 k36 k37 k38 k39 k40 k41 k42 k43 k44 k45 k46 k47 k48 k49 k50 k51 k52 k53 k54 k55 k56 k57 k58 k59 k60 k61 k62 k63] (take (list col) 64)))
+(set bytes (fn [src] (at (.mem.ts (select {r: (avg (min (if (< i 10000) (inc1 i) i))) n: 7 from: src})) 'allocated-bytes)))
+(set calls 0)
+(< (- (bytes wide) (bytes narrow)) 100000) -- true
+calls -- 20000
+
+;; Arithmetic and simple pure helpers still run in bulk.
+(set plus1 (fn [x] (+ x 1)))
+(< (at (.mem.ts (select {r: (avg (min (if (< i 10000) (plus1 i) i))) n: 7 from: narrow})) 'alloc-count) 2048) -- true
+(< (at (.mem.ts (select {r: (med (last (if (< i 10000) (+ i 1) i))) from: narrow})) 'alloc-count) 2048) -- true
+
+;; A local used in a reduction denotes the kept column, even through
+;; earlier locals. Its scalar sibling still runs once per selected row.
+(set chain "(do (let a i) (let b a) (+ (sum b) (inc1 a)))")
+(set computed "(do (let a (+ i 1)) (+ (sum a) (inc1 i)))")
+(set mixed (fn [pred arm] (format "(if % (inc1 i) %)" pred arm)))
+(set checkmix (fn [x vals c] (let proj (eval (parse (format "(select {v: % from: t})" x)))) (let a (first (at (select {r: (avg (min v)) from: proj}) 'r))) (let b (first (at (select {r: (med (last v)) from: proj}) 'r))) (list (identical (at proj 'v) vals) (allorders x "t" a b c))))
+(checkmix (mixed "(< i 3)" chain) [2 3 14 15] 4) -- (list true passed)
+(checkmix (mixed "(> i 2)" chain) [12 13 4 5] 4) -- (list true passed)
+(checkmix (mixed "(< i 3)" computed) [2 3 18 19] 4) -- (list true passed)
+(checkmix (mixed "(> i 2)" computed) [16 17 4 5] 4) -- (list true passed)
+(set whole (fn [x] (set calls (+ calls 1)) (if (!= (count x) 4) (raise "needs column") x)))
+(set checked "(do (let a (+ i 1)) (+ (sum (whole a)) (inc1 i)))")
+(checkmix (mixed "(< i 3)" checked) [2 3 18 19] 5) -- (list true passed)
+
+(checkmix (mixed "(> i 2)" checked) [16 17 4 5] 5) -- (list true passed)
+(set neg "(do (let a (- i 4)) (let b a) (+ (sum b) (inc1 a)))")
+(checkmix (mixed "(> i 2)" neg) [-8 -7 4 5] 4) -- (list true passed)
+
+;; First use comes after calls on 1 and 2, then scalar uses resume.
+(set mark (fn [x] (set calls (+ (* calls 10) x)) (+ x 1)))
+(set observe (fn [x] (set calls (+ (* calls 10) (count x))) x))
+(allorders "(if (< i 3) (mark i) (do (let a i) (let b a) (+ (sum (observe b)) (mark a))))" "t" 2.0 15.0 12434) -- passed
+
+;; An earlier error wins even when the later effect is inside an aggregate.
+(set calls 0)
+(try (select {r: (avg (min (if (> i 2) (sum (whole i)) (raise "first")))) from: t}) (fn [e] e)) -- "first"
+calls -- 0
+(try (select {r: (avg (min (if (> i 2) (sum (whole i)) (raise "first")))) n: 7 from: t}) (fn [e] e)) -- "first"
+calls -- 0
+(select {r: (med (last (if (> i 2) (sum (whole i)) (at i [1])))) from: t}) !- length
+calls -- 0
+(select {n: 7 r: (med (last (if (> i 2) (sum (whole i)) (sum (fail i))))) from: t}) !- domain
+calls -- 0
+
+;; A dynamic cast and opaque returns keep #3261 dispatch.
+(set ty 'DATE)
+(set dt (fn [x] (set calls (+ calls 1)) (if (!= (count x) 4) (raise "needs column") 0) (as ty x)))
+(select {r: (avg (min (if (> i 2) (dt i) 0Nl))) n: 7 from: t}) -- (table [r n] (list [3.0] [7]))
+calls -- 1
+(select {r: (med (last (if (> i 2) (dt i) 0Nl))) n: 7 from: t}) -- (table [r n] (list [4.0] [7]))
+calls -- 2
+(set dc (fn [x] (set calls (+ calls 1)) (as ty x)))
+(set dh (fn [x] (set calls (+ calls 1)) (try (raise 1) (fn [err] (as 'DATE x)))))
+(set f1 (fn [x] (dc x)))
+(set calls 0)
+(select {r: (avg (min (if (> i 2) (dc i) 0Nl))) from: t}) !- type
+calls -- 2
+(select {r: (avg (min (if (> i 2) (dc i) 0Nl))) n: 7 from: t}) -- (table [r n] (list [3.0] [7]))
+calls -- 3
+(select {r: (med (last (if (> i 2) (dc i) 0Nl))) from: t}) !- type
+calls -- 5
+(select {r: (med (last (if (> i 2) (dc i) 0Nl))) n: 7 from: t}) -- (table [r n] (list [4.0] [7]))
+calls -- 6
+(set calls 0)
+(select {r: (avg (min (if (> i 2) (dh i) 0Nl))) from: t}) !- type
+calls -- 2
+(select {r: (avg (min (if (> i 2) (dh i) 0Nl))) n: 7 from: t}) -- (table [r n] (list [3.0] [7]))
+calls -- 3
+(select {r: (med (last (if (> i 2) (dh i) 0Nl))) from: t}) !- type
+calls -- 5
+(select {r: (med (last (if (> i 2) (dh i) 0Nl))) n: 7 from: t}) -- (table [r n] (list [4.0] [7]))
+calls -- 6
+(set calls 0)
+(select {r: (avg (min (if (> i 2) (f17 i) 0Nl))) from: t}) !- type
+calls -- 2
+(select {r: (avg (min (if (> i 2) (f17 i) 0Nl))) n: 7 from: t}) -- (table [r n] (list [3.0] [7]))
+calls -- 3
+(select {r: (med (last (if (> i 2) (f17 i) 0Nl))) from: t}) !- type
+calls -- 5
+(select {r: (med (last (if (> i 2) (f17 i) 0Nl))) n: 7 from: t}) -- (table [r n] (list [4.0] [7]))
+calls -- 6
+
+;; Measure each fallback, layout and reducer independently. The selected
+;; rows stay fixed as the retained input grows.
+(set sparse (fn [fields size] (let big (table [i] (list (til size)))) (set calls 0) (let stats (eval (parse (format "(.mem.ts (select {% from: big}))" fields)))) (list (at stats 'alloc-count) calls)))
+(set slope (fn [fields] (let lo (sparse fields 2000)) (let hi (sparse fields 100000)) (list (< (- (first hi) (first lo)) 64) (last lo) (last hi))))
+(set costs (fn [op x] (let r (format "r: (% (if (< i 2) (inc1 i) %)))" op x)) (list (slope r) (slope (format "% n: 7" r)) (slope (format "n: 7 %" r)))))
+(set flat (list true 2 2))
+(set cheap (list flat flat flat))
+(costs "avg (min" "i") -- cheap
+(costs "avg (min" "(+ i 0)") -- cheap
+(costs "med (last" "i") -- cheap
+(costs "med (last" "(+ i 0)") -- cheap
+
+;; Compare computed bindings with a materialized projection. Check the
+;; complete column at the call site and count row and column calls separately.
+(set expected [1 2 3 4])
+(set whole (fn [x] (if (identical x expected) 0 (raise "wrong column")) (set calls (+ calls 10)) x))
+(set aliascase (fn [init col vals] (set expected col) (let arm (format "(do (let a %) (+ (sum (whole a)) (inc1 i)))" init)) (checkmix (mixed "(< i 3)" arm) vals 14)))
+(aliascase "(abs i)" [1 2 3 4] [2 3 14 15]) -- (list true passed)
+(aliascase "(as 'I64 i)" [1 2 3 4] [2 3 14 15]) -- (list true passed)
+(aliascase "(% i 3)" [1 2 0 1] [2 3 8 9]) -- (list true passed)
+(aliascase "(if (> i 2) i 0)" [0 0 3 4] [2 3 11 12]) -- (list true passed)
+
+;; The first failed aggregate stays failed after try consumes the error.
+(set bad (fn [x] (set calls (+ calls 1)) (if (== calls 1) (raise "bad") x)))
+(allorders "(if (> i 2) (try (sum (bad i)) 1) i)" "t" 1.0 1.0 1) -- passed
+
+;; Numeric wrappers preserve lazy row selection and whole-column arguments.
+(set expected [1 2 3 4])
+(oracle "(if (> i 2) (abs (inc1 i)) i)" "t" [1 2 4 5] 2) -- matchall
+(oracle "(if (> i 9) (abs (fail i)) (inc1 i))" "t" [2 3 4 5] 4) -- matchall
+(oracle "(if (> i 2) (max (whole i)) i)" "t" [1 2 4 4] 10) -- matchall
+
+;; Neither a successful nor a failing later aggregate can run first.
+(set later (fn [x] (set calls (+ calls 1)) (raise "later")))
+(set fail (fn [x] (raise "fail")))
+(set firsterr (fn [fields] (set calls 0) (let msg (try (eval (parse (format "(select {% from: t})" fields))) (fn [e] e))) (identical (list msg calls) (list "fail" 0))))
+(set errs (fn [op name] (let r (format "r: (% (if (> i 2) (sum (% i)) (min (fail i)))))" op name)) (list (firsterr r) (firsterr (format "% n: 7" r)) (firsterr (format "n: 7 %" r)))))
+(errs "avg (min" "whole") -- [true true true]
+(errs "med (last" "whole") -- [true true true]
+(errs "avg (min" "later") -- [true true true]
+(errs "med (last" "later") -- [true true true]
+
+;; A helper can change the cast target before returning (#3261).
+(set dc (fn [x] (set calls (+ calls 1)) (set ty 'DATE) (as ty x)))
+(set mutable (fn [fields] (set calls 0) (set ty 'I64) (eval (parse (format "(select {% from: t})" fields)))))
+(mutable "r: (avg (min (if (> i 2) (dc i) 0Nl)))") !- type
+calls -- 2
+(mutable "r: (avg (min (if (> i 2) (dc i) 0Nl))) n: 7") -- (table [r n] (list [3.0] [7]))
+calls -- 1
+(mutable "n: 7 r: (avg (min (if (> i 2) (dc i) 0Nl)))") -- (table [n r] (list [7] [3.0]))
+calls -- 1
+(mutable "r: (med (last (if (> i 2) (dc i) 0Nl)))") !- type
+calls -- 2
+(mutable "r: (med (last (if (> i 2) (dc i) 0Nl))) n: 7") -- (table [r n] (list [4.0] [7]))
+calls -- 1
+(mutable "n: 7 r: (med (last (if (> i 2) (dc i) 0Nl)))") -- (table [n r] (list [7] [4.0]))
+calls -- 1
+
+;; The local abs is a temporal helper, even though the builtin is numeric.
+(set calls 0)
+(set shadow (fn [abs] (select {r: (med (last (if (> i 2) (abs i) 0Nl))) n: 7 from: t})))
+(shadow asdate) -- (table [r n] (list [4.0] [7]))
+calls -- 1
+(set shadow (fn [abs] (select {n: 7 r: (avg (min (if (> i 2) (abs i) 0Nl))) from: t})))
+(shadow asdate) -- (table [n r] (list [7] [3.0]))
+calls -- 2
+(set shadow (fn [abs] (select {r: (avg (min (if (> i 2) (abs i) 0Nl))) from: t})))
+(shadow asdate) !- type
+calls -- 4
+
+;; Each layout of one query: the table, the selected calls and the
+;; whole-column argument lengths, which a helper records in `lens`.
+(set inc1 (fn [x] (set calls (+ calls 1)) (+ x 1)))
+(set run3 (fn [fields] (set calls 0) (set lens 0) (set g 1) (let out (try (eval (parse (format "(select {% from: t})" fields))) (fn [e] (if (== (type e) (type "")) e (at e 'code))))) (list out calls lens)))
+(set trio (fn [op x v c l] (let r (format "r: (% %))" op x)) (let one (fn [fields expected] (identical (run3 fields) (list expected c l)))) (list (one r (if (== (type v) (type "")) v (if (== (type v) (type 'a)) v (table [r] (list (enlist v)))))) (one (format "% n: 7" r) (if (== (type v) (type "")) v (if (== (type v) (type 'a)) v (table [r n] (list (enlist v) [7]))))) (one (format "n: 7 %" r) (if (== (type v) (type "")) v (if (== (type v) (type 'a)) v (table [n r] (list [7] (enlist v)))))))))
+(set all3 [true true true])
+
+;; A reached let runs in row order even when nothing reads it: its
+;; error stops the query before any later selected call.
+(set unused (fn [init] (format "(if (> i 2) (inc1 i) (do (let a %) (sum i)))" init)))
+(at (run3 (format "v: %" (unused "(raise \"oops\")"))) 0) -- "oops"
+(trio "avg (min" (unused "(raise \"oops\")") "oops" 0 0) -- all3
+(trio "med (last" (unused "(raise \"oops\")") "oops" 0 0) -- all3
+(trio "avg (min" (unused "missingname") 'name 0 0) -- all3
+(trio "med (last" (unused "missingname") 'name 0 0) -- all3
+(trio "avg (min" (unused "(+ 1 'x)") 'type 0 0) -- all3
+(trio "med (last" (unused "(+ 1 'x)") 'type 0 0) -- all3
+;; An unused let that succeeds still runs, once per row reaching it.
+(set seen (fn [x] (set lens (+ lens 1)) x))
+(trio "avg (min" (unused "(seen i)") 4.0 2 2) -- all3
+(trio "med (last" (unused "(seen i)") 5.0 2 2) -- all3
+
+;; A helper that sets and returns a global has no known type: the global
+;; may hold a number now and a DATE once the helper runs (#3261).
+(set dg (fn [x] (set calls (+ calls 1)) (set g (as 'DATE x)) g))
+(set dgx "(if (> i 2) (dg i) 0Nl)")
+(at (run3 "r: (avg (min (if (> i 2) (dg i) 0Nl)))") 1) -- 2
+(at (run3 "r: (med (last (if (> i 2) (dg i) 0Nl)))") 1) -- 2
+(map (fn [q] (at (run3 q) 0)) (list "r: (avg (min (if (> i 2) (dg i) 0Nl)))" "r: (med (last (if (> i 2) (dg i) 0Nl)))")) -- (list 'type 'type)
+(run3 "r: (avg (min (if (> i 2) (dg i) 0Nl))) n: 7") -- (list (table [r n] (list [3.0] [7])) 1 0)
+(run3 "n: 7 r: (avg (min (if (> i 2) (dg i) 0Nl)))") -- (list (table [n r] (list [7] [3.0])) 1 0)
+(run3 "r: (med (last (if (> i 2) (dg i) 0Nl))) n: 7") -- (list (table [r n] (list [4.0] [7])) 1 0)
+(run3 "n: 7 r: (med (last (if (> i 2) (dg i) 0Nl)))") -- (list (table [n r] (list [7] [4.0])) 1 0)
+
+;; A let a reduction reads is evaluated once over the retained column,
+;; where it is first reached; each row reads its own cell. The sibling
+;; helper still runs once per selected row.
+(set whole (fn [x] (set lens (+ (* lens 10) (count x))) x))
+(set alias "(if (< i 3) (inc1 i) (do (let a (whole i)) (+ (sum a) (inc1 i))))")
+(at (at (run3 (format "v: %" alias)) 0) 'v) -- [2 3 14 15]
+(trio "avg (min" alias 2.0 4 4) -- all3
+(trio "med (last" alias 15.0 4 4) -- all3
+;; Its error is raised where the let is first reached, after the calls
+;; on earlier rows, and stops the rest.
+(set wfail (fn [x] (set lens (+ (* lens 10) (count x))) (raise "whole")))
+(trio "avg (min" "(if (< i 3) (inc1 i) (do (let a (wfail i)) (+ (sum a) (inc1 i))))" "whole" 2 4) -- all3
+(trio "med (last" "(if (< i 3) (inc1 i) (do (let a (wfail i)) (+ (sum a) (inc1 i))))" "whole" 2 4) -- all3
+;; A whole let read only by a later whole let is whole too.
+(set via "(if (< i 3) (inc1 i) (do (let b (whole i)) (let a (+ b 1)) (+ (sum a) (inc1 i))))")
+(at (at (run3 (format "v: %" via)) 0) 'v) -- [2 3 18 19]
+(trio "med (last" via 19.0 4 4) -- all3
+
+;; Nested lets follow lexical scope: an inner let shadows the outer one
+;; for the rest of its do, and its name is never rewritten.
+(checkmix (mixed "(< i 3)" "(do (let a i) (do (let a (+ i 1)) (+ (sum a) (inc1 i))))") [2 3 18 19] 4) -- (list true passed)
+(checkmix (mixed "(< i 3)" "(do (let a (+ i 1)) (do (let a (+ i 2)) (+ (sum a) (inc1 i))))") [2 3 22 23] 4) -- (list true passed)
+(checkmix (mixed "(< i 3)" "(do (let a (+ i 1)) (do (let a (+ a 1)) (+ (sum a) (inc1 i))))") [2 3 22 23] 4) -- (list true passed)
+(checkmix (mixed "(< i 3)" "(do (let a i) (+ (+ (do (let a (+ i 9)) (sum a)) (sum a)) (inc1 i)))") [2 3 60 61] 4) -- (list true passed)
+
+;; Pure total fallbacks stay vectorized: two selected calls and no
+;; allocation per retained row.
+(oracle "(if (> i 2) (inc1 i) (abs (- i 9)))" "t" [8 7 4 5] 2) -- matchall
+(oracle "(if (> i 2) (inc1 i) (abs i))" "t" [1 2 4 5] 2) -- matchall
+(oracle "(if (> i 2) (inc1 i) (as 'I64 i))" "t" [1 2 4 5] 2) -- matchall
+(oracle "(if (> i 2) (inc1 i) (as 'F64 i))" "t" [1.0 2.0 4.0 5.0] 2) -- matchall
+(costs "avg (min" "(abs i)") -- cheap
+(costs "med (last" "(abs i)") -- cheap
+(costs "avg (min" "(sum i)") -- cheap
+(costs "med (last" "(sum i)") -- cheap
+(costs "avg (min" "(as 'I64 i)") -- cheap
+(costs "med (last" "(as 'I64 i)") -- cheap
+
+;; One rule for every pair: the inner first, last, min or max reads the
+;; selected cells, and the outer reduction reads that one value as over
+;; the materialized column. Compare value, type and selected calls, alone
+;; and beside a literal on either side.
+(set step (fn [x] (set calls (+ calls 1)) (+ x 1)))
+(set counted (fn [q] (set calls 0) (let out (eval (parse q))) (list out calls)))
+(set outers ["avg" "med" "sum" "prod" "min" "max" "count" "dev" "var"])
+(set agreed (map (fn [o] [true true true true]) outers))
+(set agree (fn [x src] (let m (counted (format "(select {v: % from: %})" x src))) (set M (first m)) (map (fn [o] (map (fn [n] (let want (first (at (eval (parse (format "(select {r: (% (% v)) from: M})" o n))) 'r))) (let same (fn [f] (let got (counted (format f o n x src))) (and (identical (first (at (first got) 'r)) want) (== (last got) (last m))))) (and (same "(select {r: (% (% %)) from: %})") (and (same "(select {r: (% (% %)) n: 7 from: %})") (same "(select {n: 7 r: (% (% %)) from: %})")))) ["min" "max" "first" "last"])) outers)))
+(set sources ["t" "two" "tailnull" "nulls" "t where: (< i 3)" "t where: (> i 1)"])
+(set allagree (fn [x] (map (fn [src] (agree x src)) sources)))
+(set everywhere (map (fn [src] agreed) sources))
+(agree "(if (> i 2) (step i) i)" "t") -- agreed
+(at (first (counted "(select {r: (avg (max (if (> i 2) (step i) i))) from: t})")) 'r) -- [5.0]
+(at (first (counted "(select {r: (sum (min (if (> i 2) (step i) i))) from: t})")) 'r) -- [4]
+(at (first (counted "(select {r: (med (min (if (> i 2) (step i) i))) n: 7 from: t})")) 'r) -- [1.0]
+(at (first (counted "(select {r: (avg (first (if (> i 2) (step i) i))) from: t})")) 'r) -- [1.0]
+(allagree "(if (> i 2) (step i) i)") -- everywhere
+(allagree "(if (> i 2) (step i) 0Nl)") -- everywhere
+(allagree "(if (< i 3) (step i) (max i))") -- everywhere
+(allagree "(if (> i 2) (step (* i 1.5)) 0.5)") -- everywhere
+(allagree "(if (> i 2) (+ i 1) (sum i))") -- everywhere

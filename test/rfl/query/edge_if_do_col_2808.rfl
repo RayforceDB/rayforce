@@ -1,0 +1,87 @@
+;; @requires: posix  (fixtures run through a POSIX shell via .sys.exec)
+;; #2808 under where:: first or last of an if whose taken arm is a do with
+;; an effect that reads no row, in place of a column arm, reads the do's
+;; value as the twin without the effect reads it.  A typed vector as long as
+;; the rows before where: is read at the kept rows, its first (last) kept
+;; cell not null; a list is one whole value, never rows (select.md,
+;; "a list: one whole value").  So over a parted table as over the same
+;; rows in memory, keyless and beside a column, and the effect runs once.
+(.sys.exec "rm -rf /tmp/rfl_edge_if_do_col_2808") -- 0
+(set T (table [v k] (list (til 10) (% (til 10) 3))))
+(.db.splayed.set "/tmp/rfl_edge_if_do_col_2808/2024.01.01/t/" (at T [0 1 2 3 4]) "/tmp/rfl_edge_if_do_col_2808/.sym")
+(.db.splayed.set "/tmp/rfl_edge_if_do_col_2808/2024.01.02/t/" (at T [5 6 7 8 9]) "/tmp/rfl_edge_if_do_col_2808/.sym")
+(set P (.db.parted.get "/tmp/rfl_edge_if_do_col_2808/" 't))
+(set G [100 0N 102 103 0N 0N 106 107 108 0N])
+(set n 0)
+;; the twins, without the effect
+(at (select {r: (first (if true G v)) from: T where: (> v 2)}) 'r) -- [103]
+(at (select {r: (first (if true G v)) from: P where: (> v 2)}) 'r) -- [103]
+(at (select {r: (first (if true G v)) c: v from: T where: (> v 2)}) 'r) -- [103 103 103 103 103 103 103]
+(at (select {r: (first (if true G v)) c: v from: P where: (> v 2)}) 'r) -- [103 103 103 103 103 103 103]
+(at (select {r: (last (if true G v)) from: P where: (< v 5)}) 'r) -- [103]
+(at (select {r: (last (if true G v)) c: v from: P where: (< v 5)}) 'r) -- [103 103 103 103 103]
+(at (select {r: (first (if true G v)) c: v from: P where: (> v 6)}) 'r) -- [107 107 107]
+;; keyless: the kept rows' first, not the vector as one cell
+(at (select {r: (first (if true (do (set n (+ n 1)) G) v)) from: T where: (> v 2)}) 'r) -- [103]
+n -- 1
+(at (select {r: (first (if true (do (set n (+ n 1)) G) v)) from: P where: (> v 2)}) 'r) -- [103]
+n -- 2
+(at (select {r: (last (if true (do (set n (+ n 1)) G) v)) from: P where: (< v 5)}) 'r) -- [103]
+n -- 3
+;; beside a column: the kept rows' first, not the whole vector's
+(at (select {r: (first (if true (do (set n (+ n 1)) G) v)) c: v from: T where: (> v 2)}) 'r) -- [103 103 103 103 103 103 103]
+n -- 4
+(at (select {r: (first (if true (do (set n (+ n 1)) G) v)) c: v from: P where: (> v 2)}) 'r) -- [103 103 103 103 103 103 103]
+n -- 5
+(at (select {r: (last (if true (do (set n (+ n 1)) G) v)) c: v from: P where: (< v 5)}) 'r) -- [103 103 103 103 103]
+n -- 6
+;; a where: that keeps rows of one partition only
+(at (select {r: (first (if true (do (set n (+ n 1)) G) v)) c: v from: P where: (> v 6)}) 'r) -- [107 107 107]
+n -- 7
+;; a where: on the partition key, alone and with a column test
+(at (select {r: (first (if true G v)) from: P where: (== date 2024.01.02)}) 'r) -- [106]
+(at (select {r: (last (if true G v)) c: v from: P where: (and (== date 2024.01.02) (< v 8))}) 'r) -- [107 107 107]
+(at (select {r: (first (if true (do (set n (+ n 1)) G) v)) from: P where: (== date 2024.01.02)}) 'r) -- [106]
+(at (select {r: (first (if true (do (set n (+ n 1)) G) v)) c: v from: P where: (== date 2024.01.02)}) 'r) -- [106 106 106 106 106]
+(at (select {r: (last (if true (do (set n (+ n 1)) G) v)) from: P where: (and (== date 2024.01.02) (< v 8))}) 'r) -- [107]
+(at (select {r: (last (if true (do (set n (+ n 1)) G) v)) c: v from: P where: (and (== date 2024.01.02) (< v 8))}) 'r) -- [107 107 107]
+n -- 11
+;; the column arm taken: the kept rows themselves, no arm run
+(at (select {r: (first (if false (do (set n (+ n 1)) G) v)) from: P where: (> v 2)}) 'r) -- [3]
+(at (select {r: (first (if false (do (set n (+ n 1)) G) v)) c: v from: P where: (> v 2)}) 'r) -- [3 3 3 3 3 3 3]
+n -- 11
+;; a do of another length is one whole value, over a parted table as in memory
+(set S [1 2])
+(at (select {r: (first (if true (do (set n (+ n 1)) S) v)) from: T where: (> v 2)}) 'r) -- [1]
+(at (select {r: (first (if true (do (set n (+ n 1)) S) v)) from: P where: (> v 2)}) 'r) -- [1]
+(at (select {r: (first (if true (do (set n (+ n 1)) S) v)) c: v from: P where: (> v 2)}) 'r) -- [1 1 1 1 1 1 1]
+n -- 14
+;; a list as long as the rows is one whole value: its first, as the twin
+(set L (list 10 20 30 40 50 60 70 80 90 99))
+(at (select {r: (first (if true L v)) from: T where: (> v 2)}) 'r) -- [10]
+(at (select {r: (first (if true L v)) c: v from: T where: (> v 2)}) 'r) -- [10 10 10 10 10 10 10]
+(at (select {r: (first (if true (do (set n (+ n 1)) L) v)) from: T where: (> v 2)}) 'r) -- [10]
+(at (select {r: (first (if true (do (set n (+ n 1)) L) v)) c: v from: T where: (> v 2)}) 'r) -- [10 10 10 10 10 10 10]
+(at (select {r: (first (if true (do (set n (+ n 1)) L) v)) from: P where: (> v 2)}) 'r) -- [10]
+(at (select {r: (first (if true (do (set n (+ n 1)) L) v)) c: v from: P where: (> v 2)}) 'r) -- [10 10 10 10 10 10 10]
+(at (select {r: (last (if true (do (set n (+ n 1)) L) v)) c: v from: T where: (> v 2)}) 'r) -- [99 99 99 99 99 99 99]
+n -- 19
+(set t4 (table [v] (list [1 2 3 4])))
+(set L4 (list 10 20 30 40))
+(at (select {r: (first (if true L4 v)) from: t4 where: (> v 1)}) 'r) -- [10]
+(at (select {r: (first (if true (do (set n (+ n 1)) L4) v)) from: t4 where: (> v 1)}) 'r) -- [10]
+(at (select {r: (first (if true (do (set n (+ n 1)) L4) v)) c: v from: t4 where: (> v 1)}) 'r) -- [10 10 10]
+n -- 21
+;; an if whose every arm is a do keeps the route it had: a short value is
+;; the twin's length error, after the effect ran once
+(set H [200 201 202 203 204 205 206 207 208 209])
+(select {r: (first (if true S H)) from: T}) !- length
+(select {r: (first (if true (do (set n (+ n 1)) S) (do (set n (+ n 1)) H))) from: T}) !- length
+(select {r: (first (if true (do (set n (+ n 1)) S) (do (set n (+ n 1)) H))) from: T where: (> v 2)}) !- length
+n -- 23
+;; over a parted table, the other if with an effect beside a column reads
+;; as before #2650: the whole vector's first (the twin raises length)
+(at (select {r: (first (if true (do (set n (+ n 1)) G) 0)) c: v from: P where: (> v 2)}) 'r) -- [100 100 100 100 100 100 100]
+(select {r: (first (if true G 0)) c: v from: P where: (> v 2)}) !- length
+n -- 24
+(.sys.exec "rm -rf /tmp/rfl_edge_if_do_col_2808") -- 0

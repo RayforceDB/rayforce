@@ -229,6 +229,44 @@ static inline void vec_index_untake(ray_t* vec, const ray_t* original, ray_t* ke
     else ray_release(keep);
 }
 
+/* A STR writer (ray_str_vec_set, _append, _compact) takes the index off the
+ * vector it writes — its own, or the copy ray_cow made — before it touches
+ * the pool: a hash describes the old strings, and the index's saved aux
+ * names the pool the vector had when it was attached, holding no reference
+ * to it, so a drop after the write swapped the pool would put back a freed
+ * one (#3394).  Bytes 8-15 (str_pool) were never displaced by the index
+ * (attach_finalize), so only bytes 0-7 come back.  Returns the index, with
+ * the vector's reference to it (none for a mapped one); the writer drops it
+ * on success (str_vec_index_done) and gives it back on failure
+ * (str_vec_index_untake).  Free for a vector without an index. */
+static inline ray_t* str_vec_index_take(ray_t* v) {
+    if (RAY_LIKELY(!(v->attrs & RAY_ATTR_HAS_INDEX))) return NULL;
+    ray_t* idx = v->index;
+    memcpy(v->aux, ray_index_payload(idx)->saved_aux, 8);
+    v->attrs &= (uint8_t)~RAY_ATTR_HAS_INDEX;
+    return idx;
+}
+
+static inline void str_vec_index_done(ray_t* idx) {
+    if (idx && idx->mmod != 1) ray_release(idx);
+}
+
+/* The write failed.  The caller's own vector gets its index back when it
+ * still holds the pool the index's snapshot names; a pool the write already
+ * made its own (a shared one copied) holds the same bytes, but the
+ * snapshot no longer names it, so the index is dropped instead.  A copy
+ * about to be abandoned only lets go of its reference. */
+static inline void str_vec_index_untake(ray_t* vec, const ray_t* original, ray_t* idx) {
+    if (!idx) return;
+    if (vec == original &&
+        memcmp(ray_index_payload(idx)->saved_aux + 8, vec->aux + 8, 8) == 0) {
+        vec->index = idx;
+        vec->attrs |= RAY_ATTR_HAS_INDEX;
+        return;
+    }
+    str_vec_index_done(idx);
+}
+
 /* --------------------------------------------------------------------------
  * Capacity helpers
  *
@@ -507,6 +545,133 @@ ray_t* ray_vec_append_raw(ray_t* vec, const void* src, int64_t count) {
  * whose cells cannot hold an unmarked null (src/vec/vec.h). */
 ray_t* ray_vec_append_raw_unmarked(ray_t* vec, const void* src, int64_t count) {
     return vec_append_raw_impl(vec, src, count, false);
+}
+
+/* --------------------------------------------------------------------------
+ * ray_vec_reserve
+ *
+ * Room in the payload block for `additional` more cells past the length of
+ * a fixed-width vector: appends totalling that many cells (ray_vec_append,
+ * ray_vec_append_raw) then write into the same block, with no regrowth of
+ * the cells.  That is the whole promise: what else an append allocates (an
+ * attached hash index extended over the new rows) it still allocates.  A
+ * growing write, with ray_vec_append_raw's contract: a shared vector is
+ * copied, a slice view is detached into a vector of its own, and a failure
+ * answers an owned error and leaves the input as it was, the caller's.
+ * Only the capacity changes: the length, the cells, an attached index of
+ * any kind and the attributes (HAS_NULLS, SORTED, a link, the symbol width
+ * and domain) stay.  The answer is the caller's own vector also when
+ * `additional` is 0, as ray_str_vec_reserve's is (#2597).
+ *
+ * An index that rides a column file's mapping (ray_index_borrows_mapping)
+ * is not the answer's to keep: the mapping's owner unmaps it, and the
+ * answer, a heap vector, may outlive it.  The answer gets a copy of its own
+ * (ray_index_own_copy), of whatever kind, also for an `additional` of 0;
+ * when there is no memory for it the reserve fails, and the input keeps
+ * its index.  It is never dropped.
+ *
+ * Growth follows the append rule (ray_cell_growth_request), so a reserve
+ * called before each batch stays amortized: it may give more room than
+ * asked, never less.
+ * -------------------------------------------------------------------------- */
+
+/* A slice owns no payload: its visible cells go into a heap vector of its
+ * own with room for `cap` cells.  A slice carries no index.  The input is
+ * released on success and kept as it was on a failure. */
+static __attribute__((cold, noinline))
+ray_t* vec_reserve_slice(ray_t* vec, int64_t cap) {
+    ray_t* out = vec->type == RAY_SYM
+        ? ray_sym_vec_new(vec->attrs & RAY_SYM_W_MASK, cap)
+        : ray_vec_new(vec->type, cap);
+    if (!out || RAY_IS_ERR(out))
+        return out ? out : ray_error("oom", NULL);
+    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    if (vec->len) memcpy(ray_data(out), ray_data(vec), (size_t)vec->len * esz);
+    out->len = vec->len;
+    if (vec->type == RAY_SYM) ray_sym_vec_adopt_domain(out, vec);
+    out->attrs |= vec->attrs & RAY_ATTR_SORTED;
+    out->attrs |= (vec->attrs | vec->slice_parent->attrs) & RAY_ATTR_HAS_NULLS;
+    ray_release(vec);
+    return out;
+}
+
+ray_t* ray_vec_reserve(ray_t* vec, int64_t additional) {
+    if (!vec || RAY_IS_ERR(vec)) return vec;
+    if (!ray_is_vec(vec))
+        return ray_error("type", "vec_reserve: expects a concrete vector type, got %s", ray_type_name(vec->type));
+    if (vec->type == RAY_STR) return ray_error("type", "vec_reserve: expects a fixed-width vector, got %s", ray_type_name(vec->type));
+    if (additional < 0) return ray_error("range", "vec_reserve: additional must be non-negative, got %lld", (long long)additional);
+
+    uint8_t esz = ray_sym_elem_size(vec->type, vec->attrs);
+    size_t required;
+    if (!ray_cell_growth_bytes(vec->len, additional, esz, &required))
+        return ray_error("oom", NULL);   /* checked before anything is copied */
+
+    if (RAY_UNLIKELY(vec->attrs & RAY_ATTR_SLICE))
+        return vec_reserve_slice(vec, vec->len + additional);
+
+    /* The answer's own copy of an index on a column file's mapping, made
+     * first: a failure here leaves the input wholly as it was. */
+    ray_t* own_idx = NULL;
+    if (RAY_UNLIKELY((vec->attrs & RAY_ATTR_HAS_INDEX) && ray_index_borrows_mapping(vec->index))) {
+        own_idx = ray_index_own_copy(vec->index);
+        if (!own_idx) return ray_error("oom", "vec_reserve: no memory to copy the mapped index");
+    }
+
+    /* A writable heap block of the caller's own.  A file-mapped vector,
+     * shared or held alone, is copied to the heap without releasing it
+     * yet (its header cannot move: ray_free unmaps it); a shared heap
+     * vector is copied as any growing write copies it. */
+    ray_t* original = vec;
+    bool mapped = vec->mmod != 0;
+    if (RAY_UNLIKELY(mapped)) {
+        vec = ray_alloc_copy(vec);
+        if (!vec || RAY_IS_ERR(vec)) {
+            if (own_idx) ray_release(own_idx);
+            return vec ? vec : ray_error("oom", NULL);   /* the input untouched */
+        }
+    } else if (!ray_cow_can_reuse_header(vec)) {
+        vec = ray_cow(vec);
+        if (!vec || RAY_IS_ERR(vec)) {
+            if (own_idx) ray_release(own_idx);
+            return vec ? vec : ray_error("oom", NULL);   /* the input untouched */
+        }
+    }
+
+    if (vec->len + additional > vec_capacity(vec)) {
+        size_t new_data_size;
+        if (!ray_cell_growth_request(ray_block_data_bytes(vec), required, &new_data_size))
+            goto fail;
+        /* The header moves whole: length, attributes and an attached index
+         * go with it (ray_scratch_realloc).  NULL leaves vec as it was. */
+        ray_t* new_vec = ray_scratch_realloc(vec, new_data_size);
+        if (!new_vec || RAY_IS_ERR(new_vec)) {
+            if (own_idx) ray_release(own_idx);
+            if (mapped) ray_release(vec);              /* the heap copy; the input still the caller's */
+            else ray_cow_abandon(vec, original);       /* the caller keeps its vec (#1857) */
+            return new_vec ? new_vec : ray_error("oom", NULL);
+        }
+        vec = new_vec;
+    }
+
+    /* Nothing can fail from here.  The borrowed index is swapped for the
+     * copy: the copy's saved aux is the borrowed one's, the vector's own
+     * bytes under the index.  A borrowed RAY_INDEX block on the mapping
+     * holds no reference of vec's; a heap one (a block cloned around
+     * mapped children) holds one, released. */
+    if (own_idx) {
+        ray_t* old = vec->index;
+        vec->index = own_idx;
+        if (old->mmod != 1) ray_release(old);
+    }
+    if (mapped) ray_release(original);   /* the caller's reference: unmapped when it was the last */
+    return vec;
+
+fail:
+    if (own_idx) ray_release(own_idx);
+    if (mapped) ray_release(vec);
+    else ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
+    return ray_error("oom", NULL);
 }
 
 /* --------------------------------------------------------------------------
@@ -1655,6 +1820,7 @@ ray_t* ray_str_vec_append(ray_t* vec, const char* s, size_t len) {
     ray_t* original = vec;
     vec = ray_cow(vec);
     if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
+    ray_t* idx = str_vec_index_take(vec);   /* the rows change: no index kept */
     if (!str_pool_cow(vec)) goto fail_oom;
 
     int64_t pool_off = 0;
@@ -1691,12 +1857,15 @@ ray_t* ray_str_vec_append(ray_t* vec, const char* s, size_t len) {
 
     vec->len++;
     if (len == 0) vec->attrs |= RAY_ATTR_HAS_NULLS;
+    str_vec_index_done(idx);
     return vec;
 
 fail_oom:
+    str_vec_index_untake(vec, original, idx);
     ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("oom", NULL);
 fail_range:
+    str_vec_index_untake(vec, original, idx);
     ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("range", "str_vec_append: pool offset exceeds %lld bytes", (long long)UINT32_MAX);
 }
@@ -1817,15 +1986,50 @@ const char* ray_str_vec_get(ray_t* vec, int64_t idx, size_t* out_len) {
  * by ray_str_vec_compact). New pooled strings are appended to the pool.
  * -------------------------------------------------------------------------- */
 
+/* A slice view owns neither the descriptors nor the pool it reads: its aux
+ * holds slice_parent/slice_offset, not str_pool, and ray_cow keeps a unique
+ * view's header, so an in-place write would land in the parent.  Build an
+ * owned vector of the view's strings with the replacement at idx, as
+ * vec_set_slice_cow does for fixed-width types.  s may point into the
+ * parent's pool: the view (and so the parent) stays alive until the copy is
+ * done.  On success the caller's reference to the view is taken; on failure
+ * the view is untouched and still the caller's. */
+static __attribute__((cold, noinline))
+ray_t* str_vec_set_slice_cow(ray_t* vec, int64_t idx, const char* s, size_t len) {
+    ray_t* out = ray_vec_new(RAY_STR, vec->len);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    for (int64_t i = 0; i < vec->len; i++) {
+        size_t el = len;
+        const char* ep = s;
+        if (i != idx) {
+            ep = ray_str_vec_get(vec, i, &el);
+            if (!ep) { ep = ""; el = 0; }
+        }
+        ray_t* next = ray_str_vec_append(out, ep, el);
+        if (!next || RAY_IS_ERR(next)) {
+            ray_release(out);   /* append failed: out is still ours */
+            return next ? next : ray_error("oom", NULL);
+        }
+        out = next;
+    }
+    ray_release(vec);
+    return out;
+}
+
 ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len) {
     if (!vec || RAY_IS_ERR(vec)) return vec;
     if (vec->type != RAY_STR) return ray_error("type", "str_vec_set: expects a str vector, got %s", ray_type_name(vec->type));
     if (idx < 0 || idx >= vec->len) return ray_error("range", "str_vec_set: index out of bounds [0,%lld), got %lld", (long long)vec->len, (long long)idx);
     if (len > UINT32_MAX) return ray_error("range", "str_vec_set: string length exceeds %lld bytes, got %lld", (long long)UINT32_MAX, (long long)len);
 
+    if (RAY_UNLIKELY(vec->attrs & RAY_ATTR_SLICE))
+        return str_vec_set_slice_cow(vec, idx, s, len);
+
     ray_t* original = vec;
     vec = ray_cow(vec);
     if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
+    /* Writing a slot value invalidates any attached index, as in ray_vec_set. */
+    ray_t* index = str_vec_index_take(vec);
     if (!str_pool_cow(vec)) goto fail_oom;
 
     ray_str_t* elem = &((ray_str_t*)ray_data(vec))[idx];
@@ -1885,12 +2089,15 @@ ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len) {
         vec->str_pool->len = pool_used + (int64_t)len;
     }
 
+    str_vec_index_done(index);
     return vec;
 
 fail_oom:
+    str_vec_index_untake(vec, original, index);
     ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("oom", NULL);
 fail_range:
+    str_vec_index_untake(vec, original, index);
     ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
     return ray_error("range", "str_vec_set: pool offset exceeds %lld bytes", (long long)UINT32_MAX);
 }
@@ -1941,10 +2148,14 @@ ray_t* ray_str_vec_compact(ray_t* vec) {
     ray_t* original = vec;
     vec = ray_cow(vec);
     if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
+    /* The pool is replaced: the index's snapshot would name the old one. */
+    ray_t* idx = str_vec_index_take(vec);
     if (!str_pool_cow(vec)) {
+        str_vec_index_untake(vec, original, idx);
         ray_cow_abandon(vec, original);   /* the caller keeps its vec (#1857) */
         return ray_error("oom", NULL);
     }
+    str_vec_index_done(idx);
 
     /* Compute true live size by scanning elements — avoids overflow when
      * the dead-byte counter (uint32_t) has saturated at UINT32_MAX. */

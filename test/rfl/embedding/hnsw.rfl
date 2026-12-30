@@ -18,6 +18,11 @@
 (first (at (.emb.ann Idx [1.0 0.0 0.0] 1) '_rowid)) -- 0
 (first (at (.emb.ann Idx [1.0 0.0 0.0] 1) '_dist))  -- 0.0
 
+;; A shared limit can be much larger than this index.
+(set allhits (.emb.ann Idx [1.0 0.0 0.0] 5))
+(.emb.ann Idx [1.0 0.0 0.0] 9223372036854775807) -- allhits
+(.emb.ann Idx [1.0 0.0 0.0] 9223372036854775807 20) -- allhits
+
 ;; ────────────── top-k respects requested count and orders by distance ──────────────
 ;; For query [1,0,0] under L2 (hnswlib reports squared L2):
 ;;   row 0 [1,0,0]     dist² = 0

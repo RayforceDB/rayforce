@@ -1,0 +1,21 @@
+;; #3277: the folded guard and the bare projection must agree with scalar >.
+(set t (table [x] (list [1 2])))
+(if (> 9007199254740993 9007199254740992) 1 2) -- 1
+(at (select {r: (if (> 9007199254740993 9007199254740992) 1 2) s: (sum x) from: t}) 'r) -- [1]
+(at (select {r: (> 9007199254740993 9007199254740992) from: t}) 'r) -- [true true]
+
+(set projected (fn [a b] (value (select {eq: (== a b) ne: (!= a b) lt: (< a b) le: (<= a b) gt: (> a b) ge: (>= a b) from: t}))))
+(set direct (fn [a b] (list (take (== a b) 2) (take (!= a b) 2) (take (< a b) 2) (take (<= a b) 2) (take (> a b) 2) (take (>= a b) 2))))
+(set p 9007199254740992)
+(set q 9007199254740993)
+(projected p q) -- (direct p q)
+(projected q p) -- (direct q p)
+(projected (- 0 p) (- 0 q)) -- (direct (- 0 p) (- 0 q))
+(projected (- 0 q) (- 0 p)) -- (direct (- 0 q) (- 0 p))
+(projected q q) -- (direct q q)
+(projected p (+ p 2)) -- (direct p (+ p 2))
+
+;; Mixed F64, null and column comparisons keep their existing results.
+(at (select {r: (> 9007199254740993 9007199254740992.0) from: t}) 'r) -- [false false]
+(at (select {r: (> 0Nl 9007199254740992) from: t}) 'r) -- [false false]
+(at (select {r: (> (+ x 9007199254740992) 9007199254740993) from: t}) 'r) -- [false true]

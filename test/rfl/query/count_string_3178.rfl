@@ -1,0 +1,19 @@
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set m 0)
+(select {r: (count (set m (+ m 1))) s: (count "abc") from: t by: w where: (< v 4)}) -- (table [w r s] (list [1 2] [2 1] [3 3]))
+m -- 1
+(set m 0)
+(select {r: (count (set m (+ m 1))) s: (count "abc") from: t by: w where: (> v 9)}) -- (table [w r s] (list (til 0) (til 0) (til 0)))
+m -- 1
+(set m 0)
+(select {r: (count (set m (+ m 1))) s: (count "abc") from: t by: w where: (missing v)}) !- name
+m -- 0
+(set m 0)
+(select {r: (+ 0 (count (set m (+ m 1)))) s: (count "abc") from: t by: w where: (< v 4)}) -- (table [w r s] (list [1 2] [2 1] [3 3]))
+m -- 1
+(set m 0)
+(select {r: (+ 0 (count (set m (+ m 1)))) s: (count "abc") from: t by: w where: (> v 9)}) -- (table [w r s] (list (til 0) (til 0) (til 0)))
+m -- 1
+(set m 0)
+(select {r: (+ 0 (count (set m (+ m 1)))) s: (count "abc") from: t by: w where: (missing v)}) !- name
+m -- 0

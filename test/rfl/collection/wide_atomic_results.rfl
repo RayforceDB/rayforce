@@ -36,6 +36,12 @@
 (type (fill 7 [0Nf 2.0])) -- 'F64
 (fill 7 [0Nf 2.0]) -- [7.0 2.0]
 (type (fill 7.0 [0Nf 2.0])) -- 'F64
+;; a long vector fills over the pool, each cell as the cell-wise if
+(set fw (if (== 0 (% (til 300000) 7)) 0Nl (til 300000)))
+(fill 5 fw) -- (if (nil? fw) 5 fw)
+(fill (as 'I32 5) (as 'I32 fw)) -- (as 'I32 (if (nil? fw) 5 fw))
+(fill 2.5 (as 'F64 fw)) -- (if (nil? fw) 2.5 (as 'F64 fw))
+(sum (nil? (fill 5 fw))) -- 0
 ;; a null replacement, an empty vector, no nulls at all
 (fill 0Nl [3 0Nl 1]) -- [3 0Nl 1]
 (fill 0 (as 'I64 [])) -- (as 'I64 [])
@@ -49,8 +55,18 @@
 (fill -1 VN) -- (as 'I64 (map (fn [x] (fill -1 x)) VN))
 (fill 7 VN) -- (at (select {from: (table [v] (list V)) x: (if (< v 10) 7 v)}) 'x)
 ;; the kernel runs well under the boxed map's time (one atom a cell);
-;; the LIST form keeps the mapper and collapses to the same vector
-(set best (fn [f] (min (map (fn [i] (f)) (til 3)))))
+;; the LIST form keeps the mapper and stays a LIST of i64 atoms, the
+;; typed result's cells.  Three timings each, typed first; the best of
+;; the typed three must be under a quarter of the best boxed.  A failure
+;; reports both triples (the check itself is outside the timed calls).
+(set trip (fn [f] (map (fn [i] (f)) (til 3))))
 (set BIG (% (* (til 500000) 7919) 100000))
 (set BIGL (as 'LIST (fill 0Nl BIG)))
-(< (* 4 (best (fn [] (timeit (fill 0 BIG))))) (best (fn [] (timeit (fill 0 BIGL))))) -- true
+(set TT (trip (fn [] (timeit (fill 0 BIG)))))
+(set TL (trip (fn [] (timeit (fill 0 BIGL)))))
+(if (< (* 4 (min TT)) (min TL)) true (list 'typed TT 'boxed TL)) -- true
+(type (fill 0 BIG)) -- 'I64
+(type (fill 0 BIGL)) -- 'LIST
+(count (fill 0 BIGL)) -- 500000
+(type (first (fill 0 BIGL))) -- 'i64
+(all (== (as 'I64 (fill 0 BIGL)) (fill 0 BIG))) -- true

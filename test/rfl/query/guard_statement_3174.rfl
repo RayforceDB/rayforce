@@ -1,0 +1,155 @@
+;; Discarded statements before and between bindings do not introduce names.
+(set t (table [v] (list [1 2 3 4])))
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (do 0 (let x a) x)))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (do 0 (let x zz) x)))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] 0 (let x a) x))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] 0 (let x zz) x))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (do 0 (let x a) x)))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (do 0 (let x zz) x)))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] 0 (let x a) x))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] 0 (let x zz) x))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+;; A do written directly under count has no enclosing literal.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (do 0 (let x a) x)) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (do 0 (let x zz) x)) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (do 0 (let x a) x)) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (do 0 (let x zz) x)) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+;; A pure call between two lets reads the first binding, as does the second RHS.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (do (let x a) (count x) (let y (+ x 1)) (if true y []))))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (do (let x zz) (count x) (let y (+ x 1)) (if true y []))))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+;; A failed prior projection must still precede the selected thunk.
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (do 0 (let x a) x)))) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (do 0 (let x zz) x)))) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+;; (if true (let y x) 0) y: the binding is local to the guard; a prior error must win.
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (let x a) (if true (let y x) 0) y))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (let x zz) (if true (let y x) 0) y))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (let x a) (if true (let y x) 0) y))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (let x zz) (if true (let y x) 0) y))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (let x a) (if true (let y x) 0) y))) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (let x zz) (if true (let y x) 0) y))) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (let x a) (if true (let y x) 0) y))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (let x zz) (if true (let y x) 0) y))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+;; (let y (fn [] x)) (y): the binding is local to the guard; a prior error must win.
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (let x a) (let y (fn [] x)) (y)))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (let x zz) (let y (fn [] x)) (y)))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (let x a) (let y (fn [] x)) (y)))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (let x zz) (let y (fn [] x)) (y)))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (let x a) (let y (fn [] x)) (y)))) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (let x zz) (let y (fn [] x)) (y)))) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count ((fn [] (let x a) (let y (fn [] x)) (y)))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count ((fn [] (let x zz) (let y (fn [] x)) (y)))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+;; A direct do can bind and call a closure without an enclosing literal.
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (do (let x a) (let y (fn [] x)) (y))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (do (let x zz) (let y (fn [] x)) (y))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (do (let x a) (let y (fn [] x)) (y))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (do (let x zz) (let y (fn [] x)) (y))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (do (let x a) (let y (fn [] x)) (y))) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (do (let x zz) (let y (fn [] x)) (y))) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (do (let x a) (let y (fn [] x)) (y))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (do (let x zz) (let y (fn [] x)) (y))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+;; A direct do can bind and call a closure with a literal argument.
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (do (let x a) (let y (fn [k] x)) (y 1))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (do (let x zz) (let y (fn [k] x)) (y 1))) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (do (let x a) (let y (fn [k] x)) (y 1))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (do (let x zz) (let y (fn [k] x)) (y 1))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) -- (list [7 7] [10 11] [3 3])
+hits -- 1
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (do (let x a) (let y (fn [k] x)) (y 1))) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (do (let x zz) (let y (fn [k] x)) (y 1))) 2) (f) 0))) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [a] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (do (let x a) (let y (fn [k] x)) (y 1))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(try ((fn [zz] (value (select {a: (sum v) p: (raise 8) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count (do (let x zz) (let y (fn [k] x)) (y 1))) 2) (f) 0))) where: (> v 2) from: t}))) [7 8 9]) (fn [e] e)) -- 8
+hits -- 0
+(set hits 0)
+(set t 0)

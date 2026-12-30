@@ -1,0 +1,54 @@
+;; #3233 An earlier output turns a scalar comparison into a row test.
+;; The aggregate reads kept rows; both vectors follow the same selection.
+(set T (table [x] (list [1 2 3 4])))
+(set V 4)
+(set n 0)
+(set fk (fn [v] (do (set n (+ n 1)) (set V [1 2 3 4]) (> (count v) 0))))
+(set h (fn [v] (if (> (sum v) V) [4 5 6 7] 0)))
+(value (select {a: (if (fk x) [7 8 9] 0) r: (h x) from: T where: (!= x 2)})) -- (list [7 8 9] [4 6 7])
+n -- 1
+(set V 4)
+(set n 0)
+(value (select {a: (if (fk x) [7 8 9] 0) r: (if (> (sum x) V) [4 5 6 7] 0) from: T where: (!= x 2)})) -- (list [7 8 9] [4 6 7])
+n -- 1
+
+;; A free vector in the helper arm follows the same selection as its name
+;; written directly, even though the inliner quotes the global's value.
+(set A4 [4 5 6 7])
+(set h (fn [v] (if (> (sum v) V) A4 0)))
+(set V 4)
+(set n 0)
+(value (select {a: (if (fk x) [7 8 9] 0) r: (h x) from: T where: (!= x 2)})) -- (list [7 8 9] [4 6 7])
+n -- 1
+(set V 4)
+(set n 0)
+(value (select {a: (if (fk x) [7 8 9] 0) r: (if (> (sum x) V) A4 0) from: T where: (!= x 2)})) -- (list [7 8 9] [4 6 7])
+n -- 1
+
+;; A mixed test chooses the else arm on the middle kept row. Both a
+;; helper's free vector and a quoted vector align before that choice.
+(set S4 (table [x] (list [1 2 3 4])))
+(set L4 (list 4 5 6 7))
+(set fk4 (fn [v] (do (set n (+ n 1)) (set V [1 9 9 2]) (> (count v) 0))))
+(set hA (fn [v] (if (> (sum v) V) A4 0)))
+(set hL (fn [v] (if (> (sum v) V) L4 0)))
+(set V 4)
+(set n 0)
+(value (select {a: (if (fk4 x) [7 8 9] 0) r: (hA x) from: S4 where: (!= x 2)})) -- (list [7 8 9] [4 0 7])
+n -- 1
+(set V 4)
+(set n 0)
+(value (select {a: (if (fk4 x) [7 8 9] 0) r: (if (> (sum x) V) A4 0) from: S4 where: (!= x 2)})) -- (list [7 8 9] [4 0 7])
+n -- 1
+(set V 4)
+(set n 0)
+(value (select {a: (if (fk4 x) [7 8 9] 0) r: (if (> (sum x) V) (quote [4 5 6 7]) 0) from: S4 where: (!= x 2)})) -- (list [7 8 9] [4 0 7])
+n -- 1
+(set V 4)
+(set n 0)
+(value (select {a: (if (fk4 x) [7 8 9] 0) r: (hL x) from: S4 where: (!= x 2)})) !- length
+n -- 1
+(set V 4)
+(set n 0)
+(value (select {a: (if (fk4 x) [7 8 9] 0) r: (if (> (sum x) V) L4 0) from: S4 where: (!= x 2)})) !- length
+n -- 1

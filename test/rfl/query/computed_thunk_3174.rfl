@@ -1,0 +1,82 @@
+;; Count the selected whole capture without running the thunk during guard analysis.
+(set t (table [v] (list [1 2 3 4])))
+(set ident (fn [x] x))
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (ident true) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if flag (f) 0))) from: t}))) [7 8 9] true) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (not (not flag)) (f) 0))) from: t}))) [7 8 9] true) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (not false) (+ (f) 0) 0))) from: t}))) [7 8 9] true) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (ident flag) (+ 0 (f)) 0))) q: ((fn [x] (+ x a)) v) from: t}))) [7 8 9] true) -- (list [10 10 10 10] [3 3 3 3] [11 12 13 14])
+hits -- 1
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (ident false) (f) 0))) from: t}))) [7 8 9] true) -- (list [10 10 10 10] [11 12 13 14] [4 4 4 4])
+hits -- 0
+;; Renaming only the captured binding must not change the result.
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (ident true) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+;; An earlier output runs before the chosen thunk.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: (do (set hits 10) ((fn [x] (+ x a)) v)) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (ident true) (+ (f) 0) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 11
+;; Inline identity and a count of the whole local choose the same thunk
+;; with or without a collision. Only the chosen thunk may run.
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if ((fn [x] x) flag) (f) 0))) from: t}))) [7 8 9] true) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz flag] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if ((fn [x] x) flag) (f) 0))) from: t}))) [7 8 9] true) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count a) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count zz) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+;; No call on the dead arm, and no call ahead of an earlier error.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count a) 3) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [4 4 4 4])
+hits -- 0
+(try ((fn [a flag] (value (select {a: (sum v) q: (raise 8) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if ((fn [x] x) flag) (f) 0))) from: t}))) [7 8 9] true) 99) -- 99
+hits -- 0
+;; With only reductions, count the rows but evaluate the selected thunk
+;; once, as when the capture has a different name from the sum.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (ident true) (f) 0))) from: t}))) [7 8 9]) -- (list [10] [4])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (ident true) (f) 0))) from: t}))) [7 8 9]) -- (list [10] [4])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count a) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10] [4])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (> (count zz) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10] [4])
+hits -- 1
+(set hits 0)
+((fn [a] (value (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (ident false) (f) 0))) from: t}))) [7 8 9]) -- (list [10] [4])
+hits -- 0
+(try ((fn [a] (select {a: (sum v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (ident true) (f) 0))) where: (raise 8) from: t})) [7 8 9]) 99) -- 99
+hits -- 0
+;; Passing the chosen thunk result through an inline identity preserves its length.
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (ident true) ((fn [s] s) (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+(set hits 0)
+((fn [zz] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) zz)) (if (ident true) ((fn [s] s) (f)) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1
+;; A dead arm must not invoke the wrapped thunk.
+(set hits 0)
+((fn [a flag] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (ident false) ((fn [s] s) (f)) 0))) from: t}))) [7 8 9] true) -- (list [10 10 10 10] [11 12 13 14] [4 4 4 4])
+hits -- 0
+(set hits 0)
+((fn [a] (value (select {a: (sum v) q: ((fn [x] (+ x a)) v) s: (count (do (let f (fn [] (set hits (+ hits 1)) a)) (if (> (count (reverse a)) 2) (f) 0))) from: t}))) [7 8 9]) -- (list [10 10 10 10] [11 12 13 14] [3 3 3 3])
+hits -- 1

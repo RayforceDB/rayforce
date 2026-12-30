@@ -67,8 +67,8 @@
 ;; -RAY_BOOL true path
 (format "%" true) -- "true"
 
-;; Casting to non-nullable BOOL produces an ordinary true value.
-(format "%" (as 'B8 0Nl)) -- "true"
+;; Casting a null to non-nullable BOOL produces an ordinary false value.
+(format "%" (as 'B8 0Nl)) -- "false"
 
 ;; ═════════════════════════════════════════════════════════════════════
 ;; 3. fmt_interpolate — per-type branches in "format" / println

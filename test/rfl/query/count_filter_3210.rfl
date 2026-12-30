@@ -1,0 +1,15 @@
+;; @also-unfused
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set m 0)
+(try (select {r: (count (set m (+ m 1))) from: t by: w where: (missing v)}) (fn [e] (at e 'code))) -- 'name
+m -- 0
+(set m 0)
+(try (select {r: (+ 0 (count (set m (+ m 1)))) from: t by: w where: (missing v)}) (fn [e] (at e 'code))) -- 'name
+m -- 0
+(set m 0)
+(try (select {r: (count (set m (+ m 1))) from: t by: w where: (> (missing v) 1)}) (fn [e] (at e 'code))) -- 'name
+m -- 0
+(set m 0)
+(set n 0)
+(set p (select {r: (count (set m (+ m 1))) from: t by: w where: (do (set n (+ n 1)) (> v 1))}))
+(list (at p 'r) m n) -- (list [1 1 1] 1 1)

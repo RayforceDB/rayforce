@@ -140,6 +140,47 @@
 ;; Total spanning-tree weight is 1+1+1+2+2 = 7 (unique-MST invariant).
 (< (abs (- (sum (at Mst '_weight)) 7.0)) 1e-9)  -- true
 
+;; A null weight means the edge is missing (#3136): the MST spans the edges
+;; whose weight is known.  The sort took a NaN as equal to every weight, so
+;; the tree depended on where the null edge stood.
+(set MstOf (fn [s d w] (.graph.mst (.graph.build (table [src dst w] (list s d w)) 'src 'dst 'w))))
+(set MstPar (fn [w] (at (MstOf (take [0] (count w)) (take [1] (count w)) w) '_weight)))
+;; Parallel edges 0->1: the lightest known one, in every order.
+(MstPar [3.0 0Nf 1.0])                          -- [1.0]
+(MstPar [3.0 1.0 0Nf])                          -- [1.0]
+(MstPar [1.0 3.0 0Nf])                          -- [1.0]
+(MstPar [1.0 0Nf 3.0])                          -- [1.0]
+(MstPar [0Nf 1.0 3.0])                          -- [1.0]
+(MstPar [0Nf 3.0 1.0])                          -- [1.0]
+(MstPar [2.0 2.0 0Nf 1.0])                      -- [1.0]
+(MstPar (as 'F32 [3.0 0Nf 1.0]))                -- [1.0]
+(MstPar (as 'F64 [3 0Nl 1]))                    -- [1.0]
+;; Triangle 0-1:3, 1-2:1, 0-2:null.
+(set MstNt (MstOf [0 1 0] [1 2 2] [3.0 1.0 0Nf]))
+(at MstNt '_src)                                -- [1 0]
+(at MstNt '_dst)                                -- [2 1]
+(at MstNt '_weight)                             -- [1.0 3.0]
+;; Node 2 is reached only through a null edge: left out.
+(set MstNp (MstOf [0 1] [1 2] [1.0 0Nf]))
+(at MstNp '_src)                                -- [0]
+(at MstNp '_dst)                                -- [1]
+(at MstNp '_weight)                             -- [1.0]
+;; A null-only bridge 1-2 leaves {0 1} and {2 3} apart.
+(set MstNb (MstOf [0 1 1 2] [1 2 2 3] [2.0 0Nf 0Nf 1.0]))
+(at MstNb '_src)                                -- [2 0]
+(at MstNb '_dst)                                -- [3 1]
+(at MstNb '_weight)                             -- [1.0 2.0]
+;; Every weight null: an empty table with its three columns.
+(set MstNa (MstOf [0 0 1] [1 1 2] [0Nf 0Nf 0Nf]))
+(count MstNa)                                   -- 0
+(key MstNa)                                     -- [_src _dst _weight]
+;; Negative weights are known weights, beside a null too.
+(MstPar [2.0 -5.0 0Nf -1.0])                    -- [-5.0]
+(set MstNn (MstOf [0 1 0] [1 2 2] [-1.0 0.5 -3.0]))
+(at MstNn '_src)                                -- [0 0]
+(at MstNn '_dst)                                -- [2 1]
+(at MstNn '_weight)                             -- [-3.0 -1.0]
+
 ;; -------------- (.graph.degree) -- sanity --------------
 ;; Degree centrality returns total degree per node.
 ;; In/out/total are all summed from fwd CSR; see exec_degree_cent.

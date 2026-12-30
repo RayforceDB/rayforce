@@ -1,0 +1,17 @@
+;; A nested select reads whole vectors even on the exact table being
+;; updated (#2992). The trace records the outer arm and each inner row.
+(set T (table [n] (list [1 2 3 4 5])))
+(set U (table [n] (list [1 2 3 4 5])))
+(set V [10 11 12 13 14])
+(set tr 0)
+(set whole (list V V V V V))
+(at (select {q: (if (> n 0) (do (set tr (+ (* tr 10) n)) (+ V 0)) 0) from: T}) 'q) -- whole
+tr -- 12345
+
+(set tr 0)
+(at (update {r: (if (== n 1) (do (set tr 6) (at (select {q: (if (> n 0) (do (set tr (+ (* tr 10) n)) (+ V 0)) 0) from: U}) 'q)) 0) from: T}) 'r) -- (list whole 0 0 0 0)
+tr -- 612345
+(set tr 0)
+(at (update {r: (if (== n 1) (do (set tr 6) (at (select {q: (if (> n 0) (do (set tr (+ (* tr 10) n)) (+ V 0)) 0) from: T}) 'q)) 0) from: T}) 'r) -- (list whole 0 0 0 0)
+tr -- 612345
+V -- [10 11 12 13 14]

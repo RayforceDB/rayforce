@@ -26,6 +26,7 @@
 #include "ops/idxop.h"
 #include "lang/internal.h"  /* collection_elem, store_typed_elem */
 #include "table/domain.h"   /* ray_sym_domain_xlat: join_sym_xlat */
+#include "store/enccol.h"    /* ray_enccol_is_parted: left columns pass through encoded */
 
 /* Test knob: force the legacy build-on-right behavior so the differential
  * harness can compare swap vs no-swap in one binary. */
@@ -348,7 +349,14 @@ static uint64_t hash_row_keys(ray_t** key_vecs, uint32_t n_keys, int64_t row,
  * more rows than the other side has rows plus the symfile has entries
  * (measured on 2M-row columns: translating the rows beat indexing the
  * vocabulary up to about 1:1).  A repeat of the same join is then a hash
- * lookup per distinct id and no string find. */
+ * lookup per distinct id and no string find.  Where the output does not
+ * depend on the ids (join_align_sym_keys' `any_ids`), a FILE target whose
+ * index a find already built costs its lookups only, and two FILE sides
+ * of JOIN_SYM_RT_ROWS rows together at most that are both small against
+ * their targets' vocabularies (two string columns of one table with
+ * per-column symbol files) are both re-expressed as runtime ids instead:
+ * each cell's string interned, the rows' strings only, so neither symbol
+ * file is read whole. */
 #define JOIN_KEYS_ARRAYS 4
 
 static inline ray_t** join_keys_orig(ray_t** key_vecs, size_t key_slots, int side) {
@@ -380,24 +388,59 @@ static ray_t* join_sym_xlat(ray_t* src, ray_t* dst) {
     return out;
 }
 
+/* Rows of both sides at most, for them to be re-expressed as runtime ids:
+ * the runtime table keeps what is interned for the life of the process,
+ * so a join adds at most this many strings to it, and its interns cost
+ * about what JOIN_SYM_XLAT_ROW lookups each do.  The same bound as
+ * RAY_SYM_LUT_SMALL, below which a dictionary's whole vocabulary is
+ * interned into the runtime table already (ray_sym_domain_runtime_id). */
+#define JOIN_SYM_RT_ROWS RAY_SYM_LUT_SMALL
+
+/* `src`'s cells as runtime ids (W64, the runtime domain): each cell's
+ * string interned, through the domain's LUT only when one is built
+ * (ray_sym_domain_runtime_ids_rows).  The null stays 0. */
+static ray_t* join_sym_runtime(ray_t* src) {
+    int64_t n = src->len;
+    ray_t* out = ray_sym_vec_new(RAY_SYM_W64, n);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = n;
+    if (!ray_sym_domain_runtime_ids_rows(ray_sym_vec_domain(src), ray_data(src), src->attrs, n,
+                                         (int64_t*)ray_data(out))) {
+        ray_release(out);
+        return ray_error("oom", NULL);
+    }
+    return out;
+}
+
 /* What translating `side` into `target`'s domain costs, in symfile
  * entries indexed: one lookup per row (memoized per distinct id) weighs
  * JOIN_SYM_XLAT_ROW of them, and a FILE target adds its entry count for
- * the reverse index the first find over it builds.  Measured on a 6M-entry
- * compressed symfile against 2M rows of distinct ids: the index 65 ns and
- * 130 B per entry, the lookups 150 ns per row. */
+ * the reverse index the first find over it builds -- unless `any_ids`
+ * and a find has built it already.  Measured on a 6M-entry compressed
+ * symfile against 2M rows of distinct ids: the index 65 ns and 130 B per
+ * entry, the lookups 150 ns per row. */
 #define JOIN_SYM_XLAT_ROW 2
-static int64_t join_sym_xlat_cost(ray_t* side, ray_t* target) {
+static int64_t join_sym_xlat_cost(ray_t* side, ray_t* target, bool any_ids) {
     struct ray_sym_domain_s* td = ray_sym_vec_domain(target);
-    return side->len * JOIN_SYM_XLAT_ROW +
-           (td == ray_sym_runtime_domain() ? 0 : ray_sym_domain_count(td));
+    bool built = td == ray_sym_runtime_domain() || (any_ids && ray_sym_domain_find_ready(td));
+    return side->len * JOIN_SYM_XLAT_ROW + (built ? 0 : ray_sym_domain_count(td));
 }
 
 /* Aligns every cross-domain SYM key pair (see above); on return each pair
  * the hash and compare read shares one domain.  Records the tables' own
  * columns in the orig arrays first, so join_keys_drop can tell a translated
- * copy from a borrowed column.  Returns an error atom on OOM, else NULL. */
-static ray_t* join_align_sym_keys(ray_t** key_vecs, size_t key_slots, uint32_t n_keys) {
+ * copy from a borrowed column.  Returns an error atom on OOM, else NULL.
+ *
+ * `any_ids`: the caller's output does not depend on the id space the keys
+ * are hashed in (a mask or anti-join keeps left rows in their order; the
+ * chained table lists each left row's matches in right row order, whatever
+ * the ids), so the two rules that choose by what a domain holds now -- an
+ * index already built, both sides into the runtime table -- may apply.
+ * The radix path's rows come out partition by partition, by the keys'
+ * hashes: for it the side is chosen as it always was, by row and entry
+ * counts only, and its rows keep their order. */
+static ray_t* join_align_sym_keys(ray_t** key_vecs, size_t key_slots, uint32_t n_keys,
+                                  bool any_ids) {
     ray_t** l = key_vecs;
     ray_t** r = key_vecs + key_slots;
     for (uint32_t k = 0; k < n_keys; k++) {
@@ -409,8 +452,27 @@ static ray_t* join_align_sym_keys(ray_t** key_vecs, size_t key_slots, uint32_t n
         ray_t* rc = r[k];
         if (!lc || !rc || lc->type != RAY_SYM || rc->type != RAY_SYM) continue;
         if (!ray_is_vec(lc) || !ray_is_vec(rc)) continue;
-        if (ray_sym_vec_domain(lc) == ray_sym_vec_domain(rc)) continue;
-        bool xl_left = join_sym_xlat_cost(lc, rc) <= join_sym_xlat_cost(rc, lc);
+        struct ray_sym_domain_s* ld = ray_sym_vec_domain(lc);
+        struct ray_sym_domain_s* rd = ray_sym_vec_domain(rc);
+        if (ld == rd) continue;
+        int64_t cl = join_sym_xlat_cost(lc, rc, any_ids), cr = join_sym_xlat_cost(rc, lc, any_ids);
+        /* neither side runtime and few rows: both rows into the runtime
+         * table, when that is cheaper than either side into the other's
+         * domain.  A row there is one intern (a small memo of recent
+         * positions skips some repeats, not every one), weighed as a
+         * lookup: within JOIN_SYM_RT_ROWS rows the difference is small. */
+        if (any_ids && ld != ray_sym_runtime_domain() && rd != ray_sym_runtime_domain() &&
+            lc->len + rc->len <= JOIN_SYM_RT_ROWS &&
+            (lc->len + rc->len) * JOIN_SYM_XLAT_ROW < (cl < cr ? cl : cr)) {
+            ray_t* xl = join_sym_runtime(lc);
+            if (RAY_IS_ERR(xl)) return xl;
+            ray_t* xr = join_sym_runtime(rc);
+            if (RAY_IS_ERR(xr)) { ray_release(xl); return xr; }
+            l[k] = xl;
+            r[k] = xr;
+            continue;
+        }
+        bool xl_left = cl <= cr;
         ray_t* x = xl_left ? join_sym_xlat(lc, rc) : join_sym_xlat(rc, lc);
         if (RAY_IS_ERR(x)) return x;
         if (xl_left) l[k] = x; else r[k] = x;
@@ -973,6 +1035,53 @@ static inline bool bp_grow_bufs(join_radix_bp_ctx_t* c, uint32_t p,
  * PROBE/BUILD roles, not logical left/right.  Under the build-side swap the
  * physical right becomes the build side and physical left the probe side.
  * Logical left/right is restored at the consolidation remap in exec_join. */
+/* The partitions' pairs into the contiguous l_idx / r_idx (int32 widened),
+ * one task a partition at its offset in the output: the copy of a large
+ * join was a serial pass over every pair. */
+typedef struct {
+    int32_t* const* pp_l;
+    int32_t* const* pp_r;
+    const int64_t*  part_counts;
+    const int64_t*  part_off;
+    int64_t*        l_idx;
+    int64_t*        r_idx;
+    bool            swap;
+} join_consolidate_ctx_t;
+
+static void join_consolidate_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    join_consolidate_ctx_t* c = raw;
+    for (int64_t p = start; p < end; p++) {
+        int64_t cnt = c->part_counts[p];
+        if (cnt <= 0 || !c->pp_l[p] || !c->pp_r[p]) continue;
+        const int32_t* pl = c->pp_l[p];   /* PROBE side rows */
+        const int32_t* pr = c->pp_r[p];   /* BUILD side rows */
+        int64_t* lo = c->l_idx + c->part_off[p];
+        int64_t* ro = c->r_idx + c->part_off[p];
+        if (c->swap) for (int64_t j = 0; j < cnt; j++) { lo[j] = pr[j]; ro[j] = pl[j]; }
+        else         for (int64_t j = 0; j < cnt; j++) { lo[j] = pl[j]; ro[j] = pr[j]; }
+    }
+}
+
+/* l_idx[i] == i for every i < n, chunk by chunk over the pool. */
+typedef struct {
+    const int64_t* l_idx;
+    int64_t        n;
+    int64_t        chunk;
+    _Atomic(int)   differs;
+} join_identity_ctx_t;
+
+static void join_identity_fn(void* raw, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    join_identity_ctx_t* c = raw;
+    for (int64_t ch = start; ch < end; ch++) {
+        if (atomic_load_explicit(&c->differs, memory_order_relaxed)) return;
+        int64_t lo = ch * c->chunk, hi = lo + c->chunk < c->n ? lo + c->chunk : c->n;
+        for (int64_t i = lo; i < hi; i++)
+            if (c->l_idx[i] != i) { atomic_store_explicit(&c->differs, 1, memory_order_relaxed); return; }
+    }
+}
+
 static void join_radix_build_probe_fn(void* raw, uint32_t wid, int64_t task_start, int64_t task_end) {
     (void)wid; (void)task_end;
     join_radix_bp_ctx_t* c = (join_radix_bp_ctx_t*)raw;
@@ -1857,6 +1966,308 @@ static void join_fill_cand_fn(void* raw, uint32_t wid, int64_t start, int64_t en
     join_fill_rows(raw, wid, start, end, true, false, true);
 }
 
+/* ── A left join over right keys that are all distinct: a lookup ─────────
+ * Each left row then meets at most one right row, so the result holds the
+ * left rows in place: the left columns pass through as they stand (an
+ * encoded one stays encoded, nothing decoded for it), and each right
+ * column is filled morsel by morsel from the row each left row found.  The
+ * pair path wrote two 8-byte row numbers per left row (16 GB for 1e9 rows)
+ * after a count pass over every row, then gathered from them; here the
+ * row numbers live one morsel at a time and the count pass is gone. */
+
+/* Diagnostic: left joins that took the lookup. */
+_Atomic(uint64_t) ray_join_left_lookups = 0;
+
+/* Do the chained table's rows hold pairwise distinct keys, under the
+ * probe's own equality?  Each bucket's chain is compared pair by pair; false
+ * at the first equal pair, or once the comparisons pass a few per right row
+ * (such a table keeps the pair path). */
+static bool join_right_keys_distinct(_Atomic(uint32_t)* heads, const uint32_t* next,
+                                     uint32_t cap, ray_t* const* r_keys, uint32_t n_keys,
+                                     uint8_t kf, int64_t right_rows) {
+    int64_t budget = 8 * right_rows + 64;
+    for (uint32_t s = 0; s < cap; s++)
+        for (uint32_t a = atomic_load_explicit(&heads[s], memory_order_relaxed);
+             a != JHT_EMPTY; a = next[a])
+            for (uint32_t b = next[a]; b != JHT_EMPTY; b = next[b]) {
+                if (--budget < 0) return false;
+                if (join_keys_eq(r_keys, r_keys, n_keys, a, b, kf)) return false;
+            }
+    return true;
+}
+
+/* One right column of the lookup: its cells as the result holds them, the
+ * right rows' then one more for a left row with no match (`vals`, `esz`
+ * bytes each), which of those cells are null (`nulls`), and whether any
+ * right row's is (`row_nulls`, else only the miss cell can be). */
+typedef struct {
+    char*          dst;
+    const char*    vals;
+    const uint8_t* nulls;
+    uint8_t        esz;
+    bool           row_nulls;
+    bool           miss_null;
+    _Atomic(uint8_t) wrote_null;
+} join_lookup_col_t;
+
+typedef struct {
+    const join_probe_ctx_t* p;
+    join_lookup_col_t*      cols;
+    int64_t                 n_cols;
+    int64_t                 miss;      /* the miss cell's row: right_rows */
+    bool                    single64;  /* join_pf_single64 */
+    _Atomic(uint8_t)        dup;       /* a left row met two right rows */
+} join_lookup_ctx_t;
+
+#define JOIN_LOOKUP_COPY(T) do {                                        \
+        T* restrict d = (T*)(void*)col->dst + row_start;                \
+        const T* restrict v = (const T*)(const void*)col->vals;         \
+        for (int64_t i = 0; i < n; i++) d[i] = v[ri[i]];                \
+    } while (0)
+
+static void join_lookup_fn(void* raw, uint32_t wid, int64_t task_start, int64_t task_end) {
+    (void)wid;
+    join_lookup_ctx_t* c = (join_lookup_ctx_t*)raw;
+    const join_probe_ctx_t* p = c->p;
+    const join_pf_col_t* pf = p->pf;
+    uint32_t n_pf = p->n_pf;
+    bool single64 = c->single64;
+    const int64_t*  d64    = single64 ? (const int64_t*)pf[0].data : NULL;
+    const uint64_t* bits64 = single64 ? pf[0].bits : NULL;
+    uint64_t base64 = single64 ? (uint64_t)pf[0].base : 0;
+    uint64_t span64 = single64 ? pf[0].span : 0;
+    uint32_t ht_mask = p->ht_cap - 1;
+    uint32_t ri[JOIN_MORSEL];
+    for (int64_t t = task_start; t < task_end; t++) {
+        if (atomic_load_explicit(&c->dup, memory_order_relaxed)) return;
+        int64_t row_start = t * JOIN_MORSEL;
+        int64_t row_end = row_start + JOIN_MORSEL;
+        if (row_end > p->left_rows) row_end = p->left_rows;
+        int64_t n = row_end - row_start;
+        bool missed = false;
+        int64_t skipped = 0;
+        for (int64_t i = 0; i < n; i++) {
+            int64_t l = row_start + i;
+            int64_t found = c->miss;
+            if (JOIN_PF_REJECT(l)) skipped++;    /* #595: no right row holds its key */
+            else {
+                uint32_t slot = (uint32_t)(join_probe_hash(p, l) & ht_mask);
+                for (uint32_t r = p->ht_heads[slot]; r != JHT_EMPTY; r = p->ht_next[r]) {
+                    if (!join_probe_eq(p, l, (int64_t)r)) continue;
+                    if (found != c->miss) {
+                        atomic_store_explicit(&c->dup, 1, memory_order_relaxed);
+                        return;
+                    }
+                    found = r;
+                }
+            }
+            missed |= found == c->miss;
+            ri[i] = (uint32_t)found;
+        }
+        if (skipped)
+            atomic_fetch_add_explicit(&ray_join_prefilter_skips, (uint64_t)skipped,
+                                      memory_order_relaxed);
+        for (int64_t k = 0; k < c->n_cols; k++) {
+            join_lookup_col_t* col = &c->cols[k];
+            switch (col->esz) {
+            case 1: JOIN_LOOKUP_COPY(uint8_t);  break;
+            case 2: JOIN_LOOKUP_COPY(uint16_t); break;
+            case 4: JOIN_LOOKUP_COPY(uint32_t); break;
+            case 8: JOIN_LOOKUP_COPY(uint64_t); break;
+            default: {
+                char* d = col->dst + row_start * col->esz;
+                for (int64_t i = 0; i < n; i++)
+                    memcpy(d + i * col->esz, col->vals + (int64_t)ri[i] * col->esz, col->esz);
+            }
+            }
+            bool wrote = missed && col->miss_null;
+            if (!wrote && col->row_nulls) {
+                uint8_t any = 0;
+                for (int64_t i = 0; i < n; i++) any |= col->nulls[ri[i]];
+                wrote = any != 0;
+            }
+            if (wrote) atomic_store_explicit(&col->wrote_null, 1, memory_order_relaxed);
+        }
+    }
+}
+#undef JOIN_LOOKUP_COPY
+
+/* Is `name` a left key column of the join (one its scans read)?  Such a
+ * column is decoded to probe the table, so a join passes that decode on:
+ * a later grouping or filter on the key reads a plain vector. */
+static bool join_is_left_key(ray_graph_t* g, ray_op_ext_t* ext, int64_t name) {
+    for (uint32_t k = 0; k < ext->join.n_join_keys; k++) {
+        ray_op_ext_t* lk = find_ext(g, ext->join.left_keys[k]);
+        if (lk && lk->base.opcode == OP_SCAN && lk->sym == name) return true;
+    }
+    return false;
+}
+
+/* Is `name` a right key column of the join?  The result leaves it out. */
+static bool join_is_right_key(ray_graph_t* g, ray_op_ext_t* ext, int64_t name) {
+    for (uint32_t k = 0; k < ext->join.n_join_keys; k++) {
+        ray_op_ext_t* rk = find_ext(g, ext->join.right_keys[k]);
+        if (rk && rk->base.opcode == OP_SCAN && rk->sym == name) return true;
+    }
+    return false;
+}
+
+/* The bytes of the lookup's cell tables, all alive together: per right
+ * payload column, (right_rows + 1) cells and as many null bytes.  From the
+ * columns' metadata: nothing is read or decoded. */
+static double join_lookup_scratch(ray_graph_t* g, ray_op_ext_t* ext, ray_t* right_table,
+                                  int64_t right_rows) {
+    double bytes = 0;
+    int64_t rnc = ray_table_ncols(right_table);
+    ray_col_meta_t m;
+    for (int64_t c = 0; c < rnc; c++) {
+        if (join_is_right_key(g, ext, ray_table_col_name(right_table, c)) ||
+            !ray_table_col_meta_idx(right_table, c, &m)) continue;
+        bytes += (double)(right_rows + 1) * (ray_sym_elem_size(m.type, m.attrs) + 1);
+    }
+    return bytes;
+}
+
+/* The lookup's left join: an owned result, an error, or NULL when it does
+ * not apply (a left column that is a slice, which the pair path copies; a
+ * right LIST column; a left row that met two right rows, should the
+ * equality not be transitive; scratch it could not allocate, which the
+ * pair path may still find) and the pair path runs instead.  `p` is the
+ * built probe; the right key columns (ext's scans) are left out of the
+ * result, as the pair path leaves them. */
+static ray_t* join_left_lookup(ray_graph_t* g, ray_op_ext_t* ext,
+                               ray_t* left_table, ray_t* right_table,
+                               join_probe_ctx_t* p, ray_pool_t* pool) {
+    int64_t left_rows = p->left_rows;
+    int64_t right_rows = ray_table_nrows(right_table);
+    int64_t lnc = ray_table_ncols(left_table), rnc = ray_table_ncols(right_table);
+    for (int64_t c = 0; c < lnc; c++) {
+        ray_t* s = ray_table_slot_idx(left_table, c);
+        if (s && s->type != RAY_ENCCOL && (s->attrs & RAY_ATTR_SLICE)) return NULL;
+    }
+    ray_col_meta_t m;
+    for (int64_t c = 0; c < rnc; c++)
+        if (ray_table_col_meta_idx(right_table, c, &m) && m.type == RAY_LIST) return NULL;
+
+    /* one carve: the columns' descriptors, sources, outputs and cell tables */
+    ray_t* mem_hdr = NULL;
+    size_t nr = (size_t)(rnc ? rnc : 1);
+    char* mem = (char*)scratch_calloc(&mem_hdr, nr * (sizeof(join_lookup_col_t) +
+                                      3 * sizeof(ray_t*) + sizeof(int64_t)));
+    if (!mem) return NULL;
+    join_lookup_col_t* cols = (join_lookup_col_t*)(void*)mem;
+    ray_t** srcs  = (ray_t**)(void*)(cols + nr);
+    ray_t** outs  = srcs + nr;
+    ray_t** cells = outs + nr;                    /* vals then nulls, one block each */
+    int64_t* names = (int64_t*)(void*)(cells + nr);
+    int64_t n_cols = 0;
+    ray_t* err = NULL;
+    bool short_mem = false;   /* an allocation failed: NULL, the pairs */
+    for (int64_t c = 0; c < rnc && !err && !short_mem; c++) {
+        int64_t name = ray_table_col_name(right_table, c);
+        if (join_is_right_key(g, ext, name)) continue;
+        ray_t* src = ray_table_col_idx(right_table, c);
+        if (!src) continue;
+        if (RAY_IS_ERR(src)) { err = src; break; }
+        join_lookup_col_t* col = &cols[n_cols];
+        uint8_t esz = col_esz(src);
+        /* the miss cell: what the pair path's gather (zeros) and null mark
+         * (ray_vec_set_null, which BOOL and U8 refuse) leave */
+        ray_t* one = col_vec_new(src, 1);
+        if (!one || RAY_IS_ERR(one)) {
+            if (one) ray_error_free(one);
+            short_mem = true;
+            break;
+        }
+        one->len = 1;
+        memset(ray_data(one), 0, esz);
+        col->miss_null = ray_vec_set_null_checked(one, 0, true) == RAY_OK;
+        ray_t* out = col_vec_new(src, left_rows);
+        ray_t* blk = NULL;
+        char* vals = (char*)scratch_alloc(&blk, (size_t)(right_rows + 1) * (esz + 1u));
+        if (!out || RAY_IS_ERR(out) || !vals) {
+            ray_release(one);
+            if (blk) scratch_free(blk);
+            if (out && RAY_IS_ERR(out)) ray_error_free(out);
+            else if (out) ray_release(out);
+            short_mem = true;
+            break;
+        }
+        out->len = left_rows;
+        uint8_t* nulls = (uint8_t*)vals + (size_t)(right_rows + 1) * esz;
+        /* a right row's cell as the pair path leaves it: copied, then set
+         * null where the source cell is (its canonical null) */
+        bool may = col->miss_null && ray_vec_may_have_nulls(src);
+        const char* sd = (const char*)ray_data(src);
+        bool row_nulls = false;
+        for (int64_t r = 0; r < right_rows; r++) {
+            bool nl = may && ray_vec_is_null(src, r);
+            memcpy(vals + r * esz, nl ? (const char*)ray_data(one) : sd + r * esz, esz);
+            nulls[r] = nl;
+            row_nulls |= nl;
+        }
+        memcpy(vals + right_rows * esz, ray_data(one), esz);
+        nulls[right_rows] = col->miss_null;
+        ray_release(one);
+        col->dst = (char*)ray_data(out);
+        col->vals = vals;
+        col->nulls = nulls;
+        col->esz = esz;
+        col->row_nulls = row_nulls;
+        atomic_store_explicit(&col->wrote_null, 0, memory_order_relaxed);
+        srcs[n_cols] = src;
+        outs[n_cols] = out;
+        cells[n_cols] = blk;
+        names[n_cols] = name;
+        n_cols++;
+    }
+
+    ray_t* result = err;
+    if (!err && !short_mem) {
+        join_lookup_ctx_t lc = { .p = p, .cols = cols, .n_cols = n_cols, .miss = right_rows,
+                                 .single64 = join_pf_single64(p->pf, p->n_pf) };
+        atomic_store_explicit(&lc.dup, 0, memory_order_relaxed);
+        uint32_t n_tasks = (uint32_t)((left_rows + JOIN_MORSEL - 1) / JOIN_MORSEL);
+        if (pool && n_tasks > 1 && left_rows >= ray_join_par_min()) {
+            atomic_fetch_add_explicit(&ray_join_par_probes, 1, memory_order_relaxed);
+            ray_pool_dispatch_n(pool, join_lookup_fn, &lc, n_tasks);
+        } else if (n_tasks)
+            join_lookup_fn(&lc, 0, 0, n_tasks);
+        if (pool_cancelled(pool)) result = ray_error("cancel", NULL);
+        else if (atomic_load_explicit(&lc.dup, memory_order_relaxed)) result = NULL;
+        else {
+            result = ray_table_new(lnc + n_cols);
+            for (int64_t c = 0; c < lnc && result && !RAY_IS_ERR(result); c++) {
+                ray_t* s = ray_table_slot_idx(left_table, c);
+                if (!s) continue;
+                /* a parted encoding is flattened, as the pair path reads it */
+                int64_t name = ray_table_col_name(left_table, c);
+                ray_t* col = s->type == RAY_ENCCOL && !ray_enccol_is_parted(s) &&
+                             !join_is_left_key(g, ext, name)
+                           ? s : ray_table_col_idx(left_table, c);
+                if (!col || RAY_IS_ERR(col)) { ray_release(result); result = col ? col : ray_error("oom", NULL); break; }
+                result = ray_table_add_col(result, name, col);
+            }
+            for (int64_t k = 0; k < n_cols && result && !RAY_IS_ERR(result); k++) {
+                ray_t* out = outs[k];
+                col_propagate_str_pool(out, srcs[k]);
+                if (atomic_load_explicit(&cols[k].wrote_null, memory_order_relaxed))
+                    out->attrs |= RAY_ATTR_HAS_NULLS;
+                if (out->type == RAY_SYM) ray_sym_vec_adopt_domain(out, srcs[k]);
+                result = ray_table_add_col(result, names[k], out);
+            }
+            if (!result) result = ray_error("oom", NULL);
+            if (!RAY_IS_ERR(result)) atomic_fetch_add_explicit(&ray_join_left_lookups, 1, memory_order_relaxed);
+        }
+    }
+    for (int64_t k = 0; k < n_cols; k++) {
+        ray_release(outs[k]);
+        scratch_free(cells[k]);
+    }
+    scratch_free(mem_hdr);
+    return result;
+}
+
 /* Segment count of a parted table = length of any parted column's segs
  * array (mirrors build_segment_table's own read, exec.c:3377-3384, and
  * window.c's window_parted_seg_count). */
@@ -1958,9 +2369,11 @@ static ray_t* exec_join_flat(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ra
     }
 
     /* Cross-domain SYM keys are aligned here, sequentially, BEFORE any
-     * dispatch (see join_align_sym_keys). */
+     * dispatch (see join_align_sym_keys); a right side of at most
+     * RAY_PARALLEL_THRESHOLD rows takes the chained table below. */
     {
-        ray_t* e = join_align_sym_keys(key_vecs, key_slots, n_keys);
+        ray_t* e = join_align_sym_keys(key_vecs, key_slots, n_keys,
+                                       right_rows <= RAY_PARALLEL_THRESHOLD);
         if (e) { join_keys_drop(key_vecs_hdr, key_slots); return e; }
     }
 
@@ -2228,19 +2641,48 @@ static ray_t* exec_join_flat(ray_graph_t* g, ray_op_t* op, ray_t* left_table, ra
                 return ray_error("oom", NULL);
             }
 
-            /* Copy per-partition results into contiguous arrays (int32→int64 widen) */
+            /* Copy per-partition results into contiguous arrays (int32→int64
+             * widen), each partition at its prefix offset; over the pool
+             * when it is a large copy. */
             int64_t off = 0;
-            for (uint32_t rp2 = 0; rp2 < n_rparts; rp2++) {
-                int64_t cnt = part_counts[rp2];
-                if (cnt > 0 && pp_l[rp2] && pp_r[rp2]) {
-                    for (int64_t j = 0; j < cnt; j++) {
-                        int32_t probe_row = pp_l[rp2][j];   /* PROBE side row */
-                        int32_t build_row = pp_r[rp2][j];   /* BUILD side row */
-                        l_idx[off + j] = (int64_t)(swap ? build_row : probe_row);
-                        r_idx[off + j] = (int64_t)(swap ? probe_row : build_row);
-                    }
-                    off += cnt;
+            ray_t* poff_hdr = NULL;
+            int64_t* poff = n_rparts > 1 && ray_pool_par_dispatch_ok(pool, pair_count, 1 << 20)
+                          ? (int64_t*)scratch_alloc(&poff_hdr, (size_t)n_rparts * sizeof(int64_t)) : NULL;
+            bool cancel = false;
+            if (poff) {
+                for (uint32_t rp2 = 0; rp2 < n_rparts; rp2++) {
+                    poff[rp2] = off;
+                    if (part_counts[rp2] > 0 && pp_l[rp2] && pp_r[rp2]) off += part_counts[rp2];
                 }
+                join_consolidate_ctx_t cc = { .pp_l = pp_l, .pp_r = pp_r, .part_counts = part_counts,
+                                              .part_off = poff, .l_idx = l_idx, .r_idx = r_idx, .swap = swap };
+                ray_pool_dispatch_n(pool, join_consolidate_fn, &cc, n_rparts);
+                ray_profile_tick("join: consolidated pairs over the pool");
+                scratch_free(poff_hdr);
+                cancel = pool_cancelled(pool);   /* a skipped partition's pairs are unwritten */
+            } else {
+                /* a small copy, or no room for the offsets: one pass here */
+                join_consolidate_ctx_t cc = { .pp_l = pp_l, .pp_r = pp_r, .part_counts = part_counts,
+                                              .part_off = &off, .l_idx = l_idx, .r_idx = r_idx, .swap = swap };
+                for (uint32_t rp2 = 0; rp2 < n_rparts; rp2++) {
+                    cc.pp_l = pp_l + rp2; cc.pp_r = pp_r + rp2; cc.part_counts = part_counts + rp2;
+                    join_consolidate_fn(&cc, 0, 0, 1);
+                    if (part_counts[rp2] > 0 && pp_l[rp2] && pp_r[rp2]) off += part_counts[rp2];
+                }
+            }
+            if (cancel) {
+                scratch_free(l_idx_hdr); scratch_free(r_idx_hdr);
+                l_idx_hdr = NULL; r_idx_hdr = NULL;
+                for (uint32_t rp2 = 0; rp2 < n_rparts; rp2++) {
+                    if (pp_l_hdr[rp2]) scratch_free(pp_l_hdr[rp2]);
+                    if (pp_r_hdr[rp2]) scratch_free(pp_r_hdr[rp2]);
+                }
+                scratch_free(pp_meta_hdr);
+                scratch_free(pcounts_hdr);
+                if (matched_right_hdr) scratch_free(matched_right_hdr);
+                matched_right_hdr = NULL;
+                join_keys_drop(key_vecs_hdr, key_slots);
+                return ray_error("cancel", NULL);
             }
 
             /* FULL OUTER: append unmatched right rows */
@@ -2416,6 +2858,25 @@ chained_ht_fallback:;
         probe_ctx.r64 = (const int64_t*)ray_data(r_key_vecs[0]);
     }
 
+    /* A left join over distinct right keys: the lookup, with no count pass
+     * and no pair arrays (join_left_lookup); NULL from it runs the pairs.
+     * Its cell tables copy every right payload cell once, serially, and
+     * live together; it runs when the left rows it fills are at least as
+     * many as the right rows it copies, and the tables take no more bytes
+     * than the two 8-byte row numbers a left row the pairs write. */
+    if (join_type == 1 && n_cand < 0 && left_rows >= right_rows &&
+        join_lookup_scratch(g, ext, right_table, right_rows) <= 16.0 * (double)left_rows) {
+        bool vecs = true;
+        for (uint32_t k = 0; k < n_keys && vecs; k++)
+            vecs = l_key_vecs[k] && r_key_vecs[k] &&
+                   !ray_is_atom(l_key_vecs[k]) && !ray_is_atom(r_key_vecs[k]);
+        if (vecs && join_right_keys_distinct(ht_heads, ht_next, ht_cap, r_key_vecs,
+                                             n_keys, keys_kf, right_rows)) {
+            result = join_left_lookup(g, ext, left_table, right_table, &probe_ctx, pool);
+            if (result) goto join_cleanup;
+        }
+    }
+
     /* Minimum heads occupy only 1 KiB: choose no-lookahead callbacks here.
      * Bodies share their implementation; constant modes remove the row-loop
      * capacity decision instead of relying on compiler loop unswitching. */
@@ -2519,8 +2980,25 @@ join_gather:;
      * do not rewrite metadata on these shared objects below. */
     bool left_identity = join_type == 1 && pair_count == left_rows;
     if (left_identity) {
-        for (int64_t i = 0; i < pair_count; i++) {
+        /* the first rows answer a reordered join at once; past them the
+         * rest is checked over the pool */
+        int64_t head = pair_count < 65536 ? pair_count : 65536;
+        for (int64_t i = 0; i < head; i++)
             if (l_idx[i] != i) { left_identity = false; break; }
+        if (left_identity && head < pair_count) {
+            join_identity_ctx_t ic = { .l_idx = l_idx, .n = pair_count, .differs = 0 };
+            ic.chunk = (pair_count + 1023) / 1024;
+            if (ic.chunk < 65536) ic.chunk = 65536;
+            int64_t chunks = (pair_count + ic.chunk - 1) / ic.chunk;
+            if (ray_pool_par_dispatch_ok(pool, pair_count, 1 << 20)) {
+                ray_pool_dispatch_n(pool, join_identity_fn, &ic, (uint32_t)chunks);
+                ray_profile_tick("join: left identity checked over the pool");
+                /* a skipped chunk is unchecked: not shared */
+                if (pool_cancelled(pool)) ic.differs = 1;
+                else if (atomic_load_explicit(&ic.differs, memory_order_relaxed))
+                    ray_profile_tick("join: left identity differs past its first rows");
+            } else join_identity_fn(&ic, 0, 0, chunks);
+            left_identity = !atomic_load_explicit(&ic.differs, memory_order_relaxed);
         }
     }
     result = ray_table_new(left_ncols + right_ncols);
@@ -2556,7 +3034,12 @@ join_gather:;
     int64_t l_out_count = 0;
     bool l_has_list = false;
     for (int64_t c = 0; c < left_ncols; c++) {
-        ray_t* col = ray_table_col_idx(left_table, c);
+        /* rows in place: an encoded column passes through encoded, and
+         * nothing decodes it here; a key passes on the decode its probe read */
+        ray_t* slot = left_identity ? ray_table_slot_idx(left_table, c) : NULL;
+        ray_t* col = slot && slot->type == RAY_ENCCOL && !ray_enccol_is_parted(slot) &&
+                     !join_is_left_key(g, ext, ray_table_col_name(left_table, c))
+                   ? slot : ray_table_col_idx(left_table, c);
         if (!col) continue;
         if (RAY_IS_ERR(col)) {
             for (int64_t i = 0; i < l_out_count; i++) ray_release(l_out_cols[i]);
@@ -2567,7 +3050,7 @@ join_gather:;
         ray_t* new_col;
         /* Slice COW copies only its header, leaving the parent shared.
          * Preserve the old independent gather for this representation. */
-        if (left_identity && !(col->attrs & RAY_ATTR_SLICE)) {
+        if (left_identity && (col->type == RAY_ENCCOL || !(col->attrs & RAY_ATTR_SLICE))) {
             ray_retain(col);
             new_col = col;
         } else {
@@ -3005,7 +3488,7 @@ static ray_t* exec_antijoin_flat(ray_graph_t* g, ray_op_t* op,
 
     /* Cross-domain SYM keys aligned sequentially, BEFORE the build dispatch. */
     {
-        ray_t* e = join_align_sym_keys(key_vecs, key_slots, n_keys);
+        ray_t* e = join_align_sym_keys(key_vecs, key_slots, n_keys, true);
         if (e) { join_keys_drop(key_vecs_hdr, key_slots); return e; }
     }
 
@@ -3328,7 +3811,7 @@ static ray_t* join_mask_flat(ray_t* left_table, ray_t* right_table,
     int64_t* cand = NULL;
     int64_t n_cand = -1;
 
-    if ((err = join_align_sym_keys(key_vecs, key_slots, n_keys)) != NULL) goto out;
+    if ((err = join_align_sym_keys(key_vecs, key_slots, n_keys, true)) != NULL) goto out;
     bool keys_nullfree = join_keys_nullfree(l_key_vecs, r_key_vecs, n_keys);
     uint8_t keys_kf = join_key_flags(l_key_vecs, r_key_vecs, n_keys, keys_nullfree);
     if (keys_nullfree) ray_join_nullfree_keys++;

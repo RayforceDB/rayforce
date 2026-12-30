@@ -112,7 +112,7 @@ ray_sym_domain_t* ray_sym_domain_open_or_create(const char* path);
  * writeback; durable: cut and sync) and release only.  Not cached by path.
  * NULL where unsupported or on failure; the caller then uses
  * ray_sym_domain_open_or_create. */
-ray_sym_domain_t* ray_sym_domain_create_import(const char* path);
+ray_sym_domain_t* ray_sym_domain_create_import(const char* path, int64_t bytes);   /* bytes: ray_symimp_create */
 /* Such a domain's interning counts (RAY_CSV_TRACE), as ray_symimp_stats
  * gives them (table/symimp.h).  False for any other domain. */
 struct ray_symimp_stats_s;
@@ -208,6 +208,12 @@ void ray_sym_domain_raw_unpin(ray_sym_domain_t* dom);
  * when it is cold.  Always false where residency cannot be asked.
  * RAY_SYM_COLD=1 / 0 (tests) answers cold / resident for every dictionary. */
 bool ray_sym_domain_raw_cold(const ray_sym_domain_raw_t* r);
+/* The same for the entries a SYM vector's rows name (the rows rows[0..nrows)
+ * of it, or its first nrows when rows is NULL): 64 rows spread over them,
+ * the page of each one's index block.  For one column of a file whose other
+ * columns' entries are cold, the column's own residency. */
+bool ray_sym_domain_raw_cold_rows(const ray_sym_domain_raw_t* r, const ray_t* v,
+                                  const int64_t* rows, int64_t nrows);
 /* A reader about to read the entries `n` rows name in a pinned FILE
  * dictionary: from RAY_SYM_WANT_MIN rows, and an eighth as many rows as
  * the dictionary has entries, a file mostly not in the page cache
@@ -216,6 +222,30 @@ bool ray_sym_domain_raw_cold(const ray_sym_domain_raw_t* r);
  * Where residency cannot be asked the read is taken. */
 #define RAY_SYM_WANT_MIN 65536
 void ray_sym_domain_raw_want(const ray_sym_domain_raw_t* r, int64_t n);
+/* A reader about to read the entries it names in a pinned FILE dictionary,
+ * which it knows: when they are mostly not in the page cache, the pages
+ * holding them are read now, in
+ * parallel, joined into large requests (domain.c, "reading the named
+ * entries"), and no others -- or the whole file, when they are most of it
+ * and its whole read is due (ray_sym_domain_preload_arm).  Named by a bit
+ * a position or a byte a position equal to `val` (n positions of the
+ * caller's buffer; past r->count, or past n, nothing is named), or as
+ * the codes of a SYM vector over the domain (from RAY_SYM_WANT_MIN cells,
+ * when ray_sym_domain_raw_cold_rows finds them cold; marked by the pool
+ * first).  Nothing is read when 64 of the named entries, spread over them,
+ * are mostly resident, nor when they would take more than half the memory
+ * the heap leaves.  RAY_SYM_PRELOAD=0 never reads them, =1 whatever the
+ * memory left; RAY_SYM_TRACE prints what was read. */
+void ray_sym_domain_raw_want_marked(const ray_sym_domain_raw_t* r, const uint64_t* bits, int64_t n);
+void ray_sym_domain_raw_want_lut(const ray_sym_domain_raw_t* r, const uint8_t* lut, uint8_t val,
+                                 int64_t n);
+void ray_sym_domain_raw_want_vec(const ray_sym_domain_raw_t* r, const ray_t* v);
+/* Where residency cannot be asked (off Linux) the readers above take the
+ * broad reader's whole read instead (ray_sym_domain_raw_want over the
+ * rows, or the entries named); this is that read for a reader that asked
+ * ray_sym_domain_raw_cold_rows and was answered "not cold" there.  Nothing
+ * on Linux. */
+void ray_sym_domain_raw_want_blind(const ray_sym_domain_raw_t* r, int64_t n);
 const char* ray_sym_domain_raw_str_z(const ray_sym_domain_raw_t* r, int64_t pos, size_t* len);
 /* Entry `pos` (below r->count) of a compressed file decoded into `out`, which
  * holds its length (ray_sym_domain_raw_len) and 8 bytes more: a caller that
@@ -238,16 +268,43 @@ static inline const char* ray_sym_domain_raw_str(const ray_sym_domain_raw_t* r,
     *len = l;
     return (const char*)p + 4;
 }
+/* Where entry `pos` (below r->count) of a plain file (r->z NULL) starts: its
+ * string's first byte, and *len its length when the index holds it (below
+ * 65535), else 65535, and the 4 bytes before the string hold it.  Reads the
+ * index block and, for an entry of the block before `pos` of 65535 bytes or
+ * longer, that record's header; never the entry's own record, so a caller
+ * can ask for many entries' records ahead of reading any.  The position
+ * ray_sym_domain_raw_str answers, by the same walk. */
+static inline const char* ray_sym_domain_raw_loc(const ray_sym_domain_raw_t* r,
+                                                 int64_t pos, uint32_t* len) {
+    const int64_t k = pos / RAY_SYM_INDEX_STRIDE;
+    const unsigned char* p = r->map + r->ib[k].off;
+    for (int64_t i = k * RAY_SYM_INDEX_STRIDE; i < pos; i++) {
+        uint32_t l = r->ib[k].len[i - k * RAY_SYM_INDEX_STRIDE];
+        if (l == 65535) memcpy(&l, p, 4);
+        p += 4 + (size_t)l;
+    }
+    *len = r->ib[k].len[pos - k * RAY_SYM_INDEX_STRIDE];
+    return (const char*)p + 4;
+}
+/* The length of a compressed file's entry `pos` of 65535 bytes or longer
+ * (below r->count): summed over its coded record's symbols, which are
+ * read, not decoded. */
+int64_t ray_sym_domain_raw_len_z(const ray_sym_domain_raw_t* r, int64_t pos);
 /* The length of entry `pos`'s string (-1 where ray_sym_domain_raw_str would
  * give NULL): from its length (2 bytes in the index), without reading the
- * record, unless the string is 65535 bytes or longer (the escape) — then
- * its record header (4 bytes).  For a function of a string's length per
- * symbol (strlen per code), so that a vocabulary's lengths are read and
- * not its strings. */
+ * record, unless the string is 65535 bytes or longer (the escape).  Then a
+ * plain file's record header says (4 bytes), and a compressed file's coded
+ * record is read through, its symbols' lengths summed
+ * (ray_sym_domain_raw_len_z): nothing is decoded, but that record is read
+ * whole, so a caller that asks for one such entry over many rows keeps its
+ * length.  For a function of a string's length per symbol (strlen per
+ * code), so that a vocabulary's lengths are read and not its strings. */
 static inline int64_t ray_sym_domain_raw_len(const ray_sym_domain_raw_t* r, int64_t pos) {
     if (pos < 0 || pos >= r->count || !r->ib) return -1;
     const uint16_t e = r->ib[pos / RAY_SYM_INDEX_STRIDE].len[pos % RAY_SYM_INDEX_STRIDE];
     if (e < 65535) return e;
+    if (r->z) return ray_sym_domain_raw_len_z(r, pos);
     size_t l = 0;
     (void)ray_sym_domain_raw_str(r, pos, &l);
     return (int64_t)l;
@@ -266,15 +323,16 @@ typedef struct {
 bool ray_sym_domain_ix_info(ray_sym_domain_t* dom, ray_sym_domain_ix_info_t* out);
 
 /* What the record index guarantees, and where it stops (domain.c):
- *   - An index is taken only for the very file it was written for: the
- *     inode, the modification and status-change times and the size it
- *     records match the file mapped.  The status-change time cannot be set
- *     back by a writer, so an in-place rewrite, even with its modification
- *     time restored, is not taken for the same file.  Any other index —
- *     another file of the name, the file grown or rewritten by a writer
- *     that left the index as it was, an earlier format — is not used: the
- *     open walks every record once and writes the index anew.  Where the
- *     platform has no such identity (Windows, WASM) every open walks.
+ *   - An index is taken when its entry count and the end of their records
+ *     are the mapped file's; which file it was written for is not compared,
+ *     so a root copied or restored whole keeps its index.  While the path
+ *     names another file than the one mapped (a root moved into place
+ *     meanwhile; one stat), the index at the path is not taken for the
+ *     mapped file and one built from the mapped file is not saved there.
+ *     Where the platform has no file identity (Windows, WASM) the path is
+ *     not checked.  Any other index (another count or end, an earlier
+ *     format) is not used: the open walks every record once and writes the
+ *     index anew.
  *   - The symfile and its index are ours: an index taken is read as
  *     written, its blocks and the records they name are not checked. */
 
@@ -284,21 +342,18 @@ bool ray_sym_domain_ix_info(ray_sym_domain_t* dom, ray_sym_domain_ix_info_t* out
  * entry k * RAY_SYM_INDEX_STRIDE, n = ceil(count / RAY_SYM_INDEX_STRIDE),
  * lens[i] the length of entry i's string (65535: 65535 or longer), the first
  * `count` records ending at byte `end`; best effort, and a no-op for a small
- * file.  `bh`: the n blocks' content hashes (ray_sym_domain_block_hash of
- * each block's record bytes), for the hash sidecar, from a writer that took
- * them as it wrote the records; NULL: the image is read once for them.
- * Remove: before a new file is made under the name. */
+ * file.  Remove: before a new file is made under the name (and a hash
+ * sidecar `<symfile>.ixh` an earlier binary left with it). */
 void ray_sym_domain_index_save(const char* path, const uint64_t* ckpt, int64_t n,
-                               const uint16_t* lens, int64_t count, uint64_t end,
-                               const uint64_t* bh);
-/* The content hash of one index block: of the bytes of its records
- * (length prefixes included), as they are in the file. */
-uint64_t ray_sym_domain_block_hash(const uint8_t* p, uint64_t len);
+                               const uint16_t* lens, int64_t count, uint64_t end);
 void ray_sym_domain_index_remove(const char* path);
 
 /* Position of `str` in the domain, or -1 if absent.
  * FILE: builds the reverse index on first call (O(|vocabulary|)). */
 int64_t ray_sym_domain_find(ray_sym_domain_t* dom, const char* str, size_t len);
+/* Whether a find costs one probe now: the runtime domain, or a FILE
+ * domain whose reverse index is built (its first find builds it). */
+bool ray_sym_domain_find_ready(ray_sym_domain_t* dom);
 
 /* Positions of n strings in the domain (-1 for an absent one), for a
  * caller that resolves a few literals.  A FILE domain without its reverse
@@ -401,6 +456,13 @@ int64_t ray_sym_domain_runtime_id(ray_sym_domain_t* dom, int64_t pos);
  * on out of memory (`out` then incomplete). */
 bool ray_sym_domain_runtime_ids(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
                                 int64_t n, int64_t* out, int64_t* bad);
+/* The same for the cells of a few rows (the join's: at most
+ * RAY_SYM_LUT_SMALL of both sides together): never through a LUT not yet
+ * built, and not counted towards building one, so only the strings the
+ * cells name are read and interned, never the vocabulary.  Each cell is
+ * an intern; a memo of 256 recent positions skips some repeats. */
+bool ray_sym_domain_runtime_ids_rows(ray_sym_domain_t* dom, const void* cells, uint8_t attrs,
+                                     int64_t n, int64_t* out);
 
 /* Find-or-append.  RUNTIME: delegates to ray_sym_intern.  FILE:
  * append-only in-memory tail over the mmapped base; an empty domain is
@@ -447,17 +509,13 @@ enum {
     RAY_SYM_DOMAIN_EV_COUNT     = 3,   /* the header count of an append was just written */
     RAY_SYM_DOMAIN_EV_SYNC_DIR  = 4,   /* the symfile's directory is about to be synced */
     RAY_SYM_DOMAIN_EV_HEADER    = 5,   /* a symfile's header count was just read, before it is mapped */
-    RAY_SYM_DOMAIN_EV_PRELOAD   = 6    /* a symfile is about to be read whole (ray_sym_domain_preload_arm) */
+    RAY_SYM_DOMAIN_EV_PRELOAD   = 6,   /* a symfile is about to be read whole (ray_sym_domain_preload_arm) */
+    RAY_SYM_DOMAIN_EV_NAMED     = 7    /* the pages of entries a reader named are about to be read (ray_sym_domain_raw_want_marked) */
 };
 void ray_sym_domain_test_hook(void (*fn)(int event, const char* path));
 /* Test hook: domains detached from the cache because their file was
  * replaced at its path (#1497) and not yet freed. */
 int64_t ray_sym_domain_test_replaced_live(void);
-/* Test hook: images whose block hashes were computed from their records
- * for want of a sidecar (`<symfile>.ixh`) that is theirs (#1730). */
-int64_t ray_sym_domain_test_ixh_hashed(void);
-/* Test hook: bytes written to hash sidecars so far (whole writes and appends). */
-int64_t ray_sym_domain_test_ixh_written(void);
 /* The same with hashes[i] = ray_hash_bytes of strs[i], all 64 bits: the
  * import dictionary keys on them (the 32-bit entry point hashes its strings
  * again for it); the other domains take their low 32 bits. */
@@ -508,7 +566,9 @@ ray_err_t ray_sym_domain_flush_append(ray_sym_domain_t* dom, bool durable);
  * (ray_sym_domain_raw_str), and the file and the memory it takes when read
  * shrink.  No domain may have the file open (RAY_ERR_DOMAIN).  A file with
  * no entries, one already compressed or one no table helps stays as it is
- * (RAY_OK). */
+ * (RAY_OK).  No writer codes symfiles now (the Parquet import writes them
+ * plain): this builds the coded files that earlier imports wrote, which
+ * still open and append, for the tests of those paths. */
 ray_err_t ray_sym_domain_compress(const char* path);
 
 /* RAY_SYM_AUDIT=1 support (cached at ray_sym_init): when set,

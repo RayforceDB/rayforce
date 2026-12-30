@@ -1,0 +1,62 @@
+;; #2342: a helper that takes parameters, called in a keyless select with a
+;; column for each, whose one statement is an if on an aggregate of no row
+;; column, answers as its direct call over the columns: the condition is
+;; tested once and only the arm taken runs.  It ran cell by cell, so the
+;; taken arm's type error was lost ([0 0 0 0], [7 7 7 7]), a raise in it was
+;; dropped, and an effect in it never ran.  A helper with no parameters did so
+;; already (#2465).
+(set T (table [i s k] (list [3 1 4 1] ['p 'q 'p 'q] [1 2 1 2])))
+(set d8 (fn [i s] (if (> (sum i) 8) (+ (sum s) (sum (til 3))) (> (sum i) 5) 7 0)))
+;; the arm taken raises type: the select raises it, as the direct call does
+(d8 [3 1 4 1] ['p 'q 'p 'q]) !- type
+(select {r: (d8 i s) from: T}) !- type
+(select {r: ((fn [i s] (if (> (sum i) 8) (+ (sum s) (sum (til 3))) (> (sum i) 5) 7 0)) i s) from: T}) !- type
+(select {r: ((fn [i s] (if (> (sum i) 8) (+ (sum s) 1) 7)) i s) from: T}) !- type
+;; with where: the taken arm is the other one, as the direct call over [3 4]
+(at (select {r: (d8 i s) from: T where: (> i 1)}) 'r) -- [7]
+;; over no rows a helper with parameters keeps its route, as before: it is
+;; not written as its if, and answers as it did (the maintainers' decision
+;; on #2342: an empty filter keeps the empty table it gave)
+(at (select {r: (d8 i s) from: T where: (> i 100)}) 'r) -- [0]
+(count (at (select {r: ((fn [i s] (if (> (sum i) 8) (+ (sum s) 1) (sum s))) i s) from: T where: (> i 100)}) 'r)) -- 0
+;; a raise in the arm taken is the select's error
+(set E (fn [e] e))
+(set hm (fn [i] (if (> (sum i) 5) (raise "mid") 0)))
+(try (hm [3 1 4 1]) E) -- "mid"
+(try (select {r: (hm i) from: T}) E) -- "mid"
+(try (select {r: ((fn [i] (if (> (sum i) 5) (raise "mid") 0)) i) from: T}) E) -- "mid"
+;; over no rows hm is not called: its raise does not run, its column empty
+(count (at (select {r: (hm i) from: T where: (> i 100)}) 'r)) -- 0
+;; an effect in the arm taken runs once, and the arm's value is the answer
+(set cnt 0)
+(set e1 (fn [i] (if (> (sum i) 5) (do (set cnt (+ cnt 1)) 7) 0)))
+(at (select {r: ((fn [i] (if (> (sum i) 5) (do (set cnt (+ cnt 1)) 7) 0)) i) from: T}) 'r) -- [7]
+cnt -- 1
+(at (select {r: (e1 i) from: T}) 'r) -- [7]
+cnt -- 2
+(at (select {r: (e1 i) from: T where: (> i 1)}) 'r) -- [7]
+cnt -- 3
+(at (select {r: (e1 i) from: T where: (> i 100)}) 'r) -- [0]
+cnt -- 3
+;; grouped and update forms are as before
+(at (select {r: (e1 i) from: T by: k}) 'r) -- [7 0]
+cnt -- 4
+;; a helper whose arm reads the rows, or that is handed a call, keeps its
+;; route (#2198)
+(at (select {r: ((fn [i] (if (> (sum i) 5) i 0)) i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: ((fn [x] (if (> (sum x) 5) 7 0)) (+ i 1)) from: T}) 'r) -- [7]
+;; a helper whose if is not written so is an ordinary call: a helper with no
+;; parameter beside it, or handed to it, still raises or runs its effect once
+(set hp (fn [x] (if (> x 2) 1 0)))
+(set hr0 (fn [] (if (> 2 1) 7 'x)))
+(set ge (fn [] (if (> (sum i) 5) (do (set cnt (+ cnt 1)) 7) 0)))
+(set gr (fn [] (if (> (sum i) 5) (raise "x") 0)))
+(try (select {r: (+ (hp i) (gr)) from: T}) E) -- "x"
+(try (select {r: (hp (gr)) from: T}) E) -- "x"
+(set cnt 0)
+(at (select {r: (+ (hp i) (ge)) from: T}) 'r) -- [8 7 8 7]
+cnt -- 1
+(at (select {r: (hp (ge)) from: T}) 'r) -- [1]
+cnt -- 2
+(at (select {r: (+ (hr0) (ge)) from: T}) 'r) -- [14]
+cnt -- 3

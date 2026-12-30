@@ -1,0 +1,51 @@
+;; #2876: scalar arithmetic around a reduction adds no rows. first l
+;; holds one cell even if its length happens to match the kept rows.
+(set t (table [x l] (list [1 2 3 4 5 6] (list [1 2] [3] [4 5] [6] [7 8] [9]))))
+(value (select {a: (first l) r: (count a) s: (+ (sum x) 0) from: t where: (<= x 2)})) -- (list (list [1 2]) [2] [3])
+(value (select {a: (first l) r: (count a) s: (+ (sum x) 0) from: t})) -- (list (list [1 2]) [2] [21])
+(value (select {a: (first l) r: (count a) s: (sum x) from: t where: (< x 1)})) -- (list [0Nl] [1] [0])
+(value (select {a: (first l) r: (count a) s: (+ (sum x) 0) from: t where: (< x 1)})) -- (list [0Nl] [1] [0])
+(set hits 0)
+(value (select {a: (first l) r: (count a) s: (+ (sum x) 0) from: (do (set hits (+ hits 10)) t) where: (do (set hits (+ hits 1)) (<= x 2))})) -- (list (list [1 2]) [2] [3])
+hits -- 11
+(set hits 0)
+
+;; Size by reductions, not outputs: 65 single reductions or 33 pairs.
+(set t (table [x l] (list [1 2 3] (list [1 2] [3] [4 5]))))
+(set q (select {a: (first l) r: (count a) s0: (+ (sum x) 0) s1: (+ (sum x) 1) s2: (+ (sum x) 2) s3: (+ (sum x) 3) s4: (+ (sum x) 4) s5: (+ (sum x) 5) s6: (+ (sum x) 6) s7: (+ (sum x) 7) s8: (+ (sum x) 8) s9: (+ (sum x) 9) s10: (+ (sum x) 10) s11: (+ (sum x) 11) s12: (+ (sum x) 12) s13: (+ (sum x) 13) s14: (+ (sum x) 14) s15: (+ (sum x) 15) s16: (+ (sum x) 16) s17: (+ (sum x) 17) s18: (+ (sum x) 18) s19: (+ (sum x) 19) s20: (+ (sum x) 20) s21: (+ (sum x) 21) s22: (+ (sum x) 22) s23: (+ (sum x) 23) s24: (+ (sum x) 24) s25: (+ (sum x) 25) s26: (+ (sum x) 26) s27: (+ (sum x) 27) s28: (+ (sum x) 28) s29: (+ (sum x) 29) s30: (+ (sum x) 30) s31: (+ (sum x) 31) s32: (+ (sum x) 32) s33: (+ (sum x) 33) s34: (+ (sum x) 34) s35: (+ (sum x) 35) s36: (+ (sum x) 36) s37: (+ (sum x) 37) s38: (+ (sum x) 38) s39: (+ (sum x) 39) s40: (+ (sum x) 40) s41: (+ (sum x) 41) s42: (+ (sum x) 42) s43: (+ (sum x) 43) s44: (+ (sum x) 44) s45: (+ (sum x) 45) s46: (+ (sum x) 46) s47: (+ (sum x) 47) s48: (+ (sum x) 48) s49: (+ (sum x) 49) s50: (+ (sum x) 50) s51: (+ (sum x) 51) s52: (+ (sum x) 52) s53: (+ (sum x) 53) s54: (+ (sum x) 54) s55: (+ (sum x) 55) s56: (+ (sum x) 56) s57: (+ (sum x) 57) s58: (+ (sum x) 58) s59: (+ (sum x) 59) s60: (+ (sum x) 60) s61: (+ (sum x) 61) s62: (+ (sum x) 62) s63: (+ (sum x) 63) s64: (+ (sum x) 64) from: (do (set hits (+ hits 10)) t) where: (do (set hits (+ hits 1)) (<= x 2))}))
+hits -- 11
+(count q) -- 1
+(at q 'a) -- (list [1 2])
+(at q 'r) -- [2]
+(at q 's0) -- [3]
+(at q 's64) -- [67]
+(set hits 0)
+(set q (select {a: (first l) r: (count a) s0: (+ (sum x) 0) s1: (+ (sum x) 1) s2: (+ (sum x) 2) s3: (+ (sum x) 3) s4: (+ (sum x) 4) s5: (+ (sum x) 5) s6: (+ (sum x) 6) s7: (+ (sum x) 7) s8: (+ (sum x) 8) s9: (+ (sum x) 9) s10: (+ (sum x) 10) s11: (+ (sum x) 11) s12: (+ (sum x) 12) s13: (+ (sum x) 13) s14: (+ (sum x) 14) s15: (+ (sum x) 15) s16: (+ (sum x) 16) s17: (+ (sum x) 17) s18: (+ (sum x) 18) s19: (+ (sum x) 19) s20: (+ (sum x) 20) s21: (+ (sum x) 21) s22: (+ (sum x) 22) s23: (+ (sum x) 23) s24: (+ (sum x) 24) s25: (+ (sum x) 25) s26: (+ (sum x) 26) s27: (+ (sum x) 27) s28: (+ (sum x) 28) s29: (+ (sum x) 29) s30: (+ (sum x) 30) s31: (+ (sum x) 31) s32: (+ (sum x) 32) s33: (+ (sum x) 33) s34: (+ (sum x) 34) s35: (+ (sum x) 35) s36: (+ (sum x) 36) s37: (+ (sum x) 37) s38: (+ (sum x) 38) s39: (+ (sum x) 39) s40: (+ (sum x) 40) s41: (+ (sum x) 41) s42: (+ (sum x) 42) s43: (+ (sum x) 43) s44: (+ (sum x) 44) s45: (+ (sum x) 45) s46: (+ (sum x) 46) s47: (+ (sum x) 47) s48: (+ (sum x) 48) s49: (+ (sum x) 49) s50: (+ (sum x) 50) s51: (+ (sum x) 51) s52: (+ (sum x) 52) s53: (+ (sum x) 53) s54: (+ (sum x) 54) s55: (+ (sum x) 55) s56: (+ (sum x) 56) s57: (+ (sum x) 57) s58: (+ (sum x) 58) s59: (+ (sum x) 59) s60: (+ (sum x) 60) s61: (+ (sum x) 61) s62: (+ (sum x) 62) s63: (+ (sum x) 63) s64: (+ (sum x) 64) from: (do (set hits (+ hits 10)) t)}))
+hits -- 10
+(count q) -- 1
+(at q 'a) -- (list [1 2])
+(at q 'r) -- [2]
+(at q 's0) -- [6]
+(at q 's64) -- [70]
+(set hits 0)
+(set q (select {a: (first l) r: (count a) s0: (+ (sum x) (max x)) s1: (+ (sum x) (max x)) s2: (+ (sum x) (max x)) s3: (+ (sum x) (max x)) s4: (+ (sum x) (max x)) s5: (+ (sum x) (max x)) s6: (+ (sum x) (max x)) s7: (+ (sum x) (max x)) s8: (+ (sum x) (max x)) s9: (+ (sum x) (max x)) s10: (+ (sum x) (max x)) s11: (+ (sum x) (max x)) s12: (+ (sum x) (max x)) s13: (+ (sum x) (max x)) s14: (+ (sum x) (max x)) s15: (+ (sum x) (max x)) s16: (+ (sum x) (max x)) s17: (+ (sum x) (max x)) s18: (+ (sum x) (max x)) s19: (+ (sum x) (max x)) s20: (+ (sum x) (max x)) s21: (+ (sum x) (max x)) s22: (+ (sum x) (max x)) s23: (+ (sum x) (max x)) s24: (+ (sum x) (max x)) s25: (+ (sum x) (max x)) s26: (+ (sum x) (max x)) s27: (+ (sum x) (max x)) s28: (+ (sum x) (max x)) s29: (+ (sum x) (max x)) s30: (+ (sum x) (max x)) s31: (+ (sum x) (max x)) s32: (+ (sum x) (max x)) from: (do (set hits (+ hits 10)) t) where: (do (set hits (+ hits 1)) (<= x 2))}))
+hits -- 11
+(count q) -- 1
+(at q 'a) -- (list [1 2])
+(at q 'r) -- [2]
+(at q 's0) -- [5]
+(at q 's32) -- [5]
+(set hits 0)
+(set q (select {a: (first l) r: (count a) s0: (+ (sum x) (max x)) s1: (+ (sum x) (max x)) s2: (+ (sum x) (max x)) s3: (+ (sum x) (max x)) s4: (+ (sum x) (max x)) s5: (+ (sum x) (max x)) s6: (+ (sum x) (max x)) s7: (+ (sum x) (max x)) s8: (+ (sum x) (max x)) s9: (+ (sum x) (max x)) s10: (+ (sum x) (max x)) s11: (+ (sum x) (max x)) s12: (+ (sum x) (max x)) s13: (+ (sum x) (max x)) s14: (+ (sum x) (max x)) s15: (+ (sum x) (max x)) s16: (+ (sum x) (max x)) s17: (+ (sum x) (max x)) s18: (+ (sum x) (max x)) s19: (+ (sum x) (max x)) s20: (+ (sum x) (max x)) s21: (+ (sum x) (max x)) s22: (+ (sum x) (max x)) s23: (+ (sum x) (max x)) s24: (+ (sum x) (max x)) s25: (+ (sum x) (max x)) s26: (+ (sum x) (max x)) s27: (+ (sum x) (max x)) s28: (+ (sum x) (max x)) s29: (+ (sum x) (max x)) s30: (+ (sum x) (max x)) s31: (+ (sum x) (max x)) s32: (+ (sum x) (max x)) from: (do (set hits (+ hits 10)) t)}))
+hits -- 10
+(count q) -- 1
+(at q 'a) -- (list [1 2])
+(at q 'r) -- [2]
+(at q 's0) -- [9]
+(at q 's32) -- [9]
+(set hits 0)
+(set q 0)
+;; A scalar alias stays scalar; actual vector arithmetic still spreads.
+(value (select {a: (sum x) r: (count a) s: (+ (sum x) (max x)) from: t})) -- (list [6] [1] [9])
+(value (select {a: (first l) r: (count a) s: (+ a 1) from: t})) -- (list [1 2] [2 2] [2 3])
+(set t 0)

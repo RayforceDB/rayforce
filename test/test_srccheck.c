@@ -32,6 +32,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/wait.h>
+#endif
 
 /* Line number of the first occurrence of any needle (0 if none). */
 static int first_hit(const char* path, const char* const* needles) {
@@ -187,6 +191,588 @@ static test_result_t test_tmp_paths_per_process(void) {
     struct stat st;
     TEST_ASSERT_TRUE(stat(root, &st) == 0 && S_ISDIR(st.st_mode));
     PASS();
+}
+
+#if !defined(_WIN32)
+/* Run this binary as a whole suite, TMPDIR=tmpdir, over the one fixture in
+ * rfl_root, with stdout and stderr in log; RF_TMPWORD_OUT names the file
+ * the fixture appends to.  The exit status, or -1. */
+static int tmpword_run(const char* tmpdir, const char* rfl_root, const char* out,
+                       const char* log, const char* jobs) {
+    const char* argv[] = { test_self_exe(), "--quick", "-f", "tmpword_probe", "-j", jobs, NULL };
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0 || dup2(fd, 1) < 0 || dup2(fd, 2) < 0) _exit(126);
+        if (setenv("TMPDIR", tmpdir, 1) || setenv("RFL_ROOT", rfl_root, 1) ||
+            setenv("RF_TMPWORD_OUT", out, 1)) _exit(126);
+        execv(argv[0], (char* const*)argv);
+        _exit(127);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st);
+}
+
+static bool tmpword_file_has(const char* path, const char* needle) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    return strstr(buf, needle) != NULL;
+}
+
+static bool tmpword_dir_empty(const char* path) {
+    DIR* d = opendir(path);
+    if (!d) return false;
+    int n = 0;
+    for (struct dirent* e; (e = readdir(d)); )
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) n++;
+    closedir(d);
+    return n == 0;
+}
+
+/* Run this binary with --replay file, TMPDIR=tmpdir, over the fixtures in
+ * rfl_root, with stdout and stderr each in a file of its own.  The exit
+ * status, or -1. */
+static int replay_run(const char* tmpdir, const char* rfl_root, const char* file,
+                      const char* out, const char* err) {
+    const char* argv[] = { test_self_exe(), "--replay", file, NULL };
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int o = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        int e = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (o < 0 || e < 0 || dup2(o, 1) < 0 || dup2(e, 2) < 0) _exit(126);
+        if (setenv("TMPDIR", tmpdir, 1) || setenv("RFL_ROOT", rfl_root, 1)) _exit(126);
+        execv(argv[0], (char* const*)argv);
+        _exit(127);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st);
+}
+
+/* The fixtures that ran, in order, one letter each: the result lines
+ * "  rfl/replay_<letter> ..." of a run's stdout. */
+static void replay_ran(const char* out, char* ran, size_t cap) {
+    size_t n = 0;
+    char line[1024];
+    FILE* f = fopen(out, "rb");
+    while (f && fgets(line, sizeof line, f))
+        if (strncmp(line, "  rfl/replay_", 13) == 0 && n + 1 < cap) ran[n++] = line[13];
+    if (f) fclose(f);
+    ran[n] = '\0';
+}
+#endif
+
+/* The root replaces "/tmp" in fixtures' unquoted shell lines, so a TMPDIR
+ * that is not one plain shell word (a blank, a quote, '%', a leading '-')
+ * stops the runner before any fixture runs, with status 2 and a message,
+ * and creates nothing (#2968).  The fixture here only prints its arguments.
+ * A short name runs it serially and in -j workers: the path is one
+ * argument under the worker's own root, and the root is gone at exit. */
+static test_result_t test_tmp_root_one_shell_word(void) {
+#if defined(_WIN32)
+    SKIP("spawns this binary under another TMPDIR: POSIX only");
+#else
+    char base[1024], rfl[1024], fx[1024], out[1024], log[1024], dir[1024], want[1024];
+    TEST_PATHF(base, "%s/tmpword", ray_test_tmp_root());
+    TEST_PATHF(rfl, "%s/rfl", base);
+    TEST_PATHF(out, "%s/argv.out", base);
+    TEST_PATHF(log, "%s/run.log", base);
+    (void)ray_test_rm_rf(base);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(rfl), 0);
+    /* two fixtures, so -j 2 runs them in two workers */
+    for (int i = 0; i < 2; i++) {
+        TEST_PATHF(fx, "%s/tmpword_probe_%d.rfl", rfl, i);
+        FILE* f = fopen(fx, "wb");
+        TEST_ASSERT_TRUE(f != NULL);
+        fputs(";; @requires: posix\n"
+              "(.sys.exec \"printf '<%s>\\n' /tmp/rfl_tmpword >> \\\"$RF_TMPWORD_OUT\\\"\") -- 0\n", f);
+        fclose(f);
+    }
+
+    /* refused: nothing runs, nothing is made under TMPDIR */
+    const char* bad[] = { "has space", "q'uote", "pct%d", "path:~", NULL };
+    for (int i = 0; bad[i]; i++) {
+        TEST_PATHF(dir, "%s/%s", base, bad[i]);
+        TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+        for (int j = 0; j < 2; j++) {
+            int rc = tmpword_run(dir, rfl, out, log, j ? "2" : "1");
+            TEST_ASSERT_FMT(rc == 2, "TMPDIR=\"%s\" -j %d: status %d, want 2", bad[i], j + 1, rc);
+            TEST_ASSERT_FMT(tmpword_file_has(log, "is not supported"),
+                            "TMPDIR=\"%s\": no refusal message", bad[i]);
+            TEST_ASSERT_FMT(access(out, F_OK) != 0, "TMPDIR=\"%s\": a fixture ran", bad[i]);
+            TEST_ASSERT_FMT(tmpword_dir_empty(dir), "TMPDIR=\"%s\": the runner created files", bad[i]);
+        }
+    }
+    /* a leading '-' would read as an option: refused before it is created */
+    int rc = tmpword_run("-tmpword", rfl, out, log, "1");
+    TEST_ASSERT_FMT(rc == 2, "TMPDIR=-tmpword: status %d, want 2", rc);
+    TEST_ASSERT_TRUE(access("-tmpword", F_OK) != 0 && access(out, F_OK) != 0);
+
+    /* A leading tilde can expand even without a colon. */
+    rc = tmpword_run("~", rfl, out, log, "1");
+    TEST_ASSERT_FMT(rc == 2, "TMPDIR=~: status %d, want 2", rc);
+    TEST_ASSERT_TRUE(tmpword_file_has(log, "is not supported"));
+    TEST_ASSERT_TRUE(access("~", F_OK) != 0 && access(out, F_OK) != 0);
+
+    /* A Windows short name (#2981), serial then two workers: each fixture prints one
+     * argument, under the root of the process that ran it */
+    TEST_PATHF(dir, "%s/RUNNER~1", base);
+    TEST_PATHF(want, "<%s/rayforce_t.", dir);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+    for (int j = 0; j < 2; j++) {
+        rc = tmpword_run(dir, rfl, out, log, j ? "2" : "1");
+        TEST_ASSERT_FMT(rc == 0, "RUNNER~1 TMPDIR -j %d: status %d", j + 1, rc);
+        FILE* o = fopen(out, "rb");
+        TEST_ASSERT_TRUE(o != NULL);
+        char line[1100];
+        int n = 0;
+        while (fgets(line, sizeof line, o)) {
+            n++;
+            size_t wl = strlen(want), ll = strlen(line);
+            const char* tail = "/rfl_tmpword>\n";
+            bool ok = strncmp(line, want, wl) == 0 && ll > wl + strlen(tail) &&
+                      strcmp(line + ll - strlen(tail), tail) == 0;
+            for (size_t k = wl; ok && k < ll - strlen(tail); k++) ok = line[k] >= '0' && line[k] <= '9';
+            if (!ok) { fclose(o); TEST_ASSERT_FMT(false, "-j %d printed %s", j + 1, line); }
+        }
+        fclose(o);
+        TEST_ASSERT_FMT(n == 2, "-j %d: %d arguments printed, want 2", j + 1, n);
+        TEST_ASSERT_FMT(tmpword_dir_empty(dir), "-j %d: a scratch root was left behind", j + 1);
+        TEST_ASSERT_EQ_I(unlink(out), 0);
+    }
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(base), 0);
+    PASS();
+#endif
+}
+
+/* Discovery fails after scratch initialization, before any test runs (#3055). */
+static test_result_t test_rfl_root_cleanup(void) {
+#if defined(_WIN32)
+    SKIP("spawns this binary under another RFL_ROOT: POSIX only");
+#else
+    char base[1024], dir[1024], missing[1024], file[1024], empty[1024], log[1024], out[1024];
+    TEST_PATHF(base, "%s/rfl_root_cleanup", ray_test_tmp_root());
+    TEST_PATHF(dir, "%s/tmp", base);
+    TEST_PATHF(log, "%s/run.log", base);
+    TEST_PATHF(out, "%s/probe.out", base);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+    TEST_PATHF(missing, "%s/missing", base);
+    TEST_PATHF(file, "%s/file", base);
+    TEST_PATHF(empty, "%s/empty", base);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(empty), 0);
+    FILE* f = fopen(file, "w");
+    TEST_ASSERT_TRUE(f != NULL);
+    fclose(f);
+
+    const struct { const char* root; const char* error; } cases[] = {
+        { missing, "does not exist or cannot be stat'd" },
+        { file, "is not a directory" },
+        { empty, "contains zero .rfl files" },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const char* root = cases[i].root;
+        for (int j = 0; j < 2; j++) {
+            int rc = tmpword_run(dir, root, out, log, j ? "2" : "1");
+            TEST_ASSERT_FMT(rc == 2, "%s -j %d: status %d, want 2", root, j + 1, rc);
+            TEST_ASSERT_TRUE(tmpword_file_has(log, cases[i].error));
+            TEST_ASSERT_TRUE(!tmpword_file_has(log, " passed"));
+            TEST_ASSERT_FMT(tmpword_dir_empty(dir), "%s -j %d: scratch left behind", root, j + 1);
+        }
+    }
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(base), 0);
+    PASS();
+#endif
+}
+
+/* --replay runs the known names in file order.  A name that matches no test
+ * is printed, makes the replay incomplete and the status 2, unless a test
+ * failed: then 1 (#3052).  The scratch root is gone after every run. */
+static test_result_t test_replay_missing_names(void) {
+#if defined(_WIN32)
+    SKIP("spawns this binary under another TMPDIR: POSIX only");
+#else
+    static const struct {
+        const char* what; const char* names;
+        int rc; const char* ran; const char* missing[3];
+    } cases[] = {
+        { "missing only",        "rfl/gone_1\nrfl/gone_2\n", 2, "", { "rfl/gone_1", "rfl/gone_2" } },
+        { "missing first",       "rfl/gone_1\nrfl/replay_b\nrfl/replay_a\n", 2, "ba", { "rfl/gone_1" } },
+        { "missing middle",      "rfl/replay_b\nrfl/gone_1\nrfl/replay_a\n", 2, "ba", { "rfl/gone_1" } },
+        { "missing last",        "rfl/replay_b\nrfl/replay_a\nrfl/gone_1\n", 2, "ba", { "rfl/gone_1" } },
+        { "missing last, no newline", "rfl/replay_b\nrfl/replay_a\nrfl/gone_1", 2, "ba", { "rfl/gone_1" } },
+        { "failing and missing", "rfl/replay_f\nrfl/replay_a\nrfl/gone_1\n", 1, "fa", { "rfl/gone_1" } },
+        { "failing",             "rfl/replay_f\nrfl/replay_a\n", 1, "fa", { NULL } },
+        { "empty",               "", 0, "", { NULL } },
+        { "blank lines",         "\n\r\n", 0, "", { NULL } },
+        { "valid",               "rfl/replay_b\nrfl/replay_a\n", 0, "ba", { NULL } },
+        { "valid, CRLF",         "rfl/replay_b\r\nrfl/replay_a\r\n", 0, "ba", { NULL } },
+        { "valid, repeated",     "rfl/replay_b\nrfl/replay_a\nrfl/replay_b\n", 0, "bab", { NULL } },
+    };
+    static const struct { const char* name; const char* body; } fixtures[] = {
+        { "replay_a", "(+ 1 1) -- 2\n" },
+        { "replay_b", "(+ 1 2) -- 3\n" },
+        { "replay_f", "(+ 1 2) -- 4\n" },
+    };
+    char base[1024], rfl[1024], dir[1024], file[1024], out[1024], err[1024], want[128], ran[16];
+    TEST_PATHF(base, "%s/replay_missing", ray_test_tmp_root());
+    TEST_PATHF(rfl, "%s/rfl", base);
+    TEST_PATHF(dir, "%s/tmp", base);
+    TEST_PATHF(file, "%s/names", base);
+    TEST_PATHF(out, "%s/out.log", base);
+    TEST_PATHF(err, "%s/err.log", base);
+    (void)ray_test_rm_rf(base);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(rfl), 0);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+    for (size_t i = 0; i < sizeof fixtures / sizeof fixtures[0]; i++) {
+        char fx[1024];
+        TEST_PATHF(fx, "%s/%s.rfl", rfl, fixtures[i].name);
+        FILE* f = fopen(fx, "wb");
+        TEST_ASSERT_TRUE(f != NULL);
+        fputs(fixtures[i].body, f);
+        fclose(f);
+    }
+
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const char* what = cases[i].what;
+        FILE* f = fopen(file, "wb");
+        TEST_ASSERT_TRUE(f != NULL);
+        fputs(cases[i].names, f);
+        fclose(f);
+        int rc = replay_run(dir, rfl, file, out, err);
+        TEST_ASSERT_FMT(rc == cases[i].rc, "%s: status %d, want %d", what, rc, cases[i].rc);
+        replay_ran(out, ran, sizeof ran);
+        TEST_ASSERT_FMT(strcmp(ran, cases[i].ran) == 0, "%s: ran \"%s\", want \"%s\"", what, ran, cases[i].ran);
+        for (int k = 0; cases[i].missing[k]; k++) {
+            snprintf(want, sizeof want, "replay: no test named %s\n", cases[i].missing[k]);
+            TEST_ASSERT_FMT(tmpword_file_has(err, want), "%s: %s not reported", what, cases[i].missing[k]);
+        }
+        TEST_ASSERT_FMT(tmpword_file_has(err, "replay: incomplete") == (cases[i].missing[0] != NULL),
+                        "%s: incomplete replay reported wrongly", what);
+        if (cases[i].rc == 1)
+            TEST_ASSERT_FMT(tmpword_file_has(out, "FAIL") && tmpword_file_has(out, "replay_f.rfl:1"),
+                            "%s: the failure is not shown", what);
+        TEST_ASSERT_FMT(tmpword_dir_empty(dir), "%s: a scratch root was left behind", what);
+    }
+
+    /* More repetitions than registered jobs, then both kinds of failure. */
+    FILE* f = fopen(file, "wb");
+    TEST_ASSERT_TRUE(f != NULL);
+    for (int i = 0; i < 20000; i++) fputs("srccheck/plain_marker_forms\n", f);
+    fputs("rfl/gone_1\nrfl/replay_f\n", f);
+    fclose(f);
+    int rc = replay_run(dir, rfl, file, out, err);
+    TEST_ASSERT_FMT(rc == 1, "long replay: status %d, want 1", rc);
+    TEST_ASSERT_TRUE(tmpword_file_has(err, "replay: no test named rfl/gone_1\n"));
+    TEST_ASSERT_TRUE(tmpword_file_has(err, "replay: incomplete"));
+    /* The failure and summary are well beyond tmpword_file_has's buffer. */
+    f = fopen(out, "rb");
+    TEST_ASSERT_TRUE(f != NULL);
+    int passes = 0, before_failure = -1;
+    bool summary = false;
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        if (strstr(line, "srccheck/plain_marker_forms")) passes++;
+        if (strstr(line, "replay_f.rfl:1")) before_failure = passes;
+        if (strstr(line, "20000 of 20001 passed")) summary = true;
+    }
+    fclose(f);
+    TEST_ASSERT_EQ_I(before_failure, 20000);
+    TEST_ASSERT_TRUE(summary);
+    TEST_ASSERT_TRUE(tmpword_dir_empty(dir));
+
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(base), 0);
+    PASS();
+#endif
+}
+
+static test_result_t test_replay_file_errors(void) {
+#if defined(_WIN32)
+    SKIP("spawns this binary under another TMPDIR: POSIX only");
+#else
+    char base[1024], dir[1024], file[1024], out[1024], err[1024], want[1100];
+    TEST_PATHF(base, "%s/replay_errors", ray_test_tmp_root());
+    TEST_PATHF(dir, "%s/tmp", base);
+    TEST_PATHF(file, "%s/missing", base);
+    TEST_PATHF(out, "%s/out.log", base);
+    TEST_PATHF(err, "%s/err.log", base);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+    char fixture[1024];
+    TEST_PATHF(fixture, "%s/pass.rfl", base);
+    FILE* f = fopen(fixture, "wb");
+    TEST_ASSERT_TRUE(f != NULL);
+    fputs("(+ 1 1) -- 2\n", f);
+    TEST_ASSERT_EQ_I(fclose(f), 0);
+    for (int i = 0; i < 2; i++) {
+        const char* path = i ? file : base;
+        int rc = replay_run(dir, base, path, out, err);
+        TEST_ASSERT_FMT(rc == 2, "%s: status %d, want 2", path, rc);
+        snprintf(want, sizeof want, "cannot %s %s", i ? "open" : "read", path);
+        TEST_ASSERT_TRUE(tmpword_file_has(err, want));
+        TEST_ASSERT_TRUE(!tmpword_file_has(out, " passed"));
+        TEST_ASSERT_TRUE(tmpword_dir_empty(dir));
+    }
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(base), 0);
+    PASS();
+#endif
+}
+
+/* Cheap doubles of large/ tests: the runner gates them like the real ones
+ * (--allow-large, -f large/, --quick) and lists them only under
+ * RAY_TEST_LARGE_STANDIN, which srccheck/replay_allow_large sets. */
+static test_result_t test_large_standin_pass(void) { PASS(); }
+static test_result_t test_large_standin_fail(void) { FAIL("large/ stand-in fails on purpose"); }
+
+const test_entry_t large_standin_entries[] = {
+    { "large/standin_pass", test_large_standin_pass, NULL, NULL },
+    { "large/standin_fail", test_large_standin_fail, NULL, NULL },
+    { NULL, NULL, NULL, NULL },
+};
+
+#if !defined(_WIN32)
+/* Run args (argv[0] included) with TMPDIR=tmpdir, RFL_ROOT=rfl_root and
+ * the large/ stand-ins listed, stdout and stderr each in a file of its own.
+ * The exit status, or -1. */
+static int large_run(const char* tmpdir, const char* rfl_root, const char* const* args,
+                     const char* out, const char* err) {
+    fflush(stdout); fflush(stderr);
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int o = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        int e = open(err, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (o < 0 || e < 0 || dup2(o, 1) < 0 || dup2(e, 2) < 0) _exit(126);
+        if (setenv("TMPDIR", tmpdir, 1) || setenv("RFL_ROOT", rfl_root, 1) ||
+            setenv("RAY_TEST_LARGE_STANDIN", "1", 1)) _exit(126);
+        execv(args[0], (char* const*)args);
+        _exit(127);
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st);
+}
+
+/* The tests a run's stdout shows a result for, in order, one letter each:
+ * P and F for large/standin_pass and _fail, <x> for rfl/replay_<x>, and
+ * '?' for any other test (a real large/ one included). */
+static void large_ran(const char* out, char* ran, size_t cap) {
+    size_t n = 0;
+    char line[1024];
+    FILE* f = fopen(out, "rb");
+    while (f && fgets(line, sizeof line, f)) {
+        if (strncmp(line, "  ", 2) != 0 || line[2] == ' ' || n + 1 >= cap) continue;
+        const char* name = line + 2;
+        if (strncmp(name, "large/standin_pass ", 19) == 0)      ran[n++] = 'P';
+        else if (strncmp(name, "large/standin_fail ", 19) == 0) ran[n++] = 'F';
+        else if (strncmp(name, "rfl/replay_", 11) == 0)         ran[n++] = name[11];
+        else                                                    ran[n++] = '?';
+    }
+    if (f) fclose(f);
+    ran[n] = '\0';
+}
+
+/* How many times needle occurs in the file (its first 8 KiB). */
+static int large_count(const char* path, const char* needle) {
+    char buf[8192];
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t len = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[len] = '\0';
+    int n = 0;
+    for (const char* p = buf; (p = strstr(p, needle)); p += strlen(needle)) n++;
+    return n;
+}
+
+/* The reproduce command a -j run printed, split at blanks into words
+ * (stored in buf); how many, or 0 if it printed none. */
+static int large_reproduce(const char* out, char* buf, size_t cap, char** words, int max) {
+    FILE* f = fopen(out, "rb");
+    if (!f) return 0;
+    bool next = false;
+    int n = 0;
+    while (fgets(buf, (int)cap, f)) {
+        if (!next) { next = strstr(buf, "to reproduce") != NULL; continue; }
+        buf[strcspn(buf, "\r\n")] = '\0';
+        for (char* w = strtok(buf, " "); w && n < max - 1; w = strtok(NULL, " ")) words[n++] = w;
+        break;
+    }
+    fclose(f);
+    words[n] = NULL;
+    return n;
+}
+#endif
+
+/* large/ tests need several GiB, so only a filter starting with large/
+ * lists them: not other filters, --quick or a plain --replay, where a
+ * large/ name is reported missing, with a hint.  --replay with
+ * --allow-large lists them too and keeps the named ones, in order and with
+ * repetitions; -j prints that flag for a history that holds one, and the
+ * printed command reproduces the failure (#3056).  Doubles only here: a
+ * real large/ test showing up fails this. */
+static test_result_t test_replay_allow_large(void) {
+#if defined(_WIN32)
+    SKIP("spawns this binary under another TMPDIR: POSIX only");
+#else
+    static const struct { const char* name; const char* body; } fixtures[] = {
+        { "replay_a", "(+ 1 1) -- 2\n" },
+        { "replay_b", "(+ 1 2) -- 3\n" },
+        { "replay_f", "(+ 1 2) -- 4\n" },
+    };
+    char base[1024], rfl[1024], dir[1024], file[1024], out[1024], err[1024], ran[64];
+    TEST_PATHF(base, "%s/replay_large", ray_test_tmp_root());
+    TEST_PATHF(rfl, "%s/rfl", base);
+    TEST_PATHF(dir, "%s/tmp", base);
+    TEST_PATHF(file, "%s/names", base);
+    TEST_PATHF(out, "%s/out.log", base);
+    TEST_PATHF(err, "%s/err.log", base);
+    (void)ray_test_rm_rf(base);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(rfl), 0);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+    for (size_t i = 0; i < sizeof fixtures / sizeof fixtures[0]; i++) {
+        char fx[1024];
+        TEST_PATHF(fx, "%s/%s.rfl", rfl, fixtures[i].name);
+        FILE* f = fopen(fx, "wb");
+        TEST_ASSERT_TRUE(f != NULL);
+        fputs(fixtures[i].body, f);
+        fclose(f);
+    }
+    const char* self = test_self_exe();
+    static const char* const hint = "add --allow-large";
+
+    /* Selection without --replay: only a large/ filter lists the doubles. */
+    static const struct { const char* what; const char* args[6]; int rc; const char* ran; } sel[] = {
+        { "other filter",       { "-f", "standin_", NULL }, 0, "" },
+        { "quick",              { "--quick", "-f", "large/standin_pass", NULL }, 0, "" },
+        { "direct",             { "-f", "large/standin_pass", NULL }, 0, "P" },
+        { "allow-large alone",  { "--allow-large", "-f", "large/standin_pass", NULL }, 2, "" },
+    };
+    for (size_t i = 0; i < sizeof sel / sizeof sel[0]; i++) {
+        const char* args[8] = { self };
+        for (int k = 0; sel[i].args[k]; k++) args[k + 1] = sel[i].args[k];
+        int rc = large_run(dir, rfl, args, out, err);
+        TEST_ASSERT_FMT(rc == sel[i].rc, "%s: status %d, want %d", sel[i].what, rc, sel[i].rc);
+        large_ran(out, ran, sizeof ran);
+        TEST_ASSERT_FMT(strcmp(ran, sel[i].ran) == 0, "%s: ran \"%s\", want \"%s\"",
+                        sel[i].what, ran, sel[i].ran);
+        TEST_ASSERT_FMT(tmpword_dir_empty(dir), "%s: a scratch root was left behind", sel[i].what);
+    }
+    TEST_ASSERT_TRUE(tmpword_file_has(err, "--allow-large only goes with --replay"));
+
+#define NUL_NAMES "large/standin_pass\0junk\nrfl/replay_f\nrfl/replay_\0a"
+    /* Replay, plain and with --allow-large.  pad zeros go before names
+     * (len bytes of it if len, for a NUL); bad is how many entries are
+     * malformed: a line past the 699-byte buffer or with a NUL or CR in it,
+     * reported once each, with no part of it matched as a name. */
+    static const struct {
+        const char* what; bool allow; const char* names; int rc; const char* ran;
+        const char* missing; bool hint; int pad; size_t len; int bad;
+    } rep[] = {
+        { "plain, ordinary",    false, "rfl/replay_b\nrfl/replay_a\n", 0, "ba", NULL, false, 0, 0, 0 },
+        { "plain, large",       false, "rfl/replay_a\nlarge/standin_pass\nrfl/replay_b\n", 2, "ab",
+          "large/standin_pass", true, 0, 0, 0 },
+        { "plain, large failing", false, "large/standin_fail\nrfl/replay_f\n", 1, "f",
+          "large/standin_fail", true, 0, 0, 0 },
+        { "allowed, mixed",     true, "large/standin_pass\nrfl/replay_a\nlarge/standin_pass\nrfl/replay_b\n",
+          0, "PaPb", NULL, false, 0, 0, 0 },
+        { "allowed, failing",   true, "rfl/replay_b\nlarge/standin_fail\nlarge/standin_pass\n", 1, "bFP",
+          NULL, false, 0, 0, 0 },
+        { "allowed, ordinary",  true, "rfl/replay_a\nrfl/replay_a\n", 0, "aa", NULL, false, 0, 0, 0 },
+        { "allowed, missing",   true, "rfl/replay_a\nlarge/gone\n", 2, "a", "large/gone", false, 0, 0, 0 },
+        { "allowed, failing and missing", true, "large/gone\nrfl/replay_f\n", 1, "f", "large/gone", false,
+          0, 0, 0 },
+        { "allowed, CRLF and unended", true, "large/standin_pass\r\nrfl/replay_a\r\n\r\nlarge/standin_pass",
+          0, "PaP", NULL, false, 0, 0, 0 },
+        { "allowed, longest name", true, "\nrfl/replay_a\n", 2, "a", NULL, false, 699, 0, 0 },
+        { "allowed, longest name, CRLF", true, "\r\nrfl/replay_a\r\n", 2, "a", NULL, false, 699, 0, 0 },
+        { "allowed, 700 bytes", true, "\nrfl/replay_a\n", 2, "a", NULL, false, 700, 0, 1 },
+        { "allowed, 700 bytes, CRLF", true, "\r\nrfl/replay_a\r\n", 2, "a", NULL, false, 700, 0, 1 },
+        { "allowed, too long",  true, "large/standin_fail\nrfl/replay_a\n", 2, "a", NULL, false, 699, 0, 1 },
+        { "allowed, too long, failing", true, "large/standin_pass\nrfl/replay_f\n", 1, "f", NULL, false,
+          1500, 0, 1 },
+        { "plain, too long",    false, "large/standin_fail\nrfl/replay_a\n", 2, "a", NULL, false, 699, 0, 1 },
+        { "allowed, CR inside", true, "large/standin_pass\rjunk\nlarge/standin_fail\r\r\nrfl/replay_a\n",
+          2, "a", NULL, false, 0, 0, 2 },
+        { "allowed, CR at end, failing", true, "rfl/replay_a\nlarge/standin_fail\r", 2, "a", NULL, false,
+          0, 0, 1 },
+        { "allowed, CR at end, passing", true, "rfl/replay_a\nlarge/standin_pass\r", 2, "a", NULL, false,
+          0, 0, 1 },
+        { "allowed, NUL inside", true, NUL_NAMES, 1, "f", NULL, false, 0, sizeof NUL_NAMES - 1, 2 },
+    };
+    for (size_t i = 0; i < sizeof rep / sizeof rep[0]; i++) {
+        const char* what = rep[i].what;
+        FILE* f = fopen(file, "wb");
+        TEST_ASSERT_TRUE(f != NULL);
+        for (int k = 0; k < rep[i].pad; k++) fputc('0', f);
+        fwrite(rep[i].names, 1, rep[i].len ? rep[i].len : strlen(rep[i].names), f);
+        fclose(f);
+        const char* args[] = { self, rep[i].allow ? "--allow-large" : "--replay",
+                               rep[i].allow ? "--replay" : file, rep[i].allow ? file : NULL, NULL };
+        int rc = large_run(dir, rfl, args, out, err);
+        TEST_ASSERT_FMT(rc == rep[i].rc, "%s: status %d, want %d", what, rc, rep[i].rc);
+        large_ran(out, ran, sizeof ran);
+        TEST_ASSERT_FMT(strcmp(ran, rep[i].ran) == 0, "%s: ran \"%s\", want \"%s\"", what, ran, rep[i].ran);
+        if (rep[i].missing) {
+            char want[128];
+            snprintf(want, sizeof want, "replay: no test named %s\n", rep[i].missing);
+            TEST_ASSERT_FMT(tmpword_file_has(err, want), "%s: %s not reported", what, rep[i].missing);
+        }
+        if (rep[i].pad == 699 && !rep[i].bad)
+            TEST_ASSERT_FMT(tmpword_file_has(err, "replay: no test named 000"),
+                            "%s: the 699-byte name is not reported", what);
+        int bad = large_count(err, "replay: malformed entry on line ");
+        TEST_ASSERT_FMT(bad == rep[i].bad, "%s: %d malformed entries reported, want %d",
+                        what, bad, rep[i].bad);
+        TEST_ASSERT_FMT(tmpword_file_has(err, "replay: incomplete") ==
+                        (rep[i].missing != NULL || rep[i].pad || rep[i].bad),
+                        "%s: incomplete replay reported wrongly", what);
+        TEST_ASSERT_FMT(tmpword_file_has(err, hint) == rep[i].hint, "%s: hint shown wrongly", what);
+        if (rep[i].rc == 1)
+            TEST_ASSERT_FMT(tmpword_file_has(out, "FAIL"), "%s: the failure is not shown", what);
+        TEST_ASSERT_FMT(tmpword_dir_empty(dir), "%s: a scratch root was left behind", what);
+    }
+#undef NUL_NAMES
+
+    /* A -j failure prints a command that reproduces it in one process; the
+     * flag only for a history with a large/ test in it. */
+    static const struct { const char* what; const char* filter; bool allow; char last; } par[] = {
+        { "large",    "large/standin_", true,  'F' },
+        { "ordinary", "rfl/replay_",    false, 'f' },
+    };
+    for (size_t i = 0; i < sizeof par / sizeof par[0]; i++) {
+        const char* what = par[i].what;
+        const char* args[] = { self, "-j", "2", "-f", par[i].filter, NULL };
+        int rc = large_run(dir, rfl, args, out, err);
+        TEST_ASSERT_FMT(rc == 1, "%s -j: status %d, want 1", what, rc);
+        char line[2048], *words[8];
+        int nw = large_reproduce(out, line, sizeof line, words, 8);
+        TEST_ASSERT_FMT(nw == (par[i].allow ? 4 : 3), "%s: reproduce command has %d words", what, nw);
+        TEST_ASSERT_FMT(strcmp(words[nw - 2], "--replay") == 0, "%s: no --replay", what);
+        TEST_ASSERT_FMT(!par[i].allow || strcmp(words[1], "--allow-large") == 0,
+                        "%s: no --allow-large", what);
+        char path[1024];
+        TEST_PATHF(path, "%s", words[nw - 1]);
+        rc = large_run(dir, rfl, (const char* const*)words, out, err);
+        TEST_ASSERT_FMT(rc == 1, "%s replay: status %d, want 1", what, rc);
+        large_ran(out, ran, sizeof ran);
+        size_t n = strlen(ran);
+        TEST_ASSERT_FMT(n > 0 && ran[n - 1] == par[i].last && !strchr(ran, '?'),
+                        "%s replay: ran \"%s\"", what, ran);
+        TEST_ASSERT_FMT(!tmpword_file_has(err, "replay: incomplete"), "%s replay: incomplete", what);
+        TEST_ASSERT_EQ_I(unlink(path), 0);
+    }
+
+    TEST_ASSERT_EQ_I(ray_test_rm_rf(base), 0);
+    PASS();
+#endif
 }
 
 /* P2: every request for a bound source's plain column is either guarded to
@@ -727,6 +1313,11 @@ const test_entry_t srccheck_entries[] = {
     { "srccheck/materializer_attach", test_materializer_attach, NULL, NULL },
     { "srccheck/cols_inplace_plain", test_cols_inplace_plain, NULL, NULL },
     { "srccheck/tmp_paths_per_process", test_tmp_paths_per_process, NULL, NULL },
+    { "srccheck/tmp_root_one_shell_word", test_tmp_root_one_shell_word, NULL, NULL },
+    { "srccheck/rfl_root_cleanup", test_rfl_root_cleanup, NULL, NULL },
+    { "srccheck/replay_file_errors", test_replay_file_errors, NULL, NULL },
+    { "srccheck/replay_missing_names", test_replay_missing_names, NULL, NULL },
+    { "srccheck/replay_allow_large", test_replay_allow_large, NULL, NULL },
     { "srccheck/plain_requests_marked",      test_plain_requests_marked,      NULL, NULL },
     { "srccheck/plain_marker_forms",         test_plain_marker_forms,         NULL, NULL },
     { "srccheck/no_table_decode_or_return",  test_no_table_decode_or_return,  NULL, NULL },

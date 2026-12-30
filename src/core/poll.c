@@ -57,24 +57,27 @@ void ray_poll_set_restricted(ray_poll_t* poll, bool restricted)
     if (poll) poll->restricted = restricted;
 }
 
+/* A password into `secret` (zeroed first), or none for NULL; one past
+ * RAY_POLL_PASSWORD_MAX can never be sent, and a prefix must not stand in
+ * for it: *unmatchable is set, authentication stays required and nothing
+ * matches. */
+static void auth_store(char secret[256], bool* unmatchable, const char* password)
+{
+    memset(secret, 0, 256);
+    *unmatchable = false;
+    if (!password) return;
+    size_t n = strlen(password);
+    if (n > RAY_POLL_PASSWORD_MAX) *unmatchable = true;
+    else memcpy(secret, password, n);
+}
+
 /* A poll has one optional password and an evaluation role. Native IPC and
  * embedders with another wire protocol must use this same verifier rather
  * than grow subtly different password rules. */
 void ray_poll_auth_set(ray_poll_t* poll, const char* password, bool restricted)
 {
     if (!poll) return;
-    memset(poll->auth_secret, 0, sizeof(poll->auth_secret));
-    poll->auth_unmatchable = false;
-    if (password) {
-        size_t n = strlen(password);
-        if (n > RAY_POLL_PASSWORD_MAX) {
-            /* No client can send it, and a prefix must not stand in for
-             * it: authentication stays required and nothing matches. */
-            poll->auth_unmatchable = true;
-        } else {
-            memcpy(poll->auth_secret, password, n);
-        }
-    }
+    auth_store(poll->auth_secret, &poll->auth_unmatchable, password);
     poll->restricted = restricted;
 }
 
@@ -82,11 +85,11 @@ void ray_poll_auth_set(ray_poll_t* poll, const char* password, bool restricted)
  * NUL included. Compare a fixed-size zero-padded buffer, as the native path
  * has always done, and the two lengths with it: no password-length-dependent
  * timing or secret output, and only the exact password matches. */
-bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, size_t len)
+static bool auth_match(const char secret[256], bool unmatchable,
+                       const uint8_t* credentials, size_t len)
 {
-    if (!poll) return true;
-    if (poll->auth_unmatchable) return false;
-    if (poll->auth_secret[0] == '\0') return true;
+    if (unmatchable) return false;
+    if (secret[0] == '\0') return true;
     if (!credentials || len == 0) return false;
     const uint8_t* colon = memchr(credentials, ':', len);
     const uint8_t* password = colon ? colon + 1 : credentials;
@@ -98,7 +101,7 @@ bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, siz
     uint8_t supplied[256] = {0};
     memcpy(supplied, password, n);
     const volatile uint8_t* a = supplied;
-    const volatile uint8_t* b = (const volatile uint8_t*)poll->auth_secret;
+    const volatile uint8_t* b = (const volatile uint8_t*)secret;
     /* Over the whole fixed buffer, the bytes and the lengths both: a
      * password with NULs after the secret's bytes (zero padding alone
      * would match them) has another length and is refused.  The secret's
@@ -118,6 +121,12 @@ bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, siz
     return different == 0;
 }
 
+bool ray_poll_auth_check(const ray_poll_t* poll, const uint8_t* credentials, size_t len)
+{
+    if (!poll) return true;
+    return auth_match(poll->auth_secret, poll->auth_unmatchable, credentials, len);
+}
+
 bool ray_poll_auth_required(const ray_poll_t* poll)
 {
     return poll && (poll->auth_secret[0] != '\0' || poll->auth_unmatchable);
@@ -126,6 +135,95 @@ bool ray_poll_auth_required(const ray_poll_t* poll)
 bool ray_poll_auth_restricted(const ray_poll_t* poll)
 {
     return poll && poll->restricted;
+}
+
+/* ===== Per-listener authentication ===== */
+
+void ray_poll_auth_release(ray_poll_auth_t* a)
+{
+    if (!a || --a->rc > 0) return;
+    ray_wipe_secret("listener auth_secret", a->secret, sizeof a->secret);
+    ray_sys_free(a);
+}
+
+bool ray_poll_auth_obj_required(const ray_poll_auth_t* a)
+{
+    return a->secret[0] != '\0' || a->unmatchable;
+}
+
+bool ray_poll_auth_obj_check(const ray_poll_auth_t* a, const uint8_t* credentials, size_t len)
+{
+    return auth_match(a->secret, a->unmatchable, credentials, len);
+}
+
+ray_poll_auth_t* ray_poll_auth_for_accept(const ray_selector_t* listener, bool* refuse)
+{
+    *refuse = listener && listener->auth_refuse;
+    if (!listener || !listener->auth) return NULL;
+    listener->auth->rc++;
+    return listener->auth;
+}
+
+/* The listener `id` names, as ray_poll_listener_port finds it: a TCP
+ * listener of poll that is not being closed and carries the listener mark
+ * ray_ipc_listen_at sets (rayforce.h offers no other way to set it). */
+static ray_selector_t* listener_sel(const ray_poll_t* poll, int64_t id)
+{
+    ray_selector_t* sel = ray_poll_get((ray_poll_t*)poll, id);
+    if (!sel || sel->closing || sel->type != RAY_SEL_SOCKET || !sel->listener) return NULL;
+    return sel;
+}
+
+ray_err_t ray_poll_listener_auth_set(ray_poll_t* poll, int64_t listener_id,
+                                     const char* password, bool restricted)
+{
+    ray_selector_t* sel = listener_sel(poll, listener_id);
+    if (!sel) return RAY_ERR_DOMAIN;
+    ray_poll_auth_t* a = (ray_poll_auth_t*)ray_sys_alloc(sizeof *a);
+    if (!a) {
+        /* The setting asked for is not in force, and the one before may be
+         * weaker: refuse every login on this listener instead. */
+        ray_poll_auth_release(sel->auth);
+        sel->auth = NULL;
+        sel->auth_refuse = true;
+        return RAY_ERR_OOM;
+    }
+    a->rc = 1;
+    a->restricted = restricted;
+    auth_store(a->secret, &a->unmatchable, password);
+    /* Connections accepted before keep the reference they took. */
+    ray_poll_auth_release(sel->auth);
+    sel->auth = a;
+    sel->auth_refuse = false;
+    return a->unmatchable ? RAY_ERR_LIMIT : RAY_OK;
+}
+
+bool ray_poll_listener_auth_required(const ray_poll_t* poll, int64_t listener_id)
+{
+    const ray_selector_t* sel = listener_sel(poll, listener_id);
+    if (!sel) return true;                  /* no such listener: fails closed */
+    if (sel->auth_refuse) return true;
+    if (sel->auth) return ray_poll_auth_obj_required(sel->auth);
+    return ray_poll_auth_required(poll);
+}
+
+bool ray_poll_listener_auth_check(const ray_poll_t* poll, int64_t listener_id,
+                                  const uint8_t* credentials, size_t len)
+{
+    const ray_selector_t* sel = listener_sel(poll, listener_id);
+    if (!sel) return false;                 /* no such listener: fails closed */
+    if (sel->auth_refuse) return false;
+    if (sel->auth) return ray_poll_auth_obj_check(sel->auth, credentials, len);
+    return ray_poll_auth_check(poll, credentials, len);
+}
+
+bool ray_poll_listener_restricted(const ray_poll_t* poll, int64_t listener_id)
+{
+    const ray_selector_t* sel = listener_sel(poll, listener_id);
+    if (!sel) return true;                  /* no such listener: fails closed */
+    if (sel->auth_refuse) return true;
+    if (sel->auth) return sel->auth->restricted;
+    return ray_poll_auth_restricted(poll);
 }
 
 ray_selector_t* ray_poll_get(ray_poll_t* poll, int64_t id)
@@ -141,6 +239,11 @@ ray_selector_t* ray_poll_still(ray_poll_t* poll, int64_t id, uint64_t serial)
 {
     ray_selector_t* sel = ray_poll_get(poll, id);
     return sel && sel->serial == serial ? sel : NULL;
+}
+
+bool ray_poll_hangup_spared(const ray_selector_t* sel, bool fault)
+{
+    return sel && sel->rx_paused && !fault;
 }
 
 uint64_t ray_poll_next_serial(void)
@@ -171,6 +274,7 @@ void ray_poll_close_end(ray_poll_t* poll, ray_selector_t* sel)
     if (poll->n_live > 0) poll->n_live--;
     if (sel->rx.buf) ray_poll_buf_free(sel->rx.buf);
     ray_poll_buf_free(sel->tx.buf);
+    ray_poll_auth_release(sel->auth);
     ray_sys_free(sel);
 }
 
@@ -188,6 +292,8 @@ void ray_poll_empty(ray_poll_t* poll)
     /* A close hook may open connections: the first pass closes what was
      * there, the second the rest, with the hooks off. */
     poll->round++;
+    bool was = poll->emptying;
+    poll->emptying = true;
     for (int pass = 0; pass < 2; pass++) {
         poll->hooks_off = pass > 0;
         uint32_t n = poll->n_sels;
@@ -198,8 +304,10 @@ void ray_poll_empty(ray_poll_t* poll)
             }
     }
     poll->hooks_off = false;
+    poll->emptying = was;
     ray_timers_destroy((ray_timers_t*)poll->timers);
     poll->timers = NULL;
+    poll->cb_timer = 0;   /* its id went with the heap */
     ray_mcast_destroy((ray_mcast_t*)poll->mcast);
     poll->mcast = NULL;
 }
@@ -212,8 +320,10 @@ void ray_poll_detach(const ray_poll_t* poll)
 void ray_poll_drain_timers(ray_poll_t* poll)
 {
     if (!poll) return;
-    while (poll->code < 0 && poll->timers &&
-           ray_timers_next_deadline_ms((ray_timers_t*)poll->timers) != INT64_MAX) {
+    while (poll->code < 0 &&
+           (poll->cb_pending > 0 ||
+            (poll->timers &&
+             ray_timers_next_deadline_ms((ray_timers_t*)poll->timers) != INT64_MAX))) {
         /* One bounded pass: wakes for the next deadline (the loop trims
          * the wait to it) or for any selector event, fires what is due. */
         if (ray_poll_run_for(poll, 1000) < 0) break;
@@ -232,6 +342,11 @@ ray_poll_buf_t* ray_poll_buf_new(int64_t size)
     buf->data   = buf->storage;
     buf->frame  = NULL;
     return buf;
+}
+
+bool ray_poll_tx_expired(const ray_selector_t* sel, const ray_poll_buf_t* buf)
+{
+    return buf == sel->tx.timed && ray_time_now_ms() >= sel->tx.timed_until;
 }
 
 void ray_poll_buf_free(ray_poll_buf_t* buf)
@@ -329,7 +444,18 @@ static void sel_fail(ray_poll_t* poll, ray_selector_t* sel)
     else ray_poll_deregister(poll, sel->id);
 }
 
-int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
+/* The receive phases `sel` has had in this pass of the loop. */
+static int64_t rx_used_now(ray_poll_t* poll, ray_selector_t* sel)
+{
+    if (sel->rx_round != poll->round) {
+        sel->rx_round = poll->round;
+        sel->rx_used  = 0;
+    }
+    return sel->rx_used;
+}
+
+/* ray_poll_serve_rx with a turn of `limit` phases. */
+static int serve_rx(ray_poll_t* poll, int64_t id, int64_t limit)
 {
     /* Loop: read data → call read_fn → if state advanced, read more.
      * Handles multi-phase protocols (handshake → header → payload)
@@ -337,9 +463,16 @@ int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
     ray_selector_t* sel = ray_poll_get(poll, id);
     if (!sel) return -1;
     const uint64_t serial = sel->serial;
+    (void)rx_used_now(poll, sel);
     sel->rx_cut = false;
-    for (int turn = 0;; turn++) {
-        if (turn >= RAY_POLL_RX_TURN) { sel->rx_cut = true; return 1; }
+    for (int64_t turn = 0;; turn++) {
+        /* Paused (a deferred reply is outstanding, ray_poll_rx_pause): its
+         * next frame waits in the socket until the owner resumes it. */
+        if (sel->rx_paused) return 0;
+        if (turn >= limit) {
+            sel->rx_cut = true;
+            return 1;
+        }
         if (sel->rx.buf && (sel->rx.recv_fn || sel->xport)) {
             while (sel->rx.buf->offset < sel->rx.buf->size) {
                 int64_t nr = ray_poll_sel_recv(sel,
@@ -363,6 +496,7 @@ int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
 
         /* Call read_fn — may advance state and request a new buffer */
         if (!sel->rx.read_fn) return 0;
+        sel->rx_used++;   /* rx_round is this pass: set above, and a pass ends in no read_fn */
         ray_t* obj = sel->rx.read_fn(poll, sel);
 
         /* Re-validate: read_fn may have deregistered this selector */
@@ -381,6 +515,23 @@ int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
         /* The buffer already holds enough for the next phase: loop; else
          * try reading more (may EAGAIN → done for now). */
     }
+}
+
+int ray_poll_serve_rx(ray_poll_t* poll, int64_t id)
+{
+    return serve_rx(poll, id, RAY_POLL_RX_TURN);
+}
+
+int ray_poll_serve_rx_left(ray_poll_t* poll, int64_t id)
+{
+    ray_selector_t* sel = ray_poll_get(poll, id);
+    if (!sel) return -1;
+    int64_t left = RAY_POLL_RX_TURN - rx_used_now(poll, sel);
+    if (left <= 0) {
+        sel->rx_cut = true;
+        return 1;
+    }
+    return serve_rx(poll, id, left);
 }
 
 void ray_poll_finish_turns(ray_poll_t* poll)
@@ -456,27 +607,38 @@ int ray_poll_tx_flush(ray_poll_t* poll, ray_selector_t* sel)
 {
     if (!poll || !sel || (!sel->tx.send_fn && !sel->xport)) return -1;
 
+    const int64_t before = sel->tx.queued_bytes;
     while (sel->tx.buf) {
         ray_poll_buf_t* buf = sel->tx.buf;
+        /* a frame past its deadline is where the queue stops, as at a full
+         * socket, before it or between two short writes of it: its owner's
+         * timer, due too, ends the connection */
+        bool stop = false;
         while (buf->offset < buf->size) {
+            if (ray_poll_tx_expired(sel, buf)) { stop = true; break; }
             int64_t nw = ray_poll_sel_send(sel,
                 buf->data + buf->offset,
                 buf->size - buf->offset);
             if (nw < 0) {
                 if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK)
-                    return 0;
-                return -1;
+                if (errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+                stop = true;
+                break;
             }
             if (nw == 0) return -1;
             buf->offset += nw;
             sel->tx.queued_bytes -= nw;
+        }
+        if (stop) {
+            if (sel->tx_room_fn && sel->tx.queued_bytes < before) sel->tx_room_fn(poll, sel);
+            return 0;
         }
 
         ray_poll_tx_pop(sel);
     }
 
     ray_poll_tx_cancel(poll, sel);
+    if (sel->tx_room_fn) sel->tx_room_fn(poll, sel);
     return 1;
 }
 
@@ -484,6 +646,7 @@ void ray_poll_tx_pop(ray_selector_t* sel)
 {
     ray_poll_buf_t* buf = sel->tx.buf;
     sel->tx.buf = buf->next;
+    if (buf == sel->tx.timed) sel->tx.timed = NULL;
     sel->tx.queued_bytes -= buf->size - buf->offset;
     sel->tx.queued_frames--;
     buf->next = NULL;
