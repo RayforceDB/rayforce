@@ -84,3 +84,30 @@
 (type (r (select {r: (if (in [9] v) 2.5 v) from: O}))) -- 'I64
 ;; with the column on its left it is a test per row
 (type (r (select {r: (if (in v [9]) 2.5 v) from: O}))) -- 'F64
+
+;; over one row the arm not taken is not run: its length does not set the
+;; rows, whichever arm it is, and it allocates nothing
+(r (select {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) v) from: O})) -- [4.0]
+(r (select {r: (if (> v 9) (+ 0.5 (sums [1 2 3])) v) from: O})) -- [4.0]
+(r (select {r: (if (< v 9) v (+ 0.5 (lag [1 2 3]))) from: O})) -- [4.0]
+(r (select {r: (if (> v 9) (+ v (lag [1 2 3])) i) from: O})) -- [5]
+(type (r (select {r: (if (> v 9) (+ v (lag [1 2 3])) i) from: O}))) -- 'I64
+(r (select {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) (+ v 1)) from: O})) -- [5.0]
+(r (select {r: (sum (if (> v 9) (+ 0.5 (lag [1 2 3])) v)) from: O})) -- [4.0]
+(r (select {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) v) from: T where: (== v 3)})) -- [3.0]
+(r (update {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) v) from: O})) -- [4.0]
+(r (update {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) v) from: T by: v})) -- [1.0 2.0 3.0 4.0]
+(select {n: (count v) from: O by: {k: (if (> v 9) (+ 0.5 (lag [1 2 3])) v)}}) -- (table [k n] (list [4.0] [1]))
+(set L (fn [x] (if (> x 9) (+ 0.5 (lag [1 2 3])) x)))
+(r (select {r: (L v) from: O})) -- [4.0]
+(r (update {r: (L v) from: O})) -- [4.0]
+;; an integer null is the F64 null, and an arm that is taken still raises
+(r (select {r: (if (> i 9) (+ 0.5 (lag [1 2 3])) i) from: (table [i] (list (as 'I32 [0Nl])))})) -- [0Nf]
+(r (select {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) (+ v "a")) from: O})) !- type
+(set bytes (fn [m] (at m 'allocated-bytes)))
+(set A (til 16))
+(set M (til 1000000))
+(set _a (bytes (.mem.ts (select {r: (if (> v 9) (+ 0.5 A) v) from: O}))))
+(- (bytes (.mem.ts (select {r: (if (> v 9) (+ 0.5 M) v) from: O}))) _a) -- 0
+(set _a (bytes (.mem.ts (select {r: (if (< v 9) i (+ v (lag A))) from: O}))))
+(- (bytes (.mem.ts (select {r: (if (< v 9) i (+ v (lag M))) from: O}))) _a) -- 0
