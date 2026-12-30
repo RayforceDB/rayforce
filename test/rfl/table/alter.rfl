@@ -16,6 +16,16 @@
 (set L (list 10 20 30 40 50)) (alter 'L remove 2) L -- (list 10 20 40 50)
 (set L (list 10 20 30 40 50)) (alter 'L remove [1 3]) L -- (list 10 30 50)
 (set L (list 'a 'b 'c)) (alter 'L remove 0) L -- (list 'b 'c)
+;; a repeated index removes its position once (#3474): the new list is sized
+;; by the positions kept, so it is neither too small for the copy (which wrote
+;; past it, corrupting the heap the next allocations use) nor negative in size
+(set L (as 'LIST (map (fn [i] (format "s%" i)) (til 300)))) (alter 'L remove (* 0 (til 256))) (count L) -- 299
+(set K (as 'LIST (map (fn [i] (format "t%" i)) (til 40)))) (count K) -- 40
+(first L) -- "s1"
+(last L) -- "s299"
+(last K) -- "t39"
+(set L (list 1)) (alter 'L remove [0 0]) L -- (list)
+(set L (list 10 20 30 40 50)) (alter 'L remove [1 1 7 -1 3 3]) L -- (list 10 30 50)
 
 ;; ========== ALTER SET — different vec types (exercises store_typed_elem dispatch) ==========
 (set v [1.0 2.0 3.0]) (alter 'v set 1 9.9) v -- [1.0 9.9 3.0]

@@ -2549,10 +2549,19 @@ static ray_t* alter_target(ray_t** args, int64_t n,
         }
         ray_release(idx);
 
-        /* Build new list without the removed indices */
+        /* Build new list without the removed indices.  Size it by the
+         * distinct in-range indices, not by every index given: a repeated
+         * index removes its position once, so subtracting per index made the
+         * list too small (the copy then wrote past it) or even negative in
+         * size (#3474).  Out-of-range and negative indices match no position. */
         int64_t new_len = vlen;
-        for (int64_t i = 0; i < nremove; i++)
-            if (remove_idx[i] >= 0 && remove_idx[i] < vlen) new_len--;
+        for (int64_t k = 0; k < nremove; k++) {
+            if (remove_idx[k] < 0 || remove_idx[k] >= vlen) continue;
+            int seen = 0;
+            for (int64_t p = 0; p < k; p++)
+                if (remove_idx[p] == remove_idx[k]) { seen = 1; break; }
+            if (!seen) new_len--;
+        }
 
         ray_t* new_list = ray_alloc(new_len * sizeof(ray_t*));
         if (!new_list) { ray_release(name_sym); return ray_error("oom", NULL); }
@@ -2569,7 +2578,6 @@ static ray_t* alter_target(ray_t** args, int64_t n,
                 out[j++] = elems[i];
             }
         }
-        new_list->len = j;
         ray_err_t bind_err = ray_env_target_set(target, new_list);
         ray_release(new_list);
         if (bind_err != RAY_OK) {
