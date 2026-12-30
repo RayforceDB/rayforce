@@ -500,6 +500,20 @@ ray_err_t ray_col_save_bulk_gen(ray_t* vec, const char* path, uint8_t gen) {
 static _Atomic(bool) g_force_compress;
 void ray_store_test_force_compress(bool on) { atomic_store(&g_force_compress, on); }
 
+#ifdef DEBUG
+/* Installed once per test worker before starting threads. Its children
+ * inherit the mapping, so their save decisions count for this test too. */
+static _Atomic(uint64_t)* g_force_reach;
+void ray_store_test_force_reach(_Atomic(uint64_t)* counter) { g_force_reach = counter; }
+#endif
+
+static inline bool colw_forced(void) {
+#ifdef DEBUG
+    if (g_force_reach) atomic_fetch_add_explicit(g_force_reach, 1, memory_order_relaxed);
+#endif
+    return atomic_load(&g_force_compress);
+}
+
 /* A missing file is generation 0; any other failure to read the header
  * (permissions, a short file, a bad discriminator) is an error, so an
  * absent option never silently drops a destination's generation. */
@@ -544,7 +558,7 @@ ray_err_t ray_col_resolve_gen_err(ray_compress_t mode, ray_t* src, const char* c
     *gen = 0;
     if (!colw_src_gen2_ok(src) || mode == RAY_COMPRESS_OFF) return RAY_OK;
     *gen = 2;
-    if (mode == RAY_COMPRESS_ON || atomic_load(&g_force_compress)) return RAY_OK;
+    if (mode == RAY_COMPRESS_ON || colw_forced()) return RAY_OK;
     /* the slot still holds a column saved encoded (a synthetic stand-in,
      * e.g. a ragged partition's absent column, inherits like a plain one) */
     if (src->type == RAY_ENCCOL && !ray_enccol_is_synthetic(src)) return RAY_OK;
@@ -553,13 +567,13 @@ ray_err_t ray_col_resolve_gen_err(ray_compress_t mode, ray_t* src, const char* c
 
 bool ray_col_resolve_needs_dest(ray_compress_t mode, ray_t* src) {
     return mode == RAY_COMPRESS_ABSENT && colw_src_gen2_ok(src) &&
-           !atomic_load(&g_force_compress) &&
+           !colw_forced() &&
            (src->type != RAY_ENCCOL || ray_enccol_is_synthetic(src));
 }
 
 bool ray_col_resolve_type_needs_dest(ray_compress_t mode, int8_t type) {
     return mode == RAY_COMPRESS_ABSENT && ray_encw_type_supported(type) &&
-           !atomic_load(&g_force_compress);
+           !colw_forced();
 }
 
 ray_err_t ray_col_resolve_gen_type_err(ray_compress_t mode, int8_t type, const char* cur,
@@ -567,7 +581,7 @@ ray_err_t ray_col_resolve_gen_type_err(ray_compress_t mode, int8_t type, const c
     *gen = 0;
     if (!ray_encw_type_supported(type) || mode == RAY_COMPRESS_OFF) return RAY_OK;
     *gen = 2;
-    if (mode == RAY_COMPRESS_ON || atomic_load(&g_force_compress)) return RAY_OK;
+    if (mode == RAY_COMPRESS_ON || colw_forced()) return RAY_OK;
     return colw_dest_gen(cur, name, nlen, gen);
 }
 
