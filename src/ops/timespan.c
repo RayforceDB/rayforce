@@ -63,8 +63,7 @@ int8_t ray_timespan_binary_type(uint16_t op, int8_t left, int8_t right) {
             return a == RAY_F64 || b == RAY_F64 || a == RAY_F32 || b == RAY_F32 ? RAY_F64 : RAY_TIMESPAN;
     }
     /* A TIME is a point of the day: it has no quotient by a duration.  (A
-     * duration divided by a TIME reads the TIME as its millisecond count,
-     * as q does.) */
+     * duration divided by a TIME reads the TIME as its millisecond count.) */
     if ((op == OP_DIV || op == OP_IDIV) && a == RAY_TIME) return -1;
     if (op == OP_DIV && span_divisor(a) && span_divisor(b)) return RAY_F64;
     if (op == OP_IDIV && span_divisor(a) && span_divisor(b))

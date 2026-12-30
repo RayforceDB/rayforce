@@ -2612,7 +2612,7 @@ ray_t* ray_cast_fn(ray_t* type_sym, ray_t* val) {
                 return ray_error("domain", "as: cannot parse str as timestamp, date component out of range");
 
             if (i < sl) {
-                /* date/time separator: T, space, or D (kdb literal form) */
+                /* date/time separator: T, space, or D (as in a timestamp literal) */
                 if (sp[i] != 'T' && sp[i] != ' ' && sp[i] != 'D')
                     return ray_error("domain", "as: cannot parse str as timestamp, expected 'T', ' ', or 'D' between date and time");
                 i++;
@@ -3084,11 +3084,11 @@ static bool load_opened(load_handle_t h) { return h >= 0; }
 #endif
 
 /* The directories a relative load path is looked for in after the working
- * directory: $RAYFORCE_HOME, one literal directory, q's QHOME fallback
- * (#506), then each entry of $RAYFORCE_PATH in order, split at ':' (';' on
- * Windows) with empty entries skipped (#2089).  `*env` is NULL before the
- * first call; each call yields the next directory as (dir, len) with its
- * trailing separators dropped, and false when there is none left. */
+ * directory: $RAYFORCE_HOME when set and non-empty (#506), then each entry
+ * of $RAYFORCE_PATH in order, split at ':' (';' on Windows) with empty
+ * entries skipped (#2089).  `*env` is NULL before the first call; each
+ * call yields the next directory as (dir, len) with its trailing
+ * separators dropped, and false when there is none left. */
 static bool load_next_dir(const char** env, const char** dir, size_t* len) {
     if (!*env) {
         *env = getenv("RAYFORCE_PATH");
@@ -3338,7 +3338,7 @@ static ray_t* load_eval_opened(load_handle_t h, const char* path, size_t path_le
  * when that does not exist, below RAYFORCE_HOME and then below each
  * RAYFORCE_PATH entry (load_open_search); an absolute path is used as
  * given.  Nested loads follow the same rule (relative to the working
- * directory, not to the loading file, as q does).  The path that was actually opened is what (.sys.args)
+ * directory, not to the loading file).  The path that was actually opened is what (.sys.args)
  * reports as `source` while the file runs. */
 ray_t* ray_load_file_fn(ray_t* path_obj) {
     if (path_obj->type != -RAY_STR) return ray_error("type", "load: path must be str, got %s", ray_type_name(path_obj->type));
