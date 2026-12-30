@@ -303,7 +303,13 @@ Lists are heterogeneous collections of vectors. Created with the `list` function
     `do` written in an output runs once before the outputs are planned),
     its outputs without an effect are also planned first, so a build whose
     frames outgrow the estimate still refuses the query before the effect
-    ([#3455](https://github.com/RayforceDB/rayforce/issues/3455)). In one
+    ([#3455](https://github.com/RayforceDB/rayforce/issues/3455)). In a
+    sanitizer build or one without optimization, a `select` with an effect
+    plans its other parts first: its `by:` key, its `where:`, the parts of
+    the effect's own output that have none, and a `select` written in
+    another output; and it checks that the walk the engine makes over each
+    of them after the effect fits in the stack that is left
+    ([#3464](https://github.com/RayforceDB/rayforce/issues/3464)). In one
     optimized x86_64 build, a `select` with an `insert` was refused past
     14 levels on a 256 KB thread, where the same `select` without it
     answered to 26 levels; on a 1 MB thread the depths were 190 and 242.
@@ -311,6 +317,27 @@ Lists are heterogeneous collections of vectors. Created with the `list` function
     architecture, so treat them as examples, not as limits to rely on.
     The 8 MB main thread is not affected, and on a platform that does not
     report a thread's stack bounds there is no early check.
+
+    A `select`, `update`, `delete` or `window` with an effect also needs
+    the whole room the engine keeps for itself (a grouping's tables, the
+    executor's walk) free when it begins, or it raises `limit` before its
+    effect; a query without one asks only for as much of that room as half
+    the stack holds, as before
+    ([#3464](https://github.com/RayforceDB/rayforce/issues/3464)). So on a
+    small thread a query with an effect needs more stack than the same
+    query without one, even when it is shallow. In one optimized x86_64
+    build, a shallow `select` with an `insert` answers from a 368 KB
+    thread (192 KB before #3464), one with the `insert` in `where:` from
+    368 KB (200 KB), an `update` with one from 360 KB (192 KB), a `delete`
+    with one in `where:` from 360 KB (200 KB) and a grouped `select` with
+    one from 368 KB (216 KB), where the same `select` without the effect
+    answers from 144 KB, and grouped from 208 KB. A 512 KB thread, the
+    default for a secondary thread on macOS, answers all of them. In an
+    x86_64 build under clang's AddressSanitizer at `-O0`, a shallow
+    `select`, `update` or `delete` with an `insert` answers from 768 KB
+    and a grouped `select` with one from 1152 KB, where without the effect
+    both already answer on 512 KB. To run such a query on a small thread, give
+    the thread a larger stack, or run the effect apart from the query.
 
     The check reads only the query's own text and the helpers it calls.
     It does not cover a query that a helper runs: if an outer query has
