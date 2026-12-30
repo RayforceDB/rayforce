@@ -111,3 +111,9 @@
 (- (bytes (.mem.ts (select {r: (if (> v 9) (+ 0.5 M) v) from: O}))) _a) -- 0
 (set _a (bytes (.mem.ts (select {r: (if (< v 9) i (+ v (lag A))) from: O}))))
 (- (bytes (.mem.ts (select {r: (if (< v 9) i (+ v (lag M))) from: O}))) _a) -- 0
+
+;; an F32 column beside an integer one is F64 whichever arm the rows take
+(set E (table [v e] (list [1 2 3 4] (as 'F32 [0.5 1.5 2.5 3.5]))))
+(r (select {r: (if (> v 9) e v) from: E})) -- [1.0 2.0 3.0 4.0]
+(r (select {r: (if (> v 3) e v) from: E})) -- [1.0 2.0 3.0 3.5]
+(type (r (select {r: (if (< v 9) e v) from: E}))) -- 'F64
