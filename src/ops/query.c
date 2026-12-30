@@ -17825,8 +17825,12 @@ static ray_t* group_key_eval_x(ray_t* v, ray_t* tbl, bool text_syms) {
                 col_vec = flat ? flat : ray_error("oom", NULL);
                 break;
             }
+            if (ray_env_set_query_local(ref_syms[ri], flat) != RAY_OK) {
+                ray_release(flat);
+                col_vec = ray_error("oom", NULL);
+                break;
+            }
             materialized_refs[ri] = flat;
-            ray_env_set_query_local(ref_syms[ri], flat);
         }
     }
     /* an if over text literals, as a key of text positions: coded a byte a
@@ -18142,9 +18146,12 @@ static ray_t* key_range_piece(ray_t* v, const key_range_plan_t* p, ray_col_src_t
         g_active_query_table = ct;
         for (int k = 0; k < p->n_syms; k++) {
             ray_t* cv = ray_table_col(ct, p->syms[k]);
-            if (cv && !RAY_IS_ERR(cv)) ray_env_set_query_local(p->syms[k], cv);
+            if (cv && !RAY_IS_ERR(cv) && ray_env_set_query_local(p->syms[k], cv) != RAY_OK) {
+                r = ray_error("oom", NULL);
+                break;
+            }
         }
-        r = group_key_eval(v, ct);
+        if (!r) r = group_key_eval(v, ct);
         g_active_query_table = prev;
         ray_env_pop_scope();
     }
@@ -24960,9 +24967,9 @@ bool ray_query_group_names(int64_t sym) {
 static ray_t* bind_col_slice(int64_t sym, ray_t* col, ray_t* idx_list) {
     ray_t* slice = slice_col_by_idx(col, idx_list);
     if (!slice || RAY_IS_ERR(slice)) return slice ? slice : ray_error("oom", NULL);
-    ray_env_set_query_local(sym, slice);
+    ray_err_t se = ray_env_set_query_local(sym, slice);
     ray_release(slice);
-    return NULL;
+    return se == RAY_OK ? NULL : ray_error("oom", NULL);
 }
 
 /* Convert a partly-filled typed vec (indices 0..fill-1 valid) back into
@@ -26509,6 +26516,13 @@ static ray_t* nonagg_eval_per_group_impl(ray_t* expr, ray_t* tbl,
             int bound = 1;
             for (int i = 0; i < n_cols && bound; i++) {
                 ray_t* err = bind_col_slice(col_syms[i], cols[i], empty_idx);
+                if (err && strcmp(ray_err_code(err), "oom") == 0) {
+                    ray_release(empty_idx);
+                    g_active_query_table = _aqt;
+                    ray_env_pop_scope();
+                    scratch_free(refs_hdr);
+                    return err;
+                }
                 if (err) { ray_error_free(err); bound = 0; }
             }
             if (bound) {
@@ -29599,8 +29613,15 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows, boo
                 arg->attrs |= RAY_ATTR_SYM_COLCELL;
                 marked[n_marked++] = arg;
             }
-            ray_env_set_query_local(col_syms[i], arg);
+            ray_err_t se = ray_env_set_query_local(col_syms[i], arg);
             if (allocated) ray_release(arg);
+            if (se != RAY_OK) {
+                g_active_query_table = _aqt; g_active_query_row = _aqr; g_active_query_row_tbl = _aqrt; g_active_query_row_depth = _aqrd; g_active_query_quoted = _aqq;
+                ray_env_pop_scope();
+                if (result) ray_release(result);
+                scratch_free(refs_hdr);
+                return ray_error("oom", NULL);
+            }
         }
         /* Read each vector where upd_gv_rows found it, below this pass's
          * own cells. An outer row can shadow a global (#2992), and a real
@@ -86060,7 +86081,10 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
             tbl = new_tbl;
             /* Re-bind the newly added column under its dict key so
              * later dict vals can reference earlier keys. */
-            ray_env_set_query_local(k->i64, col_vec);
+            if (ray_env_set_query_local(k->i64, col_vec) != RAY_OK) {
+                fail_err = ray_error("oom", NULL);
+                failed = true; break;
+            }
             sv_data[i] = k->i64;
         }
         ray_env_pop_scope();

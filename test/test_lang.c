@@ -1048,6 +1048,41 @@ static test_result_t test_query_wide_bind_key_oom(void) {
     ASSERT_EQ("(at (select {r: (count (eval (parse \"d65\"))) n: 7 from: _wbW}) 'r)", "[10]");
     PASS();
 }
+
+/* An effectful helper forces per-group evaluation over column slices. */
+static test_result_t test_query_wide_bind_group_oom(void) {
+    ray_t* t = ray_eval_str(
+        "(do (set d65 [42 43]) (set d66 [42 43])"
+        " (set _wbCount (fn [x] (do (set _wbSeen true) (count x))))"
+        " (set _wbW (table (map (fn [i] (as 'sym (format \"d%\" (+ i 1)))) (til 100))"
+        " (take (list (til 10)) 100))))");
+    TEST_ASSERT(t && !RAY_IS_ERR(t), "wide grouped query fixture");
+    ray_release(t);
+#define WIDE_READ "(_wbCount (do d1 d2 d3 d4 d5 d6 d7 d8 d9 d10" \
+    " d11 d12 d13 d14 d15 d16 d17 d18 d19 d20 d21 d22 d23 d24 d25 d26 d27 d28 d29 d30" \
+    " d31 d32 d33 d34 d35 d36 d37 d38 d39 d40 d41 d42 d43 d44 d45 d46 d47 d48 d49 d50" \
+    " d51 d52 d53 d54 d55 d56 d57 d58 d59 d60 d61 d62 d63 d64 d65))"
+    /* Grow on the 65th slice, the 65th row cell, or an alias after 64 columns. */
+    const char* queries[] = {
+        "(at (select {r: " WIDE_READ " from: _wbW by: d1}) 'r)",
+        "(select {from: _wbW by: " WIDE_READ "})",
+        ("(select {from: (table (map (fn [i] (as 'sym (format \"d%\" (+ i 1)))) (til 64))"
+         " (take (list (til 10)) 64)) by: {k: d1}})"),
+    };
+#undef WIDE_READ
+    int depth = __VM->scope_depth;
+    for (size_t i = 0; i < sizeof queries / sizeof queries[0]; i++) {
+        ray_env_query_keys_fail_for_test = true;
+        ray_t* r = ray_eval_str(queries[i]);
+        ray_env_query_keys_fail_for_test = false;
+        bool oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
+        group_probe_test_dispose(r);
+        TEST_ASSERT_FMT(oom && __VM->scope_depth == depth, "group bind %zu must unwind with oom", i);
+    }
+    ASSERT_EQ(queries[0], "[1 1 1 1 1 1 1 1 1 1]");
+    TEST_ASSERT_EQ_I(__VM->scope_depth, depth);
+    PASS();
+}
 #endif
 
 /* Only the bindings supplied to this pass should cost space. Cross the
@@ -21734,6 +21769,7 @@ const test_entry_t lang_entries[] = {
     { "lang/query/wide_bind_linear", test_query_wide_bind_linear, lang_setup, lang_teardown },
 #ifdef DEBUG
     { "lang/query/wide_bind_key_oom", test_query_wide_bind_key_oom, lang_setup, lang_teardown },
+    { "lang/query/wide_bind_group_oom", test_query_wide_bind_group_oom, lang_setup, lang_teardown },
     { "lang/eval/binary_map_oom", test_eval_binary_map_oom, lang_setup, lang_teardown },
     { "lang/eval/typed_map_oom", test_eval_typed_map_oom, lang_setup, lang_teardown },
     { "lang/query/cd_group_expr_oom", test_query_cd_group_expr_oom, lang_setup, lang_teardown },
