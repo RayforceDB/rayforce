@@ -1,0 +1,45 @@
+;; .graph.dijkstra gives the cheapest route that fits the hop bound, in
+;; single-source and target mode (#3472).  A cheaper route that takes all
+;; the hops to a node must not hide a dearer one of fewer hops that goes on.
+
+(set Row (fn [t v] (at (select {from: t where: (== _node v)}) 0)))
+
+;; 0->1 (1), 0->2 (5), 1->2 (1), 2->3 (1), 0->3 (10)
+(set G (.graph.build (table [src dst w] (list [0 0 1 2 0] [1 2 2 3 3] [1.0 5.0 1.0 1.0 10.0])) 'src 'dst 'w))
+(Row (.graph.dijkstra G 0 null 2) 3)           -- {_node:3 _dist:6.0 _depth:2}
+(Row (.graph.dijkstra G 0 3 2) 3)              -- {_node:3 _dist:6.0 _depth:2}
+(at (.graph.dijkstra G 0 null 2) '_dist)       -- [0.0 1.0 2.0 6.0]
+(at (.graph.dijkstra G 0 null 2) '_depth)      -- [0 1 2 2]
+;; with a third hop the cheapest route fits
+(Row (.graph.dijkstra G 0 null 3) 3)           -- {_node:3 _dist:3.0 _depth:3}
+(Row (.graph.dijkstra G 0 3 3) 3)              -- {_node:3 _dist:3.0 _depth:3}
+;; one hop: only the direct edges
+(at (.graph.dijkstra G 0 null 1) '_dist)       -- [0.0 1.0 5.0 10.0]
+
+;; without the 0->3 edge node 3 is still reached in two hops
+(set G2 (.graph.build (table [src dst w] (list [0 0 1 2] [1 2 2 3] [1.0 5.0 1.0 1.0])) 'src 'dst 'w))
+(Row (.graph.dijkstra G2 0 null 2) 3)          -- {_node:3 _dist:6.0 _depth:2}
+(Row (.graph.dijkstra G2 0 3 2) 3)             -- {_node:3 _dist:6.0 _depth:2}
+
+;; The default bound of 255: 0->1 (1), 1->2 (1), 0->2 (5), 254 unit edges
+;; 2->3->...->256 and 0->256 (300).  Node 256 costs 259 in 255 hops.
+(set S (concat [0 1 0] (concat (+ 2 (til 254)) 0)))
+(set D (concat [1 2 2] (concat (+ 3 (til 254)) 256)))
+(set W (concat [1.0 1.0 5.0] (concat (take 1.0 254) 300.0)))
+(set H (.graph.build (table [src dst w] (list S D W)) 'src 'dst 'w))
+(Row (.graph.dijkstra H 0) 256)                -- {_node:256 _dist:259.0 _depth:255}
+(Row (.graph.dijkstra H 0 256) 256)            -- {_node:256 _dist:259.0 _depth:255}
+(count (.graph.dijkstra H 0))                  -- 257
+
+;; Plain chains: the cap of 255 hops still holds
+(set Chain (fn [k] (.graph.build (table [src dst w] (list (til k) (+ 1 (til k)) (take 1.0 k))) 'src 'dst 'w)))
+(count (.graph.dijkstra (Chain 254) 0))        -- 255
+(count (.graph.dijkstra (Chain 255) 0))        -- 256
+(count (.graph.dijkstra (Chain 256) 0))        -- 256
+(last (at (.graph.dijkstra (Chain 256) 0) '_dist))   -- 255.0
+(count (.graph.dijkstra (Chain 256) 0 256))    -- 256
+
+;; Of routes of equal cost, _depth is the fewest hops: zero weights
+(set Z (.graph.build (table [src dst w] (list [0 1 2 0 3] [1 2 4 3 4] [0.0 0.0 1.0 1.0 0.0])) 'src 'dst 'w))
+(Row (.graph.dijkstra Z 0) 4)                  -- {_node:4 _dist:1.0 _depth:2}
+(Row (.graph.dijkstra Z 0 4) 4)                -- {_node:4 _dist:1.0 _depth:2}
