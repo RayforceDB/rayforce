@@ -121,10 +121,17 @@ static void dl_cols_borrow(ray_t* tbl, int64_t n, ray_t** cols) {
     }
 }
 
+/* True when name fits a DL_NAME_MAX + 1 name field uncut.  Names are never
+ * truncated: two names sharing their first DL_NAME_MAX bytes would otherwise
+ * become one relation. */
+static bool dl_name_fits(const char* name) {
+    return name && memchr(name, '\0', DL_NAME_MAX + 1) != NULL;
+}
 
 int dl_add_edb(dl_program_t* prog, const char* name, ray_t* table, int arity) {
     if (!prog || !name || !table || prog->n_rels >= DL_MAX_RELS)
         return -1;
+    if (!dl_name_fits(name)) return -1;
     /* col_names[] is fixed at DL_MAX_ARITY; reject over-arity EDBs at
      * admission to prevent truncation or out-of-bounds access. */
     if (arity > DL_MAX_ARITY)
@@ -135,9 +142,7 @@ int dl_add_edb(dl_program_t* prog, const char* name, ray_t* table, int arity) {
     memset(rel, 0, sizeof(dl_rel_t));
 
     size_t name_len = strlen(name);
-    if (name_len >= sizeof(rel->name)) name_len = sizeof(rel->name) - 1;
-    memcpy(rel->name, name, name_len);
-    rel->name[name_len] = '\0';
+    memcpy(rel->name, name, name_len + 1);
 
     rel->arity = arity;
     rel->is_idb = false;
@@ -160,6 +165,7 @@ int dl_add_edb(dl_program_t* prog, const char* name, ray_t* table, int arity) {
 }
 
 int dl_ensure_idb(dl_program_t* prog, const char* name, int arity) {
+    if (!dl_name_fits(name)) return -1;
     int idx = dl_find_rel(prog, name);
     if (idx >= 0) return idx;
 
@@ -169,9 +175,7 @@ int dl_ensure_idb(dl_program_t* prog, const char* name, int arity) {
     memset(rel, 0, sizeof(dl_rel_t));
 
     size_t name_len = strlen(name);
-    if (name_len >= sizeof(rel->name)) name_len = sizeof(rel->name) - 1;
-    memcpy(rel->name, name, name_len);
-    rel->name[name_len] = '\0';
+    memcpy(rel->name, name, name_len + 1);
 
     /* Create empty table with arity columns */
     rel->table = ray_table_new(arity);
@@ -269,6 +273,11 @@ static void dl_idb_align_head_const_types(dl_program_t* prog, const dl_rule_t* r
 int dl_add_rule(dl_program_t* prog, const dl_rule_t* rule) {
     if (!prog || !rule || prog->n_rules >= DL_MAX_RULES)
         return -1;
+    /* dl_rule_init marks a rule whose head name did not fit with
+     * head_arity -1; a hand-filled struct may also lack a terminator. */
+    if (rule->head_arity < 0 ||
+        !memchr(rule->head_pred, '\0', sizeof(rule->head_pred)))
+        return -1;
     int idx = prog->n_rules++;
     memcpy(&prog->rules[idx], rule, sizeof(dl_rule_t));
     prog->rules[idx].stratum = -1;
@@ -290,10 +299,17 @@ int dl_add_rule(dl_program_t* prog, const dl_rule_t* rule) {
 
 void dl_rule_init(dl_rule_t* rule, const char* head_pred, int head_arity) {
     memset(rule, 0, sizeof(dl_rule_t));
-    size_t len = strlen(head_pred);
-    if (len >= sizeof(rule->head_pred)) len = sizeof(rule->head_pred) - 1;
-    memcpy(rule->head_pred, head_pred, len);
-    rule->head_pred[len] = '\0';
+    rule->stratum = -1;
+    for (int i = 0; i < DL_MAX_ARITY; i++)
+        rule->head_vars[i] = DL_CONST;
+    /* Never store a cut name: leave head_pred empty and mark the rule
+     * invalid (head_arity -1, so the head setters ignore every position)
+     * for dl_add_rule to refuse. */
+    if (!dl_name_fits(head_pred)) {
+        rule->head_arity = -1;
+        return;
+    }
+    memcpy(rule->head_pred, head_pred, strlen(head_pred) + 1);
     /* Clamp head_arity to the fixed array bound so the head-setter helpers
      * (which guard against rule->head_arity) can never index past
      * head_vars[]/head_consts[]. Parse-time callers reject over-arity loudly
@@ -301,11 +317,6 @@ void dl_rule_init(dl_rule_t* rule, const char* head_pred, int head_arity) {
     if (head_arity < 0) head_arity = 0;
     if (head_arity > DL_MAX_ARITY) head_arity = DL_MAX_ARITY;
     rule->head_arity = head_arity;
-    rule->n_body = 0;
-    rule->n_vars = 0;
-    rule->stratum = -1;
-    for (int i = 0; i < DL_MAX_ARITY; i++)
-        rule->head_vars[i] = DL_CONST;
 }
 
 void dl_rule_head_var(dl_rule_t* rule, int pos, int var_idx) {
@@ -346,14 +357,12 @@ int dl_rule_add_atom(dl_rule_t* rule, const char* pred, int arity) {
      * (dl_body_set_var/const guard against b->arity, which would itself be OOB
      * if arity > DL_MAX_ARITY). */
     if (arity < 0 || arity > DL_MAX_ARITY) return -1;
+    if (!dl_name_fits(pred)) return -1;
     int idx = rule->n_body++;
     dl_body_t* b = &rule->body[idx];
     memset(b, 0, sizeof(dl_body_t));
     b->type = DL_POS;
-    size_t len = strlen(pred);
-    if (len >= sizeof(b->pred)) len = sizeof(b->pred) - 1;
-    memcpy(b->pred, pred, len);
-    b->pred[len] = '\0';
+    memcpy(b->pred, pred, strlen(pred) + 1);
     b->arity = arity;
     for (int i = 0; i < DL_MAX_ARITY; i++)
         b->vars[i] = DL_CONST;
@@ -592,6 +601,7 @@ int dl_rule_add_interval(dl_rule_t* rule, int fact_var, int start_var, int end_v
 int dl_rule_add_agg(dl_rule_t* rule, int op, int target_var,
                     const char* pred, int pred_arity, int value_col) {
     if (rule->n_body >= DL_MAX_BODY) return -1;
+    if (!dl_name_fits(pred)) return -1;
     int idx = rule->n_body++;
     dl_body_t* b = &rule->body[idx];
     memset(b, 0, sizeof(*b));
@@ -3982,6 +3992,21 @@ static bool dl_sym_is_name(ray_t* sym, const char* lit) {
     return s && strcmp(ray_str_ptr(s), lit) == 0;
 }
 
+/* Domain error for a predicate name longer than DL_NAME_MAX bytes, NULL when
+ * it fits.  The message quotes at most DL_NAME_PREVIEW bytes of the name,
+ * cut back to a UTF-8 boundary, so it always fits the error buffer. */
+#define DL_NAME_PREVIEW 32
+static ray_t* dl_check_pred_name(const char* ctx, ray_t* name_str) {
+    const char* p = ray_str_ptr(name_str);
+    int64_t len = (int64_t)ray_str_len(name_str);
+    if (len <= DL_NAME_MAX) return NULL;
+    int shown = DL_NAME_PREVIEW;
+    while (shown > 0 && ((unsigned char)p[shown] & 0xC0) == 0x80) shown--;
+    return ray_error("domain",
+                     "%s: predicate name '%.*s...' is %lld bytes, over the %d-byte limit",
+                     ctx, shown, p, (long long)len, DL_NAME_MAX);
+}
+
 /* Resolve an AST node to a variable or constant in a body atom.
  * Sets the body position to either a variable or constant.
  * For expressions like (quote x), evaluates them first. */
@@ -4121,6 +4146,8 @@ static ray_t* dl_parse_body_clause(dl_rule_t* rule, ray_t* clause,
             ray_t* pred_name = ray_sym_str(ie[0]->i64);
             if (!pred_name)
                 return ray_error("type", "not: cannot resolve predicate name");
+            ray_t* nerr = dl_check_pred_name("not", pred_name);
+            if (nerr) return nerr;
 
             int bidx = dl_rule_add_neg(rule, ray_str_ptr(pred_name), (int)(ilen - 1));
             if (bidx < 0) return ray_error("domain", "rule: too many body literals");
@@ -4151,6 +4178,8 @@ static ray_t* dl_parse_body_clause(dl_rule_t* rule, ray_t* clause,
         ray_t* pred_sym = ray_sym_str(ce[2]->i64);
         if (!pred_sym)
             return ray_error("type", "aggregate: cannot resolve predicate name");
+        ray_t* nerr = dl_check_pred_name("aggregate", pred_sym);
+        if (nerr) return nerr;
         const char* pred_name = ray_str_ptr(pred_sym);
 
         /* Record arity=0 as "unknown" when we can't resolve it against the
@@ -4301,6 +4330,8 @@ static ray_t* dl_parse_body_clause(dl_rule_t* rule, ray_t* clause,
         ray_t* pred_name = ray_sym_str(ce[0]->i64);
         if (!pred_name)
             return ray_error("type", "rule: cannot resolve predicate name");
+        ray_t* nerr = dl_check_pred_name("rule", pred_name);
+        if (nerr) return nerr;
 
         int bidx = dl_rule_add_atom(rule, ray_str_ptr(pred_name), (int)(clen - 1));
         if (bidx < 0) return ray_error("domain", "rule: too many body literals");
@@ -4334,6 +4365,8 @@ static ray_t* dl_parse_rule_from_head_and_body(dl_rule_t* out, ray_t* head,
 
     if (ray_str_len(head_name_str) == 1 && ray_str_ptr(head_name_str)[0] == '_')
         return ray_error("domain", "rule: _ is reserved as wildcard");
+    ray_t* nerr = dl_check_pred_name("rule", head_name_str);
+    if (nerr) return nerr;
 
     int head_arity = (int)(hlen - 1);
     /* head_vars[]/head_consts[] are fixed-size (DL_MAX_ARITY). A head literal
@@ -4920,6 +4953,8 @@ ray_t* ray_dl_add_edb_fn(ray_t** args, int64_t n) {
         name = name_str ? ray_str_ptr(name_str) : NULL;
     }
     if (!name) return ray_error("type", "dl-add-edb: name must be a symbol");
+    ray_t* nerr = dl_check_pred_name("dl-add-edb", name_str);
+    if (nerr) return nerr;
 
     if (args[2]->type != RAY_TABLE)
         return ray_error("type", "dl-add-edb: third arg must be a table");
