@@ -8078,10 +8078,10 @@ static ray_t* closure_out_remark(ray_t* m, ray_t* e) {
  * (#1815).  Inside the query each is a value of the rows, or set while the
  * query runs, so the early evaluation, which reads the global of that name,
  * would not see the function the head gives there. */
-#define HEAD_BINDS_MAX 64
 typedef struct {
-    int64_t ids[HEAD_BINDS_MAX];
-    int n;
+    int64_t* ids;
+    size_t n, cap;
+    bool oom;
     bool builtins_only;   /* under by: a head giving a lambda stays as written */
 } head_binds_t;
 
@@ -13256,7 +13256,7 @@ static bool builtin_runs_code(const ray_t* b);
 
 
 static bool head_binds_has(const head_binds_t* b, int64_t id) {
-    for (int i = 0; b && i < b->n; i++) if (b->ids[i] == id) return true;
+    for (size_t i = 0; b && i < b->n; i++) if (b->ids[i] == id) return true;
     return false;
 }
 
@@ -54185,8 +54185,7 @@ static __attribute__((noinline, cold)) void hoist_binds_of(ray_t* dict, hoist_bi
     for (int64_t i = 0; i < ray_len(vals) && !hb->all; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
-        head_binds_t b = { .n = 0 };
-        if (head_binds_collect(((ray_t**)ray_data(vals))[i], &b, 0) && b.n == 0) continue;
+        if (head_binds_collect(((ray_t**)ray_data(vals))[i], NULL, 0)) continue;
         if (hb->n == 16) hb->all = true;
         else hb->ids[hb->n++] = kid;
     }
@@ -72333,8 +72332,7 @@ static __attribute__((noinline, cold)) ray_t* select_refold_deferred(ray_t* dict
         if (select_clause_key(rid, kid) || !refold_operand(v, tbl)) continue;
         /* a name a let or set binds in the output is read over the whole
          * table, not the group (#2240): such an output keeps the refusal */
-        head_binds_t hb = { .n = 0 };
-        if (!head_binds_collect(v, &hb, 0) || hb.n > 0 || hoist_binds_out(kid)) { refused = true; break; }
+        if (!head_binds_collect(v, NULL, 0) || hoist_binds_out(kid)) { refused = true; break; }
         ray_t* q = ray_sym(kid);
         if (!q || RAY_IS_ERR(q)) { if (q) ray_error_free(q); if (nv) ray_release(nv); ray_release(mk); return ray_error("oom", NULL); }
         q->attrs |= ATTR_QUOTED;
@@ -72361,9 +72359,26 @@ static __attribute__((noinline, cold)) ray_t* select_refold_deferred(ray_t* dict
     return d ? d : ray_error("oom", NULL);
 }
 
+#define HEAD_BINDS_INLINE 64
+static bool head_binds_add(head_binds_t* b, int64_t id) {
+    if (head_binds_has(b, id)) return true;
+    if (b->n == b->cap) {
+        int64_t* ids = b->cap <= SIZE_MAX / 2 / sizeof(*ids)
+                     ? ray_alloc_raw(2 * b->cap * sizeof(*ids)) : NULL;
+        if (!ids) { b->oom = true; return false; }
+        memcpy(ids, b->ids, b->n * sizeof(*ids));
+        if (b->cap > HEAD_BINDS_INLINE) ray_free_raw(b->ids);
+        b->ids = ids;
+        b->cap *= 2;
+    }
+    b->ids[b->n++] = id;
+    return true;
+}
+
 /* Add to `b` each name a `let` or `set` in `e` binds, wherever it stands
  * (an `fn` body too: its lets are local, but a set is not, and the name is
- * taken either way).  False when `b` is full or the walk too deep. */
+ * taken either way).  False on oom or too deep a walk. With NULL,
+ * just check for no bindings, stopping at the first one. */
 static bool head_binds_collect(ray_t* e, head_binds_t* b, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return true;
     if (depth > 32) return false;
@@ -72371,10 +72386,7 @@ static bool head_binds_collect(ray_t* e, head_binds_t* b, int depth) {
     ray_t* h = es[0];
     if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && e->len >= 2 && es[1] &&
         es[1]->type == -RAY_SYM && (wv_head_is_let(h) || wv_head_is_form(h, NULL, (const void*)ray_set_fn)) &&
-        !head_binds_has(b, es[1]->i64)) {
-        if (b->n >= HEAD_BINDS_MAX) return false;
-        b->ids[b->n++] = es[1]->i64;
-    }
+        (!b || !head_binds_add(b, es[1]->i64))) return false;
     for (int64_t i = 0; i < e->len; i++)
         if (!head_binds_collect(es[i], b, depth + 1)) return false;
     return true;
@@ -72419,42 +72431,44 @@ static ray_t* select_plan_named_heads(ray_t* dict, ray_t* tbl) {
     int64_t nd = ray_dict_len(dict);
     /* every let or set in a clause, then, output by output, the outputs
      * before it (an output reads those, by name or quoted, and a global of
-     * its own name or a later one's); more than the set holds and nothing
-     * is rewritten */
-    head_binds_t binds = { .n = 0, .builtins_only = by != NULL };
+     * its own name or a later one's) */
+    int64_t ids[HEAD_BINDS_INLINE];
+    head_binds_t binds = { .ids = ids, .cap = HEAD_BINDS_INLINE, .builtins_only = by != NULL };
+    ray_t* engine = NULL;
     for (int64_t i = 0; i < nd; i++)
         if (sym_cell_runtime_id(keys, i) != rid[0] &&
-            !head_binds_collect(((ray_t**)ray_data(vals))[i], &binds, 0)) return NULL;
+            !head_binds_collect(((ray_t**)ray_data(vals))[i], &binds, 0)) goto done;
     /* the names a by: dict binds, its keys, too */
     if (by && by->type == RAY_DICT) {
         ray_t* bk = ray_dict_keys(by);
-        if (!bk || bk->type != RAY_SYM) return NULL;
-        for (int64_t i = 0; i < ray_dict_len(by); i++) {
-            if (binds.n >= HEAD_BINDS_MAX) return NULL;
-            binds.ids[binds.n++] = sym_cell_runtime_id(bk, i);
-        }
+        if (!bk || bk->type != RAY_SYM) goto done;
+        for (int64_t i = 0; i < ray_dict_len(by); i++)
+            if (!head_binds_add(&binds, sym_cell_runtime_id(bk, i))) goto done;
     }
-    ray_t* engine = NULL;
     for (int64_t i = 0; i < nd; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
         ray_t* v = ((ray_t**)ray_data(vals))[i];
         ray_t* nv = v && v->type == RAY_LIST && expr_has_list_head(v, 0)
                   ? query_name_computed_heads(v, tbl, &binds, 0) : NULL;   /* where: is left as written */
-        if (nv && RAY_IS_ERR(nv)) { if (engine) ray_release(engine); return nv; }
+        if (nv && RAY_IS_ERR(nv)) { if (engine) ray_release(engine); engine = nv; goto done; }
         if (nv) {
             if (!engine) { engine = dict; ray_retain(engine); }
             engine = named_heads_upsert(engine, kid, nv);   /* consumes engine */
             ray_release(nv);
-            if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
+            if (!engine) { binds.oom = true; goto done; }
+            if (RAY_IS_ERR(engine)) goto done;
         }
         /* this output is bound for the ones after it */
-        if (!head_binds_has(&binds, kid)) {
-            if (binds.n >= HEAD_BINDS_MAX) { if (engine) ray_release(engine); return NULL; }
-            binds.ids[binds.n++] = kid;
-        }
+        if (!head_binds_add(&binds, kid)) goto done;
     }
-    if (!engine) return NULL;
+done:
+    if (binds.ids != ids) ray_free_raw(binds.ids);
+    if (binds.oom) {
+        if (engine) ray_release(engine);
+        return ray_error("oom", NULL);
+    }
+    if (!engine || RAY_IS_ERR(engine)) return engine;
     /* Only a select free of effects is rewritten: an effect anywhere in it
      * (a helper an earlier output calls that sets the name a head reads)
      * could change what the head gives after the early evaluation.  The
