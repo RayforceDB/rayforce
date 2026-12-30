@@ -1087,17 +1087,22 @@ static test_result_t test_csr_save_load(void) {
 
 /* --------------------------------------------------------------------------
  * Test: CSR with out-of-range node IDs (should silently skip)
+ *
+ * An edge with either endpoint outside its node range is in neither
+ * direction: the algorithms index per-node arrays with stored targets
+ * (#3468).
  * -------------------------------------------------------------------------- */
 
 static test_result_t test_csr_out_of_range(void) {
     ray_heap_init();
     (void)ray_sym_init();
 
-    /* Edges: 0->1, 0->99 (99 is out of range for n_nodes=4) */
-    int64_t src_data[] = {0, 0};
-    int64_t dst_data[] = {1, 99};
-    ray_t* sv = ray_vec_from_raw(RAY_I64, src_data, 2);
-    ray_t* dv = ray_vec_from_raw(RAY_I64, dst_data, 2);
+    /* Edges: 0->1, then 0->99 (99 is out of range for n_nodes=4), and
+     * destinations -1, -1000000000 and the I64 null. */
+    int64_t src_data[] = {0, 0, 0, 0, 0};
+    int64_t dst_data[] = {1, 99, -1, -1000000000, NULL_I64};
+    ray_t* sv = ray_vec_from_raw(RAY_I64, src_data, 5);
+    ray_t* dv = ray_vec_from_raw(RAY_I64, dst_data, 5);
     int64_t src_sym = ray_sym_intern("src", 3);
     int64_t dst_sym = ray_sym_intern("dst", 3);
     ray_t* edges = ray_table_new(2);
@@ -1108,16 +1113,39 @@ static test_result_t test_csr_out_of_range(void) {
     ray_rel_t* rel = ray_rel_from_edges(edges, "src", "dst", 4, 4, false);
     TEST_ASSERT_NOT_NULL(rel);
 
-    /* Fwd CSR filters by src key: both src=0 are valid, so 2 fwd edges */
-    TEST_ASSERT_TRUE(rel->fwd.n_edges == 2);
-    TEST_ASSERT_TRUE(ray_csr_degree(&rel->fwd, 0) == 2);
+    /* Fwd CSR: only 0->1 has its dst in range, so 1 fwd edge */
+    TEST_ASSERT_TRUE(rel->fwd.n_edges == 1);
+    TEST_ASSERT_TRUE(ray_csr_degree(&rel->fwd, 0) == 1);
+    int64_t cnt = 0;
+    int64_t* nb = ray_csr_neighbors(&rel->fwd, 0, &cnt);
+    TEST_ASSERT_TRUE(cnt == 1 && nb[0] == 1);
 
-    /* Rev CSR filters by dst key: dst=1 is valid, dst=99 is out-of-range → 1 edge */
+    /* Rev CSR filters by dst key: dst=1 is valid, the rest are out of range → 1 edge */
     TEST_ASSERT_TRUE(rel->rev.n_edges == 1);
     TEST_ASSERT_TRUE(ray_csr_degree(&rel->rev, 1) == 1);
 
     ray_rel_free(rel);
     ray_release(edges);
+
+    /* ray_rel_build: an FK value outside [0, n_target_nodes) is no edge
+     * either way.  Rows 1, 2 and 4 are dropped. */
+    int64_t refs[] = {2, 3, -1, 0, NULL_I64};
+    ray_t* ref_vec = ray_vec_from_raw(RAY_I64, refs, 5);
+    ray_t* tbl = ray_table_new(1);
+    tbl = ray_table_add_col(tbl, ray_sym_intern("ref", 3), ref_vec);
+    ray_release(ref_vec);
+    ray_rel_t* fk = ray_rel_build(tbl, "ref", 3, true);
+    TEST_ASSERT_NOT_NULL(fk);
+    TEST_ASSERT_EQ_I(fk->fwd.n_nodes, 5);
+    TEST_ASSERT_EQ_I(fk->fwd.n_edges, 2);
+    TEST_ASSERT_EQ_I(fk->rev.n_edges, 2);
+    for (int64_t r = 0; r < 5; r++)
+        TEST_ASSERT_EQ_I(ray_csr_degree(&fk->fwd, r), (r == 0 || r == 3) ? 1 : 0);
+    const int64_t* ft = (const int64_t*)ray_data(fk->fwd.targets);
+    for (int64_t i = 0; i < fk->fwd.n_edges; i++)
+        TEST_ASSERT_TRUE(ft[i] >= 0 && ft[i] < 3);
+    ray_rel_free(fk);
+    ray_release(tbl);
     ray_sym_destroy();
     ray_heap_destroy();
     PASS();
@@ -2937,6 +2965,56 @@ static test_result_t test_rel_save_load_errors(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * Test: a saved CSR whose targets are not nodes of the other direction is
+ * refused by both loaders: the algorithms index per-node arrays with them.
+ * -------------------------------------------------------------------------- */
+
+static test_result_t test_rel_load_bad_targets(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+
+    ray_t* edges = make_edge_table();
+    ray_rel_t* rel = ray_rel_from_edges(edges, "src", "dst", 4, 4, true);
+    TEST_ASSERT_NOT_NULL(rel);
+    const char* dir = ray_test_tmp("/tmp/test_csr_bad_targets");
+    char path[1024];
+
+    /* One bad value at a time, in each direction's targets file. */
+    const char* files[] = { "fwd_targets", "rev_targets" };
+    const int64_t bad[] = { -1, 4, -1000000000, NULL_I64 };
+    for (int f = 0; f < 2; f++) {
+        for (size_t b = 0; b < sizeof(bad) / sizeof(bad[0]); b++) {
+            TEST_ASSERT_EQ_I(ray_rel_save(rel, dir), RAY_OK);
+            ray_rel_t* ok = ray_rel_load(dir);
+            TEST_ASSERT_NOT_NULL(ok);
+            ray_rel_free(ok);
+
+            ray_csr_t* c = f == 0 ? &rel->fwd : &rel->rev;
+            int64_t n = c->n_edges;
+            TEST_ASSERT_TRUE(n > 0);
+            int64_t* t = ray_alloc_raw((size_t)n * sizeof(int64_t));
+            TEST_ASSERT_NOT_NULL(t);
+            memcpy(t, ray_data(c->targets), (size_t)n * sizeof(int64_t));
+            t[n - 1] = bad[b];
+            ray_t* tv = ray_vec_from_raw(RAY_I64, t, n);
+            ray_free_raw(t);
+            snprintf(path, sizeof(path), "%s/%s", dir, files[f]);
+            TEST_ASSERT_EQ_I(ray_col_save(tv, path), RAY_OK);
+            ray_release(tv);
+
+            TEST_ASSERT_EQ_PTR(ray_rel_load(dir), NULL);
+            TEST_ASSERT_EQ_PTR(ray_rel_mmap(dir), NULL);
+        }
+    }
+
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* --------------------------------------------------------------------------
  * Test: save then mmap (mmap path of csr_load_impl) + idempotent save (EEXIST branch)
  * -------------------------------------------------------------------------- */
 
@@ -3072,9 +3150,10 @@ static test_result_t test_csr_zero_src_nodes(void) {
     TEST_ASSERT_NOT_NULL(rel->fwd.targets);
     TEST_ASSERT_EQ_I(rel->fwd.targets->len, 0);
 
-    /* Reverse CSR (n_dst_nodes == 4) retains the three edges keyed by dst */
+    /* Reverse CSR (n_dst_nodes == 4): no src is a node of [0, 0), so no
+     * edge is kept there either */
     TEST_ASSERT_EQ_I(rel->rev.n_nodes, 4);
-    TEST_ASSERT_EQ_I(rel->rev.n_edges, 3);
+    TEST_ASSERT_EQ_I(rel->rev.n_edges, 0);
 
     ray_rel_free(rel);
     ray_release(edges);
@@ -3672,8 +3751,8 @@ static test_result_t test_csr_tiebreak_determinism(void) {
  * the size threshold: 0 forces the parallel path (the harness runs with
  * RAYFORCE_CORES=2, so the pool has a worker), INT64_MAX forces serial.
  * The graph spans several key buckets, has a hub past the insertion-sort
- * cut, parallel edges, out-of-range keys on both sides and, in one
- * variant, a value past int32 so the int64 scratch branch runs. */
+ * cut, parallel edges, out-of-range ids on both sides and, in one
+ * variant, a value past int32, which is out of range and dropped too. */
 static test_result_t csr_par_vs_serial(bool wide_value) {
     enum { N_NODES = 3000, M = 20000 };
     if (!ray_pool_par_dispatch_ok(ray_pool_get(), M, 0)) SKIP("no pool worker");
@@ -3716,9 +3795,9 @@ static test_result_t csr_par_vs_serial(bool wide_value) {
     for (int k = 0; k < 2; k++) {
         TEST_ASSERT(pa[k]->n_nodes == pb[k]->n_nodes, "n_nodes");
         TEST_ASSERT(pa[k]->n_edges == pb[k]->n_edges, "n_edges");
-        /* fwd drops the two bad-src edges; rev drops the two bad-dst ones
-         * plus the wide target when it is out of [0, N_NODES). */
-        int64_t expect = k == 0 ? M + 6 - 2 : M + 6 - 2 - (wide_value ? 1 : 0);
+        /* Both sides drop the two bad-src and the two bad-dst edges, plus
+         * the wide target, which is out of [0, N_NODES). */
+        int64_t expect = M + 6 - 4 - (wide_value ? 1 : 0);
         TEST_ASSERT(pa[k]->n_edges == expect, "out-of-range keys dropped per side");
         TEST_ASSERT(pa[k]->offsets->len == pb[k]->offsets->len, "offsets len");
         TEST_ASSERT(memcmp(ray_data(pa[k]->offsets), ray_data(pb[k]->offsets),
@@ -3731,14 +3810,20 @@ static test_result_t csr_par_vs_serial(bool wide_value) {
                            (size_t)pa[k]->n_edges * sizeof(int64_t)) == 0,
                     "rowmap identical");
     }
-    /* The wide value survived in fwd (values are stored unchecked). */
+    /* Node 7's explicit target is present when it is a node, gone when
+     * it is the wide value; every stored target is a node id. */
     int64_t cnt = 0;
     int64_t* nb = ray_csr_neighbors(&b->fwd, 7, &cnt);
-    TEST_ASSERT(cnt >= 2, "node 7 has its two explicit edges");
+    TEST_ASSERT(cnt >= (wide_value ? 1 : 2), "node 7 has its explicit edges");
     bool seen = false;
     for (int64_t i = 0; i < cnt; i++)
-        if (nb[i] == (wide_value ? (INT64_C(1) << 40) : 9)) seen = true;
-    TEST_ASSERT(seen, "node 7's explicit target is present");
+        if (nb[i] == 9) seen = true;
+    TEST_ASSERT(seen == !wide_value, "node 7's explicit target 9 iff kept");
+    for (int k = 0; k < 2; k++) {
+        const int64_t* t = (const int64_t*)ray_data(pb[k]->targets);
+        for (int64_t i = 0; i < pb[k]->n_edges; i++)
+            TEST_ASSERT(t[i] >= 0 && t[i] < N_NODES, "targets in range");
+    }
 
     ray_rel_free(a);
     ray_rel_free(b);
@@ -3760,7 +3845,7 @@ static test_result_t test_csr_parallel_fk_matches_serial(void) {
     int64_t* f = ray_alloc_raw((size_t)M * sizeof(int64_t));
     TEST_ASSERT(f, "scratch");
     for (int64_t i = 0; i < M; i++) f[i] = (i * 7919) % N_TARGET;
-    f[11] = -1; f[12] = N_TARGET; f[13] = INT64_C(1) << 40;   /* dropped in rev */
+    f[11] = -1; f[12] = N_TARGET; f[13] = INT64_C(1) << 40;   /* dropped */
     for (int64_t i = 0; i < M; i += 101) f[i] = 3;              /* a hub */
     ray_t* fv = ray_vec_from_raw(RAY_I64, f, M);
     ray_free_raw(f);
@@ -3782,7 +3867,7 @@ static test_result_t test_csr_parallel_fk_matches_serial(void) {
         const ray_csr_t* y = k == 0 ? &b->fwd : &b->rev;
         TEST_ASSERT(x->n_nodes == y->n_nodes, "n_nodes equal");
         TEST_ASSERT(x->n_edges == y->n_edges, "n_edges equal");
-        TEST_ASSERT(x->n_edges == (k == 0 ? M : M - 3), "edges kept per side");
+        TEST_ASSERT(x->n_edges == M - 3, "edges kept per side");
         TEST_ASSERT(x->offsets->len == y->offsets->len, "offsets len");
         TEST_ASSERT(memcmp(ray_data(x->offsets), ray_data(y->offsets),
                            (size_t)x->offsets->len * sizeof(int64_t)) == 0, "offsets identical");
@@ -3853,7 +3938,7 @@ static test_result_t test_csr_parallel_matches_serial(void) {
 
 /* A hub whose list is long enough to leave the insertion sort behind must
  * come out in the same (target, row) order as a short list does, in both
- * directions, with out-of-range keys dropped and their rows skipped. */
+ * directions, with out-of-range ids dropped and their rows skipped. */
 static test_result_t test_csr_hub_order(void) {
     ray_heap_init();
     (void)ray_sym_init();
@@ -3872,9 +3957,9 @@ static test_result_t test_csr_hub_order(void) {
     s[n] = 1; d[n] = 7; n++;
     s[n] = 1; d[n] = 3; n++;
     s[n] = 1; d[n] = 7; n++;
-    s[n] = -1; d[n] = 5;  n++;    /* src out of range: dropped from fwd */
-    s[n] = 60; d[n] = 5;  n++;    /* src out of range: dropped from fwd */
-    s[n] = 2;  d[n] = -3; n++;    /* dst out of range: kept in fwd, dropped from rev */
+    s[n] = -1; d[n] = 5;  n++;    /* src out of range: dropped from both */
+    s[n] = 60; d[n] = 5;  n++;    /* src out of range: dropped from both */
+    s[n] = 2;  d[n] = -3; n++;    /* dst out of range: dropped from both */
     s[n] = 2;  d[n] = 61; n++;
 
     ray_t* sv = ray_vec_from_raw(RAY_I64, s, n);
@@ -3887,8 +3972,8 @@ static test_result_t test_csr_hub_order(void) {
     ray_release(tbl);
     TEST_ASSERT_NOT_NULL(rel);
 
-    /* Forward: 200 + 3 + 2 kept (the two src=2 edges carry unchecked dsts). */
-    TEST_ASSERT_EQ_I(rel->fwd.n_edges, HUB + 3 + 2);
+    /* Forward: 200 + 3 kept. */
+    TEST_ASSERT_EQ_I(rel->fwd.n_edges, HUB + 3);
     TEST_ASSERT_TRUE(rel->fwd.sorted);
     int64_t* off = (int64_t*)ray_data(rel->fwd.offsets);
     int64_t* tgt = (int64_t*)ray_data(rel->fwd.targets);
@@ -3909,21 +3994,19 @@ static test_result_t test_csr_hub_order(void) {
     TEST_ASSERT_EQ_I(tgt[off[1]], 3);     TEST_ASSERT_EQ_I(row[off[1]], HUB + 1);
     TEST_ASSERT_EQ_I(tgt[off[1] + 1], 7); TEST_ASSERT_EQ_I(row[off[1] + 1], HUB);
     TEST_ASSERT_EQ_I(tgt[off[1] + 2], 7); TEST_ASSERT_EQ_I(row[off[1] + 2], HUB + 2);
-    /* Node 2 keeps both edges with their out-of-range dsts as given. */
-    TEST_ASSERT_EQ_I(off[3] - off[2], 2);
-    TEST_ASSERT_EQ_I(tgt[off[2]], -3);
-    TEST_ASSERT_EQ_I(tgt[off[2] + 1], 61);
+    /* Node 2's two edges had out-of-range dsts: none is kept. */
+    TEST_ASSERT_EQ_I(off[3] - off[2], 0);
 
-    /* Reverse: keyed by dst.  Node 5 gets the two edges whose src was out
-     * of range (their src is stored unchecked); node 7 gets rows 200, 202
+    /* Reverse: keyed by dst.  Node 5 gets only its 4 hub edges (the two
+     * whose src was out of range are dropped); node 7 gets rows 200, 202
      * from src 1 plus whichever hub edges hit 7. */
     int64_t* roff = (int64_t*)ray_data(rel->rev.offsets);
     int64_t* rtgt = (int64_t*)ray_data(rel->rev.targets);
     int64_t* rrow = (int64_t*)ray_data(rel->rev.rowmap);
-    TEST_ASSERT_EQ_I(rel->rev.n_edges, HUB + 3 + 2);
-    TEST_ASSERT_EQ_I(roff[6] - roff[5], 4 + 2);   /* 4 hub edges to 5, plus 2 */
-    TEST_ASSERT_EQ_I(rtgt[roff[5]], -1);          /* src -1 sorts first */
-    TEST_ASSERT_EQ_I(rtgt[roff[6] - 1], 60);      /* src 60 sorts last */
+    TEST_ASSERT_EQ_I(rel->rev.n_edges, HUB + 3);
+    TEST_ASSERT_EQ_I(roff[6] - roff[5], 4);       /* 4 hub edges to 5 */
+    TEST_ASSERT_EQ_I(rtgt[roff[5]], 0);
+    TEST_ASSERT_EQ_I(rtgt[roff[6] - 1], 0);
     for (int64_t i = roff[5] + 1; i < roff[6]; i++)
         TEST_ASSERT_TRUE(rtgt[i - 1] < rtgt[i] ||
                          (rtgt[i - 1] == rtgt[i] && rrow[i - 1] < rrow[i]));
@@ -4004,6 +4087,7 @@ const test_entry_t csr_entries[] = {
     { "csr/rel_n_nodes_api", test_rel_n_nodes_api, NULL, NULL },
     { "csr/rel_set_props_api", test_rel_set_props_api, NULL, NULL },
     { "csr/rel_save_load_errors", test_rel_save_load_errors, NULL, NULL },
+    { "csr/rel_load_bad_targets", test_rel_load_bad_targets, NULL, NULL },
     { "csr/rel_save_mmap_reuse", test_rel_save_mmap_reuse, NULL, NULL },
     { "csr/rel_free_null", test_rel_free_null, NULL, NULL },
     { "csr/rel_from_edges_errors", test_rel_from_edges_errors, NULL, NULL },
