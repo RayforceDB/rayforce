@@ -856,16 +856,40 @@ typedef struct {
     int64_t entry_point;
 } hnsw_file_header_t;
 
+/* Room for an index file path: the .emb.hnsw.set / .emb.hnsw.get wrappers
+ * accept a directory of up to 1022 bytes, and the longest file name,
+ * "/hnsw_layer_<int32>.bin", adds at most 27 more plus the NUL. */
+#define HNSW_PATH_CAP 1088
+
+/* Writes "<dir>/<name>" (or "<dir>/hnsw_layer_<layer>.bin" when name is
+ * NULL) into out[HNSW_PATH_CAP].  False when it does not fit: the caller
+ * refuses the directory rather than open a file at a name cut short. */
+static bool hnsw_file_path(char* out, const char* dir, const char* name, int32_t layer) {
+    int n = name ? snprintf(out, HNSW_PATH_CAP, "%s/%s", dir, name)
+                 : snprintf(out, HNSW_PATH_CAP, "%s/hnsw_layer_%d.bin", dir, (int)layer);
+    return n >= 0 && (size_t)n < HNSW_PATH_CAP;
+}
+
+/* True when every index file name under dir fits in out[HNSW_PATH_CAP]: the
+ * widest layer name, "hnsw_layer_<INT32_MIN>.bin", is longer than any other.
+ * Save and load share this limit, so what one writes the other can read. */
+static bool hnsw_dir_fits(char* out, const char* dir) {
+    return hnsw_file_path(out, dir, NULL, INT32_MIN);
+}
+
 ray_err_t ray_hnsw_save(const ray_hnsw_t* idx, const char* dir) {
     if (!idx || !dir) return RAY_ERR_IO;
 
-    if (ray_mkdir(dir) != RAY_OK) return RAY_ERR_IO;
-
-    char path[1024];
+    char path[HNSW_PATH_CAP];
     FILE* f;
 
+    /* Every name must fit before anything is created. */
+    if (!hnsw_dir_fits(path, dir)) return RAY_ERR_IO;
+
+    if (ray_mkdir(dir) != RAY_OK) return RAY_ERR_IO;
+
     /* Write header */
-    snprintf(path, sizeof(path), "%s/hnsw_header.bin", dir);
+    if (!hnsw_file_path(path, dir, "hnsw_header.bin", 0)) return RAY_ERR_IO;
     f = fopen(path, "wb");
     if (!f) return RAY_ERR_IO;
     hnsw_file_header_t hdr = {
@@ -879,22 +903,22 @@ ray_err_t ray_hnsw_save(const ray_hnsw_t* idx, const char* dir) {
         .entry_point = idx->entry_point
     };
     if (fwrite(&hdr, sizeof(hdr), 1, f) != 1) { fclose(f); return RAY_ERR_IO; }
-    fclose(f);
+    if (fclose(f) != 0) return RAY_ERR_IO;
 
     /* Write node levels */
-    snprintf(path, sizeof(path), "%s/hnsw_levels.bin", dir);
+    if (!hnsw_file_path(path, dir, "hnsw_levels.bin", 0)) return RAY_ERR_IO;
     f = fopen(path, "wb");
     if (!f) return RAY_ERR_IO;
     if (fwrite(idx->node_level, sizeof(int8_t), (size_t)idx->n_nodes, f) !=
         (size_t)idx->n_nodes) {
         fclose(f); return RAY_ERR_IO;
     }
-    fclose(f);
+    if (fclose(f) != 0) return RAY_ERR_IO;
 
     /* Write each layer */
     for (int32_t l = 0; l < idx->n_layers; l++) {
         const ray_hnsw_layer_t* layer = &idx->layers[l];
-        snprintf(path, sizeof(path), "%s/hnsw_layer_%d.bin", dir, l);
+        if (!hnsw_file_path(path, dir, NULL, l)) return RAY_ERR_IO;
         f = fopen(path, "wb");
         if (!f) return RAY_ERR_IO;
 
@@ -918,11 +942,11 @@ ray_err_t ray_hnsw_save(const ray_hnsw_t* idx, const char* dir) {
             }
         }
 
-        fclose(f);
+        if (fclose(f) != 0) return RAY_ERR_IO;
     }
 
     /* Write vectors */
-    snprintf(path, sizeof(path), "%s/hnsw_vectors.bin", dir);
+    if (!hnsw_file_path(path, dir, "hnsw_vectors.bin", 0)) return RAY_ERR_IO;
     f = fopen(path, "wb");
     if (!f) return RAY_ERR_IO;
     size_t vec_count = (size_t)idx->n_nodes * (size_t)idx->dim;
@@ -931,7 +955,7 @@ ray_err_t ray_hnsw_save(const ray_hnsw_t* idx, const char* dir) {
             fclose(f); return RAY_ERR_IO;
         }
     }
-    fclose(f);
+    if (fclose(f) != 0) return RAY_ERR_IO;
 
     return RAY_OK;
 }
@@ -1040,11 +1064,15 @@ static ray_hnsw_t* hnsw_load_impl(const char* dir, bool use_mmap) {
     if (!dir) return NULL;
     (void)use_mmap; /* mmap optimization deferred — both paths read into memory */
 
-    char path[1024];
+    char path[HNSW_PATH_CAP];
     FILE* f;
 
+    /* A directory too long for any index file name is refused before any
+     * open, whatever layer count the header would give. */
+    if (!hnsw_dir_fits(path, dir)) return NULL;
+
     /* Read header */
-    snprintf(path, sizeof(path), "%s/hnsw_header.bin", dir);
+    if (!hnsw_file_path(path, dir, "hnsw_header.bin", 0)) return NULL;
     f = fopen(path, "rb");
     if (!f) return NULL;
     hnsw_file_header_t hdr;
@@ -1077,7 +1105,7 @@ static ray_hnsw_t* hnsw_load_impl(const char* dir, bool use_mmap) {
     idx->owns_data = true;
 
     /* Read node levels */
-    snprintf(path, sizeof(path), "%s/hnsw_levels.bin", dir);
+    if (!hnsw_file_path(path, dir, "hnsw_levels.bin", 0)) { ray_hnsw_free(idx); return NULL; }
     f = fopen(path, "rb");
     if (!f) { ray_hnsw_free(idx); return NULL; }
     idx->node_level = (int8_t*)ray_sys_alloc((size_t)hdr.n_nodes * sizeof(int8_t));
@@ -1091,7 +1119,7 @@ static ray_hnsw_t* hnsw_load_impl(const char* dir, bool use_mmap) {
     /* Read each layer */
     for (int32_t l = 0; l < hdr.n_layers; l++) {
         ray_hnsw_layer_t* layer = &idx->layers[l];
-        snprintf(path, sizeof(path), "%s/hnsw_layer_%d.bin", dir, l);
+        if (!hnsw_file_path(path, dir, NULL, l)) { ray_hnsw_free(idx); return NULL; }
         f = fopen(path, "rb");
         if (!f) { ray_hnsw_free(idx); return NULL; }
 
@@ -1135,7 +1163,7 @@ static ray_hnsw_t* hnsw_load_impl(const char* dir, bool use_mmap) {
         return NULL;
     }
     /* Read vectors */
-    snprintf(path, sizeof(path), "%s/hnsw_vectors.bin", dir);
+    if (!hnsw_file_path(path, dir, "hnsw_vectors.bin", 0)) { ray_hnsw_free(idx); return NULL; }
     f = fopen(path, "rb");
     if (!f) { ray_hnsw_free(idx); return NULL; }
     size_t vec_count = (size_t)hdr.n_nodes * (size_t)hdr.dim;
