@@ -104,6 +104,8 @@ ray_rel_t* ray_rel_build(
 );
 ```
 
+Both builders keep an edge only when both of its ends are nodes: a source in `[0, n_src_nodes)` and a destination in `[0, n_dst_nodes)` (for `ray_rel_build`, the row is the source and its foreign key must lie in `[0, n_target_nodes)`). Any other row, a null or negative id included, is in neither the forward nor the reverse CSR, so every stored target is a valid node of the other side.
+
 ### Complete C Example
 
 Build a small social graph with 4 users and query neighbors:
@@ -255,6 +257,8 @@ ray_rel_t* ray_rel_mmap(const char* dir);
 ```
 
 Maps the column files directly into the address space without copying. The vectors are marked as `mmod=1` (file-mmap), making them read-only. This is ideal for large graphs that exceed available RAM — the OS page cache handles eviction transparently.
+
+Both loaders return `NULL` for a saved relationship whose forward targets are not all in `[0, rev.n_nodes)` or whose reverse targets are not all in `[0, fwd.n_nodes)`. This check reads every target once, so `ray_rel_mmap` touches the whole targets files at load. A relationship saved by an older build that kept such edges must be rebuilt from its edge table and saved again.
 
 !!! note "mmap vs. eager load"
     Use `ray_rel_mmap` for graphs that are larger than available memory or when startup time matters. Use `ray_rel_load` when you need to mutate the graph or want predictable query latency without page faults.

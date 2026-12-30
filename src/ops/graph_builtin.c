@@ -123,8 +123,12 @@ static ray_t* widen_to_i64(ray_t* col) {
             for (int64_t i = 0; i < n; i++) dst[i] = (int64_t)((uint8_t*)src)[i];
             break;
         case RAY_SYM:
-            for (int64_t i = 0; i < n; i++)
-                dst[i] = read_col_i64(src, i, RAY_SYM, col->attrs);
+            /* Symbol id 0 is the null symbol: map it to the I64 null so the
+             * build drops its row like any other null endpoint. */
+            for (int64_t i = 0; i < n; i++) {
+                int64_t id = read_col_i64(src, i, RAY_SYM, col->attrs);
+                dst[i] = id == 0 ? NULL_I64 : id;
+            }
             break;
         default:
             ray_release(out);
@@ -134,20 +138,25 @@ static ray_t* widen_to_i64(ray_t* col) {
 }
 
 /* Compute n_nodes for a relationship by scanning a widened I64 column.
- * Returns max(col[i]) + 1, or 0 if the column is empty. */
+ * Returns max(col[i]) + 1, or 0 if the column is empty or holds no
+ * non-negative id (a null is a negative sentinel), or -1 when the largest
+ * id is INT64_MAX and the count does not fit. */
 static int64_t max_plus_one(ray_t* col_i64) {
     int64_t n = col_i64->len;
     if (n <= 0) return 0;
     int64_t* d = (int64_t*)ray_data(col_i64);
     int64_t mx = d[0];
     for (int64_t i = 1; i < n; i++) if (d[i] > mx) mx = d[i];
+    if (mx == INT64_MAX) return -1;
     return mx >= 0 ? mx + 1 : 0;
 }
 
 /* --------------------------------------------------------------------------
  * (.graph.build T 'src 'dst [ 'weight ]) → graph handle
  *
- * Builds a CSR over the rows of T.  src/dst columns must be integer- or
+ * Builds a CSR over the rows of T.  Node ids are 0 .. max id; a row whose
+ * src or dst is null or negative is no edge (ray_rel_from_edges drops it
+ * from both directions).  src/dst columns must be integer- or
  * sym-typed; if either is not RAY_I64 it is widened into a temporary I64
  * vector for ray_rel_from_edges.  When a weight column is supplied, it
  * must be RAY_F64 and is exposed via ray_rel_set_props for algorithms
@@ -188,6 +197,10 @@ ray_t* ray_graph_build_fn(ray_t** args, int64_t n) {
      * specific node universe can post-process by reusing fk-build. */
     int64_t n_src = max_plus_one(src_i64);
     int64_t n_dst = max_plus_one(dst_i64);
+    if (n_src < 0 || n_dst < 0) {
+        ray_release(src_i64); ray_release(dst_i64);
+        return ray_error("domain", "graph.build: node id %lld is too large", (long long)INT64_MAX);
+    }
     int64_t n_nodes = n_src > n_dst ? n_src : n_dst;
 
     /* Build a temporary edge table that holds the widened columns under the

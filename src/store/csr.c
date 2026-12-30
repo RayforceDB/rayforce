@@ -136,10 +136,10 @@ typedef struct {
     const int64_t* keys;      /* NULL: key = row index */
     const int64_t* vals;
     int64_t   n_edges, n_nodes;
+    int64_t   n_vals;         /* a kept edge's value lies in [0, n_vals) */
     int       T, B, shift;
     bool      narrow;         /* int32 scratch */
     int64_t*  hist;           /* [T * B]: counts, then cursors */
-    uint8_t*  wide;           /* [T]: a task saw an in-range value past int32 */
     int64_t*  bstart;         /* [B + 1]: bucket edge ranges in scratch */
     void*     skeys; void* svals;   /* int32 or int64, n_edges each */
     int64_t*  srow;           /* n_edges */
@@ -149,6 +149,12 @@ typedef struct {
 
 static inline int64_t csr_par_key(const csr_par_t* c, int64_t i) {
     return c->keys ? c->keys[i] : i;
+}
+
+/* An edge is kept when both its key and its value are node ids. */
+static inline bool csr_par_keep(const csr_par_t* c, int64_t i, int64_t k) {
+    int64_t v = c->vals[i];
+    return k >= 0 && k < c->n_nodes && v >= 0 && v < c->n_vals;
 }
 
 static void csr_par_task_range(const csr_par_t* c, uint32_t t,
@@ -164,15 +170,11 @@ static void csr_par_hist_fn(void* ctx, uint32_t wid, int64_t start, int64_t end)
     uint32_t t = (uint32_t)start;
     int64_t lo, hi; csr_par_task_range(c, t, &lo, &hi);
     int64_t* h = c->hist + (size_t)t * c->B;
-    bool wide = false;
     for (int64_t i = lo; i < hi; i++) {
         int64_t k = csr_par_key(c, i);
-        if (k < 0 || k >= c->n_nodes) continue;
+        if (!csr_par_keep(c, i, k)) continue;
         h[k >> c->shift]++;
-        int64_t v = c->vals[i];
-        wide |= (v < INT32_MIN || v > INT32_MAX);
     }
-    c->wide[t] = wide;
 }
 
 /* Phase 2: per-task scatter into bucket-ordered scratch. */
@@ -186,7 +188,7 @@ static void csr_par_scatter_fn(void* ctx, uint32_t wid, int64_t start, int64_t e
         int32_t* sk = (int32_t*)c->skeys; int32_t* sv = (int32_t*)c->svals;
         for (int64_t i = lo; i < hi; i++) {
             int64_t k = csr_par_key(c, i);
-            if (k < 0 || k >= c->n_nodes) continue;
+            if (!csr_par_keep(c, i, k)) continue;
             int64_t p = cur[k >> c->shift]++;
             sk[p] = (int32_t)k; sv[p] = (int32_t)c->vals[i]; c->srow[p] = i;
         }
@@ -194,7 +196,7 @@ static void csr_par_scatter_fn(void* ctx, uint32_t wid, int64_t start, int64_t e
         int64_t* sk = (int64_t*)c->skeys; int64_t* sv = (int64_t*)c->svals;
         for (int64_t i = lo; i < hi; i++) {
             int64_t k = csr_par_key(c, i);
-            if (k < 0 || k >= c->n_nodes) continue;
+            if (!csr_par_keep(c, i, k)) continue;
             int64_t p = cur[k >> c->shift]++;
             sk[p] = k; sv[p] = c->vals[i]; c->srow[p] = i;
         }
@@ -261,7 +263,7 @@ static void csr_par_drop(ray_t** v) {
  * the caller reports RAY_ERR_CANCEL rather than hand back a CSR whose
  * skipped tasks never wrote their slots). */
 static int csr_build_parallel(const int64_t* keys, const int64_t* vals,
-                              int64_t n_edges, int64_t n_nodes,
+                              int64_t n_edges, int64_t n_nodes, int64_t n_vals,
                               ray_csr_t* out) {
     ray_pool_t* pool = ray_pool_get();
     if (!ray_pool_par_dispatch_ok(pool, n_edges, ray_csr_par_min_edges) ||
@@ -273,13 +275,13 @@ static int csr_build_parallel(const int64_t* keys, const int64_t* vals,
     while (((n_nodes - 1) >> shift) >= CSR_PAR_BUCKETS) shift++;
     int B = (int)(((n_nodes - 1) >> shift) + 1);
     csr_par_t c = { .keys = keys, .vals = vals, .n_edges = n_edges,
-                    .n_nodes = n_nodes, .T = T, .B = B, .shift = shift };
+                    .n_nodes = n_nodes, .n_vals = n_vals,
+                    .T = T, .B = B, .shift = shift };
     c.hist   = ray_calloc_raw((size_t)T * B * sizeof(int64_t));
-    c.wide   = ray_calloc_raw((size_t)T);
     c.bstart = ray_alloc_raw((size_t)(B + 1) * sizeof(int64_t));
     c.srow   = ray_alloc_raw((size_t)n_edges * sizeof(int64_t));
     c.pos    = ray_alloc_raw((size_t)n_nodes * sizeof(int64_t));
-    bool ok = c.hist && c.wide && c.bstart && c.srow && c.pos;
+    bool ok = c.hist && c.bstart && c.srow && c.pos;
     bool cancelled = false;
 
     if (ok) {
@@ -287,11 +289,9 @@ static int csr_build_parallel(const int64_t* keys, const int64_t* vals,
         cancelled = csr_par_cancelled(pool);
     }
     if (ok && !cancelled) {
-        /* Scratch width, known only now: values are stored unchecked (an
-         * out-of-range dst stays in fwd), so the narrow scratch needs every
-         * kept edge's value to fit, and phase 1 saw them all. */
-        bool narrow = n_nodes <= INT32_MAX;
-        for (int t = 0; t < T && narrow; t++) narrow = !c.wide[t];
+        /* Every kept key lies in [0, n_nodes) and every kept value in
+         * [0, n_vals): the narrow scratch holds both when they fit. */
+        bool narrow = n_nodes <= INT32_MAX && n_vals <= INT32_MAX;
         c.narrow = narrow;
         size_t cell = narrow ? sizeof(int32_t) : sizeof(int64_t);
         c.skeys = ray_alloc_raw((size_t)n_edges * cell);
@@ -341,7 +341,7 @@ static int csr_build_parallel(const int64_t* keys, const int64_t* vals,
             out->n_edges = 0;
         }
     }
-    ray_free_raw(c.hist);  ray_free_raw(c.wide); ray_free_raw(c.bstart);
+    ray_free_raw(c.hist);  ray_free_raw(c.bstart);
     ray_free_raw(c.skeys); ray_free_raw(c.svals);
     ray_free_raw(c.srow);  ray_free_raw(c.pos);
     if (cancelled) return -1;
@@ -363,17 +363,21 @@ static void csr_built(ray_csr_t* out, int64_t n_edges, bool sort_targets) {
  * keys[i] is the list an edge belongs to and vals[i] its target; a NULL
  * keys means key = i (an FK column: every row of the source table is one
  * node with one outgoing edge).  An edge whose key falls outside
- * [0, n_nodes) is dropped; its val is stored as-is, like the row index.
+ * [0, n_nodes) or whose val falls outside [0, n_vals) (the node count of
+ * the other direction) is dropped, so that every stored target is a node
+ * id the algorithms can index with; a null (a negative sentinel) is
+ * dropped the same way.  Both directions of a relation drop the same rows.
  *
  * The lists come out sorted by (target, row), the one order a build from
  * these edges has ever had, so `sort_targets` only records that fact. */
 static ray_err_t csr_build_direct(const int64_t* keys, const int64_t* vals,
                                   int64_t n_edges, int64_t n_nodes,
+                                  int64_t n_vals,
                                   bool sort_targets, ray_csr_t* out) {
     out->n_nodes = n_nodes;
     out->props = NULL;
 
-    int par = csr_build_parallel(keys, vals, n_edges, n_nodes, out);
+    int par = csr_build_parallel(keys, vals, n_edges, n_nodes, n_vals, out);
     if (par < 0) return RAY_ERR_CANCEL;
     if (par > 0) {
         csr_built(out, n_edges, sort_targets);
@@ -389,7 +393,7 @@ static ray_err_t csr_build_direct(const int64_t* keys, const int64_t* vals,
     int64_t valid_edges = 0;
     for (int64_t i = 0; i < n_edges; i++) {
         int64_t key = keys ? keys[i] : i;
-        if (key >= 0 && key < n_nodes) { off[key + 1]++; valid_edges++; }
+        if (key >= 0 && key < n_nodes && vals[i] >= 0 && vals[i] < n_vals) { off[key + 1]++; valid_edges++; }
     }
     out->n_edges = valid_edges;
 
@@ -429,7 +433,7 @@ static ray_err_t csr_build_direct(const int64_t* keys, const int64_t* vals,
 
     for (int64_t i = 0; i < n_edges; i++) {
         int64_t key = keys ? keys[i] : i;
-        if (key >= 0 && key < n_nodes) {
+        if (key >= 0 && key < n_nodes && vals[i] >= 0 && vals[i] < n_vals) {
             int64_t p = pos[key]++;
             tgt[p] = vals[i];
             rmap[p] = i;
@@ -482,7 +486,7 @@ ray_rel_t* ray_rel_from_edges(ray_t* edge_table,
 
     /* Forward CSR: lists keyed by src, targets are dst. */
     ray_err_t err = csr_build_direct(src_data, dst_data, n_edges, n_src_nodes,
-                                     sort_targets, &rel->fwd);
+                                     n_dst_nodes, sort_targets, &rel->fwd);
     if (err != RAY_OK) {
         ray_sys_free(rel);
         return NULL;
@@ -490,7 +494,7 @@ ray_rel_t* ray_rel_from_edges(ray_t* edge_table,
 
     /* Reverse CSR: lists keyed by dst, targets are src. */
     err = csr_build_direct(dst_data, src_data, n_edges, n_dst_nodes,
-                           sort_targets, &rel->rev);
+                           n_src_nodes, sort_targets, &rel->rev);
     if (err != RAY_OK) {
         csr_free(&rel->fwd);
         ray_sys_free(rel);
@@ -529,7 +533,7 @@ ray_rel_t* ray_rel_build(ray_t* from_table, const char* fk_col,
 
     /* Forward CSR: row i is node i with the single edge i -> fk[i]. */
     ray_err_t err = csr_build_direct(NULL, fk_data, n_edges, n_src_nodes,
-                                     sort_targets, &rel->fwd);
+                                     n_target_nodes, sort_targets, &rel->fwd);
     if (err != RAY_OK) {
         ray_sys_free(rel);
         return NULL;
@@ -545,7 +549,7 @@ ray_rel_t* ray_rel_build(ray_t* from_table, const char* fk_col,
     int64_t* rows = (int64_t*)ray_data(rows_hdr);
     for (int64_t i = 0; i < n_edges; i++) rows[i] = i;
     err = csr_build_direct(fk_data, rows, n_edges, n_target_nodes,
-                           sort_targets, &rel->rev);
+                           n_src_nodes, sort_targets, &rel->rev);
     ray_free(rows_hdr);
     if (err != RAY_OK) {
         csr_free(&rel->fwd);
@@ -777,6 +781,17 @@ ray_err_t ray_rel_save(ray_rel_t* rel, const char* dir) {
     return err;
 }
 
+/* Every target of one direction is a node of the other: the algorithms
+ * index per-node arrays with them.  A saved CSR that breaks this (a corrupt
+ * file, or one written before the build dropped such edges) is refused. */
+static bool csr_targets_in(const ray_csr_t* csr, int64_t n_other) {
+    if (csr->targets->type != RAY_I64) return false;
+    const int64_t* tgt = (const int64_t*)ray_data(csr->targets);
+    for (int64_t i = 0; i < csr->n_edges; i++)
+        if (tgt[i] < 0 || tgt[i] >= n_other) return false;
+    return true;
+}
+
 static ray_rel_t* rel_load_impl(const char* dir, bool use_mmap) {
     if (!dir) return NULL;
 
@@ -790,6 +805,13 @@ static ray_rel_t* rel_load_impl(const char* dir, bool use_mmap) {
     err = csr_load_impl(&rel->rev, dir, "rev", use_mmap);
     if (err != RAY_OK) {
         csr_free(&rel->fwd);
+        ray_sys_free(rel);
+        return NULL;
+    }
+
+    if (!csr_targets_in(&rel->fwd, rel->rev.n_nodes) ||
+        !csr_targets_in(&rel->rev, rel->fwd.n_nodes)) {
+        csr_free(&rel->fwd); csr_free(&rel->rev);
         ray_sys_free(rel);
         return NULL;
     }

@@ -1,0 +1,75 @@
+;; A row of .graph.build whose src or dst is null or negative is no edge
+;; (#3468).  Such a destination used to go into the forward CSR as it was,
+;; and the algorithms then used it as an index into their per-node arrays.
+;; Every algorithm must now see exactly the graph of the valid rows.
+;;
+;; Valid rows 0->1 (w 1), 0->2 (w 4), 1->2 (w 2); then rows with a null,
+;; -1, -1000000000 or the I32 null (as an I64 number) as dst, and a null or
+;; -1 as src.  Node ids run 0..2 in every graph below.
+
+(set Cols (fn [t] (map (fn [c] (at t c)) (key t))))
+(set Mk (fn [s d] (.graph.build (table [src dst w] (list s d (take [1.0 4.0 2.0 9.0 9.0 9.0 9.0 9.0 9.0] (count s)))) 'src 'dst 'w)))
+(set Ok (Mk [0 0 1] [1 2 2]))
+(set S64 [0 0 1 0 0 0 0 0Nl -1])
+(set D64 [1 2 2 0Nl -1 -1000000000 -2147483648 1 1])
+(set G64 (Mk S64 D64))
+(set G32 (Mk (as 'I32 S64) (as 'I32 D64)))
+(set G16 (Mk (as 'I16 [0 0 1 0 0 0 0 0Nl -1]) (as 'I16 [1 2 2 0Nl -1 -32767 -1000 1 1])))
+(type (at (table [d] (list (as 'I32 D64))) 'd))         -- 'I32
+(type (at (table [d] (list (as 'I16 [1 0Nl]))) 'd))     -- 'I16
+
+;; --- the bad rows are in neither direction ---
+(at (.graph.info G64) 'n_nodes)                 -- 3
+(at (.graph.info G64) 'n_edges)                 -- 3
+(at (.graph.info G32) 'n_edges)                 -- 3
+(at (.graph.info G16) 'n_edges)                 -- 3
+(Cols (.graph.expand G64 0 0))                  -- (Cols (.graph.expand Ok 0 0))
+(Cols (.graph.expand G64 1 1))                  -- (Cols (.graph.expand Ok 1 1))
+(Cols (.graph.expand G64 2 2))                  -- (Cols (.graph.expand Ok 2 2))
+(Cols (.graph.expand G32 0 2))                  -- (Cols (.graph.expand Ok 0 2))
+(Cols (.graph.expand G16 1 2))                  -- (Cols (.graph.expand Ok 1 2))
+
+;; --- every algorithm gives the answer of the valid rows ---
+(set Same (fn [f] (and (identical (Cols (f G64)) (Cols (f Ok))) (and (identical (Cols (f G32)) (Cols (f Ok))) (identical (Cols (f G16)) (Cols (f Ok)))))))
+(Same (fn [g] (.graph.dijkstra g 0)))           -- true
+(Same (fn [g] (.graph.dijkstra g 0 2)))         -- true
+(Same (fn [g] (.graph.k-shortest g 0 2 3)))     -- true
+(Same (fn [g] (.graph.shortest-path g 0 2)))    -- true
+(Same (fn [g] (.graph.mst g)))                  -- true
+(Same (fn [g] (.graph.pagerank g)))             -- true
+(Same (fn [g] (.graph.connected g)))            -- true
+(Same (fn [g] (.graph.louvain g)))              -- true
+(Same (fn [g] (.graph.degree g)))               -- true
+(Same (fn [g] (.graph.topsort g)))              -- true
+(Same (fn [g] (.graph.dfs g 0)))                -- true
+(Same (fn [g] (.graph.cluster g)))              -- true
+(Same (fn [g] (.graph.betweenness g)))          -- true
+(Same (fn [g] (.graph.closeness g)))            -- true
+(Same (fn [g] (.graph.var-expand g 0 1 3)))     -- true
+(Same (fn [g] (.graph.var-expand g 2 1 3 1)))   -- true
+(Same (fn [g] (.graph.var-expand g 1 1 3 2)))   -- true
+(Same (fn [g] (.graph.expand g 2 1)))           -- true
+;; a walk only ever steps to a node id
+(all (map (fn [i] (all (in (at (.graph.random-walk G64 0 8) '_node) [0 1 2]))) (til 20))) -- true
+(all (map (fn [i] (all (in (at (.graph.random-walk G32 0 8) '_node) [0 1 2]))) (til 20))) -- true
+(all (map (fn [i] (all (in (at (.graph.random-walk G16 0 8) '_node) [0 1 2]))) (til 20))) -- true
+
+;; --- a graph of bad rows only has no edge ---
+(at (.graph.info (Mk [0 1] [-1 0Nl])) 'n_edges) -- 0
+(count (.graph.dijkstra (Mk [0 1 0] [-1 0Nl 0]) 0))     -- 1
+
+;; --- the null symbol (id 0) is a null endpoint too, in either column ---
+(set Sy (as 'SYM [x ']))
+(nil? (at Sy 1))                                -- true
+(set Gs (.graph.build (table [s d] (list [1 1] Sy)) 's 'd))
+(at (.graph.info Gs) 'n_edges)                  -- 1
+(count (at (.graph.expand Gs 1 0) '_dst))       -- 1
+(== 0 (at (at (.graph.expand Gs 1 0) '_dst) 0)) -- false
+(set Gr (.graph.build (table [s d] (list Sy [1 1])) 's 'd))
+(at (.graph.info Gr) 'n_edges)                  -- 1
+(count (at (.graph.expand Gr 1 1) '_dst))       -- 1
+(== 0 (at (at (.graph.expand Gr 1 1) '_dst) 0)) -- false
+
+;; --- an id whose count does not fit ---
+(.graph.build (table [src dst] (list [0] [9223372036854775807])) 'src 'dst) !- domain
+(.graph.build (table [src dst] (list [9223372036854775807] [0])) 'src 'dst) !- domain

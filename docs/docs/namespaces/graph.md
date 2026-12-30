@@ -35,7 +35,7 @@ Signatures:
 - `(.graph.build tbl 'src 'dst)` — unweighted graph.
 - `(.graph.build tbl 'src 'dst 'weight)` — weighted graph; the weight column must be numeric (`I64`/`I32`/`F32`/`F64` — coerced to `F64` internally).
 
-`src`/`dst` columns can be `I64`/`I32`/`I16`/`U8`/`SYM` — non-`I64` columns are widened to `I64` into a scratch vector. The node universe is `max(max(src), max(dst)) + 1`.
+`src`/`dst` columns can be `I64`/`I32`/`I16`/`U8`/`SYM` — non-`I64` columns are widened to `I64` into a scratch vector. The node universe is `max(max(src), max(dst)) + 1`, so node ids run from 0 to the largest id in either column; an id of `9223372036854775807` is a `domain` error, as its count does not fit. A row whose `src` or `dst` is null (the null symbol included) or negative is no edge: it is in neither direction of the graph, `.graph.info` does not count it, and no algorithm follows it. Its valid end still counts toward the node universe, so it can be an isolated node.
 
 A null weight of any type (`0Nl`, `0Ni`, `0Ne`, `0Nf`) becomes `0Nf`. The weighted algorithms (`.graph.dijkstra`, `.graph.k-shortest`, `.graph.mst`, and A* in the C API) treat such an edge as missing. It stays in the graph: `.graph.info` counts it, and the algorithms that do not read weights follow it.
 
@@ -113,7 +113,7 @@ Signature: `(.graph.shortest-path g src dst [max-depth])`. Bidirectional BFS —
 
 Signature: `(.graph.dijkstra g src [dst] [max-depth])`. With `dst` omitted (or `null`) it runs single-source mode, returning all reachable nodes. With `dst` set, it returns the path to that target. `max-depth` defaults to 255.
 
-Requires that the graph was built with a weight column — otherwise returns `schema` error "graph has no weight column". A negative weight on any edge the graph keeps, reachable or not, is a `domain` error naming its row of the table; one on a row the build dropped (a null or negative source) is ignored. The first query on a graph checks all its weights, and later `.graph.dijkstra` or `.graph.k-shortest` queries on it do not repeat that while it keeps the same weight column and the check passed; the graph remembers only the last column that passed.
+Requires that the graph was built with a weight column — otherwise returns `schema` error "graph has no weight column". A negative weight on any edge the graph keeps, reachable or not, is a `domain` error naming its row of the table; one on a row the build dropped (a null or negative source or destination) is ignored. The first query on a graph checks all its weights, and later `.graph.dijkstra` or `.graph.k-shortest` queries on it do not repeat that while it keeps the same weight column and the check passed; the graph remembers only the last column that passed.
 
 ```lisp
 ;; Single-source distances from node 0
@@ -125,7 +125,7 @@ Requires that the graph was built with a weight column — otherwise returns `sc
 
 ## `.graph.k-shortest` { #graph-k-shortest }
 
-Signature: `(.graph.k-shortest g src dst k)`. Yen's algorithm — finds up to `k` shortest weighted paths between `src` and `dst`. `k` must be in `[1, 65535]`. Requires a weight column. Paths are distinct by node sequence and come in order of cost; which of several equal-cost paths are returned, and in what order, is unspecified (see [k-shortest](../graph/algorithms.md#op_k_shortest-yens-k-shortest-paths)). Each hop costs its cheapest parallel edge, and edges with a null weight (`0Nf`) are not used. A negative weight on any edge of the graph, reachable or not, is a `domain` error; one on a row the build dropped (a null source) is ignored, as in `.graph.dijkstra`. The first query on a graph checks all its weights; later ones do not repeat that.
+Signature: `(.graph.k-shortest g src dst k)`. Yen's algorithm — finds up to `k` shortest weighted paths between `src` and `dst`. `k` must be in `[1, 65535]`. Requires a weight column. Paths are distinct by node sequence and come in order of cost; which of several equal-cost paths are returned, and in what order, is unspecified (see [k-shortest](../graph/algorithms.md#op_k_shortest-yens-k-shortest-paths)). Each hop costs its cheapest parallel edge, and edges with a null weight (`0Nf`) are not used. A negative weight on any edge of the graph, reachable or not, is a `domain` error; one on a row the build dropped (a null or negative source or destination) is ignored, as in `.graph.dijkstra`. The first query on a graph checks all its weights; later ones do not repeat that.
 
 ## `.graph.pagerank` { #graph-pagerank }
 
