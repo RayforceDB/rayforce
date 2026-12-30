@@ -3886,9 +3886,9 @@ enum { PQX_DICT = 1, PQX_FALLBACK = 2, PQX_SNAPPY = 4, PQX_LATE = 8, PQX_NOSTATS
                                               * footer (pages stored as written); PQX_HUGERAW: total_uncompressed_size
                                               * INT64_MAX - 4096 in the footer (the pages as written) */
 static int64_t pqx_rows = 1, pqx_groups = 1;   /* the file the functions describe */
-/* pqx_empty >= 0: that row group has no rows (the others share them), its
- * chunks written as pyarrow writes a zero-row group's: a dictionary
- * column's an empty dictionary page and data_page_offset 0 */
+/* pqx_empty >= 0: that row group has no rows (the others share them).
+ * In the zero-row group, each dictionary column's chunk contains only
+ * an empty dictionary page and has data_page_offset 0. */
 static int64_t pqx_empty = -1;
 static int64_t pqx_lo(int64_t rows, int64_t groups, int64_t g) {
     if (pqx_empty < 0 || groups < 2) return rows * g / groups;
@@ -4115,7 +4115,7 @@ static bool pqx_synth(const char* path, int64_t rows, int64_t groups, int n, con
                 pqx_page(&f, 0, &body, b - a, ids ? 8 : 0, codec, &rawt[i]);
                 ray_sys_free(levels.p); ray_sys_free(values.p); ray_sys_free(body.p);
             }
-            if (g == pqx_empty && dicted) dpo[i] = 0;   /* no data page: pyarrow writes offset 0 */
+            if (g == pqx_empty && dicted) dpo[i] = 0;   /* no data page, so offset 0 */
             if (dict.bad || doff.bad) f.bad = true;
             ray_sys_free(dict.p); ray_sys_free(doff.p);
             stored[i] = (int64_t)f.n - start[i];
@@ -5208,9 +5208,9 @@ static test_result_t test_pq_sk_lying_stats(void) {
     PASS();
 #endif
 }
-/* A row group of no rows amid the others, written as pyarrow writes one (a
- * dictionary column's chunk an empty dictionary page and data_page_offset
- * 0): nothing to decode, so it neither unbounds a dictionary column nor
+/* A zero-row group among nonempty groups has only an empty dictionary
+ * page per dictionary column and data_page_offset 0.  There is nothing
+ * to decode, so it neither unbounds a dictionary column nor
  * stops its seeding.  p and q go direct and seeded, u grouped, on one and
  * four workers alike; and a small file of the same make goes direct. */
 static test_result_t test_pq_symgrp_empty_group(void) {
@@ -5623,7 +5623,7 @@ static test_result_t test_pq_sk4_unsure_small_text(void) {
 #endif
 }
 /* A mixed import (p, q direct and seeded, u grouped) and an all-direct one
- * (no u) over a file with a zero-row group (pyarrow's layout) and a row
+ * (no u) over a file with a zero-row group and a row
  * group whose q chunk holds nulls only (an empty dictionary page, ids of no
  * value): on 1, 2, 4 and 8 workers, the direct passes reversed on 1, 4 and
  * 8; every run the same files as one worker's, every row right, the

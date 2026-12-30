@@ -15,7 +15,7 @@
 ;; Data: k/g give two groups; x is null at row 6 (group A), y at row 3
 ;; (group B).  Valid pairs per group (same for every type combo):
 ;;   A: (1,10) (3,33) (5,52)   B: (2,20) (6,61) (8,83)
-;; Truth (numpy over the valid pairs):
+;; Expected values computed independently over the valid pairs:
 ;;   A: wsum 369  wavg 41      pearson 0.9984917035155825  cov 28      scov 42
 ;;   B: wsum 1070 wavg 66.875  pearson 0.999842784232034   cov 65.111~ scov 97.666~
 
