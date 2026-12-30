@@ -1730,7 +1730,7 @@ static test_result_t test_compile_nest_walks_small_stack(void) {
 }
 
 /* An `if` whose taken arm is a vector of another length than the rows,
- * under many `if`s, deep, or at the end of a long chain, on stacks of 128 KB
+ * under many `if`s, deep, or at the end of a long chain, on stacks of 256 KB
  * to 2 MB (#3478): the query raises length, or limit when the stack is too
  * short for the walk that registers the `if`s, and never answers with the arm handed to each row that takes it,
  * a list column. */
@@ -1800,7 +1800,10 @@ static test_result_t test_compile_rowif_registry_small_stack(void) {
 #if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
     enum { KB_LO = 512, KB_HI = 2048, KB_STEP = 64 };
 #else
-    enum { KB_LO = 128, KB_HI = 1024, KB_STEP = 32 };
+    /* From 256 KB, as nest_walks_small_stack: glibc carves the static TLS
+     * (about 100 KB here) out of the thread's stack, and below that the
+     * planner's own walks, which take no part in this, run out first. */
+    enum { KB_LO = 256, KB_HI = 1024, KB_STEP = 32 };
 #endif
     int wrong = 0;
     char first[200] = "";
