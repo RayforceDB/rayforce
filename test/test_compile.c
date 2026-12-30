@@ -1729,6 +1729,110 @@ static test_result_t test_compile_nest_walks_small_stack(void) {
 #endif
 }
 
+/* An `if` whose taken arm is a vector of another length than the rows,
+ * under many `if`s, deep, or at the end of a long chain, on stacks of 128 KB
+ * to 2 MB (#3478): the query raises length, or limit when the stack is too
+ * short for the walk that registers the `if`s, and never answers with the arm handed to each row that takes it,
+ * a list column. */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+typedef struct { ray_t* ast; int got; char code[16]; } rowif_stack_arg_t;
+static void* rowif_stack_worker(void* out) {
+    rowif_stack_arg_t* arg = out;
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) { arg->got = -1; return NULL; }
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    ray_t* r = ray_eval(arg->ast);
+    /* 0: length or limit,
+     * 1: an answer, 2: another error */
+    if (r && RAY_IS_ERR(r)) {
+        const char* c = ray_err_code(r);
+        snprintf(arg->code, sizeof arg->code, "%.15s", c);
+        arg->got = (strcmp(c, "length") == 0 || strcmp(c, "limit") == 0) ? 0 : 2;
+        ray_error_free(r);
+    } else {
+        arg->got = 1;
+        if (r) ray_release(r);
+    }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    /* Hand the heap to the next worker: hundreds of exiting threads must
+     * not each leave one behind for later heap tests to count. */
+    ray_heap_abandon();
+    return NULL;
+}
+#endif
+static test_result_t test_compile_rowif_registry_small_stack(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set rsT (table [v] (list [0 1 2 3 4])))");
+    EVAL_OK("(set rsG (fn [x] x (let y 1) (> x y)))");
+    /* the inner `if`, rows 2 to 4 take [1 2], under 16, 33 and 63 levels
+     * of (+ 0 ...), under 40 outer `if`s, and a chain of 40 pairs */
+    static const int depths[] = { 16, 33, 63 };
+    enum { NQ = 2 * 5, QCAP = 4096 };
+    char* qs = malloc((size_t)NQ * QCAP);
+    TEST_ASSERT_NOT_NULL(qs);
+    int nq = 0;
+    for (int h = 0; h < 2; h++) {
+        const char* head = h ? "update" : "select";
+        for (size_t d = 0; d < sizeof depths / sizeof *depths; d++) {
+            char* q = qs + (size_t)nq++ * QCAP;
+            int o = snprintf(q, QCAP, "(%s {n: ", head);
+            for (int i = 0; i < depths[d]; i++) o += snprintf(q + o, QCAP - o, "(+ 0 ");
+            o += snprintf(q + o, QCAP - o, "(if (rsG v) [1 2] 0)");
+            for (int i = 0; i < depths[d]; i++) o += snprintf(q + o, QCAP - o, ")");
+            snprintf(q + o, QCAP - o, " from: rsT})");
+        }
+        char* q = qs + (size_t)nq++ * QCAP;
+        int o = snprintf(q, QCAP, "(%s {n: ", head);
+        for (int i = 0; i < 40; i++) o += snprintf(q + o, QCAP - o, "(+ (if (rsG (+ v %d)) 0 [1 2]) ", 100 + i);
+        o += snprintf(q + o, QCAP - o, "(if (rsG v) [1 2] 0)");
+        for (int i = 0; i < 40; i++) o += snprintf(q + o, QCAP - o, ")");
+        snprintf(q + o, QCAP - o, " from: rsT})");
+        q = qs + (size_t)nq++ * QCAP;
+        o = snprintf(q, QCAP, "(%s {n: (if", head);
+        for (int i = 0; i < 40; i++) o += snprintf(q + o, QCAP - o, " (rsG (- v %d)) 0", 100 + i);
+        snprintf(q + o, QCAP - o, " (rsG v) [1 2] 0) from: rsT})");
+    }
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+    enum { KB_LO = 512, KB_HI = 2048, KB_STEP = 64 };
+#else
+    enum { KB_LO = 128, KB_HI = 1024, KB_STEP = 32 };
+#endif
+    int wrong = 0;
+    char first[200] = "";
+    for (int k = 0; k < nq; k++) {
+        /* Measure the query's stack, independently of the parser's. */
+        const char* q = qs + (size_t)k * QCAP;
+        ray_t* ast = ray_parse(q);
+        TEST_ASSERT_TRUE(ast && !RAY_IS_ERR(ast));
+        for (int kb = KB_LO; kb <= KB_HI; kb += KB_STEP) {
+            rowif_stack_arg_t arg = { ast, -3, "" };
+            pthread_attr_t attr; pthread_t worker;
+            int rc = pthread_attr_init(&attr);
+            if (rc) { ray_release(ast); free(qs); FAILF("cannot initialize attributes for %d KB", kb); }
+            rc = pthread_attr_setstacksize(&attr, (size_t)kb * 1024);
+            if (!rc) rc = pthread_create(&worker, &attr, rowif_stack_worker, &arg);
+            pthread_attr_destroy(&attr);
+            if (!rc) rc = pthread_join(worker, NULL);
+            if (rc) { ray_release(ast); free(qs); FAILF("cannot run a thread of %d KB", kb); }
+            if (arg.got != 0 && wrong++ == 0)
+                snprintf(first, sizeof first, "query %d on %d KB: %s %.15s: %.100s", k, kb,
+                         arg.got == 1 ? "an answer" : arg.got == 2 ? "error" : "no result", arg.code, q);
+        }
+        ray_release(ast);
+    }
+    free(qs);
+    TEST_ASSERT_FMT(wrong == 0, "%d wrong, the first: %s", wrong, first);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
 /* The effect and sibling heads above, as the first queries of a fresh
  * process (#3455): each stack size and head in a child of its own, which
  * runs the head at every depth from 16 to 56 on a thread of that stack.  A
@@ -3686,6 +3790,7 @@ const test_entry_t compile_entries[] = {
     { "compile/plan_depth_small_stack", test_compile_plan_depth_small_stack, compile_setup, compile_teardown },
     { "compile/plan_deep_sum_8mb_stack", test_compile_plan_deep_sum_8mb_stack, compile_setup, compile_teardown },
     { "compile/nest_walks_small_stack", test_compile_nest_walks_small_stack, compile_setup, compile_teardown },
+    { "compile/rowif_registry_small_stack", test_compile_rowif_registry_small_stack, compile_setup, compile_teardown },
     { "compile/effect_limit_cold_process", test_compile_effect_limit_cold_process, compile_setup, compile_teardown },
     { "compile/plan_depth_helpers", test_compile_plan_depth_helpers, compile_setup, compile_teardown },
     { "compile/nested_helper_vector_plan_linear", test_compile_nested_helper_vector_plan_linear, compile_setup, compile_teardown },
