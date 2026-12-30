@@ -16051,8 +16051,23 @@ static __attribute__((noinline)) ray_t* group_count_args(ray_graph_t* g, ray_op_
     return NULL;
 }
 
+/* The stack a keyed group must find at exec_group, on a stack that is not
+ * ample: what reaches exec_group_v2_run's own check (agg_stack_need, from
+ * 72 KB), and the limit error built there, fit in it, so it refuses no group
+ * that answers.  A keyless group is not asked: it answers in less (#3489). */
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+enum { GROUP_KEYED_ROOM = 32 << 10 };
+#else
+enum { GROUP_KEYED_ROOM = 16 << 10 };
+#endif
+
 ray_t* exec_group(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t group_limit) {
     uint32_t gid = op->id;
+    if (RAY_UNLIKELY(!ray_stack_ample()) && !ray_stack_has(GROUP_KEYED_ROOM)) {
+        ray_op_ext_t* ext = find_ext(g, gid);
+        if (ext && ext->n_keys)
+            return ray_error("limit", "group: too little of this thread's stack is left to group by keys");
+    }
     /* once a graph, over the rows themselves: a parted table comes back here
      * a partition at a time, and a group made while one runs has the same
      * counts */

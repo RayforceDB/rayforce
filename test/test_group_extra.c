@@ -50,9 +50,16 @@
 #include "ops/cdfuse.h"
 #include "ops/rowsel.h"
 #include "table/sym.h"
+#include "core/platform.h"  /* ray_thread_stack_bounds, RAY_STACK_SANITIZED */
+#include "core/runtime.h"   /* __VM, ray_vm_init: a VM for the small-stack thread */
+#include "lang/eval.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+#include <pthread.h>
+#include <sys/wait.h>
+#endif
 
 #define N 70000  /* > RAY_PARALLEL_THRESHOLD (65536) */
 
@@ -3229,11 +3236,172 @@ static test_result_t test_repeat_f64_failures(void) {
 }
 
 /* --------------------------------------------------------------------------
+ * A keyed group on a small thread, as the first query of a fresh process
+ * (#3489): it answers or raises limit, and never ends on a signal.  In an
+ * optimized clang build the 9 KB plan of a dotted name was inlined into
+ * sym_intern_h, so every intern, one that finds its name included, took it
+ * before any check of the group's; and on a stack just past exec_group_v2_run's
+ * check the limit error itself (vsnprintf, bound lazily) ran off the end.
+ * -------------------------------------------------------------------------- */
+
+/* A child's statuses: none is 0 or 1, which a sanitizer's report of a signal
+ * exits with. */
+enum { COLD_ANSWER = 10, COLD_LIMIT, COLD_ERROR, COLD_WRONG, COLD_NULL };
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+typedef struct { int kb, depth, out; } keyed_cold_arg_t;
+static void* keyed_cold_worker(void* p) {
+    keyed_cold_arg_t* a = p;
+    ray_vm_t* vm = calloc(1, sizeof *vm);
+    if (!vm) { a->out = 125; return NULL; }
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    ray_t* s = ray_eval_str("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
+    if (s && !RAY_IS_ERR(s)) ray_release(s); else if (s) ray_error_free(s);
+    char text[512], *t = text;
+    for (int i = 0; i < a->depth; i++) t += sprintf(t, "(do ");
+    t += sprintf(t, "(select {r: (sum n) from: pdI by: k})");
+    for (int i = 0; i < a->depth; i++) *t++ = ')';
+    *t = '\0';
+    ray_t* r = ray_eval_str(text);
+    if (!r) a->out = COLD_NULL;
+    else if (RAY_IS_ERR(r)) {
+        /* the parser's own refusal of a deep text on a stack this small */
+        const char* m = ray_err_msg(r);
+        bool parse = strcmp(ray_err_code(r), "parse") == 0 && m && strstr(m, "thread's stack");
+        a->out = strcmp(ray_err_code(r), "limit") == 0 || parse ? COLD_LIMIT : COLD_ERROR;
+        if (a->out == COLD_ERROR) fprintf(stderr, "keyed_stack_cold: %s at depth %d on %d KB\n", ray_err_code(r), a->depth, a->kb);
+        ray_error_free(r);
+    } else {
+        a->out = r->type == RAY_TABLE && ray_table_nrows(r) == 2 ? COLD_ANSWER : COLD_WRONG;
+        ray_release(r);
+    }
+    return NULL;
+}
+
+/* The stack ray_sym_intern is left for a name already in the table: far
+ * under the 9 KB the plan took, and far over what the lookup takes. */
+enum { SYM_LOOKUP_ROOM = 4 << 10 };
+static int64_t sym_lookup_got;
+static __attribute__((noinline)) void sym_lookup_call(volatile char* low) {
+    sym_lookup_got = ray_sym_intern("pdI", 3);
+    low[0] = 0;
+}
+static __attribute__((noinline)) void sym_lookup_low(size_t take) {
+    char low[take];   /* the stack down to the room left */
+    sym_lookup_call(low);
+}
+static void* sym_lookup_worker(void* p) {
+    int* out = p;
+    int64_t id = ray_sym_intern("pdI", 3);
+    uintptr_t lo, hi, here = (uintptr_t)__builtin_frame_address(0);
+    if (id < 0 || !ray_thread_stack_bounds(&lo, &hi) || here <= lo + 2 * SYM_LOOKUP_ROOM) { *out = 121; return NULL; }
+    sym_lookup_low(here - lo - SYM_LOOKUP_ROOM);
+    *out = sym_lookup_got == id ? COLD_ANSWER : COLD_WRONG;
+    return NULL;
+}
+#endif
+
+/* --child group/stack_cold keyed KB DEPTH: the issue's query, COLD_ANSWER
+ * when it answers, COLD_LIMIT when it raises limit (or the parser refuses its
+ * text for the stack), else COLD_ERROR, COLD_WRONG or COLD_NULL.
+ * --child group/stack_cold lookup: ray_sym_intern of a known name with 4 KB
+ * of the stack left, COLD_ANSWER when it finds it.  120 and up: could not
+ * run. */
+#if !defined(_WIN32)
+int group_child_stack_cold(int argc, char** argv) {
+#if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
+    (void)argc; (void)argv;
+    return 126;
+#else
+    bool keyed = argc == 3 && strcmp(argv[0], "keyed") == 0;
+    if (!keyed && !(argc == 1 && strcmp(argv[0], "lookup") == 0)) return 120;
+    keyed_cold_arg_t a = { keyed ? atoi(argv[1]) : 256, keyed ? atoi(argv[2]) : 0, 124 };
+    if (a.kb <= 0 || a.depth < 0 || a.depth > 64) return 120;
+    if (ray_runtime_create(0, NULL) == NULL) return 122;
+    pthread_attr_t attr; pthread_t worker;
+    if (pthread_attr_init(&attr) != 0) return 123;
+    int rc = pthread_attr_setstacksize(&attr, (size_t)a.kb * 1024);
+    /* a guard as wide as the frame the lookup must not take: a write
+     * anywhere in it faults */
+    if (!rc && !keyed) rc = pthread_attr_setguardsize(&attr, (size_t)64 << 10);
+    if (!rc) rc = keyed ? pthread_create(&worker, &attr, keyed_cold_worker, &a)
+                        : pthread_create(&worker, &attr, sym_lookup_worker, &a.out);
+    pthread_attr_destroy(&attr);
+    if (rc || pthread_join(worker, NULL) != 0) return 124;
+    return a.out;
+#endif
+}
+#endif
+
+/* Every stack from 128 to 640 KB in 1 KB steps, at eight depths, a fresh
+ * process each, eight at a time.  Optimized builds only: unoptimized or
+ * sanitized, ray_select_body's own frame overflows a stack of up to 600 KB
+ * before the group is reached. */
+static test_result_t test_keyed_stack_cold(void) {
+#if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
+    SKIP("requires POSIX thread stack attributes and a child process");
+#elif defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+    SKIP("unoptimized or sanitized, the select's own frames overflow first");
+#else
+    enum { LO = 128, HI = 640 };
+    static const int depths[] = { 0, 1, 2, 4, 8, 16, 32, 64 };
+    enum { ND = sizeof depths / sizeof *depths, NCASE = (HI - LO + 1) * ND, PAR = 8 };
+    int pids[PAR], cases[PAR], running = 0, next = 0, answered = 0, bad = 0;
+    char first[160] = "";
+    while (next < NCASE || running) {
+        while (running < PAR && next < NCASE) {
+            char kbs[16], ds[16];
+            snprintf(kbs, sizeof kbs, "%d", LO + next / ND);
+            snprintf(ds, sizeof ds, "%d", depths[next % ND]);
+            const char* args[] = { "keyed", kbs, ds, NULL };
+            int pid = test_child_spawn("group/stack_cold", args);
+            TEST_ASSERT_FMT(pid > 0, "could not start the child for %s KB", kbs);
+            pids[running] = pid; cases[running++] = next++;
+        }
+        int st = 0, pid = waitpid(-1, &st, 0);
+        TEST_ASSERT_FMT(pid > 0, "waitpid failed with %d running", running);
+        int i = 0;
+        while (i < running && pids[i] != pid) i++;
+        if (i == running) continue;   /* not one of ours */
+        int c = cases[i];
+        pids[i] = pids[--running]; cases[i] = cases[running];
+        int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        if (code == COLD_ANSWER) answered++;
+        if (code == COLD_ANSWER || code == COLD_LIMIT) continue;
+        if (!bad++)
+            snprintf(first, sizeof first, "%s %d at depth %d on a stack of %d KB",
+                     WIFSIGNALED(st) ? "signal" : "status", WIFSIGNALED(st) ? WTERMSIG(st) : code,
+                     depths[c % ND], LO + c / ND);
+    }
+    TEST_ASSERT_FMT(bad == 0, "%d of %d cases neither answered nor raised limit, the first: %s", bad, (int)NCASE, first);
+    TEST_ASSERT_FMT(answered > 0, "no case answered, up to %d KB", (int)HI);
+    PASS();
+#endif
+}
+
+/* ray_sym_intern of a name in the table takes little of the stack: no
+ * frame of a new name's on the way (#3489).  Sanitizers add their own. */
+static test_result_t test_sym_lookup_small_stack(void) {
+#if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
+    SKIP("requires POSIX thread stack attributes and a child process");
+#elif defined(RAY_STACK_SANITIZED)
+    SKIP("a sanitizer's frames are larger than the room left");
+#else
+    const char* args[] = { "lookup", NULL };
+    int rc = test_child_run("group/stack_cold", args);
+    TEST_ASSERT_FMT(rc == COLD_ANSWER, "ray_sym_intern of a known name with %d KB of stack left: status %d", SYM_LOOKUP_ROOM >> 10, rc);
+    PASS();
+#endif
+}
+
+/* --------------------------------------------------------------------------
  * Test registry
  * -------------------------------------------------------------------------- */
 
 const test_entry_t group_extra_entries[] = {
     { "group_extra/repeat_f64_failures", test_repeat_f64_failures, NULL, NULL },
+    { "group_extra/keyed_stack_cold",    test_keyed_stack_cold,    NULL, NULL },
+    { "group_extra/sym_lookup_small_stack", test_sym_lookup_small_stack, NULL, NULL },
     { "group_extra/scalar_sum_f64_parallel",       test_scalar_sum_f64_parallel,       NULL, NULL },
     { "group_extra/scalar_sum_linear_i64_parallel", test_scalar_sum_linear_i64_parallel, NULL, NULL },
     { "group_extra/scalar_prod_i64_parallel",      test_scalar_prod_i64_parallel,      NULL, NULL },

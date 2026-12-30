@@ -859,8 +859,10 @@ static bool sym_segs_commit(sym_segplan_t* p, const char* str) {
  * whichever thread gets there first.  false only when out of memory or
  * frozen; the word then stays 0 and a later intern tries again.  A
  * segment's NUL byte is its name's, which marked the table (g_sym_nul_seen)
- * before that name entered. */
-static bool sym_cache_segments(ray_t* e, uint32_t id, const char* str, size_t len) {
+ * before that name entered.  Out of line, as sym_intern_new: its plan is
+ * 9 KB of stack, which inlined would be reserved by every sym_intern_h, a
+ * lookup that finds its name included (#3489). */
+static __attribute__((noinline)) bool sym_cache_segments(ray_t* e, uint32_t id, const char* str, size_t len) {
     if (SYM_LOAD(sym_segw(e)) != 0) return true;
     sym_segplan_t p;
     uint64_t none = 0;
@@ -920,7 +922,10 @@ static int64_t sym_intern_new_dotted(uint32_t hash, const char* str, size_t len,
     return id;
 }
 
-static int64_t sym_intern_new(uint32_t hash, const char* str, size_t len, int flags) {
+/* Out of line: a dotted name's plan (sym_segplan_t, 9 KB) stays off
+ * sym_intern_h's frame, so a lookup that finds its name takes little of a
+ * small thread's stack (#3489). */
+static __attribute__((noinline)) int64_t sym_intern_new(uint32_t hash, const char* str, size_t len, int flags) {
     uint32_t c = SYM_LOAD(&g_sym.count);
     if (RAY_UNLIKELY(c >= SYM_ID_LIMIT)) return -1;   /* never a private id (sym.h) */
     /* A name with a NUL byte (admitted by sym_intern_h) marks the table
