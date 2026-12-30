@@ -54180,7 +54180,9 @@ ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool 
     if (leads) args = &leads;
     hoist_binding_t* bindings = NULL;
     count_captures_t* captures = NULL;
-    if (QUERY_PLAN_HOIST_LEAD != 0 && RAY_UNLIKELY(!ray_stack_ample()) && (has_do || leads)) {
+    /* Also with nothing to hoist (#3460): an output with an effect is read,
+     * and its effect run, before the planner reaches a deep sibling. */
+    if (QUERY_PLAN_HOIST_LEAD != 0 && RAY_UNLIKELY(!ray_stack_ample()) && n == 1) {
         ray_t* spent = query_plan_before_hoist(args[0], (size_t)QUERY_PLAN_HOIST_LEAD * QUERY_PLAN_FRAME, false);
         if (RAY_UNLIKELY(spent != NULL)) { if (leads) ray_release(leads); return spent; }
     }
