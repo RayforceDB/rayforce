@@ -1346,6 +1346,9 @@ ray_t* ray_getenv_fn(ray_t* x) {
     char namebuf[256];
     const char* name = str_to_cpath(x, namebuf, sizeof(namebuf));
     if (!name) return ray_error("domain", ".os.getenv name is empty or too long, got %lld bytes", (long long)ray_str_len(x));
+    /* libc would stop at an embedded NUL and read another variable. */
+    if (memchr(name, '\0', ray_str_len(x)))
+        return ray_error("domain", ".os.getenv name holds a NUL byte");
     const char* val = getenv(name);
     return val ? ray_str(val, strlen(val)) : ray_str("", 0);
 }
@@ -1362,6 +1365,10 @@ ray_t* ray_setenv_fn(ray_t* name, ray_t* val) {
     char namebuf[256];
     const char* n = str_to_cpath(name, namebuf, sizeof(namebuf));
     if (!n) return ray_error("domain", ".os.setenv name is empty or too long, got %lld bytes", (long long)ray_str_len(name));
+    /* libc refuses a name with '=' and would cut a name or value at an
+     * embedded NUL: refuse both before anything is set (#3481). */
+    if (memchr(n, '\0', ray_str_len(name)) || strchr(n, '='))
+        return ray_error("domain", ".os.setenv name holds '=' or a NUL byte");
     char valbuf[4096];
     size_t vlen = ray_str_len(val);
     if (vlen >= sizeof(valbuf))
@@ -1370,11 +1377,15 @@ ray_t* ray_setenv_fn(ray_t* name, ray_t* val) {
     if (!vp) return ray_error("domain", ".os.setenv: invalid value string");
     if (vlen) memcpy(valbuf, vp, vlen);
     valbuf[vlen] = '\0';
+    if (memchr(valbuf, '\0', vlen))
+        return ray_error("domain", ".os.setenv value holds a NUL byte");
 #if defined(RAY_OS_WINDOWS)
-    _putenv_s(n, valbuf);
+    int rc = (int)_putenv_s(n, valbuf);
 #else
-    setenv(n, valbuf, 1);
+    int rc = setenv(n, valbuf, 1);
 #endif
+    if (rc != 0)
+        return ray_error("domain", ".os.setenv: the system refused to set %.200s", n);
     ray_retain(val);
     return val;
 }
