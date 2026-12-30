@@ -565,10 +565,8 @@
 ;; Only 0 (dist 0) and 1 (dist 1) are reachable; 2,3 are a separate component.
 (at DjDis '_node)                                  -- [0 1]
 (at DjDis '_dist)                                  -- [0.0 1.0]
-;; Explicit dst=3 with early-exit but unreachable still returns reachable
-;; set (Dijkstra emits all dist < INF found so far).
-(set DjDisD (.graph.dijkstra Disjoint 0 3))
-(>= (count DjDisD) 2)                                -- true
+;; An unreachable explicit dst=3 is a range error (#3480).
+(.graph.dijkstra Disjoint 0 3)                      !- range
 
 ;; ---------------------------------------------------------------------
 ;; (51) Connected-components on the disjoint fixture: 2 components.

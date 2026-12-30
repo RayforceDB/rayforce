@@ -102,7 +102,7 @@ Each step moves to one of the current node's out-neighbours, chosen uniformly (e
 
 ## `.graph.shortest-path` { #graph-shortest-path }
 
-Signature: `(.graph.shortest-path g src dst [max-depth])`. Bidirectional BFS — unweighted hop-count shortest path. Default `max-depth` is 255.
+Signature: `(.graph.shortest-path g src dst [max-depth])`. Breadth-first search from `src` — unweighted hop-count shortest path. Default `max-depth` is 255.
 
 ```lisp
 (>= (count (.graph.shortest-path g 0 5)) 1)   ;; reachable
@@ -111,9 +111,11 @@ Signature: `(.graph.shortest-path g src dst [max-depth])`. Bidirectional BFS —
 
 ## `.graph.dijkstra` { #graph-dijkstra }
 
-Signature: `(.graph.dijkstra g src [dst] [max-depth])`. With `dst` omitted (or `null`) it runs single-source mode, returning all reachable nodes. With `dst` set, it returns the path to that target. `max-depth` defaults to 255.
+Signature: `(.graph.dijkstra g src [dst] [max-depth])`. With `dst` omitted (or `null`) it runs single-source mode, returning a row for each node reached within `max-depth` edges. With `dst` set, it returns the cheapest route from `src` to `dst` of at most `max-depth` edges, one row per node of the route, in order from `src` (`_depth` 0) to `dst`. `max-depth` defaults to 255.
 
-`max-depth` bounds the edges of a route: a node's `_dist` is the cost of its cheapest route from `src` of at most `max-depth` edges, and `_depth` the fewest edges among the routes of that cost. A node that only longer routes reach is not in the result. A cheaper route that needs more edges does not hide one that fits: with edges 0→1 (1), 1→2 (1), 0→2 (5), 2→3 (1) and `max-depth` 2, node 3 costs 6 at depth 2 (0→2→3); the route 0→1→2→3 costs 3 but needs three edges. With `dst` set the target's row is that answer too, and the search may stop once it has it: the other rows are the nodes reached by then, each at the cost of some route that fits the bound. Only the target's row is defined: when a node at `max-depth` edges has an edge that would lower a cost (a cheaper route, or a node not reached yet), the search goes on by layers of one edge, up to `max-depth` passes over the edges, and the other rows are then every node within `max-depth` edges.
+`max-depth` bounds the edges of a route: without `dst`, a node's `_dist` is the cost of its cheapest route from `src` of at most `max-depth` edges, and `_depth` the fewest edges among the routes of that cost. A node that only longer routes reach is not in the result. A cheaper route that needs more edges does not hide one that fits: with edges 0→1 (1), 1→2 (1), 0→2 (5), 2→3 (1) and `max-depth` 2, node 3 costs 6 at depth 2 (0→2→3); the route 0→1→2→3 costs 3 but needs three edges.
+
+With `dst` set, the rows are the route to it: `_node` the nodes from `src` to `dst`, `_depth` each one's position on the route (0 to the number of edges), and `_dist` the cost along the route up to that node. The last row is `dst` at the answer above, its cheapest cost within `max-depth` edges and the fewest edges of that cost; a node before it is at the cost of the route's prefix, which can be more than that node's own cheapest cost: in the example, the route to 3 within 2 edges is 0, 2, 3 at `_dist` 0, 5, 6, though node 2 alone costs 2. With `dst` = `src` the result is the one row of `src`. When no route of at most `max-depth` edges reaches `dst` (no path at all, or only longer ones), the call raises a `range` error, "graph.dijkstra: no path from SRC to DST within max-depth K", as `.graph.shortest-path` does. A `dst` outside the graph is a `range` error as well.
 
 Requires that the graph was built with a weight column — otherwise returns `schema` error "graph has no weight column". A negative weight on any edge the graph keeps, reachable or not, is a `domain` error naming its row of the table; one on a row the build dropped (a null or negative source or destination) is ignored. The first query on a graph checks all its weights, and later `.graph.dijkstra` or `.graph.k-shortest` queries on it do not repeat that while it keeps the same weight column and the check passed; the graph remembers only the last column that passed.
 
@@ -121,8 +123,15 @@ Requires that the graph was built with a weight column — otherwise returns `sc
 ;; Single-source distances from node 0
 (set dst (.graph.dijkstra g 0))
 
-;; Path from 0 to 5
+;; Cheapest path from 0 to 5: its nodes in order, with the cost so far
 (set path (.graph.dijkstra g 0 5))
+```
+
+```lisp
+(set h (.graph.build (table [src dst w] (list [0 0 1] [1 2 2] [1.0 10.0 1.0])) 'src 'dst 'w))
+(at (.graph.dijkstra h 0 2) '_node)    ;; [0 1 2]
+(at (.graph.dijkstra h 0 2) '_dist)    ;; [0.0 1.0 2.0]
+(.graph.dijkstra h 2 0)                ;; error: range — no path from 2 to 0
 ```
 
 ## `.graph.k-shortest` { #graph-k-shortest }

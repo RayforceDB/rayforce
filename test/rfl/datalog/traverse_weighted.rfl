@@ -93,8 +93,8 @@
 ;;    `if (u == dst_id) break;` branch in the main relaxation loop.
 ;; ======================================================================
 (set DjPt (.graph.dijkstra DAG1 0 4))
-;; Point-to-point still returns the table of all nodes whose dist < inf
-;; at the moment of early exit; DAG1 has no unreachable nodes from 0.
+;; Point-to-point returns the route to the target (#3480); on DAG1 it
+;; passes through every node.
 (count DjPt) -- 5
 (set DjPt_node (at DjPt '_node))
 (set DjPt_dist (at DjPt '_dist))

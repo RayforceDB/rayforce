@@ -37,7 +37,9 @@
 (count (.graph.dijkstra (Chain 255) 0))        -- 256
 (count (.graph.dijkstra (Chain 256) 0))        -- 256
 (last (at (.graph.dijkstra (Chain 256) 0) '_dist))   -- 255.0
-(count (.graph.dijkstra (Chain 256) 0 256))    -- 256
+;; a target past the bound is not reached (#3480)
+(.graph.dijkstra (Chain 256) 0 256)            !- range
+(count (.graph.dijkstra (Chain 256) 0 255))    -- 256
 
 ;; Of routes of equal cost, _depth is the fewest hops: zero weights
 (set Z (.graph.build (table [src dst w] (list [0 1 2 0 3] [1 2 4 3 4] [0.0 0.0 1.0 1.0 0.0])) 'src 'dst 'w))
