@@ -2664,20 +2664,6 @@ static bool if_one_row_taken_own(ray_graph_t* g, ray_op_t* op, ray_t* cond_v) {
     return if_arm_per_row(g, tk) && if_unread(g, op);
 }
 
-/* A column of one row, `v` (consumed), as the fill writes it into an `if` of
- * the plain type `out`. */
-static ray_t* if_cell_as(ray_t* v, int8_t out) {
-    ray_t* r = ray_vec_new(out, 1);
-    if (r && !RAY_IS_ERR(r)) {
-        int64_t row = 0;
-        r->len = 1;
-        (void)if_scatter_side(r, v, &row, 1, 1, out);
-        if (ray_vec_may_have_nulls(v)) r->attrs |= RAY_ATTR_HAS_NULLS;
-    }
-    ray_release(v);
-    return r ? r : ray_error("oom", NULL);
-}
-
 static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
     /* cond = inputs[0], then = inputs[1], else_id stored in ext->third_in */
     ray_t* cond_v = cond_in ? cond_in : exec_node(g, op_child(g, op, 0));
@@ -2713,25 +2699,33 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
             ray_release(cond_v);
             return tk;
         }
-        /* A taken column is the answer, and the other arm is not run.  A
-         * column of one value is that, not one value to spread, when the
-         * arm reads a column row by row: over a table of one row (#2536).
-         * Its type is the `if`'s under a test per row, which over one row
-         * has one cell as well.  Under a test of one value it is the arm's
-         * own, when nothing else reads the `if` (#2536). */
-        if (!ray_is_atom(tk) &&
-            (tk->type == op->out_type || (if_own_type(tk->type) && if_own_type(op->out_type))) &&
-            (tk->len != 1 || if_arm_per_row(g, untaken == 1 ? else_op : then_op))) {
-            int budget = 256;
-            bool widen = tk->type != op->out_type && tk->len == 1 && !ray_is_atom(cond_v) &&
-                         if_cond_per_row(g, op_child(g, op, 0), &budget);
-            if (widen || tk->type == op->out_type || if_unread(g, op)) {
-                ray_release(cond_v);
-                return widen ? if_cell_as(tk, op->out_type) : tk;
-            }
+        /* A test per row has one cell over one row, and a taken column of
+         * one cell is that row's, whatever computed it: the other arm is not
+         * run and sets no length.  A test too large to walk is read as one
+         * value. */
+        int budget = 256;
+        bool cell = !ray_is_atom(tk) && tk->len == 1 && !ray_is_atom(cond_v) &&
+                    tk->type != RAY_LIST && op->out_type != RAY_LIST &&
+                    if_cond_per_row(g, op_child(g, op, 0), &budget) && budget >= 0;
+        /* A taken column of the `if`'s type is the answer as it is.  So is
+         * one of another plain type under a test of one value, when nothing
+         * else reads the `if`: it is not widened to the other arm's type
+         * (#2536).  A column of one value is that, not one value to spread,
+         * when the arm reads a column row by row: over a table of one row
+         * (#2536). */
+        bool as_is = tk->type == op->out_type ||
+                     (!cell && if_own_type(tk->type) && if_own_type(op->out_type) &&
+                      if_unread(g, op));
+        if (as_is && !ray_is_atom(tk) &&
+            (cell || tk->len != 1 || if_arm_per_row(g, untaken == 1 ? else_op : then_op))) {
+            ray_release(cond_v);
+            return tk;
         }
-        ray_t* un_v = if_exec_arm(g, op, untaken == 1 ? then_op : else_op, true, cond_v,
-                                  untaken == 1 ? 1 : 0);
+        /* the cell stands for both arms, and the fill gives it the `if`'s type */
+        ray_t* un_v = tk;
+        if (cell) ray_retain(tk);
+        else un_v = if_exec_arm(g, op, untaken == 1 ? then_op : else_op, true, cond_v,
+                                untaken == 1 ? 1 : 0);
         if (untaken == 1) then_v = un_v; else else_v = un_v;
         un_raised = !un_v || RAY_IS_ERR(un_v);
     }

@@ -94,6 +94,11 @@
 (type (r (select {r: (if (> v 9) (+ v (lag [1 2 3])) i) from: O}))) -- 'I64
 (r (select {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) (+ v 1)) from: O})) -- [5.0]
 (r (select {r: (sum (if (> v 9) (+ 0.5 (lag [1 2 3])) v)) from: O})) -- [4.0]
+;; whatever computes the arm taken: a window, a chain with an arm of its own
+(r (select {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) (sums v)) from: O})) -- [4.0]
+(r (select {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) (- v (avg v))) from: O})) -- [0.0]
+(r (select {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) (> v 5) (sums [1 2 3]) v) from: O})) -- [4.0]
+(r (update {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) (sums v)) from: O})) -- [4.0]
 (r (select {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) v) from: T where: (== v 3)})) -- [3.0]
 (r (update {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) v) from: O})) -- [4.0]
 (r (update {r: (if (> v 9) (+ 0.5 (lag [1 2 3])) v) from: T by: v})) -- [1.0 2.0 3.0 4.0]
