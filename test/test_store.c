@@ -3528,6 +3528,23 @@ static test_result_t test_remove_tree_many(void) {
         struct stat st;
         TEST_ASSERT_TRUE(lstat(root, &st) != 0 && errno == ENOENT);
     }
+    /* Entries that can be listed but not looked at or removed: both return,
+     * and leave them. */
+    if (geteuid() != 0) {
+        TEST_ASSERT_EQ_I(ray_test_mkdir_p(root), 0);
+        TEST_PATHF(path, "%s/kept", root);
+        FILE* f = fopen(path, "w");
+        TEST_ASSERT_NOT_NULL(f);
+        fclose(f);
+        TEST_ASSERT_EQ_I(chmod(root, 0400), 0);
+        int rc = ray_test_rm_rf(root);
+        ray_splay_remove_tree(root);
+        TEST_ASSERT_EQ_I(chmod(root, 0700), 0);
+        TEST_ASSERT_TRUE(rc != 0);
+        struct stat st;
+        TEST_ASSERT_EQ_I(lstat(path, &st), 0);
+        TEST_ASSERT_EQ_I(ray_test_rm_rf(root), 0);
+    }
     PASS();
 #endif
 }
