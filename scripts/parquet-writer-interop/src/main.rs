@@ -1,6 +1,6 @@
-//! arrow-rs side of scripts/parquet-writer-interop.py.
+//! Page-reader side of scripts/parquet-writer-interop.py.
 //!
-//! Reads one Parquet file with the arrow-rs `parquet` crate and prints one
+//! Reads one Parquet file with the `parquet` crate and prints one
 //! JSON document: the Arrow schema it infers, the Parquet schema, the footer
 //! metadata, every page header, and every value.  Values are written so that
 //! nothing is lost on the way to the comparison: a null is JSON `null`,
@@ -23,7 +23,7 @@ fn hex(b: &[u8]) -> String {
 fn main() {
     let path = std::env::args().nth(1).expect("usage: parquet-writer-interop FILE");
     if let Err(e) = run(&path) {
-        eprintln!("arrow-rs: {}", e);
+        eprintln!("page-reader: {}", e);
         std::process::exit(1);
     }
 }

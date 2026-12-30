@@ -3,7 +3,7 @@ name = "parquet-writer-interop"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "arrow-rs reader for scripts/parquet-writer-interop.py: dumps a Parquet file's schema, metadata, pages and values as JSON"
+description = "Page reader for scripts/parquet-writer-interop.py: dumps a Parquet file's schema, metadata, pages and values as JSON"
 
 [dependencies]
 arrow-array = "60.2.0"
