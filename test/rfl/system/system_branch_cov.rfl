@@ -175,6 +175,20 @@
 (.os.setenv 42 42) !- type
 (.os.setenv "RFL_SYS_BC_T" "second")
 (.os.getenv "RFL_SYS_BC_T") -- "second"
+;; a name libc refuses, or a NUL byte libc would cut at, is a domain
+;; error and sets nothing (#3481)
+(.os.setenv "RFL_SYS_BC=EQ" "x") !- domain
+(.os.getenv "RFL_SYS_BC=EQ") -- ""
+(.os.setenv "RFL_SYS_BC_NUL" "ab\000cd") !- domain
+(.os.getenv "RFL_SYS_BC_NUL") -- ""
+(.os.setenv "RFL_SYS_BC_Q\000R" "v") !- domain
+(.os.getenv "RFL_SYS_BC_Q") -- ""
+(.os.setenv "RFL_SYS_BC_T" "") -- ""
+(.os.getenv "RFL_SYS_BC_T") -- ""
+;; getenv does not cut a name at a NUL byte and read another variable
+(.os.setenv "RFL_SYS_BC_G" "v")
+(.os.getenv "RFL_SYS_BC_G\000junk") !- domain
+(.os.getenv "RFL_SYS_BC_G") -- "v"
 
 ;; ══════════════════════════════════════════════════════════════════════
 ;; ray_gc_fn  (line 539)

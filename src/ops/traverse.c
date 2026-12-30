@@ -1089,6 +1089,131 @@ static bool dijk_lowest_negative(const double* w, int64_t nw, const int64_t* row
     return true;
 }
 
+/* exec_dijkstra's heap orders by distance, then by hops: an entry's node
+ * field holds the hops above DIJK_HOP_SHIFT and the node below, so that of
+ * routes of equal cost the one of fewest hops is settled first (a zero
+ * weight makes such ties common).  The hops are at most 255 (max_depth is a
+ * uint8_t), and a node id needs fewer than DIJK_HOP_SHIFT bits. */
+#define DIJK_HOP_SHIFT 56
+#define DIJK_NODE_MASK (((int64_t)1 << DIJK_HOP_SHIFT) - 1)
+
+/* A cost is never negative, -0.0 nor NaN (one starts at +0.0 and only grows
+ * by weights checked not to be negative, and a NaN never improves a cost),
+ * so its bits order as the cost does, and (cost, key) compares as one
+ * 128-bit number, without a branch. */
+static inline bool dijk_lex_less(const dijk_entry_t* a, const dijk_entry_t* b) {
+    uint64_t ad, bd;
+    memcpy(&ad, &a->dist, sizeof ad);
+    memcpy(&bd, &b->dist, sizeof bd);
+    return ((unsigned __int128)ad << 64 | (uint64_t)a->node) <
+           ((unsigned __int128)bd << 64 | (uint64_t)b->node);
+}
+
+static void dijk_lex_push(dijk_entry_t* heap, int64_t* size, double dist, int64_t key) {
+    dijk_entry_t x = { .dist = dist, .node = key };
+    int64_t i = (*size)++;
+    while (i > 0) {
+        int64_t parent = (i - 1) / 2;
+        if (!dijk_lex_less(&x, &heap[parent])) break;
+        heap[i] = heap[parent];
+        i = parent;
+    }
+    heap[i] = x;
+}
+
+static dijk_entry_t dijk_lex_pop(dijk_entry_t* heap, int64_t* size) {
+    dijk_entry_t top = heap[0];
+    int64_t n = --(*size);
+    if (n > 0) {
+        /* Sift the last entry down from the root, moving children up into
+         * the hole rather than swapping: the per-pop cost of the wider key
+         * compare stays below that of dijk_heap_pop. */
+        dijk_entry_t x = heap[n];
+        int64_t i = 0;
+        for (;;) {
+            int64_t c = 2 * i + 1;
+            if (c >= n) break;
+            if (c + 1 < n && dijk_lex_less(&heap[c + 1], &heap[c])) c++;
+            if (!dijk_lex_less(&heap[c], &x)) break;
+            heap[i] = heap[c];
+            i = c;
+        }
+        heap[i] = x;
+    }
+    return top;
+}
+
+/* The hop-bounded search when the bound cut a route off (#3472).  A search
+ * that keeps one distance per node does not expand a node past max_depth
+ * hops; when the cheapest route into it took all of them, a dearer route
+ * of fewer hops that would still reach further is lost.  This one goes by
+ * layers instead: after layer k, dist[v] is the cost of the cheapest route
+ * of at most k hops (+1e308: none) and depth[v] the fewest hops among such
+ * routes.  A layer relaxes only the edges of the nodes the layer before
+ * improved, each from the cost it had then, so it takes O(n + K*m) time;
+ * cur (n entries, the heap's memory) and next (int64_t[n]) hold a layer's
+ * nodes, queued[v] whether v is in next.  Polled for a cancel per layer and
+ * per run of at most RAY_CANCEL_ROWS of work.  False: cancelled. */
+static bool dijk_layered(const int64_t* fwd_off, const int64_t* fwd_tgt,
+                         const int64_t* fwd_row, const double* weights,
+                         int64_t n, int64_t src_id, int64_t max_depth,
+                         double* dist, int64_t* depth, bool* queued,
+                         dijk_entry_t* cur, int64_t* next) {
+    int64_t budget = RAY_CANCEL_ROWS;
+    for (int64_t lo = 0, hi; lo < n; lo = hi) {
+        hi = kshort_run_end(lo, n);
+        if (kshort_spend(&budget, hi - lo)) return false;
+        for (int64_t i = lo; i < hi; i++) {
+            dist[i] = 1e308;
+            depth[i] = 0;
+            queued[i] = false;
+        }
+    }
+    dist[src_id] = 0.0;
+    next[0] = src_id;
+    int64_t n_next = 1;
+
+    for (int64_t k = 1; k <= max_depth && n_next > 0; k++) {
+        if (ray_cancel_poll()) return false;
+        budget = RAY_CANCEL_ROWS;
+        /* the layer starts from the costs the layer before left */
+        int64_t n_cur = n_next;
+        for (int64_t lo = 0, hi; lo < n_cur; lo = hi) {
+            hi = kshort_run_end(lo, n_cur);
+            if (kshort_spend(&budget, hi - lo)) return false;
+            for (int64_t i = lo; i < hi; i++) {
+                int64_t u = next[i];
+                cur[i].dist = dist[u];
+                cur[i].node = u;
+                queued[u] = false;
+            }
+        }
+        n_next = 0;
+        for (int64_t c = 0; c < n_cur; c++) {
+            int64_t u = cur[c].node;
+            double du = cur[c].dist;
+            int64_t lo = fwd_off[u], hi, end = fwd_off[u + 1];
+            int64_t cost = 1;
+            do {
+                hi = kshort_run_end(lo, end);
+                if (kshort_spend(&budget, cost + hi - lo)) return false;
+                cost = 0;
+                for (int64_t j = lo; j < hi; j++) {
+                    int64_t v = fwd_tgt[j];
+                    double nd = du + weights[fwd_row[j]];
+                    if (nd < dist[v]) {   /* a null (NaN) weight never improves */
+                        dist[v] = nd;
+                        depth[v] = k;
+                        if (!queued[v]) { queued[v] = true; next[n_next++] = v; }
+                    }
+                }
+                lo = hi;
+            } while (lo < end);
+        }
+    }
+    return true;
+}
+
 ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
                              ray_t* src_val, ray_t* dst_val) {
     ray_op_ext_t* ext = find_ext(g, op->id);
@@ -1106,6 +1231,7 @@ ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
 
     if (src_id < 0 || src_id >= n) return ray_error("range", "graph.dijkstra: src node id must be in 0..%lld, got %lld", (long long)(n - 1), (long long)src_id);
     if (dst_id != -1 && (dst_id < 0 || dst_id >= n)) return ray_error("range", "graph.dijkstra: dst node id must be in 0..%lld, got %lld", (long long)(n - 1), (long long)dst_id);
+    if (n > DIJK_NODE_MASK) return ray_error("limit", "graph.dijkstra: more than %lld nodes", (long long)DIJK_NODE_MASK);
 
     /* Find weight column in edge properties */
     int64_t weight_sym = ext->graph.weight_col_sym;
@@ -1183,35 +1309,59 @@ ray_t* exec_dijkstra(ray_graph_t* g, ray_op_t* op,
     dist[src_id] = 0.0;
 
     int64_t heap_size = 0;
-    dijk_heap_push(heap, &heap_size, 0.0, src_id);
+    dijk_lex_push(heap, &heap_size, 0.0, src_id);
 
     int64_t* fwd_off = (int64_t*)ray_data(rel->fwd.offsets);
     int64_t* fwd_tgt = (int64_t*)ray_data(rel->fwd.targets);
 
+    /* The search orders by (cost, hops) and does not expand a node at
+     * max_depth hops.  While no edge of such a node would improve a cost,
+     * it runs as the unbounded search does, whose routes all fit the bound
+     * then: its answer is the bounded one, and _depth the fewest hops of
+     * the cheapest routes.  Once one would, the bound may have cut off a
+     * cheaper route, and dijk_layered answers instead (#3472). */
+    bool cut = false;
     while (heap_size > 0) {
         if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
-        dijk_entry_t top = dijk_heap_pop(heap, &heap_size);
-        int64_t u = top.node;
+        dijk_entry_t top = dijk_lex_pop(heap, &heap_size);
+        int64_t u = top.node & DIJK_NODE_MASK;
         if (visited[u]) continue;
         visited[u] = true;
 
         if (u == dst_id) break;  /* early exit if destination reached */
 
-        /* Honor max-depth (hop bound): do not relax beyond max_depth hops
-         * from the source.  depth[] is the natural hop counter.  A path
-         * needing more than max_depth hops is simply not discovered. */
-        if (depth[u] >= max_depth) continue;
+        double du = dist[u];
+        int64_t hu = depth[u];
+        if (hu >= max_depth) {
+            for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++)
+                if (du + weights[fwd_row[j]] < dist[fwd_tgt[j]]) { cut = true; break; }
+            if (cut) break;
+            continue;
+        }
 
+        int64_t hv = hu + 1;
+        int64_t key = (int64_t)((uint64_t)hv << DIJK_HOP_SHIFT);   /* hops past 127 set the top bit */
         for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++) {
             int64_t v = fwd_tgt[j];
             int64_t edge_row = fwd_row[j];
             double w = weights[edge_row];
-            double new_dist = dist[u] + w;
-            if (new_dist < dist[v]) {
+            double new_dist = du + w;
+            /* an unreached node has depth 0, so the tie arm skips it */
+            if (new_dist < dist[v] || (new_dist == dist[v] && hv < depth[v])) {
                 dist[v] = new_dist;
-                depth[v] = depth[u] + 1;
-                dijk_heap_push(heap, &heap_size, new_dist, v);
+                depth[v] = hv;
+                dijk_lex_push(heap, &heap_size, new_dist, key | v);
             }
+        }
+    }
+
+    if (cut) {
+        int64_t* next = (int64_t*)ray_scratch_arena_push(&arena, (size_t)n * sizeof(int64_t));
+        if (!next) { ray_scratch_arena_reset(&arena); return ray_error("oom", NULL); }
+        if (!dijk_layered(fwd_off, fwd_tgt, fwd_row, weights, n, src_id, max_depth,
+                          dist, depth, visited, heap, next)) {
+            ray_scratch_arena_reset(&arena);
+            return ray_error("cancel", NULL);
         }
     }
 

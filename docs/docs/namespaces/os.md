@@ -16,7 +16,9 @@ Process-environment access. The namespace is deliberately small: two builtins re
 
 Signature: `(.os.getenv "NAME")`. Returns the value as a string, or the empty string if the variable is unset.
 
-Errors: `type` (arg not a string), `domain` (empty arg).
+Errors: `type` (arg not a string), `domain` (empty arg, a name of 256 bytes or
+more, or a name holding a NUL byte, which libc would otherwise cut short and
+read another variable).
 
 ```lisp
 (.os.getenv "HOME")
@@ -30,7 +32,10 @@ Errors: `type` (arg not a string), `domain` (empty arg).
 
 Signature: `(.os.setenv "NAME" "value")`. Both args must be strings. Returns `value` (retained) so the call composes inside larger expressions.
 
-Errors: `type` (either arg not a string), `domain` (null pointer).
+Errors: `type` (either arg not a string), `domain` (empty name, a name of 256
+bytes or more, a name holding `=` or a NUL byte, a value holding a NUL byte, or
+the system refusing to set the variable), `range` (a value of 4096 bytes or
+more). On an error nothing is set.
 
 ```lisp
 (.os.setenv "RAY_DEBUG" "1")

@@ -1022,7 +1022,11 @@ static ray_t* eval_payload_core(uint8_t* payload, size_t payload_len,
     /* The code of an async hook's error, kept for the log after the error
      * is freed: ray_err_code answers a copy that outlives it (#1962). */
     const char* dropped_code = NULL;
-    bool prev_auto_journal_eval = ray_ipc_set_auto_journal_eval(auto_journaled ? true : g_auto_journal_eval);
+    /* The mark is this message's own, not that of a journaled request it
+     * may be nested in (one waiting in .ipc.send that reads it): an async
+     * message that is not journaled may .log.write, and its entry is what
+     * replay has of it (#3503).  The outer mark comes back after it. */
+    bool prev_auto_journal_eval = ray_ipc_set_auto_journal_eval(auto_journaled);
     if (msg && !RAY_IS_ERR(msg)) {
         ray_ipc_mark_request_args(msg);
 

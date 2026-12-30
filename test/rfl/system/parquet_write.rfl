@@ -1,7 +1,7 @@
 ;; @requires: posix  (temp files are checked through a POSIX shell via .sys.exec)
 ;; .parquet.write (#1954): a flat, uncompressed DATA_PAGE V1 writer of I64,
 ;; F64 and STR columns, read back by .parquet.read.  The independent
-;; DuckDB / arrow-rs checks are scripts/parquet-writer-interop.py (opt-in).
+;; reference-reader checks are scripts/parquet-writer-interop.py (opt-in).
 (.sys.exec "rm -rf rf_test_pqw_*") -- 0
 
 ;; Mixed nulls: INT64_MIN, NaN and "" are written as Parquet nulls and come

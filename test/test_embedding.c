@@ -27,6 +27,7 @@
  * .emb.hnsw.build, ann, .emb.hnsw.set, .emb.hnsw.get, .emb.hnsw.info, .emb.hnsw.free.
  */
 
+#define _GNU_SOURCE   /* symlink() under -std=c17 */
 #include "test.h"
 #include <rayforce.h>
 #include <rayforce.h>
@@ -519,6 +520,237 @@ static test_result_t test_hnsw_save_load(void) {
     TEST_ASSERT_TRUE(ip_top == 0 || ip_top == 3 || ip_top == 4);
     ray_eval_str("(.emb.hnsw.free __idx2)");
     PASS();
+}
+
+/* ============ Persistence at long directory paths (#3476) ============ */
+
+/* Writes into out[cap] the path root/aaa.../aaa... of exactly `want` bytes,
+ * each component at most 200 bytes so no filesystem refuses a name for
+ * being too long.  False when root leaves no room for it. */
+static bool hnsw_long_dir(char* out, size_t cap, const char* root, size_t want) {
+    size_t len = strlen(root);
+    if (want >= cap || len + 2 > want) return false;
+    memcpy(out, root, len);
+    while (want - len > 202) {
+        out[len++] = '/';
+        memset(out + len, 'a', 200);
+        len += 200;
+    }
+    out[len++] = '/';
+    memset(out + len, 'b', want - len);
+    len = want;
+    out[len] = '\0';
+    return true;
+}
+
+static bool hnsw_file_exists(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    fclose(f);
+    return true;
+}
+
+/* Creates the file at path and removes it again.  False when the OS
+ * refuses to create it (e.g. ENAMETOOLONG). */
+static bool hnsw_probe_create(const char* path) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    fclose(f);
+    (void)remove(path);
+    return true;
+}
+
+/* .emb.hnsw.set / .emb.hnsw.get round-trip a multi-layer index at the
+ * longest directory the wrappers accept (1022 bytes).  The writer built
+ * "<dir>/hnsw_layer_<l>.bin" in a 1024-byte buffer without checking the
+ * snprintf result, so every layer was cut to the same name, the save still
+ * reported success and the load then failed. */
+static test_result_t test_hnsw_save_load_longest_path(void) {
+    const char* root = ray_test_tmp("/tmp/ray_hnsw_longest");
+    char dir[1100];
+    if (!hnsw_long_dir(dir, sizeof dir, root, 1022))
+        SKIP("scratch root too long for a 1022-byte index directory");
+
+    srand(3476);
+    const int N = 400, D = 4;
+    ray_t* list = ray_list_new(N);
+    TEST_ASSERT_NOT_NULL(list);
+    for (int i = 0; i < N; i++) {
+        ray_t* v = ray_vec_new(RAY_F32, D);
+        v->len = D;
+        float* d = (float*)ray_data(v);
+        for (int j = 0; j < D; j++) d[j] = (float)rand() / (float)RAND_MAX - 0.5f;
+        list = ray_list_append(list, v);
+        ray_release(v);
+    }
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("__lp_list", 9), list), RAY_OK);
+    ray_release(list);
+    ray_t* built = ray_eval_str("(set __lp_idx (.emb.hnsw.build __lp_list 'l2 4 40))");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(built));
+    int64_t nlayers = eval_i64("(at (.emb.hnsw.info __lp_idx) 'nlayers)");
+    TEST_ASSERT_TRUE(nlayers >= 2);
+
+    /* Does the OS take the longest names the save creates?  macOS caps a
+     * path at 1024 bytes: it makes the 1022-byte directory but refuses
+     * "<dir>/hnsw_header.bin".  Probe by creating the directory and the two
+     * longest files, then remove the files again. */
+    char path[1200];
+    bool os_ok = ray_test_mkdir_p(dir) == 0;
+    if (os_ok) {
+        TEST_PATHF(path, "%s/hnsw_layer_%lld.bin", dir, (long long)(nlayers - 1));
+        os_ok = hnsw_probe_create(path);
+    }
+    if (os_ok) {
+        TEST_PATHF(path, "%s/hnsw_vectors.bin", dir);
+        os_ok = hnsw_probe_create(path);
+    }
+
+    char expr[1200];
+    TEST_PATHF(expr, "(.emb.hnsw.set \"%s\" __lp_idx)", dir);
+    ray_t* saved = ray_eval_str(expr);
+    if (!os_ok) {
+        /* The OS refuses the path: both calls must say so. */
+        TEST_ASSERT_TRUE(saved && RAY_IS_ERR(saved));
+        TEST_ASSERT_STR_EQ(ray_err_code(saved), "io");
+        ray_error_free(saved);
+        TEST_PATHF(expr, "(.emb.hnsw.get \"%s\")", dir);
+        ray_t* got = ray_eval_str(expr);
+        TEST_ASSERT_TRUE(got && RAY_IS_ERR(got));
+        TEST_ASSERT_STR_EQ(ray_err_code(got), "io");
+        ray_error_free(got);
+        ray_eval_str("(.emb.hnsw.free __lp_idx)");
+        (void)ray_test_rm_rf(root);
+        PASS();
+    }
+    if (saved && RAY_IS_ERR(saved)) {
+        const char* code = ray_err_code(saved);
+        FAILF("save at a 1022-byte directory failed: %s", code ? code : "?");
+    }
+
+    for (int64_t l = 0; l < nlayers; l++) {
+        TEST_PATHF(path, "%s/hnsw_layer_%lld.bin", dir, (long long)l);
+        if (!hnsw_file_exists(path)) FAILF("hnsw_layer_%lld.bin was not written", (long long)l);
+    }
+    TEST_PATHF(path, "%s/hnsw_layer_.bin", dir);
+    TEST_ASSERT_FALSE(hnsw_file_exists(path));
+    TEST_PATHF(path, "%s/hnsw_layer_", dir);
+    TEST_ASSERT_FALSE(hnsw_file_exists(path));
+    TEST_PATHF(path, "%s/hnsw_vectors.bin", dir);
+    TEST_ASSERT_TRUE(hnsw_file_exists(path));
+
+    TEST_PATHF(expr, "(set __lp_idx2 (.emb.hnsw.get \"%s\"))", dir);
+    ray_t* loaded = ray_eval_str(expr);
+    if (loaded && RAY_IS_ERR(loaded)) {
+        const char* code = ray_err_code(loaded);
+        FAILF("load from a 1022-byte directory failed: %s", code ? code : "?");
+    }
+
+    static const char* const keys[] = { "nrows", "dim", "nlayers", "M", "efc" };
+    for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
+        char q1[96], q2[96];
+        snprintf(q1, sizeof q1, "(at (.emb.hnsw.info __lp_idx) '%s)", keys[k]);
+        snprintf(q2, sizeof q2, "(at (.emb.hnsw.info __lp_idx2) '%s)", keys[k]);
+        int64_t a = eval_i64(q1), b = eval_i64(q2);
+        if (a != b) FAILF("info %s: %lld saved, %lld loaded", keys[k], (long long)a, (long long)b);
+    }
+    ray_t* metric_eq = ray_eval_str(
+        "(== (at (.emb.hnsw.info __lp_idx) 'metric) (at (.emb.hnsw.info __lp_idx2) 'metric))");
+    TEST_ASSERT_FALSE(RAY_IS_ERR(metric_eq));
+    TEST_ASSERT_EQ_I(metric_eq->type, -RAY_BOOL);
+    TEST_ASSERT_EQ_U(metric_eq->b8, 1);
+    ray_release(metric_eq);
+
+    for (int q = 0; q < 10; q++) {
+        for (int j = 0; j < 5; j++) {
+            char q1[128], q2[128];
+            snprintf(q1, sizeof q1, "(at (at (.emb.ann __lp_idx (at __lp_list %d) 5) '_rowid) %d)", q * 37, j);
+            snprintf(q2, sizeof q2, "(at (at (.emb.ann __lp_idx2 (at __lp_list %d) 5) '_rowid) %d)", q * 37, j);
+            int64_t a = eval_i64(q1), b = eval_i64(q2);
+            if (a != b) FAILF("ann query %d rank %d: row %lld saved, %lld loaded", q * 37, j, (long long)a, (long long)b);
+        }
+    }
+    ray_eval_str("(.emb.hnsw.free __lp_idx)");
+    ray_eval_str("(.emb.hnsw.free __lp_idx2)");
+    (void)ray_test_rm_rf(root);
+    PASS();
+}
+
+/* A directory too long for the writer's and loader's path buffer is refused
+ * before anything is created or opened: no directory, no file at a name cut
+ * short.  1061 bytes is the shortest refused: the widest file name,
+ * "/hnsw_layer_<INT32_MIN>.bin" (27 bytes), and its NUL then overflow the
+ * 1088-byte buffer, though this index's own names would still fit. */
+static test_result_t test_hnsw_save_load_path_too_long(void) {
+    const char* root = ray_test_tmp("/tmp/ray_hnsw_toolong");
+    char dir[1400];
+    if (!hnsw_long_dir(dir, sizeof dir, root, 1061))
+        SKIP("scratch root too long for a 1061-byte directory");
+    char parent[1400];
+    memcpy(parent, dir, sizeof parent);
+    *strrchr(parent, '/') = '\0';
+    if (ray_test_mkdir_p(parent) != 0) {
+        (void)ray_test_rm_rf(root);
+        SKIP("the OS refuses a 1061-byte directory");
+    }
+
+    float vecs[5 * 3] = {
+        1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f,
+        1.0f, 1.0f, 0.0f,  1.0f, 0.0f, 1.0f,
+    };
+    ray_hnsw_t* idx = ray_hnsw_build(vecs, 5, 3, RAY_HNSW_COSINE, 4, 50);
+    TEST_ASSERT_NOT_NULL(idx);
+    ray_err_t err = ray_hnsw_save(idx, dir);
+    ray_hnsw_free(idx);
+    TEST_ASSERT_EQ_I(err, RAY_ERR_IO);
+    /* Nothing created: not the directory, not a file named by its first
+     * 1023 bytes (what the unchecked snprintf opened). */
+    TEST_ASSERT_FALSE(hnsw_file_exists(dir));
+    char cut[1100];
+    memcpy(cut, dir, 1023);
+    cut[1023] = '\0';
+    TEST_ASSERT_FALSE(hnsw_file_exists(cut));
+    TEST_ASSERT_NULL(ray_hnsw_load(dir));
+    (void)ray_test_rm_rf(root);
+    PASS();
+}
+
+/* ray_hnsw_save reports a failing fclose.  Each index file in turn is a
+ * symlink to /dev/full: its small write sits in the stdio buffer, so fwrite
+ * succeeds and only the flush in fclose fails (ENOSPC). */
+static test_result_t test_hnsw_save_close_error(void) {
+#ifdef RAY_OS_WINDOWS
+    SKIP("needs /dev/full and symlinks");
+#else
+    FILE* probe = fopen("/dev/full", "wb");
+    if (!probe) SKIP("no /dev/full");
+    fclose(probe);
+
+    float vecs[5 * 3] = {
+        1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f,  0.0f, 0.0f, 1.0f,
+        1.0f, 1.0f, 0.0f,  1.0f, 0.0f, 1.0f,
+    };
+    ray_hnsw_t* idx = ray_hnsw_build(vecs, 5, 3, RAY_HNSW_COSINE, 4, 50);
+    TEST_ASSERT_NOT_NULL(idx);
+    const char* dir = ray_test_tmp("/tmp/ray_hnsw_close_error");
+    static const char* const names[] = {
+        "hnsw_header.bin", "hnsw_levels.bin", "hnsw_layer_0.bin", "hnsw_vectors.bin",
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+        (void)ray_test_rm_rf(dir);
+        if (ray_test_mkdir_p(dir) != 0) { ray_hnsw_free(idx); FAIL("mkdir failed"); }
+        char link[1200];
+        TEST_PATHF(link, "%s/%s", dir, names[i]);
+        if (symlink("/dev/full", link) != 0) { ray_hnsw_free(idx); FAIL("symlink failed"); }
+        ray_err_t err = ray_hnsw_save(idx, dir);
+        if (err != RAY_ERR_IO) {
+            ray_hnsw_free(idx);
+            FAILF("%s on /dev/full: save returned %d, not RAY_ERR_IO", names[i], (int)err);
+        }
+    }
+    ray_hnsw_free(idx);
+    (void)ray_test_rm_rf(dir);
+    PASS();
+#endif
 }
 
 /* ============ Handle lifecycle — double-free returns type error ============ */
@@ -2487,6 +2719,9 @@ const test_entry_t embedding_entries[] = {
     { "embedding/ann_recall", test_ann_recall, emb_setup, emb_teardown },
     { "embedding/ann_recall_saturated", test_ann_recall_saturated, emb_setup, emb_teardown },
     { "embedding/hnsw_save_load", test_hnsw_save_load, emb_setup, emb_teardown },
+    { "embedding/hnsw_save_load_longest_path", test_hnsw_save_load_longest_path, emb_setup, emb_teardown },
+    { "embedding/hnsw_save_load_path_too_long", test_hnsw_save_load_path_too_long, emb_setup, emb_teardown },
+    { "embedding/hnsw_save_close_error", test_hnsw_save_close_error, emb_setup, emb_teardown },
     { "embedding/hnsw_free_twice", test_hnsw_free_twice, emb_setup, emb_teardown },
     { "embedding/hnsw_rebind_no_leak", test_hnsw_rebind_no_leak, emb_setup, emb_teardown },
     { "embedding/hnsw_inline_no_leak", test_hnsw_inline_no_leak, emb_setup, emb_teardown },

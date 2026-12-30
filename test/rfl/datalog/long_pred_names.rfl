@@ -1,0 +1,55 @@
+;; Predicate names are limited to 63 bytes (DL_NAME_MAX) and a longer one is
+;; refused, never cut: two names sharing their first 63 bytes used to become
+;; one relation (issue #3475).  N63 below is 63 bytes, N64 64 bytes.
+(set Db (datoms))
+(set Db (assert-fact Db 1 'a 10))
+(set Db (assert-fact Db 2 'b 20))
+(set M (fn [f] (try (do (f) "no error") (fn [e] (at e 'msg)))))
+
+;; ── the issue's case: two 71-byte heads differing only in the last byte ──
+(rule (ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppx ?e ?v) (?e :a ?v)) !- domain
+(rule (ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppy ?e ?v) (?e :b ?v)) !- domain
+(M (fn [] (rule (ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppx ?e ?v) (?e :a ?v)))) -- "rule: predicate name 'pppppppppppppppppppppppppppppppp...' is 71 bytes, over the 63-byte limit"
+(query Db (find ?e) (where (ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppx ?e ?v))) !- domain
+(query Db (find ?e) (where (ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppy ?e ?v))) !- domain
+(query Db (find ?e) (where (ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppx ?e ?v)) (rules ((ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppx ?e ?v) (?e :a ?v)) ((ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppy ?e ?v) (?e :b ?v)))) !- domain
+(M (fn [] (query Db (find ?e) (where (?e :a ?v)) (rules ((ppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppy ?e ?v) (?e :b ?v)))))) -- "rule: predicate name 'pppppppppppppppppppppppppppppppp...' is 71 bytes, over the 63-byte limit"
+;; the same rules with short names keep the relations apart
+(at (query Db (find ?e) (where (sx ?e ?v)) (rules ((sx ?e ?v) (?e :a ?v)) ((sy ?e ?v) (?e :b ?v)))) '?e) -- [1]
+(at (query Db (find ?e) (where (sy ?e ?v)) (rules ((sx ?e ?v) (?e :a ?v)) ((sy ?e ?v) (?e :b ?v)))) '?e) -- [2]
+
+;; ── 63 bytes still works end to end ──
+(at (query Db (find ?e) (where (qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?v)) (rules ((qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?v) (?e :a ?v)))) '?e) -- [1]
+(rule (qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?v) (?e :b ?v)) -- true
+(at (query Db (find ?e) (where (qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?v))) '?e) -- [2]
+(at (query Db (find ?e) (where (?e :a ?v) (not (qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?w)))) '?e) -- [1]
+(at (query Db (find ?n) (where (c63 ?n)) (rules ((qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?v) (?e :b ?v)) ((c63 ?n) (count ?n qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz)))) '?n) -- [1]
+(set P (dl-program))
+(set T (table ['k 'v] (list [1 2 3] [10 20 30])))
+(dl-add-edb P 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz T 2) -- true
+(dl-stratify P) -- true
+(dl-eval P) -- true
+(count (dl-query P 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz)) -- 3
+
+;; ── 64 bytes is refused, naming the limit, at every entry point ──
+;; rule head
+(rule (qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?v) (?e :a ?v)) !- domain
+(M (fn [] (rule (qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?v) (?e :a ?v)))) -- "rule: predicate name 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq...' is 64 bytes, over the 63-byte limit"
+(M (fn [] (query Db (find ?e) (where (?e :a ?v)) (rules ((qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?v) (?e :a ?v)))))) -- "rule: predicate name 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq...' is 64 bytes, over the 63-byte limit"
+;; positive body atom
+(M (fn [] (rule (h64 ?e) (qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?v)))) -- "rule: predicate name 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq...' is 64 bytes, over the 63-byte limit"
+(M (fn [] (query Db (find ?e) (where (qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?v))))) -- "rule: predicate name 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq...' is 64 bytes, over the 63-byte limit"
+;; not atom
+(M (fn [] (rule (h64 ?e) (?e :a ?v) (not (qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?v))))) -- "not: predicate name 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq...' is 64 bytes, over the 63-byte limit"
+(M (fn [] (query Db (find ?e) (where (?e :a ?v) (not (qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz ?e ?v)))))) -- "not: predicate name 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq...' is 64 bytes, over the 63-byte limit"
+;; aggregate source
+(M (fn [] (rule (h64 ?n) (count ?n qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz)))) -- "aggregate: predicate name 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq...' is 64 bytes, over the 63-byte limit"
+(M (fn [] (query Db (find ?s) (where (h64 ?s)) (rules ((h64 ?s) (sum ?s qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz 1)))))) -- "aggregate: predicate name 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq...' is 64 bytes, over the 63-byte limit"
+;; dl-add-edb
+(dl-add-edb P 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz T 2) !- domain
+(M (fn [] (dl-add-edb P 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz T 2))) -- "dl-add-edb: predicate name 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq...' is 64 bytes, over the 63-byte limit"
+(dl-query P 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz) !- domain
+(count (dl-query P 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz)) -- 3
+;; the preview is cut back to a whole UTF-8 character: 31 'é' (62 bytes) + 'xx'
+(M (fn [] (dl-add-edb P (as 'sym "éééééééééééééééééééééééééééééééxx") T 2))) -- "dl-add-edb: predicate name 'éééééééééééééééé...' is 64 bytes, over the 63-byte limit"
+(M (fn [] (dl-add-edb P (as 'sym "qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqééééééééééééééééé") T 2))) -- "dl-add-edb: predicate name 'qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq...' is 65 bytes, over the 63-byte limit"

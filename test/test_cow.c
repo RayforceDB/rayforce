@@ -1932,6 +1932,75 @@ static test_result_t test_cow_sole_writes_fail(void) {
     PASS();
 }
 
+/* alter remove with repeated indices (#3474) keeps each element's
+ * references balanced: on success a kept element has the reference the old
+ * list had, now in the new one, and a removed element loses it; when any
+ * allocation fails the binding still holds the old list and no element's
+ * count moves.  The list spans several size classes and the indices repeat
+ * often enough that sizing the new list per index given (the bug) leaves a
+ * block far smaller than the elements written, which the capacity check
+ * below sees even when the overrun corrupts nothing visible. */
+static test_result_t test_cow_alter_remove_repeats_fail(void) {
+    enum { N = 300 };
+    static const int64_t removed[] = { 0, 5 };   /* the positions the index list below removes */
+    int64_t sw = ray_sym_intern("SW", 2);
+    int ooms = 0, oks = 0;
+    for (int64_t n = 1; n <= 4000; n++) {
+        ray_t* b = ray_eval_str("(set SW (as 'LIST (map (fn [i] (format \"an element longer than twelve %\" i)) (til 300))))");
+        TEST_ASSERT(b && !RAY_IS_ERR(b), "setup");
+        ray_release(b);
+        ray_heap_gc();
+        ray_t* old = ray_env_get(sw);
+        TEST_ASSERT(old && old->type == RAY_LIST && old->len == N, "setup list");
+        ray_t* el[N];
+        uint32_t rc0[N];
+        for (int64_t i = 0; i < N; i++) {
+            el[i] = ((ray_t**)ray_data(old))[i];
+            ray_retain(el[i]);
+            rc0[i] = el[i]->rc;
+        }
+        ray_alloc_fail_set_for_test(n, 1);
+        ray_t* r = ray_eval_str("(alter 'SW remove (concat (* 0 (til 200)) [5 0 5]))");
+        bool fired = ray_alloc_fail_armed_for_test() == 0;
+        ray_alloc_fail_set_for_test(0, 0);
+        ray_clear_error_trace();
+        bool failed = r && RAY_IS_ERR(r);
+        if (failed) {
+            TEST_ASSERT_FMT(strcmp(ray_err_code(r), "oom") == 0, "allocation %lld fails: %s, not oom", (long long)n, ray_err_code(r));
+            ray_error_free(r);
+            ooms++;
+        } else {
+            if (r) ray_release(r);
+            oks++;
+        }
+        ray_heap_gc();
+        ray_t* cur = ray_env_get(sw);
+        TEST_ASSERT_FMT(cur && cur->type == RAY_LIST && cur->len == (failed ? N : N - 2),
+                        "allocation %lld: SW has %lld elements", (long long)n, cur ? (long long)cur->len : -1LL);
+        if (cur->mmod == 0) {
+            size_t cap = (BSIZEOF(cur->order) - (size_t)((char*)ray_data(cur) - (char*)cur)) / sizeof(ray_t*);
+            TEST_ASSERT_FMT((size_t)cur->len <= cap, "allocation %lld: SW holds %lld elements in a block for %zu",
+                            (long long)n, (long long)cur->len, cap);
+        }
+        for (int64_t i = 0; i < N; i++) {
+            bool gone = !failed && (i == removed[0] || i == removed[1]);
+            uint32_t want = gone ? rc0[i] - 1 : rc0[i];
+            TEST_ASSERT_FMT(el[i]->rc == want, "allocation %lld (%s): element %lld has rc %u, want %u",
+                            (long long)n, failed ? "oom" : "ok", (long long)i, el[i]->rc, want);
+            if (!failed) {
+                int64_t at = i - (i > removed[0]) - (i > removed[1]);
+                if (!gone) TEST_ASSERT_FMT(((ray_t**)ray_data(cur))[at] == el[i], "element %lld not at %lld", (long long)i, (long long)at);
+            }
+        }
+        for (int64_t i = 0; i < N; i++) ray_release(el[i]);
+        if (!fired) break;
+    }
+    TEST_ASSERT_FMT(ooms > 0 && oks > 0, "no failure reached (%d ooms, %d answered)", ooms, oks);
+    ray_t* z = ray_eval_str("(set SW 0)");
+    if (z && !RAY_IS_ERR(z)) ray_release(z);
+    PASS();
+}
+
 /* One run of the parsed update `q`, its output column `r` read: the
  * column, or the query's error, owned.  With `fail`, the next zero literal
  * the update's own plan compiles fails to allocate (internal.h); *fired
@@ -2057,6 +2126,7 @@ const test_entry_t cow_entries[] = {
     { "cow/insert_inplace_fail", test_cow_insert_inplace_fail, cow_rt_setup, cow_rt_teardown },
     { "cow/window_join_one_key", test_cow_window_join_one_key, cow_rt_setup, cow_rt_teardown },
     { "cow/sole_writes_fail", test_cow_sole_writes_fail, cow_rt_setup, cow_rt_teardown },
+    { "cow/alter_remove_repeats_fail", test_cow_alter_remove_repeats_fail, cow_rt_setup, cow_rt_teardown },
 #endif
     { NULL, NULL, NULL, NULL },
 };

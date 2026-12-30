@@ -19,7 +19,7 @@
 ;;     (group.c:1815-1831).
 ;;
 ;; Reachability notes (branches deliberately NOT targeted — unreachable by
-;; design, documented per CLAUDE.md):
+;; design):
 ;;   - OOM guards after scratch_alloc/scratch_calloc (e.g. group.c
 ;;     2151/2157, 580-588, 745-749, …) require allocator failure; not
 ;;     exercisable from RFL.
