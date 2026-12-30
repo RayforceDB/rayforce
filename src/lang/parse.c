@@ -1369,3 +1369,45 @@ ray_t* ray_parse_with_nfo(const char* source, ray_t* nfo) {
     }
     return r;
 }
+
+static ray_t* parse_forms(ray_parser_t *p) {
+    skip_ws_and_comments(p);
+    if (*p->pos == '\0')
+        return ray_error("parse", "no expression: the source is empty or only whitespace and comments");
+    ray_t* forms = ray_list_new(8);
+    if (!forms || RAY_IS_ERR(forms)) return forms ? forms : ray_error("oom", NULL);
+
+    while (*p->pos != '\0') {
+        ray_t* expr = parse_expr(p);
+        if (RAY_IS_ERR(expr)) {
+            ray_release(forms);
+            return expr;
+        }
+        ray_t* grown = ray_list_append(forms, expr);
+        ray_release(expr);
+        if (!grown || RAY_IS_ERR(grown)) {
+            ray_release(forms);
+            return grown ? grown : ray_error("oom", NULL);
+        }
+        forms = grown;
+        skip_ws_and_comments(p);
+    }
+    return forms;
+}
+
+ray_t* ray_parse_forms_with_nfo(const char* source, ray_t* nfo) {
+    if (!source) return ray_error("parse", "parse: no source at byte 0");
+    ray_parser_t p = {
+        .src  = source,
+        .pos  = source,
+        .line = 0,
+        .col  = 0,
+        .nfo  = nfo
+    };
+    ray_t* r = parse_forms(&p);
+    if (RAY_IS_ERR(r)) {
+        r = parse_error_located(r, &p);
+        parse_error_frame(&p, source, nfo);
+    }
+    return r;
+}

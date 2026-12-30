@@ -855,6 +855,7 @@ ray_t* ray_read_file_fn(ray_t* path_obj);
 ray_t* ray_read_bytes_fn(ray_t* path_obj);
 ray_t* ray_load_file_fn(ray_t* path_obj);
 ray_t* ray_require_fn(ray_t* path_obj);
+ray_t* ray_export_fn(ray_t** args, int64_t n);
 ray_t* ray_write_file_fn(ray_t* path_obj, ray_t* content);
 ray_t* ray_write_bytes_fn(ray_t* path_obj, ray_t* content);
 

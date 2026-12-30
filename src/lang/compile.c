@@ -29,6 +29,7 @@
 #include "table/dict.h"  /* ray_dict_probe_sym_borrowed — captured heads */
 #include "core/block.h"  /* ray_block_size — a literal's weight */
 #include "core/platform.h"  /* ray_stack_short — the depth guard */
+#include "core/runtime.h"   /* __VM->lib_clean */
 #include "vec/vec.h"       /* ray_vec_append_raw_unmarked */
 #include <stdbool.h>
 #include <string.h>
@@ -2237,7 +2238,7 @@ static bool compile_fn_template_at(compiler_t *c, ray_t *ast) {
     body->len = n - 2;
     for (int64_t i = 2; i < n; i++) { ray_retain(elems[i]); ((ray_t**)ray_data(body))[i - 2] = elems[i]; }
     tmpl->type = RAY_LAMBDA;
-    tmpl->attrs = 0;
+    tmpl->attrs = (__VM && __VM->lib_clean) ? RAY_FN_LIB_CLEAN : 0;
     tmpl->len = 0;
     memset(ray_data(tmpl), 0, LAMBDA_SLOTS * sizeof(ray_t*));
     if (!own_params) ray_retain(params);   /* a fresh vector is owned already */

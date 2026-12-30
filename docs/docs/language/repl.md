@@ -105,6 +105,20 @@ Load a library with [`require`](functions.md) rather than `load`: `require` eval
 (require "conn.rfl")   ; the same value, conn.rfl is not evaluated again
 ```
 
+A library file can declare its public interface with top-level [`export`](functions.md) forms — with no outer wrapper or extra indentation. Top-level `let` bindings stay private to the file, unshadowed builtins referenced by the file resolve to their registered definitions (even if the caller rebound them), and the file returns a dictionary containing only the exported names:
+
+```lisp
+;; math.rfl
+(export [sinh cosh] {tanh: my-tanh})
+
+(let half-exp (fn [a] (let h (exp (* 0.5 a))) (* (* 0.5 h) h)))
+(let sinh (fn [x] (let h (half-exp (abs x))) (let m (- h (/ 0.25 h))) (if (< x 0.0) (neg m) m)))
+(let cosh (fn [x] (let h (half-exp (abs x))) (+ h (/ 0.25 h))))
+(let my-tanh (fn [x] (/ (sinh x) (cosh x))))
+```
+
+Multiple `(export ...)` forms may appear at top level, and each accepts symbol vectors `[a b]` and alias dicts `{public: local}`. Calling `export` outside the top level of a loaded file raises `domain`. A file with no top-level `export` evaluates as an ordinary script and returns its last expression.
+
 ## REPL Commands
 
 All commands start with `:` and are handled before expression evaluation.
@@ -285,7 +299,7 @@ Pass a `.rfl` file path to run it non-interactively:
 
 The entire file is read into memory and evaluated as a single Rayfall program via `ray_eval_str()`. The last expression's value is printed to stdout. If evaluation produces an error, it is printed to stderr and the process exits with code **1**; otherwise the exit code is **0**.
 
-The file does not have to be a regular file: a pipe, a FIFO or process substitution (`./rayforce <(generate_script)`) is read to EOF, and `-` as the file name reads stdin (`./rayforce /dev/stdin` does the same). A script read this way runs as a file does, and prints the value of its last expression. That differs from piping into the REPL with no file argument (`echo '(+ 1 2)' | ./rayforce`), which evaluates the input as it arrives and prints one result per balanced submission (see [Pipe Mode](#pipe-mode)). A script is at most 256 MiB, the same for a file and a stream, and holds at most 256 top-level forms: wrap a longer sequence in `(do ...)`, or run it through the REPL pipe.
+The file does not have to be a regular file: a pipe, a FIFO or process substitution (`./rayforce <(generate_script)`) is read to EOF, and `-` as the file name reads stdin (`./rayforce /dev/stdin` does the same). A script read this way runs as a file does, and prints the value of its last expression. That differs from piping into the REPL with no file argument (`echo '(+ 1 2)' | ./rayforce`), which evaluates the input as it arrives and prints one result per balanced submission (see [Pipe Mode](#pipe-mode)). A script is at most 256 MiB, the same for a file and a stream, with no fixed limit on the number of top-level forms.
 
 ## Pipe Mode { #pipe-mode }
 

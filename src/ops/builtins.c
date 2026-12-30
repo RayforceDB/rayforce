@@ -3273,12 +3273,12 @@ static ray_t* load_eval_opened(load_handle_t h, const char* path, size_t path_le
     buf[rd] = '\0';
 
     ray_t* nfo = ray_nfo_create(path, path_len, buf, rd);
-    ray_t* parsed = ray_parse_with_nfo(buf, nfo);
+    ray_t* parsed = ray_parse_forms_with_nfo(buf, nfo);
     if (RAY_IS_ERR(parsed)) { ray_release(nfo); ray_free_raw(buf); return parsed; }
 
     ray_t* prev_nfo = ray_eval_get_nfo();
     ray_eval_set_nfo(nfo);
-    ray_t* result = ray_eval(parsed);
+    ray_t* result = ray_eval_file_forms(parsed, false);
     ray_eval_set_nfo(prev_nfo);
 
     ray_release(parsed);
@@ -3316,12 +3316,12 @@ static ray_t* load_eval_opened(load_handle_t h, const char* path, size_t path_le
     ray_vm_unmap_file(map, sz);
 
     ray_t* nfo = ray_nfo_create(path, path_len, buf, sz);
-    ray_t* parsed = ray_parse_with_nfo(buf, nfo);
+    ray_t* parsed = ray_parse_forms_with_nfo(buf, nfo);
     if (RAY_IS_ERR(parsed)) { ray_release(nfo); ray_free_raw(buf); return parsed; }
 
     ray_t* prev_nfo = ray_eval_get_nfo();
     ray_eval_set_nfo(nfo);
-    ray_t* result = ray_eval(parsed);
+    ray_t* result = ray_eval_file_forms(parsed, false);
     ray_eval_set_nfo(prev_nfo);
 
     ray_release(parsed);

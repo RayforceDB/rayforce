@@ -36,6 +36,10 @@ ray_t* ray_parse(const char* source);
  * object (created via ray_nfo_create in lang/nfo.h). */
 ray_t* ray_parse_with_nfo(const char* source, ray_t* nfo);
 
+/* Parse a file into a flat RAY_LIST of top-level expressions, with no
+ * synthetic (do ...) wrapper and no fixed top-level expression cap. */
+ray_t* ray_parse_forms_with_nfo(const char* source, ray_t* nfo);
+
 /* One number-like literal (integers with h/i suffix, floats with e suffix,
  * hex bytes, typed nulls 0Nx, dates, times, timestamps, timespans) scanned
  * from the NUL-terminated text at *pos into a plain C value; no atom is

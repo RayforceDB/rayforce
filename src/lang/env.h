@@ -120,6 +120,8 @@ ray_t*    ray_env_get(int64_t sym_id);
 ray_t*    ray_env_get_before_query(int64_t sym_id);
 /* Borrowed flat global binding, ignoring local/query frames. */
 ray_t*    ray_env_get_global(int64_t sym_id);
+/* Borrowed raw global binding, ignoring __VM->lib_clean builtin override. */
+ray_t*    ray_env_get_global_raw(int64_t sym_id);
 bool      ray_env_query_only_rowwise(int64_t sym_id);
 /* The query-only builtin bound to `sym_id` (ray_env_bind_query_only), or
  * NULL.  Borrowed. */

@@ -115,7 +115,9 @@ static int64_t ser_size(ray_t* obj);   /* the size pass, below */
 /* ... and was trusted by name: its identity includes the global name it
  * is bound to, which the journal supplies when it binds the snapshot. */
 #define RAY_SERDE_LAMBDA_TRUSTED_NAMED ((uint8_t)0x04)
-#define RAY_SERDE_LAMBDA_ATTR_WIRE_MASK RAY_SERDE_LAMBDA_HAS_CLOSURE
+/* The lambda was defined inside an `(export ...)` library (RAY_FN_LIB_CLEAN). */
+#define RAY_SERDE_LAMBDA_LIB_CLEAN     ((uint8_t)0x08)
+#define RAY_SERDE_LAMBDA_ATTR_WIRE_MASK (RAY_SERDE_LAMBDA_HAS_CLOSURE | RAY_SERDE_LAMBDA_LIB_CLEAN)
 /* A LIST's attr byte carries the literal-fallback mark (the same bit as in
  * memory, RAY_EVAL_LITERAL_FALLBACK) only while ray_serde_keep_marks is on:
  * a stored request argument keeps evaluating to itself after a snapshot
@@ -1497,6 +1499,7 @@ static int64_t ser_raw_impl(uint8_t* buf, ray_t* obj) {
 
     case RAY_LAMBDA: {
         buf[0] = (LAMBDA_CLOSURE(obj) ? RAY_SERDE_LAMBDA_HAS_CLOSURE : 0) |
+                 ((obj->attrs & RAY_FN_LIB_CLEAN) ? RAY_SERDE_LAMBDA_LIB_CLEAN : 0) |
                  (g_serde_keep_marks && LAMBDA_TRUSTED(obj) ? RAY_SERDE_LAMBDA_TRUSTED : 0) |
                  (g_serde_keep_marks && (LAMBDA_TRUSTED(obj) & 1) ? RAY_SERDE_LAMBDA_TRUSTED_NAMED : 0);
         buf++;
@@ -2109,6 +2112,7 @@ static ray_t* de_raw_inner(uint8_t* buf, int64_t* len) {
          * one when it may read names at run time (#2785): its body binds
          * every capture it brings. */
         if (closure) lambda->attrs |= RAY_FN_CAPALL;
+        if (lam_attrs & RAY_SERDE_LAMBDA_LIB_CLEAN) lambda->attrs |= RAY_FN_LIB_CLEAN;
         if (closure) ray_closure_note();
         else ray_closure_note_text(body);
         if (g_serde_keep_marks && (lam_attrs & RAY_SERDE_LAMBDA_TRUSTED)) {

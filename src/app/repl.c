@@ -1893,7 +1893,7 @@ int ray_repl_run_file(const char* path) {
     ray_clear_error_trace();
     ray_raise_clear();
 
-    ray_t* parsed = ray_parse_with_nfo(buf, nfo);
+    ray_t* parsed = ray_parse_forms_with_nfo(buf, nfo);
     if (profiling) ray_profile_tick("parse");
 
     ray_t* result;
@@ -1902,9 +1902,7 @@ int ray_repl_run_file(const char* path) {
     } else {
         ray_t* prev_nfo = ray_eval_get_nfo();
         ray_eval_set_nfo(nfo);
-        ray_eval_statement_forms(parsed);   /* a boundary between its forms */
-        result = ray_eval(parsed);
-        ray_eval_statement_forms(NULL);
+        result = ray_eval_file_forms(parsed, true);
         ray_eval_set_nfo(prev_nfo);
         if (profiling) ray_profile_tick("eval");
         ray_release(parsed);

@@ -381,6 +381,7 @@ dist: release shared
 	 name=$(TARGET)-$(VERSION)-$$os-$$arch; stage=dist/$$name; \
 	 mkdir -p $$stage; \
 	 cp $(TARGET) $(SHARED_LIB) LICENSE README.md include/rayforce.h $$stage/; \
+	 cp -R stdlib $$stage/; \
 	 tar -czf dist/$$name.tar.gz -C dist $$name; \
 	 rm -rf $$stage; \
 	 ( cd dist && { command -v sha256sum >/dev/null 2>&1 && sha256sum $$name.tar.gz || shasum -a 256 $$name.tar.gz; } > $$name.tar.gz.sha256 ); \

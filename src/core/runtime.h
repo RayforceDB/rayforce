@@ -192,6 +192,7 @@ typedef struct {
     void            *exec_area;
     bool             exec_busy;
     bool             proj_active;
+    bool             lib_clean;
     ray_t           *proj_dict;   /* the publisher's query dict (borrowed): a join
                                    * judges its clauses against the joined columns */
     ray_t           *proj_query;  /* the publisher's query dict (borrowed), for any

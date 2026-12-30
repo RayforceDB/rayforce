@@ -1,0 +1,106 @@
+;; Opt-in Rayfall math library. Load explicitly with:
+;;   (set math (require "stdlib/math.rfl"))
+;; or `(load "stdlib/math.rfl")`. Nothing is loaded at startup and no global
+;; bindings are created automatically.
+(export [sinh cosh tanh])
+
+;; Compute exp(a)/2 without overflowing exp(a) first near the F64 limit.
+(let half-exp (fn [a]
+  (let h (exp (* 0.5 a)))
+  (* (* 0.5 h) h)))
+
+;; Odd Taylor polynomial on |x| < 0.5; avoids cancellation around zero and
+;; keeps signed zero. The first omitted term is below F64 precision.
+(let sinh-poly (fn [x]
+  (let z (* x x))
+  (let tail (+ 0.00000002505210838544172 (* z 0.00000000016059043836821613)))
+  (let middle (+ 0.0001984126984126984 (* z (+ 0.0000027557319223985893 (* z tail)))))
+  (* x (+ 1.0 (* z (+ 0.16666666666666666 (* z (+ 0.008333333333333333 (* z middle)))))))))
+
+;; Even Taylor polynomial for cosh on |x| < 0.5, sharing z = x^2.
+(let cosh-poly (fn [z]
+  (let tail (+ 0.00000000208767569878681 (* z 0.000000000011470745597729725)))
+  (let middle (+ 0.001388888888888889 (* z (+ 0.0000248015873015873 (* z (+ 0.00000027557319223985893 (* z tail)))))))
+  (+ 1.0 (* z (+ 0.5 (* z (+ 0.041666666666666664 (* z middle))))))))
+
+(let tanh-small (fn [x]
+  (let z (* x x))
+  (let tail (+ 0.00000002505210838544172 (* z 0.00000000016059043836821613)))
+  (let middle (+ 0.0001984126984126984 (* z (+ 0.0000027557319223985893 (* z tail)))))
+  (let num (* x (+ 1.0 (* z (+ 0.16666666666666666 (* z (+ 0.008333333333333333 (* z middle))))))))
+  (/ num (cosh-poly z))))
+
+;; Uses 0.5 * exp(-a) = 0.25 / half-exp(a) so both cosh and sinh need one
+;; exp call while propagating overflow and nulls as 0Nf.
+(let cosh-core (fn [x]
+  (let he (half-exp (abs x)))
+  (+ he (/ 0.25 he))))
+
+(let sinh-large (fn [x a]
+  (let he (half-exp a))
+  (let magnitude (- he (/ 0.25 he)))
+  (if (< x 0.0) (neg magnitude) magnitude)))
+
+(let sinh-scalar (fn [x]
+  (let a (abs x))
+  (if (< a 0.5) (sinh-poly x) (sinh-large x a))))
+
+(let sinh-vec (fn [x]
+  (let a (abs x))
+  (let small-mask (< a 0.5))
+  (if (all small-mask)
+    (sinh-poly x)
+    (if (any small-mask)
+      (if small-mask (sinh-poly x) (sinh-large x a))
+      (sinh-large x a)))))
+
+(let tanh-scalar (fn [x]
+  (let a (abs x))
+  (if (< a 0.5)
+    (tanh-small x)
+    (do
+      ;; Beyond 20, tanh rounds to one in F64. Avoid scaling huge inputs.
+      (let magnitude (if (> a 20.0) 1.0
+        (do
+          (let e (exp (* -2.0 a)))
+          (/ (- 1.0 e) (+ 1.0 e)))))
+      (if (< x 0.0) (neg magnitude) magnitude)))))
+
+(let tanh-large-vec (fn [x a]
+  (let sat (> a 20.0))
+  (let magnitude
+    (if (all sat) 1.0
+      (do
+        (let e (exp (* -2.0 a)))
+        (let raw (/ (- 1.0 e) (+ 1.0 e)))
+        (if (any sat) (if sat 1.0 raw) raw))))
+  (if (< x 0.0) (neg magnitude) magnitude)))
+
+(let tanh-vec (fn [x]
+  (let a (abs x))
+  (let small-mask (< a 0.5))
+  (if (all small-mask)
+    (tanh-small x)
+    (if (any small-mask)
+      (if small-mask (tanh-small x) (tanh-large-vec x a))
+      (tanh-large-vec x a)))))
+
+(let lift (fn [scalar vec]
+  (fn [x]
+    (let kind (type x))
+    (if (== kind 'F64)
+      (vec x)
+      (if (in kind ['B8 'U8 'I16 'I32 'I64 'F32])
+        (vec (as 'F64 x))
+        (if (== kind 'f64)
+          (if (nil? x) 0Nf (scalar x))
+          (if (== kind 'null) 0Nf
+            (if (in kind ['b8 'u8 'i16 'i32 'i64 'f32])
+              (do
+                (let fx (as 'F64 x))
+                (if (nil? fx) 0Nf (scalar fx)))
+              (raise "expected a numeric atom or vector")))))))))
+
+(let sinh (lift sinh-scalar sinh-vec))
+(let cosh (lift cosh-core cosh-core))
+(let tanh (lift tanh-scalar tanh-vec))

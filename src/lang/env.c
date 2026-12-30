@@ -282,6 +282,7 @@ static void env_frame_unshadow(ray_scope_frame_t* f) {
 }
 
 static inline ray_t* env_global_lookup(int64_t sym_id);
+static inline ray_t* env_global_read(int64_t sym_id);
 static bool env_global_is_builtin_registration(int64_t sym_id);
 
 /* The builtin the global `sym_id` holds when it is the builtin of that
@@ -293,7 +294,7 @@ static bool env_global_is_builtin_registration(int64_t sym_id);
  * if), holds a builtin of another name and stays hidden by a column of
  * its own (#2070).  Borrowed; NULL for anything else. */
 static ray_t* env_global_own_builtin(int64_t sym_id) {
-    ray_t* v = env_global_lookup(sym_id);
+    ray_t* v = env_global_read(sym_id);
     if (!v || (v->type != RAY_UNARY && v->type != RAY_BINARY && v->type != RAY_VARY)) return NULL;
     return ray_env_builtin_own_sym(v) == sym_id ? v : NULL;
 }
@@ -1248,7 +1249,7 @@ ray_t* ray_env_get_head(int64_t sym_id) {
             return v;
         }
     }
-    ray_t* g = env_global_lookup(sym_id);
+    ray_t* g = env_global_read(sym_id);
     if (g || !ray_sym_is_dotted(sym_id)) return g;
     return env_get_impl(sym_id, false);   /* a dotted path */
 }
@@ -1266,7 +1267,7 @@ ray_t* ray_env_get_query_head(int64_t sym_id, bool* framed) {
         return ray_env_get_head(sym_id);
     }
     *framed = false;
-    ray_t* g = env_global_lookup(sym_id);
+    ray_t* g = env_global_read(sym_id);
     if (RAY_LIKELY(g != NULL) || !ray_sym_is_dotted(sym_id)) return g;
     return env_get_impl(sym_id, false);   /* a dotted path */
 }
@@ -1374,6 +1375,14 @@ static inline ray_t* env_global_lookup(int64_t sym_id) {
     return atomic_load_explicit(&p->val[sym_id & (ENV_PAGE_CELLS - 1)], memory_order_acquire);
 }
 
+static inline ray_t* env_global_read(int64_t sym_id) {
+    if (RAY_UNLIKELY(__VM && __VM->lib_clean)) {
+        ray_t* reg = ray_env_registered_builtin(sym_id);
+        if (reg) return reg;
+    }
+    return env_global_lookup(sym_id);
+}
+
 /* The frame whose bindings' reads are counted, -1 for none, and their
  * count: a keyless select's aggregate learns whether its argument's run
  * read the query's columns (src/ops/query.c, #3164). */
@@ -1470,7 +1479,7 @@ RAY_INLINE ray_t* env_lookup_flat_walk(int64_t sym_id, uint8_t* rows, bool in_ca
             }
         }
     }
-    return env_global_lookup(sym_id);
+    return env_global_read(sym_id);
 }
 
 /* The ordinary walk: `owned` is a constant NULL, so the group read below
@@ -1598,6 +1607,11 @@ ray_t* ray_env_resolve_compiled(int64_t sym_id, uint8_t* rows) {
     /* A name resolved under the same frame and global epochs resolves to
      * the same binding: the frames and globals it was read from have not
      * moved, so the value is still the one they hold (and alive). */
+    if (RAY_UNLIKELY(__VM && __VM->lib_clean)) {
+        ray_t* v = env_resolve_impl(sym_id, rows, true);
+        if (rows) *rows &= (uint8_t)~RAY_ROWS_MARKS;
+        return v;
+    }
     ray_resolve_cache_t* rc = g_resolve_cache;
     uint32_t h = ray_resolve_cache_slot(sym_id);
     uint64_t ge = atomic_load_explicit(&g_global_epoch, memory_order_relaxed);
@@ -1717,7 +1731,7 @@ static __attribute__((noinline, cold)) ray_t* env_seg_bound_fn(int64_t seg) {
         }
         if (f->kind == RAY_SCOPE_CALL) break;
     }
-    ray_t* g = env_global_lookup(seg);
+    ray_t* g = env_global_read(seg);
     return g && env_fn_takes_one(g) ? g : NULL;
 }
 /* The walk's segment `seg` applied to `v` (borrowed) when a frame not a
@@ -1799,7 +1813,7 @@ RAY_INLINE ray_t* env_walk_path(ray_t* v, const int64_t* segs, int n, bool (*adm
             if (f->kind == RAY_SCOPE_CALL) break;
         }
         if (!fn) {
-            ray_t* g = env_global_lookup(segs[i]);
+            ray_t* g = env_global_read(segs[i]);
             if (g && env_fn_takes_one(g)) fn = g;
         }
     bound:
@@ -2467,7 +2481,7 @@ static ray_err_t env_set_dotted(int64_t sym_id, ray_t* val,
         /* Value kind first: a DICT head (every ordinary namespace update) can
          * never be a registration, so it skips the lock and slot lookup. */
         if (parents[0] && parents[0]->type != RAY_DICT &&
-            base_lookup == ray_env_get_global &&
+            base_lookup == ray_env_get_global_raw &&
             env_global_is_builtin_registration(segs[0]))
             parents[0] = NULL;
     }
@@ -2682,18 +2696,22 @@ void ray_env_query_bind_end(ray_query_bind_t* ix) {
     if (ix->storage) ray_free(ix->storage);
 }
 
-/* Scope-specific base lookups used by env_set_dotted. */
-ray_t* ray_env_get_global(int64_t sym_id) {
+ray_t* ray_env_get_global_raw(int64_t sym_id) {
     return env_global_lookup(sym_id);
 }
 
+/* Scope-specific base lookups used by env_set_dotted. */
+ray_t* ray_env_get_global(int64_t sym_id) {
+    return env_global_read(sym_id);
+}
+
 ray_t* ray_env_global_path(int64_t sym_id) {
-    ray_t* v = env_global_lookup(sym_id);
+    ray_t* v = env_global_read(sym_id);
     if (v || !ray_sym_is_dotted(sym_id)) return v;
     const int64_t* segs;
     int n = ray_sym_segs(sym_id, &segs);
     if (n < 2) return NULL;
-    v = env_global_lookup(segs[0]);
+    v = env_global_read(segs[0]);
     for (int i = 1; v && i < n; i++) {
         v = ray_container_probe_sym(v, segs[i]);
         if (v && RAY_IS_ERR(v)) { ray_error_free(v); return NULL; }
@@ -2752,7 +2770,7 @@ bool ray_sym_is_reserved(int64_t sym_id) {
 
 ray_err_t ray_env_bind(int64_t sym_id, ray_t* val) {
     if (ray_sym_is_dotted(sym_id)) {
-        return env_set_dotted(sym_id, val, ray_env_get_global, env_bind_global, -1, -1);
+        return env_set_dotted(sym_id, val, ray_env_get_global_raw, env_bind_global, -1, -1);
     }
     return env_bind_global(sym_id, val);
 }
@@ -2772,7 +2790,7 @@ ray_err_t ray_env_set(int64_t sym_id, ray_t* val) {
      * flip, env_bind_global would also be reached via ray_env_bind below
      * and the slot would carry user=0 — leaving it out of <base>.qdb. */
     if (ray_sym_is_dotted(sym_id))
-        return env_set_dotted(sym_id, val, ray_env_get_global, env_bind_global_user, -1, -1);
+        return env_set_dotted(sym_id, val, ray_env_get_global_raw, env_bind_global_user, -1, -1);
     return env_bind_global_user(sym_id, val);
 }
 
