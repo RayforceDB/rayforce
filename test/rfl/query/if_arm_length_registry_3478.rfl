@@ -1,0 +1,63 @@
+;; @also-unfused
+;; #3478. A helper the planner leaves to the per-row pass.
+(set T (table [v] (list [0 1 2 3 4])))
+(set gt2 (fn [x] x (let y 1) (> x y)))
+(set runq (fn [op expr] (at (eval (parse (format "(% {n: % from: T})" op expr))) 'n)))
+(set checkq (fn [op expr] (try (runq op expr) (fn [e] (list (at e 'code) (at e 'msg))))))
+(set both (fn [expr] (list (checkq "select" expr) (checkq "update" expr))))
+(set twice (fn [x] (list x x)))
+(set bad "(if (gt2 v) [1 2] 0)")
+(set good "(if (gt2 (- v 100)) [1 2] v)")
+(set rows (twice [0 1 2 3 4]))
+(set err (twice (list 'length "if: condition has 5 rows, then arm has 2")))
+(set caught (twice [7 7 7 7 7]))
+(set handle (fn [expr] (format "(try % (fn [e] 7))" expr)))
+(set rep (fn [s n] (fold concat "" (take (list s) n))))
+
+;; Only the innermost if takes its short arm. Grow the index twice.
+(set many (fn [n expr] (format "% % %" (rep "(+ (if (gt2 (+ v 100)) 0 [1 2]) " n) expr (rep ")" n))))
+(both (many 15 bad)) -- err
+(both (many 16 bad)) -- err
+(both (many 17 bad)) -- err
+(both (many 40 bad)) -- err
+(both (many 16 good)) -- rows
+(both (many 40 good)) -- rows
+(both (handle (many 17 bad))) -- caught
+
+;; The planner still refuses more than 64 levels.
+(set deep (fn [n expr] (format "% % %" (rep "(+ 0 " n) expr (rep ")" n))))
+(both (deep 32 bad)) -- err
+(both (deep 33 bad)) -- err
+(both (deep 63 bad)) -- err
+(both (deep 64 bad)) -- (list (list 'limit "select: expression nested too deep to plan (more than 64 levels)") (list 'limit "update: expression nested too deep to plan (more than 64 levels)"))
+(both (deep 33 good)) -- rows
+(both (deep 63 good)) -- rows
+(both (handle (deep 33 bad))) -- caught
+(both (deep 33 (handle bad))) -- caught
+(both (deep 62 (handle bad))) -- caught
+
+;; n pairs including the last, with or without a fallback.
+(set chain (fn [n tail] (format "(if % %)" (rep "(gt2 (- v 100)) 0 " (- n 1)) tail)))
+(set lastbad "(gt2 v) [1 2]")
+(set fallback "(gt2 v) [1 2] 0")
+(set later (twice (list 'length "if: condition has 5 rows, else arm has 2")))
+(both (chain 31 lastbad)) -- later
+(both (chain 31 fallback)) -- later
+(both (chain 32 lastbad)) -- later
+(both (chain 32 fallback)) -- later
+(both (chain 40 lastbad)) -- later
+(both (chain 40 fallback)) -- later
+(both (chain 66 fallback)) -- later
+(both (chain 32 "(gt2 (- v 100)) 0 [1 2]")) -- later
+(set codes (fn [expr] (map (fn [e] (at e 0)) (both expr))))
+(codes (chain 30 "(gt2 v) ['x 'y]")) -- ['length 'length]
+(codes (chain 31 "(gt2 v) ['x 'y] 0")) -- ['type 'type]
+(codes (chain 32 "(gt2 v) ['x 'y] 0")) -- ['type 'type]
+(codes (chain 32 "(gt2 v) ['x 'y]")) -- ['type 'type]
+(codes (chain 40 "(gt2 v) ['x 'y] 0")) -- ['type 'type]
+(codes (chain 40 "(gt2 v) ['x 'y]")) -- ['type 'type]
+(both (chain 32 "(gt2 (- v 100)) [1 2] v")) -- rows
+(both (chain 32 "(gt2 (- v 100)) [1 2] (gt2 (+ v 2)) v")) -- rows
+(both (chain 40 "(gt2 (- v 100)) [1 2] v")) -- rows
+(both (chain 40 "(gt2 (- v 100)) [1 2] (gt2 (+ v 2)) v")) -- rows
+(both (handle (chain 40 fallback))) -- caught
