@@ -3505,6 +3505,50 @@ static test_result_t test_parted_append_stage_component(void) { return fin_compo
 #undef FIN_SAME
 #undef FIN
 
+/* Both removals of a directory tree, the engine's and the tests' own, leave
+ * nothing of one with many entries, whatever a listing passes over while its
+ * entries go (#3461). */
+static test_result_t test_remove_tree_many(void) {
+#if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
+    SKIP("POSIX directories");
+#else
+    char root[512], path[640];
+    TEST_PATHF(root, "%s", ray_test_tmp("/tmp/rf_remove_tree"));
+    for (int own = 0; own < 2; own++) {
+        TEST_PATHF(path, "%s/sub", root);
+        TEST_ASSERT_EQ_I(ray_test_mkdir_p(path), 0);
+        for (int i = 0; i < 3000; i++) {
+            TEST_PATHF(path, "%s/%s%d", root, i % 2 ? "sub/" : "", i);
+            FILE* f = fopen(path, "w");
+            TEST_ASSERT_NOT_NULL(f);
+            fclose(f);
+        }
+        if (own) TEST_ASSERT_EQ_I(ray_test_rm_rf(root), 0);
+        else ray_splay_remove_tree(root);
+        struct stat st;
+        TEST_ASSERT_TRUE(lstat(root, &st) != 0 && errno == ENOENT);
+    }
+    /* Entries that can be listed but not looked at or removed: both return,
+     * and leave them. */
+    if (geteuid() != 0) {
+        TEST_ASSERT_EQ_I(ray_test_mkdir_p(root), 0);
+        TEST_PATHF(path, "%s/kept", root);
+        FILE* f = fopen(path, "w");
+        TEST_ASSERT_NOT_NULL(f);
+        fclose(f);
+        TEST_ASSERT_EQ_I(chmod(root, 0400), 0);
+        int rc = ray_test_rm_rf(root);
+        ray_splay_remove_tree(root);
+        TEST_ASSERT_EQ_I(chmod(root, 0700), 0);
+        TEST_ASSERT_TRUE(rc != 0);
+        struct stat st;
+        TEST_ASSERT_EQ_I(lstat(path, &st), 0);
+        TEST_ASSERT_EQ_I(ray_test_rm_rf(root), 0);
+    }
+    PASS();
+#endif
+}
+
 /* .db.parted.append (#2797): a table is named as its directory is listed.
  * Where a lookup finds the table under another spelling (FOLD_CASE: looked
  * up lower-cased, as a case-insensitive filesystem does; the listing stays
@@ -11505,6 +11549,7 @@ const test_entry_t store_entries[] = {
     { "store/parted_append_staged_children", test_parted_append_staged_children, append_setup, parted_append_teardown },
     { "store/parted_append_stream_component", test_parted_append_stream_component, append_setup, parted_append_teardown },
     { "store/parted_append_stage_component", test_parted_append_stage_component, append_setup, parted_append_teardown },
+    { "store/remove_tree_many", test_remove_tree_many, append_setup, append_teardown },
     { "store/parted_append_late_cleanup", test_parted_append_late_cleanup, append_setup, parted_append_teardown },
     { "store/parted_append_final_path",     test_parted_append_final_path,     append_setup, parted_append_teardown },
     { "store/parted_append_probe_controls", test_parted_append_probe_controls, append_setup, parted_append_teardown },
