@@ -218,6 +218,14 @@ a focused subset with:
 ./rayforce.test -f <substring>
 ```
 
+`make test-full` also repeats selected tests with generation-2 compression
+forced for saves that omit `compress`. The normal run checks the exclusions
+in `test/test_equiv_rule.c`, including work done by forked children. If a
+test starts reaching a save decision or calling `ray_test_equiv_pass()`,
+keep its repeat by adding the C test name to `equiv_keep` or removing the
+Rayfall name from `equiv_noop_rfl`. Use the normal name without `equiv/`.
+The summary counts omitted repeats separately from skipped tests.
+
 A `.rfl` file that needs a POSIX shell or filesystem (fixtures built or
 checked through `.sys.exec`, `/proc`, `/dev/tcp`, …) carries the line
 `;; @requires: posix`; on Windows the runner reports it as `SKIP` rather
