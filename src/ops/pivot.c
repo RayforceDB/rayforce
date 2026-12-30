@@ -2705,10 +2705,9 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
          * value. */
         int budget = 256;
         bool cell = !ray_is_atom(tk) && tk->len == 1 && !ray_is_atom(cond_v) &&
-                    tk->type != RAY_LIST && op->out_type != RAY_LIST &&
                     if_cond_per_row(g, op_child(g, op, 0), &budget) && budget >= 0;
         /* A taken column of the `if`'s type is the answer as it is.  So is
-         * one of another plain type under a test of one value, when nothing
+         * one of another plain type that is not such a cell, when nothing
          * else reads the `if`: it is not widened to the other arm's type
          * (#2536).  A column of one value is that, not one value to spread,
          * when the arm reads a column row by row: over a table of one row
@@ -2716,7 +2715,7 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
         bool as_is = tk->type == op->out_type ||
                      (!cell && if_own_type(tk->type) && if_own_type(op->out_type) &&
                       if_unread(g, op));
-        if (as_is && !ray_is_atom(tk) &&
+        if (as_is &&
             (cell || tk->len != 1 || if_arm_per_row(g, untaken == 1 ? else_op : then_op))) {
             ray_release(cond_v);
             return tk;
