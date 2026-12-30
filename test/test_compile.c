@@ -1667,6 +1667,122 @@ static test_result_t test_compile_nest_walks_small_stack(void) {
 #endif
 }
 
+/* The effect and sibling heads above, as the first queries of a fresh
+ * process (#3455): each stack size and head in a child of its own, which
+ * runs the head at every depth from 16 to 56 on a thread of that stack.  A
+ * query that raises limit has run none of its insert, one that answers has
+ * run it once.  Whether planning the deep output fits is asked before the
+ * insert runs (query_plan_first), by planning it (in an optimized build a
+ * hoisted `do` is left to query_plan_short's estimate), so the answer does
+ * not hang on what an earlier query in the process planned.  Every wrong
+ * case goes to stderr; the child writes the first to the file it is given
+ * and exits with how many it met. */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+enum { EFFECT_COLD_KB_LO = 768, EFFECT_COLD_KB_HI = 1280 };
+#else
+enum { EFFECT_COLD_KB_LO = 160, EFFECT_COLD_KB_HI = 672 };
+#endif
+enum { EFFECT_COLD_KB_STEP = 16, EFFECT_COLD_DEPTH_LO = 16, EFFECT_COLD_DEPTH_HI = 56 };
+typedef struct { int head; int kb; int wrong; char first[256]; } effect_cold_arg_t;
+static void* effect_cold_worker(void* out) {
+    effect_cold_arg_t* arg = out;
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) { arg->wrong = -1; return NULL; }
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    int h = arg->head;
+    const char* const* head = h < 2 ? nest_effect_heads[h] : nest_sibling_heads[h - 2];
+    const char* in = h < 2 ? "n" : "(if (> (reverse n) 2) 1 0)";
+    for (int n = EFFECT_COLD_DEPTH_LO; n <= EFFECT_COLD_DEPTH_HI; n++) {
+        ray_t* s = ray_eval_str("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
+        if (s && !RAY_IS_ERR(s)) ray_release(s);
+        char* text = malloc(160 + (size_t)n * 6);
+        if (!text) { arg->wrong = -1; break; }
+        char* p = text + snprintf(text, 80, "%s", head[0]);
+        for (int i = 0; i < n; i++, p += 5) memcpy(p, "(+ 0 ", 5);
+        p += snprintf(p, 40, "%s", in);
+        for (int i = 0; i < n; i++, p++) *p = ')';
+        snprintf(p, 40, "%s", head[1]);
+        ray_t* r = ray_eval_str(text);
+        free(text);
+        bool limit = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "limit") == 0, answer = r && !RAY_IS_ERR(r);
+        if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
+        ray_t* c = ray_eval_str("(count pdI)");
+        if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3) || (answer && c->i64 != 4))) {
+            char line[256];
+            snprintf(line, sizeof line, "%s check, head %.64s, depth %d, %s, pdI %lld rows, a fresh process on a stack of %d KB",
+                     h < 2 ? "effect" : "sibling", head[0], n, limit ? "limit" : "answer", (long long)c->i64, arg->kb);
+            fprintf(stderr, "effect_limit_cold_process: wrong: %s\n", line);
+            if (arg->wrong == 0) memcpy(arg->first, line, sizeof line);
+            arg->wrong++;
+        }
+        if (c && !RAY_IS_ERR(c)) ray_release(c);
+    }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+/* --child compile/effect_limit_cold KB HEAD FILE: 0, the wrong cases met
+ * (at most 100), or 120 and up when it could not run them */
+#if !defined(_WIN32)
+int compile_child_effect_limit_cold(int argc, char** argv) {
+#if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
+    (void)argc; (void)argv;
+    return 126;
+#else
+    if (argc != 3) return 120;
+    effect_cold_arg_t arg = { atoi(argv[1]), atoi(argv[0]), 0, "" };
+    if (arg.head < 0 || arg.head > 3 || arg.kb <= 0) return 121;
+    if (ray_runtime_create(0, NULL) == NULL) return 122;
+    pthread_attr_t attr; pthread_t worker;
+    if (pthread_attr_init(&attr) != 0) return 123;
+    int rc = pthread_attr_setstacksize(&attr, (size_t)arg.kb * 1024);
+    if (!rc) rc = pthread_create(&worker, &attr, effect_cold_worker, &arg);
+    pthread_attr_destroy(&attr);
+    if (rc || pthread_join(worker, NULL) != 0) return 124;
+    if (arg.wrong < 0) return 125;
+    if (arg.wrong) {
+        FILE* f = fopen(argv[2], "w");
+        if (f) { fputs(arg.first, f); fclose(f); }
+    }
+    return arg.wrong > 100 ? 100 : arg.wrong;
+#endif
+}
+#endif
+static test_result_t test_compile_effect_limit_cold_process(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    char path[512];
+    TEST_PATHF(path, "%s", ray_test_tmp("/tmp/effect_limit_cold_first"));
+    int wrong = 0;
+    char first[256] = "";
+    for (int kb = EFFECT_COLD_KB_LO; kb <= EFFECT_COLD_KB_HI; kb += EFFECT_COLD_KB_STEP)
+        for (int h = 0; h < 4; h++) {
+            char kbs[16], hs[4];
+            snprintf(kbs, sizeof kbs, "%d", kb);
+            snprintf(hs, sizeof hs, "%d", h);
+            const char* args[] = { kbs, hs, path, NULL };
+            remove(path);
+            int rc = test_child_run("compile/effect_limit_cold", args);
+            TEST_ASSERT_FMT(rc >= 0 && rc <= 100, "the child for head %d on a stack of %d KB: status %d", h, kb, rc);
+            if (rc && !wrong) {
+                FILE* f = fopen(path, "r");
+                if (f) { if (!fgets(first, sizeof first, f)) first[0] = '\0'; fclose(f); }
+            }
+            wrong += rc;
+        }
+    remove(path);
+    TEST_ASSERT_FMT(wrong == 0, "%d wrong, the first: %s", wrong, first);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes and a child process");
+#endif
+}
+
 /* ════════════════════════════════════════════════════════════════════
  * 29a'. helpers inside each other, each with 900 nested calls in its body
  *     (#2315): the query's own text is one call deep.  It answers or raises
@@ -3507,6 +3623,7 @@ const test_entry_t compile_entries[] = {
     { "compile/depth_guard_large_stack", test_compile_depth_guard_large_stack, compile_setup, compile_teardown },
     { "compile/plan_depth_small_stack", test_compile_plan_depth_small_stack, compile_setup, compile_teardown },
     { "compile/nest_walks_small_stack", test_compile_nest_walks_small_stack, compile_setup, compile_teardown },
+    { "compile/effect_limit_cold_process", test_compile_effect_limit_cold_process, compile_setup, compile_teardown },
     { "compile/plan_depth_helpers", test_compile_plan_depth_helpers, compile_setup, compile_teardown },
     { "compile/nested_helper_vector_plan_linear", test_compile_nested_helper_vector_plan_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_group_eval_linear", test_compile_nested_helper_group_eval_linear, compile_setup, compile_teardown },
