@@ -60398,6 +60398,13 @@ static ray_t* fv_subst_form(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
 #ifdef DEBUG
     ray_fv_subst_visits_for_test++;
 #endif
+    /* fv_subst and this recurse as deep as the text, with no bound of their
+     * own, and a level of the two may take more than the room query_enter
+     * keeps for one (QUERY_WALK_FRAME: about 9.6 KB against 4 KB under ASan
+     * on arm64): past the stack's room the query raises limit (#3488).  On
+     * any stack, ample or not: a text 900 levels deep spends 8 MB there.
+     * The outer query's verb replaces this one in the error it raises. */
+    if (RAY_UNLIKELY(walk_short_any())) return query_stack_error("select");
     ray_t* b = rows ? fv_value(e, tbl, fc) : NULL;
 
     if (b) {
