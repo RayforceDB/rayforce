@@ -138,6 +138,12 @@ static inline int64_t dl_datom_untag(int64_t v) { return (v >= 0 && (v & DL_DATO
 /* Maximum number of rules in a program */
 #define DL_MAX_RULES 128
 
+/* Longest predicate/relation name in bytes, excluding the NUL: the name
+ * fields below are char[DL_NAME_MAX + 1].  Every entry point that stores a
+ * name refuses a longer one rather than cutting it, so two names that share
+ * their first DL_NAME_MAX bytes never become one relation. */
+#define DL_NAME_MAX  63
+
 /* Maximum number of relations */
 #define DL_MAX_RELS  64
 
@@ -150,7 +156,7 @@ static inline int64_t dl_datom_untag(int64_t v) { return (v >= 0 && (v & DL_DATO
 /* ===== Body literal ===== */
 typedef struct {
     int     type;                   /* DL_POS, DL_NEG, DL_CMP, DL_ASSIGN */
-    char    pred[64];               /* predicate name (for DL_POS/DL_NEG) */
+    char    pred[DL_NAME_MAX + 1];  /* predicate name (for DL_POS/DL_NEG) */
     int     arity;                  /* number of argument positions */
     int     vars[DL_MAX_ARITY];    /* variable indices (DL_CONST for constants) */
     int64_t const_vals[DL_MAX_ARITY]; /* constant values (I64/SYM) */
@@ -175,7 +181,7 @@ typedef struct {
     int     interval_end_var;      /* end variable index (for DL_INTERVAL) */
     int     agg_op;                /* aggregate operator (for DL_AGG) */
     int     agg_target_var;        /* variable that receives the aggregate result */
-    char    agg_pred[64];          /* predicate name being aggregated over */
+    char    agg_pred[DL_NAME_MAX + 1]; /* predicate name being aggregated over */
     int     agg_arity;             /* arity of agg_pred */
     int     agg_value_col;         /* column index inside agg_pred to aggregate (sum/min/max/avg) */
     int     agg_n_group_keys;      /* 0 = scalar; >0 = grouped */
@@ -185,7 +191,7 @@ typedef struct {
 
 /* ===== Datalog rule: head :- body ===== */
 typedef struct {
-    char    head_pred[64];          /* head predicate name */
+    char    head_pred[DL_NAME_MAX + 1]; /* head predicate name */
     int     head_arity;
     int     head_vars[DL_MAX_ARITY]; /* variable indices in head */
     int64_t head_consts[DL_MAX_ARITY]; /* constants (when head_vars[i] == DL_CONST) */
@@ -200,7 +206,7 @@ typedef struct {
 
 /* ===== Datalog relation ===== */
 typedef struct {
-    char    name[64];               /* relation name */
+    char    name[DL_NAME_MAX + 1];  /* relation name */
     ray_t*  table;                  /* backing columnar table */
     int     arity;                  /* number of columns */
     bool    is_idb;                 /* true = derived (intensional) */
@@ -241,10 +247,12 @@ void dl_append_global_rules(dl_program_t* prog);
 
 /* Register an EDB (extensional) relation backed by an existing table.
  * Column names are auto-generated as "c0", "c1", ... unless the table
- * already has named columns. */
+ * already has named columns.  Returns -1 for a name longer than
+ * DL_NAME_MAX bytes. */
 int dl_add_edb(dl_program_t* prog, const char* name, ray_t* table, int arity);
 
-/* Add a rule to the program. The rule struct is copied. */
+/* Add a rule to the program. The rule struct is copied.  Returns -1 for a
+ * rule whose dl_rule_init was given a head name longer than DL_NAME_MAX. */
 int dl_add_rule(dl_program_t* prog, const dl_rule_t* rule);
 
 /* Compute stratification (topological sort of negation dependency graph).
@@ -286,7 +294,9 @@ ray_t* dl_get_provenance_src_data(dl_program_t* prog, const char* pred_name);
 
 /* ===== Rule builder helpers ===== */
 
-/* Initialize a rule with the given head predicate and arity */
+/* Initialize a rule with the given head predicate and arity.  A head name
+ * longer than DL_NAME_MAX bytes is not stored: the rule is marked invalid
+ * (empty head_pred, head_arity -1) and dl_add_rule refuses it. */
 void dl_rule_init(dl_rule_t* rule, const char* head_pred, int head_arity);
 
 /* Set a head argument to a variable */
@@ -306,7 +316,8 @@ void dl_rule_head_const_typed(dl_rule_t* rule, int pos, int64_t val, int8_t type
 /* Convenience wrapper: set a head argument to a RAY_F64 constant. */
 void dl_rule_head_const_f64(dl_rule_t* rule, int pos, double val);
 
-/* Add a positive body atom. Returns body literal index. */
+/* Add a positive body atom. Returns body literal index, or -1 when the body
+ * is full, the arity is out of range or pred is longer than DL_NAME_MAX. */
 int dl_rule_add_atom(dl_rule_t* rule, const char* pred, int arity);
 
 /* Set a body atom argument to a variable */
@@ -357,7 +368,8 @@ int dl_rule_add_interval(dl_rule_t* rule, int fact_var, int start_var, int end_v
  *  - pred: predicate to aggregate over
  *  - pred_arity: arity of that predicate
  *  - value_col: which column to aggregate (ignored for COUNT)
- * Returns body literal index. */
+ * Returns body literal index, or -1 when the body is full or pred is longer
+ * than DL_NAME_MAX bytes. */
 int dl_rule_add_agg(dl_rule_t* rule, int op, int target_var,
                     const char* pred, int pred_arity, int value_col);
 
@@ -410,7 +422,8 @@ int dl_rule_clone_exprs(dl_rule_t* rule);
 int dl_find_rel(dl_program_t* prog, const char* name);
 
 /* Ensure an IDB relation exists for the given head predicate.
- * Creates it with the correct arity if it doesn't exist yet. */
+ * Creates it with the correct arity if it doesn't exist yet.  Returns -1
+ * for a name longer than DL_NAME_MAX bytes. */
 int dl_ensure_idb(dl_program_t* prog, const char* name, int arity);
 
 /* Which body position, if any, reads the semi-naive delta instead of

@@ -2509,6 +2509,86 @@ static test_result_t test_edb_over_arity_domain_guard(void) {
     PASS();
 }
 
+/* Issue #3475: a predicate name longer than DL_NAME_MAX (63) bytes is
+ * refused by every builder, never cut to its first 63 bytes, so two names
+ * sharing that prefix cannot become one relation.  63 bytes still works. */
+static test_result_t test_pred_name_length_limit(void) {
+    char n63[DL_NAME_MAX + 1], n64[DL_NAME_MAX + 2], n64b[DL_NAME_MAX + 2];
+    memset(n63, 'q', DL_NAME_MAX);       n63[DL_NAME_MAX] = '\0';
+    memset(n64, 'q', DL_NAME_MAX + 1);   n64[DL_NAME_MAX + 1] = '\0';
+    memcpy(n64b, n64, sizeof(n64));      n64b[DL_NAME_MAX] = 'r';
+    TEST_ASSERT_EQ_I((int)strlen(n63), 63);
+    TEST_ASSERT_EQ_I((int)strlen(n64), 64);
+
+    int64_t vals[] = {1, 2, 3};
+    ray_t* c0 = ray_vec_from_raw(RAY_I64, vals, 3);
+    ray_t* tbl = ray_table_new(1);
+    tbl = ray_table_add_col(tbl, ray_sym_intern("k", 1), c0);
+    ray_release(c0);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(tbl));
+
+    dl_program_t* prog = dl_program_new();
+    TEST_ASSERT_NOT_NULL(prog);
+
+    /* dl_add_edb: 64 refused without consuming a relation slot, 63 kept */
+    TEST_ASSERT_EQ_I(dl_add_edb(prog, n64, tbl, 1), -1);
+    TEST_ASSERT_EQ_I(prog->n_rels, 0);
+    int e63 = dl_add_edb(prog, n63, tbl, 1);
+    TEST_ASSERT_TRUE(e63 >= 0);
+    TEST_ASSERT(strcmp(prog->rels[e63].name, n63) == 0, "63-byte name stored whole");
+    /* a 64-byte name with the 63-byte name as prefix is not found as it */
+    TEST_ASSERT_EQ_I(dl_find_rel(prog, n64), -1);
+
+    /* dl_ensure_idb */
+    TEST_ASSERT_EQ_I(dl_ensure_idb(prog, n64, 1), -1);
+    TEST_ASSERT_EQ_I(dl_ensure_idb(prog, n64b, 1), -1);
+    TEST_ASSERT_EQ_I(prog->n_rels, 1);
+
+    /* dl_rule_add_atom / dl_rule_add_neg / dl_rule_add_agg */
+    dl_rule_t rule;
+    dl_rule_init(&rule, "h", 1);
+    TEST_ASSERT_EQ_I(dl_rule_add_atom(&rule, n64, 1), -1);
+    TEST_ASSERT_EQ_I(dl_rule_add_neg(&rule, n64, 1), -1);
+    TEST_ASSERT_EQ_I(dl_rule_add_agg(&rule, DL_AGG_COUNT, 0, n64, 1, 0), -1);
+    TEST_ASSERT_EQ_I(rule.n_body, 0);
+    int b = dl_rule_add_atom(&rule, n63, 1);
+    TEST_ASSERT_EQ_I(b, 0);
+    TEST_ASSERT(strcmp(rule.body[b].pred, n63) == 0, "63-byte name stored whole");
+    int a = dl_rule_add_agg(&rule, DL_AGG_COUNT, 1, n63, 1, 0);
+    TEST_ASSERT_EQ_I(a, 1);
+    TEST_ASSERT(strcmp(rule.body[a].agg_pred, n63) == 0, "63-byte name stored whole");
+
+    /* dl_rule_init + dl_add_rule: a 64-byte head is not stored and the
+     * rule is refused; a 63-byte head is added and evaluates. */
+    dl_rule_t bad;
+    dl_rule_init(&bad, n64, 1);
+    TEST_ASSERT_EQ_I((int)bad.head_pred[0], 0);
+    dl_rule_head_var(&bad, 0, 0);
+    TEST_ASSERT_TRUE(dl_rule_add_atom(&bad, n63, 1) >= 0);
+    dl_body_set_var(&bad, 0, 0, 0);
+    TEST_ASSERT_EQ_I(dl_add_rule(prog, &bad), -1);
+    TEST_ASSERT_EQ_I(prog->n_rules, 0);
+    TEST_ASSERT_EQ_I(prog->n_rels, 1);
+
+    char h63[DL_NAME_MAX + 1];
+    memcpy(h63, n63, sizeof(h63)); h63[0] = 'h';
+    dl_rule_t good;
+    dl_rule_init(&good, h63, 1);
+    dl_rule_head_var(&good, 0, 0);
+    int gb = dl_rule_add_atom(&good, n63, 1);
+    dl_body_set_var(&good, gb, 0, 0);
+    TEST_ASSERT_TRUE(dl_add_rule(prog, &good) >= 0);
+    TEST_ASSERT_EQ_I(dl_stratify(prog), 0);
+    TEST_ASSERT_EQ_I(dl_eval(prog), 0);
+    ray_t* res = dl_query(prog, h63);
+    TEST_ASSERT_NOT_NULL(res);
+    TEST_ASSERT_EQ_I(ray_table_nrows(res), 3);
+
+    dl_program_free(prog);
+    ray_release(tbl);
+    PASS();
+}
+
 /* Audit §1.1: p(X,Z) :- p(X,Y), p(Y,Z) over a 7-edge chain must produce the
  * same 28 pairs as the linear formulation. The old fixpoint loop swapped the
  * whole relation for its delta, so both body occurrences of `p` read the
@@ -2839,6 +2919,7 @@ const test_entry_t datalog_entries[] = {
     { "datalog/rule_add_interval", test_rule_add_interval, datalog_setup, datalog_teardown },
     { "datalog/rule_add_interval_overflow", test_rule_add_interval_overflow, datalog_setup, datalog_teardown },
     { "datalog/edb_over_arity_domain_guard", test_edb_over_arity_domain_guard, datalog_setup, datalog_teardown },
+    { "datalog/pred_name_length_limit", test_pred_name_length_limit, datalog_setup, datalog_teardown },
     { "datalog/nonlinear_closure_chain", test_nonlinear_closure_chain, datalog_setup, datalog_teardown },
     { "datalog/const_filter_f64_column", test_const_filter_f64_column, datalog_setup, datalog_teardown },
     { "datalog/rule_expr_ownership", test_rule_expr_ownership, datalog_setup, datalog_teardown },

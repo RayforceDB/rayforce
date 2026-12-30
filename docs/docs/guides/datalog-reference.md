@@ -493,6 +493,7 @@ null integer `0Nl`. Float expressions follow IEEE 754 (division by zero gives
 | Relations per program | 64 | error |
 | Strata | 16 | error |
 | Group keys in an aggregate | 8 | error |
+| Predicate name length | 63 bytes | `domain` error `predicate name '...' is N bytes, over the 63-byte limit` (rule head, body atom, `not`, aggregate source, `dl-add-edb`) |
 
 An unknown relation name in a body is an error (`unknown relation 'name'`),
 not an empty result.
