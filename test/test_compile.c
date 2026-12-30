@@ -1414,6 +1414,67 @@ enum { NEST_SANITIZED = 1 };
 #else
 enum { NEST_SANITIZED = 0 };
 #endif
+static const char* const nest_sibling_heads[][2] = {
+    { "(select {a: (do (insert 'pdI (list 9 9)) 1) r: ", " from: pdI})" },
+    { "(update {a: (do (insert 'pdI (list 9 9)) 1) r: ", " from: pdI})" },
+};
+static const char* const nest_effect_heads[][2] = {
+    { "(select {a: (count (insert 'pdI (list 9 9))) r: ", " from: pdI})" },
+    { "(update {a: (count (insert 'pdI (list 9 9))) r: ", " from: pdI})" },
+};
+static const int nest_walk_depths[] = { 5, 60, 150, 250, 500, 1000 };
+static const char* const nest_rec_ends[] = { "pdR", "pdRt", "pdRf" };
+/* first[] holds the first wrong case, every one of which also goes to
+ * stderr: the check, the query's head, the depth, how the query ended and
+ * how many rows pdI kept.  A check that counts a wrong passes nest_wrong_*
+ * only its own locals, at most six of them, and the text is built then, in
+ * this caller-owned storage: the frames live while a query runs keep the
+ * size they had (not inlined into them, these keep their own frames).
+ * The row checks pass only &arg->wrong, so wrong stays the first member. */
+#if defined(__GNUC__) || defined(__clang__)
+#define NEST_NOINLINE __attribute__((noinline))
+#else
+#define NEST_NOINLINE
+#endif
+typedef struct { int wrong; int kb; char first[320]; char line[320]; } nest_walks_arg_t;
+_Static_assert(offsetof(nest_walks_arg_t, wrong) == 0, "nest_wrong_rows recovers the arg from &arg->wrong");
+NEST_NOINLINE static void nest_wrong_put(nest_walks_arg_t* arg, const char* check, const char* head, const char* head2, int depth, const char* outcome) {
+    snprintf(arg->line, sizeof arg->line, "%s check, head %.80s%.40s, depth %d, %s", check, head, head2, depth, outcome);
+    fprintf(stderr, "nest_walks_small_stack: %d KB: wrong: %s\n", arg->kb, arg->line);
+    if (arg->wrong == 0) memcpy(arg->first, arg->line, sizeof arg->line);   /* the caller counts it next */
+}
+/* the insert (site 0), sibling (1) or effect (2) check: the query raised
+ * limit or answered, and c is (count pdI) after it; counts the wrong too,
+ * so the check's frame holds no more than the call */
+NEST_NOINLINE static void nest_wrong_rows(bool limit, int* wrong, int site, size_t h, int n, ray_t* c) {
+    nest_walks_arg_t* arg = (nest_walks_arg_t*)(void*)wrong;   /* wrong is its first member */
+    char outcome[48];
+    snprintf(outcome, sizeof outcome, "%s, pdI %lld rows", limit ? "limit" : "answer", (long long)c->i64);
+    if (site == 0) nest_wrong_put(arg, "insert", "(select {r: ", "(do (let a (sum n)) (- a ", n, outcome);
+    else if (site == 1) nest_wrong_put(arg, "sibling", nest_sibling_heads[h][0], "", n, outcome);
+    else nest_wrong_put(arg, "effect", nest_effect_heads[h][0], "", n, outcome);
+    ++*wrong;
+}
+/* how a query that does not touch pdI ended, read off r before it is freed */
+NEST_NOINLINE static void nest_outcome(ray_t* r, char* buf, size_t cap) {
+    if (!r) snprintf(buf, cap, "null, pdI not read");
+    else if (!RAY_IS_ERR(r)) snprintf(buf, cap, "answer not [true true true], pdI not read");
+    else snprintf(buf, cap, "%s%.24s, pdI not read", strcmp(ray_err_code(r), "limit") == 0 ? "limit" : "error ",
+                  strcmp(ray_err_code(r), "limit") == 0 ? "" : ray_err_code(r));
+}
+/* a walk of nest_walks[w] under nest_heads[h] nest_walk_depths[d] deep, or
+ * (one_level) the same walk one level deep under the plain select */
+NEST_NOINLINE static void nest_wrong_walk(nest_walks_arg_t* arg, size_t w, size_t h, size_t d, bool one_level, ray_t* r) {
+    char outcome[64];
+    nest_outcome(r, outcome, sizeof outcome);
+    nest_wrong_put(arg, one_level ? "walk one level" : "walk", nest_heads[h][0], nest_walks[w].wrap, one_level ? 1 : nest_walk_depths[d], outcome);
+}
+/* the recursion (nest_rec_ends[n % 3] n): head (pdRt, depth 7 is (pdRt 7) */
+NEST_NOINLINE static void nest_wrong_rec(nest_walks_arg_t* arg, int n, ray_t* r) {
+    char outcome[64];
+    nest_outcome(r, outcome, sizeof outcome);
+    nest_wrong_put(arg, "recursion", "(", nest_rec_ends[n % 3], n, outcome);
+}
 /* A query that raises limit has run none of the insert nested in it, and one
  * that answers has run it once, up to the 256 levels a do is hoisted from
  * (two a round here; past them it runs per row). */
@@ -1434,7 +1495,7 @@ static void nest_insert_check(int* wrong) {
         bool limit = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "limit") == 0, answer = r && !RAY_IS_ERR(r);
         if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
         ray_t* c = ray_eval_str("(count pdI)");
-        if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3 && !(NEST_SANITIZED && c->i64 == 4)) || (answer && n <= 120 && c->i64 != 4))) ++*wrong;
+        if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3 && !(NEST_SANITIZED && c->i64 == 4)) || (answer && n <= 120 && c->i64 != 4))) nest_wrong_rows(limit, wrong, 0, 0, n, c);
         if (c && !RAY_IS_ERR(c)) ray_release(c);
     }
 }
@@ -1444,30 +1505,26 @@ static void nest_insert_check(int* wrong) {
  * insert ran.  The query then keeps its answer, the insert run once; a
  * limit is raised only by a query that ran none of it (#2858). */
 static void nest_sibling_check(int* wrong) {
-    static const char* const heads[][2] = {
-        { "(select {a: (do (insert 'pdI (list 9 9)) 1) r: ", " from: pdI})" },
-        { "(update {a: (do (insert 'pdI (list 9 9)) 1) r: ", " from: pdI})" },
-    };
     static const char wrap[] = "(+ 0 ", in[] = "(if (> (reverse n) 2) 1 0)";
     static const int depths[] = { 5, 60, 61, 62, 63, 64, 66, 100, 150, 250 };
-    for (size_t h = 0; h < sizeof heads / sizeof *heads; h++)
+    for (size_t h = 0; h < sizeof nest_sibling_heads / sizeof *nest_sibling_heads; h++)
         for (size_t d = 0; d < sizeof depths / sizeof *depths; d++) {
             int n = depths[d];
             ray_t* s = ray_eval_str("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
             if (s && !RAY_IS_ERR(s)) ray_release(s);
             char* text = malloc(160 + (size_t)n * (sizeof wrap + 1));
             if (!text) { *wrong = -1; return; }
-            char* p = text + snprintf(text, 80, "%s", heads[h][0]);
+            char* p = text + snprintf(text, 80, "%s", nest_sibling_heads[h][0]);
             for (int i = 0; i < n; i++, p += sizeof wrap - 1) memcpy(p, wrap, sizeof wrap - 1);
             p += snprintf(p, 40, "%s", in);
             for (int i = 0; i < n; i++, p++) *p = ')';
-            snprintf(p, 40, "%s", heads[h][1]);
+            snprintf(p, 40, "%s", nest_sibling_heads[h][1]);
             ray_t* r = ray_eval_str(text);
             free(text);
             bool limit = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "limit") == 0, answer = r && !RAY_IS_ERR(r);
             if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
             ray_t* c = ray_eval_str("(count pdI)");
-            if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3) || (answer && c->i64 != 4))) ++*wrong;
+            if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3) || (answer && c->i64 != 4))) nest_wrong_rows(limit, wrong, 1, h, n, c);
             if (c && !RAY_IS_ERR(c)) ray_release(c);
         }
 }
@@ -1475,30 +1532,26 @@ static void nest_sibling_check(int* wrong) {
  * inserts, read before the deep sibling is planned.  A short stack refuses
  * the query before the insert, or it answers with the insert run once. */
 static void nest_effect_check(int* wrong) {
-    static const char* const heads[][2] = {
-        { "(select {a: (count (insert 'pdI (list 9 9))) r: ", " from: pdI})" },
-        { "(update {a: (count (insert 'pdI (list 9 9))) r: ", " from: pdI})" },
-    };
     static const char wrap[] = "(+ 0 ";
     static const int depths[] = { 5, 40, 50, 55, 60, 100 };
-    for (size_t h = 0; h < sizeof heads / sizeof *heads; h++)
+    for (size_t h = 0; h < sizeof nest_effect_heads / sizeof *nest_effect_heads; h++)
         for (size_t d = 0; d < sizeof depths / sizeof *depths; d++) {
             int n = depths[d];
             ray_t* s = ray_eval_str("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
             if (s && !RAY_IS_ERR(s)) ray_release(s);
             char* text = malloc(160 + (size_t)n * (sizeof wrap + 1));
             if (!text) { *wrong = -1; return; }
-            char* p = text + snprintf(text, 80, "%s", heads[h][0]);
+            char* p = text + snprintf(text, 80, "%s", nest_effect_heads[h][0]);
             for (int i = 0; i < n; i++, p += sizeof wrap - 1) memcpy(p, wrap, sizeof wrap - 1);
             *p++ = 'n';
             for (int i = 0; i < n; i++, p++) *p = ')';
-            snprintf(p, 40, "%s", heads[h][1]);
+            snprintf(p, 40, "%s", nest_effect_heads[h][1]);
             ray_t* r = ray_eval_str(text);
             free(text);
             bool limit = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "limit") == 0, answer = r && !RAY_IS_ERR(r);
             if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
             ray_t* c = ray_eval_str("(count pdI)");
-            if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3) || (answer && c->i64 != 4))) ++*wrong;
+            if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3) || (answer && c->i64 != 4))) nest_wrong_rows(limit, wrong, 2, h, n, c);
             if (c && !RAY_IS_ERR(c)) ray_release(c);
         }
 }
@@ -1509,7 +1562,6 @@ static void nest_effect_check(int* wrong) {
  * or raises limit with pdT as it was, and the same query one level deep
  * answers after it.  Every other walk and stack answers five levels. */
 static const char NEST_IN_WRAP[] = "((fn [z] (in 1 z)) ";
-typedef struct { int wrong; int kb; } nest_walks_arg_t;
 /* 1 the answer [true true true] in a table's r, 0 limit, -1 anything else */
 static int nest_in_result(ray_t* r) {
     if (r && RAY_IS_ERR(r)) return strcmp(ray_err_code(r), "limit") == 0 ? 0 : -1;
@@ -1538,31 +1590,30 @@ static void* nest_walks_worker(void* out) {
     if (!vm) { *wrong = -1; return NULL; }
     ray_vm_init(vm, -1);
     __VM = vm;
-    static const int depths[] = { 5, 60, 150, 250, 500, 1000 };
     for (size_t w = 0; w < sizeof nest_walks / sizeof *nest_walks; w++)
         for (size_t h = 0; h < sizeof nest_heads / sizeof *nest_heads; h++)
-            for (size_t d = 0; d < sizeof depths / sizeof *depths; d++) {
+            for (size_t d = 0; d < sizeof nest_walk_depths / sizeof *nest_walk_depths; d++) {
                 size_t wn = strlen(nest_walks[w].wrap), en = strlen(nest_walks[w].end);
-                char* text = malloc(128 + (size_t)depths[d] * (wn + en));
+                char* text = malloc(128 + (size_t)nest_walk_depths[d] * (wn + en));
                 if (!text) { *wrong = -1; break; }
                 char* p = text + snprintf(text, 64, "%s", nest_heads[h][0]);
-                for (int i = 0; i < depths[d]; i++, p += wn) memcpy(p, nest_walks[w].wrap, wn);
+                for (int i = 0; i < nest_walk_depths[d]; i++, p += wn) memcpy(p, nest_walks[w].wrap, wn);
                 p += snprintf(p, 40, "%s", nest_walks[w].in);
-                for (int i = 0; i < depths[d]; i++, p += en) memcpy(p, nest_walks[w].end, en);
+                for (int i = 0; i < nest_walk_depths[d]; i++, p += en) memcpy(p, nest_walks[w].end, en);
                 snprintf(p, 40, "%s", nest_heads[h][1]);
                 ray_t* r = ray_eval_str(text);
                 free(text);
                 bool in_select = h == 0 && strcmp(nest_walks[w].wrap, NEST_IN_WRAP) == 0;
-                if (depths[d] == 5 && !NEST_SANITIZED && in_select) {
+                if (nest_walk_depths[d] == 5 && !NEST_SANITIZED && in_select) {
                     int got = nest_in_result(r);
-                    if (got < 0 || (got == 0 && (arg->kb > 256 || !nest_pdt_kept()))) ++*wrong;
-                } else if (r && RAY_IS_ERR(r) && depths[d] == 5 && !NEST_SANITIZED && strcmp(ray_err_code(r), "limit") == 0) ++*wrong;
+                    if (got < 0 || (got == 0 && (arg->kb > 256 || !nest_pdt_kept()))) { nest_wrong_walk(arg, w, h, d, false, r); ++*wrong; }
+                } else if (r && RAY_IS_ERR(r) && nest_walk_depths[d] == 5 && !NEST_SANITIZED && strcmp(ray_err_code(r), "limit") == 0) { nest_wrong_walk(arg, w, h, d, false, r); ++*wrong; }
                 if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
-                if (depths[d] == 5 && !NEST_SANITIZED && in_select && arg->kb == 256) {
+                if (nest_walk_depths[d] == 5 && !NEST_SANITIZED && in_select && arg->kb == 256) {
                     char shallow[96];
                     snprintf(shallow, sizeof shallow, "%s%s%s%s%s", nest_heads[0][0], nest_walks[w].wrap, nest_walks[w].in, nest_walks[w].end, nest_heads[0][1]);
                     ray_t* s = ray_eval_str(shallow);
-                    if (nest_in_result(s) != 1) ++*wrong;
+                    if (nest_in_result(s) != 1) { nest_wrong_walk(arg, w, 0, d, true, s); ++*wrong; }
                     if (s && RAY_IS_ERR(s)) { ray_error_free(s); ray_clear_error_trace(); } else if (s) ray_release(s);
                 }
             }
@@ -1570,11 +1621,10 @@ static void* nest_walks_worker(void* out) {
     nest_sibling_check(wrong);
     nest_effect_check(wrong);
     for (int n = 4; n < 1000; n += n < 160 ? 1 : 60) {
-        static const char* const ends[] = { "pdR", "pdRt", "pdRf" };
         char q[64];
-        snprintf(q, sizeof q, "(%s %d)", ends[n % 3], n);
+        snprintf(q, sizeof q, "(%s %d)", nest_rec_ends[n % 3], n);
         ray_t* r = ray_eval_str(q);
-        if (r && RAY_IS_ERR(r)) { if (strcmp(ray_err_code(r), "limit") != 0) ++*wrong; ray_error_free(r); ray_clear_error_trace(); }
+        if (r && RAY_IS_ERR(r)) { if (strcmp(ray_err_code(r), "limit") != 0) { nest_wrong_rec(arg, n, r); ++*wrong; } ray_error_free(r); ray_clear_error_trace(); }
         else if (r) ray_release(r);
     }
     if (vm->raise_val) ray_release(vm->raise_val);
@@ -1600,14 +1650,14 @@ static test_result_t test_compile_nest_walks_small_stack(void) {
 #if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
         if (kb[i] < 1024) continue;   /* one level of the evaluator takes most of it */
 #endif
-        pthread_attr_t attr; pthread_t worker; nest_walks_arg_t arg = { 0, (int)kb[i] };
+        pthread_attr_t attr; pthread_t worker; nest_walks_arg_t arg = { 0, (int)kb[i], "", "" };
         TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
         int rc = pthread_attr_setstacksize(&attr, kb[i] * 1024);
         if (!rc) rc = pthread_create(&worker, &attr, nest_walks_worker, &arg);
         pthread_attr_destroy(&attr);
         TEST_ASSERT_EQ_I(rc, 0);
         TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
-        TEST_ASSERT_FMT(arg.wrong == 0, "%d wrong on a stack of %d KB", arg.wrong, (int)kb[i]);
+        TEST_ASSERT_FMT(arg.wrong == 0, "%d wrong on a stack of %d KB, the first: %s", arg.wrong, (int)kb[i], arg.first);
     }
     /* what a query kept of the stack it gave back */
     EVAL_I64("(count (select {r: (+ n 1) from: pdT}))", 3);
