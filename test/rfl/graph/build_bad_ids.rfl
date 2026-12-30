@@ -73,3 +73,9 @@
 ;; --- an id whose count does not fit ---
 (.graph.build (table [src dst] (list [0] [9223372036854775807])) 'src 'dst) !- domain
 (.graph.build (table [src dst] (list [9223372036854775807] [0])) 'src 'dst) !- domain
+
+;; --- an id one or two short of that has a count no offsets can hold (#3491) ---
+(.graph.build (table [src dst] (list [0] [9223372036854775806])) 'src 'dst) !- oom
+(.graph.build (table [src dst] (list [9223372036854775806] [0])) 'src 'dst) !- oom
+(.graph.build (table [src dst] (list [0] [9223372036854775805])) 'src 'dst) !- oom
+(.graph.build (table [src dst] (list [9223372036854775805] [0])) 'src 'dst) !- oom
