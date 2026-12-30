@@ -49215,11 +49215,12 @@ enum { QUERY_PLAN_LEAD = 4 };
  * (query_plan_before_hoist), ray_select_body's frame most of them.  On
  * x86-64 a select takes 116 KB there under clang ASan at -O0, and 45 KB
  * under gcc's and at -O0 without a sanitizer; an update 47 and 11 KB
- * (#3455): this is 192 and 96 KB.  An optimized build takes 27 KB (17 KB
+ * (#3455).  On arm64 under clang ASan a select takes up to 240 KB (#3460):
+ * this is 256 and 128 KB.  An optimized build takes 27 KB (17 KB
  * an update), which query_plan_short's estimate covers: it plans nothing
  * first, and so refuses no query on that margin that answers there. */
 #if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
-enum { QUERY_PLAN_HOIST_LEAD = 12 };
+enum { QUERY_PLAN_HOIST_LEAD = 16 };
 #else
 enum { QUERY_PLAN_HOIST_LEAD = 0 };
 #endif
@@ -49284,8 +49285,9 @@ static __attribute__((noinline)) ray_t* query_enter(ray_t** args, int64_t n, con
 }
 
 /* A query reads parts of itself before it has planned all of it: an
- * update reads its outputs in turn, each planned as it is read, and a
- * select and an update run a `do` written in an output once, hoisted
+ * update reads its outputs in turn, each planned as it is read, a select
+ * one with an effect before it plans a sibling (#3460), and a select and
+ * an update run a `do` written in an output once, hoisted
  * (query_hoist_do_dict), before the outputs are planned.  On a short stack
  * the planner then met the stack's end in a deep output after an effect
  * there had run (an insert), and the query raised limit with the insert
@@ -54180,7 +54182,9 @@ ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool 
     if (leads) args = &leads;
     hoist_binding_t* bindings = NULL;
     count_captures_t* captures = NULL;
-    if (QUERY_PLAN_HOIST_LEAD != 0 && RAY_UNLIKELY(!ray_stack_ample()) && (has_do || leads)) {
+    /* Also with nothing to hoist (#3460): an output with an effect is read,
+     * and its effect run, before the planner reaches a deep sibling. */
+    if (QUERY_PLAN_HOIST_LEAD != 0 && RAY_UNLIKELY(!ray_stack_ample()) && n == 1) {
         ray_t* spent = query_plan_before_hoist(args[0], (size_t)QUERY_PLAN_HOIST_LEAD * QUERY_PLAN_FRAME, false);
         if (RAY_UNLIKELY(spent != NULL)) { if (leads) ray_release(leads); return spent; }
     }
