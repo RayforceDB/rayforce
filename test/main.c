@@ -931,25 +931,29 @@ bool ray_test_nulls_agree(ray_t* v, char* why, size_t cap) {
     return true;
 }
 
+/* A listing read while its entries are removed may pass some of them over
+ * (APFS does), so a directory is listed again until a pass over it finds
+ * nothing it can remove (#3461). */
 int ray_test_rm_rf(const char* path) {
     struct stat st;
     if (lstat(path, &st) != 0) return 0;          /* already gone */
-    if (S_ISDIR(st.st_mode)) {
+    if (!S_ISDIR(st.st_mode)) return unlink(path);
+    bool removed = true;
+    while (removed) {
+        removed = false;
         DIR* d = opendir(path);
-        if (d) {
-            struct dirent* ent;
-            char child[4096];
-            while ((ent = readdir(d)) != NULL) {
-                if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
-                    continue;
-                snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-                ray_test_rm_rf(child);
-            }
-            closedir(d);
+        if (!d) break;
+        struct dirent* ent;
+        char child[4096];
+        while ((ent = readdir(d)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+                continue;
+            int len = snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
+            if (len > 0 && (size_t)len < sizeof(child) && ray_test_rm_rf(child) == 0) removed = true;
         }
-        return rmdir(path);
+        closedir(d);
     }
-    return unlink(path);
+    return rmdir(path);
 }
 
 int ray_test_mkdir_p(const char* path) {

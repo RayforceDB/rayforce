@@ -437,47 +437,42 @@ static ray_err_t splay_has_file(const char* dir, const char* name, bool* exists)
  * points to: opendir follows a link, so the path is examined with lstat
  * first and only a real directory is descended.  Every caller relies on
  * this: the generation prune (a link placed directly under .generations),
- * the staged-directory removal and the clearing of a failed first write. */
-static void splay_remove_tree_best_effort(const char* path) {
+ * the staged-directory removal and the clearing of a failed first write.
+ * Whether it went. */
+static bool splay_remove_tree_best_effort(const char* path) {
     struct stat top;
 #ifdef RAY_OS_WINDOWS
-    if (stat(path, &top) != 0) return;
+    if (stat(path, &top) != 0) return false;
 #else
-    if (lstat(path, &top) != 0) return;
+    if (lstat(path, &top) != 0) return false;
 #endif
-    if (!S_ISDIR(top.st_mode)) {
-        (void)unlink(path);
-        return;
+    if (!S_ISDIR(top.st_mode)) return unlink(path) == 0;
+    /* A listing read while its entries are removed may pass some of them
+     * over (APFS does, #3461): a directory that is not empty after a pass is
+     * listed again, as long as a pass removes something. */
+    for (;;) {
+        DIR* d = opendir(path);
+        if (!d) return unlink(path) == 0;
+        bool removed = false;
+        struct dirent* entry;
+        while ((entry = readdir(d))) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+                continue;
+            char child[1024];
+            int n = snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
+            if (n < 0 || (size_t)n >= sizeof(child)) continue;
+            if (splay_remove_tree_best_effort(child)) removed = true;
+        }
+        closedir(d);
+        if (rmdir(path) == 0) return true;
+        if (!removed) return false;
     }
-    DIR* d = opendir(path);
-    if (!d) {
-        (void)unlink(path);
-        return;
-    }
-    struct dirent* entry;
-    while ((entry = readdir(d))) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
-            continue;
-        char child[1024];
-        int n = snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
-        if (n < 0 || (size_t)n >= sizeof(child)) continue;
-        struct stat st;
-#ifdef RAY_OS_WINDOWS
-        if (stat(child, &st) != 0) continue;
-#else
-        if (lstat(child, &st) != 0) continue;
-#endif
-        if (S_ISDIR(st.st_mode)) splay_remove_tree_best_effort(child);
-        else (void)unlink(child);
-    }
-    closedir(d);
-    (void)rmdir(path);
 }
 
 /* The same, for the native imports' failed staging directories
  * (io/parquet.c, #1298). */
 void ray_splay_remove_tree(const char* path) {
-    splay_remove_tree_best_effort(path);
+    (void)splay_remove_tree_best_effort(path);
 }
 
 static bool splay_generation_is_current(const ray_splay_write_t* write) {
@@ -587,7 +582,7 @@ static void splay_prune_generations(const char* root, const char* current) {
             fn < 0 || (size_t)fn >= sizeof(full))
             continue;
         if (current && strcmp(rel, current) == 0) continue;
-        splay_remove_tree_best_effort(full);
+        (void)splay_remove_tree_best_effort(full);
     }
     closedir(d);
 }
@@ -1529,24 +1524,28 @@ static bool splay_was_there(const ray_splay_write_t* write, uint64_t ino) {
 static void splay_clear_created(const ray_splay_write_t* write) {
     bool all = write->created[0];
     if (!all && !write->before_known) return;
-    DIR* d = opendir(write->root);
-    if (!d) return;
-    struct dirent* entry;
-    while ((entry = readdir(d))) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 ||
-            strcmp(entry->d_name, ".write.lock") == 0)
-            continue;
-        char child[1100];
-        int n = snprintf(child, sizeof(child), "%s/%s", write->root, entry->d_name);
-        if (n < 0 || (size_t)n >= sizeof(child)) continue;
-        if (!all) {
-            struct stat st;
-            if (stat(child, &st) != 0 || splay_was_there(write, (uint64_t)st.st_ino))
+    /* again while a pass removes something: see splay_remove_tree_best_effort */
+    for (bool removed = true; removed;) {
+        removed = false;
+        DIR* d = opendir(write->root);
+        if (!d) return;
+        struct dirent* entry;
+        while ((entry = readdir(d))) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0 ||
+                strcmp(entry->d_name, ".write.lock") == 0)
                 continue;
+            char child[1100];
+            int n = snprintf(child, sizeof(child), "%s/%s", write->root, entry->d_name);
+            if (n < 0 || (size_t)n >= sizeof(child)) continue;
+            if (!all) {
+                struct stat st;
+                if (stat(child, &st) != 0 || splay_was_there(write, (uint64_t)st.st_ino))
+                    continue;
+            }
+            if (splay_remove_tree_best_effort(child)) removed = true;
         }
-        splay_remove_tree_best_effort(child);
+        closedir(d);
     }
-    closedir(d);
 }
 
 /* Nothing but the lock file left? */
@@ -1616,7 +1615,7 @@ ray_err_t ray_splay_write_finish(ray_splay_write_t* write, ray_err_t result,
     }
     if (result != RAY_OK && write->staged && write->dir[0] &&
         !splay_generation_is_current(write)) {
-        splay_remove_tree_best_effort(write->dir);
+        (void)splay_remove_tree_best_effort(write->dir);
     }
     /* A .generations this write made (the table had none: its first
      * generation) and did not publish into goes again, while empty: a write
