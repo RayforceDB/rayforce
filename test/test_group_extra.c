@@ -57,8 +57,10 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+#include <errno.h>
 #include <pthread.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #define N 70000  /* > RAY_PARALLEL_THRESHOLD (65536) */
@@ -3320,7 +3322,11 @@ int group_child_stack_cold(int argc, char** argv) {
     if (ray_runtime_create(0, NULL) == NULL) return 122;
     pthread_attr_t attr; pthread_t worker;
     if (pthread_attr_init(&attr) != 0) return 123;
-    int rc = pthread_attr_setstacksize(&attr, (size_t)a.kb * 1024);
+    size_t bytes = (size_t)a.kb * 1024;
+    int rc = pthread_attr_setstacksize(&attr, bytes);
+    /* macOS takes only whole pages (16 KB on arm64): the next one up */
+    long page = sysconf(_SC_PAGESIZE);
+    if (rc == EINVAL && page > 0) rc = pthread_attr_setstacksize(&attr, (bytes + (size_t)page - 1) / (size_t)page * (size_t)page);
     /* a guard as wide as the frame the lookup must not take: a write
      * anywhere in it faults */
     if (!rc && !keyed) rc = pthread_attr_setguardsize(&attr, (size_t)64 << 10);
