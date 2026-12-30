@@ -99,7 +99,7 @@
 (select {r0: (if (> (max x) 3) 7 (sum (til A))) r1: (if (> (max x) 3) 7 (avg (til A))) r2: (if (> (max x) 3) 7 (prod (* 2 (til A)))) r3: (if (> (max x) 3) 7 (sum (til A))) from: t}) -- (table [r0 r1 r2 r3] (list [7] [7.0] [7] [7]))
 (set _a (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (+ (sum (til A)) (avg (* 2 (til A))))) from: t where: (> x 1)}))))
 (- (bytes (.mem.ts (select {r: (if (> (max x) 3) 7 (+ (sum (til B)) (avg (* 2 (til B))))) from: t where: (> x 1)}))) _a) -- 0
-(at (select {r: (if (> (max x) 3) 7 (+ (sum (til A)) (avg (* 2 (til A))))) from: t}) 'r) -- [7]
+(at (select {r: (if (> (max x) 3) 7 (+ (sum (til A)) (avg (* 2 (til A))))) from: t}) 'r) -- [7.0]
 (at (select {r: (if (> (max x) 4) 7 (+ (sum (til A)) (avg (* 2 (til A))))) from: t}) 'r) -- [135.0]
 (set _a (bytes (.mem.ts (select {r: (if (> (max x) 9) (sum (til A)) (> (max x) 3) 7 (avg (til A))) from: t}))))
 (- (bytes (.mem.ts (select {r: (if (> (max x) 9) (sum (til B)) (> (max x) 3) 7 (avg (til B))) from: t}))) _a) -- 0

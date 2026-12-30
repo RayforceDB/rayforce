@@ -446,97 +446,32 @@ static int64_t if_scalar_int_as(ray_t* v, int8_t out_type) {
     return null ? if_int_null(out_type) : if_scalar_i64(v);
 }
 
-static int8_t if_value_type(ray_t* v) {
-    if (!v) return 0;
-    if (ray_is_atom(v) && v->type == -RAY_STR) return RAY_SYM;
-    int8_t t = ray_is_atom(v) ? (int8_t)(-(int)v->type) : v->type;
-    return (t == RAY_F32) ? RAY_F64 : t;
-}
+/* An integer cell as F64: the type's null is the F64 null, as in if_vec_f64. */
+#define IF_CELL_F64(x, null) ((x) == (null) ? (double)NAN : (double)(x))
 
-
-
-/* The graph already promoted the two branch types into op->out_type, and that
- * is the answer — with one exception it cannot know statically.  A branch that
- * ends up supplying no rows never materialises its type, so an F64 demanded by
- * a float branch that never ran should not survive: the integer side keeps its
- * own width.  That is the whole of the narrowing this arm does, and it is why
- * (if (> v 0) v (sqrt s)) sums to 15 rather than 15.0 when every row is
- * positive.
- *
- * And only where the eager arm could not have handled the node at all — a STR
- * output, or a branch it cannot fill elementwise.  Where it could, it fills
- * every row from op->out_type and never narrows, so narrowing here would make
- * the same expression answer differently by worker count, which is the defect
- * being fixed.
- *
- * Anything beyond that was a second promotion ladder living beside the graph's,
- * and the two had drifted: it folded two matching temporal types down to their
- * integer storage, so the same expression answered TIMESTAMP or I64 depending
- * on which arm of exec_if ran. */
-/* How wide a value of this type is as a hash/store key, for the widen-only
- * merge below.  Only the numeric ladder is ordered; anything else answers 0
- * and is never used to widen. */
-static int if_type_rank(int8_t t) {
-    switch (t) {
-        case RAY_BOOL: return 1;
-        case RAY_U8:   return 2;
-        case RAY_I16:  return 3;
-        case RAY_I32:  return 4;
-        case RAY_I64:  return 5;
-        case RAY_F64:  return 6;
-        default:       return 0;
+/* The rows of an integer side of an F64 result, widened in one typed loop;
+ * false for any other value, which if_scatter_numeric takes. */
+static bool if_scatter_int_f64(ray_t* result, ray_t* value, const int64_t* ids,
+                               int64_t count, int64_t nrows) {
+    if (!value || if_value_scalar(value) || (value->len != count && value->len != nrows))
+        return false;
+    bool full = value->len != count;   /* one cell per table row: row ids[j] */
+    double* dst = (double*)ray_data(result);
+#define IF_WIDEN_LOOP(T, CELL) do {                                           \
+    const T* src_ = (const T*)ray_data(value);                                \
+    for (int64_t j = 0; j < count; j++) {                                     \
+        T x = src_[full ? ids[j] : j];                                        \
+        dst[ids[j]] = (CELL);                                                 \
+    }                                                                         \
+} while (0)
+    switch (value->type) {
+    case RAY_I64: IF_WIDEN_LOOP(int64_t, IF_CELL_F64(x, NULL_I64)); return true;
+    case RAY_I32: IF_WIDEN_LOOP(int32_t, IF_CELL_F64(x, NULL_I32)); return true;
+    case RAY_I16: IF_WIDEN_LOOP(int16_t, IF_CELL_F64(x, NULL_I16)); return true;
+    case RAY_U8: case RAY_BOOL: IF_WIDEN_LOOP(uint8_t, (double)x); return true;
+    default: return false;
     }
-}
-
-/* The graph promoted the branch types into op->out_type, but it promoted the
- * declared types of the branch EXPRESSIONS, and arithmetic widens beyond
- * them: (* a a) over an I32 column is computed and stored as I64, and calling
- * the result I32 truncates every value.  So the declared type is a floor, not
- * an answer — whichever of it and the materialised values is wider wins.
- *
- * Narrowing is only ever right for a branch that supplied no rows, where the
- * type it would have contributed never materialised; even then it is limited
- * to nodes the eager arm could not have taken, since that arm fills from
- * op->out_type and never narrows, and the two answering differently by worker
- * count is the defect this is all about. */
-static int8_t if_selected_type(ray_t* then_v, ray_t* else_v, int8_t declared,
-                               bool eager_possible) {
-    int8_t tt = if_value_type(then_v);
-    int8_t et = if_value_type(else_v);
-
-    /* Narrowing is for a branch that supplied no rows, and only where the
-     * declared type came FROM that branch — otherwise it is not narrowing but
-     * disagreeing with the eager arm.  Two shapes qualify:
-     *
-     *   a float branch that never ran, leaving integers that keep their own
-     *   width — this is what makes (if (> v 0) v (sqrt s)) sum to 15 and not
-     *   15.0;
-     *
-     *   a string branch that never ran, leaving a number that would otherwise
-     *   be written into a string column and read back as empty.
-     *
-     * Two temporal branches do not qualify: their I64 comes from the pair, not
-     * from either one, so narrowing to the survivor made a nested-if branch
-     * answer DATE where the same expression with a bare column answered I64. */
-    if (!eager_possible && (!then_v || !else_v)) {
-        int8_t live = then_v ? tt : et;
-        int lr = if_type_rank(live);
-        bool float_branch_absent = declared == RAY_F64 &&
-                                   lr && lr < if_type_rank(RAY_F64);
-        bool string_branch_absent = (declared == RAY_STR || declared == RAY_SYM) &&
-                                    lr > 0;
-        if (float_branch_absent || string_branch_absent) return live;
-    }
-
-    int dr = if_type_rank(declared);
-    if (dr) {
-        int8_t widest = declared;
-        int wr = dr;
-        if (if_type_rank(tt) > wr) { widest = tt; wr = if_type_rank(tt); }
-        if (if_type_rank(et) > wr) { widest = et; }
-        return widest;
-    }
-    return declared;
+#undef IF_WIDEN_LOOP
 }
 
 static bool if_scatter_numeric(ray_t* result, ray_t* value, int64_t* ids,
@@ -573,6 +508,14 @@ static bool if_scatter_numeric(ray_t* result, ray_t* value, int64_t* ids,
         }
     }
     return true;
+}
+
+/* One side's rows into a numeric result: an integer side of an F64 result in
+ * its typed loop, any other cell by cell. */
+static bool if_scatter_side(ray_t* result, ray_t* value, int64_t* ids,
+                            int64_t count, int64_t nrows, int8_t out_type) {
+    return (out_type == RAY_F64 && if_scatter_int_f64(result, value, ids, count, nrows)) ||
+           if_scatter_numeric(result, value, ids, count, nrows, out_type);
 }
 
 static bool if_string_cell(ray_t* value, int64_t src,
@@ -1083,12 +1026,8 @@ static __attribute__((noinline)) ray_t* exec_if_selected(ray_graph_t* g, ray_op_
      * (POOL-PARALLEL elementwise) wins over the serial id-scaffolding
      * here.  With a 0-worker pool (-c 1) the eager fill runs serially over
      * ALL rows, which loses to the selected path's touch-only-passing-rows
-     * scheme only under a sparse selection (below). */
-    /* Whether the eager arm is even a candidate for this node — not whether
-     * it runs, which also depends on the pool.  Where it is, this arm must
-     * answer exactly as it would, or the same expression gets two types
-     * depending on the worker count.  Where it is not, this arm is the only
-     * one there is and may report the type the rows actually have. */
+     * scheme only under a sparse selection (below).  Both arms fill
+     * op->out_type, so the answer does not depend on the worker count. */
     ray_t* outer_sel = g->selection;
     if (outer_sel) {
         ray_rowsel_t* sm = ray_rowsel_meta(outer_sel);
@@ -1171,14 +1110,9 @@ static __attribute__((noinline)) ray_t* exec_if_selected(ray_graph_t* g, ray_op_
         return else_v;
     }
 
-    int8_t out_type = if_selected_type(then_v, else_v, op->out_type, eager_possible);
-    if (!if_lazy_supported_type(out_type)) {
-        if (then_v) ray_release(then_v);
-        if (else_v) ray_release(else_v);
-        scratch_free(ids_hdr);
-        return NULL;
-    }
-
+    /* The planned type is the answer, whichever arms the rows took: each arm
+     * computes in its planned type (#1274). */
+    int8_t out_type = op->out_type;
     ray_t* result = ray_vec_new(out_type, nrows);
     if (!result || RAY_IS_ERR(result)) {
         if (then_v) ray_release(then_v);
@@ -1210,8 +1144,8 @@ static __attribute__((noinline)) ray_t* exec_if_selected(ray_graph_t* g, ray_op_
         ok = if_scatter_sym(result, then_v, true_ids, true_count, nrows, &sym_err) &&
              if_scatter_sym(result, else_v, false_ids, false_count, nrows, &sym_err);
     } else {
-        ok = if_scatter_numeric(result, then_v, true_ids, true_count, nrows, out_type) &&
-             if_scatter_numeric(result, else_v, false_ids, false_count, nrows, out_type);
+        ok = if_scatter_side(result, then_v, true_ids, true_count, nrows, out_type) &&
+             if_scatter_side(result, else_v, false_ids, false_count, nrows, out_type);
     }
 
     if (then_v) ray_release(then_v);
@@ -1308,7 +1242,7 @@ static void if_fill_range(const if_fill_ctx_t* c, int64_t i0, int64_t i1) {
             const double* tf = (const double*)tp;
             const double* ef = (const double*)ep;
             double ts = c->t_f64, es = c->e_f64;
-#define IF_W(x) ((x) == NULL_I64 ? (double)NAN : (double)(x))
+#define IF_W(x) IF_CELL_F64(x, NULL_I64)
 #define IF_FILL_LOOP(TX, EX) \
             for (int64_t i = i0; i < i1; i++) dst[i] = cond_p[i] ? (TX) : (EX)
             if (t_i && e_i)          IF_FILL_LOOP(IF_W(ti[i]), IF_W(ei[i]));
@@ -2538,8 +2472,9 @@ static void if_arm_drop(ray_t* v) {
 /* Does a condition read its rows one by one: a path from it to a column
  * that passes through no reduction?  A condition of one cell is then a
  * condition per row over one row, which the interpreter checks against its
- * arms' lengths, not one value as a reduction's is.  Too large to walk:
- * read as per row. */
+ * arms' lengths, not one value as a reduction's is.  `in` gives a cell per
+ * cell of its left side: the set it looks in is read whole.  Too large to
+ * walk: read as per row. */
 static bool if_cond_per_row(ray_graph_t* g, ray_op_t* n, int* budget) {
     if (!n) return false;
     if (--*budget < 0) return true;
@@ -2551,6 +2486,8 @@ static bool if_cond_per_row(ray_graph_t* g, ray_op_t* n, int* budget) {
     case OP_STDDEV: case OP_STDDEV_POP: case OP_VAR: case OP_VAR_POP:
     case OP_MEDIAN: case OP_ALL: case OP_ANY:
         return false;
+    case OP_IN: case OP_NOT_IN:
+        return if_cond_per_row(g, op_child(g, n, 0), budget);
     default: break;
     }
     for (uint8_t i = 0; i < n->arity && i < 2; i++)
@@ -2766,11 +2703,16 @@ static ray_t* exec_if_eager(ray_graph_t* g, ray_op_t* op, ray_t* cond_in) {
          * as the arm alone gives it, when nothing else reads the `if`:
          * it is not widened to the other arm's type (#2536).  A column of
          * one value is that, not one value to spread, when the arm reads
-         * a column row by row: over a table of one row (#2536). */
+         * a column row by row: over a table of one row (#2536).  A test per
+         * row over one row is not one value: the planned type stands. */
+        int budget = 256;
         if (!ray_is_atom(tk) &&
             (tk->type == op->out_type || (if_own_type(tk->type) && if_own_type(op->out_type))) &&
             (tk->len != 1 || if_arm_per_row(g, untaken == 1 ? else_op : then_op)) &&
-            (tk->type == op->out_type || if_unread(g, op))) {
+            (tk->type == op->out_type ||
+             (if_unread(g, op) &&
+              (tk->len != 1 || ray_is_atom(cond_v) ||
+               !if_cond_per_row(g, op_child(g, op, 0), &budget))))) {
             ray_release(cond_v);
             return tk;
         }
