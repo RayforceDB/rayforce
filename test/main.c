@@ -210,6 +210,7 @@ extern const test_entry_t encfloat_entries[];
 extern const test_entry_t encstr_entries[];
 extern const test_entry_t enconce_entries[];
 extern const test_entry_t enccol_entries[];
+extern const test_entry_t encdamage_entries[];
 extern const test_entry_t large_entries[];
 extern const test_entry_t large_standin_entries[];
 extern const test_entry_t equiv_rule_entries[];
@@ -273,7 +274,7 @@ static const test_entry_t* const compiled_groups[] = {
     ownership_entries,
     repl_entries,     rowsel_entries,   runtime_entries,  sel_entries, select_merge_entries,
     sort_entries,     splay_entries,    srccheck_entries, builtin_names_entries, store_entries,    enc_entries,
-    encfmt_entries,   encidx_entries,   encfloat_entries, encstr_entries, enconce_entries,   enccol_entries,
+    encfmt_entries,   encidx_entries,   encfloat_entries, encstr_entries, enconce_entries,   enccol_entries, encdamage_entries,
     large_entries,    large_standin_entries,
     equiv_rule_entries, equiv_rule_standin_entries,
     colrange_entries,

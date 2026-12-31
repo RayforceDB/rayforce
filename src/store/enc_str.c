@@ -99,3 +99,14 @@ void ray_enc_fsst_parse(const uint8_t* p, size_t avail, int n, const ray_fsst_ta
     }
     *bytes = b;
 }
+
+/* Once per vector, before the readers above (enccol.c, vec_check). */
+bool ray_enc_fsst_check(const uint8_t* p, size_t avail, int n) {
+    int64_t a = ray_enc_check(p, avail, 0, 0, n, K_U32, RAY_ENC_SLOT_FSST_LENGTHS, 1, NULL, 0);
+    if (a < 0 || avail - (size_t)a < 8) return false;
+    uint64_t clen[RAY_ENC_VEC], total, sum = 0;
+    (void)ray_enc_read(p, avail, 0, 0, n, K_U32, RAY_ENC_SLOT_FSST_LENGTHS, 1, NULL, clen);
+    memcpy(&total, p + a, 8);
+    for (int i = 0; i < n; i++) sum += clen[i];                 /* each below 2^32, n <= 1024: no wrap */
+    return sum == total && total <= avail - (size_t)a - 8;
+}

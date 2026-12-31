@@ -1232,7 +1232,8 @@ static int like_encoded_str(ray_t* tbl, int64_t sym, ray_t* pat_v, ray_t** out) 
         t->row0 = off[i];
         err = ray_enccol_strdict(t->e, &t->sd);
         if (!err && t->sd && t->sd->n > 0) {
-            t->lut = (_Atomic uint8_t*)ray_calloc_raw((size_t)t->sd->n);
+            /* 2n: a view's codes are below 2n (ray_enccol_vview) */
+            t->lut = (_Atomic uint8_t*)ray_calloc_raw(2 * (size_t)t->sd->n);
             if (!t->lut) err = ray_error("oom", NULL);
         }
         vbase[k] = nv;

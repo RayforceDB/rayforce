@@ -735,6 +735,9 @@ static test_result_t test_matrix_failure_inject(void) {
     ray_t* sde = ray_enccol_strdict(ray_enccol_of(enc), &sd);
     TEST_ASSERT_NULL(sde);
     TEST_ASSERT_NOT_NULL(sd);
+    /* likewise the per-vector check bits (vec_ok), taken at the first read */
+    ray_enc_vview_t vv0; ray_t* vve = NULL;
+    TEST_ASSERT_EQ_I(ray_enccol_vview(ray_enccol_of(enc), 0, &vv0, &vve), 1);
     ray_mem_stats_t m0, m1; ray_mem_stats(&m0);
     bool done = false;
     int injected = 0;
