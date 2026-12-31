@@ -1,0 +1,93 @@
+;; An `if` a query evaluates row by row, beside an arm the planner cannot
+;; compile (a `do` with a `let`, `eval`): an arm no row takes still types
+;; the column when that arm's type is known without running it (a literal,
+;; or a local, column or global holding a value), as the direct call does
+;; (#3506).
+(set t (table [v g] (list [1 2 3 4] [0 0 1 1])))
+(set E (take t 0))
+
+;; the issue's select, and the direct call it agrees with
+(at (select {r: (if (> v 9) 2.5 (do (let q v) (+ q 1))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(type (at (select {r: (if (> v 9) 2.5 (do (let q v) (+ q 1))) from: t}) 'r)) -- 'F64
+((fn [v] (if (> v 9) 2.5 (do (let q v) (+ q 1)))) [1 2 3 4]) -- [2.0 3.0 4.0 5.0]
+;; other arms the evaluator runs, and the float arm in the then slot
+(at (select {r: (if (> v 9) 2.5 (let q (+ v 1))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (select {r: (if (> v 9) 2.5 (do (do (let q v) (+ q 1)))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (select {r: (if (> v 9) 2.5 (eval (list (quote +) (quote v) 1))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (select {r: (if (< v 9) (do (let q v) (+ q 1)) 2.5) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+;; a global holding a float, and a float column, as the arm
+(set y 2.5)
+(at (select {r: (if (> v 9) y (do (let q v) (+ q 1))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(set tf (table [v f] (list [1 2 3 4] [0.5 0.5 0.5 0.5])))
+(at (select {r: (if (> v 9) f (do (let q v) (+ q 1))) from: tf}) 'r) -- [2.0 3.0 4.0 5.0]
+;; an F32 arm gives the column the type the arms blend to
+(type (at (select {r: (if (> v 9) 2.5e (do (let q v) (+ q 1))) from: t}) 'r)) -- (type (if (> [1 2] 9) 2.5e [1 2]))
+
+;; update, under a where:, by a key; aggregates keyless and grouped
+(at (update {r: (if (> v 9) 2.5 (do (let q v) (+ q 1))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (update {r: (if (> v 9) 2.5 (do (let q v) (+ q 1))) from: t where: (> v 2)}) 'r) -- [0Nf 0Nf 4.0 5.0]
+(at (update {r: (if (> v 9) 2.5 (do (let q v) (+ q 1))) from: t by: g}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (select {r: (sum (if (> v 9) 2.5 (do (let q v) (+ q 1)))) from: t by: g}) 'r) -- [5.0 9.0]
+(at (select {r: (sum (if (> v 9) 2.5 (do (let q v) (+ q 1)))) from: t}) 'r) -- [14.0]
+(at (select {r: (max (if (> v 9) 2.5 (do (let q v) (+ q 1)))) from: t}) 'r) -- [5.0]
+
+;; nested `if`s, either way round, and a row that takes the float arm
+(at (select {r: (if (> v 9) 2.5 (if (> v 0) (do (let q v) (+ q 1)) 7)) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (select {r: (if (> v 0) (if (> v 9) 2.5 (do (let q v) (+ q 1))) 7) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(at (select {r: (if (> v 3) 2.5 (do (let q v) (+ q 1))) from: t}) 'r) -- [2.0 3.0 4.0 2.5]
+
+;; unchanged: whole-number arms, text arms, a condition of one value
+(at (select {r: (if (> v 9) 2 (do (let q v) (+ q 1))) from: t}) 'r) -- [2 3 4 5]
+(type (at (select {r: (if (> v 9) 2 (do (let q v) (+ q 1))) from: t}) 'r)) -- 'I64
+(at (select {r: (if (> v 9) 2i (do (let q v) (+ q 1))) from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (if (> v 9) 0N (do (let q v) (+ q 1))) from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (if (> v 9) "x" (do (let q v) (+ q 1))) from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (if (> v 9) 'x (do (let q v) (+ q 1))) from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (if (> (count v) 9) 2.5 (do (let q v) (+ q 1))) from: t}) 'r) -- [2 3 4 5]
+(at (update {r: (if (> v 9) 2 (do (let q v) (+ q 1))) from: t by: g}) 'r) -- [2 3 4 5]
+(at (select {r: (sum (if (> v 9) 2 (do (let q v) (+ q 1)))) from: t by: g}) 'r) -- [5 9]
+
+;; a skipped arm is never run to learn its type: one with an effect, whose
+;; type only running it tells, adds nothing
+(set n 0)
+(at (select {r: (if (> v 9) (do (set n 1) 2.5) (do (let q v) (+ q 1))) from: t}) 'r) -- [2 3 4 5]
+n -- 0
+(at (update {r: (if (> v 9) (do (set n 1) 2.5) (do (let q v) (+ q 1))) from: t}) 'r) -- [2 3 4 5]
+(at (update {r: (if (> v 9) (do (set n 1) 2.5) (do (let q v) (+ q 1))) from: t by: g}) 'r) -- [2 3 4 5]
+n -- 0
+
+;; into an existing integer column the float type raises, as over no rows
+;; and as the compiled form does; whole-number arms over no rows still give
+;; an empty integer column
+(update {v: (if (> v 9) 2.5 (do (let q v) (+ q 1))) from: t}) !- type
+(update {v: (if (> v 9) 2.5 (do (let q v) (+ q 1))) from: E}) !- type
+(update {v: (if (> v 9) 2.5 0) from: t}) !- type
+(at (update {v: (if (> v 9) 2 (do (let q v) (+ q 1))) from: E}) 'v) -- (take [0] 0)
+(at (update {v: (as 'I64 (if (> v 9) 2.5 (do (let q v) (+ q 1)))) from: t}) 'v) -- [2 3 4 5]
+;; a BOOL result is promoted the same way, and a BOOL column refuses it
+(set tb (table [v b] (list [1 2 3 4] [true true true true])))
+(at (select {r: (if (> v 9) 2.5 (do (let q v) (> q 1))) from: tb}) 'r) -- [0.0 1.0 1.0 1.0]
+(update {b: (if (> v 9) 2.5 (do (let q v) (> q 1))) from: tb}) !- type
+(at (update {b: (as 'BOOL (if (> v 9) 2.5 (do (let q v) (> q 1)))) from: tb}) 'b) -- [false true true true]
+
+;; a name is the evaluator's: a local hides a column of that name, either
+;; way round
+(set tf (table [v f] (list [1 2 3 4] [0.5 0.5 0.5 0.5])))
+(set ti (table [v f] (list [1 2 3 4] [7 7 7 7])))
+((fn [f] (at (update {v: (if (> v 9) f (do (let q v) (+ q 1))) from: tf}) 'v)) 2) -- [2 3 4 5]
+((fn [f] (at (select {r: (if (> v 9) f (do (let q v) (+ q 1))) from: tf}) 'r)) 2) -- [2 3 4 5]
+((fn [f] (at (select {r: (if (> v 9) f (do (let q v) (+ q 1))) from: ti}) 'r)) 2.5) -- [2.0 3.0 4.0 5.0]
+((fn [f] (update {v: (if (> v 9) f (do (let q v) (+ q 1))) from: ti})) 2.5) !- type
+((fn [f] (at (select {r: (sum (if (> v 9) f (do (let q v) (+ q 1)))) from: ti by: v}) 'r)) 2.5) -- [2.0 3.0 4.0 5.0]
+
+;; every arm counts, however deep the `if`s nest and however long the chain
+(update {v: (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 9) 2.5 (do (let q v) (+ q 1))) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) from: t}) !- type
+(at (select {r: (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 0) (if (> v 9) 2.5 (do (let q v) (+ q 1))) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) 7) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+(update {v: (if (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 9) 2.5 (do (let q v) (+ q 1))) from: t}) !- type
+(at (select {r: (if (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 8) 2 (> v 9) 2.5 (do (let q v) (+ q 1))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+
+;; an arm after a condition of one value is not counted; one before it is
+(at (select {r: (if (> v 9) 2 (> (count v) 9) 2.5 (do (let q v) (+ q 1))) from: t}) 'r) -- [2 3 4 5]
+(at (select {r: (if (> v 9) 2.5 (> (count v) 9) 2 (do (let q v) (+ q 1))) from: t}) 'r) -- [2.0 3.0 4.0 5.0]
+;; a text arm a row may take keeps its own rules, a float arm after it too
+(at (select {r: (if (> v 9) 2 (> v 8) "x" (> v 7) 2.5 (do (let q v) (+ q 1))) from: t}) 'r) -- [2 3 4 5]

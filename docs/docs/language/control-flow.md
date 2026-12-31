@@ -119,6 +119,17 @@ error: type: if: branches mix DATE and I64
 ‣ (select {from: t r: (if (> g 0) (as 'I64 d) 0)})     ; the raw day count
 ```
 
+When a query evaluates an `if` row by row, for example because an arm
+holds a `do` with a `let` that the planner cannot compile, an arm no row
+takes is not run, but its type can still set the result's: for an `if` that
+is the output, or one directly in its arms, a float literal, or a local,
+column or global holding a float, promotes an otherwise integer or BOOL
+result to F64. Over `v` `[1 2 3 4]`, `(select {r: (if (> v 9) 2.5 (do (let q
+v) (+ q 1))) from: t})` gives r `[2.0 3.0 4.0 5.0]`, as the direct call
+does, and an `update` of the existing I64 column `v` with that `if` raises
+`type`; cast it, `(as 'I64 (if ...))`, to keep the column's type
+([#3506](https://github.com/RayforceDB/rayforce/issues/3506)).
+
 A condition that is one value for the whole column, such as `(> (count s)
 2)`, takes one arm for every row, as outside a query, so its arms need no
 common type: the `if` is the arm it takes, on every route

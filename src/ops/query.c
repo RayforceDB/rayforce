@@ -30145,6 +30145,86 @@ static void rowif_arm_mix(ray_t** es, int64_t len, ray_t* tbl, int8_t* a, int8_t
     rowif_arm_mix_from(es, len - 1, tbl, a, b);
 }
 
+/* What the arms of an `if` known without running them tell its value's
+ * type (#3506): a per-row pass runs only the arm each row takes, so the
+ * float type of an arm no row takes would be lost.  ROWIF_FLOAT when a
+ * counted arm is float, ROWIF_TEXT when one is no number (text, temporal:
+ * those keep their own rules), else ROWIF_NONE. */
+enum { ROWIF_NONE, ROWIF_FLOAT, ROWIF_TEXT };
+/* The symbol `if`, for rowif_known_arm. */
+static int64_t rowif_if_sym(void) {
+    static _Thread_local int64_t if_id;
+    static _Thread_local uint64_t epoch;   /* ids do not survive a re-init (sym.h) */
+    if (RAY_UNLIKELY(epoch != ray_sym_epoch() || !epoch)) {
+        if_id = ray_sym_intern("if", 2);
+        epoch = ray_sym_epoch();
+    }
+    return if_id;
+}
+/* The arms of the `if` `es` from slot `i` on (len elements; a condition at
+ * `i`), or of an `if` in such an arm.  Each arm's type is read once, as the
+ * evaluator resolves its name: a local, then a column, then a global
+ * (rowif_arm_type); an arm whose type only running it tells adds nothing.
+ * A condition is read only once an arm after it would count, so an `if` of
+ * whole numbers, the common one, reads none: an arm after a condition of
+ * one value is not counted, as that condition chooses (#2104). */
+static int rowif_known_arms(ray_t** es, int64_t len, int64_t i, ray_t* tbl, int64_t ifs);
+static int rowif_known_arm(ray_t* a, ray_t* tbl, int64_t ifs) {
+    if (!a || a->type == -RAY_I64) return ROWIF_NONE;   /* the common whole-number literal */
+    int8_t t;
+    if (a->type == RAY_LIST) {
+        ray_t** as = (ray_t**)ray_data(a);
+        if ((a->attrs & ATTR_QUOTED) || a->len < 4 || !as[0] || as[0]->type != -RAY_SYM ||
+            (as[0]->attrs & ATTR_QUOTED) || as[0]->i64 != ifs || walk_short())   /* the query raises limit */
+            return ROWIF_NONE;
+        /* whether the head is the `if` is asked only of one whose arms tell */
+        int k = rowif_known_arms(as, a->len, 1, tbl, ifs);
+        return k == ROWIF_NONE || rw_if_chain_kind(a, tbl) ? k : ROWIF_NONE;
+    }
+    ray_t* v = a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED) ? ray_env_peek_lexical_local(a->i64) : NULL;
+    if (v) t = ray_is_atom(v) ? (int8_t)-v->type : ray_is_vec(v) ? v->type : 0;
+    else {
+        bool nl;
+        t = rowif_arm_type(a, tbl, &nl);
+    }
+    if (t == RAY_F32 || t == RAY_F64) return ROWIF_FLOAT;
+    return t > RAY_F64 && t <= RAY_TIMESPAN ? ROWIF_TEXT : ROWIF_NONE;
+}
+static int rowif_known_arms(ray_t** es, int64_t len, int64_t i, ray_t* tbl, int64_t ifs) {
+    int k = ROWIF_NONE;
+    int64_t c = i;   /* the conditions before slot c are per row */
+    for (int64_t j = i; j < len; j += 2) {
+        int64_t at = j + 1 < len ? j + 1 : j;   /* the fallback sits in a condition's slot */
+        int ak = rowif_known_arm(es[at], tbl, ifs);
+        if (ak == ROWIF_NONE || (ak == ROWIF_FLOAT && k == ROWIF_FLOAT)) continue;
+        for (; c < at; c += 2)
+            if (!expr_refs_row_column(es[c], tbl)) return k;
+        if (ak == ROWIF_TEXT) return ROWIF_TEXT;
+        k = ROWIF_FLOAT;
+    }
+    return k;
+}
+/* `r`, a value of whole numbers, widened as the direct call blends it with
+ * a float arm: F64, for a whole number beside F32 is F64 too (promote). */
+static ray_t* rowif_known_widen(ray_t* r) {
+    const char* tn = ray_type_name(RAY_F64);
+    ray_t* ts = ray_sym(ray_sym_intern(tn, strlen(tn)));
+    if (!ts || RAY_IS_ERR(ts)) { ray_release(r); return ts ? ts : ray_error("oom", NULL); }
+    ray_t* w = ray_cast_fn(ts, r);
+    ray_release(ts);
+    ray_release(r);
+    return w ? w : ray_error("oom", NULL);
+}
+/* The per-row pass's value `r` of the output `expr`: an `if` gives it the
+ * float type of an arm no row took.  Once per pass, never per row. */
+static ray_t* rowif_known_out(ray_t* expr, ray_t* tbl, ray_t* r) {
+    if (!r || RAY_IS_ERR(r) || !ray_is_vec(r) || r->type < RAY_BOOL || r->type > RAY_I64 ||
+        !expr || expr->type != RAY_LIST || !tbl || tbl->type != RAY_TABLE ||
+        rowif_known_arm(expr, tbl, rowif_if_sym()) != ROWIF_FLOAT)
+        return r;
+    return rowif_known_widen(r);
+}
+
 /* The planner's `type` error for the output `e` when it is an `if` (or
  * one in an arm of it) whose condition is per row and whose arms have no
  * common type the planner can join (rowif_arm_mix), such as a text arm
@@ -30607,7 +30687,7 @@ static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, boo
     /* over no row nothing runs the `if`, so nothing reads the arm */
     if (reg.n == 0 || nrows == 0) {
         rowif_reg_free(&reg);
-        ray_t* r = eval_expr_per_row_core(expr, tbl, nrows, update, positions);
+        ray_t* r = rowif_known_out(expr, tbl, eval_expr_per_row_core(expr, tbl, nrows, update, positions));
         g_upd_gv_pass = saved_pass;
         ray_iter_views_drop();
         return r;
@@ -30648,7 +30728,7 @@ static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, boo
     g_rowif_tbl = saved_tbl; ray_rowif_active = saved_active;
     g_upd_gv_pass = saved_pass;
     ray_iter_views_drop();
-    return r;
+    return rowif_known_out(expr, tbl, r);
 }
 
 static ray_t* eval_expr_per_row_impl(ray_t* expr, ray_t* tbl, int64_t nrows) {
@@ -31548,6 +31628,18 @@ static ray_t* rw_chain(ray_t* e, int64_t i, const uint8_t* reach, rw_ctx_t* c, i
     scratch_free(thdr);
     if (RAY_UNLIKELY(n == 4 && (!sel_t || !sel_f)) && out && !RAY_IS_ERR(out))
         out = rw_if_text_other(e, out, sel_t ? es[3] : es[2], c, depth);
+    /* an arm no reaching row selects types the value when its type is
+     * known without running it (rowif_known_arms, #3506) */
+    if (RAY_UNLIKELY(!sel_t || !sel_f) && out && !RAY_IS_ERR(out) && ray_is_vec(out) &&
+        out->type >= RAY_BOOL && out->type <= RAY_I64) {
+        int64_t ifs = rowif_if_sym();
+        int k = sel_t ? ROWIF_NONE : rowif_known_arm(be, c->tbl, ifs);
+        if (k != ROWIF_TEXT && !sel_f) {
+            int kf = rowif_known_arms(es, n, next, c->tbl, ifs);
+            if (kf != ROWIF_NONE) k = kf;
+        }
+        if (k == ROWIF_FLOAT) out = rowif_known_widen(out);
+    }
     return out;
 }
 
