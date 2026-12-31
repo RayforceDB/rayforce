@@ -5548,15 +5548,18 @@ with a quoted symbol such as `(== (first (P0)) 'abc)`. Over the same `v`,
 `where:` keeping two rows, `0` when no rows remain or on an empty table.
 With `(set b 'abc)`, `(count b)` is still `1`, also in the same `select`:
 `{r: (+ (count (P0)) (count b)) k: 7 from: t}` gives `[5]` and `[7]`.
-`(first (P0))` and `(min (P0))` give the symbol `abc`, even when a column, an
-earlier output or a lambda is named `abc`, and a null symbol when no rows
-remain. The call runs once, after `from:` and `where:`, and no symbol is
-spread over the kept rows. A filter that rebinds `P0` is seen: its new value
+`(first (P0))`, `(last (P0))`, `(min (P0))` and `(max (P0))` give the
+symbol `abc`, even when a column, an earlier output or a lambda is named
+`abc`, and a null symbol when no rows remain. The call runs once, after
+`from:` and `where:`, and no symbol is spread over the kept rows. A filter that rebinds `P0` is seen: its new value
 is reduced as the aggregate alone reduces it, and its error is raised. A body
 reading a global, such as `(fn [] g)`, keeps its route, and so does an output
 beside a source column, `r: (count (P0)) k: v`. Until 2026-12, beside `k: 7` or
 under arithmetic, `(count (P0))` gave `[1 1 1 1]`, `(first (P0))` gave
-`[abc abc abc abc]` and no kept row gave no row. For that per-row value,
+`[abc abc abc abc]` and no kept row gave no row. So did `(last (P0))` and
+`(max (P0))` ([#3551](https://github.com/RayforceDB/rayforce/issues/3551)):
+`{r: (last (P0)) k: 7 from: t}` gave `[abc abc abc abc]` and `[7 7 7 7]`,
+and now gives `[abc]` and `[7]`. For that per-row value,
 write `r: (P0) k: 7` for the symbol or `r: 1 k: 7` for the count, and
 `r: (== (P0) 'abc)` for the per-row comparison.
 

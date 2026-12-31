@@ -1,0 +1,89 @@
+;; @also-unfused
+;; #3551. Keyless last and max of a nullary helper whose body is one symbol
+;; literal give one value beside k: 7, as first and min do (#3370).
+(set t (table [v] (list [1 2 3 4])))
+(set e (take t 0))
+(set P0 (fn [] 'abc))
+(set nullsym (as 'SYM (list "")))
+
+;; One row beside a literal, alone and with a filter keeping two rows.
+(value (select {r: (last (P0)) k: 7 from: t})) -- (list [abc] [7])
+(value (select {r: (max (P0)) k: 7 from: t})) -- (list [abc] [7])
+(value (select {k: 7 r: (last (P0)) from: t})) -- (list [7] [abc])
+(value (select {k: 7 r: (max (P0)) from: t})) -- (list [7] [abc])
+(value (select {r: (last (P0)) k: 7 from: t where: (> v 2)})) -- (list [abc] [7])
+(value (select {r: (max (P0)) k: 7 from: t where: (> v 2)})) -- (list [abc] [7])
+(at (select {r: (last (P0)) from: t}) 'r) -- [abc]
+(at (select {r: (max (P0)) from: t}) 'r) -- [abc]
+
+;; No kept row and an empty table give a null symbol, as first and min do.
+(value (select {r: (last (P0)) k: 7 from: t where: (> v 9)})) -- (list nullsym [7])
+(value (select {r: (max (P0)) k: 7 from: t where: (> v 9)})) -- (list nullsym [7])
+(value (select {r: (first (P0)) k: 7 from: t where: (> v 9)})) -- (list nullsym [7])
+(value (select {r: (min (P0)) k: 7 from: t where: (> v 9)})) -- (list nullsym [7])
+(value (select {r: (last (P0)) k: 7 from: e})) -- (list nullsym [7])
+(value (select {r: (max (P0)) k: 7 from: e})) -- (list nullsym [7])
+(type (at (select {r: (last (P0)) k: 7 from: e}) 'r)) -- 'SYM
+(type (at (select {r: (max (P0)) k: 7 from: t where: (> v 9)}) 'r)) -- 'SYM
+
+;; A comparison with a quoted symbol: one value, alone and beside k: 7.
+(at (select {r: (== (last (P0)) 'abc) from: t}) 'r) -- [true]
+(at (select {r: (== (max (P0)) 'abc) from: t}) 'r) -- [true]
+(value (select {r: (== (last (P0)) 'abc) k: 7 from: t})) -- (list [true] [7])
+(value (select {r: (== (max (P0)) 'abc) k: 7 from: t})) -- (list [true] [7])
+(at (select {r: (== (last (P0)) 'abc) from: t where: (> v 9)}) 'r) -- [false]
+(at (select {r: (== (max (P0)) 'abc) from: t where: (> v 9)}) 'r) -- [false]
+
+;; A source column or an earlier output named abc does not capture it.
+(set c (table [abc] (list [8 9])))
+(value (select {r: (last (P0)) k: 7 from: c})) -- (list [abc] [7])
+(value (select {r: (max (P0)) k: 7 from: c})) -- (list [abc] [7])
+(value (select {abc: 7 r: (last (P0)) from: t})) -- (list [7] [abc])
+(value (select {abc: 7 r: (max (P0)) from: t})) -- (list [7] [abc])
+
+;; A body written with quote holding the builtin.
+(set Q (fn [] (quote abc)))
+(value (select {r: (last (Q)) k: 7 from: t})) -- (list [abc] [7])
+(value (select {r: (max (Q)) k: 7 from: t})) -- (list [abc] [7])
+(value (select {r: (last (Q)) k: 7 from: t where: (> v 9)})) -- (list nullsym [7])
+(value (select {r: (max (Q)) k: 7 from: t where: (> v 9)})) -- (list nullsym [7])
+
+;; A rebound quote is a call (#3374): the helper reduces its value.
+(set abc 4)
+(set savedQuote quote)
+(set quote neg)
+(value (select {r: (last (Q)) k: 7 from: t})) -- (list [-4] [7])
+(value (select {r: (max (Q)) k: 7 from: t})) -- (list [-4] [7])
+(value (select {r: (last (P0)) k: 7 from: t})) -- (list [abc] [7])
+(set quote savedQuote)
+
+;; The filter can replace the helper before reduction; its value is seen.
+(set keep (fn [] (do (set P0 (fn [] 'xyz)) true)))
+(at (select {r: (last (P0)) from: t where: (keep)}) 'r) -- [xyz]
+(set P0 (fn [] 'abc))
+(at (select {r: (max (P0)) from: t where: (keep)}) 'r) -- [xyz]
+(set P0 (fn [] 'abc))
+(at (select {r: (last (P0)) k: 7 from: t where: (keep)}) 'r) -- [xyz]
+(set P0 (fn [] 'abc))
+(at (select {r: (max (P0)) k: 7 from: t where: (keep)}) 'r) -- [xyz]
+(set P0 (fn [] 'abc))
+
+;; A replacement that raises must still run.
+(set failKeep (fn [] (do (set P0 (fn [] (raise 42))) true)))
+(try (at (select {r: (last (P0)) from: t where: (failKeep)}) 'r) neg) -- -42
+(set P0 (fn [] 'abc))
+(try (at (select {r: (max (P0)) k: 7 from: t where: (failKeep)}) 'r) neg) -- -42
+(set P0 (fn [] 'abc))
+
+;; A body reading a global keeps its route: the filter's change is seen.
+(set g 'abc)
+(set G (fn [] g))
+(set keepG (fn [] (do (set g 'xyz) true)))
+(at (select {r: (last (G)) from: t where: (keepG)}) 'r) -- [xyz]
+(set g 'abc)
+(at (select {r: (max (G)) from: t where: (keepG)}) 'r) -- [xyz]
+
+;; Beside a source column the per-row answers are unchanged.
+(value (select {r: (P0) k: v from: t})) -- (list [abc abc abc abc] [1 2 3 4])
+(value (select {r: (P0) k: 7 from: t})) -- (list [abc abc abc abc] [7 7 7 7])
+(value (select {r: (== (P0) 'abc) k: 7 from: t where: (> v 2)})) -- (list [true true] [7 7])

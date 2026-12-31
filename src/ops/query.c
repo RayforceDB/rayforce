@@ -40498,22 +40498,23 @@ static ray_t* select_const_helper_aggs(ray_t* dict, ray_t* tbl) {
     return engine;
 }
 
-/* Is `e` a builtin count, first or min of a call (P) of a global helper
- * that takes no argument and whose body is one literal symbol: (count
- * (P0)) with P0 (fn [] 'abc), or (fn [] (quote abc)) while quote holds the
- * builtin?  Its argument reads no column, yet runs a lambda, so
- * expr_reads_no_column declines it.  The keyless split may still take the
- * aggregate as one value standing for each kept row: its inner select runs
- * the call as written, after from: and where:, so a filter that rebinds P
- * meanwhile is seen (#3370).  The binding is only looked at, never run or
- * kept.  A body reading a global, (fn [] g), keeps its route. */
+/* Is `e` a builtin count, first, last, min or max of a call (P) of a
+ * global helper that takes no argument and whose body is one literal
+ * symbol: (count (P0)) with P0 (fn [] 'abc), or (fn [] (quote abc)) while
+ * quote holds the builtin (#3370, #3551)?  Its argument reads no column,
+ * yet runs a lambda, so expr_reads_no_column declines it.  The keyless
+ * split may still take the aggregate as one value standing for each kept
+ * row: its inner select runs the call as written, after from: and where:,
+ * so a filter that rebinds P meanwhile is seen (#3370).  The binding is
+ * only looked at, never run or kept.  A body reading a global, (fn [] g),
+ * keeps its route. */
 static bool keyless_sym_helper_agg(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0], *a = es[1];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64)) return false;
     uint16_t op = resolve_agg_opcode(h->i64);
-    if (op != OP_COUNT && op != OP_FIRST && op != OP_MIN) return false;
+    if (op != OP_COUNT && op != OP_FIRST && op != OP_LAST && op != OP_MIN && op != OP_MAX) return false;
     if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len != 1) return false;
     ray_t* p = ((ray_t**)ray_data(a))[0];
     if (!p || p->type != -RAY_SYM || (p->attrs & ATTR_QUOTED) || query_head_bound(p->i64) ||
