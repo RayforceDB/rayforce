@@ -1,0 +1,56 @@
+;; @also-unfused
+;; #3562. A nested reduction is one value, even when it reads no column
+;; (a global or a literal vector). Beside a literal such as k: 7 the
+;; select is one row.
+(set n (table [v] (list [1 2 3 4])))
+(set e (table [v] (list (take [1] 0))))
+(set B [1])
+
+(value (select {r: (sum (+ 0 (sum B))) k: 7 from: n})) -- (list [4] [7])
+(value (select {r: (sum (sum B)) k: 7 from: n})) -- (list [4] [7])
+(value (select {r: (sum (sum [1])) k: 7 from: n})) -- (list [4] [7])
+(value (select {r: (sum (first B)) k: 7 from: n})) -- (list [4] [7])
+(value (select {r: (max (sum B)) k: 7 from: n})) -- (list [1] [7])
+(value (select {r: (max (sum B)) k: 7 from: n where: (> v 1)})) -- (list [1] [7])
+(value (select {r: (sum (neg (sum 1))) k: 7 from: n})) -- (list [-4] [7])
+(value (select {r: (med (sum B)) k: 7 from: n})) -- (list [1.0] [7])
+(value (select {r: (sum (med B)) k: 7 from: n})) -- (list [4.0] [7])
+(value (select {r: (min (sum B)) k: 7 from: n})) -- (list [1] [7])
+(value (select {r: (sum (sum B)) k: 7 j: (+ 1 2) from: n})) -- (list [4] [7] [3])
+(value (select {r: (sum (sum B)) k: 7 from: e})) -- (list [0] [7])
+
+;; Under a where: the reductions read the kept rows; none kept is one row.
+(value (select {r: (sum (+ 0 (sum B))) k: 7 from: n where: (> v 1)})) -- (list [3] [7])
+(value (select {r: (sum (sum B)) k: 7 from: n where: (> v 1)})) -- (list [3] [7])
+(value (select {r: (sum (sum [1])) k: 7 from: n where: (> v 1)})) -- (list [3] [7])
+(value (select {r: (sum (first B)) k: 7 from: n where: (> v 1)})) -- (list [3] [7])
+(value (select {r: (sum (+ 0 (sum B))) k: 7 from: n where: (> v 9)})) -- (list [0] [7])
+(value (select {r: (sum (sum B)) k: 7 from: n where: (> v 9)})) -- (list [0] [7])
+(value (select {r: (sum (sum [1])) k: 7 from: n where: (> v 9)})) -- (list [0] [7])
+(value (select {r: (sum (first B)) k: 7 from: n where: (> v 9)})) -- (list [0] [7])
+
+;; The same as alone, where the shape was already one row.
+(value (select {r: (sum (sum B)) from: n})) -- (list [4])
+(value (select {r: (sum (sum B)) from: n where: (> v 9)})) -- (list [0])
+
+;; In the body of a lambda written in place, alone too.
+(value (select {r: ((fn [] (sum (sum [1])))) from: n})) -- (list [1])
+(value (select {r: ((fn [] (sum (sum [1])))) k: 7 from: n})) -- (list [1] [7])
+
+;; Beside a row output the select keeps its rows, as before.
+(value (select {r: (sum (sum B)) w: v from: n})) -- (list [16 16 16 16] [1 2 3 4])
+(value (select {r: (sum (sum B)) w: v from: n where: (> v 2)})) -- (list [4 4] [3 4])
+
+;; One reduction of a constant, with none inside, keeps its rows (#2552,
+;; #2742).
+(set c 5)
+(set hg (fn [x] (count c)))
+(value (select {r: (hg v) from: n})) -- (list [1 1 1 1])
+(at (select {a: 7 r: (sum (as 'F64 a)) from: n}) 'r) -- [7.0 7.0 7.0 7.0]
+
+;; Literals alone reduce nothing and keep one row per input row.
+(value (select {k: 7 from: n})) -- (list [7 7 7 7])
+(value (select {k: 7 j: (+ 1 2) from: n})) -- (list [7 7 7 7] [3 3 3 3])
+(value (select {k: 7 from: n where: (> v 2)})) -- (list [7 7])
+(count (select {k: 7 from: n where: (> v 9)})) -- 0
+(count (select {k: 7 from: e})) -- 0

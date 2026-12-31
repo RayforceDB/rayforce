@@ -4068,6 +4068,7 @@ static test_result_t test_traverse_oom_paths(void) {
         ray_op_t* dfs_op = NULL, *rw = NULL, *wco = NULL;
         ray_op_t* dj    = NULL, *mst_op = NULL, *as_op = NULL, *ks = NULL;
         ray_op_t* dj_cut = NULL;   /* a bound that cuts: the layered search */
+        ray_op_t* as_cut = NULL;   /* A* that the bound cuts (#3517) */
         if (g) {
             pr  = ray_pagerank(g, rel, 5, 0.85);
             cc  = ray_connected_comp(g, rel);
@@ -4145,9 +4146,12 @@ static test_result_t test_traverse_oom_paths(void) {
                 if (oom_node_props) {
                     ray_op_t* as_s = ray_const_i64(g, 0);
                     ray_op_t* as_d = ray_const_i64(g, 4);
-                    if (as_s && as_d)
+                    if (as_s && as_d) {
                         as_op = ray_astar(g, as_s, as_d, wrel, "weight",
                                          "lat", "lon", oom_node_props, 10);
+                        as_cut = ray_astar(g, as_s, as_d, wrel, "weight",
+                                          "lat", "lon", oom_node_props, 2);
+                    }
                 }
                 ray_op_t* ks_s = ray_const_i64(g, 0);
                 ray_op_t* ks_d = ray_const_i64(g, 4);
@@ -4220,6 +4224,7 @@ static test_result_t test_traverse_oom_paths(void) {
             if (mst_op) { ray_t* r = ray_execute(g, mst_op); if (r) ray_release(r); }
             /* exec_astar OOM: dist[]+visited[]+depth[]+heap[] */
             if (as_op)  { ray_t* r = ray_execute(g, as_op);  if (r) ray_release(r); }
+            if (as_cut) { ray_t* r = ray_execute(g, as_cut); if (r) ray_release(r); }
             /* exec_k_shortest OOM: many scratch arrays */
             if (ks)     { ray_t* r = ray_execute(g, ks);     if (r) ray_release(r); }
 
@@ -7596,6 +7601,329 @@ static test_result_t test_dijkstra_hop_bound_oom(void) {
 #undef HB_TABLE_ALLOCS
 
 /* --------------------------------------------------------------------------
+ * Hop-bounded A* (#3517): the cheapest route to the target that fits
+ * max_depth.  A* keeps one cost per node as Dijkstra did before #3472; a
+ * node at the bound with an edge that would lower a cost hands the search
+ * to the layered one.  A search the bound does not cut is unchanged.
+ * -------------------------------------------------------------------------- */
+
+/* Node props for A*: n nodes at (lat[v], lon[v]); NULL lat: all at the
+ * origin, so the heuristic is 0.  Built before a test arms a failure. */
+static ray_t* hba_props(int64_t n, const double* lat, const double* lon) {
+    ray_t* latv = ray_vec_new(RAY_F64, n);
+    ray_t* lonv = ray_vec_new(RAY_F64, n);
+    for (int64_t i = 0; i < n; i++) {
+        ((double*)ray_data(latv))[i] = lat ? lat[i] : 0.0;
+        ((double*)ray_data(lonv))[i] = lon ? lon[i] : 0.0;
+    }
+    latv->len = n; lonv->len = n;
+    ray_t* np = ray_table_new(2);
+    np = ray_table_add_col(np, ray_sym_intern("lat", 3), latv);
+    ray_release(latv);
+    np = ray_table_add_col(np, ray_sym_intern("lon", 3), lonv);
+    ray_release(lonv);
+    return np;
+}
+
+/* Run A* from src to dst over the node props np. */
+static ray_t* hba_run(ray_rel_t* rel, ray_t* np, int64_t src, int64_t dst, uint8_t max_depth) {
+    ray_graph_t* g = ray_graph_new(NULL);
+    if (!g) return NULL;
+    ray_op_t* s = ray_const_i64(g, src);
+    ray_op_t* d = ray_const_i64(g, dst);
+    ray_op_t* op = s && d ? ray_astar(g, s, d, rel, "weight", "lat", "lon", np, max_depth) : NULL;
+    ray_t* r = op ? ray_execute(g, op) : NULL;
+    ray_graph_free(g);
+    return r;
+}
+
+/* The issue's graph: 0->1 (1), 1->2 (1), 0->2 (5), 2->3 (1), and 0->3 (10)
+ * or not.  Bound 2: 3 at 6.0 in 2 hops (base: missing, or 10.0 at depth 1).
+ * Bound 3 does not cut: every row as on the base.  Coordinates whose
+ * distance to 3 is at most the cost to it, and all at the origin. */
+static test_result_t test_astar_hop_bound_issue(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    int64_t se[] = {0, 1, 0, 2, 0};
+    int64_t de[] = {1, 2, 2, 3, 3};
+    double  wt[] = {1.0, 1.0, 5.0, 1.0, 10.0};
+    double lat[] = {0.0, 0.5, 1.0, 1.5};
+    double lon[] = {0.0, 0.0, 0.0, 0.0};
+    for (int drop = 0; drop < 2; drop++) {   /* drop: without the 0->3 edge */
+        for (int h = 0; h < 2; h++) {
+            ray_t* edges;
+            ray_rel_t* rel = make_weighted_rel(se, de, wt, drop ? 4 : 5, 4, &edges);
+            TEST_ASSERT_NOT_NULL(rel);
+            /* bound 2: the fallback, every node at its cheapest bounded
+             * cost and fewest hops; bound 3: the base's rows */
+            struct { uint8_t k; double d[4]; int64_t hops[4]; } c[] = {
+                { 2, { 0.0, 1.0, 2.0, 6.0 }, { 0, 1, 2, 2 } },
+                { 3, { 0.0, 1.0, 2.0, 3.0 }, { 0, 1, 2, 3 } },
+            };
+            for (size_t i = 0; i < sizeof c / sizeof c[0]; i++) {
+                ray_t* np = hba_props(4, h ? lat : NULL, h ? lon : NULL);
+                ray_t* r = hba_run(rel, np, 0, 3, c[i].k);
+                ray_release(np);
+                TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "drop=%d h=%d k=%d: no table", drop, h, c[i].k);
+                int64_t rows = ray_table_nrows(r);
+                for (int64_t v = 0; v < 4; v++) {
+                    double d = 0; int64_t hd = -1;
+                    bool found = hb_row(r, v, &d, &hd);
+                    if (!found || d != c[i].d[v] || hd != c[i].hops[v]) {
+                        ray_release(r);
+                        FAILF("drop=%d h=%d k=%d: node %lld %s at %g, depth %lld; want %g, depth %lld",
+                              drop, h, c[i].k, (long long)v, found ? "found" : "missing", d,
+                              (long long)hd, c[i].d[v], (long long)c[i].hops[v]);
+                    }
+                }
+                ray_release(r);
+                TEST_ASSERT_FMT(rows == 4, "drop=%d h=%d k=%d: %lld rows", drop, h, c[i].k,
+                                (long long)rows);
+            }
+            ray_rel_free(rel);
+            ray_release(edges);
+        }
+    }
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* A* finds 0->1->2->3 before the equally cheap 0->4->3. At bound 3,
+ * expanding 5 would reach 6, so the layered search takes over. The target
+ * still costs 10, but its depth changes and node 8 now has a row. */
+static test_result_t test_astar_hop_bound_tie(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    int64_t se[] = {0, 1, 2, 0, 4, 2, 5,  0, 7};
+    int64_t de[] = {1, 2, 3, 4, 3, 5, 6,  7, 8};
+    double  wt[] = {1, 1, 8, 6, 4, 1, 1, 11, 1};
+    ray_t* edges;
+    ray_rel_t* rel = make_weighted_rel(se, de, wt, 9, 9, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    ray_t* np = hba_props(9, NULL, NULL);
+    for (int k = 4; k >= 3; k--) {
+        ray_t* r = hba_run(rel, np, 0, 3, (uint8_t)k);
+        TEST_ASSERT_TRUE(r && !RAY_IS_ERR(r));
+        double d;
+        int64_t h;
+        TEST_ASSERT_TRUE(hb_row(r, 3, &d, &h) && d == 10 && h == k - 1);
+        TEST_ASSERT_TRUE(hb_row(r, 7, &d, &h) && d == 11 && h == 1);
+        TEST_ASSERT_TRUE(hb_row(r, 6, &d, &h) == (k == 4));
+        bool extra = hb_row(r, 8, &d, &h);
+        TEST_ASSERT_TRUE(k == 4 ? !extra : extra && d == 12 && h == 2);
+        ray_release(r);
+    }
+    ray_release(np);
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+
+/* Random small graphs (as test_dijkstra_hop_bound_oracle) against an
+ * exact-hop brute force, the heuristic 0: the target's row is its cheapest
+ * cost within K hops (absent when none fits), at most K hops; every other
+ * row the cost of a route that fits the bound. */
+#define HBA_MAXN 8
+static test_result_t test_astar_hop_bound_oracle(void) {
+    ray_heap_init();
+    (void)ray_sym_init();
+    static const double wv[] = { 0.0, 0.0, 1.0, 2.0, 3.0, 0.5, 5.0, 8.0 };
+    uint64_t seed = 0x3517u;
+    int64_t checked = 0, cut_like = 0;
+    for (int trial = 0; trial < 600; trial++) {
+#define HBA_RND() (seed = seed * 6364136223846793005ULL + 1442695040888963407ULL, (int64_t)(seed >> 33))
+        int64_t n = 2 + HBA_RND() % (HBA_MAXN - 1);
+        int64_t m = HBA_RND() % (3 * n + 1);
+        int64_t se[3 * HBA_MAXN + 1], de[3 * HBA_MAXN + 1];
+        double wt[3 * HBA_MAXN + 1];
+        for (int64_t i = 0; i < m; i++) {
+            se[i] = HBA_RND() % n;
+            de[i] = HBA_RND() % n;
+            wt[i] = wv[HBA_RND() % 8];
+        }
+        int64_t src = HBA_RND() % n;
+#undef HBA_RND
+        ray_t* edges;
+        ray_rel_t* rel = make_weighted_rel(se, de, wt, m, n, &edges);
+        TEST_ASSERT_NOT_NULL(rel);
+        double e[5][HBA_MAXN];
+        for (int64_t v = 0; v < n; v++) e[0][v] = INFINITY;
+        e[0][src] = 0.0;
+        for (int k = 1; k <= 4; k++) {
+            for (int64_t v = 0; v < n; v++) e[k][v] = INFINITY;
+            for (int64_t i = 0; i < m; i++) {
+                double c = e[k - 1][se[i]] + wt[i];
+                if (c < e[k][de[i]]) e[k][de[i]] = c;
+            }
+        }
+        for (int K = 1; K <= 3; K++) {
+            /* within[k][v]: the cheapest cost of at most k hops */
+            double within[5][HBA_MAXN];
+            for (int64_t v = 0; v < n; v++) {
+                within[0][v] = e[0][v];
+                for (int k = 1; k <= 4; k++)
+                    within[k][v] = e[k][v] < within[k - 1][v] ? e[k][v] : within[k - 1][v];
+            }
+            for (int64_t t = 0; t < n; t++) {
+                if (within[K][t] > within[4][t]) cut_like++;
+                ray_t* np = hba_props(n, NULL, NULL);
+                ray_t* r = hba_run(rel, np, src, t, (uint8_t)K);
+                ray_release(np);
+                TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "trial %d K=%d dst=%lld: no table",
+                                trial, K, (long long)t);
+                int64_t bad = -1;
+                for (int64_t v = 0; v < n && bad < 0; v++) {
+                    double d = 0; int64_t h = -1;
+                    bool found = hb_row(r, v, &d, &h);
+                    if (v == t) {
+                        bool want = within[K][t] < INFINITY;
+                        if (found != want || (want && (d != within[K][t] || h > K))) bad = v;
+                    } else if (found && (h < 0 || h > K || !(d >= within[h][v]))) {
+                        bad = v;
+                    }
+                }
+                double d = 0; int64_t h = -1;
+                bool found = hb_row(r, bad < 0 ? t : bad, &d, &h);
+                ray_release(r);
+                TEST_ASSERT_FMT(bad < 0,
+                                "trial %d n=%lld m=%lld src=%lld K=%d dst=%lld: node %lld %s %g depth %lld, best within K %g",
+                                trial, (long long)n, (long long)m, (long long)src, K, (long long)t,
+                                (long long)bad, found ? "at" : "missing", d, (long long)h,
+                                within[K][bad]);
+                checked++;
+            }
+        }
+        ray_rel_free(rel);
+        ray_release(edges);
+    }
+    TEST_ASSERT_FMT(cut_like > 50, "only %lld bound-limited targets", (long long)cut_like);
+    TEST_ASSERT_TRUE(checked > 5000);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+}
+#undef HBA_MAXN
+
+/* The answer of A* from 0 to n-1 on hb_chain(n), whose node 255 sits at
+ * the default bound with an edge left, so the layered search answers:
+ * without the shortcut the 256 nodes within the bound and no target; with
+ * it those and the target at 1e6 in 1 hop. */
+static bool hba_chain_ok(ray_t* r, bool shortcut, int64_t n) {
+    if (!r || RAY_IS_ERR(r)) return false;
+    double d; int64_t h;
+    if (ray_table_nrows(r) != 256 + shortcut) return false;
+    if (!hb_row(r, 255, &d, &h) || d != 255.0 || h != 255 || hb_row(r, 256, &d, &h)) return false;
+    return shortcut ? hb_row(r, n - 1, &d, &h) && d == 1e6 && h == 1 : !hb_row(r, n - 1, &d, &h);
+}
+
+/* A cancel at each poll in turn of a run that takes the layered search
+ * gives `cancel` and leaves no block behind; past the last one the answer
+ * comes. */
+static test_result_t test_astar_hop_bound_cancel(void) {
+#ifndef DEBUG
+    SKIP("the cancel-at-poll seam is DEBUG only");
+#else
+    ray_heap_init();
+    (void)ray_sym_init();
+    int64_t n = 20000;
+    for (int sc = 0; sc < 2; sc++) {
+        ray_t* edges;
+        ray_rel_t* rel = hb_chain(n, sc, &edges);
+        TEST_ASSERT_NOT_NULL(rel);
+        ray_t* np = hba_props(n, NULL, NULL);
+        uint32_t k = 1;
+        for (;; k++) {
+            TEST_ASSERT_FMT(k < 1000, "shortcut %d: more than 1000 polls", sc);
+            ray_heap_gc();
+            ray_mem_stats_t st0; ray_mem_stats(&st0);
+            ray_test_cancel_at_poll(k);
+            ray_t* r = hba_run(rel, np, 0, n - 1, 255);
+            ray_test_cancel_at_poll(0);
+            bool interrupted = ray_interrupted();
+            ray_clear_interrupt();
+            if (!interrupted) {
+                bool ok = hba_chain_ok(r, sc, n);
+                if (r && !RAY_IS_ERR(r)) ray_release(r); else if (r) ray_error_free(r);
+                TEST_ASSERT_FMT(ok, "shortcut %d: wrong answer after %u cancelled runs", sc, k - 1);
+                break;
+            }
+            bool is_cancel = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "cancel") == 0;
+            if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+            TEST_ASSERT_FMT(is_cancel, "shortcut %d, cancel at poll %u: no cancel", sc, k);
+            ray_heap_gc();
+            ray_mem_stats_t st; ray_mem_stats(&st);
+            int64_t live = ((int64_t)st.alloc_count - (int64_t)st.free_count) -
+                           ((int64_t)st0.alloc_count - (int64_t)st0.free_count);
+            TEST_ASSERT_FMT(live <= 0, "shortcut %d, cancel at poll %u: %lld blocks left",
+                            sc, k, (long long)live);
+        }
+        /* a layer per hop, and the reset before them */
+        TEST_ASSERT_FMT(k > 255, "shortcut %d: only %u polls", sc, k - 1);
+        ray_release(np);
+        ray_rel_free(rel);
+        ray_release(edges);
+    }
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+#endif
+}
+
+/* Fail each scratch allocation in exec_astar, including the fallback's
+ * next[]. Build the plan first so a plan failure cannot mask a missing
+ * oom error from the search. */
+static test_result_t test_astar_hop_bound_oom(void) {
+#ifndef DEBUG
+    SKIP("the allocation-failure seam is DEBUG only");
+#else
+    ray_heap_init();
+    (void)ray_sym_init();
+    /* At n = 32000, dist and depth each nearly fill a 256 KiB block,
+     * visited needs a separate 64 KiB block, and heap nearly fills a
+     * 512 KiB block. So next is the fifth backing allocation. */
+    int64_t n = 32000;
+    ray_t* edges;
+    ray_rel_t* rel = hb_chain(n, true, &edges);
+    TEST_ASSERT_NOT_NULL(rel);
+    ray_t* np = hba_props(n, NULL, NULL);
+    ray_graph_t* g = ray_graph_new(NULL);
+    TEST_ASSERT_NOT_NULL(g);
+    ray_op_t* s = ray_const_i64(g, 0);
+    ray_op_t* d = ray_const_i64(g, n - 1);
+    ray_op_t* op = ray_astar(g, s, d, rel, "weight", "lat", "lon", np, 255);
+    TEST_ASSERT_NOT_NULL(op);
+    ray_t* src = ray_i64(0);
+    ray_t* dst = ray_i64(n - 1);
+    for (int nth = 1; nth <= 5; nth++) {
+        ray_heap_gc();
+        ray_mem_stats_t st0; ray_mem_stats(&st0);
+        ray_alloc_fail_set_for_test(nth, 1);
+        ray_t* r = exec_astar(g, op, src, dst);
+        ray_alloc_fail_set_for_test(0, 0);
+        bool oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
+        if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+        TEST_ASSERT_FMT(oom, "scratch allocation %d: expected oom", nth);
+        ray_heap_gc();
+        ray_mem_stats_t st; ray_mem_stats(&st);
+        TEST_ASSERT_FMT(st.alloc_count - st0.alloc_count == st.free_count - st0.free_count,
+                        "scratch allocation %d: leaked blocks", nth);
+    }
+    ray_release(src);
+    ray_release(dst);
+    ray_graph_free(g);
+    ray_release(np);
+    ray_rel_free(rel);
+    ray_release(edges);
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+#endif
+}
+
+/* --------------------------------------------------------------------------
  * Suite
  * -------------------------------------------------------------------------- */
 
@@ -7742,5 +8070,10 @@ const test_entry_t traverse_entries[] = {
     { "traverse/dijkstra_hop_bound_oracle",   test_dijkstra_hop_bound_oracle,      NULL, NULL },
     { "traverse/dijkstra_hop_bound_cancel",   test_dijkstra_hop_bound_cancel,      NULL, NULL },
     { "traverse/dijkstra_hop_bound_oom",      test_dijkstra_hop_bound_oom,         NULL, NULL },
+    { "traverse/astar_hop_bound_issue",       test_astar_hop_bound_issue,          NULL, NULL },
+    { "traverse/astar_hop_bound_tie",         test_astar_hop_bound_tie,            NULL, NULL },
+    { "traverse/astar_hop_bound_oracle",      test_astar_hop_bound_oracle,         NULL, NULL },
+    { "traverse/astar_hop_bound_cancel",      test_astar_hop_bound_cancel,         NULL, NULL },
+    { "traverse/astar_hop_bound_oom",         test_astar_hop_bound_oom,            NULL, NULL },
     { NULL, NULL, NULL, NULL },
 };

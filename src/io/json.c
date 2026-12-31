@@ -53,6 +53,7 @@
 #include "core/numparse.h"     /* ray_parse_f64, ray_strtod_c, ray_snprintf_c */
 #include "table/sym.h"
 #include "vec/vec.h"         /* ray_vec_append_unmarked */
+#include "vec/atom.h"        /* ray_str_take_raw */
 #include "core/platform.h"   /* ray_stack_short: the depth guard */
 #include <math.h>
 #include <stdarg.h>
@@ -1844,8 +1845,9 @@ ray_t* ray_json_format_fn(ray_t* v) {
     ray_dup_root(&w.dup, x, false);
     bool ok = jw_value(&w, x);
     ray_dup_end(&w.dup);
-    ray_t* out = ok ? ray_str(w.p ? w.p : "", w.len) : (w.err ? w.err : ray_error("oom", NULL));
     if (ok && w.err) ray_release(w.err);
+    if (RAY_LIKELY(ok && w.p)) return ray_str_take_raw(w.p, w.len);   /* takes the buffer */
+    ray_t* out = ok ? ray_str("", 0) : (w.err ? w.err : ray_error("oom", NULL));
     if (w.p) ray_free_raw(w.p);
     return out;
 }

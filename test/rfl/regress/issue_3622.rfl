@@ -1,0 +1,74 @@
+;; #3622 — without by:, an output that is itself a `let` whose value reads the
+;; rows was read row by row: (let z (sum i)) gave each row's cell, where the
+;; direct call gives 9, update [9 9 9 9] and by: one sum per group.  Its name
+;; is seen by nothing else, so the output is now its value written bare.
+(set T (table [i s] (list [3 1 4 1] ['p 'q 'p 'q])))
+(at (select {r: (let z (sum i)) from: T}) 'r) -- [9]
+(at (select {r: (let z (count i)) from: T}) 'r) -- [4]
+(try (select {r: (let z (sum s)) from: T}) (fn [e] (at e 'code))) -- 'type
+(try (sum ['p 'q 'p 'q]) (fn [e] (at e 'code))) -- 'type
+(at (select {r: (let z (first s)) from: T}) 'r) -- ['p]
+(at (select {r: (let z (+ i (sum i))) from: T}) 'r) -- [12 10 13 10]
+(at (select {r: (let z (+ i 1)) from: T}) 'r) -- [4 2 5 2]
+(at (select {r: (let z (let y (sum i))) from: T}) 'r) -- [9]
+;; where:, beside a literal and beside an aggregate
+(at (select {r: (let z (sum i)) from: T where: (> i 1)}) 'r) -- [7]
+(at (select {r: (let z (sum i)) from: T where: (> i 100)}) 'r) -- [0]
+(at (select {r: (let z (+ (sum i) (count s))) from: T where: (> i 1)}) 'r) -- [9]
+(value (select {r: (let z (sum i)) k: 7 from: T})) -- (list [9] [7])
+(value (select {r: (let z (sum i)) c: (sum i) from: T})) -- (list [9] [9])
+(value (select {r: (let z (sum i)) k: 7 from: T where: (> i 1)})) -- (list [7] [7])
+;; a helper with an effect in the value runs as often as in the bare output:
+;; once (hv and he over a literal ran once a row before)
+(set n 0)
+(set he (fn [x] (set n (+ n 1)) (sum x)))
+(set hv (fn [x] (set n (+ n 1)) x))
+(at (select {r: (let z (he i)) from: T}) 'r) -- [9]
+n -- 1
+(set n 0)
+(at (select {r: (let z (hv i)) from: T}) 'r) -- [3 1 4 1]
+n -- 1
+(set n 0)
+(at (select {r: (let z (he [1 2])) from: T}) 'r) -- [3]
+n -- 1
+(set n 0)
+(at (select {r: (let z (do (set n (+ n 1)) (sum i))) from: T}) 'r) -- [9]
+n -- 1
+;; a value the bare output reads a row at a time is read so in the let too:
+;; a quoted column, enlist and list, type, take
+(at (select {r: (let z 'i) from: T}) 'r) -- [3 1 4 1]
+(at (select {r: (let z (enlist i)) from: T}) 'r) -- (list [3] [1] [4] [1])
+(at (select {r: (let z (list i)) from: T}) 'r) -- (list [3] [1] [4] [1])
+(at (select {r: (let z (type i)) from: T}) 'r) -- (at (select {r: (type i) from: T}) 'r)
+(at (select {r: (let z (enlist i i)) from: T}) 'r) -- (at (select {r: (enlist i i) from: T}) 'r)
+(at (select {r: (let z (raze (list i i))) from: T}) 'r) -- (at (select {r: (raze (list i i)) from: T}) 'r)
+(at (select {r: (let z (take 2 i)) from: T}) 'r) -- (at (select {r: (take 2 i) from: T}) 'r)
+(value (select {r: (let z (enlist i)) k: 7 from: T})) -- (value (select {r: (enlist i) k: 7 from: T}))
+;; and one read whole as the bare output reads it
+(at (select {r: (let z (enlist (sum i))) from: T}) 'r) -- (at (select {r: (enlist (sum i)) from: T}) 'r)
+(at (select {r: (let z (count (enlist i))) from: T}) 'r) -- [4]
+(at (select {r: (let z (sums i)) from: T}) 'r) -- [3 4 8 9]
+(at (select {r: (let z (til (count i))) from: T}) 'r) -- [0 1 2 3]
+(at (select {r: (let i (+ i 1)) from: T}) 'r) -- [4 2 5 2]
+;; two such outputs, and a from: written in place, run once
+(value (select {a: (let z (sum i)) b: (let y (count s)) from: T})) -- (list [9] [4])
+(at (select {r: (let z (sum i)) from: (take T 3)}) 'r) -- [8]
+(set n 0)
+(at (select {r: (let z (sum i)) from: (do (set n (+ n 1)) T)}) 'r) -- [9]
+n -- 1
+;; unchanged: a let of no column keeps its reading, one row each (the bare
+;; (sum [1 2]) gives [3]: a separate question)
+(at (select {r: (let z 1) from: T}) 'r) -- [1 1 1 1]
+(at (select {r: (let z (+ 1 2)) from: T}) 'r) -- [3 3 3 3]
+(at (select {r: (let z (sum [1 2])) from: T}) 'r) -- [3 3 3 3]
+(value (select {r: (let z (sum [1 2])) k: 7 from: T})) -- (list [3 3 3 3] [7 7 7 7])
+;; unchanged: a let as an if's condition, a four-element
+;; let, a do holding a let, update, by:
+(at (select {r: (do (let z (sum i)) z) from: T}) 'r) -- [9 9 9 9]
+(at (select {r: (if (let z (> i 1)) 1 0) from: T}) 'r) -- [1 0 1 0]
+(at (select {r: (let z (sum i) 2) from: T}) 'r) -- [2 2 2 2]
+(at (update {r: (let z (sum i)) from: T}) 'r) -- [9 9 9 9]
+(value (select {r: (let z (sum i)) from: T by: s})) -- (list ['p 'q] [7 2])
+;; unchanged: a do binding nothing keeps its per-row reading (#2062)
+(set k 0)
+(at (select {r: (do (set k (+ k 1)) i) from: T}) 'r) -- [3 1 4 1]

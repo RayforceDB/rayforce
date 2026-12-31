@@ -279,9 +279,19 @@ Only the plain, unquoted name binds this way:
   aggregate then reads the local. For groups of sizes two and one, a
   three-element local follows the rows and gives counts `[2 1]`. On four
   rows that same local is independent and gives 3 per group.
-  This exception is for aggregate arguments,
-  not grouped projections: a colliding local does not make `q: my` or
-  `q: (+ my 1)` a supported grouped alias.
+  This exception is for aggregate arguments only. Outside an aggregate, a
+  grouped output reads the earlier output, as it does without `by:`.
+  With `v = [1 2 3 4]`, `g = [1 0 1 0]`, `my: (sum v)` and `by: g`,
+  `q: my`, `q: (+ my 1)`, `q: (+ (sum v) my)`, a helper's `q: (f my)` and
+  an inline `q: ((fn [x] (+ x 1)) my)` give the same result as with the
+  local renamed: `[4 6]`, `[5 7]`, `[8 12]` and `[5 7]`. An inline
+  closure that captures `my`, `q: ((fn [] (+ my 1)))`, also reads the
+  output. A builtin that takes its argument whole, such as `(take my 2)`,
+  still reads the local, and a local still hides a source column or a key.
+  Before [#3613](https://github.com/RayforceDB/rayforce/issues/3613),
+  `q: my` and `q: (+ my 1)` raised `domain`. With a local `my = 5`,
+  `(+ (sum v) my)` gave `[9 11]` and the helper forms gave `[6 6]`.
+  To keep reading the local, give it another name, as in `(+ (sum v) zz)`.
 
 ```lisp
 (set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))
@@ -958,10 +968,16 @@ inner arm, and the outer `if` sends that row to its else arm, so `c` is
 unchanged. Under a call that moves or combines rows the inner `if` is read
 for all rows, since a row that takes the arm may show another row's value:
 `(if (> (reverse n) 1) (reverse (if (> n 2) (do (set c (+ c 1)) 1) 0)) 5)`
-gives `[1 0 5]` and adds 1 to `c`. An effect in the inner condition keeps the
-reading it had. A call that raises `length` over such an `if` has run its
-effect once. Over an empty table, or a `where:` that keeps no row, neither
-arm runs, also when the condition is one value, `(> (reverse V) 1)` with `V`
+gives `[1 0 5]` and adds 1 to `c`. An effect in the inner condition runs the
+same way, once when a row that takes the outer arm reaches it and not at all
+when none does: `(if (> (reverse n) 1) (if (do (set c (+ c 1)) (> n 1)) 1 0)
+5)` gives `[0 1 5]` and adds 1 to `c` in both verbs, where the `update` gave
+`[5 1 1]` and added 2, and with `(> (reverse n) 9)`, or over no rows, `c` is
+unchanged, where the `select` added 1
+([#3643](https://github.com/RayforceDB/rayforce/issues/3643)). An effect in
+the outer `if`'s own condition keeps the reading it had. A call that raises
+`length` over such an `if` has run its effect once. Over an empty table, or
+a `where:` that keeps no row, neither arm runs, also when the condition is one value, `(> (reverse V) 1)` with `V`
 `[3]`, and
 `(update {r: (if (> (reverse n) 1) (do (set c 1) (* f 3.0)) (+ f 1.0)) from:
 E})` is an empty `F64` column. When every arm has an effect and no row takes
@@ -3232,6 +3248,21 @@ is an output on its own is not changed here, so over a collection computed
 from a column, `(scan F (scan F (+ v 0)))`, it is still scanned per row and
 raises `type`. Under `by:` each group is scanned as before.
 
+A reduction over an inner reduction of `map` or `pmap` of one collection,
+or of `scan`, `scan-left` or `scan-right` with or without an initial value,
+whose callback is a lambda written in place and whose collection is a
+column's name (not a `STR` or `LIST` column) is read once over the kept
+rows, as with a named callback and beside `k: 7`. With `v` `[1 2 3]`,
+`(sum (min (map (fn [x] (+ x 1)) v)))` is `6`, `(sum (min (scan (fn [a b]
+(+ a b)) v)))` is `3`, and over a DATE column `d` of `[2024.01.01
+2024.01.02]`, `(avg (min (map (fn [x] (+ x 1)) d)))` is `8767.0`. Over no
+rows the answer is the named callback's: `[0]` for the `map` above. Without
+`by:` and without a literal beside it, each row's cell, an atom, was handed
+to the call, which raised `type: map: vec arg must be a list`
+([#3569](https://github.com/RayforceDB/rayforce/issues/3569)). A callback
+with an effect, `map` of several collections, and any other collection keep
+the reading they had.
+
 **Migration for `count (enlist v)` ([#3179](https://github.com/RayforceDB/rayforce/issues/3179)).**
 Without `by:`, `(count (enlist v))` as a `select` output beside a scalar
 or column, or as an `update` value, used to give `1`. It now counts kept
@@ -3247,7 +3278,10 @@ With `v` = `[1 2 3]`, `(count (enlist (enlist v)))` beside `k: 7` used to
 give `1`. It now gives `3`, just as it does alone or beside `m: (sum v)`,
 and `0` when no rows pass the filter. Use `(count (list v))` to count one
 outer item. A helper that wraps the count itself, such as
-`((fn [a] (count (enlist (enlist a)))) v)`, still gives `1`.
+`((fn [a] (count (enlist (enlist a)))) v)`, still gives `1`. Alone or
+beside another aggregate, such a chain is counted from the kept rows
+without building a list for each row, as a single `enlist` is
+([#3549](https://github.com/RayforceDB/rayforce/issues/3549)).
 
 An argument that reads no column follows one of two rules, depending on
 whether it is written as a value or computed.
@@ -3664,6 +3698,29 @@ A free singleton vector is a separate case. With
 `B` = `[1]`, `(sum (+ B (sum v)))` over `[1 2 3 4]` still gives `44`
 alone and `11` beside `k: 7`.
 
+A nested reduction, an aggregate with another aggregate in its argument,
+is one value even when it reads no column, as over a literal or a global
+vector. Beside outputs that are literals, such as `k: 7`, the select has
+one row ([#3562](https://github.com/RayforceDB/rayforce/issues/3562)).
+With `B` = `[1]` over `v` = `[1 2 3 4]`, `(sum (sum B))`,
+`(sum (+ 0 (sum B)))`, `(sum (sum [1]))` and `(sum (first B))` give `[4]`
+beside `[7]`, `[3]` under `where: (> v 1)` and `[0]` when no row is kept,
+as they do alone; `(max (sum B))` gives `[1]` and `(med (sum B))` `[1.0]`.
+The same nested reduction in the body of a lambda written in place is one
+row alone as well: `((fn [] (sum (sum [1]))))` gives `[1]`. An aggregate
+of one constant with no aggregate inside, such as `(count c)` in a helper
+or `(sum (as 'F64 a))` after `a: 7`, keeps its rows, and so does a select
+of literals alone, `{k: 7 from: t}`.
+
+**BREAKING CHANGE (#3562).** Beside a literal output, these nested
+reductions gave one row per kept row, the value repeated, and no row when
+none was kept: `(sum (sum B)) k: 7` gave `[4 4 4 4]` beside `[7 7 7 7]`,
+and `(sum (neg (sum 1))) k: 7` gave `[-4 -4 -4 -4]`. Alone, the same nested
+reduction in a lambda written in place, `{r: ((fn [] (sum (sum [1])))) from: t}`,
+gave `[1 1 1 1]` and gives `[1]`. To repeat the value on every row, take
+from the result, as `(take (at R 'r) (count t))` with `R` the select's
+table and no `where:`.
+
 **BREAKING CHANGE (#3351).** With `v` = `[1 2 3 4]` and `c` = `0`,
 adding `k: 7` or `w: v` now preserves the standalone sums below.
 With `where: (> v 2)`, only two rows contribute. Where the inner
@@ -3684,10 +3741,11 @@ The same operators follow the row-wise `enlist` rule below. For example,
 `2` even beside `k: 7`. For the previous `3`, write `(div (sum v) 3)`.
 
 Dropping the outer `sum` is not enough when the inner reduction is over
-a literal, because the result then changes height. Beside `k: 7`,
-`(sum (neg (sum 1)))` now gives `[-4 -4 -4 -4]` instead of
-`[-1 -1 -1 -1]`. Write `(neg 1)` for the previous rows, since
-`(neg (sum 1))` gives the single value `[-4]`. Similarly,
+a literal. Beside `k: 7`, `(sum (neg (sum 1)))` gave `[-1 -1 -1 -1]`
+before #3351 and gives the one row `[-4]` now (it gave `[-4 -4 -4 -4]`
+until [#3562](https://github.com/RayforceDB/rayforce/issues/3562)).
+Write `(neg 1)` for the `[-1 -1 -1 -1]` of before #3351; `(neg (sum 1))`
+gives `[-4]`, not `-1`. Similarly,
 `(sum (neg (+ (sum v) (sum 1))))` previously gave `[-11]`. Write
 `(neg (+ (sum v) 1))` to keep `[-11]`, since
 `(neg (+ (sum v) (sum 1)))` gives `[-14]`.
@@ -3890,6 +3948,23 @@ follows its own rules.
 `w: d`, these sums previously returned the first date or timestamp
 unchanged. For that value, drop the outer sum and write `(first d)`,
 `(+ 0 (first d))` or `(H (first d))`.
+
+A keyless aggregate of one value of a type it does not admit raises the
+same error in every layout
+([#3553](https://github.com/RayforceDB/rayforce/issues/3553)). With a
+SYM column `y`, `(sum (first y))` raises `type` (`select: aggregation
+does not admit input type SYM`) alone, beside `k: 7` and beside `w: v`,
+with the sibling first or last, with one kept row, with no kept rows and
+on an empty table. The same holds for a GUID or STR column. It also holds
+for `last`, `max` or `min` in place of `first`, and for `prod`, `avg`,
+`med`, `var` and `dev` in place of `sum`. `prod` also refuses a DATE,
+TIME, TIMESTAMP or TIMESPAN this way. Admitted values keep their answers:
+`(max (first y))` beside `k: 7` gives `a`.
+
+**BREAKING CHANGE (#3553).** Beside a literal like `k: 7` or a column like
+`w: v`, these outputs previously returned the symbol, GUID, string or
+time unchanged, or `0Nf` for `avg` over no rows. For that value, drop the
+outer aggregate and write `(first y)`.
 
 A boolean or duration literal between the reductions spreads like a
 number ([#3420](https://github.com/RayforceDB/rayforce/issues/3420)).
@@ -5282,6 +5357,15 @@ the result arms of an `if`. Comparisons, conditions and calls such as
 `(til (sum (E)))` keep their previous behavior. Previously the two arithmetic
 expressions gave `5` and `10` regardless of row count. For the old scalar result,
 compute `(* 2 (E))` outside the query if `E` needs no columns.
+Under arithmetic, `sum` admits the helper's atom as it does alone
+([#3560](https://github.com/RayforceDB/rayforce/issues/3560)). If `E`
+returns a `DATE`, `TIMESTAMP` or `0Nd`, `(+ 0 (sum (E)))` raises `type`
+(`select: aggregation does not admit input type DATE`) after its one call.
+This holds beside `k: 7` and over no kept rows, as bare `(sum (E))` raises,
+and also for a helper that reads a column, such as
+`(fn [] (do (set n (+ n 1)) (first d)))`. Previously the date came back
+unchanged. To get the date itself, call `(E)` outside the query, or use
+`(first (E))` in place of `(sum (E))`, which gives `[2024.01.01]`.
 
 The same holds when such a helper takes an aggregate of the kept rows as an
 argument ([#3348](https://github.com/RayforceDB/rayforce/issues/3348)): in
@@ -5571,15 +5655,18 @@ with a quoted symbol such as `(== (first (P0)) 'abc)`. Over the same `v`,
 `where:` keeping two rows, `0` when no rows remain or on an empty table.
 With `(set b 'abc)`, `(count b)` is still `1`, also in the same `select`:
 `{r: (+ (count (P0)) (count b)) k: 7 from: t}` gives `[5]` and `[7]`.
-`(first (P0))` and `(min (P0))` give the symbol `abc`, even when a column, an
-earlier output or a lambda is named `abc`, and a null symbol when no rows
-remain. The call runs once, after `from:` and `where:`, and no symbol is
-spread over the kept rows. A filter that rebinds `P0` is seen: its new value
+`(first (P0))`, `(last (P0))`, `(min (P0))` and `(max (P0))` give the
+symbol `abc`, even when a column, an earlier output or a lambda is named
+`abc`, and a null symbol when no rows remain. The call runs once, after
+`from:` and `where:`, and no symbol is spread over the kept rows. A filter that rebinds `P0` is seen: its new value
 is reduced as the aggregate alone reduces it, and its error is raised. A body
 reading a global, such as `(fn [] g)`, keeps its route, and so does an output
 beside a source column, `r: (count (P0)) k: v`. Until 2026-12, beside `k: 7` or
 under arithmetic, `(count (P0))` gave `[1 1 1 1]`, `(first (P0))` gave
-`[abc abc abc abc]` and no kept row gave no row. For that per-row value,
+`[abc abc abc abc]` and no kept row gave no row. So did `(last (P0))` and
+`(max (P0))` ([#3551](https://github.com/RayforceDB/rayforce/issues/3551)):
+`{r: (last (P0)) k: 7 from: t}` gave `[abc abc abc abc]` and `[7 7 7 7]`,
+and now gives `[abc]` and `[7]`. For that per-row value,
 write `r: (P0) k: 7` for the symbol or `r: 1 k: 7` for the count, and
 `r: (== (P0) 'abc)` for the per-row comparison.
 
@@ -5645,6 +5732,16 @@ ran once, and its atom counted only once (`1`, and `(count (ST v))` with
 `ST` giving `"ab"` counted the text's `2`). To keep one call per row, map
 the helper explicitly: `(sum (map E1 v))` is `20` after four calls, and
 `(sum (map F v))` is `10`, on every route.
+
+The same holds when the aggregate is an operand of arithmetic that keeps a
+value per row, such as `(+ v (prod (K v)))`
+([#3557](https://github.com/RayforceDB/rayforce/issues/3557)). With `K`
+written `(fn [x] (do (set n (+ n 1)) 5))` and `v` = `[1 2 3 4]`, it gives
+`[626 627 628 629]` after one call, as `update` and the pure `(fn [x] 5)`
+do. `(+ v (sum (K v)))` gives `[21 22 23 24]`, and `(+ v (count (K v)))`
+gives `[5 6 7 8]`. Until 2026-12 the atom counted once there, giving
+`[6 7 8 9]`, `[6 7 8 9]` and `[2 3 4 5]`. To keep that answer, reduce the
+helper's value as one row: `(+ v (prod (enlist (K v))))`.
 
 A scalar that a helper the planner does not inline returns stands for every
 row too, here and under
@@ -5973,6 +6070,38 @@ value or as many as the table: over the ten rows above,
 `(sum (til 10))` is `45` while `(sum W)` is each group's slice. A vector of
 any other length answers alike either way: `(sum (til 3))` and
 `(sum [0 1 2])` are both `3`.
+
+Under `by:`, a `map` the query computes follows the literal's rule by
+length. When the collection it gives is as long as the table, it is
+sliced per group like a column. At any length no rows have, it is
+aggregated whole and every group gets the same value. With `v`
+`[1 2 3 4 5 6]`, `w` `[1 1 2 2 3 3]` and `id` bound to `(fn [c] c)`:
+
+```lisp
+(select {r: (sum (map id [7 8])) from: t by: w})                ; r [15 15 15]
+(select {r: (sum (map id [7 8 9 10 11])) from: t by: w})        ; r [45 45 45]
+(select {r: (avg (map id [7 8])) from: t by: w})                ; r [7.5 7.5 7.5]
+(select {r: (sum (map id [7 8 9 10 11 12])) from: t by: w})     ; r [15 19 23]
+(select {r: (sum (map id [7 8])) from: t by: w where: (!= v 3)}) ; r [15 15 15]
+```
+
+Until 2026-12 the group's row ids read it, with nulls past its end:
+`(sum (map id [7 8]))` was `[15 0 0]`
+([#3578](https://github.com/RayforceDB/rayforce/issues/3578)). A `map`
+that reads a column, such as `(map id (distinct v))`, runs over each
+group's rows as before. A source that is itself an `eval` call keeps its
+own rule (see above): `(sum (eval [7]))` by `w` is still `[7 0 0]`.
+
+Under a `where:` that drops rows, two lengths still differ from the
+literal. A `map` as long as the kept rows is read as a column of them, by
+the kept rows' ids. A `map` as long as the table before the `where:` is
+read by the kept rows' ids too, where the literal is filtered first. A map
+that reads a column has the same lengths, and the two cannot be told
+apart. Under `where: (> v 2)`, `(sum (map id [7 8 9 10]))` and
+`(sum (map id [7 8 9 10 11 12]))` are both `[15 19]`. The literal
+`[7 8 9 10 11 12]` gives `[19 23]` there, and `[7 8 9 10]` gives `[34 34]`.
+To read such a `map` whole, wrap it in a call that takes it whole:
+`(sum (raze (map id [7 8 9 10])))` is `[34 34]` there.
 
 The probability of `quantile` and `percentile` is not a source: it is one
 value for the whole aggregate, as the builtin's second argument is. It is

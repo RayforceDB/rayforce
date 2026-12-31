@@ -2095,6 +2095,120 @@ static test_result_t test_compile_effect_limit_cold_process(void) {
 #endif
 }
 
+/* The arithmetic over a free aggregate, (+ 0 (+ 0 ... (sum V))) N deep, as
+ * the first query of a fresh process (#3505): its rewrite (agg_arith_rewrite)
+ * and the count pass (count_atom_walk) take 7.9 and 8.7 KB a level on arm64
+ * under clang ASan at -O0 and ran out of a 592-848 KB stack.  Each stack size
+ * and depth in a child of its own, on a thread of exactly that stack: it
+ * answers [6] or raises limit, never crashes. */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+/* Under a sanitizer every 16 KB from 512 to 1024 KB, where the frames are
+ * large enough to reach the walks' floor; elsewhere a few points, which
+ * only show the answers are kept.  976 KB, the grid's one point in 972-984,
+ * is left out under a sanitizer: on arm64 ASan the group's execution itself,
+ * not a walk over the text, runs out of stack there (exec_group_run under
+ * three nested ray_select_body frames, at 1 level deep as well), on the
+ * base too: a separate fault. */
+#if defined(RAY_STACK_SANITIZED)
+enum { ARITH_COLD_KB_LO = 512, ARITH_COLD_KB_HI = 1024, ARITH_COLD_KB_STEP = 16, ARITH_COLD_KB_SKIP = 976 };
+#else
+enum { ARITH_COLD_KB_LO = 512, ARITH_COLD_KB_HI = 1024, ARITH_COLD_KB_STEP = 256, ARITH_COLD_KB_SKIP = 0 };
+#endif
+typedef struct { int depth; int rc; } arith_cold_arg_t;
+static void* arith_cold_worker(void* out) {
+    arith_cold_arg_t* arg = out;
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) { arg->rc = 125; return NULL; }
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    arg->rc = 125;
+    ray_t* s = ray_eval_str("(set pdT (table [n k] (list [1 2 3] [1 1 2])))");
+    if (s && !RAY_IS_ERR(s)) ray_release(s);
+    s = ray_eval_str("(set V [1 2 3])");
+    if (s && !RAY_IS_ERR(s)) ray_release(s);
+    char* text = malloc(80 + (size_t)arg->depth * 6);
+    if (text) {
+        char* p = text + snprintf(text, 40, "(at (select {r: ");
+        for (int i = 0; i < arg->depth; i++, p += 5) memcpy(p, "(+ 0 ", 5);
+        p += snprintf(p, 16, "(sum V)");
+        for (int i = 0; i < arg->depth; i++, p++) *p = ')';
+        snprintf(p, 40, " from: pdT}) 'r)");
+        ray_t* r = ray_eval_str(text);
+        free(text);
+        if (r && RAY_IS_ERR(r)) {
+            /* the parser's own refusal of the text for this stack, before
+             * any query runs, is that limit too: met at 50 and 60 levels on
+             * 512-640 KB on arm64 under ASan */
+            const char* msg = ray_err_msg(r);
+            bool parse_deep = strcmp(ray_err_code(r), "parse") == 0 && msg && strstr(msg, "for this thread's stack");
+            arg->rc = strcmp(ray_err_code(r), "limit") == 0 ? 11 : parse_deep ? 14 : 12;
+            if (arg->rc == 12) fprintf(stderr, "arith_nest_cold_process: depth %d: error %s: %.80s\n",
+                                       arg->depth, ray_err_code(r), msg ? msg : "");
+            ray_error_free(r);
+            ray_clear_error_trace();
+        } else if (r) {
+            bool six = r->type == RAY_I64 && r->len == 1 && ((int64_t*)ray_data(r))[0] == 6;
+            arg->rc = six ? 0 : 13;
+            if (!six) fprintf(stderr, "arith_nest_cold_process: depth %d: type %d, %lld long, not [6]\n",
+                              arg->depth, (int)r->type, (long long)r->len);
+            ray_release(r);
+        }
+    }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+/* --child compile/arith_nest_cold KB DEPTH: 0 for [6], 11 for limit, 14 for
+ * the parser's refusal for this stack (a limit as well), 12 for another
+ * error, 13 for another answer, 120 and up when it could not run.  Not 1 for limit: that is how
+ * ASan exits on a stack overflow. */
+#if !defined(_WIN32)
+int compile_child_arith_nest_cold(int argc, char** argv) {
+#if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
+    (void)argc; (void)argv;
+    return 126;
+#else
+    if (argc != 2) return 120;
+    int kb = atoi(argv[0]);
+    arith_cold_arg_t arg = { atoi(argv[1]), 0 };
+    if (kb <= 0 || arg.depth <= 0) return 121;
+    if (ray_runtime_create(0, NULL) == NULL) return 122;
+    pthread_attr_t attr; pthread_t worker;
+    if (pthread_attr_init(&attr) != 0) return 123;
+    int rc = pthread_attr_setstacksize(&attr, (size_t)kb * 1024);
+    if (!rc) rc = pthread_create(&worker, &attr, arith_cold_worker, &arg);
+    pthread_attr_destroy(&attr);
+    if (rc || pthread_join(worker, NULL) != 0) return 124;
+    return arg.rc;
+#endif
+}
+#endif
+static test_result_t test_compile_arith_nest_cold_process(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    static const int depth[] = { 30, 40, 50, 60 };
+    for (int kb = ARITH_COLD_KB_LO; kb <= ARITH_COLD_KB_HI; kb += ARITH_COLD_KB_STEP) {
+        if (kb == ARITH_COLD_KB_SKIP) continue;
+        for (size_t d = 0; d < sizeof depth / sizeof depth[0]; d++) {
+            char kbs[16], ds[16];
+            snprintf(kbs, sizeof kbs, "%d", kb);
+            snprintf(ds, sizeof ds, "%d", depth[d]);
+            const char* args[] = { kbs, ds, NULL };
+            int rc = test_child_run("compile/arith_nest_cold", args);
+            TEST_ASSERT_FMT(rc == 0 || rc == 11 || rc == 14,
+                            "depth %d, a fresh process on a stack of %d KB: status %d (0 [6], 11 limit, 14 parse limit)",
+                            depth[d], kb, rc);
+        }
+    }
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes and a child process");
+#endif
+}
+
 /* Four more shapes of a select with an effect (#3464), each the first query
  * of a fresh process on a thread of KB, at every depth from 0 to 40 (the
  * where: one at depth 0): a deep by: key beside the effect output, an effect
@@ -4061,6 +4175,7 @@ const test_entry_t compile_entries[] = {
     { "compile/rowif_registry_small_stack", test_compile_rowif_registry_small_stack, compile_setup, compile_teardown },
     { "compile/effect_limit_cold_process", test_compile_effect_limit_cold_process, compile_setup, compile_teardown },
     { "compile/effect_shapes_cold_process", test_compile_effect_shapes_cold_process, compile_setup, compile_teardown },
+    { "compile/arith_nest_cold_process", test_compile_arith_nest_cold_process, compile_setup, compile_teardown },
     { "compile/plan_depth_helpers", test_compile_plan_depth_helpers, compile_setup, compile_teardown },
     { "compile/nested_helper_vector_plan_linear", test_compile_nested_helper_vector_plan_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_group_eval_linear", test_compile_nested_helper_group_eval_linear, compile_setup, compile_teardown },

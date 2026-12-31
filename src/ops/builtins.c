@@ -44,6 +44,7 @@
 #include "core/platform.h"   /* ray_vm_map_fd_ro / ray_vm_unmap_file (tracked) */
 #include "vec/vec.h"
 #include "vec/str.h"
+#include "vec/atom.h"   /* ray_str_take_raw */
 #include "lang/nfo.h"
 #include "lang/parse.h"
 #include "lang/readval.h"
@@ -307,6 +308,32 @@ void ray_lang_print(FILE* fp, ray_t* val) {
     if (lang_print_vals(fp, &val, 1) != LP_DONE) fputs("...", fp);
 }
 
+/* A piece of sl bytes at sp that does not fit the buffer of fmt_interpolate:
+ * the buffer grown for it (the caller copies it), or, when it is the start
+ * of the output and own, a large string the call made and holds alone (a
+ * formatted list), that string's own block, its text already in place:
+ * copied, the text was held twice (#3550).  taken: own is released and the
+ * old buffer freed.  Out of line, off the per-piece path. */
+typedef struct { char* buf; size_t cap; bool taken; } fmt_room_t;
+#define FMT_TAKE_MIN ((size_t)1 << 20)   /* a direct block is larger still */
+static __attribute__((noinline)) fmt_room_t fmt_grow_or_take(char* buf, size_t cap, size_t pos,
+                                                              ray_t* own, const char* sp, size_t sl) {
+    /* sl is longer than any inline string, so own->obj is its text block */
+    if (pos == 0 && sl >= FMT_TAKE_MIN && own && own->type == -RAY_STR &&
+        ray_str_len(own) == sl && own->rc == 1) {
+        ray_t* chars = own->obj;
+        if ((const char*)ray_data(chars) == sp && chars->rc == 1 && chars->mmod == 0 &&
+            !(chars->attrs & RAY_ATTR_SLICE) && ray_is_direct(chars)) {
+            ray_retain(chars);
+            ray_release(own);
+            ray_free_raw(buf);
+            return (fmt_room_t){ (char*)ray_data(chars), ray_block_data_bytes(chars), true };
+        }
+    }
+    while (pos + sl + 1 > cap) { cap *= 2; buf = ray_realloc_raw(buf, cap); }
+    return (fmt_room_t){ buf, cap, false };
+}
+
 /* Helper: format string with % placeholders, substituting args.
  * Returns a heap-allocated char* (caller must ray_free_raw) and sets *out_len.
  * If fmt has no %, returns NULL (caller falls back to plain print).  When an
@@ -359,8 +386,13 @@ static char* fmt_interpolate_tracked(const char* fmt, size_t flen, ray_t** args,
                 *err = own;
                 return NULL;
             }
-            while (pos + sl + 1 > cap) { cap *= 2; buf = ray_realloc_raw(buf, cap); }
-            memcpy(buf + pos, sp, sl);
+            if (RAY_UNLIKELY(pos + sl + 1 > cap)) {
+                fmt_room_t r = fmt_grow_or_take(buf, cap, pos, own, sp, sl);
+                buf = r.buf;
+                cap = r.cap;
+                if (r.taken) own = NULL;
+                else memcpy(buf + pos, sp, sl);
+            } else memcpy(buf + pos, sp, sl);
             pos += sl;
             if (own) ray_release(own);
             if (a_owned && !RAY_IS_ERR(a_owned)) ray_release(a_owned);
@@ -426,8 +458,13 @@ static char* fmt_interpolate(const char* fmt, size_t flen, ray_t** args, int64_t
                 *err = own;
                 return NULL;
             }
-            while (pos + sl + 1 > cap) { cap *= 2; buf = ray_realloc_raw(buf, cap); }
-            memcpy(buf + pos, sp, sl);
+            if (RAY_UNLIKELY(pos + sl + 1 > cap)) {
+                fmt_room_t r = fmt_grow_or_take(buf, cap, pos, own, sp, sl);
+                buf = r.buf;
+                cap = r.cap;
+                if (r.taken) own = NULL;
+                else memcpy(buf + pos, sp, sl);
+            } else memcpy(buf + pos, sp, sl);
             pos += sl;
             if (own) ray_release(own);
             if (a_owned && !RAY_IS_ERR(a_owned)) ray_release(a_owned);
@@ -594,11 +631,7 @@ ray_t* ray_format_fn(ray_t** args, int64_t n) {
     ray_t* ferr;
     char* result = fmt_interpolate(fmt, flen, args, n, 1, &out_len, &ferr);
     if (ferr) return ferr;
-    if (result) {
-        ray_t* s = ray_str(result, out_len);
-        ray_free_raw(result);
-        return s;
-    }
+    if (result) return ray_str_take_raw(result, out_len);   /* takes result */
     /* No placeholders: return fmt as-is */
     ray_retain(args[0]);
     return args[0];

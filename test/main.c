@@ -1914,6 +1914,7 @@ int pool_child_early_gc(int argc, char** argv);
 int store_child_builtin_registry_oom(int argc, char** argv);
 int compile_child_effect_limit_cold(int argc, char** argv);
 int compile_child_effect_shapes_cold(int argc, char** argv);
+int compile_child_arith_nest_cold(int argc, char** argv);
 int group_child_stack_cold(int argc, char** argv);
 static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "store/col_close_failure",         store_child_col_close_failure },
@@ -1932,6 +1933,7 @@ static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "store/builtin_registry_oom",      store_child_builtin_registry_oom },
     { "compile/effect_limit_cold",       compile_child_effect_limit_cold },
     { "compile/effect_shapes_cold",      compile_child_effect_shapes_cold },
+    { "compile/arith_nest_cold",         compile_child_arith_nest_cold },
     { "group/stack_cold",                group_child_stack_cold },
 };
 

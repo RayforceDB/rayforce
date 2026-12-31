@@ -161,13 +161,17 @@ enum {
                        * head reaches */
     OP_LOADB,         /* push the builtin a call head's name held when the
                        * body compiled: cpool[1-byte index] is an I64 vector
-                       * {stamp, builtin, name}.  While the stamp is
-                       * g_builtin_epoch the builtin is pushed; otherwise the
-                       * name's global is read again: the same builtin
-                       * restamps the site, anything else is pushed in its
-                       * place, resolved as OP_RESOLVEH resolves.  OP_CALL1,
+                       * {stamp, builtin, name, form, window, end}.  While
+                       * the stamp is g_builtin_epoch the builtin is pushed;
+                       * otherwise the name's global is read again: the
+                       * same builtin restamps the site, anything else is
+                       * pushed in its place, resolved as OP_RESOLVEH
+                       * resolves.  OP_CALL1,
                        * OP_CALL2 and OP_CALLN check the head's kind and
-                       * take OP_CALLF's general call for any other value */
+                       * take OP_CALLF's general call for any other value.
+                       * A special form found there takes the call's form
+                       * (the constant `form`) as written, in the window
+                       * `window`, and the code goes on at `end` (#3545) */
     OP_LOADB_W,       /* OP_LOADB with a 2-byte constant pool index */
     OP_SYMHEAD,       /* after a call head that is not a name (#2026):
                        * operands 2-byte constant index of the call's AST,

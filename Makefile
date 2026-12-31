@@ -691,11 +691,14 @@ cppcheck:
 	  --suppress=missingIncludeSystem \
 	  --suppress=assignBoolToPointer \
 	  --suppress=nullPointerRedundantCheck \
+	  --suppress=normalCheckLevelMaxBranches \
 	  --std=c17 -q $(CPPCHECK_DEFS) $(INCLUDES) src/
 # assignBoolToPointer: cppcheck misparses the GNU computed-goto label
 #   address `&&label` (a void*) as a logical-AND yielding a bool.
 # nullPointerRedundantCheck: a heuristic that fires on the codebase's
 #   deliberate defensive "check then use" ordering; reviewed as benign.
+# normalCheckLevelMaxBranches: an information notice (cppcheck >= 2.11) that
+#   the default check level limits branch analysis; not a finding.
 
 .PHONY: tidy cppcheck
 

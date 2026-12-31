@@ -210,6 +210,10 @@ void      ray_free_last_ref(ray_t* v);
 ray_t*    ray_alloc_copy(ray_t* v);
 ray_t*    ray_scratch_alloc(size_t data_size);
 ray_t*    ray_scratch_realloc(ray_t* v, size_t new_data_size);
+/* Resize direct block v (plain bytes, one holder) to data_size without a
+ * copy (mremap); the block answered replaces v.  NULL, v untouched, where
+ * it cannot be done in place (heap.c). */
+ray_t*    ray_block_resize(ray_t* v, size_t data_size);
 
 /* ===== COW (Copy-on-Write) ===== */
 

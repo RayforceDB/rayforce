@@ -1,0 +1,61 @@
+;; #3556: in a keyless select, a lambda written in place and passed to map,
+;; whose body takes an aggregate that reads no row ((sum 5), (count [1 2]),
+;; (sum 'zz)), made the output count as an aggregate, yet no row read was
+;; found, so the map ran row by row and raised
+;; "map: vec arg must be a list".  It is judged as the same lambda stored
+;; under a name is: map over the column once.
+
+(set T (table [a] (list [1 2 3])))
+(set F1 (fn [x] (sum 5)))
+(set F2 (fn [x] (count [1 2])))
+(set F3 (fn [x] (+ x (count [1 2]))))
+(set F4 (fn [x] (sum 'zz)))
+
+;; the issue's shapes
+(at (select {r: (map (fn [x] (sum 5)) a) from: T}) 'r) -- [5 5 5]
+(at (select {r: (map (fn [x] (count [1 2])) a) from: T}) 'r) -- [2 2 2]
+(at (select {r: (map (fn [x] (+ x (count [1 2]))) a) from: T}) 'r) -- [3 4 5]
+(at (select {r: (map (fn [x] (sum 'zz)) a) from: T}) 'r) -- ['zz 'zz 'zz]
+
+;; equal to update and to the lambda stored under a name
+(at (select {r: (map (fn [x] (sum 5)) a) from: T}) 'r) -- (at (update {r: (map (fn [x] (sum 5)) a) from: T}) 'r)
+(at (select {r: (map (fn [x] (sum 5)) a) from: T}) 'r) -- (at (select {r: (map F1 a) from: T}) 'r)
+(at (select {r: (map (fn [x] (count [1 2])) a) from: T}) 'r) -- (at (update {r: (map (fn [x] (count [1 2])) a) from: T}) 'r)
+(at (select {r: (map (fn [x] (count [1 2])) a) from: T}) 'r) -- (at (select {r: (map F2 a) from: T}) 'r)
+(at (select {r: (map (fn [x] (+ x (count [1 2]))) a) from: T}) 'r) -- (at (update {r: (map (fn [x] (+ x (count [1 2]))) a) from: T}) 'r)
+(at (select {r: (map (fn [x] (+ x (count [1 2]))) a) from: T}) 'r) -- (at (select {r: (map F3 a) from: T}) 'r)
+(at (select {r: (map (fn [x] (sum 'zz)) a) from: T}) 'r) -- (at (update {r: (map (fn [x] (sum 'zz)) a) from: T}) 'r)
+(at (select {r: (map (fn [x] (sum 'zz)) a) from: T}) 'r) -- (at (select {r: (map F4 a) from: T}) 'r)
+
+;; beside a constant, beside an aggregate, under where:
+(at (select {r: (map (fn [x] (sum 5)) a) k: 7 from: T}) 'r) -- [5 5 5]
+(at (select {r: (map (fn [x] (count [1 2])) a) k: 7 from: T}) 'r) -- [2 2 2]
+(at (select {r: (map (fn [x] (+ x (count [1 2]))) a) k: 7 from: T}) 'r) -- [3 4 5]
+(at (select {r: (map (fn [x] (sum 'zz)) a) k: 7 from: T}) 'r) -- ['zz 'zz 'zz]
+(at (select {r: (map (fn [x] (sum 5)) a) s: (sum a) from: T}) 'r) -- [5 5 5]
+(at (select {r: (map (fn [x] (count [1 2])) a) s: (sum a) from: T}) 'r) -- [2 2 2]
+(at (select {r: (map (fn [x] (+ x (count [1 2]))) a) s: (sum a) from: T}) 'r) -- [3 4 5]
+(at (select {r: (map (fn [x] (sum 'zz)) a) s: (sum a) from: T}) 'r) -- ['zz 'zz 'zz]
+(at (select {r: (map (fn [x] (sum 5)) a) from: T where: (> a 1)}) 'r) -- [5 5]
+(at (select {r: (map (fn [x] (count [1 2])) a) from: T where: (> a 1)}) 'r) -- [2 2]
+(at (select {r: (map (fn [x] (+ x (count [1 2]))) a) from: T where: (> a 1)}) 'r) -- [4 5]
+(at (select {r: (map (fn [x] (sum 'zz)) a) from: T where: (> a 1)}) 'r) -- ['zz 'zz]
+
+;; over an empty table: an empty column, as the named lambda gives
+(count (at (select {r: (map (fn [x] (sum 5)) a) from: (take T 0)}) 'r)) -- 0
+(count (at (select {r: (map (fn [x] (sum 'zz)) a) from: (take T 0)}) 'r)) -- 0
+(at (select {r: (map (fn [x] (sum 5)) a) from: (take T 0)}) 'r) -- (at (select {r: (map F1 a) from: (take T 0)}) 'r)
+
+;; other calls taking a lambda written in place, as the named lambda
+(set G (fn [p q] (+ p (sum [1]))))
+(at (select {r: (fold (fn [p q] (+ p (sum [1]))) a) from: T}) 'r) -- (at (select {r: (fold G a) from: T}) 'r)
+(at (select {r: (sum (map (fn [x] (sum 5)) a)) from: T}) 'r) -- [15]
+
+;; unchanged: an aggregate of a row column, of the parameter, the lambda at
+;; the head, grouped
+(at (select {r: (map (fn [x] (+ x (sum a))) a) from: T}) 'r) -- [7 8 9]
+(at (select {r: (map (fn [x] (sum x)) a) from: T}) 'r) -- [1 2 3]
+(at (select {r: ((fn [x] (sum x)) a) from: T}) 'r) -- [6]
+(set t (table [v w] (list [1 2 3 4 5] [1 1 2 3 3])))
+(at (select {r: (map (fn [x] (sum 5)) v) from: t by: w}) 'r) -- (at (select {r: (map F1 v) from: t by: w}) 'r)
+(at (select {r: (map (fn [x] (+ x (sum v))) v) from: t by: w}) 'r) -- (list [4 5] [6] [13 14])

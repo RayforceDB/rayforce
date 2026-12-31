@@ -2827,12 +2827,17 @@ static test_result_t test_direct_cache_many_entries(void) {
     PASS();
 }
 
-static test_result_t test_direct_cache_replaces_old_blocks(void) {
+/* The cache is sized by its test hook, not by the watermark, and the
+ * watermark is set relative to what the worker already has committed: an
+ * absolute one fell under the RAM the tests before this one left behind in
+ * the same worker, so the blocks spilled to files and were never cached. */
+static bool direct_cache_replaces_old_blocks_run(void) {
     const size_t small = 40u * 1024 * 1024, large = 55u * 1024 * 1024;
     ray_heap_direct_cache_drain();
     int64_t base = ray_heap_anon_committed();
     int64_t previous = ray_heap_anon_watermark();
-    ray_heap_set_anon_watermark(INT64_C(96) * 1024 * 1024 * 8);   /* a 96 MB cache */
+    ray_heap_test_direct_cache_budget(INT64_C(96) << 20);       /* a 96 MB cache */
+    ray_heap_set_anon_watermark(base + (INT64_C(768) << 20));   /* RAM room for its blocks */
     ray_t* a = ray_alloc(small);
     ray_t* b = ray_alloc(small);
     ray_t* c = ray_alloc(large);
@@ -2853,8 +2858,37 @@ static test_result_t test_direct_cache_replaces_old_blocks(void) {
     if (b) ray_free(b);
     ray_heap_direct_cache_drain();
     bool drained = ray_heap_anon_committed() == base;
+    ray_heap_test_direct_cache_budget(0);
     ray_heap_set_anon_watermark(previous);
-    TEST_ASSERT_TRUE(ok && replaced && reused && drained);
+    return ok && replaced && reused && drained;
+}
+
+static test_result_t test_direct_cache_replaces_old_blocks(void) {
+    TEST_ASSERT_TRUE(direct_cache_replaces_old_blocks_run());
+    PASS();
+}
+
+/* The same, with more anonymous RAM already committed than the old fixed
+ * watermark (768 MB) allowed: as after the tests before it in one worker. */
+static test_result_t test_direct_cache_replaces_old_committed(void) {
+    enum { N = 9 };
+    ray_t* held[N] = {0};
+    bool ok = true;
+    /* Room in RAM for the held blocks whatever watermark the worker has (a
+     * small RAM limit gives a low default), so none of them spills. */
+    int64_t previous = ray_heap_anon_watermark();
+    ray_heap_set_anon_watermark(ray_heap_anon_committed() + ((int64_t)N + 1) * (INT64_C(100) << 20));
+    for (int i = 0; i < N && ok; i++) {
+        held[i] = ray_alloc((size_t)100 << 20);   /* direct, never touched */
+        ok = held[i] != NULL;
+    }
+    bool committed = ray_heap_anon_committed() > (INT64_C(800) << 20);
+    bool passed = ok && committed && direct_cache_replaces_old_blocks_run();
+    for (int i = 0; i < N; i++) if (held[i]) ray_free(held[i]);
+    ray_heap_direct_cache_drain();
+    ray_heap_set_anon_watermark(previous);
+    TEST_ASSERT_TRUE(ok && committed);
+    TEST_ASSERT_TRUE(passed);
     PASS();
 }
 
@@ -7834,6 +7868,7 @@ const test_entry_t heap_entries[] = {
     { "heap/order_overflow_guards",    test_order_overflow_guards,             heap_setup, heap_teardown },
     { "heap/direct_cache_many_entries", test_direct_cache_many_entries, heap_setup, heap_teardown },
     { "heap/direct_cache_replaces_old", test_direct_cache_replaces_old_blocks, heap_setup, heap_teardown },
+    { "heap/direct_cache_replaces_old_committed", test_direct_cache_replaces_old_committed, heap_setup, heap_teardown },
     { "heap/sys_alloc_watermark", test_sys_alloc_watermark, heap_setup, heap_teardown },
     { "heap/sys_alloc_zero_fill", test_sys_alloc_zero_fill, heap_setup, heap_teardown },
     { "heap/raw_discard", test_raw_discard, heap_setup, heap_teardown },

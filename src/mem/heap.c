@@ -2719,6 +2719,48 @@ void ray_file_map_release(ray_file_map_t* m) {
     ray_sys_free(m);
 }
 
+/* Unmap direct block v, or keep it in the direct-block cache when `cache`
+ * is set and the cache takes it.  h is the freeing thread's heap, for the
+ * statistics. */
+RAY_INLINE void heap_free_direct(ray_heap_t* h, ray_t* v, bool cache) {
+    char*             base = (char*)v - RAY_DIRECT_HDR;
+    ray_direct_hdr_t* hdr  = (ray_direct_hdr_t*)base;
+    size_t map_size  = hdr->map_size;
+    int    swap_fd   = hdr->swap_fd;
+    bool   locked    = hdr->locked != 0;
+    char*  swap_path = hdr->swap_path;
+    if (hdr->huge)   /* read before the cache's links overlay the header */
+        atomic_fetch_sub_explicit(&g_direct_huge_outstanding, (int64_t)map_size,
+                                  memory_order_relaxed);
+    mem_trace_note_free(map_size);
+    if (h != &g_heap_none) RAY_STAT(h->stats.free_count++);
+    atomic_fetch_sub_explicit(&g_direct_bytes, (int64_t)map_size, memory_order_relaxed);
+    atomic_fetch_sub_explicit(&g_direct_count, 1, memory_order_relaxed);
+#if RAY_HEAP_FILE_SPILL
+    if (swap_fd >= 0) {
+        /* File-backed spill: mapped directly (not via ray_vm_alloc), so
+         * unmap + uncount by hand, then close and unlink the spill file. */
+        munmap(base, map_size);
+        ray_sys_track_sub((int64_t)map_size);
+        close(swap_fd);
+        if (swap_path) { unlink(swap_path); ray_sys_free(swap_path); }
+    } else
+#else
+    (void)swap_fd; (void)swap_path;
+#endif
+    if (cache && direct_cache_put(base, map_size, locked)) {
+        /* Stashed for reuse: pages stay resident, so the block keeps
+         * its committed-RAM and watermark accounting; only the live
+         * stats above dropped.  Eviction (direct_cache_drain) performs
+         * the deferred un-commit + munmap. */
+    } else {
+        if (locked) heap_unlocked(map_size);
+        atomic_fetch_sub_explicit(&g_anon_committed, (int64_t)map_size,
+                                  memory_order_relaxed);
+        ray_vm_free(base, map_size);   /* munmap + committed-RAM counter -= */
+    }
+}
+
 /* Return the block of a dying v to wherever it came from, once its owned
  * references are gone.  The tail of the per-node free below, and all the
  * free walk needs: the walk only takes heap blocks (mmod 0), for which the
@@ -2733,42 +2775,7 @@ RAY_INLINE void ray_free_block(ray_t* v) {
      * BEFORE any pool masking (a direct block is not a pool member).  Any
      * thread may free it; the counter is a global atomic. */
     if (RAY_UNLIKELY(v->order > RAY_HEAP_MAX_ORDER)) {
-        char*             base = (char*)v - RAY_DIRECT_HDR;
-        ray_direct_hdr_t* hdr  = (ray_direct_hdr_t*)base;
-        size_t map_size  = hdr->map_size;
-        int    swap_fd   = hdr->swap_fd;
-        bool   locked    = hdr->locked != 0;
-        char*  swap_path = hdr->swap_path;
-        if (hdr->huge)   /* read before the cache's links overlay the header */
-            atomic_fetch_sub_explicit(&g_direct_huge_outstanding, (int64_t)map_size,
-                                      memory_order_relaxed);
-        mem_trace_note_free(map_size);
-        if (h != &g_heap_none) RAY_STAT(h->stats.free_count++);
-        atomic_fetch_sub_explicit(&g_direct_bytes, (int64_t)map_size, memory_order_relaxed);
-        atomic_fetch_sub_explicit(&g_direct_count, 1, memory_order_relaxed);
-#if RAY_HEAP_FILE_SPILL
-        if (swap_fd >= 0) {
-            /* File-backed spill: mapped directly (not via ray_vm_alloc), so
-             * unmap + uncount by hand, then close and unlink the spill file. */
-            munmap(base, map_size);
-            ray_sys_track_sub((int64_t)map_size);
-            close(swap_fd);
-            if (swap_path) { unlink(swap_path); ray_sys_free(swap_path); }
-        } else
-#else
-        (void)swap_fd; (void)swap_path;
-#endif
-        if (direct_cache_put(base, map_size, locked)) {
-            /* Stashed for reuse: pages stay resident, so the block keeps
-             * its committed-RAM and watermark accounting; only the live
-             * stats above dropped.  Eviction (direct_cache_drain) performs
-             * the deferred un-commit + munmap. */
-        } else {
-            if (locked) heap_unlocked(map_size);
-            atomic_fetch_sub_explicit(&g_anon_committed, (int64_t)map_size,
-                                      memory_order_relaxed);
-            ray_vm_free(base, map_size);   /* munmap + committed-RAM counter -= */
-        }
+        heap_free_direct(h, v, true);
         return;
     }
 
@@ -3158,11 +3165,74 @@ bool ray_raw_discard(void* p, size_t from, size_t upto) {
 #endif
 }
 
+/* Resize direct block v in place: the kernel moves its pages (mremap), so
+ * nothing is copied and no second block is held while it grows.  A locked
+ * block is unlocked around the move and locked again at its new size, under
+ * the bound (heap_lock): locked on fault, so the capacity it has not written
+ * yet takes no memory.  NULL, with v untouched, where that
+ * cannot be done — not a direct block, a spill file or huge pages behind it,
+ * growth past the watermark (the caller's fresh block may spill), or no
+ * mremap (not Linux).  For a block of plain bytes that has one holder. */
+ray_t* ray_block_resize(ray_t* v, size_t data_size) {
+#if defined(RAY_OS_LINUX)
+    if (!v || v->mmod != 0 || !ray_is_direct(v)) return NULL;
+    if (data_size > SIZE_MAX - RAY_DIRECT_HDR - 32 - 4095) return NULL;
+    ray_direct_hdr_t* hdr = (ray_direct_hdr_t*)((char*)v - RAY_DIRECT_HDR);
+    if (hdr->swap_fd >= 0 || hdr->huge) return NULL;
+    size_t old_size = hdr->map_size;
+    size_t map_size = (RAY_DIRECT_HDR + 32 + data_size + 4095) & ~(size_t)4095;
+    if (map_size == old_size) return v;
+    if (map_size > old_size && heap_anon_would_exceed(map_size - old_size)) return NULL;
+    bool was_locked = hdr->locked != 0;
+    if (was_locked) { heap_unlock(hdr, old_size); hdr->locked = 0; }
+    void* base = mremap(hdr, old_size, map_size, MREMAP_MAYMOVE);
+    if (base == MAP_FAILED) {
+        if (was_locked) hdr->locked = heap_lock(hdr, old_size);
+        return NULL;
+    }
+    hdr = (ray_direct_hdr_t*)base;
+    hdr->map_size = map_size;
+    if (map_size > old_size) {
+        int64_t d = (int64_t)(map_size - old_size);
+        ray_sys_track_add(d);
+        heap_anon_commit(d, false, true);
+        atomic_fetch_add_explicit(&g_direct_bytes, d, memory_order_relaxed);
+    } else {
+        int64_t d = (int64_t)(old_size - map_size);
+        ray_sys_track_sub(d);
+        atomic_fetch_sub_explicit(&g_anon_committed, d, memory_order_relaxed);
+        atomic_fetch_sub_explicit(&g_direct_bytes, d, memory_order_relaxed);
+    }
+    if (was_locked && !heap_anon_would_exceed(0)) hdr->locked = heap_lock(base, map_size);
+    mem_trace_note_free(old_size);
+    mem_trace_note_alloc(map_size);
+    return (ray_t*)((char*)base + RAY_DIRECT_HDR);
+#else
+    (void)v; (void)data_size;
+    return NULL;
+#endif
+}
+
+/* ray_realloc_raw past the capacity of direct block v: in place, or copied
+ * once into a new block and the old one unmapped at once.  Kept in the
+ * direct-block cache, every block of a doubling buffer stayed resident
+ * beside its successor (#3550). */
+static __attribute__((noinline)) void* raw_grow_direct(ray_t* v, size_t n, size_t cur) {
+    ray_t* nv = ray_block_resize(v, n);
+    if (nv) { nv->len = (int64_t)n; return ray_data(nv); }
+    void* np = ray_alloc_raw(n);
+    if (!np) return NULL;
+    memcpy(np, ray_data(v), cur);
+    heap_free_direct(ray_tl_free_heap, v, false);
+    return np;
+}
+
 void* ray_realloc_raw(void* p, size_t n) {
     if (!p) return ray_alloc_raw(n);
     ray_t* v = (ray_t*)((char*)p - 32);
     size_t cur = ray_block_data_bytes(v);   /* data capacity (buddy or direct) */
     if (n <= cur) { v->len = (int64_t)n; return p; }
+    if (RAY_UNLIKELY(ray_is_direct(v))) return raw_grow_direct(v, n, cur);
     void* np = ray_alloc_raw(n);
     if (!np) return NULL;
     memcpy(np, p, cur);                     /* copy the whole old block (>= valid bytes) */

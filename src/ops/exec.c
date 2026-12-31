@@ -3710,6 +3710,59 @@ static bool op_tree_is_const(ray_graph_t* g, uint32_t id) {
     return op_tree_leaves(g, id, false, false);
 }
 
+/* True for an opcode that reduces the whole input to one value: the
+ * reductions op_tree_leaves_at counts as scalar, and the median. */
+static inline bool op_is_whole_reduction(uint16_t opcode) {
+    switch (opcode) {
+    case OP_SUM: case OP_PROD: case OP_ALL: case OP_ANY:
+    case OP_MIN: case OP_MAX: case OP_MEDIAN:
+    case OP_COUNT: case OP_AVG: case OP_FIRST: case OP_LAST:
+    case OP_STDDEV: case OP_STDDEV_POP: case OP_VAR: case OP_VAR_POP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* True when a whole-input reduction sits under `id`, `id` itself left out.
+ * A node already seen found none (the walk stops at the first one), so a
+ * shared node is walked once.  Past the walk's depth: false. */
+static bool op_tree_reduces_below_at(ray_graph_t* g, uint32_t id, int depth, ray_dag_walk_t* w) {
+    if (id >= g->node_count || depth > RAY_DAG_WALK_DEPTH) return false;
+    ray_op_t* n = &g->nodes[id];
+    if (depth > 0 && op_is_whole_reduction(n->opcode)) return true;
+    if (n->arity == 0) return false;
+    uint8_t* room = ray_dag_walk_room(w, g);
+    if (room && id < w->n) {
+        if (room[id]) return false;
+        room[id] = 1;
+    }
+    for (uint32_t i = 0; i < n->arity && i < 2; i++)
+        if (op_tree_reduces_below_at(g, n->in_id[i], depth + 1, w)) return true;
+    if (n->opcode == OP_IF) {           /* the else branch rides in the ext */
+        ray_op_ext_t* x = find_ext(g, id);
+        if (x && op_tree_reduces_below_at(g, x->third_in, depth + 1, w)) return true;
+    }
+    if (n->opcode == OP_CONCAT) {
+        ray_op_ext_t* x = find_ext(g, id);
+        uint32_t* extra = x ? (uint32_t*)(x + 1) : NULL;
+        for (int64_t i = 2; x && i < x->sym; i++)
+            if (op_tree_reduces_below_at(g, extra[i - 2], depth + 1, w)) return true;
+    }
+    return false;
+}
+
+/* True when `id` is a nested reduction: a whole-input reduction with
+ * another under it, `(sum (sum B))`, `(max (+ 0 (sum [1])))`.  One value,
+ * whatever it reads (#3562). */
+static bool op_tree_is_nested_reduction(ray_graph_t* g, uint32_t id) {
+    if (id >= g->node_count || !op_is_whole_reduction(g->nodes[id].opcode)) return false;
+    ray_dag_walk_t w = {0};
+    bool r = op_tree_reduces_below_at(g, id, 0, &w);
+    if (w.hdr) scratch_free(w.hdr);
+    return r;
+}
+
 /* As op_tree_is_const, but vector constants do not count: one value. */
 bool op_tree_is_const_atom(ray_graph_t* g, uint32_t id) {
     return op_tree_leaves(g, id, false, true);
@@ -7388,11 +7441,15 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                 }
                 /* A select of literals alone (`{s: 1}`) reduces nothing and
                  * keeps the input's rows.  Beside an aggregate a literal is
-                 * one more scalar, as in a keyless group. */
+                 * one more scalar, as in a keyless group.  So is a nested
+                 * reduction that reads no column, `(sum (sum B))` with `B`
+                 * a global or a literal vector: one value, not a literal
+                 * (#3562). */
                 if (!has_full) {
                     bool all_const = true;
                     for (uint32_t c = 0; c < n_cols && all_const; c++)
-                        if (!op_tree_is_const(g, columns[c])) all_const = false;
+                        if (!op_tree_is_const(g, columns[c]) ||
+                            op_tree_is_nested_reduction(g, columns[c])) all_const = false;
                     has_full = all_const;
                 }
                 if (has_collection) has_full = true;

@@ -252,6 +252,25 @@ static inline bool ray_dup_copy(ray_dup_copy_t* t, const ray_t* src, uint64_t by
     if (RAY_LIKELY(bytes < RAY_DUP_COPY_MIN || !src || src->rc == 1)) return false;
     return ray_dup_copy_slow(t, src, bytes);
 }
+/* A collector that appends string atoms to a string vector of its own
+ * (map's) need not copy a repeat while it cannot tell yet whether the
+ * repeats pass the budget: copied at once, 1,100 copies of a shared 1 MB
+ * string were a GiB of pool, and its growth up to four, before the limit
+ * (#3523).  ray_dup_cell gives the earlier cell that holds src's bytes
+ * (the cell is the vector's length when src is first met), charging
+ * `bytes`; RAY_DUP_CELL_COPY when the bytes are to be copied now (src not
+ * met before, unshared or short); RAY_DUP_CELL_OVER once the repeats pass
+ * RAY_DUP_BUDGET.  The tracker holds each string it keeps a cell for, so
+ * no other string takes its address while it lives: a tracker used with
+ * ray_dup_cell (and only with it) ends with ray_dup_cell_end. */
+#define RAY_DUP_CELL_COPY ((int64_t)-1)
+#define RAY_DUP_CELL_OVER ((int64_t)-2)
+int64_t ray_dup_cell_slow(ray_dup_copy_t* t, ray_t* src, uint64_t bytes, int64_t cell);
+static inline int64_t ray_dup_cell(ray_dup_copy_t* t, ray_t* src, uint64_t bytes, int64_t cell) {
+    if (RAY_LIKELY(bytes < RAY_DUP_COPY_MIN || src->rc == 1)) return RAY_DUP_CELL_COPY;
+    return ray_dup_cell_slow(t, src, bytes, cell);
+}
+void ray_dup_cell_end(ray_dup_copy_t* t);
 static inline void ray_dup_copy_end(ray_dup_copy_t* t) { ray_wm_end(&t->m); }
 /* Would copying cells[0..n) into a string vector, cell by cell, copy more
  * than RAY_DUP_BUDGET bytes of shared strings again?  A cell is a string
