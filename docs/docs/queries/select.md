@@ -3810,6 +3810,26 @@ With an empty filter result or table, the nested sums in the table give `0.0` be
 `k: 7`, while the replacements there give the constant offset (`1.0` or
 `2.0`). Beside `c: v`, all these queries return no rows.
 
+**An enlist beside `wsum` ([#3538](https://github.com/RayforceDB/rayforce/issues/3538)).**
+A reduction of an `enlist` that reads no column, such as
+`(sum (enlist 1))`, is a constant next to `wsum`, like `(sum [1])`. So
+`(sum (+ (wsum w v) (sum (enlist 1))))` gives `1204.0` alone, beside
+`s: (sum v)` or `k: 7`, and on each row beside `c: v`. With
+`where: (> v 2)` it gives `502.0`. With no kept rows or an empty table it
+gives `0.0`, and beside `c: v` it returns no rows. The same holds through
+a pure helper, as in `(sum (H (+ (wsum w v) (sum (enlist 1)))))` or
+`(sum (+ (H (wsum w v)) (sum (enlist 1))))`. Previously, alone or beside
+`s: (sum v)` it raised `type` (`wsum expects two numeric vectors, got
+i64 and i64`), and beside `k: 7` or `c: v` it gave `301.0` (`251.0` with
+`where: (> v 2)`, `1.0` beside `k: 7` with no kept rows).
+
+**BREAKING CHANGE (#3538).** To keep `301.0`, `251.0` and `1.0`, select
+`(+ 1 (wsum w v))` directly. It gives the same values beside `k: 7`, and
+`301.0` or `251.0` on each row beside `c: v`. An `enlist` that reads a
+column, such as `(sum (enlist v))`, keeps its previous plan beside
+`wsum`, and so does the form without `wsum`: `(sum (+ c (+ (sum v) (sum (enlist 1)))))` with
+`(set c 0)` stays `14`.
+
 **A helper reading a numeric global
 ([#3419](https://github.com/RayforceDB/rayforce/issues/3419)).** With
 `(set z 0)` and `(set L (fn [x] (+ z x)))`, the planner inlines `L` with
