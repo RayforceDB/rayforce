@@ -44,8 +44,10 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
+#include <unistd.h>         /* sysconf: macOS takes whole stack pages only */
 #endif
 
 /* __RUNTIME is internal test plumbing; runtime API declarations come from
@@ -2198,6 +2200,23 @@ enum { ARITH_COLD_KB_LO = 512, ARITH_COLD_KB_HI = 1024, ARITH_COLD_KB_STEP = 16,
 #else
 enum { ARITH_COLD_KB_LO = 512, ARITH_COLD_KB_HI = 1024, ARITH_COLD_KB_STEP = 256, ARITH_COLD_KB_SKIP = 0 };
 #endif
+/* An optimized build without a sanitizer, besides: every KB from 128 to
+ * 192, where the free-aggregate split's rewrite meets its stack check.  On
+ * 133-140 KB (x86_64, arm64 clang -O3) the frame a new name took in
+ * sym_intern_new, 9 KB for a dotted name's plan though the hidden ids have
+ * no dot, ran past the margin that check leaves (#3645). */
+#if !defined(RAY_STACK_SANITIZED) && defined(__OPTIMIZE__)
+#define ARITH_COLD_SMALL 1
+/* Under GCC -O1 (make test) 1 level deep on 170-174 KB, x86_64 and arm64,
+ * the group's execution itself runs out of stack (expr_eval_morsel under
+ * split_run's ray_select_body), with or without this fix: a separate fault,
+ * left out with a margin, as 976 KB is above. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define ARITH_COLD_SMALL_SKIP(kb, d) ((d) == 1 && (kb) >= 164 && (kb) <= 180)
+#else
+#define ARITH_COLD_SMALL_SKIP(kb, d) 0
+#endif
+#endif
 typedef struct { int depth; int rc; } arith_cold_arg_t;
 static void* arith_cold_worker(void* out) {
     arith_cold_arg_t* arg = out;
@@ -2263,7 +2282,11 @@ int compile_child_arith_nest_cold(int argc, char** argv) {
     if (ray_runtime_create(0, NULL) == NULL) return 122;
     pthread_attr_t attr; pthread_t worker;
     if (pthread_attr_init(&attr) != 0) return 123;
-    int rc = pthread_attr_setstacksize(&attr, (size_t)kb * 1024);
+    size_t bytes = (size_t)kb * 1024;
+    int rc = pthread_attr_setstacksize(&attr, bytes);
+    /* macOS takes only whole pages (16 KB on arm64): the next one up */
+    long page = sysconf(_SC_PAGESIZE);
+    if (rc == EINVAL && page > 0) rc = pthread_attr_setstacksize(&attr, (bytes + (size_t)page - 1) / (size_t)page * (size_t)page);
     if (!rc) rc = pthread_create(&worker, &attr, arith_cold_worker, &arg);
     pthread_attr_destroy(&attr);
     if (rc || pthread_join(worker, NULL) != 0) return 124;
@@ -2287,6 +2310,22 @@ static test_result_t test_compile_arith_nest_cold_process(void) {
                             depth[d], kb, rc);
         }
     }
+#if defined(ARITH_COLD_SMALL)
+    static const int small_depth[] = { 1, 20, 30, 60 };
+    for (int kb = 128; kb <= 192; kb++) {
+        for (size_t d = 0; d < sizeof small_depth / sizeof small_depth[0]; d++) {
+            if (ARITH_COLD_SMALL_SKIP(kb, small_depth[d])) continue;
+            char kbs[16], ds[16];
+            snprintf(kbs, sizeof kbs, "%d", kb);
+            snprintf(ds, sizeof ds, "%d", small_depth[d]);
+            const char* args[] = { kbs, ds, NULL };
+            int rc = test_child_run("compile/arith_nest_cold", args);
+            TEST_ASSERT_FMT(rc == 0 || rc == 11 || rc == 14,
+                            "depth %d, a fresh process on a stack of %d KB: status %d (0 [6], 11 limit, 14 parse limit)",
+                            small_depth[d], kb, rc);
+        }
+    }
+#endif
     PASS();
 #else
     SKIP("requires POSIX thread stack attributes and a child process");

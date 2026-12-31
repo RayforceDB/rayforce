@@ -894,8 +894,15 @@ static __attribute__((noinline)) bool sym_cache_segments(ray_t* e, uint32_t id, 
  * found in the table has its dotted data.
  * -------------------------------------------------------------------------- */
 
-static int64_t sym_intern_new_dotted(uint32_t hash, const char* str, size_t len,
-                                     sym_segplan_t* p) {
+/* A dotted name's own frame holds its plan (sym_segplan_t, 9 KB), out of
+ * line so sym_intern_new, and so every new name without a dot, reserves
+ * none of it: on a small thread that frame is the whole margin left to the
+ * caller's stack check (#3645).  *plain = the name does not split (a
+ * trailing or empty segment, more than 255) and is interned whole. */
+static __attribute__((noinline)) int64_t sym_intern_new_dotted(uint32_t hash, const char* str,
+                                                               size_t len, bool* plain) {
+    sym_segplan_t plan, *p = &plan;
+    if (!sym_split_dotted(str, len, &p->n, p->off, p->len)) { *plain = true; return -1; }
     uint32_t c = sym_count_now();
     sym_chunk_t* mc;
     size_t mbytes = ray_arena_str_bytes(len);
@@ -922,9 +929,9 @@ static int64_t sym_intern_new_dotted(uint32_t hash, const char* str, size_t len,
     return id;
 }
 
-/* Out of line: a dotted name's plan (sym_segplan_t, 9 KB) stays off
- * sym_intern_h's frame, so a lookup that finds its name takes little of a
- * small thread's stack (#3489). */
+/* Out of line: a new name's work stays off sym_intern_h's frame, so a
+ * lookup that finds its name takes little of a small thread's stack
+ * (#3489); a dotted name's plan is in sym_intern_new_dotted's (#3645). */
 static __attribute__((noinline)) int64_t sym_intern_new(uint32_t hash, const char* str, size_t len, int flags) {
     uint32_t c = SYM_LOAD(&g_sym.count);
     if (RAY_UNLIKELY(c >= SYM_ID_LIMIT)) return -1;   /* never a private id (sym.h) */
@@ -933,9 +940,9 @@ static __attribute__((noinline)) int64_t sym_intern_new(uint32_t hash, const cha
     if (RAY_UNLIKELY(flags & SYM_F_NUL))
         atomic_store_explicit(&g_sym_nul_seen, true, memory_order_release);
     if ((flags & SYM_F_SEGS) && len && memchr(str, '.', len)) {
-        sym_segplan_t p;
-        if (sym_split_dotted(str, len, &p.n, p.off, p.len))
-            return sym_intern_new_dotted(hash, str, len, &p);
+        bool plain = false;
+        int64_t id = sym_intern_new_dotted(hash, str, len, &plain);
+        if (!plain) return id;
     }
     if (!sym_ids_room(c, 1)) return -1;
     sym_chunk_t* mc;
