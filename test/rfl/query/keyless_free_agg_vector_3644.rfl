@@ -1,0 +1,49 @@
+;; #3644: in a keyless select beside an aggregate output, arithmetic between
+;; an aggregate that reads no column and a vector, (+ (sum (til 3)) [1 2]),
+;; answers as the same select with the constant in its place, (+ 3 [1 2]):
+;; never `domain: select: ragged columns`.
+(set K (table [i] (list [3 4])))
+(set K3 (table [i] (list [3 4 5])))
+(set V [1 2])
+(value (select {a: (sum i) r: (+ (sum (til 3)) [1 2]) from: K})) -- (list [7 7] [4 5])
+(value (select {a: (sum i) r: (+ 3 [1 2]) from: K})) -- (list [7 7] [4 5])
+(value (select {a: (sum i) r: (+ (sum [0 1 2]) [1 2]) from: K})) -- (list [7 7] [4 5])
+(value (select {a: (sum i) r: (+ (count K) [1 2]) from: K})) -- (list [7 7] [3 4])
+(value (select {a: (sum i) r: (+ 2 [1 2]) from: K})) -- (list [7 7] [3 4])
+(value (select {r: (+ (sum (til 3)) [1 2]) a: (sum i) from: K})) -- (list [4 5] [7 7])
+(value (select {a: (sum i) r: (+ (sum (til 3)) V) from: K})) -- (list [7 7] [4 5])
+(value (select {a: (sum i) r: (* 2 (+ (sum (til 3)) [1 2])) from: K})) -- (list [7 7] [8 10])
+;; a vector of another length gives what the constant form gives
+(value (select {a: (sum i) r: (+ (sum (til 3)) [1 2 3]) from: K})) -- (list [7 7 7] [4 5 6])
+(value (select {a: (sum i) r: (+ 3 [1 2 3]) from: K})) -- (list [7 7 7] [4 5 6])
+;; an aggregate output of no column read by the arithmetic (#3612's split)
+(value (select {s: (sum (til 3)) r: (+ s [1 2]) from: K})) -- (list [3 3] [4 5])
+(value (select {s: 3 r: (+ s [1 2]) from: K})) -- (list [3 3] [4 5])
+(value (select {a: (sum i) s: (sum (til 3)) r: (+ s [1 2]) from: K})) -- (list [7 7] [3 3] [4 5])
+;; under where: and take:, as the constant form
+(value (select {a: (sum i) r: (+ (sum (til 3)) [1 2]) from: K where: (> i 3)})) -- (list [4] [5])
+(value (select {a: (sum i) r: (+ 3 [1 2]) from: K where: (> i 3)})) -- (list [4] [5])
+(count (select {a: (sum i) r: (+ (sum (til 3)) [1 2]) from: K where: (> i 9)})) -- 0
+(value (select {a: (sum i) r: (+ (sum (til 3)) [1 2]) from: K take: 1})) -- (list [7] [4])
+(value (select {a: (sum i) r: (+ (sum (til 3)) [1 2 3]) from: K3 where: (> i 3)})) -- (list [9 9] [5 6])
+(try (select {a: (sum i) r: (+ (sum (til 3)) [1 2]) from: K3 where: (> i 3)}) (fn [e] (at e 'code))) -- 'length
+(try (select {a: (sum i) r: (+ 3 [1 2]) from: K3 where: (> i 3)}) (fn [e] (at e 'code))) -- 'length
+(try (select {a: (sum i) r: (+ (sum (til 3)) [1 2 3 4]) from: K3 where: (> i 3)}) (fn [e] (at e 'code))) -- 'length
+(try (select {a: (sum i) r: (+ (sum (til 3)) [1 2]) from: K3 where: (> i 9)}) (fn [e] (at e 'code))) -- 'length
+;; a where: that keeps every row, an empty table's included, raises nothing
+;; for a vector of another length, as the constant form there
+(value (select {a: (sum i) r: (+ (sum (til 3)) [1 2]) from: K3 where: (> i 0)})) -- (list [12 12] [4 5])
+(value (select {a: (sum i) r: (+ 3 [1 2]) from: K3 where: (> i 0)})) -- (list [12 12] [4 5])
+(value (select {a: (sum i) r: (+ (sum (til 3)) V) from: K3 where: true})) -- (list [12 12] [4 5])
+(set E (table [i] (list (til 0))))
+(value (select {a: (sum i) r: (+ (sum (til 3)) [1 2 3]) from: E where: (> i 0)})) -- (list [0 0 0] [4 5 6])
+(value (select {a: (sum i) r: (+ 3 [1 2 3]) from: E where: (> i 0)})) -- (list [0 0 0] [4 5 6])
+;; an aggregate that reads a column keeps its answer
+(value (select {a: (sum i) r: (+ (sum i) [1 2]) from: K})) -- (list [7 7] [8 9])
+;; ordinary selects of aggregates and one-value arithmetic keep the split
+(value (select {a: (sum i) b: (max i) r: (+ (sum (til 3)) 1) from: K})) -- (list [7] [4] [4])
+(value (select {a: (sum i) r: (+ (sum (til 3)) [1]) from: K})) -- (list [7] [4])
+;; an empty vector is a vector of other than one value too
+(count (select {a: (sum i) r: (+ (sum (til 3)) []) from: K})) -- 0
+(count (select {a: (sum i) r: (+ 3 []) from: K})) -- 0
+(try (select {a: (sum i) r: (+ (sum (til 3)) []) from: K3 where: (> i 3)}) (fn [e] (at e 'code))) -- 'length
