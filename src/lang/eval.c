@@ -1632,26 +1632,17 @@ static __attribute__((noinline, cold)) ray_t* vm_call_window(ray_t* fn, int32_t 
     return w && w->type == RAY_I64 ? w : NULL;
 }
 
-static __attribute__((noinline, cold)) ray_t* vm_symhead_call(const uint8_t* ops, ray_t** cpool,
-                                                              ray_t** slots, uint8_t* rows, ray_t* self,
-                                                              int32_t at, ray_t** top, uint8_t* top_rows) {
-    ray_t* ast = cpool[(ops[0] << 8) | ops[1]];
-    ray_t* syms = cpool[(ops[2] << 8) | ops[3]];
-    ray_t* h = *top;
-    ray_t* call = vm_symbol_call(h, ast);   /* the literal head and the arguments */
-    *top = NULL;
-    ray_release(h);
-    if (!call || RAY_IS_ERR(call)) return call ? call : ray_error("oom", NULL);
-    const int64_t* ids = (const int64_t*)ray_data(syms);
-    int32_t n = (int32_t)syms->len;
-    if (ray_env_scope_bind(ids, n, slots, rows, self) != RAY_OK) {
-        ray_release(call);
+/* A call form evaluated whole by the tree walker, in a window that binds
+ * this frame's locals `ids` (n of them), as a dynamic special form is; the
+ * locals the form rebinds are kept.  NULL with the value in *top and its
+ * rows in *top_rows, or an error. */
+static ray_t* vm_window_eval(ray_t* call, const int64_t* ids, int32_t n, ray_t** slots, uint8_t* rows,
+                             ray_t* self, int32_t at, ray_t** top, uint8_t* top_rows) {
+    if (ray_env_scope_bind(ids, n, slots, rows, self) != RAY_OK)
         return ray_error("limit", "stack overflow");
-    }
     ray_env_mark_eval_window();
     ray_t* res = RAY_UNLIKELY(ray_callprof_on()) ? vm_prof_eval(call, self, at) : ray_eval(call);
     uint8_t res_rows = vrows_from(g_eval_rows);
-    ray_release(call);
     ray_t* before[256];
     int32_t nsync = n < 256 ? n : 256;
     for (int32_t i = 0; i < nsync; i++) before[i] = slots[i];
@@ -1666,8 +1657,69 @@ static __attribute__((noinline, cold)) ray_t* vm_symhead_call(const uint8_t* ops
     return NULL;
 }
 
+static __attribute__((noinline, cold)) ray_t* vm_symhead_call(const uint8_t* ops, ray_t** cpool,
+                                                              ray_t** slots, uint8_t* rows, ray_t* self,
+                                                              int32_t at, ray_t** top, uint8_t* top_rows) {
+    ray_t* ast = cpool[(ops[0] << 8) | ops[1]];
+    ray_t* syms = cpool[(ops[2] << 8) | ops[3]];
+    ray_t* h = *top;
+    ray_t* call = vm_symbol_call(h, ast);   /* the literal head and the arguments */
+    *top = NULL;
+    ray_release(h);
+    if (!call || RAY_IS_ERR(call)) return call ? call : ray_error("oom", NULL);
+    ray_t* err = vm_window_eval(call, (const int64_t*)ray_data(syms), (int32_t)syms->len,
+                                slots, rows, self, at, top, top_rows);
+    ray_release(call);
+    return err;
+}
+
+/* OP_LOADB found the head's name rebound to a special form (`head`, owned,
+ * released here): the form takes its arguments as written, so the call is
+ * not made.  The whole form the site keeps (emit_baked_head) is evaluated
+ * as at the top level, in the window of the locals the call sees, its
+ * value in *top; the code goes on at the site's end.  NULL, or an error.
+ * Not for insert or alter (vm_form_head): their computed target may name a
+ * local of an enclosing function the body did not capture, which a body
+ * compiled with the mutator in place keeps. */
+static __attribute__((noinline, cold)) ray_t* vm_baked_form(const int64_t* site, ray_t* head, ray_t** cpool,
+                                                            ray_t** slots, uint8_t* rows, ray_t* self,
+                                                            int32_t at, ray_t** top, uint8_t* top_rows) {
+    ray_release(head);
+    ray_t* win = site[4] >= 0 ? cpool[site[4]] : NULL;
+    return vm_window_eval(cpool[site[3]], win ? (const int64_t*)ray_data(win) : NULL,
+                          win ? (int32_t)win->len : 0, slots, rows, self, at, top, top_rows);
+}
+
+/* A head OP_LOADB found rebound to a special form since its body compiled
+ * that takes the call's form as written (vm_baked_form): any but insert or
+ * alter, which stay the call compiled (#3545). */
+static bool vm_form_head(const ray_t* head) {
+    return (head->type == RAY_UNARY || head->type == RAY_BINARY || head->type == RAY_VARY) &&
+           (head->attrs & RAY_FN_SPECIAL_FORM) && !ray_fn_is_local_mutator(head);
+}
+
+/* OP_LOADB past its stamp, out of line: the head (vm_baked_head) in *top
+ * with its rows, and -1; or, for a name rebound to a special form
+ * (vm_form_head), the form's value in *top (vm_baked_form) and the offset
+ * the code goes on at.  An error in *err, *top untouched. */
+static ray_t* vm_baked_head(int64_t* site, uint8_t* rows);
+static __attribute__((noinline, cold)) int32_t vm_loadb_slow(int64_t* site, ray_t** cpool, ray_t** slots,
+                                                             uint8_t* rows, ray_t* self, int32_t at,
+                                                             ray_t** top, uint8_t* top_rows, ray_t** err) {
+    uint8_t val_rows = 0;
+    ray_t* val = vm_baked_head(site, &val_rows);
+    if (RAY_IS_ERR(val)) { *err = val; return -1; }
+    if (site[3] >= 0 && vm_form_head(val)) {
+        *err = vm_baked_form(site, val, cpool, slots, rows, self, at, top, top_rows);
+        return (int32_t)site[5];
+    }
+    *top = val;
+    *top_rows = val_rows;
+    return -1;
+}
+
 /* OP_LOADB's check once g_builtin_epoch has moved past the site's stamp:
- * site is {stamp, builtin, name}.  While the name's global still holds the
+ * site is {stamp, builtin, name, ...} (emit_baked_head).  While the name's global still holds the
  * builtin, and no `let` in a frame still on a stack binds the name, the
  * site is restamped with the epoch read before the global (a write, or such
  * a `let`, moves the epoch after its value is in place) and the builtin is
@@ -8285,16 +8337,20 @@ op_resolveh: {
 }
 
 /* OP_LOADB / OP_LOADB_W: the site's stamp against g_builtin_epoch, then
- * the builtin baked into the site; vm_baked_head when the epoch moved. */
-#define VM_LOADB(SITE_OBJ) {                                                \
+ * the builtin baked into the site; vm_loadb_slow when the epoch moved. */
+#define VM_LOADB(SITE_OBJ, AT) {                                            \
     int64_t *site = (int64_t *)(SITE_OBJ)->data;   /* never a slice */      \
     if (RAY_UNLIKELY(__atomic_load_n(&site[0], __ATOMIC_RELAXED) !=         \
                      (int64_t)atomic_load_explicit(&g_builtin_epoch,        \
                                                    memory_order_relaxed))) {\
-        uint8_t val_rows = 0;                                               \
-        ray_t *val = vm_baked_head(site, &val_rows);                        \
-        if (RAY_IS_ERR(val)) { vm_err_obj = val; goto vm_error; }           \
-        PUSHR(val, val_rows);                                               \
+        if (vm.sp >= VM_STACK_SIZE) goto vm_error_limit;                    \
+        ray_t *lerr = NULL;                                                 \
+        int32_t lend = vm_loadb_slow(site, cpool, &vm.ps[vm.fp],            \
+                                     &vm.rows[vm.fp], vm.fn, (AT),          \
+                                     &vm.ps[vm.sp], &vm.rows[vm.sp], &lerr);\
+        if (RAY_UNLIKELY(lerr != NULL)) { vm_err_obj = lerr; goto vm_error; }\
+        vm.sp++;                                                            \
+        if (lend >= 0) ip = lend;                                           \
         DISPATCH();                                                         \
     }                                                                       \
     ray_t *val = (ray_t *)(uintptr_t)site[1];                               \
@@ -8305,13 +8361,13 @@ op_resolveh: {
 
 op_loadb: {
     uint8_t idx = code[ip++];
-    VM_LOADB(cpool[idx])
+    VM_LOADB(cpool[idx], ip - 2)
 }
 
 op_loadb_w: {
     uint16_t idx = (uint16_t)((code[ip] << 8) | code[ip + 1]);
     ip += 2;
-    VM_LOADB(cpool[idx])
+    VM_LOADB(cpool[idx], ip - 3)
 }
 #undef VM_LOADB
 

@@ -1,0 +1,108 @@
+;; #3545: a compiled lambda whose call head's name held a builtin when it
+;; compiled (OP_LOADB) and now holds a special form behaves as the same
+;; form at the top level: the form takes its arguments as written.
+;; A head that held a lambda or nothing, or one in a closure body, is not
+;; covered: the check would cost every ordinary call.
+(set abc 4)
+(set oq3545 quote)
+(set oor3545 or)
+(set hits3545 0)
+
+;; the issue's script: first compiled while quote is neg, a builtin
+(set Q3545 (fn [] (quote abc)))
+(set quote neg)
+(Q3545) -- -4
+(set quote oq3545)
+(Q3545) -- 'abc
+(set quote neg)
+(Q3545) -- -4
+(set quote oq3545)
+(Q3545) -- 'abc
+
+;; the existing direction: first compiled while quote is the special form
+(set P3545 (fn [] (quote abc)))
+(P3545) -- 'abc
+(set quote neg)
+(P3545) -- -4
+(set quote oq3545)
+(P3545) -- 'abc
+
+;; or first compiled while it holds a builtin: restored, the second arm is
+;; not evaluated, and the answer is the top level's
+(set G3545 (fn [] (or true (do (set hits3545 (+ hits3545 1)) false))))
+(set or +)
+(G3545) -- 1
+hits3545 -- 1
+(set or oor3545)
+(G3545) -- true
+hits3545 -- 1
+(or true (do (set hits3545 (+ hits3545 1)) false)) -- true
+hits3545 -- 1
+(set or +)
+(G3545) -- 1
+hits3545 -- 2
+(set or oor3545)
+(G3545) -- true
+hits3545 -- 2
+
+;; an alias global bound to a builtin, then to quote, and back
+(set myq3545 neg)
+(set A3545 (fn [] (myq3545 abc)))
+(A3545) -- -4
+(set myq3545 quote)
+(A3545) -- 'abc
+(set myq3545 neg)
+(A3545) -- -4
+;; one with no argument: the form's own error, as at the top level
+(set Z3545 (fn [] (myq3545)))
+(set myq3545 quote)
+(Z3545) !- domain
+
+;; the form sees the frame's parameters and locals, as eval by its own
+;; name does, and the code around the call goes on with the form's value
+(set f3545 neg)
+(set W3545 (fn [x] (let y 2) (+ 1 (f3545 (+ x y)))))
+(W3545 1) -- -2
+(set f3545 quote)
+(W3545 1) !- type
+(set f3545 neg)
+(W3545 1) -- -2
+(set f3545 +)
+(set V3545 (fn [x] (let y 2) (f3545 (> x y) (do (set hits3545 (+ hits3545 1)) x))))
+(V3545 1) -- 1
+hits3545 -- 3
+(set f3545 and)
+(V3545 1) -- false
+hits3545 -- 3
+(V3545 5) -- true
+hits3545 -- 4
+(set f3545 if)
+(identical (V3545 1) (if (> 1 2) (do (set hits3545 (+ hits3545 1)) 1))) -- true
+hits3545 -- 4
+(V3545 5) -- 5
+hits3545 -- 5
+;; a `let` in an argument binds the frame's local; rebound to do, the
+;; `let` is the do's, as in a lambda compiled with do in place
+(set f3545 list)
+(set D3545 (fn [x] (f3545 (let x 7) 1) x))
+(D3545 1) -- 7
+(set f3545 do)
+(D3545 1) -- 1
+(D3545 1) -- ((fn [x] (do (let x 7) 1) x) 1)
+(set f3545 list)
+(D3545 1) -- 7
+
+;; insert and alter stay the call compiled: a computed target may name a
+;; local of the maker the closure did not keep, and no global is written
+(set capv3545 [50 60])
+(set mut3545 neg)
+(set mkm3545 (fn [] (let capv3545 (til 3)) (fn [] (mut3545 (as 'SYM "capv3545") 9))))
+(try ((mkm3545)) (fn [e] 0))
+(set mut3545 insert)
+((mkm3545))
+capv3545 -- [50 60]
+
+;; restored to their builtins for whatever runs next
+(set quote oq3545)
+(set or oor3545)
+(quote abc) -- 'abc

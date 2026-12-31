@@ -1290,21 +1290,28 @@ static int32_t eval_window_syms(compiler_t *c) {
  * global that held a builtin is rebound (g_builtin_epoch).  The site's
  * stamp starts at 0, which no epoch is, so its first run checks.  The
  * builtin and the name are constants as well: the pool keeps the builtin
- * alive, and pmap's purity check sees what the name is bound to. */
-static void emit_baked_head(compiler_t *c, ray_t *fn, ray_t *head) {
+ * alive, and pmap's purity check sees what the name is bound to.
+ * The site is {stamp, builtin, name, form, window, end}: the last three,
+ * filled by patch_baked_form once the call is compiled, are read only when
+ * the name was rebound to a special form (#3545).  Returns the site's
+ * constant, -1 on error. */
+static int32_t emit_baked_head(compiler_t *c, ray_t *fn, ray_t *head) {
     add_constant(c, head);
     add_constant(c, fn);
-    if (c->error) return;
-    ray_t *site = ray_vec_new(RAY_I64, 3);
-    if (!site || RAY_IS_ERR(site)) { ray_error_free(site); c->error = true; return; }
-    site->len = 3;
+    if (c->error) return -1;
+    ray_t *site = ray_vec_new(RAY_I64, 6);
+    if (!site || RAY_IS_ERR(site)) { ray_error_free(site); c->error = true; return -1; }
+    site->len = 6;
     int64_t *sd = (int64_t *)ray_data(site);
     sd[0] = 0;
     sd[1] = (int64_t)(uintptr_t)fn;
     sd[2] = head->i64;
+    sd[3] = -1;   /* no form: OP_LOADB pushes what the name holds */
+    sd[4] = -1;
+    sd[5] = -1;
     int32_t idx = add_constant(c, site);
     ray_release(site);
-    if (c->error) return;
+    if (c->error) return -1;
     if (idx < 256) {
         emit(c, OP_LOADB);
         emit(c, (uint8_t)idx);
@@ -1313,6 +1320,22 @@ static void emit_baked_head(compiler_t *c, ray_t *fn, ray_t *head) {
         emit(c, (uint8_t)(idx >> 8));
         emit(c, (uint8_t)(idx & 0xFF));
     }
+    return idx;
+}
+
+/* A baked call fully compiled, its end at c->code_len: the site keeps the
+ * form, the window of this frame's locals the call sees (`win`, a
+ * constant, -1 for none) and where the code goes on, for the name rebound
+ * to a special form, which then takes the whole form as written, as at
+ * the top level (vm_baked_form, #3545).  The form is added past every
+ * constant the call uses, so no one-byte index moves. */
+static void patch_baked_form(compiler_t *c, int32_t site_idx, ray_t *ast, int32_t win) {
+    int32_t ast_idx = add_constant(c, ast);
+    if (c->error) return;
+    int64_t *sd = (int64_t *)ray_data(c->consts[site_idx]);
+    sd[3] = ast_idx;
+    sd[4] = win;
+    sd[5] = c->code_len;
 }
 
 /* compile_call's call opcode, once the callee and the arguments are on
@@ -1438,8 +1461,9 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
      * resolves at call time instead (dynamic_globals). */
     bool baked = fn && !c->dynamic_globals &&
                  (fn->type == RAY_UNARY || fn->type == RAY_BINARY || fn->type == RAY_VARY);
+    int32_t site_idx = -1;
     if (baked) {
-        emit_baked_head(c, fn, head);
+        site_idx = emit_baked_head(c, fn, head);
         if (c->error) return;
     } else if (!fn && head->type == -RAY_SYM && !(head->attrs & ATTR_QUOTED) &&
                !head_local && find_local(c, head->i64) < 0 &&
@@ -1514,13 +1538,20 @@ static void compile_call(compiler_t *c, ray_t *ast, ray_t **elems, int64_t n,
     }
     /* any other call may reach eval or resolve through what its head holds
      * when it runs: the window it then opens (#2785) */
-    if (dyn_syms_idx < 0 && argc >= 1) win_append(c, c->code_len);
+    int32_t call_win = dyn_syms_idx;
+    if (dyn_syms_idx < 0 && argc >= 1) {
+        win_append(c, c->code_len);
+        if (c->wins_obj && c->wins_obj->len >= 2 &&
+            ((int64_t *)ray_data(c->wins_obj))[c->wins_obj->len - 2] == c->code_len)
+            call_win = (int32_t)((int64_t *)ray_data(c->wins_obj))[c->wins_obj->len - 1];
+    }
     emit_call_op(c, fn, baked, argc);
     if (dyn_syms_idx >= 0) {
         emit_const(c, dyn_syms_idx);
         emit(c, OP_SCOPE_END);
     }
     if (sh_pos >= 0) patch_jump(c, sh_pos);
+    if (site_idx >= 0) patch_baked_form(c, site_idx, ast, call_win);
 }
 
 /* A dotted name whose head is a local: load the head as the name alone
