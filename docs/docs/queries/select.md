@@ -5002,7 +5002,7 @@ text, whatever the code can call: a vector, a list or a string it gives is
 aggregated as it stands. An atom counts once if the code read a
 column, including a read inside a helper it called. Without a column read,
 `(eval (quote 5))` or `(eval (parse "(sum 7)"))` stands for every kept row
-alone and under `(+ 0 ...)`.
+alone, beside `k: 7` and under `(+ 0 ...)`.
 
 **Migration for [#3527](https://github.com/RayforceDB/rayforce/issues/3527).**
 With `v` equal to `[1 2 3 4]`, `H` defined as `(fn [] (at v 0))` and `S` as
@@ -5021,6 +5021,31 @@ beside `k: 7`. The old values are for the aggregate alone or under `(+ 0 ...)`.
 Parsed and named code follow the same rule, including beside `k: 7`.
 To count kept rows use `(count v)`. To sum a fixed value once per kept row
 use `(* 5 (count v))`.
+
+**Migration for [#3593](https://github.com/RayforceDB/rayforce/issues/3593).**
+Quoted code that reads no column now stands for every kept row beside
+another output too, as it already did alone, under `(+ 0 ...)` and when
+parsed or held by a name. With `v` equal to `[1 2 3 4]` and `G` defined as
+`(fn [] 5)`, beside `k: 7`:
+
+| Expression | Before | Now |
+| --- | --- | --- |
+| `(prod (eval (quote (sum 7))))` | `7` | `2401` |
+| `(sum (eval (quote (sum 7))))` | `7` | `28` |
+| `(count (eval (quote (sum 7))))` | `1` | `4` |
+| `(sum (eval (quote (G))))` | `5` | `20` |
+| `(prod (eval (quote (sum 7))))` with `where: (> v 2)` | `7` | `49` |
+| `(sum (eval (quote (sum 7))))` with `where: (< v 0)` | `7` | `0` |
+
+Quoted code that reads a column, also inside a helper it calls, is
+unchanged: `(sum (eval (quote (sum v))))` is still `10`. A lambda parameter
+that hides a column is not a column read: in `(fn [v] (select {r: (sum
+(eval (quote (sum v)))) k: 7 from: t}))` called with `10` the answer is now
+`40`, not `10`. To keep the old single value, bind it before the query,
+`(set x (eval (quote (sum 7))))`, and write `r: (first x)`: that gives `7` in
+a one-row table beside `k: 7`, also with a `where:` that keeps some rows.
+Over no kept row it gives `0Nl`; the old `7` there cannot be kept. Plain
+`r: x` is not a replacement: it gives one row per kept row.
 
 Over `v` `[1 2 3 4]`, `(count (eval (quote (take v 1))))` and
 `(count (eval (parse "(take v 1)")))` are `1`, also with a `where:` that
@@ -5064,9 +5089,8 @@ in either order, beside `(sum w)` and under `(+ 0 ...)`, as `(prod (eval
 (parse "(sum v)")))` is, and `(count (eval (quote (sum v))))` is `1`; with
 `where: (> v 1)` they are `9` and `1`. An atom it gives without reading a
 column stands for every row:
-`(prod (eval (quote (sum 7))))` is `2401` alone and under `(+ 0 ...)`, and
-parsed or held by a name also beside `k: 7` (quoted beside `k: 7` it is `7`),
-as does one a lambda's `v` or a `let` the output binds gives. Under `by:` an atom still stands for each
+`(prod (eval (quote (sum 7))))` is `2401` alone, beside `k: 7` and under
+`(+ 0 ...)`, quoted, parsed or held by a name, as does one a lambda's `v` or a `let` the output binds gives. Under `by:` an atom still stands for each
 group's rows. The columns the code it reaches reads are bound,
 quoted or parsed: one it calls or names, `(sum (eval (quote (sum v))))` is
 `10`, one in a function it calls, `(sum (eval (quote (G v))))` with `G` `(fn [x] (sum x))` is `10`, one

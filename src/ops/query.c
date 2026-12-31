@@ -25956,9 +25956,14 @@ static bool aw_cols_have(const int64_t* ids, int64_t n, int64_t id);
 /* Is `expr`, a keyless output, an aggregate of its own whose argument runs
  * none around an eval: (sum (eval (quote (sum v)))) is evaluated as before,
  * the aggregate in the quoted code inside the eval; (sum (count (eval E)))
- * reads the rows (#3175). */
+ * reads the rows (#3175).  Quoted code that reads no column, (sum (eval
+ * (quote (sum 7)))), is not: the atom its eval gives stands for every kept
+ * row, as alone and under (+ 0 ...) (#3593).  Read once per output, at
+ * plan time. */
 static bool eval_agg_out_plain(ray_t* expr, ray_t* tbl) {
-    return eval_agg_kind(expr, tbl) && !agg_over_eval(((ray_t**)ray_data(expr))[1], tbl);   /* not-a-table */
+    if (!eval_agg_kind(expr, tbl)) return false;
+    ray_t* a = ((ray_t**)ray_data(expr))[1];   /* not-a-table */
+    return !agg_over_eval(a, tbl) && !(whole_agg_quoted_code(a) && eval_code_reads_none(a, tbl));
 }
 /* Only a keyless output can spread a nested opaque reduction (#3323). */
 static ray_t* eval_whole_edge_skip_v(ray_t* expr, ray_t* tbl, bool output) {
