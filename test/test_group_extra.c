@@ -3257,9 +3257,10 @@ static test_result_t test_repeat_f64_failures(void) {
 enum { COLD_ANSWER = 10, COLD_LIMIT, COLD_ERROR, COLD_WRONG, COLD_NULL };
 
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
-/* The swept queries, by index: #3489's first, then #3496's, the last with an
- * `in` predicate.  pdI has n = 1 .. R and k = 1 for its first (R + 1) / 2
- * rows, 2 for the rest: [1 2 3] and [1 1 2] at R = 3. */
+/* The swept queries, by index: #3489's first, then #3496's, the last of
+ * them with an `in` predicate, then #3634's holistic keyless one.  pdI has
+ * n = 1 .. R and k = 1 for its first (R + 1) / 2 rows, 2 for the rest:
+ * [1 2 3] and [1 1 2] at R = 3. */
 static const char* const cold_queries[] = {
     "(select {r: (sum n) from: pdI by: k})",
     "(select {r: (sum (+ n 1)) from: pdI by: k})",
@@ -3268,6 +3269,7 @@ static const char* const cold_queries[] = {
     "(select {r: (sum n) from: pdI})",
     "(select {r: (sum n) from: pdI where: (> n 1)})",
     "(select {r: (sum n) from: pdI where: (in k [2]) by: k})",
+    "(select {r: (med n) from: pdI})",
 };
 enum { COLD_NQ = sizeof cold_queries / sizeof *cold_queries };
 
@@ -3281,6 +3283,7 @@ static void cold_expect(int q, int64_t rows, int64_t r[2], int* nr) {
     case 4: *nr = 1; r[0] = s; break;
     case 5: *nr = 1; r[0] = s - 1; break;
     case 6: *nr = 1; r[0] = s - a; break;
+    case 7: *nr = 1; break;   /* an F64, which cold_check works out */
     default: break;
     }
 }
@@ -3336,6 +3339,9 @@ static int cold_check(ray_t* res, int q, int64_t rows) {
     cold_expect(q, rows, want, &nr);
     if (res->type != RAY_TABLE || ray_table_nrows(res) != nr) return COLD_WRONG;
     ray_t* col = ray_table_get_col(res, ray_sym_intern("r", 1));
+    if (q == 7)   /* the median of 1 .. R */
+        return col && col->type == RAY_F64 && col->len == 1 &&
+               ((const double*)ray_data(col))[0] * 2 == (double)(rows + 1) ? COLD_ANSWER : COLD_WRONG;
     if (!col || col->type != RAY_I64 || col->len != nr) return COLD_WRONG;
     for (int i = 0; i < nr; i++)
         if (((const int64_t*)ray_data(col))[i] != want[i]) return COLD_WRONG;
@@ -3437,22 +3443,22 @@ int group_child_stack_cold(int argc, char** argv) {
 }
 #endif
 
-#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM) && !defined(RAY_STACK_SANITIZED) && defined(__OPTIMIZE__)
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM) && (defined(RAY_STACK_SANITIZED) || defined(__OPTIMIZE__))
 /* Queries qs[0 .. nq) at depths ds[0 .. nd) over ROWS rows (or the table in
- * dir) on every stack from 128 to 640 KB in 1 KB steps, a fresh process
- * each, eight at a time.  The cases that neither answered right nor raised
- * limit, the first described in first; answered[i] counts qs[i]'s answers. */
-static int cold_sweep(const int* qs, int nq, const int* ds, int nd, int rows, const char* dir,
-                      int* answered, char* first, size_t cap) {
-    enum { LO = 128, HI = 640, PAR = 8 };
-    const int ncase = (HI - LO + 1) * nq * nd;
+ * dir) on every stack of LO + i * STEP up to HI KB, a fresh process each,
+ * eight at a time.  The cases that neither answered right nor raised limit,
+ * the first described in first; answered[i] counts qs[i]'s answers. */
+static int cold_sweep_in(const int* qs, int nq, const int* ds, int nd, int rows, const char* dir,
+                         int lo, int hi, int step, int* answered, char* first, size_t cap) {
+    enum { PAR = 8 };
+    const int ncase = ((hi - lo) / step + 1) * nq * nd;
     int pids[PAR], cases[PAR], running = 0, next = 0, bad = 0;
     for (int i = 0; i < nq; i++) answered[i] = 0;
     first[0] = '\0';
     while (next < ncase || running) {
         while (running < PAR && next < ncase) {
             char qv[16], kbs[16], dv[16], rv[16];
-            int c = next, d = c % nd, q = c / nd % nq, kb = LO + c / nd / nq;
+            int c = next, d = c % nd, q = c / nd % nq, kb = lo + c / nd / nq * step;
             snprintf(qv, sizeof qv, "%d", qs[q]);
             snprintf(kbs, sizeof kbs, "%d", kb);
             snprintf(dv, sizeof dv, "%d", ds[d]);
@@ -3475,9 +3481,16 @@ static int cold_sweep(const int* qs, int nq, const int* ds, int nd, int rows, co
         if (!bad++)
             snprintf(first, cap, "%s %d: query %d at depth %d over %d rows%s on a stack of %d KB",
                      WIFSIGNALED(st) ? "signal" : "status", WIFSIGNALED(st) ? WTERMSIG(st) : code,
-                     qs[c / nd % nq], ds[c % nd], rows, dir ? " stored" : "", LO + c / nd / nq);
+                     qs[c / nd % nq], ds[c % nd], rows, dir ? " stored" : "", lo + c / nd / nq * step);
     }
     return bad;
+}
+#endif
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM) && !defined(RAY_STACK_SANITIZED) && defined(__OPTIMIZE__)
+/* Every stack from 128 to 640 KB in 1 KB steps. */
+static int cold_sweep(const int* qs, int nq, const int* ds, int nd, int rows, const char* dir,
+                      int* answered, char* first, size_t cap) {
+    return cold_sweep_in(qs, nq, ds, nd, rows, dir, 128, 640, 1, answered, first, cap);
 }
 #endif
 
@@ -3565,14 +3578,40 @@ static test_result_t test_stored_stack_cold(void) {
     int rc = test_child_run("group/stack_cold", sargs);
     if (rc != 0) { (void)ray_test_rm_rf(path); TEST_ASSERT_FMT(false, "could not store the table: status %d", rc); }
     static const int qs[] = { 0, 1, 2, 3, 4, 5, 6 }, ds[] = { 0, 8 };
-    int answered[COLD_NQ]; char first[200];
-    int bad = cold_sweep(qs, COLD_NQ, ds, 2, 3, path, answered, first, sizeof first);
+    enum { NQ = sizeof qs / sizeof *qs };
+    int answered[NQ]; char first[200];
+    int bad = cold_sweep(qs, NQ, ds, 2, 3, path, answered, first, sizeof first);
     (void)ray_test_rm_rf(path);
     TEST_ASSERT_FMT(bad >= 0, "%s", first);
     TEST_ASSERT_FMT(bad == 0, "%d of %d cases neither answered right nor raised limit, the first: %s",
-                    bad, 513 * COLD_NQ * 2, first);
-    for (int i = 0; i < COLD_NQ; i++)
+                    bad, 513 * NQ * 2, first);
+    for (int i = 0; i < NQ; i++)
         TEST_ASSERT_FMT(answered[i] > 0, "query %d over stored columns never answered, up to 640 KB", i);
+    PASS();
+#endif
+}
+
+/* Under a sanitizer, where exec_group_run's own frame is 181 KB on arm64:
+ * a keyed, a keyless and a holistic keyless group on every 16 KB from 512
+ * to 1040 KB answer right or raise limit (#3634: on arm64 ASan the keyless
+ * one crashed at 543-597 KB, the keyed at 545-571, past exec_group's
+ * check), and each answers by 1040 KB.  Other builds sweep finer above. */
+static test_result_t test_sanitized_stack_cold(void) {
+#if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
+    SKIP("requires POSIX thread stack attributes and a child process");
+#elif !defined(RAY_STACK_SANITIZED)
+    SKIP("sanitizer builds only: the others sweep every 1 KB");
+#else
+    enum { LO = 512, HI = 1040, STEP = 16 };
+    static const int qs[] = { 0, 4, 7 }, ds[] = { 0 };
+    enum { NQ = sizeof qs / sizeof *qs };
+    int answered[NQ]; char first[200];
+    int bad = cold_sweep_in(qs, NQ, ds, 1, 3, NULL, LO, HI, STEP, answered, first, sizeof first);
+    TEST_ASSERT_FMT(bad >= 0, "%s", first);
+    TEST_ASSERT_FMT(bad == 0, "%d of %d cases neither answered right nor raised limit, the first: %s",
+                    bad, ((HI - LO) / STEP + 1) * NQ, first);
+    for (int i = 0; i < NQ; i++)
+        TEST_ASSERT_FMT(answered[i] > 0, "query %d never answered, up to %d KB", qs[i], HI);
     PASS();
 #endif
 }
@@ -3604,6 +3643,7 @@ const test_entry_t group_extra_entries[] = {
     { "group_extra/keyless_stack_cold",  test_keyless_stack_cold,  NULL, NULL },
     { "group_extra/rows_stack_cold",     test_rows_stack_cold,     NULL, NULL },
     { "group_extra/stored_stack_cold",   test_stored_stack_cold,   NULL, NULL },
+    { "group_extra/sanitized_stack_cold", test_sanitized_stack_cold, NULL, NULL },
     { "group_extra/sym_lookup_small_stack", test_sym_lookup_small_stack, NULL, NULL },
     { "group_extra/scalar_sum_f64_parallel",       test_scalar_sum_f64_parallel,       NULL, NULL },
     { "group_extra/scalar_sum_linear_i64_parallel", test_scalar_sum_linear_i64_parallel, NULL, NULL },
