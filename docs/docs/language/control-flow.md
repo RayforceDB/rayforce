@@ -97,7 +97,8 @@ A condition that is a single value, or a vector of another type, is unchanged: i
 
 A query's `if` gives one column, so its arms must have a common type. Two
 numeric arms take the [promotion table](math.md#result-types) (`(if c i 1.5)`
-over an i64 column is f64). Two temporal arms of one type keep it, and a
+over an i64 column is f64, also when no row takes the `1.5`; two exceptions
+follow the example below). Two temporal arms of one type keep it, and a
 temporal arm beside a null literal (`0N`, `0Nd`, `0Np`, ...) keeps its own
 type, the null becoming its null. Arms of two different temporal types (any
 two of DATE, TIME, TIMESTAMP and TIMESPAN) have no common type and raise a
@@ -130,16 +131,27 @@ does, and an `update` of the existing I64 column `v` with that `if` raises
 `type`; cast it, `(as 'I64 (if ...))`, to keep the column's type
 ([#3506](https://github.com/RayforceDB/rayforce/issues/3506)).
 
+There the rows still decide the type when the float arm is one the evaluator
+has to run, or when the `if` is an argument of another call. With `v` as
+`[1 2 3 4]`, `(if (> v 9) (* 0.5 v) (min v 3))` is the i64 column `[1 2 3 3]`
+and `(+ 1 (if (> v 9) 2.5 (min v 3)))` is `[2 3 4 4]`, and the type changes
+once a row takes the float arm. For f64 always, cast the integer arm:
+`(as 'F64 (min v 3))`.
+
 A condition that is one value for the whole column, such as `(> (count s)
 2)`, takes one arm for every row, as outside a query, so its arms need no
 common type: the `if` is the arm it takes, on every route
-([#2104](https://github.com/RayforceDB/rayforce/issues/2104)). Such an `if`
-answers as one whose other arm had the taken arm's type: a single value
-taken beside a column arm is spread over the rows, so an aggregate of it
-reads one value per row, as `(sum 1)` does. The same holds with an
-effect in an arm. Over four rows, `(count (if (> (count v) 9) (do (set n 1)
-v) 0))` is `[4]` in a select and `[4 4 4 4]` in an `update`
-([#2144](https://github.com/RayforceDB/rayforce/issues/2144)). In the
+([#2104](https://github.com/RayforceDB/rayforce/issues/2104)). When both arms
+are numbers and the planner runs the `if`, a column it takes keeps its own
+type and a single value takes the promoted one. With `v` as `[1 2 3 4]`, `(if
+(> (max v) 3) v 2.5)` is i64 and `(if (> (max v) 3) 7 (* v 2.5))` is f64.
+Inside another call the `if` can have the promoted type: `(+ 1 (if (> (max v)
+3) v 2.5))` is f64. Otherwise such an `if` answers as one whose other arm had
+the taken arm's type: a single value taken beside a column arm is spread over
+the rows, so an aggregate of it reads one value per row, as `(sum 1)` does.
+The same holds with an effect in an arm. Over four rows, `(count (if (> (count
+v) 9) (do (set n 1) v) 0))` is `[4]` in a select and `[4 4 4 4]` in an
+`update` ([#2144](https://github.com/RayforceDB/rayforce/issues/2144)). In the
 `update` and the select an effect in the arm taken runs once
 ([#2265](https://github.com/RayforceDB/rayforce/issues/2265)), and beside an
 output read row by row the select gives the `update`'s value on every row

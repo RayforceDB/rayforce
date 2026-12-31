@@ -696,7 +696,7 @@ RTimedead -- [09:30:00.000 11:00:00.000]
 ;; ── (if …) and the two arms of exec_if ────────────────────────────────
 ;; exec_if picks between an eager arm, which fills every row from the node's
 ;; static out_type, and a selected arm, which touches only the rows each
-;; branch supplies and reports the type those rows actually have.  The eager
+;; branch supplies; both give the node's planned type.  The eager
 ;; arm is a candidate only for a non-STR output whose branches are both
 ;; trivial column reads, and it is taken only when workers exist — so the two
 ;; arms have to agree wherever both could apply, or an expression answers
@@ -754,9 +754,8 @@ RTimedead -- [09:30:00.000 11:00:00.000]
 (as 'I64 (at (at (select {r: (if x d 0Nd) from: TN}) 'r) 0)) -- 1
 
 ;; ── an empty branch, whichever one it is ───────────────────────────────
-;; The narrowing looks at whichever branch survived, so an all-false condition
-;; has to be pinned alongside the all-true one: either side can be the empty
-;; one.
+;; Either side can be the empty one, so an all-false condition is pinned
+;; alongside the all-true one: both give the planned type.
 (set TT (table [x ts] (list [true true true] (as 'TIMESTAMP [100 200 300]))))
 (set TFa (table [x ts] (list [false false false] (as 'TIMESTAMP [100 200 300]))))
 ;; a temporal beside a number has no common type (#1485), whichever branch
@@ -796,10 +795,10 @@ RTimedead -- [09:30:00.000 11:00:00.000]
 (at (select {r: (if c (* a a) (* a a)) from: TW}) 'r) -- [1410065408i 1410065408i 1410065408i]
 (at (select {r: (if c (+ b b) (+ b b)) from: TW}) 'r) -- [-5536h -5536h -5536h]
 
-;; ── narrowing belongs to the branch that supplied nothing ──────────────
-;; Two different temporal branches have no common type (#1337; they were
-;; blended into I64), and an empty branch must not hand the answer to the
-;; survivor: the nested form and the plain form both raise.
+;; ── two different temporal branches raise, an empty one included ───────
+;; They have no common type (#1337; they were blended into I64), and a branch
+;; no row takes does not hand the answer to the other: the nested form and the
+;; plain form both raise.
 (set TD (table [x d ts] (list [true true true] (as 'DATE [1 2 3]) (as 'TIMESTAMP [100 200 300]))))
 (select {r: (if x (if x d d) ts) from: TD}) !- type
 (select {r: (if x d ts) from: TD}) !- type
