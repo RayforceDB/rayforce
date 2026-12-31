@@ -2499,6 +2499,15 @@ const ray_sym_rank_t* build_sym_rank(ray_t* col, int64_t nrows, ray_t** hdr_out)
     wctx.blk = blk;
     wctx.ids = ids;
     symrank_tasks(pool, symrank_fill_fn, &wctx, wt);
+    /* A FILE dictionary: the pages of the entries read below, when they are
+     * mostly not in the page cache, are read now in parallel large requests
+     * instead of one fault at a time. */
+    struct ray_sym_domain_s* dom = ray_sym_vec_domain(col);
+    bool runtime = dom == ray_sym_runtime_domain();
+    ray_sym_domain_raw_t raw;
+    bool raw_ok = !runtime && ray_sym_domain_raw_pin(dom, &raw);
+    if (raw_ok && !pool_cancelled(pool))
+        ray_sym_domain_raw_want_marked(&raw, bits, n_words * 64);
     scratch_free(base_hdr);
     scratch_free(bits_hdr);
     if (pool_cancelled(pool)) {
@@ -2522,14 +2531,13 @@ const ray_sym_rank_t* build_sym_rank(ray_t* col, int64_t nrows, ray_t** hdr_out)
         scratch_free(ids_hdr); scratch_free(res_hdr);
         return NULL;
     }
-    struct ray_sym_domain_s* dom = ray_sym_vec_domain(col);
     symrank_str_ctx_t sctx = {
         .ids = ids, .n = n_present, .chunk = schunk, .dom = dom,
-        .runtime = dom == ray_sym_runtime_domain(),
+        .runtime = runtime, .raw_ok = raw_ok,
         .ptrs = ptrs, .lens = lens, .zbytes = zbytes,
         .maxlen = (uint32_t*)(zbytes + st),
     };
-    sctx.raw_ok = !sctx.runtime && ray_sym_domain_raw_pin(dom, &sctx.raw);
+    if (raw_ok) sctx.raw = raw;
     symrank_tasks(pool, symrank_str_fn, &sctx, st);
     if (pool_cancelled(pool)) {
         scratch_free(ptrs_hdr); scratch_free(lens_hdr); scratch_free(tstat_hdr);
