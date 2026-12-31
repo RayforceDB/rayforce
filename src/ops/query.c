@@ -41390,7 +41390,34 @@ static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t 
  * and under arithmetic alike, as a pure helper's whole call does (#1576),
  * whatever its effects: they never choose between a call per row and one
  * call.  Nullary helpers (#3179), aggregate arguments and first/last keep
- * their own rules. */
+ * their own rules.
+ *
+ * #3621. An argument may itself be such a helper call, its arguments
+ * read the same way however deep: (avg (h4 (g k))) runs g once and h4
+ * once over the kept rows, as beside k: 7 and as the direct call does.
+ * An inner helper whose body reduces keeps its route, as an aggregate
+ * argument does.  No depth cutoff: query_enter refuses a text nested past
+ * QUERY_MAX_NEST and keeps the stack for the levels it admits. */
+static bool select_row_helper_args(ray_t* a, ray_t* tbl, bool* reads) {
+    ray_t** as = (ray_t**)ray_data(a);
+    for (int64_t i = 1; i < a->len; i++) {
+        ray_t* x = as[i];
+        if (x && x->type == RAY_LIST && x->len >= 2 && !(x->attrs & ATTR_QUOTED) &&
+            head_calls_user_fn(((ray_t**)ray_data(x))[0])) {
+            ray_t* h = ((ray_t**)ray_data(x))[0];
+            if ((h->type == RAY_LIST ? !key_literal_is_fn(h)
+                                     : query_head_bound(h->i64) || query_head_col_hides(tbl, h->i64)) ||
+                select_mixed_body_reduces(x, tbl) || !select_row_helper_args(x, tbl, reads))
+                return false;
+            continue;
+        }
+        if (expr_contains_agg(x) || query_expr_has_helper(x) || !query_expr_effect_free(x) ||
+            expr_holds_vector_const(x, tbl)) return false;
+        if (expr_refs_row_column(x, tbl)) *reads = true;
+    }
+    return true;
+}
+
 static bool select_row_helper_agg(ray_t* e, ray_t* tbl) {
     if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
     ray_t** es = (ray_t**)ray_data(e);
@@ -41408,13 +41435,7 @@ static bool select_row_helper_agg(ray_t* e, ray_t* tbl) {
     if (h->type == RAY_LIST ? !key_literal_is_fn(h)
                             : query_head_bound(h->i64) || query_head_col_hides(tbl, h->i64)) return false;
     bool reads = false;
-    for (int64_t i = 1; i < a->len; i++) {
-        ray_t* x = as[i];
-        if (expr_contains_agg(x) || query_expr_has_helper(x) || !query_expr_effect_free(x) ||
-            expr_holds_vector_const(x, tbl)) return false;
-        if (expr_refs_row_column(x, tbl)) reads = true;
-    }
-    if (!reads) return false;
+    if (!select_row_helper_args(a, tbl, &reads) || !reads) return false;
     /* a helper the planner writes in place keeps its expansion's route */
     ray_t* x = query_inline_helpers(a, tbl);
     if (!x || RAY_IS_ERR(x)) { if (x) ray_error_free(x); return false; }

@@ -5631,7 +5631,11 @@ reads its argument outside an aggregate, such as `(fn [y] (+ y (sum y)))`,
 or only reads it, such as `(fn [y] (+ y 1))`, reads the row; a helper
 called with no arguments, a parameter or `let` of the query's caller
 that holds a lambda, and a column of the name are not read through. Each
-of these keeps the route it had.
+of these keeps the route it had, except that a call that only reads the
+row, given to a helper left as a call, now runs that outer helper once
+over the kept rows, as beside `k: 7`: `(sum (E2 (gr v) v))` with `gr`
+written `(fn [y] (+ y 1))` gives `24` after one call of `E2`, where it
+made four ([#3621](https://github.com/RayforceDB/rayforce/issues/3621)).
 
 **Migration for a helper given an inlined aggregate ([#3373](https://github.com/RayforceDB/rayforce/issues/3373)).**
 Until 2026-12, alone in a keyless `select`, such a call ran once per kept
@@ -5770,11 +5774,15 @@ and its uses, for example to `other` in
 A helper the planner leaves as a call (one with an effect, or with
 statements it does not open), held by a global, by a local such as a
 function's parameter, or written as a `fn` in the call, whose arguments only
-read the rows, with no aggregate, helper call, effect or vector literal in
-them, runs once over the kept columns in a keyless `select`, alone, beside a
-literal or a column and under arithmetic (`+`, `-`, `*`, `/`, `neg`, `abs`
-and their kin, not inside an `if`) alike
+read the rows, with no aggregate, effect or vector literal in them, runs
+once over the kept columns in a keyless `select`, alone, beside a literal or
+a column and under arithmetic (`+`, `-`, `*`, `/`, `neg`, `abs` and their
+kin, not inside an `if`) alike
 ([#3365](https://github.com/RayforceDB/rayforce/issues/3365)).
+An argument may itself be such a helper's call, its own arguments read the
+same way, however deep: each helper then runs once over the kept rows
+([#3621](https://github.com/RayforceDB/rayforce/issues/3621)). A helper
+whose body aggregates, used as an argument, keeps its own route.
 This holds for `sum`, `prod`, `count`, `avg`, `med`, `min`, `max`, `var`
 and `stddev`. A vector it returns is reduced as it stands. An atom it returns
 stands for every kept row, as a pure helper's does (below). An atom the
@@ -5796,6 +5804,25 @@ ran once, and its atom counted only once (`1`, and `(count (ST v))` with
 `ST` giving `"ab"` counted the text's `2`). To keep one call per row, map
 the helper explicitly: `(sum (map E1 v))` is `20` after four calls, and
 `(sum (map F v))` is `10`, on every route.
+With `n` starting at `0`, `g` written `(fn [x] (+ x n))`, `h4` written
+`(fn [x] (set n (+ n 1)) (set z x) x)` and `k` = `[1 1 2 2]`,
+`(avg (h4 (g k)))` is `1.5` and `(sum (h4 (g k)))` is `6`, after one call
+of `h4`. A `where: (> k 1)` gives `4` for the `sum`, still after one call.
+`(avg (h4 (h4 k)))` calls `h4` twice, as the direct
+`(avg (h4 (h4 [1 1 2 2])))` does.
+
+**Migration for a helper given another helper's call ([#3621](https://github.com/RayforceDB/rayforce/issues/3621)).**
+Until 2026-12, when such a call was the only output, the outer helper ran
+once per kept row. Answers change: `(avg (h4 (g k)))` gave `3.0` after
+four calls, `(sum (h4 (g k)))` gave `12`, and the `where: (> k 1)` sum
+gave `5` after two calls. Call counts change even where the answer does
+not: with `E2` written `(fn [x y] (do (set n (+ n 1)) (+ x y)))` and `gr`
+written `(fn [y] (+ y 1))`, `(sum (E2 (gr v) v))` over `v` = `[1 2 3 4]`
+is still `24`, now after one call of `E2` instead of four. Beside
+`k: 7` the answers and counts were already the new ones. To keep one call
+per row, map a function over the column that makes both calls for one
+cell: `(sum (map (fn [x] (h4 (g x))) k))` gives `12` after four calls of
+`h4`, alone and beside `k: 7`.
 
 The same holds when the aggregate is an operand of arithmetic that keeps a
 value per row, such as `(+ v (prod (K v)))`
