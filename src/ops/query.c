@@ -54692,6 +54692,11 @@ static ray_t* strip_literal_body(ray_t* e, const literal_do_syms_t* ids, int dep
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 || depth > 256) return NULL;
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
+    /* the last form already stripped (NULL: no rewrite) when a do's last
+     * form may bind a name: the loop below takes it as it is, walking it
+     * once per do, not twice per level (#3526) */
+    int64_t walked = e->len;
+    ray_t* kept = NULL;
     if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED)) {
         if (h->i64 == ids->quote_id || h->i64 == ids->fn_id) return NULL;
         if (h->i64 == ids->do_id && e->len > 2 && !ray_env_has_lexical_local(h->i64) &&
@@ -54708,16 +54713,18 @@ static ray_t* strip_literal_body(ray_t* e, const literal_do_syms_t* ids, int dep
                  * (#2575 review) */
                 if (last->type != RAY_LIST || (last->attrs & ATTR_QUOTED) || !literal_do_last_binds(last, false, 0))
                     return last;
-                ray_release(last);
+                walked = e->len - 1;
+                if (last != es[walked]) kept = last;
+                else ray_release(last);
             }
         }
     }
     ray_t* out = NULL;
     for (int64_t i = 0; i < e->len; i++) {
         if (!es[i] || es[i]->type != RAY_LIST) continue;
-        ray_t* x = select_strip_literal_do(es[i], ids, depth + 1, memo);
+        ray_t* x = i == walked ? kept : select_strip_literal_do(es[i], ids, depth + 1, memo);
         if (!x) continue;
-        if (RAY_IS_ERR(x)) { if (out) ray_release(out); return x; }
+        if (RAY_IS_ERR(x)) { if (out) ray_release(out); if (kept) ray_release(kept); return x; }
         if (!out) {
             /* one copy of the list, its items retained */
             if (!(e->attrs & (RAY_ATTR_SLICE | RAY_ATTR_ARENA | RAY_ATTR_HAS_INDEX))) out = ray_alloc_copy(e);
@@ -54726,7 +54733,11 @@ static ray_t* strip_literal_body(ray_t* e, const literal_do_syms_t* ids, int dep
                 for (int64_t j = 0; j < e->len && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, es[j]);
                 if (out && !RAY_IS_ERR(out)) out->attrs = e->attrs;
             }
-            if (!out || RAY_IS_ERR(out)) { ray_release(x); return out ? out : ray_error("oom", NULL); }
+            if (!out || RAY_IS_ERR(out)) {
+                ray_release(x);
+                if (kept && x != kept) ray_release(kept);
+                return out ? out : ray_error("oom", NULL);
+            }
         }
         ray_t** os = (ray_t**)ray_data(out);
         ray_release(os[i]); os[i] = x;
