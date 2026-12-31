@@ -1,0 +1,135 @@
+;; @also-unfused
+;; #3552. In a keyless sum of arithmetic on a helper given an aggregate
+;; (#3348, #3375), a sibling reduction that reads no row runs once even
+;; when it has an effect, and the final atom stands for every kept row,
+;; alone and beside other outputs.
+(set t (table [v] (list [1 2 3 4])))
+(set emptyT (take t 0))
+(set E (fn [x] (do (set calls (+ calls 1)) (set trail (concat trail (list (list 'e x)))) (+ x 1))))
+(set M (fn [x] (do (set mapCalls (+ mapCalls 1)) (set trail (concat trail (list (list 'm x)))) x)))
+(set resetE (fn [] (do (set calls 0) (set mapCalls 0) (set trail (list)))))
+(set observed (fn [r] (list (at r 'r) calls mapCalls)))
+
+;; E once on the atom 10, M twice, in source order: (10 + 1 + 1 + 2) x 4.
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: t})) -- (list [56] 1 2)
+trail -- (list (list 'e 10) (list 'm 1) (list 'm 2))
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) k: 7 from: t})) -- (list [56] 1 2)
+trail -- (list (list 'e 10) (list 'm 1) (list 'm 2))
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) s: (sum v) from: t})) -- (list [56] 1 2)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) w: v from: t})) -- (list [56 56 56 56] 1 2)
+(resetE)
+(observed (select {r: (+ 0 (sum (+ (E (sum v)) (sum (map M [1 2]))))) from: t})) -- (list [56] 1 2)
+(resetE)
+(observed (select {r: (+ 0 (sum (+ (E (sum v)) (sum (map M [1 2]))))) k: 7 from: t})) -- (list [56] 1 2)
+(resetE)
+(observed (select {r: (+ 0 (sum (+ (E (sum v)) (sum (map M [1 2]))))) w: v from: t})) -- (list [56 56 56 56] 1 2)
+;; The sibling first: its calls run first.
+(resetE)
+(observed (select {r: (sum (+ (sum (map M [1 2])) (E (sum v)))) from: t})) -- (list [56] 1 2)
+trail -- (list (list 'm 1) (list 'm 2) (list 'e 10))
+
+;; Two kept rows: (7 + 1 + 3) x 2. M's [1 2] is read whole by map, not
+;; row by row, though as long as the kept rows.
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: t where: (> v 2)})) -- (list [22] 1 2)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) k: 7 from: t where: (> v 2)})) -- (list [22] 1 2)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) s: (sum v) from: t where: (> v 2)})) -- (list [22] 1 2)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) w: v from: t where: (> v 2)})) -- (list [22 22] 1 2)
+(resetE)
+(observed (select {r: (+ 0 (sum (+ (E (sum v)) (sum (map M [1 2]))))) from: t where: (> v 2)})) -- (list [22] 1 2)
+
+;; No kept row, or an empty table: 0, still one call of E and two of M.
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: t where: (> v 9)})) -- (list [0] 1 2)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) k: 7 from: t where: (> v 9)})) -- (list [0] 1 2)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) s: (sum v) from: t where: (> v 9)})) -- (list [0] 1 2)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) w: v from: t where: (> v 9)})) -- (list [] 1 2)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: emptyT})) -- (list [0] 1 2)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) k: 7 from: emptyT})) -- (list [0] 1 2)
+
+;; An M that raises within its two calls: the query raises it in every
+;; layout, after the calls before it in source order.
+(set M (fn [x] (do (set mapCalls (+ mapCalls 1)) (set trail (concat trail (list (list 'm x)))) (if (> mapCalls 1) (raise 99) x))))
+(resetE)
+(try (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: t}) (fn [e] e)) -- 99
+trail -- (list (list 'e 10) (list 'm 1) (list 'm 2))
+(resetE)
+(try (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) k: 7 from: t}) (fn [e] e)) -- 99
+trail -- (list (list 'e 10) (list 'm 1) (list 'm 2))
+(resetE)
+(try (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) s: (sum v) from: t}) (fn [e] e)) -- 99
+trail -- (list (list 'e 10) (list 'm 1) (list 'm 2))
+(resetE)
+(try (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) w: v from: t}) (fn [e] e)) -- 99
+trail -- (list (list 'e 10) (list 'm 1) (list 'm 2))
+(resetE)
+(try (select {r: (+ 0 (sum (+ (E (sum v)) (sum (map M [1 2]))))) from: t}) (fn [e] e)) -- 99
+trail -- (list (list 'e 10) (list 'm 1) (list 'm 2))
+(resetE)
+(try (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: t where: (> v 2)}) (fn [e] e)) -- 99
+trail -- (list (list 'e 7) (list 'm 1) (list 'm 2))
+(resetE)
+(try (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: t where: (> v 9)}) (fn [e] e)) -- 99
+trail -- (list (list 'e 0) (list 'm 1) (list 'm 2))
+(resetE)
+(try (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: emptyT}) (fn [e] e)) -- 99
+trail -- (list (list 'e 0) (list 'm 1) (list 'm 2))
+(resetE)
+(try (select {r: (sum (+ (sum (map M [1 2])) (E (sum v)))) from: t}) (fn [e] e)) -- 99
+trail -- (list (list 'm 1) (list 'm 2))
+(set M (fn [x] (do (set mapCalls (+ mapCalls 1)) (set trail (concat trail (list (list 'm x)))) x)))
+
+;; A sibling that reads a row keeps its route: a column, ...
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (+ v (M 1))))) from: t})) -- (list [28] 4 4)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (+ v (M 1))))) k: 7 from: t})) -- (list [25] 1 1)
+;; ... a global vector as long as the table, ...
+(set V4 [1 2 3 4])
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M V4)))) from: t})) -- (list [54] 4 16)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (+ V4 (M 1))))) from: t})) -- (list [28] 4 4)
+;; ... an enlist of a row, ...
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (enlist (M 1))))) from: t})) -- (list [18] 4 4)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (enlist (M 1))))) k: 7 from: t})) -- (list [12] 1 1)
+;; ... or a helper whose body reads a column (columns are visible inside it).
+(set Mv (fn [x] (do (set mapCalls (+ mapCalls 1)) (+ x (count v)))))
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map Mv [1 2])))) from: t})) -- (list [34] 4 8)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum (map Mv [1 2])))) k: 7 from: t})) -- (list [22] 1 2)
+
+;; A pure sibling is unchanged.
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum [1 2]))) from: t})) -- (list [56] 1 0)
+(resetE)
+(observed (select {r: (sum (+ (E (sum v)) (sum [1 2]))) k: 7 from: t})) -- (list [56] 1 0)
+
+;; Grouped queries and update are unchanged.
+(set g (table [k v] (list ['a 'a 'b 'b] [1 2 3 4])))
+(try (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: g by: k}) (fn [e] (at e 'code))) -- 'domain
+(resetE)
+(at (update {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: t}) 'r) -- [56 56 56 56]
+(list calls mapCalls) -- [1 2]
+
+;; Per-row calls of E: map it over the column as a term of its own; the
+;; sibling's value then counts once per kept row through count.
+(resetE)
+(observed (select {r: (+ (sum (map E v)) (* (count v) (sum (map M [1 2])))) from: t})) -- (list [26] 4 2)
+(resetE)
+(observed (select {r: (+ (sum (map E v)) (* (count v) (sum (map M [1 2])))) k: 7 from: t})) -- (list [26] 4 2)
