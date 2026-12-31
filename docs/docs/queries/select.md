@@ -570,8 +570,7 @@ table or a dict counts it. A name holding a list (a `LIST`, such as
   This does not extend to conditions wrapped in `not`, `and` or `or`, or to
   arms such as `(+ 0 L)`. Direct calls on a vector, `(first (h x))`,
   grouped `select` and ungrouped `update` still raise `type` in this example.
-  To reduce the list cells, project them first. Grouped `update` can also
-  raise `length` when a helper compares a group column with the full `V`.
+  To reduce the list cells, project them first.
   A name holding a dict is read the same way in this position: with
   `(set h (fn [v] (if (> v V) D 0)))`, `r: (h x)` gives each row that takes
   the `D` arm the whole dict, whatever its length, as the inline `if`
@@ -594,8 +593,9 @@ In `update`, a whole list into a typed column, or a new column of it under
 `where:`, is the `type` error any `LIST` value gives there; a new column of
 it under `by:` holds the whole list in every row, as without `by:`. A name
 holding a vector is read differently: a vector as long as the table is a
-column, sliced per group and filtered by `where:`
-([Aggregate sources](#aggregate-sources)). A vector is one value per row of
+column, sliced per group with `by:` or filtered with `where:`
+([Aggregate sources](#aggregate-sources)). An `update` accepts only one
+of those clauses at a time. A vector is one value per row of
 one type, so it lines up with the rows; a list holds arbitrary values (a
 cell may itself be a vector), so it is never taken to be rows. To read a
 list's elements as a column, make it a vector first, e.g. `(as 'I64 L)`. An
@@ -1231,32 +1231,44 @@ is read as its body written in place: with `h` bound to
 counting 3; under `where: (> v 1)` it gives `[0N 14 18]`, still counting 3.
 Each row read the whole `N` and the `update` answered a list of vectors, or a
 `type` error under `where:`. A helper in the test now gives each row's
-verdict, so an arm runs only for the rows that take it, and under `by:` a
-group not as long as `N` raises the `length` error the arithmetic written in
-place raises. So does a global vector or a literal of any other length than
-the table, `(h (+ v [4 5]))` over three rows, which answered a vector per row.
-A helper raises it only when each call is certain to read the argument. One
-it drops, `(fn [x] 7)`, or reads only in the arms of an `if` whose test reads
-no column, `(fn [x lo] (if (> lo 1) x 0))` called as `(cl (+ v N) N)`, as
-`(if (> N 1) (+ v N) 0)` written in place reads none, is passed whole, as
-before: over a table not as long as `N`, and under `by:` in every group, even
-one as long as `N`. So is every argument when only the rows a `where:` keeps
-are evaluated, as for an output with an aggregate. Likewise a test of the
-`update`'s own `if` is per row only when its value reads a column: with `f`
-bound to `(fn [x y] (let z y) x)`, `(> (f (* N 2) (+ v 1)) 6)` reads none,
-as `(> (* N 2) 6)` reads none, and raises nothing.
-Any other call still receives the whole vector, as before: a helper whose
-body reads its argument whole (`sum`, `count`, `reverse`, `map`) or binds it
-by a `let` in a nested `do`, `(fn [x] (do (let y (+ x x)) y))`, or reads,
-itself or in a helper it calls, `N` or any other global that is not a single
-value (so no row mixes its own value of `N` with the whole of the other), has
-an effect, calls itself, names a parameter `N` or is bound by the `update`
-itself, a computed head, and every helper when something else in the
-`update` may bind it, or a global it reads, again (a `set` or `let` of the
-name, also in a nested `do` or `if`, a lambda with an effect, a callback,
-`eval`), or something else in it reads `N` whole. So does a call past what
-is looked into: helpers nested more than 8 deep, more than 256 helper calls,
-or more than 32 names bound in one helper. A `let` written in the `update`
+verdict, so an arm runs only for the rows that take it.
+
+In an `update` with `by:`, a typed vector as long as the **source table**
+follows the rows into each group. This applies to a bare output and to
+elementwise operands, including a test or arm of a row-wise `if`. A dotted
+global such as `my.Y` and a literal vector work the same way as `Y`
+([#3627](https://github.com/RayforceDB/rayforce/issues/3627)).
+
+```lisp
+(set F (table [v g] (list [1 2 3 4] [0 0 0 1])))
+(set Y [50 60 70 80])
+(at (update {r: Y from: F by: g}) 'r)                            ; [50 60 70 80]
+(at (update {r: (+ v Y) from: F by: g}) 'r)                      ; [51 62 73 84]
+(at (update {r: (if (> v 1) (+ v [4 5 6 7]) v) from: F by: g}) 'r) ; [1 7 9 11]
+(at (update {r: (sum Y) from: F by: g}) 'r)                      ; [180 180 180 80]
+```
+
+The first three updates used to raise `length` when a group was shorter
+than the vector. A lookup such as `(at Y 0)` still uses the whole vector,
+and `(if (> v 1) (list v Y) v)` keeps all of `Y` in each pair.
+Other lengths keep their group rules. For example, `r: [4 5 6]` above raises `length` in the
+one-row group. An argument a helper drops or reads only in an arm
+it may skip need not raise a mismatch.
+
+In an effectful update without `by:`, a test that reads only a global
+vector can still read it whole. With `f` bound to
+`(fn [x y] (let z y) x)`, `(> (f (* N 2) (+ v 1)) 6)` ignores the column,
+as `(> (* N 2) 6)` does.
+
+When planning leaves a helper as a call in an effectful update, it keeps
+the argument whole if the helper reads it whole (`sum`, `count`, `reverse`,
+`map`) or binds it in a nested `do`, as in
+`(fn [x] (do (let y (+ x x)) y))`. The same applies if the helper reads
+another global vector, has an effect, calls itself, or could be rebound
+by the update. Without `by:`, naming a parameter `N` or reading `N` whole
+elsewhere in the expression also keeps the argument whole. The per-row
+pass looks through at most 8 nested helpers, 256 helper calls and 32 names
+bound in one helper. A `let` written in the `update`
 is read whole too. To keep the old answer, a vector
 per row, bind the argument with a `let` in the `update` first:
 `(let w (+ v N)) (h w)`
@@ -3198,8 +3210,9 @@ rows each of groups `1`, `2`, `3`, with `x` `[1 2 3 4 5 6]` and `G` `[1 2 3]`:
 An `update` with `by:` whose output a group reads as a `length` error reads
 it the same way and writes each group's value to the group's rows:
 `(update {r: (+ G (max x)) from: t by: k})` gives `r` `[3 3 6 6 9 9]`. A
-vector of another length stays the `length` error. An `update` keeps the
-answers it gave before: a one-value vector is spread over every group, and
+vector as long as the source table pairs each row with its own group's
+aggregate. For example, replacing `G` with `[1 2 3 4 5 6]` gives
+`[3 4 7 8 11 12]`. A one-value vector is spread over every group, and
 when every group has as many rows as the vector, the group's direct call
 reads it per row ([#2158](https://github.com/RayforceDB/rayforce/issues/2158)).
 

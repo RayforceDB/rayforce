@@ -1,0 +1,21 @@
+;; A typed vector follows the source rows through grouping and filtering.
+(set F (table [v g] (list [1 2 3 4] [0 0 0 1])))
+(set Y [50 60 70 80])
+(set my {Y: [50 60 70 80]})
+(at (update {r: Y from: F by: g}) 'r) -- [50 60 70 80]
+(at (update {r: my.Y from: F by: g}) 'r) -- [50 60 70 80]
+(at (update {r: [50 60 70 80] from: F by: g}) 'r) -- [50 60 70 80]
+(at (update {r: (+ v Y) from: F by: g}) 'r) -- [51 62 73 84]
+(at (update {r: (sum Y) from: F by: g}) 'r) -- [180 180 180 80]
+(at (update {r: Y from: F where: (> v 1)}) 'r) -- [0Nl 60 70 80]
+
+(at (update {r: (+ v my.Y) from: F by: g}) 'r) -- [51 62 73 84]
+(at (update {r: (if (> v 1) (+ v [4 5 6 7]) v) from: F by: g}) 'r) -- [1 7 9 11]
+
+;; Other lengths, whole-vector reads and one-row groups.
+(set L (list 1 2 3 4))
+(at (update {r: L from: F by: g}) 'r) -- (list L L L L)
+(update {r: [4 5 6] from: F by: g}) !- length
+(at (update {r: (at Y 0) from: F by: g}) 'r) -- [50 50 50 50]
+(set G [100 200 300])
+(at (update {r: (+ G (max x)) from: (table [x k] (list [10 20 30] [3 1 2])) by: k}) 'r) -- [110 220 330]

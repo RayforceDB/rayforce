@@ -36,11 +36,11 @@
 (at (update {r: (h (if (> (+ v w) 1) (+ v w) 0)) from: u3 by: g}) 'r) -- [10 14 18]
 (at (update {r: (A (if (> (+ v w) 1) (+ v w) 0)) from: u3 by: g}) 'r) -- [28 14 28]
 (at (update {r: (A (if (> (+ v w) 1) (+ v w) 0)) from: u3 by: g}) 'r) -- (at (update {r: (A (+ v w)) from: u3 by: g}) 'r)
-;; a free vector read elementwise is not cut to the group: length, as before
-(update {r: (h (+ v N)) from: u3 by: g}) !- length
-(update {r: (h (if (> (+ v N) 1) (+ v N) 0)) from: u3 by: g}) !- length
+;; The elementwise helper reads N just like w. A reduces a derived local whole.
+(at (update {r: (h (+ v N)) from: u3 by: g}) 'r) -- [10 14 18]
+(at (update {r: (h (if (> (+ v N) 1) (+ v N) 0)) from: u3 by: g}) 'r) -- [10 14 18]
 (update {r: (A (if (> (+ v N) 1) (+ v N) 0)) from: u3 by: g}) !- length
-(update {r: (h (+ (if (> v 1) v 0) N)) from: u3 by: g}) !- length
+(at (update {r: (h (+ (if (> v 1) v 0) N)) from: u3 by: g}) 'r) -- [8 14 18]
 
 ;; -- rows taking either arm --
 (at (update {r: (h (if (> v 1) (+ v N) 0)) from: u3}) 'r) -- [0 14 18]

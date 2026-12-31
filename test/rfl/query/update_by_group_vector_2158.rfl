@@ -2,7 +2,7 @@
 ;; is read as select reads it under the same by: (#2158): a vector beside
 ;; an aggregate as long as the groups gives each group its own element, the
 ;; first with the first group, and each group's value is written to its
-;; rows.  A vector of another length stays the length error.
+;; rows. A vector matching the source follows its rows instead (#3627).
 (set T (table [k x] (list [1 1 2 2 3 3] [1 2 3 4 5 6])))
 (set T4 (table [k x] (list [1 1 2 2 3 3 4 4] [1 2 3 4 5 6 7 8])))
 (set E (fn [e] (at e 'code)))
@@ -48,11 +48,10 @@ C -- 2
 (try ((fn [k] (at (update {r: (+ G (max x)) from: T by: k}) 'r)) [3 3 1 1 2 2]) E) -- 'length
 (try ((fn [] (let k [3 3 1 1 2 2]) (at (update {r: (+ G (max x)) from: T by: k}) 'r))) E) -- 'length
 
-;; any other length is the length error, as in select: more groups, a
-;; table-length vector, one group
+;; A source-length vector follows the rows. Other mismatches still fail.
 (try (at (select {r: (+ G (max x)) from: T4 by: k}) 'r) E) -- 'length
 (try (at (update {r: (+ G (max x)) from: T4 by: k}) 'r) E) -- 'length
-(try (at (update {r: (+ [1 1 1 1 1 1] (max x)) from: T by: k}) 'r) E) -- 'length
+(try (at (update {r: (+ [1 1 1 1 1 1] (max x)) from: T by: k}) 'r) E) -- [3 3 5 5 7 7]
 (try (at (update {r: (+ G (max x)) from: (table [k x] (list [1 1] [1 2])) by: k}) 'r) E) -- 'length
 
 ;; answers update gave before stay: a one-value vector is spread, a vector

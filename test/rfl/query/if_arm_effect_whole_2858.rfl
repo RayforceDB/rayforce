@@ -186,16 +186,13 @@ c -- 2
 (at (select {r: (if (> n 1) (if (> (reverse n) 1) (do (set c (+ c 1)) 1) 0) 5) from: T}) 'r) -- [5 1 1]
 c -- 2
 
-;; the length an update by: enforces: an arm with an effect that a group's
-;; rows take raises the length its direct call raises, after its effect; one
-;; no row takes is not run, its mismatch neither.  An error met before it
-;; wins, the arm not run: the condition's own, a sibling read first, or the
-;; arm's own before the mismatch.  Row by row the arm ran per row
+;; In a grouped update Q follows n. The effect runs once per group
+;; reaching the arm. An earlier error still wins.
 (set Q [4 5 6])
 (set UE (fn [e] (list (at e 'code) (at e 'msg))))
 (set c 0)
-(try (at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) (+ n Q)) 0)) from: T by: k}) 'r) UE) -- (list 'length "ADD: operand lengths must match, got 2 and 3")
-c -- 1
+(try (at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) (+ n Q)) 0)) from: T by: k}) 'r) UE) -- [6 2 12]
+c -- 2
 (set c 0)
 (try (at (select {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) (+ n Q)) 0)) from: T by: k}) 'r) UE) -- (list 'length "ADD: operand lengths must match, got 2 and 3")
 c -- 1
@@ -206,11 +203,11 @@ c -- 0
 (at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) (+ n Q)) 0)) from: T}) 'r) -- [6 9 3]
 c -- 1
 (set c 0)
-(try (at (update {r: (+ n (if (> (reverse n) Q) (do (set c (+ c 1)) 1) 0)) from: T by: k}) 'r) UE) -- (list 'length "GT: operand lengths must match, got 2 and 3")
+(try (at (update {r: (+ n (if (> (reverse n) Q) (do (set c (+ c 1)) 1) 0)) from: T by: k}) 'r) UE) -- [1 2 3]
 c -- 0
 (set c 0)
-(try (at (update {r: (+ (+ n Q) (if (> (reverse n) 1) (do (set c (+ c 1)) 1) 0)) from: T by: k}) 'r) UE) -- (list 'length "ADD: operand lengths must match, got 2 and 3")
-c -- 0
+(try (at (update {r: (+ (+ n Q) (if (> (reverse n) 1) (do (set c (+ c 1)) 1) 0)) from: T by: k}) 'r) UE) -- [6 7 10]
+c -- 2
 (set c 0)
 (try (at (update {r: (+ n (if (> (reverse n) 1) (do (set c (+ c 1)) (raise 'boom) (+ n Q)) 0)) from: T by: k}) 'r) (fn [e] e)) -- 'boom
 c -- 1

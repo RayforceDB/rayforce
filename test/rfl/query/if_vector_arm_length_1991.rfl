@@ -172,7 +172,7 @@ C -- 1
 (at (select {n: (try (if (> v 100) [1 2] 0) 9) from: T by: k}) 'n) -- (list [0 0] 9)
 (at (select {n: (count (try (if (> v 1) [1 2] 0) 9)) from: T by: k}) 'n) -- [2 3]
 (at (select {n: (try (if (gt2 v) [1 2] 0) 9) from: T by: k}) 'n) -- (list (list 0 0) (list [1 2] [1 2] [1 2]))
-(update {n: (if (> v 100) [10 20 30 40 50] 0) from: T by: k}) !- length
+(at (update {n: (if (> v 100) [10 20 30 40 50] 0) from: T by: k}) 'n) -- [0 0 0 0 0]
 (at (update {n: (if (< v 1000) v [1 2]) from: T by: k}) 'n) -- [0 1 2 3 4]
 ;; under where:, an arm as long as the table is read against its rows
 (at (select {n: (if (> v 3) [10 20 30 40 50] 0) from: T where: (> v 2)}) 'n) -- [0 50]

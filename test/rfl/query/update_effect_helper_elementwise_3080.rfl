@@ -55,38 +55,36 @@ c -- 2
 (at (update {r: (if (> (+ (+ v N) (+ v N)) 11) (do (set c (+ c 1)) v) 0) from: u3}) 'r) -- [0 2 3]
 c -- 2
 
-;; -- groups not as long as N: the expanded form's length error, after the
-;; first group's two effects, with the same message --
+;; N follows the source rows through the grouped calls and the
+;; expanded form. Each taken row runs the effect once.
 (set c 0)
 (set E (try (update {r: (if (> v 0) (do (set c (+ c 1)) (+ (+ v N) (+ v N))) 0) from: u4 by: k}) (fn [e] e)))
-(at E 'code) -- 'length
-c -- 2
+(at E 'r) -- [10 14 18]
+c -- 3
 (set c 0)
 (try (update {r: (if (> v 0) (do (set c (+ c 1)) (h (+ v N))) 0) from: u4 by: k}) (fn [e] e)) -- E
-c -- 2
+c -- 3
 (set c 0)
 (try (update {r: (if (> v 0) (do (set c (+ c 1)) (g (+ v N))) 0) from: u4 by: k}) (fn [e] e)) -- E
-c -- 2
+c -- 3
 
-;; -- a helper in a grouped condition: the expanded form's own error,
-;; message and all, after the same two effects --
+;; The grouped condition takes the last two rows.
 (set c 0)
 (set EC (try (update {r: (if (> (+ (+ v N) (+ v N)) 11) (do (set c (+ c 1)) v) 0) from: u4 by: k}) (fn [e] e)))
-(at EC 'code) -- 'length
+(at EC 'r) -- [0 2 3]
 c -- 2
 (set c 0)
 (try (update {r: (if (> (g (+ v N)) 11) (do (set c (+ c 1)) v) 0) from: u4 by: k}) (fn [e] e)) -- EC
 c -- 2
 
-;; -- a second parameter read whole leaves the first read per row, and
-;; grouped, the first one's length error --
+;; The second argument is read whole and N follows the source rows.
 (set xy (fn [x y] (+ x (sum y))))
 (set c 0)
 (at (update {r: (if (> v 0) (do (set c (+ c 1)) (xy (+ v N) [1 2 3])) 0) from: u3}) 'r) -- [11 13 15]
 c -- 3
 (set c 0)
-(try (update {r: (if (> v 0) (do (set c (+ c 1)) (xy (+ v N) [1 2 3])) 0) from: u4 by: k}) (fn [e] e)) -- E
-c -- 2
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (xy (+ v N) [1 2 3])) 0) from: u4 by: k}) 'r) -- [11 13 15]
+c -- 3
 
 ;; -- many elementwise builtins beside the call do not use up the helper
 ;; calls read through --
@@ -174,9 +172,9 @@ c -- 3
 (set c 0)
 (at (update {r: (if (> v 0) (do (set c (+ c 1)) (hN (+ v N))) 0) from: u3}) 'r) -- M
 c -- 3
-;; and under by: on groups not as long as N, as before: no length error
+;; A private column does not collide with the parameter named N.
 (set c 0)
-(at (update {r: (if (> v 0) (do (set c (+ c 1)) (hN (+ v N))) 0) from: u4 by: k}) 'r) -- M
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (hN (+ v N))) 0) from: u4 by: k}) 'r) -- [10 14 18]
 c -- 3
 ;; h's body written in the update keeps its let: read whole, as before
 (set c 0)
@@ -306,8 +304,8 @@ c -- 3
 (at (update {r: (if (> v 0) (do (set c (+ c 1)) (ps (+ v N))) 0) from: u3 where: (> v 1)}) 'r) -- [0N 12 14]
 c -- 3
 (set c 0)
-(try (update {r: (if (> v 0) (do (set c (+ c 1)) (ps (+ v N))) 0) from: u4 by: k}) (fn [e] e)) -- E
-c -- 2
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (ps (+ v N))) 0) from: u4 by: k}) 'r) -- [10 12 14]
+c -- 3
 ;; -- a global the update replaces before the call: read as before,
 ;; directly, through a helper called on another value, and by a let --
 (set P 1)
@@ -469,13 +467,12 @@ c -- 2
 (set c 0)
 (at (update {r: (if (> (cx (+ v N) v) 11) (do (set c (+ c 1)) v) 0) from: u4 by: k}) 'r) -- [0 0 0]
 c -- 0
-;; read by some rows: per row over the whole table, whole over groups, also
-;; when a group is as long as the vector by chance
+;; Source-length N follows each row. Group-length Q stays whole here.
 (set c 0)
 (at (update {r: (if (> v 0) (do (set c (+ c 1)) (cy (+ v N) v)) 0) from: u3 by: k}) 'r) -- [0 7 9]
 c -- 3
 (set c 0)
-(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cy (+ v N) v)) 0) from: u4 by: k}) 'r) -- (list 0 [6 7 8] [7 8 9])
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cy (+ v N) v)) 0) from: u4 by: k}) 'r) -- [0 7 9]
 c -- 3
 (set c 0)
 (at (update {r: (if (> v 0) (do (set c (+ c 1)) (cy (+ v Q) v)) 0) from: u4 by: k}) 'r) -- (list 0 [3 4] [4 5])
@@ -485,9 +482,9 @@ c -- 3
 (set c 0)
 (at (try (update {r: (if (> v 0) (do (set c (+ c 1)) (xy (+ v N) [1 2 3])) 0) from: u3 where: (> v 1)}) (fn [e] e)) 'code) -- 'type
 c -- 2
-;; a vector the update reads whole elsewhere is whole in the helper too
+;; A whole read in set leaves the elementwise read in g independent.
 (set c 0)
-(at (update {r: (if (> v 0) (do (set c (+ c 1)) (set S0 (+ v N)) (g (+ v N))) 0) from: u4 by: k}) 'r) -- M
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (set S0 (+ v N)) (g (+ v N))) 0) from: u4 by: k}) 'r) -- [10 14 18]
 c -- 3
 ;; nor is one of the kept rows' length by chance read per row there
 (set c 0)
@@ -498,12 +495,12 @@ c -- 2
 (set c 0)
 (at (update {r: (if (> v 0) (do (set c (+ c 1)) (ct (+ v Q))) 0) from: u3}) 'r) -- (list [8 9] [9 10] [10 11])
 c -- 3
-;; so is a helper's test of the vector alone, which reads no row's value
+;; A test of N alone also reads the source rows under by:.
 (set c 0)
-(at (update {r: (if (> v 0) (do (set c (+ c 1)) (h N)) 0) from: u4 by: k}) 'r) -- (list [8 10 12] [8 10 12] [8 10 12])
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (h N)) 0) from: u4 by: k}) 'r) -- [8 10 12]
 c -- 3
 (set c 0)
-(at (update {r: (if (> v 0) (do (set c (+ c 1)) (if (> (+ N N) 1) (+ N N) N)) 0) from: u4 by: k}) 'r) -- (list [8 10 12] [8 10 12] [8 10 12])
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (if (> (+ N N) 1) (+ N N) N)) 0) from: u4 by: k}) 'r) -- [8 10 12]
 c -- 3
 ;; -- read by every row: the inline length error, also for a vector or a
 ;; literal of another length than the table --
@@ -525,33 +522,29 @@ c -- 3
 (at (update {r: (if (> v 0) (do (set c (+ c 1)) (let w (+ v Q)) (g w)) 0) from: u3}) 'r) -- (list [4 6] [6 8] [8 10])
 c -- 3
 
-;; -- an `if` in a helper whose test reads only N is not per row, though
-;; another argument reads a column: no row is certain to read x, so groups
-;; and tables not as long as N read it whole, as before and as written in
-;; place, (if (> N 1) (+ v N) 0); inside another helper, in the update's
-;; test, and when the arm never returns x too --
+;; A grouped test of N reads a column even when no other column is
+;; mentioned in the test. A vector of another length stays whole.
 (set u6 (table [v k] (list [1 2 3 4 5 6] [0 0 0 0 0 0])))
-(set CL (list [5 6 7] [6 7 8] [7 8 9]))
 (set cl (fn [x lo] (if (> lo 1) x 0)))
 (set c 0)
-(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cl (+ v N) N)) 0) from: u4 by: k}) 'r) -- CL
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cl (+ v N) N)) 0) from: u4 by: k}) 'r) -- [5 7 9]
 c -- 3
 (set c 0)
-(at (update {r: (if (> v 0) (do (set c (+ c 1)) (if (> N 1) (+ v N) 0)) 0) from: u4 by: k}) 'r) -- CL
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (if (> N 1) (+ v N) 0)) 0) from: u4 by: k}) 'r) -- [5 7 9]
 c -- 3
 (set c 0)
 (at (update {r: (if (> v 0) (do (set c (+ c 1)) (cl (+ v N) N)) 0) from: u6}) 'r) -- (list [5 6 7] [6 7 8] [7 8 9] [8 9 10] [9 10 11] [10 11 12])
 c -- 6
 (set wcl (fn [x y] (cl x y)))
 (set c 0)
-(at (update {r: (if (> v 0) (do (set c (+ c 1)) (wcl (+ v N) N)) 0) from: u4 by: k}) 'r) -- CL
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (wcl (+ v N) N)) 0) from: u4 by: k}) 'r) -- [5 7 9]
 c -- 3
 (set c 0)
-(at (update {r: (if (> (cl (+ v N) N) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) 'r) -- (list [0 0 1] [0 2 2] [3 3 3])
-c -- 3
+(at (update {r: (if (> (cl (+ v N) N) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) 'r) -- [0 2 3]
+c -- 2
 (set cl0 (fn [x lo] (if (> lo 1) 7 0)))
 (set c 0)
-(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cl0 (+ v N) N)) 0) from: u4 by: k}) 'r) -- (list [7 7 7] [7 7 7] [7 7 7])
+(at (update {r: (if (> v 0) (do (set c (+ c 1)) (cl0 (+ v N) N)) 0) from: u4 by: k}) 'r) -- [7 7 7]
 c -- 3
 ;; on a table as long as N each row reads its own cell
 (set c 0)
@@ -561,15 +554,13 @@ c -- 3
 (at (update {r: (if (> v 0) (do (set c (+ c 1)) (cl (+ v N) N)) 0) from: u3 where: (> v 1)}) 'r) -- [0N 7 9]
 c -- 3
 
-;; -- a test that reads a column only by an argument the helper drops is
-;; not per row, as (> (* N 2) 6) written in place is not: no length error
-;; on groups or a table not as long as N --
+;; N supplies the rows even if the helper drops the other column.
 (set f (fn [x y] (let z y) x))
 (set c 0)
-(at (update {r: (if (> (f (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) 'r) -- (list [1 1 1] [2 2 2] [3 3 3])
+(at (update {r: (if (> (f (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) 'r) -- [1 2 3]
 c -- 3
 (set c 0)
-(at (update {r: (if (> (* N 2) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) 'r) -- (list [1 1 1] [2 2 2] [3 3 3])
+(at (update {r: (if (> (* N 2) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) 'r) -- [1 2 3]
 c -- 3
 (set c 0)
 (at (update {r: (if (> (f (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) 0) from: u6}) 'r) -- (list [1 1 1] [2 2 2] [3 3 3] [4 4 4] [5 5 5] [6 6 6])
@@ -578,19 +569,19 @@ c -- 6
 (at (update {r: (if (> (f (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) 0) from: u3}) 'r) -- [1 2 3]
 c -- 3
 ;; a helper whose value reads the column, or a second test that reads one,
-;; is per row: the length error of the form written in place
+;; reads the same cells as the form written in place.
 (set fs (fn [x y] (+ x y)))
 (set c 0)
 (set EF (try (update {r: (if (> (+ (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) (fn [e] e)))
-(at EF 'code) -- 'length
-c -- 2
+(at EF 'r) -- [1 2 3]
+c -- 3
 (set c 0)
 (try (update {r: (if (> (fs (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) 0) from: u4 by: k}) (fn [e] e)) -- EF
-c -- 2
+c -- 3
 (set c 0)
 (set EM (try (update {r: (if (> (* N 2) 6) (do (set c (+ c 1)) v) (> v 1) 5 0) from: u4 by: k}) (fn [e] e)))
-(at EM 'code) -- 'length
-c -- 2
+(at EM 'r) -- [1 2 3]
+c -- 3
 (set c 0)
 (try (update {r: (if (> (f (* N 2) (+ v 1)) 6) (do (set c (+ c 1)) v) (> v 1) 5 0) from: u4 by: k}) (fn [e] e)) -- EM
-c -- 2
+c -- 3
