@@ -7459,8 +7459,9 @@ static bool cdk_same(const char* q, const char* by, const char* proj, const char
  * the key is a parted I64 or SYM (and the partition date, a MAPCOMMON
  * key, with an I64 takes another route, the counts the same).  A key holding most rows declines the route (its partition would
  * be one worker's), from the first rows or after the budget has trimmed
- * partitions, and the counts stay those of the oracle; a table sorted by
- * its key, chunks of few keys and a short last one, keeps the route.  Run at 4 workers;
+ * its partition, and the counts stay those of the oracle; a table sorted
+ * by its key, a chunk all of one key holding a tenth of the rows, keeps
+ * the route.  Run at 4 workers;
  * the pool is put back before any assert. */
 static test_result_t test_cd_keyed_partitions(void) {
 #ifndef RAY_OS_WINDOWS
@@ -7598,14 +7599,17 @@ static test_result_t test_cd_keyed_partitions(void) {
         { "(do (set i (til 1070000)) (set KP (table [k v w] (list (concat (til 70000) (take 1000000 0)) i (% i 1000)))) (set i 0) 0)",
           "(select {from: KP by: k n: (count v) u0: (count (distinct v)) u1: (count (distinct w))})",
           "'k", "k: k", v2, 2, DECLINED, false },
-        /* 150 000 keys over the first 500 000 rows, then key 0 on the
-         * 700 000 left: the budget trims partitions before key 0 comes */
-        { "(do (set i (til 1200000)) (set KP (table [k v w] (list (if (< i 500000) (+ 1 (% i 150000)) 0) i (% i 1000)))) (set i 0) 0)",
+        /* 150 000 keys over the first 500 000 rows, then key 150179 on
+         * the 700 000 left: the budget trims partitions before it comes,
+         * from the top, and its partition is the top one (63 of 64 at 4
+         * workers and 150 001 groups) */
+        { "(do (set i (til 1200000)) (set KP (table [k v w] (list (if (< i 500000) (+ 1 (% i 150000)) 150179) i (% i 1000)))) (set i 0) 0)",
           "(select {from: KP by: k n: (count v) u0: (count (distinct v)) u1: (count (distinct w))})",
           "'k", "k: k", v2, 2, DECLINED_TRIMMED, true },
-        /* sorted by the key, ten rows a key, 1 000 003 rows: chunks of
-         * few keys each and a last one of a few rows */
-        { "(do (set i (til 1000003)) (set KP (table [k v w] (list (div i 10) (% i 7) (% (* i 7919) 1000)))) (set i 0) 0)",
+        /* sorted by the key: key 0 on the first 100 000 rows (a chunk of
+         * its rows alone under the budget, a tenth of the table), then
+         * ten rows a key, the last key three */
+        { "(do (set i (til 1100003)) (set KP (table [k v w] (list (if (< i 100000) 0 (+ 1 (div (- i 100000) 10))) (% i 7) (% (* i 7919) 1000003)))) (set i 0) 0)",
           "(select {from: KP by: k n: (count v) u0: (count (distinct v)) u1: (count (distinct w))})",
           "'k", "k: k", v2, 2, KEYED, true },
     };
