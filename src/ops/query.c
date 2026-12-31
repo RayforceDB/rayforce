@@ -29710,12 +29710,30 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows, boo
     size_t gv_bytes = gv_max * sizeof(int64_t);
     if ((uint64_t)ncols_max > (SIZE_MAX - gv_bytes) / col_bytes || ncols_max > INT32_MAX)
         return ray_error("limit", "query: too many column or global references");
+    /* On a wide table the references are collected first, on the stack:
+     * when they fit, the carve holds just those, not the table's width
+     * (#3528).  Each array holds at most one entry per reference. */
+    int64_t probe[17];
+    int n_probe = -1, n_probe_named = 0;
+    if (RAY_UNLIKELY(ncols_max > 16)) {
+        n_probe_named = collect_col_refs(expr, tbl, probe, 17, 0);
+        n_probe = collect_quoted_col_refs(expr, tbl, probe, 17, n_probe_named);
+        if (n_probe < 17) ncols_max = n_probe > 0 ? n_probe : 1;
+        else n_probe = -1;   /* more than 16: the full carve, collected again */
+    }
     ray_t* refs_hdr = NULL;
     int64_t* col_syms = (int64_t*)scratch_alloc(&refs_hdr, (size_t)ncols_max * col_bytes + gv_bytes);
     if (!col_syms) return ray_error("oom", NULL);
-    int n_cols = collect_col_refs(expr, tbl, col_syms, (int)ncols_max, 0);
-    int n_named = n_cols;
-    n_cols = collect_quoted_col_refs(expr, tbl, col_syms, (int)ncols_max, n_cols);
+    int n_cols, n_named;
+    if (n_probe >= 0) {
+        memcpy(col_syms, probe, (size_t)n_probe * sizeof(int64_t));
+        n_cols = n_probe;
+        n_named = n_probe_named;
+    } else {
+        n_cols = collect_col_refs(expr, tbl, col_syms, (int)ncols_max, 0);
+        n_named = n_cols;
+        n_cols = collect_quoted_col_refs(expr, tbl, col_syms, (int)ncols_max, n_cols);
+    }
     ray_t** cols = (ray_t**)(col_syms + ncols_max);
     /* The string and symbol cells marked for this row (RAY_ATTR_STR_CELL,
      * RAY_ATTR_SYM_COLCELL): the mark is cleared once the row is evaluated,
@@ -43535,6 +43553,53 @@ static bool query_inline_pure(ray_t* expr, int depth);
 static int collect_col_refs_walk(ray_t* expr, ray_t* tbl, int64_t* out_syms,
                                  int max_out, int n, bool sym_vecs_data);
 
+/* The RN_FNS walk's state (#3528): the table bound, the parameter vectors
+ * of the lambdas it is inside (outermost first), those from `base` on in
+ * scope: a global lambda's body sees none of its caller's (parameters are
+ * lexical), and a name in scope is a parameter, whatever it holds, so
+ * never called; the global lambdas it is inside (a recursive one
+ * declines), those judged already in this binding (judged once: their
+ * answer does not depend on where they are named) and how many bodies it
+ * walked (past BIND_FN_WALKS it declines), and the columns their bodies
+ * read, collected as collect_col_refs_set and collect_sym_lit_cols collect
+ * a written expression's.  While `scoped`, those collections pass over a
+ * name a parameter in scope hides.  `col_key`/`col_has` cache whether a
+ * name is one of `tbl`'s columns (bind_fn_col): the schema search is
+ * linear in the width, and a helper chain names the same few names over
+ * and over; `sym_key`/`sym_mode`/`sym_ok` cache, per walk mode, the
+ * judgment of a name no parameter in scope has. */
+#define BIND_FN_DEPTH 8
+#define BIND_FN_WALKS 64
+#define BIND_FN_COLS 64   /* the name cache's slots, a power of two */
+typedef struct {
+    ray_t* tbl;
+    int64_t* ids; int64_t n, cap; ray_t* hdr;
+    int64_t local_ids[16];
+    ray_t* params[BIND_FN_DEPTH]; int np, base;
+    ray_t* helpers[BIND_FN_DEPTH]; int nh;
+    ray_t* done[BIND_FN_WALKS]; int8_t done_mode[BIND_FN_WALKS]; int nd, walks;
+    int64_t col_key[BIND_FN_COLS]; bool col_has[BIND_FN_COLS];
+    int64_t sym_key[BIND_FN_COLS]; uint8_t sym_mode[BIND_FN_COLS]; bool sym_ok[BIND_FN_COLS];
+    int64_t fn_id, quote_id;   /* the names fn and quote, interned once a binding */
+    bool oom, scoped;
+} bind_fn_t;
+static _Thread_local bind_fn_t* g_bind_fn;
+static bool bind_fn_param(int64_t id);
+static bool bind_fn_written(ray_t* e);
+/* tbl_has_col for the walk's own table, `tbl`, through the name cache;
+ * any other table (or none) as tbl_has_col. */
+static inline uint32_t bind_fn_slot(int64_t id) {
+    return (uint32_t)(((uint64_t)id * 0x9E3779B97F4A7C15ull) >> 58);   /* 6 bits: BIND_FN_COLS */
+}
+static bool bind_fn_col(ray_t* tbl, int64_t id) {
+    bind_fn_t* b = g_bind_fn;
+    if (!b || tbl != b->tbl) return tbl && tbl_has_col(tbl, id);
+    uint32_t k = bind_fn_slot(id);
+    if (b->col_key[k] != id) { b->col_key[k] = id; b->col_has[k] = tbl_has_col(tbl, id); }
+    return b->col_has[k];
+}
+
+
 /* The table a nested select (select D) reads, when the planner can tell it
  * without running user code: from: names a table (a global, a parameter or
  * a let; not a column of the outer table `tbl`), or is an expression of
@@ -43554,7 +43619,10 @@ static ray_t* nested_select_table(ray_t* d, ray_t* tbl) {
     if (from->type != RAY_LIST || (from->attrs & ATTR_QUOTED) || !query_inline_pure(from, 0)) return NULL;
     int64_t ref;
     if (collect_col_refs_walk(from, tbl, &ref, 1, 0, true) != 0) return NULL;
+    bind_fn_t* fup = g_bind_fn;   /* a query it runs is none of the bind walk's (#3528) */
+    g_bind_fn = NULL;
     ray_t* v = ray_eval(from);
+    g_bind_fn = fup;
     if (!v) return NULL;
     if (RAY_IS_ERR(v)) { ray_error_free(v); return NULL; }
     if (v->type != RAY_TABLE) { ray_release(v); return NULL; }
@@ -43576,8 +43644,9 @@ static int64_t collect_col_refs_walk_once(ray_t* e, int64_t at, void* arg) {
 }
 static int collect_col_refs_walk(ray_t* expr, ray_t* tbl, int64_t* out_syms,
                                  int max_out, int n, bool sym_vecs_data) {
-    /* in a nested select the names are read in its scope: walked each time */
-    if (RAY_LIKELY(!form_shared(expr)) || g_nested_scope_n > 0)
+    /* in a nested select the names are read in its scope: walked each time,
+     * as inside a lambda the bind walk collects past its parameters */
+    if (RAY_LIKELY(!form_shared(expr)) || g_nested_scope_n > 0 || (g_bind_fn && g_bind_fn->np))
         return collect_col_refs_walk_form(expr, tbl, out_syms, max_out, n, sym_vecs_data);
     col_refs_arg_t a = { tbl, out_syms, max_out, n, sym_vecs_data };
     form_once(expr, out_syms, 0, collect_col_refs_walk_once, &a);
@@ -43592,7 +43661,10 @@ static int collect_col_refs_walk_form(ray_t* expr, ray_t* tbl, int64_t* out_syms
         if (expr->attrs & ATTR_QUOTED)
             return tbl_has_col(tbl, expr->i64)
                 ? col_refs_add(out_syms, max_out, n, expr->i64) : n;
-        if (tbl_has_col(tbl, expr->i64))
+        if (RAY_UNLIKELY(g_bind_fn != NULL) && g_bind_fn->scoped) {   /* #3528 */
+            if (bind_fn_param(expr->i64)) return n;
+            if (bind_fn_col(tbl, expr->i64)) return col_refs_add(out_syms, max_out, n, expr->i64);
+        } else if (tbl_has_col(tbl, expr->i64))
             return col_refs_add(out_syms, max_out, n, expr->i64);
         if (ray_sym_is_dotted(expr->i64)) {
             const int64_t* segs;
@@ -43605,9 +43677,19 @@ static int collect_col_refs_walk_form(ray_t* expr, ray_t* tbl, int64_t* out_syms
     if (expr->type == RAY_LIST) {
         ray_t** elems = (ray_t**)ray_data(expr);
         int64_t cnt = ray_len(expr);
+        /* a written lambda's body, its parameters in scope (#3528) */
+        if (RAY_UNLIKELY(g_bind_fn != NULL) && g_bind_fn->scoped && bind_fn_written(expr) &&
+            g_bind_fn->np < BIND_FN_DEPTH) {
+            g_bind_fn->params[g_bind_fn->np++] = elems[1];
+            for (int64_t i = 2; i < cnt && n < max_out; i++)
+                n = collect_col_refs_walk(elems[i], tbl, out_syms, max_out, n, sym_vecs_data);
+            g_bind_fn->np--;
+            return n;
+        }
         if (cnt == 2 && elems[0] && elems[0]->type == -RAY_SYM &&
             !(elems[0]->attrs & ATTR_QUOTED) &&
-            elems[0]->i64 == ray_sym_intern("quote", 5) && quote_name_builtin(elems[0]->i64))
+            elems[0]->i64 == (RAY_UNLIKELY(g_bind_fn != NULL) ? g_bind_fn->quote_id : ray_sym_intern("quote", 5)) &&
+            quote_name_builtin(elems[0]->i64))
             return n;
         if (cnt == 2 && RAY_UNLIKELY(value_fn_head(elems[0]))) return n;
         /* (select D) with a table the planner sees: D's clauses in its
@@ -43646,7 +43728,9 @@ static int collect_col_refs_walk_form(ray_t* expr, ray_t* tbl, int64_t* out_syms
         }
         /* a head the builtin of its name answers reads no column of that
          * name (query_head_col_hides, #2072): `sum` in (sum g) (#3184) */
-        int64_t from = cnt && col_ref_head_builtin(elems[0], tbl) ? 1 : 0;
+        int64_t from = cnt && (RAY_LIKELY(g_bind_fn == NULL) || !g_bind_fn->scoped ||   /* #3528: no column, no search */
+                               (elems[0] && elems[0]->type == -RAY_SYM && bind_fn_col(tbl, elems[0]->i64))) &&
+                       col_ref_head_builtin(elems[0], tbl) ? 1 : 0;
         for (int64_t i = from; i < cnt && n < max_out; i++)
             n = collect_col_refs_walk(elems[i], tbl, out_syms, max_out, n, sym_vecs_data);
         return n;
@@ -43724,7 +43808,12 @@ static inline bool update_spread_head(const ray_t* h) {
  * body that reads a column the keep set dropped (#1773). */
 /* RN_EVAL: a call of eval whose code reads no group's rows reads no column
  * (eval_call_head and eval_code_invariant, #3184). */
-enum { RN_LITS = 1, RN_CALLS = 2, RN_EVAL = 4 };
+/* RN_FNS (with RN_CALLS, under bind_referenced_columns' judgement of a wide
+ * table, g_bind_fn): a written lambda (fn [p..] body..) is judged by its
+ * body, its parameters names that read no column, and a global lambda
+ * named as a value, a call's head or a higher-order builtin's function by
+ * its body, whose columns g_bind_fn collects (#3528). */
+enum { RN_LITS = 1, RN_CALLS = 2, RN_EVAL = 4, RN_FNS = 8 };
 /* The columns the code of each eval of fixed code, (eval (parse "text")) or
  * (eval (quote ...)), the RN_EVAL judgement of bind_referenced_columns
  * took may read (bind_eval_reads_note, #3281, #3315), judged once for the
@@ -43814,6 +43903,139 @@ static bool lit_call_sees_all(ray_t** el, int64_t len) {
     return true;
 }
 
+static int collect_sym_lit_cols(ray_t* e, ray_t* tbl, int64_t* out, int max, int n);
+static int collect_col_refs_set(ray_t* expr, ray_t* tbl, int64_t* out_syms, int max_out, int n);
+
+/* Is `id` a parameter of a lambda the walk is inside, in scope? */
+static bool bind_fn_param(int64_t id) {
+    for (int k = g_bind_fn->base; k < g_bind_fn->np; k++) {
+        ray_t* p = g_bind_fn->params[k];
+        for (int64_t i = 0; i < p->len; i++)
+            if (ray_read_sym(ray_data(p), i, RAY_SYM, p->attrs) == id) return true;
+    }
+    return false;
+}
+
+/* A lambda's parameter list the walk takes: a symbol vector, or an empty
+ * vector of no parameters; NULL for anything else. */
+static ray_t* bind_fn_params(ray_t* p) {
+    if (!p || !ray_is_vec(p)) return NULL;
+    return p->type == RAY_SYM || p->len == 0 ? p : NULL;
+}
+
+/* Is `e` a written lambda, (fn [p..] body..), the evaluator makes as it
+ * reads it (its head spelled fn, the reserved special form)? */
+static bool bind_fn_written(ray_t* e) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    if (!el[0] || el[0]->type != -RAY_SYM || (el[0]->attrs & ATTR_QUOTED) ||
+        el[0]->i64 != g_bind_fn->fn_id || bind_fn_param(el[0]->i64) ||
+        bind_fn_col(g_bind_fn->tbl, el[0]->i64)) return false;
+    ray_t* fn = lit_named_builtin(el[0]);
+    return fn && fn->type == RAY_VARY && (ray_vary_fn)(uintptr_t)fn->i64 == ray_fn &&
+           bind_fn_params(el[1]);
+}
+
+/* The global lambda the bare name `h` holds, read where no parameter,
+ * local or column of its name hides it; NULL for anything else. */
+static ray_t* bind_fn_named(ray_t* h) {
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_sym_is_dotted(h->i64)) return NULL;
+    ray_t* fn = ray_env_get_head(h->i64);   /* first: the schema search below is the dearer */
+    if (!fn || fn->type != RAY_LAMBDA || bind_fn_param(h->i64) || bind_fn_col(g_bind_fn->tbl, h->i64) ||
+        ray_env_get_lexical_local(h->i64) || ray_env_get_local(h->i64)) return NULL;
+    return fn;
+}
+
+/* eval_call_head through the walk's name cache: a head no column of `tbl`
+ * names is read as eval_call_head reads it then, without its schema search. */
+static bool eval_call_head(ray_t* e, ray_t* tbl);
+static bool bind_fn_eval_head(ray_t* e, ray_t* tbl) {
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len != 2) return false;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || bind_fn_col(tbl, h->i64)) return eval_call_head(e, tbl);
+    int64_t id = h->i64;
+    ray_t* fn = ray_env_has_lexical_local(id) || (h->attrs & ATTR_QUOTED) ? ray_env_get(id) : ray_env_get_head(id);
+    return fn && fn->type == RAY_UNARY && (ray_unary_fn)(uintptr_t)fn->i64 == ray_eval_builtin_fn;
+}
+
+/* lit_call_sees_all with RN_FNS: a call's head, and a function a
+ * higher-order builtin calls, may also be a written lambda or a global
+ * lambda by name, both walked as the call's elements are; a parameter
+ * there declines, whatever a global of its name holds. */
+static bool bind_fn_sees_all(ray_t** el, int64_t len) {
+    if (bind_fn_written(el[0]) || bind_fn_named(el[0])) return true;
+    if (el[0] && el[0]->type == -RAY_SYM && bind_fn_param(el[0]->i64)) return false;
+    ray_t* fn = lit_named_builtin(el[0]);
+    if (!fn || lit_call_declines(fn)) return false;
+    uint8_t calls = lit_call_hof_args(fn);
+    for (int i = 0; i < 8; i++) {
+        if (!(calls & (1u << i))) continue;
+        ray_t* g = i + 1 < len ? el[i + 1] : NULL;
+        if (bind_fn_written(g) || bind_fn_named(g)) continue;
+        if (g && g->type == -RAY_SYM && bind_fn_param(g->i64)) return false;
+        ray_t* b = lit_named_builtin(g);
+        if (!b || lit_call_declines(b) || lit_call_hof_args(b)) return false;
+    }
+    return true;
+}
+
+/* Collect the columns `e`, a walked lambda's body, reads into g_bind_fn,
+ * passing over those its parameters hide. */
+static bool bind_fn_collect(ray_t* e) {
+    bind_fn_t* b = g_bind_fn;
+    for (;;) {
+        b->scoped = true;
+        int n = collect_col_refs_set(e, b->tbl, b->ids, (int)b->cap, (int)b->n);
+        b->scoped = false;
+        n = collect_sym_lit_cols(e, b->tbl, b->ids, (int)b->cap, n);
+        if (n < b->cap) { b->n = n; return true; }
+        int64_t cap = 2 * b->cap;   /* one past the column count fits every column */
+        if (cap > ray_table_ncols(b->tbl) + 1) cap = ray_table_ncols(b->tbl) + 1;
+        if (cap <= b->cap || cap > INT32_MAX) { b->oom = true; return false; }
+        ray_t* hdr = NULL;
+        int64_t* ids = (int64_t*)scratch_alloc(&hdr, (size_t)cap * sizeof(int64_t));
+        if (!ids) { b->oom = true; return false; }
+        memcpy(ids, b->ids, (size_t)b->n * sizeof(int64_t));
+        if (b->hdr) scratch_free(b->hdr);
+        b->ids = ids; b->hdr = hdr; b->cap = cap;
+    }
+}
+
+/* Does every one of body[0..n), with `params` in scope, read only the
+ * columns it names (and, from a global lambda `self`, collected)? */
+/* nh never passes np: a global lambda pushes onto both. */
+static bool bind_fn_body(ray_t* params, ray_t* const* body, int64_t n, ray_t* self, ray_t* tbl, int mode) {
+    bind_fn_t* b = g_bind_fn;
+    if (b->np >= BIND_FN_DEPTH) return false;
+    int base = b->base;
+    if (self) { b->base = b->np; b->helpers[b->nh++] = self; }
+    b->params[b->np++] = params;
+    bool ok = true;
+    for (int64_t i = 0; i < n && ok; i++)
+        ok = expr_reads_named_columns_only_at(body[i], tbl, mode) && (!self || bind_fn_collect(body[i]));
+    b->np--;
+    if (self) { b->nh--; b->base = base; }
+    return ok;
+}
+
+/* A global lambda named in the walked text, judged by its body as it runs
+ * when called there: one with captures (its names may be theirs), one
+ * that keeps every local, and one the walk is inside already declines. */
+static bool bind_fn_helper(ray_t* fn, ray_t* tbl, int mode) {
+    bind_fn_t* b = g_bind_fn;
+    for (int k = 0; k < b->nd; k++) if (b->done[k] == fn && b->done_mode[k] == mode) return true;
+    for (int k = 0; k < b->nh; k++) if (b->helpers[k] == fn) return false;
+    if (LAMBDA_CLOSURE(fn) || (fn->attrs & RAY_FN_CAPALL) || b->walks >= BIND_FN_WALKS) return false;
+    ray_t* ps = bind_fn_params(LAMBDA_PARAMS(fn));
+    ray_t* body = QBODY(fn);
+    if (!ps || !body || body->type != RAY_LIST) return false;
+    b->walks++;
+    if (!bind_fn_body(ps, (ray_t* const*)ray_data(body), body->len, fn, tbl, mode)) return false;
+    b->done[b->nd] = fn;   /* nd < walks <= BIND_FN_WALKS */
+    b->done_mode[b->nd++] = (int8_t)mode;
+    return true;
+}
+
 /* A symbol literal's name judged as the bare name is (#1750 review): a
  * symbol is data until it reaches a call's head, as ('f a) or ((quote f) a)
  * put it, and there the evaluator resolves it as it resolves the name
@@ -43844,6 +44066,8 @@ static int64_t expr_reads_named_columns_only_walk(ray_t* e, int64_t at, void* ar
     return expr_reads_named_columns_only_form(e, (ray_t*)arg, (int)at);
 }
 static bool expr_reads_named_columns_only_at(ray_t* e, ray_t* tbl, int mode) {
+    /* inside a lambda a name's answer depends on the parameters in scope */
+    if (RAY_UNLIKELY(mode & RN_FNS) && g_bind_fn->np) return expr_reads_named_columns_only_form(e, tbl, mode);
     return RAY_UNLIKELY(form_shared(e)) ? form_once(e, tbl, mode, expr_reads_named_columns_only_walk, tbl) != 0
                                         : expr_reads_named_columns_only_form(e, tbl, mode);
 }
@@ -43860,6 +44084,19 @@ static bool expr_reads_named_columns_only_form(ray_t* e, ray_t* tbl, int mode) {
     }
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return lits && sym_lit_reads_named_only(e->i64, tbl);
+        if (RAY_UNLIKELY(mode & RN_FNS)) {
+            if (bind_fn_param(e->i64)) return true;   /* a value; never called (bind_fn_sees_all) */
+            /* past the parameters a name reads the same wherever it is in
+             * this binding: judged once (a helper's judgment is its memo,
+             * and one the walk is inside fails the whole walk) */
+            bind_fn_t* b = g_bind_fn;
+            uint32_t k = bind_fn_slot(e->i64);
+            if (b->sym_key[k] == e->i64 && b->sym_mode[k] == mode) return b->sym_ok[k];
+            ray_t* h = bind_fn_named(e);
+            bool ok = h ? bind_fn_helper(h, tbl, mode) : expr_reads_named_columns_only_form(e, tbl, mode & ~RN_FNS);
+            b->sym_key[k] = e->i64; b->sym_mode[k] = (uint8_t)mode; b->sym_ok[k] = ok;
+            return ok;
+        }
         /* a lexical local wins over a column of its name (query locals never
          * shadow one): it may be a callable reading anything */
         ray_t* lex = ray_env_get_lexical_local(e->i64);
@@ -43891,6 +44128,8 @@ static bool expr_reads_named_columns_only_form(ray_t* e, ray_t* tbl, int mode) {
     }
     if (e->type == RAY_LIST) {
         ray_t** el = (ray_t**)ray_data(e);
+        if (RAY_UNLIKELY(mode & RN_FNS) && bind_fn_written(e))
+            return bind_fn_body(el[1], (ray_t* const*)el + 2, ray_len(e) - 2, NULL, tbl, mode);
         if (ray_len(e) == 2 && value_fn_head(el[0])) return true;   /* a value, never looked up */
         /* eval of code that reads no column, as it stands and as far as
          * the read ahead (eval_code_reads) follows it: a function it calls
@@ -43900,7 +44139,7 @@ static bool expr_reads_named_columns_only_form(ray_t* e, ray_t* tbl, int mode) {
          * quote or a list of literals: it reads the columns the read ahead
          * notes in it, bound beside the ones the text names
          * (bind_eval_reads_note, #3281, #3315) */
-        if ((mode & RN_EVAL) && RAY_UNLIKELY(eval_call_head(e, tbl))) {
+        if ((mode & RN_EVAL) && RAY_UNLIKELY((mode & RN_FNS) ? bind_fn_eval_head(e, tbl) : eval_call_head(e, tbl))) {
             if (eval_code_invariant(e, tbl) && eval_code_reads_none(e, tbl)) return true;
             if (g_bind_eval_reads && el[1] && el[1]->type == RAY_LIST && !(el[1]->attrs & ATTR_QUOTED) &&
                 el[1]->len > 0 && bind_eval_reads_note(e, tbl)) return true;
@@ -43914,8 +44153,8 @@ static bool expr_reads_named_columns_only_form(ray_t* e, ray_t* tbl, int mode) {
             query_value_atom(el[1]) != el[1] && el[2] && el[2]->type == -RAY_I64) return true;
         /* a quoted form names no column for collect_col_refs_set, which
          * skips it, yet its symbols may be looked up at run time */
-        if (ray_len(e) == 2 && el[0] && el[0]->type == -RAY_SYM &&
-            !(el[0]->attrs & ATTR_QUOTED) && el[0]->i64 == ray_sym_intern("quote", 5)) {
+        if (ray_len(e) == 2 && el[0] && el[0]->type == -RAY_SYM && !(el[0]->attrs & ATTR_QUOTED) &&
+            el[0]->i64 == (RAY_UNLIKELY(mode & RN_FNS) ? g_bind_fn->quote_id : ray_sym_intern("quote", 5))) {
             if (!lits) return false;
             /* (quote name) holds one symbol, kept by name; a quoted form
              * of anything else may be evaluated.  A quote rebound to
@@ -43951,7 +44190,8 @@ static bool expr_reads_named_columns_only_form(ray_t* e, ray_t* tbl, int mode) {
          * builtin known by identity (lit_call_sees_all): a head computed
          * at run time, ((as 'sym "f") a), or a lambda fetched and handed to
          * map declines (#1750 review and audit). */
-        if ((mode & RN_CALLS) && ray_len(e) >= 1 && !lit_call_sees_all(el, ray_len(e))) return false;
+        if ((mode & RN_CALLS) && ray_len(e) >= 1 &&
+            !((mode & RN_FNS) ? bind_fn_sees_all(el, ray_len(e)) : lit_call_sees_all(el, ray_len(e)))) return false;
         for (int64_t i = 0; i < ray_len(e); i++)
             if (!expr_reads_named_columns_only_at(el[i], tbl, mode)) return false;
         return true;
@@ -43970,11 +44210,14 @@ static bool expr_reads_named_columns_only(ray_t* e, ray_t* tbl) {
 }
 
 /* Bind the columns of `tbl` as query locals for evaluating exprs[0..n): every
- * plain column, as always, and an encoded one only when some expression names
+ * plain column, and an encoded one only when some expression names
  * it (collect_col_refs_set, and a symbol literal's name, collect_sym_lit_cols) and
  * no expression can reach a column otherwise (expr_reads_named_columns_only,
  * or its RN_LITS | RN_CALLS rule where a symbol literal declined that), so
- * the evaluation decodes just the columns it reads.  NULL, or the owned
+ * the evaluation decodes just the columns it reads.  On a table wider than
+ * BIND_WIDE_COLS a plain column too is bound only when read, as
+ * bind_wide_judge judges it, through written lambdas and global ones
+ * (#3528); when it declines, as above.  NULL, or the owned
  * error of a column that fails to materialize
  * (or of the scratch carve).  The caller has pushed the query scope. */
 static int collect_sym_lits(ray_t* e, int64_t* out, int max, int n);
@@ -44004,11 +44247,56 @@ static bool clause_has_foreign_quote(ray_t* e, ray_t* tbl, int depth) {
 _Thread_local int ray_query_refs_fail_for_test;
 #endif
 
+/* The judgement of a wide table's plain columns (#3528): every call is to
+ * a builtin known by identity, a written lambda or a global lambda, whose
+ * bodies are judged the same way (RN_CALLS | RN_FNS), so code fetched at
+ * run time, ((first S) 1) with S a column of names, never runs a body that
+ * reads a column left unbound; then, as for encoded columns, with the
+ * symbol literals as data.  *lits says which held. */
+static bool bind_wide_judge(ray_t* tbl, ray_t* const* exprs, int64_t n, bind_eval_reads_t* parsed,
+                            bind_fn_t* fns, bool* lits) {
+    bind_fn_t* up = g_bind_fn;
+    g_bind_fn = fns;
+    bind_eval_reads_t* eup = g_bind_eval_reads;
+    g_bind_eval_reads = parsed;
+    bool ok = true;
+    for (int64_t e = 0; e < n && ok; e++)
+        ok = expr_reads_named_columns_only_at(exprs[e], tbl, RN_EVAL | RN_CALLS | RN_FNS);
+    g_bind_eval_reads = eup;
+    *lits = !ok;
+    for (int64_t e = 0; e < n && *lits && (e == 0 || ok); e++)
+        ok = expr_reads_named_columns_only_at(exprs[e], NULL, RN_LITS | RN_CALLS | RN_FNS) &&
+             !clause_has_foreign_quote(exprs[e], tbl, 0);
+    g_bind_fn = up;
+    return ok && !fns->oom;
+}
+
+/* Past this many columns a plain column is bound only when the expressions
+ * read it by name (bind_wide_judge): binding every column of a wide table
+ * cost more than the walk; at or below it no walk runs and every plain
+ * column is bound, as the walk's cost would be the larger (#3528). */
+#define BIND_WIDE_COLS 16
+
 static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n) {
     bool plain_narrow = g_bind_plain_narrow;
     g_bind_plain_narrow = false;   /* this binding's only, not a nested query's */
     int64_t nc = ray_table_ncols(tbl);
     if (nc <= 0) return NULL;
+    bool wide = nc > BIND_WIDE_COLS;
+    bool by_name = plain_narrow || wide;      /* a plain column too is bound only when read */
+    bind_fn_t fns;
+    fns.hdr = NULL;
+    if (RAY_UNLIKELY(wide)) {
+        fns.tbl = tbl;
+        fns.ids = fns.local_ids;
+        fns.n = 0;
+        fns.cap = (int64_t)(sizeof fns.local_ids / sizeof fns.local_ids[0]);
+        fns.np = fns.base = fns.nh = fns.nd = fns.walks = 0;
+        fns.oom = fns.scoped = false;
+        for (int k = 0; k < BIND_FN_COLS; k++) fns.col_key[k] = fns.sym_key[k] = INT64_MIN;   /* no name */
+        fns.fn_id = ray_sym_intern("fn", 2);
+        fns.quote_id = ray_sym_intern("quote", 5);
+    }
     ray_query_bind_t index = ray_env_query_bind_begin();
     ray_t* err = NULL;
     ray_t* refs_hdr = NULL;
@@ -44021,8 +44309,15 @@ static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n
     bind_eval_reads_t parsed = { .roots = exprs, .nroots = n };
     for (int64_t c = 0; c < nc; c++) {
         int64_t cn = ray_table_col_name(tbl, c);
-        if (narrow && (plain_narrow || ray_table_get_col_enc_idx(tbl, c))) {
-            if (n_refs < 0) {
+        if (narrow && (by_name || ray_table_get_col_enc_idx(tbl, c))) {
+            /* a wide table the walk declines binds every plain column,
+             * and an encoded one as before */
+            if (RAY_UNLIKELY(wide) && n_refs < 0 && !bind_wide_judge(tbl, exprs, n, &parsed, &fns, &lits)) {
+                wide = lits = false;
+                by_name = plain_narrow;
+                if (!by_name && !ray_table_get_col_enc_idx(tbl, c)) goto bind;
+            }
+            if (n_refs < 0 && !wide) {
                 bind_eval_reads_t* up = g_bind_eval_reads;
                 g_bind_eval_reads = &parsed;
                 for (int64_t e = 0; e < n && narrow; e++)
@@ -44052,8 +44347,12 @@ static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n
                 int cap = (int)(sizeof local_refs / sizeof local_refs[0]);
                 for (;;) {
                     n_refs = 0;
+                    /* past a written lambda's parameters (#3528) */
+                    bind_fn_t* fup = g_bind_fn;
+                    if (wide) { g_bind_fn = &fns; fns.scoped = true; }
                     for (int64_t e = 0; e < n && n_refs < cap; e++)
                         n_refs = collect_col_refs_set(exprs[e], tbl, refs, cap, n_refs);
+                    if (wide) { fns.scoped = false; g_bind_fn = fup; }
                     for (int64_t e = 0; lits && e < n && n_refs < cap; e++)
                         n_refs = collect_sym_lit_cols(exprs[e], tbl, refs, cap, n_refs);
                     /* and those parsed code reads (#3281) */
@@ -44062,6 +44361,9 @@ static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n
                         while (i < n_refs && refs[i] != parsed.ids[k]) i++;
                         if (i == n_refs) refs[n_refs++] = parsed.ids[k];
                     }
+                    /* and those the global lambdas it calls read (#3528) */
+                    for (int64_t k = 0; wide && k < fns.n && n_refs < cap; k++)
+                        n_refs = col_refs_add(refs, cap, n_refs, fns.ids[k]);
                     if (n_refs < cap || cap >= nc) break;
                     int64_t next = 2LL * cap - 1;
                     if (next > nc) next = nc;
@@ -44081,6 +44383,7 @@ static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n
             for (int i = 0; i < n_refs && !named; i++) named = refs[i] == cn;
             if (!named) continue;
         }
+    bind:;
         ray_t* cv = ray_table_col_idx(tbl, c);
         if (cv && RAY_IS_ERR(cv)) { err = cv; break; }
         /* Skip reserved names, but never evaluate with a missing binding after OOM. */
@@ -44092,6 +44395,7 @@ static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n
     ray_env_query_bind_end(&index);
     scratch_free(refs_hdr);
     if (parsed.ids) ray_free_raw(parsed.ids);
+    if (fns.hdr) scratch_free(fns.hdr);
     return err;
 }
 
@@ -44300,7 +44604,8 @@ static int collect_sym_lit_cols(ray_t* e, ray_t* tbl, int64_t* out, int max, int
         for (int64_t i = 0; i < ray_len(e) && n < max; i++) {
             ray_t* x = el[i];
             if (i == 1 && ray_len(e) == 2 && el[0] && el[0]->type == -RAY_SYM &&
-                !(el[0]->attrs & ATTR_QUOTED) && el[0]->i64 == ray_sym_intern("quote", 5) &&
+                !(el[0]->attrs & ATTR_QUOTED) &&
+                el[0]->i64 == (RAY_UNLIKELY(g_bind_fn != NULL) ? g_bind_fn->quote_id : ray_sym_intern("quote", 5)) &&
                 x && x->type == -RAY_SYM) { one = x->i64; break; }
             n = collect_sym_lit_cols(x, tbl, out, max, n);
         }

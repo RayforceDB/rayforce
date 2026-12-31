@@ -1,0 +1,94 @@
+;; @also-unfused
+;; On a table wider than 16 columns, evaluating an expression over whole
+;; columns binds only the columns it reads, judged through a written lambda
+;; (fn [p..] body..) and through a global lambda named as a call's head, a
+;; value or a higher-order builtin's function, whose body reads them.  A
+;; parameter hides the column of its name.  Whenever the walk cannot tell
+;; what is read (eval, resolve, a head or function computed at run time, a
+;; parameter called, a recursive helper, a closure, let or set), every
+;; column is bound as before, and nothing below answers differently from
+;; binding every column (#3528).  The allocations are in
+;; test/rfl/mem/wide_bind_lambda_3528.rfl.
+(set T (table (concat (map (fn [i] (as 'sym (format "c%" i))) (til 40)) ['S]) (concat (map (fn [i] (+ i (til 6))) (til 40)) (list ['h1 'h1 'h1 'h1 'h1 'h1]))))
+(set h2 (fn [x] (+ x (sum c7))))
+(set h1 (fn [x] (h2 x)))
+(set g (fn [x] (+ x (sum c9))))
+(set rec (fn [n] (if (<= n 0) (sum c10) (rec (- n 1)))))
+(set mk (fn [] (fn [x] (+ x (sum c11)))))
+(set hh ((fn [k] (fn [x] (+ x k (sum c13)))) 5))
+(set h5 (fn [x] (+ x 1)))
+(set cnt 0)
+(set c15 1000)
+;; a lambda reading a column by its free name, written or global
+(at (select {r: (map (fn [x] (+ x (sum c5))) c0) from: T}) 'r) -- [45 46 47 48 49 50]
+(at (select {r: (sum (map (fn [x y] y) c0 c1)) k: 7 from: T}) 'r) -- [21]
+(at (select {r: (sum (map (fn [x] (+ x (sum c3))) c1)) from: T by: c2}) 'r) -- [4 6 8 10 12 14]
+(at (select {r: (map (fn [x] (+ x (sum c26))) c0) from: T where: (> c1 2) by: c27}) 'r) -- (list [30] [32] [34] [36])
+(at (select {r: (map (fn [x] (map (fn [y] (+ y (sum c14))) x)) (list c0)) from: T}) 'r) -- (list [99 100 101 102 103 104])
+(at (select {r: (map (fn [x] (+ x c15)) c0) from: T}) 'r) -- (list [15 16 17 18 19 20] [16 17 18 19 20 21] [17 18 19 20 21 22] [18 19 20 21 22 23] [19 20 21 22 23 24] [20 21 22 23 24 25])
+(at (update {c3: (map (fn [x] (+ x (sum c4))) c0) from: T where: (> c1 2)}) 'c3) -- [3 4 32 33 34 35]
+;; a parameter with a column's name is the parameter
+(at (select {r: (map (fn [c5] (+ c5 1)) c0) from: T}) 'r) -- [1 2 3 4 5 6]
+(at (select {r: (map (fn [c5] (+ c5 (sum c6))) c0) from: T}) 'r) -- [51 52 53 54 55 56]
+((fn [t c24] (at (select {r: (h1 c24) from: t}) 'r)) T 100) -- [157]
+((fn [t h1] (at (select {r: (map h1 c0) from: t}) 'r)) T neg) -- [0 -1 -2 -3 -4 -5]
+(at (select {r: (map (fn [h1] (h1 2)) (list neg)) from: T}) 'r) -- (list [-2] [-2] [-2] [-2] [-2] [-2])
+;; a helper calling a helper that reads a column, as a head and by name
+(at (select {r: (map h1 c0) from: T}) 'r) -- [57 58 59 60 61 62]
+(at (select {r: (h1 1) from: T}) 'r) -- [58]
+(at (select {r: (sum (map (fn [x] (h1 x)) c0)) from: T where: (> c2 3)}) 'r) -- [182]
+;; eval, resolve and a name made at run time inside a lambda
+(at (select {r: (map (fn [x] (+ x (sum (eval 'c8)))) c0) from: T}) 'r) -- [63 64 65 66 67 68]
+(at (select {r: (map (fn [x] (+ x (sum (resolve 'c8)))) c0) from: T}) 'r) -- [63 64 65 66 67 68]
+(at (select {r: (map (fn [x] (+ x (sum (eval (as 'sym (concat "c" "8")))))) c0) from: T}) 'r) -- [63 64 65 66 67 68]
+(at (select {r: (map (fn [x] (+ x (sum (eval (parse "c8"))))) c0) from: T}) 'r) -- [63 64 65 66 67 68]
+(at (select {r: ((as 'sym "h1") 1) from: T}) 'r) -- [8 9 10 11 12 13]
+(at (select {r: (count (map (fn [x] x) (eval 'c0))) from: T}) 'r) -- [6]
+;; a lambda passed as a value, through a list, a parameter or a column of names
+(at (select {r: (map (first (list g)) c0) from: T}) 'r) -- [69 70 71 72 73 74]
+(at (select {r: ((fn [f] (f 1)) g) from: T}) 'r) -- [70]
+(at (select {r: (sum (map g c0)) from: T}) 'r) -- [429]
+(at (select {r: ((first S) 5) from: T}) 'r) -- [62]
+(at (select {r: (map (mk) c0) from: T}) 'r) -- [81 82 83 84 85 86]
+;; a recursive helper
+(at (select {r: (rec 3) from: T}) 'r) -- [75]
+(at (select {r: (sum (map (fn [x] (rec 2)) c0)) from: T}) 'r) -- [450]
+;; a local, an effect, and a helper an earlier output or the same one sets
+(at (select {r: (map (fn [x] (let t c12) (+ x (sum t))) c0) from: T}) 'r) -- [87 88 89 90 91 92]
+(at (select {r: (map (fn [x] (let h1 neg) (h1 x)) c0) from: T}) 'r) -- [0 -1 -2 -3 -4 -5]
+(at (select {r: (map (fn [x] (set cnt (+ cnt 1))) c0) from: T}) 'r) -- [1 2 3 4 5 6]
+cnt -- 6
+(at (select {a: (set h3 (fn [x] (+ x (sum c20)))) b: (h3 1) from: T}) 'b) -- [26 26 26 26 26 26]
+(at (select {b: (do (set h5 (fn [x] (+ x (sum c22)))) (h5 1)) from: T}) 'b) -- [148 148 148 148 148 148]
+(at (select {a: (sum c0) b: (sum (map (fn [x] (+ x a)) c1)) from: T}) 'b) !- name
+;; errors
+(at (select {r: (map (fn [x] (+ x zz)) c0) from: T}) 'r) !- name
+(at (select {r: (map (fn [f] (f 1)) S) from: T}) 'r) !- type
+(at (select {r: (map hh c0) from: T}) 'r) !- arity
+;; dotted columns and global dicts read as #3522 left them
+(set my (dict ['X 'Y] (list [10 20 30 40] [50 60 70 80])))
+(set E (table (concat ['my.X 'v 'gk] (map (fn [i] (as 'sym (format "d%" i))) (til 40))) (concat (list [1 2 3 4] [5 6 7 8] [0 0 0 1]) (map (fn [i] [1 2 3 4]) (til 40)))))
+(at (select {r: my.Y from: E by: gk}) 'r) -- (list [50 60 70] [80])
+(at (select {r: (first (at my 'X)) from: E by: gk}) 'r) -- [10 10]
+(at (select {r: (map (fn [x] (+ x (first my.Y))) v) from: E}) 'r) -- [55 56 57 58]
+(at (select {r: (map (fn [x] (+ x (first my.X))) v) from: E}) 'r) -- [6 7 8 9]
+;; helpers nested past the walk's depth bound bind every column
+(set k0 (fn [x] (+ x (sum c3))))
+(set k1 (fn [x] (k0 x)))
+(set k2 (fn [x] (k1 x)))
+(set k3 (fn [x] (k2 x)))
+(set k4 (fn [x] (k3 x)))
+(set k5 (fn [x] (k4 x)))
+(set k6 (fn [x] (k5 x)))
+(set k7 (fn [x] (k6 x)))
+(set k8 (fn [x] (k7 x)))
+(set k9 (fn [x] (k8 x)))
+(at (select {r: (k9 1) from: T}) 'r) -- [34]
+(at (select {r: (k5 1) from: T}) 'r) -- [34]
+;; at the width limit no walk runs; one past it the walk answers the same
+(set T16 (table (map (fn [i] (as 'sym (format "c%" i))) (til 16)) (map (fn [i] (+ i (til 6))) (til 16))))
+(set T17 (table (map (fn [i] (as 'sym (format "c%" i))) (til 17)) (map (fn [i] (+ i (til 6))) (til 17))))
+(at (select {r: (map h1 c0) from: T16}) 'r) -- [57 58 59 60 61 62]
+(at (select {r: (map h1 c0) from: T17}) 'r) -- [57 58 59 60 61 62]
+(at (select {r: (map (fn [c5] (+ c5 (sum c6))) c0) from: T16}) 'r) -- [51 52 53 54 55 56]
+(at (select {r: (map (fn [c5] (+ c5 (sum c6))) c0) from: T17}) 'r) -- [51 52 53 54 55 56]

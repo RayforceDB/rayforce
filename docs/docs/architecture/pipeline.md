@@ -43,6 +43,20 @@ columns, the first 16 names fit on the stack. Each additional buffer doubles
 the capacity up to the table width, with one extra slot to detect overflow.
 Repeated references need no extra space and unrelated columns stay encoded.
 
+A table with more than 16 columns binds the plain columns the same way: only
+those the expression reads. The binder looks inside a lambda written in the
+expression, `(map (fn [x] (+ x (sum b))) a)` binds `a` and `b`, where a
+parameter hides the column of its name. It also looks inside a global lambda
+named in the expression, as a call's head, as the function of `map` or another
+higher-order builtin, or as a value, and inside the lambdas that one names, up
+to 8 lambdas deep. Each global lambda is read once per query however often it
+is named, and at most 64 of them are read. Every column is bound, as on a
+narrower table, when the binder cannot tell which columns are read: `env`, `eval` or `resolve` of a name or
+text made at run time, a call whose function is computed (`((first fs) 1)`)
+or is a lambda's parameter, a recursive or captured lambda, `let`, `set` and
+the other restricted builtins, `try`, or a nesting or count past those limits. At 16
+columns or fewer no such walk runs: binding every column costs less.
+
 The frame arrays use the system allocator, so `.mem.ts` alone does not
 measure their cost.
 

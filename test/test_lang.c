@@ -924,7 +924,8 @@ static test_result_t test_eval_binary_map_oom(void) {
  * each column searched the frame's keys and, past the 64th, the names the
  * frame's `let`s hide, so a 4,096-column table cost about 16 times a
  * 1,024-column one.  Bound together, the comparisons grow with the width.
- * The literal sibling n: 7 binds no column: one bind per query. */
+ * The literal sibling n: 7 binds no column: one bind per query.  The name
+ * is made at run time, so every column is still bound (#3528). */
 static test_result_t test_query_wide_bind_linear(void) {
 #ifndef DEBUG
     SKIP("bind counters are DEBUG-only");
@@ -942,7 +943,7 @@ static test_result_t test_query_wide_bind_linear(void) {
         if (v) { if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v); }
         TEST_ASSERT(setup_ok, "wide table setup");
         ray_env_bind_stats_for_test(NULL);
-        v = ray_eval_str("(at (select {r: (count (eval (quote b))) n: 7 from: _wbW}) 'r)");
+        v = ray_eval_str("(at (select {r: (count (eval (parse (concat \"b\" \"\")))) n: 7 from: _wbW}) 'r)");
         ray_env_bind_stats_for_test(&stats[w]);
         answers[w] = v && !RAY_IS_ERR(v) && v->type == RAY_I64 && v->len == 1 &&
                      ((int64_t*)ray_data(v))[0] == 10;
@@ -956,7 +957,7 @@ static test_result_t test_query_wide_bind_linear(void) {
     }
     ray_t* v = ray_eval_str("(set _wbW 0)");
     if (v) { if (RAY_IS_ERR(v)) ray_error_free(v); else ray_release(v); }
-    TEST_ASSERT(answers[0] && answers[1], "(count (eval 'b)) beside n: 7 is [10]");
+    TEST_ASSERT(answers[0] && answers[1], "(count (eval (parse ..))) beside n: 7 is [10]");
     TEST_ASSERT(stats[0].binds == 1 && stats[1].binds == 1, "one bind per query beside n: 7");
     TEST_ASSERT(stats[0].key_cmps && stats[0].shadow_cmps, "count both searches");
     TEST_ASSERT_FMT(stats[1].key_cmps * 2 <= stats[0].key_cmps * 9 &&
@@ -1063,7 +1064,8 @@ static test_result_t test_query_wide_bind_encoded(void) {
 
 #ifdef DEBUG
 /* Failure at the first key-array growth must not let eval read the
- * two-element global d65 in place of the ten-row column. */
+ * two-element global d65 in place of the ten-row column.  The text is made
+ * at run time, so every column is bound (#3528). */
 static test_result_t test_query_wide_bind_key_oom(void) {
     ray_t* t = ray_eval_str(
         "(do (set d65 [42 43])"
@@ -1071,7 +1073,7 @@ static test_result_t test_query_wide_bind_key_oom(void) {
         " (take (list (til 10)) 100))))");
     TEST_ASSERT(t && !RAY_IS_ERR(t), "wide query OOM fixture");
     ray_release(t);
-    const char* query = "(select {r: (count (eval (parse \"d65\"))) n: 7 from: _wbW})";
+    const char* query = "(select {r: (count (eval (parse (concat \"d65\" \"\")))) n: 7 from: _wbW})";
     int depth = __VM->scope_depth;
     ray_env_query_keys_fail_for_test = true;
     ray_t* r = ray_eval_str(query);
@@ -1080,7 +1082,7 @@ static test_result_t test_query_wide_bind_key_oom(void) {
     group_probe_test_dispose(r);
     TEST_ASSERT(oom && __VM->scope_depth == depth, "failed column bind must unwind with oom");
     ASSERT_EQ("d65", "[42 43]");
-    ASSERT_EQ("(at (select {r: (count (eval (parse \"d65\"))) n: 7 from: _wbW}) 'r)", "[10]");
+    ASSERT_EQ("(at (select {r: (count (eval (parse (concat \"d65\" \"\")))) n: 7 from: _wbW}) 'r)", "[10]");
     PASS();
 }
 
@@ -1102,7 +1104,7 @@ static test_result_t test_query_wide_bind_group_oom(void) {
         "(at (select {r: " WIDE_READ " from: _wbW by: d1}) 'r)",
         "(select {from: _wbW by: " WIDE_READ "})",
         ("(select {from: (table (map (fn [i] (as 'sym (format \"d%\" (+ i 1)))) (til 64))"
-         " (take (list (til 10)) 64)) by: {k: d1}})"),
+         " (take (list (til 10)) 64)) by: {k: (eval (parse (concat \"d1\" \"\")))}})"),
     };
 #undef WIDE_READ
     int depth = __VM->scope_depth;
@@ -20347,13 +20349,16 @@ static ray_t* closure_captured(ray_t* cap, int64_t sym, int64_t* at) {
     return found;
 }
 
-/* The issue's query over `width` columns: one row, r = 46 and n = 7. */
+/* The issue's query over `width` columns: one row, r = 46 and n = 7.  The
+ * text is made at run time, so every column is bound and captured, as for
+ * the fixed text before a wide table bound only the columns it reads
+ * (#3528). */
 static bool closure_wide_query(int width, const char* text) {
     char src[512];
     snprintf(src, sizeof src,
              "(do (set clow (table (as 'SYM (concat [\"b\"] (map (fn [i] (concat \"c\" (as 'STR i))) (+ 1 (til %d)))))"
              " (map (fn [i] (til 10)) (til %d))))"
-             " (set clor (select {r: (sum (eval (parse \"%s\"))) n: 7 from: clow}))"
+             " (set clor (select {r: (sum (eval (parse (concat \"%s\" \"\")))) n: 7 from: clow}))"
              " (list (at clor 'r) (at clor 'n)))", width - 1, width, text);
     ray_t* r = ray_eval_str(src);
     bool ok = r && !RAY_IS_ERR(r);
