@@ -12762,17 +12762,37 @@ static bool agg_shared_sample(ray_graph_t* g, ray_op_ext_t* ext, ray_t* tbl,
  * compact table of the selected rows once and recurse with sel=NULL — the
  * unmodified strategy then runs over the compact table.  This is the documented
  * compact fallback the design permits for the non-chunked shapes. */
+/* A key or an aggregate input read from a stored (generation 2) column. */
+static bool agg_reads_staged(ray_graph_t* g, const ray_op_ext_t* ext, ray_t* tbl) {
+    ray_col_meta_t cm;
+    for (uint32_t k = 0; k < ext->n_keys; k++) {
+        ray_op_ext_t* ke = find_ext(g, ext->keys[k]);
+        if (ke && ke->base.opcode == OP_SCAN && agg_col_meta(g, tbl, ke->sym, &cm) && cm.enc) return true;
+    }
+    for (uint32_t a = 0; a < ext->n_aggs; a++) {
+        ray_op_ext_t* ie = find_ext(g, ext->agg_ins[a]);
+        if (ie && ie->base.opcode == OP_SCAN && agg_col_meta(g, tbl, ie->sym, &cm) && cm.enc) return true;
+    }
+    return false;
+}
+
 /* The stack a grouping takes from exec_group_v2_run to its deepest function,
  * the tasks this thread runs itself included: the engine's buffers and bounds
  * are on it.  Measured in optimised builds, KB, clang / gcc: 54 / 93 below the
  * parallel threshold and 168 / 201 from it on, 110 / 126 when an aggregate is
- * indexed, 208 / 94 when one is top or bot.  A selection compacted first comes
- * back here for its rows and asks again. */
-static size_t agg_stack_need(ray_graph_t* g, const ray_op_ext_t* ext, ray_t* tbl, int64_t nrows) {
+ * indexed, 208 / 94 when one is top or bot.  Below the threshold with a
+ * selection, agg_sel_bounds_fn's row chunk (50 KB) under
+ * exec_group_v2_run_inner's frame (44 KB): 100 / 166, and 118 / 166 over a
+ * stored column, whose rows agg_sel_bounds_staged reads (x86-64, #3496;
+ * gcc's figures, as the others here, are its -O1 test build's, the larger:
+ * 100 / 118 at -O3).  A selection compacted first comes back here for its
+ * rows and asks again. */
+static size_t agg_stack_need(ray_graph_t* g, const ray_op_ext_t* ext, ray_t* tbl, int64_t nrows,
+                             bool sel) {
 #if defined(__clang__)
-    enum { FEW = 72, MANY = 184, INDEXED = 128, TOP = 224 };
+    enum { FEW = 72, MANY = 184, INDEXED = 128, TOP = 224, SEL = 104, SEL_STAGED = 124 };
 #else
-    enum { FEW = 112, MANY = 216, INDEXED = 144, TOP = 144 };
+    enum { FEW = 112, MANY = 216, INDEXED = 144, TOP = 144, SEL = 172, SEL_STAGED = 172 };
 #endif
     size_t kb = nrows < RAY_PARALLEL_THRESHOLD ? FEW : MANY, held = 0;
     for (uint32_t a = 0; a < ext->n_aggs; a++) {
@@ -12784,6 +12804,10 @@ static size_t agg_stack_need(ray_graph_t* g, const ray_op_ext_t* ext, ray_t* tbl
         if (k > held) held = k;
     }
     if (held) kb = held;
+    if (sel && nrows < RAY_PARALLEL_THRESHOLD) {
+        size_t k = agg_reads_staged(g, ext, tbl) ? SEL_STAGED : SEL;
+        if (k > kb) kb = k;
+    }
 #if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
     kb *= 2;
 #endif
@@ -12898,7 +12922,7 @@ static ray_t* exec_group_v2_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                                 const ray_group_emit_filter_t* efp) {
     ray_op_ext_t* ext = find_ext(g, op->id);
     if (!agg_emit_filter_targets(efp, ext)) efp = NULL;   /* one decision for routing AND trim */
-    if (RAY_UNLIKELY(!ray_stack_ample()) && !ray_stack_has(agg_stack_need(g, ext, tbl, nrows)))
+    if (RAY_UNLIKELY(!ray_stack_ample()) && !ray_stack_has(agg_stack_need(g, ext, tbl, nrows, sel != NULL)))
         return ray_error("limit", "group: too little of this thread's stack is left to group %lld rows", (long long)nrows);
     ray_t* r = exec_group_v2_run_inner(g, op, tbl, nrows, sel, sel_prefix, n_sel,
                                        group_limit, efp);

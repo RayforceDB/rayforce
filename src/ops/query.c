@@ -2833,6 +2833,15 @@ static ray_t* tbl_col_or_null(ray_t* tbl, int64_t sym) {
     if (c && RAY_IS_ERR(c)) { ray_error_free(c); return NULL; }
     return c;
 }
+/* The element type an encoded column of tbl records in its directory, 0
+ * when the column is not encoded: a check of the type that decodes no row
+ * (a decoder's frames, 20 KB and more, overflowed a small thread's stack
+ * where a plan only looked at the type: #3496). */
+static int8_t tbl_col_enc_type(ray_t* tbl, int64_t sym) {
+    ray_t* E = ray_table_get_col_enc(tbl, sym);
+    ray_enccol_t* e = E ? ray_enccol_of(E) : NULL;
+    return e ? e->type : 0;
+}
 static ray_t* tbl_col_idx_or_null(ray_t* tbl, int64_t idx) {
     ray_t* c = ray_table_col_idx(tbl, idx);
     if (c && RAY_IS_ERR(c)) { ray_error_free(c); return NULL; }
@@ -22773,18 +22782,21 @@ static ray_t* derived_key_vocab_aggs(ray_t* tbl, ray_t* by_expr, ray_t* where_ex
     int64_t bound[32];
     if (!derived_key_expr_ok(by_expr, tbl, col, bound, 0)) return NULL;
     int64_t nrows = ray_table_nrows(tbl);
+    if (nrows < 65536) return NULL;
     /* A single-file encoded column answers type, rows and domain from its
      * directory: decoding it here would hold the whole column in memory for
-     * a check, while the grouping below reads it by range. */
+     * a check, while the grouping below reads it by range.  Nor is one of
+     * another type decoded to be refused (tbl_col_enc_type). */
     struct ray_sym_domain_s* dom = NULL;
     ray_t* E = ray_table_get_col_enc(tbl, col);
     ray_enccol_t* e = E ? ray_enccol_of(E) : NULL;
     if (e && e->kind == RAY_ENCCOL_SINGLE && e->type == RAY_SYM && e->dom) {
-        if (e->len != nrows || nrows < 65536) return NULL;
+        if (e->len != nrows) return NULL;
         dom = e->dom;
     } else {
+        if (e && e->type != RAY_SYM) return NULL;   /* refused by its directory */
         ray_t* C = tbl_col_or_null(tbl, col);
-        if (!C || C->type != RAY_SYM || !ray_is_vec(C) || C->len != nrows || nrows < 65536) return NULL;
+        if (!C || C->type != RAY_SYM || !ray_is_vec(C) || C->len != nrows) return NULL;
         dom = ray_sym_vec_domain(C);
     }
     if (!dom) return NULL;
@@ -23708,8 +23720,12 @@ static ray_t* derived_key_over_values_al(ray_t* by_expr, ray_t* tbl, ray_t* col,
         return NULL;
     }
     if (len_only && derived_key_len_bare(by_expr, ref_syms[0])) return NULL;
-    ray_t* C = col ? col : tbl_col_or_null(tbl, ref_syms[0]);
     int64_t n = ray_table_nrows(tbl);
+    if (!col) {
+        int8_t et = tbl_col_enc_type(tbl, ref_syms[0]);
+        if (n < 4096 || (et && et != RAY_STR && et != RAY_SYM)) return NULL;
+    }
+    ray_t* C = col ? col : tbl_col_or_null(tbl, ref_syms[0]);
     if (!C || (C->type != RAY_STR && C->type != RAY_SYM) || !ray_is_vec(C) || C->len != n || n < 4096)
         return NULL;
     if (len_only && no_empty < 0 && !dk_has_empty(C)) return NULL;
