@@ -1,0 +1,48 @@
+;; @also-unfused
+;; #3568. avg or med of first/last/min/max over a temporal vector computed
+;; from no row column is F64 in every layout, as the column form (#3261) is.
+(set forms (list "first" "last" "min" "max"))
+(set run (fn [op f ty src sib tbl] (eval (parse (format "(select {r: (% (% (as '% %))) % from: %})" op f ty src sib tbl)))))
+(set check (fn [op ty src sib tbl expected want] (map (fn [j] (identical (run op (at forms j) ty src sib tbl) (expected (at want j)))) (til 4))))
+(set every (fn [src sib tbl expected want] (map (fn [ty] (list (check "avg" ty src sib tbl expected want) (check "med" ty src sib tbl expected want))) (list "DATE" "TIME" "TIMESTAMP"))))
+(set ok (take (enlist (list [true true true true] [true true true true])) 3))
+(set lone (fn [v] (table [r] (list (enlist v)))))
+(set pair (fn [v] (table [r n] (list (enlist v) [7]))))
+(set agg (fn [v] (table [r x] (list (enlist v) [4]))))
+(set rows (fn [v] (table [r x] (list (take (enlist v) 4) [1 2 3 4]))))
+(set t (table [i d] (list [1 2 3 4] (as 'DATE [2 4 1 3]))))
+(set want [0.0 3.0 0.0 3.0])
+
+;; the issue's cases
+(select {r: (avg (min (as 'DATE (til (count d))))) from: t}) -- (lone 0.0)
+(select {r: (avg (min (as 'DATE (til (count d))))) n: 7 from: t}) -- (pair 0.0)
+(select {r: (med (last (as 'DATE (til (count d))))) from: t}) -- (lone 3.0)
+(select {r: (med (last (as 'DATE (til (count d))))) n: 7 from: t}) -- (pair 3.0)
+
+;; a vector of the row count, and one of a fixed length
+(every "(til (count d))" "" "t" lone want) -- ok
+(every "(til (count d))" "n: 7" "t" pair want) -- ok
+(every "(til (count d))" "x: (max i)" "t" agg want) -- ok
+(every "(til (count d))" "x: i" "t" rows want) -- ok
+(every "(til 4)" "" "t" lone want) -- ok
+(every "(til 4)" "n: 7" "t" pair want) -- ok
+(every "(til 4)" "x: (max i)" "t" agg want) -- ok
+(every "(til 4)" "x: i" "t" rows want) -- ok
+
+;; where: keeps two rows, so (til (count d)) is [0 1]
+(every "(til (count d))" "" "t where: (> i 2)" lone [0.0 1.0 0.0 1.0]) -- ok
+(every "(til (count d))" "n: 7" "t where: (> i 2)" pair [0.0 1.0 0.0 1.0]) -- ok
+(every "(til 4)" "n: 7" "t where: (> i 2)" pair want) -- ok
+
+;; no rows
+(every "(til (count d))" "" "(take t 0)" lone (take [0Nf] 4)) -- ok
+(every "(til (count d))" "n: 7" "(take t 0)" pair (take [0Nf] 4)) -- ok
+
+;; an effect in a row-free source runs once over no rows beside n: 7, as alone
+(set e (take t 0))
+(set runs (fn [q] (do (set k 0) (eval (parse q)) k)))
+(runs "(select {r: (avg (last (if true (do (set k (+ k 1)) [1 2]) [3 4]))) from: e})") -- 1
+(runs "(select {r: (avg (last (if true (do (set k (+ k 1)) [1 2]) [3 4]))) n: 7 from: e})") -- 1
+(runs "(select {r: (med (first (if true (do (set k (+ k 1)) [5 6]) [3 4]))) n: 7 from: e})") -- 1
+(runs "(select {r: (avg (max (if (> 1 0) (do (set k (+ k 1)) (as 'DATE [1 2])) (as 'DATE [3 4])))) from: e})") -- 1
+(runs "(select {r: (avg (max (if (> 1 0) (do (set k (+ k 1)) (as 'DATE [1 2])) (as 'DATE [3 4])))) n: 7 from: e})") -- 1
