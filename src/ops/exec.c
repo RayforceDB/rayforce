@@ -5514,7 +5514,12 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
             if (RAY_UNLIKELY(OP_NESTED_SPREAD(op)))
                 result = select_nested_reduce(op->opcode, input, g->selection
                          ? ray_rowsel_meta(g->selection)->total_pass : ray_table_nrows(g->table));
-            if (!result) result = exec_reduction(g, op, input);
+            /* An outer reduction of an inner aggregate's one value (a
+             * vector cell, which select_nested_reduce does not fold)
+             * reduces that value whole: it is no column, so where:'s
+             * selection does not apply to it, even when the cell is as
+             * long as the table (#3531). */
+            if (!result) result = exec_reduction(OP_NESTED_SPREAD(op) ? NULL : g, op, input);
             if (own_input) exec_release_tmp(g, input);
             return result;
         }

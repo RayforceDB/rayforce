@@ -3683,10 +3683,22 @@ one copy per kept row, even beside a scalar or a column. The exception
 for `count` of a pure atom that reads no column (see below) takes priority:
 with global `B` = `[7 8 9]`, `(count (sum B))` stays `1`, whereas
 `(count (sum v))` counts the kept rows of column `v`. This spreading
-rule applies to atoms. For example, without a filter, if the first cell
-of `l` is `[1 2]`, `(sum (first l))` gives `3`. With a filter, a vector
-cell whose length matches the original row count can itself be filtered
-again on some execution paths.
+rule applies to atoms. A vector cell is one value and is reduced whole,
+whatever its length, alone, beside a scalar or beside a column
+([#3531](https://github.com/RayforceDB/rayforce/issues/3531)). With
+column `l` = `(list [1 2] [5 6] [100 200 300 400] [9 10 11 12])` and
+`v` = `[1 2 3 4]`, `(sum (first l))` gives `3`. With `where: (> v 2)`
+it gives `1000`, the sum of the first kept cell, even though that cell
+has as many elements as the table has rows. `(count (first l))` gives
+`4` and `(sum (+ (first l) 1))` gives `1004`. Beside `w: v`, each kept
+row gets `1000`, and beside `b: (sum v)` the output is `a` = `[1000]`,
+`b` = `[7]`. A one-element cell `[7]` gives `7`, not `28`, and a kept
+cell of another length, such as `[100 200 300]`, gives `600`.
+Until 2026-12, a cell as long as the table was read as a column and
+filtered again by `where:`: these outputs gave `700`, `2` and `702`.
+A cell of another length raised `length` when the output stood alone
+or beside an aggregate of a column (beside a scalar it was already
+reduced whole), and `[7]` gave `28` alone and `14` beside `(sum v)`.
 
 With `v` = `[1 2 3 4]` and a separate vector `B` = `[7 8 9]`,
 `(sum (sum v))`, `(sum (count v))` and `(sum (count B))` give `40`, `16`

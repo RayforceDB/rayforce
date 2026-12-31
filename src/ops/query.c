@@ -91367,7 +91367,7 @@ by_dict_done:
             if (s_max < 1) s_max = 1;
             ray_t* sagg_hdr = NULL;
             ray_op_t** s_agg_ins = (ray_op_t**)scratch_alloc(&sagg_hdr,
-                    (size_t)s_max * (2 * sizeof(ray_op_t*) + sizeof(ray_t*) + sizeof(uint16_t)));
+                    (size_t)s_max * (2 * sizeof(ray_op_t*) + sizeof(ray_t*) + sizeof(uint16_t) + 1));
             if (!s_agg_ins) {
                 if (g->selection) { ray_release(g->selection); g->selection = NULL; }
                 ray_graph_free(g); ray_release(tbl);
@@ -91385,6 +91385,11 @@ by_dict_done:
             int        s_has_param = 0;
             int        s_use_eval_fallback = 0;
             int        s_helper_one = 0;   /* select_helper_reduced output */
+            /* agg a reduces an inner aggregate's value (#3179): s_cells[a],
+             * resolved before the group is built (#3531) */
+            uint8_t*   s_cells = (uint8_t*)(s_agg_ops + s_max);
+            memset(s_cells, 0, (size_t)s_max);
+            bool       s_any_cell = false;
             /* an output's `if` of a cell: its signal read after execution
              * (select_cell_rows) */
             g->if_cell_catch = true;
@@ -91483,6 +91488,18 @@ by_dict_done:
                     break;
                 }
                 ray_op_t* input = s_agg_ins[s_n_aggs];
+                /* The value of an inner aggregate, as the projection marks
+                 * OP_NESTED_SPREAD (a column scan never is one): resolved
+                 * after this loop; arithmetic of atoms gives back an atom,
+                 * not a one-element vector (#3531). */
+                if (!inner_arg && input->opcode != OP_SCAN &&
+                    select_nested_output(val_expr, tbl, plan, kid)) {
+                    s_cells[s_n_aggs] = 1;
+                    s_any_cell = true;
+                    if ((input->opcode >= OP_ADD && input->opcode <= OP_MOD) || input->opcode == OP_IDIV ||
+                        input->opcode == OP_POW || input->opcode == OP_NEG || input->opcode == OP_ABS)
+                        OP_NESTED_SPREAD(input) = 1;
+                }
                 if (rowop && reduction_needs_mask(agg_elems[1], tbl, op, input)) {
                     s_use_eval_fallback = 1;
                     break;
@@ -91669,6 +91686,68 @@ by_dict_done:
                     scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return perr;
                 }
                 agg_k[a] = encode_agg_f64_param(q);
+            }
+            /* An aggregate of an inner aggregate's value (#3179): that value
+             * is resolved once, here, with the where: selection, before the
+             * group is built.  An atom stays the one value the rows repeat
+             * (#3530), and the group takes it as a constant.  A vector is one
+             * cell, not a column: it is reduced whole, whatever its length,
+             * and put back in its slot after the group has run, as a
+             * helper's value is.  The group counts a constant there, which
+             * reads no row (#3531). */
+            if (RAY_UNLIKELY(s_any_cell)) {
+                ray_t* cerr = NULL;
+                int64_t a = 0;
+                for (int64_t i = 0; i + 1 < dict_n && !cerr && a < s_n_aggs; i += 2) {
+                    int64_t kid = dict_elems[i]->i64;
+                    if (kid == from_id || kid == where_id || kid == by_id ||
+                        kid == take_id || kid == asc_id || kid == desc_id || kid == nearest_id) continue;
+                    int64_t slot = a++;
+                    if (!s_cells[slot]) continue;
+                    ray_t* x = exec_node(g, &g->nodes[agg_in_ids[slot]]);
+                    if (!x || RAY_IS_ERR(x)) { cerr = x ? x : ray_error("oom", NULL); break; }
+                    ray_op_t* c;
+                    if (ray_is_atom(x)) {
+                        c = ray_const_atom(g, x);
+                        ray_release(x);
+                    } else {
+                        /* the element types the reduction admits, as exec.c
+                         * checks before reducing the same cell */
+                        ray_op_t rop = { .opcode = s_agg_ops[slot] };
+                        int8_t et = RAY_IS_PARTED(x->type) ? (int8_t)RAY_PARTED_BASETYPE(x->type) : x->type;
+                        ray_t* r = et > 0 && !agg_type_admitted(rop.opcode, et)
+                            ? ray_error("type", "aggregate: element type not admitted for this aggregation, got %s", ray_type_name(et))
+                            : exec_reduction(NULL, &rop, x);
+                        ray_release(x);
+                        if (!r || RAY_IS_ERR(r)) { cerr = r ? r : ray_error("oom", NULL); break; }
+                        ray_t* col = ray_enlist_fn(&r, 1);
+                        ray_release(r);
+                        if (!col || RAY_IS_ERR(col)) { cerr = col ? col : ray_error("oom", NULL); break; }
+                        if (!own->helper_one) {
+                            own->helper_one = ray_table_new(1);
+                            if (!own->helper_one || RAY_IS_ERR(own->helper_one)) {
+                                cerr = own->helper_one ? own->helper_one : ray_error("oom", NULL);
+                                own->helper_one = NULL;
+                                ray_release(col);
+                                break;
+                            }
+                        }
+                        ray_t* ht = ray_table_add_col(own->helper_one, kid, col);
+                        ray_release(col);
+                        own->helper_one = ht && !RAY_IS_ERR(ht) ? ht : NULL;
+                        if (!own->helper_one) { cerr = ht ? ht : ray_error("oom", NULL); break; }
+                        s_agg_ops[slot] = OP_COUNT;
+                        c = ray_const_i64(g, 0);
+                    }
+                    if (!c) { cerr = ray_error("oom", NULL); break; }
+                    agg_in_ids[slot] = c->id;
+                }
+                if (cerr) {
+                    if (g->selection) { ray_release(g->selection); g->selection = NULL; }
+                    ray_graph_free(g); ray_release(tbl);
+                    scratch_free(sagg_hdr);
+                    scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return cerr;
+                }
             }
             /* Later input compilation may move g->nodes; retain ids during
              * collection and resolve pointers only after the last compile. */

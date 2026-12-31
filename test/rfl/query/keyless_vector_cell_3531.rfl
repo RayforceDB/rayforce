@@ -1,0 +1,101 @@
+;; #3531. In a keyless select, an outer sum, prod, count, var or dev of
+;; an inner aggregate's value spreads an atom over the kept rows (#3179),
+;; but a vector cell is one value, reduced whole: never read as a column
+;; and filtered again by where:, whatever its length.  Alone (the keyless
+;; group, as #3530's atoms), beside a scalar and beside a column alike.
+(set t (table [l v] (list (list [1 2] [5 6] [100 200 300 400] [9 10 11 12]) [1 2 3 4])))
+
+;; The first kept cell is as long as the table: the whole cell, 1000.
+(at (select {a: (sum (first l)) from: t where: (> v 2)}) 'a) -- [1000]
+(at (select {a: (sum (first l)) k: 7 from: t where: (> v 2)}) 'a) -- [1000]
+(select {a: (sum (first l)) w: v from: t where: (> v 2)}) -- (table [a w] (list [1000 1000] [3 4]))
+(at (update {a: (sum (first l)) from: t where: (> v 2)}) 'a) -- [0Nl 0Nl 1000 1000]
+(at (select {a: (count (first l)) from: t where: (> v 2)}) 'a) -- [4]
+(at (select {a: (count (first l)) k: 7 from: t where: (> v 2)}) 'a) -- [4]
+(at (select {a: (sum (+ (first l) 1)) from: t where: (> v 2)}) 'a) -- [1004]
+(at (select {a: (sum (+ (first l) 1)) k: 7 from: t where: (> v 2)}) 'a) -- [1004]
+(at (select {a: (prod (first l)) from: t where: (> v 2)}) 'a) -- [2400000000]
+(at (select {a: (prod (first l)) k: 7 from: t where: (> v 2)}) 'a) -- [2400000000]
+(at (select {a: (dev (first l)) from: t where: (> v 2)}) 'a) -- (at (select {a: (dev (first l)) k: 7 from: t where: (> v 2)}) 'a)
+(at (select {a: (dev (first l)) from: t where: (> v 2)}) 'a) -- (enlist (dev [100 200 300 400]))
+(at (select {a: (var (first l)) from: t where: (> v 2)}) 'a) -- (enlist (var [100 200 300 400]))
+
+;; Several outputs alone, a cell beside an atom of an inner aggregate:
+;; the cell whole, the atom once per kept row.
+(select {a: (sum (first l)) b: (count (first l)) from: t where: (> v 2)}) -- (table [a b] (list [1000] [4]))
+(select {a: (sum (first l)) b: (sum (sum v)) c: (count v) from: t where: (> v 2)}) -- (table [a b c] (list [1000] [14] [2]))
+(select {a: (sum (first l)) b: (count (first l)) k: 7 from: t where: (> v 2)}) -- (table [a b k] (list [1000] [4] [7]))
+
+;; No where: the first cell [1 2], not the rows' length.
+(at (select {a: (sum (first l)) from: t}) 'a) -- [3]
+(at (select {a: (sum (first l)) k: 7 from: t}) 'a) -- [3]
+(at (select {a: (count (first l)) from: t}) 'a) -- [2]
+
+;; A one-element cell is no atom: [7] sums to 7, not 7 per row.
+(set t7 (table [l v] (list (list [7] [5 6] [100 200 300 400] [9 10 11 12]) [1 2 3 4])))
+(at (select {a: (sum (first l)) from: t7}) 'a) -- [7]
+(at (select {a: (sum (first l)) k: 7 from: t7}) 'a) -- [7]
+(at (select {a: (count (first l)) from: t7}) 'a) -- [1]
+
+;; A kept cell of another length: whole, no length error.
+(set t3 (table [l v] (list (list [1 2] [5 6] [100 200 300] [9 10 11 12]) [1 2 3 4])))
+(at (select {a: (sum (first l)) from: t3 where: (> v 2)}) 'a) -- [600]
+(at (select {a: (sum (first l)) k: 7 from: t3 where: (> v 2)}) 'a) -- [600]
+(at (select {a: (count (first l)) from: t3 where: (> v 2)}) 'a) -- [3]
+
+;; Float cells, and the last cell.
+(set tf (table [l v] (list (list [1.5 2.5] [5.0 6.0] [0.5 1.5 2.5 3.5] [9.0 10.0 11.0 12.0]) [1 2 3 4])))
+(at (select {a: (sum (first l)) from: tf where: (> v 2)}) 'a) -- [8.0]
+(at (select {a: (sum (first l)) k: 7 from: tf where: (> v 2)}) 'a) -- [8.0]
+(at (select {a: (sum (last l)) from: t where: (< v 3)}) 'a) -- [11]
+(at (select {a: (sum (last l)) k: 7 from: t where: (< v 3)}) 'a) -- [11]
+
+;; An atom still spreads over the kept rows; no row kept.
+(at (select {a: (sum (sum v)) from: t where: (> v 2)}) 'a) -- [14]
+(at (select {a: (sum (first l)) from: t where: (> v 9)}) 'a) -- [0]
+(at (select {a: (sum (first l)) k: 7 from: t where: (> v 9)}) 'a) -- [0]
+
+;; An empty cell sums to zero and counts none; a cell the reduction does
+;; not admit raises its type error, alone as beside a scalar.
+(set te (table [l v] (list (list [1 2] [5 6] (as 'I64 []) [9 10 11 12]) [1 2 3 4])))
+(select {a: (sum (first l)) b: (count (first l)) from: te where: (> v 2)}) -- (table [a b] (list [0] [0]))
+(set ts (table [l v] (list (list [a b] [c d] [e f g h] [i j]) [1 2 3 4])))
+(select {a: (sum (first l)) from: ts where: (> v 2)}) !- type
+(select {a: (sum (first l)) k: 7 from: ts where: (> v 2)}) !- type
+
+;; Beside an aggregate of a column: the rows answer it, the cell is still
+;; reduced whole, whatever its length (a 3-element cell is not read at
+;; the kept rows 2 and 3), and the columns keep their names.
+(select {a: (sum (first l)) b: (sum v) from: t where: (> v 2)}) -- (table [a b] (list [1000] [7]))
+(select {a: (sum (first l)) b: (sum v) from: t3 where: (> v 2)}) -- (table [a b] (list [600] [7]))
+(set t7k (table [l v] (list (list [1 2] [5 6] [7] [9 10 11 12]) [1 2 3 4])))
+(select {a: (sum (first l)) b: (sum v) from: t7k where: (> v 2)}) -- (table [a b] (list [7] [7]))
+(at (select {a: (sum (first l)) from: t7k where: (> v 2)}) 'a) -- [7]
+(select {b: (sum v) a: (count (first l)) from: t where: (> v 2)}) -- (table [b a] (list [7] [4]))
+(select {a: (sum (+ (first l) 1)) b: (sum v) from: t where: (> v 2)}) -- (table [a b] (list [1004] [7]))
+(select {a: (sum (first l)) b: (avg v) c: (sum (sum v)) d: (count (first l)) e: (max v) from: t where: (> v 2)}) -- (table [a b c d e] (list [1000] [3.5] [14] [4] [4]))
+(select {a: (sum (first l)) b: (sum v) from: t}) -- (table [a b] (list [3] [10]))
+(select {a: (sum (first l)) b: (sum v) from: t where: (> v 9)}) -- (table [a b] (list [0] [0]))
+(select {a: (sum (first l)) b: (sum v) from: ts where: (> v 2)}) !- type
+
+;; Any position among many outputs: the 64th, the 65th, the 201st.
+(set wide (fn [n tail] (eval (parse (format "(select {% %})" (fold concat (map (fn [i] (format "p%: (count v) " i)) (til n))) tail)))))
+(at (wide 63 "a: (sum (first l)) from: t where: (> v 2)") 'a) -- [1000]
+(at (wide 64 "a: (sum (first l)) from: t where: (> v 2)") 'a) -- [1000]
+(at (wide 200 "a: (sum (first l)) from: t where: (> v 2)") 'a) -- [1000]
+(at (wide 64 "a: (sum (first l)) b: (sum v) from: t3 where: (> v 2)") 'a) -- [600]
+
+;; The other outputs keep their own parameters and inputs: a zero
+;; probability stays 0.0 (the lowest kept value), alone or beside another.
+(select {a: (sum (first l)) q: (quantile v 0.0) from: t where: (> v 2)}) -- (table [a q] (list [1000] [3.0]))
+(select {a: (sum (first l)) q: (percentile v 0.0) from: t where: (> v 2)}) -- (table [a q] (list [1000] [3.0]))
+(select {a: (sum (first l)) q: (quantile v 0.0) r: (quantile v 1.0) from: t where: (> v 2)}) -- (table [a q r] (list [1000] [3.0] [4.0]))
+(select {a: (sum (first l)) s: (sum (* v 2)) from: t where: (> v 2)}) -- (table [a s] (list [1000] [14]))
+(select {a: (sum (first l)) c: (cov v v) b: (count (first l)) from: t where: (> v 2)}) -- (table [a c b] (list [1000] [0.25] [4]))
+
+;; Beside a helper's one value (#3320), and under take:.
+(set G (fn [] (first l)))
+(select {a: (sum (first l)) g: (sum (G)) m: (max v) from: t where: (> v 2)}) -- (table [a g m] (list [1000] [1000] [4]))
+(select {a: (sum (first l)) b: (sum v) from: t where: (> v 2) take: 1}) -- (table [a b] (list [1000] [7]))
+(count (select {a: (sum (first l)) b: (sum v) from: t where: (> v 2) take: 0})) -- 0
+(count (select {a: (sum (first l)) from: t where: (> v 2) take: 0})) -- 0
