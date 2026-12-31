@@ -312,6 +312,29 @@ that pass `where:`, even beside `n: 7` or `n: (reverse v)`.
 To aggregate the earlier sum, use the unquoted name, as in `(first my)`,
 and rename any local `my` ([#3181](https://github.com/RayforceDB/rayforce/issues/3181)).
 
+The aggregate may also sit inside another call. There too, `'my` in the
+aggregate's argument is the symbol, as when the earlier output is renamed:
+`(type (first 'my))` and `(type (first (eval 'my)))` give `sym`,
+`(+ 0 (count 'my))` gives the kept rows' count, and `(+ 1 (first 'my))`
+raises `type`. A quote outside every aggregate still reads the earlier
+output, so `r: 'my` gives `[2100]`. Each quote is read where it sits, even
+when the same output quotes the name both inside and outside an aggregate:
+`(+ 'my (count 'my))` gives `[2106]`, and `(list 'my (type (first 'my)))`
+gives `[2100]` and `sym` ([#3588](https://github.com/RayforceDB/rayforce/issues/3588)).
+
+```lisp
+(at (select {my: (sum v) r: (type (first 'my)) from: t}) 'r)  ; [sym]
+(at (select {my: (sum v) r: (+ 0 (count 'my)) n: 7 from: t}) 'r) ; [6]
+(at (select {my: (sum v) r: (+ 'my (count 'my)) from: t}) 'r) ; [2106]
+(at (select {my: (sum v) r: (list 'my (type (first 'my))) from: t}) 'r) ; ([2100] sym)
+```
+
+- Current planner limitation: in arithmetic that also aggregates the
+  unquoted earlier output, without an output that reads the rows, a
+  quoted count still counts as one value: `(+ (first my) (count 'my))`
+  gives `[2101]`, not `[2106]`. Beside `n: v` it gives `[2106]`. To count
+  the kept rows there, write `(count v)` or another column.
+
 Only projections see aliases. `where:` and `by:` are evaluated against the
 source table, so `where: (> notional 100000)` raises `schema` — filter on
 the expression itself, or on a nested select.

@@ -5200,25 +5200,148 @@ static bool select_has_prior_output(ray_t* keys, int64_t before, int64_t id) {
 
 /* The mixed keyless select publishes earlier outputs as graph aliases
  * or as columns of the evaluator's working table. In an aggregate argument
- * only a plain name reads an earlier aggregate this way (#3181). Check at
- * literal lookup, including a second lookup by eval, so neither route has
- * to rewrite the argument. A nested query has its own graph or table. */
+ * only a plain name reads an earlier aggregate this way (#3181), also when
+ * the aggregate sits inside another call, (type (first 'b)) (#3588); a
+ * quote outside every aggregate still reads the output. Check at literal
+ * lookup, including a second lookup by eval, so neither route has to
+ * rewrite the argument. A nested query has its own graph or table. */
 typedef struct {
     const void* owner;
     ray_t* source;
     ray_t** pairs;
     int64_t at;
+    int64_t placed_sym;   /* the name `placed` answers for, once asked */
+    int placed;           /* agg_literal_place of the output, 0 not asked */
 } agg_literal_scope_t;
-static _Thread_local const agg_literal_scope_t* g_agg_literals;
+static _Thread_local agg_literal_scope_t* g_agg_literals;
 static int is_agg_expr(ray_t* expr);
+static int64_t quote_call_sym(ray_t* e);
 
-static bool agg_literal_is_data(const void* owner, int64_t sym) {
-    const agg_literal_scope_t* s = g_agg_literals;
-    if (!s || s->owner != owner || !is_agg_expr(s->pairs[s->at + 1]) ||
+/* Where the quotes of `sym`, 'b or (quote b), sit in the output `e`: bit 1
+ * one inside an aggregate's argument, bit 2 one outside every aggregate.
+ * A quoted form is data. A text too deep or too large to walk answers 2,
+ * the earlier output read as before. */
+static int agg_literal_place(ray_t* e, int64_t sym, bool in_agg, int depth, int* budget) {
+    if (!e) return 0;
+    if (e->type == -RAY_SYM) return (e->attrs & ATTR_QUOTED) && e->i64 == sym ? (in_agg ? 1 : 2) : 0;
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return 0;
+    if (quote_call_sym(e) == sym) return in_agg ? 1 : 2;
+    if (--*budget < 0 || ((depth & 7) == 7 && walk_short())) return 2;
+    in_agg = in_agg || is_agg_expr(e);
+    ray_t** es = (ray_t**)ray_data(e);
+    int r = 0;
+    for (int64_t i = 0; i < e->len && r < 3; i++) r |= agg_literal_place(es[i], sym, in_agg, depth + 1, budget);
+    return r;
+}
+
+/* Is the quote of `sym` being looked up data, the symbol itself? Only
+ * when it names an earlier aggregate output, no source column and no
+ * clause, and sits inside an aggregate's argument: `in_agg` when the
+ * caller knows it does (the DAG compile, g_dag_in_agg_arg), else when
+ * every quote of the name in the output does.  A name that is no earlier
+ * output costs only the scan of the earlier outputs' names. */
+static bool agg_literal_is_data(const void* owner, int64_t sym, bool in_agg) {
+    agg_literal_scope_t* s = g_agg_literals;
+    if (!s || s->owner != owner) return false;
+    int64_t j = s->at - 2;
+    while (j >= 0 && s->pairs[j]->i64 != sym) j -= 2;
+    if (j < 0 || !is_agg_expr(s->pairs[j + 1]) ||
         ray_table_has_col(s->source, sym) || select_clause_key(select_clause_ids(), sym)) return false;
-    for (int64_t j = s->at - 2; j >= 0; j -= 2)
-        if (s->pairs[j]->i64 == sym) return is_agg_expr(s->pairs[j + 1]);
-    return false;
+    if (in_agg) return true;
+    if (!s->placed || s->placed_sym != sym) {
+        int budget = 4096;
+        s->placed = agg_literal_place(s->pairs[s->at + 1], sym, false, 0, &budget) | 4;
+        s->placed_sym = sym;
+    }
+    return s->placed == (1 | 4);
+}
+
+/* The output `e` with each 'b inside an aggregate's argument that
+ * agg_literal_is_data calls the symbol written (quote b), which the
+ * evaluator gives as the symbol without reading the earlier output: a
+ * quote of the name outside every aggregate in the same output still
+ * reads it (#3588).  `e` itself, retained, when nothing is written; a
+ * form past the depth or budget is left as written. */
+static bool walk_keeps_form(ray_t* h);
+static ray_t* query_quote_value(ray_t* value);
+/* The symbol of `x` when it is 'b, (eval 'b) or (eval (quote b)), whose
+ * value is the symbol b as everywhere outside a query, and b is an
+ * earlier aggregate output the scope reads as the symbol; else -1. */
+static int64_t agg_quote_data_sym(ray_t* x) {
+    if (!x) return -1;
+    int64_t sym = -1;
+    if (x->type == -RAY_SYM && (x->attrs & ATTR_QUOTED)) {
+        sym = x->i64;
+    } else if (x->type == RAY_LIST && !(x->attrs & ATTR_QUOTED) && x->len == 2) {
+        ray_t** xs = (ray_t**)ray_data(x);
+        ray_t* h = xs[0];
+        ray_t* f = h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && !ray_env_has_lexical_local(h->i64)
+                 ? ray_env_get_head(h->i64) : NULL;
+        if (!f || f->type < RAY_UNARY || f->type > RAY_VARY ||
+            (const void*)(uintptr_t)f->i64 != (const void*)ray_eval_builtin_fn) return -1;
+        ray_t* q = xs[1];
+        sym = q && q->type == -RAY_SYM && (q->attrs & ATTR_QUOTED) ? q->i64 : quote_call_sym(q);
+    }
+    return sym >= 0 && agg_literal_is_data(g_agg_literals->owner, sym, true) ? sym : -1;
+}
+
+static ray_t* agg_quotes_written(ray_t* e, bool in_agg, int depth, int* budget) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 32 || --*budget < 0) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    ray_t** es = (ray_t**)ray_data(e);
+    /* a quote however written, by name or as a special form's object the
+     * planner wrote (#3197), a lambda, a nested query and the forms that
+     * bind names keep their text */
+    ray_t* h = es[0];
+    if (quote_call_sym(e) >= 0 ||
+        (h && h->type >= RAY_UNARY && h->type <= RAY_VARY && (h->attrs & RAY_FN_SPECIAL_FORM)) ||
+        (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && walk_keeps_form(h))) {
+        ray_retain(e);
+        return e;
+    }
+    in_agg = in_agg || is_agg_expr(e);
+    ray_t* out = NULL;
+    for (int64_t i = 0; i < e->len; i++) {
+        ray_t* x = es[i];
+        ray_t* c;
+        int64_t qs = i > 0 && in_agg ? agg_quote_data_sym(x) : -1;
+        if (qs >= 0) {
+            ray_t* sym = ray_sym(qs);
+            c = sym && !RAY_IS_ERR(sym) ? query_quote_value(sym) : NULL;
+            if (sym && !RAY_IS_ERR(sym)) ray_release(sym);
+        } else {
+            c = agg_quotes_written(x, in_agg, depth + 1, budget);
+        }
+        if (!c || RAY_IS_ERR(c)) { if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
+        if (!out && c != x) {
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; j < i && out && !RAY_IS_ERR(out); j++) out = ray_list_append(out, es[j]);
+        }
+        if (out && !RAY_IS_ERR(out)) out = ray_list_append(out, c);
+        ray_release(c);
+        if (out && RAY_IS_ERR(out)) return out;
+    }
+    if (!out) { ray_retain(e); return e; }
+    out->attrs = e->attrs;
+    return out;
+}
+
+/* agg_quotes_written over the output the scope `s` evaluates, no direct
+ * aggregate, only when an earlier output is an aggregate no source column
+ * names: NULL when nothing is written. */
+static ray_t* agg_quotes_scope_written(agg_literal_scope_t* s, ray_t* e) {
+    if (is_agg_expr(e)) return NULL;   /* a direct aggregate: #3181's own reading */
+    bool prior = false;
+    for (int64_t j = s->at - 2; j >= 0 && !prior; j -= 2)
+        prior = is_agg_expr(s->pairs[j + 1]) && !ray_table_has_col(s->source, s->pairs[j]->i64) &&
+                !select_clause_key(select_clause_ids(), s->pairs[j]->i64);
+    if (!prior) return NULL;
+    int budget = 4096;
+    ray_t* w = agg_quotes_written(e, false, 0, &budget);
+    if (w == e) { ray_release(w); return NULL; }
+    return w;
 }
 
 static ray_t* dotted_dict_value(int64_t id, ray_t* tbl) {
@@ -6820,7 +6943,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * holds projections only, never lambda formals or let bindings, so
          * a literal still never captures those. */
         ray_op_t* alias = sel_alias_lookup(g, expr->i64);
-        if (alias && !agg_literal_is_data(g, expr->i64)) return alias;
+        if (alias && !agg_literal_is_data(g, expr->i64, g_dag_in_agg_arg > 0)) return alias;
         ray_col_meta_t lm;
         if (g->table && g->table->type == RAY_TABLE &&
             ray_table_col_meta(g->table, expr->i64, &lm)) {
@@ -28575,7 +28698,7 @@ static __attribute__((noinline, cold)) ray_t* literal_bound_cell(ray_t* col) {
 ray_t* ray_active_query_literal(int64_t sym) {
     ray_t* qt = g_active_query_table;
     if (!qt || qt->type != RAY_TABLE) return NULL;
-    if (agg_literal_is_data(qt, sym)) return NULL;
+    if (agg_literal_is_data(qt, sym, false)) return NULL;
     ray_t* col = group_source_column(qt, sym);
     if (!col || RAY_IS_ERR(col)) return col;
     /* a column read by its quoted name, (eval 'v): counted as the name's
@@ -50993,14 +51116,19 @@ static int eval_agg_kind(ray_t* e, ray_t* tbl) {
     return fp == (const void*)ray_count_fn ? 3 : 0;
 }
 
-/* Is `a` a quoted symbol, 'x or (quote x), that names no column? */
+/* Is `a` a quoted symbol, 'x or (quote x), that names no column?  A
+ * column of the working table that is an earlier aggregate output is no
+ * column here: count's argument is the symbol (#3181, #3588). */
+static bool eval_agg_quoted_free(ray_t* tbl, int64_t sym) {
+    return !tbl_has_col(tbl, sym) || agg_literal_is_data(tbl, sym, true);
+}
 static bool eval_agg_quoted_sym(ray_t* a, ray_t* tbl) {
     if (a && a->type == RAY_LIST && a->len == 2 && !(a->attrs & ATTR_QUOTED) &&
         walk_head_form(((ray_t**)ray_data(a))[0]) == (const void*)ray_quote_fn) {
         a = ((ray_t**)ray_data(a))[1];   /* not-a-table */
-        return a && a->type == -RAY_SYM && !tbl_has_col(tbl, a->i64);
+        return a && a->type == -RAY_SYM && eval_agg_quoted_free(tbl, a->i64);
     }
-    return a && a->type == -RAY_SYM && (a->attrs & ATTR_QUOTED) && !tbl_has_col(tbl, a->i64);
+    return a && a->type == -RAY_SYM && (a->attrs & ATTR_QUOTED) && eval_agg_quoted_free(tbl, a->i64);
 }
 
 /* A keyless output built with eval can share subforms even before any
@@ -64842,14 +64970,16 @@ static bool split_agg_one_value(ray_t* agg, ray_t* keys, ray_t* vals, int64_t be
 /* Match agg_literal_is_data during the keyless split and bind. Only
  * a direct quote of a prior aggregate is data here. Other arguments
  * (including calls with effects) keep their usual dependency checks. */
-static bool agg_arg_names_output(ray_t* a, ray_t* tbl, ray_t* keys, ray_t* vals, int64_t before) {
-    if (!expr_names_output(a, keys, 0)) return false;
+static bool agg_arg_quotes_prior_agg(ray_t* a, ray_t* tbl, ray_t* keys, ray_t* vals, int64_t before) {
     int64_t sym = dag_quoted_sym(a);
     if (!vals || sym < 0 || select_clause_key(select_clause_ids(), sym) || ray_table_has_col(tbl, sym))
-        return true;
+        return false;
     for (int64_t j = before - 1; j >= 0; j--)
-        if (sym_cell_runtime_id(keys, j) == sym) return !is_agg_expr(((ray_t**)ray_data(vals))[j]);
-    return true;
+        if (sym_cell_runtime_id(keys, j) == sym) return is_agg_expr(((ray_t**)ray_data(vals))[j]);
+    return false;
+}
+static bool agg_arg_names_output(ray_t* a, ray_t* tbl, ray_t* keys, ray_t* vals, int64_t before) {
+    return expr_names_output(a, keys, 0) && !agg_arg_quotes_prior_agg(a, tbl, keys, vals, before);
 }
 
 /* `e`, named in an aggregate of an earlier aggregate output, read for the
@@ -65479,14 +65609,25 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
             one_memo[i] = one ? 1 : 2;
             if (!one) all_one = false;
         }
+        /* An aggregate taken out of the arithmetic is free as a direct
+         * one is: a quote of an earlier aggregate output is the symbol
+         * (#3181, #3588).  Not beside one that reads an output and no
+         * column, which the select of the aggregates alone cannot read:
+         * the output keeps the route it had, (+ (first b) (count 'b)). */
+        bool reads_out = false, quote_free = false;
         for (int h = h0; h < n_hidden; h++) {
             ray_t** ae = (ray_t**)ray_data(hexprs[h]);
-            bool free_arg = true;
-            for (int64_t a = 1; a < ray_len(hexprs[h]); a++)
-                free_arg = free_arg && expr_reads_no_column(ae[a], tbl) &&
-                           !expr_names_output(ae[a], keys, 0);
-            any_free = any_free || free_arg || keyless_sym_helper_agg(hexprs[h], tbl);
+            bool free_arg = true, quoted = false;
+            for (int64_t a = 1; a < ray_len(hexprs[h]) && free_arg; a++) {
+                free_arg = expr_reads_no_column(ae[a], tbl);
+                if (!free_arg || !expr_names_output(ae[a], keys, 0)) continue;
+                if (agg_arg_quotes_prior_agg(ae[a], tbl, keys, vals, i)) quoted = true;
+                else { reads_out = true; free_arg = false; }
+            }
+            quote_free = quote_free || (free_arg && quoted);
+            any_free = any_free || (free_arg && !quoted) || keyless_sym_helper_agg(hexprs[h], tbl);
         }
+        any_free = any_free || (quote_free && !reads_out);
     }
     form_notes_free(&projections);
     /* the slots an if reads only past its first test (#2971) */
@@ -69567,7 +69708,7 @@ static ray_t* scalar_agg_bind_walk(ray_t* e, ray_t* tbl, ray_t* outs, ray_t* val
     b->opaque = opaque0 || (e->len == 2 && select_opaque_reduction(e, tbl));
     ray_t* out = NULL;
     for (int64_t i = 0; i < e->len; i++) {
-        ray_t* c = scalar_agg_bind_walk(el[i], tbl, outs, NULL, before, b);
+        ray_t* c = scalar_agg_bind_walk(el[i], tbl, outs, vals, before, b);
         if (!c || RAY_IS_ERR(c)) { b->opaque = opaque0; if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c != el[i]) {
             out = ray_list_new((int32_t)e->len);
@@ -90776,8 +90917,8 @@ by_dict_done:
                 uint16_t computed = 0;
                 ray_t* inner_arg = has_agg && !is_text_proj
                     ? keyless_temporal_reduction(g, NULL, dict_elems[i + 1], &computed) : NULL;
-                agg_literal_scope_t literals = { g, g->table, dict_elems, i };
-                const agg_literal_scope_t* saved_literals = g_agg_literals;
+                agg_literal_scope_t literals = { g, g->table, dict_elems, i, 0, 0 };
+                agg_literal_scope_t* saved_literals = g_agg_literals;
                 g_agg_literals = has_agg && na ? &literals : NULL;
                 ray_op_t* cop = is_text_proj ? ray_scan_sym(g, kid)   /* evaluated per symbol above */
                                              : compile_expr_dag(g, inner_arg ? inner_arg : dict_elems[i + 1]);
@@ -91635,10 +91776,15 @@ by_dict_done:
                                     ? keyless_temporal_reduction(g, result, expr, &computed) : NULL;
                                 uint16_t rowop = nested ? keyless_row_reduction(g, result, expr) : 0;
                                 ray_t* empty_inner = computed && !nrows ? ((ray_t**)ray_data(expr))[1] : NULL;   /* not-a-table */
-                                agg_literal_scope_t literals = { eval_tbl, g->table, dict_elems, i };
-                                const agg_literal_scope_t* saved_literals = g_agg_literals;
+                                agg_literal_scope_t literals = { eval_tbl, g->table, dict_elems, i, 0, 0 };
+                                agg_literal_scope_t* saved_literals = g_agg_literals;
                                 g_agg_literals = expr_agg && output_col ? &literals : NULL;
-                                col = empty_choice
+                                ray_t* expr_text = expr;
+                                ray_t* quotes = g_agg_literals ? agg_quotes_scope_written(&literals, expr) : NULL;
+                                bool quotes_err = RAY_UNLIKELY(quotes != NULL) && RAY_IS_ERR(quotes);
+                                if (RAY_UNLIKELY(quotes != NULL) && !quotes_err) expr = quotes;
+                                col = quotes_err ? quotes
+                                    : empty_choice
                                     ? if_kept_empty_output(expr, eval_tbl, kid, empty_helper)
                                     : kept_if ? eval_expr_whole_column_impl(expr, eval_tbl)
                                     : helper_if ? eval_helper_if(expr, eval_tbl, NULL, &empty_one, empty_lone, g->if_filtered_empty)
@@ -91664,6 +91810,7 @@ by_dict_done:
                                     ? col
                                     : eval_expr_per_row_impl(expr, eval_tbl, nrows);
                                 g_agg_literals = saved_literals;
+                                if (RAY_UNLIKELY(quotes != NULL) && !quotes_err) { expr = expr_text; ray_release(quotes); }
                                 /* a dict, a table or an atom is no column: in
                                  * every row, as such a literal is and as before */
                                 if (RAY_UNLIKELY(coll_whole) && col && !RAY_IS_ERR(col) && !ray_is_vec(col) &&
