@@ -7596,7 +7596,7 @@ static test_result_t test_cd_keyed_partitions(void) {
         { NULL, "(select {from: KP by: s n: (count v) u0: (count (distinct w)) u1: (count (distinct v))})",
           "'s", "s: s", vwv, 2, KEYED, false },
         /* key 0 on 1 M of the 1.07 M rows */
-        { "(do (set i (til 1070000)) (set KP (table [k v w] (list (concat (til 70000) (take 1000000 0)) i (% i 1000)))) (set i 0) 0)",
+        { "(do (set i (til 1070000)) (set KP (table [k v w] (list (if (< i 70000) i 0) i (% i 1000)))) (set i 0) 0)",
           "(select {from: KP by: k n: (count v) u0: (count (distinct v)) u1: (count (distinct w))})",
           "'k", "k: k", v2, 2, DECLINED, false },
         /* 150 000 keys over the first 500 000 rows, then key 150179 on
@@ -7616,7 +7616,9 @@ static test_result_t test_cd_keyed_partitions(void) {
     enum { NX = sizeof(xs) / sizeof(xs[0]) };
     bool xsame[NX];
     int xticks[NX], xdecl[NX], xtrim[NX], xbad[NX];
+    bool xset[NX];
     memset(xsame, 0, sizeof(xsame));
+    memset(xset, 0, sizeof(xset));
     bool parted_ok = false;
     if (enc_ok) {
         r = ray_eval_str(ray_test_tmp("(do (.sys.exec \"rm -rf /tmp/rf_agg_contract_cdkp\")"
@@ -7627,8 +7629,10 @@ static test_result_t test_cd_keyed_partitions(void) {
         if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
     }
     for (int k = 0; k < NX && parted_ok; k++) {
+        xset[k] = true;
         if (xs[k].setup) {
             r = ray_eval_str(xs[k].setup);
+            xset[k] = r && !RAY_IS_ERR(r);
             if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
         }
         int64_t watermark = ray_heap_anon_watermark();
@@ -7670,6 +7674,7 @@ static test_result_t test_cd_keyed_partitions(void) {
                         "query %d: %lld groups, counts of 1 %d, past 1 %d", k, (long long)groups[k], one[k], many[k]);
     TEST_ASSERT_TRUE(parted_ok);
     for (int k = 0; k < NX; k++) {
+        TEST_ASSERT_FMT(xset[k], "query x%d: setup failed", k);
         TEST_ASSERT_FMT(xs[k].want == ANY ||
                         (xs[k].want == KEYED ? xticks[k] == 1 && xdecl[k] == 0
                                              : xticks[k] == 0 && xdecl[k] == 1 &&
