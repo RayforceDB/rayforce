@@ -144,6 +144,17 @@
 (all (== (at (select {from: t asc: [s u sc]}) 'v) (g3 S1 0 u 0 sc 0))) -- true
 (all (== (at (select {from: t desc: s asc: u desc: sc}) 'v) (g3 S1 1 u 0 sc 1))) -- true
 (all (== (at (select {from: t asc: [s2 s u]}) 'v) (g3 S2 0 S1 0 u 0))) -- true
+;; the same orders checked pair by pair on the string values, ties by row,
+;; independent of the string sort the grades above use
+(set ltd (fn [x d] (if (== d 1) (> (drop x -1) (drop x 1)) (< (drop x -1) (drop x 1)))))
+(set eqd (fn [x] (== (drop x -1) (drop x 1))))
+(set adj3 (fn [a da b db c dc w] (all (or (ltd a da) (and (eqd a) (or (ltd b db) (and (eqd b) (or (ltd c dc) (and (eqd c) (ltd w 0))))))))))
+(set so (select {from: t asc: [s2 s u]}))
+(adj3 (as 'STR (at so 's2)) 0 (as 'STR (at so 's)) 0 (at so 'u) 0 (at so 'v)) -- true
+(set so (select {from: t desc: s2 asc: u desc: s}))
+(adj3 (as 'STR (at so 's2)) 1 (at so 'u) 0 (as 'STR (at so 's)) 1 (at so 'v)) -- true
+(set so (xdesc t [u s2 s]))
+(adj3 (at so 'u) 1 (as 'STR (at so 's2)) 1 (as 'STR (at so 's)) 1 (at so 'v)) -- true
 (all (== (at (select {from: t desc: s2 asc: u desc: s}) 'v) (g3 S2 1 u 0 S1 1))) -- true
 (all (== (at (xdesc t [u s2 s]) 'v) (g3 u 1 S2 1 S1 1))) -- true
 ;; a wide leading key with short runs of equal values: the runs are sorted
