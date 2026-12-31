@@ -103888,6 +103888,18 @@ static ray_t* join_merge(ray_t* res, bool marked) {
     return out ? out : ray_error("oom", NULL);
 }
 
+/* The value type of a join key column of type t in tbl (#3510): a parted
+ * column's base type, a partition key's (RAY_MAPCOMMON wrapper) key vector
+ * type, as dag_operand_type reads it. */
+static int8_t join_key_value_type(ray_t* tbl, int64_t name, int8_t t) {
+    if (RAY_IS_PARTED(t)) return (int8_t)RAY_PARTED_BASETYPE(t);
+    if (t != RAY_MAPCOMMON) return t;
+    ray_t* col = ray_table_col(tbl, name);
+    if (!col || RAY_IS_ERR(col) || col->type != RAY_MAPCOMMON || col->len < 1) return t;
+    ray_t* keys = ((ray_t**)ray_data(col))[0];
+    return keys ? keys->type : t;
+}
+
 static ray_t* join_exec_plain(ray_t** args, int64_t n, uint8_t join_type) {
     if (n < 3) return ray_error("arity", "join: expects left table, right table and keys, got %lld args", (long long)n);
 
@@ -103953,14 +103965,18 @@ static ray_t* join_exec_plain(ray_t** args, int64_t n, uint8_t join_type) {
             }
             return ray_error("domain", "join: key column not found in %s table", side);
         }
-        int8_t left_key_type = lkm.type;
-        int8_t right_key_type = rkm.type;
-        if (RAY_IS_PARTED(left_key_type)) left_key_type = (int8_t)RAY_PARTED_BASETYPE(left_key_type);
-        if (RAY_IS_PARTED(right_key_type)) right_key_type = (int8_t)RAY_PARTED_BASETYPE(right_key_type);
+        int8_t left_key_type = join_key_value_type(left_tbl, key_name, lkm.type);
+        int8_t right_key_type = join_key_value_type(right_tbl, key_name, rkm.type);
         if ((left_key_type == RAY_STR) != (right_key_type == RAY_STR)) {
             scratch_free(keyops_hdr);
             ray_graph_free(g); if (_bxk) ray_release(_bxk);
             return ray_error("type", "join: string key columns must have string type on both sides");
+        }
+        if (!join_key_types_comparable(left_key_type, right_key_type)) {
+            scratch_free(keyops_hdr);
+            ray_graph_free(g); if (_bxk) ray_release(_bxk);
+            return ray_error("type", "join: cannot compare key %s (left) with %s (right)",
+                             ray_type_name(left_key_type), ray_type_name(right_key_type));
         }
         ray_t* name_str = ray_sym_str(key_elems[i]->i64);
         if (!name_str) { scratch_free(keyops_hdr); ray_graph_free(g); if (_bxk) ray_release(_bxk); return ray_error("domain", "join: unknown key symbol"); }
@@ -104124,14 +104140,18 @@ static ray_t* antijoin_impl(ray_t** args, int64_t n) {
                                  (int)ray_str_len(key_name_str), ray_str_ptr(key_name_str), side);
             return ray_error("domain", "antijoin: key column not found in %s table", side);
         }
-        int8_t left_key_type = lkm.type;
-        int8_t right_key_type = rkm.type;
-        if (RAY_IS_PARTED(left_key_type)) left_key_type = (int8_t)RAY_PARTED_BASETYPE(left_key_type);
-        if (RAY_IS_PARTED(right_key_type)) right_key_type = (int8_t)RAY_PARTED_BASETYPE(right_key_type);
+        int8_t left_key_type = join_key_value_type(left_tbl, key_name, lkm.type);
+        int8_t right_key_type = join_key_value_type(right_tbl, key_name, rkm.type);
         if ((left_key_type == RAY_STR) != (right_key_type == RAY_STR)) {
             scratch_free(keyops_hdr);
             ray_graph_free(g); if (_bxk) ray_release(_bxk);
             return ray_error("type", "antijoin: string key columns must have string type on both sides");
+        }
+        if (!join_key_types_comparable(left_key_type, right_key_type)) {
+            scratch_free(keyops_hdr);
+            ray_graph_free(g); if (_bxk) ray_release(_bxk);
+            return ray_error("type", "antijoin: cannot compare key %s (left) with %s (right)",
+                             ray_type_name(left_key_type), ray_type_name(right_key_type));
         }
         ray_t* name_str = ray_sym_str(key_elems[i]->i64);
         if (!name_str) { scratch_free(keyops_hdr); ray_graph_free(g); if (_bxk) ray_release(_bxk); return ray_error("domain", "antijoin: unknown key symbol"); }
@@ -104195,10 +104215,15 @@ static ray_t* join_mask_impl(ray_t** args, int64_t n, bool anti) {
                             !has_l ? "left" : "right");
             goto out;
         }
-        int8_t lt = RAY_IS_PARTED(lkm.type) ? (int8_t)RAY_PARTED_BASETYPE(lkm.type) : lkm.type;
-        int8_t rt = RAY_IS_PARTED(rkm.type) ? (int8_t)RAY_PARTED_BASETYPE(rkm.type) : rkm.type;
+        int8_t lt = join_key_value_type(left_tbl, ke[i]->i64, lkm.type);
+        int8_t rt = join_key_value_type(right_tbl, ke[i]->i64, rkm.type);
         if ((lt == RAY_STR) != (rt == RAY_STR)) {
             res = ray_error("type", "%s: string key columns must have string type on both sides", fn);
+            goto out;
+        }
+        if (!join_key_types_comparable(lt, rt)) {
+            res = ray_error("type", "%s: cannot compare key %s (left) with %s (right)", fn,
+                            ray_type_name(lt), ray_type_name(rt));
             goto out;
         }
         ids[i] = ke[i]->i64;
