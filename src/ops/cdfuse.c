@@ -2551,6 +2551,661 @@ done:
     return out;
 }
 
+/* ---- Grouped count distinct by key partitions -----------------------------
+ *
+ * The bounded kernel above maps each row to its group through one table of
+ * every group's key (or the caller's map): past a few million groups that
+ * table is far larger than the caches, and a row's group costs a miss to
+ * memory — 30% of a by-UserID count distinct's cycles over 100 M rows, and
+ * once again for each count distinct of the select.  Here the rows are
+ * partitioned by their key's hash instead, so a partition holds every row of
+ * its groups and nothing else: each partition's groups get a table of their
+ * own (built once from the result's keys, a few hundred KB), and a row finds
+ * its group in the table of its partition while that partition is worked
+ * on, in cache.  The partition is also the (group, value) pairs' partition,
+ * so each partition's sets — one a count distinct, the bounded kernel's sets
+ * and growth — count disjoint groups and need no merge.
+ *
+ * Phase A (a task per run of rows of a chunk) reads the key columns and
+ * every value column a morsel at a time, drops a (key, value) the task saw a
+ * moment ago and lays the rest out by partition, a record a value column:
+ * the value and the key cells.  Phase B (a task per partition) looks each
+ * record's key up in its partition's table and adds the (group, value) pair
+ * to the column's set of that partition.  The tables, the sets and every
+ * buffer are allocated and freed by the calling thread (phase B only fills
+ * blocks handed to it), as in the bounded kernel; sets past the budget leave
+ * the round's top partitions to a further round over the rows.
+ *
+ * A partition holds all the rows of its groups, so a group of many rows is
+ * one worker's: the route (query.c) takes this kernel only for many groups
+ * of few rows each. */
+
+#define CDK_MAX_KEYS    2
+#define CDK_MAX_VALS    4
+#define CDK_PART_GROUPS 16384    /* groups a partition at most, past which the partitions double */
+#define CDK_MAX_PARTS   4096u
+#define CDK_BATCH       256      /* records a set insert takes at a time */
+
+/* A pair a task saw a moment ago; tag the partition + 1 (0: empty). */
+typedef struct { int64_t x, k0, k1; uint32_t tag; } cdk_recent_t;
+
+typedef struct {
+    cdb_col_t       key[CDK_MAX_KEYS];
+    cdb_col_t       val[CDK_MAX_VALS];
+    int             nk, nv, w;           /* w: words of a record, the value and nk key cells */
+    uint64_t        vmask[CDK_MAX_VALS];
+    int             var[CDK_MAX_VALS];   /* the sets' slot layout (CDB_SET_FNS) */
+    int64_t         n_groups, nrows;
+    const uint8_t*  sel_flg;
+    const uint32_t* sel_offs;
+    const uint16_t* sel_idx;
+    int64_t         sel_nsegs;
+    uint32_t        P, pshift, lo, hi;
+    /* the partitions' key tables: partition p's groups are gl[goff[p],
+     * goff[p + 1]) in group order, their key cells gk[(goff[p] + o) * nk ...],
+     * and its slots tags[toffk[p], toffk[p + 1]) (a power of two of them)
+     * hold o + 1 */
+    ray_t* const*   grp;                 /* [nk] the result's keys (the build) */
+    uint16_t*       gpart;               /* [n_groups] each group's partition (the build) */
+    int64_t*        ghist;               /* [GT * P] (the build) */
+    int64_t         ggrain;
+    uint32_t        GT;
+    int64_t*        goff;                /* [P + 1] */
+    int64_t*        toffk;               /* [P + 1] */
+    uint32_t*       gl;
+    int64_t*        gk;
+    uint32_t*       tags;
+    /* phase A */
+    int64_t         S, chunk_r0;
+    uint32_t        T, T_c;
+    int64_t*        recs[CDK_MAX_VALS];  /* [T * S * w] */
+    int64_t*        toff[CDK_MAX_VALS];  /* [T * (P + 1)] */
+    int64_t*        stage;               /* [W][nv][S * w] */
+    uint16_t*       spart;               /* [W][nv][S] */
+    uint32_t*       whist;               /* [W][nv][P] */
+    cdk_recent_t*   wrecent;             /* [W][nv][CDB_CACHE] */
+    int64_t*        wbuf;                /* [W][nk + nv][RAY_MORSEL_ELEMS] */
+    ray_col_fixed_t* wfix;               /* [W][nk + nv] */
+    /* phase B */
+    cdb_set_t*      sets;                /* [nv * P] */
+    const uint32_t* plist;
+    int64_t*        cnt[CDK_MAX_VALS];   /* [n_groups]: the outputs */
+    size_t          sb[CDK_MAX_VALS];    /* bytes a set slot */
+    ray_scan_fail_t fail;
+    _Atomic(int64_t) done;
+} cdk_ctx_t;
+
+static inline uint64_t cdk_khash(int64_t k0, int64_t k1) {
+    return cdf_fmix64((uint64_t)k0 * 0x9E3779B97F4A7C15ULL ^ (uint64_t)k1 * 0xC2B2AE3D27D4EB4FULL);
+}
+
+static bool cdk_run(ray_pool_t* pool, bool par, ray_pool_fn fn, cdk_ctx_t* c, uint32_t n) {
+    if (n == 0) return true;
+    atomic_store_explicit(&c->done, 0, memory_order_relaxed);
+    if (par) ray_pool_dispatch_n(pool, fn, c, n);
+    else     fn(c, 0, 0, n);
+    if (atomic_load_explicit(&c->done, memory_order_relaxed) != (int64_t)n) return false;
+    if (ray_interrupted()) return false;
+    if (pool && atomic_load_explicit(&pool->cancelled, memory_order_relaxed)) return false;
+    return true;
+}
+
+static inline int64_t cdk_gcell(const cdk_ctx_t* c, int k, int64_t g) {
+    const ray_t* v = c->grp[k];
+    return read_col_i64(ray_data((ray_t*)v), g, v->type, v->attrs);
+}
+
+/* The build, pass 1: each group's partition, counted a task. */
+static void cdk_gpart_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    cdk_ctx_t* c = (cdk_ctx_t*)vctx;
+    for (int64_t t = start; t < end; t++) {
+        int64_t* h = c->ghist + (size_t)t * c->P;
+        int64_t g0 = t * c->ggrain, g1 = g0 + c->ggrain < c->n_groups ? g0 + c->ggrain : c->n_groups;
+        for (int64_t g = g0; g < g1; g++) {
+            int64_t k1 = c->nk > 1 ? cdk_gcell(c, 1, g) : 0;
+            uint32_t p = (uint32_t)(cdk_khash(cdk_gcell(c, 0, g), k1) >> c->pshift);
+            c->gpart[g] = (uint16_t)p;
+            h[p]++;
+        }
+        atomic_fetch_add_explicit(&c->done, 1, memory_order_relaxed);
+    }
+}
+
+/* Pass 2: the groups and their key cells laid out by partition, in group
+ * order (ghist now holds each task's cursors). */
+static void cdk_gscat_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    cdk_ctx_t* c = (cdk_ctx_t*)vctx;
+    for (int64_t t = start; t < end; t++) {
+        int64_t* cur = c->ghist + (size_t)t * c->P;
+        int64_t g0 = t * c->ggrain, g1 = g0 + c->ggrain < c->n_groups ? g0 + c->ggrain : c->n_groups;
+        for (int64_t g = g0; g < g1; g++) {
+            int64_t o = cur[c->gpart[g]]++;
+            c->gl[o] = (uint32_t)g;
+            for (int k = 0; k < c->nk; k++) c->gk[o * c->nk + k] = cdk_gcell(c, k, g);
+        }
+        atomic_fetch_add_explicit(&c->done, 1, memory_order_relaxed);
+    }
+}
+
+/* Pass 3: each partition's slots (zeroed); a repeated key keeps its first
+ * group. */
+static void cdk_gtab_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    cdk_ctx_t* c = (cdk_ctx_t*)vctx;
+    const int nk = c->nk;
+    for (int64_t p = start; p < end; p++) {
+        uint32_t* tg = c->tags + c->toffk[p];
+        uint64_t mask = (uint64_t)(c->toffk[p + 1] - c->toffk[p]) - 1;
+        const int64_t* gk = c->gk + c->goff[p] * nk;
+        int64_t n = c->goff[p + 1] - c->goff[p];
+        for (int64_t o = 0; o < n; o++) {
+            int64_t k0 = gk[o * nk], k1 = nk > 1 ? gk[o * nk + 1] : 0;
+            uint64_t s = cdk_khash(k0, k1) & mask;
+            for (;;) {
+                uint32_t t = tg[s];
+                if (!t) { tg[s] = (uint32_t)(o + 1); break; }
+                const int64_t* u = gk + (int64_t)(t - 1) * nk;
+                if (u[0] == k0 && (nk < 2 || u[1] == k1)) break;
+                s = (s + 1) & mask;
+            }
+        }
+        atomic_fetch_add_explicit(&c->done, 1, memory_order_relaxed);
+    }
+}
+
+/* Ask for the cold segments' bytes of rows [r0, r1) of every column read. */
+static void cdk_want_rows(const cdk_ctx_t* c, int64_t r0, int64_t r1) {
+    for (int k = 0; k < c->nk; k++) cdb_want(&c->key[k], r0, r1);
+    for (int j = 0; j < c->nv; j++) cdb_want(&c->val[j], r0, r1);
+}
+
+/* Phase A: task t of the chunk takes rows [chunk_r0 + t*S, +S) and lays out
+ * each value column's records of the partitions [lo, hi) in its region of
+ * that column's buffer, partition by partition (toff[j][t][p] ..). */
+static void cdk_scatter_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    cdk_ctx_t* c = (cdk_ctx_t*)vctx;
+    const int nk = c->nk, nv = c->nv, w = c->w, nc = nk + nv;
+    const uint32_t P = c->P, lo = c->lo, hi = c->hi, pshift = c->pshift;
+    int64_t* buf = c->wbuf + (size_t)wid * nc * RAY_MORSEL_ELEMS;
+    int64_t* kb[CDK_MAX_KEYS];
+    int64_t* xb[CDK_MAX_VALS];
+    for (int k = 0; k < nk; k++) kb[k] = buf + (size_t)k * RAY_MORSEL_ELEMS;
+    for (int j = 0; j < nv; j++) xb[j] = buf + (size_t)(nk + j) * RAY_MORSEL_ELEMS;
+    ray_col_cursor_t cur[CDK_MAX_KEYS + CDK_MAX_VALS];
+    cdb_col_t* col[CDK_MAX_KEYS + CDK_MAX_VALS];
+    for (int i = 0; i < nk; i++) col[i] = &c->key[i];
+    for (int j = 0; j < nv; j++) col[nk + j] = &c->val[j];
+    bool enc = false;
+    for (int i = 0; i < nc; i++)
+        if (col[i]->bound) {
+            ray_col_cursor_init_lent(&cur[i], &col[i]->own, c->wfix + (size_t)wid * nc + i);
+            enc = true;
+        }
+    for (int64_t t = start; t < end; t++) {
+        int64_t r0 = c->chunk_r0 + t * c->S;
+        int64_t r1 = r0 + c->S;
+        if (r1 > c->nrows) r1 = c->nrows;
+        if (enc && ray_scan_failed(&c->fail)) {   /* the round is abandoned */
+            atomic_fetch_add_explicit(&c->done, 1, memory_order_relaxed);
+            continue;
+        }
+        ray_t* rerr = NULL;
+        int64_t ns[CDK_MAX_VALS];
+        int64_t* st[CDK_MAX_VALS];
+        uint16_t* sp[CDK_MAX_VALS];
+        uint32_t* hist[CDK_MAX_VALS];
+        cdk_recent_t* rc[CDK_MAX_VALS];
+        for (int j = 0; j < nv; j++) {
+            size_t wj = (size_t)wid * nv + j;
+            st[j] = c->stage + wj * c->S * w;
+            sp[j] = c->spart + wj * c->S;
+            hist[j] = c->whist + wj * P;
+            rc[j] = c->wrecent + wj * CDB_CACHE;
+            memset(hist[j], 0, (size_t)P * sizeof(uint32_t));
+            memset(rc[j], 0, CDB_CACHE * sizeof(cdk_recent_t));
+            ns[j] = 0;
+        }
+        int64_t si[CDK_MAX_KEYS + CDK_MAX_VALS];
+        for (int i = 0; i < nc; i++) si[i] = cdb_seek(col[i], r0);
+        for (int64_t m0 = r0; m0 < r1 && !rerr; m0 += RAY_MORSEL_ELEMS) {
+            int64_t mn = r1 - m0 < RAY_MORSEL_ELEMS ? r1 - m0 : RAY_MORSEL_ELEMS;
+            const uint16_t* idx = NULL;
+            int64_t ni = mn;
+            if (c->sel_flg) {
+                int64_t seg = m0 / RAY_MORSEL_ELEMS;
+                uint8_t f = seg < c->sel_nsegs ? c->sel_flg[seg] : RAY_SEL_NONE;
+                if (f == RAY_SEL_NONE) continue;
+                if (f != RAY_SEL_ALL) {
+                    idx = c->sel_idx + c->sel_offs[seg];
+                    ni = c->sel_offs[seg + 1] - c->sel_offs[seg];
+                }
+            }
+            for (int i = 0; i < nc && !rerr; i++)
+                rerr = cdb_decode(col[i], &si[i], m0, mn, i < nk ? kb[i] : xb[i - nk],
+                                  col[i]->bound ? &cur[i] : NULL);
+            if (rerr) break;
+            for (int64_t q = 0; q < ni; q++) {
+                int64_t i = idx ? idx[q] : q;
+                int64_t k0 = kb[0][i], k1 = nk > 1 ? kb[1][i] : 0;
+                uint64_t h = cdk_khash(k0, k1);
+                uint32_t p = (uint32_t)(h >> pshift);
+                if (p < lo || p >= hi) continue;
+                for (int j = 0; j < nv; j++) {
+                    int64_t x = (int64_t)((uint64_t)xb[j][i] & c->vmask[j]);
+                    uint32_t ri = (uint32_t)((h ^ ((uint64_t)x * 0x9E3779B97F4A7C15ULL)) >> 24) & (CDB_CACHE - 1);
+                    cdk_recent_t* e = &rc[j][ri];
+                    if (e->tag == p + 1 && e->x == x && e->k0 == k0 && e->k1 == k1) continue;
+                    e->x = x; e->k0 = k0; e->k1 = k1; e->tag = p + 1;
+                    int64_t* r = st[j] + ns[j] * w;
+                    r[0] = x; r[1] = k0;
+                    if (nk > 1) r[2] = k1;
+                    sp[j][ns[j]] = (uint16_t)p;
+                    hist[j][p]++;
+                    ns[j]++;
+                }
+            }
+        }
+        if (rerr) {
+            ray_scan_fail_note(&c->fail, r0, rerr);
+            atomic_fetch_add_explicit(&c->done, 1, memory_order_relaxed);
+            continue;
+        }
+        for (int j = 0; j < nv; j++) {
+            int64_t* to = c->toff[j] + (size_t)t * (P + 1);
+            int64_t base = t * c->S;
+            for (uint32_t p = 0; p < P; p++) {
+                to[p] = base;
+                uint32_t k = hist[j][p];
+                hist[j][p] = (uint32_t)(base - t * c->S);
+                base += k;
+            }
+            to[P] = base;
+            int64_t* region = c->recs[j] + (size_t)t * c->S * w;
+            for (int64_t i = 0; i < ns[j]; i++) {
+                int64_t* d = region + (int64_t)hist[j][sp[j][i]]++ * w;
+                const int64_t* s = st[j] + i * w;
+                for (int u = 0; u < w; u++) d[u] = s[u];
+            }
+        }
+        atomic_fetch_add_explicit(&c->done, 1, memory_order_relaxed);
+    }
+    for (int i = 0; i < nc; i++) if (col[i]->bound) ray_col_cursor_free(&cur[i]);
+}
+
+/* The group + 1 of key (k0, k1) in partition p, 0 for none. */
+static inline uint32_t cdk_group(const cdk_ctx_t* c, uint32_t p, int64_t k0, int64_t k1) {
+    const uint32_t* tg = c->tags + c->toffk[p];
+    uint64_t mask = (uint64_t)(c->toffk[p + 1] - c->toffk[p]) - 1;
+    const int nk = c->nk;
+    const int64_t* gk = c->gk + c->goff[p] * nk;
+    uint64_t s = cdk_khash(k0, k1) & mask;
+    for (;;) {
+        uint32_t t = tg[s];
+        if (!t) return 0;
+        const int64_t* u = gk + (int64_t)(t - 1) * nk;
+        if (u[0] == k0 && (nk < 2 || u[1] == k1)) return c->gl[c->goff[p] + t - 1] + 1;
+        s = (s + 1) & mask;
+    }
+}
+
+/* Phase B: task i adds the chunk's records of partition plist[i] to each
+ * column's set of that partition, from where it stopped last, until they
+ * are all in or the set reaches load 3/4 (`full`: the main thread grows it
+ * and dispatches the partition again). */
+static void cdk_insert_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    cdk_ctx_t* c = (cdk_ctx_t*)vctx;
+    const int w = c->w, nk = c->nk;
+    cdb_rec_t batch[CDK_BATCH];
+    for (int64_t i = start; i < end; i++) {
+        uint32_t p = c->plist[i];
+        for (int j = 0; j < c->nv; j++) {
+            cdb_set_t* s = &c->sets[(size_t)j * c->P + p];
+            if (!s->blk || (!s->full && s->rt >= c->T_c)) continue;   /* nothing (left) to add */
+            if (s->fresh) { cdb_rehash(c->var[j], s); s->fresh = false; }
+            int64_t before = s->n;
+            bool full = false;
+            uint32_t t = s->rt;
+            int64_t b = s->ri;
+            for (; t < c->T_c; t++, b = 0) {
+                const int64_t* to = c->toff[j] + (size_t)t * (c->P + 1);
+                int64_t n = to[p + 1] - to[p];
+                const int64_t* r = c->recs[j] + (size_t)to[p] * w;
+                while (b < n) {
+                    int64_t m = n - b < CDK_BATCH ? n - b : CDK_BATCH;
+                    int64_t nb = 0;
+                    for (int64_t q = b; q < b + m; q++) {
+                        const int64_t* e = r + q * w;
+                        uint32_t g = cdk_group(c, p, e[1], nk > 1 ? e[2] : 0);
+                        batch[nb].x = e[0];
+                        batch[nb].g = g;
+                        batch[nb].h = (uint32_t)cdb_hash(e[0], g);
+                        nb++;
+                    }
+                    int64_t took = cdb_insert(c->var[j], s, batch, nb);
+                    s->seen += took;
+                    b += took;
+                    if (took < nb) { full = true; break; }
+                }
+                if (full) break;
+            }
+            s->full = full;
+            s->rt = full ? t : c->T_c;
+            s->ri = full ? b : 0;
+            s->added += s->n - before;
+        }
+        atomic_fetch_add_explicit(&c->done, 1, memory_order_relaxed);
+    }
+}
+
+/* End of a round: each finished partition's pairs, counted per group (a
+ * group is in one partition: no two tasks write a count). */
+static void cdk_count_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    cdk_ctx_t* c = (cdk_ctx_t*)vctx;
+    for (int64_t i = start; i < end; i++) {
+        uint32_t p = c->lo + (uint32_t)i;
+        for (int j = 0; j < c->nv; j++) {
+            const cdb_set_t* s = &c->sets[(size_t)j * c->P + p];
+            if (s->blk) cdb_count(c->var[j], s, c->cnt[j], false);
+        }
+        atomic_fetch_add_explicit(&c->done, 1, memory_order_relaxed);
+    }
+}
+
+int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int nk,
+                 int64_t n_groups, ray_t* const* val_cols, int nv, ray_t* sel, int64_t nrows,
+                 ray_t** out, ray_t** err) {
+    *err = NULL;
+    for (int j = 0; j < nv; j++) out[j] = NULL;
+    if (nk < 1 || nk > CDK_MAX_KEYS || nv < 1 || nv > CDK_MAX_VALS) return 0;
+    if (n_groups <= 0 || nrows <= 0 || n_groups >= (int64_t)UINT32_MAX - 1) return 0;
+    ray_pool_t* pool = ray_pool_get();
+    bool par = ray_pool_par_dispatch_ok(pool, nrows, 2 * CDB_TASK_ROWS);
+    if (!par) return 0;
+    for (int k = 0; k < nk; k++) {
+        ray_t* g = grp_keys[k];
+        if (!g || RAY_IS_ERR(g) || !ray_is_vec(g) || g->len < n_groups || !cdb_type_ok(g->type, false))
+            return 0;
+    }
+
+    cdk_ctx_t c;
+    memset(&c, 0, sizeof(c));
+    ray_scan_fail_init(&c.fail);
+    c.nk = nk; c.nv = nv; c.w = 1 + nk;
+    c.n_groups = n_groups; c.nrows = nrows;
+    c.grp = grp_keys;
+    int served = 0;
+    uint32_t* plist = NULL;
+    int opened_k = 0, opened_v = 0;
+    for (; opened_k < nk; opened_k++) {
+        int rc = cdb_col_open(&c.key[opened_k], key_cols[opened_k], tbl, false, err);
+        if (rc <= 0) goto done;
+        /* the result's key reads as the rows' do: the same base type */
+        if (c.key[opened_k].rows < nrows || c.key[opened_k].seg[0].type != grp_keys[opened_k]->type) {
+            opened_k++;
+            goto done;
+        }
+    }
+    for (; opened_v < nv; opened_v++) {
+        int rc = cdb_col_open(&c.val[opened_v], val_cols[opened_v], tbl, true, err);
+        if (rc <= 0) goto done;
+        if (c.val[opened_v].rows < nrows) { opened_v++; goto done; }
+        c.vmask[opened_v] = c.val[opened_v].narrow ? UINT32_MAX : UINT64_MAX;
+        c.var[opened_v] = (c.val[opened_v].narrow ? 2 : 0) + (n_groups < 65535 ? 1 : 0);
+        c.sb[opened_v] = (c.val[opened_v].narrow ? 4 : 8) + (n_groups < 65535 ? 2 : 4);
+    }
+
+    uint32_t W = ray_pool_total_workers(pool);
+    uint32_t P = 64;
+    while (P < CDK_MAX_PARTS && (P < 8 * W || n_groups / P > CDK_PART_GROUPS)) P <<= 1;
+    c.P = P;
+    c.pshift = 64 - (uint32_t)__builtin_ctz(P);
+
+    /* chunks and tasks as the bounded kernel's */
+    int64_t nchunks = (nrows + CDB_CHUNK_ROWS - 1) / CDB_CHUNK_ROWS;
+    int64_t chunk_want = (nrows + nchunks - 1) / nchunks;
+    int64_t per = (chunk_want + CDB_MAX_TASKS - 1) / CDB_MAX_TASKS;
+    int64_t S = (per + CDB_TASK_ROWS - 1) / CDB_TASK_ROWS * CDB_TASK_ROWS;
+    if (S < CDB_TASK_ROWS) S = CDB_TASK_ROWS;
+    uint32_t T = (uint32_t)((chunk_want + S - 1) / S);
+    int64_t row_bytes = (int64_t)nv * (c.w * 8 + 2);   /* a record and its staging partition a column */
+    int64_t kept = sel ? ray_rowsel_meta(sel)->total_pass : nrows;
+    int64_t budget = cdb_budget((int64_t)((double)kept * 24.0 * nv));
+    while ((int64_t)(T + W) * S * row_bytes > budget / 4 && S > CDB_TASK_ROWS_MIN) S /= 2;
+    while ((int64_t)(T + W) * S * row_bytes > budget / 4 && T > W) T--;
+    int64_t chunk_rows = (int64_t)T * S;
+    c.S = S; c.T = T;
+    if (sel) {
+        ray_rowsel_t* sm = ray_rowsel_meta(sel);
+        c.sel_flg = ray_rowsel_flags(sel);
+        c.sel_offs = ray_rowsel_offsets(sel);
+        c.sel_idx = ray_rowsel_idx(sel);
+        c.sel_nsegs = sm->n_segs;
+    }
+
+    /* the key tables: a partition's slots at least twice its groups */
+    c.GT = W * 4;
+    c.ggrain = (n_groups + c.GT - 1) / c.GT;
+    if (c.ggrain < 4096) c.ggrain = 4096;
+    c.GT = (uint32_t)((n_groups + c.ggrain - 1) / c.ggrain);
+    c.goff  = (int64_t*)ray_alloc_raw((size_t)(P + 1) * sizeof(int64_t));
+    c.toffk = (int64_t*)ray_alloc_raw((size_t)(P + 1) * sizeof(int64_t));
+    c.ghist = (int64_t*)ray_calloc_raw((size_t)c.GT * P * sizeof(int64_t));
+    c.gpart = (uint16_t*)ray_alloc_raw((size_t)n_groups * sizeof(uint16_t));
+    c.gl    = (uint32_t*)ray_alloc_raw((size_t)n_groups * sizeof(uint32_t));
+    c.gk    = (int64_t*)ray_alloc_raw((size_t)n_groups * nk * sizeof(int64_t));
+    if (!c.goff || !c.toffk || !c.ghist || !c.gpart || !c.gl || !c.gk) { *err = ray_error("oom", NULL); goto done; }
+    if (!cdk_run(pool, true, cdk_gpart_fn, &c, c.GT)) { *err = ray_error("cancel", "interrupted"); goto done; }
+    {
+        int64_t total = 0, slots = 0;
+        for (uint32_t p = 0; p < P; p++) {
+            c.goff[p] = total;
+            c.toffk[p] = slots;
+            int64_t cum = total;
+            for (uint32_t t = 0; t < c.GT; t++) {
+                int64_t n = c.ghist[(size_t)t * P + p];
+                c.ghist[(size_t)t * P + p] = cum;
+                cum += n;
+            }
+            uint64_t cap = 16;
+            while (cap < (uint64_t)(cum - total) * 2) cap <<= 1;
+            slots += (int64_t)cap;
+            total = cum;
+        }
+        c.goff[P] = total;
+        c.toffk[P] = slots;
+        c.tags = (uint32_t*)ray_calloc_raw((size_t)slots * sizeof(uint32_t));
+        if (!c.tags) { *err = ray_error("oom", NULL); goto done; }
+    }
+    if (!cdk_run(pool, true, cdk_gscat_fn, &c, c.GT)) { *err = ray_error("cancel", "interrupted"); goto done; }
+    ray_free_raw(c.gpart); c.gpart = NULL;
+    ray_free_raw(c.ghist); c.ghist = NULL;
+    if (!cdk_run(pool, true, cdk_gtab_fn, &c, P)) { *err = ray_error("cancel", "interrupted"); goto done; }
+
+    /* the outputs and the working buffers */
+    for (int j = 0; j < nv; j++) {
+        out[j] = ray_vec_new(RAY_I64, n_groups);
+        if (!out[j] || RAY_IS_ERR(out[j])) {
+            if (out[j]) *err = out[j]; else *err = ray_error("oom", NULL);
+            out[j] = NULL;
+            goto done;
+        }
+        out[j]->len = n_groups;
+        c.cnt[j] = (int64_t*)ray_data(out[j]);
+        memset(c.cnt[j], 0, (size_t)n_groups * sizeof(int64_t));
+        c.recs[j] = (int64_t*)ray_alloc_raw((size_t)chunk_rows * c.w * sizeof(int64_t));
+        c.toff[j] = (int64_t*)ray_alloc_raw((size_t)T * (P + 1) * sizeof(int64_t));
+        if (!c.recs[j] || !c.toff[j]) { *err = ray_error("oom", NULL); goto done; }
+    }
+    c.stage   = (int64_t*)ray_alloc_raw((size_t)W * nv * S * c.w * sizeof(int64_t));
+    c.spart   = (uint16_t*)ray_alloc_raw((size_t)W * nv * S * sizeof(uint16_t));
+    c.whist   = (uint32_t*)ray_alloc_raw((size_t)W * nv * P * sizeof(uint32_t));
+    c.wrecent = (cdk_recent_t*)ray_alloc_raw((size_t)W * nv * CDB_CACHE * sizeof(cdk_recent_t));
+    c.wbuf    = (int64_t*)ray_alloc_raw((size_t)W * (nk + nv) * RAY_MORSEL_ELEMS * sizeof(int64_t));
+    c.wfix    = (ray_col_fixed_t*)ray_alloc_raw((size_t)W * (nk + nv) * sizeof(ray_col_fixed_t));
+    c.sets    = (cdb_set_t*)ray_calloc_raw((size_t)nv * P * sizeof(cdb_set_t));
+    plist     = (uint32_t*)ray_alloc_raw((size_t)P * sizeof(uint32_t));
+    if (!c.stage || !c.spart || !c.whist || !c.wrecent || !c.wbuf || !c.wfix || !c.sets || !plist) {
+        *err = ray_error("oom", NULL);
+        goto done;
+    }
+    c.plist = plist;
+
+    int64_t overhead = (int64_t)chunk_rows * nv * c.w * 8 + (int64_t)W * S * row_bytes +
+                       c.toffk[P] * 4 + n_groups * (4 + 8 * nk);
+    if (budget != INT64_MAX) {
+        int64_t floor = budget / 4;
+        budget = budget - overhead > floor ? budget - overhead : floor;
+    }
+    bool want = ray_pool_scan_on();
+    int64_t ra_rows = CDB_RA_BYTES / 12;
+    if (ra_rows < 2 * chunk_rows) ra_rows = 2 * chunk_rows;
+    uint32_t lo = 0, hi = P;
+    int64_t expect = 0;
+    while (lo < P) {
+        c.lo = lo;
+        c.hi = hi;
+        int64_t live = 0;
+        int64_t ra_hi = 0;
+        for (int64_t r0 = 0, r1 = 0; r0 < nrows; r0 = r1) {
+            r1 = r0 + chunk_rows < nrows ? r0 + chunk_rows : nrows;
+            if (want) {
+                int64_t ra = r1 + ra_rows < nrows ? r1 + ra_rows : nrows;
+                if (ra > ra_hi) { cdk_want_rows(&c, ra_hi > r0 ? ra_hi : r0, ra); ra_hi = ra; }
+            }
+            c.chunk_r0 = r0;
+            c.T_c = (uint32_t)((r1 - r0 + S - 1) / S);
+            bool ran = cdk_run(pool, true, cdk_scatter_fn, &c, c.T_c);
+            if (ray_scan_failed(&c.fail)) { *err = ray_scan_fail_finish(&c.fail, NULL); goto done; }
+            if (!ran) { *err = ray_error("cancel", "interrupted"); goto done; }
+            uint32_t np = 0;
+            for (uint32_t p = lo; p < c.hi; p++) {
+                bool any = false;
+                for (int j = 0; j < nv; j++) {
+                    cdb_set_t* s = &c.sets[(size_t)j * P + p];
+                    int64_t inc = 0;
+                    for (uint32_t t = 0; t < c.T_c; t++) {
+                        const int64_t* to = c.toff[j] + (size_t)t * (P + 1);
+                        inc += to[p + 1] - to[p];
+                    }
+                    s->inc = inc; s->seen = s->added = 0; s->ri = 0;
+                    s->rt = inc > 0 ? 0 : c.T_c;
+                    s->full = inc > 0 && !s->blk;
+                    any = any || inc > 0;
+                }
+                if (any) plist[np++] = p;
+            }
+            while (np > 0) {
+                int64_t grow = 0;
+                for (uint32_t i = 0; i < np; i++)
+                    for (int j = 0; j < nv; j++) {
+                        cdb_set_t* s = &c.sets[(size_t)j * P + plist[i]];
+                        size_t sb = c.sb[j];
+                        if (s->full) grow += (int64_t)cdb_block_for(s->bytes, cdb_want_pairs(s, expect), sb);
+                    }
+                if (live + grow > budget && c.hi - lo > 1) {
+                    bool trimmed = false;
+                    while (live + grow > budget && c.hi - lo > 1) {
+                        uint32_t p = c.hi - 1;
+                        for (int j = 0; j < nv; j++) {
+                            cdb_set_t* s = &c.sets[(size_t)j * P + p];
+                            size_t sb = c.sb[j];
+                            if (s->full) grow -= (int64_t)cdb_block_for(s->bytes, cdb_want_pairs(s, expect), sb);
+                            live -= (int64_t)s->bytes;
+                            cdb_free_set(s);
+                        }
+                        c.hi--;
+                        trimmed = true;
+                    }
+                    if (trimmed) {
+                        uint32_t k = 0;
+                        for (uint32_t i = 0; i < np; i++) if (plist[i] < c.hi) plist[k++] = plist[i];
+                        np = k;
+                        ray_profile_tick("count-distinct: keyed partitions left to the next round");
+                    }
+                }
+                for (uint32_t i = 0; i < np; i++)
+                    for (int j = 0; j < nv; j++) {
+                        cdb_set_t* s = &c.sets[(size_t)j * P + plist[i]];
+                        if (!s->full) continue;
+                        size_t sb = c.sb[j];
+                        uint64_t nb = cdb_block_for(s->bytes, cdb_want_pairs(s, expect), sb);
+                        uint64_t ncap = (nb - 32) / sb;
+                        if (ncap > UINT32_MAX) { *err = ray_error("oom", NULL); goto done; }
+                        void* blk = ray_alloc_raw((size_t)(nb - 32));
+                        if (!blk) { *err = ray_error("oom", NULL); goto done; }
+                        s->old = s->blk; s->ocap = s->cap; s->obytes = s->bytes;
+                        s->blk = blk; s->cap = ncap; s->bytes = nb;
+                        s->fresh = true;
+                        live += (int64_t)nb;
+                    }
+                if (np == 0) break;
+                bool ok = cdk_run(pool, true, cdk_insert_fn, &c, np);
+                uint32_t k = 0;
+                for (uint32_t i = 0; i < np; i++) {
+                    bool again = false;
+                    for (int j = 0; j < nv; j++) {
+                        cdb_set_t* s = &c.sets[(size_t)j * P + plist[i]];
+                        if (s->old) {
+                            ray_free_raw(s->old);
+                            live -= (int64_t)s->obytes;
+                            s->old = NULL; s->ocap = 0; s->obytes = 0;
+                        }
+                        again = again || s->full;
+                    }
+                    if (again) plist[k++] = plist[i];
+                }
+                np = k;
+                if (!ok) { *err = ray_error("cancel", "interrupted"); goto done; }
+            }
+        }
+        hi = c.hi;
+        if (!cdk_run(pool, true, cdk_count_fn, &c, hi - lo)) { *err = ray_error("cancel", "interrupted"); goto done; }
+        int64_t pairs = 0;
+        for (uint32_t p = lo; p < hi; p++)
+            for (int j = 0; j < nv; j++) {
+                pairs += c.sets[(size_t)j * P + p].n;
+                cdb_free_set(&c.sets[(size_t)j * P + p]);
+            }
+        ray_profile_tick("count-distinct: keyed round");
+        int64_t per_p = live / (int64_t)(hi - lo);
+        expect = pairs / ((int64_t)(hi - lo) * nv);
+        lo = hi;
+        if (lo >= P) break;
+        int64_t take = per_p > 0 ? budget / 8 * 7 / per_p : (int64_t)P;
+        if (take < 1) take = 1;
+        hi = (int64_t)lo + take < (int64_t)P ? lo + (uint32_t)take : P;
+    }
+    served = 1;
+
+done:
+    if (c.sets) for (uint32_t i = 0; i < (uint32_t)nv * c.P; i++) cdb_free_set(&c.sets[i]);
+    ray_free_raw(c.sets);
+    for (int j = 0; j < nv; j++) { ray_free_raw(c.recs[j]); ray_free_raw(c.toff[j]); }
+    ray_free_raw(c.stage);
+    ray_free_raw(c.spart);
+    ray_free_raw(c.whist);
+    ray_free_raw(c.wrecent);
+    ray_free_raw(c.wbuf);
+    ray_free_raw(c.wfix);
+    ray_free_raw(plist);
+    ray_free_raw(c.goff);
+    ray_free_raw(c.toffk);
+    ray_free_raw(c.ghist);
+    ray_free_raw(c.gpart);
+    ray_free_raw(c.gl);
+    ray_free_raw(c.gk);
+    ray_free_raw(c.tags);
+    for (int k = 0; k < opened_k; k++) cdb_col_close(&c.key[k]);
+    for (int j = 0; j < opened_v; j++) cdb_col_close(&c.val[j]);
+    if (!served)
+        for (int j = 0; j < nv; j++) if (out[j]) { ray_release(out[j]); out[j] = NULL; }
+    return *err ? -1 : served;
+}
+
 /* ---- Resumable grouped count-distinct: open / push / finish -------------
  *
  * The bounded kernel's sets kept across calls, for a caller that has the
