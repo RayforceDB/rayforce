@@ -1,0 +1,74 @@
+;; A keyless aggregate of one value, a computed scalar such as (sum v) or
+;; a literal such as 10, is that value at each of the rows aggregated: it
+;; is answered from the value and the row count, never spread over the rows
+;; (#3530: (sum (sum v)) over 50M rows built a 400 MB copy of the atom).
+
+;; peak-bytes is the high-water mark since this file began, so each query is
+;; measured over a ballast of one more column: a query that copies the atom
+;; to every row (a column's worth, 8 MB here) passes the mark set before it.
+(set n 1000000)
+(set t (table [v] (list (til n))))
+(set pk (fn [] (at (.sys.mem) 'peak-bytes)))
+(set pk0 (pk))
+(at (select {r: (sum (sum v)) from: t}) 'r) -- [499999500000000000]
+(< (- (pk) pk0) 1000000) -- true
+(set b1 (til n))
+(set pk0 (pk))
+(at (select {r: (max 10) from: t}) 'r) -- [10]
+(< (- (pk) pk0) 1000000) -- true
+(set b2 (til n))
+(set pk0 (pk))
+(at (select {r: (avg (sum v)) from: t}) 'r) -- [499999500000.0]
+(< (- (pk) pk0) 1000000) -- true
+(set b1 0)
+(set b2 0)
+
+;; Over many rows: an integer sum is m·x, wrapping as row by row does; an
+;; integer mean divides the exact m·x; a product is x^m, wrapping; a float
+;; sum is m·x.
+(at (select {r: (sum (sum v)) from: t where: (< v 1000)}) 'r) -- [499500000]
+(at (select {r: (sum (max v)) from: t}) 'r) -- (as 'I64 [999999000000])
+(set W (table [b] (list [4611686018427387904 0 0 0])))
+(at (select {r: (sum (max b)) from: W}) 'r) -- [0]
+(at (select {r: (avg (max b)) from: W}) 'r) -- [4611686018427387904.0]
+(set P (table [s] (list (take 3 40))))
+(first (at (select {r: (prod (max s)) from: P}) 'r)) -- (prod (take 3 40))
+(at (select {r: (prod (max s)) from: P where: (< (til 40) 5)}) 'r) -- [243]
+(at (select {r: (sum (max s)) c: (count s) from: P}) 'c) -- [40]
+(set F (table [f] (list (* 0.1 (til 7)))))
+(== (first (at (select {r: (sum (sum f)) from: F}) 'r)) (* 7 (sum (* 0.1 (til 7))))) -- true
+(== (first (at (select {r: (sum (sum f)) c: (count f) from: F}) 'r)) (* 7 (sum (* 0.1 (til 7))))) -- true
+(== (first (at (select {r: (sum 0.1) from: t}) 'r)) (* n 0.1)) -- true
+(== (first (at (select {r: (sum 0.1) k: 7 from: t}) 'r)) (* n 0.1)) -- true
+
+;; Each aggregate of an integer, a float and a null value over all rows, a
+;; where: that keeps some, a where: that keeps none and an empty table.
+(set T (table [v f z y] (list (til 7) (* 0.1 (til 7)) (take 0Nl 7) (take 0Nf 7))))
+(set E (table [v f z y] (list (take 0 0) (take 0.0 0) (take 0Nl 0) (take 0Nf 0))))
+;; a float sum is m·x beside a count as alone (base: summed copy by copy)
+(== (first (at (select {r: (sum (sum f)) c: (count v) from: T}) 'r)) (* 7 (sum (* 0.1 (til 7))))) -- true
+(set q4 (fn [all some none empty] (concat (concat all some) (concat none empty))))
+(q4 (at (select {r: (sum (sum v)) from: T}) 'r) (at (select {r: (sum (sum v)) from: T where: (< v 3)}) 'r) (at (select {r: (sum (sum v)) from: T where: (< v 0)}) 'r) (at (select {r: (sum (sum v)) from: E}) 'r)) -- [147 9 0 0]
+(q4 (at (select {r: (sum (first z)) from: T}) 'r) (at (select {r: (sum (first z)) from: T where: (< v 3)}) 'r) (at (select {r: (sum (first z)) from: T where: (< v 0)}) 'r) (at (select {r: (sum (first z)) from: E}) 'r)) -- [0 0 0 0]
+(q4 (at (select {r: (sum (first y)) from: T}) 'r) (at (select {r: (sum (first y)) from: T where: (< v 3)}) 'r) (at (select {r: (sum (first y)) from: T where: (< v 0)}) 'r) (at (select {r: (sum (first y)) from: E}) 'r)) -- [0.0 0.0 0.0 0.0]
+(q4 (at (select {r: (avg (sum v)) from: T}) 'r) (at (select {r: (avg (sum v)) from: T where: (< v 3)}) 'r) (at (select {r: (avg (sum v)) from: T where: (< v 0)}) 'r) (at (select {r: (avg (sum v)) from: E}) 'r)) -- [21.0 3.0 0Nf 0Nf]
+(q4 (at (select {r: (avg (first z)) from: T}) 'r) (at (select {r: (avg (first z)) from: T where: (< v 3)}) 'r) (at (select {r: (avg (first z)) from: T where: (< v 0)}) 'r) (at (select {r: (avg (first z)) from: E}) 'r)) -- [0Nf 0Nf 0Nf 0Nf]
+(q4 (at (select {r: (min (sum v)) from: T}) 'r) (at (select {r: (min (sum v)) from: T where: (< v 3)}) 'r) (at (select {r: (min (sum v)) from: T where: (< v 0)}) 'r) (at (select {r: (min (sum v)) from: E}) 'r)) -- [21 3 0Nl 0Nl]
+(q4 (at (select {r: (min (sum f)) from: T}) 'r) (at (select {r: (min (sum f)) from: T where: (< v 3)}) 'r) (at (select {r: (min (sum f)) from: T where: (< v 0)}) 'r) (at (select {r: (min (sum f)) from: E}) 'r)) -- (concat (concat (sum (* 0.1 (til 7))) (sum (* 0.1 (til 3)))) [0Nf 0Nf])
+(q4 (at (select {r: (min (first z)) from: T}) 'r) (at (select {r: (min (first z)) from: T where: (< v 3)}) 'r) (at (select {r: (min (first z)) from: T where: (< v 0)}) 'r) (at (select {r: (min (first z)) from: E}) 'r)) -- [0Nl 0Nl 0Nl 0Nl]
+(q4 (at (select {r: (max (sum v)) from: T}) 'r) (at (select {r: (max (sum v)) from: T where: (< v 3)}) 'r) (at (select {r: (max (sum v)) from: T where: (< v 0)}) 'r) (at (select {r: (max (sum v)) from: E}) 'r)) -- [21 3 0Nl 0Nl]
+(q4 (at (select {r: (max (first y)) from: T}) 'r) (at (select {r: (max (first y)) from: T where: (< v 3)}) 'r) (at (select {r: (max (first y)) from: T where: (< v 0)}) 'r) (at (select {r: (max (first y)) from: E}) 'r)) -- [0Nf 0Nf 0Nf 0Nf]
+(q4 (at (select {r: (max 10) from: T}) 'r) (at (select {r: (max 10) from: T where: (< v 3)}) 'r) (at (select {r: (max 10) from: T where: (< v 0)}) 'r) (at (select {r: (max 10) from: E}) 'r)) -- [10 10 0Nl 0Nl]
+(q4 (at (select {r: (first (sum v)) from: T}) 'r) (at (select {r: (first (sum v)) from: T where: (< v 3)}) 'r) (at (select {r: (first (sum v)) from: T where: (< v 0)}) 'r) (at (select {r: (first (sum v)) from: E}) 'r)) -- [21 3 0Nl 0Nl]
+(q4 (at (select {r: (last (sum f)) from: T}) 'r) (at (select {r: (last (sum f)) from: T where: (< v 3)}) 'r) (at (select {r: (last (sum f)) from: T where: (< v 0)}) 'r) (at (select {r: (last (sum f)) from: E}) 'r)) -- (concat (concat (sum (* 0.1 (til 7))) (sum (* 0.1 (til 3)))) [0Nf 0Nf])
+(q4 (at (select {r: (last (first z)) from: T}) 'r) (at (select {r: (last (first z)) from: T where: (< v 3)}) 'r) (at (select {r: (last (first z)) from: T where: (< v 0)}) 'r) (at (select {r: (last (first z)) from: E}) 'r)) -- [0Nl 0Nl 0Nl 0Nl]
+(q4 (at (select {r: (prod (sum v)) from: T}) 'r) (at (select {r: (prod (sum v)) from: T where: (< v 3)}) 'r) (at (select {r: (prod (sum v)) from: T where: (< v 0)}) 'r) (at (select {r: (prod (sum v)) from: E}) 'r)) -- [1801088541 27 1 1]
+(q4 (at (select {r: (prod (first z)) from: T}) 'r) (at (select {r: (prod (first z)) from: T where: (< v 3)}) 'r) (at (select {r: (prod (first z)) from: T where: (< v 0)}) 'r) (at (select {r: (prod (first z)) from: E}) 'r)) -- [1 1 1 1]
+(q4 (at (select {r: (var (sum v)) from: T}) 'r) (at (select {r: (var (sum v)) from: T where: (< v 3)}) 'r) (at (select {r: (var (sum v)) from: T where: (< v 1)}) 'r) (at (select {r: (var (sum v)) from: E}) 'r)) -- [0.0 0.0 0Nf 0Nf]
+(q4 (at (select {r: (var (sum f)) from: T}) 'r) (at (select {r: (var (sum f)) from: T where: (< v 3)}) 'r) (at (select {r: (var (sum f)) from: T where: (< v 0)}) 'r) (at (select {r: (var (sum f)) from: E}) 'r)) -- [0.0 0.0 0Nf 0Nf]
+(q4 (at (select {r: (dev (sum v)) from: T}) 'r) (at (select {r: (dev (sum v)) from: T where: (< v 3)}) 'r) (at (select {r: (dev (sum v)) from: T where: (< v 0)}) 'r) (at (select {r: (dev (sum v)) from: E}) 'r)) -- [0.0 0.0 0Nf 0Nf]
+(q4 (at (select {r: (dev (first y)) from: T}) 'r) (at (select {r: (dev (first y)) from: T where: (< v 3)}) 'r) (at (select {r: (dev (first y)) from: T where: (< v 0)}) 'r) (at (select {r: (dev (first y)) from: E}) 'r)) -- [0Nf 0Nf 0Nf 0Nf]
+(q4 (at (select {r: (med (sum v)) from: T}) 'r) (at (select {r: (med (sum v)) from: T where: (< v 3)}) 'r) (at (select {r: (med (sum v)) from: T where: (< v 0)}) 'r) (at (select {r: (med (sum v)) from: E}) 'r)) -- [21.0 3.0 0Nf 0Nf]
+(q4 (at (select {r: (med (first z)) from: T}) 'r) (at (select {r: (med (first z)) from: T where: (< v 3)}) 'r) (at (select {r: (med (first z)) from: T where: (< v 0)}) 'r) (at (select {r: (med (first z)) from: E}) 'r)) -- [0Nf 0Nf 0Nf 0Nf]
+;; the output names are the ones the rows give
+(cols (select {r: (sum (sum v)) c: (count v) from: T})) -- ['r 'c]

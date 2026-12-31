@@ -4293,6 +4293,11 @@ the inner reduction directly: `(sum (+ 0 (sum v)))` gives `40`.
 
 For floating-point results, a mixed projection can multiply the inner
 value by the row count for `sum` or raise it to that power for `prod`.
+A select with no `by:` does the same for a `sum` of one float value,
+such as `(sum (sum f))` or `(sum 0.1)`, when every other aggregate in
+it is a `count` or an aggregate of one value too; beside an aggregate of
+a column, such as `(sum v)`, the copies are still added one by one
+([#3530](https://github.com/RayforceDB/rayforce/issues/3530)).
 Rounding can differ from repeated addition or multiplication. Near
 overflow, one calculation can return null while the other stays finite.
 

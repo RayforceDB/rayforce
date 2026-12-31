@@ -18688,6 +18688,138 @@ void ray_group_test_route(int route) { g_group_test_route = route; }
 static int g_group_test_fail_scalar_alloc;
 void ray_group_test_fail_scalar_alloc(int fail) { g_group_test_fail_scalar_alloc = fail; }
 
+/* A keyless group whose every aggregate but COUNT reads one I64 or F64
+ * atom, the value of a computed scalar ((sum (sum v)), (max 10)): that value
+ * stands for each of the m rows aggregated (the rows, or what where: kept),
+ * so the answer follows from the atom and m without spreading it over the
+ * rows (#3530).  The accumulators are those m copies would fill, handed to
+ * emit_agg_columns for the same types, nulls and names: a sum is m·x (an
+ * integer one wrapping, as row by row), an integer mean m·x exact over m,
+ * min / max / first / last x, an integer product x^m wrapping, the variance
+ * family 0 about the first value.  A float mean or product sums or
+ * multiplies the copies in chunk order, which no closed form gives bit for
+ * bit: those, and every other aggregate or type, take the rows.  The check
+ * runs once per query, after the inputs are resolved. */
+static bool group_keyless_atom_ok(const ray_op_ext_t* ext, ray_t* const* agg_vecs,
+                                  ray_t* const* agg_vecs2, const uint8_t* agg_strlen) {
+    uint32_t n_atoms = 0;
+    for (uint32_t a = 0; a < ext->n_aggs; a++) {
+        uint16_t op = ext->agg_ops[a];
+        if (op == OP_COUNT) continue;
+        ray_t* x = agg_vecs[a];
+        if (!x || agg_vecs2[a] || agg_strlen[a] || !ray_is_atom(x)) return false;
+        if (x->type == -RAY_F64) {
+            if (op == OP_AVG || op == OP_PROD) return false;
+            if (isinf(x->f64)) return false;   /* inf - inf about the first value */
+        } else if (x->type != -RAY_I64) {
+            return false;
+        }
+        switch (op) {
+            case OP_SUM: case OP_AVG: case OP_PROD:
+            case OP_MIN: case OP_MAX: case OP_FIRST: case OP_LAST:
+            case OP_VAR: case OP_VAR_POP: case OP_STDDEV: case OP_STDDEV_POP:
+            case OP_MEDIAN:
+                break;
+            default:
+                return false;
+        }
+        n_atoms++;
+    }
+    return n_atoms > 0;
+}
+
+static ray_t* group_keyless_atom_emit(ray_graph_t* g, const ray_op_ext_t* ext,
+                                      ray_t* const* agg_vecs, int64_t m) {
+    uint32_t n = ext->n_aggs;
+    ray_t* hdr = NULL;
+    /* sum_f64, sum_i64, hi, min/max f64 and i64, nn, sumsq: 9 words per agg;
+     * then the carriers */
+    int64_t* w = (int64_t*)scratch_calloc(&hdr, (size_t)n * (9 * sizeof(int64_t) + sizeof(ray_t*)));
+    if (!w) return ray_error("oom", NULL);
+    double*  sf   = (double*)(void*)w;
+    int64_t* si   = w + n;
+    int64_t* hi   = w + 2 * (size_t)n;
+    double*  minf = (double*)(void*)(w + 3 * (size_t)n);
+    double*  maxf = (double*)(void*)(w + 4 * (size_t)n);
+    int64_t* mini = w + 5 * (size_t)n;
+    int64_t* maxi = w + 6 * (size_t)n;
+    int64_t* nn   = w + 7 * (size_t)n;
+    double*  sq   = (double*)(void*)(w + 8 * (size_t)n);
+    ray_t**  cv   = (ray_t**)(void*)(w + 9 * (size_t)n);
+    int64_t counts[1] = { m };
+    ray_t* result = NULL;
+    for (uint32_t a = 0; a < n; a++) {
+        uint16_t op = ext->agg_ops[a];
+        if (op == OP_COUNT) continue;
+        ray_t* x = agg_vecs[a];
+        bool f = x->type == -RAY_F64;
+        bool null = RAY_ATOM_IS_NULL(x);
+        /* emit_agg_columns reads the input's type off a vector */
+        cv[a] = ray_vec_new(f ? RAY_F64 : RAY_I64, 1);
+        if (!cv[a] || RAY_IS_ERR(cv[a])) {
+            result = cv[a] ? cv[a] : ray_error("oom", NULL);
+            cv[a] = NULL;
+            goto out;
+        }
+        cv[a]->len = 1;
+        nn[a] = null ? 0 : m;
+        if (null) continue;   /* the zeros: a sum of no value, the rest null */
+        if (f) {
+            double v = x->f64;
+            ((double*)ray_data(cv[a]))[0] = v;
+            sf[a] = op == OP_SUM ? (double)m * v : agg_op_is_var(op) ? 0.0 : v;
+            minf[a] = maxf[a] = v;
+        } else {
+            int64_t v = x->i64;
+            ((int64_t*)ray_data(cv[a]))[0] = v;
+            if (op == OP_SUM || op == OP_AVG) {
+                uint64_t lo = 0;
+                ray_i128_add_mul(&hi[a], &lo, v, m);
+                si[a] = (int64_t)lo;
+            } else if (op == OP_PROD) {
+                uint64_t r = 1, b = (uint64_t)v;
+                for (uint64_t e = (uint64_t)m; e; e >>= 1, b *= b)
+                    if (e & 1) r *= b;
+                si[a] = (int64_t)r;
+            } else if (!agg_op_is_var(op)) {
+                si[a] = v;
+            }
+            mini[a] = maxi[a] = v;
+        }
+    }
+    result = ray_table_new(n);
+    if (!result || RAY_IS_ERR(result)) { if (!result) result = ray_error("oom", NULL); goto out; }
+    emit_agg_columns(&result, g, ext, cv, 1, n, sf, si, hi, minf, maxf, mini, maxi,
+                     counts, NULL, NULL, sq, nn, NULL, NULL, NULL, NULL);
+    if (RAY_IS_ERR(result)) goto out;
+    /* the median of m copies: the value, F64, as of one */
+    for (uint32_t a = 0; a < n; a++) {
+        if (ext->agg_ops[a] != OP_MEDIAN) continue;
+        ray_t* col = ray_vec_new(RAY_F64, 1);
+        if (!col || RAY_IS_ERR(col)) {
+            ray_release(result);
+            result = col ? col : ray_error("oom", NULL);
+            goto out;
+        }
+        col->len = 1;
+        ray_t* x = agg_vecs[a];
+        if (nn[a] == 0) {
+            ((double*)ray_data(col))[0] = NULL_F64;
+            ray_vec_set_null(col, 0, true);
+        } else {
+            ((double*)ray_data(col))[0] = x->type == -RAY_F64 ? x->f64 : (double)x->i64;
+        }
+        ray_err_t se = ray_table_set_col_idx(result, a, col);
+        ray_release(col);
+        if (se != RAY_OK) { ray_release(result); result = ray_error("oom", NULL); goto out; }
+    }
+out:
+    for (uint32_t a = 0; a < n; a++)
+        if (cv[a]) ray_release(cv[a]);
+    scratch_free(hdr);
+    return result;
+}
+
 /* The error for a by: key that is no value: a function or null.  Out of
  * line and cold: exec_group_run is hot, and the error is rare. */
 static __attribute__((noinline, cold)) ray_t* group_key_not_value(int8_t t) {
@@ -19373,6 +19505,18 @@ static ray_t* exec_group_run(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
                              (long long)in[k]->len, (long long)nrows);
             goto resolve_fail;
         }
+    }
+
+    /* Keyless, every input one value: answered from the value and the row
+     * count, without spreading it over the rows below (#3530). */
+    if (n_keys == 0 && group_keyless_atom_ok(ext, agg_vecs, agg_vecs2, agg_strlen)) {
+        int64_t m = rowsel ? ray_rowsel_meta(rowsel)->total_pass : nrows;
+        ray_t* result = group_keyless_atom_emit(g, ext, agg_vecs, m);
+        for (uint32_t a = 0; a < n_aggs; a++)
+            { if (agg_owned[a] && agg_vecs[a]) ray_release(agg_vecs[a]); if (agg_owned2[a] && agg_vecs2[a]) ray_release(agg_vecs2[a]); }
+        AGG_OWN_SRC_RELEASE();
+        scratch_free(vla_hdr);
+        return result;
     }
 
     /* Normalize scalar agg inputs to full-length vectors.
