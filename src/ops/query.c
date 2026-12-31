@@ -29611,7 +29611,59 @@ static bool update_arith_len_error(ray_t* r) {
     return m && !strncmp(m, g_upd_arith_len_msg, sizeof g_upd_arith_len_msg - 1);
 }
 
+/* Set by the per-row pass just before it runs its rows, taken (and
+ * cleared) by eval_expr_per_row_core on entry, so a per-row evaluation
+ * nested in a row sees none: the flag (rowif_reg_t.drop) an `if` of this
+ * pass raises when a row takes its bad arm with no try around it.  The
+ * pass then answers that `if`'s error, whatever the rows give, unless a
+ * later row raises its own (#3628). */
+static _Thread_local bool* g_rowif_drop_at;
+
+/* A reference to the one empty list that stands for every dropped cell of
+ * a pass (rowif_drop_cell), made the first time; NULL short of memory. */
+static ray_t* rowif_hole_ref(ray_t** hole) {
+    if (*hole) { ray_retain(*hole); return *hole; }
+    ray_t* h = ray_alloc(0);
+    if (!h) return NULL;
+    h->type = RAY_LIST;
+    h->len = 0;
+    return *hole = h;
+}
+
+/* The rows' values are no longer kept (#3628): the cell a row stores in
+ * the list `result` (NULL when it holds atoms alone) that is no atom gives
+ * way to the hole, and, the first time, so do the cells stored already.
+ * An atom is kept: it costs no more than the typed column would, and the
+ * checks after the rows (rw_if_cells_check) read atoms and functions, but
+ * tell any other cell by being no atom alone, so they answer as before.
+ * Short of memory for the hole, the cells stay. */
+static __attribute__((noinline, cold)) ray_t* rowif_drop_cell(ray_t* result, ray_t* cell, ray_t** hole,
+                                                               bool* swept) {
+    if (!*swept) {
+        *swept = true;
+        if (result) {
+            ray_t** cs = (ray_t**)ray_data(result);
+            for (int64_t i = 0; i < result->len; i++) {
+                if (ray_is_atom(cs[i])) continue;
+                ray_t* h = rowif_hole_ref(hole);
+                if (!h) break;
+                ray_release(cs[i]);
+                cs[i] = h;
+            }
+        }
+    }
+    if (ray_is_atom(cell)) return cell;
+    ray_t* h = rowif_hole_ref(hole);
+    if (!h) return cell;
+    ray_release(cell);
+    return h;
+}
+
 static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows, bool update, const int64_t* positions) {
+    bool* drop = g_rowif_drop_at;
+    g_rowif_drop_at = NULL;
+    ray_t* hole = NULL;     /* rowif_drop_cell's, borrowed from the cells that hold it */
+    bool swept = false;
     /* Exact-size carve, mirrors nonagg_eval_per_group_core: ncols(tbl) is
      * a hard upper bound for collect_col_refs's deduplicated table-column
      * output — no silent truncation past the former [16] cap. */
@@ -29838,6 +29890,7 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows, boo
                 }
                 result->type = RAY_LIST;
                 result->len = 1;
+                if (RAY_UNLIKELY(drop != NULL) && *drop) cell = rowif_drop_cell(NULL, cell, &hole, &swept);
                 ((ray_t**)ray_data(result))[0] = cell;
             }
             continue;
@@ -29874,11 +29927,13 @@ static ray_t* eval_expr_per_row_core(ray_t* expr, ray_t* tbl, int64_t nrows, boo
                     return list_col;
                 }
                 result = list_col;
+                if (RAY_UNLIKELY(drop != NULL) && *drop) cell = rowif_drop_cell(NULL, cell, &hole, &swept);
                 ((ray_t**)ray_data(result))[row] = cell;
                 result->len = row + 1;
                 direct_typed = 0;
             }
         } else {
+            if (RAY_UNLIKELY(drop != NULL) && *drop) cell = rowif_drop_cell(result, cell, &hole, &swept);
             ((ray_t**)ray_data(result))[row] = cell;
             result->len = row + 1;
         }
@@ -29952,12 +30007,15 @@ typedef struct {
     ray_t*       idx_hdr;
     int64_t      idx_cap;   /* a power of two, or 0 */
     ray_t*       fail;      /* owned */
+    bool         drop;      /* a row took a bad arm no try is around: the
+                             * pass answers its error, so the rows' values
+                             * are not kept (eval_expr_per_row_core, #3628) */
 } rowif_reg_t;
 static _Thread_local rowif_reg_t* g_rowif;
 /* An empty registry: the entries in place are written as they register. */
 static inline void rowif_reg_init(rowif_reg_t* r) {
     r->heap = NULL; r->heap_hdr = NULL; r->n = r->cap = 0;
-    r->idx = NULL; r->idx_hdr = NULL; r->idx_cap = 0; r->fail = NULL;
+    r->idx = NULL; r->idx_hdr = NULL; r->idx_cap = 0; r->fail = NULL; r->drop = false;
 }
 /* The walks over the text check this thread's stack at each level: out of
  * it, the registry fails, and the query around raises limit
@@ -30584,6 +30642,7 @@ ray_t* ray_query_rowif_check(ray_t** args, int64_t slot) {
         /* a condition that reads such a vector runs on entry */
         if (slot < 0 && !b->needed && (b->bad & 1)) {
             b->needed = true;
+            g_rowif->drop |= g_rowif_mode == 1 && !b->under_try;
             b->len = rowif_bad_len(args[0], g_rowif_tbl, g_rowif_rows, b->reads);
             b->is_cond = true;
             b->at = rowif_read_at(args[0], g_rowif_tbl);
@@ -30593,6 +30652,7 @@ ray_t* ray_query_rowif_check(ray_t** args, int64_t slot) {
             return NULL;
         if (slot >= 0 && !b->needed) {
             b->needed = true;
+            g_rowif->drop |= g_rowif_mode == 1 && !b->under_try;
             b->len = rowif_bad_len(args[slot], g_rowif_tbl, b->rows, b->reads);
             if (b->len < 0) b->len = 0;
             b->is_else = slot != 1;
@@ -30750,6 +30810,7 @@ static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, boo
     g_rowif = &reg; g_rowif_mode = 1; g_rowif_rows = nrows; g_rowif_tbl = tbl;
     ray_rowif_active = 1;
     ray_cond_rowif_hook(true);
+    g_rowif_drop_at = &reg.drop;
     ray_t* r = eval_expr_per_row_core(expr, tbl, nrows, update, positions);
     if (r && !RAY_IS_ERR(r)) {
         /* a needed `if` no try is around: its error, from the values the
