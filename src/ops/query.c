@@ -17190,16 +17190,16 @@ static bool positive_take_i64(ray_t* expr, int64_t* out) {
     return true;
 }
 
-static bool match_group_desc_count_take(ray_t* tbl, ray_t** dict_elems, int64_t dict_n,
-                                        int64_t from_id, int64_t where_id,
-                                        int64_t by_id, int64_t take_id,
-                                        int64_t asc_id, int64_t desc_id,
-                                        ray_group_emit_filter_t* out) {
+static int64_t match_group_desc_count_take(ray_t* tbl, ray_t** dict_elems, int64_t dict_n,
+                                           int64_t from_id, int64_t where_id,
+                                           int64_t by_id, int64_t take_id,
+                                           int64_t asc_id, int64_t desc_id,
+                                           ray_group_emit_filter_t* out) {
     /* Detects `(select … by … <asc:|desc:> AGGCOL take: N)` where AGGCOL
      * is the name of an output agg col with op ∈ {COUNT, SUM, MIN, MAX}
-     * and N is a positive atom ≤ 1024.  Returns the filter pre-filled so
-     * the consumer (group/fused_group materialize) can heap-extract the
-     * top-N groups by AGGCOL.value before emitting rows.  AVG and
+     * and N is a positive atom ≤ 1024.  Returns the dictionary position
+     * of AGGCOL or -1. Only the aggregate collector knows whether this
+     * output has a slot to trim by.  AVG and
      * higher-order aggs (STDDEV/VAR/PEARSON/MEDIAN) fall through — their
      * ordering doesn't reduce to a single int64 row slot read.
      *
@@ -17216,23 +17216,22 @@ static bool match_group_desc_count_take(ray_t* tbl, ray_t** dict_elems, int64_t 
         int64_t kid = dict_elems[i]->i64;
         if (kid == take_id) take_expr = dict_elems[i + 1];
         else if (kid == desc_id || kid == asc_id) {
-            if (seen_dir) return false;  /* both asc: and desc: → ambiguous */
+            if (seen_dir) return -1;  /* both asc: and desc: → ambiguous */
             seen_dir = true;
             ray_t* v = dict_elems[i + 1];
-            if (!v || v->type != -RAY_SYM) return false;
+            if (!v || v->type != -RAY_SYM) return -1;
             order_name = v->i64;
             want_desc = (kid == desc_id) ? 1 : 0;
         }
     }
     int64_t take_n = 0;
     if (order_name < 0 || !positive_take_i64(take_expr, &take_n))
-        return false;
-    if (take_n > 1024) return false;
+        return -1;
+    if (take_n > 1024) return -1;
 
-    uint8_t agg_index = 0;
     for (int64_t i = 0; i + 1 < dict_n; i += 2) {
         int64_t kid = dict_elems[i]->i64;
-        if (kid == from_id || kid == where_id || kid == by_id ||
+        if (kid != order_name || kid == from_id || kid == where_id || kid == by_id ||
             kid == take_id || kid == asc_id || kid == desc_id)
             continue;
         ray_t* val = dict_elems[i + 1];
@@ -17240,20 +17239,14 @@ static bool match_group_desc_count_take(ray_t* tbl, ray_t** dict_elems, int64_t 
             continue;
         ray_t** ae = (ray_t**)ray_data(val);
         uint16_t op = resolve_agg_opcode(ae[0]->i64);
-        if (kid == order_name &&
-            (op == OP_COUNT || op == OP_SUM ||
-             op == OP_MIN   || op == OP_MAX)) {
-            out->enabled = 1;
-            out->agg_index = agg_index;
-            out->min_count_exclusive = 0;
+        if (op == OP_COUNT || op == OP_SUM || op == OP_MIN || op == OP_MAX) {
             out->top_count_take = take_n;
             out->agg_op = op;
             out->desc = want_desc;
-            return true;
+            return i;
         }
-        agg_index++;
     }
-    return false;
+    return -1;
 }
 
 /* True for an actual unary `(fn arg)` call whose fn is RAY_UNARY marked
@@ -85956,7 +85949,7 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
         bool prefilter_top_n_match =
             match_group_desc_count_take(tbl, dict_elems, dict_n, from_id, where_id,
                                         by_id, take_id, asc_id, desc_id,
-                                        &prefilter_top_count);
+                                        &prefilter_top_count) >= 0;
         /* A computed by-key (e.g. `(xbar EventTime …)`) is materialised over
          * every input row before grouping, so a selective WHERE wins from the
          * project→filter→eval-key prefilter REGARDLESS of how the result is
@@ -87131,24 +87124,12 @@ by_dict_done:
         }
     }
 
-    /* Pre-compute the top-count-take emit filter so the no-WHERE
-     * count-key DAG decision (around line 7541) can see it.  The
-     * actual thread-local set is still deferred to immediately
-     * before ray_execute (see below) so state-leakage on error
-     * paths in between is bounded.  Without this hoist the decision
-     * read at compile time always sees an unset filter and the
-     * fp_try_i32_mg_top_count fast path is unreachable for
-     * `select count by k take N desc` shapes. */
     ray_group_emit_filter_t pre_top_emit = {0};
-    bool pre_top_emit_matched = false;
-    if (by_expr) {
-        ray_group_emit_filter_t cur_emit = ray_group_emit_filter_get();
-        if (!cur_emit.enabled &&
-            match_group_desc_count_take(tbl, dict_elems, dict_n, from_id, where_id,
-                                        by_id, take_id, asc_id, desc_id,
-                                        &pre_top_emit))
-            pre_top_emit_matched = true;
-    }
+    int64_t top_order_pos = -1;
+    if (by_expr && !ray_group_emit_filter_get().enabled)
+        top_order_pos = match_group_desc_count_take(tbl, dict_elems, dict_n, from_id, where_id,
+                                                    by_id, take_id, asc_id, desc_id,
+                                                    &pre_top_emit);
 
     /* GROUP BY */
     if (by_expr) {
@@ -89532,6 +89513,12 @@ by_dict_done:
                     ray_t* cerr = graph_take_compile_err(g);
                     ray_graph_free(g); ray_release(tbl); scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv);
                     return cerr ? cerr : ray_error("domain", "select by: failed to compile aggregation argument");
+                }
+                /* Deferred outputs have no slot. Leave those, and slots too
+                 * wide for the emit filter, to the final sort and take. */
+                if (i == top_order_pos && n_aggs <= UINT8_MAX) {
+                    pre_top_emit.agg_index = (uint8_t)n_aggs;
+                    pre_top_emit.enabled = 1;
                 }
                 agg_names[n_aggs] = kid;
                 /* Canonical aggregand type-admission (matches the scalar
@@ -91961,13 +91948,10 @@ by_dict_done:
         firstn_where = NULL;
     }
 
-    /* Install the pre-computed top-count emit filter just before
-     * ray_execute reads it (and the DAG built above which already
-     * consumed pre_top_emit via the no_where_count_key_ok check).
-     * No re-running of match_group_desc_count_take needed. */
+    /* Install the filter only for execution of our own group node. */
     ray_group_emit_filter_t prev_self_emit = {0};
     bool self_emit_set = false;
-    if (pre_top_emit_matched) {
+    if (pre_top_emit.enabled) {
         prev_self_emit = ray_group_emit_filter_get();
         pre_top_emit.target_depth = __VM ? __VM->eval_depth : 0;   /* our own group node */
         ray_group_emit_filter_set(pre_top_emit);

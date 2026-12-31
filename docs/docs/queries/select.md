@@ -6415,6 +6415,11 @@ that includes the key, for example `sort key 'zz' is not available to this SELEC
 (select {c: a from: t asc: b})         ; the source b: c is [3 2 1]
 ```
 
+With `by:`, `desc: r take: 2` returns the two groups with the largest
+values of `r`, even when `r` is computed after grouping, as in
+`r: (sum (eval VC))`. With `asc: r`, it returns the two smallest.
+The position of `r` among the outputs does not affect the ranking.
+
 The sort is stable: rows that tie on every sort key keep the order in which
 they first appear in the source, and in a grouped select the group whose first
 source row comes first wins a tie. A `take:` after the sort therefore returns
