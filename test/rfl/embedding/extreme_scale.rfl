@@ -88,6 +88,8 @@
 (at (.emb.knn rows q 2 'l2) '_dist) -- [1.7976931348623157e308 0Nf]
 (.emb.l2-dist (at rows 0) q) -- 0Nf
 (.emb.l2-dist (at rows 1) q) -- 1.7976931348623157e308
+(.emb.l2-dist q (at rows 0)) -- 0Nf
+(.emb.l2-dist q (at rows 1)) -- 1.7976931348623157e308
 ;; and the other way: each difference rounds up to its row coordinate, which
 ;; alone would overflow, but the true distance is just below DBL_MAX
 (set a [7.550311166421726e307 1.6314498521355704e308])
