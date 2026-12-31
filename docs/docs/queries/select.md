@@ -562,7 +562,21 @@ arm (a literal or a name holding a vector) as long as neither one row nor the
 rows raises `length` when a row takes it, so
 `(select {n: (if (> v 1) [1 2] 0) from: T})` over a five-row `T` raises
 rather than returning two rows, while an arm no row takes plays no part
-([conditionals](../language/control-flow.md#conditionals-if)). When the
+([conditionals](../language/control-flow.md#conditionals-if)). An arm that
+calls `raise` gives no value, so it counts as neither a value nor a type:
+beside it a vector as long as the table, in an arm built from columns,
+literals, globals and elementwise builtins, is still read as the rows, in a
+`select` and an `update` alike, nested `if`s included. With `w` = `[1 2 3]`,
+`v` = `[1 2 3]` and `N` = `4`, `(if (> w 9) (raise "x") (+ v N))` gives
+`[5 6 7]`, as `(if (> w 9) 0 (+ v N))` does; a row that takes the arm raises
+`domain` `"x"`, and an arm no row takes is never run. Until 2026-12 each row
+read `v` whole, and the column was three `[5 6 7]` lists; with the condition
+`(> v 9)` the `select` raised the arm no row takes. A `raise` rebound to a
+function of your own is an ordinary call, and an `if` whose arms all raise
+answers as before. A `raise` whose message reads a column raises the
+message of the row that took it; in an `update` such an `if` keeps its
+earlier reading, each row then reading a vector arm whole
+([#3619](https://github.com/RayforceDB/rayforce/issues/3619)). When the
 condition is one value and the arm it takes is one value, an arm it does
 not take plays no part either if that arm is built only from literals,
 globals and elementwise builtins over them, written in the query or in a
