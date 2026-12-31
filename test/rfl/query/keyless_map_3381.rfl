@@ -1,0 +1,628 @@
+;; @also-unfused
+;; #3381. Record each argument pair so a scalar left or a repeated call shows.
+;; A keyless aggregate of map, pmap, map-right or map-left over the rows
+;; reads the call whole, as beside another output.
+(set t (table [v w] (list [1 2 3 4] [40 10 30 20])))
+(set empty (take t 0))
+(set record (fn [x y] (set seen (concat seen (list (list x y))))))
+(set E2 (fn [x y] (do (record x y) (+ x y))))
+(set C (fn [x y] (do (record x y) (count x))))
+(set err (fn [e] (list (at e 'code) (at e 'msg))))
+(set bad (list 'type "sum: list elements must be numeric atoms, got I64 vector"))
+(set v4 [1 2 3 4])
+(set same (list (list v4 1) (list v4 2) (list v4 3) (list v4 4)))
+(set both (list (list v4 40) (list v4 10) (list v4 30) (list v4 20)))
+(set kept (list (list [1 3] 40) (list [1 3] 30)))
+
+(set seen (list))
+(try (select {r: (sum (map E2 v v)) from: t}) err) -- bad
+seen -- same
+(set seen (list))
+(try (select {r: (sum (map E2 v v)) k: 7 from: t}) err) -- bad
+seen -- same
+(set seen (list))
+(try (select {k: 7 r: (sum (map E2 v v)) from: t}) err) -- bad
+seen -- same
+
+(set seen (list))
+(at (select {r: (sum (map C v w)) from: t}) 'r) -- [16]
+seen -- both
+(set seen (list))
+(at (select {r: (sum (map C v w)) k: 7 from: t}) 'r) -- [16]
+seen -- both
+(set seen (list))
+(at (select {k: 7 r: (sum (map C v w)) from: t}) 'r) -- [16]
+seen -- both
+(set seen (list))
+(at (select {r: (+ 0 (sum (map C v w))) from: t}) 'r) -- [16]
+seen -- both
+
+(set seen (list))
+(at (select {r: (sum (map C v w)) from: t where: (> w 20)}) 'r) -- [4]
+seen -- kept
+(set seen (list))
+(at (select {r: (sum (map C v w)) k: 7 from: t where: (> w 20)}) 'r) -- [4]
+seen -- kept
+(set seen (list))
+(at (select {k: 7 r: (sum (map C v w)) from: t where: (> w 20)}) 'r) -- [4]
+seen -- kept
+(set seen (list))
+(at (select {r: (+ 0 (sum (map C v w))) from: t where: (> w 20)}) 'r) -- [4]
+seen -- kept
+
+(set seen (list))
+(at (select {r: (sum (map C v w)) from: t where: (> w 30)}) 'r) -- [1]
+seen -- (list (list [1] 40))
+(set seen (list))
+(at (select {r: (sum (map C v w)) from: empty}) 'r) -- [0]
+(at (select {r: (sum (map C v w)) k: 7 from: empty}) 'r) -- [0]
+(at (select {r: (sum (map C v w)) from: t where: (> w 40)}) 'r) -- [0]
+(at (select {r: (sum (map C v w)) k: 7 from: t where: (> w 40)}) 'r) -- [0]
+seen -- (list)
+
+(set stop (fn [x y] (do (record x y) (if (== (count seen) 2) (raise "stop2") (count x)))))
+(try (select {r: (sum (map stop v w)) from: t}) (fn [e] e)) -- "stop2"
+seen -- (take both 2)
+(set seen (list))
+(try (select {r: (sum (map stop v w)) k: 7 from: t}) (fn [e] e)) -- "stop2"
+seen -- (take both 2)
+
+;; Arguments that are expressions over the rows are read whole too.
+(set negw (list (list v4 -40) (list v4 -10) (list v4 -30) (list v4 -20)))
+(set seen (list))
+(at (select {r: (sum (map C v (neg w))) from: t}) 'r) -- [16]
+seen -- negw
+(set seen (list))
+(at (select {r: (sum (map C v (neg w))) k: 7 from: t}) 'r) -- [16]
+seen -- negw
+(set seen (list))
+(at (select {r: (sum (map C (+ v 0) w)) from: t}) 'r) -- [16]
+seen -- both
+(set seen (list))
+(at (select {r: (sum (map C (+ v 0) w)) k: 7 from: t}) 'r) -- [16]
+seen -- both
+(set seen (list))
+(at (select {r: (sum (map C (+ v 0) w)) from: t where: (> w 20)}) 'r) -- [4]
+seen -- kept
+(set seen (list))
+(at (select {k: 7 r: (sum (map C (+ v 0) w)) from: t where: (> w 20)}) 'r) -- [4]
+seen -- kept
+(set seen (list))
+(at (select {r: (sum (map C v (neg w))) from: t where: (> w 20)}) 'r) -- [4]
+seen -- (list (list [1 3] -40) (list [1 3] -30))
+(set seen (list))
+(try (select {r: (sum (map E2 v (+ v 0))) from: t}) err) -- bad
+seen -- same
+(set seen (list))
+(try (select {r: (sum (map E2 v (+ v 0))) k: 7 from: t}) err) -- bad
+seen -- same
+;; An atom second argument is one call over the whole first, in both layouts.
+(set seen (list))
+(at (select {r: (sum (map C v 5)) from: t}) 'r) -- [4]
+seen -- (list (list v4 5))
+(set seen (list))
+(at (select {r: (sum (map C v 5)) k: 7 from: t}) 'r) -- [4]
+seen -- (list (list v4 5))
+
+;; pmap and map-right equal map, map-left keeps the second whole for each
+;; cell of the first, and every aggregate reads the call so, as beside k: 7.
+(set D (fn [x y] (do (record x y) (count y))))
+(set w4 [40 10 30 20])
+(set left (list (list 1 w4) (list 2 w4) (list 3 w4) (list 4 w4)))
+(set seen (list))
+(try (select {r: (sum (pmap E2 v v)) from: t}) err) -- bad
+seen -- same
+(set seen (list))
+(try (select {r: (sum (map-right E2 v v)) from: t}) err) -- bad
+seen -- same
+(set seen (list))
+(at (select {r: (sum (pmap C v w)) from: t}) 'r) -- [16]
+seen -- both
+(set seen (list))
+(at (select {r: (sum (map-right C v w)) from: t}) 'r) -- [16]
+seen -- both
+(set seen (list))
+(at (select {r: (sum (map-right C v w)) k: 7 from: t where: (> w 20)}) 'r) -- [4]
+seen -- kept
+(set seen (list))
+(at (select {r: (sum (map-left D v w)) from: t}) 'r) -- [16]
+seen -- left
+(set seen (list))
+(at (select {r: (sum (map-left D v w)) k: 7 from: t}) 'r) -- [16]
+seen -- left
+(set seen (list))
+(at (select {r: (avg (map C v w)) from: t}) 'r) -- [4.0]
+seen -- both
+(set seen (list))
+(at (select {r: (avg (map C v w)) from: t where: (> w 20)}) 'r) -- [2.0]
+seen -- kept
+(set seen (list))
+(at (select {r: (avg (map C v w)) k: 7 from: t where: (> w 20)}) 'r) -- [2.0]
+seen -- kept
+(set seen (list))
+(at (select {r: (min (pmap C v w)) from: t}) 'r) -- [4]
+seen -- both
+(set seen (list))
+(at (select {r: (max (map-right C v w)) from: t where: (> w 20)}) 'r) -- [2]
+seen -- kept
+(set seen (list))
+(at (select {r: (prod (map C v w)) from: t}) 'r) -- [256]
+seen -- both
+(set seen (list))
+(at (select {r: (first (map C v w)) from: t}) 'r) -- [4]
+seen -- both
+(set seen (list))
+(at (select {r: (last (map C v w)) from: t}) 'r) -- [4]
+seen -- both
+(set seen (list))
+(at (select {r: (med (map C v w)) from: t}) 'r) -- [4.0]
+seen -- both
+;; first and last of vector results give a vector cell, no type error;
+;; count counts the calls.
+(set seen (list))
+(at (select {r: (first (map E2 v w)) from: t}) 'r) -- (list [41 42 43 44])
+seen -- both
+(set seen (list))
+(at (select {r: (last (map E2 v w)) k: 7 from: t}) 'r) -- (list [21 22 23 24])
+seen -- both
+(set seen (list))
+(at (select {r: (count (map E2 v w)) from: t}) 'r) -- [4]
+seen -- both
+(set seen (list))
+(at (select {r: (sum (map E2 v 5)) from: t}) 'r) -- [30]
+seen -- (list (list v4 5))
+(set seen (list))
+(at (select {r: (avg (map C v 5)) from: t}) 'r) -- [4.0]
+seen -- (list (list v4 5))
+(set seen (list))
+(try (select {r: (min (map E2 v v)) from: t}) (fn [e] (at e 'code))) -- 'type
+seen -- same
+(set seen (list))
+(at (select {r: (avg (map C v w)) from: empty}) 'r) -- [0Nf]
+(at (select {r: (first (pmap C v w)) from: t where: (> w 40)}) 'r) -- [0Nl]
+(at (select {r: (prod (map-right C v w)) from: empty}) 'r) -- [1]
+seen -- (list)
+
+;; A counting C: max, avg and prod read the call whole in four calls,
+;; alone and beside k: 7 (#3402).
+(set n 0)
+(set Cn (fn [x y] (do (set n (+ n 1)) (count x))))
+(set n 0)
+(at (select {r: (max (map Cn v w)) from: t}) 'r) -- [4]
+n -- 4
+(set n 0)
+(at (select {r: (max (map Cn v w)) k: 7 from: t}) 'r) -- [4]
+n -- 4
+(set n 0)
+(at (select {r: (avg (map Cn v w)) from: t}) 'r) -- [4.0]
+n -- 4
+(set n 0)
+(at (select {r: (avg (map Cn v w)) k: 7 from: t}) 'r) -- [4.0]
+n -- 4
+(set n 0)
+(at (select {r: (prod (map Cn v w)) from: t}) 'r) -- [256]
+n -- 4
+(set n 0)
+(at (select {r: (prod (map Cn v w)) k: 7 from: t}) 'r) -- [256]
+n -- 4
+
+;; Pairwise migration, unary map and ordinary bulk calls.
+(set seen (list))
+(at (select {r: (sum (apply E2 v v)) from: t}) 'r) -- [20]
+(count seen) -- 4
+(set seen (list))
+(at (select {r: (sum (apply E2 v v)) k: 7 from: t}) 'r) -- [20]
+(count seen) -- 4
+(set seen (list))
+(at (select {r: (sum (apply E2 v w)) from: t}) 'r) -- [110]
+(count seen) -- 4
+(set seen (list))
+(at (select {r: (sum (apply E2 v w)) from: t where: (> w 20)}) 'r) -- [74]
+(count seen) -- 2
+(set seen (list))
+(set U (fn [x] (do (record x x) x)))
+(at (select {r: (sum (map U v)) from: t}) 'r) -- [10]
+(count seen) -- 4
+(set seen (list))
+(at (select {r: (sum (E2 v w)) from: t where: (> w 20)}) 'r) -- [74]
+seen -- (list (list [1 3] [40 30]))
+
+;; A local function named map still follows ordinary helper dispatch.
+(set seen (list))
+(set other (fn [f x y] (do (record x y) (count x))))
+((fn [map] (at (select {r: (sum (map E2 v w)) from: t}) 'r)) other) -- [4]
+seen -- (list [1 40] [2 10] [3 30] [4 20])
+
+;; A quoted symbol's count in a map argument is the rows kept, in either
+;; position, alone, beside another output and under where:.
+(set seen (list))
+(at (select {r: (sum (map C v (take w (count 'ab)))) from: t}) 'r) -- [16]
+seen -- both
+(set seen (list))
+(at (select {r: (sum (map C v (take w (count 'ab)))) k: 7 from: t}) 'r) -- [16]
+seen -- both
+(set seen (list))
+(at (select {r: (sum (map C v (take w (count 'ab)))) from: t where: (> w 20)}) 'r) -- [4]
+seen -- kept
+(set seen (list))
+(at (select {r: (sum (map C v (take w (count (quote ab))))) s: (sum w) from: t where: (> w 20)}) 'r) -- [4]
+seen -- kept
+(set seen (list))
+(at (select {r: (+ 0 (sum (map C v (take w (count 'ab))))) from: t where: (> w 20)}) 'r) -- [4]
+seen -- kept
+(set seen (list))
+(at (select {r: (sum (map C (take v (count 'ab)) w)) from: t}) 'r) -- [16]
+seen -- both
+(set seen (list))
+(at (select {r: (sum (map C (take v (count 'ab)) w)) s: (sum w) from: t}) 'r) -- [16]
+seen -- both
+(set seen (list))
+(at (select {r: (sum (map C (take v (count 'ab)) w)) from: t where: (> w 20)}) 'r) -- [4]
+seen -- kept
+
+;; A written vector as long as the table stands for a column of the rows
+;; before where:, which keeps its rows, in either position; a vector of
+;; another length is still a length error.
+(set Y (fn [x y] (do (record x y) y)))
+(set seen (list))
+(at (select {r: (sum (map Y (+ v [1 2 3 4]) w)) from: t where: (> w 20)}) 'r) -- [70]
+seen -- (list (list [2 6] 40) (list [2 6] 30))
+(set seen (list))
+(at (select {r: (sum (map Y (+ v [1 2 3 4]) w)) k: 7 from: t where: (> w 20)}) 'r) -- [70]
+seen -- (list (list [2 6] 40) (list [2 6] 30))
+(set seen (list))
+(at (select {r: (sum (map Y (+ v [1 2 3 4]) w)) s: (sum w) from: t where: (> w 20)}) 'r) -- [70]
+seen -- (list (list [2 6] 40) (list [2 6] 30))
+(set seen (list))
+(at (select {r: (sum (map C v (+ w [1 2 3 4]))) from: t where: (> w 20)}) 'r) -- [4]
+seen -- (list (list [1 3] 41) (list [1 3] 33))
+(set seen (list))
+(at (select {r: (sum (map C v (+ w [1 2 3 4]))) k: 7 from: t where: (> w 20)}) 'r) -- [4]
+seen -- (list (list [1 3] 41) (list [1 3] 33))
+(set seen (list))
+(try (select {r: (sum (map Y v (+ w [1 2 3]))) from: t}) (fn [e] (at e 'code))) -- 'length
+(try (select {r: (sum (map Y v (+ w [1 2 3]))) k: 7 from: t}) (fn [e] (at e 'code))) -- 'length
+(try (select {r: (sum (map Y (+ v [1 2 3]) w)) from: t where: (> w 20)}) (fn [e] (at e 'code))) -- 'length
+seen -- (list)
+
+;; However deep the operand sits, 32 neg wrappers here, the written
+;; vector meets the kept rows in both layouts.
+(at (select {r: (sum (map Y v (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (+ 1 [1 2 3 4]))))))))))))))))))))))))))))))))))) from: t where: (> w 20)}) 'r) -- [6]
+(at (select {r: (sum (map Y v (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (+ 1 [1 2 3 4]))))))))))))))))))))))))))))))))))) k: 7 from: t where: (> w 20)}) 'r) -- [6]
+(at (select {r: (sum (map Y v (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (+ w [1 2 3 4]))))))))))))))))))))))))))))))))))) from: t where: (> w 20)}) 'r) -- [74]
+(at (select {r: (sum (map Y v (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (neg (+ w [1 2 3 4]))))))))))))))))))))))))))))))))))) k: 7 from: t where: (> w 20)}) 'r) -- [74]
+(set seen (list))
+
+;; An argument holding an aggregate keeps the mixed route of dev, in
+;; either position: alone read row by row, 110 in four calls each way;
+;; beside k: 7, 410 in one call or 140 in four, as before.
+(set seen (list))
+(at (select {r: (sum (map E2 v (sum w))) from: t}) 'r) -- [110]
+seen -- (list [1 40] [2 10] [3 30] [4 20])
+(set seen (list))
+(at (select {r: (sum (map E2 (sum v) w)) from: t}) 'r) -- [110]
+seen -- (list [1 40] [2 10] [3 30] [4 20])
+(set seen (list))
+(at (select {r: (sum (map E2 v (sum w))) from: t where: (> w 20)}) 'r) -- [74]
+(count seen) -- 2
+(set seen (list))
+(at (select {r: (sum (map E2 v (sum w))) k: 7 from: t}) 'r) -- [410]
+seen -- (list (list v4 100))
+(set seen (list))
+(at (select {r: (sum (map E2 (sum v) w)) k: 7 from: t}) 'r) -- [140]
+seen -- (list (list 10 40) (list 10 10) (list 10 30) (list 10 20))
+
+;; The call runs as the evaluator runs it, its function first: a raising
+;; function wins over a raising argument and an argument's effect, alone
+;; as beside k: 7.
+(set n 0)
+(set bump (fn [x] (do (set n (+ n 1)) x)))
+(try (select {r: (sum (map (raise "fn") (raise "arg") w)) from: t}) (fn [e] e)) -- "fn"
+(try (select {r: (sum (map (raise "fn") (raise "arg") w)) k: 7 from: t}) (fn [e] e)) -- "fn"
+(try (select {r: (sum (map (raise "fn") (bump v) w)) from: t}) (fn [e] e)) -- "fn"
+(try (select {r: (sum (map (raise "fn") (bump v) w)) k: 7 from: t}) (fn [e] e)) -- "fn"
+(try (select {r: (sum (map C (bump v) (raise "arg"))) from: t}) (fn [e] e)) -- "arg"
+n -- 1
+
+;; A written vector that is a map argument itself, or an operand of a call
+;; that is not elementwise, is a value: passed whole under where:, in
+;; either position.  One an elementwise call reads meets the rows before
+;; the where: when as long as them, else the rows it keeps.
+(set seen (list))
+(at (select {r: (sum (map C [1 2 3 4] w)) from: t where: (> w 20)}) 'r) -- [8]
+seen -- (list (list v4 40) (list v4 30))
+(set seen (list))
+(at (select {r: (sum (map C [1 2 3 4] w)) k: 7 from: t where: (> w 20)}) 'r) -- [8]
+seen -- (list (list v4 40) (list v4 30))
+(set onev (list (list [1 3] 1) (list [1 3] 2) (list [1 3] 3) (list [1 3] 4)))
+(set seen (list))
+(at (select {r: (sum (map C v [1 2 3 4])) from: t where: (> w 20)}) 'r) -- [8]
+seen -- onev
+(set seen (list))
+(at (select {r: (sum (map C v [1 2 3 4])) k: 7 from: t where: (> w 20)}) 'r) -- [8]
+seen -- onev
+(set seen (list))
+(at (select {r: (sum (map C v (reverse [1 2 3 4]))) from: t where: (> w 20)}) 'r) -- [8]
+(count seen) -- 4
+(set G [1 2 3 4])
+(set seen (list))
+(at (select {r: (sum (map C G w)) from: t where: (> w 20)}) 'r) -- [8]
+seen -- (list (list v4 40) (list v4 30))
+(set seen (list))
+(at (select {r: (sum (map C v (+ w G))) from: t where: (> w 20)}) 'r) -- [4]
+seen -- (list (list [1 3] 41) (list [1 3] 33))
+(set seen (list))
+(at (select {r: (sum (map C v (reverse (+ w [1 2 3 4])))) from: t where: (> w 20)}) 'r) -- [4]
+seen -- (list (list [1 3] 33) (list [1 3] 41))
+(set seen (list))
+(at (select {r: (sum (map C v (+ 1 [1 2 3 4]))) from: t where: (> w 20)}) 'r) -- [4]
+seen -- (list (list [1 3] 2) (list [1 3] 4))
+(set seen (list))
+(at (select {r: (sum (map C v (+ w [1 2]))) from: t where: (> w 20)}) 'r) -- [4]
+seen -- (list (list [1 3] 41) (list [1 3] 32))
+(set seen (list))
+(at (select {r: (sum (map C v (+ w [1 2]))) k: 7 from: t where: (> w 20)}) 'r) -- [4]
+seen -- (list (list [1 3] 41) (list [1 3] 32))
+(set seen (list))
+(at (select {r: (sum (map Y (+ v [1 2]) w)) from: t where: (> w 20)}) 'r) -- [70]
+seen -- (list (list [2 5] 40) (list [2 5] 30))
+(set seen (list))
+(try (select {r: (sum (map C v ((fn [a] (+ a [1 2 3 4])) w))) from: t where: (> w 20)}) (fn [e] (at e 'code))) -- 'length
+(try (select {r: (sum (map C v ((fn [a] (+ a [1 2 3 4])) w))) k: 7 from: t where: (> w 20)}) (fn [e] (at e 'code))) -- 'length
+seen -- (list)
+
+;; A count over an atom: one call, its value the aggregate's argument, as
+;; beside k: 7; f returning a vector there is reduced as that vector.
+(set seen (list))
+(at (select {r: (count (map C v 5)) from: t}) 'r) -- [1]
+(at (select {r: (count (map C v 5)) k: 7 from: t}) 'r) -- [1]
+(count seen) -- 2
+(set seen (list))
+(at (select {r: (count (map E2 v (take w 2))) from: t}) 'r) -- [2]
+(at (select {r: (count (map E2 v (take w 2))) k: 7 from: t}) 'r) -- [2]
+(count seen) -- 4
+(set seen (list))
+(at (select {r: (first (map E2 v 5)) from: t}) 'r) -- [6]
+(at (select {r: (count (map E2 v 5)) from: t}) 'r) -- [4]
+(count seen) -- 2
+;; one call per row with a fixed operand: map a unary lambda
+(set seen (list))
+(at (select {r: (sum (map (fn [x] (E2 x 5)) v)) from: t}) 'r) -- [30]
+(count seen) -- 4
+(set seen (list))
+(at (select {r: (sum (map (fn [x] (E2 x 5)) v)) k: 7 from: t where: (> w 20)}) 'r) -- [14]
+(count seen) -- 2
+
+;; A helper reads a column the query does not name through its own call
+;; frame, alone as beside k: 7; a lambda reading a column at run time
+;; still sees it.
+(set tz (table [v w z] (list [1 2 3 4] [40 10 30 20] [100 200 300 400])))
+(set Z (fn [x y] (+ y (count z))))
+(set Q (fn [x y] (+ y (sum (eval (parse "z"))))))
+(at (select {r: (sum (map Z v w)) from: tz where: (> w 20)}) 'r) -- [74]
+(at (select {r: (sum (map Q v w)) from: tz}) 'r) -- [4100]
+(at (select {r: (sum (map Q v w)) k: 7 from: tz}) 'r) -- [4100]
+(at (select {r: (sum (map Q v w)) from: tz where: (> w 20)}) 'r) -- [870]
+(set Wd (table (map (fn [i] (as 'sym (format "c%" i))) (til 2000)) (map (fn [i] (til 10)) (til 2000))))
+(set Yn (fn [x y] y))
+(at (select {r: (sum (map (fn [x y] y) c0 c1)) from: Wd}) 'r) -- [45]
+(at (select {r: (sum (map (fn [x y] (+ y (count c5))) c0 c1)) from: Wd}) 'r) -- [145]
+(at (select {r: (sum (map (fn [x y] (+ y (sum (eval (parse "c7"))))) c0 c1)) from: Wd}) 'r) -- [495]
+(at (select {r: (sum (map (fn [x y] (+ y (sum (eval (parse "c7"))))) c0 c1)) k: 7 from: Wd}) 'r) -- [495]
+(at (select {r: (sum (map Yn c0 c1999)) from: Wd}) 'r) -- [45]
+(at (select {r: (sum (map Yn c0 c1999)) k: 7 from: Wd}) 'r) -- [45]
+(set K 3)
+(at (select {r: (sum (map (fn [x y] (Yn x y)) c0 c1)) from: Wd}) 'r) -- [45]
+(at (select {r: (sum (map (fn [x y] (+ y K)) c0 c1)) from: Wd}) 'r) -- [75]
+(at (select {r: (sum (map (fn [x y] (Q x y)) v w)) from: tz where: (> w 20)}) 'r) -- [870]
+(set G [1 2 3 4])
+;; A callback written in place binds the columns its body and the map's
+;; arguments name, one named by a helper those of the arguments: on 2,000
+;; columns under four times the bytes the same select takes on four.
+(set S 'abc)
+(set F 2.5)
+(set W4 (table [c0 c1 c5 c1999] (list (til 10) (til 10) (til 10) (til 10))))
+(select {r: (sum (map (fn [x y] y) c0 c1)) from: W4})
+(set narrow (at (.mem.ts (select {r: (sum (map (fn [x y] y) c0 c1)) from: W4})) 'allocated-bytes))
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] y) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map Yn c0 c1999)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (Yn x y)) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (+ y K)) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (* y F)) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (+ y (count G))) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (count (map (fn [x y] (enlist S)) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (+ y (count c5))) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+;; Conditionals, sequences, symbol literals and plain lexical values read
+;; no column, so these bind narrowly too, with the same answers.
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (if (> y 5) y 0)) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (count (map (fn [x y] (enlist 'abc)) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (count (map (fn [x y] (enlist (quote abc))) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (do (+ y 1))) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (count [a b])) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (if (and (> y 2) (< y 8)) y 0)) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+;; A symbol literal is data: one naming a column binds that column, one
+;; naming a parameter or a name the body binds nothing; a let or set binds
+;; a local of the body, not a read of every column (#3381 review).
+(< (at (.mem.ts (select {r: (count (map (fn [x y] (enlist 'c0)) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (count (map (fn [x y] (enlist 'x)) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (count [c0 c1])) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (+ y (count (first [c7 c8])))) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (do (let z (+ y 1)) z)) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(set n 0)
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (do (set n (+ n 1)) y)) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (do (let c5 [1]) (+ y (count c5)))) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+(< (at (.mem.ts (select {r: (sum (map (fn [c0 c1] (+ c1 (count c5))) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- true
+;; The control: a callback reading a column at run time binds every column,
+;; so the bound above does tell narrow from whole.
+(< (at (.mem.ts (select {r: (sum (map (fn [x y] (+ y (sum (eval (parse "c7"))))) c0 c1)) from: Wd})) 'allocated-bytes) (* 4 narrow)) -- false
+(at (select {r: (count (map (fn [x y] (enlist 'c0)) c0 c1)) from: Wd}) 'r) -- [10]
+(at (select {r: (count (map (fn [x y] (enlist 'x)) c0 c1)) from: Wd}) 'r) -- [10]
+(at (select {r: (sum (map (fn [x y] (count [c0 c1])) c0 c1)) from: Wd}) 'r) -- [20]
+(at (select {r: (sum (map (fn [x y] (do (let z (+ y 1)) z)) c0 c1)) from: Wd}) 'r) -- [55]
+(at (select {r: (sum (map (fn [x y] (do (let z (+ y 1)) z)) c0 c1)) k: 7 from: Wd}) 'r) -- [55]
+(set n 0)
+(at (select {r: (sum (map (fn [x y] (do (set n (+ n 1)) y)) c0 c1)) from: Wd}) 'r) -- [45]
+n -- 10
+(set n 0)
+(at (select {r: (sum (map (fn [x y] (do (set n (+ n 1)) y)) c0 c1)) k: 7 from: Wd}) 'r) -- [45]
+n -- 10
+;; A name the body binds that is also a column reads the column before the
+;; binding: both bound, the same answers as beside k: 7.
+(at (select {r: (sum (map (fn [x y] (+ (count c5) (do (let c5 [1]) (count c5)))) c0 c1)) from: Wd}) 'r) -- [110]
+(at (select {r: (sum (map (fn [x y] (+ (count c5) (do (let c5 [1]) (count c5)))) c0 c1)) k: 7 from: Wd}) 'r) -- [110]
+(at (select {r: (sum (map (fn [x y] (do (let c5 [1]) (+ y (count c5)))) c0 c1)) from: Wd}) 'r) -- [55]
+(at (select {r: (sum (map (fn [c0 c1] (+ c1 (count c5))) c0 c1)) from: Wd}) 'r) -- [145]
+;; A let name called, a computed set name or a symbol resolved at run time
+;; still binds every column and sees it.
+(at (select {r: (sum (map (fn [x y] (do (let g Yn) (g x y))) c0 c1)) from: Wd}) 'r) -- [45]
+(at (select {r: (sum (map (fn [x y] (do (let s 'c7) (+ y (count (eval s))))) c0 c1)) from: Wd}) 'r) -- [145]
+(at (select {r: (sum (map (fn [x y] (do (let h (fn [] c5)) (+ y (count (h))))) c0 c1)) from: Wd}) 'r) -- [145]
+;; A computed call head, by let, set or if, may call eval on a symbol: it
+;; binds every column and reads column z, not the global z (#3381 review).
+(set Tz (table [a b z] (list [1 2 3] [10 20 30] [4 5 6])))
+(set z [100])
+(at (select {r: (sum (map (fn [x y] (count ((let k (as 'sym "eval")) (as 'sym "z"))))  a 5)) from: Tz}) 'r) -- [3]
+(at (select {r: (sum (map (fn [x y] (count ((let k (as 'sym "eval")) (as 'sym "z"))))  a 5)) k: 7 from: Tz}) 'r) -- [3]
+(at (select {r: (sum (map (fn [x y] (count ((set k (as 'sym "eval")) (as 'sym "z"))))  a 5)) from: Tz}) 'r) -- [3]
+(at (select {r: (sum (map (fn [x y] (count ((set k (as 'sym "eval")) (as 'sym "z"))))  a 5)) k: 7 from: Tz}) 'r) -- [3]
+(at (select {r: (sum (map (fn [x y] (count ((if true (as 'sym "eval") 0) (as 'sym "z"))))  a 5)) from: Tz}) 'r) -- [3]
+(at (select {r: (first (map (fn [x y] (if (> y 30) (let z 1) (first ((let k (as 'sym "eval")) (as 'sym "z"))))) a b)) from: Tz}) 'r) -- [4]
+(at (select {r: (first (map (fn [x y] (if (> y 30) (let z 1) (first ((let k (as 'sym "eval")) (as 'sym "z"))))) a b)) k: 7 from: Tz}) 'r) -- [4]
+(at (select {r: (first (map (fn [x y] (if (> y 30) (set z 1) (first ((set k (as 'sym "eval")) (as 'sym "z"))))) a b)) from: Tz}) 'r) -- [4]
+(at (select {r: (first (map (fn [x y] (if (> y 30) (set z 1) (first ((set k (as 'sym "eval")) (as 'sym "z"))))) a b)) k: 7 from: Tz}) 'r) -- [4]
+z -- [100]
+(set Tz 0)
+(set z 0)
+(set k 0)
+(set LKm (fn [K] (at (.mem.ts (select {r: (sum (map (fn [x y] (+ y K)) c0 c1)) from: Wd})) 'allocated-bytes)))
+(< (LKm 3) (* 4 narrow)) -- true
+(at (select {r: (sum (map (fn [x y] (if (> y 5) y 0)) c0 c1)) from: Wd}) 'r) -- [30]
+(at (select {r: (sum (map (fn [x y] (if (> y 5) y 0)) c0 c1)) k: 7 from: Wd}) 'r) -- [30]
+(at (select {r: (count (map (fn [x y] (enlist 'abc)) c0 c1)) from: Wd}) 'r) -- [10]
+(at (select {r: (sum (map (fn [x y] (do (+ y 1))) c0 c1)) from: Wd}) 'r) -- [55]
+(at (select {r: (sum (map (fn [x y] (count [a b])) c0 c1)) from: Wd}) 'r) -- [20]
+(at (select {r: (sum (map (fn [x y] (if (and (> y 2) (< y 8)) y 0)) c0 c1)) from: Wd}) 'r) -- [25]
+(set LK (fn [K] (at (select {r: (sum (map (fn [x y] (+ y K)) c0 c1)) from: Wd}) 'r)))
+(LK 3) -- [75]
+;; ... and one reaching a column some other way still sees it.
+(at (select {r: (sum (map (fn [x y] (if (> y 5) (count c5) 0)) c0 c1)) from: Wd}) 'r) -- [40]
+(at (select {r: (sum (map (fn [x y] (+ y (count (eval 'c7)))) c0 c1)) from: Wd}) 'r) -- [145]
+(at (select {r: (sum (map (fn [x y] (+ y (count (resolve 'c7)))) c0 c1)) from: Wd}) 'r) -- [145]
+(at (select {r: (sum (map (fn [x y] (+ y (count (first [c7 c8])))) c0 c1)) from: Wd}) 'r) -- [55]
+(set LH (fn [H] (at (select {r: (sum (map (fn [x y] (H x y)) c0 c1)) from: Wd}) 'r)))
+(LH (fn [x y] (+ y (count c5)))) -- [145]
+(set LV (fn [c9] (at (select {r: (sum (map (fn [x y] (+ y (count c9))) c0 c1)) from: Wd}) 'r)))
+(LV [1 2]) -- [65]
+(at (select {r: (sum (map (fn [x y] (* y F)) c0 c1)) from: Wd}) 'r) -- [112.5]
+(at (select {r: (count (map (fn [x y] (enlist S)) c0 c1)) from: Wd}) 'r) -- [10]
+(at (select {r: (count (map (fn [x y] (enlist S)) c0 c1)) k: 7 from: Wd}) 'r) -- [10]
+(at (select {r: (sum (map (fn [x y] (Z x y)) v w)) from: tz where: (> w 20)}) 'r) -- [74]
+(at (select {r: (sum (map (fn [x y] (Z x y)) v w)) k: 7 from: tz where: (> w 20)}) 'r) -- [74]
+(at (select {r: (sum (map (fn [x y] (+ y (count G))) c0 c1)) from: Wd}) 'r) -- [85]
+(at (select {r: (first (map Y v (map (fn [G] (+ G 1)) w)))  from: t where: (> w 20)}) 'r) -- [41]
+(at (select {r: (first (map Y v (map (fn [G] (+ G 1)) w))) k: 7 from: t where: (> w 20)}) 'r) -- [41]
+(at (select {r: (first (map Y v (map (fn [a] (+ a [1 2 3 4])) w)))  from: t where: (> w 20)}) 'r) -- (list [41 42 43 44])
+(at (select {r: (first (map Y v (map (fn [a] (+ a [1 2 3 4])) w))) k: 7 from: t where: (> w 20)}) 'r) -- (list [41 42 43 44])
+(try (at (select {r: (first (map Y v (if true (+ w [1 2 3 4]) w)))  from: t where: (> w 20)}) 'r) (fn [e] (at e 'code))) -- 'length
+(try (at (select {r: (first (map Y v (if true (+ w [1 2 3 4]) w))) k: 7 from: t where: (> w 20)}) 'r) (fn [e] (at e 'code))) -- 'length
+;; A table-length vector that is itself an if arm is the arm's value: cut to
+;; the kept rows, alone as beside k: 7; one inside a call in an arm stays whole.
+(set seen (list))
+(at (select {r: (count (map C v (if (> K 2) [10 20 30 40] w))) from: t where: (> w 20)}) 'r) -- [2]
+seen -- (list (list [1 3] 10) (list [1 3] 30))
+(set seen (list))
+(at (select {r: (count (map C v (if (> K 2) [10 20 30 40] w))) k: 7 from: t where: (> w 20)}) 'r) -- [2]
+seen -- (list (list [1 3] 10) (list [1 3] 30))
+(set seen (list))
+(at (select {r: (count (map C v (if (> K 2) [10 20 30 40] w))) from: t where: (> w 100)}) 'r) -- [0]
+(count seen) -- 0
+(set seen (list))
+(at (select {r: (count (map C v (if (> K 2) [10 20 30 40] w))) k: 7 from: t where: (> w 100)}) 'r) -- [0]
+(count seen) -- 0
+(set seen (list))
+(at (select {r: (count (map C v (if (> K 2) [10 20 30 40] w))) from: t}) 'r) -- [4]
+(count seen) -- 4
+(set seen (list))
+(at (select {r: (count (map C v (if (> K 2) G w))) from: t where: (> w 20)}) 'r) -- [2]
+seen -- (list (list [1 3] 1) (list [1 3] 3))
+(set seen (list))
+(at (select {r: (count (map C v (if (< K 2) w [10 20 30 40]))) from: t where: (> w 20)}) 'r) -- [2]
+seen -- (list (list [1 3] 10) (list [1 3] 30))
+(set seen (list))
+(at (select {r: (first (map Y (if (> K 2) [10 20 30 40] w) v)) from: t where: (> w 20)}) 'r) -- [1]
+seen -- (list (list [10 30] 1) (list [10 30] 3))
+(set seen (list))
+(at (select {r: (first (map Y (if (> K 2) [10 20 30 40] w) v)) k: 7 from: t where: (> w 20)}) 'r) -- [1]
+seen -- (list (list [10 30] 1) (list [10 30] 3))
+(set seen (list))
+(at (select {r: (first (map Y v (if true [10 20 30 40] w))) from: t where: (> w 100)}) 'r) -- (at (select {r: (first (map Y v (if true [10 20 30 40] w))) k: 7 from: t where: (> w 100)}) 'r)
+(count seen) -- 0
+(set seen (list))
+(at (select {r: (count (map C v (if (> K 2) (* 1 [10 20 30 40]) w))) from: t where: (> w 20)}) 'r) -- [4]
+(count seen) -- 4
+(set seen (list))
+(at (select {r: (count (map C v (if (> K 2) (* 1 [10 20 30 40]) w))) k: 7 from: t where: (> w 20)}) 'r) -- [4]
+(count seen) -- 4
+(set Wd 0)
+
+;; Saved and read back (compressed splayed, parted): the same answers.
+(.sys.exec "rm -rf /tmp/rf_keyless_map_3381")
+(.db.splayed.set "/tmp/rf_keyless_map_3381/s/t/" t "/tmp/rf_keyless_map_3381/s/.sym" {compress: true})
+(set S (.db.splayed.get "/tmp/rf_keyless_map_3381/s/t/" "/tmp/rf_keyless_map_3381/s/.sym"))
+(set seen (list))
+(try (select {r: (sum (map E2 v v)) from: S}) err) -- bad
+seen -- same
+(set seen (list))
+(at (select {r: (sum (map C v w)) from: S where: (> w 20)}) 'r) -- [4]
+seen -- kept
+(set seen (list))
+(at (select {r: (sum (map C v (take w (count 'ab)))) from: S where: (> w 20)}) 'r) -- [4]
+seen -- kept
+(set seen (list))
+(at (select {r: (sum (map Y (+ v [1 2 3 4]) w)) from: S where: (> w 20)}) 'r) -- [70]
+seen -- (list (list [2 6] 40) (list [2 6] 30))
+(set seen (list))
+(at (select {r: (sum (map C [1 2 3 4] w)) from: S where: (> w 20)}) 'r) -- [8]
+seen -- (list (list v4 40) (list v4 30))
+(set seen (list))
+(at (select {r: (sum (map C v (+ w [1 2]))) from: S where: (> w 20)}) 'r) -- [4]
+seen -- (list (list [1 3] 41) (list [1 3] 32))
+(set seen (list))
+(at (select {r: (sum (map C v (+ w [1 2 3 4]))) k: 7 from: S where: (> w 20)}) 'r) -- [4]
+seen -- (list (list [1 3] 41) (list [1 3] 33))
+(try (select {r: (sum (map (raise "fn") (bump v) w)) from: S}) (fn [e] e)) -- "fn"
+(set seen (list))
+(at (select {r: (sum (map E2 v (sum w))) from: S}) 'r) -- [110]
+(count seen) -- 4
+(set seen (list))
+(at (select {r: (sum (apply E2 v v)) from: S}) 'r) -- [20]
+(count seen) -- 4
+(.db.splayed.set "/tmp/rf_keyless_map_3381/p/2024.01.01/t/" t)
+(.db.splayed.set "/tmp/rf_keyless_map_3381/p/2024.01.02/t/" t)
+(set P (.db.parted.get "/tmp/rf_keyless_map_3381/p/" 't))
+(set seen (list))
+(at (select {r: (sum (map C v w)) from: P where: (> w 20)}) 'r) -- [16]
+(count seen) -- 4
+(set seen (list))
+(at (select {r: (sum (map C v w)) k: 7 from: P where: (> w 20)}) 'r) -- [16]
+(count seen) -- 4
+;; a vector an elementwise call reads, as long as the partitions' rows,
+;; meets them before where: alone as beside k: 7; a bare one is a value
+(set seen (list))
+(at (select {r: (sum (map C v (+ w [1 2 3 4 5 6 7 8]))) from: P where: (> w 20)}) 'r) -- [16]
+seen -- (list (list [1 3 1 3] 41) (list [1 3 1 3] 33) (list [1 3 1 3] 45) (list [1 3 1 3] 37))
+(set seen (list))
+(at (select {r: (sum (map C v (+ w [1 2 3 4 5 6 7 8]))) k: 7 from: P where: (> w 20)}) 'r) -- [16]
+seen -- (list (list [1 3 1 3] 41) (list [1 3 1 3] 33) (list [1 3 1 3] 45) (list [1 3 1 3] 37))
+(set seen (list))
+(at (select {r: (sum (map C v (+ w [1 2 3 4]))) from: P where: (> w 20)}) 'r) -- [16]
+seen -- (list (list [1 3 1 3] 41) (list [1 3 1 3] 32) (list [1 3 1 3] 43) (list [1 3 1 3] 34))
+(set seen (list))
+(at (select {r: (sum (map C [1 2] w)) from: P where: (> w 20)}) 'r) -- [8]
+seen -- (list (list [1 2] 40) (list [1 2] 30) (list [1 2] 40) (list [1 2] 30))
+(set seen (list))
+(at (select {r: (sum (apply E2 v v)) from: P}) 'r) -- [40]
+(count seen) -- 8
+(set S 0)
+(set P 0)
+(.sys.exec "rm -rf /tmp/rf_keyless_map_3381")
