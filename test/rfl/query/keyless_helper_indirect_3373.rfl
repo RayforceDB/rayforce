@@ -106,13 +106,14 @@ n -- 4
 n -- 5
 (at (select {r: (sum (E1 (gm v))) from: t}) 'r) -- [20]
 n -- 9
-;; Nor is one that only reads the row.
+;; Nor is one that only reads the row; as an argument that reads only the
+;; rows, the outer helper runs once over them, as beside k: 7 (#3621).
 (set gr (fn [y] (+ y 1)))
 (set n 0)
 (at (select {r: (sum (E2 (gr v) v)) from: t}) 'r) -- [24]
-n -- 4
+n -- 1
 (at (select {r: (sum (E1 (gr v))) from: t}) 'r) -- [14]
-n -- 8
+n -- 2
 ;; A nullary helper keeps its route.
 (set g0 (fn [] (sum v)))
 (set n 0)
@@ -126,14 +127,14 @@ n -- 8
 (set L1 (fn [gs] (at (select {r: (sum (E1 (gs v))) from: t}) 'r)))
 (set n 0)
 (L (fn [y] (+ y 1))) -- [24]
-n -- 4
+n -- 1
 (L (fn [y] (sum y))) -- [20]
-n -- 8
+n -- 5
 (L1 (fn [y] (sum y))) -- [10]
-n -- 12
+n -- 9
 (set n 0)
 ((fn [] (do (let gs (fn [y] (+ y 1))) (at (select {r: (sum (E2 (gs v) v)) from: t}) 'r)))) -- [24]
-n -- 4
+n -- 1
 
 ;; A column named gs hides the helper: its cell is no head, as before.
 (set tg (table [v gs] (list [1 2 3 4] [5 6 7 8])))
