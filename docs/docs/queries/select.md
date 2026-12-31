@@ -5978,6 +5978,38 @@ value or as many as the table: over the ten rows above,
 any other length answers alike either way: `(sum (til 3))` and
 `(sum [0 1 2])` are both `3`.
 
+Under `by:`, a `map` the query computes follows the literal's rule by
+length. When the collection it gives is as long as the table, it is
+sliced per group like a column. At any length no rows have, it is
+aggregated whole and every group gets the same value. With `v`
+`[1 2 3 4 5 6]`, `w` `[1 1 2 2 3 3]` and `id` bound to `(fn [c] c)`:
+
+```lisp
+(select {r: (sum (map id [7 8])) from: t by: w})                ; r [15 15 15]
+(select {r: (sum (map id [7 8 9 10 11])) from: t by: w})        ; r [45 45 45]
+(select {r: (avg (map id [7 8])) from: t by: w})                ; r [7.5 7.5 7.5]
+(select {r: (sum (map id [7 8 9 10 11 12])) from: t by: w})     ; r [15 19 23]
+(select {r: (sum (map id [7 8])) from: t by: w where: (!= v 3)}) ; r [15 15 15]
+```
+
+Until 2026-12 the group's row ids read it, with nulls past its end:
+`(sum (map id [7 8]))` was `[15 0 0]`
+([#3578](https://github.com/RayforceDB/rayforce/issues/3578)). A `map`
+that reads a column, such as `(map id (distinct v))`, runs over each
+group's rows as before. A source that is itself an `eval` call keeps its
+own rule (see above): `(sum (eval [7]))` by `w` is still `[7 0 0]`.
+
+Under a `where:` that drops rows, two lengths still differ from the
+literal. A `map` as long as the kept rows is read as a column of them, by
+the kept rows' ids. A `map` as long as the table before the `where:` is
+read by the kept rows' ids too, where the literal is filtered first. A map
+that reads a column has the same lengths, and the two cannot be told
+apart. Under `where: (> v 2)`, `(sum (map id [7 8 9 10]))` and
+`(sum (map id [7 8 9 10 11 12]))` are both `[15 19]`. The literal
+`[7 8 9 10 11 12]` gives `[19 23]` there, and `[7 8 9 10]` gives `[34 34]`.
+To read such a `map` whole, wrap it in a call that takes it whole:
+`(sum (raze (map id [7 8 9 10])))` is `[34 34]` there.
+
 The probability of `quantile` and `percentile` is not a source: it is one
 value for the whole aggregate, as the builtin's second argument is. It is
 evaluated once over the rows the aggregate reads, each group's under `by:`
