@@ -32184,6 +32184,7 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
 static bool update_expr_effect_free(ray_t* expr);
 static inline bool update_spread_head(const ray_t* h);
 static bool row_globals_if_rowwise(ray_t* e, ray_t* tbl, int depth);
+static bool row_globals_raise_if_rows(ray_t* e, ray_t* tbl, int depth, bool* raise);
 
 /* ---- An `if` over the rows given to a helper (#3079) ----
  * A helper no planner opens, (h (if (> v 1) (+ v V) 0)), takes its
@@ -63294,6 +63295,18 @@ static bool head_reads_rows_elementwise(ray_t* e) {
 }
 
 static ray_t* update_eval_on(ray_t* sub, ray_t* expr);
+/* Is `a` a call of an elementwise builtin (known by its function's atomic
+ * flag, never an aggregate), no column of `tbl` hiding its name? */
+static bool row_globals_elementwise_call(ray_t* a, ray_t* tbl) {
+    if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 2) return false;
+    ray_t* h = ((ray_t**)ray_data(a))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
+        is_agg_expr(a)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    return fn && (fn->type == RAY_UNARY || fn->type == RAY_BINARY || fn->type == RAY_VARY) &&
+           (fn->attrs & RAY_FN_ATOMIC);
+}
+
 /* Does the select's if read the arm `a` row by row: a vector as long as
  * the table, a literal atom, a column, a name holding an atom, or an
  * elementwise builtin (known by its function's atomic flag, never an
@@ -63309,13 +63322,7 @@ static bool row_globals_arm_rowwise(ray_t* a, ray_t* tbl, int depth) {
         return v && ray_is_atom(v) && v->type != -RAY_SYM;
     }
     if (a->type < 0) return true;
-    if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 2) return false;
-    ray_t* h = ((ray_t**)ray_data(a))[0];
-    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || tbl_has_col(tbl, h->i64) ||
-        is_agg_expr(a)) return false;
-    ray_t* fn = ray_env_get_head(h->i64);
-    if (!fn || !(fn->type == RAY_UNARY || fn->type == RAY_BINARY || fn->type == RAY_VARY) ||
-        !(fn->attrs & RAY_FN_ATOMIC)) return false;
+    if (!row_globals_elementwise_call(a, tbl)) return false;
     for (int64_t i = 1; i < a->len; i++)
         if (!row_globals_arm_rowwise(((ray_t**)ray_data(a))[i], tbl, depth + 1)) return false;
     return true;
@@ -63390,13 +63397,47 @@ static int8_t row_globals_arm_type(ray_t* a, ray_t* tbl) {
     return t == RAY_LIST ? 0 : t;
 }
 
-/* Is `e` an if, (if c x y), whose arms have one type?  Its operands
- * are then read as the kept rows, as the select's if reads them; arms of
- * two types, which the select's if refuses or widens, are not, and the
- * update keeps the answer it gave before. */
-static bool row_globals_if_arms_agree(ray_t* e, ray_t* tbl) {
+/* Is `e` an if of one condition, (if c x y)? */
+static bool row_globals_is_if2(ray_t* e) {
+    return e && e->type == RAY_LIST && !(e->attrs & ATTR_QUOTED) && e->len == 4 &&
+           ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(e))[0]));
+}
+
+/* Does the if `e`, (if c x y), read its arms row by row once its raises
+ * are left out (#3619)?  A raise gives no value, so it counts as neither a
+ * value nor a type: each other arm is one the select's if reads row by row
+ * (row_globals_arm_rowwise) or such an if itself, and some arm, here or in
+ * a nested if, raises and some does not.  *raise and *value tell which the
+ * arms hold.  With msg_free each raise's message reads no column: read
+ * whole, a message from a column would carry every row's, not the row's
+ * that raised.  Told from the text: no arm runs. */
+static bool row_globals_if_raise_rowwise(ray_t* e, ray_t* tbl, int depth, bool msg_free, bool* raise,
+                                         bool* value) {
+    if (depth > 16) return false;
     ray_t** el = (ray_t**)ray_data(e);
-    if (e->len != 4 || !ray_is_cond_fn(walk_head_form(el[0]))) return false;
+    for (int i = 2; i < 4; i++) {
+        if (arm_is_raise(el[i], tbl)) {
+            ray_t* msg = ((ray_t**)ray_data(el[i]))[1];   /* not-a-table */
+            if (msg_free && !expr_reads_no_column(msg, tbl)) return false;
+            *raise = true;
+        } else if (row_globals_is_if2(el[i])) {
+            if (!row_globals_if_raise_rowwise(el[i], tbl, depth + 1, msg_free, raise, value)) return false;
+        } else if (row_globals_arm_rowwise(el[i], tbl, 0)) *value = true;
+        else return false;
+    }
+    return true;
+}
+
+/* Is `e` an if, (if c x y), whose arms have one type, or that reads them
+ * row by row with its raises left out (row_globals_if_raise_rowwise)?
+ * Its operands are then read as the kept rows, as the select's if reads
+ * them; arms of two types, which the select's if refuses or widens, are
+ * not, and the update keeps the answer it gave before. */
+static bool row_globals_if_arms_agree(ray_t* e, ray_t* tbl) {
+    if (!row_globals_is_if2(e)) return false;
+    bool raise = false, value = false;
+    if (row_globals_if_raise_rowwise(e, tbl, 0, false, &raise, &value) && raise && value) return true;
+    ray_t** el = (ray_t**)ray_data(e);
     int8_t t2 = row_globals_arm_type(el[2], tbl), t3 = row_globals_arm_type(el[3], tbl);
     return t2 != 0 && t2 == t3;
 }
@@ -63406,6 +63447,27 @@ static bool arm_is_raise(ray_t* a, ray_t* tbl) {
     if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len != 2) return false;
     ray_t* fn = fv_head_builtin(a, tbl);
     return fn && fn->type == RAY_UNARY && (ray_unary_fn)(uintptr_t)fn->i64 == ray_raise_fn;
+}
+
+/* Is `e` read row by row once the raises of its ifs are left out, and has
+ * it such a raise (*raise)?  `e` is an if, (if c x y), that reads its arms
+ * so (row_globals_if_raise_rowwise), or an operand the select's if reads
+ * row by row (row_globals_arm_rowwise), or an elementwise builtin over
+ * such operands.  An update reads such an output as a select does, each
+ * if choosing per row over its arms' whole values, not row by row, where
+ * each row read a global vector whole (#3619).  A raise whose message
+ * reads a column keeps the row by row route, which raises the message of
+ * the row that took it.  Told from the text. */
+static bool row_globals_raise_if_rows(ray_t* e, ray_t* tbl, int depth, bool* raise) {
+    if (!e || depth > 16) return false;
+    if (row_globals_is_if2(e)) {
+        bool value = false;
+        return row_globals_if_raise_rowwise(e, tbl, 0, true, raise, &value) && value;
+    }
+    if (!row_globals_elementwise_call(e, tbl)) return row_globals_arm_rowwise(e, tbl, 0);
+    for (int64_t i = 1; i < e->len; i++)
+        if (!row_globals_raise_if_rows(((ray_t**)ray_data(e))[i], tbl, depth + 1, raise)) return false;
+    return true;
 }
 
 /* Is `e` an if each of whose arms the select's if reads row by row
@@ -95703,6 +95765,16 @@ static ray_t* update_eval_on_impl(ray_t* sub, ray_t* expr, bool expand, update_d
          * select, each `if` in it choosing per row (query_eval_bound), as
          * the planner reads it when the arms have a type (#2104) */
         if (per_row && mix_one && rw_pure(expr, sub, 0)) per_row = 0;
+        /* An `if` with a raise arm, its other arms read row by row: read as
+         * in a select, each `if` choosing per row, so a global vector as
+         * long as the table is its rows; row by row each row read it
+         * whole (#3619).  Only when it reads such a vector: without one
+         * the row by row route already answers so. */
+        bool raise_if = false;
+        ray_t* rg[1];
+        if (per_row && row_globals_raise_if_rows(expr, sub, 0, &raise_if) && raise_if &&
+            rw_pure(expr, sub, 0) && row_globals_of(expr, sub, rg, 1, true) > 0)
+            per_row = 0;
         /* A `do` an update by: evaluates per group, binding its `let`s
          * from the group's rows (hoist_do_shape, #2240): row by row each
          * `let` would see one cell, so the whole expression is read as in
