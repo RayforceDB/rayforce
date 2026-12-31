@@ -3656,6 +3656,29 @@ A free singleton vector is a separate case. With
 `B` = `[1]`, `(sum (+ B (sum v)))` over `[1 2 3 4]` still gives `44`
 alone and `11` beside `k: 7`.
 
+A nested reduction, an aggregate with another aggregate in its argument,
+is one value even when it reads no column, as over a literal or a global
+vector. Beside outputs that are literals, such as `k: 7`, the select has
+one row ([#3562](https://github.com/RayforceDB/rayforce/issues/3562)).
+With `B` = `[1]` over `v` = `[1 2 3 4]`, `(sum (sum B))`,
+`(sum (+ 0 (sum B)))`, `(sum (sum [1]))` and `(sum (first B))` give `[4]`
+beside `[7]`, `[3]` under `where: (> v 1)` and `[0]` when no row is kept,
+as they do alone; `(max (sum B))` gives `[1]` and `(med (sum B))` `[1.0]`.
+The same nested reduction in the body of a lambda written in place is one
+row alone as well: `((fn [] (sum (sum [1]))))` gives `[1]`. An aggregate
+of one constant with no aggregate inside, such as `(count c)` in a helper
+or `(sum (as 'F64 a))` after `a: 7`, keeps its rows, and so does a select
+of literals alone, `{k: 7 from: t}`.
+
+**BREAKING CHANGE (#3562).** Beside a literal output, these nested
+reductions gave one row per kept row, the value repeated, and no row when
+none was kept: `(sum (sum B)) k: 7` gave `[4 4 4 4]` beside `[7 7 7 7]`,
+and `(sum (neg (sum 1))) k: 7` gave `[-4 -4 -4 -4]`. Alone, the same nested
+reduction in a lambda written in place, `{r: ((fn [] (sum (sum [1])))) from: t}`,
+gave `[1 1 1 1]` and gives `[1]`. To repeat the value on every row, take
+from the result, as `(take (at R 'r) (count t))` with `R` the select's
+table and no `where:`.
+
 **BREAKING CHANGE (#3351).** With `v` = `[1 2 3 4]` and `c` = `0`,
 adding `k: 7` or `w: v` now preserves the standalone sums below.
 With `where: (> v 2)`, only two rows contribute. Where the inner
@@ -3676,10 +3699,11 @@ The same operators follow the row-wise `enlist` rule below. For example,
 `2` even beside `k: 7`. For the previous `3`, write `(div (sum v) 3)`.
 
 Dropping the outer `sum` is not enough when the inner reduction is over
-a literal, because the result then changes height. Beside `k: 7`,
-`(sum (neg (sum 1)))` now gives `[-4 -4 -4 -4]` instead of
-`[-1 -1 -1 -1]`. Write `(neg 1)` for the previous rows, since
-`(neg (sum 1))` gives the single value `[-4]`. Similarly,
+a literal. Beside `k: 7`, `(sum (neg (sum 1)))` gave `[-1 -1 -1 -1]`
+before #3351 and gives the one row `[-4]` now (it gave `[-4 -4 -4 -4]`
+until [#3562](https://github.com/RayforceDB/rayforce/issues/3562)).
+Write `(neg 1)` for the `[-1 -1 -1 -1]` of before #3351; `(neg (sum 1))`
+gives `[-4]`, not `-1`. Similarly,
 `(sum (neg (+ (sum v) (sum 1))))` previously gave `[-11]`. Write
 `(neg (+ (sum v) 1))` to keep `[-11]`, since
 `(neg (+ (sum v) (sum 1)))` gives `[-14]`.
