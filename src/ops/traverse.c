@@ -934,7 +934,14 @@ static void kshort_count(int kind, int64_t units) {
  * an array element or an edge costs 1, a heap pop
  * KSHORT_POP_COST, and a poll comes once RAY_CANCEL_ROWS are spent, so a
  * search pops at most 64 entries between two.  Elements and edges are paid
- * for before a run of at most RAY_CANCEL_ROWS of them.  True: cancelled. */
+ * for before a run of at most RAY_CANCEL_ROWS of them.  True: cancelled.
+ * The per-node loops of dijkstra, astar, topsort, cluster_coeff and dfs
+ * spend from a budget of 1 the same way (#3525): a node or a pop costs 1,
+ * the edges it walks 1 each, with no poll among them (cluster_coeff also
+ * pays for the edges of each neighbour it walks), so the first node
+ * polls (a cancel raised before the call), then the first one after each
+ * RAY_CANCEL_ROWS of work: an armed deadline is no longer a clock read per
+ * node. */
 #define KSHORT_POP_COST (RAY_CANCEL_ROWS / 64)
 static inline bool kshort_spend(int64_t* budget, int64_t cost) {
     *budget -= cost;
@@ -1307,8 +1314,9 @@ static inline __attribute__((always_inline)) bool dijk_search(
         int64_t* parent, bool* cut) {
     int64_t heap_size = 0;
     dijk_lex_push(heap, &heap_size, 0.0, src_id);
+    int64_t budget = 1;
     while (heap_size > 0) {
-        if (ray_interrupted()) return false;
+        if (kshort_spend(&budget, 1)) return false;
         dijk_entry_t top = dijk_lex_pop(heap, &heap_size);
         int64_t u = top.node & DIJK_NODE_MASK;
         if (visited[u]) continue;
@@ -1318,6 +1326,7 @@ static inline __attribute__((always_inline)) bool dijk_search(
 
         double du = dist[u];
         int64_t hu = depth[u];
+        budget -= fwd_off[u + 1] - fwd_off[u];
         if (hu >= max_depth) {
             for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++)
                 if (du + weights[fwd_row[j]] < dist[fwd_tgt[j]]) { *cut = true; return true; }
@@ -1973,13 +1982,15 @@ ray_t* exec_topsort(ray_graph_t* g, ray_op_t* op) {
 
     /* BFS — decrement in-degrees, enqueue new zeros */
     int64_t count = 0;
+    int64_t budget = 1;
     while (head < tail) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
+        if (kshort_spend(&budget, 1)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
         int64_t v = queue[head++];
         order[v] = count++;
 
         int64_t start = fwd_off[v];
         int64_t end   = fwd_off[v + 1];
+        budget -= end - start;
         for (int64_t j = start; j < end; j++) {
             int64_t u = fwd_tgt[j];
             if (--in_deg[u] == 0) queue[tail++] = u;
@@ -2072,9 +2083,11 @@ ray_t* exec_cluster_coeff(ray_graph_t* g, ray_op_t* op) {
     int64_t* ndata = (int64_t*)ray_data(node_vec);
     double*  ldata = (double*)ray_data(lcc_vec);
 
+    int64_t budget = 1;
     for (int64_t v = 0; v < n; v++) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); ray_release(node_vec); ray_release(lcc_vec); return ray_error("cancel", NULL); }
+        if (kshort_spend(&budget, 1)) { ray_scratch_arena_reset(&arena); ray_release(node_vec); ray_release(lcc_vec); return ray_error("cancel", NULL); }
         ndata[v] = v;
+        budget -= (fwd_off[v + 1] - fwd_off[v]) + (rev_off[v + 1] - rev_off[v]);
 
         /* Merge forward and reverse neighbors into deduplicated list */
         int64_t deg = 0;
@@ -2100,6 +2113,9 @@ ray_t* exec_cluster_coeff(ray_graph_t* g, ray_op_t* op) {
             int64_t triangles = 0;
             for (int64_t i = 0; i < deg; i++) {
                 int64_t u = nbrs[i];
+                /* u's edges are work too, O(deg^2) per node on a dense
+                 * graph: paid here, polled for at the next node */
+                budget -= fwd_off[u + 1] - fwd_off[u];
                 /* Check fwd edges of u against neighbor set */
                 for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++) {
                     if (in_nbr[fwd_tgt[j]]) triangles++;
@@ -2872,8 +2888,9 @@ ray_t* exec_dfs(ray_graph_t* g, ray_op_t* op, ray_t* src_val) {
 
     int64_t count = 0;
 
+    int64_t budget = 1;
     while (sp > 0) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
+        if (kshort_spend(&budget, 1)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
         sp--;
         int64_t v = stack_node[sp];
         int64_t d = stack_depth[sp];
@@ -2891,6 +2908,7 @@ ray_t* exec_dfs(ray_graph_t* g, ray_op_t* op, ray_t* src_val) {
             /* Push neighbors in reverse order so first neighbor is visited first */
             int64_t start = fwd_off[v];
             int64_t end   = fwd_off[v + 1];
+            budget -= end - start;
             for (int64_t j = end - 1; j >= start; j--) {
                 int64_t u = fwd_tgt[j];
                 if (!visited[u]) {
@@ -3011,8 +3029,9 @@ ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
     int64_t* fwd_row = (int64_t*)ray_data(rel->fwd.rowmap);
 
     bool cut = false;
+    int64_t budget = 1;
     while (heap_size > 0) {
-        if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
+        if (kshort_spend(&budget, 1)) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
         dijk_entry_t top = dijk_heap_pop(heap, &heap_size);
         int64_t u = top.node;
         if (visited[u]) continue;
@@ -3020,6 +3039,7 @@ ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
 
         if (u == dst_id) break;
 
+        budget -= fwd_off[u + 1] - fwd_off[u];   /* both branches walk u's edges */
         /* Honor max-depth (hop bound): stop expanding past max_depth hops.
          * While no edge of a node at the bound would lower a cost, the run
          * is the unbounded one, whose routes then all fit the bound.  Once
