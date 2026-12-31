@@ -127,8 +127,11 @@ n -- 1
 (at (select {r: (count (first (quote (a (eval 5))))) k: 7 from: t}) 'r) -- [4]
 (at (select {r: (count (first (quote (a (abs 5))))) from: t}) 'r) -- [1]
 (at (select {r: (count (first (quote (a (abs 5))))) k: 7 from: t}) 'r) -- [1]
-(at (select {r: (sum (first (quote (a (eval 5))))) k: 7 from: t}) 'r) -- [a]
-(at (select {r: (sum (first (quote (a (abs 5))))) k: 7 from: t}) 'r) -- [a]
+;; sum of that first's SYM raises type alone and beside k: 7 (#3553)
+(select {r: (sum (first (quote (a (eval 5))))) from: t}) !- type
+(select {r: (sum (first (quote (a (eval 5))))) k: 7 from: t}) !- type
+(select {r: (sum (first (quote (a (abs 5))))) from: t}) !- type
+(select {r: (sum (first (quote (a (abs 5))))) k: 7 from: t}) !- type
 (at (select {r: (count (type (fn [] (eval 5)))) k: 7 from: t}) 'r) -- [1]
 (at (select {r: (count (type (fn [] (abs 5)))) k: 7 from: t}) 'r) -- [1]
 ;; a count of a nested query's count is a directly nested aggregate,
@@ -137,7 +140,7 @@ n -- 1
 (at (select {r: (count (count (select {x: (abs 5) from: t}))) k: 7 from: t}) 'r) -- [4]
 (at (select {r: (count (first (quote (a (eval 5))))) w: v from: t}) 'r) -- [4 4 4 4]
 (at (select {r: (count (first (quote (a (abs 5))))) w: v from: t}) 'r) -- [1 1 1 1]
-(at (select {r: (sum (first (quote (a (eval 5))))) w: v from: t}) 'r) -- [a a a a]
+(select {r: (sum (first (quote (a (eval 5))))) w: v from: t}) !- type
 (at (select {r: (sum (first (quote (a (abs 5))))) w: v from: t}) 'r) -- [a a a a]
 (at (select {r: (count (type (fn [] (eval 5)))) w: v from: t}) 'r) -- [1 1 1 1]
 (at (select {r: (count (type (fn [] (abs 5)))) w: v from: t}) 'r) -- [1 1 1 1]
