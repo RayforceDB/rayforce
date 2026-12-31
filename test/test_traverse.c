@@ -7600,6 +7600,183 @@ static test_result_t test_dijkstra_hop_bound_oom(void) {
 }
 #undef HB_TABLE_ALLOCS
 
+/* The per-node loops of dfs, topsort, dijkstra, astar and cluster_coeff
+ * poll for a cancel by the work done (#3525), not at every node: an armed
+ * --query-time read the clock at each.  On a star smaller than
+ * RAY_CANCEL_ROWS nodes and edges each makes one poll, at its first node, so
+ * a cancel at the second poll never fires and the answer is the normal one;
+ * a cancel at the first, or one raised before the call, gives `cancel`.  On
+ * a star larger than that the second poll comes part-way and gives `cancel`
+ * with no block left behind. */
+#define PB_ALGOS 5
+static ray_t* pb_run(int algo, ray_rel_t* rel, ray_t* np, int64_t n) {
+    ray_graph_t* g = ray_graph_new(NULL);
+    if (!g) return NULL;
+    ray_op_t* op = NULL;
+    switch (algo) {
+    case 0: op = ray_dfs(g, ray_const_i64(g, 0), rel, 255); break;
+    case 1: op = ray_topsort(g, rel); break;
+    case 2: op = ray_dijkstra(g, ray_const_i64(g, 0), NULL, rel, "weight", 255); break;
+    case 3: op = ray_astar(g, ray_const_i64(g, 0), ray_const_i64(g, n - 1), rel,
+                           "weight", "lat", "lon", np, 255); break;
+    default: op = ray_cluster_coeff(g, rel); break;
+    }
+    ray_t* r = op ? ray_execute(g, op) : NULL;
+    ray_graph_free(g);
+    return r;
+}
+
+static test_result_t test_graph_node_loops_poll_by_work(void) {
+#ifndef DEBUG
+    SKIP("the cancel-at-poll seam is DEBUG only");
+#else
+    static const char* names[PB_ALGOS] = { "dfs", "topsort", "dijkstra", "astar", "cluster_coeff" };
+    ray_heap_init();
+    (void)ray_sym_init();
+    const int64_t sizes[2] = { 1000, 2 * RAY_CANCEL_ROWS + 1 };
+    for (int big = 0; big < 2; big++) {
+        int64_t n = sizes[big], m = n - 1;
+        int64_t* se = malloc((size_t)m * sizeof(int64_t));
+        int64_t* de = malloc((size_t)m * sizeof(int64_t));
+        double*  wt = malloc((size_t)m * sizeof(double));
+        TEST_ASSERT_TRUE(se && de && wt);
+        for (int64_t i = 0; i < m; i++) { se[i] = 0; de[i] = i + 1; wt[i] = 1.0; }
+        ray_t* edges;
+        ray_rel_t* rel = make_weighted_rel(se, de, wt, m, n, &edges);
+        free(se); free(de); free(wt);
+        TEST_ASSERT_NOT_NULL(rel);
+        ray_t* nv = ray_vec_new(RAY_I64, n);
+        ray_t* lat = ray_vec_new(RAY_F64, n);
+        ray_t* lon = ray_vec_new(RAY_F64, n);
+        for (int64_t i = 0; i < n; i++) {
+            ((int64_t*)ray_data(nv))[i] = i;
+            ((double*)ray_data(lat))[i] = 0.0;
+            ((double*)ray_data(lon))[i] = 0.0;
+        }
+        nv->len = lat->len = lon->len = n;
+        ray_t* np = ray_table_new(3);
+        np = ray_table_add_col(np, ray_sym_intern("_node", 5), nv); ray_release(nv);
+        np = ray_table_add_col(np, ray_sym_intern("lat", 3), lat); ray_release(lat);
+        np = ray_table_add_col(np, ray_sym_intern("lon", 3), lon); ray_release(lon);
+
+        for (int a = 0; a < PB_ALGOS; a++) {
+            /* 0: cancel raised before the call; 1, 2: at that poll */
+            for (uint32_t at = 0; at <= 2; at++) {
+                ray_heap_gc();
+                ray_mem_stats_t st0; ray_mem_stats(&st0);
+                if (at == 0) ray_request_interrupt();
+                else ray_test_cancel_at_poll(at);
+                ray_t* r = pb_run(a, rel, np, n);
+                ray_test_cancel_at_poll(0);
+                bool interrupted = ray_interrupted();
+                ray_clear_interrupt();
+                TEST_ASSERT_FMT(r != NULL, "%s n=%lld at=%u: no result",
+                                names[a], (long long)n, at);
+                if (!big && at == 2) {
+                    bool ok = !RAY_IS_ERR(r) && ray_table_nrows(r) == n;
+                    if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r);
+                    TEST_ASSERT_FMT(!interrupted, "%s n=%lld: a second poll",
+                                    names[a], (long long)n);
+                    TEST_ASSERT_FMT(ok, "%s n=%lld: not %lld rows",
+                                    names[a], (long long)n, (long long)n);
+                    continue;
+                }
+                bool is_cancel = RAY_IS_ERR(r) && strcmp(ray_err_code(r), "cancel") == 0;
+                if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r);
+                TEST_ASSERT_FMT(interrupted && is_cancel, "%s n=%lld, cancel at poll %u: no cancel",
+                                names[a], (long long)n, at);
+                ray_heap_gc();
+                ray_mem_stats_t st; ray_mem_stats(&st);
+                int64_t live = ((int64_t)st.alloc_count - (int64_t)st.free_count) -
+                               ((int64_t)st0.alloc_count - (int64_t)st0.free_count);
+                TEST_ASSERT_FMT(live <= 0, "%s n=%lld, cancel at poll %u: %lld blocks left",
+                                names[a], (long long)n, at, (long long)live);
+            }
+        }
+        ray_release(np);
+        ray_rel_free(rel);
+        ray_release(edges);
+    }
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+#endif
+}
+#undef PB_ALGOS
+
+/* cluster_coeff walks the edges of each neighbour of a node, O(deg^2) work
+ * per node on a dense graph, and dijkstra with a target searches through
+ * dijk_route: both pay for that work and poll by it (#3525).  A complete
+ * digraph of 150 nodes has 22350 edges and 3.3M neighbour-edge visits, so
+ * a cancel at the second poll stops cluster_coeff; on a star of
+ * 2 * RAY_CANCEL_ROWS + 1 nodes dijkstra to the last leaf polls again after
+ * the hub's edges. */
+static test_result_t test_graph_dense_cluster_and_route_poll(void) {
+#ifndef DEBUG
+    SKIP("the cancel-at-poll seam is DEBUG only");
+#else
+    ray_heap_init();
+    (void)ray_sym_init();
+    for (int which = 0; which < 2; which++) {
+        int64_t n = which == 0 ? 150 : 2 * RAY_CANCEL_ROWS + 1;
+        int64_t m = which == 0 ? n * (n - 1) : n - 1;
+        int64_t* se = malloc((size_t)m * sizeof(int64_t));
+        int64_t* de = malloc((size_t)m * sizeof(int64_t));
+        double*  wt = malloc((size_t)m * sizeof(double));
+        TEST_ASSERT_TRUE(se && de && wt);
+        int64_t k = 0;
+        if (which == 0) {
+            for (int64_t a = 0; a < n; a++)
+                for (int64_t b = 0; b < n; b++)
+                    if (a != b) { se[k] = a; de[k] = b; wt[k] = 1.0; k++; }
+        } else {
+            for (int64_t i = 0; i < m; i++) { se[i] = 0; de[i] = i + 1; wt[i] = 1.0; }
+        }
+        ray_t* edges;
+        ray_rel_t* rel = make_weighted_rel(se, de, wt, m, n, &edges);
+        free(se); free(de); free(wt);
+        TEST_ASSERT_NOT_NULL(rel);
+        for (uint32_t at = 0; at <= 2; at++) {
+            ray_heap_gc();
+            ray_mem_stats_t st0; ray_mem_stats(&st0);
+            if (at > 0) ray_test_cancel_at_poll(at);
+            ray_graph_t* g = ray_graph_new(NULL);
+            TEST_ASSERT_NOT_NULL(g);
+            ray_op_t* op = which == 0
+                ? ray_cluster_coeff(g, rel)
+                : ray_dijkstra(g, ray_const_i64(g, 0), ray_const_i64(g, n - 1), rel, "weight", 255);
+            ray_t* r = op ? ray_execute(g, op) : NULL;
+            ray_graph_free(g);
+            ray_test_cancel_at_poll(0);
+            bool interrupted = ray_interrupted();
+            ray_clear_interrupt();
+            TEST_ASSERT_FMT(r != NULL, "case %d at=%u: no result", which, at);
+            bool is_cancel = RAY_IS_ERR(r) && strcmp(ray_err_code(r), "cancel") == 0;
+            int64_t rows = RAY_IS_ERR(r) ? -1 : ray_table_nrows(r);
+            if (RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r);
+            if (at == 0) {
+                TEST_ASSERT_FMT(!interrupted && rows == (which == 0 ? n : 2),
+                                "case %d: %lld rows", which, (long long)rows);
+                continue;
+            }
+            TEST_ASSERT_FMT(interrupted && is_cancel, "case %d, cancel at poll %u: no cancel",
+                            which, at);
+            ray_heap_gc();
+            ray_mem_stats_t st; ray_mem_stats(&st);
+            int64_t live = ((int64_t)st.alloc_count - (int64_t)st.free_count) -
+                           ((int64_t)st0.alloc_count - (int64_t)st0.free_count);
+            TEST_ASSERT_FMT(live <= 0, "case %d, cancel at poll %u: %lld blocks left",
+                            which, at, (long long)live);
+        }
+        ray_rel_free(rel);
+        ray_release(edges);
+    }
+    ray_sym_destroy();
+    ray_heap_destroy();
+    PASS();
+#endif
+}
+
 /* --------------------------------------------------------------------------
  * Hop-bounded A* (#3517): the cheapest route to the target that fits
  * max_depth.  A* keeps one cost per node as Dijkstra did before #3472; a
@@ -8070,6 +8247,8 @@ const test_entry_t traverse_entries[] = {
     { "traverse/dijkstra_hop_bound_oracle",   test_dijkstra_hop_bound_oracle,      NULL, NULL },
     { "traverse/dijkstra_hop_bound_cancel",   test_dijkstra_hop_bound_cancel,      NULL, NULL },
     { "traverse/dijkstra_hop_bound_oom",      test_dijkstra_hop_bound_oom,         NULL, NULL },
+    { "traverse/graph_node_loops_poll_by_work", test_graph_node_loops_poll_by_work, NULL, NULL },
+    { "traverse/graph_dense_cluster_and_route_poll", test_graph_dense_cluster_and_route_poll, NULL, NULL },
     { "traverse/astar_hop_bound_issue",       test_astar_hop_bound_issue,          NULL, NULL },
     { "traverse/astar_hop_bound_tie",         test_astar_hop_bound_tie,            NULL, NULL },
     { "traverse/astar_hop_bound_oracle",      test_astar_hop_bound_oracle,         NULL, NULL },
