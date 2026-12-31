@@ -7223,7 +7223,8 @@ static ray_t* hb_run(ray_rel_t* rel, int64_t src, int64_t dst, uint8_t max_depth
     if (!g) return NULL;
     ray_op_t* s = ray_const_i64(g, src);
     ray_op_t* d = dst >= 0 ? ray_const_i64(g, dst) : NULL;
-    ray_op_t* op = ray_dijkstra(g, s, d, rel, "weight", max_depth);
+    /* a failed allocation of the target would make a call without one */
+    ray_op_t* op = dst < 0 || d ? ray_dijkstra(g, s, d, rel, "weight", max_depth) : NULL;
     ray_t* r = op ? ray_execute(g, op) : NULL;
     ray_graph_free(g);
     return r;
@@ -7282,9 +7283,8 @@ static test_result_t test_dijkstra_hop_bound_issue(void) {
 /* Target mode where the bound only limits how far the search reaches:
  * 0->1 (1), 1->2 (1), 0->3 (5), 3->4 (1), 2->5 (1), target 3, bound 2.
  * Node 2 sits at the bound with an edge to unreached 5, so the layered
- * search answers.  The target's row is the bounded answer (5.0, depth 1);
- * the other rows are then every node within the bound, so 4 is there at
- * 6.0 (the search used to stop at 3 without it) and 5 is not. */
+ * search answers.  The result is the route to the target, 0 then 3, at
+ * the bounded cost (5.0, depth 1), and no other node (#3480). */
 static test_result_t test_dijkstra_hop_bound_target_rows(void) {
     ray_heap_init();
     (void)ray_sym_init();
@@ -7296,21 +7296,45 @@ static test_result_t test_dijkstra_hop_bound_target_rows(void) {
     TEST_ASSERT_NOT_NULL(rel);
     ray_t* r = hb_run(rel, 0, 3, 2);
     TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "no table");
-    double d3 = 0, d4 = 0, d5 = 0; int64_t h3 = -1, h4 = -1, h5 = -1;
-    bool f3 = hb_row(r, 3, &d3, &h3), f4 = hb_row(r, 4, &d4, &h4), f5 = hb_row(r, 5, &d5, &h5);
+    double d0 = -1, d3 = 0; int64_t h0 = -1, h3 = -1;
+    bool f0 = hb_row(r, 0, &d0, &h0), f3 = hb_row(r, 3, &d3, &h3);
     int64_t rows = ray_table_nrows(r);
+    int64_t first = ((int64_t*)ray_data(ray_table_get_col(r, ray_sym_intern("_node", 5))))[0];
     ray_release(r);
     ray_rel_free(rel);
     ray_release(edges);
+    TEST_ASSERT_FMT(rows == 2 && first == 0, "%lld rows from node %lld; want 2 from 0",
+                    (long long)rows, (long long)first);
+    TEST_ASSERT_FMT(f0 && d0 == 0.0 && h0 == 0, "source %s at %g, depth %lld",
+                    f0 ? "found" : "missing", d0, (long long)h0);
     TEST_ASSERT_FMT(f3 && d3 == 5.0 && h3 == 1, "target 3 %s at %g, depth %lld; want 5, depth 1",
                     f3 ? "found" : "missing", d3, (long long)h3);
-    TEST_ASSERT_FMT(f4 && d4 == 6.0 && h4 == 2, "node 4 %s at %g, depth %lld; want 6, depth 2",
-                    f4 ? "found" : "missing", d4, (long long)h4);
-    TEST_ASSERT_FMT(!f5 && rows == 5, "node 5 %s, %lld rows; want it absent, 5 rows",
-                    f5 ? "found" : "absent", (long long)rows);
     ray_sym_destroy();
     ray_heap_destroy();
     PASS();
+}
+
+/* Check r is a route of m edges se/de/wt from src to t: src first at 0.0,
+ * t last, each step an edge whose weight is the step in _dist, _depth the
+ * position.  0: a route, else the row (1-based) that is not. */
+static int64_t hb_route_bad(ray_t* r, const int64_t* se, const int64_t* de,
+                            const double* wt, int64_t m, int64_t src, int64_t t) {
+    ray_t* nc = ray_table_get_col(r, ray_sym_intern("_node", 5));
+    ray_t* dc = ray_table_get_col(r, ray_sym_intern("_dist", 5));
+    ray_t* hc = ray_table_get_col(r, ray_sym_intern("_depth", 6));
+    if (!nc || !dc || !hc || nc->len < 1) return 1;
+    const int64_t* nd = (const int64_t*)ray_data(nc);
+    const double*  dd = (const double*)ray_data(dc);
+    const int64_t* hd = (const int64_t*)ray_data(hc);
+    int64_t len = nc->len;
+    if (nd[0] != src || dd[0] != 0.0 || hd[0] != 0) return 1;
+    for (int64_t i = 1; i < len; i++) {
+        bool step = false;
+        for (int64_t e = 0; e < m && !step; e++)
+            step = se[e] == nd[i - 1] && de[e] == nd[i] && dd[i - 1] + wt[e] == dd[i];
+        if (!step || hd[i] != i) return i + 1;
+    }
+    return nd[len - 1] == t ? 0 : len;
 }
 
 /* Random small graphs, zero weights, self loops and parallel edges,
@@ -7383,19 +7407,31 @@ static test_result_t test_dijkstra_hop_bound_oracle(void) {
             ray_release(r);
             TEST_ASSERT_FMT(rows == want_rows, "trial %d K=%d: %lld rows, want %lld",
                             trial, K, (long long)rows, (long long)want_rows);
+            /* target mode: the route to t, ending at its bounded cost in
+             * its fewest hops, or `range` when none fits (#3480) */
             for (int64_t t = 0; t < n; t++) {
                 r = hb_run(rel, src, t, (uint8_t)K);
+                bool want = best[t] < INFINITY;
+                if (!want) {
+                    bool range = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "range") == 0;
+                    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+                    TEST_ASSERT_FMT(range, "trial %d n=%lld src=%lld K=%d dst=%lld: no range error",
+                                    trial, (long long)n, (long long)src, K, (long long)t);
+                    checked++;
+                    continue;
+                }
                 TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "trial %d K=%d dst=%lld: no table",
                                 trial, K, (long long)t);
+                int64_t rows = ray_table_nrows(r);
                 double d = 0; int64_t h = -1;
                 bool found = hb_row(r, t, &d, &h);
-                bool want = best[t] < INFINITY;
+                int64_t bad = hb_route_bad(r, se, de, wt, m, src, t);
                 ray_release(r);
-                TEST_ASSERT_FMT(found == want && (!want || (d == best[t] && h == hops[t])),
-                                "trial %d n=%lld src=%lld K=%d dst=%lld: %s %g depth %lld, want %s %g depth %lld",
+                TEST_ASSERT_FMT(found && d == best[t] && h == hops[t] && rows == hops[t] + 1 && bad == 0,
+                                "trial %d n=%lld src=%lld K=%d dst=%lld: %s %g depth %lld in %lld rows (bad row %lld), want %g depth %lld",
                                 trial, (long long)n, (long long)src, K, (long long)t,
-                                found ? "at" : "missing", d, (long long)h, want ? "at" : "absent",
-                                best[t], (long long)hops[t]);
+                                found ? "at" : "missing", d, (long long)h, (long long)rows,
+                                (long long)bad, best[t], (long long)hops[t]);
                 checked++;
             }
         }
@@ -7412,26 +7448,38 @@ static test_result_t test_dijkstra_hop_bound_oracle(void) {
 #undef HB_MAXN
 
 /* A chain 0->1->...->n-1 of unit edges: under the default bound of 255 its
- * node 255 has an edge left, so the layered search answers. */
-static ray_rel_t* hb_chain(int64_t n, ray_t** edges) {
-    int64_t* se = malloc((size_t)(n - 1) * sizeof(int64_t));
-    int64_t* de = malloc((size_t)(n - 1) * sizeof(int64_t));
-    double*  wt = malloc((size_t)(n - 1) * sizeof(double));
+ * node 255 has an edge left, so the layered search answers.  shortcut adds
+ * 0->n-1 (1e6), the route to n-1 within the bound. */
+static ray_rel_t* hb_chain(int64_t n, bool shortcut, ray_t** edges) {
+    int64_t m = n - 1 + shortcut;
+    int64_t* se = malloc((size_t)m * sizeof(int64_t));
+    int64_t* de = malloc((size_t)m * sizeof(int64_t));
+    double*  wt = malloc((size_t)m * sizeof(double));
     for (int64_t i = 0; i < n - 1; i++) { se[i] = i; de[i] = i + 1; wt[i] = 1.0; }
-    ray_rel_t* rel = make_weighted_rel(se, de, wt, n - 1, n, edges);
+    if (shortcut) { se[n - 1] = 0; de[n - 1] = n - 1; wt[n - 1] = 1e6; }
+    ray_rel_t* rel = make_weighted_rel(se, de, wt, m, n, edges);
     free(se); free(de); free(wt);
     return rel;
 }
 
-static bool hb_chain_ok(ray_t* r) {
-    if (!r || RAY_IS_ERR(r) || ray_table_nrows(r) != 256) return false;
+/* The answer of a run on hb_chain(n): mode 0, no target: the 256 nodes
+ * within the bound; mode 1, target n-1 past the bound: `range`; mode 2,
+ * target n-1 with the shortcut: the route 0, n-1 (#3480). */
+static bool hb_chain_ok(ray_t* r, int mode, int64_t n) {
+    if (mode == 1) return r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "range") == 0;
+    if (!r || RAY_IS_ERR(r)) return false;
     double d; int64_t h;
+    if (mode == 2)
+        return ray_table_nrows(r) == 2 && hb_row(r, 0, &d, &h) && d == 0.0 && h == 0 &&
+               hb_row(r, n - 1, &d, &h) && d == 1e6 && h == 1;
+    if (ray_table_nrows(r) != 256) return false;
     return hb_row(r, 255, &d, &h) && d == 255.0 && h == 255 && !hb_row(r, 256, &d, &h);
 }
 
 /* The layered search polls for a cancel per layer: a cancel at each poll
  * in turn gives `cancel` and leaves no block behind; past the last one the
- * answer comes.  Both target modes. */
+ * answer comes.  Without a target, with one past the bound, and with one
+ * reached in the bound, whose layers are logged for its route. */
 static test_result_t test_dijkstra_hop_bound_cancel(void) {
 #ifndef DEBUG
     SKIP("the cancel-at-poll seam is DEBUG only");
@@ -7439,10 +7487,10 @@ static test_result_t test_dijkstra_hop_bound_cancel(void) {
     ray_heap_init();
     (void)ray_sym_init();
     int64_t n = 20000;
-    ray_t* edges;
-    ray_rel_t* rel = hb_chain(n, &edges);
-    TEST_ASSERT_NOT_NULL(rel);
-    for (int mode = 0; mode < 2; mode++) {
+    for (int mode = 0; mode < 3; mode++) {
+        ray_t* edges;
+        ray_rel_t* rel = hb_chain(n, mode == 2, &edges);
+        TEST_ASSERT_NOT_NULL(rel);
         int64_t dst = mode == 0 ? -1 : n - 1;
         uint32_t k = 1;
         for (;; k++) {
@@ -7455,7 +7503,7 @@ static test_result_t test_dijkstra_hop_bound_cancel(void) {
             bool interrupted = ray_interrupted();
             ray_clear_interrupt();
             if (!interrupted) {
-                bool ok = hb_chain_ok(r);
+                bool ok = hb_chain_ok(r, mode, n);
                 if (r && !RAY_IS_ERR(r)) ray_release(r); else if (r) ray_error_free(r);
                 TEST_ASSERT_FMT(ok, "mode %d: wrong answer after %u cancelled runs", mode, k - 1);
                 break;
@@ -7472,9 +7520,9 @@ static test_result_t test_dijkstra_hop_bound_cancel(void) {
         }
         /* a layer per hop, and the reset before them */
         TEST_ASSERT_FMT(k > 255, "mode %d: only %u polls", mode, k - 1);
+        ray_rel_free(rel);
+        ray_release(edges);
     }
-    ray_rel_free(rel);
-    ray_release(edges);
     ray_sym_destroy();
     ray_heap_destroy();
     PASS();
@@ -7497,10 +7545,10 @@ static test_result_t test_dijkstra_hop_bound_oom(void) {
     /* 16 * (n + 1) bytes of heap nearly fill a buddy block, so the layered
      * search's next[] needs an allocation of its own */
     int64_t n = 32000;
-    ray_t* edges;
-    ray_rel_t* rel = hb_chain(n, &edges);
-    TEST_ASSERT_NOT_NULL(rel);
-    for (int mode = 0; mode < 2; mode++) {
+    for (int mode = 0; mode < 3; mode++) {
+        ray_t* edges;
+        ray_rel_t* rel = hb_chain(n, mode == 2, &edges);
+        TEST_ASSERT_NOT_NULL(rel);
         int64_t dst = mode == 0 ? -1 : n - 1;
         /* the allocations of an uncancelled run */
         const int64_t far = (int64_t)1 << 40;
@@ -7508,8 +7556,8 @@ static test_result_t test_dijkstra_hop_bound_oom(void) {
         ray_t* r = hb_run(rel, 0, dst, 255);
         int64_t total = far - ray_alloc_fail_armed_for_test();
         ray_alloc_fail_set_for_test(0, 0);
-        TEST_ASSERT_FMT(hb_chain_ok(r), "mode %d: wrong answer", mode);
-        ray_release(r);
+        TEST_ASSERT_FMT(hb_chain_ok(r, mode, n), "mode %d: wrong answer", mode);
+        if (r && RAY_IS_ERR(r)) ray_error_free(r); else ray_release(r);
         int64_t ooms = 0;
         for (int64_t nth = 1; nth <= total; nth++) {
             ray_heap_gc();
@@ -7518,7 +7566,7 @@ static test_result_t test_dijkstra_hop_bound_oom(void) {
             r = hb_run(rel, 0, dst, 255);
             bool fired = ray_alloc_fail_armed_for_test() == 0;
             ray_alloc_fail_set_for_test(0, 0);
-            bool ok = hb_chain_ok(r);
+            bool ok = hb_chain_ok(r, mode, n);
             bool oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
             if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
             ray_heap_gc();
@@ -7537,9 +7585,9 @@ static test_result_t test_dijkstra_hop_bound_oom(void) {
         }
         TEST_ASSERT_FMT(ooms > HB_TABLE_ALLOCS, "mode %d: %lld failures reached the search",
                         mode, (long long)ooms);
+        ray_rel_free(rel);
+        ray_release(edges);
     }
-    ray_rel_free(rel);
-    ray_release(edges);
     ray_sym_destroy();
     ray_heap_destroy();
     PASS();

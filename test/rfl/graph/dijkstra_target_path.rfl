@@ -1,0 +1,64 @@
+;; .graph.dijkstra with a target returns the cheapest route to it within
+;; max-depth, from src to dst in order, and raises range when there is
+;; none, as .graph.shortest-path does (#3480).  _dist is the cost along the
+;; route, _depth the hops along it.
+
+(set M (fn [f] (try (do (f) "no error") (fn [e] (at e 'msg)))))
+(set Build (fn [s d w] (.graph.build (table [src dst w] (list s d w)) 'src 'dst 'w)))
+
+;; a star: the target's route, not every node settled before it
+(set G (Build [0 0 0] [1 2 3] [5.0 1.0 1.0]))
+(at (.graph.dijkstra G 0 1) '_node)                -- [0 1]
+(at (.graph.dijkstra G 0 1) '_dist)                -- [0.0 5.0]
+(at (.graph.dijkstra G 0 1) '_depth)               -- [0 1]
+(count (.graph.dijkstra G 0))                      -- 4
+
+;; a detour: the route through 1, never a frontier cost
+(set H (Build [0 0 1] [1 2 2] [1.0 10.0 1.0]))
+(at (.graph.dijkstra H 0 2) '_node)                -- [0 1 2]
+(at (.graph.dijkstra H 0 2) '_dist)                -- [0.0 1.0 2.0]
+(at (.graph.dijkstra H 0 2) '_depth)               -- [0 1 2]
+(at (.graph.dijkstra H 0 1) '_node)                -- [0 1]
+(at (.graph.dijkstra H 0 1) '_dist)                -- [0.0 1.0]
+;; dst = src: the source alone
+(at (.graph.dijkstra H 2 2) '_node)                -- [2]
+(at (.graph.dijkstra H 2 2) '_dist)                -- [0.0]
+
+;; no path: range, naming src, dst and max-depth
+(.graph.dijkstra H 2 0)                            !- range
+(M (fn [] (.graph.dijkstra H 2 0)))                -- "graph.dijkstra: no path from 2 to 0 within max-depth 255"
+(.graph.dijkstra G 1 0)                            !- range
+
+;; a path longer than max-depth: range
+(set Chain (fn [k] (Build (til k) (+ 1 (til k)) (take 1.0 k))))
+(.graph.dijkstra (Chain 400) 0 300)                !- range
+(M (fn [] (.graph.dijkstra (Chain 400) 0 300)))    -- "graph.dijkstra: no path from 0 to 300 within max-depth 255"
+(M (fn [] (.graph.dijkstra (Chain 400) 0 3 2)))    -- "graph.dijkstra: no path from 0 to 3 within max-depth 2"
+(count (.graph.dijkstra (Chain 400) 0 255))        -- 256
+(last (at (.graph.dijkstra (Chain 400) 0 255) '_dist))  -- 255.0
+(at (.graph.dijkstra (Chain 400) 0 3 3) '_node)    -- [0 1 2 3]
+
+;; the hop bound (#3472): 0->1 (1), 0->2 (5), 1->2 (1), 2->3 (1), 0->3 (10).
+;; Within 2 hops the route to 3 goes through 2 at 5.0, the state that
+;; reaches 3 at 6.0, not 2's cheaper state of 2 hops.
+(set B (Build [0 0 1 2 0] [1 2 2 3 3] [1.0 5.0 1.0 1.0 10.0]))
+(at (.graph.dijkstra B 0 3 2) '_node)              -- [0 2 3]
+(at (.graph.dijkstra B 0 3 2) '_dist)              -- [0.0 5.0 6.0]
+(at (.graph.dijkstra B 0 3 2) '_depth)             -- [0 1 2]
+(at (.graph.dijkstra B 0 3 3) '_node)              -- [0 1 2 3]
+(at (.graph.dijkstra B 0 3 3) '_dist)              -- [0.0 1.0 2.0 3.0]
+(at (.graph.dijkstra B 0 3 1) '_node)              -- [0 3]
+(at (.graph.dijkstra B 0 3 1) '_dist)              -- [0.0 10.0]
+(at (.graph.dijkstra B 0 2 1) '_dist)              -- [0.0 5.0]
+(.graph.dijkstra (Build [0 0 1 2] [1 2 2 3] [1.0 5.0 1.0 1.0]) 0 3 1)  !- range
+
+;; the default bound of 255 (#3472): 0->1 (1), 1->2 (1), 0->2 (5), 254 unit
+;; edges 2->3->...->256 and 0->256 (300).  The route to 256 in 255 hops
+;; takes 0->2 at 5.0, and costs 259.0.
+(set S (concat [0 1 0] (concat (+ 2 (til 254)) 0)))
+(set D (concat [1 2 2] (concat (+ 3 (til 254)) 256)))
+(set W (concat [1.0 1.0 5.0] (concat (take 1.0 254) 300.0)))
+(set P (.graph.dijkstra (Build S D W) 0 256))
+(at P '_node)                                      -- (concat [0] (+ 2 (til 255)))
+(at P '_dist)                                      -- (concat [0.0] (+ 5.0 (til 255)))
+(at P '_depth)                                     -- (til 256)
