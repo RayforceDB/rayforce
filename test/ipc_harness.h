@@ -217,11 +217,16 @@ static inline void serve_stop(const char* dir) {
     if (system(ray_test_tmp(cmd)) != 0) { /* gone either way: --stop failing leaves it to the watchdog */ }
 }
 
+/* Connect, retrying only while nothing listens on the port yet (REFUSED, 5 s
+ * at most).  Any other failure is returned as it is: a timeout means the TCP
+ * connect succeeded and the server has that connection, so another attempt
+ * would leave one behind for it to open and close (#3533).  The handshake
+ * waits as long as send_str does, for a server busy evaluating. */
 static inline int64_t connect_retry(uint16_t port) {
-    int64_t h = -1;
-    for (int i = 0; i < 100 && h < 0; i++) {
-        h = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 1000);
-        if (h < 0) ray_test_sleep_ms(50);
+    int64_t h = RAY_IPC_ERR_REFUSED;
+    for (int i = 0; i < 100 && h == RAY_IPC_ERR_REFUSED; i++) {
+        h = ray_ipc_connect("127.0.0.1", port, NULL, NULL, 20000);
+        if (h == RAY_IPC_ERR_REFUSED) ray_test_sleep_ms(50);
     }
     return h;
 }

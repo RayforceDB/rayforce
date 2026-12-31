@@ -8648,6 +8648,9 @@ static test_result_t close_in_hook_client(uint16_t port) {
 static test_result_t close_in_hook_server(uint16_t port) {
     int64_t hc = connect_retry(port);
     TEST_ASSERT_TRUE(hc >= 0);
+    /* the server has seen the earlier clients go: a close of theirs that
+     * lands after the hook is set would be counted as this step's (#3533) */
+    TEST_ASSERT_EQ_I(hk_wait(hc, "(count (.ipc.handles))", 1), 1);
     /* its own handle; a send on it finds the client gone */
     TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set C 0) (set .ipc.on.close (fn [h] (set C (+ C 1)) (.ipc.close h)"
                                  " (try (.ipc.send h \"1\" 5000) (fn [e] 0)))) 1)"), 1);
@@ -8656,6 +8659,9 @@ static test_result_t close_in_hook_server(uint16_t port) {
     /* the other client's */
     TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set C 0) (set K (.ipc.handle)) (set .ipc.on.close (fn [h] (set C (+ C 1))"
                                  " (map (fn [k] (if (== k K) 0 (do (.ipc.close k) 0))) (at (.ipc.handles) 'handle)))) 1)"), 1);
+    /* a server busy past the handshake's first second: connect_retry waits
+     * for it, and leaves no abandoned connection whose close C counts (#3533) */
+    hk_post(hc, "(.sys.exec \"sleep 1.5\")");
     int64_t a = connect_retry(port), b = connect_retry(port);
     ray_ipc_close(a);
     TEST_ASSERT_EQ_I(hk_wait(hc, "C", 2), 2);
