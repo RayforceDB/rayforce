@@ -1374,17 +1374,27 @@ static ray_t* map_walk(ray_t* fn, ray_t* val, ray_t* coll, int64_t i, int64_t en
  * Only numeric, temporal and boolean vectors: a SYM, STR or GUID answer
  * carries a domain, a pool or an identity the walk's cells do not.  The
  * body's names must be the globals they are checked as: not bound by a
- * `let` in a frame on the scope stack, not in a closure (a captured local
- * may shadow a builtin's name) and not in a lambda made by a query (query
- * text, where a name may be a column).  While a query runs, the run calls
- * f as the walk calls it, so a name in the body stands for the same value
- * in both, and the checks above take any disagreement to the walk.  Not
+ * `let` in a frame on the scope stack, and not a key of f's closure (a
+ * captured local may shadow a builtin's name).  A lambda made in a query
+ * (query text) captures every column it sees, read or not: its body can
+ * still qualify, since the body reads no name but its parameter and a
+ * call's head names none of the captures.  While a query runs, the run
+ * calls f as the walk calls it, so a name in the body stands for the same
+ * value in both, and the checks above take any disagreement to the walk.  Not
  * under the call profiler, which counts the calls.  Below MAP_WHOLE_MIN
  * elements the walk is cheaper: a run costs about as much as 8 to 9 element
  * calls (the first element's call and each vector op's fixed cost). */
 #define MAP_WHOLE_MIN 10
 
-static bool map_whole_expr(ray_t* e, int64_t param, int depth) {
+/* A closure's key named `name`: a capture the body's call would find
+ * before the global. */
+static bool map_whole_captured(ray_t* keys, int64_t name) {
+    for (int64_t k = 0; k < keys->len; k++)
+        if (ray_read_sym(ray_data(keys), k, RAY_SYM, keys->attrs) == name) return true;
+    return false;
+}
+
+static bool map_whole_expr(ray_t* e, int64_t param, ray_t* keys, int depth) {
     if (!e || depth > 32) return false;
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return true;   /* a symbol literal */
@@ -1395,6 +1405,7 @@ static bool map_whole_expr(ray_t* e, int64_t param, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || h->i64 == param) return false;
+    if (keys && map_whole_captured(keys, h->i64)) return false;
     ray_t* g = ray_env_get_global(h->i64);
     if (!g || !(g->attrs & RAY_FN_ATOMIC) || (g->attrs & (RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED)))
         return false;
@@ -1403,7 +1414,7 @@ static bool map_whole_expr(ray_t* e, int64_t param, int depth) {
     if (ray_env_get(h->i64) != g || ray_env_get_compiled(h->i64) != g) return false;
     if (!((g->type == RAY_UNARY && e->len == 2) || (g->type == RAY_BINARY && e->len == 3))) return false;
     for (int64_t i = 1; i < e->len; i++)
-        if (!map_whole_expr(es[i], param, depth + 1)) return false;
+        if (!map_whole_expr(es[i], param, keys, depth + 1)) return false;
     return true;
 }
 
@@ -1465,14 +1476,20 @@ static ray_t* map_whole(ray_t* fn, ray_t* coll, int64_t len) {
     case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_TIMESPAN: break;
     default: return NULL;
     }
-    if (LAMBDA_CLOSURE(fn) || LAMBDA_CAPQ(fn)) return NULL;
     if (ray_callprof_on()) return NULL;
+    ray_t* cap = LAMBDA_CLOSURE(fn);
+    ray_t* keys = NULL;
+    if (cap) {
+        if (cap->type != RAY_DICT) return NULL;
+        keys = ray_dict_keys(cap);
+        if (!keys || keys->type != RAY_SYM) return NULL;
+    }
     ray_t* params = LAMBDA_PARAMS(fn);
     ray_t* body = LAMBDA_BODY(fn);
     if (!params || params->type != RAY_SYM || params->len != 1) return NULL;
     if (!body || body->type != RAY_LIST || body->len != 1) return NULL;
     int64_t param = ray_read_sym(ray_data(params), 0, RAY_SYM, params->attrs);
-    if (!map_whole_expr(((ray_t**)ray_data(body))[0], param, 0)) return NULL;
+    if (!map_whole_expr(((ray_t**)ray_data(body))[0], param, keys, 0)) return NULL;
 
     if (WALK_CANCELLED(0)) return WALK_CANCEL_ERR();   /* the walk's first poll */
     int owned = 0;

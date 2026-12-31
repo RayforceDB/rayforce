@@ -1,0 +1,55 @@
+;; #3610: a lambda written in place inside a query is query text and
+;; captures every column it sees, but a body of element-wise builtins over
+;; its parameter still runs once per chunk (collection.c, map_whole), as
+;; the same lambda as a named global does, with the same answers.
+(set T_ql (table [v w d] (list (til 140000) (% (til 140000) 3) (+ (til 140000) 0.5))))
+(set inc_ql (fn [x] (+ x 1)))
+(set mul_ql (fn [x] (* x 2.5)))
+
+;; the same answers as the named helper: a plain output, an aggregate,
+;; under by:, in update, in where: and beside k:
+(at (select {r: (map (fn [x] (+ x 1)) v) from: T_ql}) 'r) -- (at (select {r: (map inc_ql v) from: T_ql}) 'r)
+(at (select {r: (min (map (fn [x] (+ x 1)) v)) from: T_ql}) 'r) -- [1]
+(at (select {r: (max (map (fn [x] (+ x 1)) v)) from: T_ql}) 'r) -- (at (select {r: (max (map inc_ql v)) from: T_ql}) 'r)
+(at (select {r: (sum (map (fn [x] (+ x 1)) v)) from: T_ql by: w}) 'r) -- (at (select {r: (sum (map inc_ql v)) from: T_ql by: w}) 'r)
+(at (update {r: (map (fn [x] (+ x 1)) v) from: T_ql}) 'r) -- (at (update {r: (map inc_ql v) from: T_ql}) 'r)
+(at (update {r: (map (fn [x] (* x 2.5)) d) from: T_ql}) 'r) -- (at (update {r: (map mul_ql d) from: T_ql}) 'r)
+(count (select {from: T_ql where: (> (map (fn [x] (+ x 1)) v) 70000)})) -- 70000
+(at (select {r: (map (fn [x] (+ x 1)) v) k: 7 from: T_ql}) 'r) -- (at (select {r: (map inc_ql v) k: 7 from: T_ql}) 'r)
+(distinct (at (select {r: (map (fn [x] (+ x 1)) v) k: 7 from: T_ql}) 'k)) -- [7]
+;; a parameter named like a column is the parameter
+(at (select {r: (map (fn [w] (- w 1)) v) from: T_ql}) 'r) -- (- (til 140000) 1)
+
+;; the chunked path: no element is boxed (the walk makes two allocations
+;; per element, 280,000 over these rows)
+(set a0_ql (at (.sys.mem) 'alloc-count))
+(set r_ql (at (select {r: (map (fn [x] (+ x 1)) v) from: T_ql}) 'r))
+(< (- (at (.sys.mem) 'alloc-count) a0_ql) 10000) -- true
+(set a0_ql (at (.sys.mem) 'alloc-count))
+(set r_ql (at (select {r: (sum (map (fn [x] (+ x 1)) v)) from: T_ql by: w}) 'r))
+(< (- (at (.sys.mem) 'alloc-count) a0_ql) 10000) -- true
+(set a0_ql (at (.sys.mem) 'alloc-count))
+(set r_ql (at (update {r: (map (fn [x] (* x 2.5)) d) from: T_ql}) 'r))
+(< (- (at (.sys.mem) 'alloc-count) a0_ql) 10000) -- true
+;; a body with a leading statement keeps the walk: the seam sees it
+(set a0_ql (at (.sys.mem) 'alloc-count))
+(set r_ql (at (select {r: (map (fn [x] x (+ x 1)) v) from: T_ql}) 'r))
+(> (- (at (.sys.mem) 'alloc-count) a0_ql) 140000) -- true
+
+;; one call per element still: a captured local named like a builtin and
+;; called in the body is the local, once per element
+(set t_ql (table [v w] (list (til 12) (% (til 12) 3))))
+(at ((fn [neg] (select {r: (map (fn [x] (neg x)) v) from: t_ql})) (fn [y] (* y (count y)))) 'r) -- (til 12)
+(at ((fn [] (let neg (fn [y] (* y (count y)))) (select {r: (map (fn [x] (neg x)) v) from: t_ql}))) 'r) -- (til 12)
+(at ((fn [] (let + (fn [a b] (* a (count a)))) (select {r: (map (fn [x] (+ x 1)) v) from: t_ql}))) 'r) -- (til 12)
+(set n_ql 0)
+(at ((fn [neg] (select {r: (map (fn [x] (neg x)) v) from: t_ql})) (fn [y] (set n_ql (+ n_ql 1)) y)) 'r) -- (til 12)
+n_ql -- 12
+;; a body that reads a column gets each element and the whole column
+(at (select {r: (map (fn [x] (+ x w)) v) from: t_ql}) 'r) -- (map (fn [x] (+ x (% (til 12) 3))) (til 12))
+;; a column named like the body's builtin: the builtin wins in head position
+(set tn_ql (table [neg v] (list (til 12) (til 12))))
+(at (select {r: (map (fn [x] (neg x)) v) from: tn_ql}) 'r) -- (neg (til 12))
+(at (select {r: (map (fn [v] (neg v)) v) from: tn_ql}) 'r) -- (neg (til 12))
+;; errors are the walk's
+(at (select {r: (map (fn [x] (+ x 'a)) v) from: t_ql}) 'r) !- type
