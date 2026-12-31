@@ -63775,13 +63775,18 @@ static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, un
  * let or a parameter binds is read as the kept rows too, as the select
  * reads it. */
 static _Thread_local bool g_row_globals_locals;
+/* Set while a keyless select reads an output's rebound globals at the kept
+ * rows (select_rebound_kept, #3574) to the table the outputs are evaluated
+ * over: a name an earlier output binds there is that output, not a global. */
+static _Thread_local ray_t* g_row_globals_scope;
 
 static ray_t* row_global_value(ray_t* e, ray_t* tbl) {
     ray_t* b = NULL;
     if (e->type == -RAY_SYM) {
         int64_t s = e->i64;
         if ((e->attrs & ATTR_QUOTED) || tbl_has_col(tbl, s) ||
-            (!g_row_globals_locals && ray_env_has_lexical_local(s))) return NULL;
+            (!g_row_globals_locals && ray_env_has_lexical_local(s)) ||
+            (RAY_UNLIKELY(g_row_globals_scope != NULL) && tbl_has_col(g_row_globals_scope, s))) return NULL;
         if (RAY_UNLIKELY(ray_sym_is_dotted(s))) {
             /* a member path of a global dict, as a plain global holding
              * the vector (#2786): the dict keeps it, so it is borrowed */
@@ -74422,6 +74427,140 @@ static int fallback_row_globals(ray_t* v, ray_t* tbl, fallback_vecs_t* b) {
         if (!full) { b->n = n; return n; }
     }
 }
+/* May a clause of the keyless select `dict` set a name one of its outputs
+ * reads, written or through a helper?  Then an output after it may read a
+ * global rebound to a vector as long as the table, which the plan, made
+ * before the effect, did not read as rows of the where: (#3574).  Asked
+ * only of a query whose scan found a call of no plain builtin (no
+ * SELECT_NO_USER_FN: a helper, set, eval); the clauses' writes are walked
+ * first, and a set of names too large to tell says yes. */
+static __attribute__((noinline, cold)) bool select_rebind_may(ray_t* dict) {
+    fx_names_t any = { .k = 0, .any = true };
+    fx_names_t writes = { .k = -1, .any = false };
+    if (!select_clauses_may_set(ray_dict_vals(dict), &any, &writes)) return false;
+    if (writes.any) return true;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return true;
+    const int64_t* rid = select_clause_ids();
+    fx_names_t reads = { .k = 0, .any = false };
+    for (int64_t i = 0; i < ray_dict_len(dict) && !reads.any; i++)
+        if (!select_clause_key(rid, sym_cell_runtime_id(keys, i)))
+            select_helper_reads(((ray_t**)ray_data(vals))[i], NULL, &reads, 0);
+    return reads.any || select_clauses_may_set(vals, &reads, &writes);
+}
+
+/* The output `expr` of a keyless select whose where: kept `sel` (`nrows`
+ * of the `pre` rows of `src`, the table before it), as it reads now: each
+ * vector as long as `src` that it reads as rows, as the fallback finds
+ * them (fallback_row_vec_text, fallback_row_globals: elementwise or by an
+ * aggregate, not whole), read at the kept rows from a private column of
+ * `*tblp`, the table the outputs are evaluated over.  An earlier output
+ * may have bound such a global after the plan was made, or the plan left
+ * it to the output's turn; the output reads it as the plan reads a vector
+ * bound before the query (#3574).  An if the plan leaves to its turn with
+ * its arms whole (if_kept_whole_if, if_kept_helper_if) stays as it is.
+ * A name an earlier output binds in `*tblp` is that output, not a global
+ * (g_row_globals_scope).  `*tblp` is replaced by the table with those
+ * columns.  NULL when it reads none, keeps no row, may set a name holding
+ * one itself, or reads fewer of them, or of any vector as long as `src`,
+ * than the output `kid` as written: the plan read the rest already, and no
+ * read is moved then. */
+/* The reads in `e` of the vectors vecs[0..n), as row_globals_subst finds
+ * them: outside lambda and let bodies; with no vecs, of every vector as
+ * long as `tbl` (row_global_value) or a column the plan put for one. */
+static int64_t row_globals_reads(ray_t* e, ray_t* tbl, ray_t* const* vecs, int n) {
+    /* and with no vecs, a private column of the evaluation table the plan
+     * put for a vector read as rows (fv_subst, select_fallback_row_vecs) */
+    if (!vecs && e && e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED) &&
+        (query_fv_private(e->i64) || query_hidden_is(e->i64, QH_SEG)) && g_row_globals_scope &&
+        tbl_has_col(g_row_globals_scope, e->i64)) return 1;
+    ray_t* b = e ? row_global_value(e, tbl) : NULL;
+    if (b) {
+        if (!vecs) return 1;
+        for (int i = 0; i < n; i++) if (vecs[i] == b) return 1;
+        return 0;
+    }
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 ||
+        select_alias_skip_form(((ray_t**)ray_data(e))[0])) return 0;
+    int64_t c = 0;
+    for (int64_t i = 1; i < e->len; i++) c += row_globals_reads(((ray_t**)ray_data(e))[i], tbl, vecs, n);
+    return c;
+}
+
+static __attribute__((noinline, cold)) ray_t* select_rebound_kept(ray_t* expr, int64_t kid, ray_t* src, ray_t** tblp,
+                                                                int64_t pre, int64_t nrows, ray_t* sel) {
+    if (!sel || !src || nrows <= 0 || pre == nrows || !expr || expr->type != RAY_LIST ||
+        ray_table_nrows(src) != pre || if_kept_helper_if(expr, src)) return NULL;
+    ray_rowsel_t* m = ray_rowsel_meta(sel);
+    if (m->nrows != pre || m->total_pass != nrows) return NULL;
+    ray_t* v = fallback_row_vec_text(expr, src);
+    if (!fallback_reads_row_vec(v, src, 0) || if_kept_whole_if(v, src)) { ray_release(v); return NULL; }
+    fallback_vecs_t rv = { 0 };
+    g_row_globals_static = true;
+    g_row_globals_scope = *tblp;
+    int n = fallback_row_globals(v, src, &rv);
+    g_row_globals_static = false;
+    /* every read at the output's turn: one the plan already read (folded
+     * before an earlier output rebound the name) leaves fewer in `expr`
+     * than written, and the output keeps the answer it gave.  Counted for
+     * every vector as long as the table, too: a name the plan folded
+     * away entirely, (sum W) with W rebound beside V, is not among the
+     * turn's vectors at all */
+    if (n > 0) {
+        ray_t* written = query_output_as_written(kid);
+        ray_t* w = written && written != expr ? fallback_row_vec_text(written, src) : NULL;
+        if (w && (row_globals_reads(w, src, rv.p, n) > row_globals_reads(v, src, rv.p, n) ||
+                  row_globals_reads(w, src, NULL, 0) > row_globals_reads(v, src, NULL, 0))) n = 0;
+        if (w) ray_release(w);
+    }
+    if (n <= 0) {
+        g_row_globals_scope = NULL;
+        ray_release(v); fallback_vecs_free(&rv);
+        return n < 0 ? ray_error("oom", NULL) : NULL;
+    }
+    /* an output that may set a name holding one of them reads it as
+     * written: one with an effect it cannot name, too */
+    bool sets = !query_text_effect_free(v);
+    if (sets) {
+        fx_names_t w = { .k = 0, .any = false };
+        select_clause_writes(v, &w, 0);
+        sets = w.any;
+        for (int j = 0; j < w.k && !sets; j++) {
+            ray_t* g = ray_env_get_global(w.n[j]);
+            for (int i = 0; i < n && !sets; i++) sets = g == rv.p[i];
+        }
+    }
+    if (sets) { g_row_globals_scope = NULL; ray_release(v); fallback_vecs_free(&rv); return NULL; }
+    ray_t* names_hdr = NULL;
+    int64_t* names = (int64_t*)scratch_alloc(&names_hdr, (size_t)n * sizeof(int64_t));
+    ray_t* t = *tblp;
+    ray_retain(t);
+    if (!names) { ray_release(t); t = ray_error("oom", NULL); }
+    /* private ids of kind 8, as select_fallback_row_vecs names its columns */
+    int64_t k = (int64_t)8 << 24;
+    for (int i = 0; i < n && !RAY_IS_ERR(t); i++) {
+        ray_retain(rv.p[i]);
+        ray_t* col = scalar_edge_keep_rows(rv.p[i], pre, sel);
+        if (!col || RAY_IS_ERR(col)) { ray_release(t); t = col ? col : ray_error("oom", NULL); break; }
+        while (tbl_has_col(t, ray_sym_private(k))) k++;
+        names[i] = ray_sym_private(k++);
+        t = select_fallback_bind_alias(t, names[i], col);
+        ray_release(col);
+        if (!t) t = ray_error("oom", NULL);
+    }
+    ray_t* r = RAY_IS_ERR(t) ? t : row_globals_subst(v, src, rv.p, names, n);
+    g_row_globals_scope = NULL;
+    scratch_free(names_hdr);
+    fallback_vecs_free(&rv);
+    ray_release(v);
+    if (RAY_IS_ERR(t)) return r;
+    if (!r || RAY_IS_ERR(r)) { ray_release(t); return r ? r : ray_error("oom", NULL); }
+    ray_release(*tblp);
+    *tblp = t;
+    return r;
+}
+
 static ray_t* closure_part_vec(ray_t* v, ray_t* tbl, const uint64_t* keep);
 
 static __attribute__((noinline, cold)) ray_t* select_fallback_row_vecs(ray_t* dict, ray_t* tbl, unsigned plan) {
@@ -83669,6 +83808,9 @@ static ray_t* select_parted_sorted(ray_t* dict, ray_t* tbl, unsigned plan) {
 typedef struct {
     ray_t* selection;   /* the WHERE selection kept past the graph that owns
                          * it: count(distinct) scatter or fallback first/last */
+    ray_t* rebind_src;  /* the table before a keyless where:, while an
+                         * output may read a vector an earlier one rebinds
+                         * (select_rebound_kept, #3574) */
     group_filter_t filter;
     emb_query_t exact_query;  /* borrowed by the KNN node until execution finishes */
     ray_t* by_syms;     /* by: rewritten into an owned symbol vector (a by-dict,
@@ -85869,6 +86011,7 @@ static ray_t* ray_select_impl(ray_t** args, int64_t n, unsigned plan) {
     if (own.deferred) ray_release(own.deferred);
     if (own.counted) ray_release(own.counted);
     if (own.helper_one) ray_release(own.helper_one);
+    if (RAY_UNLIKELY(own.rebind_src != NULL)) ray_release(own.rebind_src);
     for (int ci = 0; ci < own.n_rw; ci++) ray_release(own.rw[ci]);
     if (own.rw_hdr) scratch_free(own.rw_hdr);
     /* A dispatch a cancel landed before ran none of its tasks: a stage that
@@ -91973,6 +92116,8 @@ by_dict_done:
                  * mirroring the group-by path's materialize branch. */
                 int64_t rowif_pre_rows = where_expr && tbl && tbl->type == RAY_TABLE ? ray_table_nrows(tbl) : -1;
                 bool rowif_parted = rowif_pre_rows >= 0 && table_has_parted_columns(tbl);
+                /* outputs may read a global a clause rebinds (#3574) */
+                bool rebind_kept = false;
                 if (where_expr) {
                     root = ray_optimize(g, root);
                     /* Keep the final filter's selection over the original
@@ -91981,10 +92126,15 @@ by_dict_done:
                      * Leave effectful predicates on their existing route. */
                     struct ray_filter_capture capture = {0};
                     if (RAY_UNLIKELY(rowif_pre_rows > 1) &&
-                        (plan & SELECT_IF_KEPT_ROWS || select_edge_if_effect(dict) || select_if1_row_literal(dict, tbl, rowif_pre_rows)) &&
+                        ((rebind_kept = !by_expr && !(plan & SELECT_NO_USER_FN) && select_rebind_may(dict)) ||
+                         plan & SELECT_IF_KEPT_ROWS || select_edge_if_effect(dict) || select_if1_row_literal(dict, tbl, rowif_pre_rows)) &&
                         query_expr_effect_free(where_expr)) {
                         capture.filter = nearest_expr && root ? op_child(g, root, 0) : root;
                         g->filter_capture = &capture;
+                        if (rebind_kept && !own->rebind_src) {
+                            ray_retain(tbl);
+                            own->rebind_src = tbl;
+                        }
                     }
                     /* Gather only the columns the outputs read (#3539), as
                      * the keyless group fallback does: not under nearest:
@@ -92256,6 +92406,21 @@ by_dict_done:
                             scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return err;
                         }
                     }
+                    /* a global an earlier output rebound to the table's
+                     * rows, read at the rows the where: kept (#3574) */
+                    ray_t* rebound_expr = RAY_UNLIKELY(rebind_kept) && !marked
+                        ? select_rebound_kept(expr, kid, own->rebind_src, &tbl, rowif_pre_rows, nrows, own->selection)
+                        : NULL;
+                    if (RAY_UNLIKELY(rebound_expr && RAY_IS_ERR(rebound_expr))) {
+                        ray_release(result);
+                        if (nearest_handle_owned) ray_release(nearest_handle_owned);
+                        if (nearest_query_owned)  ray_free_raw(nearest_query_owned);
+                        ray_graph_free(g);
+                        if (tbl) ray_release(tbl);
+                        scratch_free(colops_hdr);
+                        scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return rebound_expr;
+                    }
+                    if (rebound_expr) expr = rebound_expr;
                     ray_t* count_expr = !marked ? count_capture_project(expr, kid, g->table) : NULL;
                     if (count_expr && !RAY_IS_ERR(count_expr)) expr = count_expr;
                     else if (count_expr) { rw_swallow(count_expr); count_expr = NULL; }
@@ -92878,6 +93043,7 @@ by_dict_done:
                     if (alias_expr && !RAY_IS_ERR(alias_expr)) ray_release(alias_expr);
                     if (count_expr) ray_release(count_expr);
                     if (arm_expr) ray_release(arm_expr);
+                    if (RAY_UNLIKELY(rebound_expr != NULL)) ray_release(rebound_expr);
                     if (late_do) ray_release(late_do);
                     g_query_source_table = prev_source;
                     g_rowif_pre_rows = prev_pre_rows;
