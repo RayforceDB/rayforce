@@ -1,0 +1,52 @@
+;; #3557. A keyless aggregate of a helper that only reads the rows, as an
+;; operand of row-valued arithmetic: the helper runs once over the kept
+;; columns and its atom stands for every kept row (#3365), as alone, in
+;; update and with a pure helper the planner writes in place.
+(set t (table [v] (list [1 2 3 4])))
+(set n 0)
+(set K (fn [x] (do (set n (+ n 1)) 5)))
+(set K2 (fn [x] 5))
+
+(set n 0)
+(at (select {r: (+ v (prod (K v))) from: t}) 'r) -- [626 627 628 629]
+n -- 1
+(at (select {r: (+ v (prod (K2 v))) from: t}) 'r) -- [626 627 628 629]
+(set n 0)
+(at (update {r: (+ v (prod (K v))) from: t}) 'r) -- [626 627 628 629]
+n -- 1
+
+(set n 0)
+(at (select {r: (+ v (sum (K v))) from: t}) 'r) -- [21 22 23 24]
+n -- 1
+(at (select {r: (+ v (sum (K2 v))) from: t}) 'r) -- [21 22 23 24]
+(set n 0)
+(at (update {r: (+ v (sum (K v))) from: t}) 'r) -- [21 22 23 24]
+n -- 1
+
+(set n 0)
+(at (select {r: (+ v (count (K v))) from: t}) 'r) -- [5 6 7 8]
+n -- 1
+(at (select {r: (+ v (count (K2 v))) from: t}) 'r) -- [5 6 7 8]
+(set n 0)
+(at (update {r: (+ v (count (K v))) from: t}) 'r) -- [5 6 7 8]
+n -- 1
+
+;; nested deeper in the arithmetic
+(set n 0)
+(at (select {r: (* v (+ 1 (sum (K v)))) from: t}) 'r) -- [21 42 63 84]
+n -- 1
+(at (select {r: (* v (+ 1 (sum (K2 v)))) from: t}) 'r) -- [21 42 63 84]
+
+;; where: the rows it keeps, one call even over none
+(set n 0)
+(at (select {r: (+ v (prod (K v))) from: t where: (> v 1)}) 'r) -- [127 128 129]
+n -- 1
+(at (select {r: (+ v (prod (K2 v))) from: t where: (> v 1)}) 'r) -- [127 128 129]
+(set n 0)
+(count (at (select {r: (+ v (prod (K v))) from: t where: (> v 9)}) 'r)) -- 0
+n -- 1
+
+;; an atom the aggregate does not admit is its type error, as alone
+(set S (fn [x] (do (set n (+ n 1)) 'a)))
+(select {r: (+ v (sum (S v))) from: t}) !- type
+(at (try (select {r: (+ v (sum (S v))) from: t}) (fn [e] e)) 'msg) -- (at (try (select {r: (+ 0 (sum (S v))) from: t}) (fn [e] e)) 'msg)

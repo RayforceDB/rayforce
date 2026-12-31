@@ -45814,10 +45814,14 @@ static ray_t* select_fallback_prereduce(ray_t* expr, void* vctx) {
         return prereduce_args(expr, c);
     ray_t* expanded = query_inline_helpers(expr, c->tbl);
     /* In (+ v (sum (E))) the sum reaches us alone, before the scatter. */
+    /* In (+ v (sum (K v))) a row-only helper runs once and its atom
+     * stands for every kept row, as alone and in update (#3365, #3557). */
     ray_t* v = !expanded || RAY_IS_ERR(expanded) ? expanded
              : c->output == SUM_OPERAND && (select_nullary_op(expanded, c->tbl) || select_opaque_reduction(expanded, c->tbl) ||
                                             select_mixed_helper_agg(expanded, c->tbl))
              ? eval_agg_whole_column(expanded, c->tbl, SUM_OPERAND)
+             : c->output == SUM_OPERAND && select_row_helper_agg(expanded, c->tbl)
+             ? select_row_helper_reduce(expanded, c->tbl, ray_table_nrows(c->tbl))
              : eval_whole_edge_skip(expanded, c->tbl);
     if (expanded && !RAY_IS_ERR(expanded)) ray_release(expanded);
     if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);

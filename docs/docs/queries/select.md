@@ -5551,6 +5551,16 @@ ran once, and its atom counted only once (`1`, and `(count (ST v))` with
 the helper explicitly: `(sum (map E1 v))` is `20` after four calls, and
 `(sum (map F v))` is `10`, on every route.
 
+The same holds when the aggregate is an operand of arithmetic that keeps a
+value per row, such as `(+ v (prod (K v)))`
+([#3557](https://github.com/RayforceDB/rayforce/issues/3557)). With `K`
+written `(fn [x] (do (set n (+ n 1)) 5))` and `v` = `[1 2 3 4]`, it gives
+`[626 627 628 629]` after one call, as `update` and the pure `(fn [x] 5)`
+do. `(+ v (sum (K v)))` gives `[21 22 23 24]`, and `(+ v (count (K v)))`
+gives `[5 6 7 8]`. Until 2026-12 the atom counted once there, giving
+`[6 7 8 9]`, `[6 7 8 9]` and `[2 3 4 5]`. To keep that answer, reduce the
+helper's value as one row: `(+ v (prod (enlist (K v))))`.
+
 A scalar that a helper the planner does not inline returns stands for every
 row too, here and under
 `by:`, where it stands for each row of the group: with `hq` giving the
