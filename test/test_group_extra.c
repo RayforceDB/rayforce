@@ -3256,6 +3256,7 @@ static test_result_t test_repeat_f64_failures(void) {
  * exits with. */
 enum { COLD_ANSWER = 10, COLD_LIMIT, COLD_ERROR, COLD_WRONG, COLD_NULL };
 
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
 /* The swept queries, by index: #3489's first, then #3496's, the last with an
  * `in` predicate.  pdI has n = 1 .. R and k = 1 for its first (R + 1) / 2
  * rows, 2 for the rest: [1 2 3] and [1 1 2] at R = 3. */
@@ -3284,7 +3285,6 @@ static void cold_expect(int q, int64_t rows, int64_t r[2], int* nr) {
     }
 }
 
-#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
 typedef struct { int q, kb, depth, rows, out; const char* dir; ray_t* res; } cold_arg_t;
 
 /* Its status for an error: limit, or the parser's own refusal of a deep
