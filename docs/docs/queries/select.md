@@ -145,10 +145,19 @@ vector, inline as `(+ (sum a) 1)` or `(+ (count a) (sum x))` or named as
 row, as a bare `(sum a)` gives, with or without `where:`
 ([#2793](https://github.com/RayforceDB/rayforce/issues/2793)). Arithmetic
 on the vector itself, `(+ a 1)`, or with another vector, `(+ (sum a) [1 2 3])`,
-can produce rows instead. So can a head that is not elementwise arithmetic,
-as in `(if (> (sum a) 3) 1 0)` or `(as 'F64 (sum a))`, and a select with a
-constant output such as `k: 5` beside the vector; under a `where:` such a
-select also reads `a` as the kept row's vector spread over its items. A
+produces rows instead, and `a` is then its cell on each of those rows. A
+head that is not elementwise arithmetic, as in `(if (> (sum a) 3) 1 0)` or
+`(as 'F64 (sum a))`, and a constant output such as `k: 5` read no rows:
+beside them `a` is still one cell, with or without `where:`. Beside an
+output that reads the rows, `a` is the cell on every row, whatever its
+length: `(select {c: v q: (first l) from: tl})` with `v` `[1 2 3 4]` and a
+first cell `[1 2 3]` is a `LIST` column holding `[1 2 3]` on each of the
+four rows, and `(last l)` with the cell `[7]` holds `[7]`, not `7`; a cell
+that is an atom, a string included, is that atom on each row. Earlier
+versions read the cell as the rows, which raised `ragged columns` when its
+length differed from the row count; `(raze (first l))` still gives those
+rows, beside `c: v` as beside `k: 7`, and raises `length` when the cell's
+length differs from the row count. A
 parameter or a `let` holding an atom, `z` in `(+ (count a) z)`, is one
 value as the literal `3` is; one holding a vector gives rows. Inside a
 function, an output named like a parameter or a `let`, `r: (+ (sum a) 1)`
