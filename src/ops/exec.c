@@ -5483,6 +5483,12 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                     }
                 }
             }
+            /* an argument that is itself a reduction gives one value */
+            uint16_t cop = child ? child->opcode : 0;
+            bool child_reduces = cop == OP_SUM || cop == OP_PROD || cop == OP_ALL || cop == OP_ANY ||
+                                 cop == OP_MIN || cop == OP_MAX || cop == OP_COUNT || cop == OP_AVG ||
+                                 cop == OP_FIRST || cop == OP_LAST || cop == OP_STDDEV ||
+                                 cop == OP_STDDEV_POP || cop == OP_VAR || cop == OP_VAR_POP;
             ray_t* input = exec_node(g, child);
             if (!input || RAY_IS_ERR(input)) return input;
             /* Compact lazy selection before reducing — filters may have
@@ -5518,8 +5524,14 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
              * vector cell, which select_nested_reduce does not fold)
              * reduces that value whole: it is no column, so where:'s
              * selection does not apply to it, even when the cell is as
-             * long as the table (#3531). */
-            if (!result) result = exec_reduction(OP_NESTED_SPREAD(op) ? NULL : g, op, input);
+             * long as the table (#3531).  The same holds wherever the
+             * argument is itself a reduction that gives a vector, as
+             * (count (first l)) inside arithmetic or beside a literal: that
+             * vector is the one kept cell, read whole (#3618). */
+            if (!result) {
+                bool cell = OP_NESTED_SPREAD(op) || (child_reduces && input->type >= 0);
+                result = exec_reduction(cell ? NULL : g, op, input);
+            }
             if (own_input) exec_release_tmp(g, input);
             return result;
         }
