@@ -44,8 +44,10 @@
 #include <stdlib.h>
 #include <string.h>
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
+#include <unistd.h>         /* sysconf: macOS takes whole stack pages only */
 #endif
 
 /* __RUNTIME is internal test plumbing; runtime API declarations come from
@@ -2196,7 +2198,11 @@ int compile_child_arith_nest_cold(int argc, char** argv) {
     if (ray_runtime_create(0, NULL) == NULL) return 122;
     pthread_attr_t attr; pthread_t worker;
     if (pthread_attr_init(&attr) != 0) return 123;
-    int rc = pthread_attr_setstacksize(&attr, (size_t)kb * 1024);
+    size_t bytes = (size_t)kb * 1024;
+    int rc = pthread_attr_setstacksize(&attr, bytes);
+    /* macOS takes only whole pages (16 KB on arm64): the next one up */
+    long page = sysconf(_SC_PAGESIZE);
+    if (rc == EINVAL && page > 0) rc = pthread_attr_setstacksize(&attr, (bytes + (size_t)page - 1) / (size_t)page * (size_t)page);
     if (!rc) rc = pthread_create(&worker, &attr, arith_cold_worker, &arg);
     pthread_attr_destroy(&attr);
     if (rc || pthread_join(worker, NULL) != 0) return 124;
