@@ -1,0 +1,80 @@
+;; #3588. Inside an aggregate's argument a quoted name is the symbol, also
+;; when the aggregate sits inside another call: as #3181 for a direct one.
+;; Each answer matches the select with the earlier output renamed to z.
+(set t (table [v] (list [1 2 3 4])))
+(at (select {b: (sum v) r: (type (first (eval 'b))) from: t}) 'r) -- ['sym]
+(at (select {b: (sum v) r: (type (first (eval 'b))) n: 7 from: t}) 'r) -- ['sym]
+(at (select {b: (sum v) r: (type (first (eval 'b))) n: v from: t}) 'r) -- ['sym 'sym 'sym 'sym]
+(at (select {b: (sum v) r: (type (first (eval 'b))) from: t where: (> v 2)}) 'r) -- ['sym]
+(at (select {b: (sum v) r: (type (first 'b)) from: t}) 'r) -- ['sym]
+(at (select {b: (sum v) r: (type (first 'b)) n: 7 from: t}) 'r) -- ['sym]
+(at (select {b: (sum v) r: (type (first (eval (quote b)))) n: 7 from: t}) 'r) -- ['sym]
+(at (select {b: (sum v) r: (type (last 'b)) from: t}) 'r) -- ['sym]
+(at (select {b: (sum v) r: (enlist (first (eval 'b))) from: t}) 'r) -- ['b]
+(at (select {b: (sum v) r: (enlist (first (eval 'b))) n: 7 from: t}) 'r) -- ['b]
+(at (select {b: (sum v) r: (enlist (max 'b)) from: t where: (> v 2)}) 'r) -- ['b]
+(try (select {b: (sum v) r: (+ 1 (first 'b)) from: t}) (fn [e] (at e 'code))) -- 'type
+(try (select {b: (sum v) r: (+ 1 (first 'b)) n: v from: t}) (fn [e] (at e 'code))) -- 'type
+
+;; A quoted count inside arithmetic counts the kept rows, as alone.
+(at (select {b: (sum v) r: (+ 0 (count 'b)) from: t}) 'r) -- [4]
+(at (select {b: (sum v) r: (+ 0 (count 'b)) n: 7 from: t}) 'r) -- [4]
+(at (select {b: (sum v) r: (+ 0 (count 'b)) n: v from: t}) 'r) -- [4 4 4 4]
+(at (select {b: (sum v) r: (+ 0 (count 'b)) from: t where: (> v 2)}) 'r) -- [2]
+(at (select {b: (sum v) r: (+ 0 (count (quote b))) n: 7 from: t}) 'r) -- [4]
+(at (select {b: (sum v) r: (+ 0 (count (eval 'b))) from: t}) 'r) -- [4]
+(at (select {b: (sum v) r: (+ 0 (count (eval 'b))) n: 7 from: t where: (> v 2)}) 'r) -- [2]
+(at (select {b: (sum v) r: (+ 0 (count 'b)) n: 7 from: t}) 'r) -- (at (select {z: (sum v) r: (+ 0 (count 'b)) n: 7 from: t}) 'r)
+(at (select {b: (sum v) r: (+ 0 (count 'b)) n: v from: t}) 'r) -- (at (select {z: (sum v) r: (+ 0 (count 'b)) n: v from: t}) 'r)
+
+;; A local of the output's name changes none of it.
+((fn [b] (at (select {b: (sum v) r: (type (first (eval 'b))) from: t}) 'r)) [7 8 9]) -- ['sym]
+((fn [b] (at (select {b: (sum v) r: (type (first 'b)) n: 7 from: t}) 'r)) 1000) -- ['sym]
+((fn [b] (at (select {b: (sum v) r: (enlist (first (eval 'b))) n: v from: t}) 'r)) [7 8 9]) -- ['b 'b 'b 'b]
+((fn [b] (at (select {b: (sum v) r: (+ 0 (count 'b)) from: t}) 'r)) [7 8 9]) -- [4]
+((fn [b] (at (select {b: (sum v) r: (+ 0 (count 'b)) n: 7 from: t}) 'r)) 1000) -- [4]
+((fn [b] (at (select {b: (sum v) r: (+ 0 (count 'b)) n: v from: t}) 'r)) [7 8 9]) -- [4 4 4 4]
+
+;; Outside every aggregate the quote still reads the earlier output.
+(at (select {b: (sum v) r: 'b from: t}) 'r) -- [10]
+(at (select {b: (sum v) r: 'b n: 7 from: t}) 'r) -- [10]
+(at (select {b: (sum v) r: (+ (first b) 1) from: t}) 'r) -- [11]
+(at (select {b: (sum v) r: (+ (first b) 1) n: 7 from: t}) 'r) -- [11]
+(at (select {b: (sum v) r: (+ 'b (count 'b)) from: t}) 'r) -- [14]
+(at (select {b: (sum v) r: (+ 'b (count 'b)) n: 7 from: t}) 'r) -- [14]
+(at (select {b: (sum v) r: (+ 'b (count 'b)) n: v from: t}) 'r) -- [14 14 14 14]
+(at (select {b: (sum v) r: (+ 'b (count 'b)) from: t where: (> v 2)}) 'r) -- [9]
+((fn [b] (at (select {b: (sum v) r: (+ 'b (count 'b)) n: 7 from: t}) 'r)) [7 8 9]) -- [14]
+
+;; A computed symbol and an earlier output that is no aggregate read it.
+(at (select {b: (sum v) r: (type (first (eval (as 'sym "b")))) n: 7 from: t}) 'r) -- ['i64]
+(at (select {b: 10 r: (type (first 'b)) from: t}) 'r) -- ['i64]
+(at (select {b: 10 r: (+ 0 (count 'b)) from: t}) 'r) -- [1 1 1 1]
+
+;; Each quote is read where it sits, also when the output quotes the name
+;; both inside and outside an aggregate.
+(at (select {b: (sum v) r: (list 'b (type (first 'b))) from: t}) 'r) -- (list [10] 'sym)
+(at (select {b: (sum v) r: (list 'b (type (first 'b))) n: 7 from: t}) 'r) -- (list [10] 'sym)
+(at (select {b: (sum v) r: (list 'b (type (first (eval 'b)))) from: t}) 'r) -- (list [10] 'sym)
+(at (select {b: (sum v) r: (list 'b (count 'b)) from: t}) 'r) -- (list [10] 4)
+(at (select {b: (sum v) r: (list 'b (count 'b)) n: 7 from: t where: (> v 2)}) 'r) -- (list [7] 2)
+((fn [b] (at (select {b: (sum v) r: (list 'b (type (first (eval 'b)))) n: 7 from: t}) 'r)) [7 8 9]) -- (list [10] 'sym)
+
+;; A quoted count outside arithmetic counts the kept rows too, beside an
+;; unquoted read of the output in the same call.
+(at (select {b: (sum v) r: (list (count 'b)) from: t}) 'r) -- (list 4)
+(at (select {b: (sum v) r: (list (count 'b)) n: 7 from: t where: (> v 2)}) 'r) -- (list 2)
+(at (select {b: (sum v) r: (enlist (count 'b)) from: t}) 'r) -- [4]
+(at (select {b: (sum v) r: (list (first b) (count 'b)) n: 7 from: t}) 'r) -- (list 10 4)
+(at (select {b: (sum v) r: (list (first b) (enlist (first (eval 'b)))) n: 7 from: t}) 'r) -- (list 10 ['b])
+
+;; Limitation: arithmetic that also aggregates the unquoted output, with no
+;; output reading the rows, still counts the quote as one value.
+(at (select {b: (sum v) r: (+ (first b) (count 'b)) from: t}) 'r) -- [11]
+(at (select {b: (sum v) r: (+ (first b) (count 'b)) n: v from: t}) 'r) -- [14 14 14 14]
+
+;; A sum of the quote nested in another call keeps the symbol, as the
+;; direct sum does (#3197).
+(at (select {b: (sum v) r: (enlist (sum 'b)) from: t}) 'r) -- ['b]
+(at (select {b: (sum v) r: (enlist (sum 'b)) n: 7 from: t}) 'r) -- ['b]
+(at (select {b: (sum v) r: (list (sum 'b) 1) n: 7 from: t}) 'r) -- (list 'b 1)
