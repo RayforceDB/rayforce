@@ -26364,28 +26364,60 @@ static bool empty_input_err_raises(ray_t* err) {
 }
 
 
+/* Is the column `id` of `tbl` one of lists?  By its metadata: no column
+ * is read (a mapped or encoded one is not materialized for it). */
+static bool untyped_col_is_list(ray_t* tbl, int64_t id) {
+    ray_col_meta_t m;
+    if (!ray_table_col_meta(tbl, id, &m)) return false;
+    int8_t t = m.type;
+    if (RAY_IS_PARTED(t)) t = (int8_t)RAY_PARTED_BASETYPE(t);
+    return t == RAY_LIST;
+}
+
+/* Does `e` read a column of lists of `tbl`, in it or in the body of a
+ * lambda it calls or holds, as the row is built (zero_row_col_names)?  In
+ * a body, a name the lambda binds (a parameter, a let, a parameter of a
+ * lambda written in it) is that binding, not the column: (fn [l] (+ l 'x))
+ * reads no column l.  A named helper's free names are none of its
+ * caller's bindings; a literal's inherit them.  Past the room for names
+ * every name of the body counts as bound, so it reads no column. */
+static bool untyped_col_read(ray_t* e, ray_t* tbl, const prior_if_bound_t* bound, int ldepth) {
+    if (!e) return false;
+    if (e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        int64_t id = e->i64;
+        if (!tbl_has_col(tbl, id) && ray_sym_is_dotted(id)) {
+            const int64_t* segs;
+            if (ray_sym_segs(id, &segs) >= 1 && tbl_has_col(tbl, segs[0])) id = segs[0];
+        }
+        if (pib_has(bound, id)) return false;
+        if (tbl_has_col(tbl, id)) return untyped_col_is_list(tbl, id);
+        if (ldepth >= 16 || ray_env_has_lexical_local(id)) return false;
+        ray_t* v = ray_env_get(id);
+        return v && !RAY_IS_ERR(v) && v->type == RAY_LAMBDA && untyped_col_read(v, tbl, NULL, ldepth);
+    }
+    if (e->type == RAY_LAMBDA) {
+        if (ldepth >= 16) return false;
+        prior_if_bound_t in = { .n = 0 };
+        if (bound) in = *bound;
+        pib_add_params(&in, query_lambda_params(LAMBDA_PARAMS(e)));
+        ray_t* body = QBODY(e);
+        pib_add_lets(&in, body, 0);
+        return !in.full && untyped_col_read(body, tbl, &in, ldepth + 1);
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 0; i < e->len; i++)
+        if (untyped_col_read(es[i], tbl, bound, ldepth)) return true;
+    return false;
+}
+
 /* Does `expr` read a column of lists?  Its row holds no cell of the rows'
  * type, so an error raised over it is not one the rows would raise: (flip l)
- * refuses an empty list, while over rows it reads their lengths. */
+ * refuses an empty list, while over rows it reads their lengths.  One a
+ * helper reads counts too (#3668). */
 static bool expr_reads_untyped_col(ray_t* expr, ray_t* tbl) {
-    int64_t ncols_max = ray_table_ncols(tbl);
-    if (ncols_max < 1) return false;
-    ray_t* refs_hdr = NULL;
-    int64_t* col_syms = (int64_t*)scratch_alloc(&refs_hdr, (size_t)ncols_max * sizeof(int64_t));
-    if (!col_syms) return true;
-    int n_cols = collect_col_refs(expr, tbl, col_syms, (int)ncols_max, 0);
-    bool untyped = false;
-    /* by the column's metadata: no column is read (a mapped or encoded
-     * one is not materialized for it) */
-    for (int i = 0; i < n_cols && !untyped; i++) {
-        ray_col_meta_t m;
-        if (!ray_table_col_meta(tbl, col_syms[i], &m)) continue;
-        int8_t t = m.type;
-        if (RAY_IS_PARTED(t)) t = (int8_t)RAY_PARTED_BASETYPE(t);
-        untyped = t == RAY_LIST;
-    }
-    scratch_free(refs_hdr);
-    return untyped;
+    return ray_table_ncols(tbl) >= 1 && untyped_col_read(expr, tbl, NULL, 0);
 }
 
 /* Does `e` read a column of `tbl` holding text (STR or SYM)? */

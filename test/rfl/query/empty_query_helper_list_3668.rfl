@@ -1,0 +1,59 @@
+;; A query over no rows that reads a column of lists through a helper
+;; answers as the same query reading it directly (#3668).  The run over
+;; the one stand-in row (#2052) raises over a column of lists only a name
+;; or arity error, as its row holds no cell of the rows' type; a column
+;; the helper reads is one of those the row is built from, so it counts
+;; too, and sum over the row's list no longer raises type.
+
+(set T3668 (table [v l] (list [1 2 3 4] (list [1 2] [3] [1000] [5 6]))))
+(set G3668 (fn [] (first l)))
+(set S3668 (fn [] (sum l)))
+(set E3668 (take T3668 0))
+
+;; The issue's repro: a filter, take: 0, alone and beside m:.
+(count (select {a: (sum (G3668)) m: (max v) from: T3668 where: (> v 2) take: 0})) -- 0
+(key (select {a: (sum (G3668)) m: (max v) from: T3668 where: (> v 2) take: 0})) -- [a m]
+(select {a: (sum (G3668)) m: (max v) from: T3668 where: (> v 2) take: 0}) -- (select {a: (sum (first l)) m: (max v) from: T3668 where: (> v 2) take: 0})
+(select {a: (sum (G3668)) from: T3668 where: (> v 2) take: 0}) -- (select {a: (sum (first l)) from: T3668 where: (> v 2) take: 0})
+(count (select {a: (sum (G3668)) m: (max v) from: T3668 take: 0})) -- 0
+
+;; From no rows, and a filter that keeps none: one row of 0, as direct.
+(select {a: (sum (G3668)) from: (take T3668 0)}) -- (select {a: (sum (first l)) from: (take T3668 0)})
+(at (select {a: (sum (G3668)) from: (take T3668 0)}) 'a) -- [0]
+(select {a: (sum (G3668)) from: E3668}) -- (select {a: (sum (first l)) from: E3668})
+(select {a: (sum (G3668)) from: T3668 where: (> v 9)}) -- (select {a: (sum (first l)) from: T3668 where: (> v 9)})
+(select {a: (S3668) from: E3668}) -- (select {a: (sum l) from: E3668})
+
+;; Rows kept: the answer is unchanged.
+(select {a: (sum (G3668)) m: (max v) from: T3668 where: (> v 2) take: 1}) -- (table [a m] (list [1000] [4]))
+
+;; where: and by: reading the column through a helper over no rows.
+(select {a: (count v) from: E3668 where: (> (S3668) 0)}) -- (select {a: (count v) from: E3668 where: (> (sum l) 0)})
+(select {a: (count v) from: E3668 where: (> (sum (G3668)) 0)}) -- (select {a: (count v) from: E3668 where: (> (sum (first l)) 0)})
+(select {a: (count v) from: E3668 by: {k: (S3668)}}) -- (select {a: (count v) from: E3668 by: {k: (sum l)}})
+(select {a: (count v) from: T3668 where: (> v 9) by: {k: (S3668)}}) -- (select {a: (count v) from: T3668 where: (> v 9) by: {k: (sum l)}})
+(select {a: (count v) from: E3668 where: (> (S3668) 0) by: v}) -- (select {a: (count v) from: E3668 where: (> (sum l) 0) by: v})
+
+;; Errors the rows raise are still raised over no rows: a helper that
+;; reads the column of lists called with too few arguments.
+(set A3668 (fn [x] (+ x (first l))))
+(select {a: (sum (A3668)) from: T3668}) !- arity
+(select {a: (sum (A3668)) from: E3668}) !- arity
+(select {a: (sum (A3668)) from: T3668 where: (> v 9)}) !- arity
+(select {a: (count v) from: E3668 where: (> (sum (A3668)) 0)}) !- arity
+
+;; A name the helper binds is that binding, not the column of lists: a
+;; parameter or a let named l reads no column l, so the type error its
+;; rows raise is raised over no rows too.
+(set H3668 (fn [l] (+ l 'x)))
+(set K3668 (fn [x] (let l x) (+ l 'x)))
+(select {a: (sum (H3668 v)) from: T3668 where: (> v 2)}) !- type
+(select {a: (sum (H3668 v)) from: E3668}) !- type
+(select {a: (sum (H3668 v)) from: (take T3668 0)}) !- type
+(select {a: (sum (K3668 v)) from: T3668}) !- type
+(select {a: (sum (K3668 v)) from: E3668}) !- type
+(update {a: (H3668 v) from: E3668}) !- type
+
+;; An update over no rows reading the column through a helper answers
+;; as the direct form.
+(update {a: (sum (G3668)) from: E3668}) -- (update {a: (sum (first l)) from: E3668})
