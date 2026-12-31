@@ -385,6 +385,26 @@ bool ray_dup_copy_slow(ray_dup_copy_t* t, const ray_t* src, uint64_t bytes) {
     return t->dup > RAY_DUP_BUDGET;
 }
 
+int64_t ray_dup_cell_slow(ray_dup_copy_t* t, ray_t* src, uint64_t bytes, int64_t cell) {
+    uint64_t v;
+    if (ray_wm_get(&t->m, src, NULL, 0, &v)) {
+        /* no overflow: dup stayed within the budget so far, and bytes is
+         * a string's length (below 4 GiB) */
+        t->dup += bytes;
+        return t->dup > RAY_DUP_BUDGET ? RAY_DUP_CELL_OVER : (int64_t)v;
+    }
+    /* not kept (the memo is full): the next repeat is copied again */
+    if (ray_wm_put(&t->m, src, NULL, 0, (uint64_t)cell)) ray_retain(src);
+    return RAY_DUP_CELL_COPY;
+}
+
+/* Every entry of a ray_dup_cell tracker holds its string. */
+void ray_dup_cell_end(ray_dup_copy_t* t) {
+    for (uint64_t i = 0; t->m.n && i < t->m.cap; i++)
+        if (t->m.slots[i].a) ray_release((ray_t*)t->m.slots[i].a);
+    ray_wm_end(&t->m);
+}
+
 /* ===== ray_wm_result ===== */
 
 /* A kept result's entry holds a reference to its result and to its
