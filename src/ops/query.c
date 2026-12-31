@@ -74587,18 +74587,24 @@ static void select_fnlit_end(fnlit_memo_t was) {
     g_fnlit_memo = was;
 }
 
-/* expr_contains_agg, but the body of such a lambda at a call's head is not
- * read: it is hidden as a named helper's body is, so the call is judged as
- * (H v) is and runs once over the column, as (H v) does (#2637). */
+/* expr_contains_agg, but the body of a lambda written in place is not read
+ * where a named helper's body would be hidden: at a call's head when it
+ * reads a dotted name the query cannot write in place, so the call is
+ * judged as (H v) is and runs once over the column, as (H v) does (#2637);
+ * and passed as an argument, (map (fn [x] (sum 5)) a), so the call is
+ * judged as (map F a) is (#3556). */
 static int expr_contains_agg_outside_fn(ray_t* e, int depth) {
     if (!e || e->type != RAY_LIST) return 0;
     if (depth > 64 || RAY_UNLIKELY(form_shared(e))) return expr_contains_agg(e);
     if (is_agg_expr(e)) return 1;
     ray_t** es = (ray_t**)ray_data(e);
     int64_t n = ray_len(e);
-    int64_t i0 = !(e->attrs & ATTR_QUOTED) && n > 0 && fn_literal_reads_bound_dotted(es[0]) ? 1 : 0;
-    for (int64_t i = i0; i < n; i++)
+    bool code = !(e->attrs & ATTR_QUOTED);
+    int64_t i0 = code && n > 0 && fn_literal_reads_bound_dotted(es[0]) ? 1 : 0;
+    for (int64_t i = i0; i < n; i++) {
+        if (code && i > 0 && head_is_fn_literal(es[i])) continue;
         if (expr_contains_agg_outside_fn(es[i], depth + 1)) return 1;
+    }
     return 0;
 }
 
