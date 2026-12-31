@@ -2580,17 +2580,20 @@ done:
  * kernel's does.
  *
  * A partition holds all the rows of its groups, so a group of many rows is
- * one worker's: where one partition holds more than CDK_SKEW workers'
- * shares of a chunk's records in the first round, the kernel declines and
+ * one worker's: the first round, a pass over every row, counts the rows
+ * of every partition (those trimmed to later rounds too), and once one
+ * partition has more than CDK_SKEW workers' shares of the rows counted (a
+ * share 16 times a partition's at least, P >= 8 W) the kernel declines and
  * the caller's routes (which spread a group's pairs over the workers) take
- * the rows. */
+ * the rows.  Rows, not records: a key of many rows and few values declines
+ * as well. */
 
 #define CDK_MAX_KEYS    2
 #define CDK_MAX_VALS    4
 #define CDK_PART_GROUPS 16384    /* groups a partition at most, past which the partitions double */
 #define CDK_MAX_PARTS   4096u
 #define CDK_BATCH       256      /* records a set insert takes at a time */
-#define CDK_SKEW        2        /* workers' shares of a chunk's records one partition may hold */
+#define CDK_SKEW        2        /* workers' shares of the rows one partition may hold */
 
 /* A pair a task saw a moment ago; tag the partition + 1 (0: empty). */
 typedef struct { int64_t x, k0, k1; uint32_t tag; } cdk_recent_t;
@@ -2629,6 +2632,7 @@ typedef struct {
     int64_t*        stage;               /* [W][nv][S * w] */
     uint16_t*       spart;               /* [W][nv][S] */
     uint32_t*       whist;               /* [W][nv][P] */
+    uint32_t*       wrows;               /* [W][P] a chunk's rows by partition, first round; NULL after */
     cdk_recent_t*   wrecent;             /* [W][nv][CDB_CACHE] */
     int64_t*        wbuf;                /* [W][nk + nv][RAY_MORSEL_ELEMS] */
     ray_col_fixed_t* wfix;               /* [W][nk + nv] */
@@ -2787,6 +2791,7 @@ static void cdk_scatter_fn(void* vctx, uint32_t wid, int64_t start, int64_t end)
             memset(rc[j], 0, CDB_CACHE * sizeof(cdk_recent_t));
             ns[j] = 0;
         }
+        uint32_t* wr = c->wrows ? c->wrows + (size_t)wid * P : NULL;
         int64_t si[CDK_MAX_KEYS + CDK_MAX_VALS];
         for (int i = 0; i < nc; i++) si[i] = cdb_seek(col[i], r0);
         for (int64_t m0 = r0; m0 < r1 && !rerr; m0 += RAY_MORSEL_ELEMS) {
@@ -2811,6 +2816,7 @@ static void cdk_scatter_fn(void* vctx, uint32_t wid, int64_t start, int64_t end)
                 int64_t k0 = kb[0][i], k1 = nk > 1 ? kb[1][i] : 0;
                 uint64_t h = cdk_khash(k0, k1);
                 uint32_t p = (uint32_t)(h >> pshift);
+                if (wr) wr[p]++;
                 if (p < lo || p >= hi) continue;
                 for (int j = 0; j < nv; j++) {
                     int64_t x = (int64_t)((uint64_t)xb[j][i] & c->vmask[j]);
@@ -2955,6 +2961,7 @@ int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int
     c.grp = grp_keys;
     int served = 0;
     uint32_t* plist = NULL;
+    int64_t* prows = NULL;
     int opened_k = 0, opened_v = 0;
     for (; opened_k < nk; opened_k++) {
         int rc = cdb_col_open(&c.key[opened_k], key_cols[opened_k], tbl, false, err);
@@ -3060,12 +3067,15 @@ int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int
     c.stage   = (int64_t*)ray_alloc_raw((size_t)W * nv * S * c.w * sizeof(int64_t));
     c.spart   = (uint16_t*)ray_alloc_raw((size_t)W * nv * S * sizeof(uint16_t));
     c.whist   = (uint32_t*)ray_alloc_raw((size_t)W * nv * P * sizeof(uint32_t));
+    c.wrows   = (uint32_t*)ray_calloc_raw((size_t)W * P * sizeof(uint32_t));
+    prows     = (int64_t*)ray_calloc_raw((size_t)P * sizeof(int64_t));
     c.wrecent = (cdk_recent_t*)ray_alloc_raw((size_t)W * nv * CDB_CACHE * sizeof(cdk_recent_t));
     c.wbuf    = (int64_t*)ray_alloc_raw((size_t)W * (nk + nv) * RAY_MORSEL_ELEMS * sizeof(int64_t));
     c.wfix    = (ray_col_fixed_t*)ray_alloc_raw((size_t)W * (nk + nv) * sizeof(ray_col_fixed_t));
     c.sets    = (cdb_set_t*)ray_calloc_raw((size_t)nv * P * sizeof(cdb_set_t));
     plist     = (uint32_t*)ray_alloc_raw((size_t)P * sizeof(uint32_t));
-    if (!c.stage || !c.spart || !c.whist || !c.wrecent || !c.wbuf || !c.wfix || !c.sets || !plist) {
+    if (!c.stage || !c.spart || !c.whist || !c.wrows || !prows || !c.wrecent || !c.wbuf || !c.wfix ||
+        !c.sets || !plist) {
         *err = ray_error("oom", NULL);
         goto done;
     }
@@ -3102,11 +3112,21 @@ int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int
             bool ran = cdk_run(pool, true, cdk_scatter_fn, &c, c.T_c);
             if (ray_scan_failed(&c.fail)) { *err = ray_scan_fail_finish(&c.fail, NULL); goto done; }
             if (!ran) { *err = ray_error("cancel", "interrupted"); goto done; }
+            if (c.wrows) {   /* the first round: the rows of every partition */
+                int64_t rmax = 0;
+                for (uint32_t p = 0; p < P; p++) {
+                    for (uint32_t q = 0; q < W; q++) prows[p] += c.wrows[(size_t)q * P + p];
+                    if (prows[p] > rmax) rmax = prows[p];
+                }
+                memset(c.wrows, 0, (size_t)W * P * sizeof(uint32_t));
+                if (rmax > kept / (int64_t)W * CDK_SKEW) {
+                    ray_profile_tick("count-distinct: keyed partitions declined, one key dominates");
+                    goto done;
+                }
+            }
             uint32_t np = 0;
-            int64_t recs = 0, recs_max = 0;
             for (uint32_t p = lo; p < c.hi; p++) {
                 bool any = false;
-                int64_t recs_p = 0;
                 for (int j = 0; j < nv; j++) {
                     cdb_set_t* s = &c.sets[(size_t)j * P + p];
                     int64_t inc = 0;
@@ -3118,19 +3138,8 @@ int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int
                     s->rt = inc > 0 ? 0 : c.T_c;
                     s->full = inc > 0 && !s->blk;
                     any = any || inc > 0;
-                    recs_p += inc;
                 }
-                recs += recs_p;
-                if (recs_p > recs_max) recs_max = recs_p;
                 if (any) plist[np++] = p;
-            }
-            /* A key holding more than CDK_SKEW workers' shares of the
-             * chunk's records keeps one worker on its partition while the
-             * others wait (and its set cannot be split over rounds): the
-             * first round declines, the caller's routes count the rows. */
-            if (lo == 0 && recs > (int64_t)P * 16 && recs_max > recs / (int64_t)W * CDK_SKEW) {
-                ray_profile_tick("count-distinct: keyed partitions declined, one key dominates");
-                goto done;
             }
             while (np > 0) {
                 int64_t grow = 0;
@@ -3215,6 +3224,7 @@ int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int
                 cdb_free_set(&c.sets[(size_t)j * P + p]);
             }
         ray_profile_tick("count-distinct: keyed round");
+        ray_free_raw(c.wrows); c.wrows = NULL;   /* the rows are all counted */
         int64_t per_p = live / (int64_t)(hi - lo);
         expect = pairs / ((int64_t)(hi - lo) * nv);
         lo = hi;
@@ -3232,6 +3242,8 @@ done:
     ray_free_raw(c.stage);
     ray_free_raw(c.spart);
     ray_free_raw(c.whist);
+    ray_free_raw(c.wrows);
+    ray_free_raw(prows);
     ray_free_raw(c.wrecent);
     ray_free_raw(c.wbuf);
     ray_free_raw(c.wfix);
