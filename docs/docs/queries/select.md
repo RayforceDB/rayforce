@@ -3209,6 +3209,21 @@ is an output on its own is not changed here, so over a collection computed
 from a column, `(scan F (scan F (+ v 0)))`, it is still scanned per row and
 raises `type`. Under `by:` each group is scanned as before.
 
+A reduction over an inner reduction of `map` or `pmap` of one collection,
+or of `scan`, `scan-left` or `scan-right` with or without an initial value,
+whose callback is a lambda written in place and whose collection is a
+column's name (not a `STR` or `LIST` column) is read once over the kept
+rows, as with a named callback and beside `k: 7`. With `v` `[1 2 3]`,
+`(sum (min (map (fn [x] (+ x 1)) v)))` is `6`, `(sum (min (scan (fn [a b]
+(+ a b)) v)))` is `3`, and over a DATE column `d` of `[2024.01.01
+2024.01.02]`, `(avg (min (map (fn [x] (+ x 1)) d)))` is `8767.0`. Over no
+rows the answer is the named callback's: `[0]` for the `map` above. Without
+`by:` and without a literal beside it, each row's cell, an atom, was handed
+to the call, which raised `type: map: vec arg must be a list`
+([#3569](https://github.com/RayforceDB/rayforce/issues/3569)). A callback
+with an effect, `map` of several collections, and any other collection keep
+the reading they had.
+
 **Migration for `count (enlist v)` ([#3179](https://github.com/RayforceDB/rayforce/issues/3179)).**
 Without `by:`, `(count (enlist v))` as a `select` output beside a scalar
 or column, or as an `update` value, used to give `1`. It now counts kept
