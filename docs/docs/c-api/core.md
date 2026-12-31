@@ -631,7 +631,7 @@ if (s) printf("%.*s\n", (int)len, s);
 
 ### ray_str_vec_set
 
-Replaces the string at index `idx`. Uses COW if the vector is shared, and has the growing writes' contract (the vector taken on success, untouched on failure). The old pool data is not reclaimed immediately; use `ray_str_vec_compact()` to reclaim unused pool space.
+Replaces the string at index `idx`. Uses COW if the vector is shared, and has the growing writes' contract (the vector taken on success, untouched on failure). A shared or file-mapped pool is copied only for a string longer than 12 bytes: a shorter one, and so the null (`"", 0`), is stored in its cell and leaves the pool shared. The old pool data is not reclaimed immediately; use `ray_str_vec_compact()` to reclaim unused pool space.
 
 ### ray_str_vec_insert_at
 
