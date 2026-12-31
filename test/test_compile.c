@@ -2484,6 +2484,47 @@ static test_result_t test_compile_shared_guard_3174(void) {
 #endif
 }
 
+/* #3584: a keyless select with where: keeps where:'s mask only when an
+ * output reads a global vector where the select without the do reads it
+ * as a column; a vector read whole (`in`'s set, `at`, `reverse`, an
+ * aggregate's input of another length) keeps the gathered kept rows. */
+static test_result_t test_compile_free_vec_route_3584(void) {
+#ifdef DEBUG
+    extern _Thread_local uint64_t ray_hoist_keep_mask_for_test;
+    EVAL_OK("(set fvT (table [x y] (list [1 2 3 4] [10 20 30 40])))");
+    EVAL_OK("(set fvA [4 5 6 7])");
+    EVAL_OK("(set fvV [2 3])");
+    static const struct { const char* q; uint64_t mask; } cases[] = {
+        { "(select {r: (do (sum x) fvA) from: fvT where: (!= x 2)})", 1 },
+        { "(select {r: (do (sum x) (+ y fvA)) from: fvT where: (!= x 2)})", 1 },
+        { "(select {r: (sum (do (sum x) fvA)) from: fvT where: (!= x 2)})", 1 },
+        { "(select {r: (do (sum x) (til (count fvA))) from: fvT where: (!= x 2)})", 1 },
+        { "(select {r: fvA s: (do (sum x) 1) from: fvT where: (!= x 2)})", 1 },
+        { "(select {r: (do (sum x) (in x fvV)) from: fvT where: (!= x 2)})", 0 },
+        { "(select {r: (do (sum x) (in x fvA)) from: fvT where: (!= x 2)})", 0 },
+        { "(select {r: (do (sum x) (+ y (first fvV))) from: fvT where: (!= x 2)})", 0 },
+        { "(select {r: (do (sum x) (at fvA 0)) from: fvT where: (!= x 2)})", 0 },
+        { "(select {r: (do (sum x) (reverse fvA)) from: fvT where: (!= x 2)})", 0 },
+        { "(select {r: (do (sum x) (if true fvA 0)) from: fvT where: (!= x 2)})", 0 },
+        { "(select {r: (do (sum x) (+ y 1)) from: fvT where: (!= x 2)})", 0 },
+        { "(select {r: (do (sum x) fvA) from: fvT})", 0 },
+        { "(select {r: (+ y (sum fvA)) from: fvT where: (!= x 2)})", 0 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        ray_hoist_keep_mask_for_test = 0;
+        ray_t* r = ray_eval_str(cases[i].q);
+        uint64_t got = ray_hoist_keep_mask_for_test;
+        TEST_ASSERT_FMT(r && !RAY_IS_ERR(r), "error on %s", cases[i].q);
+        ray_release(r);
+        TEST_ASSERT_FMT(got == cases[i].mask, "%s: mask route %llu, expected %llu", cases[i].q,
+                        (unsigned long long)got, (unsigned long long)cases[i].mask);
+    }
+    PASS();
+#else
+    SKIP("requires the DEBUG walk counters");
+#endif
+}
+
 /* #3174: count rewrite and split work independently of evaluation.
  * At each level only the right branch keeps the incoming binding. */
 static test_result_t test_compile_shared_locals_3174(void) {
@@ -4066,6 +4107,7 @@ const test_entry_t compile_entries[] = {
     { "compile/nested_helper_group_eval_linear", test_compile_nested_helper_group_eval_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_where_walk_linear", test_compile_nested_helper_where_walk_linear, compile_setup, compile_teardown },
     { "compile/shared_guard_3174", test_compile_shared_guard_3174, compile_setup, compile_teardown },
+    { "compile/free_vec_route_3584", test_compile_free_vec_route_3584, compile_setup, compile_teardown },
     { "compile/shared_locals_3174", test_compile_shared_locals_3174, compile_setup, compile_teardown },
     { "compile/shared_list_fv_3327", test_compile_shared_list_fv_3327, compile_setup, compile_teardown },
     { "compile/shared_text_lets_3174", test_compile_shared_text_lets_3174, compile_setup, compile_teardown },

@@ -53516,6 +53516,49 @@ static ray_t* select_dict_with_from(ray_t* dict, ray_t* tbl);
 
 static int hoist_guard_read(ray_t* keys, ray_t** vs, int64_t first, int64_t at);
 
+/* Does `e` read a free typed vector where a select without the `do`
+ * reads it as a column (#3584)?  A name that is no column of `tbl` and no
+ * local, holding a typed vector, counts in a column's place (HF_COL: the
+ * output itself, the last form of a `do`, an argument of an element-wise
+ * builtin there) at a length other than 1, trimmed to the kept rows at the
+ * table's length and the `length` error at another; and in an aggregate's
+ * argument (HF_AGG) at the table's length `nrows`, the aggregate folding
+ * the kept rows.  In another builtin's argument (HF_NONE: `in`, `at`,
+ * `til`) a vector is read whole on both routes, an aggregate below it
+ * still counting.  An `if`, a `let`, a lambda and a quoted form are not
+ * walked.  A select whose output reads one keeps where:'s mask over the
+ * whole table, so the vector is read as there.  *budget bounds the nodes
+ * visited (false once spent: the gathered route, as before). */
+enum { HF_NONE, HF_COL, HF_AGG };
+#ifdef DEBUG
+/* the selects that kept where:'s mask for such a vector, for the tests */
+_Thread_local uint64_t ray_hoist_keep_mask_for_test;
+#endif
+static bool hoist_reads_free_vec(ray_t* e, ray_t* tbl, int64_t nrows, int mode, int* budget) {
+    if (!e || --*budget < 0 || (e->attrs & ATTR_QUOTED)) return false;
+    if (e->type == -RAY_SYM) {
+        if (mode == HF_NONE) return false;
+        ray_t* v = ray_env_get(e->i64);
+        return v && v->type > 0 && v->type != RAY_LIST && v->type != RAY_DICT && v->type != RAY_TABLE &&
+               ray_is_vec(v) && (mode == HF_AGG ? v->len == nrows : v->len != 1) &&
+               !tbl_has_col(tbl, e->i64) && !ray_env_has_lexical_local(e->i64);
+    }
+    if (e->type != RAY_LIST || e->len < 2) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    int64_t from = 1;
+    if (is_agg_expr(e)) mode = HF_AGG;
+    else {
+        ray_t* fn;
+        int kind = hoist_head_kind_fn(e, &fn);
+        if (kind == HK_DO) from = e->len - 1;
+        else if (kind != HK_BUILTIN) return false;
+        else if (!(fn->attrs & RAY_FN_ATOMIC)) mode = HF_NONE;
+    }
+    for (int64_t i = from; i < e->len; i++)
+        if (hoist_reads_free_vec(el[i], tbl, nrows, mode, budget)) return true;
+    return false;
+}
+
 /* The query `dict` with its multi-form `do`s hoisted (hoist_do_expr): the
  * where: predicate's over the `from:` table, every other clause's over the
  * rows where: keeps.  `from:` and `where:` are evaluated once: when another
@@ -53730,6 +53773,21 @@ static ray_t* query_hoist_do_dict(ray_t* dict, bool* pushed, int64_t* key_names,
         }
     }
     if (!from_sym && (!parted || parted_rows)) { ray_retain(tbl); coltbl = tbl; }
+    /* a keyless select whose output reads a free typed vector keeps
+     * where:'s mask over the whole table, as update does (#3584) */
+    bool keep_mask = false;
+    if (kept_only && coltbl && rest && where_i >= 0 && !by) {
+        int budget = 4096;
+        int64_t nrows = ray_table_nrows(tbl);
+        for (int64_t i = 0; i < nd && !keep_mask; i++) {
+            int64_t k = sym_cell_runtime_id(keys, i);
+            if (hoist_clause_skipped(k) || k == id_where || k == id_from) continue;
+            keep_mask = hoist_reads_free_vec(vs[i], tbl, nrows, HF_COL, &budget);
+        }
+#ifdef DEBUG
+        ray_hoist_keep_mask_for_test += keep_mask;
+#endif
+    }
     hoist_ctx_t whole = { .tbl = tbl, .where = NULL, .mask = NULL, .idx = NULL, .pos = NULL, .next = &next,
                           .cols = coltbl && !parted ? &coltbl : NULL };
     if (where_i >= 0) {
@@ -53743,7 +53801,7 @@ static ray_t* query_hoist_do_dict(ray_t* dict, bool* pushed, int64_t* key_names,
                         .prior_forms = ns,
                         .tbl = tbl, .where = (rest && where_i >= 0 && !err) ? ns[where_i] : NULL,
                         .mask = NULL, .idx = NULL, .pos = NULL, .next = &next,
-                        .cols = coltbl ? &coltbl : NULL, .kept_only = kept_only && coltbl,
+                        .cols = coltbl ? &coltbl : NULL, .kept_only = kept_only && coltbl && !keep_mask,
                         .keep_all = false, .nkeep = 0 };
     if (sel.kept_only) {
         /* the columns the clauses but where: read; all of them for a
