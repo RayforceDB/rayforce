@@ -1124,7 +1124,18 @@ An `if` over the rows given to such a helper is one value per row before the
 helper is called, in a `select` and an `update` alike: with `N` a global vector
 as long as the table and `A` bound to `(fn [x] (let y (+ x x)) (sum y))`,
 `(A (if (> v 1) (+ v N) 0))` sums the values the rows take, those `where:` keeps
-or each group's, as `(A (+ v N))` does, and an arm no row takes is not run. An
+or each group's, as `(A (+ v N))` does, and an arm no row takes is not run. A
+`select` with `by:` evaluates such an argument one arm per row in each group
+when every condition of it compares a value of each row, such as `(> v 9)` or
+`(> (+ v w) 99)`, and one of its arms is a call of `raise`:
+`(A (if (> v 9) (raise "x") v))` by `k` gives each group's sum where no row has
+`v` above 9, and raises `x` where a row does; of two raising arms rows take,
+the earlier in the chain raises. Any other `if` argument, one with a condition
+that may be one value such as `(> (count v) 200)` or
+`(and (> (count v) 200) (> (max v) 0))` among them, is evaluated over each
+group's rows whole, so an arm no row takes still sets the arms' common numeric
+type, `(A (if (< v 0) (+ v 0.5) v))` summing floats
+([#3620](https://github.com/RayforceDB/rayforce/issues/3620)). An
 `update` called the helper once per row, reading `N` whole in each. In an
 `update` with an effect, or with an arm that is itself a whole vector in each
 row, `(reverse N)`, the helper is still called per row
