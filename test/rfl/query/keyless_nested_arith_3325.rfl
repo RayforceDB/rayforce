@@ -276,6 +276,15 @@
 (at (select {r: (+ 1 (sum (sum v))) w: w from: tw}) 'r) -- [11 11 11 11]
 (at (select {r: (+ 0 (sum (sum v))) w: w from: tw}) 'r) -- [10 10 10 10]
 
+;; #3547. Outer arithmetic also stops spreading when the inner sums
+;; are added together. The unwrapped (sum 1) cases above give [44].
+(at (select {r: (+ 0 (sum (+ (sum v) (sum 1)))) from: t}) 'r) -- [14]
+(at (select {r: (+ 0 (sum (+ (sum v) (sum 1)))) k: 7 from: t}) 'r) -- [14]
+(at (select {r: (+ 0 (sum (+ (sum v) (sum (first v))))) from: t}) 'r) -- [11]
+(at (select {r: (+ 0 (sum (+ (sum v) (sum (first v))))) k: 7 from: t}) 'r) -- [11]
+(at (select {r: (sum (+ (sum v) (sum (first v)))) from: t}) 'r) -- [44]
+(at (select {r: (sum (+ (sum v) (sum (first v)))) k: 7 from: t}) 'r) -- [44]
+
 ;; An operand that reads the rows is not one value.
 (at (select {r: (sum (+ (sum v) v)) from: t}) 'r) -- [50]
 (at (select {r: (sum (+ (sum v) v)) k: 7 from: t}) 'r) -- [50]
