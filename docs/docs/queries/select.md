@@ -1499,6 +1499,23 @@ calls are written only as they were before
 [#2092](https://github.com/RayforceDB/rayforce/issues/2092), so every call
 keeps the answer and count it had.
 
+When a helper the planner does not inline keeps its per-row call in a
+`select`'s row output (not in an aggregate), whether it is named or written
+in place, an effect in one of its arguments runs once per row as well, so
+another argument that reads a global can see what an earlier row wrote to
+it. A helper called with the whole column instead, one whose body applies a
+whole-column verb to its argument as in
+[Whole-column projections](#whole-column-projections), runs the effect once.
+With `f` bound to `(fn [a b] (+ a b))`, `T` holding `x` of `[1 2 3 4]` and
+`n` set to `0`, `(select {v: (f x (do (set n (+ n 1)) n)) from: T})` gives
+`v` of `[2 4 6 8]` and leaves `n` at `4`, where the same `update` and the
+direct call `(f (at T 'x) (do (set n (+ n 1)) n))` run the effect once over
+the whole column: they give `[2 3 4 5]` and leave `n` at `1`. To run the
+effect once, do it before the `select`:
+`(do (set n (+ n 1)) (select {v: (f x n) from: T}))` gives `[2 3 4 5]` and
+leaves `n` at `1`
+([#3658](https://github.com/RayforceDB/rayforce/issues/3658)).
+
 A call whose head is computed rather than written as a name, such as a
 dictionary lookup `((at D 'f) i c)`, a helper's result `((rf) i)` or `first`
 of a list `((first (list reverse)) i)`, means the call of the function the head
