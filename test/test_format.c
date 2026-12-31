@@ -29,6 +29,7 @@
 #include "lang/env.h"
 #include "lang/eval.h"
 #include <string.h>
+#include <stdlib.h>   /* strtoll */
 #include <limits.h>
 #include <math.h>
 #include <locale.h>
@@ -2107,6 +2108,67 @@ static test_result_t test_fmt_locale_independent(void) {
     PASS();
 }
 
+/* A large text result costs about its own size in memory (#3550): its
+ * buffer grows in place, without the blocks it outgrew staying resident,
+ * and becomes the string instead of being copied into one.  It peaked at
+ * 3 to 6 times the text.  Each case writes 250 references to a 100,000-cell
+ * B8 vector, 137.5 MB of text, and the rise in peak RSS over the call is
+ * held to 1.5 times that.  Linux: the peak is VmHWM, reset through
+ * /proc/self/clear_refs. */
+#if defined(__linux__)
+static int64_t fmt_status_kb(const char* key) {
+    FILE* f = fopen("/proc/self/status", "r");
+    if (!f) return -1;
+    char line[256];
+    size_t kl = strlen(key);
+    int64_t kb = -1;
+    while (fgets(line, sizeof line, f))
+        if (strncmp(line, key, kl) == 0) { kb = strtoll(line + kl, NULL, 10); break; }
+    fclose(f);
+    return kb;
+}
+static bool fmt_reset_peak(void) {
+    FILE* f = fopen("/proc/self/clear_refs", "w");
+    if (!f) return false;
+    bool ok = fputs("5", f) >= 0;
+    return fclose(f) == 0 && ok;
+}
+#endif
+
+static test_result_t test_fmt_large_text_peak(void) {
+#if !defined(__linux__)
+    SKIP("peak RSS is read from /proc");
+#else
+    static const char* const src[] = {
+        "(format \"%\" (map (fn [i] bvpk) (til 250)))",
+        "(repr (map (fn [i] bvpk) (til 250)) 200000000)",
+        "(.json.format (map (fn [i] bvpk) (til 250)))",
+    };
+    ray_t* bv = ray_eval_str("(set bvpk (as 'B8 (map (fn [i] (> i 50000)) (til 100000))))");
+    TEST_ASSERT_TRUE(bv && !RAY_IS_ERR(bv));
+    ray_release(bv);
+    for (size_t i = 0; i < sizeof src / sizeof *src; i++) {
+        ray_heap_direct_cache_drain();   /* what earlier cases left resident */
+        if (!fmt_reset_peak()) SKIP("cannot reset the peak RSS (/proc/self/clear_refs)");
+        int64_t before = fmt_status_kb("VmRSS:");
+        ray_t* r = ray_eval_str(src[i]);
+        int64_t peak = fmt_status_kb("VmHWM:");
+        bool is_str = r && !RAY_IS_ERR(r) && r->type == -RAY_STR;
+        int64_t len = is_str ? (int64_t)ray_str_len(r) : -1;
+        if (r && !RAY_IS_ERR(r)) ray_release(r);
+        else if (r) ray_error_free(r);
+        TEST_ASSERT_FMT(is_str && len > (INT64_C(100) << 20), "%s: no large string (%lld bytes)",
+                        src[i], (long long)len);
+        TEST_ASSERT_FMT(before > 0 && peak >= before, "%s: VmRSS %lld kB, VmHWM %lld kB unread",
+                        src[i], (long long)before, (long long)peak);
+        int64_t rise = (peak - before) * 1024;
+        TEST_ASSERT_FMT(rise * 2 <= len * 3, "%s: peak rose %lld bytes for %lld bytes of text (%.2fx, at most 1.5x)",
+                        src[i], (long long)rise, (long long)len, (double)rise / (double)len);
+    }
+    PASS();
+#endif
+}
+
 const test_entry_t format_entries[] = {
     { "format/pp/dict_fits", test_fmt_pp_dict_fits, fmt_setup_full, fmt_teardown_full },
     { "format/pp/dict_breaks", test_fmt_pp_dict_breaks, fmt_setup_full, fmt_teardown_full },
@@ -2221,5 +2283,6 @@ const test_entry_t format_entries[] = {
     { "format/lang_print/values", test_lang_print_values, fmt_setup_full, fmt_teardown_full },
     { "format/json/locale", test_json_format_locale, fmt_setup_full, fmt_teardown_full },
     { "format/locale/independent", test_fmt_locale_independent, fmt_setup_full, fmt_teardown_full },
+    { "format/large_text_peak", test_fmt_large_text_peak, fmt_setup_full, fmt_teardown_full },
     { NULL, NULL, NULL, NULL },
 };
