@@ -68,6 +68,7 @@
 #include "mem/heap.h"       /* ray_heap_test_scribble */
 #include "store/encw.h"
 #include "ops/colbind.h"
+#include "ops/walkmemo.h"   /* ray_dup_budget_set: ;; @dup-budget */
 #include "lang/internal.h"  /* ray_derived_key_fused_off_for_test — ray_test_hooks_off */
 
 /* __RUNTIME is internal test plumbing; runtime API declarations come from
@@ -502,6 +503,17 @@ static test_result_t run_rfl_file(const char* path) {
         free(src);
         SKIP("requires the IPv6 loopback (::1)");
     }
+    /* ";; @dup-budget: N": the file runs with the writers' budget of
+     * duplicated output (ops/walkmemo.h) lowered from 1 GiB to N bytes, so
+     * its limit cases need not write gigabytes; restored when it ends. */
+    uint64_t dup_was = ray_dup_budget;
+    const char* dupd = strstr(src, ";; @dup-budget:");
+    if (dupd) {
+        char* e;
+        unsigned long long b = strtoull(dupd + 15, &e, 10);
+        if (e == dupd + 15 || b == 0) { free(src); FAILF("%s: bad ;; @dup-budget: value", path); }
+        (void)ray_dup_budget_set((uint64_t)b);
+    }
 
     int   line_no       = 0;
     int   assert_count  = 0;  /* tallies LHS -- RHS and EXPR !- SUBSTR lines */
@@ -641,6 +653,7 @@ done:
         res = (test_result_t){ TEST_FAIL, ray_test_fail_buf };
     }
     if (upd && nu) rfl_rewrite_goldens(path, upd_ln, upd_v, nu);
+    (void)ray_dup_budget_set(dup_was);
     free(src);
     return res;
 }
@@ -660,16 +673,19 @@ static bool rfl_file_has(const char* path, const char* needle) {
     return found;
 }
 
-static test_result_t run_rfl_at(int idx) {
-    if (idx < 0 || idx >= g_rfl_count) FAIL("invalid .rfl index");
-    test_result_t r = run_rfl_file(g_rfl[idx].path);
-    if (r.status == TEST_PASS && rfl_file_has(g_rfl[idx].path, ";; @also-unfused")) {
+static test_result_t run_rfl_path(const char* path) {
+    test_result_t r = run_rfl_file(path);
+    if (r.status == TEST_PASS && rfl_file_has(path, ";; @also-unfused")) {
         ray_expr_disable = true;
-        r = run_rfl_file(g_rfl[idx].path);
+        r = run_rfl_file(path);
         ray_expr_disable = false;
         if (r.status == TEST_FAIL) fprintf(stderr, "        (in the unfused pass)\n");
     }
     return r;
+}
+static test_result_t run_rfl_at(int idx) {
+    if (idx < 0 || idx >= g_rfl_count) FAIL("invalid .rfl index");
+    return run_rfl_path(g_rfl[idx].path);
 }
 
 /* The runtime poll mirrors main.c: unified IPC handles are selector ids
@@ -1246,6 +1262,12 @@ static void equiv_c_teardown(void) {
 }
 static void equiv_rfl_setup(void)    { rfl_setup(); ray_store_test_force_compress(true); g_equiv_on = true; }
 static void equiv_rfl_teardown(void) { g_equiv_on = false; ray_store_test_force_compress(false); rfl_teardown(); }
+test_result_t ray_test_run_rfl(const char* path, bool equiv) {
+    if (equiv) { ray_store_test_force_compress(true); g_equiv_on = true; }
+    test_result_t r = run_rfl_path(path);
+    if (equiv) { g_equiv_on = false; ray_store_test_force_compress(false); }
+    return r;
+}
 
 /* Wall-clock milliseconds (the summary line; scheduling in -j mode). */
 static double now_wall_ms(void) {

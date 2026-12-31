@@ -240,6 +240,11 @@ fixture with `(write path text)` rather than `printf`. C tests use `#ifndef RAY_
 same purpose. Prefer the shell-free helpers `ray_test_rm_rf` /
 `ray_test_mkdir_p` (`test/test.h`) over `system("rm -rf …")` in C tests.
 
+A `.rfl` file with the line `;; @dup-budget: N` runs with the writers'
+budget of repeated output (1 GiB, `src/ops/walkmemo.h`) lowered to `N`
+bytes, so its limit cases need not write gigabytes; the runner restores the
+budget when the file ends. Error texts still name 1 GiB.
+
 The test driver puts its scratch files under the directory `TMPDIR` names, so set
 it to an existing disk-backed directory to keep them off a RAM-backed `/tmp`.
 Fixtures pass these paths unquoted to the shell (`rm -rf /tmp/x`), so `TMPDIR`
