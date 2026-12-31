@@ -268,7 +268,9 @@ cnt2141 -- 0
 ;; With a fallback, an arm that reads a column, and a condition after the
 ;; first, are run only for a row whose values reach them, and the rows
 ;; whose values do not answer; over no rows nothing is run (#2052, #2164).
-(at (update {i: (if (> (asc i) 99) f 0) from: T}) 'i) -- [0 0 0]
+;; the float column arm no row takes still types the value, which an
+;; integer column refuses, as the compiled form does (#3506)
+(update {i: (if (> (asc i) 99) f 0) from: T}) !- type
 (update {i: (if (asc i) f 0) from: T}) !- type
 (at (update {i: (if (asc i) f 0) from: E}) 'i) -- (take [0] 0)
 (at (update {i: (if (> i 0) 1 (distinct i) 2 0) from: T}) 'i) -- [1 1 1]

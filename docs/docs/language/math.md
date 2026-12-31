@@ -1115,6 +1115,8 @@ a numeric, temporal or boolean vector of at least 10 elements, `f` runs once
 per chunk of 65,536 elements instead of once per element. The result is the
 one the per-element calls give, nulls and errors included, and a cancel is
 checked before each chunk, at the elements the per-element calls check it.
+A function written in place inside a query runs per chunk as well; one whose
+body calls a local named like one of these operators is called per element.
 
 ### `(map f val x)`
 

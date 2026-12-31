@@ -218,6 +218,14 @@ a focused subset with:
 ./rayforce.test -f <substring>
 ```
 
+`make test-full` also repeats selected tests with generation-2 compression
+forced for saves that omit `compress`. The normal run checks the exclusions
+in `test/test_equiv_rule.c`, including work done by forked children. If a
+test starts reaching a save decision or calling `ray_test_equiv_pass()`,
+keep its repeat by adding the C test name to `equiv_keep` or removing the
+Rayfall name from `equiv_noop_rfl`. Use the normal name without `equiv/`.
+The summary counts omitted repeats separately from skipped tests.
+
 A `.rfl` file that needs a POSIX shell or filesystem (fixtures built or
 checked through `.sys.exec`, `/proc`, `/dev/tcp`, …) carries the line
 `;; @requires: posix`; on Windows the runner reports it as `SKIP` rather
@@ -231,6 +239,11 @@ unmarked file and move the shell checks to a marked one, and write a text
 fixture with `(write path text)` rather than `printf`. C tests use `#ifndef RAY_OS_WINDOWS` / `SKIP(...)` for the
 same purpose. Prefer the shell-free helpers `ray_test_rm_rf` /
 `ray_test_mkdir_p` (`test/test.h`) over `system("rm -rf …")` in C tests.
+
+A `.rfl` file with the line `;; @dup-budget: N` runs with the writers'
+budget of repeated output (1 GiB, `src/ops/walkmemo.h`) lowered to `N`
+bytes, so its limit cases need not write gigabytes; the runner restores the
+budget when the file ends. Error texts still name 1 GiB.
 
 The test driver puts its scratch files under the directory `TMPDIR` names, so set
 it to an existing disk-backed directory to keep them off a RAM-backed `/tmp`.

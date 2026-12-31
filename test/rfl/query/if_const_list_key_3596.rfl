@@ -1,0 +1,43 @@
+;; An `if` whose condition and two arms are constant atoms is the arm it
+;; takes, one value for every row: under a LIST by: key its aggregates
+;; equal those under an I64 key, beside a sibling or alone (#3596).  The
+;; untaken arm's type still counts (#3506), and a null condition takes the
+;; else arm.
+(set L (table [k v] (list (list [1 2] [1 2] [3] [4]) [1 2 3 4])))
+(set I (table [k v] (list [1 1 3 4] [1 2 3 4])))
+
+;; the issue's queries, beside q
+(at (select {q: (reverse v) r: (sum (if true 5 6)) from: L by: k}) 'r) -- [10 5 5]
+(at (select {q: (reverse v) r: (sum (if true 5 6)) from: I by: k}) 'r) -- [10 5 5]
+(at (select {q: (reverse v) r: (max (if true 5 6)) from: L by: k}) 'r) -- [5 5 5]
+(at (select {q: (reverse v) r: (max (if true 5 6)) from: I by: k}) 'r) -- [5 5 5]
+
+;; alone: no vec_new type error
+(at (select {r: (sum (if true 5 6)) from: L by: k}) 'r) -- [10 5 5]
+(at (select {r: (max (if true 5 6)) from: L by: k}) 'r) -- [5 5 5]
+(at (select {r: (avg (if true 5 6)) from: L by: k}) 'r) -- [5.0 5.0 5.0]
+(at (select {r: (med (if true 5 6)) from: L by: k}) 'r) -- [5.0 5.0 5.0]
+(at (select {r: (first (if true 5 6)) from: L by: k}) 'r) -- [5 5 5]
+
+;; other constant conditions: an expression, false, a null
+(at (select {q: (reverse v) r: (sum (if (> 1 0) 5 6)) from: L by: k}) 'r) -- [10 5 5]
+(at (select {q: (reverse v) r: (sum (if false 5 6)) from: L by: k}) 'r) -- [12 6 6]
+(at (select {q: (reverse v) r: (sum (if false 5 6)) from: I by: k}) 'r) -- [12 6 6]
+(at (select {q: (reverse v) r: (sum (if 0Nl 5 6)) from: L by: k}) 'r) -- [12 6 6]
+(at (select {q: (reverse v) r: (sum (if 0Nl 5 6)) from: I by: k}) 'r) -- [12 6 6]
+(at (select {r: (sum (if 0Nf 5 6)) from: L by: k}) 'r) -- [12 6 6]
+
+;; mixed arms: the untaken float arm makes the value F64
+(at (select {q: (reverse v) r: (sum (if true 5 6.0)) from: L by: k}) 'r) -- [10.0 5.0 5.0]
+(at (select {q: (reverse v) r: (sum (if true 5 6.0)) from: I by: k}) 'r) -- [10.0 5.0 5.0]
+(at (select {r: (max (if true 5 6.0)) from: L by: k}) 'r) -- [5.0 5.0 5.0]
+(at (select {r: (max (if true 5 6.0)) from: I by: k}) 'r) -- [5.0 5.0 5.0]
+(at (select {r: (max (if false 5.0 6)) from: L by: k}) 'r) -- [6.0 6.0 6.0]
+;; a taken null arm is the null of the if's type
+(at (select {r: (first (if true 0Nl 6.0)) from: L by: k}) 'r) -- [0Nf 0Nf 0Nf]
+(at (select {r: (first (if true 0Nl 6.0)) from: I by: k}) 'r) -- [0Nf 0Nf 0Nf]
+
+;; keyless: one value for every row, as before
+(at (select {r: (if true 5 6.0) from: I}) 'r) -- [5.0 5.0 5.0 5.0]
+(at (select {r: (if 0Nl 5 6) k: 7 from: I}) 'r) -- [6 6 6 6]
+(at (select {r: (sum (if true 5 6)) from: I where: (> v 1)}) 'r) -- [15]

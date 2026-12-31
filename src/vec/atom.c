@@ -23,6 +23,7 @@
 
 #include "atom.h"
 #include "lang/format.h"  /* ray_type_name */
+#include "mem/heap.h"     /* ray_block_resize */
 #include <string.h>
 
 /* --------------------------------------------------------------------------
@@ -127,6 +128,26 @@ ray_t* ray_str(const char* s, size_t len) {
         ray_free(chars);
         return v ? v : ray_error("oom", NULL);
     }
+    v->type = -RAY_STR;
+    v->obj = chars;
+    return v;
+}
+
+ray_t* ray_str_adopt(ray_t* chars, size_t len) {
+    /* The text stays where it was written: a copy would hold it twice. */
+    ray_t* trimmed = ray_block_resize(chars, len + 1);
+    if (trimmed) chars = trimmed;
+    else if (ray_block_data_bytes(chars) < len + 1) {   /* no room for the NUL */
+        char* np = ray_realloc_raw(ray_data(chars), len + 1);
+        if (!np) { ray_free(chars); return ray_error("oom", NULL); }
+        chars = (ray_t*)(np - 32);
+    }
+    ray_t* v = ray_alloc(0);
+    if (!v) { ray_free(chars); return ray_error("oom", NULL); }
+    chars->type = RAY_U8;
+    chars->attrs = 0;
+    chars->len = (int64_t)len;
+    ((char*)ray_data(chars))[len] = '\0';
     v->type = -RAY_STR;
     v->obj = chars;
     return v;

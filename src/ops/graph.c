@@ -238,7 +238,15 @@ static ray_graph_t* graph_new(ray_t* tbl, bool small) {
     return g;
 }
 
-ray_graph_t* ray_graph_new(ray_t* tbl) { return graph_new(tbl, false); }
+#ifdef DEBUG
+_Thread_local uint32_t ray_graph_new_calls_for_test;
+#endif
+ray_graph_t* ray_graph_new(ray_t* tbl) {
+#ifdef DEBUG
+    ray_graph_new_calls_for_test++;
+#endif
+    return graph_new(tbl, false);
+}
 ray_graph_t* ray_graph_new_small(ray_t* tbl) { return graph_new(tbl, true); }
 
 ray_t* ray_graph_take_err(ray_graph_t* g) {

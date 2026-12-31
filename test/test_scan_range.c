@@ -3267,6 +3267,158 @@ static test_result_t test_scalar_route_typed_loops(void) {
                     "control: %lld rows", (long long)(ray_group_test_scalar_generic_rows() - before));
     PASS();
 }
+
+/* repr of query q's answer into out (false on an error, or when it does
+ * not fit). */
+static bool sr_repr(const char* q, char* out, size_t cap) {
+    char buf[512];
+    snprintf(buf, sizeof buf, "(repr (value %s))", q);
+    ray_t* r = ray_eval_str(buf);
+    if (!r || RAY_IS_ERR(r) || r->type != -RAY_STR) {
+        if (r && RAY_IS_ERR(r)) ray_error_free(r);
+        else if (r) ray_release(r);
+        return false;
+    }
+    size_t len = ray_str_len(r);
+    bool fits = len < cap;      /* a longer answer fails, never compared cut */
+    if (fits) { memcpy(out, ray_str_ptr(r), len); out[len] = 0; }
+    ray_release(r);
+    return fits;
+}
+
+/* The answer of keyless query q (column r) as its atom type and value
+ * bits, an F64 one's bit pattern included (false on an error). */
+static bool sr_bits(const char* q, int8_t* type, uint64_t* bits) {
+    char buf[512];
+    snprintf(buf, sizeof buf, "(first (at %s 'r))", q);
+    ray_t* r = ray_eval_str(buf);
+    if (!r || RAY_IS_ERR(r) || r->type >= 0) {
+        if (r && RAY_IS_ERR(r)) ray_error_free(r);
+        else if (r) ray_release(r);
+        return false;
+    }
+    *type = r->type;
+    switch (-r->type) {
+    case RAY_F64: memcpy(bits, &r->f64, sizeof r->f64); break;
+    case RAY_I32: case RAY_DATE: case RAY_TIME: *bits = (uint64_t)(uint32_t)r->i32; break;
+    case RAY_I16: *bits = (uint64_t)(uint16_t)r->i16; break;
+    default: *bits = (uint64_t)r->i64; break;
+    }
+    ray_release(r);
+    return true;
+}
+
+/* Does query q fail with a type error? */
+static bool sr_type_error(const char* q) {
+    ray_t* r = ray_eval_str(q);
+    bool err = r && RAY_IS_ERR(r);
+    if (err) { err = !strcmp(ray_err_code(r), "type"); ray_error_free(r); }
+    else if (r) ray_release(r);
+    return err;
+}
+
+/* #3482: a keyless sum, avg, min or max over a nullable I64 / I32 / I16 /
+ * TIMESTAMP column runs a typed loop skipping the null sentinel, with or
+ * without a selection: no row goes through scalar_accum_agg.  Each answer
+ * equals the same query over a null-free copy of the selected non-null
+ * rows (the null-free typed loops), in its repr and in its atom's type and
+ * value bits: one null at row 0 (I64, I32, I16), a null every 17th
+ * row, every row null, a wrapping I64 sum, a 128-bit I64 avg in each of
+ * group_i128_sum_i64_skip's three modes (values in [0, 2^53), in
+ * [-2^53, 2^53), anything), and selections keeping a third, all but the
+ * null row, and none.  A TIMESTAMP sum stays a type error, nulls or not. */
+static test_result_t test_scalar_route_nullable_int(void) {
+    enum { N = 100000 };
+    static const struct { const char* name; int8_t type; int null_every; } cols[] = {
+        { "one", RAY_I64, 0 },  { "v64", RAY_I64, 17 }, { "nn",  RAY_I64, 17 },
+        { "big", RAY_I64, 13 }, { "v32", RAY_I32, 17 }, { "v16", RAY_I16, 17 },
+        { "ts",  RAY_TIMESTAMP, 17 }, { "a64", RAY_I64, 1 }, { "a32", RAY_I32, 1 },
+        { "a16", RAY_I16, 1 },  { "o32", RAY_I32, 0 }, { "o16", RAY_I16, 0 },
+    };
+    enum { NC = sizeof cols / sizeof cols[0] };
+    static const char* const wh[] = { "", "where: (> x 0)", "where: (> i 0)", "where: (> i 1000000)" };
+    static const char* const ops[] = { "sum", "avg", "min", "max" };
+    static int64_t val[NC][N];
+    for (int c = 0; c < NC; c++)
+        for (int64_t r = 0; r < N; r++) {
+            int64_t h = (r * 7919) % 1000003;
+            /* big: (h % 5) * (2^62 - 1) - (2^61 - 1), wrapped (no signed overflow) */
+            int64_t v = !strcmp(cols[c].name, "big")
+                          ? (int64_t)((uint64_t)(h % 5) * 4611686018427387903ULL - 2305843009213693951ULL)
+                      : !strcmp(cols[c].name, "nn") || !strcmp(cols[c].name, "ts") ? h * 3
+                      : cols[c].type == RAY_I16 ? h % 30001 - 15000
+                      : h - 500000;
+            bool null = cols[c].null_every ? r % cols[c].null_every == 0 : r == 0;
+            val[c][r] = null ? agg_int_null_sentinel_for(cols[c].type) : v;
+        }
+    /* T: x (-1 / 0 / 1), i (row), then every column with its nulls */
+    ray_t* tbl = ray_table_new(NC + 2);
+    ray_t* xv = ray_vec_new(RAY_I64, N); xv->len = N;
+    ray_t* iv = ray_vec_new(RAY_I64, N); iv->len = N;
+    for (int64_t r = 0; r < N; r++) {
+        ((int64_t*)ray_data(xv))[r] = (r * 7919) % 3 - 1;
+        ((int64_t*)ray_data(iv))[r] = r;
+    }
+    tbl = ray_table_add_col(tbl, ray_sym_intern("x", 1), xv); ray_release(xv);
+    tbl = ray_table_add_col(tbl, ray_sym_intern("i", 1), iv); ray_release(iv);
+    for (int c = 0; c < NC; c++) {
+        ray_t* v = ray_vec_new(cols[c].type, N); v->len = N;
+        for (int64_t r = 0; r < N; r++) {
+            if (cols[c].type == RAY_I32)      ((int32_t*)ray_data(v))[r] = (int32_t)val[c][r];
+            else if (cols[c].type == RAY_I16) ((int16_t*)ray_data(v))[r] = (int16_t)val[c][r];
+            else                              ((int64_t*)ray_data(v))[r] = val[c][r];
+        }
+        v->attrs |= RAY_ATTR_HAS_NULLS;
+        tbl = ray_table_add_col(tbl, ray_sym_intern(cols[c].name, strlen(cols[c].name)), v);
+        ray_release(v);
+    }
+    TEST_ASSERT_TRUE(tbl && !RAY_IS_ERR(tbl));
+    ray_env_set(ray_sym_intern("NT", 2), tbl); ray_release(tbl);
+
+    char q[256], got[256], want[256];
+    for (int c = 0; c < NC; c++)
+        for (size_t w = 0; w < sizeof wh / sizeof wh[0]; w++) {
+            /* R: the selected non-null rows of column c, no nulls */
+            ray_t* cv = ray_vec_new(cols[c].type, N);
+            int64_t k = 0;
+            for (int64_t r = 0; r < N; r++) {
+                bool keep = w == 0 || (w == 1 && (r * 7919) % 3 - 1 > 0) || (w == 2 && r > 0);
+                if (!keep || val[c][r] == agg_int_null_sentinel_for(cols[c].type)) continue;
+                if (cols[c].type == RAY_I32)      ((int32_t*)ray_data(cv))[k] = (int32_t)val[c][r];
+                else if (cols[c].type == RAY_I16) ((int16_t*)ray_data(cv))[k] = (int16_t)val[c][r];
+                else                              ((int64_t*)ray_data(cv))[k] = val[c][r];
+                k++;
+            }
+            cv->len = k;
+            ray_t* rt = ray_table_add_col(ray_table_new(1), ray_sym_intern("v", 1), cv);
+            ray_release(cv);
+            ray_env_set(ray_sym_intern("NR", 2), rt); ray_release(rt);
+            for (size_t o = 0; o < sizeof ops / sizeof ops[0]; o++) {
+                if (cols[c].type == RAY_TIMESTAMP && !strcmp(ops[o], "sum")) {
+                    /* rejected, as before: the copy and the nullable column alike */
+                    snprintf(q, sizeof q, "(select {r: (sum v) from: NR})");
+                    TEST_ASSERT_FMT(sr_type_error(q), "%s: no type error", q);
+                    snprintf(q, sizeof q, "(select {r: (sum %s) from: NT %s})", cols[c].name, wh[w]);
+                    TEST_ASSERT_FMT(sr_type_error(q), "%s: no type error", q);
+                    continue;
+                }
+                int8_t wt, gt; uint64_t wb, gb;
+                snprintf(q, sizeof q, "(select {r: (%s v) from: NR})", ops[o]);
+                TEST_ASSERT_FMT(sr_repr(q, want, sizeof want), "%s failed", q);
+                TEST_ASSERT_FMT(sr_bits(q, &wt, &wb), "%s failed", q);
+                snprintf(q, sizeof q, "(select {r: (%s %s) from: NT %s})", ops[o], cols[c].name, wh[w]);
+                int64_t before = ray_group_test_scalar_generic_rows();
+                TEST_ASSERT_FMT(sr_repr(q, got, sizeof got), "%s failed", q);
+                int64_t rows = ray_group_test_scalar_generic_rows() - before;
+                TEST_ASSERT_FMT(rows == 0, "%s: %lld rows through the generic per-row path", q, (long long)rows);
+                TEST_ASSERT_FMT(!strcmp(got, want), "%.80s: %.60s, null-free copy %.60s", q, got, want);
+                TEST_ASSERT_FMT(sr_bits(q, &gt, &gb), "%s failed", q);
+                TEST_ASSERT_FMT(gt == wt && gb == wb, "%.80s: type %d bits %016llx, null-free copy type %d bits %016llx",
+                                q, gt, (unsigned long long)gb, wt, (unsigned long long)wb);
+            }
+        }
+    PASS();
+}
 #endif
 
 /* Fix round 2: a piece starting at a row not a multiple of 32 realigns
@@ -7221,6 +7373,7 @@ const test_entry_t scanrange_entries[] = {
     { "scanrange/scalar_route_f64_unaligned", test_scalar_route_f64_unaligned, srr_setup, srr_teardown },
 #ifdef DEBUG
     { "scanrange/scalar_route_typed_loops", test_scalar_route_typed_loops, sr_rt_setup, sr_rt_teardown },
+    { "scanrange/scalar_route_nullable_int", test_scalar_route_nullable_int, sr_rt_setup, sr_rt_teardown },
 #endif
     { "scanrange/eager_select_float_bits", test_eager_select_float_bits, srr_setup, srr_teardown },
     { "scanrange/da_route",           test_da_route,           srr_setup, srr_teardown },

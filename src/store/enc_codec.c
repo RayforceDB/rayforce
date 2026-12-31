@@ -482,6 +482,118 @@ int64_t ray_enc_read(const uint8_t* p, size_t avail, uint8_t enc, uint8_t width,
     return 8 + (int64_t)bb;
 }
 
+/* ---- structure: a body held to what ray_enc_write writes ----
+ * The readers above take a body as written.  A file can be damaged after
+ * it was written: ray_enc_check is run once per vector, before any reader
+ * (enccol.c, vec_check), and accepts only a structure the readers can
+ * expand inside the body: an encoding the slot takes, a width at most T,
+ * each size its encoding's, a run count of 1..n, run ends that rise to n,
+ * and every code below its cap. */
+static int64_t check_child(const uint8_t* p, uint64_t avail, int n, ray_enc_kind_t k,
+                           ray_enc_slot_t slot, int depth, uint64_t vcap);
+
+/* The largest of n RAW T-bit values at p (typed loops: get_raw copies
+ * each through a variable-size memcpy). */
+static uint64_t raw_max(const uint8_t* p, int n, int T) {
+    uint64_t mx = 0;
+#define RAW_MAX(UT) for (int i = 0; i < n; i++) { UT x; memcpy(&x, p + sizeof(UT) * (size_t)i, sizeof x); mx = x > mx ? x : mx; }
+    switch (T) {
+    case 8:  RAW_MAX(uint8_t); break;
+    case 16: RAW_MAX(uint16_t); break;
+    case 32: RAW_MAX(uint32_t); break;
+    default: RAW_MAX(uint64_t); break;
+    }
+#undef RAW_MAX
+    return mx;
+}
+
+/* The RLE ends child at p (its header, then a body check_child held):
+ * nr ends, each above the one before, the last n.  A RAW child (the
+ * writer's for a few hundred runs) is read as u16 in place: read_body's
+ * get_raw copies each end through a variable-size memcpy. */
+static bool ends_rise(const uint8_t* p, size_t avail, int nr, int n, int depth) {
+    uint32_t prev = 0;
+    if (p[0] == RAY_ENC_RAW) {
+        const uint8_t* b = p + 8;
+        for (int i = 0; i < nr; i++) {
+            uint16_t x; memcpy(&x, b + 2 * (size_t)i, 2);
+            if (x <= prev) return false;
+            prev = x;
+        }
+        return prev == (uint32_t)n;
+    }
+    uint64_t ends[RAY_ENC_VEC];
+    (void)ray_enc_read(p, avail, 0, 0, nr, K_U16, RAY_ENC_SLOT_RLE_ENDS, depth, NULL, ends);
+    for (int i = 0; i < nr; i++) {
+        if (ends[i] <= prev) return false;
+        prev = (uint32_t)ends[i];
+    }
+    return prev == (uint32_t)n;
+}
+
+static int64_t check_body(const uint8_t* p, uint64_t avail, uint8_t enc, uint8_t w, int n,
+                          ray_enc_kind_t k, ray_enc_slot_t slot, int depth,
+                          const ray_enc_dict_t* dict, uint64_t vcap) {
+    if (n < 1 || n > RAY_ENC_VEC || enc > RAY_ENC_DICT || !enc_legal(enc, slot, depth, k, dict)) return -1;
+    switch (enc) {
+    case RAY_ENC_RAW: {
+        const int64_t sz = ray_enc_size_raw(n, k.T);
+        if ((uint64_t)sz > avail) return -1;
+        if (vcap && raw_max(p, n, k.T) >= vcap) return -1;   /* RAW codes: every one read */
+        return sz;
+    }
+    case RAY_ENC_CONST:
+        if (avail < 8) return -1;
+        if (vcap) { uint64_t x; get_raw(p, 1, k.T, &x); if (x >= vcap) return -1; }
+        return 8;
+    case RAY_ENC_FOR_BP: {
+        if (w > k.T || (uint64_t)ray_enc_size_for(w) > avail) return -1;
+        if (vcap) {                                           /* every code base + u, u < 2^w */
+            uint64_t base; memcpy(&base, p, 8);
+            if (w >= 64 || (base & tmask(k.T)) + ((1ull << w) - 1) >= vcap) return -1;
+        }
+        return ray_enc_size_for(w);
+    }
+    case RAY_ENC_DELTA_BP:
+        if (vcap || w > k.T || (uint64_t)ray_enc_size_delta(k.T, w) > avail) return -1;
+        return ray_enc_size_delta(k.T, w);
+    case RAY_ENC_RLE: {
+        if (avail < 8) return -1;
+        uint32_t nr; memcpy(&nr, p, 4);
+        if (nr < 1 || nr > (uint32_t)n) return -1;
+        ray_enc_kind_t vk = slot_child_kind(RAY_ENC_SLOT_RLE_VALUES, k);
+        int64_t a = check_child(p + 8, avail - 8, (int)nr, vk, RAY_ENC_SLOT_RLE_VALUES, depth + 1, vcap);
+        if (a < 0) return -1;
+        int64_t e = check_child(p + 8 + a, avail - 8 - (uint64_t)a, (int)nr, K_U16, RAY_ENC_SLOT_RLE_ENDS, depth + 1, 0);
+        if (e < 0) return -1;
+        /* the ends, read now that their child holds: each above the one
+         * before, the last at n (every row written once, none past n) */
+        return ends_rise(p + 8 + a, (size_t)e, (int)nr, n, depth + 1) ? 8 + a + e : -1;
+    }
+    case RAY_ENC_DICT:
+        return check_child(p, avail, n, K_U32, RAY_ENC_SLOT_CODES, depth + 1, vcap ? vcap : 2 * (uint64_t)dict->n);
+    }
+    return -1;
+}
+
+/* A child: its header (encoding, width, 2 zero bytes, u32 body bytes)
+ * inside avail, its body exactly the bytes the header gives. */
+static int64_t check_child(const uint8_t* p, uint64_t avail, int n, ray_enc_kind_t k,
+                           ray_enc_slot_t slot, int depth, uint64_t vcap) {
+    if (avail < 8) return -1;
+    uint32_t bb; memcpy(&bb, p + 4, 4);
+    if (bb > avail - 8) return -1;
+    int64_t b = check_body(p + 8, bb, p[0], p[1], n, k, slot, depth, NULL, vcap);
+    return b == (int64_t)bb ? 8 + (int64_t)bb : -1;
+}
+
+int64_t ray_enc_check(const uint8_t* p, uint64_t avail, uint8_t enc, uint8_t width,
+                      int n, ray_enc_kind_t k, ray_enc_slot_t slot, int depth,
+                      const ray_enc_dict_t* dict, uint64_t vcap) {
+    if (depth == 0) return check_body(p, avail, enc, width, n, k, slot, 0, dict, vcap);
+    return check_child(p, avail, n, k, slot, depth, vcap);
+}
+
 
 /* ---- VALUE_DICT training: distinct sorted values, at most 1<<16 ---- */
 /* Bottom-up merge sort in the logical order of `k`; reentrant (no shared state). */

@@ -42,6 +42,7 @@
 #include "test_rfl.h"
 
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,6 +68,7 @@
 #include "mem/heap.h"       /* ray_heap_test_scribble */
 #include "store/encw.h"
 #include "ops/colbind.h"
+#include "ops/walkmemo.h"   /* ray_dup_budget_set: ;; @dup-budget */
 #include "lang/internal.h"  /* ray_derived_key_fused_off_for_test — ray_test_hooks_off */
 
 /* __RUNTIME is internal test plumbing; runtime API declarations come from
@@ -208,8 +210,11 @@ extern const test_entry_t encfloat_entries[];
 extern const test_entry_t encstr_entries[];
 extern const test_entry_t enconce_entries[];
 extern const test_entry_t enccol_entries[];
+extern const test_entry_t encdamage_entries[];
 extern const test_entry_t large_entries[];
 extern const test_entry_t large_standin_entries[];
+extern const test_entry_t equiv_rule_entries[];
+extern const test_entry_t equiv_rule_standin_entries[];
 extern const test_entry_t colrange_entries[];
 extern const test_entry_t scanrange_entries[];
 extern const test_entry_t aware_entries[];
@@ -269,8 +274,9 @@ static const test_entry_t* const compiled_groups[] = {
     ownership_entries,
     repl_entries,     rowsel_entries,   runtime_entries,  sel_entries, select_merge_entries,
     sort_entries,     splay_entries,    srccheck_entries, builtin_names_entries, store_entries,    enc_entries,
-    encfmt_entries,   encidx_entries,   encfloat_entries, encstr_entries, enconce_entries,   enccol_entries,
+    encfmt_entries,   encidx_entries,   encfloat_entries, encstr_entries, enconce_entries,   enccol_entries, encdamage_entries,
     large_entries,    large_standin_entries,
+    equiv_rule_entries, equiv_rule_standin_entries,
     colrange_entries,
     scanrange_entries,
     aware_entries,
@@ -498,6 +504,17 @@ static test_result_t run_rfl_file(const char* path) {
         free(src);
         SKIP("requires the IPv6 loopback (::1)");
     }
+    /* ";; @dup-budget: N": the file runs with the writers' budget of
+     * duplicated output (ops/walkmemo.h) lowered from 1 GiB to N bytes, so
+     * its limit cases need not write gigabytes; restored when it ends. */
+    uint64_t dup_was = ray_dup_budget;
+    const char* dupd = strstr(src, ";; @dup-budget:");
+    if (dupd) {
+        char* e;
+        unsigned long long b = strtoull(dupd + 15, &e, 10);
+        if (e == dupd + 15 || b == 0) { free(src); FAILF("%s: bad ;; @dup-budget: value", path); }
+        (void)ray_dup_budget_set((uint64_t)b);
+    }
 
     int   line_no       = 0;
     int   assert_count  = 0;  /* tallies LHS -- RHS and EXPR !- SUBSTR lines */
@@ -637,6 +654,7 @@ done:
         res = (test_result_t){ TEST_FAIL, ray_test_fail_buf };
     }
     if (upd && nu) rfl_rewrite_goldens(path, upd_ln, upd_v, nu);
+    (void)ray_dup_budget_set(dup_was);
     free(src);
     return res;
 }
@@ -656,16 +674,19 @@ static bool rfl_file_has(const char* path, const char* needle) {
     return found;
 }
 
-static test_result_t run_rfl_at(int idx) {
-    if (idx < 0 || idx >= g_rfl_count) FAIL("invalid .rfl index");
-    test_result_t r = run_rfl_file(g_rfl[idx].path);
-    if (r.status == TEST_PASS && rfl_file_has(g_rfl[idx].path, ";; @also-unfused")) {
+static test_result_t run_rfl_path(const char* path) {
+    test_result_t r = run_rfl_file(path);
+    if (r.status == TEST_PASS && rfl_file_has(path, ";; @also-unfused")) {
         ray_expr_disable = true;
-        r = run_rfl_file(g_rfl[idx].path);
+        r = run_rfl_file(path);
         ray_expr_disable = false;
         if (r.status == TEST_FAIL) fprintf(stderr, "        (in the unfused pass)\n");
     }
     return r;
+}
+static test_result_t run_rfl_at(int idx) {
+    if (idx < 0 || idx >= g_rfl_count) FAIL("invalid .rfl index");
+    return run_rfl_path(g_rfl[idx].path);
 }
 
 /* The runtime poll mirrors main.c: unified IPC handles are selector ids
@@ -849,7 +870,11 @@ static test_result_t run_guarded(const test_entry_t* e) {
     return (test_result_t){ TEST_FAIL, ray_test_fail_buf };
 }
 
-static int run_one(const test_entry_t* e, int* pass, int* fail, int* skip) {
+/* Shared with this worker's forked children. See the equivalence pass below. */
+static _Atomic(uint64_t)* g_reach;
+static const char* reach_verdict(bool rfl);
+
+static int run_one(const test_entry_t* e, bool left_out, int* pass, int* fail, int* skip) {
     printf("  %-52s  ", e->name);
     fflush(stdout);
 
@@ -860,15 +885,23 @@ static int run_one(const test_entry_t* e, int* pass, int* fail, int* skip) {
     bool settled = ray_test_pool_settle(ray_pool_live());
 
     clock_t t0 = clock();
+    if (left_out) {
+        atomic_store(&g_reach[0], 0);
+        atomic_store(&g_reach[1], 0);
+    }
     test_result_t r = settled ? run_guarded(e)
         : (test_result_t){ TEST_FAIL, "a pool worker never came up (no heap published in 30 s)" };
-
     double ms = (double)(clock() - t0) * 1000.0 / CLOCKS_PER_SEC;
+
+    /* Only the body runs with compression forced, never setup or teardown. */
+    const char* stale = left_out ? reach_verdict(g_rfl_cur >= 0) : NULL;
+    if (stale && r.status != TEST_FAIL) r = (test_result_t){ TEST_FAIL, stale };
 
     if (e->teardown) e->teardown();
     env_restore(env);
 
     print_status(r.status, ms, r.msg);
+    if (stale && r.msg != stale) printf("        %s\n", stale);
 
     if      (r.status == TEST_PASS) (*pass)++;
     else if (r.status == TEST_SKIP) (*skip)++;
@@ -1151,9 +1184,73 @@ static bool rfl_file_saves(const char* path) {
     return false;
 }
 
+/* The equivalence pass changes two things only: what a save decides when it
+ * reads the force flag (ray_store_test_force_reach counts those reads) and
+ * what ray_test_equiv_pass() returns.  A test that reaches neither does the
+ * same work twice, so the pass leaves it out by the rule in
+ * test/test_equiv_rule.c: C tests of the groups below keep the rerun only
+ * when equiv_keep names them (the stress groups always do), and a saving
+ * .rfl file keeps it unless equiv_noop_rfl names it.  The normal pass keeps
+ * the rule honest: g_reach counts both, in memory a test's fork()ed children
+ * share, and a test the rule leaves out fails if either count moved
+ * (run_one).  A child that execs starts with the flag off: nothing to count. */
+extern const char* const equiv_keep[];
+extern const char* const equiv_noop_rfl[];
+static const struct { const test_entry_t* g; bool all; } equiv_groups[] = {
+    { splay_entries, false }, { store_entries, false }, { partition_exec_entries, false },
+    { link_entries, false },
+    /* query-heavy groups that save tables */
+    { stress_eval_entries, true }, { stress_matrix_entries, true }, { stress_random_entries, true },
+    { lang_entries, false }, { index_entries, false }, { csr_entries, false },
+    { domain_entries, false }, { sym_entries, false },
+    { equiv_rule_standin_entries, false },   /* misclassified on purpose: equiv_rule/ */
+    { NULL, false },
+};
+static bool name_listed(const char* const* list, const char* name) {
+    for (int i = 0; list[i]; i++) if (strcmp(list[i], name) == 0) return true;
+    return false;
+}
+/* Whether the rule leaves test i of compiled group g out of the pass. */
+static bool equiv_left_out_c(const test_entry_t* g, int i) {
+    for (int gi = 0; equiv_groups[gi].g; gi++)
+        if (equiv_groups[gi].g == g) return !equiv_groups[gi].all && !name_listed(equiv_keep, g[i].name);
+    return false;
+}
+
+/* g_reach: [0] force-flag reads, [1] ray_test_equiv_pass() calls.  Each
+ * process that runs tests (main() for a serial run, each -j worker) maps
+ * fresh ones, shared with the children it forks only. */
+_Atomic(uint64_t)* equiv_reach_map(void);   /* test/test_equiv_rule.c */
+static void reach_init(void) {
+    g_reach = equiv_reach_map();
+    if (!g_reach) { fprintf(stderr, "test driver: cannot map the equivalence reach counters\n"); exit(2); }
+    ray_store_test_force_reach(&g_reach[0]);
+}
+/* What the normal pass reports for a test the rule leaves out that reached
+ * what the equivalence pass changes; NULL when it reached neither. */
+static const char* reach_verdict(bool rfl) {
+    static char msg[384];
+    unsigned long long saves = atomic_load(&g_reach[0]), calls = atomic_load(&g_reach[1]);
+    if (!saves && !calls) return NULL;
+    char why[160];
+    if (saves && calls)
+        snprintf(why, sizeof why, "reached %llu generation-2 save decision%s and called "
+                 "ray_test_equiv_pass() %llu time%s", saves, saves == 1 ? "" : "s", calls, calls == 1 ? "" : "s");
+    else if (saves)
+        snprintf(why, sizeof why, "reached %llu generation-2 save decision%s", saves, saves == 1 ? "" : "s");
+    else
+        snprintf(why, sizeof why, "called ray_test_equiv_pass() %llu time%s", calls, calls == 1 ? "" : "s");
+    snprintf(msg, sizeof msg, "left out of the equivalence pass, but it %s: its rerun can differ, "
+             "so %s in test/test_equiv_rule.c", why, rfl ? "drop it from equiv_noop_rfl" : "add it to equiv_keep");
+    return msg;
+}
+
 static const test_entry_t* g_equiv_inner;
 static bool g_equiv_on;
-bool ray_test_equiv_pass(void) { return g_equiv_on; }
+bool ray_test_equiv_pass(void) {
+    if (g_reach) atomic_fetch_add(&g_reach[1], 1);
+    return g_equiv_on;
+}
 static void equiv_c_setup(void) {
     if (g_equiv_inner->setup) g_equiv_inner->setup();
     ray_store_test_force_compress(true);
@@ -1166,6 +1263,12 @@ static void equiv_c_teardown(void) {
 }
 static void equiv_rfl_setup(void)    { rfl_setup(); ray_store_test_force_compress(true); g_equiv_on = true; }
 static void equiv_rfl_teardown(void) { g_equiv_on = false; ray_store_test_force_compress(false); rfl_teardown(); }
+test_result_t ray_test_run_rfl(const char* path, bool equiv) {
+    if (equiv) { ray_store_test_force_compress(true); g_equiv_on = true; }
+    test_result_t r = run_rfl_path(path);
+    if (equiv) { g_equiv_on = false; ray_store_test_force_compress(false); }
+    return r;
+}
 
 /* Wall-clock milliseconds (the summary line; scheduling in -j mode). */
 static double now_wall_ms(void) {
@@ -1235,10 +1338,12 @@ typedef struct {
     const test_entry_t* inner;
     double              est_ms;   /* last recorded wall time; -1 = unknown */
     int                 rfl;      /* the .rfl slot an rfl_thunk job runs; -1 = none */
+    bool                left_out; /* the equivalence pass leaves its rerun out: check reach */
 } test_job_t;
 
 static test_job_t* g_jobs;
 static int         g_njobs, g_jobs_cap;
+static int         g_equiv_left_out;   /* equivalence reruns the rule left out */
 
 static void job_add(test_entry_t e, const test_entry_t* inner) {
     if (g_njobs == g_jobs_cap) {
@@ -1255,7 +1360,7 @@ static void job_add_rfl(test_entry_t e, int slot) {
 
 /* allow_large (--allow-large, only with --replay) lists the large/ tests
  * too, for replay_select to keep the named ones: it runs nothing by itself. */
-static void collect_jobs(const char* filter, bool quick, bool allow_large) {
+static void collect_jobs(const char* filter, bool quick, bool allow_large, bool replay) {
     /* Compiled-in groups */
     for (int gi = 0; compiled_groups[gi]; gi++) {
         const test_entry_t* g = compiled_groups[gi];
@@ -1273,7 +1378,10 @@ static void collect_jobs(const char* filter, bool quick, bool allow_large) {
              * check --timeout (pool/watchdog_*), which set RAY_TEST_HANG */
             if (strncmp(g[i].name, "hang/", 5) == 0 && !getenv("RAY_TEST_HANG")) continue;
             if (quick && quick_skipped(g[i].name)) continue;
+            /* misclassified on purpose: only for srccheck-style runs of equiv_rule/ */
+            if (g == equiv_rule_standin_entries && !getenv("RAY_TEST_EQUIV_STANDIN")) continue;
             job_add(g[i], NULL);
+            g_jobs[g_njobs - 1].left_out = equiv_left_out_c(g, i);
         }
     }
 
@@ -1283,32 +1391,32 @@ static void collect_jobs(const char* filter, bool quick, bool allow_large) {
         if (quick && quick_skipped(g_rfl[i].name)) continue;
         job_add_rfl((test_entry_t){ .name = g_rfl[i].name, .func = rfl_thunk,
                                     .setup = rfl_setup, .teardown = rfl_teardown }, i);
+        g_jobs[g_njobs - 1].left_out = name_listed(equiv_noop_rfl, g_rfl[i].name);
     }
 
     /* Equivalence pass: C groups that save and reload tables, then every
-     * .rfl file that saves one.  --quick leaves the whole pass out. */
+     * .rfl file that saves one, less what the rule leaves out (equiv_groups).
+     * --quick leaves the whole pass out. Keep all names available for
+     * --replay, including histories recorded before the trim. */
     if (quick) return;
-    static const test_entry_t* const equiv_groups[] = {
-        splay_entries, store_entries, partition_exec_entries, link_entries,
-        /* query-heavy groups that save tables */
-        stress_eval_entries, stress_matrix_entries, stress_random_entries,
-        lang_entries, index_entries, csr_entries, domain_entries, sym_entries,
-        NULL,
-    };
     char ename[600];
-    for (int gi = 0; equiv_groups[gi]; gi++) {
-        for (int i = 0; equiv_groups[gi][i].name; i++) {
-            snprintf(ename, sizeof ename, "equiv/%s", equiv_groups[gi][i].name);
+    for (int gi = 0; equiv_groups[gi].g; gi++) {
+        const test_entry_t* g = equiv_groups[gi].g;
+        if (g == equiv_rule_standin_entries && !getenv("RAY_TEST_EQUIV_STANDIN")) continue;
+        for (int i = 0; g[i].name; i++) {
+            snprintf(ename, sizeof ename, "equiv/%s", g[i].name);
             if (!name_matches_filter(ename, filter) || equiv_skipped(ename)) continue;
-            job_add((test_entry_t){ .name = tmp_strdup(ename), .func = equiv_groups[gi][i].func,
+            if (!replay && equiv_left_out_c(g, i)) { g_equiv_left_out++; continue; }
+            job_add((test_entry_t){ .name = tmp_strdup(ename), .func = g[i].func,
                                     .setup = equiv_c_setup, .teardown = equiv_c_teardown },
-                    &equiv_groups[gi][i]);
+                    &g[i]);
         }
     }
     for (int i = 0; i < g_rfl_count; i++) {
         snprintf(ename, sizeof ename, "equiv/%.255s", g_rfl[i].name);
         if (!name_matches_filter(ename, filter) || equiv_skipped(ename)) continue;
         if (!rfl_file_saves(g_rfl[i].path)) continue;
+        if (!replay && name_listed(equiv_noop_rfl, g_rfl[i].name)) { g_equiv_left_out++; continue; }
         job_add_rfl((test_entry_t){ .name = tmp_strdup(ename), .func = rfl_thunk,
                                     .setup = equiv_rfl_setup, .teardown = equiv_rfl_teardown }, i);
     }
@@ -1409,7 +1517,7 @@ static test_status_t run_job(const test_job_t* j, int* pass, int* fail, int* ski
     int p0 = *pass, s0 = *skip;
     g_equiv_inner = j->inner;
     g_rfl_cur = j->rfl;
-    run_one(&j->e, pass, fail, skip);
+    run_one(&j->e, j->left_out, pass, fail, skip);
     g_rfl_cur = -1;
     g_equiv_inner = NULL;
     return *pass != p0 ? TEST_PASS : *skip != s0 ? TEST_SKIP : TEST_FAIL;
@@ -1681,6 +1789,7 @@ static void worker_main(pool_t* P, int cmd_fd, int log_fd) {
     dup2(log_fd, STDERR_FILENO);
     close(log_fd);
     if (tmp_root_init() != 0 || private_cwd_enter() != 0) _exit(2);
+    reach_init();
     int pass = 0, fail = 0, skip = 0;
     int32_t j;
     while (read_all(cmd_fd, &j, sizeof j) && j >= 0 && j < g_njobs) {
@@ -1805,6 +1914,9 @@ int heap_child_dfd_churn(int argc, char** argv);
 int pool_child_early_gc(int argc, char** argv);
 int store_child_builtin_registry_oom(int argc, char** argv);
 int compile_child_effect_limit_cold(int argc, char** argv);
+int compile_child_effect_shapes_cold(int argc, char** argv);
+int compile_child_arith_nest_cold(int argc, char** argv);
+int group_child_stack_cold(int argc, char** argv);
 static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "store/col_close_failure",         store_child_col_close_failure },
     { "store/col_append_index_rollback", store_child_col_append_index_rollback },
@@ -1821,6 +1933,9 @@ static const struct { const char* name; test_child_fn fn; } g_children[] = {
     { "pool/early_gc",                   pool_child_early_gc },
     { "store/builtin_registry_oom",      store_child_builtin_registry_oom },
     { "compile/effect_limit_cold",       compile_child_effect_limit_cold },
+    { "compile/effect_shapes_cold",      compile_child_effect_shapes_cold },
+    { "compile/arith_nest_cold",         compile_child_arith_nest_cold },
+    { "group/stack_cold",                group_child_stack_cold },
 };
 
 int test_child_spawn(const char* name, const char* const* args) {
@@ -2126,7 +2241,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    collect_jobs(replay ? NULL : filter, replay ? false : quick, allow_large);
+    collect_jobs(replay ? NULL : filter, replay ? false : quick, allow_large, replay != NULL);
     int missing = replay ? replay_select(replay, allow_large) : 0;
     if (missing < 0) {
         (void)ray_test_rm_rf(g_tmp_root);
@@ -2158,6 +2273,7 @@ int main(int argc, char** argv) {
 #endif
     } else {
         if (private_cwd_enter() != 0) { fprintf(stderr, "cannot enter a private working directory\n"); return 2; }
+        reach_init();
 #if !defined(_WIN32)
         watchdog_start();
 #endif
@@ -2175,6 +2291,8 @@ int main(int argc, char** argv) {
     private_cwd_leave();
     (void)ray_test_rm_rf(g_tmp_root);
 
+    if (g_equiv_left_out)
+        printf("\nequivalence pass: %d rerun%s left out (test/test_equiv_rule.c)\n", g_equiv_left_out, g_equiv_left_out == 1 ? "" : "s");
     printf("\n%s=== %d of %d passed (%d skipped, %d failed) in %.1f s ===%s\n",
            fail ? C_RED : (skip || missing ? C_YELLOW : C_GREEN),
            pass, total, skip, fail, (now_wall_ms() - t0) / 1e3, C_RESET);

@@ -1,0 +1,34 @@
+;; #3536: in a select without by:, a helper that aggregates eval of a
+;; column's written name, (eval 'c) or (eval (quote c)), gives what the same
+;; helper with a bare c gives: eval's text reads the column whole, as c does.
+(set T (table [a b c] (list (til 3) (* 10 (til 3)) (* 100 (til 3)))))
+
+;; the issue's expression, alone, beside a scalar and under where:
+(at (select {r: (map (fn [x] (sum (eval 'c))) a) from: T}) 'r) -- [300 300 300]
+(at (select {r: (map (fn [x] (sum (eval (quote c)))) a) from: T}) 'r) -- [300 300 300]
+(at (select {r: (map (fn [x] (sum (eval 'c))) a) k: 7 from: T}) 'r) -- [300 300 300]
+(at (select {r: (map (fn [x] (sum (eval (quote c)))) a) k: 7 from: T}) 'r) -- [300 300 300]
+(at (select {r: (map (fn [x] (sum (eval 'c))) a) from: T where: (> a 0)}) 'r) -- [300 300]
+(at (select {r: (map (fn [x] (sum (eval (quote c)))) a) from: T where: (> a 0)}) 'r) -- [300 300]
+(at (select {r: (map (fn [x] (sum (eval 'c))) a) k: 7 from: T where: (> a 0)}) 'r) -- [300 300]
+
+;; each the same as with a bare c in that select
+(at (select {r: (map (fn [x] (sum (eval 'c))) (til 3)) from: T}) 'r) -- (at (select {r: (map (fn [x] (sum c)) (til 3)) from: T}) 'r)
+(at (select {r: (map (fn [x] (sum (eval 'c))) (til 3)) from: T}) 'r) -- [300 300 300]
+(at (select {r: (map (fn [x y] (sum (eval 'c))) a b) from: T}) 'r) -- (at (select {r: (map (fn [x y] (sum c)) a b) from: T}) 'r)
+(at (select {r: (map (fn [x y] (sum (eval 'c))) a b) from: T}) 'r) -- [300 300 300]
+(at (select {r: ((fn [x] (sum (eval 'c))) a) from: T}) 'r) -- (at (select {r: ((fn [x] (sum c)) a) from: T}) 'r)
+(at (select {r: ((fn [x] (sum (eval 'c))) a) from: T}) 'r) -- [300]
+(at (select {r: (map (fn [x] (+ x (count (eval 'c)))) a) from: T}) 'r) -- (at (select {r: (map (fn [x] (+ x (count c))) a) from: T}) 'r)
+(at (select {r: (map (fn [x] (+ x (count (eval 'c)))) a) from: T}) 'r) -- [3 4 5]
+(at (select {r: (fold (fn [s x] (+ s (sum (eval 'c)))) 0 a) from: T}) 'r) -- (at (select {r: (fold (fn [s x] (+ s (sum c))) 0 a) from: T}) 'r)
+(at (select {r: (fold (fn [s x] (+ s (sum (eval 'c)))) 0 a) from: T}) 'r) -- [900]
+
+;; a parameter named c does not hide the column from eval's text
+(at (select {r: (map (fn [c] (sum (eval 'c))) a) from: T}) 'r) -- (at (update {r: (map (fn [c] (sum (eval 'c))) a) from: T}) 'r)
+
+;; unchanged: a name that is not a column, grouped, computed code, outside a query
+(at (select {r: (map (fn [x] (eval 'zz)) a) from: T}) 'r) -- [zz zz zz]
+(at (select {r: (map (fn [x] (sum (eval 'c))) a) by: b from: T}) 'r) -- (list [0] [100] [200])
+(at (select {r: (map (fn [x] (eval 'c)) a) from: T}) 'r) -- (list [0 100 200] [0 100 200] [0 100 200])
+(eval 'x) -- 'x

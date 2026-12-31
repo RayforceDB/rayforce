@@ -360,7 +360,9 @@ static void lin_mul_##SUF(const T* const* ap, const T* a, int64_t as, int64_t m,
         }                                                                     \
     }                                                                         \
 }
+// cppcheck-suppress nullPointerArithmetic // ap/bp is NULL only when a/b is given, so `a + i * as` / `b + l * bs` never adds to NULL
 DEF_MICRO(f64, double, lin_v4d, 4)
+// cppcheck-suppress nullPointerArithmetic // ap/bp is NULL only when a/b is given, so `a + i * as` / `b + l * bs` never adds to NULL
 DEF_MICRO(f32, float,  lin_v8f, 8)
 
 /* The same for callers outside that hold F32 matrices as blocks: columns

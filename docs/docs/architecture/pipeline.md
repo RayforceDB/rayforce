@@ -112,7 +112,7 @@ Bottom-up pass that propagates types from leaf nodes (SCAN, CONST) through the D
 
 ### 2. Constant Folding
 
-Evaluates operations on constant inputs at optimization time. For example, `ray_add(const(2), const(3))` is replaced with `const(5)`. Applies to all element-wise arithmetic, comparisons, and logical operations. A symbol constant folds only under `==` and `!=`: its id is no ordered value and no number.
+Evaluates operations on constant inputs at optimization time. For example, `ray_add(const(2), const(3))` is replaced with `const(5)`. Applies to all element-wise arithmetic, comparisons, and logical operations. A symbol constant folds only under `==` and `!=`: its id is no ordered value and no number. An `if` whose condition and two arms are numeric constant atoms folds to the arm it takes, in the type both arms give: `(if true 5 6.0)` is `const(5.0)`, and a null condition takes the else arm. An `if` with any other arm, or a symbol condition, is left to the kernels.
 
 ### 3. Idiom Rewrite
 

@@ -27,6 +27,9 @@
 #include <rayforce.h>
 #include <string.h>
 #include <stdio.h>
+#ifdef DEBUG
+#include <stdatomic.h>
+#endif
 #include "store/colrange.h"
 
 struct ray_sym_domain_s;
@@ -190,6 +193,11 @@ ray_err_t ray_col_resolve_gen_type_err(ray_compress_t mode, int8_t type, const c
  * non-bool `compress` is a domain error.  Returns NULL or an owned error. */
 ray_t* ray_compress_opt_parse(ray_t* opts, bool strict, ray_compress_t* mode);
 void    ray_store_test_force_compress(bool on);   /* equivalence run: absent behaves as true */
+#ifdef DEBUG
+/* Test hook: each save decision that reads the flag above adds 1 to *counter
+ * (atomically; NULL, the default, counts nothing). */
+void    ray_store_test_force_reach(_Atomic(uint64_t)* counter);
+#endif
 
 /* Can generation 2 hold this plain vector (type, no link)?  Index meta:
  * the kind (every fresh kind) and the UNIQUE flag a plain column records;

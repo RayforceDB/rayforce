@@ -33,4 +33,24 @@
 
 #include <rayforce.h>
 
+#include "mem/heap.h"   /* ray_is_direct */
+
+/* A string atom whose text is direct block blk's first len bytes: blk
+ * becomes its storage, trimmed to len + 1.  The call takes blk; on an
+ * error it is freed. */
+ray_t* ray_str_adopt(ray_t* blk, size_t len);
+
+/* A string atom of the len bytes at p, a buffer of ray_alloc_raw,
+ * ray_realloc_raw or the data of a byte block of ray_alloc, of at least
+ * len bytes.  The call takes the buffer: a large one (a direct block)
+ * becomes the string's storage where a copy would hold the text twice
+ * (#3550); a smaller one is copied and freed, as ray_str copies it. */
+static inline ray_t* ray_str_take_raw(char* p, size_t len) {
+    ray_t* blk = (ray_t*)(p - 32);   /* the block header before the data */
+    if (RAY_UNLIKELY(ray_is_direct(blk))) return ray_str_adopt(blk, len);
+    ray_t* v = ray_str(p, len);
+    ray_free(blk);
+    return v;
+}
+
 #endif /* RAY_ATOM_H */

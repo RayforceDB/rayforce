@@ -1,0 +1,39 @@
+;; #3546. A keyless sum of arithmetic over an inner sum, as
+;; (sum (+ (first (enlist v)) (sum v))) beside k: 7, answered [20] on a
+;; table in memory and on a plain splayed one, but raised
+;; "type: sum expects a numeric vector, atom, or list, got ?" on a splayed
+;; table saved with {compress: true}. The fallback that sums the column only
+;; to keep its error summed the encoded slot itself. A compressed column is
+;; now judged by its logical type, without decoding it: a type sum takes
+;; answers as on the plain table, any other raises the plain table's error.
+(.sys.exec "rm -rf /tmp/rfl_ksc3546")
+(set T (table [v f i s d] (list [1 2 3 4] [1.5 2.5 3.5 4.5] (as 'I32 [1 2 3 4]) [a b c d] [2024.01.01 2024.01.02 2024.01.03 2024.01.04])))
+(.db.splayed.set "/tmp/rfl_ksc3546/p/" T)
+(.db.splayed.set "/tmp/rfl_ksc3546/c/" T {compress: true})
+(set P (.db.splayed.get "/tmp/rfl_ksc3546/p/"))
+(set C (.db.splayed.get "/tmp/rfl_ksc3546/c/"))
+(set E (fn [q] (try (q) (fn [e] (get e 'msg)))))
+
+;; the issue's query and its if form: 20 on every table
+(at (select {r: (sum (+ (first (enlist v)) (sum v))) k: 7 from: T}) 'r) -- [20]
+(at (select {r: (sum (+ (first (enlist v)) (sum v))) k: 7 from: P}) 'r) -- [20]
+(at (select {r: (sum (+ (first (enlist v)) (sum v))) k: 7 from: C}) 'r) -- [20]
+(at (select {r: (sum (+ (first (enlist (if (> v 2) 2 3))) (sum v))) k: 7 from: T}) 'r) -- [20]
+(at (select {r: (sum (+ (first (enlist (if (> v 2) 2 3))) (sum v))) k: 7 from: P}) 'r) -- [20]
+(at (select {r: (sum (+ (first (enlist (if (> v 2) 2 3))) (sum v))) k: 7 from: C}) 'r) -- [20]
+;; without k: 7 it answered before as well
+(at (select {r: (sum (+ (first (enlist v)) (sum v))) from: C}) 'r) -- [20]
+
+;; F64 and I32 columns answer as in memory
+(at (select {r: (sum (+ (first (enlist f)) (sum f))) k: 7 from: T}) 'r) -- [24.0]
+(at (select {r: (sum (+ (first (enlist f)) (sum f))) k: 7 from: C}) 'r) -- [24.0]
+(at (select {r: (sum (+ (first (enlist i)) (sum i))) k: 7 from: T}) 'r) -- [20]
+(at (select {r: (sum (+ (first (enlist i)) (sum i))) k: 7 from: C}) 'r) -- [20]
+
+;; a SYM or DATE column raises the plain table's error, never "got ?"
+(E (fn [] (select {r: (sum (+ (first (enlist s)) (sum s))) k: 7 from: T}))) -- "sum expects a numeric or time-duration vector, got SYM"
+(E (fn [] (select {r: (sum (+ (first (enlist s)) (sum s))) k: 7 from: P}))) -- "sum expects a numeric or time-duration vector, got SYM"
+(E (fn [] (select {r: (sum (+ (first (enlist s)) (sum s))) k: 7 from: C}))) -- "sum expects a numeric or time-duration vector, got SYM"
+(E (fn [] (select {r: (sum (+ (first (enlist d)) (sum d))) k: 7 from: P}))) -- "sum expects a numeric or time-duration vector, got DATE"
+(E (fn [] (select {r: (sum (+ (first (enlist d)) (sum d))) k: 7 from: C}))) -- "sum expects a numeric or time-duration vector, got DATE"
+(.sys.exec "rm -rf /tmp/rfl_ksc3546")

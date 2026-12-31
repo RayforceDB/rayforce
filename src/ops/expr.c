@@ -4289,9 +4289,34 @@ static ray_t* expr_eval_full_parted(const ray_expr_t* expr, int64_t nrows) {
     return out;
 }
 
+/* The stack an expression evaluation takes below its coordinator
+ * (expr_eval_full, exec_pred_to_selection, exec_pred_refine_selection) when
+ * this thread runs a task itself: expr_full_block's or expr_refine_fn's
+ * frame (24 KB, most of it the encoded view, which stays on the stack), the
+ * morsel evaluator and a range read under it, and the limit error.  The
+ * deepest measured on x86-64 from the coordinator's caller (its own frame,
+ * 7 to 8 KB, included), stored columns included: 25 KB clang, 34 KB gcc
+ * (#3496).  Checked once per call, on the calling thread before any task
+ * is dispatched: a check in a task would answer or refuse by whether this
+ * thread took one. */
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+enum { EXPR_FULL_ROOM = 64 << 10 };
+#elif defined(__clang__)
+enum { EXPR_FULL_ROOM = 28 << 10 };
+#else
+enum { EXPR_FULL_ROOM = 30 << 10 };
+#endif
+static inline bool expr_room_short(void) {
+    return RAY_UNLIKELY(!ray_stack_ample()) && !ray_stack_has(EXPR_FULL_ROOM);
+}
+static __attribute__((noinline, cold)) ray_t* expr_room_error(void) {
+    return ray_error("limit", "expression: too little of this thread's stack is left to evaluate it");
+}
+
 /* Evaluate compiled expression into a full-length output vector.
  * Replaces exec_node() for expression subtrees — no intermediate vectors. */
 ray_t* expr_eval_full(const ray_expr_t* expr, int64_t nrows) {
+    if (expr_room_short()) return expr_room_error();
     if (expr->has_parted)
         return expr_eval_full_parted(expr, nrows);
 
@@ -4512,6 +4537,7 @@ ray_t* exec_pred_to_selection(ray_graph_t* g, ray_op_t* pred, int64_t nrows,
     *all_pass = false;
     if (!g || !g->table || !pred) return NULL;          /* unsupported */
     if (nrows <= 0) { *all_pass = true; return NULL; }  /* empty = all-pass */
+    if (expr_room_short()) return expr_room_error();
 
     /* Standalone predicate kernels that aren't expr-compilable but have a
      * selection-output worker.  `in`/`not-in` over a flat column + literal set
@@ -4680,6 +4706,7 @@ ray_t* exec_pred_refine_selection(ray_graph_t* g, ray_op_t* pred, ray_t* sel, bo
     ray_rowsel_t* m = ray_rowsel_meta(sel);
     const int64_t nrows = m->nrows;
     if (nrows <= 0 || nrows != ray_table_nrows(g->table)) return NULL;
+    if (expr_room_short()) return expr_room_error();
     if (pred->opcode == OP_EQ || pred->opcode == OP_NE) {
         ray_t* ss = exec_str_refine_selection(g, pred, sel, all_pass);
         if (ss || *all_pass) return ss;            /* answered, or an error */

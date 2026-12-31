@@ -1357,6 +1357,19 @@ static test_result_t test_point_read_equal(void) {
                     u[0] = 0; u[n - 1] = lim - 1;
                     uint64_t len = dict_body((uint8_t*)bodyw, u, w, base);
                     snprintf(what, sizeof what, "DICT type %d dict %u w %d n %d", dtypes[ti], nd, w, n);
+                    if (base + span > 2 * (uint64_t)nd) {
+                        /* wider than the writer's width over nd entries
+                         * (base + 2^w - 1 < 2 nd, #3507): refused, the
+                         * point read declines */
+                        static _Alignas(8) uint8_t ref[RAY_ENC_VEC * 8];
+                        static int64_t pv[RAY_ENC_VEC]; static int8_t res[RAY_ENC_VEC];
+                        TEST_ASSERT_FMT(ray_enccol_test_decode_dict(dtypes[ti], dv, nd, 0, NULL, (const uint8_t*)bodyw,
+                                                                    len, n, false, ref) == -1, "%s: decoded", what);
+                        TEST_ASSERT_EQ_I(ray_enccol_test_point_body(dtypes[ti], dv, nd, RAY_ENC_DICT, 0, 0,
+                                                                    (const uint8_t*)bodyw, len, n, pv, res), 0);
+                        for (int i = 0; i < n; i++) TEST_ASSERT_FMT(res[i] == 0, "%s: row %d served", what, i);
+                        continue;
+                    }
                     test_result_t r = point_case(dtypes[ti], RAY_ENC_DICT, dv, nd, 0, (const uint8_t*)bodyw, len, n, what);
                     if (r.status != TEST_PASS) return r;
                 }
@@ -1407,6 +1420,17 @@ static test_result_t test_dict_kernel_equal(void) {
                     u[0] = 0; u[n - 1] = lim - 1;
                     uint64_t len = dict_body((uint8_t*)bodyw, u, w, base);
                     snprintf(what, sizeof what, "DICT type %d dict %u w %d n %d", dtypes[ti], nd, w, n);
+                    if (base + span > 2 * (uint64_t)nd) {
+                        /* wider than the writer's width over nd entries
+                         * (base + 2^w - 1 < 2 nd, #3507): the reference
+                         * refuses it, the kernel declines */
+                        static _Alignas(8) uint8_t out[RAY_ENC_VEC * 8 + 8];
+                        TEST_ASSERT_FMT(ray_enccol_test_decode_dict(dtypes[ti], dv, nd, 0, NULL, (const uint8_t*)bodyw,
+                                                                    len, n, false, out) == -1, "%s: decoded", what);
+                        TEST_ASSERT_FMT(ray_enccol_test_decode_dict(dtypes[ti], dv, nd, 0, NULL, (const uint8_t*)bodyw,
+                                                                    len, n, true, out) == 0, "%s: kernel decoded", what);
+                        continue;
+                    }
                     test_result_t r = dict_kernel_case(dtypes[ti], dv, nd, (const uint8_t*)bodyw, len, n, 0, NULL, what);
                     if (r.status != TEST_PASS) return r;
                     /* nulls in the bitmap fold in (any code underneath) */

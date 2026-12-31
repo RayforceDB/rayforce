@@ -735,6 +735,9 @@ static test_result_t test_matrix_failure_inject(void) {
     ray_t* sde = ray_enccol_strdict(ray_enccol_of(enc), &sd);
     TEST_ASSERT_NULL(sde);
     TEST_ASSERT_NOT_NULL(sd);
+    /* likewise the per-vector check bits (vec_ok), taken at the first read */
+    ray_enc_vview_t vv0; ray_t* vve = NULL;
+    TEST_ASSERT_EQ_I(ray_enccol_vview(ray_enccol_of(enc), 0, &vv0, &vve), 1);
     ray_mem_stats_t m0, m1; ray_mem_stats(&m0);
     bool done = false;
     int injected = 0;
@@ -4198,6 +4201,132 @@ static test_result_t test_parted_insert_container(void) {
     PASS();
 }
 
+/* A vector descriptor whose payload lies outside its chunk (#3504): an
+ * offset or a length of 2^40, or an offset near 2^64 that wraps, answers
+ * `corrupt` from every reader of the vector instead of reading outside the
+ * mapping: the full read, a range read, a point read (one row, a batch,
+ * a STR cell).  Vector 1 damaged under a RAW vector 0 also reaches the
+ * read-ahead of ray_enccol_raw_view, which reads every RAW payload of the
+ * chunk when vector 0 is viewed: vector 0 still reads.  The file is
+ * replaced, not patched in place, as a restore would leave it. */
+static bool pe_replace(const char* path, long off, uint64_t v) {
+    size_t n = 0;
+    uint8_t* b = slurp(path, &n);
+    if (!b || off < 0 || (size_t)off + 8 > n) { free(b); return false; }
+    memcpy(b + off, &v, 8);
+    bool ok = remove(path) == 0;
+    FILE* f = ok ? fopen(path, "wb") : NULL;
+    ok = f && fwrite(b, 1, n, f) == n;
+    if (f) ok = fclose(f) == 0 && ok;
+    free(b);
+    return ok;
+}
+static const char* pe_code(ray_t* r) {
+    static char code[16];
+    snprintf(code, sizeof code, "%s", (r && RAY_IS_ERR(r)) ? ray_err_code(r) : "");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    return code;
+}
+static int64_t pe_val(int64_t i) {                     /* splitmix64: no codec beats RAW */
+    uint64_t z = (uint64_t)i * 0x9E3779B97F4A7C15ull + 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return (int64_t)(z ^ (z >> 31));
+}
+static test_result_t test_payload_extent_corrupt(void) {
+    /* I64 twice: chunk 0 is VALUE_DICT coded (the dictionary is trained on
+     * it), chunk 1's values miss the dictionary and are RAW */
+    static const char* const cols[] = {
+        "pe_i64", "pe_i64",
+        "(map (fn [x] (format \"row %-30 of the column\" x)) (til 3000))",   /* STR, pooled */
+        "(guid 3000)",
+    };
+    static const int8_t types[] = { RAY_I64, RAY_I64, RAY_STR, RAY_GUID };
+    static const int chunks[] = { 0, 1, 0, 0 };
+    const struct { long field; uint64_t v; } cases[] = {
+        { (long)offsetof(ray_enc_desc_t, payload_off),   (uint64_t)1 << 40 },
+        { (long)offsetof(ray_enc_desc_t, payload_bytes), (uint64_t)1 << 40 },
+        { (long)offsetof(ray_enc_desc_t, payload_off),   UINT64_MAX - 615 },   /* wraps: base - 616 */
+    };
+    char dir[1024], vp[sizeof dir + 2], src[2048];
+    const int64_t ni = RAY_ENC_CHUNK + 3000;
+    ray_t* iv = ray_vec_new(RAY_I64, ni);
+    TEST_ASSERT_TRUE(iv && !RAY_IS_ERR(iv));
+    iv->len = ni;
+    for (int64_t i = 0; i < ni; i++) ((int64_t*)ray_data(iv))[i] = pe_val(i);
+    ray_env_set(ray_sym_intern("pe_i64", 6), iv);
+    ray_release(iv);
+    for (int t = 0; t < 4; t++)
+        for (size_t k = 0; k < sizeof cases / sizeof *cases; k++)
+            for (int j = 0; j < 2; j++) {
+                /* a table of its own: a save over one already read keeps generations */
+                char logical[64]; snprintf(logical, sizeof logical, CS_TMP "/pe%d%zu%d", t, k, j);
+                snprintf(dir, sizeof dir, "%s", ray_test_tmp(logical));
+                snprintf(vp, sizeof vp, "%s/v", dir);
+                snprintf(src, sizeof src, "(.db.splayed.set \"%s\" (table [v] (list %s)) {compress: true})", dir, cols[t]);
+                TEST_ASSERT_STR_EQ(ev_code(src), "");
+                snprintf(src, sizeof src, "(count (ser (at (.db.splayed.get \"%s\") 'v)))", dir);
+                TEST_ASSERT_STR_EQ(ev_code(src), "");                         /* undamaged: reads */
+                size_t n = 0;
+                uint8_t* b = slurp(vp, &n);
+                const int ch = chunks[t];
+                TEST_ASSERT_FMT(b != NULL, "config %d case %zu vector %d: %s unreadable", t, k, j, vp);
+                TEST_ASSERT_TRUE(n >= RAY_ENC_DIR_OFF + (ch + 1) * sizeof(ray_enc_dirent_t));
+                ray_enc_dirent_t de; memcpy(&de, b + RAY_ENC_DIR_OFF + ch * sizeof de, sizeof de);
+                TEST_ASSERT_TRUE(de.offset + sizeof(ray_enc_desc_t) <= n);
+                ray_enc_desc_t d0; memcpy(&d0, b + de.offset, sizeof d0);
+                free(b);
+                TEST_ASSERT_EQ_I(d0.encoding, ch ? RAY_ENC_RAW : d0.encoding);   /* RAW: the read-ahead runs */
+                const long at = (long)de.offset + j * (long)sizeof(ray_enc_desc_t) + cases[k].field;
+                TEST_ASSERT_TRUE(pe_replace(vp, at, cases[k].v));
+                TEST_ASSERT_FMT(strcmp(ev_code(src), "corrupt") == 0, "type %d case %zu vector %d: full read %s",
+                                types[t], k, j, ev_code(src));
+                ray_t* c = ray_col_mmap(vp);
+                TEST_ASSERT_TRUE(c && !RAY_IS_ERR(c) && c->type == RAY_ENCCOL);
+                ray_enccol_t* e = ray_enccol_of(c);
+                ray_col_src_t cs;
+                TEST_ASSERT_NULL(ray_col_src_bind(c, &cs));
+                ray_col_scratch_t sc; ray_col_scratch_init(&sc);
+                ray_col_range_t r;
+                const int64_t r0 = (int64_t)ch * RAY_ENC_CHUNK;
+                const int64_t bad = r0 + (int64_t)j * RAY_ENC_VEC + 7, good = r0 + (int64_t)(1 - j) * RAY_ENC_VEC + 7;
+                TEST_ASSERT_STR_EQ(pe_code(ray_col_range(&cs, good, 5, &sc, &r)), "");
+                TEST_ASSERT_FMT(strcmp(pe_code(ray_col_range(&cs, bad, 5, &sc, &r)), "corrupt") == 0,
+                                "type %d case %zu vector %d: range", types[t], k, j);
+                if (types[t] == RAY_I64) {
+                    int64_t x = 0, xs[2], rows[2] = { bad, bad + 1 };
+                    ray_t* err = NULL;
+                    TEST_ASSERT_EQ_I(ray_enccol_point_i64(e, good, &x, &err), 1);
+                    TEST_ASSERT_EQ_I(x, pe_val(good));
+                    TEST_ASSERT_EQ_I(ray_enccol_point_i64(e, bad, &x, &err), -1);
+                    TEST_ASSERT_STR_EQ(pe_code(err), "corrupt");
+                    err = NULL;
+                    TEST_ASSERT_EQ_I(ray_enccol_points_i64(e, rows, 2, 0, xs, &err), -1);
+                    TEST_ASSERT_STR_EQ(pe_code(err), "corrupt");
+                    int64_t got = 0;
+                    uint8_t dst[RAY_ENC_VEC * 8];
+                    TEST_ASSERT_FMT(strcmp(pe_code(ray_col_range_into(&cs, bad - 7, RAY_ENC_VEC, &sc,
+                                                                      0, dst, &got)), "corrupt") == 0,
+                                    "case %zu vector %d: range into", k, j);
+                }
+                if (types[t] == RAY_STR) {
+                    ray_enc_cellbuf_t cb = { 0 };
+                    const char* sp = NULL; uint32_t sl = 0;
+                    TEST_ASSERT_STR_EQ(pe_code(ray_enccol_str_cell(e, good, &cb, &sp, &sl)), "");
+                    TEST_ASSERT_FMT(strcmp(pe_code(ray_enccol_str_cell(e, bad, &cb, &sp, &sl)), "corrupt") == 0,
+                                    "case %zu vector %d: cell", k, j);
+                    if (cb.heap) ray_free_raw(cb.p);
+                }
+                ray_t* m = ray_enccol_materialize(c);                  /* borrowed, or an owned error */
+                TEST_ASSERT_TRUE(m && RAY_IS_ERR(m));
+                TEST_ASSERT_STR_EQ(pe_code(m), "corrupt");
+                ray_col_scratch_free(&sc);
+                ray_release(c);
+            }
+    ray_env_set(ray_sym_intern("pe_i64", 6), NULL);
+    PASS();
+}
+
 /* A join over a parted table whose segments are partly or wholly encoded
  * (join_parted_seg_count, join_table_has_parted_col, the per-segment and
  * flatten routes) gives the generation-0 answer, on either side. */
@@ -6530,6 +6659,7 @@ const test_entry_t compress_entries[] = {
     { "compress/join_sites_parted",          test_join_sites_parted,          rt_setup, rt_teardown },
     { "compress/dml_parted_gen2",            test_dml_parted_gen2,            rt_setup, rt_teardown },
     { "compress/parted_insert_container",    test_parted_insert_container,    rt_setup, rt_teardown },
+    { "compress/payload_extent_corrupt",     test_payload_extent_corrupt,     rt_setup, rt_teardown },
     { "compress/datalog_query_gen2_equal",   test_datalog_query_gen2_equal,   rt_setup, rt_teardown },
     { "compress/scalar_agg_planning_zoned", test_scalar_agg_planning_zoned, rt_setup, rt_teardown },
     { "compress/dag_presence_without_decode", test_dag_presence_without_decode, rt_setup, rt_teardown },

@@ -1,0 +1,60 @@
+;; @also-unfused
+;; #3569. In a select without by:, a reduction over an inner reduction of
+;; map, pmap or scan whose callback is a lambda written in place, over a
+;; column, reads the column whole, as with a named callback and beside
+;; `k: 7`, not each row's cell, which map and scan refused with "vec arg
+;; must be a list".
+(set t (table [v] (list [1 2 3])))
+(set tt (table [d] (list [2024.01.01 2024.01.02])))
+(set e (table [v] (list (take [1] 0))))
+(set ed (table [d] (list (take [2024.01.01] 0))))
+(set f (fn [x] (+ x 1)))
+(set g (fn [a b] (+ a b)))
+
+;; map: alone, with the named helper and beside k: 7
+(at (select {r: (sum (min (map (fn [x] (+ x 1)) v))) from: t}) 'r) -- [6]
+(at (select {r: (sum (min (map f v))) from: t}) 'r) -- [6]
+(at (select {r: (sum (min (map (fn [x] (+ x 1)) v))) k: 7 from: t}) 'r) -- [6]
+(at (select {r: (sum (min (map (fn [x] (+ x 1)) v))) c: (sum v) from: t}) 'r) -- [6]
+
+;; over a DATE column
+(at (select {r: (avg (min (map (fn [x] (+ x 1)) d))) from: tt}) 'r) -- [8767.0]
+(at (select {r: (avg (min (map f d))) from: tt}) 'r) -- [8767.0]
+(at (select {r: (avg (min (map (fn [x] (+ x 1)) d))) k: 7 from: tt}) 'r) -- [8767.0]
+
+;; pmap
+(at (select {r: (sum (min (pmap (fn [x] (+ x 1)) v))) from: t}) 'r) -- [6]
+(at (select {r: (sum (min (pmap (fn [x] (+ x 1)) v))) k: 7 from: t}) 'r) -- [6]
+(at (select {r: (avg (min (pmap (fn [x] (+ x 1)) d))) from: tt}) 'r) -- [8767.0]
+
+;; scan, scan-left and the initial-value form
+(at (select {r: (sum (min (scan (fn [a b] (+ a b)) v))) from: t}) 'r) -- [3]
+(at (select {r: (sum (min (scan g v))) from: t}) 'r) -- [3]
+(at (select {r: (sum (min (scan (fn [a b] (+ a b)) v))) k: 7 from: t}) 'r) -- [3]
+(at (select {r: (sum (min (scan-left (fn [a b] (+ a b)) v))) from: t}) 'r) -- [3]
+(at (select {r: (sum (min (scan (fn [a b] (+ a b)) 10 v))) from: t}) 'r) -- [33]
+(at (select {r: (sum (min (scan g 10 v))) from: t}) 'r) -- [33]
+
+;; under where:
+(at (select {r: (sum (min (map (fn [x] (+ x 1)) v))) from: t where: (> v 1)}) 'r) -- [6]
+(at (select {r: (sum (min (map (fn [x] (+ x 1)) v))) k: 7 from: t where: (> v 1)}) 'r) -- [6]
+(at (select {r: (sum (min (pmap (fn [x] (+ x 1)) v))) from: t where: (> v 1)}) 'r) -- [6]
+(at (select {r: (sum (min (scan (fn [a b] (+ a b)) v))) from: t where: (> v 1)}) 'r) -- [4]
+(at (select {r: (sum (min (scan (fn [a b] (+ a b)) v))) k: 7 from: t where: (> v 1)}) 'r) -- [4]
+
+;; over no rows: the named helper's answer
+(at (select {r: (sum (min (map (fn [x] (+ x 1)) v))) from: e}) 'r) -- [0]
+(at (select {r: (sum (min (map f v))) from: e}) 'r) -- [0]
+(at (select {r: (avg (min (map (fn [x] (+ x 1)) d))) from: ed}) 'r) -- [0Nf]
+(at (select {r: (avg (min (map f d))) from: ed}) 'r) -- [0Nf]
+(at (select {r: (sum (min (map (fn [x] (+ x 1)) v))) from: t where: (> v 9)}) 'r) -- [0]
+(select {r: (sum (min (scan (fn [a b] (+ a b)) v))) from: e}) !- domain
+(select {r: (sum (min (scan g v))) from: e}) !- domain
+
+;; unchanged: a callback with an effect, map of several collections, and a
+;; collection that is not a column's name keep the reading they had
+(select {r: (sum (min (map (fn [x] (println x) x) v))) from: t}) !- type
+(select {r: (sum (min (scan (fn [a b] (println a) (+ a b)) v))) from: t}) !- type
+(at (select {r: (sum (min (map (fn [x y] (+ x y)) v v))) from: t}) 'r) -- [12]
+(at (select {r: (sum (min (map (fn [x] (+ x 1)) (til v)))) from: t}) 'r) -- [3]
+(at (select {r: (sum (min (map (fn [x] (+ x 1)) [1 2 3]))) from: t}) 'r) -- [6]

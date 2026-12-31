@@ -1,0 +1,68 @@
+;; @requires: posix  (the processes are started through a POSIX shell)
+;; A map whose callback returns one shared string again and again copies it
+;; into the string vector it builds at each cell, and is refused once the
+;; copies pass 1 GiB (#1648).  The copies used to be made before the limit
+;; was seen: 1,099 copies of a shared 1 MB string took 4.3 GB of the heap
+;; and the cgroup killed a server answering it (#3523).  Each repeat now
+;; waits for the end of the walk, so a refused map has not built them.
+(.sys.exec "rm -rf /tmp/rfl_map_shared_str; mkdir -p /tmp/rfl_map_shared_str") -- 0
+
+;; ---- map, pmap and apply refuse with map's limit, in a process whose
+;; heap peak stays far below the copies ----
+(write "/tmp/rfl_map_shared_str/q.rfl" "(set M \"map: a string vector repeats shared strings beyond 1 GiB of extra data\") (set q (fn [g] (try (g) (fn [e] (if (== (get e 'code) 'limit) (get e 'msg) e))))) (set a (q (fn [] (let s (take \"c\" 1000000)) (count (map (fn [i] s) (til 1100)))))) (set b (q (fn [] (let s (take \"c\" 1000000)) (count (pmap (fn [i] s) (til 1100)))))) (set c (q (fn [] (let s (take \"c\" 1000000)) (count (apply (fn [i j] s) (til 1100) (til 1100)))))) (println (== a M) (== b M) (== c M) (< (at (.sys.mem) 'anon-peak) 256000000))")
+(.sys.exec "./rayforce /tmp/rfl_map_shared_str/q.rfl </dev/null 2>&1 | grep -qx 'true true true true'") -- 0
+
+;; ---- a server bounded by --query-mem answers with that limit, not the
+;; request's heap, and answers the next request ----
+(.sys.exec "test/serve.sh /tmp/rfl_map_shared_str/s --query-mem 512M") -- 0
+(set h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rfl_map_shared_str/s/port")))))
+(try (.ipc.send h "((fn [] (let s (take \"c\" 1000000)) (count (map (fn [i] s) (til 1100)))))") (fn [e] (get e 'msg))) -- "map: a string vector repeats shared strings beyond 1 GiB of extra data"
+(.ipc.send h "(+ 1 2)") -- 3
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rfl_map_shared_str/s") -- 0
+;; a map the budget accepts but the cap does not: the repeats' copies, made
+;; once the walk is over, stop at the cap as the walk's own copies did,
+;; rather than fill 256 MB first
+(.sys.exec "test/serve.sh /tmp/rfl_map_shared_str/c --query-mem 32M") -- 0
+(set h (.ipc.open (format "127.0.0.1:%" (trim (read "/tmp/rfl_map_shared_str/c/port")))))
+(set e (try (.ipc.send h "((fn [] (let s (take \"c\" 256)) (count (map (fn [i] s) (til 1000000)))))") (fn [e] e)))
+(get e 'code) -- 'limit
+;; "query memory N exceeds --query-mem 33554432": N stays near the cap
+(< (as 'I64 (at (split (get e 'msg) " ") 2)) 100000000) -- true
+(.ipc.send h "(+ 1 2)") -- 3
+;; and the server's heap never held the copies (500 MB and more when they
+;; went on past the cap)
+(< (.ipc.send h "(at (.sys.mem) 'anon-peak)") 160000000) -- true
+(.ipc.close h)
+(.sys.exec "test/serve.sh --stop /tmp/rfl_map_shared_str/c") -- 0
+(.sys.exec "rm -rf /tmp/rfl_map_shared_str") -- 0
+
+;; ---- a map within the budget gives what it gave: each cell its own copy
+;; of the text, in order, beside other cells and nulls ----
+(set s (take "c" 1000000))
+(set t (concat (take "d" 100) "x"))
+(set r (map (fn [i] s) (til 100)))
+(type r) -- 'STR
+(count r) -- 100
+(all (map (fn [x] (== x s)) r)) -- true
+(set r (pmap (fn [i] s) (til 100)))
+(type r) -- 'STR
+(all (map (fn [x] (== x s)) r)) -- true
+(set r (apply (fn [i j] (if (== 0 (% i 3)) t s)) (til 9) (til 9)))
+(map count r) -- [101 1000000 1000000 101 1000000 1000000 101 1000000 1000000]
+(set r (map (fn [i] (if (== 0 (% i 2)) "" (if (== 1 (% i 4)) s t))) (til 8)))
+(map count r) -- [0 1000000 0 101 0 1000000 0 101]
+(== (at r 7) t) -- true
+(== (at r 5) s) -- true
+;; a cell changed after the map changes that cell alone
+(set r (map (fn [i] t) (til 4)))
+(alter 'r set 1 "y")
+(alter 'r set 2 (concat t t))
+(map count r) -- [101 1 202 101]
+(== (at r 0) t) -- true
+(== (at r 3) t) -- true
+(set r (map (fn [i] (if (== i 50) 1 s)) (til 100)))
+(type r) -- 'LIST
+(== (at r 99) s) -- true
+(at r 50) -- 1
+(count (distinct (map (fn [i] t) (til 1000)))) -- 1

@@ -73,6 +73,7 @@
 #include "ops/ops.h"
 #include "ops/temporal.h"
 #include "ops/idxop.h"
+#include "ops/walkmemo.h"   /* ray_dup_budget */
 
 /* __RUNTIME is internal test plumbing; runtime API declarations come from
  * <rayforce.h>. */
@@ -779,6 +780,40 @@ static test_result_t test_query_name_computed_heads_oom(void) {
                 fprintf(stderr, "  select: allocation %lld failed x%lld: %s, %lld bytes left\n", (long long)nth,
                         (long long)count, ok ? "ok" : "wrong", (long long)tr.net_bytes);
             TEST_ASSERT(ok, "the query, as written or rewritten, or oom");
+            TEST_ASSERT(tr.net_bytes == 0, "nothing left behind");
+        }
+    }
+    ray_release(q);
+    /* #3477: 65 outputs before the call grow the set of bound names.  No
+     * output before the call allocates, so the first allocation is that
+     * growth: failed, it gives oom, never the query as written (NULL). */
+    char src[2048];
+    int at = snprintf(src, sizeof src, "{from: T1815");
+    for (int k = 0; k < 65; k++) at += snprintf(src + at, sizeof src - (size_t)at, " p%d: i", k);
+    snprintf(src + at, sizeof src - (size_t)at, " r: (first ((at D1815 'l) i))}");
+    q = ray_parse(src);
+    TEST_ASSERT(q && !RAY_IS_ERR(q) && q->type == RAY_DICT, "wide query dict");
+    plan = ray_select_plan_named_heads_for_test(q, tbl);
+    TEST_ASSERT(plan && !RAY_IS_ERR(plan) && plan->type == RAY_DICT, "wide: rewritten");
+    ray_release(plan);
+    for (int64_t nth = 1; nth <= 40; nth++) {
+        for (int64_t count = 1; count <= 2; count++) {
+            ray_heap_gc();
+            TEST_ASSERT_TRUE(ray_mem_trace_begin());
+            ray_alloc_fail_set_for_test(nth, count);
+            ray_t* r = ray_select_plan_named_heads_for_test(q, tbl);
+            ray_alloc_fail_set_for_test(0, 0);
+            bool oom = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "oom") == 0;
+            bool ok = nth == 1 ? oom : !r || oom || (!RAY_IS_ERR(r) && r->type == RAY_DICT);
+            if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+            ray_error_clear();
+            ray_heap_gc();
+            ray_mem_trace_t tr;
+            ray_mem_trace_end(&tr);
+            if (!ok || tr.net_bytes != 0)
+                fprintf(stderr, "  wide select: allocation %lld failed x%lld: %s, %lld bytes left\n",
+                        (long long)nth, (long long)count, ok ? "ok" : "wrong", (long long)tr.net_bytes);
+            TEST_ASSERT(ok, "a failed growth is oom; later: as written, rewritten or oom");
             TEST_ASSERT(tr.net_bytes == 0, "nothing left behind");
         }
     }
@@ -1751,6 +1786,62 @@ static test_result_t test_closure_tmpl_script_request_sweeps(void) {
     int64_t grew = (int64_t)tmpl_mem() - (int64_t)m0;
     unlink(path);
     TEST_ASSERT_FMT(grew < 64 * 1024, "a script run kept %lld bytes", (long long)grew);
+    PASS();
+}
+
+/* ---- Test: the writers' duplicate-output budget (#1627) is 1 GiB ----
+ * The production default; test/rfl/lang/shared_values.rfl runs its limit
+ * cases under a lower one (";; @dup-budget:", #3543). */
+static test_result_t test_dup_budget_default(void) {
+    TEST_ASSERT_EQ_U(ray_dup_budget, (uint64_t)1 << 30);
+    PASS();
+}
+
+/* ---- Test: ";; @dup-budget: N" holds only while its file runs (#3543) ----
+ * The file refuses a write of 1.9 MB repeated, which only a lowered budget
+ * does, in its normal and unfused passes and in the equivalence pass; once
+ * it passes, fails, or names no number, the budget is 1 GiB again. */
+static bool dup_budget_file(const char* path, const char* text) {
+    FILE* f = fopen(path, "w");
+    if (!f) return false;
+    bool ok = fputs(text, f) >= 0;
+    return fclose(f) == 0 && ok;
+}
+static test_result_t test_dup_budget_directive_scoped(void) {
+    const uint64_t gib = (uint64_t)1 << 30;
+    const char* pass = ray_test_tmp("/tmp/rf_dup_budget_pass.rfl");
+    TEST_ASSERT_TRUE(dup_budget_file(pass,
+        ";; @dup-budget: 1048576\n;; @also-unfused\n"
+        "(set s (take \"c\" 100000))\n"
+        "(ser (take (list s) 20)) !- limit\n"
+        "(< 0 (count (ser (take (list s) 5)))) -- true\n"));
+    const char* fail = ray_test_tmp("/tmp/rf_dup_budget_fail.rfl");
+    TEST_ASSERT_TRUE(dup_budget_file(fail, ";; @dup-budget: 1048576\n1 -- 2\n"));
+    const char* bad = ray_test_tmp("/tmp/rf_dup_budget_bad.rfl");
+    TEST_ASSERT_TRUE(dup_budget_file(bad, ";; @dup-budget: lots\n1 -- 1\n"));
+    char why[1024];
+    test_result_t r = ray_test_run_rfl(pass, false);
+    snprintf(why, sizeof why, "%s", r.msg ? r.msg : "?");   /* r.msg is the failure buffer */
+    TEST_ASSERT_FMT(r.status == TEST_PASS, "pass: %.900s", why);
+    TEST_ASSERT_EQ_U(ray_dup_budget, gib);
+    r = ray_test_run_rfl(pass, true);
+    snprintf(why, sizeof why, "%s", r.msg ? r.msg : "?");   /* r.msg is the failure buffer */
+    TEST_ASSERT_FMT(r.status == TEST_PASS, "equivalence pass: %.900s", why);
+    TEST_ASSERT_EQ_U(ray_dup_budget, gib);
+    r = ray_test_run_rfl(fail, false);
+    TEST_ASSERT_EQ_I(r.status, TEST_FAIL);
+    TEST_ASSERT_EQ_U(ray_dup_budget, gib);
+    r = ray_test_run_rfl(bad, false);
+    TEST_ASSERT_EQ_I(r.status, TEST_FAIL);
+    TEST_ASSERT_EQ_U(ray_dup_budget, gib);
+    unlink(pass);
+    unlink(fail);
+    unlink(bad);
+    /* and the next write here has the whole budget */
+    ray_t* v = ray_eval_str("(count (ser (take (list (take \"c\" 100000)) 20)))");
+    TEST_ASSERT_NOT_NULL(v);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+    ray_release(v);
     PASS();
 }
 
@@ -6182,7 +6273,9 @@ static test_result_t test_eval_range_shared_once(void) {
                             "(set _Sn (fn [x] (if (> (count x) 0) x (sum (til _SK))))) "
                             "(set _S1 (fn [x] (if (> (max x) 3) [7] (avg (til _SK))))) "
                             "(set _Sb (fn [x] (if (> (max x) 3) [9007199254740993] (avg (til _SK))))) "
-                            "(set _Sp (fn [x] (if (< (sum (til _SK)) 0) x (sum (til _SK))))) 0)");
+                            "(set _Sp (fn [x] (if (< (sum (til _SK)) 0) x (sum (til _SK))))) "
+                            "(set _Sq (fn [x] (if (> (max x) 0) (if (> x 1) (+ x x) x) (sum (til _SK))))) "
+                            "(set _Sz (fn [x] (if (< (max x) 0) (if (> x 1) (+ x x) x) (sum (til _SK))))) 0)");
     TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
     ray_release(t);
     /* `q` the value, `want` it; `probes`, `tils`: the tests a helper's if
@@ -6216,8 +6309,17 @@ static test_result_t test_eval_range_shared_once(void) {
         { "(at (select {r: (_Se x) from: _SU where: (> x 9)}) 'r)", "(take [1] 0)", 0, 0 },
         { "(at (select {r: (_Sn x) from: _SU where: (> x 9)}) 'r)", "(take [1] 0)", 0, 0 },
         { "(at (select {r: (_Sw x) from: _SU where: (> x 9)}) 'r)", "(take [1] 0)", 0, 0 },
-        { "(at (select {r: (_Se x) from: _S0}) 'r)", "(take [1] 0)", 0, 1 },
+        { "(at (select {r: (_Se x) from: _S0}) 'r)", "(take [1] 0)", 0, 0 },
         { "(at (select {r: (_Sn x) from: _S0}) 'r)", "[120]", 0, 1 },
+        /* a helper's body that is an if, its taken arm an if of the rows:
+         * only that arm is reduced, the range in the other never made, by
+         * name, under where: or written in place (#3629); the range made
+         * once where its arm is taken */
+        { "(at (select {r: (_Sq x) from: _SU}) 'r)", "[1 4 6 8]", 0, 0 },
+        { "(at (select {r: (_Sq x) from: _SU where: (> x 2)}) 'r)", "[6 8]", 0, 0 },
+        { "(at (select {r: ((fn [x] (if (> (max x) 0) (if (> x 1) (+ x x) x) (sum (til _SK)))) x) from: _SU}) 'r)",
+          "[1 4 6 8]", 0, 0 },
+        { "(at (select {r: (_Sz x) from: _SU}) 'r)", "[120 120 120 120]", 0, 1 },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         char q[512];
@@ -6235,7 +6337,7 @@ static test_result_t test_eval_range_shared_once(void) {
     }
     ray_t* drop = ray_eval_str("(do (set _SK 0) (set _ST 0) (set _SU 0) (set _SS 0) (set _S0 0) (set _Sh 0) "
                                "(set _Sv 0) (set _Sr 0) (set _Sw 0) (set _Sf 0) (set _Sa 0) (set _Sc 0) (set _Se 0) "
-                               "(set _Sn 0) (set _S1 0) (set _Sb 0) (set _Sp 0))");
+                               "(set _Sn 0) (set _S1 0) (set _Sb 0) (set _Sp 0) (set _Sq 0) (set _Sz 0))");
     if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
     PASS();
 }
@@ -22396,5 +22498,7 @@ const test_entry_t lang_entries[] = {
     { "lang/read_os_reason", test_read_os_reason, lang_setup, lang_teardown },
     { "lang/csv_import_cause_kept", test_csv_import_cause_kept, lang_setup, lang_teardown },
     { "lang/col_file_messages", test_col_file_messages, lang_setup, lang_teardown },
+    { "lang/dup_budget_default", test_dup_budget_default, lang_setup, lang_teardown },
+    { "lang/dup_budget_directive_scoped", test_dup_budget_directive_scoped, lang_setup, lang_teardown },
     { NULL, NULL, NULL, NULL },
 };

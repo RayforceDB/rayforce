@@ -65,8 +65,9 @@ C -- 6
 (eval (list SEL (dict ['a 'r 'from 'by] (list (quote (sum (q (q (q (q n)))))) X TT KK)))) !- length
 (eval (list SEL (dict ['r 'from 'by] (list X TT KK)))) !- length
 ;; A form the walk writes anew is written anew at each place: the per-row
-;; pass tells an if's places apart by its address, and refuses the arm of
-;; the one it read within its depth, not of the one 30 ifs down.
+;; pass tells an if's places apart by its address.  The one 30 ifs down is
+;; registered too, however deep (#3478): row 1 takes its arm W2, two values
+;; for three rows, and raises length, as it does under 3 ifs.
 (set S_select (first (quote (select))))
 (set P1 (quote (+ n 0)))
 (set P2 (list (first (quote (+))) P1 P1))
@@ -80,4 +81,4 @@ C -- 6
 (set S2 (list (first (quote (max))) (list (first (quote (neg))) S1) (list (first (quote (if))) (quote (> n 1)) S1 (first (quote (W2))))))
 (set S3 (list (first (quote (list))) (list (first (quote (if))) true S2 0) (list (first (quote (in))) (first (quote (n))) S2)))
 (set X (list (first (quote (count))) (list (first (quote (+))) (list (first (quote (*))) 0 P8) (list (first (quote (+))) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) (list (first (quote (if))) (quote (> k 0)) S3 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) 0) (list (first (quote (if))) (quote (> (sum n) 2)) (list (first (quote (do))) (quote (+ 1 2)) S2) (first (quote (n))))))))
-(at (eval (list S_select (dict ['a 'r 'from] (list (quote (sum (q (q (q (q n)))))) X TT)))) 'r) -- [3]
+(eval (list S_select (dict ['a 'r 'from] (list (quote (sum (q (q (q (q n)))))) X TT)))) !- length

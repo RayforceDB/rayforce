@@ -345,9 +345,10 @@ bool ray_enc_eval_in(const ray_enc_vview_t* v, const int64_t* set, int nset, uin
         break;
     case RAY_ENC_RLE: eval_runs(v, &(run_pred_t){ true, 0, 0, set, nset }, bits); break;
     case RAY_ENC_DICT: {
-        /* the codes of the set's members: a bitmap over dict_n <= 2^16 codes (8 KB) */
-        uint64_t pass[(1u << 16) / 64];
-        memset(pass, 0, ((size_t)v->dict_n + 63) / 64 * 8);
+        /* the codes of the set's members: a bitmap over the view's 2 x dict_n <= 2^17
+         * codes (16 KB; a code past dict_n, only in a damaged file, reads 0) */
+        uint64_t pass[(1u << 17) / 64];
+        memset(pass, 0, (2 * (size_t)v->dict_n + 63) / 64 * 8);
         for (int s = 0; s < nset; s++) {
             const uint32_t lb = lower_bound(v, set[s]);
             if (lb < v->dict_n && ray_enc_logical(v->dict[lb], v->k) == set[s]) pass[lb >> 6] |= 1ull << (lb & 63);

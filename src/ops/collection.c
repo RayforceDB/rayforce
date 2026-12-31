@@ -1285,10 +1285,21 @@ static ray_t* map_collect(ray_t** pres, ray_t* value, int64_t i, int64_t len,
     if (result->type == RAY_LIST) {
         ((ray_t**)ray_data(result))[result->len++] = value; /* transfer */
     } else if (result->type == RAY_STR) {
-        /* A result held elsewhere too is copied again each time (#1648). */
+        /* A result held elsewhere too is copied again each time (#1648):
+         * a repeat's cell points at its first copy's bytes until the walk
+         * ends within the budget (map_finish), so a refused map has not
+         * built the copies first (#3523).  The cells are reserved. */
         size_t sl = ray_str_len(value);
-        if (RAY_UNLIKELY(ray_dup_copy(dup, value, sl)))
-            return map_limit(pres, value, result);
+        int64_t prev = ray_dup_cell(dup, value, sl, result->len);
+        if (RAY_UNLIKELY(prev != RAY_DUP_CELL_COPY)) {
+            if (prev == RAY_DUP_CELL_OVER) return map_limit(pres, value, result);
+            ray_str_t* cells = (ray_str_t*)ray_data(result);
+            cells[result->len] = cells[prev];
+            result->len++;
+            ray_release(value);
+            *pres = result;
+            return NULL;
+        }
         ray_t* next = ray_str_vec_append(result, ray_str_ptr(value), sl);
         ray_release(value);
         if (RAY_IS_ERR(next)) { ray_release(result); *pres = NULL; return next; }
@@ -1308,6 +1319,49 @@ static ray_t* map_collect(ray_t** pres, ray_t* value, int64_t i, int64_t len,
     }
     *pres = result;
     return NULL;
+}
+
+/* The bytes of a STR result's cells that map_collect pointed at an earlier
+ * cell's, copied to the pool's end now that the walk passed the budget, so
+ * each cell has its own bytes as it did before.  The walk appended every
+ * other pooled cell's bytes in order, so a cell whose offset is not the
+ * end of the bytes before it is such a repeat.  The pool grows as the
+ * walk's appends grew it, and a cancel (--query-mem's included, which a
+ * growth past the cap raises) is polled after each growth and once per
+ * RAY_CANCEL_ROWS cells, so a refused request stops before it fills what
+ * it reserved. */
+__attribute__((noinline, cold)) static ray_t* map_str_own(ray_t* v) {
+    ray_str_t* cells = (ray_str_t*)ray_data(v);
+    int64_t next = 0;
+    for (int64_t i = 0; i < v->len; i++) {
+        ray_str_t* c = &cells[i];
+        if (ray_str_is_inline(c)) continue;
+        if (c->pool_off == (uint64_t)next) { next += c->len; continue; }
+        ray_t* pool = v->str_pool;
+        ray_t* w = ray_str_vec_reserve(v, c->len);   /* v itself: its own, rc 1 */
+        if (RAY_IS_ERR(w)) { ray_release(v); return w; }
+        if ((v->str_pool != pool || (i & (RAY_CANCEL_ROWS - 1)) == 0) && ray_cancel_poll()) {
+            ray_release(v);
+            return ray_error("cancel", "interrupted");
+        }
+        pool = v->str_pool;
+        char* base = (char*)ray_data(pool);
+        memcpy(base + pool->len, base + c->pool_off, c->len);
+        c->pool_off = (uint32_t)pool->len;
+        pool->len += c->len;
+    }
+    return v;
+}
+
+/* End a map-style walk: its error, or its result with the repeats
+ * map_collect deferred copied (map_str_own). */
+static ray_t* map_finish(ray_t* err, ray_t* result, ray_dup_copy_t* dup) {
+    bool again = dup->dup != 0;
+    ray_dup_cell_end(dup);
+    if (err) return err;
+    if (RAY_UNLIKELY(again) && result && result->type == RAY_STR)
+        return map_str_own(result);
+    return result;
 }
 
 /* (map fn val vec) — apply binary fn(val, elem) to each element of vec; val is
@@ -1374,17 +1428,27 @@ static ray_t* map_walk(ray_t* fn, ray_t* val, ray_t* coll, int64_t i, int64_t en
  * Only numeric, temporal and boolean vectors: a SYM, STR or GUID answer
  * carries a domain, a pool or an identity the walk's cells do not.  The
  * body's names must be the globals they are checked as: not bound by a
- * `let` in a frame on the scope stack, not in a closure (a captured local
- * may shadow a builtin's name) and not in a lambda made by a query (query
- * text, where a name may be a column).  While a query runs, the run calls
- * f as the walk calls it, so a name in the body stands for the same value
- * in both, and the checks above take any disagreement to the walk.  Not
+ * `let` in a frame on the scope stack, and not a key of f's closure (a
+ * captured local may shadow a builtin's name).  A lambda made in a query
+ * (query text) captures every column it sees, read or not: its body can
+ * still qualify, since the body reads no name but its parameter and a
+ * call's head names none of the captures.  While a query runs, the run
+ * calls f as the walk calls it, so a name in the body stands for the same
+ * value in both, and the checks above take any disagreement to the walk.  Not
  * under the call profiler, which counts the calls.  Below MAP_WHOLE_MIN
  * elements the walk is cheaper: a run costs about as much as 8 to 9 element
  * calls (the first element's call and each vector op's fixed cost). */
 #define MAP_WHOLE_MIN 10
 
-static bool map_whole_expr(ray_t* e, int64_t param, int depth) {
+/* A closure's key named `name`: a capture the body's call would find
+ * before the global. */
+static bool map_whole_captured(ray_t* keys, int64_t name) {
+    for (int64_t k = 0; k < keys->len; k++)
+        if (ray_read_sym(ray_data(keys), k, RAY_SYM, keys->attrs) == name) return true;
+    return false;
+}
+
+static bool map_whole_expr(ray_t* e, int64_t param, ray_t* keys, int depth) {
     if (!e || depth > 32) return false;
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return true;   /* a symbol literal */
@@ -1395,6 +1459,7 @@ static bool map_whole_expr(ray_t* e, int64_t param, int depth) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || h->i64 == param) return false;
+    if (keys && map_whole_captured(keys, h->i64)) return false;
     ray_t* g = ray_env_get_global(h->i64);
     if (!g || !(g->attrs & RAY_FN_ATOMIC) || (g->attrs & (RAY_FN_SPECIAL_FORM | RAY_FN_RESTRICTED)))
         return false;
@@ -1403,7 +1468,7 @@ static bool map_whole_expr(ray_t* e, int64_t param, int depth) {
     if (ray_env_get(h->i64) != g || ray_env_get_compiled(h->i64) != g) return false;
     if (!((g->type == RAY_UNARY && e->len == 2) || (g->type == RAY_BINARY && e->len == 3))) return false;
     for (int64_t i = 1; i < e->len; i++)
-        if (!map_whole_expr(es[i], param, depth + 1)) return false;
+        if (!map_whole_expr(es[i], param, keys, depth + 1)) return false;
     return true;
 }
 
@@ -1465,14 +1530,20 @@ static ray_t* map_whole(ray_t* fn, ray_t* coll, int64_t len) {
     case RAY_DATE: case RAY_TIME: case RAY_TIMESTAMP: case RAY_TIMESPAN: break;
     default: return NULL;
     }
-    if (LAMBDA_CLOSURE(fn) || LAMBDA_CAPQ(fn)) return NULL;
     if (ray_callprof_on()) return NULL;
+    ray_t* cap = LAMBDA_CLOSURE(fn);
+    ray_t* keys = NULL;
+    if (cap) {
+        if (cap->type != RAY_DICT) return NULL;
+        keys = ray_dict_keys(cap);
+        if (!keys || keys->type != RAY_SYM) return NULL;
+    }
     ray_t* params = LAMBDA_PARAMS(fn);
     ray_t* body = LAMBDA_BODY(fn);
     if (!params || params->type != RAY_SYM || params->len != 1) return NULL;
     if (!body || body->type != RAY_LIST || body->len != 1) return NULL;
     int64_t param = ray_read_sym(ray_data(params), 0, RAY_SYM, params->attrs);
-    if (!map_whole_expr(((ray_t**)ray_data(body))[0], param, 0)) return NULL;
+    if (!map_whole_expr(((ray_t**)ray_data(body))[0], param, keys, 0)) return NULL;
 
     if (WALK_CANCELLED(0)) return WALK_CANCEL_ERR();   /* the walk's first poll */
     int owned = 0;
@@ -1515,8 +1586,7 @@ static ray_t* map_whole(ray_t* fn, ray_t* coll, int64_t len) {
             ray_dup_copy_t dup;
             ray_dup_copy_begin(&dup);
             ray_t* err = map_walk(fn, NULL, coll, lo, len, len, &out, &dup);
-            ray_dup_copy_end(&dup);
-            return err ? err : out;
+            return map_finish(err, out, &dup);
         }
     }
     if (nulls) out->attrs |= RAY_ATTR_HAS_NULLS;
@@ -1798,8 +1868,7 @@ ray_t* ray_map_fn(ray_t** args, int64_t n) {
     ray_dup_copy_t dup;
     ray_dup_copy_begin(&dup);
     ray_t* err = map_walk(fn, n == 3 ? val : NULL, coll, 0, len, len, &result, &dup);
-    ray_dup_copy_end(&dup);
-    return err ? err : result;
+    return map_finish(err, result, &dup);
 }
 
 /* ── pmap (#1248) ─────────────────────────────────────────────────────────
@@ -2133,7 +2202,11 @@ static __attribute__((noinline)) ray_t* pmap_run(ray_t** args, int64_t n) {
     for (uint32_t w = 0; !ret && fail && i < len && w < workers; w++)
         if (fail[w].i == i) ret = pmap_take_fail(&fail[w]);
     if (!ret && i < len) ret = map_walk(fn, val, coll, i, len, len, &result, &dup);   /* the rest */
-    ray_dup_copy_end(&dup);
+    if (ret) ray_dup_cell_end(&dup);
+    else {
+        result = map_finish(NULL, result, &dup);
+        if (RAY_IS_ERR(result)) { ret = result; result = NULL; }
+    }
     if (out) {
         for (int64_t j = 0; j < len; j++) if (out[j]) ray_release(out[j]);
         ray_free_raw(out);
@@ -2666,7 +2739,7 @@ ray_t* ray_apply_fn(ray_t** args, int64_t n) {
     ray_dup_copy_t dup;
     ray_dup_copy_begin(&dup);
     for (int64_t i = 0; i < len; i++) {
-        if (WALK_CANCELLED(i)) { ray_dup_copy_end(&dup); ray_release(result); return WALK_CANCEL_ERR(); }
+        if (WALK_CANCELLED(i)) { ray_dup_cell_end(&dup); ray_release(result); return WALK_CANCEL_ERR(); }
         int owned_a = 0, owned_b = 0;
         ray_t* ea = iter_elem(a, i, &owned_a);
         ray_t* eb = RAY_IS_ERR(ea) ? ea : iter_elem(b, i, &owned_b);
@@ -2674,12 +2747,11 @@ ray_t* ray_apply_fn(ray_t** args, int64_t n) {
         if (owned_a) ray_release(ea);
         if (owned_b) ray_release(eb);
         if (ray_is_lazy(value)) value = ray_lazy_materialize(value);
-        if (RAY_IS_ERR(value)) { ray_dup_copy_end(&dup); ray_release(result); return value; }
+        if (RAY_IS_ERR(value)) { ray_dup_cell_end(&dup); ray_release(result); return value; }
         ray_t* bad = map_collect(&result, value, i, len, &dup);
-        if (bad) { ray_dup_copy_end(&dup); return bad; }
+        if (bad) { ray_dup_cell_end(&dup); return bad; }
     }
-    ray_dup_copy_end(&dup);
-    return result;
+    return map_finish(NULL, result, &dup);
 }
 
 /* ══════════════════════════════════════════
@@ -9965,7 +10037,7 @@ ray_t* ray_fold_right_fn(ray_t** args, int64_t n) {
 
 /* (converge fn x) or (converge n-or-pred fn x) — iterate unary fn from x
  * until fixed point (or cycle back to initial value), for n steps, or while
- * pred holds (matching q's f/[x], n f/[x], and pred f/[x]). */
+ * pred holds (the f/[x], n f/[x], and pred f/[x] forms). */
 ray_t* ray_converge_fn(ray_t** args, int64_t n) {
     if (n < 2 || n > 3)
         return ray_error("domain", "converge: requires 2 or 3 args (fn x) or (n-or-pred fn x), got %lld", (long long)n);

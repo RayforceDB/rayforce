@@ -144,7 +144,8 @@ typedef struct {
     ray_enccol_t*     se;       /* its codes column (with a STR_DICT entry), else NULL */
     const ray_enc_sdict_t* sdict;
     const ray_enc_idict_t* dd;  /* the current segment's persisted DICT, else NULL */
-    int64_t*          remap;    /* sdict->n (dd->n_distinct) ids, -1 unseen; allocated on first use */
+    int64_t*          remap;    /* 2 x sdict->n (a view's codes are below 2n: ray_enccol_vview) or
+                                 * dd->n_distinct ids, -1 unseen; allocated on first use */
     ray_enc_vview_t*  vv;       /* the build's view (on the builder's stack) */
     int64_t           vv_at;    /* the segment-local vector vv describes, -1 none */
     bool              vv_codes; /* vv_at is a STR_DICT view (else read by range) */
@@ -236,9 +237,9 @@ static int sd_view(sd_build_t* b, int64_t v, int64_t vrows, ray_t** err) {
         }
         if (got > 0 && !b->remap) {
             b->remap = ray_enccol_test_nth_alloc_fails() ? NULL       /* the materialization fail hook */
-                     : (int64_t*)ray_alloc_raw((size_t)(b->sdict->n ? b->sdict->n : 1) * sizeof(int64_t));
+                     : (int64_t*)ray_alloc_raw((size_t)(b->sdict->n ? 2 * (size_t)b->sdict->n : 1) * sizeof(int64_t));
             if (!b->remap) { *err = ray_error("oom", NULL); return -1; }
-            for (uint32_t k = 0; k < b->sdict->n; k++) b->remap[k] = -1;
+            for (uint64_t k = 0; k < 2 * (uint64_t)b->sdict->n; k++) b->remap[k] = -1;
         }
     }
     b->vv_at = v; b->vv_codes = got > 0;

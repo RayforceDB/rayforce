@@ -631,7 +631,7 @@ if (s) printf("%.*s\n", (int)len, s);
 
 ### ray_str_vec_set
 
-Replaces the string at index `idx`. Uses COW if the vector is shared, and has the growing writes' contract (the vector taken on success, untouched on failure). The old pool data is not reclaimed immediately; use `ray_str_vec_compact()` to reclaim unused pool space.
+Replaces the string at index `idx`. Uses COW if the vector is shared, and has the growing writes' contract (the vector taken on success, untouched on failure). A shared or file-mapped pool is copied only for a string longer than 12 bytes: a shorter one, and so the null (`"", 0`), is stored in its cell and leaves the pool shared. The old pool data is not reclaimed immediately; use `ray_str_vec_compact()` to reclaim unused pool space.
 
 ### ray_str_vec_insert_at
 
@@ -652,7 +652,7 @@ ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len);
 
 ### ray_str_vec_compact
 
-Rebuilds the string pool, removing unreferenced data and compacting live strings. Use after many `ray_str_vec_set()` calls that leave dead pool entries.
+Rebuilds the string pool, removing unreferenced data and compacting live strings. Use after many `ray_str_vec_set()` calls that leave dead pool entries. A growing write: it takes the vector on success and leaves it untouched on failure. On a slice view, which reads its parent's pool, it answers an owned vector holding only the view's strings and leaves the parent as it was.
 
 ```c
 ray_t* ray_str_vec_compact(ray_t* vec);

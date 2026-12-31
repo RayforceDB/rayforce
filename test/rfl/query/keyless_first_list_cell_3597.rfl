@@ -1,0 +1,54 @@
+;; @also-unfused
+;; #3597: in a keyless select, first or last of a LIST column whose cell is a
+;; collection is one cell: repeated on every row beside an output read over
+;; the rows, one row beside a literal, whatever the cell's length.  The DAG
+;; projection (c: v) and the evaluator's route (c: (eval (quote v))) agree.
+(set tl (table [l v] (list (list [1 2 3] [4 5] [6] [7]) [1 2 3 4])))
+(value (select {c: v q: (first l) from: tl})) -- (list [1 2 3 4] (list [1 2 3] [1 2 3] [1 2 3] [1 2 3]))
+(value (select {q: (first l) c: v from: tl})) -- (list (list [1 2 3] [1 2 3] [1 2 3] [1 2 3]) [1 2 3 4])
+(value (select {c: (eval (quote v)) q: (first l) from: tl})) -- (list [1 2 3 4] (list [1 2 3] [1 2 3] [1 2 3] [1 2 3]))
+(value (select {q: (first l) c: (eval (quote v)) from: tl})) -- (list (list [1 2 3] [1 2 3] [1 2 3] [1 2 3]) [1 2 3 4])
+(value (select {c: (+ v 1) q: (first l) from: tl})) -- (list [2 3 4 5] (list [1 2 3] [1 2 3] [1 2 3] [1 2 3]))
+;; a one-item cell is that cell, not its item
+(value (select {c: v q: (last l) from: tl})) -- (list [1 2 3 4] (list [7] [7] [7] [7]))
+(value (select {c: (eval (quote v)) q: (last l) from: tl})) -- (list [1 2 3 4] (list [7] [7] [7] [7]))
+;; beside a literal: one row
+(value (select {k: 7 q: (first l) from: tl})) -- (list [7] (list [1 2 3]))
+(value (select {k: 7 q: (last l) from: tl})) -- (list [7] (list [7]))
+(value (select {k: 7 q: (first (eval (quote l))) from: tl})) -- (list [7] (list [1 2 3]))
+;; under where: the kept rows' first cell, on each kept row
+(value (select {c: v q: (first l) from: tl where: (> v 1)})) -- (list [2 3 4] (list [4 5] [4 5] [4 5]))
+(value (select {c: (eval (quote v)) q: (first l) from: tl where: (> v 1)})) -- (list [2 3 4] (list [4 5] [4 5] [4 5]))
+(value (select {c: v q: (first l) from: tl where: (> v 1) take: 2})) -- (list [2 3] (list [4 5] [4 5]))
+(value (select {k: 7 q: (first l) from: tl where: (> v 1)})) -- (list [7] (list [4 5]))
+;; a where: keeping no row: as before
+(value (select {c: v q: (first l) from: tl where: (> v 9)})) -- (list [] [])
+(value (select {c: (eval (quote v)) q: (first l) from: tl where: (> v 9)})) -- (list (list) [])
+(value (select {k: 7 q: (first l) from: tl where: (> v 9)})) -- (list [7] [0Nl])
+;; an empty cell
+(set te (table [l v] (list (list (list) [4 5] [6] [7]) [1 2 3 4])))
+(value (select {c: v q: (first l) from: te})) -- (list [1 2 3 4] (list (list) (list) (list) (list)))
+(value (select {c: (eval (quote v)) q: (first l) from: te})) -- (list [1 2 3 4] (list (list) (list) (list) (list)))
+;; a cell as long as the table is still one cell, not a spread
+(set t4 (table [l v] (list (list [1 2 3 9] [4 5] [6] [7]) [1 2 3 4])))
+(value (select {c: v q: (first l) from: t4})) -- (list [1 2 3 4] (list [1 2 3 9] [1 2 3 9] [1 2 3 9] [1 2 3 9]))
+(value (select {c: (eval (quote v)) q: (first l) from: t4})) -- (list [1 2 3 4] (list [1 2 3 9] [1 2 3 9] [1 2 3 9] [1 2 3 9]))
+(value (select {k: 7 q: (first l) from: t4})) -- (list [7] (list [1 2 3 9]))
+;; a string cell stays the string on every row
+(set ts (table [l v] (list (list "abc" "de" "f" "g") [1 2 3 4])))
+(value (select {c: v q: (first l) from: ts})) -- (list [1 2 3 4] (list "abc" "abc" "abc" "abc"))
+(value (select {c: (eval (quote v)) q: (first l) from: ts})) -- (list [1 2 3 4] (list "abc" "abc" "abc" "abc"))
+(value (select {k: 7 q: (first l) from: ts})) -- (list [7] (list "abc"))
+;; outputs that read the cell (#2793): the cell on each row, the reads as before
+(set t3 (table [l v] (list (list [1 2 3] [4 5] [6]) [0 1 2])))
+(value (select {a: (first l) n: v w: a from: t3})) -- (list (list [1 2 3] [1 2 3] [1 2 3]) [0 1 2] (list [1 2 3] [1 2 3] [1 2 3]))
+(value (select {a: (first l) n: v r: (+ a 1) from: t3})) -- (list (list [1 2 3] [1 2 3] [1 2 3]) [0 1 2] [2 3 4])
+(value (select {a: (first l) n: v r: (count a) from: t3})) -- (list (list [1 2 3] [1 2 3] [1 2 3]) [0 1 2] [3 3 3])
+(value (select {a: (first l) n: v r: (sum a) from: t3})) -- (list (list [1 2 3] [1 2 3] [1 2 3]) [0 1 2] [6 6 6])
+(value (select {a: (first l) n: v r: (+ (sum a) 1) from: t3})) -- (list (list [1 2 3] [1 2 3] [1 2 3]) [0 1 2] [7 7 7])
+(value (select {a: (first l) r: (count a) from: t3})) -- (list (list [1 2 3]) [3])
+(value (select {a: (first l) r: (+ (sum a) 1) from: t3})) -- (list (list [1 2 3]) [7])
+;; the rows as before: raze the cell; a length other than the rows raises
+(value (select {c: v q: (raze (first l)) from: t3})) -- (list [0 1 2] [1 2 3])
+(value (select {k: 7 q: (raze (first l)) from: t3})) -- (list [7 7 7] [1 2 3])
+(select {c: v q: (raze (first l)) from: tl}) !- length

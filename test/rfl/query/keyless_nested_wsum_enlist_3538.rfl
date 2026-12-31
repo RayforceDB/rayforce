@@ -1,0 +1,41 @@
+;; @also-unfused
+;; #3538. Beside wsum, a sum of an enlist that reads no column is a
+;; scalar like (sum [1]): the outer sum counts the arithmetic once per
+;; kept row (#3413), instead of handing wsum scalar cells row by row.
+(set t (table [v w] (list [1 2 3 4] [10 20 30 40])))
+(set empty (take t 0))
+(set H (fn [x] (+ 0 x)))
+(set c 0)
+
+(at (select {r: (sum (+ (wsum w v) (sum (enlist 1)))) from: t}) 'r) -- [1204.0]
+(at (select {r: (sum (+ (wsum w v) (sum (enlist 1)))) s: (sum v) from: t}) 'r) -- [1204.0]
+(at (select {r: (sum (+ (wsum w v) (sum (enlist 1)))) k: 7 from: t}) 'r) -- [1204.0]
+(select {r: (sum (+ (wsum w v) (sum (enlist 1)))) c: v from: t}) -- (table [r c] (list [1204.0 1204.0 1204.0 1204.0] [1 2 3 4]))
+(at (select {r: (sum (+ (wsum w v) (sum [1]))) k: 7 from: t}) 'r) -- [1204.0]
+
+(at (select {r: (sum (+ (wsum w v) (sum (enlist 1)))) from: t where: (> v 2)}) 'r) -- [502.0]
+(at (select {r: (sum (+ (wsum w v) (sum (enlist 1)))) k: 7 from: t where: (> v 2)}) 'r) -- [502.0]
+(select {r: (sum (+ (wsum w v) (sum (enlist 1)))) c: v from: t where: (> v 2)}) -- (table [r c] (list [502.0 502.0] [3 4]))
+
+(at (select {r: (sum (+ (wsum w v) (sum (enlist 1)))) from: t where: (> v 9)}) 'r) -- [0.0]
+(at (select {r: (sum (+ (wsum w v) (sum (enlist 1)))) k: 7 from: t where: (> v 9)}) 'r) -- [0.0]
+(count (select {r: (sum (+ (wsum w v) (sum (enlist 1)))) c: v from: t where: (> v 9)})) -- 0
+(at (select {r: (sum (+ (wsum w v) (sum (enlist 1)))) from: empty}) 'r) -- [0.0]
+(count (select {r: (sum (+ (wsum w v) (sum (enlist 1)))) c: v from: empty})) -- 0
+
+;; Through a pure helper, around the arithmetic or around wsum alone.
+(at (select {r: (sum (H (+ (wsum w v) (sum (enlist 1))))) from: t}) 'r) -- [1204.0]
+(at (select {r: (sum (H (+ (wsum w v) (sum (enlist 1))))) k: 7 from: t}) 'r) -- [1204.0]
+(at (select {r: (sum (+ (H (wsum w v)) (sum (enlist 1)))) from: t}) 'r) -- [1204.0]
+(select {r: (sum (+ (H (wsum w v)) (sum (enlist 1)))) c: v from: t}) -- (table [r c] (list [1204.0 1204.0 1204.0 1204.0] [1 2 3 4]))
+(at (select {r: (sum (+ (H (wsum w v)) (sum (enlist 1)))) from: t where: (> v 2)}) 'r) -- [502.0]
+
+;; Unchanged: without wsum an enlist beside a column aggregate builds
+;; rows; bare wsum is one value; the migration form keeps 301.
+(at (select {r: (sum (+ c (+ (sum v) (sum (enlist 1))))) from: t}) 'r) -- [14]
+(at (select {r: (sum (+ c (+ (sum v) (sum (enlist 1))))) k: 7 from: t}) 'r) -- [14]
+(at (select {r: (wsum w v) from: t}) 'r) -- [300.0]
+(at (select {r: (+ 1 (wsum w v)) k: 7 from: t}) 'r) -- [301.0]
+(select {r: (+ 1 (wsum w v)) c: v from: t}) -- (table [r c] (list [301.0 301.0 301.0 301.0] [1 2 3 4]))
+(at (select {r: (+ 1 (wsum w v)) k: 7 from: t where: (> v 2)}) 'r) -- [251.0]
+(at (select {r: (+ 1 (wsum w v)) k: 7 from: t where: (> v 9)}) 'r) -- [1.0]

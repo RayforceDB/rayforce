@@ -35,6 +35,7 @@
 #include "lang/internal.h"
 #include "core/platform.h"
 #include "store/serde.h"
+#include "store/col.h"
 #include <string.h>
 #include <math.h>
 
@@ -2465,6 +2466,99 @@ static test_result_t test_str_vec_compact_all_dead(void) {
     PASS();
 }
 
+/* ---- str_vec_compact on a slice view ---------------------------------- */
+
+/* A slice's aux is slice_parent/slice_offset, not str_pool: compact read
+ * the offset as the pool and crashed (#3544).  It now answers an owned
+ * vector of the view's strings, the parent unchanged, the heap balanced. */
+static void scs_row(char* buf, int64_t i) {
+    snprintf(buf, 64, "pooled_compact_slice_row_%02lld_xxxxxx", (long long)i);
+}
+
+static ray_t* scs_parent(bool dead) {
+    char buf[64];
+    ray_t* v = ray_vec_new(RAY_STR, 30);
+    for (int64_t i = 0; i < 30; i++) {
+        scs_row(buf, i);
+        v = ray_str_vec_append(v, buf, strlen(buf));
+    }
+    if (dead) {   /* overwrite row 25 with a short value: its bytes go dead */
+        v = ray_str_vec_set(v, 25, "short", 5);
+    }
+    return v;
+}
+
+static bool scs_row_eq(ray_t* v, int64_t i, int64_t row, bool dead) {
+    char buf[64];
+    scs_row(buf, row);
+    if (dead && row == 25) strcpy(buf, "short");
+    size_t l = 0;
+    const char* p = ray_str_vec_get(v, i, &l);
+    return p && l == strlen(buf) && memcmp(p, buf, l) == 0;
+}
+
+static test_result_t test_str_vec_compact_slice(void) {
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+
+    for (int dead = 1; dead >= 0; dead--) {
+        ray_t* p = scs_parent(dead);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(p));
+        TEST_ASSERT_EQ_I(p->len, 30);
+        ray_t* pool = p->str_pool;
+        int64_t pool_len = pool->len;
+        uint32_t pool_dead;
+        memcpy(&pool_dead, pool->aux, 4);
+        TEST_ASSERT_TRUE(dead ? pool_dead > 0 : pool_dead == 0);
+
+        ray_t* s = ray_vec_slice(p, 10, 10);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(s));
+        TEST_ASSERT_TRUE(s->attrs & RAY_ATTR_SLICE);
+        ray_t* r = ray_str_vec_compact(s);             /* takes the view */
+        TEST_ASSERT_NOT_NULL(r);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_TRUE(r != p);
+        TEST_ASSERT_FALSE(r->attrs & RAY_ATTR_SLICE);
+        TEST_ASSERT_EQ_I(r->len, 10);
+        for (int64_t i = 0; i < 10; i++)
+            TEST_ASSERT_TRUE(scs_row_eq(r, i, 10 + i, dead));
+        TEST_ASSERT_TRUE(r->str_pool != pool);
+        TEST_ASSERT_EQ_I(p->rc, 1);                    /* the view went */
+
+        TEST_ASSERT_EQ_I(p->len, 30);
+        TEST_ASSERT_TRUE(p->str_pool == pool);
+        TEST_ASSERT_EQ_I(p->str_pool->len, pool_len);
+        for (int64_t i = 0; i < 30; i++)
+            TEST_ASSERT_TRUE(scs_row_eq(p, i, i, dead));
+        ray_release(r);
+
+        /* a null row in the view stays null; a nested view resolves too */
+        ray_t* q = ray_cow(p);
+        ray_vec_set_null(q, 12, true);
+        TEST_ASSERT_TRUE(ray_vec_is_null(q, 12));
+        ray_t* outer = ray_vec_slice(q, 5, 20);
+        ray_t* inner = ray_vec_slice(outer, 5, 10);    /* rows 10..19 */
+        ray_release(outer);
+        r = ray_str_vec_compact(inner);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FALSE(r->attrs & RAY_ATTR_SLICE);
+        TEST_ASSERT_EQ_I(r->len, 10);
+        for (int64_t i = 0; i < 10; i++) {
+            if (i == 2) TEST_ASSERT_TRUE(ray_vec_is_null(r, i));
+            else TEST_ASSERT_TRUE(scs_row_eq(r, i, 10 + i, dead));
+        }
+        TEST_ASSERT_TRUE(r->attrs & RAY_ATTR_HAS_NULLS);
+        ray_release(r);
+        ray_release(q);
+    }
+
+    ray_heap_gc();
+    ray_mem_trace_t tr;
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.net_bytes, 0);
+    PASS();
+}
+
 /* ---- copy_nulls: non-slice source, no-nulls, length mismatch ----------- */
 
 static test_result_t test_vec_copy_nulls_paths(void) {
@@ -4310,7 +4404,204 @@ static test_result_t test_str_pool_cow_concurrent(void) {
     PASS();
 }
 
+/* An inline write (a null or a string of up to RAY_STR_INLINE_MAX bytes)
+ * never touches the text pool, so it leaves a shared or mapped pool where
+ * it is instead of copying all of it (#3508); a pooled write still copies
+ * it.  Either way the pool's other holders keep their cells. */
+#define POOL_N 64
+static void pool_text(int64_t i, char* out) {   /* 30 bytes, i-specific */
+    snprintf(out, 31, "pooled-string-%04lld-of-30-bytes", (long long)i);
+}
+static ray_t* pool_vec(void) {
+    ray_t* v = ray_vec_new(RAY_STR, POOL_N);
+    char b[32];
+    for (int64_t i = 0; i < POOL_N && v && !RAY_IS_ERR(v); i++) {
+        pool_text(i, b);
+        v = ray_str_vec_append(v, b, 30);
+    }
+    return v;
+}
+/* Every cell of v is the original text, except cell `skip` (-1: none). */
+static bool pool_cells_intact(ray_t* v, int64_t skip) {
+    if (!v || RAY_IS_ERR(v) || v->len < POOL_N) return false;
+    char b[32];
+    for (int64_t i = 0; i < POOL_N; i++) {
+        if (i == skip) continue;
+        pool_text(i, b);
+        if (!growth_string_is(v, i, b)) return false;
+    }
+    return true;
+}
+static uint32_t pool_dead_of(ray_t* pool) {
+    uint32_t d;
+    memcpy(&d, pool->aux, 4);
+    return d;
+}
+
+static test_result_t test_str_inline_write_shared_pool(void) {
+    static const char* inl[] = { "", "x", "exactly-12-b" };
+    for (int mode = 0; mode < 2; mode++) {               /* 0 set, 1 append */
+        for (size_t k = 0; k < sizeof inl / sizeof *inl; k++) {
+            ray_t* held = pool_vec();
+            TEST_ASSERT_FALSE(RAY_IS_ERR(held));
+            ray_t* pool = held->str_pool;
+            uint32_t dead = pool_dead_of(pool);
+            ray_retain(held);
+            size_t n = strlen(inl[k]);
+            ray_t* w = mode == 0 ? ray_str_vec_set(held, 3, inl[k], n)
+                                 : ray_str_vec_append(held, inl[k], n);
+            TEST_ASSERT_NOT_NULL(w);
+            TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+            TEST_ASSERT_TRUE(w != held);
+            TEST_ASSERT_TRUE(w->str_pool == pool);            /* not copied */
+            TEST_ASSERT_EQ_I(ray_atomic_load(&pool->rc), 2);
+            TEST_ASSERT_EQ_I(pool_dead_of(pool), dead);         /* the holder's pool untouched */
+            TEST_ASSERT_TRUE(pool_cells_intact(held, -1));
+            TEST_ASSERT_EQ_I(held->len, POOL_N);
+            TEST_ASSERT_TRUE(pool_cells_intact(w, mode == 0 ? 3 : -1));
+            TEST_ASSERT_TRUE(growth_string_is(w, mode == 0 ? 3 : POOL_N, inl[k]));
+            TEST_ASSERT_EQ_I(w->len, mode == 0 ? POOL_N : POOL_N + 1);
+            if (n == 0) TEST_ASSERT_TRUE(ray_vec_has_nulls(w));
+            /* A pooled write afterwards still takes its own pool. */
+            const char* lng = "a string that goes into the pool";
+            w = mode == 0 ? ray_str_vec_set(w, 5, lng, strlen(lng))
+                          : ray_str_vec_append(w, lng, strlen(lng));
+            TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+            TEST_ASSERT_TRUE(w->str_pool != pool);
+            TEST_ASSERT_EQ_I(ray_atomic_load(&pool->rc), 1);
+            TEST_ASSERT_TRUE(growth_string_is(w, mode == 0 ? 5 : POOL_N + 1, lng));
+            TEST_ASSERT_TRUE(growth_string_is(w, mode == 0 ? 3 : POOL_N, inl[k]));
+            TEST_ASSERT_TRUE(pool_cells_intact(held, -1));
+            ray_release(w);
+            ray_release(held);
+        }
+    }
+    /* Held once: the dead bytes of a replaced pooled string still count. */
+    ray_t* v = pool_vec();
+    ray_t* pool = v->str_pool;
+    v = ray_str_vec_set(v, 0, "", 0);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+    TEST_ASSERT_TRUE(v->str_pool == pool);
+    TEST_ASSERT_EQ_I(pool_dead_of(pool), 30);
+    ray_release(v);
+    PASS();
+}
+
+/* Bytes left dead by inline writes into a shared pool are not counted
+ * (the count lives in the pool's header, which is not the writer's), so
+ * compact finds them from the cells: once the holder lets go, compact
+ * still reclaims them (#3508). */
+static test_result_t test_str_compact_after_shared_inline(void) {
+    for (int all = 0; all < 2; all++) {
+        ray_t* v = pool_vec();
+        TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+        ray_t* held = v;
+        ray_retain(held);
+        for (int64_t i = 0; i < POOL_N; i++)
+            if (all || i % 2 == 0) {
+                v = ray_str_vec_set(v, i, i % 4 == 0 ? "" : "short", i % 4 == 0 ? 0 : 5);
+                TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+            }
+        TEST_ASSERT_TRUE(v->str_pool == held->str_pool);
+        ray_release(held);                     /* v is the pool's only holder */
+        v = ray_str_vec_compact(v);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+        if (all) TEST_ASSERT_NULL(v->str_pool);
+        else {
+            TEST_ASSERT_NOT_NULL(v->str_pool);
+            TEST_ASSERT_EQ_I(v->str_pool->len, 30 * (POOL_N / 2));
+        }
+        char b[32];
+        for (int64_t i = 0; i < POOL_N; i++) {
+            if (all || i % 2 == 0) TEST_ASSERT_TRUE(growth_string_is(v, i, i % 4 == 0 ? "" : "short"));
+            else { pool_text(i, b); TEST_ASSERT_TRUE(growth_string_is(v, i, b)); }
+        }
+        /* Nothing dead: compact keeps the vector and its pool as they are. */
+        ray_t* pool = v->str_pool;
+        ray_t* same = ray_str_vec_compact(v);
+        TEST_ASSERT_TRUE(same == v && same->str_pool == pool);
+        ray_release(same);
+    }
+    PASS();
+}
+
+static test_result_t test_str_null_write_slice(void) {
+    ray_t* v = pool_vec();
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+    ray_t* s = ray_vec_slice(v, 10, 20);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(s));
+    s = ray_str_vec_set(s, 2, "", 0);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(s));
+    TEST_ASSERT_TRUE(growth_string_is(s, 2, ""));
+    char b[32];
+    pool_text(13, b);
+    TEST_ASSERT_TRUE(growth_string_is(s, 3, b));
+    TEST_ASSERT_TRUE(pool_cells_intact(v, -1));
+    TEST_ASSERT_FALSE(ray_vec_has_nulls(v));
+    ray_release(s);
+    ray_release(v);
+    PASS();
+}
+
+#define POOL_TMP "/tmp/rayforce_vec_str_pool"
+static test_result_t test_str_inline_write_mapped_pool(void) {
+    const char* dir = ray_test_tmp(POOL_TMP);
+    (void)ray_test_rm_rf(dir);
+    TEST_ASSERT_EQ_I(ray_test_mkdir_p(dir), 0);
+    char path[1024];
+    snprintf(path, sizeof path, "%s/c", dir);
+    ray_t* src = pool_vec();
+    TEST_ASSERT_FALSE(RAY_IS_ERR(src));
+    TEST_ASSERT_EQ_I(ray_col_save(src, path), RAY_OK);
+    ray_release(src);
+    const char* lng = "a string that goes into the pool";
+    /* mode: 0 null set, 1 short set, 2 short append, 3 pooled set,
+     * 4 pooled append; held once and held twice. */
+    for (int mode = 0; mode < 5; mode++) {
+        for (int twice = 0; twice < 2; twice++) {
+            ray_t* m = ray_col_mmap(path);
+            TEST_ASSERT_NOT_NULL(m);
+            TEST_ASSERT_FALSE(RAY_IS_ERR(m));
+            ray_t* pool = m->str_pool;
+            TEST_ASSERT_TRUE(pool && pool->mmod == 3);
+            if (twice) ray_retain(m);
+            const char* t = mode == 0 ? "" : mode <= 2 ? "short" : lng;
+            size_t n = strlen(t);
+            bool app = mode == 2 || mode == 4;
+            ray_t* w = app ? ray_str_vec_append(m, t, n) : ray_str_vec_set(m, 7, t, n);
+            TEST_ASSERT_NOT_NULL(w);
+            TEST_ASSERT_FALSE(RAY_IS_ERR(w));
+            int64_t at = app ? POOL_N : 7;
+            TEST_ASSERT_TRUE(growth_string_is(w, at, t));
+            TEST_ASSERT_TRUE(pool_cells_intact(w, app ? -1 : 7));
+            /* Inline writes keep the mapped pool, except an append to the
+             * mapped column itself, whose cells move to the heap. */
+            if (mode >= 3)                    TEST_ASSERT_TRUE(w->str_pool != pool);
+            else if (mode <= 1 || twice)      TEST_ASSERT_TRUE(w->str_pool == pool);
+            if (twice) {
+                TEST_ASSERT_TRUE(w != m);
+                TEST_ASSERT_TRUE(m->str_pool == pool);
+                TEST_ASSERT_TRUE(pool_cells_intact(m, -1));
+                TEST_ASSERT_EQ_I(m->len, POOL_N);
+                ray_release(m);
+            }
+            ray_release(w);
+            ray_t* f = ray_col_mmap(path);     /* the file is as saved */
+            TEST_ASSERT_FALSE(RAY_IS_ERR(f));
+            TEST_ASSERT_EQ_I(f->len, POOL_N);
+            TEST_ASSERT_TRUE(pool_cells_intact(f, -1));
+            ray_release(f);
+        }
+    }
+    (void)ray_test_rm_rf(dir);
+    PASS();
+}
+
 const test_entry_t vec_entries[] = {
+    { "vec/str_inline_write_shared_pool", test_str_inline_write_shared_pool, vec_setup, vec_teardown },
+    { "vec/str_inline_write_mapped_pool", test_str_inline_write_mapped_pool, vec_setup, vec_teardown },
+    { "vec/str_compact_after_shared_inline", test_str_compact_after_shared_inline, vec_setup, vec_teardown },
+    { "vec/str_null_write_slice", test_str_null_write_slice, vec_setup, vec_teardown },
     { "vec/str_pool_cow_concurrent", test_str_pool_cow_concurrent, vec_setup, vec_teardown },
     { "vec/cast_unflagged_i32_temporal", test_cast_unflagged_i32_temporal, vec_setup, vec_teardown },
     { "vec/grow_ordinary_cow_modes", test_vec_grow_ordinary_cow_modes, vec_setup, vec_teardown },
@@ -4397,6 +4688,7 @@ const test_entry_t vec_entries[] = {
     { "vec/str_insert_at_takes", test_str_vec_insert_at_takes, vec_setup, vec_teardown },
     { "vec/str_compact_paths", test_str_vec_compact_paths, vec_setup, vec_teardown },
     { "vec/str_compact_all_dead", test_str_vec_compact_all_dead, vec_setup, vec_teardown },
+    { "vec/str_compact_slice", test_str_vec_compact_slice, vec_setup, vec_teardown },
     { "vec/copy_nulls_paths", test_vec_copy_nulls_paths, vec_setup, vec_teardown },
     { "vec/get_paths", test_vec_get_paths, vec_setup, vec_teardown },
     { "vec/sym_vec_w64", test_sym_vec_w64, vec_setup, vec_teardown },

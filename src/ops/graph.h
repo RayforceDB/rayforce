@@ -26,4 +26,8 @@
 
 #include "ops.h"
 
+#ifdef DEBUG
+extern _Thread_local uint32_t ray_graph_new_calls_for_test;
+#endif
+
 #endif /* RAY_GRAPH_H */

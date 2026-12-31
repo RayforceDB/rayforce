@@ -1,0 +1,58 @@
+;; #3593. Beside another output, an aggregate over eval of quoted code that
+;; reads no column gives what it gives alone: the atom stands for every
+;; kept row.  Code that reads a column, also inside a helper, counts once.
+(set t (table [v] (list [1 2 3 4])))
+(set qq (quote (sum 7)))
+(at (select {r: (prod (eval (quote (sum 7)))) from: t}) 'r) -- [2401]
+(at (select {r: (prod (eval (quote (sum 7)))) k: 7 from: t}) 'r) -- [2401]
+(at (select {k: 7 r: (prod (eval (quote (sum 7)))) from: t}) 'r) -- [2401]
+(at (select {r: (+ 0 (prod (eval (quote (sum 7))))) k: 7 from: t}) 'r) -- [2401]
+(at (select {r: (prod (eval (parse "(sum 7)"))) k: 7 from: t}) 'r) -- [2401]
+(at (select {r: (prod (eval qq)) k: 7 from: t}) 'r) -- [2401]
+(at (select {r: (sum (eval (quote (sum 7)))) from: t}) 'r) -- [28]
+(at (select {r: (sum (eval (quote (sum 7)))) k: 7 from: t}) 'r) -- [28]
+(at (select {r: (count (eval (quote (sum 7)))) from: t}) 'r) -- [4]
+(at (select {r: (count (eval (quote (sum 7)))) k: 7 from: t}) 'r) -- [4]
+(at (select {r: (sum (eval (quote (+ 3 4)))) k: 7 from: t}) 'r) -- [28]
+
+;; a where: keeping some rows and none
+(at (select {r: (prod (eval (quote (sum 7)))) from: t where: (> v 2)}) 'r) -- [49]
+(at (select {r: (prod (eval (quote (sum 7)))) k: 7 from: t where: (> v 2)}) 'r) -- [49]
+(at (select {r: (sum (eval (quote (sum 7)))) from: t where: (< v 0)}) 'r) -- [0]
+(at (select {r: (sum (eval (quote (sum 7)))) k: 7 from: t where: (< v 0)}) 'r) -- [0]
+(at (select {r: (prod (eval (quote (sum 7)))) from: t where: (< v 0)}) 'r) -- [1]
+(at (select {r: (prod (eval (quote (sum 7)))) k: 7 from: t where: (< v 0)}) 'r) -- [1]
+
+;; the code runs once
+(set N 0)
+(at (select {r: (sum (eval (quote (do (set N (+ N 1)) 5)))) k: 7 from: t}) 'r) -- [20]
+N -- 1
+(set N 0)
+(at (select {r: (sum (eval (quote (do (set N (+ N 1)) 5)))) from: t}) 'r) -- [20]
+N -- 1
+
+;; a helper that reads no column stands for every row
+(set G (fn [] 5))
+(at (select {r: (sum (eval (quote (G)))) from: t}) 'r) -- [20]
+(at (select {r: (sum (eval (quote (G)))) k: 7 from: t}) 'r) -- [20]
+(at (select {r: (+ 0 (sum (eval (quote (G))))) from: t}) 'r) -- [20]
+(at (select {r: (sum (eval (quote (G)))) from: t where: (> v 2)}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (G)))) k: 7 from: t where: (> v 2)}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (G)))) from: t where: (< v 0)}) 'r) -- [0]
+(at (select {r: (sum (eval (quote (G)))) k: 7 from: t where: (< v 0)}) 'r) -- [0]
+
+;; code that reads a column, inline or in a helper, counts once
+(set H (fn [] (sum v)))
+(at (select {r: (sum (eval (quote (sum v)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (sum v)))) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (H)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (H)))) k: 7 from: t}) 'r) -- [10]
+(at (select {r: (+ 0 (sum (eval (quote (H))))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (H)))) from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (eval (quote (H)))) k: 7 from: t where: (> v 2)}) 'r) -- [7]
+(at (select {r: (sum (eval (quote (H)))) from: t where: (< v 0)}) 'r) -- [0]
+(at (select {r: (sum (eval (quote (H)))) k: 7 from: t where: (< v 0)}) 'r) -- [0]
+
+;; by: is unchanged: each group's rows
+(at (select {r: (sum (eval (quote 5))) from: t by: v}) 'r) -- [5 5 5 5]
+(at (select {r: (sum (eval (quote 5))) k: 7 from: t by: v}) 'r) -- [5 5 5 5]

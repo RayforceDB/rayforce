@@ -70,7 +70,8 @@
 (set F first)
 (select {r: (A (F d)) n: 7 from: dates}) -- (pair 8766.0)
 ((fn [a f] (select {r: (a (f d)) n: 7 from: dates})) med first) -- (pair 8766.0)
-((fn [d] (at (select {r: (avg (first d)) n: 7 from: dates}) 'r)) [a b]) -- [a]
+;; a SYM parameter is refused beside n: 7 as alone (#3553)
+(try ((fn [d] (at (select {r: (avg (first d)) n: 7 from: dates}) 'r)) [a b]) (fn [x] (at x 'msg))) -- "select: aggregation does not admit input type SYM"
 ((fn [first] (at (select {r: (avg (first d)) n: 7 from: dates}) 'r)) (fn [x] 42)) -- [42.0]
 ((fn [avg] (at (select {r: (avg (first d)) n: 7 from: dates}) 'r)) (fn [x] 42)) -- [42 42]
 

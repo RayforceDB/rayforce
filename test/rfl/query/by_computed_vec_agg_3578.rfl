@@ -1,0 +1,57 @@
+;; Under by:, an aggregate of a `map` the query computes, of a length no
+;; rows have, reads it whole in every group, as (sum (til 3)) and a literal
+;; vector of that length are read (#3578).  It was read by the group's row
+;; ids, with nulls past its end: (sum (map id [7 8])) was [15 0 0].
+(set t (table [v w] (list [1 2 3 4 5 6] [1 1 2 2 3 3])))
+(set id (fn [c] c))
+(at (select {r: (sum (map id [7 8])) from: t by: w}) 'r) -- [15 15 15]
+(at (select {r: (sum (map (fn [c] c) [7 8])) from: t by: w}) 'r) -- [15 15 15]
+(at (select {r: (sum (map eval (list (quote 7) (quote 8)))) from: t by: w}) 'r) -- [15 15 15]
+(at (select {r: (sum (map id [7 8])) k: 7 from: t by: w}) 'r) -- [15 15 15]
+(at (select {k: 7 r: (sum (map id [7 8])) from: t by: w}) 'r) -- [15 15 15]
+;; as the literal and a builtin's collection give in the same query
+(at (select {r: (sum [7 8]) from: t by: w}) 'r) -- [15 15 15]
+(at (select {r: (sum (til 3)) from: t by: w}) 'r) -- [3 3 3]
+;; shorter and longer than the table
+(at (select {r: (sum (map id [7 8 9 10 11])) from: t by: w}) 'r) -- [45 45 45]
+(at (select {r: (sum (map id [7 8 9 10 11 12 13 14])) from: t by: w}) 'r) -- [84 84 84]
+;; each aggregate, med on its own kernel's route too
+(at (select {r: (max (map id [7 8])) from: t by: w}) 'r) -- [8 8 8]
+(at (select {r: (min (map id [7 8])) from: t by: w}) 'r) -- [7 7 7]
+(at (select {r: (avg (map id [7 8])) from: t by: w}) 'r) -- [7.5 7.5 7.5]
+(at (select {r: (med (map id [7 8])) from: t by: w}) 'r) -- [7.5 7.5 7.5]
+(at (select {r: (med (map id [7 8 9 10 11 12 13 14])) from: t by: w}) 'r) -- [10.5 10.5 10.5]
+(at (select {r: (count (map id [7 8])) from: t by: w}) 'r) -- [2 2 2]
+(at (select {r: (count (map id [7 8 9 10 11 12 13])) from: t by: w}) 'r) -- [7 7 7]
+(at (select {r: (sum (map id [1.5 2.5])) from: t by: w}) 'r) -- [4.0 4.0 4.0]
+;; several keys, a computed key, a sort, beside a column's aggregate
+(at (select {r: (sum (map id [7 8])) from: t by: [w v]}) 'r) -- [15 15 15 15 15 15]
+(at (select {r: (sum (map id [7 8])) from: t by: {k: (> v 3)}}) 'r) -- [15 15]
+(at (select {r: (sum (map id [7 8])) from: t by: w asc: w}) 'r) -- [15 15 15]
+(at (select {r: (sum (map id [7 8])) s: (sum v) from: t by: w}) 's) -- [3 7 11]
+(at (select {r: (sum (map id [7 8])) s: (sum v) from: t by: w}) 'r) -- [15 15 15]
+;; under where:, a length neither the kept rows nor the table have
+(at (select {r: (sum (map id [7 8])) from: t by: w where: (!= v 3)}) 'r) -- [15 15 15]
+(at (select {r: (sum (map id [7 8 9])) from: t by: w where: (> v 2)}) 'r) -- [24 24]
+;; as long as the table, a map is read as a column, as the literal is
+(set V6 [7 8 9 10 11 12])
+(at (select {r: (sum (map id V6)) from: t by: w}) 'r) -- [15 19 23]
+(at (select {r: (sum V6) from: t by: w}) 'r) -- [15 19 23]
+;; Known limit: under a where: that drops rows, a map as long as the kept
+;; rows is read by their ids, and one as long as the table before the
+;; where: by the kept rows' ids too, where the literal is filtered first.
+(set V4 [7 8 9 10])
+(at (select {r: (sum (map id V4)) from: t by: w where: (> v 2)}) 'r) -- [15 19]
+(at (select {r: (sum (map id V6)) from: t by: w where: (> v 2)}) 'r) -- [15 19]
+(at (select {r: (sum (map id V6)) from: t by: w where: (!= v 3)}) 'r) -- [15 9 21]
+;; a map that reads a column runs over each group's rows, unchanged
+(at (select {r: (sum (map id v)) from: t by: w}) 'r) -- [3 7 11]
+(at (select {r: (sum (map id (distinct v))) from: t by: w}) 'r) -- [3 7 11]
+(at (select {r: (sum (map id (take v 2))) from: t by: w}) 'r) -- [3 7 11]
+(at (select {r: (sum (map id v)) from: t by: w where: (> v 2)}) 'r) -- [7 11]
+;; a source that is itself an eval call keeps its documented slicing
+(at (select {r: (sum (eval [7])) from: t by: w}) 'r) -- [7 0 0]
+(at (select {r: (sum (eval (quote (map id [7 8])))) from: t by: w}) 'r) -- [15 0 0]
+;; no groups: an empty column of the aggregate's type
+(at (select {r: (sum (map id [7 8])) from: t by: w where: (> v 10)}) 'r) -- (as 'I64 [])
+(at (select {r: (sum v) from: t by: w}) 'r) -- [3 7 11]

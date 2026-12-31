@@ -108,7 +108,7 @@ ray_op_t* walk = ray_random_walk(g, src_node, rel, 80); /* 80-step walk */
 
 ### OP_SHORTEST_PATH — BFS Shortest Path
 
-Finds the shortest unweighted path between two nodes using bidirectional BFS.
+Finds the shortest unweighted path between two nodes using breadth-first search from the source.
 
 | Property | Value |
 |---|---|
@@ -148,6 +148,8 @@ Dijkstra's algorithm for weighted shortest paths. Reads edge weights from a prop
 | Use case | Weighted routing, cost-optimal paths, network flow |
 
 - An edge with a null weight (`0Nf`) is not used.
+- `max_depth` bounds the edges of a route: `_dist` is the cost of the cheapest route of at most `max_depth` edges, and `_depth` the fewest edges among the routes of that cost. The search orders by cost, then edges, and does not expand a node at `max_depth` edges. When an edge of such a node would lower a cost, the bound may have cut off a cheaper route, and a search by layers answers instead: layer k relaxes the edges of the nodes layer k-1 improved, in O(V + max_depth·E) time and O(V) more memory, polling for a cancel per layer and per 65,536 edges or nodes of work.
+- With `dst` NULL the result has a row for each node reached within `max_depth` edges. With `dst` set it is the route to `dst`: one row per node from `src` to `dst` in order, `_depth` the position on the route and `_dist` the cost of the route up to that node, ending at `dst`'s cheapest cost within `max_depth`. The search stops once `dst` is settled; when the layered search answers, the route is read back through the state each layer improved, so a node on it can carry a dearer cost of fewer edges than its own cheapest one. Only a call with `dst` records how each cost was reached: one parent per node, and in the layered search 24 bytes for each node a layer improves. When no route of at most `max_depth` edges reaches `dst`, it is a `range` error naming `src`, `dst` and `max_depth`, as OP_SHORTEST_PATH gives.
 - A negative weight on an edge the graph keeps, reachable or not, is a `domain` error that names the edge's row of the table (the lowest one when there are several). One on a row the build dropped (a source or destination outside the graph) is ignored.
 - A weight column that is not F64, or has no row for one of the graph's edges, is a `schema` error, as is a missing, short or non-I64 edge row map.
 - The first query that reads a column checks the weights of all kept edges, as OP_K_SHORTEST does. On a graph built in this process that kept every row, that is one pass over the first `n_edges` weights, which stops at the first negative one. Otherwise (rows were dropped, or the graph was loaded), the check reads the weights through the edge row map; when it finds a negative one, it reads the edges after it, until row 0, to name the lowest row. These scans poll for a cancel in blocks of 65,536 rows.
@@ -162,13 +164,35 @@ ray_op_t* path = ray_dijkstra(g, src, dst, rel,
 
 ### OP_ASTAR — A* Shortest Path
 
-A* search with a coordinate-based heuristic (Haversine distance). Requires node property columns for latitude and longitude.
+A* uses the Euclidean distance between the two coordinate pairs as its heuristic.
+Supply latitude and longitude columns in the node property table. For a cheapest
+route, use nonnegative weights and a consistent heuristic. For example, each
+edge can cost at least the Euclidean distance between its endpoints.
 
 | Property | Value |
 |---|---|
 | Opcode | `OP_ASTAR (95)` |
-| Complexity | O((V + E) log V), typically faster than Dijkstra with a good heuristic |
+| Complexity | O((V + E) log V) for the heap search, plus O(V + max_depth · E) time and O(V) extra space if it falls back |
 | Use case | Geospatial routing, map navigation, spatial networks |
+
+`max_depth` limits the number of edges in a route. Only the target's row is
+defined as the answer. Its `_dist` is the cheapest cost within the bound and
+`_depth` counts the edges used. If no route fits, the target has no row.
+
+- **Ordinary search.** A* stops when it pops the target from the heap. The other
+  rows are nodes reached before then, each at the cost of some route within
+  the bound. A* has no fewest-edges rule for equal costs.
+- **Fallback.** If A* pops a non-target node at the bound and an outgoing edge
+  would lower a recorded cost or reach a new node, it reruns the search by
+  layers from the source. The result then includes every node within
+  `max_depth` edges at its cheapest bounded cost. Only in this case is `_depth`
+  guaranteed to be the fewest edges among routes of that cost. A node off the
+  target's route can trigger the fallback, so other rows can change even when
+  the target's cost stays the same.
+
+For example, take edges 0→1 (1), 1→2 (1), 0→2 (5) and 2→3 (1), with or
+without 0→3 (10). From 0 to 3, a two-edge limit gives 0→2→3 at cost 6.
+A three-edge limit allows 0→1→2→3 at cost 3.
 
 ```c
 ray_op_t* path = ray_astar(g, src, dst, rel,
@@ -432,7 +456,7 @@ When `factorized = 1` is set on a graph op's extended node, the executor emits f
 | Traversal | `OP_RANDOM_WALK` | Random walk | O(L) |
 | Shortest path | `OP_SHORTEST_PATH` | BFS | O(V+E) |
 | Shortest path | `OP_DIJKSTRA` | Dijkstra (binary heap) | O((V+E) log V) |
-| Shortest path | `OP_ASTAR` | A* with Haversine | O((V+E) log V) |
+| Shortest path | `OP_ASTAR` | A* with Euclidean distance | O((V+E) log V) |
 | Shortest path | `OP_K_SHORTEST` | Yen's algorithm | O(kV(V+E) log V) |
 | Centrality | `OP_PAGERANK` | Iterative PageRank | O(I(V+E)) |
 | Centrality | `OP_DEGREE_CENT` | Degree centrality | O(V) |

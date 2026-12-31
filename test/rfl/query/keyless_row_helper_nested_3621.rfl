@@ -1,0 +1,129 @@
+;; @also-unfused
+;; #3621. The #3365 rule for a keyless aggregate of a helper call, when the
+;; helper's argument is itself a helper call: each helper runs once over the
+;; kept rows, alone as beside `s: 7`, as the direct call and update do.
+(set t (table [k] (list [1 1 2 2])))
+(set n 0)
+(set g (fn [x] (+ x n)))
+(set h4 (fn [x] (set n (+ n 1)) (set z x) x))
+
+;; the issue: avg and sum over h4 of g
+(at (select {r: (avg (h4 (g k))) from: t}) 'r) -- [1.5]
+n -- 1
+(set n 0)
+(at (select {r: (avg (h4 (g k))) s: 7 from: t}) 'r) -- [1.5]
+n -- 1
+(set n 0)
+(at (select {r: (sum (h4 (g k))) from: t}) 'r) -- [6]
+n -- 1
+(set n 0)
+(at (select {r: (sum (h4 (g k))) s: 7 from: t}) 'r) -- [6]
+n -- 1
+(set n 0)
+(at (select {r: (count (h4 (g k))) from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (count (h4 (g k))) s: 7 from: t}) 'r) -- [4]
+n -- 1
+;; the direct call, for comparison
+(set n 0)
+(avg (h4 (g [1 1 2 2]))) -- 1.5
+n -- 1
+
+;; where: one call on the rows it keeps, and on none
+(set n 0)
+(at (select {r: (sum (h4 (g k))) from: t where: (> k 1)}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (sum (h4 (g k))) s: 7 from: t where: (> k 1)}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (sum (h4 (g k))) from: t where: (> k 9)}) 'r) -- [0]
+n -- 1
+(set n 0)
+(at (select {r: (sum (h4 (g k))) s: 7 from: t where: (> k 9)}) 'r) -- [0]
+n -- 1
+
+;; an effectful helper inside another: each runs once
+(set n 0)
+(avg (h4 (h4 [1 1 2 2]))) -- 1.5
+n -- 2
+(set n 0)
+(at (select {r: (avg (h4 (h4 k))) from: t}) 'r) -- [1.5]
+n -- 2
+(set n 0)
+(at (select {r: (avg (h4 (h4 k))) s: 7 from: t}) 'r) -- [1.5]
+n -- 2
+(set n 0)
+(at (select {r: (sum (h4 (h4 k))) from: t where: (> k 1)}) 'r) -- [4]
+n -- 2
+(set n 0)
+(at (select {r: (sum (h4 (h4 k))) s: 7 from: t where: (> k 1)}) 'r) -- [4]
+n -- 2
+(set n 0)
+(at (select {r: (sum (h4 (h4 k))) from: t where: (> k 9)}) 'r) -- [0]
+n -- 2
+(set n 0)
+(at (select {r: (sum (h4 (h4 k))) s: 7 from: t where: (> k 9)}) 'r) -- [0]
+n -- 2
+
+;; deeper nesting, a lambda written in place, a helper of two calls
+(set n 0)
+(at (select {r: (sum (h4 (h4 (h4 (g k))))) from: t}) 'r) -- [6]
+n -- 3
+(set n 0)
+(at (select {r: (sum (h4 (h4 (h4 (g k))))) s: 7 from: t}) 'r) -- [6]
+n -- 3
+(set n 0)
+(at (select {r: (sum (h4 ((fn [y] (+ y n)) k))) from: t}) 'r) -- [6]
+n -- 1
+(set n 0)
+(at (select {r: (sum (h4 ((fn [y] (+ y n)) k))) s: 7 from: t}) 'r) -- [6]
+n -- 1
+(set h2 (fn [a b] (set n (+ n 1)) (+ a b)))
+(set n 0)
+(at (select {r: (sum (h2 (g k) (g k))) from: t}) 'r) -- [12]
+n -- 1
+(set n 0)
+(at (select {r: (sum (h2 (g k) (g k))) s: 7 from: t}) 'r) -- [12]
+n -- 1
+
+;; no depth cutoff: twelve helpers deep, each still runs once
+(set n 0)
+(at (select {r: (sum (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 k))))))))))))) from: t}) 'r) -- [6]
+n -- 12
+(set n 0)
+(at (select {r: (sum (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 k))))))))))))) s: 7 from: t}) 'r) -- [6]
+n -- 12
+(set n 0)
+(at (select {r: (sum (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 k))))))))))))) from: t where: (> k 1)}) 'r) -- [4]
+n -- 12
+(set n 0)
+(at (select {r: (sum (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 (h4 k))))))))))))) s: 7 from: t where: (> k 1)}) 'r) -- [4]
+n -- 12
+
+;; the inner helper sees the kept column whole, once
+(set seen ())
+(set W (fn [x] (do (set seen (concat seen (list x))) (+ x 0))))
+(at (select {r: (sum (h4 (W k))) from: t where: (> k 1)}) 'r) -- [4]
+(at (select {r: (sum (h4 (W k))) s: 7 from: t where: (> k 1)}) 'r) -- [4]
+seen -- (list [2 2] [2 2])
+
+;; an inner helper giving an atom: it stands for every kept row
+(set gf (fn [x] (first x)))
+(set n 0)
+(at (select {r: (sum (h4 (gf k))) from: t}) 'r) -- [4]
+(at (select {r: (sum (h4 (gf k))) s: 7 from: t}) 'r) -- [4]
+n -- 2
+
+;; unchanged: map asks for a call per row; by: and update keep their routes
+(set n 0)
+(at (select {r: (sum (map h4 k)) from: t}) 'r) -- [6]
+n -- 4
+(set tg (table [k c] (list [1 1 2 2] [a a b b])))
+(set n 0)
+(at (select {r: (sum (h4 (g k))) by: c from: tg}) 'r) -- [2 4]
+n -- 2
+(set n 0)
+(at (update {r: (sum (h4 (g k))) from: t}) 'r) -- [6 6 6 6]
+n -- 1

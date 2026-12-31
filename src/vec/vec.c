@@ -1743,8 +1743,8 @@ ray_err_t ray_str_pool_reserve(ray_t** pool, size_t len, int64_t* off) {
 }
 
 /* Room for len more pool bytes in the STR vector vec, its pool its own
- * (also when len is 0: ray_str_vec_set makes it its own on every call), so
- * that ray_str_vec_set of strings totalling len bytes allocates nothing.
+ * (also when len is 0), so that ray_str_vec_set of strings totalling len
+ * bytes allocates nothing.
  * A growing write, as ray_str_vec_set and its family (#1942): it takes vec
  * and answers it, or the copy a shared vec is written in; on failure it
  * answers the error and the caller keeps vec as it was, its pool included.
@@ -1821,7 +1821,11 @@ ray_t* ray_str_vec_append(ray_t* vec, const char* s, size_t len) {
     vec = ray_cow(vec);
     if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
     ray_t* idx = str_vec_index_take(vec);   /* the rows change: no index kept */
-    if (!str_pool_cow(vec)) goto fail_oom;
+    /* An inline string never touches the pool, so a shared one stays shared
+     * (#3508) — unless the cells themselves are mapped: growing them swaps
+     * the column out of its region, and str_pool_cow is what registers it
+     * for that. */
+    if ((len > RAY_STR_INLINE_MAX || vec->mmod != 0) && !str_pool_cow(vec)) goto fail_oom;
 
     int64_t pool_off = 0;
     if (len > RAY_STR_INLINE_MAX) {
@@ -1994,6 +1998,8 @@ const char* ray_str_vec_get(ray_t* vec, int64_t idx, size_t* out_len) {
  * parent's pool: the view (and so the parent) stays alive until the copy is
  * done.  On success the caller's reference to the view is taken; on failure
  * the view is untouched and still the caller's. */
+/* idx = -1 replaces nothing: an owned, compact copy of the view's strings
+ * (ray_str_vec_compact on a slice). */
 static __attribute__((cold, noinline))
 ray_t* str_vec_set_slice_cow(ray_t* vec, int64_t idx, const char* s, size_t len) {
     ray_t* out = ray_vec_new(RAY_STR, vec->len);
@@ -2030,13 +2036,17 @@ ray_t* ray_str_vec_set(ray_t* vec, int64_t idx, const char* s, size_t len) {
     if (!vec || RAY_IS_ERR(vec)) return vec ? vec : ray_error("oom", NULL);   /* a failed copy: the input untouched, never C NULL */
     /* Writing a slot value invalidates any attached index, as in ray_vec_set. */
     ray_t* index = str_vec_index_take(vec);
-    if (!str_pool_cow(vec)) goto fail_oom;
+    /* An inline string (the null too) lives in its cell: a shared or mapped
+     * pool is copied only for a string that goes into it (#3508). */
+    if (len > RAY_STR_INLINE_MAX && !str_pool_cow(vec)) goto fail_oom;
 
     ray_str_t* elem = &((ray_str_t*)ray_data(vec))[idx];
 
     if (len <= RAY_STR_INLINE_MAX) {
-        /* Track dead bytes if old string was pooled */
-        if (!ray_str_is_inline(elem) && elem->len > 0 && vec->str_pool) {
+        /* Track dead bytes if old string was pooled — in a pool of our own
+         * only: a shared or mapped one is not ours to write. */
+        if (!ray_str_is_inline(elem) && elem->len > 0 && vec->str_pool &&
+            vec->str_pool->mmod == 0 && ray_atomic_load(&vec->str_pool->rc) == 1) {
             str_pool_add_dead(vec, elem->len);
         }
         memset(elem, 0, sizeof(ray_str_t));
@@ -2143,7 +2153,24 @@ ray_t* ray_str_vec_insert_at(ray_t* vec, int64_t idx, const char* s, size_t len)
 ray_t* ray_str_vec_compact(ray_t* vec) {
     if (!vec || RAY_IS_ERR(vec)) return vec;
     if (vec->type != RAY_STR) return ray_error("type", "str_vec_compact: expects a str vector, got %s", ray_type_name(vec->type));
-    if (!vec->str_pool || str_pool_dead(vec) == 0) return vec;
+    /* A slice's aux is slice_parent/slice_offset, not str_pool, and the
+     * pool it reads is the parent's: answer an owned copy of the view's
+     * strings, which holds only their live bytes. */
+    if (RAY_UNLIKELY(vec->attrs & RAY_ATTR_SLICE))
+        return str_vec_set_slice_cow(vec, -1, NULL, 0);
+    if (!vec->str_pool || RAY_IS_ERR(vec->str_pool)) return vec;
+
+    /* The live size from the cells, not the dead-byte counter: the counter
+     * saturates at UINT32_MAX, and an inline write into a shared or mapped
+     * pool does not count what it leaves dead (#3508).  Nothing dead, the
+     * vector stays as it is. */
+    ray_str_t* elems = (ray_str_t*)ray_data(vec);
+    size_t live_size = 0;
+    for (int64_t i = 0; i < vec->len; i++) {
+        if (ray_vec_is_null(vec, i) || ray_str_is_inline(&elems[i]) || elems[i].len == 0) continue;
+        live_size += elems[i].len;
+    }
+    if (vec->str_pool->len >= 0 && live_size >= (size_t)vec->str_pool->len) return vec;
 
     ray_t* original = vec;
     vec = ray_cow(vec);
@@ -2157,15 +2184,7 @@ ray_t* ray_str_vec_compact(ray_t* vec) {
     }
     str_vec_index_done(idx);
 
-    /* Compute true live size by scanning elements — avoids overflow when
-     * the dead-byte counter (uint32_t) has saturated at UINT32_MAX. */
-    ray_str_t* elems = (ray_str_t*)ray_data(vec);
-    size_t live_size = 0;
-    for (int64_t i = 0; i < vec->len; i++) {
-        if (ray_vec_is_null(vec, i) || ray_str_is_inline(&elems[i]) || elems[i].len == 0) continue;
-        live_size += elems[i].len;
-    }
-
+    elems = (ray_str_t*)ray_data(vec);   /* ray_cow's copy: the same cells */
     if (live_size == 0) {
         ray_release(vec->str_pool);
         vec->str_pool = NULL;

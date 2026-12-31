@@ -32,9 +32,10 @@
 (value (select {a: (first l) r: (sum a) from: t where: (> v 9999)})) -- (list [0Nl] [0Nl])
 (value (select {a: (first l) r: (+ (sum a) 1) from: t where: (> v 9999)})) -- (list [0Nl] [0Nl])
 (value (select {a: (first l) s: (sum a) r: (+ s 1) from: t where: (> v 9999)})) -- (list [0Nl] [0Nl] [0Nl])
-;; arithmetic on the vector itself, or with another vector, still gives rows
-(value (select {a: (first l) r: (+ a 1) from: t})) -- (list [1 2 3] [2 3 4])
-(value (select {a: (first l) r: (+ (sum a) [1 2 3]) from: t})) -- (list [1 2 3] [7 8 9])
+;; arithmetic on the vector itself, or with another vector, still gives rows,
+;; with the vector one cell on each of them (#3597)
+(value (select {a: (first l) r: (+ a 1) from: t})) -- (list (list [1 2 3] [1 2 3] [1 2 3]) [2 3 4])
+(value (select {a: (first l) r: (+ (sum a) [1 2 3]) from: t})) -- (list (list [1 2 3] [1 2 3] [1 2 3]) [7 8 9])
 ;; a reduction of a list of vectors raises as the direct call does
 (set tL (table [v L] (list [1 2] (list (list [1 2] [3 4]) (list [5])))))
 (select {a: (first L) r: (sum a) from: tL}) !- type
@@ -121,8 +122,9 @@
 (value (select {a: (first l) b: (+ (sum a) 1) c: (* b 2) r: (+ c (sum x)) from: tx where: (> x 10)})) -- (list (list [4 5]) [10] [20] [40])
 (value (select {a: (first l) b: (+ (count a) 1) r: (* b (sum x)) from: tx})) -- (list (list [1 2 3]) [4] [120])
 (value (select {a: (first l) b: (+ (sum a) 1) r: (+ b (sum x)) from: tx where: (> x 99)})) -- (list [0Nl] [0Nl] [0Nl])
-;; one reading a column per row is still rows, and raises as before
-(select {a: (first l) b: (+ (sum a) x) r: (+ b (sum x)) from: tx}) !- domain
+;; one reading a column per row is still rows, with the vector one cell on
+;; each of them (#3597; before, the vector posed as rows and raised ragged)
+(value (select {a: (first l) b: (+ (sum a) x) r: (+ b (sum x)) from: tx})) -- (list (list [1 2 3] [1 2 3]) [16 26] [46 56])
 ;; written after the output reading it, the name reads the global, as before
 (distinct (at (select {a: (first l) c: (sum a) r: (+ b 1) b: (+ (sum x) 1) from: tx}) 'r)) -- [100]
 (set b 0)
@@ -146,10 +148,10 @@
 ;; a local holding a vector is more than one value, as a vector literal:
 ;; rows, as before
 (value ((fn [z] (select {a: (first l) r: (+ (sum a) z) from: tx})) [1 2 3])) -- (value (select {a: (first l) r: (+ (sum a) [1 2 3]) from: tx}))
-(value ((fn [z] (select {a: (first l) r: (+ (sum a) z) from: tx})) [1 2 3])) -- (list [1 2 3] [7 8 9])
+(value ((fn [z] (select {a: (first l) r: (+ (sum a) z) from: tx})) [1 2 3])) -- (list (list [1 2 3] [1 2 3] [1 2 3]) [7 8 9])
 ;; a local named like an output is not read as a plain scalar: the output
-;; it names is read as before
-(value ((fn [c] (select {a: (first l) c: (count a) r: (+ c 1) from: tx})) 99)) -- (list [1 2 3] [3 3 3] [4 4 4])
+;; it names is read as before, one row as without the local (#3597)
+(value ((fn [c] (select {a: (first l) c: (count a) r: (+ c 1) from: tx})) 99)) -- (list (list [1 2 3]) [3] [4])
 ;; to keep one row per element, take from the result
 (set R (select {a: (first l) r: (+ (sum a) 1) from: tx}))
 (take (at R 'r) (count (first (at R 'a)))) -- [7 7 7]

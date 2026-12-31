@@ -131,7 +131,7 @@
 ;; same evaluation is its own, not the arm's raise.  The select's arm taken
 ;; is whole beside the kept rows of a: ragged (#3154)
 (select {x: a r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) !- domain
-(update {r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) !- length
+(at (update {r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) 'r) -- [0N 400 600]
 (select {x: a r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) !- domain
 (do (try (update {r: (if (> (count a) 0) (* VI 2) (raise "boom")) from: t where: (> a 10)}) (fn [e] 0)) (at (try (as 'I64 "x") (fn [e] e)) 'code)) -- 'domain
 (do (try (update {r: (if (> (count a) 0) (raise "boom") (* VI 2)) from: t where: (> a 10)}) (fn [e] 0)) (at (try (as 'I64 "x") (fn [e] e)) 'code)) -- 'domain

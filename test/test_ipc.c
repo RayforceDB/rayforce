@@ -4586,6 +4586,221 @@ static int script_peer_add(script_peer_t* p, uint8_t msgtype, ray_t* obj) {
     return 0;
 }
 
+/* ---- #3503: a message read while a journaled request waits -------------
+ * A journaled sync request waits in .ipc.send on another connection, whose
+ * peer sends an async message (or a sync one) before its reply; the server
+ * evaluates it there and then.  Whether that message is journaled is its own
+ * matter, not the waiting request's: with the posts switch off an async one
+ * is not, so (.ipc.auto_journal_eval) is false in it and .log.write works,
+ * and replay applies what it wrote.  The feed answers the three outer
+ * requests in turn: it posts an update, then a post that raises in the
+ * hook, then sends a sync request; each time it then replies 0. */
+static void j3503_boot(void) {
+    j1608_drop(j1608_eval("(do (set __j3503_seq (list)) (set __j3503_aj (list)) (set __j3503_lw (list))"
+                          " (set __j3503_in null)"
+                          " (set __j3503_upd (fn [m] (set __j3503_seq (concat __j3503_seq (list m)))"
+                          " (count __j3503_seq)))"
+                          /* the outer request: it waits for the peer's reply, then
+                           * tells whether it is still journaled and refuses .log.write */
+                          " (set __j3503_outer (fn [i] (do (__j3503_upd 'S)"
+                          " (set __j3503_r (.ipc.send __j3503_feed i 10000))"
+                          " (list __j3503_r (.ipc.auto_journal_eval)"
+                          " (try (do (.log.write (quote (__j3503_upd 'Y))) 'ok) (fn [e] (get e 'code)))))))"
+                          " 0)"));
+    /* what the hook saw, and what .log.write did there: "boom" raises */
+    j1608_drop(j1608_eval("(set .ipc.on.async (fn [m] (do"
+                          " (set __j3503_aj (concat __j3503_aj (list (.ipc.auto_journal_eval))))"
+                          " (if (== m \"boom\") (raise 'boom) null)"
+                          " (set __j3503_lw (concat __j3503_lw (list"
+                          " (try (do (.log.write (parse m)) 'ok) (fn [e] (get e 'code))))))"
+                          " (eval (parse m)))))"));
+}
+
+/* .log.replay_report of the journal at jbase into a fresh state: its
+ * entries, and __j3503_seq after it */
+static ray_t* j3503_replay(const char* jbase, int64_t* n_ent) {
+    j3503_boot();
+    char q[1024];
+    TEST_PATHF(q, "(.log.replay_report \"%s.log\")", jbase);
+    ray_t* rep = j1608_eval(q);
+    ray_t* ent = rep && !RAY_IS_ERR(rep) ? ray_dict_get(rep, ray_sym(ray_sym_intern("entries", 7))) : NULL;
+    *n_ent = ent && !RAY_IS_ERR(ent) ? ent->i64 : -1;
+    j1608_drop(ent); j1608_drop(rep);
+    return j1608_eval("(repr __j3503_seq)");
+}
+
+/* The feed: one connection that answers three sync requests in turn, each
+ * with its script written in one send, then drains until the server closes.
+ * It waits while the client process starts, so its reads go on after an
+ * EINTR and allow 20 s (script_peer_thread's do neither). */
+typedef struct {
+    ray_sock_t    lfd;
+    uint16_t      port;
+    script_peer_t sc[3];    /* the scripts: only out and out_len are used */
+    _Atomic int   served;   /* sync requests answered */
+    ray_thread_t  tid;
+} j3503_peer_t;
+
+static int j3503_recv(ray_sock_t c, void* buf, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        struct pollfd pfd = { .fd = (int)c, .events = POLLIN, .revents = 0 };
+        int rc = poll(&pfd, 1, 20000);
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) return -1;
+        ssize_t r = recv((int)c, (uint8_t*)buf + got, n - got, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static void j3503_peer_thread(void* arg) {
+    j3503_peer_t* p = (j3503_peer_t*)arg;
+    ray_sock_t c = test_peer_accept(p->lfd);
+    if (c == RAY_INVALID_SOCK) return;
+    ray_sock_set_blocking(c);
+    uint8_t hs[2], req[4096];
+    uint8_t resp[2] = { RAY_SERDE_WIRE_VERSION, 0x00 };
+    if (j3503_recv(c, hs, 2) == 0 && send((int)c, resp, 2, 0) == 2) {
+        for (int i = 0; i < 3; i++) {
+            ray_ipc_header_t h;
+            if (j3503_recv(c, &h, sizeof h) != 0 || h.msgtype != RAY_IPC_MSG_SYNC ||
+                h.size <= 0 || h.size > (int64_t)sizeof req ||
+                j3503_recv(c, req, (size_t)h.size) != 0 ||
+                send((int)c, p->sc[i].out, p->sc[i].out_len, 0) != (ssize_t)p->sc[i].out_len)
+                break;
+            atomic_fetch_add(&p->served, 1);
+        }
+        while (j3503_recv(c, req, 1) == 0) {}
+    }
+    ray_sock_close(c);
+}
+
+typedef struct {
+    char    out[1024];      /* what the client printed */
+    char    live[512];      /* (repr (list seq aj lw in)) after the requests */
+    char    replayed[256];  /* (repr seq) after .log.replay_report */
+    int64_t n_ent;
+    int     served;         /* requests the feed answered */
+} j3503_run_t;
+
+static void j3503_text(char* dst, size_t cap, ray_t* v) {
+    snprintf(dst, cap, "%s", v && !RAY_IS_ERR(v) && v->type == -RAY_STR ? ray_str_ptr(v) : "?");
+    j1608_drop(v);
+}
+
+static test_result_t j3503_run(bool posts, j3503_run_t* r) {
+    const char* jbase = ray_test_tmp(posts ? "/tmp/rayforce_test_ipc_j3503p" : "/tmp/rayforce_test_ipc_j3503o");
+    ipc_rm_journal(jbase);
+    memset(r, 0, sizeof *r);
+    r->n_ent = -1;
+    j3503_peer_t* p = (j3503_peer_t*)calloc(1, sizeof(j3503_peer_t));
+    TEST_ASSERT_NOT_NULL(p);
+    const char* nested[3] = {
+        "(__j3503_upd 'W)", "boom",
+        ("(set __j3503_in (list (.ipc.auto_journal_eval)"
+         " (try (do (.log.write (quote (__j3503_upd 'X))) 'ok) (fn [e] (get e 'code)))))"),
+    };
+    bool built = true;
+    for (int i = 0; i < 3 && built; i++) {
+        ray_t* m = ray_str(nested[i], strlen(nested[i]));
+        ray_t* z = ray_i64(0);
+        built = script_peer_add(&p->sc[i], i == 2 ? RAY_IPC_MSG_SYNC : RAY_IPC_MSG_ASYNC, m) == 0 &&
+                script_peer_add(&p->sc[i], RAY_IPC_MSG_RESP, z) == 0;
+        ray_release(m);
+        ray_release(z);
+    }
+    p->lfd = built ? ray_sock_listen(0) : RAY_INVALID_SOCK;
+    if (p->lfd == RAY_INVALID_SOCK) { free(p); FAIL("feed listen"); }
+    p->port = ray_test_listen_port(p->lfd);
+    if (ray_thread_create(&p->tid, j3503_peer_thread, p) != RAY_OK) {
+        ray_sock_close(p->lfd);
+        free(p);
+        FAIL("feed thread");
+    }
+    int64_t h = ray_ipc_connect("127.0.0.1", p->port, NULL, NULL, 2000);
+    built = h >= 0;
+    if (built) {
+        char q[96];
+        snprintf(q, sizeof q, "(set __j3503_feed %lld)", (long long)h);
+        j3503_boot();
+        j1608_drop(j1608_eval(q));
+        built = j1608_posts(posts ? 1 : 0) && ray_journal_open(jbase, RAY_JOURNAL_ASYNC) == RAY_OK;
+    }
+    if (built) {
+        const char* out = client_run(false, "(set h (.ipc.open P 10000))\n"
+            "(println (.ipc.send h \"(__j3503_outer 1)\" 10000))\n"
+            "(println (.ipc.send h \"(__j3503_outer 2)\" 10000))\n"
+            "(println (.ipc.send h \"(__j3503_outer 3)\" 10000))");
+        snprintf(r->out, sizeof r->out, "%s", out ? out : "(no output)");
+        j3503_text(r->live, sizeof r->live,
+                   j1608_eval("(repr (list __j3503_seq __j3503_aj __j3503_lw __j3503_in))"));
+        (void)ray_journal_close();
+    }
+    if (h >= 0) ray_ipc_close(h);
+    else {   /* unblock the feed's accept so the join returns */
+        ray_sock_t s = ray_sock_connect("127.0.0.1", p->port, 2000);
+        if (s != RAY_INVALID_SOCK) ray_sock_close(s);
+    }
+    ray_thread_join(p->tid);
+    ray_sock_close(p->lfd);
+    r->served = atomic_load(&p->served);
+    free(p);
+    (void)j1608_posts(0);
+    if (built) {
+        int64_t n_ent = -1;
+        j3503_text(r->replayed, sizeof r->replayed, j3503_replay(jbase, &n_ent));
+        r->n_ent = n_ent;
+    }
+    j1608_drop(j1608_eval("(set .ipc.on.async null)"));
+    (void)ray_journal_purge();
+    ipc_rm_journal(jbase);
+    if (!built) FAIL("set up");
+    PASS();
+}
+
+/* The posts switch off: the two posts are not journaled.  The hook sees
+ * false and the update's .log.write goes through, right after the frame of
+ * the request that waited, and replay applies it there.  The outer request
+ * is still journaled after the post returned and after it raised; the
+ * nested sync request is journaled too and refuses .log.write. */
+static test_result_t test_ipc_journal_async_nested_off(void) {
+    NEEDS_CLIENT_PROCESS();
+    j3503_run_t r;
+    test_result_t st = j3503_run(false, &r);
+    if (st.status != TEST_PASS) return st;
+    TEST_ASSERT_STR_EQ(r.out, "[0 true 'domain]\n[0 true 'domain]\n[0 true 'domain]\n");
+    TEST_ASSERT_EQ_I(r.served, 3);
+    TEST_ASSERT_STR_EQ(r.live,
+                       "(list (list (as 'SYM \"S\") (as 'SYM \"W\") (as 'SYM \"S\") (as 'SYM \"S\"))"
+                       " (list false false) (list (as 'SYM \"ok\")) (list true (as 'SYM \"domain\")))");
+    /* the outer requests' three frames, the .log.write entry right after
+     * the first, and the nested sync request's frame */
+    TEST_ASSERT_EQ_I(r.n_ent, 5);
+    TEST_ASSERT_STR_EQ(r.replayed, "(list (as 'SYM \"S\") (as 'SYM \"W\") (as 'SYM \"S\") (as 'SYM \"S\"))");
+    PASS();
+}
+
+/* The posts switch on: each post is journaled once, as its own request
+ * frame, so the hook sees true and .log.write raises domain there. */
+static test_result_t test_ipc_journal_async_nested_on(void) {
+    NEEDS_CLIENT_PROCESS();
+    j3503_run_t r;
+    test_result_t st = j3503_run(true, &r);
+    if (st.status != TEST_PASS) return st;
+    TEST_ASSERT_STR_EQ(r.out, "[0 true 'domain]\n[0 true 'domain]\n[0 true 'domain]\n");
+    TEST_ASSERT_EQ_I(r.served, 3);
+    TEST_ASSERT_STR_EQ(r.live,
+                       "(list (list (as 'SYM \"S\") (as 'SYM \"W\") (as 'SYM \"S\") (as 'SYM \"S\"))"
+                       " (list true true) (list (as 'SYM \"domain\")) (list true (as 'SYM \"domain\")))");
+    /* three outer requests, two posts, one nested sync request: six frames */
+    TEST_ASSERT_EQ_I(r.n_ent, 6);
+    TEST_ASSERT_STR_EQ(r.replayed, "(list (as 'SYM \"S\") (as 'SYM \"W\") (as 'SYM \"S\") (as 'SYM \"S\"))");
+    PASS();
+}
+
 /* The peer answers a sync send with timeout 200 ms by first posting the
  * client a message whose evaluation takes 1000 ms, then (with `reply`) the
  * reply 42.  The client evaluates the post while it waits (nothing preempts
@@ -8433,6 +8648,9 @@ static test_result_t close_in_hook_client(uint16_t port) {
 static test_result_t close_in_hook_server(uint16_t port) {
     int64_t hc = connect_retry(port);
     TEST_ASSERT_TRUE(hc >= 0);
+    /* the server has seen the earlier clients go: a close of theirs that
+     * lands after the hook is set would be counted as this step's (#3533) */
+    TEST_ASSERT_EQ_I(hk_wait(hc, "(count (.ipc.handles))", 1), 1);
     /* its own handle; a send on it finds the client gone */
     TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set C 0) (set .ipc.on.close (fn [h] (set C (+ C 1)) (.ipc.close h)"
                                  " (try (.ipc.send h \"1\" 5000) (fn [e] 0)))) 1)"), 1);
@@ -8441,6 +8659,9 @@ static test_result_t close_in_hook_server(uint16_t port) {
     /* the other client's */
     TEST_ASSERT_EQ_I(HK_SEND(hc, "(do (set C 0) (set K (.ipc.handle)) (set .ipc.on.close (fn [h] (set C (+ C 1))"
                                  " (map (fn [k] (if (== k K) 0 (do (.ipc.close k) 0))) (at (.ipc.handles) 'handle)))) 1)"), 1);
+    /* a server busy past the handshake's first second: connect_retry waits
+     * for it, and leaves no abandoned connection whose close C counts (#3533) */
+    hk_post(hc, "(.sys.exec \"sleep 1.5\")");
     int64_t a = connect_retry(port), b = connect_retry(port);
     ray_ipc_close(a);
     TEST_ASSERT_EQ_I(hk_wait(hc, "C", 2), 2);
@@ -14014,6 +14235,8 @@ const test_entry_t ipc_entries[] = {
     { "ipc/journal_async_requests",     test_ipc_journal_async_requests,         ipc_setup, ipc_teardown },
     { "ipc/journal_async_restricted",   test_ipc_journal_async_restricted,       ipc_setup, ipc_teardown },
     { "ipc/journal_async_off",          test_ipc_journal_async_off,              ipc_setup, ipc_teardown },
+    { "ipc/journal_async_nested_off",   test_ipc_journal_async_nested_off,       ipc_setup, ipc_teardown },
+    { "ipc/journal_async_nested_on",    test_ipc_journal_async_nested_on,        ipc_setup, ipc_teardown },
     { "ipc/journal_snapshot_literal_args", test_ipc_journal_snapshot_literal_args, ipc_setup, ipc_teardown },
     { "ipc/decompress_literal_overrun", test_ipc_decompress_literal_overrun,     ipc_setup, ipc_teardown },
     { "ipc/compress_small",             test_ipc_compress_small,                 ipc_setup, ipc_teardown },

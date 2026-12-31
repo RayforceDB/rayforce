@@ -1,0 +1,86 @@
+;; @also-unfused
+;; #3560. A keyless sum of a named nullary helper that gives a value sum
+;; does not admit (DATE, TIMESTAMP, 0Nd) raises select's type error under
+;; arithmetic too, as the bare aggregate does, whatever rows are kept. The
+;; helper still runs once. Admitted atoms keep their answers.
+(set t (table [v d] (list [1 2 3 4] [2024.01.01 2024.01.02 2024.01.03 2024.01.04])))
+(set empty (take t 0))
+(set M (fn [x] (at x 'msg)))
+(set dmsg "select: aggregation does not admit input type DATE")
+(set pmsg "select: aggregation does not admit input type TIMESTAMP")
+(set E (fn [] (do (set n (+ n 1)) 2024.01.01)))
+(set G (fn [] 2024.01.01))
+(set P (fn [] (do (set n (+ n 1)) 2024.01.01D10:00:00.000000000)))
+(set Z (fn [] (do (set n (+ n 1)) 0Nd)))
+
+;; The bare aggregate, as before.
+(set n 0)
+(try (select {r: (sum (E)) from: t}) M) -- dmsg
+n -- 1
+
+;; Under arithmetic: alone, beside a literal, and with a where: keeping no row.
+(try (select {r: (+ 0 (sum (E))) from: t}) M) -- dmsg
+n -- 2
+(try (select {r: (+ 0 (sum (E))) k: 7 from: t}) M) -- dmsg
+n -- 3
+(try (select {r: (+ 0 (sum (E))) from: t where: (> v 9)}) M) -- dmsg
+n -- 4
+(try (select {r: (+ 0 (sum (E))) k: 7 from: t where: (> v 9)}) M) -- dmsg
+n -- 5
+(try (select {r: (+ 0 (sum (E))) from: empty}) M) -- dmsg
+n -- 6
+(try (select {r: (* 2 (sum (E))) from: t}) M) -- dmsg
+n -- 7
+(try (select {r: (- (sum (E)) (sum v)) from: t}) M) -- dmsg
+n -- 8
+(try (select {r: (+ 0 (sum (G))) from: t}) M) -- dmsg
+
+;; TIMESTAMP and a typed null date likewise.
+(set n 0)
+(try (select {r: (sum (P)) from: t}) M) -- pmsg
+(try (select {r: (+ 0 (sum (P))) from: t}) M) -- pmsg
+(try (select {r: (+ 0 (sum (P))) k: 7 from: t where: (> v 9)}) M) -- pmsg
+(try (select {r: (sum (Z)) from: t}) M) -- dmsg
+(try (select {r: (+ 0 (sum (Z))) from: t}) M) -- dmsg
+(try (select {r: (+ 0 (sum (Z))) k: 7 from: empty}) M) -- dmsg
+n -- 6
+
+;; A helper left opaque that reads a column and gives a DATE atom.
+(set H (fn [] (do (set n (+ n 1)) (first d))))
+(set K (fn [] (first (at t 'd))))
+(set n 0)
+(try (select {r: (sum (H)) from: t}) M) -- dmsg
+(try (select {r: (+ 0 (sum (H))) from: t}) M) -- dmsg
+(try (select {r: (+ 0 (sum (H))) k: 7 from: t}) M) -- dmsg
+n -- 3
+(try (select {r: (+ 0 (sum (K))) from: t}) M) -- dmsg
+(try (select {r: (+ 0 (sum (K))) k: 7 from: t where: (> v 9)}) M) -- dmsg
+
+;; Admitted atoms: answers and call counts as before, with and without rows.
+(set I (fn [] (do (set n (+ n 1)) 5)))
+(set F (fn [] (do (set n (+ n 1)) 1.5)))
+(set B (fn [] (do (set n (+ n 1)) true)))
+(set T (fn [] (do (set n (+ n 1)) 10:00:00.000)))
+(set L (fn [] (do (set n (+ n 1)) 0Nl)))
+(set n 0)
+(at (select {r: (sum (I)) from: t}) 'r) -- [20]
+(at (select {r: (+ 0 (sum (I))) from: t}) 'r) -- [20]
+(at (select {r: (+ 0 (sum (I))) k: 7 from: t where: (> v 2)}) 'r) -- [10]
+(at (select {r: (+ 0 (sum (I))) from: empty}) 'r) -- [0]
+n -- 4
+(at (select {r: (sum (F)) from: t}) 'r) -- [6.0]
+(at (select {r: (+ 0 (sum (F))) from: t}) 'r) -- [6.0]
+(at (select {r: (+ 0 (sum (F))) from: empty}) 'r) -- [0.0]
+(at (select {r: (sum (B)) from: t}) 'r) -- [4]
+(at (select {r: (+ 0 (sum (B))) from: t}) 'r) -- [4]
+(at (select {r: (+ 0 (sum (B))) from: empty}) 'r) -- [0]
+(at (select {r: (sum (T)) from: t}) 'r) -- [40:00:00.000]
+(at (select {r: (+ 0 (sum (T))) from: t}) 'r) -- [40:00:00.000]
+(at (select {r: (+ 0 (sum (T))) from: empty}) 'r) -- [00:00:00.000]
+(at (select {r: (sum (L)) from: t}) 'r) -- [0]
+(at (select {r: (+ 0 (sum (L))) from: t}) 'r) -- [0]
+(at (select {r: (+ 0 (sum (L))) from: empty}) 'r) -- [0]
+n -- 16
+
+;; Sum of a date outside a query is unchanged.
+(sum 2024.01.01) -- 2024.01.01

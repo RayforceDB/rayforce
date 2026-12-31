@@ -3710,6 +3710,59 @@ static bool op_tree_is_const(ray_graph_t* g, uint32_t id) {
     return op_tree_leaves(g, id, false, false);
 }
 
+/* True for an opcode that reduces the whole input to one value: the
+ * reductions op_tree_leaves_at counts as scalar, and the median. */
+static inline bool op_is_whole_reduction(uint16_t opcode) {
+    switch (opcode) {
+    case OP_SUM: case OP_PROD: case OP_ALL: case OP_ANY:
+    case OP_MIN: case OP_MAX: case OP_MEDIAN:
+    case OP_COUNT: case OP_AVG: case OP_FIRST: case OP_LAST:
+    case OP_STDDEV: case OP_STDDEV_POP: case OP_VAR: case OP_VAR_POP:
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* True when a whole-input reduction sits under `id`, `id` itself left out.
+ * A node already seen found none (the walk stops at the first one), so a
+ * shared node is walked once.  Past the walk's depth: false. */
+static bool op_tree_reduces_below_at(ray_graph_t* g, uint32_t id, int depth, ray_dag_walk_t* w) {
+    if (id >= g->node_count || depth > RAY_DAG_WALK_DEPTH) return false;
+    ray_op_t* n = &g->nodes[id];
+    if (depth > 0 && op_is_whole_reduction(n->opcode)) return true;
+    if (n->arity == 0) return false;
+    uint8_t* room = ray_dag_walk_room(w, g);
+    if (room && id < w->n) {
+        if (room[id]) return false;
+        room[id] = 1;
+    }
+    for (uint32_t i = 0; i < n->arity && i < 2; i++)
+        if (op_tree_reduces_below_at(g, n->in_id[i], depth + 1, w)) return true;
+    if (n->opcode == OP_IF) {           /* the else branch rides in the ext */
+        ray_op_ext_t* x = find_ext(g, id);
+        if (x && op_tree_reduces_below_at(g, x->third_in, depth + 1, w)) return true;
+    }
+    if (n->opcode == OP_CONCAT) {
+        ray_op_ext_t* x = find_ext(g, id);
+        uint32_t* extra = x ? (uint32_t*)(x + 1) : NULL;
+        for (int64_t i = 2; x && i < x->sym; i++)
+            if (op_tree_reduces_below_at(g, extra[i - 2], depth + 1, w)) return true;
+    }
+    return false;
+}
+
+/* True when `id` is a nested reduction: a whole-input reduction with
+ * another under it, `(sum (sum B))`, `(max (+ 0 (sum [1])))`.  One value,
+ * whatever it reads (#3562). */
+static bool op_tree_is_nested_reduction(ray_graph_t* g, uint32_t id) {
+    if (id >= g->node_count || !op_is_whole_reduction(g->nodes[id].opcode)) return false;
+    ray_dag_walk_t w = {0};
+    bool r = op_tree_reduces_below_at(g, id, 0, &w);
+    if (w.hdr) scratch_free(w.hdr);
+    return r;
+}
+
 /* As op_tree_is_const, but vector constants do not count: one value. */
 bool op_tree_is_const_atom(ray_graph_t* g, uint32_t id) {
     return op_tree_leaves(g, id, false, true);
@@ -5143,6 +5196,17 @@ static int zp_decide(const zp_conj_t* c, int64_t mn, int64_t mx, bool has_mm, in
     return zone_cmp_core(mn, mx, has_mm, nn > 0, all_null, c->op, c->key_i);
 }
 
+/* The stack exec_filter_chain_prune takes, on a stack that is not ample:
+ * its frame (the conjuncts, 10 KB) and ray_expr_subset_invariant's (its
+ * proof's node states, 8 KB), measured in optimised builds on x86-64
+ * (#3496).  With less the chain is not pruned: its filters read every row,
+ * the same answer. */
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+enum { FILTER_PRUNE_ROOM = 48 << 10 };
+#else
+enum { FILTER_PRUNE_ROOM = 24 << 10 };
+#endif
+
 /* The chain under `top` (its outermost filter) prunes its rows: installs
  * g->selection (NULL return), or leaves it NULL (no pruning); an owned
  * error otherwise. */
@@ -5450,7 +5514,12 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
             if (RAY_UNLIKELY(OP_NESTED_SPREAD(op)))
                 result = select_nested_reduce(op->opcode, input, g->selection
                          ? ray_rowsel_meta(g->selection)->total_pass : ray_table_nrows(g->table));
-            if (!result) result = exec_reduction(g, op, input);
+            /* An outer reduction of an inner aggregate's one value (a
+             * vector cell, which select_nested_reduce does not fold)
+             * reduces that value whole: it is no column, so where:'s
+             * selection does not apply to it, even when the cell is as
+             * long as the table (#3531). */
+            if (!result) result = exec_reduction(OP_NESTED_SPREAD(op) ? NULL : g, op, input);
             if (own_input) exec_release_tmp(g, input);
             return result;
         }
@@ -5655,8 +5724,9 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
 
             /* The outermost filter of a chain prunes the chain's rows from
              * its conjuncts' chunk statistics (generation 2) before the
-             * first one runs. */
-            if (tl_filter_depth == 1 && !g->selection) {
+             * first one runs, when the stack holds it. */
+            if (tl_filter_depth == 1 && !g->selection &&
+                (RAY_LIKELY(ray_stack_ample()) || ray_stack_has(FILTER_PRUNE_ROOM))) {
                 ray_t* perr = exec_filter_chain_prune(g, op);
                 if (perr) return perr;
             }
@@ -7326,8 +7396,17 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                      * below only if another column carries the input's
                      * rows.  Broadcast here, it posed as such a column and
                      * widened the scalars beside it (#698). */
-                    if (vec->type < 0) {
-                        ray_t* col = ray_enlist_fn(&vec, 1);
+                    /* A collection picked by first/last (a LIST column's
+                     * cell) is one value too: one LIST cell, repeated
+                     * like a scalar.  Read as a column it set the rows:
+                     * a ragged error, or the cell spread (#3597).  A
+                     * nested output's reduction gives rows on purpose. */
+                    bool cell = vec->type >= 0 &&
+                                (col_op->opcode == OP_FIRST || col_op->opcode == OP_LAST) &&
+                                !OP_NESTED_SPREAD(col_op);
+                    if (vec->type < 0 || RAY_UNLIKELY(cell)) {
+                        ray_t* col = cell ? ray_list_append_take(ray_list_new(1), vec)
+                                          : ray_enlist_fn(&vec, 1);
                         ray_release(vec);
                         vec = col;
                         if (!vec || RAY_IS_ERR(vec)) {
@@ -7388,11 +7467,15 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                 }
                 /* A select of literals alone (`{s: 1}`) reduces nothing and
                  * keeps the input's rows.  Beside an aggregate a literal is
-                 * one more scalar, as in a keyless group. */
+                 * one more scalar, as in a keyless group.  So is a nested
+                 * reduction that reads no column, `(sum (sum B))` with `B`
+                 * a global or a literal vector: one value, not a literal
+                 * (#3562). */
                 if (!has_full) {
                     bool all_const = true;
                     for (uint32_t c = 0; c < n_cols && all_const; c++)
-                        if (!op_tree_is_const(g, columns[c])) all_const = false;
+                        if (!op_tree_is_const(g, columns[c]) ||
+                            op_tree_is_nested_reduction(g, columns[c])) all_const = false;
                     has_full = all_const;
                 }
                 if (has_collection) has_full = true;
