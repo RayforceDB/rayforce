@@ -53581,6 +53581,61 @@ static bool hoist_reads_alias(ray_t* e, hoist_ctx_t* c) {
 static int hoist_scalar_test(ray_t* e, hoist_ctx_t* c);
 static int hoist_guard_prefix(ray_t* e, ray_t* tbl, const ord_pos_t* prior);
 
+/* `*out` (`e` until its first change, then a copy of it) with operand `i`
+ * the owned `x`, or the error. */
+static ray_t* hoist_decide_put(ray_t** out, ray_t* e, int64_t i, ray_t* x) {
+    ray_t** es = (ray_t**)ray_data(e);
+    if (x == es[i]) { if (x) ray_release(x); return NULL; }
+    if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+    if (*out == e) {
+        ray_t* n = ray_list_new((int32_t)e->len);
+        for (int64_t j = 0; j < e->len && n && !RAY_IS_ERR(n); j++) n = ray_list_append(n, es[j]);
+        if (!n || RAY_IS_ERR(n)) { ray_release(x); return n ? n : ray_error("oom", NULL); }
+        n->attrs = e->attrs;
+        *out = n;
+    }
+    ray_t** os = (ray_t**)ray_data(*out);
+    ray_release(os[i]);
+    os[i] = x;
+    return NULL;
+}
+
+/* `e`, an operand evaluated ahead of a later one whose `do` the hoist is
+ * about to run, with each test of its `if`s that is one effect-free scalar
+ * value (hoist_scalar_test) replaced by that value: read now, before the
+ * effect, as the direct call reads it (#3605).  Only the paths evaluated
+ * once, ahead of that operand, are followed: the arguments of an eager call
+ * and the arm a decided chain takes.  Owned, or the error. */
+static ray_t* hoist_decide_ifs(ray_t* e, hoist_ctx_t* c, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth >= QUERY_MAX_NEST) {
+        if (e) ray_retain(e);
+        return e;
+    }
+    ray_t** es = (ray_t**)ray_data(e);
+    int kind = hoist_head_kind(e);
+    if ((kind != HK_IF && kind != HK_BUILTIN) || (kind == HK_IF && e->len < 3) || !es[0] || es[0]->type != -RAY_SYM ||
+        query_head_col_hides(c->tbl, es[0]->i64)) { ray_retain(e); return e; }
+    if (walk_short_any()) return query_stack_error("if");
+    ray_t* out = e;
+    ray_t* err = NULL;
+    if (kind == HK_BUILTIN) {
+        for (int64_t i = 1; i < e->len && !err; i++) err = hoist_decide_put(&out, e, i, hoist_decide_ifs(es[i], c, depth + 1));
+    } else {
+        /* the tests in order up to the first true one; then the arm taken */
+        int64_t i = 1;
+        for (; i + 1 < e->len && !err; i += 2) {
+            int t = hoist_scalar_test(es[i], c);
+            if (t < 0) { i = e->len; break; }
+            if (es[i]->type != -RAY_BOOL) err = hoist_decide_put(&out, e, i, ray_bool(t != 0));
+            if (t) { i++; break; }
+        }
+        if (!err && i < e->len) err = hoist_decide_put(&out, e, i, hoist_decide_ifs(es[i], c, depth + 1));
+    }
+    if (err) { if (out != e) ray_release(out); return err; }
+    if (out == e) ray_retain(e);
+    return out;
+}
+
 /* `e` with each multi-form `do` on its always-evaluated paths replaced by
  * its last form, the earlier forms evaluated once over the clause's rows and
  * their `let`s bound under hidden names in the innermost scope (the one the
@@ -53813,6 +53868,7 @@ static ray_t* hoist_do_inner(ray_t* e, hoist_ctx_t* c, int depth, bool aggregate
     bool reached = guards && kind == HK_IF && e->len >= 3 && !query_head_col_hides(c->tbl, es[0]->i64) &&
                    (e->len < 5 || (!expr_refs_row_column(e, c->tbl) && !hoist_reads_alias(e, c)));
     bool changed = false;
+    int64_t decided = from;   /* the operands ahead whose tests are decided */
     for (int64_t i = 0; i < e->len; i++) {
         ray_t* s;
         /* Lazy arms are not visited. Keep later siblings behind a possible runtime call. */
@@ -53831,6 +53887,18 @@ static ray_t* hoist_do_inner(ray_t* e, hoist_ctx_t* c, int depth, bool aggregate
             if (c->ahead) c->frame = &here;
             s = test && i > 1 && c->where && !c->mask && hoist_has_do_walk(es[i], 0, true)
                 ? hoist_need_rows(c) : NULL;
+            /* The operands ahead of one whose `do` is hoisted run before
+             * its effect in the direct call: decide their scalar tests now
+             * (#3605). A grouped output keeps its own order (hoist_do_group). */
+            if (!s && kind == HK_BUILTIN && i > decided && !c->group_lets && !c->defer_tail &&
+                hoist_has_do_walk(es[i], depth + 1, guards)) {
+                for (; decided < i && !s; decided++) {
+                    ray_t** os = (ray_t**)ray_data(out);
+                    ray_t* x = hoist_decide_ifs(os[decided], c, depth + 1);
+                    if (!x || RAY_IS_ERR(x)) s = x ? x : ray_error("oom", NULL);
+                    else { ray_release(os[decided]); os[decided] = x; }
+                }
+            }
             if (!s) s = hoist_do_inner(es[i], c, depth + 1, aggregate || (c->prior_keys && is_agg_expr(e)));
             c->frame = here.up;
             if (test && s && !RAY_IS_ERR(s)) {

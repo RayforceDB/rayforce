@@ -1,0 +1,71 @@
+;; In a keyless select or update, an earlier operand's `if` whose test is
+;; one effect-free value reads it before a later operand's `do` runs its
+;; effect, as the direct call does: the later `do` is hoisted to run once
+;; before the query, so the earlier test is decided first (#3605).
+
+(set x [1 2 3 4])
+(set T (table [x] (list x)))
+(set T1 (table [x] (list [1])))
+
+;; the direct call
+(set n 0)
+(+ (if (== n 1) 7 x) (if (do (set n (+ n 1)) (> (max x) 3)) 0 1)) -- [1 2 3 4]
+n -- 1
+
+;; select and update agree with it
+(set n 0)
+(at (select {v: (+ (if (== n 1) 7 x) (if (do (set n (+ n 1)) (> (max x) 3)) 0 1)) from: T}) 'v) -- [1 2 3 4]
+n -- 1
+(set n 0)
+(at (update {v: (+ (if (== n 1) 7 x) (if (do (set n (+ n 1)) (> (max x) 3)) 0 1)) from: T}) 'v) -- [1 2 3 4]
+n -- 1
+
+;; one row
+(set n 0)
+(at (select {v: (+ (if (== n 1) 7 x) (if (do (set n (+ n 1)) (> (max x) 0)) 0 1)) from: T1}) 'v) -- [1]
+n -- 1
+(set n 0)
+(at (update {v: (+ (if (== n 1) 7 x) (if (do (set n (+ n 1)) (> (max x) 0)) 0 1)) from: T1}) 'v) -- [1]
+n -- 1
+
+;; the operands reversed: the effect runs first, the test then sees it
+(set n 0)
+(at (select {v: (+ (if (do (set n (+ n 1)) (> (max x) 3)) 0 1) (if (== n 1) 7 x)) from: T}) 'v) -- [7 7 7 7]
+n -- 1
+(set n 0)
+(at (update {v: (+ (if (do (set n (+ n 1)) (> (max x) 3)) 0 1) (if (== n 1) 7 x)) from: T}) 'v) -- [7 7 7 7]
+n -- 1
+
+;; a test that holds: the taken arm is the same either way
+(set n 1)
+(at (select {v: (+ (if (== n 1) 7 x) (if (do (set n (+ n 1)) (> (max x) 3)) 0 1)) from: T}) 'v) -- [7 7 7 7]
+n -- 2
+
+;; the untaken arm runs no effect
+(set n 0)
+(set m 0)
+(at (select {v: (+ (if (== n 1) (do (set m (+ m 1)) 7) x) (if (do (set n (+ n 1)) (> (max x) 3)) 0 1)) from: T}) 'v) -- [1 2 3 4]
+m -- 0
+n -- 1
+(set n 0)
+(at (update {v: (+ (if (== n 1) x (do (set m (+ m 10)) 7)) (if (do (set n (+ n 1)) (> (max x) 3)) 0 1)) from: T}) 'v) -- [7 7 7 7]
+m -- 10
+n -- 1
+
+;; a test that reads a column is per row and stays in place
+(set n 0)
+(at (select {v: (+ (if (> x 2) 7 x) (if (do (set n (+ n 1)) (> (max x) 3)) 0 1)) from: T}) 'v) -- [1 2 7 7]
+n -- 1
+
+;; an `if` inside an earlier argument, and a chain of tests
+(set n 0)
+(at (select {v: (+ (* 2 (if (== n 1) 7 x)) (if (do (set n (+ n 1)) (> (max x) 3)) 0 1)) from: T}) 'v) -- [2 4 6 8]
+n -- 1
+(set n 0)
+(at (update {v: (+ (if (== n 1) 7 (== n 0) (* 10 x) x) (if (do (set n (+ n 1)) (> (max x) 3)) 0 1)) from: T}) 'v) -- [10 20 30 40]
+n -- 1
+
+;; a later operand that is the `do` itself
+(set n 0)
+(at (select {v: (+ (if (== n 1) 7 x) (do (set n (+ n 1)) 0)) from: T}) 'v) -- [1 2 3 4]
+n -- 1
