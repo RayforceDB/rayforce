@@ -1,0 +1,23 @@
+;; The named output ranks the groups, even when it is evaluated after grouping.
+(set t (table [v w keep s] (list [2 100 5 7 4 8] [1 2 2 1 3 3] [1 0 1 1 0 1] ['a 'b 'a 'b 'a 'b])))
+(set VC (parse "v"))
+(set expected (table [w s r o] (list [3 1] ['b 'b] [8 7] [3 1])))
+(select {r: (sum (eval VC)) o: (sum w) from: t where: (== keep 1) by: [w s] desc: r take: 2}) -- expected
+(select {r: (sum v) o: (sum w) from: t where: (== keep 1) by: [w s] desc: r take: 2}) -- expected
+(take (select {r: (sum (eval VC)) o: (sum w) from: t where: (== keep 1) by: [w s] desc: r}) 2) -- expected
+
+;; The sibling ranks the two groups in the opposite order.
+(set t (table [v w s] (list [1 2] [2 1] ['a 'b])))
+(select {r: (sum (eval VC)) o: (sum w) from: t by: [w s] desc: r take: 1}) -- (table [w s r o] (list [1] ['b] [2] [1]))
+(select {r: (sum (eval VC)) o: (sum w) from: t by: [w s] asc: r take: 1}) -- (table [w s r o] (list [2] ['a] [1] [2]))
+(select {o: (sum w) r: (sum (eval VC)) from: t by: [w s] desc: r take: 1}) -- (table [w s o r] (list [1] ['b] [1] [2]))
+(select {o: (sum w) r: (sum (eval VC)) from: t by: [w s] asc: r take: 1}) -- (table [w s o r] (list [2] ['a] [2] [1]))
+(set F (fn [x y] y))
+(select {r: (sum (map F 1 v)) o: (sum w) from: t by: [w s] desc: r take: 1}) -- (table [w s r o] (list [1] ['b] [2] [1]))
+
+;; A deferred output before r takes no aggregate slot. The next slot ranks by w.
+(select {a: (sum (eval VC)) r: (sum v) o: (sum w) from: t by: [w s] desc: r take: 1}) -- (table [w s a r o] (list [1] ['b] [2] [2] [1]))
+
+;; Slot 256 cannot fit in the emit filter. It must not wrap to slot zero.
+(set cols (str-join (map (fn [i] (format "a%: (sum w)" i)) (til 256)) " "))
+(at (eval (parse (format "(select {% r: (sum v) from: t by: [w s] desc: r take: 1})" cols))) 'r) -- [2]
