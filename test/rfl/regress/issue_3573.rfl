@@ -119,3 +119,16 @@ cnt -- 0
 ;; A skipped arm that is no number adds nothing, and no longer raises type.
 (col (select {r: (if (> i 0) (cl i) 'a) from: t})) -- [6 7 8]
 (col (select {r: (if (> i 0) (cl i) "x") from: t})) -- [6 7 8]
+
+;; Zero groups, or a where: that keeps none under by:, are as on the base.
+(count (select {r: (if (> i 0) (cl i) (ff i)) from: (take g 0) by: k})) -- 0
+(count (update {r: (if (> i 0) (cl i) (ff i)) from: (take g 0) by: k})) -- 0
+(count (col (select {r: (if (> i 0) (cl i) (ff i)) from: g where: (> i 9) by: k}))) -- 0
+
+;; After an error caught in a closure body, the hook is off: a direct call
+;; and an ordinary query evaluate both arms again.
+(try (select {r: (body i) from: t}) (fn [e] e)) -- "boom"
+(try (if (> [1 2] 0) (cl [1 2]) (ff [1 2])) (fn [e] e)) -- "boom"
+(set cnt 0)
+(list (col (select {r: (first (if true (do (if [true true] 1 (set cnt 2)) [11 22 33]) i)) from: t where: (> i 1)})) cnt) -- (list [22] 2)
+(col (select {r: (if (> i 0) (cl i) (ff i)) from: t})) -- [6 7 8]
