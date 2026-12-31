@@ -187,6 +187,10 @@ typedef struct {
     test_teardown_t teardown;  /* NULL = none                       */
 } test_entry_t;
 
+/* Run a .rfl file as its job does (test/main.c): the file, then its
+ * unfused pass; in the equivalence pass's state when equiv. */
+test_result_t ray_test_run_rfl(const char* path, bool equiv);
+
 /* Per-thread failure-message buffer.  Overwritten on each FAIL; safe
  * because the runner prints the current test's result before starting
  * the next. */

@@ -73,6 +73,7 @@
 #include "ops/ops.h"
 #include "ops/temporal.h"
 #include "ops/idxop.h"
+#include "ops/walkmemo.h"   /* ray_dup_budget */
 
 /* __RUNTIME is internal test plumbing; runtime API declarations come from
  * <rayforce.h>. */
@@ -1785,6 +1786,62 @@ static test_result_t test_closure_tmpl_script_request_sweeps(void) {
     int64_t grew = (int64_t)tmpl_mem() - (int64_t)m0;
     unlink(path);
     TEST_ASSERT_FMT(grew < 64 * 1024, "a script run kept %lld bytes", (long long)grew);
+    PASS();
+}
+
+/* ---- Test: the writers' duplicate-output budget (#1627) is 1 GiB ----
+ * The production default; test/rfl/lang/shared_values.rfl runs its limit
+ * cases under a lower one (";; @dup-budget:", #3543). */
+static test_result_t test_dup_budget_default(void) {
+    TEST_ASSERT_EQ_U(ray_dup_budget, (uint64_t)1 << 30);
+    PASS();
+}
+
+/* ---- Test: ";; @dup-budget: N" holds only while its file runs (#3543) ----
+ * The file refuses a write of 1.9 MB repeated, which only a lowered budget
+ * does, in its normal and unfused passes and in the equivalence pass; once
+ * it passes, fails, or names no number, the budget is 1 GiB again. */
+static bool dup_budget_file(const char* path, const char* text) {
+    FILE* f = fopen(path, "w");
+    if (!f) return false;
+    bool ok = fputs(text, f) >= 0;
+    return fclose(f) == 0 && ok;
+}
+static test_result_t test_dup_budget_directive_scoped(void) {
+    const uint64_t gib = (uint64_t)1 << 30;
+    const char* pass = ray_test_tmp("/tmp/rf_dup_budget_pass.rfl");
+    TEST_ASSERT_TRUE(dup_budget_file(pass,
+        ";; @dup-budget: 1048576\n;; @also-unfused\n"
+        "(set s (take \"c\" 100000))\n"
+        "(ser (take (list s) 20)) !- limit\n"
+        "(< 0 (count (ser (take (list s) 5)))) -- true\n"));
+    const char* fail = ray_test_tmp("/tmp/rf_dup_budget_fail.rfl");
+    TEST_ASSERT_TRUE(dup_budget_file(fail, ";; @dup-budget: 1048576\n1 -- 2\n"));
+    const char* bad = ray_test_tmp("/tmp/rf_dup_budget_bad.rfl");
+    TEST_ASSERT_TRUE(dup_budget_file(bad, ";; @dup-budget: lots\n1 -- 1\n"));
+    char why[1024];
+    test_result_t r = ray_test_run_rfl(pass, false);
+    snprintf(why, sizeof why, "%s", r.msg ? r.msg : "?");   /* r.msg is the failure buffer */
+    TEST_ASSERT_FMT(r.status == TEST_PASS, "pass: %.900s", why);
+    TEST_ASSERT_EQ_U(ray_dup_budget, gib);
+    r = ray_test_run_rfl(pass, true);
+    snprintf(why, sizeof why, "%s", r.msg ? r.msg : "?");   /* r.msg is the failure buffer */
+    TEST_ASSERT_FMT(r.status == TEST_PASS, "equivalence pass: %.900s", why);
+    TEST_ASSERT_EQ_U(ray_dup_budget, gib);
+    r = ray_test_run_rfl(fail, false);
+    TEST_ASSERT_EQ_I(r.status, TEST_FAIL);
+    TEST_ASSERT_EQ_U(ray_dup_budget, gib);
+    r = ray_test_run_rfl(bad, false);
+    TEST_ASSERT_EQ_I(r.status, TEST_FAIL);
+    TEST_ASSERT_EQ_U(ray_dup_budget, gib);
+    unlink(pass);
+    unlink(fail);
+    unlink(bad);
+    /* and the next write here has the whole budget */
+    ray_t* v = ray_eval_str("(count (ser (take (list (take \"c\" 100000)) 20)))");
+    TEST_ASSERT_NOT_NULL(v);
+    TEST_ASSERT_FALSE(RAY_IS_ERR(v));
+    ray_release(v);
     PASS();
 }
 
@@ -22430,5 +22487,7 @@ const test_entry_t lang_entries[] = {
     { "lang/read_os_reason", test_read_os_reason, lang_setup, lang_teardown },
     { "lang/csv_import_cause_kept", test_csv_import_cause_kept, lang_setup, lang_teardown },
     { "lang/col_file_messages", test_col_file_messages, lang_setup, lang_teardown },
+    { "lang/dup_budget_default", test_dup_budget_default, lang_setup, lang_teardown },
+    { "lang/dup_budget_directive_scoped", test_dup_budget_directive_scoped, lang_setup, lang_teardown },
     { NULL, NULL, NULL, NULL },
 };
