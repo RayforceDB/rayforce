@@ -286,6 +286,10 @@ ray_t* exec_ann_rerank(ray_graph_t* g, ray_op_t* op, ray_t* src) {
     int64_t n_nodes = idx->n_nodes;
     int32_t ef_search = ef;
     if ((int64_t)ef_search < k) ef_search = (int32_t)k;
+    /* The filtered search returns accepted rows only, so no more than the
+     * filter accepts.  Bound the buffers by that after the search width is
+     * fixed: a narrower width could miss rows a wide take: finds today. */
+    if (accepted && k > accepted_count) k = accepted_count;
 
     int64_t* out_ids = (int64_t*)ray_calloc_raw((size_t)k * sizeof(int64_t));
     double*  out_ds  = (double*)ray_calloc_raw((size_t)k * sizeof(double));
