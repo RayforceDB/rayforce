@@ -1,14 +1,6 @@
-;; An update with by: and no aggregate, over (+ v N) with N a free vector of
-;; another length than a group's rows (#2729).  Each group's direct call,
-;; (g (+ [1 3] N)), raises length.  The update fell back to its per-row pass,
-;; where each row read N whole beside its one cell and the column became a
-;; list per row: [1 [6 7 8 9] ...] over two-row groups, and over groups of
-;; two and one rows a length error at 1 to 9 levels of a helper but a list
-;; per row at 10 to 14.  A taken arm, or the first condition, that reads such
-;; a vector through elementwise builtins now raises the length error of that
-;; read over the group's rows, the operand mismatch a plan raises, at every
-;; depth; an arm no row takes, a vector as long as the group, and a vector
-;; put in a list answer as before.
+;; In update by: a table-length vector follows the rows through helpers
+;; and elementwise arms (#3627). Other lengths keep the group checks
+;; of #2729, including when a deep call falls back to the per-row pass.
 (set N [4 5 6 7])
 (set N2 [10 20])
 (set N3 [4 5 6])
@@ -18,30 +10,29 @@
 (set g (fn [x] (if (> x 1) (+ x x) x)))
 (set E (fn [e] (list (at e (quote code)) (at e (quote msg)))))
 
-;; ── two two-row groups, contiguous and interleaved: length ──
-(update {r: (g (+ v N)) from: u4 by: k}) !- length
-(update {r: (g (+ v N)) from: u4i by: k}) !- length
-(update {r: (if (> v 1) (+ v N) v) from: u4 by: k}) !- length
-(update {r: (if (> v 1) (+ v N) v) from: u4i by: k}) !- length
+;; Two two-row groups, contiguous and interleaved.
+(at (update {r: (g (+ v N)) from: u4 by: k}) 'r) -- [10 14 18 22]
+(at (update {r: (g (+ v N)) from: u4i by: k}) 'r) -- [10 14 18 22]
+(at (update {r: (if (> v 1) (+ v N) v) from: u4 by: k}) 'r) -- [1 7 9 11]
+(at (update {r: (if (> v 1) (+ v N) v) from: u4i by: k}) 'r) -- [1 7 9 11]
 (update {r: (if (> v 1) (+ v [4 5 6]) v) from: u4i by: k}) !- length
-(update {r: (if (> v 1) (- (* v 2) N) v) from: u4i by: k}) !- length
-(update {r: (if (> v 1) v (+ v N)) from: u4i by: k}) !- length
-(update {r: (g (g (g (+ v N)))) from: u4i by: k}) !- length
-(try (at (update {r: (g (+ v N)) from: u4i by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4")
-(try (at (update {r: (if (> v 1) (+ v N) v) from: u4i by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4")
-;; the effect of a taken arm runs as the direct call runs it, once for the
-;; first group, which then raises the mismatch of the read, not the `do`
+(at (update {r: (if (> v 1) (- (* v 2) N) v) from: u4i by: k}) 'r) -- [1 -1 0 1]
+(at (update {r: (if (> v 1) v (+ v N)) from: u4i by: k}) 'r) -- [5 2 3 4]
+(at (update {r: (g (g (g (+ v N)))) from: u4i by: k}) 'r) -- [40 56 72 88]
+(try (at (update {r: (g (+ v N)) from: u4i by: k}) 'r) E) -- [10 14 18 22]
+(try (at (update {r: (if (> v 1) (+ v N) v) from: u4i by: k}) 'r) E) -- [1 7 9 11]
+;; One effect per taken row, and one for the independent sibling output.
 (set C 0)
-(try (at (update {r: (if (> v 1) (do (set C (+ C 1)) (+ v N)) v) from: u4i by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4")
-C -- 1
+(try (at (update {r: (if (> v 1) (do (set C (+ C 1)) (+ v N)) v) from: u4i by: k}) 'r) E) -- [1 7 9 11]
+C -- 3
 (set C 0)
-(try (at (update {a: (do (set C (+ C 1)) 1) r: (if (> v 1) (+ v N) v) from: u4i by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4")
+(try (at (update {a: (do (set C (+ C 1)) 1) r: (if (> v 1) (+ v N) v) from: u4i by: k}) 'r) E) -- [1 7 9 11]
 C -- 1
 ;; a try around the if answers every row
-(at (update {r: (try (if (> v 1) (+ v N) v) (fn [e] -1)) from: u4i by: k}) 'r) -- [-1 -1 -1 -1]
+(at (update {r: (try (if (> v 1) (+ v N) v) (fn [e] -1)) from: u4i by: k}) 'r) -- [1 7 9 11]
 
-;; ── groups of two and one rows: the same mismatch at every depth ──
-(try (at (update {r: (g (+ v N3)) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+;; Groups of two and one rows. Only the four-row source mismatches N3.
+(try (at (update {r: (g (+ v N3)) from: u by: k}) 'r) E) -- [10 14 18]
 ;; past 9 levels of g the plan stops at its node limit and the per-row pass
 ;; finds the read, in an arm or in the condition of the inlined g; its
 ;; mismatch is the answer, not the limit (2 and 3 at 1 to 16 levels)

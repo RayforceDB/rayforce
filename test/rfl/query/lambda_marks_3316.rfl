@@ -10,12 +10,12 @@ C -- 4
 C -- 4
 
 ;; A mismatched vector raises on the first row in either case.
-(set M [4 5 6 7])
+(set M [4 5 6])
 (set E (fn [e] (list (at e 'code) (at e 'msg))))
-(set L24 (list 'length "expr eval: binary op operand lengths must match, got 2 and 4"))
+(set L23 (list 'length "expr eval: binary op operand lengths must match, got 2 and 3"))
 (set C 0)
-(try (update {r: (if (> v 0) (do (set C (+ C 1)) (+ ((fn [] (g v))) M)) v) from: u4 by: k}) E) -- L24
+(try (update {r: (if (> v 0) (do (set C (+ C 1)) (+ ((fn [] (g v))) M)) v) from: u4 by: k}) E) -- L23
 C -- 1
 (set C 0)
-(try (update {r: (if (> v 0) (do (set C (+ C 1)) (+ ((fn [x] (+ x (g v))) 1) M)) v) from: u4 by: k}) E) -- L24
+(try (update {r: (if (> v 0) (do (set C (+ C 1)) (+ ((fn [x] (+ x (g v))) 1) M)) v) from: u4 by: k}) E) -- L23
 C -- 1

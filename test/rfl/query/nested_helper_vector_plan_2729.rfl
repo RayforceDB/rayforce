@@ -4,32 +4,29 @@
 ;; four times as many nodes a level (17,748 at 6 levels over (+ v N)).  When
 ;; every vector the text names is a global one of one length, as N alone
 ;; is, its forms read alike and the plan holds the shared argument once.
-;; The answers below are those of dev 17bf53d6c, before that change: each
-;; query answers as it did, the value or the error with its message.
 (set u (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))
 (set N [4 5 6])
 (set g (fn [x] (if (> x 1) (+ x x) x)))
 (set E (fn [e] (list (at e (quote code)) (at e (quote msg)))))
 
 ;; the queries of the issue, 1 to 8 levels
-(try (at (update {r: (g N) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {r: (g (g N)) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {r: (g (g (g N))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {r: (g (g (g (g N)))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {r: (g (g (g (g (g N))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {r: (g (g (g (g (g (g N)))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {r: (g (g (g (g (g (g (g N))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {r: (g (g (g (g (g (g (g (g N)))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-;; over (+ v N) the first group's two rows raise the length its direct call
-;; raises: dev read N whole on each row and failed at the one-row group
-(try (at (update {r: (g (+ v N)) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (+ v N))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (g (+ v N)))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (g (g (+ v N))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (g (g (g (+ v N)))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (g (g (g (g (+ v N))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (g (g (g (g (g (+ v N)))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (g (g (g (g (g (g (+ v N))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (g N) from: u by: k}) 'r) E) -- [8 10 12]
+(try (at (update {r: (g (g N)) from: u by: k}) 'r) E) -- [16 20 24]
+(try (at (update {r: (g (g (g N))) from: u by: k}) 'r) E) -- [32 40 48]
+(try (at (update {r: (g (g (g (g N)))) from: u by: k}) 'r) E) -- [64 80 96]
+(try (at (update {r: (g (g (g (g (g N))))) from: u by: k}) 'r) E) -- [128 160 192]
+(try (at (update {r: (g (g (g (g (g (g N)))))) from: u by: k}) 'r) E) -- [256 320 384]
+(try (at (update {r: (g (g (g (g (g (g (g N))))))) from: u by: k}) 'r) E) -- [512 640 768]
+(try (at (update {r: (g (g (g (g (g (g (g (g N)))))))) from: u by: k}) 'r) E) -- [1024 1280 1536]
+;; (+ v N) also follows the rows through every level (#3627).
+(try (at (update {r: (g (+ v N)) from: u by: k}) 'r) E) -- [10 14 18]
+(try (at (update {r: (g (g (+ v N))) from: u by: k}) 'r) E) -- [20 28 36]
+(try (at (update {r: (g (g (g (+ v N)))) from: u by: k}) 'r) E) -- [40 56 72]
+(try (at (update {r: (g (g (g (g (+ v N))))) from: u by: k}) 'r) E) -- [80 112 144]
+(try (at (update {r: (g (g (g (g (g (+ v N)))))) from: u by: k}) 'r) E) -- [160 224 288]
+(try (at (update {r: (g (g (g (g (g (g (+ v N))))))) from: u by: k}) 'r) E) -- [320 448 576]
+(try (at (update {r: (g (g (g (g (g (g (g (+ v N)))))))) from: u by: k}) 'r) E) -- [640 896 1152]
+(try (at (update {r: (g (g (g (g (g (g (g (g (+ v N))))))))) from: u by: k}) 'r) E) -- [1280 1792 2304]
 (try (at (update {r: (g (+ v N)) from: u where: (> v 1)}) 'r) E) -- [0Nl 14 18]
 (try (at (update {r: (g (g (+ v N))) from: u where: (> v 1)}) 'r) E) -- [0Nl 28 36]
 (try (at (update {r: (g (g (g (+ v N)))) from: u where: (> v 1)}) 'r) E) -- [0Nl 56 72]
@@ -98,11 +95,11 @@
 (try (at (update {r: (g (g (g (g (g (g (g N1))))))) from: u by: k}) 'r) E) -- [640 640 640]
 (try (at (update {r: (g (g (g (g (g (g (g N0))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 0 does not match group size 2")
 (try (at (update {r: (g (g (g (g (g (g (g M))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 2 does not match group size 1")
-(try (at (update {r: (g (g (g (g (g (g (g (+ N M)))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 3 and 2")
-(try (at (update {r: (h1 (h1 (h1 (h1 (g (g (g N))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {r: (g (g (g (g (g (h1 (h1 v))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {r: (h3 (h3 (h3 (h3 (g (g (g N))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {r: (g (g (g (g (g (g (g (if (> (first N) 100) M N)))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
+(try (at (update {r: (g (g (g (g (g (g (g (+ N M)))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 2 does not match group size 1")
+(try (at (update {r: (h1 (h1 (h1 (h1 (g (g (g N))))))) from: u by: k}) 'r) E) -- [4 5 6]
+(try (at (update {r: (g (g (g (g (g (h1 (h1 v))))))) from: u by: k}) 'r) E) -- [1 160 192]
+(try (at (update {r: (h3 (h3 (h3 (h3 (g (g (g N))))))) from: u by: k}) 'r) E) -- [512 640 768]
+(try (at (update {r: (g (g (g (g (g (g (g (if (> (first N) 100) M N)))))))) from: u by: k}) 'r) E) -- [512 640 768]
 (try (at (select {r: (g (g (g (g (g (g (g N1))))))) from: u}) 'r) E) -- [640 640 640]
 (try (at (select {r: (g (g (g (g (g (g (g N0))))))) from: u}) 'r) E) -- []
 (try (at (select {r: (g (g (g (g (g (g (g M))))))) from: u}) 'r) E) -- [1 256]
@@ -129,22 +126,19 @@
 (set N [4 5 6])
 (try (at (select {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g N))))))) from: u}) 'r) E) -- [512 640 768]
 C -- 1
-(try (at (update {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g N))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
+(try (at (update {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g N))))))) from: u by: k}) 'r) E) -- [512 640 768]
 C -- 2
 
 ;; at 11 and 12 levels over N dev's plan went past its node limit (limit:
 ;; query plan holds more than 4194304 nodes); the plan now holds a few
 ;; hundred nodes, and the update answers what it answers at 8 to 10 levels.
-;; At 12 the update's length check sends the text to the select's pass per
-;; group, which evaluates each form of it once a group (#2729): dev took
-;; 11 s there once the plan fitted.  The values, and the effects counted,
-;; are dev's.
+;; The same answers hold through the deeper calls, with one sibling effect.
 (set u5 (table [v w k] (list [1 2 3 4 5] [1.5 2.5 3.5 4.5 5.5] [0 1 0 1 2])))
 (set ge (fn [x] (do (set C (+ C 1)) (if (> x 1) (+ x x) x))))
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g N))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g N)))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g N))))))))))) from: u by: k}) 'r) E) -- [8192 10240 12288]
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g N)))))))))))) from: u by: k}) 'r) E) -- [16384 20480 24576]
 (set C 0)
-(try (at (update {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g (g (g (g (g (g N)))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
+(try (at (update {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g (g (g (g (g (g N)))))))))))) from: u by: k}) 'r) E) -- [16384 20480 24576]
 C -- 1
 (try (at (select {r: (g (g (g (g (g (g (g (g (g (g (g (g v)))))))))))) from: u5 by: k}) 'r) E) -- (list [1 12288] [8192 16384] [20480])
 (try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g v)))))))))))) from: u5 by: k}) 'r) E) -- [1 8192 12288 16384 20480]
@@ -188,22 +182,19 @@ C -- 1
 ;; inner 12 in place and leaves the outer call (its depth bound), and the
 ;; text, a helper call in it, was neither shared in the plan, which went
 ;; past its node limit, nor given its shares in the pass per group: 12 s to
-;; 26 s each on dev 0b695f03b, which answered as below.  A helper whose body
-;; calls only those builtins is read as its body would be written in place;
-;; an effect, a closure, a parameter named as a column and a helper
-;; redefined or shadowed answer as before.
+;; 26 s each on dev. The vector now follows the rows through pure calls.
 (set ge2 (fn [x] (g (ge x))))
 (set gc ((fn [y] (fn [x] (if (> x y) (+ x x) x))) 1))
 (set gv (fn [v] (if (> v 1) (+ v v) v)))
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g N)))))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u by: k}) 'r) E) -- [32768 40960 49152]
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g N)))))))))))))) from: u by: k}) 'r) E) -- [65536 81920 98304]
 (try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g M))))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 2 does not match group size 1")
 (try (at (select {r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u by: k}) 'r) E) -- (list [32768 40960 49152] [32768 40960 49152])
 (try (at (select {r: (g (g (g (g (g (g (g (g (g (g (g (g (g v))))))))))))) from: u5 by: k}) 'r) E) -- (list [1 24576] [16384 32768] [40960])
-(try (at (update {r: (gv (gv (gv (gv (gv (gv (gv (gv (gv (gv (gv (gv (gv N))))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try (at (update {g: 1 r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
+(try (at (update {r: (gv (gv (gv (gv (gv (gv (gv (gv (gv (gv (gv (gv (gv N))))))))))))) from: u by: k}) 'r) E) -- [32768 40960 49152]
+(try (at (update {g: 1 r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u by: k}) 'r) E) -- [32768 40960 49152]
 (set C 0)
-(try (at (update {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
+(try (at (update {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u by: k}) 'r) E) -- [32768 40960 49152]
 C -- 1
 (set C 0)
 (try (at (update {r: (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge (ge N))))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
@@ -215,35 +206,28 @@ C -- 1
 (try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (do (set C (+ C 1)) N)))))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
 C -- 1
 (try (at (update {r: (gc (gc (gc (gc (gc (gc (gc (gc (gc (gc (gc (gc (gc N))))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
-(try ((fn [] (let g (fn [x] (+ x 1))) (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u by: k}) 'r))) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
+(try ((fn [] (let g (fn [x] (+ x 1))) (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u by: k}) 'r))) E) -- [17 18 19]
 (try (at (update {a: (do (set g (fn [x] (+ x 1))) 1) r: (g (g (g (g (g (g (g (g (g (g (g (g (g N))))))))))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 2")
 (set g (fn [x] (if (> x 1) (+ x x) x)))
 
-;; update by: over (+ v N), a group's two rows beside N's three values,
-;; at 8, 11 and 14 levels: (+ v N) is the test of the innermost if, which every
-;; reader runs, so each copy raises that operand mismatch before an arm
-;; runs.  The plan copied the text, four times the nodes a level, and the
-;; per-row pass then read it as a tree on each row before it raised the same
-;; error: 0.2 s at 8 levels, 7.5 s at 11 to 14 (#2729).  The plan shares it
-;; now and its error stands without the pass.  The answers, and the effects
-;; counted, are dev's (e89f2f3d0): the error, a try's handler, an aggregate
-;; around the read, an outer +, a select, an effect beside or in a helper.
+;; The nested arithmetic, try and membership read N as a column.
+;; Q is still a mismatch. Calls with effects keep their evaluation order.
 (set Q [7 8 9 10])
 (set gs (fn [x] (if (> x 100) (do (set C (+ C 1)) x) (+ x 1))))
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (g (g (g (g (g (g (+ N v))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 3 and 2")
-(try (at (update {r: (h (h (h (h (h (h (h (h (+ v N))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
-(try (at (update {r: (g (g (g (g (g (g (g (g (- (+ v N) (+ v N)))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (+ v N)))))))))))) from: u by: k}) 'r) E) -- [10240 14336 18432]
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (g (g (g (+ v N))))))))))))))) from: u by: k}) 'r) E) -- [81920 114688 147456]
+(try (at (update {r: (g (g (g (g (g (g (g (g (+ N v))))))))) from: u by: k}) 'r) E) -- [1280 1792 2304]
+(try (at (update {r: (h (h (h (h (h (h (h (h (+ v N))))))))) from: u by: k}) 'r) E) -- [1280.0 1792.0 2304.0]
+(try (at (update {r: (g (g (g (g (g (g (g (g (- (+ v N) (+ v N)))))))))) from: u by: k}) 'r) E) -- [0 0 0]
 (try (at (update {r: (g (g (g (g (g (g (g (g (+ v Q))))))))) from: u5 by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4")
-(try (at (update {r: (try (g (g (g (g (g (g (g (g (+ v N))))))))) (fn [e] -1)) from: u by: k}) 'r) E) -- [-1 -1 -1]
+(try (at (update {r: (try (g (g (g (g (g (g (g (g (+ v N))))))))) (fn [e] -1)) from: u by: k}) 'r) E) -- [1280 1792 2304]
 (try (at (update {r: (g (g (g (g (g (g (g (g (sum (+ v N)))))))))) from: u by: k}) 'r) E) -- [3072 3072 2304]
-(try (at (update {r: (g (g (g (g (in (+ v N) [5 6]))))) from: u by: k}) 'r) E) -- (list 'length "update by: expression result length 3 does not match group size 1")
-;; Outer arithmetic now fails in the first two-row group (#3041), before the singleton.
-(try (at (update {r: (+ (g (g (g (g v)))) N) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {r: (g (g (g (g (in (+ v N) [5 6]))))) from: u by: k}) 'r) E) -- [1 0 0]
+;; The outer addition reads N in source order too.
+(try (at (update {r: (+ (g (g (g (g v)))) N) from: u by: k}) 'r) E) -- [5 37 54]
 (try (at (select {r: (g (g (g (g (g (g (g (g (+ v N))))))))) from: u by: k}) 'r) E) -- (list [1280 1792] [2304])
 (set C 0)
-(try (at (update {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g (g (+ v N))))))))) from: u by: k}) 'r) E) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3")
+(try (at (update {a: (do (set C (+ C 1)) 1) r: (g (g (g (g (g (g (g (g (+ v N))))))))) from: u by: k}) 'r) E) -- [1280 1792 2304]
 C -- 1
 (set C 0)
 (try (at (update {r: (ge (ge (ge (ge (ge (ge (ge (ge (+ v N))))))))) from: u by: k}) 'r) E) -- (list 'length "ADD: operand lengths must match, got 2 and 3")
@@ -251,31 +235,22 @@ C -- 0
 (try (at (update {r: (gs (gs (gs (gs (gs (gs (gs (gs (+ v N))))))))) from: u by: k}) 'r) E) -- (list 'length "ADD: operand lengths must match, got 2 and 3")
 C -- 0
 
-;; the same test beside an arm of yet another length, (+ v Q), four values
-;; beside the rows, in either arm: each copy of the if may raise that arm's
-;; mismatch, so the text is not shared (an arm must join the test's class)
-;; and the answers stay dev's (e89f2f3d0), the call's usage with them.
-;; At 11 levels dev's inliner refused the outer call for the depth of its
-;; text written in place and kept it a call over the inner ones, whose plan
-;; went past its node limit; the text is kept as written now and raises the
-;; mismatch the shallower rows raise (#2729).  Grouped over u, keyless over
-;; five rows.
+;; Only a taken arm reading Q mismatches now. N in the test follows v.
 (set u5k (table [v] (list [1 2 3 4 5])))
 (set UE (fn [e] (list (at e 'code) (at e 'msg) (at e 'usage))))
-(try (at (update {r: (if (> (+ v N) 1) (+ v Q) v) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
-(try (at (update {r: (if (> (+ v N) 1) v (+ v Q)) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
-(try (at (update {r: (g (g (g (g (if (> (+ v N) 1) (+ v Q) v))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
-(try (at (update {r: (g (g (g (g (if (> (+ v N) 1) v (+ v Q)))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
+(try (at (update {r: (if (> (+ v N) 1) (+ v Q) v) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4" 0Nl)
+(try (at (update {r: (if (> (+ v N) 1) v (+ v Q)) from: u by: k}) 'r) UE) -- [1 2 3]
+(try (at (update {r: (g (g (g (g (if (> (+ v N) 1) (+ v Q) v))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4" 0Nl)
+(try (at (update {r: (g (g (g (g (if (> (+ v N) 1) v (+ v Q)))))) from: u by: k}) 'r) UE) -- [1 32 48]
 (try (at (update {r: (if (> (+ v N) 1) (+ v Q) v) from: u5k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 5 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
 (try (at (update {r: (if (> (+ v N) 1) v (+ v Q)) from: u5k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 5 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
 (try (at (update {r: (g (g (g (g (g (g (g (g (if (> (+ v N) 1) (+ v Q) v))))))))) from: u5k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 5 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
 (try (at (update {r: (g (g (g (g (g (g (g (g (if (> (+ v N) 1) v (+ v Q)))))))))) from: u5k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 5 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) (+ v Q) v)))))))))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) v (+ v Q))))))))))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" "(if <cond: bool or bool vector> <then> [<cond> <then> ...] [<else>])")
-;; an arm that joins the test (one value, the rows, N again) still shares,
-;; with dev's error and no usage
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) N 0)))))))))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" 0Nl)
-(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) v (+ v N))))))))))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 3" 0Nl)
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) (+ v Q) v)))))))))))) from: u by: k}) 'r) UE) -- (list 'length "expr eval: binary op operand lengths must match, got 2 and 4" 0Nl)
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) v (+ v Q))))))))))))) from: u by: k}) 'r) UE) -- [1 4096 6144]
+;; An arm reading N again also sees the same rows.
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) N 0)))))))))))) from: u by: k}) 'r) UE) -- [8192 10240 12288]
+(try (at (update {r: (g (g (g (g (g (g (g (g (g (g (g (if (> (+ v N) 1) v (+ v N))))))))))))) from: u by: k}) 'r) UE) -- [1 4096 6144]
 
 ;; update by: over (+ v N) where the group's three rows match N's three
 ;; values, at 10 and 11 levels: the update asks whether an if's condition

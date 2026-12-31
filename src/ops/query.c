@@ -2691,10 +2691,9 @@ static bool query_name_whole_list(ray_t* e, ray_t* tbl) {
 /* An update output `e` that names a list (query_name_whole_list) as the
  * whole list in every row, as an atom fills every row:
  * (take (enlist e) (count c)) over a column c no local hides, which counts
- * the rows of the table, of a group or of the kept rows.  NULL when `e` is
- * no such name, or no column is free to count with. */
+ * the rows of the table, of a group or of the kept rows. NULL when
+ * no column is free to count with. */
 static ray_t* update_whole_list_value(ray_t* e, ray_t* tbl) {
-    if (!query_name_whole_list(e, tbl)) return NULL;
     int64_t ncols = ray_table_ncols(tbl), cnt_col = -1;
     for (int64_t c = 0; c < ncols && cnt_col < 0; c++)
         if (!ray_env_has_lexical_local(ray_table_col_name(tbl, c))) cnt_col = ray_table_col_name(tbl, c);
@@ -29565,6 +29564,7 @@ typedef struct {
     int64_t name;
     ray_t*  col;
     ray_t*  atom;
+    ray_t*  whole;       /* trial operand consumed whole by an enclosing call */
     bool    rows, one;   /* one value per row; one for the group */
     bool    odd;         /* another shape, a second type, or a value converted */
     bool    eval;        /* asked for: the evaluator's value, not the planner's */
@@ -29576,7 +29576,7 @@ static _Thread_local update_got_t* g_update_got;
 static void update_got_drop(update_got_t* g) {
     if (g->col) ray_release(g->col);
     if (g->atom) ray_release(g->atom);
-    *g = (update_got_t){ .name = g->name, .eval = g->eval };
+    *g = (update_got_t){ .name = g->name, .eval = g->eval, .whole = g->whole };
 }
 
 static void update_got_group(update_got_t* g, ray_t* v, int64_t gsize, bool odd) {
@@ -53349,9 +53349,20 @@ static ray_t* hoist_ahead_at(hoist_ctx_t* c, hoist_frame_t** fr, int nf, int f, 
     return hoist_clause_skipped(id) || k == c->ahead->by || id == select_clause_ids()[0] ? NULL : c->ahead->ns[k];
 }
 
-/* The output such an operand is run as: its own name, or a private one. */
-static int64_t hoist_ahead_name(hoist_ctx_t* c, int f, int64_t k) {
-    return f < 0 ? sym_cell_runtime_id(c->ahead->keys, k) : query_hidden_id(QH_LATE_DO, 0);
+/* Trying an operand as a standalone output must not turn a whole
+ * argument of list, at, etc. into a row projection (#3627). */
+static update_got_t hoist_ahead_got(hoist_ctx_t* c, hoist_frame_t** fr, int f, int64_t k, ray_t* x) {
+    int64_t name = f < 0 ? sym_cell_runtime_id(c->ahead->keys, k) : query_hidden_id(QH_LATE_DO, 0);
+    update_got_t got = { .name = name };
+    for (hoist_frame_t* a = f < 0 ? NULL : fr[f]; a; a = a->up) {
+        if (!a->each) {
+            ray_t* h = a->es[0];
+            ray_t* fn = h->type == -RAY_SYM ? ray_env_get_head(h->i64) : h;
+            if (!ray_fn_row_arg(fn, a->n - 1, k)) { got.whole = x; break; }
+        }
+        if (a->up) k = a->up->i;
+    }
+    return got;
 }
 
 static void ahead_names_of(ray_t* e, ray_t* tbl, ahead_names_t* a) {
@@ -53379,7 +53390,7 @@ static ray_t* hoist_ahead_first(hoist_ctx_t* c, hoist_frame_t** fr, int nf, int 
                 ahead_names_of(y, c->tbl, a);
                 if (a->effect || a->unknown) { ray_error_free(err); return NULL; }
             }
-            update_got_t got = { .name = hoist_ahead_name(c, g, j) };
+            update_got_t got = hoist_ahead_got(c, fr, g, j, y);
             ray_t* r = hoist_ahead_try(y, c, &got);
             update_got_drop(&got);
             if (!RAY_IS_ERR(r)) { ray_release(r); continue; }
@@ -53441,7 +53452,7 @@ static ray_t* hoist_ahead_error(ray_t* e, hoist_ctx_t* c) {
             if (dep) continue;             /* tried once what it reads is written */
             if (j < 64) *tried |= UINT64_C(1) << j;
             if (a->unknown || a->effect || !a->vec || (!a->branch && (a->lets || !later->branch))) continue;
-            update_got_t got = { .name = hoist_ahead_name(c, f, j) };
+            update_got_t got = hoist_ahead_got(c, fr, f, j, x);
             ray_t* r = hoist_ahead_try(x, c, &got);
             if (f >= 0 && !RAY_IS_ERR(r)) {
                 err = hoist_ahead_save(&((ray_t**)ray_data(fr[f]->chk))[j], &got, c);
@@ -60487,6 +60498,29 @@ static bool fv_arg_rows(ray_t* e, int64_t i, ray_t* tbl, bool rows, ray_t* fn) {
            (void*)(uintptr_t)fn->i64 == (void*)ray_distinct_fn;
 }
 
+static bool fv_update_rows(const fv_cols_t* fc) {
+    return fc->by && fc->upd && (!g_update_got || g_update_got->whole != fc->src);
+}
+
+/* A helper left as a call (for example past the inlining depth)
+ * must read this parameter elementwise too. Use the update's own
+ * helper rules (#3080), including its checks for rebinding and for
+ * mixing the argument with another whole global in the body. */
+static __attribute__((noinline)) bool fv_update_arg_rows(ray_t* e, ray_t* fn, int64_t param, ray_t* tbl, ray_t* src) {
+    if (!query_text_effect_free(e)) return false;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    upd_gv_vet_t v = { .names = { h->i64 }, .n = 1, .nodes = UPD_GV_NODES, .tbl = tbl };
+    if (!upd_gv_vet_fn(fn, &v)) return false;
+    if ((!query_text_effect_free(src) || query_text_lets(src, 0)) && upd_gv_rebinds(src, v.names, v.n, 0))
+        return false;
+    upd_gv_scan_t s = { -1, true, tbl, src, UPD_GV_CALLS };
+    upd_gv_frame_t in = { .fn = fn, .n = 1, .depth = 1 };
+    in.names[0] = param;
+    ray_t* err = upd_gv_body(LAMBDA_BODY(fn), &s, &in);
+    if (err) { ray_error_free(err); return false; }
+    return s.ok;
+}
+
 /* Does the helper body `e` read its parameter `param` only where a free
  * vector would be read as rows (fv_arg_rows), given whether `e` itself is
  * (`rows`)?  Then a free vector given for it is a column, as the column
@@ -60513,7 +60547,7 @@ static bool fv_body_reads_rows(ray_t* e, int64_t param, ray_t* tbl, bool rows, i
 /* The helper the call `e` invokes, when every statement of its body reads
  * its `i`th parameter only as rows (fv_body_reads_rows): a lambda with no
  * closure, the head no column of `tbl` shadows. */
-static bool fv_helper_arg_rows(ray_t* e, int64_t i, ray_t* tbl) {
+static bool fv_helper_arg_rows(ray_t* e, int64_t i, ray_t* tbl, ray_t* update) {
     ray_t* h = ((ray_t**)ray_data(e))[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || (tbl && tbl_has_col(tbl, h->i64))) return false;
     ray_t* fn = ray_env_get_head(h->i64);
@@ -60522,7 +60556,8 @@ static bool fv_helper_arg_rows(ray_t* e, int64_t i, ray_t* tbl) {
     ray_t* body = QBODY(fn);
     if (!ps || ps->type != RAY_SYM || ps->len != e->len - 1 || !body || body->type != RAY_LIST ||
         body->len < 1) return false;
-    int64_t param = ((int64_t*)ray_data(ps))[i - 1];
+    int64_t param = sym_cell_runtime_id(ps, i - 1);
+    if (update) return fv_update_arg_rows(e, fn, param, tbl, update);
     for (int64_t s = 0; s < body->len; s++)
         if (!fv_body_reads_rows(((ray_t**)ray_data(body))[s], param, tbl, s == body->len - 1, 0)) return false;
     return true;
@@ -60926,6 +60961,13 @@ static __attribute__((noinline)) bool fv_by_arg(ray_t* e, int64_t i, bool rows, 
     if (!fc->by || !rows) return false;
     ray_t** el = (ray_t**)ray_data(e);
     const void* cf = walk_head_form(el[0]);
+    /* In a grouped update projection the protected expression of try
+     * and the result of a do arm inherit the row reading (#3627). */
+    if (fc->proj && fv_update_rows(fc)) {
+        if (cf == (const void*)ray_try_fn) return i == 1;
+        if (cf == (const void*)ray_do_fn)
+            return i == e->len - 1 && fc->n_arm && fc->arm[fc->n_arm - 1] == e;
+    }
     if (cf && e->len >= 3 && i >= 2 && ray_is_cond_fn(cf)) {
         if (!el[i] || ((i & 1) && i != e->len - 1)) return false;   /* a test */
         bool is_do = el[i]->type == RAY_LIST && el[i]->len >= 2 &&
@@ -61222,6 +61264,11 @@ static ray_t* fv_subst_form(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
         /* one value is spread as an atom, and over no row nothing is read,
          * whatever the table's length: both keep their answers */
         if (b->len == 1 || nr == 0 || (fc->proj && b->len != nr)) { ray_retain(e); return e; }
+        /* A let or set in this output may supply the name at execution. */
+        if (fc->proj && e->type == -RAY_SYM && fv_update_rows(fc) && upd_gv_lets(fc->src, e->i64, 0)) {
+            ray_retain(e);
+            return e;
+        }
         /* the name's value is taken here, not read by the evaluator: a
          * read of it, counted as the evaluator's would be, so a query
          * nested in an argument whose reads count reads the outer
@@ -61272,8 +61319,16 @@ static ray_t* fv_subst_form(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
         }
         return ray_sym(((int64_t*)ray_data(fc->names))[i]);
     }
-    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1 ||
-        select_alias_skip_form(((ray_t**)ray_data(e))[0])) { ray_retain(e); return e; }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) { ray_retain(e); return e; }
+    if (select_alias_skip_form(((ray_t**)ray_data(e))[0])) {
+        /* An inlined helper may carry its global as a quoted value. */
+        if (!rows && fc->scan_cols && !fc->cand && fv_update_rows(fc)) {
+            ray_t* v = fv_value(e, tbl, fc);
+            fc->cand = v && v->len == ray_table_nrows(tbl);
+        }
+        ray_retain(e);
+        return e;
+    }
     if (RAY_UNLIKELY(is_agg_expr(e)) && !fc->agg_vf) {
         ray_t* d = fv_agg_direct(e, tbl, rows, fc);
         if (d) return d;
@@ -61323,11 +61378,15 @@ static ray_t* fv_subst_form(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
     if (!rows && fc->scan_cols && !fc->cand) {
         for (int64_t i = 1; i < e->len && !fc->cand; i++) {
             if (!fv_scan_row_vector(el[i], tbl, fc)) continue;
+            /* A grouped update evaluates even ordinary arithmetic on
+             * fewer rows. Let the projection walk decide which operands
+             * are columns, leaving whole arguments of list and at alone. */
+            if (fv_update_rows(fc)) { fc->cand = true; break; }
             ray_t* f = fv_head_fn(e);
             if (f && !fv_head_shadowed(e, tbl)) {
                 fc->cand = fv_rowwise_whole_fn(f) && ray_fn_row_arg(f, e->len - 1, i);
             } else if (!f) {
-                fc->cand = fv_helper_arg_rows(e, i, tbl);
+                fc->cand = fv_helper_arg_rows(e, i, tbl, NULL);
             }
         }
     }
@@ -61346,7 +61405,7 @@ static ray_t* fv_subst_form(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
         /* first: it marks the dos the by: reading leaves */
         bool r = fv_by_arg(e, i, rows, fc) ||
                  fv_arg_rows(e, i, tbl, rows, hfn) || (json_path && i == 2) ||
-                 (rows && !hfn && fv_helper_arg_rows(e, i, tbl)) ||   /* #1760 */
+                 (rows && !hfn && fv_helper_arg_rows(e, i, tbl, fc->proj && fv_update_rows(fc) ? fc->src : NULL)) ||
                  (rows_fn && ray_fn_row_arg(fv_head_fn(e), e->len - 1, i));
         ray_t* c = r ? NULL : fv_by_name_arg(e, i, tbl, rows, fc);
         fv_by_fl_enter(e, i, fc);
@@ -63466,9 +63525,24 @@ static ray_t* fv_bind_ex(ray_t* dict, ray_t* tbl, bool aliases, ray_t** work, un
         }
         /* update (no aliases): a name holding a list is the whole list in
          * every row (#1570) */
-        ray_t* nv = !aliases && ov && ov->type == -RAY_SYM && !(ov->attrs & ATTR_QUOTED)
-                  ? update_whole_list_value(ov, tbl) : NULL;
-        if (!nv && !(g_deferred_arms && aliases && if_has_arm_in_call(ov, tbl, 0))) nv = fv_expr(ov, tbl, &fc);
+        ray_t* nv = NULL;
+        if (!aliases && ov && ov->type != RAY_LIST) {
+            ray_t* v = ov;
+            if (ov->type == -RAY_SYM) {
+                if ((ov->attrs & ATTR_QUOTED) || tbl_has_col(tbl, ov->i64)) continue;
+                v = ray_env_get(ov->i64);
+                if (!v) continue;
+                if (v->type == RAY_LIST) nv = update_whole_list_value(ov, tbl);
+            }
+            if (fc.by && ray_is_vec(v)) {
+                fc.src = ov;
+                if (!fv_update_rows(&fc)) continue;
+                fc.proj = true;
+                nv = fv_subst_form(ov, tbl, true, &fc);
+                fc.proj = false;
+                if (nv == ov) { ray_release(nv); continue; }
+            }
+        } else if (!(g_deferred_arms && aliases && if_has_arm_in_call(ov, tbl, 0))) nv = fv_expr(ov, tbl, &fc);
         if (aliases) al[fc.naliases++] = kid;
         if (!nv) continue;
         if (RAY_IS_ERR(nv)) { err = nv; break; }
@@ -98164,7 +98238,7 @@ static ray_t* update_fv_bind(ray_t* dict, ray_t* tbl, ray_t** work, unsigned* uf
     return r;
 }
 static inline __attribute__((always_inline)) ray_t* ray_update_planned(ray_t* dict, ray_t* tbl, int64_t inplace_sym, bool marked, bool user_fn) {
-    /* A free vector an update expression's aggregate reads is a private
+    /* A free vector read by an aggregate or a grouped row output is a private
      * column of the working table, planned as select plans it (fv_bind);
      * every path below carries it with the rows, and no result keeps it.
      * The same walk reads an output that names a list as the whole list in

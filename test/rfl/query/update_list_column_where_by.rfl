@@ -25,7 +25,9 @@
 (at (update {l: (reverse l) from: L by: k}) 'l) -- (list "x" [1 2] 'y)
 (at (update {l: (* v 2) from: L by: k}) 'l) -- (list 20 40 60)
 (at (update {l: (* k 10) from: L by: k}) 'l) -- (list 10 10 20)
-(update {l: [1 2 3] from: L by: k}) !- length
+(at (update {l: [1 2 3] from: L by: k}) 'l) -- (list 1 2 3)
+(type (at (update {l: [1 2 3] from: L by: k}) 'l)) -- 'LIST
+(update {l: [1 2 3 4] from: L by: k}) !- length
 ;; another column under by:, beside a LIST column
 (at (update {v: (sum v) from: L by: k}) 'v) -- [30 30 30]
 (at (update {v: (count l) from: L by: k}) 'v) -- [2 2 1]

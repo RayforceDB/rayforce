@@ -2492,8 +2492,8 @@ static test_result_t test_compile_plan_depth_helpers(void) {
  *     over a free vector (#2729): the planner shares the argument the
  *     inlined calls hold when every vector in the text is a global one of
  *     one length, so a level adds a few nodes, not four times the plan
- *     below it (6 levels over N held 9,556 nodes).  A column beside the vector,
- *     (+ v N), is still copied: what it answers is not settled.
+ *     below it (6 levels over N held 9,556 nodes). A table-length
+ *     vector in a grouped update now enters the plan as a column.
  * ════════════════════════════════════════════════════════════════════ */
 #ifdef DEBUG
 /* The most nodes a plan of the query held; the query's answer is ignored. */
@@ -2552,7 +2552,8 @@ static test_result_t test_compile_nested_helper_vector_plan_linear(void) {
 static test_result_t test_compile_nested_helper_group_eval_linear(void) {
 #ifdef DEBUG
     EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
-    EVAL_OK("(set nvN [4 5 6])");
+    /* A genuine mismatch still reaches the per-group fallback (#3627). */
+    EVAL_OK("(set nvN [4 5 6 7])");
     EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
     /* at 13 levels the outer call is left a call (the inliner's depth
      * bound) over the 12 written in place, and the pass read the text as a
@@ -3143,13 +3144,9 @@ static test_result_t test_compile_keyless_hidden_chain_linear(void) {
 }
 
 /* ════════════════════════════════════════════════════════════════════
- * 29a'''. update by: over (+ v N), a group's two rows beside three values
- *     (#2729): every reader runs (+ v N), the test of the innermost if,
- *     which raises length before an arm does.  The plan copied the text,
- *     four times the nodes a level (4,436 at 5 levels), and the per-row
- *     pass read the inlined text as a tree on each row before it raised the
- *     same error: 0.8 s at 8 levels, 15 s or more at 11 to 14.  The plan
- *     shares it now, and its error stands without the pass.
+ * 29a'''. update by: over (+ v N) (#2729). Both operands are columns
+ *     when N matches the table (#3627). Keep checking plan sharing
+ *     and evaluation counts, and the error for another length.
  * ════════════════════════════════════════════════════════════════════ */
 static test_result_t test_compile_nested_helper_mixed_vector_linear(void) {
 #ifdef DEBUG
@@ -3185,11 +3182,11 @@ static test_result_t test_compile_nested_helper_mixed_vector_linear(void) {
         uint32_t o6 = nested_vec_plan_nodes("(update {r: %s from: nvU by: k})", others[k], 6);
         TEST_ASSERT_FMT(o5 > 1024 && o6 >= 3 * o5, "%u nodes at 5 levels, %u at 6, arm of another length", o5, o6);
     }
-    /* the error, as before */
-    ray_t* r = ray_eval_str("(update {r: (nvG (nvG (nvG (nvG (nvG (nvG (nvG (nvG (+ v nvN))))))))) from: nvU by: k})");
+    /* Only nvQ still mismatches the group. */
+    ray_t* r = ray_eval_str("(update {r: (nvG (nvG (nvG (nvG (nvG (nvG (nvG (nvG (+ v nvQ))))))))) from: nvU by: k})");
     TEST_ASSERT_TRUE(r && RAY_IS_ERR(r));
     TEST_ASSERT_STR_EQ(ray_err_code(r), "length");
-    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "operand lengths must match, got 2 and 3"));
+    TEST_ASSERT_TRUE(ray_err_msg(r) && strstr(ray_err_msg(r), "operand lengths must match, got 2 and 4"));
     ray_error_free(r);
     PASS();
 #else
@@ -3259,8 +3256,9 @@ static void cond_walk_free(cond_walk_t* w) { if (w->r) ray_release(w->r); w->r =
 #endif
 static test_result_t test_compile_nested_helper_cond_walk_noted(void) {
 #ifdef DEBUG
-    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
-    EVAL_OK("(set nvU3 (table [v w k] (list [1 2 3] [10 20 30] [0 0 0])))");
+    /* Keep nvN off the private-column route to exercise the condition walk. */
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3 4] [10 20 30 40] [0 0 1 1])))");
+    EVAL_OK("(set nvU3 (table [v w k] (list [1 2 3 4 5 6] [10 20 30 40 50 60] [0 0 0 1 1 1])))");
     EVAL_OK("(set nvN [4 5 6])");
     EVAL_OK("(set nvG (fn [x] (if (> x 1) (+ x x) x)))");
     EVAL_OK("(set nvT (fn [x] (if (> x 1) (+ x 1) x)))");
@@ -3288,16 +3286,16 @@ static test_result_t test_compile_nested_helper_cond_walk_noted(void) {
     /* from 2 to 10 levels, both helpers, the same answers as the walk
      * without notes.  A text with fewer than 16 calls written in place
      * (FORM_READS: nvT to 5 levels, nvG to 3) takes no note and is walked
-     * as before; from there a level adds four names.  Over nvU3 the
-     * group's three rows match nvN: the update reaches the walk from 10
-     * levels */
+     * as before; from there a level adds four names per group. Over
+     * nvU3 both three-row groups match nvN and reach the walk from
+     * 10 levels. */
     static const char* const hs[] = { "nvT", "nvG" };
     for (int h = 0; h < 2; h++) {
         int from = h ? 4 : 6;
         for (int l = 2; l <= 10; l++) {
             on = nested_cond_walk("(update {r: %s from: nvU by: k})", hs[h], "(+ v nvN)", l, true);
             off = nested_cond_walk("(update {r: %s from: nvU by: k})", hs[h], "(+ v nvN)", l, false);
-            TEST_ASSERT_FMT(cond_walk_same(&on, &off), "%s at %d levels: %s, without notes %s", hs[h], l,
+            TEST_ASSERT_FMT(cond_walk_same(&on, &off), "%s at %d levels: %.900s, without notes %.900s", hs[h], l,
                             on.r ? ray_str_ptr(on.r) : "?", off.r ? ray_str_ptr(off.r) : "?");
             if (l < from)
                 TEST_ASSERT_FMT(on.notes == 0 && on.visits == off.visits && on.names == off.names,
@@ -3313,9 +3311,9 @@ static test_result_t test_compile_nested_helper_cond_walk_noted(void) {
             on = nested_cond_walk("(update {r: %s from: nvU3 by: k})", hs[h], "(+ v nvN)", l, true);
             off = nested_cond_walk("(update {r: %s from: nvU3 by: k})", hs[h], "(+ v nvN)", l, false);
             TEST_ASSERT_FMT(cond_walk_same(&on, &off) && on.r && ray_str_ptr(on.r)[0] == '[',
-                            "%s at %d levels over matching rows: %s, without notes %s", hs[h], l,
+                            "%s at %d levels over matching rows: %.900s, without notes %.900s", hs[h], l,
                             on.r ? ray_str_ptr(on.r) : "?", off.r ? ray_str_ptr(off.r) : "?");
-            TEST_ASSERT_FMT(off.names >= 59048 && on.names <= 4 * (uint64_t)l, "%s at %d levels: %llu names, %llu without notes",
+            TEST_ASSERT_FMT(off.names >= 2 * 59048 && on.names <= 2 * 4 * (uint64_t)l, "%s at %d levels: %llu names, %llu without notes",
                             hs[h], l, (unsigned long long)on.names, (unsigned long long)off.names);
             cond_walk_free(&on); cond_walk_free(&off);
         }
@@ -3552,7 +3550,8 @@ static test_result_t test_compile_scalar_count_3174(void) {
  * dropped on every path (the sanitizer build sees a leak). */
 static test_result_t test_compile_nested_helper_cond_walk_oom(void) {
 #ifdef DEBUG
-    EVAL_OK("(set nvU (table [v w k] (list [1 2 3] [10 20 30] [0 0 1])))");
+    /* Keep nvN off the private-column route to exercise the condition walk. */
+    EVAL_OK("(set nvU (table [v w k] (list [1 2 3 4] [10 20 30 40] [0 0 1 1])))");
     EVAL_OK("(set nvN [4 5 6])");
     EVAL_OK("(set nvT (fn [x] (if (> x 1) (+ x 1) x)))");
     const char* src = "(update {r: (nvT (nvT (nvT (nvT (nvT (nvT (+ v nvN))))))) from: nvU by: k})";
