@@ -3836,6 +3836,23 @@ follows its own rules.
 unchanged. For that value, drop the outer sum and write `(first d)`,
 `(+ 0 (first d))` or `(H (first d))`.
 
+A keyless aggregate of one value of a type it does not admit raises the
+same error in every layout
+([#3553](https://github.com/RayforceDB/rayforce/issues/3553)). With a
+SYM column `y`, `(sum (first y))` raises `type` (`select: aggregation
+does not admit input type SYM`) alone, beside `k: 7` and beside `w: v`,
+with the sibling first or last, with one kept row, with no kept rows and
+on an empty table. The same holds for a GUID or STR column. It also holds
+for `last`, `max` or `min` in place of `first`, and for `prod`, `avg`,
+`med`, `var` and `dev` in place of `sum`. `prod` also refuses a DATE,
+TIME, TIMESTAMP or TIMESPAN this way. Admitted values keep their answers:
+`(max (first y))` beside `k: 7` gives `a`.
+
+**BREAKING CHANGE (#3553).** Beside a literal like `k: 7` or a column like
+`w: v`, these outputs previously returned the symbol, GUID, string or
+time unchanged, or `0Nf` for `avg` over no rows. For that value, drop the
+outer aggregate and write `(first y)`.
+
 A boolean or duration literal between the reductions spreads like a
 number ([#3420](https://github.com/RayforceDB/rayforce/issues/3420)).
 Direct arithmetic promotes a boolean to `I64` and keeps a TIME or

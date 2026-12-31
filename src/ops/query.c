@@ -62017,6 +62017,22 @@ static bool select_sum_absolute_time(uint16_t op, ray_t* x) {
     return op == OP_SUM && x && !RAY_IS_ERR(x) && (x->type == -RAY_DATE || x->type == -RAY_TIMESTAMP);
 }
 
+/* The column type of `a` when it is the first, last, min or max of a
+ * column of `tbl`, the type the lone output admits or refuses; else 0. */
+static int8_t select_inner_col_type(ray_t* a, ray_t* tbl) {
+    if (!a || a->type != RAY_LIST || a->len != 2 || (a->attrs & ATTR_QUOTED)) return 0;
+    ray_t** as = (ray_t**)ray_data(a);
+    ray_t* c = as[1];
+    if (as[0]->type != -RAY_SYM || (as[0]->attrs & ATTR_QUOTED) || query_head_bound(as[0]->i64) ||
+        ray_env_has_lexical_local(as[0]->i64) || !c || c->type != -RAY_SYM || (c->attrs & ATTR_QUOTED) ||
+        ray_env_has_lexical_local(c->i64))
+        return 0;
+    uint16_t op = resolve_agg_opcode(as[0]->i64);
+    if (op != OP_FIRST && op != OP_LAST && op != OP_MIN && op != OP_MAX) return 0;
+    ray_col_meta_t m;
+    return ray_table_col_meta(tbl, c->i64, &m) ? m.type : 0;
+}
+
 static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrows,
                                   unsigned plan, int64_t kid, uint16_t computed, uint16_t rowop) {
     if (fv_late_enlist(e, tbl) || select_count_enlist(src, e, tbl)) return ray_i64(nrows);
@@ -62057,11 +62073,18 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
         if (!w || RAY_IS_ERR(w)) return w ? w : ray_error("oom", NULL);
         ray_t* h = e->type == RAY_LIST && e->len == 2 ? ((ray_t**)ray_data(e))[0] : NULL;
         uint16_t op = h && h->type == -RAY_SYM ? agg_kernel_of_fn(agg_head_fn(h->i64)) : 0;
+        /* avg or med of (first y) over a column it does not admit: select's
+         * error, as alone (#3553), before the call passes the atom through */
+        int8_t t = op ? select_inner_col_type(((ray_t**)ray_data(e))[1], tbl) : 0;   /* not-a-table */
+        if (t && !agg_type_admitted(op, t)) {
+            ray_release(w);
+            return ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(t));
+        }
         ray_t* r = eval_whole_edge_skip_v(w, tbl, true);
         ray_release(w);
         /* a helper's DATE result: sum's own error, as alone (#3331) */
         if (select_sum_absolute_time(op, r)) {
-            int8_t t = (int8_t)-r->type;
+            t = (int8_t)-r->type;
             ray_release(r);
             r = ray_sig_note("sum", agg_input_error(OP_SUM, t));
         }
@@ -62310,15 +62333,18 @@ static ray_t* select_reduce_whole(ray_t* e, ray_t* tbl, int64_t nrows, uint16_t 
         r = NULL;
         if (computed) r = dag_type_is_temporal(-x->type) ? temporal_reduction_f64(x) : NULL;
         else if (nullary) r = select_nullary_reduce(nullary, x, nrows);
-        else if (spread && row_reduction_spreads(op)) {
+        else if (x->type < 0 && !agg_type_admitted(op, -x->type) && is_agg_expr(es[1])) {
+            /* #3331, #3553: one value of an aggregate argument the outer
+             * aggregate does not admit (a SYM, GUID or STR, a DATE under
+             * sum) is refused as the lone output refuses it, with select's
+             * message; the direct call would pass the atom through. */
+            r = ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-x->type));
+        } else if (spread && row_reduction_spreads(op)) {
             r = select_nested_reduce(op, x, nrows);
-            /* #3331: refused as the lone output refuses it, with its
-             * message: select's for an aggregate argument, sum's own for
-             * arithmetic. */
+            /* #3331: arithmetic giving a DATE or TIMESTAMP is refused as
+             * the lone output refuses it, with sum's own message. */
             if (!r && select_sum_absolute_time(op, x))
-                r = is_agg_expr(es[1])
-                  ? ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-x->type))
-                  : ray_sig_note("sum", agg_input_error(op, (int8_t)-x->type));
+                r = ray_sig_note("sum", agg_input_error(op, (int8_t)-x->type));
         } else if (x->type < 0 && x->type != -RAY_STR && agg_type_admitted(op, -x->type)) {
             /* #3340. avg, med, min, max, first and last of one value
              * repeated over the kept rows give what they give of it once,
