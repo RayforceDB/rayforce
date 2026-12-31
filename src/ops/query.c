@@ -55865,8 +55865,9 @@ typedef struct {
     ray_t*    agg;     /* the aggregate walked, and whether a lambda in it */
     ray_t*    tbl;     /* the from: table when known, for the heads a column hides */
     int8_t    kept;    /* keeps a hidden name as written (-1: not known) */
-    bool      outs;    /* the outputs' reads may be written (keyless, no nearest:) */
+    bool      outs;    /* the outputs' reads may be written (no nearest:) */
     bool      split_reads; /* a later aggregate can split the projection */
+    bool      grouped; /* by:, where no keyless planner reads a helper's argument as the output */
     bool      at_out;  /* the text walked reads an earlier output as such */
     bool      helper;  /* an aggregate argument calls a helper */
     bool      scalar_call;  /* a helper over a scalar projection */
@@ -56644,14 +56645,14 @@ static ray_t* agg_locals_write(ray_t* e, agg_locals_t* L, bool in_agg, agg_place
      * context through its head and into its expression, but keep a bare
      * capture lexical. Formals have already shadowed their slots. */
     const bool args_out = was_out && !in_agg && f != (const void*)ray_let_fn &&
-                          (lambda ? L->split_reads && e->len == 3 && pv_form_list(el[2]) &&
+                          (lambda ? (L->split_reads || L->grouped) && e->len == 3 && pv_form_list(el[2]) &&
                                     (split_atomic_head(((ray_t**)ray_data(el[2]))[0], L->tbl) ||
                                      agg_typed_cast(el[2], L->tbl) || agg_projection_op(el[2], L->tbl) || ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(el[2]))[0]))) && !query_text_lets(el[2], 0)
                                   : agg_locals_out_head(el[0], L->tbl) || agg_typed_cast(e, L->tbl) || agg_projection_op(e, L->tbl));
     /* A real closure reads both its arguments and its captures in lexical
      * scope. Check lowering once, before rewriting either side. */
     const bool literal = pv_form_list(el[0]);
-    const bool lower = args_out && literal && L->split_reads && !L->scope && agg_can_lower_head(e, L->tbl);
+    const bool lower = args_out && literal && (L->split_reads || L->grouped) && !L->scope && agg_can_lower_head(e, L->tbl);
     bool projected = place == AGG_ROOT || place == AGG_PROJECTED;
     int64_t eager = projected && args_out && L->split_reads ? agg_eager_operand(e, L) : -1;
     /* Only a literal on the eager path needs a stripped prefix for
@@ -56662,7 +56663,9 @@ static ray_t* agg_locals_write(ray_t* e, agg_locals_t* L, bool in_agg, agg_place
     for (int64_t i = first; i < e->len; i++) {
         if (place == AGG_REWRITTEN && i == 1) continue;
         ray_t* c = el[i];
-        L->at_out = literal ? lower : args_out && i > 0;
+        /* under by: a literal helper's arguments read the output even when
+         * it is not lowered: they are evaluated where the call is (#3613) */
+        L->at_out = literal ? lower || (L->grouped && args_out && i > 0) : args_out && i > 0;
         /* A do returns its last form. In a whole operand (reverse (do a))
          * that read of a still sets the height; discarded forms do not. */
         bool pass = !in_agg && f == (const void*)ray_do_fn && (place == AGG_ARG || place == AGG_ROOT) && i == e->len - 1;
@@ -57909,9 +57912,11 @@ static __attribute__((noinline)) ray_t* select_agg_locals(ray_t* dict, int* read
     ray_t* aligned = NULL;
     ray_t* original = NULL;
     L.live = L.shadow;   /* lexical scopes are needed only during rewriting */
-    /* under by: an output's name outside an aggregate is read per group,
-     * and nearest: names the outputs: neither is written */
-    L.outs = !dict_get(dict, "by") && !dict_get(dict, "nearest");
+    /* nearest: names the outputs, so they are not written.  Under by:
+     * a grouped output reads an earlier output as without by:, even
+     * when a local has its name (#3613). */
+    L.outs = !dict_get(dict, "nearest");
+    L.grouped = L.outs && dict_get(dict, "by");
     L.tbl = fv->type == RAY_TABLE ? fv : NULL;
     /* Without a later reduction, leave a literal to the DAG or the
      * lexical closure as before. Include scalar wrappers. */
