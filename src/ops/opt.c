@@ -788,6 +788,75 @@ static bool fold_filter_const_predicate(ray_graph_t* g, ray_op_t* node) {
     return true;
 }
 
+/* The literal of a CONST node when it is a numeric atom (BOOL..F64), the
+ * only arms and conditions fold_if_const takes; NULL otherwise. */
+static ray_t* const_num_atom(ray_graph_t* g, ray_op_t* n) {
+    if (!is_const(n)) return NULL;
+    ray_op_ext_t* ext = find_ext(g, n->id);
+    if (!ext || !pow_atom_type_admitted(ext->literal)) return NULL;
+    return ext->literal;
+}
+
+/* (if c a b) with a constant condition and two constant numeric atom arms
+ * is the arm it takes, as one atom of the if's type: the untaken arm's type
+ * still counts ((if true 5 6.0) is 5.0, #3506), and a null condition takes
+ * the else arm.  Left as an OP_IF over three constants it ran as a vector
+ * of one row, which a LIST by: key's aggregates read as a column of one
+ * row, not as a value for every row as they read the atom (#3596). */
+static bool fold_if_const(ray_graph_t* g, ray_op_t* node) {
+    if (node->opcode != OP_IF) return false;
+    ray_op_ext_t* ext = find_ext(g, node->id);
+    if (!ext || ext->third_in >= g->node_count) return false;
+    ray_t* c = const_num_atom(g, op_child(g, node, 0));
+    ray_t* a = const_num_atom(g, op_child(g, node, 1));
+    ray_t* b = const_num_atom(g, &g->nodes[ext->third_in]);
+    if (!c || !a || !b) return false;
+
+    bool take_then = false;
+    if (!RAY_ATOM_IS_NULL(c) && !atom_to_bool(c, &take_then)) return false;
+    ray_t* arm = take_then ? a : b;
+
+    double vf = 0.0;
+    int64_t vi = 0;
+    bool is_f64 = false;
+    bool arm_null = RAY_ATOM_IS_NULL(arm);
+    if (!arm_null && !atom_to_numeric(arm, &vf, &vi, &is_f64)) return false;
+
+    ray_t* folded = NULL;
+    int8_t t = node->out_type;
+    if (arm_null) {
+        if (t == RAY_BOOL || t == RAY_U8) return false;   /* no null to give */
+        folded = ray_typed_null((int8_t)-t);
+    } else {
+        switch (t) {
+            case RAY_BOOL: folded = ray_bool(is_f64 ? vf != 0.0 : vi != 0); break;
+            case RAY_U8:   if (is_f64) return false; folded = ray_u8((uint8_t)vi); break;
+            case RAY_I16:  if (is_f64) return false; folded = ray_i16((int16_t)vi); break;
+            case RAY_I32:  if (is_f64) return false; folded = ray_i32((int32_t)vi); break;
+            case RAY_I64:  if (is_f64) return false; folded = ray_i64(vi); break;
+            case RAY_F32:  folded = ray_f32((float)vf); break;
+            case RAY_F64:  folded = ray_f64(vf); break;
+            default:       return false;
+        }
+    }
+    if (!folded) return false;
+    if (RAY_IS_ERR(folded)) { ray_error_free(folded); return false; }
+
+    /* The OP_IF owns an ext node (third_in): turn it into the CONST's. */
+    ext->base = *node;
+    ext->base.opcode = OP_CONST;
+    ext->base.arity = 0;
+    ext->base.in_id[0] = RAY_OP_NONE;
+    ext->base.in_id[1] = RAY_OP_NONE;
+    ext->base.out_type = t;
+    ext->literal = folded;
+    ext->third_in = RAY_OP_NONE;
+
+    *node = ext->base;
+    g->nodes[node->id] = ext->base;
+    return true;
+}
+
 static void fold_node(ray_graph_t* g, ray_op_t* node) {
     /* Fold unary element-wise ops with constant input */
     if (node->arity == 1 &&
@@ -801,6 +870,7 @@ static void fold_node(ray_graph_t* g, ray_op_t* node) {
          node->opcode == OP_POW)) {
         (void)fold_binary_const(g, node);
     }
+    (void)fold_if_const(g, node);
     /* Partial-fold AND/OR when one operand is a const scalar bool.  Must run
        before fold_filter_const_predicate so the FILTER pass sees the simpler
        form (and can finish the job if both arms collapsed to const). */
