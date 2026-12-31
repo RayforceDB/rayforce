@@ -3283,6 +3283,25 @@ beside another aggregate, such a chain is counted from the kept rows
 without building a list for each row, as a single `enlist` is
 ([#3549](https://github.com/RayforceDB/rayforce/issues/3549)).
 
+**Migration for computed and several-argument `enlist` counts ([#3558](https://github.com/RayforceDB/rayforce/issues/3558)).**
+In a keyless `select`, the count of an `enlist` whose arguments read the
+rows, computed or several, now counts the kept rows beside a literal too,
+as it already did alone. With `v` = `[1 2 3 4]` and `w` = `[5 6 7 8]`,
+beside `k: 7`, `(count (enlist (+ v 1)))` and
+`(count (enlist (enlist (+ v 1))))` used to give `1`, and
+`(count (enlist v w))` and `(count (enlist v 1))` used to give `2`; each
+now gives `4`, `2` with `where: (> v 2)`, and `0` over no rows. A pure
+helper written into the argument, such as `(P v)` with `P` =
+`(fn [x] (+ x 1))`, counts the same way. The argument is still evaluated
+once, so `(count (enlist (+ v [1 2])))` still raises `length`. These keep
+their answers: an argument that reads no row or reads a column whole,
+`(count (enlist (til 3)))` and `(count (enlist (at v 0)))` (`1`),
+`(count (enlist (at v 0) w))` (`2`); one holding an aggregate,
+`(count (enlist (enlist (sum v))))` and `(count (enlist (+ v (sum v))))`
+(`1`); one calling a helper with an effect; and the count beside a column,
+under `by:`, or in an `update`. For the former answer, count the list
+whole: `(count (list (+ v 1)))` is `1` and `(count (list v w))` is `2`.
+
 An argument that reads no column follows one of two rules, depending on
 whether it is written as a value or computed.
 
