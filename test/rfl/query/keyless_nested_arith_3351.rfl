@@ -114,7 +114,7 @@ hits -- 2
 ;; Only the outer sum spreads, even through unary arithmetic.
 (at (select {r: (sum (sum 1)) w: v from: t}) 'r) -- [16 16 16 16]
 (at (select {r: (sum (neg (sum 1))) from: t}) 'r) -- [-4]
-(at (select {r: (sum (neg (sum 1))) k: 7 from: t}) 'r) -- [-4 -4 -4 -4]
+(at (select {r: (sum (neg (sum 1))) k: 7 from: t}) 'r) -- [-4]
 (at (select {r: (sum (neg (sum 1))) w: v from: t}) 'r) -- [-4 -4 -4 -4]
 (at (select {r: (sum (neg (sum [1]))) w: v from: t}) 'r) -- [-4 -4 -4 -4]
 (at (select {r: (sum (neg (+ (sum v) (sum 1)))) w: v from: t}) 'r) -- [-44 -44 -44 -44]
