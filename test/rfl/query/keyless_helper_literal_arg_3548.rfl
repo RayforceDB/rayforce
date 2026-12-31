@@ -1,0 +1,190 @@
+;; @also-unfused
+;; #3548. A keyless helper given only literals runs once, even over no
+;; rows, and its atom stands for every kept row, alone and beside another
+;; output, as (E (sum v)) (#3348) and a nullary helper (#3369) do.  Inside
+;; an enlist that builds one cell per kept row it runs once per kept row,
+;; beside another output as alone.
+(set t (table [v] (list [1 2 3 4])))
+(set bump (fn [x] (do (set n (+ n 1)) x)))
+(set nb (fn [] (do (set n (+ n 1)) 1)))
+(set id (fn [x] x))
+
+;; The enlist shape: 14 with 4 calls, beside k: 7 as alone.
+(set n 0)
+(at (select {r: (sum (+ (sum v) (sum (enlist (bump 1))))) from: t}) 'r) -- [14]
+n -- 4
+(set n 0)
+(at (select {r: (sum (+ (sum v) (sum (enlist (bump 1))))) k: 7 from: t}) 'r) -- [14]
+n -- 4
+(set n 0)
+(at (select {r: (sum (+ (sum v) (sum (enlist (bump 1))))) s: (sum v) from: t}) 'r) -- [14]
+n -- 4
+;; no rows kept: 0 with no call
+(set n 0)
+(at (select {r: (sum (+ (sum v) (sum (enlist (bump 1))))) from: t where: (> v 9)}) 'r) -- [0]
+n -- 0
+(set n 0)
+(at (select {r: (sum (+ (sum v) (sum (enlist (bump 1))))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 0
+;; a nullary helper and a pure one in its place
+(set n 0)
+(at (select {r: (sum (+ (sum v) (sum (enlist (nb))))) from: t}) 'r) -- [14]
+n -- 4
+(set n 0)
+(at (select {r: (sum (+ (sum v) (sum (enlist (nb))))) k: 7 from: t}) 'r) -- [14]
+n -- 4
+(at (select {r: (sum (+ (sum v) (sum (enlist (id 1))))) from: t}) 'r) -- [14]
+(at (select {r: (sum (+ (sum v) (sum (enlist (id 1))))) k: 7 from: t}) 'r) -- [14]
+;; no column read, and an inner first of the enlist
+(set n 0)
+(at (select {r: (sum (+ 1 (sum (enlist (bump 1))))) k: 7 from: t}) 'r) -- [8]
+n -- 4
+(set n 0)
+(at (select {r: (sum (+ 1 (sum (enlist (bump 1))))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 0
+(set n 0)
+(at (select {r: (sum (+ (sum v) (first (enlist (bump 1))))) k: 7 from: t}) 'r) -- [14]
+n -- 4
+;; an inner count of the enlist
+(set n 0)
+(at (select {r: (sum (+ (sum v) (count (enlist (bump 1))))) k: 7 from: t}) 'r) -- [14]
+n -- 4
+
+;; The helper alone under the aggregate: one call, its atom per kept row.
+(set n 0)
+(at (select {r: (sum (bump 1)) from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (sum (bump 1)) k: 7 from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (prod (bump 5)) from: t}) 'r) -- [625]
+n -- 1
+(set n 0)
+(at (select {r: (prod (bump 5)) k: 7 from: t}) 'r) -- [625]
+n -- 1
+(set n 0)
+(at (select {r: (count (bump 1)) from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (count (bump 1)) k: 7 from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (avg (bump 1)) k: 7 from: t}) 'r) -- [1.0]
+n -- 1
+;; under arithmetic
+(set n 0)
+(at (select {r: (sum (+ 1 (bump 1))) from: t}) 'r) -- [8]
+n -- 1
+(set n 0)
+(at (select {r: (sum (+ 1 (bump 1))) k: 7 from: t}) 'r) -- [8]
+n -- 1
+;; a global atom as the argument
+(set g 2)
+(set n 0)
+(at (select {r: (sum (bump g)) from: t}) 'r) -- [8]
+n -- 1
+(set n 0)
+(at (select {r: (sum (bump g)) k: 7 from: t}) 'r) -- [8]
+n -- 1
+;; no rows kept: 0 with one call, as the nullary helper (#3369)
+(set n 0)
+(at (select {r: (sum (bump 1)) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+(set n 0)
+(at (select {r: (sum (bump 1)) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+(set n 0)
+(at (select {r: (sum (nb)) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+(set n 0)
+(at (select {r: (min (bump 3)) from: t where: (> v 9)}) 'r) -- [3]
+n -- 1
+(set n 0)
+(at (select {r: (min (bump 3)) k: 7 from: t where: (> v 9)}) 'r) -- [3]
+n -- 1
+;; arithmetic of literals as the argument, populated and with no rows
+(set n 0)
+(at (select {r: (sum (bump (+ 1 0))) from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (sum (bump (+ 1 0))) k: 7 from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (sum (bump (+ 1 0))) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+(set n 0)
+(at (select {r: (sum (bump (+ 1 0))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+;; a parameter named as the column hides it
+(set same (fn [v] (do (set n (+ n 1)) v)))
+(set n 0)
+(at (select {r: (sum (same 1)) from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (sum (same 1)) k: 7 from: t}) 'r) -- [4]
+n -- 1
+(set n 0)
+(at (select {r: (sum (same 1)) from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+(set n 0)
+(at (select {r: (sum (same 1)) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 1
+(set n 0)
+(at (select {r: (sum (+ (sum v) (sum (enlist (same 1))))) k: 7 from: t}) 'r) -- [14]
+n -- 4
+(set n 0)
+(at (select {r: (sum (+ (sum v) (sum (enlist (same 1))))) k: 7 from: t where: (> v 9)}) 'r) -- [0]
+n -- 0
+(set n 0)
+(at (select {r: (sum (+ (sum v) (sum (enlist (bump (+ 1 0)))))) k: 7 from: t}) 'r) -- [14]
+n -- 4
+;; a vector, given or returned, is summed as it stands after one call
+(set n 0)
+(at (select {r: (sum (bump [1 2])) from: t}) 'r) -- [3]
+n -- 1
+(set n 0)
+(at (select {r: (sum (bump [1 2])) k: 7 from: t}) 'r) -- [3]
+n -- 1
+(set v23 (fn [x] (do (set n (+ n 1)) [2 3])))
+(set n 0)
+(at (select {r: (sum (v23 1)) from: t}) 'r) -- [5]
+n -- 1
+(set n 0)
+(at (select {r: (sum (v23 1)) k: 7 from: t}) 'r) -- [5]
+n -- 1
+;; some rows kept: one call per kept row, in order (7 and the cells 1 and 2)
+(set cnt (fn [] (do (set n (+ n 1)) n)))
+(set n 0)
+(at (select {r: (sum (+ (sum v) (sum (enlist (cnt))))) from: t where: (> v 2)}) 'r) -- [10]
+n -- 2
+(set n 0)
+(at (select {r: (sum (+ (sum v) (sum (enlist (cnt))))) k: 7 from: t where: (> v 2)}) 'r) -- [10]
+n -- 2
+;; a global vector longer than the kept rows is one value
+(set gv [1 2 3 4])
+(set n 0)
+(at (select {r: (sum (bump gv)) from: t where: (> v 2)}) 'r) -- [10]
+n -- 1
+(set n 0)
+(at (select {r: (sum (bump gv)) k: 7 from: t where: (> v 2)}) 'r) -- [10]
+n -- 1
+;; a pure helper in the enlist shape sums as its expansion, over many rows
+(set big (table [v] (list (til 100000))))
+(at (select {r: (sum (+ (sum v) (sum (enlist (id 1))))) k: 7 from: big}) 'r) -- [5000050000]
+
+;; Not changed: a helper given a column is called once with the column
+;; (#3365), and a helper whose body reads a column, or a grouped query,
+;; keeps its route.
+(set n 0)
+(at (select {r: (sum (bump v)) from: t}) 'r) -- [10]
+n -- 1
+(set n 0)
+(at (select {r: (sum (bump v)) k: 7 from: t}) 'r) -- [10]
+n -- 1
+(set rw (fn [x] (+ x v)))
+(at (select {r: (sum (rw 1)) from: t}) 'r) -- [14]
+(at (select {r: (sum (rw 1)) k: 7 from: t}) 'r) -- [14]
+(set n 0)
+(at (select {r: (sum (bump 1)) from: t by: v}) 'r) -- [1 1 1 1]
+n -- 4

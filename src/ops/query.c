@@ -40320,7 +40320,78 @@ static int64_t opaque_walk_form(ray_t* e, int64_t at, void* arg) {
     return r;
 }
 
-/* A helper left as a call with aggregate-only arguments (#3348). */
+/* The walk of the arguments of the helper call `a` (opaque_walk), with
+ * OPAQUE_READS when the walk could not finish: out of stack the query
+ * raises limit (query_stack_spent); out of memory it is not decided here
+ * either. */
+static int64_t select_helper_args_walk(ray_t* a, ray_t* tbl) {
+    ray_t** as = (ray_t**)ray_data(a);
+    opaque_walk_t w = { .tbl = tbl };
+    int64_t r = 0;
+    for (int64_t i = 1; i < a->len && !w.fail; i++) r |= opaque_walk(&w, as[i], OPAQUE_EW);
+    if (w.hdr) scratch_free(w.hdr);
+    return w.fail ? OPAQUE_READS : r;
+}
+
+static bool scan_lit_body_reads_row(ray_t* e, ray_t* params, ray_t* tbl, int depth);
+
+/* #3548. Does the argument `x` of a helper hold no quote, lambda or let
+ * form, which the call's own route judges (#3348: (E (quote (sum v))) is
+ * called per row alone)? */
+static bool select_helper_arg_plain(ray_t* x, int depth) {
+    if (!x || x->type != RAY_LIST) return true;
+    if ((x->attrs & ATTR_QUOTED) || depth > QUERY_MAX_NEST) return false;
+    ray_t** xs = (ray_t**)ray_data(x);
+    if (x->len && xs[0] && xs[0]->type == -RAY_SYM) {
+        const int64_t* lf = lead_form_ids();
+        int64_t id = xs[0]->i64;
+        if (id == lf[LF_QUOTE] || id == lf[LF_FN] || id == lf[LF_LET]) return false;
+    }
+    for (int64_t i = 0; i < x->len; i++)
+        if (!select_helper_arg_plain(xs[i], depth + 1)) return false;
+    return true;
+}
+
+/* #3548. The call `a` of a named helper, no closure, whose value does not
+ * depend on the row it runs on: its body runs no other code and reads no
+ * column its parameters do not hide (a helper sees the columns of the rows
+ * it runs on), and each argument reads no column, calls no helper and has
+ * no effect: a literal, a global atom or vector, or arithmetic of them,
+ * as (E 1) or (E (+ 1 0)).  A vector as long as the table is read row by
+ * row (opaque_walk, the caller's). */
+static bool select_helper_literal_call(ray_t* a, ray_t* tbl) {
+    ray_t** as = (ray_t**)ray_data(a);
+    ray_t* h = as[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || query_head_bound(h->i64) ||
+        query_head_col_hides(tbl, h->i64)) return false;
+    ray_t* lam = ray_env_get_head(h->i64);
+    if (!lam || lam->type != RAY_LAMBDA || LAMBDA_CLOSURE(lam)) return false;
+    for (int64_t i = 1; i < a->len; i++) {
+        ray_t* x = as[i];
+        if (!x) return false;
+        if (x->type == -RAY_SYM && !(x->attrs & ATTR_QUOTED)) {
+            ray_t* v = tbl_has_col(tbl, x->i64) ? NULL : ray_env_get(x->i64);
+            if (!v || !(ray_is_atom(v) || ray_is_vec(v))) return false;
+        } else if (x->type == RAY_LIST &&
+                   (!select_helper_arg_plain(x, 0) || !expr_reads_no_column(x, tbl) || !query_text_effect_free(x))) {
+            return false;
+        } else if (x->type > 0 && x->type != RAY_LIST && !ray_is_vec(x)) {
+            return false;
+        }
+    }
+    ray_t* forms = QBODY(lam);
+    if (!forms || forms->type != RAY_LIST) return false;
+    for (int64_t i = 0; i < forms->len; i++) {
+        ray_t* f = ((ray_t**)ray_data(forms))[i];
+        if (clause_runs_code_in(f, tbl, false) || scan_lit_body_reads_row(f, LAMBDA_PARAMS(lam), tbl, 0))
+            return false;
+    }
+    return true;
+}
+
+/* A helper left as a call whose arguments read no row outside an
+ * aggregate and run one, as (E (sum v)) (#3348), or that read no row at
+ * all, as (E 1) (#3548, select_helper_literal_call). */
 static bool select_opaque_helper(ray_t* a, ray_t* tbl) {
     if (!a || a->type != RAY_LIST || a->len < 2 || (a->attrs & ATTR_QUOTED)) return false;
     ray_t** as = (ray_t**)ray_data(a);
@@ -40328,19 +40399,14 @@ static bool select_opaque_helper(ray_t* a, ray_t* tbl) {
     if (!head_calls_user_fn(h) || (h->type == RAY_LIST && !key_literal_is_fn(h)) ||
         (h->type == -RAY_SYM && (query_head_bound(h->i64) || query_head_col_hides(tbl, h->i64))))
         return false;
-    opaque_walk_t w = { .tbl = tbl };
-    int64_t r = 0;
-    for (int64_t i = 1; i < a->len && !w.fail; i++) r |= opaque_walk(&w, as[i], OPAQUE_EW);
-    if (w.hdr) scratch_free(w.hdr);
-    /* Out of stack the query raises limit (query_stack_spent); out of
-     * memory it is not decided here either. */
-    if (w.fail || (r & OPAQUE_READS) || !(r & OPAQUE_REDUCES)) return false;
+    int64_t r = select_helper_args_walk(a, tbl);
+    if ((r & OPAQUE_READS) || (!(r & OPAQUE_REDUCES) && !select_helper_literal_call(a, tbl))) return false;
     /* A pure helper is written in place (#3341 keeps that route). */
     return !query_expr_effect_free_over(a, tbl);
 }
 
-/* Keyless (agg (E (sum v))): a helper left as a call, given an argument
- * that reduces the kept rows and reads none outside an aggregate (#3348).
+/* Keyless (agg (E (sum v))): a helper left as a call, given arguments
+ * that read no row outside an aggregate (#3348), as (agg (E 1)) (#3548).
  * Like (sum (E)), E runs once, even over no row, on the inner values over
  * the kept rows, as alone, beside another output and under arithmetic. An
  * atom it gives stands for every kept row of a spreading aggregate
@@ -62464,6 +62530,51 @@ static ray_t* nested_row_sum_expanded(ray_t* arg, ray_t* tbl, int64_t nrows) {
     return r;
 }
 
+/* #3548. Is every helper call in `x` inside an enlist and one whose value
+ * does not depend on the row (select_helper_literal_call)?  `found`: one
+ * is. */
+static bool select_enlist_helper_walk(ray_t* x, ray_t* tbl, bool in_enlist, int depth, bool* found) {
+    if (!x || x->type != RAY_LIST || (x->attrs & ATTR_QUOTED) || !x->len) return true;
+    if (depth > QUERY_MAX_NEST) return false;
+    ray_t** xs = (ray_t**)ray_data(x);
+    if (head_calls_user_fn(xs[0])) {
+        if (!in_enlist || !select_helper_literal_call(x, tbl) || (select_helper_args_walk(x, tbl) & OPAQUE_READS))
+            return false;
+        *found = true;
+        return true;
+    }
+    in_enlist = in_enlist || expr_is_enlist_call(x, tbl);
+    for (int64_t i = 1; i < x->len; i++)
+        if (!select_enlist_helper_walk(xs[i], tbl, in_enlist, depth + 1, found)) return false;
+    return true;
+}
+
+/* #3548. Keyless (sum (+ (sum v) (sum (enlist (E 1))))): an enlist that
+ * builds one cell per kept row, as NESTED_ROWS does, with a helper given
+ * no row inside it, which select_nested_kind leaves out.  The row pass
+ * calls the helper on each kept row and sums the cells, as alone. */
+static bool select_nested_helper_rows(ray_t* e, ray_t* tbl) {
+    if (!e || e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    if (update_spread_kind(e, NULL) != 1 || query_head_bound(es[0]->i64) ||
+        query_head_col_hides(tbl, es[0]->i64) || resolve_agg_opcode(es[0]->i64) != OP_SUM)
+        return false;
+    nested_source_t src = {0};
+    bool found = false;
+    return select_nested_inner(es[1], tbl, 0, &src) && src.agg && src.enlist && !src.weighted &&
+           select_enlist_helper_walk(es[1], tbl, false, 0, &found) && found;
+}
+
+/* The sum of `arg` evaluated on each of the `nrows` kept rows: a helper in
+ * it runs once per kept row, none over no rows. */
+static ray_t* nested_row_sum_each(ray_t* arg, ray_t* tbl, int64_t nrows) {
+    ray_t* cells = eval_expr_per_row_impl(arg, tbl, nrows);
+    if (!cells || RAY_IS_ERR(cells)) return cells ? cells : ray_error("oom", NULL);
+    ray_t* sum = rw_force(ray_sig_note("sum", ray_sum_fn(cells)));
+    ray_release(cells);
+    return sum ? sum : ray_error("oom", NULL);
+}
+
 /* A literal sibling sends a keyless count through whole-column evaluation.
  * Check the argument after pure expansion, at this output's turn so earlier
  * effects can rebind any head. The count itself must be written outside
@@ -62540,10 +62651,20 @@ static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrow
     }
     /* #3365: one call of a row-only helper, as when alone */
     if (!computed && select_row_helper_agg(e, tbl)) return select_row_helper_reduce(e, tbl, nrows);
-    if (!computed && expr_calls_enlist(src, tbl) &&
-        select_nested_planned_kind(src, tbl, plan, kid) == NESTED_ROWS &&
-        (src == e || select_nested_kind(e, tbl) == NESTED_ROWS))
-        return nested_row_sum_expanded(((ray_t**)ray_data(e))[1], tbl, nrows);   /* not-a-table */
+    if (!computed && expr_calls_enlist(src, tbl)) {
+        if (select_nested_planned_kind(src, tbl, plan, kid) == NESTED_ROWS &&
+            (src == e || select_nested_kind(e, tbl) == NESTED_ROWS))
+            return nested_row_sum_expanded(((ray_t**)ray_data(e))[1], tbl, nrows);   /* not-a-table */
+        /* #3548: as written, a pure helper's expansion as NESTED_ROWS.
+         * Pure, a helper's expansion included: in bulk where it can be;
+         * an effect runs in order on each kept row. */
+        if (select_nested_helper_rows(src, tbl) &&
+            (src == e || select_nested_helper_rows(e, tbl) || select_nested_kind(e, tbl) == NESTED_ROWS)) {
+            ray_t* arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+            return query_text_effect_free(arg) ? nested_row_sum_expanded(arg, tbl, nrows)
+                                               : nested_row_sum_each(arg, tbl, nrows);
+        }
+    }
     bool opaque = !computed && select_opaque_reduction(e, tbl);
     uint16_t nullary = !computed && !opaque ? select_nullary_op(e, tbl) : 0;
     int arith = opaque ? 0 : select_arith_spread(src, tbl);
