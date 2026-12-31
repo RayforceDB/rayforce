@@ -3010,6 +3010,7 @@ ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
     int64_t* fwd_tgt = (int64_t*)ray_data(rel->fwd.targets);
     int64_t* fwd_row = (int64_t*)ray_data(rel->fwd.rowmap);
 
+    bool cut = false;
     while (heap_size > 0) {
         if (ray_interrupted()) { ray_scratch_arena_reset(&arena); return ray_error("cancel", NULL); }
         dijk_entry_t top = dijk_heap_pop(heap, &heap_size);
@@ -3019,8 +3020,18 @@ ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
 
         if (u == dst_id) break;
 
-        /* Honor max-depth (hop bound): stop expanding past max_depth hops. */
-        if (depth_a[u] >= max_depth) continue;
+        /* Honor max-depth (hop bound): stop expanding past max_depth hops.
+         * While no edge of a node at the bound would lower a cost, the run
+         * is the unbounded one, whose routes then all fit the bound.  Once
+         * one would, the bound may have cut off a cheaper route, and the
+         * layered search answers instead (#3517, as exec_dijkstra #3472). */
+        if (depth_a[u] >= max_depth) {
+            double du = dist_a[u];
+            for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++)
+                if (du + weights_arr[fwd_row[j]] < dist_a[fwd_tgt[j]]) { cut = true; break; }
+            if (cut) break;
+            continue;
+        }
 
         for (int64_t j = fwd_off[u]; j < fwd_off[u + 1]; j++) {
             int64_t v = fwd_tgt[j];
@@ -3036,6 +3047,18 @@ ray_t* exec_astar(ray_graph_t* g, ray_op_t* op,
                 double hv = sqrt(hdx * hdx + hdy * hdy);
                 dijk_heap_push(heap, &heap_size, new_dist + hv, v);
             }
+        }
+    }
+
+    /* the cheapest route of at most max_depth hops to every node: dst's
+     * among them, whichever node set the flag */
+    if (cut) {
+        int64_t* next = (int64_t*)ray_scratch_arena_push(&arena, (size_t)n * sizeof(int64_t));
+        if (!next) { ray_scratch_arena_reset(&arena); return ray_error("oom", NULL); }
+        if (!dijk_layered(fwd_off, fwd_tgt, fwd_row, weights_arr, n, src_id, max_depth,
+                          dist_a, depth_a, visited, heap, next)) {
+            ray_scratch_arena_reset(&arena);
+            return ray_error("cancel", NULL);
         }
     }
 

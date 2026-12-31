@@ -164,13 +164,35 @@ ray_op_t* path = ray_dijkstra(g, src, dst, rel,
 
 ### OP_ASTAR — A* Shortest Path
 
-A* search with a coordinate-based heuristic (Haversine distance). Requires node property columns for latitude and longitude.
+A* uses the Euclidean distance between the two coordinate pairs as its heuristic.
+Supply latitude and longitude columns in the node property table. For a cheapest
+route, use nonnegative weights and a consistent heuristic. For example, each
+edge can cost at least the Euclidean distance between its endpoints.
 
 | Property | Value |
 |---|---|
 | Opcode | `OP_ASTAR (95)` |
-| Complexity | O((V + E) log V), typically faster than Dijkstra with a good heuristic |
+| Complexity | O((V + E) log V) for the heap search, plus O(V + max_depth · E) time and O(V) extra space if it falls back |
 | Use case | Geospatial routing, map navigation, spatial networks |
+
+`max_depth` limits the number of edges in a route. Only the target's row is
+defined as the answer. Its `_dist` is the cheapest cost within the bound and
+`_depth` counts the edges used. If no route fits, the target has no row.
+
+- **Ordinary search.** A* stops when it pops the target from the heap. The other
+  rows are nodes reached before then, each at the cost of some route within
+  the bound. A* has no fewest-edges rule for equal costs.
+- **Fallback.** If A* pops a non-target node at the bound and an outgoing edge
+  would lower a recorded cost or reach a new node, it reruns the search by
+  layers from the source. The result then includes every node within
+  `max_depth` edges at its cheapest bounded cost. Only in this case is `_depth`
+  guaranteed to be the fewest edges among routes of that cost. A node off the
+  target's route can trigger the fallback, so other rows can change even when
+  the target's cost stays the same.
+
+For example, take edges 0→1 (1), 1→2 (1), 0→2 (5) and 2→3 (1), with or
+without 0→3 (10). From 0 to 3, a two-edge limit gives 0→2→3 at cost 6.
+A three-edge limit allows 0→1→2→3 at cost 3.
 
 ```c
 ray_op_t* path = ray_astar(g, src, dst, rel,
@@ -434,7 +456,7 @@ When `factorized = 1` is set on a graph op's extended node, the executor emits f
 | Traversal | `OP_RANDOM_WALK` | Random walk | O(L) |
 | Shortest path | `OP_SHORTEST_PATH` | BFS | O(V+E) |
 | Shortest path | `OP_DIJKSTRA` | Dijkstra (binary heap) | O((V+E) log V) |
-| Shortest path | `OP_ASTAR` | A* with Haversine | O((V+E) log V) |
+| Shortest path | `OP_ASTAR` | A* with Euclidean distance | O((V+E) log V) |
 | Shortest path | `OP_K_SHORTEST` | Yen's algorithm | O(kV(V+E) log V) |
 | Centrality | `OP_PAGERANK` | Iterative PageRank | O(I(V+E)) |
 | Centrality | `OP_DEGREE_CENT` | Degree centrality | O(V) |
