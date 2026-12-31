@@ -170,4 +170,11 @@
 (all (== (at (select {from: t asc: [sc fz u]}) 'v) (g3 sc 0 FZ 0 u 0))) -- true
 (all (== (at (select {from: t desc: fz asc: u}) 'v) (g2 FZ 1 u 0))) -- true
 (all (== (at (select {from: t asc: [fz s2]}) 'v) (g2 FZ 0 S2 0))) -- true
+;; and pair by pair: `==` ties -0.0 with 0.0 as the sort does; nulls (placed
+;; first, as `<` and `==` also order them) are mapped below every value
+(== -0.0 0.0) -- true
+(set so (select {from: t asc: [fz s2]}))
+(set fo (at so 'fz))
+(set FO (if (nil? fo) -1e300 fo))
+(adj3 FO 0 (as 'STR (at so 's2)) 0 (at so 'v) 0 (at so 'v)) -- true
 (.sys.exec "rm -rf /tmp/rfl_sym_rank_vocab")
