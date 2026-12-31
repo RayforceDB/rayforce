@@ -88244,8 +88244,11 @@ by_dict_done:
                          * only — returns NULL on type miss → fall back
                          * to the generic per-group ray_at_fn + ray_med_fn
                          * loop below.  Uses out_groups so a preapplied
-                         * take limits the work to the kept prefix. */
-                        if (!agg_err && !agg_vec && is_med_call(val_expr_item)) {
+                         * take limits the work to the kept prefix.
+                         * The kernel indexes by table row id. For a short
+                         * source, let at below supply missing nulls (#3587). */
+                        if (!agg_err && !agg_vec && is_med_call(val_expr_item) &&
+                            src_col_val->len >= nrows) {
                             HOLISTIC_FAIL_ARM();
                             ray_t* ix_hdr = NULL;
                             ray_t* off_hdr = NULL;
@@ -88939,7 +88942,8 @@ by_dict_done:
                      * (idx_buf, offsets, grp_cnt) then call the parallel
                      * ray_median_per_group_buf kernel.  See twin site
                      * above for the design rationale. */
-                    if (!off_rows && n_groups > 0 && is_med_call(val_expr_item)) {
+                    if (!off_rows && n_groups > 0 && is_med_call(val_expr_item) &&
+                        src_col_val->len >= key_col->len) {
                         HOLISTIC_FAIL_ARM();
                         ray_t* ix_hdr = NULL;
                         ray_t* off_hdr = NULL;
