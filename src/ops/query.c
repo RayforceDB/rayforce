@@ -61660,6 +61660,27 @@ typedef struct {
     _Atomic uint64_t sum;
 } nested_i64_t;
 
+/* Whether a compressed slot holds a column nested_bulk would take: of a
+ * numeric type and as long as the kept rows, from metadata, so a slot of
+ * another type is never decoded (#3604). */
+static bool nested_enc_takes(ray_t* enc, int64_t nrows) {
+    ray_col_meta_t m;
+    return ray_col_meta_of(enc, &m) && hoist_wl_num(m.type) && m.len == nrows;
+}
+
+/* A column slot as the bulk route reads it: a compressed one it takes is
+ * its decode, which the column keeps, so it is decoded once per query, not
+ * read row by row (#3604).  A slot it does not take, or a decode that fails,
+ * is NULL: the row evaluator reads it as before and raises what it raises. */
+static ray_t* nested_slot(ray_t* tbl, int64_t name, int64_t nrows) {
+    ray_t* col = ray_table_slot(tbl, name);
+    if (!col || col->type != RAY_ENCCOL) return col;
+    if (!nested_enc_takes(col, nrows)) return NULL;
+    col = ray_enccol_materialize(col);
+    if (col && RAY_IS_ERR(col)) { ray_error_free(col); return NULL; }
+    return col;
+}
+
 /* The row value of a leaf: an I64 literal or an I64 or I32 column, seen
  * through the singleton constructions a row leaves transparent. */
 static bool nested_i64_leaf(ray_t* x, ray_t* tbl, int64_t nrows, int depth, nested_i64_term_t* t) {
@@ -61670,7 +61691,7 @@ static bool nested_i64_leaf(ray_t* x, ray_t* tbl, int64_t nrows, int depth, nest
     }
     if (x->type == -RAY_SYM) {
         if (ray_env_has_lexical_local(x->i64)) return false;
-        ray_t* col = ray_table_slot(tbl, x->i64);
+        ray_t* col = nested_slot(tbl, x->i64, nrows);
         if (!col || (col->type != RAY_I64 && col->type != RAY_I32) || col->len != nrows) return false;
         t->col = ray_data(col);
         t->read32 = t->i32 = col->type == RAY_I32;
@@ -62065,7 +62086,7 @@ static ray_t* nested_bulk(ray_t* e, ray_t* tbl, int64_t nrows, int depth) {
     }
     if (e->type == -RAY_SYM) {
         if (ray_env_has_lexical_local(e->i64)) return NULL;
-        ray_t* col = ray_table_slot(tbl, e->i64);
+        ray_t* col = nested_slot(tbl, e->i64, nrows);
         if (!col || col->type <= 0 || !nested_bulk_type(col) || col->len != nrows) return NULL;
         ray_retain(col);
         return col;
@@ -62251,6 +62272,7 @@ static bool nested_bulk_covers(ray_t* e, ray_t* tbl, int64_t nrows, int depth) {
     if (e->type == -RAY_SYM) {
         if (ray_env_has_lexical_local(e->i64)) return false;
         ray_t* col = ray_table_slot(tbl, e->i64);
+        if (col && col->type == RAY_ENCCOL) return nested_enc_takes(col, nrows);
         return col && col->type > 0 && nested_bulk_type(col) && col->len == nrows;
     }
     if (e->type != RAY_LIST || (e->len != 2 && e->len != 3)) return false;

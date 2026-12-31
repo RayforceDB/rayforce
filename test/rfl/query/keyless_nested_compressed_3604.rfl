@@ -1,0 +1,51 @@
+;; @requires: posix  (cleanup of the fixture through .sys.exec)
+;; #3604: a keyless sum over a row constructor, as
+;; (sum (+ (first (enlist v)) (sum v))), takes its bulk route on a plain
+;; table, but on a splayed table saved with {compress: true} each column
+;; slot is the encoded column, which that route did not read: every row was
+;; evaluated alone, four blocks a row, some 300 times slower.  The route now
+;; reads a compressed numeric column as its decode, once per query; the
+;; answers and errors are the plain table's.  Fixtures use rf_test_3604_.
+(.sys.exec "rm -rf rf_test_3604_c rf_test_3604_p rf_test_3604_e") -- 0
+(set n 65536)
+(set X (table [v f w s] (list (% (til n) 10) (* 1.5 (% (til n) 7)) (as 'I32 (% (til n) 5)) (take ['a 'b 'c] n))))
+(count (.db.splayed.set "rf_test_3604_c/t/" X "rf_test_3604_c/.sym" {compress: true})) -- n
+(count (.db.splayed.set "rf_test_3604_p/t/" X "rf_test_3604_p/.sym")) -- n
+(count (.db.splayed.set "rf_test_3604_e/t/" (take X 0) "rf_test_3604_e/.sym" {compress: true})) -- 0
+(set C (.db.splayed.get "rf_test_3604_c/t/" "rf_test_3604_c/.sym"))
+(set P (.db.splayed.get "rf_test_3604_p/t/" "rf_test_3604_p/.sym"))
+(set E (.db.splayed.get "rf_test_3604_e/t/" "rf_test_3604_e/.sym"))
+(set PE (take P 0))
+
+;; the bulk route over the compressed table: a bounded number of blocks,
+;; not some per row (262172 before)
+(< (at (.mem.ts (select {r: (sum (+ (first (enlist v)) (sum v))) from: C})) 'alloc-count) 256) -- true
+(< (at (.mem.ts (select {r: (sum (+ (first (enlist f)) 1.0)) from: C})) 'alloc-count) 256) -- true
+(< (at (.mem.ts (select {r: (sum (+ (first (enlist w)) (sum w))) from: C})) 'alloc-count) 256) -- true
+
+;; the answers are the plain table's, with and without where:
+(at (select {r: (sum (+ (first (enlist v)) (sum v))) from: C}) 'r) -- [589800]
+(identical (select {r: (sum (+ (first (enlist v)) (sum v))) from: C}) (select {r: (sum (+ (first (enlist v)) (sum v))) from: P})) -- true
+(identical (select {r: (sum (+ (first (enlist f)) 1.0)) from: C}) (select {r: (sum (+ (first (enlist f)) 1.0)) from: P})) -- true
+(identical (select {r: (sum (+ (first (enlist w)) (sum w))) from: C}) (select {r: (sum (+ (first (enlist w)) (sum w))) from: P})) -- true
+(identical (select {r: (sum (+ (first (enlist v)) (sum f))) from: C}) (select {r: (sum (+ (first (enlist v)) (sum f))) from: P})) -- true
+(identical (select {r: (sum (+ (first (enlist v)) (sum v))) from: C where: (> v 4)}) (select {r: (sum (+ (first (enlist v)) (sum v))) from: P where: (> v 4)})) -- true
+(identical (select {r: (sum (+ (first (enlist f)) 1.0)) from: C where: (> v 4)}) (select {r: (sum (+ (first (enlist f)) 1.0)) from: P where: (> v 4)})) -- true
+(identical (select {r: (sum (+ (first (enlist v)) (sum v))) from: C where: (> v 99)}) (select {r: (sum (+ (first (enlist v)) (sum v))) from: P where: (> v 99)})) -- true
+(identical (select {r: (sum (+ (first (enlist f)) 1.0)) from: C where: (> v 99)}) (select {r: (sum (+ (first (enlist f)) 1.0)) from: P where: (> v 99)})) -- true
+;; beside a literal output
+(identical (select {r: (sum (+ (first (enlist v)) (sum v))) k: 7 from: C}) (select {r: (sum (+ (first (enlist v)) (sum v))) k: 7 from: P})) -- true
+(identical (select {r: (sum (+ (first (enlist f)) 1.0)) k: 7 from: C}) (select {r: (sum (+ (first (enlist f)) 1.0)) k: 7 from: P})) -- true
+
+;; over an empty compressed table, as over an empty plain one
+(identical (select {r: (sum (+ (first (enlist v)) (sum v))) from: E}) (select {r: (sum (+ (first (enlist v)) (sum v))) from: PE})) -- true
+(identical (select {r: (sum (+ (first (enlist f)) 1.0)) from: E}) (select {r: (sum (+ (first (enlist f)) 1.0)) from: PE})) -- true
+(identical (select {r: (sum (+ (first (enlist v)) (sum v))) from: E where: (> v 4)}) (select {r: (sum (+ (first (enlist v)) (sum v))) from: PE where: (> v 4)})) -- true
+(identical (select {r: (sum (+ (first (enlist f)) 1.0)) from: E where: (> v 4)}) (select {r: (sum (+ (first (enlist f)) 1.0)) from: PE where: (> v 4)})) -- true
+
+;; a column the bulk route does not take raises the plain table's error
+(select {r: (sum (+ (sum v) (sum (enlist s)))) from: P}) !- type
+(select {r: (sum (+ (sum v) (sum (enlist s)))) from: C}) !- type
+(select {r: (sum (+ (first (enlist s)) (sum v))) from: P}) !- type
+(select {r: (sum (+ (first (enlist s)) (sum v))) from: C}) !- type
+(.sys.exec "rm -rf rf_test_3604_c rf_test_3604_p rf_test_3604_e") -- 0
