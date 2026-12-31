@@ -37358,7 +37358,7 @@ static bool cd_scatter_by_key(ray_t* tbl, ray_t** result, const int64_t* ids, in
                               ray_t** nonagg_exprs, int64_t* nonagg_names, int64_t n_nonaggs,
                               ray_t* sel, int64_t nrows, int64_t n_groups, ray_t** err) {
     *err = NULL;
-    if (nk < 1 || nk > 2 || n_nonaggs < 1 || n_nonaggs > 4 || n_groups < CD_KEYED_GROUPS) return false;
+    if (nk > 2 || n_nonaggs > 4 || n_groups < CD_KEYED_GROUPS) return false;
     ray_t* kc[2];
     ray_t* gk[2];
     ray_t* vc[4];
@@ -37367,9 +37367,8 @@ static bool cd_scatter_by_key(ray_t* tbl, ray_t** result, const int64_t* ids, in
         kc[k] = cd_enc_slot(tbl, ids[k]);
         if (!kc[k]) kc[k] = ray_table_col(tbl, ids[k]);
         if (kc[k] && RAY_IS_ERR(kc[k])) { *err = kc[k]; return false; }   /* the query's error */
-        gk[k] = ray_table_col(*result, ids[k]);
-        if (gk[k] && RAY_IS_ERR(gk[k])) { *err = gk[k]; return false; }
-        if (!kc[k] || !gk[k]) return false;
+        if (!kc[k]) return false;
+        gk[k] = ray_table_col(*result, ids[k]);   /* the result's key, in memory */
     }
     for (int64_t ni = 0; ni < n_nonaggs; ni++) {
         vc[ni] = cd_bounded_src_col(tbl, match_count_distinct(nonagg_exprs[ni], tbl));

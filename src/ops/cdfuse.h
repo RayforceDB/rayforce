@@ -164,9 +164,11 @@ bool ray_cd_bounded_preferred(ray_t* tbl, ray_t* key, ray_t* val, ray_t* sel,
  * types): the rows partitioned by their key's hash, so each partition's
  * groups map through a table of their own (cdfuse.c).  The key and value
  * columns are any the bounded kernel reads (ray_cd_bounded_col_ok), an
- * encoded one by range; `sel` (NULL: every row) the rows counted.  1 with
- * out[0, nv) the counts (I64, n_groups each); 0 when not served (nothing
- * set, the caller's routes); -1 with *err (a cancel, memory, a read). */
+ * encoded one by range; `sel` (NULL: every row) the rows counted; rows and
+ * groups (under INT32_MAX) at least one.  1 with out[0, nv) the counts (I64,
+ * n_groups each); 0 when not served — a type it does not read, no parallel
+ * pool, or one key dominating the rows — with nothing set (the caller's
+ * routes); -1 with *err (a cancel, memory, a read). */
 int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int nk,
                  int64_t n_groups, ray_t* const* val_cols, int nv, ray_t* sel, int64_t nrows,
                  ray_t** out, ray_t** err);

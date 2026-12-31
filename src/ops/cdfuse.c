@@ -2574,17 +2574,23 @@ done:
  * to the column's set of that partition.  The tables, the sets and every
  * buffer are allocated and freed by the calling thread (phase B only fills
  * blocks handed to it), as in the bounded kernel; sets past the budget leave
- * the round's top partitions to a further round over the rows.
+ * the round's top partitions to a further round over the rows; the first
+ * trim projects the sets over the rows left, and past CDB_MAX_ROUNDS
+ * budgets' worth the budget rises to a third of that, as the bounded
+ * kernel's does.
  *
  * A partition holds all the rows of its groups, so a group of many rows is
- * one worker's: the route (query.c) takes this kernel only for many groups
- * of few rows each. */
+ * one worker's: where one partition holds more than CDK_SKEW workers'
+ * shares of a chunk's records in the first round, the kernel declines and
+ * the caller's routes (which spread a group's pairs over the workers) take
+ * the rows. */
 
 #define CDK_MAX_KEYS    2
 #define CDK_MAX_VALS    4
 #define CDK_PART_GROUPS 16384    /* groups a partition at most, past which the partitions double */
 #define CDK_MAX_PARTS   4096u
 #define CDK_BATCH       256      /* records a set insert takes at a time */
+#define CDK_SKEW        2        /* workers' shares of a chunk's records one partition may hold */
 
 /* A pair a task saw a moment ago; tag the partition + 1 (0: empty). */
 typedef struct { int64_t x, k0, k1; uint32_t tag; } cdk_recent_t;
@@ -2715,10 +2721,24 @@ static void cdk_gtab_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
     }
 }
 
-/* Ask for the cold segments' bytes of rows [r0, r1) of every column read. */
-static void cdk_want_rows(const cdk_ctx_t* c, int64_t r0, int64_t r1) {
+/* Ask for the cold segments' bytes of rows [r0, r1) of every column read
+ * — with a selection, only the runs of morsels it keeps rows of. */
+static void cdk_want_cols(const cdk_ctx_t* c, int64_t r0, int64_t r1) {
     for (int k = 0; k < c->nk; k++) cdb_want(&c->key[k], r0, r1);
     for (int j = 0; j < c->nv; j++) cdb_want(&c->val[j], r0, r1);
+}
+
+static void cdk_want_rows(const cdk_ctx_t* c, int64_t r0, int64_t r1) {
+    if (!c->sel_flg) { cdk_want_cols(c, r0, r1); return; }
+    int64_t m = r0 / RAY_MORSEL_ELEMS, m_end = (r1 + RAY_MORSEL_ELEMS - 1) / RAY_MORSEL_ELEMS;
+    while (m < m_end) {
+        while (m < m_end && (m >= c->sel_nsegs || c->sel_flg[m] == RAY_SEL_NONE)) m++;
+        int64_t run = m;
+        while (m < m_end && m < c->sel_nsegs && c->sel_flg[m] != RAY_SEL_NONE) m++;
+        if (m > run)
+            cdk_want_cols(c, run * RAY_MORSEL_ELEMS > r0 ? run * RAY_MORSEL_ELEMS : r0,
+                          m * RAY_MORSEL_ELEMS < r1 ? m * RAY_MORSEL_ELEMS : r1);
+    }
 }
 
 /* Phase A: task t of the chunk takes rows [chunk_r0 + t*S, +S) and lays out
@@ -2920,15 +2940,11 @@ int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int
                  ray_t** out, ray_t** err) {
     *err = NULL;
     for (int j = 0; j < nv; j++) out[j] = NULL;
-    if (nk < 1 || nk > CDK_MAX_KEYS || nv < 1 || nv > CDK_MAX_VALS) return 0;
-    if (n_groups <= 0 || nrows <= 0 || n_groups >= (int64_t)UINT32_MAX - 1) return 0;
     ray_pool_t* pool = ray_pool_get();
     bool par = ray_pool_par_dispatch_ok(pool, nrows, 2 * CDB_TASK_ROWS);
     if (!par) return 0;
     for (int k = 0; k < nk; k++) {
-        ray_t* g = grp_keys[k];
-        if (!g || RAY_IS_ERR(g) || !ray_is_vec(g) || g->len < n_groups || !cdb_type_ok(g->type, false))
-            return 0;
+        if (!cdb_type_ok(grp_keys[k]->type, false)) return 0;
     }
 
     cdk_ctx_t c;
@@ -2973,7 +2989,8 @@ int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int
     uint32_t T = (uint32_t)((chunk_want + S - 1) / S);
     int64_t row_bytes = (int64_t)nv * (c.w * 8 + 2);   /* a record and its staging partition a column */
     int64_t kept = sel ? ray_rowsel_meta(sel)->total_pass : nrows;
-    int64_t budget = cdb_budget((int64_t)((double)kept * 24.0 * nv));
+    int64_t budget_cap = (int64_t)((double)kept * 24.0 * nv);
+    int64_t budget = cdb_budget(budget_cap);
     while ((int64_t)(T + W) * S * row_bytes > budget / 4 && S > CDB_TASK_ROWS_MIN) S /= 2;
     while ((int64_t)(T + W) * S * row_bytes > budget / 4 && T > W) T--;
     int64_t chunk_rows = (int64_t)T * S;
@@ -3060,6 +3077,10 @@ int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int
         int64_t floor = budget / 4;
         budget = budget - overhead > floor ? budget - overhead : floor;
     }
+    /* Past CDB_MAX_ROUNDS rounds' worth of pairs the sets may pass the
+     * budget, up to budget_cap; the first trim projects the round's sets
+     * over the rows left (as the bounded kernel does). */
+    bool projected = budget == INT64_MAX;
     bool want = ray_pool_scan_on();
     int64_t ra_rows = CDB_RA_BYTES / 12;
     if (ra_rows < 2 * chunk_rows) ra_rows = 2 * chunk_rows;
@@ -3082,8 +3103,10 @@ int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int
             if (ray_scan_failed(&c.fail)) { *err = ray_scan_fail_finish(&c.fail, NULL); goto done; }
             if (!ran) { *err = ray_error("cancel", "interrupted"); goto done; }
             uint32_t np = 0;
+            int64_t recs = 0, recs_max = 0;
             for (uint32_t p = lo; p < c.hi; p++) {
                 bool any = false;
+                int64_t recs_p = 0;
                 for (int j = 0; j < nv; j++) {
                     cdb_set_t* s = &c.sets[(size_t)j * P + p];
                     int64_t inc = 0;
@@ -3095,8 +3118,19 @@ int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int
                     s->rt = inc > 0 ? 0 : c.T_c;
                     s->full = inc > 0 && !s->blk;
                     any = any || inc > 0;
+                    recs_p += inc;
                 }
+                recs += recs_p;
+                if (recs_p > recs_max) recs_max = recs_p;
                 if (any) plist[np++] = p;
+            }
+            /* A key holding more than CDK_SKEW workers' shares of the
+             * chunk's records keeps one worker on its partition while the
+             * others wait (and its set cannot be split over rounds): the
+             * first round declines, the caller's routes count the rows. */
+            if (lo == 0 && recs > (int64_t)P * 16 && recs_max > recs / (int64_t)W * CDK_SKEW) {
+                ray_profile_tick("count-distinct: keyed partitions declined, one key dominates");
+                goto done;
             }
             while (np > 0) {
                 int64_t grow = 0;
@@ -3107,6 +3141,16 @@ int ray_cd_keyed(ray_t* tbl, ray_t* const* key_cols, ray_t* const* grp_keys, int
                         if (s->full) grow += (int64_t)cdb_block_for(s->bytes, cdb_want_pairs(s, expect), sb);
                     }
                 if (live + grow > budget && c.hi - lo > 1) {
+                    if (!projected) {
+                        /* the sets this round is heading for, over the rows left */
+                        double total = (double)(live + grow) * ((double)nrows / (double)r1);
+                        if (total > (double)budget * CDB_MAX_ROUNDS) {
+                            int64_t nb = (int64_t)(total / CDB_MAX_ROUNDS);
+                            if (nb > budget_cap) nb = budget_cap;
+                            if (nb > budget) budget = nb;
+                        }
+                        projected = true;
+                    }
                     bool trimmed = false;
                     while (live + grow > budget && c.hi - lo > 1) {
                         uint32_t p = c.hi - 1;
