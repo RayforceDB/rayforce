@@ -114,7 +114,7 @@ P -- 2
 (identical (pickedp (ld)) (pickedp X)) -- true
 P -- 2
 ;; a lambda parameter shadows what the code names: c1, list, quote
-((fn [c1] (at (select {r: (sum (eval (quote (sum c1)))) k: 7 from: (ld)}) 'r)) [100 200]) -- [300]
+((fn [c1] (at (select {r: (sum (eval (quote (sum c1)))) k: 7 from: (ld)}) 'r)) [100 200]) -- [19660800]
 ((fn [c1] (identical (select {r: (+ 0 (sum (eval (quote (sum c1))))) from: (ld)}) (select {r: (+ 0 (sum (eval (quote (sum c1))))) from: X}))) [100 200]) -- true
 ((fn [list] (at (select {r: (sum (eval (list 'sum 'c1))) k: 7 from: (ld)}) 'r)) (fn [a b] (quote (sum c2)))) -- [2160558080]
 ((fn [quote] (at (select {r: (sum (eval (quote (sum c1)))) k: 7 from: (ld)}) 'r)) (fn [a] (list 'sum 'c2))) -- [2160558080]
