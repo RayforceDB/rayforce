@@ -95315,14 +95315,31 @@ static ray_t* update_strip_inert_do(ray_t* e, ray_t* tbl, int depth) {
  * Only such an `if` needs the interpreter's pass row by row: one whose
  * conditions are all one value, such as (> (count i) 99), tests that one
  * value over the whole columns, as the select and the direct call do
- * (#2085).  A quoted form is no call. */
+ * (#2085).  A quoted form is no call.  Nor is a lambda written in place
+ * as the function of map or pmap of one collection, or of fold with or
+ * without its initial value (head_hof_fn_literal): its `if` tests the
+ * elements handed to it, one call each, so the call reads the column
+ * whole, as the select, a named helper and the direct call do (#3623).
+ * map of two collections keeps the per-row reading the select gives. */
+static bool head_is_fn_literal(ray_t* h);
+static bool head_hof_fn_literal(ray_t* e) {
+    ray_t** es = (ray_t**)ray_data(e);
+    if (e->len < 3 || e->len > 4 || !head_is_fn_literal(es[1])) return false;
+    ray_t* h = es[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_get_lexical_local(h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    if (!fn || fn->type != RAY_VARY) return false;
+    const void* f = (const void*)(uintptr_t)fn->i64;
+    return ((f == (const void*)ray_map_fn || f == (const void*)ray_pmap_fn) && e->len == 3) ||
+           f == (const void*)ray_fold_fn;
+}
 static bool update_if_reads_row(ray_t* e, ray_t* tbl, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0 || depth > 256) return false;
     ray_t** es = (ray_t**)ray_data(e);
     if (e->len >= 3 && select_head_is_builtin(es[0], "if"))
         for (int64_t i = 1; i < e->len - 1; i += 2)
             if (!expr_one_value(es[i], tbl, 0)) return true;
-    for (int64_t i = 0; i < e->len; i++)
+    for (int64_t i = head_hof_fn_literal(e) ? 2 : 0; i < e->len; i++)
         if (update_if_reads_row(es[i], tbl, depth + 1)) return true;
     return false;
 }
