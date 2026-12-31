@@ -44733,6 +44733,44 @@ static int eval_group_keep(ray_t* dict, ray_t* by_expr, ray_t* tbl, int64_t n_ou
     return n < max ? n : 0;                          /* a full buffer may have dropped one */
 }
 
+/* The columns of `tbl` a keyless select's outputs read over its where:
+ * rows, for the evaluator's fallback to gather alone: the column refs of
+ * every output (collect_col_refs_set), a helper's one value (#3320) by what
+ * its expansion reads, an output calling other helpers by what it reads
+ * with every one written in place.  0 (gather every column) when some
+ * output can reach a column otherwise (a lambda left as a call, a local,
+ * eval: eval_group_keep_ok), when
+ * none is read (the gathered table keeps its row count), or when every
+ * column is.  `clause` holds the dict's clause keys; `keep` holds
+ * ray_table_ncols(tbl) entries.  Runs once per select. */
+static int select_output_keep(ray_t** dict_elems, int64_t dict_n, ray_t* tbl,
+                              ray_t* written, const int64_t* clause, int nclause,
+                              int64_t* keep, int knc) {
+    int keep_n = 0;
+    for (int64_t i = 0; i + 1 < dict_n; i += 2) {
+        int64_t kid = dict_elems[i]->i64;
+        bool is_clause = false;
+        for (int c = 0; c < nclause && !is_clause; c++) is_clause = kid == clause[c];
+        if (is_clause) continue;
+        ray_t* e = dict_elems[i + 1];
+        ray_t* helper_x = select_helper_reduced(e, tbl, written, kid);
+        /* any other helper call reads what its body, written in place,
+         * reads: judged when none is left (query_inline_helpers) */
+        if (!helper_x && query_expr_has_helper(e)) {
+            ray_t* x = query_inline_helpers(e, tbl);
+            if (x && RAY_IS_ERR(x)) { ray_error_free(x); return 0; }
+            if (!x || x == e || query_expr_has_helper(x)) { if (x) ray_release(x); return 0; }
+            helper_x = x;
+        }
+        ray_t* ke = helper_x ? helper_x : e;
+        bool ok = eval_group_keep_ok(ke, tbl);
+        if (ok) keep_n = collect_col_refs_set(ke, tbl, keep, knc, keep_n);
+        if (helper_x) ray_release(helper_x);
+        if (!ok) return 0;
+    }
+    return keep_n < knc ? keep_n : 0;                /* all of them anyway */
+}
+
 /* Materialize pure temporal arithmetic with the unit-aware evaluator once,
  * then let the normal typed GROUP pipeline reduce that column. The expression
  * DAG's raw integer arithmetic remains guarded for mixed temporal units. */
@@ -90721,21 +90759,10 @@ by_dict_done:
                     ray_t* keep_hdr = NULL;
                     int64_t* keep = knc > 0
                         ? (int64_t*)scratch_alloc(&keep_hdr, (size_t)knc * sizeof(int64_t)) : NULL;
-                    int keep_n = 0;
-                    for (int64_t i = 0; keep && i + 1 < dict_n; i += 2) {
-                        int64_t kid = dict_elems[i]->i64;
-                        if (kid == from_id || kid == where_id || kid == by_id || kid == take_id ||
-                            kid == asc_id || kid == desc_id || kid == nearest_id) continue;
-                        /* a helper's one value (#3320) reads what its
-                         * expansion reads, not every column */
-                        ray_t* helper_x = select_helper_reduced(dict_elems[i + 1], tbl,
-                                                                plan & SELECT_FREE_VECS_PLANNED ? g_fv_source : NULL, kid);
-                        ray_t* ke = helper_x ? helper_x : dict_elems[i + 1];
-                        if (!eval_group_keep_ok(ke, tbl)) { if (helper_x) ray_release(helper_x); keep_n = 0; break; }
-                        keep_n = collect_col_refs_set(ke, tbl, keep, (int)knc, keep_n);
-                        if (helper_x) ray_release(helper_x);
-                    }
-                    if (keep_n >= knc) keep_n = 0;           /* all of them anyway */
+                    const int64_t clause[7] = { from_id, where_id, by_id, take_id, asc_id, desc_id, nearest_id };
+                    int keep_n = keep ? select_output_keep(dict_elems, dict_n, tbl,
+                                                           plan & SELECT_FREE_VECS_PLANNED ? g_fv_source : NULL,
+                                                           clause, 7, keep, (int)knc) : 0;
                     eval_tbl = sel_compact(g, tbl, g->selection, keep_n ? keep : NULL, keep_n);
                     if (keep_hdr) scratch_free(keep_hdr);
                     if (!eval_tbl || RAY_IS_ERR(eval_tbl)) {
@@ -91026,7 +91053,32 @@ by_dict_done:
                         capture.filter = nearest_expr && root ? op_child(g, root, 0) : root;
                         g->filter_capture = &capture;
                     }
+                    /* Gather only the columns the outputs read (#3539), as
+                     * the keyless group fallback does: not under nearest:
+                     * or a sort, which read source columns the outputs need
+                     * not name, nor beside a captured row-if selection over
+                     * the whole table. */
+                    ray_vm_t* fvm = __VM;
+                    ray_t* keep_hdr = NULL;
+                    const int64_t* sv_fk = fvm ? fvm->filt_keep   : NULL;
+                    int            sv_fn = fvm ? fvm->filt_keep_n : 0;
+                    int32_t        sv_fd = fvm ? fvm->filt_depth  : 0;
+                    if (fvm && !nearest_expr && !has_sort && !capture.filter) {
+                        int64_t knc = ray_table_ncols(tbl);
+                        int64_t* keep = knc > 0
+                            ? (int64_t*)scratch_alloc(&keep_hdr, (size_t)knc * sizeof(int64_t)) : NULL;
+                        int keep_n = keep ? select_output_keep(dict_elems, dict_n, tbl,
+                                                               plan & SELECT_FREE_VECS_PLANNED ? g_fv_source : NULL,
+                                                               clause_ids, 7, keep, (int)knc) : 0;
+                        if (keep_n > 0) {
+                            fvm->filt_keep = keep; fvm->filt_keep_n = keep_n;
+                            fvm->filt_depth = fvm->eval_depth;
+                        }
+                    }
                     ray_t* fres = ray_execute(g, root);
+                    if (fvm) { fvm->filt_keep = sv_fk; fvm->filt_keep_n = sv_fn;
+                               fvm->filt_depth = sv_fd; }
+                    if (keep_hdr) scratch_free(keep_hdr);
                     own->selection = capture.selection;
                     bool mix_one = g->if_mix_one;   /* carried to the graph rebuilt below (#2104) */
                     bool cell_if = g->if_cell;      /* and an if left for a cell (#2264) */
