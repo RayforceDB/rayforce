@@ -39474,7 +39474,10 @@ static ray_t* keyless_temporal_reduction(ray_graph_t* g, ray_t* prior, ray_t* e,
     if (inner != OP_FIRST && inner != OP_LAST && inner != OP_MIN && inner != OP_MAX) return NULL;
     ray_t* col = ((ray_t**)ray_data(arg))[1];   /* not-a-table */
     uint16_t outer = 0;
-    if (keyless_computed_inner(g, prior, e, &outer)) {
+    /* A vector computed from no row column, as (as 'DATE (til (count d))),
+     * is one whole value too: its type is known only once it runs (#3568). */
+    if (keyless_computed_inner(g, prior, e, &outer) ||
+        (col && col->type == RAY_LIST && !(col->attrs & ATTR_QUOTED) && !query_expr_has_helper(col))) {
         *computed = inner;
         return NULL;
     }
@@ -70152,6 +70155,7 @@ typedef struct {
     ray_t**  hx;       /* borrowed from the query dict */
     int64_t* hn;
     bool*    nested;   /* the outer reduction handles multiplicity (#3325) */
+    bool*    f64;      /* the inner of an avg or med: a temporal value as F64 (#3568) */
     int      n, cap;
     int64_t  next;     /* the first k scalar_agg_bind_id has not tried */
     bool     row_arith; /* constructor in arithmetic reading a column */
@@ -70160,12 +70164,14 @@ typedef struct {
     ray_t*   ix[SCALAR_AGG_BIND_INLINE];
     int64_t  in[SCALAR_AGG_BIND_INLINE];
     bool     in_nested[SCALAR_AGG_BIND_INLINE];
+    bool     in_f64[SCALAR_AGG_BIND_INLINE];
 } scalar_agg_binds_t;
 
 static void scalar_agg_binds_init(scalar_agg_binds_t* b) {
     b->hx = b->ix;
     b->hn = b->in;
     b->nested = b->in_nested;
+    b->f64 = b->in_f64;
     b->n = 0;
     b->cap = SCALAR_AGG_BIND_INLINE;
     b->next = 0;
@@ -70190,17 +70196,20 @@ static bool scalar_agg_binds_reserve(scalar_agg_binds_t* b) {
     if (RAY_UNLIKELY(g_bind_grow_fail_at > 0) && --g_bind_grow_fail_at == 0) return false;
     int cap = b->cap * 2;
     ray_t** hx = (ray_t**)ray_sys_alloc((size_t)cap * sizeof(ray_t*));
-    int64_t* hn = hx ? (int64_t*)ray_sys_alloc((size_t)cap * (sizeof(int64_t) + sizeof(bool))) : NULL;
+    int64_t* hn = hx ? (int64_t*)ray_sys_alloc((size_t)cap * (sizeof(int64_t) + 2 * sizeof(bool))) : NULL;
     if (!hn) { if (hx) ray_sys_free(hx); return false; }
     memcpy(hx, b->hx, (size_t)b->n * sizeof(ray_t*));
     memcpy(hn, b->hn, (size_t)b->n * sizeof(int64_t));
     bool* nested = (bool*)(hn + cap);
     memcpy(nested, b->nested, (size_t)b->n * sizeof(bool));
+    bool* f64 = nested + cap;
+    memcpy(f64, b->f64, (size_t)b->n * sizeof(bool));
     if (b->hx != b->ix) ray_sys_free(b->hx);
     if (b->hn != b->in) ray_sys_free(b->hn);
     b->hx = hx;
     b->hn = hn;
     b->nested = nested;
+    b->f64 = f64;
     b->cap = cap;
     return true;
 }
@@ -70253,6 +70262,7 @@ static ray_t* scalar_agg_bind_walk(ray_t* e, ray_t* tbl, ray_t* outs, ray_t* val
                 int64_t id = scalar_agg_bind_id(b, tbl, b->n);   /* no name the query holds */
                 if (id < 0) return ray_error("oom", NULL);
                 b->nested[b->n] = b->opaque;
+                b->f64[b->n] = false;
                 b->hx[b->n] = e;            /* borrowed from the query dict */
                 b->hn[b->n++] = id;
                 /* Validate in the usual order, but leave the aggregate to
@@ -70268,9 +70278,19 @@ static ray_t* scalar_agg_bind_walk(ray_t* e, ray_t* tbl, ray_t* outs, ray_t* val
      * reductions (#3325): (sum 1) there is 1, not the kept rows. */
     bool opaque0 = b->opaque;
     b->opaque = opaque0 || (e->len == 2 && select_opaque_reduction(e, tbl));
+    /* the inner of avg or med bound alone: the outer reduction reads its
+     * value, which is F64 when temporal, as the lone output gives it (#3568) */
+    uint16_t outer = e->len == 2 && is_agg_expr(e) && h && !(h->attrs & ATTR_QUOTED) &&
+                     !ray_env_has_lexical_local(h->i64) ? resolve_agg_opcode(h->i64) : 0;
+    int first = b->n;
     ray_t* out = NULL;
     for (int64_t i = 0; i < e->len; i++) {
         ray_t* c = scalar_agg_bind_walk(el[i], tbl, outs, NULL, before, b);
+        if (i == 1 && (outer == OP_AVG || outer == OP_MEDIAN) && b->n == first + 1 && b->hx[first] == el[1]) {
+            ray_t* ih = ((ray_t**)ray_data(el[1]))[0];
+            uint16_t inner = resolve_agg_opcode(ih->i64);
+            b->f64[first] = inner == OP_FIRST || inner == OP_LAST || inner == OP_MIN || inner == OP_MAX;
+        }
         if (!c || RAY_IS_ERR(c)) { b->opaque = opaque0; if (out) ray_release(out); return c ? c : ray_error("oom", NULL); }
         if (!out && c != el[i]) {
             out = ray_list_new((int32_t)e->len);
@@ -70504,6 +70524,7 @@ static ray_t* range_test_bind_aggs(ray_t* t, range_test_bind_t* c, int depth) {
         if (!k || RAY_IS_ERR(k)) { if (k) ray_error_free(k); return NULL; }
         c->keep = k;
         b->nested[b->n] = false;
+        b->f64[b->n] = false;
         b->hx[b->n] = t;   /* held by c->keep */
         b->hn[b->n++] = id;
         return ray_sym(id);
@@ -71142,6 +71163,13 @@ static ray_t* select_plan_scalar_agg_bound(ray_t* dict, ray_t* tbl, unsigned pla
             col = ray_table_col(one, b->hn[h]);
             a = col && !RAY_IS_ERR(col) && ray_len(col) > 0 ? collection_elem(col, 0, &alloc) : NULL;
             if (!a || RAY_IS_ERR(a)) { result = a ? a : ray_error("oom", NULL); break; }
+        }
+        if (b->f64[h] && dag_type_is_temporal(-a->type)) {
+            ray_t* f = temporal_reduction_f64(a);
+            if (alloc) ray_release(a);
+            if (!f || RAY_IS_ERR(f)) { result = f ? f : ray_error("oom", NULL); break; }
+            a = f;
+            alloc = 1;
         }
         if (n_rstub && (a->type < -RAY_F64 || a->type > -RAY_BOOL)) numeric = false;
         if (!lit || n_rstub) {
@@ -92377,7 +92405,9 @@ by_dict_done:
                                 ray_t* inner_arg = nested
                                     ? keyless_temporal_reduction(g, result, expr, &computed) : NULL;
                                 uint16_t rowop = nested ? keyless_row_reduction(g, result, expr) : 0;
-                                ray_t* empty_inner = computed && !nrows ? ((ray_t**)ray_data(expr))[1] : NULL;   /* not-a-table */
+                                /* only an inner that reads rows skips its effect over none: a
+                                 * row-free one runs it, as alone (#3568) */
+                                ray_t* empty_inner = computed && rowop && !nrows ? ((ray_t**)ray_data(expr))[1] : NULL;   /* not-a-table */
                                 agg_literal_scope_t literals = { eval_tbl, g->table, dict_elems, i };
                                 const agg_literal_scope_t* saved_literals = g_agg_literals;
                                 g_agg_literals = expr_agg && output_col ? &literals : NULL;
