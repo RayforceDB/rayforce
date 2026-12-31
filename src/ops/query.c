@@ -66193,6 +66193,76 @@ static bool split_sym_residual_one(ray_t* rw, ray_t* tbl, ray_t** hexprs, int h0
     return sym && split_residual_reads_no_column(rw, tbl, 0);
 }
 
+/* Does `e`, the arithmetic left of an output once its aggregates are slots,
+ * read a typed vector of other than one value, none included, as an operand
+ * of an elementwise builtin, a literal or a global's not named by an
+ * output, as (+ (sum (til 3)) [1 2]) reads [1 2]?  Its length in `*len`.
+ * The select as written reads such a vector as it reads (+ 3 [1 2]) beside
+ * an aggregate output, against the table's rows; the split would give it
+ * its own height beside the aggregates' one row (#3644).  A local, a dotted
+ * name, an if's arm and any other form are not looked at. */
+static bool split_rw_free_vec(ray_t* e, ray_t* tbl, ray_t* keys, const int64_t* hnames, int n_hidden, int depth,
+                              int64_t* len) {
+    if (!e || depth > 64) return false;
+    if (depth > 0 && e->type == -RAY_SYM) {
+        if (e->attrs & ATTR_QUOTED) return false;
+        for (int h = 0; h < n_hidden; h++)
+            if (hnames[h] == e->i64) return false;   /* a slot, one value */
+        ray_t* b = ray_env_get(e->i64);
+        if (!b || RAY_IS_ERR(b) || !ray_is_vec(b) || ray_len(b) == 1) return false;
+        if (ray_sym_is_dotted(e->i64) || ray_env_has_lexical_local(e->i64) || tbl_has_col(tbl, e->i64)) return false;
+        for (int64_t j = 0; j < ray_len(keys); j++)
+            if (sym_cell_runtime_id(keys, j) == e->i64) return false;
+        *len = ray_len(b);
+        return true;
+    }
+    if (depth > 0 && e->type > 0 && e->type != RAY_LIST) {
+        *len = ray_len(e);
+        return *len != 1;
+    }
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
+    ray_t** el = (ray_t**)ray_data(e);
+    bool found = false;
+    for (int64_t i = 1; i < e->len && !found; i++)
+        found = split_rw_free_vec(el[i], tbl, keys, hnames, n_hidden, depth + 1, len);
+    /* the head is looked up only once an operand is such a vector: an
+     * elementwise builtin, no aggregate (an earlier output's, #3612) */
+    return found && !is_agg_expr(e) && head_reads_rows_elementwise(e);
+}
+
+/* Such an output beside an aggregate output: the select is left as written,
+ * NULL, which reads the vector as it reads a constant's arithmetic with it.
+ * Under a where: that keeps fewer rows than the table has, the constant's
+ * arithmetic, (+ 3 [1 2]), reads a vector not as long as the table as no
+ * column of its rows and raises length; one that keeps every row, an empty
+ * table's included, runs as with no where:, a vector of any length then
+ * answering.  The select as written takes the vector whole beside an
+ * aggregate of no column, so the where: is evaluated here, once more, to
+ * tell the two apart: only for such a select, which raised before (#3644).
+ * A where: with an effect is not run twice: such a select raises length
+ * when the table has rows.  Over a parted table it is left as written.
+ * Out of line: asked only of a select that splits. */
+static __attribute__((noinline)) ray_t* split_free_vec_declined(ray_t* dict, ray_t* tbl, int64_t len) {
+    ray_t* w = dict_get(dict, "where");
+    if (!w || table_has_parted_columns(tbl) || where_names_missing_col(w, tbl)) return NULL;
+    int64_t nr = ray_table_nrows(tbl);
+    if (len == nr || nr == 0) return NULL;
+    if (query_expr_effect_free(w)) {
+        ray_t* m = eval_where_mask(w, tbl, "select");
+        if (!m || RAY_IS_ERR(m)) {   /* the select raises its own where: error */
+            if (m) ray_error_free(m);
+            return NULL;
+        }
+        const uint8_t* mb = (const uint8_t*)ray_data(m);
+        int64_t kept = 0;
+        for (int64_t r = 0; r < nr; r++) kept += mb[r] != 0;
+        ray_release(m);
+        if (kept == nr) return NULL;
+    }
+    return ray_error("length", "select: collection projection has %lld rows; where requires %lld input-aligned rows",
+                     (long long)len, (long long)nr);
+}
+
 /* `decided`: an if of the select was decided (split_decide_if), which so
  * reads its aggregates from the one row, as the select as written did. */
 static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
@@ -66323,6 +66393,14 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
     if (plan & SELECT_AGG_LOCALS) any_free = false;   /* the bind has taken them */
     if (forced && all_one) any_free = true;
     if (many || !fits || (!any_free && !decided) || n_out == 0) goto done;
+    /* an output's free vector beside an aggregate output (#3644) */
+    for (int k = 0; n_agg > 0 && k < n_rw; k++) {
+        int64_t len = 0;
+        if (split_rw_free_vec(rws[k], tbl, keys, hnames, n_hidden, 0, &len)) {
+            result = split_free_vec_declined(dict, tbl, len);
+            goto done;
+        }
+    }
     /* A slot of an earlier aggregate output, (first z) of (+ (first z)
      * (count 7)), is read over the one row in the outer select, as a whole
      * such output is above, never in the inner one, where z is no name

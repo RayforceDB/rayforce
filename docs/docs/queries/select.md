@@ -4472,6 +4472,23 @@ once, as the direct call does, so `(do (sum 5))` was `5` on each row,
 `(do (+ v (sum 5)))` was `[6 7 8 9]` and the `if` above was `[0 0 8 9]`
 ([#3611](https://github.com/RayforceDB/rayforce/issues/3611)).
 
+In a select without `by:` whose other outputs are aggregates, arithmetic
+between an aggregate that reads no column and a vector, a literal or a
+global, answers as the same select with the aggregate's value written in
+its place: with `t` = `(table [i] (list [3 4]))`, `{a: (sum i) r: (+ (sum
+(til 3)) [1 2]) from: t}` is `a` `[7 7]` and `r` `[4 5]`, as with `(+ 3 [1
+2])`; `[1 2 3]` in place of `[1 2]` gives three rows, `[4 5 6]`, as `(+ 3
+[1 2 3])` does; under `where: (> i 3)` it is `[5]`, the kept row. Over
+three rows, under a `where:` that keeps fewer than the three, a vector of
+any length other than three is the `length` error, as `(+ 3 [1 2])` is
+there; a `where:` that keeps every row, or any `where:` over an empty
+table, raises no error, and the vector answers as with no `where:`: over
+`[3 4 5]`, `where: (> i 0)` gives `a` `[12 12]` and `r` `[4 5]`. Before,
+each of these was `select: ragged columns`
+([#3644](https://github.com/RayforceDB/rayforce/issues/3644)). An `if`
+with a vector arm, and a vector held by a `let` or a lambda's parameter,
+answer as before.
+
 Outside the arithmetic between reductions described above, a scalar
 argument such as `1` in `(sum 1)` stands for every kept row.
 Such a plain scalar still spreads inside arithmetic or an `if` and beside
