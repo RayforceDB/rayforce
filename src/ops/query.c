@@ -40084,6 +40084,14 @@ static bool select_opaque_call(ray_t* e, ray_t* tbl) {
     return select_opaque_helper(es[1], tbl);
 }
 
+/* An atom sum does not admit (DATE, TIMESTAMP, SYM, ...): the scalar
+ * builtin would pass it through unchanged, so select rejects it (#3560). */
+static ray_t* select_sum_atom_error(const ray_t* x) {
+    return x->type < 0 && !agg_type_admitted(OP_SUM, -x->type)
+        ? ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-x->type))
+        : NULL;
+}
+
 /* Borrow x. Collections keep the direct builtin. An average needs just
  * one copy or an empty input, never the deviation fold. */
 static ray_t* select_nullary_reduce(uint16_t op, ray_t* x, int64_t nrows) {
@@ -40094,9 +40102,10 @@ static ray_t* select_nullary_reduce(uint16_t op, ray_t* x, int64_t nrows) {
         return ray_error("type", "select: aggregation does not admit generic null");
     if (x->type >= 0) return NULL;
     /* Scalar builtins can pass rejected atoms through unchanged. */
-    if (op == OP_SUM && !agg_type_admitted(op, -x->type))
-        return ray_error("type", "select: aggregation does not admit input type %s", ray_type_name(-x->type));
-    if (op != OP_SUM) {
+    if (op == OP_SUM) {
+        ray_t* err = select_sum_atom_error(x);
+        if (err) return err;
+    } else {
         ray_t* err = agg_input_error(op, -x->type);
         if (err) return err;
     }
@@ -51147,6 +51156,13 @@ static ray_t* eval_agg_form_fn(ray_t** args, int64_t n) {
         }
         if (nullary && f != ray_sum_fn && (x->type < 0 || RAY_IS_NULL(x))) {
             r = select_nullary_reduce(agg_kernel_of_fn(args[1]), x, eval_agg_rows(mode & EVAL_AGG_BY));
+            ray_release(x);
+            ray_eval_set_rows(0);
+            return eval_agg_noted(args[1], r);
+        }
+        /* a keyless sum of a nullary helper's atom: as alone, whether
+         * or not the helper read a column (#3560) */
+        if (nullary && f == ray_sum_fn && !(mode & EVAL_AGG_BY) && (r = select_sum_atom_error(x))) {
             ray_release(x);
             ray_eval_set_rows(0);
             return eval_agg_noted(args[1], r);
