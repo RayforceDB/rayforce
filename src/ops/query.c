@@ -5853,7 +5853,10 @@ static ray_op_t* compile_let_seq_dag(ray_graph_t* g, ray_t** stmts, int64_t nstm
  * the whole function: as one function it took about 20 KB a level under ASan
  * at -O0, past the QUERY_PLAN_FRAME a level the planner plans for (16 KB),
  * and 256 nested additions met the reserve of an 8 MB stack (#3456).  Apart,
- * a level of a binary call takes about 8.5 KB there.  Kept apart only where
+ * a level of a binary call took about 8.5 KB there on x86-64, but 18.3 KB on
+ * arm64 under clang ASan (#3532): the leaf, the named helper's call and the
+ * cases that return before a binary call recurses are apart too, and a
+ * level takes 12.3 KB there (5.7 KB on x86-64).  Kept apart only where
  * frames are that large, a sanitized or unoptimized build.  An optimized
  * build joins them again, as one function, so its frames stay those the
  * planner's depth tests in test_compile.c bound (plan_depth_helpers,
@@ -6782,9 +6785,66 @@ static CEXPR_DAG_APART ray_op_t* compile_dag_unary(ray_graph_t* g, ray_t** elems
     return NULL;
 }
 
-static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
-    if (!expr) return NULL;
+static CEXPR_DAG_APART ray_op_t* compile_dag_quote(ray_graph_t* g, ray_t** elems, int64_t n) {
+    if (n != 2) return NULL;
+    ray_t* q = elems[1];
+    if (!q) return NULL;
+    if (q->type == -RAY_SYM) return ray_const_atom(g, q);
+    /* A quoted function, such as a helper's `+` read as a value,
+     * gets no const node, as a name bound to a function gets none:
+     * the node would read the function's pointer as an I64 (#2285).
+     * The evaluator then runs the call. */
+    if (q->type >= RAY_LAMBDA && q->type <= RAY_VARY) return NULL;
+    /* nor does the generic null, a helper's global holding it
+     * among them: the evaluator refuses it as an argument (#2466) */
+    if (RAY_IS_NULL(q)) return NULL;
+    if (ray_is_vec(q))       return ray_const_vec(g, q);
+    if (ray_is_atom(q))      return ray_const_atom(g, q);
+    return NULL;
+}
 
+/* (f a1 a2 …) with f a helper the planner writes in place: its call, or
+ * with *tried set, NULL to leave the call to the evaluator; with *tried
+ * clear, NULL to lower it as a builtin. */
+static CEXPR_DAG_APART ray_op_t* compile_dag_named_call(ray_graph_t* g, ray_t* head, ray_t** elems, int64_t n,
+                                                       ray_t* clo_head, ray_t* lv_helper, bool* tried) {
+    ray_t* gv = clo_head ? clo_head
+              : (g->cexpr_helper_depth > 0 ? ray_env_get_compiled(head->i64)
+                                           : ray_env_get_head(head->i64));
+    /* Not trusted (.sys.trust): restricted code calls one isolated
+     * from the query, so it is always called. */
+    if (gv && gv->type == RAY_LAMBDA && !LAMBDA_TRUSTED(gv) &&
+        !ray_stack_short() &&
+        (gv == lv_helper || dag_closure_inlinable(gv))) {
+        bool recursing = g_active_helpers_top >= CEXPR_ENV_MAX;
+        for (int i = 0; !recursing && i < g_active_helpers_top; i++) {
+            if (g_active_helpers[i] == gv) recursing = true;
+        }
+        if (recursing) {
+            if (clo_head) { *tried = true; return NULL; }
+        } else {
+            ray_t* formals  = LAMBDA_PARAMS(gv);
+            ray_t* body_lst = QBODY(gv);
+            if (formals && formals->type != RAY_SYM) formals = query_named_params(gv, g->table);
+            if (formals && body_lst && body_lst->type == RAY_LIST &&
+                ray_len(body_lst) >= 1 &&
+                ray_is_vec(formals) && formals->type == RAY_SYM) {
+                int64_t nf = formals->len;
+                if (n - 1 == nf && nf <= 16 &&
+                    g->cexpr_env_top + (int)nf <= CEXPR_ENV_MAX) {
+                    *tried = true;
+                    return compile_dag_helper_call(g, gv, formals, body_lst, elems, nf);
+                }
+            }
+        }
+    }
+    /* A capture owning a call head that was not inlined as a lambda
+     * must never fall through to global builtin dispatch. */
+    *tried = clo_head && clo_head->type == RAY_LAMBDA;
+    return NULL;
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_leaf(ray_graph_t* g, ray_t* expr) {
     /* Atom literal → const node.  Handle non-null scalar literals
      * via the dedicated ctors that carry just the raw value; typed
      * null atoms (e.g. `0Nl`, `0Nf`) must go through ray_const_atom
@@ -6854,6 +6914,90 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
      * DAG operand (crucial for OP_IN set operands). */
     if (ray_is_vec(expr) && !(expr->attrs & ATTR_QUOTED))
         return ray_const_vec(g, expr);
+    return NULL;
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_tz(ray_graph_t* g, ray_t** elems, int64_t n, bool tz_utc, size_t fname_len) {
+    if (n != (tz_utc ? 4 : 3)) return NULL;
+    int mode = tz_utc ? ray_temporal_tz_choice(dag_literal_sym(g, elems[2]))
+             : fname_len == 15 ? RTE_TZ_OFFSET : RTE_TZ_LOCAL;
+    if (mode < 0) return NULL;
+    int64_t zone_sym = dag_literal_sym(g, elems[1]);
+    int32_t zone = zone_sym < 0 ? -1 : ray_temporal_tz_index(zone_sym);
+    if (zone < 0) return NULL;
+    ray_op_t* col = compile_expr_dag(g, elems[n - 1]);
+    if (!col) return NULL;
+    return ray_tz_shift(g, col, zone, mode);
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_trunc(ray_graph_t* g, ray_t** elems, int64_t n) {
+    if (n != 3) return NULL;
+    int64_t unit_sym = dag_quoted_sym(elems[1]);
+    if (unit_sym < 0) return NULL;
+    ray_t* us = ray_sym_str(unit_sym);
+    int unit = us ? ray_temporal_unit_from_name(ray_str_ptr(us), ray_str_len(us)) : -1;
+    if (unit < 0) return NULL;
+    ray_op_t* col = compile_expr_dag(g, elems[2]);
+    if (!col) return NULL;
+    return ray_date_trunc(g, col, unit);
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_str3(ray_graph_t* g, ray_t** elems, int64_t n, bool substr) {
+    if (n != 4) return NULL;
+    ray_op_t* str = compile_expr_dag(g, elems[1]);
+    if (!str) return NULL;
+    uint32_t str_id = str->id;
+    ray_op_t* b = compile_expr_dag(g, elems[2]);
+    if (!b) return NULL;
+    uint32_t b_id = b->id;
+    ray_op_t* c = compile_expr_dag(g, elems[3]);
+    if (!c) return NULL;
+    str = &g->nodes[str_id];
+    b = &g->nodes[b_id];
+    return substr ? ray_substr(g, str, b, c) : ray_replace(g, str, b, c);
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_let(ray_graph_t* g, ray_t** elems, int64_t n) {
+    if (g_eager_arg_depth > 0) return NULL;
+    if (n != 4) return NULL;
+    ray_t* var_expr = elems[1];
+    if (var_expr->type != -RAY_SYM) return NULL;
+    int64_t var_sym = var_expr->i64;
+    ray_op_t* val_op = compile_expr_dag(g, elems[2]);
+    if (!val_op) return NULL;
+    /* cexpr_env_push already snapshots node->id, which is
+     * stable across subsequent graph reallocations. */
+    if (!cexpr_env_push(g, var_sym, val_op)) return NULL;
+    ray_op_t* body_op = compile_expr_dag(g, elems[3]);
+    cexpr_env_pop(g, 1);
+    return body_op;
+}
+
+static CEXPR_DAG_APART ray_op_t* compile_dag_moving(ray_graph_t* g, ray_t** elems, uint16_t mov_op) {
+    ray_op_t* wop = compile_expr_dag(g, elems[1]);
+    int64_t window = 0;
+    /* a boolean window is the builtin's type error (#1796):
+     * leave it to the builtin rather than lower it as 1 */
+    if (!const_op_i64(g, wop, &window) || window < 1 || const_op_is_bool(g, wop))
+        return NULL;
+    ray_op_t* arg = compile_expr_dag(g, elems[2]);
+    if (!arg) return NULL;
+    switch (mov_op) {
+        case OP_MSUM:   return ray_msum_op(g, arg, window);
+        case OP_MAVG:   return ray_mavg_op(g, arg, window);
+        case OP_MMIN:   return ray_mmin_op(g, arg, window);
+        case OP_MMAX:   return ray_mmax_op(g, arg, window);
+        case OP_MCOUNT: return ray_mcount_op(g, arg, window);
+        case OP_MVAR:   return ray_mvar_op(g, arg, window);
+        case OP_MDEV:   return ray_mdev_op(g, arg, window);
+        default: return NULL;
+    }
+}
+
+static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
+    if (!expr) return NULL;
+
+    if (expr->type != RAY_LIST) return compile_dag_leaf(g, expr);
 
     /* List → function call: (fn arg1 arg2 ...) */
     if (expr->type == RAY_LIST) {
@@ -6935,37 +7079,9 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
             cexpr_env_lookup(g, head->i64) == NULL &&
             (clo_head || lv_helper || !(g->table && g->table->type == RAY_TABLE &&
                                         ray_table_col_meta(g->table, head->i64, &hcm)))) {
-            ray_t* gv = clo_head ? clo_head
-                      : (g->cexpr_helper_depth > 0 ? ray_env_get_compiled(head->i64)
-                                                   : ray_env_get_head(head->i64));
-            /* Not trusted (.sys.trust): restricted code calls one isolated
-             * from the query, so it is always called. */
-            if (gv && gv->type == RAY_LAMBDA && !LAMBDA_TRUSTED(gv) &&
-                !ray_stack_short() &&
-                (gv == lv_helper || dag_closure_inlinable(gv))) {
-                bool recursing = g_active_helpers_top >= CEXPR_ENV_MAX;
-                for (int i = 0; !recursing && i < g_active_helpers_top; i++) {
-                    if (g_active_helpers[i] == gv) recursing = true;
-                }
-                if (recursing) {
-                    if (clo_head) return NULL;
-                } else {
-                    ray_t* formals  = LAMBDA_PARAMS(gv);
-                    ray_t* body_lst = QBODY(gv);
-                    if (formals && formals->type != RAY_SYM) formals = query_named_params(gv, g->table);
-                    if (formals && body_lst && body_lst->type == RAY_LIST &&
-                        ray_len(body_lst) >= 1 &&
-                        ray_is_vec(formals) && formals->type == RAY_SYM) {
-                        int64_t nf = formals->len;
-                        if (n - 1 == nf && nf <= 16 &&
-                            g->cexpr_env_top + (int)nf <= CEXPR_ENV_MAX)
-                            return compile_dag_helper_call(g, gv, formals, body_lst, elems, nf);
-                    }
-                }
-            }
-            /* A capture owning a call head that was not inlined as a lambda
-             * must never fall through to global builtin dispatch. */
-            if (clo_head && clo_head->type == RAY_LAMBDA) return NULL;
+            bool tried = false;
+            ray_op_t* r = compile_dag_named_call(g, head, elems, n, clo_head, lv_helper, &tried);
+            if (tried) return r;
         }
 
         /* Head must be a name referencing a builtin.  ((quote as) 'T x)
@@ -7001,21 +7117,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * the call lowers as any other head does (#3374). */
         if (!clo_head && fname_len == 5 && memcmp(fname, "quote", 5) == 0 &&
             (value_fn_head(head) || quote_name_builtin(fn_sym))) {
-            if (n != 2) return NULL;
-            ray_t* q = elems[1];
-            if (!q) return NULL;
-            if (q->type == -RAY_SYM) return ray_const_atom(g, q);
-            /* A quoted function, such as a helper's `+` read as a value,
-             * gets no const node, as a name bound to a function gets none:
-             * the node would read the function's pointer as an I64 (#2285).
-             * The evaluator then runs the call. */
-            if (q->type >= RAY_LAMBDA && q->type <= RAY_VARY) return NULL;
-            /* nor does the generic null, a helper's global holding it
-             * among them: the evaluator refuses it as an argument (#2466) */
-            if (RAY_IS_NULL(q)) return NULL;
-            if (ray_is_vec(q))       return ray_const_vec(g, q);
-            if (ray_is_atom(q))      return ray_const_atom(g, q);
-            return NULL;
+            return compile_dag_quote(g, elems, n);
         }
 
         /* The function the head holds, asked once: the builtins below, and
@@ -7049,16 +7151,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         bool tz_utc = !clo_bound && fname_len == 12 && memcmp(fname, ".time.tz.utc", 12) == 0;
         if (tz_utc || (!clo_bound && ((fname_len == 14 && memcmp(fname, ".time.tz.local", 14) == 0) ||
             (fname_len == 15 && memcmp(fname, ".time.tz.offset", 15) == 0)))) {
-            if (n != (tz_utc ? 4 : 3)) return NULL;
-            int mode = tz_utc ? ray_temporal_tz_choice(dag_literal_sym(g, elems[2]))
-                     : fname_len == 15 ? RTE_TZ_OFFSET : RTE_TZ_LOCAL;
-            if (mode < 0) return NULL;
-            int64_t zone_sym = dag_literal_sym(g, elems[1]);
-            int32_t zone = zone_sym < 0 ? -1 : ray_temporal_tz_index(zone_sym);
-            if (zone < 0) return NULL;
-            ray_op_t* col = compile_expr_dag(g, elems[n - 1]);
-            if (!col) return NULL;
-            return ray_tz_shift(g, col, zone, mode);
+            return compile_dag_tz(g, elems, n, tz_utc, fname_len);
         }
 
         /* (trunc 'unit x) — calendar / clock truncation, in x's own type.
@@ -7066,15 +7159,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * unit, or a column whose type the unit does not fit, declines the
          * compile so the evaluator raises the error. */
         if (dnb == DNB_TRUNC) {
-            if (n != 3) return NULL;
-            int64_t unit_sym = dag_quoted_sym(elems[1]);
-            if (unit_sym < 0) return NULL;
-            ray_t* us = ray_sym_str(unit_sym);
-            int unit = us ? ray_temporal_unit_from_name(ray_str_ptr(us), ray_str_len(us)) : -1;
-            if (unit < 0) return NULL;
-            ray_op_t* col = compile_expr_dag(g, elems[2]);
-            if (!col) return NULL;
-            return ray_date_trunc(g, col, unit);
+            return compile_dag_trunc(g, elems, n);
         }
 
         /* (if c1 r1 c2 r2 ... else) — condition/result pairs with a
@@ -7097,37 +7182,9 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         if (dnb == DNB_FILL)
             return compile_dag_fill(g, elems, n, fn_sym);
 
-        /* (substr str start len) — 4 elements. */
-        if (dnb == DNB_SUBSTR) {
-            if (n != 4) return NULL;
-            ray_op_t* str = compile_expr_dag(g, elems[1]);
-            if (!str) return NULL;
-            uint32_t str_id = str->id;
-            ray_op_t* start = compile_expr_dag(g, elems[2]);
-            if (!start) return NULL;
-            uint32_t start_id = start->id;
-            ray_op_t* ln = compile_expr_dag(g, elems[3]);
-            if (!ln) return NULL;
-            str = &g->nodes[str_id];
-            start = &g->nodes[start_id];
-            return ray_substr(g, str, start, ln);
-        }
-
-        /* (replace str from to) — 4 elements. */
-        if (dnb == DNB_REPLACE) {
-            if (n != 4) return NULL;
-            ray_op_t* str = compile_expr_dag(g, elems[1]);
-            if (!str) return NULL;
-            uint32_t str_id = str->id;
-            ray_op_t* from = compile_expr_dag(g, elems[2]);
-            if (!from) return NULL;
-            uint32_t from_id = from->id;
-            ray_op_t* to = compile_expr_dag(g, elems[3]);
-            if (!to) return NULL;
-            str = &g->nodes[str_id];
-            from = &g->nodes[from_id];
-            return ray_replace(g, str, from, to);
-        }
+        /* (substr str start len), (replace str from to) — 4 elements. */
+        if (dnb == DNB_SUBSTR || dnb == DNB_REPLACE)
+            return compile_dag_str3(g, elems, n, dnb == DNB_SUBSTR);
 
         /* (concat a b ...) — variadic string concat. */
         if (dnb == DNB_CONCAT)
@@ -7189,19 +7246,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
          * compile `body`, pop.  Same β-reduction mechanism as
          * lambda inlining, just with a single binding. */
         if (!clo_bound && fname_len == 3 && memcmp(fname, "let", 3) == 0) {
-            if (g_eager_arg_depth > 0) return NULL;
-            if (n != 4) return NULL;
-            ray_t* var_expr = elems[1];
-            if (var_expr->type != -RAY_SYM) return NULL;
-            int64_t var_sym = var_expr->i64;
-            ray_op_t* val_op = compile_expr_dag(g, elems[2]);
-            if (!val_op) return NULL;
-            /* cexpr_env_push already snapshots node->id, which is
-             * stable across subsequent graph reallocations. */
-            if (!cexpr_env_push(g, var_sym, val_op)) return NULL;
-            ray_op_t* body_op = compile_expr_dag(g, elems[3]);
-            cexpr_env_pop(g, 1);
-            return body_op;
+            return compile_dag_let(g, elems, n);
         }
 
         /* Variadic `and`/`or`: fold into a balanced binary tree.
@@ -7248,24 +7293,7 @@ static ray_op_t* compile_expr_dag_node(ray_graph_t* g, ray_t* expr) {
         if (n == 3) {
             uint16_t mov_op = resolve_moving_opcode(fn_sym);
             if (mov_op && moving_fn_opcode(hfn) == mov_op) {
-                ray_op_t* wop = compile_expr_dag(g, elems[1]);
-                int64_t window = 0;
-                /* a boolean window is the builtin's type error (#1796):
-                 * leave it to the builtin rather than lower it as 1 */
-                if (!const_op_i64(g, wop, &window) || window < 1 || const_op_is_bool(g, wop))
-                    return NULL;
-                ray_op_t* arg = compile_expr_dag(g, elems[2]);
-                if (!arg) return NULL;
-                switch (mov_op) {
-                    case OP_MSUM:   return ray_msum_op(g, arg, window);
-                    case OP_MAVG:   return ray_mavg_op(g, arg, window);
-                    case OP_MMIN:   return ray_mmin_op(g, arg, window);
-                    case OP_MMAX:   return ray_mmax_op(g, arg, window);
-                    case OP_MCOUNT: return ray_mcount_op(g, arg, window);
-                    case OP_MVAR:   return ray_mvar_op(g, arg, window);
-                    case OP_MDEV:   return ray_mdev_op(g, arg, window);
-                    default: return NULL;
-                }
+                return compile_dag_moving(g, elems, mov_op);
             }
             dag_binary_ctor ctor = be ? be->ctor : NULL;
             if (ctor)
@@ -49920,6 +49948,20 @@ enum { QUERY_INLINE_FRAME = 0 };
 enum { QUERY_INLINE_FRAME = 4 << 10 };
 #endif
 enum { QUERY_INLINE_LEVELS = 25 };   /* query_walk_impl's depth > 24 */
+/* A level of the evaluator (eval_impl's frame and ray_eval's), which reads
+ * an effect-free output of a select with an effect per row, after the
+ * effect ran (ray_select_body).  Planning it first shows that only while
+ * a level of the planner is the larger, as in an optimized build: under
+ * clang ASan at -O0 a level of the evaluator takes 16 KB on arm64 and
+ * 7.9 KB on x86-64, against the planner's 12.3 and 5.7 KB (#3532); 2.4 KB
+ * under gcc's and 2.6 KB without a sanitizer, against 1.1 and 1.6 KB. */
+#if defined(RAY_STACK_SANITIZED)
+enum { QUERY_EVAL_FRAME = 16 << 10 };
+#elif defined(__OPTIMIZE__)
+enum { QUERY_EVAL_FRAME = 0 };
+#else
+enum { QUERY_EVAL_FRAME = 4 << 10 };
+#endif
 /* The stack a select `args` takes, below where it begins, before it plans
  * a part of itself or groups: two more passes for a grouped one. */
 static size_t query_select_lead(ray_t** args, int64_t n) {
@@ -50024,6 +50066,12 @@ static bool query_plan_parts(ray_t* e, ray_t* tbl, bool update, int nest, bool f
          * below the lead kept for the frames down to ray_select_body */
         size_t fit = QUERY_INLINE_FRAME ? ray_stack_left() / QUERY_INLINE_FRAME : SIZE_MAX;
         if (fit < QUERY_INLINE_LEVELS && ray_nests_deeper_than(e, fit > 1 ? (int64_t)fit - 1 : 0)) {
+            query_stack_spent();
+            return true;
+        }
+        /* and a select's evaluator, which reads it per row (#3532) */
+        size_t efit = QUERY_EVAL_FRAME ? (update ? SIZE_MAX : ray_stack_left() / QUERY_EVAL_FRAME) : SIZE_MAX;
+        if (efit < QUERY_MAX_NEST && ray_nests_deeper_than(e, efit > 1 ? (int64_t)efit - 1 : 0)) {
             query_stack_spent();
             return true;
         }
