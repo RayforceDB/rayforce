@@ -14479,7 +14479,15 @@ static bool whole_verb_is_param(ray_t* params, int64_t sym) {
 enum { WV_MAX_NAMES = 32 };
 /* How deep the whole-verb walk and the one-value test read a helper's
  * forms: one limit, so a call the walk sends whole is never one whose
- * shape the test gave up on (a value spread over every row) */
+ * shape the test gave up on (a value spread over every row).  The query's
+ * own text the one-value test reads to the query's limit (QUERY_MAX_NEST,
+ * walk_short for this thread's stack), so a text nested past this bound
+ * keeps its one value (#3667): each of its forms is read once.  A body is
+ * read again at each call of its helper, so helpers calling helpers on
+ * every arm would take time exponential in their depth: a call from the
+ * query's text starts its body at level 0, and past this bound a body is
+ * taken to give rows, the helper called per row (one row per input row
+ * where its value is one: a known limit). */
 enum { WV_MAX_DEPTH = 64 };
 struct wv_scope_s {
     ray_t*  params;
@@ -15817,7 +15825,9 @@ static bool hr_lambda_one_value(ray_t* fnv, const wv_scope_t* lex, ray_t* lparam
             for (int kk = 0; kk < inner.n; kk++)
                 if (inner.names[kk] == ps) { inner.fnv[kk] = fv; inner.fnsc[kk] = fl; }
     }
-    return hr_stmts_one_value(lbody, nlbody, tbl, &inner, depth);
+    /* a helper the query's text calls: its body has the whole budget
+     * (WV_MAX_DEPTH), however deep the call */
+    return hr_stmts_one_value(lbody, nlbody, tbl, &inner, sc ? depth : 0);
 }
 
 /* The statements `sts` of a body (or the forms of a `do` in one): one value
@@ -16014,7 +16024,9 @@ static int hr_hof_one_value(ray_t* e, ray_t* fn, ray_t* tbl, const wv_scope_t* s
 }
 
 static bool helper_result_one_value(ray_t* e, ray_t* tbl, const wv_scope_t* sc, int depth) {
-    if (!e || depth > WV_MAX_DEPTH) return false;
+    /* the query's own text (no scope) to its limit; a helper's body, read
+     * again at each call, to WV_MAX_DEPTH (hr_lambda_one_value) */
+    if (!e || depth > (sc ? WV_MAX_DEPTH : QUERY_MAX_NEST)) return false;
     if ((depth & 3) == 3 && walk_short()) return false;
     if (e->type == -RAY_SYM) {
         if (e->attrs & ATTR_QUOTED) return true;

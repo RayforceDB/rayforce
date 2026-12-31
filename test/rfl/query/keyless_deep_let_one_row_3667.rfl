@@ -1,0 +1,43 @@
+;; #3667: a keyless select whose output nests a `let` and (+ 0 ...) 63 or
+;; more levels deep around an aggregate is one value, one row, as at 62
+;; levels and as without the `let`.  The planner's test of whether the
+;; output is one value stopped at 64 levels and read the rest as rows: the
+;; select gave one row per input row, [5 5 5 5].  By: w keeps a row a group.
+(set t (table [w v] (list [1 1 2 2] [10 20 30 40])))
+(set rep (fn [s n] (fold concat "" (take (list s) n))))
+(set wrap (fn [o c n e] (format "% % %" (rep o n) e (rep c n))))
+(set q (fn [e] (at (eval (parse (format "(select {r: % from: t})" e))) 'r)))
+(set qby (fn [e] (at (eval (parse (format "(select {r: % by: w from: t})" e))) 'r)))
+(set plus (fn [n e] (wrap "(+ 0 " ")" n e)))
+
+;; (let a (+ 0 ... (count v))) under (+ 1 ...)
+(q (format "(+ 1 (let a %))" (plus 62 "(count v)"))) -- [5]
+(q (format "(+ 1 (let a %))" (plus 63 "(count v)"))) -- [5]
+(q (format "(+ 1 (let a %))" (plus 64 "(count v)"))) -- [5]
+(q (format "(+ 1 (let a %))" (plus 100 "(count v)"))) -- [5]
+(qby (format "(+ 1 (let a %))" (plus 64 "(count v)"))) -- [3 3]
+(qby (format "(+ 1 (let a %))" (plus 100 "(count v)"))) -- [3 3]
+
+;; let and (+ 0 ...) alternating, 62 and 64 levels
+(q (format "(+ 1 %)" (wrap "(let a (+ 0 " "))" 31 "(count v)"))) -- [5]
+(q (format "(+ 1 %)" (wrap "(let a (+ 0 " "))" 32 "(count v)"))) -- [5]
+(qby (format "(+ 1 %)" (wrap "(let a (+ 0 " "))" 32 "(count v)"))) -- [3 3]
+
+;; (let q (+ 0 ... (sum v)))
+(q (format "(+ 1 (let q %))" (plus 62 "(sum v)"))) -- [101]
+(q (format "(+ 1 (let q %))" (plus 63 "(sum v)"))) -- [101]
+(q (format "(+ 1 (let q %))" (plus 64 "(sum v)"))) -- [101]
+(q (format "(+ 1 (let q %))" (plus 100 "(sum v)"))) -- [101]
+(qby (format "(+ 1 (let q %))" (plus 63 "(sum v)"))) -- [31 71]
+(qby (format "(+ 1 (let q %))" (plus 100 "(sum v)"))) -- [31 71]
+
+;; without a let, as before
+(q (format "(+ 1 %)" (plus 100 "(count v)"))) -- [5]
+
+;; a helper called from deep in the query's text reads its body whole
+(set cnt (fn [x] (count x)))
+(set inc (fn [x] (+ 1 x)))
+(q (format "(+ 1 (let a %))" (plus 80 "(cnt v)"))) -- [5]
+(q (format "(+ 1 (let a %))" (plus 80 "((fn [x] (count x)) v)"))) -- [5]
+(q (format "(inc %)" (plus 80 "(count v)"))) -- [5]
+(qby (format "(+ 1 (let a %))" (plus 80 "(cnt v)"))) -- [3 3]
