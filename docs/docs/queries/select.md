@@ -1306,6 +1306,17 @@ still make the range:
   function such as `sums`, and `by:`
   ([#3161](https://github.com/RayforceDB/rayforce/issues/3161)).
 
+A helper whose whole body is an `if`, called by name or written in place
+as a lambda, is reduced only in the arm its tests of aggregates take, as
+its direct call runs only that arm, even when that arm is an `if` of the
+rows: with `h` = `(fn [x] (if (> (max x) 0) (if (> x 1) (+ x x) x) (sum (til n))))`
+over `v` = `[1 2 3 4 5]`, `(select {r: (h v) from: t})` is `[1 4 6 8 10]`,
+`[6 8 10]` under `where: (> v 2)`, and the range is not made. Where the
+tests take the arm, it is made once. A test with no aggregate, such as a
+global or a written `true`, and the helper under a call, `(+ 1 (h v))`,
+still make it
+([#3629](https://github.com/RayforceDB/rayforce/issues/3629)).
+
 **Migration for filtered parted tables ([#3297](https://github.com/RayforceDB/rayforce/issues/3297)).**
 If `P` has rows but `where:` keeps none, a row arm such as `x` makes
 `(select {r: (if (> (max x) 3) x (sum (til A))) from: P where: (> x 9)})`

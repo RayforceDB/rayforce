@@ -6273,7 +6273,9 @@ static test_result_t test_eval_range_shared_once(void) {
                             "(set _Sn (fn [x] (if (> (count x) 0) x (sum (til _SK))))) "
                             "(set _S1 (fn [x] (if (> (max x) 3) [7] (avg (til _SK))))) "
                             "(set _Sb (fn [x] (if (> (max x) 3) [9007199254740993] (avg (til _SK))))) "
-                            "(set _Sp (fn [x] (if (< (sum (til _SK)) 0) x (sum (til _SK))))) 0)");
+                            "(set _Sp (fn [x] (if (< (sum (til _SK)) 0) x (sum (til _SK))))) "
+                            "(set _Sq (fn [x] (if (> (max x) 0) (if (> x 1) (+ x x) x) (sum (til _SK))))) "
+                            "(set _Sz (fn [x] (if (< (max x) 0) (if (> x 1) (+ x x) x) (sum (til _SK))))) 0)");
     TEST_ASSERT_FMT(t && !RAY_IS_ERR(t), "setup");
     ray_release(t);
     /* `q` the value, `want` it; `probes`, `tils`: the tests a helper's if
@@ -6307,8 +6309,17 @@ static test_result_t test_eval_range_shared_once(void) {
         { "(at (select {r: (_Se x) from: _SU where: (> x 9)}) 'r)", "(take [1] 0)", 0, 0 },
         { "(at (select {r: (_Sn x) from: _SU where: (> x 9)}) 'r)", "(take [1] 0)", 0, 0 },
         { "(at (select {r: (_Sw x) from: _SU where: (> x 9)}) 'r)", "(take [1] 0)", 0, 0 },
-        { "(at (select {r: (_Se x) from: _S0}) 'r)", "(take [1] 0)", 0, 1 },
+        { "(at (select {r: (_Se x) from: _S0}) 'r)", "(take [1] 0)", 0, 0 },
         { "(at (select {r: (_Sn x) from: _S0}) 'r)", "[120]", 0, 1 },
+        /* a helper's body that is an if, its taken arm an if of the rows:
+         * only that arm is reduced, the range in the other never made, by
+         * name, under where: or written in place (#3629); the range made
+         * once where its arm is taken */
+        { "(at (select {r: (_Sq x) from: _SU}) 'r)", "[1 4 6 8]", 0, 0 },
+        { "(at (select {r: (_Sq x) from: _SU where: (> x 2)}) 'r)", "[6 8]", 0, 0 },
+        { "(at (select {r: ((fn [x] (if (> (max x) 0) (if (> x 1) (+ x x) x) (sum (til _SK)))) x) from: _SU}) 'r)",
+          "[1 4 6 8]", 0, 0 },
+        { "(at (select {r: (_Sz x) from: _SU}) 'r)", "[120 120 120 120]", 0, 1 },
     };
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
         char q[512];
@@ -6326,7 +6337,7 @@ static test_result_t test_eval_range_shared_once(void) {
     }
     ray_t* drop = ray_eval_str("(do (set _SK 0) (set _ST 0) (set _SU 0) (set _SS 0) (set _S0 0) (set _Sh 0) "
                                "(set _Sv 0) (set _Sr 0) (set _Sw 0) (set _Sf 0) (set _Sa 0) (set _Sc 0) (set _Se 0) "
-                               "(set _Sn 0) (set _S1 0) (set _Sb 0) (set _Sp 0))");
+                               "(set _Sn 0) (set _S1 0) (set _Sb 0) (set _Sp 0) (set _Sq 0) (set _Sz 0))");
     if (drop && !RAY_IS_ERR(drop)) ray_release(drop);
     PASS();
 }

@@ -91517,10 +91517,19 @@ by_dict_done:
                         /* a helper's body written in place may bring in an
                          * aggregate of a source column it reads by name,
                          * such as an if's condition (#2142): reduced once
-                         * over the whole table, as written in place */
+                         * over the whole table, as written in place.  When
+                         * the body is itself an if, only the arm its one-
+                         * value conditions take is reduced, as the direct
+                         * call runs only that arm: a column-free aggregate
+                         * in another is left as written, never built
+                         * (prereduce_if_taken, #3629).  Under arithmetic
+                         * every arm is still reduced (if_taken_arm_2179). */
                         if (RAY_UNLIKELY(expanded != expr) && !whole_verb && !one_value && !if_cell &&
                             select_fallback_has_agg(expanded)) {
-                            select_fallback_prereduce_ctx_t pc2 = { .tbl = tbl, .output = SUM_OUTPUT };
+                            select_fallback_prereduce_ctx_t pc2 = {
+                                .tbl = tbl, .output = SUM_OUTPUT,
+                                .taken = expanded->type == RAY_LIST && expanded->len >= 3 &&
+                                         ray_is_cond_fn(walk_head_form(((ray_t**)ray_data(expanded))[0])) };
                             ray_t* r2 = select_fallback_prereduce(expanded, &pc2);
                             /* the body as written in place, unfolded, is kept
                              * for select_fallback_empty_col to read (#2134) */
