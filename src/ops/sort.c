@@ -2814,6 +2814,337 @@ static void radix_decode_into(void* dst, int8_t type, const uint64_t* sorted_key
     }
 }
 
+/* ---- Rank-then-compose (multi-key sorts whose composite overflows) ----
+ *
+ * A key is either written into the composite as it is (its value less its
+ * minimum, as the direct composite does) or replaced by its dense rank: a
+ * single-key sort of it, then a rank per row that grows where the sorted
+ * order sees the next distinct value.  Only as many keys are ranked as the
+ * 64 bits need, the widest first: each costs a full sort of its own. */
+
+/* A key the composite may hold as it is: an integer-family value, whose null
+ * sentinel is its type's smallest value (first ascending, last descending, as
+ * the comparator's default places a null), or a SYM key through its lexical
+ * ranks.  A float key is always ranked: the comparator ties -0.0 with 0.0. */
+static inline bool rc_raw_type(int8_t t) {
+    return t == RAY_I64 || t == RAY_TIMESTAMP || t == RAY_I32 || t == RAY_DATE ||
+           t == RAY_TIME || t == RAY_I16 || t == RAY_BOOL || t == RAY_U8 ||
+           RAY_IS_SYM(t);
+}
+
+static inline int64_t rc_raw_val(ray_t* col, int64_t i, const ray_sym_rank_t* sr) {
+    if (sr)
+        return (int64_t)ray_sym_rank_of(sr, (uint32_t)ray_read_sym(ray_data(col), i,
+                                                                    col->type, col->attrs));
+    switch (col->type) {
+    case RAY_I64: case RAY_TIMESTAMP:
+        return ((const int64_t*)ray_data(col))[i];
+    case RAY_I32: case RAY_DATE: case RAY_TIME:
+        return (int64_t)((const int32_t*)ray_data(col))[i];
+    case RAY_I16:
+        return (int64_t)((const int16_t*)ray_data(col))[i];
+    default:   /* RAY_BOOL, RAY_U8 */
+        return (int64_t)((const uint8_t*)ray_data(col))[i];
+    }
+}
+
+/* One key's sorted rows, by tasks of `chunk` sorted positions (a multiple
+ * of 64, so each task owns whole words of the run-start bitmap): the scan
+ * marks where a new value starts (the comparator's ties: nulls placed by
+ * nf, -0.0 tied with 0.0, as the merge sort over the same key would) and
+ * measures the runs of equal values; the fill writes each row's dense rank
+ * from the starts before it. */
+typedef struct {
+    const sort_cmp_ctx_t* cmp;
+    const int64_t*        sorted;
+    int64_t               n;
+    int64_t               chunk;
+    uint64_t*             starts;   /* bit i: sorted position i starts a run */
+    int64_t*              steps;    /* per task: run starts after position 0 */
+    int64_t*              first;    /* per task: its first run start, -1: none */
+    int64_t*              last;     /* per task: its last run start */
+    int64_t*              gap;      /* per task: its longest run between two of its starts */
+    uint32_t*             rank;     /* fill: out, by row */
+} rc_dense_ctx_t;
+
+static void rc_dense_scan_fn(void* arg, uint32_t wid, int64_t t, int64_t end) {
+    (void)wid; (void)end;
+    rc_dense_ctx_t* c = (rc_dense_ctx_t*)arg;
+    int64_t lo = t * c->chunk, hi = lo + c->chunk;
+    if (hi > c->n) hi = c->n;
+    int64_t steps = 0, first = -1, last = -1, gap = 0;
+    for (int64_t w = lo >> 6; w < (hi + 63) >> 6; w++) c->starts[w] = 0;
+    for (int64_t i = lo; i < hi; i++) {
+        if (i > 0 && sort_cmp(c->cmp, c->sorted[i - 1], c->sorted[i]) == 0) continue;
+        if (i > 0) steps++;
+        c->starts[i >> 6] |= 1ULL << (i & 63);
+        if (first < 0) first = i;
+        else if (i - last > gap) gap = i - last;
+        last = i;
+    }
+    c->steps[t] = steps;
+    c->first[t] = first;
+    c->last[t] = last;
+    c->gap[t] = gap;
+}
+
+static void rc_dense_fill_fn(void* arg, uint32_t wid, int64_t t, int64_t end) {
+    (void)wid; (void)end;
+    rc_dense_ctx_t* c = (rc_dense_ctx_t*)arg;
+    int64_t lo = t * c->chunk, hi = lo + c->chunk;
+    if (hi > c->n) hi = c->n;
+    uint32_t cur = (uint32_t)c->steps[t];   /* the starts before lo, past position 0 */
+    for (int64_t i = lo; i < hi; i++) {
+        if (i > 0 && (c->starts[i >> 6] >> (i & 63) & 1)) cur++;
+        c->rank[c->sorted[i]] = cur;
+    }
+}
+
+/* Runs of equal leading keys sorted by the other keys, then by row: tasks
+ * take the runs starting in their positions. */
+typedef struct {
+    const sort_cmp_ctx_t* cmp;      /* the keys after the leading one */
+    int64_t*              idx;      /* in/out: rows in leading-key order */
+    int64_t*              tmp;
+    const uint64_t*       starts;
+    int64_t               n;
+    int64_t               chunk;
+} rc_refine_ctx_t;
+
+static inline int rc_cmp_row(const sort_cmp_ctx_t* c, int64_t a, int64_t b) {
+    int r = sort_cmp(c, a, b);
+    return r ? r : (a > b) - (a < b);
+}
+
+static void rc_sort_run(const sort_cmp_ctx_t* c, int64_t* a, int64_t* tmp, int64_t m) {
+    if (m <= 16) {
+        for (int64_t i = 1; i < m; i++) {
+            int64_t x = a[i], j = i - 1;
+            while (j >= 0 && rc_cmp_row(c, a[j], x) > 0) { a[j + 1] = a[j]; j--; }
+            a[j + 1] = x;
+        }
+        return;
+    }
+    int64_t h = m / 2;
+    rc_sort_run(c, a, tmp, h);
+    rc_sort_run(c, a + h, tmp + h, m - h);
+    if (rc_cmp_row(c, a[h - 1], a[h]) < 0) return;
+    int64_t i = 0, j = h, k = 0;
+    while (i < h && j < m) tmp[k++] = rc_cmp_row(c, a[i], a[j]) < 0 ? a[i++] : a[j++];
+    while (i < h) tmp[k++] = a[i++];
+    while (j < m) tmp[k++] = a[j++];
+    memcpy(a, tmp, (size_t)m * sizeof(int64_t));
+}
+
+/* The first run start at or after position p (n: none). */
+static inline int64_t rc_next_start(const uint64_t* starts, int64_t p, int64_t n) {
+    if (p >= n) return n;
+    int64_t w = p >> 6;
+    uint64_t x = starts[w] & (~0ULL << (p & 63));
+    int64_t nw = (n + 63) >> 6;
+    while (!x) {
+        if (++w >= nw) return n;
+        x = starts[w];
+    }
+    int64_t q = (w << 6) + __builtin_ctzll(x);
+    return q < n ? q : n;
+}
+
+static void rc_refine_fn(void* arg, uint32_t wid, int64_t t, int64_t end) {
+    (void)wid; (void)end;
+    rc_refine_ctx_t* c = (rc_refine_ctx_t*)arg;
+    int64_t lo = t * c->chunk, hi = lo + c->chunk;
+    if (hi > c->n) hi = c->n;
+    int64_t p = rc_next_start(c->starts, lo, c->n);
+    while (p < hi) {
+        int64_t q = rc_next_start(c->starts, p + 1, c->n);
+        if (q - p > 1) rc_sort_run(c->cmp, c->idx + p, c->tmp + p, q - p);
+        p = q;
+    }
+}
+
+typedef struct {
+    ray_t* const*                cols;
+    uint32_t                     n_cols;
+    const uint32_t* const*       ranks;   /* per key: dense ranks by row, or NULL: as it is */
+    const ray_sym_rank_t* const* sym;     /* per key: SYM lexical ranks, or NULL */
+    const int64_t*               mins;
+    const uint64_t*              ranges;
+    const uint8_t*               descs;
+    const uint8_t*               shifts;
+    uint64_t*                    keys;    /* out */
+    int64_t*                     idx;     /* out: iota */
+} rc_compose_ctx_t;
+
+static void rc_compose_fn(void* arg, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    rc_compose_ctx_t* c = (rc_compose_ctx_t*)arg;
+    for (int64_t i = start; i < end; i++) {
+        uint64_t composite = 0;
+        for (uint32_t k = 0; k < c->n_cols; k++) {
+            uint64_t part;
+            if (c->ranks[k]) {
+                part = c->ranks[k][i];   /* already in the key's direction */
+            } else {
+                part = (uint64_t)rc_raw_val(c->cols[k], i, c->sym[k]) - (uint64_t)c->mins[k];
+                if (c->descs[k]) part = c->ranges[k] - part;
+            }
+            composite |= part << c->shifts[k];
+        }
+        c->keys[i] = composite;
+        c->idx[i] = i;
+    }
+}
+
+static inline uint8_t rc_bits(uint64_t range) {
+    uint8_t b = 1;
+    while (b < 64 && ((uint64_t)1 << b) <= range) b++;
+    return b;
+}
+
+static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
+                               uint32_t n_cols, int64_t nrows,
+                               uint64_t** sorted_keys_out, ray_t** keys_hdr_out,
+                               const ray_sym_rank_t* const* prepared_ranks);
+
+/* One key sorted alone in direction `desc`, its runs of equal values
+ * scanned (rc_dense_scan_fn).  rc_key_ranks then gives its dense ranks by
+ * row; rc_key_free releases both. */
+typedef struct {
+    ray_t*    sk;        /* I64 rows in key order */
+    ray_t*    buf_hdr;   /* starts bitmap + per-task arrays */
+    uint64_t* starts;
+    int64_t*  steps;
+    uint32_t  n_tasks;
+    int64_t   chunk;
+    int64_t   runs;      /* distinct values */
+    int64_t   max_run;
+    ray_t*    col_arg[1];
+    uint8_t   desc_arg[1];
+    uint8_t   nf_arg[1];
+} rc_key_t;
+
+static void rc_key_free(rc_key_t* k) {
+    if (k->sk) ray_release(k->sk);
+    scratch_free(k->buf_hdr);
+    k->sk = NULL; k->buf_hdr = NULL;
+}
+
+/* False on OOM or a cancel (nothing left to free). */
+static bool rc_key_sort(rc_key_t* k, ray_t* col, uint8_t desc, uint8_t nf,
+                        int64_t nrows, ray_pool_t* pool) {
+    memset(k, 0, sizeof(*k));
+    k->col_arg[0] = col; k->desc_arg[0] = desc; k->nf_arg[0] = nf;
+    ray_t* sk = sort_indices_ex(k->col_arg, k->desc_arg, k->nf_arg, 1, nrows, NULL, NULL, NULL);
+    if (!sk || RAY_IS_ERR(sk)) {
+        if (sk) ray_error_free(sk);   /* a cancel or oom: the outer sort answers its own */
+        return false;
+    }
+    k->sk = sk;
+    uint32_t n_tasks = (pool && nrows >= SMALL_POOL_THRESHOLD)
+                       ? ray_pool_total_workers(pool) : 1;
+    if (n_tasks < 1) n_tasks = 1;
+    int64_t chunk = ((nrows + n_tasks - 1) / n_tasks + 63) & ~(int64_t)63;
+    n_tasks = (uint32_t)((nrows + chunk - 1) / chunk);
+    int64_t words = (nrows + 63) >> 6;
+    k->starts = (uint64_t*)scratch_alloc(&k->buf_hdr,
+                    (size_t)words * sizeof(uint64_t) + (size_t)n_tasks * 4 * sizeof(int64_t));
+    if (!k->starts) { rc_key_free(k); return false; }
+    k->steps = (int64_t*)(k->starts + words);
+    int64_t* first = k->steps + n_tasks;
+    int64_t* last = first + n_tasks;
+    int64_t* gap = last + n_tasks;
+    k->n_tasks = n_tasks;
+    k->chunk = chunk;
+    sort_cmp_ctx_t cctx = {
+        .vecs = k->col_arg, .desc = k->desc_arg, .nulls_first = k->nf_arg, .n_sort = 1,
+    };
+    rc_dense_ctx_t dc = {
+        .cmp = &cctx, .sorted = (const int64_t*)ray_data(sk), .n = nrows,
+        .chunk = chunk, .starts = k->starts, .steps = k->steps,
+        .first = first, .last = last, .gap = gap,
+    };
+    symrank_tasks(pool, rc_dense_scan_fn, &dc, n_tasks);
+    if (n_tasks > 1 && pool_cancelled(pool)) { rc_key_free(k); return false; }
+    /* steps become the starts before each task; runs measured across tasks */
+    int64_t total = 0, prev = 0, max_run = 0;
+    for (uint32_t t = 0; t < n_tasks; t++) {
+        int64_t c = k->steps[t];
+        k->steps[t] = total;
+        total += c;
+        if (first[t] >= 0) {
+            if (first[t] - prev > max_run) max_run = first[t] - prev;
+            if (gap[t] > max_run) max_run = gap[t];
+            prev = last[t];
+        }
+    }
+    if (nrows - prev > max_run) max_run = nrows - prev;
+    k->runs = total + 1;
+    k->max_run = max_run;
+    return true;
+}
+
+/* Dense ranks by row (0 for the key's first value); the caller
+ * scratch_free()s *hdr_out.  NULL on OOM or a cancel. */
+static uint32_t* rc_key_ranks(rc_key_t* k, int64_t nrows, ray_pool_t* pool, ray_t** hdr_out) {
+    uint32_t* r = (uint32_t*)scratch_alloc(hdr_out, (size_t)nrows * sizeof(uint32_t));
+    if (!r) return NULL;
+    rc_dense_ctx_t dc = {
+        .sorted = (const int64_t*)ray_data(k->sk), .n = nrows, .chunk = k->chunk,
+        .starts = k->starts, .steps = k->steps, .rank = r,
+    };
+    symrank_tasks(pool, rc_dense_fill_fn, &dc, k->n_tasks);
+    if (k->n_tasks > 1 && pool_cancelled(pool)) {
+        scratch_free(*hdr_out); *hdr_out = NULL;
+        return NULL;
+    }
+    return r;
+}
+
+/* Rows in the order of every key, from the leading key's sort: each run of
+ * equal leading keys sorted by the other keys, ties by row.  Writes `out`.
+ * False on OOM or a cancel. */
+static bool rc_refine_runs(rc_key_t* k, ray_t** cols, uint8_t* descs, uint8_t* nulls_first,
+                           uint32_t n_cols, int64_t nrows, ray_pool_t* pool, int64_t* out) {
+    ray_t* tmp_hdr = NULL;
+    int64_t* tmp = (int64_t*)scratch_alloc(&tmp_hdr, (size_t)nrows * sizeof(int64_t));
+    if (!tmp) return false;
+    memcpy(out, ray_data(k->sk), (size_t)nrows * sizeof(int64_t));
+    sort_cmp_ctx_t rest = {
+        .vecs = cols + 1, .desc = descs ? descs + 1 : NULL,
+        .nulls_first = nulls_first ? nulls_first + 1 : NULL, .n_sort = n_cols - 1,
+    };
+    rc_refine_ctx_t rc = {
+        .cmp = &rest, .idx = out, .tmp = tmp, .starts = k->starts,
+        .n = nrows, .chunk = k->chunk,
+    };
+    symrank_tasks(pool, rc_refine_fn, &rc, k->n_tasks);
+    scratch_free(tmp_hdr);
+    return !(k->n_tasks > 1 && pool_cancelled(pool));
+}
+
+/* Refining runs pays a comparison sort per run, one task each: taken while
+ * the longest run stays within a small share of the rows. */
+static inline bool rc_refine_ok(const rc_key_t* k, int64_t nrows) {
+    int64_t lim = nrows / ((int64_t)k->n_tasks * 8);
+    if (lim < 65536) lim = 65536;
+    return k->max_run <= lim;
+}
+
+/* Dense ranks by row of one key in direction `desc` (0 for its first
+ * value), from a single-key sort of it; *top_out = the largest rank.  The
+ * caller scratch_free()s *hdr_out.  NULL on OOM or a cancel. */
+static uint32_t* rc_rank_key(ray_t* col, uint8_t desc, uint8_t nf, int64_t nrows,
+                             ray_pool_t* pool, ray_t** hdr_out, uint32_t* top_out) {
+    *hdr_out = NULL;
+    rc_key_t k;
+    if (!rc_key_sort(&k, col, desc, nf, nrows, pool)) return NULL;
+    uint32_t* r = rc_key_ranks(&k, nrows, pool, hdr_out);
+    *top_out = (uint32_t)(k.runs - 1);
+    rc_key_free(&k);
+    return r;
+}
+
 /* Sort columns and return index array (extended: optionally returns sorted keys).
  * cols:        array of n_cols vectors (sort keys, most significant first)
  * descs:       array of n_cols flags (0=asc, 1=desc), or NULL for all-asc
@@ -3265,163 +3596,178 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
 
                 if (total_bits > 64) {
                     fits = false;
-                    /* --- Rank-then-compose fallback ---
-                     * The composite bit budget overflows because at least
-                     * one key has a value range that doesn't fit (typical:
-                     * F64 columns whose sign-flipped IEEE-754 encoding
-                     * spans most of the 64-bit space).  Fall back to a
-                     * rank-encoded composite: for each key, run a single-
-                     * key sort to produce a dense rank in [0..K_k), then
-                     * compose the ranks.  Bits per key shrinks from
-                     * "data range" to "ceil(log2 distinct_count)", which
-                     * always fits for n_cols * ceil(log2 nrows) <= 64. */
-                    ray_t* rank_buf_hdr;
-                    size_t rank_off_ranks = (size_t)n_cols * sizeof(ray_t*);
-                    size_t rank_off_max = rank_off_ranks
-                                          + (size_t)n_cols * sizeof(uint32_t*);
-                    size_t rank_buf_bytes = rank_off_max
-                                            + (size_t)n_cols * sizeof(uint32_t);
-                    uint8_t* rank_buf = (uint8_t*)scratch_calloc(&rank_buf_hdr,
-                                                                  rank_buf_bytes);
-                    bool rank_ok = rank_buf != NULL;
-                    ray_t** rank_hdrs = (ray_t**)rank_buf;
-                    uint32_t** ranks = (uint32_t**)(rank_buf + rank_off_ranks);
-                    uint32_t* rank_max = (uint32_t*)(rank_buf + rank_off_max);
-                    for (uint32_t k = 0; k < n_cols && rank_ok; k++) {
-                        uint8_t kdesc = descs ? descs[k] : 0;
-                        uint8_t knf   = nulls_first ? nulls_first[k]
-                                                    : sort_nulls_first(kdesc);
-                        ray_t* col_arg[1] = { cols[k] };
-                        uint8_t desc_arg[1] = { kdesc };
-                        uint8_t nf_arg[1]   = { knf };
+                    /* --- Rank-then-compose ---
+                     * The composite overflows: at least one key's value
+                     * range does not fit (typical: a 64-bit id, or an F64
+                     * key whose sign-flipped encoding spans most of the
+                     * space).  The widest keys are replaced by their dense
+                     * ranks (rc_rank_key) until the composite fits; a dense
+                     * rank needs ceil(log2 distinct) bits.  Float, string
+                     * and guid keys are always ranked; SYM keys are dense
+                     * lexical ranks already.  Ranked keys carry their own
+                     * direction; the others are encoded as the direct
+                     * composite encodes them. */
+                    size_t rc_bytes = (size_t)n_cols * (2 * sizeof(ray_t*) + sizeof(uint32_t*)
+                                      + sizeof(ray_sym_rank_t*) + sizeof(int64_t)
+                                      + sizeof(uint64_t) + 4);
+                    ray_t* rc_hdr = NULL;
+                    char* rc_buf = (char*)scratch_calloc(&rc_hdr, rc_bytes);
+                    bool rank_ok = rc_buf != NULL;
+                    ray_t** rank_hdrs = (ray_t**)rc_buf;
+                    uint32_t** ranks = (uint32_t**)(rank_hdrs + n_cols);
+                    const ray_sym_rank_t** rsym = (const ray_sym_rank_t**)(ranks + n_cols);
+                    int64_t* rmin = (int64_t*)(rsym + n_cols);
+                    uint64_t* rrange = (uint64_t*)(rmin + n_cols);
+                    uint8_t* rbits = (uint8_t*)(rrange + n_cols);
+                    uint8_t* rdesc = rbits + n_cols;
+                    uint8_t* rshift = rdesc + n_cols;
+                    uint8_t* rmust = rshift + n_cols;   /* 1: ranked whatever the width */
+                    uint32_t rtotal = 0;
+                    for (uint32_t k = 0; rank_ok && k < n_cols; k++) {
+                        rdesc[k] = descs ? descs[k] : 0;
+                        bool nf_default = !nulls_first ||
+                                          nulls_first[k] == sort_nulls_first(rdesc[k]);
                         if (enum_ranks[k]) {
-                            /* A SYM key's lexical ranks are already dense
-                             * over the ids it holds: no sub-sort, and no
-                             * string compare per row pair. */
-                            const ray_sym_rank_t* sr = enum_ranks[k];
-                            uint32_t* r = (uint32_t*)scratch_alloc(&rank_hdrs[k],
-                                              (size_t)nrows * sizeof(uint32_t));
-                            if (!r) { rank_ok = false; break; }
-                            ranks[k] = r;
-                            const void* sd = ray_data(cols[k]);
-                            uint8_t sa = cols[k]->attrs;
-                            uint32_t top = sr->n ? sr->n - 1 : 0;
-                            for (int64_t i = 0; i < nrows; i++) {
-                                uint32_t v = ray_sym_rank_of(sr,
-                                    (uint32_t)ray_read_sym(sd, i, cols[k]->type, sa));
-                                r[i] = kdesc ? top - v : v;
-                            }
-                            rank_max[k] = top;
-                            continue;
+                            rsym[k] = enum_ranks[k];
+                            rrange[k] = enum_ranks[k]->n ? enum_ranks[k]->n - 1 : 0;
+                        } else if (!has_wide_key && nf_default &&
+                                   rc_raw_type(cols[k]->type)) {
+                            rmin[k] = mins[k];
+                            rrange[k] = (uint64_t)maxs[k] - (uint64_t)mins[k];
+                        } else {
+                            rmust[k] = 1;
+                            rrange[k] = UINT64_MAX;
                         }
-                        ray_t* sk_idx = sort_indices_ex(col_arg, desc_arg,
-                                                         nf_arg, 1, nrows,
-                                                         NULL, NULL,
-                                                         enum_ranks + k);
-                        if (!sk_idx || RAY_IS_ERR(sk_idx)) {
-                            if (sk_idx) ray_error_free(sk_idx);   /* a cancel or oom: the outer sort answers its own */
-                            rank_ok = false;
-                            break;
-                        }
-                        int64_t* sk_idx_data = (int64_t*)ray_data(sk_idx);
-                        uint32_t* r = (uint32_t*)scratch_alloc(&rank_hdrs[k],
-                                          (size_t)nrows * sizeof(uint32_t));
-                        if (!r) { ray_release(sk_idx); rank_ok = false; break; }
-                        ranks[k] = r;
-                        /* Dense-rank tie detection must use the same null
-                         * ordering as the sub-sort so that null/non-null
-                         * pairs aren't treated as ties (and so that two
-                         * nulls do collapse to the same rank). */
-                        sort_cmp_ctx_t cctx = {
-                            .vecs = col_arg, .desc = desc_arg,
-                            .nulls_first = nf_arg, .n_sort = 1,
-                        };
-                        uint32_t cur = 0;
-                        r[sk_idx_data[0]] = 0;
-                        for (int64_t i = 1; i < nrows; i++) {
-                            if (sort_cmp(&cctx, sk_idx_data[i-1], sk_idx_data[i]) != 0)
-                                cur++;
-                            r[sk_idx_data[i]] = cur;
-                        }
-                        rank_max[k] = cur;
-                        ray_release(sk_idx);
+                        rbits[k] = rc_bits(rrange[k]);
+                        rtotal += rbits[k];
                     }
-                    if (rank_ok) {
-                        ray_t* rank_bits_hdr;
-                        uint8_t* rank_bits = (uint8_t*)scratch_alloc(&rank_bits_hdr,
-                                                                      n_cols);
-                      if (rank_bits) {
-                        /* Accumulate in a wider type: up to 16 keys * 63
-                         * bits each = 1008, which would wrap a uint8_t. */
-                        uint16_t rank_total = 0;
-                        for (uint32_t k = 0; k < n_cols; k++) {
-                            uint8_t b = 1;
-                            while (((uint64_t)1 << b) <= rank_max[k] && b < 64) b++;
-                            rank_bits[k] = b;
-                            rank_total = (uint16_t)(rank_total + b);
-                        }
-                        if (rank_total <= 64) {
-                            ray_t* rshift_hdr;
-                            uint8_t* rshift = (uint8_t*)scratch_alloc(&rshift_hdr,
-                                                                       n_cols);
-                          if (rshift) {
-                            uint16_t accum = 0;
-                            for (int k = n_cols - 1; k >= 0; k--) {
-                                rshift[k] = (uint8_t)accum;
-                                accum = (uint16_t)(accum + rank_bits[k]);
-                            }
-                            uint8_t rcomp_nbytes = (uint8_t)((rank_total + 7) / 8);
-                            if (rcomp_nbytes < 1) rcomp_nbytes = 1;
-                            ray_pool_t* rk_pool =
-                                (nrows >= SMALL_POOL_THRESHOLD) ? pool : NULL;
-                            ray_t* rkeys_hdr;
-                            uint64_t* rkeys = (uint64_t*)scratch_alloc(&rkeys_hdr,
-                                                  (size_t)nrows * sizeof(uint64_t));
-                            if (rkeys) {
-                                for (int64_t i = 0; i < nrows; i++) {
-                                    uint64_t composite = 0;
-                                    for (uint32_t k = 0; k < n_cols; k++)
-                                        composite |= ((uint64_t)ranks[k][i]) << rshift[k];
-                                    rkeys[i] = composite;
-                                    indices[i] = i;
-                                }
-                                iota_done = true;
-                                if (nrows <= RADIX_SORT_THRESHOLD) {
-                                    key_introsort(rkeys, indices, nrows);
+                    /* A leading key that is ranked anyway (it must be, or it
+                     * is the widest) is sorted alone first.  When its runs
+                     * of equal values are short -- a high-cardinality id --
+                     * sorting each run by the other keys finishes the sort:
+                     * no other key is ranked and no composite sorted.  Else
+                     * its dense ranks go into the composite. */
+                    bool refined = false;
+                    bool lead = rank_ok && n_cols > 1 && !rsym[0] &&
+                                (rmust[0] || rtotal > 64);
+                    /* (a SYM key after it would be compared through its
+                     * strings: the composite takes its ranks instead).  A
+                     * leading key of 48 bits or more counts as wide: an id
+                     * or a timestamp. */
+                    bool widest = true;
+                    for (uint32_t k = 1; lead && k < n_cols; k++) {
+                        if (rsym[k]) lead = false;
+                        if (rbits[k] > rbits[0]) widest = false;
+                    }
+                    if (lead && !rmust[0] && !widest && rbits[0] < 48) lead = false;
+                    if (lead) {
+                        rc_key_t lk;
+                        uint8_t knf = nulls_first ? nulls_first[0]
+                                                  : sort_nulls_first(rdesc[0]);
+                        if (!rc_key_sort(&lk, cols[0], rdesc[0], knf, nrows, pool)) {
+                            rank_ok = false;
+                        } else {
+                            if (rc_refine_ok(&lk, nrows)) {
+                                refined = rc_refine_runs(&lk, cols, descs, nulls_first,
+                                                         n_cols, nrows, pool, indices);
+                                if (refined) {
                                     sorted_idx = indices;
+                                    iota_done = true;
                                     radix_done = true;
                                 } else {
-                                    ray_t *rktmp_hdr, *ritmp_hdr;
-                                    uint64_t* rktmp = (uint64_t*)scratch_alloc(&rktmp_hdr,
-                                                          (size_t)nrows * sizeof(uint64_t));
-                                    int64_t* ritmp = (int64_t*)scratch_alloc(&ritmp_hdr,
-                                                         (size_t)nrows * sizeof(int64_t));
-                                    if (rktmp && ritmp) {
-                                        sorted_idx = msd_radix_sort_run(
-                                            rk_pool, rkeys, indices,
-                                            rktmp, ritmp, nrows, rcomp_nbytes, NULL);
-                                        radix_done = (sorted_idx != NULL);
-                                    }
-                                    if (rktmp_hdr) scratch_free(rktmp_hdr);
-                                    if (sorted_idx != ritmp) {
-                                        if (ritmp_hdr) scratch_free(ritmp_hdr);
-                                    } else {
-                                        radix_itmp_hdr = ritmp_hdr;
-                                    }
+                                    rank_ok = false;
                                 }
-                                scratch_free(rkeys_hdr);
+                            } else {
+                                ranks[0] = rc_key_ranks(&lk, nrows, pool, &rank_hdrs[0]);
+                                if (!ranks[0]) rank_ok = false;
+                                else {
+                                    rtotal -= rbits[0];
+                                    rbits[0] = rc_bits((uint64_t)(lk.runs - 1));
+                                    rtotal += rbits[0];
+                                }
                             }
-                          } /* if (rshift) */
-                            scratch_free(rshift_hdr);
+                            rc_key_free(&lk);
                         }
-                      } /* if (rank_bits) */
-                        scratch_free(rank_bits_hdr);
                     }
-                    if (rank_buf) {
+                    /* The keys that must be ranked, then the widest of the
+                     * others while the composite overflows. */
+                    for (;;) {
+                        if (!rank_ok || refined) break;
+                        int64_t pick = -1;
+                        for (uint32_t k = 0; k < n_cols && pick < 0; k++)
+                            if (rmust[k] && !ranks[k]) pick = k;
+                        if (pick < 0 && rtotal > 64)
+                            for (uint32_t k = 0; k < n_cols; k++)
+                                if (!ranks[k] && !rsym[k] &&
+                                    (pick < 0 || rbits[k] > rbits[pick]))
+                                    pick = k;
+                        if (pick < 0) break;
+                        uint8_t knf = nulls_first ? nulls_first[pick]
+                                                  : sort_nulls_first(rdesc[pick]);
+                        uint32_t top = 0;
+                        ranks[pick] = rc_rank_key(cols[pick], rdesc[pick], knf, nrows,
+                                                  pool, &rank_hdrs[pick], &top);
+                        if (!ranks[pick]) { rank_ok = false; break; }
+                        rtotal -= rbits[pick];
+                        rbits[pick] = rc_bits(top);
+                        rtotal += rbits[pick];
+                    }
+                    if (!refined && rank_ok && rtotal <= 64) {
+                        uint16_t accum = 0;
+                        for (int k = (int)n_cols - 1; k >= 0; k--) {
+                            rshift[k] = (uint8_t)accum;
+                            accum = (uint16_t)(accum + rbits[k]);
+                        }
+                        uint8_t rcomp_nbytes = (uint8_t)((rtotal + 7) / 8);
+                        if (rcomp_nbytes < 1) rcomp_nbytes = 1;
+                        ray_pool_t* rk_pool =
+                            (nrows >= SMALL_POOL_THRESHOLD) ? pool : NULL;
+                        ray_t* rkeys_hdr;
+                        uint64_t* rkeys = (uint64_t*)scratch_alloc(&rkeys_hdr,
+                                              (size_t)nrows * sizeof(uint64_t));
+                        if (rkeys) {
+                            rc_compose_ctx_t cc = {
+                                .cols = cols, .n_cols = n_cols,
+                                .ranks = (const uint32_t* const*)ranks, .sym = rsym,
+                                .mins = rmin, .ranges = rrange, .descs = rdesc,
+                                .shifts = rshift, .keys = rkeys, .idx = indices,
+                            };
+                            if (rk_pool)
+                                ray_pool_dispatch(rk_pool, rc_compose_fn, &cc, nrows);
+                            else
+                                rc_compose_fn(&cc, 0, 0, nrows);
+                            iota_done = true;
+                            if (nrows <= RADIX_SORT_THRESHOLD) {
+                                key_introsort(rkeys, indices, nrows);
+                                sorted_idx = indices;
+                                radix_done = true;
+                            } else {
+                                ray_t *rktmp_hdr, *ritmp_hdr;
+                                uint64_t* rktmp = (uint64_t*)scratch_alloc(&rktmp_hdr,
+                                                      (size_t)nrows * sizeof(uint64_t));
+                                int64_t* ritmp = (int64_t*)scratch_alloc(&ritmp_hdr,
+                                                     (size_t)nrows * sizeof(int64_t));
+                                if (rktmp && ritmp) {
+                                    sorted_idx = msd_radix_sort_run(
+                                        rk_pool, rkeys, indices,
+                                        rktmp, ritmp, nrows, rcomp_nbytes, NULL);
+                                    radix_done = (sorted_idx != NULL);
+                                }
+                                if (rktmp_hdr) scratch_free(rktmp_hdr);
+                                if (sorted_idx != ritmp) {
+                                    if (ritmp_hdr) scratch_free(ritmp_hdr);
+                                } else {
+                                    radix_itmp_hdr = ritmp_hdr;
+                                }
+                            }
+                            scratch_free(rkeys_hdr);
+                        }
+                    }
+                    if (rc_buf) {
                         for (uint32_t k = 0; k < n_cols; k++)
                             if (rank_hdrs[k]) scratch_free(rank_hdrs[k]);
                     }
-                    scratch_free(rank_buf_hdr);
+                    scratch_free(rc_hdr);
                 }
 
                 /* radix_encode_ctx_t (internal.h) carries fixed 16-key
