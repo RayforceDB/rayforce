@@ -1,0 +1,24 @@
+;; A scalar read by evaluated code belongs to its group, even in a bare aggregate.
+(set t (table [v w] (list [5 2 3 4] [1 1 2 3])))
+(set L (fn [] (last v)))
+(at (select {r: (max (eval (quote (first v)))) from: t by: w}) 'r) -- [5 3 4]
+(at (select {r: (max (eval (quote (L)))) from: t by: w}) 'r) -- [2 3 4]
+(at (select {r: (count (eval (quote (L)))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (sum (eval (quote (* 2 v)))) from: t by: w}) 'r) -- [14 6 8]
+
+(at (select {r: (sum (eval (quote (sum v)))) from: t by: w}) 'r) -- [14 3 4]
+(set ev eval)
+(set code (parse "(last v)"))
+(at (select {r: (avg (ev code)) from: t by: w}) 'r) -- [2.0 3.0 4.0]
+(at (select {r: (med (eval (parse "(first v)"))) from: t where: (< v 5) by: w}) 'r) -- [2.0 3.0 4.0]
+(at (select {r: (sum (+ v (ev code))) from: t by: w}) 'r) -- [11 6 8]
+(at (select {r: (+ 0 (sum (+ v (ev code)))) from: t by: w}) 'r) -- [11 6 8]
+(at (update {r: (sum (+ v (ev code))) from: t by: w}) 'r) -- [11 11 6 8]
+
+;; An atom contributes once per row, regardless of sibling outputs.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set H (fn [] (at v 0)))
+(at (select {r: (sum (eval (quote (H)))) from: t by: w}) 'r) -- [2 3 4]
+(at (select {r: (sum (eval (quote (H)))) k: 7 from: t by: w}) 'r) -- [2 3 4]
+(at (select {r: (sum (eval (quote (at v 0)))) from: t by: w}) 'r) -- [2 3 4]
+(at (select {r: (+ 0 (sum (eval (quote (H))))) from: t by: w}) 'r) -- [2 3 4]

@@ -16283,19 +16283,19 @@ static inline bool fn_is_list_or_type(const ray_t* fn) {
            (fn->type == RAY_UNARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_type_fn);
 }
 
-/* Does the expression `e` call a set verb -- except, sect, union -- by a
- * name still bound to it?  Its result keeps no row's position.  With
- * `one`, is `e` itself a call of list or type too. */
-static bool expr_calls_set_or_lambda_form(ray_t* e, bool one);
-static int64_t expr_calls_set_or_lambda_walk(ray_t* e, int64_t at, void* arg) {
-    (void)arg;
-    return expr_calls_set_or_lambda_form(e, at != 0);
+static bool agg_eval_needs_group(ray_t* x, ray_t* tbl);
+
+/* Does the aggregate input call a set verb, a generated lambda or eval
+ * of group-dependent code? With `one`, check the outer list or type too. */
+static bool agg_input_group_call_form(ray_t* e, ray_t* tbl, bool one);
+static int64_t agg_input_group_call_walk(ray_t* e, int64_t at, void* arg) {
+    return agg_input_group_call_form(e, arg, at != 0);
 }
-static bool expr_calls_set_or_lambda(ray_t* e, bool one) {
-    return RAY_UNLIKELY(form_shared(e)) ? form_once(e, NULL, one, expr_calls_set_or_lambda_walk, NULL) != 0
-                                        : expr_calls_set_or_lambda_form(e, one);
+static bool agg_input_group_call(ray_t* e, ray_t* tbl, bool one) {
+    return RAY_UNLIKELY(form_shared(e)) ? form_once(e, tbl, one, agg_input_group_call_walk, tbl) != 0
+                                        : agg_input_group_call_form(e, tbl, one);
 }
-static bool expr_calls_set_or_lambda_form(ray_t* e, bool one) {
+static bool agg_input_group_call_form(ray_t* e, ray_t* tbl, bool one) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return false;
     ray_t** es = (ray_t**)ray_data(e);
     /* A generated dotted alias call may return a member unrelated to
@@ -16310,8 +16310,9 @@ static bool expr_calls_set_or_lambda_form(ray_t* e, bool one) {
                 return true;
         } else if (one && fn && fn_is_list_or_type(fn)) return true;
     }
+    if (tbl && RAY_UNLIKELY(eval_call_head(e, tbl))) return agg_eval_needs_group(es[1], tbl);
     for (int64_t i = 0; i < e->len; i++)
-        if (expr_calls_set_or_lambda(es[i], false)) return true;
+        if (agg_input_group_call(es[i], tbl, false)) return true;
     return false;
 }
 
@@ -16334,7 +16335,7 @@ static _Thread_local bool g_hoist_nodo, g_hoist_nodo_next;
 
 /* True when an aggregate's input must be evaluated per group rather than
  * lowered as a row-aligned input: a constant collection (its length is
- * independent of the source rows; `collections` says the caller cares), or
+ * independent of the source rows; count and streaming care about it), or
  * a collection concat the compiler cannot lower.  A source column, or a
  * column expression free of concat and helper calls, needs no trial
  * compile — the planner asks this for every aggregate several times. */
@@ -16378,7 +16379,8 @@ static inline bool expr_calls_concat_any(ray_t* e, ray_t* tbl) {
     return e && e->type == RAY_LIST && e->len && expr_calls_concat(e, tbl);
 }
 
-static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, bool collections) {
+static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, uint16_t op, bool streaming) {
+    bool collections = streaming || op == OP_COUNT;
     if (!arg) return false;
     /* a do each group evaluates, its lets bound from the group's rows:
      * the argument per group, as the direct call (#2311) */
@@ -16401,9 +16403,11 @@ static bool agg_input_needs_group_eval(ray_t* arg, ray_t* tbl, bool collections)
              * result is no row-aligned input, so aggregate what it returns
              * within each group. */
             return true;
-        } else if (expr_calls_whole_col_verb(arg) || expr_calls_set_or_lambda(arg, collections) ||
+        } else if (expr_calls_whole_col_verb(arg) || agg_input_group_call(arg, op == OP_COUNT ? NULL : tbl, collections) ||
                    expr_reads_group_whole(arg, tbl) || expr_tests_rows_in_rows(arg, tbl)) {
-            /* `(rank v)`, `(asc v)`: a whole-column verb over the whole
+            /* Count needs only the shape of eval's result (#3256), checked
+             * separately by count_eval_needs_group.
+             * `(rank v)`, `(asc v)`: a whole-column verb over the whole
              * table, sliced by group, ranks or orders across the groups;
              * written in a grouped aggregate it sees its group's rows.  So
              * does a set verb, `(except s 'aa)`: its result is no value per
@@ -16468,17 +16472,17 @@ static int is_group_dag_agg_expr(ray_t* expr, ray_t* tbl) {
     uint16_t iop;
     ray_t* iarg;
     if (simplify_agg_idiom(expr, tbl, &iop, &iarg))
-        return !agg_input_needs_group_eval(iarg, tbl, iop == OP_COUNT);
+        return !agg_input_needs_group_eval(iarg, tbl, iop, false);
     /* The second input may also walk an earlier output (#2793). */
     if (expr->len == 3 && (op == OP_WAVG || op == OP_WSUM || op == OP_COV ||
                            op == OP_SCOV || op == OP_PEARSON_CORR) &&
-        elems[2]->type == RAY_LIST && agg_input_needs_group_eval(elems[2], tbl, false)) return 0;
+        elems[2]->type == RAY_LIST && agg_input_needs_group_eval(elems[2], tbl, op, false)) return 0;
     /* a later argument of wavg, wsum, cov, ... holding a do each group
      * evaluates: the aggregate per group, as for its first (#2311) */
     for (int64_t i = 2; !g_hoist_nodo && i < expr->len; i++)
         if (elems[i] && elems[i]->type == RAY_LIST && tbl && tbl->type == RAY_TABLE &&
             hoist_output_per_group(elems[i], tbl)) return 0;
-    return !agg_input_needs_group_eval(elems[1], tbl, op == OP_COUNT);
+    return !agg_input_needs_group_eval(elems[1], tbl, op, false);
 }
 
 static bool expr_literal_is_temporal(ray_t* expr) {
@@ -17287,8 +17291,9 @@ static int is_streaming_aggr_unary_call(ray_t* expr, ray_t* tbl) {
     /* str-join of a column is one text of the group's rows, not a value
      * per row to slice by group (#2120) */
     if (RAY_UNLIKELY(expr_has_str_join_call(elems[1], tbl, 0))) return 0;
-    return !agg_input_needs_group_eval(elems[1], tbl, true) &&
-           !(resolve_agg_opcode(elems[0]->i64) == OP_COUNT && count_eval_needs_group(elems[1], tbl));
+    uint16_t op = resolve_agg_opcode(elems[0]->i64);
+    return !agg_input_needs_group_eval(elems[1], tbl, op, true) &&
+           !(op == OP_COUNT && count_eval_needs_group(elems[1], tbl));
 }
 
 static int is_plain_count_expr(ray_t* expr, ray_t* tbl) {
@@ -17299,7 +17304,7 @@ static int is_plain_count_expr(ray_t* expr, ray_t* tbl) {
     if (!elems[0] || elems[0]->type != -RAY_SYM) return 0;
     if (resolve_agg_opcode(elems[0]->i64) != OP_COUNT) return 0;
     if (expr_contains_call_named(elems[1], "distinct", 8)) return 0;
-    return !agg_input_needs_group_eval(elems[1], tbl, true) && !count_eval_needs_group(elems[1], tbl);
+    return !agg_input_needs_group_eval(elems[1], tbl, OP_COUNT, true) && !count_eval_needs_group(elems[1], tbl);
 }
 
 /* NOTE: binary-aggregator gates (is_aggr_binary_call /
@@ -35646,7 +35651,7 @@ static ray_t* count_distinct_per_group_buf(ray_t* inner_expr, ray_t* tbl,
      * whole table its values would not line up with the groups' rows. */
     if (inner_expr && inner_expr->type == RAY_LIST && !(inner_expr->attrs & ATTR_QUOTED) &&
         !cd_operand_rowwise(inner_expr, tbl, 0) &&
-        ((expr_refs_row_column(inner_expr, tbl) && agg_input_needs_group_eval(inner_expr, tbl, false)) ||
+        ((expr_refs_row_column(inner_expr, tbl) && agg_input_needs_group_eval(inner_expr, tbl, 0, false)) ||
          (cd_operand_opaque(inner_expr, tbl, 0) && cd_args_read_column(inner_expr, tbl, 0)))) {
         ray_t* cexpr = cd_group_expr(inner_expr);
         if (RAY_IS_ERR(cexpr)) return cexpr;
@@ -75561,7 +75566,7 @@ static void eval_result_statement(eval_inv_t* w, ray_t* stmt, int depth) {
  * with each binding resolved in the scope of its initializer. A builtin
  * preserving rows can stream if its row operands also preserve them.
  * Actual row reads, including those by callbacks, are noted at execution. */
-static bool eval_result_needs_group(eval_inv_t* w, ray_t* text) {
+static bool eval_result_needs_group(eval_inv_t* w, ray_t* text, bool agg_input) {
     eval_inv_push(w, text);
     while (w->sp && !w->fail) {
         eval_inv_work_t item = w->stack[--w->sp];
@@ -75598,6 +75603,15 @@ static bool eval_result_needs_group(eval_inv_t* w, ray_t* text) {
             if (x->len != 2 || !eval_inv_first(w, (const char*)x + INV_NESTED_EVAL, 0)) return true;
             ray_t* code = eval_result_alias(w, xs[1], &w->scope);
             eval_inv_arg(w, eval_inv_code(w, code), item.use);
+            continue;
+        }
+        /* A scalar can broadcast within a group but first, last or at
+         * over the whole table cannot supply every group's value (#3537). */
+        if (agg_input) {
+            /* Concatenated vectors keep their existing row slicing (#3171).
+             * Check their operands for group-dependent values too. */
+            if (!hoist_fn_elementwise(fn) && !query_lead_fn_is(fn, (const void*)ray_concat_fn)) return true;
+            for (int64_t i = 1; i < x->len; i++) eval_inv_arg(w, xs[i], INV_OPERAND);
             continue;
         }
         /* A scalar reduction broadcasts even as an arithmetic operand.
@@ -75666,10 +75680,21 @@ static bool eval_result_needs_group(eval_inv_t* w, ray_t* text) {
     return w->fail;
 }
 
+/* Inspect the code without running it. Elementwise results such as
+ * (quote (* 2 v)) stream, as does code independent of the group's rows. */
+static bool agg_eval_needs_group(ray_t* x, ray_t* tbl) {
+    eval_inv_t w;
+    eval_inv_init(&w, tbl);
+    ray_t* text = eval_inv_code(&w, x);
+    bool group = w.fail || (eval_result_needs_group(&w, text, true) && eval_text_may_read_column(text, tbl));
+    eval_inv_free(&w);
+    return group;
+}
+
 static bool eval_group_result(ray_t* text, ray_t* tbl) {
     eval_inv_t w;
     eval_inv_init(&w, tbl);
-    bool group = eval_result_needs_group(&w, text);
+    bool group = eval_result_needs_group(&w, text, false);
     eval_inv_free(&w);
     return group;
 }
@@ -75680,7 +75705,7 @@ static bool eval_arg_group_classify(ray_t* x, ray_t* tbl, bool defer) {
     eval_inv_t w;
     eval_inv_init(&w, tbl);
     ray_t* text = eval_inv_code(&w, x);
-    bool group = w.fail ? defer && x && x->type == RAY_LIST : eval_result_needs_group(&w, text);
+    bool group = w.fail ? defer && x && x->type == RAY_LIST : eval_result_needs_group(&w, text, false);
     eval_inv_free(&w);
     return group;
 }
