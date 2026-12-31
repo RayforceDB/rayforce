@@ -27258,6 +27258,32 @@ static ray_t* closure_out_feed(int64_t gi, void* state) {
     return f->feeder(gi, f->fstate);
 }
 
+/* A closure output runs once over its columns, or once per group. Hook
+ * the whole group walk, not each group. A nested output saves the outer
+ * one, and an if inside a called lambda keeps direct-call semantics. */
+typedef struct { ray_t* tbl; int32_t depth; int rowif; } closure_if_t;
+static _Thread_local closure_if_t g_closure_if;
+
+static closure_if_t closure_if_begin(ray_t* tbl) {
+    closure_if_t saved = g_closure_if;
+    saved.rowif = ray_rowif_active;
+    ray_rowif_active = 0;
+    g_closure_if = (closure_if_t){ tbl, __VM->lambda_depth, 0 };
+    ray_cond_rowif_hook(true);
+    return saved;
+}
+
+static void closure_if_end(closure_if_t saved) {
+    ray_cond_rowif_hook(false);
+    g_closure_if = saved;
+    ray_rowif_active = saved.rowif;
+}
+
+bool ray_query_closure_if(void) {
+    return g_closure_if.tbl && g_closure_if.tbl == g_active_query_table &&
+           g_closure_if.depth == __VM->lambda_depth;
+}
+
 /* The marked output `m` over the groups: as written, once a group; with no
  * group nothing is called. */
 static __attribute__((noinline, cold)) ray_t* closure_out_groups(ray_t* m, ray_t* tbl, idx_feeder_fn feeder,
@@ -27270,9 +27296,11 @@ static __attribute__((noinline, cold)) ray_t* closure_out_groups(ray_t* m, ray_t
             return ray_error("domain", "select by: an output read before it has a value per group");
     }
     if (n_groups == 0) feeder = NULL;
+    closure_if_t saved = closure_if_begin(tbl);
     ray_t* r = !feeder ? ray_list_new(0)
              : vals->len > 2 ? nonagg_eval_per_group_impl(closure_out(m), tbl, closure_out_feed, &f, n_groups)
                              : nonagg_eval_per_group_impl(closure_out(m), tbl, feeder, fstate, n_groups);
+    closure_if_end(saved);
     if (vals->len > 1 && r && !RAY_IS_ERR(r)) {
         ray_t** cell = (ray_t**)ray_data(closure_out_val(f.box, 1));
         ray_retain(r);
@@ -30356,6 +30384,115 @@ static ray_t* rowif_known_widen(ray_t* r) {
     ray_release(r);
     return w ? w : ray_error("oom", NULL);
 }
+/* A closure output's `if` skipped an arm no row takes (#3573).  The direct
+ * call would have evaluated it and blended it in, typed by ray_if's
+ * promotion, so an arm whose number type is known without running it still
+ * promotes the value.  Nothing here evaluates, calls or materializes: a
+ * name is read as the evaluator resolves it (a local, a column, a global),
+ * a literal as written, an `if` by its conditions as the direct call tests
+ * them.  A text, temporal or other arm adds nothing.  Read once per `if`,
+ * only on the closure route.  0: nothing known. */
+static int8_t closure_skip_arm(ray_t* a, ray_t* tbl, int depth);
+static int8_t closure_skip_chain(ray_t** es, int64_t len, ray_t* tbl, int depth);
+static int8_t closure_num(int8_t t) { return t >= RAY_BOOL && t <= RAY_F64 ? t : 0; }
+static int8_t closure_join(int8_t k, int8_t t) {
+    if (!t) return k;
+    if (!k) return t;
+    int8_t o = ray_if_arm_promote(k, t);
+    return closure_num(o) ? o : k;
+}
+/* The value a name holds, as the evaluator resolves it; *col: a column
+ * of `tbl` of that type (no value read). */
+static ray_t* closure_name(ray_t* a, ray_t* tbl, int8_t* col) {
+    *col = 0;
+    ray_t* v = ray_env_peek_lexical_local(a->i64);
+    if (v) return v;
+    ray_col_meta_t m;
+    if (tbl && ray_table_col_meta(tbl, a->i64, &m)) { *col = m.type > 0 ? m.type : -1; return NULL; }
+    v = ray_env_get(a->i64);
+    return v && !RAY_IS_ERR(v) ? v : NULL;
+}
+/* How the direct call tests the condition `c`, unevaluated. */
+enum { CSKIP_UNKNOWN, CSKIP_TRUE, CSKIP_FALSE, CSKIP_ROWS };
+static int closure_skip_value_cond(ray_t* v) {
+    if (ray_is_vec(v) && v->type == RAY_BOOL) return CSKIP_ROWS;
+    return is_truthy(v) ? CSKIP_TRUE : CSKIP_FALSE;   /* any other value is tested whole */
+}
+static int closure_skip_cond(ray_t* c, ray_t* tbl) {
+    if (!c) return CSKIP_UNKNOWN;
+    if (c->type == -RAY_SYM && !(c->attrs & ATTR_QUOTED)) {
+        int8_t col;
+        ray_t* v = closure_name(c, tbl, &col);
+        if (col) return col == RAY_BOOL ? CSKIP_ROWS : CSKIP_TRUE;   /* a column is a vector */
+        return v ? closure_skip_value_cond(v) : CSKIP_UNKNOWN;
+    }
+    if (c->type == RAY_LIST)   /* computed: of the rows when it reads them (#3506) */
+        return !(c->attrs & ATTR_QUOTED) && expr_refs_row_column(c, tbl) ? CSKIP_ROWS : CSKIP_UNKNOWN;
+    if (ray_is_atom(c) || ray_is_vec(c)) return closure_skip_value_cond(c);
+    return CSKIP_UNKNOWN;
+}
+/* The builtin `if`, not a column, local or rebinding of that name. */
+static bool closure_skip_if_head(ray_t* e, ray_t* tbl) {
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || h->i64 != rowif_if_sym() ||
+        query_head_col_hides(tbl, h->i64) || ray_env_has_lexical_local(h->i64)) return false;
+    ray_t* fn = ray_env_get_head(h->i64);
+    return fn && fn->type == RAY_VARY && (fn->attrs & RAY_FN_SPECIAL_FORM) &&
+           ray_is_cond_fn((const void*)(uintptr_t)fn->i64);
+}
+static int8_t closure_skip_arm(ray_t* a, ray_t* tbl, int depth) {
+    if (!a) return 0;
+    if (a->type == RAY_LIST) {
+        if ((a->attrs & ATTR_QUOTED) || a->len < 3 || depth > 32 || walk_short() ||
+            !closure_skip_if_head(a, tbl)) return 0;
+        return closure_skip_chain((ray_t**)ray_data(a) + 1, a->len - 1, tbl, depth + 1);
+    }
+    if (a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED)) {
+        int8_t col;
+        ray_t* v = closure_name(a, tbl, &col);
+        if (col) return closure_num(col);
+        return !v ? 0 : closure_num(ray_is_atom(v) ? (int8_t)-v->type : ray_is_vec(v) ? v->type : 0);
+    }
+    if (ray_is_atom(a)) return closure_num((int8_t)-a->type);
+    return ray_is_vec(a) ? closure_num(a->type) : 0;
+}
+/* `(if c1 a1 c2 a2 ... else)` from c1: a true scalar condition gives its
+ * arm alone, a false one the rest, a vector one its arm joined with the
+ * rest (in the direct call's nesting order).  An unknown condition adds
+ * nothing past it; with no fallback the chain's value is the I64 0. */
+static int8_t closure_skip_chain(ray_t** es, int64_t len, ray_t* tbl, int depth) {
+    if (len == 1) return closure_skip_arm(es[0], tbl, depth);
+    if (len == 0) return RAY_I64;
+    switch (closure_skip_cond(es[0], tbl)) {
+    case CSKIP_TRUE:  return closure_skip_arm(es[1], tbl, depth);
+    case CSKIP_FALSE: return closure_skip_chain(es + 2, len - 2, tbl, depth);
+    case CSKIP_ROWS:
+        return closure_join(closure_skip_arm(es[1], tbl, depth),
+                            len > 2 ? closure_skip_chain(es + 2, len - 2, tbl, depth) : 0);
+    default: return 0;
+    }
+}
+/* The known type of the skipped arm `skipped[0]` (n == 1) or of the rest
+ * of a chain (n > 1), read where the direct call would evaluate it. */
+int8_t ray_query_closure_skip_type(ray_t** skipped, int64_t n) {
+    ray_t* tbl = g_active_query_table;
+    return n == 1 ? closure_skip_arm(*skipped, tbl, 0) : closure_skip_chain(skipped, n, tbl, 0);
+}
+/* `out`, the arm the rows took (one cell a row), promoted with `k` as
+ * ray_if would blend them; cast once, and only when the type changes. */
+ray_t* ray_query_closure_promote(ray_t* out, int8_t k) {
+    if (!k || RAY_IS_ERR(out) || !ray_is_vec(out) || !closure_num(out->type)) return out;
+    int8_t o = ray_if_arm_promote(out->type, k);
+    if (o == out->type || !closure_num(o)) return out;
+    const char* tn = ray_type_name(o);
+    ray_t* ts = ray_sym(ray_sym_intern(tn, strlen(tn)));
+    if (!ts || RAY_IS_ERR(ts)) { ray_release(out); return ts ? ts : ray_error("oom", NULL); }
+    ray_t* w = ray_cast_fn(ts, out);
+    ray_release(ts);
+    ray_release(out);
+    return w ? w : ray_error("oom", NULL);
+}
+
 /* The per-row pass's value `r` of the output `expr`: an `if` gives it the
  * float type of an arm no row took.  Once per pass, never per row. */
 static ray_t* rowif_known_out(ray_t* expr, ray_t* tbl, ray_t* r) {
@@ -30898,7 +31035,10 @@ static bool query_has_closure_out(ray_t* dict) {
  * those marked in `one`, each one value: `e` reads such an output as that
  * value, or as a column of one row when it reads no row at all. */
 static bool keyless_reads_dotted_output(ray_t*, ray_t*, int64_t, int64_t, bool, int);
-static ray_t* closure_out_eval(ray_t* e, ray_t* tbl, ray_t* ones, const uint32_t* one, int64_t path_rows) {
+/* `hook`: `e` is a closure output, whose `if` skips an arm no row takes
+ * (#3573); edge_if_short_do_eval shares the rest and passes false. */
+static ray_t* closure_out_eval_as(ray_t* e, ray_t* tbl, ray_t* ones, const uint32_t* one, int64_t path_rows,
+                                  bool hook) {
     bool paths = path_rows > 0;
     if (ray_env_push_query_scope() != RAY_OK) return ray_env_scope_limit();
     ray_t* v = NULL;
@@ -30929,12 +31069,22 @@ static ray_t* closure_out_eval(ray_t* e, ray_t* tbl, ray_t* ones, const uint32_t
             if (alloc && x && !RAY_IS_ERR(x)) ray_release(x);
         }
     }
-    if (!v) v = ray_eval(e);
+    if (!v) {
+        /* Even a literal nonempty mask keeps the direct call over no rows. */
+        if (hook) {
+            closure_if_t saved = closure_if_begin(ray_table_nrows(tbl) ? tbl : NULL);
+            v = ray_eval(e);
+            closure_if_end(saved);
+        } else v = ray_eval(e);
+    }
     if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
     g_active_query_table = aqt;
     g_active_query_row = aqr;
     ray_env_pop_scope();
     return v ? v : ray_error("type", "query: an output's expression answered no value");
+}
+static ray_t* closure_out_eval(ray_t* e, ray_t* tbl, ray_t* ones, const uint32_t* one, int64_t path_rows) {
+    return closure_out_eval_as(e, tbl, ones, one, path_rows, true);
 }
 
 /* A literal output such as n: 7 reads neither source columns nor aliases. */
@@ -46793,7 +46943,7 @@ static bool edge_if_short_do(ray_t* arg, ray_t* tbl, int64_t pre, bool need_off)
 static ray_t* edge_if_short_do_eval(ray_t* arg, ray_t* tbl, int64_t pre, ray_t* sel, bool last, bool* rows) {
     int64_t nrows = ray_table_nrows(tbl);
     *rows = false;
-    ray_t* src = closure_out_eval(arg, tbl, NULL, NULL, 0);
+    ray_t* src = closure_out_eval_as(arg, tbl, NULL, NULL, 0, false);
     if (src && !RAY_IS_ERR(src) && ray_is_lazy(src)) src = ray_lazy_materialize(src);
     if (!src || RAY_IS_ERR(src)) return src ? src : ray_error("oom", NULL);
     if (!(ray_is_vec(src) || src->type == RAY_LIST)) return src;

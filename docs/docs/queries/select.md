@@ -1794,9 +1794,25 @@ around it.
 A closure is a lambda that holds a value of the function that made it, as `hs`
 below holds `n`. An output that calls one is evaluated as it is written, once,
 over the rows the direct call would be given: every row, the rows `where:`
-keeps, or each group's rows under `by:`. So it answers as the same expression
-outside the query does on those rows, in a `select` and in an `update`
-([#2202](https://github.com/RayforceDB/rayforce/issues/2202)).
+keeps, or each group's rows under `by:`. This holds for both `select` and
+`update` ([#2202](https://github.com/RayforceDB/rayforce/issues/2202)).
+
+With a nonempty boolean vector as the condition, an `if` in the output skips
+an arm that no row takes. Under `by:` only the group's rows count. Each arm
+that runs still sees **all** those rows, so the sum below is 9 even though
+only two rows take it. A skipped arm whose number type is known without
+running it still promotes the result as the direct call would: beside a
+skipped `0` an I16 arm gives I64, and beside a skipped `2.5` an integer or F32
+arm gives F64. Known means a literal, a column, a local or global, or an `if`
+of these whose conditions are known the same way, read as the direct call
+tests them (a true scalar picks its arm, a false one the rest). A skipped arm
+computed by a call, such as `(* i 2.5)`, adds nothing, and nor does one that
+is no number: beside a skipped `'a` the result is the taken arm's, where
+evaluating both arms raises `type`. Use `(as 'F64 ...)` on the result to
+require a type. To run an effect unconditionally, move it before the `if`.
+Over no rows, with an empty condition, or inside the closure's body, a vector
+`if` still evaluates both arms
+([#3573](https://github.com/RayforceDB/rayforce/issues/3573)).
 
 ```lisp
 (set T (table [i k] (list [3 1 4 1] [1 1 2 2])))
@@ -1806,6 +1822,7 @@ outside the query does on those rows, in a `select` and in an `update`
 (at (select {r: (hs i) from: T by: k}) 'r)              ; [4 5]
 (at (select {r: (- i (hs i)) from: T}) 'r)              ; [-6 -8 -5 -8]
 (at (select {r: (if (> i 1) (hs i) 0) from: T}) 'r)     ; [9 0 9 0]
+(at (select {r: (if (> i 0) (hs i) (raise "boom")) from: T}) 'r) ; [9 9 9 9]
 ```
 
 - **It is called once**, at its output's turn: an effect in it runs once for the

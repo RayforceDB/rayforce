@@ -1629,6 +1629,11 @@ void ray_query_check_lowered(void);
  * evaluates the argument at `slot`; a non-NULL answer is the `if`'s
  * error. */
 extern _Thread_local int ray_rowif_active;
+/* The hooked if at the call depth of an output that calls a closure (#3573). */
+bool ray_query_closure_if(void);
+/* The known number type of an arm it skips, and the value promoted with it. */
+int8_t ray_query_closure_skip_type(ray_t** skipped, int64_t n);
+ray_t* ray_query_closure_promote(ray_t* out, int8_t k);
 /* The column type the planner's `if` gives arms of types a and b, or -2
  * when they have none and it raises `type` (graph.c). */
 int8_t ray_if_arm_promote(int8_t a, int8_t b);
