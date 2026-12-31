@@ -4714,8 +4714,8 @@ For the value itself, evaluate it before the query;
 ([#3164](https://github.com/RayforceDB/rayforce/issues/3164)).
 
 Under `by:` an atom that `eval` gives an aggregate is spread over each
-group's rows in the same way, the argument evaluated once for the whole
-query: over groups of two, one and one rows `(count (eval 'zz))` is
+group's rows in the same way. When the code reads no column, the argument
+is evaluated once for the query. Over groups of two, one and one rows `(count (eval 'zz))` is
 `[2 1 1]`, as `(count 'zz)` is, `(sum (eval 5))` is `[10 5 5]`, and over a
 `where:` that keeps no row the column is empty and keeps the aggregate's
 type (`I64` for `count`). An aggregate that does not take the atom's type
@@ -4733,7 +4733,19 @@ group's row count: `(count (eval "abcd"))` over four rows in groups of two,
 one and one was `[2 1 1]`
 ([#3171](https://github.com/RayforceDB/rayforce/issues/3171)).
 
-Under `by:`, `med` evaluates its source once even when `eval` gives a list
+Under `by:`, a reduction inside `eval` reads each group's rows after
+`where:`, including when the code calls a helper. With `v = [5 2 3 4]`
+and `w = [1 1 2 3]`, grouped by `w`, `(max (eval (quote (first v))))`
+gives `[5 3 4]` (previously `[5 5 5]`). With `(set L (fn [] (last v)))`,
+`(max (eval (quote (L))))` gives `[2 3 4]` (previously `[4 4 4]`).
+With `v = [1 2 3 4]` instead and `(set H (fn [] (at v 0)))`,
+`(sum (eval (quote (H))))` gives `[2 3 4]` (previously `[2 1 1]`).
+The first group contributes two copies of `1`. To use the first value
+of the whole table in every group, bind `(set x (first (at t 'v)))`
+before the query and use `(sum (eval x))`
+([#3537](https://github.com/RayforceDB/rayforce/issues/3537)).
+
+Under `by:`, `med` evaluates a row-independent source once even when `eval` gives a list
 or a vector shorter than the rows. For groups covering rows 0–1, 2 and 3,
 `(med (eval [1 2]))` gives `[1.5 0Nf 0Nf]`. Rows past the end read as null.
 Previously, effects in these sources ran twice
