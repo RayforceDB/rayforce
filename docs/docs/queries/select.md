@@ -5480,11 +5480,33 @@ before any operand to its right runs. Because the planner does not inline
 `(* 2 (sum (* 2 (E (sum v)))))` gives `176`, alone or beside `k: 7`, with
 one call on `10`. With `E` defined as `(fn [x] (+ x 1))`, the planner
 inlines it and the first expression gives `11`.
-Other reducers of such arithmetic, a sibling reduction
-that reads a row through `enlist`, such as `(count (enlist v))`, and one
-with an effect of its own, such as `(sum (map M [1 2]))` with an `M` that
-sets a global, keep their existing evaluation rules: alone, each of `M`'s
-calls still runs once per row and an error it raises is still raised.
+Other reducers of such arithmetic and a sibling reduction
+that reads a row through `enlist`, such as `(count (enlist v))`, keep their
+existing evaluation rules.
+
+A sibling reduction with an effect of its own that reads no row, such as
+`(sum (map M [1 2]))` with an `M` that sets a global, also runs once
+([#3552](https://github.com/RayforceDB/rayforce/issues/3552)). With `M`
+returning its argument, `(sum (+ (E (sum v)) (sum (map M [1 2]))))` gives
+`56`, (11 + 3) × 4, alone, beside `k: 7`, beside `s: (sum v)`, on each row
+beside `w: v` and under `(+ 0 ...)`, with one call of `E` on `10` and two of
+`M`, in source order. With `where: (> v 2)` it gives `22`, and with no kept
+rows or an empty table `0`, still with one call of `E` and two of `M`. An
+error `M` raises is raised in every layout, after the calls written before
+it. A sibling that reads a row keeps its former route: one that names a
+column, a global vector as long as the rows the query reads, an `enlist`, a
+lambda written in place, or a helper whose body reads a column or runs
+another helper. A literal vector handed to `map`, such as `[1 2]`, is read
+whole, not row by row, whatever its length. `update` and `by:` are
+unchanged.
+
+**BREAKING CHANGE (#3552).** Alone, the example above gave `26` with four
+calls of `E`, each on one cell, and eight of `M`; beside `k: 7` it gave `14`
+with one call of `E` and two of `M`, and an `M` raising on its third call
+was raised alone but lost beside `k: 7`. For a call of `E` per cell, map it
+over the column as a term of its own and count the sibling once per kept
+row: `(+ (sum (map E v)) (* (count v) (sum (map M [1 2]))))` gives `26` with
+four calls of `E` and two of `M`, alone or beside `k: 7`.
 
 Previously the `+ 0` example gave `14` alone (four calls) and `11` beside
 `k: 7` (one call); `(* 2 ...)` gave `28` and `22`, `neg` `-14` and `-11`.

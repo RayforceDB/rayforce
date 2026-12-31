@@ -41032,6 +41032,52 @@ static int64_t select_arith_walk(ray_t* e, int64_t arithmetic, void* arg) {
     return flags;
 }
 
+/* #3552. Does the sibling reduction `x` beside a #3348 call read no row,
+ * so that its one evaluation, effects included, stands for every kept row:
+ * it names no column nor a global vector as long as the table
+ * (opaque_sym_reads), holds no literal vector of that length where it is
+ * read elementwise (`ew`: under an aggregate, an elementwise builtin or a
+ * helper's call, as opaque_walk reads it; (map M [1 2]) reads it whole),
+ * builds no row through enlist, holds no quote, lambda or let form
+ * (select_helper_arg_plain) nor a computed head, and each helper it calls,
+ * by name or handed to a builtin as (map M [1 2]), is a global lambda, no
+ * closure, whose body runs no other code and reads no column its
+ * parameters do not hide (a helper sees the columns of the rows it runs
+ * on, select_helper_literal_call).  Once per output, while planning. */
+static bool select_sibling_reads_no_row(ray_t* x, ray_t* tbl, bool ew, int depth) {
+    if (!x || depth > QUERY_MAX_NEST || walk_short()) return false;
+    if (x->type == -RAY_SYM) {
+        if (x->attrs & ATTR_QUOTED) return !tbl_has_col(tbl, x->i64) && !clause_runs_code_in(x, tbl, false);
+        opaque_walk_t w = { .tbl = tbl };
+        if (opaque_sym_reads(&w, x, true)) return false;
+        bool local = ray_env_has_lexical_local(x->i64);
+        ray_t* b = local ? ray_env_get_lexical_local(x->i64) : ray_env_get(x->i64);
+        if (!b || builtin_runs_code(b)) return false;
+        if (b->type != RAY_LAMBDA) return true;
+        if (local || LAMBDA_CLOSURE(b)) return false;
+        ray_t* forms = QBODY(b);
+        if (!forms || forms->type != RAY_LIST) return false;
+        for (int64_t i = 0; i < forms->len; i++) {
+            ray_t* f = ((ray_t**)ray_data(forms))[i];
+            if (clause_runs_code_in(f, tbl, false) || scan_lit_body_reads_row(f, LAMBDA_PARAMS(b), tbl, 0))
+                return false;
+        }
+        return true;
+    }
+    if (x->type != RAY_LIST) return !ew || !sym_is_row_global(x, tbl);
+    if ((x->attrs & ATTR_QUOTED) || !x->len || !select_helper_arg_plain(x, 0) || expr_is_enlist_call(x, tbl))
+        return false;
+    ray_t** xs = (ray_t**)ray_data(x);
+    if (!xs[0] || xs[0]->type != -RAY_SYM || (xs[0]->attrs & ATTR_QUOTED) || query_head_bound(xs[0]->i64) ||
+        query_head_col_hides(tbl, xs[0]->i64) || !select_sibling_reads_no_row(xs[0], tbl, false, depth + 1))
+        return false;
+    ray_t* hf = ray_env_get(xs[0]->i64);
+    bool sub = head_reads_rows_elementwise(x) || (hf && hf->type == RAY_LAMBDA);
+    for (int64_t i = 1; i < x->len; i++)
+        if (!select_sibling_reads_no_row(xs[i], tbl, sub, depth + 1)) return false;
+    return true;
+}
+
 /* #3375. Follow arithmetic only, stopping at each helper. Require at
  * least one #3348 call and reject the entire expression if another operand
  * needs its own row or call rules. Leave evaluation order to the evaluator. */
@@ -41057,13 +41103,15 @@ static int64_t select_opaque_arith_walk(ray_t* e, int64_t root, void* arg) {
     if (query_head_bound(es[0]->i64)) return OPAQUE_BLOCKED;
     const void* fp = (const void*)(uintptr_t)fn->i64;
     if (sum_arg_scope(SUM_OUTPUT, fp, 1, e->len) != SUM_OPERAND) {
-        /* A sibling reduction runs once here, so it must have no effect,
-         * a callback handed to map or another builtin included. Judge
+        /* A sibling reduction runs once here: one with no effect and no
+         * helper, or, effects included, one that reads no row (#3552,
+         * select_sibling_reads_no_row), as (sum (map M [1 2])). Judge
          * (sum (first v)) as written, before the walk swapped first. */
         if (root || !is_agg_expr(e)) return OPAQUE_BLOCKED;
         ray_t* u = edge_skip_unwrap(e, 0);
-        int64_t r = !u || query_expr_has_helper(u) || !query_expr_effect_free_over(u, tbl) ||
-                    (select_arith_walk(u, false, tbl) & ROW_ENLIST) ? OPAQUE_BLOCKED : 0;
+        int64_t r = !u || ((query_expr_has_helper(u) || !query_expr_effect_free_over(u, tbl) ||
+                            (select_arith_walk(u, false, tbl) & ROW_ENLIST)) &&
+                           !select_sibling_reads_no_row(u, tbl, false, 0)) ? OPAQUE_BLOCKED : 0;
         if (u) ray_release(u);
         return r;
     }

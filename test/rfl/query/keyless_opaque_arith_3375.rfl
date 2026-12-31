@@ -284,15 +284,16 @@ rightCalls -- 1
 (resetE)
 (observed (select {r: (+ (E (sum v)) 1) k: 7 from: t})) -- (list [12] 1 10 'i64)
 
-;; A sibling reduction calling an effectful helper through map keeps its
-;; own evaluation: every call runs and an error raised by one is kept.
-(set M (fn [x] (do (set mapCalls (+ mapCalls 1)) (if (> mapCalls 2) (raise 99) (+ x 1)))))
+;; A sibling reduction calling an effectful helper through map reads no
+;; row: it runs once, like the call, and the final atom stands for every
+;; kept row (#3552). An error its helper raises is still raised.
+(set M (fn [x] (do (set mapCalls (+ mapCalls 1)) (if (> mapCalls 1) (raise 99) (+ x 1)))))
 (set mapCalls 0)
 (resetE)
 (try (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: t}) (fn [e] e)) -- 99
-(list calls mapCalls) -- [2 3]
+(list calls mapCalls arg) -- [1 2 10]
 (set M (fn [x] (do (set mapCalls (+ mapCalls 1)) (+ x 1))))
 (set mapCalls 0)
 (resetE)
-(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: t})) -- (list [34] 4 4 'i64)
-mapCalls -- 8
+(observed (select {r: (sum (+ (E (sum v)) (sum (map M [1 2])))) from: t})) -- (list [64] 1 10 'i64)
+mapCalls -- 2
