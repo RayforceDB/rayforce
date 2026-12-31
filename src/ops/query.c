@@ -16109,6 +16109,27 @@ static bool expr_is_enlist_call(ray_t* e, ray_t* tbl) {
     return fn && fn->type == RAY_VARY && (const void*)(uintptr_t)fn->i64 == (const void*)ray_enlist_fn;
 }
 
+/* The chain rules of a keyless (count (enlist ... (enlist v))) (#3399,
+ * #3549), one place for every route that strips it: from the enlist call
+ * `a`, the argument below its one-argument enlist calls, none of whose
+ * heads is a column of `tbl`, at most QUERY_MAX_NEST deep; NULL when a
+ * link breaks them.  Once per output, never per row. */
+static ray_t* count_enlist_leaf(ray_t* a, ray_t* tbl) {
+    int depth = 0;
+    do {
+        ray_t** args = (ray_t**)ray_data(a);
+        if (++depth > QUERY_MAX_NEST || a->len != 2 || tbl_has_col(tbl, args[0]->i64)) return NULL;
+        a = args[1];
+    } while (expr_is_enlist_call(a, tbl));
+    return a;
+}
+/* ... and the leaf that ends such a chain: a bare, unshadowed column of
+ * the source table `src`. */
+static bool count_enlist_leaf_col(ray_t* x, ray_t* src) {
+    return x->type == -RAY_SYM && !(x->attrs & ATTR_QUOTED) && !ray_env_has_lexical_local(x->i64) &&
+           tbl_has_col(src, x->i64);
+}
+
 /* Does `e` call enlist through a name that holds it (a global alias, a
  * let, a parameter), which no column of `tbl` hides (#2728: such a
  * column keeps its route)? */
@@ -41279,6 +41300,12 @@ static bool nested_bulk_covers(ray_t* e, ray_t* tbl, int64_t nrows, int depth);
  * over a flat table, the rows before it and the selection that keeps them
  * (NULL otherwise). */
 #define FV_LATE_ENLIST 0x02
+/* fv_count_enlist's mark of a chain of enlist calls, or a pure helper
+ * giving one, under late_heads (#3549): counted whole when, at the
+ * output's turn, its expansion still is such a chain over the column.
+ * Only on its own copy of the call (0x01 is read on string and symbol
+ * atoms and tables only). */
+#define FV_LATE_CHAIN 0x01
 static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_t dict_n,
                                       ray_t* tbl, ray_t* src_tbl, ray_t* sel,
                                       int64_t from_id, int64_t where_id,
@@ -41468,7 +41495,14 @@ static ray_t* eval_scalar_agg_outputs(ray_graph_t* g, ray_t** dict_elems, int64_
         int64_t pre_rows = src_tbl ? ray_table_nrows(src_tbl)
                          : sel ? (int64_t)ray_rowsel_meta(sel)->nrows : nrows;
         uint16_t nullary_op = agg_src_expr == agg_elems[1] ? select_nullary_op(val_expr, tbl) : 0;
-        if (uf == ray_count_fn && (val_expr->attrs & FV_LATE_ENLIST)) {
+        ray_t* late_leaf = NULL;   /* a chain's (#3549): read whole while it still is one */
+        if (RAY_UNLIKELY(uf == ray_count_fn && (val_expr->attrs & FV_LATE_CHAIN)) &&
+            expr_is_enlist_call(agg_src_expr, tbl) && (late_leaf = count_enlist_leaf(agg_src_expr, tbl)) &&
+            !count_enlist_leaf_col(late_leaf, tbl))
+            late_leaf = NULL;
+        if (late_leaf) {
+            src = eval_expr_whole_column_impl(late_leaf, tbl);
+        } else if (uf == ray_count_fn && (val_expr->attrs & FV_LATE_ENLIST)) {
             src = eval_expr_whole_column_impl(expr_is_enlist_call(agg_elems[1], tbl)
                                                ? ((ray_t**)ray_data(agg_elems[1]))[1] : agg_src_expr, tbl);   /* not-a-table */
         } else if (nullary_op) {
@@ -60080,6 +60114,9 @@ typedef struct {
     /* the output as written (fv_expr), and whether it has no effect: 0 not
      * yet asked, 1 none, -1 one (fv_share_ok) */
     ray_t*         src;
+    /* the output its pure helpers written in place, walked in its stead,
+     * when they change it (fv_expr) */
+    ray_t*         src_x;
     int8_t         pure;
     form_notes_t*  unchanged;  /* one keyless substitution walk without helper notes */
 } fv_cols_t;
@@ -60676,19 +60713,26 @@ static inline bool fv_late_enlist(ray_t* e, ray_t* tbl) {
 }
 
 /* A direct keyless (count (enlist v)) counts the kept column, not
- * the singleton list a whole-column evaluation constructs (#3179).
- * Only strip the constructor for a bare, unshadowed source column;
- * leave computed arguments (including their errors) to the evaluator. */
+ * the singleton list a whole-column evaluation constructs (#3179), and
+ * so does a select's chain (count (enlist (enlist v))), written or from a
+ * pure helper (#3549), by the rules select_count_enlist applies beside a
+ * literal (count_enlist_leaf).  Only strip the constructors for a bare,
+ * unshadowed source column; leave computed arguments (including their
+ * errors) to the evaluator. */
 static ray_t* fv_count_enlist(ray_t* e, ray_t* tbl, const fv_cols_t* fc) {
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* a = es[1];
-    if (a->len != 2 || !expr_is_enlist_call(a, tbl)) return NULL;
-    ray_t** args = (ray_t**)ray_data(a);
-    ray_t* v = args[1];
-    if (v->type != -RAY_SYM || (v->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(v->i64) ||
-        !tbl_has_col(tbl, v->i64) || tbl_has_col(tbl, args[0]->i64)) return NULL;
+    if (!expr_is_enlist_call(a, tbl)) return NULL;
+    ray_t* v = count_enlist_leaf(a, tbl);
+    bool one = v == ((ray_t**)ray_data(a))[1];   /* not-a-table */
+    /* a select strips the whole chain (#3549); update one enlist, as
+     * before, and so does a select whose helpers' statements were written
+     * in place (#2074, g_lead_source), whose lone answer differs there */
+    if (!v || (!one && (fc->upd || g_lead_source)) || !count_enlist_leaf_col(v, tbl)) return NULL;
     for (int64_t i = 0; i < fc->naliases; i++) {
-        if (fc->aliases[i] == args[0]->i64 || fc->aliases[i] == es[0]->i64) return NULL;
+        if (fc->aliases[i] == es[0]->i64) return NULL;
+        for (ray_t* l = a; l != v; l = ((ray_t**)ray_data(l))[1])   /* not-a-table */
+            if (fc->aliases[i] == ((ray_t**)ray_data(l))[0]->i64) return NULL;
         if (fc->aliases[i] == v->i64) {
             ray_t* prior = ray_dict_get(fc->dict, v);
             if (!prior || RAY_IS_ERR(prior)) return prior;
@@ -60697,11 +60741,25 @@ static ray_t* fv_count_enlist(ray_t* e, ray_t* tbl, const fv_cols_t* fc) {
             if (!same) return NULL;
         }
     }
-    /* Keep both names for the evaluator if a helper may run first.
-     * Mark only our own copy of this checked direct output (#3257). */
-    ray_t* r = builtin_call1(es[0], fc->late_heads ? a : v);
-    if (r && fc->late_heads) r->attrs |= FV_LATE_ENLIST;
+    /* Keep the names for the evaluator if a helper may run first: the
+     * argument as written, a helper's call too, which it writes in place
+     * again at its turn.  Mark only our own copy of this checked direct
+     * output (#3257); a chain or a helper's is checked whole again then
+     * (FV_LATE_CHAIN). */
+    ray_t* text = e == fc->src_x ? ((ray_t**)ray_data(fc->src))[1] : a;   /* not-a-table */
+    ray_t* r = builtin_call1(es[0], fc->late_heads ? text : v);
+    if (r && fc->late_heads) r->attrs |= one && text == a ? FV_LATE_ENLIST : FV_LATE_CHAIN;
     return r ? r : ray_error("oom", NULL);
+}
+
+/* `e`, the top of fc->src_x, is the count the output writes itself, not
+ * one a helper's body gives (#3399): the same head, over one argument.
+ * A select's only (#3549); update keeps its route. */
+static bool fv_count_written(const fv_cols_t* fc, ray_t* e) {
+    ray_t* s = fc->src;
+    return !fc->upd && s->type == RAY_LIST && s->len == 2 && !(s->attrs & ATTR_QUOTED) &&
+           ((ray_t**)ray_data(s))[0]->type == -RAY_SYM &&
+           ((ray_t**)ray_data(s))[0]->i64 == ((ray_t**)ray_data(e))[0]->i64;
 }
 
 /* Normalize a direct enlist count first, even over no rows. Otherwise:
@@ -60719,7 +60777,7 @@ static ray_t* fv_agg_direct(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
     if (!f || fv_head_shadowed(e, tbl)) return NULL;
     uint16_t op = agg_kernel_of_fn(f);
     if (op == OP_COUNT && e->len == 2 && ((ray_t**)ray_data(e))[1]->type == RAY_LIST &&   /* not-a-table */
-        !fc->by && e == fc->src) {
+        !fc->by && (e == fc->src || (e == fc->src_x && fv_count_written(fc, e)))) {
         ray_t* r = fv_count_enlist(e, tbl, fc);
         if (r) return r;
     }
@@ -61094,6 +61152,7 @@ static ray_t* fv_expr(ray_t* expr, ray_t* tbl, fv_cols_t* fc) {
     fc->scan_nc = scan ? schema->len : 0;
     fc->cand = false;
     fc->src = expr;
+    fc->src_x = x != expr ? x : NULL;
     fc->pure = 0;
     ray_t* s = fv_subst_text(x, tbl, false, fc);
     fc->scan_cols = NULL;
@@ -61103,6 +61162,7 @@ static ray_t* fv_expr(ray_t* expr, ray_t* tbl, fv_cols_t* fc) {
         s = fv_subst_text(x, tbl, true, fc);
         fc->proj = false;
     }
+    fc->src_x = NULL;
     bool same = s == x;
     ray_release(x);
     if (!s || RAY_IS_ERR(s)) return s ? s : ray_error("oom", NULL);
@@ -62270,18 +62330,12 @@ static bool select_count_enlist(ray_t* src, ray_t* e, ray_t* tbl) {
     if (!expr_is_enlist_call(a, tbl)) return false;
     if (src != e && (src->type != RAY_LIST || src->len != 2 || (src->attrs & ATTR_QUOTED) ||
                      agg_kernel_of_fn(fv_head_builtin(src, tbl)) != OP_COUNT)) return false;
-    int depth = 0;
-    do {
-        ray_t** args = (ray_t**)ray_data(a);
-        if (++depth > QUERY_MAX_NEST || a->len != 2 || tbl_has_col(tbl, args[0]->i64)) return false;
-        a = args[1];
-    } while (expr_is_enlist_call(a, tbl));
+    a = count_enlist_leaf(a, tbl);
     /* The evaluation table also holds prior outputs. A same-name
      * passthrough still refers to the source column. */
     const agg_literal_scope_t* scope = g_agg_literals;
     if (scope && scope->owner != tbl) scope = NULL;
-    if (a->type != -RAY_SYM || (a->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(a->i64) ||
-        !tbl_has_col(scope ? scope->source : tbl, a->i64)) return false;
+    if (!a || !count_enlist_leaf_col(a, scope ? scope->source : tbl)) return false;
     if (scope) {
         for (int64_t j = 0; j < scope->at; j += 2) {
             if (scope->pairs[j]->i64 != a->i64) continue;

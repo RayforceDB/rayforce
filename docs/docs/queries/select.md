@@ -3239,7 +3239,10 @@ With `v` = `[1 2 3]`, `(count (enlist (enlist v)))` beside `k: 7` used to
 give `1`. It now gives `3`, just as it does alone or beside `m: (sum v)`,
 and `0` when no rows pass the filter. Use `(count (list v))` to count one
 outer item. A helper that wraps the count itself, such as
-`((fn [a] (count (enlist (enlist a)))) v)`, still gives `1`.
+`((fn [a] (count (enlist (enlist a)))) v)`, still gives `1`. Alone or
+beside another aggregate, such a chain is counted from the kept rows
+without building a list for each row, as a single `enlist` is
+([#3549](https://github.com/RayforceDB/rayforce/issues/3549)).
 
 An argument that reads no column follows one of two rules, depending on
 whether it is written as a value or computed.
