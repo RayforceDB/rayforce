@@ -279,9 +279,19 @@ Only the plain, unquoted name binds this way:
   aggregate then reads the local. For groups of sizes two and one, a
   three-element local follows the rows and gives counts `[2 1]`. On four
   rows that same local is independent and gives 3 per group.
-  This exception is for aggregate arguments,
-  not grouped projections: a colliding local does not make `q: my` or
-  `q: (+ my 1)` a supported grouped alias.
+  This exception is for aggregate arguments only. Outside an aggregate, a
+  grouped output reads the earlier output, as it does without `by:`.
+  With `v = [1 2 3 4]`, `g = [1 0 1 0]`, `my: (sum v)` and `by: g`,
+  `q: my`, `q: (+ my 1)`, `q: (+ (sum v) my)`, a helper's `q: (f my)` and
+  an inline `q: ((fn [x] (+ x 1)) my)` give the same result as with the
+  local renamed: `[4 6]`, `[5 7]`, `[8 12]` and `[5 7]`. An inline
+  closure that captures `my`, `q: ((fn [] (+ my 1)))`, also reads the
+  output. A builtin that takes its argument whole, such as `(take my 2)`,
+  still reads the local, and a local still hides a source column or a key.
+  Before [#3613](https://github.com/RayforceDB/rayforce/issues/3613),
+  `q: my` and `q: (+ my 1)` raised `domain`. With a local `my = 5`,
+  `(+ (sum v) my)` gave `[9 11]` and the helper forms gave `[6 6]`.
+  To keep reading the local, give it another name, as in `(+ (sum v) zz)`.
 
 ```lisp
 (set t (table [v g] (list [300 100 200 400 500 600] [0 1 2 0 1 2])))

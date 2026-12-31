@@ -1,0 +1,62 @@
+;; Under by:, a grouped output that is not an aggregate reads an earlier
+;; output even when a parameter, a let or a captured local has its name, as
+;; without by: (#3613).  Each answer is the one with the local renamed.
+(set t (table [v g] (list [1 2 3 4] [1 0 1 0])))
+((fn [a] (at (select {a: (sum v) q: (+ a 1) from: t by: (% v 2)}) 'q)) [7 8 9]) -- [5 7]
+((fn [a] (at (select {a: (sum v) q: (+ a 1) from: t by: (% v 2)}) 'q)) 5) -- [5 7]
+(do (let a [7 8 9]) (at (select {a: (sum v) q: (+ a 1) from: t by: (% v 2)}) 'q)) -- [5 7]
+((fn [b] (at (select {a: (sum v) q: (+ a 1) from: t by: (% v 2)}) 'q)) [7 8 9]) -- [5 7]
+((fn [a] ((fn [] (at (select {a: (sum v) q: (+ a 1) from: t by: g}) 'q)))) [7 8 9]) -- [5 7]
+
+;; q: a, an inline helper's argument and an aggregate beside the read
+((fn [a] (at (select {a: (sum v) q: a from: t by: g}) 'q)) [7 8 9]) -- [4 6]
+((fn [a] (at (select {a: (sum v) q: ((fn [x] (+ x 1)) a) from: t by: g}) 'q)) [7 8 9]) -- [5 7]
+((fn [a] (at (select {a: (sum v) q: ((fn [x] (+ x 1)) a) from: t by: g}) 'q)) 5) -- [5 7]
+((fn [a] (at (select {a: (sum v) q: (+ (sum v) a) from: t by: g}) 'q)) [7 8 9]) -- [8 12]
+((fn [a] (at (select {a: (sum v) q: (+ (sum v) a) from: t by: g}) 'q)) 5) -- [8 12]
+((fn [b] (at (select {a: (sum v) q: (+ (sum v) a) from: t by: g}) 'q)) 5) -- [8 12]
+((fn [a] (at (select {a: (sum v) q: (if (> a 5) a 0) from: t by: g}) 'q)) [7 8 9]) -- [0 6]
+((fn [a] (at (select {a: (max v) q: (* a 2) from: t by: g}) 'q)) 1) -- [6 8]
+
+;; with where: and with two keys
+((fn [a] (at (select {a: (sum v) q: a from: t where: (> v 1) by: g}) 'q)) [7 8 9]) -- [6 3]
+((fn [a] (at (select {a: (sum v) q: (+ a 1) from: t where: (> v 1) by: g}) 'q)) [7 8 9]) -- [7 4]
+((fn [a] (at (select {a: (sum v) q: ((fn [x] (+ x 1)) a) from: t where: (> v 1) by: g}) 'q)) [7 8 9]) -- [7 4]
+((fn [a] (at (select {a: (sum v) q: (+ (sum v) a) from: t where: (> v 1) by: g}) 'q)) 5) -- [12 6]
+((fn [a] (at (select {a: (sum v) q: a from: t by: [g v]}) 'q)) [7 8 9]) -- [1 2 3 4]
+((fn [a] (at (select {a: (sum v) q: (+ a 1) from: t by: [g v]}) 'q)) [7 8 9]) -- [2 3 4 5]
+((fn [a] (at (select {a: (sum v) q: ((fn [x] (+ x 1)) a) from: t by: [g v]}) 'q)) [7 8 9]) -- [2 3 4 5]
+((fn [a] (at (select {a: (sum v) q: (+ (sum v) a) from: t by: [g v]}) 'q)) 5) -- [2 4 6 8]
+
+;; a named helper: its parameter and the globals it reads as with the
+;; local renamed
+(set gl 100)
+(set h (fn [x] (+ x gl)))
+(set hp (fn [a] (+ a 1)))
+((fn [a] (at (select {a: (sum v) q: (h a) from: t by: g}) 'q)) [7 8 9]) -- [104 106]
+((fn [b] (at (select {a: (sum v) q: (h a) from: t by: g}) 'q)) [7 8 9]) -- [104 106]
+((fn [a] (at (select {a: (sum v) q: (hp a) from: t by: g}) 'q)) 5) -- [5 7]
+((fn [a] (at (select {a: (sum v) q: ((fn [a] (+ a 1)) a) from: t by: g}) 'q)) [7 8 9]) -- [5 7]
+;; an inline closure that captures the name reads the output, as without by:
+((fn [a] (at (select {a: (sum v) q: ((fn [] (+ a 1))) from: t by: g}) 'q)) [7 8 9]) -- [5 7]
+((fn [a] (at (select {a: (sum v) q: ((fn [] (+ a 1))) from: t}) 'q)) [7 8 9]) -- [11]
+;; a helper the inliner keeps still gets the output as its argument
+(set cnt 0)
+((fn [a] (at (select {a: (sum v) q: ((fn [x] (set cnt (+ cnt 1)) (+ x 1)) a) from: t by: g}) 'q)) [7 8 9]) -- [5 7]
+
+;; every column, beside a later aggregate of the local
+(set r ((fn [a] (select {a: (sum v) q: (+ a 1) r: (count a) from: t by: g})) [7 8 9]))
+(at r 'g) -- [1 0]
+(at r 'a) -- [4 6]
+(at r 'q) -- [5 7]
+(at r 'r) -- [3 3]
+(at ((fn [a] (select {a: (sum v) q: (+ a 1) from: t by: g desc: q})) [7 8 9]) 'q) -- [7 5]
+(at ((fn [a b] (select {a: (sum v) b: (max v) q: (+ a b) from: t by: g})) [7 8 9] 1) 'q) -- [7 10]
+
+;; unchanged: a local inside an aggregate's argument, a whole-argument
+;; builtin, and a local that hides a source column or key
+((fn [a] (at (select {a: (sum v) r: (count a) from: t by: g}) 'r)) [7 8 9]) -- [3 3]
+((fn [a] (at (select {a: (sum v) r: (sum a) from: t by: g}) 'r)) [7 8 9]) -- [24 24]
+((fn [a] (at (select {a: (sum v) q: (take a 2) from: t by: g}) 'q)) [7 8 9]) -- [7 8]
+((fn [v] (at (select {q: (+ v 1) from: t by: g}) 'q)) 100) -- [101 101]
+((fn [g] (at (select {q: (+ g 1) from: t by: g}) 'q)) 100) -- [101]
