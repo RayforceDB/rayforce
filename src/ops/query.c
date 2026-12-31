@@ -12426,6 +12426,13 @@ static ray_t* agg_arith_rewrite(ray_t* expr, ray_t* tbl,
                                 ray_t** hexprs, int64_t* hnames,
                                 int* n_hidden, int cap, int* ok, bool any_agg, ray_t* bound_keys) {
     if (!*ok || !expr) { *ok = 0; return NULL; }
+#if defined(RAY_STACK_SANITIZED)
+    /* A level takes 7.9 KB on arm64 under clang ASan at -O0 (3.3 KB on
+     * x86_64), past the QUERY_WALK_FRAME query_enter keeps, and the walk
+     * has no bound of its own: 60 levels ran out of an 848 KB stack (#3505).
+     * An optimized build takes some 220 B, in budget, and checks nothing. */
+    if (RAY_UNLIKELY(walk_short_any())) { *ok = 0; return NULL; }
+#endif
     if (any_agg && expr->type == RAY_LIST && is_agg_expr(expr)) {
         /* In bound arithmetic an alias reduction reads the actual value
          * in the output scope. Only its independent siblings read rows. */
@@ -66751,6 +66758,13 @@ static ray_t* count_atom_walk(ray_t* e, ray_t* tbl, count_output_t* ctx, int64_t
         if (e) ray_retain(e);
         return e;
     }
+#if defined(RAY_STACK_SANITIZED)
+    /* Its 33 levels take 8.7 KB each on arm64 under clang ASan at -O0, 297
+     * KB, past the 256 KB reserve such a build keeps on a short stack, which
+     * ran out at 30 levels on 592 KB (#3505); an ample reserve holds them.
+     * An optimized build takes some 160 B a level and checks nothing. */
+    if (RAY_UNLIKELY(walk_short())) { ray_retain(e); return e; }
+#endif
     ray_t** el = (ray_t**)ray_data(e);
     ray_t* h = el[0];
     /* a call of a lambda or helper keeps its arguments as written, as the
