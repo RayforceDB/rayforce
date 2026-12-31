@@ -104944,6 +104944,18 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
         int64_t* right_sort = NULL;
         int64_t* rt_time_i  = NULL;
         int64_t* tmp_sort   = NULL;
+        /* Right times and interval bounds compare by their own types
+         * (#3509): one kind for the call from each bound against the right
+         * time.  Bounds that are not vectors fail below as before. */
+        int8_t wj_lt = 0, wj_ht = 0;
+        int wj_tkind = join_window_time_kind(intervals, right_time->type, &wj_lt, &wj_ht);
+        if (!wj_tkind) {
+            for (int64_t a = 0; a < n_agg; a++) ray_release(agg_result_vecs[a]);
+            for (int i = 0; i < 4; i++) ray_release(eargs[i]);
+            scratch_free(agg_hdr); scratch_free(eq_hdr);
+            return ray_error("type", "window-join: cannot compare interval bounds %s and %s with time key %s",
+                             ray_type_name(wj_lt), ray_type_name(wj_ht), ray_type_name(right_time->type));
+        }
         /* eq_data/eq_type/eq_attrs live in the eq carve (aliased into the scan
          * ctx); fill the right-side metadata for the sort compare here. */
         for (int64_t e = 0; e < n_eq; e++) {
@@ -104971,6 +104983,18 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
             for (int64_t rr = 0; rr < right_nrows; rr++) {
                 right_sort[rr] = rr;
                 rt_time_i[rr]  = read_col_i64(rt_data, rr, rt_type, rt_attrs);
+            }
+            /* nanoseconds or F64 (#3509): the keys converted once, over the
+             * integer reads above (which serve every JOIN_TK_I64 pair) */
+            if (wj_tkind != JOIN_TK_I64) {
+                ray_t* e = join_time_keys_into(right_time, wj_tkind, rt_time_i);
+                if (e) {
+                    scratch_free(rs_hdr); scratch_free(rt_hdr); scratch_free(tmp_hdr);
+                    for (int64_t a = 0; a < n_agg; a++) ray_release(agg_result_vecs[a]);
+                    for (int i = 0; i < 4; i++) ray_release(eargs[i]);
+                    scratch_free(agg_hdr); scratch_free(eq_hdr);
+                    return e;
+                }
             }
             /* Bottom-up merge sort on index array */
             for (int64_t width = 1; width < right_nrows; width *= 2) {
@@ -105131,6 +105155,22 @@ static ray_t* window_join_impl(ray_t** args, int64_t n, int mode) {
             for (int64_t lr = 0; lr < left_nrows; lr++) {
                 lo_arr[lr] = read_col_i64(lo_d, lr, lo_t, lo_a);
                 hi_arr[lr] = read_col_i64(hi_d, lr, hi_t, hi_a);
+            }
+            if (wj_tkind != JOIN_TK_I64) {
+                /* nanoseconds or F64, as the right times (wj_tkind) */
+                ray_t* e = join_time_keys_into(lo_vec, wj_tkind, lo_arr);
+                if (!e) e = join_time_keys_into(hi_vec, wj_tkind, hi_arr);
+                if (e) {
+                    if (alloc_lo_v) ray_release(lo_vec);
+                    if (alloc_hi_v) ray_release(hi_vec);
+                    if (lo_hdr) scratch_free(lo_hdr);
+                    if (hi_hdr) scratch_free(hi_hdr);
+                    WJ_CLEANUP_TEMP();
+                    for (int64_t a = 0; a < n_agg; a++) ray_release(agg_result_vecs[a]);
+                    for (int i = 0; i < 4; i++) ray_release(eargs[i]);
+                    scratch_free(agg_hdr); scratch_free(eq_hdr);
+                    return e;
+                }
             }
             if (alloc_lo_v) ray_release(lo_vec);
             if (alloc_hi_v) ray_release(hi_vec);

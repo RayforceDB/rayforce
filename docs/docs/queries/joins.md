@@ -292,6 +292,46 @@ Equality keys are **optional**:
 ; MSFT 10:00:04 410.25 410.1 410.3   ← quote from 10:00:02
 ```
 
+### Time key types
+
+The two time columns may differ in type. The join reads each by its own type
+and matches the rows `<=` gives on the same cells, except for an integer
+against a TIMESTAMP. The pair is checked once per call:
+
+| Left / right time types | Compared as |
+| --- | --- |
+| the same type | its own values (DATE in days, TIME in milliseconds) |
+| two of U8, I16, I32, I64 | integers, by value |
+| F32 or F64 with F32, F64, an integer or TIMESPAN | F64: both columns are converted to F64 |
+| DATE or TIME with TIMESTAMP, TIME with DATE, TIME with TIMESPAN | nanoseconds: the DATE or TIME column is converted |
+| TIMESTAMP with TIMESPAN | the stored nanoseconds |
+| an integer with TIMESTAMP or TIMESPAN | the stored number |
+| any other pair, such as DATE with I64, F64 with TIMESTAMP or DATE with TIMESPAN | a `type` error |
+
+An integer against a TIMESTAMP compares the integer with the timestamp's
+stored nanoseconds, though `<=` refuses that pair: cast the integer column
+with `(as 'TIMESTAMP …)` to make this explicit. A DATE whose nanoseconds do
+not fit an I64 (before 1707.09.22 or after 2292.04.10) saturates: it orders
+before or after every other timestamp, but ties with the first or last
+timestamp an I64 can hold. Columns of I64, TIMESTAMP and TIMESPAN are used as
+they are unless the other column is a float; other columns take one pass each
+to convert. Null times never match.
+
+The five-argument `window-join` and `window-join1` apply the same rule to each
+interval bound against the right time column. When the two bounds take
+different rules, both use the converting one: F64 if one bound is
+compared as F64, nanoseconds if one is compared in nanoseconds. F64 together
+with nanoseconds is a `type` error.
+
+```lisp
+(set L (table [t] (list (as 'I32 [1 2 3 5]))))
+(set R (table [t b] (list [1.0 3.0 4.0] [10 30 40])))
+(at (asof-join [t] L R) 'b)
+; [10 10 30 40]
+(asof-join [t] (table [t] (list [2024.01.01])) (table [t b] (list [1 2] [1 2])))
+; error: type
+```
+
 ### Pre-sorted fast-path
 
 The as-of executor normally sorts both inputs by `(equality-keys, time)` on every call. [Column attributes](attributes.md) let it skip that sort when the data already satisfies the required ordering:
