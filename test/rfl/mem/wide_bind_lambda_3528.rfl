@@ -1,0 +1,72 @@
+;; @requires: posix
+;; On a wide table an expression evaluated over whole columns binds only the
+;; columns it reads, through a written lambda and a builtin alike: on 2,000
+;; and 8,000 columns of 10 rows each query below allocated in proportion to
+;; the width, (sum (map (fn [x] x) c0)) 167,808 bytes against 4,864 for
+;; (sum c0), as every column was bound as a query local (and captured by the
+;; lambda), and a lambda evaluated row by row reserved a slot per column.
+;; Now each stays within a few KiB of (sum c0) on the same build, at either
+;; width (#3528).  The answers are in test/rfl/query/wide_bind_lambda_3528.rfl.
+(set mkw (fn [w] (table (map (fn [i] (as 'sym (format "c%" i))) (til w)) (map (fn [i] (til 10)) (til w)))))
+;; bytes of one evaluation, after one that warms the caches
+(set mb (fn [s] (let e (parse s)) (eval e) (at (.mem.ts (eval e)) 'allocated-bytes)))
+(set Q (list "(select {r: (sum (map (fn [x y] y) c0 c1)) k: 7 from: T})" "(select {r: (sum (map (fn [x y] y) c0 c1)) from: T})" "(select {r: (sum (map (fn [x] x) c0)) from: T})" "(select {r: (sum (map neg c0)) from: T})" "(select {r: (count (map (fn [x] x) (eval 'c0))) from: T})"))
+(set R "(select {r: (sum (reverse c0)) from: T})")
+;; a name made at run time: the walk cannot tell it, every column is bound
+(set D "(select {r: (sum (map (fn [x] (+ x (sum (eval (as 'sym (concat \"c\" \"8\")))))) c0)) from: T})")
+;; helpers naming the one below four times each: each is judged once per
+;; binding, so the walk stays within its budget and h7 binds c0 and c8 as
+;; h0 does (judging each name anew took 4^7 walks; past the budget every
+;; column is bound).  Both pay the same per-output cost otherwise.
+(set h0 (fn [x] (+ x (sum c8))))
+(set h1 (fn [x] (if (< x 100) (h0 x) (+ (h0 x) (+ (h0 x) (h0 x))))))
+(set h2 (fn [x] (if (< x 100) (h1 x) (+ (h1 x) (+ (h1 x) (h1 x))))))
+(set h3 (fn [x] (if (< x 100) (h2 x) (+ (h2 x) (+ (h2 x) (h2 x))))))
+(set h4 (fn [x] (if (< x 100) (h3 x) (+ (h3 x) (+ (h3 x) (h3 x))))))
+(set h5 (fn [x] (if (< x 100) (h4 x) (+ (h4 x) (+ (h4 x) (h4 x))))))
+(set h6 (fn [x] (if (< x 100) (h5 x) (+ (h5 x) (+ (h5 x) (h5 x))))))
+(set h7 (fn [x] (if (< x 100) (h6 x) (+ (h6 x) (+ (h6 x) (h6 x))))))
+(set T (mkw 2000))
+(set b2 (mb "(select {r: (sum c0) from: T})"))
+(set q2 (map mb Q))
+(set r2 (mb R))
+(set d2 (mb D))
+(set c2 (- (mb "(select {r: (map h7 c0) from: T})") (mb "(select {r: (map h0 c0) from: T})")))
+(set T (mkw 8000))
+(set b8 (mb "(select {r: (sum c0) from: T})"))
+(set q8 (map mb Q))
+(set r8 (mb R))
+(< q2 (+ b2 8192)) -- [true true true true true]
+(< q8 (+ b8 8192)) -- [true true true true true]
+(< (abs (- q8 q2)) 512) -- [true true true true true]
+(< c2 16384) -- true
+;; reverse's own cost is fixed: it does not grow with the width
+(< (abs (- r8 r2)) 512) -- true
+(> d2 (* 2000 16)) -- true
+;; the answers
+(map (fn [q] (at (eval (parse q)) 'r)) Q) -- (list [45] [45] [45] [-45] [10])
+(at (select {r: (map h7 c0) from: T}) 'r) -- [45 46 47 48 49 50 51 52 53 54]
+(at (eval (parse R)) 'r) -- [45]
+(at (eval (parse D)) 'r) -- [495]
+(set T 0)
+
+;; A column a lambda's parameter hides is not read: over a compressed
+;; table it stays encoded, for a written lambda and a named helper alike.
+(.sys.exec "rm -rf /tmp/rfl_wide_hidden_3528")
+(set Th (table (map (fn [i] (as 'sym (format "c%" i))) (til 24)) (map (fn [i] (+ i (til 65536))) (til 24))))
+(.db.splayed.set "/tmp/rfl_wide_hidden_3528/t/" Th {compress: true})
+(set Fh (.db.splayed.get "/tmp/rfl_wide_hidden_3528/t/"))
+(set hp (fn [c6] (+ c6 1)))
+(at (.idx.info Fh 'c5) 'materialized) -- false
+(at (select {r: (sum (map (fn [c5] (+ c5 1)) c0)) from: Fh}) 'r) -- [2147516416]
+(at (.idx.info Fh 'c0) 'materialized) -- true
+(at (.idx.info Fh 'c5) 'materialized) -- false
+(at (select {r: (sum (map hp c1)) from: Fh}) 'r) -- [2147581952]
+(at (.idx.info Fh 'c6) 'materialized) -- false
+;; a parameter hides nothing in a helper it calls: hq reads the column c7
+(set hq (fn [x] (+ x (first c7))))
+(at (select {r: (sum (map (fn [c7] (hq c7)) c2)) from: Fh}) 'r) -- (at (select {r: (sum (map (fn [x] (+ x (first c7))) c2)) from: Th}) 'r)
+(at (.idx.info Fh 'c7) 'materialized) -- true
+(set Fh 0)
+(set Th 0)
+(.sys.exec "rm -rf /tmp/rfl_wide_hidden_3528")
