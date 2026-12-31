@@ -153,6 +153,7 @@ typedef struct {
     uint32_t ts_scatter_tasks;      /* ...of which switched to raw scatter */
     uint64_t ts_tables;             /* ...tables created across all tasks */
     uint32_t radix_waves;           /* last radix run: payload waves (1 = one pass) */
+    uint32_t radix_slices;          /* ...input slices passed over in turn (0 = one pass) */
     uint64_t radix_compacted;       /* ...partitions reduced to their top-N candidates */
     uint64_t radix_spill_bytes;     /* ...bytes written to (and read back from) its spill file */
     uint64_t radix_spill_buf;       /* ...bytes of its write and read-back buffers */

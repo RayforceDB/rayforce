@@ -22,6 +22,7 @@
 #include "store/enc.h"      /* RAY_ENC_CHUNK: directory statistics per chunk */
 #include "store/enccol.h"   /* ray_enc_chunk_stat_t */
 #include "store/enceval.h"  /* ray_enc_runs: COUNT groups on key runs */
+#include "ops/spill_page.h"  /* the radix spill file's pages */
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
@@ -6642,8 +6643,11 @@ typedef struct {
  * by their n uint32 payload slots inside the wave — at a file offset taken
  * from one shared tail, so every write is a large sequential pwrite.  A wave
  * is read back block by block (pread) straight into the payload slots, then
- * reduced like any other wave.  Written once, read once, unlinked at once. */
-typedef struct { int64_t off; uint32_t n; uint32_t wave; } agg_radix_blk_t;
+ * reduced like any other wave.  Written once, read once, unlinked at once.
+ * With a page codec (ray_spill_codec, RAY_SPILL_ENC by default) a block is
+ * one page (spill_page.h) of the records' fields and the slots, of `len`
+ * bytes; raw, the records then the slots as they lie in the buffer. */
+typedef struct { int64_t off; uint32_t n; uint32_t wave; uint32_t len; } agg_radix_blk_t;
 typedef struct { char* buf; uint32_t n; } agg_radix_sbuf_t;
 typedef struct agg_radix_spill_s {
     int                fd;
@@ -6660,6 +6664,13 @@ typedef struct agg_radix_spill_s {
     _Atomic(int64_t)   n_blks;
     _Atomic(int64_t)   tail;
     _Atomic(int)       err;
+    /* Pages (codec != RAY_SPILL_RAW): the record's fields (p their offset
+     * in a record, stride rec), then the slots (p 0, stride 4); a worker's
+     * page buffer, rstride bytes (a page read back there too). */
+    ray_spill_codec_t  codec;
+    ray_spill_col_t    fld[RAY_SPILL_MAX_COLS];
+    int                nfld;
+    ray_enc_buf_t*     pbuf;       /* [nw] */
 } agg_radix_spill_t;
 
 typedef struct {
@@ -6678,18 +6689,23 @@ typedef struct {
                                      * partition selection; phase 2 shifts
                                      * them out before slot indexing */
     /* Phase-1 chunking of the input space [0, n_in) (selected-row space in
-     * sel mode): chunk c covers [c*chunk_rows, min((c+1)*chunk_rows, n_in)). */
+     * sel mode): chunk c covers [pos_lo + c*chunk_rows, min(pos_lo +
+     * (c+1)*chunk_rows, pos_hi)).  One pass over the whole input is the
+     * slice [0, n_in); a sliced run (agg_radix_slice_rows) passes over the
+     * slices in turn. */
     int64_t             n_in;
     int64_t             chunk_rows;
     uint32_t            n_chunks;
+    int64_t             pos_lo, pos_hi;
     /* [n_chunks * n_parts]: pass 1 stores per-(chunk, partition) row counts;
      * the prefix pass turns them into each chunk's offset inside partition
      * p's slot range; pass 2 uses its chunk's row as write cursors. */
     uint32_t*           cnt;
     int64_t*            part_start; /* [n_parts + 1] record index of p's slots */
     char*               pay;        /* [n_in * rec] payload records */
-    uint16_t*           pid;        /* [n_in] partition of each input position
-                                     * (pass 1 writes, pass 2 reads) */
+    uint16_t*           pid;        /* [pos_hi - pos_lo] partition of each input
+                                     * position, at pos - pos_lo (pass 1
+                                     * writes, pass 2 reads) */
     agg_radix_part_t*   parts;      /* [n_parts] */
     _Atomic(int)        part_overflow; /* a partition exceeds UINT32_MAX rows */
     /* Per-row payload record layout (bytes), computed once by the caller:
@@ -6758,6 +6774,10 @@ typedef struct {
      * per-(worker, wave) buffers written to the spill file. */
     const uint16_t*     wave_of;
     struct agg_radix_spill_s* spill;
+    /* Slices (agg_radix_slice_rows): each partition's hash table lives
+     * from slice to slice (slots[p]); phase 2 of the last slice frees it. */
+    struct agg_radix_slot_s* slots;
+    bool                last_slice;
 } agg_radix_ctx_t;
 
 /* Avalanche finalizer shared by the radix scatter (partition selection) and
@@ -6860,11 +6880,11 @@ RAY_INLINE void agg_radix_visit(agg_radix_ctx_t* c, uint32_t* cur,
         }
         h = agg_radix_fmix64(h);
         uint32_t p = (uint32_t)(h & (c->n_parts - 1));
-        c->pid[pos] = (uint16_t)p;
+        c->pid[pos - c->pos_lo] = (uint16_t)p;
         cur[p]++;
         return;
     }
-    uint32_t p = c->pid[pos];
+    uint32_t p = c->pid[pos - c->pos_lo];
     if (wave && (p < c->wave_lo || p >= c->wave_hi)) return;
     agg_radix_put(c, c->pay + (size_t)(c->part_start[p] - c->pay_base + cur[p]++) * c->rec, r, pos);
 }
@@ -6885,11 +6905,11 @@ RAY_INLINE void agg_radix_visit_view(agg_radix_ctx_t* c, const agg_view_t* v, ui
         }
         h = agg_radix_fmix64(h);
         uint32_t p = (uint32_t)(h & (c->n_parts - 1));
-        c->pid[pos] = (uint16_t)p;
+        c->pid[pos - c->pos_lo] = (uint16_t)p;
         cur[p]++;
         return;
     }
-    uint32_t p = c->pid[pos];
+    uint32_t p = c->pid[pos - c->pos_lo];
     if (wave && (p < c->wave_lo || p >= c->wave_hi)) return;
     agg_radix_put_view(c, v, c->pay + (size_t)(c->part_start[p] - c->pay_base + cur[p]++) * c->rec, r, pos);
 }
@@ -7216,9 +7236,9 @@ static void agg_radix_scatter_compact(const agg_radix_ctx_t* c, char* dst, const
  * records of its partitions. */
 static void agg_radix_chunk_staged(agg_radix_ctx_t* c, int64_t ch, uint32_t wid, bool scatter, bool wave,
                                    agg_curs_t* cs) {
-    int64_t start = ch * c->chunk_rows;
+    int64_t start = c->pos_lo + ch * c->chunk_rows;
     int64_t end = start + c->chunk_rows;
-    if (end > c->n_in) end = c->n_in;
+    if (end > c->pos_hi) end = c->pos_hi;
     uint32_t* cur = c->cnt + (size_t)ch * c->n_parts;
     if (!scatter) memset(cur, 0, (size_t)c->n_parts * sizeof(uint32_t));
     const agg_rr_t* rr = scatter ? c->rr : c->count_rr;   /* pass 1 hashes the keys only */
@@ -7249,9 +7269,9 @@ static void agg_radix_chunk_staged(agg_radix_ctx_t* c, int64_t ch, uint32_t wid,
  * count row doubles as its pass-2 write cursors and is touched only by the
  * task running that chunk.  A staged context runs agg_radix_chunk_staged. */
 RAY_INLINE void agg_radix_chunk_pass(agg_radix_ctx_t* c, int64_t ch, bool scatter, bool wave) {
-    int64_t start = ch * c->chunk_rows;
+    int64_t start = c->pos_lo + ch * c->chunk_rows;
     int64_t end = start + c->chunk_rows;
-    if (end > c->n_in) end = c->n_in;
+    if (end > c->pos_hi) end = c->pos_hi;
     uint32_t* cur = c->cnt + (size_t)ch * c->n_parts;
     if (!scatter) memset(cur, 0, (size_t)c->n_parts * sizeof(uint32_t));
     if (c->sel) {
@@ -7281,7 +7301,7 @@ RAY_INLINE void agg_radix_chunk_pass(agg_radix_ctx_t* c, int64_t ch, bool scatte
 static bool agg_radix_task_curs(agg_radix_ctx_t* c, int64_t ch0, agg_curs_t* cs) {
     cs->cur = NULL;
     if (!c->rr->staged || agg_curs_init(cs, c->rr)) return true;
-    ray_scan_fail_note(c->rr->fail, ch0 * c->chunk_rows, ray_error("oom", NULL));
+    ray_scan_fail_note(c->rr->fail, c->pos_lo + ch0 * c->chunk_rows, ray_error("oom", NULL));
     return false;
 }
 
@@ -7585,10 +7605,41 @@ static int agg_radix_spill_open(void) {
 #endif
 }
 
+/* The page columns of n records at rec (stride s->rec) and their n slots. */
+static int agg_radix_spill_cols(const agg_radix_spill_t* s, char* rec, char* slots, uint32_t n,
+                                ray_spill_col_t* cols) {
+    (void)n;
+    for (int f = 0; f < s->nfld; f++) {
+        cols[f] = s->fld[f];
+        cols[f].p = rec + (size_t)(uintptr_t)s->fld[f].p;
+    }
+    cols[s->nfld] = (ray_spill_col_t){ slots, sizeof(uint32_t), sizeof(uint32_t), false };
+    return s->nfld + 1;
+}
+
 /* Append a full (or the last) buffer of one wave as one block. */
 static void agg_radix_spill_flush(agg_radix_spill_t* s, agg_radix_sbuf_t* b, uint32_t wave) {
     if (!b->n) return;
 #if AGG_RADIX_FILE_SPILL
+    if (s->codec != RAY_SPILL_RAW) {
+        ray_enc_buf_t* pb = &s->pbuf[(size_t)(b - s->bufs) / s->n_waves];
+        ray_spill_col_t cols[RAY_SPILL_MAX_COLS];
+        int nc = agg_radix_spill_cols(s, b->buf, b->buf + (size_t)s->bcap * s->rec, b->n, cols);
+        pb->len = 0;
+        int64_t bi = atomic_fetch_add_explicit(&s->n_blks, 1, memory_order_relaxed);
+        if (bi >= s->blk_cap || !ray_spill_page_put(s->codec, cols, nc, b->n, pb) || pb->len > s->rstride) {
+            atomic_store_explicit(&s->err, 1, memory_order_relaxed);
+            b->n = 0;
+            return;
+        }
+        int64_t off = atomic_fetch_add_explicit(&s->tail, (int64_t)pb->len, memory_order_relaxed);
+        if (ray_agg_radix_spill == 4 || !agg_spill_pwrite(s->fd, (const char*)pb->p, pb->len, off))
+            atomic_store_explicit(&s->err, 1, memory_order_relaxed);
+        else
+            s->blks[bi] = (agg_radix_blk_t){ off, b->n, wave, (uint32_t)pb->len };
+        b->n = 0;
+        return;
+    }
     size_t rb = (size_t)b->n * s->rec, sb = (size_t)b->n * sizeof(uint32_t);
     int64_t bi = atomic_fetch_add_explicit(&s->n_blks, 1, memory_order_relaxed);
     int64_t off = atomic_fetch_add_explicit(&s->tail, (int64_t)(rb + sb), memory_order_relaxed);
@@ -7597,7 +7648,7 @@ static void agg_radix_spill_flush(agg_radix_spill_t* s, agg_radix_sbuf_t* b, uin
         !agg_spill_pwrite(s->fd, b->buf + (size_t)s->bcap * s->rec, sb, off + (int64_t)rb))
         atomic_store_explicit(&s->err, 1, memory_order_relaxed);
     else
-        s->blks[bi] = (agg_radix_blk_t){ off, b->n, wave };
+        s->blks[bi] = (agg_radix_blk_t){ off, b->n, wave, 0 };
 #else
     (void)wave;
     atomic_store_explicit(&s->err, 1, memory_order_relaxed);
@@ -7614,7 +7665,7 @@ static void agg_radix_spill_flush(agg_radix_spill_t* s, agg_radix_sbuf_t* b, uin
 RAY_INLINE char* agg_radix_spill_dst(agg_radix_ctx_t* c, uint32_t* cur,
                                      agg_radix_sbuf_t* wb, int64_t pos) {
     agg_radix_spill_t* s = c->spill;
-    uint32_t p = c->pid[pos];
+    uint32_t p = c->pid[pos];   /* a spilled run is never sliced: pos_lo is 0 */
     uint32_t w = c->wave_of[p];
     int64_t slot = c->part_start[p] - s->wave_base[w] + cur[p]++;
     if (w == 0) return c->pay + (size_t)slot * c->rec;
@@ -7715,8 +7766,17 @@ static void agg_radix_readback_fn(void* vctx, uint32_t wid, int64_t start, int64
         size_t rbytes = (size_t)bk->n * c->rec;
         if (ray_agg_radix_spill == 5)   /* test fault: the pool is cancelled mid read-back */
             atomic_store_explicit(&ray_pool_get()->cancelled, 1, memory_order_relaxed);
-        if (ray_agg_radix_spill == 3 ||
-            !agg_spill_pread(s->fd, rb, rbytes + (size_t)bk->n * sizeof(uint32_t), bk->off)) {
+        if (s->codec != RAY_SPILL_RAW) {
+            char* cb = (char*)s->pbuf[wid].p;   /* the worker's page buffer: no page is written now */
+            ray_spill_col_t cols[RAY_SPILL_MAX_COLS];
+            int nc = agg_radix_spill_cols(s, rb, rb + rbytes, bk->n, cols);
+            if (ray_agg_radix_spill == 3 || !agg_spill_pread(s->fd, cb, bk->len, bk->off) ||
+                !ray_spill_page_get((const uint8_t*)cb, bk->len, cols, nc, bk->n)) {
+                atomic_store_explicit(&s->err, 1, memory_order_relaxed);
+                continue;
+            }
+        } else if (ray_agg_radix_spill == 3 ||
+                   !agg_spill_pread(s->fd, rb, rbytes + (size_t)bk->n * sizeof(uint32_t), bk->off)) {
             atomic_store_explicit(&s->err, 1, memory_order_relaxed);
             continue;
         }
@@ -7910,6 +7970,183 @@ static void agg_radix_group_fn(void* vctx, uint32_t wid, int64_t start, int64_t 
         for (uint32_t a = 0; a < n_aggs; a++) { ray_free_raw(gv[a]); ray_free_raw(gy[a]); }
         ray_free_raw(gv); ray_free_raw(gy);
         pr->oom = 1; return;
+    }
+}
+
+/* Phase 2 of a sliced run (agg_radix_slice_rows): the input is passed over
+ * in slices of consecutive positions, each slice counted, scattered into a
+ * payload of the slice's records and grouped here, so the payload holds one
+ * slice and not the whole input.  A partition's groups, their states and
+ * its hash table live from slice to slice: the table's slots (group index,
+ * -1 empty) and salts, sized to a power of two at most half full, and the
+ * capacity of the group arrays.  The groups' keys are compared in the
+ * partition's key array (an earlier slice's records are gone).
+ *
+ * A partition's records reach it slice after slice, each slice's in input
+ * order, so it meets its rows in the same order as one pass: the groups are
+ * numbered alike, their first rows are the same, and every group's state is
+ * updated by the same values in the same order (a float sum adds in the
+ * same sequence) — the result is the one pass's, byte for byte. */
+typedef struct agg_radix_slot_s {
+    int32_t* ht;
+    uint8_t* salt;
+    int64_t  cap;
+    int64_t  gcap;
+} agg_radix_slot_t;
+
+RAY_INLINE uint64_t agg_radix_keys_hash(const int64_t* keys, uint32_t n_keys) {
+    uint64_t h = 1469598103934665603ULL;
+    for (uint32_t k = 0; k < n_keys; k++) { h ^= (uint64_t)keys[k]; h *= 1099511628211ULL; }
+    return agg_radix_fmix64(h);
+}
+
+/* Rebuild partition table t at `cap` slots from its ng groups' keys. */
+static bool agg_radix_slot_rebuild(agg_radix_slot_t* t, const int64_t* gkeys, uint32_t n_keys,
+                                   int64_t ng, int64_t cap, uint32_t part_bits) {
+    int32_t* ht = ray_alloc_raw((size_t)cap * sizeof(int32_t));
+    uint8_t* salt = ray_alloc_raw((size_t)cap);
+    if (!ht || !salt) { ray_free_raw(ht); ray_free_raw(salt); return false; }
+    for (int64_t i = 0; i < cap; i++) ht[i] = -1;
+    uint64_t mask = (uint64_t)cap - 1;
+    for (int64_t gg = 0; gg < ng; gg++) {
+        uint64_t h = agg_radix_keys_hash(gkeys + (size_t)gg * n_keys, n_keys);
+        uint64_t slot = (h >> part_bits) & mask;
+        while (ht[slot] >= 0) slot = (slot + 1) & mask;
+        ht[slot] = (int32_t)gg;
+        salt[slot] = (uint8_t)(h >> 56);
+    }
+    ray_free_raw(t->ht); ray_free_raw(t->salt);
+    t->ht = ht; t->salt = salt; t->cap = cap;
+    return true;
+}
+
+static void agg_radix_slots_free(agg_radix_slot_t* slots, uint32_t n_parts) {
+    if (!slots) return;
+    for (uint32_t p = 0; p < n_parts; p++) { ray_free_raw(slots[p].ht); ray_free_raw(slots[p].salt); }
+    ray_free_raw(slots);
+}
+
+/* The slice's records of partitions [start, end) into their groups.  The
+ * partition's arrays are published in parts[p] after every growth, so an
+ * error leaves them for agg_radix_parts_destroy. */
+static void agg_radix_group_slice_fn(void* vctx, uint32_t wid, int64_t start, int64_t end) {
+    (void)wid;
+    agg_radix_ctx_t* c = (agg_radix_ctx_t*)vctx;
+    uint32_t n_keys = c->n_keys, n_aggs = c->n_aggs;
+    size_t key_bytes = (size_t)n_keys * 8;
+    size_t kw = n_keys ? n_keys : 1;
+    for (int64_t pi = start; pi < end; pi++) {
+        uint32_t p = (uint32_t)pi;
+        agg_radix_part_t* pr = &c->parts[p];
+        agg_radix_slot_t* t = &c->slots[p];
+        int64_t total = c->part_start[p + 1] - c->part_start[p];
+        if (total > 0) {
+            if (!pr->states) {   /* the partition's first rows */
+                int64_t gcap = total < 256 ? total : 256;
+                if (gcap < 16) gcap = 16;
+                pr->states = ray_alloc_raw((size_t)gcap * c->block);
+                pr->first_row = ray_alloc_raw((size_t)gcap * sizeof(int64_t));
+                pr->keys = ray_alloc_raw((size_t)gcap * kw * sizeof(int64_t));
+                if (!pr->states || !pr->first_row || !pr->keys) { pr->oom = 1; return; }
+                t->gcap = gcap;
+            }
+            if (!t->ht) {
+                int64_t cap = 16;
+                while (cap < total * 2) cap <<= 1;
+                if (!agg_radix_slot_rebuild(t, pr->keys, n_keys, pr->ng, cap, c->part_bits)) { pr->oom = 1; return; }
+            }
+            uint32_t* gid = ray_alloc_raw((size_t)total * sizeof(uint32_t));
+            char** gv = ray_calloc_raw((size_t)(n_aggs ? n_aggs : 1) * sizeof(char*));
+            char** gy = ray_calloc_raw((size_t)(n_aggs ? n_aggs : 1) * sizeof(char*));
+            bool ok = gid && gv && gy;
+            for (uint32_t a = 0; ok && a < n_aggs; a++) {
+                if (c->val_data[a]) {
+                    uint8_t ez = c->val_esz[a];
+                    if (!(gv[a] = ray_alloc_raw((size_t)total * (ez ? ez : 1)))) ok = false;
+                }
+                if (ok && c->val2_data[a]) {
+                    uint8_t ez2 = c->val2_esz[a];
+                    if (!(gy[a] = ray_alloc_raw((size_t)total * (ez2 ? ez2 : 1)))) ok = false;
+                }
+            }
+            int64_t ng = pr->ng;
+            const char* rec = c->pay + (size_t)c->part_start[p] * c->rec;
+            for (int64_t i = 0; ok && i < total; i++, rec += c->rec) {
+                const int64_t* keys = (const int64_t*)rec;
+                int64_t r;
+                memcpy(&r, rec + c->row_off, sizeof(r));
+                for (uint32_t a = 0; a < n_aggs; a++) {
+                    if (gv[a]) { uint8_t ez = c->val_esz[a];
+                        memcpy(gv[a] + (size_t)i * ez, rec + c->val_off[a], ez); }
+                    if (gy[a]) { uint8_t ez2 = c->val2_esz[a];
+                        memcpy(gy[a] + (size_t)i * ez2, rec + c->val2_off[a], ez2); }
+                }
+                uint64_t h = agg_radix_keys_hash(keys, n_keys);
+                uint8_t salt = (uint8_t)(h >> 56);
+                int32_t gg = -1;
+                for (;;) {
+                    uint64_t mask = (uint64_t)t->cap - 1;
+                    uint64_t slot = (h >> c->part_bits) & mask;
+                    int32_t gp;
+                    while ((gp = t->ht[slot]) >= 0) {
+                        if (t->salt[slot] == salt &&
+                            memcmp(keys, pr->keys + (size_t)gp * n_keys, key_bytes) == 0) { gg = gp; break; }
+                        slot = (slot + 1) & mask;
+                    }
+                    if (gg >= 0) {
+                        if (r < pr->first_row[gg]) pr->first_row[gg] = r;   /* MIN */
+                        break;
+                    }
+                    if ((ng + 1) * 2 > t->cap) {   /* past half full: twice the slots */
+                        if (!agg_radix_slot_rebuild(t, pr->keys, n_keys, ng, t->cap * 2, c->part_bits)) ok = false;
+                        if (!ok) break;
+                        continue;
+                    }
+                    if (ng >= t->gcap) {           /* grow the group arrays */
+                        int64_t ncap = t->gcap * 2;
+                        void* ns = ray_realloc_raw(pr->states, (size_t)ncap * c->block);
+                        if (ns) pr->states = ns;
+                        void* nk = ns ? ray_realloc_raw(pr->keys, (size_t)ncap * kw * sizeof(int64_t)) : NULL;
+                        if (nk) pr->keys = nk;
+                        void* nf = nk ? ray_realloc_raw(pr->first_row, (size_t)ncap * sizeof(int64_t)) : NULL;
+                        if (nf) pr->first_row = nf;
+                        if (!nf) { ok = false; break; }
+                        t->gcap = ncap;
+                    }
+                    gg = (int32_t)ng;
+                    t->ht[slot] = gg;
+                    t->salt[slot] = salt;
+                    pr->first_row[gg] = r;
+                    memcpy(pr->keys + (size_t)gg * n_keys, keys, key_bytes);
+                    for (uint32_t a = 0; a < n_aggs; a++)
+                        c->vts[a]->init(pr->states + (size_t)gg * c->block + c->off[a]);
+                    pr->ng = ++ng;
+                    break;
+                }
+                if (ok) gid[i] = (uint32_t)gg;
+            }
+            for (uint32_t a = 0; ok && a < n_aggs; a++) {
+                if (c->vts[a]->update_batch2) {             /* binary agg (pearson) */
+                    ray_valid_t vx = { gv[a], c->val_types[a],  c->val_hasnull[a] };
+                    ray_valid_t vy = { gy[a], c->val2_types[a], c->val2_hasnull[a] };
+                    c->vts[a]->update_batch2(pr->states + c->off[a], c->block, gid,
+                                             gv[a], gy[a], &vx, &vy, total, NULL);
+                } else if (c->val_data[a]) {                /* unary agg over a column */
+                    ray_valid_t valid = { gv[a], c->val_types[a], c->val_hasnull[a] };
+                    c->vts[a]->update_batch(pr->states + c->off[a], c->block, gid, gv[a], &valid, total, NULL);
+                } else {                                    /* COUNT (no value column) */
+                    ray_valid_t valid = { NULL, c->val_types[a], false };
+                    c->vts[a]->update_batch(pr->states + c->off[a], c->block, gid, NULL, &valid, total, NULL);
+                }
+            }
+            for (uint32_t a = 0; gv && gy && a < n_aggs; a++) { ray_free_raw(gv[a]); ray_free_raw(gy[a]); }
+            ray_free_raw(gv); ray_free_raw(gy); ray_free_raw(gid);
+            if (!ok) { pr->oom = 1; return; }
+        }
+        if (c->last_slice) {
+            ray_free_raw(t->ht); ray_free_raw(t->salt);
+            t->ht = NULL; t->salt = NULL;
+        }
     }
 }
 
@@ -9384,6 +9621,32 @@ static bool agg_radix_may_wave(int64_t n_in, uint32_t n_parts, size_t rec, size_
     return (double)n_in * (double)rec > room;
 }
 
+/* Rows per slice of a radix run that keeps every group, or 0 for one pass
+ * over the whole input.  One pass holds a record and a partition id for
+ * every input position at once (rec + 2 bytes a row: 26 GB for a billion
+ * rows of two keys and a count), however few groups they make; a sliced run
+ * holds one slice's (agg_radix_group_slice_fn), and the groups.  The input
+ * is sliced when its records would take more than half the room the heap's
+ * anonymous watermark leaves above the committed memory: a slice's records
+ * then take at most a quarter of it, the rest is the groups' and the
+ * workers'.  A slice is never shorter than 64 rows a partition (a phase 2
+ * over fewer rows costs more in its tables than it saves) nor than 64K
+ * rows.  Unknown RAM (no watermark): one pass, as before. */
+#define AGG_RADIX_SLICE_MIN_ROWS ((int64_t)1 << 16)
+#define AGG_RADIX_SLICE_PART_ROWS 64
+static int64_t agg_radix_slice_rows(int64_t n_in, size_t rec, uint32_t n_parts) {
+    int64_t wm = ray_heap_anon_watermark();
+    if (wm <= 0 || n_in <= 0) return 0;
+    int64_t room = wm - ray_heap_anon_committed();
+    double row = (double)rec + sizeof(uint16_t);
+    if ((double)n_in * row <= (double)(room > 0 ? room : 0) / 2) return 0;
+    int64_t least = (int64_t)n_parts * AGG_RADIX_SLICE_PART_ROWS;
+    if (least < AGG_RADIX_SLICE_MIN_ROWS) least = AGG_RADIX_SLICE_MIN_ROWS;
+    int64_t rows = room > 0 ? (int64_t)((double)room / 4 / row) : 0;
+    if (rows < least) rows = least;
+    return rows < n_in ? rows : 0;
+}
+
 /* Whether a radix dispatch must not be followed by the next: the pool was
  * cancelled, or (a staged context) a range read failed. */
 static bool agg_radix_stopped(const agg_radix_ctx_t* c, ray_pool_t* pool) {
@@ -9460,6 +9723,17 @@ static bool agg_radix_spill_wanted(int64_t file_bytes, uint32_t n_waves,
  * size for every wave exceed it, nothing is scattered and the caller
  * re-scans (returns 0). */
 #define AGG_RADIX_SPILL_MIN_BUF ((int64_t)64 << 10)
+static void agg_radix_spill_pages_free(agg_radix_spill_t* s, uint32_t nw) {
+    if (s->pbuf) for (uint32_t t = 0; t < nw; t++) ray_enc_buf_free(&s->pbuf[t]);
+    ray_free_raw(s->pbuf);
+    s->pbuf = NULL;
+}
+/* The aggregates' inputs a record holds. */
+static int agg_radix_n_inputs(const agg_radix_ctx_t* c) {
+    int n = 0;
+    for (uint32_t a = 0; a < c->n_aggs; a++) n += (c->val_data[a] != NULL) + (c->val2_data[a] != NULL);
+    return n;
+}
 static uint32_t agg_radix_spill_run(agg_radix_ctx_t* c, ray_pool_t* pool, uint32_t nw,
                                     const uint32_t* cut, uint32_t n_waves, int64_t buf_bytes,
                                     bool* cancelled, int* oom, uint64_t* bytes) {
@@ -9471,10 +9745,34 @@ static uint32_t agg_radix_spill_run(agg_radix_ctx_t* c, ray_pool_t* pool, uint32
     uint32_t bcap = (uint32_t)(per / (int64_t)ent);
     if (bcap < 1) bcap = 1;
     size_t stride = ((size_t)bcap * ent + 7) & ~(size_t)7;   /* records stay 8-aligned */
-    if ((double)nw * n_waves * (double)stride > (double)buf_bytes) return 0;
-    route_stats.radix_spill_buf = (uint64_t)nw * n_waves * stride;
+    ray_spill_codec_t codec = ray_spill_codec();
+    agg_radix_spill_t sp = { .fd = -1, .n_waves = n_waves, .bcap = bcap, .rec = c->rec, .codec = codec };
+    if (codec != RAY_SPILL_RAW) {
+        /* the fields: the keys, each aggregate's inputs, the row */
+        int nf = 0;
+        for (uint32_t k = 0; k < c->n_keys && nf < RAY_SPILL_MAX_COLS - 1; k++)
+            sp.fld[nf++] = (ray_spill_col_t){ (void*)(uintptr_t)((size_t)k * 8), c->rec, 8, true };
+        for (uint32_t a = 0; a < c->n_aggs; a++) {
+            if (c->val_data[a] && nf < RAY_SPILL_MAX_COLS - 1)
+                sp.fld[nf++] = (ray_spill_col_t){ (void*)(uintptr_t)c->val_off[a], c->rec, c->val_esz[a], true };
+            if (c->val2_data[a] && nf < RAY_SPILL_MAX_COLS - 1)
+                sp.fld[nf++] = (ray_spill_col_t){ (void*)(uintptr_t)c->val2_off[a], c->rec, c->val2_esz[a], true };
+        }
+        if (c->needs_row && nf < RAY_SPILL_MAX_COLS - 1)
+            sp.fld[nf++] = (ray_spill_col_t){ (void*)(uintptr_t)c->row_off, c->rec, 8, true };
+        if (nf != (int)(c->n_keys + (uint32_t)c->needs_row) + agg_radix_n_inputs(c)) codec = sp.codec = RAY_SPILL_RAW;
+        sp.nfld = nf;
+        /* the buffers: a worker's page besides (a page read back too), each
+         * a page that would not shrink and goes raw: the raw bytes, each
+         * column padded to 8, and its head; raw pages when they do not fit */
+        size_t pstride = stride + (size_t)(nf + 2) * 8 + RAY_SPILL_PAGE_SLACK;
+        if ((double)nw * (n_waves + 1) * (double)pstride > (double)buf_bytes) codec = sp.codec = RAY_SPILL_RAW;
+        else stride = pstride;
+    }
+    uint32_t n_bufs = n_waves + (codec != RAY_SPILL_RAW);
+    if ((double)nw * n_bufs * (double)stride > (double)buf_bytes) return 0;
+    route_stats.radix_spill_buf = (uint64_t)nw * n_bufs * stride;
     int64_t spilled = c->part_start[n_parts] - c->part_start[cut[1]];
-    agg_radix_spill_t sp = { .fd = -1, .n_waves = n_waves, .bcap = bcap, .rec = c->rec };
     atomic_init(&sp.n_blks, 0); atomic_init(&sp.tail, 0); atomic_init(&sp.err, 0);
     sp.blk_cap = spilled / bcap + (int64_t)nw * n_waves + 1;
     uint16_t* wave_of = ray_alloc_raw((size_t)n_parts * sizeof(uint16_t));
@@ -9482,12 +9780,23 @@ static uint32_t agg_radix_spill_run(agg_radix_ctx_t* c, ray_pool_t* pool, uint32
     sp.bufs = ray_calloc_raw((size_t)nw * n_waves * sizeof(agg_radix_sbuf_t));
     sp.rstride = stride;
     char* bufmem = ray_alloc_raw((size_t)nw * (n_waves - 1) * stride);
-    sp.rbuf = ray_alloc_raw((size_t)nw * stride);
+    sp.rbuf = ray_calloc_raw((size_t)nw * stride);   /* bytes no field covers read back as zeros */
+    bool pages_ok = true;
+    if (codec != RAY_SPILL_RAW) {
+        sp.pbuf = ray_calloc_raw((size_t)nw * sizeof(ray_enc_buf_t));
+        pages_ok = sp.pbuf != NULL;
+        for (uint32_t t = 0; pages_ok && t < nw; t++) {
+            sp.pbuf[t].p = ray_alloc_raw(stride);
+            sp.pbuf[t].cap = stride;
+            pages_ok = sp.pbuf[t].p != NULL;
+        }
+    }
     sp.blks = ray_alloc_raw((size_t)sp.blk_cap * sizeof(agg_radix_blk_t));
     int64_t* wave_blks = ray_alloc_raw((size_t)sp.blk_cap * sizeof(int64_t));
-    sp.fd = (wave_of && wave_base && sp.bufs && bufmem && sp.rbuf && sp.blks && wave_blks)
+    sp.fd = (wave_of && wave_base && sp.bufs && bufmem && sp.rbuf && sp.blks && wave_blks && pages_ok)
           ? agg_radix_spill_open() : -1;
     if (sp.fd < 0) {
+        agg_radix_spill_pages_free(&sp, nw);
         ray_free_raw(wave_of); ray_free_raw(wave_base); ray_free_raw(sp.bufs);
         ray_free_raw(bufmem); ray_free_raw(sp.rbuf); ray_free_raw(sp.blks); ray_free_raw(wave_blks);
         return 0;
@@ -9550,6 +9859,7 @@ static uint32_t agg_radix_spill_run(agg_radix_ctx_t* c, ray_pool_t* pool, uint32
     close(sp.fd);
 #endif
     c->spill = NULL; c->wave_of = NULL; c->part_lo = 0; c->pay_base = 0;
+    agg_radix_spill_pages_free(&sp, nw);
     ray_free_raw(wave_of); ray_free_raw(wave_base); ray_free_raw(sp.bufs);
     ray_free_raw(sp.rbuf); ray_free_raw(sp.blks); ray_free_raw(wave_blks);
     return next;
@@ -10367,7 +10677,17 @@ static ray_t* exec_group_v2_parallel_radix(
         chunk_rows = (int64_t)(((uint64_t)n_in + want - 1) / want);   /* the two passes' chunks */
         if (chunk_rows < 1) chunk_rows = 1;
     }
-    uint32_t n_chunks = (uint32_t)((n_in + chunk_rows - 1) / chunk_rows);
+    /* A run that keeps every group and whose records would not fit beside
+     * the groups passes over the input in slices (agg_radix_slice_rows):
+     * the two passes over each slice's chunks, a few per worker. */
+    int64_t slice = cmp_cap == 0 ? agg_radix_slice_rows(n_in, rec, n_parts) : 0;
+    if (slice > 0) {
+        fused = false;
+        int64_t per = (int64_t)nw * AGG_RADIX_CHUNKS_PER_WORKER;
+        chunk_rows = (slice + per - 1) / per;
+        if (chunk_rows < 1) chunk_rows = 1;
+    }
+    uint32_t n_chunks = (uint32_t)(((slice > 0 ? slice : n_in) + chunk_rows - 1) / chunk_rows);
 
     /* O(1) allocations whatever the worker count: the count matrix and the
      * partition ids live until the last scatter pass ends (fused: no ids;
@@ -10378,10 +10698,14 @@ static ray_t* exec_group_v2_parallel_radix(
     agg_radix_part_t* parts = ray_calloc_raw((size_t)n_parts * sizeof(agg_radix_part_t));
     uint32_t* cnt = ray_alloc_raw((size_t)(n_chunks ? n_chunks : 1) * n_parts * sizeof(uint32_t));
     int64_t* part_start = ray_alloc_raw(((size_t)n_parts + 1) * sizeof(int64_t));
-    uint16_t* pid = fused ? NULL : ray_alloc_raw((size_t)(n_in ? n_in : 1) * sizeof(uint16_t));
+    uint16_t* pid = fused ? NULL : ray_alloc_raw((size_t)((slice > 0 ? slice : n_in) ? (slice > 0 ? slice : n_in) : 1) * sizeof(uint16_t));
     uint32_t* wave_cut = fused ? NULL : ray_alloc_raw(((size_t)n_parts + 1) * sizeof(uint32_t));
-    char* pay = fused ? ray_alloc_raw((size_t)(n_in ? n_in : 1) * rec) : NULL;
-    if (!parts || !cnt || !part_start || (fused ? !pay : (!pid || !wave_cut))) {
+    char* pay = fused ? ray_alloc_raw((size_t)(n_in ? n_in : 1) * rec)
+              : slice > 0 ? ray_alloc_raw((size_t)slice * rec) : NULL;
+    agg_radix_slot_t* slots = slice > 0 ? ray_calloc_raw((size_t)n_parts * sizeof(agg_radix_slot_t)) : NULL;
+    if (!parts || !cnt || !part_start || (fused ? !pay : (!pid || !wave_cut)) ||
+        (slice > 0 && (!pay || !slots))) {
+        ray_free_raw(slots);
         ray_free_raw(parts); ray_free_raw(cnt); ray_free_raw(part_start);
         ray_free_raw(pid); ray_free_raw(wave_cut); ray_free_raw(pay);
         scratch_free(off_hdr); agg_desc_free(&d);
@@ -10398,6 +10722,7 @@ static ray_t* exec_group_v2_parallel_radix(
         .nw = nw, .n_parts = n_parts,
         .part_bits = (uint32_t)__builtin_ctz(n_parts),
         .n_in = n_in, .chunk_rows = chunk_rows, .n_chunks = n_chunks,
+        .pos_lo = 0, .pos_hi = n_in, .slots = slots,
         .cnt = cnt, .part_start = part_start, .pay = pay, .pid = pid,
         .parts = parts,
         .rec = rec, .row_off = row_off, .needs_row = needs_row,
@@ -10474,6 +10799,65 @@ static ray_t* exec_group_v2_parallel_radix(
         scratch_free(off_hdr);
         ray_free_raw(ctx.runs); ctx.runs = NULL;
         ray_free_raw(pay); ctx.pay = NULL;
+        ray_free_raw(part_start); ctx.part_start = NULL;
+        if (cancelled || oom) {
+            agg_radix_parts_destroy(parts, n_parts, vts, off, block, n_aggs);
+            ray_free_raw(parts);
+            agg_desc_free(&d);
+            if (ferr) return ferr;
+            if (cancelled) return ray_error("cancel", NULL);
+            return exec_group_v2_parallel_smallhash(g, op, tbl, nrows,
+                    key_cols, key_syms, vts, off, block, sel, sel_prefix, n_sel);
+        }
+        return agg_parts_emit(ext, &d, parts, n_parts, pool, nw, key_cols, key_syms,
+                              vts, off, block, sel ? n_sel : nrows, group_limit, efp);
+    }
+
+    if (slice > 0) {
+        /* Each slice: the two passes over its chunks into the slice's
+         * payload, then its records into the partitions' groups, which
+         * the next slice resumes (agg_radix_group_slice_fn). */
+        route_stats.radix_slices = 0;
+        bool cancelled = false;
+        int oom = 0;
+        ray_t* ferr = NULL;
+        uint32_t n_bands = (n_parts + AGG_RADIX_PREFIX_BAND - 1) / AGG_RADIX_PREFIX_BAND;
+        for (int64_t s0 = 0; s0 < n_in && !cancelled && !oom; s0 += slice) {
+            ctx.pos_lo = s0;
+            ctx.pos_hi = n_in - s0 > slice ? s0 + slice : n_in;
+            ctx.last_slice = ctx.pos_hi == n_in;
+            ctx.n_chunks = (uint32_t)((ctx.pos_hi - s0 + chunk_rows - 1) / chunk_rows);
+            route_stats.radix_slices++;
+            ray_pool_dispatch_n(pool, ctx.rr->staged ? agg_radix_count_staged_fn : agg_radix_count_fn,
+                                &ctx, ctx.n_chunks);
+            if (d.staged && ray_scan_failed(&d.fail)) break;
+            if ((cancelled = pool_cancelled(pool))) break;
+            if (n_bands > 1 && (uint64_t)ctx.n_chunks * n_parts >= ((uint64_t)1 << 16))
+                ray_pool_dispatch_n(pool, agg_radix_prefix_fn, &ctx, n_bands);
+            else
+                agg_radix_prefix_fn(&ctx, 0, 0, n_bands);
+            if ((cancelled = pool_cancelled(pool))) break;
+            if ((oom = atomic_load_explicit(&ctx.part_overflow, memory_order_relaxed))) break;
+            for (uint32_t p = 0; p < n_parts; p++) part_start[p + 1] += part_start[p];
+            ray_pool_dispatch_n(pool, ctx.rr->staged ? agg_radix_scatter_staged_fn : agg_radix_scatter_fn,
+                                &ctx, ctx.n_chunks);
+            if ((cancelled = agg_radix_stopped(&ctx, pool))) break;
+            ray_pool_dispatch_n(pool, agg_radix_group_slice_fn, &ctx, n_parts);
+            cancelled = pool_cancelled(pool);
+            for (uint32_t p = 0; p < n_parts && !cancelled; p++)
+                if (parts[p].oom) { oom = 1; break; }
+            ray_profile_tick("radix: slice grouped");
+        }
+        ctx.pos_lo = 0; ctx.pos_hi = n_in; ctx.n_chunks = n_chunks;
+        if (d.staged && ray_scan_failed(&d.fail)) ferr = ray_scan_fail_finish(&d.fail, pool);
+        if (ferr) cancelled = true;
+        agg_radix_slots_free(slots, n_parts); ctx.slots = NULL;
+        ray_free_raw(cnt); ctx.cnt = NULL;
+        ray_free_raw(pid); ctx.pid = NULL;
+        ray_free_raw(count_srcs); ctx.count_rr = NULL;
+        ray_free_raw(wave_cut);
+        scratch_free(off_hdr);
+        agg_free_input_sized(pool, pay); ctx.pay = NULL;
         ray_free_raw(part_start); ctx.part_start = NULL;
         if (cancelled || oom) {
             agg_radix_parts_destroy(parts, n_parts, vts, off, block, n_aggs);
