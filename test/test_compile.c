@@ -1609,6 +1609,7 @@ static const struct { const char* wrap; const char* end; const char* in; } nest_
     { "(in 3 ", ")", "n" },      { "(+ 0 ", ")", "(do 1 n)" },       { "(+ 0 ", ")", "(do (let a (sum n)) (- n a))" },
     { "(+ 0 ", ")", "(sum V)" }, { "(pdH ", ")", "(pdH n)" },         { "((fn [z] (in 1 z)) ", ")", "n" },
     { "(if true ", " 0)", "n" }, { "(pdC ", ")", "(pdC n)" },         { "(do (let a 1) ", ")", "n" },
+    { "(+ 0 ", ")", "(+ 1 (let a (count n)))" },   /* the one-value test reads all of it (#3667) */
 };
 static const char* const nest_heads[][2] = {
     { "(select {r: ", " from: pdT})" }, { "(select {r: ", " from: pdT by: k})" }, { "(update {r: ", " from: pdT where: (> n 1)})" },
