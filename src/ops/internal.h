@@ -2049,6 +2049,25 @@ ray_t* exec_window_join(ray_graph_t* g, ray_op_t* op,
                         ray_t* left_table, ray_t* right_table);
 ray_t* ray_join_mask(ray_t* left_table, ray_t* right_table,
                      const int64_t* key_names, uint32_t n_keys, bool anti);
+/* How two time-key columns of an as-of or window join compare (#3509):
+ * JOIN_TK_I64 by stored number (narrow lanes widened), JOIN_TK_NS with DATE
+ * and TIME turned into nanoseconds, JOIN_TK_F64 by float value; 0 for a pair
+ * that does not compare (a `type` error).  Decided once per join call. */
+enum { JOIN_TK_TYPE = 0, JOIN_TK_I64, JOIN_TK_NS, JOIN_TK_F64 };
+int join_time_key_kind(int8_t a, int8_t b);
+/* The kind both bounds of a window take against one time column, from each
+ * bound's kind: the same kind, NS over I64, F64 over I64, else 0. */
+int join_time_key_kind_merge(int k1, int k2);
+/* Column `col` as int64 keys ordered as `kind` compares, in *keys: NULL when
+ * the column's own 8-byte data serves (aliased, no copy), else an owned
+ * vector holding the keys (one pass, parallel when large), or an error. */
+ray_t* join_time_keys(ray_t* col, int kind, const int64_t** keys);
+/* join_time_keys written into dst[0..col->len): NULL, or an error. */
+ray_t* join_time_keys_into(ray_t* col, int kind, int64_t* dst);
+/* The kind of a window join's two interval bounds (the vectors of
+ * `intervals`) against right time type rt, their types in *lt / *ht.
+ * JOIN_TK_I64 when the bounds are not two vectors (refused later). */
+int join_window_time_kind(ray_t* intervals, int8_t rt, int8_t* lt, int8_t* ht);
 
 /* ── group.c ── */
 /* Builtin prod over one evaluator group's operand (#3194). */

@@ -4970,6 +4970,177 @@ done:
     return ok;
 }
 
+/* ── Time keys of the as-of and window joins (#3509) ──
+ *
+ * The matching code compares int64 keys.  Each time column is turned into
+ * them by its OWN type, after one check of the pair, so that a key orders as
+ * `<=` orders the cells: integers by value, DATE and TIME against another
+ * temporal type in nanoseconds, a float against a number as F64.  An integer
+ * against a TIMESTAMP or TIMESPAN compares by the stored number (`<=` refuses
+ * the TIMESTAMP pair; the join has always answered it so).  I64, TIMESTAMP
+ * and TIMESPAN columns keep their data as the keys, with no copy. */
+enum { JTK_INT = 1, JTK_FLT, JTK_DATE, JTK_TIME, JTK_TS, JTK_SPAN };
+
+static int join_time_class(int8_t t) {
+    switch (t) {
+    case RAY_U8: case RAY_I16: case RAY_I32: case RAY_I64: return JTK_INT;
+    case RAY_F32: case RAY_F64:                          return JTK_FLT;
+    case RAY_DATE:                                       return JTK_DATE;
+    case RAY_TIME:                                       return JTK_TIME;
+    case RAY_TIMESTAMP:                                  return JTK_TS;
+    case RAY_TIMESPAN:                                   return JTK_SPAN;
+    default:                                             return 0;
+    }
+}
+
+int join_time_key_kind(int8_t a, int8_t b) {
+    int ca = join_time_class(a), cb = join_time_class(b);
+    if (!ca || !cb) return JOIN_TK_TYPE;
+    if (ca > cb) { int c = ca; ca = cb; cb = c; }   /* ca <= cb */
+    if (ca == JTK_FLT || cb == JTK_FLT)              /* with INT, FLT, SPAN */
+        return (cb == JTK_FLT || cb == JTK_SPAN) ? JOIN_TK_F64 : JOIN_TK_TYPE;
+    if (ca == cb) return JOIN_TK_I64;                /* same class */
+    if (ca == JTK_INT)                               /* with TS or SPAN */
+        return cb >= JTK_TS ? JOIN_TK_I64 : JOIN_TK_TYPE;
+    if (ca == JTK_TS) return JOIN_TK_I64;            /* TS with SPAN */
+    /* DATE or TIME with a later temporal class; DATE with SPAN `<=` refuses */
+    return (ca == JTK_DATE && cb == JTK_SPAN) ? JOIN_TK_TYPE : JOIN_TK_NS;
+}
+
+int join_time_key_kind_merge(int k1, int k2) {
+    if (k1 == k2) return k1;
+    if (!k1 || !k2) return JOIN_TK_TYPE;
+    if (k1 == JOIN_TK_I64 || k2 == JOIN_TK_I64)      /* the other's units */
+        return k1 == JOIN_TK_I64 ? k2 : k1;
+    return JOIN_TK_TYPE;                             /* NS against F64 */
+}
+
+/* An F64 as an int64 that sorts as the float does: the magnitude bits,
+ * negated for a negative, so both zeros meet at 0.  On bits, as release
+ * builds use -fno-signed-zeros.  A NaN (the null) sorts first.  Branchless,
+ * so the conversion loop vectorizes. */
+static inline int64_t join_f64_order_key(double d) {
+    int64_t b;
+    memcpy(&b, &d, sizeof b);
+    int64_t m = b & INT64_MAX;
+    int64_t s = b >> 63;                        /* 0 or -1 */
+    int64_t k = (m ^ s) - s;                    /* -m for a negative */
+    return m > 0x7FF0000000000000LL ? INT64_MIN : k;
+}
+
+typedef struct {
+    const void* src;
+    int64_t*    dst;
+    int8_t      type;
+    int         kind;    /* JOIN_TK_I64, JOIN_TK_NS or JOIN_TK_F64 */
+} join_tkey_ctx_t;
+
+/* DATE days to nanoseconds, saturated where they do not fit an I64 (before
+ * 1707.09.22 or after 2292.04.10).  Nulls need no case: the null masks of
+ * the join come from the source columns, and INT32_MIN still sorts first. */
+static inline int64_t join_date_ns(int32_t d) {
+    int64_t v = (int64_t)d;
+    int64_t c = v > 106751 ? 106751 : v < -106751 ? -106751 : v;
+    int64_t ns = c * 86400000000000LL;              /* never overflows */
+    ns = v > 106751 ? INT64_MAX : ns;
+    return v < -106751 ? INT64_MIN + 1 : ns;
+}
+
+static void join_tkey_fn(void* arg, uint32_t worker_id, int64_t lo, int64_t hi) {
+    (void)worker_id;
+    const join_tkey_ctx_t* c = (const join_tkey_ctx_t*)arg;
+    int64_t* d = c->dst;
+#define JTK_LOOP(T, EXPR) do { const T* s = (const T*)c->src;                 \
+        for (int64_t i = lo; i < hi; i++) d[i] = (EXPR); } while (0)
+    if (c->kind == JOIN_TK_F64) {
+        switch (c->type) {
+        case RAY_F64: JTK_LOOP(double,  join_f64_order_key(s[i]));         break;
+        case RAY_F32: JTK_LOOP(float,   join_f64_order_key((double)s[i])); break;
+        case RAY_U8:  JTK_LOOP(uint8_t, join_f64_order_key((double)s[i])); break;
+        case RAY_I16: JTK_LOOP(int16_t, join_f64_order_key((double)s[i])); break;
+        case RAY_I32: JTK_LOOP(int32_t, join_f64_order_key((double)s[i])); break;
+        default:      JTK_LOOP(int64_t, join_f64_order_key((double)s[i])); break;
+        }
+        return;
+    }
+    switch (c->type) {                 /* widen; DATE/TIME to ns under NS */
+    case RAY_U8:  JTK_LOOP(uint8_t, (int64_t)s[i]); break;
+    case RAY_I16: JTK_LOOP(int16_t, (int64_t)s[i]); break;
+    case RAY_DATE:
+        if (c->kind == JOIN_TK_NS) { JTK_LOOP(int32_t, join_date_ns(s[i])); break; }
+        JTK_LOOP(int32_t, (int64_t)s[i]); break;
+    case RAY_TIME:
+        if (c->kind == JOIN_TK_NS) { JTK_LOOP(int32_t, (int64_t)s[i] * 1000000); break; }
+        JTK_LOOP(int32_t, (int64_t)s[i]); break;
+    default:      JTK_LOOP(int32_t, (int64_t)s[i]); break;   /* I32 */
+    }
+#undef JTK_LOOP
+}
+
+/* The keys of a column that needs converting, written into dst in one pass
+ * (parallel when large): NULL, or the cancel error. */
+static ray_t* join_time_keys_fill(ray_t* col, int kind, int64_t* dst) {
+    int64_t n = col->len;
+    join_tkey_ctx_t ctx = { .src = ray_data(col), .dst = dst, .type = col->type, .kind = kind };
+    ray_pool_t* pool = ray_pool_get();
+    if (pool && n > RAY_PARALLEL_THRESHOLD)
+        ray_pool_dispatch(pool, join_tkey_fn, &ctx, n);
+    else
+        join_tkey_fn(&ctx, 0, 0, n);
+    return pool_cancelled(pool) ? ray_error("cancel", NULL) : NULL;
+}
+
+/* Whether col's own 8-byte data are its keys under kind. */
+static inline bool join_time_keys_aliased(ray_t* col, int kind) {
+    int8_t t = col->type;
+    return kind != JOIN_TK_F64 && (t == RAY_I64 || t == RAY_TIMESTAMP || t == RAY_TIMESPAN);
+}
+
+ray_t* join_time_keys(ray_t* col, int kind, const int64_t** keys) {
+    if (join_time_keys_aliased(col, kind)) {         /* aliased as today */
+        *keys = (const int64_t*)ray_data(col);
+        return NULL;
+    }
+    ray_t* out = ray_vec_new(RAY_I64, col->len);
+    if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
+    out->len = col->len;
+    ray_t* e = join_time_keys_fill(col, kind, (int64_t*)ray_data(out));
+    if (e) { ray_release(out); return e; }
+    *keys = (const int64_t*)ray_data(out);
+    return out;
+}
+
+ray_t* join_time_keys_into(ray_t* col, int kind, int64_t* dst) {
+    if (join_time_keys_aliased(col, kind)) {
+        if (col->len > 0) memcpy(dst, ray_data(col), (size_t)col->len * sizeof(int64_t));
+        return NULL;
+    }
+    return join_time_keys_fill(col, kind, dst);
+}
+
+int join_window_time_kind(ray_t* intervals, int8_t rt, int8_t* lt, int8_t* ht) {
+    ray_t* bnd[2] = { NULL, NULL };
+    int    own[2] = { 0, 0 };
+    if (ray_len(intervals) >= 2) {
+        bnd[0] = collection_elem(intervals, 0, &own[0]);
+        bnd[1] = collection_elem(intervals, 1, &own[1]);
+    }
+    int kind = JOIN_TK_I64;
+    if (bnd[0] && bnd[1] && !RAY_IS_ERR(bnd[0]) && !RAY_IS_ERR(bnd[1]) &&
+        ray_is_vec(bnd[0]) && ray_is_vec(bnd[1])) {
+        *lt = bnd[0]->type;
+        *ht = bnd[1]->type;
+        kind = join_time_key_kind_merge(join_time_key_kind(*lt, rt),
+                                        join_time_key_kind(*ht, rt));
+    }
+    for (int e = 0; e < 2; e++) {
+        if (!bnd[e]) continue;
+        if (RAY_IS_ERR(bnd[e])) ray_error_free(bnd[e]);
+        else if (own[e]) ray_release(bnd[e]);
+    }
+    return kind;
+}
+
 static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
                                     ray_t* left_table, ray_t* right_table);
 
@@ -5056,37 +5227,30 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
         scratch_free(eqbuf_hdr);
         return ray_error("schema", "window-join: a time key column is missing from its table");
     }
-    int8_t time_type = lt_time_vec->type;
-
-    /* Helper macro to read time value as int64_t regardless of storage type */
-    #define READ_TIME(vec, idx) \
-        ((time_type == RAY_TIME || time_type == RAY_DATE) \
-            ? (int64_t)((int32_t*)ray_data(vec))[(idx)] \
-            : ((int64_t*)ray_data(vec))[(idx)])
-
-    /* Time values as int64 for uniform comparison.  8-byte storage
-     * (TIMESTAMP / I64) aliases the column data directly; 4-byte storage
-     * (TIME / DATE) widens into a scratch copy. */
-    bool time_is_i64 = !(time_type == RAY_TIME || time_type == RAY_DATE);
-    ray_t* lt_time_hdr = NULL, *rt_time_hdr = NULL;
-    int64_t* lt_time;
-    int64_t* rt_time;
-    if (time_is_i64) {
-        lt_time = (int64_t*)ray_data(lt_time_vec);
-        rt_time = (int64_t*)ray_data(rt_time_vec);
-    } else {
-        lt_time = (int64_t*)scratch_alloc(&lt_time_hdr, (size_t)left_n * sizeof(int64_t));
-        rt_time = (int64_t*)scratch_alloc(&rt_time_hdr, (size_t)right_n * sizeof(int64_t));
-        if ((!lt_time && left_n > 0) || (!rt_time && right_n > 0)) {
-            if (lt_time_hdr) scratch_free(lt_time_hdr);
-            if (rt_time_hdr) scratch_free(rt_time_hdr);
-            scratch_free(eqbuf_hdr);
-            return ray_error("oom", NULL);
-        }
-        for (int64_t i = 0; i < left_n; i++) lt_time[i] = READ_TIME(lt_time_vec, i);
-        for (int64_t i = 0; i < right_n; i++) rt_time[i] = READ_TIME(rt_time_vec, i);
+    /* The pair is checked once; each column then becomes int64 keys by its
+     * own type (join_time_keys): I64, TIMESTAMP and TIMESPAN data serve as
+     * the keys with no copy, other types take one pass into an owned vector.
+     * A null time keeps whatever key it gets; the null masks below drop it. */
+    int tkind = join_time_key_kind(lt_time_vec->type, rt_time_vec->type);
+    if (!tkind) {
+        scratch_free(eqbuf_hdr);
+        return ray_error("type", "as-of join: cannot compare time key %s (left) with %s (right)",
+                         ray_type_name(lt_time_vec->type), ray_type_name(rt_time_vec->type));
     }
-    #undef READ_TIME
+    ray_t* lt_time_hdr = NULL, *rt_time_hdr = NULL;
+    const int64_t* lt_time;
+    const int64_t* rt_time;
+    lt_time_hdr = join_time_keys(lt_time_vec, tkind, &lt_time);
+    if (lt_time_hdr && RAY_IS_ERR(lt_time_hdr)) {
+        scratch_free(eqbuf_hdr);
+        return lt_time_hdr;
+    }
+    rt_time_hdr = join_time_keys(rt_time_vec, tkind, &rt_time);
+    if (rt_time_hdr && RAY_IS_ERR(rt_time_hdr)) {
+        if (lt_time_hdr) ray_release(lt_time_hdr);
+        scratch_free(eqbuf_hdr);
+        return rt_time_hdr;
+    }
 
     /* Get eq key vectors — stored as ray_t* for type-safe access.
      * lt_eq/rt_eq point into the eqbuf carve above (no separate alloc). */
@@ -5096,14 +5260,14 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
         if ((lv && RAY_IS_ERR(lv)) || (rv && RAY_IS_ERR(rv))) {
             ray_t* e = (lv && RAY_IS_ERR(lv)) ? lv : rv;
             if (e == lv && rv && RAY_IS_ERR(rv)) ray_error_free(rv);
-            if (lt_time_hdr) scratch_free(lt_time_hdr);
-            if (rt_time_hdr) scratch_free(rt_time_hdr);
+            if (lt_time_hdr) ray_release(lt_time_hdr);
+            if (rt_time_hdr) ray_release(rt_time_hdr);
             scratch_free(eqbuf_hdr);
             return e;
         }
         if (!lv || !rv) {
-            if (lt_time_hdr) scratch_free(lt_time_hdr);
-            if (rt_time_hdr) scratch_free(rt_time_hdr);
+            if (lt_time_hdr) ray_release(lt_time_hdr);
+            if (rt_time_hdr) ray_release(rt_time_hdr);
             scratch_free(eqbuf_hdr);
             return ray_error("schema", "window-join: an equality key column is missing from its table");
         }
@@ -5138,8 +5302,8 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
         if (xtotal > 0) {
             blk = (int64_t*)scratch_alloc(&eq_xl_hdr, xtotal * sizeof(int64_t));
             if (!blk) {
-                if (lt_time_hdr) scratch_free(lt_time_hdr);
-                if (rt_time_hdr) scratch_free(rt_time_hdr);
+                if (lt_time_hdr) ray_release(lt_time_hdr);
+                if (rt_time_hdr) ray_release(rt_time_hdr);
                 scratch_free(eqbuf_hdr);
                 return ray_error("oom", NULL);
             }
@@ -5180,8 +5344,8 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
     if ((!lt_null && left_n > 0) || (!rt_null && right_n > 0)) {
         if (lt_null_hdr) scratch_free(lt_null_hdr);
         if (rt_null_hdr) scratch_free(rt_null_hdr);
-        if (lt_time_hdr) scratch_free(lt_time_hdr);
-        if (rt_time_hdr) scratch_free(rt_time_hdr);
+        if (lt_time_hdr) ray_release(lt_time_hdr);
+        if (rt_time_hdr) ray_release(rt_time_hdr);
         if (eq_xl_hdr) scratch_free(eq_xl_hdr);
         scratch_free(eqbuf_hdr);
         return ray_error("oom", NULL);
@@ -5213,8 +5377,8 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
     if (!match_orig && left_n > 0) {
         if (lt_null_hdr) scratch_free(lt_null_hdr);
         if (rt_null_hdr) scratch_free(rt_null_hdr);
-        if (lt_time_hdr) scratch_free(lt_time_hdr);
-        if (rt_time_hdr) scratch_free(rt_time_hdr);
+        if (lt_time_hdr) ray_release(lt_time_hdr);
+        if (rt_time_hdr) ray_release(rt_time_hdr);
         if (eq_xl_hdr) scratch_free(eq_xl_hdr);
         scratch_free(eqbuf_hdr);
         return ray_error("oom", NULL);
@@ -5274,8 +5438,8 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
         if (mo_hdr) scratch_free(mo_hdr);
         if (lt_null_hdr) scratch_free(lt_null_hdr);
         if (rt_null_hdr) scratch_free(rt_null_hdr);
-        if (lt_time_hdr) scratch_free(lt_time_hdr);
-        if (rt_time_hdr) scratch_free(rt_time_hdr);
+        if (lt_time_hdr) ray_release(lt_time_hdr);
+        if (rt_time_hdr) ray_release(rt_time_hdr);
         if (eq_xl_hdr) scratch_free(eq_xl_hdr);
         scratch_free(eqbuf_hdr);
         return ray_error("oom", NULL);
@@ -5330,8 +5494,8 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
             if (mo_hdr) scratch_free(mo_hdr);
             if (lt_null_hdr) scratch_free(lt_null_hdr);
             if (rt_null_hdr) scratch_free(rt_null_hdr);
-            if (lt_time_hdr) scratch_free(lt_time_hdr);
-            if (rt_time_hdr) scratch_free(rt_time_hdr);
+            if (lt_time_hdr) ray_release(lt_time_hdr);
+            if (rt_time_hdr) ray_release(rt_time_hdr);
             if (eq_xl_hdr) scratch_free(eq_xl_hdr);
             scratch_free(eqbuf_hdr);
             return ray_error("oom", NULL);
@@ -5415,8 +5579,8 @@ static ray_t* exec_window_join_flat(ray_graph_t* g, ray_op_t* op,
         if (mo_hdr) scratch_free(mo_hdr);
         if (lt_null_hdr) scratch_free(lt_null_hdr);
         if (rt_null_hdr) scratch_free(rt_null_hdr);
-        if (lt_time_hdr) scratch_free(lt_time_hdr);
-        if (rt_time_hdr) scratch_free(rt_time_hdr);
+        if (lt_time_hdr) ray_release(lt_time_hdr);
+        if (rt_time_hdr) ray_release(rt_time_hdr);
         if (eq_xl_hdr) scratch_free(eq_xl_hdr);
         scratch_free(eqbuf_hdr);
         return ray_error("oom", NULL);
@@ -5525,8 +5689,8 @@ build_output:;
         scratch_free(ri_hdr);
         if (lt_null_hdr) scratch_free(lt_null_hdr);
         if (rt_null_hdr) scratch_free(rt_null_hdr);
-        if (lt_time_hdr) scratch_free(lt_time_hdr);
-        if (rt_time_hdr) scratch_free(rt_time_hdr);
+        if (lt_time_hdr) ray_release(lt_time_hdr);
+        if (rt_time_hdr) ray_release(rt_time_hdr);
         if (eq_xl_hdr) scratch_free(eq_xl_hdr);
         scratch_free(eqbuf_hdr);
         return ray_error("oom", NULL);
@@ -5550,8 +5714,8 @@ build_output:;
         scratch_free(ri_hdr);
         if (lt_null_hdr) scratch_free(lt_null_hdr);
         if (rt_null_hdr) scratch_free(rt_null_hdr);
-        if (lt_time_hdr) scratch_free(lt_time_hdr);
-        if (rt_time_hdr) scratch_free(rt_time_hdr);
+        if (lt_time_hdr) ray_release(lt_time_hdr);
+        if (rt_time_hdr) ray_release(rt_time_hdr);
         if (eq_xl_hdr) scratch_free(eq_xl_hdr);
         scratch_free(eqbuf_hdr);
         return out ? out : ray_error("oom", NULL);
@@ -5577,8 +5741,8 @@ build_output:;
         scratch_free(ri_hdr);
         if (lt_null_hdr) scratch_free(lt_null_hdr);
         if (rt_null_hdr) scratch_free(rt_null_hdr);
-        if (lt_time_hdr) scratch_free(lt_time_hdr);
-        if (rt_time_hdr) scratch_free(rt_time_hdr);
+        if (lt_time_hdr) ray_release(lt_time_hdr);
+        if (rt_time_hdr) ray_release(rt_time_hdr);
         if (eq_xl_hdr) scratch_free(eq_xl_hdr);
         scratch_free(eqbuf_hdr);
         ray_release(out);
@@ -5649,8 +5813,8 @@ window_output_cleanup:
     scratch_free(ri_hdr);
     if (lt_null_hdr) scratch_free(lt_null_hdr);
     if (rt_null_hdr) scratch_free(rt_null_hdr);
-    if (lt_time_hdr) scratch_free(lt_time_hdr);
-    if (rt_time_hdr) scratch_free(rt_time_hdr);
+    if (lt_time_hdr) ray_release(lt_time_hdr);
+    if (rt_time_hdr) ray_release(rt_time_hdr);
     if (eq_xl_hdr) scratch_free(eq_xl_hdr);
     scratch_free(eqbuf_hdr);
     return out;
