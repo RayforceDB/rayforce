@@ -654,6 +654,36 @@ as `(fn [] (neg A))`, `where: (> v 1)` leaves three values for
 whole vector, compute `(set n (count (NA)))` before the query and use
 `r: n` to repeat that count on each kept row.
 
+The same holds for a global that an earlier output sets to such a vector
+while the query runs: in a select with `where:` and no `by:`, a later output
+that reads the global, written in the output or through a helper, reads it
+at the rows `where:` keeps, as if the vector had been bound before the query
+([#3574](https://github.com/RayforceDB/rayforce/issues/3574)). With `S4` the
+table `x` `[1 2 3 4]`, `fk4` a helper that sets `V` to `[1 9 1 9]` and
+returns true, and `h` `(fn [v] (if (> (sum v) V) 1 0))`,
+`(select {a: (if (fk4 x) 7 0) r: (h x) from: S4 where: (!= x 2)})` gives
+three rows, `r` `[1 1 0]`, also when `V` is `4` before the query. Before, it
+gave four rows. This applies where the output reads the vector row by row,
+elementwise as in `(+ x V)`, and in an aggregate over such a read, as
+`(max (+ x V))`. Read whole, as `(at V 3)`, `(map f V)` or `(reverse V)`,
+it is the whole vector, as when bound before the query. A `where:` that
+keeps no row still gives no row.
+
+Some reads still see the value `V` had before the query. An output written
+before the one that sets `V` reads the value `V` had when it ran. An output
+that sets `V` itself reads it as written. When the plan already worked out
+part of an output before `V` was rebound, as an aggregate of `V` alone such
+as `(sum V)`, `(first V)` or `(count V)`, no read of that output moves to the
+kept rows, and it gives the answer it gave before: the aggregate keeps the
+result it had then, and the output's other reads of a rebound global take
+the whole vector. With `V` `4` before the query, `r: (+ x (- V (sum V)))`
+reads `(sum V)` as `12`, `4` on each of the three kept rows, and `V` as the
+whole `[1 9 1 9]`. This holds also when the aggregate is of another global
+that an earlier output rebinds, as `(sum W)` in `r: (+ V (sum W))`. An
+earlier output named `V`, as in
+`{V: (if (fk4 x) 7 0) r: (+ x V)}`, is that output's column, not the
+global.
+
 ### Whole-column projections
 
 A projection may be a whole-column verb — `distinct`, `asc`, `desc`,

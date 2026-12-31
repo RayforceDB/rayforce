@@ -1,0 +1,139 @@
+;; @requires: posix  (fixtures run through a POSIX shell via .sys.exec)
+;; keyless with where:, an output reading a global an earlier output rebinds
+;; to a vector as long as the table reads it at the rows the where: keeps,
+;; written or through a helper, as a vector bound before the query (#3574)
+(set S4 (table [x] (list [1 2 3 4])))
+(set fk4 (fn [v] (do (set V [1 9 1 9]) (> (count v) 0))))
+(set h (fn [v] (if (> (sum v) V) 1 0)))
+(set V [1 9 1 9])
+(select {a: (if (fk4 x) 7 0) r: (h x) from: S4 where: (!= x 2)}) -- (table [a r] (list [7 7 7] [1 1 0]))
+;; the issue's case: V an atom when the query starts
+(set V 4)
+(select {a: (if (fk4 x) 7 0) r: (h x) from: S4 where: (!= x 2)}) -- (table [a r] (list [7 7 7] [1 1 0]))
+(set V 4)
+(select {a: (fk4 x) r: (h x) from: S4 where: (!= x 2)}) -- (table [a r] (list [true true true] [1 1 0]))
+(set V 4)
+(select {a: (if (fk4 x) 7 0) r: (if (> (sum x) V) 1 0) from: S4 where: (!= x 2)}) -- (table [a r] (list [7 7 7] [1 1 0]))
+(set V 4)
+(select {a: (if (fk4 x) 7 0) r: (> (sum x) V) from: S4 where: (!= x 2)}) -- (table [a r] (list [7 7 7] [true true false]))
+;; a global vector bound before the query beside the rebound one, in an arm
+;; written or in the helper's body, and a list arm, one value per row
+(set A4 [4 5 6 7])
+(set L4 (list 4 5 6 7))
+(set fk9 (fn [v] (do (set V [1 9 9 2]) (> (count v) 0))))
+(set hA (fn [v] (if (> (sum v) V) A4 0)))
+(set hL (fn [v] (if (> (sum v) V) L4 0)))
+(set V 4)
+(value (select {a: (if (fk9 x) 7 0) r: (hA x) from: S4 where: (!= x 2)})) -- (list [7 7 7] [4 0 7])
+(set V 4)
+(value (select {a: (if (fk9 x) 7 0) r: (if (> (sum x) V) A4 0) from: S4 where: (!= x 2)})) -- (list [7 7 7] [4 0 7])
+(set V 4)
+(value (select {a: (if (fk9 x) 7 0) r: (hL x) from: S4 where: (!= x 2)})) -- (list [7 7 7] (list [4 5 6 7] 0 [4 5 6 7]))
+(set V [1 9 9 2])
+(value (select {a: (if (fk9 x) 7 0) r: (hL x) from: S4 where: (!= x 2)})) -- (list [7 7 7] (list [4 5 6 7] 0 [4 5 6 7]))
+;; a where: that keeps no row keeps none
+(set V 4)
+(count (select {a: (if (fk4 x) 7 0) r: (h x) from: S4 where: (> x 10)})) -- 0
+;; read whole, by at, map or a whole-column verb, the vector is the whole
+;; vector, as when bound before the query
+(set V 4)
+(value (select {a: (if (fk4 x) 7 0) r: (at V 3) from: S4 where: (!= x 2)})) -- (list [7 7 7] [9 9 9])
+(set V 4)
+(value (select {a: (if (fk4 x) 7 0) r: (map (fn [y] (+ y 1)) V) from: S4 where: (!= x 2)})) -- (list [7 7 7] (list [2 10 2 10] [2 10 2 10] [2 10 2 10]))
+(set V 4)
+(value (select {a: (if (fk4 x) 7 0) r: (+ (sum x) (reverse V)) from: S4 where: (!= x 2)})) -- (list [7 7 7 7] [17 9 17 9])
+(set V 4)
+(value (select {a: (if (fk4 x) 7 0) r: (+ x V) from: S4 where: (!= x 2)})) -- (list [7 7 7] [2 4 13])
+;; an aggregate of the vector read with the rows, as when bound before
+(set V 4)
+(value (select {a: (if (fk4 x) 7 0) r: (max (+ x V)) from: S4 where: (!= x 2)})) -- (list [7 7 7] [13 13 13])
+;; an earlier output of the name is that output, not the global
+(set V 4)
+(value (select {V: (if (fk4 x) 7 0) r: (+ x V) from: S4 where: (!= x 2)})) -- (list [7 7 7] [8 10 11])
+(set V 4)
+(value (select {a: (fk4 x) V: x r: (+ x V) from: S4 where: (!= x 2)})) -- (list [true true true] [1 3 4] [2 6 8])
+(set V 4)
+(value (select {V: (if (fk4 x) 7 0) r: (+ (h x) V) from: S4 where: (!= x 2)})) -- (list [7 7 7] [8 8 7])
+;; an output part of which the plan read before the rebinding keeps the
+;; answer it gave before #3574: no read is moved to the kept rows.  The
+;; aggregate keeps the result it had then ((sum V) is 12, 4 on each of the
+;; three kept rows) and the other read takes the rebound vector whole
+(set V 4)
+(value (select {a: (if (fk4 x) 7 0) r: (+ x (- V (sum V))) from: S4 where: (!= x 2)})) -- (list [7 7 7] (list [-10 -2 -10 -2] [-8 0 -8 0] [-7 1 -7 1]))
+;; so too when the folded read is of a second rebound global, W, which the
+;; output's turn no longer reads at all
+(set fkw (fn [v] (do (set V [1 9 1 9]) (set W [2 3 5 7]) (> (count v) 0))))
+(set V 4)
+(set W 4)
+(value (select {a: (if (fkw x) 7 0) r: (+ V (sum W)) from: S4 where: (!= x 2)})) -- (list [7 7 7 7] [13 21 13 21])
+(set V 4)
+(set W 4)
+(value (select {a: (if (fkw x) 7 0) r: (+ V (first W)) from: S4 where: (!= x 2)})) -- (list [7 7 7 7] [5 13 5 13])
+(set V 4)
+(set W 4)
+(value (select {a: (if (fkw x) 7 0) r: (+ V (count W)) from: S4 where: (!= x 2)})) -- (list [7 7 7 7] [2 10 2 10])
+;; both bound before the query, both are read at the kept rows
+(set V [1 9 1 9])
+(set W [2 3 5 7])
+(value (select {a: (if (fkw x) 7 0) r: (+ V (sum W)) from: S4 where: (!= x 2)})) -- (list [7 7 7] [15 15 23])
+(set V 4)
+(set W 4)
+(value (select {a: (if (fkw x) 7 0) r: (+ V W) from: S4 where: (!= x 2)})) -- (list [7 7 7] [3 6 16])
+;; set in an if's arm, the do written in place, and the vector left to the
+;; output's turn by the plan
+(set V 4)
+(value (select {a: (if (> (sum x) 0) (do (set V [1 9 1 9]) 7) 0) r: (+ (sum x) V) from: S4 where: (!= x 2)})) -- (list [7 7 7] [9 9 17])
+;; an output that sets the name itself reads its own value
+(set V 4)
+(value (select {a: (if (fk4 x) 7 0) r: (do (set V [5 5 5 5]) (+ x V)) from: S4 where: (!= x 2)})) -- (list [7 7 7] [6 8 9])
+;; no count of rebound globals, depth of nesting or of helpers is left out
+(set setall (fn [] (do (set V1 [1 9 1 9]) (set V2 [2 9 2 9]) (set V3 [3 9 3 9]) (set V4 [4 9 4 9]) (set V5 [5 9 5 9]) (set V6 [6 9 6 9]) (set V7 [7 9 7 9]) (set V8 [8 9 8 9]) (set V9 [9 9 9 9]) (set V10 [10 9 10 9]) (set V11 [11 9 11 9]) (set V12 [12 9 12 9]) (set V13 [13 9 13 9]) (set V14 [14 9 14 9]) (set V15 [15 9 15 9]) (set V16 [16 9 16 9]) (set V17 [17 9 17 9]) (set V18 [18 9 18 9]) (set V19 [19 9 19 9]) (set V20 [20 9 20 9]) (set V21 [21 9 21 9]) (set V22 [22 9 22 9]) (set V23 [23 9 23 9]) (set V24 [24 9 24 9]) (set V25 [25 9 25 9]) (set V26 [26 9 26 9]) (set V27 [27 9 27 9]) (set V28 [28 9 28 9]) (set V29 [29 9 29 9]) (set V30 [30 9 30 9]) (set V31 [31 9 31 9]) (set V32 [32 9 32 9]) (set V33 [33 9 33 9]) (set V34 [34 9 34 9]) (set V35 [35 9 35 9]) (set V36 [36 9 36 9]) (set V37 [37 9 37 9]) (set V38 [38 9 38 9]) (set V39 [39 9 39 9]) (set V40 [40 9 40 9]))))
+(set clr (fn [] (do (set V1 0) (set V2 0) (set V3 0) (set V4 0) (set V5 0) (set V6 0) (set V7 0) (set V8 0) (set V9 0) (set V10 0) (set V11 0) (set V12 0) (set V13 0) (set V14 0) (set V15 0) (set V16 0) (set V17 0) (set V18 0) (set V19 0) (set V20 0) (set V21 0) (set V22 0) (set V23 0) (set V24 0) (set V25 0) (set V26 0) (set V27 0) (set V28 0) (set V29 0) (set V30 0) (set V31 0) (set V32 0) (set V33 0) (set V34 0) (set V35 0) (set V36 0) (set V37 0) (set V38 0) (set V39 0) (set V40 0))))
+(set fk (fn [v] (do (setall) (> (count v) 0))))
+(clr)
+(value (select {a: (if (fk x) 7 0) r: (+ x (+ V1 (+ V2 (+ V3 (+ V4 (+ V5 (+ V6 (+ V7 (+ V8 (+ V9 (+ V10 (+ V11 (+ V12 (+ V13 (+ V14 (+ V15 (+ V16 V17))))))))))))))))) from: S4 where: (!= x 2)})) -- (list [7 7 7] [154 156 157])
+(clr)
+(value (select {a: (if (fk x) 7 0) r: (+ x (+ V1 (+ V2 (+ V3 (+ V4 (+ V5 (+ V6 (+ V7 (+ V8 (+ V9 (+ V10 (+ V11 (+ V12 (+ V13 (+ V14 (+ V15 (+ V16 (+ V17 (+ V18 (+ V19 (+ V20 (+ V21 (+ V22 (+ V23 (+ V24 (+ V25 (+ V26 (+ V27 (+ V28 (+ V29 (+ V30 (+ V31 (+ V32 (+ V33 (+ V34 (+ V35 (+ V36 (+ V37 (+ V38 (+ V39 V40)))))))))))))))))))))))))))))))))))))))) from: S4 where: (!= x 2)})) -- (list [7 7 7] [821 823 364])
+(set h9 (fn [v] (h8 (+ v V9))))
+(set h8 (fn [v] (h7 (+ v V8))))
+(set h7 (fn [v] (h6 (+ v V7))))
+(set h6 (fn [v] (h5 (+ v V6))))
+(set h5 (fn [v] (h4 (+ v V5))))
+(set h4 (fn [v] (h3 (+ v V4))))
+(set h3 (fn [v] (h2 (+ v V3))))
+(set h2 (fn [v] (h1 (+ v V2))))
+(set h1 (fn [v] (+ v V1)))
+(clr)
+(value (select {a: (if (fk x) 7 0) r: (h9 x) from: S4 where: (!= x 2)})) -- (list [7 7 7] [46 48 85])
+;; unchanged: no where:, the output read before the rebinding, a vector of
+;; the table's length no clause rebinds, and update
+(set V 4)
+(select {a: (if (fk4 x) 7 0) r: (h x) from: S4}) -- (table [a r] (list [7 7 7 7] [1 1 1 1]))
+(set V 4)
+(select {r: (h x) a: (if (fk4 x) 7 0) from: S4 where: (!= x 2)}) -- (table [r a] (list [1 1 1] [7 7 7]))
+(select {a: 7 r: (reverse (til 4)) from: S4 where: (!= x 2)}) -- (table [a r] (list [7 7 7 7] [3 2 1 0]))
+(set V 4)
+(at (update {a: (if (fk4 x) 7 0) r: (h x) from: S4 where: (!= x 2)}) 'r) -- [1 0Nl 1 0]
+;; a million rows, in memory, splayed and parted
+(set d (trim (at (.sys.exec "mktemp -d \"${TMPDIR:-/tmp}/rfl_rebound_3574.XXXXXX\"" 'out) 'out)))
+(set N 1000000)
+(set T (table [x] (list (til N))))
+(set fk (fn [v] (do (set V (* 10 (til N))) (> (count v) 0))))
+(set V 4)
+(select {a: (if (fk x) 7 0) r: (h x) from: T where: (> x 999996)}) -- (table [a r] (list [7 7 7] [0 0 0]))
+(set V 4)
+(select {a: (if (fk x) 7 0) r: (h x) from: T where: (or (< x 3) (> x 999998))}) -- (table [a r] (list [7 7 7 7] [1 1 1 0]))
+(.db.splayed.set (concat d "/s/t/") T)
+(set M (.db.splayed.get (concat d "/s/t/")))
+(set V 4)
+(select {a: (if (fk x) 7 0) r: (h x) from: M where: (> x 999996)}) -- (table [a r] (list [7 7 7] [0 0 0]))
+(set V 4)
+(select {a: (if (fk x) 7 0) r: (h x) from: M where: (or (< x 3) (> x 999998))}) -- (table [a r] (list [7 7 7 7] [1 1 1 0]))
+(.db.splayed.set (concat d "/p/2024.01.01/t/") (select {x: x from: T where: (< x 500000)}) (concat d "/p/.sym"))
+(.db.splayed.set (concat d "/p/2024.01.02/t/") (select {x: x from: T where: (>= x 500000)}) (concat d "/p/.sym"))
+(set P (.db.parted.get (concat d "/p/") 't))
+(set V 4)
+(select {a: (if (fk x) 7 0) r: (h x) from: P where: (or (< x 3) (> x 999998))}) -- (table [a r] (list [7 7 7 7] [1 1 1 0]))
+(set M 0)
+(set P 0)
+(.sys.exec (concat "rm -rf " d)) -- 0

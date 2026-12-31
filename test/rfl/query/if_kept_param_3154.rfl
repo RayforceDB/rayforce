@@ -44,11 +44,15 @@ n -- 1
 (set n 0)
 (value (select {a: (if (fk4 x) [7 8 9] 0) r: (if (> (sum x) V) (quote [4 5 6 7]) 0) from: S4 where: (!= x 2)})) -- (list [7 8 9] [4 0 7])
 n -- 1
+;; A list arm is one value in each row that takes it; the rebound V is
+;; read at the kept rows, as when bound before the query (#3574).
+(set V [1 9 9 2])
+(value (select {a: (if (fk4 x) [7 8 9] 0) r: (hL x) from: S4 where: (!= x 2)})) -- (list [7 8 9] (list [4 5 6 7] 0 [4 5 6 7]))
 (set V 4)
 (set n 0)
-(value (select {a: (if (fk4 x) [7 8 9] 0) r: (hL x) from: S4 where: (!= x 2)})) !- length
+(value (select {a: (if (fk4 x) [7 8 9] 0) r: (hL x) from: S4 where: (!= x 2)})) -- (list [7 8 9] (list [4 5 6 7] 0 [4 5 6 7]))
 n -- 1
 (set V 4)
 (set n 0)
-(value (select {a: (if (fk4 x) [7 8 9] 0) r: (if (> (sum x) V) L4 0) from: S4 where: (!= x 2)})) !- length
+(value (select {a: (if (fk4 x) [7 8 9] 0) r: (if (> (sum x) V) L4 0) from: S4 where: (!= x 2)})) -- (list [7 8 9] (list [4 5 6 7] 0 [4 5 6 7]))
 n -- 1
