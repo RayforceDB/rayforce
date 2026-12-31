@@ -40606,6 +40606,62 @@ static ray_t* select_const_helper_aggs(ray_t* dict, ray_t* tbl) {
     return engine;
 }
 
+/* The value an output that is itself a `let`, (let z V), stands for: V,
+ * which may read a column of `tbl`, after any `let` it is in turn; NULL
+ * when the output is no such `let`.  Its name is bound for V's value
+ * alone, seen by no other output, by where: or by the caller, so the
+ * output means V written bare (#3622). */
+static ray_t* select_top_let_value(ray_t* v, ray_t* tbl) {
+    static _Thread_local int64_t let_id;
+    static _Thread_local uint64_t epoch;
+    ray_t* x = NULL;
+    while (v && v->type == RAY_LIST && !(v->attrs & ATTR_QUOTED) && v->len == 3) {
+        ray_t** vs = (ray_t**)ray_data(v);
+        /* spelled let, as the compiler reads it (wv_head_is_let) */
+        if (!vs[0] || vs[0]->type != -RAY_SYM || (vs[0]->attrs & ATTR_QUOTED) || !vs[1] ||
+            vs[1]->type != -RAY_SYM || (vs[1]->attrs & ATTR_QUOTED)) break;
+        if (RAY_UNLIKELY(epoch != ray_sym_epoch() || !epoch)) {
+            let_id = ray_sym_intern("let", 3);
+            epoch = ray_sym_epoch();
+        }
+        if (vs[0]->i64 != let_id) break;
+        x = v = vs[2];
+    }
+    /* a value of no column keeps its reading: (let z 1) is a row each */
+    return x && !expr_reads_no_column(x, tbl) ? x : NULL;
+}
+
+/* The keyless select `dict` with each output that is a `let` of a value
+ * reading a column (select_top_let_value) written as that value, its
+ * from: the table already made; NULL when it has none.  Read row by row
+ * the `let` bound each row's cell, (let z (sum i)) a sum of one cell, where
+ * the value written bare, the direct call and update read the whole
+ * column.  Once per select: the outputs written are no such `let`. */
+static __attribute__((noinline)) ray_t* select_top_lets(ray_t* dict, ray_t* tbl) {
+    ray_t* const* sl = ray_dict_slots(dict);   /* a dict: ray_select_body checked */
+    ray_t* keys = sl[0];
+    ray_t* vals = sl[1];
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    int64_t nd = keys->len;
+    ray_t* const* vs = (ray_t* const*)ray_data(vals);
+    ray_t* engine = NULL;
+    for (int64_t i = 0; i < nd; i++) {
+        /* the shape first: most outputs are no three-item call */
+        if (RAY_LIKELY(!vs[i] || vs[i]->type != RAY_LIST || vs[i]->len != 3)) continue;
+        ray_t* w = select_top_let_value(vs[i], tbl);
+        if (!w) continue;
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(select_clause_ids(), kid)) continue;
+        if (!engine) {
+            engine = select_dict_with_from(dict, tbl);
+            if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
+        }
+        engine = query_dict_upsert_key(engine, ray_sym(kid), w);   /* w borrowed */
+        if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
+    }
+    return engine;
+}
+
 /* Is `e` a builtin count, first, last, min or max of a call (P) of a
  * global helper that takes no argument and whose body is one literal
  * symbol: (count (P0)) with P0 (fn [] 'abc), or (fn [] (quote abc)) while
@@ -85339,6 +85395,18 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
     {
         ray_t* deep = select_deep_prior_output(dict, tbl);
         if (deep) { ray_release(tbl); return deep; }
+    }
+    /* An output that is a `let` of a value reading a column is that value
+     * written bare, planned afresh as a select of it is (#3622) */
+    if (!by_expr) {
+        ray_t* engine = select_top_lets(dict, tbl);
+        if (RAY_UNLIKELY(engine != NULL)) {
+            ray_release(tbl);
+            if (RAY_IS_ERR(engine)) return engine;
+            ray_t* r = ray_select(&engine, 1);
+            ray_release(engine);
+            return r;
+        }
     }
     /* A cast of a literal as a comparison's bound is the atom it denotes,
      * for every route below (#1745). */
