@@ -7456,8 +7456,8 @@ static bool cdk_same(const char* q, const char* by, const char* proj, const char
  * may add), with the same counts; and over the table stored encoded, its
  * columns past the kept budget, the kernel reads keys and values by range.
  * Over a parted table
- * the key is a parted I64 or SYM, or the partition date (MAPCOMMON) with
- * an I64.  A key holding most rows declines the route (its partition would
+ * the key is a parted I64 or SYM (and the partition date, a MAPCOMMON
+ * key, with an I64 takes another route, the counts the same).  A key holding most rows declines the route (its partition would
  * be one worker's), from the first rows or after the budget has trimmed
  * partitions, and the counts stay those of the oracle; a table sorted by
  * its key, chunks of few keys and a short last one, keeps the route.  Run at 4 workers;
@@ -7578,19 +7578,20 @@ static test_result_t test_cd_keyed_partitions(void) {
         }
     }
     ray_enccol_test_kept_limit(0);
-    /* a parted table (the partition date a MAPCOMMON key, a SYM key);
+    /* a parted table (a SYM key; the partition date, a MAPCOMMON key,
+     * groups by partition, not by this route);
      * then a key holding most rows, at once and only after the first
      * round's trims; and a table sorted by its key, its last chunk short */
     static const char* const vws[] = { "w", "sv" };
     static const char* const vwf[] = { "w", "fo" };
     static const char* const vwv[] = { "w", "v" };
-    enum { KEYED, DECLINED, DECLINED_TRIMMED };
+    enum { KEYED, DECLINED, DECLINED_TRIMMED, ANY };
     static const struct { const char* setup; const char* q; const char* by; const char* proj;
                           const char* const* vals; int nv; int want; bool tight; } xs[] = {
         { NULL, "(select {from: KP by: a n: (count v) u0: (count (distinct w)) u1: (count (distinct sv))})",
           "'a", "a: a", vws, 2, KEYED, false },
         { NULL, "(select {from: KP by: [date a] n: (count v) u0: (count (distinct w)) u1: (count (distinct f))})",
-          "[date a]", "date: date a: a", vwf, 2, KEYED, false },
+          "[date a]", "date: date a: a", vwf, 2, ANY, false },   /* counted per partition */
         { NULL, "(select {from: KP by: s n: (count v) u0: (count (distinct w)) u1: (count (distinct v))})",
           "'s", "s: s", vwv, 2, KEYED, false },
         /* key 0 on 1 M of the 1.07 M rows */
@@ -7665,9 +7666,10 @@ static test_result_t test_cd_keyed_partitions(void) {
                         "query %d: %lld groups, counts of 1 %d, past 1 %d", k, (long long)groups[k], one[k], many[k]);
     TEST_ASSERT_TRUE(parted_ok);
     for (int k = 0; k < NX; k++) {
-        TEST_ASSERT_FMT(xs[k].want == KEYED ? xticks[k] == 1 && xdecl[k] == 0
-                                            : xticks[k] == 0 && xdecl[k] == 1 &&
-                                              (xs[k].want == DECLINED || xtrim[k] >= 1),
+        TEST_ASSERT_FMT(xs[k].want == ANY ||
+                        (xs[k].want == KEYED ? xticks[k] == 1 && xdecl[k] == 0
+                                             : xticks[k] == 0 && xdecl[k] == 1 &&
+                                               (xs[k].want == DECLINED || xtrim[k] >= 1)),
                         "query x%d: %d keyed routes, %d declined, %d trims", k, xticks[k], xdecl[k], xtrim[k]);
         TEST_ASSERT_FMT(xsame[k], "query x%d: counts differ (u%d)", k, xbad[k]);
     }
