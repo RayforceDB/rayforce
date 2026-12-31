@@ -61,7 +61,7 @@ C -- 2
 (at (select {r: (ha v) from: t}) 'r) -- [false true true true true]
 (at (select {r: (ho v) from: t}) 'r) -- [false true true true true]
 (at (select {r: ((fn [x] (and (> (count x) 2) (prior - x))) v) from: t}) 'r) -- [false true true true true]
-(at (select {r: (ha v) from: t where: (> v 1)}) 'r) -- [false false false false]
+(at (select {r: (ha v) from: t where: (> v 1)}) 'r) -- (ha [2 4 7 11])
 (at (select {r: (+ 1 (ha v)) from: t}) 'r) -- (+ 1 (ha V))
 (set hl3 (fn [x] (let y 0) (and (> (count x) 2) (prior - x))))
 (at (select {r: (hl3 v) from: t}) 'r) -- [false true true true true]

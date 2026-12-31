@@ -1157,6 +1157,23 @@ select without `by:`, as the direct call, over the whole columns or the
 rows `where:` keeps: the condition is read over those rows, the arm it
 takes runs once and an arm it does not take never runs, its `raise` included:
 `(fn [x] (if (> (max x) 3) x (raise "low")))` over `[1 2 3 4]` is the column.
+The aggregate may be any operand of an `and` or an `or` there,
+`(if (and (> (max x) 3) true) x (raise "low"))`, unless a scalar settles
+the `and` or the `or` before it, every operand before that scalar a scalar
+too: in `(and false (> (max x) 3))`, `(and true (< 1 0) (> (max x) 3))` or
+`(or (not false) (> (max x) 3))` the aggregate is never evaluated and the
+helper keeps its per-row call. After an operand that may be a vector,
+`(and (> x 0) false (> (max x) 3))`, the evaluator goes on to the
+aggregate, and so is the call once over the column. The scalars recognised
+are literal atoms (a quoted symbol, `'yes`, among them; a name is not one),
+a `not` of one, and a comparison of two non-null integer literals of any
+width, booleans and bytes among them, `(< 1i 0i)`, `(< 0x01 0x00)`,
+`(== true false)`; any other operand, a comparison of floats or of
+temporal values included, counts as a possible vector. Until
+2026-12 such a
+helper was called per row, and a helper that is only an `and` or `or` of an
+aggregate, `(fn [x] (and (> (count x) 2) (prior - x)))`, read the rows
+`where:` keeps per row as well ([#3614](https://github.com/RayforceDB/rayforce/issues/3614)).
 Until 2026-12 a helper with a `raise` beside an arm of the rows or a written
 vector was called per row, its aggregate read over one cell
 ([#3157](https://github.com/RayforceDB/rayforce/issues/3157)). This rule does not cover a helper
@@ -2599,7 +2616,18 @@ row by row, unless the planner leaves it as written (as a statement with
 an effect makes it) and its `if`'s first condition aggregates
 its argument, `(> (count x) 2)`: then it is the direct call over the kept
 rows, called once
-([#2335](https://github.com/RayforceDB/rayforce/issues/2335)); in an
+([#2335](https://github.com/RayforceDB/rayforce/issues/2335)). A value
+that is an `and` or an `or` with an aggregate of the argument as an
+operand, as `ha`'s `(count x)`, is the direct call over the kept rows
+too: `(select {r: (ha v) from: t where: (> v 1)})` gives `(ha [2 4 7 11])`,
+`[false true true true]`; until 2026-12 it was `[false false false false]`
+([#3614](https://github.com/RayforceDB/rayforce/issues/3614)). An operand
+past a scalar that settles the `and` or the `or`, every operand before it
+a scalar too, `(and false ..)` or `(or (> 1 0) ..)`, is never evaluated,
+and an aggregate there does not count; after an operand that may be a
+vector, `(and (> x 0) false ..)`, it is.
+`hv`, whose condition reads each row and aggregates nothing, stays row by
+row under `where:`, where its `prior` sees one cell and raises `type`; in an
 `update` and under `by:` it answers as the direct call.
 
 The [whole-column verbs](#whole-column-projections) (`distinct`, `asc`,
