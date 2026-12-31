@@ -1,0 +1,69 @@
+;; @also-unfused
+;; @requires: posix  (parted fixtures are removed through .sys.exec)
+;; #3539. A keyless select whose outputs the evaluator takes beside a
+;; column or a literal (an outer reducer over arithmetic on an inner
+;; reduction, #3337/#3338) gathers, for its where: rows, only the columns
+;; the outputs read, as the keyless group fallback does; an output that may
+;; read a column it does not name (eval, a lambda) still sees every column.
+(set t (table [c0 c1 c2] (list [1 5 10 12] [1 2 3 4] [9 9 9 9])))
+(value (select {r: (count (+ (sum c1) 1)) k: 7 from: t where: (> c0 4)})) -- (list [3] [7])
+(value (select {r: (avg (+ (sum c1) 1)) k: 7 from: t where: (> c0 4)})) -- (list [10.0] [7])
+(value (select {r: (prod (+ (sum c1) 1)) k: 7 from: t where: (> c0 4)})) -- (list [1000] [7])
+(value (select {r: (first (+ (sum c1) 1)) k: 7 from: t where: (> c0 4)})) -- (list [10] [7])
+(value (select {r: (count (+ (sum c1) 1)) w: c1 from: t where: (> c0 4)})) -- (list [3 3 3] [2 3 4])
+(value (select {r: (count (+ (sum c1) 1)) k: 7 from: t where: (> c0 100)})) -- (list [0] [7])
+(value (select {r: (count (+ (sum c1) 1)) k: 7 from: t where: (> c0 0)})) -- (list [4] [7])
+
+;; An output that reads c2 without naming it: eval, a lambda literal, a
+;; global lambda, a lambda given to map.
+(set hz (fn [] c2))
+(set h (fn [x] (+ x c2)))
+(value (select {r: (count (+ (sum c1) 1)) e: (eval (quote c2)) from: t where: (> c0 4)})) -- (list [3 3 3] [9 9 9])
+(value (select {r: (count (+ (sum c1) 1)) e: (eval 'c2) from: t where: (> c0 4)})) -- (list [3 3 3] [9 9 9])
+(value (select {r: (count (+ (sum c1) 1)) e: ((fn [] c2)) from: t where: (> c0 4)})) -- (list [3 3 3] [9 9 9])
+(value (select {r: (count (+ (sum c1) 1)) e: (hz) from: t where: (> c0 4)})) -- (list [3 3 3] [9 9 9])
+(value (select {r: (count (+ (sum c1) 1)) e: (h c1) from: t where: (> c0 4)})) -- (list [3 3 3] [11 12 13])
+(value (select {r: (count (+ (sum c1) 1)) e: (map (fn [x] (+ x (first c2))) c1) from: t where: (> c0 4)})) -- (list [3 3 3] [11 12 13])
+
+;; A helper's one value reads what its body reads (#3320).
+(set g (fn [x] (sum x)))
+(value (select {r: (sum (+ 0 (g c2))) k: 7 from: t where: (> c0 4)})) -- (list [27] [7])
+;; Any other helper reads what its body reads: c2 here, named by no output.
+(set hs (fn [x] (+ x (sum c2))))
+(value (select {r: (count (hs (sum c1))) k: 7 from: t where: (> c0 4)})) -- (list [1] [7])
+(value (select {r: (sum (hs c1)) k: 7 from: t where: (> c0 4)})) -- (list [90] [7])
+
+;; A row-if output whose arm is a literal of the table's length, and a
+;; sort by a source column no output names.
+(value (select {r: (count (+ (sum c1) 1)) k: (if (> c0 4) [10 20 30 40] 0) from: t where: (> c0 4)})) -- (list [3 3 3] [20 30 40])
+(value (select {r: (count (+ (sum c1) 1)) w: c1 from: t where: (> c0 4) desc: c0})) -- (list [3 3 3] [4 3 2])
+(value (select {r: (count (+ (sum c1) 1)) w: c1 from: t where: (> c0 4) take: 2})) -- (list [3 3] [2 3])
+
+;; A parted table: a selective and an all-pass where:.
+(.sys.exec "rm -rf rf_test_kask3539") -- 0
+(.db.splayed.set "rf_test_kask3539/2024.01.01/t/" (select {from: t where: (< c0 6)}))
+(.db.splayed.set "rf_test_kask3539/2024.01.02/t/" (select {from: t where: (>= c0 6)}))
+(set P (.db.parted.get "rf_test_kask3539/" 't))
+(value (select {r: (count (+ (sum c1) 1)) k: 7 from: P where: (> c0 4)})) -- (list [3] [7])
+(value (select {r: (avg (+ (sum c1) 1)) w: c1 from: P where: (> c0 4)})) -- (list [10.0 10.0 10.0] [2 3 4])
+(value (select {r: (count (+ (sum c1) 1)) w: c1 from: P where: (> c0 0)})) -- (list [4 4 4 4] [1 2 3 4])
+(value (select {r: (count (+ (sum c1) 1)) e: (eval (quote c2)) from: P where: (> c0 4)})) -- (list [3 3 3] [9 9 9])
+(value (select {r: (count (+ (sum c1) 1)) e: (hz) from: P where: (> c0 4)})) -- (list [3 3 3] [9 9 9])
+(.sys.exec "rm -rf rf_test_kask3539") -- 0
+
+;; Memory: on a 20-column table the select with k: 7 or w: c1 gathers c1
+;; alone, not the 18 columns no output reads (each 8 * pN bytes): within
+;; one column of the same select without k:, which the group fallback
+;; already narrows.  So does a helper whose body reads only its argument.
+(set pN 100000)
+(set wt (table [c0 c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19] (list (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN) (til pN))))
+(set alone (at (.mem.ts (select {r: (count (+ (sum c1) 1)) from: wt where: (> c0 9)})) 'peak-live-bytes))
+(<= (at (.mem.ts (select {r: (count (+ (sum c1) 1)) k: 7 from: wt where: (> c0 9)})) 'peak-live-bytes) (+ alone (* 8 pN))) -- true
+(<= (at (.mem.ts (select {r: (avg (+ (sum c1) 1)) k: 7 from: wt where: (> c0 9)})) 'peak-live-bytes) (+ alone (* 8 pN))) -- true
+(<= (at (.mem.ts (select {r: (prod (+ (sum c1) 1)) k: 7 from: wt where: (> c0 9)})) 'peak-live-bytes) (+ alone (* 8 pN))) -- true
+(<= (at (.mem.ts (select {r: (first (+ (sum c1) 1)) k: 7 from: wt where: (> c0 9)})) 'peak-live-bytes) (+ alone (* 8 pN))) -- true
+(set hp (fn [x] (+ x 1)))
+(<= (at (.mem.ts (select {r: (count (hp (sum c1))) k: 7 from: wt where: (> c0 9)})) 'peak-live-bytes) (+ alone (* 8 pN))) -- true
+(< (at (.mem.ts (select {r: (count (+ (sum c1) 1)) w: c1 from: wt where: (> c0 9)})) 'peak-live-bytes) (* 5 (* 8 pN))) -- true
+;; a lambda output still gathers every column
+(first (at (select {r: (count (+ (sum c1) 1)) e: ((fn [] (first c19))) from: wt where: (> c0 9)}) 'e)) -- 10
