@@ -15468,6 +15468,7 @@ done:
  * `let` or a `do` that is itself the condition keeps the rows' reading
  * (#2052); only what nests below the head counts (#2858). */
 static bool wv_if_conds_whole(ray_t* e, ray_t* tbl, int depth, bool checked);
+static int wv_logic_scalar_truth(ray_t* o, ray_t* tbl);
 static bool wv_nests_at(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, bool agg, bool cond_head) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return false;
     if (depth > WV_MAX_DEPTH) {
@@ -15587,6 +15588,38 @@ static bool wv_nests_at(ray_t* e, ray_t* tbl, int depth, const wv_scope_t* sc, b
          * (#2052) */
         if (!sc && !agg && ray_is_cond_fn((const void*)(uintptr_t)fn->i64))
             return wv_if_conds_whole(e, tbl, depth, cond_head);
+        /* in a helper's body, an `and` or an `or` in the aggregate walk:
+         * its operands, as a call's arguments, so an aggregate of the
+         * argument joined in an `if`'s condition, (if (and (> (max x) 3)
+         * ..) ..), decides the arm over the whole (kept) column, as the
+         * direct call does (#3614).  The evaluator stops only at a scalar
+         * that settles it (and_vary_impl): while every operand before is
+         * a scalar proven without running it (wv_logic_scalar_truth: a
+         * literal, a quoted symbol among them, a `not` of one, a comparison
+         * of two integer literals, its head not bound in the body), a false one for `and`, a true one for `or`, ends
+         * the walk; after any other operand, a vector perhaps, the rest
+         * is evaluated whatever follows */
+        if (agg && sc) {
+            const void* lf = (const void*)(uintptr_t)fn->i64;
+            bool is_and = lf == (const void*)ray_and_vary_fn;
+            if (is_and || lf == (const void*)ray_or_vary_fn) {
+                bool scalar = true;
+                for (int64_t i = 1; i < e->len; i++) {
+                    ray_t* o = es[i];
+                    if (scalar) {
+                        ray_t* oh = o && o->type == RAY_LIST && o->len > 0 ? ((ray_t**)ray_data(o))[0] : NULL;
+                        int tv = oh && oh->type == -RAY_SYM && wv_bound(sc, oh->i64) ? -1 : wv_logic_scalar_truth(o, tbl);
+                        if (tv >= 0) {
+                            if ((tv != 0) != is_and) return false;
+                            continue;
+                        }
+                        scalar = false;
+                    }
+                    if (expr_nests_whole_verb_in(o, tbl, depth + 1, sc, true)) return true;
+                }
+                return false;
+            }
+        }
         if ((const void*)(uintptr_t)fn->i64 != (const void*)ray_do_fn) return false;
         /* in a body, a `do`'s forms as statements: a `let` in it reaches
          * the forms after it (#2047) */
@@ -56917,6 +56950,52 @@ static int agg_guard_truth(ray_t* test, ray_t* tbl) {
     if (!be) return -1;
     count_cmp_op_t op = count_comparison(be);
     return op ? count_compare_i64(es[1]->i64, es[2]->i64, op) : -1;
+}
+
+/* The truth of an `and` or `or` operand in a helper's body, when it is a
+ * scalar known without running it (wv_nests_at): a literal atom, a quoted
+ * symbol included (a name is not one), a `not` of one, or a comparison of
+ * two non-null integer literals of any width, a boolean or a byte (0x01)
+ * among them, (< 1i 0i); else -1 */
+static int wv_logic_atom_truth(ray_t* a) {
+    if (!a || !ray_is_atom(a) || (a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED))) return -1;
+    return is_truthy(a) != 0;
+}
+
+static bool wv_logic_int_lit(ray_t* a, int64_t* v) {
+    if (!a || RAY_ATOM_IS_NULL(a)) return false;
+    switch (a->type) {
+    case -RAY_BOOL: *v = a->b8; return true;
+    case -RAY_U8: *v = a->u8; return true;
+    case -RAY_I16: *v = a->i16; return true;
+    case -RAY_I32: *v = a->i32; return true;
+    case -RAY_I64: *v = a->i64; return true;
+    default: return false;
+    }
+}
+
+static int wv_logic_scalar_truth(ray_t* o, ray_t* tbl) {
+    if (!o || o->type != RAY_LIST) return wv_logic_atom_truth(o);
+    if ((o->attrs & ATTR_QUOTED) || o->len < 2 || o->len > 3) return -1;
+    ray_t** es = ray_data(o);
+    if (o->len == 2) {
+        ray_t* h = es[0];
+        if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64) ||
+            query_head_col_hides(tbl, h->i64)) return -1;
+        ray_t* fn = ray_env_get_head(h->i64);
+        if (!fn || RAY_IS_ERR(fn) || fn->type != RAY_UNARY || (ray_unary_fn)(uintptr_t)fn->i64 != ray_not_fn)
+            return -1;
+        int a = wv_logic_atom_truth(es[1]);
+        return a < 0 ? -1 : !a;
+    }
+    int64_t l, r;
+    if (!wv_logic_int_lit(es[1], &l) || !wv_logic_int_lit(es[2], &r)) return -1;
+    ray_t* fn = split_atomic_head(es[0], tbl);
+    if (!fn) return -1;
+    const dag_binary_entry_t* be = binary_entry_of(fn, es[0]->i64, tbl);
+    if (!be) return -1;
+    count_cmp_op_t op = count_comparison(be);
+    return op ? count_compare_i64(l, r, op) : -1;
 }
 
 typedef struct split_scope {

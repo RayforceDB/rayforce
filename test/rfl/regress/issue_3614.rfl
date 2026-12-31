@@ -1,0 +1,155 @@
+;; A helper whose if condition joins an aggregate of its argument with
+;; and or or is called once over the kept rows in a keyless select, as
+;; its direct call and the same if written inline read it, not once per
+;; row, where each row's cell was aggregated alone (#3614).
+(set t (table [x] (list [1 2 3 4])))
+(set f (fn [x] (if (and (> (max x) 3) true) x (raise "mid"))))
+(at (select {r: (f x) from: t}) 'r) -- [1 2 3 4]
+(at (select {r: (f x) from: t}) 'r) -- (f [1 2 3 4])
+;; or, and the aggregate as a later operand
+(set fo (fn [x] (if (or (> (max x) 3) false) x (raise "mid"))))
+(at (select {r: (fo x) from: t}) 'r) -- (fo [1 2 3 4])
+(set fl (fn [x] (if (and true (> (max x) 3)) x (raise "mid"))))
+(at (select {r: (fl x) from: t}) 'r) -- (fl [1 2 3 4])
+(set fol (fn [x] (if (or false (> (max x) 3)) x (raise "mid"))))
+(at (select {r: (fol x) from: t}) 'r) -- (fol [1 2 3 4])
+;; the skipped arm's effect runs in no row
+(set n 0)
+(set h (fn [x] (if (and (> (max x) 3) (< (min x) 3)) x (count (do (set n (+ n 1)) [1 2])))))
+(at (select {r: (h x) from: t}) 'r) -- [1 2 3 4]
+n -- 0
+(h [1 2 3 4]) -- [1 2 3 4]
+n -- 0
+;; under where:, the direct call over the kept rows
+(at (select {r: (f x) from: t where: (> x 1)}) 'r) -- (f [2 3 4])
+(at (select {r: (fo x) from: t where: (> x 1)}) 'r) -- (fo [2 3 4])
+(at (select {r: (fl x) from: t where: (> x 1)}) 'r) -- (fl [2 3 4])
+(at (select {r: (h x) from: t where: (> x 1)}) 'r) -- (h [2 3 4])
+n -- 0
+;; and as the inline if reads it
+(at (select {r: (if (and (> (max x) 3) true) x (raise "mid")) from: t}) 'r) -- [1 2 3 4]
+;; over no rows, as the direct call and the helper without the and: the
+;; call runs once, its effect too
+(set z (table [x] (list (take [1] 0))))
+(set h1 (fn [x] (if (> (max x) 3) x (count (do (set n (+ n 1)) [1 2])))))
+(at (select {r: (h1 x) from: z}) 'r) -- [2]
+n -- 1
+(at (select {r: (h x) from: z}) 'r) -- [2]
+n -- 2
+(at (select {r: (f x) from: z}) 'r) -- (list)
+;; by: and update keep their answers
+(set tk (table [x k] (list [1 2 3 4] [1 2 1 2])))
+(at (select {r: (h x) from: tk by: k}) 'r) -- (list 2 [2 4])
+n -- 3
+(at (update {r: (h x) from: tk}) 'r) -- [1 2 3 4]
+(at (update {r: (h x) from: tk where: (> x 1)}) 'r) -- [0Nl 2 3 4]
+n -- 3
+;; an operand past a scalar that settles the and or the or, every operand
+;; before it a scalar too, is never evaluated: an aggregate there does not
+;; make the call the column's, and the helper keeps its per-row call (the
+;; til of each cell)
+(set s1 (fn [x] (if (and false (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (s1 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set s2 (fn [x] (if (or true (> (max x) 3)) (til x) (raise "never"))))
+(at (select {r: (s2 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set s3 (fn [x] (if (and 0 (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (s3 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set n 0)
+(set s4 (fn [x] (if (and false (> (max x) 3)) (raise "never") (do (set n (+ n 1)) (+ x n)))))
+(at (select {r: (s4 x) from: t}) 'r) -- [2 4 6 8]
+n -- 4
+(set n 0)
+(set s5 (fn [x] (if (or true (> (max x) 3)) (do (set n (+ n 1)) (+ x n)) (raise "never"))))
+(at (select {r: (s5 x) from: t}) 'r) -- [2 4 6 8]
+n -- 4
+;; a literal that does not settle it is passed over to the aggregate
+(set s6 (fn [x] (if (and 1 (> (max x) 3)) x (raise "mid"))))
+(at (select {r: (s6 x) from: t}) 'r) -- (s6 [1 2 3 4])
+;; a where: that drops the largest value: the aggregate reads the kept
+;; rows, as the direct call does, and the helper raises
+(try (select {r: (f x) from: t where: (< x 4)}) (fn [e] e)) -- "mid"
+(try (f [1 2 3]) (fn [e] e)) -- "mid"
+;; a scalar prefix: neutral literals, then a settling one, or a comparison
+;; of two literals
+(set s7 (fn [x] (if (and true false (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (s7 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set s8 (fn [x] (if (or false true (> (max x) 3)) (til x) (raise "never"))))
+(at (select {r: (s8 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set s9 (fn [x] (if (and (< 1 0) (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (s9 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set s10 (fn [x] (if (or (> 1 0) (> (max x) 3)) (til x) (raise "never"))))
+(at (select {r: (s10 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set s11 (fn [x] (if (and (not true) (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (s11 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+;; after an operand that may be a vector, a settling scalar stops nothing:
+;; the direct call evaluates the aggregate, and so does the select
+(set v1 (fn [x] (if (and (> x 0) false (> (max x) 3)) x (do (set n (+ n 1)) (+ x n)))))
+(set n 0)
+(at (select {r: (v1 x) from: t}) 'r) -- [2 3 4 5]
+n -- 1
+(set n 0)
+(v1 [1 2 3 4]) -- [2 3 4 5]
+n -- 1
+(set v2 (fn [x] (if (or (> x 0) true (> (max x) 3)) (do (set n (+ n 1)) (+ x n)) x)))
+(set n 0)
+(at (select {r: (v2 x) from: t}) 'r) -- [2 3 4 5]
+n -- 1
+(set v3 (fn [x] (if (and (> x 0) (< 1 0) (> (max x) 3)) x (do (set n (+ n 1)) (+ x n)))))
+(set n 0)
+(at (select {r: (v3 x) from: t}) 'r) -- [2 3 4 5]
+n -- 1
+(set v4 (fn [x] (if (and [true true true true] false (> (max x) 3)) x (do (set n (+ n 1)) (+ x n)))))
+(set n 0)
+(at (select {r: (v4 x) from: t}) 'r) -- [2 3 4 5]
+n -- 1
+(set v5 (fn [x] (if (and true (> x 0) false (> (max x) 3)) x (do (set n (+ n 1)) (+ x n)))))
+(set n 0)
+(at (select {r: (v5 x) from: t}) 'r) -- [2 3 4 5]
+n -- 1
+;; an error in the aggregate's operand: raised after a vector prefix, as the
+;; direct call raises it, never reached after a settling scalar prefix
+(set e1 (fn [x] (if (and (> x 0) false (> (max x) (raise "reached"))) x 0)))
+(try (e1 [1 2 3 4]) (fn [e] e)) -- "reached"
+(try (select {r: (e1 x) from: t}) (fn [e] e)) -- "reached"
+(set e2 (fn [x] (if (and false (> (max x) (raise "reached"))) (raise "never") (til x))))
+(at (select {r: (e2 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+;; a nested and or or has its own prefix
+(set w1 (fn [x] (if (and (or false (> (max x) 3)) true) x (raise "mid"))))
+(at (select {r: (w1 x) from: t}) 'r) -- (w1 [1 2 3 4])
+(set w2 (fn [x] (if (and true (or true (> (max x) (raise "reached")))) (til x) (raise "never"))))
+(at (select {r: (w2 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+;; a body that binds `not` answers as its direct call
+(set b1 (fn [x] (let not (fn [a] a)) (if (and (not true) (> (max x) 3)) x (raise "mid"))))
+(b1 [1 2 3 4]) -- [1 2 3 4]
+(at (select {r: (b1 x) from: t}) 'r) -- [1 2 3 4]
+;; a quoted symbol is a scalar literal, true, and a comparison of integer
+;; literals of any width is decided as one of i64 literals
+(set q1 (fn [x] (if (or 'yes (> (max x) 3)) (til x) (raise "never"))))
+(at (select {r: (q1 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set q2 (fn [x] (if (and 'yes false (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (q2 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set q3 (fn [x] (if (and (not 'yes) (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (q3 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set q4 (fn [x] (if (and (< 1i 0i) (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (q4 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set q5 (fn [x] (if (and (< 1h 0h) (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (q5 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set q6 (fn [x] (if (and (< 1i 0) (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (q6 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+;; a neutral quoted symbol, then the aggregate: the direct call
+(set q7 (fn [x] (if (and 'yes (> (max x) 3)) x (raise "mid"))))
+(at (select {r: (q7 x) from: t}) 'r) -- (q7 [1 2 3 4])
+;; bytes and booleans are integer literals too, alone or beside another width
+(set y1 (fn [x] (if (and (< 0x01 0x00) (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (y1 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set y2 (fn [x] (if (and (< 0x01 0i) (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (y2 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set y3 (fn [x] (if (and (< 0xff 0x01) (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (y3 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set y4 (fn [x] (if (and (== true false) (> (max x) 3)) (raise "never") (til x))))
+(at (select {r: (y4 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+(set y5 (fn [x] (if (or (> 0x02 1h) (> (max x) 3)) (til x) (raise "never"))))
+(at (select {r: (y5 x) from: t}) 'r) -- (list [0] [0 1] [0 1 2] [0 1 2 3])
+;; a neutral byte comparison, then the aggregate: the direct call
+(set y6 (fn [x] (if (and (> 0x02 0x01) (> (max x) 3)) x (raise "mid"))))
+(at (select {r: (y6 x) from: t}) 'r) -- (y6 [1 2 3 4])
