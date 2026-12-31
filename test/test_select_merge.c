@@ -237,11 +237,12 @@ static void stream_teardown(void) {
  * one: serialized bytes, each column's type and attributes, a SYM
  * column's vocabulary, or the same error and message; and, the reference
  * having run first, next to no runtime symbols added by the streamed run. */
-static test_result_t stream_cases(const char* const* queries, const bool* streams, size_t n) {
+static test_result_t stream_cases_ref(const char* const* queries, const bool* streams, size_t n,
+                                      void (*ref)(const char*, char*)) {
     for (size_t i = 0; i < n; i++) {
         char source[4096], reference[8192];
         snprintf(source, sizeof(source), "(select %s)", queries[i]);
-        materialized(source, reference);
+        ref(source, reference);
         /* the reference first: what it interns is there before the
          * streamed run, which then interns next to nothing */
         uint64_t runs0 = ray_stream_test_runs();
@@ -291,6 +292,10 @@ static test_result_t stream_cases(const char* const* queries, const bool* stream
         drop(got); drop(want);
     }
     PASS();
+}
+
+static test_result_t stream_cases(const char* const* queries, const bool* streams, size_t n) {
+    return stream_cases_ref(queries, streams, n, materialized);
 }
 
 static test_result_t test_select_stream_group(void) {
@@ -435,6 +440,61 @@ static test_result_t test_select_stream_group(void) {
         res = stream_cases(refused2, refused_streams, 1);
     }
     ray_stream_test_max_groups(0);
+    if (res.status != TEST_PASS) return res;
+    PASS();
+}
+
+/* A select straight over a table: the reference reads its table through
+ * (do T), which the direct stream does not take. */
+static void direct_ref(const char* src, char* dst) {
+    const char* p = strstr(src, "{from: ");
+    if (!p) { strcpy(dst, src); return; }
+    p += 7;
+    const char* e = p;
+    while ((*e >= 'A' && *e <= 'Z') || (*e >= 'a' && *e <= 'z') || (*e >= '0' && *e <= '9')) e++;
+    size_t head = (size_t)(p - src);
+    memcpy(dst, src, head);
+    dst += head;
+    dst += sprintf(dst, "(do %.*s)", (int)(e - p), p);
+    strcpy(dst, e);
+}
+
+/* A select straight over a table whose keys are computed or whose
+ * aggregates count distinct values streams as the nested select of its
+ * columns (select_stream_direct): the answer is the one as written, byte
+ * for byte; keys that are columns and plain aggregates, an aggregate of an
+ * expression, no sort over every key: as written. */
+static test_result_t test_select_stream_direct(void) {
+    ray_t* r = ray_eval_str(
+        "(do (set i (til 20000))"
+        " (set G (table [i k h s u v w d]"
+        "  (list i (% i 5) (as 'I16 (% i 3))"
+        "   (as 'SYM (take [\"p\" \"\" \"Q\" \"r\" \"P\" \"q\" \"x\"] 20000))"
+        "   (map (fn [j] (if (== 0 (% j 11)) 0Nl (% (* j 31) 1009))) i)"
+        "   (as 'I32 (map (fn [j] (if (== 0 (% j 13)) 0N (% j 97))) i))"
+        "   (as 'I16 (map (fn [j] (if (== 0 (% j 17)) 0N (% (* j 7) 23))) i))"
+        "   (as 'DATE (+ 4000 (% (* i 7) 45)))))) 0)");
+    TEST_ASSERT(r && !RAY_IS_ERR(r), "direct fixture"); drop(r);
+    ray_stream_test_chunk_rows(4096);
+    static const char* const queries[] = {
+        /* a day of the month key, a count distinct, a where: */
+        "{from: G by: {dy: (dd d)} cnt: (count d) users: (count (distinct u)) where: (> h 0) asc: dy}",
+        "{from: G by: {dk: (% k 3)} c: (count u) d: (count (distinct u)) asc: dk}",
+        /* a null key from an expression */
+        "{from: G by: {uk: (% u 7)} c: (count v) d: (count (distinct w)) mx: (max w) asc: uk}",
+        "{from: G by: [k h] d: (count (distinct s)) c: (count u) where: (!= s \"\") desc: d asc: [k h] take: 3}",
+        "{from: G by: {dk: (% k 3) hh: h} c: (count u) av: (avg v) asc: [hh dk]}",
+        /* as written: column keys (a count distinct beside them or not),
+         * an aggregate of an expression, no sort over every key */
+        "{from: G by: k d: (count (distinct u)) sv: (sum v) asc: k}",
+        "{from: G by: k c: (count u) sv: (sum v) asc: k}",
+        "{from: G by: {dk: (% k 3)} c: (sum (* u 2)) asc: dk}",
+        "{from: G by: {dk: (% k 3)} c: (count u) d: (count (distinct u))}",
+        "{from: G by: {dk: (% k 3)} c: (count u) asc: c}",
+    };
+    static const bool streams[] = { true, true, true, false, true, false, false, false, false, false };
+    _Static_assert(sizeof(queries) / sizeof(queries[0]) == sizeof(streams) / sizeof(streams[0]), "cases");
+    test_result_t res = stream_cases_ref(queries, streams, sizeof(queries) / sizeof(queries[0]), direct_ref);
     if (res.status != TEST_PASS) return res;
     PASS();
 }
@@ -788,6 +848,7 @@ const test_entry_t select_merge_entries[] = {
     {"select_merge/scopes", test_select_merge_scopes, setup, teardown},
     {"select_merge/review", test_select_merge_review, setup, teardown},
     {"select_merge/stream_group", test_select_stream_group, setup, stream_teardown},
+    {"select_merge/stream_direct", test_select_stream_direct, setup, stream_teardown},
     {"select_merge/stream_spill", test_select_stream_spill, setup, stream_spill_teardown},
     {"select_merge/stream_memo", test_select_stream_memo, setup, stream_spill_teardown},
     {NULL, NULL, NULL, NULL},

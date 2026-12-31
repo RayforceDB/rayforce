@@ -58485,6 +58485,8 @@ static bool sg_row_local(ray_t* e, ray_t* tbl, const int64_t* outs, ray_t* const
     static const char* const names[] = {
         "if", "and", "or", "not", "nil?", "lower", "upper", "like", "strlen", "replace",
         "str-find", "trim", "substr", "neg", "abs", "div",
+        /* the parts of a date or a time */
+        "yyyy", "mm", "dd", "hh", "minute", "ss", "dow", "doy",
     };
     const char* nm = ray_fn_core_name(fn);
     bool ok = (fn->attrs & RAY_FN_ATOMIC) && !(fn->attrs & RAY_FN_SPECIAL_FORM);
@@ -58946,6 +58948,133 @@ static ray_t* select_stream_group(ray_t* dict) {
     return decline ? NULL : result;
 }
 
+/* A select straight over a table, (select {from: T by: keys aggs where: p
+ * asc/desc: ... take: n}), with a key computed by an expression: the
+ * grouping evaluates it into a column as long as T's rows.  It is the
+ * nested select (select {from: (select {from: T where: p c: c ...}) by:
+ * keys aggs asc/desc: ... take: n}) whose inner outputs are the columns its
+ * keys and aggregates read, so it streams as that one does
+ * (select_stream_group, with the same admission, room and refusals): the
+ * key expressions run a chunk at a time (and the count distincts take
+ * their pairs a chunk at a time).  Keys that are columns the grouping
+ * engine reads in place, by range when encoded, and a count distinct of a
+ * column the bounded kernel counts by range: a select with no computed key
+ * is not taken.  NULL: run as written. */
+static bool sd_add_name(int64_t id, ray_t* tbl, int64_t* names, int* n) {
+    if (!tbl_has_col(tbl, id)) return true;
+    for (int i = 0; i < *n; i++) if (names[i] == id) return true;
+    if (*n >= SG_MAX_OUTS) return false;
+    names[(*n)++] = id;
+    return true;
+}
+static bool sd_names(ray_t* e, ray_t* tbl, int64_t* names, int* n, int depth) {
+    if (!e || depth > 32) return false;
+    if (e->type == -RAY_SYM) return (e->attrs & ATTR_QUOTED) || sd_add_name(e->i64, tbl, names, n);
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return true;
+    ray_t** es = (ray_t**)ray_data(e);
+    for (int64_t i = 1; i < e->len; i++)
+        if (!sd_names(es[i], tbl, names, n, depth + 1)) return false;
+    return true;
+}
+static ray_t* select_stream_direct(ray_t* dict) {
+    if (!dict || dict->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST || keys->len != vals->len) return NULL;
+    const int64_t* cid = select_clause_ids();   /* from where by take asc desc nearest */
+    ray_t** vs = (ray_t**)ray_data(vals);
+    int64_t nd = keys->len;
+    ray_t *from = NULL, *by = NULL, *where = NULL;
+    bool sorted = false;
+    for (int64_t i = 0; i < nd; i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        if (k == cid[0]) from = vs[i];
+        else if (k == cid[1]) where = vs[i];
+        else if (k == cid[2]) by = vs[i];
+        else if (k == cid[4] || k == cid[5]) sorted = true;
+        else if (k == cid[6]) return NULL;
+    }
+    if (!from || !by || !sorted || from->type != -RAY_SYM || (from->attrs & ATTR_QUOTED) ||
+        ray_sym_is_dotted(from->i64) || ray_env_has_lexical_local(from->i64)) return NULL;
+    ray_t* tbl = query_bound_value(from->i64);
+    if (!tbl || tbl->type != RAY_TABLE || !sg_dict_ok(dict)) return NULL;
+    int64_t test_rows = ray_stream_test_chunk_rows_get();
+    if (ray_table_nrows(tbl) < (test_rows > 0 ? 2 : 2 * SG_MIN_CHUNK)) return NULL;
+    /* the columns the keys and aggregates read: the inner outputs */
+    int64_t names[SG_MAX_OUTS];
+    int nn = 0;
+    bool pays = false;
+    if (by->type == -RAY_SYM && !(by->attrs & ATTR_QUOTED)) {
+        if (!sd_add_name(by->i64, tbl, names, &nn)) return NULL;
+    } else if (by->type == RAY_SYM && ray_is_vec(by)) {
+        for (int64_t j = 0; j < by->len; j++)
+            if (!sd_add_name(sym_cell_runtime_id(by, j), tbl, names, &nn)) return NULL;
+    } else if (by->type == RAY_DICT && sg_dict_ok(by)) {
+        ray_t** bv = (ray_t**)ray_data(ray_dict_vals(by));
+        for (int64_t j = 0; j < ray_dict_len(by); j++) {
+            if (!(bv[j]->type == -RAY_SYM && !(bv[j]->attrs & ATTR_QUOTED))) pays = true;
+            if (!sd_names(bv[j], tbl, names, &nn, 0)) return NULL;
+        }
+    } else return NULL;
+    ray_t* distinct_head = NULL;
+    for (int64_t i = 0; i < nd; i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        if (select_clause_key(cid, k)) continue;
+        ray_t* e = vs[i];
+        if (e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED)) return NULL;
+        ray_t* arg = ((ray_t**)ray_data(e))[1];   /* not-a-table */
+        if (arg && arg->type == RAY_LIST && arg->len == 2 && !(arg->attrs & ATTR_QUOTED)) {
+            ray_t* dh = ((ray_t**)ray_data(arg))[0];
+            if (!dh || dh->type != -RAY_SYM || (dh->attrs & ATTR_QUOTED)) return NULL;
+            if (!distinct_head) {
+                ray_t* df = ray_env_has_lexical_local(dh->i64) ? NULL : ray_env_get(dh->i64);
+                if (!df || df->type != RAY_UNARY || (ray_unary_fn)(uintptr_t)df->i64 != ray_distinct_fn) return NULL;
+                distinct_head = dh;
+            }
+            arg = ((ray_t**)ray_data(arg))[1];   /* not-a-table */
+        }
+        if (!arg || arg->type != -RAY_SYM || (arg->attrs & ATTR_QUOTED) || !tbl_has_col(tbl, arg->i64) ||
+            !sd_add_name(arg->i64, tbl, names, &nn)) return NULL;
+    }
+    if (!pays || nn == 0) return NULL;
+    /* the nested select: the inner over T (its where:, the columns as
+     * outputs), the outer with this select's by:, outputs, sort and take */
+    ray_t* inner = sg_dict_new();
+    inner = inner ? sg_put(inner, cid[0], from) : NULL;
+    if (inner && where) inner = sg_put(inner, cid[1], where);
+    for (int i = 0; inner && i < nn; i++) {
+        ray_t* c = ray_sym(names[i]);
+        if (!c || RAY_IS_ERR(c)) { if (c) ray_error_free(c); ray_release(inner); inner = NULL; break; }
+        inner = sg_put(inner, names[i], c);
+        ray_release(c);
+    }
+    if (!inner) return NULL;
+    ray_t* form = ray_list_new(2);
+    ray_t* head = ray_sym(sp_id("select"));
+    if (!form || RAY_IS_ERR(form) || !head || RAY_IS_ERR(head)) {
+        if (form && !RAY_IS_ERR(form)) ray_release(form);
+        if (head && !RAY_IS_ERR(head)) ray_release(head);
+        ray_release(inner);
+        return NULL;
+    }
+    form = ray_list_append(form, head);
+    ray_release(head);
+    if (form && !RAY_IS_ERR(form)) form = ray_list_append(form, inner);
+    ray_release(inner);
+    if (!form || RAY_IS_ERR(form)) { if (form) ray_error_free(form); return NULL; }
+    ray_t* outer = sg_dict_new();
+    for (int64_t i = 0; outer && i < nd; i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        if (k == cid[1]) continue;
+        outer = sg_put(outer, k, k == cid[0] ? form : vs[i]);
+    }
+    ray_release(form);
+    if (!outer) return NULL;
+    ray_t* r = select_stream_group(outer);
+    ray_release(outer);
+    return r;
+}
+
 /* The select `query` whose answer `r` (owned) has `rows` rows, at most one,
  * over the table `from` its from: gave: over no rows, the error it raises
  * over rows (#2052), from: none, or a where: that kept none of them, which
@@ -58981,6 +59110,7 @@ static ray_t* ray_select_lowered_in(ray_t** args, int64_t n, unsigned plan) {
     if (merged) args = &merged;
     if (!merged && n == 1) {
         ray_t* streamed = select_stream_group(args[0]);
+        if (!streamed) streamed = select_stream_direct(args[0]);
         if (streamed) return streamed;
     }
     ray_t* user = n > 0 ? args[0] : NULL;
