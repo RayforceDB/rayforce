@@ -35,7 +35,7 @@
 #include "lang/env.h"
 #include "lang/parse.h"
 #include "core/runtime.h"   /* __VM, ray_vm_init: a VM for the small-stack thread */
-#include "ops/ops.h"
+#include "ops/graph.h"
 #include "core/pool.h"      /* ray_pool_init / ray_pool_destroy: the worker count */
 #include "core/platform.h"  /* ray_sleep_ms, ray_parallel_flag */
 #include "mem/cow.h"         /* ray_rc_sync: the two-thread rebind test */
@@ -1869,6 +1869,90 @@ static test_result_t test_compile_nest_walks_small_stack(void) {
     PASS();
 #else
     SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
+/* Count all graphs for #3459 (the first PLAN_TOTALS queries), and those
+ * already built when the first output runs for shapes that still need to
+ * plan ahead.  The second has a head a rewrite gives as a builtin. */
+#if defined(DEBUG) && defined(__OPTIMIZE__) && !defined(RAY_STACK_SANITIZED) && !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+static const char* const plan_queries[] = {
+    "(update {a: (set mark 7) r: (+ n 1) from: pdI})",
+    "(update {a: (count (insert 'pdJ (list 9))) r: (+ n 1) from: pdI})",
+    "(update {a: (set mark (pdGraphs 7)) r: (+ n 1) from: pdI})",
+    "(update {a: (set mark (pdGraphs 7)) r: "
+    "(+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 "
+    "(+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 (+ 1 n))))))))))))))))) from: pdI})",
+    "(update {a: (set mark (pdGraphs 7)) r: (pdHelper n) from: pdI})",
+    "(update {a: (set mark (pdGraphs 7)) r: (map pdHelper n) from: pdI})",
+    "(update {a: (set mark (pdGraphs 7)) r: (count (select {n: n from: pdI})) from: pdI})",
+    "(update {a: (set mark (pdGraphs 7)) r: (count (update {v: n from: pdI})) from: pdI})",
+};
+enum { PLAN_QUERIES = sizeof plan_queries / sizeof *plan_queries, PLAN_TOTALS = 2 };
+static ray_t* plan_graphs(ray_t* x) {
+    (void)x;
+    return ray_i64(ray_graph_new_calls_for_test);
+}
+
+static void* plan_worker(void* out) {
+    int64_t* counts = out;
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) return out;
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    for (int i = 0; i < PLAN_QUERIES; i++) {
+        ray_graph_new_calls_for_test = 0;
+        ray_t* r = ray_eval_str(plan_queries[i]);
+        if (!r || RAY_IS_ERR(r)) {
+            if (r) ray_error_free(r);
+            break;
+        }
+        ray_release(r);
+        ray_t* mark = ray_env_get(ray_sym_intern("mark", 4));
+        if (!mark || mark->type != -RAY_I64 || (i == 0 && mark->i64 != 7)) break;
+        counts[i] = i >= PLAN_TOTALS ? mark->i64 : ray_graph_new_calls_for_test;
+    }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+
+static test_result_t test_compile_update_plan_graphs(void) {
+#if defined(DEBUG) && defined(__OPTIMIZE__) && !defined(RAY_STACK_SANITIZED) && !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
+    EVAL_OK("(set pdHelper (fn [x] (+ x 1)))");
+    EVAL_OK("(set pdJ (table [n] (list [1])))");
+    ray_t* fn = ray_fn_unary("pdGraphs", 0, plan_graphs);
+    TEST_ASSERT(fn && !RAY_IS_ERR(fn), "pdGraphs allocation failed");
+    TEST_ASSERT_EQ_I(ray_env_set(ray_sym_intern("pdGraphs", 8), fn), RAY_OK);
+    ray_release(fn);
+    int64_t counts[2][PLAN_QUERIES];
+    for (int i = 0; i < 2; i++) {
+        for (int j = 0; j < PLAN_QUERIES; j++) counts[i][j] = -1;
+        pthread_attr_t attr;
+        pthread_t worker;
+        TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
+        int rc = pthread_attr_setstacksize(&attr, i ? 512 << 10 : 8 << 20);
+        if (!rc) rc = pthread_create(&worker, &attr, plan_worker, counts[i]);
+        pthread_attr_destroy(&attr);
+        TEST_ASSERT_EQ_I(rc, 0);
+        TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
+        for (int j = 0; j < PLAN_QUERIES; j++)
+            TEST_ASSERT_FMT(counts[i][j] >= 0, "plan query %d failed on stack %d", j, i);
+    }
+    TEST_ASSERT_EQ_I(counts[0][0], 2);
+    TEST_ASSERT_EQ_I(counts[1][0], counts[0][0]);
+    TEST_ASSERT_EQ_I(counts[1][1], counts[0][1]);
+    TEST_ASSERT_EQ_I(counts[1][2], counts[0][2]);
+    for (int j = 3; j < PLAN_QUERIES; j++)
+        TEST_ASSERT_FMT(counts[1][j] > counts[0][j], "plan query %d did not plan before set", j);
+    PASS();
+#else
+    SKIP("requires optimized unsanitized DEBUG build and POSIX thread stack attributes");
 #endif
 }
 
@@ -4172,6 +4256,7 @@ const test_entry_t compile_entries[] = {
     { "compile/plan_deep_sum_8mb_stack", test_compile_plan_deep_sum_8mb_stack, compile_setup, compile_teardown },
     { "compile/fv_subst_deep_8mb_stack", test_compile_fv_subst_deep_8mb_stack, compile_setup, compile_teardown },
     { "compile/nest_walks_small_stack", test_compile_nest_walks_small_stack, compile_setup, compile_teardown },
+    { "compile/update_plan_graphs", test_compile_update_plan_graphs, compile_setup, compile_teardown },
     { "compile/rowif_registry_small_stack", test_compile_rowif_registry_small_stack, compile_setup, compile_teardown },
     { "compile/effect_limit_cold_process", test_compile_effect_limit_cold_process, compile_setup, compile_teardown },
     { "compile/effect_shapes_cold_process", test_compile_effect_shapes_cold_process, compile_setup, compile_teardown },

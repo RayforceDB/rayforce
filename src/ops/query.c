@@ -50077,6 +50077,33 @@ static bool query_plan_clauses(ray_t* dict, ray_t* tbl, bool update, int nest) {
     if (nest > 0) ray_stack_unkeep(kept);
     return ok;
 }
+/* A builtin call at most QUERY_SHALLOW calls deep, its head a name or
+ * the builtin a rewrite put there (registered_builtin_head). A helper's
+ * body, a helper named as an argument too, adds levels the text does not
+ * show, and another query adds its own lead frames. Leave those,
+ * computed heads and dicts to the planner. */
+enum { QUERY_SHALLOW = 16 };
+static bool query_plan_shallow(ray_t* e, int left) {
+    if (!e || e->type == RAY_DICT) return false;
+    if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) {
+        ray_t* v = dag_head_fn(e->i64);
+        return !v || v->type != RAY_LAMBDA;
+    }
+    if (e->type != RAY_LIST) return true;
+    if (!left || !e->len) return false;
+    ray_t** es = (ray_t**)ray_data(e);
+    ray_t* h = es[0];
+    if (!h || (h->type == -RAY_SYM && (h->attrs & ATTR_QUOTED))) return false;
+    ray_t* fn = h->type == -RAY_SYM ? dag_head_fn(h->i64) : h;
+    if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return false;
+    if (fn->type == RAY_VARY) {
+        ray_vary_fn f = (ray_vary_fn)(uintptr_t)fn->i64;
+        if (f == ray_select || f == ray_update || f == ray_delete) return false;
+    }
+    for (int64_t i = 1; i < e->len; i++)
+        if (!query_plan_shallow(es[i], left - 1)) return false;
+    return true;
+}
 /* A query reads parts of itself before it has planned all of it: an
  * update reads its outputs in turn, each planned as it is read, a select
  * one with an effect before it plans a sibling (#3460), and a select and
@@ -50109,6 +50136,17 @@ static __attribute__((noinline, cold)) ray_t* query_plan_first(ray_t* dict, ray_
     for (int64_t i = 0; i < nd && !fx; i++)
         fx = sym_cell_runtime_id(keys, i) != rid[0] && !query_text_effect_free(vs[i]);
     if (!fx) return NULL;
+    /* An optimized update whose clauses are all shallow builtin text
+     * plans them in turn without throwaway graphs (#3459): they take at
+     * most QUERY_SHALLOW + QUERY_PLAN_LEAD levels below room, and twice
+     * that is left.  At -O0 and under sanitizers the inline walk outgrows
+     * the planner, and a select may hoist a `do`: those plan first. */
+    if (QUERY_PLAN_HOIST_LEAD == 0 && update &&
+        ray_stack_left() >= room + 2 * (QUERY_SHALLOW + QUERY_PLAN_LEAD) * QUERY_PLAN_FRAME) {
+        int64_t i = 0;
+        while (i < nd && query_plan_shallow(vs[i], QUERY_SHALLOW)) i++;
+        if (i == nd) return NULL;
+    }
     size_t was, kept;
     ray_stack_keep(0, 0, &was);   /* what is kept already: the room is added to it */
     if (!ray_stack_keep(was + room, 0, &kept)) return query_stack_error(verb);
