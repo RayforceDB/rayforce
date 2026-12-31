@@ -1,0 +1,121 @@
+;; #3573: an if in the output chooses among whole calls on the kept rows.
+(set t (table [i f] (list [1 2 3] [1.0 2.0 3.0])))
+(set cl ((fn [y] (fn [x] (+ x y))) 5))
+(set col (fn [t] (at t 'r)))
+(set calls [])
+(set note (fn [x] (set calls (concat calls (count x))) x))
+(set ff (fn [x] (note x) (raise "boom")))
+(col (select {r: (if (> i 0) (cl i) (ff i)) from: t})) -- [6 7 8]
+(col (select {r: (if (< i 0) (note i) (cl i)) from: t})) -- [6 7 8]
+(col (select {r: (if (> i 0) (cl i) (at i "zq9")) from: t})) -- [6 7 8]
+(col (select {r: (avg (first (if (> i 0) (cl i) (ff i)))) from: t})) -- [6.0]
+(value (select {r: (avg (first (if (> i 0) (cl i) (ff i)))) n: 7 from: t})) -- (list [6.0] [7])
+(col (update {r: (if (> i 0) (cl i) (ff i)) from: t})) -- [6 7 8]
+(col (select {r: (if (> i 1) (cl i) (ff i)) from: t where: (> i 1)})) -- [7 8]
+(select {r: (if (> i 0) (cl [1 2]) (ff i)) from: t}) !- length
+calls -- []
+
+;; Each group takes a different arm. Only the second calls note.
+(set g (table [i k] (list [1 2 -1 -2] [1 1 2 2])))
+(col (select {r: (if (> i 0) (cl i) (note i)) from: g by: k})) -- (list [6 7] [-1 -2])
+calls -- [2]
+(col (update {r: (if (> i 0) (cl i) (note i)) from: g by: k})) -- [6 7 -1 -2]
+calls -- [2 2]
+
+;; Mixed masks give both calls the full column.
+(set calls [])
+(try (select {r: (if (> i 1) (cl i) (ff i)) from: t}) (fn [e] e)) -- "boom"
+calls -- [3]
+(try (if (> [1 2] 0) (cl [1 2]) (ff [1 2])) (fn [e] e)) -- "boom"
+
+;; Named closure made by compiled code, then a literal made in query scope
+;; (LAMBDA_CAPQ), whose body runs on the tree walker.
+(set body ((fn [y] (fn [x] (if (> x 0) (+ x y) (ff x)))) 5))
+(try (select {r: (body i) from: t}) (fn [e] e)) -- "boom"
+(try (select {r: (((fn [y] (fn [x] (if (> x 0) (+ x y) (ff x)))) 5) i) from: t}) (fn [e] e)) -- "boom"
+
+(type (col (select {r: (if (> i 0) (cl i) (* i 2.5)) from: t}))) -- 'I64
+(set fl 2.5)
+(type (col (select {r: (if (> i 0) (cl i) 2.5) from: t}))) -- 'F64
+(type (col (select {r: (if (< i 0) f (cl i)) from: t}))) -- 'F64
+(type (col (select {r: (if (> i 0) (cl i) fl) from: t}))) -- 'F64
+(col (select {r: (if (> i 0) (cl (sum i)) (ff i)) from: t})) -- [11 11 11]
+
+;; Empty masks still evaluate both arms.
+(try (select {r: (if (> i 0) (cl i) (ff i)) from: (take t 0)}) (fn [e] e)) -- "boom"
+(try (select {r: (if (> i 0) (cl i) (ff i)) from: t where: (> i 9)}) (fn [e] e)) -- "boom"
+(count (col (select {r: (if (> i 0) (cl i) 2.5) from: (take t 0)}))) -- 0
+(type (col (select {r: (if (> i 0) (cl i) 2.5) from: t where: (> i 9)}))) -- 'F64
+(try (select {r: (if [true] (cl i) (ff i)) from: (take t 0)}) (fn [e] e)) -- "boom"
+
+;; Later tests count only rows still reaching them. Calls still see all rows.
+(set calls [])
+(col (select {r: (if (> i 1) (cl i) (> i 2) (ff i) (sum i)) from: t})) -- [6 7 8]
+(col (select {r: (if (> i 2) (cl i) (> i 1) i (> i 0) 7 (ff i)) from: t})) -- [7 2 8]
+(col (select {r: (if (> i 0) (cl i) (> i 1) 2.5 (ff i)) from: t})) -- [6.0 7.0 8.0]
+calls -- []
+
+;; The scan crosses its 4096-row blocks: the one row that takes the
+;; other arm sits in a later block.
+(set big (table [i] (list (til 10000))))
+(set calls [])
+(count (col (select {r: (if (< i 10000) (cl i) (note i)) from: big}))) -- 10000
+calls -- []
+(sum (col (select {r: (if (< i 9999) (cl i) (note i)) from: big}))) -- 50044995
+calls -- [10000]
+(col (select {r: (if (< i 9999) 0 (< i 10000) (cl i) (note i)) from: big where: (> i 9990)})) -- [0 0 0 0 0 0 0 0 10004]
+calls -- [10000]
+
+;; A skipped arm of known numeric type promotes the taken one as the
+;; direct call's blend would, so arithmetic after it does not overflow.
+(col (select {r: (+ (if (> i 0) (as 'I16 (cl i)) 0) 32767h) from: t})) -- [32773 32774 32775]
+(type (col (select {r: (if (> i 0) (as 'I16 (cl i)) 0) from: t}))) -- 'I64
+(type (col (select {r: (if (> i 0) (as 'F32 (cl i)) 2.5) from: t}))) -- 'F64
+(type (col (select {r: (if (> i 0) (as 'I16 (cl i)) 1i) from: t}))) -- 'I32
+(type (col (select {r: (if (< i 0) i (as 'I16 (cl i))) from: t}))) -- 'I64
+(set calls [])
+(col (select {r: (if (> i 0) (cl i) [true true true] 2.5 0) from: t})) -- [6.0 7.0 8.0]
+(type (col (select {r: (if (> i 0) (as 'I16 (cl i)) [true false true] 1i (note i)) from: t}))) -- 'I32
+calls -- []
+
+;; An ordinary query that calls no closure keeps the direct call's
+;; evaluation of an inner if: both arms run.
+(set cnt 0)
+(list (col (select {r: (first (if true (do (if [true true] 1 (set cnt 2)) [11 22 33]) i)) from: t where: (> i 1)})) cnt) -- (list [22] 2)
+
+;; The skipped rest of a chain is typed as the direct call tests its
+;; conditions: a true scalar gives its arm, a false one the rest, a vector
+;; both; nothing is evaluated to learn it.
+(set tf (fn [q] (type (col q))))
+(tf (select {r: (if (> i 0) (cl i) true 2.5 0) from: t})) -- 'F64
+(tf (select {r: (if (> i 0) (cl i) false 0 2.5) from: t})) -- 'F64
+(tf (select {r: (if (> i 0) (cl i) 1 2.5 0) from: t})) -- 'F64
+(tf (select {r: (if (> i 0) (cl i) true 0 2.5) from: t})) -- 'I64
+(tf (select {r: (if (> i 0) (cl i) false 2.5) from: t})) -- 'I64
+(tf (select {r: (if (> i 0) (cl i) [true true true] 0 2.5) from: t})) -- 'F64
+(set flag true)
+(set nflag false)
+(tf (select {r: (if (> i 0) (cl i) flag 2.5 0) from: t})) -- 'F64
+(tf (select {r: (if (> i 0) (cl i) nflag 2.5 0) from: t})) -- 'I64
+(tf (select {r: (if (> i 0) (cl i) (if true 2.5 0)) from: t})) -- 'F64
+(tf (select {r: (if (> i 0) (cl i) (if false 0 (if true 2.5 0))) from: t})) -- 'F64
+(col (select {r: (if (> i 0) (cl i) true 2.5 0) from: g by: k})) -- (list [6.0 7.0] [2.5 2.5])
+(col (update {r: (if (> i -9) (cl i) false 0 2.5) from: g by: k})) -- [6.0 7.0 4.0 3.0]
+(col (update {r: (if (> i 0) (cl i) false 0 2.5) from: t where: (> i 1)})) -- [0Nf 7.0 8.0]
+
+;; A skipped condition with an effect does not run, so its arm adds no type.
+(set cnt 0)
+(set eff (fn [] (set cnt (+ cnt 1)) true))
+(tf (select {r: (if (> i 0) (cl i) (eff) 2.5 0) from: t})) -- 'I64
+cnt -- 0
+
+;; A skipped arm's type is read where the direct call would run it: a
+;; then arm before the else arm's effect, an else arm after the then arm's.
+(set fl 2.5)
+(col (select {r: (if (< i 0) fl (do (set fl 0) (cl i))) from: t})) -- [6.0 7.0 8.0]
+(set fl 2.5)
+(col (select {r: (if (> i 0) (do (set fl 0) (cl i)) fl) from: t})) -- [6 7 8]
+
+;; A skipped arm that is no number adds nothing, and no longer raises type.
+(col (select {r: (if (> i 0) (cl i) 'a) from: t})) -- [6 7 8]
+(col (select {r: (if (> i 0) (cl i) "x") from: t})) -- [6 7 8]

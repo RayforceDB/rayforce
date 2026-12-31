@@ -5985,12 +5985,38 @@ static __attribute__((noinline, cold)) void tw_drop_names(ray_t** post, int64_t 
     s->nn = keep;
 }
 
-/* The `if` after its argument count is checked.  rowif: the per-row pass
- * has `if`s with an arm of the wrong length registered (#1991), asked
- * before the arm a row takes is evaluated; the plain instance has no
- * check at all. */
+static ray_t* cond_closure_chain(ray_t** args, int64_t n, ray_t* used);
+
+/* Which arms are taken by rows not already claimed by an earlier test
+ * in this chain? Stop at the first mixed pair. Empty masks keep the
+ * direct call's evaluation of both arms. */
+enum { TAKE_THEN = 1, TAKE_ELSE = 2, TAKE_BOTH = 3 };
+static int closure_arms(ray_t* cond, ray_t* used) {
+    const uint8_t* b = (const uint8_t*)ray_data(cond);
+    const uint8_t* skip = used ? (const uint8_t*)ray_data(used) : NULL;
+    int64_t n = cond->len;
+    uint8_t t = 0, f = 0;
+    /* Branch-free blocks the compiler vectorizes; stop between blocks. */
+    for (int64_t j0 = 0; j0 < n && !(t && f); j0 += 4096) {
+        int64_t e = n - j0 < 4096 ? n : j0 + 4096;
+        if (!skip)
+            for (int64_t j = j0; j < e; j++) { uint8_t x = b[j] != 0; t |= x; f |= x ^ 1; }
+        else
+            for (int64_t j = j0; j < e; j++) {
+                uint8_t x = b[j] != 0, live = skip[j] == 0;
+                t |= x & live; f |= (x ^ 1) & live;
+            }
+    }
+    int arms = (t ? TAKE_THEN : 0) | (f ? TAKE_ELSE : 0);
+    return arms ? arms : TAKE_BOTH;
+}
+
+/* The `if` after its argument count is checked. Only the per-row pass
+ * checks registered arm lengths (#1991), and only a closure output tests
+ * which arms are taken (#3573). The plain instance has neither check. */
+enum cond_mode { COND_PLAIN, COND_ROWIF, COND_CLOSURE };
 static inline __attribute__((always_inline))
-ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
+ray_t* cond_body(ray_t** args, int64_t n, enum cond_mode mode, ray_t* used) {
     bool row_cond = false;
     int64_t i = 0;
     for (; i + 1 < n; i += 2) {
@@ -6010,6 +6036,37 @@ ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
             if (i + 2 >= n) {
                 ray_release(cond);
                 return ray_error("domain", "if: a boolean-vector condition needs an else arm");
+            }
+            if (mode == COND_CLOSURE) {
+                if (used && used->len != cond->len) {
+                    ray_release(cond);
+                    return ray_error("length", "if: conditions have different lengths");
+                }
+                int arms = closure_arms(cond, used);
+                if (arms != TAKE_BOTH) {
+                    bool take = arms == TAKE_THEN;
+                    int8_t rows = g_eval_rows;
+                    /* the skipped arm's type, read where the direct call
+                     * would run it: a then arm before the else side runs */
+                    int8_t skip_t = take ? 0 : ray_query_closure_skip_type(args + i + 1, 1);
+                    ray_t* v = take ? ray_eval(args[i + 1])
+                             : i + 3 == n ? ray_eval(args[i + 2])
+                             : cond_closure_chain(args + i + 2, n - i - 2, used);
+                    if (take && v && !RAY_IS_ERR(v))
+                        skip_t = ray_query_closure_skip_type(args + i + 2, n - i - 2);
+                    rows = rows_join(rows, g_eval_rows);
+                    if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+                    /* A column of the right length is already the answer.
+                     * Use the ordinary blend for broadcast and shape errors. */
+                    if (v && !RAY_IS_ERR(v) && !(ray_is_vec(v) && v->len == cond->len)) {
+                        ray_t* out = ray_cond_rows(cond, v, v);
+                        ray_release(v);
+                        v = out;
+                    }
+                    ray_release(cond);
+                    g_eval_rows = rows;
+                    return v ? ray_query_closure_promote(v, skip_t) : ray_error("oom", NULL);
+                }
             }
             /* in the frame of a query lambda's body: the names its arms
              * bind with no slot compiled go after it (g_tw_body); an `if`
@@ -6032,8 +6089,13 @@ ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
                 ray_release(cond);
                 return tv ? tv : ray_error("oom", NULL);
             }
-            ray_t* ev = (n - i - 2 == 1) ? ray_eval(args[i + 2])
-                                            : ray_cond_fn(args + i + 2, n - i - 2);
+            ray_t* ev;
+            if (n - i - 2 == 1) ev = ray_eval(args[i + 2]);
+            else if (mode == COND_CLOSURE && cond->len) {
+                ray_t* next = used ? ray_or_fn(used, cond) : cond;
+                ev = RAY_IS_ERR(next) ? next : cond_closure_chain(args + i + 2, n - i - 2, next);
+                if (used && !RAY_IS_ERR(next)) ray_release(next);
+            } else ev = ray_cond_fn(args + i + 2, n - i - 2);
             rows = rows_join(rows, g_eval_rows);
             if (ev && !RAY_IS_ERR(ev) && ray_is_lazy(ev)) ev = ray_lazy_materialize(ev);
             ray_t* out = (!ev || RAY_IS_ERR(ev)) ? (ev ? ev : ray_error("oom", NULL))
@@ -6053,7 +6115,7 @@ ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
         int truthy = is_truthy(cond);
         ray_release(cond);
         if (truthy) {
-            if (rowif) {
+            if (mode == COND_ROWIF) {
                 ray_t* e = ray_query_rowif_check(args, i + 1);
                 if (e) return e;
             }
@@ -6064,7 +6126,7 @@ ray_t* cond_body(ray_t** args, int64_t n, bool rowif) {
         }
     }
     if (i < n) {
-        if (rowif) {
+        if (mode == COND_ROWIF) {
             ray_t* e = ray_query_rowif_check(args, i);
             if (e) return e;
         }
@@ -6084,25 +6146,37 @@ ray_t* ray_cond_fn(ray_t** args, int64_t n) {
     const ray_t* outer = ray_update_row_outer;
     if (RAY_UNLIKELY(outer != NULL)) {
         ray_update_row_outer = RAY_UPDATE_NO_OUTER;
-        ray_t* r = cond_body(args, n, false);
+        ray_t* r = cond_body(args, n, COND_PLAIN, NULL);
         ray_update_row_outer = outer;
         return r;
     }
-    return cond_body(args, n, false);
+    return cond_body(args, n, COND_PLAIN, NULL);
 }
 
-/* The `if` builtin's entry while a per-row pass has `if`s with an arm of
- * the wrong length registered (#1991, ray_cond_rowif_hook): on the thread
- * running that pass it asks ray_query_rowif_check; elsewhere it is the
- * plain `if`.  Outside such a pass the builtin is ray_cond_fn itself, so
- * an ordinary `if` runs no check at all. */
+static ray_t* cond_closure_chain(ray_t** args, int64_t n, ray_t* used) {
+    return cond_body(args, n, COND_CLOSURE, used);
+}
+
+/* Keep the closure dispatch out of the per-row length check. */
+static __attribute__((noinline)) ray_t* cond_closure_fn(ray_t** args, int64_t n) {
+    if (!ray_query_closure_if()) return ray_cond_fn(args, n);
+    const ray_t* outer = ray_update_row_outer;
+    if (outer) ray_update_row_outer = RAY_UPDATE_NO_OUTER;
+    ray_t* r = cond_closure_chain(args, n, NULL);
+    ray_update_row_outer = outer;
+    return r;
+}
+
+/* Shared hook for the per-row length check (#1991) and closure outputs
+ * (#3573). Outside these passes the builtin is ray_cond_fn itself. */
 static ray_t* cond_rowif_fn(ray_t** args, int64_t n) {
-    if (n < 2 || !ray_rowif_active) return ray_cond_fn(args, n);
+    if (n < 2) return ray_cond_fn(args, n);
+    if (!ray_rowif_active) return cond_closure_fn(args, n);
     ray_t* e = ray_query_rowif_check(args, -1);
     if (e) return e;
     const ray_t* outer = ray_update_row_outer;
     if (outer) ray_update_row_outer = RAY_UPDATE_NO_OUTER;
-    ray_t* r = cond_body(args, n, true);
+    ray_t* r = cond_body(args, n, COND_ROWIF, NULL);
     ray_update_row_outer = outer;
     return r;
 }
