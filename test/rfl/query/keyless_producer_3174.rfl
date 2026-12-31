@@ -2,7 +2,7 @@
 ;; An unused inner formal does not transmit the height of its actual.
 ;; The retained producer still has to evaluate that actual before the body.
 ((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) a)) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [40] [11])
-((fn [a] (value (select {a: (sum v) q: (+ a 0) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a 1)) (+ x 1))) (+ v 1))) p: (do (sum 1)) from: t}))) [1000 2000]) -- (list [10] [10] [22] [1])
+((fn [a] (value (select {a: (sum v) q: (+ a 0) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a 1)) (+ x 1))) (+ v 1))) p: (do (sum 1)) from: t}))) [1000 2000]) -- (list [10] [10] [22] [4])
 (try ((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a 1)) (+ x "bad"))) v)) p: (+ (sum 1) a) from: t}))) 1000) (fn [e] (get e 'code))) -- 'type
 ((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ w w)) ((fn [x] ((fn [y] (+ a x)) (+ x 1))) v)) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [22 24 26 28] [14 14 14 14])
 ((fn [a] (value (select {a: (sum v) r: ((fn [w] (+ (+ 1 1) w)) ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a)) s: (count a) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10] [23] [1] [11])

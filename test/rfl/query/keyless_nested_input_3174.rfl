@@ -8,7 +8,7 @@
 ;; Cross the nested binding with both output height and independent reductions.
 ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) v) p: (+ (sum 1) a) from: t}))) 1000) -- (list [10 10 10 10] [12 13 14 15] [14 14 14 14])
 ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a y)) (+ x 1))) a) p: (if true (sum 1) 0) c: v from: t}))) 1000) -- (list [10 10 10 10] [21 21 21 21] [4 4 4 4] [1 2 3 4])
-((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ y a)) (+ x 1))) v) s: (count a) p: (do (sum 1)) from: t}))) 1000) -- (list [10 10 10 10] [12 13 14 15] [1 1 1 1] [1 1 1 1])
+((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ y a)) (+ x 1))) v) s: (count a) p: (do (sum 1)) from: t}))) 1000) -- (list [10 10 10 10] [12 13 14 15] [1 1 1 1] [4 4 4 4])
 ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ y a)) (+ x 1))) a) s: (count a) p: (+ (sum 1) 0) c: v from: t}))) 1000) -- (list [10 10 10 10] [21 21 21 21] [1 1 1 1] [4 4 4 4] [1 2 3 4])
 ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a 1)) (+ x 1))) (+ a 1)) s: (count a) p: (+ (sum 1) a) c: v from: t}))) 1000) -- (list [10 10 10 10] [11 11 11 11] [1 1 1 1] [14 14 14 14] [1 2 3 4])
 ((fn [a] (value (select {a: (sum v) r: ((fn [x] ((fn [y] (+ a x)) (+ x 1))) v) s: (count a) p: (+ (sum 1) 0) from: t}))) 1000) -- (list [10 10 10 10] [11 12 13 14] [1 1 1 1] [4 4 4 4])

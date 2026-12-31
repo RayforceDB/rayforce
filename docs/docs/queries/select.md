@@ -4454,6 +4454,24 @@ When no rows pass, `(max (count v))` alone gives `0Nl`, but beside
 `k: 7` it gives `0`. Likewise, `avg` and `first` of that count give
 `0.0` and `0` beside the scalar instead of their empty-column nulls.
 
+In a select without `by:`, a `do` of one form outside an aggregate's
+argument is that form, as the evaluator reads it (see `do` in
+[control flow](../language/control-flow.md)): at the root of an output, in a
+call's argument, in any argument of `if`, `and` or `or`, in another one-form
+`do`, and around any of these. Over the rows `v` = `[1 2 3 4]`,
+`(do (sum 5))` is `[20]` and `(do (+ v (sum 5)))` is `[21 22 23 24]`, as
+without the `do`; `(+ 1 (do (sum 5)))` is `[21]`;
+`(if (> v 2) (do (+ v (sum 5))) 0)` is `[0 0 23 24]`; under
+`where: (> v 1)` `(do (+ v (sum 5)))` is `[17 18 19]`. Nested one-form `do`s
+no longer raise `limit` for running out of scopes there, as they still do in
+`update`, under `by:` and outside a query. A `do` inside an aggregate's
+argument keeps its own reading: `(count (do 7))` is the row count (see
+below). So does a one-form `do` around a `let`: over `i` = `[3 1 4 1]`,
+`(do (let z (sum i)))` is `[9]`. Until 2026-12 such a `do` made the aggregate read its argument
+once, as the direct call does, so `(do (sum 5))` was `5` on each row,
+`(do (+ v (sum 5)))` was `[6 7 8 9]` and the `if` above was `[0 0 8 9]`
+([#3611](https://github.com/RayforceDB/rayforce/issues/3611)).
+
 Outside the arithmetic between reductions described above, a scalar
 argument such as `1` in `(sum 1)` stands for every kept row.
 Such a plain scalar still spreads inside arithmetic or an `if` and beside
