@@ -61868,7 +61868,17 @@ static ray_t* nested_bulk(ray_t* e, ray_t* tbl, int64_t nrows, int depth) {
         }
         ray_t* col = y->type == -RAY_SYM && !(y->attrs & ATTR_QUOTED) && !ray_env_has_lexical_local(y->i64)
                    ? ray_table_slot(tbl, y->i64) : NULL;
-        ray_t* s = col && col->type >= 0 ? ray_sig_note("sum", ray_sum_fn(col)) : NULL;
+        ray_t* s = NULL;
+        if (col && col->type == RAY_ENCCOL) {
+            /* A compressed column is judged by its logical type, as the
+             * plain column would be, without decoding it (#3546). */
+            ray_col_meta_t m;
+            ray_col_meta_of(col, &m);
+            ray_t* bad = agg_input_error(OP_SUM, m.type);
+            if (bad) return ray_sig_note("sum", bad);
+        } else if (col && col->type >= 0) {
+            s = ray_sig_note("sum", ray_sum_fn(col));
+        }
         if (s && RAY_IS_ERR(s)) return s;
         if (s) ray_release(s);
         return NULL;
