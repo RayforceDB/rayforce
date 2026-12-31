@@ -8078,10 +8078,10 @@ static ray_t* closure_out_remark(ray_t* m, ray_t* e) {
  * (#1815).  Inside the query each is a value of the rows, or set while the
  * query runs, so the early evaluation, which reads the global of that name,
  * would not see the function the head gives there. */
-#define HEAD_BINDS_MAX 64
 typedef struct {
-    int64_t ids[HEAD_BINDS_MAX];
-    int n;
+    int64_t* ids;
+    size_t n, cap;
+    bool oom;
     bool builtins_only;   /* under by: a head giving a lambda stays as written */
 } head_binds_t;
 
@@ -13256,7 +13256,7 @@ static bool builtin_runs_code(const ray_t* b);
 
 
 static bool head_binds_has(const head_binds_t* b, int64_t id) {
-    for (int i = 0; b && i < b->n; i++) if (b->ids[i] == id) return true;
+    for (size_t i = 0; b && i < b->n; i++) if (b->ids[i] == id) return true;
     return false;
 }
 
@@ -29881,10 +29881,40 @@ typedef struct {
     bool     is_cond;       /* the one a row ran is the condition (slot 0) */
     ray_t*   at;            /* the read a row ran (rowif_read_at), or NULL */
     ray_t*   err;           /* its error, worked out once (rowif_error), owned */
+    uint64_t* bad_hi;       /* the slots from 64 on, a bit each, or NULL (rowif_slot_bad) */
+    ray_t*   bad_hdr;       /* bad_hi's block, owned */
 } rowif_bad_t;
-#define ROWIF_MAX 16
-static _Thread_local rowif_bad_t g_rowif_bad[ROWIF_MAX];
-static _Thread_local int g_rowif_n;
+/* The `if`s a pass registered, in the order met, as many as the text holds
+ * (#3478): the first ROWIF_INLINE in place, the rest in `heap`.  Past that
+ * many an index by argument pointer finds one, so neither the walk that
+ * registers them nor the `if` asking on each row reads them all.  `fail`
+ * is the error that stopped the walk, memory or this thread's stack run
+ * out: the pass answers it, as a registry it did not finish could miss the
+ * `if` a row takes. */
+enum { ROWIF_INLINE = 16 };
+typedef struct {
+    rowif_bad_t  first[ROWIF_INLINE];
+    rowif_bad_t* heap;
+    ray_t*       heap_hdr;
+    int64_t      n, cap;    /* registered; room in heap */
+    int32_t*     idx;       /* entry + 1 by argument pointer, 0 for none */
+    ray_t*       idx_hdr;
+    int64_t      idx_cap;   /* a power of two, or 0 */
+    ray_t*       fail;      /* owned */
+} rowif_reg_t;
+static _Thread_local rowif_reg_t* g_rowif;
+/* An empty registry: the entries in place are written as they register. */
+static inline void rowif_reg_init(rowif_reg_t* r) {
+    r->heap = NULL; r->heap_hdr = NULL; r->n = r->cap = 0;
+    r->idx = NULL; r->idx_hdr = NULL; r->idx_cap = 0; r->fail = NULL;
+}
+/* The walks over the text check this thread's stack at each level: out of
+ * it, the registry fails, and the query around raises limit
+ * (query_stack_spent), rather than skip what lies deeper. */
+static ray_t* rowif_stack_err(void) {
+    query_stack_spent();
+    return ray_error("limit", "query: expression nested too deep for this thread's stack");
+}
 static _Thread_local int64_t g_rowif_rows;
 static _Thread_local ray_t* g_rowif_tbl;
 /* 1 in the first pass (a taken arm is noted), 2 once the pass runs again
@@ -29933,7 +29963,7 @@ static bool rowif_len_ok(int64_t len, int64_t nrows) {
 /* rowif_bad_len, also giving the vector found: *vid its name, or -1 for a
  * written literal, and *via whether the read went through a helper call
  * the effectful update reads through for that vector (#3080) */
-static int64_t rowif_bad_len_at(ray_t* e, ray_t* tbl, int64_t nrows, bool reads, int depth,
+static int64_t rowif_bad_len_at(ray_t* e, ray_t* tbl, int64_t nrows, bool reads,
                                 int64_t* vid, bool* via) {
     ray_t* v = rowif_written_vec(e, tbl);
     if (v) {
@@ -29942,8 +29972,9 @@ static int64_t rowif_bad_len_at(ray_t* e, ray_t* tbl, int64_t nrows, bool reads,
         *via = false;
         return v->len;
     }
-    if (!reads || !e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 32)
-        return -1;
+    if (!reads || !e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return -1;
+    /* however deep the read (#3478): out of stack, the query raises limit */
+    if (RAY_UNLIKELY(ray_stack_short())) { query_stack_spent(); return -1; }
     ray_t** es = (ray_t**)ray_data(e);
     ray_t* h = es[0];
     if (!h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED)) return -1;
@@ -29952,27 +29983,27 @@ static int64_t rowif_bad_len_at(ray_t* e, ray_t* tbl, int64_t nrows, bool reads,
         /* a helper certain to read the vector an argument reads (#3080) */
         if (!g_upd_gv_pass.expr) return -1;
         for (int64_t i = 1; i < e->len; i++) {
-            int64_t l = rowif_bad_len_at(es[i], tbl, nrows, reads, depth + 1, vid, via);
+            int64_t l = rowif_bad_len_at(es[i], tbl, nrows, reads, vid, via);
             if (l >= 0 && upd_gv_call_reads(e, tbl, *vid, i)) { *via = true; return l; }
         }
         return -1;
     }
     if (!fn || fn->type < RAY_UNARY || fn->type > RAY_VARY) return -1;
     const void* f = (const void*)(uintptr_t)fn->i64;
-    if (f == (const void*)ray_do_fn) return rowif_bad_len_at(es[e->len - 1], tbl, nrows, reads, depth + 1, vid, via);
+    if (f == (const void*)ray_do_fn) return rowif_bad_len_at(es[e->len - 1], tbl, nrows, reads, vid, via);
     size_t k = 0;
     while (k < sizeof clo_row_ops / sizeof *clo_row_ops && clo_row_ops[k].fn != f) k++;
     if (k == sizeof clo_row_ops / sizeof *clo_row_ops || e->len - 1 != clo_row_ops[k].na) return -1;
     for (int64_t i = 1; i < e->len; i++) {
-        int64_t l = rowif_bad_len_at(es[i], tbl, nrows, reads, depth + 1, vid, via);
+        int64_t l = rowif_bad_len_at(es[i], tbl, nrows, reads, vid, via);
         if (l >= 0) return l;
     }
     return -1;
 }
-static int64_t rowif_bad_len(ray_t* e, ray_t* tbl, int64_t nrows, bool reads, int depth) {
+static int64_t rowif_bad_len(ray_t* e, ray_t* tbl, int64_t nrows, bool reads) {
     int64_t vid;
     bool via;
-    return rowif_bad_len_at(e, tbl, nrows, reads, depth, &vid, &via);
+    return rowif_bad_len_at(e, tbl, nrows, reads, &vid, &via);
 }
 
 /* Is `fn`, called with len - 1 operands, an elementwise builtin
@@ -30020,7 +30051,7 @@ static ray_t* rowif_read_at(ray_t* e, ray_t* tbl) {
         if (fn && fn->type == RAY_LAMBDA) {
             ray_t* at = NULL;
             for (int64_t i = 1; i < e->len && !at; i++) {
-                int64_t l = rowif_bad_len_at(es[i], tbl, g_rowif_rows, true, 0, &vid, &via);
+                int64_t l = rowif_bad_len_at(es[i], tbl, g_rowif_rows, true, &vid, &via);
                 if (l >= 0 && upd_gv_call_reads(e, tbl, vid, i)) at = es[i];
             }
             if (!at) return NULL;
@@ -30034,7 +30065,7 @@ static ray_t* rowif_read_at(ray_t* e, ray_t* tbl) {
         if (rowif_row_op(fn, e->len) && !rowif_plain_read(e, &(int){ 256 }, 0)) {
             ray_t* at = NULL;
             for (int64_t i = 1; i < e->len; i++)
-                if (rowif_bad_len_at(es[i], tbl, g_rowif_rows, true, 0, &vid, &via) >= 0) {
+                if (rowif_bad_len_at(es[i], tbl, g_rowif_rows, true, &vid, &via) >= 0) {
                     if (via) at = es[i];
                     break;
                 }
@@ -30083,12 +30114,11 @@ static bool rowif_temporal(int8_t t) {
  * neither when it can or a row has to tell.  Such an `if` is the planner's
  * `type` error before a row is read, so the per-row pass raises that error,
  * not length, for a row that takes its arm of the wrong length (#1991). */
-static void rowif_arm_mix(ray_t** es, int64_t len, ray_t* tbl, int8_t* a, int8_t* b) {
+static void rowif_arm_mix_from(ray_t** es, int64_t last, ray_t* tbl, int8_t* a, int8_t* b) {
     *a = *b = 0;
-    if (len & 1) return;   /* no fallback: the evaluator's 0 */
     bool rn, an;
-    int8_t rt = rowif_arm_type(es[len - 1], tbl, &rn);
-    for (int64_t j = len - 2; j >= 2 && rt; j -= 2) {
+    int8_t rt = rowif_arm_type(es[last], tbl, &rn);
+    for (int64_t j = (last - 1) & ~1LL; j >= 2 && rt; j -= 2) {
         int8_t at = rowif_arm_type(es[j], tbl, &an);
         if (!at) return;
         int8_t o;
@@ -30110,6 +30140,11 @@ static void rowif_arm_mix(ray_t** es, int64_t len, ray_t* tbl, int8_t* a, int8_t
     }
 }
 
+static void rowif_arm_mix(ray_t** es, int64_t len, ray_t* tbl, int8_t* a, int8_t* b) {
+    if (len & 1) { *a = *b = 0; return; }   /* no fallback: the evaluator's 0 */
+    rowif_arm_mix_from(es, len - 1, tbl, a, b);
+}
+
 /* The planner's `type` error for the output `e` when it is an `if` (or
  * one in an arm of it) whose condition is per row and whose arms have no
  * common type the planner can join (rowif_arm_mix), such as a text arm
@@ -30119,9 +30154,11 @@ static void rowif_arm_mix(ray_t** es, int64_t len, ray_t* tbl, int8_t* a, int8_t
  * compile_if_mix keeps the refusal for the output alone there.  NULL when
  * there is none.  An `if` under another call raises only when it gives
  * the other type (rw_if_cells_check). */
-static ray_t* rowif_mix_err(ray_t* e, ray_t* tbl, bool filtered, int depth) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 32 || e->len < 3 ||
-        !rw_if_chain_kind(e, tbl) || e->len > 64) return NULL;
+static ray_t* rowif_mix_err(ray_t* e, ray_t* tbl, bool filtered) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3 || !rw_if_chain_kind(e, tbl))
+        return NULL;
+    /* however deep and long the chain (#3478): out of stack, limit */
+    if (RAY_UNLIKELY(ray_stack_short())) return rowif_stack_err();
     ray_t** es = (ray_t**)ray_data(e);
     int8_t ma, mb;
     /* a condition of one value runs one arm, which the rows do not tell
@@ -30146,10 +30183,82 @@ static ray_t* rowif_mix_err(ray_t* e, ray_t* tbl, bool filtered, int depth) {
     if (ma) return ray_error("type", "if: branches mix %s and %s", ray_type_name(ma), ray_type_name(mb));
     /* the arms at the even slots, and the fallback last */
     for (int64_t i = 2; i < e->len; i += 2) {
-        ray_t* r = rowif_mix_err(es[i], tbl, filtered, depth + 1);
+        ray_t* r = rowif_mix_err(es[i], tbl, filtered);
         if (r) return r;
     }
-    return (e->len & 1) ? NULL : rowif_mix_err(es[e->len - 1], tbl, filtered, depth + 1);
+    return (e->len & 1) ? NULL : rowif_mix_err(es[e->len - 1], tbl, filtered);
+}
+
+static inline rowif_bad_t* rowif_at(rowif_reg_t* r, int64_t k) {
+    return k < ROWIF_INLINE ? &r->first[k] : &r->heap[k - ROWIF_INLINE];
+}
+static uint32_t rowif_hash(ray_t** args) {
+    return (uint32_t)((((uintptr_t)args >> 3) * 0x9E3779B97F4A7C15ull) >> 32);
+}
+static void rowif_idx_put(rowif_reg_t* r, int64_t k) {
+    ray_t** a = rowif_at(r, k)->args;
+    for (uint32_t i = rowif_hash(a);; i++) {
+        int32_t* t = &r->idx[i & (r->idx_cap - 1)];
+        if (!*t) { *t = (int32_t)(k + 1); return; }
+    }
+}
+/* The entry whose arguments are `args`, or NULL. */
+static rowif_bad_t* rowif_find(rowif_reg_t* r, ray_t** args) {
+    if (!r->idx_cap) {
+        for (int64_t k = 0; k < r->n; k++)
+            if (r->first[k].args == args) return &r->first[k];
+        return NULL;
+    }
+    for (uint32_t i = rowif_hash(args);; i++) {
+        int32_t t = r->idx[i & (r->idx_cap - 1)];
+        if (!t) return NULL;
+        rowif_bad_t* b = rowif_at(r, t - 1);
+        if (b->args == args) return b;
+    }
+}
+/* Registers `b`, owning its bad_hi; false, with the registry failed, when
+ * memory runs out. */
+static bool rowif_add(rowif_reg_t* r, rowif_bad_t b) {
+    if (r->n == INT32_MAX) goto oom;
+    if (r->n >= ROWIF_INLINE && r->n - ROWIF_INLINE >= r->cap) {
+        int64_t cap = r->cap ? r->cap * 2 : ROWIF_INLINE;
+        ray_t* h = r->heap_hdr;
+        rowif_bad_t* v = (rowif_bad_t*)scratch_realloc(&h, (size_t)r->cap * sizeof *v, (size_t)cap * sizeof *v);
+        if (!v) goto oom;
+        r->heap = v; r->heap_hdr = h; r->cap = cap;
+    }
+    if (r->n + 1 > ROWIF_INLINE && (r->n + 1) * 2 > r->idx_cap) {
+        int64_t cap = r->idx_cap ? r->idx_cap * 2 : ROWIF_INLINE * 4;
+        ray_t* h;
+        int32_t* t = (int32_t*)scratch_calloc(&h, (size_t)cap * sizeof *t);
+        if (!t) goto oom;
+        scratch_free(r->idx_hdr);
+        r->idx = t; r->idx_hdr = h; r->idx_cap = cap;
+        for (int64_t k = 0; k < r->n; k++) rowif_idx_put(r, k);
+    }
+    *rowif_at(r, r->n) = b;
+    if (r->idx_cap) rowif_idx_put(r, r->n);
+    r->n++;
+    return true;
+oom:
+    scratch_free(b.bad_hdr);
+    r->fail = ray_error("oom", NULL);
+    return false;
+}
+static void rowif_reg_free(rowif_reg_t* r) {
+    for (int64_t k = 0; k < r->n; k++) {
+        rowif_bad_t* b = rowif_at(r, k);
+        ray_error_free(b->err);
+        scratch_free(b->bad_hdr);
+    }
+    scratch_free(r->heap_hdr);
+    scratch_free(r->idx_hdr);
+    if (r->fail) ray_error_free(r->fail);
+}
+/* Does slot `slot` of the `if`'s arguments hold such an arm? */
+static inline bool rowif_slot_bad(const rowif_bad_t* b, int64_t slot) {
+    if (slot < 64) return (b->bad >> slot) & 1;
+    return b->bad_hi && (b->bad_hi[(slot - 64) >> 6] >> ((slot - 64) & 63)) & 1;
 }
 
 /* Does a test of the `if` `es` (len elements) read a column by its value,
@@ -30160,41 +30269,40 @@ static bool rowif_tests_cols(ray_t** es, int64_t len, ray_t* tbl) {
     return false;
 }
 
-/* A form the text shares is walked once at each depth (form_once): met
- * again at that depth it registers nothing the first walk did not, so a
- * text of helpers written in place is not walked once per read of their
- * parameters (#2729). */
-typedef struct { ray_t* tbl; int64_t nrows; bool reads; rowif_bad_t* out; int* n; } rowif_collect_t;
-static int64_t rowif_collect_walk(ray_t* e, int64_t depth, void* arg);
-static void rowif_collect(ray_t* e, ray_t* tbl, int64_t nrows, bool reads, rowif_bad_t* out, int* n,
-                          int depth) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 32 || *n >= ROWIF_MAX) return;
-    rowif_collect_t c = { tbl, nrows, reads, out, n };
-    if (form_shared(e)) form_once(e, tbl, depth, rowif_collect_walk, &c);
-    else rowif_collect_walk(e, depth, &c);
+/* A shared form registers the same arms at every depth. Visit it once
+ * outside a try and once inside, since a try must catch the error on
+ * every row (#2729, #3478). */
+typedef struct { ray_t* tbl; int64_t nrows; bool reads; rowif_reg_t* reg; } rowif_collect_t;
+static int64_t rowif_collect_walk(ray_t* e, int64_t in_try, void* arg);
+static bool rowif_collect(ray_t* e, rowif_collect_t* c, bool in_try) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED)) return true;
+    if (RAY_UNLIKELY(ray_stack_short())) return false;
+    return form_shared(e) ? form_once(e, c->tbl, in_try, rowif_collect_walk, c)
+                          : rowif_collect_walk(e, in_try, c);
 }
-static int64_t rowif_collect_walk(ray_t* e, int64_t at, void* arg) {
-    rowif_collect_t* c = (rowif_collect_t*)arg;
+static int64_t rowif_collect_walk(ray_t* e, int64_t in_try, void* arg) {
+    rowif_collect_t* c = arg;
     ray_t* tbl = c->tbl;
     int64_t nrows = c->nrows;
     bool reads = c->reads;
-    rowif_bad_t* out = c->out;
-    int* n = c->n;
-    int depth = (int)at;
+    rowif_reg_t* reg = c->reg;
     ray_t** es = (ray_t**)ray_data(e);
-    if (rw_if_chain_kind(e, tbl) && e->len <= 64) {
+    if (rw_if_chain_kind(e, tbl)) {
         bool row_cond = false;
         for (int64_t i = 1; i + 1 < e->len; i += 2)
             if (expr_refs_row_column(es[i], tbl)) { row_cond = true; break; }
         /* an `if` an inlined helper shares is registered once */
-        bool seen = false;
-        for (int k = 0; k < *n && !seen; k++) seen = out[k].args == es + 1;
-        if (row_cond && !seen) {
+        rowif_bad_t* seen = row_cond ? rowif_find(reg, es + 1) : NULL;
+        if (seen) {
+            if (in_try) seen->under_try = true;
+        } else if (row_cond) {
             /* the arms: the results at the even slots and a fallback, the
              * last element at an odd slot (slot i - 1 of the arguments);
              * with `reads`, the first condition too, slot 0, which every
              * row that runs the `if` runs */
             uint64_t bad = 0;
+            uint64_t* hi = NULL;
+            ray_t* hi_hdr = NULL;
             for (int64_t i = reads ? 1 : 2; i < e->len; i++) {
                 if ((i & 1) && i != 1 && i != e->len - 1) continue;
                 if (i == 1 && g_upd_gv_pass.expr && !rowif_tests_cols(es, e->len, tbl)) {
@@ -30204,37 +30312,44 @@ static int64_t rowif_collect_walk(ray_t* e, int64_t at, void* arg) {
                      * helpers were read through */
                     upd_gv_pass_t p = g_upd_gv_pass;
                     g_upd_gv_pass.expr = NULL;
-                    if (rowif_bad_len(es[i], tbl, nrows, reads, 0) >= 0) bad |= 1;
+                    if (rowif_bad_len(es[i], tbl, nrows, reads) >= 0) bad |= 1;
                     g_upd_gv_pass = p;
                     continue;
                 }
-                if (rowif_bad_len(es[i], tbl, nrows, reads, 0) >= 0) bad |= (uint64_t)1 << (i - 1);
+                if (rowif_bad_len(es[i], tbl, nrows, reads) < 0) continue;
+                if (i - 1 < 64) {
+                    bad |= (uint64_t)1 << (i - 1);
+                } else {
+                    if (!hi) {
+                        size_t words = (size_t)(e->len - 2) / 64;
+                        hi = scratch_calloc(&hi_hdr, words * sizeof *hi);
+                        if (!hi) { reg->fail = ray_error("oom", NULL); return 0; }
+                    }
+                    hi[(i - 1 - 64) >> 6] |= (uint64_t)1 << ((i - 1) & 63);
+                }
             }
-            if (bad) {
+            if (bad || hi) {
                 int8_t ma, mb;
-                rowif_arm_mix(es, e->len, tbl, &ma, &mb);
-                out[(*n)++] = (rowif_bad_t){ es + 1, bad, 0, nrows, false, false, ma, mb, false, reads, false, NULL, NULL };
+                /* Without a fallback, short chains historically report
+                 * length. For chains beyond the old bitmap compare all
+                 * explicit arms, starting at the last pair (#3478). */
+                if ((e->len & 1) && e->len > 64)
+                    rowif_arm_mix_from(es, e->len - 1, tbl, &ma, &mb);
+                else
+                    rowif_arm_mix(es, e->len, tbl, &ma, &mb);
+                if (!rowif_add(reg, (rowif_bad_t){ .args = es + 1, .bad = bad, .rows = nrows,
+                                                   .mix_a = ma, .mix_b = mb, .under_try = in_try,
+                                                   .reads = reads, .bad_hi = hi, .bad_hdr = hi_hdr }))
+                    return 0;
             }
         }
     }
-    for (int64_t i = 0; i < e->len; i++) rowif_collect(es[i], tbl, nrows, reads, out, n, depth + 1);
-    return 0;
-}
-
-/* (try expr handler): the `if`s rowif_collect found in expr are the try's
- * to answer.  Walked only once an `if` was found, as rowif_collect walks. */
-static void rowif_mark_try(ray_t* e, ray_t* tbl, rowif_bad_t* out, int n, int depth, bool in_try) {
-    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || depth > 32) return;
-    ray_t** es = (ray_t**)ray_data(e);
-    if (e->len >= 2 && rw_call_kind(e, tbl) == RW_CALL_TRY) {
-        rowif_mark_try(es[1], tbl, out, n, depth + 1, true);
-        for (int64_t i = 2; i < e->len; i++) rowif_mark_try(es[i], tbl, out, n, depth + 1, in_try);
-        return;
-    }
-    if (in_try)
-        for (int k = 0; k < n; k++)
-            if (out[k].args == es + 1) out[k].under_try = true;
-    for (int64_t i = 0; i < e->len; i++) rowif_mark_try(es[i], tbl, out, n, depth + 1, in_try);
+    /* Only the protected expression of the binary try is inside it.
+     * e->len == 3 skips rw_call_kind's environment lookups early. */
+    bool protect = !in_try && e->len == 3 && rw_call_kind(e, tbl) == RW_CALL_TRY;
+    for (int64_t i = 0; i < e->len; i++)
+        if (!rowif_collect(es[i], c, in_try || (protect && i == 1))) return 0;
+    return 1;
 }
 
 /* The error of a needed `if` (ray_query_rowif_check).  One a row took
@@ -30284,20 +30399,20 @@ static ray_t* rowif_error(rowif_bad_t* b) {
                      (long long)b->len);
 }
 
-/* Does every evaluation of `e` enter the `if` whose arguments are `args`?
+/* Does every evaluation of `e` enter an `if` with a bad first condition?
  * Followed through the operands of a builtin compile_head_plain names and
  * the arguments of a helper call, which run before the call, and the test
  * of an if, and or, which runs before the rest. */
-typedef struct { ray_t** args; } rowif_runs_t;
 static int64_t rowif_runs_walk(ray_t* e, int64_t at, void* arg);
-static bool rowif_runs(ray_t* e, rowif_runs_t* r) {
+static bool rowif_runs(ray_t* e, rowif_reg_t* r) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2) return false;
-    return form_shared(e) ? form_once(e, r->args, 0, rowif_runs_walk, r) != 0 : rowif_runs_walk(e, 0, r) != 0;
+    return form_shared(e) ? form_once(e, r, 0, rowif_runs_walk, r) != 0 : rowif_runs_walk(e, 0, r) != 0;
 }
 static int64_t rowif_runs_walk(ray_t* e, int64_t at, void* arg) {
-    rowif_runs_t* r = (rowif_runs_t*)arg;
+    rowif_reg_t* r = arg;
     ray_t** es = (ray_t**)ray_data(e);
-    if (es + 1 == r->args) return 1;
+    rowif_bad_t* b = rowif_find(r, es + 1);
+    if (b && (b->bad & 1)) return 1;
     ray_t* h = es[0];
     if (ray_stack_short() || !h || h->type != -RAY_SYM || (h->attrs & ATTR_QUOTED) || ray_env_has_lexical_local(h->i64))
         return 0;
@@ -30323,34 +30438,31 @@ static int64_t rowif_runs_walk(ray_t* e, int64_t at, void* arg) {
  * error, which the update answers after the pass, stands without it. */
 static bool update_rowif_certain(ray_t* x, ray_t* tbl, int64_t nrows) {
     if (nrows < 2 || !tbl || tbl->type != RAY_TABLE || !PLAIN_IS_BAD(compile_text_class(x, tbl, nrows))) return false;
-    rowif_bad_t found[ROWIF_MAX];
-    int nf = 0;
-    rowif_collect(x, tbl, nrows, true, found, &nf, 0);
-    for (int k = 0; k < nf; k++) {
-        rowif_runs_t r = { found[k].args };
-        if ((found[k].bad & 1) && rowif_runs(x, &r)) return true;
-    }
-    return false;
+    rowif_reg_t reg;
+    rowif_reg_init(&reg);
+    /* Walk the unconditional operands once for all registered conditions. */
+    bool certain = rowif_collect(x, &(rowif_collect_t){ tbl, nrows, true, &reg }, false) &&
+                   reg.n && rowif_runs(x, &reg);
+    rowif_reg_free(&reg);
+    return certain;
 }
 
 ray_t* ray_query_rowif_check(ray_t** args, int64_t slot) {
-    for (int k = 0; k < g_rowif_n; k++) {
-        rowif_bad_t* b = &g_rowif_bad[k];
-        if (b->args != args) continue;
+    rowif_bad_t* b = g_rowif ? rowif_find(g_rowif, args) : NULL;
+    if (b) {
         /* a condition that reads such a vector runs on entry */
         if (slot < 0 && !b->needed && (b->bad & 1)) {
             b->needed = true;
-            b->len = rowif_bad_len(args[0], g_rowif_tbl, g_rowif_rows, b->reads, 0);
+            b->len = rowif_bad_len(args[0], g_rowif_tbl, g_rowif_rows, b->reads);
             b->is_cond = true;
             b->at = rowif_read_at(args[0], g_rowif_tbl);
             return NULL;
         }
-        if (slot < 0 ? !(g_rowif_mode == 2 && b->needed)
-                     : !(slot < 64 && (b->bad >> slot) & 1))
+        if (slot < 0 ? !(g_rowif_mode == 2 && b->needed) : !rowif_slot_bad(b, slot))
             return NULL;
         if (slot >= 0 && !b->needed) {
             b->needed = true;
-            b->len = rowif_bad_len(args[slot], g_rowif_tbl, b->rows, b->reads, 0);
+            b->len = rowif_bad_len(args[slot], g_rowif_tbl, b->rows, b->reads);
             if (b->len < 0) b->len = 0;
             b->is_else = slot != 1;
             b->at = b->reads ? rowif_read_at(args[slot], g_rowif_tbl) : NULL;
@@ -30471,31 +30583,40 @@ static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, boo
         ray_t* e = per_row_clock_check(expr, tbl);
         if (e) return e;
     }
-    rowif_bad_t found[ROWIF_MAX];
-    int nf = 0;
+    rowif_reg_t reg;
+    rowif_reg_init(&reg);
     upd_gv_pass_t saved_pass = g_upd_gv_pass;
     g_upd_gv_pass = (upd_gv_pass_t){ .expr = update && nrows > 0 && tbl && tbl->type == RAY_TABLE &&
                                              !query_expr_effect_free(expr) ? expr : NULL };
     /* Register the deferred outer if before the walk so only a taken
      * arm raises. Nested conditions still use the kept height. */
     if (source_bad)
-        found[nf++] = (rowif_bad_t){ .args = (ray_t**)ray_data(expr) + 1, .bad = source_bad, .rows = g_rowif_pre_rows };
-    if (tbl && tbl->type == RAY_TABLE) rowif_collect(expr, tbl, nrows, update, found, &nf, 0);
+        rowif_add(&reg, (rowif_bad_t){ .args = (ray_t**)ray_data(expr) + 1, .bad = source_bad, .rows = g_rowif_pre_rows });
+    if (tbl && tbl->type == RAY_TABLE &&
+        !rowif_collect(expr, &(rowif_collect_t){ tbl, nrows, update, &reg }, false) && !reg.fail)
+        reg.fail = rowif_stack_err();
+    /* a registry the walk did not finish could miss the `if` a row takes:
+     * its error, memory or stack run out, rather than the rows (#3478) */
+    if (RAY_UNLIKELY(reg.fail)) {
+        ray_t* err = reg.fail;
+        reg.fail = NULL;
+        rowif_reg_free(&reg);
+        g_upd_gv_pass = saved_pass;
+        return err;
+    }
     /* over no row nothing runs the `if`, so nothing reads the arm */
-    if (nf == 0 || nrows == 0) {
+    if (reg.n == 0 || nrows == 0) {
+        rowif_reg_free(&reg);
         ray_t* r = eval_expr_per_row_core(expr, tbl, nrows, update, positions);
         g_upd_gv_pass = saved_pass;
         ray_iter_views_drop();
         return r;
     }
-    rowif_mark_try(expr, tbl, found, nf, 0, false);
-    rowif_bad_t saved[ROWIF_MAX];
-    int saved_n = g_rowif_n, saved_mode = g_rowif_mode, saved_active = ray_rowif_active;
+    rowif_reg_t* saved_reg = g_rowif;
+    int saved_mode = g_rowif_mode, saved_active = ray_rowif_active;
     int64_t saved_rows = g_rowif_rows;
     ray_t* saved_tbl = g_rowif_tbl;
-    memcpy(saved, g_rowif_bad, sizeof saved);
-    memcpy(g_rowif_bad, found, sizeof found);
-    g_rowif_n = nf; g_rowif_mode = 1; g_rowif_rows = nrows; g_rowif_tbl = tbl;
+    g_rowif = &reg; g_rowif_mode = 1; g_rowif_rows = nrows; g_rowif_tbl = tbl;
     ray_rowif_active = 1;
     ray_cond_rowif_hook(true);
     ray_t* r = eval_expr_per_row_core(expr, tbl, nrows, update, positions);
@@ -30505,8 +30626,8 @@ static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, boo
          * raising for every row, so the try answers every row */
         rowif_bad_t* plain = NULL;
         bool rerun = false;
-        for (int k = 0; k < nf; k++) {
-            rowif_bad_t* b = &g_rowif_bad[k];
+        for (int64_t k = 0; k < reg.n; k++) {
+            rowif_bad_t* b = rowif_at(&reg, k);
             if (!b->needed) continue;
             if (b->under_try) rerun = true;
             else if (!plain) plain = b;
@@ -30522,9 +30643,8 @@ static ray_t* eval_expr_per_row_pass(ray_t* expr, ray_t* tbl, int64_t nrows, boo
         }
     }
     ray_cond_rowif_hook(false);
-    for (int k = 0; k < nf; k++) ray_error_free(g_rowif_bad[k].err);
-    memcpy(g_rowif_bad, saved, sizeof saved);
-    g_rowif_n = saved_n; g_rowif_mode = saved_mode; g_rowif_rows = saved_rows;
+    rowif_reg_free(&reg);
+    g_rowif = saved_reg; g_rowif_mode = saved_mode; g_rowif_rows = saved_rows;
     g_rowif_tbl = saved_tbl; ray_rowif_active = saved_active;
     g_upd_gv_pass = saved_pass;
     ray_iter_views_drop();
@@ -33630,7 +33750,7 @@ static ray_t* eval_helper_if(ray_t* e, ray_t* tbl, ray_t* mask, int* one, bool l
     if (RAY_IS_ERR(test)) { ray_release(x); return test; }
     ray_release(es[1]);
     es[1] = test;
-    ray_t* out = update ? NULL : rowif_mix_err(x, tbl, g_rowif_pre_rows >= 0, 0);
+    ray_t* out = update ? NULL : rowif_mix_err(x, tbl, g_rowif_pre_rows >= 0);
     if (!out) out = helper_if_cut_arms(x, tbl, update);
     if (out) { ray_release(x); return out; }
     int at = take ? 2 : 3;
@@ -49299,6 +49419,52 @@ enum { QUERY_PLAN_HOIST_LEAD = 16 };
 #else
 enum { QUERY_PLAN_HOIST_LEAD = 0 };
 #endif
+/* Levels, at QUERY_PLAN_FRAME a level, of one more pass of a select
+ * through ray_select_impl: a grouped select makes up to two
+ * (select_plan_row_globals, select_plan_computed_key) before it plans its
+ * key and groups, after an output's effect ran (#3464).  Under clang ASan
+ * at -O0 ray_select_body's frame is 87 KB on x86-64 and 181 KB on arm64:
+ * this is 192 KB (96 KB at -O0 without a sanitizer).  An optimized build
+ * takes little there, which QUERY_ENGINE_ROOM covers. */
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+enum { QUERY_SELECT_PASS_LEAD = 12 };
+#else
+enum { QUERY_SELECT_PASS_LEAD = 0 };
+#endif
+/* A level of query_inline_walk (query_inline_arg's frame), which walks an
+ * output's text, an effect's output too, after its aggregates were read
+ * (ray_select_body), to QUERY_INLINE_LEVELS at most.  At -O0 it is more
+ * than a level of the planner, so planning a part first does not show its
+ * walk fits (#3464): under clang ASan 22 KB on arm64 against the planner's
+ * 13.5 KB, 11 KB against 6 KB on x86-64, 3.5 KB under gcc's, 3.7 KB
+ * without a sanitizer.  Optimized it is 1.5 KB, below the planner's 3.4. */
+#if defined(RAY_STACK_SANITIZED)
+enum { QUERY_INLINE_FRAME = 24 << 10 };
+#elif defined(__OPTIMIZE__)
+enum { QUERY_INLINE_FRAME = 0 };
+#else
+enum { QUERY_INLINE_FRAME = 4 << 10 };
+#endif
+enum { QUERY_INLINE_LEVELS = 25 };   /* query_walk_impl's depth > 24 */
+/* The stack a select `args` takes, below where it begins, before it plans
+ * a part of itself or groups: two more passes for a grouped one. */
+static size_t query_select_lead(ray_t** args, int64_t n) {
+    bool grouped = n == 1 && args[0] && args[0]->type == RAY_DICT && dict_get(args[0], "by");
+    return grouped ? (size_t)2 * QUERY_SELECT_PASS_LEAD * QUERY_PLAN_FRAME : 0;
+}
+/* Has none of the query's `args` (a dict's clauses each) an effect? */
+static bool query_args_effect_free(ray_t** args, int64_t n) {
+    for (int64_t i = 0; i < n; i++) {
+        ray_t* a = args[i];
+        if (a && a->type == RAY_DICT) {   /* its clauses */
+            ray_t* cv = ray_dict_vals(a);
+            if (!cv || cv->type != RAY_LIST) return false;
+            for (int64_t j = 0; j < cv->len; j++)
+                if (!query_text_effect_free(((ray_t**)ray_data(cv))[j])) return false;
+        } else if (!query_text_effect_free(a)) return false;
+    }
+    return true;
+}
 /* Does the query `args`, begun on a stack short of an ample reserve, nest
  * deeper than planning it can reach, at QUERY_PLAN_FRAME a level (the
  * compiler's: about 3.5 KB in an optimized build, 8.5 KB under ASan at -O0
@@ -49315,17 +49481,7 @@ static __attribute__((noinline, cold)) bool query_plan_short(ray_t** args, int64
     int64_t levels = fit > QUERY_PLAN_LEAD ? (int64_t)(fit - QUERY_PLAN_LEAD) : 0;
     bool deep = false;
     for (int64_t i = 0; !deep && i < n; i++) deep = ray_nests_deeper_than(args[i], levels);
-    if (!deep) return false;
-    for (int64_t i = 0; i < n; i++) {
-        ray_t* a = args[i];
-        if (a && a->type == RAY_DICT) {   /* its clauses */
-            ray_t* cv = ray_dict_vals(a);
-            if (!cv || cv->type != RAY_LIST) return true;
-            for (int64_t j = 0; j < cv->len; j++)
-                if (!query_text_effect_free(((ray_t**)ray_data(cv))[j])) return true;
-        } else if (!query_text_effect_free(a)) return true;
-    }
-    return false;
+    return deep && !query_args_effect_free(args, n);
 }
 static __attribute__((noinline)) ray_t* query_enter(ray_t** args, int64_t n, const char* verb, size_t* kept) {
     int64_t deep = 0;
@@ -49337,7 +49493,14 @@ static __attribute__((noinline)) ray_t* query_enter(ray_t** args, int64_t n, con
     /* an ample reserve holds the engine's functions: nothing to ask or keep */
     if (deep == 0 && RAY_LIKELY(ray_stack_ample())) *kept = QUERY_KEPT_NONE;
     else if (!ray_stack_keep((size_t)deep * QUERY_WALK_FRAME, ray_stack_ample() ? 0 : QUERY_ENGINE_ROOM, kept)) return query_stack_error(verb);
-    if (RAY_UNLIKELY(!ray_stack_ample()) && query_plan_short(args, n)) {
+    /* ray_stack_keep asks the engine's room only up to half the stack, so
+     * on a short one a query may pass here and the engine refuse it later
+     * (a grouping, the executor's walk), after an effect in a clause ran
+     * (#3464).  A query with an effect needs all of the room free, below
+     * a grouped select's own passes; one with none runs on as before. */
+    if (RAY_UNLIKELY(!ray_stack_ample()) && (query_plan_short(args, n) ||
+        (ray_stack_left() < QUERY_ENGINE_ROOM + (strcmp(verb, "select") == 0 ? query_select_lead(args, n) : 0) &&
+         !query_args_effect_free(args, n)))) {
         ray_stack_unkeep(*kept);   /* not ample: kept by ray_stack_keep */
         return query_stack_error(verb);
     }
@@ -49358,6 +49521,88 @@ static __attribute__((noinline)) ray_t* query_enter(ray_t** args, int64_t n, con
     return NULL;
 }
 
+/* Plan `e` over `tbl` into a graph it then frees, as query_plan_first
+ * does (below): false when out of memory. */
+static bool query_plan_text(ray_t* e, ray_t* tbl, bool update) {
+    ray_graph_t* g = ray_graph_new(tbl);
+    if (!g) return false;
+    const ray_graph_t* dg0 = g_upd_dag_syms;
+    if (update) g_upd_dag_syms = g;   /* as update_eval_on_impl plans it */
+    (void)compile_expr_dag(g, e);
+    g_upd_dag_syms = dg0;
+    ray_graph_free(g);
+    return true;
+}
+static bool query_plan_clauses(ray_t* dict, ray_t* tbl, bool update, int nest);
+/* The parts of `e` query_plan_clauses plans first (#3464): `e` whole when
+ * it has no effect, else each part of it that has none, so an effect's
+ * deep sibling argument too; and in either, each select or update written
+ * in it (`find` alone: e is planned already), over the table its `from:`
+ * names, a level further down.  The planner meets these after an effect
+ * ran: an argument of the output that runs it, and a nested query only
+ * where it is evaluated, after the outer one's effect.  false when out of
+ * memory. */
+static bool query_plan_parts(ray_t* e, ray_t* tbl, bool update, int nest, bool find) {
+    if (!e || g_query_stack_short) return true;
+    if (RAY_UNLIKELY(ray_stack_short())) { query_stack_spent(); return true; }
+    if (!find && query_text_effect_free(e)) {
+        /* its walk, a level more as an argument of an effect's output,
+         * below the lead kept for the frames down to ray_select_body */
+        size_t fit = QUERY_INLINE_FRAME ? ray_stack_left() / QUERY_INLINE_FRAME : SIZE_MAX;
+        if (fit < QUERY_INLINE_LEVELS && ray_nests_deeper_than(e, fit > 1 ? (int64_t)fit - 1 : 0)) {
+            query_stack_spent();
+            return true;
+        }
+        if (!query_plan_text(e, tbl, update)) return false;
+        find = true;
+    }
+    if (e->type == RAY_DICT) {
+        ray_t* vs = ray_dict_vals(e);
+        for (int64_t i = 0; vs && vs->type == RAY_LIST && i < vs->len; i++)
+            if (!query_plan_parts(((ray_t**)ray_data(vs))[i], tbl, update, nest, find)) return false;
+        return true;
+    }
+    if (e->type != RAY_LIST || ray_len(e) < 1) return true;
+    ray_t** el = (ray_t**)ray_data(e);
+    int64_t len = ray_len(e);
+    ray_t* h = el[0];
+    if (len == 2 && h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && el[1] && el[1]->type == RAY_DICT &&
+        (h->i64 == ray_sym_intern("select", 6) || h->i64 == ray_sym_intern("update", 6))) {
+        ray_t* from = dict_get(el[1], "from");
+        ray_t* t = from && from->type == -RAY_SYM && !(from->attrs & ATTR_QUOTED) ? ray_env_get(from->i64) : NULL;
+        return t && !RAY_IS_ERR(t) && t->type == RAY_TABLE
+            ? query_plan_clauses(el[1], t, h->i64 == ray_sym_intern("update", 6), nest + 1) : true;
+    }
+    for (int64_t i = 0; i < len; i++)
+        if (!query_plan_parts(el[i], tbl, update, nest, find)) return false;
+    return true;
+}
+/* The clauses of the query `dict` over `tbl` query_plan_first plans, with
+ * a lead of QUERY_PLAN_HOIST_LEAD levels (and a grouped select's passes)
+ * more kept for a query `nest` levels inside it, whose frames lie below
+ * its planner's: its outputs, its where: and its by: key (each of a by:
+ * dict).  false when out of memory. */
+static bool query_plan_clauses(ray_t* dict, ray_t* tbl, bool update, int nest) {
+    ray_t* keys = dict && dict->type == RAY_DICT ? ray_dict_keys(dict) : NULL;
+    ray_t* vals = keys ? ray_dict_vals(dict) : NULL;
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return true;
+    size_t was = 0, kept = 0;
+    if (nest > 0) {
+        ray_stack_keep(0, 0, &was);
+        size_t lead = (size_t)QUERY_PLAN_HOIST_LEAD * QUERY_PLAN_FRAME + (update ? 0 : query_select_lead(&dict, 1));
+        if (!ray_stack_keep(was + lead, 0, &kept)) { query_stack_spent(); return true; }
+    }
+    const int64_t* rid = select_clause_ids();
+    ray_t** vs = (ray_t**)ray_data(vals);
+    bool ok = true;
+    for (int64_t i = 0; ok && i < ray_dict_len(dict) && !g_query_stack_short; i++) {
+        int64_t kid = sym_cell_runtime_id(keys, i);
+        if (kid != rid[1] && kid != rid[2] && select_clause_key(rid, kid)) continue;
+        ok = query_plan_parts(vs[i], tbl, update, nest, false);
+    }
+    if (nest > 0) ray_stack_unkeep(kept);
+    return ok;
+}
 /* A query reads parts of itself before it has planned all of it: an
  * update reads its outputs in turn, each planned as it is read, a select
  * one with an effect before it plans a sibling (#3460), and a select and
@@ -49369,9 +49614,11 @@ static __attribute__((noinline)) ray_t* query_enter(ray_t** args, int64_t n, con
  * estimate of the planner's frames, which a build with larger ones (ASan
  * at -O0 under Clang) outgrows.  So, on a stack short of an ample reserve,
  * a query with an effect in a clause plans each output that has none
- * first, before the effect runs, into a graph it then frees, with `room`
- * more kept: what the frames from here down to where the verb plans the
- * output take.  An output that meets the stack's end refuses the query
+ * first, and its where: and by: key, the parts with none of an output
+ * that has one, and a query written in any of them (#3464), before the
+ * effect runs, into a graph it then frees (query_plan_clauses), with
+ * `room` more kept: what the frames from here down to where the verb
+ * plans the output take.  An output that meets the stack's end refuses the query
  * (query_stack_spent) before any of it runs; a decline or another error
  * is met where the output is read, as before.  NULL when the outputs plan
  * or the query has no effect.  `update` plans them as update_eval_on_impl
@@ -49391,17 +49638,9 @@ static __attribute__((noinline, cold)) ray_t* query_plan_first(ray_t* dict, ray_
     size_t was, kept;
     ray_stack_keep(0, 0, &was);   /* what is kept already: the room is added to it */
     if (!ray_stack_keep(was + room, 0, &kept)) return query_stack_error(verb);
-    for (int64_t i = 0; i < nd && !g_query_stack_short; i++) {
-        if (select_clause_key(rid, sym_cell_runtime_id(keys, i)) || !query_text_effect_free(vs[i])) continue;
-        ray_graph_t* g = ray_graph_new(tbl);
-        if (!g) { ray_stack_unkeep(kept); return ray_error("oom", NULL); }
-        const ray_graph_t* dg0 = g_upd_dag_syms;
-        if (update) g_upd_dag_syms = g;   /* as update_eval_on_impl plans it */
-        (void)compile_expr_dag(g, vs[i]);
-        g_upd_dag_syms = dg0;
-        ray_graph_free(g);
-    }
+    bool ok = query_plan_clauses(dict, tbl, update, 0);
     ray_stack_unkeep(kept);
+    if (!ok) return ray_error("oom", NULL);
     return RAY_UNLIKELY(g_query_stack_short) ? query_stack_error(verb) : NULL;
 }
 /* query_plan_first before a hoisted `do` runs, on the dict as written and
@@ -54066,8 +54305,7 @@ static __attribute__((noinline, cold)) void hoist_binds_of(ray_t* dict, hoist_bi
     for (int64_t i = 0; i < ray_len(vals) && !hb->all; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
-        head_binds_t b = { .n = 0 };
-        if (head_binds_collect(((ray_t**)ray_data(vals))[i], &b, 0) && b.n == 0) continue;
+        if (head_binds_collect(((ray_t**)ray_data(vals))[i], NULL, 0)) continue;
         if (hb->n == 16) hb->all = true;
         else hb->ids[hb->n++] = kid;
     }
@@ -54259,7 +54497,7 @@ ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool 
     /* Also with nothing to hoist (#3460): an output with an effect is read,
      * and its effect run, before the planner reaches a deep sibling. */
     if (QUERY_PLAN_HOIST_LEAD != 0 && RAY_UNLIKELY(!ray_stack_ample()) && n == 1) {
-        ray_t* spent = query_plan_before_hoist(args[0], (size_t)QUERY_PLAN_HOIST_LEAD * QUERY_PLAN_FRAME, false);
+        ray_t* spent = query_plan_before_hoist(args[0], (size_t)QUERY_PLAN_HOIST_LEAD * QUERY_PLAN_FRAME + query_select_lead(args, n), false);
         if (RAY_UNLIKELY(spent != NULL)) { if (leads) ray_release(leads); return spent; }
     }
     ray_t* hoisted = has_do || leads ? query_hoist_do_dict(args[0], &pushed, key_names, true, &bindings, &captures) : NULL;
@@ -60398,6 +60636,13 @@ static ray_t* fv_subst_form(ray_t* e, ray_t* tbl, bool rows, fv_cols_t* fc) {
 #ifdef DEBUG
     ray_fv_subst_visits_for_test++;
 #endif
+    /* fv_subst and this recurse as deep as the text, with no bound of their
+     * own, and a level of the two may take more than the room query_enter
+     * keeps for one (QUERY_WALK_FRAME: about 9.6 KB against 4 KB under ASan
+     * on arm64): past the stack's room the query raises limit (#3488).  On
+     * any stack, ample or not: a text 900 levels deep spends 8 MB there.
+     * The outer query's verb replaces this one in the error it raises. */
+    if (RAY_UNLIKELY(walk_short_any())) return query_stack_error("select");
     ray_t* b = rows ? fv_value(e, tbl, fc) : NULL;
 
     if (b) {
@@ -72207,8 +72452,7 @@ static __attribute__((noinline, cold)) ray_t* select_refold_deferred(ray_t* dict
         if (select_clause_key(rid, kid) || !refold_operand(v, tbl)) continue;
         /* a name a let or set binds in the output is read over the whole
          * table, not the group (#2240): such an output keeps the refusal */
-        head_binds_t hb = { .n = 0 };
-        if (!head_binds_collect(v, &hb, 0) || hb.n > 0 || hoist_binds_out(kid)) { refused = true; break; }
+        if (!head_binds_collect(v, NULL, 0) || hoist_binds_out(kid)) { refused = true; break; }
         ray_t* q = ray_sym(kid);
         if (!q || RAY_IS_ERR(q)) { if (q) ray_error_free(q); if (nv) ray_release(nv); ray_release(mk); return ray_error("oom", NULL); }
         q->attrs |= ATTR_QUOTED;
@@ -72235,9 +72479,26 @@ static __attribute__((noinline, cold)) ray_t* select_refold_deferred(ray_t* dict
     return d ? d : ray_error("oom", NULL);
 }
 
+#define HEAD_BINDS_INLINE 64
+static bool head_binds_add(head_binds_t* b, int64_t id) {
+    if (head_binds_has(b, id)) return true;
+    if (b->n == b->cap) {
+        int64_t* ids = b->cap <= SIZE_MAX / 2 / sizeof(*ids)
+                     ? ray_alloc_raw(2 * b->cap * sizeof(*ids)) : NULL;
+        if (!ids) { b->oom = true; return false; }
+        memcpy(ids, b->ids, b->n * sizeof(*ids));
+        if (b->cap > HEAD_BINDS_INLINE) ray_free_raw(b->ids);
+        b->ids = ids;
+        b->cap *= 2;
+    }
+    b->ids[b->n++] = id;
+    return true;
+}
+
 /* Add to `b` each name a `let` or `set` in `e` binds, wherever it stands
  * (an `fn` body too: its lets are local, but a set is not, and the name is
- * taken either way).  False when `b` is full or the walk too deep. */
+ * taken either way).  False on oom or too deep a walk. With NULL,
+ * just check for no bindings, stopping at the first one. */
 static bool head_binds_collect(ray_t* e, head_binds_t* b, int depth) {
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 1) return true;
     if (depth > 32) return false;
@@ -72245,10 +72506,7 @@ static bool head_binds_collect(ray_t* e, head_binds_t* b, int depth) {
     ray_t* h = es[0];
     if (h && h->type == -RAY_SYM && !(h->attrs & ATTR_QUOTED) && e->len >= 2 && es[1] &&
         es[1]->type == -RAY_SYM && (wv_head_is_let(h) || wv_head_is_form(h, NULL, (const void*)ray_set_fn)) &&
-        !head_binds_has(b, es[1]->i64)) {
-        if (b->n >= HEAD_BINDS_MAX) return false;
-        b->ids[b->n++] = es[1]->i64;
-    }
+        (!b || !head_binds_add(b, es[1]->i64))) return false;
     for (int64_t i = 0; i < e->len; i++)
         if (!head_binds_collect(es[i], b, depth + 1)) return false;
     return true;
@@ -72293,42 +72551,44 @@ static ray_t* select_plan_named_heads(ray_t* dict, ray_t* tbl) {
     int64_t nd = ray_dict_len(dict);
     /* every let or set in a clause, then, output by output, the outputs
      * before it (an output reads those, by name or quoted, and a global of
-     * its own name or a later one's); more than the set holds and nothing
-     * is rewritten */
-    head_binds_t binds = { .n = 0, .builtins_only = by != NULL };
+     * its own name or a later one's) */
+    int64_t ids[HEAD_BINDS_INLINE];
+    head_binds_t binds = { .ids = ids, .cap = HEAD_BINDS_INLINE, .builtins_only = by != NULL };
+    ray_t* engine = NULL;
     for (int64_t i = 0; i < nd; i++)
         if (sym_cell_runtime_id(keys, i) != rid[0] &&
-            !head_binds_collect(((ray_t**)ray_data(vals))[i], &binds, 0)) return NULL;
+            !head_binds_collect(((ray_t**)ray_data(vals))[i], &binds, 0)) goto done;
     /* the names a by: dict binds, its keys, too */
     if (by && by->type == RAY_DICT) {
         ray_t* bk = ray_dict_keys(by);
-        if (!bk || bk->type != RAY_SYM) return NULL;
-        for (int64_t i = 0; i < ray_dict_len(by); i++) {
-            if (binds.n >= HEAD_BINDS_MAX) return NULL;
-            binds.ids[binds.n++] = sym_cell_runtime_id(bk, i);
-        }
+        if (!bk || bk->type != RAY_SYM) goto done;
+        for (int64_t i = 0; i < ray_dict_len(by); i++)
+            if (!head_binds_add(&binds, sym_cell_runtime_id(bk, i))) goto done;
     }
-    ray_t* engine = NULL;
     for (int64_t i = 0; i < nd; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
         ray_t* v = ((ray_t**)ray_data(vals))[i];
         ray_t* nv = v && v->type == RAY_LIST && expr_has_list_head(v, 0)
                   ? query_name_computed_heads(v, tbl, &binds, 0) : NULL;   /* where: is left as written */
-        if (nv && RAY_IS_ERR(nv)) { if (engine) ray_release(engine); return nv; }
+        if (nv && RAY_IS_ERR(nv)) { if (engine) ray_release(engine); engine = nv; goto done; }
         if (nv) {
             if (!engine) { engine = dict; ray_retain(engine); }
             engine = named_heads_upsert(engine, kid, nv);   /* consumes engine */
             ray_release(nv);
-            if (!engine || RAY_IS_ERR(engine)) return engine ? engine : ray_error("oom", NULL);
+            if (!engine) { binds.oom = true; goto done; }
+            if (RAY_IS_ERR(engine)) goto done;
         }
         /* this output is bound for the ones after it */
-        if (!head_binds_has(&binds, kid)) {
-            if (binds.n >= HEAD_BINDS_MAX) { if (engine) ray_release(engine); return NULL; }
-            binds.ids[binds.n++] = kid;
-        }
+        if (!head_binds_add(&binds, kid)) goto done;
     }
-    if (!engine) return NULL;
+done:
+    if (binds.ids != ids) ray_free_raw(binds.ids);
+    if (binds.oom) {
+        if (engine) ray_release(engine);
+        return ray_error("oom", NULL);
+    }
+    if (!engine || RAY_IS_ERR(engine)) return engine;
     /* Only a select free of effects is rewritten: an effect anywhere in it
      * (a helper an earlier output calls that sets the name a head reads)
      * could change what the head gives after the early evaluation.  The
@@ -72900,7 +73160,7 @@ static __attribute__((noinline, cold)) ray_t* if_kept_row_output(ray_t* e, ray_t
     }
     if (!x) return NULL;
     /* This projection bypasses the fallback row if type check. */
-    ray_t* err = rowif_mix_err(x, tbl, true, 0);
+    ray_t* err = rowif_mix_err(x, tbl, true);
     if (!err) err = helper_if_cut_arms(x, tbl, false);
     if (err) { ray_release(x); return err; }
     ray_t* base = tbl;
@@ -91215,7 +91475,7 @@ by_dict_done:
                              * (text beside a number) raises as the output
                              * alone does, not boxed per row (#2290) */
                             if (!col && !one_value && !whole_verb && nrows > 0)
-                                col = rowif_mix_err(expr, eval_tbl, where_expr != NULL, 0);
+                                col = rowif_mix_err(expr, eval_tbl, where_expr != NULL);
                             if (!col) {
                                 /* An expression over earlier one-value outputs
                                  * with no aggregate of its own reads them at
@@ -94414,9 +94674,11 @@ ray_t* update_eval_cell_again(ray_t* sub, ray_t* expr, bool expand, update_decl_
  * by its tests, each in order, while no effect has run (#2571): the index
  * of the arm in the if, 0 when it takes none (its value 0), -1 when a test
  * is not known before the if runs.  The ifs are those along the arms taken,
- * through a do of literals, up to an if with no effect or a do with one. */
-#define UPD_IF_PATH_MAX 32
-typedef struct { int64_t arm[UPD_IF_PATH_MAX]; int n; } upd_if_path_t;
+ * through a do of literals, up to an if with no effect or a do with one,
+ * at any depth (#3479): the first UPD_IF_PATH_INL in `inl`, more in a
+ * buffer update_if_path takes and update_if_path_free releases. */
+#define UPD_IF_PATH_INL 32
+typedef struct { int64_t* arm; int64_t n, cap; int64_t inl[UPD_IF_PATH_INL]; } upd_if_path_t;
 
 /* What the test `c` of an if gives, evaluated now: 1 true, 0 false, -1 not
  * known (a test with an effect or a let, one that reads a row column, one
@@ -94457,21 +94719,37 @@ static bool update_do_literal_lead(ray_t* a) {
     return true;
 }
 
-/* The arms the ifs from `a` on take (upd_if_path_t), before `a` runs */
-static void update_if_path(ray_t* a, ray_t* tbl, upd_if_path_t* p) {
-    while (p->n < UPD_IF_PATH_MAX) {
-        if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 2) return;
+static void update_if_path_free(upd_if_path_t* p) {
+    if (p->arm != p->inl) ray_sys_free(p->arm);
+    p->arm = p->inl;
+    p->n = 0;
+    p->cap = UPD_IF_PATH_INL;
+}
+
+/* The arms the ifs from `a` on take (upd_if_path_t), before `a` runs;
+ * false when no memory is left for them */
+static bool update_if_path(ray_t* a, ray_t* tbl, upd_if_path_t* p) {
+    for (;;) {
+        if (!a || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len < 2) return true;
         const void* hf = walk_head_form(((ray_t**)ray_data(a))[0]);
         if (hf == (const void*)ray_do_fn) {
-            if (!update_do_literal_lead(a)) return;
+            if (!update_do_literal_lead(a)) return true;
             a = ((ray_t**)ray_data(a))[a->len - 1];
             continue;
         }
         /* an if with no effect is read by its tests after it has run */
-        if (!hf || !ray_is_cond_fn(hf) || a->len < 3 || query_expr_effect_free(a)) return;
+        if (!hf || !ray_is_cond_fn(hf) || a->len < 3 || query_expr_effect_free(a)) return true;
+        if (p->n == p->cap) {
+            int64_t* g = (int64_t*)ray_sys_alloc((size_t)p->cap * 2 * sizeof(int64_t));
+            if (!g) return false;
+            memcpy(g, p->arm, (size_t)p->n * sizeof(int64_t));
+            if (p->arm != p->inl) ray_sys_free(p->arm);
+            p->arm = g;
+            p->cap *= 2;
+        }
         int64_t arm = update_if_arm_now(a, tbl);
         p->arm[p->n++] = arm;
-        if (arm <= 0) return;
+        if (arm <= 0) return true;
         a = ((ray_t**)ray_data(a))[arm];
     }
 }
@@ -94552,10 +94830,14 @@ static int update_arm_join(int r, upd_arm_t s) { return r < 0 || r == (int)s ? (
  * effect by the arm `p` holds for it (update_if_path, `at` the next), one with none by its tests evaluated
  * now, after it has run, since nothing runs after it; a test not known
  * leaves each arm it may take to be read, all alike or UPD_ARM_UNKNOWN.
- * Any other call (reverse, at, sums, lead, distinct, a lambda), a column,
- * and a form deeper than 32 are UPD_ARM_UNKNOWN (#2571). */
-static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, int depth, const upd_if_path_t* p, int* at) {
-    if (!a || depth > 32) return UPD_ARM_UNKNOWN;
+ * Any other call (reverse, at, sums, lead, distinct, a lambda) and a
+ * column are UPD_ARM_UNKNOWN (#2571).  The arm taken and a do's last form
+ * are read in a loop, so a chain of ifs of any depth is read as one of a
+ * few (#3479); any other form is read once the stack is short as
+ * UPD_ARM_UNKNOWN. */
+static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, const upd_if_path_t* p, int64_t* at) {
+again:
+    if (!a || ray_stack_short()) return UPD_ARM_UNKNOWN;
     if (a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED))
         return !tbl_has_col(tbl, a->i64) || ray_env_has_lexical_local(a->i64) ? UPD_ARM_WRITTEN : UPD_ARM_UNKNOWN;
     if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED)) return UPD_ARM_WRITTEN;
@@ -94569,7 +94851,7 @@ static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, int depth, const upd_
         if (query_expr_effect_free(a)) arm = update_if_arm_now(a, tbl);
         else if (p && *at < p->n) arm = p->arm[(*at)++];
         if (arm == 0) return UPD_ARM_WRITTEN;   /* none taken: its value 0 */
-        if (arm > 0) return update_if_arm_reads(as[arm], tbl, depth + 1, p, at);
+        if (arm > 0) { a = as[arm]; goto again; }
         /* not known: each arm it may take, past the arms known.  An inner
          * if with no effect in an arm the run never took has its tests
          * evaluated here all the same (update_if_arm_now): no effect, an
@@ -94580,11 +94862,11 @@ static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, int depth, const upd_
             ray_t* c = as[j];
             bool lit = c && c->type == -RAY_BOOL && !(c->attrs & ATTR_QUOTED);
             if (lit && !c->b8) continue;
-            r = update_arm_join(r, update_if_arm_reads(as[j + 1], tbl, depth + 1, NULL, at));
+            r = update_arm_join(r, update_if_arm_reads(as[j + 1], tbl, NULL, at));
             if (r == UPD_ARM_UNKNOWN || lit) return (upd_arm_t)r;
         }
         return (upd_arm_t)update_arm_join(r, j >= a->len ? UPD_ARM_WRITTEN
-                                                         : update_if_arm_reads(as[j], tbl, depth + 1, NULL, at));
+                                                         : update_if_arm_reads(as[j], tbl, NULL, at));
     }
     if (hf == (const void*)ray_do_fn && a->len >= 2) {
         /* each earlier form a literal or an effect: a form the do keeps
@@ -94598,7 +94880,9 @@ static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, int depth, const upd_
             if (f->type == RAY_LIST && (query_expr_effect_free(f) || query_text_lets(f, 0))) return UPD_ARM_WHOLE;
         }
         /* past an effect no arm is known before it runs */
-        return update_if_arm_reads(as[a->len - 1], tbl, depth + 1, update_do_literal_lead(a) ? p : NULL, at);
+        if (!update_do_literal_lead(a)) p = NULL;
+        a = as[a->len - 1];
+        goto again;
     }
     if (hf || is_agg_expr(a)) return UPD_ARM_UNKNOWN;
     /* an elementwise builtin's call or a cast over written values and
@@ -94607,7 +94891,7 @@ static upd_arm_t update_if_arm_reads(ray_t* a, ray_t* tbl, int depth, const upd_
     if (fn && ((fn->attrs & RAY_FN_ATOMIC) || (a->len == 3 && fn->i64 == (int64_t)(uintptr_t)ray_cast_fn))) {
         int64_t i = 1;
         while (i < a->len && (update_agg_one_value(as[i], tbl) ||
-                              update_if_arm_reads(as[i], tbl, depth + 1, NULL, at) == UPD_ARM_WRITTEN))
+                              update_if_arm_reads(as[i], tbl, NULL, at) == UPD_ARM_WRITTEN))
             i++;
         if (i == a->len) return UPD_ARM_WRITTEN;
     }
@@ -94643,12 +94927,18 @@ static __attribute__((noinline, cold)) ray_t* update_edge_if_one(ray_t* e, ray_t
     bool under = g_upd_where.sub == tbl && g_upd_where.kept;
     bool masked = !under && g_rw_kept && g_rw_kept_tbl == tbl && g_rw_kept->type == RAY_BOOL &&
                   g_rw_kept->len == ray_table_nrows(tbl);
-    upd_if_path_t path = { .n = 0 };
-    if (masked || under) update_if_path(x, tbl, &path);
+    upd_if_path_t path = { .n = 0, .cap = UPD_IF_PATH_INL };
+    path.arm = path.inl;
+    if ((masked || under) && !update_if_path(x, tbl, &path)) {
+        update_if_path_free(&path);
+        return ray_error("oom", NULL);
+    }
     ray_t* v = query_eval_bound(x, tbl);
-    if (!v || RAY_IS_ERR(v)) return v ? v : ray_error("oom", NULL);
-    /* text in every arm: one value in each row, as without the effect */
-    if (str && v->type == -RAY_STR) return v;
+    if (!v || RAY_IS_ERR(v) || (str && v->type == -RAY_STR)) {
+        update_if_path_free(&path);
+        /* text in every arm: one value in each row, as without the effect */
+        return v ? v : ray_error("oom", NULL);
+    }
     bool of_rows = ray_eval_last_rows() == 1;   /* the evaluator's row flag: a column's rows */
     /* the rows a literal of the free-vector rule is read against: the
      * table's, under a where: too, and then its kept rows, as the update
@@ -94660,9 +94950,10 @@ static __attribute__((noinline, cold)) ray_t* update_edge_if_one(ray_t* e, ray_t
      * vector at the kept rows, over the whole table from its mask, the
      * row flag an aggregate among its operands leaves aside; a value
      * computed from no vector of the rows whole */
-    int at = 0;
-    upd_arm_t how = (masked || under) && ray_is_vec(v) && v->len == rows ? update_if_arm_reads(x, tbl, 0, &path, &at)
+    int64_t at = 0;
+    upd_arm_t how = (masked || under) && ray_is_vec(v) && v->len == rows ? update_if_arm_reads(x, tbl, &path, &at)
                                                                          : UPD_ARM_UNKNOWN;
+    update_if_path_free(&path);
     if (how == UPD_ARM_WRITTEN) of_rows = false;
     if (how == UPD_ARM_WHOLE) kept = NULL;
     if (masked && how == UPD_ARM_WRITTEN) {

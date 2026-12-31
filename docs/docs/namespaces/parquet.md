@@ -327,6 +327,6 @@ as an `io` error, although the new file is then already in place. Duplicate or
 empty column names are refused. A `STR` cell longer than 4 GiB (Parquet's
 `BYTE_ARRAY` length is 32 bits) is refused with a `limit` error.
 
-The independent DuckDB and arrow-rs checks of the written files are an
-opt-in script, `scripts/parquet-writer-interop.py`; it is not part of the
-default build or CI.
+The independent checks of the written files, with a reference SQL tool and a
+separate Parquet page reader, are an opt-in script,
+`scripts/parquet-writer-interop.py`; it is not part of the default build or CI.

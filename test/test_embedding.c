@@ -307,6 +307,28 @@ static test_result_t test_hnsw_info_and_metric(void) {
     PASS();
 }
 
+/* M=1 is accepted. ln(1) is 0, so the level factor 1/ln(M) used to be
+ * infinite and its conversion to int undefined (UBSan float-cast-overflow).
+ * M=1 builds a flat graph: one layer, every node at level 0. */
+static test_result_t test_hnsw_build_m1(void) {
+    ray_eval_str("(set __idx (.emb.hnsw.build " FIVE_VECS " 'l2 1))");
+    TEST_ASSERT_EQ_I(eval_i64("(at (.emb.hnsw.info __idx) 'M)"), 1);
+    TEST_ASSERT_EQ_I(eval_i64("(at (.emb.hnsw.info __idx) 'nlayers)"), 1);
+    TEST_ASSERT_EQ_I(eval_i64("(at (.emb.hnsw.info __idx) 'nrows)"), 5);
+    ray_eval_str("(.emb.hnsw.free __idx)");
+
+    /* Layer 0 holds 2*M = 2 neighbors per node, so three rows form a
+     * complete graph and every query finds its exact nearest row. */
+    ray_eval_str("(set __idx (.emb.hnsw.build (list [1.0 0.0 0.0] [0.0 1.0 0.0] [0.0 0.0 1.0]) 'l2 1))");
+    TEST_ASSERT_EQ_I(eval_i64("(at (.emb.hnsw.info __idx) 'nlayers)"), 1);
+    TEST_ASSERT_EQ_I(eval_i64("(at (at (.emb.ann __idx [0.9 0.1 0.0] 1) '_rowid) 0)"), 0);
+    TEST_ASSERT_EQ_I(eval_i64("(at (at (.emb.ann __idx [0.1 0.9 0.0] 1) '_rowid) 0)"), 1);
+    TEST_ASSERT_EQ_I(eval_i64("(at (at (.emb.ann __idx [0.0 0.1 0.9] 1) '_rowid) 0)"), 2);
+    TEST_ASSERT_EQ_F(eval_f64("(at (at (.emb.ann __idx [0.0 0.0 1.0] 1) '_dist) 0)"), 0.0, 1e-6);
+    ray_eval_str("(.emb.hnsw.free __idx)");
+    PASS();
+}
+
 static test_result_t test_ann_topk(void) {
     ray_eval_str("(set __idx (.emb.hnsw.build " FIVE_VECS " 'cosine 8 100))");
     /* Row 0 must be the closest (identity). */
@@ -2713,6 +2735,7 @@ const test_entry_t embedding_entries[] = {
     { "embedding/knn_l2", test_knn_l2, emb_setup, emb_teardown },
     { "embedding/knn_ip", test_knn_ip, emb_setup, emb_teardown },
     { "embedding/hnsw_info_metric", test_hnsw_info_and_metric, emb_setup, emb_teardown },
+    { "embedding/hnsw_build_m1", test_hnsw_build_m1, emb_setup, emb_teardown },
     { "embedding/ann_topk", test_ann_topk, emb_setup, emb_teardown },
     { "embedding/ann_each_metric", test_ann_each_metric, emb_setup, emb_teardown },
     { "embedding/ann_missing_entry", test_ann_missing_entry, emb_setup, emb_teardown },

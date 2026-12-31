@@ -369,11 +369,17 @@ static void csr_built(ray_csr_t* out, int64_t n_edges, bool sort_targets) {
  * dropped the same way.  Both directions of a relation drop the same rows.
  *
  * The lists come out sorted by (target, row), the one order a build from
- * these edges has ever had, so `sort_targets` only records that fact. */
+ * these edges has ever had, so `sort_targets` only records that fact.
+ *
+ * The offsets take (n_nodes + 1) * 8 bytes, which no machine can hold
+ * past INT64_MAX / 8 - 1 nodes: refuse such a count as oom here, once,
+ * so that neither path computes n_nodes + 1 or n_nodes * 8 with signed
+ * overflow or size_t wraparound. */
 static ray_err_t csr_build_direct(const int64_t* keys, const int64_t* vals,
                                   int64_t n_edges, int64_t n_nodes,
                                   int64_t n_vals,
                                   bool sort_targets, ray_csr_t* out) {
+    if (n_nodes > INT64_MAX / (int64_t)sizeof(int64_t) - 1) return RAY_ERR_OOM;
     out->n_nodes = n_nodes;
     out->props = NULL;
 

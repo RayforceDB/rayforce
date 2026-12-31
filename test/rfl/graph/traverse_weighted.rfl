@@ -28,6 +28,7 @@
 ;; --- dijkstra with explicit dst -> exercises early-exit branch ---
 (set D1dst (.graph.dijkstra W1 0 4))
 (count D1dst)                                     -- 5
+(at D1dst '_node)                                 -- [0 1 2 3 4]
 ;; node 4 distance is 11
 (at (at D1dst '_dist) (at (where (== (at D1dst '_node) 4)) 0)) -- 11.0
 
@@ -37,10 +38,9 @@
 ;; from node 2 only nodes 2,3,4 reachable
 (min (at D1mid '_node))                           -- 2
 
-;; --- dijkstra dst==src (single-source, stops immediately) ---
+;; --- dijkstra dst==src: the route is the source alone ---
 (set D1ss (.graph.dijkstra W1 3 3))
-;; node 3 distance is 0, nodes 4 reachable = 2 rows
-(>= (count D1ss) 1)                               -- true
+(count D1ss)                                      -- 1
 (at (at D1ss '_dist) (at (where (== (at D1ss '_node) 3)) 0))  -- 0.0
 
 ;; ====================================================================

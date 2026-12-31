@@ -11273,6 +11273,79 @@ static inline void group_i128_sum_i64_range(const int64_t* restrict x, int64_t n
     }
 }
 
+/* The same skipping the rows equal to sentinel (a null adds 0, #3482);
+ * returns how many it skipped.  Each block's checks see the values with
+ * the nulls already zeroed, so they prove that block's exact sum alike. */
+static inline int64_t group_i128_sum_i64_skip(const int64_t* restrict x, int64_t n, int64_t sentinel,
+                                              int64_t* hi, uint64_t* lo) {
+    const int64_t blk = 1024;
+    const uint64_t bias = (uint64_t)1 << 53;
+    int mode = 0;
+    int64_t nulls = 0;
+    for (int64_t b = 0; b < n; b += blk) {
+        int64_t e = (n - b > blk) ? b + blk : n;
+        if (mode == 0) {
+            uint64_t s = 0, o = 0; int64_t k = 0;
+            for (int64_t r = b; r < e; r++) {
+                bool z = x[r] == sentinel;
+                uint64_t u = z ? 0 : (uint64_t)x[r];
+                k += z; s += u; o |= u;
+            }
+            if ((o >> 53) == 0) { ray_i128_add(hi, lo, (int64_t)s); nulls += k; continue; }
+            mode = 1;
+        }
+        if (mode == 1) {
+            uint64_t s = 0, o = 0; int64_t k = 0;
+            for (int64_t r = b; r < e; r++) {
+                bool z = x[r] == sentinel;
+                uint64_t u = z ? 0 : (uint64_t)x[r];
+                k += z; s += u; o |= u + bias;
+            }
+            if ((o >> 54) == 0) { ray_i128_add(hi, lo, (int64_t)s); nulls += k; continue; }
+            mode = 2;
+        }
+        uint64_t sl = 0; int64_t sh = 0, k = 0;
+        for (int64_t r = b; r < e; r++) {
+            bool z = x[r] == sentinel;
+            int64_t v = z ? 0 : x[r];
+            k += z;
+            sl += (uint64_t)v;
+            sh += v >> 32;
+        }
+        uint64_t low = sl - ((uint64_t)sh << 32);   /* sum of the low halves */
+        ray_i128_add128(hi, lo, sh >> 32, (uint64_t)sh << 32);
+        ray_i128_add128(hi, lo, 0, low);
+        nulls += k;
+    }
+    return nulls;
+}
+
+/* The same over the selected rows x[idx[0 .. n)]: each block of up to
+ * 1024 of them is checked as above (values in [0, 2^53) or in
+ * [-2^53, 2^53) after zeroing the nulls) and lands once; a block that
+ * fails both is added row by row (ray_i128_add, exact). */
+static inline int64_t group_i128_sum_i64_skip_idx(const int64_t* x, const uint16_t* idx, int64_t n,
+                                                  int64_t sentinel, int64_t* hi, uint64_t* lo) {
+    const int64_t blk = 1024;
+    const uint64_t bias = (uint64_t)1 << 53;
+    int64_t nulls = 0;
+    for (int64_t b = 0; b < n; b += blk) {
+        int64_t e = (n - b > blk) ? b + blk : n;
+        uint64_t s = 0, o = 0, ob = 0; int64_t k = 0;
+        for (int64_t i = b; i < e; i++) {
+            int64_t v = x[idx[i]];
+            bool z = v == sentinel;
+            uint64_t u = z ? 0 : (uint64_t)v;
+            k += z; s += u; o |= u; ob |= u + bias;
+        }
+        nulls += k;
+        if ((o >> 53) == 0 || (ob >> 54) == 0) { ray_i128_add(hi, lo, (int64_t)s); continue; }
+        for (int64_t i = b; i < e; i++)
+            if (x[idx[i]] != sentinel) ray_i128_add(hi, lo, x[idx[i]]);
+    }
+    return nulls;
+}
+
 /* Tight SIMD-friendly loop for single SUM/AVG on i64 (no mask).
  * Note: the int64 sum wraps (SUM's contract); an integer AVG also carries
  * the high word (acc->sum_hi) so it divides the exact 128-bit total. */
@@ -11795,6 +11868,106 @@ static bool scalar_by_column_ok(const scalar_ctx_t* c, const da_accum_t* acc) {
         }                                                                      \
     } while (0)
 
+/* The same over integer rows that may hold the type's null sentinel
+ * (#3482): a null row adds 0, leaves the extreme alone and is not counted,
+ * as scalar_accum_agg skips it.  Each row's value is replaced by the
+ * operation's identity when it is the sentinel (a select, no branch), so
+ * the loops keep the null-free ones' shape; nulls counts the skipped rows
+ * for the non-null counter.  S: the sentinel as read_col_i64 reads it. */
+#define SC_INT_NULL_RUN(T)                                                     \
+    do {                                                                       \
+        const T* restrict d = (const T*)base;   /* row row_base */             \
+        const int64_t S = c->agg_int_null_sentinel[a];                         \
+        if ((op == OP_MIN || op == OP_MAX) && SC_MM_ILANES > 1 && !idx) {      \
+            bool mn = op == OP_MIN;                                            \
+            int64_t m = mn ? acc->min_val[a].i : acc->max_val[a].i;            \
+            const T* restrict x = d + (start - c->row_base);                   \
+            int64_t l[SC_MM_ILANES], k[SC_MM_ILANES], i = 0;                   \
+            for (int j = 0; j < SC_MM_ILANES; j++) { l[j] = m; k[j] = 0; }     \
+            if (mn) {                                                          \
+                for (; i + SC_MM_ILANES <= n; i += SC_MM_ILANES)               \
+                    for (int j = 0; j < SC_MM_ILANES; j++) {                   \
+                        int64_t v = (int64_t)x[i + j]; bool z = v == S;        \
+                        k[j] += z; v = z ? INT64_MAX : v;                      \
+                        l[j] = v < l[j] ? v : l[j];                            \
+                    }                                                          \
+                for (; i < n; i++) {                                           \
+                    int64_t v = (int64_t)x[i]; bool z = v == S;                \
+                    k[0] += z; v = z ? INT64_MAX : v; l[0] = v < l[0] ? v : l[0]; \
+                }                                                              \
+                for (int j = 0; j < SC_MM_ILANES; j++) m = l[j] < m ? l[j] : m; \
+                acc->min_val[a].i = m;                                         \
+            } else {                                                           \
+                for (; i + SC_MM_ILANES <= n; i += SC_MM_ILANES)               \
+                    for (int j = 0; j < SC_MM_ILANES; j++) {                   \
+                        int64_t v = (int64_t)x[i + j]; bool z = v == S;        \
+                        k[j] += z; v = z ? INT64_MIN : v;                      \
+                        l[j] = v > l[j] ? v : l[j];                            \
+                    }                                                          \
+                for (; i < n; i++) {                                           \
+                    int64_t v = (int64_t)x[i]; bool z = v == S;                \
+                    k[0] += z; v = z ? INT64_MIN : v; l[0] = v > l[0] ? v : l[0]; \
+                }                                                              \
+                for (int j = 0; j < SC_MM_ILANES; j++) m = l[j] > m ? l[j] : m; \
+                acc->max_val[a].i = m;                                         \
+            }                                                                  \
+            for (int j = 0; j < SC_MM_ILANES; j++) nulls += k[j];              \
+        } else if (op == OP_MIN || op == OP_MAX) {                             \
+            /* one running extreme; rows x[i], or x[idx[i]] (no SC_ROW     \
+             * test in the loop) */                                         \
+            const T* restrict x = d + (start - c->row_base);                   \
+            bool mn = op == OP_MIN;                                            \
+            int64_t m = mn ? acc->min_val[a].i : acc->max_val[a].i, k = 0;     \
+            if (mn && idx)                                                     \
+                for (int64_t i = 0; i < n; i++) {                              \
+                    int64_t v = (int64_t)x[idx[i]]; bool z = v == S;           \
+                    k += z; v = z ? INT64_MAX : v; m = v < m ? v : m;          \
+                }                                                              \
+            else if (mn)                                                       \
+                for (int64_t i = 0; i < n; i++) {                              \
+                    int64_t v = (int64_t)x[i]; bool z = v == S;                \
+                    k += z; v = z ? INT64_MAX : v; m = v < m ? v : m;          \
+                }                                                              \
+            else if (idx)                                                      \
+                for (int64_t i = 0; i < n; i++) {                              \
+                    int64_t v = (int64_t)x[idx[i]]; bool z = v == S;           \
+                    k += z; v = z ? INT64_MIN : v; m = v > m ? v : m;          \
+                }                                                              \
+            else                                                               \
+                for (int64_t i = 0; i < n; i++) {                              \
+                    int64_t v = (int64_t)x[i]; bool z = v == S;                \
+                    k += z; v = z ? INT64_MIN : v; m = v > m ? v : m;          \
+                }                                                              \
+            if (mn) acc->min_val[a].i = m; else acc->max_val[a].i = m;         \
+            nulls = k;                                                         \
+        } else if (sizeof(T) == 8 && acc->sum_hi) {                            \
+            if (!idx)                                                          \
+                nulls = group_i128_sum_i64_skip((const int64_t*)(const void*)(d + (start - c->row_base)), \
+                                                n, S, &acc->sum_hi[a], (uint64_t*)&acc->sum[a].i); \
+            else                                                               \
+                nulls = group_i128_sum_i64_skip_idx((const int64_t*)(const void*)(d + (start - c->row_base)), \
+                                                    idx, n, S, &acc->sum_hi[a], (uint64_t*)&acc->sum[a].i); \
+        } else {                                                               \
+            uint64_t s = 0; int64_t k = 0;                                     \
+            if (!idx) {                                                        \
+                const T* restrict x = d + (start - c->row_base);               \
+                for (int64_t i = 0; i < n; i++) {                              \
+                    int64_t v = (int64_t)x[i]; bool z = v == S;                \
+                    k += z; s += z ? 0 : (uint64_t)v;                          \
+                }                                                              \
+            } else {                                                           \
+                const T* restrict x = d + (start - c->row_base);               \
+                for (int64_t i = 0; i < n; i++) {                              \
+                    int64_t v = (int64_t)x[idx[i]]; bool z = v == S;           \
+                    k += z; s += z ? 0 : (uint64_t)v;                          \
+                }                                                              \
+            }                                                                  \
+            if (acc->sum_hi) ray_i128_add(&acc->sum_hi[a], (uint64_t*)&acc->sum[a].i, (int64_t)s); \
+            else acc->sum[a].i = wrap_add_i64(acc->sum[a].i, (int64_t)s);      \
+            nulls = k;                                                         \
+        }                                                                      \
+    } while (0)
+
 
 /* FIRST / LAST / PROD of a run with no selection, the same as
  * scalar_accum_agg row by row.  FIRST takes the first non-null row while no
@@ -12035,9 +12208,22 @@ static bool scalar_column_run(scalar_ctx_t* c, da_accum_t* acc, uint32_t a,
         !(c->agg_prod && c->agg_prod[a].enabled) && !(c->agg_strlen && c->agg_strlen[a]))
         return scalar_var_run(c, acc, a, start, n, idx);
     if (!base || (c->agg_prod && c->agg_prod[a].enabled) ||
-        (c->agg_strlen && c->agg_strlen[a]) || c->agg_int_null_has[a])
+        (c->agg_strlen && c->agg_strlen[a]))
         return false;
     if (op != OP_SUM && op != OP_AVG && op != OP_MIN && op != OP_MAX) return false;
+    if (c->agg_int_null_has[a]) {
+        /* a nullable integer input: the sentinel-skipping loops (SYM, its
+         * extremes lexical, stays row by row) */
+        int64_t nulls = 0;
+        switch (c->agg_types[a]) {
+        case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: SC_INT_NULL_RUN(int64_t); break;
+        case RAY_I32: case RAY_DATE: case RAY_TIME:         SC_INT_NULL_RUN(int32_t); break;
+        case RAY_I16:                                       SC_INT_NULL_RUN(int16_t); break;
+        default: return false;
+        }
+        if (acc->nn_count) acc->nn_count[a] += n - nulls;
+        return true;
+    }
     switch (c->agg_types[a]) {
     case RAY_I64: case RAY_TIMESPAN: case RAY_TIMESTAMP: SC_INT_RUN(int64_t); break;
     case RAY_I32: case RAY_DATE: case RAY_TIME:         SC_INT_RUN(int32_t); break;
@@ -12049,6 +12235,7 @@ static bool scalar_column_run(scalar_ctx_t* c, da_accum_t* acc, uint32_t a,
     return true;
 }
 #undef SC_INT_RUN
+#undef SC_INT_NULL_RUN
 #undef SC_MM_ILANES
 
 /* A run of rows (see SC_ROW), all of them aggregated: input by input. */
@@ -16051,8 +16238,23 @@ static __attribute__((noinline)) ray_t* group_count_args(ray_graph_t* g, ray_op_
     return NULL;
 }
 
+/* The stack a keyed group must find at exec_group, on a stack that is not
+ * ample: what reaches exec_group_v2_run's own check (agg_stack_need, from
+ * 72 KB), and the limit error built there, fit in it, so it refuses no group
+ * that answers.  A keyless group is not asked: it answers in less (#3489). */
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+enum { GROUP_KEYED_ROOM = 32 << 10 };
+#else
+enum { GROUP_KEYED_ROOM = 16 << 10 };
+#endif
+
 ray_t* exec_group(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t group_limit) {
     uint32_t gid = op->id;
+    if (RAY_UNLIKELY(!ray_stack_ample()) && !ray_stack_has(GROUP_KEYED_ROOM)) {
+        ray_op_ext_t* ext = find_ext(g, gid);
+        if (ext && ext->n_keys)
+            return ray_error("limit", "group: too little of this thread's stack is left to group by keys");
+    }
     /* once a graph, over the rows themselves: a parted table comes back here
      * a partition at a time, and a group made while one runs has the same
      * counts */

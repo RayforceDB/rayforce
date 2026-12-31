@@ -106,9 +106,12 @@
 ;; dst=-1 is the "all-source" sentinel, so use dst=100 (out of range)
 (.graph.dijkstra G6 0 100) !- range
 
-;; dijkstra with both valid src and dst (point-to-point mode)
+;; dijkstra with both valid src and dst (point-to-point mode): the route
+;; 0->1->2->3->5 (#3480)
 (set DjPt (.graph.dijkstra G6 0 5))
-(count DjPt) -- 6
+(count DjPt) -- 5
+(at DjPt '_node) -- [0 1 2 3 5]
+(at DjPt '_dist) -- [0.0 1.0 3.0 4.0 6.0]
 
 ;; ======================================================================
 ;; 3. exec_shortest_path: out-of-range src/dst (line 494)

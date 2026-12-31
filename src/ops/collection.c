@@ -9965,7 +9965,7 @@ ray_t* ray_fold_right_fn(ray_t** args, int64_t n) {
 
 /* (converge fn x) or (converge n-or-pred fn x) — iterate unary fn from x
  * until fixed point (or cycle back to initial value), for n steps, or while
- * pred holds (matching q's f/[x], n f/[x], and pred f/[x]). */
+ * pred holds (the f/[x], n f/[x], and pred f/[x] forms). */
 ray_t* ray_converge_fn(ray_t** args, int64_t n) {
     if (n < 2 || n > 3)
         return ray_error("domain", "converge: requires 2 or 3 args (fn x) or (n-or-pred fn x), got %lld", (long long)n);

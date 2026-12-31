@@ -1998,6 +1998,8 @@ const char* ray_str_vec_get(ray_t* vec, int64_t idx, size_t* out_len) {
  * parent's pool: the view (and so the parent) stays alive until the copy is
  * done.  On success the caller's reference to the view is taken; on failure
  * the view is untouched and still the caller's. */
+/* idx = -1 replaces nothing: an owned, compact copy of the view's strings
+ * (ray_str_vec_compact on a slice). */
 static __attribute__((cold, noinline))
 ray_t* str_vec_set_slice_cow(ray_t* vec, int64_t idx, const char* s, size_t len) {
     ray_t* out = ray_vec_new(RAY_STR, vec->len);
@@ -2151,6 +2153,11 @@ ray_t* ray_str_vec_insert_at(ray_t* vec, int64_t idx, const char* s, size_t len)
 ray_t* ray_str_vec_compact(ray_t* vec) {
     if (!vec || RAY_IS_ERR(vec)) return vec;
     if (vec->type != RAY_STR) return ray_error("type", "str_vec_compact: expects a str vector, got %s", ray_type_name(vec->type));
+    /* A slice's aux is slice_parent/slice_offset, not str_pool, and the
+     * pool it reads is the parent's: answer an owned copy of the view's
+     * strings, which holds only their live bytes. */
+    if (RAY_UNLIKELY(vec->attrs & RAY_ATTR_SLICE))
+        return str_vec_set_slice_cow(vec, -1, NULL, 0);
     if (!vec->str_pool || RAY_IS_ERR(vec->str_pool)) return vec;
 
     /* The live size from the cells, not the dead-byte counter: the counter

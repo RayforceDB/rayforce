@@ -7632,8 +7632,8 @@ ray_t* call_lambda(ray_t* lambda, ray_t** call_args, int64_t argc) {
 /* Shared thread-local with runtime.c (declared extern in core/runtime.h).
  * Defining it locally here would shadow runtime.c's symbol, leaving
  * ray_error_msg() reading a NULL pointer on any thread that ran an eval
- * without going through ray_runtime_create — which is every tokio worker
- * thread in ray-exomem. */
+ * without going through ray_runtime_create — such as every worker thread
+ * of an embedding host's thread pool. */
 /* __VM (per-thread VM) comes from core/runtime.h — the executor below
  * allocates a private ray_exec_t per invocation and leaves __VM alone. */
 

@@ -1498,8 +1498,10 @@ name, when that name holds it there. A lambda it gives with nothing captured
 (no closure) is called as its text written in place. So
 `(sum ((at D 'f) i c))` with `D` holding `filter` gives what
 `(sum (filter i c))` gives, and `(first ((at D 'r) i))` under a `where:`
-gives the first of the kept rows reversed, not one cell. A head that gives a
-closure, `((mk 0) i)`, is a [call of that closure](#closures). Any other computed
+gives the first of the kept rows reversed, not one cell. This rule applies even
+with 64 or more other outputs before or after the call
+([#3477](https://github.com/RayforceDB/rayforce/issues/3477)).
+A head that gives a closure, `((mk 0) i)`, is a [call of that closure](#closures). Any other computed
 head is called row by row: one that reads a column, or a name the select
 itself binds (an earlier output, a `let`), has an effect or fails, and every computed head of a select that can have an effect in any
 clause (a helper that sets a global, a lambda the head gives that does) ([#1815](https://github.com/RayforceDB/rayforce/issues/1815)).

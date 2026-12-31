@@ -4,21 +4,25 @@
 Each case builds a table in Rayforce from exact bytes, writes it with
 `.parquet.write`, then reads the file back with every available reader:
 
-  rayforce  `.parquet.read`, its columns returned through `ser` (exact bits)
-  duckdb    the DuckDB CLI (`--duckdb`, default `duckdb` on PATH)
-  arrow-rs  the binary built from scripts/parquet-writer-interop/
-            (`--arrow-rs`; build it with
-             `cargo build --release --manifest-path scripts/parquet-writer-interop/Cargo.toml`)
+  rayforce     `.parquet.read`, its columns returned through `ser` (exact bits)
+  oracle       a reference SQL CLI executable (`--oracle`, no default): run
+               as `EXE -json -c SQL`, it must read Parquet through
+               read_parquet, parquet_schema, parquet_metadata,
+               parquet_file_metadata and parquet_kv_metadata
+  page-reader  the binary built from scripts/parquet-writer-interop/
+               (`--page-reader`; build it with
+                `cargo build --release --manifest-path scripts/parquet-writer-interop/Cargo.toml`)
 
 Each reader is checked on its own against the expectation written here, not
 against another reader: column names and order, types and nullability, row
 count, the exact null positions, and the values (integers as decimal text,
 doubles as IEEE-754 bit patterns, byte arrays as bytes). Nothing goes
-through CSV, which cannot tell NULL from "". DuckDB and arrow-rs also check
-the metadata: UNCOMPRESSED, PLAIN values with RLE levels, no dictionary page,
-no statistics, page or column indexes, Bloom filters or key_value_metadata,
-and a file num_rows equal to the sum of its row groups. Only arrow-rs exposes
-page headers, so only it checks that every page is a DATA_PAGE (V1).
+through CSV, which cannot tell NULL from "". The oracle and the page reader
+also check the metadata: UNCOMPRESSED, PLAIN values with RLE levels, no
+dictionary page, no statistics, page or column indexes, Bloom filters or
+key_value_metadata, and a file num_rows equal to the sum of its row groups.
+Only the page reader exposes page headers, so only it checks that every page
+is a DATA_PAGE (V1).
 
 A reader that is not installed is reported UNAVAILABLE, never as a pass.
 Exit status: 1 when a check failed, 2 when a reader was unavailable and
@@ -211,10 +215,10 @@ def compare(c, got, want):
     return errs
 
 
-def check_arrow(exe, f, opts, cols):
+def check_page_reader(exe, f, opts, cols):
     p = subprocess.run([exe, str(f)], capture_output=True, text=True)
     if p.returncode != 0:
-        return [f'arrow-rs failed: {p.stderr.strip()}']
+        return [f'page-reader failed: {p.stderr.strip()}']
     d = json.loads(p.stdout)
     errs = []
     names = [x['name'] for x in d['arrow_fields']]
@@ -284,7 +288,7 @@ def check_meta_arrow(d, opts, cols):
     return errs
 
 
-def duck(exe, sql):
+def oracle_sql(exe, sql):
     env = {k: v for k, v in os.environ.items() if k != 'AI_AGENT'}
     p = subprocess.run([exe, '-json', '-c', sql], capture_output=True, text=True, env=env)
     if p.returncode != 0:
@@ -293,12 +297,12 @@ def duck(exe, sql):
     return json.loads(s) if s else []
 
 
-def check_duckdb(exe, f, opts, cols):
+def check_oracle(exe, f, opts, cols):
     q = "'" + str(f).replace("'", "''") + "'"
     errs = []
     try:
-        desc = duck(exe, f'DESCRIBE SELECT * FROM read_parquet({q})')
-        schema = [r for r in duck(exe, f'SELECT * FROM parquet_schema({q})') if r['type'] is not None]
+        desc = oracle_sql(exe, f'DESCRIBE SELECT * FROM read_parquet({q})')
+        schema = [r for r in oracle_sql(exe, f'SELECT * FROM parquet_schema({q})') if r['type'] is not None]
         names = [r['column_name'] for r in desc]
         if names != [c for c, _, _ in cols]:
             return [f'columns {names}']
@@ -306,7 +310,7 @@ def check_duckdb(exe, f, opts, cols):
             label = kind == 'str' and all(utf8_ok(v) for v in cells if v)
             want = {'i64': 'BIGINT', 'f64': 'DOUBLE'}.get(kind, 'VARCHAR' if label else 'BLOB')
             if r['column_type'] != want or r['null'] != 'YES':
-                errs.append(f'{c}: duckdb type {r["column_type"]} null={r["null"]}, expected {want} YES')
+                errs.append(f'{c}: oracle type {r["column_type"]} null={r["null"]}, expected {want} YES')
             want_p = {'i64': 'INT64', 'f64': 'DOUBLE', 'str': 'BYTE_ARRAY'}[kind]
             if s['type'] != want_p or s['repetition_type'] != 'OPTIONAL':
                 errs.append(f'{c}: parquet {s["type"]} {s["repetition_type"]}')
@@ -316,7 +320,7 @@ def check_duckdb(exe, f, opts, cols):
             expr = {'i64': f'CAST("{c}" AS VARCHAR)',
                     'f64': f'CAST("{c}" AS VARCHAR)',
                     'str': f'hex("{c}")'}[kind]
-            rows = duck(exe, f'SELECT {expr} AS v, "{c}" IS NULL AS n FROM read_parquet({q}, file_row_number = true) ORDER BY file_row_number')
+            rows = oracle_sql(exe, f'SELECT {expr} AS v, "{c}" IS NULL AS n FROM read_parquet({q}, file_row_number = true) ORDER BY file_row_number')
             got = []
             for row in rows:
                 if row['n']: got.append(None)
@@ -324,14 +328,14 @@ def check_duckdb(exe, f, opts, cols):
                 elif kind == 'f64': got.append(bits(float(row['v'])))
                 else: got.append(bytes.fromhex(row['v']))
             errs += compare(c, got, expected(kind, cells))
-        # key_value_metadata is a MAP(BLOB, BLOB); DuckDB's JSON output renders
-        # an empty map as the string "{}" in some versions (1.4.x), which is
+        # key_value_metadata is a MAP(BLOB, BLOB); the oracle's JSON output
+        # renders an empty map as the string "{}" in some versions, which is
         # truthy in Python. Count the entries in SQL instead (cast to BIGINT:
-        # 2.0.x renders the UBIGINT cardinality as a JSON string).
-        meta = duck(exe, f'SELECT *, CAST(cardinality(key_value_metadata) AS BIGINT) AS kv_entries '
+        # some versions render the UBIGINT cardinality as a JSON string).
+        meta = oracle_sql(exe, f'SELECT *, CAST(cardinality(key_value_metadata) AS BIGINT) AS kv_entries '
                          f'FROM parquet_metadata({q})')
-        fm = duck(exe, f'SELECT * FROM parquet_file_metadata({q})')[0]
-        kv = duck(exe, f'SELECT * FROM parquet_kv_metadata({q})')
+        fm = oracle_sql(exe, f'SELECT * FROM parquet_file_metadata({q})')[0]
+        kv = oracle_sql(exe, f'SELECT * FROM parquet_kv_metadata({q})')
         if kv: errs.append(f'key_value_metadata {kv}')
         groups = {}
         for m in meta:
@@ -354,27 +358,27 @@ def check_duckdb(exe, f, opts, cols):
         if g != want_groups(opts, cols):
             errs.append(f'row groups {g}, expected {want_groups(opts, cols)}')
     except RuntimeError as e:
-        errs.append(f'duckdb failed: {e}')
+        errs.append(f'oracle failed: {e}')
     return errs
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--rayforce', type=Path, default=Path('./rayforce'))
-    ap.add_argument('--duckdb', default='duckdb', help='DuckDB CLI executable')
-    ap.add_argument('--arrow-rs', default=None, help='binary built from scripts/parquet-writer-interop/')
+    ap.add_argument('--oracle', default=None, help='reference SQL CLI executable')
+    ap.add_argument('--page-reader', default=None, help='binary built from scripts/parquet-writer-interop/')
     ap.add_argument('--require-all', action='store_true', help='exit 2 when a reader is unavailable')
     ap.add_argument('--keep', type=Path, help='keep the written files in this directory')
     a = ap.parse_args()
     rayforce = a.rayforce.resolve()
     if not rayforce.exists():
         sys.exit(f'no rayforce binary at {rayforce}')
-    duckdb = shutil.which(a.duckdb) if a.duckdb else None
-    arrow = shutil.which(a.arrow_rs) if a.arrow_rs else None
-    if not arrow:
+    oracle = shutil.which(a.oracle) if a.oracle else None
+    page_reader = shutil.which(a.page_reader) if a.page_reader else None
+    if not page_reader:
         guess = Path(__file__).resolve().parent/'parquet-writer-interop'/'target'/'release'/'parquet-writer-interop'
-        arrow = str(guess) if guess.exists() else None
-    readers = {'rayforce': str(rayforce), 'duckdb': duckdb, 'arrow-rs': arrow}
+        page_reader = str(guess) if guess.exists() else None
+    readers = {'rayforce': str(rayforce), 'oracle': oracle, 'page-reader': page_reader}
     failed = unavailable = False
     results = []
     with tempfile.TemporaryDirectory(prefix='rayforce-parquet-interop-') as t:
@@ -388,12 +392,12 @@ def main():
                     unavailable = True
                 else:
                     if reader == 'rayforce': errs = check_rayforce(names_read, got, cols)
-                    elif reader == 'duckdb': errs = check_duckdb(exe, f, opts, cols)
-                    else: errs = check_arrow(exe, f, opts, cols)
+                    elif reader == 'oracle': errs = check_oracle(exe, f, opts, cols)
+                    else: errs = check_page_reader(exe, f, opts, cols)
                     status = 'FAIL' if errs else 'PASS'
                     failed |= bool(errs)
                 results.append({'case': name, 'reader': reader, 'status': status, 'errors': errs})
-                print(f'{status:<11} {reader:<8} {name}' + ''.join(f'\n    {e}' for e in errs))
+                print(f'{status:<11} {reader:<11} {name}' + ''.join(f'\n    {e}' for e in errs))
     counts = {}
     for r in results:
         counts.setdefault(r['reader'], {}).setdefault(r['status'], 0)

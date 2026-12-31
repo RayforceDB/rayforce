@@ -2466,6 +2466,99 @@ static test_result_t test_str_vec_compact_all_dead(void) {
     PASS();
 }
 
+/* ---- str_vec_compact on a slice view ---------------------------------- */
+
+/* A slice's aux is slice_parent/slice_offset, not str_pool: compact read
+ * the offset as the pool and crashed (#3544).  It now answers an owned
+ * vector of the view's strings, the parent unchanged, the heap balanced. */
+static void scs_row(char* buf, int64_t i) {
+    snprintf(buf, 64, "pooled_compact_slice_row_%02lld_xxxxxx", (long long)i);
+}
+
+static ray_t* scs_parent(bool dead) {
+    char buf[64];
+    ray_t* v = ray_vec_new(RAY_STR, 30);
+    for (int64_t i = 0; i < 30; i++) {
+        scs_row(buf, i);
+        v = ray_str_vec_append(v, buf, strlen(buf));
+    }
+    if (dead) {   /* overwrite row 25 with a short value: its bytes go dead */
+        v = ray_str_vec_set(v, 25, "short", 5);
+    }
+    return v;
+}
+
+static bool scs_row_eq(ray_t* v, int64_t i, int64_t row, bool dead) {
+    char buf[64];
+    scs_row(buf, row);
+    if (dead && row == 25) strcpy(buf, "short");
+    size_t l = 0;
+    const char* p = ray_str_vec_get(v, i, &l);
+    return p && l == strlen(buf) && memcmp(p, buf, l) == 0;
+}
+
+static test_result_t test_str_vec_compact_slice(void) {
+    ray_heap_gc();
+    TEST_ASSERT_TRUE(ray_mem_trace_begin());
+
+    for (int dead = 1; dead >= 0; dead--) {
+        ray_t* p = scs_parent(dead);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(p));
+        TEST_ASSERT_EQ_I(p->len, 30);
+        ray_t* pool = p->str_pool;
+        int64_t pool_len = pool->len;
+        uint32_t pool_dead;
+        memcpy(&pool_dead, pool->aux, 4);
+        TEST_ASSERT_TRUE(dead ? pool_dead > 0 : pool_dead == 0);
+
+        ray_t* s = ray_vec_slice(p, 10, 10);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(s));
+        TEST_ASSERT_TRUE(s->attrs & RAY_ATTR_SLICE);
+        ray_t* r = ray_str_vec_compact(s);             /* takes the view */
+        TEST_ASSERT_NOT_NULL(r);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_TRUE(r != p);
+        TEST_ASSERT_FALSE(r->attrs & RAY_ATTR_SLICE);
+        TEST_ASSERT_EQ_I(r->len, 10);
+        for (int64_t i = 0; i < 10; i++)
+            TEST_ASSERT_TRUE(scs_row_eq(r, i, 10 + i, dead));
+        TEST_ASSERT_TRUE(r->str_pool != pool);
+        TEST_ASSERT_EQ_I(p->rc, 1);                    /* the view went */
+
+        TEST_ASSERT_EQ_I(p->len, 30);
+        TEST_ASSERT_TRUE(p->str_pool == pool);
+        TEST_ASSERT_EQ_I(p->str_pool->len, pool_len);
+        for (int64_t i = 0; i < 30; i++)
+            TEST_ASSERT_TRUE(scs_row_eq(p, i, i, dead));
+        ray_release(r);
+
+        /* a null row in the view stays null; a nested view resolves too */
+        ray_t* q = ray_cow(p);
+        ray_vec_set_null(q, 12, true);
+        TEST_ASSERT_TRUE(ray_vec_is_null(q, 12));
+        ray_t* outer = ray_vec_slice(q, 5, 20);
+        ray_t* inner = ray_vec_slice(outer, 5, 10);    /* rows 10..19 */
+        ray_release(outer);
+        r = ray_str_vec_compact(inner);
+        TEST_ASSERT_FALSE(RAY_IS_ERR(r));
+        TEST_ASSERT_FALSE(r->attrs & RAY_ATTR_SLICE);
+        TEST_ASSERT_EQ_I(r->len, 10);
+        for (int64_t i = 0; i < 10; i++) {
+            if (i == 2) TEST_ASSERT_TRUE(ray_vec_is_null(r, i));
+            else TEST_ASSERT_TRUE(scs_row_eq(r, i, 10 + i, dead));
+        }
+        TEST_ASSERT_TRUE(r->attrs & RAY_ATTR_HAS_NULLS);
+        ray_release(r);
+        ray_release(q);
+    }
+
+    ray_heap_gc();
+    ray_mem_trace_t tr;
+    ray_mem_trace_end(&tr);
+    TEST_ASSERT_EQ_I(tr.net_bytes, 0);
+    PASS();
+}
+
 /* ---- copy_nulls: non-slice source, no-nulls, length mismatch ----------- */
 
 static test_result_t test_vec_copy_nulls_paths(void) {
@@ -4595,6 +4688,7 @@ const test_entry_t vec_entries[] = {
     { "vec/str_insert_at_takes", test_str_vec_insert_at_takes, vec_setup, vec_teardown },
     { "vec/str_compact_paths", test_str_vec_compact_paths, vec_setup, vec_teardown },
     { "vec/str_compact_all_dead", test_str_vec_compact_all_dead, vec_setup, vec_teardown },
+    { "vec/str_compact_slice", test_str_vec_compact_slice, vec_setup, vec_teardown },
     { "vec/copy_nulls_paths", test_vec_copy_nulls_paths, vec_setup, vec_teardown },
     { "vec/get_paths", test_vec_get_paths, vec_setup, vec_teardown },
     { "vec/sym_vec_w64", test_sym_vec_w64, vec_setup, vec_teardown },

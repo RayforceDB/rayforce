@@ -1456,6 +1456,149 @@ static test_result_t test_compile_plan_deep_sum_8mb_stack(void) {
 #endif
 }
 
+/* A select or update nested 900 and 1000 levels deep, on an 8 MB thread:
+ * the walk that binds the free vectors (fv_subst, fv_subst_form) recurses
+ * as deep as the text, and under ASan a level of it took more than the room
+ * kept for one (QUERY_WALK_FRAME): the thread ran out of stack (#3488).  Under
+ * clang's ASan each raises the verb's limit; elsewhere each keeps its answer
+ * or the evaluator's limit, which may come first.  Shallower, the #3444
+ * select answers. */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+static const char* const fv_deep_heads[][2] = {
+    { "(select {r: (sum (map pdY v ", ")) k: 7 from: pdW where: (> w 20)})" },
+    { "(select {r: ", " from: pdT})" },
+    { "(select {r: ", " from: pdT by: k})" },
+    { "(update {r: ", " from: pdT})" },
+    { "(select {a: (count (insert 'pdI (list 9 9))) r: ", " from: pdI})" },
+};
+enum { FV_DEEP_HEADS = sizeof fv_deep_heads / sizeof *fv_deep_heads };
+static const int fv_deep_depths[] = { 900, 1000 };
+static const int fv_shallow_depths[] = { 61, 62, 63, 64, 100, 200 };
+enum { FV_DEEP_N = sizeof fv_deep_depths / sizeof *fv_deep_depths, FV_SHALLOW_N = sizeof fv_shallow_depths / sizeof *fv_shallow_depths };
+typedef struct {
+    char deep[FV_DEEP_HEADS][FV_DEEP_N][256];   /* how each deep query ended */
+    int rows[FV_DEEP_N];                        /* pdI's rows after the effect head */
+    char shallow[FV_SHALLOW_N][96];             /* how the #3444 select ended, "" right */
+} fv_deep_arg_t;
+/* head h around n levels: (neg ...) around (+ 1 [1 2 3 4]) for the #3444
+ * select, (+ 0 ...) around n for the rest; the caller frees it */
+static char* fv_deep_text(int h, int n) {
+    const char* wrap = h == 0 ? "(neg " : "(+ 0 ";
+    const char* in = h == 0 ? "(+ 1 [1 2 3 4])" : "n";
+    size_t wn = strlen(wrap);
+    char* text = malloc(160 + (size_t)n * (wn + 1));
+    if (!text) return NULL;
+    char* p = text + snprintf(text, 80, "%s", fv_deep_heads[h][0]);
+    for (int i = 0; i < n; i++, p += wn) memcpy(p, wrap, wn);
+    p += snprintf(p, 40, "%s", in);
+    for (int i = 0; i < n; i++) *p++ = ')';
+    snprintf(p, 80, "%s", fv_deep_heads[h][1]);
+    return text;
+}
+static void fv_deep_outcome(ray_t* r, char* buf, size_t cap) {
+    if (!r) snprintf(buf, cap, "null");
+    else if (RAY_IS_ERR(r)) snprintf(buf, cap, "%s: %s", ray_err_code(r), ray_err_msg(r) ? ray_err_msg(r) : "");
+    else snprintf(buf, cap, "answer");
+    if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
+}
+static void* fv_deep_worker(void* out) {
+    fv_deep_arg_t* arg = out;
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) return NULL;
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    for (int h = 0; h < FV_DEEP_HEADS; h++)
+        for (int d = 0; d < FV_DEEP_N; d++) {
+            if (h == FV_DEEP_HEADS - 1) {
+                ray_t* s = ray_eval_str("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
+                if (s && !RAY_IS_ERR(s)) ray_release(s);
+            }
+            char* text = fv_deep_text(h, fv_deep_depths[d]);
+            if (!text) { snprintf(arg->deep[h][d], sizeof arg->deep[h][d], "no memory"); continue; }
+            fv_deep_outcome(ray_eval_str(text), arg->deep[h][d], sizeof arg->deep[h][d]);
+            free(text);
+            if (h == FV_DEEP_HEADS - 1) {
+                ray_t* c = ray_eval_str("(count pdI)");
+                arg->rows[d] = c && !RAY_IS_ERR(c) && c->type == -RAY_I64 ? (int)c->i64 : -1;
+                if (c && RAY_IS_ERR(c)) ray_error_free(c); else if (c) ray_release(c);
+            }
+        }
+    for (int d = 0; d < FV_SHALLOW_N; d++) {
+        int n = fv_shallow_depths[d];
+        char* text = fv_deep_text(0, n);
+        ray_t* r = text ? ray_eval_str(text) : NULL;
+        free(text);
+        ray_t* c = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE ? ray_table_get_col(r, ray_sym_intern("r", 1)) : NULL;
+        ray_t* k = r && !RAY_IS_ERR(r) && r->type == RAY_TABLE ? ray_table_get_col(r, ray_sym_intern("k", 1)) : NULL;
+        int64_t want = n & 1 ? -6 : 6;
+        bool ok = c && c->type == RAY_I64 && c->len == 1 && ((int64_t*)ray_data(c))[0] == want && k && k->len == 1 &&
+                  (k->type == RAY_I64 || k->type == -RAY_I64) && ((int64_t*)ray_data(k))[0] == 7;
+        if (ok) { arg->shallow[d][0] = 0; if (r) ray_release(r); }
+        else fv_deep_outcome(r, arg->shallow[d], sizeof arg->shallow[d]);
+    }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+static test_result_t test_compile_fv_subst_deep_8mb_stack(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set pdT (table [n k] (list [1 2 3] [1 1 2])))");
+    EVAL_OK("(set pdW (table [v w] (list [1 2 3 4] [40 10 30 20])))");
+    EVAL_OK("(set pdY (fn [x y] y))");
+    fv_deep_arg_t* arg = calloc(1, sizeof *arg);
+    TEST_ASSERT_NOT_NULL(arg);
+    memset(arg->shallow, 'x', sizeof arg->shallow[0]);   /* a worker that never ran is wrong */
+    pthread_attr_t attr; pthread_t worker;
+    TEST_ASSERT_EQ_I(pthread_attr_init(&attr), 0);
+    int rc = pthread_attr_setstacksize(&attr, (size_t)8 << 20);
+    if (!rc) rc = pthread_create(&worker, &attr, fv_deep_worker, arg);
+    pthread_attr_destroy(&attr);
+    TEST_ASSERT_EQ_I(rc, 0);
+    TEST_ASSERT_EQ_I(pthread_join(worker, NULL), 0);
+    char got[FV_DEEP_HEADS][FV_DEEP_N][256], shallow[FV_SHALLOW_N][96];
+    int rows[FV_DEEP_N];
+    memcpy(got, arg->deep, sizeof got);
+    memcpy(shallow, arg->shallow, sizeof shallow);
+    memcpy(rows, arg->rows, sizeof rows);
+    free(arg);
+    for (int d = 0; d < FV_SHALLOW_N; d++)
+        TEST_ASSERT_FMT(!shallow[d][0], "#3444 select, %d neg: %.80s", fv_shallow_depths[d], shallow[d]);
+    for (int h = 0; h < FV_DEEP_HEADS; h++)
+        for (int d = 0; d < FV_DEEP_N; d++) {
+            const char* g = got[h][d];
+            /* where the walk's room runs out: the verb's own limit, which
+             * has run none of the insert */
+            const char* stack = fv_deep_heads[h][0][1] == 'u' ? "limit: update: expression nested too deep for this thread's stack"
+                                                            : "limit: select: expression nested too deep for this thread's stack";
+            /* elsewhere the select and update answer and the evaluator runs
+             * out under by: and the neg's sum; the effect head ends, an
+             * answer or a limit (the effect-before-limit rule's) */
+            bool today = h == FV_DEEP_HEADS - 1 ? !strcmp(g, "answer") || !strncmp(g, "limit: ", 7)
+                       : h == 0 || h == 2   ? !strcmp(g, "limit: eval depth exceeded")
+                                            : !strcmp(g, "answer");
+#if defined(RAY_STACK_SANITIZED) && defined(__clang__)
+            /* clang's ASan frames: the walk meets the stack's end first */
+            (void)today;
+            TEST_ASSERT_FMT(!strcmp(g, stack), "head %d, %d levels: %.100s", h, fv_deep_depths[d], g);
+#elif defined(RAY_STACK_SANITIZED)
+            /* gcc's are smaller: the evaluator may run out first */
+            TEST_ASSERT_FMT(!strcmp(g, stack) || today, "head %d, %d levels: %.100s", h, fv_deep_depths[d], g);
+#else
+            TEST_ASSERT_FMT(today, "head %d, %d levels: %.100s", h, fv_deep_depths[d], g);
+#endif
+            if (h == FV_DEEP_HEADS - 1 && !strcmp(g, stack))
+                TEST_ASSERT_FMT(rows[d] == 3, "effect head, %d levels: limit with pdI at %d rows", fv_deep_depths[d], rows[d]);
+        }
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
 /* A query nested deep, on stacks of 256 KB to 1 MB: every form below answers
  * or raises limit (or the parser refuses the text) and the thread ends.  The
  * evaluator goes down to the stack's reserve, and a walk over the rest of the
@@ -1729,6 +1872,113 @@ static test_result_t test_compile_nest_walks_small_stack(void) {
 #endif
 }
 
+/* An `if` whose taken arm is a vector of another length than the rows,
+ * under many `if`s, deep, or at the end of a long chain, on stacks of 256 KB
+ * to 2 MB (#3478): the query raises length, or limit when the stack is too
+ * short for the walk that registers the `if`s, and never answers with the arm handed to each row that takes it,
+ * a list column. */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+typedef struct { ray_t* ast; int got; char code[16]; } rowif_stack_arg_t;
+static void* rowif_stack_worker(void* out) {
+    rowif_stack_arg_t* arg = out;
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) { arg->got = -1; return NULL; }
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    ray_t* r = ray_eval(arg->ast);
+    /* 0: length or limit,
+     * 1: an answer, 2: another error */
+    if (r && RAY_IS_ERR(r)) {
+        const char* c = ray_err_code(r);
+        snprintf(arg->code, sizeof arg->code, "%.15s", c);
+        arg->got = (strcmp(c, "length") == 0 || strcmp(c, "limit") == 0) ? 0 : 2;
+        ray_error_free(r);
+    } else {
+        arg->got = 1;
+        if (r) ray_release(r);
+    }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    /* Hand the heap to the next worker: hundreds of exiting threads must
+     * not each leave one behind for later heap tests to count. */
+    ray_heap_abandon();
+    return NULL;
+}
+#endif
+static test_result_t test_compile_rowif_registry_small_stack(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    EVAL_OK("(set rsT (table [v] (list [0 1 2 3 4])))");
+    EVAL_OK("(set rsG (fn [x] x (let y 1) (> x y)))");
+    /* the inner `if`, rows 2 to 4 take [1 2], under 16, 33 and 63 levels
+     * of (+ 0 ...), under 40 outer `if`s, and a chain of 40 pairs */
+    static const int depths[] = { 16, 33, 63 };
+    enum { NQ = 2 * 5, QCAP = 4096 };
+    char* qs = malloc((size_t)NQ * QCAP);
+    TEST_ASSERT_NOT_NULL(qs);
+    int nq = 0;
+    for (int h = 0; h < 2; h++) {
+        const char* head = h ? "update" : "select";
+        for (size_t d = 0; d < sizeof depths / sizeof *depths; d++) {
+            char* q = qs + (size_t)nq++ * QCAP;
+            int o = snprintf(q, QCAP, "(%s {n: ", head);
+            for (int i = 0; i < depths[d]; i++) o += snprintf(q + o, QCAP - o, "(+ 0 ");
+            o += snprintf(q + o, QCAP - o, "(if (rsG v) [1 2] 0)");
+            for (int i = 0; i < depths[d]; i++) o += snprintf(q + o, QCAP - o, ")");
+            snprintf(q + o, QCAP - o, " from: rsT})");
+        }
+        char* q = qs + (size_t)nq++ * QCAP;
+        int o = snprintf(q, QCAP, "(%s {n: ", head);
+        for (int i = 0; i < 40; i++) o += snprintf(q + o, QCAP - o, "(+ (if (rsG (+ v %d)) 0 [1 2]) ", 100 + i);
+        o += snprintf(q + o, QCAP - o, "(if (rsG v) [1 2] 0)");
+        for (int i = 0; i < 40; i++) o += snprintf(q + o, QCAP - o, ")");
+        snprintf(q + o, QCAP - o, " from: rsT})");
+        q = qs + (size_t)nq++ * QCAP;
+        o = snprintf(q, QCAP, "(%s {n: (if", head);
+        for (int i = 0; i < 40; i++) o += snprintf(q + o, QCAP - o, " (rsG (- v %d)) 0", 100 + i);
+        snprintf(q + o, QCAP - o, " (rsG v) [1 2] 0) from: rsT})");
+    }
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+    enum { KB_LO = 512, KB_HI = 2048, KB_STEP = 64 };
+#else
+    /* From 256 KB, as nest_walks_small_stack: glibc carves the static TLS
+     * (about 100 KB here) out of the thread's stack, and below that the
+     * planner's own walks, which take no part in this, run out first. */
+    enum { KB_LO = 256, KB_HI = 1024, KB_STEP = 32 };
+#endif
+    int wrong = 0;
+    char first[200] = "";
+    for (int k = 0; k < nq; k++) {
+        /* Measure the query's stack, independently of the parser's. */
+        const char* q = qs + (size_t)k * QCAP;
+        ray_t* ast = ray_parse(q);
+        TEST_ASSERT_TRUE(ast && !RAY_IS_ERR(ast));
+        for (int kb = KB_LO; kb <= KB_HI; kb += KB_STEP) {
+            rowif_stack_arg_t arg = { ast, -3, "" };
+            pthread_attr_t attr; pthread_t worker;
+            int rc = pthread_attr_init(&attr);
+            if (rc) { ray_release(ast); free(qs); FAILF("cannot initialize attributes for %d KB", kb); }
+            rc = pthread_attr_setstacksize(&attr, (size_t)kb * 1024);
+            if (!rc) rc = pthread_create(&worker, &attr, rowif_stack_worker, &arg);
+            pthread_attr_destroy(&attr);
+            if (!rc) rc = pthread_join(worker, NULL);
+            if (rc) { ray_release(ast); free(qs); FAILF("cannot run a thread of %d KB", kb); }
+            if (arg.got != 0 && wrong++ == 0)
+                snprintf(first, sizeof first, "query %d on %d KB: %s %.15s: %.100s", k, kb,
+                         arg.got == 1 ? "an answer" : arg.got == 2 ? "error" : "no result", arg.code, q);
+        }
+        ray_release(ast);
+    }
+    free(qs);
+    TEST_ASSERT_FMT(wrong == 0, "%d wrong, the first: %s", wrong, first);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes");
+#endif
+}
+
 /* The effect and sibling heads above, as the first queries of a fresh
  * process (#3455): each stack size and head in a child of its own, which
  * runs the head at every depth from 16 to 56 on a thread of that stack.  A
@@ -1831,6 +2081,127 @@ static test_result_t test_compile_effect_limit_cold_process(void) {
             remove(path);
             int rc = test_child_run("compile/effect_limit_cold", args);
             TEST_ASSERT_FMT(rc >= 0 && rc <= 100, "the child for head %d on a stack of %d KB: status %d", h, kb, rc);
+            if (rc && !wrong) {
+                FILE* f = fopen(path, "r");
+                if (f) { if (!fgets(first, sizeof first, f)) first[0] = '\0'; fclose(f); }
+            }
+            wrong += rc;
+        }
+    remove(path);
+    TEST_ASSERT_FMT(wrong == 0, "%d wrong, the first: %s", wrong, first);
+    PASS();
+#else
+    SKIP("requires POSIX thread stack attributes and a child process");
+#endif
+}
+
+/* Four more shapes of a select with an effect (#3464), each the first query
+ * of a fresh process on a thread of KB, at every depth from 0 to 40 (the
+ * where: one at depth 0): a deep by: key beside the effect output, an effect
+ * output itself deep, a nested select in an effect-free output, and an
+ * effect in where:.  The engine's own room is not all free on a short
+ * stack, and the planner reaches a by: key, a deep argument of the effect
+ * output or a nested select only after the insert ran.  A query that
+ * raises limit has run none of its insert, one that answers has run it
+ * once; in an optimized build, from 512 KB up, the shallowest answers. */
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+enum { EFFECT_SHAPE_KB_LO = 640, EFFECT_SHAPE_KB_HI = 1600, EFFECT_SHAPE_KB_STEP = 32, EFFECT_SHAPE_ANSWER_KB = 0 };
+#else
+enum { EFFECT_SHAPE_KB_LO = 128, EFFECT_SHAPE_KB_HI = 672, EFFECT_SHAPE_KB_STEP = 16, EFFECT_SHAPE_ANSWER_KB = 512 };
+#endif
+enum { EFFECT_SHAPE_DEPTH_HI = 40 };
+/* head, the deep expression's innermost form, tail */
+static const char* const effect_shapes[][3] = {
+    { "(select {a: (count (insert 'pdI (list 9 9))) r: (sum n) from: pdI by: ", "k", "})" },
+    { "(select {a: (+ (count (insert 'pdI (list 9 9))) ", "n", ") from: pdI})" },
+    { "(select {a: (count (insert 'pdI (list 9 9))) r: (count (select {z: ", "n", " from: pdI})) from: pdI})" },
+    { "(select {r: n from: pdI where: (> (count (insert 'pdI (list 9 9))) ", "0", ")})" },
+};
+enum { EFFECT_SHAPES_N = sizeof effect_shapes / sizeof *effect_shapes };
+static void* effect_shape_worker(void* out) {
+    effect_cold_arg_t* arg = out;
+    ray_vm_t* vm = malloc(sizeof *vm);
+    if (!vm) { arg->wrong = -1; return NULL; }
+    ray_vm_init(vm, -1);
+    __VM = vm;
+    const char* const* shape = effect_shapes[arg->head];
+    int hi = arg->head == 3 ? 0 : EFFECT_SHAPE_DEPTH_HI;
+    for (int n = 0; n <= hi; n++) {
+        ray_t* s = ray_eval_str("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
+        if (s && !RAY_IS_ERR(s)) ray_release(s);
+        char* text = malloc(200 + (size_t)n * 6);
+        if (!text) { arg->wrong = -1; break; }
+        char* p = text + snprintf(text, 120, "%s", shape[0]);
+        for (int i = 0; i < n; i++, p += 5) memcpy(p, "(+ 0 ", 5);
+        p += snprintf(p, 8, "%s", shape[1]);
+        for (int i = 0; i < n; i++, p++) *p = ')';
+        snprintf(p, 40, "%s", shape[2]);
+        ray_t* r = ray_eval_str(text);
+        free(text);
+        bool limit = r && RAY_IS_ERR(r) && strcmp(ray_err_code(r), "limit") == 0, answer = r && !RAY_IS_ERR(r);
+        if (r && RAY_IS_ERR(r)) { ray_error_free(r); ray_clear_error_trace(); } else if (r) ray_release(r);
+        ray_t* c = ray_eval_str("(count pdI)");
+        bool refused = EFFECT_SHAPE_ANSWER_KB > 0 && arg->kb >= EFFECT_SHAPE_ANSWER_KB && n == 0 && !answer;
+        if (c && c->type == -RAY_I64 && ((limit && c->i64 != 3) || (answer && c->i64 != 4) || refused)) {
+            char line[256];
+            snprintf(line, sizeof line, "shape %d, depth %d, %s, pdI %lld rows, a fresh process on a stack of %d KB",
+                     arg->head, n, limit ? "limit" : answer ? "answer" : "another error", (long long)c->i64, arg->kb);
+            fprintf(stderr, "effect_shapes_cold_process: wrong: %s\n", line);
+            if (arg->wrong == 0) memcpy(arg->first, line, sizeof line);
+            arg->wrong++;
+        }
+        if (c && !RAY_IS_ERR(c)) ray_release(c);
+    }
+    if (vm->raise_val) ray_release(vm->raise_val);
+    if (vm->return_val) ray_release(vm->return_val);
+    if (vm->trace) ray_release(vm->trace);
+    __VM = NULL;
+    free(vm);
+    return NULL;
+}
+#endif
+/* --child compile/effect_shapes_cold KB SHAPE FILE: as compile/effect_limit_cold */
+#if !defined(_WIN32)
+int compile_child_effect_shapes_cold(int argc, char** argv) {
+#if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
+    (void)argc; (void)argv;
+    return 126;
+#else
+    if (argc != 3) return 120;
+    effect_cold_arg_t arg = { atoi(argv[1]), atoi(argv[0]), 0, "" };
+    if (arg.head < 0 || arg.head >= EFFECT_SHAPES_N || arg.kb <= 0) return 121;
+    if (ray_runtime_create(0, NULL) == NULL) return 122;
+    pthread_attr_t attr; pthread_t worker;
+    if (pthread_attr_init(&attr) != 0) return 123;
+    int rc = pthread_attr_setstacksize(&attr, (size_t)arg.kb * 1024);
+    if (!rc) rc = pthread_create(&worker, &attr, effect_shape_worker, &arg);
+    pthread_attr_destroy(&attr);
+    if (rc || pthread_join(worker, NULL) != 0) return 124;
+    if (arg.wrong < 0) return 125;
+    if (arg.wrong) {
+        FILE* f = fopen(argv[2], "w");
+        if (f) { fputs(arg.first, f); fclose(f); }
+    }
+    return arg.wrong > 100 ? 100 : arg.wrong;
+#endif
+}
+#endif
+static test_result_t test_compile_effect_shapes_cold_process(void) {
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
+    char path[512];
+    TEST_PATHF(path, "%s", ray_test_tmp("/tmp/effect_shapes_cold_first"));
+    int wrong = 0;
+    char first[256] = "";
+    for (int kb = EFFECT_SHAPE_KB_LO; kb <= EFFECT_SHAPE_KB_HI; kb += EFFECT_SHAPE_KB_STEP)
+        for (int h = 0; h < EFFECT_SHAPES_N; h++) {
+            char kbs[16], hs[4];
+            snprintf(kbs, sizeof kbs, "%d", kb);
+            snprintf(hs, sizeof hs, "%d", h);
+            const char* args[] = { kbs, hs, path, NULL };
+            remove(path);
+            int rc = test_child_run("compile/effect_shapes_cold", args);
+            TEST_ASSERT_FMT(rc >= 0 && rc <= 100, "the child for shape %d on a stack of %d KB: status %d", h, kb, rc);
             if (rc && !wrong) {
                 FILE* f = fopen(path, "r");
                 if (f) { if (!fgets(first, sizeof first, f)) first[0] = '\0'; fclose(f); }
@@ -3685,8 +4056,11 @@ const test_entry_t compile_entries[] = {
     { "compile/depth_guard_large_stack", test_compile_depth_guard_large_stack, compile_setup, compile_teardown },
     { "compile/plan_depth_small_stack", test_compile_plan_depth_small_stack, compile_setup, compile_teardown },
     { "compile/plan_deep_sum_8mb_stack", test_compile_plan_deep_sum_8mb_stack, compile_setup, compile_teardown },
+    { "compile/fv_subst_deep_8mb_stack", test_compile_fv_subst_deep_8mb_stack, compile_setup, compile_teardown },
     { "compile/nest_walks_small_stack", test_compile_nest_walks_small_stack, compile_setup, compile_teardown },
+    { "compile/rowif_registry_small_stack", test_compile_rowif_registry_small_stack, compile_setup, compile_teardown },
     { "compile/effect_limit_cold_process", test_compile_effect_limit_cold_process, compile_setup, compile_teardown },
+    { "compile/effect_shapes_cold_process", test_compile_effect_shapes_cold_process, compile_setup, compile_teardown },
     { "compile/plan_depth_helpers", test_compile_plan_depth_helpers, compile_setup, compile_teardown },
     { "compile/nested_helper_vector_plan_linear", test_compile_nested_helper_vector_plan_linear, compile_setup, compile_teardown },
     { "compile/nested_helper_group_eval_linear", test_compile_nested_helper_group_eval_linear, compile_setup, compile_teardown },
