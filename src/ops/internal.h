@@ -1984,6 +1984,11 @@ void sort_merge_recursive(const sort_cmp_ctx_t* ctx,
                           int64_t* arr, int64_t* tmp, int64_t n);
 void sort_phase1_fn(void* arg, uint32_t worker_id, int64_t start, int64_t end);
 void sort_merge_fn(void* arg, uint32_t worker_id, int64_t start, int64_t end);
+/* One round of the comparator merge sort: runs of run_size rows of src
+ * merged pairwise into dst, stably, the work of every pair spread over the
+ * pool's workers (serial without a pool). */
+void sort_merge_pass(ray_pool_t* pool, const sort_cmp_ctx_t* cmp,
+                     const int64_t* src, int64_t* dst, int64_t nrows, int64_t run_size);
 void key_introsort(uint64_t* keys, int64_t* idx, int64_t n);
 double detect_sortedness(ray_pool_t* pool, const uint64_t* keys, int64_t n);
 uint8_t compute_key_nbytes(ray_pool_t* pool, const uint64_t* keys,

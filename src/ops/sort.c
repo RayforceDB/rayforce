@@ -2686,6 +2686,86 @@ void sort_merge_fn(void* arg, uint32_t worker_id, int64_t start, int64_t end) {
     }
 }
 
+/* One merge round as merge paths: the output is cut into equal segments,
+ * several per worker, and each segment finds where it starts in its pair of
+ * runs by a binary search (the co-rank), so the last rounds -- one or two
+ * pairs over every row -- run on every worker instead of one.  The merge is
+ * the stable one of merge_runs: on equal rows the left run's row first. */
+typedef struct {
+    const sort_cmp_ctx_t* cmp;
+    const int64_t*        src;
+    int64_t*              dst;
+    int64_t               n;
+    int64_t               run;
+    int64_t               seg;
+} merge_path_ctx_t;
+
+/* How many of the first d merged rows of L[0..nl) and R[0..nr) come from L. */
+static int64_t merge_corank(const sort_cmp_ctx_t* cmp, const int64_t* L, int64_t nl,
+                            const int64_t* R, int64_t nr, int64_t d) {
+    int64_t lo = d > nr ? d - nr : 0;
+    int64_t hi = d < nl ? d : nl;
+    while (lo < hi) {
+        int64_t i = lo + (hi - lo) / 2;
+        int64_t j = d - i;
+        /* L[i] precedes R[j-1]: more than i rows of L lie in the first d */
+        if (j > 0 && sort_cmp(cmp, L[i], R[j - 1]) <= 0) lo = i + 1;
+        else hi = i;
+    }
+    return lo;
+}
+
+static void merge_path_fn(void* arg, uint32_t wid, int64_t t, int64_t end) {
+    (void)wid; (void)end;
+    merge_path_ctx_t* c = (merge_path_ctx_t*)arg;
+    int64_t a = t * c->seg, b = a + c->seg;
+    if (b > c->n) b = c->n;
+    while (a < b) {
+        int64_t lo = a / (2 * c->run) * (2 * c->run);
+        int64_t mid = lo + c->run, hi = lo + 2 * c->run;
+        if (mid > c->n) mid = c->n;
+        if (hi > c->n) hi = c->n;
+        int64_t e = b < hi ? b : hi;
+        if (mid >= hi) {
+            memcpy(c->dst + a, c->src + a, (size_t)(e - a) * sizeof(int64_t));
+            a = e;
+            continue;
+        }
+        const int64_t* L = c->src + lo;
+        const int64_t* R = c->src + mid;
+        int64_t nl = mid - lo, nr = hi - mid;
+        int64_t i = merge_corank(c->cmp, L, nl, R, nr, a - lo);
+        int64_t j = (a - lo) - i;
+        int64_t* out = c->dst + a;
+        for (int64_t k = a; k < e; k++) {
+            if (j >= nr || (i < nl && sort_cmp(c->cmp, L[i], R[j]) <= 0))
+                *out++ = L[i++];
+            else
+                *out++ = R[j++];
+        }
+        a = e;
+    }
+}
+
+void sort_merge_pass(ray_pool_t* pool, const sort_cmp_ctx_t* cmp,
+                     const int64_t* src, int64_t* dst, int64_t nrows, int64_t run_size) {
+    uint32_t nw = pool ? ray_pool_total_workers(pool) : 1;
+    if (!pool || nw < 2) {
+        sort_merge_ctx_t mctx = {
+            .cmp_ctx = cmp, .src = src, .dst = dst,
+            .nrows = nrows, .run_size = run_size,
+        };
+        sort_merge_fn(&mctx, 0, 0, (nrows + 2 * run_size - 1) / (2 * run_size));
+        return;
+    }
+    uint32_t n_tasks = nw * 4;
+    merge_path_ctx_t mc = {
+        .cmp = cmp, .src = src, .dst = dst, .n = nrows, .run = run_size,
+        .seg = (nrows + n_tasks - 1) / n_tasks,
+    };
+    ray_pool_dispatch_n(pool, merge_path_fn, &mc, n_tasks);
+}
+
 /* --------------------------------------------------------------------------
  * Parallel multi-key min/max prescan for composite radix sort.
  * Each worker scans all n_keys columns over its row range, then the main
@@ -3912,16 +3992,7 @@ static ray_t* sort_indices_ex(ray_t** cols, uint8_t* descs, uint8_t* nulls_first
                  * unwritten, and a later round on this thread would merge
                  * through it: stop.  The check below answers cancel. */
                 while (run_size < nrows && !pool_cancelled(pool)) {
-                    int64_t n_pairs = (nrows + 2 * run_size - 1) / (2 * run_size);
-                    sort_merge_ctx_t mctx = {
-                        .cmp_ctx = &cmp_ctx, .src = src, .dst = dst,
-                        .nrows = nrows, .run_size = run_size,
-                    };
-                    if (pool && n_pairs > 1)
-                        ray_pool_dispatch_n(pool, sort_merge_fn, &mctx,
-                                            (uint32_t)n_pairs);
-                    else
-                        sort_merge_fn(&mctx, 0, 0, n_pairs);
+                    sort_merge_pass(pool, &cmp_ctx, src, dst, nrows, run_size);
                     int64_t* t = src; src = dst; dst = t;
                     run_size *= 2;
                 }

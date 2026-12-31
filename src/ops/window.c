@@ -1711,16 +1711,7 @@ ray_t* exec_window(ray_graph_t* g, ray_op_t* op, ray_t* tbl) {
                 /* a cancelled round leaves its output unwritten: stop, as
                  * the check after the sort answers cancel */
                 while (run_size < nrows && !pool_cancelled(pool)) {
-                    int64_t n_pairs = (nrows + 2 * run_size - 1) / (2 * run_size);
-                    sort_merge_ctx_t mctx = {
-                        .cmp_ctx = &cmp_ctx, .src = src, .dst = dst,
-                        .nrows = nrows, .run_size = run_size,
-                    };
-                    if (n_pairs > 1)
-                        ray_pool_dispatch_n(pool, sort_merge_fn, &mctx,
-                                            (uint32_t)n_pairs);
-                    else
-                        sort_merge_fn(&mctx, 0, 0, n_pairs);
+                    sort_merge_pass(pool, &cmp_ctx, src, dst, nrows, run_size);
                     int64_t* t = src; src = dst; dst = t;
                     run_size *= 2;
                 }
