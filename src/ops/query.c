@@ -14827,9 +14827,27 @@ static bool wv_drop_nested_as(ray_t* e, wv_scope_t* sc, bool skip_top, int depth
                              !as && depth == 0);
 }
 
+/* Is the eval call `es` (`n` long) of a written name, 'c or (quote c), one
+ * that reads the query's source column c?  Its text reads the column past
+ * the helper's own bindings of that name (#3184), as a bare c of the query
+ * reads it; a name that is not a column stays the symbol, and computed code
+ * is not judged (#3536). */
+static bool wv_eval_reads_col(ray_t** es, int64_t n, const wv_scope_t* sc) {
+    if (n != 2 || !es[1]) return false;
+    ray_t* c = es[1];
+    if (c->type == RAY_LIST && !(c->attrs & ATTR_QUOTED) && c->len == 2 &&
+        wv_head_is_form(((ray_t**)ray_data(c))[0], sc, (const void*)ray_quote_fn))
+        c = ((ray_t**)ray_data(c))[1];   /* not-a-table */
+    else if (!(c->attrs & ATTR_QUOTED)) return false;
+    if (!c || c->type != -RAY_SYM) return false;
+    ray_t* tbl = NULL;
+    for (const wv_scope_t* s = sc; s && !tbl; s = s->up) tbl = s->tbl;
+    return tbl && tbl_has_col(tbl, c->i64);
+}
+
 /* Does `e` derive from the helper's arguments: a parameter, a name bound
- * from one, or a call over one?  A literal, a global, a quote or a lambda
- * literal does not. */
+ * from one, a call over one, or eval of a column's written name?  A
+ * literal, a global, a quote or a lambda literal does not. */
 static bool wv_derives_as(ray_t* e, const wv_scope_t* sc, int depth, bool rows) {
     if (!e || depth > WV_MAX_DEPTH) return false;
     if (e->type == -RAY_SYM && !(e->attrs & ATTR_QUOTED)) return wv_name_derived_as(sc, e->i64, rows);
@@ -14837,6 +14855,7 @@ static bool wv_derives_as(ray_t* e, const wv_scope_t* sc, int depth, bool rows) 
     ray_t** es = (ray_t**)ray_data(e);
     const void* nat = wv_head_native(es[0], sc);
     if (nat == (const void*)ray_quote_fn || nat == (const void*)ray_fn) return false;
+    if (nat == (const void*)ray_eval_builtin_fn && wv_eval_reads_col(es, e->len, sc)) return true;
     for (int64_t i = 1; i < e->len; i++)
         if (wv_derives_as(es[i], sc, depth + 1, rows)) return true;
     return false;
