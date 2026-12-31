@@ -3742,6 +3742,18 @@ inner `(sum 1)` contributes `1`, so the outer sum gives `44` even beside
 For the previous result of `11` beside `k: 7`, write `(+ (sum v) 1)`.
 For the previous `14` beside `w: v`, write `(+ (sum v) (count v))`.
 
+Arithmetic **outside** the outer reduction turns off this spreading.
+With `v` = `[1 2 3 4]`, `(+ 0 (sum (+ (sum v) (sum 1))))` gives `14`
+because `(sum 1)` counts all four rows. Replacing `(sum 1)` with
+`(sum (first v))` gives `11` because the first value contributes once.
+Without the outer `(+ 0 ...)`, both sums give `44`. These answers hold
+alone and beside `k: 7`. Helpers that the planner does not inline are
+an exception. In the examples below for
+[#3323](https://github.com/RayforceDB/rayforce/issues/3323),
+[#3348](https://github.com/RayforceDB/rayforce/issues/3348) and
+[#3375](https://github.com/RayforceDB/rayforce/issues/3375), the final
+atom still spreads under outer arithmetic.
+
 **Weighted sums ([#3413](https://github.com/RayforceDB/rayforce/issues/3413)).**
 With `v` = `[1 2 3 4]` and `w` = `[10 20 30 40]`, the builtin
 `(wsum w v)` gives `300.0`. In a keyless select, `(sum (+ 0 (wsum w v)))`
@@ -5204,8 +5216,9 @@ With `E` returning one more than its argument over `v = [1 2 3 4]`,
 `(prod (E (sum v)))` gives `14641` (one call with `10`), `64` under
 `where: (> v 2)` (one call with `7`) and `1` over no rows (one call with
 `0`); `sum` gives `44`, `16`, `0` and `count` `4`, `2`, `0`. This holds
-alone, beside `k: 7`, beside another aggregate or a column, and under
-arithmetic such as `(+ 0 ...)` or `(* 2 ...)`. `min`, `max`, `avg`, `med`,
+alone, beside `k: 7`, beside another aggregate or a column. Because the
+planner does not inline `E`, the atom still spreads under arithmetic
+such as `(+ 0 ...)` or `(* 2 ...)`. `min`, `max`, `avg`, `med`,
 `first` and `last` of such a call also run `E` once and give what they give
 of one cell of its value: `11` (`11.0` for `avg` and `med`), `8` filtered
 and `1` over no rows. The atom is admitted as a column of it is, alone as
@@ -5256,10 +5269,13 @@ the integer atom `10`. With `where: (> v 2)` the answers are `16` and `32`
 (one call with `7`). With no matching rows or an empty table both give
 `0` (one call with `0`). Only the final arithmetic result is spread if
 it is an atom. A vector is summed as it stands, and an error is raised
-before any operand to its right runs. As for the direct call, this holds
-under more arithmetic too: `(+ 0 (sum (+ 0 (E (sum v)))))` gives `44` and
+before any operand to its right runs. Because the planner does not inline
+`E`, the final atom still spreads under outer arithmetic.
+`(+ 0 (sum (+ 0 (E (sum v)))))` gives `44` and
 `(* 2 (sum (* 2 (E (sum v)))))` gives `176`, alone or beside `k: 7`, with
-one call on `10`. Other reducers of such arithmetic, a sibling reduction
+one call on `10`. With `E` defined as `(fn [x] (+ x 1))`, the planner
+inlines it and the first expression gives `11`.
+Other reducers of such arithmetic, a sibling reduction
 that reads a row through `enlist`, such as `(count (enlist v))`, and one
 with an effect of its own, such as `(sum (map M [1 2]))` with an `M` that
 sets a global, keep their existing evaluation rules: alone, each of `M`'s
@@ -5274,9 +5290,12 @@ total).
 A plain reduction beside the call keeps its one value, as between
 reductions: the row count applies once, to the final atom. In
 `(sum (+ (E (sum v)) (sum 1)))` the inner `(sum 1)` contributes `1`, so
-the outer sum gives `48`, (11 + 1) × 4, alone, beside `k: 7`, beside
-`w: v` (every row) and under `(+ 0 ...)`, with one call on `10`. With
-`where: (> v 2)` it gives `18`. `(sum [1])` gives the same, and
+the outer sum gives `48`, (11 + 1) × 4, alone, beside `k: 7` or beside
+`w: v` (every row), with one call on `10`. Because the planner does not
+inline `E`, `(+ 0 (sum (+ (E (sum v)) (sum 1))))` still gives `48`.
+With the inlined `(fn [x] (+ x 1))` instead, it gives `15`.
+With the original `E` and `where: (> v 2)` the sum gives `18`.
+`(sum [1])` gives the same, and
 `(sum (first v))` adds the first kept value: `48`, or `22` with that
 filter. Previously this example gave `18` alone (four calls), `12`
 beside `k: 7`, and `15` beside `w: v` or under `(+ 0 ...)`. For the
