@@ -60933,8 +60933,10 @@ static int nested_cell_shape(ray_t* e, ray_t* tbl, bool pick, int depth) {
 
 /* Track direct aggregates separately so wholly constant arithmetic keeps
  * its own rules (#3325). Outer sum also admits named numeric atoms and
- * the full arithmetic set used by count and prod (#3351). */
-typedef struct { bool agg, enlist, extended, vector_cell, weighted; } nested_source_t;
+ * the full arithmetic set used by count and prod (#3351). Beside wsum,
+ * only an enlisted reduction that reads a column or a free vector builds
+ * rows (#3538): with want_rows set, enlist_rows records one. */
+typedef struct { bool agg, enlist, enlist_rows, extended, vector_cell, weighted, want_rows; } nested_source_t;
 static bool select_nested_operands(ray_t* a, ray_t* tbl, int depth, nested_source_t* src);
 
 /* A paired reduction is a leaf only under arithmetic in an outer sum
@@ -61021,7 +61023,11 @@ static bool select_nested_operands(ray_t* a, ray_t* tbl, int depth, nested_sourc
         return a->type < 0 && select_nested_literal((int8_t)-a->type) && !(a->attrs & RAY_HANDLE_ATTRS);
     }
     src->agg = true;
-    if (depth && !src->enlist) src->enlist = expr_calls_enlist(a, tbl);
+    if (depth && (!src->enlist || (src->want_rows && !src->enlist_rows)) && expr_calls_enlist(a, tbl)) {
+        src->enlist = true;
+        if (src->want_rows)
+            src->enlist_rows = !expr_reads_no_column(a, tbl) || expr_holds_vector_const(a, tbl);
+    }
     /* first/last of an enlisted vector returns the vector itself. Its
      * cells are not separate rows to feed to the constructor. */
     if (src->enlist && fv_first_last_call(a)) {
@@ -61035,6 +61041,13 @@ static bool select_nested_operands(ray_t* a, ray_t* tbl, int depth, nested_sourc
 }
 
 static int select_nested_helper_kind(ray_t* a, ray_t* tbl);
+
+/* Does an enlisted reduction beside wsum build rows? A second walk, run
+ * only for that pair, so other sources skip the column test. */
+static bool select_nested_enlist_rows(ray_t* a, ray_t* tbl) {
+    nested_source_t src = {.want_rows = true};
+    return !select_nested_inner(a, tbl, 0, &src) || src.enlist_rows;
+}
 
 /* As in the aggregate-only path (#2735), enlist is a row constructor
  * when the complete arithmetic source reads a column, or a free vector
@@ -61052,7 +61065,8 @@ static int select_nested_kind(ray_t* e, ray_t* tbl) {
         return sum ? select_nested_helper_kind(es[1], tbl) : NESTED_NONE;
     /* Only sum extends #3325's arithmetic set. */
     if (src.extended && !sum) return NESTED_NONE;
-    if (src.weighted) return sum && !src.enlist ? NESTED_WSUM : NESTED_NONE;
+    if (src.weighted)
+        return sum && (!src.enlist || !select_nested_enlist_rows(es[1], tbl)) ? NESTED_WSUM : NESTED_NONE;
     if (!src.agg) return NESTED_NONE;
     if (src.enlist && (!expr_reads_no_column(es[1], tbl) || expr_holds_vector_const(es[1], tbl))) {
         return sum && query_text_effect_free(es[1]) &&
@@ -61085,7 +61099,7 @@ static int select_nested_helper_kind(ray_t* a, ray_t* tbl) {
     int kind = NESTED_NONE;
     if (x != a && !query_expr_has_helper(x) && x->type == RAY_LIST && !is_agg_expr(x) &&
         select_nested_inner(x, tbl, 0, &src) && src.agg) {
-        if (src.weighted) kind = src.enlist ? NESTED_NONE : NESTED_WSUM;
+        if (src.weighted) kind = src.enlist && select_nested_enlist_rows(x, tbl) ? NESTED_NONE : NESTED_WSUM;
         else if (!src.enlist || (expr_reads_no_column(x, tbl) && !expr_holds_vector_const(x, tbl)))
             kind = NESTED_SPREAD;
         else if (query_text_effect_free(x))
