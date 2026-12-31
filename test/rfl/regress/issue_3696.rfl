@@ -1,0 +1,20 @@
+;; Issue #3696: a one-row select grouped `by:` an F32 column ended the
+;; process when a parameter or a `let` in scope had the column's name.  That
+;; form groups on the eval path, whose key atoms had no F32 case, so the
+;; group's key was NULL.
+
+;; ── the two reported forms ──────────────────────────────────────────────
+((fn [x] (select {n: (count x) from: (table [x] (list x)) by: x})) (as 'F32 [1.5]))  -- (table [x n] (list [1.5e] [1]))
+(do (let x (as 'F32 [1.5])) (select {n: (count x) from: (table [x] (list x)) by: x}))  -- (table [x n] (list [1.5e] [1]))
+;; the key column keeps its type
+(type (at ((fn [x] (select {n: (count x) from: (table [x] (list x)) by: x})) (as 'F32 [1.5])) 'x))  -- 'F32
+
+;; ── a null key: as an F64 one ───────────────────────────────────────────
+((fn [x] (select {n: (count x) from: (table [x] (list x)) by: x})) [0Nf])  -- (table [x n] (list [0Nf] [1]))
+((fn [x] (select {n: (count x) from: (table [x] (list x)) by: x})) (as 'F32 [0Nf]))  -- (table [x n] (list [0Ne] [1]))
+(do (let x (as 'F32 [0Nf])) (select {n: (count x) from: (table [x] (list x)) by: x}))  -- (table [x n] (list [0Ne] [1]))
+(nil? (at ((fn [x] (select {n: (count x) from: (table [x] (list x)) by: x})) (as 'F32 [0Nf])) 'x))  -- [true]
+
+;; ── the other outputs of that path ──────────────────────────────────────
+((fn [x] (select {n: (count (distinct x)) from: (table [x] (list x)) by: x})) (as 'F32 [1.5]))  -- (table [x n] (list [1.5e] [1]))
+((fn [x] (select {n: x from: (table [x] (list x)) by: x})) (as 'F32 [1.5]))  -- (table [x n] (list [1.5e] (list [1.5e])))

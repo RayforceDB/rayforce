@@ -979,6 +979,7 @@ static ray_t* groups_to_pair_list(ray_t* d) {
                 case RAY_BOOL:
                 case RAY_U8:  k = ray_u8(((uint8_t*)base)[i]); break;
                 case RAY_F64: k = ray_f64(((double*)base)[i]); break;
+                case RAY_F32: k = ray_f32(((float*)base)[i]); break;
                 case RAY_STR: { size_t sl = 0; const char* sp = ray_str_vec_get(keys, i, &sl);
                                  k = ray_str(sp ? sp : "", sp ? sl : 0); break; }
                 case RAY_GUID: k = ray_guid(((uint8_t*)base) + i * 16); break;
