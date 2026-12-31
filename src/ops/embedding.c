@@ -219,6 +219,14 @@ static void emb_acc2(double* hi, double* lo, double x) {
  * infinite, and so null.  A difference that is not finite gives what the
  * kernel's sum did: infinity, or NaN. */
 static double emb_l2_redo(emb_row_t r, const emb_query_t* q) {
+    /* The roundings kept here are exact only in the order written: clang's
+     * -fassociative-math (the release flags) regroups the sums of them past
+     * the volatiles, and an answer within a rounding of DBL_MAX came out the
+     * other side of it (#3554).  Off for this function only, so the kernels
+     * keep the release flags; GCC keeps the order as written. */
+#if defined(__clang__)
+#  pragma clang fp reassociate(off)
+#endif
     const double TSML = 0x1p-511, TBIG = 0x1p486, SSML = 0x1p600, SBIG = 0x1p-538;
     bool f32 = r.type == RAY_F32;
     double sml = 0.0, med = 0.0, hi = 0.0, lo = 0.0, bad = 0.0;
