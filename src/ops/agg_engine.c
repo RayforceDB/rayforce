@@ -7999,9 +7999,9 @@ static void agg_radix_group_slice_fn(void* vctx, uint32_t wid, int64_t start, in
                 if (!pr->states || !pr->first_row || !pr->keys) { pr->oom = 1; return; }
                 t->gcap = gcap;
             }
-            if (!t->ht) {
+            if (!t->ht) {   /* sized for the groups as they come (doubled past half full) */
                 int64_t cap = 16;
-                while (cap < total * 2) cap <<= 1;
+                while (cap < (total < 4096 ? total : 4096) * 2) cap <<= 1;
                 if (!agg_radix_slot_rebuild(t, pr->keys, n_keys, pr->ng, cap, c->part_bits)) { pr->oom = 1; return; }
             }
             uint32_t* gid = ray_alloc_raw((size_t)total * sizeof(uint32_t));
@@ -9576,23 +9576,46 @@ static bool agg_radix_may_wave(int64_t n_in, uint32_t n_parts, size_t rec, size_
  * rows of two keys and a count), however few groups they make; a sliced run
  * holds one slice's (agg_radix_group_slice_fn), and the groups.  The input
  * is sliced when its records would take more than half the room the heap's
- * anonymous watermark leaves above the committed memory: a slice's records
- * then take at most a quarter of it, the rest is the groups' and the
- * workers'.  A slice is never shorter than 64 rows a partition (a phase 2
- * over fewer rows costs more in its tables than it saves) nor than 64K
- * rows.  Unknown RAM (no watermark): one pass, as before. */
+ * anonymous watermark leaves above the committed memory.  A slice then
+ * takes, with the groups it may add (at most one a row: their states, keys,
+ * first rows and hash slots, agg_radix_slice_group_bytes), at most half of
+ * that room; each later slice is cut to half the room left then (the
+ * groups of the slices before are committed memory by then), never longer
+ * than the first (its payload).  A slice is never shorter than 128 rows a
+ * partition (a phase 2 over fewer rows costs more in its tables and tasks
+ * than it saves), than 64K rows, nor than a 64th of the input: past the
+ * room, the passes stay few.  Unknown RAM (no watermark): one pass, as
+ * before. */
 #define AGG_RADIX_SLICE_MIN_ROWS ((int64_t)1 << 16)
-#define AGG_RADIX_SLICE_PART_ROWS 64
-static int64_t agg_radix_slice_rows(int64_t n_in, size_t rec, uint32_t n_parts) {
+#define AGG_RADIX_SLICE_PART_ROWS 128
+#define AGG_RADIX_SLICE_MAX 64
+/* Bytes a group of a sliced run may hold: its state block, keys and first
+ * row, and its hash slots (int32 + salt) at up to four a group, with the
+ * table being doubled beside the old one. */
+static double agg_radix_slice_group_bytes(size_t block, uint32_t n_keys) {
+    return (double)block + 8.0 * (n_keys ? n_keys : 1) + 8.0 + 4 * 5.0 + 2 * 5.0;
+}
+static int64_t agg_radix_slice_least(int64_t n_in, uint32_t n_parts) {
+    int64_t least = (int64_t)n_parts * AGG_RADIX_SLICE_PART_ROWS;
+    if (least < AGG_RADIX_SLICE_MIN_ROWS) least = AGG_RADIX_SLICE_MIN_ROWS;
+    int64_t few = (n_in + AGG_RADIX_SLICE_MAX - 1) / AGG_RADIX_SLICE_MAX;
+    return least > few ? least : few;
+}
+/* Rows of the next slice: half the room left over a record, a partition
+ * id and a group a row, within [least, cap]. */
+static int64_t agg_radix_slice_fit(double row, int64_t least, int64_t cap) {
+    int64_t room = ray_heap_anon_watermark() - ray_heap_anon_committed();
+    int64_t rows = room > 0 ? (int64_t)((double)room / 2 / row) : 0;
+    if (rows < least) rows = least;
+    return rows < cap ? rows : cap;
+}
+static int64_t agg_radix_slice_rows(int64_t n_in, size_t rec, uint32_t n_parts, size_t block, uint32_t n_keys) {
     int64_t wm = ray_heap_anon_watermark();
     if (wm <= 0 || n_in <= 0) return 0;
     int64_t room = wm - ray_heap_anon_committed();
-    double row = (double)rec + sizeof(uint16_t);
-    if ((double)n_in * row <= (double)(room > 0 ? room : 0) / 2) return 0;
-    int64_t least = (int64_t)n_parts * AGG_RADIX_SLICE_PART_ROWS;
-    if (least < AGG_RADIX_SLICE_MIN_ROWS) least = AGG_RADIX_SLICE_MIN_ROWS;
-    int64_t rows = room > 0 ? (int64_t)((double)room / 4 / row) : 0;
-    if (rows < least) rows = least;
+    if ((double)n_in * ((double)rec + sizeof(uint16_t)) <= (double)(room > 0 ? room : 0) / 2) return 0;
+    double row = (double)rec + sizeof(uint16_t) + agg_radix_slice_group_bytes(block, n_keys);
+    int64_t rows = agg_radix_slice_fit(row, agg_radix_slice_least(n_in, n_parts), n_in);
     return rows < n_in ? rows : 0;
 }
 
@@ -10582,7 +10605,7 @@ static ray_t* exec_group_v2_parallel_radix(
     /* A run that keeps every group and whose records would not fit beside
      * the groups passes over the input in slices (agg_radix_slice_rows):
      * the two passes over each slice's chunks, a few per worker. */
-    int64_t slice = cmp_cap == 0 ? agg_radix_slice_rows(n_in, rec, n_parts) : 0;
+    int64_t slice = cmp_cap == 0 ? agg_radix_slice_rows(n_in, rec, n_parts, block, n_keys) : 0;
     if (slice > 0) {
         fused = false;
         int64_t per = (int64_t)nw * AGG_RADIX_CHUNKS_PER_WORKER;
@@ -10719,14 +10742,16 @@ static ray_t* exec_group_v2_parallel_radix(
         /* Each slice: the two passes over its chunks into the slice's
          * payload, then its records into the partitions' groups, which
          * the next slice resumes (agg_radix_group_slice_fn). */
-        route_stats.radix_slices = 0;
         bool cancelled = false;
         int oom = 0;
         ray_t* ferr = NULL;
         uint32_t n_bands = (n_parts + AGG_RADIX_PREFIX_BAND - 1) / AGG_RADIX_PREFIX_BAND;
-        for (int64_t s0 = 0; s0 < n_in && !cancelled && !oom; s0 += slice) {
+        double slice_row = (double)rec + sizeof(uint16_t) + agg_radix_slice_group_bytes(block, n_keys);
+        int64_t slice_least = agg_radix_slice_least(n_in, n_parts);
+        for (int64_t s0 = 0, len = slice; s0 < n_in && !cancelled && !oom; s0 += len) {
+            if (s0 > 0) len = agg_radix_slice_fit(slice_row, slice_least, slice);
             ctx.pos_lo = s0;
-            ctx.pos_hi = n_in - s0 > slice ? s0 + slice : n_in;
+            ctx.pos_hi = n_in - s0 > len ? s0 + len : n_in;
             ctx.last_slice = ctx.pos_hi == n_in;
             ctx.n_chunks = (uint32_t)((ctx.pos_hi - s0 + chunk_rows - 1) / chunk_rows);
             route_stats.radix_slices++;
@@ -14286,6 +14311,7 @@ static ray_t* exec_group_v2_run_inner(ray_graph_t* g, ray_op_t* op, ray_t* tbl,
     route_stats.dense_worker_budget = false;
     route_stats.dense_tasks = 0;
     route_stats.radix_waves = 0;
+    route_stats.radix_slices = 0;
     route_stats.radix_compacted = 0;
     route_stats.radix_spill_bytes = 0;
     route_stats.radix_spill_buf = 0;

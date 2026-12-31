@@ -5850,7 +5850,7 @@ static test_result_t test_radix_slices(void) {
         ray_heap_set_anon_watermark(saved);
         TEST_ASSERT_NOT_NULL(r); TEST_ASSERT_FALSE(RAY_IS_ERR(r));
         TEST_ASSERT_FMT(st.routes[AGG_ROUTE_V2_RADIX] == 1, "case %zu sliced not radix", c);
-        TEST_ASSERT_FMT(st.radix_slices >= 3, "case %zu slices %u", c, st.radix_slices);
+        TEST_ASSERT_FMT(st.radix_slices >= 2 && st.radix_slices <= 64, "case %zu slices %u", c, st.radix_slices);
         TEST_ASSERT_FMT(cp_ser_eq(base, r), "case %zu differs", c);
         ray_release(r); ray_release(base);
     }
