@@ -38532,6 +38532,7 @@ static ray_t* scalar_atom_rows(ray_t* a, int64_t nrows) {
  * per row: no lambda, no special form.  Evaluated once over the columns it
  * is the argument `by:` gives one group, `(at v (til 4))` and `(except v
  * 'b)` included, which the per-row pass feeds one cell. */
+static bool head_is_fn_literal(ray_t* h);
 static bool scalar_edge_src_builtin(ray_t* e, ray_t* tbl, int depth) {
     e = query_value_atom(e);
     if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len == 0) return true;
@@ -38567,6 +38568,23 @@ static bool scalar_edge_src_builtin(ray_t* e, ray_t* tbl, int depth) {
         }
         if (!fn || RAY_IS_ERR(fn) || fn->type < RAY_UNARY || fn->type > RAY_VARY ||
             (fn->attrs & RAY_FN_SPECIAL_FORM)) return false;
+        /* (map (fn ..) v), pmap, or a scan with or without its initial
+         * value, over a column's name whose cells are atoms: per row the
+         * call was handed the atom and raised "vec arg must be a list", so
+         * the lambda written in place is one value handed on, as a named
+         * one is (#3569).  map of one collection only; any other collection
+         * keeps the per-row reading it had. */
+        const void* f = (const void*)(uintptr_t)fn->i64;
+        ray_t* xs = es[e->len - 1];
+        if ((((f == (const void*)ray_map_fn || f == (const void*)ray_pmap_fn) && e->len == 3) ||
+             ((f == (const void*)ray_scan_fn || f == (const void*)ray_scan_left_fn ||
+               f == (const void*)ray_scan_right_fn) && (e->len == 3 || e->len == 4))) &&
+            head_is_fn_literal(es[1]) && xs->type == -RAY_SYM && !(xs->attrs & ATTR_QUOTED) &&
+            !ray_env_has_lexical_local(xs->i64) && tbl_has_col(tbl, xs->i64)) {
+            int8_t ct = tbl_col_base_type(tbl, xs->i64);
+            if (ray_is_vector_type(ct) && ct != RAY_STR)
+                return e->len == 3 || scalar_edge_src_builtin(es[2], tbl, depth + 1);
+        }
     }
     for (int64_t i = 1; i < e->len; i++)
         if (!scalar_edge_src_builtin(es[i], tbl, depth + 1)) return false;
