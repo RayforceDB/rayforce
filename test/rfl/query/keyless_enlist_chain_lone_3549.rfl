@@ -1,0 +1,39 @@
+;; @also-unfused
+;; #3549. A keyless count of a chain of enlist calls ending at a column, alone
+;; or beside another aggregate, counts the kept rows in bulk, as the single
+;; enlist and the chain beside k: 7 do, without building a list per row.
+(set t (table [g v] (list [1 1 2] [1 2 3])))
+(set GE enlist)
+(set E2 (fn [x] (enlist (enlist x))))
+
+(at (select {s: (count (enlist (enlist (enlist v)))) from: t}) 's) -- [3]
+(at (select {s: (count (enlist (enlist (enlist v)))) m: (sum v) from: t where: (> v 1)}) 's) -- [2]
+(at (select {s: (count (enlist (enlist v))) from: (take t 0)}) 's) -- [0]
+(at (select {s: (count (GE (GE v))) from: (take t 0)}) 's) -- [0]
+(at (select {s: (count (E2 v)) from: (take t 0)}) 's) -- [0]
+(at (select {s: (count ((fn [x] (enlist (enlist x))) v)) from: (take t 0)}) 's) -- [0]
+(at (select {s: (count (E2 v)) m: (sum v) from: (take t 0)}) 's) -- [0]
+(at (select {s: (count (E2 v)) m: (sum v) from: t}) 'm) -- [6]
+(at (select {s: (count (E2 (E2 v))) from: t}) 's) -- [3]
+(at (select {s: (count (enlist (E2 v))) from: t where: (> v 1)}) 's) -- [2]
+;; an earlier aggregate named like the column or a head: as before
+(at (select {v: (sum v) s: (count (enlist (enlist v))) from: t}) 's) -- [3]
+(at (select {GE: (sum v) s: (count (GE (GE v))) from: t}) 's) -- [3]
+;; a helper rebound by where: is the new helper at the output's turn
+(set n 0)
+(set Ef (fn [x] (set n (+ n 1)) (enlist (enlist x))))
+(set change (fn [] (do (set E2 Ef) (eval 7))))
+(at (select {s: (count (E2 v)) from: t where: (> (change) v)}) 's) -- [1]
+n -- 1
+(set E2 (fn [x] (enlist (enlist x))))
+
+;; In bulk: a few allocations, not some for each of the 100000 rows.
+(set T (table [v] (list (til 100000))))
+(set A (fn [q] (do (set a0 (at (.sys.mem) 'alloc-count)) (q) (- (at (.sys.mem) 'alloc-count) a0))))
+(< (A (fn [] (select {s: (count (enlist (enlist v))) from: T}))) 1000) -- true
+(< (A (fn [] (select {s: (count (GE (GE v))) from: T}))) 1000) -- true
+(< (A (fn [] (select {s: (count (E2 v)) from: T}))) 1000) -- true
+(< (A (fn [] (select {s: (count ((fn [x] (enlist (enlist x))) v)) from: T}))) 1000) -- true
+(< (A (fn [] (select {s: (count (enlist (enlist v))) m: (sum v) from: T}))) 1000) -- true
+(< (A (fn [] (select {s: (count (E2 v)) m: (sum v) from: T where: (> v 9)}))) 1000) -- true
+(at (select {s: (count (E2 v)) m: (sum v) from: T where: (> v 9)}) 's) -- [99990]
