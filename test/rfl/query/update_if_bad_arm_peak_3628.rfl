@@ -1,0 +1,70 @@
+;; #3628: an update whose rows take an `if` arm of another length than the
+;; rows, (+ v F), raises length, but the per-row pass kept every row's
+;; value until it answered: 5000 rows by a 15000-long F held 650 MB, and
+;; 50000 by 150000 had the process killed.  From the first such row on the
+;; pass keeps no value; the rows still run, so a later row's own error and
+;; an effect answer as before, and so does a try around the `if`.
+(set T (table [j v] (list (take 1 5000) (til 5000))))
+(set F (til 15000))
+(set LEN "expr eval: binary op operand lengths must match, got 5000 and 15000")
+(set msg (fn [q] (try (do (eval q) 'none) (fn [e] (at e 'msg)))))
+(set peak (fn [q] (at (.mem.ts (try (eval q) (fn [e] 0))) 'peak-live-bytes)))
+(set small (fn [q] (< (peak q) 8388608)))
+
+;; the issue's update, by: and without, and the control without the if
+(msg (quote (update {r: (if (> v 1) (+ v F) v) from: T by: j}))) -- LEN
+(msg (quote (update {r: (if (> v 1) (+ v F) v) from: T}))) -- LEN
+(msg (quote (update {r: (+ v F) from: T by: j}))) -- LEN
+(small (quote (update {r: (if (> v 1) (+ v F) v) from: T by: j}))) -- true
+(small (quote (update {r: (if (> v 1) (+ v F) v) from: T}))) -- true
+(small (quote (update {r: (+ v F) from: T by: j}))) -- true
+
+;; the bad arm first taken by the first row, a middle row, the last row
+(msg (quote (update {r: (if (>= v 0) (+ v F) v) from: T by: j}))) -- LEN
+(msg (quote (update {r: (if (>= v 0) (+ v F) v) from: T}))) -- LEN
+(msg (quote (update {r: (if (< v 2500) v (+ v F)) from: T by: j}))) -- LEN
+(msg (quote (update {r: (if (< v 2500) v (+ v F)) from: T}))) -- LEN
+(msg (quote (update {r: (if (== v 4999) (+ v F) v) from: T by: j}))) -- LEN
+(msg (quote (update {r: (if (== v 4999) (+ v F) v) from: T}))) -- LEN
+(small (quote (update {r: (if (>= v 0) (+ v F) v) from: T by: j}))) -- true
+(small (quote (update {r: (if (>= v 0) (+ v F) v) from: T}))) -- true
+(small (quote (update {r: (if (< v 2500) v (+ v F)) from: T by: j}))) -- true
+(small (quote (update {r: (if (< v 2500) v (+ v F)) from: T}))) -- true
+(small (quote (update {r: (if (== v 4999) (+ v F) v) from: T by: j}))) -- true
+
+;; a later row's own error still wins, keyless and by:
+(set g (fn [x] (if (> x 4000) (raise 'boom) x)))
+(try (update {r: (if (< v 4000) (+ v F) (g v)) from: T}) (fn [e] e)) -- 'boom
+(try (update {r: (if (< v 4000) (+ v F) (g v)) from: T by: j}) (fn [e] e)) -- 'boom
+
+;; a try around the `if` answers every row, from the pass run again
+(set R (update {r: (try (if (> v 1) (+ v F) v) (fn [e] 0)) from: T by: j}))
+(cols R) -- [j v r]
+(at R 'v) -- (til 5000)
+(at R 'r) -- (take 0 5000)
+(at (update {r: (try (if (> v 1) (+ v F) v) (fn [e] 0)) from: T}) 'r) -- (take 0 5000)
+
+;; small tables: the same answers, effects as often, a function cell's
+;; type error still before the length
+(set K (table [j v] (list [1 1 2 2 2] [0 1 2 3 4])))
+(set G2 [10 20 30])
+(set KLEN "expr eval: binary op operand lengths must match, got 5 and 3")
+(set c 0)
+(msg (quote (update {r: (if (> v 1) (+ v G2) (do (set c (+ c 1)) v)) from: K}))) -- KLEN
+c -- 2
+(msg (quote (update {r: (if (> v 1) (+ v G2) v) from: K}))) -- KLEN
+(at (update {r: (try (if (> v 1) (+ v G2) v) (fn [e] 0)) from: K}) 'r) -- [0 0 0 0 0]
+(try (update {r: (if (> v 1) (+ v G2) (fn [x] x)) from: K}) (fn [e] (at e 'code))) -- 'type
+(try (update {r: (if (> v 3) (fn [x] x) (if (> v 1) (+ v G2) v)) from: K}) (fn [e] (at e 'code))) -- 'type
+
+;; a per-row update nested in a row keeps its own values while the outer
+;; pass keeps none
+(set U (table [a] (list [0 1 2 3])))
+(set H [7 8 9 10])
+(set inner (fn [x] (do (set N (at (update {s: (if (> a 1) (enlist a) (+ a H)) from: U}) 's)) x)))
+(set N 0)
+(msg (quote (update {r: (if (< v 2) (+ v G2) (inner v)) from: K}))) -- KLEN
+N -- (list [7 8 9 10] [8 9 10 11] [2] [3])
+(set N 0)
+(msg (quote (update {r: (if (> v 1) (+ v G2) (inner v)) from: K}))) -- KLEN
+N -- (list [7 8 9 10] [8 9 10 11] [2] [3])
