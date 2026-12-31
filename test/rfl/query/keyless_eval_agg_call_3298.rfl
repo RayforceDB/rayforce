@@ -198,21 +198,20 @@
 (at (select {r: (+ 0 (prod (eval (quote (sum v))))) k: 7 from: t}) 'r) -- [10]
 ;; an error after the read is raised once under (+ 0 ...) too
 (do (set n 0) (list (try (select {r: (+ 0 (prod (eval QE))) from: t}) (fn [e] e)) n)) -- (list 'boom 1)
-;; code that cannot call an aggregate is left as it was on each route:
-;; bare, beside k: 7 and under (+ 0 ...)
+;; #3527: a column read counts even when the code calls no aggregate.
 (at (select {r: (count (eval (quote (at v 0)))) from: t}) 'r) -- [1]
-(at (select {r: (+ 0 (count (eval (quote (at v 0))))) from: t}) 'r) -- [4]
-(at (select {r: (count (eval (quote (do v 5)))) from: t}) 'r) -- [4]
+(at (select {r: (+ 0 (count (eval (quote (at v 0))))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (do v 5)))) from: t}) 'r) -- [1]
 (at (select {r: (count (eval (quote (do v 5)))) k: 7 from: t}) 'r) -- [1]
-(at (select {r: (+ 0 (count (eval (quote (do v 5))))) from: t}) 'r) -- [4]
+(at (select {r: (+ 0 (count (eval (quote (do v 5))))) from: t}) 'r) -- [1]
 (at (select {r: (sum (eval (quote (at v 0)))) from: t}) 'r) -- [1]
 (at (select {r: (sum (eval (quote (at v 0)))) k: 7 from: t}) 'r) -- [1]
-(at (select {r: (+ 0 (sum (eval (quote (at v 0))))) from: t}) 'r) -- [4]
-(at (select {r: (count (eval (quote (do (set g v) 1)))) from: t}) 'r) -- [4]
-(at (select {r: (+ 0 (count (eval (quote (do (set g v) 1))))) from: t}) 'r) -- [4]
-(at (select {r: (sum (eval (quote (do v 5)))) from: t}) 'r) -- [20]
-(at (select {r: (+ 0 (sum (eval (quote (do v 5))))) from: t}) 'r) -- [20]
-(at (select {r: (+ 0 (count (eval (parse "(do v 5)")))) from: t}) 'r) -- [4]
+(at (select {r: (+ 0 (sum (eval (quote (at v 0))))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (do (set g v) 1)))) from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval (quote (do (set g v) 1))))) from: t}) 'r) -- [1]
+(at (select {r: (sum (eval (quote (do v 5)))) from: t}) 'r) -- [5]
+(at (select {r: (+ 0 (sum (eval (quote (do v 5))))) from: t}) 'r) -- [5]
+(at (select {r: (+ 0 (count (eval (parse "(do v 5)")))) from: t}) 'r) -- [1]
 ;; a read of a `let` the output binds is no column's: every row's still
 (set c 0)
 (at (select {r: (+ (let c (+ c 1)) (sum (eval (quote (+ c 0))))) from: t}) 'r) -- [5]

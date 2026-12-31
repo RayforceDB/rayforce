@@ -4735,17 +4735,17 @@ repeats the numeric sum in `r` for each row, as before.
 Inside arithmetic, an `if` or its condition, what `eval` gives an aggregate
 shows only when it runs, so its value decides. In `count`, an atom the argument
 gives when an `eval` ran while it was evaluated (in an `if`'s condition too)
-stands for every row the aggregate reads, a string is one value, and a vector
-or a list is counted whole (but see the `count` of `eval` itself below); in
+stands for every row unless the query has no `by:` and the evaluated code
+read a column. Then it counts once. A string is one value, and a vector
+or a list is counted whole (see the `count` of `eval` itself below). In
 `sum`, `prod`, `var` and `dev` a collection is aggregated as
 `(prod (eval (quote (+ v 0))))` alone aggregates it, an all-null one under
 `by:` included. Code whose value is computed when read,
 `(eval (quote (sum v)))`, gives an atom too. Only an aggregate the output
 runs around the `eval` reads so, not one in the quoted code: the plain
 `(sum (eval (quote (sum v))))` over `v` 1 to 4 is still `10`, as before,
-beside any other output too. But `(+ 1 (sum (eval (quote (sum v)))))` gives
-`41`, not `11`: the outer sum in arithmetic counts the evaluated `10` once
-per row. To add one to the column sum, use `(+ 1 (sum v))`, which gives `11`.
+beside any other output too. `(+ 1 (sum (eval (quote (sum v)))))` gives
+`11` because the outer sum takes the evaluated `10` once.
 An atom an `if` gives from an arm when no `eval` ran,
 as in `(+ 1 (count (if true 7 (eval E))))`, keeps the rule above and counts as
 `1`; in `(+ 1 (count (if (eval true) 7 8)))` it is the row count. In `sum`,
@@ -4802,12 +4802,29 @@ In a select without `by:`, an aggregate whose argument is the `eval` itself,
 `(count (eval E))`, runs the code once over the kept rows, as the same
 output does inside arithmetic, beside a scalar output and as the direct
 text, whatever the code can call: a vector, a list or a string it gives is
-aggregated as it stands. An atom that code which can call an aggregate gives
-after its run read a column is one value (below); one from code that reads
-no column, `(eval (quote 5))` or `(eval (parse "(sum 7)"))`, stands for every
-kept row alone and under `(+ 0 ...)`. Code that nothing it can run calls an
-aggregate is left as it was: the `5` of `(count (eval (quote (do v 5))))`
-stands for every kept row, `4`, alone and under `(+ 0 ...)`.
+aggregated as it stands. An atom counts once if the code read a
+column, including a read inside a helper it called. Without a column read,
+`(eval (quote 5))` or `(eval (parse "(sum 7)"))` stands for every kept row
+alone and under `(+ 0 ...)`.
+
+**Migration for [#3527](https://github.com/RayforceDB/rayforce/issues/3527).**
+With `v` equal to `[1 2 3 4]`, `H` defined as `(fn [] (at v 0))` and `S` as
+`(fn [] (sum v))`, the following results now agree with the quoted calls
+beside `k: 7`. The old values are for the aggregate alone or under `(+ 0 ...)`.
+
+| Expression | Before | Now |
+| --- | --- | --- |
+| `(sum (eval (quote (H))))` or `(count (eval (quote (H))))` | `4` | `1` |
+| `(sum (eval (quote (S))))` | `40` | `10` |
+| `(prod (eval (quote (S))))` | `10000` | `10` |
+| `(count (eval (quote (do v 5))))` | `4` | `1` |
+| `(sum (eval (quote (do v 5))))` | `20` | `5` |
+| `(+ 0 (count (eval (quote (at v 0)))))` | `4` | `1` |
+
+Parsed and named code follow the same rule, including beside `k: 7`.
+To count kept rows use `(count v)`. To sum a fixed value once per kept row
+use `(* 5 (count v))`.
+
 Over `v` `[1 2 3 4]`, `(count (eval (quote (take v 1))))` and
 `(count (eval (parse "(take v 1)")))` are `1`, also with a `where:` that
 keeps some rows; over no row, filtered or an empty table, code that is
@@ -4848,9 +4865,8 @@ gives after its run read a column is reduced from the kept rows, one value,
 not one a row: `(prod (eval (quote (sum v))))` is `10` alone, beside `k: 7`
 in either order, beside `(sum w)` and under `(+ 0 ...)`, as `(prod (eval
 (parse "(sum v)")))` is, and `(count (eval (quote (sum v))))` is `1`; with
-`where: (> v 1)` they are `9` and `1`. This is only of code that can call
-an aggregate, or that the read cannot follow: `(+ 0 (count (eval (quote (at
-v 0)))))` is `4` as before. An atom it gives without reading a column stands for every row:
+`where: (> v 1)` they are `9` and `1`. An atom it gives without reading a
+column stands for every row:
 `(prod (eval (quote (sum 7))))` is `2401` alone and under `(+ 0 ...)`, and
 parsed or held by a name also beside `k: 7` (quoted beside `k: 7` it is `7`),
 as does one a lambda's `v` or a `let` the output binds gives. Under `by:` an atom still stands for each

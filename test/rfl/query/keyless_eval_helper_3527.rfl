@@ -1,0 +1,44 @@
+;; #3527. A free column read in a helper called by eval counts once,
+;; regardless of the other outputs or a call around the aggregate.
+(set t (table [v w] (list [1 2 3 4] [1 1 2 3])))
+(set H (fn [] (at v 0)))
+(set S (fn [] (sum v)))
+(at (select {r: (sum (eval (quote (H)))) from: t}) 'r) -- [1]
+(at (select {r: (sum (eval (quote (H)))) k: 7 from: t}) 'r) -- [1]
+(at (select {k: 7 r: (sum (eval (quote (H)))) from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (sum (eval (quote (H))))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (H)))) from: t}) 'r) -- [1]
+(at (select {r: (count (eval (quote (H)))) k: 7 from: t}) 'r) -- [1]
+(at (select {k: 7 r: (count (eval (quote (H)))) from: t}) 'r) -- [1]
+(at (select {r: (+ 0 (count (eval (quote (H))))) from: t}) 'r) -- [1]
+
+(at (select {r: (sum (eval (quote (S)))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (S)))) k: 7 from: t}) 'r) -- [10]
+(at (select {k: 7 r: (sum (eval (quote (S)))) from: t}) 'r) -- [10]
+(at (select {r: (+ 0 (sum (eval (quote (S))))) from: t}) 'r) -- [10]
+(at (select {r: (sum (eval (quote (S)))) from: t where: (> v 1)}) 'r) -- [9]
+(at (select {r: (sum (eval (quote (S)))) k: 7 from: t where: (> v 1)}) 'r) -- [9]
+(at (select {k: 7 r: (sum (eval (quote (S)))) from: t where: (> v 1)}) 'r) -- [9]
+(at (select {r: (+ 0 (sum (eval (quote (S))))) from: t where: (> v 1)}) 'r) -- [9]
+
+(set Q (quote (H)))
+(at (select {r: (sum (eval Q)) from: t}) 'r) -- [1]
+(at (select {r: (sum (eval Q)) k: 7 from: t}) 'r) -- [1]
+(at (select {r: (sum (eval (quote (H)))) s: (sum w) from: t}) 'r) -- [1]
+(at (select {r: (prod (eval (quote (S)))) from: t}) 'r) -- [10]
+(at (select {r: (+ 0 (prod (eval (quote (S))))) from: t}) 'r) -- [10]
+
+;; Only executed reads count. Grouped queries and direct helpers keep their answers.
+(at (select {r: (sum (eval (quote (if false (H) 5)))) from: t}) 'r) -- [20]
+(at (select {r: (sum (eval (quote 5))) from: t}) 'r) -- [20]
+(at (select {r: (count (eval (quote (H)))) from: t by: w}) 'r) -- [2 1 1]
+(at (select {r: (sum (H)) from: t}) 'r) -- [1]
+(at (select {r: (sum (+ (H) (eval 0))) from: t}) 'r) -- [4]
+
+(set t (table [v] (list [5 2 3 4])))
+(at (select {r: (sum (eval (quote (H)))) from: t}) 'r) -- [5]
+(at (select {r: (sum (eval (quote (H)))) k: 7 from: t}) 'r) -- [5]
+(at (select {k: 7 r: (sum (eval (quote (H)))) from: t}) 'r) -- [5]
+(at (select {r: (+ 0 (sum (eval (quote (H))))) from: t}) 'r) -- [5]
+(at (select {r: (sum (eval (parse "(H)"))) from: t}) 'r) -- [5]
+(at (select {r: (sum (eval (parse "(H)"))) k: 7 from: t}) 'r) -- [5]
