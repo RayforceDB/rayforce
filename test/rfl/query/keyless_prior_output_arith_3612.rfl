@@ -1,0 +1,42 @@
+;; #3612: in a keyless select, an aggregate of an earlier aggregate output
+;; inside arithmetic beside an aggregate that reads no column, (+ (first z)
+;; (count 7)), is read over the one row the aggregates give, as (first z)
+;; alone or (+ (first z) 1) is: never `name: 'z' undefined` or `schema:
+;; column 'z' not found`.  Each answer is that of the form that already
+;; worked, (+ z ...) or (+ (first z) 1).
+(set t (table [v l] (list [1 2 3 4] (list [1 2 3] [4] [5 6] [7]))))
+(at (select {z: (sum v) r: (+ (first z) (count 7)) from: t}) 'r) -- [11]
+(at (select {z: (sum v) r: (+ z (count 7)) from: t}) 'r) -- [11]
+(at (select {z: (sum v) r: (+ (first z) (count 'q)) from: t}) 'r) -- [14]
+(at (select {z: (sum v) r: (+ z (count 'q)) from: t}) 'r) -- [14]
+(at (select {z: (sum v) r: (+ (first z) (sum 7)) from: t}) 'r) -- [38]
+(at (select {z: (sum v) r: (+ z (sum 7)) from: t}) 'r) -- [38]
+(at (select {z: (sum v) r: (+ (count z) (count 7)) from: t}) 'r) -- [2]
+(at (select {z: (sum v) r: (* (count 7) (last z)) from: t}) 'r) -- [10]
+(at (select {z: (sum v) r: (+ (first z) (sum [1 2])) from: t}) 'r) -- [13]
+(at (select {z: (avg v) r: (+ (first z) (count 7)) from: t}) 'r) -- [3.5]
+(at (select {z: (sum v) y: (max v) r: (+ (+ (first z) (last y)) (count 7)) from: t}) 'r) -- [15]
+;; forms that already worked keep their answers
+(at (select {z: (sum v) r: (+ (first z) 1) from: t}) 'r) -- [11]
+(at (select {z: (sum v) r: (+ (first z) (count v)) from: t}) 'r) -- [14]
+;; beside another aggregate output, and under where:
+(select {z: (sum v) r: (+ (first z) (count 7)) n: (count v) from: t}) -- (table [z r n] (list [10] [11] [4]))
+(at (select {z: (sum v) r: (+ (first z) (count 7)) from: t where: (> v 1)}) 'r) -- [10]
+(at (select {z: (sum v) r: (* (first z) (count 'q)) from: t where: (> v 1)}) 'r) -- [27]
+(at (select {z: (sum v) r: (+ (first z) (count 7)) from: t where: (> v 99)}) 'r) -- [1]
+(at (select {z: (sum v) r: (+ (first z) (count 7)) from: t take: 1}) 'r) -- [11]
+;; one such aggregate read by two outputs
+(select {z: (sum v) r: (+ (first z) (count 7)) s: (* (first z) (count 7)) from: t}) -- (table [z r s] (list [10] [11] [10]))
+;; ... and shared by an if's arm of a later output
+(select {z: (sum v) s: (+ (first z) (count 7)) r: (if (> (count 7) 0) (first z) 0) from: t}) -- (table [z s r] (list [10] [11] [10]))
+(select {z: (sum v) r: (if (> (first z) 5) (count 7) (first z)) s: (+ (first z) (count 7)) from: t}) -- (table [z r s] (list [10] [1] [11]))
+;; if arms around such slots: each arm as the if takes it
+(at (select {z: (sum v) r: (if (> (sum v) 5) (+ (first z) (count 7)) 0) from: t}) 'r) -- [11]
+(at (select {z: (sum v) r: (if (> (count 7) 0) (+ (first z) (count 7)) (count 8)) from: t}) 'r) -- [11]
+(at (select {z: (sum v) r: (if (> (count 7) 5) (+ (first z) (count 7)) (- (last z) (count 8))) from: t}) 'r) -- [9]
+(at (select {z: (sum v) r: (if (> (count 7) 5) (first z) (count 7)) from: t}) 'r) -- [1]
+;; an earlier output of more than one value is read as that value
+(at (select {z: (first l) r: (+ (count z) (count 7)) from: t}) 'r) -- [4]
+(at (select {z: (first l) r: (+ (count z) 1) from: t}) 'r) -- [4]
+;; under by: an aggregate of an aggregate output is refused, as before
+(select {z: (sum v) r: (+ (first z) (count 7)) by: v from: t}) !- domain
