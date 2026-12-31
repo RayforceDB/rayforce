@@ -32102,7 +32102,7 @@ static bool rw_judge(ray_t* e, ray_t* tbl, int depth, int fx) {
     for (int64_t i = 1; i < e->len; i++) {
         if (rw_judge(es[i], tbl, depth + 1, 0)) continue;
         bool cond = (i & 1) && i + 1 < e->len;
-        if (!fx || cond || !rw_judge(es[i], tbl, depth + 1, 2)) return false;
+        if (!fx || (cond && fx < 2) || !rw_judge(es[i], tbl, depth + 1, 2)) return false;
         fx_arm = true;
     }
     /* an `if` in such an arm (fx 2) chooses among the rows that take the
