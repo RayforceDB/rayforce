@@ -54590,6 +54590,93 @@ static __attribute__((noinline, cold)) ray_t* query_frame_segs(ray_t* dict, bool
 /* Borrow the written outputs across early helper expansion (#3413). */
 static _Thread_local ray_t* g_lead_source;
 
+/* The output `e` of a select without by: with each one-form `do` outside an
+ * aggregate's argument read as its form, as the evaluator reads one: at the
+ * root, in a builtin's argument, a let's value, any argument of an if, and
+ * or or, or another one-form do (#3611).  A do in an aggregate's
+ * argument keeps its own reading (`(count (do 7))` counts the rows, #2005).
+ * NULL when nothing changes, else owned, or the error. */
+static ray_t* select_strip_do1(ray_t* e, int depth) {
+    if (!e || e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 2 || depth > 256) return NULL;
+    if (RAY_UNLIKELY(walk_short())) return query_stack_error("select");
+    ray_t** es = (ray_t**)ray_data(e);
+    int kind = hoist_head_kind(e);
+    if (kind == HK_DO && e->len == 2) {
+        /* a chain of them, any length, in a loop */
+        ray_t* f = es[1], *up = e;
+        while (f && f->type == RAY_LIST && !(f->attrs & ATTR_QUOTED) && f->len == 2 && hoist_head_kind(f) == HK_DO) {
+            up = f;
+            f = ((ray_t**)ray_data(f))[1];   /* not-a-table */
+        }
+        /* a let of three keeps the do around it: the do's whole-column
+         * route gives `(do (let z (sum i)))` its one value, where the
+         * bare let still reads per row (#3622) */
+        if (f && f->type == RAY_LIST && !(f->attrs & ATTR_QUOTED) && f->len == 3 && hoist_head_kind(f) == HK_LET) {
+            if (up == e) return NULL;
+            ray_retain(up);
+            return up;
+        }
+        ray_t* x = select_strip_do1(f, depth + 1);
+        if (!x) { ray_retain(f); x = f; }
+        return x;
+    }
+    int64_t from = 1, to = 0;
+    switch (kind) {
+    case HK_LET: if (e->len == 3) from = to = 2; break;
+    /* (do X) reads as X in an arm too, taken or not */
+    case HK_IF: case HK_AND: case HK_OR: to = e->len - 1; break;
+    case HK_BUILTIN: if (!is_agg_expr(e)) to = e->len - 1; break;
+    default: break;
+    }
+    ray_t* out = NULL;
+    for (int64_t i = from; i <= to; i++) {
+        ray_t* x = select_strip_do1(es[i], depth + 1);
+        if (!x) continue;
+        if (RAY_IS_ERR(x)) { if (out) ray_release(out); return x; }
+        if (!out) {
+            out = ray_list_new((int32_t)e->len);
+            for (int64_t j = 0; j < e->len && out && !RAY_IS_ERR(out); j++) out = ray_list_append_take(out, es[j]);
+            if (!out || RAY_IS_ERR(out)) { ray_release(x); return out ? out : ray_error("oom", NULL); }
+            out->attrs = e->attrs;
+        }
+        ray_t** os = (ray_t**)ray_data(out);
+        ray_release(os[i]);
+        os[i] = x;
+    }
+    return out;
+}
+
+/* The select dict `dict` with select_strip_do1 applied to each output.
+ * NULL when no output changes, else owned, or the error. */
+static __attribute__((noinline)) ray_t* select_strip_do1_dict(ray_t* dict) {
+    if (!dict || dict->type != RAY_DICT) return NULL;
+    ray_t* keys = ray_dict_keys(dict);
+    ray_t* vals = ray_dict_vals(dict);
+    if (!keys || keys->type != RAY_SYM || !vals || vals->type != RAY_LIST) return NULL;
+    const int64_t* rid = select_clause_ids();
+    ray_t** vs = (ray_t**)ray_data(vals);
+    ray_t* nv = NULL;
+    for (int64_t i = 0; i < vals->len; i++) {
+        int64_t k = sym_cell_runtime_id(keys, i);
+        if (hoist_clause_skipped(k) || select_clause_key(rid, k)) continue;
+        ray_t* x = select_strip_do1(vs[i], 0);
+        if (!x) continue;
+        if (RAY_IS_ERR(x)) { if (nv) ray_release(nv); return x; }
+        if (!nv) {
+            nv = ray_list_new((int32_t)vals->len);
+            for (int64_t j = 0; j < vals->len && nv && !RAY_IS_ERR(nv); j++) nv = ray_list_append_take(nv, vs[j]);
+            if (!nv || RAY_IS_ERR(nv)) { ray_release(x); return nv ? nv : ray_error("oom", NULL); }
+        }
+        ray_t** ns = (ray_t**)ray_data(nv);
+        ray_release(ns[i]);
+        ns[i] = x;
+    }
+    if (!nv) return NULL;
+    ray_retain(keys);
+    ray_t* out = ray_dict_new(keys, nv);
+    return out ? out : ray_error("oom", NULL);
+}
+
 static bool query_local_form_head(ray_t* e);
 static inline __attribute__((always_inline))
 ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool entry) {
@@ -54603,13 +54690,20 @@ ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool 
     ray_t* leads = lead ? query_write_lead_helpers(args[0], true) : NULL;
     if (leads && RAY_IS_ERR(leads)) return leads;
     if (leads) args = &leads;
+    /* without by:, a one-form do outside an aggregate's argument reads as
+     * its form (#3611); only a query that may name do pays the walk */
+    ray_t* do1 = n == 1 && scan.may_do && !scan.by ? select_strip_do1_dict(args[0]) : NULL;
+    if (RAY_UNLIKELY(do1 != NULL)) {
+        if (RAY_IS_ERR(do1)) { if (leads) ray_release(leads); return do1; }
+        args = &do1;
+    }
     hoist_binding_t* bindings = NULL;
     count_captures_t* captures = NULL;
     /* Also with nothing to hoist (#3460): an output with an effect is read,
      * and its effect run, before the planner reaches a deep sibling. */
     if (QUERY_PLAN_HOIST_LEAD != 0 && RAY_UNLIKELY(!ray_stack_ample()) && n == 1) {
         ray_t* spent = query_plan_before_hoist(args[0], (size_t)QUERY_PLAN_HOIST_LEAD * QUERY_PLAN_FRAME + query_select_lead(args, n), false);
-        if (RAY_UNLIKELY(spent != NULL)) { if (leads) ray_release(leads); return spent; }
+        if (RAY_UNLIKELY(spent != NULL)) { if (leads) ray_release(leads); if (do1) ray_release(do1); return spent; }
     }
     ray_t* hoisted = has_do || leads ? query_hoist_do_dict(args[0], &pushed, key_names, true, &bindings, &captures) : NULL;
     ray_t* r;
@@ -54683,6 +54777,7 @@ ray_t* select_with_leads_run(ray_t** args, int64_t n, unsigned plan, const bool 
     if (hq) qfa_leave(&hqs);
     if (pushed) ray_env_pop_scope();
     if (leads) ray_release(leads);
+    if (do1) ray_release(do1);
     if (entry && scan.by && r && r->type == RAY_TABLE)
         r = select_by_cells_typed(r, dict0);
     return r;

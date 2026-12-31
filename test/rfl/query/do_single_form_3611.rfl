@@ -1,0 +1,51 @@
+;; #3611: in a select without by:, a one-form (do X) outside an aggregate's
+;; argument answers as X written in its place: at the root, in a call's
+;; argument, in an if, and or or, or inside another one-form do.  An aggregate of a value that
+;; reads no row stands for the rows, so (sum 5) over 4 rows is 20 there too.
+(set t (table [v] (list [1 2 3 4])))
+(set K2 (fn [x] 5))
+(at (select {r: (do (+ v (sum (K2 v)))) from: t}) 'r) -- [21 22 23 24]
+(at (select {r: (do (+ v (sum (K2 v)))) from: t}) 'r) -- (at (select {r: (+ v (sum (K2 v))) from: t}) 'r)
+(at (select {r: (do (+ v (sum 5))) from: t}) 'r) -- [21 22 23 24]
+(at (select {r: (do (sum 5)) from: t}) 'r) -- [20]
+(at (select {r: (do (sum 5)) from: t}) 'r) -- (at (select {r: (sum 5) from: t}) 'r)
+(at (select {r: (do (+ 0 (sum 5))) from: t}) 'r) -- [20]
+(at (select {r: (do (count 5)) from: t}) 'r) -- (at (select {r: (count 5) from: t}) 'r)
+;; in a call's argument, and nested
+(at (select {r: (+ 1 (do (sum 5))) from: t}) 'r) -- [21]
+(at (select {r: (+ 1 (do (sum 5))) from: t}) 'r) -- (at (select {r: (+ 1 (sum 5)) from: t}) 'r)
+(at (select {r: (do (do (sum 5))) from: t}) 'r) -- [20]
+;; under where:, and beside another output
+(at (select {r: (do (+ v (sum 5))) from: t where: (> v 1)}) 'r) -- [17 18 19]
+(at (select {r: (do (+ v (sum 5))) from: t where: (> v 1)}) 'r) -- (at (select {r: (+ v (sum 5)) from: t where: (> v 1)}) 'r)
+(at (select {k: 7 r: (do (sum 5)) from: t}) 'r) -- [20]
+(at (select {k: 7 r: (do (sum 5)) from: t}) 'r) -- (at (select {k: 7 r: (sum 5) from: t}) 'r)
+;; a global vector under where:, with and without the do
+(set A4 [10 20 30 40])
+(at (select {r: (do A4) from: t where: (> v 1)}) 'r) -- (at (select {r: A4 from: t where: (> v 1)}) 'r)
+(at (select {r: (do (sum A4)) from: t where: (> v 1)}) 'r) -- (at (select {r: (sum A4) from: t where: (> v 1)}) 'r)
+;; an if inside a one-form do is the if
+(at (select {r: (do (if (== (sum v) 10) (+ v (sum 5)) 0)) from: t}) 'r) -- (at (select {r: (if (== (sum v) 10) (+ v (sum 5)) 0) from: t}) 'r)
+;; a one-form do in any argument of an if, and or or is its form
+(at (select {r: (if (> v 2) (do (+ v (sum 5))) 0) from: t}) 'r) -- [0 0 23 24]
+(at (select {r: (if (> v 2) (do (+ v (sum 5))) 0) from: t where: (> v 1)}) 'r) -- (at (select {r: (if (> v 2) (+ v (sum 5)) 0) from: t where: (> v 1)}) 'r)
+(at (select {r: (if (> (sum v) 5) (do (sum 5)) 0) from: t}) 'r) -- [20]
+(at (select {r: (if true 0 (do (sum 5))) from: t}) 'r) -- (at (select {r: (if true 0 (sum 5)) from: t}) 'r)
+(at (select {r: (or false (do (sum 5))) from: t}) 'r) -- (at (select {r: (or false (sum 5)) from: t}) 'r)
+(at (select {r: (and true (do (sum 5))) from: t}) 'r) -- (at (select {r: (and true (sum 5)) from: t}) 'r)
+
+;; a do inside an aggregate's argument keeps its own reading (#2005)
+(at (select {r: (count (do 7)) from: (table [v] (list [1 2 3]))}) 'r) -- [3]
+(at (select {r: (sum (do 5)) from: t}) 'r) -- [20]
+;; a do of several forms, by: and update, as before
+(at (select {r: (do 1 (+ v (sum 5))) from: t}) 'r) -- [21 22 23 24]
+(set tg (table [v g] (list [1 2 3 4] [a a b b])))
+(at (select {r: (do (sum 5)) from: tg by: g}) 'r) -- (at (select {r: (sum 5) from: tg by: g}) 'r)
+(at (update {r: (do (sum 5)) from: t}) 'r) -- (at (update {r: (sum 5) from: t}) 'r)
+
+;; a one-form do around a let of three keeps the do: its whole-column route
+;; gives these their one value (#3622)
+(set T (table [i] (list [3 1 4 1])))
+(at (select {r: (do (let z (sum i))) from: T}) 'r) -- [9]
+(at (select {r: (do (let z (count i))) from: T}) 'r) -- [4]
+(at (select {r: (do (let z (+ i (sum i)))) from: T}) 'r) -- [12 10 13 10]
