@@ -59,6 +59,7 @@
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
 #include <errno.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -3238,46 +3239,107 @@ static test_result_t test_repeat_f64_failures(void) {
 }
 
 /* --------------------------------------------------------------------------
- * A keyed group on a small thread, as the first query of a fresh process
- * (#3489): it answers or raises limit, and never ends on a signal.  In an
- * optimized clang build the 9 KB plan of a dotted name was inlined into
- * sym_intern_h, so every intern, one that finds its name included, took it
- * before any check of the group's; and on a stack just past exec_group_v2_run's
- * check the limit error itself (vsnprintf, bound lazily) ran off the end.
+ * An aggregate select on a small thread, as the first query of a fresh
+ * process: it answers right or raises limit, and never ends on a signal.
+ * #3489: in an optimized clang build the 9 KB plan of a dotted name was
+ * inlined into sym_intern_h, so every intern, one that finds its name
+ * included, took it before any check of the group's; and on a stack just
+ * past exec_group_v2_run's check the limit error itself (vsnprintf, bound
+ * lazily) ran off the end.  #3496: a computed input or key, a where:
+ * predicate (expr_full_block's encoded view), a where: with by:
+ * (agg_sel_bounds_fn's row chunk) and a keyless reduction
+ * (scalar_red_chunk_fn) each took a frame of 20 to 50 KB with no check of
+ * the room left before it.
  * -------------------------------------------------------------------------- */
 
 /* A child's statuses: none is 0 or 1, which a sanitizer's report of a signal
  * exits with. */
 enum { COLD_ANSWER = 10, COLD_LIMIT, COLD_ERROR, COLD_WRONG, COLD_NULL };
+
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
-typedef struct { int kb, depth, out; } keyed_cold_arg_t;
-static void* keyed_cold_worker(void* p) {
-    keyed_cold_arg_t* a = p;
+/* The swept queries, by index: #3489's first, then #3496's, the last with an
+ * `in` predicate.  pdI has n = 1 .. R and k = 1 for its first (R + 1) / 2
+ * rows, 2 for the rest: [1 2 3] and [1 1 2] at R = 3. */
+static const char* const cold_queries[] = {
+    "(select {r: (sum n) from: pdI by: k})",
+    "(select {r: (sum (+ n 1)) from: pdI by: k})",
+    "(select {r: (sum n) from: pdI by: (+ k 1)})",
+    "(select {r: (sum n) from: pdI where: (> n 1) by: k})",
+    "(select {r: (sum n) from: pdI})",
+    "(select {r: (sum n) from: pdI where: (> n 1)})",
+    "(select {r: (sum n) from: pdI where: (in k [2]) by: k})",
+};
+enum { COLD_NQ = sizeof cold_queries / sizeof *cold_queries };
+
+/* The answer of query q over R rows: its r column, *nr long. */
+static void cold_expect(int q, int64_t rows, int64_t r[2], int* nr) {
+    int64_t h = (rows + 1) / 2, a = h * (h + 1) / 2, s = rows * (rows + 1) / 2;
+    *nr = 2; r[0] = a; r[1] = s - a;
+    switch (q) {
+    case 1: r[0] += h; r[1] += rows - h; break;
+    case 3: r[0] -= 1; break;
+    case 4: *nr = 1; r[0] = s; break;
+    case 5: *nr = 1; r[0] = s - 1; break;
+    case 6: *nr = 1; r[0] = s - a; break;
+    default: break;
+    }
+}
+
+typedef struct { int q, kb, depth, rows, out; const char* dir; ray_t* res; } cold_arg_t;
+
+/* Its status for an error: limit, or the parser's own refusal of a deep
+ * text on a stack this small, is COLD_LIMIT. */
+static int cold_err(ray_t* r, const cold_arg_t* a, const char* what) {
+    const char* m = ray_err_msg(r);
+    bool parse = strcmp(ray_err_code(r), "parse") == 0 && m && strstr(m, "thread's stack");
+    int out = strcmp(ray_err_code(r), "limit") == 0 || parse ? COLD_LIMIT : COLD_ERROR;
+    if (out == COLD_ERROR)
+        fprintf(stderr, "stack_cold: %s %s (%s) of query %d at depth %d on %d KB\n",
+                what, ray_err_code(r), m ? m : "", a->q, a->depth, a->kb);
+    ray_error_free(r);
+    return out;
+}
+
+static void* cold_worker(void* p) {
+    cold_arg_t* a = p;
     ray_vm_t* vm = calloc(1, sizeof *vm);
     if (!vm) { a->out = 125; return NULL; }
     ray_vm_init(vm, -1);
     __VM = vm;
-    ray_t* s = ray_eval_str("(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
-    if (s && !RAY_IS_ERR(s)) ray_release(s); else if (s) ray_error_free(s);
-    char text[512], *t = text;
+    char text[640], *t = text;
+    if (a->dir)
+        snprintf(text, sizeof text, "(set pdI (.db.splayed.get \"%s/t/\"))", a->dir);
+    else if (a->rows == 3)
+        snprintf(text, sizeof text, "(set pdI (table [n k] (list [1 2 3] [1 1 2])))");
+    else
+        text[0] = '\0';   /* made on the main thread */
+    if (text[0]) {
+        ray_t* s = ray_eval_str(text);
+        if (!s) { a->out = COLD_NULL; return NULL; }
+        if (RAY_IS_ERR(s)) { a->out = cold_err(s, a, "setup"); return NULL; }
+        ray_release(s);
+    }
     for (int i = 0; i < a->depth; i++) t += sprintf(t, "(do ");
-    t += sprintf(t, "(select {r: (sum n) from: pdI by: k})");
+    t += sprintf(t, "%s", cold_queries[a->q]);
     for (int i = 0; i < a->depth; i++) *t++ = ')';
     *t = '\0';
     ray_t* r = ray_eval_str(text);
     if (!r) a->out = COLD_NULL;
-    else if (RAY_IS_ERR(r)) {
-        /* the parser's own refusal of a deep text on a stack this small */
-        const char* m = ray_err_msg(r);
-        bool parse = strcmp(ray_err_code(r), "parse") == 0 && m && strstr(m, "thread's stack");
-        a->out = strcmp(ray_err_code(r), "limit") == 0 || parse ? COLD_LIMIT : COLD_ERROR;
-        if (a->out == COLD_ERROR) fprintf(stderr, "keyed_stack_cold: %s at depth %d on %d KB\n", ray_err_code(r), a->depth, a->kb);
-        ray_error_free(r);
-    } else {
-        a->out = r->type == RAY_TABLE && ray_table_nrows(r) == 2 ? COLD_ANSWER : COLD_WRONG;
-        ray_release(r);
-    }
+    else if (RAY_IS_ERR(r)) a->out = cold_err(r, a, "query");
+    else { a->res = r; a->out = COLD_ANSWER; }   /* checked on the main thread */
     return NULL;
+}
+
+/* COLD_ANSWER when res is query q's answer over R rows, else COLD_WRONG. */
+static int cold_check(ray_t* res, int q, int64_t rows) {
+    int64_t want[2]; int nr;
+    cold_expect(q, rows, want, &nr);
+    if (res->type != RAY_TABLE || ray_table_nrows(res) != nr) return COLD_WRONG;
+    ray_t* col = ray_table_get_col(res, ray_sym_intern("r", 1));
+    if (!col || col->type != RAY_I64 || col->len != nr) return COLD_WRONG;
+    for (int i = 0; i < nr; i++)
+        if (((const int64_t*)ray_data(col))[i] != want[i]) return COLD_WRONG;
+    return COLD_ANSWER;
 }
 
 /* The stack ray_sym_intern is left for a name already in the table: far
@@ -3303,9 +3365,13 @@ static void* sym_lookup_worker(void* p) {
 }
 #endif
 
-/* --child group/stack_cold keyed KB DEPTH: the issue's query, COLD_ANSWER
- * when it answers, COLD_LIMIT when it raises limit (or the parser refuses its
- * text for the stack), else COLD_ERROR, COLD_WRONG or COLD_NULL.
+/* --child group/stack_cold query Q KB DEPTH ROWS [DIR]: query Q of
+ * cold_queries in DEPTH (do ...) over ROWS rows (3 or more), or over the
+ * table stored in DIR, on a thread of KB KB: COLD_ANSWER when it answers
+ * right, COLD_LIMIT when it raises limit (or the parser refuses its text
+ * for the stack), else COLD_ERROR, COLD_WRONG or COLD_NULL.
+ * --child group/stack_cold store DIR: stores the 3-row pdI, compressed, in
+ * DIR; 0 when it did.
  * --child group/stack_cold lookup: ray_sym_intern of a known name with 4 KB
  * of the stack left, COLD_ANSWER when it finds it.  120 and up: could not
  * run. */
@@ -3315,11 +3381,35 @@ int group_child_stack_cold(int argc, char** argv) {
     (void)argc; (void)argv;
     return 126;
 #else
-    bool keyed = argc == 3 && strcmp(argv[0], "keyed") == 0;
-    if (!keyed && !(argc == 1 && strcmp(argv[0], "lookup") == 0)) return 120;
-    keyed_cold_arg_t a = { keyed ? atoi(argv[1]) : 256, keyed ? atoi(argv[2]) : 0, 124 };
-    if (a.kb <= 0 || a.depth < 0 || a.depth > 64) return 120;
+    if (argc == 2 && strcmp(argv[0], "store") == 0) {
+        if (ray_runtime_create(0, NULL) == NULL) return 122;
+        char text[640];
+        snprintf(text, sizeof text,
+                 "(.db.splayed.set \"%s/t/\" (table [n k] (list [1 2 3] [1 1 2])) {compress: true})", argv[1]);
+        ray_t* r = ray_eval_str(text);
+        int rc = r && !RAY_IS_ERR(r) ? 0 : 121;
+        if (r && RAY_IS_ERR(r)) { fprintf(stderr, "stack_cold store: %s\n", ray_err_code(r)); ray_error_free(r); }
+        else if (r) ray_release(r);
+        return rc;
+    }
+    bool query = (argc == 5 || argc == 6) && strcmp(argv[0], "query") == 0;
+    if (!query && !(argc == 1 && strcmp(argv[0], "lookup") == 0)) return 120;
+    cold_arg_t a = { 0, 256, 0, 3, 124, NULL, NULL };
+    if (query) {
+        a.q = atoi(argv[1]); a.kb = atoi(argv[2]); a.depth = atoi(argv[3]); a.rows = atoi(argv[4]);
+        if (argc == 6) a.dir = argv[5];
+    }
+    if (a.q < 0 || a.q >= COLD_NQ || a.kb <= 0 || a.depth < 0 || a.depth > 64 || a.rows < 3) return 120;
     if (ray_runtime_create(0, NULL) == NULL) return 122;
+    if (a.rows != 3 && !a.dir) {
+        /* the table only: its arithmetic is not what the sweep is about */
+        char text[200];
+        snprintf(text, sizeof text, "(set pdI (table [n k] (list (+ 1 (til %d)) (+ 1 (div (* 2 (til %d)) %d)))))",
+                 a.rows, a.rows, a.rows);
+        ray_t* s = ray_eval_str(text);
+        if (!s || RAY_IS_ERR(s)) { if (s) ray_error_free(s); return 121; }
+        ray_release(s);
+    }
     pthread_attr_t attr; pthread_t worker;
     if (pthread_attr_init(&attr) != 0) return 123;
     size_t bytes = (size_t)a.kb * 1024;
@@ -3327,60 +3417,162 @@ int group_child_stack_cold(int argc, char** argv) {
     /* macOS takes only whole pages (16 KB on arm64): the next one up */
     long page = sysconf(_SC_PAGESIZE);
     if (rc == EINVAL && page > 0) rc = pthread_attr_setstacksize(&attr, (bytes + (size_t)page - 1) / (size_t)page * (size_t)page);
-    /* a guard as wide as the frame the lookup must not take: a write
-     * anywhere in it faults */
-    if (!rc && !keyed) rc = pthread_attr_setguardsize(&attr, (size_t)64 << 10);
-    if (!rc) rc = keyed ? pthread_create(&worker, &attr, keyed_cold_worker, &a)
+    /* a guard wider than any frame: a frame larger than the default guard
+     * page could step over it and write another mapping unseen (a query
+     * "answered" so below its first real answer, #3496); and as wide as
+     * the frame the lookup must not take.  A write anywhere in it faults. */
+    if (!rc) rc = pthread_attr_setguardsize(&attr, (size_t)64 << 10);
+    if (!rc) rc = query ? pthread_create(&worker, &attr, cold_worker, &a)
                         : pthread_create(&worker, &attr, sym_lookup_worker, &a.out);
     pthread_attr_destroy(&attr);
     if (rc || pthread_join(worker, NULL) != 0) return 124;
+    if (a.res) {
+        a.out = cold_check(a.res, a.q, a.rows);
+        if (a.out == COLD_WRONG)
+            fprintf(stderr, "stack_cold: wrong answer of query %d at depth %d on %d KB\n", a.q, a.depth, a.kb);
+        ray_release(a.res);
+    }
     return a.out;
 #endif
 }
 #endif
 
-/* Every stack from 128 to 640 KB in 1 KB steps, at eight depths, a fresh
- * process each, eight at a time.  Optimized builds only: unoptimized or
- * sanitized, ray_select_body's own frame overflows a stack of up to 600 KB
- * before the group is reached. */
-static test_result_t test_keyed_stack_cold(void) {
-#if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
-    SKIP("requires POSIX thread stack attributes and a child process");
-#elif defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
-    SKIP("unoptimized or sanitized, the select's own frames overflow first");
-#else
-    enum { LO = 128, HI = 640 };
-    static const int depths[] = { 0, 1, 2, 4, 8, 16, 32, 64 };
-    enum { ND = sizeof depths / sizeof *depths, NCASE = (HI - LO + 1) * ND, PAR = 8 };
-    int pids[PAR], cases[PAR], running = 0, next = 0, answered = 0, bad = 0;
-    char first[160] = "";
-    while (next < NCASE || running) {
-        while (running < PAR && next < NCASE) {
-            char kbs[16], ds[16];
-            snprintf(kbs, sizeof kbs, "%d", LO + next / ND);
-            snprintf(ds, sizeof ds, "%d", depths[next % ND]);
-            const char* args[] = { "keyed", kbs, ds, NULL };
+#if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM) && !defined(RAY_STACK_SANITIZED) && defined(__OPTIMIZE__)
+/* Queries qs[0 .. nq) at depths ds[0 .. nd) over ROWS rows (or the table in
+ * dir) on every stack from 128 to 640 KB in 1 KB steps, a fresh process
+ * each, eight at a time.  The cases that neither answered right nor raised
+ * limit, the first described in first; answered[i] counts qs[i]'s answers. */
+static int cold_sweep(const int* qs, int nq, const int* ds, int nd, int rows, const char* dir,
+                      int* answered, char* first, size_t cap) {
+    enum { LO = 128, HI = 640, PAR = 8 };
+    const int ncase = (HI - LO + 1) * nq * nd;
+    int pids[PAR], cases[PAR], running = 0, next = 0, bad = 0;
+    for (int i = 0; i < nq; i++) answered[i] = 0;
+    first[0] = '\0';
+    while (next < ncase || running) {
+        while (running < PAR && next < ncase) {
+            char qv[16], kbs[16], dv[16], rv[16];
+            int c = next, d = c % nd, q = c / nd % nq, kb = LO + c / nd / nq;
+            snprintf(qv, sizeof qv, "%d", qs[q]);
+            snprintf(kbs, sizeof kbs, "%d", kb);
+            snprintf(dv, sizeof dv, "%d", ds[d]);
+            snprintf(rv, sizeof rv, "%d", rows);
+            const char* args[] = { "query", qv, kbs, dv, rv, dir, NULL };
             int pid = test_child_spawn("group/stack_cold", args);
-            TEST_ASSERT_FMT(pid > 0, "could not start the child for %s KB", kbs);
+            if (pid <= 0) { snprintf(first, cap, "could not start the child for %d KB", kb); return -1; }
             pids[running] = pid; cases[running++] = next++;
         }
         int st = 0, pid = waitpid(-1, &st, 0);
-        TEST_ASSERT_FMT(pid > 0, "waitpid failed with %d running", running);
+        if (pid <= 0) { snprintf(first, cap, "waitpid failed with %d running", running); return -1; }
         int i = 0;
         while (i < running && pids[i] != pid) i++;
         if (i == running) continue;   /* not one of ours */
         int c = cases[i];
         pids[i] = pids[--running]; cases[i] = cases[running];
         int code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-        if (code == COLD_ANSWER) answered++;
+        if (code == COLD_ANSWER) answered[c / nd % nq]++;
         if (code == COLD_ANSWER || code == COLD_LIMIT) continue;
         if (!bad++)
-            snprintf(first, sizeof first, "%s %d at depth %d on a stack of %d KB",
+            snprintf(first, cap, "%s %d: query %d at depth %d over %d rows%s on a stack of %d KB",
                      WIFSIGNALED(st) ? "signal" : "status", WIFSIGNALED(st) ? WTERMSIG(st) : code,
-                     depths[c % ND], LO + c / ND);
+                     qs[c / nd % nq], ds[c % nd], rows, dir ? " stored" : "", LO + c / nd / nq);
     }
-    TEST_ASSERT_FMT(bad == 0, "%d of %d cases neither answered nor raised limit, the first: %s", bad, (int)NCASE, first);
-    TEST_ASSERT_FMT(answered > 0, "no case answered, up to %d KB", (int)HI);
+    return bad;
+}
+#endif
+
+/* Unoptimized or sanitized, ray_select_body's own frame overflows a stack
+ * of up to 600 KB before the group is reached: optimized builds only. */
+#if defined(RAY_OS_WINDOWS) || defined(RAY_OS_WASM)
+#define COLD_SWEEP_SKIP() SKIP("requires POSIX thread stack attributes and a child process")
+#elif defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+#define COLD_SWEEP_SKIP() SKIP("unoptimized or sanitized, the select's own frames overflow first")
+#else
+#define COLD_SWEEP_SKIP() ((void)0)
+#define COLD_SWEEP(QS, DS, ROWS, DIR) do {                                                   \
+        int answered_[COLD_NQ]; char first_[200];                                            \
+        enum { NQ_ = sizeof (QS) / sizeof *(QS), ND_ = sizeof (DS) / sizeof *(DS) };          \
+        int bad_ = cold_sweep((QS), NQ_, (DS), ND_, (ROWS), (DIR), answered_, first_, sizeof first_); \
+        TEST_ASSERT_FMT(bad_ >= 0, "%s", first_);                                            \
+        TEST_ASSERT_FMT(bad_ == 0, "%d of %d cases neither answered right nor raised limit, the first: %s", \
+                        bad_, (int)(513 * NQ_ * ND_), first_);                               \
+        for (int i_ = 0; i_ < NQ_; i_++)                                                     \
+            TEST_ASSERT_FMT(answered_[i_] > 0, "query %d never answered, up to 640 KB", (QS)[i_]); \
+    } while (0)
+#endif
+
+/* #3489's query at eight depths. */
+static test_result_t test_keyed_stack_cold(void) {
+    COLD_SWEEP_SKIP();
+#ifdef COLD_SWEEP
+    static const int qs[] = { 0 }, ds[] = { 0, 1, 2, 4, 8, 16, 32, 64 };
+    COLD_SWEEP(qs, ds, 3, NULL);
+    PASS();
+#endif
+}
+
+/* #3496: a computed aggregate input, a computed key. */
+static test_result_t test_expr_stack_cold(void) {
+    COLD_SWEEP_SKIP();
+#ifdef COLD_SWEEP
+    static const int qs[] = { 1, 2 }, ds[] = { 0, 8, 64 };
+    COLD_SWEEP(qs, ds, 3, NULL);
+    PASS();
+#endif
+}
+
+/* #3496: where: with by:, by a comparison and by `in`. */
+static test_result_t test_where_by_stack_cold(void) {
+    COLD_SWEEP_SKIP();
+#ifdef COLD_SWEEP
+    static const int qs[] = { 3, 6 }, ds[] = { 0, 8, 64 };
+    COLD_SWEEP(qs, ds, 3, NULL);
+    PASS();
+#endif
+}
+
+/* #3496: keyless, with and without where:. */
+static test_result_t test_keyless_stack_cold(void) {
+    COLD_SWEEP_SKIP();
+#ifdef COLD_SWEEP
+    static const int qs[] = { 4, 5 }, ds[] = { 0, 8, 64 };
+    COLD_SWEEP(qs, ds, 3, NULL);
+    PASS();
+#endif
+}
+
+/* Every query over 200,000 rows: past the parallel threshold, where the
+ * calling thread may or may not take a task itself. */
+static test_result_t test_rows_stack_cold(void) {
+    COLD_SWEEP_SKIP();
+#ifdef COLD_SWEEP
+    static const int qs[] = { 0, 1, 2, 3, 4, 5, 6 }, ds[] = { 0 };
+    COLD_SWEEP(qs, ds, 200000, NULL);
+    PASS();
+#endif
+}
+
+/* Every query over stored, compressed columns: read through encoded views. */
+static test_result_t test_stored_stack_cold(void) {
+    COLD_SWEEP_SKIP();
+#ifdef COLD_SWEEP
+    /* in the worker's own directory, which the children start in */
+    char path[64];
+    snprintf(path, sizeof path, "rf_stack_cold_%ld", (long)getpid());
+    (void)ray_test_rm_rf(path);
+    TEST_ASSERT_FMT(mkdir(path, 0700) == 0, "could not make %s: %s", path, strerror(errno));
+    const char* sargs[] = { "store", path, NULL };
+    int rc = test_child_run("group/stack_cold", sargs);
+    if (rc != 0) { (void)ray_test_rm_rf(path); TEST_ASSERT_FMT(false, "could not store the table: status %d", rc); }
+    static const int qs[] = { 0, 1, 2, 3, 4, 5, 6 }, ds[] = { 0, 8 };
+    int answered[COLD_NQ]; char first[200];
+    int bad = cold_sweep(qs, COLD_NQ, ds, 2, 3, path, answered, first, sizeof first);
+    (void)ray_test_rm_rf(path);
+    TEST_ASSERT_FMT(bad >= 0, "%s", first);
+    TEST_ASSERT_FMT(bad == 0, "%d of %d cases neither answered right nor raised limit, the first: %s",
+                    bad, 513 * COLD_NQ * 2, first);
+    for (int i = 0; i < COLD_NQ; i++)
+        TEST_ASSERT_FMT(answered[i] > 0, "query %d over stored columns never answered, up to 640 KB", i);
     PASS();
 #endif
 }
@@ -3407,6 +3599,11 @@ static test_result_t test_sym_lookup_small_stack(void) {
 const test_entry_t group_extra_entries[] = {
     { "group_extra/repeat_f64_failures", test_repeat_f64_failures, NULL, NULL },
     { "group_extra/keyed_stack_cold",    test_keyed_stack_cold,    NULL, NULL },
+    { "group_extra/expr_stack_cold",     test_expr_stack_cold,     NULL, NULL },
+    { "group_extra/where_by_stack_cold", test_where_by_stack_cold, NULL, NULL },
+    { "group_extra/keyless_stack_cold",  test_keyless_stack_cold,  NULL, NULL },
+    { "group_extra/rows_stack_cold",     test_rows_stack_cold,     NULL, NULL },
+    { "group_extra/stored_stack_cold",   test_stored_stack_cold,   NULL, NULL },
     { "group_extra/sym_lookup_small_stack", test_sym_lookup_small_stack, NULL, NULL },
     { "group_extra/scalar_sum_f64_parallel",       test_scalar_sum_f64_parallel,       NULL, NULL },
     { "group_extra/scalar_sum_linear_i64_parallel", test_scalar_sum_linear_i64_parallel, NULL, NULL },
