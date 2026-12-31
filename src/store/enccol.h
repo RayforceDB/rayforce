@@ -108,6 +108,12 @@ typedef struct ray_enccol_s {
     _Atomic(ray_t*) head;           /* written under the lock, read outside it too */
     int64_t         head_over;      /* the fewest rows whose head was refused as too big, 0 none */
     _Atomic(uint8_t)* touch_ok;     /* per chunk: its RAW payloads read through (ray_enccol_raw_view) */
+    /* One bit per vector: its descriptor and payload checked whole (vec_check,
+     * enccol.c), so every read takes it as written afterwards.  Allocated on
+     * the first vector checked (NULL until then, or with no memory: every
+     * read checks); the file's bytes are mapped once and never written, so
+     * the bits live as long. */
+    _Atomic(_Atomic(uint64_t)*) vec_ok;
     /* single file: ray_enccol_dir_totals' cache; totals_state 0 none,
      * 1 being stored, 2 stored (acquire before reading totals) */
     _Atomic(uint8_t) totals_state;
@@ -227,8 +233,10 @@ typedef struct ray_enc_vview_s {
     uint32_t        n_runs;     /* RLE (CONST: 1) */
     ray_enc_lanes_t run_vals;   /* RLE / CONST: run values at width T */
     ray_enc_lanes_t run_ends;   /* RLE / CONST: .h[r] exclusive, strictly ascending, last == n */
-    uint32_t        codes[RAY_ENC_VEC];   /* DICT, STR_DICT */
-    const uint64_t* dict;       /* DICT: VALUE_DICT entries (T-bit patterns, strictly ascending in dictionary order) */
+    uint32_t        codes[RAY_ENC_VEC];   /* DICT, STR_DICT: each below 2 x dict_n (below dict_n
+                                           * in a file as written; a damaged one's may not be) */
+    const uint64_t* dict;       /* DICT: VALUE_DICT entries (T-bit patterns, strictly ascending in dictionary
+                                 * order), then dict_n zero ones: a code indexes it unchecked */
     uint32_t        dict_n;
 } ray_enc_vview_t;
 
@@ -240,7 +248,12 @@ typedef struct ray_enc_vview_s {
  * A FOR_BP body's base is the vector minimum (the writer's), so its
  * residuals compare in logical order.  0: declined (RAW, DELTA_BP, another
  * code child, a float trailer, STR other than STR_DICT): read the vector
- * by range; -1: an owned error in *err (a side entry's oom).  Never counts
+ * by range; -1: an owned error in *err (a side entry's oom, `corrupt` for
+ * a payload outside its chunk or a vector whose structure the writer does
+ * not write, vec_check).  A DICT or STR_DICT view's codes are below 2 x
+ * dict_n, bounded once per vector by their FOR_BP header, never row by
+ * row: a consumer's table indexed by code holds 2 x dict_n entries (the
+ * STR_DICT entries past n read empty: ray_enc_sdict_entry).  Never counts
  * decoded bytes.  A declined view may be partly written; the caller
  * ignores it. */
 int  ray_enccol_vview(ray_enccol_t* e, int64_t vec, ray_enc_vview_t* out, ray_t** err);

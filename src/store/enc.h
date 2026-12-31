@@ -179,6 +179,23 @@ int64_t ray_enc_body_size(uint8_t enc, const uint64_t* v, int n, ray_enc_kind_t 
 int64_t ray_enc_read(const uint8_t* p, size_t avail, uint8_t enc, uint8_t width,
                      int n, ray_enc_kind_t k, ray_enc_slot_t slot, int depth,
                      const ray_enc_dict_t* dict, uint64_t* out);
+/* The bytes of a body (depth 0, at p, of encoding enc and width) or of a
+ * child (depth > 0: its 8-byte header first, enc and width unused) for n
+ * values, or -1 when it is not one ray_enc_write could have written in
+ * that slot: an encoding the slot does not take, a width above T, a size
+ * other than its encoding's or past avail, a run count outside 1..n, run
+ * ends that do not rise to n, a child header other than its body.  Every
+ * code is below a cap: a DICT body's below vcap, or 2 x dict->n when vcap
+ * is 0; any other CODES slot's below vcap when it is not 0 (RAW codes read
+ * whole, FOR_BP codes bounded by base + 2^w - 1).  The writer's base is
+ * the vector's least code and its width the bit length of the codes'
+ * range, so base + 2^w - 1 < 2n for every body it writes over n entries:
+ * a reader's dictionary holds 2n entries.  A body it accepts is read by
+ * ray_enc_read inside avail.  Run once per vector (enccol.c, vec_check),
+ * never by the readers. */
+int64_t ray_enc_check(const uint8_t* p, uint64_t avail, uint8_t enc, uint8_t width,
+                      int n, ray_enc_kind_t k, ray_enc_slot_t slot, int depth,
+                      const ray_enc_dict_t* dict, uint64_t vcap);
 /* Distinct sorted values of v in the logical order of k (ray_enc_lt; on a
  * float kind v must hold no NaN, see ray_enc_lt).  Returns 1 =
  * trained (*out holds *out_n values; free with ray_free_raw), 0 = no
@@ -206,6 +223,11 @@ int64_t ray_enc_alp_size(const uint64_t* v, int n, int T, const ray_enc_alp_cand
 bool    ray_enc_alp_write(const uint64_t* v, int n, int T, uint8_t e, uint8_t f, ray_enc_buf_t* out);
 /* Decodes an ALP body into T-bit patterns; returns the body bytes. */
 int64_t ray_enc_alp_read(const uint8_t* p, size_t avail, int n, int T, uint64_t* out);
+/* An ALP body's bytes, or -1 when ray_enc_alp_read would read outside
+ * avail or past n: e and f the writer's (f <= e <= 18), the ints child
+ * (ray_enc_check), the exception count at most n, its positions and raw
+ * values inside avail, each position below n. */
+int64_t ray_enc_alp_check(const uint8_t* p, size_t avail, int n, int T);
 
 /* ---- ALP_RD (src/store/enc_alp.c): each value split into a left part
  * (the top T - right_bits bits, a code into an 8-entry dictionary, or an
@@ -220,6 +242,12 @@ bool    ray_enc_alprd_write(const uint64_t* v, int n, int T, ray_enc_buf_t* out)
 /* Decodes an ALP_RD body into T-bit patterns (out holds RAY_ENC_VEC
  * values); returns the body bytes. */
 int64_t ray_enc_alprd_read(const uint8_t* p, size_t avail, int n, int T, uint64_t* out);
+/* An ALP_RD body's bytes, or -1 when ray_enc_alprd_read would read
+ * outside avail or its dictionary: right_bits in T-16..T-1, at most 8
+ * dictionary entries, the left child (ray_enc_check) whose every code is
+ * below the entries, the packed, position and left areas inside avail,
+ * each exception's position below n. */
+int64_t ray_enc_alprd_check(const uint8_t* p, size_t avail, int n, int T);
 
 /* ---- the float top level ---- */
 /* The float vector's top-level choice among RAW, CONST, RLE, DICT, ALP,
@@ -258,8 +286,13 @@ bool    ray_enc_fsst_write(const uint64_t* clen, int n, const uint8_t* bytes, ui
  * (expanded lengths) and *bytes (the compressed area). */
 /* An FSST body's compressed lengths into clen[], and its compressed area
  * (no expanded lengths: for a reader of one slice).  The body is read as
- * written, as ray_enc_fsst_parse reads it: nothing is checked. */
+ * written, as ray_enc_fsst_parse reads it (ray_enc_fsst_check holds it,
+ * once per vector). */
 const uint8_t* ray_enc_fsst_lengths(const uint8_t* p, size_t avail, int n, uint64_t* clen);
+/* An FSST body ray_enc_fsst_parse and ray_enc_fsst_lengths read inside
+ * avail: its lengths child (ray_enc_check), the u64 total their sum, the
+ * compressed bytes inside avail. */
+bool    ray_enc_fsst_check(const uint8_t* p, size_t avail, int n);
 void    ray_enc_fsst_parse(const uint8_t* p, size_t avail, int n, const ray_fsst_table_t* t,
                            uint64_t* clen, uint64_t* xlen, const uint8_t** bytes);
 

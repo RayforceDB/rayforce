@@ -313,6 +313,7 @@ static void enccol_free(ray_enccol_t* e) {
     if (e->dom && e->dom_owned) ray_sym_domain_release(e->dom);
     if (e->map)     ray_file_map_release(e->map);
     ray_free_raw((void*)e->touch_ok);
+    ray_free_raw((void*)atomic_load_explicit(&e->vec_ok, memory_order_acquire));
     ray_free_raw(e);
 }
 
@@ -604,7 +605,16 @@ static ray_t* enc_dict_load(void* ctx, ray_enc_snap_t* fail) {
     const uint8_t* d = e->base + e->vdict_off;
     uint32_t n; memcpy(&n, d, 4);
     const size_t esz = (size_t)k.T / 8;
-    ray_t* vals = ray_vec_new(RAY_I64, n);
+    /* the entries inside the side entry (a vector relabelled DICT in a
+     * column without one finds vdict_len 0) */
+    if (!e->vdict_len || n == 0 || n > (1u << 16) || 8 + (uint64_t)n * esz > e->vdict_len) {   /* the writer's most: 2^16 */
+        ray_enc_snap_set(fail, "corrupt", "column %s: VALUE_DICT of %u entries in a side entry of %llu bytes",
+                         EPATH(e->path), n, (unsigned long long)e->vdict_len);
+        return NULL;
+    }
+    /* n entries, then n zero ones: the cap a code child's FOR_BP base and
+     * width bound every code by (ray_enc_check) */
+    ray_t* vals = ray_vec_new(RAY_I64, 2 * (int64_t)n);
     if (!vals || RAY_IS_ERR(vals)) {
         ray_error_free(vals);  /* vec_new can return an owned error, not just NULL */
         ray_enc_snap_set(fail, "oom", "column %s: VALUE_DICT", EPATH(e->path));
@@ -613,6 +623,7 @@ static ray_t* enc_dict_load(void* ctx, ray_enc_snap_t* fail) {
     vals->len = n;
     uint64_t* out = (uint64_t*)ray_data(vals);
     for (uint32_t i = 0; i < n; i++) { uint64_t x = 0; memcpy(&x, d + 8 + i * esz, esz); out[i] = x; }
+    memset(out + n, 0, (size_t)n * sizeof *out);
     return vals;
 }
 
@@ -641,12 +652,17 @@ static ray_t* enc_dict(ray_enccol_t* e, ray_enc_dict_t* out) {
  * persisted DICT's entries, P6b): over n entries at offs / bytes, a zeroed
  * RAY_U8 blob of head + sizeof(ray_enc_sdict_t) + cap * 4 bytes whose
  * ray_enc_sdict_t sits at offset head (8-aligned), filled: the slot table,
- * null_code, pooled.  NULL with *blob set, or an owned oom error. */
+ * null_code, pooled.  With pad, the offsets are copied after it and run
+ * on to 2n + 1, every entry past n empty: the cap a code child's FOR_BP
+ * base and width bound every code by (ray_enc_check), so a STR_DICT read
+ * checks no row's code against n.  NULL with *blob set, or an owned oom
+ * error. */
 static ray_t* enc_sdict_build(const ray_enccol_t* e, const char* what, const uint64_t* offs,
-                              const uint8_t* bytes, uint64_t n, size_t head, ray_t** blob) {
+                              const uint8_t* bytes, uint64_t n, size_t head, bool pad, ray_t** blob) {
     *blob = NULL;
     uint64_t cap = 16; while (cap < 2ull * n) cap <<= 1;
-    const int64_t blen = (int64_t)(head + sizeof(ray_enc_sdict_t) + cap * sizeof(uint32_t));
+    const size_t at_offs = head + sizeof(ray_enc_sdict_t) + cap * sizeof(uint32_t);   /* 8-aligned: cap >= 16 */
+    const int64_t blen = (int64_t)(at_offs + (pad ? (2 * n + 1) * sizeof(uint64_t) : 0));
     ray_t* b = ray_vec_new(RAY_U8, blen);
     if (!b || RAY_IS_ERR(b)) {
         if (b) ray_error_free(b);
@@ -655,6 +671,12 @@ static ray_t* enc_sdict_build(const ray_enccol_t* e, const char* what, const uin
     b->len = blen;
     memset(ray_data(b), 0, (size_t)blen);
     ray_enc_sdict_t* d = (ray_enc_sdict_t*)((uint8_t*)ray_data(b) + head);
+    if (pad) {
+        uint64_t* po = (uint64_t*)(void*)((uint8_t*)ray_data(b) + at_offs);
+        memcpy(po, offs, (size_t)(n + 1) * sizeof *po);
+        for (uint64_t k = n + 1; k <= 2 * n; k++) po[k] = offs[n];
+        offs = po;
+    }
     d->n = (uint32_t)n; d->null_code = UINT32_MAX; d->offs = offs; d->bytes = bytes; d->mask = cap - 1;
     for (uint64_t k = 0; k < n; k++) {
         const uint64_t len = offs[k + 1] - offs[k];
@@ -686,8 +708,18 @@ static ray_t* enc_sdict_load(void* ctx, ray_enc_snap_t* fail) {
     uint32_t n; memcpy(&n, p, 4);
     const uint64_t* offs = (const uint64_t*)(p + 8);  /* 8-aligned: 32-aligned entry in a mapping */
     const uint8_t* bytes = p + 8 + 8ull * (n + 1);
+    /* the offsets and the entries inside the side entry, in order (read
+     * once per column; a damaged entry would place a string anywhere) */
+    const uint64_t room = e->sdict_len >= 8 + 8ull * (n + 1) ? e->sdict_len - 8 - 8ull * (n + 1) : 0;
+    bool ok = n > 0 && e->sdict_len >= 8 + 8ull * (n + 1) && offs[0] == 0 && offs[n] <= room;
+    for (uint32_t k = 0; ok && k < n; k++) ok = offs[k] <= offs[k + 1];
+    if (!ok) {
+        ray_enc_snap_set(fail, "corrupt", "column %s: STR_DICT of %u entries does not fit its side entry of %llu bytes",
+                         EPATH(e->path), n, (unsigned long long)e->sdict_len);
+        return NULL;
+    }
     ray_t* blob = NULL;
-    ray_t* err = enc_sdict_build(e, "STR_DICT", offs, bytes, n, 0, &blob);
+    ray_t* err = enc_sdict_build(e, "STR_DICT", offs, bytes, n, 0, true, &blob);
     if (err) { ray_enc_snap_take(fail, err); return NULL; }
     return blob;
 }
@@ -733,7 +765,7 @@ static ray_t* enc_idict_load(void* ctx, ray_enc_snap_t* fail) {
     ray_enc_dict_view_t v;
     ray_enc_dict_parse(e->base + e->hdr.index_off, &v);
     ray_t* blob = NULL;
-    ray_t* err = enc_sdict_build(e, "DICT", v.offs, v.bytes, (uint64_t)v.n_distinct, sizeof(enc_idict_blob_t), &blob);
+    ray_t* err = enc_sdict_build(e, "DICT", v.offs, v.bytes, (uint64_t)v.n_distinct, sizeof(enc_idict_blob_t), false, &blob);
     if (err) { ray_enc_snap_take(fail, err); return NULL; }
     enc_idict_blob_t* d = (enc_idict_blob_t*)ray_data(blob);
     d->pub.len = v.len; d->pub.n_distinct = v.n_distinct; d->pub.codes = v.codes; d->pub.first_occ = v.first_occ;
@@ -829,6 +861,15 @@ static ray_t* enc_fsst_load(void* ctx, ray_enc_snap_t* fail) {
     if (enc_alloc_fails(e)) { ray_enc_snap_set(fail, "oom", "column %s: FSST_TABLE", EPATH(e->path)); return NULL; }
     const uint8_t* p = e->base + e->fsst_off;
     const uint8_t n = p[0];
+    /* the symbols inside the side entry, each of 1..8 bytes (a decode
+     * copies a symbol's length from its 8 bytes) */
+    bool ok = e->fsst_len >= 8 && 8 + ray_enc_pad8(n) + 8ull * n <= e->fsst_len;
+    for (int k = 0; ok && k < n; k++) ok = p[8 + k] >= 1 && p[8 + k] <= 8;
+    if (!ok) {
+        ray_enc_snap_set(fail, "corrupt", "column %s: FSST_TABLE of %u symbols in a side entry of %llu bytes",
+                         EPATH(e->path), n, (unsigned long long)e->fsst_len);
+        return NULL;
+    }
     ray_t* blob = ray_vec_new(RAY_U8, (int64_t)sizeof(ray_fsst_table_t));
     if (!blob || RAY_IS_ERR(blob)) {
         if (blob) ray_error_free(blob);
@@ -1107,6 +1148,152 @@ static bool payload_parts(const ray_enccol_t* e, int64_t c, const ray_enc_desc_t
     if (d->n_nulls > 0 && ray_enc_has_bitmap(e->type)) { *bm = p; p += 128; n -= 128; }
     *body = p; *avail = n;
     return true;
+}
+
+/* ---- Each vector checked once per open column ----
+ * The readers below take a payload as written: fast as base, and a file
+ * damaged after it was written could send them outside a buffer.  Every
+ * entry that reads a vector's payload (decode, widened decode, view, point
+ * reads, STR cells, pool sizing, the RAW in-place view) first places the
+ * payload in its chunk (payload_ok, every read), then calls vec_ready: a
+ * vector whose bit is set goes straight to its reader; else vec_check,
+ * out of line and cold, holds its descriptor and payload to what the
+ * writer writes and sets the bit when all of it holds.  A failed check
+ * leaves the bit clear: the vector is checked, and refused, on every read.
+ * Workers checking one vector at once each set the same bit: an atomic
+ * OR, only while clear, so a neighbour's bit is never lost.  The bits say
+ * only that the mapped bytes, which never change while the column is
+ * open, hold; relaxed order suffices.  A stand-in column (synthetic, a
+ * test hook's) has no bits: its vectors are checked on every read. */
+static const ray_enc_kind_t K_CODES = { 32, false, false };
+
+/* A vector whose descriptor or payload is not one the writer writes. */
+static __attribute__((noinline, cold)) ray_t* vec_corrupt(const ray_enccol_t* e, const ray_enc_desc_t* d) {
+    return ray_error("corrupt", "column %s: vector of encoding %u, width %u, %llu payload bytes is malformed",
+                     EPATH(e->path), d->encoding, d->width, (unsigned long long)d->payload_bytes);
+}
+
+/* Vector j of chunk c as the index of its bit, or -1 (no bits). */
+static inline int64_t vec_index(const ray_enccol_t* e, int64_t c, int j) {
+    return e->kind == RAY_ENCCOL_SINGLE && !e->synthetic ? c * RAY_ENC_VECS_PER_CHUNK + j : -1;
+}
+
+static inline bool vec_known(ray_enccol_t* e, int64_t v) {
+    _Atomic(uint64_t)* b = atomic_load_explicit(&e->vec_ok, memory_order_acquire);
+    return b && ((atomic_load_explicit(&b[v >> 6], memory_order_relaxed) >> (v & 63)) & 1);
+}
+
+static void vec_mark(ray_enccol_t* e, int64_t v) {
+    _Atomic(uint64_t)* b = atomic_load_explicit(&e->vec_ok, memory_order_acquire);
+    if (!b) {                   /* the column's first: its bits, zeroed */
+        _Atomic(uint64_t)* nb = ray_calloc_raw((size_t)((ray_enc_nvecs(e->len) + 63) / 64) * sizeof *nb);
+        if (!nb) return;        /* no memory: every read checks */
+        _Atomic(uint64_t)* seen = NULL;
+        if (atomic_compare_exchange_strong_explicit(&e->vec_ok, &seen, nb, memory_order_acq_rel, memory_order_acquire)) b = nb;
+        else { ray_free_raw((void*)nb); b = seen; }
+    }
+    const uint64_t m = 1ull << (v & 63);
+    if (!(atomic_load_explicit(&b[v >> 6], memory_order_relaxed) & m))
+        atomic_fetch_or_explicit(&b[v >> 6], m, memory_order_relaxed);
+}
+
+/* A STR body of vlen rows, avail bytes, as dec_str and enc_str_cell read
+ * it: RAW's cells and pooled count inside the body, its pooled rows inside
+ * the count; CONST's value inside the body; STR_DICT's codes below 2n,
+ * where the padded offsets end (enc_sdict_build); FSST's lengths and
+ * compressed bytes (ray_enc_fsst_check). */
+static bool vec_str_ok(const ray_enccol_t* e, uint8_t enc, int vlen, const uint8_t* p, uint64_t avail) {
+    switch (enc) {
+    case RAY_ENC_RAW: {
+        const uint64_t db = (uint64_t)vlen * 16;
+        if (avail < db + 8) return false;
+        uint64_t pooled, sum = 0;
+        memcpy(&pooled, p + db, 8);
+        if (pooled > avail - db - 8) return false;
+        for (int i = 0; i < vlen; i++) {
+            uint32_t len; memcpy(&len, p + (size_t)i * 16, 4);
+            if (len > RAY_STR_INLINE_MAX) sum += len;           /* 1024 u32s: no wrap */
+        }
+        return sum <= pooled;
+    }
+    case RAY_ENC_CONST: {
+        if (avail < 8) return false;
+        uint32_t len; memcpy(&len, p, 4);
+        return len <= avail - 8;
+    }
+    case RAY_ENC_STR_DICT: {
+        if (e->sdict_len < 8) return false;
+        uint32_t n; memcpy(&n, e->base + e->sdict_off, 4);
+        return n > 0 && ray_enc_check(p, avail, 0, 0, vlen, K_CODES, RAY_ENC_SLOT_CODES, 1, NULL, 2 * (uint64_t)n) >= 0;
+    }
+    case RAY_ENC_FSST:
+        return e->fsst_len != 0 && ray_enc_fsst_check(p, (size_t)avail, vlen);
+    default:
+        return false;
+    }
+}
+
+/* Descriptor d of a vector of vlen rows, its body at p of avail bytes
+ * (past the bitmap), held to what the writer writes: the bitmap inside the
+ * payload; the encoding one the writer gives the column's type, the width
+ * zero but for FOR_BP and DELTA_BP, whose width is at most T; the body's
+ * structure (ray_enc_check, ray_enc_alp_check, ray_enc_alprd_check,
+ * vec_str_ok), a DICT's codes below 2n (the padded VALUE_DICT,
+ * enc_dict_load); a float trailer inside the payload, its rows below vlen.
+ * GUID bodies are checked by dec_guid, their only reader. */
+static bool vec_struct_ok(const ray_enccol_t* e, const ray_enc_desc_t* d, int vlen, const uint8_t* p, uint64_t avail) {
+    if (vlen < 1 || vlen > RAY_ENC_VEC) return false;
+    if (d->n_nulls > 0 && ray_enc_has_bitmap(e->type) && d->payload_bytes < 128) return false;
+    const uint8_t enc = d->encoding, w = d->width;
+    if (e->type == RAY_GUID) return true;
+    if (e->type == RAY_STR) return w == 0 && vec_str_ok(e, enc, vlen, p, avail);
+    const bool fl = enc_type_float(e->type);
+    ray_enc_kind_t k;
+    if (fl) k = (ray_enc_kind_t){ (uint8_t)(e->type == RAY_F32 ? 32 : 64), false, true };
+    else if (!ray_enc_kind_of(e->type, e->attrs, &k)) return false;
+    if (enc == RAY_ENC_FOR_BP || enc == RAY_ENC_DELTA_BP ? w > k.T : w != 0) return false;
+    int64_t used;
+    if (fl && enc == RAY_ENC_ALP) used = ray_enc_alp_check(p, (size_t)avail, vlen, k.T);
+    else if (fl && enc == RAY_ENC_ALP_RD) used = ray_enc_alprd_check(p, (size_t)avail, vlen, k.T);
+    else {
+        ray_enc_dict_t dict = {0};
+        if (enc == RAY_ENC_DICT) {          /* the entry count; its load checks the rest */
+            if (e->vdict_len < 8) return false;
+            memcpy(&dict.n, e->base + e->vdict_off, 4);
+        }
+        used = ray_enc_check(p, avail, enc, w, vlen, k, RAY_ENC_SLOT_TOP, 0, enc == RAY_ENC_DICT ? &dict : NULL, 0);
+    }
+    if (used < 0) return false;
+    if (!fl || !(d->flags & RAY_ENC_DESC_TRAILER)) return true;
+    /* the trailer after the body (enc_float_trailer): u16 count, its rows,
+     * its raw values, inside the payload */
+    const uint64_t room = avail - (uint64_t)used, esz = (uint64_t)k.T / 8;
+    if (room < 8) return false;
+    uint16_t cnt; memcpy(&cnt, p + used, 2);
+    if (cnt > vlen || 8 + ray_enc_pad8(2ull * cnt) + cnt * esz > room) return false;
+    for (int i = 0; i < cnt; i++) {
+        uint16_t pos; memcpy(&pos, p + used + 8 + 2 * i, 2);
+        if (pos >= vlen) return false;
+    }
+    return true;
+}
+
+/* Vector v (vec_index; -1 none) checked whole, its bit set when it holds. */
+static __attribute__((noinline, cold)) bool vec_check(ray_enccol_t* e, int64_t v, const ray_enc_desc_t* d, int vlen,
+                                                      const uint8_t* body, uint64_t avail) {
+    if (!vec_struct_ok(e, d, vlen, body, avail)) return false;
+    if (v >= 0) vec_mark(e, v);
+    return true;
+}
+
+/* Vector j of chunk c (descriptor d, vlen rows, body past its bitmap) may
+ * be read as written: its bit, else vec_check. */
+static inline __attribute__((always_inline)) bool vec_ready(ray_enccol_t* e, int64_t c, int j, const ray_enc_desc_t* d,
+                                                            int vlen, const uint8_t* body, uint64_t avail) {
+    /* bits exist only for a column vec_index numbers: the bit first, the
+     * column's kind on a miss */
+    if (__builtin_expect(vec_known(e, c * RAY_ENC_VECS_PER_CHUNK + j), 1)) return true;
+    return vec_check(e, vec_index(e, c, j), d, vlen, body, avail);
 }
 
 /* ---- Integer fast path: FOR_BP / DELTA_BP straight into the destination ----
@@ -1536,12 +1723,15 @@ static ray_t* dec_ref(ray_enccol_t* e, const ray_enc_desc_t* d, int vlen,
 /* Vector j of chunk c read in place: the mapped payload of a RAW vector
  * with no nulls and no trailer, whose bits equal its decode. */
 const void* ray_enccol_raw_view(ray_enccol_t* e, int64_t c, int j, const ray_enc_desc_t* d) {
-    (void)j;
     if (e->kind != RAY_ENCCOL_SINGLE || e->type == RAY_GUID || e->type == RAY_STR ||
         d->encoding != RAY_ENC_RAW || d->n_nulls != 0 || (d->flags & RAY_ENC_DESC_TRAILER))
         return NULL;
     ray_enc_dirent_t de;
     if (!dirent_at(e, c, &de) || !payload_ok(e, &de, d)) return NULL;   /* the caller's decode fails it */
+    const int64_t rows = chunk_rows(e, c);
+    const int vlen = (int)(rows - (int64_t)j * RAY_ENC_VEC < RAY_ENC_VEC ? rows - (int64_t)j * RAY_ENC_VEC : RAY_ENC_VEC);
+    if (!vec_ready(e, c, j, d, vlen, e->base + de.offset + d->payload_off, d->payload_bytes))
+        return NULL;                                                    /* short of its rows: the decode fails it */
     if (e->touch_ok && !atomic_load_explicit(&e->touch_ok[c], memory_order_acquire)) {
         /* A chunk's RAW payloads are read through once, in order, when its
          * first vector is viewed.  A grouping that re-scans its input in
@@ -1577,6 +1767,7 @@ static ray_t* decode_vec(ray_enccol_t* e, int64_t c, int j, const ray_enc_desc_t
     int vlen = (int)(rows - (int64_t)j * RAY_ENC_VEC < RAY_ENC_VEC ? rows - (int64_t)j * RAY_ENC_VEC : RAY_ENC_VEC);
     const uint8_t* body = NULL; uint64_t avail = 0; const uint8_t* bm = NULL;
     if (!payload_parts(e, c, d, &body, &avail, &bm)) return payload_corrupt(e, c, d);
+    if (!vec_ready(e, c, j, d, vlen, body, avail)) return vec_corrupt(e, d);
     uint64_t pooled = 0;
     const size_t nbytes = (size_t)vlen * ray_enccol_esz(e);
     ray_t* err = NULL;
@@ -1609,6 +1800,7 @@ int ray_enccol_decode_wide(ray_enccol_t* e, int64_t c, int j, const ray_enc_desc
     int vlen = (int)(rows - (int64_t)j * RAY_ENC_VEC < RAY_ENC_VEC ? rows - (int64_t)j * RAY_ENC_VEC : RAY_ENC_VEC);
     const uint8_t* body = NULL; uint64_t avail = 0; const uint8_t* bm = NULL;
     if (!payload_parts(e, c, d, &body, &avail, &bm)) return 0;   /* declined: the range read fails it */
+    if (!vec_ready(e, c, j, d, vlen, body, avail)) return 0;     /* declined: the range read fails it */
     if (!dec_fast(e, d, vlen, body, avail, bm, wide, out)) return 0;
     *produced = (uint64_t)vlen * ray_enccol_esz(e);        /* counted as the generation-0 bytes */
     return 1;
@@ -1718,7 +1910,10 @@ int ray_enccol_point_i64(ray_enccol_t* e, int64_t row, int64_t* out, ray_t** err
         *out = ray_enc_logical(x, k);
         return 1;
     }
-    return point_read(e, d, e->base + de.offset + d->payload_off, d->payload_bytes, vlen, i, k, out, err);
+    const uint8_t* pay = e->base + de.offset + d->payload_off;
+    const uint64_t bmb = d->n_nulls > 0 && ray_enc_has_bitmap(e->type) ? 128 : 0;
+    if (!vec_ready(e, c, j, d, vlen, pay + bmb, d->payload_bytes - bmb)) { *err = vec_corrupt(e, d); return -1; }
+    return point_read(e, d, pay, d->payload_bytes, vlen, i, k, out, err);
 }
 
 /* Row r's descriptor and vector body are in memory. */
@@ -1974,6 +2169,8 @@ static int points_core(ray_enccol_t* e, const int64_t* rows, int64_t n, int64_t 
     if (!payload_ok(e, &de, d)) { *err = payload_corrupt(e, c, d); return -1; }
     const uint8_t* p = e->base + de.offset + d->payload_off;
     uint64_t avail = d->payload_bytes;
+    const uint64_t bmb = d->n_nulls > 0 && ray_enc_has_bitmap(e->type) ? 128 : 0;
+    if (!vec_ready(e, c, j, d, vlen, p + bmb, avail - bmb)) { *err = vec_corrupt(e, d); return -1; }
     pt_ctx_t t = { .e = e, .bm = NULL, .nul = nul, .k = k,
                    .m = k.T == 64 ? ~0ull : (1ull << k.T) - 1, .sym = sym };
     if (d->n_nulls && !sym) {
@@ -2161,6 +2358,7 @@ int ray_enccol_vview(ray_enccol_t* e, int64_t vec, ray_enc_vview_t* v, ray_t** e
     }
     const uint8_t* body; uint64_t avail; const uint8_t* bm;
     if (!payload_parts(e, c, d, &body, &avail, &bm)) { *err = payload_corrupt(e, c, d); return -1; }
+    if (!vec_ready(e, c, j, d, n, body, avail)) { *err = vec_corrupt(e, d); return -1; }
     if ((uintptr_t)body & 7) return 0;
     v->enc = d->encoding; v->n = n; v->n_nulls = d->n_nulls; v->nullmap = bm; v->type = e->type;
     v->cbits = 0; v->base = 0; v->width = 0; v->packed = NULL;
@@ -2234,8 +2432,10 @@ int ray_enccol_test_point_body(int8_t type, const uint64_t* dict, uint32_t n_dic
     ray_enc_desc_t d; memset(&d, 0, sizeof d);
     d.encoding = enc; d.width = width; d.n_nulls = (uint16_t)n_nulls;
     d.flags = RAY_ENC_STAT_ABSENT;
+    d.payload_bytes = avail;                                /* the payload: a bitmap first, with nulls */
     ray_enc_kind_t k;
-    const bool ok = point_type(e, &k);
+    const bool ok = point_type(e, &k) && vec_check(e, -1, &d, vlen, body + (n_nulls && ray_enc_has_bitmap(type) ? 128 : 0),
+                                                   avail - (n_nulls && ray_enc_has_bitmap(type) ? 128 : 0));
     for (int i = 0; i < vlen; i++) {
         ray_t* err = NULL;
         int64_t v = 0;
@@ -2252,6 +2452,10 @@ static int test_decode(ray_enccol_t* e, uint8_t enc, uint8_t width, int n_nulls,
     ray_enc_desc_t d; memset(&d, 0, sizeof d);
     d.encoding = enc; d.width = width; d.n_nulls = (uint16_t)n_nulls;
     d.flags = RAY_ENC_STAT_ABSENT;
+    /* a stand-in's vector is checked on every read: declined (fast) or
+     * refused (the reference), as a column's read refuses it */
+    d.payload_bytes = avail + (bm && n_nulls && ray_enc_has_bitmap(e->type) ? 128 : 0);
+    if (!vec_check(e, -1, &d, vlen, body, avail)) return fast ? 0 : -1;
     if (fast) return dec_fast(e, &d, vlen, body, avail, bm, wide, out);
     if (wide) return -1;
     ray_t* err = dec_ints(e, &d, vlen, body, avail, bm, out);
@@ -2279,8 +2483,10 @@ int ray_enccol_test_decode_float(int8_t type, const uint64_t* dict, uint32_t n_d
     ray_enc_desc_t d; memset(&d, 0, sizeof d);
     d.encoding = enc; d.n_nulls = (uint16_t)n_nulls;
     d.flags = RAY_ENC_STAT_ABSENT;
+    d.payload_bytes = avail + (bm && n_nulls ? 128 : 0);
     int r;
-    if (fast) r = dec_fast(e, &d, vlen, body, avail, bm, 0, out);
+    if (!vec_check(e, -1, &d, vlen, body, avail)) r = fast ? 0 : -1;
+    else if (fast) r = dec_fast(e, &d, vlen, body, avail, bm, 0, out);
     else {
         ray_t* err = dec_floats(e, &d, vlen, body, avail, bm, out);
         if (err) ray_error_free(err);
@@ -2308,6 +2514,7 @@ ray_t* ray_enccol_desc_pool_bytes(ray_enccol_t* e, int64_t c, int j, const ray_e
     int vlen = (int)(rows - (int64_t)j * RAY_ENC_VEC < RAY_ENC_VEC ? rows - (int64_t)j * RAY_ENC_VEC : RAY_ENC_VEC);
     const uint8_t* body = NULL; uint64_t avail = 0; const uint8_t* bm = NULL;
     if (!payload_parts(e, c, d, &body, &avail, &bm)) return payload_corrupt(e, c, d);
+    if (!vec_ready(e, c, j, d, vlen, body, avail)) return vec_corrupt(e, d);
     return dec_str(e, d, vlen, body, avail, NULL, NULL, 0, out, NULL);   /* vector scope */
 }
 
@@ -2334,7 +2541,7 @@ ray_t* ray_enccol_vec_pool_bytes(ray_enccol_t* e, int64_t vec, uint64_t* out) {
 }
 
 /* One cell of the STR column `e`, read where the file says it is, under the
- * same trust as dec_str (files this engine wrote are trusted): an FSST
+ * same terms as dec_str (its vector checked once, vec_ready): an FSST
  * vector's compressed lengths and the one slice, a STR_DICT vector's codes
  * and the one entry, a RAW vector's cell (and the pooled lengths before it),
  * a CONST vector's value.  The vector is never decoded whole.  *p and *len
@@ -2366,6 +2573,7 @@ static ray_t* enc_str_cell(ray_enccol_t* e, int64_t row, int64_t want, ray_enc_c
     if (i >= vlen) return ray_error("range", "column %s: row %lld", EPATH(e->path), (long long)row);
     const uint8_t* body = NULL; uint64_t avail = 0; const uint8_t* bm = NULL;
     if (!payload_parts(e, c, d, &body, &avail, &bm)) return payload_corrupt(e, c, d);
+    if (!vec_ready(e, c, j, d, vlen, body, avail)) return vec_corrupt(e, d);
     if (bm && ((bm[i >> 3] >> (i & 7)) & 1)) { *p = ""; return NULL; }   /* a null: the empty string, as decoded */
     if (d->encoding == RAY_ENC_STR_DICT) {
         const ray_enc_sdict_t* sd;
@@ -2584,6 +2792,11 @@ static ray_t* enc_str_prepass(ray_enccol_t* e, uint64_t* chunk_pool, const ray_e
         chunk_pool[c] = total;
         total += bytes[c];
     }
+    /* the pool is str_pool_bytes long: vectors that claim more would be
+     * decoded past it (bytes[c] sums at most 2^40 a chunk: no wrap) */
+    if (!err && total > e->hdr.str_pool_bytes)
+        err = ray_error("corrupt", "column %s: vectors pool %llu bytes, the header %llu", EPATH(e->path),
+                        (unsigned long long)total, (unsigned long long)e->hdr.str_pool_bytes);
     ray_free_raw(bytes); ray_free_raw(res);
     return err;
 }

@@ -508,3 +508,52 @@ int64_t ray_enc_float_read(const uint8_t* p, size_t avail, uint8_t enc, int n, i
     ray_enc_kind_t fk = { (uint8_t)T, false, true };
     return ray_enc_read(p, avail, enc, 0, n, fk, RAY_ENC_SLOT_TOP, 0, dict, out);
 }
+
+/* ---- structure, checked once per vector before the readers above
+ * (enccol.c, vec_check); the readers take a body as written ---- */
+int64_t ray_enc_alp_check(const uint8_t* p, size_t avail, int n, int T) {
+    if (!alp_t_ok(T) || n < 1 || n > RAY_ENC_VEC || avail < 8) return -1;
+    const uint8_t e = p[0], f = p[1];
+    uint16_t ne; memcpy(&ne, p + 2, 2);
+    if (e > 18 || f > e || ne > n) return -1;
+    int64_t a = ray_enc_check(p + 8, avail - 8, 0, 0, n, K_I64, RAY_ENC_SLOT_ALP_INTS, 1, NULL, 0);
+    if (a < 0) return -1;
+    const size_t at = 8 + (size_t)a;
+    const size_t pb = (size_t)p8(2LL * ne), rb = (size_t)p8((int64_t)ne * (int64_t)(T / 8));
+    if (pb + rb > avail - at) return -1;
+    for (int k = 0; k < ne; k++) {
+        uint16_t q; memcpy(&q, p + at + 2 * (size_t)k, 2);
+        if (q >= n) return -1;
+    }
+    return (int64_t)(at + pb + rb);
+}
+
+int64_t ray_enc_alprd_check(const uint8_t* p, size_t avail, int n, int T) {
+    if (!alp_t_ok(T) || n < 1 || n > RAY_ENC_VEC || avail < 8) return -1;
+    const int rb = p[0], dn = p[1];
+    uint16_t ne; memcpy(&ne, p + 2, 2);
+    if (rb < T - 16 || rb > T - 1 || dn > 8 || ne > n) return -1;
+    size_t at = 8 + (size_t)p8(2LL * dn);
+    if (at > avail) return -1;
+    int64_t a = ray_enc_check(p + at, avail - at, 0, 0, n, K_U8, RAY_ENC_SLOT_ALP_RD_LEFT, 1, NULL, 0);
+    if (a < 0) return -1;
+    /* each left code names one of the dn entries (the reader's dict[8], set
+     * up to dn): by a FOR_BP child's header when its base + 2^w - 1 is below
+     * dn (the writer's, w = bitlen(dn - 1)), else read row by row */
+    const uint8_t* lc = p + at;
+    uint64_t lbase = 0;
+    if (lc[0] == RAY_ENC_FOR_BP) memcpy(&lbase, lc + 8, 8);
+    if (!(lc[0] == RAY_ENC_FOR_BP && lc[1] < 8 && (lbase & 0xff) + ((1u << lc[1]) - 1) < (uint64_t)dn)) {
+        uint64_t codes[RAY_ENC_VEC];
+        (void)ray_enc_read(lc, avail - at, 0, 0, n, K_U8, RAY_ENC_SLOT_ALP_RD_LEFT, 1, NULL, codes);
+        for (int i = 0; i < n; i++) if (codes[i] >= (uint64_t)dn) return -1;
+    }
+    at += (size_t)a;
+    const size_t pk = ray_enc_packed_bytes(rb), pb = (size_t)p8(2LL * ne);
+    if (pk + 2 * pb > avail - at) return -1;
+    for (int k = 0; k < ne; k++) {
+        uint16_t q; memcpy(&q, p + at + pk + 2 * (size_t)k, 2);
+        if (q >= n) return -1;
+    }
+    return (int64_t)(at + pk + 2 * pb);
+}
