@@ -86900,8 +86900,20 @@ by_dict_done:
                 }
                 ray_release(ev);
             }
-            if ((int64_t)ef < k_req) ef = (int32_t)k_req;
-            root = ray_ann_rerank(g, root, idx, nearest_query_owned, dim, k_req, ef);
+            /* No search returns more rows than the index holds: bound take:
+             * by it before it sizes the search width and the buffers.  The
+             * width still grows with take:, so the filtered search reaches as
+             * far as before; exec_ann_rerank bounds the buffers further by
+             * the rows the filter accepts. */
+            int64_t k_ann = k_req < idx->n_nodes ? k_req : idx->n_nodes;
+            if (k_ann > INT32_MAX) {
+                ray_release(hobj); ray_free_raw(nearest_query_owned);
+                ray_graph_free(g); ray_release(tbl);
+                scratch_free(sel_slots_hdr); DICT_VIEW_CLOSE(dv); return ray_error("limit",
+                    "nearest (.emb.ann): result count exceeds search width");
+            }
+            if ((int64_t)ef < k_ann) ef = (int32_t)k_ann;
+            root = ray_ann_rerank(g, root, idx, nearest_query_owned, dim, k_ann, ef);
             /* Steal the retain from ray_eval — the ext now borrows `idx`
              * through hobj.  Released in the common exit path after
              * ray_execute has completed. */

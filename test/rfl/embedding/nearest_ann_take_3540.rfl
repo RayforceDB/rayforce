@@ -1,0 +1,26 @@
+;; A select with nearest: over an HNSW index bounds take: by the index size
+;; and the rows the filter accepts before it allocates (#3540).  Every row
+;; lies at a distinct distance from q, so the order has no ties.
+(set T (table [id emb] (list [1 2 3 4 5] (list [1.0 0.0 0.0] [0.0 1.0 0.0] [-0.5 0.0 1.0] [0.9 0.1 0.0] [0.7 0.3 0.0]))))
+(set Idx (.emb.hnsw.build (at T 'emb) 'cosine))
+(set q [1.0 0.0 0.0])
+(set base (at (select {from: T nearest: (.emb.ann Idx q) take: 5}) 'id))
+base -- [1 4 5 2 3]
+(at (select {from: T nearest: (.emb.ann Idx q) take: 9223372036854775807}) 'id) -- base
+(at (select {from: T nearest: (.emb.ann Idx q) take: 2147483648}) 'id) -- base
+(at (select {from: T nearest: (.emb.ann Idx q) take: 1000000}) 'id) -- base
+(at (select {from: T nearest: (.emb.ann Idx q) take: 6}) 'id) -- base
+(at (select {from: T where: (> id 2) nearest: (.emb.ann Idx q) take: 5}) 'id) -- [4 5 3]
+(at (select {from: T where: (> id 2) nearest: (.emb.ann Idx q) take: 9223372036854775807}) 'id) -- [4 5 3]
+(at (select {from: T where: (> id 2) nearest: (.emb.ann Idx q) take: 2147483648}) 'id) -- [4 5 3]
+(at (select {from: T where: (> id 2) nearest: (.emb.ann Idx q) take: 2}) 'id) -- [4 5]
+;; A filter that accepts nothing gives an empty result.
+(count (select {from: T where: (> id 99) nearest: (.emb.ann Idx q) take: 9223372036854775807})) -- 0
+;; A few hundred rows, a selective filter and take: above the accepted count:
+;; the search width still grows with take:, so the rows match take: = count.
+(set n 400)
+(set B (table [id emb] (list (til n) (map (fn [i] (concat (concat (cos (* 0.01 i)) (sin (* 0.01 i))) (* 0.001 (% i 7)))) (til n)))))
+(set BI (.emb.hnsw.build (at B 'emb) 'l2))
+(set sel (at (select {from: B where: (== 0 (% id 40)) nearest: (.emb.ann BI q) take: 300}) 'id))
+sel -- [0 40 80 120 160 200 240 360 280 320]
+sel -- (at (select {from: B where: (== 0 (% id 40)) nearest: (.emb.ann BI q) take: 9223372036854775807}) 'id)
