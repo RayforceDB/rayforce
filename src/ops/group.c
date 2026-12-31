@@ -16251,8 +16251,16 @@ static __attribute__((noinline)) ray_t* group_count_args(ray_graph_t* g, ray_op_
  * it.  The deepest measured on x86-64 from exec_group's caller, KB, clang /
  * gcc: 19 / 16, 31 / 28 over a stored input, 36 / 33 with a selection too
  * (#3496).  An expression the group evaluates has its own check
- * (expr_eval_full). */
-#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+ * (expr_eval_full).  Under a sanitizer exec_group_run's own frame is 181 KB
+ * on arm64 (clang 19 ASan -O0, its locals unshared): measured on arm64 from
+ * exec_group, KB, keyed 192 to 209 to exec_group_v2_run's check and up to
+ * 243 with a computed input or key (expr_compile, before that check),
+ * keyless 228 to 245 (sum to dev), 251 over a stored input, with a
+ * selection or without; x86-64 takes about half (#3634). */
+#if defined(RAY_STACK_SANITIZED)
+enum { GROUP_KEYED_ROOM = 256 << 10, GROUP_KEYLESS_ROOM = 252 << 10,
+       GROUP_KEYLESS_STAGED_ROOM = 264 << 10, GROUP_KEYLESS_STAGED_SEL_ROOM = 264 << 10 };
+#elif !defined(__OPTIMIZE__)
 enum { GROUP_KEYED_ROOM = 56 << 10, GROUP_KEYLESS_ROOM = 48 << 10,
        GROUP_KEYLESS_STAGED_ROOM = 72 << 10, GROUP_KEYLESS_STAGED_SEL_ROOM = 80 << 10 };
 #elif defined(__clang__)

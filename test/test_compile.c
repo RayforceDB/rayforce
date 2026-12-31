@@ -2191,15 +2191,14 @@ static test_result_t test_compile_effect_limit_cold_process(void) {
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
 /* Under a sanitizer every 16 KB from 512 to 1024 KB, where the frames are
  * large enough to reach the walks' floor; elsewhere a few points, which
- * only show the answers are kept.  976 KB, the grid's one point in 972-984,
- * is left out under a sanitizer: on arm64 ASan the group's execution itself,
- * not a walk over the text, runs out of stack there (exec_group_run under
- * three nested ray_select_body frames, at 1 level deep as well), on the
- * base too: a separate fault. */
+ * only show the answers are kept.  976 KB is where, on arm64 ASan, the
+ * group's own execution (exec_group_run under three nested ray_select_body
+ * frames) ran out of stack before exec_group's check knew its size
+ * (#3634). */
 #if defined(RAY_STACK_SANITIZED)
-enum { ARITH_COLD_KB_LO = 512, ARITH_COLD_KB_HI = 1024, ARITH_COLD_KB_STEP = 16, ARITH_COLD_KB_SKIP = 976 };
+enum { ARITH_COLD_KB_LO = 512, ARITH_COLD_KB_HI = 1024, ARITH_COLD_KB_STEP = 16 };
 #else
-enum { ARITH_COLD_KB_LO = 512, ARITH_COLD_KB_HI = 1024, ARITH_COLD_KB_STEP = 256, ARITH_COLD_KB_SKIP = 0 };
+enum { ARITH_COLD_KB_LO = 512, ARITH_COLD_KB_HI = 1024, ARITH_COLD_KB_STEP = 256 };
 #endif
 /* An optimized build without a sanitizer, besides: every KB from 128 to
  * 192, where the free-aggregate split's rewrite meets its stack check.  On
@@ -2299,7 +2298,6 @@ static test_result_t test_compile_arith_nest_cold_process(void) {
 #if !defined(RAY_OS_WINDOWS) && !defined(RAY_OS_WASM)
     static const int depth[] = { 30, 40, 50, 60 };
     for (int kb = ARITH_COLD_KB_LO; kb <= ARITH_COLD_KB_HI; kb += ARITH_COLD_KB_STEP) {
-        if (kb == ARITH_COLD_KB_SKIP) continue;
         for (size_t d = 0; d < sizeof depth / sizeof depth[0]; d++) {
             char kbs[16], ds[16];
             snprintf(kbs, sizeof kbs, "%d", kb);
