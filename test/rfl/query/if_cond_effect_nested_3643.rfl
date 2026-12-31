@@ -1,0 +1,97 @@
+;; An effect in the condition of an `if` nested in an arm of an `if` whose
+;; condition reads a whole-column verb, (if (> (reverse n) 1) (if (do (set c
+;; ..) (> n 1)) 1 0) 5): the inner `if` chooses among the rows that take the
+;; outer arm, and its condition runs once when one of them reaches it, not at
+;; all when none does, in select and update alike (#3643).  The update read
+;; the outer `if` row by row: [5 1 1], the effect run twice; the select ran
+;; the effect when no row, or no row at all, reached it.
+
+(set T (table [n k] (list [1 2 3] [1 1 2])))
+(set E (table [n k] (list (take [1] 0) (take [1] 0))))
+(set S (table [n] (list [1])))
+(set UE (fn [e] (list (at e 'code) (at e 'msg))))
+
+;; keyless: the update answers as the select, the effect run once
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) (if (do (set c (+ c 1)) (> n 1)) 1 0) 5) from: T}) 'r) -- [0 1 5]
+c -- 1
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) (if (do (set c (+ c 1)) (> n 1)) 1 0) 5) from: T}) 'r) -- [0 1 5]
+c -- 1
+
+;; by: once per group whose rows reach it
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) (if (do (set c (+ c 1)) (> n 1)) 1 0) 5) from: T by: k}) 'r) -- (list [0 5] [1])
+c -- 2
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) (if (do (set c (+ c 1)) (> n 1)) 1 0) 5) from: T by: k}) 'r) -- [0 5 1]
+c -- 2
+
+;; where: a kept row reaches it
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) (if (do (set c (+ c 1)) (> n 1)) 1 0) 5) from: T where: (> n 1)}) 'r) -- [0Nl 1 5]
+c -- 1
+(set c 0)
+(at (select {r: (if (> (reverse n) 2) (if (do (set c (+ c 1)) (> n 2)) 1 0) 5) from: T where: (> n 1)}) 'r) -- [0 5]
+c -- 1
+
+;; nested in the inner `if`'s else arm
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) (if (> n 1) 1 (if (do (set c (+ c 1)) (> n 0)) 2 3)) 5) from: T}) 'r) -- [2 1 5]
+c -- 1
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) (if (> n 1) 1 (if (do (set c (+ c 1)) (> n 0)) 2 3)) 5) from: T}) 'r) -- [2 1 5]
+c -- 1
+
+;; an inner `if` with such a condition in an arm of one with such a condition
+(set c 0)
+(at (select {r: (if (> (reverse n) 1) (if (do (set c (+ c 1)) (> n 1)) (if (do (set c (+ c 10)) (> n 5)) 7 8) 0) 5) from: T}) 'r) -- [0 8 5]
+c -- 11
+(set c 0)
+(at (update {r: (if (> (reverse n) 1) (if (do (set c (+ c 1)) (> n 1)) (if (do (set c (+ c 10)) (> n 5)) 7 8) 0) 5) from: T}) 'r) -- [0 8 5]
+c -- 11
+
+;; under a call in the arm
+(set c 0)
+(at (select {r: (+ n (if (> (reverse n) 1) (+ 10 (if (do (set c (+ c 1)) (> n 1)) 1 0)) 5)) from: T}) 'r) -- [11 13 8]
+c -- 1
+(set c 0)
+(at (update {r: (+ n (if (> (reverse n) 1) (+ 10 (if (do (set c (+ c 1)) (> n 1)) 1 0)) 5)) from: T}) 'r) -- [11 13 8]
+c -- 1
+
+;; no row takes the outer arm: the inner condition is not run
+(set c 0)
+(at (select {r: (if (> (reverse n) 9) (if (do (set c (+ c 1)) (> n 1)) 1 0) 5) from: T}) 'r) -- [5 5 5]
+(at (update {r: (if (> (reverse n) 9) (if (do (set c (+ c 1)) (> n 1)) 1 0) 5) from: T}) 'r) -- [5 5 5]
+(at (select {r: (if (> (reverse n) 9) (if (do (set c (+ c 1)) (> n 1)) 1 0) 5) from: T by: k}) 'r) -- (list [5 5] [5])
+(at (update {r: (if (> (reverse n) 9) (if (do (set c (+ c 1)) (> n 1)) 1 0) 5) from: T by: k}) 'r) -- [5 5 5]
+c -- 0
+
+;; no rows: nor is it
+(set c 0)
+(count (at (select {r: (if (> (reverse n) 1) (if (do (set c (+ c 1)) (> n 1)) 1 0) 5) from: E}) 'r)) -- 0
+(count (at (update {r: (if (> (reverse n) 1) (if (do (set c (+ c 1)) (> n 1)) 1 0) 5) from: E}) 'r)) -- 0
+c -- 0
+
+;; a builtin over the inner `if` of one value that raises length, the call
+;; made again (rw_eval_call): the effect ran once, as in the direct call
+(set c 0)
+(try (+ (if (do (set c (+ c 1)) (> (at S 'n) 0)) 1 0) [1 2]) UE) -- (list 'length "ADD: operand lengths must match, got 1 and 2")
+c -- 1
+(set c 0)
+(try (at (select {r: (if (> (reverse n) 0) (+ (if (do (set c (+ c 1)) (> n 0)) 1 0) [1 2]) 5) from: S}) 'r) UE) -- (list 'length "ADD: operand lengths must match, got 1 and 2")
+c -- 1
+(set c 0)
+(try (at (update {r: (if (> (reverse n) 0) (+ (if (do (set c (+ c 1)) (> n 0)) 1 0) [1 2]) 5) from: S}) 'r) UE) -- (list 'length "ADD: operand lengths must match, got 1 and 2")
+c -- 1
+
+;; an effect in the outer `if`'s own condition keeps its reading
+(set c 0)
+(at (select {r: (if (do (set c (+ c 1)) (> (reverse n) 1)) 1 5) from: T}) 'r) -- [1 1 5]
+c -- 1
+(set c 0)
+(at (update {r: (if (do (set c (+ c 1)) (> (reverse n) 1)) 1 5) from: T}) 'r) -- [1 1 5]
+c -- 1
+(set c 0)
+(at (update {r: (if (do (set c (+ c 1)) (> (reverse n) 1)) (if (do (set c (+ c 10)) (> n 1)) 1 0) 5) from: T}) 'r) -- [0 1 5]
+c -- 11

@@ -945,10 +945,16 @@ inner arm, and the outer `if` sends that row to its else arm, so `c` is
 unchanged. Under a call that moves or combines rows the inner `if` is read
 for all rows, since a row that takes the arm may show another row's value:
 `(if (> (reverse n) 1) (reverse (if (> n 2) (do (set c (+ c 1)) 1) 0)) 5)`
-gives `[1 0 5]` and adds 1 to `c`. An effect in the inner condition keeps the
-reading it had. A call that raises `length` over such an `if` has run its
-effect once. Over an empty table, or a `where:` that keeps no row, neither
-arm runs, also when the condition is one value, `(> (reverse V) 1)` with `V`
+gives `[1 0 5]` and adds 1 to `c`. An effect in the inner condition runs the
+same way, once when a row that takes the outer arm reaches it and not at all
+when none does: `(if (> (reverse n) 1) (if (do (set c (+ c 1)) (> n 1)) 1 0)
+5)` gives `[0 1 5]` and adds 1 to `c` in both verbs, where the `update` gave
+`[5 1 1]` and added 2, and with `(> (reverse n) 9)`, or over no rows, `c` is
+unchanged, where the `select` added 1
+([#3643](https://github.com/RayforceDB/rayforce/issues/3643)). An effect in
+the outer `if`'s own condition keeps the reading it had. A call that raises
+`length` over such an `if` has run its effect once. Over an empty table, or
+a `where:` that keeps no row, neither arm runs, also when the condition is one value, `(> (reverse V) 1)` with `V`
 `[3]`, and
 `(update {r: (if (> (reverse n) 1) (do (set c 1) (* f 3.0)) (+ f 1.0)) from:
 E})` is an empty `F64` column. When every arm has an effect and no row takes
