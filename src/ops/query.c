@@ -107895,57 +107895,83 @@ static bool asof_cols_aligned(ray_t* a, ray_t* b) {
 /* ── cross-day carry: running last-prevailing-quote per equality-key tuple ───
  *
  * Recompute the carry table from `qtab` (= prior carry rows PREPENDED to the
- * day's quote segment).  The carry is the most-recent quote row per full
- * equality-key tuple, obtained with the engine's own group-by:
+ * day's quote segment, sorted time-ascending by the caller).  The carry is the
+ * most-recent quote ROW per full equality-key tuple, nulls included (#3679):
+ * one row number is picked per key, then that whole row is gathered, so every
+ * carried column comes from the same quote, as the flat asof-join reads it.  A
+ * `(last c)` per column would skip a null cell and pair a newer quote's other
+ * columns with an older quote's non-null value.
  *
- *   (select {c: (last c) for every non-eq column c  by: {eq keys}  from: qtab})
+ * The row number is the engine's own group-by over the key columns and a
+ * row-number column (named so it clashes with no column of qtab):
+ *
+ *   (select {rn: (last rn)  by: {eq keys}  from: [eq keys, rn]})
  *
  * Because qtab lists the (older) carry rows before the (newer) same-day quotes,
- * and quotes within a day are time-ascending, `last` per group picks the
- * most-recent quote — which naturally (a) keeps a gap key's carried row when it
- * did not quote today (it is still present in qtab), (b) refreshes keys that
- * quoted today, and (c) never invents a slot for a key that never quoted.
- *
- * `template` is the day's quote-segment table; the group-by output is reordered
- * to `template`'s exact column order so the NEXT day's ray_result_merge (which
- * concatenates columns positionally) stays schema-consistent.  `eq_names` are
- * the equality-key column name ids (keys_vec minus the trailing time key).
- * Returns an owned table (or RAY_IS_ERR); `qtab` is borrowed. */
+ * and is time-ascending, the last row per group is the most-recent quote,
+ * ties broken by row order as before — which naturally (a) keeps a gap key's
+ * carried row when it did not quote today (it is still present in qtab), (b)
+ * refreshes keys that quoted today, and (c) never invents a slot for a key that
+ * never quoted.  The rows are gathered in ascending order, with qtab's columns,
+ * which list `template`'s (the day's quote segment's) names in its order, so
+ * the NEXT day's ray_result_merge (positional) stays schema-consistent.
+ * `eq_names` are the equality-key column name ids (keys_vec minus the trailing
+ * time key).  Returns an owned table (or RAY_IS_ERR); `qtab` is borrowed. */
 static ray_t* asof_carry_recompute(ray_t* qtab, ray_t* template,
                                    const int64_t* eq_names, int64_t n_eq) {
-    int64_t ncols = ray_table_ncols(template);
+    /* `template` (the day's quote segment) is read only here: qtab lists its
+     * columns in its order (the caller checks asof_cols_aligned before the
+     * merge), so the gathered carry keeps that order without a reorder. */
+    (void)template;
+    assert(asof_cols_aligned(qtab, template));
+    int64_t nrows = ray_table_nrows(qtab);
 
     /* Lone-time-key asof (n_eq == 0): the equality keys are OPTIONAL, so the
-     * carry is a SINGLE global row = the last quote across the whole day.  A
-     * present-but-0-length `by:` SYM vector does NOT mean "one global group" —
-     * the select by-clause compiler special-cases len==1 and len>1 only, and a
-     * 0-length by: degrades to an ungrouped PASSTHROUGH (every row survives),
-     * which would let the carry grow without bound across days.  So we emit the
-     * clause with NO by: entry at all — a whole-table `(select {c:(last c)}…)`
-     * aggregate, which yields exactly one row.  With eq keys present we build the
-     * by: SYM vec of the full equality-key tuple (name ids). */
-    bool has_by = (n_eq > 0);
-    ray_t* by_vec = NULL;
-    if (has_by) {
-        by_vec = ray_vec_new(RAY_SYM, n_eq);
-        if (!by_vec || RAY_IS_ERR(by_vec)) return by_vec ? by_vec : ray_error("oom", NULL);
-        by_vec->len = n_eq;
-        for (int64_t i = 0; i < n_eq; i++) ((int64_t*)ray_data(by_vec))[i] = eq_names[i];
+     * carry is a SINGLE global row = the last row of the time-sorted qtab (none
+     * when it has no rows).  No group-by is needed. */
+    if (n_eq == 0) {
+        int64_t last_row = nrows - 1;
+        return ray_table_gather_rows(qtab, &last_row, nrows > 0 ? 1 : 0);
     }
 
-    /* Clause dict: one `col: (last col)` projection per NON-eq column, plus
-     * from: and (when eq keys exist) by:.  Slot count = non-eq cols + 1 (+1 for
-     * by: when has_by). */
-    int64_t n_proj = ncols - n_eq;
-    if (n_proj < 0) n_proj = 0;
-    int64_t nslot = n_proj + (has_by ? 2 : 1);
-    ray_t* keys = ray_vec_new(RAY_SYM, nslot);
-    if (!keys || RAY_IS_ERR(keys)) { if (by_vec) ray_release(by_vec); return keys ? keys : ray_error("oom", NULL); }
-    keys->len = nslot;
-    ray_t* vals = ray_list_new(nslot);
-    if (!vals || RAY_IS_ERR(vals)) { if (by_vec) ray_release(by_vec); ray_release(keys); return vals ? vals : ray_error("oom", NULL); }
-    vals->len = nslot;
-    int64_t* kids = (int64_t*)ray_data(keys);
+    /* The row-number column's name: one no column of qtab has, so it can
+     * neither shadow nor be shadowed by a user's column, whatever its name. */
+    int64_t ncols = ray_table_ncols(qtab);
+    int64_t rn_name = -1;
+    for (int64_t t = 0; rn_name < 0; t++) {
+        char nb[32];
+        int nl = t ? snprintf(nb, sizeof nb, "asof_carry_row%lld", (long long)t)
+                   : snprintf(nb, sizeof nb, "asof_carry_row");
+        int64_t cand = ray_sym_intern(nb, (size_t)nl);
+        if (cand < 0) return ray_error("oom", NULL);
+        bool used = false;
+        for (int64_t c = 0; c < ncols && !used; c++) used = ray_table_col_name(qtab, c) == cand;
+        if (!used) rn_name = cand;
+    }
+
+    /* [eq keys, rn]: the key slots as qtab holds them (an encoded slot stays
+     * encoded), and the row numbers 0..nrows-1. */
+    ray_t* ktab = ray_table_new(n_eq + 1);
+    if (!ktab || RAY_IS_ERR(ktab)) return ktab ? ktab : ray_error("oom", NULL);
+    for (int64_t k = 0; k < n_eq; k++) {
+        ray_t* slot = ray_table_slot(qtab, eq_names[k]);
+        if (!slot) { ray_release(ktab); return ray_error("schema", "asof carry: key column %lld missing", (long long)eq_names[k]); }
+        ktab = ray_table_add_col(ktab, eq_names[k], slot);
+        if (!ktab || RAY_IS_ERR(ktab)) return ktab ? ktab : ray_error("oom", NULL);
+    }
+    ray_t* rn = ray_vec_new(RAY_I64, nrows);
+    if (!rn || RAY_IS_ERR(rn)) { ray_release(ktab); return rn ? rn : ray_error("oom", NULL); }
+    rn->len = nrows;
+    int64_t* rnd = (int64_t*)ray_data(rn);
+    for (int64_t r = 0; r < nrows; r++) rnd[r] = r;
+    ktab = ray_table_add_col(ktab, rn_name, rn);
+    ray_release(rn);
+    if (!ktab || RAY_IS_ERR(ktab)) return ktab ? ktab : ray_error("oom", NULL);
+
+    ray_t* by_vec = ray_vec_new(RAY_SYM, n_eq);
+    if (!by_vec || RAY_IS_ERR(by_vec)) { ray_release(ktab); return by_vec ? by_vec : ray_error("oom", NULL); }
+    by_vec->len = n_eq;
+    for (int64_t i = 0; i < n_eq; i++) ((int64_t*)ray_data(by_vec))[i] = eq_names[i];
 
     /* The carry takes the registered `last` (#2599): by its name, which
      * the select plans as its group-last kernel, only while the name holds
@@ -107953,52 +107979,41 @@ static ray_t* asof_carry_recompute(ray_t* qtab, ray_t* template,
      * `last` to anything else, by the builtin's object, which the select
      * calls per group to the same answer. */
     ray_t* last_fn = ray_registered_builtin(RAY_BI_LAST);
-    if (!last_fn) { if (by_vec) ray_release(by_vec); ray_release(keys); ray_release(vals); return ray_error("nyi", "asof carry: last is not registered"); }
+    if (!last_fn) { ray_release(ktab); ray_release(by_vec); return ray_error("nyi", "asof carry: last is not registered"); }
     int64_t last_sym = ray_sym_intern("last", 4);
     bool last_named = ray_env_get_head(last_sym) == last_fn;
-    int64_t s = 0;
+    ray_t* head = last_named ? ray_sym(last_sym) : last_fn;
+    if (!last_named) ray_retain(head);
+    ray_t* cref = ray_sym(rn_name);
+    ray_t* agg  = ray_list_new(2);
+    ray_t* keys = ray_vec_new(RAY_SYM, 3);
+    ray_t* vals = ray_list_new(3);
+    ray_t* part[5] = { head, cref, agg, keys, vals };
     ray_t* build_err = NULL;
-    for (int64_t c = 0; c < ncols && !build_err; c++) {
-        int64_t nm = ray_table_col_name(template, c);
-        bool is_eq = false;
-        for (int64_t k = 0; k < n_eq; k++) if (eq_names[k] == nm) { is_eq = true; break; }
-        if (is_eq) continue;   /* eq keys enter the output via by: */
-        if (s >= n_proj) { build_err = ray_error("schema", "asof carry: projection overflow"); break; }
-        /* (last <col>): the head as above, the column by name. */
-        ray_t* head = last_named ? ray_sym(last_sym) : last_fn;
-        if (!last_named) ray_retain(head);
-        ray_t* cref = ray_sym(nm);
-        ray_t* agg  = ray_list_new(2);
-        if (!head || RAY_IS_ERR(head) || !cref || RAY_IS_ERR(cref) || !agg || RAY_IS_ERR(agg)) {
-            /* the first error raised, the others freed */
-            ray_t* part[3] = { head, cref, agg };
-            for (int p = 0; p < 3; p++) {
-                if (!part[p]) continue;
-                if (!RAY_IS_ERR(part[p])) ray_release(part[p]);
-                else if (!build_err) build_err = part[p];
-                else ray_error_free(part[p]);
-            }
-            if (!build_err) build_err = ray_error("oom", NULL);
-            break;
-        }
-        agg->len = 2;
-        agg = ray_list_set(agg, 0, head);   ray_release(head);
-        agg = ray_list_set(agg, 1, cref);   ray_release(cref);
-        kids[s] = nm;
-        vals = ray_list_set(vals, s, agg);   ray_release(agg);
-        s++;
+    for (int p = 0; p < 5; p++) {
+        if (part[p] && !RAY_IS_ERR(part[p])) continue;
+        build_err = part[p] ? part[p] : ray_error("oom", NULL);
+        break;
     }
-    if (!build_err) {
-        if (has_by) {
-            kids[s]  = ray_sym_intern("by", 2);
-            vals = ray_list_set(vals, s, by_vec);   /* retains */
-            s++;
+    if (build_err) {
+        /* the first error raised, the others freed */
+        for (int p = 0; p < 5; p++) {
+            if (!part[p] || part[p] == build_err) continue;
+            if (!RAY_IS_ERR(part[p])) ray_release(part[p]);
+            else ray_error_free(part[p]);
         }
-        kids[s]  = ray_sym_intern("from", 4);
-        vals = ray_list_set(vals, s, qtab);      /* retains borrowed qtab */
+        ray_release(ktab); ray_release(by_vec);
+        return build_err;
     }
-    if (by_vec) ray_release(by_vec);
-    if (build_err) { ray_release(keys); ray_release(vals); return build_err; }
+    agg->len = 2;
+    agg = ray_list_set(agg, 0, head);   ray_release(head);
+    agg = ray_list_set(agg, 1, cref);   ray_release(cref);
+    keys->len = 3;
+    vals->len = 3;
+    int64_t* kids = (int64_t*)ray_data(keys);
+    kids[0] = rn_name;                    vals = ray_list_set(vals, 0, agg);    ray_release(agg);
+    kids[1] = ray_sym_intern("by", 2);    vals = ray_list_set(vals, 1, by_vec); ray_release(by_vec);
+    kids[2] = ray_sym_intern("from", 4);  vals = ray_list_set(vals, 2, ktab);   ray_release(ktab);
 
     ray_t* dict = ray_dict_new(keys, vals);      /* consumes keys + vals */
     if (!dict || RAY_IS_ERR(dict)) return dict ? dict : ray_error("oom", NULL);
@@ -108006,19 +108021,40 @@ static ray_t* asof_carry_recompute(ray_t* qtab, ray_t* template,
     ray_release(dict);
     if (!raw || RAY_IS_ERR(raw)) return raw ? raw : ray_error("type", "asof-join: recomputing the carried columns answered no value");
 
-    /* Reorder group-by output (eq keys first, then aggs) back to `template`'s
-     * column order so positional column concat stays valid next day. */
-    ray_t* out = ray_table_new(ncols);
-    if (!out || RAY_IS_ERR(out)) { ray_release(raw); return out ? out : ray_error("oom", NULL); }
-    for (int64_t c = 0; c < ncols; c++) {
-        int64_t nm = ray_table_col_name(template, c);
-        ray_t* col = ray_table_slot(raw, nm);
-        if (!col) { ray_release(raw); ray_release(out); return ray_error("schema", "asof carry: column %lld missing from group-last", (long long)nm); }
-        out = ray_table_add_col(out, nm, col);
-        if (!out || RAY_IS_ERR(out)) { ray_release(raw); return out ? out : ray_error("oom", NULL); }
+    /* One row number per key tuple, gathered ascending so the gather reads
+     * qtab in row order.  Each is a row of qtab (every group holds a row, so
+     * its last row number is not null) and no two groups share one, so a byte
+     * mark over qtab's rows and one sweep put them in order in O(nrows) —
+     * the group-by already read every row; a sort of one entry per key on
+     * every day costs more when keys are many. */
+    ray_t* rows = ray_table_col(raw, rn_name);
+    if (!rows || RAY_IS_ERR(rows) || rows->type != RAY_I64) {
+        ray_t* e = (rows && RAY_IS_ERR(rows)) ? rows : ray_error("schema", "asof carry: the row numbers are missing from group-last");
+        ray_release(raw);
+        return e;
+    }
+    int64_t ng = rows->len;
+    assert(ng <= nrows);
+    ray_t* idx_hdr = NULL;
+    /* ng + 1: the branchless sweep writes one slot past the last row kept */
+    int64_t* idx = (int64_t*)scratch_alloc(&idx_hdr, (size_t)(ng + 1) * sizeof(int64_t));
+    if (!idx) { ray_release(raw); return ray_error("oom", NULL); }
+    ray_t* mk_hdr = NULL;
+    uint8_t* mk = (uint8_t*)scratch_calloc(&mk_hdr, (size_t)(nrows ? nrows : 1));
+    if (!mk) { scratch_free(idx_hdr); ray_release(raw); return ray_error("oom", NULL); }
+    const int64_t* rv = (const int64_t*)ray_data(rows);
+    for (int64_t g = 0; g < ng; g++) {
+        assert(rv[g] >= 0 && rv[g] < nrows && !mk[rv[g]]);
+        mk[rv[g]] = 1;
     }
     ray_release(raw);
-    return out;
+    int64_t k = 0;
+    for (int64_t r = 0; r < nrows; r++) { idx[k] = r; k += mk[r]; }
+    scratch_free(mk_hdr);
+    assert(k == ng);
+    ray_t* out = ray_table_gather_rows(qtab, idx, ng);
+    scratch_free(idx_hdr);
+    return out ? out : ray_error("oom", NULL);
 }
 
 /* (asof-join [key1 key2 ... timeKey] leftTable rightTable)
@@ -108190,7 +108226,7 @@ static ray_t* asof_join_run(ray_t** args, int64_t n) {
             /* Sort the prevailing-quote view time-ascending.  The asof KERNEL
              * re-sorts its right input internally, so this does not change a
              * same-day match — but asof_carry_recompute derives the carry with a
-             * `(last col) by: eq` group-by, whose `last` picks each group's LAST
+             * `(last rownum) by: eq` group-by, which picks each group's LAST
              * ROW IN qtab ORDER.  That equals the latest-TIME quote only when
              * qtab is time-ascending per group; a day segment stored time-
              * UNSORTED would otherwise carry the wrong (last-stored) quote
@@ -108246,9 +108282,9 @@ static ray_t* asof_join_run(ray_t** args, int64_t n) {
                 if (!accum || RAY_IS_ERR(accum)) { err = accum; accum = NULL; if (qtab) ray_release(qtab); if (day_r_seg) ray_release(day_r_seg); break; }
             }
 
-            /* Refresh carry = group-last-by-eq(qtab) after a day that quoted.
-             * qtab holds (carry ∪ today's quotes) so a key that did NOT quote
-             * today keeps its carried row through the group-last. */
+            /* Refresh carry = each eq key's last ROW of qtab (whole, nulls
+             * included) after a day that quoted.  qtab holds (carry ∪ today's
+             * quotes) so a key that did NOT quote today keeps its carried row. */
             if (rseg >= 0) {
                 ray_t* nc = asof_carry_recompute(qtab, day_r_seg, eq_names, n_eq_c);
                 if (!nc || RAY_IS_ERR(nc)) { err = nc ? nc : ray_error("type", "asof-join: recomputing the carried columns answered no value"); if (qtab) ray_release(qtab); ray_release(day_r_seg); break; }
