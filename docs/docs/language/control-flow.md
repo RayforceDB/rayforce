@@ -266,6 +266,20 @@ parameter around the query holding `if`, `and` or `or` is that form too
   (below), where it runs once per group.
 - **Errors are raised.** A `raise`, a type error or an unknown name in an
   earlier form fails the query, as it would outside one.
+- **A global vector reads as it does alone.** In a `select` without `by:`
+  but with `where:`, an output that names a typed vector held by no column
+  and no local (a global, say) reads it as the same output without the `do`
+  does. Where that output reads it as a column (the output itself, the last
+  form of a `do`, an element-wise builtin's argument such as `(+ y A4)`),
+  one as long as the table is trimmed to the rows `where:` keeps and one of
+  another length, but 1, is the `length` error; an aggregate's argument
+  folds the kept rows of one as long as the table. With `A4` `[4 5 6 7]`
+  over four rows and `where: (!= x 2)`, `(do (sum x) A4)` gives `[4 6 7]`
+  and `(sum (do (sum x) A4))` 17, as `A4` and `(sum A4)` do. Elsewhere, as
+  `in`'s set, `at`, `reverse` or an aggregate's input of another length,
+  the vector is read whole, with or without the `do`. An `if` whose tests
+  give one value and whose arms read no row still gives the arm it takes
+  whole ([#3584](https://github.com/RayforceDB/rayforce/issues/3584)).
 - **A `do` of literals is its last form.** When every earlier form is a
   literal (an atom, a vector or a quoted form, no name and no call), a
   `select` or an `update` reads the `do` as its last form written alone,

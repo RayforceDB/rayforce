@@ -206,6 +206,48 @@ This is the rule the rest of the runtime already applies to key columns: `distin
 
 As-of join is the exception — its null keys never match. See its own [Null-key semantics](#null-key-semantics) section below.
 
+## Key types (equi-joins)
+
+The two columns of a key may differ in type. `inner-join`, `left-join`, `full-join`, `anti-join`, `semi-mask` and `anti-mask` then match the cells by value, as `==` pairs them, or raise `type`. The pair is checked once per key per join:
+
+| Left / right key types | Matched as |
+| --- | --- |
+| the same type | its own values |
+| two of U8, I16, I32, I64 | integers, by value |
+| an integer with TIMESTAMP or TIMESPAN, TIMESTAMP with TIMESPAN, and the other pairs not listed here (such as DATE with an integer, BOOL with an integer) | the stored number |
+| F32 or F64 with F32, F64, an integer or TIMESPAN | F64: both columns are converted to F64 |
+| TIME with TIMESTAMP or TIMESPAN | the instant: TIME milliseconds are converted to nanoseconds |
+| DATE with TIMESTAMP or TIME | the instant: a DATE meets a TIMESTAMP or TIME that is a whole number of days, and only the one of its own midnight |
+| SYM with any type but SYM (a LIST key included), F32 or F64 with BOOL, DATE, TIME or TIMESTAMP | a `type` error |
+
+An integer is converted to F64 as `==` converts it, so `9007199254740993` meets `9007199254740992.0`, and an F32 `1.1` does not meet an F64 `1.1`. A DATE meets the TIMESTAMP of its midnight; a DATE past the TIMESTAMP range (after 2262) meets none. A partition key of a partitioned table is checked by the type of its values. Nulls of the two types meet each other, as in [Null-key semantics](#null-key-semantics-equi-joins). Keys of one type, and pairs matched by the stored number, are used as they are; a converted pair takes one pass over each column it converts.
+
+```lisp
+(set L (table [k a] (list [1 2 3 5] [1 2 3 4])))
+(set R (table [k b] (list [1.0 3.0 4.0] [10 30 40])))
+(at (left-join [k] L R) 'b)   ; [10 0Nl 30 0Nl]
+(semi-mask [k] L R)           ; [true false true false]
+(inner-join [k] (table [k] (list ['a])) (table [k] (list [1])))
+; error: type
+```
+
+`full-join` keeps the left key column's type. A right-only key is stored in it by value when that type holds the value exactly, and the join raises `domain` when it does not: a right-only `2.5` or `1e300` cannot go into an I64 key column, `9007199254740993` into an F64 one, `5000000000` into an I32 one, `2` into a BOOL one, a null into a BOOL or U8 one, nor a TIMESTAMP at noon into a DATE column. A right-only DATE goes into a TIMESTAMP column as its midnight, and a null as a null:
+
+```lisp
+(at (full-join [k] L R) 'k)   ; [1 2 3 5 4]
+(full-join [k] L (table [k b] (list [2.5] [1])))
+; error: domain
+```
+
+To keep such keys, cast the left key column to the wider type before the join:
+
+```lisp
+(set L (table [k a] (list (as 'F64 (at L 'k)) (at L 'a))))
+(at (full-join [k] L (table [k b] (list [2.5] [1]))) 'k)   ; [1.0 2.0 3.0 5.0 2.5]
+```
+
+These pairs matched differently before (release 3.7.0 and earlier compared the raw stored numbers, or the left column's type alone): an integer or F32 key with an F64 key, a float with TIMESPAN, DATE or TIME with TIMESTAMP, TIME with TIMESPAN, and DATE with TIME (`2000.01.06` no longer meets the TIME `00:00:00.005`). To keep the old stored-number match, cast both key columns to I64 with `(as 'I64 ...)`. To see which rows the new rule pairs, convert in units: `as` keeps the stored number, so `(as 'TIMESTAMP (as 'TIME [1]))` is one nanosecond, while the join meets a TIME with the TIMESTAMP of the same milliseconds, `(as 'TIMESTAMP (* 1000000 (as 'I64 (as 'TIME [1]))))`.
+
 ## Row order
 
 Which rows a join returns is fixed; the order it returns them in is not, for
@@ -449,7 +491,7 @@ All join operations compile to the Rayforce execution DAG. The optimizer and exe
 3. **Execution** — Equi-joins use a radix-partitioned hash join: the build side is partitioned by hash, then each morsel from the probe side looks up matches in the corresponding partition. For inner joins on the radix-parallel path, the executor picks the build side at runtime using actual materialized row counts — whichever input has fewer rows becomes the build side, reducing hash-table memory and improving cache utilisation. This selection is most effective when the larger side has many rows per key (e.g. a fact table joining a small dimension); on near-unique keys the benefit is small. LEFT, FULL, and ANTI joins always build on the right because their semantics require preserving every left row. The small-input (chained) path also always builds on the right. During the per-partition build the executor monitors per-key duplicate counts; if any single key exceeds a threshold it abandons the radix attempt and re-runs the whole join through the chained hash table, which is O(n) regardless of duplication. This ensures that no join — INNER, LEFT, or FULL — degrades to quadratic cost when the build side contains a heavily-duplicated key. It complements build-side selection (which handles INNER joins by choosing the smaller side) by covering LEFT and FULL joins, which cannot swap sides, and any INNER case where the forced-build side happens to be skewed. Output row order is partition- and thread-dependent on the radix-parallel path and differs from the chained path; see [Row order](#row-order) for what each join kind guarantees. On the small-input (chained) path, an inner or left join whose left side is more than twice the size of the right first builds a bitmap of the right side's values for its symbol and integer key columns (a column gets none when its right-side values span more than 2^24, when that span is more than 64 times the left row count, or when it pairs a symbol key with a non-symbol one). The executor tests a sample of 1024 left rows and keeps only the bitmaps that reject enough of them, up to four, most selective first. A left row whose value on a kept column appears nowhere on the right cannot match, so it is not hashed: an inner join drops it, and a left join emits it with null right-side columns. This works for any number of key columns. For `(inner-join [venue instrument] big small)` with a few books in `small`, the sample usually keeps `instrument` alone, since `venue` rejects nothing more after it. The cost becomes a bit test per left row plus hashing only for the rows whose instrument occurs in `small`. A join where most left rows match keeps no bitmap and pays almost nothing extra: only the bitmap build over the right side and the sample. Null keys are unaffected and still match each other. `semi-mask` and `anti-mask` run the same probe on the chained hash table built over the right side, with the same bitmap rule, at any right-side size; the probe is split across workers, and each left row writes its own byte of the mask instead of a row pair. When a key column of the left side carries an [`.idx.hash`](indexes.md#routing-table) index and the right side names few of its values, an inner join, `semi-mask` and `anti-mask` take the left rows from the index instead of passing over all of them: the index's rows for the values the right side holds on that column (rows an append added included), in row order, then the same hash, probe and whole-key equality, so the result and its row order are those of the scan. The index is used only when it is the cheaper path: when 32 × the right side's rows + r × the candidate rows stays below the left side's rows, r being 32 for an inner join and 8 for a mask (a mask probes each candidate once, a join twice), since each right row costs a lookup in the index and each candidate a gathered, checked row. It is decided in two steps. The first costs nothing: from sizes and the index's own row and group counts it declines a right side with a row for every 2048 left rows or more, and applies the rule to the candidates the index's mean rows per value predicts, so a join declined there looks up nothing. Only then are the chosen column's right values counted exactly from the index, before any row is read, stopping as soon as the count breaks the rule. A skewed index, whose mean underrates a heavy group, can be declined there, after at most one lookup per right key. Among several indexed key columns the one with the fewest predicted rows is used, so `(inner-join [venue instrument] big small)` with `instrument` indexed and a few books in `small` reads only those books' rows of `big`. A left, full or anti join keeps every left row and never uses it; nor does a float, string or guid key, a numeric left key column that may hold nulls, a symbol right key column holding the null, or an inner join whose right side is over 65536 rows (the radix path; the masks have no such cutoff). As-of and window joins use sorted merge with binary search on the temporal column — the as-of executor skips the per-join sort when the inputs carry the `sorted` / `parted` [attributes](attributes.md) described above.
 
 !!! note "Performance note"
-    Join key columns may be symbol (`RAY_SYM`), numeric or string (`RAY_STR`); a string key must be paired with a string key on the other side. Symbol columns are dictionary-encoded integers and join fastest. A string key is hashed and compared by its bytes and gets no bitmap prefilter, so converting it to a symbol (`(as 'sym col)`) pays off when the same column is joined repeatedly.
+    Join key columns may be symbol (`RAY_SYM`), numeric, temporal or string (`RAY_STR`); a string key must be paired with a string key on the other side, and a symbol key with a symbol key (see [Key types](#key-types-equi-joins) for the other pairs). Symbol columns are dictionary-encoded integers and join fastest. A string key is hashed and compared by its bytes and gets no bitmap prefilter, so converting it to a symbol (`(as 'sym col)`) pays off when the same column is joined repeatedly.
 
 ### Parallel probe floor
 

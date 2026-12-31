@@ -123,7 +123,12 @@ parameter to a helper. This holds for a column whose whole name is dotted:
 over a table with a column `my.X`, `my.X` is that column, bare and in an
 aggregate, with `by:` or without, also beside a column `my` and when a global
 dict `my` has a member `X`; `(set myX my.X)` before the query keeps the member
-at hand as `myX`. An accessor still comes first: with a date column `d`, `d.dd`
+at hand as `myX`. The column `my.X` hides only that name. With no column or
+local named `my`, `my` still reads the global dict, `my.Y` reads its other
+member, and `(at my 'X)` reads the dict's own `X`, including in grouped
+`select` and `update` outputs
+([#3522](https://github.com/RayforceDB/rayforce/issues/3522)).
+An accessor still comes first: with a date column `d`, `d.dd`
 is the day, also beside a column named `d.dd`
 ([#3132](https://github.com/RayforceDB/rayforce/issues/3132)).
 A local parameter or `let` named like a column hides

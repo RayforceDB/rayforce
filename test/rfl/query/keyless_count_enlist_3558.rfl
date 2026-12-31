@@ -1,0 +1,76 @@
+;; @also-unfused
+;; #3558. A keyless count of an enlist whose arguments are row-wise
+;; expressions of a column, computed or several, counts the kept rows
+;; beside a literal, as it does alone.  The lone answer is the reference.
+(set t (table [g v w] (list [1 1 2 2] [1 2 3 4] [5 6 7 8])))
+(set P (fn [x] (+ x 1)))
+
+(at (select {s: (count (enlist (+ v 1))) from: t}) 's) -- [4]
+(at (select {s: (count (enlist (+ v 1))) k: 7 from: t}) 's) -- [4]
+(at (select {k: 7 s: (count (enlist (+ v 1))) from: t}) 's) -- [4]
+(at (select {s: (count (enlist (+ v 1))) k: 7 from: t where: (> v 2)}) 's) -- [2]
+(at (select {s: (count (enlist (+ v 1))) k: 7 from: (take t 0)}) 's) -- [0]
+(at (select {s: (count (enlist (+ v 1))) k: 7 m: (sum v) from: t}) 's) -- [4]
+
+(at (select {s: (count (enlist v w)) from: t}) 's) -- [4]
+(at (select {s: (count (enlist v w)) k: 7 from: t}) 's) -- [4]
+(at (select {s: (count (enlist v w)) k: 7 from: t where: (> v 2)}) 's) -- [2]
+(at (select {s: (count (enlist v w)) k: 7 from: (take t 0)}) 's) -- [0]
+
+(at (select {s: (count (enlist v 1)) from: t}) 's) -- [4]
+(at (select {s: (count (enlist v 1)) k: 7 from: t}) 's) -- [4]
+(at (select {s: (count (enlist v 1)) k: 7 from: t where: (> v 2)}) 's) -- [2]
+(at (select {s: (count (enlist v 1)) k: 7 from: (take t 0)}) 's) -- [0]
+
+(at (select {s: (count (enlist (enlist (+ v 1)))) from: t}) 's) -- [4]
+(at (select {s: (count (enlist (enlist (+ v 1)))) k: 7 from: t}) 's) -- [4]
+(at (select {s: (count (enlist (enlist (+ v 1)))) k: 7 from: t where: (> v 2)}) 's) -- [2]
+(at (select {s: (count (enlist (enlist (+ v 1)))) k: 7 from: (take t 0)}) 's) -- [0]
+
+(at (select {s: (count (enlist (enlist v w))) k: 7 from: t}) 's) -- [4]
+(at (select {s: (count (enlist (+ v 1) (* w 2))) k: 7 from: t}) 's) -- [4]
+(at (select {s: (count (enlist (P v))) k: 7 from: t}) 's) -- [4]
+
+;; Forms whose answer alone and beside k: 7 already match keep it.
+(at (select {s: (count (enlist (at v 0))) from: t}) 's) -- [1]
+(at (select {s: (count (enlist (at v 0))) k: 7 from: t}) 's) -- [1]
+(at (select {s: (count (enlist (at v 0) w)) from: t}) 's) -- [2]
+(at (select {s: (count (enlist (at v 0) w)) k: 7 from: t}) 's) -- [2]
+(at (select {s: (count (enlist (til 3))) from: t}) 's) -- [1]
+(at (select {s: (count (enlist (til 3))) k: 7 from: t}) 's) -- [1]
+(at (select {s: (count (enlist 1 2)) k: 7 from: t}) 's) -- [2]
+(at (select {s: (count (enlist (fold + v))) k: 7 from: t}) 's) -- [1]
+
+;; An argument is still evaluated, once: its error stays.
+(select {s: (count (enlist (+ v [1 2]))) k: 7 from: t}) !- length
+(select {s: (count (enlist (+ v 'a))) from: t}) !- type
+(select {s: (count (enlist (+ v 'a))) k: 7 from: t}) !- type
+(select {s: (count (enlist v (+ w 'a))) k: 7 from: t}) !- type
+(select {s: (count (enlist (enlist (+ v 'a)))) k: 7 from: t}) !- type
+
+;; An aggregate argument keeps its one value.
+(at (select {s: (count (enlist (enlist (sum v)))) k: 7 from: t}) 's) -- [1]
+(at (select {s: (count (enlist (+ v (sum v)))) k: 7 from: t}) 's) -- [1]
+
+;; A name of an earlier output, a local, a column beside, by: and update:
+;; as before.
+(at (select {v: 7 s: (count (enlist (+ v 1))) from: t}) 's) -- [1]
+(do (let v 7) (at (select {s: (count (enlist (+ v 1))) k: 7 from: t}) 's)) -- [1]
+(at (select {s: (count (enlist (+ v 1))) x: v from: t}) 's) -- [1 1 1 1]
+(at (select {s: (count (enlist v w)) x: v from: t}) 's) -- [2 2 2 2]
+(at (select {x: v s: (count (enlist v w)) k: 7 from: t}) 's) -- [2 2 2 2]
+(at (select {s: (count (enlist (+ v 1))) k: 7 by: g from: t}) 's) -- [2 2]
+(at (update {s: (count (enlist (+ v 1))) k: 7 from: t}) 's) -- [1 1 1 1]
+(at (update {s: (count (enlist v w)) from: t}) 's) -- [2 2 2 2]
+(set Q (parse "(enlist (+ v 1))"))
+(at (select {s: (count (eval Q)) k: 7 from: t}) 's) -- [1]
+
+;; A helper with an effect keeps its route, its answer and its calls.
+(set n 0)
+(set F (fn [x] (set n (+ n 1)) (+ x 1)))
+(at (select {s: (count (enlist (F v))) from: t}) 's) -- [4]
+n -- 1
+(at (select {s: (count (enlist (F v))) k: 7 from: t}) 's) -- [4]
+n -- 2
+(at (select {s: (count (enlist (F v) w)) k: 7 from: t}) 's) -- [4]
+n -- 3

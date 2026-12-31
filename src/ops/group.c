@@ -12565,8 +12565,10 @@ static void sc_unit_run(const sc_chunk_ctx_t* cc, uint32_t wid, const sc_unit_t*
  * it clamps to its ring (beyond RAY_POOL_MAX_TASKS tasks, or a ring that
  * cannot grow), so nothing here depends on the cut: a chunk is decided alike
  * by every task holding part of it and folded by the one holding its first
- * row, and a vector answers from statistics only inside one task. */
-static void scalar_chunk_fn(void* ctx, uint32_t wid, int64_t start, int64_t end) {
+ * row, and a vector answers from statistics only inside one task.  Out of
+ * line: inlined into scalar_red_chunk_fn, its view (21 KB) was on the stack
+ * of every keyless reduction, one over plain vectors included (#3496). */
+static __attribute__((noinline)) void scalar_chunk_fn(void* ctx, uint32_t wid, int64_t start, int64_t end) {
     const sc_chunk_ctx_t* cc = (const sc_chunk_ctx_t*)ctx;
     ray_enc_vview_t vv;                                 /* one view, on this task's stack */
     for (int64_t ch = start / RAY_ENC_CHUNK; ch * RAY_ENC_CHUNK < end; ch++) {
@@ -16238,22 +16240,48 @@ static __attribute__((noinline)) ray_t* group_count_args(ray_graph_t* g, ray_op_
     return NULL;
 }
 
-/* The stack a keyed group must find at exec_group, on a stack that is not
- * ample: what reaches exec_group_v2_run's own check (agg_stack_need, from
+/* The stack a group must find at exec_group, on a stack that is not ample.
+ * Keyed: what reaches exec_group_v2_run's own check (agg_stack_need, from
  * 72 KB), and the limit error built there, fit in it, so it refuses no group
- * that answers.  A keyless group is not asked: it answers in less (#3489). */
+ * that answers (#3489); a computed key or input first names its columns
+ * (sym_intern_new, 9 KB, under exec_group_run's frame): 21 KB measured on
+ * x86-64 (#3496).  Keyless: the whole reduction, which has no check of its
+ * own below: the result's names, and over a stored input
+ * scalar_chunk_fn's encoded view (21 KB), more again when a selection walks
+ * it.  The deepest measured on x86-64 from exec_group's caller, KB, clang /
+ * gcc: 19 / 16, 31 / 28 over a stored input, 36 / 33 with a selection too
+ * (#3496).  An expression the group evaluates has its own check
+ * (expr_eval_full). */
 #if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
-enum { GROUP_KEYED_ROOM = 32 << 10 };
+enum { GROUP_KEYED_ROOM = 56 << 10, GROUP_KEYLESS_ROOM = 48 << 10,
+       GROUP_KEYLESS_STAGED_ROOM = 72 << 10, GROUP_KEYLESS_STAGED_SEL_ROOM = 80 << 10 };
+#elif defined(__clang__)
+enum { GROUP_KEYED_ROOM = 28 << 10, GROUP_KEYLESS_ROOM = 24 << 10,
+       GROUP_KEYLESS_STAGED_ROOM = 36 << 10, GROUP_KEYLESS_STAGED_SEL_ROOM = 40 << 10 };
 #else
-enum { GROUP_KEYED_ROOM = 16 << 10 };
+enum { GROUP_KEYED_ROOM = 28 << 10, GROUP_KEYLESS_ROOM = 20 << 10,
+       GROUP_KEYLESS_STAGED_ROOM = 32 << 10, GROUP_KEYLESS_STAGED_SEL_ROOM = 36 << 10 };
 #endif
+
+/* The room a keyless group needs here: whether an input is stored. */
+static size_t group_keyless_room(ray_graph_t* g, const ray_op_ext_t* ext, ray_t* tbl) {
+    for (uint32_t a = 0; tbl && a < ext->n_aggs; a++) {
+        ray_op_ext_t* ie = find_ext(g, ext->agg_ins[a]);
+        ray_col_meta_t m;
+        if (ie && ie->base.opcode == OP_SCAN && ray_table_col_meta(tbl, ie->sym, &m) && m.enc)
+            return g->selection ? GROUP_KEYLESS_STAGED_SEL_ROOM : GROUP_KEYLESS_STAGED_ROOM;
+    }
+    return GROUP_KEYLESS_ROOM;
+}
 
 ray_t* exec_group(ray_graph_t* g, ray_op_t* op, ray_t* tbl, int64_t group_limit) {
     uint32_t gid = op->id;
-    if (RAY_UNLIKELY(!ray_stack_ample()) && !ray_stack_has(GROUP_KEYED_ROOM)) {
+    if (RAY_UNLIKELY(!ray_stack_ample())) {
         ray_op_ext_t* ext = find_ext(g, gid);
-        if (ext && ext->n_keys)
+        if (ext && ext->n_keys && !ray_stack_has(GROUP_KEYED_ROOM))
             return ray_error("limit", "group: too little of this thread's stack is left to group by keys");
+        if (ext && !ext->n_keys && !ray_stack_has(group_keyless_room(g, ext, tbl)))
+            return ray_error("limit", "group: too little of this thread's stack is left to reduce without keys");
     }
     /* once a graph, over the rows themselves: a parted table comes back here
      * a partition at a time, and a group made while one runs has the same

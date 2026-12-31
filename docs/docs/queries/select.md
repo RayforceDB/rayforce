@@ -145,10 +145,19 @@ vector, inline as `(+ (sum a) 1)` or `(+ (count a) (sum x))` or named as
 row, as a bare `(sum a)` gives, with or without `where:`
 ([#2793](https://github.com/RayforceDB/rayforce/issues/2793)). Arithmetic
 on the vector itself, `(+ a 1)`, or with another vector, `(+ (sum a) [1 2 3])`,
-can produce rows instead. So can a head that is not elementwise arithmetic,
-as in `(if (> (sum a) 3) 1 0)` or `(as 'F64 (sum a))`, and a select with a
-constant output such as `k: 5` beside the vector; under a `where:` such a
-select also reads `a` as the kept row's vector spread over its items. A
+produces rows instead, and `a` is then its cell on each of those rows. A
+head that is not elementwise arithmetic, as in `(if (> (sum a) 3) 1 0)` or
+`(as 'F64 (sum a))`, and a constant output such as `k: 5` read no rows:
+beside them `a` is still one cell, with or without `where:`. Beside an
+output that reads the rows, `a` is the cell on every row, whatever its
+length: `(select {c: v q: (first l) from: tl})` with `v` `[1 2 3 4]` and a
+first cell `[1 2 3]` is a `LIST` column holding `[1 2 3]` on each of the
+four rows, and `(last l)` with the cell `[7]` holds `[7]`, not `7`; a cell
+that is an atom, a string included, is that atom on each row. Earlier
+versions read the cell as the rows, which raised `ragged columns` when its
+length differed from the row count; `(raze (first l))` still gives those
+rows, beside `c: v` as beside `k: 7`, and raises `length` when the cell's
+length differs from the row count. A
 parameter or a `let` holding an atom, `z` in `(+ (count a) z)`, is one
 value as the literal `3` is; one holding a vector gives rows. Inside a
 function, an output named like a parameter or a `let`, `r: (+ (sum a) 1)`
@@ -595,7 +604,21 @@ arm (a literal or a name holding a vector) as long as neither one row nor the
 rows raises `length` when a row takes it, so
 `(select {n: (if (> v 1) [1 2] 0) from: T})` over a five-row `T` raises
 rather than returning two rows, while an arm no row takes plays no part
-([conditionals](../language/control-flow.md#conditionals-if)). When the
+([conditionals](../language/control-flow.md#conditionals-if)). An arm that
+calls `raise` gives no value, so it counts as neither a value nor a type:
+beside it a vector as long as the table, in an arm built from columns,
+literals, globals and elementwise builtins, is still read as the rows, in a
+`select` and an `update` alike, nested `if`s included. With `w` = `[1 2 3]`,
+`v` = `[1 2 3]` and `N` = `4`, `(if (> w 9) (raise "x") (+ v N))` gives
+`[5 6 7]`, as `(if (> w 9) 0 (+ v N))` does; a row that takes the arm raises
+`domain` `"x"`, and an arm no row takes is never run. Until 2026-12 each row
+read `v` whole, and the column was three `[5 6 7]` lists; with the condition
+`(> v 9)` the `select` raised the arm no row takes. A `raise` rebound to a
+function of your own is an ordinary call, and an `if` whose arms all raise
+answers as before. A `raise` whose message reads a column raises the
+message of the row that took it; in an `update` such an `if` keeps its
+earlier reading, each row then reading a vector arm whole
+([#3619](https://github.com/RayforceDB/rayforce/issues/3619)). When the
 condition is one value and the arm it takes is one value, an arm it does
 not take plays no part either if that arm is built only from literals,
 globals and elementwise builtins over them, written in the query or in a
@@ -3283,6 +3306,25 @@ beside another aggregate, such a chain is counted from the kept rows
 without building a list for each row, as a single `enlist` is
 ([#3549](https://github.com/RayforceDB/rayforce/issues/3549)).
 
+**Migration for computed and several-argument `enlist` counts ([#3558](https://github.com/RayforceDB/rayforce/issues/3558)).**
+In a keyless `select`, the count of an `enlist` whose arguments read the
+rows, computed or several, now counts the kept rows beside a literal too,
+as it already did alone. With `v` = `[1 2 3 4]` and `w` = `[5 6 7 8]`,
+beside `k: 7`, `(count (enlist (+ v 1)))` and
+`(count (enlist (enlist (+ v 1))))` used to give `1`, and
+`(count (enlist v w))` and `(count (enlist v 1))` used to give `2`; each
+now gives `4`, `2` with `where: (> v 2)`, and `0` over no rows. A pure
+helper written into the argument, such as `(P v)` with `P` =
+`(fn [x] (+ x 1))`, counts the same way. The argument is still evaluated
+once, so `(count (enlist (+ v [1 2])))` still raises `length`. These keep
+their answers: an argument that reads no row or reads a column whole,
+`(count (enlist (til 3)))` and `(count (enlist (at v 0)))` (`1`),
+`(count (enlist (at v 0) w))` (`2`); one holding an aggregate,
+`(count (enlist (enlist (sum v))))` and `(count (enlist (+ v (sum v))))`
+(`1`); one calling a helper with an effect; and the count beside a column,
+under `by:`, or in an `update`. For the former answer, count the list
+whole: `(count (list (+ v 1)))` is `1` and `(count (list v w))` is `2`.
+
 An argument that reads no column follows one of two rules, depending on
 whether it is written as a value or computed.
 
@@ -5420,6 +5462,51 @@ directly (`11`, one call); for a call per kept row on that row's value,
 write `(prod (map E v))` (`120`, four calls); to keep the old empty-input
 answer of `min` and the others, test `(count v)` first.
 
+**BREAKING CHANGE (#3548).** A named, noncapturing helper whose arguments
+read no row follows the same rule
+([#3548](https://github.com/RayforceDB/rayforce/issues/3548)). Each argument
+is a literal, a global holding an atom or a vector, or arithmetic of them such
+as `(+ 1 0)`. The helper's body runs no other helper and names no column
+except through a parameter of the same name. In a keyless `select`,
+`(sum (bump 1))` with `bump` returning its argument calls `bump` once, even
+over no rows, and its value stands for every kept row. Over `v = [1 2 3 4]`
+it gives `4`, `(prod (bump 5))` gives `625` and `(count (bump 1))` gives `4`,
+each with one call, alone, beside `k: 7` and under arithmetic such as
+`(sum (+ 1 (bump 1)))` (`8`). The same holds for `(bump (+ 1 0))`, and for a
+helper `(fn [v] ...)` whose parameter hides the column `v`. Over no rows
+`(sum (bump 1))` gives `0` after one call, as `(sum (E))` does. The value is
+admitted as above: `(sum (bump 'a))` raises `type` after one call, and
+`(min (bump 3))` gives `3` even over no rows. A returned vector is summed as
+it stands: a helper returning `[2 3]` gives `5` after one call, and
+`(sum (bump [1 2]))` gives `3`; alone, both raised `type` after four calls.
+Previously, alone, the helper ran once per kept row (four calls, none over no
+rows), and beside `k: 7` its one value was aggregated once (`1`, `5` and
+`1`). A helper given a column, a vector as long as the rows the query reads
+(the kept rows: under `where: (> v 2)`, `[1 2]` is read row by row and keeps
+its former answers, while `[1 2 3 4]` is one value), another helper's call, an
+effect, quoted data or a lambda keeps its former route. So does a helper
+written in place, and one whose body reads a column or runs another helper.
+
+Inside an `enlist` that builds one cell per kept row, such a helper runs once
+per kept row, beside another output as alone:
+`(sum (+ (sum v) (sum (enlist (bump 1)))))` gives `14` with four calls, and
+`0` with no call over no rows, alone or beside `k: 7`. Beside `k: 7` it gave
+`11` (`1` over no rows) with one call. Under `where: (> v 2)`, with a nullary
+helper returning its call number, the same shape gives `10` after two calls
+(`7` and the cells `1` and `2`), where beside `k: 7` it gave `8` after one. A
+pure helper there, such as `id` returning its argument, is summed in bulk as
+its expansion is.
+
+To keep the old answers, call the helper once outside the query with
+`(set val (bump 1))` and replace the whole output with it.
+`(select {r: (sum (enlist val)) k: 7 from: t})` gives the old `1` on populated
+and empty input. For the enlist shape,
+`(select {r: (+ (sum v) val) k: 7 from: t})` gives the old `11`, and `1` over
+no rows. Keep no outer `sum` around it: `(sum (+ (sum v) val))` gives `44`.
+For one call per kept row, map the helper over the column:
+`(select {r: (sum (map (fn [x] (bump 1)) v)) k: 7 from: t})` gives `4` with
+four calls, and `0` with no call over no rows.
+
 Arithmetic **inside** a keyless `sum` follows the same rule when it combines
 such calls with atom constants, globals holding atoms or plain reductions
 ([#3375](https://github.com/RayforceDB/rayforce/issues/3375)).
@@ -5567,7 +5654,11 @@ reads its argument outside an aggregate, such as `(fn [y] (+ y (sum y)))`,
 or only reads it, such as `(fn [y] (+ y 1))`, reads the row; a helper
 called with no arguments, a parameter or `let` of the query's caller
 that holds a lambda, and a column of the name are not read through. Each
-of these keeps the route it had.
+of these keeps the route it had, except that a call that only reads the
+row, given to a helper left as a call, now runs that outer helper once
+over the kept rows, as beside `k: 7`: `(sum (E2 (gr v) v))` with `gr`
+written `(fn [y] (+ y 1))` gives `24` after one call of `E2`, where it
+made four ([#3621](https://github.com/RayforceDB/rayforce/issues/3621)).
 
 **Migration for a helper given an inlined aggregate ([#3373](https://github.com/RayforceDB/rayforce/issues/3373)).**
 Until 2026-12, alone in a keyless `select`, such a call ran once per kept
@@ -5706,11 +5797,15 @@ and its uses, for example to `other` in
 A helper the planner leaves as a call (one with an effect, or with
 statements it does not open), held by a global, by a local such as a
 function's parameter, or written as a `fn` in the call, whose arguments only
-read the rows, with no aggregate, helper call, effect or vector literal in
-them, runs once over the kept columns in a keyless `select`, alone, beside a
-literal or a column and under arithmetic (`+`, `-`, `*`, `/`, `neg`, `abs`
-and their kin, not inside an `if`) alike
+read the rows, with no aggregate, effect or vector literal in them, runs
+once over the kept columns in a keyless `select`, alone, beside a literal or
+a column and under arithmetic (`+`, `-`, `*`, `/`, `neg`, `abs` and their
+kin, not inside an `if`) alike
 ([#3365](https://github.com/RayforceDB/rayforce/issues/3365)).
+An argument may itself be such a helper's call, its own arguments read the
+same way, however deep: each helper then runs once over the kept rows
+([#3621](https://github.com/RayforceDB/rayforce/issues/3621)). A helper
+whose body aggregates, used as an argument, keeps its own route.
 This holds for `sum`, `prod`, `count`, `avg`, `med`, `min`, `max`, `var`
 and `stddev`. A vector it returns is reduced as it stands. An atom it returns
 stands for every kept row, as a pure helper's does (below). An atom the
@@ -5732,6 +5827,25 @@ ran once, and its atom counted only once (`1`, and `(count (ST v))` with
 `ST` giving `"ab"` counted the text's `2`). To keep one call per row, map
 the helper explicitly: `(sum (map E1 v))` is `20` after four calls, and
 `(sum (map F v))` is `10`, on every route.
+With `n` starting at `0`, `g` written `(fn [x] (+ x n))`, `h4` written
+`(fn [x] (set n (+ n 1)) (set z x) x)` and `k` = `[1 1 2 2]`,
+`(avg (h4 (g k)))` is `1.5` and `(sum (h4 (g k)))` is `6`, after one call
+of `h4`. A `where: (> k 1)` gives `4` for the `sum`, still after one call.
+`(avg (h4 (h4 k)))` calls `h4` twice, as the direct
+`(avg (h4 (h4 [1 1 2 2])))` does.
+
+**Migration for a helper given another helper's call ([#3621](https://github.com/RayforceDB/rayforce/issues/3621)).**
+Until 2026-12, when such a call was the only output, the outer helper ran
+once per kept row. Answers change: `(avg (h4 (g k)))` gave `3.0` after
+four calls, `(sum (h4 (g k)))` gave `12`, and the `where: (> k 1)` sum
+gave `5` after two calls. Call counts change even where the answer does
+not: with `E2` written `(fn [x y] (do (set n (+ n 1)) (+ x y)))` and `gr`
+written `(fn [y] (+ y 1))`, `(sum (E2 (gr v) v))` over `v` = `[1 2 3 4]`
+is still `24`, now after one call of `E2` instead of four. Beside
+`k: 7` the answers and counts were already the new ones. To keep one call
+per row, map a function over the column that makes both calls for one
+cell: `(sum (map (fn [x] (h4 (g x))) k))` gives `12` after four calls of
+`h4`, alone and beside `k: 7`.
 
 The same holds when the aggregate is an operand of arithmetic that keeps a
 value per row, such as `(+ v (prod (K v)))`
@@ -6594,6 +6708,11 @@ that includes the key, for example `sort key 'zz' is not available to this SELEC
 (select {b: a from: t asc: b})         ; the output b: [1 2 3]
 (select {c: a from: t asc: b})         ; the source b: c is [3 2 1]
 ```
+
+With `by:`, `desc: r take: 2` returns the two groups with the largest
+values of `r`, even when `r` is computed after grouping, as in
+`r: (sum (eval VC))`. With `asc: r`, it returns the two smallest.
+The position of `r` among the outputs does not affect the ranking.
 
 The sort is stable: rows that tie on every sort key keep the order in which
 they first appear in the source, and in a grouped select the group whose first

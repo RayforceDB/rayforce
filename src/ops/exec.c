@@ -5196,6 +5196,17 @@ static int zp_decide(const zp_conj_t* c, int64_t mn, int64_t mx, bool has_mm, in
     return zone_cmp_core(mn, mx, has_mm, nn > 0, all_null, c->op, c->key_i);
 }
 
+/* The stack exec_filter_chain_prune takes, on a stack that is not ample:
+ * its frame (the conjuncts, 10 KB) and ray_expr_subset_invariant's (its
+ * proof's node states, 8 KB), measured in optimised builds on x86-64
+ * (#3496).  With less the chain is not pruned: its filters read every row,
+ * the same answer. */
+#if defined(RAY_STACK_SANITIZED) || !defined(__OPTIMIZE__)
+enum { FILTER_PRUNE_ROOM = 48 << 10 };
+#else
+enum { FILTER_PRUNE_ROOM = 24 << 10 };
+#endif
+
 /* The chain under `top` (its outermost filter) prunes its rows: installs
  * g->selection (NULL return), or leaves it NULL (no pruning); an owned
  * error otherwise. */
@@ -5708,8 +5719,9 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
 
             /* The outermost filter of a chain prunes the chain's rows from
              * its conjuncts' chunk statistics (generation 2) before the
-             * first one runs. */
-            if (tl_filter_depth == 1 && !g->selection) {
+             * first one runs, when the stack holds it. */
+            if (tl_filter_depth == 1 && !g->selection &&
+                (RAY_LIKELY(ray_stack_ample()) || ray_stack_has(FILTER_PRUNE_ROOM))) {
                 ray_t* perr = exec_filter_chain_prune(g, op);
                 if (perr) return perr;
             }
@@ -7379,8 +7391,17 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                      * below only if another column carries the input's
                      * rows.  Broadcast here, it posed as such a column and
                      * widened the scalars beside it (#698). */
-                    if (vec->type < 0) {
-                        ray_t* col = ray_enlist_fn(&vec, 1);
+                    /* A collection picked by first/last (a LIST column's
+                     * cell) is one value too: one LIST cell, repeated
+                     * like a scalar.  Read as a column it set the rows:
+                     * a ragged error, or the cell spread (#3597).  A
+                     * nested output's reduction gives rows on purpose. */
+                    bool cell = vec->type >= 0 &&
+                                (col_op->opcode == OP_FIRST || col_op->opcode == OP_LAST) &&
+                                !OP_NESTED_SPREAD(col_op);
+                    if (vec->type < 0 || RAY_UNLIKELY(cell)) {
+                        ray_t* col = cell ? ray_list_append_take(ray_list_new(1), vec)
+                                          : ray_enlist_fn(&vec, 1);
                         ray_release(vec);
                         vec = col;
                         if (!vec || RAY_IS_ERR(vec)) {

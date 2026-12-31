@@ -1,0 +1,59 @@
+;; #3623: in an update, an `if` inside a lambda written in place as the
+;; function of map or pmap of one collection, or of fold, tests the
+;; elements handed to it, one call each: the call reads the column whole,
+;; as the select, a named helper and the direct call do.  Read row by row,
+;; map and fold were handed each row's atom cell and raised "vec arg must
+;; be a list".
+(set u4 (table [k v w] (list [1 1 2 2] [1 2 3 4] [2 2 2 2])))
+(set M 6)
+(set h (fn [x] (if (> x 2) 10 x)))
+
+;; the issue's forms: keyless, under by:, pmap, and under where:
+(at (update {r: (map (fn [x] (if (> x 2) 10 x)) v) from: u4}) 'r) -- [1 2 10 10]
+(at (update {r: (map (fn [x] (if (> x 2) 10 x)) v) from: u4 by: k}) 'r) -- [1 2 10 10]
+(at (update {r: (pmap (fn [x] (if (> x 2) 10 x)) v) from: u4}) 'r) -- [1 2 10 10]
+(at (update {r: (map (fn [x] (if (> x 2) 10 x)) v) from: u4 where: (> v 1)}) 'r) -- [0Nl 2 10 10]
+;; as the named helper and the direct call
+(at (update {r: (map h v) from: u4 by: k}) 'r) -- [1 2 10 10]
+(map (fn [x] (if (> x 2) 10 x)) [1 2 3 4]) -- [1 2 10 10]
+
+;; a global in an arm, and an effect in the lambda's body
+(at (update {r: (map (fn [x] (if (> x 2) (+ x M) x)) v) from: u4 by: k}) 'r) -- [1 2 9 10]
+(at (update {r: (map (fn [x] (do (set Q 1) (if (> x 2) 10 x))) v) from: u4 by: k}) 'r) -- [1 2 10 10]
+(at (update {r: (map (fn [x] (do (set Q 1) (if (> x 2) 10 x))) v) from: u4}) 'r) -- [1 2 10 10]
+;; the effect runs once an element, the rows where: keeps
+(set N 0)
+(do (update {r: (map (fn [x] (do (set N (+ N 1)) (if (> x 2) 10 x))) v) from: u4}) N) -- 4
+(set N 0)
+(do (update {r: (map (fn [x] (do (set N (+ N 1)) (if (> x 2) 10 x))) v) from: u4 where: (> v 1)}) N) -- 3
+
+;; fold, with and without its initial value
+(at (update {r: (fold (fn [a x] (if (> x 2) a x)) 0 v) from: u4}) 'r) -- [2 2 2 2]
+(at (update {r: (fold (fn [a x] (if (> x 2) a x)) v) from: u4 by: k}) 'r) -- [2 2 3 3]
+
+;; a computed collection, a lambda reading another column whole, and an
+;; arm a row takes, which raises as the select does
+(at (update {r: (map (fn [x] (if (> x 2) 10 x)) (+ v 0)) from: u4}) 'r) -- [1 2 10 10]
+(at (update {r: (map (fn [x] (if (> x w) 10 x)) v) from: u4}) 'r) -- (at (select {r: (map (fn [x] (if (> x w) 10 x)) v) from: u4}) 'r)
+(at (update {r: (map (fn [x] (if (> x 2) (raise "y") x)) v) from: u4}) 'r) !- domain
+(at (update {r: (map (fn [x] (if (> x 9) (raise "y") x)) v) from: u4}) 'r) -- [1 2 3 4]
+
+;; in a helper's argument, under a helper's test, and in the arm of a
+;; select's aggregate of a one-value `if` with an effect: the arm the test
+;; takes, its effect run once, as with the named helper
+(set A (fn [x] (sum (+ x x))))
+(set lt (fn [y] (let m (max y)) (> m 3)))
+(at (update {r: (A (if (> (count v) 9) (raise "x") (map (fn [x] (if (> x 2) 10 x)) v))) from: u4}) 'r) -- [46 46 46 46]
+(at (update {r: (A (if (> (count v) 9) (raise "x") (map (fn [x] (if (> x 2) 10 x)) v))) from: u4 by: k}) 'r) -- [6 6 40 40]
+(at (update {r: (if (lt v) (map (fn [x] (if (> x 2) 10 x)) v) 0) from: u4}) 'r) -- [1 2 10 10]
+(at (select {r: (if (lt v) (map (fn [x] (if (> x 2) 10 x)) v) 0) from: u4}) 'r) -- [1 2 10 10]
+(set N 0)
+(list (at (select {r: (sum (if (> (sum v) 5) (do (set N (+ N 1)) (map (fn [x] (if (> x 2) 10 x)) v)) v)) from: u4}) 'r) N) -- (list [23] 1)
+(set N 0)
+(list (at (select {r: (sum (if (> (sum v) 5) (do (set N (+ N 1)) (map h v)) v)) from: u4}) 'r) N) -- (list [23] 1)
+
+;; unchanged: an `if` outside the lambda still reads each row, and map of
+;; two collections keeps the per-row reading the select gives
+(at (update {r: (if (> v 2) 10 v) from: u4}) 'r) -- [1 2 10 10]
+(at (update {r: (map (fn [x y] (if (> x 2) y x)) v v) from: u4}) 'r) -- [1 2 3 4]
+(at (select {r: (map (fn [x y] (if (> x 2) y x)) v v) from: u4}) 'r) -- [1 2 3 4]

@@ -1,0 +1,203 @@
+;; equi_key_types.rfl — equi-join keys of two types match by value (#3510).
+;;
+;; Before the fix hash_row_keys and join_keys_eq (src/ops/join.c) hashed a
+;; cell by its own column's type and compared it by the LEFT column's: an
+;; F64 key against an integer key matched nothing (or a wrong row, an
+;; integer compared with one byte of a float), a DATE was compared with a
+;; TIMESTAMP's nanoseconds, a symbol's id with a number.  Now a float
+;; against a number, and DATE or TIME against another temporal type, are
+;; converted once per join (as the as-of join's time keys, #3509) and match
+;; as `==` pairs them; a symbol against a non-symbol, and a float against a
+;; type it does not compare with, raise `type`.
+
+;; ── an integer key against an F64 key, every join kind ───────────────────
+(set L (table [k a] (list [1 2 3 5] [1 2 3 4])))
+(set R (table [k b] (list [1.0 3.0 4.0] [10 30 40])))
+(at (inner-join [k] L R) 'a) -- [1 3]
+(at (left-join [k] L R) 'b) -- [10 0Nl 30 0Nl]
+(at (anti-join [k] L R) 'a) -- [2 4]
+(semi-mask [k] L R) -- [true false true false]
+(anti-mask [k] L R) -- [false true false true]
+(at (full-join [k] L R) 'k) -- [1 2 3 5 4]
+(at (full-join [k] L R) 'b) -- [10 0Nl 30 0Nl 40]
+
+;; the sides swapped: F64 on the left
+(set L2 (table [k a] (list [1.0 2.0 3.0 5.0] [1 2 3 4])))
+(set R2 (table [k b] (list [1 3 4] [10 30 40])))
+(at (inner-join [k] L2 R2) 'a) -- [1 3]
+(at (left-join [k] L2 R2) 'b) -- [10 0Nl 30 0Nl]
+(at (anti-join [k] L2 R2) 'a) -- [2 4]
+(semi-mask [k] L2 R2) -- [true false true false]
+(at (full-join [k] L2 R2) 'k) -- [1.0 2.0 3.0 5.0 4.0]
+
+;; an I32 left key
+(set L3 (table [k a] (list (as 'I32 [1 2 3 5]) [1 2 3 4])))
+(at (inner-join [k] L3 R) 'a) -- [1 3]
+(at (left-join [k] L3 R) 'b) -- [10 0Nl 30 0Nl]
+(at (anti-join [k] L3 R) 'a) -- [2 4]
+(semi-mask [k] L3 R) -- [true false true false]
+(at (full-join [k] L3 R) 'k) -- (as 'I32 [1 2 3 5 4])
+
+;; k as the second key, beside an equal I64 key c
+(set LC (table [c k a] (list [7 7 7 7] [1 2 3 5] [1 2 3 4])))
+(set RC (table [c k b] (list [7 7 7] [1.0 3.0 4.0] [10 30 40])))
+(at (inner-join [c k] LC RC) 'a) -- [1 3]
+(at (left-join [c k] LC RC) 'b) -- [10 0Nl 30 0Nl]
+(at (anti-join [c k] LC RC) 'a) -- [2 4]
+(semi-mask [c k] LC RC) -- [true false true false]
+(at (full-join [c k] LC RC) 'k) -- [1 2 3 5 4]
+(at (inner-join [c k] RC LC) 'b) -- [10 30]
+
+;; ── F32 against F64: by value, so F32 1.1 is not F64 1.1 ─────────────────
+(set LF (table [k a] (list (as 'F32 [1.5 2.0 3.0 5.0]) [1 2 3 4])))
+(set RF (table [k b] (list [1.5 3.0 4.0] [10 30 40])))
+(at (inner-join [k] LF RF) 'a) -- [1 3]
+(at (inner-join [k] RF LF) 'b) -- [10 30]
+(count (inner-join [k] (table [k] (list (as 'F32 [1.1]))) (table [k b] (list [1.1] [1])))) -- 0
+(count (inner-join [k] (table [k] (list [1.1])) (table [k b] (list (as 'F32 [1.1]) [1])))) -- 0
+(count (inner-join [k] (table [k] (list (as 'F32 [1.1]))) (table [k b] (list (as 'F64 (as 'F32 [1.1])) [1])))) -- 1
+
+;; ── no wrong row: 211 was joined to 117439.04 ────────────────────────────
+(set x (/ (as 'F64 (+ 800001 (til 60000))) 7.3))
+(count (inner-join [k] (table [k a] (list (til 256) (til 256))) (table [k b] (list x x)))) -- 0
+
+;; ── large: as many rows as the I64-I64 join ──────────────────────────────
+(set BK (% (* (til 5000000) 7919) 100000))
+(set BL (table [k a] (list BK BK)))
+(count (inner-join [k] BL (table [k b] (list (as 'F64 (* 100 (til 1000))) (til 1000))))) -- 50000
+(count (inner-join [k] BL (table [k b] (list (* 100 (til 1000)) (til 1000))))) -- 50000
+(sum (semi-mask [k] BL (table [k b] (list (as 'F64 (* 100 (til 1000))) (til 1000))))) -- 50000
+(set BK 0)
+(set BL 0)
+;; a right side over 65536 rows: the radix path
+(set RX (table [k b] (list (as 'F64 (* 2 (til 70000))) (til 70000))))
+(count (inner-join [k] (table [k a] (list (til 1000) (til 1000))) RX)) -- 500
+(sum (not (nil? (at (left-join [k] (table [k a] (list (til 1000) (til 1000))) RX) 'b)))) -- 500
+(set RX 0)
+;; an I32 null is no value: it meets the F64 null, not -2147483648.0
+(at (left-join [k] (table [k a] (list [0Ni 1i] [1 2])) (table [k b] (list [-2147483648.0 0Nf 1.0] [5 6 7]))) 'b) -- [6 7]
+(at (left-join [k] (table [k a] (list [0Nl 1] [1 2])) (table [k b] (list [-9223372036854775808.0 0Nf] [5 6]))) 'b) -- [6 0Nl]
+
+;; ── an integer and a float pair as `==` pairs them ───────────────────────
+(== [9007199254740993 9007199254740992] 9007199254740992.0) -- [true true]
+(at (inner-join [k] (table [k a] (list [9007199254740993 9007199254740992] [1 2])) (table [k b] (list [9007199254740992.0] [5]))) 'a) -- [1 2]
+;; an I64 null meets no F64 value; nulls of the two types meet
+(count (inner-join [k] (table [k a] (list [0Nl 1] [1 2])) (table [k b] (list [0.0 2.0] [5 6])))) -- 0
+(at (left-join [k] (table [k a] (list [0Nl 1] [1 2])) (table [k b] (list [0Nf 1.0] [5 6]))) 'b) -- [5 6]
+;; -0.0 meets 0
+(count (inner-join [k] (table [k a] (list [0 1] [1 2])) (table [k b] (list [-0.0] [5])))) -- 1
+
+;; ── DATE against TIMESTAMP: by instant, every join kind, both orders ─────
+(set LD (table [k a] (list [2024.01.01 2024.01.02 2024.01.03 2024.01.05] [1 2 3 4])))
+(set RT (table [k b] (list [2024.01.01D00:00:00.000000000 2024.01.03D12:00:00.000000000 2024.01.04D00:00:00.000000000] [10 30 40])))
+(at (inner-join [k] LD RT) 'a) -- [1]
+(at (left-join [k] LD RT) 'b) -- [10 0Nl 0Nl 0Nl]
+(at (anti-join [k] LD RT) 'a) -- [2 3 4]
+(semi-mask [k] LD RT) -- [true false false false]
+(anti-mask [k] LD RT) -- [false true true true]
+(at (inner-join [k] RT LD) 'b) -- [10]
+(at (left-join [k] RT LD) 'a) -- [1 0Nl 0Nl]
+(at (anti-join [k] RT LD) 'b) -- [30 40]
+(semi-mask [k] RT LD) -- [true false false]
+(at (full-join [k] RT LD) 'k) -- [2024.01.01D00:00:00.000000000 2024.01.03D12:00:00.000000000 2024.01.04D00:00:00.000000000 2024.01.02D00:00:00.000000000 2024.01.03D00:00:00.000000000 2024.01.05D00:00:00.000000000]
+;; as the second key
+(set LD2 (table [c k a] (list [7 7 7 7] [2024.01.01 2024.01.02 2024.01.03 2024.01.05] [1 2 3 4])))
+(set RT2 (table [c k b] (list [7 7 7] [2024.01.01D00:00:00.000000000 2024.01.03D12:00:00.000000000 2024.01.04D00:00:00.000000000] [10 30 40])))
+(at (inner-join [c k] LD2 RT2) 'a) -- [1]
+(semi-mask [c k] LD2 RT2) -- [true false false false]
+(at (anti-join [c k] RT2 LD2) 'b) -- [30 40]
+;; 8766 days is not 8766 nanoseconds
+(count (inner-join [k] (table [k a] (list [2024.01.01] [1])) (table [k b] (list [2000.01.01D00:00:00.000008766] [2])))) -- 0
+;; a DATE null meets a TIMESTAMP null
+(at (left-join [k] (table [k a] (list [0Nd 2024.01.01] [1 2])) (table [k b] (list [0Np 2024.01.01D00:00:00.000000001] [5 6]))) 'b) -- [5 0Nl]
+;; a DATE past the TIMESTAMP range meets no instant, as `==` says
+(== [2300.01.01] (as 'TIMESTAMP [9223372036854775807])) -- [false]
+(count (inner-join [k] (table [k a] (list [2300.01.01] [1])) (table [k b] (list (as 'TIMESTAMP [9223372036854775807]) [2])))) -- 0
+(count (inner-join [k] (table [k b] (list (as 'TIMESTAMP [-9223372036854775807]) [2])) (table [k a] (list [1500.01.01] [1])))) -- 0
+(semi-mask [k] (table [k] (list [2300.01.01 2262.04.11 2024.01.01])) (table [k] (list (as 'TIMESTAMP [9223372036854775807 0Nl 757382400000000000])))) -- [false false true]
+;; DATE against TIME: by instant, a whole day only
+(at (left-join [k] (table [k a] (list [2000.01.01 2000.01.02 2000.01.06 0Nd] [1 2 3 4])) (table [k b] (list (as 'TIME [0 86400000 5 0Nl]) [5 6 7 8]))) 'b) -- [5 6 0Nl 8]
+;; TIME against TIMESPAN, a float against TIMESPAN: by value, as `==`
+(== (as 'TIME [1]) (as 'TIMESPAN [1000000])) -- [true]
+(at (inner-join [k] (table [k a] (list (as 'TIME [1 2]) [1 2])) (table [k b] (list (as 'TIMESPAN [1000000 2]) [5 6]))) 'b) -- [5]
+(at (inner-join [k] (table [k a] (list [1.0 2.5] [1 2])) (table [k b] (list (as 'TIMESPAN [1 2]) [5 6]))) 'b) -- [5]
+
+;; ── stored numbers stay: an integer against a TIMESTAMP, two widths ──────
+(at (inner-join [k] (table [k a] (list [5 6] [1 2])) (table [k b] (list (as 'TIMESTAMP [5]) [9]))) 'a) -- [1]
+(at (inner-join [k] (table [k a] (list (as 'I16 [5 6]) [1 2])) (table [k b] (list [6] [9]))) 'a) -- [2]
+
+;; ── a symbol against a non-symbol, a float against a time: type ──────────
+(set S (table [k a] (list ['zebra 'b] [1 2])))
+(set N (table [k b] (list [1 2] [10 20])))
+(inner-join [k] S N) !- type
+(inner-join [k] N S) !- type
+(left-join [k] S N) !- type
+(full-join [k] N S) !- type
+(anti-join [k] S N) !- type
+(anti-join [k] N S) !- type
+(semi-mask [k] S N) !- type
+(anti-mask [k] N S) !- type
+(inner-join [c k] (table [c k] (list [1 2] ['zebra 'b])) (table [c k] (list [1 2] [1 2]))) !- type
+(semi-mask [k c] (table [c k] (list [1 2] ['zebra 'b])) (table [c k] (list [1 2] [1 2]))) !- type
+(inner-join [k] (table [k] (list [1.0])) (table [k b] (list (as 'TIMESTAMP [1]) [1]))) !- type
+;; a symbol against a LIST key too, every operation, both orders
+(set SL (table [k b] (list (list [1 2] [2 3]) [10 20])))
+(inner-join [k] S SL) !- type
+(inner-join [k] SL S) !- type
+(left-join [k] S SL) !- type
+(left-join [k] SL S) !- type
+(full-join [k] S SL) !- type
+(full-join [k] SL S) !- type
+(anti-join [k] S SL) !- type
+(anti-join [k] SL S) !- type
+(semi-mask [k] S SL) !- type
+(semi-mask [k] SL S) !- type
+(anti-mask [k] S SL) !- type
+(anti-mask [k] SL S) !- type
+(inner-join [c k] (table [c k] (list [1 2] ['zebra 'b])) (table [c k] (list [1 2] (list [1 2] [2 3])))) !- type
+(semi-mask [k] (table [k] (list [2024.01.01])) (table [k] (list [1.0]))) !- type
+
+;; ── full-join keeps the left key's type: a right-only key exactly or not ─
+(at (full-join [k] (table [k a] (list [1 2] [1 2])) (table [k b] (list [2.0 3.0] [20 30]))) 'k) -- [1 2 3]
+(full-join [k] (table [k a] (list [1 2] [1 2])) (table [k b] (list [2.0 2.5] [20 30]))) !- domain
+(full-join [k] (table [k a] (list [1 2] [1 2])) (table [k b] (list [2.0 1e300] [20 30]))) !- domain
+(at (full-join [k] (table [k a] (list [2024.01.01D12:00:00.000000000] [1])) (table [k b] (list [2024.01.02] [2]))) 'k) -- [2024.01.01D12:00:00.000000000 2024.01.02D00:00:00.000000000]
+(at (full-join [k] (table [k a] (list [2024.01.01] [1])) (table [k b] (list [2024.01.02D00:00:00.000000000] [2]))) 'k) -- [2024.01.01 2024.01.02]
+(full-join [k] (table [k a] (list [2024.01.01] [1])) (table [k b] (list [2024.01.02D12:00:00.000000000] [2]))) !- domain
+(full-join [k] LD RT) !- domain
+(at (full-join [k] (table [k a] (list [1 2] [1 2])) (table [k b] (list [2.0 0Nf] [20 30]))) 'k) -- [1 2 0Nl]
+(at (full-join [k] (table [k a] (list (as 'F32 [1.5]) [1])) (table [k b] (list [2.5] [2]))) 'k) -- (as 'F32 [1.5 2.5])
+(full-join [k] (table [k a] (list (as 'F32 [1.5]) [1])) (table [k b] (list [1.1] [2]))) !- domain
+(full-join [k] (table [k a] (list (as 'I32 [1]) [1])) (table [k b] (list [5000000000] [2]))) !- domain
+;; exactly or not at all: an integer into F64, a null into U8, past a width
+(full-join [k] (table [k] (list [1.0])) (table [k] (list [9007199254740993]))) !- domain
+(at (full-join [k] (table [k] (list [1.0])) (table [k] (list [9007199254740992]))) 'k) -- [1.0 9007199254740992.0]
+(full-join [k] (table [k] (list (as 'F32 [1.0]))) (table [k] (list [16777217]))) !- domain
+(full-join [k] (table [k] (list (as 'U8 [1]))) (table [k] (list [0Nf]))) !- domain
+(full-join [k] (table [k] (list (as 'U8 [1]))) (table [k] (list [256]))) !- domain
+(full-join [k] (table [k] (list [2024.01.01])) (table [k] (list [2147483648]))) !- domain
+(full-join [k] (table [k] (list (as 'BOOL [1]))) (table [k] (list [2]))) !- domain
+(at (full-join [k] (table [k] (list (as 'BOOL [1]))) (table [k] (list [0 1]))) 'k) -- [true false]
+(at (full-join [k] (table [k] (list [1i])) (table [k] (list [5 0Nl]))) 'k) -- [1i 5i 0Ni]
+(at (full-join [k] (table [k] (list (as 'TIME [1]))) (table [k] (list (as 'TIMESPAN [2000000])))) 'k) -- (as 'TIME [1 2])
+(full-join [k] (table [k] (list (as 'TIME [1]))) (table [k] (list (as 'TIMESPAN [1])))) !- domain
+
+;; ── partition keys: checked by the type of their values ──────────────────
+(.sys.exec "rm -rf /tmp/rfl_equi_key_types_d /tmp/rfl_equi_key_types_s")
+(.db.splayed.set "/tmp/rfl_equi_key_types_d/2024.01.01/t/" (table [v] (list [1 2])))
+(.db.splayed.set "/tmp/rfl_equi_key_types_d/2024.01.02/t/" (table [v] (list [3 4])))
+(set PD (.db.parted.get "/tmp/rfl_equi_key_types_d/" 't))
+(semi-mask [date] PD (table [date] (list [2024.01.02D00:00:00.000000000]))) -- [false false true true]
+(semi-mask [date] PD (table [date] (list [2024.01.02]))) -- [false false true true]
+(semi-mask [date] PD (table [date] (list [1.0]))) !- type
+(.db.splayed.set "/tmp/rfl_equi_key_types_s/1.2.3/t/" (table [v] (list [1 2])))
+(.db.splayed.set "/tmp/rfl_equi_key_types_s/4.5.6/t/" (table [v] (list [3 4])))
+(set PS (.db.parted.get "/tmp/rfl_equi_key_types_s/" 't))
+(semi-mask [part] PS (table [part] (list ['1.2.3]))) -- [true true false false]
+(count (inner-join [part] PS (table [part w] (list ['4.5.6] [9])))) -- 2
+(semi-mask [part] PS (table [part] (list [1 2]))) !- type
+(inner-join [part] (table [part] (list [1 2])) PS) !- type
+(anti-join [part] PS (table [part] (list [1 2]))) !- type
+(set PD 0)
+(set PS 0)
+(.sys.exec "rm -rf /tmp/rfl_equi_key_types_d /tmp/rfl_equi_key_types_s")
