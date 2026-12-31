@@ -25,3 +25,138 @@
 (- (at (.sys.mem) 'sort-perpart-runs) before) -- 2
 (at result 'seq) -- (til 16)
 (.sys.exec "rm -rf /tmp/rfl_sparse_rank_parts")
+
+;; A SYM key whose symbols live in a large shared symfile: the column holds a
+;; part of the vocabulary, and only the ids it holds are ranked.  The
+;; vocabulary is interned in an order unrelated to string order, some
+;; strings share a prefix longer than the 32 bytes a sort key packs, and ""
+;; (the null symbol) occurs.  Every order is checked against the strings
+;; themselves (string `<` / `==`, not the sort): adjacent rows ascend, and
+;; equal strings keep their source-row order.
+(.sys.exec "rm -rf /tmp/rfl_sym_rank_vocab")
+(set mk (fn [i] (if (== 0 (% i 2)) (format "p%" (% (* i 7919) 100003)) (format "a-long-shared-prefix-that-runs-past-32-bytes-%" (% (* i 31) 50021)))))
+(set vocab (as 'SYM (map mk (til 100000))))
+(set symf "/tmp/rfl_sym_rank_vocab/sym")
+(.db.splayed.set "/tmp/rfl_sym_rank_vocab/pad/" (table [s] (list vocab)) symf)
+;; 80000 rows over most of the vocabulary (parallel ranking), and 3000 rows
+;; over 150 symbols of it (serial ranking, sparse in a 100000-entry file).
+(set N 80000)
+(set bs (as 'SYM (map (fn [i] (if (== 0 (% i 97)) "" (mk (% (* i 48271) 100000)))) (til N))))
+(.db.splayed.set "/tmp/rfl_sym_rank_vocab/big/" (table [s k f v] (list bs (% (til N) 7) (* 0.5 (% (* (til N) 13) 1001)) (til N))) symf)
+(set M 3000)
+(set ss (as 'SYM (map (fn [i] (if (== 0 (% i 101)) "" (mk (+ 40000 (* 211 (% (* i 17) 150)))))) (til M))))
+(.db.splayed.set "/tmp/rfl_sym_rank_vocab/small/" (table [s k v] (list ss (% (til M) 3) (til M))) symf)
+(set big (.db.splayed.get "/tmp/rfl_sym_rank_vocab/big/" symf))
+(set small (.db.splayed.get "/tmp/rfl_sym_rank_vocab/small/" symf))
+(count (distinct (at big 's))) -- 79176
+(count (distinct (at small 's))) -- 151
+
+;; oracle: o ascends by s, equal s keep v ascending; down: descends by s
+(set up (fn [o] (let a (as 'STR (at o 's))) (let w (at o 'v)) (all (or (< (drop a -1) (drop a 1)) (and (== (drop a -1) (drop a 1)) (< (drop w -1) (drop w 1)))))))
+(set down (fn [o] (let a (as 'STR (at o 's))) (let w (at o 'v)) (all (or (> (drop a -1) (drop a 1)) (and (== (drop a -1) (drop a 1)) (< (drop w -1) (drop w 1)))))))
+(set perm (fn [o n] (all (== (asc (at o 'v)) (til n)))))
+
+;; single key, both sizes, both directions, both entry points
+(up (xasc big 's)) -- true
+(down (xdesc big 's)) -- true
+(perm (xasc big 's) N) -- true
+(up (select {from: big asc: s})) -- true
+(down (select {from: big desc: s})) -- true
+(up (xasc small 's)) -- true
+(down (xdesc small 's)) -- true
+(up (select {from: small asc: s})) -- true
+(down (select {from: small desc: s})) -- true
+(at (at (xasc big 's) 's) 0) -- '
+(at (at (xdesc big 's) 's) (- N 1)) -- '
+;; the bare vector sort agrees with the table sort
+(all (== (asc (at big 's)) (at (xasc big 's) 's))) -- true
+(all (== (desc (at small 's)) (at (xdesc small 's) 's))) -- true
+(all (== (iasc (at big 's)) (at (xasc big 's) 'v))) -- true
+
+;; the same strings as a STR column: its sort shares the parallel string
+;; partition (records sharing long heads split further)
+(set bstr (table [s v] (list (as 'STR (at big 's)) (til N))))
+(up (xasc bstr 's)) -- true
+(down (xdesc bstr 's)) -- true
+
+;; multi-key: an integer key first (composite radix), the SYM key first, and
+;; with an F64 key (whose range overflows the composite: rank-then-compose)
+(set byk (fn [o] (let kk (at o 'k)) (let a (as 'STR (at o 's))) (let w (at o 'v)) (all (or (< (drop kk -1) (drop kk 1)) (and (== (drop kk -1) (drop kk 1)) (or (< (drop a -1) (drop a 1)) (and (== (drop a -1) (drop a 1)) (< (drop w -1) (drop w 1)))))))))
+(byk (xasc big [k s])) -- true
+(byk (xasc small [k s])) -- true
+(byk (select {from: big asc: [k s]})) -- true
+(set bysf (fn [o] (let a (as 'STR (at o 's))) (let ff (at o 'f)) (let w (at o 'v)) (all (or (< (drop a -1) (drop a 1)) (and (== (drop a -1) (drop a 1)) (or (< (drop ff -1) (drop ff 1)) (and (== (drop ff -1) (drop ff 1)) (< (drop w -1) (drop w 1)))))))))
+(bysf (xasc big [s f])) -- true
+(set bysk (fn [o] (let a (as 'STR (at o 's))) (let kk (at o 'k)) (let w (at o 'v)) (all (or (< (drop a -1) (drop a 1)) (and (== (drop a -1) (drop a 1)) (or (< (drop kk -1) (drop kk 1)) (and (== (drop kk -1) (drop kk 1)) (< (drop w -1) (drop w 1)))))))))
+(bysk (xasc big [s k])) -- true
+(perm (xasc big [s f]) N) -- true
+
+;; top-N by the SYM key: the head of the full sort
+(all (== (at (select {from: big asc: s take: 25}) 'v) (take (at (xasc big 's) 'v) 25))) -- true
+(all (== (at (select {from: big desc: s take: 25}) 'v) (take (at (xdesc big 's) 'v) 25))) -- true
+
+;; window ordered by the SYM key within partitions: the running count is
+;; each row's place in its partition under (s, row) order, read off the
+;; (k, s) sort the checks above verified
+(set wv (fn [t n] (let o (xasc t [k s])) (let ix (til n)) (let m0 (select {from: (table [k ix] (list (at o 'k) ix)) by: k m: (min ix)})) (let e (select {from: (left-join [k] (table [k ix v] (list (at o 'k) ix (at o 'v))) m0) v: v pos: (+ 1 (- ix m))})) (let w (window {from: t part: [k] asc: [s] frame: 'running funcs: {n: (count v)}})) (all (== (at w 'n) (at (xasc e 'v) 'pos)))))
+(wv big N) -- true
+(wv small M) -- true
+;; two symbols sharing their first 32 bytes, interned (and stored) shorter
+;; first: the ranks come from the tails, not from the lengths
+(set c2 (take (as 'SYM ["https://www.example.com/catalog/zebra" "https://www.example.com/catalog/apples"]) 100))
+(distinct (asc c2)) -- (as 'SYM ["https://www.example.com/catalog/apples" "https://www.example.com/catalog/zebra"])
+(at (at (select {from: (table [s v] (list c2 (til 100))) asc: s}) 'v) 0) -- 1
+(at (at (xdesc (table [s v] (list c2 (til 100))) 's) 'v) 0) -- 0
+(take (iasc c2) 2) -- [1 3]
+
+;; Multi-key sorts whose composite overflows 64 bits: the widest keys are
+;; replaced by their dense ranks (a 63-bit integer key here), the others go
+;; in as they are, a float key is always ranked.  The oracle is the stable
+;; single-key grades applied from the last key to the first (strings through
+;; their STR form), so every row's place is checked, ties included.
+(set u0 (- (* (% (* (til N) 7919) 5003) 1000000000000003) 2500000000000000000))
+(set u (if (== 0 (% (til N) 101)) 0Nl u0))
+(set sc (% (* (til N) 31) 86400))
+(set fz (if (== 0 (% (til N) 13)) -0.0 (if (== 0 (% (til N) 89)) 0Nf (* 0.5 (- (% (til N) 11) 5)))))
+;; a second dictionary: the same kind of strings interned in another order
+(set symf2 "/tmp/rfl_sym_rank_vocab/sym2")
+(.db.splayed.set "/tmp/rfl_sym_rank_vocab/pad2/" (table [s] (list (reverse vocab))) symf2)
+(.db.splayed.set "/tmp/rfl_sym_rank_vocab/other/" (table [s] (list (as 'SYM (map (fn [i] (if (== 0 (% i 89)) "" (mk (% (* i 6007) 100000)))) (til N))))) symf2)
+(set s2 (at (.db.splayed.get "/tmp/rfl_sym_rank_vocab/other/" symf2) 's))
+(set t (table [s s2 u sc fz v] (list (at big 's) s2 u sc fz (til N))))
+(set g1 (fn [x d] (if d (idesc x) (iasc x))))
+(set g2 (fn [a da b db] (let p (g1 b db)) (at p (g1 (at a p) da))))
+(set g3 (fn [a da b db c dc] (let p (g2 b db c dc)) (at p (g1 (at a p) da))))
+(set S1 (as 'STR (at t 's)))
+(set S2 (as 'STR s2))
+;; the multi-key sort ties -0.0 with 0.0 (the comparator's order); the oracle's
+;; single-key grade of a float does not, so it grades the key with 0.0 for -0.0
+(set FZ (if (== fz 0.0) 0.0 fz))
+;; the query's shape: a wide id, then seconds of the day
+(all (== (at (select {from: t asc: [u sc]}) 'v) (g2 u 0 sc 0))) -- true
+(all (== (at (xdesc t [u sc]) 'v) (g2 u 1 sc 1))) -- true
+(all (== (at (select {from: t desc: u asc: sc}) 'v) (g2 u 1 sc 0))) -- true
+(all (== (at (select {from: t asc: sc desc: u}) 'v) (g2 sc 0 u 1))) -- true
+;; nulls of the ranked key come first ascending, last descending
+(nil? (at (at (xasc t [u sc]) 'u) 0)) -- true
+(nil? (at (at (xdesc t [u sc]) 'u) (- N 1))) -- true
+;; a SYM key ahead of the ranked one, and two SYM keys of different dictionaries
+(all (== (at (select {from: t asc: [s u sc]}) 'v) (g3 S1 0 u 0 sc 0))) -- true
+(all (== (at (select {from: t desc: s asc: u desc: sc}) 'v) (g3 S1 1 u 0 sc 1))) -- true
+(all (== (at (select {from: t asc: [s2 s u]}) 'v) (g3 S2 0 S1 0 u 0))) -- true
+(all (== (at (select {from: t desc: s2 asc: u desc: s}) 'v) (g3 S2 1 u 0 S1 1))) -- true
+(all (== (at (xdesc t [u s2 s]) 'v) (g3 u 1 S2 1 S1 1))) -- true
+;; a wide leading key with short runs of equal values: the runs are sorted
+;; by the other keys (a float among them, -0.0 tied with 0.0)
+(all (== (at (select {from: t asc: [u fz sc]}) 'v) (g3 u 0 FZ 0 sc 0))) -- true
+(all (== (at (select {from: t desc: u asc: fz desc: sc}) 'v) (g3 u 1 FZ 0 sc 1))) -- true
+;; a wide leading key with one run of 70000 equal values: ranked instead
+(set ub (if (< (til N) 70000) 5 u))
+(set tb (table [ub sc fz v] (list ub sc fz (til N))))
+(all (== (at (select {from: tb asc: [ub sc]}) 'v) (g2 ub 0 sc 0))) -- true
+(all (== (at (select {from: tb desc: ub asc: [fz sc]}) 'v) (g3 ub 1 FZ 0 sc 0))) -- true
+;; a float key with -0.0, 0.0 and nulls: ranked, -0.0 ties with 0.0
+(all (== (at (select {from: t asc: [sc fz u]}) 'v) (g3 sc 0 FZ 0 u 0))) -- true
+(all (== (at (select {from: t desc: fz asc: u}) 'v) (g2 FZ 1 u 0))) -- true
+(all (== (at (select {from: t asc: [fz s2]}) 'v) (g2 FZ 0 S2 0))) -- true
+(.sys.exec "rm -rf /tmp/rfl_sym_rank_vocab")
