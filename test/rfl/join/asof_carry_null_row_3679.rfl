@@ -1,0 +1,78 @@
+;; #3679: the parted asof carry takes each key's last quote ROW, nulls
+;; included, so a matched quote's null cells are not filled from an older
+;; quote of the key; the answer is the flat in-memory asof over the same rows.
+;; Payloads of every kind (I64, F64, TIMESTAMP, SYM, STR) are null on the row
+;; matched, carried over two days with no quote for the key, and two quotes
+;; of one key share a time.  The I64 payload is named as the carry's internal
+;; row-number column is, which must not clash with it.  A LIST payload
+;; follows at the end.
+(.sys.exec "rm -rf /tmp/rfl_asof_3679_q /tmp/rfl_asof_3679_t /tmp/rfl_asof_3679i_q /tmp/rfl_asof_3679i_t /tmp/rfl_asof_3679l_q /tmp/rfl_asof_3679l_t")
+(set Q1 (table [ID Time asof_carry_row Qf Qt Qs Qc seq] (list [1 2 1 4 4] [2024.01.01D10:00:00.000000000 2024.01.01D10:00:01.000000000 2024.01.01D10:00:02.000000000 2024.01.01D11:00:00.000000000 2024.01.01D11:00:00.000000000] [11 21 0Nl 0Nl 41] [1.5 2.5 0Nf 0Nf 4.5] [2023.12.31D01:00:00.000000000 2023.12.31D02:00:00.000000000 0Np 0Np 2023.12.31D04:00:00.000000000] (as 'SYM ["a" "b" "" "" "d"]) (as 'STR ["sa" "sb" "" "" "sd"]) [1 2 3 4 5])))
+(set Q2 (table [ID Time asof_carry_row Qf Qt Qs Qc seq] (list [2] [2024.01.02D09:00:00.000000000] [22] [2.25] [2024.01.01D02:00:00.000000000] (as 'SYM ["bb"]) (as 'STR ["sbb"]) [6])))
+(set Q3 (table [ID Time asof_carry_row Qf Qt Qs Qc seq] (list [2 3 3] [2024.01.03D08:00:00.000000000 2024.01.03D09:00:00.000000000 2024.01.03D09:00:00.000000000] [0Nl 31 0Nl] [0Nf 3.5 0Nf] [0Np 2024.01.02D03:00:00.000000000 0Np] (as 'SYM ["" "c" ""]) (as 'STR ["" "sc" ""]) [7 8 9])))
+(set T2 (table [ID Time Price] (list [1 2 4 3] [2024.01.02D10:00:00.000000000 2024.01.02D08:00:00.000000000 2024.01.02D12:00:00.000000000 2024.01.02D13:00:00.000000000] [10.0 20.0 40.0 30.0])))
+(set T3 (table [ID Time Price] (list [3 1] [2024.01.03D09:30:00.000000000 2024.01.03D00:00:00.000000000] [31.0 11.0])))
+(set T4 (table [ID Time Price] (list [1 2 3 4 5] [2024.01.04D10:00:00.000000000 2024.01.04D10:00:00.000000000 2024.01.04D10:00:00.000000000 2024.01.04D10:00:00.000000000 2024.01.04D10:00:00.000000000] [1.0 2.0 3.0 4.0 5.0])))
+(.db.splayed.set "/tmp/rfl_asof_3679_q/2024.01.01/quote/" Q1)
+(.db.splayed.set "/tmp/rfl_asof_3679_q/2024.01.02/quote/" Q2)
+(.db.splayed.set "/tmp/rfl_asof_3679_q/2024.01.03/quote/" Q3)
+(.db.splayed.set "/tmp/rfl_asof_3679_t/2024.01.02/trade/" T2)
+(.db.splayed.set "/tmp/rfl_asof_3679_t/2024.01.03/trade/" T3)
+(.db.splayed.set "/tmp/rfl_asof_3679_t/2024.01.04/trade/" T4)
+(set Pq (.db.parted.get "/tmp/rfl_asof_3679_q/" 'quote))
+(set Pt (.db.parted.get "/tmp/rfl_asof_3679_t/" 'trade))
+(set Fq (union-all (union-all Q1 Q2) Q3))
+(set Ft (union-all (union-all T2 T3) T4))
+(set PK (asof-join [ID Time] (select {from: Pt}) (select {from: Pq})))
+(set FK (asof-join [ID Time] Ft Fq))
+(set PT (asof-join [Time] (select {from: Pt}) (select {from: Pq})))
+(set FT (asof-join [Time] Ft Fq))
+
+;; with an equality key: the matched row, then every payload, as the flat join
+(at PK 'seq) -- [3 2 5 0Nl 9 3 3 7 9 5 0Nl]
+(at PK 'seq) -- (at FK 'seq)
+(at PK 'Qf) -- [0Nf 2.5 4.5 0Nf 0Nf 0Nf 0Nf 0Nf 0Nf 4.5 0Nf]
+(at PK 'asof_carry_row) -- (at FK 'asof_carry_row)
+(at PK 'Qf) -- (at FK 'Qf)
+(at PK 'Qt) -- (at FK 'Qt)
+(at PK 'Qs) -- (at FK 'Qs)
+(at PK 'Qc) -- (at FK 'Qc)
+(at PK 'Price) -- (at FK 'Price)
+(key PK) -- [date ID Time Price asof_carry_row Qf Qt Qs Qc seq]
+
+;; with the time key alone: the carry is the last quote row of all
+(at PT 'seq) -- (at FT 'seq)
+(at PT 'asof_carry_row) -- (at FT 'asof_carry_row)
+(at PT 'Qf) -- (at FT 'Qf)
+(at PT 'Qt) -- (at FT 'Qt)
+(at PT 'Qs) -- (at FT 'Qs)
+(at PT 'Qc) -- (at FT 'Qc)
+(key PT) -- [date ID Time Price asof_carry_row Qf Qt Qs Qc seq]
+
+;; `last` rebound: the same answers
+(set last first)
+(at (asof-join [ID Time] (select {from: Pt}) (select {from: Pq})) 'Qc) -- (at FK 'Qc)
+(at (asof-join [ID Time] (select {from: Pt}) (select {from: Pq})) 'seq) -- (at FK 'seq)
+(at (asof-join [Time] (select {from: Pt}) (select {from: Pq})) 'Qs) -- (at FT 'Qs)
+
+;; the issue's fixture: quote #2 of ID 1 has no bid
+(.db.splayed.set "/tmp/rfl_asof_3679i_q/2024.01.01/quote/" (table [ID Time Bid seq] (list [1 1 2] [2024.01.01D10:00:00.000000000 2024.01.01D10:00:02.000000000 2024.01.01D10:00:01.000000000] [99.0 0Nf 7.0] [1 2 3])))
+(.db.splayed.set "/tmp/rfl_asof_3679i_q/2024.01.02/quote/" (table [ID Time Bid seq] (list [2] [2024.01.02D09:00:00.000000000] [8.0] [4])))
+(.db.splayed.set "/tmp/rfl_asof_3679i_t/2024.01.02/trade/" (table [ID Time Price] (list [1 1 2] [2024.01.02D10:00:01.000000000 2024.01.02D10:00:03.000000000 2024.01.02D08:00:00.000000000] [200.0 201.0 5.0])))
+(set Pit (.db.parted.get "/tmp/rfl_asof_3679i_t/" 'trade))
+(set Piq (.db.parted.get "/tmp/rfl_asof_3679i_q/" 'quote))
+(at (asof-join [ID Time] (select {from: Pit}) (select {from: Piq})) 'Bid) -- [0Nf 0Nf 7.0]
+(at (asof-join [ID Time] (select {from: Pit}) (select {from: Piq})) 'seq) -- [2 2 3]
+
+;; a LIST payload: the matched quote's empty cell, not an older quote's
+(.db.splayed.set "/tmp/rfl_asof_3679l_q/2024.01.01/quote/" (table [ID Time L seq] (list [1 1] [2024.01.01D10:00:00.000000000 2024.01.01D10:00:02.000000000] (list [1 2] []) [1 2])))
+(.db.splayed.set "/tmp/rfl_asof_3679l_q/2024.01.02/quote/" (table [ID Time L seq] (list [2] [2024.01.02D09:00:00.000000000] (list [3]) [3])))
+(.db.splayed.set "/tmp/rfl_asof_3679l_t/2024.01.02/trade/" (table [ID Time] (list [1 2] [2024.01.02D10:00:00.000000000 2024.01.02D10:00:00.000000000])))
+(set Plq (.db.parted.get "/tmp/rfl_asof_3679l_q/" 'quote))
+(set Plt (.db.parted.get "/tmp/rfl_asof_3679l_t/" 'trade))
+(set Flq (table [ID Time L seq] (list [1 1 2] [2024.01.01D10:00:00.000000000 2024.01.01D10:00:02.000000000 2024.01.02D09:00:00.000000000] (list [1 2] [] [3]) [1 2 3])))
+(set Flt (table [ID Time] (list [1 2] [2024.01.02D10:00:00.000000000 2024.01.02D10:00:00.000000000])))
+(at (asof-join [ID Time] (select {from: Plt}) (select {from: Plq})) 'L) -- (at (asof-join [ID Time] Flt Flq) 'L)
+(at (asof-join [ID Time] (select {from: Plt}) (select {from: Plq})) 'seq) -- [2 3]
+(at (asof-join [Time] (select {from: Plt}) (select {from: Plq})) 'L) -- (at (asof-join [Time] Flt Flq) 'L)
+(.sys.exec "rm -rf /tmp/rfl_asof_3679_q /tmp/rfl_asof_3679_t /tmp/rfl_asof_3679i_q /tmp/rfl_asof_3679i_t /tmp/rfl_asof_3679l_q /tmp/rfl_asof_3679l_t")
