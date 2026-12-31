@@ -33926,9 +33926,46 @@ static ray_t* eval_group_agg_src(ray_t* col_expr, ray_t* tbl, bool* len_seen) {
     return src;
 }
 
+/* Is `e` a call whose head holds map, by any name, as the query reads the
+ * head: a lexical binding, then a column hiding it, then the global? */
+static bool map_call_head(ray_t* e, ray_t* tbl) {
+    if (e->type != RAY_LIST || (e->attrs & ATTR_QUOTED) || e->len < 3) return false;
+    ray_t* h = ((ray_t**)ray_data(e))[0];
+    ray_t* fn = NULL;
+    if (!h) return false;
+    if (h->type == RAY_VARY) fn = h;
+    else if (h->type == -RAY_SYM) {
+        int64_t id = h->i64;
+        if (ray_env_has_lexical_local(id)) fn = ray_env_get(id);
+        else if (h->attrs & ATTR_QUOTED) fn = tbl_has_col(tbl, id) ? NULL : ray_env_get(id);
+        else fn = query_head_col_hides(tbl, id) ? NULL : ray_env_get_head(id);
+    }
+    return fn && fn->type == RAY_VARY && (ray_vary_fn)(uintptr_t)fn->i64 == ray_map_fn;
+}
+
+/* Is `src`, the value the aggregate's argument `col_expr` gave, one the
+ * aggregate reads whole for every group (#3578)?  A `map` the query
+ * computes is a collection, as (til 3) is: read whole at a length no rows
+ * have.  It is read by the group's rows when as long as the rows it was
+ * computed over (`tbl`'s, or the rows the groups hold), or as the table
+ * before where: (`from_rows`, -1 unknown): a map that reads a column has
+ * such a length, and the two cannot be told apart here.  Read once per
+ * aggregate, never per group or row. */
+static bool group_src_whole(ray_t* col_expr, ray_t* tbl, ray_t* src, int64_t from_rows,
+                            const int64_t* grp_cnt, int64_t n_groups) {
+    if (from_rows < 0 || (src->type != RAY_LIST && !ray_is_vec(src))) return false;
+    int64_t len = ray_len(src);
+    if (len == from_rows || len == ray_table_nrows(tbl) || !map_call_head(col_expr, tbl)) return false;
+    int64_t kept = 0;
+    for (int64_t gi = 0; gi < n_groups; gi++) kept += grp_cnt[gi];
+    return len != kept;
+}
+
 /* Consumes an already evaluated source on median fallback (#3190).
- * With NULL, resolve the column or evaluate the expression here. */
+ * With NULL, resolve the column or evaluate the expression here.
+ * `from_rows`: the table's rows before where:, -1 unknown. */
 static ray_t* aggr_unary_per_group_src(ray_t* expr, ray_t* tbl, ray_t* given, bool len_seen,
+                                       int64_t from_rows,
                                        const int64_t* idx_buf,
                                        const int64_t* offsets,
                                        const int64_t* grp_cnt,
@@ -33953,7 +33990,8 @@ static ray_t* aggr_unary_per_group_src(ray_t* expr, ray_t* tbl, ray_t* given, bo
         if (src && RAY_IS_ERR(src)) return src;
         if (src) ray_retain(src);
     }
-    if (given || !src) {
+    bool evaluated = given || !src;
+    if (evaluated) {
         if (!given) src = eval_group_agg_src(col_expr, tbl, &len_seen);
         /* An `if` in the source has an arm of the wrong length (#1991):
          * read whole, its error taken by a `try` leaves the handler's one
@@ -33985,6 +34023,19 @@ static ray_t* aggr_unary_per_group_src(ray_t* expr, ray_t* tbl, ray_t* given, bo
         ray_release(src); return out;
     }
 
+    /* A computed collection of a length no rows have: aggregated once,
+     * every group's value (#3578). */
+    bool whole = evaluated && RAY_UNLIKELY(group_src_whole(col_expr, tbl, src, from_rows, grp_cnt, n_groups));
+    if (whole) {
+        ray_t* v = ray_sig_note(ray_fn_name(fn_obj), group_unary_apply(uf, src));
+        if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+        if (!v || RAY_IS_ERR(v)) { ray_release(src); return v ? v : ray_error("oom", NULL); }
+        ray_t* out = atom_broadcast_vec(v, n_groups);
+        ray_release(v);
+        if (out) { ray_release(src); return out; }
+        /* no atom: the loop below gives each group the whole value */
+    }
+
     /* Reusable I64 idx wrapper. */
     int64_t max_cnt = 0;
     for (int64_t gi = 0; gi < n_groups; gi++)
@@ -33998,7 +34049,7 @@ static ray_t* aggr_unary_per_group_src(ray_t* expr, ray_t* tbl, ray_t* given, bo
     ray_t* agg_vec = NULL;
     int8_t agg_atom_t = 0;
 
-    bool one_fn = src->type >= RAY_LAMBDA && src->type <= RAY_VARY;
+    bool one_fn = whole || (src->type >= RAY_LAMBDA && src->type <= RAY_VARY);
     for (int64_t gi = 0; gi < n_groups; gi++) {
         idx_vec->len = grp_cnt[gi];
         if (grp_cnt[gi] > 0) {
@@ -34076,8 +34127,8 @@ static ray_t* aggr_unary_per_group_buf(ray_t* expr, ray_t* tbl,
                                        const int64_t* idx_buf,
                                        const int64_t* offsets,
                                        const int64_t* grp_cnt,
-                                       int64_t n_groups) {
-    return aggr_unary_per_group_src(expr, tbl, NULL, false, idx_buf, offsets, grp_cnt, n_groups);
+                                       int64_t n_groups, int64_t from_rows) {
+    return aggr_unary_per_group_src(expr, tbl, NULL, false, from_rows, idx_buf, offsets, grp_cnt, n_groups);
 }
 
 /* Recognise `(med col)`.  Used to gate the fast median per-group path
@@ -34111,7 +34162,7 @@ static ray_t* aggr_med_per_group_buf(ray_t* expr, ray_t* tbl,
                                      const int64_t* idx_buf,
                                      const int64_t* offsets,
                                      const int64_t* grp_cnt,
-                                     int64_t n_groups) {
+                                     int64_t n_groups, int64_t from_rows) {
     ray_t** elems = (ray_t**)ray_data(expr);
     ray_t* col_expr = elems[1];
 
@@ -34133,6 +34184,8 @@ static ray_t* aggr_med_per_group_buf(ray_t* expr, ray_t* tbl,
             ray_t* out = group_agg_atom_src(elems[0], &src, tbl, grp_cnt, NULL, n_groups);
             if (out) return out;
         }
+        /* a collection read whole (#3578): the generic path */
+        if (RAY_UNLIKELY(group_src_whole(col_expr, tbl, src, from_rows, grp_cnt, n_groups))) goto fallback;
         /* The kernel reads src at each group's row ids.  A source evaluated
          * over the whole table need not have a value at each row, such as
          * (at c (til 2)): reading it there read past its end (#1572).  The
@@ -34154,7 +34207,7 @@ static ray_t* aggr_med_per_group_buf(ray_t* expr, ray_t* tbl,
 fallback:
     /* Short source or unsupported type (e.g. LIST). Gather from the same
      * value so effects in col_expr do not run again. */
-    return aggr_unary_per_group_src(expr, tbl, src, len_seen, idx_buf, offsets, grp_cnt, n_groups);
+    return aggr_unary_per_group_src(expr, tbl, src, len_seen, from_rows, idx_buf, offsets, grp_cnt, n_groups);
 }
 
 /* Per-group count(distinct) parallel kernel — one task per group, each
@@ -38330,7 +38383,7 @@ static ray_t* grouped_nonagg_empty(ray_t* result, ray_t* tbl, ray_t* const* expr
         if (!typed && !is_agg_expr(expr) && RAY_UNLIKELY(eval_agg_scan(expr, tbl) != 0))
             typed = eval_agg_no_rows(expr, tbl);
         ray_t* empty_list = typed ? typed : match_count_distinct(expr, tbl) ? ray_vec_new(RAY_I64, 0)
-            : is_streaming_aggr_unary_call(expr, tbl) ? aggr_unary_per_group_buf(expr, tbl, NULL, NULL, NULL, 0)
+            : is_streaming_aggr_unary_call(expr, tbl) ? aggr_unary_per_group_buf(expr, tbl, NULL, NULL, NULL, 0, -1)
             : can_atom_broadcast(expr) ? atom_broadcast_vec(expr, 0) : ray_list_new(0);
         if (!empty_list || RAY_IS_ERR(empty_list)) {
             ray_release(result);
@@ -82593,6 +82646,8 @@ typedef struct {
     ray_t*  helper_one;   /* a keyless select's helper outputs, each its
                            * one value reduced once, put back in their
                            * slots of the group's row (#3320) */
+    int64_t from_rows;    /* the rows of from:'s table before where:, for
+                           * a collection read whole (#3578) */
 } select_owned_t;
 
 /* own->rw, room for cap wrappers: NULL when it cannot be allocated. */
@@ -84923,6 +84978,7 @@ static ray_t* ray_select_body(ray_t** args, int64_t n, unsigned plan,
     uint64_t lambda_gen;
     ray_t* tbl = select_eval_from(dict, from_expr, where_expr, &plan, &lambda_gen);
     if (RAY_IS_ERR(tbl)) return tbl;
+    own->from_rows = tbl->type == RAY_TABLE ? ray_table_nrows(tbl) : -1;
     /* the table this select reads, for its result's order notes (ray_select) */
     if (t_select_scan && t_select_scan->args == args && !t_select_scan->from_tbl &&
         tbl->type == RAY_TABLE) {
@@ -93342,12 +93398,12 @@ by_dict_done:
                          * aggr_unary_per_group_buf path below. */
                         if (is_med_call(nonagg_exprs[ni])) {
                             col = aggr_med_per_group_buf(nonagg_exprs[ni], tbl,
-                                idx_buf, offsets, grp_cnt, n_groups);
+                                idx_buf, offsets, grp_cnt, n_groups, own->from_rows);
                         }
                         if (!col) {
                             col = aggr_unary_per_group_buf(
                                 nonagg_exprs[ni], tbl,
-                                idx_buf, offsets, grp_cnt, n_groups);
+                                idx_buf, offsets, grp_cnt, n_groups, own->from_rows);
                         }
                         if (RAY_IS_ERR(col)) { scatter_err = col; break; }
                         result = ray_table_add_col(result, nonagg_names[ni], col);
