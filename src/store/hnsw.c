@@ -99,8 +99,8 @@ static uint32_t hnsw_rand(void) {
     return x;
 }
 
-static int32_t hnsw_random_level(int32_t M) {
-    double ml = 1.0 / log((double)M);
+/* ml is the level factor 1/ln(M), computed once per build. */
+static int32_t hnsw_random_level(double ml) {
     double r = (double)hnsw_rand() / (double)UINT32_MAX;
     if (r < 1e-10) r = 1e-10;
     int32_t level = (int32_t)floor(-log(r) * ml);
@@ -537,10 +537,12 @@ ray_hnsw_t* ray_hnsw_build(const float* vectors, int64_t n_nodes, int32_t dim,
     idx->node_level = (int8_t*)ray_sys_alloc((size_t)n_nodes * sizeof(int8_t));
     if (!idx->node_level) { ray_hnsw_free(idx); return NULL; }
 
-    /* Assign random levels to all nodes */
+    /* Assign random levels to all nodes. ln(1) is 0, so M=1 gets factor 0
+     * and a flat graph (every node at level 0) instead of 1/0. */
+    double ml = M > 1 ? 1.0 / log((double)M) : 0.0;
     int32_t max_level = 0;
     for (int64_t i = 0; i < n_nodes; i++) {
-        int32_t level = hnsw_random_level(M);
+        int32_t level = hnsw_random_level(ml);
         idx->node_level[i] = (int8_t)level;
         if (level > max_level) max_level = level;
     }
