@@ -1666,6 +1666,287 @@ static test_result_t pool_steal_forced_mode(bool steal) {
 static test_result_t test_steal_forced(void)        { return pool_steal_forced_mode(true); }
 static test_result_t test_steal_forced_cursor(void) { return pool_steal_forced_mode(false); }
 
+/* --------------------------------------------------------------------------
+ * Diagnostic (opt-in): where a pooled call waits, apart from its work (#3322)
+ *
+ * On macOS CI the typed 500k fill of wide_atomic_results.rfl took 10.18-10.24
+ * ms in all six samples of two runs.  One hypothesis: the dispatcher's drain
+ * spin (pool_main_run_steal / pool_run_window) calls sched_yield, which on
+ * Darwin defaults to swtch_pri(0) and may depress the caller for one
+ * scheduler quantum (~10 ms) when another thread is runnable.
+ * This test measures; it asserts only that the work it times was done.
+ * It runs only with RAY_POOL_WAIT_DIAG=<file> and appends its report to that file (not to the
+ * runner's output, where it would split the result line):
+ *
+ *   RAY_POOL_WAIT_DIAG=$TMPDIR/wd.txt ./rayforce.test.fast -f pool/wait_diag
+ *
+ * (under the suite's parallel load as well, -j N with other tests).  It is
+ * meant for native macOS under that load: Linux sched_yield does not
+ * depress the caller, so a Linux run shows the controls, not the symptom.
+ *
+ * sched_yield below is defined in the test binary, so the library's calls,
+ * linked statically into it, bind here (Linux and macOS alike), for every
+ * test of the binary.  It follows Darwin's startup yield policy or uses the
+ * plain syscall on Linux. Only the arming thread counts and times calls.
+ *
+ * Windows of W tickets, one per participant, each a clock spin (no yield):
+ *   waits   - main's ticket is short and the helpers' are 300 us longer, so
+ *             main enters the drain spin for about that long;
+ *   last    - the matched control: the same work, the long ticket on main,
+ *             so main finishes last and hardly spins;
+ *   untimed - `waits` with the counter disarmed (no clock reads in the
+ *             yield): whether the instrumentation shifts the baseline.
+ * Arms alternate window by window, so they share the machine's load.  Per
+ * window: lag = dispatcher return - end of the last ticket (the dispatcher's
+ * own delay; the tickets' work is not in it), work = longest ticket.
+ *
+ * Then the fill itself on the runtime's pool: (fill 0 BIG) pooled, the same
+ * fill on a pool of 1 (serial: kernel + allocation, no dispatch), and the
+ * boxed fill the .rfl compares against.  A pooled fill near 10 ms with as
+ * much time inside main's yields, against a serial fill well under 1 ms,
+ * puts the delay in the dispatcher's yield; no yields with the same 10 ms
+ * puts it in the work, the allocator or the timer.
+ * Limits: the ticket end is read before the pool's pending-- (a few ns early);
+ * a yield's time includes whatever the OS ran meanwhile, not only a depress;
+ * the clock is CLOCK_MONOTONIC, its resolution is in the report.
+ * -------------------------------------------------------------------------- */
+#include <pthread.h>
+#if defined(__APPLE__)
+#include <mach/mach_traps.h>
+#include <mach/thread_switch.h>
+
+/* Like libpthread, sample the environment at startup, not in the hot path
+ * (or after a test has changed the environment). */
+static bool wd_yield_to_zero = true;
+__attribute__((constructor)) static void wd_init_yield_mode(void) {
+    const char* v = getenv("PTHREAD_YIELD_TO_ZERO");
+    wd_yield_to_zero = !v || v[0] == '1';
+}
+
+static const char* wd_yield_mode(void) {
+    return wd_yield_to_zero ? "swtch_pri(0) (priority drop)"
+                            : "thread_switch(MACH_PORT_NULL, SWITCH_OPTION_NONE, 0) (no priority drop)";
+}
+#else
+#include <sys/syscall.h>       /* SYS_sched_yield: what glibc's sched_yield is */
+static const char* wd_yield_mode(void) { return "SYS_sched_yield"; }
+#endif
+
+/* No shared owner to race with a worker still in a previous window. */
+static _Thread_local bool wd_armed;
+static _Thread_local int64_t wd_yields, wd_yield_ns, wd_yield_max_ns;
+
+int sched_yield(void) {
+    bool mine = wd_armed;
+    int64_t t0 = mine ? ray_profile_now_ns() : 0;
+#if defined(__APPLE__)
+    if (wd_yield_to_zero) (void)swtch_pri(0);
+    else (void)thread_switch(MACH_PORT_NULL, SWITCH_OPTION_NONE, 0);
+#else
+    (void)syscall(SYS_sched_yield);
+#endif
+    if (mine) {
+        int64_t dt = ray_profile_now_ns() - t0;
+        wd_yields++;
+        wd_yield_ns += dt;
+        if (dt > wd_yield_max_ns) wd_yield_max_ns = dt;
+    }
+    return 0;
+}
+
+/* Arm for the calling thread, counters zeroed. */
+static void wd_arm(bool on) {
+    if (on) wd_yields = wd_yield_ns = wd_yield_max_ns = 0;
+    wd_armed = on;
+}
+
+typedef struct {
+    pthread_t        main;
+    bool             long_on_main;
+    int64_t          work_ns, extra_ns;
+    _Atomic(int64_t) last_end, longest, calls;
+} wd_ctx_t;
+
+static void wd_task(void* ctx, uint32_t worker_id, int64_t start, int64_t end) {
+    (void)worker_id; (void)start; (void)end;
+    wd_ctx_t* c = (wd_ctx_t*)ctx;
+    bool on_main = pthread_equal(pthread_self(), c->main);
+    int64_t t0 = ray_profile_now_ns();
+    int64_t dur = c->work_ns + (on_main == c->long_on_main ? c->extra_ns : 0);
+    int64_t t;
+    while ((t = ray_profile_now_ns()) - t0 < dur) RAY_CPU_RELAX();
+    int64_t seen = atomic_load_explicit(&c->last_end, memory_order_relaxed);
+    while (t > seen && !atomic_compare_exchange_weak(&c->last_end, &seen, t)) {}
+    seen = atomic_load_explicit(&c->longest, memory_order_relaxed);
+    while (t - t0 > seen && !atomic_compare_exchange_weak(&c->longest, &seen, t - t0)) {}
+    atomic_fetch_add_explicit(&c->calls, 1, memory_order_relaxed);
+}
+
+#define WD_WINDOWS 60
+typedef struct {
+    int64_t lag[WD_WINDOWS], work[WD_WINDOWS];
+    int64_t yields, yield_ns, yield_max_ns;
+    int     yielded;                /* windows with at least one main yield */
+    int     slow, slow_yielded;     /* windows with lag > 5 ms; of those, with a yield */
+} wd_arm_t;
+
+static int wd_cmp(const void* a, const void* b) {
+    int64_t x = *(const int64_t*)a, y = *(const int64_t*)b;
+    return (x > y) - (x < y);
+}
+static int64_t wd_pct(int64_t* v, int n, int pct) {
+    qsort(v, (size_t)n, sizeof *v, wd_cmp);
+    return v[(n - 1) * pct / 100];
+}
+
+static void wd_report_arm(FILE* f, const char* name, wd_arm_t* a, bool counted) {
+    int64_t lag50 = wd_pct(a->lag, WD_WINDOWS, 50), lag_max = wd_pct(a->lag, WD_WINDOWS, 100);
+    int64_t work50 = wd_pct(a->work, WD_WINDOWS, 50);
+    fprintf(f, "  %-8s lag ms p50 %.3f max %.3f | work ms p50 %.3f | windows lag>5ms %d",
+            name, lag50 / 1e6, lag_max / 1e6, work50 / 1e6, a->slow);
+    if (counted)
+        fprintf(f, " (with a main yield %d) | windows with main yields %d/%d"
+                   " | main yields %lld, in them %.3f ms, longest %.3f ms",
+                a->slow_yielded, a->yielded, WD_WINDOWS, (long long)a->yields,
+                a->yield_ns / 1e6, a->yield_max_ns / 1e6);
+    fprintf(f, "\n");
+}
+
+/* Time `form` n times (ms), main's yields counted. */
+static bool wd_time_form(const char* form, int n, double* ms, int64_t* yields,
+                         int64_t* yield_ns, int64_t* yield_max_ns, int8_t* type, int64_t* len) {
+    *yields = *yield_ns = *yield_max_ns = 0;
+    for (int i = 0; i < n; i++) {
+        wd_arm(true);
+        int64_t t0 = ray_profile_now_ns();
+        ray_t* r = ray_eval_str(form);
+        int64_t t1 = ray_profile_now_ns();
+        wd_arm(false);
+        ms[i] = (t1 - t0) / 1e6;
+        *yields += wd_yields;
+        *yield_ns += wd_yield_ns;
+        if (wd_yield_max_ns > *yield_max_ns) *yield_max_ns = wd_yield_max_ns;
+        bool ok = r && !RAY_IS_ERR(r);
+        if (ok) { *type = r->type; *len = r->len; }
+        if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+        if (!ok) return false;
+    }
+    return true;
+}
+
+static void wd_report_form(FILE* f, const char* name, const double* ms, int n,
+                           int64_t yields, int64_t yield_ns, int64_t yield_max_ns) {
+    fprintf(f, "  %-14s ms [", name);
+    for (int i = 0; i < n; i++) fprintf(f, "%s%.3f", i ? " " : "", ms[i]);
+    fprintf(f, "] | main yields %lld, in them %.3f ms, longest %.3f ms\n",
+            (long long)yields, yield_ns / 1e6, yield_max_ns / 1e6);
+}
+
+static test_result_t test_pool_wait_diag(void) {
+    const char* out = getenv("RAY_POOL_WAIT_DIAG");
+    if (!out || !*out) SKIP("set RAY_POOL_WAIT_DIAG=<file> to run this diagnostic");
+    FILE* f = fopen(out, "a");
+    if (!f) FAIL("RAY_POOL_WAIT_DIAG: cannot open the report file");
+
+    ray_runtime_t* rt = ray_runtime_create(0, NULL);
+    if (!rt) {
+        fclose(f);
+        FAIL("could not create the runtime");
+    }
+    test_result_t res = { TEST_PASS, NULL };
+    static char msg[160];
+
+    /* Clock resolution: smallest nonzero step of the clock the report uses. */
+    int64_t res_ns = INT64_MAX;
+    for (int i = 0; i < 1000; i++) {
+        int64_t a = ray_profile_now_ns(), b;
+        while ((b = ray_profile_now_ns()) == a) {}
+        if (b - a < res_ns) res_ns = b - a;
+    }
+
+    /* Use the very same pool as the fill, including serial configurations. */
+    ray_pool_t* pool = ray_pool_get();
+    if (!pool) { res = (test_result_t){ TEST_FAIL, "runtime pool" }; goto done; }
+    uint32_t W = ray_pool_total_workers(pool);
+    static wd_arm_t arms[3];   /* waits, last, untimed */
+    memset(arms, 0, sizeof arms);
+    for (int w = 0; w < WD_WINDOWS; w++) {
+        for (int k = 0; k < 3; k++) {
+            wd_ctx_t c = { .main = pthread_self(), .long_on_main = k == 1,
+                           .work_ns = 200000, .extra_ns = 300000 };
+            wd_arm(k != 2);
+            ray_pool_dispatch_n(pool, wd_task, &c, W);
+            int64_t ret = ray_profile_now_ns();
+            wd_arm(false);
+            if (atomic_load(&c.calls) != (int64_t)W) {
+                snprintf(msg, sizeof msg, "window %d arm %d: %lld of %u tickets ran",
+                         w, k, (long long)atomic_load(&c.calls), W);
+                res = (test_result_t){ TEST_FAIL, msg };
+                goto done;
+            }
+            wd_arm_t* a = &arms[k];
+            a->lag[w] = ret - atomic_load(&c.last_end);
+            a->work[w] = atomic_load(&c.longest);
+            int64_t y = k != 2 ? wd_yields : 0;
+            if (y) a->yielded++;
+            a->yields += y;
+            a->yield_ns += k != 2 ? wd_yield_ns : 0;
+            if (k != 2 && wd_yield_max_ns > a->yield_max_ns)
+                a->yield_max_ns = wd_yield_max_ns;
+            if (a->lag[w] > 5000000) { a->slow++; if (y) a->slow_yielded++; }
+        }
+    }
+
+    /* The fill of wide_atomic_results.rfl, pooled and serial. */
+    enum { NF = 9, NB = 3 };
+    double typed[NF], serial[NF], boxed[NB];
+    int64_t ty[3], sy[3], by[3];
+    int8_t tt = 0, st = 0, bt = 0;
+    int64_t tl = 0, sl = 0, bl = 0;
+    ray_t* r = ray_eval_str("(do (set BIG (% (* (til 500000) 7919) 100000))"
+                            " (set BIGL (as 'LIST (fill 0Nl BIG))) 0)");
+    bool ok = r && !RAY_IS_ERR(r);
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ok = ok && wd_time_form("(fill 0 BIG)", NF, typed, &ty[0], &ty[1], &ty[2], &tt, &tl) &&
+               wd_time_form("(fill 0 BIGL)", NB, boxed, &by[0], &by[1], &by[2], &bt, &bl);
+    ray_pool_destroy();
+    ok = ok && ray_pool_init_total(1) == RAY_OK &&
+               wd_time_form("(fill 0 BIG)", NF, serial, &sy[0], &sy[1], &sy[2], &st, &sl);
+    /* The fill reads the runtime's pool (ray_pool_get), so it cannot run on a
+     * private one; restore the size it had, as fill_timing_routes does, and
+     * fail this test by name if that does not work. */
+    ray_pool_destroy();
+    if (ray_pool_init_total(W) != RAY_OK || ray_pool_size() != W) {
+        res = (test_result_t){ TEST_FAIL, "could not restore the runtime pool" };
+        goto done;
+    }
+    r = ray_eval_str("(do (set BIG 0) (set BIGL 0) 0)");
+    if (r && RAY_IS_ERR(r)) ray_error_free(r); else if (r) ray_release(r);
+    ray_error_clear();
+    if (!ok || tt != RAY_I64 || tl != 500000 || st != RAY_I64 || sl != 500000 ||
+        bt != RAY_LIST || bl != 500000) {
+        res = (test_result_t){ TEST_FAIL, "fill: a form failed or returned the wrong shape" };
+        goto done;
+    }
+
+    fprintf(f, "pool wait diag (#3322): #3329 Darwin dispatcher bypasses yield counters; remaining sched_yield: %s; clock step %lld ns; synthetic pool %u participants, "
+               "%d windows an arm, tickets 200 us + 300 us on one side\n",
+            wd_yield_mode(), (long long)res_ns, W, WD_WINDOWS);
+    wd_report_arm(f, "waits", &arms[0], true);
+    wd_report_arm(f, "last", &arms[1], true);
+    wd_report_arm(f, "untimed", &arms[2], false);
+    fprintf(f, "  fill over 500000 cells, runtime pool %u participants:\n", W);
+    wd_report_form(f, "typed pooled", typed, NF, ty[0], ty[1], ty[2]);
+    wd_report_form(f, "typed serial", serial, NF, sy[0], sy[1], sy[2]);
+    wd_report_form(f, "boxed", boxed, NB, by[0], by[1], by[2]);
+    fflush(f);
+
+done:
+    fclose(f);
+    ray_runtime_destroy(rt);
+    return res;
+}
+
 #endif /* __linux__ || __APPLE__ */
 
 /* ==========================================================================
@@ -3254,6 +3535,7 @@ const test_entry_t pool_entries[] = {
     { "pool/claim_once_steal",      test_claim_once_steal,      NULL, NULL },
     { "pool/steal_forced",          test_steal_forced,          NULL, NULL },
     { "pool/steal_forced_cursor",   test_steal_forced_cursor,   NULL, NULL },
+    { "pool/wait_diag",             test_pool_wait_diag,        NULL, NULL },
     { "pool/poll_run_for_zero_drains_ready_event", test_poll_run_for_zero_drains_ready_event, NULL, NULL },
     { "pool/poll_run_for_positive_timeout", test_poll_run_for_positive_timeout, NULL, NULL },
     { "pool/watchdog_hung_workers", test_watchdog_hung_workers, NULL, NULL },
