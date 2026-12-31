@@ -17692,6 +17692,20 @@ static int64_t collect_col_refs_once(ray_t* e, int64_t at, void* arg) {
     col_refs_arg_t* a = (col_refs_arg_t*)arg;
     return a->n = collect_col_refs_form(e, a->tbl, a->out, a->max, a->n);
 }
+/* As in compile_expr, a temporal accessor on a source column takes
+ * precedence over a column named by the whole path (#3132, #3522).
+ * Leave the path free for the evaluator to walk from the source. */
+static bool query_column_accessor(ray_t* tbl, int64_t sym) {
+    if (!ray_sym_is_dotted(sym)) return false;
+    const int64_t* segs;
+    int n = ray_sym_segs(sym, &segs);
+    if (n < 2 || !tbl_has_col(tbl, segs[0])) return false;
+    for (int i = 1; i < n; i++)
+        if (ray_temporal_field_from_sym(segs[i]) < 0 && ray_temporal_trunc_from_sym(segs[i]) < 0 &&
+            ray_temporal_whole_from_sym(segs[i]) < 0) return false;
+    return true;
+}
+
 static int collect_col_refs(ray_t* expr, ray_t* tbl,
                             int64_t* out_syms, int max_out, int n) {
     if (RAY_LIKELY(!form_shared(expr))) return collect_col_refs_form(expr, tbl, out_syms, max_out, n);
@@ -17705,7 +17719,7 @@ static int collect_col_refs_form(ray_t* expr, ray_t* tbl,
     if (!expr || n >= max_out) return n;
     if (expr->type == -RAY_SYM && !(expr->attrs & ATTR_QUOTED)) {
         int64_t want = -1;
-        if (tbl_has_col(tbl, expr->i64)) {
+        if (tbl_has_col(tbl, expr->i64) && !query_column_accessor(tbl, expr->i64)) {
             want = expr->i64;
         } else if (ray_sym_is_dotted(expr->i64)) {
             const int64_t* segs;
@@ -31030,7 +31044,7 @@ static ray_t* eval_reads_whole(ray_t* expr, ray_t* tbl, const int64_t* ids, int6
             if (ray_table_get_col_enc_idx(tbl, c) && !aw_cols_have(ids, n, cn)) continue;
             ray_t* cv = ray_table_col_idx(tbl, c);
             if (cv && RAY_IS_ERR(cv)) { err = cv; break; }
-            if (cv && ray_env_query_bind_column(&index, cn, cv) == RAY_ERR_OOM) {
+            if (cv && !query_column_accessor(tbl, cn) && ray_env_query_bind_column(&index, cn, cv) == RAY_ERR_OOM) {
                 err = ray_error("oom", NULL);
                 break;
             }
@@ -44069,9 +44083,8 @@ static ray_t* bind_referenced_columns(ray_t* tbl, ray_t* const* exprs, int64_t n
         }
         ray_t* cv = ray_table_col_idx(tbl, c);
         if (cv && RAY_IS_ERR(cv)) { err = cv; break; }
-        /* Preserve skipped names (e.g. reserved or conflicting dotted
-         * heads), but never evaluate with a missing binding after OOM. */
-        if (cv && ray_env_query_bind_column(&index, cn, cv) == RAY_ERR_OOM) {
+        /* Skip reserved names, but never evaluate with a missing binding after OOM. */
+        if (cv && !query_column_accessor(tbl, cn) && ray_env_query_bind_column(&index, cn, cv) == RAY_ERR_OOM) {
             err = ray_error("oom", NULL);
             break;
         }
@@ -84453,8 +84466,9 @@ static ray_t* keyless_read_exact(ray_t* col, ray_t* path) {
 
 static ray_t* keyless_exact_read(ray_t* col, ray_t* path, bool mark) {
     const int64_t* segs;
-    if (path && path->type == -RAY_I64 && ray_sym_segs(path->i64, &segs) >= 2 &&
-        !ray_env_has_lexical_local(path->i64)) {
+    /* A dotted let still binds the local dictionary, even when it also
+     * shadows a flat column. Its value supplies no source rows. */
+    if (path && path->type == -RAY_I64 && ray_sym_segs(path->i64, &segs) >= 2) {
         ray_t* local = ray_env_get_lexical_local(segs[0]);
         if (local) return hoist_path_fn(local, path);
     }

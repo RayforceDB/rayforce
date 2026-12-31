@@ -990,8 +990,8 @@ static void env_frame_append(ray_scope_frame_t* f, int64_t sym_id, ray_t* val, u
 
 /* A dict's keys are distinct, a capture's by construction and a received
  * closure's as checked (ray_dict_keys_check), so each binds in the fresh
- * frame without a search, until a dotted name (only a received closure has
- * one) binds its root, which a later key may name again.  The frame is
+ * frame without a search, until a received dotted name binds its root,
+ * which a later key may name again. A captured column stays flat.  The frame is
  * the one just pushed, so a restricted request opened it and may bind in
  * it: ray_env_set_local_rows' access check cannot fail here. */
 ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial) {
@@ -1012,9 +1012,9 @@ ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial) {
     ray_t** value_items = (ray_t**)ray_data(vals);
     /* The captures' row flags apply only while the query frame the closure
      * was made under is the innermost query; anywhere else they are data. */
-    const uint8_t* fl = flags && flags->type == RAY_U8 && flags->len == keys->len &&
-                        serial && serial == ray_env_query_serial()
-                      ? (const uint8_t*)ray_data(flags) : NULL;
+    const uint8_t* captured = flags && flags->type == RAY_U8 && flags->len == keys->len
+                            ? (const uint8_t*)ray_data(flags) : NULL;
+    const uint8_t* fl = captured && serial && serial == ray_env_query_serial() ? captured : NULL;
     ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
     ENV_CLOSURE_STAT(replays);
 #ifdef DEBUG
@@ -1026,7 +1026,8 @@ ray_err_t ray_env_push_capture(ray_t* capture, ray_t* flags, uint32_t serial) {
     for (int64_t i = 0; i < keys->len && err == RAY_OK; i++) {
         int64_t sym = ray_read_sym(ray_data(keys), i, RAY_SYM, keys->attrs);
         uint8_t r = fl ? fl[i] : 0;
-        if (ray_sym_is_dotted(sym)) distinct = false;
+        /* A column's name stays flat even after its row provenance expires. */
+        if (ray_sym_is_dotted(sym) && !(captured && (captured[i] & RAY_CAP_COLUMN))) distinct = false;
         if (RAY_UNLIKELY(!distinct))
             err = ray_env_set_local_rows(sym, value_items[i], r & (uint8_t)~RAY_CAP_COLUMN);
         else if (RAY_UNLIKELY(ray_sym_is_reserved(sym) && !ray_sym_is_ipc_hook(sym)))
@@ -2366,12 +2367,22 @@ ray_err_t ray_env_let_local_rows(int64_t sym_id, ray_t* val, uint8_t rows) {
 }
 
 static ray_err_t env_let_rows(int64_t sym_id, ray_t* val, uint8_t rows, bool column) {
-    if (!__VM || ray_sym_is_dotted(sym_id) || __VM->scope_depth <= __VM->scope_base) {
+    /* Columns bind by their whole name. Only a dotted let writes a
+     * member of a local dictionary (#3522). */
+    if (!__VM || (!column && ray_sym_is_dotted(sym_id)) || __VM->scope_depth <= __VM->scope_base) {
         ray_err_t err = ray_env_set_local(sym_id, val);
         if (err == RAY_OK) {
             env_note_let(sym_id);
             if (!column && __VM && __VM->scope_depth > __VM->scope_base) {
                 ray_scope_frame_t* f = &__VM->scope_stack[__VM->scope_depth - 1];
+                /* A dotted let still builds its dictionary. Shadow a flat
+                 * column of the same name in the let's own frame too. */
+                if (ray_env_binding_rows(sym_id) >= 0) {
+                    int32_t at = -1;
+                    err = env_frame_bind_at(f, sym_id, val, rows, &at);
+                    if (err != RAY_OK) return err;
+                    if (f->kind == RAY_SCOPE_QUERY && at >= 0) mark_query_user_let(f, at, true);
+                }
                 if (f->kind == RAY_SCOPE_QUERY) {
                     int64_t root = shadow_head(sym_id);
                     for (int32_t i = 0; i < f->count; i++)
@@ -2392,7 +2403,7 @@ static ray_err_t env_let_rows(int64_t sym_id, ray_t* val, uint8_t rows, bool col
         uint64_t bit = UINT64_C(1) << at;
         if (f->noted & bit) return RAY_OK;
         f->noted |= bit;
-        env_frame_note(f, sym_id);   /* recorded twice at worst: harmless */
+        env_frame_note(f, shadow_head(sym_id));
     } else {
         env_note_let(sym_id);
     }
@@ -2448,12 +2459,11 @@ static bool env_global_is_builtin_registration(int64_t sym_id) {
  * the scope we are writing to (global or local frame), or NULL.  bind_fn
  * rebinds the new top-level dict in that same scope.  Walks the existing
  * chain (if any) for intermediate dicts, then COW-rebuilds bottom-up using
- * dict_upsert. Auto-creates missing intermediates as empty dicts. For a
- * frame, known is the head position (count to append), or -1 to search. */
+ * dict_upsert. Auto-creates missing intermediates as empty dicts. */
 static ray_err_t env_set_dotted(int64_t sym_id, ray_t* val,
                                 ray_t* (*base_lookup)(int64_t),
                                 ray_err_t (*bind_fn)(int64_t, ray_t*),
-                                int32_t scope, int32_t known) {
+                                int32_t scope) {
     const int64_t* segs;
     int n = ray_sym_segs(sym_id, &segs);
     if (n < 2) return RAY_ERR_TYPE;   /* dotted flag without segments */
@@ -2463,12 +2473,11 @@ static ray_err_t env_set_dotted(int64_t sym_id, ray_t* val,
      * non-dict intermediate is an error. */
     ray_t* parents[256];
     parents[0] = NULL;
+    int32_t known = 0;
     if (scope >= 0) {
         ray_scope_frame_t* f = &__VM->scope_stack[scope];
-        if (known < 0) {
-            for (known = 0; known < f->count; known++)
-                if (f->keys[known] == segs[0]) break;
-        }
+        for (; known < f->count; known++)
+            if (f->keys[known] == segs[0]) break;
         if (known < f->count) parents[0] = f->vals[known];
     } else {
         parents[0] = base_lookup(segs[0]);
@@ -2671,18 +2680,15 @@ ray_err_t ray_env_query_bind_column(ray_query_bind_t* ix, int64_t sym, ray_t* va
         ix->enabled = false;
         return ray_env_set_query_local(sym, val);
     }
-    bool dotted = ray_sym_is_dotted(sym);
-    int64_t head = dotted ? shadow_head(sym) : sym;
-    int32_t* key = env_bind_slot(ix, f->keys, head, false);
+    int32_t* key = env_bind_slot(ix, f->keys, sym, false);
     int32_t at = *key ? *key - 1 : f->count;
-    ray_err_t err = dotted ? env_set_dotted(sym, val, NULL, NULL, __VM->scope_depth - 1, at)
-                           : env_frame_put(f, sym, val, 1, NULL, at);
+    ray_err_t err = env_frame_put(f, sym, val, 1, NULL, at);
     if (err != RAY_OK) return err;
     *key = at + 1;
-    /* Match env_let_rows: plain keys below 64 use the noted bit, while
-     * dotted keys always check their head in the shadow list. */
+    /* Only the shadow index uses the head, as ray_env_shadowed does. */
+    int64_t head = shadow_head(sym);
     int32_t* shadow = env_bind_slot(ix, f->shadows, head, true);
-    if (!dotted && at < 64) {
+    if (at < 64) {
         uint64_t bit = UINT64_C(1) << at;
         if (f->noted & bit) return RAY_OK;
         f->noted |= bit;
@@ -2767,7 +2773,7 @@ bool ray_sym_is_reserved(int64_t sym_id) {
 
 ray_err_t ray_env_bind(int64_t sym_id, ray_t* val) {
     if (ray_sym_is_dotted(sym_id)) {
-        return env_set_dotted(sym_id, val, ray_env_get_global, env_bind_global, -1, -1);
+        return env_set_dotted(sym_id, val, ray_env_get_global, env_bind_global, -1);
     }
     return env_bind_global(sym_id, val);
 }
@@ -2787,7 +2793,7 @@ ray_err_t ray_env_set(int64_t sym_id, ray_t* val) {
      * flip, env_bind_global would also be reached via ray_env_bind below
      * and the slot would carry user=0 — leaving it out of <base>.qdb. */
     if (ray_sym_is_dotted(sym_id))
-        return env_set_dotted(sym_id, val, ray_env_get_global, env_bind_global_user, -1, -1);
+        return env_set_dotted(sym_id, val, ray_env_get_global, env_bind_global_user, -1);
     return env_bind_global_user(sym_id, val);
 }
 
@@ -2962,7 +2968,7 @@ ray_err_t ray_env_target_set(const ray_env_target_t* target, ray_t* value) {
     if (target->scope < 0) return ray_env_set(target->name, value);
     if (!__VM || target->scope >= __VM->scope_depth) return RAY_ERR_NAME;
     ray_err_t err = target->dotted
-        ? env_set_dotted(target->name, value, NULL, NULL, target->scope, -1)
+        ? env_set_dotted(target->name, value, NULL, NULL, target->scope)
         : env_frame_bind(&__VM->scope_stack[target->scope], target->root, value);
     if (err != RAY_OK) return err;
     if (!target->dotted) env_names_raise(target->scope, target->root);
@@ -3769,7 +3775,7 @@ ray_err_t ray_env_set_local(int64_t sym_id, ray_t* val) {
         return RAY_ERR_ACCESS;
     if (__VM->scope_depth <= __VM->scope_base) return ray_env_set(sym_id, val);
     if (ray_sym_is_dotted(sym_id)) {
-        return env_set_dotted(sym_id, val, lookup_top_frame, env_bind_local, -1, -1);
+        return env_set_dotted(sym_id, val, lookup_top_frame, env_bind_local, -1);
     }
     return env_bind_local(sym_id, val);
 }
