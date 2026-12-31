@@ -33,6 +33,7 @@
 #include "ops/ops.h"    /* RAY_LAZY, ray_lazy_materialize */
 #include "ops/internal.h"
 #include "mem/heap.h"
+#include "vec/atom.h"    /* ray_str_adopt */
 #include "core/numparse.h"
 #include "core/termesc.h"   /* an error line is escaped (#1935) */
 #include <stdarg.h>
@@ -122,6 +123,10 @@ static void fmt_destroy(fmt_buf_t* b) {
     }
 }
 
+/* A buffer grown to this many bytes or more grows through ray_realloc_raw,
+ * in place once it is a direct block; a smaller one as a fresh block. */
+#define FMT_RAW_GROW_MIN ((int64_t)1 << 20)
+
 /* extra is int64 so a >2GiB length from a call site reaches the ceiling check
  * intact instead of wrapping int32 first (a length in [2^31,2^32) used to wrap
  * negative and, via the fast path below, sneak past as a no-grow "fit"). */
@@ -162,15 +167,28 @@ static void fmt_ensure_space(fmt_buf_t* b, int64_t extra, bool terminator) {
         new_cap *= 2;
     if (new_cap > (int64_t)INT32_MAX)
         new_cap = INT32_MAX;
-    ray_t* new_block = ray_alloc((size_t)new_cap);
-    if (!new_block) {   /* ray_alloc returns NULL on failure, never an error object */
-        b->err = true; b->err_msg = "out of memory growing the output buffer";
-        return;
+    char* new_buf;
+    if (RAY_LIKELY(new_cap < FMT_RAW_GROW_MIN)) {
+        ray_t* new_block = ray_alloc((size_t)new_cap);
+        if (!new_block) {   /* ray_alloc returns NULL on failure, never an error object */
+            b->err = true; b->err_msg = "out of memory growing the output buffer";
+            return;
+        }
+        new_buf = (char*)ray_data(new_block);
+        memcpy(new_buf, b->buf, (size_t)b->len);
+        ray_free(b->block);
+    } else {
+        /* A large buffer grows in place, and the blocks it outgrows are
+         * not kept: each was held beside its successor (#3550).  As plain
+         * bytes, since ray_realloc_raw sets the block's length. */
+        b->block->type = RAY_U8;
+        new_buf = ray_realloc_raw(b->buf, (size_t)new_cap);
+        if (!new_buf) {   /* the old buffer is kept, still ours */
+            b->err = true; b->err_msg = "out of memory growing the output buffer";
+            return;
+        }
     }
-    char*  new_buf   = (char*)ray_data(new_block);
-    memcpy(new_buf, b->buf, (size_t)b->len);
-    ray_free(b->block);
-    b->block = new_block;
+    b->block = (ray_t*)(new_buf - 32);   /* the block header before the data */
     b->buf   = new_buf;
     b->cap   = (int32_t)new_cap;   /* new_cap <= INT32_MAX by the clamp above */
 }
@@ -245,6 +263,14 @@ static ray_t* fmt_to_str(fmt_buf_t* b) {
             : ray_error("format", "%s", b->err_msg ? b->err_msg : "output buffer error");
         fmt_destroy(b);
         return e;
+    }
+    if (RAY_UNLIKELY(ray_is_direct(b->block))) {
+        /* The buffer becomes the string: copied, the text was held twice. */
+        ray_t* blk = b->block;
+        size_t len = (size_t)b->len;
+        b->block = NULL;
+        fmt_destroy(b);
+        return ray_str_adopt(blk, len);
     }
     ray_t* result = ray_str(b->buf, (size_t)b->len);
     fmt_destroy(b);
