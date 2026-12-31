@@ -26013,6 +26013,136 @@ static ray_t* helper_spread_fn(ray_t* x) {
     return scalar_agg_rows(x, n);
 }
 
+/* ---- An `if` with a raising arm, given to a helper under by: (#3620) ----
+ * (A (if (> v 9) (raise "x") v)) by: k ran the evaluator's `if` over each
+ * group's whole columns, which evaluates every arm: the raise of an arm no
+ * row takes was the query's, where the select without by: and the update
+ * evaluate such an `if` one arm per row before the call (arg_ifs_walk).
+ * helper_spread_walk wraps just that argument, (aif <if> <cols>), when
+ * every condition is shown to give one boolean per row (group_row_cond)
+ * and an arm is a direct call of raise: the evaluator's `if` then
+ * evaluates every arm over every group, the raise among them, so no answer
+ * the base gave changes.  Any other argument, the arithmetic beside it, an
+ * `if` whose arms all give values (whose common numeric type an arm no row
+ * takes still sets) and one with a condition not so shown, which may be one
+ * value that decides before the raise is reached, stay as written. */
+static int rw_if_kind(ray_t* e, ray_t* tbl);
+static bool arm_is_raise(ray_t* a, ray_t* tbl);
+static bool helper_call_head(ray_t* h, ray_t* tbl);
+static bool update_expr_effect_free(ray_t* expr);
+static ray_t* query_eval_rowwise_if(ray_t* e, ray_t* tbl);
+static ray_t* rw_force(ray_t* v);
+
+/* Is `a` shown to be a value per row of `tbl` or a constant: a column no
+ * local hides, an atom written, or + - * % of two such?  `*col` is set when
+ * it reads a column.  Anything else, an aggregate, a call of a helper, a
+ * global name, is not shown. */
+static bool group_row_value(ray_t* a, ray_t* tbl, int depth, bool* col) {
+    if (!a) return false;
+    if (a->type == -RAY_SYM && !(a->attrs & ATTR_QUOTED)) {
+        if (!tbl_has_col(tbl, a->i64) || ray_env_get_lexical_local(a->i64)) return false;
+        *col = true;
+        return true;
+    }
+    if (a->type < 0) return true;   /* an atom written, a quoted symbol among them */
+    if (a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || a->len != 3 || depth > 8) return false;
+    ray_t** as = (ray_t**)ray_data(a);
+    if (!select_head_is_builtin(as[0], "+") && !select_head_is_builtin(as[0], "-") &&
+        !select_head_is_builtin(as[0], "*") && !select_head_is_builtin(as[0], "%")) return false;
+    return group_row_value(as[1], tbl, depth + 1, col) && group_row_value(as[2], tbl, depth + 1, col);
+}
+
+/* Is the condition `c` shown to give one boolean per row: a comparison of
+ * two group_row_value operands, one of them reading a column, (> v 9)?
+ * One not so shown, (and (> (count v) 200) ..), may be one value. */
+static bool group_row_cond(ray_t* c, ray_t* tbl) {
+    if (!c || c->type != RAY_LIST || (c->attrs & ATTR_QUOTED) || c->len != 3) return false;
+    ray_t** cs = (ray_t**)ray_data(c);
+    if (!select_head_is_builtin(cs[0], ">") && !select_head_is_builtin(cs[0], "<") &&
+        !select_head_is_builtin(cs[0], ">=") && !select_head_is_builtin(cs[0], "<=") &&
+        !select_head_is_builtin(cs[0], "==") && !select_head_is_builtin(cs[0], "!=")) return false;
+    bool col = false;
+    return group_row_value(cs[1], tbl, 0, &col) && group_row_value(cs[2], tbl, 0, &col) && col;
+}
+
+/* Is `e`, a helper's argument, an `if` each of whose conditions is shown
+ * to give one boolean per row (group_row_cond) and one of whose arms is a
+ * direct call of raise, free of effects?  A condition that may be one
+ * value, (> (count v) 200), may choose an arm before the raise is reached:
+ * such an `if` keeps the evaluator's reading. */
+static bool group_arg_if_raises(ray_t* e, ray_t* tbl) {
+    if (!rw_if_kind(e, tbl)) return false;   /* (if c1 r1 .. cn rn else): len even, at least 4 */
+    ray_t** es = (ray_t**)ray_data(e);
+    bool raise = arm_is_raise(es[e->len - 1], tbl);
+    for (int64_t i = 1; i < e->len - 1; i += 2) {   /* ci at i, ri at i + 1 */
+        if (!group_row_cond(es[i], tbl)) return false;
+        if (!raise && arm_is_raise(es[i + 1], tbl)) raise = true;
+    }
+    return raise && update_expr_effect_free(e);
+}
+
+/* (aif e cols): the value of the `if` `e` over the current group's rows,
+ * one arm per row (query_eval_rowwise_if) over a table of the columns
+ * `cols` (I64 ids) it reads, their group slices as the per-group pass
+ * bound them (bind_col_slice): nothing is gathered again.  Evaluated where
+ * the argument was, so the helper's other arguments run in their order.
+ * The pass's error is the answer: of the raising arms rows of the group
+ * take, the earliest in the chain's.  Anything the pass declines, no group's rows (the
+ * zero-groups probe) or no value per row of one type, is `e` evaluated as
+ * written, as before.  Only group_arg_if_wrap writes the call. */
+static ray_t* group_arg_if_fn(ray_t** args, int64_t n) {
+#ifdef DEBUG
+    assert(n == 2 && args[0] && args[1] && args[1]->type == RAY_I64);
+#endif
+    (void)n;
+    ray_t* e = args[0];
+    ray_t* cols = args[1];
+    const int64_t* ids = (const int64_t*)ray_data(cols);
+    ray_t* sub = ray_table_new(cols->len);
+    int64_t nrows = -1;
+    for (int64_t i = 0; i < cols->len && sub && !RAY_IS_ERR(sub); i++) {
+        ray_t* c = ray_env_get(ids[i]);
+        if (!c || RAY_IS_ERR(c) || !ray_is_vec(c) || ray_is_lazy(c) || (nrows >= 0 && c->len != nrows)) {
+            ray_release(sub);
+            sub = NULL;
+            break;
+        }
+        nrows = c->len;
+        sub = ray_table_add_col(sub, ids[i], c);   /* consumes sub, also on failure */
+    }
+    if (sub && RAY_IS_ERR(sub)) return sub;
+    ray_t* v = NULL;
+    if (sub && nrows > 0) {
+        v = query_eval_rowwise_if(e, sub);
+        if (v) v = rw_force(v);
+        if (v && !RAY_IS_ERR(v) && !(ray_is_vec(v) && v->type != RAY_LIST && v->len == nrows)) {
+            ray_release(v);
+            v = NULL;
+        }
+    }
+    if (sub) ray_release(sub);
+    if (v) return v;
+    v = ray_eval(e);
+    if (v && !RAY_IS_ERR(v) && ray_is_lazy(v)) v = ray_lazy_materialize(v);
+    return v;
+}
+
+/* (aif e cols) for the argument `e` (borrowed); `*aif` made on first use. */
+static ray_t* group_arg_if_wrap(ray_t* e, ray_t* tbl, ray_t** aif) {
+    if (!*aif) *aif = ray_fn_core_vary("aif", RAY_FN_SPECIAL_FORM, group_arg_if_fn);
+    if (!*aif || RAY_IS_ERR(*aif)) return ray_error("oom", NULL);
+    int64_t nmax = ray_table_ncols(tbl);
+    ray_t* cols = ray_vec_new(RAY_I64, nmax > 0 ? nmax : 1);
+    if (!cols || RAY_IS_ERR(cols)) return cols ? cols : ray_error("oom", NULL);
+    cols->len = collect_col_refs(e, tbl, (int64_t*)ray_data(cols), (int)nmax, 0);
+    ray_t* w = ray_list_new(3);
+    if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, *aif);
+    if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, e);
+    if (w && !RAY_IS_ERR(w)) w = ray_list_append_take(w, cols);
+    ray_release(cols);
+    return w ? w : ray_error("oom", NULL);
+}
+
 /* `e` with each argument of an aggregate call that still calls a helper
  * (one query_inline_helpers could not expand) wrapped in `sp`; `e` itself
  * (retained) when none is.  A lambda, a quoted form or a nested query keeps
@@ -26056,7 +26186,12 @@ static bool helper_aggs_param(ray_t* e, ray_t* tbl) {
     return expr_reads_rows_outside_agg(es[j + 1], tbl, true);
 }
 
-typedef struct { ray_t* sp; ray_t* tbl; } helper_spread_t;
+typedef struct {
+    ray_t* sp; ray_t* tbl;
+    ray_t*  root;   /* the output's text, for its lets (group_arg_if_raises) */
+    int*    lets;   /* -1 until read */
+    ray_t** aif;    /* group_arg_if_fn, made on first use */
+} helper_spread_t;
 static ray_t* helper_spread_walk_form(ray_t* e, const helper_spread_t* hs);
 static int64_t helper_spread_walk_walk(ray_t* e, int64_t at, void* arg) {
     (void)at;
@@ -26081,8 +26216,16 @@ static ray_t* helper_spread_walk_form(ray_t* e, const helper_spread_t* hs) {
     if (!out || RAY_IS_ERR(out)) return out ? out : ray_error("oom", NULL);
     ray_t** os = (ray_t**)ray_data(out);
     bool changed = false;
+    /* a helper's argument that is an `if` with a raising arm (#3620); a
+     * name the output's let binds may be one the `if` reads */
+    bool helper = hs->aif && helper_call_head(h, hs->tbl);
     for (int64_t k = 0; k < e->len; k++) {
-        ray_t* c = k == 0 ? (ray_retain(es[0]), es[0]) : helper_spread_walk(es[k], hs);
+        ray_t* c;
+        if (RAY_UNLIKELY(helper && k > 0 && group_arg_if_raises(es[k], hs->tbl) &&
+                         (*hs->lets >= 0 ? !*hs->lets : !(*hs->lets = query_text_lets(hs->root, 0)))))
+            c = group_arg_if_wrap(es[k], hs->tbl, hs->aif);
+        else
+            c = k == 0 ? (ray_retain(es[0]), es[0]) : helper_spread_walk(es[k], hs);
         if (c && !RAY_IS_ERR(c) && k > 0 && agg && query_expr_has_helper(es[k]) &&
             !helper_aggs_param(es[k], hs->tbl)) {
             ray_t* w = ray_list_new(2);
@@ -27368,9 +27511,12 @@ static ray_t* nonagg_eval_per_group_core(ray_t* expr, ray_t* tbl,
             g_query_dependencies = prev; do_bound_pop(&db);
             return sp ? sp : ray_error("oom", NULL);
         }
-        helper_spread_t hsw = { .sp = sp, .tbl = tbl };
+        int lets = -1;
+        ray_t* aif = NULL;
+        helper_spread_t hsw = { .sp = sp, .tbl = tbl, .root = edged, .lets = &lets, .aif = &aif };
         ray_t* spread = helper_spread_walk(edged, &hsw);
         ray_release(sp);
+        if (aif && !RAY_IS_ERR(aif)) ray_release(aif); else if (aif) ray_error_free(aif);
         ray_release(edged);
         edged = spread;
         if (!edged || RAY_IS_ERR(edged)) {

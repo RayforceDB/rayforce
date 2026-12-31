@@ -1,0 +1,109 @@
+;; @also-unfused
+;; A grouped select gives a helper an `if` over the rows as the select
+;; without by: and the update do: each group's `if` is evaluated one arm
+;; per row before the call, and an arm no row of the group takes is not
+;; run (#3620).  The per-group evaluator ran the evaluator's `if` over the
+;; group's whole columns, which evaluates both arms: the raise of an arm no
+;; row takes was the query's.
+
+(set t (table [k v w] (list [1 1 2] [1 2 3] [10 20 30])))
+(set A (fn [x] (sum (+ x x))))
+(set B (fn [x] (let y (+ x x)) (sum y)))
+(set H (fn [x] (sum (+ x w))))
+(set I (fn [x] x))
+
+;; -- the reported query, both helper forms --
+(at (select {r: (A (if (> v 9) (raise "x") v)) from: t by: k}) 'r) -- [6 6]
+(at (select {r: (A (if (> v 9) (raise "x") v)) from: t by: k}) 'k) -- [1 2]
+(at (select {r: (B (if (> v 9) (raise "x") v)) from: t by: k}) 'r) -- [6 6]
+(type (at (select {r: (A (if (> v 9) (raise "x") v)) from: t by: k}) 'r)) -- 'I64
+;; the raise in the fallback arm, and in a later arm of a chain
+(at (select {r: (A (if (<= v 9) v (raise "x"))) from: t by: k}) 'r) -- [6 6]
+(at (select {r: (A (if (> v 20) 0 (> v 9) (raise "x") v)) from: t by: k}) 'r) -- [6 6]
+
+;; -- with where:, and beside a sibling output --
+(at (select {r: (A (if (> v 9) (raise "x") v)) from: t by: k where: (> v 1)}) 'r) -- [4 6]
+(at (select {r: (A (if (> v 9) (raise "x") v)) s: (count v) from: t by: k}) 'r) -- [6 6]
+(at (select {r: (A (if (> v 9) (raise "x") v)) s: (count v) from: t by: k}) 's) -- [2 1]
+
+;; -- other keys: a computed key, two keys --
+(at (select {r: (A (if (> v 9) (raise "x") v)) from: t by: {kk: (% v 2)}}) 'r) -- [8 4]
+(at (select {r: (A (if (> v 9) (raise "x") v)) from: t by: [k w]}) 'r) -- [2 4 6]
+
+;; -- a column the helper's body reads, not its argument --
+(at (select {r: (H (if (> v 9) (raise "x") v)) from: t by: k}) 'r) -- [33 33]
+
+;; -- an arm some row takes still raises; in one group only too --
+(set E (fn [e] e))
+(try (select {r: (A (if (> v 2) (raise "x") v)) from: t by: k}) E) -- "x"
+(try (select {r: (B (if (> v 2) (raise "x") v)) from: t by: k}) E) -- "x"
+(try (select {r: (A (if (> v 1) (if (> w 25) (raise "y") v) 0)) from: t by: k}) E) -- "y"
+
+;; -- arms of int and float: one type per group --
+(at (select {r: (A (if (> v 1) v 0.5)) from: t by: k}) 'r) -- [5.0 6.0]
+(at (select {r: (A (if (> v 9) (raise "x") 0.5)) from: t by: k}) 'r) -- [2.0 1.0]
+(at (select {r: (I (if (> v 1) v 0)) from: t by: k}) 'r) -- (list [0 2] [3])
+
+;; -- an `if` with no raising arm keeps the whole-group route: the arms'
+;; common numeric type, set by an arm no row takes, is the helper's as before
+(set tb (table [k v] (list [1 1 2] [1 2 5000000000000000000])))
+(at (select {r: (B (if (< v 0) (+ v 0.5) v)) from: tb by: k}) 'r) -- [6.0 1e19]
+(type (at (select {r: (B (if (< v 0) (+ v 0.5) v)) from: tb by: k}) 'r)) -- 'F64
+(at (select {r: (B (if (< v 0) (+ v 0.5) v)) from: t by: k}) 'r) -- [6.0 6.0]
+(set N0 0)
+(at (select {r: (B (if (> v 9) N0 v)) from: t by: k}) 'r) -- [6 6]
+(at (select {r: (B (if (> v 9) (+ v 1) v)) from: t by: k}) 'r) -- [6 6]
+;; a raise behind a scalar guard elsewhere in the output, or inside the
+;; float arm, does not change how the helper's argument is evaluated
+(at (select {r: (+ (B (if (< v 0) (+ v 0.5) v)) (if (> (count v) 200) (raise "x") 0)) from: tb by: k}) 'r) -- [6.0 1e19]
+(type (at (select {r: (+ (B (if (< v 0) (+ v 0.5) v)) (if (> (count v) 200) (raise "x") 0)) from: tb by: k}) 'r)) -- 'F64
+(at (select {r: (B (if (< v 0) (if (> (count v) 200) (raise "x") (+ v 0.5)) v)) from: tb by: k}) 'r) -- [6.0 1e19]
+(type (at (select {r: (B (if (< v 0) (if (> (count v) 200) (raise "x") (+ v 0.5)) v)) from: tb by: k}) 'r)) -- 'F64
+;; a raising argument of one helper leaves another helper's argument alone
+(at (select {r: (+ (B (if (< v 0) (+ v 0.5) v)) (A (if (< v 0) (raise "x") 0))) from: tb by: k}) 'r) -- [6.0 1e19]
+(type (at (select {r: (+ (B (if (< v 0) (+ v 0.5) v)) (A (if (< v 0) (raise "x") 0))) from: tb by: k}) 'r)) -- 'F64
+(set A2 (fn [x y] (+ (sum x) (sum y))))
+(at (select {r: (A2 (if (> v 9) (raise "x") v) w) from: t by: k}) 'r) -- [33 33]
+;; a condition of one value in the chain may choose an arm before the
+;; raise is reached: the `if` is evaluated as written, its float arm sets
+;; the type as before
+(at (select {r: (B (if (> (count v) 200) (raise "x") (< v 0) (+ v 0.5) v)) from: tb by: k}) 'r) -- [6.0 1e19]
+(type (at (select {r: (B (if (> (count v) 200) (raise "x") (< v 0) (+ v 0.5) v)) from: tb by: k}) 'r)) -- 'F64
+(at (select {r: (B (if (< v 0) (+ v 0.5) (> (count v) 200) (raise "x") v)) from: tb by: k}) 'r) -- [6.0 1e19]
+(type (at (select {r: (B (if (< v 0) (+ v 0.5) (> (count v) 200) (raise "x") v)) from: tb by: k}) 'r)) -- 'F64
+(at (select {r: (B (if (< v 0) (+ v 0.5) (< (count v) 200) v (raise "x"))) from: tb by: k}) 'r) -- [6.0 1e19]
+;; a compound condition of one value is evaluated as written too
+(at (select {r: (B (if (and (> (count v) 200) (> (max v) 0)) (raise "x") (< v 0) (+ v 0.5) v)) from: tb by: k}) 'r) -- [6.0 1e19]
+(type (at (select {r: (B (if (and (> (count v) 200) (> (max v) 0)) (raise "x") (< v 0) (+ v 0.5) v)) from: tb by: k}) 'r)) -- 'F64
+(at (select {r: (B (if (or (> (count v) 200) (> (max v) 9e18)) (raise "x") (< v 0) (+ v 0.5) v)) from: tb by: k}) 'r) -- [6.0 1e19]
+(at (select {r: (B (if (do (> (count v) 200)) (raise "x") (< v 0) (+ v 0.5) v)) from: tb by: k}) 'r) -- [6.0 1e19]
+(at (select {r: (B (if (if (> (count v) 1) (> (count v) 200) false) (raise "x") (< v 0) (+ v 0.5) v)) from: tb by: k}) 'r) -- [6.0 1e19]
+;; a condition of arithmetic on columns reads the rows
+(at (select {r: (A (if (> (+ v w) 99) (raise "x") v)) from: t by: k}) 'r) -- [6 6]
+;; of two raising arms, the one a row takes raises; of two rows take, the
+;; earlier in the chain
+(try (select {r: (A (if (> v 9) (raise "x") (> v 2) (raise "y") v)) from: (table [k v] (list [1 1] [3 10])) by: k}) E) -- "x"
+(try (select {r: (B (if (> v 9) (raise "x") (> v 2) (raise "y") v)) from: t by: k}) E) -- "y"
+(try (select {r: (A (if (> v 2) (raise "y") (> v 9) (raise "x") v)) from: t by: k}) E) -- "y"
+;; a scalar condition chooses one arm, as before
+(at (select {r: (A (if (> (count v) 9) (raise "x") v)) from: t by: k}) 'r) -- [6 6]
+
+;; -- rows where: drops, a group take: omits, a group of one row --
+(at (select {r: (A (if (> v 2) (raise "x") v)) from: t by: k where: (< v 3)}) 'r) -- [6]
+(at (select {r: (A (if (> v 2) (raise "x") v)) from: t by: k take: 1}) 'r) -- [6]
+(at (select {r: (A (if (> v 9) (raise "x") v)) from: (table [k v] (list [1 2] [1 3])) by: k}) 'r) -- [2 6]
+
+;; -- no group: the result type is as before --
+(type (at (select {r: (A (if (> v 9) (raise "x") v)) from: t by: k where: (> v 99)}) 'r)) -- 'LIST
+(count (select {r: (A (if (> v 9) (raise "x") v)) from: t by: k where: (> v 99)})) -- 0
+
+;; -- the select without by: and the update by: answer as before --
+(at (select {r: (A (if (> v 9) (raise "x") v)) from: t}) 'r) -- [12]
+(at (update {r: (A (if (> v 9) (raise "x") v)) from: t by: k}) 'r) -- [6 6 6]
+(at (select {r: (H (if (> v 9) (raise "x") v)) from: t}) 'r) -- [66]
+
+;; -- a helper with an effect keeps its route and its calls, as before --
+(set cnt 0)
+(set C (fn [x] (set cnt (+ cnt 1)) (sum x)))
+(at (select {r: (C (if (> v 9) 0 v)) from: t by: k}) 'r) -- [3 3]
+cnt -- 1
