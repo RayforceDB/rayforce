@@ -5259,6 +5259,15 @@ the result arms of an `if`. Comparisons, conditions and calls such as
 `(til (sum (E)))` keep their previous behavior. Previously the two arithmetic
 expressions gave `5` and `10` regardless of row count. For the old scalar result,
 compute `(* 2 (E))` outside the query if `E` needs no columns.
+Under arithmetic, `sum` admits the helper's atom as it does alone
+([#3560](https://github.com/RayforceDB/rayforce/issues/3560)). If `E`
+returns a `DATE`, `TIMESTAMP` or `0Nd`, `(+ 0 (sum (E)))` raises `type`
+(`select: aggregation does not admit input type DATE`) after its one call.
+This holds beside `k: 7` and over no kept rows, as bare `(sum (E))` raises,
+and also for a helper that reads a column, such as
+`(fn [] (do (set n (+ n 1)) (first d)))`. Previously the date came back
+unchanged. To get the date itself, call `(E)` outside the query, or use
+`(first (E))` in place of `(sum (E))`, which gives `[2024.01.01]`.
 
 The same holds when such a helper takes an aggregate of the kept rows as an
 argument ([#3348](https://github.com/RayforceDB/rayforce/issues/3348)): in
