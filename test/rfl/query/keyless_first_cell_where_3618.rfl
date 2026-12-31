@@ -1,0 +1,70 @@
+;; @also-unfused
+;; #3618: under where:, (first l) or (last l) over a LIST column is the whole
+;; kept cell, and a reduction of it inside arithmetic, beside a literal or
+;; beside a row output reads that whole cell: where:'s row mask is never
+;; applied to it again, even when the cell is as long as the table.  Each
+;; select equals the same select over a table of only the kept rows.
+(set t (table [x l] (list [1 20] (list [1 2 3] [4 5]))))
+(set k (table [x l] (list [20] (list [4 5]))))
+
+;; the picked cell beside a literal: one row, the whole cell
+(value (select {a: (first l) k: 5 from: t where: (> x 10)})) -- (list (list [4 5]) [5])
+(select {a: (first l) k: 5 from: t where: (> x 10)}) -- (select {a: (first l) k: 5 from: k})
+(value (select {a: (last l) k: 5 from: t where: (> x 10)})) -- (list (list [4 5]) [5])
+(select {a: (last l) k: 5 from: t where: (> x 10)}) -- (select {a: (last l) k: 5 from: k})
+
+;; a reduction of the named cell in arithmetic, beside a literal
+(value (select {a: (first l) k: 5 r: (+ (count a) (sum x)) from: t where: (> x 10)})) -- (list (list [4 5]) [5] [22])
+(select {a: (first l) k: 5 r: (+ (count a) (sum x)) from: t where: (> x 10)}) -- (select {a: (first l) k: 5 r: (+ (count a) (sum x)) from: k})
+(select {a: (last l) k: 5 r: (+ (count a) (sum x)) from: t where: (> x 10)}) -- (select {a: (last l) k: 5 r: (+ (count a) (sum x)) from: k})
+(value (select {a: (first l) z: (sum x) r: (+ z 1) from: t where: (> x 10)})) -- (list (list [4 5]) [20] [21])
+(select {a: (first l) z: (sum x) r: (+ z 1) from: t where: (> x 10)}) -- (select {a: (first l) z: (sum x) r: (+ z 1) from: k})
+(value (select {a: (first l) k: 5 r: (+ (count a) 1) from: t where: (> x 10)})) -- (list (list [4 5]) [5] [3])
+(value (select {a: (first l) k: 5 r: (+ (count a) (count x)) from: t where: (> x 10)})) -- (list (list [4 5]) [5] [3])
+(value (select {a: (first l) k: 5 r: (+ (sum a) (sum x)) from: t where: (> x 10)})) -- (list (list [4 5]) [5] [29])
+(value (select {a: (first l) k: 5 r: (count a) from: t where: (> x 10)})) -- (list (list [4 5]) [5] [2])
+;; beside a row output: the cell and the reduction on each kept row
+(select {a: (first l) n: x r: (+ (count a) (sum x)) from: t where: (> x 10)}) -- (select {a: (first l) n: x r: (+ (count a) (sum x)) from: k})
+(value (select {r: (+ (count (first l)) (sum x)) n: x from: t where: (> x 10)})) -- (list [22] [20])
+
+;; the reduction written in place, inside arithmetic
+(value (select {r: (+ (count (first l)) 1) from: t where: (> x 10)})) -- (list [3])
+(value (select {r: (+ (count (first l)) 1) k: 5 from: t where: (> x 10)})) -- (list [3] [5])
+(value (select {r: (+ (count (first l)) (sum x)) from: t where: (> x 10)})) -- (list [22])
+(value (select {r: (+ (sum (first l)) (sum x)) from: t where: (> x 10)})) -- (list [29])
+(value (select {r: (+ (count (first l)) (count x)) from: t where: (> x 10)})) -- (list [3])
+(value (select {r: (* 2 (count (first l))) from: t where: (> x 10)})) -- (list [4])
+(value (select {r: (+ (sum (last l)) 1) from: t where: (> x 10)})) -- (list [10])
+(select {r: (+ (sum (first l)) (sum x)) from: t where: (> x 10)}) -- (select {r: (+ (sum (first l)) (sum x)) from: k})
+(value (select {r: (count (first l)) k: 7 from: t where: (> x 10)})) -- (list [2] [7])
+(value (select {r: (sum (first l)) k: 7 from: t where: (> x 10)})) -- (list [9] [7])
+
+;; a kept cell of another length than the rows: whole, no length error
+(set t2 (table [x l] (list [1 20] (list [1 2 3] [4 5 6]))))
+(value (select {a: (first l) k: 5 from: t2 where: (> x 10)})) -- (list (list [4 5 6]) [5])
+(value (select {a: (first l) z: (sum x) r: (+ z 1) from: t2 where: (> x 10)})) -- (list (list [4 5 6]) [20] [21])
+(value (select {a: (first l) k: 5 r: (+ (count a) (sum x)) from: t2 where: (> x 10)})) -- (list (list [4 5 6]) [5] [23])
+(value (select {r: (+ (sum (first l)) 1) from: t2 where: (> x 10)})) -- (list [16])
+(set t3 (table [x l] (list [1 20 30] (list [1 2 3] [4 5 6] [7 8 9]))))
+(value (select {a: (first l) k: 5 from: t3 where: (> x 10)})) -- (list (list [4 5 6]) [5])
+(value (select {a: (last l) k: 5 from: t3 where: (> x 10)})) -- (list (list [7 8 9]) [5])
+
+;; a 4-item cell on 4 rows, one kept: the cell is as long as the table
+(set t4 (table [x l] (list [1 2 3 20] (list [1 2] [3] [4] [5 6 7 8]))))
+(set k4 (table [x l] (list [20] (list [5 6 7 8]))))
+(value (select {a: (first l) k: 5 from: t4 where: (> x 10)})) -- (list (list [5 6 7 8]) [5])
+(value (select {a: (first l) z: (sum x) r: (+ z 1) from: t4 where: (> x 10)})) -- (list (list [5 6 7 8]) [20] [21])
+(value (select {a: (first l) k: 5 r: (+ (count a) (sum x)) from: t4 where: (> x 10)})) -- (list (list [5 6 7 8]) [5] [24])
+(select {a: (last l) k: 5 r: (+ (count a) (sum x)) from: t4 where: (> x 10)}) -- (select {a: (last l) k: 5 r: (+ (count a) (sum x)) from: k4})
+(value (select {r: (+ (count (first l)) 1) from: t4 where: (> x 10)})) -- (list [5])
+(value (select {r: (+ (sum (first l)) 1) k: 7 from: t4 where: (> x 10)})) -- (list [27] [7])
+(value (select {r: (count (first l)) k: 7 from: t4 where: (> x 10)})) -- (list [4] [7])
+
+;; plain filtered aggregates and projections still read only the kept rows
+(value (select {s: (sum x) from: t4 where: (> x 2)})) -- (list [23])
+(value (select {s: (+ (sum x) 1) from: t4 where: (> x 2)})) -- (list [24])
+(value (select {s: (+ (count x) (sum x)) k: 7 from: t4 where: (> x 2)})) -- (list [25] [7])
+(value (select {c: x from: t4 where: (> x 2)})) -- (list [3 20])
+(value (select {c: x s: (sum x) from: t4 where: (> x 2)})) -- (list [3 20] [23 23])
+;; a reduction of an atom aggregate under where: as before
+(value (select {s: (+ (count (sum x)) 1) from: t4 where: (> x 2)})) -- (value (select {s: (+ (count (sum x)) 1) from: (table [x] (list [3 20]))}))

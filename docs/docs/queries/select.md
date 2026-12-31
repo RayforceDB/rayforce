@@ -3788,7 +3788,13 @@ column `l` = `(list [1 2] [5 6] [100 200 300 400] [9 10 11 12])` and
 `v` = `[1 2 3 4]`, `(sum (first l))` gives `3`. With `where: (> v 2)`
 it gives `1000`, the sum of the first kept cell, even though that cell
 has as many elements as the table has rows. `(count (first l))` gives
-`4` and `(sum (+ (first l) 1))` gives `1004`. Beside `w: v`, each kept
+`4` and `(sum (+ (first l) 1))` gives `1004`. A reduction of the cell
+inside arithmetic reads it whole too, written in place or through an
+output that names it
+([#3618](https://github.com/RayforceDB/rayforce/issues/3618)):
+`(+ (count (first l)) 1)` gives `5`, `(+ (sum (first l)) (sum v))` gives
+`1007`, and `{a: (first l) k: 7 r: (+ (count a) 1)}` gives `r` = `[5]`
+(before, `3`, `707` and `[3]`). Beside `w: v`, each kept
 row gets `1000`, and beside `b: (sum v)` the output is `a` = `[1000]`,
 `b` = `[7]`. A one-element cell `[7]` gives `7`, not `28`, and a kept
 cell of another length, such as `[100 200 300]`, gives `600`.
