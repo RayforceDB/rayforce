@@ -23375,7 +23375,7 @@ static void dk_used_mark_fn(void* vctx, uint32_t wid, int64_t start, int64_t end
             int64_t id = ray_read_sym(c->cd, r, RAY_SYM, c->cattrs);
             if (id < 0 || id >= c->dn) { atomic_store_explicit(&c->foreign, true, memory_order_relaxed); return; }
             uint64_t m = (uint64_t)1 << (id & 63);
-            _Atomic(uint64_t)* w = (_Atomic(uint64_t)*)&c->bits[id >> 6];
+            _Atomic(uint64_t)* w = (_Atomic uint64_t*)&c->bits[id >> 6];
             if (!(atomic_load_explicit(w, memory_order_relaxed) & m) &&
                 !(atomic_fetch_or_explicit(w, m, memory_order_relaxed) & m)) fresh++;
         }

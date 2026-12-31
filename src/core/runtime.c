@@ -337,7 +337,7 @@ const char* ray_err_code(ray_t* err) {
         uint64_t size = UINT64_C(1) << errc_bits(t);
         if (g_errc_used[t] * 2 >= size && ntab < ERRC_TABLES) {
             uint64_t nsize = size * 2;
-            _Atomic(uint64_t)* nt = (_Atomic(uint64_t)*)ray_sys_alloc((size_t)nsize * sizeof(*nt));
+            _Atomic(uint64_t)* nt = (_Atomic uint64_t*)ray_sys_alloc((size_t)nsize * sizeof(*nt));
             if (nt) {
                 memset((void*)nt, 0, (size_t)nsize * sizeof(*nt));
                 atomic_store_explicit(&g_errc_tab[ntab], nt, memory_order_release);
