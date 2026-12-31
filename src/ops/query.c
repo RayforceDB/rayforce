@@ -9469,12 +9469,13 @@ static bool key_expr_pure(ray_t* expr, int depth, key_pure_ctx_t* ctx) {
                 !(es[1]->attrs & ATTR_QUOTED)) {
                 /* Every `let` binds: a later call through the name means
                  * this value, never a global or capture of that name. */
-                if (ctx->n >= KEY_PURE_MAX_BIND) return false;
                 ray_t* val = es[2];
                 uint8_t kind = KB_UNKNOWN;
                 if (key_lit_fn(val, ctx)) kind = KB_LIT;      /* checked where it is called */
                 else if (val && val->type == -RAY_SYM && !(val->attrs & ATTR_QUOTED)) kind = KB_ALIAS;
                 if (kind != KB_LIT && !key_expr_pure(val, depth + 1, ctx)) return false;
+                /* after the walk: the value's own lets raise ctx->n (#3579) */
+                if (ctx->n >= KEY_PURE_MAX_BIND) return false;
                 ctx->binds[ctx->n] = (key_bind_t){ es[1]->i64, kind, kind == KB_UNKNOWN ? NULL : val, ctx, ctx->n, ctx->cond > 0 };
                 ctx->n++;
                 return true;
