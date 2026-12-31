@@ -65412,6 +65412,7 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
      * no split reads it, nor an inner select of the split, which would
      * read a global of its name; select_plan_vector_output_bind binds it */
     bool many = false;
+    int64_t slot_out[CAP];   /* the output that wrote each slot */
     for (int64_t i = 0; i < nd && fits; i++) {
         int64_t kid = sym_cell_runtime_id(keys, i);
         if (select_clause_key(rid, kid)) continue;
@@ -65485,6 +65486,7 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
             for (int64_t a = 1; a < ray_len(hexprs[h]); a++)
                 free_arg = free_arg && expr_reads_no_column(ae[a], tbl) &&
                            !expr_names_output(ae[a], keys, 0);
+            slot_out[h] = i;
             any_free = any_free || free_arg || keyless_sym_helper_agg(hexprs[h], tbl);
         }
     }
@@ -65500,6 +65502,49 @@ static ray_t* split_run(ray_t* dict, ray_t* tbl, unsigned plan, bool decided) {
     if (plan & SELECT_AGG_LOCALS) any_free = false;   /* the bind has taken them */
     if (forced && all_one) any_free = true;
     if (many || !fits || (!any_free && !decided) || n_out == 0) goto done;
+    /* A slot of an earlier aggregate output, (first z) of (+ (first z)
+     * (count 7)), is read over the one row in the outer select, as a whole
+     * such output is above, never in the inner one, where z is no name
+     * (#3612): written back in place of its name in every output (an if's
+     * arm may share it, agg_arith_rewrite) and dropped from the slots, the
+     * others keeping their names and deferred bits.  One of more than one
+     * value is left to the bind, as `many` leaves such an output.  Such a
+     * slot names an output, so it is no free slot (any_free) and only a
+     * select that splits looks for one. */
+    {
+        int kept_n = 0;
+        uint64_t kept_def = 0;
+        for (int h = 0; h < n_hidden; h++) {
+            ray_t** ae = (ray_t**)ray_data(hexprs[h]);
+            int64_t na = ray_len(hexprs[h]);
+            bool names = false;
+            for (int64_t a = 1; a < na && !names; a++) names = expr_names_output(ae[a], keys, 0);
+            int prior = names ? 0 : -1;
+            for (int64_t a = 1; a < na && prior >= 0; a++) {
+                int r = expr_contains_agg(ae[a]) || !expr_reads_no_column(ae[a], tbl)
+                      ? -1 : agg_arg_prior_output(ae[a], keys, vals, slot_out[h], tbl, 0);
+                if (r > 0 && (r & 4)) goto done;
+                prior = r < 0 ? -1 : (prior | r);
+            }
+            if (prior != 1) {
+                if (deferred >> h & 1) kept_def |= 1ull << kept_n;
+                hexprs[kept_n] = hexprs[h];
+                hnames[kept_n++] = hnames[h];
+                continue;
+            }
+            for (int k = 0; k < n_rw; k++) {
+                ray_t* s = reduction_subst(rws[k], hnames[h], hexprs[h], 0);
+                if (!s || RAY_IS_ERR(s)) {
+                    if (s) { ray_error_free(s); g_plan_oom = true; }
+                    goto done;
+                }
+                ray_release(rws[k]);
+                rws[k] = s;
+            }
+        }
+        n_hidden = kept_n;
+        deferred = kept_def;
+    }
     ray_t* w = dict_get(dict, "where");
     if (where_names_missing_col(w, tbl)) goto done;
     {
