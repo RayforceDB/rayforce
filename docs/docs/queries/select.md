@@ -5247,6 +5247,51 @@ directly (`11`, one call); for a call per kept row on that row's value,
 write `(prod (map E v))` (`120`, four calls); to keep the old empty-input
 answer of `min` and the others, test `(count v)` first.
 
+**BREAKING CHANGE (#3548).** A named, noncapturing helper whose arguments
+read no row follows the same rule
+([#3548](https://github.com/RayforceDB/rayforce/issues/3548)). Each argument
+is a literal, a global holding an atom or a vector, or arithmetic of them such
+as `(+ 1 0)`. The helper's body runs no other helper and names no column
+except through a parameter of the same name. In a keyless `select`,
+`(sum (bump 1))` with `bump` returning its argument calls `bump` once, even
+over no rows, and its value stands for every kept row. Over `v = [1 2 3 4]`
+it gives `4`, `(prod (bump 5))` gives `625` and `(count (bump 1))` gives `4`,
+each with one call, alone, beside `k: 7` and under arithmetic such as
+`(sum (+ 1 (bump 1)))` (`8`). The same holds for `(bump (+ 1 0))`, and for a
+helper `(fn [v] ...)` whose parameter hides the column `v`. Over no rows
+`(sum (bump 1))` gives `0` after one call, as `(sum (E))` does. The value is
+admitted as above: `(sum (bump 'a))` raises `type` after one call, and
+`(min (bump 3))` gives `3` even over no rows. A returned vector is summed as
+it stands: a helper returning `[2 3]` gives `5` after one call, and
+`(sum (bump [1 2]))` gives `3`; alone, both raised `type` after four calls.
+Previously, alone, the helper ran once per kept row (four calls, none over no
+rows), and beside `k: 7` its one value was aggregated once (`1`, `5` and
+`1`). A helper given a column, a vector as long as the rows the query reads
+(the kept rows: under `where: (> v 2)`, `[1 2]` is read row by row and keeps
+its former answers, while `[1 2 3 4]` is one value), another helper's call, an
+effect, quoted data or a lambda keeps its former route. So does a helper
+written in place, and one whose body reads a column or runs another helper.
+
+Inside an `enlist` that builds one cell per kept row, such a helper runs once
+per kept row, beside another output as alone:
+`(sum (+ (sum v) (sum (enlist (bump 1)))))` gives `14` with four calls, and
+`0` with no call over no rows, alone or beside `k: 7`. Beside `k: 7` it gave
+`11` (`1` over no rows) with one call. Under `where: (> v 2)`, with a nullary
+helper returning its call number, the same shape gives `10` after two calls
+(`7` and the cells `1` and `2`), where beside `k: 7` it gave `8` after one. A
+pure helper there, such as `id` returning its argument, is summed in bulk as
+its expansion is.
+
+To keep the old answers, call the helper once outside the query with
+`(set val (bump 1))` and replace the whole output with it.
+`(select {r: (sum (enlist val)) k: 7 from: t})` gives the old `1` on populated
+and empty input. For the enlist shape,
+`(select {r: (+ (sum v) val) k: 7 from: t})` gives the old `11`, and `1` over
+no rows. Keep no outer `sum` around it: `(sum (+ (sum v) val))` gives `44`.
+For one call per kept row, map the helper over the column:
+`(select {r: (sum (map (fn [x] (bump 1)) v)) k: 7 from: t})` gives `4` with
+four calls, and `0` with no call over no rows.
+
 Arithmetic **inside** a keyless `sum` follows the same rule when it combines
 such calls with atom constants, globals holding atoms or plain reductions
 ([#3375](https://github.com/RayforceDB/rayforce/issues/3375)).
