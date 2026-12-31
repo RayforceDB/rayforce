@@ -16113,12 +16113,15 @@ static bool expr_is_enlist_call(ray_t* e, ray_t* tbl) {
  * #3549), one place for every route that strips it: from the enlist call
  * `a`, the argument below its one-argument enlist calls, none of whose
  * heads is a column of `tbl`, at most QUERY_MAX_NEST deep; NULL when a
- * link breaks them.  Once per output, never per row. */
+ * link breaks them.  A link of another number of arguments, (enlist v w),
+ * ends the chain and is its leaf itself (#3558).  Once per output, never
+ * per row. */
 static ray_t* count_enlist_leaf(ray_t* a, ray_t* tbl) {
     int depth = 0;
     do {
         ray_t** args = (ray_t**)ray_data(a);
-        if (++depth > QUERY_MAX_NEST || a->len != 2 || tbl_has_col(tbl, args[0]->i64)) return NULL;
+        if (++depth > QUERY_MAX_NEST || tbl_has_col(tbl, args[0]->i64)) return NULL;
+        if (a->len != 2) return a;
         a = args[1];
     } while (expr_is_enlist_call(a, tbl));
     return a;
@@ -62322,8 +62325,16 @@ static ray_t* nested_row_sum_expanded(ray_t* arg, ray_t* tbl, int64_t nrows) {
 /* A literal sibling sends a keyless count through whole-column evaluation.
  * Check the argument after pure expansion, at this output's turn so earlier
  * effects can rebind any head. The count itself must be written outside
- * the helper, and only a bare source column can end the chain (#3399). */
-static bool select_count_enlist(ray_t* src, ray_t* e, ray_t* tbl) {
+ * the helper, and a bare source column can end the chain (#3399).  So can
+ * a leaf the lone output reads row by row (#3558): one that reads a column
+ * of the rows (expr_refs_row_column, the lone route's test for enlist as
+ * the per-row constructor), not a whole one (expr_reads_group_whole, as
+ * (at v 0)), with no effect and no helper (as NESTED_ROWS asks), no
+ * vector written in the query and no reduction (whose answer stays one
+ * value), and no name of an earlier output; not beside a column, whose
+ * route stays (check NULL).  Such a leaf is set in *check, to be evaluated
+ * once for its errors. */
+static bool select_count_enlist(ray_t* src, ray_t* e, ray_t* tbl, ray_t** check) {
     if (e->type != RAY_LIST || e->len != 2 || (e->attrs & ATTR_QUOTED) ||
         agg_kernel_of_fn(fv_head_builtin(e, tbl)) != OP_COUNT) return false;
     ray_t* a = ((ray_t**)ray_data(e))[1];   /* not-a-table */
@@ -62335,7 +62346,17 @@ static bool select_count_enlist(ray_t* src, ray_t* e, ray_t* tbl) {
      * passthrough still refers to the source column. */
     const agg_literal_scope_t* scope = g_agg_literals;
     if (scope && scope->owner != tbl) scope = NULL;
-    if (!a || !count_enlist_leaf_col(a, scope ? scope->source : tbl)) return false;
+    if (!a) return false;
+    ray_t* cols = scope ? scope->source : tbl;
+    if (!count_enlist_leaf_col(a, cols)) {
+        if (!check || a->type != RAY_LIST || (a->attrs & ATTR_QUOTED) || !expr_refs_row_column(a, cols) ||
+            expr_reads_group_whole(a, cols) || expr_contains_agg(a) || query_expr_has_helper(a) ||
+            expr_holds_vector_const(a, cols) || !query_text_effect_free(a) ||
+            (scope && keyless_scan_names_output(a, scope->pairs, scope->at, 0)))
+            return false;
+        *check = a;
+        return true;
+    }
     if (scope) {
         for (int64_t j = 0; j < scope->at; j += 2) {
             if (scope->pairs[j]->i64 != a->i64) continue;
@@ -62369,9 +62390,18 @@ static int8_t select_inner_col_type(ray_t* a, ray_t* tbl) {
     return ray_table_col_meta(tbl, c->i64, &m) ? m.type : 0;
 }
 
+/* `rows`: another output keeps the rows (beside a column). */
 static ray_t* select_nested_whole(ray_t* src, ray_t* e, ray_t* tbl, int64_t nrows,
-                                  unsigned plan, int64_t kid, uint16_t computed, uint16_t rowop) {
-    if (fv_late_enlist(e, tbl) || select_count_enlist(src, e, tbl)) return ray_i64(nrows);
+                                  unsigned plan, int64_t kid, uint16_t computed, uint16_t rowop, bool rows) {
+    ray_t* check = NULL;
+    if (fv_late_enlist(e, tbl) || select_count_enlist(src, e, tbl, rows ? NULL : &check)) {
+        if (check) {   /* a computed leaf's errors, once over the kept rows (#3558) */
+            ray_t* x = eval_expr_whole_column_impl(check, tbl);
+            if (!x || RAY_IS_ERR(x)) return x ? x : ray_error("oom", NULL);
+            ray_release(x);
+        }
+        return ray_i64(nrows);
+    }
     if (select_enlist_empty(nrows) && select_enlist_sum(e, tbl)) return ray_i64(0);
     int mixed = select_mixed_helper_agg(e, tbl);   /* #3364 */
     if (mixed) return select_mixed_helper_reduce(e, tbl, nrows, mixed);
@@ -91913,7 +91943,7 @@ by_dict_done:
                                     : nested ||
                                       (nrows == 0 && expr_agg && whole_agg_out_runs(expr, eval_tbl))   /* not run over no row (#3164) */
                                     ? (RAY_UNLIKELY(one_value && expr_agg) && (col = agg_call_if_one_whole(expr, eval_tbl, nrows))
-                                       ? col : select_nested_whole(dict_elems[i + 1], expr, eval_tbl, nrows, plan, kid, computed, rowop))   /* #1674, #1673, #2512 */
+                                       ? col : select_nested_whole(dict_elems[i + 1], expr, eval_tbl, nrows, plan, kid, computed, rowop, any_row_proj))   /* #1674, #1673, #2512 */
                                     : (whole_verb || one_value || (prior_whole && nrows > 0))
                                     ? (eval_agg_out_plain(expr, eval_tbl) ? eval_expr_whole_column_impl(expr, eval_tbl)
                                                                           : eval_agg_whole_column(expr, eval_tbl, SUM_OUTPUT))
