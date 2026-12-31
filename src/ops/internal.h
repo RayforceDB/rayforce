@@ -2055,6 +2055,10 @@ ray_t* ray_join_mask(ray_t* left_table, ray_t* right_table,
  * that does not compare (a `type` error).  Decided once per join call. */
 enum { JOIN_TK_TYPE = 0, JOIN_TK_I64, JOIN_TK_NS, JOIN_TK_F64 };
 int join_time_key_kind(int8_t a, int8_t b);
+/* Whether equi-join keys of types a and b can be joined (#3510): not a
+ * symbol with a non-symbol, nor a float with a type it does not compare
+ * with.  The front ends check it once per key; STR is checked there. */
+bool join_key_types_comparable(int8_t a, int8_t b);
 /* The kind both bounds of a window take against one time column, from each
  * bound's kind: the same kind, NS over I64, F64 over I64, else 0. */
 int join_time_key_kind_merge(int k1, int k2);
