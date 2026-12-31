@@ -22,7 +22,6 @@
 #include "table/domain.h"   /* ray_sym_domain_compress: a compressed symfile */
 #include "store/enccol.h"   /* ray_enccol_of: decoded bytes of a generation-2 column */
 #include "store/col.h"      /* ray_col_save_gen */
-#include "ops/spill_page.h"  /* spill pages */
 #include <math.h>
 #include <stdlib.h>
 
@@ -5680,130 +5679,6 @@ static test_result_t test_radix_topn_waves(void) {
     PASS();
 }
 
-/* Spill pages (spill_page.h): a page reads back to the bytes written,
- * column by column, in either codec, over strided and plain columns of
- * every width, signed and not, constant, sorted, run and random values,
- * vectors cut short and empty pages; bytes no column covers are left
- * alone.  The encoded page of compressible columns is smaller than the
- * raw one, that of random ones no bigger than raw and its head.  Then a
- * spilled radix top-N answers byte for byte the same in either codec as
- * the one-pass oracle, and writes fewer bytes encoded. */
-static test_result_t test_radix_spill_pages(void) {
-    enum { N = 2600, REC = 24 };
-    uint8_t* src = ray_alloc_raw((size_t)N * REC);
-    uint8_t* dst = ray_alloc_raw((size_t)N * REC);
-    uint32_t* s32 = ray_alloc_raw((size_t)N * 4);
-    uint32_t* d32 = ray_alloc_raw((size_t)N * 4);
-    TEST_ASSERT_TRUE(src && dst && s32 && d32);
-    uint64_t x = 88172645463325252ull;
-    for (int i = 0; i < N; i++) {
-        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-        int64_t key = i < 1500 ? -7 + (int64_t)(i / 300) : (int64_t)x;   /* runs, then random */
-        int64_t row = 1000000 + 3 * (int64_t)i;                            /* sorted */
-        int16_t v = (int16_t)(-(i % 37));                                  /* small, negative */
-        uint8_t b = (uint8_t)(i % 3 == 0);
-        memcpy(src + (size_t)i * REC, &key, 8);
-        memcpy(src + (size_t)i * REC + 8, &v, 2);
-        src[(size_t)i * REC + 10] = b;
-        memset(src + (size_t)i * REC + 11, 0xA5, 5);                       /* not a column */
-        memcpy(src + (size_t)i * REC + 16, &row, 8);
-        s32[i] = (uint32_t)(i * 2654435761u);
-    }
-    const uint32_t ns[] = { 0, 1, 1023, 1024, 1025, N };
-    for (int codec = RAY_SPILL_RAW; codec <= RAY_SPILL_ENC; codec++) {
-        for (size_t t = 0; t < sizeof(ns) / sizeof(ns[0]); t++) {
-            uint32_t n = ns[t];
-            ray_spill_col_t in[5] = {
-                { src, REC, 8, true }, { src + 8, REC, 2, true }, { src + 10, REC, 1, false },
-                { src + 16, REC, 8, false }, { s32, 4, 4, false },
-            };
-            ray_spill_col_t out[5] = {
-                { dst, REC, 8, true }, { dst + 8, REC, 2, true }, { dst + 10, REC, 1, false },
-                { dst + 16, REC, 8, false }, { d32, 4, 4, false },
-            };
-            memset(dst, 0x5A, (size_t)N * REC);
-            memset(d32, 0, (size_t)N * 4);
-            ray_enc_buf_t pb = {0};
-            TEST_ASSERT_TRUE(ray_spill_page_put((ray_spill_codec_t)codec, in, 5, n, &pb));
-            TEST_ASSERT_FMT(pb.len <= ray_spill_page_bound(in, 5, n), "codec %d n %u: %zu bytes past the bound",
-                            codec, n, pb.len);
-            TEST_ASSERT_FMT(ray_spill_page_get(pb.p, pb.len, out, 5, n), "codec %d n %u: read back", codec, n);
-            for (uint32_t i = 0; i < n; i++) {
-                const uint8_t* a = src + (size_t)i * REC;
-                const uint8_t* b = dst + (size_t)i * REC;
-                TEST_ASSERT_FMT(!memcmp(a, b, 11) && !memcmp(a + 16, b + 16, 8) && s32[i] == d32[i],
-                                "codec %d n %u row %u differs", codec, n, i);
-                for (int j = 11; j < 16; j++) TEST_ASSERT_EQ_I(b[j], 0x5A);
-            }
-            /* a page of other columns, or cut short, does not read */
-            if (n > 0) {
-                TEST_ASSERT_FALSE(ray_spill_page_get(pb.p, pb.len, out, 4, n));
-                TEST_ASSERT_FALSE(ray_spill_page_get(pb.p, pb.len - 8, out, 5, n));
-            }
-            /* the compressible columns alone shrink encoded; the random
-             * ones stay at most raw */
-            ray_enc_buf_t cb = {0}, rb = {0};
-            TEST_ASSERT_TRUE(ray_spill_page_put((ray_spill_codec_t)codec, in + 1, 3, n, &cb));
-            TEST_ASSERT_TRUE(ray_spill_page_put(RAY_SPILL_RAW, in + 1, 3, n, &rb));
-            if (codec == RAY_SPILL_ENC && n >= 1024)
-                TEST_ASSERT_FMT(cb.len * 3 < rb.len, "n %u: encoded %zu of raw %zu", n, cb.len, rb.len);
-            ray_enc_buf_free(&cb); ray_enc_buf_free(&rb);
-            ray_spill_col_t rnd = { s32, 4, 4, false };
-            TEST_ASSERT_TRUE(ray_spill_page_put((ray_spill_codec_t)codec, &rnd, 1, n, &cb));
-            TEST_ASSERT_TRUE(cb.len <= ray_spill_page_bound(&rnd, 1, n));
-            ray_enc_buf_free(&cb);
-            ray_enc_buf_free(&pb);
-        }
-    }
-    ray_free_raw(src); ray_free_raw(dst); ray_free_raw(s32); ray_free_raw(d32);
-
-    /* pages are encoded by default */
-    if (!getenv("RAY_SPILL_CODEC")) TEST_ASSERT_EQ_I(ray_spill_codec(), RAY_SPILL_ENC);
-    /* the spilled radix in both codecs */
-    ray_pool_destroy();
-    TEST_ASSERT_EQ_I(ray_pool_init_total(4), RAY_OK);
-    agg_test_no_wide_dense(true);
-    ray_agg_tablestack = false;
-    ray_t* setup = ray_eval_str(
-        "(set sp_i (til 250000)) "
-        "(set sp_a (% (* sp_i 7919) 190000)) "
-        "(set sp_t (table [a b v w f] (list sp_a (as 'I32 (% sp_a 1000)) (as 'I16 (% sp_i 2)) "
-        "(as 'I16 (% (* sp_i 13) 1900)) (* 0.5 (as 'F64 (% sp_i 777)))))) "
-        "(set sp_n (update {from: sp_t a: 0Nl w: 0Nh where: (== (% (+ sp_a 0) 97) 0)}))");
-    TEST_ASSERT_NOT_NULL(setup); TEST_ASSERT_FALSE(RAY_IS_ERR(setup)); ray_release(setup);
-    static const char* const qs[] = {
-        "(select {from:sp_t by:[a b] c:(count b) sr:(sum v) ar:(avg w) desc:c take:10})",
-        "(select {from:sp_n by:[a b] mn:(min w) c:(count b) sf:(sum f) asc:mn take:10})",
-        "(select {from:sp_t by:[a b] sf:(sum f) c:(count w) mx:(max w) desc:c take:12})",
-    };
-    for (size_t q = 0; q < sizeof(qs) / sizeof(qs[0]); q++) {
-        agg_route_stats_t bst, rst, est;
-        ray_t* base = wave_run(qs[q], (wave_knob_t){ -1, 0 }, &bst);
-        ray_spill_test_codec(RAY_SPILL_RAW);
-        ray_t* raw = wave_run(qs[q], (wave_knob_t){ 1500000, 2 }, &rst);
-        ray_spill_test_codec(RAY_SPILL_ENC);
-        int64_t pb0[2], pb1[2];
-        ray_spill_test_bytes(pb0);
-        ray_t* enc = wave_run(qs[q], (wave_knob_t){ 1500000, 2 }, &est);
-        ray_spill_test_bytes(pb1);
-        ray_spill_test_codec(-1);
-        TEST_ASSERT_TRUE(base && raw && enc && !RAY_IS_ERR(base) && !RAY_IS_ERR(raw) && !RAY_IS_ERR(enc));
-        TEST_ASSERT_FMT(rst.radix_waves > 1 && est.radix_waves == rst.radix_waves, "query %zu waves %u/%u", q,
-                        rst.radix_waves, est.radix_waves);
-        TEST_ASSERT_FMT(rst.radix_spill_bytes > 0 && est.radix_spill_bytes > 0, "query %zu spilled", q);
-        TEST_ASSERT_FMT(est.radix_spill_bytes < rst.radix_spill_bytes, "query %zu: encoded %llu, raw %llu", q,
-                        (unsigned long long)est.radix_spill_bytes, (unsigned long long)rst.radix_spill_bytes);
-        TEST_ASSERT_FMT((uint64_t)(pb1[1] - pb0[1]) == est.radix_spill_bytes, "query %zu: page bytes %lld, file %llu",
-                        q, (long long)(pb1[1] - pb0[1]), (unsigned long long)est.radix_spill_bytes);
-        TEST_ASSERT_FMT(cp_ser_eq(base, raw) && cp_ser_eq(base, enc), "query %zu differs", q);
-        ray_release(base); ray_release(raw); ray_release(enc);
-    }
-    ray_release(ray_eval_str("(set sp_i 0) (set sp_a 0) (set sp_t 0) (set sp_n 0)"));
-    ray_agg_tablestack = true;
-    agg_test_no_wide_dense(false);
-    PASS();
-}
-
 /* Bytes the range reads of generation-2 column `name` of table `tname`
  * decoded so far (0 when the column is not encoded). */
 static uint64_t wave_g2_decoded(const char* tname, const char* name) {
@@ -10016,7 +9891,6 @@ const test_entry_t agg_contract_entries[] = {
     { "agg_contract/first_n_take_running_input", test_first_n_take_running_input, contract_setup, contract_teardown },
     { "agg_contract/group_bridge_lambda_aggregate", test_group_bridge_lambda_aggregate, contract_setup, contract_teardown },
     { "agg_contract/radix_topn_waves", test_radix_topn_waves, contract_setup, contract_teardown },
-    { "agg_contract/radix_spill_pages", test_radix_spill_pages, contract_setup, contract_teardown },
     { "agg_contract/radix_topn_waves_gen2", test_radix_topn_waves_gen2, contract_setup, contract_teardown },
     { "agg_contract/radix_slices", test_radix_slices, contract_setup, contract_teardown },
     { "agg_contract/timespan_rank_admission", test_timespan_rank_admission, contract_setup, contract_teardown },
