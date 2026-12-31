@@ -60,6 +60,13 @@
 ;; three kept rows) and the other read takes the rebound vector whole
 (set V 4)
 (value (select {a: (if (fk4 x) 7 0) r: (+ x (- V (sum V))) from: S4 where: (!= x 2)})) -- (list [7 7 7] (list [-10 -2 -10 -2] [-8 0 -8 0] [-7 1 -7 1]))
+(set V 4)
+(value (select {a: (if (fk4 x) 7 0) r: (- V (sum V)) from: S4 where: (!= x 2)})) -- (list [7 7 7 7] [-11 -3 -11 -3])
+(set V 4)
+(value (select {a: (fk4 x) r: (- V (sum V)) from: S4 where: (!= x 2)})) -- (list [true true true true] [-11 -3 -11 -3])
+;; with a: (fk4 x), one value, a reducing r: is one row, as when bound before
+(set V 4)
+(value (select {a: (fk4 x) r: (max (+ x V)) from: S4 where: (!= x 2)})) -- (list [true] [13])
 ;; so too when the folded read is of a second rebound global, W, which the
 ;; output's turn no longer reads at all
 (set fkw (fn [v] (do (set V [1 9 1 9]) (set W [2 3 5 7]) (> (count v) 0))))
