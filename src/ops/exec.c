@@ -7326,8 +7326,17 @@ static ray_t* exec_node_inner(ray_graph_t* g, ray_op_t* op) {
                      * below only if another column carries the input's
                      * rows.  Broadcast here, it posed as such a column and
                      * widened the scalars beside it (#698). */
-                    if (vec->type < 0) {
-                        ray_t* col = ray_enlist_fn(&vec, 1);
+                    /* A collection picked by first/last (a LIST column's
+                     * cell) is one value too: one LIST cell, repeated
+                     * like a scalar.  Read as a column it set the rows:
+                     * a ragged error, or the cell spread (#3597).  A
+                     * nested output's reduction gives rows on purpose. */
+                    bool cell = vec->type >= 0 &&
+                                (col_op->opcode == OP_FIRST || col_op->opcode == OP_LAST) &&
+                                !OP_NESTED_SPREAD(col_op);
+                    if (vec->type < 0 || RAY_UNLIKELY(cell)) {
+                        ray_t* col = cell ? ray_list_append_take(ray_list_new(1), vec)
+                                          : ray_enlist_fn(&vec, 1);
                         ray_release(vec);
                         vec = col;
                         if (!vec || RAY_IS_ERR(vec)) {

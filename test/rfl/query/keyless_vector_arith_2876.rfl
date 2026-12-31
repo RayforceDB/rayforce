@@ -47,5 +47,5 @@ hits -- 10
 (set q 0)
 ;; A scalar alias stays scalar; actual vector arithmetic still spreads.
 (value (select {a: (sum x) r: (count a) s: (+ (sum x) (max x)) from: t})) -- (list [6] [1] [9])
-(value (select {a: (first l) r: (count a) s: (+ a 1) from: t})) -- (list [1 2] [2 2] [2 3])
+(value (select {a: (first l) r: (count a) s: (+ a 1) from: t})) -- (list (list [1 2] [1 2]) [2 2] [2 3])
 (set t 0)
